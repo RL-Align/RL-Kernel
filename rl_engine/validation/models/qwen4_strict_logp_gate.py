@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 from dataclasses import asdict, dataclass
 from typing import Any, Mapping, Sequence
 
@@ -16,6 +17,7 @@ from rl_engine.validation.common.logprob_drift import summarize_logprob_drift
 
 VALID_LAYER_TYPES = frozenset({"embedding", "gdn", "qsa", "ple", "output", "mtp", "vit"})
 STRICT_TRAINER_MODE = "sync_colocate"
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _STATE_HASH_FIELDS = (
     "route_replay_hash",
     "qsa_selected_block_hash",
@@ -34,6 +36,8 @@ REQUIRED_STATE_HASHES_BY_LAYER_TYPE: dict[str, tuple[str, ...]] = {
 def tensor_sha256(tensor: torch.Tensor) -> str:
     """Deterministic SHA256 digest over tensor dtype, shape, and raw contiguous bytes."""
     flat = tensor.detach().contiguous().cpu().flatten()
+    if flat.numel() == 1 and flat.stride(0) != 1:
+        flat = flat.clone(memory_format=torch.contiguous_format)
     h = hashlib.sha256()
     h.update(str(tensor.dtype).encode())
     h.update(repr(tuple(tensor.shape)).encode())
@@ -64,16 +68,33 @@ class LayerTraceRecord:
     weight_hash: str | None = None
 
     def __post_init__(self) -> None:
-        if self.layer_type not in VALID_LAYER_TYPES:
+        if type(self.layer_id) is not int:
+            raise ValueError("layer_id must be an integer")
+        if self.hc_stream is not None and type(self.hc_stream) is not int:
+            raise ValueError("hc_stream must be an integer or None")
+        if not isinstance(self.layer_type, str) or self.layer_type not in VALID_LAYER_TYPES:
             raise ValueError(f"unknown Qwen4 layer_type: {self.layer_type!r}")
-        if not self.sublayer or not self.tensor_role or not self.kernel_id or not self.tensor_hash:
-            raise ValueError("sublayer, tensor_role, kernel_id, and tensor_hash must be non-empty")
+        if type(self.fallback_used) is not bool:
+            raise ValueError("fallback_used must be a boolean")
+        for field_name in (
+            "sublayer",
+            "tensor_role",
+            "requested_backend",
+            "actual_backend",
+            "kernel_id",
+            "tensor_hash",
+        ):
+            val = getattr(self, field_name)
+            if not isinstance(val, str) or not val.strip():
+                raise ValueError(f"{field_name} must be a non-empty string")
         required = list(REQUIRED_STATE_HASHES_BY_LAYER_TYPE.get(self.layer_type, ()))
         sublayer_lower = self.sublayer.lower()
         if "moe" in sublayer_lower or "router" in sublayer_lower:
             required.append("route_replay_hash")
         missing = [
-            f for f in required if not isinstance(getattr(self, f), str) or not getattr(self, f)
+            f
+            for f in required
+            if not isinstance(getattr(self, f), str) or not getattr(self, f).strip()
         ]
         if missing:
             raise ValueError(
@@ -86,20 +107,22 @@ class LayerTraceRecord:
         return (self.layer_id, self.layer_type, self.sublayer, self.hc_stream, self.tensor_role)
 
     @classmethod
-    def from_mapping(cls, data: Mapping[str, Any]) -> LayerTraceRecord:
+    def from_mapping(cls, data: LayerTraceRecord | Mapping[str, Any]) -> LayerTraceRecord:
         if isinstance(data, cls):
             return data
+        if not isinstance(data, Mapping):
+            raise ValueError("trace record must be a mapping")
         return cls(
-            layer_id=int(data["layer_id"]),
-            layer_type=str(data["layer_type"]),
-            sublayer=str(data["sublayer"]),
-            hc_stream=None if data.get("hc_stream") is None else int(data["hc_stream"]),
-            tensor_role=str(data["tensor_role"]),
-            requested_backend=str(data["requested_backend"]),
-            actual_backend=str(data["actual_backend"]),
-            kernel_id=str(data["kernel_id"]),
-            fallback_used=bool(data.get("fallback_used", False)),
-            tensor_hash=str(data["tensor_hash"]),
+            layer_id=data["layer_id"],
+            layer_type=data["layer_type"],
+            sublayer=data["sublayer"],
+            hc_stream=data.get("hc_stream"),
+            tensor_role=data["tensor_role"],
+            requested_backend=data["requested_backend"],
+            actual_backend=data["actual_backend"],
+            kernel_id=data["kernel_id"],
+            fallback_used=data["fallback_used"],
+            tensor_hash=data["tensor_hash"],
             route_replay_hash=data.get("route_replay_hash"),
             qsa_selected_block_hash=data.get("qsa_selected_block_hash"),
             kv_fp4_scale_hash=data.get("kv_fp4_scale_hash"),
@@ -136,7 +159,7 @@ class WeightVersionMeta:
             raise ValueError(f"weight_sha256 must be a string or None, got {self.weight_sha256!r}")
 
     @classmethod
-    def from_mapping(cls, data: Mapping[str, Any]) -> WeightVersionMeta:
+    def from_mapping(cls, data: WeightVersionMeta | Mapping[str, Any]) -> WeightVersionMeta:
         if isinstance(data, cls):
             return data
         if not isinstance(data, Mapping):
@@ -147,6 +170,8 @@ class WeightVersionMeta:
         mode = data.get("trainer_mode")
         if mode is None:
             mode = data.get("mode", "")
+        elif "mode" in data and mode != data["mode"]:
+            raise ValueError("trainer_mode and mode disagree")
         return cls(
             trainer_mode=mode,
             actor_weight_version=data["actor_weight_version"],
@@ -173,6 +198,11 @@ class WeightVersionMeta:
             reasons.append(
                 f"weight_version mismatch: actor={self.actor_weight_version} != "
                 f"rollout={self.rollout_weight_version}"
+            )
+        if not self.weight_sha256 or not _SHA256_RE.fullmatch(self.weight_sha256):
+            reasons.append(
+                f"weight_sha256 must be a 64-character lowercase hex digest, "
+                f"got {self.weight_sha256!r}"
             )
         return reasons
 
@@ -205,6 +235,25 @@ def _pearson(lhs: torch.Tensor, rhs: torch.Tensor) -> float:
     return float((x * y).sum().item() / denom)
 
 
+def _token_mask(value: Any) -> torch.Tensor:
+    mask = torch.as_tensor(value).detach().cpu()
+    if mask.dtype != torch.bool and not ((mask == 0) | (mask == 1)).all():
+        raise ValueError("token mask must contain only zeros and ones")
+    return mask.bool()
+
+
+def resolve_token_mask(payload: Mapping[str, Any]) -> torch.Tensor | None:
+    """Resolve mask aliases consistently for both single and paired dumps."""
+    response = payload.get("response_mask")
+    active = payload.get("active_mask")
+    if response is None:
+        return None if active is None else _token_mask(active)
+    mask = _token_mask(response)
+    if active is not None and not torch.equal(mask, _token_mask(active)):
+        raise ValueError("payload response_mask and active_mask disagree")
+    return mask
+
+
 def compare_selected_logprobs(
     rollout_logprobs: torch.Tensor,
     actor_logprobs: torch.Tensor,
@@ -220,7 +269,7 @@ def compare_selected_logprobs(
         )
 
     if active_mask is not None:
-        m = torch.as_tensor(active_mask).detach().cpu().bool()
+        m = _token_mask(active_mask)
         if m.shape != r.shape:
             raise ValueError(
                 f"active_mask shape {tuple(m.shape)} != logprob shape {tuple(r.shape)}"
@@ -322,6 +371,12 @@ def find_first_drift(
                     if node_reason is None:
                         node_reason, r_val, a_val = violation, r.actual_backend, a.actual_backend
 
+            if node_reason is None and r.actual_backend != a.actual_backend:
+                node_reason, r_val, a_val = (
+                    "actual_backend_mismatch",
+                    r.actual_backend,
+                    a.actual_backend,
+                )
             if node_reason is None and r.kernel_id != a.kernel_id:
                 node_reason, r_val, a_val = "kernel_id_mismatch", r.kernel_id, a.kernel_id
 
@@ -386,20 +441,13 @@ def _empty_logprobs_summary() -> dict[str, Any]:
     }
 
 
-def evaluate_qwen4_strict_logp_gate(
-    *,
-    rollout_logprobs: torch.Tensor,
-    actor_logprobs: torch.Tensor,
+def _check_provenance(
     weight_version: WeightVersionMeta | Mapping[str, Any],
-    active_mask: torch.Tensor | None = None,
-    rollout_traces: Sequence[LayerTraceRecord | Mapping[str, Any]] = (),
-    actor_traces: Sequence[LayerTraceRecord | Mapping[str, Any]] = (),
-    precision_pair: PrecisionPair | Mapping[str, Any] | None = None,
-    require_release_profile: bool = False,
-    require_traces: bool = True,
-) -> dict[str, Any]:
-    """Run the full Qwen4 strict zero-mismatch logprob gate and return a JSON-ready report."""
+    precision_pair: PrecisionPair | Mapping[str, Any] | None,
+    require_release_profile: bool,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, list[str]]:
     reasons: list[str] = []
+    wv: WeightVersionMeta | None = None
     wv_dict: dict[str, Any] | None = None
     try:
         wv = WeightVersionMeta.from_mapping(weight_version)
@@ -419,15 +467,36 @@ def evaluate_qwen4_strict_logp_gate(
                 if isinstance(precision_pair, PrecisionPair)
                 else PrecisionPair.from_dict(dict(precision_pair))
             )
+            precision_summary = pair.to_dict()
             pair.check_gate(strict=True, release=require_release_profile)
-            precision_summary = {
-                "profile": pair.profile.value,
-                "profile_id": pair.profile_id,
-                "release_gate": pair.policy.release_gate,
-            }
+            # check_gate(strict=True) already requires identical endpoint snapshots.
+            if wv is not None and wv.weight_sha256 != pair.train.weight_sha256:
+                reasons.append(
+                    f"weight_sha256 mismatch between weight_version ({wv.weight_sha256}) and "
+                    f"precision_pair (train={pair.train.weight_sha256}, "
+                    f"rollout={pair.rollout.weight_sha256})"
+                )
         except (ContractResolveError, TypeError, ValueError) as exc:
             reasons.append(f"precision_profile: {exc}")
+    return wv_dict, precision_summary, reasons
 
+
+def evaluate_qwen4_strict_logp_gate(
+    *,
+    rollout_logprobs: torch.Tensor,
+    actor_logprobs: torch.Tensor,
+    weight_version: WeightVersionMeta | Mapping[str, Any],
+    active_mask: torch.Tensor | None = None,
+    rollout_traces: Sequence[LayerTraceRecord | Mapping[str, Any]] = (),
+    actor_traces: Sequence[LayerTraceRecord | Mapping[str, Any]] = (),
+    precision_pair: PrecisionPair | Mapping[str, Any] | None = None,
+    require_release_profile: bool = False,
+    require_traces: bool = True,
+) -> dict[str, Any]:
+    """Run the full Qwen4 strict zero-mismatch logprob gate and return a JSON-ready report."""
+    wv_dict, precision_summary, reasons = _check_provenance(
+        weight_version, precision_pair, require_release_profile
+    )
     try:
         logprobs = compare_selected_logprobs(
             rollout_logprobs, actor_logprobs, active_mask=active_mask
@@ -444,9 +513,6 @@ def evaluate_qwen4_strict_logp_gate(
         logprobs = _empty_logprobs_summary()
         reasons.append(f"selected_logprob: {exc}")
 
-    if (require_traces or require_release_profile) and (not rollout_traces or not actor_traces):
-        reasons.append("trace evidence missing: rollout_traces and actor_traces must be non-empty")
-
     first_drift: FirstDrift | None = None
     layers: list[dict[str, Any]] = []
     selection_mismatches = {
@@ -459,6 +525,10 @@ def evaluate_qwen4_strict_logp_gate(
         first_drift, layers, trace_reasons, selection_mismatches = find_first_drift(
             rollout_traces, actor_traces
         )
+        if (require_traces or require_release_profile) and not layers:
+            reasons.append(
+                "trace evidence missing: rollout_traces and actor_traces must be non-empty"
+            )
         reasons.extend(trace_reasons)
     except (KeyError, TypeError, ValueError) as exc:
         reasons.append(f"trace: {exc}")
@@ -499,13 +569,10 @@ def evaluate_rollout_logprob_diff_payload(
         )
     if "weight_version" not in payload:
         raise ValueError("payload missing required 'weight_version' provenance for strict gate")
-    active_mask = payload.get("response_mask")
-    if active_mask is None:
-        active_mask = payload.get("active_mask")
     return evaluate_qwen4_strict_logp_gate(
         rollout_logprobs=rollout_lp,
         actor_logprobs=actor_lp,
-        active_mask=active_mask,
+        active_mask=resolve_token_mask(payload),
         weight_version=payload["weight_version"],
         rollout_traces=payload.get("rollout_traces", ()),
         actor_traces=payload.get("actor_traces", ()),
@@ -590,6 +657,22 @@ def merge_gate_reports(reports: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     failure_reasons = [msg for r in reports for msg in r.get("failure_reasons", ())]
     ref_wv = reports[0]["weight_version"]
     ref_prec = reports[0].get("precision")
+    # The merge CLI also accepts saved JSON. Check its verdict against the evidence.
+    for rank_idx, r in enumerate(reports):
+        lp = r["logprobs"]
+        if type(r["passed"]) is not bool:
+            failure_reasons.append(f"rank {rank_idx} passed must be a boolean")
+        elif r["passed"]:
+            if (
+                type(lp["tokens_compared"]) is not int
+                or lp["tokens_compared"] <= 0
+                or type(lp["mismatch_count"]) is not int
+                or lp["mismatch_count"] != 0
+                or r.get("first_drift") is not None
+            ):
+                failure_reasons.append(f"rank {rank_idx} verdict contradicts its drift evidence")
+            _, _, errors = _check_provenance(r["weight_version"], r.get("precision"), False)
+            failure_reasons.extend(f"rank {rank_idx} {msg}" for msg in errors)
     for rank_idx, r in enumerate(reports[1:], start=1):
         if r["weight_version"] != ref_wv:
             failure_reasons.append(
@@ -600,7 +683,7 @@ def merge_gate_reports(reports: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
                 f"rank {rank_idx} precision mismatch: {r.get('precision')!r} != {ref_prec!r}"
             )
     return {
-        "passed": all(bool(r["passed"]) for r in reports) and not failure_reasons,
+        "passed": all(r["passed"] is True for r in reports) and not failure_reasons,
         "failure_reasons": failure_reasons,
         "weight_version": ref_wv,
         "precision": ref_prec,
@@ -632,7 +715,7 @@ def merge_gate_reports(reports: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "selection_mismatches": merged_sel,
         "per_rank": [
             {
-                "passed": bool(r["passed"]),
+                "passed": r["passed"] is True,
                 "mismatch_count": int(r["logprobs"]["mismatch_count"]),
                 "tokens_compared": int(r["logprobs"]["tokens_compared"]),
             }

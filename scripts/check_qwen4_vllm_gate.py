@@ -15,6 +15,7 @@ from rl_engine.validation.models.qwen4_strict_logp_gate import (
     evaluate_qwen4_strict_logp_gate,
     evaluate_rollout_logprob_diff_payload,
     merge_gate_reports,
+    resolve_token_mask,
 )
 
 
@@ -26,7 +27,7 @@ def _load_payload(path: Path) -> dict[str, Any]:
 
 def _reconcile_dump_meta(rollout: dict[str, Any], actor: dict[str, Any]) -> tuple[Any, Any, Any]:
     r_wv, a_wv = rollout.get("weight_version"), actor.get("weight_version")
-    r_mask, a_mask = rollout.get("active_mask"), actor.get("active_mask")
+    r_mask, a_mask = resolve_token_mask(rollout), resolve_token_mask(actor)
     r_prec, a_prec = rollout.get("precision_pair"), actor.get("precision_pair")
 
     for name, r_val, a_val in (
@@ -44,9 +45,7 @@ def _reconcile_dump_meta(rollout: dict[str, Any], actor: dict[str, Any]) -> tupl
         raise ValueError("rollout.pt and actor.pt are both missing 'weight_version'")
     if r_wv != a_wv:
         raise ValueError(f"rollout.pt and actor.pt weight_version disagree: {r_wv!r} != {a_wv!r}")
-    if r_mask is not None and not torch.equal(
-        torch.as_tensor(r_mask).cpu(), torch.as_tensor(a_mask).cpu()
-    ):
+    if r_mask is not None and not torch.equal(r_mask, a_mask):
         raise ValueError("rollout.pt and actor.pt active_mask disagree")
     if r_prec is not None and r_prec != a_prec:
         raise ValueError("rollout.pt and actor.pt precision_pair disagree")
