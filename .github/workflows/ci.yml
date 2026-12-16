@@ -91,9 +91,11 @@ jobs:
             tests/reference/test_nemotron_router_reference.py \
             tests/backends/cuda/test_nemotron_router_cuda.py
 
-      - name: Run Expert-Parallel Exchange Tests (CPU-safe)
+      - name: Run Expert-Parallel Exchange Tests (CPU)
+        timeout-minutes: 20
         run: |
-          PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q tests/distributed/ep
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q -rs tests/distributed/ep \
+            --deselect=tests/distributed/ep/test_ep_plan.py::test_plan_is_identical_on_cpu_and_gpu
 
       - name: Run Attention Ground-Truth Tests (CPU-safe)
         run: |

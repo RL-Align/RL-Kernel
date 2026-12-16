@@ -410,3 +410,14 @@ def test_stand_ins_do_not_depend_on_batching():
     assert torch.equal(bits(together), bits(alone))
     combined = fixed_order_combine(together, weights)
     assert combined.shape == (8, H)
+
+
+def test_f6b_pattern_detects_row_wraparound():
+    from tests.distributed.ep.check_ep_nemotron import Check
+
+    # Sample a row from every 16-bit period in the large pair transfer.
+    rows = torch.arange(0, 66577 * TOP_K, 1 << 16, dtype=torch.int32)
+    payload = Check.f6b_pattern(rows, 0)
+    assert payload.dtype == torch.int16
+    assert torch.unique(payload, dim=0).shape[0] == len(rows)
+    assert not torch.equal(payload, Check.f6b_pattern(rows, 1))

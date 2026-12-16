@@ -303,11 +303,15 @@ class Check:
         )
 
     @staticmethod
-    def f6b_pattern(rows, rank, device):
-        """Distinct per row and column, so a short or shifted copy cannot match."""
-        r = torch.arange(rows, dtype=torch.int32, device=device)[:, None] * 2689
-        c = torch.arange(H, dtype=torch.int32, device=device)[None, :]
-        return (r + c + rank * 31).to(torch.int16)
+    def f6b_pattern(row_ids, rank):
+        """Encode both halves of the row index across adjacent int16 lanes."""
+        rows = row_ids[:, None]
+        cols = torch.arange(H, dtype=torch.int32, device=rows.device)[None, :]
+        pattern = (rows * 2689 + cols).to(torch.int16)
+        # 2689 is odd, so even lanes preserve all 16 low bits. Tag the odd
+        # lanes with the high bits and the source rank for the >2 GiB case.
+        pattern[:, 1::2] += ((rows >> 16) + (rank << 8)).to(torch.int16)
+        return pattern
 
     def f6_scale(self):
         """Largest legal Nemotron load, all into one receiver, and a >2 GiB pair on the wire."""
@@ -342,7 +346,8 @@ class Check:
             rows = 66577 * TOP_K
             peer = self.rank ^ 1
             send_counts = [rows if r == peer else 0 for r in range(self.ep)]
-            payload = self.f6b_pattern(rows, self.rank, self.device)
+            row_ids = torch.arange(rows, device=self.device, dtype=torch.int32)
+            payload = self.f6b_pattern(row_ids, self.rank)
             output = torch.full_like(payload, -1)
             transport.all_to_all(
                 output.view(torch.bfloat16),
@@ -351,7 +356,7 @@ class Check:
                 send_counts,
             )
             del payload
-            expected = self.f6b_pattern(rows, peer, self.device)
+            expected = self.f6b_pattern(row_ids, peer)
             assert torch.equal(output, expected), "f6b: pair above 2 GiB"
             self.results["f6b_pair_above_2gib"] = {"pair_bytes": rows * H * 2}
         if self.args.backend == "nccl":
