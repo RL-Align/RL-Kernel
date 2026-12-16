@@ -6,3 +6,7 @@
 # Archived evidence and hash-pinned upstream fixtures keep exact raw bytes.
 reports/archive/** -text -whitespace
 tests/models/qwen4/fixtures/** -text -whitespace
+
+# Preserve QW4-19 raw measurements and the pinned upstream hook snapshot.
+reports/qw4-19/** -text -whitespace
+tests/integrations/engines/fixtures/gdn_1121.py.txt -text -whitespace
