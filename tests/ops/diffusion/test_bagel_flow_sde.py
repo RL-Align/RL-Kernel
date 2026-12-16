@@ -9,6 +9,7 @@ import torch
 from rl_engine.backends.extension import _C
 from rl_engine.ops.diffusion import BagelSDEStep, bagel_flow_sde_step_logp, bagel_shifted_schedule
 from rl_engine.reference.diffusion import BagelFlowSDEReference
+from rl_engine.validation.operators.operator_specs import _bagel_logp
 
 REPLAY_STEP = BagelSDEStep(0.75, 0.5, 0.7)
 fp64_reference = BagelFlowSDEReference.forward_fp64
@@ -193,3 +194,67 @@ class TestBAGELCUDA:
         for captured, eager in zip(outputs, run(), strict=True):
             for captured_output, eager_output in zip(captured, eager, strict=True):
                 _bits_equal(captured_output, eager_output)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_checker_preserves_score_gradient_and_checks_action(dtype):
+    sample = torch.ones(2, 3, 64, requires_grad=True)
+    logp = sample.to(dtype).sum(dim=(1, 2))
+    action = torch.zeros_like(sample, dtype=dtype)
+
+    def check(outputs):
+        return _bagel_logp(lambda **kwargs: outputs, dtype=dtype)(sample=sample)
+
+    score = check((action, logp))
+    assert score is logp
+    torch.testing.assert_close(torch.autograd.grad(score.sum(), sample)[0], torch.ones_like(sample))
+    with pytest.raises(TypeError, match="tuple"):
+        check(logp)
+    with pytest.raises(TypeError, match="tuple"):
+        check((action, logp, logp))
+    with pytest.raises(TypeError, match="action"):
+        check((None, logp))
+    for bad in (
+        action[:, :1],
+        action.half(),
+        action.to("meta"),
+        action.clone().requires_grad_(),
+        torch.full_like(action, torch.nan),
+    ):
+        with pytest.raises(ValueError, match="action"):
+            check((bad, logp))
+    with pytest.raises(ValueError, match="logp"):
+        check((action, logp[:, None]))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_checker_validates_replay_values_padding_and_storage(dtype):
+    sample = torch.zeros(2, 3, 64)
+    observed = torch.ones_like(sample)
+    observed[0, 0, 0] = -0.0
+    observed[1, 1:] = torch.nan
+    logp = torch.zeros(2, dtype=dtype)
+
+    def check(action, source, lengths=None):
+        score = _bagel_logp(lambda **kwargs: (action, logp), dtype=dtype)
+        return score(sample=sample, observed_next=source, valid_tokens=lengths)
+
+    correct = observed.to(dtype).clone()
+    correct[1, 1:] = 0
+    assert check(correct, observed, (3, 1)) is logp
+    padded = correct.clone()
+    padded[1, 1:] = 1
+    wrong_sign = correct.clone()
+    wrong_sign[0, 0, 0] = 0.0
+    for bad in (torch.zeros_like(correct), padded, wrong_sign):
+        with pytest.raises(ValueError, match="replay action"):
+            check(bad, observed, (3, 1))
+
+    # The offset view has a different data pointer but still aliases the input storage.
+    storage = torch.ones(sample.numel() + 1, dtype=dtype)
+    source = storage[:-1].view_as(sample)
+    alias = storage[1:].view_as(sample)
+    assert check(alias.clone(), source) is logp
+    for bad in (source, alias):
+        with pytest.raises(ValueError, match="independent storage"):
+            check(bad, source)

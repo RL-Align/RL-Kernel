@@ -362,14 +362,52 @@ class _LogpSM90CandidateAdapter:
 
 def _bagel_logp(
     op: Callable[..., tuple[torch.Tensor, torch.Tensor]],
+    *,
+    dtype: torch.dtype,
 ) -> Callable[..., torch.Tensor]:
     """Expose the differentiable score to the operator checker."""
 
     def score(**inputs) -> torch.Tensor:
+        observed = inputs.get("observed_next")
+        expected = None
+        if observed is not None:
+            # Snapshot before calling the operator so an in-place write cannot hide drift.
+            expected = observed.detach().to(dtype=dtype, copy=True)
+            if inputs.get("valid_tokens") is not None:
+                lengths = torch.as_tensor(inputs["valid_tokens"], device=expected.device)
+                positions = torch.arange(expected.shape[1], device=expected.device)
+                padding = positions[None, :] >= lengths[:, None]
+                expected.masked_fill_(padding.unsqueeze(-1), 0)
         outputs = op(**inputs)
-        if not isinstance(outputs, tuple):
+        if not isinstance(outputs, tuple) or len(outputs) != 2:
             raise TypeError("BAGEL SDE must return an (action, logp) tuple")
-        _, logp = outputs
+        action, logp = outputs
+        sample = inputs["sample"]
+        for name, value, shape in (
+            ("action", action, sample.shape),
+            ("logp", logp, sample.shape[:1]),
+        ):
+            if not isinstance(value, torch.Tensor):
+                raise TypeError(f"BAGEL SDE {name} must be a tensor")
+            if value.shape != shape or value.dtype != dtype or value.device != sample.device:
+                raise ValueError(
+                    f"BAGEL SDE {name} expected {shape}, {dtype}, {sample.device}, "
+                    f"got {value.shape}, {value.dtype}, {value.device}"
+                )
+        if action.requires_grad or not torch.isfinite(action).all():
+            raise ValueError("BAGEL SDE action must be detached and finite")
+        if any(
+            isinstance(value, torch.Tensor)
+            and action.untyped_storage().data_ptr() == value.untyped_storage().data_ptr()
+            for value in inputs.values()
+        ):
+            raise ValueError("BAGEL SDE action must have independent storage")
+        if expected is not None:
+            bits = torch.int32 if dtype == torch.float32 else torch.int64
+            if not torch.equal(action.contiguous().view(bits), expected.contiguous().view(bits)):
+                raise ValueError(
+                    "BAGEL SDE replay action must match observed_next with zero padding"
+                )
         return logp
 
     return score
@@ -386,7 +424,7 @@ def make_operator_case(
     gold_op = _load_object(spec.gold_path)()
     gold_fn = getattr(gold_op, spec.gold_method)
     if args.op == "bagel_flow_sde_step_logp":
-        gold_fn = _bagel_logp(gold_fn)
+        gold_fn = _bagel_logp(gold_fn, dtype=torch.float64)
     return OperatorCase(
         name=f"{args.op}-{dtype}-{operator_shape_name(args.op, args)}",
         op_class=spec.op_class,
@@ -406,7 +444,7 @@ def make_candidate(args: argparse.Namespace) -> CandidateSpec:
         if args.op == "logp" and candidate_name == "cuda-sm90":
             candidate_op = _LogpSM90CandidateAdapter(candidate_op)
         elif args.op == "bagel_flow_sde_step_logp":
-            candidate_op = _bagel_logp(candidate_op)
+            candidate_op = _bagel_logp(candidate_op, dtype=torch.float32)
         return CandidateSpec(
             name=f"{candidate_name}-{args.op}",
             backend=candidate_name,
