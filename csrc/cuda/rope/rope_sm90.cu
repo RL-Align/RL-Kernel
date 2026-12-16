@@ -81,6 +81,12 @@ torch::Tensor rope_apply_sm90(
   const at::cuda::OptionalCUDAGuard device_guard(device_of(x));
   auto out = torch::empty_like(x);
 
+  // An empty batch (n_rows == 0) would otherwise launch <<<0, threads>>>, an
+  // invalid grid that leaves a sticky CUDA error pending. Nothing to rotate.
+  if (n_rows == 0) {
+    return out;
+  }
+
   const int64_t total = n_rows * static_cast<int64_t>(half);
   const int threads = 256;
   const int64_t blocks = (total + threads - 1) / threads;
