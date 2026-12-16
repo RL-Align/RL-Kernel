@@ -555,15 +555,25 @@ class TorchDistributedDeterministicCollective:
             if local_error is not None:
                 raise local_error
             return
+        local_state = (
+            self.max_size_bytes,
+            -1 if self.max_workspace_bytes is None else self.max_workspace_bytes,
+            local_error is None,
+        )
         states: list[Any] = [None] * self.world_size
-        dist.all_gather_object(states, (self.max_size_bytes, local_error is None), group=self.group)
+        dist.all_gather_object(states, local_state, group=self.group)
         if local_error is not None:
             raise local_error
-        if not all(valid for _, valid in states):
+        if not all(valid for _, _, valid in states):
             raise ValueError("invalid deterministic collective construction on a rank")
-        capacities = [capacity for capacity, _ in states]
-        if any(capacity != self.max_size_bytes for capacity in capacities):
-            raise ValueError(f"all ranks must use the same max_size_bytes; got {capacities}")
+        size_caps = [capacity for capacity, _, _ in states]
+        if any(peer_capacity != self.max_size_bytes for peer_capacity in size_caps):
+            raise ValueError(f"all ranks must use the same max_size_bytes; got {size_caps}")
+        ws_caps = [None if ws == -1 else ws for _, ws, _ in states]
+        if any(peer_ws != self.max_workspace_bytes for peer_ws in ws_caps):
+            raise ValueError(
+                f"all ranks must use the same max_workspace_bytes; got {ws_caps}"
+            )
 
     def _all_gather_transport(
         self,

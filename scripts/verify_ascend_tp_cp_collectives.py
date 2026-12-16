@@ -232,7 +232,6 @@ def _worker(
                 [
                     "hccl_transport_time_ms",
                     "bounded_gather_workspace_bytes",
-                    "npu_peak_memory_bytes",
                     "chunked_vs_cpu_oracle_bitwise_equality",
                     "synthetic_vocab_parallel_logprob_parity",
                     "cp_attention_lse_merge_bitwise_parity",
@@ -247,7 +246,10 @@ def _worker(
                 ]
             ),
             "npu_only_acceptance_remaining": (
-                ["end_to_end_qwen36_trainer_vs_rollout_logprob_parity"]
+                [
+                    "real_npu_peak_memory_via_torch_npu_max_memory_allocated",
+                    "end_to_end_qwen36_trainer_vs_rollout_logprob_parity",
+                ]
                 if use_npu
                 else [
                     "real_ascend_hccl_sync_and_transport_time",
@@ -261,12 +263,15 @@ def _worker(
             "max_workspace_bytes": max_workspace_bytes,
             "configs": [],
         }
+        npu_peak_measured = False
         tp_sizes = [ws for ws in (1, 2, 4, 8) if ws <= world_size]
         groups = {tp: dist.new_group(ranks=list(range(tp))) for tp in tp_sizes}
 
         for tp_size in tp_sizes:
             group = groups[tp_size]
             if rank < tp_size:
+                if use_npu and device.type == "npu":
+                    torch.npu.reset_peak_memory_stats(device)
                 with AscendDeterministicCollective(
                     group=group,
                     device=device,
@@ -448,26 +453,46 @@ def _worker(
                         f"(atol={cp_tol.lse_atol}, rtol={cp_tol.lse_rtol})"
                     )
 
+                    config_npu_peaks: list[int] | None = None
+                    if use_npu and device.type == "npu":
+                        torch.npu.synchronize(device)
+                        local_peak = int(torch.npu.max_memory_allocated(device))
+                        gathered_peaks: list[int | None] = [None] * tp_size
+                        dist.all_gather_object(gathered_peaks, local_peak, group=group)
+                        config_npu_peaks = [int(p) for p in gathered_peaks if p is not None]
+                        npu_peak_measured = True
+
                     if g_rank == 0:
-                        report["configs"].append(
-                            {
-                                "tp_world_size": tp_size,
-                                "provenance": prov.to_dict(),
-                                "accounting": coll.accounting.summary(),
-                                "cp_merge_verification": {
-                                    "transport_bit_mismatch": transport_bit_mismatch,
-                                    "same_device_bit_mismatch": same_device_bit_mismatch,
-                                    "cross_rank_bit_mismatch": cross_rank_bit_mismatch,
-                                    "repeat_bit_mismatch": repeat_bit_mismatch,
-                                    "max_abs_diff_out": max_abs_diff_out,
-                                    "max_abs_diff_lse": max_abs_diff_lse,
-                                    "accuracy_tolerance": cp_tol.to_dict(),
-                                },
-                            }
-                        )
+                        config_entry: dict[str, Any] = {
+                            "tp_world_size": tp_size,
+                            "provenance": prov.to_dict(),
+                            "accounting": coll.accounting.summary(),
+                            "cp_merge_verification": {
+                                "transport_bit_mismatch": transport_bit_mismatch,
+                                "same_device_bit_mismatch": same_device_bit_mismatch,
+                                "cross_rank_bit_mismatch": cross_rank_bit_mismatch,
+                                "repeat_bit_mismatch": repeat_bit_mismatch,
+                                "max_abs_diff_out": max_abs_diff_out,
+                                "max_abs_diff_lse": max_abs_diff_lse,
+                                "accuracy_tolerance": cp_tol.to_dict(),
+                            },
+                        }
+                        if config_npu_peaks is not None:
+                            config_entry["npu_peak_memory_bytes"] = max(config_npu_peaks)
+                            config_entry["per_rank_npu_peak_memory_bytes"] = config_npu_peaks
+                        report["configs"].append(config_entry)
             dist.barrier()
 
         if rank == 0:
+            if npu_peak_measured and report["configs"]:
+                report["npu_peak_memory_bytes"] = max(
+                    int(cfg["npu_peak_memory_bytes"]) for cfg in report["configs"]
+                )
+                report["measured_in_this_run"].append("npu_peak_memory_bytes")
+                remaining = report["npu_only_acceptance_remaining"]
+                peak_item = "real_npu_peak_memory_via_torch_npu_max_memory_allocated"
+                if peak_item in remaining:
+                    remaining.remove(peak_item)
             result_queue.put(report)
     finally:
         dist.destroy_process_group()
