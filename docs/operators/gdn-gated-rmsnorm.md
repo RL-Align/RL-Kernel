@@ -20,7 +20,8 @@ y = gdn_gated_rmsnorm(x, z, weight, eps=1e-6)
 
 Inputs share a device. `HV` is the positive local value-head count, with
 `HV=32` in the unsharded Qwen4 geometry. Strided projection slices are accepted
-and materialized as needed. At `T=0`, forward and backward skip the row
+and materialized as needed. Lazy negative views are resolved before provider
+execution. At `T=0`, forward and backward skip the row
 kernels. The output and activation gradients are empty. Backward materializes
 the zero weight gradient with `zeros_like(weight)`, which may enqueue device
 work on CUDA or HIP.
@@ -30,13 +31,18 @@ work on CUDA or HIP.
 | Device | Implementation | Validation status |
 | --- | --- | --- |
 | CPU | PyTorch provider | Local forward and first-order backward checks |
-| NVIDIA CUDA | `_C.rmsnorm_gated_forward` and `_C.rmsnorm_gated_backward_dx` | H100 qualification pending |
-| AMD ROCm | ROCm Triton gated kernels with shared RMSNorm row statistics | gfx950 qualification pending |
+| NVIDIA CUDA | `_C.rmsnorm_gated_forward` and `_C.rmsnorm_gated_backward_dx` | H100 NVL pre-qualified at `9aa341ec` |
+| AMD ROCm | ROCm Triton gated kernels with shared RMSNorm row statistics | MI350X pre-qualified at `9aa341ec` |
+
+The final staging candidate requires qualification on both targets.
+[Historical target evidence](https://github.com/hongleng/RL-Kernel/releases/tag/evidence-qw4-mi350x-20261214)
 
 PyTorch HIP tensors use the CUDA device type, so the entry point checks for HIP
 before selecting native CUDA. The requested provider must be available.
 Native CUDA requires gated ABI 3 and accepts up to `2**31 - 1` elements in
 `x` for 32-bit row offsets. Device row kernels run on the current stream.
+CUDA records whether the ordered weight fold used the native extension or
+the ATen fallback. CUDA qualification requires tracing the native fold.
 
 ## Numerics
 
@@ -112,7 +118,9 @@ and identify any device work from zeroing the weight gradient separately.
 To capture an execution trace and a sidecar tied to the checker JSON, run
 `python -m tools.validation.operators.check_qw4_15 --backend cuda --out artifacts/gated-check`.
 Use `--backend triton` on ROCm. Pass `--fixture` with the same saved CPU
-`fixture.pt` on both devices for a cross-platform comparison.
+`fixture.pt` on both devices for a cross-platform comparison. Use a fresh
+output directory for each replay. This command checks one fixture. Full
+qualification also requires the locked test matrix and batch phase receipts.
 
 ## Performance notes
 
@@ -126,5 +134,5 @@ python -m benchmarks.operators.linear_attn.benchmark_gdn_gated_rmsnorm \
 Qualification uses 128 channels, 32 value heads and token counts 0, 1, 63,
 64, 65 and 257. ROCm folds dW in one Triton launch, with columns in parallel
 and FP32 additions in ascending token/head order. Verify launch count and
-latency on MI350X or MI355X. Device performance measurements and FLA/vLLM
-comparisons are pending.
+latency on MI350X or MI355X for the final staging candidate. The historical
+qualification archive includes device measurements for the frozen candidate.

@@ -235,17 +235,6 @@ def main() -> int:
 
         lanes = case.sample_lanes
 
-        extra = ""
-        if case.name in ("uniform-one", "uniform-one-hi", "extreme-radial"):
-            rms = (case.x.square().mean(dim=-1, keepdim=True) + case.eps).sqrt()
-            stable = ((((case.dy * 0.5) / rms) / rms) / rms) * case.eps
-            stable_gold = torch.allclose(stable, gold, atol=tol.atol, rtol=tol.rtol)
-            stable_oracle = torch.allclose(stable.double(), oracle, atol=tol.atol, rtol=tol.rtol)
-            gold_oracle = torch.allclose(gold.double(), oracle, atol=tol.atol, rtol=tol.rtol)
-            extra = (
-                f" stable_fp32={_sample(stable, lanes)} stable_gold_pass={stable_gold}"
-                f" stable_oracle_pass={stable_oracle} gold_oracle_pass={gold_oracle}"
-            )
         print(
             f"case={case.name} classification={case.classification}"
             f" gradient={case.gradient or 'none'}"
@@ -257,7 +246,7 @@ def main() -> int:
             f" candidate={_sample(candidate, lanes)} registered_gold={_sample(gold, lanes)}"
             f" math_oracle={_sample(oracle, lanes)}"
             f" gold_max_abs={_max_abs(candidate, gold):.9e}"
-            f" oracle_max_abs={_max_abs(candidate, oracle):.9e}{extra}"
+            f" oracle_max_abs={_max_abs(candidate, oracle):.9e}"
         )
 
     print(f"qualification_failed_cases={failed_cases}")
