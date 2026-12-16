@@ -1575,7 +1575,8 @@ def build_ep_dispatch_plan(
             per_rank_route_digests=per_rank_route_digests,
         )
         plan.verify_invariants()
-    except EPPlanError as exc:
+    except Exception as exc:
+        plan = None
         if err_code == _ERR_NONE:
             err_code = _ERR_PLAN_INVARIANT
         err_detail = str(exc)
@@ -1632,7 +1633,7 @@ def dispatch(
         else:
             try:
                 plan.verify_invariants()
-            except EPPlanError as exc:
+            except Exception as exc:
                 err_code = _ERR_PLAN_INVARIANT
                 err_detail = str(exc)
 
@@ -1756,7 +1757,7 @@ def return_and_combine(
         else:
             try:
                 plan.verify_invariants()
-            except EPPlanError as exc:
+            except Exception as exc:
                 err_code = _ERR_PLAN_INVARIANT
                 err_detail = str(exc)
 
