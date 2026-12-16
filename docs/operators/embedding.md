@@ -162,13 +162,37 @@ id must be inside the real vocabulary. A masked position emits zero and contribu
 no weight gradient, even when its id is negative or points into the padded tail.
 An active id of zero gathers row zero normally.
 
-Each rank gathers its owned rows and fills other positions with zero. An all-reduce
-on the bytes copies each owner's row to all ranks, preserving the weight dtype and
-bit pattern. Backward expects replicated upstream gradients. Each rank groups its
-local ids and accumulates repeated-token gradients in flattened token order in FP32,
-then casts once to the weight dtype. The weight gradient stays on the owning rank.
+Each rank keeps one slot per input position. For example, with two shards
+`[0, 4)` and `[4, 8)`, global ids `[6, 2, 6]` map to `[-1, 2, -1]` on rank 0
+and `[2, -1, 2]` on rank 1. A local id of `-1` produces an all-zero byte pattern.
+For each active position exactly one rank supplies the row, so summing the bytes
+copies that row to every rank and preserves signed zeros and NaN payloads.
 
-Run the TP=1 and TP=2 parity tests with:
+Backward expects replicated upstream gradients. In the example, rank 1 adds
+the gradients at positions 0 and 2 to its local row 2. Each owner accumulates
+in flattened token order from positive zero in FP32 and casts once to the weight
+dtype. The weight gradient stays on the owning rank.
+
+The registry selects a concrete operator. Each constructor supplies its family
+and local kernels to the shared `VocabParallelEmbeddingOp`.
+
+| Registered operator | Local kernels | Implementation |
+|---|---|---|
+| `PyTorchVocabParallelEmbeddingOp` | `PyTorchKernels` | `rl_engine/reference/embedding/vocab_parallel_embedding.py` |
+| `TritonVocabParallelEmbeddingOp` | `TritonKernels` | `rl_engine/backends/shared/triton/embedding/vocab_parallel_embedding.py` |
+
+Both operators use the same `forward`. It validates and flattens the inputs,
+maps global ids to local rows, calls `_VocabParallelEmbedding.apply`, and
+restores the output shape. The autograd function owns TP communication and
+uses the two methods of `VocabParallelEmbeddingKernels`. It calls `lookup_local`
+in forward and saves the matching `reduce_local_grad_weight` for backward.
+
+The Triton forward reads the local shard using its strides. Backward stably
+sorts local ids and uses the original token positions to read gradients directly.
+Only the first position of each owned id in the sorted list writes its gradient
+tile.
+
+Run the TP=1 and TP=2 parity tests from the repository root.
 
 ```bash
 python -m pytest -q tests/distributed/tp/test_vocab_parallel_embedding.py
@@ -184,9 +208,9 @@ torchrun --standalone --nproc-per-node=2 -m benchmarks.distributed.benchmark_voc
   --warmup 30 --iterations 100 --output artifacts/vocab-embedding-tp2.json
 ```
 
-MUSA selects the PyTorch implementation pending hardware validation. Use
-`--device musa --backend triton` to compare the shared Triton candidate against
-PyTorch on the same MUSA devices. On ROCm use `--device cuda`. The benchmark
+ROCm and MUSA default to PyTorch. To compare the shared Triton candidate with
+PyTorch, use `--device cuda --backend triton` on ROCm or
+`--device musa --backend triton` on MUSA. The benchmark
 checks output and local weight gradient parity before timing. Providers alternate
 order, and each latency sample includes the slowest rank. Backward-only timing
 reuses a prepared graph. The JSON includes raw millisecond samples, their median

@@ -4,6 +4,7 @@
 """Compare TP embedding activations and per-rank weight gradients to a dense oracle."""
 
 from datetime import timedelta
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -11,7 +12,12 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from rl_engine.contracts.operators.logprob import ShardingSpec
+from rl_engine.ops.embedding.vocab_parallel_embedding import VocabParallelEmbeddingOp
 from rl_engine.platforms.device import is_musa_available
+from rl_engine.reference.embedding.vocab_parallel_embedding import (
+    PyTorchKernels,
+    PyTorchVocabParallelEmbeddingOp,
+)
 from rl_engine.runtime.registry import kernel_registry
 
 
@@ -57,7 +63,9 @@ def _check_lookup(op, rank, bounds, real_vocab, hidden, dtype, device, group):
     out = op(inputs, weight, sharding=spec, tp_group=group, token_mask=active)
     assert out.shape == expected.shape and out.dtype == dtype
     assert torch.equal(out.cpu().view(torch.uint8), expected.view(torch.uint8))
-    out.backward(dy.to(device))
+    # Make the hidden axis strided while keeping the token axes flattenable.
+    upstream = dy.to(device).movedim(-1, 0).contiguous().movedim(0, -1)
+    out.backward(upstream)
     assert torch.equal(
         weight.grad.cpu().contiguous().view(torch.uint8),
         expected_dw[start:end].to(dtype).view(torch.uint8),
@@ -99,10 +107,56 @@ def _check_lookup(op, rank, bounds, real_vocab, hidden, dtype, device, group):
         )
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"], ids=["cpu", "rocm"])
+def test_pytorch_backend_binding(device, monkeypatch):
+    # ROCm also exposes devices as "cuda". Exercise its PyTorch default on any host.
+    if device == "cuda":
+        monkeypatch.setattr(torch.version, "hip", "6.3")
+    op = kernel_registry.get_op("vocab_parallel_embedding", device=device)
+    assert isinstance(op, PyTorchVocabParallelEmbeddingOp)
+    assert op.family == "pytorch"
+    assert op.kernels is PyTorchKernels
+
+
+def test_cuda_triton_backend_binding(monkeypatch):
+    pytest.importorskip("triton.runtime.jit")
+    from rl_engine.backends.shared.triton.embedding.vocab_parallel_embedding import (
+        TritonKernels,
+        TritonVocabParallelEmbeddingOp,
+    )
+
+    monkeypatch.setattr(torch.version, "hip", None)
+    op = kernel_registry.get_op("vocab_parallel_embedding", device="cuda")
+    assert isinstance(op, TritonVocabParallelEmbeddingOp)
+    assert op.family == "triton"
+    assert op.kernels is TritonKernels
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 def test_tp1_matches_dense(dtype):
     op = kernel_registry.get_op("vocab_parallel_embedding", device="cpu")
     _check_lookup(op, 0, ((0, 12),), 9, 7, dtype, torch.device("cpu"), None)
+
+
+def test_backward_uses_kernels_selected_in_forward():
+    kernels = Mock(wraps=PyTorchKernels)
+    op = VocabParallelEmbeddingOp(family="test", kernels=kernels)
+    weight = torch.ones(2, 3, requires_grad=True)
+    output = op(
+        torch.tensor([[1, 0, 1]]),
+        weight,
+        sharding=ShardingSpec(0, 1, ((0, 2),), 2, 2),
+        token_mask=torch.tensor([[True, False, True]]),
+    )
+    # Rebinding the operator must leave an outstanding autograd graph intact.
+    op.kernels = PyTorchKernels
+    output.sum().backward()
+
+    kernels.lookup_local.assert_called_once()
+    kernels.reduce_local_grad_weight.assert_called_once()
+    for action in (kernels.lookup_local, kernels.reduce_local_grad_weight):
+        assert action.call_args.args[0].tolist() == [1, -1, 1]
+    assert weight.grad.tolist() == [[0.0] * 3, [2.0] * 3]
 
 
 @pytest.mark.parametrize("kind", ["cuda", "musa"])
@@ -118,6 +172,9 @@ def test_accelerator_tp1_matches_dense_and_restores_device(kind):
     for dtype in (torch.float32, torch.float16, torch.bfloat16):
         _check_lookup(op, 0, ((0, 12),), 9, 7, dtype, device, None)
         assert api.current_device() == current
+    # Cross both Triton tile boundaries with only one live column in the tail.
+    _check_lookup(op, 0, ((0, 12),), 9, 1025, torch.bfloat16, device, None)
+    assert api.current_device() == current
 
 
 def test_cpu_grad_weight_seeds_each_token_once():
@@ -214,7 +271,8 @@ def test_tp2_matches_dense(kind, backend_override, tmp_path):
 
 
 def test_invalid_inputs():
-    op = kernel_registry.get_op("vocab_parallel_embedding", device="cpu")
+    kernels = Mock()
+    op = VocabParallelEmbeddingOp(family="test", kernels=kernels)
     spec = ShardingSpec(0, 1, ((0, 6),), 5, 6)
     weight = torch.ones(6, 3)
     for invalid in (-1, 5, 6):
@@ -230,3 +288,4 @@ def test_invalid_inputs():
         op(torch.tensor([0]), weight, sharding=spec, token_mask=torch.ones(1))
     with pytest.raises(ValueError, match="shape and device"):
         op(torch.tensor([0]), weight, sharding=spec, token_mask=torch.ones(1, 1, dtype=torch.bool))
+    kernels.lookup_local.assert_not_called()

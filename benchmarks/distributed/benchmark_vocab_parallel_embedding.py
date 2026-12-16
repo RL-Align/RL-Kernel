@@ -15,8 +15,8 @@ import torch
 import torch.distributed as dist
 
 from rl_engine.contracts.operators.logprob import ShardingSpec
-from rl_engine.ops.embedding.vocab_parallel_embedding import VocabParallelEmbeddingOp
 from rl_engine.platforms.device import is_musa_available
+from rl_engine.reference.embedding.vocab_parallel_embedding import PyTorchVocabParallelEmbeddingOp
 from rl_engine.runtime.registry import kernel_registry
 
 
@@ -102,7 +102,7 @@ def _measure(steps, device, world, warmup, iterations):
 
 
 def _benchmark(args, device, rank, world, sharding, group):
-    reference = VocabParallelEmbeddingOp()
+    reference = PyTorchVocabParallelEmbeddingOp()
     selected = kernel_registry.get_op("vocab_parallel_embedding", device=device)
     if args.backend == "triton":
         from rl_engine.backends.shared.triton.embedding.vocab_parallel_embedding import (

@@ -212,7 +212,7 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
     TRITON_EMBEDDING = "rl_engine.kernels.ops.triton.linear.embedding.TritonEmbeddingOp"
     PYTORCH_NATIVE_EMBEDDING = "rl_engine.kernels.ops.pytorch.linear.embedding.NativeEmbeddingOp"
     PYTORCH_VOCAB_PARALLEL_EMBEDDING = (
-        "rl_engine.ops.embedding.vocab_parallel_embedding.VocabParallelEmbeddingOp"
+        "rl_engine.reference.embedding.vocab_parallel_embedding.PyTorchVocabParallelEmbeddingOp"
     )
     TRITON_VOCAB_PARALLEL_EMBEDDING = (
         "rl_engine.backends.shared.triton.embedding.vocab_parallel_embedding."
