@@ -636,3 +636,47 @@ def test_split_decode_reuses_workspace_with_empty_rows(backend, monkeypatch):
         assert _same(
             ops.global_gated_attention_paged(*args, schedule=schedule, **kwargs), reference
         )
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_paged_rejects_unsupported_device_before_validation(backend, monkeypatch):
+    q, k, v, gate, _, cu = _inputs([1])
+    kc, vc, table = _paged_setup(backend, k, v, 1, seed=3)
+    table[0, 0] = -1
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (7, 5))
+    with pytest.raises(ValueError, match="SM80"):
+        ops.global_gated_attention_paged(
+            q,
+            gate,
+            kc,
+            vc,
+            cu_seqlens_q=cu,
+            block_table=table,
+            seq_lens=cu[1:],
+            max_seqlen_q=1,
+            backend=backend,
+        )
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs a non-current GPU")
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_paged_uses_input_device(backend):
+    current = torch.cuda.current_device()
+    other = (current + 1) % torch.cuda.device_count()
+    with torch.cuda.device(other):
+        q, k, v, gate, _, cu = _inputs([1])
+        kc, vc, table = _paged_setup(backend, k, v, 1, seed=3)
+        want = ops.global_gated_attention_forward(q, k, v, gate, cu, 1, backend=backend).y
+    got = ops.global_gated_attention_paged(
+        q,
+        gate,
+        kc,
+        vc,
+        cu_seqlens_q=cu,
+        block_table=table,
+        seq_lens=cu[1:],
+        max_seqlen_q=1,
+        backend=backend,
+    )
+    assert torch.cuda.current_device() == current
+    assert got.device == q.device and _same(got, want)
