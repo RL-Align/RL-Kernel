@@ -34,7 +34,6 @@ nav:
       - operators/sampling.md
       - operators/det-gemm.md
       - operators/embedding.md
-      - operators/qwen4-ple-hash.md
       - operators/dsv4-moe.md
       - operators/fp8-group-quant.md
       - operators/stable-topk.md
