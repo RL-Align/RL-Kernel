@@ -603,6 +603,24 @@ torch::Tensor deterministic_rope_apply_token_major_rocm(
 #endif
 
 #if !defined(USE_ROCM)
+// Muse Glimmer gated attention (RFC #501 F4), NVIDIA PTX only.
+std::vector<torch::Tensor> gated_attention_forward(
+    torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor gate,
+    torch::Tensor cu_seqlens_q, torch::Tensor seqlen_k, torch::optional<torch::Tensor> kv_start,
+    torch::optional<torch::Tensor> block_table, torch::optional<torch::Tensor> seq_of_token,
+    int64_t max_seqlen_q, int64_t max_seqlen_k, bool split, bool save_aux, double scale_log2,
+    double log2e);
+std::vector<torch::Tensor> gated_attention_backward(
+    torch::Tensor dy, torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor gate,
+    torch::Tensor ob, torch::Tensor lse, torch::Tensor cu_seqlens, int64_t max_seqlen,
+    double scale_log2, double sm_scale, double log2e);
+torch::Tensor gated_attention_check_pages(torch::Tensor cu, torch::Tensor lens,
+                                          torch::Tensor table, int64_t pages);
+void gated_attention_write_kv_cache(torch::Tensor k, torch::Tensor v, torch::Tensor k_cache,
+                                    torch::Tensor v_cache, torch::Tensor slot_mapping);
+#endif
+
+#if !defined(USE_ROCM)
 // Prefix-Shared Attention Declarations & Wrappers (NVIDIA PTX only).
 
 void prefix_shared_attention_forward(
@@ -899,6 +917,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("swiglu_packed_backward", &swiglu_packed_backward,
           "Batch-invariant SwiGLU backward for [rows, 2 * intermediate]");
 
+#if !defined(USE_ROCM)
+    // Muse Glimmer gated attention (RFC #501 F4)
+    m.def("gated_attention_forward", &gated_attention_forward,
+          "Muse Glimmer strict gated attention forward (y, O_b, lse2)");
+    m.def("gated_attention_backward", &gated_attention_backward,
+          "Muse Glimmer strict gated attention backward (dq, dk, dv, dgate)");
+    m.def("gated_attention_check_pages", &gated_attention_check_pages,
+          "Pack query offsets, KV lengths and per-sequence page validation flags");
+    m.def("gated_attention_write_kv_cache", &gated_attention_write_kv_cache,
+          "Copy K/V rows into the paged cache by slot");
+#endif
     // Deterministic standard-softmax attention (issue #147)
     m.def(
         "deterministic_attention_forward",
