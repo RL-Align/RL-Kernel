@@ -382,7 +382,8 @@ def test_production_route_rejects_rlkernel_provider_configuration(monkeypatch):
     assert "logp" not in integration.readback()["operators"]
 
 
-def test_installed_megatron_route_receives_shared_inputs(monkeypatch):
+@pytest.mark.parametrize("npu_available", [False, True])
+def test_installed_megatron_route_receives_shared_inputs(monkeypatch, npu_available):
     from rl_engine.integrations.common.training_logp import (
         TrainingLogpInputs,
         compute_training_logp,
@@ -412,12 +413,24 @@ def test_installed_megatron_route_receives_shared_inputs(monkeypatch):
     monkeypatch.setattr(runtime, "compute_training_logp", score)
     monkeypatch.setattr(runtime, "LinearLogpWrapper", lambda: scorer)
     monkeypatch.setattr(runtime, "_patch_layer_alignment_diagnostics", lambda: None)
-    monkeypatch.setattr(runtime, "_patch_strict_logp_output_layer", lambda: None)
+    patches = []
+    monkeypatch.setattr(runtime, "_npu_available", lambda: npu_available)
+    monkeypatch.setattr(runtime, "_patch_npu_logp", lambda: patches.append("npu"))
+    monkeypatch.setattr(runtime, "_patch_strict_logp_output_layer", lambda: patches.append("gpu"))
     clear_active_integration("megatron")
     try:
-        runtime.install_megatron_integration(
+        integration = runtime.install_megatron_integration(
             IntegrationPlan.from_case_ids(logp="R/R"), attention_classes=(), ffn_classes=()
         )
+        assert patches == ["npu" if npu_available else "gpu"]
+        expected_hook = (
+            "megatron.core.models.gpt.gpt_model.GPTModel.output_layer,"
+            "megatron.core.tensor_parallel.vocab_parallel_cross_entropy"
+            if npu_available
+            else "rl_engine.integrations.common.training_logp.compute_training_logp,"
+            "megatron.core.transformer.linear_cross_entropy.LinearCrossEntropyModule.forward"
+        )
+        assert integration.readback()["installed_hooks"]["logp"] == expected_hook
         request = _structural_request()
         result = provider(request)
         assert observed[0].hidden is request.context.hidden
