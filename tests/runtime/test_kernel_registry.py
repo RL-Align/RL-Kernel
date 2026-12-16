@@ -135,3 +135,10 @@ def test_hardware_priority_skips_unavailable_cuda(monkeypatch):
     monkeypatch.setattr(registry_module.torch.cuda, "get_device_capability", probe)
     KernelRegistry()
     assert calls == []
+
+
+def test_gdn_gated_rmsnorm_rejects_unsupported_registry_device():
+    registry = registry_module.KernelRegistry()
+    assert registry.get_op("gdn_gated_rmsnorm", device="cpu").family == "pytorch"
+    with pytest.raises(RuntimeError, match="requires a CPU, CUDA or HIP device"):
+        registry.get_op("gdn_gated_rmsnorm", device="meta")

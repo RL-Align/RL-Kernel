@@ -350,3 +350,31 @@ def test_gate_parameter_contributions_follow_canonical_token_keys(dtype):
         session.validate_complete()
         _assert_same_bits(folded, torch.full_like(folded, value))
         _assert_same_bits(folded.to(dtype), want)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("op", ["gates", "qk"])
+def test_preprocessing_accepts_lazy_negative_views(dtype, op):
+    generator = torch.Generator().manual_seed(923)
+    shapes = [(3, 32), (3, 32), (32,), (32,)] if op == "gates" else [(3, 16, 128)]
+    views = tuple(
+        torch._neg_view(torch.randn(shape, generator=generator).to(device="cuda", dtype=dtype))
+        for shape in shapes
+    )
+    dy_shape = shapes[0]
+    cotangents = tuple(
+        torch._neg_view(torch.randn(dy_shape, generator=generator).cuda())
+        for _ in range(2 if op == "gates" else 1)
+    )
+
+    results = []
+    for inputs, grad in (
+        (views, cotangents),
+        (tuple(t.resolve_neg() for t in views), tuple(t.resolve_neg() for t in cotangents)),
+    ):
+        inputs = tuple(t.detach().requires_grad_() for t in inputs)
+        outputs = gdn_gates(*inputs) if op == "gates" else (gdn_qk_l2norm(*inputs),)
+        results.append((*outputs, *torch.autograd.grad(outputs, inputs, grad)))
+
+    for actual, expected in zip(*results, strict=True):
+        _assert_same_bits(actual, expected)

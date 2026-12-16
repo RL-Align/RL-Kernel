@@ -11,6 +11,7 @@ from torch.autograd.function import once_differentiable
 from rl_engine.backends.shared.triton.linear_attn.gdn_gates import (
     L2NORM_EPS,
     SOFTPLUS_THRESHOLD,
+    check_gate_inputs,
     gdn_gates,
     gdn_qk_l2norm,
 )
@@ -30,6 +31,10 @@ def _decay_gradient_rows(g, grad_g):
 class GDNDecayBeta(torch.autograd.Function):
     @staticmethod
     def forward(ctx, a, b, A_log, dt_bias):
+        # Validate the original parameter layout before resolving storage views.
+        if any(t.is_neg() for t in (a, b, A_log, dt_bias)):
+            check_gate_inputs(a, b, A_log, dt_bias)
+            a, b, A_log, dt_bias = (t.resolve_neg() for t in (a, b, A_log, dt_bias))
         with torch.cuda.device(a.device) if a.is_cuda else nullcontext():
             g, beta = gdn_gates(a, b, A_log, dt_bias)
         ctx.save_for_backward(a, A_log, dt_bias, g, beta)
@@ -68,6 +73,7 @@ def _sum_row_pairs(partial):
 class GDNQKL2Norm(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x):
+        x = x.resolve_neg()
         with torch.cuda.device(x.device) if x.is_cuda else nullcontext():
             out = gdn_qk_l2norm(x)
         ctx.save_for_backward(x)

@@ -7,7 +7,7 @@ import torch
 from torch.autograd.function import once_differentiable
 
 from rl_engine.ops.autograd.backward_runtime import record_backward
-from rl_engine.ops.autograd.vjp_fp32 import reduce_rows_fp32
+from rl_engine.ops.autograd.vjp_fp32 import reduce_rows_fp32, uses_native_row_fold
 
 
 def _weight_gradient_rows(dy32, sigma, normed):
@@ -20,6 +20,8 @@ class GatedRMSNorm(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x, z, weight, eps, provider, family, kernel_id):
+        # Raw kernels and the CPU FP32 bitcast require materialized values.
+        x, z, weight = (t.resolve_neg() for t in (x, z, weight))
         y, rstd = provider.gated_rmsnorm_forward(x, z, weight, eps)
         ctx.save_for_backward(x, z, weight, rstd)
         ctx.eps = eps
@@ -35,7 +37,7 @@ class GatedRMSNorm(torch.autograd.Function):
         if x.numel() == 0:
             return dy, dy, torch.zeros_like(weight), None, None, None, None
 
-        dy = dy.contiguous()
+        dy = dy.contiguous().resolve_neg()
         dx = ctx.provider.gated_rmsnorm_backward_dx(dy, x, z, weight, rstd, ctx.eps)
         dy32 = dy.float()
         z32 = z.float()
@@ -45,9 +47,16 @@ class GatedRMSNorm(torch.autograd.Function):
         if ctx.family == "triton":
             dw = ctx.provider.gated_rmsnorm_reduce_dw(rows, weight.dtype)
             fold_id = ctx.provider.__name__ + "._rmsnorm_gated_dw_fold"
+            fold_impl = "triton"
         else:
+            native_fold = uses_native_row_fold(rows)
             dw = reduce_rows_fp32(rows).to(weight.dtype)
-            fold_id = "rl_engine.ops.autograd.vjp_fp32.reduce_rows_fp32"
+            if native_fold:
+                fold_id = "rl_engine._C.reduce_rows_fp32_left_fold"
+                fold_impl = "native"
+            else:
+                fold_id = "rl_engine.ops.autograd.vjp_fp32.reduce_rows_fp32"
+                fold_impl = "aten"
         # Compute the sigmoid slope without subtracting a rounded sigmoid from one.
         abs_z = z32.abs()
         tail = torch.exp(-abs_z)
@@ -65,7 +74,7 @@ class GatedRMSNorm(torch.autograd.Function):
         record_backward(
             "rms_norm_gated",
             kernel_id=ctx.kernel_id + "+" + fold_id,
-            impl=f"{ctx.family}_rmsnorm_gated_dx_declared_fp32_rowfold_dw",
+            impl=f"{ctx.family}_rmsnorm_gated_dx_{fold_impl}_fp32_rowfold_dw",
             family=ctx.family,
         )
         return dx, dz, dw, None, None, None, None

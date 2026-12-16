@@ -311,3 +311,58 @@ def test_gated_dw_left_fold_pressure_is_distinct_from_gold_and_math():
     # The registered sum is backend-dependent; this CPU Torch configuration observed 4.
     assert upstream.double().sum().item() / 4 == 7.5
     assert gold.dtype == torch.float32
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda", "hip"], indirect=True)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("negative", ["inputs", "cotangent"])
+def test_gated_norm_accepts_lazy_negative_views(device, dtype, negative):
+    generator = torch.Generator().manual_seed(923)
+    shape = (3, 2, _HIDDEN)
+    x, z, weight, dy = (
+        torch.randn(s, generator=generator).to(device=device, dtype=dtype)
+        for s in (shape, shape, (_HIDDEN,), shape)
+    )
+    if negative == "inputs":
+        x, z, weight = (torch._neg_view(t) for t in (x, z, weight))
+    else:
+        dy = torch._neg_view(dy)
+    actual = _outputs_and_vjp(linear_attn.gdn_gated_rmsnorm, x, z, weight, dy)
+    expected = _outputs_and_vjp(
+        linear_attn.gdn_gated_rmsnorm, *(t.resolve_neg() for t in (x, z, weight, dy))
+    )
+    for got, want in zip(actual, expected, strict=True):
+        assert torch.equal(got.contiguous().view(torch.uint8), want.contiguous().view(torch.uint8))
+
+
+@pytest.mark.parametrize("device", ["cuda"], indirect=True)
+def test_cuda_gated_norm_reports_actual_ordered_fold(device, monkeypatch):
+    from rl_engine.backends.cuda.norm import rmsnorm
+    from rl_engine.ops.autograd import vjp_fp32
+    from rl_engine.ops.autograd.backward_runtime import reset_backward_runtime
+    from rl_engine.ops.autograd.backward_runtime import snapshot_backward_runtime
+
+    if getattr(rmsnorm._C, "rmsnorm_gated_api_version", None) != 3:
+        pytest.skip("gated CUDA ABI 3 required")
+    if not vjp_fp32.uses_native_row_fold(torch.empty(1, device=device)):
+        pytest.skip("native CUDA row fold required for this comparison")
+
+    x = torch.ones(1, 1, _HIDDEN, device=device)
+    weight = torch.ones(_HIDDEN, device=device, requires_grad=True)
+
+    def run(fold_id):
+        reset_backward_runtime()
+        try:
+            y = linear_attn.gdn_gated_rmsnorm(x, torch.zeros_like(x), weight, eps=3)
+            (dw,) = torch.autograd.grad(y.sum(), weight)
+            runtime = snapshot_backward_runtime()["rms_norm_gated"]
+            assert runtime["family"] == "cuda"
+            assert runtime["kernel_ids"] == ["rl_engine._C.rmsnorm_gated_backward_dx", fold_id]
+            return dw
+        finally:
+            reset_backward_runtime()
+
+    native = run("rl_engine._C.reduce_rows_fp32_left_fold")
+    monkeypatch.setattr(vjp_fp32, "_EXT_AVAILABLE", False)
+    aten = run("rl_engine.ops.autograd.vjp_fp32.reduce_rows_fp32")
+    torch.testing.assert_close(native, aten, rtol=0, atol=0)

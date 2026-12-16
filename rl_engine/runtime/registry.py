@@ -1060,6 +1060,11 @@ class KernelRegistry:
         """Select the best legacy operator for the requested device."""
 
         platform = self._platform_for_device(device)
+        if op_type == "gdn_gated_rmsnorm" and (
+            platform not in {"cpu", "cuda", "rocm"}
+            or (device is not None and torch.device(device).type not in {"cpu", "cuda"})
+        ):
+            raise RuntimeError("gdn_gated_rmsnorm requires a CPU, CUDA or HIP device")
         default = [] if op_type == "gdn_gated_rmsnorm" else [OpBackend.PYTORCH_NATIVE]
         candidates = self._priority_map.get(platform, {}).get(op_type, default)
 

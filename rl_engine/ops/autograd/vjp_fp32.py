@@ -76,6 +76,16 @@ def rmsnorm_dweight_rows_fp32(
     return grad32 * x32 * rstd.unsqueeze(-1)
 
 
+def uses_native_row_fold(rows: torch.Tensor) -> bool:
+    """Return whether the ordered row fold dispatches to the CUDA extension."""
+    return (
+        rows.is_cuda
+        and torch.version.hip is None
+        and _EXT_AVAILABLE
+        and hasattr(_C, "reduce_rows_fp32_left_fold")
+    )
+
+
 def reduce_rows_fp32(rows: torch.Tensor) -> torch.Tensor:
     """Left-fold dim 0 in FP32. Deterministic for a fixed row order."""
 
@@ -86,12 +96,7 @@ def reduce_rows_fp32(rows: torch.Tensor) -> torch.Tensor:
     columns = prod(output_shape)
     flat = rows.reshape(rows.shape[0], columns).float()
 
-    if (
-        flat.is_cuda
-        and torch.version.hip is None
-        and _EXT_AVAILABLE
-        and hasattr(_C, "reduce_rows_fp32_left_fold")
-    ):
+    if uses_native_row_fold(flat):
         reduced = _C.reduce_rows_fp32_left_fold(flat.contiguous())
         return reduced.reshape(output_shape)
 
