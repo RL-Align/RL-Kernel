@@ -57,16 +57,16 @@ def _reconcile_dump_meta(rollout: dict[str, Any], actor: dict[str, Any]) -> tupl
 
     if r_wv is None or a_wv is None:
         raise ValueError("rollout.pt and actor.pt are both missing 'weight_version'")
-    # Python considers True and 1 equal. Parse each side before comparing raw fields.
+    # Parse independently so aliases normalize and True cannot stand in for an integer.
     weight = WeightVersionMeta.from_mapping(r_wv)
-    if weight != WeightVersionMeta.from_mapping(a_wv) or r_wv != a_wv:
+    if weight != WeightVersionMeta.from_mapping(a_wv):
         raise ValueError(f"rollout.pt and actor.pt weight_version disagree: {r_wv!r} != {a_wv!r}")
     if r_mask is not None and not torch.equal(r_mask, a_mask):
         raise ValueError("rollout.pt and actor.pt active_mask disagree")
     precision = None
     if r_prec is not None:
         precision = PrecisionPair.from_dict(r_prec)
-        if precision != PrecisionPair.from_dict(a_prec) or r_prec != a_prec:
+        if precision != PrecisionPair.from_dict(a_prec):
             raise ValueError("rollout.pt and actor.pt precision_pair disagree")
 
     return r_mask, weight, precision

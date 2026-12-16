@@ -8,7 +8,7 @@ import json
 import os
 import subprocess
 import sys
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import pytest
@@ -301,11 +301,13 @@ def test_cli_compare_logprob_diff_and_non_bi(tmp_path: Path) -> None:
 
     # A narrower response mask cannot override the matching active masks in compare.
     masked = {**dump_obj, "active_mask": [1, 1, 1]}
-    torch.save(masked, tmp_path / "rollout.pt")
-    torch.save({**masked, "response_mask": [1, 0, 1]}, tmp_path / "actor.pt")
-    res = subprocess.run(compare, capture_output=True, text=True, env=env, check=False)
-    assert res.returncode != 0
-    assert "response_mask and active_mask disagree" in res.stderr
+    conflict = {**masked, "response_mask": [1, 0, 1]}
+    for rollout, actor in ((masked, conflict), (conflict, masked)):
+        torch.save(rollout, tmp_path / "rollout.pt")
+        torch.save(actor, tmp_path / "actor.pt")
+        res = subprocess.run(compare, capture_output=True, text=True, env=env, check=False)
+        assert res.returncode != 0
+        assert "response_mask and active_mask disagree" in res.stderr
 
     # Negative-control payload includes full valid metadata so failure is strictly from logprob diff
     bad_payload = tmp_path / "diff.pt"
@@ -640,7 +642,15 @@ def test_trace_site_identity_is_not_coerced(field: str, value: object) -> None:
         LayerTraceRecord.from_mapping(row)
 
 
-def test_trace_backend_must_match_across_sides() -> None:
+@pytest.mark.parametrize(
+    "requested,actual,reason",
+    [
+        ("rocm", "rocm", "actual_backend_mismatch"),
+        ("rocm", "cuda", "actor_backend_mismatch (rocm!=cuda)"),
+        ("cuda", "rocm", "actor_backend_mismatch (cuda!=rocm)"),
+    ],
+)
+def test_trace_backend_must_match_across_sides(requested: str, actual: str, reason: str) -> None:
     lp = torch.tensor([-1.0])
     row = _sample_traces()[0]
     report = evaluate_qwen4_strict_logp_gate(
@@ -648,10 +658,10 @@ def test_trace_backend_must_match_across_sides() -> None:
         actor_logprobs=lp,
         weight_version=_sync_version(),
         rollout_traces=[row],
-        actor_traces=[replace(row, requested_backend="rocm", actual_backend="rocm")],
+        actor_traces=[replace(row, requested_backend=requested, actual_backend=actual)],
     )
     assert report["passed"] is False
-    assert report["first_drift"]["reason"] == "actual_backend_mismatch"
+    assert report["first_drift"]["reason"] == reason
 
 
 def test_conflicting_trainer_modes_cannot_pass() -> None:
@@ -815,3 +825,22 @@ def test_trace_mapping_preserves_optional_execution_fields(name: str) -> None:
     assert getattr(LayerTraceRecord.from_mapping({**data, name: "value"}), name) == "value"
     with pytest.raises(ValueError, match=name):
         LayerTraceRecord.from_mapping({**data, name: " "})
+
+
+def test_dump_metadata_compares_resolved_fields_only() -> None:
+    weight, precision = _sync_version(), _strict_precision()
+    raw = asdict(weight)
+    raw["mode"] = raw.pop("trainer_mode")
+    left = {"weight_version": {**raw, "extra": torch.ones(2)}, "precision_pair": asdict(precision)}
+    right = {
+        "weight_version": {**asdict(weight), "extra": torch.ones(2)},
+        "precision_pair": precision.to_dict(),
+    }
+    for a, b in ((left, right), (right, left)):
+        assert _reconcile_dump_meta(a, b) == (None, weight, precision)
+    with pytest.raises(ValueError, match="weight_version disagree"):
+        _reconcile_dump_meta(left, {**right, "weight_version": asdict(_sync_version(99))})
+    with pytest.raises(ValueError, match="precision_pair disagree"):
+        _reconcile_dump_meta(
+            left, {**right, "precision_pair": asdict(_strict_precision(kv_fp4=False))}
+        )
