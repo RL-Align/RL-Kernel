@@ -680,3 +680,48 @@ def test_paged_uses_input_device(backend):
     )
     assert torch.cuda.current_device() == current
     assert got.device == q.device and _same(got, want)
+
+
+@pytest.mark.skipif(not _has_cuda_ext(), reason="rl_engine._C lacks F4")
+def test_cuda_backward_checks_saved_state_before_launch():
+    q, k, v, gate, dy, cu = _inputs([3])
+    saved = ops.global_gated_attention_forward(q, k, v, gate, cu, 3, backend="cuda", save_aux=True)
+    args = [dy, q, k, v, gate, saved.ob, saved.lse2, cu, 3]
+    for index, bad, message in (
+        (0, dy.view_as(q), "dy"),
+        (1, q.flatten(1), "q must"),
+        (2, k[:-1], "packed K/V"),
+        (3, v[:-1], "packed K/V"),
+        (4, gate.flatten(), "gate"),
+        (5, saved.ob.new_empty(0), "saved ob"),
+        (6, saved.lse2.new_empty(0), "saved lse"),
+        (6, saved.lse2.view(3, 32), "saved lse"),
+        (8, 2, "max_seqlen"),
+    ):
+        invalid = args.copy()
+        invalid[index] = bad
+        with pytest.raises(RuntimeError, match=message):
+            ops._cuda().gated_attention_backward(*invalid, ops.SCALE_LOG2, ops.SM_SCALE, ops.LOG2E)
+
+
+@pytest.mark.skipif(not _has_cuda_ext(), reason="rl_engine._C lacks F4")
+def test_cuda_cache_store_bounds():
+    _, k, v, _, _, _ = _inputs([2])
+    # Expose only the first page. An unchecked store to slot 16 corrupts the sentinel.
+    kc = k.new_zeros((2, 16, 2, 128))
+    vc = torch.zeros_like(kc)
+    slots = torch.tensor([16, -1], device=DEV)
+    write = ops._cuda().gated_attention_write_kv_cache
+    with pytest.raises(RuntimeError, match="packed K/V"):
+        write(k, v, kc, vc, slots[:1])
+    with pytest.raises(RuntimeError, match="paged K/V"):
+        write(k, v, kc[0], vc[0], slots)
+    write(k, v, kc[:1], vc[:1], slots)
+    assert not kc.any() and not vc.any()
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_packed_maximum_covers_each_sequence(backend):
+    q, k, v, gate, _, cu = _inputs([1, 65])
+    with pytest.raises(ValueError, match="smaller than the longest"):
+        ops.global_gated_attention(q, k, v, gate, cu, 64, backend=backend)

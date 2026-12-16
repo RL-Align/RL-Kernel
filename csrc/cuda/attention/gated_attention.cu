@@ -948,10 +948,12 @@ __global__ void check_pages_kernel(const int* cu, const int* lens, const int* ta
 }
 
 __global__ void write_kv_cache_kernel(const bf16* k, const bf16* v, bf16* kc, bf16* vc,
-                                      const int64_t* slots) {
+                                      const int64_t* slots, int64_t capacity) {
   const int64_t tok = blockIdx.x;
   const int64_t slot = slots[tok];
-  if (slot < 0) return;
+  // The public API rejects out-of-range slots before any write. Keep the
+  // vector stores in bounds even for a direct extension call.
+  if (slot < 0 || slot >= capacity) return;
   const int i = threadIdx.x;  // 32 threads x 8 BF16 = one [HK, D] row
   reinterpret_cast<uint4*>(kc + slot * HK * D)[i] = reinterpret_cast<const uint4*>(k + tok * HK * D)[i];
   reinterpret_cast<uint4*>(vc + slot * HK * D)[i] = reinterpret_cast<const uint4*>(v + tok * HK * D)[i];
@@ -984,9 +986,36 @@ void check_i32(const torch::Tensor& t, const char* name) {
               "gated attention: ", name, " must be a contiguous CUDA int32 tensor");
 }
 
+void check_packed_kv(const torch::Tensor& k, const torch::Tensor& v, int64_t total) {
+  TORCH_CHECK(k.dim() == 3 && k.size(0) == total && k.size(1) == HK && k.size(2) == D &&
+                  v.sizes() == k.sizes(),
+              "gated attention: packed K/V must be [T, 2, 128]");
+}
+
+void check_cache(const torch::Tensor& k, const torch::Tensor& v) {
+  TORCH_CHECK(k.dim() == 4 && k.size(1) == PAGE && k.size(2) == HK && k.size(3) == D &&
+                  v.sizes() == k.sizes(),
+              "gated attention: paged K/V must be [pages, 16, 2, 128]");
+}
+
+// Python checks each offset and sequence length in one host transfer. Check
+// launch dimensions here without synchronizing the stream a second time.
+int check_grid(const torch::Tensor& cu, int64_t total, int64_t maximum) {
+  TORCH_CHECK(cu.dim() == 1 && cu.numel() >= 2 && cu.numel() <= 65536,
+              "gated attention: invalid grid.z batch");
+  const int batch = static_cast<int>(cu.numel() - 1);
+  TORCH_CHECK(maximum >= 0 && maximum <= 131072 && total <= maximum * batch,
+              "gated attention: invalid max_seqlen");
+  TORCH_CHECK(at::cuda::getCurrentDeviceProperties()->major >= 8,
+              "gated attention: requires SM80 or newer");
+  return batch;
+}
+
 template <typename K>
 void set_smem(K kernel, size_t bytes) {
   if (bytes > 48 * 1024) {
+    TORCH_CHECK(bytes <= at::cuda::getCurrentDeviceProperties()->sharedMemPerBlockOptin,
+                "gated attention: kernel requires ", bytes, " bytes of dynamic shared memory");
     C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                         static_cast<int>(bytes)));
   }
@@ -1035,22 +1064,33 @@ std::vector<torch::Tensor> gated_attention_forward(
   TORCH_CHECK(q.dim() == 3 && q.size(1) == HQ && q.size(2) == D, "gated attention: q must be [T, 32, 128]");
   TORCH_CHECK(gate.dim() == 2 && gate.size(0) == q.size(0) && gate.size(1) == HQ * D,
               "gated attention: gate must be [T, 4096]");
+  TORCH_CHECK(k.device() == q.device() && v.device() == q.device() && gate.device() == q.device() &&
+                  cu_seqlens_q.device() == q.device() && seqlen_k.device() == q.device(),
+              "gated attention: forward inputs must be on the Q device");
+  const c10::cuda::CUDAGuard guard(q.device());
+  const int64_t total = q.size(0);
+  const int batch = check_grid(cu_seqlens_q, total, max_seqlen_q);
+  TORCH_CHECK(seqlen_k.dim() == 1 && seqlen_k.numel() == batch,
+              "gated attention: seqlen_k must have one entry per sequence");
   const bool paged = block_table.has_value();
   TORCH_CHECK(paged != kv_start.has_value(), "gated attention: pass exactly one of kv_start / block_table");
   if (paged) {
     check_i32(*block_table, "block_table");
-    TORCH_CHECK(k.dim() == 4 && k.size(1) == PAGE && k.size(2) == HK && k.size(3) == D && v.sizes() == k.sizes(),
-                "gated attention: paged K/V must be [pages, 16, 2, 128]");
+    TORCH_CHECK(block_table->device() == q.device() && block_table->dim() == 2 &&
+                    block_table->size(0) == batch && !save_aux,
+                "gated attention: expected inference block table on the Q device");
+    check_cache(k, v);
   } else {
     check_i32(*kv_start, "kv_start");
-    TORCH_CHECK(k.dim() == 3 && k.size(1) == HK && k.size(2) == D && v.sizes() == k.sizes(),
-                "gated attention: K/V must be [T, 2, 128]");
+    check_packed_kv(k, v, total);
+    // Backward indexes packed K/V with the same offsets as Q.
+    TORCH_CHECK(kv_start->device() == q.device() && kv_start->dim() == 1 &&
+                    kv_start->numel() == batch &&
+                    (kv_start->data_ptr() == cu_seqlens_q.data_ptr() ||
+                     kv_start->equal(cu_seqlens_q.narrow(0, 0, batch))),
+                "gated attention: packed kv_start must match the cu_seqlens_q prefix");
   }
-  const c10::cuda::CUDAGuard guard(q.device());
   const auto stream = at::cuda::getCurrentCUDAStream();
-  const int64_t total = q.size(0);
-  const int batch = static_cast<int>(cu_seqlens_q.numel()) - 1;
-  TORCH_CHECK(batch >= 1 && batch <= 65535, "gated attention: invalid grid.z batch");
   auto y = torch::empty({total, HQ * D}, q.options());
   auto ob = save_aux ? torch::empty_like(y) : torch::empty({0}, q.options());
   auto lse = save_aux ? torch::empty({HQ, total}, q.options().dtype(torch::kFloat32))
@@ -1085,8 +1125,11 @@ std::vector<torch::Tensor> gated_attention_forward(
   }
   TORCH_CHECK(seq_of_token.has_value(), "gated attention: the split schedule needs seq_of_token");
   check_i32(*seq_of_token, "seq_of_token");
+  TORCH_CHECK(seq_of_token->device() == q.device() && seq_of_token->dim() == 1 &&
+                  seq_of_token->numel() == total,
+              "gated attention: seq_of_token must be [T] on the Q device");
   TORCH_CHECK(max_seqlen_q * GROUP <= 16, "gated attention: split serves single-token rows only");
-  TORCH_CHECK(max_seqlen_k >= 0, "gated attention: max_seqlen_k must be the host maximum of seqlen_k");
+  TORCH_CHECK(max_seqlen_k >= 0 && max_seqlen_k <= 131072, "gated attention: invalid max_seqlen_k");
   const int max_kv = static_cast<int>(max_seqlen_k);
   const int chunks = std::max((max_kv + CHUNK_KV - 1) / CHUNK_KV, 1);
   auto f32 = q.options().dtype(torch::kFloat32);
@@ -1119,9 +1162,19 @@ std::vector<torch::Tensor> gated_attention_backward(
               "gated attention: lse must be contiguous FP32");
   const c10::cuda::CUDAGuard guard(q.device());
   const auto stream = at::cuda::getCurrentCUDAStream();
+  for (const auto* t : {&dy, &k, &v, &gate, &ob, &lse, &cu_seqlens}) {
+    TORCH_CHECK(t->device() == q.device(), "gated attention: backward inputs must be on the Q device");
+  }
+  TORCH_CHECK(q.dim() == 3 && q.size(1) == HQ && q.size(2) == D,
+              "gated attention: q must be [T, 32, 128]");
   const int64_t total = q.size(0);
-  const int batch = static_cast<int>(cu_seqlens.numel()) - 1;
-  TORCH_CHECK(batch >= 1 && batch <= 65535, "gated attention: invalid grid.z batch");
+  const int batch = check_grid(cu_seqlens, total, max_seqlen);
+  check_packed_kv(k, v, total);
+  TORCH_CHECK(gate.dim() == 2 && gate.size(0) == total && gate.size(1) == HQ * D &&
+                  dy.sizes() == gate.sizes() && ob.sizes() == gate.sizes(),
+              "gated attention: gate, dy and saved ob must be [T, 4096]");
+  TORCH_CHECK(lse.dim() == 2 && lse.size(0) == HQ && lse.size(1) == total,
+              "gated attention: saved lse must be [32, T]");
   auto dq = torch::empty_like(q);
   auto dk = torch::empty_like(k);
   auto dv = torch::empty_like(v);
@@ -1189,12 +1242,18 @@ void gated_attention_write_kv_cache(torch::Tensor k, torch::Tensor v, torch::Ten
   TORCH_CHECK(slot_mapping.is_cuda() && slot_mapping.scalar_type() == torch::kInt64 &&
                   slot_mapping.is_contiguous(),
               "gated attention: slot_mapping must be contiguous CUDA int64");
-  const int64_t total = k.size(0);
+  TORCH_CHECK(v.device() == k.device() && k_cache.device() == k.device() &&
+                  v_cache.device() == k.device() && slot_mapping.device() == k.device(),
+              "gated attention: cache inputs must be on the K device");
+  TORCH_CHECK(slot_mapping.dim() == 1, "gated attention: slot_mapping must be [T]");
+  const int64_t total = slot_mapping.numel();
+  check_packed_kv(k, v, total);
+  check_cache(k_cache, v_cache);
   if (total == 0) return;
   const c10::cuda::CUDAGuard guard(k.device());
   write_kv_cache_kernel<<<static_cast<unsigned>(total), 32, 0, at::cuda::getCurrentCUDAStream()>>>(
       reinterpret_cast<const bf16*>(k.data_ptr()), reinterpret_cast<const bf16*>(v.data_ptr()),
       reinterpret_cast<bf16*>(k_cache.data_ptr()), reinterpret_cast<bf16*>(v_cache.data_ptr()),
-      slot_mapping.data_ptr<int64_t>());
+      slot_mapping.data_ptr<int64_t>(), k_cache.size(0) * PAGE);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
