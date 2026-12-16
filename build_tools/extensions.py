@@ -246,8 +246,6 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/attention/prefix_shared_attention.cu")
 
         nvcc_flags = ["-O3", "-Xfatbin", "-compress-all"]
-        if envs.env_flag(envs.KERNEL_ALIGN_USE_FAST_MATH):
-            nvcc_flags.append("--use_fast_math")
         if not is_rocm:
             cc_major, cc_minor = torch.cuda.get_device_capability()
             enable_sm90 = os.environ.get("KERNEL_ALIGN_FORCE_SM90") == "1"
@@ -329,6 +327,18 @@ def get_extensions():
 
         platform_define = "-DKERNEL_ALIGN_WITH_ROCM" if is_rocm else "-DKERNEL_ALIGN_WITH_CUDA"
         cxx_flags = ["-O3", "-std=c++17", platform_define]
+        if envs.env_flag(envs.KERNEL_ALIGN_USE_FAST_MATH):
+            nvcc_flags.append("--use_fast_math")
+            if not is_rocm:
+                warnings.warn(
+                    "Skipping BAGEL SDE CUDA because KERNEL_ALIGN_USE_FAST_MATH is enabled. "
+                    "Set KERNEL_ALIGN_USE_FAST_MATH=0 to build the operator.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+        elif not is_rocm:
+            cuda_sources.append("csrc/cuda/diffusion/bagel_flow_sde.cu")
+            cxx_flags.append("-DKERNEL_ALIGN_WITH_BAGEL_SDE")
         extra_link_args = list(torch_rpath)
         if os.name != "nt" and not is_rocm:
             # CUDA IPC metadata queries use the driver API (cuPointerGetAttribute).
