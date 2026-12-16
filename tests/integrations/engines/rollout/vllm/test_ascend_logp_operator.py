@@ -164,6 +164,82 @@ def test_vllm_logp_npu_uses_from_local_logits(monkeypatch):
     assert op.provenance["strict_entrypoint"] == "ascend_fused_logp_from_local_logits_tp1"
 
 
+def _npu_logp_operator(monkeypatch):
+    tensors = namedtuple("LogprobsTensors", "logprob_token_ids logprobs")
+
+    @dataclass
+    class Result:
+        sampled_token_ids: torch.Tensor
+        logprobs_tensors: object
+
+    result = Result(
+        torch.tensor([[1]]),
+        tensors(torch.tensor([[1, 2, 3]]), torch.zeros(1, 3)),
+    )
+    context = SimpleNamespace(
+        hidden=torch.zeros(1, 2),
+        lm_head_weight=torch.zeros(4, 2),
+        bias=None,
+        tp_group=None,
+        vocab_start_index=0,
+        global_vocab_size=4,
+        real_vocab_size=4,
+    )
+    monkeypatch.setattr(vllm_operators, "take_rollout_linear_logp_context", lambda: context)
+    monkeypatch.setattr(vllm_operators, "_require_logp_accelerator", lambda *_: "npu")
+    calls = []
+
+    class Wrapper:
+        backend_id = "rlkernel.linear_logp.bitwise.v1"
+        provenance = {
+            "deterministic_linear_logp": True,
+            "actual_backend": "rlkernel.linear_logp.bitwise.v1",
+            "strict_entrypoint": "ascend_fused_logp_from_local_logits_tp1",
+            "runtime_platform": "npu",
+        }
+
+        def from_local_logits(self, logits, ids, **kwargs):
+            calls.append(kwargs.get("temperature"))
+            return torch.tensor([-3.5])
+
+    monkeypatch.setattr(vllm_operators, "LinearLogpWrapper", Wrapper)
+
+    def native(sampler, logits, metadata, **kwargs):
+        del sampler, kwargs
+        logits.fill_(-100)
+        return result
+
+    return vllm_operators.VllmLogpOperator(native, strict_linear_logp=True), calls
+
+
+@pytest.mark.parametrize(
+    ("top_p", "top_k", "match"),
+    [
+        (torch.tensor([0.9]), None, "top_p"),
+        (None, torch.tensor([2]), "top_k"),
+        (0.95, torch.tensor([-1]), "top_p"),
+    ],
+)
+def test_vllm_logp_npu_rejects_active_top_p_top_k(monkeypatch, top_p, top_k, match):
+    op, calls = _npu_logp_operator(monkeypatch)
+    metadata = SimpleNamespace(temperature=1.0, top_p=top_p, top_k=top_k)
+    with pytest.raises(RuntimeError, match=match):
+        op(SimpleNamespace(), torch.arange(4, dtype=torch.float32).reshape(1, 4), metadata)
+    assert calls == []
+
+
+def test_vllm_logp_npu_allows_disabled_top_p_top_k(monkeypatch):
+    op, calls = _npu_logp_operator(monkeypatch)
+    metadata = SimpleNamespace(
+        temperature=1.0,
+        top_p=torch.tensor([1.0]),
+        top_k=torch.tensor([-1]),
+    )
+    actual = op(SimpleNamespace(), torch.arange(4, dtype=torch.float32).reshape(1, 4), metadata)
+    assert calls == [1.0]
+    assert torch.equal(actual.logprobs_tensors.logprobs, torch.tensor([[-3.5, 0.0, 0.0]]))
+
+
 def test_npu_install_patches_strict_logp(monkeypatch):
     patched = []
 

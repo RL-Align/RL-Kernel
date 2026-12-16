@@ -1739,6 +1739,46 @@ def _diagnostic_vocab_contract(
     )
 
 
+def _sampling_filter_active(value: Any, predicate: Any) -> bool:
+    """True when a vLLM top-p/top-k parameter would drop vocabulary mass."""
+
+    if value is None:
+        return False
+    values = value.detach() if isinstance(value, torch.Tensor) else torch.as_tensor(value)
+    if values.numel() == 0:
+        return False
+    if values.device.type != "cpu":
+        values = values.to("cpu")
+    return bool(predicate(values))
+
+
+def _reject_unsupported_npu_sampling(sampling_metadata: Any, *, vocab_size: int) -> None:
+    """Fail closed when Ascend selected logp would ignore top-p or top-k.
+
+    ``from_local_logits`` scores the full vocabulary. vLLM disables top-p at
+    1.0 and top-k at ``<= 0``; any tighter setting changes the sampled
+    distribution and must not be dropped silently.
+    """
+
+    top_p = getattr(sampling_metadata, "top_p", None)
+    top_k = getattr(sampling_metadata, "top_k", None)
+    active: list[str] = []
+    if _sampling_filter_active(top_p, lambda values: (values < 1).any()):
+        active.append("top_p")
+    if _sampling_filter_active(
+        top_k,
+        lambda values: ((values > 0) & (values < vocab_size)).any(),
+    ):
+        active.append("top_k")
+    if active:
+        raise RuntimeError(
+            "NPU from_local_logits does not support "
+            + " or ".join(active)
+            + "; this path scores the full vocabulary. "
+            "Disable top_p (1.0) and top_k (<=0) before using it."
+        )
+
+
 class VllmLogpOperator:
     """Keep sampling, then replace sampled-token logp with the selected contract."""
 
@@ -1974,6 +2014,12 @@ class VllmLogpOperator:
             if runtime_platform == "npu":
                 # Transitional Ascend path: TP=1 selected logp from reused logits.
                 # Skip CUDA capture / ROCm sparse-nucleus replay for now.
+                # from_local_logits has no top-p/top-k support; refuse those
+                # requests instead of scoring the unfiltered vocabulary.
+                _reject_unsupported_npu_sampling(
+                    sampling_metadata,
+                    vocab_size=context.real_vocab_size,
+                )
                 selected = self._linear_logp.from_local_logits(
                     local_logits,
                     token_ids,
