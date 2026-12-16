@@ -225,3 +225,17 @@ def test_scope_mode_is_labelled_with_the_cells_gpu():
     assert b200.modes(native)[1] == "h100-reduced-fixture-scope-and-loss-substituted"
     # a B200 cell keeps the published labels
     assert b200.modes(b200_pair()[0]) == (b200.MODE, b200.LOSS_MODE)
+
+
+def test_full_checkpoint_cell_is_labelled_as_such():
+    # row 53's 4 x 8 cell: the pinned Hub revision and the recipe layout, only the GPU differs
+    native, strict = b200_pair()
+    for run in (native, strict):
+        run["match"]["model_revision"] = b200.upstream.MODEL_REV
+        run["match"]["topology"].update(b200.SCOPE_TOPOLOGY, gpu="B200")
+    report = b200.compare(native, strict)
+    assert report["checker_mode"] == "b200-full-checkpoint-scope-substituted"
+    assert "B200 full-checkpoint cell" in report["acceptance"]
+    assert report["substituted_values"]["model_revision"] == b200.upstream.MODEL_REV
+    assert report["substituted_values"]["topology.gpu"] == "B200"
+    assert "H200" in report["upstream_checker"]["reason"]

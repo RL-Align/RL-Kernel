@@ -53,13 +53,21 @@ MODE = "b200-reduced-fixture-scope-substituted"
 LOSS_MODE = "b200-reduced-fixture-scope-and-loss-substituted"
 
 
+def cell_kind(native: dict[str, Any]) -> str:
+    """``full-checkpoint`` when the cell ran #992's pinned Hub revision (row 53's 4 x 8 cell),
+    else ``reduced-fixture``."""
+    revision = native.get("match", {}).get("model_revision")
+    return "full-checkpoint" if revision == upstream.MODEL_REV else "reduced-fixture"
+
+
 def modes(native: dict[str, Any]) -> tuple[str, str]:
-    """(scope mode, loss mode) labelled with the cell's real GPU (``topology.gpu``); B200 cells
-    keep :data:`MODE` / :data:`LOSS_MODE`."""
+    """(scope mode, loss mode) labelled with the cell's real GPU (``topology.gpu``) and kind
+    (:func:`cell_kind`); B200 reduced-fixture cells keep :data:`MODE` / :data:`LOSS_MODE`."""
     gpu = str(native.get("match", {}).get("topology", {}).get("gpu", "B200")).lower()
+    kind = cell_kind(native)
     return (
-        f"{gpu}-reduced-fixture-scope-substituted",
-        f"{gpu}-reduced-fixture-scope-and-loss-substituted",
+        f"{gpu}-{kind}-scope-substituted",
+        f"{gpu}-{kind}-scope-and-loss-substituted",
     )
 
 
@@ -199,7 +207,7 @@ def compare(
     report["upstream_checker"] = upstream_result
     report["acceptance"] = (
         upstream.compare.__module__ + f": conditions only, {native['match']['topology']['gpu']} "
-        "reduced-fixture cell; "
+        f"{cell_kind(native)} cell; "
         "numerical and performance evidence separate"
     )
     return report
