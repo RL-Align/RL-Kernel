@@ -42,8 +42,11 @@ from rl_engine.distributed.algorithms.expert_parallel_overlap import (
     ep_moe_forward_overlapped,
 )
 from rl_engine.distributed.transports.hccl import (
+    EPBufferPool,
+    EPTransportError,
     HCCLEPTransport,
     HCCLEPTransportConfig,
+    _group_init_state,
 )
 from rl_engine.ops.moe.ep_overlap import (
     dispatch_overlapped as ops_dispatch_overlapped,
@@ -1480,6 +1483,469 @@ def _worker_gloo_topologies(rank: int, port: int) -> None:
 def test_gloo_cross_node_topologies_independently() -> None:
     port = _find_free_port()
     mp.spawn(_worker_gloo_topologies, args=(port,), nprocs=4, join=True)
+
+
+def _worker_gloo_handshake_poison_and_serialization(rank: int, port: int) -> None:
+    import threading
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=10),
+    )
+    try:
+        transport = HCCLEPTransport(
+            device="cpu",
+            config=HCCLEPTransportConfig(max_inflight_ops=4, max_buffer_bytes=1 << 20),
+        )
+        # 1. Verify serialization on _group_init_state(group).init_lock.
+        vec = torch.tensor([rank, rank + 10, 42], dtype=torch.int64)
+        state = _group_init_state(transport.group)
+        if rank == 0:
+            lock_acquired = threading.Event()
+            call_done = threading.Event()
+            result_box: list[torch.Tensor] = []
+
+            def _run_handshake() -> None:
+                lock_acquired.wait(timeout=5.0)
+                result_box.append(transport.all_gather_handshake_int64(vec))
+                call_done.set()
+
+            t = threading.Thread(target=_run_handshake)
+            with state.init_lock:
+                t.start()
+                lock_acquired.set()
+                time.sleep(0.15)
+                assert not call_done.is_set(), (
+                    "all_gather_handshake_int64 bypassed _serialized_on_group init_lock"
+                )
+            t.join(timeout=5.0)
+            assert call_done.is_set()
+            gathered = result_box[0]
+        else:
+            gathered = transport.all_gather_handshake_int64(vec)
+        assert gathered.shape == (2, 3)
+        assert gathered[0].tolist() == [0, 10, 42]
+        assert gathered[1].tolist() == [1, 11, 42]
+
+        # 2. Verify fail-closed on _poisoned BEFORE issuing dist.all_gather.
+        transport._poison_fail_closed("injected_handshake_poison")
+        orig_all_gather = dist.all_gather
+        called = {"count": 0}
+
+        def _forbid_all_gather(*args, **kwargs):
+            called["count"] += 1
+            return orig_all_gather(*args, **kwargs)
+
+        dist.all_gather = _forbid_all_gather
+        try:
+            t0 = time.monotonic()
+            with pytest.raises(EPTransportError, match="poisoned"):
+                transport.all_gather_handshake_int64(vec)
+            assert time.monotonic() - t0 < 5.0
+            assert called["count"] == 0
+        finally:
+            dist.all_gather = orig_all_gather
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.ws2
+def test_gloo_handshake_int64_poison_and_serialization() -> None:
+    port = _find_free_port()
+    mp.spawn(_worker_gloo_handshake_poison_and_serialization, args=(port,), nprocs=2, join=True)
+
+
+def _worker_gloo_unilateral_trusted_failures(rank: int, port: int) -> None:
+    import rl_engine.distributed.algorithms.expert_parallel_overlap as ep_ov
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=10),
+    )
+    try:
+        num_experts = 4
+        hidden_dim = 8
+        top_k = 2
+        dtype = torch.float32
+        per_rank = _make_data("skew", 2, num_experts, hidden_dim, top_k, dtype)
+        h, ids, w, mask, dy, branches = per_rank[rank]
+        expert_fn, expert_vjp_fn = _make_experts(num_experts, hidden_dim, seed=555)
+        topo = EPTopology.contiguous(num_experts, 2, rank)
+        base_transport = HCCLEPTransport(
+            device="cpu",
+            config=HCCLEPTransportConfig(max_inflight_ops=4, max_buffer_bytes=1 << 20),
+        )
+        plan = build_ep_dispatch_plan(
+            topo,
+            ids,
+            topk_weights=w,
+            valid_mask=mask,
+            hidden_dim=hidden_dim,
+            dtype=dtype,
+            transport=base_transport,
+        )
+        sync_disp = dispatch(plan, h, base_transport)
+        sync_exp = apply_local_experts(sync_disp, expert_fn)
+        sync_capture = _CaptureCombine()
+        sync_out = return_and_combine(
+            plan, sync_exp, ids, w, mask, base_transport, combine_adapter=sync_capture
+        )
+        assert sync_capture.slots is not None
+        sync_bwd = ep_moe_backward(
+            plan,
+            sync_disp,
+            grad_output=dy,
+            slot_outputs=sync_capture.slots,
+            topk_ids=ids,
+            topk_weights=w,
+            expert_vjp_fn=expert_vjp_fn,
+            valid_mask=mask,
+            transport=base_transport,
+            other_branch_grads=branches,
+            output_dtype=dtype,
+        )
+
+        # (i) Unilateral asymmetric max_buffer_bytes fails closed promptly on both ranks.
+        asym_transport = HCCLEPTransport(
+            device="cpu",
+            config=HCCLEPTransportConfig(
+                max_inflight_ops=4,
+                max_buffer_bytes=128 if rank == 0 else (1 << 20),
+            ),
+        )
+        t0 = time.monotonic()
+        with pytest.raises(EPPlanError):
+            ep_moe_forward_overlapped(
+                plan,
+                h,
+                asym_transport,
+                topk_ids=ids,
+                topk_weights=w,
+                expert_fn=expert_fn,
+                valid_mask=mask,
+                output_dtype=dtype,
+                num_chunks=2,
+                max_inflight=2,
+            )
+        assert time.monotonic() - t0 < 5.0
+        t0 = time.monotonic()
+        with pytest.raises(EPPlanError):
+            ep_moe_backward_overlapped(
+                plan,
+                sync_disp,
+                grad_output=dy,
+                slot_outputs=sync_capture.slots,
+                topk_ids=ids,
+                topk_weights=w,
+                expert_vjp_fn=expert_vjp_fn,
+                valid_mask=mask,
+                transport=asym_transport,
+                other_branch_grads=branches,
+                output_dtype=dtype,
+                num_chunks=2,
+                max_inflight=2,
+            )
+        assert time.monotonic() - t0 < 5.0
+
+        # (ii) Unilateral active lease / in-flight bytes on rank 0 fails closed on both ranks
+        # without hanging, and clean same-group retry succeeds with exact bitwise parity.
+        pool = EPBufferPool(device="cpu", max_bytes=1 << 20)
+        budget = 4096
+        tight_transport = HCCLEPTransport(
+            device="cpu",
+            buffer_pool=pool,
+            config=HCCLEPTransportConfig(max_inflight_ops=4, max_buffer_bytes=budget),
+        )
+        lease = pool.acquire(3600)
+        dummy_send = torch.ones((2, 1), dtype=torch.float32)
+        inflight_h = tight_transport.all_to_all_async(dummy_send, [1, 1], [1, 1], recv_lease=lease)
+        if rank == 1:
+            inflight_h.wait()
+            inflight_h.release()
+            lease.release()
+        t0 = time.monotonic()
+        with pytest.raises(EPPlanError):
+            ep_moe_forward_overlapped(
+                plan,
+                h,
+                tight_transport,
+                topk_ids=ids,
+                topk_weights=w,
+                expert_fn=expert_fn,
+                valid_mask=mask,
+                output_dtype=dtype,
+                num_chunks=2,
+                max_inflight=2,
+            )
+        assert time.monotonic() - t0 < 5.0
+        t0 = time.monotonic()
+        with pytest.raises(EPPlanError):
+            ep_moe_backward_overlapped(
+                plan,
+                sync_disp,
+                grad_output=dy,
+                slot_outputs=sync_capture.slots,
+                topk_ids=ids,
+                topk_weights=w,
+                expert_vjp_fn=expert_vjp_fn,
+                valid_mask=mask,
+                transport=tight_transport,
+                other_branch_grads=branches,
+                output_dtype=dtype,
+                num_chunks=2,
+                max_inflight=2,
+            )
+        assert time.monotonic() - t0 < 5.0
+        assert not tight_transport.poisoned
+        if rank == 0:
+            inflight_h.wait()
+            inflight_h.release()
+            lease.release()
+        fwd_retry = ep_moe_forward_overlapped(
+            plan,
+            h,
+            tight_transport,
+            topk_ids=ids,
+            topk_weights=w,
+            expert_fn=expert_fn,
+            valid_mask=mask,
+            output_dtype=dtype,
+            num_chunks=2,
+            max_inflight=2,
+        )
+        _assert_bitwise_equal(fwd_retry.output, sync_out)
+        bwd_retry = ep_moe_backward_overlapped(
+            plan,
+            sync_disp,
+            grad_output=dy,
+            slot_outputs=sync_capture.slots,
+            topk_ids=ids,
+            topk_weights=w,
+            expert_vjp_fn=expert_vjp_fn,
+            valid_mask=mask,
+            transport=tight_transport,
+            other_branch_grads=branches,
+            output_dtype=dtype,
+            num_chunks=2,
+            max_inflight=2,
+        )
+        _assert_bitwise_equal(bwd_retry.result.input_grad, sync_bwd.input_grad)
+        _assert_bitwise_equal(bwd_retry.result.topk_weight_grad, sync_bwd.topk_weight_grad)
+
+        # (iii) Unilateral prep/allocation failure on rank 0 fails closed on both ranks
+        # without poisoning, and clean same-group retry succeeds with exact bitwise parity.
+        orig_prealloc = ep_ov._preallocate_chunk_buffers
+        if rank == 0:
+            def _fail_prealloc(*args, **kwargs):
+                raise RuntimeError("simulated rank0 prep OOM")
+
+            ep_ov._preallocate_chunk_buffers = _fail_prealloc
+        try:
+            t0 = time.monotonic()
+            with pytest.raises(EPPlanError):
+                ep_moe_forward_overlapped(
+                    plan,
+                    h,
+                    base_transport,
+                    topk_ids=ids,
+                    topk_weights=w,
+                    expert_fn=expert_fn,
+                    valid_mask=mask,
+                    output_dtype=dtype,
+                    num_chunks=2,
+                    max_inflight=2,
+                )
+            assert time.monotonic() - t0 < 5.0
+            t0 = time.monotonic()
+            with pytest.raises(EPPlanError):
+                ep_moe_backward_overlapped(
+                    plan,
+                    sync_disp,
+                    grad_output=dy,
+                    slot_outputs=sync_capture.slots,
+                    topk_ids=ids,
+                    topk_weights=w,
+                    expert_vjp_fn=expert_vjp_fn,
+                    valid_mask=mask,
+                    transport=base_transport,
+                    other_branch_grads=branches,
+                    output_dtype=dtype,
+                    num_chunks=2,
+                    max_inflight=2,
+                )
+            assert time.monotonic() - t0 < 5.0
+        finally:
+            ep_ov._preallocate_chunk_buffers = orig_prealloc
+        assert not base_transport.poisoned
+        fwd_after_oom = ep_moe_forward_overlapped(
+            plan,
+            h,
+            base_transport,
+            topk_ids=ids,
+            topk_weights=w,
+            expert_fn=expert_fn,
+            valid_mask=mask,
+            output_dtype=dtype,
+            num_chunks=2,
+            max_inflight=2,
+        )
+        _assert_bitwise_equal(fwd_after_oom.output, sync_out)
+        bwd_after_oom = ep_moe_backward_overlapped(
+            plan,
+            sync_disp,
+            grad_output=dy,
+            slot_outputs=sync_capture.slots,
+            topk_ids=ids,
+            topk_weights=w,
+            expert_vjp_fn=expert_vjp_fn,
+            valid_mask=mask,
+            transport=base_transport,
+            other_branch_grads=branches,
+            output_dtype=dtype,
+            num_chunks=2,
+            max_inflight=2,
+        )
+        _assert_bitwise_equal(bwd_after_oom.result.input_grad, sync_bwd.input_grad)
+        _assert_bitwise_equal(bwd_after_oom.result.topk_weight_grad, sync_bwd.topk_weight_grad)
+
+        # (iv) Unilateral _poisoned on rank 0 fails closed on both ranks promptly.
+        poisoned_transport = HCCLEPTransport(
+            device="cpu",
+            config=HCCLEPTransportConfig(max_inflight_ops=4, max_buffer_bytes=1 << 20),
+        )
+        if rank == 0:
+            poisoned_transport._poison_fail_closed("rank0_injected_poison")
+        t0 = time.monotonic()
+        with pytest.raises(EPTransportError):
+            ep_moe_forward_overlapped(
+                plan,
+                h,
+                poisoned_transport,
+                topk_ids=ids,
+                topk_weights=w,
+                expert_fn=expert_fn,
+                valid_mask=mask,
+                output_dtype=dtype,
+                num_chunks=2,
+                max_inflight=2,
+            )
+        assert time.monotonic() - t0 < 5.0
+        t0 = time.monotonic()
+        with pytest.raises(EPTransportError):
+            ep_moe_backward_overlapped(
+                plan,
+                sync_disp,
+                grad_output=dy,
+                slot_outputs=sync_capture.slots,
+                topk_ids=ids,
+                topk_weights=w,
+                expert_vjp_fn=expert_vjp_fn,
+                valid_mask=mask,
+                transport=poisoned_transport,
+                other_branch_grads=branches,
+                output_dtype=dtype,
+                num_chunks=2,
+                max_inflight=2,
+            )
+        assert time.monotonic() - t0 < 5.0
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.ws2
+def test_gloo_unilateral_trusted_failures_fail_closed_and_retry() -> None:
+    port = _find_free_port()
+    mp.spawn(_worker_gloo_unilateral_trusted_failures, args=(port,), nprocs=2, join=True)
+
+
+class _FailOnSecondChunkTransport(HCCLEPTransport):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.launch_count = 0
+
+    def all_to_all_async_trusted(self, *args, **kwargs):
+        self.launch_count += 1
+        if self.launch_count == 2:
+            raise RuntimeError("injected mid-loop chunk 1 failure")
+        return super().all_to_all_async_trusted(*args, **kwargs)
+
+
+def _worker_gloo_mid_loop_chunk_failure(rank: int, port: int) -> None:
+    from rl_engine.distributed.algorithms.expert_parallel_overlap import _run_chunked_all_to_all
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=10),
+    )
+    try:
+        pool = EPBufferPool(device="cpu", max_bytes=1 << 20)
+        transport = _FailOnSecondChunkTransport(
+            device="cpu",
+            buffer_pool=pool,
+            config=HCCLEPTransportConfig(max_inflight_ops=4, max_buffer_bytes=1 << 20),
+        )
+        num_experts = 4
+        hidden_dim = 8
+        top_k = 2
+        dtype = torch.float32
+        per_rank = _make_data("normal", 2, num_experts, hidden_dim, top_k, dtype)
+        h, ids, w, mask, _, _ = per_rank[rank]
+        topo = EPTopology.contiguous(num_experts, 2, rank)
+        plan = build_ep_dispatch_plan(
+            topo,
+            ids,
+            topk_weights=w,
+            valid_mask=mask,
+            hidden_dim=hidden_dim,
+            dtype=dtype,
+            transport=transport,
+        )
+        overlap_plan = build_ep_overlap_plan(
+            plan, direction="dispatch", num_chunks=3, max_inflight=2
+        )
+        total_send = overlap_plan.total_send_rows
+        send_bytes = max(1, total_send * hidden_dim * 4)
+        send_lease = pool.acquire(send_bytes)
+        send_buf = send_lease.view_as((total_send, hidden_dim), dtype)
+        send_buf.fill_(float(rank + 1))
+
+        with pytest.raises(RuntimeError, match="injected mid-loop chunk 1 failure"):
+            _run_chunked_all_to_all(
+                overlap_plan,
+                transport,
+                send_buf,
+                out_device=torch.device("cpu"),
+                call_index=0,
+                work_per_chunk=None,
+                allow_trusted=True,
+            )
+        assert transport.launch_count == 2
+        stats = transport.stats()
+        assert stats.active_inflight_ops == 0
+        assert stats.active_buffer_bytes == 0
+        assert not send_lease.in_flight
+        send_lease.release()
+        assert pool.active_bytes == 0
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.ws2
+def test_gloo_mid_loop_chunk_failure_drains_pending_handles_and_leases() -> None:
+    port = _find_free_port()
+    mp.spawn(_worker_gloo_mid_loop_chunk_failure, args=(port,), nprocs=2, join=True)
 
 
 # ---------------------------------------------------------------------------

@@ -607,23 +607,61 @@ def _resolve_exec_device(transport: EPTransport, out_device: torch.device) -> to
     return device if isinstance(device, torch.device) else out_device
 
 
+@dataclass(frozen=True)
+class _PreallocatedChunkBuffers:
+    """Chunk scratch and padding buffers pre-allocated before the fused handshake."""
+
+    dtype: torch.dtype
+    trailing: tuple[int, ...]
+    out_device: torch.device
+    comm_device: torch.device
+    recv_full: torch.Tensor
+    scratch: dict[int, torch.Tensor]
+    padded_send: dict[int, torch.Tensor]
+    padded_recv: dict[int, torch.Tensor]
+
+
 def _preflight_capacity(
     plan: EPOverlapPlan,
     transport: EPTransport,
     *,
     hidden_dim: int,
 ) -> None:
-    """Local capacity checks performed before submitting any chunk."""
-    config = getattr(transport, "config", None)
-    if config is None:
-        return
-    max_inflight_ops = getattr(config, "max_inflight_ops", None)
-    if _is_int(max_inflight_ops) and plan.max_inflight > max_inflight_ops:
-        raise EPPlanError(
-            f"max_inflight ({plan.max_inflight}) exceeds transport "
-            f"max_inflight_ops ({max_inflight_ops})"
-        )
-    max_buffer_bytes = getattr(config, "max_buffer_bytes", None)
+    """Local capacity and live headroom checks performed before submitting any chunk."""
+    snapshot_fn = getattr(transport, "overlap_preflight_snapshot", None)
+    if callable(snapshot_fn):
+        (
+            poisoned,
+            poison_reason,
+            active_ops,
+            active_bytes,
+            max_inflight_ops,
+            max_buffer_bytes,
+        ) = snapshot_fn()
+        if poisoned:
+            raise EPPlanError(f"transport is poisoned: {poison_reason}")
+    else:
+        if bool(getattr(transport, "poisoned", False)):
+            raise EPPlanError("transport is poisoned")
+        config = getattr(transport, "config", None)
+        if config is None:
+            return
+        active_ops = 0
+        active_bytes = 0
+        max_inflight_ops = getattr(config, "max_inflight_ops", None)
+        max_buffer_bytes = getattr(config, "max_buffer_bytes", None)
+    if _is_int(max_inflight_ops):
+        if plan.max_inflight > max_inflight_ops:
+            raise EPPlanError(
+                f"max_inflight ({plan.max_inflight}) exceeds transport "
+                f"max_inflight_ops ({max_inflight_ops})"
+            )
+        needed_ops = min(plan.max_inflight, plan.active_chunks)
+        if active_ops + needed_ops > max_inflight_ops:
+            raise EPPlanError(
+                f"active in-flight ops ({active_ops}) + chunked overlap ops ({needed_ops}) "
+                f"exceed transport max_inflight_ops ({max_inflight_ops})"
+            )
     if max_buffer_bytes is None or not plan.chunk_active:
         return
     footprint_per_chunk: list[int] = []
@@ -631,25 +669,93 @@ def _preflight_capacity(
         if not plan.chunk_active[c]:
             continue
         recv_rows = plan.chunk_recv_row_counts[c]
-        send_rows = sum(plan.chunk_send_counts[c])
         recv_bytes = recv_rows * plan.row_bytes
         staging = 0
-        if plan.chunk_has_zero_split[c]:
+        if plan.world_size > 1 and plan.chunk_has_zero_split[c]:
             padded_send = sum(count if count > 0 else 1 for count in plan.chunk_send_counts[c])
             padded_recv = sum(count if count > 0 else 1 for count in plan.chunk_recv_counts[c])
             staging = (padded_send + padded_recv) * plan.row_bytes
-        del send_rows
         footprint_per_chunk.append(recv_bytes + staging)
     if len(footprint_per_chunk) > plan.max_inflight:
         peak = sum(sorted(footprint_per_chunk, reverse=True)[: plan.max_inflight])
     else:
         peak = sum(footprint_per_chunk)
-    if peak > int(max_buffer_bytes):
+    if active_bytes + peak > int(max_buffer_bytes):
         raise EPPlanError(
-            f"chunked overlap peak in-flight bytes ({peak}) exceed transport "
-            f"max_buffer_bytes ({max_buffer_bytes})"
+            f"chunked overlap peak in-flight bytes ({peak}) + active bytes ({active_bytes}) "
+            f"exceed transport max_buffer_bytes ({max_buffer_bytes})"
         )
     del hidden_dim
+
+
+def _preallocate_chunk_buffers(
+    overlap_plan: EPOverlapPlan,
+    transport: EPTransport,
+    *,
+    dtype: torch.dtype,
+    trailing: tuple[int, ...],
+    out_device: torch.device,
+) -> _PreallocatedChunkBuffers:
+    """Pre-allocate output, scratch, and padding buffers before the fused handshake."""
+    comm_device = _resolve_exec_device(transport, out_device)
+    recv_full = torch.empty(
+        (overlap_plan.total_recv_rows, *trailing),
+        dtype=dtype,
+        device=out_device,
+    )
+    scratch: dict[int, torch.Tensor] = {}
+    padded_send: dict[int, torch.Tensor] = {}
+    padded_recv: dict[int, torch.Tensor] = {}
+    has_async = callable(getattr(transport, "all_to_all_async_trusted", None)) or callable(
+        getattr(transport, "all_to_all_async", None)
+    )
+    active_count = overlap_plan.active_chunks
+    num_slots = min(overlap_plan.max_inflight, active_count) if has_async else 0
+    if num_slots > 0:
+        max_recv_rows = max(overlap_plan.chunk_recv_row_counts)
+        if max_recv_rows > 0:
+            for slot in range(num_slots):
+                scratch[slot] = torch.empty(
+                    (max_recv_rows, *trailing),
+                    dtype=dtype,
+                    device=comm_device,
+                )
+        if overlap_plan.world_size > 1:
+            padded_chunks = [
+                c
+                for c in range(overlap_plan.num_chunks)
+                if overlap_plan.chunk_active[c] and overlap_plan.chunk_has_zero_split[c]
+            ]
+            if padded_chunks:
+                max_ps = max(
+                    sum(cnt if cnt > 0 else 1 for cnt in overlap_plan.chunk_send_counts[c])
+                    for c in padded_chunks
+                )
+                max_pr = max(
+                    sum(cnt if cnt > 0 else 1 for cnt in overlap_plan.chunk_recv_counts[c])
+                    for c in padded_chunks
+                )
+                for slot in range(num_slots):
+                    padded_send[slot] = torch.zeros(
+                        (max_ps, *trailing),
+                        dtype=dtype,
+                        device=comm_device,
+                    )
+                    padded_recv[slot] = torch.empty(
+                        (max_pr, *trailing),
+                        dtype=dtype,
+                        device=comm_device,
+                    )
+    return _PreallocatedChunkBuffers(
+        dtype=dtype,
+        trailing=trailing,
+        out_device=out_device,
+        comm_device=comm_device,
+        recv_full=recv_full,
+        scratch=scratch,
+        padded_send=padded_send,
+        padded_recv=padded_recv,
+    )
 
 
 def _run_chunked_all_to_all(
@@ -661,6 +767,7 @@ def _run_chunked_all_to_all(
     call_index: int,
     work_per_chunk: WorkPerChunkFn | None,
     allow_trusted: bool = False,
+    preallocated: _PreallocatedChunkBuffers | None = None,
 ) -> tuple[torch.Tensor, EPOverlapRunStats, BaseException | None]:
     t_start = time.perf_counter()
     if not isinstance(overlap_plan, EPOverlapPlan):
@@ -678,17 +785,28 @@ def _run_chunked_all_to_all(
         trailing_elems *= dim
     if trailing_elems * send_buf.element_size() != overlap_plan.row_bytes:
         raise EPPlanError("send_buf row bytes disagree with overlap plan")
-    recv_full = torch.empty(
-        (overlap_plan.total_recv_rows, *trailing),
-        dtype=send_buf.dtype,
-        device=out_device,
+    comm_device = _resolve_exec_device(transport, out_device)
+    prealloc_matches = (
+        preallocated is not None
+        and preallocated.dtype == send_buf.dtype
+        and preallocated.trailing == trailing
+        and preallocated.out_device == out_device
+        and preallocated.comm_device == comm_device
     )
+    if prealloc_matches:
+        assert preallocated is not None
+        recv_full = preallocated.recv_full
+    else:
+        recv_full = torch.empty(
+            (overlap_plan.total_recv_rows, *trailing),
+            dtype=send_buf.dtype,
+            device=out_device,
+        )
     trusted_fn = getattr(transport, "all_to_all_async_trusted", None) if allow_trusted else None
     use_trusted = callable(trusted_fn)
     async_fn = trusted_fn if use_trusted else getattr(transport, "all_to_all_async", None)
     any_active = any(overlap_plan.chunk_active)
     use_async = callable(async_fn) and any_active
-    comm_device = _resolve_exec_device(transport, out_device)
 
     launch_ms = 0.0
     wait_ms = 0.0
@@ -717,7 +835,14 @@ def _run_chunked_all_to_all(
         if not send_exec.is_contiguous():
             send_exec = send_exec.contiguous()
         max_recv_rows = max(overlap_plan.chunk_recv_row_counts)
-        scratch: dict[int, torch.Tensor] = {}
+        scratch: dict[int, torch.Tensor] = dict(preallocated.scratch) if prealloc_matches else {}
+        padded_send_pool: dict[int, torch.Tensor] = (
+            dict(preallocated.padded_send) if prealloc_matches else {}
+        )
+        padded_recv_pool: dict[int, torch.Tensor] = (
+            dict(preallocated.padded_recv) if prealloc_matches else {}
+        )
+        used_slots: set[int] = set()
         pending: deque[tuple[int, Any, int]] = deque()
         launch_counter = 0
 
@@ -725,63 +850,105 @@ def _run_chunked_all_to_all(
             nonlocal wait_ms
             t0 = time.perf_counter()
             try:
-                chunk_out = handle.wait()
+                try:
+                    chunk_out = handle.wait()
+                finally:
+                    wait_ms += (time.perf_counter() - t0) * 1000.0
+                _scatter_chunk(
+                    recv_full, chunk_out, overlap_plan, chunk_idx, out_device=out_device
+                )
             finally:
-                wait_ms += (time.perf_counter() - t0) * 1000.0
-            _scatter_chunk(recv_full, chunk_out, overlap_plan, chunk_idx, out_device=out_device)
-            release = getattr(handle, "release", None)
-            if callable(release):
-                release()
+                release = getattr(handle, "release", None)
+                if callable(release):
+                    release()
 
-        for c in range(overlap_plan.num_chunks):
-            while len(pending) >= overlap_plan.max_inflight:
+        def _drain_pending_handles() -> None:
+            while pending:
+                _, old_handle, _ = pending.popleft()
+                try:
+                    old_handle.wait()
+                except Exception:
+                    pass
+                finally:
+                    release = getattr(old_handle, "release", None)
+                    if callable(release):
+                        try:
+                            release()
+                        except Exception:
+                            pass
+
+        try:
+            for c in range(overlap_plan.num_chunks):
+                while len(pending) >= overlap_plan.max_inflight:
+                    old_c, old_handle, _ = pending.popleft()
+                    _wait_and_scatter(old_c, old_handle)
+                if overlap_plan.chunk_active[c]:
+                    slot = launch_counter % overlap_plan.max_inflight
+                    rows = overlap_plan.chunk_recv_row_counts[c]
+                    recv_arg: torch.Tensor | None = None
+                    if rows > 0:
+                        if max_recv_rows <= 0:
+                            raise EPPlanError("internal error: positive chunk rows with zero max")
+                        if slot not in used_slots:
+                            if slot not in scratch:
+                                scratch[slot] = torch.empty(
+                                    (max_recv_rows, *trailing),
+                                    dtype=send_buf.dtype,
+                                    device=comm_device,
+                                )
+                            used_slots.add(slot)
+                            buffer_allocations += 1
+                        else:
+                            buffer_reuses += 1
+                        recv_arg = scratch[slot][:rows]
+                    s_start, s_end = overlap_plan.send_ranges[c]
+                    send_slice = send_exec[s_start:s_end]
+                    if not send_slice.is_contiguous():
+                        send_slice = send_slice.contiguous()
+                    t0 = time.perf_counter()
+                    if use_trusted:
+                        ps_arg: torch.Tensor | None = None
+                        pr_arg: torch.Tensor | None = None
+                        if (
+                            overlap_plan.world_size > 1
+                            and overlap_plan.chunk_has_zero_split[c]
+                            and slot in padded_send_pool
+                            and slot in padded_recv_pool
+                        ):
+                            ps_rows = sum(
+                                cnt if cnt > 0 else 1 for cnt in overlap_plan.chunk_send_counts[c]
+                            )
+                            pr_rows = sum(
+                                cnt if cnt > 0 else 1 for cnt in overlap_plan.chunk_recv_counts[c]
+                            )
+                            ps_arg = padded_send_pool[slot][:ps_rows]
+                            pr_arg = padded_recv_pool[slot][:pr_rows]
+                        handle = async_fn(
+                            send_slice,
+                            overlap_plan.chunk_send_counts[c],
+                            overlap_plan.chunk_recv_counts[c],
+                            pad_all=overlap_plan.chunk_has_zero_split[c],
+                            recv_buf=recv_arg,
+                            padded_send_buf=ps_arg,
+                            padded_recv_buf=pr_arg,
+                        )
+                    else:
+                        handle = async_fn(
+                            send_slice,
+                            overlap_plan.chunk_send_counts[c],
+                            overlap_plan.chunk_recv_counts[c],
+                            recv_buf=recv_arg,
+                        )
+                    launch_ms += (time.perf_counter() - t0) * 1000.0
+                    pending.append((c, handle, slot))
+                    launch_counter += 1
+                    peak_inflight = max(peak_inflight, len(pending))
+                _call_work(c)
+            while pending:
                 old_c, old_handle, _ = pending.popleft()
                 _wait_and_scatter(old_c, old_handle)
-            if overlap_plan.chunk_active[c]:
-                slot = launch_counter % overlap_plan.max_inflight
-                rows = overlap_plan.chunk_recv_row_counts[c]
-                recv_arg: torch.Tensor | None = None
-                if rows > 0:
-                    if max_recv_rows <= 0:
-                        raise EPPlanError("internal error: positive chunk rows with zero max")
-                    if slot not in scratch:
-                        scratch[slot] = torch.empty(
-                            (max_recv_rows, *trailing),
-                            dtype=send_buf.dtype,
-                            device=comm_device,
-                        )
-                        buffer_allocations += 1
-                    else:
-                        buffer_reuses += 1
-                    recv_arg = scratch[slot][:rows]
-                s_start, s_end = overlap_plan.send_ranges[c]
-                send_slice = send_exec[s_start:s_end]
-                if not send_slice.is_contiguous():
-                    send_slice = send_slice.contiguous()
-                t0 = time.perf_counter()
-                if use_trusted:
-                    handle = async_fn(
-                        send_slice,
-                        overlap_plan.chunk_send_counts[c],
-                        overlap_plan.chunk_recv_counts[c],
-                        pad_all=overlap_plan.chunk_has_zero_split[c],
-                        recv_buf=recv_arg,
-                    )
-                else:
-                    handle = async_fn(
-                        send_slice,
-                        overlap_plan.chunk_send_counts[c],
-                        overlap_plan.chunk_recv_counts[c],
-                        recv_buf=recv_arg,
-                    )
-                launch_ms += (time.perf_counter() - t0) * 1000.0
-                pending.append((c, handle, slot))
-                launch_counter += 1
-                peak_inflight = max(peak_inflight, len(pending))
-            _call_work(c)
-        while pending:
-            old_c, old_handle, _ = pending.popleft()
-            _wait_and_scatter(old_c, old_handle)
+        finally:
+            _drain_pending_handles()
     else:
         for c in range(overlap_plan.num_chunks):
             if overlap_plan.chunk_active[c]:
@@ -877,6 +1044,9 @@ class ChunkedEPTransport:
         self._meta_verified_call = -1
         self._meta_tensor_cache: dict[tuple[tuple[int, ...], torch.device], torch.Tensor] = {}
         self._peer_wrapper_verified = False
+        self._prepared_buffers: dict[int, _PreallocatedChunkBuffers] = {}
+        self._prepared_call_idx = -1
+        self._pre_error: BaseException | None = None
 
     def set_pending_error(self, error: BaseException) -> None:
         """Attach a local stage error to be exchanged at the next transfer handshake."""
@@ -913,6 +1083,63 @@ class ChunkedEPTransport:
     def transport(self) -> EPTransport:
         return self._transport
 
+    def _clear_prepared_call(self, idx: int) -> None:
+        self._prepared_buffers.pop(idx, None)
+        if self._prepared_call_idx == idx:
+            self._prepared_call_idx = -1
+        self._pre_error = None
+
+    def _prepare_for_call(self, idx: int, *, out_device: torch.device) -> None:
+        """Validate plan/transport headroom and pre-allocate chunk buffers before handshake."""
+        self._pre_error = None
+        if self._init_error is not None or self._pending_error is not None:
+            self._prepared_buffers.pop(idx, None)
+            self._prepared_call_idx = -1
+            return
+        try:
+            overlap_plan = (
+                self._overlap_plans[idx]
+                if 0 <= idx < len(self._overlap_plans)
+                and isinstance(self._overlap_plans[idx], EPOverlapPlan)
+                else None
+            )
+            if overlap_plan is None:
+                raise EPPlanError(
+                    "all_to_all_v called more times than overlap plans were configured"
+                )
+            if int(overlap_plan.world_size) != self.world_size:
+                raise EPPlanError("overlap plan world_size disagrees with transport")
+            if int(overlap_plan.rank) != self.rank:
+                raise EPPlanError("overlap plan rank disagrees with transport")
+            base_plan = self._plan if isinstance(self._plan, EPDispatchPlan) else None
+            if base_plan is not None and overlap_plan.plan_fingerprint != (
+                base_plan.plan_fingerprint()
+            ):
+                raise EPPlanError("overlap plan fingerprint disagrees with EP plan")
+            _preflight_capacity(
+                overlap_plan,
+                self._transport,
+                hidden_dim=overlap_plan.hidden_dim,
+            )
+            if base_plan is not None and self._prepared_call_idx != idx:
+                plan_device = base_plan.mappings._raw("valid_flat_indices").device
+                target_out_dev = out_device if out_device.type != "meta" else plan_device
+                self._prepared_buffers[idx] = _preallocate_chunk_buffers(
+                    overlap_plan,
+                    self._transport,
+                    dtype=base_plan.dtype,
+                    trailing=(overlap_plan.hidden_dim,),
+                    out_device=target_out_dev,
+                )
+                self._prepared_call_idx = idx
+        except BaseException as exc:  # noqa: BLE001 - exchanged atomically in handshake
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
+            self._prepared_buffers.pop(idx, None)
+            if self._prepared_call_idx == idx:
+                self._prepared_call_idx = -1
+            self._pre_error = exc
+
     def _overlap_meta_for_current_call(self) -> tuple[int, ...]:
         idx = self._call_index
         plan = (
@@ -931,7 +1158,7 @@ class ChunkedEPTransport:
                 else 0
             )
             topology_sig = 0
-        if self._init_error is not None:
+        if self._init_error is not None or self._pre_error is not None:
             err_code = _ERR_OVERLAP_LOCAL
         elif self._pending_error is not None:
             err_code = _ERR_OVERLAP_WORK
@@ -948,7 +1175,11 @@ class ChunkedEPTransport:
         )
 
     def _local_meta_error_detail(self) -> str:
-        error = self._init_error if self._init_error is not None else self._pending_error
+        error = (
+            self._init_error
+            if self._init_error is not None
+            else (self._pre_error if self._pre_error is not None else self._pending_error)
+        )
         if error is None:
             return ""
         return f" (local detail: {type(error).__name__}: {error})"
@@ -962,6 +1193,8 @@ class ChunkedEPTransport:
             or local_vec.numel() < _OVERLAP_META_START + _OVERLAP_META_WIDTH
         ):
             return self._transport.all_gather_int64(local_vec)
+        cur_idx = self._call_index
+        self._prepare_for_call(cur_idx, out_device=local_vec.device)
         meta = self._overlap_meta_for_current_call()
         meta_key = (meta, local_vec.device)
         meta_tensor = self._meta_tensor_cache.get(meta_key)
@@ -971,16 +1204,21 @@ class ChunkedEPTransport:
         injected = local_vec.clone()
         injected[_OVERLAP_META_START : _OVERLAP_META_START + _OVERLAP_META_WIDTH].copy_(meta_tensor)
         fast_handshake = getattr(self._transport, "all_gather_handshake_int64", None)
-        if self._peer_wrapper_verified and callable(fast_handshake):
-            gathered_cpu = fast_handshake(injected).to("cpu")
-        else:
-            gathered_cpu = self._transport.all_gather_int64(injected).to("cpu")
+        try:
+            if self._peer_wrapper_verified and callable(fast_handshake):
+                gathered_cpu = fast_handshake(injected).to("cpu")
+            else:
+                gathered_cpu = self._transport.all_gather_int64(injected).to("cpu")
+        except BaseException:
+            self._clear_prepared_call(cur_idx)
+            raise
         ws = self.world_size
         if (
             gathered_cpu.ndim != 2
             or gathered_cpu.size(0) != ws
             or gathered_cpu.size(1) < _OVERLAP_META_START + _OVERLAP_META_WIDTH
         ):
+            self._clear_prepared_call(cur_idx)
             raise EPPlanError("overlapped EP handshake returned malformed vector")
         rows = [
             tuple(
@@ -991,17 +1229,19 @@ class ChunkedEPTransport:
         ]
         detail = self._local_meta_error_detail()
         if len(set(rows)) != 1:
+            self._clear_prepared_call(cur_idx)
             raise EPPlanError(
                 "overlapped EP transfer validation failed across ranks: overlap metadata "
                 f"mismatch (rows={rows}){detail}"
             )
         if rows[0][0] != 0:
+            self._clear_prepared_call(cur_idx)
             raise EPPlanError(
                 "overlapped EP transfer validation failed across ranks: overlap error "
                 f"code={rows[0][0]}{detail}"
             )
         self._peer_wrapper_verified = True
-        self._meta_verified_call = self._call_index
+        self._meta_verified_call = cur_idx
         return gathered_cpu
 
     def _next_plan(self) -> tuple[int, EPOverlapPlan | None]:
@@ -1025,6 +1265,9 @@ class ChunkedEPTransport:
         expected_call_idx = self._call_index
         meta_verified = self._meta_verified_call == expected_call_idx
         self._meta_verified_call = -1
+        preallocated = self._prepared_buffers.pop(expected_call_idx, None)
+        if self._prepared_call_idx == expected_call_idx:
+            self._prepared_call_idx = -1
         call_idx, overlap_plan = self._next_plan()
         base_plan = self._plan if isinstance(self._plan, EPDispatchPlan) else None
         plan_device = (
@@ -1094,6 +1337,14 @@ class ChunkedEPTransport:
             if trailing_elems * send_buf.element_size() != overlap_plan.row_bytes:
                 raise EPPlanError("send_buf row bytes disagree with overlap plan")
             _preflight_capacity(overlap_plan, self._transport, hidden_dim=overlap_plan.hidden_dim)
+            if preallocated is None and not meta_verified:
+                preallocated = _preallocate_chunk_buffers(
+                    overlap_plan,
+                    self._transport,
+                    dtype=send_buf.dtype,
+                    trailing=tuple(int(d) for d in send_buf.shape[1:]),
+                    out_device=send_device,
+                )
             meta_values = (
                 overlap_plan.chunk_rows,
                 overlap_plan.num_chunks,
@@ -1126,12 +1377,22 @@ class ChunkedEPTransport:
         )
         if not meta_verified:
             pre_meta = (err_code, 100 + call_idx, plan_fp, *meta_values)
-            _overlap_handshake(self._transport, pre_meta, err_detail, device=send_device)
+            try:
+                _overlap_handshake(self._transport, pre_meta, err_detail, device=send_device)
+            except BaseException:
+                preallocated = None
+                raise
             if err_code != 0:
+                preallocated = None
                 raise EPPlanError(err_detail)
         elif err_code != 0:
             # Metadata was already exchanged and validated through an EP handshake;
-            # reaching here with a late local error means caller-side misuse.
+            # reaching here with a late local error means caller-side misuse or state
+            # drift after handshake. Poison fail-closed on multi-rank transports.
+            preallocated = None
+            poison_fn = getattr(self._transport, "_poison_fail_closed", None)
+            if self.world_size > 1 and callable(poison_fn):
+                poison_fn(f"late post-handshake overlap validation error: {err_detail}")
             raise EPPlanError(err_detail)
         assert overlap_plan is not None
 
@@ -1148,11 +1409,16 @@ class ChunkedEPTransport:
                 call_index=call_idx,
                 work_per_chunk=self._work_per_chunk,
                 allow_trusted=isinstance(self._plan, EPDispatchPlan),
+                preallocated=preallocated,
             )
         except BaseException as exc:  # noqa: BLE001 - exchanged atomically below
             if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                 raise
             runner_error = exc
+        finally:
+            preallocated = None
+        if runner_error is not None and bool(getattr(self._transport, "poisoned", False)):
+            raise runner_error
         if work_error is not None:
             self.set_pending_error(work_error)
         is_last_call = call_idx >= max(0, len(self._overlap_plans) - 1)

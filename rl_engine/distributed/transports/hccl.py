@@ -2908,6 +2908,31 @@ class HCCLEPTransport:
                 per_mode_counts=dict(self._per_mode_counts),
             )
 
+    def overlap_preflight_snapshot(self) -> tuple[bool, str | None, int, int, int, int | None]:
+        """Return live transport state under lock for overlap pre-phase validation.
+
+        Returns ``(poisoned, poison_reason, active_ops, active_bytes,
+        max_inflight_ops, max_buffer_bytes)``.
+        """
+        with self._lock:
+            active_ops = len(self._inflight_handles) + self._reserved_ops
+            active_bytes = self._active_buffer_bytes + self._reserved_bytes
+            return (
+                self._poisoned,
+                self._poison_reason,
+                active_ops,
+                active_bytes,
+                self.config.max_inflight_ops,
+                self.config.max_buffer_bytes,
+            )
+
+    def _poison_fail_closed(self, reason: str) -> None:
+        """Mark transport poisoned so no subsequent collective can reuse a broken state."""
+        with self._lock:
+            if not self._poisoned:
+                self._poisoned = True
+                self._poison_reason = reason
+
     def recent_transfers(self) -> tuple[EPTransferRecord, ...]:
         with self._lock:
             return tuple(self._history)
@@ -3014,6 +3039,7 @@ class HCCLEPTransport:
         dist.all_gather(gathered, send, group=self._group)
         return torch.stack(gathered, dim=0).to(device=src_device)
 
+    @_serialized_on_group
     def all_gather_handshake_int64(self, local_vec: torch.Tensor) -> torch.Tensor:
         """Fast fixed-length int64 handshake exchange, returning CPU gathered rows.
 
@@ -3022,6 +3048,9 @@ class HCCLEPTransport:
         prologue because every rank is contractually sending the same fixed-length
         int64 vector built by ``_make_handshake_vector``.
         """
+        with self._lock:
+            if self._poisoned:
+                raise EPTransportError(f"HCCLEPTransport is poisoned: {self._poison_reason}")
         if (
             not isinstance(local_vec, torch.Tensor)
             or local_vec.ndim != 1
@@ -3096,15 +3125,18 @@ class HCCLEPTransport:
         recv_buf: torch.Tensor | None = None,
         recv_lease: EPBufferLease | None = None,
         tag: str | int | None = None,
+        padded_send_buf: torch.Tensor | None = None,
+        padded_recv_buf: torch.Tensor | None = None,
     ) -> EPTransferHandle:
         """Async all-to-all for a caller-validated chunk sequence (Task 27 overlap).
 
         Skips the per-launch cross-rank metadata and memory-preparation handshakes and
         relies on the caller's fixed-length cross-rank validation (plan/counts/config/
-        topology/order) performed before submitting the chunk sequence. ``pad_all``
-        must be identical on every rank and True exactly when any peer split in this
-        call is zero, so zero-split padding stays globally consistent. All ranks must
-        launch the same chunk sequence in the same order.
+        topology/order/capacity/pre-allocation) performed before submitting the chunk
+        sequence. ``pad_all`` must be identical on every rank and True exactly when any
+        peer split in this call is zero, so zero-split padding stays globally consistent.
+        All ranks must launch the same chunk sequence in the same order. If an unexpected
+        local error occurs on ``world_size > 1``, the transport poisons itself fail-closed.
         """
         if not isinstance(pad_all, bool):
             raise EPTransportError(f"pad_all must be a bool; got {pad_all!r}")
@@ -3118,6 +3150,8 @@ class HCCLEPTransport:
             tag=tag,
             _trusted=True,
             _trusted_pad_all=pad_all,
+            _trusted_padded_send=padded_send_buf,
+            _trusted_padded_recv=padded_recv_buf,
         )
 
     def all_to_all(
@@ -3314,6 +3348,8 @@ class HCCLEPTransport:
         _allow_stage_send: bool = False,
         _trusted: bool = False,
         _trusted_pad_all: bool = False,
+        _trusted_padded_send: torch.Tensor | None = None,
+        _trusted_padded_recv: torch.Tensor | None = None,
     ) -> EPTransferHandle:
         if self._world_size <= 1:
             return self._launch_exchange_async_impl(
@@ -3327,6 +3363,8 @@ class HCCLEPTransport:
                 _allow_stage_send=_allow_stage_send,
                 _trusted=_trusted,
                 _trusted_pad_all=_trusted_pad_all,
+                _trusted_padded_send=_trusted_padded_send,
+                _trusted_padded_recv=_trusted_padded_recv,
             )
         state = _group_init_state(self._group)
         state.init_lock.acquire()
@@ -3346,6 +3384,8 @@ class HCCLEPTransport:
                 p2p_tags_supported=("gloo" in self._dist_backend),
                 _trusted=_trusted,
                 _trusted_pad_all=_trusted_pad_all,
+                _trusted_padded_send=_trusted_padded_send,
+                _trusted_padded_recv=_trusted_padded_recv,
             )
         finally:
             state.init_lock.release()
@@ -3365,6 +3405,8 @@ class HCCLEPTransport:
         p2p_tags_supported: bool = False,
         _trusted: bool = False,
         _trusted_pad_all: bool = False,
+        _trusted_padded_send: torch.Tensor | None = None,
+        _trusted_padded_recv: torch.Tensor | None = None,
     ) -> EPTransferHandle:
         local_exc: EPTransportError | None = None
         resolved_mode: EPTransportMode | None = None
@@ -3779,6 +3821,10 @@ class HCCLEPTransport:
                 )
         elif local_exc is not None:
             _rollback_attempt()
+            if _trusted and self._world_size > 1:
+                self._poison_fail_closed(
+                    f"trusted launch failed locally without peer sync: {local_exc}"
+                )
             raise local_exc
 
         assert resolved_mode is not None
@@ -3863,16 +3909,37 @@ class HCCLEPTransport:
                 if need_padding:
                     assert padded_s_counts is not None
                     assert padded_r_counts is not None
-                    padded_send = torch.zeros(
-                        (sum(padded_s_counts), *trailing_shape),
-                        dtype=effective_send_buf.dtype,
-                        device=self._device,
-                    )
-                    padded_recv = torch.empty(
-                        (sum(padded_r_counts), *trailing_shape),
-                        dtype=effective_send_buf.dtype,
-                        device=self._device,
-                    )
+                    expected_ps_shape = (sum(padded_s_counts), *trailing_shape)
+                    expected_pr_shape = (sum(padded_r_counts), *trailing_shape)
+                    if (
+                        _trusted_padded_send is not None
+                        and tuple(_trusted_padded_send.shape) == expected_ps_shape
+                        and _trusted_padded_send.dtype == effective_send_buf.dtype
+                        and _trusted_padded_send.device == self._device
+                        and _trusted_padded_send.is_contiguous()
+                    ):
+                        padded_send = _trusted_padded_send
+                        padded_send.zero_()
+                    else:
+                        padded_send = torch.zeros(
+                            expected_ps_shape,
+                            dtype=effective_send_buf.dtype,
+                            device=self._device,
+                        )
+                    if (
+                        _trusted_padded_recv is not None
+                        and tuple(_trusted_padded_recv.shape) == expected_pr_shape
+                        and _trusted_padded_recv.dtype == effective_send_buf.dtype
+                        and _trusted_padded_recv.device == self._device
+                        and _trusted_padded_recv.is_contiguous()
+                    ):
+                        padded_recv = _trusted_padded_recv
+                    else:
+                        padded_recv = torch.empty(
+                            expected_pr_shape,
+                            dtype=effective_send_buf.dtype,
+                            device=self._device,
+                        )
                     src_off = 0
                     pad_off = 0
                     for c, pc in zip(s_counts, padded_s_counts):
@@ -3967,6 +4034,10 @@ class HCCLEPTransport:
                 )
         elif prep_exc is not None:
             _rollback_attempt()
+            if _trusted and self._world_size > 1:
+                self._poison_fail_closed(
+                    f"trusted launch memory preparation failed without peer sync: {prep_exc}"
+                )
             raise prep_exc
 
         assert recv_tensor is not None
@@ -4174,6 +4245,10 @@ class HCCLEPTransport:
                     )
             else:
                 _rollback_attempt()
+                if _trusted and self._world_size > 1:
+                    self._poison_fail_closed(
+                        f"trusted launch failed unexpectedly without peer sync: {exc}"
+                    )
             raise
 
         assert recv_tensor is not None
