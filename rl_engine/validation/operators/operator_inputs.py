@@ -38,6 +38,7 @@ def make_operator_inputs(
         "det_gemm": _make_det_gemm_inputs,
         "attention": _make_attention_inputs,
         "global_gated_attention": _make_global_gated_attention_inputs,
+        "local_gated_attention": _make_global_gated_attention_inputs,
         "prefix_shared_attention": _make_prefix_shared_attention_inputs,
         "cp_attention": _make_cp_attention_inputs,
         "logp": _make_logp_inputs,
@@ -69,6 +70,7 @@ def operator_shape_name(op_name: str, args: argparse.Namespace) -> str:
         "det_gemm": f"{batch}x{seq}x{_matmul_k(args)}x{_matmul_n(args)}",
         "attention": f"{batch}x{DEFAULT_N_HEADS}x{seq}x{DEFAULT_HEAD_DIM}",
         "global_gated_attention": f"{batch}x{seq}x32x2x{MUSE_HEAD_DIM}",
+        "local_gated_attention": f"{batch}x{seq}x32x2x{MUSE_HEAD_DIM}",
         "prefix_shared_attention": f"{batch}x{_arg_int(args, 'n_heads', DEFAULT_N_HEADS)}"
         f"x{seq}x{DEFAULT_HEAD_DIM}",
         "cp_attention": f"{batch}x{DEFAULT_N_HEADS}x{seq}x{DEFAULT_HEAD_DIM}xcp2",

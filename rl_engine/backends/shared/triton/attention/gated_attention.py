@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""Triton kernels for Muse Glimmer gated attention (RFC #501 F4, ``global_gated_attention``).
+"""Triton kernels for Muse Glimmer gated attention (RFC #501 F3 and F4).
 
 Contract ``rlkernel.museglimmer.gated_attention.v1`` (docs/contracts/global-gated-attention.md),
-mode ``global``: full causal NoPE GQA with the elementwise sigmoid output gate fused into the
+global or sliding-window causal GQA with the elementwise sigmoid output gate fused into the
 epilogue. The CUDA kernels in ``csrc/cuda/attention/gated_attention.cu`` implement the same
 operation sequence and must agree with these kernels bit for bit.
 
@@ -45,6 +45,7 @@ from rl_engine.contracts.operators.gated_attention import (
     CONTRACT_ID,
     GQA_GROUP,
     HEAD_DIM,
+    LOCAL_WINDOW,
     LOG2E,
     MAX_CONTEXT,
     NUM_KV_HEADS,
@@ -147,6 +148,7 @@ if _TRITON_AVAILABLE:
         chunk_end,
         kv_len,
         scale_log2,
+        WINDOW: tl.constexpr,
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
         D: tl.constexpr,
@@ -183,6 +185,8 @@ if _TRITON_AVAILABLE:
             )
             x = tl.dot(q, tl.trans(k)) * scale_log2
             visible = kv_valid[None, :] & (offs_n[None, :] <= q_pos[:, None])
+            if WINDOW:
+                visible = visible & (offs_n[None, :] > q_pos[:, None] - WINDOW)
             x = tl.where(visible, x, float("-inf"))
             row_max = tl.max(x, 1)
             block_empty = row_max == float("-inf")
@@ -283,6 +287,7 @@ if _TRITON_AVAILABLE:
         scale_log2,
         log2e_c,
         GROUP_SIZE: tl.constexpr,
+        WINDOW: tl.constexpr,
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
         CHUNK: tl.constexpr,
@@ -319,7 +324,10 @@ if _TRITON_AVAILABLE:
         l_i = tl.zeros((BLOCK_M,), dtype=tl.float32)
         acc = tl.zeros((BLOCK_M, D), dtype=tl.float32)
         num_chunks = tl.cdiv(tile_kv_end, CHUNK)
-        for chunk in range(0, num_chunks):
+        first_chunk = 0
+        if WINDOW:
+            first_chunk = tl.maximum(kv_len - q_len + start_m - WINDOW + 1, 0) // CHUNK
+        for chunk in range(first_chunk, num_chunks):
             chunk_start = chunk * CHUNK
             chunk_end = tl.minimum(chunk_start + CHUNK, tile_kv_end)
             mc, lc, accc = _chunk_state(
@@ -340,6 +348,7 @@ if _TRITON_AVAILABLE:
                 chunk_end,
                 kv_len,
                 scale_log2,
+                WINDOW,
                 BLOCK_M,
                 BLOCK_N,
                 D,
@@ -393,6 +402,7 @@ if _TRITON_AVAILABLE:
         stride_pacc_t,
         scale_log2,
         GROUP_SIZE: tl.constexpr,
+        WINDOW: tl.constexpr,
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
         CHUNK: tl.constexpr,
@@ -408,7 +418,9 @@ if _TRITON_AVAILABLE:
         q_start = tl.load(cu_q_ptr + seq)
         q_len = tl.load(cu_q_ptr + seq + 1) - q_start
         kv_len = tl.load(seqlen_k_ptr + seq)
-        chunk_start = chunk * CHUNK
+        # One query per live row. Only the scratch slots are rebased.
+        first = tl.maximum(kv_len - WINDOW, 0) // CHUNK if WINDOW else 0
+        chunk_start = (first + chunk) * CHUNK
         if chunk_start >= kv_len:
             return
         chunk_end = tl.minimum(chunk_start + CHUNK, kv_len)
@@ -443,6 +455,7 @@ if _TRITON_AVAILABLE:
             chunk_end,
             kv_len,
             scale_log2,
+            WINDOW,
             BLOCK_M,
             BLOCK_N,
             D,
@@ -483,6 +496,7 @@ if _TRITON_AVAILABLE:
         stride_lh,
         log2e_c,
         CHUNK: tl.constexpr,
+        WINDOW: tl.constexpr,
         D: tl.constexpr,
         SAVE_AUX: tl.constexpr,
         PTX: tl.constexpr,
@@ -492,7 +506,8 @@ if _TRITON_AVAILABLE:
         tok = tl.program_id(0).to(tl.int64)
         seq = tl.load(seq_of_tok_ptr + tok)
         kv_len = tl.load(seqlen_k_ptr + seq)
-        num_chunks = tl.cdiv(kv_len, CHUNK)
+        first = tl.maximum(kv_len - WINDOW, 0) // CHUNK if WINDOW else 0
+        num_chunks = tl.cdiv(kv_len, CHUNK) - first
         heads = tl.program_id(1) + tl.arange(0, 1)
         offs_d = tl.arange(0, D)
         state = tok * stride_pt + heads
@@ -580,6 +595,7 @@ if _TRITON_AVAILABLE:
         stride_lh,
         scale_log2,
         GROUP_SIZE: tl.constexpr,
+        WINDOW: tl.constexpr,
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
         D: tl.constexpr,
@@ -614,7 +630,8 @@ if _TRITON_AVAILABLE:
         mass = tl.zeros((BLOCK_M,), dtype=tl.float32)
         delta = tl.zeros((BLOCK_M,), dtype=tl.float32)
         end_n = tl.minimum(length, start_m + BLOCK_M)
-        for start_n in range(0, end_n, BLOCK_N):
+        first_n = tl.maximum(start_m - WINDOW, 0) if WINDOW else 0
+        for start_n in range(first_n, end_n, BLOCK_N):
             offs_n = start_n + tl.arange(0, BLOCK_N)
             kv_valid = offs_n < length
             ktok = (start + offs_n).to(tl.int64)
@@ -630,6 +647,8 @@ if _TRITON_AVAILABLE:
             )
             x = tl.dot(q, tl.trans(k)) * scale_log2
             visible = row_live[:, None] & kv_valid[None, :] & (offs_n[None, :] <= offs_m[:, None])
+            if WINDOW:
+                visible = visible & (offs_n[None, :] > offs_m[:, None] - WINDOW)
             p = tl.where(visible, tl.exp2(x - lse_safe[:, None]), 0.0)
             dp = tl.dot(do, tl.trans(v))
             dp = tl.dot(do_lo, tl.trans(v), dp)
@@ -668,6 +687,7 @@ if _TRITON_AVAILABLE:
         scale_log2,
         sm_scale,
         GROUP_SIZE: tl.constexpr,
+        WINDOW: tl.constexpr,
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
         D: tl.constexpr,
@@ -701,7 +721,8 @@ if _TRITON_AVAILABLE:
         delta = tl.load(delta_ptr + row + stride_lh, mask=row_valid, other=0.0)
         dq = tl.zeros((BLOCK_M, D), dtype=tl.float32)
         end_n = tl.minimum(length, start_m + BLOCK_M)
-        for start_n in range(0, end_n, BLOCK_N):
+        first_n = tl.maximum(start_m - WINDOW, 0) if WINDOW else 0
+        for start_n in range(first_n, end_n, BLOCK_N):
             offs_n = start_n + tl.arange(0, BLOCK_N)
             kv_valid = offs_n < length
             ktok = (start + offs_n).to(tl.int64)
@@ -717,6 +738,8 @@ if _TRITON_AVAILABLE:
             )
             x = tl.dot(q, tl.trans(k)) * scale_log2
             visible = row_live[:, None] & kv_valid[None, :] & (offs_n[None, :] <= offs_m[:, None])
+            if WINDOW:
+                visible = visible & (offs_n[None, :] > offs_m[:, None] - WINDOW)
             p = tl.where(visible, tl.exp2(x - lse_safe[:, None]), 0.0)
             dp = tl.dot(do, tl.trans(v))
             dp = tl.dot(do_lo, tl.trans(v), dp)
@@ -762,6 +785,7 @@ if _TRITON_AVAILABLE:
         GROUP_SIZE: tl.constexpr,
         HEAD_GROUP: tl.constexpr,
         NUM_CHUNKS: tl.constexpr,
+        WINDOW: tl.constexpr,
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
         D: tl.constexpr,
@@ -805,9 +829,10 @@ if _TRITON_AVAILABLE:
         dv = tl.zeros((BLOCK_N, D), dtype=tl.float32)
         # Tiles whose last query precedes the key block contribute nothing and are skipped.
         first_m = c0 + tl.maximum(((start_n - c0) // BLOCK_M) * BLOCK_M, 0)
+        stop_m = tl.minimum(c1, start_n + BLOCK_N - 1 + WINDOW) if WINDOW else c1
         for hh in range(0, HEAD_GROUP):
             head = kv_head * GROUP_SIZE + grp * HEAD_GROUP + hh
-            for start_m in range(first_m, c1, BLOCK_M):
+            for start_m in range(first_m, stop_m, BLOCK_M):
                 offs_m = start_m + tl.arange(0, BLOCK_M)
                 row_valid = offs_m < c1
                 tok = (start + offs_m).to(tl.int64)
@@ -827,6 +852,8 @@ if _TRITON_AVAILABLE:
                 delta = tl.load(delta_ptr + row + stride_lh, mask=row_valid, other=0.0)
                 xt = tl.dot(k, tl.trans(q)) * scale_log2
                 vis = kv_valid[:, None] & row_live[None, :] & (offs_n[:, None] <= offs_m[None, :])
+                if WINDOW:
+                    vis = vis & (offs_n[:, None] > offs_m[None, :] - WINDOW)
                 pt = tl.where(vis, tl.exp2(xt - lse_safe[None, :]), 0.0)
                 dv = tl.dot(pt.to(tl.bfloat16), do, dv)
                 dpt = tl.dot(v, tl.trans(do))
@@ -966,6 +993,7 @@ def forward(
     save_aux: bool = False,
     seq_of_token: torch.Tensor | None = None,
     max_seqlen_k: int | None = None,
+    local: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Gated attention forward; inputs are validated by the caller (``rl_engine.ops``).
 
@@ -1028,6 +1056,7 @@ def forward(
             lse.stride(0) if save_aux else 0,
             SCALE_LOG2,
             LOG2E,
+            WINDOW=LOCAL_WINDOW if local else 0,
             BLOCK_M=sch["BLOCK_M"],
             SAVE_AUX=save_aux,
             PTX=_ptx(),
@@ -1042,6 +1071,8 @@ def forward(
     if max_seqlen_q * GROUP > sch["BLOCK_M"]:
         raise ValueError("split schedule requires max_seqlen_q * group <= BLOCK_M")
     max_kv = int(max_seqlen_k) if max_seqlen_k is not None else int(seqlen_k.max().item())
+    if local:
+        max_kv = min(max_kv, LOCAL_WINDOW + CHUNK_KV - 1)
     num_chunks = max(triton.cdiv(max_kv, CHUNK_KV), 1)
     pm = torch.empty((num_chunks, total_q, NUM_Q_HEADS), dtype=torch.float32, device=q.device)
     pl = torch.empty_like(pm)
@@ -1072,6 +1103,7 @@ def forward(
         pacc.stride(0),
         pacc.stride(1),
         SCALE_LOG2,
+        WINDOW=LOCAL_WINDOW if local else 0,
         BLOCK_M=sch["BLOCK_M"],
         num_warps=sch["num_warps"],
         **common,
@@ -1100,6 +1132,7 @@ def forward(
         lse.stride(0) if save_aux else 0,
         LOG2E,
         CHUNK=CHUNK_KV,
+        WINDOW=LOCAL_WINDOW if local else 0,
         D=HEAD_DIM,
         SAVE_AUX=save_aux,
         PTX=_ptx(),
@@ -1120,6 +1153,7 @@ def backward(
     *,
     cu_seqlens: torch.Tensor,
     max_seqlen: int,
+    local: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Training backward (contract section 5); returns ``(dq, dk, dv, dgate)``."""
 
@@ -1175,6 +1209,7 @@ def backward(
         lse.stride(0),
         SCALE_LOG2,
         GROUP_SIZE=GROUP,
+        WINDOW=LOCAL_WINDOW if local else 0,
         BLOCK_M=sch["BLOCK_M"],
         BLOCK_N=BLOCK_N,
         D=HEAD_DIM,
@@ -1206,6 +1241,7 @@ def backward(
         SCALE_LOG2,
         SM_SCALE,
         GROUP_SIZE=GROUP,
+        WINDOW=LOCAL_WINDOW if local else 0,
         BLOCK_M=sch["BLOCK_M"],
         BLOCK_N=BLOCK_N,
         D=HEAD_DIM,
@@ -1257,6 +1293,7 @@ def backward(
             GROUP_SIZE=GROUP,
             HEAD_GROUP=CANONICAL_HEAD_GROUP,
             NUM_CHUNKS=CANONICAL_QUERY_CHUNKS,
+            WINDOW=LOCAL_WINDOW if local else 0,
             BLOCK_M=sch["BLOCK_M"],
             BLOCK_N=BLOCK_N,
             D=HEAD_DIM,
@@ -1320,6 +1357,7 @@ class TritonGlobalGatedAttentionOp:
 
 __all__ = [
     "TritonGlobalGatedAttentionOp",
+    "TritonLocalGatedAttentionOp",
     "BLOCK_N",
     "CANONICAL_HEAD_GROUP",
     "CANONICAL_QUERY_CHUNKS",
@@ -1337,3 +1375,10 @@ __all__ = [
     "forward",
     "write_kv_cache",
 ]
+
+
+class TritonLocalGatedAttentionOp(TritonGlobalGatedAttentionOp):
+    def forward(self, q, k, v, gate, cu_seqlens, max_seqlen):
+        from rl_engine.ops.attention.local_gated_attention import local_gated_attention
+
+        return local_gated_attention(q, k, v, gate, cu_seqlens, max_seqlen, backend=self.backend)

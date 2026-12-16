@@ -24,6 +24,7 @@ from rl_engine.contracts.operators.gated_attention import (
     CONTRACT_ID,
     GQA_GROUP,
     HEAD_DIM,
+    LOCAL_WINDOW,
     LOG2E,
     MAX_CONTEXT,
     NUM_KV_HEADS,
@@ -110,7 +111,7 @@ def _check_cu_seqlens(cu: Tensor, total: int, max_seqlen: int) -> list[int]:
     return _check_lengths([int(x) for x in cu.cpu().tolist()], total, max_seqlen)
 
 
-def _validate_training(q, k, v, gate, cu_seqlens, max_seqlen) -> None:
+def _validate_qkvg(q, k, v, gate) -> None:
     if q.ndim != 3:
         raise ValueError("q must be [T, 32, 128]")
     total = q.shape[0]
@@ -118,10 +119,24 @@ def _validate_training(q, k, v, gate, cu_seqlens, max_seqlen) -> None:
     _check_bf16("k", k, (total, NUM_KV_HEADS, HEAD_DIM), q.device)
     _check_bf16("v", v, (total, NUM_KV_HEADS, HEAD_DIM), q.device)
     _check_bf16("gate", gate, (total, NUM_Q_HEADS * HEAD_DIM), q.device)
+
+
+def _validate_training(q, k, v, gate, cu_seqlens, max_seqlen) -> None:
+    _validate_qkvg(q, k, v, gate)
     if cu_seqlens.device != q.device:
         raise ValueError("cu_seqlens must be on the Q device")
-    _check_cu_seqlens(cu_seqlens, total, int(max_seqlen))
+    _check_cu_seqlens(cu_seqlens, q.shape[0], int(max_seqlen))
     _check_device(q)
+
+
+def _check_local_origin(origin: int, end: int, q_len: int) -> None:
+    """The earliest new query needs its own key and up to 2047 predecessors."""
+    if origin < 0 or origin % CHUNK_KV:
+        raise ValueError(f"kv_origin must be a nonnegative multiple of {CHUNK_KV}")
+    if origin > max(end - q_len - (LOCAL_WINDOW - 1), 0):
+        raise ValueError("kv_origin drops keys visible to the earliest new query")
+    if end > MAX_CONTEXT:
+        raise ValueError("absolute seq_lens exceed the pinned context")
 
 
 class _PagedInputs(NamedTuple):
@@ -134,6 +149,7 @@ class _PagedInputs(NamedTuple):
     max_kv: int
     pages: int
     backend: str
+    cropped: bool
 
 
 def _validate_paged_metadata(
@@ -145,6 +161,7 @@ def _validate_paged_metadata(
     backend,
     *,
     snapshot=False,
+    kv_origin: Tensor | None = None,
 ) -> _PagedInputs:
     device = cu_seqlens_q.device
     max_seqlen_q = int(max_seqlen_q)
@@ -161,20 +178,32 @@ def _validate_paged_metadata(
         cu_seqlens_q = cu_seqlens_q.clone()
         block_table = block_table.clone()
         seq_lens = seq_lens.clone()
+    if kv_origin is not None:
+        _check_index("kv_origin", kv_origin, 1, device)
+        if kv_origin.shape != seq_lens.shape:
+            raise ValueError("kv_origin needs one value per sequence")
+        if snapshot:
+            kv_origin = kv_origin.clone()
+        # Preserve invalid lengths as out-of-range sentinels even at int32 extremes.
+        seq_lens = (seq_lens.long() - kv_origin).clamp(-1, MAX_CONTEXT + 1).int()
     if cu_seqlens_q.is_cuda:
         _check_device(cu_seqlens_q)
         # Both validation kernels guard the device of cu_seqlens_q.
-        # One launch and one host read, including the error flags. No trust in padded IDs.
+        # Check only pages used by the rebased lengths. Keep a single host read.
         packed = (
             _triton().check_pages(cu_seqlens_q, seq_lens, block_table, pages)
             if backend == "triton"
             else _cuda().gated_attention_check_pages(cu_seqlens_q, seq_lens, block_table, pages)
         )
+        if kv_origin is not None:
+            packed = torch.cat((packed, kv_origin))
         host = packed.cpu().tolist()
-        outside = any(host[2 * batch + 1 :])
+        outside = any(host[2 * batch + 1 : 3 * batch + 1])
+        origins = host[3 * batch + 1 :]
     else:
         # Preserve metadata diagnostics for invalid CPU requests before _check_device.
         host = cu_seqlens_q.tolist() + seq_lens.tolist()
+        origins = [] if kv_origin is None else kv_origin.tolist()
         outside = any(
             page < 0 or page >= pages
             for row, n in zip(block_table, seq_lens.tolist(), strict=True)
@@ -188,6 +217,9 @@ def _validate_paged_metadata(
     for q_len, kv_len in zip(q_lens, kv, strict=True):
         if kv_len < q_len or kv_len > width or kv_len > MAX_CONTEXT:
             raise ValueError("each seq_len must cover its new tokens and fit the block table")
+    if kv_origin is not None:
+        for origin, length, q_len in zip(origins, kv, q_lens, strict=True):
+            _check_local_origin(origin, origin + length, q_len)
     if outside:
         raise ValueError("block_table references a page outside the cache")
     if not cu_seqlens_q.is_cuda:
@@ -202,6 +234,7 @@ def _validate_paged_metadata(
         max(kv),
         pages,
         backend,
+        kv_origin is not None,
     )
 
 
@@ -219,6 +252,7 @@ def paged_attention_step(
     max_seqlen_q: int,
     num_pages: int,
     backend: str,
+    kv_origin: Tensor | None = None,
 ) -> Iterator[_PagedStep]:
     """Validate a private snapshot once for layers sharing a page layout in one step.
 
@@ -238,6 +272,7 @@ def paged_attention_step(
             num_pages,
             backend,
             snapshot=True,
+            kv_origin=kv_origin,
         )
     )
     try:
@@ -258,6 +293,8 @@ def _validate_paged(
     backend,
     *,
     metadata=None,
+    kv_origin=None,
+    local=False,
 ) -> _PagedInputs:
     if q.ndim != 3:
         raise ValueError("q must be [T, 32, 128]")
@@ -281,15 +318,18 @@ def _validate_paged(
             *raw,
             pages,
             backend,
+            kv_origin=kv_origin,
         )
     else:
-        if any(x is not None for x in raw):
+        if any(x is not None for x in raw) or kv_origin is not None:
             raise ValueError("cannot mix raw arguments with prepared metadata")
         if not isinstance(metadata, _PagedStep) or metadata._inputs is None:
             raise ValueError("expected active paged_attention_step metadata")
         inputs = metadata._inputs
         if inputs.backend != backend or inputs.cu.device != q.device or inputs.pages != pages:
             raise ValueError("metadata does not match backend, device or cache capacity")
+        if inputs.cropped and not local:
+            raise ValueError("kv_origin metadata is for local attention only")
     if inputs.offsets[-1] != total:
         raise ValueError("cu_seqlens must end at the token count")
     return inputs
@@ -351,6 +391,7 @@ def _dispatch_forward(
     save_aux,
     backend,
     max_seqlen_k,
+    local=False,
 ):
     schedule = _resolve_schedule(schedule, int(max_seqlen_q))
     seq_of_token = None
@@ -376,6 +417,7 @@ def _dispatch_forward(
                 save_aux=save_aux,
                 seq_of_token=seq_of_token,
                 max_seqlen_k=int(max_seqlen_k),
+                local=local,
             )
     else:
         y, ob, lse = _cuda().gated_attention_forward(
@@ -394,6 +436,7 @@ def _dispatch_forward(
             bool(save_aux),
             SCALE_LOG2,
             LOG2E,
+            local,
         )
         if not save_aux:
             ob = lse = None
@@ -609,7 +652,7 @@ def write_kv_cache(
 
 class _GlobalGatedAttention(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, q, k, v, gate, cu_seqlens, max_seqlen, backend):
+    def forward(ctx, q, k, v, gate, cu_seqlens, max_seqlen, backend, local):
         lengths = (cu_seqlens[1:] - cu_seqlens[:-1]).to(torch.int32)
         result = _dispatch_forward(
             q,
@@ -625,10 +668,12 @@ class _GlobalGatedAttention(torch.autograd.Function):
             save_aux=True,
             backend=backend,
             max_seqlen_k=max_seqlen,
+            local=local,
         )
         ctx.save_for_backward(q, k, v, gate, result.ob, result.lse2, cu_seqlens)
         ctx.max_seqlen = int(max_seqlen)
         ctx.backend = backend
+        ctx.local = local
         ctx.set_materialize_grads(False)
         return result.y
 
@@ -637,16 +682,37 @@ class _GlobalGatedAttention(torch.autograd.Function):
     def backward(ctx, dy):
         q, k, v, gate, ob, lse, cu_seqlens = ctx.saved_tensors
         if dy is None:
-            return None, None, None, None, None, None, None
+            return (None,) * 8
         dy = dy.contiguous()
         if ctx.backend == "triton":
             with torch.cuda.device(q.device):
                 dq, dk, dv, dgate = _triton().backward(
-                    dy, q, k, v, gate, ob, lse, cu_seqlens=cu_seqlens, max_seqlen=ctx.max_seqlen
+                    dy,
+                    q,
+                    k,
+                    v,
+                    gate,
+                    ob,
+                    lse,
+                    cu_seqlens=cu_seqlens,
+                    max_seqlen=ctx.max_seqlen,
+                    local=ctx.local,
                 )
         else:
             dq, dk, dv, dgate = _cuda().gated_attention_backward(
-                dy, q, k, v, gate, ob, lse, cu_seqlens, ctx.max_seqlen, SCALE_LOG2, SM_SCALE, LOG2E
+                dy,
+                q,
+                k,
+                v,
+                gate,
+                ob,
+                lse,
+                cu_seqlens,
+                ctx.max_seqlen,
+                SCALE_LOG2,
+                SM_SCALE,
+                LOG2E,
+                ctx.local,
             )
         needs = ctx.needs_input_grad
         return (
@@ -654,6 +720,7 @@ class _GlobalGatedAttention(torch.autograd.Function):
             dk if needs[1] else None,
             dv if needs[2] else None,
             dgate if needs[3] else None,
+            None,
             None,
             None,
             None,
@@ -684,7 +751,7 @@ def global_gated_attention(
     _check_backend(backend)
     _check_strict_request(window, softcap, scale, rope, layer_kind)
     _validate_training(q, k, v, gate, cu_seqlens, max_seqlen)
-    return _GlobalGatedAttention.apply(q, k, v, gate, cu_seqlens, int(max_seqlen), backend)
+    return _GlobalGatedAttention.apply(q, k, v, gate, cu_seqlens, int(max_seqlen), backend, False)
 
 
 __all__ = [

@@ -609,11 +609,11 @@ std::vector<torch::Tensor> gated_attention_forward(
     torch::Tensor cu_seqlens_q, torch::Tensor seqlen_k, torch::optional<torch::Tensor> kv_start,
     torch::optional<torch::Tensor> block_table, torch::optional<torch::Tensor> seq_of_token,
     int64_t max_seqlen_q, int64_t max_seqlen_k, bool split, bool save_aux, double scale_log2,
-    double log2e);
+    double log2e, bool local);
 std::vector<torch::Tensor> gated_attention_backward(
     torch::Tensor dy, torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor gate,
     torch::Tensor ob, torch::Tensor lse, torch::Tensor cu_seqlens, int64_t max_seqlen,
-    double scale_log2, double sm_scale, double log2e);
+    double scale_log2, double sm_scale, double log2e, bool local);
 torch::Tensor gated_attention_check_pages(torch::Tensor cu, torch::Tensor lens,
                                           torch::Tensor table, int64_t pages);
 void gated_attention_write_kv_cache(torch::Tensor k, torch::Tensor v, torch::Tensor k_cache,
