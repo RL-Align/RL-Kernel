@@ -56,7 +56,7 @@ rows. They do not depend on:
 Slot order is part of the contract. Permuting the selected keys changes the reduction order,
 so the result moves within FP32 rounding, not bit for bit.
 
-The CUDA kernel uses one CTA per `(t, h)` row and no atomics:
+For `Hkv == H`, the CUDA kernel uses one CTA per `(t, h)` row and no atomics:
 
 - **Scores:** one warp per slot. Each lane folds its 32-strided head-dim elements, then a
   five-step `__shfl_xor` tree combines the lanes.
@@ -64,6 +64,22 @@ The CUDA kernel uses one CTA per `(t, h)` row and no atomics:
 - **Numerators:** each slot tree is split as `slot = g + G c`. A thread streams its `c` leaves
   in bit-reversed order through a pairwise stack, then the `G` partials are folded in shared
   memory.
+
+When several heads share a kv head (`H / Hkv >= 2`, which includes the absorbed latent
+layout), and `next_pow2(K) >= 32`, a head-shared path runs instead. It does the same
+arithmetic in the same trees, so the bits do not change. Only the data reuse changes: each
+gathered key or value row is read once per head block, not once per head.
+
+- **Stats kernel:** one CTA per (token, kv head, head block). One warp holds a key row in
+  registers and scores every head of the block from it. Then each head (one warp each) gets
+  `m`, `p` and the denominator. `p` goes to a scratch buffer in bit-reversed slot order `jj`.
+  In that order the fold-halves tree is the adjacent-pair tree, which the denominator folds
+  in place.
+- **Numerator kernel:** one CTA per (token, kv head, 16 heads, 128 dims). Value rows are
+  staged in tiles of 32 consecutive `jj` and shared by all heads. A tile is an aligned
+  32-leaf subtree, and tile results are combined by a binary-counter carry.
+- **Token chunks:** the scratch buffer is capped at 256 MiB, so long inputs run in token
+  chunks. The tests check chunk boundaries against single-row calls.
 
 Every operation is `__fmul_rn`, `__fadd_rn` or `__fdiv_rn`, plus the accurate `expf` and
 `logf`. Fast math is rejected at compile time. On one GPU the kernel gives the same bits as

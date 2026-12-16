@@ -371,6 +371,37 @@ class TestCudaKernel:
         _assert_same(out, _cuda_golden(q, k, v, idx))
         _assert_same(out, dsa_sparse_attention_masked_reference(q, k, v, idx, scale=SCALE))
 
+    @pytest.mark.parametrize(
+        "heads,hkv,dq,dv,k_sel",
+        [(6, 2, 72, 40, 100), (32, 1, 576, 520, 64), (2, 1, 16, 8, 33), (16, 4, 192, 128, 300)],
+    )
+    def test_head_shared_layouts(self, heads, hkv, dq, dv, k_sel):
+        # H / Hkv >= 2 takes the head-shared path: partial head blocks, dims past one chunk
+        q = _queries(4, heads, dq, torch.bfloat16, 80, "cuda")
+        k, v = _tables(200, hkv, dq, dv, torch.bfloat16, 81, "cuda")
+        idx = _random_ids(4, 200, k_sel, 82, n_valid=[k_sel, 0, 1, k_sel // 2]).cuda()
+        out = _cuda(q, k, v, idx, 0.07)
+        _assert_same(out, _cuda_golden(q, k, v, idx, 0.07))
+        # same bits as the per-row path (one head at a time, Hkv == H)
+        group = heads // hkv
+        for h in range(heads):
+            hk = h // group
+            o1, l1 = _cuda(q[:, h : h + 1], k[:, hk : hk + 1], v[:, hk : hk + 1], idx, 0.07)
+            _assert_same((out[0][:, h : h + 1], out[1][:, h : h + 1]), (o1, l1))
+
+    def test_head_shared_token_chunks(self):
+        # T * H * Kpad * 4 bytes > 256 MiB: the p scratch is processed in token chunks
+        s_kv, t_len, heads = 8192, 600, 16
+        latent = torch.randn(s_kv, KV_LORA + QK_ROPE, generator=_gen(83)).bfloat16().cuda()
+        k, v = latent_kv(latent)
+        q = _queries(t_len, heads, 576, torch.bfloat16, 84, "cuda")
+        idx = _random_ids(t_len, s_kv, s_kv, 85).cuda()
+        o, lse = _cuda(q, k, v, idx)
+        for t in (0, 1, 511, 512, 513, 599):
+            one = _cuda(q[t : t + 1], k, v, idx[t : t + 1])
+            _assert_same((o[t : t + 1], lse[t : t + 1]), one)
+        _assert_same((o[511:513], lse[511:513]), _cuda_golden(q[511:513], k, v, idx[511:513]))
+
     def test_absorbed_latent_views(self):
         latent = torch.randn(4096, KV_LORA + QK_ROPE, generator=_gen(69)).bfloat16().cuda()
         k, v = latent_kv(latent)
