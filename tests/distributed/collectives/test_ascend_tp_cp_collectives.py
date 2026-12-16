@@ -10,6 +10,8 @@ import json
 import math
 import os
 import socket
+import subprocess
+import sys
 from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -1769,22 +1771,38 @@ def test_disjoint_slices_and_exact_inplace_avoid_unnecessary_snapshot_clones(
         clone_calls += 1
         return orig_clone(self, *args, **kwargs)
 
-    # Disjoint slice all_reduce: zero input snapshot clones (only fixed_tree_reduce internal work)
+    # Baseline (out=None): zero input snapshot clones (only fixed_tree_reduce internal work)
     monkeypatch.setattr(torch.Tensor, "clone", _counting_clone)
+    clone_calls = 0
+    baseline_out = coll.all_reduce(in_slice)
+    baseline_clones = clone_calls
+
+    # Disjoint slice all_reduce: same clone count as baseline (no extra snapshot clone)
     clone_calls = 0
     coll.all_reduce(in_slice, out=out_slice)
     disjoint_clones = clone_calls
 
-    # Exact in-place all_reduce(x, out=x): same clone count (zero extra input snapshot clone)
-    exact_x = in_slice.clone()
+    # Exact in-place all_reduce(x, out=x): same clone count as baseline
+    exact_x = orig_clone(in_slice)
     clone_calls = 0
     coll.all_reduce(exact_x, out=exact_x)
     inplace_clones = clone_calls
+
+    # Partially overlapping slice all_reduce: requires exactly one extra input snapshot clone
+    overlap_buf = orig_clone(buf)
+    clone_calls = 0
+    coll.all_reduce(overlap_buf[:4], out=overlap_buf[2:6])
+    overlap_clones = clone_calls
     monkeypatch.setattr(torch.Tensor, "clone", orig_clone)
 
-    assert torch.equal(out_slice, peers[0] + peers[1])
-    assert torch.equal(exact_x, peers[0] + peers[1])
-    assert inplace_clones == disjoint_clones
+    expected = peers[0] + peers[1]
+    assert torch.equal(baseline_out, expected)
+    assert torch.equal(out_slice, expected)
+    assert torch.equal(exact_x, expected)
+    assert torch.equal(overlap_buf[2:6], expected)
+    assert disjoint_clones == baseline_clones
+    assert inplace_clones == baseline_clones
+    assert overlap_clones == baseline_clones + 1
 
 
 def _gloo_dlpack_overlap_worker(rank: int, port: int) -> None:
@@ -3100,3 +3118,42 @@ def test_merge_spec_and_compatibility_enforce_min_gather_workspace() -> None:
         CollectiveSpec(**merge_kwargs, max_workspace_bytes=min_ws), message_bytes=32
     )
     assert ok_sufficient, sufficient_reasons
+
+
+@pytest.mark.parametrize(
+    "import_stmt",
+    [
+        (
+            "import rl_engine.distributed.transports.hccl as h; "
+            "import rl_engine.distributed.algorithms.collectives as c; "
+            "assert c.AscendDeterministicCollective is h.AscendDeterministicCollective; "
+            "assert c.fixed_tree_reduce is h.fixed_tree_reduce"
+        ),
+        (
+            "import rl_engine.distributed.algorithms.collectives as c; "
+            "import rl_engine.distributed.transports.hccl as h; "
+            "assert c.AscendDeterministicCollective is h.AscendDeterministicCollective; "
+            "assert c.fixed_tree_reduce is h.fixed_tree_reduce"
+        ),
+    ],
+)
+def test_hccl_and_algorithms_collectives_import_orders_subprocess(
+    import_stmt: str,
+) -> None:
+    """Round-2 OCR P1: both import orders succeed in a fresh interpreter without cycles."""
+    env = dict(os.environ)
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{existing_pp}" if existing_pp else repo_root
+    result = subprocess.run(
+        [sys.executable, "-c", import_stmt],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, (
+        f"import order failed (rc={result.returncode}):\n"
+        f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    )

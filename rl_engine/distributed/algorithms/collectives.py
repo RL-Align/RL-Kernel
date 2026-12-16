@@ -508,6 +508,9 @@ class DeterministicCollective:
 
         The result is cross-TP invariant when every TP configuration partitions
         the same global dimension 0 into equal contiguous rank-ordered shards.
+        Disabling ``validate_signature=False`` requires caller-guaranteed
+        cross-rank shape/emptiness consistency; the default strict path always
+        validates across ranks before skipping 0-numel transport.
         """
 
         self._check_open()
@@ -787,6 +790,9 @@ class DeterministicCollective:
             ov_end = min(end, out_end)
             if ov_start < ov_end:
                 local_sub = gathered[:, ov_start - start : ov_end - start].contiguous()
+                # Fixed-tree reduction is element-wise across ranks, so chunked
+                # fixed_tree_reduce is bitwise identical to the unchunked contract.
+                fixed_tree_reduce = _resolve_hccl_attr("fixed_tree_reduce")
                 out_flat[ov_start - out_start : ov_end - out_start].copy_(
                     fixed_tree_reduce(local_sub)
                 )
@@ -871,7 +877,7 @@ class DeterministicCollective:
             raise ValueError("out must have the same shape as input")
         if not output.is_contiguous():
             raise ValueError("out must be contiguous")
-        _validate_writable_out_tensor(output, "out")
+        _resolve_hccl_attr("_validate_writable_out_tensor")(output, "out")
 
     def _validate_sharded_output(
         self,
@@ -889,7 +895,7 @@ class DeterministicCollective:
             raise ValueError(f"out must have shape {output_shape}, got {tuple(output.shape)}")
         if not output.is_contiguous():
             raise ValueError("out must be contiguous")
-        _validate_writable_out_tensor(output, "out")
+        _resolve_hccl_attr("_validate_writable_out_tensor")(output, "out")
 
     def _validate_matching_signature(
         self,
@@ -1055,7 +1061,8 @@ def create_deterministic_collective(
         )
 
     if dev_type == "npu" or (dev_type is None and _npu_available()):
-        return AscendDeterministicCollective(
+        ascend_cls = _resolve_hccl_attr("AscendDeterministicCollective")
+        return ascend_cls(
             group=group,
             device=device,
             max_size_bytes=max_size_bytes,
@@ -1185,18 +1192,35 @@ def collective_for_group(
 # Keep the public API provided by the ROCm test branch while leaving the CUDA
 # implementation above identical to PR377. The ROCm classes own no device
 # resources until constructed, so importing their definitions has no hot-path
-# or accelerator side effect.
-from rl_engine.distributed.transports.hccl import (  # noqa: E402
-    AscendDeterministicCollective,
-    CollectiveAccounting,
-    CollectiveCallRecord,
-    _validate_writable_out_tensor,
-    fixed_tree_reduce,
-)
+# or accelerator side effect. Ascend/HCCL symbols are resolved lazily to avoid
+# circular imports between transports and algorithms.collectives.
 from rl_engine.distributed.transports.rccl import (  # noqa: E402
     RCCLDeterministicCollective,
     TorchDistributedDeterministicCollective,
 )
+
+_HCCL_EXPORTS = frozenset(
+    {
+        "AscendDeterministicCollective",
+        "CollectiveAccounting",
+        "CollectiveCallRecord",
+        "fixed_tree_reduce",
+    }
+)
+
+
+def _resolve_hccl_attr(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    from rl_engine.distributed.transports import hccl as _hccl
+
+    return getattr(_hccl, name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _HCCL_EXPORTS:
+        return _resolve_hccl_attr(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __all__ = [
     "AscendDeterministicCollective",

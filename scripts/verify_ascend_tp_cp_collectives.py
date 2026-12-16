@@ -5,7 +5,8 @@
 
 Scope separation:
 - ``--backend gloo`` (CPU simulation): measures transport time
-  (``transport_time_ms``), bounded gather workspace bytes, chunked-vs-oracle
+  (``total_transport_time_ms``), bounded gather workspace bytes
+  (``max_gather_workspace_bytes``), chunked-vs-oracle
   bitwise equality, cross-TP nested-prefix invariance (for
   ``fixed_tree_per_add_round_v1``), CP ``(out, lse)`` merge parity, and a
   synthetic vocab-parallel logprob check on random logits.  It does NOT
@@ -228,23 +229,13 @@ def _worker(
         report: dict[str, Any] = {
             "backend": backend,
             "execution_mode": "ascend_npu_hccl" if use_npu else "cpu_gloo_simulation",
-            "measured_in_this_run": (
-                [
-                    "hccl_transport_time_ms",
-                    "bounded_gather_workspace_bytes",
-                    "chunked_vs_cpu_oracle_bitwise_equality",
-                    "synthetic_vocab_parallel_logprob_parity",
-                    "cp_attention_lse_merge_bitwise_parity",
-                ]
-                if use_npu
-                else [
-                    "gloo_transport_time_ms",
-                    "synthetic_workspace_bytes",
-                    "chunked_vs_cpu_oracle_bitwise_equality",
-                    "synthetic_vocab_parallel_logprob_parity",
-                    "cp_attention_lse_merge_bitwise_parity",
-                ]
-            ),
+            "measured_in_this_run": [
+                "total_transport_time_ms",
+                "max_gather_workspace_bytes",
+                "chunked_vs_cpu_oracle_bitwise_equality",
+                "synthetic_vocab_parallel_logprob_parity",
+                "cp_attention_lse_merge_bitwise_parity",
+            ],
             "npu_only_acceptance_remaining": (
                 [
                     "real_npu_peak_memory_via_torch_npu_max_memory_allocated",
