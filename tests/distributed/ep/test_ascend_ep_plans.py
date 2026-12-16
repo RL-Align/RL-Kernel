@@ -99,6 +99,22 @@ def test_hccl_default_device_requires_registered_npu(monkeypatch) -> None:
 
 
 @pytest.mark.unit
+def test_torch_dist_single_rank_all_to_all_v_validates_recv_counts(monkeypatch) -> None:
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda group: 1)
+    monkeypatch.setattr(dist, "get_rank", lambda group: 0)
+    monkeypatch.setattr(dist, "get_backend", lambda group: "gloo")
+    tr = TorchDistributedEPTransport(device="cpu")
+    buf = torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.float32)
+
+    with pytest.raises(EPPlanError, match="Single-rank all_to_all_v count mismatch"):
+        tr.all_to_all_v(buf, send_counts=[2], recv_counts=[0])
+
+    out = tr.all_to_all_v(buf, send_counts=[2], recv_counts=[2])
+    _assert_bitwise_equal(out, buf)
+
+
+@pytest.mark.unit
 def test_slot_audit_detects_zero_identity_copied_into_masked_slot(monkeypatch) -> None:
     # Only (source=0, token=0, slot=0, expert=0, owner=0) is valid.
     ids = torch.tensor([[0, -1]])
@@ -371,6 +387,39 @@ def test_saved_forward_mappings_defensive_clone_and_tamper_detection() -> None:
     )
     with pytest.raises(EPPlanError):
         tampered_stok.verify_invariants()
+
+    # Undersized or negative local_expert_counts must fail verify_invariants() cleanly.
+    for bad_counts, bad_offsets in (
+        ((1, 1), (0, 1, 2)),
+        ((3, -1, 0), (0, 3, 2, 2)),
+    ):
+        tampered_lec = EPForwardMappings(
+            topology=m.topology,
+            num_tokens=m.num_tokens,
+            top_k=m.top_k,
+            num_valid_slots=m.num_valid_slots,
+            valid_flat_indices=m.valid_flat_indices,
+            valid_token_indices=m.valid_token_indices,
+            valid_slot_indices=m.valid_slot_indices,
+            valid_expert_ids=m.valid_expert_ids,
+            send_perm=m.send_perm,
+            inv_send_perm=m.inv_send_perm,
+            send_token_indices=m.send_token_indices,
+            send_expert_ids=m.send_expert_ids,
+            send_rank_counts=m.send_rank_counts,
+            send_rank_offsets=m.send_rank_offsets,
+            recv_rank_counts=m.recv_rank_counts,
+            recv_rank_offsets=m.recv_rank_offsets,
+            total_recv_slots=m.total_recv_slots,
+            recv_expert_ids=m.recv_expert_ids,
+            recv_local_expert_ids=m.recv_local_expert_ids,
+            recv_expert_perm=m.recv_expert_perm,
+            inv_recv_expert_perm=m.inv_recv_expert_perm,
+            local_expert_counts=bad_counts,
+            local_expert_offsets=bad_offsets,
+        )
+        with pytest.raises(EPPlanError, match="local_expert_counts"):
+            tampered_lec.verify_invariants()
 
 
 # ---------------------------------------------------------------------------
@@ -1141,6 +1190,84 @@ def _gloo_plan_finalization_runtime_error_worker(rank: int, port: int) -> None:
 def test_gloo_plan_finalization_runtime_error_aborts_both_ranks_and_retries() -> None:
     mp.spawn(
         _gloo_plan_finalization_runtime_error_worker,
+        args=(_find_free_port(),),
+        nprocs=2,
+        join=True,
+    )
+
+
+class _FaultyDispatchAdapter(DefaultTokenDispatchAdapter):
+    """Test-only adapter injecting unilateral pack failures or malformed buffers."""
+
+    def __init__(self, mode: str) -> None:
+        self.mode = mode
+
+    def pack_for_dispatch(self, hidden_states, send_token_indices):
+        if self.mode == "raise":
+            raise RuntimeError("injected custom dispatch adapter failure")
+        packed = super().pack_for_dispatch(hidden_states, send_token_indices)
+        if self.mode == "bad_shape":
+            return packed[:-1]
+        if self.mode == "bad_dtype":
+            return packed.to(torch.bfloat16)
+        return packed
+
+
+def _gloo_dispatch_adapter_failure_worker(rank: int, port: int) -> None:
+    """Unilateral custom TokenDispatchAdapter failure/bad buffer aborts both ranks fast."""
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=3),
+    )
+    try:
+        tr = TorchDistributedEPTransport(device="cpu")
+        topo = EPTopology.contiguous(4, 2, rank)
+        ids = torch.tensor([[0, 3], [2, 1]], dtype=torch.int64)
+        w = torch.tensor([[0.6, 0.4], [0.3, 0.7]], dtype=torch.float32)
+        h = torch.tensor(
+            [[1.0 + rank, 2.0 + rank], [3.0 + rank, 4.0 + rank]], dtype=torch.float32
+        )
+        expert_fn = _make_expert_fn(4, 2, seed=105)
+        golden = reference_single_device_moe_forward(h, ids, w, None, expert_fn)
+        plan = build_ep_dispatch_plan(
+            topo, ids, topk_weights=w, hidden_dim=2, dtype=torch.float32, transport=tr
+        )
+
+        def _assert_clean_dispatch_retry() -> None:
+            disp = dispatch(plan, h, tr)
+            out = return_and_combine(
+                plan, apply_local_experts(disp, expert_fn), ids, w, transport=tr
+            )
+            _assert_bitwise_equal(out, golden)
+
+        cases = (
+            ("raise", "rank 1: saved_plan_invariant_violation"),
+            ("bad_shape", "rank 1: invalid_input_shape_or_dtype"),
+            ("bad_dtype", "rank 1: unsupported_activation_dtype"),
+        )
+        for mode, expected_match in cases:
+            adapter = _FaultyDispatchAdapter(mode) if rank == 1 else None
+            t0 = time.monotonic()
+            with pytest.raises(EPPlanError, match=expected_match) as exc:
+                dispatch(plan, h, tr, dispatch_adapter=adapter)
+            assert time.monotonic() - t0 < 2.0
+            if rank == 1 and mode == "raise":
+                assert "injected custom dispatch adapter failure" in str(exc.value)
+            _assert_clean_dispatch_retry()
+
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.ws2
+@pytest.mark.skipif(_EXTERNAL_WORLD_SIZE != 1, reason="this test spawns its own processes")
+def test_gloo_dispatch_adapter_unilateral_failure_aborts_both_ranks_and_retries() -> None:
+    mp.spawn(
+        _gloo_dispatch_adapter_failure_worker,
         args=(_find_free_port(),),
         nprocs=2,
         join=True,

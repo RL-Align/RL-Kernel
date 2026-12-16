@@ -480,6 +480,11 @@ class TorchDistributedEPTransport:
         send_contig = send_buf.to(device=self._device).contiguous()
 
         if self._world_size == 1:
+            if len(recv_list) != 1 or recv_list[0] < 0 or total_recv != send_buf.size(0):
+                raise EPPlanError(
+                    f"Single-rank all_to_all_v count mismatch: send_counts={send_list}, "
+                    f"recv_counts={recv_list}, rows={send_buf.size(0)}"
+                )
             return send_contig.clone().to(device=src_device)
 
         has_zero = any(c == 0 for c in send_list) or any(c == 0 for c in recv_list)
@@ -935,6 +940,18 @@ class EPForwardMappings:
             )
         if self.recv_rank_offsets != _prefix_sums(self.recv_rank_counts):
             raise EPPlanError("recv_rank_offsets do not match prefix sums of recv_rank_counts")
+        n_local_experts = self.topology.num_local_experts()
+        if (
+            not isinstance(self.local_expert_counts, tuple)
+            or len(self.local_expert_counts) != n_local_experts
+            or any(
+                isinstance(c, bool) or not isinstance(c, int) or c < 0
+                for c in self.local_expert_counts
+            )
+        ):
+            raise EPPlanError(
+                f"local_expert_counts must be a tuple of {n_local_experts} non-negative ints"
+            )
         if sum(self.local_expert_counts) != self.total_recv_slots:
             raise EPPlanError(
                 f"Conservation violation: sum(local_expert_counts)="
@@ -1657,6 +1674,48 @@ def dispatch(
                 f"hidden_states device ({hidden_states.device}) != plan device ({plan_device})"
             )
 
+    send_buf: torch.Tensor | None = None
+    if err_code == _ERR_NONE:
+        mappings = plan.mappings
+        try:
+            if dispatch_adapter is None:
+                adapter: TokenDispatchAdapter = DefaultTokenDispatchAdapter()
+                send_token_indices = mappings._raw("send_token_indices")
+            else:
+                adapter = dispatch_adapter
+                # Pass defensive clone to external adapters so in-place mutation cannot corrupt
+                # plan.
+                send_token_indices = mappings.send_token_indices
+            packed = adapter.pack_for_dispatch(hidden_states, send_token_indices)
+            expected_send_shape = (sum(mappings.send_rank_counts), plan.hidden_dim)
+            if not isinstance(packed, torch.Tensor) or packed.ndim != 2:
+                err_code = _ERR_INPUT_SHAPE_DTYPE
+                err_detail = (
+                    "dispatch_adapter.pack_for_dispatch must return a 2D tensor "
+                    f"of shape {expected_send_shape}"
+                )
+            elif tuple(packed.shape) != expected_send_shape:
+                err_code = _ERR_INPUT_SHAPE_DTYPE
+                err_detail = (
+                    f"packed send_buf shape {tuple(packed.shape)} != expected "
+                    f"{expected_send_shape}"
+                )
+            elif packed.dtype != plan.dtype:
+                err_code = _ERR_UNSUPPORTED_DTYPE
+                err_detail = (
+                    f"packed send_buf dtype ({packed.dtype}) != plan.dtype ({plan.dtype})"
+                )
+            elif packed.device != plan_device:
+                err_code = _ERR_DEVICE_MISMATCH
+                err_detail = (
+                    f"packed send_buf device ({packed.device}) != plan device ({plan_device})"
+                )
+            else:
+                send_buf = packed.contiguous()
+        except Exception as exc:
+            err_code = _ERR_PLAN_INVARIANT
+            err_detail = f"dispatch_adapter.pack_for_dispatch failed: {exc}"
+
     _atomic_plan_handshake(
         resolved_transport,
         stage="dispatch",
@@ -1667,17 +1726,10 @@ def dispatch(
         device=plan_device,
     )
 
+    assert send_buf is not None
     mappings = plan.mappings
-    if dispatch_adapter is None:
-        adapter: TokenDispatchAdapter = DefaultTokenDispatchAdapter()
-        send_token_indices = mappings._raw("send_token_indices")
-    else:
-        adapter = dispatch_adapter
-        # Pass defensive clone to external adapters so in-place mutation cannot corrupt plan.
-        send_token_indices = mappings.send_token_indices
     recv_expert_perm = mappings._raw("recv_expert_perm")
 
-    send_buf = adapter.pack_for_dispatch(hidden_states, send_token_indices)
     recv_buf = resolved_transport.all_to_all_v(
         send_buf,
         mappings.send_rank_counts,
