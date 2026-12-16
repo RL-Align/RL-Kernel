@@ -548,10 +548,22 @@ class TorchDistributedDeterministicCollective:
     def _validate_matching_capacity(self) -> None:
         if self.world_size == 1:
             return
-        capacities: list[int | None] = [None] * self.world_size
-        dist.all_gather_object(capacities, self.max_size_bytes, group=self.group)
-        if any(peer_capacity != self.max_size_bytes for peer_capacity in capacities):
-            raise ValueError(f"all ranks must use the same max_size_bytes; got {capacities}")
+        local_capacity = (
+            self.max_size_bytes,
+            -1 if self.max_workspace_bytes is None else self.max_workspace_bytes,
+        )
+        capacities: list[tuple[int, int] | None] = [None] * self.world_size
+        dist.all_gather_object(capacities, local_capacity, group=self.group)
+        size_caps = [cap[0] if cap is not None else None for cap in capacities]
+        if any(peer_capacity != self.max_size_bytes for peer_capacity in size_caps):
+            raise ValueError(f"all ranks must use the same max_size_bytes; got {size_caps}")
+        ws_caps = [
+            None if (cap is None or cap[1] == -1) else cap[1] for cap in capacities
+        ]
+        if any(peer_ws != self.max_workspace_bytes for peer_ws in ws_caps):
+            raise ValueError(
+                f"all ranks must use the same max_workspace_bytes; got {ws_caps}"
+            )
 
     def _all_gather_transport(
         self,
