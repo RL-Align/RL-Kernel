@@ -13,6 +13,12 @@ from torch.autograd.function import once_differentiable
 
 from rl_engine.contracts.operators.logprob import ShardingSpec
 
+# Both backends accept the same input dtypes. The benchmark also uses the
+# weight dtypes to expose the supported precisions on its command line.
+SUPPORTED_WEIGHT_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
+_TOKEN_ID_DTYPES = (torch.int32, torch.int64)
+_TOKEN_MASK_DTYPE = torch.bool
+
 
 class VocabParallelEmbeddingKernels(Protocol):
     """Local operations on one vocabulary shard.
@@ -135,14 +141,16 @@ def _validate_and_flatten(
         raise ValueError("sharding rank and world size must match the tensor-parallel group")
     if weight.ndim != 2 or weight.size(0) != sharding.local_vocab_size or weight.size(1) < 1:
         raise ValueError("weight must have shape [local_vocab_size, hidden] with hidden > 0")
-    if weight.dtype not in (torch.float16, torch.bfloat16, torch.float32):
-        raise TypeError("embedding weight must use fp16, bf16, or fp32")
-    if token_ids.dtype not in (torch.int32, torch.int64):
+    if weight.dtype not in SUPPORTED_WEIGHT_DTYPES:
+        raise TypeError(
+            f"embedding weight must have dtype in {SUPPORTED_WEIGHT_DTYPES}, got {weight.dtype}"
+        )
+    if token_ids.dtype not in _TOKEN_ID_DTYPES:
         raise TypeError("embedding token_ids must use int32 or int64")
     if token_ids.device != weight.device:
         raise ValueError("token_ids and weight must share a device")
     if token_mask is not None:
-        if token_mask.dtype != torch.bool:
+        if token_mask.dtype != _TOKEN_MASK_DTYPE:
             raise TypeError("token_mask must be boolean")
         if token_mask.shape != token_ids.shape or token_mask.device != token_ids.device:
             raise ValueError("token_mask must match token_ids shape and device")

@@ -15,9 +15,13 @@ import torch
 import torch.distributed as dist
 
 from rl_engine.contracts.operators.logprob import ShardingSpec
+from rl_engine.ops.embedding.vocab_parallel_embedding import SUPPORTED_WEIGHT_DTYPES
 from rl_engine.platforms.device import is_musa_available
 from rl_engine.reference.embedding.vocab_parallel_embedding import PyTorchVocabParallelEmbeddingOp
 from rl_engine.runtime.registry import kernel_registry
+
+_DTYPES = {str(dtype).removeprefix("torch."): dtype for dtype in SUPPORTED_WEIGHT_DTYPES}
+_DISTRIBUTED_BACKENDS = {"cpu": "gloo", "cuda": "nccl", "musa": "mccl"}
 
 
 def _workload(op, mode, ids, weight, dy, kwargs):
@@ -114,7 +118,7 @@ def _benchmark(args, device, rank, world, sharding, group):
     kwargs = {"sharding": sharding, "tp_group": group}
     results = []
     for dtype_name in args.dtype:
-        dtype = getattr(torch, dtype_name)
+        dtype = _DTYPES[dtype_name]
         torch.manual_seed(args.seed + rank)
         weight = torch.randn(
             sharding.local_vocab_size,
@@ -172,11 +176,9 @@ def _benchmark(args, device, rank, world, sharding, group):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--device", choices=("cpu", "cuda", "musa"), required=True)
+    parser.add_argument("--device", choices=_DISTRIBUTED_BACKENDS, required=True)
     parser.add_argument("--backend", choices=("auto", "triton"), default="auto")
-    parser.add_argument(
-        "--dtype", choices=("float32", "float16", "bfloat16"), nargs="+", default=["bfloat16"]
-    )
+    parser.add_argument("--dtype", choices=_DTYPES, nargs="+", default=["bfloat16"])
     parser.add_argument("--vocab-size", type=int, default=4096)
     parser.add_argument("--hidden-size", type=int, default=128)
     parser.add_argument("--tokens", type=int, nargs="+", default=[512])
@@ -205,7 +207,7 @@ def main():
         device = torch.device(args.device, int(os.environ.get("LOCAL_RANK", 0)))
         torch.get_device_module(device).set_device(device)
     if world > 1:
-        dist.init_process_group({"cpu": "gloo", "cuda": "nccl", "musa": "mccl"}[args.device])
+        dist.init_process_group(_DISTRIBUTED_BACKENDS[args.device])
     try:
         rank = dist.get_rank() if world > 1 else 0
         group = dist.group.WORLD if world > 1 else None

@@ -13,6 +13,12 @@ from rl_engine.ops.embedding.vocab_parallel_embedding import (
     VocabParallelEmbeddingOp,
 )
 
+# Match the accelerator types accepted by TritonEmbeddingOp. PyTorch also
+# reports ROCm tensors as "cuda". The registry chooses the default backend.
+_SUPPORTED_DEVICE_TYPES = ("cuda", "hip", "xpu", "musa")
+_MAX_FWD_BLOCK_H = 1024
+_MAX_BWD_BLOCK_H = 128
+
 
 @triton.jit
 def _vocab_parallel_embedding_fwd(
@@ -83,13 +89,18 @@ class TritonKernels(VocabParallelEmbeddingKernels):
     @staticmethod
     @override
     def lookup_local(local_ids: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        if weight.device.type not in _SUPPORTED_DEVICE_TYPES:
+            raise ValueError(
+                f"Triton embedding requires device type in {_SUPPORTED_DEVICE_TYPES}, "
+                f"got {weight.device}"
+            )
         vocab, hidden = weight.shape
         n_tokens = local_ids.numel()
         rows = weight.new_empty((n_tokens, hidden))
         if not n_tokens:
             return rows
 
-        block_h = min(1024, triton.next_power_of_2(hidden))
+        block_h = min(_MAX_FWD_BLOCK_H, triton.next_power_of_2(hidden))
         grid = (n_tokens, triton.cdiv(hidden, block_h))
         with torch.get_device_module(weight.device).device(weight.device):
             _vocab_parallel_embedding_fwd[grid](
@@ -119,7 +130,7 @@ class TritonKernels(VocabParallelEmbeddingKernels):
         if not n_tokens:
             return grad_weight
 
-        block_h = min(128, triton.next_power_of_2(hidden))
+        block_h = min(_MAX_BWD_BLOCK_H, triton.next_power_of_2(hidden))
         grid = (n_tokens, triton.cdiv(hidden, block_h))
         with torch.get_device_module(grad_rows.device).device(grad_rows.device):
             # Sort only the ids and their positions. Gathering grad_rows here

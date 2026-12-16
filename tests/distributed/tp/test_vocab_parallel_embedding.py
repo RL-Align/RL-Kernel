@@ -20,6 +20,8 @@ from rl_engine.reference.embedding.vocab_parallel_embedding import (
 )
 from rl_engine.runtime.registry import kernel_registry
 
+_WEIGHT_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
+
 
 def _check_lookup(op, rank, bounds, real_vocab, hidden, dtype, device, group):
     padded_vocab = bounds[-1][1]
@@ -132,7 +134,19 @@ def test_cuda_triton_backend_binding(monkeypatch):
     assert op.kernels is TritonKernels
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_triton_rejects_cpu_before_launch():
+    pytest.importorskip("triton.runtime.jit")
+    from rl_engine.backends.shared.triton.embedding.vocab_parallel_embedding import (
+        TritonVocabParallelEmbeddingOp,
+    )
+
+    op = TritonVocabParallelEmbeddingOp()
+    spec = ShardingSpec(0, 1, ((0, 2),), 2, 2)
+    with pytest.raises(ValueError, match="device type.*cpu"):
+        op(torch.tensor([0]), torch.ones(2, 3), sharding=spec)
+
+
+@pytest.mark.parametrize("dtype", _WEIGHT_DTYPES)
 def test_tp1_matches_dense(dtype):
     op = kernel_registry.get_op("vocab_parallel_embedding", device="cpu")
     _check_lookup(op, 0, ((0, 12),), 9, 7, dtype, torch.device("cpu"), None)
@@ -169,7 +183,7 @@ def test_accelerator_tp1_matches_dense_and_restores_device(kind):
     current = api.current_device()
     device = torch.device(kind, (current + 1) % api.device_count())
     op = kernel_registry.get_op("vocab_parallel_embedding", device=device)
-    for dtype in (torch.float32, torch.float16, torch.bfloat16):
+    for dtype in _WEIGHT_DTYPES:
         _check_lookup(op, 0, ((0, 12),), 9, 7, dtype, device, None)
         assert api.current_device() == current
     # Cross both Triton tile boundaries with only one live column in the tail.
@@ -232,7 +246,7 @@ def _tp2_worker(rank, kind, backend_override, init_method):
             )
 
             op = TritonVocabParallelEmbeddingOp()
-        for dtype in (torch.float32, torch.float16, torch.bfloat16):
+        for dtype in _WEIGHT_DTYPES:
             _check_lookup(op, rank, ((0, 4), (4, 12)), 9, 7, dtype, device, dist.group.WORLD)
         # Exercise both real Qwen3.6 axes separately to keep CI memory bounded.
         _check_lookup(
@@ -282,8 +296,12 @@ def test_invalid_inputs():
         op(torch.tensor([0]), weight[:5], sharding=spec)
     with pytest.raises(ValueError, match="tensor-parallel group"):
         op(torch.tensor([0]), weight, sharding=ShardingSpec(1, 2, ((0, 6), (6, 12)), 9, 12))
+    with pytest.raises(TypeError, match="weight"):
+        op(torch.tensor([0]), weight.double(), sharding=spec)
     with pytest.raises(TypeError, match="int32 or int64"):
         op(torch.tensor([0.5]), weight, sharding=spec)
+    with pytest.raises(ValueError, match="share a device"):
+        op(torch.tensor([0], device="meta"), weight, sharding=spec)
     with pytest.raises(TypeError, match="boolean"):
         op(torch.tensor([0]), weight, sharding=spec, token_mask=torch.ones(1))
     with pytest.raises(ValueError, match="shape and device"):
