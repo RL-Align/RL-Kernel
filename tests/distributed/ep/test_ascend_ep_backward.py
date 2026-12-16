@@ -291,6 +291,123 @@ def test_weight_grad_uses_fixed_order_tree_reduction(hidden_dim: int) -> None:
     _assert_bitwise_equal(weight_grad, expected)
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize("dtype", _FLOAT_DTYPES)
+@pytest.mark.parametrize("hidden_dim", (1, 5, 16, 33))
+def test_independent_fp64_reference_crosschecks_weight_and_input_grads(
+    dtype: torch.dtype, hidden_dim: int
+) -> None:
+    """Cross-check production and bitwise reference against an independent FP64 oracle."""
+    gen = torch.Generator().manual_seed(20261216 + hidden_dim)
+    num_tokens, top_k, num_experts = 4, 2, 4
+    expert_fn, expert_vjp_fn = _make_linear_experts(num_experts, hidden_dim, seed=91 + hidden_dim)
+    hidden = torch.randn(num_tokens, hidden_dim, generator=gen, dtype=torch.float32).to(dtype)
+    grad_output = torch.randn(num_tokens, hidden_dim, generator=gen, dtype=torch.float32).to(dtype)
+    other_branches = (
+        torch.randn(num_tokens, hidden_dim, generator=gen, dtype=torch.float32).to(dtype),
+        torch.randn(num_tokens, hidden_dim, generator=gen, dtype=torch.float32).to(dtype),
+    )
+    ids = torch.tensor([[2, 0], [3, 1], [1, 2], [0, 3]], dtype=torch.int64)
+    weights = (torch.rand(num_tokens, top_k, generator=gen, dtype=torch.float32) + 0.1).to(dtype)
+    mask = torch.tensor(
+        [[True, False], [True, True], [False, True], [True, True]],
+        dtype=torch.bool,
+    )
+    ids[~mask] = -1
+    weights[0, 1] = float("nan")
+    weights[2, 0] = float("inf")
+
+    topo = EPTopology.contiguous(num_experts, 1, 0)
+    plan = build_ep_dispatch_plan(
+        topo,
+        ids,
+        topk_weights=weights,
+        valid_mask=mask,
+        hidden_dim=hidden_dim,
+        dtype=dtype,
+    )
+    disp, slots, _ = _run_forward(plan, hidden, ids, weights, mask, None, expert_fn)
+    prod = ep_moe_backward(
+        plan,
+        disp,
+        grad_output=grad_output,
+        slot_outputs=slots,
+        topk_ids=ids,
+        topk_weights=weights,
+        expert_vjp_fn=expert_vjp_fn,
+        valid_mask=mask,
+        other_branch_grads=other_branches,
+        output_dtype=dtype,
+    )
+    ref = reference_single_device_moe_backward(
+        hidden,
+        ids,
+        weights,
+        grad_output,
+        expert_fn,
+        expert_vjp_fn,
+        mask,
+        other_branch_grads=other_branches,
+        output_dtype=dtype,
+    )
+    # Preserve strict bitwise parity between production and reference.
+    _assert_bitwise_equal(prod.input_grad, ref.input_grad)
+    _assert_bitwise_equal(prod.routed_input_grad, ref.routed_input_grad)
+    _assert_bitwise_equal(prod.slot_output_grads, ref.slot_output_grads)
+    _assert_bitwise_equal(prod.slot_input_grads, ref.slot_input_grads)
+    _assert_bitwise_equal(prod.topk_weight_grad, ref.topk_weight_grad)
+
+    # Independent pure-PyTorch FP64 oracle (does not share _fixed_order_last_dim_sum).
+    fp64_slot_grads = torch.zeros((num_tokens, top_k, hidden_dim), dtype=torch.float64)
+    fp64_slot_dx = torch.zeros((num_tokens, top_k, hidden_dim), dtype=torch.float64)
+    fp64_w_grad = torch.zeros((num_tokens, top_k), dtype=torch.float64)
+    fp64_routed = torch.zeros((num_tokens, hidden_dim), dtype=torch.float64)
+    for t in range(num_tokens):
+        x_t = hidden[t : t + 1]
+        dy_f64 = grad_output[t].to(torch.float64)
+        for k in range(top_k):
+            if not bool(mask[t, k].item()):
+                continue
+            eid = int(ids[t, k].item())
+            expert_y_f64 = expert_fn(eid, x_t).squeeze(0).to(torch.float64)
+            w_f64 = weights[t, k].to(torch.float64)
+            d_slot = (dy_f64 * w_f64).to(dtype=dtype)
+            fp64_slot_grads[t, k] = d_slot.to(torch.float64)
+            fp64_w_grad[t, k] = (expert_y_f64 * dy_f64).sum(dim=-1)
+            dx_row = expert_vjp_fn(eid, x_t, d_slot.unsqueeze(0)).squeeze(0)
+            fp64_slot_dx[t, k] = dx_row.to(torch.float64)
+            fp64_routed[t] = fp64_routed[t] + dx_row.to(torch.float64)
+    fp64_total = fp64_routed.clone()
+    for branch in other_branches:
+        fp64_total = fp64_total + branch.to(torch.float64)
+
+    tol = {
+        torch.float32: (1e-5, 1e-5),
+        torch.bfloat16: (2e-2, 2e-2),
+        torch.float16: (5e-3, 5e-3),
+    }[dtype]
+    atol, rtol = tol
+    torch.testing.assert_close(
+        prod.topk_weight_grad.to(torch.float64), fp64_w_grad, atol=atol, rtol=rtol
+    )
+    torch.testing.assert_close(
+        prod.input_grad.to(torch.float64), fp64_total, atol=atol, rtol=rtol
+    )
+    torch.testing.assert_close(
+        prod.routed_input_grad.to(torch.float64), fp64_routed, atol=atol, rtol=rtol
+    )
+    torch.testing.assert_close(
+        prod.slot_output_grads.to(torch.float64), fp64_slot_grads, atol=atol, rtol=rtol
+    )
+    torch.testing.assert_close(
+        prod.slot_input_grads.to(torch.float64), fp64_slot_dx, atol=atol, rtol=rtol
+    )
+    assert torch.equal(prod.topk_weight_grad[~mask], torch.zeros_like(prod.topk_weight_grad[~mask]))
+    assert torch.equal(
+        prod.slot_output_grads[~mask], torch.zeros_like(prod.slot_output_grads[~mask])
+    )
+
+
 # ---------------------------------------------------------------------------
 # 2. Fixed-order input-gradient combine, other branches, and permutation safety
 # ---------------------------------------------------------------------------
@@ -1762,6 +1879,361 @@ def _worker_gloo_wrong_stage(rank: int, port: int) -> None:
 def test_gloo_wrong_stage_handshakes_fail_closed_without_abort() -> None:
     port = _find_free_port()
     mp.spawn(_worker_gloo_wrong_stage, args=(port,), nprocs=2, join=True)
+
+
+class _ExplodingTransport:
+    @property
+    def backend_id(self) -> str:
+        return "exploding"
+
+    @property
+    def world_size(self) -> int:
+        raise RuntimeError("boom reading world_size")
+
+    @property
+    def rank(self) -> int:
+        return 0
+
+    def all_gather_int64(self, local_vec: torch.Tensor) -> torch.Tensor:
+        raise RuntimeError("should not be called")
+
+    def all_to_all_v(self, send_buf, send_counts, recv_counts) -> torch.Tensor:
+        raise RuntimeError("should not be called")
+
+
+def _worker_gloo_unilateral_transport_and_plan_errors(rank: int, port: int) -> None:
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    dist.init_process_group(
+        "gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=20),
+    )
+    try:
+        transport = TorchDistributedEPTransport(device="cpu")
+        num_experts, hidden_dim, top_k = 4, 8, 2
+        expert_fn, expert_vjp_fn = _make_linear_experts(num_experts, hidden_dim, seed=321)
+        per_rank = _make_scenario(
+            "masked",
+            world_size=2,
+            num_experts=num_experts,
+            hidden_dim=hidden_dim,
+            top_k=top_k,
+            dtype=torch.bfloat16,
+        )
+        h, ids, w, mask, dy, branches = per_rank[rank]
+        topo = EPTopology.contiguous(num_experts, 2, rank)
+        plan = build_ep_dispatch_plan(
+            topo,
+            ids,
+            topk_weights=w,
+            valid_mask=mask,
+            hidden_dim=hidden_dim,
+            dtype=torch.bfloat16,
+            transport=transport,
+        )
+        disp, slots, _ = _run_forward(plan, h, ids, w, mask, transport, expert_fn)
+        golden = reference_single_device_moe_backward(
+            h,
+            ids,
+            w,
+            dy,
+            expert_fn,
+            expert_vjp_fn,
+            mask,
+            other_branch_grads=branches,
+            output_dtype=torch.bfloat16,
+        )
+
+        # 1. ep_moe_backward: unilateral transport=None on rank 0 (WORLD provable: ep_ws == ws).
+        t0 = time.monotonic()
+        with pytest.raises(EPPlanError):
+            ep_moe_backward(
+                plan,
+                disp,
+                grad_output=dy,
+                slot_outputs=slots,
+                topk_ids=ids,
+                topk_weights=w,
+                expert_vjp_fn=expert_vjp_fn,
+                valid_mask=mask,
+                transport=None if rank == 0 else transport,
+                other_branch_grads=branches,
+                output_dtype=torch.bfloat16,
+            )
+        assert time.monotonic() - t0 < 5.0, "unilateral transport=None hung peer"
+        dist.barrier()
+
+        # 2. ep_moe_backward: explicit valid WORLD transport + unilateral invalid plan on rank 0.
+        t0 = time.monotonic()
+        with pytest.raises(EPPlanError):
+            ep_moe_backward(
+                "bad_plan" if rank == 0 else plan,  # type: ignore[arg-type]
+                disp,
+                grad_output=dy,
+                slot_outputs=slots,
+                topk_ids=ids,
+                topk_weights=w,
+                expert_vjp_fn=expert_vjp_fn,
+                valid_mask=mask,
+                transport=transport,
+                other_branch_grads=branches,
+                output_dtype=torch.bfloat16,
+            )
+        assert time.monotonic() - t0 < 5.0, "unilateral bad plan with valid transport hung peer"
+        dist.barrier()
+
+        # 3. dispatch_slot_gradients_to_experts: unilateral transport=None on rank 0 (WORLD).
+        low_slots, _ = compute_ep_slot_gradients(slots, dy, w, mask, output_dtype=plan.dtype)
+        t0 = time.monotonic()
+        with pytest.raises(EPPlanError):
+            dispatch_slot_gradients_to_experts(
+                plan,
+                low_slots,
+                None if rank == 0 else transport,
+                request_digest=disp.request_digest,
+            )
+        assert time.monotonic() - t0 < 5.0, "low-level dispatch transport=None hung peer"
+        dist.barrier()
+
+        # 4. return_expert_input_gradients: explicit valid transport + unilateral invalid plan.
+        dummy_dx = torch.zeros(
+            (plan.mappings.total_recv_slots, hidden_dim), dtype=plan.dtype
+        )
+        t0 = time.monotonic()
+        with pytest.raises(EPPlanError):
+            return_expert_input_gradients(
+                None if rank == 1 else plan,  # type: ignore[arg-type]
+                dummy_dx,
+                transport,
+                request_digest=disp.request_digest,
+            )
+        assert time.monotonic() - t0 < 5.0, "low-level return bad plan hung peer"
+        dist.barrier()
+
+        # 5. Subsequent valid backward call on the same process group succeeds bitwise.
+        retry = ep_moe_backward(
+            plan,
+            disp,
+            grad_output=dy,
+            slot_outputs=slots,
+            topk_ids=ids,
+            topk_weights=w,
+            expert_vjp_fn=expert_vjp_fn,
+            valid_mask=mask,
+            transport=transport,
+            other_branch_grads=branches,
+            output_dtype=torch.bfloat16,
+        )
+        _assert_bitwise_equal(retry.input_grad, golden.input_grad)
+        _assert_bitwise_equal(retry.routed_input_grad, golden.routed_input_grad)
+        _assert_bitwise_equal(retry.slot_output_grads, golden.slot_output_grads)
+        _assert_bitwise_equal(retry.slot_input_grads, golden.slot_input_grads)
+        _assert_bitwise_equal(retry.topk_weight_grad, golden.topk_weight_grad)
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.ws2
+@pytest.mark.skipif(_EXTERNAL_WORLD_SIZE != 1, reason="Self-spawns 2-rank Gloo processes")
+def test_gloo_unilateral_transport_none_and_bad_plan_fail_closed_and_retry() -> None:
+    port = _find_free_port()
+    mp.spawn(
+        _worker_gloo_unilateral_transport_and_plan_errors,
+        args=(port,),
+        nprocs=2,
+        join=True,
+    )
+
+
+def _worker_gloo_subgroup_no_world_fallback(rank: int, port: int) -> None:
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    dist.init_process_group(
+        "gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=3,
+        timeout=timedelta(seconds=20),
+    )
+    try:
+        # 2-rank EP subgroup [0, 1] plus 1 non-EP rank [2] in a 3-rank WORLD.
+        ep_group = dist.new_group(ranks=[0, 1])
+        if rank in (0, 1):
+            sub_transport = TorchDistributedEPTransport(group=ep_group, device="cpu")
+            num_experts, hidden_dim, top_k = 4, 8, 2
+            expert_fn, expert_vjp_fn = _make_linear_experts(num_experts, hidden_dim, seed=777)
+            per_rank = _make_scenario(
+                "masked",
+                world_size=2,
+                num_experts=num_experts,
+                hidden_dim=hidden_dim,
+                top_k=top_k,
+                dtype=torch.bfloat16,
+            )
+            h, ids, w, mask, dy, branches = per_rank[rank]
+            topo = EPTopology.contiguous(num_experts, 2, rank)
+            plan = build_ep_dispatch_plan(
+                topo,
+                ids,
+                topk_weights=w,
+                valid_mask=mask,
+                hidden_dim=hidden_dim,
+                dtype=torch.bfloat16,
+                transport=sub_transport,
+            )
+            disp, slots, _ = _run_forward(plan, h, ids, w, mask, sub_transport, expert_fn)
+            golden = reference_single_device_moe_backward(
+                h,
+                ids,
+                w,
+                dy,
+                expert_fn,
+                expert_vjp_fn,
+                mask,
+                other_branch_grads=branches,
+                output_dtype=torch.bfloat16,
+            )
+
+            # Case A: rank 0 alone calls backward with transport=None or invalid transport
+            # while ep_world_size (2) < WORLD size (3) and rank 1 / non-EP rank 2 do NOT
+            # enter backward. Must fail closed locally in <2s without touching WORLD.
+            if rank == 0:
+                low_slots, _ = compute_ep_slot_gradients(
+                    slots, dy, w, mask, output_dtype=plan.dtype
+                )
+                dummy_dx = torch.zeros(
+                    (plan.mappings.total_recv_slots, hidden_dim), dtype=plan.dtype
+                )
+                for bad_call in (
+                    lambda: ep_moe_backward(
+                        plan,
+                        disp,
+                        grad_output=dy,
+                        slot_outputs=slots,
+                        topk_ids=ids,
+                        topk_weights=w,
+                        expert_vjp_fn=expert_vjp_fn,
+                        valid_mask=mask,
+                        transport=None,
+                        other_branch_grads=branches,
+                        output_dtype=torch.bfloat16,
+                    ),
+                    lambda: ep_moe_backward(
+                        "bad_plan",  # type: ignore[arg-type]
+                        disp,
+                        grad_output=dy,
+                        slot_outputs=slots,
+                        topk_ids=ids,
+                        topk_weights=w,
+                        expert_vjp_fn=expert_vjp_fn,
+                        valid_mask=mask,
+                        transport=None,
+                        other_branch_grads=branches,
+                        output_dtype=torch.bfloat16,
+                    ),
+                    lambda: ep_moe_backward(
+                        plan,
+                        disp,
+                        grad_output=dy,
+                        slot_outputs=slots,
+                        topk_ids=ids,
+                        topk_weights=w,
+                        expert_vjp_fn=expert_vjp_fn,
+                        valid_mask=mask,
+                        transport="bad_transport",  # type: ignore[arg-type]
+                        other_branch_grads=branches,
+                        output_dtype=torch.bfloat16,
+                    ),
+                    lambda: ep_moe_backward(
+                        plan,
+                        disp,
+                        grad_output=dy,
+                        slot_outputs=slots,
+                        topk_ids=ids,
+                        topk_weights=w,
+                        expert_vjp_fn=expert_vjp_fn,
+                        valid_mask=mask,
+                        transport=_ExplodingTransport(),  # type: ignore[arg-type]
+                        other_branch_grads=branches,
+                        output_dtype=torch.bfloat16,
+                    ),
+                    lambda: dispatch_slot_gradients_to_experts(
+                        plan, low_slots, None, request_digest=disp.request_digest
+                    ),
+                    lambda: return_expert_input_gradients(
+                        plan, dummy_dx, None, request_digest=disp.request_digest
+                    ),
+                ):
+                    t0 = time.monotonic()
+                    with pytest.raises(EPPlanError):
+                        bad_call()
+                    assert time.monotonic() - t0 < 2.0, (
+                        "subgroup/invalid transport touched WORLD or hung"
+                    )
+
+            dist.barrier(group=ep_group)
+
+            # Case B: explicit valid subgroup transport on both EP ranks while rank 0 passes
+            # invalid plan -> fails closed atomically on BOTH EP ranks via subgroup without
+            # touching WORLD / non-EP rank 2, then clean retry succeeds bitwise.
+            t0 = time.monotonic()
+            with pytest.raises(EPPlanError):
+                ep_moe_backward(
+                    "bad_plan" if rank == 0 else plan,  # type: ignore[arg-type]
+                    disp,
+                    grad_output=dy,
+                    slot_outputs=slots,
+                    topk_ids=ids,
+                    topk_weights=w,
+                    expert_vjp_fn=expert_vjp_fn,
+                    valid_mask=mask,
+                    transport=sub_transport,
+                    other_branch_grads=branches,
+                    output_dtype=torch.bfloat16,
+                )
+            assert time.monotonic() - t0 < 5.0, "subgroup unilateral bad plan hung peer"
+            dist.barrier(group=ep_group)
+
+            retry = ep_moe_backward(
+                plan,
+                disp,
+                grad_output=dy,
+                slot_outputs=slots,
+                topk_ids=ids,
+                topk_weights=w,
+                expert_vjp_fn=expert_vjp_fn,
+                valid_mask=mask,
+                transport=sub_transport,
+                other_branch_grads=branches,
+                output_dtype=torch.bfloat16,
+            )
+            _assert_bitwise_equal(retry.input_grad, golden.input_grad)
+            _assert_bitwise_equal(retry.routed_input_grad, golden.routed_input_grad)
+            _assert_bitwise_equal(retry.slot_output_grads, golden.slot_output_grads)
+            _assert_bitwise_equal(retry.slot_input_grads, golden.slot_input_grads)
+            _assert_bitwise_equal(retry.topk_weight_grad, golden.topk_weight_grad)
+            dist.barrier(group=ep_group)
+
+        # All 3 WORLD ranks (including non-EP rank 2) synchronize cleanly.
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.ws2
+@pytest.mark.skipif(_EXTERNAL_WORLD_SIZE != 1, reason="Self-spawns 3-rank Gloo processes")
+def test_gloo_subgroup_no_world_fallback_and_atomic_bad_plan_retry() -> None:
+    port = _find_free_port()
+    mp.spawn(
+        _worker_gloo_subgroup_no_world_fallback,
+        args=(port,),
+        nprocs=3,
+        join=True,
+    )
 
 
 # ---------------------------------------------------------------------------

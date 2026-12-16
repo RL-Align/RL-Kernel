@@ -45,6 +45,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
+import torch.distributed as dist
 
 from rl_engine.distributed.algorithms.expert_parallel import (
     _ERROR_CODE_NAMES,
@@ -62,7 +63,9 @@ from rl_engine.distributed.algorithms.expert_parallel import (
     EPDispatchPlan,
     EPDispatchResult,
     EPPlanError,
+    EPTopology,
     EPTransport,
+    TorchDistributedEPTransport,
     _make_handshake_vector,
     _resolve_transport_for_handshake,
     _validate_overlap_meta_tail,
@@ -354,6 +357,74 @@ def unpack_ep_slot_gradients(plan: EPDispatchPlan, returned_packed: torch.Tensor
     return _unpack_slot_gradients(plan, returned_packed)
 
 
+def _extract_plan_topology(plan: Any) -> EPTopology | None:
+    if isinstance(plan, EPDispatchPlan):
+        topo = plan.topology
+        return topo if isinstance(topo, EPTopology) else None
+    topo = getattr(plan, "topology", None)
+    return topo if isinstance(topo, EPTopology) else None
+
+
+def _try_proven_world_handshake_transport(plan: Any) -> EPTransport | None:
+    """Return a default-WORLD transport only when plan topology proves EP == WORLD."""
+    if not (dist.is_available() and dist.is_initialized()):
+        return None
+    topo = _extract_plan_topology(plan)
+    if topo is None:
+        return None
+    world_size = dist.get_world_size()
+    if (
+        topo.ep_world_size <= 1
+        or topo.ep_world_size != world_size
+        or topo.ep_rank != dist.get_rank()
+    ):
+        return None
+    return TorchDistributedEPTransport()
+
+
+def _validate_handshake_transport(transport: Any) -> EPTransport:
+    if not isinstance(transport, EPTransport):
+        raise EPPlanError(
+            "invalid transport (communicator unknown): "
+            f"expected EPTransport, got {type(transport)!r}"
+        )
+    try:
+        ws = transport.world_size
+        rank = transport.rank
+    except Exception as exc:
+        raise EPPlanError(
+            f"invalid transport (communicator unknown): failed to read world_size/rank: {exc}"
+        ) from exc
+    if (
+        isinstance(ws, bool)
+        or not isinstance(ws, int)
+        or ws < 1
+        or isinstance(rank, bool)
+        or not isinstance(rank, int)
+        or not (0 <= rank < ws)
+    ):
+        raise EPPlanError(
+            f"invalid transport (communicator unknown): world_size={ws!r}, rank={rank!r}"
+        )
+    return transport
+
+
+def _fallback_handshake_transport(
+    resolved_transport: EPTransport | None,
+    *,
+    raw_transport: Any,
+    plan: Any,
+) -> EPTransport | None:
+    if resolved_transport is not None:
+        return resolved_transport
+    if raw_transport is not None:
+        return None
+    try:
+        return _try_proven_world_handshake_transport(plan)
+    except Exception:
+        return None
+
+
 def _stage_error_code(exc: BaseException) -> int:
     if isinstance(exc, EPPlanError):
         message = str(exc)
@@ -422,7 +493,7 @@ def dispatch_slot_gradients_to_experts(
     Returns ``grouped_grads`` of shape ``[total_recv_slots, hidden_dim]`` aligned with
     the local-expert grouped ``expert_inputs`` produced by Task 24 ``dispatch``.
     """
-    resolved_transport = _resolve_transport_for_handshake(plan, transport)
+    resolved_transport: EPTransport | None = None
     err_code = _ERR_NONE
     err_detail = ""
     plan_fp = -1
@@ -430,6 +501,8 @@ def dispatch_slot_gradients_to_experts(
     handshake_request_digest = _UNSET_REQUEST_DIGEST if request_digest is None else request_digest
 
     try:
+        if transport is not None:
+            resolved_transport = _validate_handshake_transport(transport)
         if request_digest is not None:
             if isinstance(request_digest, bool) or not isinstance(request_digest, int):
                 raise EPPlanError("request_digest must be an int in [0, 2**63) or None")
@@ -439,6 +512,8 @@ def dispatch_slot_gradients_to_experts(
                 )
         if not isinstance(plan, EPDispatchPlan):
             raise EPPlanError("plan must be an EPDispatchPlan instance")
+        if resolved_transport is None:
+            resolved_transport = _resolve_transport_for_handshake(plan, None)
         mappings = plan.mappings
         plan_device = mappings._raw("valid_flat_indices").device
         plan_fp = plan.plan_fingerprint()
@@ -467,18 +542,23 @@ def dispatch_slot_gradients_to_experts(
             err_code = _stage_error_code(exc)
         err_detail = str(exc)
 
-    _backward_handshake(
-        resolved_transport,
-        stage="backward_dispatch",
-        stage_code=_STAGE_BACKWARD_DISPATCH,
-        local_err_code=err_code,
-        local_err_detail=err_detail,
-        plan_fp=plan_fp,
-        request_digest=handshake_request_digest,
-        device=plan_device,
+    resolved_transport = _fallback_handshake_transport(
+        resolved_transport, raw_transport=transport, plan=plan
     )
+    if resolved_transport is not None:
+        _backward_handshake(
+            resolved_transport,
+            stage="backward_dispatch",
+            stage_code=_STAGE_BACKWARD_DISPATCH,
+            local_err_code=err_code,
+            local_err_detail=err_detail,
+            plan_fp=plan_fp,
+            request_digest=handshake_request_digest,
+            device=plan_device,
+        )
     if err_code != _ERR_NONE:
         raise EPPlanError(err_detail)
+    assert resolved_transport is not None
 
     mappings = plan.mappings
     send_buf = _pack_slot_gradients(plan, slot_grads)
@@ -568,7 +648,7 @@ def return_expert_input_gradients(
     unilateral expert-VJP failure through the pre-transport handshake so peers abort
     together instead of waiting on the return all-to-all.
     """
-    resolved_transport = _resolve_transport_for_handshake(plan, transport)
+    resolved_transport: EPTransport | None = None
     err_code = _ERR_NONE
     err_detail = ""
     plan_fp = -1
@@ -576,6 +656,8 @@ def return_expert_input_gradients(
     handshake_request_digest = _UNSET_REQUEST_DIGEST if request_digest is None else request_digest
 
     try:
+        if transport is not None:
+            resolved_transport = _validate_handshake_transport(transport)
         if request_digest is not None:
             if isinstance(request_digest, bool) or not isinstance(request_digest, int):
                 raise EPPlanError("request_digest must be an int in [0, 2**63) or None")
@@ -585,6 +667,8 @@ def return_expert_input_gradients(
                 )
         if not isinstance(plan, EPDispatchPlan):
             raise EPPlanError("plan must be an EPDispatchPlan instance")
+        if resolved_transport is None:
+            resolved_transport = _resolve_transport_for_handshake(plan, None)
         mappings = plan.mappings
         plan_device = mappings._raw("valid_flat_indices").device
         plan_fp = plan.plan_fingerprint()
@@ -616,18 +700,23 @@ def return_expert_input_gradients(
             err_code = _stage_error_code(exc)
         err_detail = str(exc)
 
-    _backward_handshake(
-        resolved_transport,
-        stage="backward_return",
-        stage_code=_STAGE_BACKWARD_RETURN,
-        local_err_code=err_code,
-        local_err_detail=err_detail,
-        plan_fp=plan_fp,
-        request_digest=handshake_request_digest,
-        device=plan_device,
+    resolved_transport = _fallback_handshake_transport(
+        resolved_transport, raw_transport=transport, plan=plan
     )
+    if resolved_transport is not None:
+        _backward_handshake(
+            resolved_transport,
+            stage="backward_return",
+            stage_code=_STAGE_BACKWARD_RETURN,
+            local_err_code=err_code,
+            local_err_detail=err_detail,
+            plan_fp=plan_fp,
+            request_digest=handshake_request_digest,
+            device=plan_device,
+        )
     if err_code != _ERR_NONE:
         raise EPPlanError(err_detail)
+    assert resolved_transport is not None
     assert grouped_dx is not None
 
     mappings = plan.mappings
@@ -766,7 +855,7 @@ def ep_moe_backward(
     unilateral shape/dtype/plan/rank mismatch or a local expert-VJP failure aborts every
     rank together with :class:`EPPlanError`.
     """
-    resolved_transport = _resolve_transport_for_handshake(plan, transport)
+    resolved_transport: EPTransport | None = None
     err_code = _ERR_NONE
     err_detail = ""
     plan_fp = -1
@@ -779,8 +868,12 @@ def ep_moe_backward(
     request_digest = _UNSET_REQUEST_DIGEST
 
     try:
+        if transport is not None:
+            resolved_transport = _validate_handshake_transport(transport)
         if not isinstance(plan, EPDispatchPlan):
             raise EPPlanError("plan must be an EPDispatchPlan instance")
+        if resolved_transport is None:
+            resolved_transport = _resolve_transport_for_handshake(plan, None)
         if not isinstance(dispatch_result, EPDispatchResult):
             raise EPPlanError("dispatch_result must be an EPDispatchResult instance")
         mappings = plan.mappings
@@ -871,18 +964,23 @@ def ep_moe_backward(
             err_code = _stage_error_code(exc)
         err_detail = str(exc)
 
-    _backward_handshake(
-        resolved_transport,
-        stage="backward_dispatch",
-        stage_code=_STAGE_BACKWARD_DISPATCH,
-        local_err_code=err_code,
-        local_err_detail=err_detail,
-        plan_fp=plan_fp,
-        request_digest=request_digest,
-        device=plan_device,
+    resolved_transport = _fallback_handshake_transport(
+        resolved_transport, raw_transport=transport, plan=plan
     )
+    if resolved_transport is not None:
+        _backward_handshake(
+            resolved_transport,
+            stage="backward_dispatch",
+            stage_code=_STAGE_BACKWARD_DISPATCH,
+            local_err_code=err_code,
+            local_err_detail=err_detail,
+            plan_fp=plan_fp,
+            request_digest=request_digest,
+            device=plan_device,
+        )
     if err_code != _ERR_NONE:
         raise EPPlanError(err_detail)
+    assert resolved_transport is not None
     assert slot_grads is not None and topk_weight_grad is not None
     assert resolved_mask is not None and out_dtype is not None
 
