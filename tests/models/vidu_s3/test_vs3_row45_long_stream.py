@@ -17,6 +17,18 @@ from rl_engine.reference.vidu_s3.block import Kernels
 from .conftest import fa4_available
 
 VARIANTS = ["avatar-pro", "avatar-mini"]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _one_cpu_thread():
+    """Bitwise CPU comparisons need a fixed reduction order: with several threads two identical
+    runs of the golden CPU path were seen to differ on one host (H100 node, 2 x 24-core EPYC)."""
+    prev = torch.get_num_threads()
+    torch.set_num_threads(1)
+    yield
+    torch.set_num_threads(prev)
+
+
 LONG = 104  # body chunks; with the head 105 chunks, 100+ evictions' worth of rolling
 
 
