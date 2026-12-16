@@ -6,12 +6,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import pickle
+import sys
 from pathlib import Path
 from typing import Any
 
 import torch
 
+from rl_engine.contracts.profiles.precision.qwen4 import PrecisionPair
 from rl_engine.validation.models.qwen4_strict_logp_gate import (
+    WeightVersionMeta,
     evaluate_qwen4_strict_logp_gate,
     evaluate_rollout_logprob_diff_payload,
     merge_gate_reports,
@@ -21,8 +25,18 @@ from rl_engine.validation.models.qwen4_strict_logp_gate import (
 
 def _load_payload(path: Path) -> dict[str, Any]:
     if path.suffix == ".json":
-        return json.loads(path.read_text(encoding="utf-8"))
-    return torch.load(path, map_location="cpu", weights_only=True)
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    else:
+        try:
+            payload = torch.load(path, map_location="cpu", weights_only=True)
+        except pickle.UnpicklingError:
+            raise ValueError(
+                f"{path}: save tensors and plain dictionaries. Convert records with "
+                "dataclasses.asdict or to_dict before saving."
+            ) from None
+    if not isinstance(payload, dict):
+        raise ValueError(f"{path}: expected a dictionary payload")
+    return payload
 
 
 def _reconcile_dump_meta(rollout: dict[str, Any], actor: dict[str, Any]) -> tuple[Any, Any, Any]:
@@ -41,16 +55,21 @@ def _reconcile_dump_meta(rollout: dict[str, Any], actor: dict[str, Any]) -> tupl
                 f"rollout={r_val is not None}, actor={a_val is not None}"
             )
 
-    if r_wv is None:
+    if r_wv is None or a_wv is None:
         raise ValueError("rollout.pt and actor.pt are both missing 'weight_version'")
-    if r_wv != a_wv:
+    # Python considers True and 1 equal. Parse each side before comparing raw fields.
+    weight = WeightVersionMeta.from_mapping(r_wv)
+    if weight != WeightVersionMeta.from_mapping(a_wv) or r_wv != a_wv:
         raise ValueError(f"rollout.pt and actor.pt weight_version disagree: {r_wv!r} != {a_wv!r}")
     if r_mask is not None and not torch.equal(r_mask, a_mask):
         raise ValueError("rollout.pt and actor.pt active_mask disagree")
-    if r_prec is not None and r_prec != a_prec:
-        raise ValueError("rollout.pt and actor.pt precision_pair disagree")
+    precision = None
+    if r_prec is not None:
+        precision = PrecisionPair.from_dict(r_prec)
+        if precision != PrecisionPair.from_dict(a_prec) or r_prec != a_prec:
+            raise ValueError("rollout.pt and actor.pt precision_pair disagree")
 
-    return r_mask, r_wv, r_prec
+    return r_mask, weight, precision
 
 
 def _compare_one_dir(dump_dir: Path, *, require_release_profile: bool) -> dict[str, Any]:
@@ -109,18 +128,20 @@ def main(argv: list[str] | None = None) -> int:
     p_cmp = sub.add_parser("compare", help="compare rollout.pt and actor.pt dump directory")
     p_cmp.add_argument("--dump", required=True, help="dump dir (or parent of dp0..dpN-1)")
     p_cmp.add_argument("--dp", type=int, default=1, help="number of DP rank subdirectories")
-    p_cmp.add_argument("--require-release-profile", action="store_true")
-    p_cmp.add_argument("--non-bi", action="store_true", help="negative-control ablation mode")
-    p_cmp.add_argument("--out", help="optional JSON report output path")
-
     p_diff = sub.add_parser("logprob-diff", help="evaluate verl rollout_logprob_diff.py payload")
-    p_diff.add_argument("--input", required=True, help="path to .pt or .json payload")
-    p_diff.add_argument("--require-release-profile", action="store_true")
-    p_diff.add_argument("--non-bi", action="store_true", help="negative-control ablation mode")
-    p_diff.add_argument("--out", help="optional JSON report output path")
-
+    p_diff.add_argument(
+        "--input",
+        required=True,
+        help="path to .pt or .json payload (release requires FP32 tensors in .pt)",
+    )
     p_merge = sub.add_parser("merge", help="merge per-rank JSON gate reports")
     p_merge.add_argument("reports", nargs="+", help="input JSON report files")
+    for parser in (p_cmp, p_diff):
+        parser.add_argument("--require-release-profile", action="store_true")
+        parser.add_argument(
+            "--non-bi", action="store_true", help="diagnostic only, exit 0 even on drift"
+        )
+        parser.add_argument("--out", help="optional JSON report output path")
     p_merge.add_argument("--out", help="optional merged JSON report output path")
 
     args = ap.parse_args(argv)
@@ -152,6 +173,12 @@ def main(argv: list[str] | None = None) -> int:
             [json.loads(Path(p).read_text(encoding="utf-8")) for p in args.reports]
         )
 
+    if non_bi:
+        report["diagnostic_only"] = True
+        print(
+            "--non-bi is diagnostic only. Check report.passed for parity even on exit 0.",
+            file=sys.stderr,
+        )
     _print_summary(report, non_bi=non_bi)
     if args.out:
         Path(args.out).write_text(json.dumps(report, indent=2), encoding="utf-8")

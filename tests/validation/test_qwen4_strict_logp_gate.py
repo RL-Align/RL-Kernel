@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import subprocess
@@ -22,6 +23,7 @@ from rl_engine.validation.models.qwen4_strict_logp_gate import (
     merge_gate_reports,
     tensor_sha256,
 )
+from scripts.check_qwen4_vllm_gate import _reconcile_dump_meta
 
 SHA = "b" * 64
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "check_qwen4_vllm_gate.py"
@@ -149,6 +151,9 @@ def test_small_kl_nonzero_bit_mismatch_fails_closed() -> None:
         (2, "route_replay_hash", "r3_route_bad", "route_replay_hash_mismatch"),
         (2, "qsa_selected_block_hash", "qsa_top512_bad", "qsa_selected_block_hash_mismatch"),
         (2, "kv_fp4_scale_hash", "kv_fp4_scale_bad", "kv_fp4_scale_hash_mismatch"),
+        (0, "schedule_id", "other", "schedule_id_mismatch"),
+        (0, "split_policy", "different", "split_policy_mismatch"),
+        (0, "accumulation_dtype", "bfloat16", "accumulation_dtype_mismatch"),
         (2, "kernel_id", "vllm.fallback.qsa", "kernel_id_mismatch"),
     ],
 )
@@ -375,7 +380,9 @@ def test_cli_compare_logprob_diff_and_non_bi(tmp_path: Path) -> None:
         check=False,
     )
     assert res_non_bi.returncode == 0
+    assert "diagnostic only" in res_non_bi.stderr
     non_bi_report = json.loads(non_bi_json.read_text(encoding="utf-8"))
+    assert non_bi_report["diagnostic_only"] is True
     assert non_bi_report["passed"] is False
     assert non_bi_report["logprobs"]["mismatch_count"] == 3
 
@@ -481,6 +488,8 @@ def test_fail_closed_regressions_for_release_profile_merge_types_and_site_key(
     )
     merged_with_empty = merge_gate_reports([empty_lp_rank, r0])
     assert merged_with_empty["passed"] is False
+    assert merged_with_empty["logprobs"]["excluded_ranks"] == [0]
+    assert merged_with_empty["logprobs"]["tokens_compared"] == lp.numel()
     assert merged_with_empty["logprobs"]["max_abs_diff"] == 0.0
     assert merged_with_empty["logprobs"]["pearson"] == pytest.approx(1.0)
 
@@ -576,7 +585,8 @@ def test_merge_rejects_different_backends_with_same_profile_id() -> None:
             actor_logprobs=lp,
             weight_version=_sync_version(),
             precision_pair=endpoint,
-            require_traces=False,
+            rollout_traces=_sample_traces(),
+            actor_traces=_sample_traces(),
         )
         assert report["passed"] is True
         assert report["precision"] == endpoint.to_dict()
@@ -659,13 +669,149 @@ def test_merge_rejects_inconsistent_rank_verdicts() -> None:
         actor_traces=_sample_traces(),
     )
     assert merge_gate_reports([report])["passed"] is True
-    for patch in (
+    patches: tuple[dict[str, object], ...] = (
         {"passed": "false"},
+        {"layers": []},
+        {"layers": [{**report["layers"][0], "nodes_compared": True}]},
+        {"logprobs": {**report["logprobs"], "pearson": 0.0}},
+        {"diagnostic_only": True},
+        {"selection_mismatches": {"gdn_state": 1}},
+        {"layers": [{**report["layers"][0], "nodes_differ": 1}]},
+        {"logprobs": {**report["logprobs"], "max_abs_diff": float("inf")}},
+        {"logprobs": {**report["logprobs"], "k3_kl": float("nan")}},
+        {"logprobs": {**report["logprobs"], "pearson": float("nan")}},
         {"weight_version": None},
         {"logprobs": {**report["logprobs"], "tokens_compared": 0}},
         {"logprobs": {**report["logprobs"], "mismatch_count": 1}},
         {"first_drift": {"index": 0, "layer_id": 0}},
-    ):
+    )
+    for patch in patches:
         merged = merge_gate_reports([{**report, **patch}])
         assert merged["passed"] is False, patch
         assert any("rank 0" in r for r in merged["failure_reasons"])
+
+
+def test_explicit_null_mode_cannot_fall_back_to_alias() -> None:
+    data = {**_sync_version().__dict__, "mode": "sync_colocate", "trainer_mode": None}
+    with pytest.raises(ValueError, match="trainer_mode"):
+        WeightVersionMeta.from_mapping(data)
+
+
+@pytest.mark.parametrize("side", ["rollout_logprobs", "actor_logprobs"])
+def test_gate_rejects_lossy_casts(side: str) -> None:
+    lp = torch.tensor([-1.0], dtype=torch.float32)
+    inputs = {"rollout_logprobs": lp, "actor_logprobs": lp}
+    inputs[side] = lp.double() + 1e-12
+    assert torch.equal(inputs[side].float(), lp)
+    report = evaluate_qwen4_strict_logp_gate(
+        **inputs,
+        weight_version=_sync_version(),
+        rollout_traces=_sample_traces(),
+        actor_traces=_sample_traces(),
+    )
+    assert report["passed"] is False
+    assert any("float32" in reason for reason in report["failure_reasons"])
+
+
+def test_cli_rejects_pickled_objects_with_serialization_hint(tmp_path: Path) -> None:
+    path = tmp_path / "unsafe.pt"
+    torch.save({"weight_version": _sync_version()}, path)
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "logprob-diff", "--input", str(path)],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PYTHONPATH": str(SCRIPT.parents[1])},
+        check=False,
+    )
+    assert result.returncode != 0
+    assert "dataclasses.asdict" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "field,value", [("refit_acked", 1), ("actor_weight_version", True), ("kv_fp4", 1)]
+)
+def test_dump_meta_checks_both_sides_before_equality(field: str, value: object) -> None:
+    valid = {
+        "weight_version": _sync_version(1).__dict__,
+        "precision_pair": _strict_precision().to_dict(),
+    }
+    bad = copy.deepcopy(valid)
+    target = bad["precision_pair"]["train"] if field == "kv_fp4" else bad["weight_version"]
+    target[field] = value
+    assert valid == bad
+    for left, right in ((valid, bad), (bad, valid)):
+        with pytest.raises(ValueError, match="boolean|integers"):
+            _reconcile_dump_meta(left, right)
+
+
+def test_gate_rejects_unvalidated_trainer_batch() -> None:
+    batch = {**_sync_version(1).__dict__, "samples": [{"token_policy_versions": [1, 2]}]}
+    with pytest.raises(ValueError, match="samples"):
+        WeightVersionMeta.from_mapping(batch)
+
+
+def test_release_requires_typed_logprobs() -> None:
+    payload = {
+        "weight_version": _sync_version(),
+        "precision_pair": _strict_precision(),
+        "rollout_traces": _sample_traces(),
+        "actor_traces": _sample_traces(),
+        "rollout_log_probs": [-1.0],
+        "actor_log_probs": [-1.0 + 1e-12],
+    }
+    assert evaluate_rollout_logprob_diff_payload(payload)["passed"]
+    report = evaluate_rollout_logprob_diff_payload(payload, require_release_profile=True)
+    assert not report["passed"]
+    assert "typed float32" in report["failure_reasons"][0]
+
+
+@pytest.mark.parametrize(
+    "section,field,value",
+    [
+        ("logprobs", "tokens_compared", None),
+        ("logprobs", "mismatch_count", "bad"),
+        ("logprobs", "max_abs_diff", None),
+        ("logprobs", "k3_kl", float("nan")),
+        ("layers", "rollout_kernel_ids", []),
+        ("layers", "actor_kernel_ids", [""]),
+        ("layers", "actor_kernel_ids", ["other"]),
+        ("layers", "nodes_differ", False),
+        ("selection_mismatches", "route_replay", True),
+        ("selection_mismatches", "gdn_state", 1),
+        ("", "selection_mismatches", {}),
+        ("", "first_drift", {"index": 1}),
+        ("", "failure_reasons", None),
+    ],
+)
+def test_merge_excludes_malformed_rank_before_aggregation(
+    section: str, field: str, value: object
+) -> None:
+    lp = torch.tensor([-1.0])
+    report = evaluate_qwen4_strict_logp_gate(
+        rollout_logprobs=lp,
+        actor_logprobs=lp,
+        weight_version=_sync_version(),
+        rollout_traces=_sample_traces(),
+        actor_traces=_sample_traces(),
+    )
+    bad = json.loads(json.dumps(report))
+    target = bad[section] if section else bad
+    if section == "layers":
+        target = target[0]
+    target[field] = value
+    merged = merge_gate_reports([bad, report])
+    assert not merged["passed"]
+    assert merged["failure_reasons"][0].startswith("rank 0")
+    assert merged["logprobs"]["excluded_ranks"] == [0]
+    assert merged["logprobs"]["tokens_compared"] == 1
+    assert merged["layers"] == report["layers"]
+    assert merged["weight_version"] == report["weight_version"]
+    assert [r["passed"] for r in merged["per_rank"]] == [False, True]
+
+
+@pytest.mark.parametrize("name", ["schedule_id", "split_policy", "accumulation_dtype"])
+def test_trace_mapping_preserves_optional_execution_fields(name: str) -> None:
+    data = _sample_traces()[0].__dict__
+    assert getattr(LayerTraceRecord.from_mapping({**data, name: "value"}), name) == "value"
+    with pytest.raises(ValueError, match=name):
+        LayerTraceRecord.from_mapping({**data, name: " "})
