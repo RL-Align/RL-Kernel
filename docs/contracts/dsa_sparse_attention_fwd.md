@@ -70,15 +70,22 @@ layout), and `next_pow2(K) >= 32`, a head-shared path runs instead. It does the 
 arithmetic in the same trees, so the bits do not change. Only the data reuse changes: each
 gathered key or value row is read once per head block, not once per head.
 
-- **Stats kernel:** one CTA per (token, kv head, head block). One warp holds a key row in
-  registers and scores every head of the block from it. Then each head (one warp each) gets
-  `m`, `p` and the denominator. `p` goes to a scratch buffer in bit-reversed slot order `jj`.
-  In that order the fold-halves tree is the adjacent-pair tree, which the denominator folds
-  in place.
-- **Numerator kernel:** one CTA per (token, kv head, 16 heads, 128 dims). Value rows are
-  staged in tiles of 32 consecutive `jj` and shared by all heads. A tile is an aligned
-  32-leaf subtree, and tile results are combined by a binary-counter carry.
-- **Token chunks:** the scratch buffer is capped at 256 MiB, so long inputs run in token
+Slots are visited in bit-reversed order `jj` (`slot = bitrev(jj)`). In that order the
+fold-halves tree over slots is the adjacent-pair tree over `jj`, so every aligned `jj` range
+is a subtree and the work can be split along `jj` without changing the tree.
+
+- **Score kernel:** one CTA per (token, kv head, head block, `jj` range). One warp holds a
+  key row in registers and scores every head of the block from it. The `+0` padding columns
+  of the head-dim tree are still added, but never loaded or multiplied.
+- **Softmax kernel:** one CTA per `(t, h)` row. It computes `m` and `p`, then folds the
+  denominator in place (stride doubling, which is the adjacent-pair tree over `jj`).
+- **Numerator kernel:** one CTA per (token, kv head, 16 heads, 128 dims, `jj` range). Value
+  rows are staged in tiles of 32 consecutive `jj` and shared by all heads, and the next tile
+  is prefetched while the current one is reduced. A tile is an aligned 32-leaf subtree, and
+  tile results are combined by a binary-counter carry.
+- **Combine kernel:** runs only for small `T`, where the `jj` range is split to fill the
+  GPU. It folds the range partials in order with the same carry.
+- **Token chunks:** the score/`p` scratch buffer is capped at 256 MiB, so long inputs run in token
   chunks. The tests check chunk boundaries against single-row calls.
 
 Every operation is `__fmul_rn`, `__fadd_rn` or `__fdiv_rn`, plus the accurate `expf` and

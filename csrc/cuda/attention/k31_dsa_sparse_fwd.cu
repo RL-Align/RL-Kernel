@@ -224,25 +224,30 @@ k31_dsa_sparse_fwd_kernel(const T* __restrict__ q, const T* __restrict__ k,
 // ------------------------------------------------------------------------------------
 // Head-shared path (H / Hkv >= 2, e.g. the absorbed MLA latent layout with Hkv = 1).
 // Same arithmetic, same trees, same bits as the per-row kernel above; only the data reuse
-// differs: every gathered key/value row is read once per (token, kv head) block instead of
-// once per head. Two kernels:
-//   A  stats: CTA per (t, hk, head block). Scores for all heads of the block from one
-//      register copy of each key row; then, per head (one warp each), m, p and the
-//      denominator. p is written to a scratch buffer in bit-reversed slot order jj
-//      (slot = bitrev(jj)); in that order the fold-halves tree over slots is the adjacent-
-//      pair tree over jj, which the denominator folds in place (stride doubling).
-//   B  numerators: CTA per (t, hk, 16-head block, 128-dim chunk). V rows are staged in
-//      tiles of 32 consecutive jj and shared by all heads; each thread owns 2 heads x 4 dims.
-//      A tile is an aligned 32-leaf subtree (folded with compile-time indices); tile results
-//      are combined by a binary-counter carry, which builds the same adjacent-pair tree.
+// and the work split differ: every gathered key/value row is read once per (token, kv head,
+// head block) instead of once per head. Slots are visited in bit-reversed order
+// jj (slot = bitrev(jj)); in that order the fold-halves tree over slots is the adjacent-pair
+// tree over jj, so any aligned jj range is a subtree.
+//   score    CTA per (t, hk, head block, jj range). One warp holds a key row in registers
+//            and scores every head of the block from it; scores go to a scratch buffer.
+//   softmax  CTA per (t, h): m, p = exp(s - m) (written back to the scratch), and the
+//            denominator folded in place (stride doubling = adjacent-pair tree over jj).
+//   num      CTA per (t, hk, 16 heads, 128 dims, jj range). V rows are staged in tiles of
+//            32 consecutive jj, shared by all heads; each thread owns 2 heads x 4 dims. A tile
+//            is an aligned 32-leaf subtree folded with compile-time indices; tile results are
+//            combined by a binary-counter carry (the same adjacent-pair tree). The next tile
+//            is prefetched into registers while the current one is reduced.
+//   combine  only when the jj range is split (small T): folds the range partials in order.
 // ------------------------------------------------------------------------------------
 
 constexpr int kMaxHeadBlock = 16;
-constexpr int kTileJ = 32;        // jj per tile (log 5)
+constexpr int kTileJ = 32;        // jj per numerator tile (log 5)
 constexpr int kTileLog = 5;
 constexpr int kChunkD = 128;      // dims per numerator CTA
+constexpr int kItems = 8;         // 2 heads x 4 dims per thread
 constexpr int kTileLevels = 8;    // log2(kMaxSlots / kTileJ)
-constexpr size_t kStatsSmemBudget = 110 * 1024;
+constexpr int kScoreChunk = 512;  // max jj per score CTA
+constexpr int kPrefetch = kTileJ * kChunkD / kThreads;  // 16 V elements per thread per tile
 constexpr int64_t kScratchBytes = int64_t{256} << 20;
 
 struct GParams {
@@ -253,8 +258,10 @@ struct GParams {
   int64_t t0;     // first token of this launch chunk
   int kpad, log_kpad;
   int hg;         // heads per kv head (H / Hkv)
-  int ha;         // heads per stats CTA
+  int ha;         // heads per score CTA
+  int nj, cj;     // score jj ranges and their length
   int ndc;        // numerator dim chunks
+  int ns, tps;    // numerator jj ranges and tiles per range
   float scale;
 };
 
@@ -283,26 +290,39 @@ __device__ __forceinline__ float carry_push(float (&acc)[L], float val, int i) {
   return val;
 }
 
-// Shared layout: float sc[ha * kpad] | float qs[ha * Dq] | int ids[kpad] (jj order)
-template <typename T, int J>
+// Fold-halves levels W, W/2, ..., 1 of a register array, with compile-time indices.
+template <int W, int N>
+__device__ __forceinline__ void fold_halves(float (&a)[N]) {
+  if constexpr (W >= 1) {
+#pragma unroll
+    for (int j = 0; j < W; ++j) a[j] = __fadd_rn(a[j], a[j + W]);
+    fold_halves<W / 2>(a);
+  }
+}
+
+// Shared layout: float qs[ha * Dq] | float so[ha * cj]
+// JQ = number of 32-wide head-dim columns that hold data (ceil(Dq / 32)); columns JQ..J-1
+// are the +0 padding of the Dpad tree. They are still added (the tree is unchanged), but
+// never loaded or multiplied.
+template <typename T, int J, int JQ>
 __global__ void __launch_bounds__(kThreads)
-k31_dsa_grouped_stats_kernel(const T* __restrict__ q, const T* __restrict__ k,
-                             const int32_t* __restrict__ idx, float* __restrict__ pbuf,
-                             float* __restrict__ denom_out, float* __restrict__ lse,
+k31_dsa_grouped_score_kernel(const T* __restrict__ q, const T* __restrict__ k,
+                             const int32_t* __restrict__ idx, float* __restrict__ sbuf,
                              GParams P) {
   extern __shared__ float smem[];
   const int ha = P.ha;
-  const int kpad = P.kpad;
-  float* sc = smem;
-  float* qs = sc + static_cast<int64_t>(ha) * kpad;
-  int* ids = reinterpret_cast<int*>(qs + static_cast<int64_t>(ha) * P.Dq);
+  float* qs = smem;
+  float* so = qs + static_cast<int64_t>(ha) * P.Dq;
 
-  const int64_t tl = blockIdx.x;  // token within the chunk
+  const int64_t tl = blockIdx.x;
   const int64_t t = P.t0 + tl;
   const int64_t hk = blockIdx.y;
-  const int h_lo = static_cast<int>(blockIdx.z) * ha;  // first head within the group
+  const int hblk = static_cast<int>(blockIdx.z) / P.nj;
+  const int jc = static_cast<int>(blockIdx.z) % P.nj;
+  const int h_lo = hblk * ha;
   const int nh = min(ha, P.hg - h_lo);
-  const int64_t h_base = hk * P.hg + h_lo;             // global head of hh = 0
+  const int64_t h_base = hk * P.hg + h_lo;
+  const int jj0 = jc * P.cj;
   const int tid = threadIdx.x;
   const int lane = tid & 31;
   const int warp = tid >> 5;
@@ -313,98 +333,132 @@ k31_dsa_grouped_stats_kernel(const T* __restrict__ q, const T* __restrict__ k,
     const int64_t d = e % P.Dq;
     qs[e] = to_f32(q[t * P.q_st + (h_base + hh) * P.q_sh + d]);
   }
-  const int32_t* irow = idx + t * P.K;
-  for (int jj = tid; jj < kpad; jj += kThreads) ids[jj] = load_id(irow, bitrev(jj, P.log_kpad), P.K, P.S);
   __syncthreads();
 
-  // 1. scores: one warp per jj, the key row is held in registers and reused by every head
+  const int32_t* irow = idx + t * P.K;
   const T* kbase = k + hk * P.k_sh;
-  for (int jj = warp; jj < kpad; jj += kWarps) {
-    const int id = ids[jj];
+  for (int jl = warp; jl < P.cj; jl += kWarps) {
+    const int id = load_id(irow, bitrev(jj0 + jl, P.log_kpad), P.K, P.S);
     if (id < 0) {
-      for (int hh = lane; hh < nh; hh += 32) sc[static_cast<int64_t>(hh) * kpad + jj] = -INFINITY;
+      for (int hh = lane; hh < nh; hh += 32) so[static_cast<int64_t>(hh) * P.cj + jl] = -INFINITY;
       continue;
     }
     const T* krow = kbase + static_cast<int64_t>(id) * P.k_ss;
-    float kv[J];
+    float kv[JQ];
 #pragma unroll
-    for (int j = 0; j < J; ++j) {
+    for (int j = 0; j < JQ; ++j) {
       const int d = lane + 32 * j;
       kv[j] = d < P.Dq ? to_f32(krow[d]) : 0.0f;
     }
     for (int hh = 0; hh < nh; ++hh) {
       const float* qh = qs + static_cast<int64_t>(hh) * P.Dq;
-      float a[J];
-#pragma unroll
-      for (int j = 0; j < J; ++j) {
+      auto prod = [&](int j) {
         const int d = lane + 32 * j;
-        a[j] = d < P.Dq ? __fmul_rn(qh[d], kv[j]) : 0.0f;
-      }
+        return (j < JQ && d < P.Dq) ? __fmul_rn(qh[d], kv[j < JQ ? j : 0]) : 0.0f;
+      };
+      // first fold level (w = J / 2) fused with the products: half the live temporaries
+      constexpr int H2 = J > 1 ? J / 2 : 1;
+      float a[H2];
+      if constexpr (J == 1) {
+        a[0] = prod(0);
+      } else {
 #pragma unroll
-      for (int w = J / 2; w >= 1; w >>= 1) {
-#pragma unroll
-        for (int j = 0; j < w; ++j) a[j] = __fadd_rn(a[j], a[j + w]);
+        for (int j = 0; j < H2; ++j) a[j] = __fadd_rn(prod(j), prod(j + H2));
       }
+      fold_halves<H2 / 2>(a);
       float r = a[0];
 #pragma unroll
       for (int off = 16; off >= 1; off >>= 1) r = __fadd_rn(r, __shfl_xor_sync(0xffffffffu, r, off));
-      if (lane == 0) sc[static_cast<int64_t>(hh) * kpad + jj] = __fmul_rn(r, P.scale);
+      if (lane == 0) so[static_cast<int64_t>(hh) * P.cj + jl] = __fmul_rn(r, P.scale);
     }
   }
   __syncthreads();
-
-  // 2-4a. per head: max, probabilities (to scratch, jj order), denominator
-  for (int hh = warp; hh < nh; hh += kWarps) {
-    float* s = sc + static_cast<int64_t>(hh) * kpad;
-    const int64_t row = t * P.H + h_base + hh;
-    float* prow = pbuf + (tl * P.H + h_base + hh) * kpad;
-    float mx = -INFINITY;
-    for (int jj = lane; jj < kpad; jj += 32) mx = max_nan(mx, s[jj]);
-#pragma unroll
-    for (int off = 16; off >= 1; off >>= 1) mx = max_nan(mx, __shfl_xor_sync(0xffffffffu, mx, off));
-    if (mx == -INFINITY) {  // no valid slot
-      for (int jj = lane; jj < kpad; jj += 32) prow[jj] = 0.0f;
-      if (lane == 0) {
-        denom_out[row] = 0.0f;  // a real denominator is >= 1 or NaN
-        lse[row] = -INFINITY;
-      }
-      continue;
-    }
-    for (int jj = lane; jj < kpad; jj += 32) {
-      const float e = ids[jj] >= 0 ? expf(__fsub_rn(s[jj], mx)) : 0.0f;
-      s[jj] = e;
-      prow[jj] = e;
-    }
-    __syncwarp();
-    for (int st = 1; st < kpad; st <<= 1) {
-      const int n = kpad / (2 * st);
-      for (int i = lane; i < n; i += 32) {
-        const int b = i * 2 * st;
-        s[b] = __fadd_rn(s[b], s[b + st]);
-      }
-      __syncwarp();
-    }
-    if (lane == 0) {
-      const float denom = s[0];
-      denom_out[row] = denom;
-      lse[row] = __fadd_rn(mx, logf(denom));
-    }
+  const int64_t sn = static_cast<int64_t>(nh) * P.cj;
+  for (int64_t e = tid; e < sn; e += kThreads) {
+    const int64_t hh = e / P.cj;
+    const int64_t jl = e % P.cj;
+    sbuf[(tl * P.H + h_base + hh) * P.kpad + jj0 + jl] = so[e];
   }
 }
 
-template <typename T>
+// Shared layout: float s[kpad]
 __global__ void __launch_bounds__(kThreads)
+k31_dsa_grouped_softmax_kernel(const int32_t* __restrict__ idx, float* __restrict__ sbuf,
+                               float* __restrict__ denom_out, float* __restrict__ lse,
+                               GParams P) {
+  extern __shared__ float s[];
+  __shared__ float red[kWarps];
+  const int64_t rl = blockIdx.x;  // tl * H + h
+  const int64_t t = P.t0 + rl / P.H;
+  const int64_t row = P.t0 * P.H + rl;
+  const int kpad = P.kpad;
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  float* prow = sbuf + rl * kpad;
+  const int32_t* irow = idx + t * P.K;
+
+  float mx = -INFINITY;
+  for (int jj = tid; jj < kpad; jj += kThreads) {
+    const float x = prow[jj];
+    s[jj] = x;
+    mx = max_nan(mx, x);
+  }
+#pragma unroll
+  for (int off = 16; off >= 1; off >>= 1) mx = max_nan(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+  if (lane == 0) red[warp] = mx;
+  __syncthreads();
+  mx = red[0];
+#pragma unroll
+  for (int w = 1; w < kWarps; ++w) mx = max_nan(mx, red[w]);
+
+  if (mx == -INFINITY) {  // no valid slot
+    for (int jj = tid; jj < kpad; jj += kThreads) prow[jj] = 0.0f;
+    if (tid == 0) {
+      denom_out[row] = 0.0f;  // a real denominator is >= 1 or NaN
+      lse[row] = -INFINITY;
+    }
+    return;
+  }
+  for (int jj = tid; jj < kpad; jj += kThreads) {
+    const bool valid = load_id(irow, bitrev(jj, P.log_kpad), P.K, P.S) >= 0;
+    const float e = valid ? expf(__fsub_rn(s[jj], mx)) : 0.0f;
+    s[jj] = e;
+    prow[jj] = e;
+  }
+  __syncthreads();
+  for (int st = 1; st < kpad; st <<= 1) {
+    const int n = kpad / (2 * st);
+    for (int i = tid; i < n; i += kThreads) {
+      const int b = i * 2 * st;
+      s[b] = __fadd_rn(s[b], s[b + st]);
+    }
+    __syncthreads();
+  }
+  if (tid == 0) {
+    const float denom = s[0];
+    denom_out[row] = denom;
+    lse[row] = __fadd_rn(mx, logf(denom));
+  }
+}
+
+// Shared layout (dynamic): float acc[kTileLevels][kItems][kThreads]
+template <typename T>
+__global__ void __launch_bounds__(kThreads, 2)
 k31_dsa_grouped_num_kernel(const T* __restrict__ v, const int32_t* __restrict__ idx,
                            const float* __restrict__ pbuf, const float* __restrict__ denom_in,
-                           float* __restrict__ o, GParams P) {
+                           float* __restrict__ o, float* __restrict__ part, GParams P) {
   __shared__ __align__(16) float vs[kTileJ][kChunkD];
   __shared__ float ps[kMaxHeadBlock][kTileJ];
+  extern __shared__ float acc_s[];
 
   const int64_t tl = blockIdx.x;
   const int64_t t = P.t0 + tl;
   const int64_t hk = blockIdx.y;
-  const int hb = static_cast<int>(blockIdx.z) / P.ndc;
-  const int dc = static_cast<int>(blockIdx.z) % P.ndc;
+  const int z = static_cast<int>(blockIdx.z);
+  const int sidx = z % P.ns;
+  const int dc = (z / P.ns) % P.ndc;
+  const int hb = z / (P.ns * P.ndc);
   const int h_lo = hb * kMaxHeadBlock;
   const int nh = min(kMaxHeadBlock, P.hg - h_lo);
   const int64_t h_base = hk * P.hg + h_lo;
@@ -416,25 +470,45 @@ k31_dsa_grouped_num_kernel(const T* __restrict__ v, const int32_t* __restrict__ 
   const T* vbase = v + hk * P.v_sh;
   const float* pblk = pbuf + (tl * P.H + h_base) * P.kpad;
 
-  float st[8][kTileLog];
-  float acc[8][kTileLevels];
-  float res[8];
-  const int ntiles = P.kpad / kTileJ;
-  for (int tile = 0; tile < ntiles; ++tile) {
+  // prefetch layout: element m of this thread is row j = (tid / kChunkD) + 2 m, dim dd
+  const int dd_ld = tid % kChunkD;
+  const int j_ld = tid / kChunkD;
+  const int64_t d_ld = d0 + dd_ld;
+  const bool d_ok = d_ld < P.Dv;
+  T pv[kPrefetch];
+  bool pok[kPrefetch];
+  float pp[2];
+  auto prefetch = [&](int tile) {
     const int jj0 = tile * kTileJ;
-    for (int e = tid; e < kTileJ * kChunkD; e += kThreads) {
-      const int j = e / kChunkD;
-      const int dd = e % kChunkD;
-      const int id = load_id(irow, bitrev(jj0 + j, P.log_kpad), P.K, P.S);
-      const int64_t d = d0 + dd;
-      vs[j][dd] = (id >= 0 && d < P.Dv) ? to_f32(vbase[static_cast<int64_t>(id) * P.v_ss + d]) : 0.0f;
+#pragma unroll
+    for (int m = 0; m < kPrefetch; ++m) {
+      const int id = load_id(irow, bitrev(jj0 + j_ld + 2 * m, P.log_kpad), P.K, P.S);
+      pok[m] = id >= 0 && d_ok;
+      if (pok[m]) pv[m] = vbase[static_cast<int64_t>(id) * P.v_ss + d_ld];
     }
-    for (int e = tid; e < kMaxHeadBlock * kTileJ; e += kThreads) {
+#pragma unroll
+    for (int m = 0; m < 2; ++m) {
+      const int e = tid + kThreads * m;
       const int hh = e / kTileJ;
-      const int j = e % kTileJ;
-      ps[hh][j] = hh < nh ? pblk[static_cast<int64_t>(hh) * P.kpad + jj0 + j] : 0.0f;
+      pp[m] = hh < nh ? pblk[static_cast<int64_t>(hh) * P.kpad + jj0 + e % kTileJ] : 0.0f;
+    }
+  };
+
+  float st[kItems][kTileLog];
+  float res[kItems];
+  const int tile0 = sidx * P.tps;
+  prefetch(tile0);
+  for (int ti = 0; ti < P.tps; ++ti) {
+    __syncthreads();  // previous tile fully consumed
+#pragma unroll
+    for (int m = 0; m < kPrefetch; ++m) vs[j_ld + 2 * m][dd_ld] = pok[m] ? to_f32(pv[m]) : 0.0f;
+#pragma unroll
+    for (int m = 0; m < 2; ++m) {
+      const int e = tid + kThreads * m;
+      ps[e / kTileJ][e % kTileJ] = pp[m];
     }
     __syncthreads();
+    if (ti + 1 < P.tps) prefetch(tile0 + ti + 1);
 #pragma unroll
     for (int j = 0; j < kTileJ; ++j) {
       const float4 vv = *reinterpret_cast<const float4*>(&vs[j][4 * lane]);
@@ -458,11 +532,26 @@ k31_dsa_grouped_num_kernel(const T* __restrict__ v, const int32_t* __restrict__ 
               }
             }
           }
-          if (j == kTileJ - 1) res[it] = carry_push<kTileLevels>(acc[it], val, tile);
+          if (j == kTileJ - 1) {
+            // carry the tile root into the per-thread level accumulators (shared memory)
+            bool cdone = false;
+#pragma unroll
+            for (int l = 0; l < kTileLevels; ++l) {
+              if (!cdone) {
+                float* slot = acc_s + (l * kItems + it) * kThreads + tid;
+                if ((ti >> l) & 1) {
+                  val = __fadd_rn(*slot, val);
+                } else {
+                  *slot = val;
+                  cdone = true;
+                }
+              }
+            }
+            res[it] = val;
+          }
         }
       }
     }
-    __syncthreads();
   }
 
 #pragma unroll
@@ -474,8 +563,30 @@ k31_dsa_grouped_num_kernel(const T* __restrict__ v, const int32_t* __restrict__ 
 #pragma unroll
     for (int c = 0; c < 4; ++c) {
       const int64_t d = d0 + 4 * lane + c;
-      if (d < P.Dv) o[row * P.Dv + d] = den == 0.0f ? 0.0f : __fdiv_rn(res[r * 4 + c], den);
+      if (d >= P.Dv) continue;
+      if (P.ns == 1) {
+        o[row * P.Dv + d] = den == 0.0f ? 0.0f : __fdiv_rn(res[r * 4 + c], den);
+      } else {
+        part[((static_cast<int64_t>(sidx) * gridDim.x + tl) * P.H + h_base + hh) * P.Dv + d] =
+            res[r * 4 + c];
+      }
     }
+  }
+}
+
+// Folds the ns range partials of every (row, d) in range order (adjacent-pair tree).
+__global__ void __launch_bounds__(kThreads)
+k31_dsa_grouped_combine_kernel(const float* __restrict__ part, const float* __restrict__ denom_in,
+                               float* __restrict__ o, int64_t rows, GParams P) {
+  const int64_t n = rows * P.H * P.Dv;
+  for (int64_t e = blockIdx.x * static_cast<int64_t>(kThreads) + threadIdx.x; e < n;
+       e += static_cast<int64_t>(gridDim.x) * kThreads) {
+    float acc[kTileLevels];
+    float val = 0.0f;
+    for (int i = 0; i < P.ns; ++i) val = carry_push<kTileLevels>(acc, part[i * n + e], i);
+    const int64_t row = P.t0 * P.H + e / P.Dv;
+    const float den = denom_in[row];
+    o[P.t0 * P.H * P.Dv + e] = den == 0.0f ? 0.0f : __fdiv_rn(val, den);
   }
 }
 
@@ -501,7 +612,79 @@ void launch(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor&
       lse.data_ptr<float>(), P);
 }
 
-// Head-shared path: chunks of tokens so that the p scratch stays <= kScratchBytes.
+// Head-shared path: chunks of tokens so that the score/p scratch stays <= kScratchBytes.
+template <typename T, int J, int JQ>
+void launch_grouped_jq(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
+                       const torch::Tensor& idx, torch::Tensor& o, torch::Tensor& lse,
+                       GParams G, cudaStream_t stream) {
+  const int sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+  const int ntiles = G.kpad / kTileJ;
+  const int nha = (G.hg + G.ha - 1) / G.ha;
+  const int nhb = (G.hg + kMaxHeadBlock - 1) / kMaxHeadBlock;
+  auto score = k31_dsa_grouped_score_kernel<T, J, JQ>;
+  auto num = k31_dsa_grouped_num_kernel<T>;
+  const size_t num_smem = sizeof(float) * kTileLevels * kItems * kThreads;
+  C10_CUDA_CHECK(cudaFuncSetAttribute(num, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                      static_cast<int>(num_smem)));
+  const size_t soft_smem = sizeof(float) * static_cast<size_t>(G.kpad);
+  if (soft_smem > 48 * 1024) {
+    C10_CUDA_CHECK(cudaFuncSetAttribute(k31_dsa_grouped_softmax_kernel,
+                                        cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                        static_cast<int>(soft_smem)));
+  }
+  const int64_t row_bytes = G.H * static_cast<int64_t>(G.kpad) * sizeof(float);
+  const int64_t chunk = std::max<int64_t>(1, std::min<int64_t>(G.T, kScratchBytes / row_bytes));
+  auto fopt = q.options().dtype(torch::kFloat32);
+  torch::Tensor sbuf = torch::empty({chunk * G.H * G.kpad}, fopt);
+  torch::Tensor denom = torch::empty({G.T * G.H}, fopt);
+  for (int64_t t0 = 0; t0 < G.T; t0 += chunk) {
+    G.t0 = t0;
+    const int64_t rows = std::min(chunk, G.T - t0);
+    // score: split jj so that small T still fills the GPU; ranges are aligned subtrees
+    int nj = std::max(1, G.kpad / kScoreChunk);
+    while (rows * G.Hkv * nha * nj < 2 * sms && G.kpad / (2 * nj) >= 64) nj *= 2;
+    G.nj = nj;
+    G.cj = G.kpad / nj;
+    const size_t score_smem = sizeof(float) * static_cast<size_t>(G.ha) * (G.Dq + G.cj);
+    if (score_smem > 48 * 1024) {
+      C10_CUDA_CHECK(cudaFuncSetAttribute(score, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                          static_cast<int>(score_smem)));
+    }
+    // numerator: split the tiles for small T, then combine the range partials in order
+    int ns = 1;
+    while (rows * G.Hkv * nhb * G.ndc * ns < 2 * sms && 2 * ns <= ntiles && ns < 256) ns *= 2;
+    G.ns = ns;
+    G.tps = ntiles / ns;
+    TORCH_CHECK(static_cast<int64_t>(nha) * nj <= 65535 &&
+                    static_cast<int64_t>(nhb) * G.ndc * ns <= 65535 && G.Hkv <= 65535,
+                "k31_dsa_sparse_fwd: grid too large");
+    const unsigned ur = static_cast<unsigned>(rows);
+    const unsigned uh = static_cast<unsigned>(G.Hkv);
+    score<<<dim3(ur, uh, static_cast<unsigned>(nha * nj)), kThreads, score_smem, stream>>>(
+        reinterpret_cast<const T*>(q.data_ptr()), reinterpret_cast<const T*>(k.data_ptr()),
+        idx.data_ptr<int32_t>(), sbuf.data_ptr<float>(), G);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    k31_dsa_grouped_softmax_kernel<<<static_cast<unsigned>(rows * G.H), kThreads, soft_smem,
+                                     stream>>>(idx.data_ptr<int32_t>(), sbuf.data_ptr<float>(),
+                                               denom.data_ptr<float>(), lse.data_ptr<float>(), G);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    torch::Tensor part;
+    if (ns > 1) part = torch::empty({ns * rows * G.H * G.Dv}, fopt);
+    num<<<dim3(ur, uh, static_cast<unsigned>(nhb * G.ndc * ns)), kThreads, num_smem, stream>>>(
+        reinterpret_cast<const T*>(v.data_ptr()), idx.data_ptr<int32_t>(), sbuf.data_ptr<float>(),
+        denom.data_ptr<float>(), o.data_ptr<float>(), ns > 1 ? part.data_ptr<float>() : nullptr,
+        G);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    if (ns > 1) {
+      const int64_t n = rows * G.H * G.Dv;
+      const unsigned blocks = static_cast<unsigned>(std::min<int64_t>((n + kThreads - 1) / kThreads, 8 * sms));
+      k31_dsa_grouped_combine_kernel<<<blocks, kThreads, 0, stream>>>(
+          part.data_ptr<float>(), denom.data_ptr<float>(), o.data_ptr<float>(), rows, G);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+  }
+}
+
 template <typename T, int J>
 void launch_grouped(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
                     const torch::Tensor& idx, torch::Tensor& o, torch::Tensor& lse,
@@ -524,43 +707,18 @@ void launch_grouped(const torch::Tensor& q, const torch::Tensor& k, const torch:
   G.log_kpad = P0.log_kpad;
   G.scale = P0.scale;
   G.hg = static_cast<int>(P0.H / P0.Hkv);
-  auto stats_smem = [&](int ha) {
-    return sizeof(float) * (static_cast<size_t>(ha) * (G.kpad + G.Dq)) +
-           sizeof(int) * static_cast<size_t>(G.kpad);
-  };
-  int ha = std::min(G.hg, kMaxHeadBlock);
-  while (ha > 1 && stats_smem(ha) > kStatsSmemBudget) ha = (ha + 1) / 2;
-  G.ha = ha;
+  G.ha = std::min(G.hg, kMaxHeadBlock);
   G.ndc = static_cast<int>((G.Dv + kChunkD - 1) / kChunkD);
-  const int nha = (G.hg + ha - 1) / ha;
-  const int nhb = (G.hg + kMaxHeadBlock - 1) / kMaxHeadBlock;
-  TORCH_CHECK(static_cast<int64_t>(nhb) * G.ndc <= 65535 && nha <= 65535 && G.Hkv <= 65535,
-              "k31_dsa_sparse_fwd: grid too large");
-  const size_t smem = stats_smem(ha);
-  auto stats = k31_dsa_grouped_stats_kernel<T, J>;
-  if (smem > 48 * 1024) {
-    C10_CUDA_CHECK(cudaFuncSetAttribute(stats, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                        static_cast<int>(smem)));
+  // K3.1 shapes get the padding columns compiled out: Dq 192 (J 8, 6 data columns) and the
+  // absorbed latent Dq 576 (J 32, 18 data columns). Other shapes use JQ = J.
+  const int jq = static_cast<int>((G.Dq + 31) / 32);
+  if constexpr (J == 32) {
+    if (jq == 18) return launch_grouped_jq<T, 32, 18>(q, k, v, idx, o, lse, G, stream);
   }
-  const int64_t row_bytes = G.H * static_cast<int64_t>(G.kpad) * sizeof(float);
-  const int64_t chunk = std::max<int64_t>(1, std::min<int64_t>(G.T, kScratchBytes / row_bytes));
-  auto fopt = q.options().dtype(torch::kFloat32);
-  torch::Tensor pbuf = torch::empty({chunk * G.H * G.kpad}, fopt);
-  torch::Tensor denom = torch::empty({G.T * G.H}, fopt);
-  for (int64_t t0 = 0; t0 < G.T; t0 += chunk) {
-    G.t0 = t0;
-    const unsigned rows = static_cast<unsigned>(std::min(chunk, G.T - t0));
-    stats<<<dim3(rows, static_cast<unsigned>(G.Hkv), static_cast<unsigned>(nha)), kThreads, smem,
-            stream>>>(reinterpret_cast<const T*>(q.data_ptr()),
-                      reinterpret_cast<const T*>(k.data_ptr()), idx.data_ptr<int32_t>(),
-                      pbuf.data_ptr<float>(), denom.data_ptr<float>(), lse.data_ptr<float>(), G);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    k31_dsa_grouped_num_kernel<T>
-        <<<dim3(rows, static_cast<unsigned>(G.Hkv), static_cast<unsigned>(nhb * G.ndc)), kThreads,
-           0, stream>>>(reinterpret_cast<const T*>(v.data_ptr()), idx.data_ptr<int32_t>(),
-                        pbuf.data_ptr<float>(), denom.data_ptr<float>(), o.data_ptr<float>(), G);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  if constexpr (J == 8) {
+    if (jq == 6) return launch_grouped_jq<T, 8, 6>(q, k, v, idx, o, lse, G, stream);
   }
+  launch_grouped_jq<T, J, J>(q, k, v, idx, o, lse, G, stream);
 }
 
 template <typename T, int J>
