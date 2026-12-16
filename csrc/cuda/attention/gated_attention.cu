@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 RL-Kernel Contributors
 //
-// Muse Glimmer gated attention, RFC #501 row F4 (global_gated_attention).
+// Muse Glimmer gated attention, RFC #501 rows F3 (local) and F4 (global).
 //
 // Contract rlkernel.museglimmer.gated_attention.v1, docs/contracts/global-gated-attention.md.
-// Full causal NoPE GQA (32 Q heads, 2 KV heads, head dim 128, BF16) with the elementwise
+// Causal global or sliding-window GQA (32 Q heads, 2 KV heads, head dim 128, BF16) with the elementwise
 // sigmoid output gate fused into the epilogue, for training (packed sequences), prefill and
 // decode (paged KV cache), plus the deterministic training backward.
 //
@@ -15,7 +15,7 @@
 //   * every other FP32 operation is a separately rounded __f*_rn intrinsic (no contraction);
 //   * exp2 is ex2.approx.ftz.f32 (what tl.exp2 emits), log2 is lg2.approx.ftz.f32 (the Triton
 //     kernels emit it through inline PTX on CUDA), divisions are div.rn.ftz.f32 (tl.div_rn);
-//   * row sums are the adjacent-pair binary folds of the Triton _fold64 / _fold128 helpers.
+//   * row sums are the adjacent-pair binary folds of the Triton _fold64 helper.
 // This file is NVIDIA-only (PTX). It refuses to run when built with --use_fast_math.
 
 #include <ATen/cuda/CUDAContext.h>
@@ -23,6 +23,7 @@
 #include <cuda_bf16.h>
 #include <torch/extension.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <vector>
 
@@ -35,6 +36,7 @@ constexpr int GROUP = HQ / HK;
 constexpr int BLOCK_N = 64;
 constexpr int CHUNK_KV = 512;
 constexpr int PAGE = 16;
+constexpr int LOCAL_WINDOW = 2048;
 constexpr int HEAD_GROUP = 4;
 constexpr int NUM_QCHUNKS = 8;
 constexpr int ROW = D + 8;  // shared-memory row pitch in BF16 elements (272 bytes)
@@ -280,7 +282,7 @@ struct ChunkState {
 __device__ __forceinline__ void softmax_block(ChunkState& st, const uint32_t qa[8][4],
                                               const bf16* ks, const bf16* vs, float* spill,
                                               int n0, int kv_len, const int qpos[2],
-                                              float scale_log2, int g, int t) {
+                                              float scale_log2, int g, int t, bool local) {
   float x[8][4];
   mma_rows_tile(x, qa, ks, g, t);
 #pragma unroll
@@ -288,7 +290,8 @@ __device__ __forceinline__ void softmax_block(ChunkState& st, const uint32_t qa[
 #pragma unroll
     for (int e = 0; e < 4; ++e) {
       const int n = n0 + 8 * nt + 2 * t + (e & 1);
-      const bool visible = n < kv_len && n <= qpos[e >> 1];
+      const bool visible = n < kv_len && n <= qpos[e >> 1] &&
+                           (!local || n > qpos[e >> 1] - LOCAL_WINDOW);
       x[nt][e] = visible ? fmul(x[nt][e], scale_log2) : NEG_INF;
     }
   }
@@ -371,6 +374,7 @@ __device__ __forceinline__ void merge_into(float run_m[2], float run_l[2], float
 }
 
 struct FwdParams {
+  bool local;
   const bf16* q;
   const bf16* gate;
   bf16* y;
@@ -464,14 +468,17 @@ __global__ void __launch_bounds__(128) fwd_monolithic_kernel(FwdParams p) {
   float run_m[2] = {NEG_INF, NEG_INF}, run_l[2] = {0.0f, 0.0f};
   for (int i = 0; i < 64; ++i) run[i * 32] = 0.0f;
   ChunkState st;
-  for (int c0 = 0; c0 < tile_kv_end; c0 += CHUNK_KV) {
+  // Skip only whole chunks. The position of the first visible key inside
+  // a chunk must be independent of the prefill or decode split.
+  const int first = p.local ? max(kv_len - q_len + start_m - LOCAL_WINDOW + 1, 0) : 0;
+  for (int c0 = (first / CHUNK_KV) * CHUNK_KV; c0 < tile_kv_end; c0 += CHUNK_KV) {
     const int c1 = min(c0 + CHUNK_KV, tile_kv_end);
     st.reset();
     for (int n0 = c0; n0 < c1; n0 += BLOCK_N) {
       __syncthreads();
       load_kv_tile<128>(ks, vs, p.kv, seq, kv_head, n0, kv_len, tid);
       __syncthreads();
-      softmax_block(st, qa, ks, vs, spill, n0, kv_len, qpos, p.scale_log2, g, t);
+      softmax_block(st, qa, ks, vs, spill, n0, kv_len, qpos, p.scale_log2, g, t, p.local);
     }
     merge_into(run_m, run_l, run, st);
   }
@@ -499,7 +506,9 @@ __global__ void __launch_bounds__(32) fwd_split_partial_kernel(FwdParams p) {
   const int q_start = p.cu_q[seq];
   const int q_len = p.cu_q[seq + 1] - q_start;
   const int kv_len = p.seqlen_k[seq];
-  const int c0 = chunk * CHUNK_KV;
+  // Compact only the scratch indices. Keep key chunks anchored at logical position zero.
+  const int first = p.local ? max(kv_len - LOCAL_WINDOW, 0) / CHUNK_KV : 0;
+  const int c0 = (first + chunk) * CHUNK_KV;
   if (c0 >= kv_len) return;
   const int c1 = min(c0 + CHUNK_KV, kv_len);
   int qpos[2], head[2];
@@ -532,7 +541,7 @@ __global__ void __launch_bounds__(32) fwd_split_partial_kernel(FwdParams p) {
     __syncwarp();
     load_kv_tile<32>(ks, vs, p.kv, seq, kv_head, n0, kv_len, lane);
     __syncwarp();
-    softmax_block(st, qa, ks, vs, spill_s + lane, n0, kv_len, qpos, p.scale_log2, g, t);
+    softmax_block(st, qa, ks, vs, spill_s + lane, n0, kv_len, qpos, p.scale_log2, g, t, p.local);
   }
 #pragma unroll
   for (int r = 0; r < 2; ++r) {
@@ -559,7 +568,8 @@ __global__ void __launch_bounds__(64) fwd_split_merge_kernel(FwdParams p) {
   const int col = 2 * threadIdx.x;
   const int seq = p.seq_of_tok[tok];
   const int kv_len = p.seqlen_k[seq];
-  const int chunks = (kv_len + CHUNK_KV - 1) / CHUNK_KV;
+  const int first = p.local ? max(kv_len - LOCAL_WINDOW, 0) / CHUNK_KV : 0;
+  const int chunks = (kv_len + CHUNK_KV - 1) / CHUNK_KV - first;
   float m = NEG_INF, l = 0.0f, acc0 = 0.0f, acc1 = 0.0f;
   for (int c = 0; c < chunks; ++c) {
     const int64_t state = (static_cast<int64_t>(c) * p.total_q + tok) * HQ + head;
@@ -604,6 +614,7 @@ __global__ void __launch_bounds__(128) bwd_preprocess_kernel(
 }
 
 struct BwdParams {
+  bool local;
   const bf16* q;
   const bf16* k;
   const bf16* v;
@@ -613,7 +624,7 @@ struct BwdParams {
   const float* delta;
   float* delta_out;
   bf16* dq;
-  float* pdk;  // [NUM_QCHUNKS, HEAD_GROUPS, T, HK, D]
+  float* pdk;  // [NUM_QCHUNKS, HEAD_GROUPS, workspace_rows, HK, D]
   float* pdv;
   const int* cu;
   int64_t total;
@@ -671,7 +682,8 @@ __global__ void __launch_bounds__(128) bwd_delta_kernel(BwdParams p) {
   float delta[2] = {}, mass[2] = {}, center[2] = {};
   KvSource kv{p.k, p.v, HK * D, p.cu, nullptr, 0, false};
   const int end_n = min(length, start_m + 64);
-  for (int n0 = 0; n0 < end_n; n0 += BLOCK_N) {
+  const int first_n = p.local ? max(start_m - LOCAL_WINDOW, 0) : 0;
+  for (int n0 = first_n; n0 < end_n; n0 += BLOCK_N) {
     __syncthreads();
     load_kv_tile<128>(ks, vs, kv, seq, kv_head, n0, length, tid);
     __syncthreads();
@@ -686,7 +698,8 @@ __global__ void __launch_bounds__(128) bwd_delta_kernel(BwdParams p) {
       for (int e = 0; e < 4; ++e) {
         const int r = e >> 1;
         const int n = n0 + 8 * nt + 2 * t + (e & 1);
-        const bool visible = live[r] && n < length && n <= rowi[r];
+        const bool visible = live[r] && n < length && n <= rowi[r] &&
+                             (!p.local || n > rowi[r] - LOCAL_WINDOW);
         const float pr = visible ? ex2(fsub(fmul(x[nt][e], p.scale_log2), lse_safe[r])) : 0.0f;
         const bool dominant = pr > 0.75f;
         selected[nt][e] = dominant ? dp[nt][e] : 0.0f;
@@ -751,7 +764,8 @@ __global__ void __launch_bounds__(128) bwd_dq_kernel(BwdParams p) {
   for (int dt = 0; dt < 16; ++dt) dq[dt][0] = dq[dt][1] = dq[dt][2] = dq[dt][3] = 0.0f;
   KvSource kv{p.k, p.v, HK * D, p.cu, nullptr, 0, false};
   const int end_n = min(length, start_m + 64);
-  for (int n0 = 0; n0 < end_n; n0 += BLOCK_N) {
+  const int first_n = p.local ? max(start_m - LOCAL_WINDOW, 0) : 0;
+  for (int n0 = first_n; n0 < end_n; n0 += BLOCK_N) {
     __syncthreads();
     load_kv_tile<128>(ks, vs, kv, seq, kv_head, n0, length, tid);
     __syncthreads();
@@ -765,7 +779,8 @@ __global__ void __launch_bounds__(128) bwd_dq_kernel(BwdParams p) {
       for (int e = 0; e < 4; ++e) {
         const int r = e >> 1;
         const int n = n0 + 8 * nt + 2 * t + (e & 1);
-        const bool visible = live[r] && n < length && n <= rowi[r];
+        const bool visible = live[r] && n < length && n <= rowi[r] &&
+                             (!p.local || n > rowi[r] - LOCAL_WINDOW);
         const float pr = visible ? ex2(fsub(fmul(x[nt][e], p.scale_log2), lse_safe[r])) : 0.0f;
         x[nt][e] = fmul(pr, fsub(fsub(dp[nt][e], center[r]), dlt[r]));
       }
@@ -793,7 +808,8 @@ __global__ void __launch_bounds__(128) bwd_dq_kernel(BwdParams p) {
 // dK/dV partial: one CTA (4 warps, 64 keys) per (key block, kv head x group x chunk,
 // sequence). Heads of the group ascending, query tiles of the chunk
 // ascending, all on one accumulator chain.
-__global__ void __launch_bounds__(128) bwd_dkdv_partial_kernel(BwdParams p) {
+__global__ void __launch_bounds__(128) bwd_dkdv_partial_kernel(BwdParams p, int key_start,
+                                                            int64_t workspace_rows) {
   extern __shared__ __align__(16) unsigned char smem_raw[];
   bf16* ks = reinterpret_cast<bf16*>(smem_raw);
   bf16* vs = ks + BLOCK_N * ROW;
@@ -812,13 +828,14 @@ __global__ void __launch_bounds__(128) bwd_dkdv_partial_kernel(BwdParams p) {
   const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32, g = lane / 4, t = lane % 4;
   const int start = p.cu[seq];
   const int length = p.cu[seq + 1] - start;
-  const int n0 = nb * BLOCK_N;
+  const int n0 = key_start + nb * BLOCK_N;
   if (n0 >= length) return;
   const int chunk_len = (length + NUM_QCHUNKS - 1) / NUM_QCHUNKS;
   const int c0 = min(chunk * chunk_len, length);
   const int c1 = min(c0 + chunk_len, length);
+  const int stop_m = p.local ? min(c1, n0 + BLOCK_N - 1 + LOCAL_WINDOW) : c1;
   KvSource kv{p.k, p.v, HK * D, p.cu, nullptr, 0, false};
-  load_kv_tile<128>(ks, vs, kv, seq, kv_head, n0, length, tid);
+  if (n0 < c1 && c0 < stop_m) load_kv_tile<128>(ks, vs, kv, seq, kv_head, n0, length, tid);
   float dk[16][4], dv[16][4];
 #pragma unroll
   for (int dt = 0; dt < 16; ++dt) {
@@ -828,10 +845,10 @@ __global__ void __launch_bounds__(128) bwd_dkdv_partial_kernel(BwdParams p) {
   int key[2];
 #pragma unroll
   for (int r = 0; r < 2; ++r) key[r] = n0 + warp * 16 + g + 8 * r;
-  const int first_m = c0 + max(((n0 - c0) / 64) * 64, 0);
+  const int first_m = n0 >= c1 ? stop_m : c0 + max(((n0 - c0) / 64) * 64, 0);
   for (int hh = 0; hh < HEAD_GROUP; ++hh) {
     const int head = kv_head * GROUP + grp * HEAD_GROUP + hh;
-    for (int m0 = first_m; m0 < c1; m0 += 64) {
+    for (int m0 = first_m; m0 < stop_m; m0 += 64) {
       const int count = min(64, c1 - m0);
       __syncthreads();
       load_rows<128>(qs, p.q, start + m0, head, HQ, count, tid);
@@ -857,7 +874,8 @@ __global__ void __launch_bounds__(128) bwd_dkdv_partial_kernel(BwdParams p) {
           const int qi = 8 * nt + 2 * t + (e & 1);
           const float lse = lse_s[qi];
           const bool live = qi < count && lse > NEG_INF;
-          const bool visible = live && key[r] < length && key[r] <= m0 + qi;
+          const bool visible = live && key[r] < length && key[r] <= m0 + qi &&
+                               (!p.local || key[r] > m0 + qi - LOCAL_WINDOW);
           const float lse_safe = live ? lse : 0.0f;
           pt[nt][e] = visible ? ex2(fsub(fmul(pt[nt][e], p.scale_log2), lse_safe)) : 0.0f;
         }
@@ -882,9 +900,9 @@ __global__ void __launch_bounds__(128) bwd_dkdv_partial_kernel(BwdParams p) {
 #pragma unroll
   for (int r = 0; r < 2; ++r) {
     if (key[r] >= length) continue;
-    const int64_t ktok = static_cast<int64_t>(start) + key[r];
+    const int64_t ktok = static_cast<int64_t>(start) + key[r] - key_start;
     const int64_t base =
-        (((static_cast<int64_t>(chunk) * GROUPS + grp) * p.total + ktok) * HK + kv_head) * D;
+        (((static_cast<int64_t>(chunk) * GROUPS + grp) * workspace_rows + ktok) * HK + kv_head) * D;
 #pragma unroll
     for (int dt = 0; dt < 16; ++dt) {
       const int col = 8 * dt + 2 * t;
@@ -1019,7 +1037,7 @@ std::vector<torch::Tensor> gated_attention_forward(
     torch::Tensor cu_seqlens_q, torch::Tensor seqlen_k, torch::optional<torch::Tensor> kv_start,
     torch::optional<torch::Tensor> block_table, torch::optional<torch::Tensor> seq_of_token,
     int64_t max_seqlen_q, int64_t max_seqlen_k, bool split, bool save_aux, double scale_log2,
-    double log2e) {
+    double log2e, bool local) {
   refuse_fast_math();
   check_bf16(q, "q");
   check_bf16(k, "k");
@@ -1072,6 +1090,7 @@ std::vector<torch::Tensor> gated_attention_forward(
   p.kv.block_table = paged ? block_table->data_ptr<int>() : nullptr;
   p.kv.bt_stride = paged ? block_table->stride(0) : 0;
   p.total_q = total;
+  p.local = local;
   p.scale_log2 = static_cast<float>(scale_log2);
   p.log2e = static_cast<float>(log2e);
   p.save_aux = save_aux;
@@ -1087,7 +1106,9 @@ std::vector<torch::Tensor> gated_attention_forward(
   check_i32(*seq_of_token, "seq_of_token");
   TORCH_CHECK(max_seqlen_q * GROUP <= 16, "gated attention: split serves single-token rows only");
   TORCH_CHECK(max_seqlen_k >= 0, "gated attention: max_seqlen_k must be the host maximum of seqlen_k");
-  const int max_kv = static_cast<int>(max_seqlen_k);
+  // A local decode row touches at most one extra partial chunk at the left edge.
+  const int max_kv = local ? std::min(static_cast<int>(max_seqlen_k), LOCAL_WINDOW + CHUNK_KV - 1)
+                           : static_cast<int>(max_seqlen_k);
   const int chunks = std::max((max_kv + CHUNK_KV - 1) / CHUNK_KV, 1);
   auto f32 = q.options().dtype(torch::kFloat32);
   // Merge reads only chunks covered by each sequence.
@@ -1108,7 +1129,7 @@ std::vector<torch::Tensor> gated_attention_forward(
 std::vector<torch::Tensor> gated_attention_backward(
     torch::Tensor dy, torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor gate,
     torch::Tensor ob, torch::Tensor lse, torch::Tensor cu_seqlens, int64_t max_seqlen,
-    double scale_log2, double sm_scale, double log2e) {
+    double scale_log2, double sm_scale, double log2e, bool local) {
   refuse_fast_math();
   for (auto* pr : {&dy, &q, &k, &v, &gate, &ob}) check_bf16(*pr, "backward input");
   check_alignment(q, 16, "q");
@@ -1138,7 +1159,10 @@ std::vector<torch::Tensor> gated_attention_backward(
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   constexpr int GROUPS = GROUP / HEAD_GROUP;
   auto f32 = q.options().dtype(torch::kFloat32);
-  auto pdk = torch::empty({NUM_QCHUNKS, GROUPS, total, HK, D}, f32);
+  // For one long local sequence, reuse 1 GiB of FP32 scratch across key tiles.
+  // Each key retains all eight query partials and the original reduction tree.
+  const int64_t rows = local && batch == 1 ? std::min<int64_t>(total, 16384) : total;
+  auto pdk = torch::empty({NUM_QCHUNKS, GROUPS, rows, HK, D}, f32);
   auto pdv = torch::empty_like(pdk);
   BwdParams p{};
   p.q = reinterpret_cast<const bf16*>(q.data_ptr());
@@ -1153,6 +1177,7 @@ std::vector<torch::Tensor> gated_attention_backward(
   p.pdv = pdv.data_ptr<float>();
   p.cu = cu_seqlens.data_ptr<int>();
   p.total = total;
+  p.local = local;
   p.scale_log2 = static_cast<float>(scale_log2);
   p.sm_scale = static_cast<float>(sm_scale);
   const unsigned tiles = static_cast<unsigned>((max_seqlen + 63) / 64);
@@ -1167,12 +1192,19 @@ std::vector<torch::Tensor> gated_attention_backward(
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   const size_t smem_kv = 5 * kTileBytes + 3 * 64 * sizeof(float);
   set_smem(bwd_dkdv_partial_kernel, smem_kv);
-  bwd_dkdv_partial_kernel<<<dim3(tiles, HK * GROUPS * NUM_QCHUNKS, batch), 128, smem_kv, stream>>>(p);
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
-  bwd_combine_kernel<<<dim3(static_cast<unsigned>(total), HK), D, 0, stream>>>(
-      pdk.data_ptr<float>(), pdv.data_ptr<float>(), reinterpret_cast<bf16*>(dk.data_ptr()),
-      reinterpret_cast<bf16*>(dv.data_ptr()), total, static_cast<float>(sm_scale));
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  for (int64_t first = 0; first < total; first += rows) {
+    const int64_t count = std::min(rows, total - first);
+    const unsigned key_tiles = batch == 1 ? static_cast<unsigned>((count + 63) / 64) : tiles;
+    bwd_dkdv_partial_kernel<<<dim3(key_tiles, HK * GROUPS * NUM_QCHUNKS, batch), 128, smem_kv,
+                                stream>>>(p, static_cast<int>(first), rows);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    bwd_combine_kernel<<<dim3(static_cast<unsigned>(count), HK), D, 0, stream>>>(
+        pdk.data_ptr<float>(), pdv.data_ptr<float>(),
+        reinterpret_cast<bf16*>(dk.data_ptr()) + first * HK * D,
+        reinterpret_cast<bf16*>(dv.data_ptr()) + first * HK * D, rows,
+        static_cast<float>(sm_scale));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
   return {dq, dk, dv, dgate};
 }
 

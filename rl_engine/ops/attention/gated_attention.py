@@ -108,7 +108,7 @@ def _check_cu_seqlens(cu: Tensor, total: int, max_seqlen: int) -> list[int]:
     return _check_lengths([int(x) for x in cu.cpu().tolist()], total, max_seqlen)
 
 
-def _validate_training(q, k, v, gate, cu_seqlens, max_seqlen) -> None:
+def _validate_qkvg(q, k, v, gate) -> None:
     if q.ndim != 3:
         raise ValueError("q must be [T, 32, 128]")
     total = q.shape[0]
@@ -116,9 +116,13 @@ def _validate_training(q, k, v, gate, cu_seqlens, max_seqlen) -> None:
     _check_bf16("k", k, (total, NUM_KV_HEADS, HEAD_DIM), q.device)
     _check_bf16("v", v, (total, NUM_KV_HEADS, HEAD_DIM), q.device)
     _check_bf16("gate", gate, (total, NUM_Q_HEADS * HEAD_DIM), q.device)
+
+
+def _validate_training(q, k, v, gate, cu_seqlens, max_seqlen) -> None:
+    _validate_qkvg(q, k, v, gate)
     if cu_seqlens.device != q.device:
         raise ValueError("cu_seqlens must be on the Q device")
-    _check_cu_seqlens(cu_seqlens, total, int(max_seqlen))
+    _check_cu_seqlens(cu_seqlens, q.shape[0], int(max_seqlen))
     _check_device(q)
 
 
@@ -233,6 +237,7 @@ def _dispatch_forward(
     save_aux,
     backend,
     max_seqlen_k,
+    local=False,
 ):
     schedule = _resolve_schedule(schedule, int(max_seqlen_q))
     seq_of_token = None
@@ -258,6 +263,7 @@ def _dispatch_forward(
                 save_aux=save_aux,
                 seq_of_token=seq_of_token,
                 max_seqlen_k=int(max_seqlen_k),
+                local=local,
             )
     else:
         y, ob, lse = _cuda().gated_attention_forward(
@@ -276,6 +282,7 @@ def _dispatch_forward(
             bool(save_aux),
             SCALE_LOG2,
             LOG2E,
+            local,
         )
         if not save_aux:
             ob = lse = None
@@ -479,7 +486,7 @@ def write_kv_cache(
 
 class _GlobalGatedAttention(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, q, k, v, gate, cu_seqlens, max_seqlen, backend):
+    def forward(ctx, q, k, v, gate, cu_seqlens, max_seqlen, backend, local):
         lengths = (cu_seqlens[1:] - cu_seqlens[:-1]).to(torch.int32)
         result = _dispatch_forward(
             q,
@@ -495,10 +502,12 @@ class _GlobalGatedAttention(torch.autograd.Function):
             save_aux=True,
             backend=backend,
             max_seqlen_k=max_seqlen,
+            local=local,
         )
         ctx.save_for_backward(q, k, v, gate, result.ob, result.lse2, cu_seqlens)
         ctx.max_seqlen = int(max_seqlen)
         ctx.backend = backend
+        ctx.local = local
         ctx.set_materialize_grads(False)
         return result.y
 
@@ -507,16 +516,37 @@ class _GlobalGatedAttention(torch.autograd.Function):
     def backward(ctx, dy):
         q, k, v, gate, ob, lse, cu_seqlens = ctx.saved_tensors
         if dy is None:
-            return None, None, None, None, None, None, None
+            return (None,) * 8
         dy = dy.contiguous()
         if ctx.backend == "triton":
             with torch.cuda.device(q.device):
                 dq, dk, dv, dgate = _triton().backward(
-                    dy, q, k, v, gate, ob, lse, cu_seqlens=cu_seqlens, max_seqlen=ctx.max_seqlen
+                    dy,
+                    q,
+                    k,
+                    v,
+                    gate,
+                    ob,
+                    lse,
+                    cu_seqlens=cu_seqlens,
+                    max_seqlen=ctx.max_seqlen,
+                    local=ctx.local,
                 )
         else:
             dq, dk, dv, dgate = _cuda().gated_attention_backward(
-                dy, q, k, v, gate, ob, lse, cu_seqlens, ctx.max_seqlen, SCALE_LOG2, SM_SCALE, LOG2E
+                dy,
+                q,
+                k,
+                v,
+                gate,
+                ob,
+                lse,
+                cu_seqlens,
+                ctx.max_seqlen,
+                SCALE_LOG2,
+                SM_SCALE,
+                LOG2E,
+                ctx.local,
             )
         needs = ctx.needs_input_grad
         return (
@@ -524,6 +554,7 @@ class _GlobalGatedAttention(torch.autograd.Function):
             dk if needs[1] else None,
             dv if needs[2] else None,
             dgate if needs[3] else None,
+            None,
             None,
             None,
             None,
@@ -554,7 +585,7 @@ def global_gated_attention(
     _check_backend(backend)
     _check_strict_request(window, softcap, scale, rope, layer_kind)
     _validate_training(q, k, v, gate, cu_seqlens, max_seqlen)
-    return _GlobalGatedAttention.apply(q, k, v, gate, cu_seqlens, int(max_seqlen), backend)
+    return _GlobalGatedAttention.apply(q, k, v, gate, cu_seqlens, int(max_seqlen), backend, False)
 
 
 __all__ = [

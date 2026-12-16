@@ -89,6 +89,15 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
     PYTORCH_NATIVE_GLOBAL_GATED_ATTENTION = (
         "rl_engine.kernels.ops.pytorch.attention.gated_attention.NativeGlobalGatedAttentionOp"
     )
+    CUDA_LOCAL_GATED_ATTENTION = (
+        "rl_engine.kernels.ops.cuda.attention.gated_attention.CudaLocalGatedAttentionOp"
+    )
+    TRITON_LOCAL_GATED_ATTENTION = (
+        "rl_engine.kernels.ops.triton.attention.gated_attention.TritonLocalGatedAttentionOp"
+    )
+    PYTORCH_NATIVE_LOCAL_GATED_ATTENTION = (
+        "rl_engine.kernels.ops.pytorch.attention.gated_attention.NativeLocalGatedAttentionOp"
+    )
 
     # AMD ROCm optimized stack
     ROCM_AITER = "rl_engine.kernels.ops.rocm.aiter.AiterOp"
@@ -600,6 +609,10 @@ class KernelRegistry:
                     OpBackend.CUDA_GLOBAL_GATED_ATTENTION,
                     OpBackend.TRITON_GLOBAL_GATED_ATTENTION,
                 ],
+                "local_gated_attention": [
+                    OpBackend.CUDA_LOCAL_GATED_ATTENTION,
+                    OpBackend.TRITON_LOCAL_GATED_ATTENTION,
+                ],
                 "cp_attention": [OpBackend.PYTORCH_CP_ATTENTION],
                 "ws2_attention": [
                     OpBackend.PYTORCH_CP_ATTENTION,
@@ -664,6 +677,7 @@ class KernelRegistry:
                 ],
                 "attention": [OpBackend.PYTORCH_NATIVE_ATTENTION],
                 "global_gated_attention": [OpBackend.TRITON_GLOBAL_GATED_ATTENTION],
+                "local_gated_attention": [OpBackend.TRITON_LOCAL_GATED_ATTENTION],
                 "cp_attention": [OpBackend.PYTORCH_CP_ATTENTION],
                 "ws2_attention": [
                     OpBackend.PYTORCH_CP_ATTENTION,
@@ -712,6 +726,7 @@ class KernelRegistry:
                 "attn": [OpBackend.PYTORCH_ATTN],
                 "attention": [OpBackend.PYTORCH_NATIVE_ATTENTION],
                 "global_gated_attention": [OpBackend.PYTORCH_NATIVE_GLOBAL_GATED_ATTENTION],
+                "local_gated_attention": [OpBackend.PYTORCH_NATIVE_LOCAL_GATED_ATTENTION],
                 "cp_attention": [OpBackend.PYTORCH_CP_ATTENTION],
                 "ws2_attention": [
                     OpBackend.PYTORCH_CP_ATTENTION,
@@ -756,6 +771,7 @@ class KernelRegistry:
                 "attn": [OpBackend.PYTORCH_ATTN],
                 "attention": [OpBackend.PYTORCH_NATIVE_ATTENTION],
                 "global_gated_attention": [OpBackend.PYTORCH_NATIVE_GLOBAL_GATED_ATTENTION],
+                "local_gated_attention": [OpBackend.PYTORCH_NATIVE_LOCAL_GATED_ATTENTION],
                 "cp_attention": [OpBackend.PYTORCH_CP_ATTENTION],
                 "ws2_attention": [
                     OpBackend.PYTORCH_CP_ATTENTION,

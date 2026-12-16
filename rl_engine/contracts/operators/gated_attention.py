@@ -21,6 +21,7 @@ NUM_KV_HEADS = 2
 GQA_GROUP = NUM_Q_HEADS // NUM_KV_HEADS
 PAGE_SIZE = 16
 MAX_CONTEXT = 131072
+LOCAL_WINDOW = 2048
 
 # Key axis: 64-key blocks inside 512-key chunks, both aligned to absolute key position 0.
 BLOCK_N = 64
@@ -86,6 +87,7 @@ __all__ = [
     "GQA_GROUP",
     "HEAD_DIM",
     "LOG2E",
+    "LOCAL_WINDOW",
     "MAX_CONTEXT",
     "NUM_KV_HEADS",
     "NUM_Q_HEADS",
