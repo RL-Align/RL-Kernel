@@ -28,8 +28,11 @@ WS1 operators.
 
 The CLI records the environment, checkout revision and dirty state when Git is
 available, input IDs, seed vector, and per-tensor errors and violation counts.
-The fixture uses CPU RNG seed 923, width 16, eleven tokens, and two fixed
-routed experts plus the shared expert. CUDA runs require a BF16-capable NVIDIA
+The fixture uses CPU RNG seed 923, width 16 and two fixed routed experts plus
+the shared expert. BF16 runs use both the eleven-token request and a 33-token
+request formed by repeating its IDs and cotangents three times. The latter
+exposes a gradient regression if the convolution is rounded before SiLU.
+CUDA runs require a BF16-capable NVIDIA
 device. The following command fails if CUDA is unavailable.
 
 ```bash
@@ -49,8 +52,13 @@ test covers five parameter directions at two step sizes. The actual quantizer
 is checked separately against a scaled-midpoint E2M1 oracle with even ties
 and E4M3FN scales clamped to [2^-9, 448] per 16 elements.
 
-TF32 and autocast are disabled during validation. The recurrent state, HC
-combination, router softmax and log-softmax use FP32. The candidate stores
+TF32 and autocast are disabled during validation. Following QW4-18, widen the
+projected QKV and convolution weights to FP32 before the causal convolution.
+SiLU and the recurrent update stay in FP32. Cast the token result to the
+activation dtype before gated normalization. The HC combination, router softmax
+and log-softmax use FP32. Both reduced HC paths use the repository's software
+`fma_f32` for write-back, a single cast to the residual dtype and the FP32
+multiply-add VJP. This shared reference does not qualify a CUDA kernel. The candidate stores
 projections and parameter gradients in the model dtype. PyTorch owns GEMM,
 convolution, SDPA, reductions, transcendentals and shared gradient accumulation.
 Exact replay only measures the recorded combination of device, libraries
@@ -59,7 +67,8 @@ or platforms. It creates no custom kernels and measures no speedup.
 
 ## Adapter contract
 
-Wrap each text model as an independent `torch.nn.Module`. Its forward takes
+Wrap each text model as an independent `torch.nn.Module` with its trainable
+parameters on one device and no gradient hooks on trace tensors. Its forward takes
 one flat int64 token vector and returns `(raw_logits, trace)`. Use matching
 parameter names and shapes, replay the same positions, expert routes and QSA
 block IDs, and disable dropout. The checker gathers the selected token at
@@ -117,7 +126,32 @@ check raise `ValueError` before a numerical verdict. A wholly zero gradient
 where the reference has representable nonzero entries also fails as a
 coverage error, independently of the WS1 tolerance.
 
-For real-weight planning, the checker materializes dense gradients for a
-whole forward graph and holds the reference and candidate results on CPU.
-Budget for both models, the shared table, activations and comparison
-temporaries. Sequence length alone cannot solve the dense weight footprint.
+## Controlling gradient storage
+
+The default uses `autograd.grad` and keeps both sets of gradients on CPU.
+For a larger model, pass an existing private directory as `scratch_dir` to
+`check_backward_chain` or run
+
+```bash
+python -m tools.validation.models.qwen4_ws1_backward --device cpu --scratch-dir . --output artifacts/qw4-31-streamed.json
+```
+
+The checker verifies free space for the reference trainable gradients in their
+native dtype. It writes them to one temporary file, then reads them back by
+parameter name as each candidate gradient becomes available. Comparisons use
+blocks of at most 2^22 elements. The file contains raw gradients and closes
+on return or exception. Use a trusted local filesystem with extra free space.
+The per-parameter hooks restore existing gradients on exit. Existing
+post-accumulation hooks are unsupported. Start with `.grad = None` to minimize
+memory. Use this mode on a dedicated model outside a concurrent training loop.
+
+For exact replay, passing the same model twice saves a second set of device
+weights. The adapter must start each pass with fresh state. Both passes check
+registered tensor identity, version and trainability. Accuracy still requires
+independent trainable weights.
+
+Streaming releases completed parameter gradients early. Autograd may still
+hold several at once. Budget for both models in accuracy mode, activations,
+the shared table, trace gradients, comparison buffers and device workspaces.
+This checker does not shard weights across devices. The CLI records peak
+allocated CUDA tensor bytes when run on CUDA.

@@ -10,13 +10,24 @@ selected tokens and FP32 cotangent. No model imports or CUDA extensions required
 
 from __future__ import annotations
 
+import shutil
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
+from pathlib import Path
+from tempfile import TemporaryFile
 
 import torch
 from torch import Tensor, nn
 
 from rl_engine.contracts.numerical import load_contract, normalize_dtype_name
 from rl_engine.models.qwen4.spec import LAYER_TYPES, OFFICIAL_FINGERPRINT
+from rl_engine.validation.models._qwen4_gradient_stream import (
+    BLOCK_SIZE,
+    GradientSink,
+    ReferenceGradients,
+    logical_blocks,
+    streamed_backward,
+)
 from rl_engine.validation.operators.accelerator import disable_tf32
 from rl_engine.validation.operators.forward_invariance import (
     TensorComparisonDetail,
@@ -89,7 +100,8 @@ def _check_roundtrip(name: str, x: Tensor, y: Tensor) -> None:
 def _check_weights(
     golden: nn.Module, candidate: nn.Module, frozen_ple: tuple[str, ...], exact: bool
 ) -> None:
-    if golden is candidate or not frozen_ple:
+    replay = golden is candidate and exact
+    if (golden is candidate and not replay) or not frozen_ple:
         raise ValueError("supply independent models and the frozen PLE table names")
     lhs, rhs = dict(golden.named_parameters()), dict(candidate.named_parameters())
     for model, params in ((golden, lhs), (candidate, rhs)):
@@ -111,7 +123,11 @@ def _check_weights(
             ref.device == other.device
             and ref.untyped_storage().data_ptr() == other.untyped_storage().data_ptr()
         )
-        if (shared and name not in frozen_ple) or ref.shape != other.shape or not ref.numel():
+        if (
+            (shared and not replay and name not in frozen_ple)
+            or ref.shape != other.shape
+            or not ref.numel()
+        ):
             raise ValueError(f"{name}: shared, empty or incompatible weights")
         if other.dtype not in (torch.float32, torch.bfloat16):
             raise ValueError(f"{name}: expected FP32 or BF16 weights")
@@ -124,8 +140,8 @@ def _check_weights(
             continue
         # Bound the temporary copy even for host-resident PLE and large expert tensors.
         for a, b in zip(
-            ref.detach().flatten().split(1 << 22),
-            other.detach().flatten().split(1 << 22),
+            logical_blocks(ref.detach()),
+            logical_blocks(other.detach()),
             strict=True,
         ):
             if not torch.equal(_bits(a), _bits(b.to(a))):
@@ -139,13 +155,16 @@ def _capture(
     seed: Tensor,
     boundaries: tuple[str, ...],
     frozen_ple: tuple[str, ...],
+    sink: GradientSink | None = None,
 ) -> tuple[dict[str, Tensor], torch.dtype, int]:
     params = {name: p for name, p in model.named_parameters() if p.requires_grad}
     if not params:
         raise ValueError("no trainable parameters")
     device = next(iter(params.values())).device
+    if any(p.device != device for p in params.values()):
+        raise ValueError("expected all trainable parameters on one device per adapter")
     weights = dict(model.named_parameters()) | dict(model.named_buffers())
-    original = {name: (weights[name], weights[name]._version) for name in frozen_ple}
+    original = {name: (p, p._version, p.requires_grad) for name, p in weights.items()}
     with torch.enable_grad(), torch.autocast(device.type, enabled=False):
         logits, trace = model(tokens.to(device, copy=True))
         if logits.ndim != 2 or logits.size(0) != tokens.numel() or not logits.requires_grad:
@@ -157,6 +176,10 @@ def _capture(
         if len({id(t) for t in trace.values()}) != len(boundaries):
             raise ValueError("duplicate activation in backward trace")
         for name in boundaries:
+            if getattr(trace[name], "_backward_hooks", None):
+                # autograd.grad can return a pre-hook value while a later hook sees
+                # the modified gradient. Both capture modes must see the same VJP.
+                raise ValueError(f"{name}: pre-existing trace gradient hooks are unsupported")
             if not trace[name].requires_grad or not trace[name].numel():
                 raise ValueError(f"{name}: detached or empty activation")
             if trace[name].dtype not in (torch.bfloat16, torch.float32):
@@ -169,18 +192,27 @@ def _capture(
         if not torch.isfinite(logp).all():
             raise ValueError("non-finite selected logprob")
 
-        # A single VJP covers both the whole trainable inventory and intermediate
-        # edges. It neither consumes nor accumulates pre-existing parameter .grad.
         inputs = {name: trace[name] for name in boundaries}
-        inputs.update({f"param.{name}": p for name, p in params.items()})
-        grads = torch.autograd.grad(
-            logp, tuple(inputs.values()), seed.to(device), allow_unused=True
-        )
+        if sink is None:
+            inputs.update({f"param.{name}": p for name, p in params.items()})
+            grads = torch.autograd.grad(
+                logp, tuple(inputs.values()), seed.to(device), allow_unused=True
+            )
+        else:
+            captured = streamed_backward(logp, seed.to(device), inputs, params, sink)
+            grads = tuple(captured.get(name) for name in inputs)
 
     weights = dict(model.named_parameters()) | dict(model.named_buffers())
-    for name, (table, version) in original.items():
-        if weights.get(name) is not table or table._version != version or table.requires_grad:
-            raise ValueError(f"{name}: frozen PLE table changed during validation")
+    if weights.keys() != original.keys():
+        raise ValueError("model tensor inventory changed during validation")
+    for name, (tensor, version, trainable) in original.items():
+        if (
+            weights[name] is not tensor
+            or tensor._version != version
+            or tensor.requires_grad != trainable
+        ):
+            kind = "frozen PLE table" if name in frozen_ple else "model tensor"
+            raise ValueError(f"{name}: {kind} changed during validation")
 
     result = {"selected_logp": logp.detach().cpu()}
     for name, grad in zip(inputs, grads, strict=True):
@@ -213,6 +245,7 @@ def check_backward_chain(
     num_layers: int,
     frozen_ple: tuple[str, ...],
     exact: bool = False,
+    scratch_dir: str | Path | None = None,
 ) -> BackwardReport:
     """Compare all trainable gradients and Qwen4 boundaries on a fixed request.
 
@@ -220,6 +253,8 @@ def check_backward_chain(
     replay use exact=True, which compares the native bits including signed zero.
     The adapters own position IDs, fixed expert routes and QSA block selections.
     Use a request that exercises rounding and a nonzero VJP on both K and V.
+    With scratch_dir, stream parameter gradients to a private temporary file.
+    Exact replay accepts the same unmodified model for both passes.
     """
     boundaries = backward_boundaries(num_layers)
     if tokens.ndim != 1 or not tokens.numel() or tokens.shape != targets.shape:
@@ -231,54 +266,93 @@ def check_backward_chain(
     if not torch.count_nonzero(seed):
         raise ValueError("zero cotangent cannot exercise backward")
     _check_weights(golden, candidate, frozen_ple, exact)
-    cuda = any(p.is_cuda for model in (golden, candidate) for p in model.parameters())
-    if cuda:
-        matmul, cudnn = torch.backends.cuda.matmul, torch.backends.cudnn
-        previous = matmul.allow_tf32, cudnn.allow_tf32
-    try:
-        if cuda:
+    # Autograd callback order must not determine the first reported failure.
+    order = ["selected_logp", *boundaries]
+    order.extend(f"param.{n}" for n, p in golden.named_parameters() if p.requires_grad)
+    contract = load_contract()
+    details = {}
+    violations = {}
+
+    def compare(name, expected, value, logits_dtype=None):
+        detail, count = _compare_gradient(name, expected, value, contract, exact, logits_dtype)
+        details[name] = detail
+        violations[name] = count
+
+    with ExitStack() as stack:
+        save = consume = None
+        if scratch_dir is not None:
+            required = sum(p.nbytes for p in golden.parameters() if p.requires_grad)
+            if shutil.disk_usage(scratch_dir).free < required:
+                raise OSError(f"insufficient space for {required} bytes of reference gradients")
+            store = ReferenceGradients(stack.enter_context(TemporaryFile(dir=scratch_dir)))
+            save = store.write
+
+            def compare_saved(name, value):
+                compare(name, store.read(name), value)
+
+            consume = compare_saved
+
+        if any(p.is_cuda for model in (golden, candidate) for p in model.parameters()):
+            for backend in (torch.backends.cuda.matmul, torch.backends.cudnn):
+                stack.callback(setattr, backend, "allow_tf32", backend.allow_tf32)
             disable_tf32("cuda")
-        ref, ref_dtype, ref_vocab = _capture(golden, tokens, targets, seed, boundaries, frozen_ple)
-        got, dtype, vocab = _capture(candidate, tokens, targets, seed, boundaries, frozen_ple)
-    finally:
-        if cuda:
-            matmul.allow_tf32, cudnn.allow_tf32 = previous
+        args = (tokens, targets, seed, boundaries, frozen_ple)
+        ref, ref_dtype, ref_vocab = _capture(golden, *args, sink=save)
+        if exact and save is None and golden is candidate:
+            # A CPU gradient hook can return the same mutable buffer on both passes.
+            ref = {name: value.clone() for name, value in ref.items()}
+        got, dtype, vocab = _capture(candidate, *args, sink=consume)
     if ref_dtype != (dtype if exact else torch.float32):
         raise ValueError("golden logits dtype does not match the comparison mode")
     if ref_vocab != vocab:
         raise ValueError("vocabulary size differs between adapters")
 
-    contract = load_contract()
-    details = []
-    violations = {}
     for name, expected in ref.items():
-        value = got[name]
-        forward = name == "selected_logp"
-        if expected.shape != value.shape or (exact and expected.dtype != value.dtype):
-            raise ValueError(f"{name}: incompatible shape or replay dtype")
-        if not exact and expected.dtype != torch.float32:
-            raise ValueError(f"{name}: expected FP32 golden gradients")
-        if not exact and not forward and not torch.count_nonzero(value):
-            if torch.count_nonzero(expected.to(value.dtype)):
-                raise ValueError(f"{name}: entire gradient collapsed to zero")
-        kind = "forward" if forward else "gradient"
-        mode = "invariance" if exact else "accuracy"
+        compare(name, expected, got[name], dtype if name == "selected_logp" else None)
+    return BackwardReport(tuple(details[n] for n in order), {n: violations[n] for n in order})
+
+
+def _compare_gradient(name, expected, value, contract, exact, logits_dtype):
+    """Bound comparison temporaries for large packed experts. Reuse the WS1 comparator."""
+    if expected.shape != value.shape or (exact and expected.dtype != value.dtype):
+        raise ValueError(f"{name}: incompatible shape or replay dtype")
+    if not exact and expected.dtype != torch.float32:
+        raise ValueError(f"{name}: expected FP32 golden gradients")
+    kind = "forward" if logits_dtype is not None else "gradient"
+    mode = "invariance" if exact else "accuracy"
+    parts = []
+    count = 0
+    zero = not exact and logits_dtype is None and not torch.count_nonzero(value)
+    for a, b in zip(
+        logical_blocks(expected, BLOCK_SIZE), logical_blocks(value, BLOCK_SIZE), strict=True
+    ):
+        if zero and torch.count_nonzero(a.to(b.dtype)):
+            raise ValueError(f"{name}: entire gradient collapsed to zero")
         detail = _compare_logical_tensors(
-            expected,
-            value,
+            a,
+            b,
             judgment=f"{kind}_{mode}",
             contract=contract,
-            op_class="logprob" if forward else "reduction",
-            dtype=dtype if forward else value.dtype,
+            op_class="logprob" if logits_dtype is not None else "reduction",
+            dtype=logits_dtype or value.dtype,
             tensor_name=name,
             config_pair=("golden", "candidate"),
         )
-        count = 0
+        parts.append(detail)
         if exact:
-            count = int(torch.count_nonzero(_bits(expected) != _bits(value)))
+            count += int(torch.count_nonzero(_bits(a) != _bits(b)))
         elif not detail.passed:
-            close = torch.isclose(value.float(), expected, atol=detail.atol, rtol=detail.rtol)
-            count = int(torch.count_nonzero(~close))
-        violations[name] = count
-        details.append(replace(detail, passed=count == 0, dtype=normalize_dtype_name(value.dtype)))
-    return BackwardReport(tuple(details), violations)
+            close = torch.isclose(b.float(), a, atol=detail.atol, rtol=detail.rtol)
+            count += int(torch.count_nonzero(~close))
+    return (
+        replace(
+            parts[0],
+            shape=tuple(value.shape),
+            dtype=normalize_dtype_name(value.dtype),
+            passed=count == 0,
+            max_abs_error=max(p.max_abs_error for p in parts),
+            max_rel_error=max(p.max_rel_error for p in parts),
+            mean_abs_error=sum(p.mean_abs_error * p.shape[0] for p in parts) / value.numel(),
+        ),
+        count,
+    )

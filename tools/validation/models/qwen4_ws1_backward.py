@@ -56,20 +56,35 @@ def _environment(device):
     return env
 
 
-def _run(device, depth, dtype, exact):
+def _run(device, depth, dtype, exact, repeats, scratch_dir):
     ref, candidate = models(dtype, depth, exact)
     if exact:
-        ref.to(device)
+        ref = candidate if scratch_dir is not None else ref.to(device)
     candidate.to(device)
-    report = check(ref, candidate, exact=exact)
+    if device == "cuda":
+        torch.cuda.reset_peak_memory_stats()
+    report = check(
+        ref,
+        candidate,
+        ids=IDS.repeat(repeats),
+        seed=SEED.repeat(repeats),
+        exact=exact,
+        scratch_dir=scratch_dir,
+    )
     if device == "cuda":
         torch.cuda.synchronize()
     return {
         "depth": depth,
+        "tokens": IDS.numel() * repeats,
         "candidate": str(dtype),
         "reference": str(dtype if exact else torch.float32),
         "reference_device": device if exact else "cpu",
         "mode": "native_bits" if exact else "ws1_accuracy",
+        "shared_replay_model": ref is candidate,
+        "reference_gradient_bytes": sum(p.nbytes for p in ref.parameters() if p.requires_grad),
+        "cuda_peak_allocated_bytes": (
+            torch.cuda.max_memory_allocated() if device == "cuda" else None
+        ),
         "passed": report.passed,
         "first_mismatch": report.first_mismatch,
         "elements": sum(math.prod(c.shape) for c in report.comparisons),
@@ -85,6 +100,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", choices=("cpu", "cuda"), required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--scratch-dir",
+        type=Path,
+        help="Stream reference gradients through a temporary file in this existing directory.",
+    )
     args = parser.parse_args()
     torch.set_num_threads(1)
     fixture = {
@@ -94,26 +114,29 @@ def main():
         "targets": IDS.roll(-1).tolist(),
         "cotangent": SEED.tolist(),
         "profile": "identity STE, frozen PLE, fixed routes, one request",
+        "longer_request": "Repeat IDs and cotangent three times, then roll IDs by -1 for targets.",
     }
     payload = {
         "scope": "Reduced PyTorch fixture only. No checkpoint or production kernel qualification.",
         "requested_device": args.device,
+        "gradient_storage": "temporary_file" if args.scratch_dir is not None else "memory",
         "fixture": fixture,
         "fixture_sha256": hashlib.sha256(json.dumps(fixture, sort_keys=True).encode()).hexdigest(),
         "runs": [],
         "passed": False,
     }
-    cases = [(4, torch.bfloat16, False), (4, torch.bfloat16, True)]
+    cases = [(4, torch.bfloat16, exact, repeats) for repeats in (1, 3) for exact in (False, True)]
     if args.device == "cpu":
-        cases += [(4, torch.float32, False), (40, torch.float32, False)]
+        cases += [(4, torch.float32, False, 1), (40, torch.float32, False, 1)]
     args.output.parent.mkdir(parents=True, exist_ok=True)
     try:
         payload["environment"] = _environment(args.device)
         for case in cases:
-            result = _run(args.device, *case)
+            result = _run(args.device, *case, args.scratch_dir)
             payload["runs"].append(result)
             print(
                 result["depth"],
+                result["tokens"],
                 result["candidate"],
                 result["mode"],
                 f'{result["violations"]}/{result["elements"]} violations',

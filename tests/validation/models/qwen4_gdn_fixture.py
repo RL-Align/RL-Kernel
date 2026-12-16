@@ -43,10 +43,12 @@ class TinyGDN(nn.Module):
             delta = beta[t, :, None] * (v[t] - (state * key).sum(-1))
             state = state + delta.unsqueeze(-1) * key
             outputs.append((state * (q[t, :, None, :] * self.contract.scale)).sum(-1))
-        return torch.stack(outputs).to(qkv.dtype)
+        return torch.stack(outputs)
 
     def forward(self, x: Tensor, *, golden: bool) -> Tensor:
-        qkv = F.silu(self.conv1d(F.pad(self.in_proj_qkv(x).T, (3, 0))).T)
+        # QW4-18 keeps the causal convolution, SiLU and recurrence in FP32.
+        padded = F.pad(self.in_proj_qkv(x).T.float(), (3, 0))
+        qkv = F.silu(F.conv1d(padded, self.conv1d.weight.float(), groups=self.conv1d.groups).T)
         a, b = self.in_proj_a(x), self.in_proj_b(x)
         state = x.new_zeros((4, 4, 4), dtype=torch.float32)
         if golden:
@@ -63,6 +65,7 @@ class TinyGDN(nn.Module):
             )
         else:
             y = self._recurrent(qkv, a, b, state)
+        y = y.to(x.dtype)
         z = self.in_proj_z(x).reshape_as(y)
         y = F.rms_norm(y.float(), (4,), self.norm_weight.float(), eps=1e-6)
         return self.out_proj((y * F.silu(z.float())).flatten(1).to(x.dtype))

@@ -1,15 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 from torch import nn
 
+from rl_engine.validation.models import qwen4_ws1_backward_chain as chain
+from rl_engine.validation.models._qwen4_gradient_stream import ReferenceGradients, logical_blocks
 from rl_engine.validation.models.qwen4_ws1_backward_chain import (
     backward_boundaries,
     check_backward_chain,
 )
-from tests.validation.models.qwen4_chain_fixture import IDS, SEED, TABLE, check, models, roundtrip
+from tests.validation.models.qwen4_chain_fixture import (
+    IDS,
+    SEED,
+    TABLE,
+    check,
+    models,
+    roundtrip,
+    write_back,
+)
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -41,6 +53,30 @@ def test_four_layer_accuracy(dtype):
     assert len(backward_boundaries(4)) == 21
     assert report.comparisons[0].judgment == "forward_accuracy"
     assert all(c.judgment == "gradient_accuracy" for c in report.comparisons[1:])
+
+
+@pytest.mark.parametrize("exact", [False, True])
+def test_bf16_33_token_gdn_regression(tmp_path, exact):
+    # Rounding the GDN convolution before SiLU broke the third QKV projection VJP.
+    golden, candidate = models(torch.bfloat16, exact=exact)
+    args = dict(ids=IDS.repeat(3), seed=SEED.repeat(3), exact=exact)
+    dense = check(golden, candidate, **args)
+    assert dense.passed, dense.first_mismatch
+    streamed = check(candidate if exact else golden, candidate, scratch_dir=tmp_path, **args)
+    assert streamed == dense
+
+
+def test_hc_write_back_single_rounding_and_vjp():
+    # Cancellation case from a 33-token, four-stream, width-2048 CPU probe.
+    x = torch.tensor([[[-0.28125]]], dtype=torch.bfloat16, requires_grad=True)
+    gain = torch.tensor([[[0.6605103015899658]]], requires_grad=True)
+    update = torch.tensor([[0.42578125]], dtype=torch.bfloat16, requires_grad=True)
+    y = write_back(x, gain, update)
+    assert y.item() == -1.704692840576172e-5
+    dx, dg, du = torch.autograd.grad(y.sum(), (x, gain, update))
+    assert dx.item() == 1
+    assert dg.item() == update.item()
+    assert du.item() == gain.bfloat16().item()
 
 
 def test_reduced_width_40_layer_chain():
@@ -285,10 +321,163 @@ def test_masked_future_tokens_do_not_change_prefix_gradients():
         assert torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
 
 
+@pytest.mark.parametrize(
+    "dtype, exact", [(torch.float32, False), (torch.bfloat16, False), (torch.bfloat16, True)]
+)
+def test_streamed_matches_dense_report(tmp_path, dtype, exact):
+    golden, candidate = models(dtype, exact=exact)
+    dense = check(golden, candidate, exact=exact)
+    if exact:
+        golden = candidate  # Replay without a second device model.
+    parameter = candidate.embedding.weight
+    previous = torch.ones_like(parameter)
+    parameter.grad = previous
+    measured = check(golden, candidate, exact=exact, scratch_dir=tmp_path)
+    assert measured == dense
+    assert parameter.grad is previous and torch.all(previous == 1)
+    assert all(p.grad is None for p in candidate.parameters() if p is not parameter)
+    assert not list(tmp_path.iterdir())
+
+
+def test_streamed_failure_restores_state_and_hooks(tmp_path, monkeypatch):
+    golden, candidate = models()
+    previous = torch.ones_like(candidate.lm_head.weight)
+    candidate.lm_head.weight.grad = previous
+    reads = 0
+    read = ReferenceGradients.read
+
+    def interrupt(self, name):
+        nonlocal reads
+        reads += 1
+        if reads == 3:
+            raise OSError("interrupted reference read")
+        return read(self, name)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ReferenceGradients, "read", interrupt)
+        with pytest.raises(OSError, match="interrupted reference read"):
+            check(golden, candidate, scratch_dir=tmp_path)
+    assert not list(tmp_path.iterdir())
+    assert candidate.lm_head.weight.grad is previous
+    assert candidate.embedding.weight.grad is None
+    assert check(golden, candidate, scratch_dir=tmp_path).passed
+
+
+def test_streamed_disk_full_before_forward(tmp_path, monkeypatch):
+    monkeypatch.setattr(chain.shutil, "disk_usage", lambda _: SimpleNamespace(free=0))
+    with pytest.raises(OSError, match="insufficient space"):
+        check(*models(), scratch_dir=tmp_path)
+    assert not list(tmp_path.iterdir())
+
+
+def test_streamed_unused_parameter_and_post_hook(tmp_path):
+    golden, candidate = models()
+    hook = candidate.norm.weight.register_post_accumulate_grad_hook(lambda p: None)
+    with pytest.raises(ValueError, match="post-accumulate"):
+        check(golden, candidate, scratch_dir=tmp_path)
+    hook.remove()
+    for model in (golden, candidate):
+        model.unused = nn.Parameter(torch.ones(()))
+    with pytest.raises(ValueError, match="unused: missing gradient"):
+        check(golden, candidate, scratch_dir=tmp_path)
+    assert not list(tmp_path.iterdir())
+
+
+def test_strided_blocks_preserve_logical_order_and_limit():
+    tensor = torch.arange(3 * 11 * 17).reshape(3, 11, 17).transpose(1, 2)
+    blocks = list(logical_blocks(tensor, 7))
+    assert max(t.numel() for t in blocks) <= 7
+    assert torch.equal(torch.cat(blocks), tensor.flatten())
+
+
+def test_streamed_comparison_spans_blocks_in_report_order(tmp_path, monkeypatch):
+    golden, candidate = models()
+
+    def drift(grad):
+        result = grad.clone()
+        result[0, 0] += 2
+        result[-1, -1] -= 1
+        return result
+
+    candidate.lm_head.weight.register_hook(drift)
+    candidate.embedding.weight.register_hook(drift)
+    dense = check(golden, candidate)
+    monkeypatch.setattr(chain, "BLOCK_SIZE", 113)
+    streamed = check(golden, candidate, scratch_dir=tmp_path)
+    assert streamed.first_mismatch == dense.first_mismatch == "param.embedding.weight"
+    assert streamed.violations == dense.violations
+    assert sum(streamed.violations.values()) == 4
+    for got, ref in zip(streamed.comparisons, dense.comparisons, strict=True):
+        assert got.shape == ref.shape
+        assert got.max_abs_error == ref.max_abs_error
+        assert got.max_rel_error == ref.max_rel_error
+        assert got.mean_abs_error == pytest.approx(ref.mean_abs_error)
+
+
+def test_replay_rejects_modified_weights(tmp_path):
+    _, model = models()
+
+    def edit_weight(module, args, result):
+        with torch.no_grad():
+            module.embedding.weight[0].add_(1)
+
+    model.register_forward_hook(edit_weight)
+    with pytest.raises(ValueError, match="model tensor changed"):
+        check(model, model, exact=True, scratch_dir=tmp_path)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_replay_cannot_drop_a_gradient_by_freezing_a_leaf(tmp_path, stream):
+    _, model = models()
+
+    def freeze_head(grad):
+        model.lm_head.weight.requires_grad_(False)
+
+    model.embedding.weight.register_hook(freeze_head)
+    with pytest.raises(ValueError, match="lm_head.weight: model tensor changed"):
+        check(model, model, exact=True, scratch_dir=tmp_path if stream else None)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_trace_hooks_cannot_mask_broken_ste(tmp_path, stream):
+    golden, candidate = models()
+
+    def add_hook(module, args, result):
+        result[1]["layers.3.qsa.k_in"].register_hook(lambda grad: grad / 2)
+
+    candidate.register_forward_hook(add_hook)
+    with pytest.raises(ValueError, match="qsa.k_in: pre-existing trace gradient hooks"):
+        check(golden, candidate, scratch_dir=tmp_path if stream else None)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_replay_detects_drift_in_reused_gradient_buffer(tmp_path, stream):
+    _, model = models()
+    buffer = torch.zeros_like(model.embedding.weight)
+    model.embedding.weight.register_hook(lambda grad: buffer.add_(1))
+    result = check(model, model, exact=True, scratch_dir=tmp_path if stream else None)
+    assert result.first_mismatch == "param.embedding.weight"
+    assert result.violations["param.embedding.weight"] == buffer.numel()
+
+
+def test_replay_rejects_new_model_buffer():
+    _, model = models()
+
+    def add_buffer(module, args, result):
+        module.register_buffer("new_buffer", torch.zeros(()))
+
+    model.register_forward_hook(add_buffer)
+    with pytest.raises(ValueError, match="inventory changed"):
+        check(model, model, exact=True)
+
+
 @pytest.mark.ws1
 @pytest.mark.cuda_only
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_cuda_bf16_against_cpu_golden():
+def test_cuda_bf16_against_cpu_golden(tmp_path):
     golden, candidate = models(torch.bfloat16)
     report = check(golden, candidate.cuda())
     assert report.passed, report.first_mismatch
+    assert check(golden, candidate, scratch_dir=tmp_path).passed
+    assert check(candidate, candidate, exact=True, scratch_dir=tmp_path).passed

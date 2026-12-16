@@ -13,6 +13,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from rl_engine.kernels.ops.pytorch.mhc.dsv4_mhc import fma_f32
 from rl_engine.models.qwen4.spec import LAYER_TYPES, OFFICIAL_FINGERPRINT
 from rl_engine.moe.mx_format import e2m1_decode, e2m1_encode
 from rl_engine.validation.models.qwen4_ws1_backward_chain import check_backward_chain
@@ -150,6 +151,17 @@ class MoE(nn.Module):
         return (weights[..., None] * experts.float()).sum(1).to(x.dtype)
 
 
+def write_back(streams, gain, update):
+    """FP32 FMA with one residual cast, and the FP32 multiply-add VJP."""
+    residual = streams.float()
+    pending = update[:, None, :].float()
+    # The software FMA uses nextafter, which has no autograd derivative.
+    with torch.no_grad():
+        fused = fma_f32(gain, pending, residual)
+    linear = residual + gain * pending
+    return (fused - (linear.detach() - linear)).to(streams.dtype)
+
+
 class Layer(nn.Module):
     def __init__(self, i):
         super().__init__()
@@ -169,11 +181,11 @@ class Layer(nn.Module):
             update = trace["gdn"] = self.attention(mixed, golden=golden)
         else:
             update = trace["qsa"] = self.attention(mixed, trace, golden=golden)
-        x = (x.float() + gain * update[:, None, :]).to(x.dtype)
+        x = write_back(x, gain, update)
         mixed, gain = self.hc_moe(x, golden=golden)
         trace["hc_moe"] = mixed
         update = trace["moe"] = self.moe(mixed)
-        return (x.float() + gain * update[:, None, :]).to(x.dtype), trace
+        return write_back(x, gain, update), trace
 
 
 class TinyChain(nn.Module):
@@ -205,14 +217,15 @@ def models(dtype=torch.float32, depth=4, exact=False):
     return golden, candidate
 
 
-def check(golden, candidate, *, seed=SEED, exact=False):
+def check(golden, candidate, *, ids=IDS, seed=SEED, exact=False, scratch_dir=None):
     return check_backward_chain(
         golden,
         candidate,
-        IDS,
-        IDS.roll(-1),
+        ids,
+        ids.roll(-1),
         seed,
         num_layers=len(candidate.layers),
         frozen_ple=(TABLE,),
         exact=exact,
+        scratch_dir=scratch_dir,
     )
