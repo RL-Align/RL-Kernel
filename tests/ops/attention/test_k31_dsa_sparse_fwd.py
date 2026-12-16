@@ -378,8 +378,8 @@ class TestCudaKernel:
     def test_head_shared_layouts(self, heads, hkv, dq, dv, k_sel):
         # H / Hkv >= 2 takes the head-shared path: partial head blocks, dims past one chunk
         q = _queries(4, heads, dq, torch.bfloat16, 80, "cuda")
-        k, v = _tables(200, hkv, dq, dv, torch.bfloat16, 81, "cuda")
-        idx = _random_ids(4, 200, k_sel, 82, n_valid=[k_sel, 0, 1, k_sel // 2]).cuda()
+        k, v = _tables(400, hkv, dq, dv, torch.bfloat16, 81, "cuda")
+        idx = _random_ids(4, 400, k_sel, 82, n_valid=[k_sel, 0, 1, k_sel // 2]).cuda()
         out = _cuda(q, k, v, idx, 0.07)
         _assert_same(out, _cuda_golden(q, k, v, idx, 0.07))
         # same bits as the per-row path (one head at a time, Hkv == H)
@@ -387,7 +387,9 @@ class TestCudaKernel:
         for h in range(heads):
             hk = h // group
             o1, l1 = _cuda(q[:, h : h + 1], k[:, hk : hk + 1], v[:, hk : hk + 1], idx, 0.07)
-            _assert_same((out[0][:, h : h + 1], out[1][:, h : h + 1]), (o1, l1))
+            _assert_same(
+                (out[0][:, h : h + 1].contiguous(), out[1][:, h : h + 1].contiguous()), (o1, l1)
+            )
 
     def test_head_shared_token_chunks(self):
         # T * H * Kpad * 4 bytes > 256 MiB: the p scratch is processed in token chunks
