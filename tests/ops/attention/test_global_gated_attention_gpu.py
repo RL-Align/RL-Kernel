@@ -614,3 +614,25 @@ def test_paged_checks_only_the_live_prefix(backend, bad_page):
     lens[1] = torch.iinfo(torch.int32).max
     with pytest.raises(ValueError, match="fit the block"):
         run()
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_split_decode_reuses_workspace_with_empty_rows(backend, monkeypatch):
+    q, k, v, gate, _, _ = _inputs([2049], seed=37)
+    kc, vc, table = _paged_setup(backend, k, v, 2049, seed=5)
+    lengths = [2049, 2049, 17, 1, 2048, 519, 7, 2049]
+    cu = [0, 0, 1, 2, 3, 3, 4, 5, 5]
+    kwargs = dict(
+        cu_seqlens_q=torch.tensor(cu, device=DEV, dtype=torch.int32),
+        seq_lens=torch.tensor(lengths, device=DEV, dtype=torch.int32),
+        block_table=table.expand(len(lengths), -1).contiguous(),
+        max_seqlen_q=1,
+        backend=backend,
+    )
+    args = q[:5], gate[:5], kc, vc
+    reference = ops.global_gated_attention_paged(*args, schedule="monolithic", **kwargs)
+    monkeypatch.setattr(ops, "_MAX_SPLIT_PARTIALS", 5)
+    for schedule in ("auto", "split"):
+        assert _same(
+            ops.global_gated_attention_paged(*args, schedule=schedule, **kwargs), reference
+        )

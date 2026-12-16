@@ -18,6 +18,7 @@ from torch import Tensor
 from torch.autograd.function import once_differentiable
 
 from rl_engine.contracts.operators.gated_attention import (
+    CHUNK_KV,
     CONTRACT_ID,
     GQA_GROUP,
     HEAD_DIM,
@@ -33,6 +34,9 @@ from rl_engine.contracts.operators.gated_attention import (
 
 GROUP = GQA_GROUP
 SPLIT_BLOCK_M = SCHEDULES["fwd_split"]["BLOCK_M"]
+# One partial holds (max, mass, 128 accumulators) in FP32 for every Q head.
+# 16K partials per launch bound split scratch to 260 MiB on this model.
+_MAX_SPLIT_PARTIALS = 16384
 _BACKENDS = ("cuda", "triton")
 
 
@@ -120,8 +124,8 @@ def _validate_training(q, k, v, gate, cu_seqlens, max_seqlen) -> None:
 
 def _validate_paged(
     q, gate, k_cache, v_cache, cu_seqlens_q, block_table, seq_lens, max_seqlen_q, backend
-) -> int:
-    """Validate the paged request; returns the longest KV length (host value)."""
+) -> tuple[list[int], list[int]]:
+    """Return the validated host query offsets and KV lengths."""
     if q.ndim != 3:
         raise ValueError("q must be [T, 32, 128]")
     total = q.shape[0]
@@ -170,7 +174,7 @@ def _validate_paged(
     if outside:
         raise ValueError("block_table references a page outside the cache")
     _check_device(q)
-    return max(kv, default=0)
+    return host[: batch + 1], kv
 
 
 def _triton():
@@ -327,6 +331,22 @@ def global_gated_attention_forward(
     )
 
 
+def _split_ranges(offsets: list[int], lengths: list[int]):
+    """Group whole sequences. Keep the chunk positions within each row unchanged."""
+    start = longest = 0
+    for row, length in enumerate(lengths):
+        if offsets[row] == offsets[row + 1]:
+            continue
+        maximum = max(longest, length)
+        chunks = (maximum + CHUNK_KV - 1) // CHUNK_KV
+        if (offsets[row + 1] - offsets[start]) * chunks > _MAX_SPLIT_PARTIALS:
+            yield start, row, longest
+            start, longest = row, length
+        else:
+            longest = maximum
+    yield start, len(lengths), longest
+
+
 def global_gated_attention_paged(
     q: Tensor,
     gate: Tensor,
@@ -354,9 +374,36 @@ def global_gated_attention_paged(
     _check_backend(backend)
     _check_strict_request(window, softcap, scale, rope, layer_kind)
     _check_inference(q, gate, k_cache, v_cache)
-    max_kv = _validate_paged(
+    offsets, lengths = _validate_paged(
         q, gate, k_cache, v_cache, cu_seqlens_q, block_table, seq_lens, max_seqlen_q, backend
     )
+    max_kv = max(lengths)
+    chunks = (max_kv + CHUNK_KV - 1) // CHUNK_KV
+    if (
+        q.shape[0] * chunks > _MAX_SPLIT_PARTIALS
+        and _resolve_schedule(schedule, int(max_seqlen_q)) == "split"
+    ):
+        outputs = []
+        for a, b, longest in _split_ranges(offsets, lengths):
+            start, end = offsets[a], offsets[b]
+            cu = cu_seqlens_q[a : b + 1]
+            result = _dispatch_forward(
+                q[start:end],
+                k_cache,
+                v_cache,
+                gate[start:end],
+                cu_seqlens_q=cu - start if start else cu,
+                seqlen_k=seq_lens[a:b],
+                max_seqlen_q=max_seqlen_q,
+                kv_start=None,
+                block_table=block_table[a:b],
+                schedule="split",
+                save_aux=False,
+                backend=backend,
+                max_seqlen_k=longest,
+            )
+            outputs.append(result.y)
+        return torch.cat(outputs) if len(outputs) > 1 else outputs[0]
     return _dispatch_forward(
         q,
         k_cache,

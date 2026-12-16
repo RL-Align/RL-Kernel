@@ -41,6 +41,12 @@ inside the operator and no fallback. Through the registry,
 `kernel_registry.get_op("global_gated_attention")` returns the CUDA backend on NVIDIA, the
 Triton backend on ROCm and the PyTorch reference on CPU.
 
+Split decode groups consecutive sequences into launches of at most 16384
+query/chunk pairs. This caps FP32 partial buffers at 260 MiB per launch.
+The limit excludes outputs, page metadata and allocator rounding. Rows with
+no query do not contribute to the group maximum. Each live row keeps its
+512-key chunks and ascending merge order.
+
 ## Backends
 
 | Backend | Wrapper | Kernels | Notes |
