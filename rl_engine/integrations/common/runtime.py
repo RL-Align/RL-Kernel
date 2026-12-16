@@ -264,8 +264,12 @@ class FrameworkOperatorIntegration:
                 wrong_backends.append(f"{module}={operator['backend_id']}")
             elif _contains_triton(operator):
                 wrong_backends.append(f"{module}=triton")
-            elif _runtime_platform(operator.get("provenance")) not in {"cuda", "rocm"}:
-                wrong_backends.append(f"{module}=non-cuda/rocm")
+            elif _runtime_platform(operator.get("provenance")) not in {
+                "cuda",
+                "rocm",
+                "npu",
+            }:
+                wrong_backends.append(f"{module}=non-cuda/rocm/npu")
         failures: list[str] = []
         if missing_hooks:
             failures.append("missing hooks: " + ", ".join(missing_hooks))
