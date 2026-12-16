@@ -8,6 +8,7 @@ The PyTorch path (torch.matmul) is intentionally NOT tested here: it is the
 non-deterministic reference baseline and would fail batch-invariance by design.
 """
 
+import numpy as np
 import pytest
 import torch
 
@@ -32,6 +33,10 @@ try:
         _device_tree_plan,
         _gfx942_qwen_tree_leaf_config,
         _triton_tree_gemm,
+    )
+    from rl_engine.backends.shared.triton.gemm.det_gemm_fused import (
+        fused_tree_gemm,
+        fused_tree_gemm_eligible,
     )
 
     _HAS_TRITON = True
@@ -166,6 +171,37 @@ def _k_tree_gemm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         return reduce_range(lo, midpoint) + reduce_range(midpoint, hi)
 
     return reduce_range(0, a.size(1))
+
+
+def _k_tree_gemm_sequential(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """Bitwise oracle: FP32 leaves in ascending K order, BF16 tree nodes.
+
+    The fast ``@`` reference above delegates each leaf to cuBLAS, whose
+    reduction order is not part of the deterministic GEMM contract and can
+    differ across devices.  This oracle performs the contract's scalar FP32
+    accumulation explicitly, then rounds once per leaf and once per node.
+    """
+
+    device = a.device
+    a64 = a.detach().float().cpu().numpy().astype(np.float64)
+    b64 = b.detach().float().cpu().numpy().astype(np.float64)
+
+    def reduce_range(lo: int, hi: int) -> torch.Tensor:
+        if hi - lo <= _K_TREE_LEAF:
+            acc = np.zeros((a64.shape[0], b64.shape[1]), dtype=np.float64)
+            for index in range(lo, hi):
+                acc = (
+                    (acc + a64[:, index, None] * b64[None, index, :])
+                    .astype(np.float32)
+                    .astype(np.float64)
+                )
+            return torch.from_numpy(acc.astype(np.float32)).to(torch.bfloat16)
+        midpoint = lo + (hi - lo) // 2
+        left = reduce_range(lo, midpoint)
+        right = reduce_range(midpoint, hi)
+        return (left.float() + right.float()).to(torch.bfloat16)
+
+    return reduce_range(0, a64.shape[1]).to(device)
 
 
 def _balanced_tree_sum(parts: list[torch.Tensor]) -> torch.Tensor:
@@ -589,7 +625,7 @@ def test_triton_ragged_tiles_mask_all_axes():
     out = deterministic_gemm_triton(a, b)
     torch.cuda.synchronize()
     assert tuple(out.shape) == (80, 129)
-    assert torch.equal(out, _k_tree_gemm(a, b))
+    assert torch.equal(out, _k_tree_gemm_sequential(a, b))
     out.backward(_rand(80, 129))
     torch.cuda.synchronize()
     assert torch.isfinite(a.grad).all()
@@ -606,7 +642,7 @@ def test_triton_tree_matches_python_reference_forward_bitwise(shape):
     a = _rand(m_size, k_size)
     b = _rand(k_size, n_size)
 
-    expected = _k_tree_gemm(a, b)
+    expected = _k_tree_gemm_sequential(a, b)
     triton_output = deterministic_gemm_triton(a, b)
 
     assert torch.equal(expected, triton_output), (
@@ -626,11 +662,153 @@ def test_triton_tree_matches_python_reference_backward_bitwise():
     deterministic_gemm_triton(*triton_inputs).backward(grad_output)
 
     expected = (
-        _k_tree_gemm(grad_output, b.t().contiguous()),
-        _k_tree_gemm(a.t().contiguous(), grad_output),
+        _k_tree_gemm_sequential(grad_output, b.t().contiguous()),
+        _k_tree_gemm_sequential(a.t().contiguous(), grad_output),
     )
     for expected_grad, triton_input in zip(expected, triton_inputs, strict=True):
         assert torch.equal(expected_grad, triton_input.grad)
+
+
+@pytest.mark.skipif(not _HAS_TRITON, reason="Triton is unavailable")
+@pytest.mark.skipif(IS_ROCM, reason="the fused schedule is CUDA-only")
+@pytest.mark.parametrize(
+    "shape",
+    (
+        (1, 65, 17),
+        (16, 130, 129),
+        (80, 130, 129),
+        (16, 1024, 2048),
+        (16, 2048, 4096),
+        (64, 4096, 1024),
+        (64, 12288, 256),
+        (64, 14336, 256),
+        (256, 2048, 65536),
+    ),
+)
+def test_triton_fused_tree_matches_legacy_bitwise(shape):
+    """Fusing canonical leaves must not change a single BF16 bit."""
+
+    torch.manual_seed(71)
+    m_size, k_size, n_size = shape
+    a = _rand(m_size, k_size)
+    b = _rand(k_size, n_size)
+
+    # These shapes have fewer than eight canonical leaves, so the fused
+    # schedule must decline them and the comparisons below would be vacuous.
+    fused_declines = shape in {(1, 65, 17), (16, 130, 129), (80, 130, 129)}
+    legacy = _triton_tree_gemm(a, b, fused=False)
+
+    direct_scalar = fused_tree_gemm(a, b, use_dot=False)
+    if fused_declines:
+        assert direct_scalar is None
+        assert fused_tree_gemm(a, b) is None
+        assert not fused_tree_gemm_eligible(a, b, use_dot=False)
+    else:
+        assert direct_scalar is not None
+        assert torch.equal(legacy, direct_scalar), f"scalar fused differs at {shape}"
+        assert fused_tree_gemm_eligible(a, b, use_dot=False)
+
+    auto = _triton_tree_gemm(a, b, fused=True)
+    scalar = _triton_tree_gemm(a, b, fused=True, fused_dot=False)
+    assert torch.equal(legacy, auto), f"auto fused differs at {shape}"
+    assert torch.equal(legacy, scalar), f"scalar fused differs at {shape}"
+
+    if torch.cuda.get_device_capability()[0] == 12:
+        direct_auto = fused_tree_gemm(a, b)
+        if fused_declines:
+            assert direct_auto is None
+        else:
+            assert direct_auto is not None
+            assert torch.equal(legacy, direct_auto)
+            assert fused_tree_gemm_eligible(a, b, use_dot=True)
+        dot = _triton_tree_gemm(a, b, fused=True, fused_dot=True)
+        assert torch.equal(legacy, dot), f"dot fused differs at {shape}"
+
+
+@pytest.mark.skipif(not _HAS_TRITON, reason="Triton is unavailable")
+def test_triton_fused_helpers_reject_k_mismatch():
+    """Direct helpers must not launch a leaf that reads past B's K dimension."""
+
+    a = _rand(4, 256)
+    b = _rand(255, 64)
+    assert not fused_tree_gemm_eligible(a, b, use_dot=False)
+    assert fused_tree_gemm(a, b, use_dot=False) is None
+
+
+@pytest.mark.skipif(not _HAS_TRITON or IS_ROCM, reason="CUDA dot gate")
+def test_triton_forced_dot_rejects_unsupported_device():
+    """Forcing the dot leaf outside SM12x must fail for every K."""
+
+    if torch.cuda.get_device_capability()[0] == 12:
+        pytest.skip("SM12x supports the dot leaf")
+    a = _rand(1, 32)
+    b = _rand(32, 64)
+    with pytest.raises(RuntimeError, match="SM12x"):
+        fused_tree_gemm(a, b, use_dot=True)
+    with pytest.raises(RuntimeError, match="SM12x"):
+        fused_tree_gemm_eligible(a, b, use_dot=True)
+
+
+@pytest.mark.skipif(not _HAS_TRITON, reason="Triton is unavailable")
+@pytest.mark.skipif(IS_ROCM, reason="the fused schedule is CUDA-only")
+def test_triton_fused_wide_b_column_index_does_not_overflow_int32():
+    """K * stride_bk must be widened before the B pointer add."""
+
+    m_size, k_size, n_size = 1, 8192, 262656
+    required = (k_size * n_size + m_size * k_size + m_size * n_size) * 2
+    free, _ = torch.cuda.mem_get_info()
+    if free < required + 2**30:
+        pytest.skip(f"needs {required / 2**30:.1f} GiB free for the wide-B regression")
+
+    a = _rand(m_size, k_size)
+    b = _rand(k_size, n_size)
+    assert fused_tree_gemm_eligible(a, b, use_dot=False)
+    legacy = _triton_tree_gemm(a, b, fused=False)
+    for kwargs in ({}, {"fused_dot": False}):
+        fused = _triton_tree_gemm(a, b, fused=True, **kwargs)
+        assert torch.equal(legacy, fused), f"wide-B fused differs for {kwargs}"
+
+
+@pytest.mark.skipif(not _HAS_TRITON, reason="Triton is unavailable")
+@pytest.mark.skipif(IS_ROCM, reason="the fused schedule is CUDA-only")
+def test_triton_fused_chunks_columns_when_n_exceeds_workspace(monkeypatch):
+    """A single row that exceeds the workspace cap must split columns."""
+
+    from rl_engine.backends.shared.triton.gemm import det_gemm_fused
+
+    monkeypatch.setattr(det_gemm_fused, "_MAX_TREE_WORKSPACE_ELEMENTS", 4096)
+    m_size, k_size, n_size = 4, 1024, 4096
+    a = _rand(m_size, k_size)
+    b = _rand(k_size, n_size)
+    assert fused_tree_gemm_eligible(a, b, use_dot=False)
+    legacy = _triton_tree_gemm(a, b, fused=False)
+    for kwargs in ({}, {"fused_dot": False}):
+        fused = _triton_tree_gemm(a, b, fused=True, **kwargs)
+        assert torch.equal(legacy, fused), f"column chunking differs for {kwargs}"
+
+
+@pytest.mark.skipif(not _HAS_TRITON, reason="Triton is unavailable")
+def test_triton_fused_backward_eligible_case():
+    """Both gradients have eight reduction leaves and can use fusion."""
+
+    torch.manual_seed(72)
+    m_size, k_size, n_size = 256, 64, 256
+    a = _rand(m_size, k_size).requires_grad_(True)
+    b = _rand(k_size, n_size).requires_grad_(True)
+    grad_output = _rand(m_size, n_size)
+
+    deterministic_gemm_triton(a, b).backward(grad_output)
+
+    expected = (
+        _k_tree_gemm_sequential(grad_output, b.detach().t().contiguous()),
+        _k_tree_gemm_sequential(a.detach().t().contiguous(), grad_output),
+    )
+    for expected_grad, actual_grad in zip(expected, (a.grad, b.grad), strict=True):
+        assert torch.equal(expected_grad, actual_grad)
+
+    if not IS_ROCM and torch.cuda.get_device_capability()[0] == 12:
+        assert fused_tree_gemm_eligible(grad_output, b.detach().t().contiguous())
+        assert fused_tree_gemm_eligible(a.detach().t().contiguous(), grad_output)
 
 
 @pytest.mark.skipif(not _HAS_TRITON, reason="Triton is unavailable")
