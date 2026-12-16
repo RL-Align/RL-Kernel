@@ -143,6 +143,11 @@ class AvatarFixture:
     tables: tuple[dict[str, Tensor], ...]
     final_scale: Tensor
     device: torch.device
+    # Optional per-layer placement (Pro only): block ``i`` and its tables live on
+    # ``layer_devices[i]`` and the activations move there before the block runs. Every block is
+    # still computed on one device with the single-GPU arithmetic, so the bytes do not change;
+    # it is how a 266 GB Pro backbone fits on several cards for the row 54 gate.
+    layer_devices: tuple[torch.device, ...] | None = None
 
     @property
     def is_pro(self) -> bool:
@@ -165,6 +170,7 @@ class AvatarFixture:
             self.tables,
             self.final_scale,
             self.device,
+            self.layer_devices,
         )
 
 
@@ -175,17 +181,26 @@ def build_fixture(
     *,
     layer_ids: Sequence[int] | None = None,
     device: torch.device | str = "cpu",
+    layer_devices: Sequence[torch.device | str] | None = None,
 ) -> AvatarFixture:
-    """Precompute timestep embeddings and AdaLN tables on CPU (``precompute_adaln``)."""
+    """Precompute timestep embeddings and AdaLN tables on CPU (``precompute_adaln``).
+
+    ``layer_devices`` (one per block) places each block and its tables on its own device;
+    ``device`` then holds the globals, the final scale and the conditioning inputs.
+    """
     device = torch.device(device)
     ids = tuple(range(len(blocks))) if layer_ids is None else tuple(layer_ids)
+    placed = None if layer_devices is None else tuple(torch.device(d) for d in layer_devices)
+    if placed is not None and len(placed) != len(ids):
+        raise ValueError(f"{len(placed)} layer devices for {len(ids)} blocks")
     cpu_globals = {k: v.detach().cpu() for k, v in globals_.items()}
     emb = timestep_embeddings(cfg, cpu_globals, cfg.numerics.timesteps)
     tables = []
-    for layer, w in zip(ids, blocks):
+    for n, (layer, w) in enumerate(zip(ids, blocks)):
         cpu_w = {k: v.detach().cpu() for k, v in w.items() if "adamod" in k}
         t = modulation_tables(cfg, cpu_w, emb, last=layer == cfg.num_layers - 1)
-        tables.append({k: v.to(device) for k, v in t.items()})
+        tdev = device if placed is None else placed[n]
+        tables.append({k: v.to(tdev) for k, v in t.items()})
     final_scale = ops.final_scale_table(
         emb,
         cpu_globals["final_layer.adaln_modulation.1.weight"],
@@ -194,11 +209,15 @@ def build_fixture(
     return AvatarFixture(
         cfg,
         ids,
-        tuple({k: v.to(device) for k, v in w.items()} for w in blocks),
+        tuple(
+            {k: v.to(device if placed is None else placed[n]) for k, v in w.items()}
+            for n, w in enumerate(blocks)
+        ),
         {k: v.to(device) for k, v in globals_.items()},
         tuple(tables),
         final_scale,
         device,
+        placed,
     )
 
 
@@ -401,23 +420,40 @@ class _Session:
         currents: list[tuple[Tensor, Tensor, Tensor, Tensor]] = []
         new_caption: list[tuple[Tensor, Tensor]] = []
         new_refs: list[tuple[Tensor, Tensor]] = []
+        pos_by_device = {fx.device: pos}
         for i, (layer, w, tables) in enumerate(zip(fx.layer_ids, fx.blocks, fx.tables)):
-            out = pro_avatar_block(
-                cfg,
-                w,
-                layer,
-                tables,
-                x,
-                audio,
-                refs,
-                caption,
-                step,
-                pos,
-                self.cache.pro_history(i),  # type: ignore[arg-type]
-                caption_kv=None if caption_kv is None else caption_kv[i],
-                reference_kv=None if reference_kv is None else reference_kv[i],
-                kernels=self.kernels,
-            )
+            dev = fx.device if fx.layer_devices is None else fx.layer_devices[i]
+            if dev != x.device:
+                x, audio, refs = x.to(dev), audio.to(dev), refs.to(dev)
+                caption = None if caption is None else caption.to(dev)
+            if dev not in pos_by_device:
+                pos_by_device[dev] = avatar_positions(
+                    cfg,
+                    frames=frames,
+                    grid=inputs.grid,
+                    past_frames=self.cache.past_frames,
+                    past_audio=self.cache.past_audio,
+                    audio_tokens=len(audio),
+                    reference_grids=computed_refs.grids if computed_refs is not None else (),
+                    device=dev,
+                )
+            with torch.cuda.device(dev) if dev.type == "cuda" else contextlib.nullcontext():
+                out = pro_avatar_block(
+                    cfg,
+                    w,
+                    layer,
+                    tables,
+                    x,
+                    audio,
+                    refs,
+                    caption,
+                    step,
+                    pos_by_device[dev],
+                    self.cache.pro_history(i),  # type: ignore[arg-type]
+                    caption_kv=None if caption_kv is None else caption_kv[i],
+                    reference_kv=None if reference_kv is None else reference_kv[i],
+                    kernels=self.kernels,
+                )
             x, audio, refs, caption = out.video, out.audio, out.refs, out.caption
             currents.append(out.current)
             if out.caption_kv is not None:
@@ -437,7 +473,7 @@ class _Session:
             self.cond.store_references(
                 computed_refs, [(k.detach(), v.detach()) for k, v in new_refs]
             )
-        velocity = final_layer(cfg, fx.globals, fx.final_scale, x, step).float()
+        velocity = final_layer(cfg, fx.globals, fx.final_scale, x.to(fx.device), step).float()
         return velocity, currents
 
     # .................................................................. Mini
