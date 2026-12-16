@@ -196,6 +196,11 @@ class ReplayProvider:
                 raise ProviderError(f"{key}: the base weight must be frozen under an adapter")
         self._by_key = by_key
 
+    @property
+    def trace_version(self) -> int | None:
+        """Adapter version of the last :meth:`rollout` (``None`` before one ran)."""
+        return self._trace_version
+
     def parameters(self) -> list[Tensor]:
         """Trainable leaves: the adapter's tensors, or the base weights without an adapter."""
         if self.adapter is not None:
