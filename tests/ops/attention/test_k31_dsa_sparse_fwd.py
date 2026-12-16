@@ -1,0 +1,439 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+"""Kimi-K3.1 strict DSA sparse attention forward (RFC #924 item 17).
+
+Two orthogonal properties, both asserted bit for bit (``torch.equal`` on FP32 outputs):
+
+* correctness: the gather golden equals the explicit one-hot masked reference (which never
+  indexes with the top-k ids), and the CUDA kernel equals the golden evaluated on the GPU;
+  an FP64 dense masked softmax bounds the semantics at tolerance;
+* invariance: a row's bits do not depend on the batch, its position, the padding width, the
+  key-table capacity or unselected key rows, and prefill equals token-by-token decode.
+
+CPU tests run the PyTorch golden; the ``cuda`` class needs a GPU and builds the kernel
+(``rl_engine._C`` or a JIT build of ``csrc/cuda/attention/k31_dsa_sparse_fwd.cu``).
+"""
+
+from __future__ import annotations
+
+import math
+
+import pytest
+import torch
+
+from rl_engine.ops.attention.k31_dsa_sparse_fwd import dsa_sparse_attention_fwd, latent_kv
+from rl_engine.reference.attention.dsa_sparse_attention import (
+    dsa_sparse_attention_dense_fp64,
+    dsa_sparse_attention_golden,
+    dsa_sparse_attention_masked_reference,
+    tree_sum,
+)
+
+#: K3.1 MLA geometry: 128 NoPE + 64 RoPE query/key dims, 128 value dims, 512 latent rank.
+QK_NOPE, QK_ROPE, V_HEAD, KV_LORA = 128, 64, 128, 512
+SCALE = (QK_NOPE + QK_ROPE) ** -0.5
+TOPK = 2048
+
+
+def _gen(seed: int) -> torch.Generator:
+    return torch.Generator().manual_seed(seed)
+
+
+def _tables(s_kv, hkv, dq, dv, dtype, seed, device="cpu"):
+    g = _gen(seed)
+    k = torch.randn(s_kv, hkv, dq, generator=g).to(dtype).to(device)
+    v = torch.randn(s_kv, hkv, dv, generator=g).to(dtype).to(device)
+    return k, v
+
+
+def _queries(t_len, heads, dq, dtype, seed, device="cpu"):
+    return torch.randn(t_len, heads, dq, generator=_gen(seed)).to(dtype).to(device)
+
+
+def _random_ids(t_len, s_kv, k_sel, seed, n_valid=None):
+    """Distinct ids per row in random (non-sorted) slot order, ``-1`` padding after n_valid."""
+    g = _gen(seed)
+    rows = []
+    for t in range(t_len):
+        n = k_sel if n_valid is None else n_valid[t]
+        ids = torch.full((k_sel,), -1, dtype=torch.int32)
+        ids[:n] = torch.randperm(s_kv, generator=g)[:n].to(torch.int32)
+        rows.append(ids)
+    return torch.stack(rows)
+
+
+def _stable_topk_ids(scores: torch.Tensor, ends: torch.Tensor, k_sel: int) -> torch.Tensor:
+    """Stand-in for the item 16 selection: score descending, ties by ascending id, keys in
+    ``[0, end)``, ``-1`` padded."""
+    t_len, s_kv = scores.shape
+    out = torch.full((t_len, k_sel), -1, dtype=torch.int32)
+    for t in range(t_len):
+        e = int(ends[t])
+        order = torch.sort(scores[t, :e], descending=True, stable=True).indices[:k_sel]
+        out[t, : order.numel()] = order.to(torch.int32)
+    return out
+
+
+def _bits_equal(a: torch.Tensor, b: torch.Tensor) -> bool:
+    return a.dtype == b.dtype and a.shape == b.shape and torch.equal(a.view(-1), b.view(-1))
+
+
+def _assert_same(a, b):
+    (o1, l1), (o2, l2) = a, b
+    assert _bits_equal(o1, o2), f"o differs: max |diff| {(o1 - o2).abs().max().item()}"
+    assert _bits_equal(l1, l2), f"lse differs: max |diff| {(l1 - l2).abs().max().item()}"
+
+
+def _golden(q, k, v, idx, scale=SCALE):
+    return dsa_sparse_attention_golden(q, k, v, idx, scale=scale)
+
+
+# --------------------------------------------------------------------------- CPU (golden)
+
+LAYOUTS = [
+    pytest.param(4, QK_NOPE + QK_ROPE, V_HEAD, id="nonabsorbed"),
+    pytest.param(1, KV_LORA + QK_ROPE, KV_LORA, id="absorbed-latent"),
+]
+
+
+class TestGoldenVsMaskedReference:
+    @pytest.mark.parametrize("hkv,dq,dv", LAYOUTS)
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+    def test_bitwise_equal_on_reduced_fixture(self, hkv, dq, dv, dtype):
+        heads, s_kv, k_sel, t_len = 4, 192, 48, 6
+        q = _queries(t_len, heads, dq, dtype, 1)
+        k, v = _tables(s_kv, hkv, dq, dv, dtype, 2)
+        idx = _random_ids(t_len, s_kv, k_sel, 3, n_valid=[48, 30, 1, 47, 17, 0])
+        out = _golden(q, k, v, idx)
+        _assert_same(out, dsa_sparse_attention_masked_reference(q, k, v, idx, scale=SCALE))
+
+    @pytest.mark.parametrize("hkv,dq,dv", LAYOUTS)
+    def test_close_to_fp64_dense_masked_softmax(self, hkv, dq, dv):
+        heads, s_kv, k_sel, t_len = 4, 160, 40, 5
+        q = _queries(t_len, heads, dq, torch.bfloat16, 4)
+        k, v = _tables(s_kv, hkv, dq, dv, torch.bfloat16, 5)
+        idx = _random_ids(t_len, s_kv, k_sel, 6, n_valid=[40, 33, 2, 40, 9])
+        o, lse = _golden(q, k, v, idx)
+        od, ld = dsa_sparse_attention_dense_fp64(q, k, v, idx, scale=SCALE)
+        torch.testing.assert_close(o.double(), od, rtol=1e-5, atol=2e-6)
+        torch.testing.assert_close(lse.double(), ld, rtol=1e-6, atol=2e-6)
+
+    def test_empty_row_is_zero_and_minus_inf(self):
+        q = _queries(2, 2, 64, torch.bfloat16, 7)
+        k, v = _tables(16, 2, 64, 32, torch.bfloat16, 8)
+        idx = torch.full((2, 8), -1, dtype=torch.int32)
+        idx[1, :3] = torch.tensor([4, 0, 9])
+        o, lse = _golden(q, k, v, idx)
+        assert torch.equal(o[0], torch.zeros_like(o[0]))
+        assert torch.isneginf(lse[0]).all()
+        assert torch.isfinite(o[1]).all() and torch.isfinite(lse[1]).all()
+
+    def test_tree_sum_is_fold_halves(self):
+        x = torch.tensor([1.0, 2.0**-24, 2.0**-24, -1.0, 3.0], dtype=torch.float32)
+        # pad to 8: ((x0+x4)+(x2+0)) + ((x1+0)+(x3+0))
+        a = (x[0] + x[4]) + x[2]
+        b = x[1] + x[3]
+        assert tree_sum(x, 0).item() == (a + b).item()
+
+
+class TestGoldenInvariance:
+    def _fixture(self, seed=10, t_len=8, heads=4, hkv=4, dq=192, dv=128, s_kv=256, k_sel=64):
+        q = _queries(t_len, heads, dq, torch.bfloat16, seed)
+        k, v = _tables(s_kv, hkv, dq, dv, torch.bfloat16, seed + 1)
+        idx = _random_ids(t_len, s_kv, k_sel, seed + 2)
+        return q, k, v, idx
+
+    def test_batch_and_row_position_invariance(self):
+        q, k, v, idx = self._fixture()
+        full = _golden(q, k, v, idx)
+        for t in range(q.shape[0]):
+            single = _golden(q[t : t + 1], k, v, idx[t : t + 1])
+            _assert_same((full[0][t : t + 1], full[1][t : t + 1]), single)
+        perm = torch.randperm(q.shape[0], generator=_gen(11))
+        shuffled = _golden(q[perm], k, v, idx[perm])
+        _assert_same((full[0][perm], full[1][perm]), shuffled)
+
+    @pytest.mark.parametrize("chunk", [1, 3, 64])
+    def test_chunking_changes_no_bit(self, chunk):
+        q, k, v, idx = self._fixture()
+        _assert_same(
+            _golden(q, k, v, idx),
+            dsa_sparse_attention_golden(q, k, v, idx, scale=SCALE, chunk=chunk),
+        )
+
+    def test_padding_width_and_holes(self):
+        q, k, v, _ = self._fixture()
+        ids = _random_ids(q.shape[0], k.shape[0], 40, 12)
+        narrow = _golden(q, k, v, ids)
+        for width in (41, 64, 100, TOPK):
+            wide = torch.full((q.shape[0], width), -1, dtype=torch.int32)
+            wide[:, :40] = ids
+            _assert_same(narrow, _golden(q, k, v, wide))
+        # holes: padding interleaved anywhere in the slot axis only drops those slots
+        holes = torch.full((q.shape[0], 64), -1, dtype=torch.int32)
+        holes[:, ::2][:, :32] = ids[:, :32]
+        compact = ids[:, :32]
+        o_h, l_h = _golden(q, k, v, holes)
+        o_c, l_c = _golden(q, k, v, compact)
+        _assert_same((o_h, l_h), dsa_sparse_attention_masked_reference(q, k, v, holes, scale=SCALE))
+        torch.testing.assert_close(o_h, o_c, rtol=1e-6, atol=1e-6)
+
+    def test_key_table_capacity_and_unselected_rows(self):
+        q, k, v, idx = self._fixture()
+        base = _golden(q, k, v, idx)
+        cap = k.shape[0] + 77
+        k2 = torch.full((cap, *k.shape[1:]), float("nan"), dtype=k.dtype)
+        v2 = torch.full((cap, *v.shape[1:]), float("nan"), dtype=v.dtype)
+        used = torch.unique(idx[idx >= 0].long())
+        k2[used], v2[used] = k[used], v[used]
+        _assert_same(base, _golden(q, k2, v2, idx))
+
+    def test_slot_order_is_part_of_the_contract(self):
+        q, k, v, idx = self._fixture(k_sel=64)
+        perm = torch.randperm(idx.shape[1], generator=_gen(13))
+        o1, l1 = _golden(q, k, v, idx)
+        o2, l2 = _golden(q, k, v, idx[:, perm])
+        _assert_same(
+            (o2, l2), dsa_sparse_attention_masked_reference(q, k, v, idx[:, perm], scale=SCALE)
+        )
+        torch.testing.assert_close(o1, o2, rtol=1e-6, atol=1e-6)
+
+
+class TestTiesAndPadding:
+    def test_tied_scores_pick_by_content(self):
+        """Two ids with identical K/V rows (an indexer tie): either id gives the same bits."""
+        q = _queries(3, 4, 192, torch.bfloat16, 20)
+        k, v = _tables(64, 4, 192, 128, torch.bfloat16, 21)
+        k[40], v[40] = k[7], v[7]
+        idx = _random_ids(3, 64, 16, 22)
+        idx[:, 5] = 7
+        idx = torch.where((idx == 40) & (torch.arange(16) != 5), torch.full_like(idx, -1), idx)
+        alt = idx.clone()
+        alt[:, 5] = 40
+        _assert_same(_golden(q, k, v, idx), _golden(q, k, v, alt))
+
+    def test_all_scores_tied(self):
+        """q = 0 makes every score 0: p = 1 per valid slot, o = tree mean of the V rows."""
+        q = torch.zeros(2, 2, 64, dtype=torch.bfloat16)
+        k, v = _tables(32, 2, 64, 16, torch.bfloat16, 23)
+        idx = _random_ids(2, 32, 12, 24, n_valid=[12, 5])
+        o, lse = _golden(q, k, v, idx)
+        for t, n in enumerate((12, 5)):
+            ids = idx[t, :n].long()
+            num = tree_sum(v[ids].float(), 0)
+            assert _bits_equal(o[t], num / float(n))
+            assert _bits_equal(lse[t], torch.full((2,), math.log(n), dtype=torch.float32))
+
+    def test_stable_topk_ties_with_padding(self):
+        """Tied indexer scores, causal ends shorter than K: -1 padding, ties by ascending id."""
+        t_len, s_kv = 4, 64
+        scores = torch.randint(0, 3, (t_len, s_kv), generator=_gen(25)).float()
+        ends = torch.tensor([5, 20, 64, 1])
+        idx = _stable_topk_ids(scores, ends, 32)
+        assert (idx[0, 5:] == -1).all() and (idx[3, 1:] == -1).all()
+        q = _queries(t_len, 4, 192, torch.bfloat16, 26)
+        k, v = _tables(s_kv, 4, 192, 128, torch.bfloat16, 27)
+        _assert_same(
+            _golden(q, k, v, idx), dsa_sparse_attention_masked_reference(q, k, v, idx, scale=SCALE)
+        )
+
+
+class TestLongContextSelection:
+    def test_more_than_2048_valid_keys(self):
+        """One sequence with 4096 valid history keys; top-2048 from it reaches ids >= 2048."""
+        s_kv, t_len, heads = 4096, 2, 2
+        q = _queries(t_len, heads, 192, torch.bfloat16, 30)
+        k, v = _tables(s_kv, heads, 192, 128, torch.bfloat16, 31)
+        scores = torch.randn(t_len, s_kv, generator=_gen(32))
+        idx = _stable_topk_ids(scores, torch.tensor([s_kv, 3000]), TOPK)
+        assert (idx >= 0).all() and int(idx.max()) >= 2048 and idx.shape[1] == TOPK
+        out = _golden(q, k, v, idx)
+        _assert_same(out, dsa_sparse_attention_masked_reference(q, k, v, idx, scale=SCALE))
+        od, ld = dsa_sparse_attention_dense_fp64(q, k, v, idx, scale=SCALE)
+        torch.testing.assert_close(out[0].double(), od, rtol=1e-5, atol=2e-6)
+
+
+def _causal_case(seq, heads, hkv, dq, dv, k_sel, seed):
+    q = _queries(seq, heads, dq, torch.bfloat16, seed)
+    k, v = _tables(seq, hkv, dq, dv, torch.bfloat16, seed + 1)
+    scores = torch.randn(seq, seq, generator=_gen(seed + 2))
+    idx = _stable_topk_ids(scores, torch.arange(1, seq + 1), k_sel)
+    return q, k, v, idx
+
+
+def _decode_loop(fwd, q, k, v, idx, capacity):
+    """Token-by-token decode over a growing cache buffer of fixed capacity (NaN beyond)."""
+    kc = torch.full((capacity, *k.shape[1:]), float("nan"), dtype=k.dtype, device=k.device)
+    vc = torch.full((capacity, *v.shape[1:]), float("nan"), dtype=v.dtype, device=v.device)
+    outs, lses = [], []
+    for t in range(q.shape[0]):
+        kc[t], vc[t] = k[t], v[t]
+        o, lse = fwd(q[t : t + 1], kc, vc, idx[t : t + 1])
+        outs.append(o)
+        lses.append(lse)
+    return torch.cat(outs), torch.cat(lses)
+
+
+class TestPrefillDecode:
+    @pytest.mark.parametrize("hkv,dq,dv", LAYOUTS)
+    def test_prefill_equals_decode(self, hkv, dq, dv):
+        q, k, v, idx = _causal_case(24, 4, hkv, dq, dv, 16, 40)
+        prefill = _golden(q, k, v, idx)
+        decode = _decode_loop(_golden, q, k, v, idx, capacity=40)
+        _assert_same(prefill, decode)
+
+
+class TestLatentAndValidation:
+    def test_latent_views_equal_copies(self):
+        latent = torch.randn(64, KV_LORA + QK_ROPE, generator=_gen(50)).bfloat16()
+        k, v = latent_kv(latent)
+        assert k.shape == (64, 1, 576) and v.shape == (64, 1, 512)
+        assert v.data_ptr() == latent.data_ptr() and v.stride(0) == 576
+        q = _queries(3, 8, 576, torch.bfloat16, 51)
+        idx = _random_ids(3, 64, 16, 52)
+        _assert_same(_golden(q, k, v, idx), _golden(q, k.contiguous(), v.contiguous(), idx))
+        with torch.no_grad():
+            _assert_same(
+                dsa_sparse_attention_fwd(q, k, v, idx, scale=SCALE, impl="golden"),
+                _golden(q, k, v, idx),
+            )
+
+    def test_fail_closed(self):
+        q = _queries(2, 2, 64, torch.bfloat16, 53)
+        k, v = _tables(16, 2, 64, 32, torch.bfloat16, 54)
+        idx = _random_ids(2, 16, 4, 55)
+        run = dict(scale=SCALE, impl="golden")
+        with pytest.raises(ValueError, match="outside"):
+            dsa_sparse_attention_fwd(q, k, v, torch.full_like(idx, 16), **run)
+        with pytest.raises(ValueError, match="outside"):
+            dsa_sparse_attention_fwd(q, k, v, torch.full_like(idx, -2), **run)
+        with pytest.raises(ValueError, match="integer"):
+            dsa_sparse_attention_fwd(q, k, v, idx.float(), **run)
+        with pytest.raises(ValueError, match="unknown impl"):
+            dsa_sparse_attention_fwd(q, k, v, idx, scale=SCALE, impl="triton")
+        with pytest.raises(ValueError, match="share"):
+            dsa_sparse_attention_fwd(q, k.float(), v, idx, **run)
+        with pytest.raises(ValueError, match="multiple"):
+            dsa_sparse_attention_fwd(q[:, :1].expand(2, 3, 64), k, v, idx, **run)
+        qg = q.float().requires_grad_()
+        with pytest.raises(RuntimeError, match="forward-only"):
+            dsa_sparse_attention_fwd(qg, k.float(), v.float(), idx, **run)
+        if not torch.cuda.is_available():
+            with pytest.raises(ValueError, match="CUDA"):
+                dsa_sparse_attention_fwd(q, k, v, idx, scale=SCALE)
+
+
+# --------------------------------------------------------------------------- CUDA kernel
+
+requires_cuda = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None, reason="needs a CUDA GPU"
+)
+
+
+def _cuda(q, k, v, idx, scale=SCALE):
+    return dsa_sparse_attention_fwd(q, k, v, idx, scale=scale, impl="cuda")
+
+
+def _cuda_golden(q, k, v, idx, scale=SCALE):
+    return dsa_sparse_attention_golden(q, k, v, idx, scale=scale, chunk=2)
+
+
+@requires_cuda
+class TestCudaKernel:
+    @pytest.mark.parametrize("hkv,dq,dv", LAYOUTS)
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+    def test_bitwise_vs_golden_and_masked_reference(self, hkv, dq, dv, dtype):
+        heads, s_kv, k_sel, t_len = 4, 300, 96, 6
+        q = _queries(t_len, heads, dq, dtype, 60, "cuda")
+        k, v = _tables(s_kv, hkv, dq, dv, dtype, 61, "cuda")
+        idx = _random_ids(t_len, s_kv, k_sel, 62, n_valid=[96, 50, 1, 95, 7, 0]).cuda()
+        out = _cuda(q, k, v, idx)
+        _assert_same(out, _cuda_golden(q, k, v, idx))
+        _assert_same(out, dsa_sparse_attention_masked_reference(q, k, v, idx, scale=SCALE))
+
+    @pytest.mark.parametrize(
+        "dq,dv,k_sel", [(16, 8, 5), (72, 40, 100), (128, 512, 33), (1000, 64, 8)]
+    )
+    def test_odd_shapes(self, dq, dv, k_sel):
+        q = _queries(3, 2, dq, torch.bfloat16, 63, "cuda")
+        k, v = _tables(128, 2, dq, dv, torch.bfloat16, 64, "cuda")
+        idx = _random_ids(3, 128, k_sel, 65).cuda()
+        _assert_same(_cuda(q, k, v, idx, 0.1), _cuda_golden(q, k, v, idx, 0.1))
+
+    def test_k31_shape_top2048_over_4096_valid_keys(self):
+        s_kv, t_len, heads = 4096, 4, 8
+        q = _queries(t_len, heads, 192, torch.bfloat16, 66, "cuda")
+        k, v = _tables(s_kv, heads, 192, 128, torch.bfloat16, 67, "cuda")
+        scores = torch.randn(t_len, s_kv, generator=_gen(68))
+        idx = _stable_topk_ids(scores, torch.tensor([4096, 4096, 3000, 2049]), TOPK).cuda()
+        assert int(idx.max()) >= 2048
+        out = _cuda(q, k, v, idx)
+        _assert_same(out, _cuda_golden(q, k, v, idx))
+        _assert_same(out, dsa_sparse_attention_masked_reference(q, k, v, idx, scale=SCALE))
+
+    def test_absorbed_latent_views(self):
+        latent = torch.randn(4096, KV_LORA + QK_ROPE, generator=_gen(69)).bfloat16().cuda()
+        k, v = latent_kv(latent)
+        q = _queries(3, 16, 576, torch.bfloat16, 70, "cuda")
+        idx = _stable_topk_ids(
+            torch.randn(3, 4096, generator=_gen(71)), torch.tensor([4096] * 3), TOPK
+        ).cuda()
+        out = _cuda(q, k, v, idx)
+        _assert_same(out, _cuda_golden(q, k, v, idx))
+        _assert_same(out, _cuda(q, k.contiguous(), v.contiguous(), idx))
+
+    def test_batch_row_and_capacity_invariance(self):
+        heads, s_kv, k_sel, t_len = 8, 512, 256, 12
+        q = _queries(t_len, heads, 192, torch.bfloat16, 72, "cuda")
+        k, v = _tables(s_kv, heads, 192, 128, torch.bfloat16, 73, "cuda")
+        idx = _random_ids(t_len, s_kv, k_sel, 74, n_valid=[256, 3, 200] * 4).cuda()
+        full = _cuda(q, k, v, idx)
+        for t in range(t_len):
+            _assert_same(
+                (full[0][t : t + 1], full[1][t : t + 1]), _cuda(q[t : t + 1], k, v, idx[t : t + 1])
+            )
+        perm = torch.randperm(t_len, generator=_gen(75)).cuda()
+        _assert_same((full[0][perm], full[1][perm]), _cuda(q[perm], k, v, idx[perm]))
+        big = torch.cat([q, q, q])
+        bo, bl = _cuda(big, k, v, torch.cat([idx, idx, idx]))
+        _assert_same(full, (bo[t_len : 2 * t_len], bl[t_len : 2 * t_len]))
+        # poisoned unselected rows and a larger table: the kernel reads only selected rows
+        cap = s_kv + 123
+        k2 = torch.full((cap, heads, 192), float("nan"), dtype=k.dtype, device="cuda")
+        v2 = torch.full((cap, heads, 128), float("nan"), dtype=v.dtype, device="cuda")
+        used = torch.unique(idx[idx >= 0].long())
+        k2[used], v2[used] = k[used], v[used]
+        _assert_same(full, _cuda(q, k2, v2, idx))
+        # padding width
+        wide = torch.full((t_len, TOPK), -1, dtype=torch.int32, device="cuda")
+        wide[:, :k_sel] = idx
+        _assert_same(full, _cuda(q, k, v, wide))
+        # strided query rows
+        qs = torch.cat([q, q], dim=-1)[..., :192]
+        _assert_same(full, _cuda(qs, k, v, idx))
+        # run to run
+        _assert_same(full, _cuda(q, k, v, idx))
+
+    @pytest.mark.parametrize("hkv,dq,dv", LAYOUTS)
+    def test_prefill_equals_decode(self, hkv, dq, dv):
+        q, k, v, idx = _causal_case(48, 8, hkv, dq, dv, 32, 76)
+        q, k, v, idx = q.cuda(), k.cuda(), v.cuda(), idx.cuda()
+        prefill = _cuda(q, k, v, idx)
+        _assert_same(prefill, _decode_loop(_cuda, q, k, v, idx, capacity=64))
+        _assert_same(prefill, _cuda_golden(q, k, v, idx))
+
+    def test_ties_and_empty_rows(self):
+        q = torch.zeros(3, 4, 192, dtype=torch.bfloat16, device="cuda")
+        q[2] = _queries(1, 4, 192, torch.bfloat16, 77, "cuda")[0]
+        k, v = _tables(64, 4, 192, 128, torch.bfloat16, 78, "cuda")
+        k[40], v[40] = k[7], v[7]
+        idx = _random_ids(3, 64, 32, 79, n_valid=[32, 0, 20]).cuda()
+        idx[2, 3] = 7
+        alt = idx.clone()
+        alt[2, 3] = 40
+        idx[2, 4:20] = torch.where(idx[2, 4:20] == 40, 41, idx[2, 4:20])
+        alt[2, 4:20] = idx[2, 4:20]
+        o, lse = _cuda(q, k, v, idx)
+        _assert_same((o, lse), _cuda_golden(q, k, v, idx))
+        assert torch.equal(o[1], torch.zeros_like(o[1])) and torch.isneginf(lse[1]).all()
+        _assert_same((o[2:], lse[2:]), _cuda(q[2:], k, v, alt[2:]))

@@ -758,6 +758,9 @@ def stable_topk_per_row_out(
     top_k: int,
     threads: int = 0,
 ) -> None: ...
+def k31_dsa_sparse_fwd(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, idx: torch.Tensor, scale: float
+) -> list[torch.Tensor]: ...
 def silu_and_mul_clamp_quant_forward(
     z: torch.Tensor, limit: float, scale_ue8m0: bool, write_h: bool
 ) -> list[torch.Tensor]: ...

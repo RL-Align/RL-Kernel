@@ -748,6 +748,9 @@ void situ_glu_fwd_cuda(torch::Tensor x, std::optional<torch::Tensor> w, double b
 void situ_glu_bwd_cuda(torch::Tensor x, std::optional<torch::Tensor> w, torch::Tensor dout,
                        double beta, double linear_beta, torch::Tensor dx,
                        std::optional<torch::Tensor> dw);
+// Kimi-K3.1 strict DSA sparse attention forward (csrc/cuda/attention/k31_dsa_sparse_fwd.cu)
+std::vector<torch::Tensor> k31_dsa_sparse_fwd(torch::Tensor q, torch::Tensor k, torch::Tensor v,
+                                              torch::Tensor idx, double scale);
 #endif
 
 // PyBind11 Module Registration
@@ -874,6 +877,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("situ_glu_bwd", &situ_glu_bwd_cuda, "Strict SiTU-GLU backward (situ-glu-cuda-v1)",
           py::arg("x"), py::arg("w"), py::arg("dout"), py::arg("beta"), py::arg("linear_beta"),
           py::arg("dx"), py::arg("dw"));
+    m.def("k31_dsa_sparse_fwd", &k31_dsa_sparse_fwd,
+          "Kimi-K3.1 strict DSA sparse attention forward (k31-sparse-attn-tree-fp32-v1): "
+          "returns (o fp32 [T,H,Dv], lse fp32 [T,H])",
+          py::arg("q"), py::arg("k"), py::arg("v"), py::arg("idx"), py::arg("scale"));
     m.def("k31_lora_epilogue_add", &k31_lora_epilogue_add_cuda,
           "Kimi-K3.1 fused unmerged LoRA epilogue: BF16(FP32(y_base) + scale * delta)");
     m.def("k31_grouped_expert_lora_down", &k31_grouped_expert_lora_down_cuda,
