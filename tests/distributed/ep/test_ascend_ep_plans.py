@@ -1057,6 +1057,96 @@ def test_gloo_post_exchange_rejection_and_retry(fault: str, expected: str) -> No
     mp.spawn(_gloo_post_exchange_worker, args=(_find_free_port(), fault, expected), nprocs=2)
 
 
+class _CountingGlooTransport(TorchDistributedEPTransport):
+    """Test-only transport counting all_to_all_v completions for post-exchange fault injection."""
+
+    def __init__(self) -> None:
+        super().__init__(device="cpu")
+        self.a2a_calls = 0
+
+    def all_to_all_v(self, send_buf, send_counts, recv_counts):
+        out = super().all_to_all_v(send_buf, send_counts, recv_counts)
+        self.a2a_calls += 1
+        return out
+
+
+def _gloo_plan_finalization_runtime_error_worker(rank: int, port: int) -> None:
+    """Unilateral RuntimeError in plan finalization on rank 1 fails closed on both ranks."""
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=3),
+    )
+    try:
+        tr = _CountingGlooTransport()
+        topo = EPTopology.contiguous(4, 2, rank)
+        ids = torch.tensor([[0, 3], [2, 1]], dtype=torch.int64)
+        w = torch.tensor([[0.6, 0.4], [0.3, 0.7]], dtype=torch.float32)
+        h = torch.tensor(
+            [[1.0 + rank, 2.0 + rank], [3.0 + rank, 4.0 + rank]], dtype=torch.float32
+        )
+        expert_fn = _make_expert_fn(4, 2, seed=99)
+
+        orig_bincount = torch.bincount
+        injected = False
+
+        def _failing_bincount(*args, **kwargs):
+            nonlocal injected
+            if rank == 1 and tr.a2a_calls == 1 and not injected:
+                injected = True
+                raise RuntimeError("injected plan finalization runtime error")
+            return orig_bincount(*args, **kwargs)
+
+        torch.bincount = _failing_bincount
+        try:
+            t0 = time.monotonic()
+            with pytest.raises(EPPlanError, match="rank 1: saved_plan_invariant_violation") as exc:
+                build_ep_dispatch_plan(
+                    topo,
+                    ids,
+                    topk_weights=w,
+                    hidden_dim=2,
+                    dtype=torch.float32,
+                    transport=tr,
+                )
+            assert time.monotonic() - t0 < 2.0
+            if rank == 1:
+                assert "injected plan finalization runtime error" in str(exc.value)
+        finally:
+            torch.bincount = orig_bincount
+
+        assert tr.a2a_calls == 1
+        if rank == 1:
+            assert injected
+
+        # Subsequent valid build + full roundtrip on the same process group must succeed cleanly.
+        plan = build_ep_dispatch_plan(
+            topo, ids, topk_weights=w, hidden_dim=2, dtype=torch.float32, transport=tr
+        )
+        disp = dispatch(plan, h, tr)
+        out = return_and_combine(
+            plan, apply_local_experts(disp, expert_fn), ids, w, transport=tr
+        )
+        golden = reference_single_device_moe_forward(h, ids, w, None, expert_fn)
+        _assert_bitwise_equal(out, golden)
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.ws2
+@pytest.mark.skipif(_EXTERNAL_WORLD_SIZE != 1, reason="this test spawns its own processes")
+def test_gloo_plan_finalization_runtime_error_aborts_both_ranks_and_retries() -> None:
+    mp.spawn(
+        _gloo_plan_finalization_runtime_error_worker,
+        args=(_find_free_port(),),
+        nprocs=2,
+        join=True,
+    )
+
+
 class _SlotCaptureCombine(DefaultFixedSlotCombineAdapter):
     def __init__(self) -> None:
         self.slots: torch.Tensor | None = None
