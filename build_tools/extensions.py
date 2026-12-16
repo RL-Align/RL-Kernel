@@ -402,19 +402,32 @@ def get_extensions():
                 if "-lcuda" not in extra_link_args:
                     extra_link_args.append("-lcuda")
 
-            # det_gemm SM90 (mma.sync + TMA) path: independent of the fused_logp
-            # SM90 sources, which currently fail ptxas on CUDA 12.4 (shared::cta in
-            # the shared tma_utils.cuh). det_gemm uses its own gemm/det_gemm_tma.cuh.
-            enable_det_gemm_sm90 = os.environ.get("KERNEL_ALIGN_DET_GEMM_SM90") == "1"
-            if enable_det_gemm_sm90:
+            # det_gemm tensor-core (TMA + warp-level mma.sync) path. Builds for
+            # SM90, SM100 and SM120 (TMA + mma.sync are available on all three).
+            # Opt-in via KERNEL_ALIGN_DET_GEMM_TC (KERNEL_ALIGN_DET_GEMM_SM90 is
+            # kept as a backward-compatible alias). It uses a det_gemm-specific
+            # macro so enabling it does not also compile the SM90 code paths in
+            # the MoE sources. Independent of the fused_logp SM90 bundle (which
+            # currently fails ptxas on CUDA 12.4 due to shared::cta in
+            # tma_utils.cuh); det_gemm has its own gemm/det_gemm_tma.cuh.
+            enable_det_gemm_tc = (
+                os.environ.get("KERNEL_ALIGN_DET_GEMM_TC") == "1"
+                or os.environ.get("KERNEL_ALIGN_DET_GEMM_SM90") == "1"
+            )
+            if enable_det_gemm_tc:
+                if cc_major < 9:
+                    raise RuntimeError(
+                        "KERNEL_ALIGN_DET_GEMM_TC=1 requires an SM90+ (Hopper/Blackwell) "
+                        f"build target, got compute capability {cc_major}.{cc_minor}"
+                    )
                 tma_arch = f"{cc_major}{cc_minor}a"
                 arch_flag = f"-gencode=arch=compute_{tma_arch},code=sm_{tma_arch}"
                 if arch_flag not in nvcc_flags:
                     nvcc_flags.append(arch_flag)
                 if "-lcuda" not in extra_link_args:
                     extra_link_args.append("-lcuda")
-                nvcc_flags.append("-DRL_KERNEL_ENABLE_SM90")
-                cxx_flags.append("-DRL_KERNEL_ENABLE_SM90")
+                nvcc_flags.append("-DRL_KERNEL_ENABLE_DET_GEMM_TC")
+                cxx_flags.append("-DRL_KERNEL_ENABLE_DET_GEMM_TC")
             # SM90 fused MoE MLP (MXFP8 x MXFP4 grouped GEMM, FP8 WGMMA + TMA):
             # csrc/cuda/moe/sm90_fused_moe_mlp.cu is compiled, and its sm90_moe_*
             # bindings registered, only under RL_KERNEL_ENABLE_MOE_SM90. That macro
