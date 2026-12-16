@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 
 import pytest
 
@@ -212,3 +213,50 @@ def test_tampered_derived_labels_and_invalid_fields_fail_closed() -> None:
             ),
             weight_sha256=SHA,
         )
+
+
+def test_serialized_batch_requires_explicit_backend() -> None:
+    data = _sync_batch(backend="rocm").to_dict()
+    del data["backend"]
+    with pytest.raises(ContractResolveError, match="missing required key 'backend'"):
+        TrainerModeBatchContract.from_dict(data)
+
+
+@pytest.mark.parametrize("invalid", [None, 5, "1", b"1"])
+def test_direct_construction_rejects_non_sequences(invalid) -> None:
+    batch = _sync_batch()
+    sample = batch.samples[0]
+    with pytest.raises(ContractResolveError, match="token_policy_versions must be a sequence"):
+        replace(sample, token_policy_versions=invalid)
+    with pytest.raises(ContractResolveError, match="active_mask must be a sequence"):
+        replace(sample, active_mask=invalid)
+    with pytest.raises(ContractResolveError, match="samples must be a sequence"):
+        replace(batch, samples=invalid)
+
+
+def test_mode_alias_cannot_contradict_strict_trainer_mode() -> None:
+    data = _sync_batch().to_dict()
+    assert validate_strict_trainer_mode({**data, "trainer_mode": data["mode"]}) == _sync_batch()
+    with pytest.raises(ContractResolveError, match="trainer_mode and mode disagree"):
+        validate_strict_trainer_mode({**data, "trainer_mode": "off_policy"})
+
+
+@pytest.mark.parametrize("versions", [bytearray([1]), memoryview(b"\x01")])
+def test_binary_buffers_are_not_version_lists(versions) -> None:
+    with pytest.raises(ContractResolveError, match="token_policy_versions must be a sequence"):
+        SamplePolicyVersions("s0", versions, (True,))
+
+
+def test_uniform_rejects_invalid_mask_before_truth_testing() -> None:
+    class Ambiguous:
+        def __bool__(self):
+            raise RuntimeError("truth value is ambiguous")
+
+    with pytest.raises(ContractResolveError, match=r"active_mask\[0\] must be a boolean"):
+        SamplePolicyVersions.uniform("s0", 1, 1, [Ambiguous()])  # type: ignore[list-item]
+
+
+def test_sample_rejects_bool_as_derived_version() -> None:
+    data = SamplePolicyVersions.uniform("s0", 1, 1).to_dict()
+    with pytest.raises(ContractResolveError, match="unique_active_versions"):
+        SamplePolicyVersions.from_dict({**data, "unique_active_versions": [True]})

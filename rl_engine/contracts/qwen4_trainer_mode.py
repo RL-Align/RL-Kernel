@@ -58,7 +58,7 @@ def _require_bool(value: Any, name: str) -> bool:
 
 
 def _require_sequence(value: Any, name: str) -> Sequence[Any]:
-    if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray, memoryview)):
         raise ContractResolveError(f"{name} must be a sequence, got {type(value).__name__}")
     return value
 
@@ -75,8 +75,8 @@ class SamplePolicyVersions:
     def __post_init__(self) -> None:
         if not isinstance(self.sample_id, str) or not self.sample_id.strip():
             raise ContractResolveError("sample_id must be a non-empty string")
-        versions = tuple(self.token_policy_versions)
-        mask = tuple(self.active_mask)
+        versions = tuple(_require_sequence(self.token_policy_versions, "token_policy_versions"))
+        mask = tuple(_require_sequence(self.active_mask, "active_mask"))
         object.__setattr__(self, "token_policy_versions", versions)
         object.__setattr__(self, "active_mask", mask)
 
@@ -125,7 +125,8 @@ class SamplePolicyVersions:
                 raise ContractResolveError(
                     f"active_mask length ({len(mask)}) must match num_tokens ({num_tokens})"
                 )
-        versions = tuple(weight_version if active else None for active in mask)
+        # __post_init__ validates every mask element without invoking its truth operator.
+        versions = tuple(weight_version if active is True else None for active in mask)
         return cls(sample_id=sample_id, token_policy_versions=versions, active_mask=mask)
 
     @property
@@ -179,10 +180,8 @@ class SamplePolicyVersions:
                 raise ContractResolveError(f"sample entry missing required key {key!r}")
         sample = cls(
             sample_id=data["sample_id"],
-            token_policy_versions=tuple(
-                _require_sequence(data["token_policy_versions"], "token_policy_versions")
-            ),
-            active_mask=tuple(_require_sequence(data["active_mask"], "active_mask")),
+            token_policy_versions=data["token_policy_versions"],
+            active_mask=data["active_mask"],
         )
         if "unique_active_versions" in data:
             claimed = _require_sequence(data["unique_active_versions"], "unique_active_versions")
@@ -225,7 +224,7 @@ class TrainerModeBatchContract:
         ):
             raise ContractResolveError("weight_sha256 must be a 64-character lowercase hex digest")
 
-        samples = tuple(self.samples)
+        samples = tuple(_require_sequence(self.samples, "samples"))
         object.__setattr__(self, "samples", samples)
         if not samples:
             raise ContractResolveError("samples must be non-empty")
@@ -327,21 +326,26 @@ class TrainerModeBatchContract:
             "actor_weight_version",
             "rollout_weight_version",
             "refit_acked",
+            "backend",
             "samples",
         )
         for key in required:
             if key not in data:
                 raise ContractResolveError(f"trainer mode contract missing required key {key!r}")
-        raw_samples = data["samples"]
-        if not isinstance(raw_samples, Sequence) or isinstance(raw_samples, (str, bytes)):
-            raise ContractResolveError("samples must be a sequence")
+        if "trainer_mode" in data and (
+            not isinstance(data["trainer_mode"], str)
+            or not isinstance(data["mode"], str)
+            or data["trainer_mode"] != data["mode"]
+        ):
+            raise ContractResolveError("trainer_mode and mode disagree")
+        raw_samples = _require_sequence(data["samples"], "samples")
         contract = cls(
             mode=data["mode"],
             actor_weight_version=data["actor_weight_version"],
             rollout_weight_version=data["rollout_weight_version"],
             refit_acked=data["refit_acked"],
             samples=tuple(SamplePolicyVersions.from_dict(s) for s in raw_samples),
-            backend=data.get("backend", "cuda"),
+            backend=data["backend"],
             weight_sha256=data.get("weight_sha256"),
         )
         resolved = contract.to_dict()
