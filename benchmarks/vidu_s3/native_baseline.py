@@ -228,7 +228,12 @@ def summarize_run(run: Path) -> dict[str, Any]:
             ),
         }
     arm = ranks[0].get("arm", {"name": "native", "shadow": False, "patched": [], "attention": None})
-    out["arm"] = {"name": arm["name"], "shadow": arm["shadow"], "patched": arm["patched"]}
+    out["arm"] = {
+        "name": arm["name"],
+        "backend": arm.get("backend", "native"),
+        "shadow": arm["shadow"],
+        "patched": arm["patched"],
+    }
     if arm.get("attention"):
         out["arm"]["attention_calls_per_rank"] = [
             r["arm"]["attention"]["calls"] for r in ranks if r.get("arm", {}).get("attention")
@@ -306,6 +311,8 @@ def worker(vt_args: list[str]) -> None:
 
     arm = os.environ.get("VS3_ARM", "native")
     shadow = os.environ.get("VS3_SHADOW") == "1"
+    keep_dir = Path(os.environ["VS3_KEEP_DIR"]) if os.environ.get("VS3_KEEP_DIR") else None
+    backend_name = "none"
     arm_stats = None
     arm_patched: list[str] = []
     if arm == "rlkernel":
@@ -316,7 +323,11 @@ def worker(vt_args: list[str]) -> None:
         arm_mod = _load_file("_vs3_arm", HERE.parent / "native_rlkernel_arm.py")
         ops_mod = _load_file("_vs3_ops", REPO / "rl_engine" / "reference" / "vidu_s3" / "ops.py")
         arm_stats = arm_mod.ArmStats()
-        arm_patched = arm_mod.install([_dense, _moe], ops_mod.attention, arm_stats, shadow=shadow)
+        backend_name = os.environ.get("VS3_BACKEND", "golden")
+        if backend_name not in arm_mod.BACKENDS:
+            raise SystemExit(f"unknown attention backend {backend_name!r}")
+        backend = ops_mod.attention if backend_name == "golden" else arm_mod.sage_ref_attention
+        arm_patched = arm_mod.install([_dense, _moe], backend, arm_stats, shadow=shadow)
     elif arm != "native":
         raise SystemExit(f"unknown arm {arm!r}")
 
@@ -346,6 +357,8 @@ def worker(vt_args: list[str]) -> None:
             dt = time.perf_counter() - t0
             calls.append({"role": self._role, "index": i, "seconds": dt})
             record(out.video_latent, chunk=i, stream="video", name=f"{self._role}_latent")
+            if keep_dir is not None and int(os.environ.get("RANK", "0")) == 0:
+                torch.save(out.video_latent.detach().cpu(), keep_dir / f"{self._role}_{i}.pt")
             return out
 
         def __getattr__(self, name):
@@ -384,6 +397,8 @@ def worker(vt_args: list[str]) -> None:
         sync()
         calls.append({"role": "decode", "index": i, "seconds": time.perf_counter() - t0})
         record(frames, chunk=i, stream="pixels", name="decoded_frames")
+        if keep_dir is not None and int(os.environ.get("RANK", "0")) == 0:
+            torch.save(frames.detach().cpu(), keep_dir / f"decode_{i}.pt")
         return frames
 
     WVAEProcessor.streaming_decode_chunk = decode
@@ -415,6 +430,7 @@ def worker(vt_args: list[str]) -> None:
                     "outputs": outputs,
                     "arm": {
                         "name": arm,
+                        "backend": backend_name if arm == "rlkernel" else "native",
                         "shadow": shadow,
                         "patched": arm_patched,
                         "attention": None if arm_stats is None else arm_stats.report(),
@@ -520,6 +536,9 @@ def run(args: argparse.Namespace, cli_args: list[str]) -> int:
         ]
         # Re-run the released CLI parser for every repeat so its argument handling is the real one.
         cmd = _spawn_command(upstream, cli)
+        keep = sub / "private" / "latents"
+        if args.keep_latents:
+            keep.mkdir(parents=True)
         env = dict(
             os.environ,
             VS3_UPSTREAM=str(upstream),
@@ -528,6 +547,8 @@ def run(args: argparse.Namespace, cli_args: list[str]) -> int:
             VS3_LABEL=f"{args.arm}-rep{rep}",
             VS3_ARM=args.arm,
             VS3_SHADOW="1" if args.shadow else "0",
+            VS3_BACKEND=args.backend,
+            **({"VS3_KEEP_DIR": str(keep)} if args.keep_latents else {}),
             PYTHONPATH=str(upstream),
         )
         meta = {
@@ -537,6 +558,7 @@ def run(args: argparse.Namespace, cli_args: list[str]) -> int:
                 "duration": _flag(cli_args, "--duration", None),
                 "seed": 42,
                 "arm": args.arm,
+                "backend": args.backend,
                 "shadow": args.shadow,
                 "repeat_index": rep,
                 "repeat": args.repeat,
@@ -628,6 +650,17 @@ def main() -> int:
         help="rlkernel: RL-Kernel golden attention at the engine's attention call sites (row 55)",
     )
     p.add_argument(
+        "--backend",
+        choices=("golden", "sage_ref"),
+        default="golden",
+        help="rlkernel arm attention: golden (BF16 in, fp32 math) or sage_ref (row 23 quantisers)",
+    )
+    p.add_argument(
+        "--keep-latents",
+        action="store_true",
+        help="save rank 0 backbone / refiner latents and decoded frames under private/latents",
+    )
+    p.add_argument(
         "--shadow",
         action="store_true",
         help="rlkernel arm only: also run the native kernel and record the distance",
@@ -658,6 +691,8 @@ def main() -> int:
         return 0 if report["bitwise_equal"] else 1
     if args.shadow and args.arm != "rlkernel":
         parser.error("--shadow needs --arm rlkernel")
+    if args.backend != "golden" and args.arm != "rlkernel":
+        parser.error("--backend needs --arm rlkernel")
     return run(args, rest)
 
 

@@ -23,8 +23,11 @@ Pure Python plus torch: the engine is imported by the caller, not here.
 
 from __future__ import annotations
 
+import importlib.util
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -98,6 +101,10 @@ def strict_attention_nhd(attention: Attention, q: Tensor, k: Tensor, v: Tensor) 
             "grouped or mismatched heads are not covered"
         )
     out = torch.empty_like(q)
+    if not getattr(attention, "tiled", True):  # the backend needs the whole sequence (Sage scales)
+        for b in range(q.shape[0]):
+            out[b] = attention(q[b], k[b], v[b])
+        return out
     for b in range(q.shape[0]):
         for start in range(0, q.shape[1], TILE):
             stop = min(start + TILE, q.shape[1])
@@ -156,3 +163,47 @@ def install(
     if not patched:
         raise ArmError("no attention call site found in the given modules")
     return patched
+
+
+# ----------------------------------------------------------------------------- backends (row 46)
+SAGE_TILE = 256  # query rows per fp64 attention tile; quantisation sees the whole sequence
+
+
+def _sage_reference() -> Any:
+    name = "_vs3_sage_reference"
+    if name not in sys.modules:
+        path = Path(__file__).resolve().parent / "sage_reference.py"
+        spec = importlib.util.spec_from_file_location(name, path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"cannot load {path}")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[name] = mod
+        spec.loader.exec_module(mod)
+    return sys.modules[name]
+
+
+def sage_ref_attention(q: Tensor, k: Tensor, v: Tensor) -> Tensor:
+    """What SageAttention's quantisers do to one attention call (row 23 reference), ``[T, H, D]``.
+
+    Smooth K, per-thread INT8 Q and K, per-channel FP8 V (the engine's call), then fp64 attention
+    on the dequantised values, rounded to the input dtype. The real kernel's accumulation order is
+    not modelled (row 23 measures it); this isolates the quantisation error and runs on any GPU.
+    """
+    ref = _sage_reference()
+    qb, kb, vb = q[None], k[None], v[None]
+    qc, qs = ref.quant_q_per_thread(qb)
+    kc, ks = ref.quant_k_per_thread(ref.smooth_k(kb))
+    vc, vs = ref.quant_v_per_channel(vb)
+    qd, kd = ref.dequant_q(qc, qs).double(), ref.dequant_k(kc, ks).double()
+    vd = (vc.float() * vs[:, None]).double()
+    scale = q.shape[-1] ** -0.5
+    out = torch.empty(qd.shape, dtype=torch.float64, device=q.device)
+    for start in range(0, qd.shape[1], SAGE_TILE):
+        stop = min(start + SAGE_TILE, qd.shape[1])
+        scores = torch.einsum("blhd,bshd->bhls", qd[:, start:stop], kd) * scale
+        out[:, start:stop] = torch.einsum("bhls,bshd->blhd", scores.softmax(-1), vd)
+    return out[0].to(q.dtype)
+
+
+sage_ref_attention.tiled = False  # type: ignore[attr-defined]
+BACKENDS = ("golden", "sage_ref")
