@@ -1,0 +1,153 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+"""Row 40 recorder helpers: latency summaries, ledger comparison, run summary (CPU only)."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import pathlib
+
+import pytest
+import torch
+
+from rl_engine.validation.models.vidu_s3_trajectory import Ledger
+
+_PATH = (
+    pathlib.Path(__file__).resolve().parents[3] / "benchmarks" / "vidu_s3" / "native_baseline.py"
+)
+_spec = importlib.util.spec_from_file_location("vs3_native_baseline", _PATH)
+nb = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(nb)
+
+
+def test_percentile_interpolates():
+    assert nb.percentile([1.0, 2.0, 3.0, 4.0], 50) == 2.5
+    assert nb.percentile([5.0], 99) == 5.0
+    assert nb.percentile([1.0, 3.0], 0) == 1.0
+    with pytest.raises(ValueError):
+        nb.percentile([], 50)
+
+
+def test_latency_summary_and_rank_max():
+    steps = nb.per_chunk_max_over_ranks([[0.1, 0.2], [0.3, 0.1]])
+    assert steps == [0.3, 0.2]
+    s = nb.latency_summary(steps)
+    assert s["count"] == 2 and s["max"] == 0.3 and s["min"] == 0.2
+    assert nb.latency_summary([]) == {"count": 0}
+    with pytest.raises(ValueError):
+        nb.per_chunk_max_over_ranks([[0.1], [0.1, 0.2]])
+
+
+def _ledger(tweak: tuple[int, str] | None = None, drop: bool = False) -> list[dict]:
+    led = Ledger("x")
+    for chunk in range(3):
+        t = torch.full((2, 2), float(chunk), dtype=torch.bfloat16)
+        if tweak == (chunk, "backbone_latent"):
+            t[0, 0] += 1
+        led.record(t, chunk=chunk, stream="video", name="backbone_latent")
+        if not (drop and chunk == 2):
+            led.record(torch.full((3,), 7.0), chunk=chunk, stream="video", name="refiner_latent")
+    return led.to_json()["entries"]
+
+
+def test_compare_equal_and_first_drift():
+    a = _ledger()
+    assert nb.compare_ledgers(a, _ledger())["bitwise_equal"] is True
+    cmp = nb.compare_ledgers(a, _ledger(tweak=(1, "backbone_latent")))
+    assert cmp["bitwise_equal"] is False
+    assert cmp["first_drift"]["chunk"] == 1 and cmp["first_drift"]["name"] == "backbone_latent"
+    assert cmp["by_name"]["backbone_latent"] == {"compared": 3, "equal": 2}
+    assert cmp["by_name"]["refiner_latent"] == {"compared": 3, "equal": 3}
+
+
+def test_compare_flags_missing_and_extra():
+    full, short = _ledger(), _ledger(drop=True)
+    assert nb.compare_ledgers(full, short)["first_drift"]["reason"] == "missing in candidate"
+    extra = nb.compare_ledgers(short, full)
+    assert extra["extra_in_candidate"] == 1 and extra["bitwise_equal"] is False
+
+
+def test_attention_path_by_capability():
+    assert nb.attention_path((9, 0)).startswith("sageattn") and "sm90" in nb.attention_path((9, 0))
+    assert nb.attention_path((10, 0)).startswith("flash_attn")
+    assert nb.attention_path((8, 0)) == "unsupported"
+
+
+def test_summarize_run_has_no_digest_or_path(tmp_path):
+    run = tmp_path / "rep0"
+    (run / "private").mkdir(parents=True)
+    for r in range(nb.WORLD):
+        calls = [
+            {"role": "backbone", "index": i, "seconds": 0.4 + 0.01 * r + 0.1 * (i == 0)}
+            for i in range(5)
+        ]
+        calls += [{"role": "refiner", "index": i, "seconds": 0.2} for i in range(4)]
+        (run / f"chunk_log-rank{r}.json").write_text(
+            json.dumps(
+                {
+                    "rank": r,
+                    "calls": calls,
+                    "all_finite": True,
+                    "outputs": {
+                        "backbone_latent": {"dtype": "torch.bfloat16", "shape": [1, 48, 2, 8, 8]}
+                    },
+                    "env": {
+                        "torch": "2.11.0+cu130",
+                        "gpu": "X",
+                        "capability": [9, 0],
+                        "attention_path": nb.attention_path((9, 0)),
+                    },
+                }
+            )
+        )
+    (run / "private" / "run_meta.json").write_text(
+        json.dumps({"config": {"task": "avatar", "variant": "mini"}})
+    )
+    (run / "private" / "upstream_report.json").write_text(
+        json.dumps(
+            {
+                "status": "passed",
+                "seconds_after_process_group_init": 12.0,
+                "ranks": [
+                    {
+                        "stages": [
+                            {
+                                "name": "backbone",
+                                "seconds": 3.0,
+                                "peak_allocated_bytes": 1,
+                                "peak_reserved_bytes": 2,
+                                "extra": "dropped",
+                            }
+                        ],
+                        "libraries": {"triton": "3.x"},
+                    }
+                ],
+                "checkpoints": {
+                    "backbone": {
+                        "kind": "mini",
+                        "task": "avatar",
+                        "gemm_backend": "int8",
+                        "quantization": "symmetric-groupwise-w8a8",
+                        "source_header_sha256": "ab",
+                        "tensors": 852,
+                        "shards": ["a", "b"],
+                        "source": "private-name.safetensors",
+                    }
+                },
+                "media": {
+                    "probe": {"streams": [{"codec_type": "video"}], "format": {"duration": "4.0"}},
+                    "generated_frame_mean_abs_delta": 0.1,
+                    "file_sha256": "deadbeef",
+                },
+            }
+        )
+    )
+    rep = nb.summarize_run(run)
+    text = json.dumps(rep)
+    assert "deadbeef" not in text and "private-name" not in text and "extra" not in text
+    assert rep["latency"]["backbone"]["per_call_seconds"][0] == pytest.approx(0.53)
+    assert rep["latency"]["backbone"]["after_first"]["count"] == 4
+    assert rep["latency"]["backbone"]["steady"]["count"] == 3
+    assert rep["realtime"]["backbone_keeps_up"] is True
+    assert rep["finite"] is True and rep["env"]["attention_path"].startswith("sageattn")
