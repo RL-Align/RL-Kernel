@@ -137,18 +137,20 @@ Triton sorted-segment backward and canonical logical-row ordering.
 
 Qwen3.6-35B-A3B has an input embedding table of `[248320, 2048]` and no configured
 pad token. On TP=2 each rank can store 124160 rows. Both ranks provide the same
-global token ids and receive the same activations. The operator accepts the existing
-`ShardingSpec` vocabulary partition, including uneven shards and trailing vocabulary
-padding.
+global token ids and receive the same activations. Every rank uses the same
+`EmbeddingShardingSpec` to describe the partition. Pass `vocab_shard_bounds`
+as a tuple of `VocabShardBounds` in TP rank order. The nonempty ranges must
+cover `[0, padded_vocab_size)` without gaps or overlaps and may differ in size.
 
 ```python
-from rl_engine.contracts.operators.logprob import ShardingSpec
+from rl_engine.contracts.operators.embedding import EmbeddingShardingSpec, VocabShardBounds
 from rl_engine.runtime.registry import kernel_registry
 
-spec = ShardingSpec(
-    tp_rank=tp_rank,
-    tp_world_size=2,
-    vocab_shard_bounds=((0, 124160), (124160, 248320)),
+spec = EmbeddingShardingSpec(
+    vocab_shard_bounds=(
+        VocabShardBounds(start=0, end=124160),
+        VocabShardBounds(start=124160, end=248320),
+    ),
     real_vocab_size=248320,
     padded_vocab_size=248320,
 )
@@ -156,11 +158,17 @@ op = kernel_registry.get_op("vocab_parallel_embedding", device=local_weight.devi
 out = op(token_ids, local_weight, sharding=spec, tp_group=tp_group, token_mask=active)
 ```
 
-Pass an explicit TP process group for sharded execution. Omitting the group selects
-TP=1. All ranks must agree on the partition, ids and optional boolean mask. An active
-id must be inside the real vocabulary. A masked position emits zero and contributes
-no weight gradient, even when its id is negative or points into the padded tail.
-An active id of zero gathers row zero normally.
+The operator reads the rank and size from `tp_group` and checks that the group
+has one member per shard. It selects `spec.shard_for_rank(tp_rank)` using the
+rank **within that group**. For example, if the group contains global ranks
+2 and 3, they own `[0, 124160)` and `[124160, 248320)` respectively.
+The caller supplies the corresponding `local_weight` with `shard.size` rows.
+
+Omitting `tp_group` selects TP=1 and requires a single shard even if a default
+process group exists. All TP ranks must agree on the partition, ids and optional
+boolean mask. An active id must be inside the real vocabulary. A masked position
+emits zero and contributes no weight gradient, even when its id is negative or
+points into the padded tail. An active id of zero gathers row zero normally.
 
 Each rank keeps one slot per input position. For example, with two shards
 `[0, 4)` and `[4, 8)`, global ids `[6, 2, 6]` map to `[-1, 2, -1]` on rank 0
@@ -181,21 +189,28 @@ and local kernels to the shared `VocabParallelEmbeddingOp`.
 | `PyTorchVocabParallelEmbeddingOp` | `PyTorchKernels` | `rl_engine/reference/embedding/vocab_parallel_embedding.py` |
 | `TritonVocabParallelEmbeddingOp` | `TritonKernels` | `rl_engine/backends/shared/triton/embedding/vocab_parallel_embedding.py` |
 
-Both operators use the same `forward`. It validates and flattens the inputs,
-maps global ids to local rows, calls `_VocabParallelEmbedding.apply`, and
-restores the output shape. The autograd function owns TP communication and
-uses the two methods of `VocabParallelEmbeddingKernels`. It calls `lookup_local`
-in forward and saves the matching `reduce_local_grad_weight` for backward.
+Both operators use the same `forward`. `_resolve_local_shard` selects the range
+for this process. `_validate_and_flatten` checks the local weight and returns
+`_FlattenedTokens` with `global_ids` and an optional `active_mask`.
+`_to_local_ids` uses the range to map global IDs to local rows. The autograd function
+calls `lookup_local` and combines the rows across TP ranks. The outer
+`forward` restores the output shape.
+
+For backward, the autograd function saves the local IDs, the matching
+`reduce_local_grad_weight` implementation and a `LocalWeightSpec`. Its
+`local_vocab_size`, `hidden_size` and `dtype` let the backend allocate the
+weight gradient without saving the table itself.
 
 The Triton forward reads the local shard using its strides. Backward stably
 sorts local ids and uses the original token positions to read gradients directly.
 Only the first position of each owned id in the sorted list writes its gradient
 tile.
 
-Run the TP=1 and TP=2 parity tests from the repository root.
+Run the partition checks and TP=1 and TP=2 parity tests from the repository root.
 
 ```bash
-python -m pytest -q tests/distributed/tp/test_vocab_parallel_embedding.py
+python -m pytest -q tests/contracts/operators/test_embedding_contract.py \
+  tests/distributed/tp/test_vocab_parallel_embedding.py
 ```
 
 The two-device tests select NCCL/RCCL on CUDA/ROCm and MCCL on MUSA. To benchmark

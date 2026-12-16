@@ -125,6 +125,7 @@ jobs:
       - name: Run Vocab-Parallel Logprob and Embedding Tests (CPU-safe)
         run: |
           python -m pytest -v \
+            tests/contracts/operators/test_embedding_contract.py \
             tests/distributed/tp/test_vocab_parallel_logp.py \
             tests/distributed/tp/test_vocab_parallel_embedding.py \
             tests/benchmarks/test_vocab_parallel_embedding_benchmark.py

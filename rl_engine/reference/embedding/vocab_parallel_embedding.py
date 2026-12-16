@@ -9,6 +9,7 @@ import torch
 from typing_extensions import override
 
 from rl_engine.ops.embedding.vocab_parallel_embedding import (
+    LocalWeightSpec,
     VocabParallelEmbeddingKernels,
     VocabParallelEmbeddingOp,
 )
@@ -20,8 +21,12 @@ class PyTorchKernels(VocabParallelEmbeddingKernels):
     @staticmethod
     @override
     def lookup_local(local_ids: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-        # Row zero is a safe index for -1. Overwrite those slots explicitly
-        # because multiplication by zero could retain a sign or propagate NaNs.
+        """Gather one row per position and zero the rows marked with `-1`.
+
+        Row 0 is a safe temporary index for skipped positions. Explicitly
+        filling those positions with positive zero gives the TP sum zero
+        bytes even when row 0 contains negative values or NaNs.
+        """
         rows = weight.index_select(0, local_ids.clamp_min(0))
         return rows.masked_fill_((local_ids < 0).unsqueeze(-1), 0)
 
@@ -31,11 +36,19 @@ class PyTorchKernels(VocabParallelEmbeddingKernels):
         local_ids: torch.Tensor,
         grad_rows: torch.Tensor,
         *,
-        weight_shape: tuple[int, int],
-        weight_dtype: torch.dtype,
+        weight_spec: LocalWeightSpec,
     ) -> torch.Tensor:
-        """Group equal ids stably and accumulate one occurrence per group at a time."""
-        grad_weight = grad_rows.new_zeros(weight_shape, dtype=weight_dtype)
+        """Group equal ids stably and accumulate one occurrence per group at a time.
+
+        For `local_ids=[2, -1, 2, -1]`, `owned` contains input positions `[0, 2]`.
+        Both gradients contribute to weight row 2. Excluding the skipped
+        positions before gathering also keeps their gradients out of the sum.
+
+        Each run of equal IDs has a starting offset in the sorted rows.
+        For `sorted_ids=[1, 1, 1, 3, 3]`, the runs have `tokens=[1, 3]`,
+        `counts=[3, 2]` and `starts=[0, 3]`.
+        """
+        grad_weight = grad_rows.new_zeros(weight_spec.shape, dtype=weight_spec.dtype)
         owned = (local_ids >= 0).nonzero(as_tuple=True)[0]
         if owned.numel() == 0:
             return grad_weight
@@ -66,9 +79,12 @@ class PyTorchKernels(VocabParallelEmbeddingKernels):
                 sums.index_copy_(0, active, partial)
                 active = active[n_finished:]
                 offset = length
-        return grad_weight.index_copy_(0, tokens, sums.to(weight_dtype))
+        return grad_weight.index_copy_(0, tokens, sums.to(weight_spec.dtype))
 
 
 class PyTorchVocabParallelEmbeddingOp(VocabParallelEmbeddingOp):
+    """Use PyTorch for the local lookup and ordered weight gradient."""
+
     def __init__(self) -> None:
+        """Bind both shard-local operations to `PyTorchKernels`."""
         super().__init__(family="pytorch", kernels=PyTorchKernels)

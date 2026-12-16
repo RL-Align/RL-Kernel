@@ -14,13 +14,13 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
-from rl_engine.contracts.operators.logprob import ShardingSpec
-from rl_engine.ops.embedding.vocab_parallel_embedding import SUPPORTED_WEIGHT_DTYPES
+from rl_engine.contracts.operators.embedding import EmbeddingShardingSpec, VocabShardBounds
+from rl_engine.ops.embedding.vocab_parallel_embedding import _SUPPORTED_WEIGHT_DTYPES
 from rl_engine.platforms.device import is_musa_available
 from rl_engine.reference.embedding.vocab_parallel_embedding import PyTorchVocabParallelEmbeddingOp
 from rl_engine.runtime.registry import kernel_registry
 
-_DTYPES = {str(dtype).removeprefix("torch."): dtype for dtype in SUPPORTED_WEIGHT_DTYPES}
+_DTYPES = {str(dtype).removeprefix("torch."): dtype for dtype in _SUPPORTED_WEIGHT_DTYPES}
 _DISTRIBUTED_BACKENDS = {"cpu": "gloo", "cuda": "nccl", "musa": "mccl"}
 
 
@@ -33,28 +33,37 @@ def _workload(op, mode, ids, weight, dy, kwargs):
     return lambda: torch.autograd.grad(op(ids, weight, **kwargs), weight, dy)
 
 
-def _check_parity(reference, selected, ids, weight, dy, kwargs, world):
+def _same_bits(expected: torch.Tensor, actual: torch.Tensor) -> bool:
+    """Compare shape, dtype and every byte, including signed zeros and NaN payloads."""
+    if expected.shape != actual.shape or expected.dtype != actual.dtype:
+        return False
+    expected_bytes = expected.contiguous().view(torch.uint8)
+    actual_bytes = actual.contiguous().view(torch.uint8)
+    return torch.equal(expected_bytes, actual_bytes)
+
+
+def _check_parity(reference, selected, ids, weight, dy, kwargs):
+    """Require matching activations and local weight gradients on every TP rank."""
     if type(reference) is type(selected):
         return "same implementation"
-    a, b = (op(ids, weight, **kwargs) for op in (reference, selected))
-    ga, gb = (torch.autograd.grad(out, weight, dy)[0] for out in (a, b))
-    ok = all(
-        x.shape == y.shape
-        and x.dtype == y.dtype
-        and torch.equal(x.contiguous().view(torch.uint8), y.contiguous().view(torch.uint8))
-        for x, y in ((a, b), (ga, gb))
+    reference_output = reference(ids, weight, **kwargs)
+    selected_output = selected(ids, weight, **kwargs)
+    (reference_grad_weight,) = torch.autograd.grad(reference_output, weight, dy)
+    (selected_grad_weight,) = torch.autograd.grad(selected_output, weight, dy)
+    ok = _same_bits(reference_output, selected_output) and _same_bits(
+        reference_grad_weight, selected_grad_weight
     )
     passed = torch.tensor(int(ok), device=weight.device)
-    if world > 1:
-        dist.all_reduce(passed, op=dist.ReduceOp.MIN)
+    if kwargs["tp_group"] is not None:
+        dist.all_reduce(passed, op=dist.ReduceOp.MIN, group=kwargs["tp_group"])
     if not passed.item():
         raise AssertionError("forward output or local weight gradient differs from PyTorch")
     return "bitwise match"
 
 
-def _measure(steps, device, world, warmup, iterations):
+def _measure(steps, device, tp_group, warmup, iterations):
     device_api = torch.get_device_module(device)
-    names = tuple(steps)
+    names = steps.keys()
     samples = {name: [] for name in names}
 
     def sync():
@@ -67,8 +76,8 @@ def _measure(steps, device, world, warmup, iterations):
                 steps[name]()
                 continue
             sync()
-            if world > 1:
-                dist.barrier()
+            if tp_group is not None:
+                dist.barrier(group=tp_group)
             start = time.perf_counter_ns()
             steps[name]()
             sync()
@@ -77,8 +86,8 @@ def _measure(steps, device, world, warmup, iterations):
     measurements = {}
     for name, values in samples.items():
         elapsed = torch.tensor(values, device=device, dtype=torch.float64)
-        if world > 1:
-            dist.all_reduce(elapsed, op=dist.ReduceOp.MAX)
+        if tp_group is not None:
+            dist.all_reduce(elapsed, op=dist.ReduceOp.MAX, group=tp_group)
         values = elapsed.tolist()
         peak = None
         if device.type != "cpu":
@@ -91,8 +100,8 @@ def _measure(steps, device, world, warmup, iterations):
             extra = device_api.max_memory_allocated(device) - baseline
             drift = device_api.memory_allocated(device) != baseline
             probe = torch.tensor([extra, int(drift)], device=device, dtype=torch.int64)
-            if world > 1:
-                dist.all_reduce(probe, op=dist.ReduceOp.MAX)
+            if tp_group is not None:
+                dist.all_reduce(probe, op=dist.ReduceOp.MAX, group=tp_group)
             peak, drifted = probe.tolist()
             if drifted:
                 raise RuntimeError(f"{name} retained a device allocation during the memory probe")
@@ -105,7 +114,28 @@ def _measure(steps, device, world, warmup, iterations):
     return measurements
 
 
-def _benchmark(args, device, rank, world, sharding, group):
+def _partition_vocab(vocab_size: int, num_shards: int) -> EmbeddingShardingSpec:
+    """Split all rows across ranks, including any remainder in uneven partitions."""
+    bounds = tuple(
+        VocabShardBounds(
+            start=index * vocab_size // num_shards,
+            end=(index + 1) * vocab_size // num_shards,
+        )
+        for index in range(num_shards)
+    )
+    return EmbeddingShardingSpec(
+        vocab_shard_bounds=bounds,
+        real_vocab_size=vocab_size,
+        padded_vocab_size=vocab_size,
+    )
+
+
+def _benchmark(args, device, tp_group):
+    """Allocate this TP rank's weight and benchmark every provider on the same partition."""
+    rank = 0 if tp_group is None else dist.get_rank(tp_group)
+    world = 1 if tp_group is None else dist.get_world_size(tp_group)
+    sharding = _partition_vocab(args.vocab_size, world)
+    local_shard = sharding.shard_for_rank(rank)
     reference = PyTorchVocabParallelEmbeddingOp()
     selected = kernel_registry.get_op("vocab_parallel_embedding", device=device)
     if args.backend == "triton":
@@ -115,13 +145,13 @@ def _benchmark(args, device, rank, world, sharding, group):
 
         selected = TritonVocabParallelEmbeddingOp()
     ops = {reference.family: reference, selected.family: selected}
-    kwargs = {"sharding": sharding, "tp_group": group}
+    kwargs = {"sharding": sharding, "tp_group": tp_group}
     results = []
     for dtype_name in args.dtype:
         dtype = _DTYPES[dtype_name]
         torch.manual_seed(args.seed + rank)
         weight = torch.randn(
-            sharding.local_vocab_size,
+            local_shard.size,
             args.hidden_size,
             device=device,
             dtype=dtype,
@@ -131,12 +161,12 @@ def _benchmark(args, device, rank, world, sharding, group):
             gen = torch.Generator().manual_seed(args.seed)
             ids = torch.randint(args.vocab_size, (tokens,), generator=gen).to(device)
             dy = torch.randn(tokens, args.hidden_size, generator=gen).to(device, dtype)
-            parity = _check_parity(reference, selected, ids, weight, dy, kwargs, world)
+            parity = _check_parity(reference, selected, ids, weight, dy, kwargs)
             for mode in args.modes:
                 steps = {
                     name: _workload(op, mode, ids, weight, dy, kwargs) for name, op in ops.items()
                 }
-                timings = _measure(steps, device, world, args.warmup, args.iterations)
+                timings = _measure(steps, device, tp_group, args.warmup, args.iterations)
                 del steps
                 base = timings[reference.family]["median_ms"]
                 actual = timings[selected.family]["median_ms"]
@@ -193,10 +223,10 @@ def main():
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--iterations", type=int, default=20)
     args = parser.parse_args()
-    world = int(os.environ.get("WORLD_SIZE", 1))
+    launch_size = int(os.environ.get("WORLD_SIZE", 1))
     if min(*args.tokens, args.hidden_size, args.iterations) < 1 or args.warmup < 0:
         parser.error("tokens, hidden-size and iterations must be positive; warmup must be >= 0")
-    if args.vocab_size < world:
+    if args.vocab_size < launch_size:
         parser.error("vocab-size must cover at least one row per rank")
     if args.backend == "triton" and args.device == "cpu":
         parser.error("the Triton backend requires an accelerator")
@@ -206,18 +236,12 @@ def main():
     if device.type != "cpu":
         device = torch.device(args.device, int(os.environ.get("LOCAL_RANK", 0)))
         torch.get_device_module(device).set_device(device)
-    if world > 1:
+    if launch_size > 1:
         dist.init_process_group(_DISTRIBUTED_BACKENDS[args.device])
     try:
-        rank = dist.get_rank() if world > 1 else 0
-        group = dist.group.WORLD if world > 1 else None
-        bounds = tuple(
-            (i * args.vocab_size // world, (i + 1) * args.vocab_size // world) for i in range(world)
-        )
-        sharding = ShardingSpec(rank, world, bounds, args.vocab_size, args.vocab_size)
-        _benchmark(args, device, rank, world, sharding, group)
+        _benchmark(args, device, tp_group=dist.group.WORLD if launch_size > 1 else None)
     finally:
-        if world > 1:
+        if launch_size > 1:
             dist.destroy_process_group()
 
 

@@ -11,8 +11,11 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from rl_engine.contracts.operators.logprob import ShardingSpec
-from rl_engine.ops.embedding.vocab_parallel_embedding import VocabParallelEmbeddingOp
+from rl_engine.contracts.operators.embedding import EmbeddingShardingSpec, VocabShardBounds
+from rl_engine.ops.embedding.vocab_parallel_embedding import (
+    LocalWeightSpec,
+    VocabParallelEmbeddingOp,
+)
 from rl_engine.platforms.device import is_musa_available
 from rl_engine.reference.embedding.vocab_parallel_embedding import (
     PyTorchKernels,
@@ -23,18 +26,56 @@ from rl_engine.runtime.registry import kernel_registry
 _WEIGHT_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 
 
-def _check_lookup(op, rank, bounds, real_vocab, hidden, dtype, device, group):
-    padded_vocab = bounds[-1][1]
-    spec = ShardingSpec(rank, len(bounds), bounds, real_vocab, padded_vocab)
-    split = bounds[0][1] if len(bounds) > 1 else real_vocab // 2
-    start, end = bounds[rank]
+def _single_rank_spec(
+    *, real_vocab_size: int, padded_vocab_size: int | None = None
+) -> EmbeddingShardingSpec:
+    """Place the whole vocabulary, including any padding, on rank 0."""
+    if padded_vocab_size is None:
+        padded_vocab_size = real_vocab_size
+    return EmbeddingShardingSpec(
+        vocab_shard_bounds=(VocabShardBounds(start=0, end=padded_vocab_size),),
+        real_vocab_size=real_vocab_size,
+        padded_vocab_size=padded_vocab_size,
+    )
+
+
+def _two_rank_spec(
+    *, split: int, real_vocab_size: int, padded_vocab_size: int
+) -> EmbeddingShardingSpec:
+    """Split the table at the first global row owned by rank 1."""
+    return EmbeddingShardingSpec(
+        vocab_shard_bounds=(
+            VocabShardBounds(start=0, end=split),
+            VocabShardBounds(start=split, end=padded_vocab_size),
+        ),
+        real_vocab_size=real_vocab_size,
+        padded_vocab_size=padded_vocab_size,
+    )
+
+
+def _check_lookup(
+    op: VocabParallelEmbeddingOp,
+    spec: EmbeddingShardingSpec,
+    *,
+    hidden: int,
+    dtype: torch.dtype,
+    device: torch.device,
+    group: dist.ProcessGroup | None = None,
+) -> None:
+    """Compare activations and this rank's weight gradient with a full dense table."""
+    real_vocab = spec.real_vocab_size
+    padded_vocab = spec.padded_vocab_size
+    split = spec.vocab_shard_bounds[0].end if len(spec.vocab_shard_bounds) > 1 else real_vocab // 2
+    tp_rank = 0 if group is None else dist.get_rank(group)
+    shard = spec.shard_for_rank(tp_rank)
+    local_rows = slice(shard.start, shard.end)
     gen = torch.Generator().manual_seed(9)
     table = torch.randn(padded_vocab, hidden, generator=gen).to(dtype)
     table[0, 0] = -0.0
     if dtype == torch.float32:
         table.view(torch.int32)[split, 0] = 0x7FC01234  # quiet NaN with a payload
     # Use a noncontiguous local table to exercise both gather implementations.
-    weight = table[start:end].to(device).T.contiguous().T.detach().requires_grad_()
+    weight = table[local_rows].to(device).T.contiguous().T.detach().requires_grad_()
     ids = torch.tensor(
         [
             [split, 0, split - 1, split, -42],
@@ -68,9 +109,10 @@ def _check_lookup(op, rank, bounds, real_vocab, hidden, dtype, device, group):
     # Make the hidden axis strided while keeping the token axes flattenable.
     upstream = dy.to(device).movedim(-1, 0).contiguous().movedim(0, -1)
     out.backward(upstream)
+    assert weight.grad is not None
     assert torch.equal(
         weight.grad.cpu().contiguous().view(torch.uint8),
-        expected_dw[start:end].to(dtype).view(torch.uint8),
+        expected_dw[local_rows].to(dtype).view(torch.uint8),
     )
 
     # Removing masked positions keeps the live rows and every local dW unchanged.
@@ -99,7 +141,7 @@ def _check_lookup(op, rank, bounds, real_vocab, hidden, dtype, device, group):
         if token_ids.ndim == 0:
             assert upstream[0].signbit().item()
             assert torch.equal(result.cpu().view(torch.uint8), table[0].view(torch.uint8))
-            if start == 0:
+            if shard.start == 0:
                 target[0].fill_(1)
                 target[0, 0] = 0.0  # FP32 left fold starts from positive zero.
         else:
@@ -141,7 +183,7 @@ def test_triton_rejects_cpu_before_launch():
     )
 
     op = TritonVocabParallelEmbeddingOp()
-    spec = ShardingSpec(0, 1, ((0, 2),), 2, 2)
+    spec = _single_rank_spec(real_vocab_size=2)
     with pytest.raises(ValueError, match="device type.*cpu"):
         op(torch.tensor([0]), torch.ones(2, 3), sharding=spec)
 
@@ -149,7 +191,8 @@ def test_triton_rejects_cpu_before_launch():
 @pytest.mark.parametrize("dtype", _WEIGHT_DTYPES)
 def test_tp1_matches_dense(dtype):
     op = kernel_registry.get_op("vocab_parallel_embedding", device="cpu")
-    _check_lookup(op, 0, ((0, 12),), 9, 7, dtype, torch.device("cpu"), None)
+    spec = _single_rank_spec(real_vocab_size=9, padded_vocab_size=12)
+    _check_lookup(op, spec, hidden=7, dtype=dtype, device=torch.device("cpu"))
 
 
 def test_backward_uses_kernels_selected_in_forward():
@@ -159,7 +202,7 @@ def test_backward_uses_kernels_selected_in_forward():
     output = op(
         torch.tensor([[1, 0, 1]]),
         weight,
-        sharding=ShardingSpec(0, 1, ((0, 2),), 2, 2),
+        sharding=_single_rank_spec(real_vocab_size=2),
         token_mask=torch.tensor([[True, False, True]]),
     )
     # Rebinding the operator must leave an outstanding autograd graph intact.
@@ -168,6 +211,9 @@ def test_backward_uses_kernels_selected_in_forward():
 
     kernels.lookup_local.assert_called_once()
     kernels.reduce_local_grad_weight.assert_called_once()
+    assert kernels.reduce_local_grad_weight.call_args.kwargs["weight_spec"] == LocalWeightSpec(
+        local_vocab_size=2, hidden_size=3, dtype=weight.dtype
+    )
     for action in (kernels.lookup_local, kernels.reduce_local_grad_weight):
         assert action.call_args.args[0].tolist() == [1, -1, 1]
     assert weight.grad.tolist() == [[0.0] * 3, [2.0] * 3]
@@ -183,11 +229,12 @@ def test_accelerator_tp1_matches_dense_and_restores_device(kind):
     current = api.current_device()
     device = torch.device(kind, (current + 1) % api.device_count())
     op = kernel_registry.get_op("vocab_parallel_embedding", device=device)
+    spec = _single_rank_spec(real_vocab_size=9, padded_vocab_size=12)
     for dtype in _WEIGHT_DTYPES:
-        _check_lookup(op, 0, ((0, 12),), 9, 7, dtype, device, None)
+        _check_lookup(op, spec, hidden=7, dtype=dtype, device=device)
         assert api.current_device() == current
     # Cross both Triton tile boundaries with only one live column in the tail.
-    _check_lookup(op, 0, ((0, 12),), 9, 1025, torch.bfloat16, device, None)
+    _check_lookup(op, spec, hidden=1025, dtype=torch.bfloat16, device=device)
     assert api.current_device() == current
 
 
@@ -203,7 +250,7 @@ def test_cpu_grad_weight_seeds_each_token_once():
         expected[token] += row
 
     op = kernel_registry.get_op("vocab_parallel_embedding", device="cpu")
-    out = op(ids, weight, sharding=ShardingSpec(0, 1, ((0, 2),), 2, 2))
+    out = op(ids, weight, sharding=_single_rank_spec(real_vocab_size=2))
     (grad,) = torch.autograd.grad(out, weight, dy)
     assert torch.equal(grad.view(torch.int32), expected.view(torch.int32))
 
@@ -223,7 +270,7 @@ def test_skewed_repeat_counts_match_ordered_weight_gradient():
 
     weight = torch.zeros_like(expected, dtype=dy.dtype, requires_grad=True)
     op = kernel_registry.get_op("vocab_parallel_embedding", device="cpu")
-    out = op(ids, weight, sharding=ShardingSpec(0, 1, ((0, 128),), 128, 128))
+    out = op(ids, weight, sharding=_single_rank_spec(real_vocab_size=128))
     (grad,) = torch.autograd.grad(out, weight, dy)
     assert torch.equal(grad.view(torch.int16), expected.bfloat16().view(torch.int16))
 
@@ -246,21 +293,17 @@ def _tp2_worker(rank, kind, backend_override, init_method):
             )
 
             op = TritonVocabParallelEmbeddingOp()
+        uneven = _two_rank_spec(split=4, real_vocab_size=9, padded_vocab_size=12)
         for dtype in _WEIGHT_DTYPES:
-            _check_lookup(op, rank, ((0, 4), (4, 12)), 9, 7, dtype, device, dist.group.WORLD)
+            _check_lookup(op, uneven, hidden=7, dtype=dtype, device=device, group=dist.group.WORLD)
         # Exercise both real Qwen3.6 axes separately to keep CI memory bounded.
+        full_vocab = _two_rank_spec(split=124160, real_vocab_size=248320, padded_vocab_size=248320)
         _check_lookup(
-            op,
-            rank,
-            ((0, 124160), (124160, 248320)),
-            248320,
-            3,
-            torch.bfloat16,
-            device,
-            dist.group.WORLD,
+            op, full_vocab, hidden=3, dtype=torch.bfloat16, device=device, group=dist.group.WORLD
         )
+        full_width = _two_rank_spec(split=6, real_vocab_size=9, padded_vocab_size=12)
         _check_lookup(
-            op, rank, ((0, 6), (6, 12)), 9, 2048, torch.bfloat16, device, dist.group.WORLD
+            op, full_width, hidden=2048, dtype=torch.bfloat16, device=device, group=dist.group.WORLD
         )
     finally:
         dist.destroy_process_group()
@@ -284,18 +327,56 @@ def test_tp2_matches_dense(kind, backend_override, tmp_path):
     )
 
 
+def _tp_subgroup_worker(rank: int, init_method: str) -> None:
+    """Exercise two TP groups with interleaved global ranks and unequal shard sizes."""
+    dist.init_process_group(
+        "gloo", init_method=init_method, rank=rank, world_size=4, timeout=timedelta(seconds=60)
+    )
+    try:
+        groups = [dist.new_group(ranks=[0, 2]), dist.new_group(ranks=[1, 3])]
+        replica = rank % 2
+        group = groups[replica]
+        op = PyTorchVocabParallelEmbeddingOp()
+        spec = _two_rank_spec(split=3, real_vocab_size=7, padded_vocab_size=8)
+        # Global ranks 0 and 1 both own the first shard, ranks 2 and 3 the second.
+        _check_lookup(
+            op, spec, hidden=3, dtype=torch.float32, device=torch.device("cpu"), group=group
+        )
+
+        # A default group can exist even when the caller requests an unsharded lookup.
+        full_table = _single_rank_spec(real_vocab_size=7, padded_vocab_size=8)
+        _check_lookup(op, full_table, hidden=3, dtype=torch.float32, device=torch.device("cpu"))
+
+        ids = torch.tensor([0])
+        weight = torch.ones(3, 2)
+        with pytest.raises(ValueError, match="num_shards=2, tp_world_size=4"):
+            op(ids, weight, sharding=spec, tp_group=dist.group.WORLD)
+        with pytest.raises(ValueError, match="outside the tensor-parallel group"):
+            op(ids, weight, sharding=spec, tp_group=groups[1 - replica])
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
+def test_tp_subgroups_select_shards_by_group_rank(tmp_path):
+    mp.spawn(_tp_subgroup_worker, args=((tmp_path / "rendezvous").as_uri(),), nprocs=4)
+
+
 def test_invalid_inputs():
     kernels = Mock()
     op = VocabParallelEmbeddingOp(family="test", kernels=kernels)
-    spec = ShardingSpec(0, 1, ((0, 6),), 5, 6)
+    spec = _single_rank_spec(real_vocab_size=5, padded_vocab_size=6)
     weight = torch.ones(6, 3)
+    with pytest.raises(TypeError, match="EmbeddingShardingSpec"):
+        op(torch.tensor([0]), weight, sharding=object())
     for invalid in (-1, 5, 6):
         with pytest.raises(RuntimeError, match="real vocabulary"):
             op(torch.tensor([invalid]), weight, sharding=spec)
-    with pytest.raises(ValueError, match="local_vocab_size"):
+    with pytest.raises(ValueError, match="local_vocab_size=6"):
         op(torch.tensor([0]), weight[:5], sharding=spec)
-    with pytest.raises(ValueError, match="tensor-parallel group"):
-        op(torch.tensor([0]), weight, sharding=ShardingSpec(1, 2, ((0, 6), (6, 12)), 9, 12))
+    wrong_group = _two_rank_spec(split=6, real_vocab_size=9, padded_vocab_size=12)
+    with pytest.raises(ValueError, match="num_shards=2, tp_world_size=1"):
+        op(torch.tensor([0]), weight, sharding=wrong_group)
     with pytest.raises(TypeError, match="weight"):
         op(torch.tensor([0]), weight.double(), sharding=spec)
     with pytest.raises(TypeError, match="int32 or int64"):
