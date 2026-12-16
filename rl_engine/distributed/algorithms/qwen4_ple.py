@@ -116,7 +116,9 @@ class PLEParallelTable:
         self.group = group
         self.rank = dist.get_rank(group) if group is not None else 0
         size = dist.get_world_size(group) if group is not None else 1
-        self.device = shards[0].device if shards else torch.device("cpu")
+        self.device = torch.device("cpu")
+        if self.shards and isinstance(self.shards[0], Tensor):
+            self.device = self.shards[0].device
         if group is not None:
             if dist.get_backend(group) == "nccl":
                 self.device = torch.device("cuda", torch.cuda.current_device())
@@ -156,10 +158,12 @@ class PLEParallelTable:
     def has_frozen_shards(self) -> bool:
         """Check live local weights at construction and again after refits."""
         return len(self.shards) == self.layout.split_ngram_parts and all(
-            shard.shape == self.layout.local_shape
+            isinstance(shard, Tensor)
+            and shard.layout == torch.strided
+            and shard.device.type in ("cpu", "cuda")
+            and shard.shape == self.layout.local_shape
             and shard.dtype == torch.bfloat16
             and shard.device == self.device
-            and shard.layout == torch.strided
             and not shard.requires_grad
             for shard in self.shards
         )
@@ -188,7 +192,8 @@ class PLEParallelTable:
         """Globally offset [tokens, heads] IDs to [tokens, heads * head_dim] BF16."""
         layout = self.layout
         valid = (
-            indices.ndim == 2
+            isinstance(indices, Tensor)
+            and indices.ndim == 2
             and indices.shape[1] > 0
             and indices.dtype in (torch.int32, torch.int64)
             and indices.layout == torch.strided

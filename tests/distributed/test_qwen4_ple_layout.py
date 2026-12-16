@@ -88,7 +88,8 @@ def test_lookup_comparison_requires_evidence(fixture):
     ids = torch.tensor([[0, 18]])
     with pytest.raises(ValueError, match="empty"):
         verify_ple_lookup(table, ids[:0], host[ids[:0]].flatten(1))
-    for bad in (host[ids], host[ids].flatten(1).float()):
+    rows = host[ids].flatten(1)
+    for bad in (None, host[ids], rows.float(), rows.to("meta"), rows.to_sparse()):
         with pytest.raises(ValueError, match="flattened BF16"):
             verify_ple_lookup(table, ids, bad)
     rollout = host[ids].flatten(1)
@@ -100,13 +101,24 @@ def test_lookup_comparison_requires_evidence(fixture):
 def test_reject_invalid_shards(fixture):
     table, _ = fixture
     first, *rest = table.shards
-    for bad in (first[:5], first.float(), first.clone().requires_grad_(), first[:, :2]):
+    for bad in (None, first[:5], first.float(), first.clone().requires_grad_(), first[:, :2]):
         with pytest.raises(ValueError, match="shards"):
             PLEParallelTable(table.layout, (bad, *rest))
     with pytest.raises(ValueError, match="shards"):
         PLEParallelTable(table.layout, tuple(rest))
     with pytest.raises(ValueError, match="group"):
         PLEParallelTable(replace(table.layout, ple_parallel_size=2), table.shards)
+
+
+def test_large_ids_and_raw_bf16_payloads():
+    # Expanded views stress 64-bit ID routing without allocating billions of rows.
+    span = 2**31 + 1
+    layout = PLELayout(1, logical_rows=2 * span, split_ngram_parts=2, divisor=1, head_dim=4)
+    bits = torch.tensor([[1, 0x7F80, -128, 0x7FC2], [-1, 0, -32768, 0x7F7F]], dtype=torch.int16)
+    shards = tuple(row.view(torch.bfloat16).expand(span, 4) for row in bits)
+    table = PLEParallelTable(layout, shards)
+    got = table.lookup(torch.tensor([[span, span - 1, 2 * span - 1, 0]]))
+    assert torch.equal(got.view(torch.int16).reshape(4, 4), bits[[1, 0, 1, 0]])
 
 
 def test_provenance_includes_tail_but_excludes_runtime_padding(fixture):

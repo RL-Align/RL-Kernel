@@ -71,7 +71,9 @@ def verify_ple_placement(
         valid = valid and table.rank != 0
     else:
         valid = valid and (
-            host.device.type == "cpu"
+            isinstance(host, Tensor)
+            and host.layout == torch.strided
+            and host.device.type == "cpu"
             and host.dtype == torch.bfloat16
             and host.shape == (layout.checkpoint_rows, layout.head_dim)
             and host.is_contiguous()
@@ -117,7 +119,7 @@ def verify_ple_placement(
     return PLEProvenance(checkpoint_revision, ple_hash, layout, backend)
 
 
-def verify_ple_lookup(table: PLEParallelTable, indices: Tensor, rollout_rows: Tensor) -> int:
+def verify_ple_lookup(table: PLEParallelTable, indices: Tensor, rollout_rows: Tensor | None) -> int:
     """Replay one batch against independent [T, heads * dim] vLLM lookup output.
 
     All ranks receive the global number of checked head IDs or the same first
@@ -125,7 +127,14 @@ def verify_ple_lookup(table: PLEParallelTable, indices: Tensor, rollout_rows: Te
     """
     actor = table.lookup(indices)
     width = table.layout.head_dim
-    if rollout_rows.shape != actor.shape or rollout_rows.dtype != torch.bfloat16:
+    # Do not raise on a missing capture until peers have exchanged their summaries.
+    if (
+        not isinstance(rollout_rows, Tensor)
+        or rollout_rows.layout != torch.strided
+        or rollout_rows.device.type not in ("cpu", "cuda")
+        or rollout_rows.shape != actor.shape
+        or rollout_rows.dtype != torch.bfloat16
+    ):
         summary = [-1, -1, -1, -1]
     else:
         expected = rollout_rows.detach().to(table.device)

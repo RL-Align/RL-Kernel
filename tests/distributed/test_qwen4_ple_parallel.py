@@ -16,7 +16,30 @@ from rl_engine.validation.distributed.qwen4_ple import verify_ple_lookup, verify
 pytestmark = pytest.mark.ws2
 
 
-def _exercise(rank, world, device):
+def _check_invariance(table, host, heads):
+    # Only the lookup boundary is under test. Keep the upstream hash IDs fixed
+    # while changing the request order, neighbors, and prefill/decode splits.
+    packed = torch.stack([heads.roll(table.rank + i) for i in range(5)])
+    expected = host[packed].flatten(1).view(torch.int16)
+    ids = packed.to(table.device, torch.int32).T.contiguous().T
+    assert not ids.is_contiguous()
+
+    def lookup(batch):
+        return table.lookup(batch).cpu().view(torch.int16)
+
+    assert torch.equal(lookup(ids), expected)
+    assert torch.equal(lookup(ids), expected)
+    assert torch.equal(torch.cat([lookup(chunk) for chunk in ids.split([2, 3])]), expected)
+    assert torch.equal(torch.cat([lookup(token) for token in ids.split(1)]), expected)
+
+    # Skew all unrelated traffic to row owner zero across all four shards.
+    skew = torch.tensor([0, 12, 24, 36], device=table.device, dtype=torch.int32).repeat(3, 4)
+    mixed = torch.cat((skew[:1], ids.flip(0), skew[1:]))
+    assert torch.equal(lookup(mixed)[1:-2].flip(0), expected)
+    assert torch.equal(lookup(skew), host[skew.cpu()].flatten(1).view(torch.int16))
+
+
+def _exercise(rank, world, device, group):
     # Reverse group ranks so an implicit row-major mesh would read the wrong bytes.
     columns = 2 if world == 4 else 1
     rows = world // columns
@@ -31,6 +54,7 @@ def _exercise(rank, world, device):
         rank_table=tuple(ranks[i : i + rows] for i in range(0, world, rows)),
     )
     bits = torch.arange(48 * 8, dtype=torch.int16).reshape(48, 8)
+    bits += dist.get_global_rank(group, 0)  # Distinct tables in disjoint subgroups.
     bits[0, 0], bits[0, 1] = -32768, 0x7FC1  # Negative zero and a NaN payload.
     host = bits.view(torch.bfloat16)
     if device.type == "cuda":
@@ -43,10 +67,10 @@ def _exercise(rank, world, device):
     col, row = divmod(world - 1 - rank, rows)
     local = physical.chunk(rows, dim=1)[row].chunk(columns, dim=2)[col]
     shards = local.contiguous().to(device).unbind()
-    table = PLEParallelTable(layout, shards, group=dist.group.WORLD)
+    table = PLEParallelTable(layout, shards, group=group)
     root_host = host if rank == 0 else None
     report = verify_ple_placement(table, root_host, checkpoint_revision="fixture-v1")
-    assert report.backend == dist.get_backend()
+    assert report.backend == dist.get_backend(group)
     assert (
         verify_ple_placement(
             table, host, checkpoint_revision="fixture-v1", expected_ple_sha256=report.ple_sha256
@@ -67,6 +91,8 @@ def _exercise(rank, world, device):
     sample = ids[:rank].to(device)
     rollout = host[ids[:rank]].flatten(1)
     assert verify_ple_lookup(table, sample, rollout) == 16 * world * (world - 1) // 2
+    with pytest.raises(ValueError, match="rank 1: expected"):
+        verify_ple_lookup(table, sample, None if rank == 1 else rollout)
     if rank == 1:
         rollout.view(torch.int16)[0, 2 * 8 + 3] ^= 1
     with pytest.raises(ValueError, match="rank 1, token 0, head 2, channel 3"):
@@ -77,10 +103,12 @@ def _exercise(rank, world, device):
         ids[0, 0] = 46
     with pytest.raises(ValueError):
         table.lookup(ids.to(device))
+    # Reuse the very same group and weights after the failed exchange.
+    _check_invariance(table, host, heads)
 
     with pytest.raises(ValueError, match="layout"):
         inconsistent = replace(layout, rank_table=None) if rank == 1 else layout
-        PLEParallelTable(inconsistent, shards, group=dist.group.WORLD)
+        PLEParallelTable(inconsistent, shards, group=group)
     with pytest.raises(ValueError, match="rank 1"):
         verify_ple_placement(
             table, root_host, checkpoint_revision="fixture-v2" if rank == 1 else "fixture-v1"
@@ -113,7 +141,12 @@ def _worker(rank, world, backend, path):
         timeout=timedelta(seconds=90),
     )
     try:
-        _exercise(rank, world, device)
+        _exercise(rank, world, device, dist.group.WORLD)
+        if world == 4:
+            # All processes create groups in the same order. The odd group
+            # broadcasts its placement record from global rank 1.
+            groups = [dist.new_group([i, i + 2], timeout=timedelta(seconds=90)) for i in (0, 1)]
+            _exercise(rank // 2, 2, device, groups[rank % 2])
     finally:
         dist.destroy_process_group()
 
