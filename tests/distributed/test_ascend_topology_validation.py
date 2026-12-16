@@ -2092,3 +2092,183 @@ def test_report_reconstruction_tampering_rank_truncation_and_negative_metrics() 
     neg_ws_rep = aggregate_rank_records(tp2, neg_ws_recs)
     assert not neg_ws_rep.passed
     assert any("collective_max_workspace_bytes" in err for err in neg_ws_rep.aggregation_errors)
+
+
+@pytest.mark.unit
+def test_multi_node_npu_classification_consistent_with_single_node_runner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Multi-node NPU specs must be classified skipped by local runner, not crash it."""
+    import rl_engine.validation.distributed.ascend_runner as ascend_runner
+
+    mn_spec = AscendTopologySpec(
+        num_nodes=2,
+        devices_per_node=8,
+        world_size=16,
+        tp_size=2,
+        cp_size=2,
+        ep_size=4,
+        backend="hccl",
+        transport_mode="all_to_all",
+        dtype="bf16",
+        execution_scope=ExecutionScope.MULTI_NODE_NPU,
+        num_experts=16,
+    )
+
+    # (a) Gloo host -> skipped_hardware_unavailable.
+    gloo_res = ascend_runner._classify_unexecutable_reason(
+        mn_spec,
+        requested_backend="gloo",
+        available_world_size=16,
+        available_num_nodes=1,
+        available_npus=0,
+    )
+    assert gloo_res is not None
+    assert gloo_res[0] is ValidationStatus.SKIPPED_HARDWARE_UNAVAILABLE
+    assert "not available on local gloo host" in gloo_res[1]
+
+    # (b) HCCL with insufficient nodes -> skipped_hardware_unavailable.
+    one_node_res = ascend_runner._classify_unexecutable_reason(
+        mn_spec,
+        requested_backend="hccl",
+        available_world_size=16,
+        available_num_nodes=1,
+        available_npus=16,
+    )
+    assert one_node_res is not None
+    assert one_node_res[0] is ValidationStatus.SKIPPED_HARDWARE_UNAVAILABLE
+    assert "not available on local hccl host" in one_node_res[1]
+
+    # (c) HCCL with num_nodes>=2 and npus>=16 STILL cannot use local single-node spawner.
+    local_runner_res = ascend_runner._classify_unexecutable_reason(
+        mn_spec,
+        requested_backend="hccl",
+        available_world_size=16,
+        available_num_nodes=2,
+        available_npus=16,
+    )
+    assert local_runner_res is not None
+    assert local_runner_res[0] is ValidationStatus.SKIPPED_HARDWARE_UNAVAILABLE
+    assert "local single-node runner" in local_runner_res[1]
+    assert "run_in_initialized_process_group" in local_runner_res[1]
+
+    # (d) run_ascend_topology_validation records it cleanly as skipped even if 16 NPUs exist.
+    monkeypatch.setattr(ascend_runner, "_npu_device_count", lambda: 16)
+    report = run_ascend_topology_validation(
+        [mn_spec],
+        requested_backend="hccl",
+        requested_world_size=16,
+        available_num_nodes=2,
+    )
+    assert not report.overall_passed
+    assert len(report.validated_configurations) == 0
+    assert len(report.failed_configurations) == 0
+    assert len(report.unvalidated_or_skipped_configurations) == 1
+    skipped = report.unvalidated_or_skipped_configurations[0]
+    assert skipped.status is ValidationStatus.SKIPPED_HARDWARE_UNAVAILABLE
+    assert "local single-node runner" in skipped.reason
+    assert "run_in_initialized_process_group" in skipped.reason
+    with pytest.raises(TopologyValidationError):
+        report.assert_certified(mn_spec)
+
+    # (e) Explicitly forcing run_single_topology_validation still fails closed.
+    with pytest.raises(TopologyValidationError, match="local single-node processes only"):
+        run_single_topology_validation(mn_spec)
+
+
+@pytest.mark.unit
+def test_cli_multi_node_npu_reports_skipped_without_crashing(tmp_path: Path) -> None:
+    """CLI multi-node path must emit a clean skipped JSON report instead of crashing."""
+    import os
+
+    # Case 1: Simulated 16-NPU host where _npu_device_count() >= world_size and num_nodes=2.
+    patch_dir = tmp_path / "npu16_patch"
+    patch_dir.mkdir()
+    (patch_dir / "sitecustomize.py").write_text(
+        "import rl_engine.validation.distributed.ascend_runner as _ar\n"
+        "_ar._npu_device_count = lambda: 16\n",
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = f"{patch_dir}{os.pathsep}{REPO_ROOT}"
+
+    out_json_16 = tmp_path / "mn_hccl_16npu.json"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(CLI_SCRIPT),
+            "--backend",
+            "hccl",
+            "--world-size",
+            "16",
+            "--num-nodes",
+            "2",
+            "--tp",
+            "2",
+            "--cp",
+            "2",
+            "--ep",
+            "4",
+            "--output-json",
+            str(out_json_16),
+        ],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 1, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    assert "[ERROR]" not in proc.stderr
+    assert "Non-Generalization Notice" in proc.stdout
+    data = json.loads(out_json_16.read_text(encoding="utf-8"))
+    assert data["summary"]["validated_count"] == 0
+    assert data["summary"]["failed_count"] == 0
+    assert data["summary"]["unvalidated_or_skipped_count"] == 1
+    entry = data["unvalidated_or_skipped_configurations"][0]
+    assert entry["status"] == "skipped_hardware_unavailable"
+    assert entry["certified"] is False
+    assert entry["topology"]["execution_scope"] == "multi_node_npu"
+    assert "local single-node runner" in entry["reason"]
+    assert "run_in_initialized_process_group" in entry["reason"]
+
+    # Case 2: Unpatched host (0 NPUs) with explicit multi-node CLI args also reports cleanly.
+    out_json_0 = tmp_path / "mn_hccl_0npu.json"
+    env_plain = dict(os.environ)
+    env_plain["PYTHONPATH"] = str(REPO_ROOT)
+    proc_plain = subprocess.run(
+        [
+            sys.executable,
+            str(CLI_SCRIPT),
+            "--backend",
+            "hccl",
+            "--world-size",
+            "16",
+            "--num-nodes",
+            "2",
+            "--tp",
+            "2",
+            "--cp",
+            "2",
+            "--ep",
+            "4",
+            "--output-json",
+            str(out_json_0),
+        ],
+        cwd=str(REPO_ROOT),
+        env=env_plain,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc_plain.returncode == 1, (
+        f"stdout:\n{proc_plain.stdout}\nstderr:\n{proc_plain.stderr}"
+    )
+    assert "[ERROR]" not in proc_plain.stderr
+    data_plain = json.loads(out_json_0.read_text(encoding="utf-8"))
+    assert data_plain["summary"]["unvalidated_or_skipped_count"] == 1
+    entry_plain = data_plain["unvalidated_or_skipped_configurations"][0]
+    assert entry_plain["status"] == "skipped_hardware_unavailable"
+    assert entry_plain["certified"] is False

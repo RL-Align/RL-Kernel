@@ -2228,8 +2228,8 @@ def _classify_unexecutable_reason(
     available_num_nodes: int,
     available_npus: int,
 ) -> tuple[ValidationStatus, str] | None:
-    """Return ``(status, reason)`` if ``spec`` cannot execute on this host/run."""
-    if spec.execution_scope is ExecutionScope.MULTI_NODE_NPU:
+    """Return ``(status, reason)`` if ``spec`` cannot execute via the local single-node runner."""
+    if spec.execution_scope is ExecutionScope.MULTI_NODE_NPU or spec.num_nodes != 1:
         if available_num_nodes < spec.num_nodes or requested_backend != "hccl":
             return (
                 ValidationStatus.SKIPPED_HARDWARE_UNAVAILABLE,
@@ -2237,6 +2237,12 @@ def _classify_unexecutable_reason(
                 f"not available on local {requested_backend} host "
                 f"(num_nodes={available_num_nodes})",
             )
+        return (
+            ValidationStatus.SKIPPED_HARDWARE_UNAVAILABLE,
+            f"multi-node NPU topology ({spec.num_nodes}x{spec.devices_per_node} HCCL) "
+            f"cannot be spawned by local single-node runner (num_nodes={spec.num_nodes}); "
+            "use run_in_initialized_process_group under a multi-node launcher (e.g. torchrun)",
+        )
     if spec.backend == "hccl":
         if requested_backend != "hccl":
             return (
