@@ -112,13 +112,19 @@ def lowering(arch: int | None, *, execute: bool = False) -> Iterator[list[dict[s
 
     Without ``execute`` each launch is compiled and not run, and Triton never touches the device.
     Kernels compiled inside the block are dropped from the in-process cache on exit, so later
-    launches in the same process compile for the real device again.
+    launches in the same process compile for the real device again. The tree GEMM's plan cache
+    is restored too: a compile-only call holds CPU tensors, and the plan it builds would
+    otherwise be cached under the current CUDA device and handed to later real launches.
     """
 
     from triton.backends.compiler import GPUTarget
     from triton.runtime import driver
     from triton.runtime.jit import JITFunction
 
+    from rl_engine.backends.shared.triton.gemm import det_gemm
+
+    with det_gemm._TREE_PLAN_LOCK:
+        tree_plans = dict(det_gemm._TREE_PLANS)
     drv = driver.active
     records: list[dict[str, Any]] = []
     touched: list[Any] = []
@@ -170,6 +176,9 @@ def lowering(arch: int | None, *, execute: bool = False) -> Iterator[list[dict[s
                 setattr(drv, name, previous)
         for fn in touched:
             fn.device_caches.clear()
+        with det_gemm._TREE_PLAN_LOCK:
+            det_gemm._TREE_PLANS.clear()
+            det_gemm._TREE_PLANS.update(tree_plans)
 
 
 def _assemble_for_local_gpu(arch: int) -> Callable[[], None] | None:

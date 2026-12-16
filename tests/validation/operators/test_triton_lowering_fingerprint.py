@@ -207,6 +207,26 @@ def test_lowering_leaves_the_jit_and_the_driver_as_it_found_them(report):
     assert not det_gemm._det_gemm_fp32_chunk_merge_kernel.device_caches
 
 
+def test_compile_only_tree_calls_leave_no_plan_for_real_launches(report):
+    from rl_engine.backends.shared.triton.gemm import det_gemm
+
+    # A compile-only tree call holds CPU tensors; a real tree GEMM later in the same process
+    # must still get device index tensors (it raised "cpu tensor?" before the plan restore).
+    draw = tool._draw("cpu", as_cuda=True)
+    plans = dict(det_gemm._TREE_PLANS)
+    with tool.lowering(90):
+        det_gemm._triton_tree_gemm(
+            draw((8, 300), 1, torch.bfloat16), draw((300, 16), 2, torch.bfloat16)
+        )
+    assert det_gemm._TREE_PLANS == plans
+    a = torch.randn((8, 300), device="cuda", dtype=torch.bfloat16)
+    b = torch.randn((300, 16), device="cuda", dtype=torch.bfloat16)
+    out = det_gemm._triton_tree_gemm(a, b)
+    assert all(plan.leaf_starts.is_cuda for plan in det_gemm._TREE_PLANS.values())
+    det_gemm._TREE_PLANS.clear()
+    assert torch.equal(det_gemm._triton_tree_gemm(a, b), out)
+
+
 def test_fp_sequences_match_the_baseline_recorded_for_this_triton(report):
     import triton
 
