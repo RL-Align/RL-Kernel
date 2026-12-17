@@ -1,25 +1,34 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""RFC #1015 row 53 gate: full 24-layer Avatar-Mini BF16, streaming rollout == windowed replay.
+"""RFC #1015 row 53 gate: full 24-layer Mini BF16, streaming rollout == windowed replay.
 
-The row 14 parity gate (``streaming_replay_gate.py``) on the **whole** released Avatar-Mini BF16
-backbone: all 24 blocks and the embed / timestep / final-layer tensors are loaded from the released
-checkpoint, a no-grad chunk rollout (KV cache with sink + window, eviction, prompt and reference
-changes) is compared with grad-enabled replays of several chunk windows. Every per-chunk, per-step,
-per-stream velocity / latent / hidden digest, every recomputed prefix KV digest and every noise draw
-must be equal (max abs diff 0). The strict arm (FA4 joint attention, Self-Replay) also replays under
-batch placement and checks the weight-gradient bytes repeat.
+The row 14 parity gate (``streaming_replay_gate.py``) on the **whole** released Avatar-Mini or
+Editing-Mini BF16 backbone: all 24 blocks and the embed / timestep / final-layer tensors are loaded
+from the released checkpoint, and a no-grad chunk rollout (KV cache with sink + window and
+eviction) is compared with grad-enabled replays of several chunk windows. The Avatar session also
+changes the prompt and the references mid-stream. The Editing session (row 28's frame-aligned
+attention) prefills one caption and two references once and feeds one source frame per chunk, with
+windows from chunk 0. Every per-chunk, per-step, per-stream velocity / latent / hidden digest,
+every recomputed prefix KV digest and every noise draw must be equal (max abs diff 0). The strict
+arm (FA4 joint attention, Self-Replay) also replays under batch placement and checks the
+weight-gradient bytes repeat.
 
 What is real and what is not: the weights are the released ones. The conditioning inputs (caption
 states, reference latents, speech features, noise) are seeded random tensors of the right shapes, so
 this gate says nothing about the text, audio and VAE front ends (rows 30-32) or about image quality.
 
 The training view of the fixture clones only the three gradient-probe weights per block
-(``GRAD_NAMES``); the other tensors are shared, so the 38 GB of weights fit once on one 80 GB card.
+(``GRAD_NAMES``); the other tensors are shared, so the Avatar-Mini weights (38 GB) fit once on one
+80 GB card.
 
-Usage: ``python benchmarks/vidu_s3/row53_full_mini_gate.py --weights <root> --out report.json``
-where ``<root>`` holds ``avatar-mini/backbone/bf16/`` (``--layers N`` loads only the first N blocks,
-a smoke arm that never counts as the row 53 result).
+Usage::
+
+    python benchmarks/vidu_s3/row53_full_mini_gate.py --variant editing-mini \
+        --weights <root> --out report.json
+
+``--variant`` is ``avatar-mini`` (default) or ``editing-mini`` and ``<root>`` holds
+``<variant>/backbone/bf16/``. ``--layers N`` loads only the first N blocks, a smoke arm that never
+counts as the row 53 result.
 """
 
 from __future__ import annotations
@@ -43,9 +52,33 @@ from rl_engine.models.vidu_s3 import streaming as S  # noqa: E402
 from rl_engine.models.vidu_s3.config import ViduS3Config  # noqa: E402
 from rl_engine.models.vidu_s3.joint_attention import readback  # noqa: E402
 
-VARIANT: Literal["avatar-mini"] = "avatar-mini"
-SESSION = "evict+prompt4+refs7"
-WINDOWS = [(1, 2), (3, 5), (6, 9)]
+Variant = Literal["avatar-mini", "editing-mini"]
+VARIANTS: tuple[Variant, ...] = ("avatar-mini", "editing-mini")
+
+
+def session_for(
+    cfg: ViduS3Config, chunks: int | None, device: str
+) -> tuple[str, S.AvatarInputs | S.EditingInputs, list[tuple[int, int]]]:
+    """The row 53 session of one Mini variant: name, inputs and replay windows.
+
+    Editing chunk ``t`` is target frame ``t`` (there is no clean head), so its chunks and
+    windows start at 0; ten frames fill the cache (1 sink + 6 window) and evict.
+    """
+    if cfg.variant == "editing-mini":
+        editing = S.random_editing_inputs(
+            cfg, chunks=chunks or 10, grid=(3, 4), seed=11, references=2, device=device
+        )
+        return "evict+2refs", editing, [(0, 1), (3, 5), (6, 9)]
+    avatar = S.random_inputs(
+        cfg,
+        chunks=chunks or 9,
+        grid=(3, 4),
+        seed=11,
+        prompt_changes=(4,),
+        reference_changes=(7,),
+        device=device,
+    )
+    return "evict+prompt4+refs7", avatar, [(1, 2), (3, 5), (6, 9)]
 
 
 @dataclass
@@ -75,12 +108,14 @@ class LeanFixture(S.AvatarFixture):
         )
 
 
-def mini_fixture(root: pathlib.Path, device: str, layers: int | None = None) -> LeanFixture:
-    """The released Avatar-Mini BF16 backbone (first ``layers`` blocks, all when ``None``)."""
+def mini_fixture(
+    root: pathlib.Path, device: str, layers: int | None = None, variant: Variant = "avatar-mini"
+) -> LeanFixture:
+    """The released Mini BF16 backbone (first ``layers`` blocks, all when ``None``)."""
     from rl_engine.models.vidu_s3.loader import load_block, load_globals
 
-    ckpt = root / VARIANT / "backbone" / "bf16"
-    cfg = ViduS3Config.from_json(ckpt / "config.json", VARIANT)
+    ckpt = root / variant / "backbone" / "bf16"
+    cfg = ViduS3Config.from_json(ckpt / "config.json", variant)
     ids = tuple(range(cfg.num_layers if layers is None else layers))
     blocks = [load_block(ckpt, cfg, i, device=device) for i in ids]
     globals_ = {
@@ -97,17 +132,18 @@ def mini_fixture(root: pathlib.Path, device: str, layers: int | None = None) -> 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
-    ap.add_argument("--weights", required=True, help="root holding avatar-mini/backbone/bf16/")
+    ap.add_argument("--weights", required=True, help="root holding <variant>/backbone/bf16/")
+    ap.add_argument("--variant", choices=VARIANTS, default="avatar-mini")
     ap.add_argument("--arms", default="golden,strict")
     ap.add_argument("--layers", type=int, default=None, help="smoke: first N blocks only")
-    ap.add_argument("--chunks", type=int, default=9)
+    ap.add_argument("--chunks", type=int, default=None, help="default: 9 Avatar, 10 Editing")
     args = ap.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     arms = args.arms.split(",")
     dev = "cuda"
     t0 = time.time()
-    fx = mini_fixture(pathlib.Path(args.weights), dev, args.layers)
+    fx = mini_fixture(pathlib.Path(args.weights), dev, args.layers, args.variant)
     load_seconds = round(time.time() - t0, 1)
     full = len(fx.layer_ids) == fx.cfg.num_layers
     report: dict = {
@@ -118,29 +154,23 @@ def main() -> None:
         "python": platform.python_version(),
         "deterministic_algorithms": True,
         "strict": readback() if "strict" in arms else None,
-        "variant": VARIANT,
+        "variant": args.variant,
         "layers_loaded": len(fx.layer_ids),
         "layers_total": fx.cfg.num_layers,
         "full_model": full,
-        "weights": "released avatar-mini bf16; conditioning inputs are seeded random tensors",
+        "weights": f"released {args.variant} bf16; conditioning inputs are seeded random tensors",
         "load_seconds": load_seconds,
         "runs": [],
     }
     t1 = time.time()
     with S.deterministic_algorithms():
-        inputs = {
-            SESSION: S.random_inputs(
-                fx.cfg,
-                chunks=args.chunks,
-                grid=(3, 4),
-                seed=11,
-                prompt_changes=(4,),
-                reference_changes=(7,),
-                device=dev,
-            )
-        }
+        session, inputs, windows = session_for(fx.cfg, args.chunks, dev)
         report["runs"] += run_fixture(
-            f"avatar-mini-real-{len(fx.layer_ids)}L", fx, inputs, {SESSION: WINDOWS}, arms
+            f"{args.variant}-real-{len(fx.layer_ids)}L",
+            fx,
+            {session: inputs},
+            {session: windows},
+            arms,
         )
     report["seconds"] = round(time.time() - t1, 1)
     report["peak_memory_gib"] = round(torch.cuda.max_memory_allocated() / 2**30, 1)
