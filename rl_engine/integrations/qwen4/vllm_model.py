@@ -56,8 +56,6 @@ class TrainingGdnQwen4ForConditionalGeneration(StableQsaQwen4ForConditionalGener
     def __init__(self, *, vllm_config, prefix="model"):
         from .gdn import install_training_gdn, training_forward
 
-        if vllm_config.scheduler_config.max_num_seqs != 1:
-            raise NotImplementedError("training GDN requires max_num_seqs=1")
         run = training_forward()
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         install_training_gdn(self.language_model.model.layers, run)

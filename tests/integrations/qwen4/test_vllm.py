@@ -220,8 +220,8 @@ def test_training_gdn_checkpoint_and_decode(monkeypatch):
 
     x, a, b = rand(7, 4096), rand(7, 16), rand(7, 16)
     weight, al, bias = rand(4096, 1, 4), rand(16).float(), rand(16).float()
-    conv = rand(3, 4096, 3)
-    state = torch.ones(3, 16, 128, 128, device="cuda")
+    conv = rand(4, 4096, 3)
+    state = torch.ones(4, 16, 128, 128, device="cuda")
     layer = SimpleNamespace(
         prefix="gdn",
         kv_cache=(conv, state),
@@ -235,9 +235,9 @@ def test_training_gdn_checkpoint_and_decode(monkeypatch):
         num_prefills=1,
         num_decodes=0,
         num_actual_tokens=6,
-        prefill_state_indices=slot,
+        non_spec_state_indices_tensor=slot,
         prefill_has_initial_state=slot == 0,
-        checkpoint=SimpleNamespace(offsets=[4], state_indices=slot - 1),
+        checkpoint=SimpleNamespace(offsets=[4], query_lens=[6], state_indices=slot - 1),
     )
     context = SimpleNamespace(attn_metadata={"gdn": meta})
     monkeypatch.setattr(gdn, "get_forward_context", lambda: context)
@@ -260,8 +260,8 @@ def test_training_gdn_checkpoint_and_decode(monkeypatch):
 
     out = x.new_empty(7, 16, 128)
     gdn._core(layer, None, run, contract, x[:6], b[:6], a[:6], out[:6])
-    _, window, checkpoint = reference(4)
-    assert torch.equal(conv[1:2], window.bfloat16())
+    _, window4, checkpoint = reference(4)
+    assert torch.equal(conv[1:2], window4.bfloat16())
     assert torch.equal(state[1:2], checkpoint)
 
     meta.num_prefills, meta.num_decodes, meta.num_actual_tokens = 0, 1, 1
@@ -269,8 +269,38 @@ def test_training_gdn_checkpoint_and_decode(monkeypatch):
     gdn._core(layer, None, run, contract, x[6:], b[6:], a[6:], out[6:])
     expected, window, final = reference(7)
     assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
-    assert torch.equal(conv[2:], window.bfloat16())
-    assert torch.equal(state[2:].view(torch.int32), final.view(torch.int32))
+    assert torch.equal(conv[2:3], window.bfloat16())
+    assert torch.equal(state[2:3].view(torch.int32), final.view(torch.int32))
+
+    # The continued row has moved to the front of a mixed batch. A new
+    # prefill reuses a dirty slot. Padding must leave slot zero intact.
+    old_conv, old_state = conv[0].clone(), state[0].clone()
+    conv[2].copy_(conv[1])
+    state[2].copy_(checkpoint[0])
+    meta.num_prefills = 1
+    meta.num_actual_tokens = 7
+    meta.non_spec_state_indices_tensor = torch.tensor([2, 1, 0], device="cuda")
+    meta.non_spec_query_start_loc = torch.tensor([0, 1, 7, 7], device="cuda", dtype=torch.int32)
+    order = torch.tensor([4, 0, 1, 2, 3, 4, 5], device="cuda")
+    gdn._core(layer, None, run, contract, x[order], b[order], a[order], out)
+    assert torch.equal(out, expected[order])
+    assert torch.equal(state[2], reference(5)[2][0])
+    assert torch.equal(state[1], reference(6)[2][0])
+    assert torch.equal(conv[0], old_conv) and torch.equal(state[0], old_state)
+
+    # On the same mixed layout only the second request has a checkpoint.
+    # Its offset is relative to that request, after the leading decode.
+    conv[2].copy_(window4[0])
+    state[2].copy_(checkpoint[0])
+    meta.checkpoint = SimpleNamespace(
+        query_lens=[1, 6], offsets=[0, 3], state_indices=torch.tensor([0, 3], device="cuda")
+    )
+    gdn._core(layer, None, run, contract, x[order], b[order], a[order], out)
+    assert torch.equal(out, expected[order])
+    _, history3, state3 = reference(3)
+    assert torch.equal(conv[3], history3[0].bfloat16())
+    assert torch.equal(state[3], state3[0])
+    assert torch.equal(conv[0], old_conv) and torch.equal(state[0], old_state)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip, reason="CUDA only")
