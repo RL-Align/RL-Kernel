@@ -57,7 +57,8 @@ needs an open PR.
 | Attention output gate | Megatron `attention_output_gate` | **Megatron `dev` only** (file absent on `main`) | ran: Megatron unit tests | 50 passed |
 | Full 64-layer training step | VIME actor + Megatron | | not run (row 05) | unverified |
 | TP / CP / SP for GDN | Megatron native GDN | Megatron `dev` | not run: a 4-rank run of these tests did not finish | unverified |
-| Rollout, GDN prefill | FlashInfer kernel (`requested=auto`) | vLLM main | ran (SM100); SM90 dispatch read from source only | pass on SM100 |
+| Rollout, GDN prefill | FlashInfer kernel (`requested=auto`); the CuTe-DSL Blackwell kernel on SM100, a JIT-compiled FlashInfer kernel on SM90 | vLLM main | ran (SM90, SM100) | pass |
+| Rollout, attention | vLLM auto selection: `FLASH_ATTN` on SM90, `FLASHINFER` on SM100 | vLLM main | ran (SM90, SM100) | pass |
 | Rollout, GDN decode | vendored FLA: packed Triton recurrence for decode-only batches (`VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE`, default on), `fused_sigmoid_gating_delta_rule_update` for mixed batches | vLLM main | read from source; the smoke test generates tokens but the kernel id is not logged | dispatch unverified |
 | Logprob return | `logprobs_mode=processed_logprobs` | vLLM main | ran | finite, aligned with tokens |
 | Logprobs of the top-p support | `return_sampling_mask_logprobs`, required by the recipe (top-p 0.95 with score centering) | **image** (`vllm-score-centering.patch`) | ran | aligned with the sampling mask |
@@ -68,8 +69,8 @@ needs an open PR.
 | Multi-node | Ray actor groups; recipe uses 3 training and 3 inference nodes | VIME main | read from source only | unverified |
 | RL-Kernel strict GDN, attention, logprob bindings | rows 38, 39 | not on `main` or `test-qwen38-27b` | | missing |
 
-Runtime checks ran on one NVIDIA B200 (driver 580.126.20). **Nothing here has run on H100 yet**,
-which is the hardware row 03 names.
+Runtime checks ran on one NVIDIA H100 (driver 580.178.04), the hardware row 03 names, and on one
+NVIDIA B200 (driver 580.126.20). Both runs gave the same test counts.
 
 ## What rows 38, 39 and 62 should know
 
