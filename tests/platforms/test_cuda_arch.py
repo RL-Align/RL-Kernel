@@ -62,15 +62,18 @@ def test_families_and_smem_table():
         ("103", (10, 3)),
         ("sm_100f", (10, 0)),
         ("9", (9, 0)),
+        ("90", (9, 0)),
+        ("86", (8, 6)),
     ],
 )
 def test_parse_cc(text, expected):
     assert parse_cc(text) == expected
 
 
-def test_parse_cc_rejects_garbage():
-    with pytest.raises(ValueError):
-        parse_cc("blackwell")
+@pytest.mark.parametrize("text", ["blackwell", "10", "12", "sm_12", ""])
+def test_parse_cc_rejects_garbage_and_ambiguous_two_digits(text):
+    with pytest.raises(ValueError, match="cannot parse CUDA compute capability"):
+        parse_cc(text)
 
 
 def test_current_arch_env_override_without_gpu(monkeypatch):

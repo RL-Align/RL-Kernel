@@ -63,6 +63,19 @@ def strict_contract_enabled() -> bool:
     return legacy in {"1", "true", "yes", "on"}
 
 
+def fail_on_fallback_enabled() -> bool:
+    """Whether a changed backend selection must raise (strict) rather than warn.
+
+    Strict must be requested through ``RL_KERNEL_MODE=strict`` or the legacy
+    ``VIME_RL_KERNEL_STRICT``; as in ``strict_contract_enabled``, unset is not strict.
+    """
+
+    configured = os.getenv("RL_KERNEL_MODE")
+    if configured is not None:
+        return rl_kernel_mode_policy(configured).fail_on_fallback
+    return strict_contract_enabled()
+
+
 def route_report_enabled() -> bool:
     enabled = os.getenv("RL_KERNEL_ROUTE_REPORT", "1").strip().lower()
     if enabled in {"0", "false", "no", "off"}:
@@ -83,6 +96,7 @@ def route_report_enabled() -> bool:
 __all__ = [
     "RLKernelMode",
     "RLKernelModePolicy",
+    "fail_on_fallback_enabled",
     "rl_kernel_mode",
     "rl_kernel_mode_policy",
     "route_report_enabled",

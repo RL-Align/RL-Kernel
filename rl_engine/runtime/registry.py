@@ -33,6 +33,7 @@ from rl_engine.contracts.operators.logprob import (
 from rl_engine.platforms import cuda_arch as _cuda_arch
 from rl_engine.platforms.cuda_arch import ArchRequirement, CudaArch, requires_arch
 from rl_engine.platforms.device import device_ctx
+from rl_engine.runtime.policy import fail_on_fallback_enabled
 from rl_engine.runtime.semantic_registry import (
     OperatorBackendDescriptor,
     OperatorFallbackPolicy,
@@ -275,6 +276,9 @@ def build_cuda_priority(
     ``rl_engine._C`` (or ``None``): arch-specific backends are inserted at the
     front only when ``_C`` exports their entry point and their rule allows
     ``arch``; then every list is filtered through ``CUDA_BACKEND_ARCH_RULES``.
+
+    Each filtered entry names the ``next_candidate`` that moved up into its place,
+    so dispatch can tell whether the gate changed a selection.
     """
 
     priority = {op_type: list(candidates) for op_type, candidates in base.items()}
@@ -314,14 +318,21 @@ def build_cuda_priority(
             priority[op_type].insert(0, backend)
 
     for op_type, candidates in priority.items():
-        kept = []
+        kept: List[OpBackend] = []
+        # Dropped entries still waiting for the next surviving candidate.
+        pending = [item for item in filtered if item["op_type"] == op_type]
         for backend in candidates:
             rule = CUDA_BACKEND_ARCH_RULES.get(backend)
             reason = None if rule is None else rule.check(arch, binary_probe=binary_probe)
             if reason is None:
                 kept.append(backend)
+                for item in pending:
+                    item["next_candidate"] = backend.name
+                pending = []
             else:
-                filtered.append({"op_type": op_type, "backend": backend.name, "reason": reason})
+                item = {"op_type": op_type, "backend": backend.name, "reason": reason}
+                filtered.append(item)
+                pending.append(item)
         priority[op_type] = kept
     return priority, filtered
 
@@ -567,6 +578,8 @@ class KernelRegistry:
     def __init__(self):
         self._instance_cache: Dict[str, Any] = {}
         self._failed_backends: Set[str] = set()
+        self._arch_filtered_instantiates: Dict[str, bool] = {}
+        self._arch_fallback_warned: Set[str] = set()
         self.semantic = SemanticOperatorCatalog(_default_semantic_descriptors())
 
         common_roles = frozenset({AttentionRole.TRAIN, AttentionRole.INFER})
@@ -941,7 +954,6 @@ class KernelRegistry:
             }
             for platform, candidates in self._logprob_candidates.items()
         }
-
         # deterministic vocab-parallel TP logprob reference.
         ws2_tp_logprob_capability = LogprobBackendCapability(
             backend_id="pytorch-vocab-parallel-logp-ws2",
@@ -1121,19 +1133,29 @@ class KernelRegistry:
         on this arch, then drops every cuda candidate whose
         ``CUDA_BACKEND_ARCH_RULES`` entry rejects the device (SM90-only
         kernels on SM100/SM103/SM120, ``_C`` built for another arch, ...).
-        Triton/PyTorch candidates have no rule and are always kept.
+        Triton/PyTorch candidates have no rule and are always kept. When a
+        dropped backend would otherwise have been selected, dispatch reports it
+        (see ``_report_arch_fallback``).
         """
 
         self._arch_filtered: List[Dict[str, str]] = []
+        self._arch_fallbacks: Dict[str, Dict[str, Any]] = {}
         self._cuda_arch: Optional[CudaArch] = None
         if device_ctx.device_type != "cuda" or not torch.cuda.is_available():
+            return
+        # Outside the try: a malformed RL_KERNEL_FORCE_CC must raise, not leave
+        # the registry ungated.
+        arch = _cuda_arch.current_arch()
+        if arch is None:
+            if torch.version.hip is None:
+                logger.warning(
+                    "Could not read the CUDA compute capability; CUDA backends are not gated "
+                    "for this device."
+                )
             return
         try:
             from rl_engine.backends.extension import _C, _EXT_AVAILABLE
 
-            arch = _cuda_arch.current_arch()
-            if arch is None:
-                return
             self._cuda_arch = arch
             if arch.is_simulated:
                 logger.warning(
@@ -1189,6 +1211,82 @@ class KernelRegistry:
 
         return [dict(item) for item in getattr(self, "_arch_filtered", [])]
 
+    @property
+    def arch_fallbacks(self) -> Dict[str, Dict[str, Any]]:
+        """Per op type, the last dispatch whose selection the arch gate changed."""
+
+        return {op: dict(record) for op, record in getattr(self, "_arch_fallbacks", {}).items()}
+
+    def _arch_displaced(
+        self,
+        op_type: str,
+        selected: OpBackend,
+        candidates: List[OpBackend],
+    ) -> List[Dict[str, str]]:
+        """Arch-filtered backends that would have been selected before ``selected``.
+
+        A filtered backend counts only if it ranked ahead of ``selected`` and it
+        instantiates here: one that is not compiled or installed would have been
+        skipped without the gate too.
+        """
+
+        displaced = []
+        for item in getattr(self, "_arch_filtered", []):
+            if item["op_type"] != op_type or "next_candidate" not in item:
+                continue
+            successor = OpBackend[item["next_candidate"]]
+            if successor not in candidates:
+                continue
+            if candidates.index(selected) < candidates.index(successor):
+                continue
+            backend = OpBackend[item["backend"]]
+            if self._instantiates(backend):
+                displaced.append({"backend": backend.name, "reason": item["reason"]})
+        return displaced
+
+    def _instantiates(self, backend: OpBackend) -> bool:
+        if backend.name not in self._arch_filtered_instantiates:
+            try:
+                op_class = self._load_backend(backend)
+                usable = op_class is not None and op_class() is not None
+            except Exception as exc:
+                logger.debug(f"Arch-filtered {backend.name} is not usable here: {exc}")
+                usable = False
+            self._arch_filtered_instantiates[backend.name] = usable
+        return self._arch_filtered_instantiates[backend.name]
+
+    def _report_arch_fallback(
+        self, op_type: str, selected: OpBackend, displaced: List[Dict[str, str]]
+    ) -> None:
+        """Record a selection the arch gate changed; raise in strict mode, else warn once.
+
+        The replacement may use different arithmetic, so a trainer and a rollout
+        on different GPUs could disagree without either failing.
+        """
+
+        if not displaced:
+            return
+        arch = self._cuda_arch
+        self._arch_fallbacks[op_type] = {
+            "selected": selected.name,
+            "displaced": displaced,
+            "arch": arch.to_dict() if arch is not None else None,
+        }
+        reasons = "; ".join(f"{item['backend']} ({item['reason']})" for item in displaced)
+        message = (
+            f"'{op_type}' uses {selected.name} on {arch.sm if arch is not None else 'cuda'} "
+            f"because the architecture gate dropped {reasons}. A process on another GPU may "
+            "run different arithmetic for this op."
+        )
+        if fail_on_fallback_enabled():
+            raise RuntimeError(
+                f"{message} RL_KERNEL_MODE=strict does not allow this; rebuild the extension for "
+                "this GPU, or use RL_KERNEL_MODE=audit to only warn."
+            )
+        if op_type not in self._arch_fallback_warned:
+            self._arch_fallback_warned.add(op_type)
+            logger.warning(message)
+
     def cuda_candidates_for_arch(
         self,
         arch: CudaArch,
@@ -1220,6 +1318,9 @@ class KernelRegistry:
         for backend in candidates:
             op_instance = self._get_or_create_backend(backend)
             if op_instance is not None:
+                if platform == "cuda":
+                    displaced = self._arch_displaced(op_type, backend, candidates)
+                    self._report_arch_fallback(op_type, backend, displaced)
                 return op_instance
 
         raise RuntimeError(f"No functional backend found for {op_type} on {platform}")
@@ -1340,6 +1441,7 @@ class KernelRegistry:
                 "actual_backend": capability.backend_id,
                 "backend_enum": backend.name,
                 "platform": platform,
+                "cuda_arch": self.cuda_arch.to_dict() if self.cuda_arch else None,
                 "fallback": capability_rejections > 0,
                 "prior_rejections": list(rejected),
                 "contract": contract.to_dict(),
@@ -1446,6 +1548,7 @@ class KernelRegistry:
                     "actual_backend": capability.backend_id,
                     "backend_enum": backend.name,
                     "platform": platform,
+                    "cuda_arch": self.cuda_arch.to_dict() if self.cuda_arch else None,
                     "fallback": capability_rejections > 0,
                     "prior_rejections": list(rejected),
                     "contract": contract.to_dict(),

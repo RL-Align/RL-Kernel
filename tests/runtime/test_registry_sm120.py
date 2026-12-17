@@ -65,7 +65,12 @@ def _fake_extension(symbols):
 
 
 def _make_registry(monkeypatch, cc, *, compiled=True, binary_ok=None, sm90_logp=True):
+    """``binary_ok`` is the probe verdict for every module, or a dict keyed by module name."""
+
     from rl_engine.backends import extension as ext_module
+
+    def probe(module, arch):
+        return binary_ok[module] if isinstance(binary_ok, dict) else binary_ok
 
     monkeypatch.delenv(cuda_arch.FORCE_CC_ENV, raising=False)
     if sm90_logp:
@@ -79,7 +84,7 @@ def _make_registry(monkeypatch, cc, *, compiled=True, binary_ok=None, sm90_logp=
     monkeypatch.setattr(registry_module.torch.cuda, "get_device_capability", lambda *a: cc)
     monkeypatch.setattr(ext_module, "_EXT_AVAILABLE", compiled)
     monkeypatch.setattr(ext_module, "_C", _fake_extension(_ALL_SYMBOLS) if compiled else None)
-    monkeypatch.setattr(cuda_arch, "module_binary_runs_on", lambda module, arch: binary_ok)
+    monkeypatch.setattr(cuda_arch, "module_binary_runs_on", probe)
     return KernelRegistry()
 
 
@@ -96,8 +101,10 @@ def _allowed(backend, arch):
     return rule is None or rule.allows(arch)
 
 
-def _install_dummy_loader(monkeypatch, registry):
+def _install_dummy_loader(monkeypatch, registry, *, missing=()):
     def load(backend):
+        if backend in missing:
+            return None
         return type(f"Dummy{backend.name}", (), {"backend": backend})
 
     monkeypatch.setattr(registry, "_load_backend", load)
@@ -196,6 +203,135 @@ def test_extension_built_for_another_arch_drops_every_ext_backend(monkeypatch):
     assert registry.get_op("logp_deterministic").backend is OpBackend.PYTORCH_NATIVE
     reasons = [f["reason"] for f in registry.arch_filtered_backends]
     assert any("rl_engine._C" in r and "sm_120" in r for r in reasons)
+
+
+@pytest.fixture
+def warnings_logged():
+    import logging
+
+    records = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record):
+            records.append(record.getMessage())
+
+    log = registry_module.logger
+    handler, level = _Capture(level=logging.WARNING), log.level
+    log.addHandler(handler)
+    log.setLevel(logging.WARNING)
+    yield records
+    log.removeHandler(handler)
+    log.setLevel(level)
+
+
+@pytest.fixture(autouse=True)
+def _no_mode_env(monkeypatch):
+    monkeypatch.delenv("RL_KERNEL_MODE", raising=False)
+    monkeypatch.delenv("VIME_RL_KERNEL_STRICT", raising=False)
+
+
+@pytest.mark.parametrize(
+    "module,op_type,dropped,selected",
+    [
+        ("rl_engine._C", "silu", "CUDA_SILU", "TRITON_SILU"),
+        ("flash_attn_2_cuda", "attn", "FLASH_ATTN", None),
+    ],
+)
+def test_each_rule_probes_its_own_module(monkeypatch, module, op_type, dropped, selected):
+    verdicts = {"rl_engine._C": True, "flash_attn_2_cuda": True, module: False}
+    registry = _make_registry(monkeypatch, SM90, binary_ok=verdicts)
+    _install_dummy_loader(monkeypatch, registry)
+    filtered = {item["backend"] for item in registry.arch_filtered_backends}
+    assert dropped in filtered
+    other = {"CUDA_SILU", "FLASH_ATTN"} - {dropped}
+    assert not filtered & other
+    chosen = registry.get_op(op_type).backend
+    assert chosen.name != dropped and (selected is None or chosen.name == selected)
+
+
+@pytest.mark.parametrize("strict_env", ["RL_KERNEL_MODE", "VIME_RL_KERNEL_STRICT"])
+def test_strict_mode_raises_when_the_gate_changes_the_selection(
+    monkeypatch, warnings_logged, strict_env
+):
+    registry = _make_registry(monkeypatch, SM120, binary_ok=False)
+    _install_dummy_loader(monkeypatch, registry)
+    monkeypatch.setenv(strict_env, "strict" if strict_env == "RL_KERNEL_MODE" else "1")
+    for op_type, dropped in (("det_gemm", "CUDA_DET_GEMM"), ("rope", "CUDA_ROPE_SM90")):
+        with pytest.raises(RuntimeError, match=f"{dropped}.*strict does not allow"):
+            registry.get_op(op_type)
+    # Leaving strict mode afterwards still warns.
+    monkeypatch.setenv("RL_KERNEL_MODE", "audit")
+    assert registry.get_op("det_gemm").backend is OpBackend.TRITON_DET_GEMM
+    assert any("'det_gemm' uses TRITON_DET_GEMM" in m for m in warnings_logged)
+    monkeypatch.setenv("RL_KERNEL_MODE", "strict")
+    # Nothing was dropped for this op, so strict mode has nothing to refuse.
+    assert registry.get_op("rms_norm").backend is OpBackend.PYTORCH_NATIVE_RMS_NORM
+
+
+@pytest.mark.parametrize("mode", [None, "auto", "audit"])
+def test_changed_selection_is_recorded_and_warned_once(monkeypatch, warnings_logged, mode):
+    registry = _make_registry(monkeypatch, SM120, binary_ok=False)
+    _install_dummy_loader(monkeypatch, registry)
+    if mode is not None:
+        monkeypatch.setenv("RL_KERNEL_MODE", mode)
+    for _ in range(2):
+        assert registry.get_op("det_gemm").backend is OpBackend.TRITON_DET_GEMM
+    assert len([m for m in warnings_logged if "'det_gemm' uses TRITON_DET_GEMM" in m]) == 1
+    record = registry.arch_fallbacks["det_gemm"]
+    assert record["selected"] == "TRITON_DET_GEMM" and record["arch"]["sm"] == "sm_120"
+    assert [item["backend"] for item in record["displaced"]] == ["CUDA_DET_GEMM"]
+
+
+def test_dropping_a_backend_that_is_not_compiled_is_no_fallback(monkeypatch, warnings_logged):
+    # A _C built for SM120 has no SM90 RoPE: Triton is selected with or without the gate.
+    registry = _make_registry(monkeypatch, SM120)
+    _install_dummy_loader(monkeypatch, registry, missing=(OpBackend.CUDA_ROPE_SM90,))
+    monkeypatch.setenv("RL_KERNEL_MODE", "strict")
+    assert "CUDA_ROPE_SM90" in {item["backend"] for item in registry.arch_filtered_backends}
+    assert registry.get_op("rope").backend is OpBackend.TRITON_ROPE
+    assert registry.arch_fallbacks == {} and not warnings_logged
+
+
+def test_broken_wrapper_of_a_dropped_backend_does_not_break_dispatch(monkeypatch):
+    registry = _make_registry(monkeypatch, SM120)
+    _install_dummy_loader(monkeypatch, registry)
+    load = registry._load_backend
+
+    def broken(backend):
+        if backend is OpBackend.CUDA_ROPE_SM90:
+            raise ImportError("wrapper bug", name="rl_engine.missing")
+        return load(backend)
+
+    monkeypatch.setattr(registry, "_load_backend", broken)
+    assert registry.get_op("rope").backend is OpBackend.TRITON_ROPE
+    assert registry.arch_fallbacks == {}
+
+
+def test_contract_dispatch_provenance_names_the_arch(monkeypatch):
+    from tests.contracts.operators.test_logprob_contract import _contract
+
+    registry = _make_registry(monkeypatch, SM120)
+    _install_dummy_loader(monkeypatch, registry)
+    provenance = registry.get_logprob_op(_contract()).provenance
+    assert provenance["platform"] == "cuda" and provenance["cuda_arch"]["sm"] == "sm_120"
+
+
+def test_malformed_force_cc_raises_instead_of_leaving_the_registry_ungated(monkeypatch):
+    _make_registry(monkeypatch, SM120)
+    monkeypatch.setenv(cuda_arch.FORCE_CC_ENV, "12")
+    with pytest.raises(ValueError, match="RL_KERNEL_FORCE_CC: cannot parse CUDA compute"):
+        KernelRegistry()
+
+
+def test_unreadable_capability_is_warned_about(monkeypatch, warnings_logged):
+    _make_registry(monkeypatch, SM120)
+
+    def unreadable(*args):
+        raise RuntimeError("no device")
+
+    monkeypatch.setattr(registry_module.torch.cuda, "get_device_capability", unreadable)
+    assert KernelRegistry().cuda_arch is None
+    assert any("backends are not gated" in m for m in warnings_logged)
 
 
 def test_unknown_binary_verdict_keeps_portable_backends(monkeypatch):

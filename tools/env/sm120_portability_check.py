@@ -178,6 +178,7 @@ def run_gpu(args: argparse.Namespace) -> Dict[str, Any]:
                     "trace": traceback.format_exc(limit=3) if args.verbose else None,
                 }
         report["ops"][op_type] = entry
+    report["arch_fallbacks"] = kernel_registry.arch_fallbacks
     return report
 
 

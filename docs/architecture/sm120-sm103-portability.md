@@ -21,7 +21,8 @@ RTX PRO 6000D; run it on any other real device.
 
 * `rl_engine/platforms/cuda_arch.py` resolves the device to a `CudaArch`
   (family, compute capability, smem opt-in budget). `RL_KERNEL_FORCE_CC=12.0`
-  overrides the device for testing and simulation.
+  overrides the device for testing and simulation; a value that cannot be parsed
+  (including the ambiguous `12`) raises when the registry is built on a CUDA host.
 * `rl_engine/runtime/registry.py::CUDA_BACKEND_ARCH_RULES` maps each
   arch-specific CUDA `OpBackend` to an `ArchRequirement`.
   `build_cuda_priority()` (called from `_adjust_priority_for_hardware`)
@@ -30,6 +31,15 @@ RTX PRO 6000D; run it on any other real device.
   without a rule (all Triton and PyTorch backends) are never dropped, so every
   op type keeps its portable tail. Dropped entries are logged at INFO and are
   available as `kernel_registry.arch_filtered_backends`.
+* When a dropped backend would otherwise have been selected (it ranked first and
+  it instantiates, i.e. its entry point is compiled into `_C`), the replacement
+  can use different arithmetic. `get_op` then logs a WARNING once per op type
+  and records the change in `kernel_registry.arch_fallbacks`; with
+  `RL_KERNEL_MODE=strict` it raises instead (unset only warns). No gated backend
+  can serve a WS2 contract today, so `get_logprob_op` and `get_attention_op`
+  only add `cuda_arch` to their provenance. This covers one process: a rollout
+  whose `_C` never had the SM90 kernels drops nothing, so comparing a trainer
+  with a rollout still means comparing what each selected.
 * `rl_engine._C` is compiled for exactly one architecture, the build host's
   (`-gencode=arch=compute_XY,code=sm_XY`, no PTX; `build_tools/extensions.py:306`;
   the SM90 sources use `compute_XYa`, `:398`). Every `_C`-backed rule therefore

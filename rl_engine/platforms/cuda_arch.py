@@ -181,7 +181,11 @@ def make_arch(
 
 
 def parse_cc(text: str) -> Tuple[int, int]:
-    """Parse ``"12.0"``, ``"12,0"``, ``"120"``, ``"sm_120"``, ``"sm_90a"`` or ``"9"``."""
+    """Parse ``"12.0"``, ``"12,0"``, ``"120"``, ``"sm_120"``, ``"sm_90a"`` or ``"9"``.
+
+    Two digits starting with 1 are rejected: ``"12"`` may mean 12.0 or 1.2, and
+    reading it as ``sm_12`` would gate for an architecture that does not exist.
+    """
 
     raw = str(text).strip().lower()
     value = raw
@@ -199,6 +203,8 @@ def parse_cc(text: str) -> Tuple[int, int]:
             raise ValueError
         if len(value) == 1:
             return int(value), 0
+        if len(value) == 2 and value[0] == "1":
+            raise ValueError
         return int(value[:-1]), int(value[-1])
     except ValueError:
         raise ValueError(
@@ -242,7 +248,10 @@ def current_arch(device: Optional[DeviceLike] = None) -> Optional[CudaArch]:
 
     forced = os.getenv(FORCE_CC_ENV, "").strip()
     if forced:
-        major, minor = parse_cc(forced)
+        try:
+            major, minor = parse_cc(forced)
+        except ValueError as exc:
+            raise ValueError(f"{FORCE_CC_ENV}: {exc}") from None
         return make_arch(major, minor, source="env")
     if torch.version.hip is not None:
         return None
