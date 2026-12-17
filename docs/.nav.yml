@@ -32,6 +32,7 @@ nav:
       - operators/embedding.md
       - operators/final-logit-softcap.md
       - operators/qwen3-6-partial-rope.md
+      - operators/moe-router.md
   - Developer Guide:
     - contributing/README.md
     - Contributor Guide: contributing/contributor-guide.md
