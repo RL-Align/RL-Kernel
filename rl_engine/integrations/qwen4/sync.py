@@ -172,16 +172,33 @@ class Qwen4Sync:
 
     _phase = "uninitialized"
     _request_lock = None
+    _active_requests = 0
+    _drained = None
+    _owns_pause = False
+    _weight_hashes = None
+    capture_qsa = False
 
     async def collective_rpc(self, method, *args, **kwargs):
         if method != "update_weights_from_ipc":
             return await super().collective_rpc(method, *args, **kwargs)
-        if self._phase in ("loading", "clearing", "publishing") or (
-            self._request_lock is not None and self._request_lock.locked()
-        ):
-            raise RuntimeError("Qwen4 refit requires an idle synchronous replica")
+        if self._phase in ("loading", "clearing", "publishing"):
+            raise RuntimeError("concurrent Qwen4 refit")
         self._phase = "loading"
         try:
+            # verl starts the sender before awaiting the RPC. Drain requests
+            # instead of rejecting a busy replica and stranding the sender.
+            if self._active_requests:
+                self._drained = asyncio.Event()
+                try:
+                    await self._drained.wait()
+                finally:
+                    self._drained = None
+            # An abort can remove the frontend request before the scheduler
+            # finishes it. Drain in EngineCore and close HTTP admission too.
+            # Never resume a pause owned by verl (e.g. abort_all_requests).
+            if not await self.engine.is_paused():
+                await self.engine.pause_generation(mode="wait", clear_cache=False)
+                self._owns_pause = True
             result = await super().collective_rpc(method, *args, **kwargs)
         except BaseException:
             self._phase = "failed"
@@ -224,46 +241,82 @@ class Qwen4Sync:
         """Resume the unchanged weights after colocated reward evaluation."""
         if self._phase != "cleared" or self.global_steps is None:
             raise RuntimeError("restore requires a committed version and a completed cache reset")
-        await self._publish(self.global_steps)
+        if self._weight_hashes is None:
+            raise RuntimeError("restore requires a committed weight digest")
+        await self._publish(self.global_steps, restore=True)
 
-    async def _publish(self, global_steps):
+    async def _publish(self, global_steps, *, restore=False):
+        previous = self.global_steps, self._weight_hashes
         self._phase = "publishing"
         try:
             acks = await self.collective_rpc("qwen4_commit", args=(global_steps,))
-            if acks != [global_steps] * self.config.tensor_model_parallel_size:
+            if len(acks) != self.config.tensor_model_parallel_size or any(
+                version != global_steps for version, _ in acks
+            ):
                 raise RuntimeError("Qwen4 worker version disagreement")
+            hashes = tuple(digest for _, digest in acks)
+            if restore and hashes != self._weight_hashes:
+                raise RuntimeError("restored Qwen4 worker weight digest disagreement")
             await super().set_global_steps(global_steps)
+            self._weight_hashes = hashes
+            if self._owns_pause:
+                await self.engine.resume_generation()
+                self._owns_pause = False
         except BaseException:
+            self.global_steps, self._weight_hashes = previous
             self._phase = "cleared"
             raise
         self._phase = "ready"
 
+    async def resume_engine_generation(self):
+        if self._phase != "ready":
+            raise RuntimeError("no committed Qwen4 weight version")
+        await super().resume_engine_generation()
+
     async def generate(self, prompt_ids, sampling_params, request_id, *args, **kwargs):
-        # One request in flight so each eager indexer call has unambiguous ownership.
-        if self._request_lock is None:
-            self._request_lock = asyncio.Lock()
-        async with self._request_lock:
-            if self._phase != "ready":
-                raise RuntimeError("no committed Qwen4 weight version")
-            # vLLM's R3 connector needs prefix caching enabled. A prefix hit
-            # would skip indexer calls and leave holes in the QSA recording.
-            sampling_params = dict(sampling_params, skip_reading_prefix_cache=True)
-            try:
-                await self.collective_rpc("qwen4_record", args=(self.global_steps,))
-                output = await super().generate(
+        if self._phase != "ready":
+            raise RuntimeError("no committed Qwen4 weight version")
+        self._active_requests += 1
+        try:
+            if not self.capture_qsa:
+                return await super().generate(
                     prompt_ids, sampling_params, request_id, *args, **kwargs
                 )
-            finally:
-                parts = await self.collective_rpc("qwen4_finish")
-            if output.stop_reason != "aborted":
-                if output.routed_experts is None or output.num_preempted:
-                    raise RuntimeError("Qwen4 replay requires uninterrupted R3 output")
-                output.extra_fields["qwen4_inputs"] = list(prompt_ids) + output.token_ids[:-1]
-                output.extra_fields["qwen4_qsa"] = parts[0]
-                replay_targets(
-                    output,
-                    weight_version=self.global_steps,
-                    num_tokens=len(prompt_ids) + len(output.token_ids) - 1,
-                    device="cpu",
-                )
-            return output
+            # One request in flight so eager indexer calls have unambiguous ownership.
+            if self._request_lock is None:
+                self._request_lock = asyncio.Lock()
+            async with self._request_lock:
+                if self.engine.get_num_unfinished_requests():
+                    raise RuntimeError("QSA capture requires an idle engine")
+                # R3 needs prefix caching enabled. A hit would leave holes in the recording.
+                params = dict(sampling_params, skip_reading_prefix_cache=True)
+                return await self._capture(prompt_ids, params, request_id, *args, **kwargs)
+        finally:
+            self._active_requests -= 1
+            if not self._active_requests and self._drained is not None:
+                self._drained.set()
+
+    async def _capture(self, prompt_ids, sampling_params, request_id, *args, **kwargs):
+        try:
+            await self.collective_rpc("qwen4_record", args=(self.global_steps,))
+            output = await super().generate(
+                prompt_ids, sampling_params, request_id, *args, **kwargs
+            )
+        finally:
+            parts = await self.collective_rpc("qwen4_finish")
+        if output.stop_reason != "aborted":
+            if output.routed_experts is None or output.num_preempted:
+                raise RuntimeError("Qwen4 replay requires uninterrupted R3 output")
+            if len(parts) != self.config.tensor_model_parallel_size or any(
+                part != parts[0] for part in parts[1:]
+            ):
+                raise RuntimeError("QSA selections differ across TP workers")
+            output.extra_fields["qwen4_inputs"] = list(prompt_ids) + output.token_ids[:-1]
+            output.extra_fields["qwen4_qsa"] = parts[0]
+            replay_targets(
+                output,
+                weight_version=self.global_steps,
+                num_tokens=len(prompt_ids) + len(output.token_ids) - 1,
+                device="cpu",
+            )
+        return output

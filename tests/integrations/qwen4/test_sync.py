@@ -20,8 +20,14 @@ class Server:
     config = SimpleNamespace(external_kv_cache_invalidation="reset", tensor_model_parallel_size=2)
 
     def __init__(self):
-        self.engine = SimpleNamespace(reset_prefix_cache=AsyncMock(return_value=True))
-        self.rpc = AsyncMock(return_value=[7, 7])
+        self.engine = SimpleNamespace(
+            reset_prefix_cache=AsyncMock(return_value=True),
+            get_num_unfinished_requests=Mock(return_value=0),
+            pause_generation=AsyncMock(),
+            is_paused=AsyncMock(return_value=False),
+            resume_generation=AsyncMock(),
+        )
+        self.rpc = AsyncMock(return_value=[(7, "a"), (7, "b")])
 
     async def collective_rpc(self, method, **kwargs):
         return await self.rpc(method, **kwargs)
@@ -52,11 +58,11 @@ def test_refit_requires_cache_and_all_worker_acks():
         server.engine.reset_prefix_cache.assert_awaited_with(reset_connector=True)
         with pytest.raises(ValueError, match="version"):
             await server.set_global_steps(6)
-        server.rpc.return_value = [7, 6]
+        server.rpc.return_value = [(7, "a"), (6, "b")]
         with pytest.raises(RuntimeError, match="worker"):
             await server.set_global_steps(7)
         assert server.global_steps == 6
-        server.rpc.return_value = [7, 7]
+        server.rpc.return_value = [(7, "a"), (7, "b")]
         await server.set_global_steps(7)
         assert server.global_steps == 7
         with pytest.raises(RuntimeError, match="cache"):
@@ -75,6 +81,8 @@ def test_partial_ipc_never_reopens_generation():
         with pytest.raises(RuntimeError, match="cache"):
             await server.set_global_steps(7)
         with pytest.raises(RuntimeError, match="version"):
+            await server.resume_engine_generation()
+        with pytest.raises(RuntimeError, match="version"):
             await server.generate([5], {}, "sample")
 
     asyncio.run(run())
@@ -83,6 +91,7 @@ def test_partial_ipc_never_reopens_generation():
 def test_restore_requires_cache_and_reacknowledgement_of_previous_version():
     async def run():
         server = Colocated()
+        server._weight_hashes = ("a", "b")
         await server.collective_rpc("update_weights_from_ipc")
         with pytest.raises(RuntimeError, match="cache"):
             await server.restore_weight_version()
@@ -91,7 +100,11 @@ def test_restore_requires_cache_and_reacknowledgement_of_previous_version():
             await server.restore_weight_version()
         with pytest.raises(RuntimeError, match="version"):
             await server.generate([5], {}, "sample")
-        server.rpc.return_value = [6, 6]
+        server.rpc.return_value = [(6, "a"), (6, "changed")]
+        with pytest.raises(RuntimeError, match="digest"):
+            await server.restore_weight_version()
+        server.engine.resume_generation.assert_not_awaited()
+        server.rpc.return_value = [(6, "a"), (6, "b")]
         await server.restore_weight_version()
         server.rpc.assert_awaited_with("qwen4_commit", args=(6,))
         assert server.global_steps == 6 and server._phase == "ready"
@@ -221,6 +234,7 @@ def test_generate_transports_only_scored_rows_and_always_finishes():
 
     class Ready(Qwen4Sync, Generate):
         _phase = "ready"
+        capture_qsa = True
 
     async def run():
         server = Ready()
@@ -228,13 +242,79 @@ def test_generate_transports_only_scored_rows_and_always_finishes():
             i: torch.full((3, 512), -1, dtype=torch.int32).numpy().tobytes()
             for i in range(3, 40, 4)
         }
-        server.rpc.side_effect = [None, [blocks, None], None, [None, None]]
+        server.rpc.side_effect = [None, [blocks, blocks], None, [blocks, {}], None, [None, None]]
         params = {"skip_reading_prefix_cache": False}
         output = await server.generate([2, 3], params, "ok")
         assert params == {"skip_reading_prefix_cache": False}
         assert output.extra_fields["qwen4_inputs"] == [2, 3, 20]
+        with pytest.raises(RuntimeError, match="TP workers"):
+            await server.generate([2, 3], {}, "drift")
         with pytest.raises(asyncio.CancelledError):
             await server.generate([2, 3], {}, "abort")
         assert server.rpc.call_args.args == ("qwen4_finish",)
+
+    asyncio.run(run())
+
+
+def test_engine_pause_covers_external_and_cancelled_requests():
+    async def run():
+        server = Colocated()
+        engine = server.engine
+        engine.get_num_unfinished_requests.return_value = 1
+        drained = asyncio.Event()
+
+        async def drain(**kwargs):
+            await drained.wait()
+
+        engine.pause_generation.side_effect = drain
+        refit = asyncio.create_task(server.collective_rpc("update_weights_from_ipc"))
+        await asyncio.sleep(0)
+        engine.pause_generation.assert_awaited_once_with(mode="wait", clear_cache=False)
+        server.rpc.assert_not_awaited()
+        engine.get_num_unfinished_requests.return_value = 0
+        drained.set()
+        await refit
+        await server.clear_kv_cache()
+        engine.resume_generation.assert_not_awaited()
+        await server.set_global_steps(7)
+        engine.resume_generation.assert_awaited_once()
+        engine.is_paused.return_value = True
+        await server.collective_rpc("update_weights_from_ipc")
+        await server.clear_kv_cache()
+        await server.restore_weight_version()
+        engine.resume_generation.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+def test_sync_only_preserves_concurrency_and_prefix_reads():
+    class Generate(Server):
+        async def generate(self, prompt_ids, params, request_id):
+            assert params == {}
+            await self.done.wait()
+
+    class Ready(Qwen4Sync, Generate):
+        _phase = "ready"
+
+    async def run():
+        server = Ready()
+        server.done = asyncio.Event()
+        tasks = [asyncio.create_task(server.generate([1], {}, str(i))) for i in range(2)]
+        await asyncio.sleep(0)
+        assert server._active_requests == 2
+        refit = asyncio.create_task(server.collective_rpc("update_weights_from_ipc"))
+        await asyncio.sleep(0)
+        with pytest.raises(RuntimeError, match="version"):
+            await server.generate([1], {}, "late")
+        server.rpc.assert_not_awaited()
+        tasks[0].cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await tasks[0]
+        server.rpc.assert_not_awaited()
+        server.done.set()
+        await tasks[1]
+        await refit
+        assert not server._active_requests
+        server.rpc.assert_awaited_once()
 
     asyncio.run(run())

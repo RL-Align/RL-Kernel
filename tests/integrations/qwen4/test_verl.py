@@ -25,7 +25,13 @@ def test_validation_restores_unchanged_weights():
         server.global_steps = None
         server.node_rank = 0
         server.engine = SimpleNamespace(
-            collective_rpc=AsyncMock(side_effect=[[None], [6], [None], [6], [None], [7]]),
+            collective_rpc=AsyncMock(
+                side_effect=[[None], [(6, "a")], [None], [(6, "a")], [None], [(7, "b")]]
+            ),
+            is_paused=AsyncMock(return_value=False),
+            get_num_unfinished_requests=lambda: 0,
+            pause_generation=AsyncMock(),
+            resume_generation=AsyncMock(),
             reset_prefix_cache=AsyncMock(return_value=True),
             reset_mm_cache=AsyncMock(),
             reset_encoder_cache=AsyncMock(),
@@ -88,5 +94,9 @@ def test_released_alias_uses_verl_frozen_table_loader(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="PLE"):
         worker.qwen4_commit(6)
     worker._sync_engram_weights_if_needed(received_engram_from_ipc=False)
-    assert worker.qwen4_commit(6) == 6
+    version, digest = worker.qwen4_commit(6)
+    assert version == 6 and len(digest) == 64
     assert torch.equal(model.ngram_embedding.weight, expected)
+    with torch.no_grad():
+        model.ngram_embedding.weight[0, 0] += 1
+    assert worker.qwen4_commit(6)[1] != digest

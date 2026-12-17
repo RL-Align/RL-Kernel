@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Opt-in verl replica. Call register() before resolving replicas in the trainer."""
 
+import hashlib
+import json
+
 import ray
 import torch
 from verl.workers.rollout.base import _ROLLOUT_REGISTRY
@@ -10,6 +13,18 @@ from verl.workers.rollout.vllm.utils.vllm_utils import vLLMColocateWorkerExtensi
 from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer, vLLMReplica
 
 from .sync import Qwen4Sync, capture_qsa
+
+
+def _parameter_digest(model):
+    """Hash live parameters in registration order, bounding host staging per tensor."""
+    digest = hashlib.sha256()
+    for name, param in model.named_parameters():
+        header = (name, str(param.dtype), list(param.shape))
+        digest.update(json.dumps(header, separators=(",", ":")).encode() + b"\0")
+        # Split before copying. Avoid a second model-sized allocation on either device.
+        for chunk in param.detach().reshape(-1).split(4 * 1024**2):
+            digest.update(chunk.contiguous().view(torch.uint8).cpu().numpy())
+    return digest.hexdigest()
 
 
 class Qwen4WorkerExtension(vLLMColocateWorkerExtension):
@@ -35,15 +50,15 @@ class Qwen4WorkerExtension(vLLMColocateWorkerExtension):
         if self._is_engram_model and not self._engram_weights_loaded:
             raise RuntimeError("cannot publish Qwen4 weights before loading PLE")
         model = self.get_model()
+        digest = _parameter_digest(model)
         model.rlk_weight_version = version
-        return model.rlk_weight_version
+        return version, digest
 
     def qwen4_record(self, version):
         model = self.get_model()
         if model.rlk_weight_version != version or self._qsa_capture is not None:
             raise RuntimeError("stale Qwen4 worker or unfinished capture")
-        if self.rank == 0:
-            self._qsa_capture = capture_qsa(model.language_model.model.layers)
+        self._qsa_capture = capture_qsa(model.language_model.model.layers)
 
     def qwen4_finish(self):
         if self._qsa_capture is None:
@@ -72,26 +87,41 @@ class Qwen4Server(Qwen4Sync, vLLMHttpServer):
     def _get_worker_extension_cls(self):
         cfg = self.config
         if (
-            not cfg.enforce_eager
-            or not cfg.enable_rollout_routing_replay
-            or not cfg.enable_prefix_caching
+            (
+                self.capture_qsa
+                and not (
+                    cfg.enforce_eager
+                    and cfg.enable_rollout_routing_replay
+                    and cfg.enable_prefix_caching
+                )
+            )
             or cfg.data_parallel_size != 1
             or cfg.pipeline_model_parallel_size != 1
             or (cfg.mtp and cfg.mtp.enable and cfg.mtp.enable_rollout)
         ):
             raise NotImplementedError(
-                "Qwen4 replay needs eager R3, DP=PP=1, prefix caching and no MTP"
+                "Qwen4 needs DP=PP=1 and no MTP. Capture also needs eager R3 and prefix caching"
             )
         return f"{__name__}.Qwen4WorkerExtension"
+
+
+class Qwen4ReplayServer(Qwen4Server):
+    capture_qsa = True
 
 
 class Qwen4Replica(vLLMReplica):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.server_class = ray.remote(Qwen4Server)
+        self.server_class = ray.remote(self.server_type)
+
+    server_type = Qwen4Server
 
 
-def register():
+class Qwen4ReplayReplica(Qwen4Replica):
+    server_type = Qwen4ReplayServer
+
+
+def register(*, capture=False):
     """Register in the trainer and actor processes of a Qwen4-only rollout pool."""
     _ROLLOUT_REGISTRY[("vllm", "async")] = f"{__name__}.Qwen4ServerAdapter"
-    RolloutReplicaRegistry.register("vllm", lambda: Qwen4Replica)
+    RolloutReplicaRegistry.register("vllm", lambda: Qwen4ReplayReplica if capture else Qwen4Replica)
