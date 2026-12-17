@@ -85,12 +85,12 @@ class Qwen4Worker(Worker):
 
     _trace = None
 
-    def qwen4_start_trace(self):
+    def qwen4_start_trace(self, gate_hash=False):
         if not self.model_config.enforce_eager or self.parallel_config.pipeline_parallel_size != 1:
             raise NotImplementedError("Qwen4 tracing requires eager execution and PP=1")
         if self._trace is not None:
             raise RuntimeError("a Qwen4 trace is already active")
-        self._trace = start_trace(self.get_model())
+        self._trace = start_trace(self.get_model(), gate_hash=gate_hash)
 
     def qwen4_stop_trace(self):
         if self._trace is None:

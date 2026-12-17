@@ -45,6 +45,8 @@ class Qwen4Sampler:
         return getattr(self.sampler, name)
 
     def __call__(self, logits, input_batch):
+        # In raw_logprobs mode vLLM applies penalties and temperature on a
+        # separate FP32 buffer. Keep the same raw logits as its top-k scores.
         output = self.sampler(logits, input_batch)
         scores = output.logprobs_tensors
         if scores is None or not logits.shape[0]:

@@ -78,7 +78,7 @@ def install_single_split(impl):
         key, value = kv_cache.transpose(1, 2).split(impl.cache_head_size, dim=-1)
         ratio = layer.indexer.compress_ratio
         width = qsa_selection_width(block_indices.shape[1], ratio)
-        tile, _ = _launch_config(n, key.shape[2], width)
+        tile, _ = _launch_config(1, key.shape[2], width)
         q = query[:n]
         _launch(
             q,
@@ -96,3 +96,4 @@ def install_single_split(impl):
         return output
 
     impl.forward = forward
+    impl.rlk_split_policy = "nvfp4_triton_single_split"

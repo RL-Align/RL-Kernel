@@ -111,10 +111,40 @@ def test_trace_keeps_bytes_before_buffer_reuse():
         hook.remove()
     layers[3](x)
     assert len(rows) == 10
+    assert rows[0]["hash_scheme"] == "QW4-02"
+    assert rows[0]["layer_type"] == "qsa"
+    assert rows[0]["sublayer"] == "qsa_block_select"
+    assert rows[0]["split_policy"] == "vllm_auto"
+    assert rows[0]["tensor_hash"] != rows[5]["tensor_hash"]
     assert first_drift(rows, rows) is None
     assert first_drift(rows[:5], rows[5:])["actual"]["tensor_role"] == "qsa_blocks"
     assert first_drift(rows[1:5], rows[6:])["actual"]["tensor_role"] == "qsa"
     assert first_drift(rows, rows[:-1])["index"] == 9
+
+
+def test_trace_with_qw4_53_provenance():
+    gate = pytest.importorskip("rl_engine.validation.models.qwen4_strict_logp_gate")
+    layer = torch.nn.Module()
+    layer.ple = None
+    layer.linear_attn = torch.nn.Identity()
+    model = SimpleNamespace(language_model=SimpleNamespace(model=SimpleNamespace(layers=[layer])))
+    rows, handles = start_trace(model, gate_hash=True)
+    x = torch.randn(2, 4)
+    layer.linear_attn(x)
+    for hook in handles:
+        hook.remove()
+    (row,) = rows
+    assert row["hash_scheme"] == "QW4-53"
+    execution = dict(
+        requested_backend="cpu", actual_backend="cpu", kernel_id="identity", fallback_used=False
+    )
+    with pytest.raises(ValueError, match="gdn_state_hash"):
+        gate.LayerTraceRecord.from_mapping(row | execution)
+    state = torch.zeros(1)
+    record = gate.LayerTraceRecord.from_mapping(
+        dict(row, **execution, gdn_state_hash=gate.tensor_sha256(state))
+    )
+    assert record.tensor_hash == gate.tensor_sha256(x)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip, reason="CUDA only")
@@ -298,6 +328,12 @@ def test_shared_projection_matches_prefix_suffix_and_reads_refit(monkeypatch):
     unit = torch.ones_like(norm.weight)
     assert torch.equal(norm.forward(unit, torch.zeros_like(unit)), norm.weight * 0.5)
 
+    values, gate = rand(2120, 16, 128), rand(2120, 16, 128)
+    full_norm = norm.forward(values, gate)
+    for n in (1, 8):
+        suffix = norm.forward(values[-n:], gate[-n:])
+        assert torch.equal(full_norm[-n:].view(torch.int16), suffix.view(torch.int16))
+
     def run(x):
         _, mixed, injection = hc.mix(x)
         return (
@@ -347,18 +383,20 @@ def test_nvfp4_suffix_matches_full_prefill():
     ops.qsa_nvfp4_triton(query, k, v, blocks, table, requests, positions, 4, expected, gate)
     impl = SimpleNamespace(cache_head_size=144)
     install_single_split(impl)
-    output = torch.empty_like(query[-8:])
-    impl.forward(
-        SimpleNamespace(indexer=SimpleNamespace(compress_ratio=4)),
-        query[-8:],
-        cache,
-        SimpleNamespace(num_actual_tokens=8, block_table=table),
-        output,
-        token_to_req=requests[-8:],
-        use_prefill_config=True,
-        output_gate=gate[-8:],
-        block_indices=blocks[-8:],
-        positions=positions[-8:],
-    )
-    assert torch.isfinite(output).all() and torch.count_nonzero(output)
-    assert torch.equal(output.view(torch.int16), expected[-8:].view(torch.int16))
+    assert impl.rlk_split_policy == "nvfp4_triton_single_split"
+    for n in (1, 8):
+        output = torch.empty_like(query[-n:])
+        impl.forward(
+            SimpleNamespace(indexer=SimpleNamespace(compress_ratio=4)),
+            query[-n:],
+            cache,
+            SimpleNamespace(num_actual_tokens=n, block_table=table),
+            output,
+            token_to_req=requests[-n:],
+            use_prefill_config=n > 1,
+            output_gate=gate[-n:],
+            block_indices=blocks[-n:],
+            positions=positions[-n:],
+        )
+        assert torch.isfinite(output).all() and torch.count_nonzero(output)
+        assert torch.equal(output.view(torch.int16), expected[-n:].view(torch.int16))
