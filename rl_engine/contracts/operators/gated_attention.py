@@ -61,13 +61,12 @@ SCHEDULES = {
 }
 
 # Contract section 9 (formal): per-(tensor, sequence, head) normalized-error thresholds
-# ``‖c - r‖ / ‖r‖``, twice the worst error of the pinned eager BF16 path against FP64 on the
-# calibration matrix (lengths 1, 2+3, 64, 65+127+1, 513+40, 1100, 2048; three seeds;
-# runs/f4-s2-calib-003), rounded up.
+# Pinned raw limits. Section 9.3 reports a fresh comparison with eager BF16 against
+# FP64 using the current input generator. The limits are not recomputed at test time.
 TAU = {"y": 0.034, "dq": 1.72, "dk": 0.036, "dv": 0.033, "dgate": 0.035}
 
-# Auxiliary, not a gate: the same metric with the denominator floored at 0.1 x the RMS slice
-# norm, calibrated the same way (runs/f4-s2-calib-004).
+# Also require the floored metric for dQ. Other thresholds equal the raw limits.
+# See docs/contracts/global-gated-attention.md section 9.3.
 TAU_FLOORED = {"y": 0.034, "dq": 0.088, "dk": 0.036, "dv": 0.033, "dgate": 0.035}
 FLOOR_FRACTION = 0.1
 

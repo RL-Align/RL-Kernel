@@ -26,11 +26,25 @@ and contiguous int32 cumulative offsets. Both strict backends (`cuda`,
 page writer and scheduling rules. Rebuild the extension when applying F3,
 as forward and backward now take a local flag. The F4 API remains global.
 
-For external paged caches call `local_gated_attention_paged` with the F4
-paged arguments and the rebased lengths and page table described above.
+Both local entry points accept only `layer_kind="sliding_attention"` (the default).
+For external paged caches, `local_gated_attention_paged` takes the F4 paged
+arguments. Leave `kv_origin` unset for untrimmed tables. If you trim a table,
+pass the absolute post-append lengths in `seq_lens` and the absolute token
+position of column zero in `kv_origin` (contiguous int32 `[B]` on the query
+device). Replace any previously rebased lengths with absolute lengths.
+For example, dropping 32 pages of 16 tokens gives an origin of 512.
+The earliest new query must still have its entire window available.
+
 Split decode bounds its partial buffers to five chunks even for an untrimmed
 page table. Use inference tensors without gradients. The registry name
 is `local_gated_attention`. CPU dispatch uses the eager reference.
+
+Layers using the same untrimmed table can share a
+[step snapshot](global-gated-attention.md#sharing-page-metadata-across-layers)
+with global attention. For cropped tables, pass `kv_origin` at preparation
+and call `local_gated_attention_paged` with `metadata=step`. Any snapshot
+prepared with an explicit origin is restricted to local reads. Keep separate
+snapshots for different layouts.
 
 ## Validation
 
@@ -46,4 +60,4 @@ the selected SDPA backend and do not measure a specialized window kernel.
 For long single-sequence training, the two FP32 dK/dV partial buffers share
 a 1 GiB combined limit. Packed multi-sequence inputs retain the standard
 full-size allocation. LocalKVCache reuses a cyclic page table and keeps
-its length on the host. Calls with external page tables check all live IDs.
+its length on the host. All live IDs are checked on raw calls or once when preparing a snapshot.

@@ -6,6 +6,10 @@ import pytest
 import torch
 
 from rl_engine.contracts.operators.gated_attention import LOCAL_WINDOW, TAU
+from rl_engine.ops.attention.gated_attention import (
+    global_gated_attention_paged,
+    paged_attention_step,
+)
 from rl_engine.ops.attention.local_gated_attention import (
     LocalKVCache,
     local_gated_attention,
@@ -185,3 +189,138 @@ def test_local_backward_reuses_workspace_across_key_tiles(backend):
     packed = _train(backend, [*xs[:-1], xs[-1].new_tensor([0, n, n])], n)
     for name in striped:
         assert _same(striped[name], packed[name]), name
+
+
+def test_local_rejects_wrong_layer_before_dispatch():
+    q = torch.empty(0)
+    with pytest.raises(ValueError, match="sliding_attention"):
+        local_gated_attention(q, q, q, q, q, 0, backend="cuda", layer_kind="full_attention")
+    with pytest.raises(ValueError, match="sliding_attention"):
+        local_gated_attention_paged(
+            q,
+            q,
+            q,
+            q,
+            cu_seqlens_q=q,
+            block_table=q,
+            seq_lens=q,
+            max_seqlen_q=0,
+            backend="cuda",
+            layer_kind="unknown",
+        )
+
+
+@pytest.mark.parametrize(
+    "origin,end,error",
+    [
+        (511, 2560, "multiple"),
+        (-512, 2048, "nonnegative"),
+        (512, 2559, "earliest"),
+        (512, 131073, "absolute"),
+        (1 << 30, -(1 << 31), "cover"),
+        (0, 2561, "cover"),
+    ],
+)
+def test_invalid_origin_before_dispatch(origin, end, error):
+    # Use CPU metadata to check that all guards precede attention dispatch.
+    q = torch.zeros((1, 32, 128), dtype=torch.bfloat16)
+    cache = torch.zeros((160, 16, 2, 128), dtype=q.dtype)
+    cu = torch.tensor([0, 1], dtype=torch.int32)
+    width = 8192 if end > 131072 else 160
+    with pytest.raises(ValueError, match=error):
+        local_gated_attention_paged(
+            q,
+            q.flatten(1),
+            cache,
+            cache,
+            cu_seqlens_q=cu,
+            block_table=cu.new_zeros((1, width)),
+            seq_lens=cu.new_tensor([end]),
+            kv_origin=cu.new_tensor([origin]),
+            max_seqlen_q=1,
+            backend="cuda",
+        )
+
+
+@gpu
+@pytest.mark.parametrize("backend", ["cuda", "triton"])
+def test_local_paged_origin_and_earliest_query(backend):
+    n = 2561
+    q, k, v, g, _, cu = _inputs([n], seed=9)
+    # The first visible key of query 2559 contributes to exactly one tail row.
+    q[:, 0].zero_()
+    g[:, :128].zero_()
+    v[:, 0].zero_()
+    v[512, 0].fill_(1)
+    y = local_gated_attention(q, k, v, g, cu, n, backend=backend)
+    assert y[-2, 0].item() == 0.5 / 2048 and y[-1, 0].item() == 0
+    kc, vc, table = _paged_setup(backend, k, v, n, seed=5)
+
+    def run(offsets, ends, origins, pages, schedule="auto"):
+        rows = slice(ends[-1] - offsets[-1], ends[-1])
+        return local_gated_attention_paged(
+            q[rows],
+            g[rows],
+            kc,
+            vc,
+            cu_seqlens_q=cu.new_tensor(offsets),
+            block_table=pages,
+            seq_lens=cu.new_tensor(ends),
+            kv_origin=origins,
+            max_seqlen_q=max(b - a for a, b in zip(offsets, offsets[1:], strict=False)),
+            backend=backend,
+            schedule=schedule,
+        )
+
+    origin = cu.new_tensor([512])
+    # Crop to the exact number of live pages, including the one-token tail.
+    cropped = table[:, 32:161]
+    prefill = run([0, 2], [n], origin, cropped)
+    assert _same(prefill, y[-2:])
+    assert _same(run([0, 2], [n], None, table), prefill)
+    assert _same(run([0, 1], [n], origin, cropped, "split"), prefill[-1:])
+    assert _same(run([0, 1], [n - 1], origin, cropped[:, :128]), y[-2:-1])
+    # One fewer cached token makes 512 too late for the first of two queries.
+    with pytest.raises(ValueError, match="earliest"):
+        run([0, 2], [n - 1], origin, cropped)
+    with pytest.raises(ValueError, match="multiple"):
+        run([0, 1], [n - 1], cu.new_tensor([511]), cropped)
+    mixed = torch.cat([table, table.roll(-32, 1)])
+    assert _same(run([0, 1, 2], [n - 1, n], cu.new_tensor([0, 512]), mixed), y[-2:])
+    with pytest.raises(ValueError, match="earliest"):
+        run([0, 1, 2], [n - 1, n], cu.new_tensor([0, 1024]), mixed)
+    for invalid in (origin.long(), origin.cpu(), origin.view(1, 1), cu):
+        with pytest.raises(ValueError, match="kv_origin"):
+            run([0, 1], [n], invalid, cropped)
+
+
+@gpu
+@pytest.mark.parametrize("backend", ["cuda", "triton"])
+def test_local_step_reuses_full_table_but_keeps_cropped_metadata_local(backend):
+    n = 2561
+    q, k, v, g, _, cu = _inputs([n], seed=9)
+    kc, vc, table = _paged_setup(backend, k, v, n, seed=5)
+    args = q[-2:], g[-2:], kc, vc
+    raw = dict(
+        cu_seqlens_q=cu.new_tensor([0, 2]),
+        seq_lens=cu[1:],
+        block_table=table,
+        max_seqlen_q=2,
+        backend=backend,
+    )
+    local = local_gated_attention_paged(*args, **raw)
+    full = global_gated_attention_paged(*args, **raw)
+    with paged_attention_step(num_pages=len(kc), **raw) as step:
+        assert _same(local_gated_attention_paged(*args, backend=backend, metadata=step), local)
+        assert _same(global_gated_attention_paged(*args, backend=backend, metadata=step), full)
+    raw.update(block_table=table[:, 32:], kv_origin=cu.new_tensor([512]))
+    with paged_attention_step(num_pages=len(kc), **raw) as step:
+        assert _same(local_gated_attention_paged(*args, backend=backend, metadata=step), local)
+        with pytest.raises(ValueError, match="local"):
+            global_gated_attention_paged(*args, backend=backend, metadata=step)
+    cu[1] -= 1
+    with (
+        pytest.raises(ValueError, match="earliest"),
+        paged_attention_step(num_pages=len(kc), **raw),
+    ):
+        pass

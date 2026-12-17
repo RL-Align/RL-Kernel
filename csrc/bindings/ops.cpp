@@ -602,7 +602,7 @@ torch::Tensor deterministic_rope_apply_token_major_rocm(
     double sin_sign);
 #endif
 
-#if !defined(USE_ROCM)
+#if !defined(USE_ROCM) && !defined(KERNEL_ALIGN_WITH_ROCM)
 // Muse Glimmer gated attention (RFC #501 F4), NVIDIA PTX only.
 std::vector<torch::Tensor> gated_attention_forward(
     torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor gate,
@@ -917,7 +917,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("swiglu_packed_backward", &swiglu_packed_backward,
           "Batch-invariant SwiGLU backward for [rows, 2 * intermediate]");
 
-#if !defined(USE_ROCM)
+#if !defined(USE_ROCM) && !defined(KERNEL_ALIGN_WITH_ROCM)
     // Muse Glimmer gated attention (RFC #501 F4)
     m.def("gated_attention_forward", &gated_attention_forward,
           "Muse Glimmer strict gated attention forward (y, O_b, lse2)");

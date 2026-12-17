@@ -27,7 +27,7 @@ from dataclasses import dataclass
 
 import torch
 
-from rl_engine.contracts.operators.gated_attention import LOCAL_WINDOW
+from rl_engine.contracts.operators.gated_attention import FLOOR_FRACTION, LOCAL_WINDOW, TAU_FLOORED
 
 HEAD_DIM = 128
 NUM_Q_HEADS = 32
@@ -279,19 +279,23 @@ class TensorVerdict:
     max_abs_err: float
     worst_slice: tuple[int, int] | None
     worst_normalized_err: float
+    worst_floored_dq_err: float | None = None
 
     @property
     def ok(self) -> bool:
         return (
             self.elementwise_ok
             and self.normalized_ok
+            and (
+                self.worst_floored_dq_err is None or self.worst_floored_dq_err <= TAU_FLOORED["dq"]
+            )
             and self.structural_zero_ok
             and self.finite_ok
         )
 
 
 ZERO_REFERENCE_RELATIVE_NORM = 1e-8
-AUXILIARY_FLOOR_FRACTION = 0.1
+AUXILIARY_FLOOR_FRACTION = FLOOR_FRACTION
 
 
 def normalized_errors(
@@ -305,9 +309,9 @@ def normalized_errors(
     """``‖c - r‖₂ / ‖r‖₂`` per (sequence, head) for a token-major ``[T, heads * D]`` or
     ``[T, heads, D]`` tensor (the formal contract section 9 metric, ``floor_fraction=0``).
 
-    ``floor_fraction > 0`` gives the auxiliary metric ``‖c - r‖₂ / max(‖r‖₂, f · rms)``,
-    ``rms`` the root mean square of this tensor's reference slice norms. It is reported next
-    to the formal one, not used as a gate: where the exact gradient is orders of magnitude
+    ``floor_fraction > 0`` gives the second metric ``‖c - r‖₂ / max(‖r‖₂, f · rms)``,
+    ``rms`` the root mean square of this tensor's reference slice norms. For dq both ratios must
+    pass. Where the exact gradient is orders of magnitude
     below a typical slice (a saturated softmax makes ``dq`` tiny and the flash-form
     ``D = rowsum(dO * O)`` error then dominates) the formal ratio explodes for any BF16
     kernel, but a floor could also hide an error in a genuinely low-norm head.
@@ -366,6 +370,12 @@ def judge_tensor(
     for seq, head, value in normalized_errors(candidate, reference, cu_seqlens, heads):
         if value is not None and value > worst_err:
             worst, worst_err = (seq, head), value
+    worst_floored = None
+    if name == "dq":
+        values = normalized_errors(
+            candidate, reference, cu_seqlens, heads, floor_fraction=FLOOR_FRACTION
+        )
+        worst_floored = max((v for _, _, v in values if v is not None), default=0.0)
     return TensorVerdict(
         name=name,
         elementwise_ok=elementwise_ok,
@@ -375,6 +385,7 @@ def judge_tensor(
         max_abs_err=float(err.max()) if err.numel() else 0.0,
         worst_slice=worst,
         worst_normalized_err=worst_err,
+        worst_floored_dq_err=worst_floored,
     )
 
 

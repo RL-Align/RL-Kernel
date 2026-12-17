@@ -16,6 +16,11 @@ from rl_engine.contracts.operators.gated_attention import (
 from rl_engine.ops.attention import gated_attention as core
 
 
+def _check_layer(layer_kind: str) -> None:
+    if layer_kind != "sliding_attention":
+        raise ValueError("local gated attention serves sliding_attention layers only")
+
+
 def local_gated_attention(
     q: Tensor,
     k: Tensor,
@@ -25,8 +30,10 @@ def local_gated_attention(
     max_seqlen: int,
     *,
     backend: str,
+    layer_kind: str = "sliding_attention",
 ) -> Tensor:
     """Packed causal attention over self and up to 2047 preceding tokens."""
+    _check_layer(layer_kind)
     core._check_backend(backend)
     core._validate_training(q, k, v, gate, cu_seqlens, max_seqlen)
     return core._GlobalGatedAttention.apply(
@@ -40,37 +47,54 @@ def local_gated_attention_paged(
     k_cache: Tensor,
     v_cache: Tensor,
     *,
-    cu_seqlens_q: Tensor,
-    block_table: Tensor,
-    seq_lens: Tensor,
-    max_seqlen_q: int,
+    cu_seqlens_q: Tensor | None = None,
+    block_table: Tensor | None = None,
+    seq_lens: Tensor | None = None,
+    max_seqlen_q: int | None = None,
     backend: str,
     schedule: str = "auto",
+    kv_origin: Tensor | None = None,
+    layer_kind: str = "sliding_attention",
+    metadata: core._PagedStep | None = None,
 ) -> Tensor:
-    """Query paged KV, with a shared origin for lengths and logical page zero.
+    """Query paged KV with absolute, post-append ``seq_lens``.
 
-    To drop a prefix, advance the origin only by whole 512-token chunks. All keys
-    needed by the earliest new query must still be available. See LocalKVCache.
+    ``kv_origin`` is the absolute position of each row's logical page zero
+    (contiguous int32 [B], default zero). Advance it in 512-token chunks
+    only, retaining all keys needed by the earliest new query. When using
+    ``metadata``, supply the origin to ``paged_attention_step`` instead.
     """
+    _check_layer(layer_kind)
     core._check_backend(backend)
     core._check_inference(q, gate, k_cache, v_cache)
-    _, lengths = core._validate_paged(
-        q, gate, k_cache, v_cache, cu_seqlens_q, block_table, seq_lens, max_seqlen_q, backend
+    inputs = core._validate_paged(
+        q,
+        gate,
+        k_cache,
+        v_cache,
+        cu_seqlens_q,
+        block_table,
+        seq_lens,
+        max_seqlen_q,
+        backend,
+        kv_origin=kv_origin,
+        metadata=metadata,
+        local=True,
     )
     return core._dispatch_forward(
         q,
         k_cache,
         v_cache,
         gate,
-        cu_seqlens_q=cu_seqlens_q,
-        seqlen_k=seq_lens,
-        max_seqlen_q=max_seqlen_q,
+        cu_seqlens_q=inputs.cu,
+        seqlen_k=inputs.lengths,
+        max_seqlen_q=inputs.max_q,
         kv_start=None,
-        block_table=block_table,
+        block_table=inputs.table,
         schedule=schedule,
         save_aux=False,
         backend=backend,
-        max_seqlen_k=max(lengths),
+        max_seqlen_k=inputs.max_kv,
         local=True,
     ).y
 
@@ -123,6 +147,7 @@ class LocalKVCache:
         end = self.length + n
         # Rebase at a chunk boundary to preserve the forward reduction order.
         origin = (self.length - self.retained) // CHUNK_KV * CHUNK_KV
+        core._check_local_origin(origin, end, n)
         slots = torch.arange(self.length, end, device=device, dtype=torch.int64) % (
             pages * PAGE_SIZE
         )

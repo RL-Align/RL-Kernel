@@ -96,7 +96,7 @@ if _TRITON_AVAILABLE:
 
         if PTX:
             return tl.inline_asm_elementwise(
-                "lg2.approx.ftz.f32 $0, $1;", "=r,r", [x], dtype=tl.float32, is_pure=True, pack=1
+                "lg2.approx.ftz.f32 $0, $1;", "=f,f", [x], dtype=tl.float32, is_pure=True, pack=1
             )
         else:
             return tl.log2(x)
@@ -1251,7 +1251,7 @@ def backward(
     )
     groups = GROUP // CANONICAL_HEAD_GROUP
     # Stripe independent keys while keeping all eight query leaves per key.
-    rows = min(total, 16384) if local and batch == 1 else total
+    rows = min(total, 16384) if batch == 1 else total
     pdk = torch.empty(
         (CANONICAL_QUERY_CHUNKS, groups, rows, NUM_KV_HEADS, HEAD_DIM),
         dtype=torch.float32,

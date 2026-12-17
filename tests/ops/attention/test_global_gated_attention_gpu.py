@@ -145,7 +145,7 @@ def _worst(c, r, cu, heads, floor_fraction):
 @pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize("lengths", ACCURACY_SHAPES, ids=str)
 def test_accuracy_against_fp64(backend, lengths):
-    """Formal criteria (contract section 9.1) plus the auxiliary evidence of section 9.3."""
+    """Check the raw and floored criteria in contract sections 9.1 and 9.3."""
 
     q, k, v, gate, dy, cu = _inputs(lengths, seed=sum(lengths))
     got = _train(backend, q, k, v, gate, dy, cu, max(lengths))
@@ -162,8 +162,7 @@ def test_accuracy_against_fp64(backend, lengths):
             failures.add((name, "elementwise"))
         if raw > contract.TAU[name]:
             failures.add((name, "normalized"))
-        # Auxiliary (section 9.3): never worse than the eager model elementwise (asserted),
-        # and the floored metric.
+        # Section 9.3 also gates dQ with a floor on the denominator.
         assert fails <= _elementwise_failures(eager[name], want[name]), (name, detail[name])
         if floored > contract.TAU_FLOORED[name]:
             failures.add((name, "floored"))
@@ -549,7 +548,9 @@ def test_large_element_offsets_without_allocating_large_buffers():
 
 
 @both_backends
-@pytest.mark.parametrize("lengths,seed", [([2], 49), ([2], 67), ([2], 91), ([2, 3], 49)])
+@pytest.mark.parametrize(
+    "lengths,seed", [([2], 49), ([2], 67), ([2], 91), ([2], 495), ([2, 3], 49)]
+)
 def test_nearly_equal_key_gradients(lengths, seed):
     # On H20, discarding the low part of dO can even reverse the sign of dP1 - dP0.
     xs = _inputs(lengths, seed=seed)
@@ -636,6 +637,74 @@ def test_split_decode_reuses_workspace_with_empty_rows(backend, monkeypatch):
         assert _same(
             ops.global_gated_attention_paged(*args, schedule=schedule, **kwargs), reference
         )
+    with ops.paged_attention_step(num_pages=len(kc), **kwargs) as step:
+        assert _same(
+            ops.global_gated_attention_paged(*args, metadata=step, backend=backend), reference
+        )
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@torch.inference_mode()
+def test_paged_step_snapshot_and_lifetime(backend):
+    q, k, v, g, _, cu = _inputs([513], seed=7)
+    kc, vc, table = _paged_setup(backend, k, v, 513, seed=5)
+    args = q[-1:], g[-1:], kc, vc
+    raw = dict(
+        cu_seqlens_q=cu.new_tensor([0, 1]), seq_lens=cu[1:], block_table=table, max_seqlen_q=1
+    )
+    ref = ops.global_gated_attention_paged(*args, backend=backend, **raw)
+    with ops.paged_attention_step(num_pages=len(kc), backend=backend, **raw) as step:
+        call = dict(backend=backend, metadata=step)
+        # Inference tensors have no version counter. Source updates must not reach a layer.
+        table.fill_(-1)
+        cu.zero_()
+        raw["cu_seqlens_q"].zero_()
+        assert _same(ops.global_gated_attention_paged(*args, **call), ref)
+        with pytest.raises(ValueError, match="mix"):
+            ops.global_gated_attention_paged(*args, **call, **raw)
+        with pytest.raises(ValueError, match="capacity"):
+            ops.global_gated_attention_paged(*args[:2], kc[:-1], vc[:-1], **call)
+        with pytest.raises(ValueError, match="token count"):
+            ops.global_gated_attention_paged(q[:2], g[:2], kc, vc, **call)
+        with pytest.raises(ValueError, match="backend"):
+            ops.global_gated_attention_paged(
+                *args, metadata=step, backend="cuda" if backend == "triton" else "triton"
+            )
+    with pytest.raises(ValueError, match="active"):
+        ops.global_gated_attention_paged(*args, **call)
+    raw["cu_seqlens_q"][1] = 1
+    cu[1] = 513
+    with (
+        pytest.raises(ValueError, match="outside"),
+        ops.paged_attention_step(num_pages=len(kc), backend=backend, **raw),
+    ):
+        pass
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_paged_step_decode_capture(backend):
+    q, k, v, g, _, cu = _inputs([513], seed=7)
+    kc, vc, table = _paged_setup(backend, k, v, 513, seed=5)
+    args = q[-1:], g[-1:], kc, vc
+    raw = dict(
+        cu_seqlens_q=cu.new_tensor([0, 1]),
+        seq_lens=cu[1:],
+        block_table=table,
+        max_seqlen_q=1,
+        backend=backend,
+    )
+    ref = ops.global_gated_attention_paged(*args, **raw)
+    # Only capture reads for this fixed snapshot. Preparation itself synchronizes.
+    with ops.paged_attention_step(num_pages=len(kc), **raw) as step:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            y = ops.global_gated_attention_paged(*args, backend=backend, metadata=step)
+        y.fill_(7)
+        graph.replay()
+        assert _same(y, ref)
+        vc.neg_()
+        graph.replay()
+        assert _same(y, ops.global_gated_attention_paged(*args, **raw))
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
@@ -667,17 +736,16 @@ def test_paged_uses_input_device(backend):
         q, k, v, gate, _, cu = _inputs([1])
         kc, vc, table = _paged_setup(backend, k, v, 1, seed=3)
         want = ops.global_gated_attention_forward(q, k, v, gate, cu, 1, backend=backend).y
-    got = ops.global_gated_attention_paged(
-        q,
-        gate,
-        kc,
-        vc,
-        cu_seqlens_q=cu,
-        block_table=table,
-        seq_lens=cu[1:],
-        max_seqlen_q=1,
-        backend=backend,
-    )
+    raw = dict(cu_seqlens_q=cu, block_table=table, seq_lens=cu[1:], max_seqlen_q=1, backend=backend)
+    args = (q, gate, kc, vc)
+    got = ops.global_gated_attention_paged(*args, **raw)
+    with ops.paged_attention_step(num_pages=len(kc), **raw) as step:
+        hit = ops.global_gated_attention_paged(*args, backend=backend, metadata=step)
+        assert _same(hit, want)
+        with pytest.raises(ValueError, match="device"):
+            ops.global_gated_attention_paged(
+                *(x.to(current) for x in args), backend=backend, metadata=step
+            )
     assert torch.cuda.current_device() == current
     assert got.device == q.device and _same(got, want)
 
@@ -727,3 +795,15 @@ def test_packed_maximum_covers_each_sequence(backend):
     q, k, v, gate, _, cu = _inputs([1, 65])
     with pytest.raises(ValueError, match="smaller than the longest"):
         ops.global_gated_attention(q, k, v, gate, cu, 64, backend=backend)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_global_backward_stripe_tail_matches_packed(backend):
+    # Force the full workspace with an empty companion sequence. The final
+    # stripe has just one key and must use the global query partitions.
+    n = 16385
+    *inputs, cu = _inputs([n], seed=5)
+    striped = _train(backend, *inputs, cu, n)
+    packed = _train(backend, *inputs, cu.new_tensor([0, n, n]), n)
+    for name in striped:
+        assert _same(striped[name], packed[name]), name

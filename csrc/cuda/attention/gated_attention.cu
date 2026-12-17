@@ -1212,9 +1212,9 @@ std::vector<torch::Tensor> gated_attention_backward(
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   constexpr int GROUPS = GROUP / HEAD_GROUP;
   auto f32 = q.options().dtype(torch::kFloat32);
-  // For one long local sequence, reuse 1 GiB of FP32 scratch across key tiles.
+  // For one long sequence, reuse 1 GiB of FP32 scratch across key tiles.
   // Each key retains all eight query partials and the original reduction tree.
-  const int64_t rows = local && batch == 1 ? std::min<int64_t>(total, 16384) : total;
+  const int64_t rows = batch == 1 ? std::min<int64_t>(total, 16384) : total;
   auto pdk = torch::empty({NUM_QCHUNKS, GROUPS, rows, HK, D}, f32);
   auto pdv = torch::empty_like(pdk);
   BwdParams p{};

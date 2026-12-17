@@ -19,10 +19,16 @@ A query chunk of length a ending at exclusive position E covers [E-a,E). It
 needs indices [max(0,E-a-2047),E). The cache may evict any older value. Merge
 chunks remain aligned to multiples of 512 from logical position zero, even
 after a wrap. For the paged interface, start the block table at a multiple of
-512 at or before the first required key. Pass E minus this origin as the KV
-length. Shift the table and the length together. Never reinterpret just the
-visible keys as starting at zero after each eviction. The latter changes the
-FP32 merge order.
+512 at or before the first required key.
+
+Pass the absolute post-append E in `seq_lens` and the absolute first position O
+of each table row in `kv_origin` (default zero). For each row, require
+`0 <= a <= E <= 131072`, `O >= 0`, `O % 512 == 0` and
+`O <= max(E - a - 2047, 0)`. The wrapper uses E - O for page validation and
+dispatch. With E = 2560 and O = 512 a single query is legal, but two queries
+still need key 511. Moving E to 2561 makes both queries legal. A page ID
+cannot identify the absolute position of its contents. Callers must report
+evictions accurately to preserve the FP32 merge order.
 
 The ring has C = 16 ceil((2047 + max_append)/16) rows per tensor. Row i is
 written to i modulo C. The required interval has at most C distinct rows, so a
