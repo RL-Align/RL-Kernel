@@ -80,7 +80,25 @@ python -m rl_engine.models.qwen3_8.reference_trace \
   --fixture-dir "$FIXTURE_DIR" --out-dir "$TRACE_DIR"
 ```
 
-`reference_trace` captures a run of transformers' `Qwen3_5ForCausalLM`. **It is not a VIME /
-Megatron or vLLM trace**, and RL-Kernel kernels do not emit these records yet; the engine
-bindings (rows 38 / 39) have to call `OperatorTrace.record`. Native execution declares no
-accumulator or split policy, so strict rejects the reference trace.
+`reference_trace` captures a run of transformers' `Qwen3_5ForCausalLM`; it is not an engine
+trace.
+
+### Engine traces
+
+`megatron_trace` runs one VIME `train_one_step` (the model and kernel flags of VIME's
+Qwen3.8-27B recipe, one rank) and `vllm_trace` runs prefill, a later prompt chunk and decode
+on vLLM. Both load a row 07 fixture and need the engine's own environment; the versions are
+the ones pinned by the VIME image of the row 03 gate.
+
+```bash
+python -m rl_engine.models.qwen3_8.megatron_trace \
+  --fixture-dir "$FIXTURE_DIR" --out-dir "$TRACE_DIR"
+python -m rl_engine.models.qwen3_8.vllm_trace \
+  --fixture-dir "$FIXTURE_DIR" --work-dir "$WORK_DIR" --out-dir "$TRACE_DIR"
+python -m rl_engine.models.qwen3_8.operator_sites --num-layers 4 \
+  "$TRACE_DIR/train.json" "$TRACE_DIR/rollout.json" --mode audit
+```
+
+RL-Kernel kernels do not emit these records yet; the engine bindings (rows 38 / 39) have to
+call `OperatorTrace.record`. Native execution (transformers, Megatron, vLLM) declares no
+accumulator or split policy, so strict rejects all three traces.
