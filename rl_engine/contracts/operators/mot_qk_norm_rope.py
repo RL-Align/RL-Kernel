@@ -114,6 +114,31 @@ def validate_mot_qk_norm_rope(
     )
 
 
+def validate_mot_qk_norm_rope_tables(
+    cos: torch.Tensor | None,
+    sin: torch.Tensor | None,
+    tokens: int,
+    device: torch.device,
+    *,
+    allowed_dtypes: tuple[torch.dtype, ...] = (torch.bfloat16,),
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Validate caller-supplied precomputed RoPE cos/sin tables of shape [T, 64]."""
+    if cos is None or sin is None:
+        raise ValueError("cos and sin must be provided together")
+    expected_shape = (tokens, HEAD_DIM // 2)
+    for name, table in (("cos", cos), ("sin", sin)):
+        if not isinstance(table, torch.Tensor):
+            raise TypeError(f"{name} must be a torch.Tensor")
+        if table.dtype not in allowed_dtypes:
+            names = ", ".join(str(dtype) for dtype in allowed_dtypes)
+            raise TypeError(f"{name} must have dtype in {names}")
+        if table.shape != expected_shape:
+            raise ValueError(f"{name} must have shape {expected_shape}, got {tuple(table.shape)}")
+        if table.device != device:
+            raise ValueError(f"{name} must be on {device}")
+    return cos, sin
+
+
 @functools.lru_cache(maxsize=16)
 def _inv_freq(theta: float, device: torch.device) -> torch.Tensor:
     exponent = torch.arange(0, HEAD_DIM, 2, dtype=torch.int64).float() / HEAD_DIM
@@ -143,4 +168,5 @@ __all__ = [
     "PROFILE_ID",
     "bagel_rope_tables",
     "validate_mot_qk_norm_rope",
+    "validate_mot_qk_norm_rope_tables",
 ]

@@ -17,6 +17,7 @@ from rl_engine.contracts.operators.mot_qk_norm_rope import (
     HEAD_DIM,
     bagel_rope_tables,
     validate_mot_qk_norm_rope,
+    validate_mot_qk_norm_rope_tables,
 )
 from rl_engine.reference.rope.mot_qk_norm_rope import (
     MotQkNormRopeReferenceOp,
@@ -209,6 +210,247 @@ def test_declared_cast_reference_matches_bagel_eager_on_cpu():
     tolerance = _tolerance("forward_accuracy", "elementwise")
     for actual, expected in zip(native, gold, strict=True):
         torch.testing.assert_close(actual.double(), expected, **tolerance)
+
+
+def test_precomputed_tables_match_default_bitwise_on_cpu(monkeypatch):
+    from rl_engine.reference.rope import mot_qk_norm_rope as ref_module
+
+    query, key, weights, positions, und, gen = _cpu_case()
+    cos_bf16, sin_bf16 = bagel_rope_tables(positions, 1e6)
+
+    native_default = NativeMotQkNormRopeOp()(query, key, *weights, positions, und, gen)
+    monkeypatch.setattr(
+        ref_module,
+        "bagel_rope_tables",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("should not rebuild")),
+    )
+    native_precomputed = NativeMotQkNormRopeOp()(
+        query, key, *weights, positions, und, gen, cos=cos_bf16, sin=sin_bf16
+    )
+    for got, want in zip(native_precomputed, native_default, strict=True):
+        assert torch.equal(got, want)
+
+    exponent = torch.arange(0, HEAD_DIM, 2, dtype=torch.float64)
+    angle = positions.to(torch.float64).unsqueeze(-1) * (1.0 / (1e6 ** (exponent / HEAD_DIM)))
+    cos_f64, sin_f64 = angle.cos(), angle.sin()
+    gold_default = MotQkNormRopeReferenceOp()(query, key, *weights, positions, und, gen)
+    gold_precomputed = MotQkNormRopeReferenceOp()(
+        query, key, *weights, positions, und, gen, cos=cos_f64, sin=sin_f64
+    )
+    for got, want in zip(gold_precomputed, gold_default, strict=True):
+        assert torch.equal(got, want)
+
+    # Uncast FP64 gold rejects lower-precision precomputed tables.
+    with pytest.raises(TypeError):
+        MotQkNormRopeReferenceOp(declared_casts=False)(
+            query, key, *weights, positions, und, gen, cos=cos_bf16, sin=sin_bf16
+        )
+
+
+@pytest.mark.parametrize(
+    "make_tables, error",
+    [
+        (lambda t: (torch.zeros(t, 64, dtype=torch.bfloat16), None), ValueError),
+        (lambda t: (None, torch.zeros(t, 64, dtype=torch.bfloat16)), ValueError),
+        (
+            lambda t: (
+                torch.zeros(t + 1, 64, dtype=torch.bfloat16),
+                torch.zeros(t + 1, 64, dtype=torch.bfloat16),
+            ),
+            ValueError,
+        ),
+        (
+            lambda t: (
+                torch.zeros(t, 32, dtype=torch.bfloat16),
+                torch.zeros(t, 32, dtype=torch.bfloat16),
+            ),
+            ValueError,
+        ),
+        (
+            lambda t: (
+                torch.zeros(t, 64, dtype=torch.float32),
+                torch.zeros(t, 64, dtype=torch.float32),
+            ),
+            TypeError,
+        ),
+        (lambda t: ("not-a-tensor", torch.zeros(t, 64, dtype=torch.bfloat16)), TypeError),
+    ],
+)
+def test_precomputed_tables_reject_invalid_inputs(make_tables, error):
+    cos, sin = make_tables(8)
+    with pytest.raises(error):
+        validate_mot_qk_norm_rope_tables(cos, sin, 8, torch.device("cpu"))
+
+
+def test_as_stacked_weight_zero_copy_and_fallback():
+    from rl_engine.backends.cuda.rope.mot_qk_norm_rope import _as_stacked_weight
+
+    packed = torch.randn(4, HEAD_DIM, dtype=torch.bfloat16)
+    view = _as_stacked_weight(packed[1], packed[2])
+    assert view.is_contiguous()
+    assert view.data_ptr() == packed[1].data_ptr()
+    assert torch.equal(view[0], packed[1]) and torch.equal(view[1], packed[2])
+
+    # Reversed rows are not adjacent in ascending order, so fall back to stack.
+    reversed_stack = _as_stacked_weight(packed[2], packed[1])
+    assert reversed_stack.data_ptr() != packed[2].data_ptr()
+    assert torch.equal(reversed_stack[0], packed[2]) and torch.equal(reversed_stack[1], packed[1])
+
+    # Separate tensors fall back cleanly.
+    und = torch.randn(HEAD_DIM, dtype=torch.bfloat16)
+    gen = torch.randn(HEAD_DIM, dtype=torch.bfloat16)
+    stacked = _as_stacked_weight(und, gen)
+    assert torch.equal(stacked[0], und) and torch.equal(stacked[1], gen)
+
+    # Meta and FakeTensor inputs fall back to stack without touching data_ptr.
+    meta_a = torch.empty(HEAD_DIM, dtype=torch.bfloat16, device="meta")
+    meta_b = torch.empty(HEAD_DIM, dtype=torch.bfloat16, device="meta")
+    assert _as_stacked_weight(meta_a, meta_b).shape == (2, HEAD_DIM)
+
+    import warnings
+
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with FakeTensorMode():
+            fake_a = torch.empty(HEAD_DIM, dtype=torch.bfloat16)
+            fake_b = torch.empty(HEAD_DIM, dtype=torch.bfloat16)
+            assert _as_stacked_weight(fake_a, fake_b).shape == (2, HEAD_DIM)
+
+
+def test_autograd_once_differentiable_needs_input_grad_and_zero_copy(monkeypatch):
+    from types import SimpleNamespace
+
+    from rl_engine.backends.cuda.rope import mot_qk_norm_rope as backend
+
+    calls = {"fwd_qw_ptrs": [], "bwd": 0}
+
+    def fake_fwd(query, key, q_weight, k_weight, route, cos, sin, eps):
+        calls["fwd_qw_ptrs"].append(q_weight.data_ptr())
+        qw = q_weight[route.long()].unsqueeze(1)
+        kw = k_weight[route.long()].unsqueeze(1)
+        return (query * qw).to(torch.bfloat16), (key * kw).to(torch.bfloat16)
+
+    def fake_bwd(grad_q, grad_k, query, key, q_weight, k_weight, route, cos, sin, eps):
+        calls["bwd"] += 1
+        qw = q_weight[route.long()].unsqueeze(1)
+        kw = k_weight[route.long()].unsqueeze(1)
+        dquery = (grad_q * qw).to(torch.bfloat16)
+        dkey = (grad_k * kw).to(torch.bfloat16)
+        dw = torch.zeros(2, 2, HEAD_DIM, dtype=torch.float32)
+        for idx, mask in ((0, route == 0), (1, route != 0)):
+            if mask.any():
+                dw[0, idx] = (grad_q[mask].float() * query[mask].float()).sum(dim=(0, 1))
+                dw[1, idx] = (grad_k[mask].float() * key[mask].float()).sum(dim=(0, 1))
+        return dquery, dkey, dw
+
+    monkeypatch.setattr(
+        backend,
+        "_C",
+        SimpleNamespace(mot_qk_norm_rope_forward=fake_fwd, mot_qk_norm_rope_backward=fake_bwd),
+    )
+    monkeypatch.setattr(backend, "_EXT_AVAILABLE", True)
+
+    query, key, weights, positions, und, gen = _cpu_case()
+    route = torch.zeros(query.shape[0], dtype=torch.uint8)
+    route[gen] = 1
+    cos, sin = bagel_rope_tables(positions, backend.BAGEL_ROPE_THETA)
+
+    # 1. @once_differentiable rejects double backward (create_graph=True).
+    q1 = query.clone().requires_grad_(True)
+    k1 = key.clone().requires_grad_(True)
+    oq, ok = backend._MotQkNormRopeFunction.apply(
+        q1, k1, *weights, route, cos, sin, backend.BAGEL_RMS_EPS
+    )
+    (dq,) = torch.autograd.grad(oq.sum(), (q1,), create_graph=True)
+    assert not dq.requires_grad
+
+    # 2. Short-circuit: when only out_key is differentiated and only query requires grad,
+    #    backward must not invoke _C.mot_qk_norm_rope_backward at all.
+    calls["bwd"] = 0
+    q2 = query.clone().requires_grad_(True)
+    k2 = key.clone().requires_grad_(False)
+    oq, ok = backend._MotQkNormRopeFunction.apply(
+        q2, k2, *weights, route, cos, sin, backend.BAGEL_RMS_EPS
+    )
+    ok.sum().backward()
+    assert calls["bwd"] == 0
+    assert q2.grad is None
+
+    # 3. Partial needs_input_grad (freeze_und: und weights frozen, gen weights trainable) +
+    #    zero-copy stacked weights via packed [2, 128] buffers.
+    calls["bwd"] = 0
+    calls["fwd_qw_ptrs"].clear()
+    q_packed = torch.stack((weights[0], weights[1])).contiguous()
+    k_packed = torch.stack((weights[2], weights[3])).contiguous()
+    q3 = query.clone().requires_grad_(True)
+    k3 = key.clone().requires_grad_(True)
+    uq3 = q_packed[0].detach()
+    gq3 = q_packed[1].detach().requires_grad_(True)
+    uk3 = k_packed[0].detach()
+    gk3 = k_packed[1].detach().requires_grad_(True)
+    oq, ok = backend._MotQkNormRopeFunction.apply(
+        q3, k3, uq3, gq3, uk3, gk3, route, cos, sin, backend.BAGEL_RMS_EPS
+    )
+    assert calls["fwd_qw_ptrs"] == [q_packed.data_ptr()]
+    (oq.sum() + ok.sum()).backward()
+    assert calls["bwd"] == 1
+    assert uq3.grad is None and uk3.grad is None
+    assert q3.grad is not None and k3.grad is not None
+    assert gq3.grad is not None and gk3.grad is not None
+
+    # 4. LoRA mode: only query/key require grad (all four norm weights frozen).
+    q_lora = query.clone().requires_grad_(True)
+    k_lora = key.clone().requires_grad_(True)
+    w_frozen = [w.detach().clone().requires_grad_(False) for w in weights]
+    oq, ok = backend._MotQkNormRopeFunction.apply(
+        q_lora, k_lora, *w_frozen, route, cos, sin, backend.BAGEL_RMS_EPS
+    )
+    (oq.sum() + ok.sum()).backward()
+    assert q_lora.grad is not None and k_lora.grad is not None
+    assert all(w.grad is None for w in w_frozen)
+
+    # 5. Single-output loss (out_query only) leaves key and key-weight grads as None.
+    q4 = query.clone().requires_grad_(True)
+    k4 = key.clone().requires_grad_(True)
+    w4 = [w.clone().requires_grad_(True) for w in weights]
+    oq, _ = backend._MotQkNormRopeFunction.apply(
+        q4, k4, *w4, route, cos, sin, backend.BAGEL_RMS_EPS
+    )
+    oq.sum().backward()
+    assert q4.grad is not None and w4[0].grad is not None and w4[1].grad is not None
+    assert k4.grad is None and w4[2].grad is None and w4[3].grad is None
+
+
+def test_strict_only_cuda_sources_fast_math_gate(monkeypatch):
+    from torch.utils import cpp_extension
+
+    from build_tools import extensions
+
+    monkeypatch.setattr(cpp_extension, "CUDAExtension", lambda **kwargs: kwargs)
+    monkeypatch.setattr(torch.version, "hip", None, raising=False)
+    monkeypatch.delenv("TORCH_MUSA_ARCH_LIST", raising=False)
+    monkeypatch.delenv("FORCE_MUSA", raising=False)
+    monkeypatch.delenv("KERNEL_ALIGN_FORCE_SM90", raising=False)
+    monkeypatch.delenv("KERNEL_ALIGN_DET_GEMM_SM90", raising=False)
+    if hasattr(torch, "musa"):
+        monkeypatch.setattr(torch.musa, "is_available", lambda: False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (8, 9))
+
+    monkeypatch.setenv("KERNEL_ALIGN_USE_FAST_MATH", "0")
+    ext_strict = extensions.get_extensions()[0]
+    assert "csrc/cuda/rope/mot_qk_norm_rope.cu" in ext_strict["sources"]
+    assert "-DKERNEL_ALIGN_WITH_MOT_QK_NORM_ROPE" in ext_strict["extra_compile_args"]["cxx"]
+    assert "--use_fast_math" not in ext_strict["extra_compile_args"]["nvcc"]
+
+    monkeypatch.setenv("KERNEL_ALIGN_USE_FAST_MATH", "1")
+    with pytest.warns(RuntimeWarning, match="Skipping strict-only CUDA sources"):
+        ext_fast = extensions.get_extensions()[0]
+    assert "csrc/cuda/rope/mot_qk_norm_rope.cu" not in ext_fast["sources"]
+    assert "-DKERNEL_ALIGN_WITH_MOT_QK_NORM_ROPE" not in ext_fast["extra_compile_args"]["cxx"]
+    assert "--use_fast_math" in ext_fast["extra_compile_args"]["nvcc"]
 
 
 # --------------------------------------------------------------------------- #
@@ -409,6 +651,30 @@ def test_non_contiguous_query_matches_contiguous():
         op(query, key, *weights, positions, und, gen),
         strict=True,
     ):
+        assert torch.equal(a, b)
+
+
+def test_precomputed_tables_and_packed_weights_match_cuda():
+    op = _cuda_op()
+    query, key, weights, positions, und, gen = _cuda_case("gen")
+    cos, sin = bagel_rope_tables(positions, 1e6)
+    q_packed = torch.stack((weights[0], weights[1])).contiguous()
+    k_packed = torch.stack((weights[2], weights[3])).contiguous()
+    base = op(query, key, *weights, positions, und, gen)
+    reused = op(
+        query,
+        key,
+        q_packed[0],
+        q_packed[1],
+        k_packed[0],
+        k_packed[1],
+        positions,
+        und,
+        gen,
+        cos=cos,
+        sin=sin,
+    )
+    for a, b in zip(base, reused, strict=True):
         assert torch.equal(a, b)
 
 

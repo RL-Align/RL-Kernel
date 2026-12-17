@@ -16,6 +16,7 @@ query, key = mot_qk_norm_rope(
     und_query_weight, gen_query_weight, und_key_weight, gen_key_weight,
     positions, und_indices, gen_indices,
     eps=1e-6, theta=1e6,
+    cos=None, sin=None,  # optional precomputed [T, 64] BF16 tables
 )
 ```
 
@@ -50,14 +51,24 @@ error is 32.
 | four norm weights | `[128]`, BF16 |
 | `positions` | `[T]`, int32 or int64, non-negative |
 | `und_indices`, `gen_indices` | 1-D int32 or int64 |
+| `cos`, `sin` (optional) | `[T, 64]`, BF16, built via `bagel_rope_tables` |
 | Output | `query` and `key` shapes, BF16, packed row order |
 
 The two index tensors must partition `[0, T)` exactly once; either can be
 empty. Pass an empty `gen_indices` for BAGEL's und mode. The caller gives every
-latent row of one image the same position id, as BAGEL does. Strided inputs
-are copied to contiguous rows first. Anything else (another head dim, FP16 or
-FP32 activations or weights, a bad partition, negative positions, a missing
-extension symbol, a non-CUDA or ROCm device) raises instead of falling back.
+latent row of one image the same position id, as BAGEL does. Callers invoking
+the op across all 28 layers can pass precomputed `cos` / `sin` tables (built
+once per forward via `bagel_rope_tables`) to avoid rebuilding them per layer;
+when `cos` and `sin` are provided, RoPE reads those tables directly instead of
+`positions`, so callers must keep them consistent with
+`bagel_rope_tables(positions, theta)`. Callers can also store each `(und, gen)`
+weight pair as adjacent rows of a contiguous `[2, 128]` tensor
+(`q_weight[0], q_weight[1]`) to avoid per-call stacking; do not mutate a packed
+weight buffer in-place between forward and backward.
+Strided inputs are copied to contiguous rows first. Anything else (another head
+dim, FP16 or FP32 activations or weights, a bad partition, negative positions,
+only one of `cos`/`sin`, mismatched table shape/dtype, a missing extension
+symbol, a non-CUDA or ROCm device) raises instead of falling back.
 
 ## Dispatch Behavior
 

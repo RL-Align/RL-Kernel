@@ -23,6 +23,7 @@ from rl_engine.contracts.operators.mot_qk_norm_rope import (
     HEAD_DIM,
     bagel_rope_tables,
     validate_mot_qk_norm_rope,
+    validate_mot_qk_norm_rope_tables,
 )
 
 
@@ -59,7 +60,10 @@ class MotQkNormRopeReferenceOp:
         *,
         eps: float = BAGEL_RMS_EPS,
         theta: float = BAGEL_ROPE_THETA,
+        cos: Tensor | None = None,
+        sin: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
+        allowed_dtypes = (torch.bfloat16, torch.float32, torch.float64)
         routes = validate_mot_qk_norm_rope(
             query,
             key,
@@ -72,14 +76,21 @@ class MotQkNormRopeReferenceOp:
             gen_indices,
             eps,
             theta,
-            allowed_dtypes=(torch.bfloat16, torch.float32, torch.float64),
+            allowed_dtypes=allowed_dtypes,
         )
         cast = _round_bf16 if self.declared_casts else (lambda value: value)
         half = HEAD_DIM // 2
-        exponent = torch.arange(0, HEAD_DIM, 2, dtype=torch.float64, device=query.device)
-        inv_freq = 1.0 / (float(theta) ** (exponent / HEAD_DIM))
-        angle = routes.positions.to(torch.float64).unsqueeze(-1) * inv_freq
-        cos, sin = angle.cos(), angle.sin()
+        if cos is None and sin is None:
+            exponent = torch.arange(0, HEAD_DIM, 2, dtype=torch.float64, device=query.device)
+            inv_freq = 1.0 / (float(theta) ** (exponent / HEAD_DIM))
+            angle = routes.positions.to(torch.float64).unsqueeze(-1) * inv_freq
+            cos, sin = angle.cos(), angle.sin()
+        else:
+            table_dtypes = allowed_dtypes if self.declared_casts else (torch.float64,)
+            cos, sin = validate_mot_qk_norm_rope_tables(
+                cos, sin, query.shape[0], query.device, allowed_dtypes=table_dtypes
+            )
+            cos, sin = cos.to(torch.float64), sin.to(torch.float64)
         if self.declared_casts:
             cos = cos.to(torch.bfloat16).to(torch.float64)
             sin = sin.to(torch.bfloat16).to(torch.float64)
@@ -119,6 +130,8 @@ class NativeMotQkNormRopeOp:
         *,
         eps: float = BAGEL_RMS_EPS,
         theta: float = BAGEL_ROPE_THETA,
+        cos: Tensor | None = None,
+        sin: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
         routes = validate_mot_qk_norm_rope(
             query,
@@ -150,7 +163,12 @@ class NativeMotQkNormRopeOp:
             out[routes.gen_indices] = rms_norm(x[routes.gen_indices], gen_weight)
             normalized.append(out)
 
-        cos, sin = bagel_rope_tables(routes.positions, theta, dtype=query.dtype)
+        if cos is None and sin is None:
+            cos, sin = bagel_rope_tables(routes.positions, theta, dtype=query.dtype)
+        else:
+            cos, sin = validate_mot_qk_norm_rope_tables(
+                cos, sin, query.shape[0], query.device, allowed_dtypes=(query.dtype,)
+            )
         cos = torch.cat((cos, cos), dim=-1).unsqueeze(1)
         sin = torch.cat((sin, sin), dim=-1).unsqueeze(1)
 
