@@ -11,7 +11,7 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 
 from rl_engine.backends.shared.triton.gemm.det_gemm import _det_gemm_fp32_kernel
-from rl_engine.reference.mhc.qwen4_hc import HIDDEN, STREAMS, WIDTH, write_back_vjp
+from rl_engine.reference.mhc.qwen4_hc import HIDDEN, STREAMS, WIDTH
 
 _EPILOGUE_TILE = 512
 _GEMM_TILE_M = 32
@@ -170,7 +170,7 @@ def gate_mix_cuda(x, logits, *, launch_pdl=False):
 def _write_back(
     residual,
     block,
-    injection,
+    alpha,
     out,
     r_row,
     r_col,
@@ -191,42 +191,43 @@ def _write_back(
         tl.extra.cuda.gdc_wait()
     r = tl.load(residual + row * r_row + offset * r_col).to(tl.float32)
     update = tl.load(block + row * b_row + col * b_col).to(tl.float32)
-    if injection is None:
+    if alpha is None:
         value = r + update[None, :]
     else:
-        logits = tl.load(injection + row * i_row + stream * i_col).to(tl.float32)
-        gain = 2.0 * tl.sigmoid(logits / HC)
+        gain = tl.load(alpha + row * i_row + stream * i_col)
         value = tl.fma(update[None, :], gain[:, None], r)
     tl.store(out + row * (H * HC) + offset, value)
     if launch_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
 
-class _WriteBack(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, residual, block, injection, launch_pdl):
-        ctx.save_for_backward(block, injection)
+def write_back_cuda(residual, block, alpha, *, launch_pdl=False):
+    with torch.cuda.device(residual.device):
         out = residual.new_empty(residual.shape)
         _write_back[(residual.shape[0], HIDDEN // _EPILOGUE_TILE)](
             residual,
             block,
-            injection,
+            alpha,
             out,
             *residual.stride(),
             *block.stride(),
-            *((0, 0) if injection is None else injection.stride()),
+            *((0, 0) if alpha is None else alpha.stride()),
             launch_pdl=launch_pdl,
         )
         return out
 
-    @staticmethod
-    @once_differentiable
-    def backward(ctx, grad):
-        block, injection = ctx.saved_tensors
-        grads = write_back_vjp(grad, block, injection, needs_input_grad=ctx.needs_input_grad[:3])
-        return (*grads, None)
+
+@triton.jit
+def _alpha_grad(products, out, H: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    values = tl.load(products + row * H + tl.arange(0, H))
+    tl.store(out + row, tl.sum(values, axis=0))
 
 
-def write_back_cuda(residual, block, injection, *, launch_pdl=False):
-    with torch.cuda.device(residual.device):
-        return _WriteBack.apply(residual, block, injection, launch_pdl)
+def alpha_grad_cuda(dy, block):
+    # QW4-12 reduces packed FP32 products. Strided BF16 loads change the reduction tree.
+    with torch.cuda.device(dy.device):
+        products = (dy * block.float()[:, None, :]).contiguous()
+        out = dy.new_empty(dy.shape[:2])
+        _alpha_grad[(out.numel(),)](products, out, HIDDEN, num_warps=4)
+        return out

@@ -5,6 +5,7 @@ import pytest
 import torch
 from torch.nn import functional as F
 
+from rl_engine.kernels.ops.pytorch.mhc.dsv4_mhc import fma_f32
 from rl_engine.ops.mhc.qwen4_hc import (
     HIDDEN,
     RANK,
@@ -13,7 +14,7 @@ from rl_engine.ops.mhc.qwen4_hc import (
     qwen4_hc_lowrank_mix,
     qwen4_hc_write_back,
 )
-from rl_engine.reference.mhc.qwen4_hc import write_back_vjp
+from rl_engine.reference.mhc.qwen4_hc import injection_alpha, write_back_vjp
 
 CUDA = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None, reason="Needs NVIDIA CUDA"
@@ -160,17 +161,18 @@ def test_optional_injection_and_write_back(tokens, device):
         .expand_as(zero_logits)
         .requires_grad_()
     )
-    gain = 2 * (logits.float() / STREAMS).sigmoid()
+    gain = injection_alpha(logits)
     expected = (
-        (x.float().unflatten(1, (STREAMS, HIDDEN)) + gain[..., None] * y[:, None].float())
+        fma_f32(gain[..., None], y[:, None].float(), x.float().unflatten(1, (STREAMS, HIDDEN)))
         .flatten(1)
         .bfloat16()
     )
     updated = qwen4_hc_write_back(x, y, logits)
-    torch.testing.assert_close(updated, expected, rtol=1e-2, atol=4e-3)
+    explicit = qwen4_hc_write_back(x, y, alpha=gain)
+    _assert_same_bits((updated, explicit), (expected, expected))
     got = torch.autograd.grad(updated.sum(), (x, y, logits), retain_graph=True)
-    want = torch.autograd.grad(expected.sum(), (x, y, logits), retain_graph=True)
-    torch.testing.assert_close(got, want, rtol=1e-2, atol=4e-3)
+    want = torch.autograd.grad(explicit.sum(), (x, y, logits), retain_graph=True)
+    _assert_same_bits(got, want)
     assert all(torch.isfinite(g).all() for g in torch.autograd.grad(updated.sum(), (x, down, up)))
 
 
@@ -180,13 +182,12 @@ def test_write_back_vjp_preserves_fp32_cotangent(device):
     grad[0, 0] = 1 + 2**-9
     grad[0, HIDDEN] = -1
     block = torch.ones((1, HIDDEN), dtype=torch.bfloat16, device=device)
-    injection = torch.zeros((1, STREAMS), dtype=torch.bfloat16, device=device)
-
-    actual = write_back_vjp(grad, block, injection, needs_input_grad=(True, True, True))
+    alpha = torch.ones((1, STREAMS), dtype=torch.float32, device=device)
+    actual = write_back_vjp(grad, block, alpha, needs_input_grad=(True, True, True))
     d_block = torch.zeros_like(block)
     d_block[0, 0] = 2**-9
-    d_injection = (grad.unflatten(1, (STREAMS, HIDDEN)).sum(dim=-1) * 0.125).bfloat16()
-    torch.testing.assert_close(actual, (grad.bfloat16(), d_block, d_injection), rtol=0, atol=0)
+    d_alpha = grad.unflatten(1, (STREAMS, HIDDEN)).sum(dim=-1)
+    _assert_same_bits(actual, (grad.bfloat16(), d_block, d_alpha))
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -256,3 +257,59 @@ def test_cuda_packed_projection_does_not_depend_on_padding_rows():
     compact = qwen4_hc_lowrank_mix(x, padded[: RANK + STREAMS], up)
     with_padding = qwen4_hc_lowrank_mix(x, padded, up)
     _assert_same_bits(with_padding, compact)
+
+
+def test_alpha_contract():
+    x = torch.zeros((1, WIDTH), dtype=torch.bfloat16)
+    block = x[:, :HIDDEN]
+    logits = x[:, :STREAMS]
+    for bad in (logits, logits.float()[:, :2], logits.float().to("meta")):
+        with pytest.raises(ValueError, match="alpha"):
+            qwen4_hc_write_back(x, block, alpha=bad)
+    with pytest.raises(ValueError, match="only one"):
+        qwen4_hc_write_back(x, block, logits, alpha=logits.float())
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_explicit_alpha_uses_supplied_bits_in_forward_and_backward(device):
+    residual = torch.zeros((1, WIDTH), device=device, dtype=torch.bfloat16)
+    block = torch.ones((1, HIDDEN), device=device, dtype=residual.dtype, requires_grad=True)
+    alpha = torch.tensor([[0.25, 0.75, 1.25, 1.75]], device=device, requires_grad=True)
+    out = qwen4_hc_write_back(residual, block, alpha=alpha)
+    expected = alpha.bfloat16().unsqueeze(-1).expand(-1, -1, HIDDEN).reshape_as(out)
+    _assert_same_bits((out,), (expected,))
+    grad = torch.zeros_like(out)
+    grad[:, :HIDDEN] = 1
+    db, da = torch.autograd.grad(out, (block, alpha), grad)
+    _assert_same_bits(
+        (db, da), (torch.full_like(block, 0.25), alpha.new_tensor([[HIDDEN, 0, 0, 0]]))
+    )
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_qw4_12_combine_write_back_bits(device):
+    # Run against the sibling QW4-12 implementation when it is present.
+    hc = pytest.importorskip("rl_engine.models.qwen4.hc", exc_type=ModuleNotFoundError)
+    rng = torch.Generator(device=device).manual_seed(26)
+
+    def rand(width):
+        return torch.randn(33, width, generator=rng, device=device).bfloat16().requires_grad_()
+
+    x, pending, logits = rand(WIDTH), rand(HIDDEN), rand(STREAMS)
+    alpha = injection_alpha(logits)
+    weight = x.new_zeros((STREAMS, HIDDEN))
+    output = qwen4_hc_write_back(x, pending, alpha=alpha)
+    combined, _ = hc.hc_combine_norm(
+        x.view(33, STREAMS, HIDDEN),
+        pending,
+        alpha,
+        weight,
+        provider="fused" if device == "cuda" else "unfused",
+    )
+    combined = combined.flatten(1)
+    _assert_same_bits((output,), (combined,))
+    grad = rand(WIDTH).detach()
+    inputs = (x, pending, alpha)
+    _assert_same_bits(
+        torch.autograd.grad(output, inputs, grad), torch.autograd.grad(combined, inputs, grad)
+    )

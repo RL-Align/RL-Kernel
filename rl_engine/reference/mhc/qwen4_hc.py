@@ -7,6 +7,9 @@ import torch
 from torch import Tensor
 from torch.nn import functional as F
 
+from rl_engine.kernels.ops.pytorch.mhc.dsv4_mhc import fma_f32
+from rl_engine.ops.autograd.vjp_fp32 import reduce_rows_fp32
+
 STREAMS = 4
 HIDDEN = 2048
 RANK = 256
@@ -30,35 +33,44 @@ def lowrank_mix(normalized, down_weight, up_weight, *, linear=F.linear, gate_mix
     return gate_mix(normalized, logits), injection
 
 
-def write_back(residual: Tensor, block_output: Tensor, injection_logits: Tensor | None) -> Tensor:
+def injection_alpha(logits: Tensor) -> Tensor:
+    """FP32 gain shared by standalone write-back and QW4-12 combine."""
+    return 2.0 * (logits.float() / STREAMS).sigmoid()
+
+
+def write_back(residual: Tensor, block_output: Tensor, alpha: Tensor | None) -> Tensor:
     streams = residual.unflatten(1, (STREAMS, HIDDEN)).float()
     update = block_output.float()[:, None, :]
-    if injection_logits is not None:
-        gain = 2 * (injection_logits.float() / STREAMS).sigmoid()
-        result = torch.addcmul(streams, update, gain[..., None])
-    else:
+    if alpha is None:
         result = streams + update
+    elif residual.is_cuda:
+        # Eager CUDA baseline for the benchmark.
+        result = torch.addcmul(streams, update, alpha[..., None])
+    else:
+        result = fma_f32(alpha[..., None], update, streams)
     return result.flatten(1).to(residual.dtype)
 
 
 def write_back_vjp(
     grad: Tensor,
     block_output: Tensor,
-    injection_logits: Tensor | None,
+    alpha: Tensor | None,
     *,
     needs_input_grad: tuple[bool, bool, bool],
 ) -> tuple[Tensor | None, Tensor | None, Tensor | None]:
-    """Apply the write-back VJP to a BF16 or accumulated FP32 residual gradient."""
+    """Keep the residual cotangent and the gradient of the saved alpha in FP32."""
     dtype = block_output.dtype
     d_residual = grad.to(dtype) if needs_input_grad[0] else None
-    d_block = d_injection = None
-    if needs_input_grad[1] or needs_input_grad[2]:
-        dy = grad.unflatten(1, (STREAMS, HIDDEN)).float()
-        gate = None if injection_logits is None else (injection_logits.float() / STREAMS).sigmoid()
-        if needs_input_grad[1]:
-            scaled = dy if gate is None else dy * (2 * gate)[..., None]
-            d_block = scaled.sum(dim=1).to(dtype)
-        if needs_input_grad[2] and gate is not None:
-            weighted = (dy * block_output.float()[:, None, :]).sum(dim=-1)
-            d_injection = (weighted * (2 / STREAMS) * gate * (1 - gate)).to(dtype)
-    return d_residual, d_block, d_injection
+    d_block = d_alpha = None
+    dy = grad.unflatten(1, (STREAMS, HIDDEN)).float()
+    if needs_input_grad[1]:
+        scaled = dy if alpha is None else dy * alpha[..., None]
+        d_block = reduce_rows_fp32(scaled.transpose(0, 1)).to(dtype)
+    if needs_input_grad[2] and alpha is not None:
+        if dy.is_cuda and dy.numel():
+            from rl_engine.backends.cuda.mhc.qwen4_hc import alpha_grad_cuda
+
+            d_alpha = alpha_grad_cuda(dy, block_output)
+        else:
+            d_alpha = (dy * block_output.float()[:, None, :]).sum(dim=-1)
+    return d_residual, d_block, d_alpha

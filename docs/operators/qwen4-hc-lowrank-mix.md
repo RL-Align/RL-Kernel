@@ -8,10 +8,10 @@ The mix takes the grouped normalization output from QW4-12.
 
 - `qwen4_hc_lowrank_mix(normalized, down_weight, up_weight, *, launch_pdl=False)`
   in `rl_engine.ops.mhc.qwen4_hc` returns `(mixed_input, injection_logits)`.
-- `qwen4_hc_write_back(residual, block_output, injection_logits=None, *, launch_pdl=False)`
+- `qwen4_hc_write_back(residual, block_output, injection_logits=None, *, alpha=None, launch_pdl=False)`
   returns the updated residual. An absent injection applies unit gain.
 
-All inputs are BF16 matrices on one CPU or NVIDIA CUDA device. The normalized
+Except for FP32 `alpha`, inputs are BF16 matrices on one CPU or NVIDIA CUDA device. The normalized
 input and residual are `[T, 8192]`, the sublayer output is `[T, 2048]` and the
 up weight is `[8192, 256]`. Down weight rows are the 256 projection rows,
 optionally followed by 4 injection rows and 12 zero-filled padding rows. This
@@ -24,7 +24,12 @@ Each projection accumulates in FP32 and stores BF16. SiLU sees the rounded
 down projection divided by four. The up logits are converted back to FP32 for
 sigmoid and a fixed stream-order weighted sum, then averaged and cast to BF16.
 Write-back uses `2 * sigmoid(injection_logits / 4)` as the gain and casts the
-FP32 multiply-add result to BF16.
+FP32 fused multiply-add result to BF16. The CPU reference uses software
+`fma_f32` for round-to-nearest-even. For parity with QW4-12, compute
+`alpha = injection_alpha(injection_logits)` once using
+`rl_engine.reference.mhc.qwen4_hc`. Pass this FP32 `[T, 4]` tensor to
+`hc_combine_norm` and to standalone write-back via `alpha=alpha`.
+Supplying both logits and alpha is an error.
 
 The PyTorch reference lives in `rl_engine.reference.mhc.qwen4_hc` and runs
 on CPU. CUDA (SM80+) reuses RL-Kernel's fixed K-order
@@ -35,7 +40,9 @@ gate and write-back kernels on NVIDIA SM90 and newer.
 Standalone write-back receives a BF16 residual gradient through PyTorch autograd.
 A fused combine and normalization can pass its accumulated FP32 residual gradient
 of shape `[T, 8192]` directly to `write_back_vjp` in the reference module. The VJP
-casts the resulting gradients to the BF16 operand dtype after the reductions.
+uses the saved forward gain, returns its gradient in FP32 and casts the
+residual and block gradients to BF16 after reduction. Autograd propagates
+through the gain computation when the caller supplies logits.
 
 This profile uses the generic vLLM cast points. Transformers eager and
 specialized inference kernels can have different intermediate rounding.
@@ -55,7 +62,7 @@ They also check exact batch-split and CUDA Graph PDL equality on NVIDIA.
 
 The benchmark compares the fused gate with a PyTorch gate using the same CUDA
 projections, and includes a PyTorch linear reference. It also times write-back
-forward against PyTorch. It reports per-call medians from interleaved CUDA
+forward against PyTorch with the same precomputed FP32 alpha. It reports per-call medians from interleaved CUDA
 Graph replays. Each case uses 31 timed replays with eight calls per replay.
 Backward reuses the prepared autograd graph. Run on an idle GPU for comparable
 absolute latency across machines.

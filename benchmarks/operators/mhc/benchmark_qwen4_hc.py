@@ -13,7 +13,15 @@ import triton
 
 from rl_engine.backends.cuda.mhc.qwen4_hc import linear_cuda
 from rl_engine.ops.mhc.qwen4_hc import qwen4_hc_lowrank_mix, qwen4_hc_write_back
-from rl_engine.reference.mhc.qwen4_hc import HIDDEN, RANK, STREAMS, WIDTH, lowrank_mix, write_back
+from rl_engine.reference.mhc.qwen4_hc import (
+    HIDDEN,
+    RANK,
+    STREAMS,
+    WIDTH,
+    injection_alpha,
+    lowrank_mix,
+    write_back,
+)
 
 CALLS_PER_REPLAY = 8
 TRIALS = 31
@@ -85,15 +93,16 @@ def main():
         up = _rand((WIDTH, RANK), RANK**-0.5)
         for tokens in args.tokens:
             inputs = (_rand((tokens, WIDTH)), down, up)
-            write_inputs = (inputs[0], _rand((tokens, HIDDEN)), _rand((tokens, STREAMS)))
+            block = _rand((tokens, HIDDEN))
+            alpha = injection_alpha(_rand((tokens, STREAMS)))
             mix = {
                 "torch": partial(lowrank_mix, *inputs),
                 "split_gate": partial(lowrank_mix, *inputs, linear=linear_cuda),
                 "fused_gate": partial(qwen4_hc_lowrank_mix, *inputs),
             }
             write = {
-                "torch": partial(write_back, *write_inputs),
-                "fused": partial(qwen4_hc_write_back, *write_inputs),
+                "torch": partial(write_back, inputs[0], block, alpha),
+                "fused": partial(qwen4_hc_write_back, inputs[0], block, alpha=alpha),
             }
             with torch.no_grad():
                 forward = _median_us(mix, stream)
