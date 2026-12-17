@@ -59,6 +59,8 @@ def completion(request, length, mtp):
         if metrics is None or metrics.num_spec_tokens != 3 or not metrics.num_draft_tokens:
             raise RuntimeError("missing three-token MTP verification metrics")
         row["drafted"] = metrics.num_draft_tokens
+        # RequestSpecDecodeMetrics.histogram[j] counts verification steps
+        # accepting j drafts. The target's bonus token is outside the histogram.
         row["accepted"] = sum(i * n for i, n in enumerate(metrics.histogram))
     return row
 

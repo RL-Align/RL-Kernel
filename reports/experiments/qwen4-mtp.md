@@ -1,20 +1,28 @@
 # QW4-66 · Qwen4 MTP on a shared CUDA host
 
+**This offload diagnostic is not representative of GPU-resident decoding or
+batched RL rollout.** With 60 GiB of experts on CPU, verifying several tokens
+in one target pass can amortize PCIe transfers. This run did not measure
+transfer time separately.
+
 A short greedy rollout produced the same token IDs with and without three-token
 MTP. **22 of 24 raw FP32 selected logprobs differed in their bits.** Keep this
-optional experiment separate from the strict release profile. The comparison
-does not isolate the source of the drift.
+optional experiment separate from the strict release profile.
+Verification can put four positions in one target pass instead of one.
+The resulting GEMM shapes and reduction schedules can change rounding even
+when the accepted tokens match. This run did not isolate a single cause.
 
 | Mode | Batch times (s) | Median (ms) | Output tokens/s | Accepted / drafted |
 | --- | --- | ---: | ---: | ---: |
 | Target only | 1.667692, 1.694857 | 1681.27 | 7.137 | — |
 | MTP, 3 draft tokens | 1.147681, 1.143124 | 1145.40 | 10.477 | 10 / 42 |
 
-The measured ratio was **1.468×** for this input. Each timed batch generated
+The batch-one, eager, CPU-offloaded ratio was 1.468×. Each timed batch generated
 12 tokens for one six-token prompt. Both repetitions in each arm produced
 identical IDs and scores. Across arms the first difference was at generated
 token 2 (one-based). The largest absolute logprob difference was 0.099135.
-Acceptance counts exclude bonus tokens.
+Each histogram bin `j` counts verification steps that accepted `j` draft
+tokens. Summing `j × count[j]` excludes the target's bonus tokens.
 
 ## Reproduction
 
@@ -41,6 +49,7 @@ python -m benchmarks.e2e.qwen4_mtp run "$MODEL" "$out/prompts.json" "$out/on.jso
 python -m benchmarks.e2e.qwen4_mtp compare "$out/off.json" "$out/on.json"
 ```
 
-This single-prompt diagnostic ran with other jobs resident on the server.
-Offload, cache state and request length can all affect the ratio. It does
-not estimate production throughput or compare training engines.
+For a deployment estimate, repeat both arms on dedicated GPUs with the
+weights resident, sweep batch sizes at the intended concurrency and generate
+hundreds of tokens per request. Measure graph execution separately. This
+harness currently enforces eager execution.
