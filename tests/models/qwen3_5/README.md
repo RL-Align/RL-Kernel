@@ -64,3 +64,23 @@ RLK_QWEN38_CHECKPOINT_DIR="$QWEN38_CHECKPOINT_DIR" RLK_QWEN38_REQUIRE_REAL=1 \
 The second command re-hashes all 109 tensors and loads the `l4` and `l8` slices into
 transformers' `Qwen3_5ForCausalLM` on a GPU. That load shows a slice is complete; it is not strict or
 native-parity evidence (reference goldens are row 63).
+
+## Operator trace (RFC #954 row 04)
+
+`rl_engine/runtime/provenance/operator_trace.py` defines the record (requested and actual
+backend, kernel ID, dtype, accumulator, split policy, fallback, GDN state slot, KV page, rank)
+and the check; `rl_engine/models/qwen3_8/operator_sites.py` lists what must appear for the first
+`n` layers, for train (forward, backward) and rollout (prefill, decode; chunked prefill is
+checked when recorded). With `RL_KERNEL_MODE=strict` a missing operator or field raises; `audit`
+reports; `auto` and `off` skip.
+
+```bash
+python -m rl_engine.models.qwen3_8.operator_sites --num-layers 4 train.json rollout.json
+python -m rl_engine.models.qwen3_8.reference_trace \
+  --fixture-dir "$FIXTURE_DIR" --out-dir "$TRACE_DIR"
+```
+
+`reference_trace` captures a run of transformers' `Qwen3_5ForCausalLM`. **It is not a VIME /
+Megatron or vLLM trace**, and RL-Kernel kernels do not emit these records yet; the engine
+bindings (rows 38 / 39) have to call `OperatorTrace.record`. Native execution declares no
+accumulator or split policy, so strict rejects the reference trace.
