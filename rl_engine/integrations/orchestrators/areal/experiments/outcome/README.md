@@ -86,7 +86,15 @@ python -m rl_engine.integrations.orchestrators.areal.experiments.outcome.pilot_a
   command) and run-local names and paths. The vLLM server arguments (CUDA graph mode) are
   compared although they sit in the worker environment. Revision keys may be allowed to
   differ only by name (`--allow-revision-key`); the built `_C` hash never is.
-- **Zero-mismatch gate** (strict): every update has the consistency counts, at least one
-  same-version token, and zero same-version, mixed-sequence and non-finite mismatches.
+- **Zero-mismatch gate** (strict): every update has the consistency counts, the non-finite
+  count, the mixed-version sequence population with its mismatch count, and the same-version
+  maximum |delta logp| (a counter that is absent or not a finite number is not measured, never
+  zero); at least one same-version token; zero same-version, mixed-sequence and non-finite
+  mismatches and a zero maximum; and RL-Kernel readbacks from both sides (a training and a
+  rollout framework readback and a RoPE marker each), none unreadable, none with a fallback.
+  Readbacks are written at worker exit: the early check on the first N updates
+  (`--first-rows`) fails only on a fallback, the check of a complete run requires them.
+  Published results carry no `launch/readback/`; `--readback-summary consistency.json`
+  re-checks with the summary recorded where the run ran.
 - **Decision row**: B1's row only, marked provisional; the decision table needs pilot b's B2
   (task 19). The ratio-decomposition fields stay empty until task 13 adds them to the stats.

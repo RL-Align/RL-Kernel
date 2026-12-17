@@ -168,9 +168,19 @@ def test_cuda_graph_mode_is_a_matched_control_inside_the_worker_env(inputs, monk
     assert result["mismatched_controls"] == ["cuda_graph_mode"]
 
 
-def _finish(run_dir: Path, fixture: str, root: Path = ROUND1) -> None:
+def _finish(run_dir: Path, fixture: str, root: Path = ROUND1, readback: bool = False) -> None:
     (run_dir / "launch").mkdir(parents=True, exist_ok=True)
     shutil.copy(root / fixture / "stats.jsonl", run_dir / "launch" / "stats.jsonl")
+    if readback:  # what the strict workers write at exit (framework) and first call (RoPE)
+        directory = run_dir / "launch" / "readback"
+        directory.mkdir()
+        for framework, side in (("megatron", "training"), ("vllm", "rollout")):
+            (directory / f"{framework}-{side}-1.json").write_text(
+                json.dumps({"framework": framework, "target": side, "fallbacks": []})
+            )
+            (directory / f"cuda-rope-{side}-2.json").write_text(
+                json.dumps({"module": "rope", "role": side})
+            )
     (run_dir / "launch" / "run.json").write_text(json.dumps({"returncode": 0, "status": "exited"}))
 
 
@@ -187,7 +197,7 @@ def test_launch_runs_then_gates_and_rechecks(inputs, monkeypatch):
         if kwargs.get("dry_run"):
             return REAL_EXECUTE(plan, **kwargs)
         launcher.write_plan(plan)
-        _finish(plan.arm_dir.parent, "pilot_a-B1-s3", PILOT)  # a complete strict run
+        _finish(plan.arm_dir.parent, "pilot_a-B1-s3", PILOT, readback=True)  # complete strict
         return {"status": "exited", "returncode": 0}
 
     monkeypatch.setattr(launcher, "execute", fake_execute)

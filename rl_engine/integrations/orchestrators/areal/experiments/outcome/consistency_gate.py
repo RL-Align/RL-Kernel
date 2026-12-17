@@ -24,16 +24,37 @@ Gate (``expect="strict"``), all must hold:
   runs every other update can be all lag-1);
 - zero same-version mismatching tokens, zero in mixed-version sequences, zero non-finite
   differences, and a zero maximum same-version |delta logp|;
-- no RL-Kernel readback reports a fallback (strict fails closed; readbacks are optional, the
-  workers write them at exit).
+- RL-Kernel readback evidence from both sides, and no fallback in it. The strict launcher arm
+  sets ``RL_KERNEL_READBACK_DIR`` (``launch/readback``) and the CUDA RoPE route for every
+  worker. Each training and rollout integration writes ``<framework>-<target>-<pid>.json`` at
+  process exit (hooks, call counts, fallbacks), and the shared RoPE writes
+  ``cuda-rope-<role>-<pid>.json`` at its first call. A complete strict run therefore has, for
+  each side (``training``, ``rollout``), at least one framework readback and a RoPE marker.
+  A side without them was not measured, which is not "no fallback". A file that cannot be read
+  or parsed, or does not have the readback layout, is listed as unreadable: it could be the
+  side's evidence or carry a fallback, so a complete check fails on it.
+
+Readbacks are required for a complete run, the default. A check of the first N updates
+(``--first-rows``, the runbook's early stop while the run is going) cannot need them: the
+framework readbacks appear at exit and a RoPE marker can be mid-write. That check still fails
+on a fallback in any readable readback, and reports the rest as pending.
+
+Published results do not carry ``launch/readback/``: re-running a complete strict check on them
+fails as "readback not measured". The ``consistency.json`` recorded next to the run, written by
+the gate on the machine that ran it, keeps the readback summary. ``--readback-summary
+consistency.json`` re-checks the stats against that summary and records its source. Summaries
+recorded before unreadable files were counted (``unreadable`` absent) cannot rule one out; the
+result notes it.
 
 ``expect="observe"`` (the native arms) reports the same numbers and never fails: B0's
-same-version mismatch rate is the effect strict removes.
+same-version mismatch rate is the effect strict removes. The native arm writes no readbacks.
 
     python -m rl_engine.integrations.orchestrators.areal.experiments.outcome.consistency_gate \\
-        RUN_DIR [--expect strict|observe] [--first-rows N] [--out consistency.json]
+        RUN_DIR [--expect strict|observe] [--first-rows N] [--readback required|pending] \\
+        [--readback-summary consistency.json] [--out consistency.json]
 
-``--first-rows`` gates only the first N updates, for an early stop while the run is going.
+``--first-rows`` gates only the first N updates, for an early stop while the run is going; it
+makes readbacks pending unless ``--readback required`` is given.
 """
 
 from __future__ import annotations
@@ -75,6 +96,8 @@ GATE_EVIDENCE: dict[str, str | None] = {
 }
 KEYS = {**COUNTS, **MAXIMA}
 EXPECTATIONS = ("strict", "observe")
+# The two sides of the strict route; each must leave a framework readback and a RoPE marker.
+READBACK_SIDES = ("training", "rollout")
 DEFAULT_MIN_SAME_VERSION_TOKENS = 1
 
 
@@ -110,28 +133,94 @@ def missing_evidence(
     return out
 
 
-def readback_summary(readback_dir: Path) -> dict[str, Any]:
-    """Counts of the RL-Kernel readback files and every fallback they report."""
+def _readback_problem(payload: Any) -> str | None:
+    """Why a parsed readback file does not have a readback's layout, or None."""
 
-    summary: dict[str, Any] = {"files": 0, "frameworks": {}, "rope_roles": [], "fallbacks": []}
+    if not isinstance(payload, dict):
+        return "not a JSON object"
+    if payload.get("module") == "rope":
+        return None if payload.get("role") in READBACK_SIDES else "RoPE marker without a side"
+    if not isinstance(payload.get("framework"), str) or not isinstance(payload.get("target"), str):
+        return "no framework or target"
+    fallbacks = payload.get("fallbacks")
+    if not isinstance(fallbacks, list) or not all(isinstance(f, dict) for f in fallbacks):
+        return "fallbacks is not a list of objects"
+    return None
+
+
+def readback_summary(readback_dir: Path) -> dict[str, Any]:
+    """Counts of the RL-Kernel readback files, every fallback they report, and the files that
+    could not be read as a readback."""
+
+    summary: dict[str, Any] = {
+        "files": 0,
+        "frameworks": {},
+        "rope_roles": [],
+        "fallbacks": [],
+        "unreadable": [],
+    }
     if not readback_dir.is_dir():
         return summary
     roles: set[str] = set()
     for path in sorted(readback_dir.glob("*.json")):
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError) as error:
+            summary["unreadable"].append({"file": path.name, "reason": type(error).__name__})
+            continue
+        problem = _readback_problem(payload)
+        if problem is not None:
+            summary["unreadable"].append({"file": path.name, "reason": problem})
             continue
         summary["files"] += 1
         if payload.get("module") == "rope":
-            roles.add(str(payload.get("role")))
+            roles.add(payload["role"])
             continue
-        name = f"{payload.get('framework')}-{payload.get('target')}"
+        name = f"{payload['framework']}-{payload['target']}"
         summary["frameworks"][name] = summary["frameworks"].get(name, 0) + 1
-        for fallback in payload.get("fallbacks") or []:
-            summary["fallbacks"].append({"source": name, **dict(fallback)})
+        for fallback in payload["fallbacks"]:
+            summary["fallbacks"].append({"source": name, **fallback})
     summary["rope_roles"] = sorted(roles)
     return summary
+
+
+def readback_sides(summary: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """Per side: framework readback files (``<framework>-<side>``) and whether a RoPE marker
+    was written."""
+
+    frameworks = summary.get("frameworks") or {}
+    roles = set(summary.get("rope_roles") or [])
+    return {
+        side: {
+            "framework_files": sum(
+                int(n) for name, n in frameworks.items() if str(name).rsplit("-", 1)[-1] == side
+            ),
+            "rope": side in roles,
+        }
+        for side in READBACK_SIDES
+    }
+
+
+def readback_problems(summary: Mapping[str, Any] | None, *, required: bool) -> list[str]:
+    """Strict-gate problems of a readback summary. ``required=False`` (a check while the run is
+    going) fails only on a reported fallback."""
+
+    if summary is None:
+        return ["readback not measured: no readback summary"] if required else []
+    problems: list[str] = []
+    if summary.get("fallbacks"):
+        problems.append(f"readback fallbacks: {summary['fallbacks']}")
+    if not required:
+        return problems
+    unreadable = summary.get("unreadable")
+    if unreadable:
+        problems.append(f"readback files not readable as readbacks: {unreadable}")
+    for side, evidence in readback_sides(summary).items():
+        if not evidence["framework_files"]:
+            problems.append(f"readback not measured: no {side} framework readback")
+        if not evidence["rope"]:
+            problems.append(f"readback not measured: no {side} RoPE marker")
+    return problems
 
 
 def evaluate(
@@ -140,8 +229,13 @@ def evaluate(
     expect: str = "strict",
     min_same_version_tokens: int = DEFAULT_MIN_SAME_VERSION_TOKENS,
     readback: Mapping[str, Any] | None = None,
+    require_readback: bool = True,
 ) -> dict[str, Any]:
-    """Totals and the verdict over stats rows (one per update, as ``read_stats`` returns)."""
+    """Totals and the verdict over stats rows (one per update, as ``read_stats`` returns).
+
+    ``require_readback`` (strict): the run is complete, so both sides' readbacks must be there;
+    False for a check while the run is going.
+    """
 
     if expect not in EXPECTATIONS:
         raise ValueError(f"expect must be one of {EXPECTATIONS}")
@@ -191,6 +285,8 @@ def evaluate(
         ),
         "first_mismatch_update": first_mismatch,
         "readback": dict(readback) if readback is not None else None,
+        "readback_required": require_readback,
+        "readback_sides": readback_sides(readback) if readback is not None else None,
     }
     problems: list[str] = []
     if expect == "strict":
@@ -213,8 +309,7 @@ def evaluate(
         diff = maxima["same_version_abs_diff_max"]
         if diff is not None and diff != 0:
             problems.append(f"same-version max |delta logp| = {diff!r}")
-        if readback and readback.get("fallbacks"):
-            problems.append(f"readback fallbacks: {readback['fallbacks']}")
+        problems.extend(readback_problems(readback, required=require_readback))
     result["problems"] = problems
     result["verdict"] = ("PASS" if not problems else "FAIL") if expect == "strict" else "OBSERVED"
     return result
@@ -226,16 +321,40 @@ def gate_run(
     expect: str = "strict",
     first_rows: int | None = None,
     min_same_version_tokens: int = DEFAULT_MIN_SAME_VERSION_TOKENS,
+    require_readback: bool | None = None,
+    readback_from: Path | None = None,
 ) -> dict[str, Any]:
+    """The gate over a run directory. Readbacks are required unless only the first rows are
+    checked (``require_readback`` overrides). ``readback_from``: take the readback summary from
+    a recorded ``consistency.json`` (or a bare summary) instead of ``launch/readback``."""
+
     stats = run_dir / "launch" / "stats.jsonl"
     rows = read_stats(stats) if stats.is_file() else []
     if first_rows is not None:
         rows = rows[:first_rows]
-    readback = readback_summary(run_dir / "launch" / "readback")
+    if require_readback is None:
+        require_readback = first_rows is None
+    if readback_from is None:
+        readback: dict[str, Any] | None = readback_summary(run_dir / "launch" / "readback")
+        source = "launch/readback"
+    else:
+        recorded = json.loads(readback_from.read_text(encoding="utf-8"))
+        readback = recorded.get("readback") if "readback" in recorded else recorded
+        source = f"recorded summary: {readback_from.name}"
     result = evaluate(
-        rows, expect=expect, min_same_version_tokens=min_same_version_tokens, readback=readback
+        rows,
+        expect=expect,
+        min_same_version_tokens=min_same_version_tokens,
+        readback=readback,
+        require_readback=require_readback,
     )
     result["run_id"] = run_dir.name
+    result["readback_source"] = source
+    if readback is not None and "unreadable" not in readback:
+        result["readback_note"] = (
+            "summary recorded before unreadable readback files were counted: one cannot be "
+            "ruled out"
+        )
     return result
 
 
@@ -253,6 +372,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--first-rows", type=int, help="gate only the first N updates")
     parser.add_argument(
+        "--readback",
+        choices=("required", "pending"),
+        help="default: required, pending with --first-rows (readbacks are written at exit)",
+    )
+    parser.add_argument(
+        "--readback-summary",
+        type=Path,
+        help="a recorded consistency.json whose readback summary replaces launch/readback",
+    )
+    parser.add_argument(
         "--min-same-version-tokens", type=int, default=DEFAULT_MIN_SAME_VERSION_TOKENS
     )
     parser.add_argument("--out", type=Path, help="default: <run_dir>/consistency.json")
@@ -267,6 +396,8 @@ def main(argv: list[str] | None = None) -> int:
         expect=expect,
         first_rows=args.first_rows,
         min_same_version_tokens=args.min_same_version_tokens,
+        require_readback=None if args.readback is None else args.readback == "required",
+        readback_from=args.readback_summary,
     )
     out = args.out or args.run_dir / "consistency.json"
     out.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")

@@ -40,6 +40,36 @@ def _complete(**changes) -> dict:
     return {**COMPLETE, **changes}
 
 
+# The readback summary every pilot B1 run recorded: 4 Megatron training and 7 vLLM rollout
+# framework readbacks, and a RoPE marker per side; no fallback, nothing unreadable.
+READBACK = {
+    "files": 19,
+    "frameworks": {"megatron-training": 4, "vllm-rollout": 7},
+    "rope_roles": ["rollout", "training"],
+    "fallbacks": [],
+    "unreadable": [],
+}
+FRAMEWORK = {"training": "megatron", "rollout": "vllm"}
+
+
+def _eval(rows: list[dict], **kwargs) -> dict:
+    """The gate with complete readback evidence, to test the stats on their own."""
+
+    return G.evaluate(rows, **{"readback": READBACK, **kwargs})
+
+
+def _write_readbacks(
+    directory: Path, sides=("training", "rollout"), rope=("training", "rollout"), fallbacks=()
+) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    for pid, side in enumerate(sides, 1):
+        payload = {"framework": FRAMEWORK[side], "target": side, "fallbacks": list(fallbacks)}
+        (directory / f"{FRAMEWORK[side]}-{side}-{pid}.json").write_text(json.dumps(payload))
+    for pid, role in enumerate(rope, 11):
+        marker = {"module": "rope", "role": role, "backend_id": "rlkernel.rope"}
+        (directory / f"cuda-rope-{role}-{pid}.json").write_text(json.dumps(marker))
+
+
 def _run_dir(tmp_path: Path, name: str, arm: dict | None = None, root: Path = ROUND1) -> Path:
     run = tmp_path / name
     (run / "launch").mkdir(parents=True)
@@ -50,7 +80,7 @@ def _run_dir(tmp_path: Path, name: str, arm: dict | None = None, root: Path = RO
 
 
 def test_pilot_strict_run_passes():
-    result = G.evaluate(read_stats(PILOT / "pilot_a-B1-s3" / "stats.jsonl"))
+    result = _eval(read_stats(PILOT / "pilot_a-B1-s3" / "stats.jsonl"))
     assert result["verdict"] == "PASS", result["problems"]
     assert result["updates"] == 10 and result["incomplete_evidence"] == {}
     assert result["same_version_mismatch"] == 0 and result["same_version_tokens"] > 0
@@ -62,9 +92,9 @@ def test_pilot_strict_run_passes():
 
 def test_pilot_native_run_is_observed_and_fails_strict():
     rows = read_stats(PILOT / "pilot_a-B0-s3" / "stats.jsonl")
-    observed = G.evaluate(rows, expect="observe")
+    observed = _eval(rows, expect="observe")
     assert observed["verdict"] == "OBSERVED" and observed["incomplete_evidence"] == {}
-    strict = G.evaluate(rows)
+    strict = _eval(rows)
     assert strict["verdict"] == "FAIL" and strict["first_mismatch_update"] == 1
 
 
@@ -73,7 +103,7 @@ def test_round1_stats_predate_the_gate_counters_and_fail_strict(name):
     """The round-1 strict runs have zero same-version mismatches but no non-finite,
     mixed-sequence or maximum |delta logp| counters: not measured is not zero."""
 
-    result = G.evaluate(read_stats(ROUND1 / name / "stats.jsonl"))
+    result = _eval(read_stats(ROUND1 / name / "stats.jsonl"))
     assert result["verdict"] == "FAIL"
     assert result["same_version_mismatch"] == 0 and result["same_version_tokens"] > 0
     problems = " | ".join(result["problems"])
@@ -100,7 +130,7 @@ def test_strict_gate_fails_when_a_counter_is_removed(key, name):
     rows = read_stats(PILOT / "pilot_a-B1-s3" / "stats.jsonl")
     assert rows[1]["stats"][PREFIX + "n_mixed_seq_same_version_tokens"] > 0
     del rows[1]["stats"][PREFIX + key]
-    result = G.evaluate(rows)
+    result = _eval(rows)
     assert result["verdict"] == "FAIL"
     assert result["incomplete_evidence"] == {name: {"missing": [2]}}
     assert f"{name} not measured on 1 updates: [2]" in result["problems"]
@@ -118,7 +148,7 @@ def test_strict_gate_fails_when_a_counter_is_removed(key, name):
 def test_strict_gate_fails_on_a_non_finite_counter(key, name, value):
     rows = read_stats(PILOT / "pilot_a-B1-s3" / "stats.jsonl")
     rows[1]["stats"][PREFIX + key] = value
-    result = G.evaluate(rows)
+    result = _eval(rows)
     assert result["verdict"] == "FAIL"
     assert result["incomplete_evidence"] == {name: {"invalid": [2]}}
     assert f"{name} not a finite number on 1 updates: [2]" in result["problems"]
@@ -137,31 +167,32 @@ def test_conditional_counters_are_needed_only_for_their_population():
     lag1["stats"][PREFIX + "n_same_version_tokens"] = 0.0
     lag1["stats"][PREFIX + "n_mixed_seq_same_version_tokens"] = 0.0
     del lag1["stats"][PREFIX + "same_version_logp_abs_diff/max"]
-    result = G.evaluate([*rows, lag1])
+    result = _eval([*rows, lag1])
     assert result["verdict"] == "PASS", result["problems"]
     assert result["updates_with_same_version_tokens"] == 10
 
 
 def test_observe_reports_incomplete_evidence_without_failing():
     rows = read_stats(ROUND1 / "Y3-async-native-fused" / "stats.jsonl")
-    observed = G.evaluate(rows, expect="observe")
+    observed = _eval(rows, expect="observe")
     assert observed["verdict"] == "OBSERVED" and observed["problems"] == []
     assert set(observed["incomplete_evidence"]) == set(G.GATE_EVIDENCE)
 
 
 def test_round1_native_fails_the_strict_gate_and_is_observed_otherwise():
     rows = read_stats(ROUND1 / "Y3-async-native-fused" / "stats.jsonl")
-    strict = G.evaluate(rows, expect="strict")
+    strict = _eval(rows, expect="strict")
     assert strict["verdict"] == "FAIL"
     assert strict["first_mismatch_update"] == 1
     assert strict["same_version_mismatch_rate"] > 0.5  # RFC #872: > 60 % of same-version tokens
-    observed = G.evaluate(rows, expect="observe")
+    observed = _eval(rows, expect="observe")
     assert observed["verdict"] == "OBSERVED" and observed["problems"] == []
     assert observed["same_version_mismatch"] == strict["same_version_mismatch"]
 
 
 def test_gate_run_reads_the_run_layout_and_arm(tmp_path):
     run = _run_dir(tmp_path, "pilot_a-B1-s3", {"numerics": "strict"}, root=PILOT)
+    _write_readbacks(run / "launch" / "readback")
     assert G.main([str(run)]) == 0
     saved = json.loads((run / "consistency.json").read_text())
     assert saved["verdict"] == "PASS" and saved["expect"] == "strict"
@@ -176,9 +207,11 @@ def test_first_rows_gates_the_start_of_a_run(tmp_path):
     native = _run_dir(tmp_path, "Y3-async-native-fused")
     early = G.gate_run(native, expect="strict", first_rows=1)
     assert early["verdict"] == "FAIL" and early["updates"] == 1
+    # While the run is going no worker has exited: the readbacks are pending, not missing.
     strict = _run_dir(tmp_path, "pilot_a-B1-s3", root=PILOT)
     first = G.gate_run(strict, first_rows=1)
     assert first["verdict"] == "PASS" and first["updates"] == 1
+    assert first["readback_required"] is False and first["readback"]["files"] == 0
 
 
 @pytest.mark.parametrize(
@@ -199,40 +232,158 @@ def test_first_rows_gates_the_start_of_a_run(tmp_path):
     ],
 )
 def test_strict_gate_failures(rows, problem):
-    result = G.evaluate(rows)
+    result = _eval(rows)
     assert result["verdict"] == "FAIL"
     assert any(problem in p for p in result["problems"]), result["problems"]
 
 
 def test_complete_synthetic_row_passes():
-    assert G.evaluate(_rows(_complete()))["verdict"] == "PASS"
+    assert _eval(_rows(_complete()))["verdict"] == "PASS"
 
 
 def test_nonfinite_count_string_is_unmeasured():
     rows = _rows({"n_same_version_tokens": "nan", "same_version_mismatch_tokens": 0.0})
-    assert G.evaluate(rows)["unmeasured_updates"] == [1]
+    assert _eval(rows)["unmeasured_updates"] == [1]
 
 
-def test_readback_fallback_fails_strict(tmp_path):
+def test_readback_summary_counts_sides_and_fallbacks(tmp_path):
     readback = tmp_path / "rb"
-    readback.mkdir()
-    (readback / "megatron-train-1.json").write_text(
-        json.dumps({"framework": "megatron", "target": "train", "fallbacks": []})
-    )
-    (readback / "vllm-rollout-2.json").write_text(
-        json.dumps({"framework": "vllm", "target": "rollout",
-                    "fallbacks": [{"module": "attention", "reason": "unsupported"}]})
-    )  # fmt: skip
-    (readback / "cuda-rope-train-3.json").write_text(
-        json.dumps({"module": "rope", "role": "train", "backend_id": "rlkernel.rope"})
-    )
+    _write_readbacks(readback, fallbacks=[{"module": "attention", "reason": "unsupported"}])
     summary = G.readback_summary(readback)
-    assert summary["files"] == 3
-    assert summary["frameworks"] == {"megatron-train": 1, "vllm-rollout": 1}
-    assert summary["rope_roles"] == ["train"]
+    assert summary["files"] == 4 and summary["unreadable"] == []
+    assert summary["frameworks"] == {"megatron-training": 1, "vllm-rollout": 1}
+    assert summary["rope_roles"] == ["rollout", "training"]
+    assert G.readback_sides(summary) == {
+        "training": {"framework_files": 1, "rope": True},
+        "rollout": {"framework_files": 1, "rope": True},
+    }
     result = G.evaluate(_rows(_complete()), readback=summary)
     assert result["verdict"] == "FAIL"
     assert result["problems"] == [f"readback fallbacks: {summary['fallbacks']}"]
+
+
+def test_complete_readbacks_pass(tmp_path):
+    _write_readbacks(tmp_path / "rb")
+    result = G.evaluate(_rows(_complete()), readback=G.readback_summary(tmp_path / "rb"))
+    assert result["verdict"] == "PASS", result["problems"]
+
+
+@pytest.mark.parametrize(
+    "sides, rope, missing",
+    [
+        ((), (), ["training framework", "training RoPE", "rollout framework", "rollout RoPE"]),
+        (("training",), ("training",), ["rollout framework", "rollout RoPE"]),
+        (("rollout",), ("rollout",), ["training framework", "training RoPE"]),
+        (("training", "rollout"), ("rollout",), ["training RoPE"]),
+    ],
+)
+def test_missing_readback_side_is_not_measured(tmp_path, sides, rope, missing):
+    """No readback is not "no fallback": a complete strict run needs both sides' evidence."""
+
+    _write_readbacks(tmp_path / "rb", sides=sides, rope=rope)
+    result = G.evaluate(_rows(_complete()), readback=G.readback_summary(tmp_path / "rb"))
+    assert result["verdict"] == "FAIL"
+    marker = {"framework": "framework readback", "RoPE": "RoPE marker"}
+    expected = [f"readback not measured: no {m.split()[0]} {marker[m.split()[1]]}" for m in missing]
+    assert sorted(result["problems"]) == sorted(expected)
+
+
+def test_no_readback_summary_is_not_measured():
+    result = G.evaluate(_rows(_complete()))
+    assert result["verdict"] == "FAIL"
+    assert result["problems"] == ["readback not measured: no readback summary"]
+
+
+def test_gate_run_requires_readbacks_for_a_complete_run(tmp_path):
+    run = _run_dir(tmp_path, "pilot_a-B1-s3", root=PILOT)
+    result = G.gate_run(run)
+    assert result["verdict"] == "FAIL" and result["readback_required"] is True
+    assert "readback not measured: no training framework readback" in result["problems"]
+    assert G.main([str(run), "--expect", "strict"]) == 1
+
+
+def test_in_run_check_does_not_need_readbacks_but_fails_on_a_fallback(tmp_path):
+    run = _run_dir(tmp_path, "pilot_a-B1-s3", root=PILOT)
+    readback = run / "launch" / "readback"
+    _write_readbacks(readback, sides=("training",), rope=())  # training exited early
+    assert G.gate_run(run, first_rows=5)["verdict"] == "PASS"
+    assert G.main([str(run), "--expect", "strict", "--first-rows", "5"]) == 0
+    # --readback required overrides the in-run default
+    assert G.gate_run(run, first_rows=5, require_readback=True)["verdict"] == "FAIL"
+    assert (
+        G.main([str(run), "--expect", "strict", "--first-rows", "5", "--readback", "required"]) == 1
+    )
+    _write_readbacks(readback, sides=("rollout",), rope=(),
+                     fallbacks=[{"module": "attention", "reason": "unsupported"}])  # fmt: skip
+    early = G.gate_run(run, first_rows=5)
+    assert early["verdict"] == "FAIL"
+    assert early["problems"] == [f"readback fallbacks: {early['readback']['fallbacks']}"]
+
+
+@pytest.mark.parametrize(
+    "name, content, reason",
+    [
+        ("vllm-rollout-9.json", '{"framework": "vllm", "target": "rollo', "JSONDecodeError"),
+        ("vllm-rollout-9.json", "[]", "not a JSON object"),
+        ("vllm-rollout-9.json", '{"framework": "vllm", "target": "rollout"}',
+         "fallbacks is not a list of objects"),
+        ("vllm-rollout-9.json", '{"framework": "vllm", "target": "rollout", "fallbacks": "none"}',
+         "fallbacks is not a list of objects"),
+        ("vllm-rollout-9.json", '{"target": "rollout", "fallbacks": []}', "no framework or target"),
+        ("cuda-rope-x-9.json", '{"module": "rope"}', "RoPE marker without a side"),
+    ],
+)  # fmt: skip
+def test_unreadable_readback_fails_a_complete_check(tmp_path, name, content, reason):
+    """A file that cannot be read as a readback is neither evidence nor "no fallback"."""
+
+    run = _run_dir(tmp_path, "pilot_a-B1-s3", root=PILOT)
+    readback = run / "launch" / "readback"
+    _write_readbacks(readback)  # both sides present, so only the bad file can fail it
+    (readback / name).write_text(content)
+    summary = G.readback_summary(readback)
+    assert summary["unreadable"] == [{"file": name, "reason": reason}]
+    assert summary["files"] == 4
+    result = G.gate_run(run)
+    assert result["verdict"] == "FAIL"
+    assert result["problems"] == [
+        f"readback files not readable as readbacks: {summary['unreadable']}"
+    ]
+    # while the run is going a marker can be mid-write: reported, not failed
+    early = G.gate_run(run, first_rows=5)
+    assert early["verdict"] == "PASS" and early["readback"]["unreadable"] == summary["unreadable"]
+
+
+def test_unreadable_file_cannot_stand_in_for_a_side(tmp_path):
+    readback = tmp_path / "rb"
+    _write_readbacks(readback, sides=("training",))
+    (readback / "vllm-rollout-9.json").write_text("{not json")
+    result = G.evaluate(_rows(_complete()), readback=G.readback_summary(readback))
+    assert result["verdict"] == "FAIL"
+    assert "readback not measured: no rollout framework readback" in result["problems"]
+    assert any("not readable" in p for p in result["problems"])
+
+
+def test_recorded_readback_summary_rechecks_published_stats(tmp_path):
+    """Published results carry no launch/readback/: the recorded consistency.json does."""
+
+    run = _run_dir(tmp_path, "pilot_a-B1-s3", root=PILOT)
+    assert G.gate_run(run)["verdict"] == "FAIL"  # no launch/readback
+    recorded = run / "consistency.recorded.json"
+    legacy = {
+        k: v for k, v in READBACK.items() if k != "unreadable"
+    }  # recorded before 'unreadable'
+    recorded.write_text(json.dumps({"verdict": "PASS", "readback": legacy}))
+    result = G.gate_run(run, readback_from=recorded)
+    assert result["verdict"] == "PASS", result["problems"]
+    assert result["readback_source"] == "recorded summary: consistency.recorded.json"
+    assert "cannot be ruled out" in result["readback_note"]
+    out = tmp_path / "re.json"
+    assert G.main([str(run), "--expect", "strict", "--readback-summary", str(recorded),
+                   "--out", str(out)]) == 0  # fmt: skip
+    recorded.write_text(json.dumps({"verdict": "PASS", "readback": None}))
+    assert G.gate_run(run, readback_from=recorded)["problems"] == [
+        "readback not measured: no readback summary"
+    ]
 
 
 def test_unknown_expectation_is_rejected():
