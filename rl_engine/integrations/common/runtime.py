@@ -106,7 +106,11 @@ def _serialize_readback(readback: dict[str, Any]) -> str:
 def _resolve_readback_dir(value: str | None) -> str | None:
     if value is not None:
         return value.strip() or None
-    return os.getenv("RL_KERNEL_READBACK_DIR", "").strip() or None
+    from rl_engine.integrations.common.state import get_committed_env
+
+    # Read through the active transaction so a pending publication cannot leak
+    # its uncommitted directory into readers on other threads.
+    return get_committed_env("RL_KERNEL_READBACK_DIR", "").strip() or None
 
 
 _PROCESS_IDS: dict[int, str] = {}
@@ -432,7 +436,7 @@ class FrameworkOperatorIntegration:
         add_undo: Callable[[Callable[[], None]], None],
         directory: str | None,
     ) -> None:
-        directory = directory or self._effective_readback_dir()
+        directory = directory.strip() if directory is not None else self._effective_readback_dir()
         if not directory:
             return
         target = Path(directory).absolute()

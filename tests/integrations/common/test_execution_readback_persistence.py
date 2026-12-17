@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
@@ -308,3 +309,76 @@ def test_readback_target_directory_preserves_replace_error(tmp_path, execution):
     assert Path(failure.value.filename).match(f".{path.name}.*.tmp")
     assert (path / "keep").is_file()
     assert not list(tmp_path.glob(".*.tmp"))
+
+
+def test_staged_installation_with_explicit_empty_directory_stays_disabled(tmp_path):
+    selected = Operator()
+    integration = FrameworkOperatorIntegration(
+        framework="megatron",
+        target="training",
+        plan=IntegrationPlan.from_case_ids(logp="P/P"),
+        rl_kernel_operators={"logp": selected},
+        readback_dir=str(tmp_path),
+    )
+    try:
+        undos = []
+        integration.stage_readback_installation(
+            write_initial=True, add_undo=undos.append, directory=""
+        )
+        assert list(tmp_path.iterdir()) == []
+        integration.publish_readback_installation(nullcontext)
+        assert list(tmp_path.iterdir()) == []
+        for undo in reversed(undos):
+            undo()
+        assert list(tmp_path.iterdir()) == []
+    finally:
+        integration.release_readback()
+
+
+def test_staged_installation_with_whitespace_directory_stays_disabled(tmp_path):
+    selected = Operator()
+    integration = FrameworkOperatorIntegration(
+        framework="megatron",
+        target="training",
+        plan=IntegrationPlan.from_case_ids(logp="P/P"),
+        rl_kernel_operators={"logp": selected},
+        readback_dir=str(tmp_path),
+    )
+    try:
+        undos = []
+        integration.stage_readback_installation(
+            write_initial=True, add_undo=undos.append, directory="   "
+        )
+        assert list(tmp_path.iterdir()) == []
+        integration.publish_readback_installation(nullcontext)
+        assert list(tmp_path.iterdir()) == []
+        for undo in reversed(undos):
+            undo()
+        assert list(tmp_path.iterdir()) == []
+    finally:
+        integration.release_readback()
+
+
+def test_staged_installation_publishes_the_explicit_directory(tmp_path):
+    selected = Operator()
+    integration = FrameworkOperatorIntegration(
+        framework="megatron",
+        target="training",
+        plan=IntegrationPlan.from_case_ids(logp="P/P"),
+        rl_kernel_operators={"logp": selected},
+        readback_dir=str(tmp_path),
+    )
+    try:
+        undos = []
+        integration.stage_readback_installation(
+            write_initial=True, add_undo=undos.append, directory=str(tmp_path)
+        )
+        staged = list(tmp_path.iterdir())
+        assert len(staged) == 1 and staged[0].name.startswith(".")
+        integration.publish_readback_installation(nullcontext)
+        [readback] = tmp_path.glob("*.json")
+        payload = json.loads(readback.read_bytes())
+        assert payload["framework"] == "megatron"
+        assert payload["worker"]["pid"] == os.getpid()
+    finally:
+        integration.release_readback()

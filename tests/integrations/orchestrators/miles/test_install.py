@@ -2152,3 +2152,51 @@ def test_linear_logp_provider_cannot_see_uncommitted_route(
     assert registered == unregistered == []
     assert "RL_KERNEL_READBACK_DIR" not in os.environ
     assert not list(tmp_path.iterdir())
+
+
+def test_dynamic_integration_ignores_uncommitted_environment_during_publication(
+    monkeypatch, request, tmp_path
+):
+    """A dynamic integration built mid-publication must not trust the pending env."""
+
+    registered, unregistered = _track_readback_registrations(monkeypatch, request)
+    existing = install_from_config(
+        _enabled_config(_NATIVE_PLAN), attention_classes=[], ffn_classes=[]
+    )
+    destination = tmp_path / "workers"
+    parked, resume = threading.Event(), threading.Event()
+
+    def failing_replace(source, target):
+        parked.set()
+        assert resume.wait(timeout=10)
+        raise RuntimeError("replace failed")
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=2) as executor:
+        patch.setattr(os, "replace", failing_replace)
+        install = executor.submit(
+            install_from_config,
+            _enabled_config(_NATIVE_PLAN, str(destination)),
+            attention_classes=[],
+            ffn_classes=[],
+        )
+        assert parked.wait(timeout=10)
+        stray = executor.submit(
+            FrameworkOperatorIntegration,
+            framework="vllm",
+            target="training",
+            plan=IntegrationPlan.from_case_ids(logp="P/P"),
+            rl_kernel_operators={},
+            readback_dir=None,
+        )
+        resume.set()
+        integration = stray.result(timeout=10)
+        with pytest.raises(RuntimeError, match="replace failed"):
+            install.result(timeout=10)
+    try:
+        assert get_active_integration("megatron") is existing
+        assert "RL_KERNEL_READBACK_DIR" not in os.environ
+        assert [path for path in tmp_path.rglob("*") if path.is_file()] == []
+        assert [callback for callback in registered if callback not in unregistered] == []
+    finally:
+        integration.release_readback()
+        existing.release_readback()
