@@ -281,9 +281,24 @@ def test_reference_run_cannot_pass_strict(reference_traces, sites):
         trace.check_operator_trace(records, sites, mode="strict")
 
 
-def test_reference_capture_restores_the_model_functions(reference_traces):
+def test_reference_capture_restores_the_patched_functions():
+    model = _tiny_reference_model()
     from transformers.models.qwen3_5 import modeling_qwen3_5 as modeling
 
-    assert modeling.causal_conv1d_fn.__module__ == modeling.__name__
-    assert modeling.eager_attention_forward.__module__ == modeling.__name__
-    assert modeling.apply_rotary_pos_emb.__name__ == "apply_rotary_pos_emb"
+    owners = [modeling] + [
+        layer.linear_attn for layer in model.model.layers if layer.block_type == "linear_attention"
+    ]
+    names = (
+        "causal_conv1d_fn",
+        "causal_conv1d_update",
+        "torch_chunk_gated_delta_rule",
+        "torch_recurrent_gated_delta_rule",
+        "chunk_gated_delta_rule",
+        "recurrent_gated_delta_rule",
+        "apply_rotary_pos_emb",
+        "eager_attention_forward",
+    )
+    before = [getattr(owner, name, None) for owner in owners for name in names]
+    with reference.capture(model, trace.OperatorTrace("train")):
+        pass
+    assert [getattr(owner, name, None) for owner in owners for name in names] == before

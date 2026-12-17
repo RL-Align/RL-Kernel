@@ -122,6 +122,9 @@ def _module_hooks(model: Any, recorder: _Recorder) -> list[Any]:
             observe(getattr(mixer, name), "dense_gemm", name)
         if kind == GDN_LAYER:
             observe(mixer.norm, "gdn_gated_norm", "core_output")
+            # transformers 5.13.1 without causal-conv1d runs the conv submodule itself.
+            if getattr(mixer, "causal_conv1d_fn", False) is None:
+                observe(mixer.conv1d, "gdn_causal_conv", "qkv")
         else:
             observe(mixer.q_norm, "qk_rmsnorm", "q")
             observe(mixer.k_norm, "qk_rmsnorm", "k")
@@ -129,14 +132,38 @@ def _module_hooks(model: Any, recorder: _Recorder) -> list[Any]:
 
 
 @contextmanager
-def _wrapped_functions(recorder: _Recorder):
+def _wrapped_functions(model: Any, recorder: _Recorder):
     """Wrap the reference model's functions that are not modules."""
 
     from transformers.models.qwen3_5 import modeling_qwen3_5 as modeling
 
-    def wrap(name, *emissions):
-        original = getattr(modeling, name)
-        kernel = f"{modeling.__name__}.{name}"
+    conv = (("gdn_causal_conv", "qkv"),)
+    recurrence = (("gdn_recurrence", "state"), ("gdn_gates_l2norm", "qk_l2norm"))
+    targets = [
+        (modeling, "causal_conv1d_fn", conv),
+        (modeling, "causal_conv1d_update", conv),
+        (modeling, "torch_chunk_gated_delta_rule", recurrence),
+        (modeling, "torch_recurrent_gated_delta_rule", recurrence),
+        (modeling, "apply_rotary_pos_emb", (("partial_mrope", "qk"),)),
+        (modeling, "eager_attention_forward", (("attention_core", "qkv"),)),
+    ]
+    # transformers 5.13.1 binds the GDN functions on each mixer when it is built, so
+    # patching the module does not reach them. Later releases have no such attributes.
+    for layer in model.model.layers:
+        if layer.block_type == GDN_LAYER:
+            mixer = getattr(layer, _MIXER[GDN_LAYER])
+            targets += [
+                (mixer, "causal_conv1d_fn", conv),
+                (mixer, "causal_conv1d_update", conv),
+                (mixer, "chunk_gated_delta_rule", recurrence),
+                (mixer, "recurrent_gated_delta_rule", recurrence),
+            ]
+
+    def wrap(owner, name, original, emissions):
+        if owner is modeling:
+            kernel = f"{modeling.__name__}.{name}"
+        else:
+            kernel = f"{original.__module__}.{original.__name__}"
 
         def traced(*args, **kwargs):
             output = original(*args, **kwargs)
@@ -146,24 +173,19 @@ def _wrapped_functions(recorder: _Recorder):
                 recorder.emit(family, role, kernel, _first_tensor(output))
             return output
 
-        return name, original, traced
+        return traced
 
-    recurrence = (("gdn_recurrence", "state"), ("gdn_gates_l2norm", "qk_l2norm"))
-    wrapped = [
-        wrap("causal_conv1d_fn", ("gdn_causal_conv", "qkv")),
-        wrap("causal_conv1d_update", ("gdn_causal_conv", "qkv")),
-        wrap("torch_chunk_gated_delta_rule", *recurrence),
-        wrap("torch_recurrent_gated_delta_rule", *recurrence),
-        wrap("apply_rotary_pos_emb", ("partial_mrope", "qk")),
-        wrap("eager_attention_forward", ("attention_core", "qkv")),
-    ]
+    patched = []
     try:
-        for name, _, traced in wrapped:
-            setattr(modeling, name, traced)
+        for owner, name, emissions in targets:
+            original = getattr(owner, name, None)
+            if original is not None:
+                setattr(owner, name, wrap(owner, name, original, emissions))
+                patched.append((owner, name, original))
         yield
     finally:
-        for name, original, _ in wrapped:
-            setattr(modeling, name, original)
+        for owner, name, original in patched:
+            setattr(owner, name, original)
 
 
 @contextmanager
@@ -175,7 +197,7 @@ def capture(model: Any, trace: OperatorTrace):
     recorder = _Recorder(trace)
     handles = _module_hooks(model, recorder)
     try:
-        with _wrapped_functions(recorder), recorder:
+        with _wrapped_functions(model, recorder), recorder:
             yield recorder
     finally:
         for handle in handles:
