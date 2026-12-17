@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""Forward expert dispatch and return for DSV4 expert parallelism.
+"""Forward expert dispatch and return for expert parallelism.
 
 Transport moves bytes only: every rank's slot travels as its own row and no
 floating-point merge happens here. Each operation starts with a fixed-size
@@ -42,7 +42,7 @@ class EpExchangeError(RuntimeError):
 
 
 class TorchAllToAll:
-    """``all_to_all_single`` on a process group; the only validated backend is RCCL."""
+    """ROCm/RCCL transport. CUDA uses ``CudaNcclAllToAll`` with NCCL."""
 
     def __init__(self, group) -> None:
         if not (dist.is_available() and dist.is_initialized()):

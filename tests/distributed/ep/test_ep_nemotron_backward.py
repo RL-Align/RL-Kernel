@@ -142,6 +142,25 @@ def test_b3a_payload_branch_matches_router_style_unpack():
     assert torch.equal(bits(dx), bits(expected))
 
 
+def test_dispatch_dy_noncontiguous_in_send_order():
+    # The send permutation differs from its inverse. Each row identifies its source and slot.
+    ids = torch.tensor([[0, 1, 64, 65, 66, 67], [2, 3, 4, 5, 6, 7]])
+    grads = torch.randn(2, H, 2 * TOP_K, generator=torch.Generator().manual_seed(5))
+    grads = grads.to(torch.bfloat16).transpose(1, 2)
+
+    def body(rank, transport):
+        exchange = make_exchange(contiguous_placement(2), transport)
+        x = torch.zeros(2, H, dtype=torch.bfloat16)
+        call = exchange.dispatch(x, ids, EpInvocation(0, 0, 0))
+        rows = call.return_outputs(call.x_rows)
+        recv = call.route.recv
+        expected = grads[recv.sources, recv.tokens * TOP_K + recv.slots]
+        (actual,) = torch.autograd.grad(rows, call.x_rows, grads[rank])
+        return torch.equal(bits(actual), bits(recv.to_expert_order(expected)))
+
+    assert run_ranks(2, body) == [True, True]
+
+
 def test_b3a_signed_zero_accumulation_matches_router_not_pr633():
     rows = torch.full((TOP_K, 2), -0.0, dtype=torch.bfloat16)
     total = accumulate_slots(rows, TOP_K, torch.bfloat16)

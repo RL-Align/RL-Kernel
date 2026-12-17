@@ -26,6 +26,7 @@ from rl_engine.distributed.ep.plan import EP_MAPPING_SCHEMA, EpIdentity, EpPlace
 HIDDEN_SIZE = 2688
 TOP_K = 6
 NUM_EXPERTS = 128
+# Match the CUDA router limit on fixed-width index products (docs/operators/nemotron-router.md).
 MAX_TOKENS = 65536
 _OP_CALL, _OP_BACKWARD = 21, 22
 
@@ -92,6 +93,8 @@ class NemotronEpExchange:
         self._seen: set[tuple[int, int, int, int]] = set()
 
     def _gate(self, x: torch.Tensor, ids: torch.Tensor, invocation: EpInvocation) -> None:
+        # Reentrant checkpoint recomputation enables grad inside backward, so grad
+        # mode alone cannot detect a second exchange in the same backward pass.
         _require(
             torch._C._current_graph_task_id() == -1,
             "exchange inside backward is unsupported, including reentrant checkpoint",

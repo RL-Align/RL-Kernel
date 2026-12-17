@@ -37,6 +37,9 @@ ep_backward(exchange, loss, [call])         # all ranks, including ranks with no
 | `rows` | `[6T,2688]` | BF16 | Unweighted outputs in `(token, slot)` order |
 | `x.grad` | `[T,2688]` | BF16 | Accumulated `dX` |
 
+The per-rank limit of 65,536 tokens matches the [CUDA router](nemotron-router.md),
+which bounds fixed-width index products before allocation.
+
 `x_rows` is grouped by local expert: `expert_offsets` holds the exclusive prefix counts and
 `local_experts` the global id of each local expert. `call.provenance()` reports the EP size,
 rank, backend, payload dtype, placement fingerprint, run identity, strict flag and that no
@@ -178,7 +181,7 @@ PYTHONPATH=. torchrun --nproc-per-node=8 --master-addr=127.0.0.1 --master-port=2
 
 | Check | Environment | Result |
 | --- | --- | --- |
-| `tests/distributed/ep` | CPU, threaded transport | 167 passed, 3 skipped (1 needs a GPU; 2 need `contracts/operators/moe.py`, absent on this branch) |
+| `tests/distributed/ep` | CPU, threaded transport | 169 passed, 2 skipped (missing `contracts/operators/moe.py`). The CPU/GPU plan comparison ran separately and passed on H20. |
 | Coordinated failure (mixed `strict`; allocation failure at every allocation point, strict and not, and in route and echo metadata) | CPU, threaded transport with a 2 s collective timeout | Every rank raises the agreed error, no rank succeeds, nothing waits for the timeout. Reverting either fix makes these tests fail |
 | B3b full chain: router weights computed from `x`, so `x.grad` sums the payload branch through the exchange and the routing branch | CPU, EP 1/2/4/8, stand-in expert and combine | Per-slot `dy` and routing-weight gradients bitwise equal to the router's own single-device packing; those two and total `x.grad` bitwise equal across EP sizes; total `x.grad` within BF16 rounding (not bitwise) of that reference and of an independent FP64 chain, while dropping the routing branch misses FP64 by over 8x the tolerance |
 | B3c leaf routing weights | CPU, EP 2/4/8 | Bitwise equal to EP 1, and equal to an FP64 closed form within `rtol=1e-5`, `atol=1e-2` |
@@ -187,16 +190,17 @@ PYTHONPATH=. torchrun --nproc-per-node=8 --master-addr=127.0.0.1 --master-port=2
 | `check_ep_nemotron.py --scale` (NCCL; the distributed cases split 2048 tokens over the whole group, so 256 per rank at EP 8, and the single-source case puts all 2048 on one rank) | 8 x H20-3e, EP 1/2/4/8 on 1/2/4/8 GPUs, GPUs to itself | All cases pass on every rank (13 at EP 1, 17 at EP 2/4/8), outputs and gradients bitwise equal to that rank's local EP size 1 run: contiguous and shuffled placements, empty source, one owner, one source, batch and position, arbitrary bit patterns, stacked layers, one rank with a wrong dtype, unused output rejected, reversed layers rejected, and F5, B3a, F6 and F6b below |
 | Router comparison (F5 packed payload, B3a payload-branch gradient) | H20-3e, SM90 Triton router on every rank, 2048 tokens each, against that rank's EP size 1 loopback | Bitwise equal. This compares the payload branch only, not a multi-GPU router and MoE chain |
 | F6 largest legal load: 65536 tokens from every rank, all six slots to experts on rank 0 | 8 x H20-3e, EP 1/2/4/8 | Every arriving row equals its regenerated source, and the returned rows are bitwise equal to the rows sent. 2.11 GB per source, 16.9 GB into the receiver at EP 8; peak allocated memory, largest rank: 8.9 / 13.2 / 21.7 / 38.8 GB at EP 1/2/4/8 |
-| F6b one pair above 2 GiB (2,147,507,712 bytes) | 8 x H20-3e, EP 2/4/8 | Arrives equal to the per-row, per-column pattern in a sentinel-filled buffer |
+| F6b one pair above 2 GiB (2,147,507,712 bytes) | 8 x H20-3e, EP 2/4/8 | Passed again after `54cbcd59` changed the pattern to encode both halves of the row index and the source rank |
 | Performance | 8 x H20-3e, GPUs to itself | See below |
 
 Two earlier NCCL runs used older code. The first failed in the check script itself: its EP
 size 1 reference used the device `cuda` rather than `cuda:0`, which the exchange's exact
 device check rejects. Every rank raised together and nothing hung. The second passed the
-then-current cases while sharing the GPUs with a utilization filler. The results above come
-from one later run on the final code, with the source hashes recorded, the filler stopped,
-and the GPU process list sampled every 2 s with any process not started by the job stopping
-the run; none appeared. Sampling cannot exclude interference shorter than 2 s.
+then-current cases while sharing the GPUs with a utilization filler.
+
+The NCCL checks were rerun after the backward changes with the selected GPUs reserved
+for the test. The controller sampled GPU processes about every two seconds and found
+no other active workloads on those devices.
 
 Two kinds of comparison appear above. **Across EP sizes the comparison is bitwise**: every
 NCCL row, the router comparison, and B3b, where per-slot `dy`, routing-weight gradients and
@@ -213,6 +217,30 @@ All GPU evidence here is operator-level validation on one node with 8 x H20-3e. 
 model-level claim and says nothing about multi-node runs.
 
 ### Performance
+
+#### Backward update
+
+Training time in ms on H20-3e with the same benchmark and settings as below. A is
+`54cbcd59`, B gathers `dy` by slot ID, and C also accumulates the six slots in place
+in FP32. The native column is from C's run. EP 2 ran A, B, C. EP 8 ran C, B, A and
+then A, B, C to check the small-batch variability.
+
+| EP (run) | Tokens per rank | A | B | C | Native |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2 | 32768 | 24.89 | 21.73 | 21.02 | 18.63 |
+| 8 (1) | 64 | 4.35 | 5.47 | 4.15 | 0.75 |
+| 8 (1) | 8192 | 11.00 | 9.97 | 9.83 | 6.73 |
+| 8 (1) | 32768 | 31.17 | 28.05 | 27.36 | 24.72 |
+| 8 (2) | 64 | 4.19 | 4.19 | 4.08 | 0.73 |
+| 8 (2) | 8192 | 11.02 | 10.07 | 9.91 | 6.76 |
+| 8 (2) | 32768 | 31.07 | 28.40 | 27.43 | 24.73 |
+
+At EP 8 with 32768 tokens per rank in the first run, gathering cut the `dy` phase
+from 8.25 to 5.28 ms. In-place accumulation then cut the `dX` phase from 9.57 to
+8.85 ms and reduced the benchmark peak by about 504 MiB. The 64-token results are
+noisy. These changes only affect backward.
+
+#### Original measurements before the backward update
 
 Run `ep-a2a-excl-002` on 8 x H20-3e with the GPUs to itself (torch 2.9.1+cu128, NCCL
 2.27.5): median of 50 rounds after 10 warm-up rounds, in milliseconds, slowest rank per

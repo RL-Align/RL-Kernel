@@ -28,7 +28,7 @@ def accumulate_slots(rows: torch.Tensor, top_k: int, dtype: torch.dtype) -> torc
     lanes = rows.view(rows.shape[0] // top_k, top_k, *rows.shape[1:])
     total = torch.zeros_like(lanes[:, 0], dtype=torch.float32)
     for slot in range(top_k):
-        total = total + lanes[:, slot].to(torch.float32)
+        total.add_(lanes[:, slot])
     return total.to(dtype)
 
 
@@ -85,8 +85,8 @@ class EpGradExchange(EpExchange):
         error = None
         try:
             signature = self._grad_signature(saved, "returned", dy, route.send.num_rows)
-            rows = torch.empty_like(dy)
-            rows[route.send.to_canonical] = dy
+            # save_route requires every slot, so slot_ids maps send rows directly to dy.
+            rows = dy.index_select(0, route.send.slot_ids)
             output = self._allocate((route.recv.num_rows, dy.shape[1]), dy.dtype)
         except (EpPlanError, RuntimeError) as exc:
             error = exc

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""Packing plan and inverse mapping for DSV4 expert parallelism.
+"""Packing plan and inverse mapping for expert parallelism.
 
 Everything here is integer arithmetic on int64 tensors: a plan is a pure function
 of its inputs, so it never depends on arrival timing. Three row orders exist:
