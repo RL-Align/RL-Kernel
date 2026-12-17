@@ -1,91 +1,94 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1260" height="598" viewBox="0 0 1260 598" role="img" aria-labelledby="map-title map-desc">
-<title id="map-title">Model execution and replay</title>
-<desc id="map-desc">Four stages show sealed conditioning, the shared Preview DiT, video and audio guidance and scheduling, and the per-step consistency verdict. Phase B adds media processing.</desc>
-<defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1 L 8 5 L 1 9" fill="none" stroke="#6f86a0" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></marker></defs>
-<style>text{font-family:Arial,Helvetica,sans-serif}</style>
-<rect x="0" y="0" width="1260" height="598" rx="18" fill="#f4f7fb" stroke="none"/>
-<text x="42" y="48" font-size="30" font-weight="700" fill="#102640" text-anchor="start" letter-spacing="0">Model execution and replay</text>
-<path d="M42 67H1218" fill="none" stroke="#c9d6e5"/>
-<g transform="translate(0 -72)">
-<rect x="42" y="157" width="32" height="21" rx="5" fill="#102640" stroke="none"/>
-<text x="58" y="172" font-size="12" font-weight="700" fill="#ffffff" text-anchor="middle" letter-spacing="0">01</text>
-<text x="85" y="172" font-size="14" font-weight="700" fill="#42566e" text-anchor="start" letter-spacing="1.15">REFERENCE INPUTS</text>
-<rect x="327" y="157" width="32" height="21" rx="5" fill="#102640" stroke="none"/>
-<text x="343" y="172" font-size="12" font-weight="700" fill="#ffffff" text-anchor="middle" letter-spacing="0">02</text>
-<text x="370" y="172" font-size="14" font-weight="700" fill="#42566e" text-anchor="start" letter-spacing="1.15">SHARED DENOISER</text>
-<rect x="618" y="157" width="32" height="21" rx="5" fill="#102640" stroke="none"/>
-<text x="634" y="172" font-size="12" font-weight="700" fill="#ffffff" text-anchor="middle" letter-spacing="0">03</text>
-<text x="661" y="172" font-size="14" font-weight="700" fill="#42566e" text-anchor="start" letter-spacing="1.15">MODALITY UPDATES</text>
-<rect x="936" y="157" width="32" height="21" rx="5" fill="#102640" stroke="none"/>
-<text x="952" y="172" font-size="12" font-weight="700" fill="#ffffff" text-anchor="middle" letter-spacing="0">04</text>
-<text x="979" y="172" font-size="14" font-weight="700" fill="#42566e" text-anchor="start" letter-spacing="1.15">TRAJECTORY</text>
-<path d="M42 190H1218" fill="none" stroke="#c9d6e5"/>
-<path d="M169 284V308" fill="none" stroke="#6f86a0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)"/>
-<path d="M297 366H327" fill="none" stroke="#6f86a0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)"/>
-<path d="M388 275V308" fill="none" stroke="#6f86a0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)"/>
-<path d="M526 275V308" fill="none" stroke="#6f86a0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)"/>
-<path d="M588 341H603V274H618" fill="none" stroke="#6f86a0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)"/>
-<path d="M588 390H618" fill="none" stroke="#6f86a0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)"/>
-<path d="M906 274H921V331H936" fill="none" stroke="#6f86a0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)"/>
-<path d="M906 390H936" fill="none" stroke="#6f86a0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)"/>
-<path d="M1078 430V493H451V430" fill="none" stroke="#6f86a0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)"/>
-<path d="M1119 430V541" fill="none" stroke="#6f86a0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)" stroke-dasharray="6 6"/>
-<rect x="42" y="207" width="255" height="80" rx="10" fill="#edf2f8" stroke="#b6c8dc"/>
-<rect x="43" y="208" width="4" height="78" rx="2" fill="#b6c8dc" stroke="none"/>
-<text x="57" y="228" font-size="12" font-weight="700" fill="#2f4d6c" text-anchor="start" letter-spacing="0.8">ORACLE</text>
-<text x="57" y="254" font-size="20" font-weight="700" fill="#14253a" text-anchor="start" letter-spacing="0">SandAI reference</text>
-<text x="57" y="276" font-size="15" font-weight="400" fill="#42566e" text-anchor="start" letter-spacing="0">Separate reference environment</text>
-<rect x="42" y="309" width="255" height="121" rx="10" fill="#edf2f8" stroke="#b6c8dc"/>
-<rect x="43" y="310" width="4" height="119" rx="2" fill="#b6c8dc" stroke="none"/>
-<text x="57" y="330" font-size="12" font-weight="700" fill="#2f4d6c" text-anchor="start" letter-spacing="0.8">SEALED FIXTURE</text>
-<text x="57" y="356" font-size="20" font-weight="700" fill="#14253a" text-anchor="start" letter-spacing="0">Text + initial noise</text>
-<text x="57" y="378" font-size="15" font-weight="400" fill="#42566e" text-anchor="start" letter-spacing="0">Positive and negative text</text>
-<text x="57" y="398" font-size="15" font-weight="400" fill="#42566e" text-anchor="start" letter-spacing="0">Video noise, then audio noise</text>
-<text x="57" y="418" font-size="15" font-weight="400" fill="#42566e" text-anchor="start" letter-spacing="0">Packed rows and timestep grid</text>
-<rect x="327" y="222" width="122" height="53" rx="8" fill="#ebf3ff" stroke="#7ea7e2"/>
-<text x="388.0" y="241" font-size="11" font-weight="700" fill="#174985" text-anchor="middle" letter-spacing="0.65">ROLLOUT</text>
-<text x="388.0" y="260" font-size="14" font-weight="700" fill="#14253a" text-anchor="middle" letter-spacing="0">Advance state</text>
-<rect x="463" y="222" width="125" height="53" rx="8" fill="#ebf3ff" stroke="#7ea7e2"/>
-<text x="525.5" y="241" font-size="11" font-weight="700" fill="#174985" text-anchor="middle" letter-spacing="0.65">TRAINING</text>
-<text x="525.5" y="260" font-size="14" font-weight="700" fill="#14253a" text-anchor="middle" letter-spacing="0">Replay step</text>
-<rect x="327" y="309" width="261" height="121" rx="10" fill="#ebf3ff" stroke="#7ea7e2"/>
-<rect x="328" y="310" width="4" height="119" rx="2" fill="#7ea7e2" stroke="none"/>
-<text x="342" y="330" font-size="12" font-weight="700" fill="#174985" text-anchor="start" letter-spacing="0.8">SHARED  /  WS1 + WS2</text>
-<text x="342" y="356" font-size="20" font-weight="700" fill="#14253a" text-anchor="start" letter-spacing="0">Preview DiT × 40</text>
-<text x="342" y="378" font-size="15" font-weight="400" fill="#42566e" text-anchor="start" letter-spacing="0">Packed cond + uncond input</text>
-<text x="342" y="398" font-size="15" font-weight="400" fill="#42566e" text-anchor="start" letter-spacing="0">Joint video, audio and text</text>
-<text x="342" y="418" font-size="15" font-weight="400" fill="#42566e" text-anchor="start" letter-spacing="0">One native denoise_step</text>
-<rect x="618" y="219" width="288" height="108" rx="10" fill="#e6f7f3" stroke="#77b9ac"/>
-<rect x="619" y="220" width="4" height="106" rx="2" fill="#77b9ac" stroke="none"/>
-<text x="633" y="240" font-size="12" font-weight="700" fill="#125c52" text-anchor="start" letter-spacing="0.8">VIDEO BRANCH</text>
-<text x="633" y="266" font-size="20" font-weight="700" fill="#14253a" text-anchor="start" letter-spacing="0">Video CFG 5.0</text>
-<text x="633" y="288" font-size="15" font-weight="400" fill="#42566e" text-anchor="start" letter-spacing="0">Cond / uncond velocity</text>
-<text x="633" y="308" font-size="15" font-weight="400" fill="#42566e" text-anchor="start" letter-spacing="0">Video UniPC and history</text>
-<rect x="618" y="349" width="288" height="108" rx="10" fill="#f2edfc" stroke="#a698d6"/>
-<rect x="619" y="350" width="4" height="106" rx="2" fill="#a698d6" stroke="none"/>
-<text x="633" y="370" font-size="12" font-weight="700" fill="#553d88" text-anchor="start" letter-spacing="0.8">AUDIO BRANCH</text>
-<text x="633" y="396" font-size="20" font-weight="700" fill="#14253a" text-anchor="start" letter-spacing="0">Audio CFG 7.0</text>
-<text x="633" y="418" font-size="15" font-weight="400" fill="#42566e" text-anchor="start" letter-spacing="0">Cond / uncond velocity</text>
-<text x="633" y="438" font-size="15" font-weight="400" fill="#42566e" text-anchor="start" letter-spacing="0">Audio UniPC and history</text>
-<rect x="936" y="309" width="282" height="121" rx="10" fill="#e6f7f3" stroke="#77b9ac"/>
-<rect x="937" y="310" width="4" height="119" rx="2" fill="#77b9ac" stroke="none"/>
-<text x="951" y="330" font-size="12" font-weight="700" fill="#125c52" text-anchor="start" letter-spacing="0.8">COMPARE EVERY STEP</text>
-<text x="951" y="356" font-size="20" font-weight="700" fill="#14253a" text-anchor="start" letter-spacing="0">Next state</text>
-<text x="951" y="378" font-size="15" font-weight="400" fill="#42566e" text-anchor="start" letter-spacing="0">Both velocities and latents</text>
-<text x="951" y="398" font-size="15" font-weight="400" fill="#42566e" text-anchor="start" letter-spacing="0">Two UniPC histories</text>
-<text x="951" y="418" font-size="15" font-weight="400" fill="#42566e" text-anchor="start" letter-spacing="0">Byte equality in strict mode</text>
-<rect x="608" y="478" width="225" height="28" rx="8" fill="#f4f7fb" stroke="none"/>
-<text x="720" y="497" font-size="13" font-weight="700" fill="#42566e" text-anchor="middle" letter-spacing="0.65">NEXT STEP  /  OWN STATE</text>
-<text x="1130" y="492" font-size="12" font-weight="700" fill="#42566e" text-anchor="start" letter-spacing="0.6">STEP 100</text>
-<rect x="42" y="542" width="685" height="105" rx="10" fill="#e6f7f3" stroke="#77b9ac"/>
-<text x="58" y="565" font-size="12" font-weight="700" fill="#125c52" text-anchor="start" letter-spacing="0.9">EVIDENCE  /  ROWS 04, 26, 29</text>
-<text x="58" y="591" font-size="20" font-weight="700" fill="#14253a" text-anchor="start" letter-spacing="0">First-divergence trace</text>
-<text x="58" y="614" font-size="15" font-weight="400" fill="#42566e" text-anchor="start" letter-spacing="0">Record hashes for each prediction, history and latent. Reinject a saved step</text>
-<text x="58" y="633" font-size="15" font-weight="400" fill="#42566e" text-anchor="start" letter-spacing="0">to isolate local arithmetic from drift carried forward by the sampler.</text>
-<rect x="749" y="542" width="469" height="105" rx="10" fill="#fff4dd" stroke="#d2ab5d"/>
-<text x="765" y="565" font-size="12" font-weight="700" fill="#754b0b" text-anchor="start" letter-spacing="0.9">PHASE B  /  ROWS 30–34</text>
-<text x="765" y="591" font-size="20" font-weight="700" fill="#14253a" text-anchor="start" letter-spacing="0">Conditioning and decode</text>
-<text x="765" y="614" font-size="15" font-weight="400" fill="#42566e" text-anchor="start" letter-spacing="0">Native text and image input, 540p decode,</text>
-<text x="765" y="633" font-size="15" font-weight="400" fill="#42566e" text-anchor="start" letter-spacing="0">and an independently qualified 1080p refiner.</text>
-</g>
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="796" viewBox="0 0 960 796"
+     role="img" aria-labelledby="title desc" font-family="Arial, Liberation Sans, DejaVu Sans, sans-serif">
+  <title id="title">MAGI-2 Preview model execution</title>
+  <desc id="desc">Sealed inputs feed the SandAI oracle and two native entry points. Native execution shares one denoiser and advances video and audio with separate histories. The refiner has a separate local-attention denoiser.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="8" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0 0L8 4L0 8Z" fill="#475d73"/>
+    </marker>
+  </defs>
+  <rect x="0.5" y="0.5" width="959" height="795" rx="16" fill="#ffffff" stroke="#cad8e6"/>
+  <text x="32" y="45" font-size="30" fill="#152840" font-weight="700" text-anchor="start">MAGI-2 Preview model execution</text>
+  <text x="33" y="75" font-size="15" fill="#475d73" font-weight="400" text-anchor="start">114B Preview DiT · approximately 6B active per token · 40 layers</text>
+  <rect x="24" y="93" width="912" height="115" rx="12" fill="#f6f9fc" stroke="#cad8e6"/>
+  <text x="42" y="117" font-size="15" fill="#152840" font-weight="700" text-anchor="start">REFERENCE AND SEALED INPUTS</text>
+  <rect x="24" y="217" width="912" height="270" rx="12" fill="#e0edfc" stroke="#a8c7e4"/>
+  <text x="42" y="241" font-size="15" fill="#245983" font-weight="700" text-anchor="start">NATIVE ROLLOUT AND TRAINING REPLAY</text>
+  <rect x="24" y="496" width="912" height="143" rx="12" fill="#e7f6f1" stroke="#a5cdbf"/>
+  <text x="42" y="520" font-size="15" fill="#17665d" font-weight="700" text-anchor="start">PHASE A / EVIDENCE AND UPDATE</text>
+  <rect x="24" y="648" width="912" height="120" rx="12" fill="#f4effa" stroke="#c4b1d6" stroke-dasharray="6 4"/>
+  <text x="42" y="672" font-size="15" fill="#594276" font-weight="700" text-anchor="start">PHASE B / DECODE AND 1080p REFINER</text>
+  <path d="M464 158H496" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M447 195V251" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M247 321V345" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M713 321V345" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M247 414V427H388V438" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M713 414V427H569V438" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M258 454H32V287H42" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" stroke-dasharray="5 4"/>
+  <path d="M480 472V488H444V532" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M480 488H707V532" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M304 721H329" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M637 721H662" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <g data-card="true">
+  <rect x="42" y="128" width="422" height="67" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+  <text x="55" y="150" font-size="15" fill="#152840" font-weight="700" text-anchor="start">Sealed fixture</text>
+  <text x="55" y="168" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Both text branches, AV noise, packed rows and timestep grid</text>
+  </g>
+  <g data-card="true">
+  <rect x="496" y="128" width="422" height="67" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+  <text x="509" y="150" font-size="15" fill="#152840" font-weight="700" text-anchor="start">SandAI inference reference</text>
+  <text x="509" y="168" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Independent official reference supplies comparison tensors</text>
+  </g>
+  <g data-card="true">
+  <rect x="42" y="251" width="876" height="70" rx="8" fill="#e0edfc" stroke="#a8c7e4"/>
+  <text x="55" y="273" font-size="15" fill="#245983" font-weight="700" text-anchor="start">Shared Preview denoiser · cond and uncond</text>
+  <text x="55" y="291" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">FP32 input/output adapters · packed video, audio and text · time token disabled</text>
+  <text x="55" y="307" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">The same 40-layer graph serves two callers with independent sampler state.</text>
+  </g>
+  <g data-card="true">
+  <rect x="42" y="345" width="422" height="69" rx="8" fill="#e0edfc" stroke="#a8c7e4"/>
+  <text x="55" y="367" font-size="15" fill="#245983" font-weight="700" text-anchor="start">Video guidance · CFG 5.0</text>
+  <text x="55" y="385" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Video velocity and independent UniPC history</text>
+  <text x="55" y="401" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Second order · bh2 · shift 7</text>
+  </g>
+  <g data-card="true">
+  <rect x="496" y="345" width="422" height="69" rx="8" fill="#e7f6f1" stroke="#a5cdbf"/>
+  <text x="509" y="367" font-size="15" fill="#17665d" font-weight="700" text-anchor="start">Audio guidance · CFG 7.0</text>
+  <text x="509" y="385" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Audio velocity and independent UniPC history</text>
+  <text x="509" y="401" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Second order · bh2 · shift 7</text>
+  </g>
+  <rect x="258" y="438" width="444" height="34" rx="7" fill="#ffffff" stroke="#a8c7e4"/>
+  <text x="480" y="460" font-size="14" fill="#245983" font-weight="700" text-anchor="middle">Advance both states and repeat for 100 steps</text>
+  <g data-card="true">
+  <rect x="42" y="532" width="422" height="93" rx="8" fill="#fff1d2" stroke="#bb8d53"/>
+  <text x="55" y="554" font-size="15" fill="#7d4712" font-weight="700" text-anchor="start">Trajectory evidence · 26, 29</text>
+  <text x="55" y="572" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Hash both CFG predictions, velocities, histories and latents.</text>
+  <text x="55" y="588" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Require native byte equality within each strict profile.</text>
+  <text x="55" y="604" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Inject a saved step state to locate the first divergence.</text>
+  </g>
+  <g data-card="true">
+  <rect x="496" y="532" width="422" height="93" rx="8" fill="#e7f6f1" stroke="#a5cdbf"/>
+  <text x="509" y="554" font-size="15" fill="#17665d" font-weight="700" text-anchor="start">LoRA training and reload · 27, 28</text>
+  <text x="509" y="572" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Declare the loss on sealed inputs before implementation.</text>
+  <text x="509" y="588" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Reduce partial projection gradients across CP ranks.</text>
+  <text x="509" y="604" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Reload the versioned adapter and repeat forward parity.</text>
+  </g>
+  <g data-card="true">
+  <rect x="42" y="684" width="262" height="70" rx="8" fill="#f4effa" stroke="#c4b1d6"/>
+  <text x="55" y="706" font-size="15" fill="#594276" font-weight="700" text-anchor="start">Preview output · 30–33</text>
+  <text x="55" y="724" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Native conditioning and 540p decode</text>
+  <text x="55" y="740" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Interpolate and re-noise video latents</text>
+  </g>
+  <g data-card="true">
+  <rect x="329" y="684" width="308" height="70" rx="8" fill="#f4effa" stroke="#c4b1d6"/>
+  <text x="342" y="706" font-size="15" fill="#594276" font-weight="700" text-anchor="start">Refiner DiT · 43–44</text>
+  <text x="342" y="724" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">30 layers · width 4,096 · local windows</text>
+  <text x="342" y="740" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Separate weights and five video updates</text>
+  </g>
+  <g data-card="true">
+  <rect x="662" y="684" width="256" height="70" rx="8" fill="#f4effa" stroke="#c4b1d6"/>
+  <text x="675" y="706" font-size="15" fill="#594276" font-weight="700" text-anchor="start">1080p integration · 34</text>
+  <text x="675" y="724" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Turbo VAE decodes refined video.</text>
+  <text x="675" y="740" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Preview audio carries through.</text>
+  </g>
 </svg>

@@ -1,72 +1,318 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1282" height="2202" viewBox="0 0 1282 2202" role="img" aria-labelledby="t d" font-family="Arial, Liberation Sans, DejaVu Sans, sans-serif">
-<title id="t">MAGI-2 Preview: 44-row dependency roadmap</title>
-<desc id="d">44 roadmap rows in 7 bands. Every card lists all of its prerequisites; only the main handoffs are drawn as arrows.</desc>
-<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#475d73"/></marker></defs>
-<rect width="1282" height="2202" rx="14" fill="#ffffff" stroke="#cad8e6"/>
-<text x="37" y="48" font-size="28" font-weight="700" fill="#152840">MAGI-2 Preview: 44-row dependency roadmap</text>
-<text x="37" y="76" font-size="14" fill="#475d73">44 rows  ·  “Needs” lists every prerequisite  ·  arrows show the main handoffs  ·  the issue table is authoritative</text>
-<path d="M794.0 522V531H29.0V645H182.0V656" fill="none" stroke="#475d73" stroke-width="1.4" marker-end="url(#a)"/>
-<path d="M182.0 708V717H29.0V909H182.0V920" fill="none" stroke="#475d73" stroke-width="1.4" marker-end="url(#a)"/>
-<path d="M182.0 972V998" fill="none" stroke="#475d73" stroke-width="1.4" marker-end="url(#a)"/>
-<path d="M182.0 1050V1059H29.0V1173H182.0V1184" fill="none" stroke="#475d73" stroke-width="1.4" marker-end="url(#a)"/>
-<path d="M182.0 1236V1262" fill="none" stroke="#475d73" stroke-width="1.4" marker-end="url(#a)"/>
-<path d="M182.0 1314V1340" fill="none" stroke="#475d73" stroke-width="1.4" marker-end="url(#a)"/>
-<path d="M794.0 1578V1587H29.0V1593H182.0V1604" fill="none" stroke="#475d73" stroke-width="1.4" marker-end="url(#a)"/>
-<rect x="33" y="100" width="100" height="17" fill="#ffffff"/><text x="37" y="114" font-size="14" font-weight="700" fill="#12345a">FOUNDATION</text>
-<rect x="33" y="286" width="145" height="17" fill="#ffffff"/><text x="37" y="300" font-size="14" font-weight="700" fill="#12345a">WS1 / OPERATORS</text>
-<rect x="33" y="628" width="82" height="17" fill="#ffffff"/><text x="37" y="642" font-size="14" font-weight="700" fill="#12345a">WS1 GATE</text>
-<rect x="33" y="736" width="289" height="17" fill="#ffffff"/><text x="37" y="750" font-size="14" font-weight="700" fill="#12345a">WS2 / TOPOLOGY AND REAL WEIGHTS</text>
-<rect x="33" y="1078" width="307" height="17" fill="#ffffff"/><text x="37" y="1092" font-size="14" font-weight="700" fill="#17665d">TRAJECTORY AND TRAINING / PHASE A</text>
-<rect x="33" y="1420" width="262" height="17" fill="#ffffff"/><text x="37" y="1434" font-size="14" font-weight="700" fill="#594276">PHASE B AND INTEGRATION / P1</text>
-<rect x="33" y="1684" width="217" height="17" fill="#ffffff"/><text x="37" y="1698" font-size="14" font-weight="700" fill="#594276">ROCm QUALIFICATION / P1</text>
-<g><title>01 · checkpoint_identity. No prerequisites</title><rect x="37" y="128" width="290" height="52" rx="7" fill="#ffffff" stroke="#bbcede"/><text x="47" y="150" font-size="13" font-weight="700" fill="#152840">01 · checkpoint_identity</text><text x="47" y="168" font-size="12" fill="#475d73">No prerequisites</text></g>
-<g><title>02 · reference_capture_harness. No prerequisites</title><rect x="343" y="128" width="290" height="52" rx="7" fill="#ffffff" stroke="#bbcede"/><text x="353" y="150" font-size="13" font-weight="700" fill="#152840">02 · reference_capture_harness</text><text x="353" y="168" font-size="12" fill="#475d73">No prerequisites</text></g>
-<g><title>03 · official_fixtures_t2va. Needs 01, 02, 04</title><rect x="37" y="206" width="290" height="52" rx="7" fill="#ffffff" stroke="#bbcede"/><text x="47" y="228" font-size="13" font-weight="700" fill="#152840">03 · official_fixtures_t2va</text><text x="47" y="246" font-size="12" fill="#475d73">Needs 01, 02, 04</text></g>
-<g><title>04 · evidence_schema. No prerequisites</title><rect x="649" y="128" width="290" height="52" rx="7" fill="#ffffff" stroke="#bbcede"/><text x="659" y="150" font-size="13" font-weight="700" fill="#152840">04 · evidence_schema</text><text x="659" y="168" font-size="12" fill="#475d73">No prerequisites</text></g>
-<g><title>05 · strict_backend_profile. Needs 01, 04</title><rect x="343" y="206" width="290" height="52" rx="7" fill="#ffffff" stroke="#bbcede"/><text x="353" y="228" font-size="13" font-weight="700" fill="#152840">05 · strict_backend_profile</text><text x="353" y="246" font-size="12" fill="#475d73">Needs 01, 04</text></g>
-<g><title>06 · packed_layout. Needs 03, 04</title><rect x="37" y="314" width="290" height="52" rx="7" fill="#ffffff" stroke="#bbcede"/><text x="47" y="336" font-size="13" font-weight="700" fill="#152840">06 · packed_layout</text><text x="47" y="354" font-size="12" fill="#475d73">Needs 03, 04</text></g>
-<g><title>07 · modality_positions_rope. Needs 06</title><rect x="37" y="470" width="290" height="52" rx="7" fill="#ffffff" stroke="#bbcede"/><text x="47" y="492" font-size="13" font-weight="700" fill="#152840">07 · modality_positions_rope</text><text x="47" y="510" font-size="12" fill="#475d73">Needs 06</text></g>
-<g><title>08 · flow_unipc_state. No prerequisites</title><rect x="955" y="128" width="290" height="52" rx="7" fill="#ffffff" stroke="#bbcede"/><text x="965" y="150" font-size="13" font-weight="700" fill="#152840">08 · flow_unipc_state</text><text x="965" y="168" font-size="12" fill="#475d73">No prerequisites</text></g>
-<g><title>09 · dual_cfg_unipc. Needs 03, 04, 08</title><rect x="343" y="314" width="290" height="52" rx="7" fill="#ffffff" stroke="#bbcede"/><text x="353" y="336" font-size="13" font-weight="700" fill="#152840">09 · dual_cfg_unipc</text><text x="353" y="354" font-size="12" fill="#475d73">Needs 03, 04, 08</text></g>
-<g><title>10 · modal_dense_swiglu7. Needs 03, 05</title><rect x="649" y="314" width="290" height="52" rx="7" fill="#ffffff" stroke="#bbcede"/><text x="659" y="336" font-size="13" font-weight="700" fill="#152840">10 · modal_dense_swiglu7</text><text x="659" y="354" font-size="12" fill="#475d73">Needs 03, 05</text></g>
-<g><title>11 · mhc_sinkhorn. Needs 03, 05</title><rect x="955" y="314" width="290" height="52" rx="7" fill="#ffffff" stroke="#bbcede"/><text x="965" y="336" font-size="13" font-weight="700" fill="#152840">11 · mhc_sinkhorn</text><text x="965" y="354" font-size="12" fill="#475d73">Needs 03, 05</text></g>
-<g><title>12 · attention_io_transforms. Needs 05, 07</title><rect x="37" y="548" width="290" height="52" rx="7" fill="#ffffff" stroke="#bbcede"/><text x="47" y="570" font-size="13" font-weight="700" fill="#152840">12 · attention_io_transforms</text><text x="47" y="588" font-size="12" fill="#475d73">Needs 05, 07</text></g>
-<g><title>13 · varlen_sink_attention. Needs 05, 06</title><rect x="343" y="470" width="290" height="52" rx="7" fill="#ffffff" stroke="#bbcede"/><text x="353" y="492" font-size="13" font-weight="700" fill="#152840">13 · varlen_sink_attention</text><text x="353" y="510" font-size="12" fill="#475d73">Needs 05, 06</text></g>
-<g><title>14 · mh_moe_router. Needs 03, 05</title><rect x="37" y="392" width="290" height="52" rx="7" fill="#ffffff" stroke="#bbcede"/><text x="47" y="414" font-size="13" font-weight="700" fill="#152840">14 · mh_moe_router</text><text x="47" y="432" font-size="12" fill="#475d73">Needs 03, 05</text></g>
-<g><title>15 · routed_expert_swiglu7. Needs 03, 05</title><rect x="343" y="392" width="290" height="52" rx="7" fill="#ffffff" stroke="#bbcede"/><text x="353" y="414" font-size="13" font-weight="700" fill="#152840">15 · routed_expert_swiglu7</text><text x="353" y="432" font-size="12" fill="#475d73">Needs 03, 05</text></g>
-<g><title>16 · slot_accumulation_moe_layer. Needs 14, 15</title><rect x="649" y="470" width="290" height="52" rx="7" fill="#ffffff" stroke="#bbcede"/><text x="659" y="492" font-size="13" font-weight="700" fill="#152840">16 · slot_accumulation_moe_layer</text><text x="659" y="510" font-size="12" fill="#475d73">Needs 14, 15</text></g>
-<g><title>17 · safetensors_loader. Needs 01</title><rect x="649" y="206" width="290" height="52" rx="7" fill="#ffffff" stroke="#bbcede"/><text x="659" y="228" font-size="13" font-weight="700" fill="#152840">17 · safetensors_loader</text><text x="659" y="246" font-size="12" fill="#475d73">Needs 01</text></g>
-<g><title>18 · native_preview_dit. Needs 07, 10, 11, 12, 13, 16, 17</title><rect x="37" y="656" width="290" height="52" rx="7" fill="#fff1d2" stroke="#b88442"/><text x="47" y="678" font-size="13" font-weight="700" fill="#7d4712">18 · native_preview_dit</text><text x="47" y="696" font-size="12" fill="#7d4712">Needs 07, 10, 11, 12, 13, 16, 17</text></g>
-<g><title>19 · ulysses_plan. Needs 06</title><rect x="37" y="764" width="290" height="52" rx="7" fill="#ffffff" stroke="#bbcede"/><text x="47" y="786" font-size="13" font-weight="700" fill="#152840">19 · ulysses_plan</text><text x="47" y="804" font-size="12" fill="#475d73">Needs 06</text></g>
-<g><title>20 · ulysses_cp_exchange. Needs 13, 19</title><rect x="37" y="842" width="290" height="52" rx="7" fill="#ffffff" stroke="#bbcede"/><text x="47" y="864" font-size="13" font-weight="700" fill="#152840">20 · ulysses_cp_exchange</text><text x="47" y="882" font-size="12" fill="#475d73">Needs 13, 19</text></g>
-<g><title>21 · ep_head_plan. Needs 01</title><rect x="955" y="206" width="290" height="52" rx="7" fill="#ffffff" stroke="#bbcede"/><text x="965" y="228" font-size="13" font-weight="700" fill="#152840">21 · ep_head_plan</text><text x="965" y="246" font-size="12" fill="#475d73">Needs 01</text></g>
-<g><title>22 · ep_head_exchange. Needs 16, 21</title><rect x="343" y="764" width="290" height="52" rx="7" fill="#ffffff" stroke="#bbcede"/><text x="353" y="786" font-size="13" font-weight="700" fill="#152840">22 · ep_head_exchange</text><text x="353" y="804" font-size="12" fill="#475d73">Needs 16, 21</text></g>
-<g><title>23 · cp_ep_reduced_pairs. Needs 18, 20, 22</title><rect x="37" y="920" width="290" height="52" rx="7" fill="#ffffff" stroke="#bbcede"/><text x="47" y="942" font-size="13" font-weight="700" fill="#152840">23 · cp_ep_reduced_pairs</text><text x="47" y="960" font-size="12" fill="#475d73">Needs 18, 20, 22</text></g>
-<g><title>24 · full_weights_step_cp8_ep8. Needs 17, 23 · 8×H100</title><rect x="37" y="998" width="290" height="52" rx="7" fill="#fff1d2" stroke="#b88442"/><text x="47" y="1020" font-size="13" font-weight="700" fill="#7d4712">24 · full_weights_step_cp8_ep8</text><text x="47" y="1038" font-size="12" fill="#7d4712">Needs 17, 23 · 8×H100</text></g>
-<g><title>25 · rollout_replay_wiring. Needs 09, 18</title><rect x="37" y="1106" width="290" height="52" rx="7" fill="#e7f6f1" stroke="#a7cfc2"/><text x="47" y="1128" font-size="13" font-weight="700" fill="#17665d">25 · rollout_replay_wiring</text><text x="47" y="1146" font-size="12" fill="#475d73">Needs 09, 18</text></g>
-<g><title>26 · native_rollout_replay_100. Needs 24, 25 · 8×H100</title><rect x="37" y="1184" width="290" height="52" rx="7" fill="#fff1d2" stroke="#b88442"/><text x="47" y="1206" font-size="13" font-weight="700" fill="#7d4712">26 · native_rollout_replay_100</text><text x="47" y="1224" font-size="12" fill="#7d4712">Needs 24, 25 · 8×H100</text></g>
-<g><title>27 · lora_attn_out_backward. Needs 24, 25 · 8×H100</title><rect x="343" y="1184" width="290" height="52" rx="7" fill="#e7f6f1" stroke="#a7cfc2"/><text x="353" y="1206" font-size="13" font-weight="700" fill="#17665d">27 · lora_attn_out_backward</text><text x="353" y="1224" font-size="12" fill="#475d73">Needs 24, 25 · 8×H100</text></g>
-<g><title>28 · optimizer_adapter_reload. Needs 26, 27 · 8×H100</title><rect x="37" y="1262" width="290" height="52" rx="7" fill="#fff1d2" stroke="#b88442"/><text x="47" y="1284" font-size="13" font-weight="700" fill="#7d4712">28 · optimizer_adapter_reload</text><text x="47" y="1302" font-size="12" fill="#7d4712">Needs 26, 27 · 8×H100</text></g>
-<g><title>29 · ablation_and_provenance. Needs 05, 26, 28</title><rect x="37" y="1340" width="290" height="52" rx="7" fill="#12345a" stroke="#12345a"/><text x="47" y="1362" font-size="13" font-weight="700" fill="#ffffff">29 · ablation_and_provenance</text><text x="47" y="1380" font-size="12" fill="#e0edfc">Needs 05, 26, 28</text></g>
-<g><title>30 · native_text_conditioning. Needs 03</title><rect x="37" y="1448" width="290" height="52" rx="7" fill="#ffffff" stroke="#c6b8db"/><text x="47" y="1470" font-size="13" font-weight="700" fill="#594276">30 · native_text_conditioning</text><text x="47" y="1488" font-size="12" fill="#475d73">Needs 03</text></g>
-<g><title>31 · i2va_image_conditioning. Needs 07, 30</title><rect x="37" y="1526" width="290" height="52" rx="7" fill="#ffffff" stroke="#c6b8db"/><text x="47" y="1548" font-size="13" font-weight="700" fill="#594276">31 · i2va_image_conditioning</text><text x="47" y="1566" font-size="12" fill="#475d73">Needs 07, 30</text></g>
-<g><title>32 · decode_and_mux_540p. Needs 03</title><rect x="343" y="1448" width="290" height="52" rx="7" fill="#ffffff" stroke="#c6b8db"/><text x="353" y="1470" font-size="13" font-weight="700" fill="#594276">32 · decode_and_mux_540p</text><text x="353" y="1488" font-size="12" fill="#475d73">Needs 03</text></g>
-<g><title>33 · refiner_boundary. Needs 03, 08</title><rect x="649" y="1448" width="290" height="52" rx="7" fill="#ffffff" stroke="#c6b8db"/><text x="659" y="1470" font-size="13" font-weight="700" fill="#594276">33 · refiner_boundary</text><text x="659" y="1488" font-size="12" fill="#475d73">Needs 03, 08</text></g>
-<g><title>34 · refiner_1080p_integration. Needs 30, 31, 32, 33, 44</title><rect x="37" y="1604" width="290" height="52" rx="7" fill="#ffffff" stroke="#c6b8db"/><text x="47" y="1626" font-size="13" font-weight="700" fill="#594276">34 · refiner_1080p_integration</text><text x="47" y="1644" font-size="12" fill="#475d73">Needs 30, 31, 32, 33, 44</text></g>
-<g><title>35 · e2e_profile_and_perf. Needs 28, 29, 30</title><rect x="343" y="1526" width="290" height="52" rx="7" fill="#ffffff" stroke="#c6b8db"/><text x="353" y="1548" font-size="13" font-weight="700" fill="#594276">35 · e2e_profile_and_perf</text><text x="353" y="1566" font-size="12" fill="#475d73">Needs 28, 29, 30</text></g>
-<g><title>36 · rocm_strict_backend_profile. Needs 05</title><rect x="37" y="1712" width="290" height="52" rx="7" fill="#f4effa" stroke="#806399"/><text x="47" y="1734" font-size="13" font-weight="700" fill="#594276">36 · rocm_strict_backend_profile</text><text x="47" y="1752" font-size="12" fill="#594276">Needs 05</text></g>
-<g><title>37 · rocm_gemm_norm_modal_ops. Needs 10, 11, 12, 36</title><rect x="37" y="1790" width="290" height="52" rx="7" fill="#f4effa" stroke="#806399"/><text x="47" y="1812" font-size="13" font-weight="700" fill="#594276">37 · rocm_gemm_norm_modal_ops</text><text x="47" y="1830" font-size="12" fill="#594276">Needs 10, 11, 12, 36</text></g>
-<g><title>38 · rocm_sink_attention. Needs 13, 36</title><rect x="343" y="1790" width="290" height="52" rx="7" fill="#f4effa" stroke="#806399"/><text x="353" y="1812" font-size="13" font-weight="700" fill="#594276">38 · rocm_sink_attention</text><text x="353" y="1830" font-size="12" fill="#594276">Needs 13, 36</text></g>
-<g><title>39 · rocm_moe_router_experts. Needs 16, 36</title><rect x="649" y="1790" width="290" height="52" rx="7" fill="#f4effa" stroke="#806399"/><text x="659" y="1812" font-size="13" font-weight="700" fill="#594276">39 · rocm_moe_router_experts</text><text x="659" y="1830" font-size="12" fill="#594276">Needs 16, 36</text></g>
-<g><title>40 · rocm_native_dit_gate. Needs 18, 37, 38, 39</title><rect x="37" y="1868" width="290" height="52" rx="7" fill="#f4effa" stroke="#806399"/><text x="47" y="1890" font-size="13" font-weight="700" fill="#594276">40 · rocm_native_dit_gate</text><text x="47" y="1908" font-size="12" fill="#594276">Needs 18, 37, 38, 39</text></g>
-<g><title>41 · rocm_cp_ep_full_step. Needs 23, 24, 40 · 8 ROCm GPUs</title><rect x="37" y="1946" width="290" height="52" rx="7" fill="#f4effa" stroke="#806399"/><text x="47" y="1968" font-size="13" font-weight="700" fill="#594276">41 · rocm_cp_ep_full_step</text><text x="47" y="1986" font-size="12" fill="#594276">Needs 23, 24, 40 · 8 ROCm GPUs</text></g>
-<g><title>42 · rocm_trajectory_and_training. Needs 26, 28, 41 · 8 ROCm GPUs</title><rect x="37" y="2024" width="290" height="52" rx="7" fill="#f4effa" stroke="#806399"/><text x="47" y="2046" font-size="13" font-weight="700" fill="#594276">42 · rocm_trajectory_and_training</text><text x="47" y="2064" font-size="12" fill="#594276">Needs 26, 28, 41 · 8 ROCm GPUs</text></g>
-<g><title>43 · refiner_local_window_attention. Needs 06, 13</title><rect x="955" y="1448" width="290" height="52" rx="7" fill="#ffffff" stroke="#c6b8db"/><text x="965" y="1470" font-size="13" font-weight="700" fill="#594276">43 · refiner_local_window_attention</text><text x="965" y="1488" font-size="12" fill="#475d73">Needs 06, 13</text></g>
-<g><title>44 · refiner_native_dit. Needs 10, 12, 17, 43</title><rect x="649" y="1526" width="290" height="52" rx="7" fill="#ffffff" stroke="#c6b8db"/><text x="659" y="1548" font-size="13" font-weight="700" fill="#594276">44 · refiner_native_dit</text><text x="659" y="1566" font-size="12" fill="#475d73">Needs 10, 12, 17, 43</text></g>
-<rect x="37" y="2142" width="84" height="28" rx="6" fill="#ffffff" stroke="#bbcede"/><text x="51" y="2161" font-size="12" font-weight="700" fill="#152840">P0 work</text>
-<rect x="133" y="2142" width="172" height="28" rx="6" fill="#e7f6f1" stroke="#a7cfc2"/><text x="147" y="2161" font-size="12" font-weight="700" fill="#17665d">Training / Phase A</text>
-<rect x="317" y="2142" width="60" height="28" rx="6" fill="#fff1d2" stroke="#b88442"/><text x="331" y="2161" font-size="12" font-weight="700" fill="#7d4712">Gate</text>
-<rect x="389" y="2142" width="156" height="28" rx="6" fill="#12345a" stroke="#12345a"/><text x="403" y="2161" font-size="12" font-weight="700" fill="#ffffff">Phase A sign-off</text>
-<rect x="557" y="2142" width="44" height="28" rx="6" fill="#ffffff" stroke="#c6b8db"/><text x="571" y="2161" font-size="12" font-weight="700" fill="#594276">P1</text>
-<rect x="613" y="2142" width="84" height="28" rx="6" fill="#f4effa" stroke="#806399"/><text x="627" y="2161" font-size="12" font-weight="700" fill="#594276">ROCm P1</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="1407" viewBox="0 0 960 1407"
+     role="img" aria-labelledby="title desc" font-family="Arial, Liberation Sans, DejaVu Sans, sans-serif">
+  <title id="title">MAGI-2 Preview: 44-row dependency roadmap</title>
+  <desc id="desc">Seven bands contain 44 work items. Each node lists all incoming dependencies. Arrows trace selected handoffs.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="8" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0 0L8 4L0 8Z" fill="#475d73"/>
+    </marker>
+  </defs>
+  <rect x="0.5" y="0.5" width="959" height="1406" rx="16" fill="#ffffff" stroke="#cad8e6"/>
+  <text x="32" y="45" font-size="30" fill="#152840" font-weight="700" text-anchor="start">MAGI-2 Preview: 44-row dependency roadmap</text>
+  <text x="33" y="75" font-size="15" fill="#475d73" font-weight="400" text-anchor="start">44 rows · Needs lists every incoming edge · Arrows trace key handoffs</text>
+  <rect x="24" y="93" width="912" height="186" rx="12" fill="#e0edfc" stroke="#a8c7e4"/>
+  <text x="42" y="117" font-size="15" fill="#245983" font-weight="700" text-anchor="start">FOUNDATION / 01, 02, 04 AND 08 START ON CPU</text>
+  <rect x="24" y="287" width="912" height="236" rx="12" fill="#f6f9fc" stroke="#cad8e6"/>
+  <text x="42" y="311" font-size="15" fill="#152840" font-weight="700" text-anchor="start">WS1 / OPERATORS</text>
+  <rect x="24" y="531" width="912" height="86" rx="12" fill="#f6f9fc" stroke="#cad8e6"/>
+  <text x="42" y="555" font-size="15" fill="#152840" font-weight="700" text-anchor="start">WS1 GATE</text>
+  <rect x="24" y="625" width="912" height="136" rx="12" fill="#f6f9fc" stroke="#cad8e6"/>
+  <text x="42" y="649" font-size="15" fill="#152840" font-weight="700" text-anchor="start">WS2 / CONTEXT AND EXPERT PARALLELISM</text>
+  <rect x="24" y="769" width="912" height="136" rx="12" fill="#e7f6f1" stroke="#a5cdbf"/>
+  <text x="42" y="793" font-size="15" fill="#17665d" font-weight="700" text-anchor="start">TRAJECTORY AND TRAINING / PHASE A</text>
+  <rect x="24" y="913" width="912" height="186" rx="12" fill="#f4effa" stroke="#c4b1d6" stroke-dasharray="6 4"/>
+  <text x="42" y="937" font-size="15" fill="#594276" font-weight="700" text-anchor="start">PHASE B AND INTEGRATION / P1</text>
+  <rect x="24" y="1107" width="912" height="186" rx="12" fill="#ede4f6" stroke="#9e83b6" stroke-dasharray="6 4"/>
+  <text x="42" y="1131" font-size="15" fill="#594276" font-weight="700" text-anchor="start">ROCm QUALIFICATION / P1</text>
+  <path d="M480 514L480 566" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-from="16" data-to="18"/>
+  <path d="M480 608L480 710" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-from="18" data-to="23"/>
+  <path d="M312 732L345 732" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-from="22" data-to="23"/>
+  <path d="M615 732L648 732" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-from="23" data-to="24"/>
+  <path d="M783 752L783 795L480 795L480 804" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-from="24" data-to="26"/>
+  <path d="M480 846L480 854" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-from="26" data-to="28"/>
+  <path d="M615 876L648 876" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-from="28" data-to="29"/>
+  <path d="M480 1040L480 1048" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-from="43" data-to="44"/>
+  <path d="M615 1070L648 1070" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-from="44" data-to="34"/>
+  <path d="M312 1164L345 1164" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-from="36" data-to="37"/>
+  <path d="M480 1184L480 1192" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-from="37" data-to="40"/>
+  <path d="M480 1234L480 1242" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-from="40" data-to="41"/>
+  <path d="M615 1264L648 1264" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-from="41" data-to="42"/>
+  <g id="row-01" data-card="true" data-depends-on="" role="group" aria-labelledby="row-01-title">
+    <title id="row-01-title">01 · checkpoint_identity. No prerequisites · CPU</title>
+  <rect x="42" y="128" width="270" height="42" rx="8" fill="#e0edfc" stroke="#a8c7e4"/>
+  <text x="52" y="145" font-size="13.5" fill="#245983" font-weight="700" text-anchor="start">01 · checkpoint_identity</text>
+  <text x="52" y="161" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">No prerequisites · CPU</text>
+  </g>
+  <g id="row-02" data-card="true" data-depends-on="" role="group" aria-labelledby="row-02-title">
+    <title id="row-02-title">02 · reference_capture_harness. No prerequisites · CPU</title>
+  <rect x="345" y="128" width="270" height="42" rx="8" fill="#e0edfc" stroke="#a8c7e4"/>
+  <text x="355" y="145" font-size="13.5" fill="#245983" font-weight="700" text-anchor="start">02 · reference_capture_harness</text>
+  <text x="355" y="161" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">No prerequisites · CPU</text>
+  </g>
+  <g id="row-04" data-card="true" data-depends-on="" role="group" aria-labelledby="row-04-title">
+    <title id="row-04-title">04 · evidence_schema. No prerequisites · CPU</title>
+  <rect x="648" y="128" width="270" height="42" rx="8" fill="#e0edfc" stroke="#a8c7e4"/>
+  <text x="658" y="145" font-size="13.5" fill="#245983" font-weight="700" text-anchor="start">04 · evidence_schema</text>
+  <text x="658" y="161" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">No prerequisites · CPU</text>
+  </g>
+  <g id="row-08" data-card="true" data-depends-on="" role="group" aria-labelledby="row-08-title">
+    <title id="row-08-title">08 · flow_unipc_state. No prerequisites · CPU</title>
+  <rect x="42" y="178" width="270" height="42" rx="8" fill="#e0edfc" stroke="#a8c7e4"/>
+  <text x="52" y="195" font-size="13.5" fill="#245983" font-weight="700" text-anchor="start">08 · flow_unipc_state</text>
+  <text x="52" y="211" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">No prerequisites · CPU</text>
+  </g>
+  <g id="row-03" data-card="true" data-depends-on="01, 02, 04" role="group" aria-labelledby="row-03-title">
+    <title id="row-03-title">03 · official_fixtures_t2va. Needs 01, 02, 04</title>
+  <rect x="345" y="178" width="270" height="42" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+  <text x="355" y="195" font-size="13.5" fill="#152840" font-weight="700" text-anchor="start">03 · official_fixtures_t2va</text>
+  <text x="355" y="211" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs 01, 02, 04</text>
+  </g>
+  <g id="row-05" data-card="true" data-depends-on="01, 04" role="group" aria-labelledby="row-05-title">
+    <title id="row-05-title">05 · strict_backend_profile. Needs 01, 04</title>
+  <rect x="648" y="178" width="270" height="42" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+  <text x="658" y="195" font-size="13.5" fill="#152840" font-weight="700" text-anchor="start">05 · strict_backend_profile</text>
+  <text x="658" y="211" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs 01, 04</text>
+  </g>
+  <g id="row-17" data-card="true" data-depends-on="01" role="group" aria-labelledby="row-17-title">
+    <title id="row-17-title">17 · safetensors_loader. Needs 01</title>
+  <rect x="42" y="228" width="270" height="42" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+  <text x="52" y="245" font-size="13.5" fill="#152840" font-weight="700" text-anchor="start">17 · safetensors_loader</text>
+  <text x="52" y="261" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs 01</text>
+  </g>
+  <g id="row-21" data-card="true" data-depends-on="01" role="group" aria-labelledby="row-21-title">
+    <title id="row-21-title">21 · ep_head_plan. Needs 01</title>
+  <rect x="345" y="228" width="270" height="42" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+  <text x="355" y="245" font-size="13.5" fill="#152840" font-weight="700" text-anchor="start">21 · ep_head_plan</text>
+  <text x="355" y="261" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs 01</text>
+  </g>
+  <g id="row-06" data-card="true" data-depends-on="03, 04" role="group" aria-labelledby="row-06-title">
+    <title id="row-06-title">06 · packed_layout. Needs 03, 04</title>
+  <rect x="42" y="322" width="270" height="42" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+  <text x="52" y="339" font-size="13.5" fill="#152840" font-weight="700" text-anchor="start">06 · packed_layout</text>
+  <text x="52" y="355" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs 03, 04</text>
+  </g>
+  <g id="row-07" data-card="true" data-depends-on="06" role="group" aria-labelledby="row-07-title">
+    <title id="row-07-title">07 · modality_positions_rope. Needs 06</title>
+  <rect x="345" y="322" width="270" height="42" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+  <text x="355" y="339" font-size="13.5" fill="#152840" font-weight="700" text-anchor="start">07 · modality_positions_rope</text>
+  <text x="355" y="355" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs 06</text>
+  </g>
+  <g id="row-09" data-card="true" data-depends-on="03, 04, 08" role="group" aria-labelledby="row-09-title">
+    <title id="row-09-title">09 · dual_cfg_unipc. Needs 03, 04, 08</title>
+  <rect x="648" y="322" width="270" height="42" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+  <text x="658" y="339" font-size="13.5" fill="#152840" font-weight="700" text-anchor="start">09 · dual_cfg_unipc</text>
+  <text x="658" y="355" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs 03, 04, 08</text>
+  </g>
+  <g id="row-10" data-card="true" data-depends-on="03, 05" role="group" aria-labelledby="row-10-title">
+    <title id="row-10-title">10 · modal_dense_swiglu7. Needs 03, 05</title>
+  <rect x="42" y="372" width="270" height="42" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+  <text x="52" y="389" font-size="13.5" fill="#152840" font-weight="700" text-anchor="start">10 · modal_dense_swiglu7</text>
+  <text x="52" y="405" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs 03, 05</text>
+  </g>
+  <g id="row-11" data-card="true" data-depends-on="03, 05" role="group" aria-labelledby="row-11-title">
+    <title id="row-11-title">11 · mhc_sinkhorn. Needs 03, 05</title>
+  <rect x="345" y="372" width="270" height="42" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+  <text x="355" y="389" font-size="13.5" fill="#152840" font-weight="700" text-anchor="start">11 · mhc_sinkhorn</text>
+  <text x="355" y="405" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs 03, 05</text>
+  </g>
+  <g id="row-12" data-card="true" data-depends-on="05, 07" role="group" aria-labelledby="row-12-title">
+    <title id="row-12-title">12 · attention_io_transforms. Needs 05, 07</title>
+  <rect x="648" y="372" width="270" height="42" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+  <text x="658" y="389" font-size="13.5" fill="#152840" font-weight="700" text-anchor="start">12 · attention_io_transforms</text>
+  <text x="658" y="405" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs 05, 07</text>
+  </g>
+  <g id="row-13" data-card="true" data-depends-on="05, 06" role="group" aria-labelledby="row-13-title">
+    <title id="row-13-title">13 · varlen_sink_attention. Needs 05, 06</title>
+  <rect x="42" y="422" width="270" height="42" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+  <text x="52" y="439" font-size="13.5" fill="#152840" font-weight="700" text-anchor="start">13 · varlen_sink_attention</text>
+  <text x="52" y="455" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs 05, 06</text>
+  </g>
+  <g id="row-14" data-card="true" data-depends-on="03, 05" role="group" aria-labelledby="row-14-title">
+    <title id="row-14-title">14 · mh_moe_router. Needs 03, 05</title>
+  <rect x="345" y="422" width="270" height="42" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+  <text x="355" y="439" font-size="13.5" fill="#152840" font-weight="700" text-anchor="start">14 · mh_moe_router</text>
+  <text x="355" y="455" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs 03, 05</text>
+  </g>
+  <g id="row-15" data-card="true" data-depends-on="03, 05" role="group" aria-labelledby="row-15-title">
+    <title id="row-15-title">15 · routed_expert_swiglu7. Needs 03, 05</title>
+  <rect x="648" y="422" width="270" height="42" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+  <text x="658" y="439" font-size="13.5" fill="#152840" font-weight="700" text-anchor="start">15 · routed_expert_swiglu7</text>
+  <text x="658" y="455" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs 03, 05</text>
+  </g>
+  <g id="row-16" data-card="true" data-depends-on="14, 15" role="group" aria-labelledby="row-16-title">
+    <title id="row-16-title">16 · slot_accumulation_moe_layer. Needs 14, 15</title>
+  <rect x="345" y="472" width="270" height="42" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+  <text x="355" y="489" font-size="13.5" fill="#152840" font-weight="700" text-anchor="start">16 · slot_accumulation_moe_layer</text>
+  <text x="355" y="505" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs 14, 15</text>
+  </g>
+  <g id="row-18" data-card="true" data-depends-on="07, 10, 11, 12, 13, 16, 17" role="group" aria-labelledby="row-18-title">
+    <title id="row-18-title">18 · native_preview_dit. Needs 07, 10, 11, 12, 13, 16, 17</title>
+  <rect x="345" y="566" width="270" height="42" rx="8" fill="#fff1d2" stroke="#bb8d53"/>
+  <text x="355" y="583" font-size="13.5" fill="#7d4712" font-weight="700" text-anchor="start">18 · native_preview_dit</text>
+  <text x="355" y="599" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs 07, 10, 11, 12, 13, 16, 17</text>
+  </g>
+  <g id="row-19" data-card="true" data-depends-on="06" role="group" aria-labelledby="row-19-title">
+    <title id="row-19-title">19 · ulysses_plan. Needs 06</title>
+  <rect x="42" y="660" width="270" height="42" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+  <text x="52" y="677" font-size="13.5" fill="#152840" font-weight="700" text-anchor="start">19 · ulysses_plan</text>
+  <text x="52" y="693" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs 06</text>
+  </g>
+  <g id="row-20" data-card="true" data-depends-on="13, 19" role="group" aria-labelledby="row-20-title">
+    <title id="row-20-title">20 · ulysses_cp_exchange. Needs 13, 19</title>
+  <rect x="648" y="660" width="270" height="42" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+  <text x="658" y="677" font-size="13.5" fill="#152840" font-weight="700" text-anchor="start">20 · ulysses_cp_exchange</text>
+  <text x="658" y="693" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs 13, 19</text>
+  </g>
+  <g id="row-22" data-card="true" data-depends-on="16, 21" role="group" aria-labelledby="row-22-title">
+    <title id="row-22-title">22 · ep_head_exchange. Needs 16, 21</title>
+  <rect x="42" y="710" width="270" height="42" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+  <text x="52" y="727" font-size="13.5" fill="#152840" font-weight="700" text-anchor="start">22 · ep_head_exchange</text>
+  <text x="52" y="743" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs 16, 21</text>
+  </g>
+  <g id="row-23" data-card="true" data-depends-on="18, 20, 22" role="group" aria-labelledby="row-23-title">
+    <title id="row-23-title">23 · cp_ep_reduced_pairs. Needs 18, 20, 22</title>
+  <rect x="345" y="710" width="270" height="42" rx="8" fill="#fff1d2" stroke="#bb8d53"/>
+  <text x="355" y="727" font-size="13.5" fill="#7d4712" font-weight="700" text-anchor="start">23 · cp_ep_reduced_pairs</text>
+  <text x="355" y="743" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs 18, 20, 22</text>
+  </g>
+  <g id="row-24" data-card="true" data-depends-on="17, 23" role="group" aria-labelledby="row-24-title">
+    <title id="row-24-title">24 · full_weights_step_cp8_ep8. Needs 17, 23 · 8×H100</title>
+  <rect x="648" y="710" width="270" height="42" rx="8" fill="#fff1d2" stroke="#bb8d53"/>
+  <text x="658" y="727" font-size="13.5" fill="#7d4712" font-weight="700" text-anchor="start">24 · full_weights_step_cp8_ep8</text>
+  <text x="658" y="743" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs 17, 23 · 8×H100</text>
+  </g>
+  <g id="row-25" data-card="true" data-depends-on="09, 18" role="group" aria-labelledby="row-25-title">
+    <title id="row-25-title">25 · rollout_replay_wiring. Needs 09, 18</title>
+  <rect x="42" y="804" width="270" height="42" rx="8" fill="#e7f6f1" stroke="#a5cdbf"/>
+  <text x="52" y="821" font-size="13.5" fill="#17665d" font-weight="700" text-anchor="start">25 · rollout_replay_wiring</text>
+  <text x="52" y="837" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs 09, 18</text>
+  </g>
+  <g id="row-26" data-card="true" data-depends-on="24, 25" role="group" aria-labelledby="row-26-title">
+    <title id="row-26-title">26 · native_rollout_replay_100. Needs 24, 25 · 8×H100</title>
+  <rect x="345" y="804" width="270" height="42" rx="8" fill="#fff1d2" stroke="#bb8d53"/>
+  <text x="355" y="821" font-size="13.5" fill="#7d4712" font-weight="700" text-anchor="start">26 · native_rollout_replay_100</text>
+  <text x="355" y="837" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs 24, 25 · 8×H100</text>
+  </g>
+  <g id="row-27" data-card="true" data-depends-on="24, 25" role="group" aria-labelledby="row-27-title">
+    <title id="row-27-title">27 · lora_attn_out_backward. Needs 24, 25 · 8×H100</title>
+  <rect x="648" y="804" width="270" height="42" rx="8" fill="#e7f6f1" stroke="#a5cdbf"/>
+  <text x="658" y="821" font-size="13.5" fill="#17665d" font-weight="700" text-anchor="start">27 · lora_attn_out_backward</text>
+  <text x="658" y="837" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs 24, 25 · 8×H100</text>
+  </g>
+  <g id="row-28" data-card="true" data-depends-on="26, 27" role="group" aria-labelledby="row-28-title">
+    <title id="row-28-title">28 · optimizer_adapter_reload. Needs 26, 27 · 8×H100</title>
+  <rect x="345" y="854" width="270" height="42" rx="8" fill="#fff1d2" stroke="#bb8d53"/>
+  <text x="355" y="871" font-size="13.5" fill="#7d4712" font-weight="700" text-anchor="start">28 · optimizer_adapter_reload</text>
+  <text x="355" y="887" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs 26, 27 · 8×H100</text>
+  </g>
+  <g id="row-29" data-card="true" data-depends-on="05, 26, 28" role="group" aria-labelledby="row-29-title">
+    <title id="row-29-title">29 · ablation_and_provenance. Needs 05, 26, 28 · Phase A sign-off</title>
+  <rect x="648" y="854" width="270" height="42" rx="8" fill="#12345a" stroke="#12345a"/>
+  <text x="658" y="871" font-size="13.5" fill="#ffffff" font-weight="700" text-anchor="start">29 · ablation_and_provenance</text>
+  <text x="658" y="887" font-size="13" fill="#e0edfc" font-weight="400" text-anchor="start">Needs 05, 26, 28 · Phase A sign-off</text>
+  </g>
+  <g id="row-30" data-card="true" data-depends-on="03" role="group" aria-labelledby="row-30-title">
+    <title id="row-30-title">30 · native_text_conditioning. Needs 03</title>
+  <rect x="42" y="948" width="270" height="42" rx="8" fill="#f4effa" stroke="#c4b1d6"/>
+  <text x="52" y="965" font-size="13.5" fill="#594276" font-weight="700" text-anchor="start">30 · native_text_conditioning</text>
+  <text x="52" y="981" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs 03</text>
+  </g>
+  <g id="row-31" data-card="true" data-depends-on="07, 30" role="group" aria-labelledby="row-31-title">
+    <title id="row-31-title">31 · i2va_image_conditioning. Needs 07, 30</title>
+  <rect x="345" y="948" width="270" height="42" rx="8" fill="#f4effa" stroke="#c4b1d6"/>
+  <text x="355" y="965" font-size="13.5" fill="#594276" font-weight="700" text-anchor="start">31 · i2va_image_conditioning</text>
+  <text x="355" y="981" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs 07, 30</text>
+  </g>
+  <g id="row-32" data-card="true" data-depends-on="03" role="group" aria-labelledby="row-32-title">
+    <title id="row-32-title">32 · decode_and_mux_540p. Needs 03</title>
+  <rect x="648" y="948" width="270" height="42" rx="8" fill="#f4effa" stroke="#c4b1d6"/>
+  <text x="658" y="965" font-size="13.5" fill="#594276" font-weight="700" text-anchor="start">32 · decode_and_mux_540p</text>
+  <text x="658" y="981" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs 03</text>
+  </g>
+  <g id="row-33" data-card="true" data-depends-on="03, 08" role="group" aria-labelledby="row-33-title">
+    <title id="row-33-title">33 · refiner_boundary. Needs 03, 08</title>
+  <rect x="42" y="998" width="270" height="42" rx="8" fill="#f4effa" stroke="#c4b1d6"/>
+  <text x="52" y="1015" font-size="13.5" fill="#594276" font-weight="700" text-anchor="start">33 · refiner_boundary</text>
+  <text x="52" y="1031" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs 03, 08</text>
+  </g>
+  <g id="row-43" data-card="true" data-depends-on="06, 13" role="group" aria-labelledby="row-43-title">
+    <title id="row-43-title">43 · refiner_local_window_attention. Needs 06, 13</title>
+  <rect x="345" y="998" width="270" height="42" rx="8" fill="#f4effa" stroke="#c4b1d6"/>
+  <text x="355" y="1015" font-size="12.5" fill="#594276" font-weight="700" text-anchor="start">43 · refiner_local_window_attention</text>
+  <text x="355" y="1031" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs 06, 13</text>
+  </g>
+  <g id="row-35" data-card="true" data-depends-on="28, 29, 30" role="group" aria-labelledby="row-35-title">
+    <title id="row-35-title">35 · e2e_profile_and_perf. Needs 28, 29, 30</title>
+  <rect x="648" y="998" width="270" height="42" rx="8" fill="#f4effa" stroke="#c4b1d6"/>
+  <text x="658" y="1015" font-size="13.5" fill="#594276" font-weight="700" text-anchor="start">35 · e2e_profile_and_perf</text>
+  <text x="658" y="1031" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs 28, 29, 30</text>
+  </g>
+  <g id="row-44" data-card="true" data-depends-on="10, 12, 17, 43" role="group" aria-labelledby="row-44-title">
+    <title id="row-44-title">44 · refiner_native_dit. Needs 10, 12, 17, 43</title>
+  <rect x="345" y="1048" width="270" height="42" rx="8" fill="#f4effa" stroke="#c4b1d6"/>
+  <text x="355" y="1065" font-size="13.5" fill="#594276" font-weight="700" text-anchor="start">44 · refiner_native_dit</text>
+  <text x="355" y="1081" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs 10, 12, 17, 43</text>
+  </g>
+  <g id="row-34" data-card="true" data-depends-on="30, 31, 32, 33, 44" role="group" aria-labelledby="row-34-title">
+    <title id="row-34-title">34 · refiner_1080p_integration. Needs 30, 31, 32, 33, 44</title>
+  <rect x="648" y="1048" width="270" height="42" rx="8" fill="#f4effa" stroke="#c4b1d6"/>
+  <text x="658" y="1065" font-size="13.5" fill="#594276" font-weight="700" text-anchor="start">34 · refiner_1080p_integration</text>
+  <text x="658" y="1081" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs 30, 31, 32, 33, 44</text>
+  </g>
+  <g id="row-36" data-card="true" data-depends-on="05" role="group" aria-labelledby="row-36-title">
+    <title id="row-36-title">36 · rocm_strict_backend_profile. Needs 05</title>
+  <rect x="42" y="1142" width="270" height="42" rx="8" fill="#ede4f6" stroke="#9e83b6"/>
+  <text x="52" y="1159" font-size="13.5" fill="#594276" font-weight="700" text-anchor="start">36 · rocm_strict_backend_profile</text>
+  <text x="52" y="1175" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs 05</text>
+  </g>
+  <g id="row-37" data-card="true" data-depends-on="10, 11, 12, 36" role="group" aria-labelledby="row-37-title">
+    <title id="row-37-title">37 · rocm_gemm_norm_modal_ops. Needs 10, 11, 12, 36</title>
+  <rect x="345" y="1142" width="270" height="42" rx="8" fill="#ede4f6" stroke="#9e83b6"/>
+  <text x="355" y="1159" font-size="12.5" fill="#594276" font-weight="700" text-anchor="start">37 · rocm_gemm_norm_modal_ops</text>
+  <text x="355" y="1175" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs 10, 11, 12, 36</text>
+  </g>
+  <g id="row-38" data-card="true" data-depends-on="13, 36" role="group" aria-labelledby="row-38-title">
+    <title id="row-38-title">38 · rocm_sink_attention. Needs 13, 36</title>
+  <rect x="648" y="1142" width="270" height="42" rx="8" fill="#ede4f6" stroke="#9e83b6"/>
+  <text x="658" y="1159" font-size="13.5" fill="#594276" font-weight="700" text-anchor="start">38 · rocm_sink_attention</text>
+  <text x="658" y="1175" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs 13, 36</text>
+  </g>
+  <g id="row-39" data-card="true" data-depends-on="16, 36" role="group" aria-labelledby="row-39-title">
+    <title id="row-39-title">39 · rocm_moe_router_experts. Needs 16, 36</title>
+  <rect x="42" y="1192" width="270" height="42" rx="8" fill="#ede4f6" stroke="#9e83b6"/>
+  <text x="52" y="1209" font-size="13.5" fill="#594276" font-weight="700" text-anchor="start">39 · rocm_moe_router_experts</text>
+  <text x="52" y="1225" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs 16, 36</text>
+  </g>
+  <g id="row-40" data-card="true" data-depends-on="18, 37, 38, 39" role="group" aria-labelledby="row-40-title">
+    <title id="row-40-title">40 · rocm_native_dit_gate. Needs 18, 37, 38, 39</title>
+  <rect x="345" y="1192" width="270" height="42" rx="8" fill="#e8dcf3" stroke="#806098"/>
+  <text x="355" y="1209" font-size="13.5" fill="#594276" font-weight="700" text-anchor="start">40 · rocm_native_dit_gate</text>
+  <text x="355" y="1225" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs 18, 37, 38, 39</text>
+  </g>
+  <g id="row-41" data-card="true" data-depends-on="23, 24, 40" role="group" aria-labelledby="row-41-title">
+    <title id="row-41-title">41 · rocm_cp_ep_full_step. Needs 23, 24, 40 · ROCm · 8 GPUs</title>
+  <rect x="345" y="1242" width="270" height="42" rx="8" fill="#e8dcf3" stroke="#806098"/>
+  <text x="355" y="1259" font-size="13.5" fill="#594276" font-weight="700" text-anchor="start">41 · rocm_cp_ep_full_step</text>
+  <text x="355" y="1275" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs 23, 24, 40 · ROCm · 8 GPUs</text>
+  </g>
+  <g id="row-42" data-card="true" data-depends-on="26, 28, 41" role="group" aria-labelledby="row-42-title">
+    <title id="row-42-title">42 · rocm_trajectory_and_training. Needs 26, 28, 41 · ROCm · 8 GPUs</title>
+  <rect x="648" y="1242" width="270" height="42" rx="8" fill="#e8dcf3" stroke="#806098"/>
+  <text x="658" y="1259" font-size="13.5" fill="#594276" font-weight="700" text-anchor="start">42 · rocm_trajectory_and_training</text>
+  <text x="658" y="1275" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs 26, 28, 41 · ROCm · 8 GPUs</text>
+  </g>
+  <rect x="24" y="1301" width="912" height="77" rx="12" fill="#f6f9fc" stroke="#cad8e6"/>
+  <rect x="42" y="1317" width="16" height="13" rx="3" fill="#e0edfc" stroke="#a8c7e4"/>
+  <text x="65" y="1328" font-size="13" fill="#152840" font-weight="700" text-anchor="start">CPU start</text>
+  <rect x="174" y="1317" width="16" height="13" rx="3" fill="#ffffff" stroke="#b6cadd"/>
+  <text x="197" y="1328" font-size="13" fill="#152840" font-weight="700" text-anchor="start">P0 work</text>
+  <rect x="290" y="1317" width="16" height="13" rx="3" fill="#fff1d2" stroke="#bb8d53"/>
+  <text x="313" y="1328" font-size="13" fill="#152840" font-weight="700" text-anchor="start">Gate</text>
+  <rect x="390" y="1317" width="16" height="13" rx="3" fill="#12345a" stroke="#12345a"/>
+  <text x="413" y="1328" font-size="13" fill="#152840" font-weight="700" text-anchor="start">Phase A sign-off</text>
+  <rect x="568" y="1317" width="16" height="13" rx="3" fill="#f4effa" stroke="#c4b1d6"/>
+  <text x="591" y="1328" font-size="13" fill="#152840" font-weight="700" text-anchor="start">P1</text>
+  <rect x="654" y="1317" width="16" height="13" rx="3" fill="#ede4f6" stroke="#9e83b6"/>
+  <text x="677" y="1328" font-size="13" fill="#152840" font-weight="700" text-anchor="start">ROCm P1</text>
+  <text x="42" y="1356" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs lists all direct prerequisites, including dependencies between bands.</text>
 </svg>

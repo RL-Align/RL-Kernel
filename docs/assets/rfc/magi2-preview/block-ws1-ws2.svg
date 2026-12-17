@@ -1,119 +1,135 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1260" height="728" viewBox="0 0 1260 728" role="img" aria-labelledby="map-title map-desc">
-<title id="map-title">Inside one Preview block</title>
-<desc id="map-desc">The upper lane shows the attention path and context-parallel exchange pair. The lower lane shows dense-layer and MoE-layer alternatives, expert-parallel exchanges, and restoration before the mHC update.</desc>
-<defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1 L 8 5 L 1 9" fill="none" stroke="#6f86a0" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></marker></defs>
-<style>text{font-family:Arial,Helvetica,sans-serif}</style>
-<rect x="0" y="0" width="1260" height="728" rx="18" fill="#f4f7fb" stroke="none"/>
-<text x="42" y="48" font-size="30" font-weight="700" fill="#102640" text-anchor="start" letter-spacing="0">Inside one Preview block</text>
-<path d="M42 67H1218" fill="none" stroke="#c9d6e5"/>
-<g transform="translate(0 -72)">
-<rect x="42" y="158" width="32" height="21" rx="5" fill="#102640" stroke="none"/>
-<text x="58" y="173" font-size="12" font-weight="700" fill="#ffffff" text-anchor="middle" letter-spacing="0">A</text>
-<text x="85" y="173" font-size="14" font-weight="700" fill="#42566e" text-anchor="start" letter-spacing="1.15">ATTENTION  /  ALL 40 LAYERS</text>
-<rect x="42" y="191" width="1176" height="144" rx="12" fill="#ffffff" stroke="#c9d6e5"/>
-<rect x="42" y="483" width="1176" height="214" rx="12" fill="#ffffff" stroke="#c9d6e5"/>
-<path d="M223 266H242" fill="none" stroke="#6f86a0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)"/>
-<path d="M414 266H433" fill="none" stroke="#6f86a0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)"/>
-<path d="M591 266H610" fill="none" stroke="#6f86a0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)"/>
-<path d="M791 266H810" fill="none" stroke="#6f86a0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)"/>
-<path d="M964 266H983" fill="none" stroke="#6f86a0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)"/>
-<rect x="56" y="210" width="167" height="104" rx="10" fill="#ebf3ff" stroke="#7ea7e2"/>
-<rect x="57" y="211" width="4" height="102" rx="2" fill="#7ea7e2" stroke="none"/>
-<text x="71" y="231" font-size="12" font-weight="700" fill="#174985" text-anchor="start" letter-spacing="0.8">WS1 11</text>
-<text x="71" y="257" font-size="17" font-weight="700" fill="#14253a" text-anchor="start" letter-spacing="0">mHC pre</text>
-<text x="71" y="279" font-size="15" font-weight="400" fill="#42566e" text-anchor="start" letter-spacing="0">Modality norm</text>
-<text x="71" y="299" font-size="15" font-weight="400" fill="#42566e" text-anchor="start" letter-spacing="0">Four mHC streams</text>
-<rect x="242" y="210" width="172" height="104" rx="10" fill="#ebf3ff" stroke="#7ea7e2"/>
-<rect x="243" y="211" width="4" height="102" rx="2" fill="#7ea7e2" stroke="none"/>
-<text x="257" y="231" font-size="12" font-weight="700" fill="#174985" text-anchor="start" letter-spacing="0.8">WS1 12</text>
-<text x="257" y="257" font-size="17" font-weight="700" fill="#14253a" text-anchor="start" letter-spacing="0">QKV and RoPE</text>
-<text x="257" y="279" font-size="15" font-weight="400" fill="#42566e" text-anchor="start" letter-spacing="0">Q/K norm</text>
-<text x="257" y="299" font-size="15" font-weight="400" fill="#42566e" text-anchor="start" letter-spacing="0">Packed positions</text>
-<rect x="433" y="210" width="158" height="104" rx="10" fill="#f2edfc" stroke="#a698d6"/>
-<rect x="434" y="211" width="4" height="102" rx="2" fill="#a698d6" stroke="none"/>
-<text x="448" y="231" font-size="12" font-weight="700" fill="#553d88" text-anchor="start" letter-spacing="0.8">WS2 20</text>
-<text x="448" y="257" font-size="17" font-weight="700" fill="#14253a" text-anchor="start" letter-spacing="0">CP exchange</text>
-<text x="448" y="279" font-size="15" font-weight="400" fill="#42566e" text-anchor="start" letter-spacing="0">Tokens → heads</text>
-<text x="448" y="299" font-size="15" font-weight="400" fill="#42566e" text-anchor="start" letter-spacing="0">Ulysses</text>
-<rect x="610" y="210" width="181" height="104" rx="10" fill="#ebf3ff" stroke="#7ea7e2"/>
-<rect x="611" y="211" width="4" height="102" rx="2" fill="#7ea7e2" stroke="none"/>
-<text x="625" y="231" font-size="12" font-weight="700" fill="#174985" text-anchor="start" letter-spacing="0.8">WS1 13</text>
-<text x="625" y="257" font-size="17" font-weight="700" fill="#14253a" text-anchor="start" letter-spacing="0">Varlen attention</text>
-<text x="625" y="279" font-size="15" font-weight="400" fill="#42566e" text-anchor="start" letter-spacing="0">Segment LSE</text>
-<text x="625" y="299" font-size="15" font-weight="400" fill="#42566e" text-anchor="start" letter-spacing="0">Learnable sink</text>
-<rect x="810" y="210" width="154" height="104" rx="10" fill="#f2edfc" stroke="#a698d6"/>
-<rect x="811" y="211" width="4" height="102" rx="2" fill="#a698d6" stroke="none"/>
-<text x="825" y="231" font-size="12" font-weight="700" fill="#553d88" text-anchor="start" letter-spacing="0.8">WS2 20</text>
-<text x="825" y="257" font-size="17" font-weight="700" fill="#14253a" text-anchor="start" letter-spacing="0">CP restore</text>
-<text x="825" y="279" font-size="15" font-weight="400" fill="#42566e" text-anchor="start" letter-spacing="0">Heads → tokens</text>
-<text x="825" y="299" font-size="15" font-weight="400" fill="#42566e" text-anchor="start" letter-spacing="0">Original row order</text>
-<rect x="983" y="210" width="221" height="104" rx="10" fill="#ebf3ff" stroke="#7ea7e2"/>
-<rect x="984" y="211" width="4" height="102" rx="2" fill="#7ea7e2" stroke="none"/>
-<text x="998" y="231" font-size="12" font-weight="700" fill="#174985" text-anchor="start" letter-spacing="0.8">WS1 12</text>
-<text x="998" y="257" font-size="17" font-weight="700" fill="#14253a" text-anchor="start" letter-spacing="0">Gating + projection</text>
-<text x="998" y="279" font-size="15" font-weight="400" fill="#42566e" text-anchor="start" letter-spacing="0">Apply gate per query</text>
-<text x="998" y="299" font-size="15" font-weight="400" fill="#42566e" text-anchor="start" letter-spacing="0">Project restored rows</text>
-<path d="M1094 314V388H922" fill="none" stroke="#6f86a0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)"/>
-<path d="M370 388H310V435H33V581H57" fill="none" stroke="#6f86a0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)"/>
-<rect x="370" y="352" width="552" height="73" rx="10" fill="#e6f7f3" stroke="#77b9ac"/>
-<rect x="371" y="353" width="4" height="71" rx="2" fill="#77b9ac" stroke="none"/>
-<text x="385" y="373" font-size="12" font-weight="700" fill="#125c52" text-anchor="start" letter-spacing="0.8">WS1 11  /  RESIDUAL BRIDGE</text>
-<text x="385" y="399" font-size="20" font-weight="700" fill="#14253a" text-anchor="start" letter-spacing="0">mHC attention residual → MLP input</text>
-<rect x="42" y="450" width="32" height="21" rx="5" fill="#102640" stroke="none"/>
-<text x="58" y="465" font-size="12" font-weight="700" fill="#ffffff" text-anchor="middle" letter-spacing="0">B</text>
-<text x="85" y="465" font-size="14" font-weight="700" fill="#42566e" text-anchor="start" letter-spacing="1.15">FEEDFORWARD  /  SELECTED BY LAYER</text>
-<path d="M221 569H235V525H253" fill="none" stroke="#6f86a0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)"/>
-<path d="M221 598H235V628H253" fill="none" stroke="#6f86a0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)"/>
-<path d="M892 525H1120V564" fill="none" stroke="#6f86a0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)"/>
-<path d="M413 628H433" fill="none" stroke="#6f86a0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)"/>
-<path d="M594 628H614" fill="none" stroke="#6f86a0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)"/>
-<path d="M831 628H851" fill="none" stroke="#6f86a0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)"/>
-<path d="M1017 628H1040" fill="none" stroke="#6f86a0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)"/>
-<rect x="57" y="530" width="164" height="104" rx="10" fill="#edf2f8" stroke="#b6c8dc"/>
-<rect x="58" y="531" width="4" height="102" rx="2" fill="#b6c8dc" stroke="none"/>
-<text x="72" y="551" font-size="12" font-weight="700" fill="#2f4d6c" text-anchor="start" letter-spacing="0.8">SHARED INPUT</text>
-<text x="72" y="577" font-size="17" font-weight="700" fill="#14253a" text-anchor="start" letter-spacing="0">Packed rows</text>
-<text x="72" y="599" font-size="15" font-weight="400" fill="#42566e" text-anchor="start" letter-spacing="0">Global row IDs</text>
-<text x="72" y="619" font-size="15" font-weight="400" fill="#42566e" text-anchor="start" letter-spacing="0">Modality metadata</text>
-<rect x="253" y="501" width="639" height="48" rx="9" fill="#ebf3ff" stroke="#7ea7e2"/>
-<text x="266" y="530" font-size="13" font-weight="700" fill="#174985" text-anchor="start" letter-spacing="0.55">DENSE LAYERS 0, 1, 38, 39</text>
-<text x="497" y="531" font-size="18" font-weight="700" fill="#14253a" text-anchor="start" letter-spacing="0">WS1 10  /  Dense SwiGLU7</text>
-<text x="254" y="574" font-size="13" font-weight="700" fill="#553d88" text-anchor="start" letter-spacing="0.75">MOE LAYERS 2–37  ·  split/merge + shared experts (row 16)</text>
-<rect x="253" y="585" width="160" height="100" rx="10" fill="#f2edfc" stroke="#a698d6"/>
-<rect x="254" y="586" width="4" height="98" rx="2" fill="#a698d6" stroke="none"/>
-<text x="268" y="606" font-size="12" font-weight="700" fill="#553d88" text-anchor="start" letter-spacing="0.8">WS2 22</text>
-<text x="268" y="632" font-size="17" font-weight="700" fill="#14253a" text-anchor="start" letter-spacing="0">EP exchange</text>
-<text x="268" y="654" font-size="15" font-weight="400" fill="#42566e" text-anchor="start" letter-spacing="0">Shard by head</text>
-<text x="268" y="674" font-size="15" font-weight="400" fill="#42566e" text-anchor="start" letter-spacing="0">Pad 12 to 16 slots</text>
-<rect x="433" y="585" width="161" height="100" rx="10" fill="#ebf3ff" stroke="#7ea7e2"/>
-<rect x="434" y="586" width="4" height="98" rx="2" fill="#7ea7e2" stroke="none"/>
-<text x="448" y="606" font-size="12" font-weight="700" fill="#174985" text-anchor="start" letter-spacing="0.8">WS1 14</text>
-<text x="448" y="632" font-size="17" font-weight="700" fill="#14253a" text-anchor="start" letter-spacing="0">Route top-6</text>
-<text x="448" y="654" font-size="15" font-weight="400" fill="#42566e" text-anchor="start" letter-spacing="0">Biased selection</text>
-<text x="448" y="674" font-size="15" font-weight="400" fill="#42566e" text-anchor="start" letter-spacing="0">Unbiased weights</text>
-<rect x="614" y="585" width="217" height="100" rx="10" fill="#ebf3ff" stroke="#7ea7e2"/>
-<rect x="615" y="586" width="4" height="98" rx="2" fill="#7ea7e2" stroke="none"/>
-<text x="629" y="606" font-size="12" font-weight="700" fill="#174985" text-anchor="start" letter-spacing="0.8">WS1 15–16</text>
-<text x="629" y="632" font-size="17" font-weight="700" fill="#14253a" text-anchor="start" letter-spacing="0">Expert compute</text>
-<text x="629" y="654" font-size="15" font-weight="400" fill="#42566e" text-anchor="start" letter-spacing="0">SwiGLU7 + ordered sum</text>
-<text x="629" y="674" font-size="15" font-weight="400" fill="#42566e" text-anchor="start" letter-spacing="0">256 experts per head</text>
-<rect x="851" y="585" width="166" height="100" rx="10" fill="#f2edfc" stroke="#a698d6"/>
-<rect x="852" y="586" width="4" height="98" rx="2" fill="#a698d6" stroke="none"/>
-<text x="866" y="606" font-size="12" font-weight="700" fill="#553d88" text-anchor="start" letter-spacing="0.8">WS2 22</text>
-<text x="866" y="632" font-size="17" font-weight="700" fill="#14253a" text-anchor="start" letter-spacing="0">EP restore</text>
-<text x="866" y="654" font-size="15" font-weight="400" fill="#42566e" text-anchor="start" letter-spacing="0">Undo exchange</text>
-<text x="866" y="674" font-size="15" font-weight="400" fill="#42566e" text-anchor="start" letter-spacing="0">Drop dummy slots</text>
-<rect x="1040" y="564" width="164" height="121" rx="10" fill="#e6f7f3" stroke="#77b9ac"/>
-<rect x="1041" y="565" width="4" height="119" rx="2" fill="#77b9ac" stroke="none"/>
-<text x="1055" y="585" font-size="12" font-weight="700" fill="#125c52" text-anchor="start" letter-spacing="0.8">WS1 11</text>
-<text x="1055" y="611" font-size="17" font-weight="700" fill="#14253a" text-anchor="start" letter-spacing="0">mHC post</text>
-<text x="1055" y="633" font-size="15" font-weight="400" fill="#42566e" text-anchor="start" letter-spacing="0">Merge into the</text>
-<text x="1055" y="653" font-size="15" font-weight="400" fill="#42566e" text-anchor="start" letter-spacing="0">residual streams</text>
-<text x="1055" y="673" font-size="15" font-weight="400" fill="#42566e" text-anchor="start" letter-spacing="0">for the next layer</text>
-<rect x="42" y="718" width="1176" height="60" rx="10" fill="#edf2f8" stroke="#b6c8dc"/>
-<text x="59" y="743" font-size="13" font-weight="700" fill="#174985" text-anchor="start" letter-spacing="0.75">WS1</text>
-<text x="111" y="743" font-size="15" font-weight="400" fill="#14253a" text-anchor="start" letter-spacing="0">Qualify reference arithmetic, backward and batch invariance.</text>
-<text x="59" y="765" font-size="13" font-weight="700" fill="#553d88" text-anchor="start" letter-spacing="0.75">WS2</text>
-<text x="111" y="765" font-size="15" font-weight="400" fill="#14253a" text-anchor="start" letter-spacing="0">Qualify ownership, padding and reverse exchanges; preserve segment and global IDs.</text>
-</g>
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="808" viewBox="0 0 960 808"
+     role="img" aria-labelledby="title desc" font-family="Arial, Liberation Sans, DejaVu Sans, sans-serif">
+  <title id="title">Inside a MAGI-2 Preview block</title>
+  <desc id="desc">Packed attention uses forward and reverse context-parallel exchanges. Dense layers use modality-specific SwiGLU7. MoE layers split and merge the expert-head path and sum the routed, shared and modality-specific shared experts before mHC restoration.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="8" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0 0L8 4L0 8Z" fill="#475d73"/>
+    </marker>
+  </defs>
+  <rect x="0.5" y="0.5" width="959" height="807" rx="16" fill="#ffffff" stroke="#cad8e6"/>
+  <text x="32" y="45" font-size="30" fill="#152840" font-weight="700" text-anchor="start">Inside a MAGI-2 Preview block</text>
+  <text x="33" y="75" font-size="15" fill="#475d73" font-weight="400" text-anchor="start">WS1 operator boundaries and WS2 restoration paths</text>
+  <rect x="24" y="93" width="912" height="227" rx="12" fill="#e0edfc" stroke="#a8c7e4"/>
+  <text x="42" y="117" font-size="15" fill="#245983" font-weight="700" text-anchor="start">ATTENTION / ALL 40 LAYERS</text>
+  <rect x="24" y="329" width="912" height="368" rx="12" fill="#e7f6f1" stroke="#a5cdbf"/>
+  <text x="42" y="353" font-size="15" fill="#17665d" font-weight="700" text-anchor="start">FEEDFORWARD / PATH SELECTED BY LAYER</text>
+  <rect x="24" y="706" width="912" height="77" rx="12" fill="#f6f9fc" stroke="#cad8e6"/>
+  <text x="42" y="730" font-size="15" fill="#152840" font-weight="700" text-anchor="start">NUMERICAL AND OWNERSHIP CHECKS</text>
+  <rect x="305" y="365" width="613" height="239" rx="10" fill="#ffffff" stroke="#a5cdbf"/>
+  <text x="322" y="389" font-size="15" fill="#17665d" font-weight="700" text-anchor="start">Routed MoE and shared branches · 14–16, 22</text>
+  <path d="M246 167H266" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M470 167H490" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M694 167H714" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M816 208V226" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M714 267H694" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M490 267H470" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M266 267H246" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M144 308V321H33V402H42" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M246 278H254V324H603V365" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M488 436H513" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M679 436H704" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M787 472V499" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M704 539H679" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M513 539H488" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M165 480V627" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M405 580V627" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <g data-card="true">
+  <rect x="42" y="128" width="204" height="80" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+  <text x="55" y="150" font-size="15" fill="#152840" font-weight="700" text-anchor="start">mHC pre · 11</text>
+  <text x="55" y="168" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Four residual streams</text>
+  <text x="55" y="184" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Modality normalization</text>
+  </g>
+  <g data-card="true">
+  <rect x="266" y="128" width="204" height="80" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+  <text x="279" y="150" font-size="15" fill="#152840" font-weight="700" text-anchor="start">QKV and RoPE · 12</text>
+  <text x="279" y="168" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Q/K norm and positions</text>
+  <text x="279" y="184" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Per-modality at mm_layers</text>
+  </g>
+  <g data-card="true">
+  <rect x="490" y="128" width="204" height="80" rx="8" fill="#e7f6f1" stroke="#a5cdbf"/>
+  <text x="503" y="150" font-size="15" fill="#17665d" font-weight="700" text-anchor="start">CP exchange · 20</text>
+  <text x="503" y="168" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Ulysses token-to-head</text>
+  <text x="503" y="184" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Keep global logical IDs</text>
+  </g>
+  <g data-card="true">
+  <rect x="714" y="128" width="204" height="80" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+  <text x="727" y="150" font-size="15" fill="#152840" font-weight="700" text-anchor="start">Sink attention · 13</text>
+  <text x="727" y="168" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Variable-length segments</text>
+  <text x="727" y="184" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Learnable sinks and LSE</text>
+  </g>
+  <g data-card="true">
+  <rect x="714" y="226" width="204" height="82" rx="8" fill="#e7f6f1" stroke="#a5cdbf"/>
+  <text x="727" y="248" font-size="15" fill="#17665d" font-weight="700" text-anchor="start">CP restore · 20</text>
+  <text x="727" y="266" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Ulysses head-to-token</text>
+  <text x="727" y="282" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Restore packed order</text>
+  </g>
+  <g data-card="true">
+  <rect x="490" y="226" width="204" height="82" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+  <text x="503" y="248" font-size="15" fill="#152840" font-weight="700" text-anchor="start">Gate and project · 12</text>
+  <text x="503" y="266" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Query gate and output</text>
+  <text x="503" y="282" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Return to residual layout</text>
+  </g>
+  <g data-card="true">
+  <rect x="266" y="226" width="204" height="82" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+  <text x="279" y="248" font-size="15" fill="#152840" font-weight="700" text-anchor="start">mHC bridge · 11</text>
+  <text x="279" y="266" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Apply attention residual</text>
+  <text x="279" y="282" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Prepare the MLP input</text>
+  </g>
+  <g data-card="true">
+  <rect x="42" y="226" width="204" height="82" rx="8" fill="#e0edfc" stroke="#a8c7e4"/>
+  <text x="55" y="248" font-size="15" fill="#245983" font-weight="700" text-anchor="start">Layer selection</text>
+  <text x="55" y="266" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Dense: 0, 1, 38, 39</text>
+  <text x="55" y="282" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Routed MoE: 2–37</text>
+  </g>
+  <g data-card="true">
+  <rect x="42" y="365" width="246" height="115" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+  <text x="55" y="387" font-size="15" fill="#152840" font-weight="700" text-anchor="start">Dense layer · 10</text>
+  <text x="55" y="405" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Per-modality weights</text>
+  <text x="55" y="421" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Modality norm and projections</text>
+  <text x="55" y="437" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">FP32 interleaved SwiGLU7</text>
+  </g>
+  <g data-card="true">
+  <rect x="322" y="402" width="166" height="70" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+  <text x="335" y="424" font-size="15" fill="#152840" font-weight="700" text-anchor="start">Split projection</text>
+  <text x="335" y="442" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Project into 12</text>
+  <text x="335" y="458" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">expert-head inputs</text>
+  </g>
+  <g data-card="true">
+  <rect x="513" y="402" width="166" height="70" rx="8" fill="#e7f6f1" stroke="#a5cdbf"/>
+  <text x="526" y="424" font-size="15" fill="#17665d" font-weight="700" text-anchor="start">EP and top-6</text>
+  <text x="526" y="442" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Shard by head</text>
+  <text x="526" y="458" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Bias selects routes</text>
+  </g>
+  <g data-card="true">
+  <rect x="704" y="402" width="166" height="70" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+  <text x="717" y="424" font-size="15" fill="#152840" font-weight="700" text-anchor="start">Routed experts</text>
+  <text x="717" y="442" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">256 per head</text>
+  <text x="717" y="458" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">SwiGLU7 + slot sum</text>
+  </g>
+  <g data-card="true">
+  <rect x="704" y="499" width="166" height="81" rx="8" fill="#e7f6f1" stroke="#a5cdbf"/>
+  <text x="717" y="521" font-size="15" fill="#17665d" font-weight="700" text-anchor="start">Reverse EP</text>
+  <text x="717" y="539" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Restore head order</text>
+  <text x="717" y="555" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Drop dummy slots</text>
+  </g>
+  <g data-card="true">
+  <rect x="513" y="499" width="166" height="81" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+  <text x="526" y="521" font-size="15" fill="#152840" font-weight="700" text-anchor="start">Merge projection</text>
+  <text x="526" y="539" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Combine restored</text>
+  <text x="526" y="555" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">expert-head outputs</text>
+  </g>
+  <g data-card="true">
+  <rect x="322" y="499" width="166" height="81" rx="8" fill="#ffffff" stroke="#b6cadd"/>
+  <text x="335" y="521" font-size="15" fill="#152840" font-weight="700" text-anchor="start">Add shared paths</text>
+  <text x="335" y="539" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Global shared +</text>
+  <text x="335" y="555" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">modality shared</text>
+  </g>
+  <g data-card="true">
+  <rect x="42" y="627" width="876" height="55" rx="8" fill="#e0edfc" stroke="#a8c7e4"/>
+  <text x="55" y="649" font-size="15" fill="#245983" font-weight="700" text-anchor="start">mHC post · 11</text>
+  <text x="55" y="667" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Return the dense or MoE output to the residual streams in the original row order.</text>
+  </g>
+  <text x="42" y="753" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">SwiGLU7: FP32 · α 1.702 · clamp limit 7 · linear branch +1</text>
+  <text x="42" y="772" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Routing: gather unbiased scores, normalize and scale ×4.9 · EP8: 12 real heads in 16 slots</text>
 </svg>
