@@ -376,9 +376,18 @@ def unfuse_dsa_topk() -> None:
 
 # --------------------------------------------------------------------------- logp
 def _tp() -> tuple[int, int, Any]:
-    from sglang.srt.distributed import get_tp_group
+    """The ranks that hold the sampler's rows: SGLang's attention-TP group.
 
-    group = get_tp_group()
+    Under DP attention (``attn_tp < tp``) the logits processor scatters the full-vocab logits
+    back to each DP group's own rows, so DP groups sample different rows and only the
+    attention-TP ranks of one DP group share ``z``; merging over the whole TP group mixes
+    rows (the cross-rank preflight refuses it). Without DP attention the two groups are
+    the same ranks.
+    """
+    from sglang.srt.distributed import parallel_state as ps
+
+    getter = getattr(ps, "get_attn_tp_group", None) or ps.get_tp_group
+    group = getter()
     return int(group.rank_in_group), int(group.world_size), group.device_group
 
 
