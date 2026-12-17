@@ -99,7 +99,13 @@ def test_rollout_side_hf_qwen4_features_as_vllm_target() -> None:
     ensure_transformers_526()
     from transformers import Qwen4MoeVisionConfig, Qwen4MoeVisionModel
 
-    ours = load_qwen4_vision_vit(UPSTREAM, frozen=True, device="cpu", dtype=torch.float32)
+    ours = load_qwen4_vision_vit(
+        UPSTREAM,
+        frozen=True,
+        device="cpu",
+        dtype=torch.float32,
+        linear_backend="pytorch",
+    )
     cfg = Qwen4MoeVisionConfig(
         depth=27,
         hidden_size=1152,

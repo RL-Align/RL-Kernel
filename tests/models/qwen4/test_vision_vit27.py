@@ -37,6 +37,24 @@ UPSTREAM = Path(__file__).resolve().parents[3] / ".tmp_qwen4_upstream"
 HAS_WEIGHTS = (UPSTREAM / "model-00033-of-00033.safetensors").is_file()
 
 
+def _has_cuda_det_gemm() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    try:
+        from rl_engine.ops.gemm.det_gemm import DetGemmOp
+
+        return bool(getattr(DetGemmOp(), "has_hardware_op", False))
+    except Exception:
+        return False
+
+
+HAS_DET_GEMM = _has_cuda_det_gemm()
+REQUIRES_DET_GEMM = pytest.mark.skipif(
+    not HAS_DET_GEMM,
+    reason="CUDA DetGemmOp / compiled _C extension unavailable",
+)
+
+
 def test_vision_profile_matches_released_fixture() -> None:
     config = json.loads((FIXTURES / "config.json").read_text())
     spec = Qwen4VisionSpec.from_config_dict(config)
@@ -99,7 +117,7 @@ def test_pos_embed_interpolation_weights_sum_to_one() -> None:
 
 def test_embed_patches_rejects_short_batch_before_pos_add() -> None:
     """``grid_thw=[[1,2,2]]`` must not silently broadcast 1 patch → 4 tokens."""
-    vit = Qwen4VisionViT(depth=1, frozen=True).eval()
+    vit = Qwen4VisionViT(depth=1, frozen=True, linear_backend="pytorch").eval()
     grid = torch.tensor([[1, 2, 2]], dtype=torch.int32)
     assert expected_token_count(grid) == 4
     short = make_synthetic_pixel_values(grid, dtype=torch.float32)[:1]
@@ -132,13 +150,28 @@ def test_rotary_inv_freq_stays_fp32_after_module_bf16_cast() -> None:
     assert torch.equal(sin_a, sin_b)
 
     # Full ViT path used by weight load (`vit.to(dtype=bf16)`).
-    vit = Qwen4VisionViT(depth=1, frozen=True).to(dtype=torch.bfloat16)
+    vit = Qwen4VisionViT(depth=1, frozen=True, linear_backend="pytorch").to(
+        dtype=torch.bfloat16
+    )
     assert vit.rotary_emb.inv_freq.dtype == torch.float32
     assert torch.equal(vit.rotary_emb.inv_freq.cpu(), gold)
 
 
+def test_pos_embed_interp_weights_cast_to_embedding_dtype() -> None:
+    """BF16 embeddings must not multiply against lingering FP32 interp weights."""
+    vit = Qwen4VisionViT(depth=1, frozen=True, linear_backend="pytorch").to(
+        dtype=torch.bfloat16
+    )
+    grid = torch.tensor([[1, 4, 4]], dtype=torch.int32)
+    pixels = make_synthetic_pixel_values(grid, dtype=torch.bfloat16)
+    with torch.no_grad():
+        out = vit.embed_patches(pixels, grid)
+    assert out.dtype == torch.bfloat16
+    assert torch.isfinite(out.float()).all()
+
+
 def test_freeze_policy_explicit() -> None:
-    vit = Qwen4VisionViT(depth=1, frozen=True)
+    vit = Qwen4VisionViT(depth=1, frozen=True, linear_backend="pytorch")
     assert vit.frozen_policy is True
     assert vit.training is False
     assert all(not p.requires_grad for p in vit.parameters())
@@ -151,7 +184,7 @@ def test_freeze_policy_explicit() -> None:
 
 def test_single_block_forward_backward_shapes() -> None:
     torch.manual_seed(0)
-    vit = Qwen4VisionViT(depth=1, frozen=False)
+    vit = Qwen4VisionViT(depth=1, frozen=False, linear_backend="pytorch")
     grid = torch.tensor([[1, 4, 4]], dtype=torch.int32)
     pixels = make_synthetic_pixel_values(grid, dtype=torch.float32)
     out = vit(pixels, grid)
@@ -165,7 +198,7 @@ def test_single_block_forward_backward_shapes() -> None:
 def test_packing_invariance_two_images() -> None:
     """Packed [A|B] features equal running A and B alone (Axis-A)."""
     torch.manual_seed(1)
-    vit = Qwen4VisionViT(depth=2, frozen=True)
+    vit = Qwen4VisionViT(depth=2, frozen=True, linear_backend="pytorch")
     vit.eval()
     ga = torch.tensor([[1, 4, 4]], dtype=torch.int32)
     gb = torch.tensor([[1, 2, 2]], dtype=torch.int32)
@@ -187,7 +220,13 @@ def test_packing_invariance_two_images() -> None:
 @pytest.mark.skipif(not HAS_WEIGHTS, reason="Qwen4 vision safetensors missing")
 def test_load_released_weights_and_forward() -> None:
     assert len(visual_weight_map(UPSTREAM)) == 333
-    vit = load_qwen4_vision_vit(UPSTREAM, frozen=True, device="cpu", dtype=torch.bfloat16)
+    vit = load_qwen4_vision_vit(
+        UPSTREAM,
+        frozen=True,
+        device="cpu",
+        dtype=torch.bfloat16,
+        linear_backend="pytorch",
+    )
     assert vit.spec.depth == 27
     grid = torch.tensor([[1, 4, 4]], dtype=torch.int32)
     pixels = make_synthetic_pixel_values(grid, dtype=torch.bfloat16)
@@ -200,7 +239,13 @@ def test_load_released_weights_and_forward() -> None:
 
 @pytest.mark.skipif(not HAS_WEIGHTS, reason="Qwen4 vision safetensors missing")
 def test_per_layer_forward_finite_on_real_weights() -> None:
-    vit = load_qwen4_vision_vit(UPSTREAM, frozen=True, device="cpu", dtype=torch.float32)
+    vit = load_qwen4_vision_vit(
+        UPSTREAM,
+        frozen=True,
+        device="cpu",
+        dtype=torch.float32,
+        linear_backend="pytorch",
+    )
     grid = torch.tensor([[1, 4, 4]], dtype=torch.int32)
     pixels = make_synthetic_pixel_values(grid, dtype=torch.float32)
     embedded = vit.embed_patches(pixels, grid)
@@ -214,14 +259,19 @@ def test_per_layer_forward_finite_on_real_weights() -> None:
             prev = out
 
 
-def test_default_linear_backend_is_pytorch_for_hf_contract() -> None:
-    """Default path stays F.linear so float32 HF eager can stay bitwise."""
+def test_default_linear_backend_is_det_gemm_for_strict_path() -> None:
+    """Strict default is det-GEMM; HF gold opts into linear_backend='pytorch'."""
     vit = Qwen4VisionViT(depth=1, frozen=True)
-    assert vit.linear_backend == "pytorch"
+    assert vit.linear_backend == "det_gemm"
     linears = [
         m for m in vit.modules() if m.__class__.__name__ == "Qwen4VisionLinear"
     ]
-    assert linears and all(m.backend == "pytorch" for m in linears)
+    assert linears and all(m.backend == "det_gemm" for m in linears)
+    assert vit.patch_embed.linear_backend == "det_gemm"
+
+    gold = Qwen4VisionViT(depth=1, frozen=True, linear_backend="pytorch")
+    assert gold.linear_backend == "pytorch"
+    assert gold.patch_embed.linear_backend == "pytorch"
 
 
 def _k_tree_gemm_bf16(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
@@ -239,10 +289,11 @@ def _k_tree_gemm_bf16(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return reduce_range(0, a.size(1))
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for det-GEMM path")
+@REQUIRES_DET_GEMM
 def test_det_gemm_linear_matches_k_tree_and_backend() -> None:
-    """Projection-level: ViT QKV shape matches Triton/CUDA backend and K-tree gold."""
+    """Projection-level: ViT QKV shape matches CUDA DetGemmOp.linear and K-tree gold."""
     from rl_engine.models.qwen4.vision_vit import Qwen4VisionLinear
+    from rl_engine.ops.gemm.det_gemm import DetGemmOp
 
     torch.manual_seed(42)
     linear = Qwen4VisionLinear(1152, 3456, bias=True, backend="det_gemm")
@@ -251,31 +302,41 @@ def test_det_gemm_linear_matches_k_tree_and_backend() -> None:
     weight_t = linear.weight.t().contiguous()
     with torch.no_grad():
         got = linear(x)
-        # Resolve the same backend the module uses (DetGemmOp or Triton).
-        try:
-            from rl_engine.ops.gemm.det_gemm import DetGemmOp
-
-            backend = DetGemmOp()
-        except Exception:
-            from rl_engine.backends.shared.triton.gemm.det_gemm import TritonDetGemmOp
-
-            backend = TritonDetGemmOp()
-        via_op = backend(x, weight_t) + linear.bias
+        backend = DetGemmOp()
+        via_op = backend.linear(x, linear.weight) + linear.bias
         via_tree = _k_tree_gemm_bf16(x, weight_t) + linear.bias
     assert torch.equal(got, via_op)
     assert torch.equal(got, via_tree)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for det-GEMM path")
+def test_det_gemm_loader_refuses_triton_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Strict path must fail closed when CUDA DetGemmOp cannot be constructed."""
+    import rl_engine.models.qwen4.vision_vit as vit_mod
+    import rl_engine.ops.gemm.det_gemm as det_mod
+
+    monkeypatch.setattr(vit_mod, "_DET_GEMM_OP", None)
+    monkeypatch.setattr(vit_mod, "_DET_GEMM_BACKEND_ID", None)
+
+    class _Boom:
+        def __init__(self) -> None:
+            raise RuntimeError("compiled extension unavailable")
+
+    monkeypatch.setattr(det_mod, "DetGemmOp", _Boom)
+    with pytest.raises(RuntimeError, match="refusing Triton/non-strict fallback"):
+        vit_mod._load_det_gemm_op()
+
+
+@REQUIRES_DET_GEMM
 def test_det_gemm_linear_backend_packing_and_backward() -> None:
     """QW4-57 reuses det-GEMM for ViT projections (BF16 CUDA)."""
     torch.manual_seed(21)
     vit = (
-        Qwen4VisionViT(depth=1, frozen=False, linear_backend="det_gemm")
+        Qwen4VisionViT(depth=1, frozen=False)
         .to(device="cuda", dtype=torch.bfloat16)
         .train()
     )
     assert vit.linear_backend == "det_gemm"
+    assert vit.resolve_det_gemm_provenance()
     assert all(
         getattr(m, "backend", None) == "det_gemm"
         for m in vit.modules()
@@ -306,7 +367,7 @@ def test_det_gemm_linear_backend_packing_and_backward() -> None:
     assert any(g.abs().sum() > 0 for g in grads)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for det-GEMM path")
+@REQUIRES_DET_GEMM
 @pytest.mark.skipif(not HAS_WEIGHTS, reason="Qwen4 vision safetensors missing")
 def test_det_gemm_real_weights_bf16_packing() -> None:
     """Strict path: released BF16 weights + det-GEMM packing invariance on CUDA."""
@@ -315,9 +376,9 @@ def test_det_gemm_real_weights_bf16_packing() -> None:
         frozen=True,
         device="cuda",
         dtype=torch.bfloat16,
-        linear_backend="det_gemm",
     )
     assert vit.linear_backend == "det_gemm"
+    assert vit.resolve_det_gemm_provenance()
     ga = torch.tensor([[1, 4, 4]], dtype=torch.int32, device="cuda")
     gb = torch.tensor([[1, 2, 2]], dtype=torch.int32, device="cuda")
     pa = make_synthetic_pixel_values(ga, dtype=torch.bfloat16, device="cuda")
@@ -334,7 +395,7 @@ def test_det_gemm_real_weights_bf16_packing() -> None:
     assert torch.equal(out_p[16:], out_b)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for dual-path check")
+@REQUIRES_DET_GEMM
 def test_pytorch_and_det_gemm_are_distinct_contracts() -> None:
     """Document dual contract: default pytorch ≠ det_gemm at BF16 (expected)."""
     torch.manual_seed(9)
@@ -374,7 +435,8 @@ def test_rocm_track_smoke_or_inconclusive() -> None:
             "available; refuse a vacuous pass without a smoke forward."
         )
     # Minimal ROCm smoke when HIP + device are present: construct + one forward.
-    vit = Qwen4VisionViT(depth=1, frozen=True)
+    # Use pytorch here so the smoke does not require a CUDA DetGemmOp build on HIP.
+    vit = Qwen4VisionViT(depth=1, frozen=True, linear_backend="pytorch")
     grid = torch.tensor([[1, 4, 4]], dtype=torch.int32)
     pixels = make_synthetic_pixel_values(grid, dtype=torch.float32)
     vit = vit.to(device="cuda", dtype=torch.bfloat16)

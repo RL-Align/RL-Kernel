@@ -44,11 +44,15 @@ def _eager_attention(
     *,
     scaling: float,
 ) -> Tensor:
-    """HF ``eager_attention_forward`` for non-causal MHA (``[B,H,S,D]``)."""
-    scores = torch.matmul(query.float(), key.float().transpose(-1, -2)) * scaling
-    probs = torch.softmax(scores, dim=-1)
-    out = torch.matmul(probs, value.float())
-    return out.to(dtype=query.dtype).transpose(1, 2).contiguous()
+    """HF ``eager_attention_forward`` for non-causal MHA (``[B,H,S,D]``).
+
+    Dtype sequence matches Transformers: QK^T / P@V stay in the model dtype;
+    only softmax runs in fp32 and is cast back before the value matmul.
+    """
+    scores = torch.matmul(query, key.transpose(-1, -2)) * scaling
+    probs = torch.softmax(scores, dim=-1, dtype=torch.float32).to(dtype=query.dtype)
+    out = torch.matmul(probs, value)
+    return out.transpose(1, 2).contiguous()
 
 
 class Qwen4HfVisionAttention(nn.Module):
@@ -95,7 +99,8 @@ class Qwen4HfVisionBlock(nn.Module):
         self.norm1 = nn.LayerNorm(spec.hidden_size, eps=1e-6)
         self.norm2 = nn.LayerNorm(spec.hidden_size, eps=1e-6)
         self.attn = Qwen4HfVisionAttention(spec)
-        self.mlp = Qwen4VisionMLP(spec)
+        # HF-eager gold stays on F.linear; production ViT defaults to det-GEMM.
+        self.mlp = Qwen4VisionMLP(spec, linear_backend="pytorch")
 
     def forward(
         self,
@@ -142,7 +147,7 @@ class Qwen4HfVisionViT(nn.Module):
                 interpolation_mode=self.spec.interpolation_mode,
                 interpolation_align_corners=self.spec.interpolation_align_corners,
             )
-        self.patch_embed = Qwen4VisionPatchEmbed(self.spec)
+        self.patch_embed = Qwen4VisionPatchEmbed(self.spec, linear_backend="pytorch")
         self.pos_embed = nn.Embedding(self.spec.num_position_embeddings, self.spec.hidden_size)
         self.rotary_emb = Qwen4VisionRotaryEmbedding(self.spec)
         self.blocks = nn.ModuleList([Qwen4HfVisionBlock(self.spec) for _ in range(self.spec.depth)])
@@ -162,13 +167,15 @@ class Qwen4HfVisionViT(nn.Module):
             spatial_merge_size=self.spec.spatial_merge_size,
         )
         hidden = self.patch_embed(pixel_values)
-        pos = (self.pos_embed(interp_indices) * interp_weights[:, :, None]).sum(1)
+        emb = self.pos_embed(interp_indices)
+        weights = interp_weights.to(device=emb.device, dtype=emb.dtype)
+        pos = (emb * weights[:, :, None]).sum(1)
         if int(hidden.shape[0]) != int(pos.shape[0]):
             raise ValueError(
                 f"refusing to add positional embeddings: hidden has "
                 f"{int(hidden.shape[0])} tokens but positions have {int(pos.shape[0])}"
             )
-        hidden = hidden + pos.to(dtype=hidden.dtype)
+        hidden = hidden + pos
 
         cu_seqlens = vision_cu_seqlens(grid_thw)
         position_ids = vision_position_ids(grid_thw, self.spec.spatial_merge_size)

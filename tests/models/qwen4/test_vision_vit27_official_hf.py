@@ -66,7 +66,7 @@ def test_official_hf_random_weights_last_hidden_bitwise() -> None:
     torch.manual_seed(3)
     from rl_engine.models.qwen4.vision_vit import Qwen4VisionViT
 
-    ours = Qwen4VisionViT(depth=2, frozen=True).eval()
+    ours = Qwen4VisionViT(depth=2, frozen=True, linear_backend="pytorch").eval()
     hf = _official_vision_model(depth=2, dtype=torch.float32)
     # HF module includes merger; ours is pre-merger only.
     missing, unexpected = hf.load_state_dict(ours.state_dict(), strict=False)
@@ -84,7 +84,13 @@ def test_official_hf_random_weights_last_hidden_bitwise() -> None:
 
 @pytest.mark.skipif(not HAS_WEIGHTS, reason="Qwen4 vision safetensors missing")
 def test_official_hf_real_weights_float32_bitwise() -> None:
-    ours = load_qwen4_vision_vit(UPSTREAM, frozen=True, device="cpu", dtype=torch.float32)
+    ours = load_qwen4_vision_vit(
+        UPSTREAM,
+        frozen=True,
+        device="cpu",
+        dtype=torch.float32,
+        linear_backend="pytorch",
+    )
     hf = _official_vision_model(dtype=torch.float32)
     missing, unexpected = hf.load_state_dict(ours.state_dict(), strict=False)
     assert not unexpected
@@ -104,7 +110,14 @@ def test_gpu_real_weights_forward_and_packing() -> None:
     """CUDA track: real-weight forward + packing invariance on GPU."""
     from rl_engine.models.qwen4.vision_vit import Qwen4VisionViT
 
-    vit = load_qwen4_vision_vit(UPSTREAM, frozen=True, device="cuda", dtype=torch.float32)
+    # Float32 HF-gold path on GPU (strict det-GEMM is BF16-only).
+    vit = load_qwen4_vision_vit(
+        UPSTREAM,
+        frozen=True,
+        device="cuda",
+        dtype=torch.float32,
+        linear_backend="pytorch",
+    )
     ga = torch.tensor([[1, 4, 4]], dtype=torch.int32, device="cuda")
     gb = torch.tensor([[1, 2, 2]], dtype=torch.int32, device="cuda")
     pa = make_synthetic_pixel_values(ga, dtype=torch.float32, device="cuda")
@@ -119,7 +132,9 @@ def test_gpu_real_weights_forward_and_packing() -> None:
     assert torch.equal(out_p[16:], out_b)
 
     # Shallow random-weight GPU path also works (no checkpoint).
-    small = Qwen4VisionViT(depth=1, frozen=True).cuda().eval()
+    small = (
+        Qwen4VisionViT(depth=1, frozen=True, linear_backend="pytorch").cuda().eval()
+    )
     with torch.no_grad():
         out = small(pa, ga).last_hidden_state
     assert out.shape == (16, 1152)
@@ -129,7 +144,13 @@ def test_gpu_real_weights_forward_and_packing() -> None:
 @pytest.mark.skipif(not HAS_WEIGHTS, reason="Qwen4 vision safetensors missing")
 def test_official_hf_per_layer_real_weights_bitwise() -> None:
     """Each prefix of the 27-layer tower matches official HF eager (float32)."""
-    ours = load_qwen4_vision_vit(UPSTREAM, frozen=True, device="cpu", dtype=torch.float32)
+    ours = load_qwen4_vision_vit(
+        UPSTREAM,
+        frozen=True,
+        device="cpu",
+        dtype=torch.float32,
+        linear_backend="pytorch",
+    )
     hf = _official_vision_model(dtype=torch.float32)
     missing, unexpected = hf.load_state_dict(ours.state_dict(), strict=False)
     assert not unexpected
@@ -165,7 +186,7 @@ def test_official_hf_backward_grads_match(depth: int) -> None:
     torch.manual_seed(5 + depth)
     from rl_engine.models.qwen4.vision_vit import Qwen4VisionViT
 
-    ours = Qwen4VisionViT(depth=depth, frozen=False).train()
+    ours = Qwen4VisionViT(depth=depth, frozen=False, linear_backend="pytorch").train()
     hf = _official_vision_model(depth=depth, dtype=torch.float32).train()
     missing, unexpected = hf.load_state_dict(ours.state_dict(), strict=False)
     assert not unexpected

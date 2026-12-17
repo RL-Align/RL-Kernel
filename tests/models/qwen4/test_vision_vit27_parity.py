@@ -26,7 +26,8 @@ def _copy_vit_weights(dst: torch.nn.Module, src: torch.nn.Module) -> None:
 
 def test_hf_golden_single_image_bitwise_random_weights() -> None:
     torch.manual_seed(7)
-    ours = Qwen4VisionViT(depth=2, frozen=True).eval()
+    # HF-eager gold path: both sides on F.linear (strict default is det-GEMM).
+    ours = Qwen4VisionViT(depth=2, frozen=True, linear_backend="pytorch").eval()
     golden = Qwen4HfVisionViT(depth=2).eval()
     _copy_vit_weights(golden, ours)
 
@@ -49,7 +50,7 @@ def test_hf_golden_video_grid_close_random_weights() -> None:
     Single-image cases above remain bitwise.
     """
     torch.manual_seed(11)
-    ours = Qwen4VisionViT(depth=1, frozen=True).eval()
+    ours = Qwen4VisionViT(depth=1, frozen=True, linear_backend="pytorch").eval()
     golden = Qwen4HfVisionViT(depth=1).eval()
     _copy_vit_weights(golden, ours)
 
@@ -64,7 +65,13 @@ def test_hf_golden_video_grid_close_random_weights() -> None:
 
 @pytest.mark.skipif(not HAS_WEIGHTS, reason="Qwen4 vision safetensors missing")
 def test_hf_golden_real_weights_float32_bitwise() -> None:
-    ours = load_qwen4_vision_vit(UPSTREAM, frozen=True, device="cpu", dtype=torch.float32)
+    ours = load_qwen4_vision_vit(
+        UPSTREAM,
+        frozen=True,
+        device="cpu",
+        dtype=torch.float32,
+        linear_backend="pytorch",
+    )
     golden = Qwen4HfVisionViT().eval()
     _copy_vit_weights(golden, ours)
 
@@ -79,13 +86,46 @@ def test_hf_golden_real_weights_float32_bitwise() -> None:
 
 
 @pytest.mark.skipif(not HAS_WEIGHTS, reason="Qwen4 vision safetensors missing")
-def test_real_weights_bf16_forward_finite() -> None:
-    """Released checkpoint is BF16; strict arithmetic gate is the float32 test above.
+def test_hf_golden_bf16_dtype_contract_matches_production_pytorch() -> None:
+    """BF16 anchor: fixed HF-eager dtype path vs production pytorch backend.
 
-    NativeAttentionOp accumulates in BF16; the HF golden softmax is FP32, so a
-    27-layer BF16 compare is not the QW4-57 bitwise contract.
+    Softmax stays model-dtype (with fp32 probs); pos-emb interp weights cast to
+    the embedding dtype. This is the BF16 contract while vLLM tower parity is
+    still blocked on axial RoPE.
     """
-    ours = load_qwen4_vision_vit(UPSTREAM, frozen=True, device="cpu", dtype=torch.bfloat16)
+    ours = load_qwen4_vision_vit(
+        UPSTREAM,
+        frozen=True,
+        device="cpu",
+        dtype=torch.bfloat16,
+        linear_backend="pytorch",
+    )
+    golden = Qwen4HfVisionViT().to(dtype=torch.bfloat16).eval()
+    _copy_vit_weights(golden, ours)
+    grid = torch.tensor([[1, 4, 4]], dtype=torch.int32)
+    pixels = make_synthetic_pixel_values(grid, dtype=torch.bfloat16)
+    with torch.no_grad():
+        out_ours = ours(pixels, grid).last_hidden_state
+        out_hf = golden(pixels, grid)
+    assert out_ours.dtype == torch.bfloat16
+    assert out_ours.shape == out_hf.shape
+    assert torch.equal(out_ours, out_hf)
+
+
+@pytest.mark.skipif(not HAS_WEIGHTS, reason="Qwen4 vision safetensors missing")
+def test_real_weights_bf16_forward_finite() -> None:
+    """Released checkpoint is BF16; CPU fixture uses pytorch backend.
+
+    NativeAttentionOp accumulates in BF16; the strict CUDA gate is the det-GEMM
+    packing test. This check only asserts finiteness on the gold dtype path.
+    """
+    ours = load_qwen4_vision_vit(
+        UPSTREAM,
+        frozen=True,
+        device="cpu",
+        dtype=torch.bfloat16,
+        linear_backend="pytorch",
+    )
     grid = torch.tensor([[1, 4, 4]], dtype=torch.int32)
     pixels = make_synthetic_pixel_values(grid, dtype=torch.bfloat16)
     with torch.no_grad():

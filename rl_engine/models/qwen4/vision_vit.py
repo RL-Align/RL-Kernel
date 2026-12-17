@@ -5,29 +5,27 @@
 Topology matches Hugging Face ``Qwen4MoeVisionModel`` up to (but not including)
 the 2×2 merger / projector, which is QW4-58:
 
-  Conv3d patch embed (T=2, P=16) → learned pos-emb 2304 with bilinear
-  interpolation → 27 × (LN → attn → residual → LN → MLP → residual).
+  Flattened patch embed (Conv3d weight layout, linear forward; T=2, P=16)
+  → learned pos-emb 2304 with bilinear interpolation
+  → 27 × (LN → attn → residual → LN → MLP → residual).
 
 Attention uses the reused deterministic attention *semantics*
 (``NativeAttentionOp``): the CUDA SM90 kernel on main is fixed at head dim
 128, while this ViT uses head dim 72 (1152/16), so the shared PyTorch
-deterministic reference is the strict path here.
+deterministic reference is the attention path here.
 
-Linears default to ``F.linear`` (``linear_backend="pytorch"``) so float32 HF
-eager parity stays bitwise. Set ``linear_backend="det_gemm"`` to route every
-QKV / out-proj / MLP matmul through the reused deterministic GEMM stack
-(CUDA ``DetGemmOp`` when the extension is present, otherwise Triton
-``TritonDetGemmOp``). Det-GEMM is BF16 + CUDA only; it is the WS1 arithmetic
-path, not the HF float32 gold path.
+Strict default is ``linear_backend="det_gemm"`` (RFC §5.1): every QKV /
+out-proj / MLP / patch-embed matmul goes through CUDA ``DetGemmOp``. There is
+**no** silent Triton fallback — missing ``_C`` fails closed. Keep
+``linear_backend="pytorch"`` (``F.linear``) only as the HF-eager gold path.
 
-Freeze policy is explicit: ``frozen=True`` (default) puts the module in eval
-mode and disables ``requires_grad`` on every parameter.
+Det-GEMM is BF16 + CUDA only. Freeze policy is explicit: ``frozen=True``
+(default) puts the module in eval mode and disables ``requires_grad``.
 """
 
 from __future__ import annotations
 
 import math
-import warnings
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
@@ -53,44 +51,43 @@ def _gelu_pytorch_tanh(x: Tensor) -> Tensor:
 
 
 _DET_GEMM_OP: Any | None = None
-_DET_GEMM_FALLBACK_WARNED = False
+_DET_GEMM_BACKEND_ID: str | None = None
 
 
 def _load_det_gemm_op() -> Any:
-    """Prefer the compiled CUDA op; fall back to the Triton contract path.
+    """Load CUDA ``DetGemmOp`` only; refuse Triton / non-strict fallbacks.
 
-    Cached process-wide: a 27-layer ViT has O(100) linears; constructing
-    ``DetGemmOp`` (and warning) once per linear would spam and re-probe the
-    extension on every first forward.
+    Cached process-wide: a 27-layer ViT has O(100) linears; constructing the
+    op once per linear would re-probe the extension on every first forward.
     """
-    global _DET_GEMM_OP, _DET_GEMM_FALLBACK_WARNED
+    global _DET_GEMM_OP, _DET_GEMM_BACKEND_ID
     if _DET_GEMM_OP is not None:
         return _DET_GEMM_OP
     try:
-        from rl_engine.ops.gemm.det_gemm import DetGemmOp
+        from rl_engine.ops.gemm.det_gemm import DetGemmOp, det_gemm_backend_id
 
-        _DET_GEMM_OP = DetGemmOp()
-        return _DET_GEMM_OP
-    except (ImportError, OSError, RuntimeError) as cuda_exc:
-        try:
-            from rl_engine.backends.shared.triton.gemm.det_gemm import TritonDetGemmOp
-        except Exception as triton_exc:
-            raise RuntimeError(
-                "neither CUDA DetGemmOp nor TritonDetGemmOp is available"
-            ) from triton_exc
-        if not _DET_GEMM_FALLBACK_WARNED:
-            # Surface a mis-built / unavailable CUDA extension instead of silent drop.
-            warnings.warn(
-                f"CUDA DetGemmOp unavailable ({cuda_exc!r}); using TritonDetGemmOp",
-                stacklevel=2,
-            )
-            _DET_GEMM_FALLBACK_WARNED = True
-        _DET_GEMM_OP = TritonDetGemmOp()
-        return _DET_GEMM_OP
+        op = DetGemmOp()
+    except Exception as cuda_exc:
+        raise RuntimeError(
+            "linear_backend='det_gemm' requires CUDA DetGemmOp with a compiled "
+            "extension; refusing Triton/non-strict fallback"
+        ) from cuda_exc
+    if not getattr(op, "has_hardware_op", False):
+        raise RuntimeError(
+            "DetGemmOp constructed without has_hardware_op; refusing non-strict path"
+        )
+    _DET_GEMM_OP = op
+    _DET_GEMM_BACKEND_ID = det_gemm_backend_id()
+    return _DET_GEMM_OP
+
+
+def det_gemm_provenance_id() -> str | None:
+    """Return the resolved det-GEMM backend id after the first strict load."""
+    return _DET_GEMM_BACKEND_ID
 
 
 class Qwen4VisionLinear(nn.Module):
-    """Dense projection with optional reused det-GEMM (QW4-57 / §5.1)."""
+    """Dense projection with reused det-GEMM (QW4-57 / §5.1) or HF-gold F.linear."""
 
     def __init__(
         self,
@@ -98,7 +95,7 @@ class Qwen4VisionLinear(nn.Module):
         out_features: int,
         *,
         bias: bool = True,
-        backend: LinearBackend = "pytorch",
+        backend: LinearBackend = "det_gemm",
     ) -> None:
         super().__init__()
         if backend not in ("pytorch", "det_gemm"):
@@ -126,20 +123,12 @@ class Qwen4VisionLinear(nn.Module):
             )
         if flat.device.type != "cuda":
             raise RuntimeError(
-                "linear_backend='det_gemm' requires CUDA (DetGemmOp / TritonDetGemmOp)"
+                "linear_backend='det_gemm' requires CUDA DetGemmOp (no CPU/Triton path)"
             )
         if self._det_op is None:
             self._det_op = _load_det_gemm_op()
-        weight = self.weight
-        # Prefer native-weight linear when the CUDA op exposes it.
-        linear = getattr(self._det_op, "linear", None)
-        if callable(linear) and getattr(self._det_op, "has_hardware_op", False):
-            out = linear(flat, weight)
-        else:
-            # Triton path: BF16 K-tree contract (same gold as ``deterministic_gemm_triton``).
-            # Do not use forward_accum_fp32 — that keeps an FP32 public value and
-            # diverges from the WS1 BF16 leaf/merge gold.
-            out = self._det_op(flat, weight.t().contiguous())
+        # Native-weight linear only — never materialize weight.T / Triton K-tree.
+        out = self._det_op.linear(flat, self.weight)
         if self.bias is not None:
             out = out + self.bias.to(dtype=out.dtype)
         return out
@@ -217,9 +206,25 @@ class Qwen4VisionRotaryEmbedding(nn.Module):
 
 
 class Qwen4VisionPatchEmbed(nn.Module):
-    def __init__(self, spec: Qwen4VisionSpec) -> None:
+    """Patch embed keeping HF Conv3d weight layout; forward is flattened linear.
+
+    Input is already packed as ``[seq, C*T*P*P]``. A stride=kernel Conv3d is
+    algebraically a linear over that last dim; the strict path routes that
+    matmul through det-GEMM (same contract as vLLM's conv3d→linear fold).
+    """
+
+    def __init__(
+        self,
+        spec: Qwen4VisionSpec,
+        *,
+        linear_backend: LinearBackend = "det_gemm",
+    ) -> None:
         super().__init__()
+        if linear_backend not in ("pytorch", "det_gemm"):
+            raise ValueError(f"unsupported linear backend {linear_backend!r}")
+        self.linear_backend: LinearBackend = linear_backend
         kernel = (spec.temporal_patch_size, spec.patch_size, spec.patch_size)
+        # Keep ``proj.weight`` as 5-D so HF ``patch_embed.proj.*`` state_dict loads.
         self.proj = nn.Conv3d(
             spec.in_channels,
             spec.hidden_size,
@@ -227,18 +232,36 @@ class Qwen4VisionPatchEmbed(nn.Module):
             stride=kernel,
             bias=True,
         )
+        self._det_op: Any | None = None
+
+    def _weight_2d(self) -> Tensor:
+        weight = self.proj.weight
+        return weight.view(weight.shape[0], -1)
 
     def forward(self, hidden_states: Tensor) -> Tensor:
         # hidden_states: [seq, C*T*P*P] packed patches
         weight = self.proj.weight
-        x = hidden_states.view(
-            -1,
-            weight.shape[1],
-            weight.shape[2],
-            weight.shape[3],
-            weight.shape[4],
-        )
-        return self.proj(x.to(dtype=weight.dtype)).view(-1, weight.shape[0])
+        bias = self.proj.bias
+        x = hidden_states.to(dtype=weight.dtype)
+        w2d = self._weight_2d()
+        if self.linear_backend == "pytorch":
+            return F.linear(x, w2d, bias)
+        if x.dtype != torch.bfloat16:
+            raise TypeError(
+                "linear_backend='det_gemm' patch embed requires bfloat16; "
+                f"got {x.dtype}"
+            )
+        if x.device.type != "cuda":
+            raise RuntimeError(
+                "linear_backend='det_gemm' patch embed requires CUDA DetGemmOp"
+            )
+        if self._det_op is None:
+            self._det_op = _load_det_gemm_op()
+        flat = x.reshape(-1, w2d.shape[1])
+        out = self._det_op.linear(flat, w2d.contiguous())
+        if bias is not None:
+            out = out + bias.to(dtype=out.dtype)
+        return out
 
 
 class Qwen4VisionMLP(nn.Module):
@@ -246,7 +269,7 @@ class Qwen4VisionMLP(nn.Module):
         self,
         spec: Qwen4VisionSpec,
         *,
-        linear_backend: LinearBackend = "pytorch",
+        linear_backend: LinearBackend = "det_gemm",
     ) -> None:
         super().__init__()
         if spec.hidden_act != "gelu_pytorch_tanh":
@@ -275,7 +298,7 @@ class Qwen4VisionAttention(nn.Module):
         spec: Qwen4VisionSpec,
         *,
         attention_backend: AttentionBackend = "native_deterministic",
-        linear_backend: LinearBackend = "pytorch",
+        linear_backend: LinearBackend = "det_gemm",
     ) -> None:
         super().__init__()
         self.num_heads = spec.num_heads
@@ -345,7 +368,7 @@ class Qwen4VisionBlock(nn.Module):
         spec: Qwen4VisionSpec,
         *,
         attention_backend: AttentionBackend = "native_deterministic",
-        linear_backend: LinearBackend = "pytorch",
+        linear_backend: LinearBackend = "det_gemm",
     ) -> None:
         super().__init__()
         self.norm1 = nn.LayerNorm(spec.hidden_size, eps=1e-6)
@@ -399,7 +422,7 @@ class Qwen4VisionViT(nn.Module):
         *,
         frozen: bool = True,
         attention_backend: AttentionBackend = "native_deterministic",
-        linear_backend: LinearBackend = "pytorch",
+        linear_backend: LinearBackend = "det_gemm",
         depth: int | None = None,
     ) -> None:
         super().__init__()
@@ -409,8 +432,13 @@ class Qwen4VisionViT(nn.Module):
                 raise ValueError(f"depth must be in [1, {self.spec.depth}], got {depth}")
             # Shorter stack for ablations / per-layer bring-up; other dims stay pinned.
             self.spec = replace(self.spec, depth=depth)
+        if linear_backend not in ("pytorch", "det_gemm"):
+            raise ValueError(f"unsupported linear backend {linear_backend!r}")
         self.linear_backend: LinearBackend = linear_backend
-        self.patch_embed = Qwen4VisionPatchEmbed(self.spec)
+        self.det_gemm_backend_id: str | None = None
+        self.patch_embed = Qwen4VisionPatchEmbed(
+            self.spec, linear_backend=linear_backend
+        )
         self.pos_embed = nn.Embedding(self.spec.num_position_embeddings, self.spec.hidden_size)
         self.rotary_emb = Qwen4VisionRotaryEmbedding(self.spec)
         self.blocks = nn.ModuleList(
@@ -425,6 +453,19 @@ class Qwen4VisionViT(nn.Module):
         )
         self.frozen_policy = bool(frozen)
         self.apply_freeze_policy(self.frozen_policy)
+
+    def resolve_det_gemm_provenance(self) -> str:
+        """Fail-closed load of DetGemmOp; record backend id for WS1 provenance."""
+        if self.linear_backend != "det_gemm":
+            raise RuntimeError(
+                "resolve_det_gemm_provenance requires linear_backend='det_gemm'"
+            )
+        _load_det_gemm_op()
+        backend_id = det_gemm_provenance_id()
+        if not backend_id:
+            raise RuntimeError("det-GEMM backend id missing after DetGemmOp load")
+        self.det_gemm_backend_id = backend_id
+        return backend_id
 
     def apply_freeze_policy(self, frozen: bool) -> None:
         """Explicit frozen / trainable contract for QW4-57 validation."""
@@ -465,18 +506,34 @@ class Qwen4VisionViT(nn.Module):
                 f"interpolated position rows {int(interp_indices.shape[0])} != "
                 f"expected token count {expected}"
             )
-        hidden = self.patch_embed(pixel_values)
+        # Per-image patch embed so packed == solo under cuBLAS heuristics and
+        # under det-GEMM (same discipline as the attention / block loops).
+        lengths = [
+            int(t) * int(h) * int(w) for t, h, w in grid_thw.tolist()
+        ]
+        if sum(lengths) != expected:
+            raise ValueError(
+                f"grid_thw token lengths {lengths} do not sum to expected {expected}"
+            )
+        hidden = torch.cat(
+            [self.patch_embed(chunk) for chunk in torch.split(pixel_values, lengths, dim=0)],
+            dim=0,
+        )
         if int(hidden.shape[0]) != expected:
             raise ValueError(
                 f"patch_embed produced {int(hidden.shape[0])} tokens, expected {expected}"
             )
-        pos = (self.pos_embed(interp_indices) * interp_weights[:, :, None]).sum(1)
+        # Match Qwen3-VL HF/vLLM: cast interpolation weights to the embedding dtype
+        # before the multiply (do not leave FP32 weights against BF16 embeddings).
+        emb = self.pos_embed(interp_indices)
+        weights = interp_weights.to(device=emb.device, dtype=emb.dtype)
+        pos = (emb * weights[:, :, None]).sum(1)
         if int(pos.shape[0]) != int(hidden.shape[0]):
             raise ValueError(
                 f"refusing to add positional embeddings: hidden has "
                 f"{int(hidden.shape[0])} tokens but positions have {int(pos.shape[0])}"
             )
-        return hidden + pos.to(dtype=hidden.dtype)
+        return hidden + pos
     def forward_layers(
         self,
         hidden_states: Tensor,

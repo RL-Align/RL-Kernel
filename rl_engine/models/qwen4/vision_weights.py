@@ -80,9 +80,12 @@ def load_qwen4_vision_vit(
     frozen: bool = True,
     device: torch.device | str = "cpu",
     dtype: torch.dtype | None = torch.bfloat16,
-    linear_backend: LinearBackend = "pytorch",
+    linear_backend: LinearBackend = "det_gemm",
 ) -> Qwen4VisionViT:
     """Construct (or fill) a ViT and load released BF16 vision weights.
+
+    Default ``linear_backend`` is ``det_gemm`` (strict WS1 path). Pass
+    ``linear_backend="pytorch"`` for the HF-eager float32 gold / CPU fixtures.
 
     When ``module`` is supplied, its dtype is preserved; ``dtype`` only applies
     to the internally constructed module (callers that build an fp32 module for
