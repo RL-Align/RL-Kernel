@@ -31,6 +31,7 @@ from tests.integrations.orchestrators.areal.outcome.test_outcome_launcher import
 pytestmark = pytest.mark.unit
 
 ROUND1 = Path(__file__).parent / "fixtures" / "round1"
+PILOT = Path(__file__).parent / "fixtures" / "pilot_a_seed3"
 REAL_EXECUTE = launcher.execute
 GRAPH_ARGS = '{"optimization_level":0,"compilation_config":"FULL_DECODE_ONLY"}'
 
@@ -167,15 +168,15 @@ def test_cuda_graph_mode_is_a_matched_control_inside_the_worker_env(inputs, monk
     assert result["mismatched_controls"] == ["cuda_graph_mode"]
 
 
-def _finish(run_dir: Path, fixture: str) -> None:
+def _finish(run_dir: Path, fixture: str, root: Path = ROUND1) -> None:
     (run_dir / "launch").mkdir(parents=True, exist_ok=True)
-    shutil.copy(ROUND1 / fixture / "stats.jsonl", run_dir / "launch" / "stats.jsonl")
+    shutil.copy(root / fixture / "stats.jsonl", run_dir / "launch" / "stats.jsonl")
     (run_dir / "launch" / "run.json").write_text(json.dumps({"returncode": 0, "status": "exited"}))
 
 
 def test_launch_runs_then_gates_and_rechecks(inputs, monkeypatch):
     out, rest = inputs
-    rest = [*rest, "--steps", "10"]  # the round-1 fixtures have 10 updates
+    rest = [*rest, "--steps", "10"]  # the round-1 and pilot fixtures have 10 updates
     from rl_engine.integrations.orchestrators.areal.experiments.outcome import run_arm
 
     assert run_arm.main(["--arm", "B0", "--run-id", "b0", "--out", str(out), "--dry-run",
@@ -186,7 +187,7 @@ def test_launch_runs_then_gates_and_rechecks(inputs, monkeypatch):
         if kwargs.get("dry_run"):
             return REAL_EXECUTE(plan, **kwargs)
         launcher.write_plan(plan)
-        _finish(plan.arm_dir.parent, "Y2-async-rlk-round1")
+        _finish(plan.arm_dir.parent, "pilot_a-B1-s3", PILOT)  # a complete strict run
         return {"status": "exited", "returncode": 0}
 
     monkeypatch.setattr(launcher, "execute", fake_execute)

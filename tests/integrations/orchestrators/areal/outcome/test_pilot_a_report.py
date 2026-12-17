@@ -200,11 +200,16 @@ def test_round1_fixtures_through_capture(view, tmp_path):
     ratio = pilot["step_breakdown_ratio_b1_over_b0"]
     assert ratio["step"] == pytest.approx(20.90 / 16.52, abs=0.01)  # published 1.26-1.27x
     assert ratio["train_step"] > 1.0  # strict training path is slower
-    assert pilot["arms"]["B1"]["consistency"]["verdict"] == "PASS"
+    # Round-1 stats predate the non-finite, mixed-sequence and maximum counters: zero
+    # same-version mismatches, but the gate fails as not measured, and the report says so.
+    gate = pilot["arms"]["B1"]["consistency"]
+    assert gate["verdict"] == "FAIL" and gate["same_version_mismatch"] == 0
+    assert any("nonfinite_tokens not measured" in p for p in gate["problems"])
+    assert "B1 same-version zero-mismatch gate: FAIL" in pilot["problems"]
     assert pilot["arms"]["B0"]["consistency"]["same_version_mismatch_rate"] > 0.5
     lag0 = {a: pilot["arms"][a]["realized_staleness"]["lag0_fraction"] for a in ("B0", "B1")}
     assert 0.35 < lag0["B0"] < 0.45 and 0.35 < lag0["B1"] < 0.45
-    # no evaluations in the fixtures: no target, no decision, kept as a problem-free report
+    # no evaluations in the fixtures: no target, no decision
     assert pilot["decision_row"]["steps_ratio"] is None
     assert any("matched-controls check: missing" in p for p in pilot["problems"])
 

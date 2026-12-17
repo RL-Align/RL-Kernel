@@ -12,10 +12,18 @@ mode every one of them must agree bitwise. The prototype's actor stats
 Gate (``expect="strict"``), all must hold:
 
 - every update has the consistency counts (a run without them was not measured);
+- every update measured the gate's other counters: the non-finite count, the mixed-version
+  sequence population, its mismatch count whenever that population is non-empty, and the
+  same-version maximum |delta logp| whenever the update has same-version tokens. A counter
+  that is absent was not measured and one that is not a finite number is invalid; neither is
+  read as zero. The prototype's stats write every count on every update, zero included, and
+  the maximum only for a non-empty population (``stats.record``), so a complete run has them
+  all. Older stats without these counters (the round-1 runs) fail strict as not measured:
+  there is no legacy pass;
 - at least ``min_same_version_tokens`` same-version tokens over the run (not vacuous: in async
   runs every other update can be all lag-1);
 - zero same-version mismatching tokens, zero in mixed-version sequences, zero non-finite
-  differences, and a zero maximum same-version |delta logp| where it is logged;
+  differences, and a zero maximum same-version |delta logp|;
 - no RL-Kernel readback reports a fallback (strict fails closed; readbacks are optional, the
   workers write them at exit).
 
@@ -57,6 +65,15 @@ COUNTS = {
 MAXIMA = {"same_version_abs_diff_max": "same_version_logp_abs_diff/max"}
 # The counts without which a row was not measured.
 REQUIRED = ("same_version_tokens", "same_version_mismatch")
+# Strict-gate evidence a measured row must also carry, each with the population it needs: always,
+# or only when that population count is positive (a maximum over an empty set is not logged).
+GATE_EVIDENCE: dict[str, str | None] = {
+    "nonfinite_tokens": None,
+    "mixed_seq_same_version_tokens": None,
+    "mixed_seq_same_version_mismatch": "mixed_seq_same_version_tokens",
+    "same_version_abs_diff_max": "same_version_tokens",
+}
+KEYS = {**COUNTS, **MAXIMA}
 EXPECTATIONS = ("strict", "observe")
 DEFAULT_MIN_SAME_VERSION_TOKENS = 1
 
@@ -69,8 +86,27 @@ def _number(value: Any) -> float | None:
 
 def row_counts(stats: Mapping[str, Any]) -> dict[str, float | None]:
     out: dict[str, float | None] = {}
-    for name, key in {**COUNTS, **MAXIMA}.items():
+    for name, key in KEYS.items():
         out[name] = _number(stats.get(PREFIX + key))
+    return out
+
+
+def missing_evidence(
+    stats: Mapping[str, Any], counts: Mapping[str, float | None]
+) -> dict[str, str]:
+    """Gate evidence a measured row lacks: name -> ``"missing"`` or ``"invalid"``.
+
+    A needed counter is missing when its key is absent and invalid when its value is not a finite
+    number. A conditional counter is needed when its population count is positive, or unknown.
+    """
+
+    out: dict[str, str] = {}
+    for name, population in GATE_EVIDENCE.items():
+        present = PREFIX + KEYS[name] in stats
+        if present and counts[name] is None:
+            out[name] = "invalid"  # invalid whenever it is there, needed or not
+        elif not present and (population is None or counts[population] != 0):
+            out[name] = "missing"
     return out
 
 
@@ -112,14 +148,18 @@ def evaluate(
     totals: dict[str, float] = {name: 0.0 for name in COUNTS}
     maxima: dict[str, float | None] = {name: None for name in MAXIMA}
     unmeasured: list[int] = []
+    incomplete: dict[str, dict[str, list[int]]] = {}
     first_mismatch: int | None = None
     steps_with_same_version = 0
     for row in rows:
         updates = int(row["global_step"]) + 1
-        counts = row_counts(row.get("stats", {}))
+        stats = row.get("stats", {})
+        counts = row_counts(stats)
         if any(counts[name] is None for name in REQUIRED):
             unmeasured.append(updates)
             continue
+        for name, status in missing_evidence(stats, counts).items():
+            incomplete.setdefault(name, {}).setdefault(status, []).append(updates)
         for name in COUNTS:
             totals[name] += counts[name] or 0.0
         for name in MAXIMA:
@@ -142,6 +182,7 @@ def evaluate(
         "updates": len(rows),
         "updates_with_same_version_tokens": steps_with_same_version,
         "unmeasured_updates": unmeasured,
+        "incomplete_evidence": incomplete,
         **totals,
         **maxima,
         "same_version_mismatch_rate": totals["same_version_mismatch"] / same if same else None,
@@ -157,6 +198,10 @@ def evaluate(
             problems.append("no stats rows")
         if unmeasured:
             problems.append(f"updates without consistency counts: {unmeasured[:10]}")
+        for name, by_status in incomplete.items():
+            for status, steps in by_status.items():
+                what = "not measured" if status == "missing" else "not a finite number"
+                problems.append(f"{name} {what} on {len(steps)} updates: {steps[:10]}")
         if same < min_same_version_tokens:
             problems.append(
                 f"{same:.0f} same-version tokens (< {min_same_version_tokens}): gate is vacuous"
