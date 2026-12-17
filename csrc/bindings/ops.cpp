@@ -79,7 +79,21 @@ torch::Tensor linear_logp_logits_bf16_to_dlogits(torch::Tensor logits,
                                                  torch::Tensor lse,
                                                  int64_t vocab_start_index);
 // RoPE (rotate-half) apply for SM90; cos/sin precomputed fp32, sin_sign = +1 fwd / -1 bwd.
-torch::Tensor rope_apply_sm90(torch::Tensor x, torch::Tensor cos, torch::Tensor sin, double sin_sign);
+// seq_len/heads default to 0 (1-D positions table indexing); both > 0 select the
+// [batch, head, seq] row -> [batch, seq] table mapping.
+torch::Tensor rope_apply_sm90(torch::Tensor x,
+                              torch::Tensor cos,
+                              torch::Tensor sin,
+                              double sin_sign,
+                              int64_t seq_len,
+                              int64_t heads);
+std::vector<torch::Tensor> rope_build_cos_sin(torch::Tensor positions, torch::Tensor inv_freq);
+torch::Tensor rope_apply_sm90_inline(torch::Tensor x,
+                                     torch::Tensor positions,
+                                     torch::Tensor inv_freq,
+                                     double sin_sign,
+                                     int64_t seq_len,
+                                     int64_t heads);
 torch::Tensor embedding_sm90_forward(torch::Tensor token_ids, torch::Tensor weight);
 torch::Tensor embedding_sm90_forward_fp32(torch::Tensor token_ids, torch::Tensor weight);
 torch::Tensor lm_head_sm90_forward(torch::Tensor hidden,
@@ -908,7 +922,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("linear_logp_logits_bf16_to_dlogits", &linear_logp_logits_bf16_to_dlogits,
           "Build bf16 dlogits from bf16 logits and fp32 lse");
     // RoPE rotate-half apply, SM90 (forward and backward share the kernel via sin_sign)
-    m.def("rope_apply_sm90", &rope_apply_sm90, "RoPE rotate-half apply (GPT-NeoX), SM90");
+    m.def("rope_apply_sm90", &rope_apply_sm90, "RoPE rotate-half apply (GPT-NeoX), SM90",
+          py::arg("x"), py::arg("cos"), py::arg("sin"), py::arg("sin_sign"),
+          py::arg("seq_len") = 0, py::arg("heads") = 0);
+  m.def("rope_build_cos_sin", &rope_build_cos_sin,
+        "Fused fp32 RoPE cos/sin builder (angle = float(pos) * inv_freq)");
+  m.def("rope_apply_sm90_inline", &rope_apply_sm90_inline,
+        "RoPE rotate-half apply with inline fp32 cos/sin build (SM90)",
+        py::arg("x"), py::arg("positions"), py::arg("inv_freq"), py::arg("sin_sign"),
+        py::arg("seq_len") = 0, py::arg("heads") = 0);
     m.def("embedding_sm90_forward", &embedding_sm90_forward,
           "Single-card SM90 batch-invariant embedding forward");
     m.def("embedding_sm90_forward_fp32", &embedding_sm90_forward_fp32,
