@@ -283,8 +283,6 @@ def _worker(
                         order=order,
                         max_workspace_bytes=max_workspace_bytes,
                     )
-                    prov = coll.provenance(spec, message_bytes=4096 * 2)
-
                     # 1. Chunked vs CPU golden oracle bitwise check on BF16 tensor
                     gen = torch.Generator().manual_seed(20260563)
                     all_leaves_cpu = torch.randn(
@@ -299,6 +297,9 @@ def _worker(
                         for r in range(tp_size)
                     ]
                     local_input = rank_inputs_cpu[g_rank].to(device=device)
+                    prov = coll.provenance(
+                        spec, message_bytes=local_input.numel() * local_input.element_size()
+                    )
                     out = coll.all_reduce(local_input, spec=spec)
                     expected_cpu = _standalone_fixed_tree_reduce(
                         torch.stack(rank_inputs_cpu, dim=0), order=order

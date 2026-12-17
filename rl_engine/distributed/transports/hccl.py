@@ -230,8 +230,11 @@ def _validate_cp_partial_shapes(
         raise CollectiveContractError("partial out and lse must be on the same device")
     if lse_part.dtype != torch.float32:
         raise CollectiveContractError(f"CP attention merge requires fp32 lse; got {lse_part.dtype}")
-    if out_part.dim() < 2:
-        raise CollectiveContractError("partial out must have at least 2 dimensions")
+    if out_part.dim() != 4:
+        raise CollectiveContractError(
+            f"partial out must be 4-D [B, Hq, Sq, D]; got {out_part.dim()}-D "
+            f"shape {tuple(out_part.shape)}"
+        )
     if lse_part.shape != out_part.shape[:-1]:
         raise CollectiveContractError(
             f"lse shape {tuple(lse_part.shape)} must match out.shape[:-1] "
@@ -566,7 +569,7 @@ class AscendDeterministicCollective:
         else:
             self._exchange_and_validate_meta(init_exc)
 
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._closed = False
         self._handle = id(self)
         self._workspace: torch.Tensor | None = None
@@ -1178,27 +1181,29 @@ class AscendDeterministicCollective:
                 validate_signature=validate_signature,
                 is_many=True,
             )
-        assert resolved_order is not None
-        # Clone only inputs whose byte range overlaps a caller-provided output
-        # before iteration 0 so writing outs[i] cannot corrupt later inputs[j].
-        safe_inputs = (
-            tuple(
-                inp.clone() if any(_tensors_overlap(inp, out_t) for out_t in outs_seq) else inp
-                for inp in inputs_seq
+            assert resolved_order is not None
+            # Clone only inputs whose byte range overlaps a caller-provided output
+            # before iteration 0 so writing outs[i] cannot corrupt later inputs[j].
+            safe_inputs = (
+                tuple(
+                    inp.clone()
+                    if any(_tensors_overlap(inp, out_t) for out_t in outs_seq)
+                    else inp
+                    for inp in inputs_seq
+                )
+                if outs_seq is not None
+                else inputs_seq
             )
-            if outs_seq is not None
-            else inputs_seq
-        )
-        return tuple(
-            self.reduce_scatter(
-                value,
-                out=None if outs_seq is None else outs_seq[idx],
-                order=resolved_order,
-                _count_call=False,
-                _already_validated=True,
+            return tuple(
+                self.reduce_scatter(
+                    value,
+                    out=None if outs_seq is None else outs_seq[idx],
+                    order=resolved_order,
+                    _count_call=False,
+                    _already_validated=True,
+                )
+                for idx, value in enumerate(safe_inputs)
             )
-            for idx, value in enumerate(safe_inputs)
-        )
 
     def all_gather(
         self,
@@ -1359,23 +1364,25 @@ class AscendDeterministicCollective:
                 validate_signature=validate_signature,
                 is_many=True,
             )
-        safe_inputs = (
-            tuple(
-                inp.clone() if any(_tensors_overlap(inp, out_t) for out_t in outs_seq) else inp
-                for inp in inputs_seq
+            safe_inputs = (
+                tuple(
+                    inp.clone()
+                    if any(_tensors_overlap(inp, out_t) for out_t in outs_seq)
+                    else inp
+                    for inp in inputs_seq
+                )
+                if outs_seq is not None
+                else inputs_seq
             )
-            if outs_seq is not None
-            else inputs_seq
-        )
-        return tuple(
-            self.all_gather(
-                value,
-                out=None if outs_seq is None else outs_seq[idx],
-                _count_call=False,
-                _already_validated=True,
+            return tuple(
+                self.all_gather(
+                    value,
+                    out=None if outs_seq is None else outs_seq[idx],
+                    _count_call=False,
+                    _already_validated=True,
+                )
+                for idx, value in enumerate(safe_inputs)
             )
-            for idx, value in enumerate(safe_inputs)
-        )
 
     def all_reduce_order_free(
         self,
@@ -1564,22 +1571,21 @@ class AscendDeterministicCollective:
                 local_exc,
                 validate_signature=validate_signature,
             )
-
-        block_indices: list[int | None] = [None] * self.world_size
-        dist.all_gather_object(block_indices, global_block_index, group=self.group)
-        if any(idx is None for idx in block_indices):
-            raise RuntimeError("failed to exchange CP global_block_index metadata")
-        gathered_out = self.all_gather(
-            local_out.unsqueeze(0), _count_call=False, _already_validated=True
-        )
-        gathered_lse = self.all_gather(
-            local_lse.unsqueeze(0), _count_call=False, _already_validated=True
-        )
-        partials = [
-            (int(block_indices[r]), gathered_out[r], gathered_lse[r])  # type: ignore[arg-type]
-            for r in range(self.world_size)
-        ]
-        return merge_cp_attention_partials_ordered(partials, output_dtype=local_out.dtype)
+            block_indices: list[int | None] = [None] * self.world_size
+            dist.all_gather_object(block_indices, global_block_index, group=self.group)
+            if any(idx is None for idx in block_indices):
+                raise RuntimeError("failed to exchange CP global_block_index metadata")
+            gathered_out = self.all_gather(
+                local_out.unsqueeze(0), _count_call=False, _already_validated=True
+            )
+            gathered_lse = self.all_gather(
+                local_lse.unsqueeze(0), _count_call=False, _already_validated=True
+            )
+            partials = [
+                (int(block_indices[r]), gathered_out[r], gathered_lse[r])  # type: ignore[arg-type]
+                for r in range(self.world_size)
+            ]
+            return merge_cp_attention_partials_ordered(partials, output_dtype=local_out.dtype)
 
     # ------------------------------------------------------------------ #
     # Internal transport & folding

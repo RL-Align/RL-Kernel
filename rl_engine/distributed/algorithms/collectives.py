@@ -877,7 +877,8 @@ class DeterministicCollective:
             raise ValueError("out must have the same shape as input")
         if not output.is_contiguous():
             raise ValueError("out must be contiguous")
-        _resolve_hccl_attr("_validate_writable_out_tensor")(output, "out")
+        if self._backend == "npu":
+            _resolve_hccl_attr("_validate_writable_out_tensor")(output, "out")
 
     def _validate_sharded_output(
         self,
@@ -895,7 +896,8 @@ class DeterministicCollective:
             raise ValueError(f"out must have shape {output_shape}, got {tuple(output.shape)}")
         if not output.is_contiguous():
             raise ValueError("out must be contiguous")
-        _resolve_hccl_attr("_validate_writable_out_tensor")(output, "out")
+        if self._backend == "npu":
+            _resolve_hccl_attr("_validate_writable_out_tensor")(output, "out")
 
     def _validate_matching_signature(
         self,
