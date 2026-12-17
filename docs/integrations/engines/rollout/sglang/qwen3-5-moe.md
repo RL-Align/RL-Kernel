@@ -226,21 +226,36 @@ The captured rows go to `rank<r>-target-logprobs.jsonl`.
 
 ## Interface with Task 44 (miles orchestrator)
 
-Task 44 (#698/#714/#715, open) installs the plan through miles' `custom_megatron_init_path` for
-Megatron. It does not reach SGLang engine processes and defines no `sglang` framework name; its PR
-bodies leave that to Task 46. The SGLang side is therefore defined here:
+Task 44 (#698 merged; #714/#715 open) installs the plan through miles' `custom_megatron_init_path`
+for Megatron. It does not reach SGLang engine processes and defines no `sglang` framework name;
+its PR bodies leave that to Task 46. The SGLang side is therefore defined here:
 
 - **Configuration.** `SGLangRolloutConfig(mode, readback_dir, capture_logprobs, shadow,
-  allow_untested)` is passed as environment variables (`to_environment()` /
-  `from_environment()`). The orchestrator sets them in the SGLang engine actor's environment, and
-  SGLang's scheduler and TP children inherit them. An unset or `off` mode installs nothing and
-  writes nothing, which is Task 44's "disabled does nothing" rule.
+  allow_untested, modules)` is passed as environment variables (`to_environment()` /
+  `from_environment()`; `modules` is `RL_KERNEL_SGLANG_MODULES`, a comma list, empty for every
+  module). The orchestrator sets them in the SGLang engine actor's environment, and SGLang's
+  scheduler and TP children inherit them. An unset or `off` mode installs nothing and writes
+  nothing, which is Task 44's "disabled does nothing" rule.
 - **Installation.** No miles import is needed. The SGLang entry point does the install in every TP
   worker, including remote engines, as long as RL-Kernel is importable there.
-- **Plan mapping (proposed, for when #698 lands).** For a module in `IntegrationPlan`, the rollout
-  side `R` maps to `partial`/`strict` with that module's families bound. The mapping is
-  `attention` → full-attention families, `ffn` → MoE families and `logp` → `target_logprob`. All
-  `P` maps to `observe`. Task 44's `FrameworkName` gains `"sglang"` then.
+- **Plan mapping.** `SGLangRolloutConfig.from_miles_config(MilesConfig)` reads the rollout side of
+  each module's case in the merged `IntegrationPlan`:
+
+  | Rollout side of the plan | Mode | Bound |
+  | --- | --- | --- |
+  | integration disabled | none (`None`) | nothing; no hook, no files |
+  | every module production (`P/P`, `R/P`) | `observe` | the target-logprob capture only |
+  | some modules RL-Kernel (`P/R`, `R/R`) | `partial` | those modules' families |
+  | every module RL-Kernel | `partial`, or `strict` with `strict=True` | every family |
+
+  The modules' families (`MODULE_FAMILIES`) are `attention` → RoPE, QK norm, full attention,
+  attention gate and the GDN families; `ffn` → router, experts, shared expert and MoE combine;
+  `logp` → lm_head and the target logprob. A family of an unselected module stays SGLang's and is
+  reported `native by plan`. Embedding, residual norm, projection and the TP reduction belong to
+  no module and are bound only when every module is. `strict` with any module left production is
+  refused. The capture changes no numerics, so it runs in every mode. The readback directory
+  follows the miles config, including an explicit disable. Task 44's `FrameworkName` still has
+  no `"sglang"`; nothing in miles sets these variables on the engine actors yet.
 - **Readback location.** Readbacks go to the `sglang/` subdirectory so they do not collide with
   Task 44's `<framework>-<target>-<pid>.json` audit records.
 

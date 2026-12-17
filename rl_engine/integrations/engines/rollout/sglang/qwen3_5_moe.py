@@ -151,6 +151,21 @@ FAMILIES: dict[str, Family] = {
     )
 }
 GDN_FAMILIES = ("gdn_conv", "gdn_gating", "gdn_recurrence", "gdn_state")
+# The families each module of an ``IntegrationPlan`` (RFC #642 Task 44) covers on the rollout side.
+# A ``modules`` selection binds only these; families outside every module (embedding,
+# residual_norm, projection, tp_reduction) are bound only when every module is selected.
+MODULE_FAMILIES: dict[str, tuple[str, ...]] = {
+    "attention": (
+        "rope",
+        "qk_norm",
+        "full_attention",
+        "attention_gate",
+        *GDN_FAMILIES,
+        "gdn_output_norm",
+    ),
+    "ffn": ("router", "experts", "shared_expert", "moe_combine"),
+    "logp": ("lm_head", "target_logprob"),
+}
 
 
 def _gdn_ops() -> Any:
@@ -726,6 +741,7 @@ class Qwen35MoeSGLangHandle:
     overrides: list[str] = field(default_factory=list)
     shadow: dict[str, dict[str, Any]] = field(default_factory=dict)
     capture: Any = None
+    modules: tuple[str, ...] | None = None
     _restore: list[tuple[Any, str, Any]] = field(default_factory=list)
 
     @property
@@ -781,6 +797,7 @@ class Qwen35MoeSGLangHandle:
             "contract": CONTRACT,
             "engine": ENGINE,
             "mode": self.mode,
+            "modules": None if self.modules is None else list(self.modules),
             "strict": self.mode == "strict",
             "tp": self.tp,
             "sglang": self.identity,
@@ -827,16 +844,30 @@ def install_qwen3_5_moe_sglang(
     rope_op: Any = None,
     linear_backend: Any = None,
     gdn_ops: Any = None,
+    modules: Iterable[str] | None = None,
 ) -> Qwen35MoeSGLangHandle:
     """Install the adapter on SGLang's ``Qwen3_5MoeForConditionalGeneration`` in one TP worker.
 
     Every refusal is collected first and raised in one error before any forward changes.
     ``capture`` is a :class:`~.logprob_capture.TargetLogprobCapture` (or ``None``); the caller
-    (``srt_plugin``) wires its sampler hook.
+    (``srt_plugin``) wires its sampler hook. ``modules`` limits binding to the families of those
+    :data:`MODULE_FAMILIES` modules (``None``: every family); the rest stay native by plan, and
+    ``strict`` refuses a limited selection. The capture changes no numerics and is kept either way.
     """
 
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
+    selected = None if modules is None else frozenset(m.strip().lower() for m in modules)
+    if selected is not None:
+        unknown = sorted(selected - set(MODULE_FAMILIES))
+        if unknown:
+            raise ValueError(
+                f"unknown modules {unknown}; expected some of {sorted(MODULE_FAMILIES)}"
+            )
+        if mode == "strict" and selected != set(MODULE_FAMILIES):
+            raise ValueError(
+                f"strict mode binds every module; got modules {sorted(selected)} (use partial)"
+            )
     identity = sglang_identity()
     refusals: list[str] = []
     source = source_refusal(identity)
@@ -849,15 +880,24 @@ def install_qwen3_5_moe_sglang(
     gdn_ops = GDN_OPS if gdn_ops is None else gdn_ops
     if mode != "observe" and gdn_ops is not None:
         bind |= set(GDN_FAMILIES)
-        if linear_backend is None:
-            refusals.append("GDN binding needs SGLang's linear-attention backend (its state pool)")
     else:
         bind -= set(GDN_FAMILIES)
+    planned_native: dict[str, str] = {}
+    if selected is not None and selected != set(MODULE_FAMILIES):
+        allowed = {name for module in selected for name in MODULE_FAMILIES[module]}
+        for module in sorted(set(MODULE_FAMILIES) - selected):
+            for name in MODULE_FAMILIES[module]:
+                if name in bind and name != "target_logprob":
+                    planned_native[name] = f"native by plan ({module} rollout = production)"
+        bind &= allowed | {"target_logprob"}
+    if set(GDN_FAMILIES) & bind and linear_backend is None:
+        refusals.append("GDN binding needs SGLang's linear-attention backend (its state pool)")
     if server_args is not None:
         refusals += check_server_args(server_args, tp=tp, bind=bind)
     found = discover(model, tp=tp, bind=bind)
     refusals += found.problems
     unbound = unbound_families(found.sites, tp=tp, bind=bind)
+    unbound.update({name: why for name, why in planned_native.items() if name in unbound})
     if mode == "strict" and unbound:
         refusals.append(
             "strict mode needs an RL-Kernel operator for every family; unbound: "
@@ -874,6 +914,7 @@ def install_qwen3_5_moe_sglang(
         unbound=unbound,
         engine=dict(engine or {}),
         capture=capture,
+        modules=None if selected is None else tuple(sorted(selected)),
     )
     if source is not None:
         handle.overrides.append(f"allow_untested: {source}")
@@ -896,12 +937,12 @@ def install_qwen3_5_moe_sglang(
         }
     try:
         if set(GDN_FAMILIES) <= bind:
-            modules = {
+            gdn_namespaces = {
                 sys.modules[type(layer.linear_attn).__module__]
                 for _, kind, layer in found.layers
                 if kind == "linear"
             }
-            for namespace in modules:
+            for namespace in gdn_namespaces:
                 if hasattr(namespace, "_gdn_decode_fused_proj_conv"):
                     handle._set(namespace, "_gdn_decode_fused_proj_conv", False)
                     handle.overrides.append(

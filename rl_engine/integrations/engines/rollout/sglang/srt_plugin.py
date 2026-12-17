@@ -46,6 +46,7 @@ READBACK_ENV = "RL_KERNEL_SGLANG_READBACK_DIR"
 CAPTURE_ENV = "RL_KERNEL_SGLANG_CAPTURE_LOGPROBS"
 SHADOW_ENV = "RL_KERNEL_SGLANG_SHADOW"
 UNTESTED_ENV = "RL_KERNEL_SGLANG_ALLOW_UNTESTED"
+MODULES_ENV = "RL_KERNEL_SGLANG_MODULES"
 TARGET = "sglang.srt.managers.tp_worker.TpModelWorker.init_attention_backends"
 HANDLE = "rl_kernel_sglang_handle"
 _OFF = {"", "0", "off", "false", "no", "none"}
@@ -73,12 +74,27 @@ class SGLangRolloutConfig:
     capture_logprobs: bool = True
     shadow: bool = False
     allow_untested: bool = False
+    # ``None`` binds every module; otherwise only these :data:`adapter.MODULE_FAMILIES` modules.
+    modules: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         if self.mode not in adapter.MODES:
             raise ValueError(f"mode must be one of {adapter.MODES}, got {self.mode!r}")
         if self.mode == "strict" and self.allow_untested:
             raise ValueError("allow_untested is refused in strict mode")
+        if self.modules is not None:
+            modules = tuple(sorted({m.strip().lower() for m in self.modules}))
+            unknown = sorted(set(modules) - set(adapter.MODULE_FAMILIES))
+            if unknown or not modules:
+                raise ValueError(
+                    f"modules must be a non-empty subset of {sorted(adapter.MODULE_FAMILIES)}, "
+                    f"got {list(self.modules)!r}"
+                )
+            if self.mode == "observe":
+                raise ValueError("observe binds no module; modules needs partial or strict")
+            if self.mode == "strict" and set(modules) != set(adapter.MODULE_FAMILIES):
+                raise ValueError("strict mode binds every module; use partial for a subset")
+            object.__setattr__(self, "modules", modules)
 
     @classmethod
     def from_environment(cls, env: Mapping[str, str] | None = None) -> SGLangRolloutConfig | None:
@@ -89,12 +105,19 @@ class SGLangRolloutConfig:
         if mode in _OFF:
             return None
         readback = env.get(READBACK_ENV, "").strip() or None
+        modules_raw = env.get(MODULES_ENV, "").strip()
+        modules = (
+            tuple(m for m in (part.strip() for part in modules_raw.split(",")) if m)
+            if modules_raw
+            else None
+        )
         return cls(
             mode=mode,
             readback_dir=readback,
             capture_logprobs=_flag(env, CAPTURE_ENV, True),
             shadow=_flag(env, SHADOW_ENV, False),
             allow_untested=_flag(env, UNTESTED_ENV, False),
+            modules=modules,
         )
 
     def to_environment(self) -> dict[str, str]:
@@ -106,7 +129,64 @@ class SGLangRolloutConfig:
             CAPTURE_ENV: "1" if self.capture_logprobs else "0",
             SHADOW_ENV: "1" if self.shadow else "0",
             UNTESTED_ENV: "1" if self.allow_untested else "0",
+            MODULES_ENV: "" if self.modules is None else ",".join(self.modules),
         }
+
+    @classmethod
+    def from_miles_config(
+        cls,
+        config: Any,
+        *,
+        strict: bool = False,
+        capture_logprobs: bool = True,
+        shadow: bool = False,
+        allow_untested: bool = False,
+    ) -> SGLangRolloutConfig | None:
+        """The rollout side of a miles integration config (RFC #642 Task 44, ``MilesConfig``).
+
+        * integration disabled: ``None`` (the adapter installs nothing and writes nothing);
+        * every module production on the rollout side (``P/P``, ``R/P``): ``observe``, the
+          independent target-logprob capture only, SGLang's numerics unchanged;
+        * some modules RL-Kernel on the rollout side (``P/R``, ``R/R``): ``partial`` with only
+          those modules bound;
+        * every module RL-Kernel on the rollout side: ``partial``, or ``strict`` when ``strict``.
+
+        ``strict`` with a plan that keeps any module production on the rollout side is refused.
+        The readback directory follows the miles config, so an explicitly disabled readback stays
+        disabled here.
+        """
+
+        from rl_engine.runtime.plan import Implementation
+
+        if not config.enabled:
+            return None
+        rollout = {
+            module: config.plan.implementation_for(module, "rollout")
+            for module in adapter.MODULE_FAMILIES
+        }
+        selected = tuple(m for m, impl in rollout.items() if impl is Implementation.RL_KERNEL)
+        everything = len(selected) == len(adapter.MODULE_FAMILIES)
+        if strict and not everything:
+            native = sorted(set(adapter.MODULE_FAMILIES) - set(selected))
+            raise ValueError(
+                f"strict rollout needs every module RL-Kernel on the rollout side; production: "
+                f"{native}"
+            )
+        if not selected:
+            mode, modules = "observe", None
+        elif everything:
+            mode, modules = ("strict" if strict else "partial"), None
+        else:
+            mode, modules = "partial", selected
+        readback = None if config.readback_disabled else config.readback_dir
+        return cls(
+            mode=mode,
+            readback_dir=readback,
+            capture_logprobs=capture_logprobs,
+            shadow=shadow,
+            allow_untested=allow_untested,
+            modules=modules,
+        )
 
 
 def register_sglang_srt_plugin() -> None:
@@ -209,6 +289,7 @@ def install_in_model_runner(model_runner: Any, config: SGLangRolloutConfig | Non
             capture=capture,
             shadow=config.shadow,
             engine=engine,
+            modules=config.modules,
             linear_backend=getattr(
                 getattr(model_runner, "attn_backend", None), "linear_attn_backend", None
             ),
@@ -218,6 +299,7 @@ def install_in_model_runner(model_runner: Any, config: SGLangRolloutConfig | Non
             refused = {
                 "contract": adapter.CONTRACT,
                 "mode": config.mode,
+                "modules": None if config.modules is None else list(config.modules),
                 "tp": tp,
                 "refused": str(error),
                 "sglang": adapter.sglang_identity(),

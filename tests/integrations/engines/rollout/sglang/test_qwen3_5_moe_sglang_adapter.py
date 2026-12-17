@@ -1029,3 +1029,100 @@ def test_bound_gdn_request_is_batch_invariant_on_gpu(phase):
         )
     ]
     assert differ == [], f"{phase}: request 0 differs alone vs in a batch at steps {differ}"
+
+
+# -- miles plan mapping (RFC #642 Task 44) -------------------------------------------------------
+
+
+def _miles(enabled=True, readback_dir="/r", readback_disabled=False, **cases):
+    from rl_engine.integrations.orchestrators.miles.config import MilesConfig
+    from rl_engine.runtime.plan import IntegrationPlan
+
+    return MilesConfig(
+        enabled=enabled,
+        plan=IntegrationPlan.from_case_ids(**cases),
+        readback_dir=readback_dir,
+        readback_disabled=readback_disabled,
+    )
+
+
+def test_module_families_are_known_and_disjoint():
+    names = [name for families in adapter.MODULE_FAMILIES.values() for name in families]
+    assert len(names) == len(set(names))
+    assert set(names) <= set(adapter.FAMILIES)
+    assert set(adapter.GDN_FAMILIES) <= set(adapter.MODULE_FAMILIES["attention"])
+
+
+def test_partial_with_modules_binds_only_the_selected_modules():
+    site = "model.layers.3.forward_prepare_cuda_fused"
+    handle = _install(_model(), mode="partial", modules=["logp"])
+    assert handle.implementations[site] != adapter.BOUND_FAMILIES["rope"]
+    assert handle.unbound["rope"] == "native by plan (attention rollout = production)"
+    assert handle.report()["modules"] == ["logp"]
+    handle.remove()
+    handle = _install(_model(), mode="partial", modules=["attention"])
+    assert handle.implementations[site] == adapter.BOUND_FAMILIES["rope"]
+    assert "rope" not in handle.unbound
+    handle.remove()
+    handle = _install(_model(), mode="partial")
+    assert handle.report()["modules"] is None
+    handle.remove()
+
+
+def test_modules_without_attention_never_bind_gdn():
+    # No linear-attention backend or radix-cache setting: GDN stays native, so neither is needed.
+    handle = _install(_model(), mode="partial", gdn_ops=_FakeGDNOps(), modules=["ffn"])
+    assert handle.unbound["gdn_recurrence"] == "native by plan (attention rollout = production)"
+    assert globals()["_gdn_decode_fused_proj_conv"] is True
+    handle.remove()
+
+
+def test_module_selection_is_checked_before_any_change():
+    model = _model()
+    with pytest.raises(ValueError, match="unknown modules"):
+        _install(model, mode="partial", modules=["mlp"])
+    with pytest.raises(ValueError, match="strict mode binds every module"):
+        _install(model, mode="strict", modules=["logp"])
+
+
+def test_plugin_config_modules_round_trip_and_checks():
+    config = plugin.SGLangRolloutConfig(mode="partial", modules=("logp", "attention"))
+    assert config.modules == ("attention", "logp")
+    env = config.to_environment()
+    assert env[plugin.MODULES_ENV] == "attention,logp"
+    assert plugin.SGLangRolloutConfig.from_environment(env) == config
+    every = plugin.SGLangRolloutConfig(mode="partial")
+    assert every.to_environment()[plugin.MODULES_ENV] == ""
+    assert plugin.SGLangRolloutConfig.from_environment(every.to_environment()) == every
+    with pytest.raises(ValueError, match="non-empty subset"):
+        plugin.SGLangRolloutConfig(mode="partial", modules=("mlp",))
+    with pytest.raises(ValueError, match="observe binds no module"):
+        plugin.SGLangRolloutConfig(mode="observe", modules=("logp",))
+    with pytest.raises(ValueError, match="strict mode binds every module"):
+        plugin.SGLangRolloutConfig(mode="strict", modules=("logp",))
+
+
+@pytest.mark.parametrize(
+    ("cases", "mode", "modules"),
+    [
+        ({}, "observe", None),
+        ({"attention": "R/P", "ffn": "R/P", "logp": "R/P"}, "observe", None),
+        ({"logp": "P/R"}, "partial", ("logp",)),
+        ({"attention": "R/R", "logp": "P/R"}, "partial", ("attention", "logp")),
+        ({"attention": "R/R", "ffn": "P/R", "logp": "R/R"}, "partial", None),
+    ],
+)
+def test_miles_plan_maps_the_rollout_side(cases, mode, modules):
+    config = plugin.SGLangRolloutConfig.from_miles_config(_miles(**cases))
+    assert (config.mode, config.modules, config.readback_dir) == (mode, modules, "/r")
+    assert plugin.SGLangRolloutConfig.from_environment(config.to_environment()) == config
+
+
+def test_miles_plan_disabled_strict_and_readback():
+    assert plugin.SGLangRolloutConfig.from_miles_config(_miles(enabled=False)) is None
+    every = _miles(attention="R/R", ffn="R/R", logp="R/R")
+    assert plugin.SGLangRolloutConfig.from_miles_config(every, strict=True).mode == "strict"
+    with pytest.raises(ValueError, match=r"production: \['attention', 'ffn'\]"):
+        plugin.SGLangRolloutConfig.from_miles_config(_miles(logp="P/R"), strict=True)
+    off = _miles(readback_dir=None, readback_disabled=True, logp="P/R")
+    assert plugin.SGLangRolloutConfig.from_miles_config(off).readback_dir is None
