@@ -3,6 +3,7 @@
 
 import asyncio
 import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -84,3 +85,16 @@ def test_completed_step_survives_interruption(hooks, tmp_path, monkeypatch):
         trainer.fit(None)
     assert trainer._nvml.result()
     assert json.loads(trainer.journal.read_text()) == trainer.measurements["steps"][0]
+
+
+def test_actor_replay_requires_verl_dispatch(hooks):
+    from verl.workers.config.engine import EngineRouterReplayConfig, VeOmniEngineConfig
+
+    cfg = VeOmniEngineConfig(router_replay=EngineRouterReplayConfig(mode="R3"))
+    worker = SimpleNamespace(
+        actor=SimpleNamespace(engine=SimpleNamespace(engine_config=cfg)),
+        enable_routing_replay=False,
+    )
+    assert hooks._actor_settings(worker)["router_replay"] == "disabled"
+    worker.enable_routing_replay = True
+    assert hooks._actor_settings(worker)["router_replay"] == "R3"

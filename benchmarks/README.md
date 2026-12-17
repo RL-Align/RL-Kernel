@@ -56,6 +56,11 @@ Provide the shared inputs in `config.json` for each run.
   `environment` (driver, clocks, toolchain and libraries)
 - `sampling` and `grpo` with the resolved recipe, seed and batch sizes
 
+The actor worker must enable replay dispatch as well as have its engine
+configured for R3. In verl `73b8661`, the outer worker only enables
+dispatch for Megatron and VeOmni. The Qwen4 RL-Kernel engine needs
+equivalent wiring before a B run can qualify.
+
 The collector adds GPU UUIDs in rank order, R3 and MTP flags, the NVML
 interval and each server's live vLLM settings. These include scheduling
 limits, chunked prefill, eager/graph mode, KV dtype, prefix caching and

@@ -108,7 +108,11 @@ def _sample_devices(gpus, stop):
 def _actor_settings(worker):
     cfg = worker.actor.engine.engine_config
     settings = {key: getattr(cfg, key) for key in _ACTOR_FIELDS}
-    settings["router_replay"] = cfg.router_replay.mode
+    # verl dispatches replay by actor strategy. An engine may be configured
+    # for R3 while the outer worker never passes routes to the actor.
+    settings["router_replay"] = (
+        cfg.router_replay.mode if worker.enable_routing_replay else "disabled"
+    )
     settings.update(
         {
             key: value
@@ -161,7 +165,7 @@ class MeasuredTrainer(PPOTrainerSync):
             raise ValueError("need matching actor settings with R3")
         config.update(r3=True, mtp=False, nvml_poll_ms=_POLL_MS)
         self.measurements = dict(
-            engine=cfg.actor.strategy, actor_settings=settings[0], config=config, steps=[]
+            engine=settings[0]["strategy"], actor_settings=settings[0], config=config, steps=[]
         )
 
     def on_step_begin(self):
