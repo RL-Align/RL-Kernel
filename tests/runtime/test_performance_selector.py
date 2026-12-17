@@ -10,7 +10,11 @@ from dataclasses import replace
 from typing import Any, Sequence
 
 import pytest
+import torch
 
+from benchmarks.common.profiler import PerformanceProfiler
+from rl_engine.reference.definitions import selected_logprobs_reference
+from rl_engine.reference.logprob.logp import NativeLogpOp
 from rl_engine.runtime.performance import (
     ExecutionPhase,
     OperatorPerformanceRecord,
@@ -30,6 +34,7 @@ from rl_engine.runtime.semantic_registry import (
     OperatorFallbackPolicy,
     OperatorLifecycle,
     OperatorRequirements,
+    OperatorResolutionPolicy,
     SemanticOperatorCatalog,
 )
 
@@ -54,6 +59,7 @@ def _descriptor(
     *,
     contract_id: str = "contract.gemm.strict.v1",
     workspace_bytes: int | None = 1024,
+    extra_dimensions: dict[str, Any] | None = None,
 ) -> OperatorBackendDescriptor:
     return OperatorBackendDescriptor(
         semantic_op="det_gemm",
@@ -74,6 +80,7 @@ def _descriptor(
                     "phases": ("train", "prefill"),
                     "layouts": ("row_major",),
                     "shapes": ((64, 4096), (128, 4096)),
+                    **(extra_dimensions or {}),
                 }
             },
         },
@@ -322,6 +329,136 @@ def test_undeclared_workload_dimension_rejects_moe_workload():
         _select(selector, replace(wl, expert_token_counts=(4, 4)))
     assert invalid.value.rejected_candidates[0].stage == "workload"
     assert "expert_token_counts" in invalid.value.rejected_candidates[0].reason
+
+
+@pytest.mark.parametrize(
+    "dimension, value", [("expert_token_counts", (4, 4)), ("speculative_draft_len", 2)]
+)
+def test_optional_workload_domain_checks_missing_values(dimension, value):
+    catalog = SemanticOperatorCatalog(
+        [
+            _descriptor("specialized", extra_dimensions={dimension: (value,)}),
+            _descriptor("dense", extra_dimensions={dimension: (None,)}),
+            _descriptor("general", extra_dimensions={dimension: "*"}),
+        ]
+    )
+    selector = OperatorSelector(catalog)
+    wl = _workload()
+    decision = _select(selector, wl)
+    assert set(decision.eligible_backends) == {"dense", "general"}
+    (rejection,) = decision.rejected_candidates
+    assert rejection.backend_id == "specialized"
+    assert rejection.stage == "workload"
+    assert dimension in rejection.reason
+
+    specialized = _select(selector, replace(wl, **{dimension: value}))
+    assert set(specialized.eligible_backends) == {"specialized", "general"}
+
+
+def test_non_strict_selection_rejects_unobservable_backend():
+    valid = _descriptor("valid")
+    opaque = replace(
+        valid,
+        backend_id="opaque",
+        determinism_or_alignment_properties={
+            **valid.determinism_or_alignment_properties,
+            "strict_observable": False,
+        },
+    )
+    selector = OperatorSelector(SemanticOperatorCatalog([opaque, valid]))
+    policy = OperatorResolutionPolicy(strict=False)
+    wl = _workload()
+    decision = _select(selector, wl, resolution_policy=policy)
+    assert decision.eligible_backends == ("valid",)
+    assert decision.selected_backend_id == "valid"
+    (rejection,) = decision.rejected_candidates
+    assert rejection.backend_id == "opaque"
+    assert rejection.stage == "resolution"
+    assert "unobservable" in rejection.reason
+
+    with pytest.raises(OperatorSelectionError, match="ineligible"):
+        _select(selector, wl, resolution_policy=policy, pinned_backend_id="opaque")
+    with pytest.raises(OperatorSelectionError, match="no eligible backend"):
+        _select(selector, wl, resolution_policy=policy, candidate_backends=["opaque"])
+
+
+@pytest.mark.e2e
+def test_select_and_run_profiled_logp_on_cpu(tmp_path):
+    logits = torch.tensor([[1.0, 2.0, -1.0], [0.5, -2.0, 3.0]], dtype=torch.float32)
+    token_ids = torch.tensor([1, 0])
+    topology = {"ranks": {0}}
+    requirements = OperatorRequirements(device="cpu", dtype="float32", topology=topology)
+    workload = OperatorWorkloadKey(
+        semantic_op="selected_logprob",
+        phase=ExecutionPhase.PREFILL,
+        device_type="cpu",
+        device_model="cpu",
+        software_version=torch.__version__,
+        dtype="float32",
+        layout="contiguous",
+        shape=tuple(logits.shape),
+        numerical_contract_id="contract.logp.v1",
+        topology=topology,
+    )
+    domain = {"phases": ("prefill",), "layouts": ("contiguous",), "shapes": (workload.shape,)}
+    reference = OperatorBackendDescriptor(
+        semantic_op=workload.semantic_op,
+        backend_id="reference",
+        supported_targets=frozenset({"rollout"}),
+        supported_devices=frozenset({"cpu"}),
+        supported_dtypes=frozenset({"float32"}),
+        supported_topologies={"ranks": (0,)},
+        determinism_or_alignment_properties={
+            "numerical_contract_id": workload.numerical_contract_id,
+            "validated_workloads": {"cpu": domain},
+        },
+        lifecycle=OperatorLifecycle.REQUEST,
+        implementation_class_or_factory=NativeLogpOp,
+        fallback_policy=OperatorFallbackPolicy.ERROR,
+        version_or_build_fingerprint="v1",
+    )
+    opaque = replace(reference, backend_id="opaque", implementation_class_or_factory=None)
+    draft = replace(
+        reference,
+        backend_id="draft",
+        determinism_or_alignment_properties={
+            **reference.determinism_or_alignment_properties,
+            "validated_workloads": {"cpu": {**domain, "speculative_draft_len": (2,)}},
+        },
+    )
+    catalog = SemanticOperatorCatalog([opaque, draft, reference])
+    policy = _policy(workload, resolution_policy=OperatorResolutionPolicy(strict=False))
+    cold = OperatorSelector(catalog).select(
+        workload=workload, requirements=requirements, policy=policy
+    )
+    assert cold.eligible_backends == ("reference",)
+    assert cold.status is SelectionStatus.UNTUNED
+
+    session = catalog.session(policy.resolution_policy)
+    op = session.instantiate(cold.resolution)
+    record = PerformanceProfiler(device=logits.device, warmup=1, repeat=2).measure_operator_record(
+        lambda: op(logits, token_ids),
+        workload=workload,
+        provenance=session.instance_provenance(cold.resolution, op),
+    )
+    path = PerformanceStore(operator_records=[record]).save_json(tmp_path / "perf.json")
+    loaded = PerformanceStore.load_json(path)
+    (reloaded,) = loaded.operator_records()
+
+    decision = OperatorSelector(catalog, loaded).select(
+        workload=reloaded.workload,
+        requirements=requirements,
+        policy=replace(
+            policy,
+            implementation_fingerprints={record.backend_id: record.implementation_fingerprint},
+            factory_options_fingerprints={record.backend_id: record.factory_options_fingerprint},
+        ),
+    )
+    assert decision.status is SelectionStatus.TUNED
+    assert decision.measurement == record
+    selected = session.instantiate(decision.resolution)
+    expected = selected_logprobs_reference(logits, token_ids)
+    torch.testing.assert_close(selected(logits, token_ids), expected, rtol=0, atol=0)
 
 
 def test_min_workspace_honours_default_backend_under_incomplete_measurements():

@@ -133,6 +133,24 @@ def test_store_separates_operator_and_e2e_records_and_roundtrips_json(tmp_path: 
         store.add_operator_record(_op_record(wl, kernel_ms=3.0))
 
 
+@pytest.mark.parametrize("topology", [{"ranks": {2, 10}}, {"mesh": {"ranks": frozenset({2, 10})}}])
+def test_set_topology_survives_json_roundtrip(tmp_path: Path, topology):
+    op = _op_record(replace(_workload(), topology=topology))
+    e2e = _e2e_record(topology=topology)
+    store = PerformanceStore(operator_records=[op], e2e_records=[e2e])
+    loaded = PerformanceStore.load_json(store.save_json(tmp_path / "perf.json"))
+
+    (loaded_op,) = loaded.operator_records(op.workload)
+    (loaded_e2e,) = loaded.e2e_records(e2e.workload_id)
+    assert loaded_op == op
+    assert loaded_e2e == e2e
+
+    store.add_operator_record(loaded_op)
+    store.add_e2e_record(loaded_e2e)
+    assert store.operator_records() == (op,)
+    assert store.e2e_records() == (e2e,)
+
+
 def test_lookup_operator_record_rejects_ambiguous_partial_key():
     wl = _workload()
     rec1 = _op_record(wl, kernel_ms=1.5)

@@ -13,6 +13,7 @@ from typing import Any, Mapping
 from rl_engine.runtime.semantic_registry import (
     _fingerprint,
     _freeze,
+    _json_value,
     _JsonRecord,
     _normalize_device,
     _normalize_dtype,
@@ -106,7 +107,7 @@ class OperatorWorkloadKey(_JsonRecord):
         object.__setattr__(self, "device_type", device_type)
         object.__setattr__(self, "dtype", dtype)
         object.__setattr__(self, "shape", dims)
-        object.__setattr__(self, "topology", _freeze(self.topology))
+        object.__setattr__(self, "topology", _freeze(_json_value(self.topology)))
         if self.expert_token_counts is not None:
             counts = tuple(self.expert_token_counts)
             if any(not _is_nonneg_int(count) for count in counts):
@@ -252,7 +253,7 @@ class EndToEndPerformanceRecord(_JsonRecord):
             raise ValueError("end-to-end performance records must use MeasurementScope.END_TO_END")
         object.__setattr__(self, "phase", ExecutionPhase(self.phase))
         object.__setattr__(self, "scope", MeasurementScope.END_TO_END)
-        object.__setattr__(self, "topology", _freeze(self.topology))
+        object.__setattr__(self, "topology", _freeze(_json_value(self.topology)))
 
     @property
     def record_fingerprint(self) -> str:

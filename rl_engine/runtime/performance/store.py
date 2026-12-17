@@ -35,10 +35,10 @@ class PerformanceStore:
     ) -> None:
         self._operator_records: dict[tuple[str, str, str, str, str], OperatorPerformanceRecord] = {}
         self._e2e_records: dict[tuple[str, str, str, str, str, str], EndToEndPerformanceRecord] = {}
-        for record in operator_records:
-            self.add_operator_record(record)
-        for record in e2e_records:
-            self.add_e2e_record(record)
+        for operator_record in operator_records:
+            self.add_operator_record(operator_record)
+        for e2e_record in e2e_records:
+            self.add_e2e_record(e2e_record)
 
     @staticmethod
     def _operator_key(record: OperatorPerformanceRecord) -> tuple[str, str, str, str, str]:
@@ -124,14 +124,14 @@ class PerformanceStore:
     def operator_records(
         self, workload: OperatorWorkloadKey | None = None
     ) -> tuple[OperatorPerformanceRecord, ...]:
-        values = self._operator_records.values()
+        values: Iterable[OperatorPerformanceRecord] = self._operator_records.values()
         if workload is not None:
             target_wf = workload.key_fingerprint
             values = [rec for key, rec in self._operator_records.items() if key[0] == target_wf]
         return tuple(sorted(values, key=self._operator_key))
 
     def e2e_records(self, workload_id: str | None = None) -> tuple[EndToEndPerformanceRecord, ...]:
-        values = self._e2e_records.values()
+        values: Iterable[EndToEndPerformanceRecord] = self._e2e_records.values()
         if workload_id is not None:
             values = [rec for rec in values if rec.workload_id == workload_id]
         return tuple(sorted(values, key=self._e2e_key))

@@ -24,6 +24,7 @@ from rl_engine.runtime.semantic_registry import (
     OperatorResolutionPolicy,
     SemanticOperatorCatalog,
     _freeze,
+    _json_value,
     _JsonRecord,
     _normalize_device,
 )
@@ -189,17 +190,16 @@ def _workload_rejection(
     domain = normalized_domains.get(workload.device_type, normalized_domains.get("*"))
     if not isinstance(domain, Mapping):
         return f"device_type: {workload.device_type!r} has no validated workload domain"
-    checks: list[tuple[str, Any]] = [
+    for dimension, value in (
         ("phases", workload.phase.value),
         ("layouts", workload.layout),
         ("shapes", workload.shape),
-    ]
-    if workload.expert_token_counts is not None:
-        checks.append(("expert_token_counts", workload.expert_token_counts))
-    if workload.speculative_draft_len is not None:
-        checks.append(("speculative_draft_len", workload.speculative_draft_len))
-    for dimension, value in checks:
-        # An undeclared dimension is not an open domain; only "*" or "any" accepts everything.
+        ("expert_token_counts", workload.expert_token_counts),
+        ("speculative_draft_len", workload.speculative_draft_len),
+    ):
+        # A declared domain must explicitly allow an absent optional value.
+        if value is None and dimension not in domain:
+            continue
         if _outside_domain(domain.get(dimension), value):
             return f"{dimension}: {value!r} is outside the validated workload domain"
     return None
@@ -247,7 +247,7 @@ def _checked_target(
     if (workload.device_type, workload.dtype, workload.topology) != (
         requirements.device,
         requirements.dtype,
-        requirements.topology,
+        _freeze(_json_value(requirements.topology)),
     ) or (req_contract is not None and req_contract != workload.numerical_contract_id):
         raise ValueError(
             "workload and requirements must agree on device, dtype, topology, and contract"
@@ -390,6 +390,11 @@ class OperatorSelector:
                     CandidateRejection(backend_id, _resolution_rejection_stage(exc), str(exc))
                 )
                 continue
+            if resolution.trace.status != "resolved":
+                rejected.append(
+                    CandidateRejection(backend_id, "resolution", resolution.trace.status)
+                )
+                continue
 
             reason = _workload_rejection(workload, descriptor)
             if reason is not None:
@@ -413,7 +418,7 @@ class OperatorSelector:
                 rejected.append(CandidateRejection(backend_id, "memory_budget", reason))
                 continue
             eligible[backend_id] = resolution
-            if measurement is not None and resolution.trace.status == "resolved":
+            if measurement is not None:
                 measurements[backend_id] = measurement
         return eligible, measurements, rejected
 
