@@ -30,7 +30,8 @@ def _sync_batch(version: int = 7, backend: str = "cuda") -> TrainerModeBatchCont
             SamplePolicyVersions.uniform("s1", 3, version),
         ),
         backend=backend,
-        weight_sha256=SHA,
+        actor_weight_sha256=SHA,
+        rollout_weight_sha256=SHA,
     )
 
 
@@ -50,65 +51,24 @@ def test_sync_colocate_passes_strict_gate_and_roundtrips(backend: str) -> None:
 
 
 def test_sync_colocate_rejects_unacked_or_mismatched_versions() -> None:
-    sample = SamplePolicyVersions.uniform("s0", 3, 5)
+    batch = _sync_batch(5)
     with pytest.raises(ContractResolveError, match="refit_acked"):
-        TrainerModeBatchContract(
-            mode=TrainerMode.SYNC_COLOCATE,
-            actor_weight_version=5,
-            rollout_weight_version=5,
-            refit_acked=False,
-            samples=(sample,),
-            weight_sha256=SHA,
-        )
-    with pytest.raises(ContractResolveError, match="requires weight_sha256"):
-        TrainerModeBatchContract(
-            mode=TrainerMode.SYNC_COLOCATE,
-            actor_weight_version=5,
-            rollout_weight_version=5,
-            refit_acked=True,
-            samples=(sample,),
-        )
+        replace(batch, refit_acked=False)
+    with pytest.raises(ContractResolveError, match="requires actor_weight_sha256"):
+        replace(batch, actor_weight_sha256=None, rollout_weight_sha256=None)
     with pytest.raises(ContractResolveError, match="requires actor_weight_version"):
-        TrainerModeBatchContract(
-            mode=TrainerMode.SYNC_COLOCATE,
-            actor_weight_version=6,
-            rollout_weight_version=5,
-            refit_acked=True,
-            samples=(SamplePolicyVersions.uniform("s0", 3, 6),),
-            weight_sha256=SHA,
-        )
+        replace(batch, actor_weight_version=6)
     with pytest.raises(ContractResolveError, match="multiple active policy versions"):
-        TrainerModeBatchContract(
-            mode=TrainerMode.SYNC_COLOCATE,
-            actor_weight_version=5,
-            rollout_weight_version=5,
-            refit_acked=True,
-            samples=(
-                SamplePolicyVersions(
-                    sample_id="s0",
-                    token_policy_versions=(4, 5, None),
-                    active_mask=(True, True, False),
-                ),
-            ),
-            weight_sha256=SHA,
-        )
+        replace(batch, samples=(SamplePolicyVersions("s0", (4, 5, None), (True, True, False)),))
     with pytest.raises(ContractResolveError, match="version 4 != actor_weight_version 5"):
-        TrainerModeBatchContract(
-            mode=TrainerMode.SYNC_COLOCATE,
-            actor_weight_version=5,
-            rollout_weight_version=5,
-            refit_acked=True,
-            samples=(SamplePolicyVersions.uniform("s0", 3, 4),),
-            weight_sha256=SHA,
-        )
+        replace(batch, samples=(SamplePolicyVersions.uniform("s0", 3, 4),))
 
 
 @pytest.mark.parametrize("mode", [TrainerMode.COLOCATE_ASYNC, TrainerMode.OFF_POLICY])
 def test_async_modes_record_per_token_versions_and_fail_strict_gate(mode: TrainerMode) -> None:
-    # Inactive token carries a distinct valid version (9) to prove active_mask excludes it
     s0 = SamplePolicyVersions(
         sample_id="s0",
-        token_policy_versions=(3, 3, 5, 9),
+        token_policy_versions=(3, 3, 5, -1),
         active_mask=(True, True, True, False),
     )
     s1 = SamplePolicyVersions(
@@ -200,19 +160,10 @@ def test_tampered_derived_labels_and_invalid_fields_fail_closed() -> None:
     with pytest.raises(ContractResolveError, match="unknown trainer mode"):
         TrainerModeBatchContract.from_dict({**raw, "mode": []})
     with pytest.raises(ContractResolveError, match="weight_sha256"):
-        TrainerModeBatchContract.from_dict({**raw, "weight_sha256": "not-a-sha"})
+        TrainerModeBatchContract.from_dict({**raw, "actor_weight_sha256": "not-a-sha"})
     with pytest.raises(ContractResolveError, match="duplicate sample_id"):
-        TrainerModeBatchContract(
-            mode=TrainerMode.SYNC_COLOCATE,
-            actor_weight_version=1,
-            rollout_weight_version=1,
-            refit_acked=True,
-            samples=(
-                SamplePolicyVersions.uniform("dup", 2, 1),
-                SamplePolicyVersions.uniform("dup", 2, 1),
-            ),
-            weight_sha256=SHA,
-        )
+        batch = _sync_batch()
+        replace(batch, samples=(batch.samples[0], batch.samples[0]))
 
 
 def test_serialized_batch_requires_explicit_backend() -> None:
@@ -260,3 +211,67 @@ def test_sample_rejects_bool_as_derived_version() -> None:
     data = SamplePolicyVersions.uniform("s0", 1, 1).to_dict()
     with pytest.raises(ContractResolveError, match="unique_active_versions"):
         SamplePolicyVersions.from_dict({**data, "unique_active_versions": [True]})
+
+
+@pytest.mark.parametrize("gap", [(), (None,), (-1,)])
+def test_active_versions_never_decrease_across_padding(gap) -> None:
+    mask = (True,) + (False,) * len(gap) + (True, True)
+    sample = SamplePolicyVersions("s", (3, *gap, 3, 5), mask)
+    assert sample.active_versions == (3, 3, 5)
+    with pytest.raises(ContractResolveError, match="non-decreasing"):
+        SamplePolicyVersions("s", (5, *gap, 3, 5), mask)
+
+
+@pytest.mark.parametrize("invalid", [-2, 0, 7, -1.0, True, []])
+def test_inactive_versions_require_sentinel(invalid) -> None:
+    with pytest.raises(ContractResolveError, match="inactive"):
+        SamplePolicyVersions("s", (1, invalid), (True, False))
+
+
+@pytest.mark.parametrize("mode", [TrainerMode.COLOCATE_ASYNC, TrainerMode.OFF_POLICY])
+def test_staleness_limit_is_inclusive_and_uses_oldest_active_token(mode) -> None:
+    batch = TrainerModeBatchContract(
+        mode,
+        8,
+        7,
+        False,
+        (
+            SamplePolicyVersions.uniform("fresh", 1, 7),
+            SamplePolicyVersions("old", (4, -1, 7), (True, False, True)),
+        ),
+    )
+    batch.check_gate(max_staleness=4)
+    with pytest.raises(ContractResolveError, match="exceeds max_staleness"):
+        batch.check_gate(max_staleness=3)
+    with pytest.raises(ContractResolveError, match="exceeds max_staleness"):
+        batch.check_gate(max_staleness=0)
+    _sync_batch().check_gate(strict=True, max_staleness=0)
+
+
+@pytest.mark.parametrize("invalid", [False, -1, 1.0, "1", []])
+def test_invalid_staleness_limit(invalid) -> None:
+    with pytest.raises(ContractResolveError, match="max_staleness must be"):
+        _sync_batch().check_gate(max_staleness=invalid)
+
+
+@pytest.mark.parametrize("field", ["actor_weight_sha256", "rollout_weight_sha256"])
+def test_sync_requires_independent_digests(field: str) -> None:
+    raw = _sync_batch().to_dict()
+    del raw[field]
+    with pytest.raises(ContractResolveError, match="requires .*weight_sha256"):
+        validate_strict_trainer_mode(raw)
+    with pytest.raises(ContractResolveError, match="digests differ"):
+        validate_strict_trainer_mode({**raw, field: "b" * 64})
+    for invalid in (["bad"], "A" * 64, "0" * 63):
+        with pytest.raises(ContractResolveError, match=field):
+            validate_strict_trainer_mode({**raw, field: invalid})
+
+
+def test_legacy_digest_cannot_substitute_or_override() -> None:
+    raw = _sync_batch().to_dict()
+    raw["weight_sha256"] = SHA
+    with pytest.raises(ContractResolveError, match="legacy weight_sha256"):
+        validate_strict_trainer_mode(raw)
+    del raw["actor_weight_sha256"], raw["rollout_weight_sha256"]
+    with pytest.raises(ContractResolveError, match="legacy weight_sha256"):
+        validate_strict_trainer_mode(raw)

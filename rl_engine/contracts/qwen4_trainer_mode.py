@@ -85,26 +85,30 @@ class SamplePolicyVersions:
                 f"sample {self.sample_id!r}: token_policy_versions ({len(versions)}) "
                 f"and active_mask ({len(mask)}) must be non-empty and equal length"
             )
-        unique_versions: set[int] = set()
+        unique_versions: list[int] = []
         for idx, (ver, active) in enumerate(zip(versions, mask, strict=True)):
             _require_bool(active, f"sample {self.sample_id!r} active_mask[{idx}]")
             if active:
-                unique_versions.add(
-                    _require_non_neg_int(
-                        ver, f"sample {self.sample_id!r} token_policy_versions[{idx}]"
-                    )
+                version = _require_non_neg_int(
+                    ver, f"sample {self.sample_id!r} token_policy_versions[{idx}]"
                 )
-            elif ver is not None:
-                if type(ver) is not int or ver < -1:
+                if unique_versions and version < unique_versions[-1]:
                     raise ContractResolveError(
-                        f"sample {self.sample_id!r} inactive token_policy_versions[{idx}] "
-                        f"must be None or an integer >= -1, got {ver!r}"
+                        f"sample {self.sample_id!r} active policy versions must be non-decreasing "
+                        f"at token {idx}: {unique_versions[-1]} -> {version}"
                     )
+                if not unique_versions or version != unique_versions[-1]:
+                    unique_versions.append(version)
+            elif ver is not None and (type(ver) is not int or ver != -1):
+                raise ContractResolveError(
+                    f"sample {self.sample_id!r} inactive token_policy_versions[{idx}] "
+                    f"must be None or -1, got {ver!r}"
+                )
         if not unique_versions:
             raise ContractResolveError(
                 f"sample {self.sample_id!r}: active_mask must contain at least one active token"
             )
-        object.__setattr__(self, "_unique_active_versions", tuple(sorted(unique_versions)))
+        object.__setattr__(self, "_unique_active_versions", tuple(unique_versions))
 
     @classmethod
     def uniform(
@@ -204,7 +208,8 @@ class TrainerModeBatchContract:
     refit_acked: bool
     samples: tuple[SamplePolicyVersions, ...]
     backend: str = "cuda"
-    weight_sha256: str | None = None
+    actor_weight_sha256: str | None = None
+    rollout_weight_sha256: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.mode, TrainerMode):
@@ -219,10 +224,16 @@ class TrainerModeBatchContract:
         _require_bool(self.refit_acked, "refit_acked")
         if self.backend not in ("cuda", "rocm"):
             raise ContractResolveError(f"backend must be 'cuda' or 'rocm', got {self.backend!r}")
-        if self.weight_sha256 is not None and (
-            not isinstance(self.weight_sha256, str) or not _SHA256_RE.fullmatch(self.weight_sha256)
+        for field_name, digest in (
+            ("actor_weight_sha256", self.actor_weight_sha256),
+            ("rollout_weight_sha256", self.rollout_weight_sha256),
         ):
-            raise ContractResolveError("weight_sha256 must be a 64-character lowercase hex digest")
+            if digest is not None and (
+                not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest)
+            ):
+                raise ContractResolveError(
+                    f"{field_name} must be a 64-character lowercase hex digest"
+                )
 
         samples = tuple(_require_sequence(self.samples, "samples"))
         object.__setattr__(self, "samples", samples)
@@ -244,10 +255,12 @@ class TrainerModeBatchContract:
     def _validate_sync_colocate(self) -> None:
         if not self.refit_acked:
             raise ContractResolveError("sync_colocate requires refit_acked=True")
-        if self.weight_sha256 is None:
+        if self.actor_weight_sha256 is None or self.rollout_weight_sha256 is None:
             raise ContractResolveError(
-                "sync_colocate requires weight_sha256 to bind the refit weight snapshot"
+                "sync_colocate requires actor_weight_sha256 and rollout_weight_sha256"
             )
+        if self.actor_weight_sha256 != self.rollout_weight_sha256:
+            raise ContractResolveError("sync_colocate actor and rollout weight digests differ")
         if self.actor_weight_version != self.rollout_weight_version:
             raise ContractResolveError(
                 f"sync_colocate requires actor_weight_version ({self.actor_weight_version}) == "
@@ -290,9 +303,16 @@ class TrainerModeBatchContract:
     def unique_batch_versions(self) -> tuple[int, ...]:
         return tuple(sorted({v for s in self.samples for v in s.unique_active_versions}))
 
-    def check_gate(self, *, strict: bool = False) -> None:
-        """Fail closed when a non-synchronous or mismatched batch is passed to a strict gate."""
+    def check_gate(self, *, strict: bool = False, max_staleness: int | None = None) -> None:
+        """Apply caller policy. The optional limit is inclusive and never read from the batch."""
         _require_bool(strict, "strict")
+        if max_staleness is not None:
+            _require_non_neg_int(max_staleness, "max_staleness")
+            observed = self.max_token_staleness
+            if observed > max_staleness:
+                raise ContractResolveError(
+                    f"token staleness {observed} exceeds max_staleness {max_staleness}"
+                )
         if strict and not self.policy.strict_gate_eligible:
             raise ContractResolveError(
                 f"trainer mode {self.mode.value!r} is ineligible for strict zero-mismatch gates; "
@@ -310,7 +330,8 @@ class TrainerModeBatchContract:
             "rollout_weight_version": self.rollout_weight_version,
             "refit_acked": self.refit_acked,
             "backend": self.backend,
-            "weight_sha256": self.weight_sha256,
+            "actor_weight_sha256": self.actor_weight_sha256,
+            "rollout_weight_sha256": self.rollout_weight_sha256,
             "strict_gate_eligible": self.policy.strict_gate_eligible,
             "unique_batch_versions": list(self.unique_batch_versions),
             "max_token_staleness": self.max_token_staleness,
@@ -321,6 +342,11 @@ class TrainerModeBatchContract:
     def from_dict(cls, data: Mapping[str, Any]) -> TrainerModeBatchContract:
         if not isinstance(data, Mapping):
             raise ContractResolveError("trainer mode contract must be a mapping")
+        if "weight_sha256" in data:
+            raise ContractResolveError(
+                "legacy weight_sha256 is ambiguous. Provide actor_weight_sha256 "
+                "and rollout_weight_sha256"
+            )
         required = (
             "mode",
             "actor_weight_version",
@@ -346,7 +372,8 @@ class TrainerModeBatchContract:
             refit_acked=data["refit_acked"],
             samples=tuple(SamplePolicyVersions.from_dict(s) for s in raw_samples),
             backend=data["backend"],
-            weight_sha256=data.get("weight_sha256"),
+            actor_weight_sha256=data.get("actor_weight_sha256"),
+            rollout_weight_sha256=data.get("rollout_weight_sha256"),
         )
         resolved = contract.to_dict()
         for label in ("strict_gate_eligible", "unique_batch_versions", "max_token_staleness"):
