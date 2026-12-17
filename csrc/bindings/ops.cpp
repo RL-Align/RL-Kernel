@@ -79,7 +79,21 @@ torch::Tensor linear_logp_logits_bf16_to_dlogits(torch::Tensor logits,
                                                  torch::Tensor lse,
                                                  int64_t vocab_start_index);
 // RoPE (rotate-half) apply for SM90; cos/sin precomputed fp32, sin_sign = +1 fwd / -1 bwd.
-torch::Tensor rope_apply_sm90(torch::Tensor x, torch::Tensor cos, torch::Tensor sin, double sin_sign);
+// seq_len/heads default to 0 (1-D positions table indexing); both > 0 select the
+// [batch, head, seq] row -> [batch, seq] table mapping.
+torch::Tensor rope_apply_sm90(torch::Tensor x,
+                              torch::Tensor cos,
+                              torch::Tensor sin,
+                              double sin_sign,
+                              int64_t seq_len,
+                              int64_t heads);
+std::vector<torch::Tensor> rope_build_cos_sin(torch::Tensor positions, torch::Tensor inv_freq);
+torch::Tensor rope_apply_sm90_inline(torch::Tensor x,
+                                     torch::Tensor positions,
+                                     torch::Tensor inv_freq,
+                                     double sin_sign,
+                                     int64_t seq_len,
+                                     int64_t heads);
 torch::Tensor embedding_sm90_forward(torch::Tensor token_ids, torch::Tensor weight);
 torch::Tensor embedding_sm90_forward_fp32(torch::Tensor token_ids, torch::Tensor weight);
 torch::Tensor lm_head_sm90_forward(torch::Tensor hidden,
@@ -314,14 +328,32 @@ void rmsnorm_forward_cuda(
   torch::Tensor weight,
   torch::Tensor y,
   torch::Tensor rstd,
-  double eps);
+  double eps,
+  bool zero_centered);
 
 void rmsnorm_backward_dx_cuda(
   torch::Tensor dy,
   torch::Tensor x,
   torch::Tensor weight,
   torch::Tensor rstd,
-  torch::Tensor dx);
+  torch::Tensor dx,
+  bool zero_centered);
+
+void rmsnorm_forward_vec_cuda(
+  torch::Tensor x,
+  torch::Tensor weight,
+  torch::Tensor y,
+  torch::Tensor rstd,
+  double eps,
+  bool zero_centered);
+
+void rmsnorm_backward_dx_vec_cuda(
+  torch::Tensor dy,
+  torch::Tensor x,
+  torch::Tensor weight,
+  torch::Tensor rstd,
+  torch::Tensor dx,
+  bool zero_centered);
 
 void rmsnorm_backward_partial_dw_cuda(
   torch::Tensor dy,
@@ -340,6 +372,13 @@ int64_t rmsnorm_backward_dw_chunks_cuda(int64_t rows);
 void reduce_rows_fp32_left_fold_cuda(
   torch::Tensor rows,
   torch::Tensor output);
+
+void rmsnorm_backward_dw_fused_cuda(
+  torch::Tensor dy,
+  torch::Tensor x,
+  torch::Tensor rstd,
+  torch::Tensor mask,
+  torch::Tensor dw);
 #endif
 
 static void rmsnorm_check_input(const torch::Tensor& x, const char* name) {
@@ -350,7 +389,9 @@ static void rmsnorm_check_input(const torch::Tensor& x, const char* name) {
 std::vector<torch::Tensor> rmsnorm_forward(
   torch::Tensor x,
   torch::Tensor weight,
-  double eps)
+  double eps,
+  bool zero_centered,
+  bool vectorized)
 {
   rmsnorm_check_input(x, "x");
   rmsnorm_check_input(weight, "weight");
@@ -363,7 +404,11 @@ std::vector<torch::Tensor> rmsnorm_forward(
   auto y = torch::empty_like(x);
   auto rstd = torch::empty({T}, x.options().dtype(torch::kFloat32));
 
-  rmsnorm_forward_cuda(x, weight, y, rstd, eps);
+  if (vectorized) {
+    rmsnorm_forward_vec_cuda(x, weight, y, rstd, eps, zero_centered);
+  } else {
+    rmsnorm_forward_cuda(x, weight, y, rstd, eps, zero_centered);
+  }
 
   return {y, rstd};
 }
@@ -372,7 +417,9 @@ torch::Tensor rmsnorm_backward_dx(
   torch::Tensor dy,
   torch::Tensor x,
   torch::Tensor weight,
-  torch::Tensor rstd)
+  torch::Tensor rstd,
+  bool zero_centered,
+  bool vectorized)
 {
   rmsnorm_check_input(dy, "dy");
   rmsnorm_check_input(x, "x");
@@ -387,7 +434,11 @@ torch::Tensor rmsnorm_backward_dx(
 
   auto dx = torch::empty_like(x);
 
-  rmsnorm_backward_dx_cuda(dy, x, weight, rstd, dx);
+  if (vectorized) {
+    rmsnorm_backward_dx_vec_cuda(dy, x, weight, rstd, dx, zero_centered);
+  } else {
+    rmsnorm_backward_dx_cuda(dy, x, weight, rstd, dx, zero_centered);
+  }
 
   return dx;
 }
@@ -436,6 +487,38 @@ torch::Tensor reduce_rows_fp32_left_fold(torch::Tensor rows)
     reduce_rows_fp32_left_fold_cuda(rows, output);
   }
   return output;
+}
+
+torch::Tensor rmsnorm_backward_dw_fused(
+  torch::Tensor dy,
+  torch::Tensor x,
+  torch::Tensor rstd,
+  torch::Tensor mask)
+{
+  rmsnorm_check_input(dy, "dy");
+  rmsnorm_check_input(x, "x");
+  rmsnorm_check_input(rstd, "rstd");
+  rmsnorm_check_input(mask, "mask");
+
+  TORCH_CHECK(dy.sizes() == x.sizes(), "dy and x must have same shape");
+  TORCH_CHECK(
+    dy.scalar_type() == x.scalar_type(),
+    "dy and x must have the same dtype");
+  TORCH_CHECK(
+    rstd.scalar_type() == torch::kFloat32,
+    "rstd must be float32");
+  TORCH_CHECK(x.dim() == 2, "x must be 2D [T, H]");
+  TORCH_CHECK(rstd.dim() == 1, "rstd must be 1D [T]");
+  TORCH_CHECK(mask.dim() == 1, "mask must be 1D [T]");
+  TORCH_CHECK(mask.scalar_type() == torch::kBool, "mask must be bool");
+  TORCH_CHECK(rstd.size(0) == x.size(0), "rstd.size(0) must equal x.size(0)");
+  TORCH_CHECK(mask.size(0) == x.size(0), "mask.size(0) must equal x.size(0)");
+
+  auto dw = torch::empty({x.size(1)}, x.options().dtype(torch::kFloat32));
+  if (x.size(1) != 0) {
+    rmsnorm_backward_dw_fused_cuda(dy, x, rstd, mask, dw);
+  }
+  return dw;
 }
 #endif
 
@@ -487,6 +570,31 @@ std::vector<torch::Tensor> deterministic_attention_backward(
     bool causal,
     double scale,
     torch::optional<torch::Tensor> key_padding_mask);
+
+#if !defined(USE_ROCM) && !defined(KERNEL_ALIGN_WITH_ROCM)
+// Strict D256 / GQA-6 paged attention core (Qwen3.8-27B, RFC #954 row 14)
+std::vector<torch::Tensor> deterministic_attention_d256_forward(
+    torch::Tensor q,
+    torch::Tensor k_pages,
+    torch::Tensor v_pages,
+    torch::Tensor page_table,
+    torch::Tensor token_req,
+    torch::Tensor token_pos,
+    bool output_fp32);
+
+std::vector<torch::Tensor> deterministic_attention_d256_backward(
+    torch::Tensor grad_output,
+    torch::Tensor q,
+    torch::Tensor k_pages,
+    torch::Tensor v_pages,
+    torch::Tensor page_table,
+    torch::Tensor token_req,
+    torch::Tensor token_pos,
+    torch::Tensor query_start,
+    torch::Tensor seq_lens,
+    torch::Tensor jobs,
+    torch::Tensor state);
+#endif
 
 #if defined(KERNEL_ALIGN_WITH_ROCM)
 torch::Tensor deterministic_rope_apply_rocm(
@@ -839,7 +947,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("linear_logp_logits_bf16_to_dlogits", &linear_logp_logits_bf16_to_dlogits,
           "Build bf16 dlogits from bf16 logits and fp32 lse");
     // RoPE rotate-half apply, SM90 (forward and backward share the kernel via sin_sign)
-    m.def("rope_apply_sm90", &rope_apply_sm90, "RoPE rotate-half apply (GPT-NeoX), SM90");
+    m.def("rope_apply_sm90", &rope_apply_sm90, "RoPE rotate-half apply (GPT-NeoX), SM90",
+          py::arg("x"), py::arg("cos"), py::arg("sin"), py::arg("sin_sign"),
+          py::arg("seq_len") = 0, py::arg("heads") = 0);
+  m.def("rope_build_cos_sin", &rope_build_cos_sin,
+        "Fused fp32 RoPE cos/sin builder (angle = float(pos) * inv_freq)");
+  m.def("rope_apply_sm90_inline", &rope_apply_sm90_inline,
+        "RoPE rotate-half apply with inline fp32 cos/sin build (SM90)",
+        py::arg("x"), py::arg("positions"), py::arg("inv_freq"), py::arg("sin_sign"),
+        py::arg("seq_len") = 0, py::arg("heads") = 0);
     m.def("embedding_sm90_forward", &embedding_sm90_forward,
           "Single-card SM90 batch-invariant embedding forward");
     m.def("embedding_sm90_forward_fp32", &embedding_sm90_forward_fp32,
@@ -1025,14 +1141,30 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         &det_gemm_db_transposed,
         "Batch-invariant deterministic GEMM backward in canonical [N,K] layout");
     // registry RMSNorm
-    m.def("rmsnorm_forward", &rmsnorm_forward, "Batch-invariant RMSNorm forward CUDA");
-    m.def("rmsnorm_backward_dx", &rmsnorm_backward_dx, "Batch-invariant RMSNorm backward dx CUDA");
+    m.def(
+        "rmsnorm_forward",
+        &rmsnorm_forward,
+        "Batch-invariant RMSNorm forward CUDA (zero_centered computes 1 + w in FP32; "
+        "vectorized uses the 128-bit fast path)",
+        py::arg("x"), py::arg("weight"), py::arg("eps"),
+        py::arg("zero_centered") = false, py::arg("vectorized") = false);
+    m.def(
+        "rmsnorm_backward_dx",
+        &rmsnorm_backward_dx,
+        "Batch-invariant RMSNorm backward dx CUDA (zero_centered computes 1 + w in FP32; "
+        "vectorized uses the 128-bit fast path)",
+        py::arg("dy"), py::arg("x"), py::arg("weight"), py::arg("rstd"),
+        py::arg("zero_centered") = false, py::arg("vectorized") = false);
     m.def("rmsnorm_backward_dw", &rmsnorm_backward_dw, "Deterministic RMSNorm backward dweight CUDA");
 #if !defined(USE_ROCM)
     m.def(
         "reduce_rows_fp32_left_fold",
         &reduce_rows_fp32_left_fold,
         "Ascending-row FP32 left-fold reduction CUDA");
+    m.def(
+        "rmsnorm_backward_dw_fused",
+        &rmsnorm_backward_dw_fused,
+        "Fused bitwise-identical RMSNorm dweight (ascending-row FP32 left fold)");
 #endif
 
     // registry SiLU / SwiGLU (elementwise activation)
@@ -1089,6 +1221,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "deterministic_attention_backward",
         &deterministic_attention_backward,
         "Deterministic standard softmax attention backward (dQ, dK, dV)");
+#if !defined(USE_ROCM) && !defined(KERNEL_ALIGN_WITH_ROCM)
+    m.def(
+        "deterministic_attention_d256_forward",
+        &deterministic_attention_d256_forward,
+        "Strict D256 paged causal attention forward (out, state = (m, Z))");
+    m.def(
+        "deterministic_attention_d256_backward",
+        &deterministic_attention_d256_backward,
+        "Strict D256 paged causal attention backward (dQ, dK pages, dV pages)");
+#endif
 #if defined(KERNEL_ALIGN_WITH_ROCM)
     m.def(
         "deterministic_rope_apply_rocm",

@@ -27,6 +27,9 @@ _EnumT = TypeVar("_EnumT", bound=Enum)
 STRICT_ATTENTION_PRODUCTION_CORE_ID = "rlkernel.attention.flash_attention4.num_splits1.v1"
 STRICT_ATTENTION_ROCM_PRODUCTION_CORE_ID = "rlkernel.attention.rocm.aiter_ck_dense_mha.v1"
 STRICT_ATTENTION_REFERENCE_CORE_ID = "rlkernel.attention.deterministic_core.v1"
+# Paged D256 / GQA-6 core for Qwen3.8 gated attention: FP32 online softmax over
+# fixed blocks of 64 logical keys (RFC #954 row 14).
+STRICT_ATTENTION_D256_CORE_ID = "rlkernel.attention.deterministic_core.d256_block64.v1"
 # Compatibility alias for callers that explicitly select the original core.
 STRICT_ATTENTION_CORE_ID = STRICT_ATTENTION_REFERENCE_CORE_ID
 STRICT_ATTENTION_FA4_SCHEDULE_ID = "single_batch_flash_attention4_num_splits1"
@@ -1775,6 +1778,7 @@ __all__ = [
     "SplitKVRuntimePlanSet",
     "SplitKVSpec",
     "STRICT_ATTENTION_CORE_ID",
+    "STRICT_ATTENTION_D256_CORE_ID",
     "STRICT_ATTENTION_FA4_SCHEDULE_ID",
     "STRICT_ATTENTION_PRODUCTION_CORE_ID",
     "STRICT_ATTENTION_REFERENCE_CORE_ID",
