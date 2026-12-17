@@ -1,6 +1,10 @@
 # CI entry points
 
 Run `python ci/run.py layout -q` for CPU packaging and compatibility checks.
+Run `python ci/run.py miles-unit -v` for the CPU-only integration suite.
+In an environment with Miles 0.1.3 installed, run `python ci/run.py miles-contract -v`
+to validate the callback with Miles itself. The contract suite requires Miles and
+fails if the dependency is absent or its callback handling changes.
 `ws1`, `ws1-chain`, and `ws1-ascend` invoke the existing device acceptance
 scripts under `ci/scripts`. Their environment variables and fail-closed gates
 are unchanged. Historical `ci/run_*.sh` paths remain forwarding wrappers.

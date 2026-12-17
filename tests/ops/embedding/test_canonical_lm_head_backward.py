@@ -104,6 +104,9 @@ def test_qkv_installed_forward_uses_canonical_backward(monkeypatch, te):
         def _forward_impl(self, x, w, **kwargs):
             return x @ w.t()
 
+        def forward(self, x):
+            return self._forward_impl(x, self.weight), None
+
     class Attention:
         def __init__(self):
             self.linear_qkv = Column()
@@ -114,6 +117,7 @@ def test_qkv_installed_forward_uses_canonical_backward(monkeypatch, te):
     monkeypatch.setattr(runtime, "_fused_rms_norm_input", lambda module, x, name: x)
     monkeypatch.setattr(det_gemm, "det_gemm_linear_input_gradient", lambda dy, w: dy @ w)
     monkeypatch.setattr(det_gemm, "det_gemm_linear_weight_gradient", lambda x, dy: dy.t() @ x)
+    monkeypatch.setattr(runtime, "get_active_integration", lambda framework: object())
     runtime._patch_strict_attention_projections(
         self_attention_cls=Attention,
         column_linear_cls=Column,
