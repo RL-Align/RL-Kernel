@@ -115,6 +115,22 @@ def test_torch_dist_single_rank_all_to_all_v_validates_recv_counts(monkeypatch) 
 
 
 @pytest.mark.unit
+def test_reference_single_device_moe_forward_empty_batch_rejects_bad_combine_order() -> None:
+    empty_h = torch.empty((0, 4), dtype=torch.float32)
+    empty_ids = torch.empty((0, 2), dtype=torch.int64)
+    empty_w = torch.empty((0, 2), dtype=torch.float32)
+    with pytest.raises(EPPlanError, match="Unsupported combine_order"):
+        reference_single_device_moe_forward(
+            empty_h,
+            empty_ids,
+            empty_w,
+            None,
+            lambda _eid, x: x,
+            combine_order="unsupported_order",
+        )
+
+
+@pytest.mark.unit
 def test_slot_audit_detects_zero_identity_copied_into_masked_slot(monkeypatch) -> None:
     # Only (source=0, token=0, slot=0, expert=0, owner=0) is valid.
     ids = torch.tensor([[0, -1]])
