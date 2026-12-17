@@ -46,6 +46,20 @@ def test_compare_only_identical_histories_and_keep_signed_zero():
         compare(a, b)
 
 
+def test_device_tables_and_graphs_are_paired_options():
+    args = dict(tp=2, memory=0.76, offload=0, max_len=512, gpu_ple=True)
+    a = arm(False, [1, 2, 3, 4], [-1, -2, -3, -4], 1)
+    b = arm(True, [1, 2, 3, 4], [-1, -2, -3, -4], 1)
+    a["options"] = engine_options(mtp=False, **args)
+    b["options"] = engine_options(mtp=True, cuda_graphs=True, **args)
+    assert b["options"]["engram_config"] == {"cpu_offload": False, "disk_offload": False}
+    assert not b["options"]["enforce_eager"]
+    with pytest.raises(ValueError, match="matched"):
+        compare(a, b)
+    a["options"] = engine_options(mtp=False, cuda_graphs=True, **args)
+    assert compare(a, b)["speedup"] == 1
+
+
 def test_absent_mtp_activity_is_not_a_measurement():
     request = SimpleNamespace(
         finished=True,

@@ -19,13 +19,13 @@ from pathlib import Path
 from statistics import median
 
 
-def engine_options(*, mtp, tp, memory, offload, max_len):
+def engine_options(*, mtp, tp, memory, offload, max_len, gpu_ple=False, cuda_graphs=False):
     options = dict(
         dtype="bfloat16",
         kv_cache_dtype="nvfp4",
         language_model_only=True,
         skip_tokenizer_init=True,
-        enforce_eager=True,
+        enforce_eager=not cuda_graphs,
         enable_prefix_caching=False,
         tensor_parallel_size=tp,
         max_model_len=max_len,
@@ -35,7 +35,9 @@ def engine_options(*, mtp, tp, memory, offload, max_len):
         logprobs_mode="raw_logprobs",
         disable_log_stats=False,
     )
-    if offload:
+    if gpu_ple:
+        options["engram_config"] = {"cpu_offload": False, "disk_offload": False}
+    elif offload:
         options.update(engram_config={"disk_offload": True}, cpu_offload_params=["experts"])
     if mtp:
         options.update(
@@ -90,6 +92,8 @@ def run(args):
         tp=args.tp,
         memory=args.memory,
         offload=args.offload,
+        gpu_ple=args.gpu_ple,
+        cuda_graphs=args.cuda_graphs,
         max_len=max(512, max(map(len, prompts)) + args.tokens + 3),
     )
     options["max_num_seqs"] = len(prompts)
@@ -193,7 +197,10 @@ def main():
     bench.add_argument("--mtp", action="store_true")
     bench.add_argument("--tp", type=int, default=1)
     bench.add_argument("--memory", type=float, default=0.9)
-    bench.add_argument(
+    placement = bench.add_mutually_exclusive_group()
+    placement.add_argument("--gpu-ple", action="store_true", help="keep PLE and experts on GPU")
+    bench.add_argument("--cuda-graphs", action="store_true", help="allow vLLM graph capture")
+    placement.add_argument(
         "--offload", type=float, default=0, help="expert CPU offload GiB plus disk PLE"
     )
     bench.add_argument("--tokens", type=int, default=64)
