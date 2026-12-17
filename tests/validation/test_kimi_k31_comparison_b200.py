@@ -239,3 +239,20 @@ def test_full_checkpoint_cell_is_labelled_as_such():
     assert report["substituted_values"]["model_revision"] == b200.upstream.MODEL_REV
     assert report["substituted_values"]["topology.gpu"] == "B200"
     assert "H200" in report["upstream_checker"]["reason"]
+    assert report["substituted_diffs"] == {"topology.gpu": {"run": "B200", "pinned": "H200"}}
+
+
+def test_cp1_full_checkpoint_cell_lists_cp_as_substituted():
+    # row 53 with CP1 (strict KDA has no CP contract): cp 2 -> 1, TP / PP / EP unchanged
+    native, strict = b200_pair()
+    for run in (native, strict):
+        run["match"]["model_revision"] = b200.upstream.MODEL_REV
+        run["match"]["topology"].update(b200.SCOPE_TOPOLOGY, gpu="B200")
+        run["match"]["topology"]["actor"] = {**b200.SCOPE_TOPOLOGY["actor"], "cp": 1}
+    report = b200.compare(native, strict)
+    assert report["checker_mode"] == "b200-full-checkpoint-scope-substituted"
+    assert report["substituted_values"]["topology.actor"]["cp"] == 1
+    assert report["substituted_diffs"] == {
+        "topology.gpu": {"run": "B200", "pinned": "H200"},
+        "topology.actor.cp": {"run": 1, "pinned": 2},
+    }

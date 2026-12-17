@@ -126,6 +126,35 @@ def test_full_checkpoint_cell_refuses_another_layout(monkeypatch, bad):
         arm._full_checkpoint_args(_ns(**bad), 896)
 
 
+def test_full_checkpoint_cell_takes_cp1_and_keeps_the_rest(monkeypatch):
+    _fake_recipe(monkeypatch)
+    args = arm._full_checkpoint_args(_ns(cp=1), 896)
+    assert (args.pipeline_parallel_size, args.context_parallel_size) == (4, 1)
+    assert (args.tp_size_override, args.ep_size_override) == (4, 8)
+    assert (args.rollout_tp_size, args.rollout_ep_size, args.rollout_attn_dp_size) == (32, 32, 4)
+    assert arm._layout_deviation(_ns(cp=1, layers=arm.FULL_LAYERS), args) == {
+        "context_parallel_size": {"recipe": 2, "run": 1}
+    }
+    recipe = arm._full_checkpoint_args(_ns(), 896)
+    assert arm._layout_deviation(_ns(cp=None, layers=arm.FULL_LAYERS), recipe) == {}
+
+
+@pytest.mark.parametrize(
+    ("cp", "strict", "refused"),
+    [(2, "1", True), (1, "1", False), (2, "0", False), (1, "0", False)],
+)
+def test_strict_arm_with_cp_above_one_is_refused_before_ray(cp, strict, refused):
+    import types
+
+    args = types.SimpleNamespace(context_parallel_size=cp)
+    env = {"RL_KERNEL_KIMI_K31_STRICT": strict}
+    if refused:
+        with pytest.raises(SystemExit, match="item 34"):
+            arm.refuse_strict_cp(args, env)
+    else:
+        arm.refuse_strict_cp(args, env)
+
+
 def test_fixture_defaults_are_unchanged(monkeypatch):
     monkeypatch.setenv("MODEL_ARGS_NUM_LAYERS", "unset")  # restored after the test
     a = _ns(layers=4, num_nodes=1)

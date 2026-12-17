@@ -44,6 +44,7 @@ import dataclasses
 import json
 import os
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -127,6 +128,14 @@ def main() -> None:
     p.add_argument("--tp", type=int, default=None, help="Megatron TP (Miles tp_size_override)")
     p.add_argument("--ep", type=int, default=None, help="Megatron EP (Miles ep_size_override)")
     p.add_argument("--rollout-tp", type=int, default=None, help="SGLang TP per engine")
+    p.add_argument(
+        "--cp",
+        type=int,
+        choices=(1, 2),
+        default=None,
+        help="full-checkpoint cell only: Megatron CP (recipe 2). CP1 keeps TP4 PP4 EP8 and gives "
+        "DP2 on the same 32 GPUs; strict KDA has no CP contract (RFC #924 item 34)",
+    )
     p.add_argument("--num-rollout", type=int, default=6)
     p.add_argument("--rollout-batch-size", type=int, default=None, help="fixture 8; full: recipe")
     p.add_argument("--n-samples", type=int, default=None, help="fixture 8; full: recipe")
@@ -162,7 +171,22 @@ def main() -> None:
         args = _full_checkpoint_args(a, experts)
     else:
         args = _fixture_args(a, k3, W4A16LoraArgs, experts)
+    refuse_strict_cp(args)
     _run(a, args, train_w4a16_lora)
+
+
+def refuse_strict_cp(args: Any, env: Mapping[str, str] | None = None) -> None:
+    """Stop a strict arm with CP > 1 before Ray starts. Strict KDA (short conv and recurrence)
+    refuses a context-parallel split (RFC #924 item 34, not implemented); without this check
+    the arm only fails at its first training step, after the whole rollout."""
+    from rl_engine.integrations.common.kimi_k31_strict_env import strict_enabled
+
+    cp = int(getattr(args, "context_parallel_size", 1) or 1)
+    if cp > 1 and strict_enabled(env):
+        raise SystemExit(
+            f"strict arm with context_parallel_size={cp}: strict KDA has no context-parallel "
+            "contract (RFC #924 item 34); run the cell with --cp 1"
+        )
 
 
 def _full_checkpoint_args(a: argparse.Namespace, experts: int) -> Any:
@@ -171,7 +195,9 @@ def _full_checkpoint_args(a: argparse.Namespace, experts: int) -> Any:
     real native MXFP4 checkpoint, unchanged except for the arm-independent switches listed in the
     module docstring. The recipe's reward (deepscaler) and workload stay. The recipe accepts only
     its own ``H200`` profile, which for Kimi-K3.1 sets nothing but 8 GPUs per node, so it keeps that
-    profile; ``--hardware`` (``launch.json`` ``hardware``) records the GPU the cell ran on."""
+    profile; ``--hardware`` (``launch.json`` ``hardware``) records the GPU the cell ran on.
+    ``--cp 1`` is the one layout change it takes (strict KDA has no CP contract, RFC #924 item 34):
+    TP4 PP4 EP8 stay, DP becomes 2; ``launch.json`` ``layout_deviation`` records it."""
     from scripts.run_kimi_k31_w4a16_lora_32xh200 import ScriptArgs as Recipe32
 
     if experts != 896 or a.num_nodes != 4 or a.gpus_per_node != 8:
@@ -179,6 +205,7 @@ def _full_checkpoint_args(a: argparse.Namespace, experts: int) -> Any:
     if a.tp is not None or a.ep is not None or a.rollout_tp is not None:
         raise SystemExit("the full-checkpoint cell keeps the recipe's layout; drop --tp/--ep")
     recipe = Recipe32.__dataclass_fields__
+    cp = getattr(a, "cp", None) or recipe["context_parallel_size"].default
     batch = a.rollout_batch_size or recipe["rollout_batch_size"].default
     samples = a.n_samples or recipe["n_samples_per_prompt"].default
     return Recipe32(
@@ -194,6 +221,7 @@ def _full_checkpoint_args(a: argparse.Namespace, experts: int) -> Any:
         global_batch_size=batch * samples,
         rollout_max_response_len=a.max_response_len or recipe["rollout_max_response_len"].default,
         skip_saving=True,
+        context_parallel_size=cp,
         extra_args=_extra(a, experts),
     )
 
@@ -276,6 +304,16 @@ def _run(a: argparse.Namespace, args: Any, train_w4a16_lora: Any) -> None:
     train_w4a16_lora(args)
 
 
+def _layout_deviation(a: argparse.Namespace, args: Any) -> dict[str, Any]:
+    """Full-checkpoint cell: recipe fields this run changed ({} when it runs the recipe as is)."""
+    if a.layers != FULL_LAYERS or getattr(a, "cp", None) is None:
+        return {}
+    recipe = type(args).__dataclass_fields__["context_parallel_size"].default
+    if args.context_parallel_size == recipe:
+        return {}
+    return {"context_parallel_size": {"recipe": recipe, "run": args.context_parallel_size}}
+
+
 def _write_launch(a: argparse.Namespace, args: Any, captured: dict[str, Any]) -> None:
     launch = {
         "schema": "kimi-k31.miles-arm-launch.v1",
@@ -284,6 +322,7 @@ def _write_launch(a: argparse.Namespace, args: Any, captured: dict[str, Any]) ->
         "num_nodes": a.num_nodes,
         "hardware": a.hardware,
         "arm_extra_args": a.extra_args,
+        "layout_deviation": _layout_deviation(a, args),
         "script_args": {f.name: _plain(getattr(args, f.name)) for f in dataclasses.fields(args)},
         "derived": {
             "tensor_parallel_size": args.tensor_parallel_size,

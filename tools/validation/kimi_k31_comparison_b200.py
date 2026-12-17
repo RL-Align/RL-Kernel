@@ -31,9 +31,10 @@ substituted``. Its result is always a conditions-only record, never a comparison
 ``strict_provenance.accepted`` reports whether the real strict provenance passes.
 
 The report keeps #992's schema and fields (so #994's report and #995's bundle accept it) with the
-*real* match block, and adds ``checker_mode``, ``substituted_fields``, ``substituted_values`` and
-``upstream_checker``. It is a reduced-fixture cell on the GPU it ran on (``checker_mode`` starts
-with that GPU, e.g. ``b200-`` or ``h100-``), never a 32xH200 result.
+*real* match block, and adds ``checker_mode``, ``substituted_fields``, ``substituted_values``,
+``substituted_diffs`` (each leaf that differs from #992's pin, e.g. ``topology.actor.cp`` 1 vs 2 for
+row 53's CP1 cell) and ``upstream_checker``. It is a reduced-fixture cell on the GPU it ran on
+(``checker_mode`` starts with that GPU, e.g. ``b200-`` or ``h100-``), never a 32xH200 result.
 """
 
 from __future__ import annotations
@@ -110,6 +111,23 @@ def _scope_value(dotted: str) -> Any:
     if dotted == "algorithm":
         return PINNED_ALGORITHM
     return copy.deepcopy(_get({"topology": SCOPE_TOPOLOGY}, dotted))
+
+
+def scope_diffs(match: dict[str, Any], fields: tuple[str, ...]) -> dict[str, Any]:
+    """Every leaf of the substituted fields where the run differs from #992's pin, as
+    ``{dotted: {"run": ..., "pinned": ...}}`` (e.g. ``topology.actor.cp``: 1 vs 2)."""
+    diffs: dict[str, Any] = {}
+
+    def walk(dotted: str, run: Any, pinned: Any) -> None:
+        if isinstance(run, dict) and isinstance(pinned, dict):
+            for key in sorted(set(run) | set(pinned)):
+                walk(f"{dotted}.{key}", run.get(key), pinned.get(key))
+        elif json.dumps(run, sort_keys=True) != json.dumps(pinned, sort_keys=True):
+            diffs[dotted] = {"run": copy.deepcopy(run), "pinned": copy.deepcopy(pinned)}
+
+    for dotted in fields:
+        walk(dotted, _get(match, dotted), _scope_value(dotted))
+    return diffs
 
 
 CONDITIONS_ONLY = "kimi-k31.comparison-conditions-only.v1"
@@ -204,6 +222,7 @@ def compare(
     report["checker_mode"] = modes(native)[1 if substitute_loss else 0]
     report["substituted_fields"] = list(fields)
     report["substituted_values"] = substituted
+    report["substituted_diffs"] = scope_diffs(native["match"], fields)
     report["upstream_checker"] = upstream_result
     report["acceptance"] = (
         upstream.compare.__module__ + f": conditions only, {native['match']['topology']['gpu']} "
