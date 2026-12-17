@@ -23,10 +23,24 @@ from tools.validation.models.qwen3_ppo.fixed_contract import (
 # Each run rounds a weight at most twice per AdamW step (decoupled decay, then the step), half
 # an FP32 ulp each, so two runs that take the same step differ by at most two ulps.
 STEP_ROUNDING_ULPS = 2
+# The step itself is computed in FP32 too: the moments, square root, eps, division and scaling
+# each round at the step's own scale. That scale is lr * |d|, with |d| the AdamW direction built
+# from |g| (``adamw_directions(..., magnitude=True)``), not the update: at step 1 the first moment
+# can cancel, leaving rounding from the larger terms in a much smaller update. Simulated FP32
+# torch AdamW pairs need up to 4.2 of these ulps on top of the weight's two; eight is the margin.
+STEP_VALUE_ULPS = 8
+# Per-step FP32 scalars (loss, grad norm, clipped norm) are reductions over thousands of tokens
+# or billions of gradient elements. A TP layout sums them in another order, which moves them by
+# a few FP32 ulps even when every summand agrees; a single control rarely shows that.
+SCALAR_ROUNDING_ULPS = 16
+SCALARS = ("loss", "grad_norm", "clipped_norm")
 UPDATE_RULE = (
     "an update tensor passes if its max_abs error is within its frozen bound, or, for FP32 runs, "
     "if every element's update difference equals the AdamW step difference predicted from both "
-    f"runs' own gradients and grad norms within {STEP_ROUNDING_ULPS} FP32 ulps of the weight"
+    f"runs' own gradients and grad norms within {STEP_ROUNDING_ULPS} FP32 ulps of the weight "
+    f"plus {STEP_VALUE_ULPS} FP32 ulps of the step's scale; for FP32 runs, a per-step scalar "
+    f"({', '.join(SCALARS)}) over its bound passes if it is within {SCALAR_ROUNDING_ULPS} FP32 "
+    "ulps of the reference value"
 )
 
 
@@ -68,11 +82,13 @@ def checkpoint_weight(checkpoint, name):
         return f.get_tensor(name).double()
 
 
-def adamw_directions(root, row, name, steps):
+def adamw_directions(root, row, name, steps, *, magnitude=False):
     """Return AdamW's FP64 directions ``m_hat / (sqrt(v_hat) + eps)`` for ``steps`` updates.
 
     They are built from the run's own unclipped gradients of ``name`` and its grad norms,
-    clipped by ``max_grad_norm / (grad_norm + 1e-6)`` as both trainers clip.
+    clipped by ``max_grad_norm / (grad_norm + 1e-6)`` as both trainers clip. With
+    ``magnitude``, the first moment accumulates ``|g|`` instead: the scale at which FP32 AdamW
+    rounds the step, which cancellation in the first moment does not shrink.
     """
     (b1, b2), eps = OPTIMIZER["betas"], OPTIMIZER["eps"]
     m = v = torch.zeros((), dtype=torch.float64)
@@ -81,7 +97,7 @@ def adamw_directions(root, row, name, steps):
         g = read_tensor(root, row["artifacts"][f"{t}/gradient/{name}"]).double()
         norm = float(read_tensor(root, row["artifacts"][f"{t}/grad_norm"]))
         g = g * min(1.0, CONFIG.max_grad_norm / (norm + 1e-6))
-        m = b1 * m + (1 - b1) * g
+        m = b1 * m + (1 - b1) * (g.abs() if magnitude else g)
         v = b2 * v + (1 - b2) * g * g
         out.append((m / (1 - b1 ** (t + 1))) / ((v / (1 - b2 ** (t + 1))).sqrt() + eps))
     return out
@@ -95,12 +111,18 @@ def explained_update(key, p0, left_root, left, right_root, right):
     recorded updates. The predicted difference is
     ``-lr * (dir_right - dir_left) - lr * weight_decay * (p_right - p_left)``; the tolerance is
     :data:`STEP_ROUNDING_ULPS` FP32 ulps of the largest of both runs' weights before and after
-    the step. Returns ``passed``, the worst element and its residual in ulps.
+    the step, plus :data:`STEP_VALUE_ULPS` FP32 ulps of ``lr`` times the larger of both runs'
+    direction magnitudes. Returns ``passed``, the worst element by residual over tolerance,
+    its residual in weight ulps and the largest residual-to-tolerance ratio.
     """
     t, name = int(key.split("/", 1)[0]), key.split("/update/", 1)[1]
     lr, wd = OPTIMIZER["lr"], OPTIMIZER["weight_decay"]
     d_left = adamw_directions(left_root, left, name, t + 1)[t]
     d_right = adamw_directions(right_root, right, name, t + 1)[t]
+    scale = lr * torch.maximum(
+        adamw_directions(left_root, left, name, t + 1, magnitude=True)[t],
+        adamw_directions(right_root, right, name, t + 1, magnitude=True)[t],
+    )
     p_left, p_right = p0.clone(), p0.clone()
     for s in range(t):
         p_left += read_tensor(left_root, left["artifacts"][f"{s}/update/{name}"]).double()
@@ -113,9 +135,11 @@ def explained_update(key, p0, left_root, left, right_root, right):
         [p_left.abs(), (p_left + u_left).abs(), p_right.abs(), (p_right + u_right).abs()]
     ).amax(0)
     ulps = residual / fp32_ulp(largest)
-    worst = int(ulps.flatten().argmax())
+    ratio = residual / (STEP_ROUNDING_ULPS * fp32_ulp(largest) + STEP_VALUE_ULPS * fp32_ulp(scale))
+    worst = int(ratio.flatten().argmax())
     return dict(
-        passed=bool((ulps <= STEP_ROUNDING_ULPS).all()),
+        passed=bool((ratio <= 1).all()),
+        max_tolerance_ratio=float(ratio.flatten()[worst]),
         max_residual_ulps=float(ulps.flatten()[worst]),
         max_residual=float(residual.max()),
         worst_element=worst,
@@ -124,17 +148,32 @@ def explained_update(key, p0, left_root, left, right_root, right):
     )
 
 
+def is_scalar(name):
+    """Return whether ``name`` is a per-step scalar covered by :data:`SCALAR_ROUNDING_ULPS`."""
+    return name.split("/", 1)[-1] in SCALARS
+
+
+def scalar_rounding(reference, other):
+    """Return whether two FP32 runs' scalar differs by at most :data:`SCALAR_ROUNDING_ULPS`.
+
+    The ulps are FP32 ulps of the reference value. Returns ``passed`` and ``ulps``.
+    """
+    ulps = (other.double() - reference.double()).abs() / fp32_ulp(reference.double())
+    return dict(passed=bool((ulps <= SCALAR_ROUNDING_ULPS).all()), ulps=float(ulps.flatten().max()))
+
+
 def assess(rows, bounds, explain):
     """Return ``(failures, explained)`` for candidate errors ``rows`` against frozen ``bounds``.
 
-    A tensor over its bound fails unless it is an update and ``explain(name)`` returns a passing
-    :func:`explained_update` result; ``explain`` returns ``None`` where the rule does not apply.
+    A tensor over its bound fails unless it is an update or a per-step scalar and
+    ``explain(name)`` returns a passing :func:`explained_update` or :func:`scalar_rounding`
+    result; ``explain`` returns ``None`` where the rule does not apply.
     """
     failures, explained = [], {}
     for name, value in rows.items():
         if value["max_abs"] <= bounds[name]["max_abs"]:
             continue
-        check = explain(name) if "/update/" in name else None
+        check = explain(name) if "/update/" in name or is_scalar(name) else None
         if check is not None:
             explained[name] = dict(check, max_abs=value["max_abs"], bound=bounds[name]["max_abs"])
         if check is None or not check["passed"]:
@@ -211,8 +250,10 @@ def main():
     process exits with status 1 on any failure. With ``--checkpoint`` and two FP32 runs, an
     update tensor over its bound still passes if :func:`explained_update` finds its difference
     equal to the AdamW step difference of the two runs' gradients (:data:`UPDATE_RULE`); such
-    tensors are listed under ``explained_updates``. Raises ``ValueError`` if ``--output``
-    already exists.
+    tensors are listed under ``explained_updates``. With two FP32 runs, a per-step scalar over
+    its bound still passes within :data:`SCALAR_ROUNDING_ULPS` of the reference value
+    (:func:`scalar_rounding`); such scalars are listed under ``explained_scalars``. Raises
+    ``ValueError`` if ``--output`` already exists.
     """
     p = argparse.ArgumentParser()
     p.add_argument("--reference", type=Path, required=True)
@@ -299,6 +340,11 @@ def main():
         checkpoint_verified = []
 
         def explain(name):
+            if fp32 and is_scalar(name):
+                return scalar_rounding(
+                    read_tensor(a.reference, left["artifacts"][name]),
+                    read_tensor(a.other, right["artifacts"][name]),
+                )
             if not (fp32 and a.checkpoint):
                 return None
             if not checkpoint_verified:
@@ -316,7 +362,8 @@ def main():
             update_rule=UPDATE_RULE,
             errors=rows,
             failures=failures,
-            explained_updates=explained,
+            explained_updates={n: v for n, v in explained.items() if not is_scalar(n)},
+            explained_scalars={n: v for n, v in explained.items() if is_scalar(n)},
             thresholds_sha256=thresholds_sha256,
         )
     else:

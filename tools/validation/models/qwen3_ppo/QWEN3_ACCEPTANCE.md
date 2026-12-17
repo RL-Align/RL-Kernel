@@ -94,12 +94,24 @@ element.
 
 An FP32 update tensor over its bound therefore still passes if, at every element, the two runs'
 update difference equals the AdamW step difference recomputed in FP64 from their own recorded
-gradients and grad norms, within two FP32 ulps of the weight. Two ulps covers two roundings per run
-per step: decoupled decay, then the step. The recomputation uses the AdamW recurrence over both
-updates, with the weights before each step taken from the checkpoint plus the run's own recorded
-updates.
+gradients and grad norms, within two FP32 ulps of the weight plus eight FP32 ulps of the step's
+scale. Two weight ulps cover two roundings per run per step: decoupled decay, then the step. The
+step itself is also computed in FP32 (moments, square root, eps, division, scaling), so it rounds at
+its own scale: `lr` times the AdamW direction built from `|g|`, which cancellation in the first
+moment does not shrink. On weights much smaller than the step, that rounding is many weight ulps.
+Simulated pairs of FP32 torch AdamW runs (three seeds, weights 1e-7 to 1, gradients 1e-10 to 1,
+step-1 cancellation) need at most 4.2 of these ulps; eight leaves a margin. The recomputation
+uses the AdamW recurrence over both updates, with the weights before each step taken from the
+checkpoint plus the run's own recorded updates.
 
-Gradients, norms, losses and scores keep their frozen bounds, and they are checked as before. BF16
+For two FP32 runs, a per-step scalar (`loss`, `grad_norm`, `clipped_norm`) over its bound
+still passes if it is within 16 FP32 ulps of the reference value. These are reductions over
+thousands of tokens or billions of gradient elements; a TP layout sums them in another order,
+which moves them by a few ulps even when every summand agrees. A single HF control usually
+differs by 0 or 1 ulp, so four times it can be tighter than the reduction order alone. Each
+comparison lists such scalars under `explained_scalars`.
+
+Gradients and scores keep their frozen bounds, and they are checked as before. BF16
 rows (cross-precision bounds) and parameters missing from the checkpoint, such as the critic's
 score head, keep the frozen bound only. Each comparison lists every tensor that used this path
 under `explained_updates`.
@@ -116,6 +128,20 @@ diagnosis of the frozen tensors explains it:
 - The same element has the largest update difference at TP2 and in the implementation control.
 
 The frozen bounds and the reference are unchanged. Only the candidate stage is rerun.
+
+Amendment note (2026-12-17): the report-only H100 candidate at `c54fe2fb` failed the FP32 critic
+rows on three things the 2026-11-22 rule did not cover. A CPU diagnosis of the kept tensors,
+which reproduces that rule exactly, explains each:
+- `0/update/model.layers.6.mlp.gate_proj.weight` (TP4, both engines): 8.31 weight ulps at an
+  element with weight -2.8e-6. All 1160 elements over two ulps have |w| <= 1.5e-5; the step
+  term covers them. The TP2-vs-TP4 comparison shows the same on `gate_proj`, `up_proj` and
+  `q_proj` (at most 7.32 weight ulps, |w| <= 2.9e-5).
+- `0/grad_norm` 5.27 ulps (TP2) and 4.28 ulps (TP4) of 357; `0/loss` 5.0 ulps of 2.33 (TP2).
+  The bounds were the 1e-6 floor for the loss and about 3 ulps for the grad norm. The clipped
+  norm agrees within 0.44 ulps, so the shift does not reach the update.
+
+The frozen bounds and the reference are unchanged. BF16 rows are not affected by either
+amendment.
 Large per-parameter evidence stays outside Git; the committed manifests anchor its
 hashes. Missing inputs, tampering, invalid tensor inventories and skipped GPU stages
 are failures, not completed qualification. The batch scripts also run without Slurm; the

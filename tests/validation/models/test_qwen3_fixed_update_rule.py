@@ -7,9 +7,12 @@ import torch
 from safetensors.torch import save_file
 
 from tools.validation.models.qwen3_ppo.compare_fixed import (
+    SCALAR_ROUNDING_ULPS,
     assess,
     checkpoint_weight,
     explained_update,
+    fp32_ulp,
+    scalar_rounding,
 )
 from tools.validation.models.qwen3_ppo.fixed_contract import CONFIG, OPTIMIZER, write_tensor
 
@@ -118,6 +121,52 @@ def test_a_one_ulp_wrong_weight_is_not_explained(tmp_path):
     right["artifacts"][f"0/update/{NAME}"] = write_tensor(tmp_path / "right", f"0/update/{NAME}", u)
     check = _explain(tmp_path, p0, left, right, 0)
     assert not check["passed"] and check["worst_element"] == 3
+
+
+@pytest.mark.parametrize("step", [0, 1])
+def test_step_rounding_on_tiny_weights_is_explained(tmp_path, step):
+    """On weights far smaller than the step, the step's own FP32 rounding dominates the weight's
+    ulps (the PR #548 step-6 L6 gate_proj case: 8.3 weight ulps at |w| = 2.8e-6)."""
+    torch.manual_seed(1)
+    n = 200_000
+    p0 = torch.randn(n) * 1e-6
+    grads = [torch.randn(n) * 1e-3, torch.randn(n) * 1e-3]
+    left = _run(tmp_path / "left", p0, grads)
+    right = _run(tmp_path / "right", p0, [g * (1 + 1e-6 * torch.randn(n)) for g in grads])
+    check = _explain(tmp_path, p0, left, right, step)
+    assert check["passed"], check
+    assert check["max_residual_ulps"] > 2  # the weight-only tolerance would reject it
+
+
+def test_first_moment_cancellation_at_step_one_is_explained(tmp_path):
+    """Where the step-1 gradient undoes step 0's, the first moment cancels: the update is far
+    smaller than the terms AdamW rounded, so its own ulps would not cover the rounding."""
+    torch.manual_seed(2)
+    n = 200_000
+    p0 = torch.randn(n) * 1e-4
+    g0 = torch.randn(n) * 1e-3
+    grads = [g0, -g0 * 0.9 * (1 + 1e-2 * torch.randn(n))]
+    left = _run(tmp_path / "left", p0, grads)
+    right = _run(tmp_path / "right", p0, [g * (1 + 1e-6 * torch.randn(n)) for g in grads])
+    assert _explain(tmp_path, p0, left, right, 1)["passed"]
+
+
+@pytest.mark.parametrize("ulps,passed", [(5, True), (SCALAR_ROUNDING_ULPS, True), (17, False)])
+def test_scalar_rounding_counts_fp32_ulps_of_the_reference(ulps, passed):
+    reference = torch.tensor(357.25, dtype=torch.float64)
+    other = reference + ulps * fp32_ulp(reference)
+    check = scalar_rounding(reference, other)
+    assert check["passed"] is passed
+    assert check["ulps"] == pytest.approx(ulps)
+
+
+def test_assess_lets_explained_scalars_through():
+    rows = {"0/loss": dict(max_abs=3.0), "0/grad_norm": dict(max_abs=3.0)}
+    bounds = {name: dict(max_abs=1.0) for name in rows}
+    verdict = {"0/loss": dict(passed=True), "0/grad_norm": dict(passed=False)}
+    failures, explained = assess(rows, bounds, verdict.get)
+    assert failures == ["0/grad_norm"]
+    assert set(explained) == {"0/loss", "0/grad_norm"}
 
 
 def test_assess_only_lets_explained_updates_through():
