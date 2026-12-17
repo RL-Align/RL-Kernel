@@ -25,7 +25,11 @@ ROOT = Path(__file__).resolve().parents[2]
     [
         ("rl_engine.kernels.registry", "rl_engine.runtime.registry", "kernel_registry"),
         ("rl_engine.runtime_mode", "rl_engine.runtime.policy", "strict_contract_enabled"),
-        ("rl_engine.integrations.state", "rl_engine.integrations.common.state", "_ACTIVE"),
+        (
+            "rl_engine.integrations.state",
+            "rl_engine.integrations.common.state",
+            "_PUBLISHED_SNAPSHOT",
+        ),
         ("rl_engine.kernels.ops.vjp_fp32", "rl_engine.ops.autograd.vjp_fp32", "reduce_rows_fp32"),
         ("rl_engine.kernels.gtest.tolerance", "rl_engine.contracts.numerical", "load_contract"),
     ],
