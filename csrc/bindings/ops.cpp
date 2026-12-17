@@ -36,7 +36,10 @@ std::vector<torch::Tensor> fused_softcap_linear_logp_sm90_forward(
     torch::Tensor target,
     torch::optional<torch::Tensor> bias,
     double output_multiplier,
-    double softcap);
+    double softcap,
+    bool partials_only, bool save_projection);
+std::vector<torch::Tensor> merge_softcap_linear_logp_sm90(
+    torch::Tensor part_max, torch::Tensor part_sum, torch::Tensor part_zt);
 std::vector<torch::Tensor> fused_linear_logp_sm90_backward(torch::Tensor grad_logp,
                                                            torch::Tensor hidden,
                                                            torch::Tensor weight,
@@ -679,7 +682,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("fused_softcap_linear_logp_sm90", &fused_softcap_linear_logp_sm90_forward,
           "Muse softcap LM-head selected log-prob forward, SM90; canonical 128-tile partials",
           py::arg("hidden"), py::arg("weight"), py::arg("target"),
-          py::arg("bias") = py::none(), py::arg("output_multiplier"), py::arg("softcap"));
+          py::arg("bias") = py::none(), py::arg("output_multiplier"), py::arg("softcap"),
+          py::arg("partials_only") = false, py::arg("save_projection") = false);
+    m.def("merge_softcap_linear_logp_sm90", &merge_softcap_linear_logp_sm90,
+          "Merge Muse softcap FP32 partials in ascending global vocabulary order");
     m.def("linear_logp_probs_bf16_forward", &linear_logp_probs_bf16_forward,
           "Build bf16 softmax probabilities and selected log-prob from bf16 logits");
     m.def("linear_logp_bf16_forward", &linear_logp_bf16_forward,
