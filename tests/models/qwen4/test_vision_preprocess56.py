@@ -37,7 +37,6 @@ from rl_engine.models.qwen4.vision_preprocess import (
     batch_to_mapping,
     build_verl_vlm_messages,
     expected_temporal_grid_t,
-    live_vllm_preprocess_status,
     load_image_processor,
     load_qwen4_vl_processor,
     load_video_processor,
@@ -49,9 +48,13 @@ from rl_engine.models.qwen4.vision_preprocess import (
     process_geo3k_verl_sample_full,
     process_images,
     process_videos,
-    resolve_vllm_python,
     summarize_processor_pins,
     tokenizer_assets_present,
+)
+from tests.models.qwen4.processor_compat import (
+    live_vllm_preprocess_status,
+    load_qwen4_vl_processor_with_compat_glue,
+    resolve_vllm_python,
 )
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -59,6 +62,12 @@ PROCESSOR_DIR = Path(__file__).resolve().parents[3] / ".tmp_qwen4_upstream"
 _LIVE_VLLM_PREPROCESS = Path(__file__).resolve().parent / "_live_vllm_preprocess_check.py"
 HAS_PROCESSOR = (PROCESSOR_DIR / "preprocessor_config.json").is_file()
 HAS_TOKENIZER = HAS_PROCESSOR and tokenizer_assets_present(PROCESSOR_DIR)
+try:
+    import qwen_vl_utils  # noqa: F401
+
+    HAS_QWEN_VL_UTILS = True
+except Exception:  # pragma: no cover
+    HAS_QWEN_VL_UTILS = False
 
 
 def _tokenizer_importable() -> bool:
@@ -146,13 +155,13 @@ def test_video_fps_matches_released_processor_default() -> None:
 
 
 def test_transformers_runtime_matches_pyproject_pin() -> None:
-    """Runtime transformers must match pyproject / vLLM bring-up pin (5.12.1)."""
+    """Runtime transformers must match pyproject pin (5.13.1)."""
     runtime = transformers.__version__
     summary = summarize_processor_pins()
     assert summary["pyproject_transformers_pin"] == PYPROJECT_TRANSFORMERS_PIN
     assert runtime == PYPROJECT_TRANSFORMERS_PIN, (
         f"transformers runtime={runtime} != pinned {PYPROJECT_TRANSFORMERS_PIN}; "
-        "install the pyproject pin (matches fleet vLLM env tf 5.12.1)"
+        "install the pyproject pin (transformers==5.13.1)"
     )
 
 
@@ -176,7 +185,9 @@ def test_process_image_fixture_shapes_and_tower_consume() -> None:
     merge_unit = int(VISION_PROFILE["spatial_merge_size"]) ** 2
     assert merged_token_count(grid) == n_tokens // merge_unit
 
-    tower = Qwen4VisionTower(depth=1, frozen=True).eval()
+    # Shape smoke only: use HF-eager backend so preprocess tests stay
+    # independent of DetGemmOp / bf16 requirements.
+    tower = Qwen4VisionTower(depth=1, frozen=True, linear_backend="pytorch").eval()
     with torch.no_grad():
         out = tower(batch.tower_pixel_values(), grid)
     assert out.pooler_output.shape[0] == merged_token_count(grid)
@@ -226,7 +237,7 @@ def test_process_video_temporal_patch2_grid_with_pinned_metadata() -> None:
     n_tokens = int((grid[:, 0] * grid[:, 1] * grid[:, 2]).sum().item())
     assert batch.pixel_values_videos.shape[0] == n_tokens
 
-    tower = Qwen4VisionTower(depth=1, frozen=True).eval()
+    tower = Qwen4VisionTower(depth=1, frozen=True, linear_backend="pytorch").eval()
     with torch.no_grad():
         out = tower(batch.tower_pixel_values(), grid)
     assert out.last_hidden_state.shape[0] == n_tokens
@@ -307,6 +318,7 @@ def test_process_rejects_both_or_neither_modality() -> None:
 
 
 @pytest.mark.skipif(not HAS_PROCESSOR, reason="processor checkout missing")
+@pytest.mark.skipif(not HAS_QWEN_VL_UTILS, reason="qwen-vl-utils missing")
 def test_geo3k_verl_sample_schema_and_train_vllm_bitwise() -> None:
     sample = json.loads((FIXTURES / "qw4_56_geo3k_verl_sample.json").read_text())
     meta = assert_geo3k_verl_sample(sample)
@@ -323,6 +335,7 @@ def test_geo3k_verl_sample_schema_and_train_vllm_bitwise() -> None:
 
 
 @pytest.mark.skipif(not HAS_PROCESSOR, reason="processor checkout missing")
+@pytest.mark.skipif(not HAS_QWEN_VL_UTILS, reason="qwen-vl-utils missing")
 def test_geo3k_verl_build_messages_matches_placeholder_order() -> None:
     sample = json.loads((FIXTURES / "qw4_56_geo3k_verl_sample.json").read_text())
     messages, images, videos = build_verl_vlm_messages(sample, fixture_dir=FIXTURES)
@@ -352,6 +365,7 @@ def test_geo3k_verl_sample_rejects_bad_schema() -> None:
     not HAS_FULL_PROCESSOR,
     reason="full Qwen4VLProcessor needs tokenizer assets + xgrammar",
 )
+@pytest.mark.skipif(not HAS_QWEN_VL_UTILS, reason="qwen-vl-utils missing")
 def test_geo3k_verl_full_processor_pixels_match_vision_only() -> None:
     sample = json.loads((FIXTURES / "qw4_56_geo3k_verl_sample.json").read_text())
     vision = process_geo3k_verl_sample(
@@ -387,7 +401,7 @@ def test_full_processor_image_pixels_match_subprocessor() -> None:
     full_b = process_conversation_with_full_processor(
         messages,
         images=[image],
-        processor=load_qwen4_vl_processor(PROCESSOR_DIR),
+        processor=load_qwen4_vl_processor_with_compat_glue(PROCESSOR_DIR),
     )
     assert full_a.pixel_values is not None and vision_only.pixel_values is not None
     assert torch.equal(full_a.pixel_values, vision_only.pixel_values)
@@ -445,7 +459,7 @@ def test_live_vllm_preprocess_parity() -> None:
             "that can `import vllm, torch`."
         )
     assert _LIVE_VLLM_PREPROCESS.is_file(), _LIVE_VLLM_PREPROCESS
-    from rl_engine.models.qwen4.vision_preprocess import _vllm_ld_library_path
+    from tests.models.qwen4.processor_compat import _vllm_ld_library_path
 
     env = {
         **os.environ,
@@ -983,11 +997,31 @@ def test_load_geo3k_image_accepts_all_verl_encodings() -> None:
     from_rel = _load_geo3k_image({"path": "qw4_56_solid_64.png"}, fixture_dir=FIXTURES)
     for image in (from_pil, from_str, from_path, from_bytes, from_wrapped, from_rel):
         assert image.mode == "RGB"
+        # Message-stage load mirrors verl ``_build_messages`` (no smart_resize yet).
         assert image.size == pil.size
 
     # A non-RGB PIL image must be converted, not passed through.
     rgba = Image.open(path).convert("RGBA")
     assert _load_geo3k_image(rgba, fixture_dir=None).mode == "RGB"
+
+
+@pytest.mark.skipif(not HAS_QWEN_VL_UTILS, reason="qwen-vl-utils missing")
+def test_prepare_geo3k_image_for_processor_applies_verl_smart_resize() -> None:
+    """Processor stage must run ``fetch_image`` like verl ``process_image``."""
+    from qwen_vl_utils import fetch_image
+
+    from rl_engine.models.qwen4.vision_preprocess import (
+        _load_geo3k_image,
+        _prepare_geo3k_image_for_processor,
+    )
+
+    big = Image.new("RGB", (2048, 1536), (7, 8, 9))
+    loaded = _load_geo3k_image(big, fixture_dir=None)
+    assert loaded.size == (2048, 1536)
+    prepared = _prepare_geo3k_image_for_processor(loaded)
+    expected = fetch_image({"image": big.copy()})
+    assert prepared.size == expected.size
+    assert prepared.size != (2048, 1536)
 
 
 def test_load_geo3k_image_rejects_bad_entries() -> None:
@@ -1008,7 +1042,7 @@ def test_build_verl_vlm_messages_multi_image_order() -> None:
     multi["prompt"] = [{"role": "user", "content": "First <image> then <image> done"}]
     messages, images, videos = build_verl_vlm_messages(multi, fixture_dir=FIXTURES)
     assert videos == []
-    # Fixture names are HxW; PIL exposes (width, height).
+    # Fixture names are HxW; PIL exposes (width, height). Message stage is pre-resize.
     assert [(image.height, image.width) for image in images] == [(64, 64), (48, 80)]
     kinds = [part["type"] for part in messages[0]["content"]]
     assert kinds == ["text", "image", "text", "image", "text"]
@@ -1111,6 +1145,7 @@ def test_process_geo3k_verl_sample_rejects_bad_path() -> None:
 
 
 @pytest.mark.skipif(not HAS_PROCESSOR, reason="processor checkout missing")
+@pytest.mark.skipif(not HAS_QWEN_VL_UTILS, reason="qwen-vl-utils missing")
 def test_geo3k_multi_image_train_vllm_and_full_paths_agree() -> None:
     sample = json.loads((FIXTURES / "qw4_56_geo3k_verl_sample.json").read_text())
     multi = dict(sample)
@@ -1246,13 +1281,13 @@ def test_tokenizer_assets_present_reports_false(tmp_path: Path) -> None:
 
 @pytest.mark.skipif(not HAS_FULL_PROCESSOR, reason="needs tokenizer + xgrammar")
 def test_glue_install_is_idempotent_and_video_requires_metadata() -> None:
-    from rl_engine.models.qwen4.vision_preprocess import _install_qwen4_processor_glue
+    from tests.models.qwen4.processor_compat import install_qwen4_processor_glue
 
-    proc_cls = type(load_qwen4_vl_processor(PROCESSOR_DIR))
-    assert _install_qwen4_processor_glue(proc_cls) is proc_cls
-    assert _install_qwen4_processor_glue(proc_cls) is proc_cls
+    proc_cls = type(load_qwen4_vl_processor_with_compat_glue(PROCESSOR_DIR))
+    assert install_qwen4_processor_glue(proc_cls) is proc_cls
+    assert install_qwen4_processor_glue(proc_cls) is proc_cls
 
-    proc = load_qwen4_vl_processor(PROCESSOR_DIR)
+    proc = load_qwen4_vl_processor_with_compat_glue(PROCESSOR_DIR)
     with pytest.raises(ValueError, match="requires video_metadata"):
         proc._process_videos(
             videos=[[np.zeros((32, 32, 3), dtype=np.uint8)] * 4],
@@ -1270,24 +1305,23 @@ def test_live_vllm_preprocess_status_shape() -> None:
 
 
 def test_resolve_vllm_python_skips_missing_candidates(monkeypatch) -> None:
-    from rl_engine.models.qwen4 import vision_preprocess as vp
+    import tests.models.qwen4.processor_compat as vp
 
-    monkeypatch.setattr(vp, "VLLM_PYTHON_CANDIDATES", ("/nonexistent/python",))
     monkeypatch.delenv("RL_KERNEL_VLLM_PYTHON", raising=False)
-    # A nonexistent candidate must be skipped, never returned.
+    monkeypatch.setattr(vp.sys, "executable", "/nonexistent/python")
+    # Missing env + missing sys.executable must not invent a path.
     result = vp.resolve_vllm_python()
-    assert result != "/nonexistent/python"
-    assert result is None or Path(result).is_file()
+    assert result is None
 
 
 def test_patch_batch_feature_skip_tensor_conversion_fallback() -> None:
-    from rl_engine.models.qwen4.vision_preprocess import (
-        _patch_batch_feature_skip_tensor_conversion,
+    from tests.models.qwen4.processor_compat import (
+        patch_batch_feature_skip_tensor_conversion,
     )
     from transformers.feature_extraction_utils import BatchFeature
 
-    _patch_batch_feature_skip_tensor_conversion()
-    _patch_batch_feature_skip_tensor_conversion()  # idempotent
+    patch_batch_feature_skip_tensor_conversion()
+    patch_batch_feature_skip_tensor_conversion()  # idempotent
 
     held = BatchFeature(
         data={"a": [[1, 2]], "b": "keep"},
@@ -1380,7 +1414,7 @@ def test_build_verl_vlm_messages_matches_upstream_rlhf_dataset() -> None:
     verl_fn = load_verl_build_messages()
     if path is None or verl_fn is None:
         pytest.skip(
-            "verl rl_dataset.py not found under VERL_RL_DATASET_CANDIDATES; "
+            "verl rl_dataset.py not found; set RL_KERNEL_VERL_RL_DATASET; "
             "set up FinAgent/verl or extend the candidate list"
         )
 
@@ -1459,7 +1493,7 @@ def test_live_vllm_call_hf_processor_parity() -> None:
         )
     script = Path(__file__).resolve().parent / "_live_vllm_call_hf_processor_check.py"
     assert script.is_file(), script
-    from rl_engine.models.qwen4.vision_preprocess import _vllm_ld_library_path
+    from tests.models.qwen4.processor_compat import _vllm_ld_library_path
 
     env = {
         **os.environ,

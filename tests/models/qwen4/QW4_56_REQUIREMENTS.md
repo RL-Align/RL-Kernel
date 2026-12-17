@@ -27,8 +27,8 @@ identical inputs for vLLM rollout* · *Extend verl VLM path*.
 | Single video-metadata derivation for both paths | `_derive_video_metadata` | `test_full_and_subprocessor_derive_identical_video_metadata` (field-by-field) → pass | none |
 | Fail-closed without processor checkout | `test_processor_checkout_required_fail_closed` | pass when checkout present; **fails** CI if missing | none |
 | Fail-closed when tokenizer present but xgrammar missing | `test_full_processor_deps_fail_closed_when_tokenizer_present` | pass with `.[qwen4-vision]` | none |
-| pyproject `transformers==5.12.1` (aligned to fleet vLLM env) | pin + runtime assert + `ci/scripts/run_gpu_ci.sh` | `test_transformers_runtime_matches_pyproject_pin` → pass | none |
-| Live vLLM preprocess pixel parity | `_live_vllm_preprocess_check.py` via `/mnt/2/44/dxsam/envs/vllm` (ours ≡ Auto* ≡ vLLM HF classes) | `test_live_vllm_preprocess_parity` → **executed and passed** | none at processor-class layer |
+| pyproject `transformers==5.13.1` (repo pin; no fleet downgrade) | pin + runtime assert + `ci/scripts/run_gpu_ci.sh` | `test_transformers_runtime_matches_pyproject_pin` → pass | HF≥5.26 gold stays in isolated `.venv_hf526` |
+| Live vLLM preprocess pixel parity | `_live_vllm_preprocess_check.py` via `RL_KERNEL_VLLM_PYTHON` (ours ≡ Auto* ≡ vLLM HF classes) | `test_live_vllm_preprocess_parity` → skip unless env set | none at processor-class layer |
 | Live vLLM `_call_hf_processor` inputs | `_live_vllm_call_hf_processor_check.py` (lightweight ctx, **no 35B weights**) | image + video pixels/grids ≡ SSOT → **executed and passed** | full LLM / tower features are QW4-57+ |
 | Platform ROCm | — | hip unset → **INCONCLUSIVE** | MI35x smoke |
 | mRoPE / ViT / merger / full VLM GRPO | out of scope | — | QW4-59 / 57 / 58 / 60 |
@@ -91,9 +91,10 @@ Final-review regressions (caught on the last pass):
 7. **Empty media batches:** `process_images([])` previously bubbled an HF
    `IndexError`; both image and video empty batches now fail closed with a clear
    `ValueError`.
-8. **CI pin drift:** `ci/scripts/run_gpu_ci.sh` still installed `transformers==5.13.1`
-   while pyproject / fleet vLLM / runtime assert all say `5.12.1`. Aligned CI to
-   `5.12.1`.
+8. **CI pin drift (reverted):** do **not** downgrade the repo-wide pin to fleet
+   `5.12.1`. Keep `transformers==5.13.1` in pyproject + `run_gpu_ci.sh`; HF≥5.26
+   gold remains an isolated `.venv_hf526`. geo3k rows require `qwen-vl-utils`
+   (`fetch_image` / smart_resize) via the `qwen4-vision` extra.
 
 ## Explicit non-claims
 
