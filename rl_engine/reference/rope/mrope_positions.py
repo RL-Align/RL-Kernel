@@ -27,13 +27,19 @@ Both sides of RL training use this rule:
   ``Qwen3VLModel.get_rope_index``). verl prefixes it with a text row to build
   its ``(4, seq_len)`` position ids once ``hf_processor`` binds it to the
   processor; verl c32d2e92 has no ``Qwen4VLProcessor`` case yet and falls back
-  to 1-D positions.
+  to 1-D positions, so trainer and vLLM positions will not match until verl
+  binds ``get_rope_index`` for ``Qwen4VLProcessor`` (tracked under QW4-56 /
+  QW4-60 in #923).
 
 vLLM locates media by placeholder offset and transformers by token id. The two
-agree on prompts from the Qwen4 processor, where every image and every video
-frame is one pad run inside vision delimiters. This golden reads token ids like
-transformers and rejects a run whose length does not match its grid, as well as
-runs or grids left without a partner.
+agree on unpruned prompts from the Qwen4 processor, where every image and every
+video frame is one full ``(h // m) * (w // m)`` pad run inside vision
+delimiters. This golden reads token ids like transformers and fails closed with
+``ValueError`` on a run whose length does not match its grid, as well as on
+runs or grids left without a partner. vLLM EVS video pruning
+(``recompute_mrope_positions``, where the retained tokens of all frames are
+lumped into the first frame's pad run and later frames may have none) is not
+covered yet and is rejected by this contract.
 """
 
 from __future__ import annotations

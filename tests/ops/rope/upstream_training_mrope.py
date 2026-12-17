@@ -183,8 +183,9 @@ def get_processor_token_id(processor, token_name: str) -> int | None:
 
 class AgentLoopWorker:
     def __init__(self) -> None:
-        # verl c32d2e92's hf_processor has no Qwen4VLProcessor case (QW4-56); bind
-        # get_rope_index the way it does for Qwen3VLProcessor.
+        # verl c32d2e92's hf_processor has no Qwen4VLProcessor case (tracked
+        # under QW4-56 / QW4-60 in #923); bind get_rope_index the way it does
+        # for Qwen3VLProcessor.
         self.processor = SimpleNamespace(
             image_token_id=QWEN4_IMAGE_TOKEN_ID,
             video_token_id=QWEN4_VIDEO_TOKEN_ID,
