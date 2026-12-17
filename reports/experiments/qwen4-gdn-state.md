@@ -1,17 +1,27 @@
-# QW4-43 · GDN state across prefill and decode
+# QW4-43 · GDN recurrent state precision and handoff
 
-Within each backend and state dtype, all output, convolution-history and
-recurrent-state bytes matched across chunk sizes 1, 4 and 17. The same held
-for packed versus isolated requests and a 9-token prefill followed by 8
-single-token decode steps. Dropping either bank first changed output at
-zero-based token 9 in both profiles.
+The PyTorch reference runs the same recurrent step at every token. It compares
+a rectangular batch in separate slots against isolated requests. At token 9
+it copies both state banks into fresh storage and continues the same steps.
+This exercises state transfer only.
+
+The Triton path packs two equal-length requests with cumulative lengths. It
+compares recurrent calls spanning 1, 4 or 17 tokens per request and checks
+packed execution against isolated runs. A separate run prefills 9 tokens
+with the recurrent kernel and switches to in-place decode for 8 single-token
+steps. Neither path exercises a WY or FLA chunked training kernel. Equivalence
+between chunked prefill (QW4-16) and recurrent decode remains untested.
+
+Within each backend and state dtype the output, convolution history and
+recurrent state matched bitwise across these checks. Dropping either bank
+first changed the output at zero-based token 9.
 
 | RTX 5080 (SM120) | First BF16 vs FP32 output drift (sample, token) | Changed BF16 output elements | Max absolute final state difference |
 | --- | --- | ---: | ---: |
 | PyTorch steps on CUDA | (0, 1) | 37,176 / 139,264 | 0.00692722 |
 | QW4-14/17 Triton | (0, 1) | 37,176 / 139,264 | 0.00692728 |
 
-The seed-43 fixture packs two independent 17-token requests into reversed
+The seed-43 fixture assigns two independent 17-token requests into reversed
 slots. It uses 16 Q/K heads, 32 value heads, D128, and a width-4 BF16 causal
 convolution. Only the recurrent bank changes dtype. The current output reads
 the updated state before the cache store rounds it. Comparisons are local to

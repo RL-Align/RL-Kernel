@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""QW4-43: compare packed GDN state, chunking and prefill-to-decode handoff."""
+"""QW4-43: compare recurrent GDN state precision and bank handoff."""
 
 import argparse
 import json
@@ -30,7 +30,7 @@ class Trace(NamedTuple):
 
 
 def _advance(data, params, banks, slots, contract, *, triton, decode):
-    """One rectangular batch of chunks, with just one token per request in decode."""
+    """Torch always uses rectangular token steps. Only Triton switches to a decode kernel."""
     x, a, b = data
     weight, log_a, bias = params
     conv, state = banks
@@ -77,11 +77,11 @@ def _advance(data, params, banks, slots, contract, *, triton, decode):
     return Trace(torch.cat(outputs, dim=1), conv, state)
 
 
-def _run(data, params, contract, dtype, *, triton, chunk, handoff=None, drop=None):
+def _run(data, params, contract, dtype, *, triton, segment, handoff=None, drop=None):
     x = data[0]
     batch, length, width = x.shape
-    if chunk <= 0 or (handoff is not None and not 0 < handoff < length):
-        raise ValueError("expected a positive chunk and an interior handoff")
+    if segment <= 0 or (handoff is not None and not 0 < handoff < length):
+        raise ValueError("expected a positive segment and an interior handoff")
     slots = torch.arange(batch, 0, -1, device=x.device)
     conv = x.new_zeros(batch + 1, width, params[0].shape[-1] - 1)
     state = x.new_zeros(
@@ -95,7 +95,7 @@ def _run(data, params, contract, dtype, *, triton, chunk, handoff=None, drop=Non
             # Move both banks into fresh storage. Drop one only in the negative controls.
             conv = torch.zeros_like(conv) if drop == "conv" else conv.clone()
             state = torch.zeros_like(state) if drop == "recurrent" else state.clone()
-        stop = start + 1 if decode else min(start + chunk, handoff or length)
+        stop = start + 1 if decode else min(start + segment, handoff or length)
         part = tuple(t[:, start:stop] for t in data)
         out, conv, state = _advance(
             part, params, (conv, state), slots, contract, triton=triton, decode=decode
@@ -152,32 +152,34 @@ def run(device: str, *, triton=False, contract=QWEN4) -> dict:
 
     data = tuple(rand(2, length, n).bfloat16() for n in (width, hv, hv))
     params = ((rand(width, SPEC["linear_conv_kernel_dim"]) * 0.25).bfloat16(), rand(hv), rand(hv))
-    chunks = (1, 4, length)
+    # Only Triton changes the length of a kernel call. Neither arm runs QW4-16.
+    segments = (1, 4, length) if triton else (length,)
+    handoff_case = "recurrent_to_decode" if triton else "copy_banks_between_steps"
     profiles = {}
     report = {}
     for dtype in (torch.float32, torch.bfloat16):
         execute = partial(
-            _run, params=params, contract=contract, dtype=dtype, triton=triton, chunk=length
+            _run, params=params, contract=contract, dtype=dtype, triton=triton, segment=length
         )
         full = execute(data)
         if not all(torch.isfinite(t).all() for t in full):
             raise ValueError(f"non-finite {dtype} reference")
         profiles[dtype] = full
-        for chunk in chunks[:-1]:
-            _verify(full, execute(data, chunk=chunk), f"{dtype} chunk={chunk}")
-        _verify(full, execute(data, chunk=4, handoff=boundary), f"{dtype} decode")
-        # Each request alone starts in a fresh bank, independent of its packed neighbour.
+        for segment in segments[:-1]:
+            _verify(full, execute(data, segment=segment), f"{dtype} segment={segment}")
+        _verify(full, execute(data, handoff=boundary), f"{dtype} {handoff_case}")
+        # Each request alone starts in a fresh bank, independent of the other slot.
         for i in range(2):
             alone = execute(tuple(t[i : i + 1] for t in data))
             _verify(Trace(*(t[i : i + 1] for t in full)), alone, f"{dtype} sample={i}")
 
         controls = {}
         for name in ("conv", "recurrent"):
-            drift = _drift(full, execute(data, chunk=4, handoff=boundary, drop=name))
+            drift = _drift(full, execute(data, handoff=boundary, drop=name))
             if not drift["first_sample_token"] or drift["first_sample_token"][1] != boundary:
                 raise AssertionError(f"expected {name} reset to be visible at the handoff")
             controls[name] = drift
-        report[str(dtype)] = {"drop_at_decode": controls}
+        report[str(dtype)] = {"drop_at_handoff": controls}
         if triton:
             report[str(dtype)]["relative_l2_vs_torch"] = _compare_reference(
                 execute(data, triton=False), full
@@ -187,7 +189,9 @@ def run(device: str, *, triton=False, contract=QWEN4) -> dict:
         "device": device,
         "backend": "triton" if triton else "torch",
         "tokens_per_sample": length,
-        "chunk_sizes": list(chunks),
+        "prefill": "packed_recurrent" if triton else "rectangular_token_steps",
+        "handoff_case": handoff_case,
+        "recurrent_call_lengths": list(segments) if triton else [1],
         "handoff": boundary,
         "profiles": report,
         "bf16_vs_fp32": _drift(profiles[torch.float32], profiles[torch.bfloat16]),
