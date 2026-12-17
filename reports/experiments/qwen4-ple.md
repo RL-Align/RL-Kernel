@@ -2,8 +2,9 @@
 
 [Issue #923](https://github.com/RL-Align/RL-Kernel/issues/923) assigns four checks to this row.
 The [probe](../../rl_engine/validation/ablation/qwen4_ple.py) measures lookup bytes, the layer-2
-residual and the outgoing convolution history independently. The **CPU** results below use
-synthetic BF16 weights. CUDA qualification is pending.
+residual and the outgoing convolution history independently. **All 14 controls passed on
+an NVIDIA H100 NVL.** Clearing the newest convolution slot changed 8,192 history elements
+while leaving the entire current residual unchanged. All fixtures use synthetic BF16 weights.
 
 ## CPU results
 
@@ -75,7 +76,39 @@ The largest residual ratio occurred at a reference value of `9.09e-6`. The absol
 error there was `6.19e-4`. The verdict uses `abs(error) <= atol + rtol * abs(reference)`
 with the repository's resolved tolerances, here 0.05 and 0.02.
 
-## CUDA checks
+## CUDA results
+
+NVIDIA H100 NVL (SM90), Linux x86-64, driver 595.112.07, CUDA 12.9, Python 3.12.3,
+PyTorch 2.8.0+cu129 and Triton 3.4.0. The fixture uses seed 92345, four streams and
+width 2,048. Each cell counts changed BF16 elements over elements compared.
+
+| Comparison | Lookup | Residual | History |
+| --- | ---: | ---: | ---: |
+| Repeat, empty request or fixed-shape resume, each | 0 / 40,960 | 0 / 163,840 | 0 / 147,456 |
+| Change a neighbor or decode the second request alone, each | 0 / 20,480 | 0 / 81,920 | 0 / 73,728 |
+| Device vs host, device vs shards or restored FP8 vs its shards, each | 0 / 40,960 | 0 / 163,840 | 0 / 147,456 |
+| 9+1 or 3+4+3 tokens per request, each | 0 / 40,960 | 0 / 163,840 | 0 / 147,456 |
+| Redirect only the second colliding bigram | 128 / 4,096 | 8,020 / 16,384 | 8,159 / 147,456 |
+| BF16 → E4M3FN → BF16 | 38,589 / 40,960 | 142,727 / 163,840 | 137,423 / 147,456 |
+| Reset the second history | 0 / 40,960 | 8,162 / 163,840 | 65,536 / 147,456 |
+| Clear its newest slot | 0 / 40,960 | 0 / 163,840 | 8,192 / 147,456 |
+
+The ten equivalence controls matched bitwise. The four intentional changes affected
+the expected tensors. The newest-slot fault first appeared at history `[1, 7, 0, 0]`.
+The 20 vs 18 + 2 split produced zero history differences on CUDA.
+
+| CUDA candidate vs FP32 | Violations / elements | Maximum absolute error | Maximum relative error |
+| --- | ---: | ---: | ---: |
+| Residual | 0 / 163,840 | 0.00390953 | 39.7900 |
+| History | 0 / 147,456 | 0.0146270 | 0.005949 |
+
+The largest residual ratio occurred at a reference of `8.98e-6`, where the absolute
+error was `3.57e-4`. All 311,296 dense baseline values satisfied the same WS1 bound as on CPU.
+The regular run and the run with Compute Sanitizer 2025.2.1.0 produced byte-identical
+probe JSON. Memcheck reported zero errors for the standalone probe. Each run passed
+the same 22 tests outside the sanitizer, with zero skips. Racecheck was not run.
+
+### Arithmetic
 
 The QW4-11 wide path promotes BF16 projection inputs to FP32 and traverses K in
 32-element blocks with TF32 disabled in the dot. A 16×64 tile handles short inputs
@@ -83,38 +116,53 @@ at this geometry. The larger case uses 64×64. Gate and convolution use fixed
 reductions and disable FP fusion. The normalized convolution input crosses a BF16
 boundary even during prefill. The residual and outgoing history are BF16.
 
-Require exact equality for repeat, isolation, empty packing, host/device/shard
-placement, fixed-shape resume, 9+1 and 3+4+3 chunks, and the second request alone
-with a single decode token. Compare the restored FP8 values with their own sharded
-copy. Only the deliberate interventions should change values. The checked wrapper
-uses host synchronization for validation and does not support CUDA graph capture.
+The checked wrapper uses host synchronization for validation and does not support
+CUDA graph capture.
 
 ## Reproduce
 
-Tested on staging `d2ee3873` with [QW4-10](https://github.com/RL-Align/RL-Kernel/pull/1038)
-at `27eb25c1` and [QW4-11](https://github.com/RL-Align/RL-Kernel/pull/1014) at
-`5759a967`. The QW4-10 producer is unchanged at `9063aa9c`. Until both dependencies land,
-use a temporary source copy so the probe stays separate from the operator changes.
-Run from this branch with the dependency commits available locally. To obtain them
-from the upstream repository in a fresh checkout, fetch the two PR refs and verify
-that the pinned commits are present before running the commands.
+The H100 run used the probe at local revision `6403d828` on `d2ee3873` with
+[QW4-10](https://github.com/RL-Align/RL-Kernel/pull/1038) at `27eb25c1` and
+[QW4-11](https://github.com/RL-Align/RL-Kernel/pull/1014) at `5759a967`.
+The probe and tests at `4106796f` have identical contents. Staging `ae642c06`
+includes the same QW4-10 hash implementation. Only QW4-11 needs to be added
+to reproduce the integration checks on this branch.
+
+Run in Bash from this PR's checkout with PyTorch, NumPy, tabulate and pytest.
+The commands export a temporary source tree and leave the checkout unchanged.
 
 ```bash
-set -eo pipefail
+set -euo pipefail
+forward=5759a967b00381a18e58f9995eafea0db5b4b074
+if ! git cat-file -e "$forward^{commit}" 2>/dev/null; then
+    git fetch --no-tags https://github.com/RL-Align/RL-Kernel.git refs/pull/1014/head
+fi
+git cat-file -e "$forward^{commit}"
 dest=$(mktemp -d)
-git archive HEAD rl_engine tests/conftest.py tests/validation/ablation pyproject.toml | tar -x -C "$dest"
-git archive 27eb25c1 rl_engine/models/qwen4/ple.py | tar -x -C "$dest"
-git archive 5759a967 \
+echo "Temporary sources in $dest"
+git archive HEAD configs examples rl_engine tests/conftest.py \
+  tests/validation/ablation pyproject.toml | tar -xf - -C "$dest"
+git archive "$forward" \
   rl_engine/kernels/ops/{cuda,pytorch}/engram/qwen4_ple.py \
   rl_engine/backends/shared/triton/embedding/qwen4_ple_{lookup,gate,conv}.py \
-  tests/ops/engram/test_qwen4_ple_handoff.py | tar -x -C "$dest"
+  tests/ops/engram/test_qwen4_ple_handoff.py | tar -xf - -C "$dest"
 cd "$dest"
 python -m pytest -q -ra tests/validation/ablation tests/ops/engram/test_qwen4_ple_handoff.py
 python -m rl_engine.validation.ablation.qwen4_ple --device cpu
-# Linux with NVIDIA CUDA, BF16 support and Triton
-python -m rl_engine.validation.ablation.qwen4_ple --device cuda
 ```
 
-The CPU run passed 76 tests and skipped three NVIDIA-only cases. On bare staging,
-the integration cases skip when a dependency is absent. The CLI requires both operators.
-No model checkpoint, training engine, vLLM server or logprob comparison is involved.
+On Linux with NVIDIA CUDA and matching Triton, continue in that shell.
+The last command requires Compute Sanitizer on PATH.
+
+```bash
+python -m rl_engine.validation.ablation.qwen4_ple --device cuda
+python -m pytest -q -ra tests/ops/engram/test_qwen4_ple_handoff.py tests/validation/ablation/test_qwen4_ple.py
+compute-sanitizer --tool memcheck --error-exitcode 86 --log-file memcheck.txt \
+  python -m rl_engine.validation.ablation.qwen4_ple --device cuda
+```
+
+The wider CPU suite with both operators passed 76 tests on the original base and
+78 on `ae642c06`, each with three CUDA-only skips. Without QW4-11, five integration
+cases skip and the CLI identifies the missing dependency. The H100 measurements
+above cover the original pinned code. No model checkpoint, training engine,
+vLLM server or logprob comparison is involved.
