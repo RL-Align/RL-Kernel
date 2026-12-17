@@ -815,20 +815,30 @@ def test_cp_attention_merge_masked_nan_guard_and_world_size_1_validation(
     assert not torch.isnan(merged_all).any()
     assert torch.isneginf(lse_all).all()
 
-    # P0-7: world_size == 1 still validates shapes before early return.
+    # P0-7 & OCR round-3: world_size == 1 and multi-rank reject non-4-D out_part before gather.
     coll1, _ = _make_ascend_sim(monkeypatch, [valid_out], rank=0)
-    with pytest.raises(CollectiveContractError, match="at least 2 dimensions"):
-        coll1.merge_cp_attention_partials(
-            torch.ones(4, dtype=torch.bfloat16),
-            torch.ones(4, dtype=torch.float32),
-            0,
-        )
+    for bad_out, bad_lse in (
+        (torch.ones(4, dtype=torch.bfloat16), torch.ones(4, dtype=torch.float32)),
+        (torch.ones((4, 8), dtype=torch.bfloat16), torch.ones((4,), dtype=torch.float32)),
+        (torch.ones((1, 4, 8), dtype=torch.bfloat16), torch.ones((1, 4), dtype=torch.float32)),
+    ):
+        with pytest.raises(CollectiveContractError, match="4-D"):
+            coll1.merge_cp_attention_partials(bad_out, bad_lse, 0)
     with pytest.raises(CollectiveContractError, match="lse shape"):
         coll1.merge_cp_attention_partials(
             valid_out,
             torch.zeros((1, 2, 3), dtype=torch.float32),
             0,
         )
+
+    coll2, fake_dist2 = _make_ascend_sim(monkeypatch, [valid_out, valid_out], rank=0)
+    for bad_out, bad_lse in (
+        (torch.ones((4, 8), dtype=torch.bfloat16), torch.ones((4,), dtype=torch.float32)),
+        (torch.ones((1, 4, 8), dtype=torch.bfloat16), torch.ones((1, 4), dtype=torch.float32)),
+    ):
+        with pytest.raises(CollectiveContractError, match="4-D"):
+            coll2.merge_cp_attention_partials(bad_out, bad_lse, 0)
+    assert fake_dist2.gather_calls == 0
 
 
 # ---------------------------------------------------------------------------
@@ -1453,7 +1463,14 @@ def _gloo_four_p1_regressions_worker(rank: int, port: int) -> None:
                 dim=0,
             )
             assert torch.equal(ag1, expected_ag1)
-            assert ag0.shape == (4, 4)
+            expected_ag0 = torch.cat(
+                [
+                    torch.full((2, 4), 10.0, dtype=torch.float32),
+                    torch.full((2, 4), 20.0, dtype=torch.float32),
+                ],
+                dim=0,
+            )
+            assert torch.equal(ag0, expected_ag0)
 
             # 2. Unilateral None sequence in hccl.py -> BOTH raise, retry yields exact values
             valid_rs = [torch.full((4, 4), 1.0, dtype=torch.float32)]
@@ -3018,17 +3035,21 @@ def test_collective_for_group_forwards_and_caches_max_workspace_bytes(
     assert len(created) == 4
 
     # A cached entry whose actual workspace budget differs from the request is rejected.
-    key = (id(group), 0, 2, "npu", 0, 4096)
+    cached_keys = [k for k, v in collectives_mod._COLLECTIVES.items() if v is second]
+    assert len(cached_keys) == 1
+    actual_key = cached_keys[0]
     for expected_count, stale_budget in enumerate((1024, 8192), start=5):
-        stale = SimpleNamespace(max_size_bytes=8192, max_workspace_bytes=stale_budget)
-        collectives_mod._COLLECTIVES[key] = stale
+        cached_entry = collectives_mod._COLLECTIVES[actual_key]
+        cached_entry.max_size_bytes = 8192
+        cached_entry.max_workspace_bytes = stale_budget
         fresh = collectives_mod.collective_for_group(
             group,
             min_size_bytes=256,
             minimum_capacity_bytes=1024,
             max_workspace_bytes=4096,
         )
-        assert fresh is not stale
+        assert fresh is not cached_entry
+        assert collectives_mod._COLLECTIVES[actual_key] is fresh
         assert created[-1]["max_workspace_bytes"] == 4096
         assert len(created) == expected_count
     collectives_mod._COLLECTIVES.clear()
@@ -3155,5 +3176,38 @@ def test_hccl_and_algorithms_collectives_import_orders_subprocess(
     )
     assert result.returncode == 0, (
         f"import order failed (rc={result.returncode}):\n"
+        f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    )
+
+
+def test_cuda_validate_output_does_not_import_hccl_or_change_semantics() -> None:
+    """Round-3 OCR High: CUDA _validate_output/_validate_sharded_output never imports hccl."""
+    script = (
+        "import sys, torch\n"
+        "import rl_engine.distributed.algorithms.collectives as c\n"
+        "sys.modules.pop('rl_engine.distributed.transports.hccl', None)\n"
+        "obj = object.__new__(c.DeterministicCollective)\n"
+        "obj._backend = 'cuda'\n"
+        "inp = torch.ones((2, 4), dtype=torch.float32)\n"
+        "leaf_out = torch.zeros((2, 4), dtype=torch.float32, requires_grad=True)\n"
+        "obj._validate_output(leaf_out, inp)\n"
+        "sharded_out = torch.zeros((4, 4), dtype=torch.float32, requires_grad=True)\n"
+        "obj._validate_sharded_output(sharded_out, inp, (4, 4))\n"
+        "assert 'rl_engine.distributed.transports.hccl' not in sys.modules\n"
+    )
+    env = dict(os.environ)
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{existing_pp}" if existing_pp else repo_root
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, (
+        f"CUDA output validation check failed (rc={result.returncode}):\n"
         f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
     )
