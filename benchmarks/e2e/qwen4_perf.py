@@ -11,10 +11,43 @@ from statistics import median
 
 from rl_engine.contracts.profiles.precision.qwen4 import PrecisionPair
 
+_VLLM_FIELDS = {
+    "max_num_seqs",
+    "max_num_batched_tokens",
+    "chunked_prefill",
+    "enforce_eager",
+    "graph_mode",
+    "kv_cache_dtype",
+    "prefix_caching",
+    "tp",
+    "pp",
+    "dp",
+}
+_ACTOR_FIELDS = (
+    "fsdp_size",
+    "ulysses_parallel_size",
+    "expert_parallel_size",
+    "ple_parallel_size",
+    "param_offload",
+    "optimizer_offload",
+    "mixed_precision",
+    "freeze_ple_embeddings",
+    "frozen_ple_dtype",
+    "enable_fsdp_offload",
+    "enable_async_activation_offload",
+)
 
-def measure_step(step, metrics, requests, peak_bytes):
-    """Collect final vLLM RequestOutputs and one peak allocation per CUDA rank."""
-    return complete_step(step, metrics, [measure_request(r) for r in requests], peak_bytes)
+
+def measure_step(step, metrics, requests, peak_bytes, *, device_bytes, concurrency):
+    """Collect final vLLM outputs, actor and device peaks, and peak overlap per server."""
+    return complete_step(
+        step,
+        metrics,
+        [measure_request(r) for r in requests],
+        peak_bytes,
+        device_bytes=device_bytes,
+        concurrency=concurrency,
+    )
 
 
 def measure_request(request):
@@ -36,13 +69,15 @@ def measure_request(request):
     }
 
 
-def complete_step(step, metrics, samples, peak_bytes):
+def complete_step(step, metrics, samples, peak_bytes, *, device_bytes, concurrency):
     """Join server timings to global metrics after verl stops the step timer."""
     return {
         "step": step,
         "tokens": metrics["perf/total_num_tokens"],
         "seconds": metrics["perf/time_per_step"],
         "peak_bytes": list(peak_bytes),
+        "device_bytes": list(device_bytes),
+        "concurrency": list(concurrency),
         "requests": samples,
     }
 
@@ -53,14 +88,21 @@ def _positive(value, field):
     return value
 
 
-def _workload(step, num_gpus):
+def _workload(step, config):
+    num_gpus = len(config["gpus"])
+    if (
+        len(step["concurrency"]) != len(config["vllm"])
+        or any(type(n) is not int or n < 0 for n in step["concurrency"])
+        or not any(step["concurrency"])
+    ):
+        raise ValueError("missing server concurrency")
     if type(step["step"]) is not int or type(step["tokens"]) is not int or not step["requests"]:
         raise ValueError("missing GRPO tokens or requests")
     _positive(step["tokens"], "tokens")
     _positive(step["seconds"], "step time")
-    if len(step["peak_bytes"]) != num_gpus:
+    if len(step["peak_bytes"]) != num_gpus or len(step["device_bytes"]) != num_gpus:
         raise ValueError("missing rank memory")
-    for peak in step["peak_bytes"]:
+    for peak in step["peak_bytes"] + step["device_bytes"]:
         _positive(peak, "peak bytes")
     workload = []
     for req in step["requests"]:
@@ -74,7 +116,7 @@ def _workload(step, num_gpus):
         workload.append((req["prompt_sha256"], n, m))
     if sum(n + m for _, n, m in workload) != step["tokens"]:
         raise ValueError("incomplete step: request and verl token totals differ")
-    return step["step"], step["tokens"], sorted(workload)
+    return step["step"], step["tokens"], sorted(workload), step["concurrency"]
 
 
 def _summary(steps):
@@ -85,6 +127,9 @@ def _summary(steps):
         "tokens_per_s": sum(s["tokens"] for s in steps) / seconds,
         "grpo_steps_per_s": len(steps) / seconds,
         "median_step_s": median(s["seconds"] for s in steps),
+        "step_seconds": [s["seconds"] for s in steps],
+        "step_tokens_per_s": [s["tokens"] / s["seconds"] for s in steps],
+        "sampled_device_peak_gib": max(max(s["device_bytes"]) for s in steps) / 2**30,
         "median_prefill_ms": 1000 * median(r["prefill_s"] for r in requests),
         "median_decode_ms": 1000 * median(r["decode_s"] for r in requests),
         "median_decode_ms_per_token": 1000
@@ -93,7 +138,7 @@ def _summary(steps):
     }
 
 
-def compare(native, rlk, *, warmup=0):
+def compare(native, rlk, *, warmup=0, repeat_native=None):
     """Match the entire run, including warmup. Keep parity independent of throughput."""
     if (native["engine"], rlk["engine"]) != ("veomni", "rlkernel"):
         raise ValueError("expected veomni and rlkernel runs in that order")
@@ -101,8 +146,24 @@ def compare(native, rlk, *, warmup=0):
     for field in ("gpus", "revisions", "layout", "sampling", "grpo", "environment"):
         if not config.get(field):
             raise ValueError(f"missing {field}")
+    if not config.get("vllm") or any(
+        not _VLLM_FIELDS.issubset(server) for server in config["vllm"]
+    ):
+        raise ValueError("missing live vLLM configuration")
+    _positive(config["nvml_poll_ms"], "NVML interval")
     if not isinstance(config["gpus"], list) or config != rlk["config"]:
         raise ValueError("unmatched run configuration")
+    # Engine-specific implementations differ by design. Compare shared
+    # topology and offload settings recorded by both worker types.
+    actors = {run["engine"]: run["actor_settings"] for run in (native, rlk)}
+    if any(settings.get("router_replay") != "R3" for settings in actors.values()):
+        raise ValueError("expected R3 on both actors")
+    for key in _ACTOR_FIELDS:
+        if (
+            any(key not in settings for settings in actors.values())
+            or actors["veomni"][key] != actors["rlkernel"][key]
+        ):
+            raise ValueError(f"missing or unmatched actor configuration: {key}")
     profile = PrecisionPair.from_dict(config["precision"])
     profile.check_gate(release=True)
     if profile.backend != "cuda" or config["r3"] is not True or config["mtp"] is not False:
@@ -110,22 +171,31 @@ def compare(native, rlk, *, warmup=0):
     a, b = native["steps"], rlk["steps"]
     if type(warmup) is not int or not 0 <= warmup < len(a) or len(a) != len(b):
         raise ValueError("need paired steps after warmup")
-    count = len(config["gpus"])
     for i, (left, right) in enumerate(zip(a, b, strict=True)):
         if type(left["step"]) is not int or left["step"] != a[0]["step"] + i:
             raise ValueError("expected consecutive GRPO steps")
-        if _workload(left, count) != _workload(right, count):
+        if _workload(left, config) != _workload(right, config):
             raise ValueError(f"workload mismatch at GRPO step {left['step']}")
     baseline = _summary(a[warmup:])
     candidate = _summary(b[warmup:])
-    return {
+    result = {
         "config": config,
+        "actor_settings": actors,
         "warmup": warmup,
         "veomni": baseline,
         "rlkernel": candidate,
         "throughput_ratio": candidate["tokens_per_s"] / baseline["tokens_per_s"],
-        "peak_delta_gib": candidate["peak_allocated_gib"] - baseline["peak_allocated_gib"],
+        "actor_peak_delta_gib": candidate["peak_allocated_gib"] - baseline["peak_allocated_gib"],
+        "sampled_device_peak_delta_gib": candidate["sampled_device_peak_gib"]
+        - baseline["sampled_device_peak_gib"],
     }
+    if repeat_native is not None:
+        if repeat_native["actor_settings"] != native["actor_settings"]:
+            raise ValueError("native actor settings changed between runs")
+        second = compare(repeat_native, rlk, warmup=warmup)
+        result["repeat_veomni"] = second["veomni"]
+        result["throughput_ratio_vs_repeat"] = second["throughput_ratio"]
+    return result
 
 
 def main():
@@ -133,11 +203,13 @@ def main():
     parser.add_argument("native", type=Path)
     parser.add_argument("rlkernel", type=Path)
     parser.add_argument("--warmup", type=int, default=0)
+    parser.add_argument("--repeat-native", type=Path, help="final A of an A/B/A sequence")
     args = parser.parse_args()
     report = compare(
         json.loads(args.native.read_text()),
         json.loads(args.rlkernel.read_text()),
         warmup=args.warmup,
+        repeat_native=json.loads(args.repeat_native.read_text()) if args.repeat_native else None,
     )
     print(json.dumps(report, indent=2, allow_nan=False))
 
