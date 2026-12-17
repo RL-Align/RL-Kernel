@@ -4,9 +4,12 @@
 // Device helpers for Qwen4-35B-A3B QSA NVFP4 (E2M1 + per-16 E4M3FN scale)
 // KV cache quantization, dequantization, and fused round-trip.
 //
-// Numerics match vLLM PR #71659 (qsa_nvfp4.py::_store_qat_row) bit for bit
-// across SM80+ NVIDIA GPUs using explicit IEEE-754 FP32 <-> E4M3FN bit math
-// (no hardware FP8 instruction dependency, no --use_fast_math).
+// Reference rollout writer: vLLM PR #71659 Triton qsa_nvfp4.py::_store_qat_row
+// (SM89/SM90 path, commit 90d317c06a31765c1ab8326ac1afe60533be01a4). Numerics
+// match bit for bit across SM80+ NVIDIA GPUs using explicit IEEE-754
+// FP32 <-> E4M3FN bit math (no hardware FP8 instruction dependency, no
+// --use_fast_math). SM100/SM103 FlashInfer NVFP4 quantisers (x * rcp(s) /
+// swizzled scales) have not yet been compared against this contract.
 
 #pragma once
 

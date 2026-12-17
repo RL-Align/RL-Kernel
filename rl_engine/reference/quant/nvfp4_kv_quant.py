@@ -2,11 +2,15 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 """Qwen4-35B-A3B QSA NVFP4 (E2M1 + per-16 E4M3FN scale) KV cache quantization.
 
-Golden reference aligned bit-for-bit with vLLM PR #71659 at commit
-``90d317c06a31765c1ab8326ac1afe60533be01a4``
-(``vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4.py::_store_qat_row``) and its
-paged KV cache reader. For every group of 16 consecutive values along the last
-dimension (e.g. Qwen4 post-QK-norm+RoPE K/V with ``head_dim=256``, 16 groups):
+Reference rollout writer: vLLM's Triton ``_store_qat_row`` (the SM89/SM90 path)
+in vLLM PR #71659 at commit ``90d317c06a31765c1ab8326ac1afe60533be01a4``
+(``vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4.py``) and its paged KV cache
+reader. SM100/SM103 FlashInfer NVFP4 quantisers (which typically compute
+``x * rcp(s)`` and may use a swizzled scale layout) have not yet been compared
+against this contract.
+
+For every group of 16 consecutive values along the last dimension (e.g. Qwen4
+post-QK-norm+RoPE K/V with ``head_dim=256``, 16 groups):
 
     abs_x       = |x_fp32|
     amax        = max(where(abs_x == abs_x, abs_x, +inf))   # NaN -> +inf
@@ -21,11 +25,11 @@ Because quantization is local to each 16-element group, forward and backward are
 strictly batch-invariant by construction.
 
 ``nvfp4_kv_roundtrip`` performs fake-quantization (quantize + dequantize) with
-an explicit straight-through estimator (STE) backward contract:
-- ``ste_mode="identity"`` (default): ``dX = dY`` (cast to ``x.dtype``), zero
-  saved tensors.
-- ``ste_mode="clamped"``: ``dX = where(|x_fp32| <= 6 * s, dY, 0)``, zeroing
-  gradients outside the representable range (and on non-finite groups).
+a pinned identity straight-through estimator (STE) backward contract:
+``dX = dY`` (cast to ``x.dtype``), zero saved tensors, matching VeOmni's
+``kv_round/fp4`` (``ByteDance-Seed/VeOmni`` ``veomni/ops/kernels/kv_round/fp4/``
+at ``main`` ``5b845a97``; wired to Qwen4-Exp QSA K/V in the open PR
+``ByteDance-Seed/VeOmni#1559``).
 """
 
 from __future__ import annotations
@@ -45,8 +49,8 @@ VLLM_NVFP4_ROW_BYTES_PER_GROUP = (
     VLLM_NVFP4_PACKED_BYTES_PER_GROUP + VLLM_NVFP4_SCALE_BYTES_PER_GROUP
 )
 VLLM_NVFP4_PR_COMMIT = "90d317c06a31765c1ab8326ac1afe60533be01a4"
-# Unambiguous aliases exported by rl_engine.kernels.ops.pytorch.quant for
-# downstream consumers (e.g., QW4-25 paged NVFP4 KV cache) alongside FP8 quant.
+# Unambiguous aliases exported by rl_engine.reference.quant for downstream
+# consumers (e.g., QW4-25 paged NVFP4 KV cache).
 NVFP4_GROUP_SIZE = GROUP_SIZE
 NVFP4_SCALE_MIN = SCALE_MIN
 NVFP4_SCALE_MAX = SCALE_MAX
@@ -54,7 +58,6 @@ NVFP4_E4M3_NAN_BYTE = E4M3_NAN_BYTE
 NVFP4_E2M1_GRID = E2M1_GRID
 NVFP4_ROW_BYTES_PER_GROUP = VLLM_NVFP4_ROW_BYTES_PER_GROUP
 INPUT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
-STE_MODES = ("identity", "clamped")
 
 _DTYPE_TO_CODE = {
     torch.bfloat16: 0,
@@ -76,8 +79,7 @@ def validate_kv_input(x: Tensor, name: str = "x") -> None:
         raise ValueError(f"{name} must have at least 1 dimension, got shape {tuple(x.shape)}.")
     if x.shape[-1] == 0 or x.shape[-1] % GROUP_SIZE != 0:
         raise ValueError(
-            f"{name} last dimension must be a positive multiple of {GROUP_SIZE}, "
-            f"got {x.shape[-1]}."
+            f"{name} last dimension must be a positive multiple of {GROUP_SIZE}, got {x.shape[-1]}."
         )
     if x.dtype not in INPUT_DTYPES:
         raise TypeError(f"{name} must be BF16, FP16, or FP32, got {x.dtype}.")
@@ -120,11 +122,6 @@ def validate_packed_and_scales(packed: Tensor, scales: Tensor) -> Tensor:
             f"({expected_groups}), got {scales.shape[-1]}."
         )
     return scales.view(torch.float8_e4m3fn) if scales.dtype is torch.uint8 else scales
-
-
-def validate_ste_mode(ste_mode: str) -> None:
-    if ste_mode not in STE_MODES:
-        raise ValueError(f"ste_mode must be one of {STE_MODES}, got {ste_mode!r}.")
 
 
 @torch.no_grad()
@@ -220,41 +217,28 @@ class _Nvfp4KvRoundtripGoldenFn(torch.autograd.Function):
         ctx,
         x: Tensor,
         out_dtype: torch.dtype,
-        ste_mode: str,
     ) -> Tensor:
         packed, scales = nvfp4_kv_quantize(x)
         y = nvfp4_kv_dequantize(packed, scales, out_dtype=out_dtype)
-        ctx.ste_mode = ste_mode
         ctx.x_dtype = x.dtype
-        if ste_mode == "clamped":
-            ctx.save_for_backward(x, scales)
         return y
 
     @staticmethod
     def backward(ctx, grad_out: Tensor):
-        if ctx.ste_mode == "identity":
-            grad_x = grad_out if grad_out.dtype == ctx.x_dtype else grad_out.to(ctx.x_dtype)
-            return grad_x, None, None
-        x, scales = ctx.saved_tensors
-        bound = 6.0 * scales.float().repeat_interleave(GROUP_SIZE, dim=-1)
-        mask = x.float().abs() <= bound
-        grad_cast = grad_out if grad_out.dtype == ctx.x_dtype else grad_out.to(ctx.x_dtype)
-        grad_x = torch.where(mask, grad_cast, torch.zeros_like(grad_cast))
-        return grad_x, None, None
+        grad_x = grad_out if grad_out.dtype == ctx.x_dtype else grad_out.to(ctx.x_dtype)
+        return grad_x, None
 
 
 def nvfp4_kv_roundtrip(
     x: Tensor,
     *,
     out_dtype: torch.dtype | None = None,
-    ste_mode: str = "identity",
 ) -> Tensor:
-    """Fake-quantize ``x [..., D]`` through NVFP4 KV cache representation with STE backward."""
+    """Fake-quantize ``x [..., D]`` through NVFP4 KV cache with identity STE backward."""
     validate_kv_input(x)
-    validate_ste_mode(ste_mode)
     target_dtype = x.dtype if out_dtype is None else out_dtype
     dtype_to_code(target_dtype)
-    return _Nvfp4KvRoundtripGoldenFn.apply(x, target_dtype, ste_mode)
+    return _Nvfp4KvRoundtripGoldenFn.apply(x, target_dtype)
 
 
 class Nvfp4KvQuantOp:
@@ -265,9 +249,8 @@ class Nvfp4KvQuantOp:
         x: Tensor,
         *,
         out_dtype: torch.dtype | None = None,
-        ste_mode: str = "identity",
     ) -> Tensor:
-        return self.roundtrip(x, out_dtype=out_dtype, ste_mode=ste_mode)
+        return self.roundtrip(x, out_dtype=out_dtype)
 
     def quantize(self, x: Tensor) -> tuple[Tensor, Tensor]:
         return nvfp4_kv_quantize(x)
@@ -286,9 +269,8 @@ class Nvfp4KvQuantOp:
         x: Tensor,
         *,
         out_dtype: torch.dtype | None = None,
-        ste_mode: str = "identity",
     ) -> Tensor:
-        return nvfp4_kv_roundtrip(x, out_dtype=out_dtype, ste_mode=ste_mode)
+        return nvfp4_kv_roundtrip(x, out_dtype=out_dtype)
 
 
 __all__ = [
@@ -306,7 +288,6 @@ __all__ = [
     "QWEN4_HEAD_DIM",
     "SCALE_MAX",
     "SCALE_MIN",
-    "STE_MODES",
     "VLLM_NVFP4_PACKED_BYTES_PER_GROUP",
     "VLLM_NVFP4_PR_COMMIT",
     "VLLM_NVFP4_ROW_BYTES_PER_GROUP",
@@ -319,5 +300,4 @@ __all__ = [
     "unpack_vllm_nvfp4_row",
     "validate_kv_input",
     "validate_packed_and_scales",
-    "validate_ste_mode",
 ]

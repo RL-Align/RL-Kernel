@@ -9,18 +9,19 @@ import importlib
 import pytest
 import torch
 
-from rl_engine.kernels.ops.cuda.quant import (
+from rl_engine.backends.cuda.quant import (
     Nvfp4KvQuantCudaOp,
     nvfp4_kv_dequantize_cuda,
     nvfp4_kv_quantize_cuda,
     nvfp4_kv_roundtrip_cuda,
 )
-from rl_engine.kernels.ops.pytorch.quant import (
+from rl_engine.reference.quant import (
     nvfp4_kv_dequantize,
     nvfp4_kv_quantize,
     nvfp4_kv_roundtrip,
+    pack_vllm_nvfp4_row,
 )
-from rl_engine.kernels.ops.pytorch.quant.nvfp4_kv_quant import (
+from rl_engine.reference.quant.nvfp4_kv_quant import (
     E4M3_NAN_BYTE,
     INPUT_DTYPES,
     QWEN4_HEAD_DIM,
@@ -40,7 +41,6 @@ def _cuda_nvfp4_available() -> bool:
             "nvfp4_kv_quantize_forward",
             "nvfp4_kv_dequantize_forward",
             "nvfp4_kv_roundtrip_forward",
-            "nvfp4_kv_ste_clamped_backward",
         )
     )
 
@@ -136,6 +136,88 @@ class TestNvfp4KvCudaCorrectness:
         assert torch.equal(got_scales.view(torch.uint8).cpu(), ref_scales.view(torch.uint8))
         assert torch.equal(got_packed.cpu(), ref_packed)
 
+    def test_amax_0x44e3ffff_scale_uses_reciprocal_mul_not_div(self):
+        # Verify CUDA __fmul_rn(amax, kInvSix) matches vLLM _store_qat_row on
+        # amax = 0x44e3ffff (-> 304.0 -> E4M3FN 0x7a = 320.0, whereas / 6.0 -> 0x79).
+        # FP32 only: BF16/FP16 cannot represent 0x44e3ffff (both round to 1824.0).
+        amax = torch.tensor(0x44E3FFFF, dtype=torch.int32).view(torch.float32)
+        x = torch.zeros(1, 16, dtype=torch.float32)
+        x[0, 0] = amax
+        x[0, 1] = -amax
+
+        ref_packed, ref_scales = nvfp4_kv_quantize(x)
+        got_packed, got_scales = nvfp4_kv_quantize_cuda(x.cuda())
+        assert got_scales.view(torch.uint8).cpu()[0, 0].item() == 0x7A
+        assert torch.equal(got_scales.view(torch.uint8).cpu(), ref_scales.view(torch.uint8))
+        assert torch.equal(got_packed.cpu(), ref_packed)
+
+    def test_matches_vllm_store_qat_row_147456_bytes(self):
+        pytest.importorskip("vllm")
+        try:
+            qsa_nvfp4 = importlib.import_module("vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4")
+        except Exception as exc:
+            pytest.skip(f"vLLM build lacks usable qsa_nvfp4._store_qat_row ({exc})")
+        if not (
+            hasattr(qsa_nvfp4, "_store_qat_row") and hasattr(qsa_nvfp4, "qsa_store_nvfp4_cache")
+        ):
+            pytest.skip("vLLM qsa_nvfp4 module lacks _store_qat_row / qsa_store_nvfp4_cache")
+        major, minor = torch.cuda.get_device_capability()
+        if major * 10 + minor < 89:
+            pytest.skip("vLLM Triton _store_qat_row requires SM89+ for tl.float8e4nv")
+
+        # 512 tokens x 2 KV heads x 256 head_dim -> 1024 rows x 144 bytes = 147,456 bytes.
+        num_tokens, num_kv_heads, page_size = 512, 2, 16
+        row_bytes = QWEN4_HEAD_DIM // 2 + QWEN4_HEAD_DIM // 16
+        gen = torch.Generator(device="cuda").manual_seed(2026)
+        rows = (
+            torch.randn(num_tokens, num_kv_heads, QWEN4_HEAD_DIM, device="cuda", generator=gen)
+            * 5.0
+        ).bfloat16()
+        rows[0, 0, :16] = torch.tensor(
+            [
+                6.0,
+                0.25,
+                0.75,
+                1.25,
+                1.75,
+                2.5,
+                3.5,
+                5.0,
+                -0.0,
+                -(2.0**-14),
+                -0.25,
+                -6.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            ],
+            dtype=torch.bfloat16,
+            device="cuda",
+        )
+        rows[0, 1, 0] = float("nan")
+        rows[1, 0, 16] = float("inf")
+        rows[1, 1, 32] = float("-inf")
+
+        cache = torch.empty(
+            (num_tokens // page_size, page_size, num_kv_heads, row_bytes),
+            dtype=torch.uint8,
+            device="cuda",
+        )
+        slot_mapping = torch.arange(num_tokens, dtype=torch.int64, device="cuda")
+        qsa_nvfp4.qsa_store_nvfp4_cache(cache, slot_mapping, rows)
+
+        vllm_bytes = cache.reshape(num_tokens, num_kv_heads, row_bytes)
+        assert vllm_bytes.numel() == 147_456
+
+        got_packed, got_scales = nvfp4_kv_quantize_cuda(rows)
+        got_bytes = pack_vllm_nvfp4_row(got_packed, got_scales)
+        assert torch.equal(got_bytes, vllm_bytes)
+
+        ref_packed, ref_scales = nvfp4_kv_quantize(rows.cpu())
+        ref_bytes = pack_vllm_nvfp4_row(ref_packed, ref_scales)
+        assert torch.equal(ref_bytes, vllm_bytes.cpu())
+
     @pytest.mark.parametrize("dtype", INPUT_DTYPES)
     def test_exact_ties_signed_zero_nan_inf_bitwise(self, dtype: torch.dtype):
         x = torch.zeros(4, 16, dtype=dtype, device="cuda")
@@ -184,33 +266,31 @@ class TestNvfp4KvCudaCorrectness:
 
     @pytest.mark.parametrize("in_dtype", INPUT_DTYPES)
     @pytest.mark.parametrize("out_dtype", INPUT_DTYPES)
-    @pytest.mark.parametrize("ste_mode", ["identity", "clamped"])
     def test_roundtrip_cross_dtype_and_ste_backward_bitwise(
-        self, in_dtype: torch.dtype, out_dtype: torch.dtype, ste_mode: str
+        self, in_dtype: torch.dtype, out_dtype: torch.dtype
     ):
         gen = torch.Generator(device="cuda").manual_seed(77)
         base = (torch.randn(5, 2, QWEN4_HEAD_DIM, device="cuda", generator=gen) * 4.0).to(in_dtype)
-        # Inject an outlier (> 6 * 448 = 2688) and a NaN group to test clamped STE masking.
+        # Include an outlier (> 6 * 448 = 2688) and a NaN group; pinned identity STE
+        # passes gradients straight through unchanged.
         base[0, 0, 3] = 3000.0
         base[1, 1, 17] = float("nan")
         grad_out = torch.randn(5, 2, QWEN4_HEAD_DIM, device="cuda", generator=gen).to(out_dtype)
 
         x_ref = base.cpu().detach().requires_grad_(True)
-        y_ref = nvfp4_kv_roundtrip(x_ref, out_dtype=out_dtype, ste_mode=ste_mode)
+        y_ref = nvfp4_kv_roundtrip(x_ref, out_dtype=out_dtype)
         y_ref.backward(grad_out.cpu())
 
         x_cuda = base.detach().requires_grad_(True)
         op = Nvfp4KvQuantCudaOp()
-        y_cuda = op(x_cuda, out_dtype=out_dtype, ste_mode=ste_mode)
+        y_cuda = op(x_cuda, out_dtype=out_dtype)
         y_cuda.backward(grad_out)
 
         _assert_bitwise_or_both_nan(
-            y_cuda.detach().cpu(), y_ref.detach(), f"fwd {in_dtype}->{out_dtype} {ste_mode}"
+            y_cuda.detach().cpu(), y_ref.detach(), f"fwd {in_dtype}->{out_dtype}"
         )
         assert x_cuda.grad is not None and x_ref.grad is not None
-        _assert_bitwise_or_both_nan(
-            x_cuda.grad.cpu(), x_ref.grad, f"bwd {in_dtype}->{out_dtype} {ste_mode}"
-        )
+        _assert_bitwise_or_both_nan(x_cuda.grad.cpu(), x_ref.grad, f"bwd {in_dtype}->{out_dtype}")
 
     def test_non_contiguous_and_unaligned_views(self):
         # Non-contiguous transpose + unaligned slice (offset by 1 BF16 element = 2 bytes).
@@ -243,39 +323,35 @@ class TestNvfp4KvCudaCorrectness:
         assert s.shape == (0, 2, QWEN4_HEAD_DIM // 16)
         d = nvfp4_kv_dequantize_cuda(p, s, out_dtype=torch.bfloat16)
         assert d.shape == empty.shape
-        y = nvfp4_kv_roundtrip_cuda(empty, ste_mode="clamped")
+        y = nvfp4_kv_roundtrip_cuda(empty)
         y.backward(torch.empty_like(y))
         assert empty.grad is not None and empty.grad.shape == empty.shape
 
         with pytest.raises(RuntimeError, match="CUDA tensor"):
             nvfp4_kv_roundtrip_cuda(torch.randn(2, 16, dtype=torch.bfloat16))
 
-    @pytest.mark.parametrize("ste_mode", ["identity", "clamped"])
-    def test_accepts_nn_parameter_fwd_and_ste_backward(self, ste_mode: str):
+    def test_accepts_nn_parameter_fwd_and_ste_backward(self):
         gen = torch.Generator(device="cuda").manual_seed(314)
         base = (torch.randn(3, 2, QWEN4_HEAD_DIM, device="cuda", generator=gen) * 4.0).bfloat16()
         base[0, 0, 1] = 3000.0
         grad_out = torch.randn_like(base)
 
         p_cuda = torch.nn.Parameter(base.clone())
-        y_cuda = nvfp4_kv_roundtrip_cuda(p_cuda, ste_mode=ste_mode)
+        y_cuda = nvfp4_kv_roundtrip_cuda(p_cuda)
         y_cuda.backward(grad_out)
 
         p_ref = torch.nn.Parameter(base.cpu().clone())
-        y_ref = nvfp4_kv_roundtrip(p_ref, ste_mode=ste_mode)
+        y_ref = nvfp4_kv_roundtrip(p_ref)
         y_ref.backward(grad_out.cpu())
 
-        _assert_bitwise_or_both_nan(y_cuda.detach().cpu(), y_ref.detach(), f"param fwd {ste_mode}")
+        _assert_bitwise_or_both_nan(y_cuda.detach().cpu(), y_ref.detach(), "param fwd")
         assert p_cuda.grad is not None and p_ref.grad is not None
-        _assert_bitwise_or_both_nan(p_cuda.grad.cpu(), p_ref.grad, f"param bwd {ste_mode}")
+        _assert_bitwise_or_both_nan(p_cuda.grad.cpu(), p_ref.grad, "param bwd")
 
 
 class TestNvfp4KvCudaBatchInvariance:
     @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
-    @pytest.mark.parametrize("ste_mode", ["identity", "clamped"])
-    def test_batch1_vs_batchN_and_padding_bitwise_fwd_and_bwd(
-        self, dtype: torch.dtype, ste_mode: str
-    ):
+    def test_batch1_vs_batchN_and_padding_bitwise_fwd_and_bwd(self, dtype: torch.dtype):
         gen = torch.Generator(device="cuda").manual_seed(999)
         x_single = (torch.randn(1, 2, 128, QWEN4_HEAD_DIM, device="cuda", generator=gen) * 3.0).to(
             dtype
@@ -292,21 +368,17 @@ class TestNvfp4KvCudaBatchInvariance:
 
         # Single run
         xs = x_single.detach().requires_grad_(True)
-        ys = nvfp4_kv_roundtrip_cuda(xs, ste_mode=ste_mode)
+        ys = nvfp4_kv_roundtrip_cuda(xs)
         ys.backward(g_single)
 
         # Batched run
         xb = x_batch.detach().requires_grad_(True)
-        yb = nvfp4_kv_roundtrip_cuda(xb, ste_mode=ste_mode)
+        yb = nvfp4_kv_roundtrip_cuda(xb)
         yb.backward(g_batch)
 
-        _assert_bitwise_or_both_nan(
-            yb[0:1].detach(), ys.detach(), f"batch invariance fwd {dtype} {ste_mode}"
-        )
+        _assert_bitwise_or_both_nan(yb[0:1].detach(), ys.detach(), f"batch invariance fwd {dtype}")
         assert xb.grad is not None and xs.grad is not None
-        _assert_bitwise_or_both_nan(
-            xb.grad[0:1], xs.grad, f"batch invariance bwd {dtype} {ste_mode}"
-        )
+        _assert_bitwise_or_both_nan(xb.grad[0:1], xs.grad, f"batch invariance bwd {dtype}")
 
         # Packed quantize invariance
         ps, ss = nvfp4_kv_quantize_cuda(x_single)

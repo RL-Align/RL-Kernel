@@ -7,7 +7,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from rl_engine.kernels.ops.pytorch.quant import (
+from rl_engine.reference.quant import (
     NVFP4_E2M1_GRID,
     NVFP4_E4M3_NAN_BYTE,
     NVFP4_GROUP_SIZE,
@@ -22,7 +22,7 @@ from rl_engine.kernels.ops.pytorch.quant import (
     pack_vllm_nvfp4_row,
     unpack_vllm_nvfp4_row,
 )
-from rl_engine.kernels.ops.pytorch.quant.nvfp4_kv_quant import (
+from rl_engine.reference.quant.nvfp4_kv_quant import (
     E4M3_NAN_BYTE,
     INPUT_DTYPES,
     QWEN4_HEAD_DIM,
@@ -190,6 +190,27 @@ class TestNvfp4KvGolden:
         assert torch.isfinite(y[1, :16]).all()
         assert torch.isnan(y[1, 16:]).all()
 
+    def test_amax_0x44e3ffff_scale_uses_reciprocal_mul_not_div(self):
+        # Regression vector where amax * fp32(1/6) and amax / 6.0 disagree:
+        # amax = 0x44e3ffff (1823.9998779296875) gives 304.0 with * fp32(1/6),
+        # an exact E4M3FN midpoint that rounds to even 320.0 (0x7a), matching
+        # vLLM _store_qat_row; true division gives 303.99997 -> 288.0 (0x79).
+        # FP32 only: BF16/FP16 cannot represent 0x44e3ffff (both round to 1824.0).
+        amax = torch.tensor(0x44E3FFFF, dtype=torch.int32).view(torch.float32)
+        div_scale = (amax / 6.0).clamp(2.0**-9, 448.0).to(torch.float8_e4m3fn)
+        assert div_scale.view(torch.uint8).item() == 0x79
+
+        x = torch.zeros(1, 16, dtype=torch.float32)
+        x[0, 0] = amax
+        x[0, 1] = -amax
+
+        packed, scales = nvfp4_kv_quantize(x)
+        ref_packed, ref_scales = _independent_vllm_qat_reference(x)
+        assert scales.view(torch.uint8)[0, 0].item() == 0x7A
+        assert scales.float()[0, 0].item() == 320.0
+        assert torch.equal(scales.view(torch.uint8), ref_scales.view(torch.uint8))
+        assert torch.equal(packed, ref_packed)
+
     def test_vllm_row_pack_unpack_roundtrip(self):
         x = torch.randn(3, 2, QWEN4_HEAD_DIM, dtype=torch.bfloat16)
         packed, scales = nvfp4_kv_quantize(x)
@@ -203,36 +224,26 @@ class TestNvfp4KvGolden:
 
     @pytest.mark.parametrize("in_dtype", INPUT_DTYPES)
     @pytest.mark.parametrize("out_dtype", INPUT_DTYPES)
-    def test_ste_identity_and_clamped_backward(self, in_dtype: torch.dtype, out_dtype: torch.dtype):
-        # Include an outlier > 6 * 448 = 2688 so clamped STE must zero its gradient.
+    def test_ste_identity_backward(self, in_dtype: torch.dtype, out_dtype: torch.dtype):
+        # Pinned identity STE (matching VeOmni kv_round/fp4): dX == grad_out.to(in_dtype)
+        # even for outliers (> 6 * 448 = 2688) and NaN groups.
         base = torch.linspace(-3.0, 3.0, 32, dtype=torch.float32).view(2, 16)
         base[0, 0] = 3000.0
         base[1, 5] = float("nan")
         grad_out = torch.linspace(0.5, 2.0, 32, dtype=out_dtype).view(2, 16)
 
-        # Identity STE: dX == grad_out.to(in_dtype)
-        x_id = base.to(in_dtype).detach().requires_grad_(True)
-        y_id = nvfp4_kv_roundtrip(x_id, out_dtype=out_dtype, ste_mode="identity")
-        y_id.backward(grad_out)
-        assert x_id.grad is not None
-        _assert_bitwise_or_both_nan(x_id.grad, grad_out.to(in_dtype), "identity STE")
+        x_fn = base.to(in_dtype).detach().requires_grad_(True)
+        y_fn = nvfp4_kv_roundtrip(x_fn, out_dtype=out_dtype)
+        y_fn.backward(grad_out)
+        assert x_fn.grad is not None
+        _assert_bitwise_or_both_nan(x_fn.grad, grad_out.to(in_dtype), "identity STE fn")
 
-        # Clamped STE: zeros elements with |x| > 6*s and entire NaN group.
-        x_cl = base.to(in_dtype).detach().requires_grad_(True)
+        x_op = base.to(in_dtype).detach().requires_grad_(True)
         op = Nvfp4KvQuantOp()
-        y_cl = op(x_cl, out_dtype=out_dtype, ste_mode="clamped")
-        y_cl.backward(grad_out)
-        assert x_cl.grad is not None
-        _, scales = nvfp4_kv_quantize(x_cl.detach())
-        bound = 6.0 * scales.float().repeat_interleave(16, dim=-1)
-        expected_grad = torch.where(
-            x_cl.detach().float().abs() <= bound,
-            grad_out.to(in_dtype),
-            torch.zeros_like(x_cl),
-        )
-        _assert_bitwise_or_both_nan(x_cl.grad, expected_grad, "clamped STE")
-        assert x_cl.grad[0, 0].item() == 0.0
-        assert (x_cl.grad[1] == 0.0).all()
+        y_op = op(x_op, out_dtype=out_dtype)
+        y_op.backward(grad_out)
+        assert x_op.grad is not None
+        _assert_bitwise_or_both_nan(x_op.grad, grad_out.to(in_dtype), "identity STE op")
 
     def test_empty_and_validation(self):
         empty = torch.empty(0, 2, QWEN4_HEAD_DIM, dtype=torch.bfloat16)
@@ -246,8 +257,6 @@ class TestNvfp4KvGolden:
             nvfp4_kv_quantize(torch.randn(2, 24, dtype=torch.bfloat16))
         with pytest.raises(TypeError, match="BF16, FP16, or FP32"):
             nvfp4_kv_quantize(torch.randn(2, 16, dtype=torch.float64))
-        with pytest.raises(ValueError, match="ste_mode"):
-            nvfp4_kv_roundtrip(torch.randn(2, 16, dtype=torch.bfloat16), ste_mode="unknown")
 
     def test_exported_spec_constants_and_nn_parameter_support(self):
         assert VLLM_NVFP4_PR_COMMIT == PINNED_VLLM_PR71659_COMMIT
@@ -266,6 +275,6 @@ class TestNvfp4KvGolden:
         assert torch.equal(packed_p, packed_t)
         assert torch.equal(scales_p.view(torch.uint8), scales_t.view(torch.uint8))
 
-        y = nvfp4_kv_roundtrip(p_x, ste_mode="clamped")
+        y = nvfp4_kv_roundtrip(p_x)
         y.sum().backward()
         assert p_x.grad is not None and p_x.grad.shape == x.shape

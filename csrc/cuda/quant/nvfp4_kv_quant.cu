@@ -2,8 +2,7 @@
 // Copyright (c) 2026 RL-Kernel Contributors
 //
 // SM80+ CUDA kernels for Qwen4-35B-A3B QSA NVFP4 (E2M1 + per-16 E4M3FN scale)
-// KV cache quantization, dequantization, fused round-trip, and clamped STE
-// backward.
+// KV cache quantization, dequantization, and fused round-trip.
 //
 // Each 16-element group is handled cooperatively by 2 lanes (BF16/FP16: 8 elems
 // = 16 B uint4 per lane, 1 warp shuffle) or 4 lanes (FP32: 4 elems = 16 B float4
@@ -234,10 +233,10 @@ __global__ void __launch_bounds__(kBlockThreads)
   }
 }
 
-template <typename InT, typename OutT, bool kSaveScales>
+template <typename InT, typename OutT>
 __global__ void __launch_bounds__(kBlockThreads)
     nvfp4_kv_roundtrip_kernel(const InT* __restrict__ x, OutT* __restrict__ out,
-                              uint8_t* __restrict__ scales, int64_t num_groups) {
+                              int64_t num_groups) {
   constexpr int kLanes = LaneTraits<InT>::kLanes;
   constexpr int kElems = LaneTraits<InT>::kElems;
 
@@ -261,11 +260,7 @@ __global__ void __launch_bounds__(kBlockThreads)
     float s_code = 0.0f;
     float s_dequant = 0.0f;
     compute_group_scale(amax_bits, scale_byte, s_code, s_dequant);
-    if constexpr (kSaveScales) {
-      if (sub == 0) {
-        scales[g] = scale_byte;
-      }
-    }
+    (void)scale_byte;
 
     float out_vals[kElems];
 #pragma unroll
@@ -274,62 +269,6 @@ __global__ void __launch_bounds__(kBlockThreads)
       out_vals[i] = dequantize_e2m1_nibble(nibble, s_dequant);
     }
     store_vec<OutT, kElems>(out + g * kGroupSize + sub * kElems, out_vals);
-  }
-}
-
-template <typename InT, typename GradT>
-__global__ void __launch_bounds__(kBlockThreads)
-    nvfp4_kv_ste_clamped_backward_kernel(const GradT* __restrict__ grad_out,
-                                         const InT* __restrict__ x,
-                                         const uint8_t* __restrict__ scales,
-                                         InT* __restrict__ grad_x, int64_t num_groups) {
-  constexpr int kLanes = LaneTraits<InT>::kLanes;
-  constexpr int kElems = LaneTraits<InT>::kElems;
-
-  const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const int64_t start_group = tid / kLanes;
-  const int sub = static_cast<int>(tid % kLanes);
-  const int64_t grid_groups = (static_cast<int64_t>(gridDim.x) * blockDim.x) / kLanes;
-
-  for (int64_t g = start_group; g < num_groups; g += grid_groups) {
-    const float s = e4m3fn_to_fp32(scales[g]);
-    const float bound = __fmul_rn(6.0f, s);
-
-    float x_vals[kElems];
-    load_vec<InT>(x + g * kGroupSize + sub * kElems, x_vals);
-
-    const int64_t base = g * kGroupSize + sub * kElems;
-    if constexpr (std::is_same_v<InT, GradT>) {
-      if constexpr (kElems == 8) {
-        const uint4 raw_g = *reinterpret_cast<const uint4*>(grad_out + base);
-        uint4 raw_o;
-        const InT* gp = reinterpret_cast<const InT*>(&raw_g);
-        InT* op = reinterpret_cast<InT*>(&raw_o);
-        const InT zero = from_float<InT>(0.0f);
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-          op[i] = (fabsf(x_vals[i]) <= bound) ? gp[i] : zero;
-        }
-        *reinterpret_cast<uint4*>(grad_x + base) = raw_o;
-      } else {
-        const float4 raw_g = *reinterpret_cast<const float4*>(grad_out + base);
-        float out_vals[4];
-        const float gp[4] = {raw_g.x, raw_g.y, raw_g.z, raw_g.w};
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-          out_vals[i] = (fabsf(x_vals[i]) <= bound) ? gp[i] : 0.0f;
-        }
-        store_vec<float, 4>(grad_x + base, out_vals);
-      }
-    } else {
-      float out_vals[kElems];
-#pragma unroll
-      for (int i = 0; i < kElems; ++i) {
-        const float go = to_float(grad_out[base + i]);
-        out_vals[i] = (fabsf(x_vals[i]) <= bound) ? go : 0.0f;
-      }
-      store_vec<InT, kElems>(grad_x + base, out_vals);
-    }
   }
 }
 
@@ -355,22 +294,16 @@ int compute_grid(int64_t num_groups, int lanes_per_group) {
 }
 
 template <typename InT>
-void launch_roundtrip_for_in(const torch::Tensor& x, torch::Tensor& out, torch::Tensor& scales,
-                             bool return_scales, int64_t num_groups, cudaStream_t stream) {
+void launch_roundtrip_for_in(const torch::Tensor& x, torch::Tensor& out, int64_t num_groups,
+                             cudaStream_t stream) {
   const int grid = compute_grid(num_groups, LaneTraits<InT>::kLanes);
   const auto* x_ptr = reinterpret_cast<const InT*>(x.data_ptr());
-  auto* s_ptr = return_scales ? reinterpret_cast<uint8_t*>(scales.data_ptr()) : nullptr;
 
   auto dispatch_out = [&](auto dummy_out) {
     using OutT = decltype(dummy_out);
     auto* out_ptr = reinterpret_cast<OutT*>(out.data_ptr());
-    if (return_scales) {
-      nvfp4_kv_roundtrip_kernel<InT, OutT, true>
-          <<<grid, kBlockThreads, 0, stream>>>(x_ptr, out_ptr, s_ptr, num_groups);
-    } else {
-      nvfp4_kv_roundtrip_kernel<InT, OutT, false>
-          <<<grid, kBlockThreads, 0, stream>>>(x_ptr, out_ptr, nullptr, num_groups);
-    }
+    nvfp4_kv_roundtrip_kernel<InT, OutT>
+        <<<grid, kBlockThreads, 0, stream>>>(x_ptr, out_ptr, num_groups);
   };
 
   if (out.scalar_type() == torch::kBFloat16) {
@@ -379,28 +312,6 @@ void launch_roundtrip_for_in(const torch::Tensor& x, torch::Tensor& out, torch::
     dispatch_out(__half{});
   } else {
     dispatch_out(float{});
-  }
-}
-
-template <typename InT>
-void launch_ste_backward_for_in(const torch::Tensor& grad_out, const torch::Tensor& x,
-                                const torch::Tensor& scales, torch::Tensor& grad_x,
-                                int64_t num_groups, cudaStream_t stream) {
-  const int grid = compute_grid(num_groups, LaneTraits<InT>::kLanes);
-  const auto* x_ptr = reinterpret_cast<const InT*>(x.data_ptr());
-  const auto* s_ptr = reinterpret_cast<const uint8_t*>(scales.data_ptr());
-  auto* gx_ptr = reinterpret_cast<InT*>(grad_x.data_ptr());
-
-  if (grad_out.scalar_type() == torch::kBFloat16) {
-    nvfp4_kv_ste_clamped_backward_kernel<InT, __nv_bfloat16><<<grid, kBlockThreads, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(grad_out.data_ptr()), x_ptr, s_ptr, gx_ptr,
-        num_groups);
-  } else if (grad_out.scalar_type() == torch::kFloat16) {
-    nvfp4_kv_ste_clamped_backward_kernel<InT, __half><<<grid, kBlockThreads, 0, stream>>>(
-        reinterpret_cast<const __half*>(grad_out.data_ptr()), x_ptr, s_ptr, gx_ptr, num_groups);
-  } else {
-    nvfp4_kv_ste_clamped_backward_kernel<InT, float><<<grid, kBlockThreads, 0, stream>>>(
-        reinterpret_cast<const float*>(grad_out.data_ptr()), x_ptr, s_ptr, gx_ptr, num_groups);
   }
 }
 
@@ -515,72 +426,27 @@ torch::Tensor nvfp4_kv_dequantize_forward(torch::Tensor packed, torch::Tensor sc
   return out;
 }
 
-std::vector<torch::Tensor> nvfp4_kv_roundtrip_forward(torch::Tensor x, int64_t out_dtype_code,
-                                                      bool return_scales) {
+torch::Tensor nvfp4_kv_roundtrip_forward(torch::Tensor x, int64_t out_dtype_code) {
   using namespace rlk_nvfp4_kv;
   check_input_tensor(x, "x");
   const c10::ScalarType out_dtype = decode_dtype_code(out_dtype_code);
   c10::cuda::CUDAGuard device_guard(x.device());
 
   auto out = torch::empty_like(x, x.options().dtype(out_dtype));
-  auto scale_sizes = x.sizes().vec();
-  scale_sizes.back() = x.size(-1) / kGroupSize;
-  auto scales = return_scales
-                    ? torch::empty(scale_sizes, x.options().dtype(torch::kFloat8_e4m3fn))
-                    : torch::empty({0}, x.options().dtype(torch::kFloat8_e4m3fn));
 
   const int64_t num_groups = x.numel() / kGroupSize;
   if (num_groups == 0) {
-    return {out, scales};
+    return out;
   }
 
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   if (x.scalar_type() == torch::kBFloat16) {
-    launch_roundtrip_for_in<__nv_bfloat16>(x, out, scales, return_scales, num_groups, stream);
+    launch_roundtrip_for_in<__nv_bfloat16>(x, out, num_groups, stream);
   } else if (x.scalar_type() == torch::kFloat16) {
-    launch_roundtrip_for_in<__half>(x, out, scales, return_scales, num_groups, stream);
+    launch_roundtrip_for_in<__half>(x, out, num_groups, stream);
   } else {
-    launch_roundtrip_for_in<float>(x, out, scales, return_scales, num_groups, stream);
+    launch_roundtrip_for_in<float>(x, out, num_groups, stream);
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
-  return {out, scales};
-}
-
-torch::Tensor nvfp4_kv_ste_clamped_backward(torch::Tensor grad_out, torch::Tensor x,
-                                            torch::Tensor scales) {
-  using namespace rlk_nvfp4_kv;
-  check_input_tensor(x, "x");
-  check_input_tensor(grad_out, "grad_out");
-  TORCH_CHECK(grad_out.device() == x.device() && scales.device() == x.device(),
-              "grad_out, x, and scales must be on the same CUDA device");
-  TORCH_CHECK(grad_out.sizes() == x.sizes(), "grad_out and x must have identical shapes");
-  TORCH_CHECK(scales.is_contiguous(), "scales must be contiguous");
-  TORCH_CHECK(scales.scalar_type() == torch::kFloat8_e4m3fn ||
-                  scales.scalar_type() == torch::kUInt8,
-              "scales must be float8_e4m3fn or uint8");
-  TORCH_CHECK(scales.dim() == x.dim(), "scales and x must have matching rank");
-  for (int64_t d = 0; d + 1 < x.dim(); ++d) {
-    TORCH_CHECK(scales.size(d) == x.size(d), "scales and x leading dims must match");
-  }
-  TORCH_CHECK(scales.size(-1) * kGroupSize == x.size(-1),
-              "scales last dimension must equal x.size(-1) // 16");
-
-  c10::cuda::CUDAGuard device_guard(x.device());
-  auto grad_x = torch::empty_like(x);
-
-  const int64_t num_groups = x.numel() / kGroupSize;
-  if (num_groups == 0) {
-    return grad_x;
-  }
-
-  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  if (x.scalar_type() == torch::kBFloat16) {
-    launch_ste_backward_for_in<__nv_bfloat16>(grad_out, x, scales, grad_x, num_groups, stream);
-  } else if (x.scalar_type() == torch::kFloat16) {
-    launch_ste_backward_for_in<__half>(grad_out, x, scales, grad_x, num_groups, stream);
-  } else {
-    launch_ste_backward_for_in<float>(grad_out, x, scales, grad_x, num_groups, stream);
-  }
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
-  return grad_x;
+  return out;
 }

@@ -555,15 +555,12 @@ at::Tensor prefix_shared_attention(
 // DSv4 per-token-group FP8 activation quantization (csrc/cuda/quant/fp8_group_quant.cu)
 std::vector<torch::Tensor> fp8_group_quant_forward(torch::Tensor x, bool scale_ue8m0);
 std::vector<torch::Tensor> fp8_group_quant_tokens_forward(torch::Tensor x, bool scale_ue8m0);
-// Qwen4 QSA NVFP4 KV quantization, dequantization, round-trip, and STE backward
+// Qwen4 QSA NVFP4 KV quantization, dequantization, and fused round-trip
 // (csrc/cuda/quant/nvfp4_kv_quant.cu)
 std::vector<torch::Tensor> nvfp4_kv_quantize_forward(torch::Tensor x);
 torch::Tensor nvfp4_kv_dequantize_forward(torch::Tensor packed, torch::Tensor scales,
                                           int64_t out_dtype_code);
-std::vector<torch::Tensor> nvfp4_kv_roundtrip_forward(torch::Tensor x, int64_t out_dtype_code,
-                                                      bool return_scales);
-torch::Tensor nvfp4_kv_ste_clamped_backward(torch::Tensor grad_out, torch::Tensor x,
-                                            torch::Tensor scales);
+torch::Tensor nvfp4_kv_roundtrip_forward(torch::Tensor x, int64_t out_dtype_code);
 // DSv4 indexer query RoPE + FP8 quant (csrc/cuda/indexer/indexer_q_rope_fp8.cu)
 std::vector<torch::Tensor> indexer_q_rope_fp8_forward(torch::Tensor q, torch::Tensor positions,
                                                       torch::Tensor cos_sin_cache,
@@ -726,8 +723,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Qwen4 QSA NVFP4 (E2M1 + per-16 E4M3FN) KV dequantization");
     m.def("nvfp4_kv_roundtrip_forward", &nvfp4_kv_roundtrip_forward,
           "Qwen4 QSA fused single-pass NVFP4 KV fake-quant round-trip");
-    m.def("nvfp4_kv_ste_clamped_backward", &nvfp4_kv_ste_clamped_backward,
-          "Qwen4 QSA NVFP4 clamped straight-through estimator backward");
     m.def("indexer_q_rope_fp8_forward", &indexer_q_rope_fp8_forward,
           "DSv4 indexer Q: RoPE + per-(token, head) FP8 quant, vLLM CuTe-DSL numerics");
     m.def("compress_indexer_fp8", &compress_indexer_fp8_cuda,
