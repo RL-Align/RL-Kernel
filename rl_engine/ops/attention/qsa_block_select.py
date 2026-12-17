@@ -65,6 +65,41 @@ def _check_scores(scores: object) -> None:
         raise ValueError("scores must be a 2-D tensor")
 
 
+def _check_request_local_width(
+    scores: Tensor,
+    row_ends: Tensor,
+    *,
+    compress_ratio: int,
+    max_position: int | None,
+    check_width: bool | None,
+) -> None:
+    rows, width = scores.shape
+    if max_position is not None:
+        if not _is_int(max_position) or max_position < -1:
+            raise ValueError(f"max_position must be an int >= -1, got {max_position!r}")
+        needed = (max_position + 1) // compress_ratio
+        if width < needed:
+            raise ValueError(
+                f"scores shape {tuple(scores.shape)} does not cover {rows} queries x "
+                f"{needed} blocks"
+            )
+    if check_width is not None and not isinstance(check_width, bool):
+        raise ValueError(f"check_width must be a bool or None, got {check_width!r}")
+    verify_rows = (max_position is None) if check_width is None else check_width
+    if not verify_rows or rows == 0:
+        return
+    if row_ends.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "qsa_select_blocks cannot inspect CUDA query_positions during graph capture; "
+            "pass max_position or check_width=False"
+        )
+    needed = int(row_ends.max().item())
+    if width < needed:
+        raise ValueError(
+            f"scores shape {tuple(scores.shape)} does not cover {rows} queries x {needed} blocks"
+        )
+
+
 def _select_blocks(
     scores: Tensor,
     row_starts: Tensor,
@@ -169,22 +204,43 @@ def qsa_select_blocks(
     contract: QSABlockSelectContract,
     impl: str = "cuda",
     out: Tensor | None = None,
+    max_position: int | None = None,
+    check_width: bool | None = None,
 ) -> Tensor:
     """Select each query's top ``block_topk`` complete blocks, request-local layout.
 
     Row ``r`` of FP32 ``scores [N, W]`` holds the blocks of its own request
     (column ``b`` is block ``b``), and ``query_positions[r]`` is the query's
     position in that request, or ``-1`` for padding. Rows may come from prefill
-    or decode, and several rows may share a request. ``W`` must cover
-    ``(query_positions[r] + 1) // compress_ratio`` blocks for every row: the
-    CUDA kernel clamps a longer range to ``W``, the golden raises. Returns int32
-    ``[N, block_topk]`` block IDs, best first, padded with ``-1``. Never
-    synchronizes with the host, so the call can be captured in a CUDA graph.
+    or decode, and several rows may share a request.
+
+    ``W`` must cover ``(query_positions[r] + 1) // compress_ratio`` blocks for
+    every row. By default (``max_position=None, check_width=None``), the width
+    is checked against ``query_positions`` on both ``impl="cuda"`` and
+    ``impl="golden"`` (free on CPU; one device-to-host scalar sync on CUDA).
+    Pass a host ``max_position`` (e.g. ``max_seq_len - 1``) to validate ``W``
+    on the host with no device sync (CUDA-graph capturable), ``check_width=True``
+    to inspect ``query_positions`` even when ``max_position`` is given, or
+    ``check_width=False`` to skip the per-row device check.
+
+    Returns int32 ``[N, block_topk]`` block IDs in ``stable_topk`` order
+    (descending ``(ordered_bits(score), block_id)``), padded with ``-1``.
+    Downstream consumers must preserve the returned column order without
+    assuming best-first order across all producers.
     """
     _check_scores(scores)
     _check_row_vector(query_positions, "query_positions", scores.shape[0])
-    row_ends = torch.div(query_positions + 1, contract.compress_ratio, rounding_mode="floor")
-    row_ends = row_ends.to(torch.int32)
+    row_ends_i64 = torch.div(
+        query_positions.long() + 1, contract.compress_ratio, rounding_mode="floor"
+    )
+    _check_request_local_width(
+        scores,
+        row_ends_i64,
+        compress_ratio=contract.compress_ratio,
+        max_position=max_position,
+        check_width=check_width,
+    )
+    row_ends = row_ends_i64.clamp_(-1, _INT32_MAX).to(torch.int32)
     return _select_blocks(
         scores,
         torch.zeros_like(row_ends),
@@ -206,7 +262,7 @@ def qsa_select_blocks_packed(
 
     ``scores`` is FP32 ``[Q, W]`` in the packed layout of ``ranges``, with
     ``W >= ranges.total_blocks``. Returns int32 ``[Q, block_topk]``
-    document-local block IDs, best first, padded with ``-1``. Never
+    document-local block IDs in ``stable_topk`` order, padded with ``-1``. Never
     synchronizes with the host.
     """
     _check_scores(scores)
@@ -235,12 +291,13 @@ def expand_qsa_selected_tokens(
 ) -> Tensor:
     """Expand selected block IDs into the tokens each query attends to.
 
-    Returns int32 ``[R, selection_width]``: the selected blocks' tokens in
-    selection order, then the tokens of the query's open block, then ``-1``,
-    the entries vLLM's ``qsa_selected_tokens`` writes. ``seq_starts`` shifts
-    document-local tokens to packed indices. Invalid input never yields a
-    future or wrapped token: block IDs the query cannot see yet, and rows whose
-    document would run past ``INT32_MAX``, become ``-1``.
+    Returns int32 ``[R, selection_width]``: the selected blocks' tokens in the
+    exact column order given in ``block_ids`` (no best-first order assumed),
+    then the tokens of the query's open block, then ``-1``, matching the entries
+    vLLM's ``qsa_selected_tokens`` writes. ``seq_starts`` shifts document-local
+    tokens to packed indices. Invalid input never yields a future or wrapped
+    token: block IDs the query cannot see yet, and rows whose document would run
+    past ``INT32_MAX``, become ``-1``.
     """
     if (
         not isinstance(block_ids, Tensor)

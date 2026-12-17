@@ -108,12 +108,18 @@ def test_selection_can_be_captured_in_a_cuda_graph():
     side = torch.cuda.Stream()
     side.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(side):
-        qsa_select_blocks(scores, positions, contract=QWEN4, out=out)
+        qsa_select_blocks(scores, positions, contract=QWEN4, out=out, max_position=8191)
     torch.cuda.current_stream().wait_stream(side)
 
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        qsa_select_blocks(scores, positions, contract=QWEN4, out=out)
+        qsa_select_blocks(scores, positions, contract=QWEN4, out=out, max_position=8191)
+
+    # Capturing without max_position or check_width=False fails fast instead of syncing.
+    bad_graph = torch.cuda.CUDAGraph()
+    with pytest.raises(RuntimeError, match="graph capture"):
+        with torch.cuda.graph(bad_graph):
+            qsa_select_blocks(scores, positions, contract=QWEN4, out=out)
 
     # Replay must read both static inputs, not the values seen at capture.
     scores.copy_(_relu_scores(rows, width, seed=456))
@@ -123,6 +129,62 @@ def test_selection_can_be_captured_in_a_cuda_graph():
     expected = qsa_select_blocks(scores, positions, contract=QWEN4, impl="golden")
     assert torch.equal(out, expected)
     assert bool((out[-1] == -1).all())  # the padding row, now last
+
+
+def test_request_local_undersized_width_fails_closed_on_cuda():
+    scores = _relu_scores(2, 2, seed=7)
+    positions = torch.tensor([7, 15], dtype=torch.int32, device="cuda")
+    # Default path checks CUDA query_positions and fails closed instead of silently clamping.
+    with pytest.raises(ValueError, match="does not cover"):
+        qsa_select_blocks(scores, positions, contract=QWEN4)
+    # Host max_position catches an undersized score table without a device sync.
+    with pytest.raises(ValueError, match="does not cover"):
+        qsa_select_blocks(
+            scores,
+            torch.tensor([3, 7], dtype=torch.int32, device="cuda"),
+            contract=QWEN4,
+            max_position=15,
+        )
+    # Explicit check_width=True still catches an out-of-range row even if max_position fits.
+    with pytest.raises(ValueError, match="does not cover"):
+        qsa_select_blocks(scores, positions, contract=QWEN4, max_position=7, check_width=True)
+
+
+def test_signed_zero_straddling_top512_cutoff_on_cuda():
+    total_blocks = 520
+    pos = total_blocks * QWEN4.compress_ratio - 1  # 2079 -> sees all 520 complete blocks
+    scores = torch.empty((2, total_blocks), dtype=torch.float32, device="cuda")
+    # Row 0: 500 positive (0..499), 12 +0.0 (500..511), 8 -0.0 (512..519).
+    scores[0, :500] = 1.0
+    scores[0, 500:512] = 0.0
+    scores[0, 512:] = -0.0
+    # Row 1: 500 positive (0..499), 6 +0.0 (500..505), 14 -0.0 (506..519).
+    scores[1, :500] = 1.0
+    scores[1, 500:506] = 0.0
+    scores[1, 506:] = -0.0
+
+    expected_row0 = list(range(499, -1, -1)) + list(range(511, 499, -1))
+    expected_row1 = list(range(499, -1, -1)) + list(range(505, 499, -1)) + list(range(519, 513, -1))
+    positions = torch.tensor([pos, pos], dtype=torch.int32, device="cuda")
+
+    local = qsa_select_blocks(scores, positions, contract=QWEN4)
+    assert torch.equal(local, qsa_select_blocks(scores, positions, contract=QWEN4, impl="golden"))
+    assert local[0].tolist() == expected_row0
+    assert local[1].tolist() == expected_row1
+
+    doc_len = total_blocks * QWEN4.compress_ratio
+    cu = torch.tensor([0, doc_len, 2 * doc_len], dtype=torch.int32)
+    shard0 = qsa_packed_causal_block_ranges(
+        cu, contract=QWEN4, query_start=doc_len - 1, query_end=doc_len, device="cuda"
+    )
+    shard1 = qsa_packed_causal_block_ranges(
+        cu, contract=QWEN4, query_start=2 * doc_len - 1, query_end=2 * doc_len, device="cuda"
+    )
+    pad_hi = torch.full((1, total_blocks), 9.0, dtype=torch.float32, device="cuda")
+    packed0 = qsa_select_blocks_packed(torch.cat([scores[0:1], pad_hi], dim=1), shard0)
+    packed1 = qsa_select_blocks_packed(torch.cat([pad_hi, scores[1:2]], dim=1), shard1)
+    assert packed0[0].tolist() == expected_row0
+    assert packed1[0].tolist() == expected_row1
 
 
 def test_empty_batch_and_documents_without_complete_blocks():

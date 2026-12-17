@@ -150,9 +150,63 @@ def test_invalid_inputs_fail_closed():
     with pytest.raises(ValueError, match="impl"):
         qsa_select_blocks_packed(torch.zeros(9, 2), ranges, impl="triton")
 
-    # Position 15 sees 4 blocks but the scores have 2 columns: the golden raises.
+    # Position 15 sees 4 blocks but the scores have 2 columns: pre-dispatch width checks fail
+    # closed on CPU for both impls (before touching the CUDA extension for impl="cuda").
+    for impl in ("golden", "cuda"):
+        with pytest.raises(ValueError, match="does not cover"):
+            qsa_select_blocks(torch.zeros(1, 2), _i32(15), contract=SMALL, impl=impl)
+        with pytest.raises(ValueError, match="does not cover"):
+            qsa_select_blocks(
+                torch.zeros(1, 2), _i32(7), contract=SMALL, impl=impl, max_position=15
+            )
+    # Explicit check_width=True still inspects query_positions even with a fitting max_position.
+    with pytest.raises(ValueError, match="does not cover"):
+        qsa_select_blocks(
+            torch.zeros(1, 2),
+            _i32(15),
+            contract=SMALL,
+            impl="golden",
+            max_position=7,
+            check_width=True,
+        )
+    # Opting out of row inspection skips qsa_select_blocks' check; golden still checks row ranges.
     with pytest.raises(ValueError, match="row ranges"):
-        qsa_select_blocks(torch.zeros(1, 2), _i32(15), contract=SMALL, impl="golden")
+        qsa_select_blocks(
+            torch.zeros(1, 2), _i32(15), contract=SMALL, impl="golden", check_width=False
+        )
+    # Even with check_width=False, an undersized host max_position still fails closed.
+    with pytest.raises(ValueError, match="does not cover"):
+        qsa_select_blocks(
+            torch.zeros(1, 2),
+            _i32(7),
+            contract=SMALL,
+            impl="cuda",
+            max_position=15,
+            check_width=False,
+        )
+    for bad_max_pos in (-2, True, 3.5):
+        with pytest.raises(ValueError, match="max_position"):
+            qsa_select_blocks(
+                torch.zeros(1, 4),
+                _i32(7),
+                contract=SMALL,
+                impl="golden",
+                max_position=bad_max_pos,  # type: ignore[arg-type]
+            )
+    for bad_flag in (1, "defer"):
+        with pytest.raises(ValueError, match="check_width"):
+            qsa_select_blocks(
+                torch.zeros(1, 4),
+                _i32(7),
+                contract=SMALL,
+                impl="golden",
+                check_width=bad_flag,  # type: ignore[arg-type]
+            )
+    # max_position=-1 (all padding) is valid even with W=0.
+    pad_out = qsa_select_blocks(
+        torch.empty(1, 0), _i32(-1), contract=SMALL, impl="golden", max_position=-1
+    )
+    assert pad_out.tolist() == [[-1, -1, -1, -1]]
     with pytest.raises(ValueError, match="out must be int32"):
         qsa_select_blocks(
             torch.zeros(1, 4),
@@ -254,6 +308,31 @@ def test_expansion_matches_vllm_and_an_independent_oracle():
     # The last query sees 5 blocks: 4 of them (16 tokens), then its open block 29, 30.
     assert tokens[30, 16:].tolist() == [29, 30, -1]
 
+    # Expansion preserves any caller-supplied block order (not only best-first).
+    scrambled = torch.tensor([[0, 3, 1, 2]], dtype=torch.int32)
+    expanded_scrambled = expand_qsa_selected_tokens(scrambled, _i32(18), contract=SMALL)
+    assert expanded_scrambled[0].tolist() == [
+        0,
+        1,
+        2,
+        3,
+        12,
+        13,
+        14,
+        15,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        16,
+        17,
+        18,
+    ]
+
     # A padding row selects nothing, even with a nonzero seq_start.
     padding = expand_qsa_selected_tokens(
         torch.full((1, 4), -1, dtype=torch.int32), _i32(-1), contract=SMALL, seq_starts=_i32(100)
@@ -298,3 +377,50 @@ def test_short_documents_and_empty_query_slice():
     empty = qsa_packed_causal_block_ranges(cu, contract=SMALL, query_start=2, query_end=2)
     assert empty.row_starts.shape == (0,)
     assert qsa_select_blocks_packed(torch.empty(0, 0), empty, impl="golden").shape == (0, 4)
+
+
+def test_signed_zero_straddling_top512_cutoff():
+    # Negative-weight sums of relu terms can produce -0.0. Under stable_topk's
+    # ordered_bits total order, +0.0 (0x80000000) ranks strictly above -0.0
+    # (0x7FFFFFFF) even when -0.0 sits at larger block IDs.
+    qwen4 = QSABlockSelectContract(block_topk=512, compress_ratio=4)
+    total_blocks = 520
+    pos = total_blocks * qwen4.compress_ratio - 1  # 2079 -> sees all 520 complete blocks
+
+    scores = torch.empty((2, total_blocks), dtype=torch.float32)
+    # Row 0: 500 positive blocks (0..499), 12 +0.0 blocks (500..511), 8 -0.0 blocks (512..519).
+    # Treating -0.0 == +0.0 would pick higher-ID -0.0 blocks 519..512 over 511..500.
+    scores[0, :500] = 1.0
+    scores[0, 500:512] = 0.0
+    scores[0, 512:] = -0.0
+
+    # Row 1: 500 positive blocks (0..499), 6 +0.0 blocks (500..505), 14 -0.0 blocks (506..519).
+    # Cutoff splits inside -0.0: all 6 +0.0 win first, then the 6 largest-ID -0.0 (519..514).
+    scores[1, :500] = 1.0
+    scores[1, 500:506] = 0.0
+    scores[1, 506:] = -0.0
+
+    expected_row0 = list(range(499, -1, -1)) + list(range(511, 499, -1))
+    expected_row1 = list(range(499, -1, -1)) + list(range(505, 499, -1)) + list(range(519, 513, -1))
+
+    local = qsa_select_blocks(scores, _i32(pos, pos), contract=qwen4, impl="golden")
+    assert local[0].tolist() == expected_row0
+    assert local[1].tolist() == expected_row1
+
+    # Packed path over two 2080-token documents yields the same document-local block IDs.
+    doc_len = total_blocks * qwen4.compress_ratio
+    cu = torch.tensor([0, doc_len, 2 * doc_len], dtype=torch.int32)
+    shard0 = qsa_packed_causal_block_ranges(
+        cu, contract=qwen4, query_start=doc_len - 1, query_end=doc_len
+    )
+    shard1 = qsa_packed_causal_block_ranges(
+        cu, contract=qwen4, query_start=2 * doc_len - 1, query_end=2 * doc_len
+    )
+    packed_scores0 = torch.cat([scores[0:1], torch.full((1, total_blocks), 9.0)], dim=1)
+    packed_scores1 = torch.cat([torch.full((1, total_blocks), 9.0), scores[1:2]], dim=1)
+    assert qsa_select_blocks_packed(packed_scores0, shard0, impl="golden")[0].tolist() == (
+        expected_row0
+    )
+    assert qsa_select_blocks_packed(packed_scores1, shard1, impl="golden")[0].tolist() == (
+        expected_row1
+    )
