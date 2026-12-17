@@ -8,6 +8,8 @@ from typing import Any
 
 import torch
 
+from rl_engine.contracts.operators.gated_attention import HEAD_DIM as MUSE_HEAD_DIM
+
 DEFAULT_HIDDEN = 4096
 DEFAULT_N_HEADS = 32
 DEFAULT_N_KV_HEADS = 8
@@ -35,6 +37,7 @@ def make_operator_inputs(
         "matmul": _make_matmul_inputs,
         "det_gemm": _make_det_gemm_inputs,
         "attention": _make_attention_inputs,
+        "global_gated_attention": _make_global_gated_attention_inputs,
         "prefix_shared_attention": _make_prefix_shared_attention_inputs,
         "cp_attention": _make_cp_attention_inputs,
         "logp": _make_logp_inputs,
@@ -65,6 +68,7 @@ def operator_shape_name(op_name: str, args: argparse.Namespace) -> str:
         "matmul": f"{batch}x{seq}x{_matmul_k(args)}x{_matmul_n(args)}",
         "det_gemm": f"{batch}x{seq}x{_matmul_k(args)}x{_matmul_n(args)}",
         "attention": f"{batch}x{DEFAULT_N_HEADS}x{seq}x{DEFAULT_HEAD_DIM}",
+        "global_gated_attention": f"{batch}x{seq}x32x2x{MUSE_HEAD_DIM}",
         "prefix_shared_attention": f"{batch}x{_arg_int(args, 'n_heads', DEFAULT_N_HEADS)}"
         f"x{seq}x{DEFAULT_HEAD_DIM}",
         "cp_attention": f"{batch}x{DEFAULT_N_HEADS}x{seq}x{DEFAULT_HEAD_DIM}xcp2",
@@ -207,6 +211,28 @@ def _make_attention_inputs(
         inputs["key_padding_mask"] = key_padding_mask
 
     return inputs
+
+
+def _make_global_gated_attention_inputs(
+    args: argparse.Namespace, dtype: torch.dtype, device: torch.device
+) -> dict[str, Any]:
+    """Muse-Glimmer [F4]: ``batch`` packed sequences of ``seq`` tokens.
+
+    Keys match ``forward(q, k, v, gate, cu_seqlens, max_seqlen)``. Head counts and head
+    dimension are the pinned 32 / 2 / 128 of the #558 fingerprint, not the generic attention
+    defaults; the operator fails closed on anything else.
+    """
+    batch, seq = _batch_seq(args)
+    total = batch * seq
+    cu = torch.arange(0, total + 1, seq, dtype=torch.int32, device=device)
+    return {
+        "q": _floating_tensor((total, 32, MUSE_HEAD_DIM), args, dtype, device, 0),
+        "k": _floating_tensor((total, 2, MUSE_HEAD_DIM), args, dtype, device, 1),
+        "v": _floating_tensor((total, 2, MUSE_HEAD_DIM), args, dtype, device, 2),
+        "gate": _floating_tensor((total, 32 * MUSE_HEAD_DIM), args, dtype, device, 3),
+        "cu_seqlens": cu,
+        "max_seqlen": seq,
+    }
 
 
 def _make_prefix_shared_attention_inputs(
