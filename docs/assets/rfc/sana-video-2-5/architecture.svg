@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="917" viewBox="0 0 960 917" role="img" aria-labelledby="title desc" font-family="Arial, Liberation Sans, DejaVu Sans, sans-serif">
+  <title id="title">SANA-Video 2.5 architecture</title>
+  <desc id="desc">The 16.92B joint denoiser has 40 paired video and audio blocks. Text features and shifted sigma values condition both streams. Bidirectional time-aligned exchange precedes both MLPs. The sampler uses the two velocity predictions to advance both latents. Media decoding is a separate follow-up.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L8 4L0 8Z" fill="#475d73"/></marker>
+  </defs>
+  <rect x="0.5" y="0.5" width="959" height="916" rx="16" fill="#ffffff" stroke="#cad8e6"/>
+  <text x="32" y="45" fill="#152840" font-size="30" font-weight="700" text-anchor="start">SANA-Video 2.5 architecture</text>
+  <text x="33" y="73" fill="#475d73" font-size="16" font-weight="400" text-anchor="start">Base BF16 denoiser  ·  16.92B parameters  ·  5 s release geometry</text>
+  <rect x="24" y="246" width="912" height="283" rx="13" fill="#f6f9fc" stroke="#cad8e6"/>
+  <rect x="24" y="763" width="912" height="131" rx="13" fill="#f4effa" stroke="#c6b8db" stroke-dasharray="6 4"/>
+  <path d="M370 161V166H360V184" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M590 161V166H600V184" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M236 234V292" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M236 350V371" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M236 447V469" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M236 522V540" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M236 594V640" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M236 732V790" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="5 4" marker-end="url(#arrow)"/>
+  <path d="M724 234V292" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M724 350V371" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M724 447V469" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M724 522V540" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M724 594V640" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M724 732V790" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="5 4" marker-end="url(#arrow)"/>
+  <path d="M881 687H930V217H914" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="5 4" marker-end="url(#arrow)"/>
+  <path d="M79 687H30V217H46" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="5 4" marker-end="url(#arrow)"/>
+  <rect x="238" y="100" width="484" height="61" rx="10" fill="#f6f9fc" stroke="#12345a"/>
+  <text x="480.0" y="123" fill="#12345a" font-size="17" font-weight="700" text-anchor="middle">Frozen Qwen3-VL-4B-Instruct</text>
+  <text x="480.0" y="143" fill="#152840" font-size="14" font-weight="400" text-anchor="middle">Conditional and empty text  ·  six hidden layers + mask</text>
+  <rect x="46" y="181" width="380" height="54" rx="10" fill="#eaf5ff" stroke="#245983"/>
+  <text x="236.0" y="204" fill="#245983" font-size="17" font-weight="700" text-anchor="middle">Video latent, sigma and text</text>
+  <text x="236.0" y="224" fill="#152840" font-size="14" font-weight="400" text-anchor="middle">[1, 128, 16, 24, 42]  ·  16,128 positions</text>
+  <rect x="534" y="181" width="380" height="54" rx="10" fill="#e7f6f1" stroke="#17665d"/>
+  <text x="724.0" y="204" fill="#17665d" font-size="17" font-weight="700" text-anchor="middle">Audio latent, sigma and text</text>
+  <text x="724.0" y="224" fill="#152840" font-size="14" font-weight="400" text-anchor="middle">[1, 200, 64]  ·  40 tokens/s</text>
+  <text x="480" y="275" fill="#152840" font-size="18" font-weight="700" text-anchor="middle">40 paired blocks</text>
+  <rect x="46" y="292" width="380" height="58" rx="10" fill="#eaf5ff" stroke="#245983"/>
+  <text x="236.0" y="315" fill="#245983" font-size="17" font-weight="700" text-anchor="middle">Video self-attention + text attention</text>
+  <text x="236.0" y="335" fill="#152840" font-size="14" font-weight="400" text-anchor="middle">Width 4,096  ·  30 linear + 10 softmax  ·  3D RoPE</text>
+  <rect x="534" y="292" width="380" height="58" rx="10" fill="#e7f6f1" stroke="#17665d"/>
+  <text x="724.0" y="315" fill="#17665d" font-size="17" font-weight="700" text-anchor="middle">Audio self-attention + text attention</text>
+  <text x="724.0" y="335" fill="#152840" font-size="14" font-weight="400" text-anchor="middle">Width 1,408  ·  22 heads  ·  time RoPE</text>
+  <rect x="98" y="372" width="764" height="75" rx="11" fill="#ffffff" stroke="#9cb2c9"/>
+  <text x="480" y="395" fill="#12345a" font-size="18" font-weight="700" text-anchor="middle">Bidirectional AV cross-attention</text>
+  <path d="M271 414H689" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+  <text x="480" y="435" fill="#475d73" font-size="14" font-weight="400" text-anchor="middle">Both directions read the same pre-exchange states  ·  RoPE in seconds</text>
+  <rect x="46" y="469" width="380" height="53" rx="10" fill="#eaf5ff" stroke="#245983"/>
+  <text x="236.0" y="492" fill="#245983" font-size="17" font-weight="700" text-anchor="middle">Add AV update, then SwiGLU MLP</text>
+  <text x="236.0" y="512" fill="#152840" font-size="14" font-weight="400" text-anchor="middle">Attention Residuals read and update depth history</text>
+  <rect x="534" y="469" width="380" height="53" rx="10" fill="#e7f6f1" stroke="#17665d"/>
+  <text x="724.0" y="492" fill="#17665d" font-size="17" font-weight="700" text-anchor="middle">Add AV update, then GELU MLP</text>
+  <text x="724.0" y="512" fill="#152840" font-size="14" font-weight="400" text-anchor="middle">Audio stream carries its next residual state</text>
+  <rect x="46" y="540" width="380" height="54" rx="10" fill="#eaf5ff" stroke="#245983"/>
+  <text x="236.0" y="563" fill="#245983" font-size="17" font-weight="700" text-anchor="middle">Final AttnRes read + video head</text>
+  <text x="236.0" y="583" fill="#152840" font-size="14" font-weight="400" text-anchor="middle">Unpatchify to the video velocity grid</text>
+  <rect x="534" y="540" width="380" height="54" rx="10" fill="#e7f6f1" stroke="#17665d"/>
+  <text x="724.0" y="563" fill="#17665d" font-size="17" font-weight="700" text-anchor="middle">Audio norm + audio head</text>
+  <text x="724.0" y="583" fill="#152840" font-size="14" font-weight="400" text-anchor="middle">Project to the stereo latent velocity</text>
+  <rect x="79" y="640" width="802" height="92" rx="12" fill="#fff1d2" stroke="#c49856"/>
+  <text x="480" y="667" fill="#7d4712" font-size="19" font-weight="700" text-anchor="middle">Base sampler</text>
+  <text x="480" y="690" fill="#152840" font-size="15" font-weight="400" text-anchor="middle">One clock, two shifted sigma curves  ·  joint null pass  ·  video then audio re-noise</text>
+  <text x="480" y="713" fill="#152840" font-size="15" font-weight="400" text-anchor="middle">30 updates  ·  ledger records raw velocities, noise draws and paired latent states</text>
+  <text x="480" y="755" fill="#7d4712" font-size="14" font-weight="700" text-anchor="middle">Phase A ends at the paired latent boundary</text>
+  <text x="480" y="785" fill="#594276" font-size="15" font-weight="700" text-anchor="middle">Optional decode and mux</text>
+  <path d="M236 848V869H401" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M724 848V869H559" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <rect x="66" y="794" width="342" height="54" rx="10" fill="#ffffff" stroke="#245983"/>
+  <text x="237.0" y="817" fill="#245983" font-size="17" font-weight="700" text-anchor="middle">LTX video VAE</text>
+  <text x="237.0" y="837" fill="#152840" font-size="14" font-weight="400" text-anchor="middle">120 frames at 24 fps</text>
+  <rect x="552" y="794" width="342" height="54" rx="10" fill="#ffffff" stroke="#17665d"/>
+  <text x="723.0" y="817" fill="#17665d" font-size="17" font-weight="700" text-anchor="middle">H3 audio VAE</text>
+  <text x="723.0" y="837" fill="#152840" font-size="14" font-weight="400" text-anchor="middle">32 kHz stereo</text>
+  <rect x="401" y="853" width="158" height="33" rx="7" fill="#ffffff" stroke="#b19bca"/>
+  <text x="480" y="875" fill="#594276" font-size="15" font-weight="700" text-anchor="middle">AV mux</text>
+</svg>
