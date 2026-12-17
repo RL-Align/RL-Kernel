@@ -67,3 +67,28 @@ The readback file is a per-process snapshot: `call_count` is written when a rout
 executes and when its route or readback directory changes, plus once at process exit. A worker that
 was killed before exiting therefore reports fewer calls than it performed; use the file to
 establish which route ran, not how many times it ran in total.
+
+## Linear logprob strictness
+
+The common provider, the Vime provider, and Megatron's `MegatronLogpOperator` resolve
+linear-logprob strictness through one shared committed-environment resolver
+(`rl_engine.integrations.common.linear_logp_provider.linear_logp_strict_enabled`). The
+resolver reads `RL_KERNEL_MODE`, `RL_KERNEL_LINEAR_LOGP_STRICT`, and the legacy
+`VIME_RL_KERNEL_STRICT` alias together with the active route in one committed read, so
+every entry point and every worker sees the same decision:
+
+1. `RL_KERNEL_MODE`: `strict` and `audit` force strictness, `off` disables it, and any
+   other value raises. Strictness still requires the RL-Kernel logp route (`R/P` or
+   `R/R`); the provider refuses a production Megatron logp route regardless.
+2. With `RL_KERNEL_MODE` unset or `auto`, a non-empty `RL_KERNEL_LINEAR_LOGP_STRICT`
+   decides: `1`, `true`, `yes`, `on` enable strictness and any other spelling disables
+   it, matching the flag convention of `rl_engine.runtime.policy`.
+3. Only when `RL_KERNEL_LINEAR_LOGP_STRICT` is unset or empty does the deprecated
+   `VIME_RL_KERNEL_STRICT` alias apply, with the same truthy spellings.
+
+Strict entropy never recomputes logits with an untracked eager LM-head GEMM: in strict
+mode a request without reusable `local_logits` or supplied `request.logits` fails closed
+with `RuntimeError`. Outside strict mode, `TP > 1` entropy-gradient requests without
+materialized logits raise `LinearLogpProviderUnavailable` so the caller's native provider
+takes over; TP-safe eager entropy fallbacks are labeled honestly in provenance with
+`entropy_logits_source: eager_f.linear` and `strict_entropy_logits: false`.

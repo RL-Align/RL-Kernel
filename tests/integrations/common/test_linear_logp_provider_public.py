@@ -193,77 +193,125 @@ def _structural_request(**overrides):
     return types.SimpleNamespace(**values)
 
 
-@pytest.mark.parametrize("active", [False, True], ids=["standalone", "megatron"])
-@pytest.mark.parametrize("vime_strict", [False, True], ids=["common-strict", "vime-strict"])
-def test_common_and_vime_providers_keep_separate_strict_mode_and_provenance(
-    monkeypatch, active, vime_strict
+_LINEAR_LOGP_ENV_MODES = [None, "auto", "strict", "audit", "off", "bogus"]
+_LINEAR_LOGP_FLAG_VALUES = [None, "0", "1"]
+_LINEAR_LOGP_ENTRY_POINTS = ["common", "vime", "megatron"]
+_LINEAR_LOGP_ENTRY_ROLES = {
+    "common": "common_linear_logp",
+    "vime": "vime_training_linear_logp",
+    "megatron": "common_linear_logp",
+}
+_LINEAR_LOGP_STRICT_ERRORS = {
+    "common": "missing structural context",
+    "vime": "missing structural context",
+    "megatron": "missing hidden/LM-head structural inputs",
+}
+
+
+def _expected_linear_logp_strict(mode, linear_flag, vime_flag):
+    """Independent restatement of the committed-env precedence rule."""
+
+    if mode == "bogus":
+        return None  # every entry point must raise instead of deciding
+    if mode in {"strict", "audit"}:
+        return True
+    if mode == "off":
+        return False
+    truthy = {"1", "true", "yes", "on"}
+    if linear_flag is not None and linear_flag.strip():
+        return linear_flag.strip().lower() in truthy
+    if vime_flag is not None and vime_flag.strip():
+        return vime_flag.strip().lower() in truthy
+    return False
+
+
+def _linear_logp_dense_request():
+    return _structural_request(
+        context=None,
+        logits=torch.zeros(2, 6),
+        metadata={"real_vocab_size": 5, "padded_vocab_size": 6, "num_vocab_tiles": 1},
+    )
+
+
+def _linear_logp_entry_point_strictness(entry_point, request):
+    try:
+        result = _run_linear_logp_entry_point(entry_point, request)
+    except RuntimeError as error:
+        assert _LINEAR_LOGP_STRICT_ERRORS[entry_point] in str(error)
+        assert not isinstance(error, common_provider.LinearLogpProviderUnavailable)
+        return "strict", None
+    return "auto", result.provenance["execution"]["role"]
+
+
+@pytest.mark.parametrize("entry_point", _LINEAR_LOGP_ENTRY_POINTS)
+@pytest.mark.parametrize("vime_flag", _LINEAR_LOGP_FLAG_VALUES)
+@pytest.mark.parametrize("linear_flag", _LINEAR_LOGP_FLAG_VALUES)
+@pytest.mark.parametrize("mode", _LINEAR_LOGP_ENV_MODES)
+def test_linear_logp_strictness_matrix_agrees_across_entry_points(
+    monkeypatch, mode, linear_flag, vime_flag, entry_point
 ):
-    from rl_engine.integrations.common.state import clear_active_integration
-    from rl_engine.integrations.engines.train.megatron import operators, runtime
+    monkeypatch.setenv("RL_KERNEL_LOGP_CASE", "R/P")
+    for name, value in (
+        ("RL_KERNEL_MODE", mode),
+        ("RL_KERNEL_LINEAR_LOGP_STRICT", linear_flag),
+        ("VIME_RL_KERNEL_STRICT", vime_flag),
+    ):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    if entry_point == "megatron":
+        from rl_engine.integrations.engines.train.megatron import operators
 
+        monkeypatch.setattr(operators, "_require_nvidia_cuda", lambda *_args: None)
+
+    expected = _expected_linear_logp_strict(mode, linear_flag, vime_flag)
+    if expected is None:
+        with pytest.raises(RuntimeError, match="RL_KERNEL_MODE must be one of"):
+            common_provider.linear_logp_strict_enabled()
+        with pytest.raises(RuntimeError, match="RL_KERNEL_MODE must be one of"):
+            _run_linear_logp_entry_point(entry_point, _linear_logp_dense_request())
+        return
+
+    # Direct resolver read and every provider entry point must agree.
+    assert common_provider.linear_logp_strict_enabled() is expected
+    verdict, role = _linear_logp_entry_point_strictness(entry_point, _linear_logp_dense_request())
+    assert verdict == ("strict" if expected else "auto")
+    if not expected:
+        assert role == _LINEAR_LOGP_ENTRY_ROLES[entry_point]
+
+
+@pytest.mark.parametrize("truthy", ["1", "true", "YES", "on"])
+def test_linear_logp_strict_flag_accepts_policy_truthy_spellings(monkeypatch, truthy):
+    monkeypatch.setenv("RL_KERNEL_LOGP_CASE", "R/P")
     monkeypatch.delenv("RL_KERNEL_MODE", raising=False)
+    monkeypatch.delenv("VIME_RL_KERNEL_STRICT", raising=False)
+    monkeypatch.setenv("RL_KERNEL_LINEAR_LOGP_STRICT", truthy)
+
+    assert common_provider.linear_logp_strict_enabled() is True
+
+
+@pytest.mark.parametrize("falsy", ["0", "false", "no", "off", "sometimes"])
+def test_linear_logp_strict_flag_rejects_other_spellings_without_raising(monkeypatch, falsy):
     monkeypatch.setenv("RL_KERNEL_LOGP_CASE", "R/P")
-    monkeypatch.setenv("VIME_RL_KERNEL_STRICT", str(int(vime_strict)))
-    monkeypatch.setenv("RL_KERNEL_LINEAR_LOGP_STRICT", str(int(not vime_strict)))
-    monkeypatch.setattr(common_provider, "_DEFAULT_STRICT_LINEAR_LOGP", _StructuralLinearLogp())
-    monkeypatch.setattr(runtime, "LinearLogpWrapper", _StructuralLinearLogp)
-    monkeypatch.setattr(operators, "_require_nvidia_cuda", lambda *_args: None)
-    clear_active_integration("megatron")
-    try:
-        integration = _install_logp_route(monkeypatch, "R/P") if active else None
-        dense = _structural_request(
-            context=None,
-            logits=torch.zeros(2, 6),
-            metadata={"real_vocab_size": 5, "padded_vocab_size": 6, "num_vocab_tiles": 1},
-        )
-        structural = _structural_request()
-        common = common_provider.provider
-        vime = vime_provider.provider
-        strict_provider, dense_provider = (vime, common) if vime_strict else (common, vime)
-        common_role, vime_role = "common_linear_logp", "vime_training_linear_logp"
-        strict_role, dense_role = (
-            (vime_role, common_role) if vime_strict else (common_role, vime_role)
-        )
+    monkeypatch.delenv("RL_KERNEL_MODE", raising=False)
+    monkeypatch.delenv("VIME_RL_KERNEL_STRICT", raising=False)
+    monkeypatch.setenv("RL_KERNEL_LINEAR_LOGP_STRICT", falsy)
 
-        with pytest.raises(RuntimeError, match="missing.*structural"):
-            strict_provider(dense)
-        dense_result = dense_provider(dense)
-        assert dense_result.provenance["execution"]["role"] == dense_role
-        strict_result = strict_provider(structural)
-        assert strict_result.provenance["execution"]["role"] == strict_role
-        if integration is not None:
-            record = integration.readback()["operators"]["logp"]
-            assert record["call_count"] == 2
-            assert record["provenance"]["result"]["execution"]["role"] == strict_role
-    finally:
-        clear_active_integration("megatron")
+    # Matches the rl_engine.runtime.policy flag convention: unknown spellings
+    # disable strictness instead of raising.
+    assert common_provider.linear_logp_strict_enabled() is False
 
 
-@pytest.mark.parametrize("active", [False, True], ids=["standalone", "megatron"])
-def test_vime_strict_in_auto_mode_rejects_logits_only_input(monkeypatch, active):
-    from rl_engine.integrations.common.state import clear_active_integration
-    from rl_engine.integrations.engines.train.megatron import operators
-
-    monkeypatch.setenv("RL_KERNEL_MODE", "auto")
+def test_deprecated_vime_flag_applies_only_without_the_linear_flag(monkeypatch):
     monkeypatch.setenv("RL_KERNEL_LOGP_CASE", "R/P")
+    monkeypatch.delenv("RL_KERNEL_MODE", raising=False)
     monkeypatch.setenv("VIME_RL_KERNEL_STRICT", "1")
-    monkeypatch.setattr(operators, "_require_nvidia_cuda", lambda *_args: None)
-    clear_active_integration("megatron")
-    try:
-        if active:
-            _install_logp_route(monkeypatch, "R/P")
-        request = _structural_request(
-            context=None,
-            logits=torch.zeros(2, 6),
-            metadata={"real_vocab_size": 5, "padded_vocab_size": 6, "num_vocab_tiles": 1},
-        )
 
-        with pytest.raises(RuntimeError, match="missing.*structural"):
-            vime_provider.provider(request)
-        result = common_provider.provider(request)
-        assert result.provenance["execution"]["role"] == "common_linear_logp"
-    finally:
-        clear_active_integration("megatron")
+    monkeypatch.setenv("RL_KERNEL_LINEAR_LOGP_STRICT", "0")
+    assert common_provider.linear_logp_strict_enabled() is False
+    monkeypatch.delenv("RL_KERNEL_LINEAR_LOGP_STRICT")
+    assert common_provider.linear_logp_strict_enabled() is True
 
 
 def _assert_structural_identity(result, *, tp=1, cp=1, vocab):
@@ -849,7 +897,7 @@ def test_provider_strict_mode_reads_committed_env_during_install_transaction(mon
     def publish_then_abort(tx):
         publish(tx)
         assert os.environ["RL_KERNEL_MODE"] == "strict"
-        observed["helper_strict"] = common_provider._linear_logp_strict_enabled()
+        observed["helper_strict"] = common_provider.linear_logp_strict_enabled()
         observed["common_role"] = common_provider.provider(dense_request).provenance["execution"][
             "role"
         ]
@@ -1015,3 +1063,100 @@ def test_provider_with_active_integration_propagates_unavailable_in_auto_mode(mo
             common_provider.provider(bad_dense_request)
     finally:
         clear_active_integration("megatron")
+
+
+def _run_linear_logp_entry_point(entry_point, request):
+    if entry_point == "common":
+        return common_provider.provider(request)
+    if entry_point == "vime":
+        return vime_provider.provider(request)
+    from rl_engine.integrations.engines.train.megatron.operators import MegatronLogpOperator
+
+    operator = MegatronLogpOperator(
+        common_provider._provider_impl,
+        linear_logp=_StructuralLinearLogp(),
+    )
+    return operator(request)
+
+
+@pytest.mark.parametrize("entry_point", ["common", "vime", "megatron"])
+def test_strict_entropy_without_logits_fails_closed_on_every_entry_point(monkeypatch, entry_point):
+    monkeypatch.setenv("RL_KERNEL_LOGP_CASE", "R/P")
+    monkeypatch.delenv("RL_KERNEL_MODE", raising=False)
+    monkeypatch.delenv("RL_KERNEL_LINEAR_LOGP_STRICT", raising=False)
+    monkeypatch.delenv("VIME_RL_KERNEL_STRICT", raising=False)
+    if entry_point == "vime":
+        monkeypatch.setenv("VIME_RL_KERNEL_STRICT", "1")
+    else:
+        monkeypatch.setenv("RL_KERNEL_LINEAR_LOGP_STRICT", "1")
+    monkeypatch.setattr(common_provider, "_DEFAULT_STRICT_LINEAR_LOGP", _StructuralLinearLogp())
+    from rl_engine.integrations.engines.train.megatron import operators
+
+    monkeypatch.setattr(operators, "_require_nvidia_cuda", lambda *_args: None)
+    request = _structural_request(
+        logits=None,
+        with_entropy=True,
+        with_entropy_grad=True,
+        metadata={"num_vocab_tiles": 1},
+    )
+
+    # The request carries neither reusable local_logits nor supplied request.logits:
+    # strict mode must refuse to run the untracked eager LM-head GEMM for entropy.
+    with pytest.raises(RuntimeError, match="strict entropy requires materialized") as info:
+        _run_linear_logp_entry_point(entry_point, request)
+    assert not isinstance(info.value, common_provider.LinearLogpProviderUnavailable)
+
+
+def test_strict_entropy_accepts_supplied_request_logits(monkeypatch):
+    monkeypatch.setenv("RL_KERNEL_LINEAR_LOGP_STRICT", "1")
+    monkeypatch.setenv("RL_KERNEL_LOGP_CASE", "R/P")
+    monkeypatch.setattr(common_provider, "_DEFAULT_STRICT_LINEAR_LOGP", _StructuralLinearLogp())
+    request = _structural_request(
+        logits=torch.randn(2, 6),
+        with_entropy=True,
+        with_entropy_grad=True,
+        metadata={"num_vocab_tiles": 1},
+    )
+
+    result = common_provider.provider(request)
+
+    entropy_provenance = result.provenance["execution"]["entropy"]
+    assert entropy_provenance["entropy_logits_source"] == "request_logits"
+    assert entropy_provenance["strict_entropy_logits"] is True
+
+
+def test_non_strict_hidden_entropy_labels_eager_provenance(monkeypatch):
+    request = _structural_request(
+        logits=None,
+        with_entropy=True,
+        with_entropy_grad=False,
+        metadata={"num_vocab_tiles": 1},
+    )
+
+    result = common_provider._provider_impl(
+        request, linear_logp=_StructuralLinearLogp(), strict=False
+    )
+
+    entropy_provenance = result.provenance["execution"]["entropy"]
+    assert entropy_provenance["entropy_logits_source"] == "eager_f.linear"
+    assert entropy_provenance["strict_entropy_logits"] is False
+    assert entropy_provenance["logits_materialized"] is True
+
+
+def test_non_strict_tp2_hidden_entropy_grad_requests_caller_fallback():
+    group = types.SimpleNamespace(rank=lambda: 0, size=lambda: 2)
+    request = _structural_request(
+        logits=None,
+        with_entropy=True,
+        with_entropy_grad=True,
+        tensor_parallel_group=group,
+        metadata={"num_vocab_tiles": 1},
+    )
+    request.context.vocab_partition = types.SimpleNamespace(
+        local_start=0, local_size=6, padded_size=12, real_size=10
+    )
+
+    # Eager F.linear backward misses the TP all-reduce, so the structural provider
+    # must hand the request back to the caller's native provider in auto mode.
+    with pytest.raises(common_provider.LinearLogpProviderUnavailable, match="TP all-reduce"):
+        common_provider._provider_impl(request, linear_logp=_StructuralLinearLogp(), strict=False)

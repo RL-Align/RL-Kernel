@@ -52,7 +52,8 @@ class LinearLogpResult:
 _DEFAULT_STRICT_LINEAR_LOGP: Any | None = None
 _REQUEST_TEMPERATURE = object()
 _UNSET_ENV = "__rl_kernel_env_unset__"
-_COMMITTED_STRICT_ENV: ContextVar[tuple[str, str] | None] = ContextVar(
+_TRUTHY_STRICT_FLAGS = frozenset({"1", "true", "yes", "on"})
+_COMMITTED_STRICT_ENV: ContextVar[tuple[str, str, str] | None] = ContextVar(
     "_COMMITTED_STRICT_ENV", default=None
 )
 
@@ -305,7 +306,12 @@ def _metric_entropy_from_strict_lse(
     tp_group: Any,
     tile_width: int | None = None,
 ) -> torch.Tensor:
-    """Compute metric-only entropy without re-running selected-logp/LSE."""
+    """Compute metric-only entropy without re-running selected-logp/LSE.
+
+    With ``tile_width`` unset the tiling partitions rank-local ``local_real``
+    columns, so least-significant bits of the metric entropy can differ across
+    TP layouts (metric-only, never a gradient effect).
+    """
 
     local_real = max(
         0,
@@ -341,33 +347,53 @@ def _metric_entropy_from_strict_lse(
 
 
 @contextmanager
-def _use_committed_strict_env(configured_mode: str, strict_flag: str) -> Iterator[None]:
-    token = _COMMITTED_STRICT_ENV.set((configured_mode, strict_flag))
+def _use_committed_strict_env(
+    configured_mode: str, linear_strict_flag: str, vime_strict_flag: str
+) -> Iterator[None]:
+    token = _COMMITTED_STRICT_ENV.set((configured_mode, linear_strict_flag, vime_strict_flag))
     try:
         yield
     finally:
         _COMMITTED_STRICT_ENV.reset(token)
 
 
-def _strict_from_env_values(configured: str, fallback_flag: str) -> bool:
-    if configured != _UNSET_ENV:
-        return rl_kernel_mode(configured) in {RLKernelMode.STRICT, RLKernelMode.AUDIT}
-    return fallback_flag.strip().lower() in {"1", "true", "yes", "on"}
+def _strict_from_env_values(configured: str, linear_flag: str, vime_flag: str) -> bool:
+    """Resolve one committed ``(mode, linear flag, vime flag)`` environment triple."""
+
+    mode = RLKernelMode.AUTO if configured == _UNSET_ENV else rl_kernel_mode(configured)
+    if mode in {RLKernelMode.STRICT, RLKernelMode.AUDIT}:
+        return True
+    if mode is RLKernelMode.OFF:
+        return False
+    if linear_flag.strip():
+        return linear_flag.strip().lower() in _TRUTHY_STRICT_FLAGS
+    return vime_flag.strip().lower() in _TRUTHY_STRICT_FLAGS
 
 
-def _linear_logp_strict_enabled(env_var: str = "RL_KERNEL_LINEAR_LOGP_STRICT") -> bool:
-    if env_var == "RL_KERNEL_LINEAR_LOGP_STRICT":
-        snapshot = _COMMITTED_STRICT_ENV.get()
-        if snapshot is not None:
-            return _strict_from_env_values(*snapshot)
+def linear_logp_strict_enabled() -> bool:
+    """Resolve the shared committed-env strictness for every linear_logp entry point.
+
+    Precedence: ``RL_KERNEL_MODE`` wins when it selects ``strict``, ``audit``, or
+    ``off``; with the mode unset or ``auto`` a non-empty
+    ``RL_KERNEL_LINEAR_LOGP_STRICT`` decides, and only then does the deprecated
+    ``VIME_RL_KERNEL_STRICT`` alias apply.
+    """
+
+    snapshot = _COMMITTED_STRICT_ENV.get()
+    if snapshot is not None:
+        return _strict_from_env_values(*snapshot)
 
     from rl_engine.integrations.common.state import get_committed_env, read_committed
 
-    def read_strict() -> tuple[str, str]:
-        return get_committed_env("RL_KERNEL_MODE", _UNSET_ENV), get_committed_env(env_var, "")
+    def read_strict() -> tuple[str, str, str]:
+        return (
+            get_committed_env("RL_KERNEL_MODE", _UNSET_ENV),
+            get_committed_env("RL_KERNEL_LINEAR_LOGP_STRICT", ""),
+            get_committed_env("VIME_RL_KERNEL_STRICT", ""),
+        )
 
-    configured, fallback_flag = read_committed(read_strict, lambda _tx: read_strict())
-    return _strict_from_env_values(configured, fallback_flag)
+    configured, linear_flag, vime_flag = read_committed(read_strict, lambda _tx: read_strict())
+    return _strict_from_env_values(configured, linear_flag, vime_flag)
 
 
 def _prepare_structural_logits(
@@ -559,6 +585,8 @@ def _score_structural_request(
     linear_logp: Any,
     execution_role: str,
     local_logits_temperature: Any,
+    *,
+    strict: bool,
 ) -> LinearLogpResult:
     projection = getattr(context, "projection", None)
     partition = getattr(context, "vocab_partition", None)
@@ -653,13 +681,32 @@ def _score_structural_request(
     elif with_entropy:
         entropy_logits = local_logits
         entropy_temperature = local_logits_temperature
+        entropy_logits_source = (
+            "materialized_local_logits" if local_logits is not None else "request_logits"
+        )
         if entropy_logits is None and not isinstance(
             getattr(request, "logits", None), torch.Tensor
         ):
+            # Recomputing entropy logits here would run an untracked eager
+            # F.linear GEMM whose backward also skips the TP all-reduce, so
+            # TP>1 entropy gradients would silently be 1/TP wrong.
+            if strict:
+                raise RuntimeError(
+                    "strict entropy requires materialized reusable local_logits or "
+                    "supplied request.logits; recomputing them from hidden states "
+                    "would run an untracked eager LM-head GEMM"
+                )
+            if tp_world_size > 1 and with_entropy_grad:
+                raise LinearLogpProviderUnavailable(
+                    "entropy gradients require reusable local_logits or supplied "
+                    "request.logits when TP>1: eager F.linear backward skips the "
+                    "TP all-reduce"
+                )
             entropy_logits = torch.nn.functional.linear(
                 hidden, projection.weight, getattr(projection, "bias", None)
             )
             entropy_temperature = getattr(request, "temperature", None)
+            entropy_logits_source = "eager_f.linear"
         entropy, entropy_provenance = _score_structural_entropy(
             request,
             local_logits=entropy_logits,
@@ -667,6 +714,11 @@ def _score_structural_request(
             tp_group=tp_group,
             with_entropy_grad=with_entropy_grad,
         )
+        entropy_provenance = {
+            **entropy_provenance,
+            "entropy_logits_source": entropy_logits_source,
+            "strict_entropy_logits": entropy_logits_source != "eager_f.linear",
+        }
 
     contract = _training_logprob_contract(
         hidden if local_logits is None else local_logits,
@@ -701,7 +753,7 @@ def _provider_impl(
     """Compute training log-probabilities on the explicit TP/CP contract."""
 
     if strict is None:
-        strict = _linear_logp_strict_enabled()
+        strict = linear_logp_strict_enabled()
     context = getattr(request, "context", None)
     hidden = getattr(context, "hidden", None)
     if strict and not isinstance(hidden, torch.Tensor):
@@ -710,7 +762,13 @@ def _provider_impl(
         linear_logp = _default_strict_linear_logp()
     if linear_logp is not None and isinstance(hidden, torch.Tensor):
         return _score_structural_request(
-            request, context, hidden, linear_logp, execution_role, local_logits_temperature
+            request,
+            context,
+            hidden,
+            linear_logp,
+            execution_role,
+            local_logits_temperature,
+            strict=strict,
         )
     return _score_logits_request(request, execution_role)
 
@@ -808,9 +866,10 @@ def provider(
             get_committed_env("RL_KERNEL_LOGP_CASE", "P/P"),
             get_committed_env("RL_KERNEL_MODE", _UNSET_ENV),
             get_committed_env("RL_KERNEL_LINEAR_LOGP_STRICT", ""),
+            get_committed_env("VIME_RL_KERNEL_STRICT", ""),
         )
 
-    integration, env_case, configured_mode, strict_flag = read_committed(
+    integration, env_case, configured_mode, strict_flag, vime_strict_flag = read_committed(
         read_route, lambda _tx: read_route()
     )
     case = (
@@ -836,10 +895,18 @@ def provider(
             "the structural provider was invoked for a production Megatron logp route"
         )
 
-    with use_linear_logp_case(case), _use_committed_strict_env(configured_mode, strict_flag):
+    with (
+        use_linear_logp_case(case),
+        _use_committed_strict_env(configured_mode, strict_flag, vime_strict_flag),
+    ):
         if integration is None:
             return _provider_impl(request, **options)
         return integration.execute("logp", native_unavailable, request, **options)
 
 
-__all__ = ["LinearLogpResult", "LinearLogpProviderUnavailable", "provider"]
+__all__ = [
+    "LinearLogpResult",
+    "LinearLogpProviderUnavailable",
+    "linear_logp_strict_enabled",
+    "provider",
+]

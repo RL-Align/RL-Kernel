@@ -298,16 +298,16 @@ def test_pre_scaled_marker_does_not_double_scale_supplied_logits_entropy(monkeyp
     torch.testing.assert_close(result.entropy, expected_entropy)
 
 
-def test_pre_scaled_marker_hidden_only_recomputes_entropy_with_request_temperature(monkeypatch):
+def test_vime_strict_hidden_only_entropy_fails_closed(monkeypatch):
+    """Strict Vime entropy needs reusable or supplied logits; no eager GEMM."""
+
     monkeypatch.setenv("VIME_RL_KERNEL_STRICT", "1")
-    observed = {}
 
     class FakeLinearLogp:
         backend_id = "fake-linear-logp"
         provenance = {"actual_backend": "fake-linear-logp"}
 
         def __call__(self, hidden, weight, target_ids, bias, **kwargs):
-            observed["temperature"] = kwargs["temperature"]
             logits = hidden @ weight.transpose(0, 1)
             if bias is not None:
                 logits = logits + bias
@@ -326,26 +326,20 @@ def test_pre_scaled_marker_hidden_only_recomputes_entropy_with_request_temperatu
     request.temperature = 0.7
     request.metadata["logits_are_temperature_scaled"] = True
 
-    result = provider(request)
-    raw_logits = torch.nn.functional.linear(
-        request.context.hidden,
-        request.context.projection.weight,
-        request.context.projection.bias,
-    )
-    log_probs = torch.log_softmax(raw_logits[:, :7].float() / 0.7, dim=-1)
-    expected_entropy = -(log_probs.exp() * log_probs).sum(dim=-1)
+    with pytest.raises(RuntimeError, match="strict entropy requires materialized") as info:
+        provider(request)
 
-    assert observed["temperature"] == 0.7
-    torch.testing.assert_close(result.entropy, expected_entropy)
+    assert not isinstance(info.value, LinearLogpProviderUnavailable)
 
 
 def test_megatron_adapter_forwards_structured_context(monkeypatch):
     request = _structural_request()
     observed = {}
 
-    def provider(actual_request, *, linear_logp):
+    def provider(actual_request, *, linear_logp, strict):
         observed["context"] = actual_request.context
         observed["wrapper"] = linear_logp
+        observed["strict"] = strict
         return LinearLogpResult(
             logp=actual_request.logits[:, :1],
             entropy=None,
@@ -360,6 +354,9 @@ def test_megatron_adapter_forwards_structured_context(monkeypatch):
 
     assert observed["context"] is request.context
     assert observed["wrapper"] is wrapper
+    # The operator resolves and passes strictness explicitly instead of letting
+    # the provider re-read the environment behind the installed route.
+    assert observed["strict"] is False
     assert result.logp.shape == (3, 1)
 
 
