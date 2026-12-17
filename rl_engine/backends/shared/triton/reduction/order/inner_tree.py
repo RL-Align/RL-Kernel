@@ -27,11 +27,6 @@ def _combine_adjacent(values, axis: tl.constexpr, combine_fn: tl.constexpr):
 
 
 @triton.jit
-def _keep_left(left, right):
-    return left
-
-
-@triton.jit
 def _inner_tree(input, axis: tl.constexpr, combine_fn: tl.constexpr):
     """Pair adjacent terms on each round, preserving left and right operands."""
     if len(input.shape) == 0:
@@ -55,4 +50,4 @@ def _inner_tree(input, axis: tl.constexpr, combine_fn: tl.constexpr):
             if values.shape[reduce_axis] > 1:
                 values = _combine_adjacent(values, reduce_axis, combine_fn)
         tl.static_assert(values.shape[reduce_axis] == 1, "ordered reduction tile is too large")
-        return tl.reduce(values, reduce_axis, _keep_left)
+        return tl.reshape(values, values.shape[:reduce_axis] + values.shape[reduce_axis + 1 :])

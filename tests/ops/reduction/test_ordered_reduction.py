@@ -219,6 +219,14 @@ def test_default_still_selects_column_fold():
     assert ordered.sum(x, reduction_ordering=ReductionOrdering.INNER_TREE).item() == 0.0
 
 
+def test_inner_tree_caller_padding_signed_zero():
+    order = ReductionOrdering.INNER_TREE
+    tile = torch.tensor([-0.0] * 5 + [0.0] * 3, dtype=torch.float32)
+    with pytest.raises(ValueError, match="power-of-two tile width"):
+        ordered.sum(tile[:5], reduction_ordering=order)
+    assert ordered.sum(tile, reduction_ordering=order).view(torch.int32).item() == 0
+
+
 @pytest.mark.parametrize(
     ("shape", "axis"),
     [((), -2), ((), 1), ((4,), -2), ((4,), 1), ((2, 4), -3), ((2, 4), 2)],

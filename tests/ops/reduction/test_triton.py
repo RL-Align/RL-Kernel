@@ -128,6 +128,15 @@ def test_column_fold_negative_zero_across_blocks():
     assert torch.equal(result.view(torch.int32), x[:, 0].view(torch.int32))
 
 
+def test_inner_tree_caller_padding_signed_zero():
+    order = torch_ordered.ReductionOrdering.INNER_TREE
+    tile = torch.tensor([[-0.0] * 5 + [0.0] * 3], dtype=torch.float32, device="cuda")
+    expected = torch_ordered.sum(tile, axis=-1, reduction_ordering=order)
+    actual = triton_rows(tile, reduction_ordering=order)
+    assert expected.view(torch.int32).item() == 0
+    assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+
+
 def test_benchmark_row_shape(order):
     empty = torch.empty(3, 0, device="cuda")
     with pytest.raises(ValueError, match="positive power-of-two width"):

@@ -93,7 +93,9 @@ A single input retains its exact bits.
 Pair adjacent values in each round and preserve left and right operand order.
 For `[a, b, c, d]`, combine `a` with `b` and `c` with `d` before combining
 the two results. This order differs from column fold even for short tiles.
-The caller supplies the same padded values and dtype to both backends.
+The caller supplies the same power-of-two tile and dtype to both backends.
+For a sum of five `-0.0` terms, append three `+0.0` terms to form an
+eight-lane tile. The expected sum is `+0.0` on both backends.
 
 ## Adding a strategy
 
