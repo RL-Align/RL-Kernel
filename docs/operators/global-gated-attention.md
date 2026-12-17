@@ -47,6 +47,33 @@ The limit excludes outputs, page metadata and allocator rounding. Rows with
 no query do not contribute to the group maximum. Each live row keeps its
 512-key chunks and ascending merge order.
 
+### Sharing page metadata across layers
+
+The raw call validates on every read. If several layers use the same page
+mapping, prepare it once after the scheduler has finalized this step.
+
+```python
+from rl_engine.ops.attention.gated_attention import paged_attention_step
+
+with paged_attention_step(
+    cu_seqlens_q=cu_q, block_table=block_table, seq_lens=seq_lens,
+    max_seqlen_q=max_q, num_pages=k_cache.shape[0], backend="cuda",
+) as step:
+    for q, gate, keys, values in layers:
+        y = global_gated_attention_paged(q, gate, keys, values, metadata=step, backend="cuda")
+```
+
+Preparation copies the index tensors and validates the snapshot with one host
+read. Later edits to the source tensors do not update it. Each layer checks
+the query count, cache capacity, device, backend and tensor layouts. The caller
+must keep the same logical mapping and physical pages live in each layer.
+Do not mix raw metadata with the handle. It expires on scope exit. Start a
+new scope for a new step or layout, including in-place changes to lengths.
+
+Only the prepared reads for a fixed snapshot can be captured. Keep the scope
+and buffers alive through the last replay. Preparation and separate KV writes
+still synchronize. A captured graph cannot pick up a new snapshot.
+
 ## Backends
 
 | Backend | Wrapper | Kernels | Notes |

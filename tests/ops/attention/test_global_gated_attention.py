@@ -79,7 +79,9 @@ def test_trace_nodes_owned_by_this_row():
     ],
 )
 def test_canonical_query_chunk_boundaries(length, bounds):
-    assert list(ref.canonical_query_chunks(length)) == list(zip(bounds[:-1], bounds[1:]))
+    assert list(ref.canonical_query_chunks(length)) == list(
+        zip(bounds[:-1], bounds[1:], strict=True)
+    )
 
 
 def test_canonical_query_chunks_cover_the_sequence():
@@ -169,6 +171,18 @@ def test_judge_tensor_flags_a_single_bad_head():
     assert ok.ok and ok.worst_normalized_err == 0.0
     verdict = ref.judge_tensor("y", bad, good, cu, 32, tau=1e-3)
     assert not verdict.normalized_ok and verdict.worst_slice == (1, 5)
+
+
+def test_dq_needs_both_normalized_error_checks():
+    # The small head passes the raw and elementwise bounds, but its error
+    # exceeds 0.088 even with the denominator floored at 0.1 * RMS.
+    cu = torch.tensor([0, 1], dtype=torch.int32)
+    reference = torch.tensor([[0.01, 1.0]], dtype=torch.float64)
+    candidate = torch.tensor([[0.02, 1.0]], dtype=torch.float64)
+    verdict = ref.judge_tensor("dq", candidate, reference, cu, 2, contract.TAU["dq"])
+    assert verdict.normalized_ok and verdict.elementwise_ok
+    assert verdict.worst_floored_dq_err > contract.TAU_FLOORED["dq"]
+    assert not verdict.ok
 
 
 def test_judge_tensor_structural_zero_and_finiteness():

@@ -23,6 +23,7 @@
 #include <cuda_bf16.h>
 #include <torch/extension.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <vector>
 
@@ -613,7 +614,7 @@ struct BwdParams {
   const float* delta;
   float* delta_out;
   bf16* dq;
-  float* pdk;  // [NUM_QCHUNKS, HEAD_GROUPS, T, HK, D]
+  float* pdk;  // [NUM_QCHUNKS, HEAD_GROUPS, workspace_rows, HK, D]
   float* pdv;
   const int* cu;
   int64_t total;
@@ -793,7 +794,8 @@ __global__ void __launch_bounds__(128) bwd_dq_kernel(BwdParams p) {
 // dK/dV partial: one CTA (4 warps, 64 keys) per (key block, kv head x group x chunk,
 // sequence). Heads of the group ascending, query tiles of the chunk
 // ascending, all on one accumulator chain.
-__global__ void __launch_bounds__(128) bwd_dkdv_partial_kernel(BwdParams p) {
+__global__ void __launch_bounds__(128) bwd_dkdv_partial_kernel(BwdParams p, int key_start,
+                                                            int64_t workspace_rows) {
   extern __shared__ __align__(16) unsigned char smem_raw[];
   bf16* ks = reinterpret_cast<bf16*>(smem_raw);
   bf16* vs = ks + BLOCK_N * ROW;
@@ -812,7 +814,7 @@ __global__ void __launch_bounds__(128) bwd_dkdv_partial_kernel(BwdParams p) {
   const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32, g = lane / 4, t = lane % 4;
   const int start = p.cu[seq];
   const int length = p.cu[seq + 1] - start;
-  const int n0 = nb * BLOCK_N;
+  const int n0 = key_start + nb * BLOCK_N;
   if (n0 >= length) return;
   const int chunk_len = (length + NUM_QCHUNKS - 1) / NUM_QCHUNKS;
   const int c0 = min(chunk * chunk_len, length);
@@ -882,9 +884,9 @@ __global__ void __launch_bounds__(128) bwd_dkdv_partial_kernel(BwdParams p) {
 #pragma unroll
   for (int r = 0; r < 2; ++r) {
     if (key[r] >= length) continue;
-    const int64_t ktok = static_cast<int64_t>(start) + key[r];
+    const int64_t ktok = static_cast<int64_t>(start) + key[r] - key_start;
     const int64_t base =
-        (((static_cast<int64_t>(chunk) * GROUPS + grp) * p.total + ktok) * HK + kv_head) * D;
+        (((static_cast<int64_t>(chunk) * GROUPS + grp) * workspace_rows + ktok) * HK + kv_head) * D;
 #pragma unroll
     for (int dt = 0; dt < 16; ++dt) {
       const int col = 8 * dt + 2 * t;
@@ -1191,7 +1193,10 @@ std::vector<torch::Tensor> gated_attention_backward(
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   constexpr int GROUPS = GROUP / HEAD_GROUP;
   auto f32 = q.options().dtype(torch::kFloat32);
-  auto pdk = torch::empty({NUM_QCHUNKS, GROUPS, total, HK, D}, f32);
+  // For one long sequence, reuse 1 GiB of FP32 scratch across key tiles.
+  // Each key retains all eight query partials and the original reduction tree.
+  const int64_t rows = batch == 1 ? std::min<int64_t>(total, 16384) : total;
+  auto pdk = torch::empty({NUM_QCHUNKS, GROUPS, rows, HK, D}, f32);
   auto pdv = torch::empty_like(pdk);
   BwdParams p{};
   p.q = reinterpret_cast<const bf16*>(q.data_ptr());
@@ -1220,12 +1225,19 @@ std::vector<torch::Tensor> gated_attention_backward(
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   const size_t smem_kv = 5 * kTileBytes + 3 * 64 * sizeof(float);
   set_smem(bwd_dkdv_partial_kernel, smem_kv);
-  bwd_dkdv_partial_kernel<<<dim3(tiles, HK * GROUPS * NUM_QCHUNKS, batch), 128, smem_kv, stream>>>(p);
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
-  bwd_combine_kernel<<<dim3(static_cast<unsigned>(total), HK), D, 0, stream>>>(
-      pdk.data_ptr<float>(), pdv.data_ptr<float>(), reinterpret_cast<bf16*>(dk.data_ptr()),
-      reinterpret_cast<bf16*>(dv.data_ptr()), total, static_cast<float>(sm_scale));
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  for (int64_t first = 0; first < total; first += rows) {
+    const int64_t count = std::min(rows, total - first);
+    const unsigned key_tiles = batch == 1 ? static_cast<unsigned>((count + 63) / 64) : tiles;
+    bwd_dkdv_partial_kernel<<<dim3(key_tiles, HK * GROUPS * NUM_QCHUNKS, batch), 128, smem_kv,
+                                stream>>>(p, static_cast<int>(first), rows);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    bwd_combine_kernel<<<dim3(static_cast<unsigned>(count), HK), D, 0, stream>>>(
+        pdk.data_ptr<float>(), pdv.data_ptr<float>(),
+        reinterpret_cast<bf16*>(dk.data_ptr()) + first * HK * D,
+        reinterpret_cast<bf16*>(dv.data_ptr()) + first * HK * D, rows,
+        static_cast<float>(sm_scale));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
   return {dq, dk, dv, dgate};
 }
 

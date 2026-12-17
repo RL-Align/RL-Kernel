@@ -49,8 +49,8 @@ the PTX instructions `ex2.approx.ftz.f32`, `lg2.approx.ftz.f32` and `div.rn.ftz.
 and last are what Triton emits for `tl.exp2` and `tl.div_rn`; the Triton kernels emit `lg2`
 through inline PTX on NVIDIA because `tl.log2` lowers to a libdevice polynomial there.
 `MMA(A, B, C)` is a chain of `mma.sync.m16n8k16` over the reduction axis in ascending 16-wide
-steps, starting from `C`; the `wgmma` instructions Triton selects on SM90 give the same bits
-(`runs/f4-s1-mma-001`).
+steps, starting from `C`. When Triton selects `wgmma` on SM90, check byte parity with
+CUDA using [`test_cuda_equals_triton`](https://github.com/RL-Align/RL-Kernel/blob/9cedcde023acb4c23364afcf813f75b5df0fb673/tests/ops/attention/test_global_gated_attention_gpu.py).
 
 | Name | Value |
 | --- | --- |
@@ -95,7 +95,8 @@ Saved for the backward: `q, k, v, gate, O_b, lse2` (`lse2` FP32 `[32, T]`).
 
 Each row is a function of its own `q`, the absolute key blocks and chunks it sees, and the
 constants: MMA rows are independent, the maximum is exact, a fully masked block or chunk is
-skipped by selection, and loaded-but-masked keys contribute exact zeros (`runs/f4-s1-mma-001`).
+skipped by selection, and loaded-but-masked keys contribute exact zeros. See
+[`test_training_prefill_decode_agree`](https://github.com/RL-Align/RL-Kernel/blob/9cedcde023acb4c23364afcf813f75b5df0fb673/tests/ops/attention/test_global_gated_attention_gpu.py).
 Which rows share a tile, how many rows a program owns, and whether chunks run in one program
 (training, prefill) or in separate programs merged by a second kernel (decode) do not change
 the bytes.
@@ -131,6 +132,11 @@ the bytes.
 
 The dV product uses the high term alone. It does not form the difference of two dP values.
 There are no atomic additions or split-K products.
+
+For a single sequence, dK and dV reuse FP32 partial buffers across stripes of
+at most 16384 keys. The two buffers together use 64 KiB per key (1 GiB at the
+cap). This only changes storage. Each key still reduces all eight query chunks
+and four head groups in the same order. Packed batches keep full-size buffers.
 
 ## 6. Canonical query chunks
 
@@ -181,10 +187,8 @@ FP64 references are evaluated on the candidate's own BF16 inputs (`q, k, v, gate
 exactly). Per tensor (`y`, `dq`, `dk`, `dv`, `dgate`):
 
 1. **Elementwise:** `|c - r| <= 5e-2 + 2e-2 |r|` (WS1 attention BF16 row), every element.
-2. **Normalized:** per (tensor, sequence, head) `‖c - r‖₂ / ‖r‖₂ <= τ`, `τ` twice the eager
-   path's worst value on the calibration matrix (lengths 1, 2+3, 64, 65+127+1, 513+40, 1100,
-   2048; three seeds; `runs/f4-s2-calib-003`): `y 0.034, dq 1.72, dk 0.036, dv 0.033,
-   dgate 0.035`.
+2. **Normalized:** per (tensor, sequence, head) `‖c - r‖₂ / ‖r‖₂ <= τ`. The limits are
+   `y 0.034, dq 1.72, dk 0.036, dv 0.033, dgate 0.035`. For dQ, also require the floored ratio in section 9.3.
 3. **Zero references:** a slice with `‖r‖₂ <= 1e-8 · max(‖R‖₂, ‖C‖₂)` (zero in exact
    arithmetic, e.g. dq of a one-token sequence; `R`, `C` the whole tensors) is judged by
    criterion 1 only; structurally empty rows (padding, empty sequences) must be exactly zero.
@@ -192,9 +196,10 @@ exactly). Per tensor (`y`, `dq`, `dk`, `dv`, `dgate`):
 
 ### 9.2 Validation on H20 (SM90)
 
-With PyTorch 2.9.1+cu128 and Triton 3.5.1, the matrix in section 9.1 plus L = 700, using
-the GPU test input generator with seeds 0, 1 and 2, passes all formal criteria. CUDA and
-Triton agree byte for byte for the outputs, saved tensors and gradients in all 24 cases.
+On PyTorch 2.9.1+cu128 and Triton 3.5.1, all 24 cases passed the formal
+criteria. We used the GPU test generator with lengths 1, 2+3, 64, 65+127+1,
+513+40, 1100, 2048 and 700 and seeds 0, 1 and 2. CUDA and Triton agreed
+byte for byte on outputs, saved tensors and gradients. Errors are shown to six decimal places.
 
 | Tensor | Elements beyond the bound | Worst normalized error | Worst absolute error |
 | --- | ---: | ---: | ---: |
@@ -202,7 +207,7 @@ Triton agree byte for byte for the outputs, saved tensors and gradients in all 2
 | `dq` | 0 | 0.002012 | 0.007809 |
 | `dk` | 0 | 0.001813 | 0.062515 |
 | `dv` | 0 | 0.002855 | 0.062252 |
-| `dgate` | 0 | 0.003006 | 0.010634 |
+| `dgate` | 0 | 0.003005 | 0.010633 |
 
 The `[2, 3]`, seed 2 regression has a row with a maximum probability near 0.9999995.
 Subtracting the FP32 mean directly produced a worst normalized dQ error of 4.26.
@@ -215,6 +220,24 @@ For L = 2, seeds 49, 67 and 91 had worst normalized dQ errors of 5.939, 2.388 an
 
 ### 9.3 Additional checks
 
-The GPU test also compares elementwise failures with the eager BF16 model and checks
-`‖c - r‖₂ / max(‖r‖₂, 0.1 · rms)` against `TAU_FLOORED`. Here `rms` is the root mean square
-of the reference slice norms. The raw metric in section 9.1 remains mandatory.
+A saturated softmax can yield a tiny dQ reference norm, making the raw ratio
+large even for a small absolute error. Keep the raw limit of 1.72 for these
+slices and require `‖c - r‖₂ / max(‖r‖₂, 0.1 · rms) <= 0.088` as well. Here
+`rms` is the root mean square of the nonempty sequence/head reference norms
+for dQ. For norms above the floor the tighter limit applies directly. Both
+ratios use the zero-reference rule in section 9.1.
+
+A fresh H20 run over the seven shapes in `ACCURACY_SHAPES` gave worst dQ
+ratios of 0.562031 raw and 0.036099 floored for eager BF16 against FP64.
+The strict backends reached 0.002012 on both metrics. In the first sequence
+of `[2, 3]`, seed 2, head 12, the reference norm was only 1.36e-7. For this
+head the eager raw ratio was 0.562031 and the floored ratio was 4.90e-7.
+These measurements do not reproduce the historical thresholds by doubling
+the maxima. The limits above remain fixed.
+
+To repeat this comparison, use the
+[GPU test helpers](https://github.com/RL-Align/RL-Kernel/blob/9cedcde023acb4c23364afcf813f75b5df0fb673/tests/ops/attention/test_global_gated_attention_gpu.py)
+with each `lengths` in `ACCURACY_SHAPES` and each seed in `(0, 1, 2)`. Pass
+`*_inputs(lengths, seed)` to `_eager` and `_reference`, then compare their dQ
+with `_worst` using 32 heads and floor fractions 0 and 0.1. The regression
+test `test_accuracy_against_fp64` separately uses `seed=sum(lengths)`.

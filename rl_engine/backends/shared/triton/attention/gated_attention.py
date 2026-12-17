@@ -95,7 +95,7 @@ if _TRITON_AVAILABLE:
 
         if PTX:
             return tl.inline_asm_elementwise(
-                "lg2.approx.ftz.f32 $0, $1;", "=r,r", [x], dtype=tl.float32, is_pure=True, pack=1
+                "lg2.approx.ftz.f32 $0, $1;", "=f,f", [x], dtype=tl.float32, is_pure=True, pack=1
             )
         else:
             return tl.log2(x)
@@ -744,6 +744,7 @@ if _TRITON_AVAILABLE:
         pdk_ptr,
         pdv_ptr,
         cu_ptr,
+        key_start,
         stride_qt,
         stride_qh,
         stride_kt,
@@ -780,7 +781,7 @@ if _TRITON_AVAILABLE:
         grp = hg % (GROUP_SIZE // HEAD_GROUP)
         start = tl.load(cu_ptr + seq)
         length = tl.load(cu_ptr + seq + 1) - start
-        start_n = nb * BLOCK_N
+        start_n = key_start + nb * BLOCK_N
         if start_n >= length:
             return
         chunk_len = (length + NUM_CHUNKS - 1) // NUM_CHUNKS
@@ -837,7 +838,7 @@ if _TRITON_AVAILABLE:
         base = (
             _offset(chunk, stride_pc)
             + _offset(grp, stride_pg)
-            + ktok[:, None] * stride_pt
+            + (ktok[:, None] - key_start) * stride_pt
             + kv_head * stride_ph
         )
         tl.store(pdk_ptr + base + offs_d[None, :], dk, mask=kv_valid[:, None])
@@ -1213,68 +1214,74 @@ def backward(
         **_COMPILE,
     )
     groups = GROUP // CANONICAL_HEAD_GROUP
+    # Stripe independent keys while keeping all eight query leaves per key.
+    rows = min(total, 16384) if batch == 1 else total
     pdk = torch.empty(
-        (CANONICAL_QUERY_CHUNKS, groups, total, NUM_KV_HEADS, HEAD_DIM),
+        (CANONICAL_QUERY_CHUNKS, groups, rows, NUM_KV_HEADS, HEAD_DIM),
         dtype=torch.float32,
         device=q.device,
     )
     pdv = torch.empty_like(pdk)
     sch = SCHEDULES["bwd_dkdv"]
-    _bwd_dkdv_partial_kernel[
-        (triton.cdiv(max_seqlen, BLOCK_N), NUM_KV_HEADS * groups * CANONICAL_QUERY_CHUNKS, batch)
-    ](
-        q,
-        k,
-        v,
-        do,
-        do_lo,
-        lse,
-        delta,
-        pdk,
-        pdv,
-        cu_seqlens,
-        q.stride(0),
-        q.stride(1),
-        k.stride(0),
-        k.stride(1),
-        v.stride(0),
-        v.stride(1),
-        do.stride(0),
-        do.stride(1),
-        lse.stride(0),
-        pdk.stride(0),
-        pdk.stride(1),
-        pdk.stride(2),
-        pdk.stride(3),
-        SCALE_LOG2,
-        GROUP_SIZE=GROUP,
-        HEAD_GROUP=CANONICAL_HEAD_GROUP,
-        NUM_CHUNKS=CANONICAL_QUERY_CHUNKS,
-        BLOCK_M=sch["BLOCK_M"],
-        BLOCK_N=BLOCK_N,
-        D=HEAD_DIM,
-        num_warps=sch["num_warps"],
-        num_stages=1,
-        **_COMPILE,
-    )
-    _bwd_combine_kernel[(total, NUM_KV_HEADS)](
-        pdk,
-        pdv,
-        dk,
-        dv,
-        pdk.stride(0),
-        pdk.stride(1),
-        pdk.stride(2),
-        pdk.stride(3),
-        dk.stride(0),
-        dk.stride(1),
-        dv.stride(0),
-        dv.stride(1),
-        SM_SCALE,
-        D=HEAD_DIM,
-        num_warps=SCHEDULES["bwd_combine"]["num_warps"],
-        **_COMPILE,
-    )
+    for first in range(0, total, rows):
+        count = min(rows, total - first)
+        keys = count if batch == 1 else max_seqlen
+        _bwd_dkdv_partial_kernel[
+            (triton.cdiv(keys, BLOCK_N), NUM_KV_HEADS * groups * CANONICAL_QUERY_CHUNKS, batch)
+        ](
+            q,
+            k,
+            v,
+            do,
+            do_lo,
+            lse,
+            delta,
+            pdk,
+            pdv,
+            cu_seqlens,
+            first,
+            q.stride(0),
+            q.stride(1),
+            k.stride(0),
+            k.stride(1),
+            v.stride(0),
+            v.stride(1),
+            do.stride(0),
+            do.stride(1),
+            lse.stride(0),
+            pdk.stride(0),
+            pdk.stride(1),
+            pdk.stride(2),
+            pdk.stride(3),
+            SCALE_LOG2,
+            GROUP_SIZE=GROUP,
+            HEAD_GROUP=CANONICAL_HEAD_GROUP,
+            NUM_CHUNKS=CANONICAL_QUERY_CHUNKS,
+            BLOCK_M=sch["BLOCK_M"],
+            BLOCK_N=BLOCK_N,
+            D=HEAD_DIM,
+            num_warps=sch["num_warps"],
+            num_stages=1,
+            **_COMPILE,
+        )
+        _bwd_combine_kernel[(count, NUM_KV_HEADS)](
+            pdk,
+            pdv,
+            dk[first:],
+            dv[first:],
+            pdk.stride(0),
+            pdk.stride(1),
+            pdk.stride(2),
+            pdk.stride(3),
+            dk.stride(0),
+            dk.stride(1),
+            dv.stride(0),
+            dv.stride(1),
+            SM_SCALE,
+            D=HEAD_DIM,
+            num_warps=SCHEDULES["bwd_combine"]["num_warps"],
+            **_COMPILE,
+        )
     return dq, dk, dv, dgate
 
 

@@ -11,6 +11,8 @@ native path, and every unsupported request raises.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import NamedTuple
 
 import torch
@@ -88,8 +90,8 @@ def _check_index(name: str, t: Tensor, ndim: int, device) -> None:
         raise ValueError(f"{name} must be contiguous on the Q device")
 
 
-def _check_lengths(host: list[int], total: int, max_seqlen: int) -> list[int]:
-    if len(host) < 2 or host[0] != 0 or host[-1] != total:
+def _check_lengths(host: list[int], total: int | None, max_seqlen: int) -> list[int]:
+    if len(host) < 2 or host[0] != 0 or (total is not None and host[-1] != total):
         raise ValueError("cu_seqlens must start at 0 and end at the token count")
     if len(host) - 1 > 65535:
         raise ValueError("batch size exceeds the grid.z limit of 65535 sequences")
@@ -122,34 +124,45 @@ def _validate_training(q, k, v, gate, cu_seqlens, max_seqlen) -> None:
     _check_device(q)
 
 
-def _validate_paged(
-    q, gate, k_cache, v_cache, cu_seqlens_q, block_table, seq_lens, max_seqlen_q, backend
-) -> tuple[list[int], list[int]]:
-    """Return the validated host query offsets and KV lengths."""
-    if q.ndim != 3:
-        raise ValueError("q must be [T, 32, 128]")
-    total = q.shape[0]
-    _check_bf16("q", q, (total, NUM_Q_HEADS, HEAD_DIM), q.device)
-    _check_bf16("gate", gate, (total, NUM_Q_HEADS * HEAD_DIM), q.device)
-    if k_cache.ndim != 4:
-        raise ValueError("k_cache must be [pages, 16, 2, 128]")
-    pages = k_cache.shape[0]
-    if k_cache.shape[1] != PAGE_SIZE:
-        raise ValueError(f"page size must be {PAGE_SIZE}")
-    _check_bf16("k_cache", k_cache, (pages, PAGE_SIZE, NUM_KV_HEADS, HEAD_DIM), q.device)
-    _check_bf16("v_cache", v_cache, (pages, PAGE_SIZE, NUM_KV_HEADS, HEAD_DIM), q.device)
-    if cu_seqlens_q.device != q.device:
-        raise ValueError("cu_seqlens_q must be on the Q device")
-    _check_index("cu_seqlens_q", cu_seqlens_q, 1, q.device)
-    _check_index("block_table", block_table, 2, q.device)
-    _check_index("seq_lens", seq_lens, 1, q.device)
+class _PagedInputs(NamedTuple):
+    cu: Tensor
+    table: Tensor
+    lengths: Tensor
+    max_q: int
+    offsets: list[int]
+    host_lengths: list[int]
+    max_kv: int
+    pages: int
+    backend: str
+
+
+def _validate_paged_metadata(
+    cu_seqlens_q,
+    block_table,
+    seq_lens,
+    max_seqlen_q,
+    pages,
+    backend,
+    *,
+    snapshot=False,
+) -> _PagedInputs:
+    device = cu_seqlens_q.device
+    max_seqlen_q = int(max_seqlen_q)
+    _check_index("cu_seqlens_q", cu_seqlens_q, 1, device)
+    _check_index("block_table", block_table, 2, device)
+    _check_index("seq_lens", seq_lens, 1, device)
     batch = cu_seqlens_q.numel() - 1
     if block_table.shape[0] != batch or seq_lens.shape[0] != batch:
         raise ValueError("block_table and seq_lens need one row per sequence")
     if not 1 <= batch <= 65535:
         raise ValueError("paged attention requires 1 to 65535 sequences")
-    if q.is_cuda:
-        _check_device(q)
+    if snapshot:
+        # Own the exact buffers we validate, even for inference tensors with no version counter.
+        cu_seqlens_q = cu_seqlens_q.clone()
+        block_table = block_table.clone()
+        seq_lens = seq_lens.clone()
+    if cu_seqlens_q.is_cuda:
+        _check_device(cu_seqlens_q)
         # Both validation kernels guard the device of cu_seqlens_q.
         # One launch and one host read, including the error flags. No trust in padded IDs.
         packed = (
@@ -167,7 +180,9 @@ def _validate_paged(
             for row, n in zip(block_table, seq_lens.tolist(), strict=True)
             for page in row[: (max(n, 0) + PAGE_SIZE - 1) // PAGE_SIZE].tolist()
         )
-    q_lens = _check_lengths(host[: batch + 1], total, int(max_seqlen_q))
+    offsets = host[: batch + 1]
+    # Each layer checks the final offset against its own query tensor.
+    q_lens = _check_lengths(offsets, None, max_seqlen_q)
     kv = host[batch + 1 : 2 * batch + 1]
     width = block_table.shape[1] * PAGE_SIZE
     for q_len, kv_len in zip(q_lens, kv, strict=True):
@@ -175,9 +190,109 @@ def _validate_paged(
             raise ValueError("each seq_len must cover its new tokens and fit the block table")
     if outside:
         raise ValueError("block_table references a page outside the cache")
-    if not q.is_cuda:
-        _check_device(q)
-    return host[: batch + 1], kv
+    if not cu_seqlens_q.is_cuda:
+        _check_device(cu_seqlens_q)
+    return _PagedInputs(
+        cu_seqlens_q,
+        block_table,
+        seq_lens,
+        max_seqlen_q,
+        offsets,
+        kv,
+        max(kv),
+        pages,
+        backend,
+    )
+
+
+class _PagedStep:
+    def __init__(self, inputs: _PagedInputs):
+        self._inputs: _PagedInputs | None = inputs
+
+
+@contextmanager
+def paged_attention_step(
+    *,
+    cu_seqlens_q: Tensor,
+    block_table: Tensor,
+    seq_lens: Tensor,
+    max_seqlen_q: int,
+    num_pages: int,
+    backend: str,
+) -> Iterator[_PagedStep]:
+    """Validate a private snapshot once for layers sharing a page layout in one step.
+
+    Pass the yielded handle as ``metadata`` instead of the four raw metadata arguments.
+    Use a fresh scope after any change to lengths, page assignments or cache capacity.
+    The snapshot owns no KV data. The caller must keep the mapped pages live.
+    """
+    _check_backend(backend)
+    if not isinstance(num_pages, int) or not 0 <= num_pages <= 2**31 - 1:
+        raise ValueError("invalid num_pages")
+    step = _PagedStep(
+        _validate_paged_metadata(
+            cu_seqlens_q,
+            block_table,
+            seq_lens,
+            max_seqlen_q,
+            num_pages,
+            backend,
+            snapshot=True,
+        )
+    )
+    try:
+        yield step
+    finally:
+        step._inputs = None
+
+
+def _validate_paged(
+    q,
+    gate,
+    k_cache,
+    v_cache,
+    cu_seqlens_q,
+    block_table,
+    seq_lens,
+    max_seqlen_q,
+    backend,
+    *,
+    metadata=None,
+) -> _PagedInputs:
+    if q.ndim != 3:
+        raise ValueError("q must be [T, 32, 128]")
+    total = q.shape[0]
+    _check_bf16("q", q, (total, NUM_Q_HEADS, HEAD_DIM), q.device)
+    _check_bf16("gate", gate, (total, NUM_Q_HEADS * HEAD_DIM), q.device)
+    if k_cache.ndim != 4:
+        raise ValueError("k_cache must be [pages, 16, 2, 128]")
+    pages = k_cache.shape[0]
+    if k_cache.shape[1] != PAGE_SIZE:
+        raise ValueError(f"page size must be {PAGE_SIZE}")
+    _check_bf16("k_cache", k_cache, (pages, PAGE_SIZE, NUM_KV_HEADS, HEAD_DIM), q.device)
+    _check_bf16("v_cache", v_cache, (pages, PAGE_SIZE, NUM_KV_HEADS, HEAD_DIM), q.device)
+    raw = (cu_seqlens_q, block_table, seq_lens, max_seqlen_q)
+    if metadata is None:
+        if any(x is None for x in raw):
+            raise ValueError("all paged metadata arguments are required")
+        if cu_seqlens_q.device != q.device:
+            raise ValueError("cu_seqlens_q must be on the Q device")
+        inputs = _validate_paged_metadata(
+            *raw,
+            pages,
+            backend,
+        )
+    else:
+        if any(x is not None for x in raw):
+            raise ValueError("cannot mix raw arguments with prepared metadata")
+        if not isinstance(metadata, _PagedStep) or metadata._inputs is None:
+            raise ValueError("expected active paged_attention_step metadata")
+        inputs = metadata._inputs
+        if inputs.backend != backend or inputs.cu.device != q.device or inputs.pages != pages:
+            raise ValueError("metadata does not match backend, device or cache capacity")
+    if inputs.offsets[-1] != total:
+        raise ValueError("cu_seqlens must end at the token count")
+    return inputs
 
 
 def _triton():
@@ -356,10 +471,10 @@ def global_gated_attention_paged(
     k_cache: Tensor,
     v_cache: Tensor,
     *,
-    cu_seqlens_q: Tensor,
-    block_table: Tensor,
-    seq_lens: Tensor,
-    max_seqlen_q: int,
+    cu_seqlens_q: Tensor | None = None,
+    block_table: Tensor | None = None,
+    seq_lens: Tensor | None = None,
+    max_seqlen_q: int | None = None,
     backend: str,
     schedule: str = "auto",
     window: int | None = None,
@@ -367,39 +482,51 @@ def global_gated_attention_paged(
     scale: float | None = None,
     rope: bool = False,
     layer_kind: str = "full_attention",
+    metadata: _PagedStep | None = None,
 ) -> Tensor:
     """Prefill, chunked prefill and decode over a paged KV cache (no autograd).
 
     The new tokens' K/V must already be in the cache (:func:`write_kv_cache`). Query ``i`` of
     a sequence with ``q_len`` new tokens sits at position ``seq_len - q_len + i``.
+    Supply raw metadata or an active handle from :func:`paged_attention_step`.
     """
 
     _check_backend(backend)
     _check_strict_request(window, softcap, scale, rope, layer_kind)
     _check_inference(q, gate, k_cache, v_cache)
-    offsets, lengths = _validate_paged(
-        q, gate, k_cache, v_cache, cu_seqlens_q, block_table, seq_lens, max_seqlen_q, backend
+    inputs = _validate_paged(
+        q,
+        gate,
+        k_cache,
+        v_cache,
+        cu_seqlens_q,
+        block_table,
+        seq_lens,
+        max_seqlen_q,
+        backend,
+        metadata=metadata,
     )
-    max_kv = max(lengths)
+    offsets = inputs.offsets
+    max_kv = inputs.max_kv
     chunks = (max_kv + CHUNK_KV - 1) // CHUNK_KV
     if (
         q.shape[0] * chunks > _MAX_SPLIT_PARTIALS
-        and _resolve_schedule(schedule, int(max_seqlen_q)) == "split"
+        and _resolve_schedule(schedule, inputs.max_q) == "split"
     ):
         outputs = []
-        for a, b, longest in _split_ranges(offsets, lengths):
+        for a, b, longest in _split_ranges(offsets, inputs.host_lengths):
             start, end = offsets[a], offsets[b]
-            cu = cu_seqlens_q[a : b + 1]
+            cu = inputs.cu[a : b + 1]
             result = _dispatch_forward(
                 q[start:end],
                 k_cache,
                 v_cache,
                 gate[start:end],
                 cu_seqlens_q=cu - start if start else cu,
-                seqlen_k=seq_lens[a:b],
-                max_seqlen_q=max_seqlen_q,
+                seqlen_k=inputs.lengths[a:b],
+                max_seqlen_q=inputs.max_q,
                 kv_start=None,
-                block_table=block_table[a:b],
+                block_table=inputs.table[a:b],
                 schedule="split",
                 save_aux=False,
                 backend=backend,
@@ -412,11 +539,11 @@ def global_gated_attention_paged(
         k_cache,
         v_cache,
         gate,
-        cu_seqlens_q=cu_seqlens_q,
-        seqlen_k=seq_lens,
-        max_seqlen_q=max_seqlen_q,
+        cu_seqlens_q=inputs.cu,
+        seqlen_k=inputs.lengths,
+        max_seqlen_q=inputs.max_q,
         kv_start=None,
-        block_table=block_table,
+        block_table=inputs.table,
         schedule=schedule,
         save_aux=False,
         backend=backend,
@@ -566,5 +693,6 @@ __all__ = [
     "global_gated_attention",
     "global_gated_attention_forward",
     "global_gated_attention_paged",
+    "paged_attention_step",
     "write_kv_cache",
 ]
