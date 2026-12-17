@@ -308,7 +308,8 @@ class PerformanceProfiler:
             implementation_fingerprint=provenance.implementation_fingerprint,
             warmup_iterations=self.warmup,
             measured_iterations=len(wall_times),
-            synchronized=True,
+            # CPU calls finish on return. Only accelerators wait on a device event.
+            synchronized=platform != "cpu",
             kernel_latency_ms=kernel_ms,
             peak_workspace_bytes=peak_workspace_bytes,
             peak_allocated_bytes=allocated,

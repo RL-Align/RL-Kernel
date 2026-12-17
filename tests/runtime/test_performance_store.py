@@ -14,6 +14,7 @@ import pytest
 import torch
 
 from benchmarks.common.profiler import PerformanceProfiler
+from rl_engine.runtime import semantic_registry
 from rl_engine.runtime.performance import (
     DeviceSoftwareIdentity,
     EndToEndPerformanceRecord,
@@ -24,7 +25,6 @@ from rl_engine.runtime.performance import (
     PerformanceStore,
     PerformanceStoreError,
 )
-from rl_engine.runtime.semantic_registry import OperatorInstanceProvenance
 
 
 def _workload(
@@ -81,12 +81,26 @@ def _e2e_record(**overrides) -> EndToEndPerformanceRecord:
     return EndToEndPerformanceRecord(**kwargs)
 
 
+def test_workload_identity_matches_registry():
+    requirements = semantic_registry.OperatorRequirements(device="cuda:0", dtype="torch.bfloat16")
+    workload = replace(_workload(device_type="gpu"), dtype="bf16")
+    assert workload.device_type == requirements.device == "cuda"
+    assert workload.dtype == requirements.dtype == "bfloat16"
+    assert workload.key_fingerprint == semantic_registry.canonical_fingerprint(workload.to_dict())
+
+
 def test_operator_record_totals_and_validation():
     wl = _workload()
     rec = replace(_op_record(wl, kernel_ms=2.0, workspace=4096), elapsed_latency_ms=5.0)
     assert rec.scope is MeasurementScope.OPERATOR
     assert pytest.approx(rec.total_latency_ms) == 2.0
     assert pytest.approx(rec.elapsed_latency_ms) == 5.0
+
+    for invalid in (-1.0, float("nan"), float("inf"), False):
+        with pytest.raises(ValueError, match="kernel_latency_ms"):
+            replace(rec, kernel_latency_ms=invalid)
+    with pytest.raises(ValueError, match="synchronized"):
+        OperatorPerformanceRecord.from_dict({**rec.to_dict(), "synchronized": "false"})
 
     # Workspace greater than PyTorch allocator peak is allowed (e.g., external/C++ pool).
     large_ws = replace(rec, peak_workspace_bytes=8192, peak_allocated_bytes=1024)
@@ -220,7 +234,42 @@ def test_schema_versions_and_validation_constraints():
         _e2e_record(peak_allocated_bytes=float("nan"))  # type: ignore[arg-type]
 
 
-def test_profiler_npu_uses_events_and_accelerator_memory(monkeypatch):
+@pytest.fixture
+def prov() -> semantic_registry.OperatorInstanceProvenance:
+    return semantic_registry.OperatorInstanceProvenance(
+        semantic_op="det_gemm",
+        backend_id="vendor_v1",
+        target="rollout",
+        factory_reference="mod.Factory",
+        concrete_implementation="mod.Impl",
+        descriptor_fingerprint="d_fp",
+        implementation_fingerprint="i_fp",
+        instance_fingerprint="inst_fp",
+        factory_options_fingerprint="opts_fp_1",
+    )
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_profiler_reports_device_synchronization(device, prov):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    profiler = PerformanceProfiler(device=torch.device(device), warmup=1, repeat=2)
+    x = torch.ones(32, 32, device=device, dtype=torch.float32)
+    workload = replace(
+        _workload(device_type=device),
+        device_model=torch.cuda.get_device_name() if device == "cuda" else "cpu",
+        software_version=torch.__version__,
+        dtype="float32",
+        shape=tuple(x.shape),
+        topology={},
+    )
+    record = profiler.measure_operator_record(lambda: x @ x, workload=workload, provenance=prov)
+    assert record.synchronized is (device == "cuda")
+    assert OperatorPerformanceRecord.from_dict(record.to_dict()) == record
+
+
+@pytest.mark.parametrize("event_ms", [0.42, 0.0])
+def test_profiler_npu_uses_events_and_accelerator_memory(monkeypatch, prov, event_ms):
     class FakeEvent:
         def __init__(self, enable_timing: bool = False):
             assert enable_timing is True
@@ -235,7 +284,7 @@ def test_profiler_npu_uses_events_and_accelerator_memory(monkeypatch):
 
         def elapsed_time(self, other: FakeEvent) -> float:
             assert self.recorded and other.recorded and other.synced
-            return 0.42
+            return event_ms
 
     fake_mod = ModuleType("npu")
     fake_mod.Event = FakeEvent
@@ -251,18 +300,6 @@ def test_profiler_npu_uses_events_and_accelerator_memory(monkeypatch):
     profiler.device = SimpleNamespace(type="npu", index=0)
 
     wl = _workload(phase=ExecutionPhase.DECODE, device_type="npu")
-    prov = OperatorInstanceProvenance(
-        semantic_op="det_gemm",
-        backend_id="vendor_v1",
-        target="rollout",
-        factory_reference="mod.Factory",
-        concrete_implementation="mod.Impl",
-        descriptor_fingerprint="d_fp",
-        implementation_fingerprint="i_fp",
-        instance_fingerprint="inst_fp",
-        factory_options_fingerprint="opts_fp_1",
-    )
-
     rec = profiler.measure_operator_record(
         lambda: None,
         workload=wl,
@@ -272,8 +309,10 @@ def test_profiler_npu_uses_events_and_accelerator_memory(monkeypatch):
     assert rec.warmup_iterations == 1
     assert rec.measured_iterations == 2
     assert rec.factory_options_fingerprint == "opts_fp_1"
-    assert rec.kernel_latency_ms == pytest.approx(0.42)
-    assert rec.total_latency_ms == pytest.approx(0.42)
+    assert rec.synchronized is True
+    assert rec.kernel_latency_ms == pytest.approx(event_ms)
+    assert rec.total_latency_ms == (event_ms or rec.elapsed_latency_ms)
+    assert OperatorPerformanceRecord.from_dict(rec.to_dict()) == rec
     assert rec.elapsed_latency_ms is not None and rec.elapsed_latency_ms > 0
     assert rec.peak_allocated_bytes == 2048
     assert rec.peak_workspace_bytes == 4096
