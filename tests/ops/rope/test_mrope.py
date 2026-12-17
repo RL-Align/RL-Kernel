@@ -5,16 +5,25 @@
 Validates:
 - Qwen4-35B-A3B contract: head_dim=256, rotary_dim=64, theta=1e7,
   interleaved mRoPE section [11, 11, 10] for text and 3-axis vision positions.
-- Bitwise equivalence with vLLM's apply_interleaved_rope / MRotaryEmbedding math.
+- Axis-selection equivalence with vLLM's apply_interleaved_rope / HF's
+  apply_interleaved_mrope (interleaved) and split-and-concat (non-interleaved).
+- Bitwise equivalence with RL-Kernel's FP32-cache / FP32-compute strict mRoPE
+  contract (rebinds both train and rollout sides).
+- Quantified non-zero ULP drift between the strict FP32 contract and native
+  vLLM/HF model-dtype BF16/FP16 rotation arithmetic (both per-op rounding as in
+  HF eager / vLLM forward_native and FMA-contracted rotation as in vLLM Triton),
+  documenting and pinning the expected native-vs-strict drift.
 - Bitwise passthrough preservation on [rotary_dim, head_dim) (including -0.0).
 - Training [B, H, S, D] vs packed rollout [T, H, D] bitwise parity.
 - Forward and orthogonal backward bitwise parity between CUDA and PyTorch golden.
 - Axis-A bitwise batch, padding, and packing invariance (forward and backward).
+- Fail-closed CUDA device validation for x, positions, and cos_sin_cache.
 """
 
 from __future__ import annotations
 
 import importlib
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -62,7 +71,47 @@ def _assert_bitwise_equal(got: torch.Tensor, want: torch.Tensor, label: str = ""
     )
 
 
-def _vllm_mrope_ref(
+def _ulp_distance_16bit(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """Exact IEEE-754 ULP distance between two finite BF16/FP16 tensors."""
+    assert a.dtype == b.dtype and a.dtype in (torch.bfloat16, torch.float16)
+    ia = a.contiguous().view(torch.int16).to(torch.int32)
+    ib = b.contiguous().view(torch.int16).to(torch.int32)
+    # Map sign-magnitude int16 onto a monotonic integer order (-0.0 and +0.0 both map to 0).
+    oa = torch.where(ia < 0, -0x8000 - ia, ia)
+    ob = torch.where(ib < 0, -0x8000 - ib, ib)
+    return (oa - ob).abs()
+
+
+def _ref_mrope_cos_sin_fp32(
+    positions_3d: torch.Tensor,
+    *,
+    device: torch.device,
+    rotary_dim: int = QWEN4_ROTARY_DIM,
+    theta: float = QWEN4_THETA,
+    mrope_section: tuple[int, int, int] = QWEN4_MROPE_SECTION,
+    interleaved: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build FP32 [T, 1, half] cos/sin tables using vLLM/HF axis selection rules."""
+    half = rotary_dim // 2
+    inv_freq = 1.0 / (
+        theta ** (torch.arange(0, rotary_dim, 2, dtype=torch.float32, device=device) / rotary_dim)
+    )
+    freqs = positions_3d.to(dtype=torch.float32, device=device).unsqueeze(-1) * inv_freq
+    cos_3, sin_3 = freqs.cos(), freqs.sin()
+
+    if interleaved:
+        ch = torch.arange(half, device=device)
+        is_h = (ch % 3 == 1) & (ch < mrope_section[1] * 3)
+        is_w = (ch % 3 == 2) & (ch < mrope_section[2] * 3)
+        cos = torch.where(is_w, cos_3[2], torch.where(is_h, cos_3[1], cos_3[0]))
+        sin = torch.where(is_w, sin_3[2], torch.where(is_h, sin_3[1], sin_3[0]))
+    else:
+        cos = torch.cat([c[i] for i, c in enumerate(cos_3.split(mrope_section, dim=-1))], dim=-1)
+        sin = torch.cat([s[i] for i, s in enumerate(sin_3.split(mrope_section, dim=-1))], dim=-1)
+    return cos.unsqueeze(1), sin.unsqueeze(1)
+
+
+def _strict_fp32_mrope_ref(
     x: torch.Tensor,
     positions_3d: torch.Tensor,
     *,
@@ -71,34 +120,70 @@ def _vllm_mrope_ref(
     mrope_section: tuple[int, int, int] = QWEN4_MROPE_SECTION,
     interleaved: bool = True,
 ) -> torch.Tensor:
-    """Reference mirroring vLLM MRotaryEmbedding + apply_interleaved_rope.
+    """Independent reference for RL-Kernel's strict FP32-cache / FP32-compute contract.
 
-    The axis masks are copied from vLLM, so the hardcoded layouts in
-    test_interleave_pattern_matches_hardcoded_layout check the rule itself.
-    ``interleaved=False`` follows vLLM's split-and-concatenate layout instead.
+    Uses vLLM/HF's axis-selection rules (checked independently by the hardcoded layouts
+    in test_interleave_pattern_matches_hardcoded_layout) and GPT-NeoX rotate-half, but
+    keeps cos/sin and rotation math in FP32 with a single cast back to ``x.dtype``.
+    Rebinds both train and rollout sides; not bit-identical to native BF16/FP16 vLLM/HF.
     Expects token-major x [T, H, D] and positions_3d [3, T].
     """
     half = rotary_dim // 2
-    inv_freq = 1.0 / (
-        theta ** (torch.arange(0, rotary_dim, 2, dtype=torch.float32, device=x.device) / rotary_dim)
+    cos, sin = _ref_mrope_cos_sin_fp32(
+        positions_3d,
+        device=x.device,
+        rotary_dim=rotary_dim,
+        theta=theta,
+        mrope_section=mrope_section,
+        interleaved=interleaved,
     )
-    freqs = positions_3d.to(dtype=torch.float32, device=x.device).unsqueeze(-1) * inv_freq
-    cos_3, sin_3 = freqs.cos(), freqs.sin()
-
-    if interleaved:
-        ch = torch.arange(half, device=x.device)
-        is_h = (ch % 3 == 1) & (ch < mrope_section[1] * 3)
-        is_w = (ch % 3 == 2) & (ch < mrope_section[2] * 3)
-        cos = torch.where(is_w, cos_3[2], torch.where(is_h, cos_3[1], cos_3[0]))
-        sin = torch.where(is_w, sin_3[2], torch.where(is_h, sin_3[1], sin_3[0]))
-    else:
-        cos = torch.cat([c[i] for i, c in enumerate(cos_3.split(mrope_section, dim=-1))], dim=-1)
-        sin = torch.cat([s[i] for i, s in enumerate(sin_3.split(mrope_section, dim=-1))], dim=-1)
-    cos, sin = cos.unsqueeze(1), sin.unsqueeze(1)
-
     x_rot = x[..., :rotary_dim].float()
     x1, x2 = x_rot[..., :half], x_rot[..., half:]
     rot = torch.cat((x1 * cos - x2 * sin, x2 * cos + x1 * sin), dim=-1).to(dtype=x.dtype)
+    return torch.cat((rot, x[..., rotary_dim:]), dim=-1)
+
+
+def _native_model_dtype_mrope_ref(
+    x: torch.Tensor,
+    positions_3d: torch.Tensor,
+    *,
+    rotary_dim: int = QWEN4_ROTARY_DIM,
+    theta: float = QWEN4_THETA,
+    mrope_section: tuple[int, int, int] = QWEN4_MROPE_SECTION,
+    interleaved: bool = True,
+    fma: bool = False,
+) -> torch.Tensor:
+    """Reference mirroring native vLLM/HF low-precision model-dtype rotation.
+
+    Both variants cast ``cos``/``sin`` to ``x.dtype`` (matching HF's cast to
+    ``x.dtype`` and vLLM's ``cache.to(dtype)``):
+    - ``fma=False``: per-op rounding in ``x.dtype`` (HF eager / vLLM ``forward_native``).
+    - ``fma=True``: FMA-contracted rotation ``rnd(x1 * c - rnd(x2 * s))`` and
+      ``rnd(x2 * c + rnd(x1 * s))`` (vLLM Triton ``_triton_mrope_forward`` default FMA
+      contraction), evaluated via exact float64 product-add before casting to ``x.dtype``.
+    Expects token-major x [T, H, D] and positions_3d [3, T].
+    """
+    half = rotary_dim // 2
+    cos, sin = _ref_mrope_cos_sin_fp32(
+        positions_3d,
+        device=x.device,
+        rotary_dim=rotary_dim,
+        theta=theta,
+        mrope_section=mrope_section,
+        interleaved=interleaved,
+    )
+    cos_q, sin_q = cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)
+    x_rot = x[..., :rotary_dim]
+    x1, x2 = x_rot[..., :half], x_rot[..., half:]
+    if fma:
+        p2 = (x2 * sin_q).double()
+        p1 = (x1 * sin_q).double()
+        out1 = (x1.double() * cos_q.double() - p2).to(dtype=x.dtype)
+        out2 = (x2.double() * cos_q.double() + p1).to(dtype=x.dtype)
+    else:
+        out1 = x1 * cos_q - x2 * sin_q
+        out2 = x2 * cos_q + x1 * sin_q
+    rot = torch.cat((out1, out2), dim=-1)
     return torch.cat((rot, x[..., rotary_dim:]), dim=-1)
 
 
@@ -141,14 +226,65 @@ class TestNativeMRoPEGolden:
     @pytest.mark.parametrize("interleaved", [True, False])
     @pytest.mark.parametrize("section", [QWEN4_MROPE_SECTION, (13, 10, 9)])
     @pytest.mark.parametrize("dtype", DTYPES)
-    def test_matches_vllm_reference_bitwise(self, dtype, section, interleaved):
+    def test_matches_strict_fp32_contract_bitwise(self, dtype, section, interleaved):
         gen = torch.Generator().manual_seed(42)
         x = torch.randn(19, 16, QWEN4_HEAD_DIM, generator=gen).to(dtype)
         pos = _make_vision_positions_3d(1, 19, torch.device("cpu"))[:, 0, :]
         op = NativeMRoPEOp()
         got = op(x, pos, mrope_section=section, interleaved=interleaved)
-        ref = _vllm_mrope_ref(x, pos, mrope_section=section, interleaved=interleaved)
-        _assert_bitwise_equal(got, ref, f"cpu vllm ref {dtype} {section} {interleaved=}")
+        ref = _strict_fp32_mrope_ref(x, pos, mrope_section=section, interleaved=interleaved)
+        _assert_bitwise_equal(got, ref, f"cpu strict fp32 ref {dtype} {section} {interleaved=}")
+
+    @pytest.mark.parametrize("fma", [False, True])
+    @pytest.mark.parametrize("interleaved", [True, False])
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+    def test_quantifies_drift_vs_native_vllm_hf_model_dtype_arithmetic(
+        self, dtype, interleaved, fma
+    ):
+        # Documents and pins the expected native-vs-strict drift in BF16/FP16:
+        # RL-Kernel's strict FP32 path (FP32 cos/sin, FP32 math, single rounding) is
+        # intentionally NOT byte-equal to native HF eager / vLLM forward_native (fma=False)
+        # or native vLLM Triton FMA-contracted rotation (fma=True).
+        gen = torch.Generator().manual_seed(42)
+        x = torch.randn(64, 16, QWEN4_HEAD_DIM, generator=gen).to(dtype)
+        pos = _make_vision_positions_3d(1, 64, torch.device("cpu"))[:, 0, :]
+
+        strict = NativeMRoPEOp()(x, pos, interleaved=interleaved)
+        native = _native_model_dtype_mrope_ref(x, pos, interleaved=interleaved, fma=fma)
+
+        strict_rot = strict[..., :QWEN4_ROTARY_DIM]
+        native_rot = native[..., :QWEN4_ROTARY_DIM]
+        ulps = _ulp_distance_16bit(strict_rot, native_rot)
+        mismatch_rate = (ulps > 0).float().mean().item()
+        assert int(ulps.max().item()) >= 1, "expected non-zero ULP drift vs native model-dtype math"
+        assert mismatch_rate > 0.05, f"expected >5% mismatched rotary elements, got {mismatch_rate}"
+
+        eps = torch.finfo(dtype).eps
+        abs_diff = (strict_rot.float() - native_rot.float()).abs()
+        max_abs = abs_diff.max().item()
+        max_abs_bound = 8.0 * eps
+        assert max_abs <= max_abs_bound, f"{dtype}: max_abs={max_abs:.4e} > {max_abs_bound}"
+        # Bound by the operand magnitude times dtype epsilon (covers cancellation near zero).
+        half = QWEN4_ROTARY_DIM // 2
+        x_rot_f = x[..., :QWEN4_ROTARY_DIM].float()
+        scale = torch.maximum(x_rot_f[..., :half].abs(), x_rot_f[..., half:].abs())
+        scale_full = torch.cat((scale, scale), dim=-1)
+        assert (abs_diff <= 3.0 * scale_full * eps + 1e-6).all()
+
+        # Pass-through dims are never touched by rotation and stay bit-identical.
+        _assert_bitwise_equal(
+            strict[..., QWEN4_ROTARY_DIM:],
+            native[..., QWEN4_ROTARY_DIM:],
+            f"passthrough vs native {dtype}",
+        )
+
+    def test_native_model_dtype_matches_strict_in_fp32(self):
+        gen = torch.Generator().manual_seed(42)
+        x = torch.randn(19, 16, QWEN4_HEAD_DIM, generator=gen, dtype=torch.float32)
+        pos = _make_vision_positions_3d(1, 19, torch.device("cpu"))[:, 0, :]
+        strict = NativeMRoPEOp()(x, pos)
+        native = _native_model_dtype_mrope_ref(x, pos)
+        _assert_bitwise_equal(strict, native, "fp32 strict vs native")
 
     @pytest.mark.parametrize("dtype", DTYPES)
     def test_text_1d_matches_equal_3axis_positions(self, dtype):
@@ -282,6 +418,52 @@ class TestNativeMRoPEGolden:
         monkeypatch.delattr(torch._C, "_len_torch_dispatch_stack", raising=False)
         assert _should_bypass_tensor_cache(torch.device("cpu"))
 
+    def test_cuda_wrapper_rejects_mismatched_devices_without_gpu(self, monkeypatch):
+        import rl_engine.backends.cuda.rope.mrope as cuda_mrope_mod
+
+        def _unexpected_kernel(*_args, **_kwargs):
+            raise AssertionError("CUDA kernel must not be invoked on invalid device inputs")
+
+        monkeypatch.setattr(
+            cuda_mrope_mod, "_require_cuda_mrope_kernel", lambda: _unexpected_kernel
+        )
+
+        def _fake_cuda_tensor(dev: str) -> torch.Tensor:
+            t = MagicMock(spec=torch.Tensor)
+            t.device = torch.device(dev)
+            t.is_cuda = True
+            return t
+
+        with pytest.raises(RuntimeError, match="CUDA tensor"):
+            cuda_mrope_mod.mrope_cuda(torch.zeros(1, 2, 4, QWEN4_HEAD_DIM), torch.arange(4))
+
+        x_cuda0 = _fake_cuda_tensor("cuda:0")
+        pos_cuda0 = _fake_cuda_tensor("cuda:0")
+        pos_cuda1 = _fake_cuda_tensor("cuda:1")
+        cache_cuda1 = _fake_cuda_tensor("cuda:1")
+        cpu_cache = build_mrope_cos_sin_cache(32, device="cpu")
+
+        with pytest.raises(RuntimeError, match="positions.*same CUDA device"):
+            cuda_mrope_mod.mrope_cuda(x_cuda0, torch.arange(4, dtype=torch.long))
+        with pytest.raises(RuntimeError, match="positions.*same CUDA device"):
+            cuda_mrope_mod.mrope_cuda(x_cuda0, pos_cuda1)
+        with pytest.raises(
+            RuntimeError, match="cos_sin_cache.*same CUDA device.*build_mrope_cos_sin_cache"
+        ):
+            cuda_mrope_mod.mrope_cuda(x_cuda0, pos_cuda0, cos_sin_cache=cpu_cache)
+        with pytest.raises(
+            RuntimeError, match="cos_sin_cache.*same CUDA device.*build_mrope_cos_sin_cache"
+        ):
+            cuda_mrope_mod.mrope_cuda(x_cuda0, pos_cuda0, cos_sin_cache=cache_cuda1)
+        with pytest.raises(TypeError, match="positions must be a torch.Tensor"):
+            cuda_mrope_mod.mrope_cuda(x_cuda0, [0, 1, 2, 3])  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="cos_sin_cache must be a torch.Tensor"):
+            cuda_mrope_mod.mrope_cuda(
+                x_cuda0,
+                pos_cuda0,
+                cos_sin_cache=[[0.0]],  # type: ignore[arg-type]
+            )
+
 
 @requires_cuda_mrope
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -312,7 +494,7 @@ class TestMRoPECudaCorrectness:
         _assert_bitwise_equal(x_cuda.grad, x_ref.grad, f"4d bwd {dtype} h={num_heads}")
 
     @pytest.mark.parametrize("use_cache", [False, True])
-    def test_token_major_3d_matches_vllm_and_head_major_bitwise(self, dtype, use_cache):
+    def test_token_major_3d_matches_strict_fp32_and_head_major_bitwise(self, dtype, use_cache):
         from rl_engine.backends.cuda.rope.mrope import mrope_cuda
 
         device = torch.device("cuda")
@@ -330,9 +512,9 @@ class TestMRoPECudaCorrectness:
 
         out_4d = mrope_cuda(x_4d, pos_4d, cos_sin_cache=cache)
         out_3d = mrope_cuda(x_3d, pos_3d, cos_sin_cache=cache)
-        ref_3d = _vllm_mrope_ref(x_3d, pos_3d)
+        ref_3d = _strict_fp32_mrope_ref(x_3d, pos_3d)
 
-        _assert_bitwise_equal(out_3d, ref_3d, f"3d vs vllm {dtype}")
+        _assert_bitwise_equal(out_3d, ref_3d, f"3d vs strict fp32 {dtype}")
         _assert_bitwise_equal(
             out_3d.reshape(batch, seq, num_heads, QWEN4_HEAD_DIM).permute(0, 2, 1, 3),
             out_4d,
@@ -495,6 +677,18 @@ class TestMRoPECudaBatchInvariance:
 
         with pytest.raises(RuntimeError, match="CUDA tensor"):
             mrope_cuda(torch.zeros(1, 2, 4, QWEN4_HEAD_DIM), torch.arange(4))
+
+    def test_rejects_positions_or_cache_on_another_device(self):
+        from rl_engine.backends.cuda.rope.mrope import mrope_cuda
+
+        device = torch.device("cuda")
+        x = torch.zeros(1, 2, 4, QWEN4_HEAD_DIM, device=device)
+        pos = torch.arange(4, dtype=torch.long, device=device)
+        with pytest.raises(RuntimeError, match="positions"):
+            mrope_cuda(x, torch.arange(4, dtype=torch.long))
+        cache = build_mrope_cos_sin_cache(32, device="cpu")
+        with pytest.raises(RuntimeError, match="cos_sin_cache"):
+            mrope_cuda(x, pos, cos_sin_cache=cache)
 
     def test_noncontiguous_forward_input_and_nn_parameter_bitwise(self):
         from rl_engine.backends.cuda.rope.mrope import mrope_cuda

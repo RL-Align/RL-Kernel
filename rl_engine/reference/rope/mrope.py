@@ -12,7 +12,25 @@ Qwen4-35B-A3B QSA full-attention layers use:
 Supports both head-major training layout `[B, H, S, D]` (with positions `[S]`,
 `[B, S]`, or `[3, B, S]`) and token-major packed / rollout layout `[T, H, D]`
 (with positions `[T]` or `[3, T]`), plus optional precomputed FP32
-`cos_sin_cache` (`[max_pos, rotary_dim]`, matching vLLM's cache format).
+`cos_sin_cache` (`[max_pos, rotary_dim]`, `[cos | sin]` column layout).
+
+Strict numeric contract (rebinds both train and rollout):
+- Keeps `cos`/`sin` in FP32 (`cos_sin_cache` must be FP32), computes rotation
+  in FP32 with IEEE-754 round-to-nearest-even arithmetic (no FMA contraction),
+  and rounds once back to `x.dtype`.
+- Not bit-identical to native vLLM or Hugging Face `transformers` in BF16/FP16:
+  native vLLM casts `cos_sin_cache` to model dtype (`cache.to(dtype)`) and
+  rotates in cache dtype with Triton's default FMA contraction, and HF casts
+  `cos`/`sin` to `x.dtype` and rotates in `x.dtype`.
+- `cos`/`sin` are evaluated via `torch.cos`/`torch.sin` on the caller's device.
+  Because CPU and CUDA `torch.cos`/`torch.sin` can differ in the last bit(s)
+  at large arguments, training and rollout must share the same cos/sin table
+  builder and device type for bitwise parity.
+- Device contract: the pure PyTorch reference (`NativeMRoPEOp`) moves
+  `positions` to `x.device` via `positions.to(x.device)` when needed, whereas
+  `mrope_cuda` fails closed and rejects CPU or cross-device `positions`. Both
+  paths reject a `cos_sin_cache` on another device instead of copying it per
+  call.
 """
 
 from __future__ import annotations
@@ -73,8 +91,9 @@ def interleave_mrope_axes(
 ) -> Tensor:
     """Select per-frequency T/H/W entries from a `[3, ..., half]` tensor.
 
-    Matches vLLM's `apply_interleaved_rope` (interleaved) and standard Qwen2-VL
-    section concatenation (non-interleaved) bit for bit.
+    Matches vLLM's `apply_interleaved_rope` / HF's `apply_interleaved_mrope`
+    axis selection (interleaved) and standard Qwen2-VL section concatenation
+    (non-interleaved) bit for bit.
     """
     if x.ndim < 2 or x.shape[0] != 3:
         raise ValueError(f"Expected 3-axis tensor [3, ..., half], got shape {tuple(x.shape)}")
@@ -223,9 +242,18 @@ def _build_mrope_cos_sin_validated(
     """Return FP32 ``(cos, sin)`` tables of shape ``[table_len, rotary_dim // 2]``.
 
     Callers validate the config and take ``is_3axis`` from ``resolve_mrope_layout``.
-    With ``cos_sin_cache``, ``positions`` must lie in ``[0, cos_sin_cache.shape[0])``.
-    ``gather`` rejects any other value (an error on CPU, a device-side assert on CUDA);
-    the range is not checked on the host, to avoid a GPU-to-CPU sync.
+    With ``cos_sin_cache``, ``positions`` must lie in ``[0, cos_sin_cache.shape[0])``;
+    ``gather`` rejects any other value (an error on CPU, a device-side assert on CUDA)
+    without a host-side GPU-to-CPU sync. Without ``cos_sin_cache`` (formula path),
+    negative positions are not rejected on the host and evaluate ``cos``/``sin`` at
+    negative angles.
+
+    ``cos`` and ``sin`` are evaluated on the caller's device; because CPU and CUDA
+    ``torch.cos``/``torch.sin`` can differ in the last bit(s) at large arguments,
+    train and rollout must share the same table builder and device type.
+    This helper moves ``positions`` to ``device`` for ``NativeMRoPEOp``; callers
+    that require fail-closed device placement (such as ``mrope_cuda``) validate
+    ``positions.device`` before calling it.
     """
     half = rotary_dim // 2
     dev = positions.device if device is None else device
@@ -296,10 +324,14 @@ def build_mrope_cos_sin_cache(
     theta: float = QWEN4_THETA,
     device: torch.device | str = "cpu",
 ) -> Tensor:
-    """Build vLLM-compatible FP32 ``[max_pos, rotary_dim]`` ``cos | sin`` cache.
+    """Build an FP32 ``[max_pos, rotary_dim]`` ``cos | sin`` cache for the strict contract.
 
-    Build it on the activations' device. ``NativeMRoPEOp`` and ``mrope_cuda`` reject a
-    cache on another device instead of copying it on every call.
+    Uses the same ``[cos | sin]`` column layout as vLLM's cache, but keeps entries in
+    FP32 rather than casting to model dtype. Build it on the activations' device:
+    ``NativeMRoPEOp`` and ``mrope_cuda`` reject a cache on another device instead of
+    copying it per call, and train and rollout must share the same table builder and
+    device type because CPU and CUDA ``torch.cos``/``torch.sin`` can differ in the
+    last bit(s) at large arguments.
     """
     if max_position_embeddings <= 0:
         raise ValueError(f"max_position_embeddings must be positive, got {max_position_embeddings}")
@@ -313,10 +345,17 @@ def build_mrope_cos_sin_cache(
 
 
 class NativeMRoPEOp:
-    """Pure PyTorch golden for interleaved partial-rotary mRoPE (QW4-20).
+    """Pure PyTorch golden for RL-Kernel's strict FP32 partial-rotary mRoPE (QW4-20).
 
     Defaults match Qwen4-35B-A3B QSA layers: ``rotary_dim=64`` (on ``head_dim=256``),
-    ``theta=1e7``, ``mrope_section=(11, 11, 10)``, ``interleaved=True``.
+    ``theta=1e7``, ``mrope_section=(11, 11, 10)``, ``interleaved=True``. Computes
+    rotation in FP32 from an FP32 cos/sin table and rounds once to ``x.dtype``,
+    defining the strict numeric contract that rebinds both train and rollout sides
+    (not bit-identical to native BF16/FP16 vLLM or HF).
+
+    As a reference operator, ``NativeMRoPEOp`` moves ``positions`` to ``x.device``
+    via ``positions.to(x.device)`` while still rejecting cross-device
+    ``cos_sin_cache``; ``mrope_cuda`` fails closed on both.
     """
 
     op_class = "elementwise"

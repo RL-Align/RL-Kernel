@@ -5,6 +5,15 @@
 Thin fail-closed wrapper around ``_C.mrope_apply_cuda``
 (``csrc/cuda/rope/mrope_cuda.cu``), matching ``NativeMRoPEOp`` bit-for-bit on
 both forward and orthogonal backward passes across SM80/SM86/SM89/SM90/SM100.
+
+Implements RL-Kernel's FP32-cache / FP32-compute strict numeric contract
+(rebinds both train and rollout; not bit-identical to native BF16/FP16 vLLM or
+HF). Unlike the pure PyTorch reference ``NativeMRoPEOp`` (which allows
+``positions.to(x.device)``), ``mrope_cuda`` fails closed unless ``x``,
+``positions``, and optional ``cos_sin_cache`` all reside on the same CUDA
+device. Train and rollout must share the same cos/sin table builder and device
+type because CPU and CUDA ``torch.cos``/``torch.sin`` can differ in the last
+bit(s) at large arguments.
 """
 
 from __future__ import annotations
@@ -81,6 +90,18 @@ class _MRoPEFunction(torch.autograd.Function):
         return grad_x, None, None, None, None, None, None
 
 
+def _require_same_cuda_device(
+    name: str, tensor: Tensor, device: torch.device, *, hint: str = ""
+) -> None:
+    if not isinstance(tensor, Tensor):
+        raise TypeError(f"{name} must be a torch.Tensor, got {type(tensor).__name__}")
+    if not tensor.is_cuda or tensor.device != device:
+        suffix = f" {hint}" if hint else ""
+        raise RuntimeError(
+            f"{name} must be on the same CUDA device as x ({device}), got {tensor.device}.{suffix}"
+        )
+
+
 def mrope_cuda(
     x: Tensor,
     positions: Tensor,
@@ -91,10 +112,28 @@ def mrope_cuda(
     interleaved: bool = True,
     cos_sin_cache: Tensor | None = None,
 ) -> Tensor:
-    """Apply deterministic CUDA partial interleaved mRoPE, differentiable w.r.t. ``x``."""
+    """Apply deterministic CUDA partial interleaved mRoPE, differentiable w.r.t. ``x``.
+
+    Enforces RL-Kernel's strict FP32-cache / FP32-compute contract and fails closed
+    unless ``x``, ``positions``, and optional ``cos_sin_cache`` are on the same CUDA
+    device (unlike ``NativeMRoPEOp``, which allows ``positions.to(x.device)``).
+    """
     kernel = _require_cuda_mrope_kernel()
+    if not isinstance(x, Tensor):
+        raise TypeError(f"x must be a torch.Tensor, got {type(x).__name__}")
     if x.device.type != "cuda":
         raise RuntimeError(f"mrope_cuda requires a CUDA tensor, got device {x.device}")
+    _require_same_cuda_device("positions", positions, x.device)
+    if cos_sin_cache is not None:
+        _require_same_cuda_device(
+            "cos_sin_cache",
+            cos_sin_cache,
+            x.device,
+            hint=(
+                "Build it with build_mrope_cos_sin_cache(..., device=...) "
+                "or move it once with .to()."
+            ),
+        )
     section = validate_mrope_config(
         x.shape[-1], rotary_dim, theta, mrope_section, interleaved=interleaved
     )
