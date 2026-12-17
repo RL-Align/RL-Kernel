@@ -255,24 +255,75 @@ def test_cpu_grad_weight_seeds_each_token_once():
     assert torch.equal(grad.view(torch.int32), expected.view(torch.int32))
 
 
-def test_skewed_repeat_counts_match_ordered_weight_gradient():
+@pytest.mark.parametrize("kind", ["cpu", "cuda", "musa"])
+@pytest.mark.parametrize("dtype", _WEIGHT_DTYPES)
+def test_skewed_repeat_counts_match_ordered_weight_gradient(kind, dtype):
+    """Exercise singletons, full prefetch windows and tails in the same sorted input."""
+    if kind == "cpu":
+        op = kernel_registry.get_op("vocab_parallel_embedding", device="cpu")
+    else:
+        if kind == "musa" and not is_musa_available():
+            pytest.skip("requires MUSA")
+        if not torch.get_device_module(kind).is_available():
+            pytest.skip(f"requires {kind}")
+        pytest.importorskip("triton.runtime.jit")
+        from rl_engine.backends.shared.triton.embedding.vocab_parallel_embedding import (
+            TritonVocabParallelEmbeddingOp,
+        )
+
+        op = TritonVocabParallelEmbeddingOp()
+
     gen = torch.Generator().manual_seed(642)
-    ids = torch.cat((torch.arange(128), torch.tensor([0] * 63 + [1] * 7 + [2] * 7 + [3] * 2)))
+    counts = torch.ones(128, dtype=torch.long)
+    counts[:8] = torch.tensor([64, 8, 8, 3, 7, 9, 10, 16])
+    counts[-2:] = torch.tensor([17, 257])
+    ids = torch.repeat_interleave(torch.arange(len(counts)), counts)
     ids = ids[torch.randperm(ids.numel(), generator=gen)]
-    dy = torch.randn(ids.numel(), 3, generator=gen).bfloat16()
+    # Stride along hidden and exercise a one-column tail in the second tile.
+    dy = torch.randn(129, ids.numel(), generator=gen).to(dtype).T
     hot = (ids == 0).nonzero(as_tuple=True)[0]
-    dy[hot, 0] = 0
+    dy[hot, :2] = 0
     dy[hot[:3], 0] = torch.tensor([256, 1, -256], dtype=dy.dtype)
-    expected = torch.zeros(128, 3)
+    # A separate subtotal for the second window would leave 2**-9 instead of 0.
+    dy[hot[8:11], 1] = torch.tensor([2**-9, 32768, -32768], dtype=dy.dtype)
+    expected = torch.zeros(128, 129)
     for token, contribution in zip(ids.tolist(), dy.float(), strict=True):
         expected[token] += contribution
-    assert expected[0, 0].item() == 1
+    assert expected[0, :2].tolist() == [1.0, 0.0]
 
-    weight = torch.zeros_like(expected, dtype=dy.dtype, requires_grad=True)
-    op = kernel_registry.get_op("vocab_parallel_embedding", device="cpu")
-    out = op(ids, weight, sharding=_single_rank_spec(real_vocab_size=128))
+    weight = torch.zeros_like(expected, device=kind, dtype=dy.dtype, requires_grad=True)
+    out = op(ids.to(kind), weight, sharding=_single_rank_spec(real_vocab_size=128))
+    (grad,) = torch.autograd.grad(out, weight, dy.to(kind))
+    assert torch.equal(grad.cpu().view(torch.uint8), expected.to(dtype).view(torch.uint8))
+
+
+def _check_one_busy_shard(
+    op: VocabParallelEmbeddingOp, device: torch.device, group: dist.ProcessGroup
+) -> None:
+    """Only rank 1 owns the repeated ID. Rank 0 still joins the forward collective."""
+    spec = _two_rank_spec(split=4, real_vocab_size=7, padded_vocab_size=8)
+    rank = dist.get_rank(group)
+    shard = spec.shard_for_rank(rank)
+    table = torch.arange(8 * 3, dtype=torch.float32).reshape(8, 3)
+    weight = table[shard.start : shard.end].to(device).requires_grad_()
+
+    # One seed row, two full windows and one tail, interleaved with padding.
+    ids = torch.tensor([6, 7] * 18, device=device)
+    mask = ids == 6
+    out = op(ids, weight, sharding=spec, tp_group=group, token_mask=mask)
+    expected = torch.zeros_like(out)
+    expected[mask] = table[6].to(device)
+    assert torch.equal(out, expected)
+
+    dy = torch.ones_like(out)
+    dy[~mask] = float("nan")
+    dy[16:22:2, 0] = torch.tensor([2**-9, 32768, -32768], device=device)
     (grad,) = torch.autograd.grad(out, weight, dy)
-    assert torch.equal(grad.view(torch.int16), expected.bfloat16().view(torch.int16))
+    target = torch.zeros_like(weight)
+    if rank == 1:
+        # The tiny term at occurrence 9 rounds away before cancellation.
+        target[2] = torch.tensor([15, 18, 18], device=device)
+    assert torch.equal(grad.view(torch.uint8), target.view(torch.uint8))
 
 
 def _tp2_worker(rank, kind, backend_override, init_method):
@@ -296,6 +347,7 @@ def _tp2_worker(rank, kind, backend_override, init_method):
         uneven = _two_rank_spec(split=4, real_vocab_size=9, padded_vocab_size=12)
         for dtype in _WEIGHT_DTYPES:
             _check_lookup(op, uneven, hidden=7, dtype=dtype, device=device, group=dist.group.WORLD)
+        _check_one_busy_shard(op, device, dist.group.WORLD)
         # Exercise both real Qwen3.6 axes separately to keep CI memory bounded.
         full_vocab = _two_rank_spec(split=124160, real_vocab_size=248320, padded_vocab_size=248320)
         _check_lookup(
@@ -311,7 +363,14 @@ def _tp2_worker(rank, kind, backend_override, init_method):
 
 @pytest.mark.parametrize(
     ("kind", "backend_override"),
-    [("cpu", None), ("cuda", None), ("musa", None), ("musa", "triton")],
+    [
+        ("cpu", None),
+        ("cuda", None),
+        # ROCm dispatches to PyTorch by default. Also test its opt-in Triton path.
+        *([("cuda", "triton")] if torch.version.hip is not None else []),
+        ("musa", None),
+        ("musa", "triton"),
+    ],
 )
 def test_tp2_matches_dense(kind, backend_override, tmp_path):
     if kind == "cpu" and not dist.is_gloo_available():

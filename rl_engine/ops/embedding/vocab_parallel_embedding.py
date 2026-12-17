@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import NamedTuple, Protocol
+from typing import Protocol
 
 import torch
 import torch.distributed as dist
@@ -91,22 +91,6 @@ class VocabParallelEmbeddingKernels(Protocol):
         ...
 
 
-class _EmbeddingGradients(NamedTuple):
-    """One gradient per input to `_VocabParallelEmbedding.apply`, in PyTorch's required order."""
-
-    local_ids: None
-    """Integer row indices have no gradient."""
-
-    weight: torch.Tensor
-    """Gradient of this rank's embedding table, with the same shape and dtype as its weight."""
-
-    tp_group: None
-    """The process group only coordinates communication."""
-
-    kernels: None
-    """The backend supplies operations and has no trainable parameters here."""
-
-
 class _VocabParallelEmbedding(torch.autograd.Function):
     """Combine local lookups in forward and route gradients to the owning shard."""
 
@@ -144,7 +128,7 @@ class _VocabParallelEmbedding(torch.autograd.Function):
 
     @staticmethod
     @once_differentiable
-    def backward(ctx, grad_output: torch.Tensor) -> _EmbeddingGradients:
+    def backward(ctx, grad_output: torch.Tensor):
         """Reduce [tokens, hidden] gradients into [local_vocab_size, hidden] rows.
 
         Each rank already has every token's upstream gradient. A second TP
@@ -158,12 +142,7 @@ class _VocabParallelEmbedding(torch.autograd.Function):
             grad_output.reshape(-1, weight_spec.hidden_size),
             weight_spec=weight_spec,
         )
-        return _EmbeddingGradients(
-            local_ids=None,
-            weight=grad_weight,
-            tp_group=None,
-            kernels=None,
-        )
+        return None, grad_weight, None, None
 
 
 class VocabParallelEmbeddingOp(torch.nn.Module):

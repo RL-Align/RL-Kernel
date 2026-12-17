@@ -27,8 +27,10 @@ class PyTorchKernels(VocabParallelEmbeddingKernels):
         filling those positions with positive zero gives the TP sum zero
         bytes even when row 0 contains negative values or NaNs.
         """
-        rows = weight.index_select(0, local_ids.clamp_min(0))
-        return rows.masked_fill_((local_ids < 0).unsqueeze(-1), 0)
+        safe_ids = local_ids.clamp_min(0)
+        rows = weight.index_select(0, safe_ids)
+        skipped = (local_ids < 0).unsqueeze(-1)
+        return rows.masked_fill_(skipped, 0)
 
     @staticmethod
     @override
@@ -53,10 +55,15 @@ class PyTorchKernels(VocabParallelEmbeddingKernels):
         if owned.numel() == 0:
             return grad_weight
 
-        # Stable sorting preserves flattened input order within each group.
+        # Stable sorting preserves the original order of equal local IDs.
+        owned_ids = local_ids.index_select(0, owned)
+        sorted_ids, id_order = owned_ids.sort(stable=True)
+
+        # Map indices in owned_ids back to the original positions in grad_rows.
+        source_positions = owned.index_select(0, id_order)
+        rows = grad_rows.index_select(0, source_positions).float()
+
         # starts[i] indexes the first contribution to local weight row tokens[i].
-        sorted_ids, order = local_ids.index_select(0, owned).sort(stable=True)
-        rows = grad_rows.index_select(0, owned.index_select(0, order)).float()
         tokens, counts = torch.unique_consecutive(sorted_ids, return_counts=True)
         starts = counts.cumsum(0) - counts
 
@@ -64,22 +71,27 @@ class PyTorchKernels(VocabParallelEmbeddingKernels):
         sums = 0.0 + rows.index_select(0, starts)
         if tokens.numel() < sorted_ids.numel():
             repeated = (counts > 1).nonzero(as_tuple=True)[0]
-            lengths, order = counts.index_select(0, repeated).sort()
-            active = repeated.index_select(0, order)
-            lengths, finished = torch.unique_consecutive(lengths, return_counts=True)
-            # Sorting by count only changes the order between groups. Advance
-            # all remaining groups to the next completion point, then retire
-            # the finished prefix so a single frequent id cannot keep it active.
+            # Equal-length groups write different rows. Their relative order
+            # is immaterial, unlike the order of contributions within a group.
+            repeated_counts = counts.index_select(0, repeated)
+            sorted_counts, length_order = repeated_counts.sort()
+            active = repeated.index_select(0, length_order)
+            lengths, finished = torch.unique_consecutive(sorted_counts, return_counts=True)
+            # Counts [2, 2, 5] give stages [(2, 2), (5, 1)]. After the second
+            # contribution, only the last group still needs rows 3 through 5.
+            stages = torch.stack((lengths, finished), dim=1).tolist()
             offset = 1
-            for length, n_finished in torch.stack((lengths, finished), dim=1).tolist():
+            for length, n_finished in stages:
                 first = starts.index_select(0, active)
                 partial = sums.index_select(0, active)
                 for position in range(offset, length):
-                    partial.add_(rows.index_select(0, first + position))
+                    row_indices = first + position
+                    partial.add_(rows.index_select(0, row_indices))
                 sums.index_copy_(0, active, partial)
                 active = active[n_finished:]
                 offset = length
-        return grad_weight.index_copy_(0, tokens, sums.to(weight_spec.dtype))
+        final_rows = sums.to(weight_spec.dtype)
+        return grad_weight.index_copy_(0, tokens, final_rows)
 
 
 class PyTorchVocabParallelEmbeddingOp(VocabParallelEmbeddingOp):

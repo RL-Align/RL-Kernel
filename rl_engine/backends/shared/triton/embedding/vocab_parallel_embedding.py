@@ -23,6 +23,9 @@ _MAX_FWD_BLOCK_H = 1024
 _MAX_BWD_BLOCK_H = 128
 """Maximum hidden columns accumulated in FP32 per program during backward."""
 
+_BWD_PREFETCH_ROWS = 8
+"""Number of gradient rows loaded together within a long run of one local ID."""
+
 
 @triton.jit
 def _vocab_parallel_embedding_fwd(
@@ -52,6 +55,33 @@ def _vocab_parallel_embedding_fwd(
 
 
 @triton.jit
+def _accumulate_rows(
+    positions,
+    grad_columns,
+    stride_position,
+    valid_columns,
+    total,
+    count: tl.constexpr,
+):
+    """Prefetch one window of matching rows, then add them to the running FP32 sum."""
+    # These tuples are unrolled at compile time. Issue independent position loads
+    # first so that fetching one gradient need not wait for the preceding addition.
+    source_positions = ()  # type: tuple[tl.tensor, ...]
+    for i in tl.static_range(count):
+        source_positions += (tl.load(positions + i),)
+
+    rows = ()  # type: tuple[tl.tensor, ...]
+    for i in tl.static_range(count):
+        row = grad_columns + source_positions[i] * stride_position
+        rows += (tl.load(row, mask=valid_columns, other=0.0),)
+
+    # A separate subtotal per window would change FP32 rounding at the boundaries.
+    for i in tl.static_range(count):
+        total += rows[i].to(tl.float32)
+    return total
+
+
+@triton.jit
 def _vocab_parallel_embedding_bwd(
     sorted_ids,
     positions,
@@ -63,33 +93,67 @@ def _vocab_parallel_embedding_bwd(
     stride_position,
     stride_hidden,
     block_h: tl.constexpr,
+    prefetch_rows: tl.constexpr,
 ):
     """Sum a run of equal local IDs into one hidden tile of the weight gradient.
 
     Only the first position in each run writes the tile. The stable sort
     preserves the original token order for FP32 accumulation.
     """
-    cursor = tl.program_id(0)
-    token = tl.load(sorted_ids + cursor)
-    previous = tl.load(sorted_ids + cursor - 1, mask=cursor > 0, other=-1)
+    first = tl.program_id(0).to(tl.int64)
+    token = tl.load(sorted_ids + first)
+    previous = tl.load(sorted_ids + first - 1, mask=first > 0, other=-1)
     if (token < 0) | (token >= vocab) | (token == previous):
         return
 
     columns = tl.program_id(1) * block_h + tl.arange(0, block_h)
-    column_offsets = columns.to(tl.int64) * stride_hidden
+    grad_columns = grad_rows + columns.to(tl.int64) * stride_hidden
+    valid_columns = columns < hidden
     total = tl.zeros((block_h,), tl.float32)
-    current = token
-    # Map sorted slots back to the original, possibly strided gradient rows.
-    while current == token:
-        position = tl.load(positions + cursor)
-        offsets = position * stride_position + column_offsets
-        row = tl.load(grad_rows + offsets, mask=columns < hidden, other=0.0)
-        total += row.to(tl.float32)
-        cursor += 1
-        # The end sentinel cannot equal an owned id, including local row zero.
-        current = tl.load(sorted_ids + cursor, mask=cursor < n_tokens, other=-1)
 
-    tl.store(grad_weight + token * hidden + columns, total, mask=columns < hidden)
+    # Read the next ID alongside the first row. Singletons need no further probes.
+    cursor = first + 1
+    current = tl.load(sorted_ids + cursor, mask=cursor < n_tokens, other=-1)
+    total = _accumulate_rows(
+        positions + first, grad_columns, stride_position, valid_columns, total, 1
+    )
+    if current == token:
+        # Equal IDs at both ends imply that every row between them matches.
+        last = cursor + prefetch_rows - 1
+        last_id = tl.load(sorted_ids + last, mask=last < n_tokens, other=-1)
+        while last_id == token:
+            # Probe the next window while fetching this one's gradient rows.
+            last += prefetch_rows
+            last_id = tl.load(sorted_ids + last, mask=last < n_tokens, other=-1)
+            total = _accumulate_rows(
+                positions + cursor,
+                grad_columns,
+                stride_position,
+                valid_columns,
+                total,
+                prefetch_rows,
+            )
+            cursor += prefetch_rows
+
+        # Short runs can reuse the ID already read alongside the first row.
+        if cursor != first + 1:
+            current = tl.load(sorted_ids + cursor, mask=cursor < n_tokens, other=-1)
+
+    # Once a window crosses the run boundary, at most prefetch_rows - 1 rows remain.
+    while current == token:
+        following = cursor + 1
+        current = tl.load(sorted_ids + following, mask=following < n_tokens, other=-1)
+        total = _accumulate_rows(
+            positions + cursor, grad_columns, stride_position, valid_columns, total, 1
+        )
+        cursor = following
+
+    # Cast once after both loops so every addition stays in FP32.
+    tl.store(
+        grad_weight + token * hidden + columns,
+        total.to(grad_weight.dtype.element_ty),
+        mask=valid_columns,
+    )
 
 
 class TritonKernels(VocabParallelEmbeddingKernels):
@@ -167,6 +231,7 @@ class TritonKernels(VocabParallelEmbeddingKernels):
                 grad_rows.stride(0),
                 grad_rows.stride(1),
                 block_h=block_h,
+                prefetch_rows=_BWD_PREFETCH_ROWS,
             )
         return grad_weight
 

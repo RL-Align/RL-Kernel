@@ -170,16 +170,31 @@ boolean mask. An active id must be inside the real vocabulary. A masked position
 emits zero and contributes no weight gradient, even when its id is negative or
 points into the padded tail. An active id of zero gathers row zero normally.
 
-Each rank keeps one slot per input position. For example, with two shards
-`[0, 4)` and `[4, 8)`, global ids `[6, 2, 6]` map to `[-1, 2, -1]` on rank 0
-and `[2, -1, 2]` on rank 1. A local id of `-1` produces an all-zero byte pattern.
-For each active position exactly one rank supplies the row, so summing the bytes
-copies that row to every rank and preserves signed zeros and NaN payloads.
+### Following one batch through two ranks
 
-Backward expects replicated upstream gradients. In the example, rank 1 adds
-the gradients at positions 0 and 2 to its local row 2. Each owner accumulates
-in flattened token order from positive zero in FP32 and casts once to the weight
-dtype. The weight gradient stays on the owning rank.
+Consider seven real vocabulary rows and one padding row. The input is
+`[[6, 2], [6, 7]]` and only the last position is masked. Both ranks keep
+one slot per input position. Here `W[i]` denotes global weight row `i`.
+
+| Flattened position | 0 | 1 | 2 | 3 |
+|---|---|---|---|---|
+| Global ID | 6 | 2 | 6 | 7 (masked) |
+| Rank 0 local ID, shard `[0, 4)` | -1 | 2 | -1 | -1 |
+| Rank 1 local ID, shard `[4, 8)` | 2 | -1 | 2 | -1 |
+| Rank 0 lookup | +0 | W[2] | +0 | +0 |
+| Rank 1 lookup | W[6] | +0 | W[6] | +0 |
+| Output on both ranks | W[6] | W[2] | W[6] | +0 |
+
+Each `-1` produces zero bytes. Exactly one rank supplies each active row, so
+a SUM over the byte view copies the owner's bits, including signed zeros and
+NaN payloads. The result is reshaped to `[2, 2, hidden]`.
+
+Backward requires the caller to supply the same upstream rows `g0, g1, g2, g3`
+on both ranks. Rank 0 writes `+0 + g1` to local row 2 (global row 2). Rank 1
+writes `(+0 + g0) + g2` to its own local row 2 (global row 6). Both ignore
+`g3`. Each rank keeps its own gradient shard. There is no backward collective.
+
+### Local kernels and accumulation order
 
 The registry selects a concrete operator. Each constructor supplies its family
 and local kernels to the shared `VocabParallelEmbeddingOp`.
@@ -199,28 +214,45 @@ calls `lookup_local` and combines the rows across TP ranks. The outer
 For backward, the autograd function saves the local IDs, the matching
 `reduce_local_grad_weight` implementation and a `LocalWeightSpec`. Its
 `local_vocab_size`, `hidden_size` and `dtype` let the backend allocate the
-weight gradient without saving the table itself.
+weight gradient without saving the table itself. Both backends start at positive
+zero, add the contributions to each row in flattened token order in FP32 and
+cast once to the weight dtype. Reordering the input can change the result.
+
+The PyTorch reference groups equal IDs with a stable sort, then schedules
+independent groups by length. For groups of sizes `[2, 2, 5]`, it processes
+the first two occurrences of all three groups together. Only the last group
+needs the next three iterations. The scheduling sort can break ties freely
+because each group writes to a different weight row.
 
 The Triton forward reads the local shard using its strides. Backward stably
 sorts local ids and uses the original token positions to read gradients directly.
 Only the first position of each owned id in the sorted list writes its gradient
-tile.
+tile. The Triton program reads the first row directly. For a repeated ID, it
+checks the last ID of the next eight rows. If it matches, the stable sort
+guarantees that all eight belong to this ID. The program can load their
+positions and gradients together, then add each row to the same FP32 accumulator
+in the original order. It handles any remaining rows one at a time. This avoids
+rounding a separate subtotal for each group of eight. For example, 18 matches
+require the first row, two eight-row windows and one final row.
+
+### Validation and benchmarks
 
 Run the partition checks and TP=1 and TP=2 parity tests from the repository root.
 
 ```bash
-python -m pytest -q tests/contracts/operators/test_embedding_contract.py \
-  tests/distributed/tp/test_vocab_parallel_embedding.py
+python -m pytest -q -rs tests/contracts/operators/test_embedding_contract.py \
+  tests/distributed/tp/test_vocab_parallel_embedding.py \
+  tests/benchmarks/test_vocab_parallel_embedding_benchmark.py
 ```
 
 The two-device tests select NCCL/RCCL on CUDA/ROCm and MCCL on MUSA. To benchmark
-the full Qwen shape on two Hopper devices, run:
+the full Qwen shape on two CUDA or ROCm devices, run
 
 ```bash
 torchrun --standalone --nproc-per-node=2 -m benchmarks.distributed.benchmark_vocab_parallel_embedding \
-  --device cuda --dtype bfloat16 float32 --vocab-size 248320 --hidden-size 2048 \
+  --device cuda --backend triton --dtype bfloat16 float32 --vocab-size 248320 --hidden-size 2048 \
   --tokens 1 32 256 2048 8192 --modes forward backward forward_backward \
-  --warmup 30 --iterations 100 --output artifacts/vocab-embedding-tp2.json
+  --seed 642 --warmup 30 --iterations 100 --output artifacts/vocab-embedding-tp2.json
 ```
 
 ROCm and MUSA default to PyTorch. To compare the shared Triton candidate with
@@ -233,6 +265,21 @@ and standard deviation, and the maximum extra allocated bytes across ranks.
 The ratio is PyTorch reference latency divided by selected-backend latency for
 the same shards and inputs. When dispatch selects that reference, the benchmark
 reports its timing once and a ratio of 1.
+
+By default the benchmark samples uniformly over the vocabulary. To exercise
+skew, add `--hot-id-fraction 0.5` to assign half the input positions (rounded
+down) to global ID 0, with the rest drawn uniformly from the other IDs. All
+ranks see the same shuffled sequence. With `--hot-id-fraction 1`, only the rank
+that owns ID 0 has contributions. The JSON records the requested fraction and
+each case's actual `id_zero_count`. With a fixed seed, shape and dtype, changing
+the ID distribution leaves the upstream gradients unchanged.
+
+```bash
+torchrun --standalone --nproc-per-node=2 -m benchmarks.distributed.benchmark_vocab_parallel_embedding \
+  --device cuda --backend triton --dtype bfloat16 --vocab-size 248320 --hidden-size 2048 \
+  --tokens 1024 --hot-id-fraction 0.5 --modes backward forward_backward \
+  --seed 642 --warmup 3 --iterations 10 --output artifacts/vocab-embedding-hot-tp2.json
+```
 
 ## Dense embedding limitations
 

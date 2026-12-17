@@ -130,6 +130,25 @@ def _partition_vocab(vocab_size: int, num_shards: int) -> EmbeddingShardingSpec:
     )
 
 
+def _sample_ids(
+    tokens: int,
+    vocab_size: int,
+    generator: torch.Generator,
+    hot_id_fraction: float | None,
+) -> torch.Tensor:
+    """Optionally reserve a fixed share of positions for global ID 0 on every TP rank."""
+    if hot_id_fraction is None:
+        return torch.randint(vocab_size, (tokens,), generator=generator)
+
+    hot_count = int(tokens * hot_id_fraction)
+    if hot_count == tokens:
+        return torch.zeros(tokens, dtype=torch.int64)
+    ids = torch.randint(1, vocab_size, (tokens,), generator=generator)
+    hot_positions = torch.randperm(tokens, generator=generator)[:hot_count]
+    ids[hot_positions] = 0
+    return ids
+
+
 def _benchmark(args, device, tp_group):
     """Allocate this TP rank's weight and benchmark every provider on the same partition."""
     rank = 0 if tp_group is None else dist.get_rank(tp_group)
@@ -146,6 +165,9 @@ def _benchmark(args, device, tp_group):
         selected = TritonVocabParallelEmbeddingOp()
     ops = {reference.family: reference, selected.family: selected}
     kwargs = {"sharding": sharding, "tp_group": tp_group}
+    distribution = (
+        "uniform" if args.hot_id_fraction is None else f"hot_id_fraction={args.hot_id_fraction}"
+    )
     results = []
     for dtype_name in args.dtype:
         dtype = _DTYPES[dtype_name]
@@ -158,9 +180,14 @@ def _benchmark(args, device, tp_group):
             requires_grad=True,
         )
         for tokens in args.tokens:
-            gen = torch.Generator().manual_seed(args.seed)
-            ids = torch.randint(args.vocab_size, (tokens,), generator=gen).to(device)
-            dy = torch.randn(tokens, args.hidden_size, generator=gen).to(device, dtype)
+            # Keep gradients identical when shuffling the hot ID positions or
+            # switching between a uniform distribution and a single repeated ID.
+            id_generator = torch.Generator().manual_seed(args.seed)
+            grad_generator = torch.Generator().manual_seed(args.seed + 1)
+            ids = _sample_ids(tokens, args.vocab_size, id_generator, args.hot_id_fraction)
+            id_zero_count = int((ids == 0).sum())
+            ids = ids.to(device)
+            dy = torch.randn(tokens, args.hidden_size, generator=grad_generator).to(device, dtype)
             parity = _check_parity(reference, selected, ids, weight, dy, kwargs)
             for mode in args.modes:
                 steps = {
@@ -175,6 +202,7 @@ def _benchmark(args, device, tp_group):
                         {
                             "dtype": dtype_name,
                             "tokens": tokens,
+                            "id_zero_count": id_zero_count,
                             "mode": mode,
                             "parity": parity,
                             "providers": timings,
@@ -182,7 +210,8 @@ def _benchmark(args, device, tp_group):
                         }
                     )
                     print(
-                        f"tp={world} {dtype_name} T={tokens} {mode}: pytorch_ms={base:.3f} "
+                        f"tp={world} {dtype_name} T={tokens} {distribution} {mode}: "
+                        f"pytorch_ms={base:.3f} "
                         f"selected_ms={actual:.3f} pytorch_over_selected={base / actual:.3f}x",
                         flush=True,
                     )
@@ -192,6 +221,7 @@ def _benchmark(args, device, tp_group):
             "tp": world,
             "selected": selected.family,
             "vocab_size": args.vocab_size,
+            "hot_id_fraction": args.hot_id_fraction,
             "hidden_size": args.hidden_size,
             "seed": args.seed,
             "warmup": args.warmup,
@@ -213,6 +243,11 @@ def main():
     parser.add_argument("--hidden-size", type=int, default=128)
     parser.add_argument("--tokens", type=int, nargs="+", default=[512])
     parser.add_argument(
+        "--hot-id-fraction",
+        type=float,
+        help="Fraction of positions assigned to ID 0 (rounded down). Default: uniform IDs.",
+    )
+    parser.add_argument(
         "--modes",
         nargs="+",
         choices=("forward", "backward", "forward_backward"),
@@ -228,6 +263,11 @@ def main():
         parser.error("tokens, hidden-size and iterations must be positive; warmup must be >= 0")
     if args.vocab_size < launch_size:
         parser.error("vocab-size must cover at least one row per rank")
+    if args.hot_id_fraction is not None:
+        if not 0 <= args.hot_id_fraction <= 1:
+            parser.error("hot-id-fraction must be between 0 and 1")
+        if args.vocab_size == 1 and args.hot_id_fraction < 1:
+            parser.error("hot-id-fraction below 1 requires at least two vocabulary rows")
     if args.backend == "triton" and args.device == "cpu":
         parser.error("the Triton backend requires an accelerator")
     if args.device == "musa" and not is_musa_available():
