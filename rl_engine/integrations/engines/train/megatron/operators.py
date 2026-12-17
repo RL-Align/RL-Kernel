@@ -647,7 +647,11 @@ class MegatronLogpOperator:
                 "triton_used": torch.version.hip is not None,
                 "provider": dict(getattr(result, "provenance", {})),
                 "linear_logp": dict(self._linear_logp.provenance),
-                "logits_materialized": False,
+                "logits_materialized": bool(
+                    dict(getattr(result, "provenance", {}))
+                    .get("execution", {})
+                    .get("logits_materialized", False)
+                ),
             }
             return result
         if strict:

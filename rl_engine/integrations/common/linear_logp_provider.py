@@ -289,10 +289,14 @@ def _is_identity_temperature(value: Any) -> bool:
 
 
 def _metric_entropy_tile_width(metadata: Mapping[str, Any], padded_vocab_size: int) -> int | None:
-    configured = metadata.get("num_vocab_tiles", os.getenv("RL_KERNEL_LOGPROB_NUM_VOCAB_TILES"))
+    configured = metadata.get("num_vocab_tiles")
+    if configured is None:
+        configured = os.getenv("RL_KERNEL_LOGPROB_NUM_VOCAB_TILES")
     if configured is None or configured == "":
         return None
-    tiles = _tile_count(metadata, padded_vocab_size)
+    # Re-validate through _tile_count with the resolved value so an explicit
+    # metadata None falls back to the environment instead of the 64-tile default.
+    tiles = _tile_count({"num_vocab_tiles": configured}, padded_vocab_size)
     return max(1, padded_vocab_size // tiles)
 
 
@@ -308,9 +312,11 @@ def _metric_entropy_from_strict_lse(
 ) -> torch.Tensor:
     """Compute metric-only entropy without re-running selected-logp/LSE.
 
-    With ``tile_width`` unset the tiling partitions rank-local ``local_real``
-    columns, so least-significant bits of the metric entropy can differ across
-    TP layouts (metric-only, never a gradient effect).
+    Metric-only values are layout sensitive in two places: rank-local tiling
+    (``tile_width`` unset partitions ``local_real`` columns per rank) and the
+    rank-grouped partial summation (``gathered[0] + gathered[1:]``) can both
+    shift least-significant bits across TP layouts. This is metric-only and
+    never a gradient effect.
     """
 
     local_real = max(
@@ -498,13 +504,30 @@ def _score_structural_entropy(
     temperature: Any,
     tp_group: Any,
     with_entropy_grad: bool,
+    strict: bool = False,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
+    if not _is_identity_temperature(temperature):
+        if isinstance(temperature, torch.Tensor):
+            invalid_temperature = temperature.numel() == 0 or not bool((temperature > 0).all())
+        else:
+            invalid_temperature = float(temperature) <= 0
+        if invalid_temperature:
+            message = (
+                "structural entropy requires temperature > 0; got " f"temperature={temperature!r}"
+            )
+            if strict:
+                raise RuntimeError(message)
+            raise ValueError(message)
     source_logits = getattr(request, "logits", None) if local_logits is None else local_logits
     entropy_request = (
         request if local_logits is None else _WithLogitsRequest(request, source_logits)
     )
     if isinstance(source_logits, torch.Tensor) and not _is_identity_temperature(temperature):
-        entropy_request = _WithLogitsRequest(request, source_logits.float() / temperature)
+        scale = temperature
+        if isinstance(scale, torch.Tensor) and scale.ndim == 1:
+            # A per-row [T] temperature broadcasts as a [T, 1] column vector.
+            scale = scale.float().reshape(-1, 1)
+        entropy_request = _WithLogitsRequest(request, source_logits.float() / scale)
     contract, num_vocab_tiles = _contract_for_request(entropy_request)
     dispatch = kernel_registry.get_logprob_op(contract, requested_backend=BACKEND_ID)
     if dispatch.provenance["actual_backend"] != BACKEND_ID or dispatch.provenance["fallback"]:
@@ -667,6 +690,8 @@ def _score_structural_request(
         )
         entropy_provenance = {
             "backend_id": "rlkernel.strict-lse-metric-entropy.v1",
+            "entropy_logits_source": "materialized_local_logits",
+            "strict_entropy_logits": True,
             "logits_materialized": True,
             "strict_lse_reused": True,
             "with_entropy_grad": False,
@@ -675,18 +700,43 @@ def _score_structural_request(
         entropy = sparse_metric_entropy
         entropy_provenance = {
             "backend_id": "rlkernel.sparse-nucleus-metric-entropy.v1",
+            "entropy_logits_source": "sparse_nucleus_local_logits",
+            "strict_entropy_logits": True,
             "sparse_nucleus_reused": True,
             "with_entropy_grad": False,
         }
     elif with_entropy:
         entropy_logits = local_logits
         entropy_temperature = local_logits_temperature
+        request_logits = getattr(request, "logits", None)
         entropy_logits_source = (
             "materialized_local_logits" if local_logits is not None else "request_logits"
         )
-        if entropy_logits is None and not isinstance(
-            getattr(request, "logits", None), torch.Tensor
-        ):
+        if entropy_logits is None and isinstance(request_logits, torch.Tensor):
+            expected_shape = (hidden.size(0), projection.weight.size(0))
+            if (
+                request_logits.ndim != 2
+                or request_logits.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+                or tuple(request_logits.shape) != expected_shape
+            ):
+                message = (
+                    "supplied request.logits must be a 2-D "
+                    f"{expected_shape} bf16/f16/f32 tensor; got "
+                    f"{tuple(request_logits.shape)} {request_logits.dtype}"
+                )
+                if strict:
+                    raise RuntimeError(message)
+                raise LinearLogpProviderUnavailable(message)
+            if with_entropy_grad and not request_logits.requires_grad:
+                if strict:
+                    raise RuntimeError(
+                        "strict entropy gradient with supplied request.logits requires "
+                        "requires_grad=True; detached logits silently drop entropy gradients"
+                    )
+                raise LinearLogpProviderUnavailable(
+                    "supplied request.logits with with_entropy_grad requires requires_grad=True"
+                )
+        if entropy_logits is None and not isinstance(request_logits, torch.Tensor):
             # Recomputing entropy logits here would run an untracked eager
             # F.linear GEMM whose backward also skips the TP all-reduce, so
             # TP>1 entropy gradients would silently be 1/TP wrong.
@@ -713,6 +763,7 @@ def _score_structural_request(
             temperature=entropy_temperature,
             tp_group=tp_group,
             with_entropy_grad=with_entropy_grad,
+            strict=strict,
         )
         entropy_provenance = {
             **entropy_provenance,
@@ -756,6 +807,10 @@ def _provider_impl(
         strict = linear_logp_strict_enabled()
     context = getattr(request, "context", None)
     hidden = getattr(context, "hidden", None)
+    if not isinstance(hidden, torch.Tensor):
+        # Mirror MegatronLogpOperator: a structural request may carry its own
+        # hidden states when it does not expose a context object.
+        hidden = getattr(request, "hidden", None)
     if strict and not isinstance(hidden, torch.Tensor):
         raise RuntimeError("strict linear_logp request is missing structural context")
     if linear_logp is None and strict:

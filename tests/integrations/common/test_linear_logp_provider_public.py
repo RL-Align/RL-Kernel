@@ -507,7 +507,7 @@ def _check_dp_rank_entropy(rank, port, hip_version):
         monkeypatch.setattr(torch.version, "hip", hip_version)
         singleton_groups = [dist.new_group([member]) for member in range(2)]
         for group in (None, singleton_groups[rank]):
-            logits = torch.full((2, 2), float(rank), dtype=torch.bfloat16)
+            logits = torch.full((2, 2), float(rank), dtype=torch.bfloat16, requires_grad=True)
             request = _structural_request(
                 logits=logits,
                 tensor_parallel_group=group,
@@ -1112,7 +1112,7 @@ def test_strict_entropy_accepts_supplied_request_logits(monkeypatch):
     monkeypatch.setenv("RL_KERNEL_LOGP_CASE", "R/P")
     monkeypatch.setattr(common_provider, "_DEFAULT_STRICT_LINEAR_LOGP", _StructuralLinearLogp())
     request = _structural_request(
-        logits=torch.randn(2, 6),
+        logits=torch.randn(2, 6, requires_grad=True),
         with_entropy=True,
         with_entropy_grad=True,
         metadata={"num_vocab_tiles": 1},
@@ -1123,6 +1123,9 @@ def test_strict_entropy_accepts_supplied_request_logits(monkeypatch):
     entropy_provenance = result.provenance["execution"]["entropy"]
     assert entropy_provenance["entropy_logits_source"] == "request_logits"
     assert entropy_provenance["strict_entropy_logits"] is True
+    # The strict gradient path stays attached to the caller's supplied logits.
+    result.entropy.sum().backward()
+    assert request.logits.grad is not None
 
 
 def test_non_strict_hidden_entropy_labels_eager_provenance(monkeypatch):
@@ -1160,3 +1163,210 @@ def test_non_strict_tp2_hidden_entropy_grad_requests_caller_fallback():
     # must hand the request back to the caller's native provider in auto mode.
     with pytest.raises(common_provider.LinearLogpProviderUnavailable, match="TP all-reduce"):
         common_provider._provider_impl(request, linear_logp=_StructuralLinearLogp(), strict=False)
+
+
+@pytest.mark.parametrize("temperature", [0.0, -0.5], ids=["zero", "negative"])
+def test_strict_entropy_rejects_non_positive_scalar_temperature(monkeypatch, temperature):
+    monkeypatch.setenv("RL_KERNEL_LINEAR_LOGP_STRICT", "1")
+    monkeypatch.setenv("RL_KERNEL_LOGP_CASE", "R/P")
+    monkeypatch.setattr(common_provider, "_DEFAULT_STRICT_LINEAR_LOGP", _StructuralLinearLogp())
+    request = _structural_request(
+        logits=torch.randn(2, 6, requires_grad=True),
+        with_entropy=True,
+        with_entropy_grad=True,
+        temperature=temperature,
+        metadata={"num_vocab_tiles": 1},
+    )
+
+    with pytest.raises(RuntimeError, match="temperature > 0"):
+        common_provider.provider(request)
+
+
+def test_strict_entropy_rejects_a_non_positive_tensor_temperature(monkeypatch):
+    monkeypatch.setenv("RL_KERNEL_LINEAR_LOGP_STRICT", "1")
+    monkeypatch.setenv("RL_KERNEL_LOGP_CASE", "R/P")
+    monkeypatch.setattr(common_provider, "_DEFAULT_STRICT_LINEAR_LOGP", _StructuralLinearLogp())
+    request = _structural_request(
+        logits=torch.randn(2, 6, requires_grad=True),
+        with_entropy=True,
+        with_entropy_grad=True,
+        temperature=torch.tensor([0.5, 0.0]),
+        metadata={"num_vocab_tiles": 1},
+    )
+
+    with pytest.raises(RuntimeError, match="temperature > 0"):
+        common_provider.provider(request)
+
+
+def test_non_strict_entropy_rejects_non_positive_temperature_with_value_error(monkeypatch):
+    request = _structural_request(
+        logits=torch.randn(2, 6),
+        with_entropy=True,
+        with_entropy_grad=False,
+        temperature=0.0,
+        metadata={"num_vocab_tiles": 1},
+    )
+
+    with pytest.raises(ValueError, match="temperature > 0"):
+        common_provider._provider_impl(request, linear_logp=_StructuralLinearLogp(), strict=False)
+
+
+def test_strict_entropy_broadcasts_a_1d_tensor_temperature(monkeypatch):
+    monkeypatch.setenv("RL_KERNEL_LINEAR_LOGP_STRICT", "1")
+    monkeypatch.setenv("RL_KERNEL_LOGP_CASE", "R/P")
+    monkeypatch.setattr(common_provider, "_DEFAULT_STRICT_LINEAR_LOGP", _StructuralLinearLogp())
+    logits = torch.randn(2, 6)
+    request = _structural_request(
+        logits=logits,
+        with_entropy=True,
+        with_entropy_grad=False,
+        temperature=torch.tensor([0.5, 2.0]),
+        metadata={"num_vocab_tiles": 1},
+    )
+
+    result = common_provider.provider(request)
+
+    scale = torch.tensor([0.5, 2.0]).reshape(-1, 1)
+    probs = torch.log_softmax((logits.float() / scale)[:, :5], dim=-1)
+    expected = -(probs.exp() * probs).sum(dim=-1)
+    torch.testing.assert_close(result.entropy, expected)
+
+
+@pytest.mark.parametrize(
+    "logits",
+    [
+        torch.randn(3, 6, requires_grad=True),
+        torch.randn(2, 6, dtype=torch.float64, requires_grad=True),
+    ],
+    ids=["wrong-shape", "wrong-dtype"],
+)
+def test_supplied_entropy_logits_contract_violations_fail_closed(monkeypatch, logits):
+    monkeypatch.setenv("RL_KERNEL_LINEAR_LOGP_STRICT", "1")
+    monkeypatch.setenv("RL_KERNEL_LOGP_CASE", "R/P")
+    monkeypatch.setattr(common_provider, "_DEFAULT_STRICT_LINEAR_LOGP", _StructuralLinearLogp())
+    request = _structural_request(
+        logits=logits,
+        with_entropy=True,
+        with_entropy_grad=True,
+        metadata={"num_vocab_tiles": 1},
+    )
+
+    with pytest.raises(RuntimeError, match="supplied request.logits") as info:
+        common_provider.provider(request)
+    assert not isinstance(info.value, common_provider.LinearLogpProviderUnavailable)
+
+
+def test_strict_detached_supplied_entropy_logits_fail_closed(monkeypatch):
+    monkeypatch.setenv("RL_KERNEL_LINEAR_LOGP_STRICT", "1")
+    monkeypatch.setenv("RL_KERNEL_LOGP_CASE", "R/P")
+    monkeypatch.setattr(common_provider, "_DEFAULT_STRICT_LINEAR_LOGP", _StructuralLinearLogp())
+    request = _structural_request(
+        logits=torch.randn(2, 6),
+        with_entropy=True,
+        with_entropy_grad=True,
+        metadata={"num_vocab_tiles": 1},
+    )
+
+    with pytest.raises(RuntimeError, match="requires_grad=True") as info:
+        common_provider.provider(request)
+    assert not isinstance(info.value, common_provider.LinearLogpProviderUnavailable)
+
+
+def test_non_strict_detached_supplied_entropy_logits_stay_unavailable(monkeypatch):
+    request = _structural_request(
+        logits=torch.randn(2, 6),
+        with_entropy=True,
+        with_entropy_grad=True,
+        metadata={"num_vocab_tiles": 1},
+    )
+
+    with pytest.raises(common_provider.LinearLogpProviderUnavailable, match="requires_grad"):
+        common_provider._provider_impl(request, linear_logp=_StructuralLinearLogp(), strict=False)
+
+
+def test_empty_rl_kernel_mode_raises_on_the_resolver_and_policy(monkeypatch):
+    from rl_engine.runtime import policy as runtime_policy
+
+    monkeypatch.setenv("RL_KERNEL_LOGP_CASE", "R/P")
+    monkeypatch.delenv("RL_KERNEL_LINEAR_LOGP_STRICT", raising=False)
+    monkeypatch.delenv("VIME_RL_KERNEL_STRICT", raising=False)
+    monkeypatch.setenv("RL_KERNEL_MODE", "")
+
+    with pytest.raises(RuntimeError, match="RL_KERNEL_MODE must be one of"):
+        common_provider.linear_logp_strict_enabled()
+    with pytest.raises(RuntimeError, match="RL_KERNEL_MODE must be one of"):
+        runtime_policy.strict_contract_enabled()
+
+
+def test_unrecognized_linear_logp_strict_flag_disables_strictness_consistently(monkeypatch):
+    from rl_engine.runtime import policy as runtime_policy
+
+    monkeypatch.setenv("RL_KERNEL_LOGP_CASE", "R/P")
+    monkeypatch.delenv("RL_KERNEL_MODE", raising=False)
+    monkeypatch.delenv("VIME_RL_KERNEL_STRICT", raising=False)
+    monkeypatch.setenv("RL_KERNEL_LINEAR_LOGP_STRICT", "bogus")
+
+    assert common_provider.linear_logp_strict_enabled() is False
+    assert runtime_policy.strict_contract_enabled() is False
+
+
+@pytest.mark.parametrize("mode", ["strict", "audit", "auto", "off", None])
+@pytest.mark.parametrize(
+    ("linear_flag", "vime_flag"),
+    [(None, None), ("1", None), ("0", "1"), (None, "0")],
+)
+def test_policy_strict_contract_delegates_to_the_linear_logp_resolver(
+    monkeypatch, mode, linear_flag, vime_flag
+):
+    from rl_engine.runtime import policy as runtime_policy
+
+    monkeypatch.setenv("RL_KERNEL_LOGP_CASE", "R/P")
+    for name, value in (
+        ("RL_KERNEL_MODE", mode),
+        ("RL_KERNEL_LINEAR_LOGP_STRICT", linear_flag),
+        ("VIME_RL_KERNEL_STRICT", vime_flag),
+    ):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+
+    assert runtime_policy.strict_contract_enabled() is common_provider.linear_logp_strict_enabled()
+
+
+def test_megatron_operator_provenance_reflects_materialized_entropy(monkeypatch):
+    from rl_engine.integrations.engines.train.megatron import operators
+    from rl_engine.integrations.engines.train.megatron.operators import MegatronLogpOperator
+
+    monkeypatch.setenv("RL_KERNEL_LOGP_CASE", "R/P")
+    monkeypatch.delenv("RL_KERNEL_MODE", raising=False)
+    monkeypatch.delenv("RL_KERNEL_LINEAR_LOGP_STRICT", raising=False)
+    monkeypatch.delenv("VIME_RL_KERNEL_STRICT", raising=False)
+    monkeypatch.setattr(operators, "_require_nvidia_cuda", lambda *_args: None)
+    operator = MegatronLogpOperator(
+        common_provider._provider_impl,
+        linear_logp=_StructuralLinearLogp(),
+    )
+    request = _structural_request(
+        logits=torch.randn(2, 6),
+        with_entropy=True,
+        with_entropy_grad=False,
+        metadata={"num_vocab_tiles": 1},
+    )
+
+    result = operator(request)
+
+    assert result.provenance["execution"]["logits_materialized"] is True
+    assert operator.provenance["logits_materialized"] is True
+    assert operator.provenance["provider"]["execution"]["logits_materialized"] is True
+
+
+def test_metric_entropy_tile_width_env_fallback_and_explicit_metadata(monkeypatch):
+    monkeypatch.delenv("RL_KERNEL_LOGPROB_NUM_VOCAB_TILES", raising=False)
+
+    assert common_provider._metric_entropy_tile_width({}, 12) is None
+    assert common_provider._metric_entropy_tile_width({"num_vocab_tiles": 6}, 12) == 2
+    # Explicit metadata None must not shadow the environment variable.
+    assert common_provider._metric_entropy_tile_width({"num_vocab_tiles": None}, 12) is None
+    monkeypatch.setenv("RL_KERNEL_LOGPROB_NUM_VOCAB_TILES", "4")
+    assert common_provider._metric_entropy_tile_width({"num_vocab_tiles": None}, 12) == 3

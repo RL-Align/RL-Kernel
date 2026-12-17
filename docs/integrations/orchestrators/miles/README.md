@@ -77,9 +77,10 @@ resolver reads `RL_KERNEL_MODE`, `RL_KERNEL_LINEAR_LOGP_STRICT`, and the legacy
 `VIME_RL_KERNEL_STRICT` alias together with the active route in one committed read, so
 every entry point and every worker sees the same decision:
 
-1. `RL_KERNEL_MODE`: `strict` and `audit` force strictness, `off` disables it, and any
-   other value raises. Strictness still requires the RL-Kernel logp route (`R/P` or
-   `R/R`); the provider refuses a production Megatron logp route regardless.
+1. `RL_KERNEL_MODE`: `strict` and `audit` enforce strictness, `off` disables it, `auto`
+   delegates to the strict flags below, and any other value raises. Strictness still
+   requires the RL-Kernel logp route (`R/P` or `R/R`); the provider refuses a
+   production Megatron logp route regardless.
 2. With `RL_KERNEL_MODE` unset or `auto`, a non-empty `RL_KERNEL_LINEAR_LOGP_STRICT`
    decides: `1`, `true`, `yes`, `on` enable strictness and any other spelling disables
    it, matching the flag convention of `rl_engine.runtime.policy`.
@@ -91,4 +92,9 @@ mode a request without reusable `local_logits` or supplied `request.logits` fail
 with `RuntimeError`. Outside strict mode, `TP > 1` entropy-gradient requests without
 materialized logits raise `LinearLogpProviderUnavailable` so the caller's native provider
 takes over; TP-safe eager entropy fallbacks are labeled honestly in provenance with
-`entropy_logits_source: eager_f.linear` and `strict_entropy_logits: false`.
+`entropy_logits_source: eager_f.linear` and `strict_entropy_logits: false`. Vime runs
+must also pass `--linear-logp-provider-mode strict` end-to-end so Vime's outer `auto`
+wrapper cannot swallow strict provider exceptions. Metric-only tiled entropy
+(`_metric_entropy_from_strict_lse`) partitions across TP ranks and vocab tiles
+(`tile_width=None`), so its least-significant bits can vary across TP layouts with
+zero effect on gradients.
