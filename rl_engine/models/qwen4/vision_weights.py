@@ -154,7 +154,7 @@ def load_qwen4_vision_merger(
     frozen: bool = True,
     device: torch.device | str = "cpu",
     dtype: torch.dtype | None = torch.bfloat16,
-    linear_backend: LinearBackend = "pytorch",
+    linear_backend: LinearBackend = "det_gemm",
 ) -> Qwen4VisionPatchMerger:
     """Construct (or fill) the QW4-58 merger and load released weights."""
     constructed = module is None
@@ -181,9 +181,13 @@ def load_qwen4_vision_tower(
     frozen: bool = True,
     device: torch.device | str = "cpu",
     dtype: torch.dtype | None = torch.bfloat16,
-    linear_backend: LinearBackend = "pytorch",
+    linear_backend: LinearBackend = "det_gemm",
 ) -> Qwen4VisionTower:
-    """Construct (or fill) ViT+merger and load all ``model.visual.*`` weights."""
+    """Construct (or fill) ViT+merger and load all ``model.visual.*`` weights.
+
+    Default ``linear_backend`` is ``det_gemm``; pass ``"pytorch"`` for HF-gold /
+    CPU float32 fixtures.
+    """
     constructed = module is None
     tower = (
         module

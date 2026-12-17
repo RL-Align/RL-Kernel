@@ -53,7 +53,7 @@ def _official_vision_model(depth: int | None = None, dtype: torch.dtype = torch.
 
 def test_merger_random_weights_bitwise_vs_hf() -> None:
     torch.manual_seed(11)
-    ours = Qwen4VisionPatchMerger(frozen=True).eval()
+    ours = Qwen4VisionPatchMerger(frozen=True, linear_backend="pytorch").eval()
     hf = _official_vision_model(depth=1, dtype=torch.float32)
     missing, unexpected = hf.merger.load_state_dict(ours.state_dict(), strict=True)
     assert not missing and not unexpected
@@ -65,7 +65,7 @@ def test_merger_random_weights_bitwise_vs_hf() -> None:
 
 def test_tower_random_weights_pooler_bitwise_vs_hf() -> None:
     torch.manual_seed(12)
-    ours = Qwen4VisionTower(depth=2, frozen=True).eval()
+    ours = Qwen4VisionTower(depth=2, frozen=True, linear_backend="pytorch").eval()
     hf = _official_vision_model(depth=2, dtype=torch.float32)
     hf.load_state_dict(tower_state_dict_to_hf(ours.state_dict()), strict=True)
 
@@ -80,7 +80,7 @@ def test_tower_random_weights_pooler_bitwise_vs_hf() -> None:
 
 @pytest.mark.skipif(not HAS_WEIGHTS, reason="Qwen4 vision safetensors missing")
 def test_tower_real_weights_pooler_float32_bitwise() -> None:
-    ours = load_qwen4_vision_tower(UPSTREAM, frozen=True, device="cpu", dtype=torch.float32)
+    ours = load_qwen4_vision_tower(UPSTREAM, frozen=True, device="cpu", dtype=torch.float32, linear_backend="pytorch")
     hf = _official_vision_model(dtype=torch.float32)
     hf.load_state_dict(tower_state_dict_to_hf(ours.state_dict()), strict=True)
 
@@ -97,7 +97,7 @@ def test_tower_real_weights_pooler_float32_bitwise() -> None:
 @pytest.mark.skipif(not HAS_WEIGHTS, reason="Qwen4 vision safetensors missing")
 def test_merger_only_real_weights_bitwise_vs_hf() -> None:
     """QW4-58 claim core: merger-only module vs official HF.merger, real weights."""
-    ours = load_qwen4_vision_merger(UPSTREAM, frozen=True, device="cpu", dtype=torch.float32)
+    ours = load_qwen4_vision_merger(UPSTREAM, frozen=True, device="cpu", dtype=torch.float32, linear_backend="pytorch")
     hf = _official_vision_model(dtype=torch.float32)
     missing, unexpected = hf.merger.load_state_dict(ours.state_dict(), strict=True)
     assert not missing and not unexpected
@@ -109,7 +109,7 @@ def test_merger_only_real_weights_bitwise_vs_hf() -> None:
 def test_local_hf_reference_merger_matches_production() -> None:
     """Independent ``nn.Linear`` HF-faithful reference vs production merger."""
     torch.manual_seed(13)
-    ours = Qwen4VisionPatchMerger(frozen=True).eval()
+    ours = Qwen4VisionPatchMerger(frozen=True, linear_backend="pytorch").eval()
     ref = Qwen4HfVisionPatchMerger().eval()
     ref.load_state_dict(
         {
@@ -136,7 +136,7 @@ def test_multi_image_packed_tower_close_vs_hf() -> None:
     bitwise given identical features.
     """
     torch.manual_seed(14)
-    ours = Qwen4VisionTower(depth=1, frozen=True).eval()
+    ours = Qwen4VisionTower(depth=1, frozen=True, linear_backend="pytorch").eval()
     hf = _official_vision_model(depth=1, dtype=torch.float32)
     hf.load_state_dict(tower_state_dict_to_hf(ours.state_dict()), strict=True)
     ga = torch.tensor([[1, 4, 4]], dtype=torch.int64)
@@ -159,7 +159,7 @@ def test_multi_image_packed_tower_close_vs_hf() -> None:
 @pytest.mark.skipif(not HAS_WEIGHTS, reason="Qwen4 vision safetensors missing")
 def test_merger_only_real_weights_backward_vs_hf() -> None:
     """Trainable merger-only grads match official HF.merger (real weights)."""
-    ours = load_qwen4_vision_merger(UPSTREAM, frozen=False, device="cpu", dtype=torch.float32)
+    ours = load_qwen4_vision_merger(UPSTREAM, frozen=False, device="cpu", dtype=torch.float32, linear_backend="pytorch")
     ours.train()
     hf = _official_vision_model(dtype=torch.float32).train()
     hf.merger.load_state_dict(ours.state_dict(), strict=True)
@@ -186,7 +186,7 @@ def test_merger_only_real_weights_backward_vs_hf() -> None:
 def test_merger_backward_grads_match_hf(depth: int) -> None:
     """Trainable merger (+ shallow ViT) grads match official HF eager."""
     torch.manual_seed(20 + depth)
-    ours = Qwen4VisionTower(depth=depth, frozen=False).train()
+    ours = Qwen4VisionTower(depth=depth, frozen=False, linear_backend="pytorch").train()
     hf = _official_vision_model(depth=depth, dtype=torch.float32).train()
     hf.load_state_dict(tower_state_dict_to_hf(ours.state_dict()), strict=True)
 
@@ -224,7 +224,7 @@ def test_full_depth_frozen_vit_trainable_merger_bwd_vs_hf() -> None:
     Avoids full 27-layer ViT backward cost while still exercising the released
     depth with real weights into the QW4-58 projector.
     """
-    ours = load_qwen4_vision_tower(UPSTREAM, frozen=True, device="cpu", dtype=torch.float32)
+    ours = load_qwen4_vision_tower(UPSTREAM, frozen=True, device="cpu", dtype=torch.float32, linear_backend="pytorch")
     ours.apply_freeze_policy(vit_frozen=True, merger_frozen=False)
     ours.train()
     hf = _official_vision_model(dtype=torch.float32)

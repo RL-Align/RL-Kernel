@@ -30,6 +30,24 @@ UPSTREAM = Path(__file__).resolve().parents[3] / ".tmp_qwen4_upstream"
 HAS_WEIGHTS = (UPSTREAM / "model-00033-of-00033.safetensors").is_file()
 
 
+def _has_cuda_det_gemm() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    try:
+        from rl_engine.ops.gemm.det_gemm import DetGemmOp
+
+        return bool(getattr(DetGemmOp(), "has_hardware_op", False))
+    except Exception:
+        return False
+
+
+HAS_DET_GEMM = _has_cuda_det_gemm()
+REQUIRES_DET_GEMM = pytest.mark.skipif(
+    not HAS_DET_GEMM,
+    reason="CUDA DetGemmOp / compiled _C extension unavailable",
+)
+
+
 def test_merged_token_geometry() -> None:
     grid = torch.tensor([[1, 4, 4], [2, 2, 2]], dtype=torch.int32)
     # Frames: 4x4 → 4 tokens; then two 2x2 frames → 1+1 (not global 24//4).
@@ -50,7 +68,7 @@ def test_merged_token_count_matches_cu_seqlens_per_frame() -> None:
 
 
 def test_merger_freeze_policy_explicit() -> None:
-    merger = Qwen4VisionPatchMerger(frozen=True)
+    merger = Qwen4VisionPatchMerger(frozen=True, linear_backend="pytorch")
     assert merger.frozen_policy is True
     assert merger.training is False
     assert all(not p.requires_grad for p in merger.parameters())
@@ -62,7 +80,7 @@ def test_merger_freeze_policy_explicit() -> None:
 
 
 def test_tower_freeze_policy_freezes_vit_and_merger() -> None:
-    tower = Qwen4VisionTower(depth=1, frozen=True)
+    tower = Qwen4VisionTower(depth=1, frozen=True, linear_backend="pytorch")
     assert tower.frozen_policy is True
     assert tower.training is False
     assert tower.vit.frozen_policy is True
@@ -81,7 +99,7 @@ def test_tower_freeze_policy_freezes_vit_and_merger() -> None:
 
 def test_tower_component_freeze_independent() -> None:
     """ViT can stay frozen while merger trains (and the reverse)."""
-    tower = Qwen4VisionTower(depth=1, frozen=True)
+    tower = Qwen4VisionTower(depth=1, frozen=True, linear_backend="pytorch")
     tower.apply_freeze_policy(vit_frozen=True, merger_frozen=False)
     assert tower.vit.frozen_policy is True
     assert tower.vit.training is False
@@ -102,22 +120,24 @@ def test_tower_component_freeze_independent() -> None:
     assert all(not p.requires_grad for p in tower.merger.parameters())
 
 
-def test_default_merger_linear_backend_is_pytorch_for_hf_contract() -> None:
+def test_default_merger_linear_backend_is_det_gemm_for_strict_path() -> None:
     merger = Qwen4VisionPatchMerger(frozen=True)
-    assert merger.linear_backend == "pytorch"
+    assert merger.linear_backend == "det_gemm"
     linears = [m for m in merger.modules() if isinstance(m, Qwen4VisionLinear)]
-    assert linears and all(m.backend == "pytorch" for m in linears)
+    assert linears and all(m.backend == "det_gemm" for m in linears)
+    gold = Qwen4VisionPatchMerger(frozen=True, linear_backend="pytorch")
+    assert gold.linear_backend == "pytorch"
 
 
 def test_merger_rejects_bad_token_count() -> None:
-    merger = Qwen4VisionPatchMerger(frozen=True)
+    merger = Qwen4VisionPatchMerger(frozen=True, linear_backend="pytorch")
     with pytest.raises(ValueError, match="not divisible"):
         merger(torch.randn(3, 1152))
 
 
 def test_merger_forward_shape_and_grad() -> None:
     torch.manual_seed(0)
-    merger = Qwen4VisionPatchMerger(frozen=False)
+    merger = Qwen4VisionPatchMerger(frozen=False, linear_backend="pytorch")
     x = torch.randn(16, 1152, requires_grad=True)
     y = merger(x)
     assert y.shape == (4, 2048)
@@ -129,7 +149,7 @@ def test_merger_forward_shape_and_grad() -> None:
 
 def test_tower_composes_vit_and_merger_shapes() -> None:
     torch.manual_seed(1)
-    tower = Qwen4VisionTower(depth=1, frozen=True)
+    tower = Qwen4VisionTower(depth=1, frozen=True, linear_backend="pytorch")
     grid = torch.tensor([[1, 4, 4]], dtype=torch.int32)
     pixels = make_synthetic_pixel_values(grid, dtype=torch.float32)
     out = tower(pixels, grid)
@@ -141,7 +161,7 @@ def test_tower_composes_vit_and_merger_shapes() -> None:
 def test_tower_video_temporal_frames_through_merger() -> None:
     """T=2 grid: per-frame merge units land in merged_cu_seqlens and pooler length."""
     torch.manual_seed(4)
-    tower = Qwen4VisionTower(depth=1, frozen=True).eval()
+    tower = Qwen4VisionTower(depth=1, frozen=True, linear_backend="pytorch").eval()
     grid = torch.tensor([[2, 4, 4]], dtype=torch.int32)  # two frames × 16 patches
     pixels = make_synthetic_pixel_values(grid, dtype=torch.float32)
     with torch.no_grad():
@@ -152,17 +172,10 @@ def test_tower_video_temporal_frames_through_merger() -> None:
     assert torch.isfinite(out.pooler_output).all()
 
 
-def test_tower_packing_pre_merger_bitwise_and_pooler_shapes() -> None:
-    """Pre-merger packing stays bitwise; pooled GEMM is batch-size sensitive.
-
-    HF ``merger`` runs one dense GEMM over the full packed token list, so
-    slicing a multi-image pack is not bitwise-equal to running each image
-    alone (row GEMM kernel choice / accum order). QW4-58 therefore gates
-    packing bitwise on ``last_hidden_state`` and only checks pooler shapes /
-    finiteness here; pooler bitwise vs HF is covered on a single pack.
-    """
+def test_tower_packing_pooler_bitwise_packed_equals_per_image() -> None:
+    """Packed pooler tokens must equal per-image pooler (LLM-consumed features)."""
     torch.manual_seed(2)
-    tower = Qwen4VisionTower(depth=1, frozen=True).eval()
+    tower = Qwen4VisionTower(depth=1, frozen=True, linear_backend="pytorch").eval()
     ga = torch.tensor([[1, 4, 4]], dtype=torch.int32)
     gb = torch.tensor([[1, 2, 2]], dtype=torch.int32)
     pa = make_synthetic_pixel_values(ga, dtype=torch.float32)
@@ -174,13 +187,20 @@ def test_tower_packing_pre_merger_bitwise_and_pooler_shapes() -> None:
     assert torch.equal(packed.last_hidden_state[:16], a.last_hidden_state)
     assert torch.equal(packed.last_hidden_state[16:], b.last_hidden_state)
     assert packed.pooler_output.shape == (5, 2048)
-    assert torch.isfinite(packed.pooler_output).all()
+    assert torch.equal(packed.pooler_output[:4], a.pooler_output)
+    assert torch.equal(packed.pooler_output[4:], b.pooler_output)
     assert packed.merged_cu_seqlens.tolist() == [0, 4, 5]
 
 
 @pytest.mark.skipif(not HAS_WEIGHTS, reason="Qwen4 vision safetensors missing")
 def test_load_merger_real_weights_shape() -> None:
-    merger = load_qwen4_vision_merger(UPSTREAM, frozen=True, device="cpu", dtype=torch.float32)
+    merger = load_qwen4_vision_merger(
+        UPSTREAM,
+        frozen=True,
+        device="cpu",
+        dtype=torch.float32,
+        linear_backend="pytorch",
+    )
     y = merger(torch.randn(16, 1152, dtype=torch.float32))
     assert y.shape == (4, 2048)
     assert torch.isfinite(y).all()
@@ -197,7 +217,13 @@ def test_load_merger_reads_only_merger_keys() -> None:
 
 @pytest.mark.skipif(not HAS_WEIGHTS, reason="Qwen4 vision safetensors missing")
 def test_load_tower_real_weights_shapes() -> None:
-    tower = load_qwen4_vision_tower(UPSTREAM, frozen=True, device="cpu", dtype=torch.float32)
+    tower = load_qwen4_vision_tower(
+        UPSTREAM,
+        frozen=True,
+        device="cpu",
+        dtype=torch.float32,
+        linear_backend="pytorch",
+    )
     grid = torch.tensor([[1, 4, 4]], dtype=torch.int32)
     pixels = make_synthetic_pixel_values(grid, dtype=torch.float32)
     with torch.no_grad():
@@ -209,9 +235,13 @@ def test_load_tower_real_weights_shapes() -> None:
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU required")
 @pytest.mark.skipif(not HAS_WEIGHTS, reason="Qwen4 vision safetensors missing")
 def test_gpu_tower_real_weights_forward_and_shapes() -> None:
-    """CUDA track smoke: real-weight tower forward on GPU."""
+    """CUDA track smoke: real-weight tower forward on GPU (pytorch float32 path)."""
     tower = load_qwen4_vision_tower(
-        UPSTREAM, frozen=True, device="cuda", dtype=torch.float32
+        UPSTREAM,
+        frozen=True,
+        device="cuda",
+        dtype=torch.float32,
+        linear_backend="pytorch",
     )
     grid = torch.tensor([[1, 4, 4]], dtype=torch.int32, device="cuda")
     pixels = make_synthetic_pixel_values(grid, dtype=torch.float32, device="cuda")
@@ -236,9 +266,11 @@ def _k_tree_gemm_bf16(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return reduce_range(0, a.size(1))
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for det-GEMM path")
+@REQUIRES_DET_GEMM
 def test_merger_det_gemm_fc_shapes_match_k_tree_and_backend() -> None:
-    """Merger fc1 (4608→4608) and fc2 (4608→2048) match det-GEMM / K-tree gold."""
+    """Merger fc1 (4608→4608) and fc2 (4608→2048) match DetGemmOp.linear / K-tree."""
+    from rl_engine.ops.gemm.det_gemm import DetGemmOp
+
     torch.manual_seed(42)
     for in_f, out_f in ((4608, 4608), (4608, 2048)):
         linear = Qwen4VisionLinear(in_f, out_f, bias=True, backend="det_gemm")
@@ -247,32 +279,21 @@ def test_merger_det_gemm_fc_shapes_match_k_tree_and_backend() -> None:
         weight_t = linear.weight.t().contiguous()
         with torch.no_grad():
             got = linear(x)
-            try:
-                from rl_engine.ops.gemm.det_gemm import DetGemmOp
-
-                backend = DetGemmOp()
-            except Exception:
-                from rl_engine.backends.shared.triton.gemm.det_gemm import (
-                    TritonDetGemmOp,
-                )
-
-                backend = TritonDetGemmOp()
-            via_op = backend(x, weight_t) + linear.bias
+            backend = DetGemmOp()
+            via_op = backend.linear(x, linear.weight) + linear.bias
             via_tree = _k_tree_gemm_bf16(x, weight_t) + linear.bias
         assert torch.equal(got, via_op), (in_f, out_f)
         assert torch.equal(got, via_tree), (in_f, out_f)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for det-GEMM path")
+@REQUIRES_DET_GEMM
 def test_merger_det_gemm_backend_smoke_and_dual_contract() -> None:
-    """Optional WS1 path: merger linears can use det-GEMM (BF16 CUDA)."""
+    """Strict default is det-GEMM; pytorch remains a distinct HF-gold contract."""
     torch.manual_seed(8)
     pt = Qwen4VisionPatchMerger(frozen=True, linear_backend="pytorch").to(
         device="cuda", dtype=torch.bfloat16
     )
-    det = Qwen4VisionPatchMerger(frozen=True, linear_backend="det_gemm").to(
-        device="cuda", dtype=torch.bfloat16
-    )
+    det = Qwen4VisionPatchMerger(frozen=True).to(device="cuda", dtype=torch.bfloat16)
     det.load_state_dict(pt.state_dict())
     x = torch.randn(16, 1152, device="cuda", dtype=torch.bfloat16)
     with torch.no_grad():
@@ -280,11 +301,10 @@ def test_merger_det_gemm_backend_smoke_and_dual_contract() -> None:
         out_det = det(x)
     assert out_pt.shape == out_det.shape == (4, 2048)
     assert torch.isfinite(out_det.float()).all()
-    # Dual contract: det-GEMM tree ≠ default pytorch GEMM at BF16.
     assert not torch.equal(out_pt, out_det)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for det-GEMM path")
+@REQUIRES_DET_GEMM
 @pytest.mark.skipif(not HAS_WEIGHTS, reason="Qwen4 vision safetensors missing")
 def test_merger_det_gemm_real_weights_bf16_forward() -> None:
     """Released BF16 merger weights + det-GEMM forward finiteness on CUDA."""
@@ -293,7 +313,6 @@ def test_merger_det_gemm_real_weights_bf16_forward() -> None:
         frozen=True,
         device="cuda",
         dtype=torch.bfloat16,
-        linear_backend="det_gemm",
     )
     assert merger.linear_backend == "det_gemm"
     x = torch.randn(16, 1152, device="cuda", dtype=torch.bfloat16)
@@ -316,7 +335,9 @@ def test_rocm_track_smoke_or_inconclusive() -> None:
             "ROCm track: torch.version.hip is set but no HIP/CUDA device is "
             "available; refuse a vacuous pass without a smoke forward."
         )
-    merger = Qwen4VisionPatchMerger(frozen=True).to(device="cuda", dtype=torch.bfloat16)
+    merger = Qwen4VisionPatchMerger(frozen=True, linear_backend="pytorch").to(
+        device="cuda", dtype=torch.bfloat16
+    )
     x = torch.randn(16, 1152, device="cuda", dtype=torch.bfloat16)
     with torch.no_grad():
         y = merger(x)

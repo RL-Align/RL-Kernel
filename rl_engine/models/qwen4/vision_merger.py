@@ -30,14 +30,20 @@ from rl_engine.models.qwen4.vision_vit import (
 
 
 class Qwen4VisionPatchMerger(nn.Module):
-    """2×2 spatial merge projector: H → out_hidden (default 1152 → 2048)."""
+    """2×2 spatial merge projector: H → out_hidden (default 1152 → 2048).
+
+    Strict default is ``linear_backend="det_gemm"``. Pass ``"pytorch"`` only for
+    the HF-eager gold path. When ``grid_thw`` is provided, each temporal frame is
+    projected alone so packed == per-image bitwise (LLM-consumed pooler tokens
+    must not depend on how many images share a ViT batch).
+    """
 
     def __init__(
         self,
         spec: Qwen4VisionSpec | None = None,
         *,
         frozen: bool = True,
-        linear_backend: LinearBackend = "pytorch",
+        linear_backend: LinearBackend = "det_gemm",
         use_postshuffle_norm: bool = False,
     ) -> None:
         super().__init__()
@@ -48,6 +54,8 @@ class Qwen4VisionPatchMerger(nn.Module):
                 "QW4-58 pins use_postshuffle_norm=False (released Qwen4-35B-A3B); "
                 "post-shuffle LN is a deepstack-only path"
             )
+        if linear_backend not in ("pytorch", "det_gemm"):
+            raise ValueError(f"unsupported linear backend {linear_backend!r}")
         self.use_postshuffle_norm = False
         self.linear_backend: LinearBackend = linear_backend
         merge_hidden = self.spec.hidden_size * self.spec.spatial_merge_unit
@@ -72,9 +80,27 @@ class Qwen4VisionPatchMerger(nn.Module):
         for parameter in self.parameters():
             parameter.requires_grad = not self.frozen_policy
 
-    def forward(self, hidden_states: Tensor) -> Tensor:
-        """Project packed pre-merger tokens ``[N, H]`` → ``[N/4, out_hidden]``."""
+    def _project_contiguous(self, hidden_states: Tensor) -> Tensor:
         unit = self.spec.spatial_merge_unit
+        n_tokens = int(hidden_states.shape[0])
+        if n_tokens % unit != 0:
+            raise ValueError(
+                f"token count {n_tokens} not divisible by spatial_merge_unit={unit}"
+            )
+        # Norm per token at H, then pack 2×2 neighbors into 4H (HF order).
+        x = self.norm(hidden_states).view(-1, self.merge_hidden_size)
+        return self.linear_fc2(self.act_fn(self.linear_fc1(x)))
+
+    def forward(
+        self,
+        hidden_states: Tensor,
+        grid_thw: Tensor | None = None,
+    ) -> Tensor:
+        """Project packed pre-merger tokens ``[N, H]`` → ``[N/4, out_hidden]``.
+
+        Pass ``grid_thw`` for packed multi-image / multi-frame inputs so each
+        frame is projected alone (packed == per-image bitwise).
+        """
         if hidden_states.ndim != 2:
             raise ValueError(
                 f"expected packed [N, H] features, got shape {tuple(hidden_states.shape)}"
@@ -84,13 +110,23 @@ class Qwen4VisionPatchMerger(nn.Module):
             raise ValueError(
                 f"expected hidden {self.spec.hidden_size}, got {hidden}"
             )
-        if n_tokens % unit != 0:
+        if grid_thw is None:
+            return self._project_contiguous(hidden_states)
+
+        seqlens = _per_frame_pre_merger_seqlens(
+            grid_thw, spatial_merge_size=self.spec.spatial_merge_size
+        )
+        lengths = [int(x) for x in seqlens.tolist()]
+        if sum(lengths) != n_tokens:
             raise ValueError(
-                f"token count {n_tokens} not divisible by spatial_merge_unit={unit}"
+                f"grid_thw frame lengths {lengths} sum to {sum(lengths)} but "
+                f"hidden_states has {n_tokens} tokens"
             )
-        # Norm per token at H, then pack 2×2 neighbors into 4H (HF order).
-        x = self.norm(hidden_states).view(-1, self.merge_hidden_size)
-        return self.linear_fc2(self.act_fn(self.linear_fc1(x)))
+        pieces = [
+            self._project_contiguous(chunk)
+            for chunk in torch.split(hidden_states, lengths, dim=0)
+        ]
+        return torch.cat(pieces, dim=0)
 
 
 def _per_frame_pre_merger_seqlens(
@@ -154,7 +190,7 @@ class Qwen4VisionTower(nn.Module):
         spec: Qwen4VisionSpec | None = None,
         *,
         frozen: bool = True,
-        linear_backend: LinearBackend = "pytorch",
+        linear_backend: LinearBackend = "det_gemm",
         depth: int | None = None,
         vit: Qwen4VisionViT | None = None,
         merger: Qwen4VisionPatchMerger | None = None,
@@ -204,7 +240,8 @@ class Qwen4VisionTower(nn.Module):
 
     def forward(self, pixel_values: Tensor, grid_thw: Tensor) -> Qwen4VisionTowerOutput:
         vit_out: Qwen4VisionVitOutput = self.vit(pixel_values, grid_thw)
-        pooled = self.merger(vit_out.last_hidden_state)
+        # Pass grid_thw so merger projects per frame (packed == per-image).
+        pooled = self.merger(vit_out.last_hidden_state, grid_thw=grid_thw)
         return Qwen4VisionTowerOutput(
             last_hidden_state=vit_out.last_hidden_state,
             pooler_output=pooled,

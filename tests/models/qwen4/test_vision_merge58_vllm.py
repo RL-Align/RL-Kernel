@@ -92,7 +92,7 @@ def test_vllm_merger_pin_and_tp1_contract_documented() -> None:
 def test_identical_features_match_vllm_tp1_reference() -> None:
     """Claim gate: same ViT features → merger output matches vLLM TP=1 math."""
     torch.manual_seed(7)
-    ours = Qwen4VisionPatchMerger(frozen=True).eval()
+    ours = Qwen4VisionPatchMerger(frozen=True, linear_backend="pytorch").eval()
     vllm_ref = Qwen3VllmVisionPatchMergerTP1().eval()
     # Shared dense weights (Column/RowParallel @ TP=1 ≡ nn.Linear).
     vllm_ref.load_state_dict(
@@ -113,7 +113,7 @@ def test_identical_features_match_vllm_tp1_reference() -> None:
 
 @pytest.mark.skipif(not HAS_WEIGHTS, reason="Qwen4 vision safetensors missing")
 def test_identical_features_real_weights_match_vllm_tp1_reference() -> None:
-    ours = load_qwen4_vision_merger(UPSTREAM, frozen=True, device="cpu", dtype=torch.float32)
+    ours = load_qwen4_vision_merger(UPSTREAM, frozen=True, device="cpu", dtype=torch.float32, linear_backend="pytorch")
     vllm_ref = Qwen3VllmVisionPatchMergerTP1().eval()
     vllm_ref.load_state_dict(
         {
