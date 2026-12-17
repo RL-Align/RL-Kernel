@@ -5,6 +5,7 @@
 
 import torch
 import triton
+import triton.language as tl
 
 from rl_engine.backends.shared.triton.gemm.det_gemm import _det_gemm_fp32_kernel
 from rl_engine.reference.logprob.softcap_linear_logp import (
@@ -15,12 +16,48 @@ from rl_engine.reference.logprob.softcap_linear_logp import (
 )
 
 
-def _bf16_gemm(a, b, out=None):
+@triton.jit
+def _fold_hidden_kernel(roots, dst, size, ORDER: tl.constexpr, BLOCK: tl.constexpr):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = offsets < size
+    acc = tl.full((BLOCK,), 0.0, tl.float32)
+    # A horizontal sum or a rank-local pre-sum changes the global WS1 order.
+    for i in tl.static_range(len(ORDER)):
+        term = tl.load(roots + ORDER[i] * size + offsets, valid, other=0.0)
+        acc = acc + term
+    tl.store(dst + offsets, acc, valid)
+
+
+def _fold_hidden(roots, dst, order):
+    """Fold complete FP32 products into independent rows, then cast just once."""
+    _fold_hidden_kernel[(triton.cdiv(dst.numel(), 256),)](
+        roots, dst, dst.numel(), order, 256, enable_fp_fusion=False
+    )
+
+
+def _bf16_gemm(a, b, out=None, *, initial=None, accumulate=False, hidden_root=False):
     """Use BF16 tensor cores with FP32 accumulation and an optional final output cast."""
     m, k = a.shape
     n = b.size(1)
+    if initial is not None and (
+        initial.shape != (m, n)
+        or initial.dtype != torch.float32
+        or not initial.is_contiguous()
+        or initial.device != a.device
+        or out is not None
+    ):
+        raise ValueError("expected a contiguous FP32 GEMM accumulator")
+    if accumulate and (out is None or out.dtype != torch.float32 or initial is not None):
+        raise ValueError("row-block addition requires an FP32 destination and a fresh GEMM")
     # Write the completed dW tile in wider contiguous strips; keep the same K order.
-    block_n = 64 if out is None else 128
+    block_n = 64 if out is None or out.dtype == torch.float32 else 128
+    # On SM90 narrow output tiles give even one row enough concurrent CTAs.
+    # Pair consecutive K loads only when there is no extra masked MMA.
+    wide_k = hidden_root and k % 64 == 0 and n == 6656 and not torch.version.hip
+    if wide_k:
+        block_n = 32
+    if accumulate and torch.version.hip:
+        return out.add_(_bf16_gemm(a, b))
     if out is None:
         out = torch.empty((m, n), device=a.device, dtype=torch.float32)
     _det_gemm_fp32_kernel[(triton.cdiv(m, 64), triton.cdiv(n, block_n))](
@@ -35,9 +72,66 @@ def _bf16_gemm(a, b, out=None):
         *out.stride(),
         BLOCK_M=64,
         BLOCK_N=block_n,
-        BLOCK_K=32,
+        BLOCK_K=64 if wide_k else 32,
         PROMOTE_INPUTS=False,
+        initial_ptr=initial,
+        ADD_OUTPUT=accumulate,
         enable_fp_fusion=False,
+    )
+    return out
+
+
+@triton.jit
+def _two_block_dw_kernel(
+    dx, x, out, V, D, N, ROWS: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr
+):
+    # Keep each 256-row product independent, including a possibly tiny tail.
+    # Fuse the FP32 addition and BF16 store without materializing FP32 [V,D].
+    i = tl.program_id(0) * BM + tl.arange(0, BM)
+    j = tl.program_id(1) * BN + tl.arange(0, BN)
+    k = tl.arange(0, 32)
+    result = tl.zeros((BM, BN), tl.float32)
+    for block in tl.static_range(2):
+        acc = tl.zeros((BM, BN), tl.float32)
+        end = tl.minimum(N, (block + 1) * ROWS)
+        for step in range(block * (ROWS // 32), tl.cdiv(end, 32)):
+            r = step * 32 + k
+            a = tl.load(
+                dx + i[:, None] + r[None, :] * V, (i[:, None] < V) & (r[None, :] < end), 0.0
+            )
+            b = tl.load(x + r[:, None] * D + j[None, :], (r[:, None] < end) & (j[None, :] < D), 0.0)
+            acc = tl.dot(a, b, acc, input_precision="ieee")
+        if block == 0:
+            result = acc
+        else:
+            result = tl.inline_asm_elementwise(
+                "add.rn.f32 $0, $1, $2;",
+                constraints="=f,f,f",
+                args=[result, acc],
+                dtype=tl.float32,
+                is_pure=True,
+                pack=1,
+            )
+    tl.store(out + i[:, None] * D + j[None, :], result, (i[:, None] < V) & (j[None, :] < D))
+
+
+def _cached_dw(dx, x, out):
+    """One final BF16 write. Only the two-block SM90 path needs a special epilogue."""
+    n, v = dx.shape
+    d = x.size(1)
+    if n <= ROW_TILE:
+        return _bf16_gemm(dx.t(), x, out=out)
+    if not (
+        n <= 2 * ROW_TILE
+        and dx.is_contiguous()
+        and x.is_contiguous()
+        and out.is_contiguous()
+        and out.shape == (v, d)
+        and x.size(0) == n
+    ):
+        raise ValueError("expected two contiguous dW row blocks")
+    _two_block_dw_kernel[(triton.cdiv(v, 64), triton.cdiv(d, 128))](
+        dx, x, out, v, d, n, ROW_TILE, 64, 128, enable_fp_fusion=False
     )
     return out
 

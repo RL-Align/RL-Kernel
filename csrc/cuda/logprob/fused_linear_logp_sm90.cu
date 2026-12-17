@@ -1991,7 +1991,7 @@ constexpr int SS_WARPS = 4;
 constexpr int SS_WG_THREADS = SS_WARPS * 32;
 constexpr int SS_WARP_M = SS_BM / SS_WARPS;
 constexpr int SS_M_TILES = SS_WARP_M / MMA_M;
-constexpr int SS_N_TILES = SS_BN / MMA_N;
+constexpr int SS_N_TILES = SS_TILE_V / MMA_N;
 constexpr int SS_K_TILES = BK / MMA_K;
 constexpr int SS_KK_GROUPS = BK / 32;
 constexpr int SS_STAGES = STAGES;
@@ -2007,6 +2007,7 @@ __global__ void fused_softcap_linear_logp_sm90_kernel(
     float *__restrict__ part_max,
     float *__restrict__ part_sum,
     float *__restrict__ part_zt,
+    nv_bfloat16 *__restrict__ projection,
     int N,
     int D,
     int V,
@@ -2025,7 +2026,7 @@ __global__ void fused_softcap_linear_logp_sm90_kernel(
     extern __shared__ __align__(1024) char smem[];
     nv_bfloat16 *sH = reinterpret_cast<nv_bfloat16 *>(smem);
     nv_bfloat16 *sW = sH + SS_STAGES * SS_BM * BK;
-    float *sLogits = reinterpret_cast<float *>(sW + SS_STAGES * SS_BN * BK);
+    float *sLogits = reinterpret_cast<float *>(sW + SS_STAGES * SS_TILE_V * BK);
     int *mbar_base = reinterpret_cast<int *>(sLogits + SS_BM * SS_TILE_V);
 
     const uint64_t sH_base_tma = __cvta_generic_to_shared(sH);
@@ -2045,7 +2046,7 @@ __global__ void fused_softcap_linear_logp_sm90_kernel(
     }
     __syncthreads();
 
-    const uint32_t tile_bytes = (SS_BM * BK + SS_BN * BK) * sizeof(nv_bfloat16);
+    const uint32_t tile_bytes = (SS_BM * BK + SS_TILE_V * BK) * sizeof(nv_bfloat16);
 
     auto issue_load = [&](int k, int col_sub) {
         const int buf = k % SS_STAGES;
@@ -2053,7 +2054,7 @@ __global__ void fused_softcap_linear_logp_sm90_kernel(
         mbarrier_arrive_expect_tx(mbar[buf], tile_bytes);
         tma_2d_g2s(sH_base_tma + buf * SS_BM * BK * sizeof(nv_bfloat16), &h_tmap, k_off,
                    row_base, mbar[buf]);
-        tma_2d_g2s(sW_base_tma + buf * SS_BN * BK * sizeof(nv_bfloat16), &w_tmap, k_off,
+        tma_2d_g2s(sW_base_tma + buf * SS_TILE_V * BK * sizeof(nv_bfloat16), &w_tmap, k_off,
                    col_sub, mbar[buf]);
     };
 
@@ -2062,10 +2063,11 @@ __global__ void fused_softcap_linear_logp_sm90_kernel(
     for (int s = 0; s < SS_STAGES; ++s)
         phase[s] = 0;
 
-    for (int sub = 0; sub < 2; ++sub) {
-        const int col_sub = col_base + sub * SS_BN;
-        if (col_sub >= V)
-            break;
+    // Share each hidden TMA load across both halves. Only widen the GEMM;
+    // each column keeps its original ascending K chain and the fold below
+    // still visits two independent 64-column subtiles in order.
+    {
+        const int col_sub = col_base;
 
         float acc[SS_M_TILES][SS_N_TILES][4];
 #pragma unroll
@@ -2089,7 +2091,7 @@ __global__ void fused_softcap_linear_logp_sm90_kernel(
             __syncthreads();
 
             const uint32_t sH_buf = sH_base + buf * SS_BM * BK * sizeof(nv_bfloat16);
-            const uint32_t sW_buf = sW_base + buf * SS_BN * BK * sizeof(nv_bfloat16);
+            const uint32_t sW_buf = sW_base + buf * SS_TILE_V * BK * sizeof(nv_bfloat16);
 
             uint32_t A[SS_M_TILES][SS_K_TILES][4];
 #pragma unroll
@@ -2130,10 +2132,10 @@ __global__ void fused_softcap_linear_logp_sm90_kernel(
 #pragma unroll
             for (int n = 0; n < SS_N_TILES; ++n) {
                 const int col = n * MMA_N + (lane % 4) * 2;
-                sLogits[row * SS_TILE_V + sub * SS_BN + col + 0] = acc[mi][n][0];
-                sLogits[row * SS_TILE_V + sub * SS_BN + col + 1] = acc[mi][n][1];
-                sLogits[(row + 8) * SS_TILE_V + sub * SS_BN + col + 0] = acc[mi][n][2];
-                sLogits[(row + 8) * SS_TILE_V + sub * SS_BN + col + 1] = acc[mi][n][3];
+                sLogits[row * SS_TILE_V + col + 0] = acc[mi][n][0];
+                sLogits[row * SS_TILE_V + col + 1] = acc[mi][n][1];
+                sLogits[(row + 8) * SS_TILE_V + col + 0] = acc[mi][n][2];
+                sLogits[(row + 8) * SS_TILE_V + col + 1] = acc[mi][n][3];
             }
         }
         __syncthreads();
@@ -2164,7 +2166,10 @@ __global__ void fused_softcap_linear_logp_sm90_kernel(
                     if (bias != nullptr)
                         val = __fadd_rn(val, bias[col]);
                     // Match the model's BF16 stores after projection and each epilogue op.
-                    val = __bfloat162float(__float2bfloat16_rn(val));
+                    const auto rounded = __float2bfloat16_rn(val);
+                    if (projection != nullptr)
+                        projection[static_cast<int64_t>(row_index) * V + col] = rounded;
+                    val = __bfloat162float(rounded);
                     val = __bfloat162float(__float2bfloat16_rn(__fmul_rn(val, output_multiplier)));
                     val = __bfloat162float(__float2bfloat16_rn(__fdiv_rn(val, softcap)));
                     val = __bfloat162float(__float2bfloat16_rn(tanhf(val)));
@@ -2217,14 +2222,16 @@ __global__ void fused_softcap_linear_logp_sm90_merge_kernel(
     float *__restrict__ out_value,
     float *__restrict__ out_lse,
     int N,
-    int n_tiles) {
+    int n_tiles,
+    int64_t tile_stride) {
     const int r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= N)
         return;
 
     float M = -CUDART_INF_F;
+    #pragma unroll 16
     for (int tile = 0; tile < n_tiles; ++tile)
-        M = fmaxf(M, part_max[static_cast<int64_t>(tile) * N + r]);
+        M = fmaxf(M, part_max[tile * tile_stride + r]);
 
     if (M == -CUDART_INF_F) {
         out_value[r] = -CUDART_INF_F;
@@ -2234,8 +2241,9 @@ __global__ void fused_softcap_linear_logp_sm90_merge_kernel(
 
     float other_sum = 0.0f;
     float Z = 0.0f;
+    #pragma unroll 16
     for (int tile = 0; tile < n_tiles; ++tile) {
-        const int64_t index = static_cast<int64_t>(tile) * N + r;
+        const int64_t index = tile * tile_stride + r;
         other_sum = __fadd_rn(other_sum,
                               __fmul_rn(part_sum[index], expf(__fsub_rn(part_max[index], M))));
         Z = __fadd_rn(Z, part_zt[index]);
@@ -2244,6 +2252,57 @@ __global__ void fused_softcap_linear_logp_sm90_merge_kernel(
     out_value[r] = other_sum == 0.0f ? 0.0f
                                      : -log1pf(__fmul_rn(other_sum, expf(__fsub_rn(M, Z))));
     out_lse[r] = __fadd_rn(M, logf(__fadd_rn(other_sum, expf(__fsub_rn(Z, M)))));
+}
+
+// WS2 transports interleaved planes. A CTA stages one row in parallel.
+// Only the independent exp/product terms may be reordered. The max and
+// both sums still walk the real tiles left to right, with explicit rounding.
+constexpr int SS_MERGE_TILES = 2048;
+__global__ void softcap_packed_merge_kernel(
+    const float* __restrict__ maxima, const float* __restrict__ sums,
+    const float* __restrict__ targets, float* __restrict__ logp, float* __restrict__ lse,
+    int tiles, int stride) {
+    __shared__ float m[SS_MERGE_TILES];
+    __shared__ float2 terms[SS_MERGE_TILES];
+    __shared__ float row_max;
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    for (int t = tid; t < tiles; t += blockDim.x) {
+        const int i = t * stride + row;
+        m[t] = maxima[i];
+        terms[t] = make_float2(sums[i], targets[i]);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float v = -CUDART_INF_F;
+#pragma unroll 16
+        for (int t = 0; t < tiles; ++t)
+            v = fmaxf(v, m[t]);
+        row_max = v;
+    }
+    __syncthreads();
+    const float M = row_max;
+    if (M == -CUDART_INF_F) {
+        if (tid == 0) {
+            logp[row] = M;
+            lse[row] = M;
+        }
+        return;
+    }
+    for (int t = tid; t < tiles; t += blockDim.x)
+        terms[t].x = __fmul_rn(terms[t].x, expf(__fsub_rn(m[t], M)));
+    __syncthreads();
+    if (tid == 0) {
+        float other = 0.0f, z = 0.0f;
+#pragma unroll 16
+        for (int t = 0; t < tiles; ++t) {
+            other = __fadd_rn(other, terms[t].x);
+            z = __fadd_rn(z, terms[t].y);
+        }
+        logp[row] = other == 0.0f ? 0.0f
+            : -log1pf(__fmul_rn(other, expf(__fsub_rn(M, z))));
+        lse[row] = __fadd_rn(M, logf(__fadd_rn(other, expf(__fsub_rn(z, M)))));
+    }
 }
 
 } // namespace
@@ -2436,13 +2495,54 @@ std::vector<torch::Tensor> fused_linear_logp_sm90_forward(torch::Tensor hidden,
                                                 temperature, return_logits, real_vocab_size);
 }
 
+// WS2 supplies the same partials in global tile order after transport.
+std::vector<torch::Tensor> merge_softcap_linear_logp_sm90(
+    torch::Tensor part_max, torch::Tensor part_sum, torch::Tensor part_zt) {
+    TORCH_CHECK(part_max.is_cuda() && part_max.dim() == 2 && part_max.size(0) > 0 &&
+                part_max.size(0) <= 65535 && part_max.size(1) <= INT_MAX - 256,
+                "expected [tiles, tokens] on CUDA");
+    c10::cuda::CUDAGuard device_guard(part_max.device());
+    for (const auto& part : {part_max, part_sum, part_zt}) {
+        TORCH_CHECK(part.device() == part_max.device() && part.sizes() == part_max.sizes() &&
+                    part.scalar_type() == at::kFloat && part.stride(1) == 1 &&
+                    part.stride(0) == part_max.stride(0) &&
+                    (part.stride(0) == part.size(1) || part.stride(0) == 3 * part.size(1) ||
+                     part.numel() == 0),
+                    "expected matching planar or interleaved FP32 partials");
+    }
+    const int N = part_max.size(1);
+    const int n_tiles = part_max.size(0);
+    auto out_value = torch::empty({N}, part_max.options());
+    auto out_lse = torch::empty_like(out_value);
+    if (N == 0) return {out_value, out_lse};
+    if (N <= 320 && part_max.stride(0) == 3 * N && n_tiles >= 1024 &&
+        n_tiles <= SS_MERGE_TILES) {
+        softcap_packed_merge_kernel<<<N, 128, 0, at::cuda::getCurrentCUDAStream()>>>(
+            part_max.data_ptr<float>(), part_sum.data_ptr<float>(), part_zt.data_ptr<float>(),
+            out_value.data_ptr<float>(), out_lse.data_ptr<float>(), n_tiles, 3 * N);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        return {out_value, out_lse};
+    }
+    const int merge_threads = 256;
+    const int merge_blocks = (N + merge_threads - 1) / merge_threads;
+    fused_softcap_linear_logp_sm90_merge_kernel<<<merge_blocks, merge_threads, 0,
+                                                   at::cuda::getCurrentCUDAStream()>>>(
+        part_max.data_ptr<float>(), part_sum.data_ptr<float>(), part_zt.data_ptr<float>(),
+        out_value.data_ptr<float>(), out_lse.data_ptr<float>(), N, n_tiles, part_max.stride(0));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {out_value, out_lse};
+}
+
 // Soft-capped Muse LM-head forward. hidden [N,D] bf16, weight [V,D] bf16,
 // target [N] int32/int64, optional bias [V] f32. Returns (logp [N] f32,
 // lse [N] f32). The forward emits per-canonical-128-tile partials and merges
 // them in ascending tile order; the softcap is applied before every fold.
 std::vector<torch::Tensor> fused_softcap_linear_logp_sm90_forward(
     torch::Tensor hidden, torch::Tensor weight, torch::Tensor target,
-    torch::optional<torch::Tensor> bias, double output_multiplier, double softcap) {
+    torch::optional<torch::Tensor> bias, double output_multiplier, double softcap, bool partials_only,
+    bool save_projection) {
+    TORCH_CHECK(!save_projection || (partials_only && !bias.has_value()),
+                "projection cache requires bias-free shard partials");
 #if defined(RL_KERNEL_USE_FAST_MATH)
     TORCH_CHECK(false, "softcap LM-head was built with fast math; rebuild with KERNEL_ALIGN_USE_FAST_MATH=0");
 #endif
@@ -2480,10 +2580,19 @@ std::vector<torch::Tensor> fused_softcap_linear_logp_sm90_forward(
         TORCH_CHECK(bias->is_floating_point(), "bias must have a floating dtype");
     }
     auto opts_f = hidden.options().dtype(torch::kFloat);
-    auto out_value = torch::empty({N}, opts_f);
-    auto out_lse = torch::empty({N}, opts_f);
-    if (N == 0)
-        return {out_value, out_lse};
+    const int n_tiles = (V + SS_TILE_V - 1) / SS_TILE_V;
+    torch::Tensor projection;
+    if (save_projection)
+        projection = torch::empty({N, V}, hidden.options());
+    if (N == 0) {
+        if (save_projection)
+            return {torch::empty({n_tiles, 0}, opts_f), torch::empty({n_tiles, 0}, opts_f),
+                    torch::empty({n_tiles, 0}, opts_f), projection};
+        if (partials_only)
+            return {torch::empty({n_tiles, 0}, opts_f), torch::empty({n_tiles, 0}, opts_f),
+                    torch::empty({n_tiles, 0}, opts_f)};
+        return {torch::empty({0}, opts_f), torch::empty({0}, opts_f)};
+    }
 
     TORCH_CHECK(hidden.is_contiguous() && weight.is_contiguous(), "inputs must be contiguous");
     TORCH_CHECK(reinterpret_cast<uintptr_t>(hidden.data_ptr()) % 16 == 0 &&
@@ -2491,10 +2600,13 @@ std::vector<torch::Tensor> fused_softcap_linear_logp_sm90_forward(
                 "TMA inputs require 16-byte-aligned storage");
 
     // Validate before narrowing: an int64 id may wrap into the valid int32 range.
-    const int64_t target_min = target.min().item<int64_t>();
-    const int64_t target_max = target.max().item<int64_t>();
-    TORCH_CHECK(target_min >= 0 && target_max < V,
-                "target_ids out of range: expected [0, ", V - 1, "], got [", target_min, ", ",
+    // A single target is both extrema. Read it once without reducing twice.
+    const int64_t target_min = N == 1 ? target.item<int64_t>() : target.min().item<int64_t>();
+    const int64_t target_max = N == 1 ? target_min : target.max().item<int64_t>();
+    // WS2 uses -1 only after checking the global id, on non-owning ranks.
+    const int min_id = partials_only ? -1 : 0;
+    TORCH_CHECK(target_min >= min_id && target_max < V,
+                "target_ids out of range: expected [", min_id, ", ", V - 1, "], got [", target_min, ", ",
                 target_max, "]");
 
     auto target_i = target.to(torch::kInt32).contiguous();
@@ -2515,14 +2627,13 @@ std::vector<torch::Tensor> fused_softcap_linear_logp_sm90_forward(
         SS_BM, BK);
     init_tensor_map_noswizzle(
         &w_tmap, reinterpret_cast<const nv_bfloat16 *>(weight.data_ptr<at::BFloat16>()), V, D,
-        SS_BN, BK);
+        SS_TILE_V, BK);
 
-    const int n_tiles = (V + SS_TILE_V - 1) / SS_TILE_V;
     auto part_max = torch::empty({n_tiles, N}, opts_f);
     auto part_sum = torch::empty({n_tiles, N}, opts_f);
     auto part_zt = torch::empty({n_tiles, N}, opts_f);
 
-    const int smem = SS_STAGES * (SS_BM * BK + SS_BN * BK) * sizeof(nv_bfloat16) +
+    const int smem = SS_STAGES * (SS_BM * BK + SS_TILE_V * BK) * sizeof(nv_bfloat16) +
                      (SS_BM * SS_TILE_V) * sizeof(float) + SS_STAGES * 8;
     if (smem > 48 * 1024) {
         C10_CUDA_CHECK(cudaFuncSetAttribute(fused_softcap_linear_logp_sm90_kernel,
@@ -2533,18 +2644,17 @@ std::vector<torch::Tensor> fused_softcap_linear_logp_sm90_forward(
     fused_softcap_linear_logp_sm90_kernel<<<grid, SS_WG_THREADS, smem,
                                            at::cuda::getCurrentCUDAStream()>>>(
         h_tmap, w_tmap, target_i.data_ptr<int>(), bias_ptr, part_max.data_ptr<float>(),
-        part_sum.data_ptr<float>(), part_zt.data_ptr<float>(), N, D, V,
+        part_sum.data_ptr<float>(), part_zt.data_ptr<float>(),
+        save_projection ? reinterpret_cast<nv_bfloat16 *>(projection.data_ptr<at::BFloat16>()) : nullptr,
+        N, D, V,
         static_cast<float>(output_multiplier), static_cast<float>(softcap));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 
-    const int merge_threads = 256;
-    const int merge_blocks = (N + merge_threads - 1) / merge_threads;
-    fused_softcap_linear_logp_sm90_merge_kernel<<<merge_blocks, merge_threads, 0,
-                                                   at::cuda::getCurrentCUDAStream()>>>(
-        part_max.data_ptr<float>(), part_sum.data_ptr<float>(), part_zt.data_ptr<float>(),
-        out_value.data_ptr<float>(), out_lse.data_ptr<float>(), N, n_tiles);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    return {out_value, out_lse};
+    if (save_projection)
+        return {part_max, part_sum, part_zt, projection};
+    if (partials_only)
+        return {part_max, part_sum, part_zt};
+    return merge_softcap_linear_logp_sm90(part_max, part_sum, part_zt);
 }
 
 // Vocab-parallel local-shard forward. Target ids stay in global-vocab

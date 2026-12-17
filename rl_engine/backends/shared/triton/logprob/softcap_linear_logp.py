@@ -70,6 +70,7 @@ def _softcap_partial_kernel(
     BLOCK_D: tl.constexpr,
     TILE_V: tl.constexpr,
     SUBTILES: tl.constexpr,
+    projection_ptr=None,
 ):
     pid = tl.program_id(0)
     tile = tl.program_id(1)
@@ -109,6 +110,12 @@ def _softcap_partial_kernel(
 
         # Five BF16 stores in the pinned model; float32 remains the arithmetic accumulator.
         projected = acc.to(tl.bfloat16).to(tl.float32)
+        if projection_ptr is not None:
+            tl.store(
+                projection_ptr + rows[:, None] * V + vcols[None, :],
+                projected,
+                mask=row_mask[:, None] & vmask[None, :],
+            )
         scaled = (projected * multiplier).to(tl.bfloat16).to(tl.float32)
         normalized = tl.div_rn(scaled, cap).to(tl.bfloat16).to(tl.float32)
         squashed = libdevice.tanh(normalized).to(tl.bfloat16).to(tl.float32)
@@ -138,6 +145,7 @@ def _softcap_merge_kernel(
     lse_ptr,
     N,
     n_tiles,
+    tile_stride,
     BLOCK_N: tl.constexpr,
 ):
     pid = tl.program_id(0)
@@ -146,11 +154,11 @@ def _softcap_merge_kernel(
     rows64 = rows.to(tl.int64)
 
     global_max = tl.full((BLOCK_N,), float("-inf"), tl.float32)
-    for tile in tl.range(0, n_tiles, loop_unroll_factor=4):
+    for tile in tl.range(0, n_tiles, loop_unroll_factor=16):
         global_max = tl.maximum(
             global_max,
             tl.load(
-                part_max_ptr + tl.cast(tile, tl.int64) * N + rows64,
+                part_max_ptr + tl.cast(tile, tl.int64) * tile_stride + rows64,
                 mask=row_mask,
                 other=float("-inf"),
             ),
@@ -158,8 +166,8 @@ def _softcap_merge_kernel(
 
     other_sum = tl.zeros((BLOCK_N,), tl.float32)
     target_z = tl.zeros((BLOCK_N,), tl.float32)
-    for tile in tl.range(0, n_tiles, loop_unroll_factor=4):
-        base = rows64 + tl.cast(tile, tl.int64) * N
+    for tile in tl.range(0, n_tiles, loop_unroll_factor=16):
+        base = rows64 + tl.cast(tile, tl.int64) * tile_stride
         pm = tl.load(part_max_ptr + base, mask=row_mask, other=float("-inf"))
         ps = tl.load(part_sum_ptr + base, mask=row_mask, other=0.0)
         pz = tl.load(part_zt_ptr + base, mask=row_mask, other=0.0)
@@ -182,6 +190,8 @@ def triton_softcap_linear_logp_partials(
     *,
     cap: float,
     multiplier: float,
+    _shard_targets: bool = False,
+    _projections: list[torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     if hidden.device.type != "cuda":
         raise RuntimeError(
@@ -190,7 +200,9 @@ def triton_softcap_linear_logp_partials(
         )
     if hidden.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
         raise TypeError("Triton softcap_linear_logp requires bfloat16 hidden and weight")
-    multiplier, cap = _validate_shapes(hidden, weight, target_ids, bias, multiplier, cap)
+    multiplier, cap = _validate_shapes(
+        hidden, weight, target_ids, bias, multiplier, cap, check_target_range=not _shard_targets
+    )
     hidden_2d = hidden.reshape(-1, hidden.size(-1)).contiguous()
     weight_c = weight.contiguous() if hidden_2d.size(0) else weight
     target_1d = target_ids.reshape(-1).to(device=hidden_2d.device, dtype=torch.int64).contiguous()
@@ -201,6 +213,12 @@ def triton_softcap_linear_logp_partials(
     part_max = torch.empty((n_tiles, n), device=hidden_2d.device, dtype=torch.float32)
     part_sum = torch.empty((n_tiles, n), device=hidden_2d.device, dtype=torch.float32)
     part_zt = torch.empty((n_tiles, n), device=hidden_2d.device, dtype=torch.float32)
+    projection = None
+    if _projections is not None:
+        if bias is not None or not _shard_targets:
+            raise ValueError("projection cache requires bias-free shard partials")
+        projection = hidden_2d.new_empty((n, vocab))
+        _projections.append(projection)
     if n == 0:
         return part_max, part_sum, part_zt
     grid = (triton.cdiv(n, _BLOCK_N), n_tiles)
@@ -225,9 +243,19 @@ def triton_softcap_linear_logp_partials(
             HAS_BIAS=bias is not None,
             BLOCK_N=_BLOCK_N,
             BLOCK_V=_BLOCK_V,
-            BLOCK_D=_BLOCK_D,
+            # Two consecutive K steps in one load group. Keep a single FP32
+            # accumulator and the same 64-column statistical subtile.
+            BLOCK_D=(
+                64
+                if _shard_targets
+                and d == 6656
+                and not torch.version.hip
+                and torch.cuda.get_device_capability(hidden.device)[0] == 9
+                else _BLOCK_D
+            ),
             TILE_V=_TILE_V,
             SUBTILES=_SUBTILES,
+            projection_ptr=projection,
             enable_fp_fusion=False,
         )
     return part_max, part_sum, part_zt
@@ -246,14 +274,17 @@ def triton_merge_softcap_partials(
     for partial in (part_max, part_sum, part_zt):
         if partial.device != part_max.device or partial.dtype != torch.float32:
             raise ValueError("partials must share a GPU device and use float32")
-        if partial.device.type != "cuda" or not partial.is_contiguous():
-            raise ValueError("partials must be contiguous GPU tensors")
+        if partial.device.type != "cuda" or partial.stride() != part_max.stride():
+            raise ValueError("partials must have matching GPU layouts")
+    if n and part_max.stride() not in ((n, 1), (3 * n, 1)):
+        raise ValueError("expected planar or interleaved partials")
     logp = torch.empty(n, device=part_max.device, dtype=torch.float32)
     lse = torch.empty(n, device=part_max.device, dtype=torch.float32)
     if n == 0:
         return logp, lse
     with torch.cuda.device(part_max.device):
-        _softcap_merge_kernel[(triton.cdiv(n, _MERGE_BLOCK_N),)](
+        width = 32 if part_max.stride(0) == 3 * n else _MERGE_BLOCK_N
+        _softcap_merge_kernel[(triton.cdiv(n, width),)](
             part_max,
             part_sum,
             part_zt,
@@ -261,7 +292,9 @@ def triton_merge_softcap_partials(
             lse,
             n,
             n_tiles,
-            BLOCK_N=_MERGE_BLOCK_N,
+            part_max.stride(0),
+            BLOCK_N=width,
+            num_warps=1 if width == 32 else 4,
             enable_fp_fusion=False,
         )
     return logp, lse
