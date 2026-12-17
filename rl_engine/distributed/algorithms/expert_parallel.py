@@ -1989,14 +1989,13 @@ def reference_single_device_moe_forward(
     num_tokens, hidden_dim = hidden_states.shape
     top_k = topk_ids.shape[1]
     out_dtype = hidden_states.dtype if output_dtype is None else output_dtype
-    if num_tokens == 0:
-        return torch.empty((0, hidden_dim), dtype=out_dtype, device=hidden_states.device)
-
     if combine_order not in _SUPPORTED_COMBINE_ORDERS:
         raise EPPlanError(
             f"Unsupported combine_order {combine_order!r}; "
             f"expected one of {_SUPPORTED_COMBINE_ORDERS}"
         )
+    if num_tokens == 0:
+        return torch.empty((0, hidden_dim), dtype=out_dtype, device=hidden_states.device)
     resolved_mask = (
         torch.ones((num_tokens, top_k), dtype=torch.bool, device=hidden_states.device)
         if valid_mask is None
