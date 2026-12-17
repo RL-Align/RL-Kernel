@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import re
 from dataclasses import asdict, dataclass
@@ -14,6 +15,17 @@ import torch
 from rl_engine.contracts.numerical import ContractResolveError
 from rl_engine.contracts.profiles.precision.qwen4 import PrecisionPair
 from rl_engine.validation.common.logprob_drift import summarize_logprob_drift
+
+try:
+    from rl_engine.runtime.provenance.qwen4_trace import (
+        OperatorTraceRecord as _Qw402TraceRecord,
+    )
+    from rl_engine.runtime.provenance.qwen4_trace import (
+        hash_tensor as _qw402_hash_tensor,
+    )
+except ImportError:  # PR #1002 (QW4-02) not yet merged into test-qwen4-35b-a3b
+    _Qw402TraceRecord = None
+    _qw402_hash_tensor = None
 
 VALID_LAYER_TYPES = frozenset({"embedding", "gdn", "qsa", "ple", "output", "mtp", "vit"})
 _SELECTION_KEYS = ("route_replay", "qsa_selected_block", "kv_fp4_scale", "gdn_state")
@@ -28,6 +40,42 @@ _STATE_HASH_FIELDS = (
     "ple_conv_state_hash",
     "weight_hash",
 )
+_COMPARE_FIELDS = (*_STATE_HASH_FIELDS, *_EXECUTION_FIELDS)
+_REQUIRED_STR_FIELDS = (
+    "sublayer",
+    "tensor_role",
+    "requested_backend",
+    "actual_backend",
+    "kernel_id",
+    "tensor_hash",
+)
+_STATE_HASH_TO_COUNTER: dict[str, tuple[str, str | None]] = {
+    "route_replay_hash": ("route_replay", "route_mismatches"),
+    "qsa_selected_block_hash": ("qsa_selected_block", "block_selection_mismatches"),
+    "kv_fp4_scale_hash": ("kv_fp4_scale", None),
+    "gdn_state_hash": ("gdn_state", None),
+}
+_TRACE_REQUIRED_KEYS = (
+    "layer_id",
+    "layer_type",
+    "sublayer",
+    "tensor_role",
+    "requested_backend",
+    "actual_backend",
+    "kernel_id",
+    "fallback_used",
+    "tensor_hash",
+)
+_TRACE_OPTIONAL_KEYS = ("hc_stream", *_STATE_HASH_FIELDS, *_EXECUTION_FIELDS)
+_LOGPROB_FLOAT_FIELDS = (
+    "mismatch_rate",
+    "max_abs_diff",
+    "mean_abs_diff",
+    "p95_abs_diff",
+    "p99_abs_diff",
+    "k3_kl",
+    "pearson",
+)
 REQUIRED_STATE_HASHES_BY_LAYER_TYPE: dict[str, tuple[str, ...]] = {
     "gdn": ("gdn_state_hash",),
     "qsa": ("qsa_selected_block_hash", "kv_fp4_scale_hash"),
@@ -35,17 +83,92 @@ REQUIRED_STATE_HASHES_BY_LAYER_TYPE: dict[str, tuple[str, ...]] = {
 }
 
 
+def _is_non_empty_str(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _layer_bucket(
+    layer_acc: dict[tuple[int, str], dict[str, Any]], layer_id: int, layer_type: str
+) -> dict[str, Any]:
+    return layer_acc.setdefault(
+        (layer_id, layer_type),
+        {
+            "layer_id": layer_id,
+            "layer_type": layer_type,
+            "nodes_compared": 0,
+            "nodes_differ": 0,
+            "rollout_kernel_ids": set(),
+            "actor_kernel_ids": set(),
+            "route_mismatches": 0,
+            "block_selection_mismatches": 0,
+        },
+    )
+
+
+def _finalize_layers(layer_acc: dict[tuple[int, str], dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {
+            **row,
+            "rollout_kernel_ids": sorted(row["rollout_kernel_ids"]),
+            "actor_kernel_ids": sorted(row["actor_kernel_ids"]),
+        }
+        for _, row in sorted(layer_acc.items())
+    ]
+
+
 def tensor_sha256(tensor: torch.Tensor) -> str:
-    """Deterministic SHA256 digest over tensor dtype, shape, and raw contiguous bytes."""
-    flat = tensor.detach().contiguous().cpu().flatten()
+    """SHA256 digest compatible with QW4-02 (#1002) hash_tensor: JSON [dtype, shape]\\0 + bytes."""
+    if _qw402_hash_tensor is not None:
+        return _qw402_hash_tensor(tensor)
+    if not isinstance(tensor, torch.Tensor):
+        raise ValueError("tensor: expected a torch.Tensor")
+    x = tensor.detach().cpu()
+    meta = json.dumps(
+        [str(x.dtype), list(x.shape)], sort_keys=True, separators=(",", ":"), allow_nan=False
+    )
+    flat = x.resolve_conj().resolve_neg().contiguous().reshape(-1)
     if flat.numel() == 1 and flat.stride(0) != 1:
         flat = flat.clone(memory_format=torch.contiguous_format)
-    h = hashlib.sha256()
-    h.update(str(tensor.dtype).encode())
-    h.update(repr(tuple(tensor.shape)).encode())
+    h = hashlib.sha256(meta.encode() + b"\0")
     if flat.numel():
         h.update(memoryview(flat.view(torch.uint8).numpy()))
     return h.hexdigest()
+
+
+def hash_token_rows(tensor: torch.Tensor) -> list[str]:
+    """Per-token-row canonical hashes aligning [B, T, ...] (VeOmni) with [T, ...] (vLLM)."""
+    if not isinstance(tensor, torch.Tensor) or tensor.ndim < 2:
+        raise ValueError("hash_token_rows requires a torch.Tensor with ndim >= 2")
+    rows = (
+        tensor.detach()
+        .cpu()
+        .resolve_conj()
+        .resolve_neg()
+        .contiguous()
+        .reshape(-1, tensor.shape[-1])
+    )
+    if rows.shape[0] == 0:
+        return []
+    if _qw402_hash_tensor is not None:
+        return [_qw402_hash_tensor(rows[i]) for i in range(rows.shape[0])]
+    meta = json.dumps(
+        [str(rows.dtype), [rows.shape[1]]], sort_keys=True, separators=(",", ":"), allow_nan=False
+    )
+    prefix = hashlib.sha256(meta.encode() + b"\0")
+    if rows.shape[1] == 0:
+        return [prefix.hexdigest()] * rows.shape[0]
+    if rows.numel() == 1 and rows.stride(-1) != 1:
+        rows = rows.clone(memory_format=torch.contiguous_format)
+    mv = memoryview(rows.view(torch.uint8).numpy()).cast("B")
+    row_bytes = rows.shape[1] * rows.element_size()
+    copy_hash = prefix.copy
+    out: list[str] = []
+    append = out.append
+    for off in range(0, rows.shape[0] * row_bytes, row_bytes):
+        h = copy_hash()
+        h.update(mv[off : off + row_bytes])
+        append(h.hexdigest())
+    return out
 
 
 @dataclass(frozen=True)
@@ -81,30 +204,18 @@ class LayerTraceRecord:
             raise ValueError(f"unknown Qwen4 layer_type: {self.layer_type!r}")
         if type(self.fallback_used) is not bool:
             raise ValueError("fallback_used must be a boolean")
-        for field_name in (
-            "sublayer",
-            "tensor_role",
-            "requested_backend",
-            "actual_backend",
-            "kernel_id",
-            "tensor_hash",
-        ):
-            val = getattr(self, field_name)
-            if not isinstance(val, str) or not val.strip():
+        for field_name in _REQUIRED_STR_FIELDS:
+            if not _is_non_empty_str(getattr(self, field_name)):
                 raise ValueError(f"{field_name} must be a non-empty string")
         for name in _EXECUTION_FIELDS:
             value = getattr(self, name)
-            if value is not None and (not isinstance(value, str) or not value.strip()):
+            if value is not None and not _is_non_empty_str(value):
                 raise ValueError(f"{name} must be a non-empty string when provided")
         required = list(REQUIRED_STATE_HASHES_BY_LAYER_TYPE.get(self.layer_type, ()))
         sublayer_lower = self.sublayer.lower()
         if "moe" in sublayer_lower or "router" in sublayer_lower:
             required.append("route_replay_hash")
-        missing = [
-            f
-            for f in required
-            if not isinstance(getattr(self, f), str) or not getattr(self, f).strip()
-        ]
+        missing = [f for f in required if not _is_non_empty_str(getattr(self, f))]
         if missing:
             raise ValueError(
                 f"layer {self.layer_id} ({self.layer_type}/{self.sublayer}) missing required "
@@ -119,29 +230,13 @@ class LayerTraceRecord:
     def from_mapping(cls, data: LayerTraceRecord | Mapping[str, Any]) -> LayerTraceRecord:
         if isinstance(data, cls):
             return data
+        if _Qw402TraceRecord is not None and isinstance(data, _Qw402TraceRecord):
+            data = asdict(data)
         if not isinstance(data, Mapping):
             raise ValueError("trace record must be a mapping")
-        return cls(
-            layer_id=data["layer_id"],
-            layer_type=data["layer_type"],
-            sublayer=data["sublayer"],
-            hc_stream=data.get("hc_stream"),
-            tensor_role=data["tensor_role"],
-            requested_backend=data["requested_backend"],
-            actual_backend=data["actual_backend"],
-            kernel_id=data["kernel_id"],
-            fallback_used=data["fallback_used"],
-            tensor_hash=data["tensor_hash"],
-            route_replay_hash=data.get("route_replay_hash"),
-            qsa_selected_block_hash=data.get("qsa_selected_block_hash"),
-            kv_fp4_scale_hash=data.get("kv_fp4_scale_hash"),
-            gdn_state_hash=data.get("gdn_state_hash"),
-            ple_conv_state_hash=data.get("ple_conv_state_hash"),
-            weight_hash=data.get("weight_hash"),
-            accumulation_dtype=data.get("accumulation_dtype"),
-            schedule_id=data.get("schedule_id"),
-            split_policy=data.get("split_policy"),
-        )
+        kwargs = {k: data[k] for k in _TRACE_REQUIRED_KEYS}
+        kwargs.update({k: data.get(k) for k in _TRACE_OPTIONAL_KEYS})
+        return cls(**kwargs)
 
 
 @dataclass(frozen=True)
@@ -152,7 +247,8 @@ class WeightVersionMeta:
     actor_weight_version: int
     rollout_weight_version: int
     refit_acked: bool = False
-    weight_sha256: str | None = None
+    actor_weight_sha256: str | None = None
+    rollout_weight_sha256: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.trainer_mode, str):
@@ -167,8 +263,12 @@ class WeightVersionMeta:
             )
         if type(self.refit_acked) is not bool:
             raise ValueError(f"refit_acked must be a boolean, got {self.refit_acked!r}")
-        if self.weight_sha256 is not None and not isinstance(self.weight_sha256, str):
-            raise ValueError(f"weight_sha256 must be a string or None, got {self.weight_sha256!r}")
+        for name, val in (
+            ("actor_weight_sha256", self.actor_weight_sha256),
+            ("rollout_weight_sha256", self.rollout_weight_sha256),
+        ):
+            if val is not None and not isinstance(val, str):
+                raise ValueError(f"{name} must be a string or None, got {val!r}")
 
     @classmethod
     def from_mapping(cls, data: WeightVersionMeta | Mapping[str, Any]) -> WeightVersionMeta:
@@ -179,6 +279,11 @@ class WeightVersionMeta:
         if "samples" in data:
             raise ValueError(
                 "validate trainer samples first and pass only the weight_version summary"
+            )
+        if "weight_sha256" in data:
+            raise ValueError(
+                "legacy weight_sha256 is ambiguous. Provide actor_weight_sha256 and "
+                "rollout_weight_sha256"
             )
         missing = [k for k in ("actor_weight_version", "rollout_weight_version") if k not in data]
         if missing:
@@ -191,7 +296,8 @@ class WeightVersionMeta:
             actor_weight_version=data["actor_weight_version"],
             rollout_weight_version=data["rollout_weight_version"],
             refit_acked=data.get("refit_acked", False),
-            weight_sha256=data.get("weight_sha256"),
+            actor_weight_sha256=data.get("actor_weight_sha256"),
+            rollout_weight_sha256=data.get("rollout_weight_sha256"),
         )
 
     def validate_strict(self) -> list[str]:
@@ -213,10 +319,22 @@ class WeightVersionMeta:
                 f"weight_version mismatch: actor={self.actor_weight_version} != "
                 f"rollout={self.rollout_weight_version}"
             )
-        if not self.weight_sha256 or not _SHA256_RE.fullmatch(self.weight_sha256):
+        for name, digest in (
+            ("actor_weight_sha256", self.actor_weight_sha256),
+            ("rollout_weight_sha256", self.rollout_weight_sha256),
+        ):
+            if not digest or not _SHA256_RE.fullmatch(digest):
+                reasons.append(
+                    f"{name} must be a 64-character lowercase hex digest, got {digest!r}"
+                )
+        if (
+            self.actor_weight_sha256
+            and self.rollout_weight_sha256
+            and self.actor_weight_sha256 != self.rollout_weight_sha256
+        ):
             reasons.append(
-                f"weight_sha256 must be a 64-character lowercase hex digest, "
-                f"got {self.weight_sha256!r}"
+                f"weight_sha256 mismatch: actor={self.actor_weight_sha256} != "
+                f"rollout={self.rollout_weight_sha256}"
             )
         return reasons
 
@@ -239,14 +357,14 @@ class FirstDrift:
 def _pearson(lhs: torch.Tensor, rhs: torch.Tensor) -> float:
     if lhs.numel() < 2:
         return 1.0 if torch.equal(lhs, rhs) else 0.0
-    ld = lhs.double()
-    rd = rhs.double()
+    ld = lhs.double().reshape(-1)
+    rd = rhs.double().reshape(-1)
     x = ld - ld.mean()
     y = rd - rd.mean()
-    denom = float(torch.linalg.norm(x).item() * torch.linalg.norm(y).item())
+    denom = math.sqrt(float(torch.dot(x, x).item() * torch.dot(y, y).item()))
     if denom == 0.0:
         return 1.0 if torch.equal(lhs, rhs) else 0.0
-    return float((x * y).sum().item() / denom)
+    return float(torch.dot(x, y).item() / denom)
 
 
 def _token_mask(value: Any) -> torch.Tensor:
@@ -299,15 +417,31 @@ def compare_selected_logprobs(
     count = int(r_active.numel())
     if count == 0:
         raise ValueError("empty active token set for selected-token logprob comparison")
-    if not (torch.isfinite(r_active).all() and torch.isfinite(a_active).all()):
-        raise ValueError("non-finite values (NaN/Inf) in selected-token logprobs")
 
     r_bits = r_active.contiguous().view(torch.int32)
     a_bits = a_active.contiguous().view(torch.int32)
+    if torch.equal(r_bits, a_bits):
+        if not torch.isfinite(r_active).all():
+            raise ValueError("non-finite values (NaN/Inf) in selected-token logprobs")
+        return {
+            "tokens_compared": count,
+            "mismatch_count": 0,
+            "mismatch_rate": 0.0,
+            "max_abs_diff": 0.0,
+            "mean_abs_diff": 0.0,
+            "p95_abs_diff": 0.0,
+            "p99_abs_diff": 0.0,
+            "k3_kl": 0.0,
+            "pearson": 1.0,
+        }
+    if not (torch.isfinite(r_active).all() and torch.isfinite(a_active).all()):
+        raise ValueError("non-finite values (NaN/Inf) in selected-token logprobs")
     mismatch_count = int((r_bits != a_bits).sum().item())
 
     drift = summarize_logprob_drift(a_active, r_active)
-    delta = a_active.double() - r_active.double()
+    a_d = a_active.double()
+    r_d = r_active.double()
+    delta = a_d - r_d
     if float(delta.max().item()) > 700.0:
         k3_kl = float("inf")
     else:
@@ -322,7 +456,7 @@ def compare_selected_logprobs(
         "p95_abs_diff": drift.p95_abs,
         "p99_abs_diff": drift.p99_abs,
         "k3_kl": k3_kl,
-        "pearson": _pearson(a_active, r_active),
+        "pearson": _pearson(a_d, r_d),
     }
 
 
@@ -337,8 +471,10 @@ def _check_backend_violation(side: str, rec: LayerTraceRecord) -> str | None:
 def find_first_drift(
     rollout_traces: Sequence[LayerTraceRecord | Mapping[str, Any]],
     actor_traces: Sequence[LayerTraceRecord | Mapping[str, Any]],
-) -> tuple[FirstDrift | None, list[dict[str, Any]], list[str], dict[str, int]]:
-    """Compare aligned Qwen4 traces to find first drift and per-layer summaries."""
+) -> tuple[
+    FirstDrift | None, list[dict[str, Any]], list[str], dict[str, int], list[dict[str, Any]]
+]:
+    """Compare aligned Qwen4 traces; kernel/backend differences are annotations, not drift."""
     r_list = [LayerTraceRecord.from_mapping(x) for x in rollout_traces]
     a_list = [LayerTraceRecord.from_mapping(x) for x in actor_traces]
     reasons: list[str] = []
@@ -348,22 +484,10 @@ def find_first_drift(
     first_drift: FirstDrift | None = None
     layer_acc: dict[tuple[int, str], dict[str, Any]] = {}
     selection_mismatches = dict.fromkeys(_SELECTION_KEYS, 0)
+    annotations: list[dict[str, Any]] = []
 
     for idx, (r, a) in enumerate(zip(r_list, a_list, strict=False)):
-        key = (r.layer_id, r.layer_type)
-        bucket = layer_acc.setdefault(
-            key,
-            {
-                "layer_id": r.layer_id,
-                "layer_type": r.layer_type,
-                "nodes_compared": 0,
-                "nodes_differ": 0,
-                "rollout_kernel_ids": set(),
-                "actor_kernel_ids": set(),
-                "route_mismatches": 0,
-                "block_selection_mismatches": 0,
-            },
-        )
+        bucket = _layer_bucket(layer_acc, r.layer_id, r.layer_type)
         bucket["nodes_compared"] += 1
         bucket["rollout_kernel_ids"].add(r.kernel_id)
         bucket["actor_kernel_ids"].add(a.kernel_id)
@@ -379,31 +503,31 @@ def find_first_drift(
                 violation = _check_backend_violation(side, rec)
                 if violation is not None:
                     reasons.append(f"layer {rec.layer_id}/{rec.sublayer}: {violation}")
-                    if node_reason is None:
-                        node_reason, r_val, a_val = violation, r.actual_backend, a.actual_backend
 
-            if node_reason is None and r.actual_backend != a.actual_backend:
-                node_reason, r_val, a_val = (
-                    "actual_backend_mismatch",
-                    r.actual_backend,
-                    a.actual_backend,
+            # Legitimate train (chunked) vs rollout (recurrent/paged) kernel differences are
+            # recorded as annotations; only tensor/state-hash mismatches count as numeric drift.
+            if r.actual_backend != a.actual_backend or r.kernel_id != a.kernel_id:
+                annotations.append(
+                    {
+                        "index": idx,
+                        "layer_id": r.layer_id,
+                        "layer_type": r.layer_type,
+                        "sublayer": r.sublayer,
+                        "rollout_backend": r.actual_backend,
+                        "actor_backend": a.actual_backend,
+                        "rollout_kernel_id": r.kernel_id,
+                        "actor_kernel_id": a.kernel_id,
+                    }
                 )
-            if node_reason is None and r.kernel_id != a.kernel_id:
-                node_reason, r_val, a_val = "kernel_id_mismatch", r.kernel_id, a.kernel_id
 
-            for field in (*_STATE_HASH_FIELDS, *_EXECUTION_FIELDS):
+            for field in _COMPARE_FIELDS:
                 rv, av = getattr(r, field), getattr(a, field)
                 if rv != av:
-                    if field == "route_replay_hash":
-                        selection_mismatches["route_replay"] += 1
-                        bucket["route_mismatches"] += 1
-                    elif field == "qsa_selected_block_hash":
-                        selection_mismatches["qsa_selected_block"] += 1
-                        bucket["block_selection_mismatches"] += 1
-                    elif field == "kv_fp4_scale_hash":
-                        selection_mismatches["kv_fp4_scale"] += 1
-                    elif field == "gdn_state_hash":
-                        selection_mismatches["gdn_state"] += 1
+                    if field in _STATE_HASH_TO_COUNTER:
+                        sel_key, layer_key = _STATE_HASH_TO_COUNTER[field]
+                        selection_mismatches[sel_key] += 1
+                        if layer_key is not None:
+                            bucket[layer_key] += 1
                     if node_reason is None:
                         node_reason, r_val, a_val = f"{field}_mismatch", rv, av
 
@@ -427,28 +551,14 @@ def find_first_drift(
                     actor_value=a_val,
                 )
 
-    layers = [
-        {
-            **row,
-            "rollout_kernel_ids": sorted(row["rollout_kernel_ids"]),
-            "actor_kernel_ids": sorted(row["actor_kernel_ids"]),
-        }
-        for _, row in sorted(layer_acc.items())
-    ]
-    return first_drift, layers, reasons, selection_mismatches
+    return first_drift, _finalize_layers(layer_acc), reasons, selection_mismatches, annotations
 
 
 def _empty_logprobs_summary() -> dict[str, Any]:
     return {
         "tokens_compared": 0,
         "mismatch_count": 0,
-        "mismatch_rate": 0.0,
-        "max_abs_diff": float("nan"),
-        "mean_abs_diff": float("nan"),
-        "p95_abs_diff": float("nan"),
-        "p99_abs_diff": float("nan"),
-        "k3_kl": float("nan"),
-        "pearson": float("nan"),
+        **{k: (0.0 if k == "mismatch_rate" else float("nan")) for k in _LOGPROB_FLOAT_FIELDS},
     }
 
 
@@ -480,10 +590,13 @@ def _check_provenance(
             )
             precision_summary = pair.to_dict()
             pair.check_gate(strict=True, release=require_release_profile)
-            # check_gate(strict=True) already requires identical endpoint snapshots.
-            if wv is not None and wv.weight_sha256 != pair.train.weight_sha256:
+            if wv is not None and (
+                wv.actor_weight_sha256 != pair.train.weight_sha256
+                or wv.rollout_weight_sha256 != pair.rollout.weight_sha256
+            ):
                 reasons.append(
-                    f"weight_sha256 mismatch between weight_version ({wv.weight_sha256}) and "
+                    f"weight_sha256 mismatch between weight_version "
+                    f"(actor={wv.actor_weight_sha256}, rollout={wv.rollout_weight_sha256}) and "
                     f"precision_pair (train={pair.train.weight_sha256}, "
                     f"rollout={pair.rollout.weight_sha256})"
                 )
@@ -503,6 +616,7 @@ def evaluate_qwen4_strict_logp_gate(
     precision_pair: PrecisionPair | Mapping[str, Any] | None = None,
     require_release_profile: bool = False,
     require_traces: bool = True,
+    expected_layer_ids: Sequence[int] | None = None,
 ) -> dict[str, Any]:
     """Run the full Qwen4 strict zero-mismatch logprob gate and return a JSON-ready report."""
     wv_dict, precision_summary, reasons = _check_provenance(
@@ -531,14 +645,20 @@ def evaluate_qwen4_strict_logp_gate(
     first_drift: FirstDrift | None = None
     layers: list[dict[str, Any]] = []
     selection_mismatches = dict.fromkeys(_SELECTION_KEYS, 0)
+    kernel_annotations: list[dict[str, Any]] = []
     try:
-        first_drift, layers, trace_reasons, selection_mismatches = find_first_drift(
-            rollout_traces, actor_traces
+        first_drift, layers, trace_reasons, selection_mismatches, kernel_annotations = (
+            find_first_drift(rollout_traces, actor_traces)
         )
         if (require_traces or require_release_profile) and not layers:
             reasons.append(
                 "trace evidence missing: rollout_traces and actor_traces must be non-empty"
             )
+        if expected_layer_ids is not None:
+            observed_layers = {row["layer_id"] for row in layers}
+            missing_layers = sorted(set(expected_layer_ids) - observed_layers)
+            if missing_layers:
+                reasons.append(f"missing expected layer coverage: {missing_layers}")
         reasons.extend(trace_reasons)
     except (KeyError, TypeError, ValueError) as exc:
         reasons.append(f"trace: {exc}")
@@ -558,6 +678,7 @@ def evaluate_qwen4_strict_logp_gate(
         "first_drift": None if first_drift is None else asdict(first_drift),
         "layers": layers,
         "selection_mismatches": selection_mismatches,
+        "kernel_annotations": kernel_annotations,
     }
 
 
@@ -599,7 +720,9 @@ def _count(row: Mapping[str, Any], key: str) -> int:
     return value
 
 
-def _validate_rank(report: Mapping[str, Any]) -> dict[str, Any]:
+def _validate_rank(
+    report: Mapping[str, Any], *, require_release_profile: bool = False
+) -> dict[str, Any]:
     """Validate saved evidence before any arithmetic or sorting, including failed ranks."""
     passed = report["passed"]
     if type(passed) is not bool:
@@ -613,19 +736,14 @@ def _validate_rank(report: Mapping[str, Any]) -> dict[str, Any]:
     if mismatch > tokens:
         raise ValueError("mismatch_count exceeds tokens_compared")
     clean = tokens > 0 and mismatch == 0 and not errors
-    for field in (
-        "mismatch_rate",
-        "max_abs_diff",
-        "mean_abs_diff",
-        "p95_abs_diff",
-        "p99_abs_diff",
-        "k3_kl",
-        "pearson",
-    ):
+    for field in _LOGPROB_FLOAT_FIELDS:
         value = lp[field]
-        if type(value) not in (int, float) or (tokens and not math.isfinite(value)):
+        if type(value) not in (int, float):
             raise ValueError(f"invalid {field}")
-        clean &= math.isclose(value, 1.0 if field == "pearson" else 0.0)
+        allow_inf = field == "k3_kl" and not passed and math.isinf(value) and value > 0
+        if tokens and not math.isfinite(value) and not allow_inf:
+            raise ValueError(f"invalid {field}")
+        clean &= math.isfinite(value) and math.isclose(value, 1.0 if field == "pearson" else 0.0)
 
     if not isinstance(report["selection_mismatches"], Mapping) or report[
         "selection_mismatches"
@@ -641,13 +759,9 @@ def _validate_rank(report: Mapping[str, Any]) -> dict[str, Any]:
             raise ValueError("invalid layer identity")
         for key in ("rollout_kernel_ids", "actor_kernel_ids"):
             ids = row[key]
-            if (
-                not isinstance(ids, list)
-                or not ids
-                or not all(isinstance(x, str) and x.strip() for x in ids)
-            ):
+            if not isinstance(ids, list) or not ids or not all(_is_non_empty_str(x) for x in ids):
                 raise ValueError(f"invalid {key}")
-        clean &= set(row["rollout_kernel_ids"]) == set(row["actor_kernel_ids"])
+        # Legitimate train vs rollout kernel differences are annotations, not numeric drift.
         clean &= _count(row, "nodes_compared") > 0
         for key in ("nodes_differ", "route_mismatches", "block_selection_mismatches"):
             clean &= _count(row, key) == 0
@@ -664,14 +778,24 @@ def _validate_rank(report: Mapping[str, Any]) -> dict[str, Any]:
     ):
         raise ValueError("verdict contradicts its drift evidence")
     weight, precision, reasons = _check_provenance(
-        report["weight_version"], report.get("precision"), False
+        report["weight_version"], report.get("precision"), require_release_profile
     )
-    if reasons:
+    if passed and reasons:
         raise ValueError(", ".join(reasons))
     return {**report, "weight_version": weight, "precision": precision}
 
 
-def merge_gate_reports(reports: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+def _weighted_avg(reports: Sequence[Mapping[str, Any]], key: str, total_tokens: int) -> float:
+    if not total_tokens:
+        return float("nan")
+    return (
+        sum(r["logprobs"][key] * r["logprobs"]["tokens_compared"] for r in reports) / total_tokens
+    )
+
+
+def merge_gate_reports(
+    reports: Sequence[Mapping[str, Any]], *, require_release_profile: bool = False
+) -> dict[str, Any]:
     """Merge per-rank gate reports, keeping original rank indices on invalid input."""
     if not reports:
         raise ValueError("reports must be non-empty")
@@ -680,7 +804,7 @@ def merge_gate_reports(reports: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     per_rank = []
     for idx, report in enumerate(reports):
         try:
-            report = _validate_rank(report)
+            report = _validate_rank(report, require_release_profile=require_release_profile)
         except (KeyError, ValueError, TypeError, OverflowError) as exc:
             failure_reasons.append(f"rank {idx} invalid report: {exc}")
             per_rank.append({"passed": False, "mismatch_count": 0, "tokens_compared": 0})
@@ -699,64 +823,29 @@ def merge_gate_reports(reports: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
                 f"rank {idx} {msg}" for msg in report["failure_reasons"] or ["failed"]
             )
     ref = next(iter(valid.values()), {})
-    ref_wv = ref.get("weight_version")
-    ref_prec = ref.get("precision")
+    ref_wv, ref_prec = ref.get("weight_version"), ref.get("precision")
     for idx, r in valid.items():
         if r["weight_version"] != ref_wv:
             failure_reasons.append(f"rank {idx} weight_version mismatch")
         if r.get("precision") != ref_prec:
             failure_reasons.append(f"rank {idx} precision mismatch")
-    valid_lp_reports = [r for r in valid.values() if r["logprobs"]["tokens_compared"] > 0]
-    total_tokens = sum(r["logprobs"]["tokens_compared"] for r in valid_lp_reports)
-    total_mismatch = sum(r["logprobs"]["mismatch_count"] for r in valid_lp_reports)
-    weighted_mean_abs = (
-        sum(
-            r["logprobs"]["mean_abs_diff"] * r["logprobs"]["tokens_compared"]
-            for r in valid_lp_reports
-        )
-        / total_tokens
-        if total_tokens
-        else float("nan")
-    )
-    weighted_k3_kl = (
-        sum(r["logprobs"]["k3_kl"] * r["logprobs"]["tokens_compared"] for r in valid_lp_reports)
-        / total_tokens
-        if total_tokens
-        else float("nan")
-    )
+    valid_lp = [r for r in valid.values() if r["logprobs"]["tokens_compared"] > 0]
+    total_tokens = sum(r["logprobs"]["tokens_compared"] for r in valid_lp)
+    total_mismatch = sum(r["logprobs"]["mismatch_count"] for r in valid_lp)
 
-    layer_map: dict[tuple[int, str], dict[str, Any]] = {}
+    layer_acc: dict[tuple[int, str], dict[str, Any]] = {}
     for report in valid.values():
         for row in report["layers"]:
-            key = (row["layer_id"], row["layer_type"])
-            acc = layer_map.setdefault(
-                key,
-                {
-                    "layer_id": key[0],
-                    "layer_type": key[1],
-                    "nodes_compared": 0,
-                    "nodes_differ": 0,
-                    "rollout_kernel_ids": set(),
-                    "actor_kernel_ids": set(),
-                    "route_mismatches": 0,
-                    "block_selection_mismatches": 0,
-                },
-            )
-            acc["nodes_compared"] += row["nodes_compared"]
-            acc["nodes_differ"] += row["nodes_differ"]
+            acc = _layer_bucket(layer_acc, row["layer_id"], row["layer_type"])
+            for k in (
+                "nodes_compared",
+                "nodes_differ",
+                "route_mismatches",
+                "block_selection_mismatches",
+            ):
+                acc[k] += row[k]
             acc["rollout_kernel_ids"].update(row["rollout_kernel_ids"])
             acc["actor_kernel_ids"].update(row["actor_kernel_ids"])
-            acc["route_mismatches"] += row["route_mismatches"]
-            acc["block_selection_mismatches"] += row["block_selection_mismatches"]
-
-    merged_layers = [
-        {
-            **row,
-            "rollout_kernel_ids": sorted(row["rollout_kernel_ids"]),
-            "actor_kernel_ids": sorted(row["actor_kernel_ids"]),
-        }
-        for _, row in sorted(layer_map.items())
-    ]
 
     drifts = [
         {**r["first_drift"], "rank": rank_idx}
@@ -764,12 +853,8 @@ def merge_gate_reports(reports: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         if r.get("first_drift") is not None
     ]
     earliest_drift = (
-        min(drifts, key=lambda d: (d["layer_id"], d["index"], d["rank"])) if drifts else None
+        min(drifts, key=lambda d: (d["index"], d["layer_id"], d["rank"])) if drifts else None
     )
-
-    merged_sel = {
-        k: sum(r["selection_mismatches"][k] for r in valid.values()) for k in _SELECTION_KEYS
-    }
     return {
         "passed": not failure_reasons,
         "failure_reasons": failure_reasons,
@@ -781,26 +866,22 @@ def merge_gate_reports(reports: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             "mismatch_count": total_mismatch,
             "mismatch_rate": total_mismatch / total_tokens if total_tokens else 0.0,
             "max_abs_diff": max(
-                (r["logprobs"]["max_abs_diff"] for r in valid_lp_reports),
-                default=float("nan"),
+                (r["logprobs"]["max_abs_diff"] for r in valid_lp), default=float("nan")
             ),
-            "mean_abs_diff": weighted_mean_abs,
+            "mean_abs_diff": _weighted_avg(valid_lp, "mean_abs_diff", total_tokens),
             "p95_abs_diff": max(
-                (r["logprobs"]["p95_abs_diff"] for r in valid_lp_reports),
-                default=float("nan"),
+                (r["logprobs"]["p95_abs_diff"] for r in valid_lp), default=float("nan")
             ),
             "p99_abs_diff": max(
-                (r["logprobs"]["p99_abs_diff"] for r in valid_lp_reports),
-                default=float("nan"),
+                (r["logprobs"]["p99_abs_diff"] for r in valid_lp), default=float("nan")
             ),
-            "k3_kl": weighted_k3_kl,
-            "pearson": min(
-                (r["logprobs"]["pearson"] for r in valid_lp_reports),
-                default=float("nan"),
-            ),
+            "k3_kl": _weighted_avg(valid_lp, "k3_kl", total_tokens),
+            "pearson": min((r["logprobs"]["pearson"] for r in valid_lp), default=float("nan")),
         },
         "first_drift": earliest_drift,
-        "layers": merged_layers,
-        "selection_mismatches": merged_sel,
+        "layers": _finalize_layers(layer_acc),
+        "selection_mismatches": {
+            k: sum(r["selection_mismatches"][k] for r in valid.values()) for k in _SELECTION_KEYS
+        },
         "per_rank": per_rank,
     }

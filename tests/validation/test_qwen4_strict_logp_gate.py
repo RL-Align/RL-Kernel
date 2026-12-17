@@ -20,6 +20,7 @@ from rl_engine.validation.models.qwen4_strict_logp_gate import (
     WeightVersionMeta,
     evaluate_qwen4_strict_logp_gate,
     evaluate_rollout_logprob_diff_payload,
+    hash_token_rows,
     merge_gate_reports,
     tensor_sha256,
 )
@@ -96,8 +97,23 @@ def _sync_version(ver: int = 12) -> WeightVersionMeta:
         actor_weight_version=ver,
         rollout_weight_version=ver,
         refit_acked=True,
-        weight_sha256=SHA,
+        actor_weight_sha256=SHA,
+        rollout_weight_sha256=SHA,
     )
+
+
+def _eval(**overrides: object) -> dict[str, object]:
+    lp = torch.tensor([-0.5, -1.0], dtype=torch.float32)
+    traces = _sample_traces()
+    kwargs: dict[str, object] = {
+        "rollout_logprobs": lp,
+        "actor_logprobs": lp,
+        "weight_version": _sync_version(),
+        "rollout_traces": traces,
+        "actor_traces": traces,
+    }
+    kwargs.update(overrides)
+    return evaluate_qwen4_strict_logp_gate(**kwargs)  # type: ignore[arg-type]
 
 
 def test_strict_gate_passes_on_exact_match() -> None:
@@ -154,25 +170,17 @@ def test_small_kl_nonzero_bit_mismatch_fails_closed() -> None:
         (0, "schedule_id", "other", "schedule_id_mismatch"),
         (0, "split_policy", "different", "split_policy_mismatch"),
         (0, "accumulation_dtype", "bfloat16", "accumulation_dtype_mismatch"),
-        (2, "kernel_id", "vllm.fallback.qsa", "kernel_id_mismatch"),
     ],
 )
 def test_first_drift_pinpoints_qwen4_state_and_selection_mismatches(
     trace_idx: int, field: str, bad_value: str, expected_reason: str
 ) -> None:
-    lp = torch.tensor([-0.5, -1.0], dtype=torch.float32)
     r_traces = _sample_traces()
     a_traces = list(_sample_traces())
     target = a_traces[trace_idx]
     a_traces[trace_idx] = LayerTraceRecord(**{**target.__dict__, field: bad_value})
 
-    report = evaluate_qwen4_strict_logp_gate(
-        rollout_logprobs=lp,
-        actor_logprobs=lp,
-        weight_version=_sync_version(),
-        rollout_traces=r_traces,
-        actor_traces=a_traces,
-    )
+    report = _eval(rollout_traces=r_traces, actor_traces=a_traces)
     assert report["passed"] is False
     fd = report["first_drift"]
     assert fd is not None
@@ -182,14 +190,11 @@ def test_first_drift_pinpoints_qwen4_state_and_selection_mismatches(
 
 
 def test_silent_fallback_and_version_or_profile_violations_fail_closed() -> None:
-    lp = torch.tensor([-0.5, -1.0], dtype=torch.float32)
     r_traces = _sample_traces()
     r_traces[0] = LayerTraceRecord(
         **{**r_traces[0].__dict__, "fallback_used": True, "actual_backend": "triton"}
     )
-    report = evaluate_qwen4_strict_logp_gate(
-        rollout_logprobs=lp,
-        actor_logprobs=lp,
+    report = _eval(
         weight_version={
             "trainer_mode": "colocate_async",
             "actor_weight_version": 10,
@@ -197,7 +202,6 @@ def test_silent_fallback_and_version_or_profile_violations_fail_closed() -> None
             "refit_acked": False,
         },
         rollout_traces=r_traces,
-        actor_traces=_sample_traces(),
         precision_pair=_strict_precision(kv_fp4=True, expert="mxfp8"),
         require_release_profile=True,
     )
@@ -260,6 +264,17 @@ def test_verl_rollout_logprob_diff_payload_and_merge() -> None:
         )
 
 
+def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
+    env = {**os.environ, "PYTHONPATH": str(SCRIPT.parents[1])}
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), *args],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+
+
 def test_cli_compare_logprob_diff_and_non_bi(tmp_path: Path) -> None:
     lp = torch.tensor([-0.75, -1.25, -2.5], dtype=torch.float32)
     wv = _sync_version(4).__dict__
@@ -274,25 +289,22 @@ def test_cli_compare_logprob_diff_and_non_bi(tmp_path: Path) -> None:
     torch.save(dump_obj, tmp_path / "rollout.pt")
     torch.save(dump_obj, tmp_path / "actor.pt")
 
-    env = {**os.environ, "PYTHONPATH": str(SCRIPT.parents[1])}
     out_json = tmp_path / "report.json"
-    compare = [
-        sys.executable,
-        str(SCRIPT),
+    compare_args = (
         "compare",
         "--dump",
         str(tmp_path),
         "--require-release-profile",
         "--out",
         str(out_json),
-    ]
-    res = subprocess.run(compare, capture_output=True, text=True, env=env, check=False)
+    )
+    res = _run_cli(*compare_args)
     assert res.returncode == 0, res.stderr
     assert json.loads(out_json.read_text(encoding="utf-8"))["passed"] is True
 
     # Only the actor score changes. Reading either file twice would hide this drift.
     torch.save({**dump_obj, "selected_logprobs": lp + 1e-3}, tmp_path / "actor.pt")
-    res = subprocess.run(compare, capture_output=True, text=True, env=env, check=False)
+    res = _run_cli(*compare_args)
     assert res.returncode == 1, res.stderr
     report = json.loads(out_json.read_text(encoding="utf-8"))
     assert report["passed"] is False
@@ -305,7 +317,7 @@ def test_cli_compare_logprob_diff_and_non_bi(tmp_path: Path) -> None:
     for rollout, actor in ((masked, conflict), (conflict, masked)):
         torch.save(rollout, tmp_path / "rollout.pt")
         torch.save(actor, tmp_path / "actor.pt")
-        res = subprocess.run(compare, capture_output=True, text=True, env=env, check=False)
+        res = _run_cli(*compare_args)
         assert res.returncode != 0
         assert "response_mask and active_mask disagree" in res.stderr
 
@@ -323,21 +335,13 @@ def test_cli_compare_logprob_diff_and_non_bi(tmp_path: Path) -> None:
         bad_payload,
     )
     fail_json = tmp_path / "fail.json"
-    res_fail = subprocess.run(
-        [
-            sys.executable,
-            str(SCRIPT),
-            "logprob-diff",
-            "--input",
-            str(bad_payload),
-            "--require-release-profile",
-            "--out",
-            str(fail_json),
-        ],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=False,
+    res_fail = _run_cli(
+        "logprob-diff",
+        "--input",
+        str(bad_payload),
+        "--require-release-profile",
+        "--out",
+        str(fail_json),
     )
     assert res_fail.returncode == 1
     fail_report = json.loads(fail_json.read_text(encoding="utf-8"))
@@ -346,40 +350,15 @@ def test_cli_compare_logprob_diff_and_non_bi(tmp_path: Path) -> None:
     assert any("selected_logprob bit mismatch" in r for r in fail_report["failure_reasons"])
 
     # Combining --require-release-profile and --non-bi must be rejected (no false-pass release path)
-    res_conflict = subprocess.run(
-        [
-            sys.executable,
-            str(SCRIPT),
-            "logprob-diff",
-            "--input",
-            str(bad_payload),
-            "--require-release-profile",
-            "--non-bi",
-        ],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=False,
+    res_conflict = _run_cli(
+        "logprob-diff", "--input", str(bad_payload), "--require-release-profile", "--non-bi"
     )
     assert res_conflict.returncode == 2
     assert "cannot be combined" in res_conflict.stderr
 
     non_bi_json = tmp_path / "non_bi.json"
-    res_non_bi = subprocess.run(
-        [
-            sys.executable,
-            str(SCRIPT),
-            "logprob-diff",
-            "--input",
-            str(bad_payload),
-            "--non-bi",
-            "--out",
-            str(non_bi_json),
-        ],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=False,
+    res_non_bi = _run_cli(
+        "logprob-diff", "--input", str(bad_payload), "--non-bi", "--out", str(non_bi_json)
     )
     assert res_non_bi.returncode == 0
     assert "diagnostic only" in res_non_bi.stderr
@@ -393,12 +372,10 @@ def test_fail_closed_regressions_for_release_profile_merge_types_and_site_key(
     tmp_path: Path,
 ) -> None:
     lp = torch.tensor([-0.5, -1.0], dtype=torch.float32)
-    traces = _sample_traces()
     # 1. Missing traces fails closed by default
-    empty_trace_rep = evaluate_qwen4_strict_logp_gate(
-        rollout_logprobs=lp,
-        actor_logprobs=lp,
-        weight_version=_sync_version(),
+    empty_trace_rep = _eval(
+        rollout_traces=(),
+        actor_traces=(),
         precision_pair=_strict_precision(),
         require_release_profile=True,
     )
@@ -406,14 +383,7 @@ def test_fail_closed_regressions_for_release_profile_merge_types_and_site_key(
     assert any("trace evidence missing" in r for r in empty_trace_rep["failure_reasons"])
 
     # 2. Missing precision_pair with require_release_profile=True must fail closed
-    rep = evaluate_qwen4_strict_logp_gate(
-        rollout_logprobs=lp,
-        actor_logprobs=lp,
-        weight_version=_sync_version(),
-        rollout_traces=traces,
-        actor_traces=traces,
-        require_release_profile=True,
-    )
+    rep = _eval(require_release_profile=True)
     assert rep["passed"] is False
     assert any("missing precision_pair" in r for r in rep["failure_reasons"])
 
@@ -432,62 +402,34 @@ def test_fail_closed_regressions_for_release_profile_merge_types_and_site_key(
             tensor_hash="qsa_hash_ok",
         )
 
-    # 4. tensor_sha256 supports 0-dim scalars and distinguishes dtype/shape with equal byte lengths
-    scalar_h = tensor_sha256(torch.tensor(1.0, dtype=torch.float32))
-    assert len(scalar_h) == 64
-    one = torch.arange(2, dtype=torch.float32)[::2]
-    assert tensor_sha256(one) == tensor_sha256(torch.tensor([0.0]))
-    bf16_2x2 = torch.zeros((2, 2), dtype=torch.bfloat16)
-    fp32_1x2 = torch.zeros((1, 2), dtype=torch.float32)
-    assert tensor_sha256(bf16_2x2) != tensor_sha256(fp32_1x2)
+    # 4. tensor_sha256 supports 0-dim scalars, dtype/shape sensitivity, and per-token-row alignment
+    assert len(tensor_sha256(torch.tensor(1.0, dtype=torch.float32))) == 64
+    assert tensor_sha256(torch.arange(2, dtype=torch.float32)[::2]) == tensor_sha256(
+        torch.tensor([0.0])
+    )
+    assert tensor_sha256(torch.zeros((2, 2), dtype=torch.bfloat16)) != tensor_sha256(
+        torch.zeros((1, 2), dtype=torch.float32)
+    )
+    veomni_bth = torch.arange(32, dtype=torch.bfloat16).reshape(1, 4, 8)
+    vllm_th = veomni_bth.reshape(4, 8)
+    assert hash_token_rows(veomni_bth) == hash_token_rows(vllm_th)
 
-    # 5. Cross-rank weight_version disagreement fails merged report; malformed rank does not crash
-    r0 = evaluate_qwen4_strict_logp_gate(
-        rollout_logprobs=lp,
-        actor_logprobs=lp,
-        weight_version=_sync_version(5),
-        rollout_traces=traces,
-        actor_traces=traces,
-    )
-    r1 = evaluate_qwen4_strict_logp_gate(
-        rollout_logprobs=lp,
-        actor_logprobs=lp,
-        weight_version=_sync_version(6),
-        rollout_traces=traces,
-        actor_traces=traces,
-    )
+    # 5. Cross-rank weight_version disagreement, malformed metadata, overflow k3_kl, and empty rank
+    r0 = _eval(weight_version=_sync_version(5))
+    r1 = _eval(weight_version=_sync_version(6))
     merged = merge_gate_reports([r0, r1])
     assert merged["passed"] is False
     assert any("rank 1 weight_version mismatch" in r for r in merged["failure_reasons"])
 
-    bad_wv_rep = evaluate_qwen4_strict_logp_gate(
-        rollout_logprobs=lp,
-        actor_logprobs=lp,
-        weight_version={},
-        rollout_traces=traces,
-        actor_traces=traces,
-    )
+    bad_wv_rep = _eval(weight_version={})
     assert bad_wv_rep["passed"] is False
     assert any("weight_version" in r for r in bad_wv_rep["failure_reasons"])
 
-    overflow_rep = evaluate_qwen4_strict_logp_gate(
-        rollout_logprobs=lp,
-        actor_logprobs=lp + 1000.0,  # exercises overflow-safe k3_kl with valid metadata
-        weight_version=_sync_version(),
-        rollout_traces=traces,
-        actor_traces=traces,
-    )
+    overflow_rep = _eval(actor_logprobs=lp + 1000.0)
     assert overflow_rep["passed"] is False
     assert any("non-finite k3_kl" in r for r in overflow_rep["failure_reasons"])
 
-    # Empty-logprob rank placed first must not poison merged max_abs_diff / pearson with NaN
-    empty_lp_rank = evaluate_qwen4_strict_logp_gate(
-        rollout_logprobs=lp,
-        actor_logprobs=lp[:1],  # shape mismatch -> tokens_compared=0, NaN stats
-        weight_version=_sync_version(5),
-        rollout_traces=traces,
-        actor_traces=traces,
-    )
+    empty_lp_rank = _eval(actor_logprobs=lp[:1], weight_version=_sync_version(5))
     merged_with_empty = merge_gate_reports([empty_lp_rank, r0])
     assert merged_with_empty["passed"] is False
     assert merged_with_empty["logprobs"]["excluded_ranks"] == [0]
@@ -495,36 +437,8 @@ def test_fail_closed_regressions_for_release_profile_merge_types_and_site_key(
     assert merged_with_empty["logprobs"]["max_abs_diff"] == 0.0
     assert merged_with_empty["logprobs"]["pearson"] == pytest.approx(1.0)
 
-    # 6. String "false" for refit_acked or bool for weight version must raise
-    with pytest.raises(ValueError, match="refit_acked must be a boolean"):
-        WeightVersionMeta.from_mapping(
-            {
-                "trainer_mode": "sync_colocate",
-                "actor_weight_version": 1,
-                "rollout_weight_version": 1,
-                "refit_acked": "false",
-            }
-        )
-    with pytest.raises(ValueError, match="weight versions must be integers"):
-        WeightVersionMeta.from_mapping(
-            {
-                "trainer_mode": "sync_colocate",
-                "actor_weight_version": True,
-                "rollout_weight_version": 1,
-                "refit_acked": True,
-            }
-        )
-
-    # 7. site_key mismatch does not pollute selection_mismatches
-    r_tr = _sample_traces()[:1]
-    a_tr = _sample_traces()[2:3]
-    site_rep = evaluate_qwen4_strict_logp_gate(
-        rollout_logprobs=lp,
-        actor_logprobs=lp,
-        weight_version=_sync_version(),
-        rollout_traces=r_tr,
-        actor_traces=a_tr,
-    )
+    # 6. site_key mismatch fails closed without polluting selection_mismatches
+    site_rep = _eval(rollout_traces=_sample_traces()[:1], actor_traces=_sample_traces()[2:3])
     assert site_rep["passed"] is False
     assert site_rep["first_drift"]["reason"] == "site_key_mismatch"
     assert any("site_key_mismatch" in r for r in site_rep["failure_reasons"])
@@ -535,8 +449,7 @@ def test_fail_closed_regressions_for_release_profile_merge_types_and_site_key(
         "gdn_state": 0,
     }
 
-    # 8. CLI rejects one-sided metadata presence and disagreeing rollout.pt vs actor.pt metadata
-    env = {**os.environ, "PYTHONPATH": str(SCRIPT.parents[1])}
+    # 7. CLI rejects one-sided metadata presence
     torch.save(
         {
             "selected_logprobs": lp,
@@ -549,47 +462,34 @@ def test_fail_closed_regressions_for_release_profile_merge_types_and_site_key(
         {"selected_logprobs": lp, "weight_version": _sync_version(1).__dict__},
         tmp_path / "actor.pt",
     )
-    res_one_sided = subprocess.run(
-        [sys.executable, str(SCRIPT), "compare", "--dump", str(tmp_path)],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=False,
-    )
+    res_one_sided = _run_cli("compare", "--dump", str(tmp_path))
     assert res_one_sided.returncode != 0
     assert "disagree on presence of 'precision_pair'" in res_one_sided.stderr
 
 
 @pytest.mark.parametrize("digest", [None, "", "a" * 63, "F" * 64, "z" * 64, "a" * 64])
 def test_strict_snapshot_must_match_precision_endpoints(digest: str | None) -> None:
-    lp = torch.tensor([-1.0])
-    traces = _sample_traces()
-    report = evaluate_qwen4_strict_logp_gate(
-        rollout_logprobs=lp,
-        actor_logprobs=lp,
-        weight_version=replace(_sync_version(), weight_sha256=digest),
+    report = _eval(
+        weight_version=replace(
+            _sync_version(), actor_weight_sha256=digest, rollout_weight_sha256=digest
+        ),
         precision_pair=_strict_precision(),
-        rollout_traces=traces,
-        actor_traces=traces,
     )
-    expected = "weight_sha256 mismatch" if digest == "a" * 64 else "weight_sha256 must be"
+    expected = "weight_sha256 mismatch" if digest == "a" * 64 else "actor_weight_sha256 must be"
     assert report["passed"] is False
     assert any(expected in r for r in report["failure_reasons"])
 
+    # Actor vs rollout digest mismatch must fail closed even without precision_pair
+    split_rep = _eval(weight_version=replace(_sync_version(), rollout_weight_sha256="a" * 64))
+    assert split_rep["passed"] is False
+    assert any("weight_sha256 mismatch" in r for r in split_rep["failure_reasons"])
+
 
 def test_merge_rejects_different_backends_with_same_profile_id() -> None:
-    lp = torch.tensor([-1.0])
     pair = _strict_precision()
     reports = []
     for endpoint in (pair, replace(pair, backend="rocm")):
-        report = evaluate_qwen4_strict_logp_gate(
-            rollout_logprobs=lp,
-            actor_logprobs=lp,
-            weight_version=_sync_version(),
-            precision_pair=endpoint,
-            rollout_traces=_sample_traces(),
-            actor_traces=_sample_traces(),
-        )
+        report = _eval(precision_pair=endpoint)
         assert report["passed"] is True
         assert report["precision"] == endpoint.to_dict()
         reports.append(report)
@@ -597,6 +497,18 @@ def test_merge_rejects_different_backends_with_same_profile_id() -> None:
     merged = merge_gate_reports(reports)
     assert merged["passed"] is False
     assert any("rank 1 precision mismatch" in r for r in merged["failure_reasons"])
+
+    # merge with require_release_profile=True rejects non-release rank reports
+    non_release = _eval()  # no precision_pair
+    assert merge_gate_reports([non_release])["passed"] is True
+    merged_rel = merge_gate_reports([non_release], require_release_profile=True)
+    assert merged_rel["passed"] is False
+    assert any("missing precision_pair" in r for r in merged_rel["failure_reasons"])
+
+    # expected_layer_ids enforces full layer coverage
+    cov_rep = _eval(expected_layer_ids=[0, 1, 2, 3])
+    assert cov_rep["passed"] is False
+    assert any("missing expected layer coverage: [1]" in r for r in cov_rep["failure_reasons"])
 
 
 @pytest.mark.parametrize("field", ["requested_backend", "actual_backend"])
@@ -642,42 +554,48 @@ def test_trace_site_identity_is_not_coerced(field: str, value: object) -> None:
         LayerTraceRecord.from_mapping(row)
 
 
+def test_kernel_and_backend_differences_are_annotations_not_drift() -> None:
+    row = _sample_traces()[0]
+    # Train (chunked GDN) vs rollout (recurrent decode) using different kernels with equal hashes
+    # must pass and surface the difference as a kernel_annotation.
+    diff_kernel = replace(
+        row, kernel_id="vllm.gdn_recurrent_decode", requested_backend="rocm", actual_backend="rocm"
+    )
+    report = _eval(rollout_traces=[row], actor_traces=[diff_kernel])
+    assert report["passed"] is True
+    assert report["first_drift"] is None
+    assert len(report["kernel_annotations"]) == 1
+    assert report["kernel_annotations"][0]["actor_kernel_id"] == "vllm.gdn_recurrent_decode"
+    assert merge_gate_reports([report])["passed"] is True
+
+    # requested_backend != actual_backend remains a hard failure even with equal tensor hashes.
+    for req, act in (("rocm", "cuda"), ("cuda", "rocm")):
+        bad = _eval(
+            rollout_traces=[row],
+            actor_traces=[replace(row, requested_backend=req, actual_backend=act)],
+        )
+        assert bad["passed"] is False
+        assert any(f"actor_backend_mismatch ({req}!={act})" in r for r in bad["failure_reasons"])
+
+
 @pytest.mark.parametrize(
-    "requested,actual,reason",
+    ("patch", "match"),
     [
-        ("rocm", "rocm", "actual_backend_mismatch"),
-        ("rocm", "cuda", "actor_backend_mismatch (rocm!=cuda)"),
-        ("cuda", "rocm", "actor_backend_mismatch (cuda!=rocm)"),
+        ({"mode": "off_policy"}, "trainer_mode and mode disagree"),
+        ({"mode": "sync_colocate", "trainer_mode": None}, "trainer_mode"),
+        ({"refit_acked": "false"}, "refit_acked must be a boolean"),
+        ({"actor_weight_version": True}, "weight versions must be integers"),
+        ({"samples": [{"token_policy_versions": [1, 2]}]}, "samples"),
+        ({"weight_sha256": SHA}, "legacy weight_sha256"),
     ],
 )
-def test_trace_backend_must_match_across_sides(requested: str, actual: str, reason: str) -> None:
-    lp = torch.tensor([-1.0])
-    row = _sample_traces()[0]
-    report = evaluate_qwen4_strict_logp_gate(
-        rollout_logprobs=lp,
-        actor_logprobs=lp,
-        weight_version=_sync_version(),
-        rollout_traces=[row],
-        actor_traces=[replace(row, requested_backend=requested, actual_backend=actual)],
-    )
-    assert report["passed"] is False
-    assert report["first_drift"]["reason"] == reason
-
-
-def test_conflicting_trainer_modes_cannot_pass() -> None:
-    with pytest.raises(ValueError, match="trainer_mode and mode disagree"):
-        WeightVersionMeta.from_mapping({**_sync_version().__dict__, "mode": "off_policy"})
+def test_weight_version_mapping_rejections(patch: dict[str, object], match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        WeightVersionMeta.from_mapping({**_sync_version(1).__dict__, **patch})
 
 
 def test_merge_rejects_inconsistent_rank_verdicts() -> None:
-    lp = torch.tensor([-1.0])
-    report = evaluate_qwen4_strict_logp_gate(
-        rollout_logprobs=lp,
-        actor_logprobs=lp,
-        weight_version=_sync_version(),
-        rollout_traces=_sample_traces(),
-        actor_traces=_sample_traces(),
-    )
+    report = _eval()
     assert merge_gate_reports([report])["passed"] is True
     patches: tuple[dict[str, object], ...] = (
         {"passed": "false"},
@@ -701,24 +619,13 @@ def test_merge_rejects_inconsistent_rank_verdicts() -> None:
         assert any("rank 0" in r for r in merged["failure_reasons"])
 
 
-def test_explicit_null_mode_cannot_fall_back_to_alias() -> None:
-    data = {**_sync_version().__dict__, "mode": "sync_colocate", "trainer_mode": None}
-    with pytest.raises(ValueError, match="trainer_mode"):
-        WeightVersionMeta.from_mapping(data)
-
-
 @pytest.mark.parametrize("side", ["rollout_logprobs", "actor_logprobs"])
 def test_gate_rejects_lossy_casts(side: str) -> None:
     lp = torch.tensor([-1.0], dtype=torch.float32)
-    inputs = {"rollout_logprobs": lp, "actor_logprobs": lp}
+    inputs: dict[str, object] = {"rollout_logprobs": lp, "actor_logprobs": lp}
     inputs[side] = lp.double() + 1e-12
-    assert torch.equal(inputs[side].float(), lp)
-    report = evaluate_qwen4_strict_logp_gate(
-        **inputs,
-        weight_version=_sync_version(),
-        rollout_traces=_sample_traces(),
-        actor_traces=_sample_traces(),
-    )
+    assert torch.equal(inputs[side].float(), lp)  # type: ignore[union-attr]
+    report = _eval(**inputs)
     assert report["passed"] is False
     assert any("float32" in reason for reason in report["failure_reasons"])
 
@@ -726,13 +633,7 @@ def test_gate_rejects_lossy_casts(side: str) -> None:
 def test_cli_rejects_pickled_objects_with_serialization_hint(tmp_path: Path) -> None:
     path = tmp_path / "unsafe.pt"
     torch.save({"weight_version": _sync_version()}, path)
-    result = subprocess.run(
-        [sys.executable, str(SCRIPT), "logprob-diff", "--input", str(path)],
-        capture_output=True,
-        text=True,
-        env={**os.environ, "PYTHONPATH": str(SCRIPT.parents[1])},
-        check=False,
-    )
+    result = _run_cli("logprob-diff", "--input", str(path))
     assert result.returncode != 0
     assert "dataclasses.asdict" in result.stderr
 
@@ -752,12 +653,6 @@ def test_dump_meta_checks_both_sides_before_equality(field: str, value: object) 
     for left, right in ((valid, bad), (bad, valid)):
         with pytest.raises(ValueError, match="boolean|integers"):
             _reconcile_dump_meta(left, right)
-
-
-def test_gate_rejects_unvalidated_trainer_batch() -> None:
-    batch = {**_sync_version(1).__dict__, "samples": [{"token_policy_versions": [1, 2]}]}
-    with pytest.raises(ValueError, match="samples"):
-        WeightVersionMeta.from_mapping(batch)
 
 
 def test_release_requires_typed_logprobs() -> None:
@@ -784,7 +679,6 @@ def test_release_requires_typed_logprobs() -> None:
         ("logprobs", "k3_kl", float("nan")),
         ("layers", "rollout_kernel_ids", []),
         ("layers", "actor_kernel_ids", [""]),
-        ("layers", "actor_kernel_ids", ["other"]),
         ("layers", "nodes_differ", False),
         ("selection_mismatches", "route_replay", True),
         ("selection_mismatches", "gdn_state", 1),
@@ -797,13 +691,7 @@ def test_merge_excludes_malformed_rank_before_aggregation(
     section: str, field: str, value: object
 ) -> None:
     lp = torch.tensor([-1.0])
-    report = evaluate_qwen4_strict_logp_gate(
-        rollout_logprobs=lp,
-        actor_logprobs=lp,
-        weight_version=_sync_version(),
-        rollout_traces=_sample_traces(),
-        actor_traces=_sample_traces(),
-    )
+    report = _eval(rollout_logprobs=lp, actor_logprobs=lp)
     bad = json.loads(json.dumps(report))
     target = bad[section] if section else bad
     if section == "layers":

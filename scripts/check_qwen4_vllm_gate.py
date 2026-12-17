@@ -136,13 +136,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_merge = sub.add_parser("merge", help="merge per-rank JSON gate reports")
     p_merge.add_argument("reports", nargs="+", help="input JSON report files")
-    for parser in (p_cmp, p_diff):
+    for parser in (p_cmp, p_diff, p_merge):
         parser.add_argument("--require-release-profile", action="store_true")
+        parser.add_argument("--out", help="optional JSON report output path")
+    for parser in (p_cmp, p_diff):
         parser.add_argument(
             "--non-bi", action="store_true", help="diagnostic only, exit 0 even on drift"
         )
-        parser.add_argument("--out", help="optional JSON report output path")
-    p_merge.add_argument("--out", help="optional merged JSON report output path")
 
     args = ap.parse_args(argv)
     non_bi = bool(getattr(args, "non_bi", False))
@@ -162,7 +162,9 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 for r in range(args.dp)
             ]
-            report = merge_gate_reports(rank_reports)
+            report = merge_gate_reports(
+                rank_reports, require_release_profile=args.require_release_profile
+            )
     elif args.cmd == "logprob-diff":
         payload = _load_payload(Path(args.input))
         report = evaluate_rollout_logprob_diff_payload(
@@ -170,7 +172,8 @@ def main(argv: list[str] | None = None) -> int:
         )
     else:
         report = merge_gate_reports(
-            [json.loads(Path(p).read_text(encoding="utf-8")) for p in args.reports]
+            [json.loads(Path(p).read_text(encoding="utf-8")) for p in args.reports],
+            require_release_profile=args.require_release_profile,
         )
 
     if non_bi:
