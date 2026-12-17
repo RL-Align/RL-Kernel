@@ -7,10 +7,20 @@ from rl_engine.distributed.algorithms.collectives import (
     TorchDistributedDeterministicCollective,
     create_deterministic_collective,
 )
+from rl_engine.distributed.transports.hccl import (
+    AscendDeterministicCollective,
+    CollectiveAccounting,
+    CollectiveCallRecord,
+    fixed_tree_reduce,
+)
 
 __all__ = [
+    "AscendDeterministicCollective",
+    "CollectiveAccounting",
+    "CollectiveCallRecord",
     "DeterministicCollective",
     "RCCLDeterministicCollective",
     "TorchDistributedDeterministicCollective",
     "create_deterministic_collective",
+    "fixed_tree_reduce",
 ]
