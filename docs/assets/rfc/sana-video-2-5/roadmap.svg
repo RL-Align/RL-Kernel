@@ -24,6 +24,7 @@
   <text x="42" y="937" font-size="15" fill="#594276" font-weight="700" text-anchor="start">PHASE B / P1</text>
   <rect x="24" y="1057" width="912" height="86" rx="12" fill="#ede4f6" stroke="#9e83b6" stroke-dasharray="6 4"/>
   <text x="42" y="1081" font-size="15" fill="#594276" font-weight="700" text-anchor="start">ROCm AND INTEGRATION / P1</text>
+  <path d="M312 488L345 488" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-from="13" data-to="14"/>
   <path d="M615 538L648 538" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-from="37" data-to="17"/>
   <path d="M783 558L783 610" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-from="17" data-to="19"/>
   <path d="M648 632L615 632" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-from="19" data-to="21"/>
@@ -118,11 +119,11 @@
   <text x="52" y="483" font-size="13.5" fill="#152840" font-weight="700" text-anchor="start">13 · audio_text_attention</text>
   <text x="52" y="499" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs 03, 07</text>
   </g>
-  <g id="row-14" data-card="true" data-depends-on="03, 07" role="group" aria-labelledby="row-14-title">
-    <title id="row-14-title">14 · bidirectional_av_attention. Needs 03, 07</title>
+  <g id="row-14" data-card="true" data-depends-on="03, 07, 13" role="group" aria-labelledby="row-14-title">
+    <title id="row-14-title">14 · bidirectional_av_attention. Needs 03, 07, 13</title>
   <rect x="345" y="466" width="270" height="42" rx="8" fill="#ffffff" stroke="#b6cadd"/>
   <text x="355" y="483" font-size="13.5" fill="#152840" font-weight="700" text-anchor="start">14 · bidirectional_av_attention</text>
-  <text x="355" y="499" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs 03, 07</text>
+  <text x="355" y="499" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs 03, 07, 13</text>
   </g>
   <g id="row-15" data-card="true" data-depends-on="05, 07" role="group" aria-labelledby="row-15-title">
     <title id="row-15-title">15 · modulation_and_mlps. Needs 05, 07</title>
@@ -190,11 +191,11 @@
   <text x="52" y="771" font-size="13.5" fill="#17665d" font-weight="700" text-anchor="start">26 · adapter_serialization</text>
   <text x="52" y="787" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs 22</text>
   </g>
-  <g id="row-24" data-card="true" data-depends-on="19, 22, 23" role="group" aria-labelledby="row-24-title">
-    <title id="row-24-title">24 · lora_backward_gate. Needs 19, 22, 23 · 1 GPU</title>
+  <g id="row-24" data-card="true" data-depends-on="19, 20, 22, 23" role="group" aria-labelledby="row-24-title">
+    <title id="row-24-title">24 · lora_backward_gate. Needs 19, 20, 22, 23 · 1 GPU</title>
   <rect x="345" y="754" width="270" height="42" rx="8" fill="#fff1d2" stroke="#bb8d53"/>
   <text x="355" y="771" font-size="13.5" fill="#7d4712" font-weight="700" text-anchor="start">24 · lora_backward_gate</text>
-  <text x="355" y="787" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs 19, 22, 23 · 1 GPU</text>
+  <text x="355" y="787" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Needs 19, 20, 22, 23 · 1 GPU</text>
   </g>
   <g id="row-38" data-card="true" data-depends-on="24, 25, 26" role="group" aria-labelledby="row-38-title">
     <title id="row-38-title">38 · fsdp_reduced_parity. Needs 24, 25, 26 · 2 and 4 GPUs</title>

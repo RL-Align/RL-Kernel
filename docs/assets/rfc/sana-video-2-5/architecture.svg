@@ -34,7 +34,7 @@
   <path d="M723 591V631" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
   <path d="M444 698V742" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
   <path d="M723 698V742" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
-  <path d="M723 814V830H428V870" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M723 820V830H428V870" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
   <path d="M723 830V870" fill="none" stroke="#475d73" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
   <g data-card="true">
   <rect x="42" y="127" width="272" height="68" rx="8" fill="#e0edfc" stroke="#a8c7e4"/>
@@ -65,8 +65,8 @@
   <rect x="530" y="252" width="388" height="77" rx="8" fill="#e7f6f1" stroke="#a5cdbf"/>
   <text x="543" y="274" font-size="15" fill="#17665d" font-weight="700" text-anchor="start">Audio self-attention · 13</text>
   <text x="543" y="292" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Width 1,408 · 22 heads</text>
-  <text x="543" y="308" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">GatedAttention with per-head RMSNorm</text>
-  <text x="543" y="324" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Time RoPE on audio tokens</text>
+  <text x="543" y="308" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Shared GatedAttention owned by row 13</text>
+  <text x="543" y="324" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Per-head RMSNorm · time RoPE</text>
   </g>
   <g data-card="true">
   <rect x="42" y="346" width="388" height="76" rx="8" fill="#e0edfc" stroke="#a8c7e4"/>
@@ -78,13 +78,13 @@
   <g data-card="true">
   <rect x="530" y="346" width="388" height="76" rx="8" fill="#e7f6f1" stroke="#a5cdbf"/>
   <text x="543" y="368" font-size="15" fill="#17665d" font-weight="700" text-anchor="start">Audio text cross-attention · 13</text>
-  <text x="543" y="386" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">GatedAttention with per-head RMSNorm</text>
-  <text x="543" y="402" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Per-head output gate and boolean text mask</text>
+  <text x="543" y="386" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Shared GatedAttention · per-head RMSNorm</text>
+  <text x="543" y="402" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Head output gate and boolean text mask</text>
   </g>
   <g data-card="true">
   <rect x="140" y="437" width="680" height="67" rx="8" fill="#ffffff" stroke="#b6cadd"/>
   <text x="153" y="459" font-size="15" fill="#152840" font-weight="700" text-anchor="start">Bidirectional AV cross-attention · 14</text>
-  <text x="153" y="477" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Both directions read the same pre-exchange states · RoPE uses seconds</text>
+  <text x="153" y="477" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Reuse GatedAttention from row 13 · both directions read the same pre-exchange states</text>
   <text x="153" y="493" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Gated updates are added to both streams before their MLPs.</text>
   </g>
   <g data-card="true">
@@ -105,26 +105,30 @@
   <text x="55" y="671" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Video: final Attention Residuals read and unpatchify. Audio: output norm and stereo latent projection.</text>
   </g>
   <g data-card="true">
-  <rect x="42" y="742" width="422" height="72" rx="8" fill="#fff1d2" stroke="#bb8d53"/>
+  <rect x="42" y="742" width="422" height="78" rx="8" fill="#fff1d2" stroke="#bb8d53"/>
   <text x="55" y="764" font-size="15" fill="#7d4712" font-weight="700" text-anchor="start">Joint base sampler · 16, 20, 21</text>
   <text x="55" y="782" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">30 steps · video shift 12 · audio shift 3 · eta 0.6</text>
-  <text x="55" y="798" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Joint null pass · draw video then audio · advance both states</text>
+  <text x="55" y="798" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Joint null pass · draw video then audio</text>
+  <text x="55" y="814" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Replay all 30 steps through the training callback.</text>
   </g>
   <g data-card="true">
-  <rect x="496" y="742" width="422" height="72" rx="8" fill="#e7f6f1" stroke="#a5cdbf"/>
+  <rect x="496" y="742" width="422" height="78" rx="8" fill="#e7f6f1" stroke="#a5cdbf"/>
   <text x="509" y="764" font-size="15" fill="#17665d" font-weight="700" text-anchor="start">Rank-32 LoRA flow matching · 23, 24, 38, 27</text>
   <text x="509" y="782" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Training shifts 6 / 2 · summed velocity MSE</text>
-  <text x="509" y="798" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Checkpoint recomputation · FSDP 2/4 GPUs before 8 GPUs</text>
+  <text x="509" y="798" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">FSDP 2/4 GPUs before 8 GPUs · checkpoint recomputation</text>
+  <text x="509" y="814" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Match the effective batch and loss weights across layouts.</text>
   </g>
   <g data-card="true">
   <rect x="42" y="870" width="422" height="65" rx="8" fill="#e0edfc" stroke="#a8c7e4"/>
   <text x="55" y="892" font-size="15" fill="#245983" font-weight="700" text-anchor="start">Unmerged adapter</text>
-  <text x="55" y="910" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Same strict path: train and rollout match bytewise.</text>
+  <text x="55" y="910" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Same one-GPU profile: train callback and rollout</text>
+  <text x="55" y="926" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">match bytewise across all 30 steps.</text>
   </g>
   <g data-card="true">
   <rect x="496" y="870" width="422" height="65" rx="8" fill="#ffffff" stroke="#b6cadd"/>
   <text x="509" y="892" font-size="15" fill="#152840" font-weight="700" text-anchor="start">Merged adapter</text>
-  <text x="509" y="910" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Compare merged and unmerged by tolerance.</text>
+  <text x="509" y="910" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Exact replay within merged mode. Compare against</text>
+  <text x="509" y="926" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">official merged and native unmerged by tolerance.</text>
   </g>
   <text x="42" y="1006" font-size="14" fill="#594276" font-weight="400" text-anchor="start">LTX video VAE · 120 frames at 24 fps     |     H3 audio VAE · 32 kHz stereo     |     AV mux</text>
 </svg>
