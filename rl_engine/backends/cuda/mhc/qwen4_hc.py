@@ -11,18 +11,22 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 
 from rl_engine.backends.shared.triton.gemm.det_gemm import _det_gemm_fp32_kernel
-from rl_engine.reference.mhc.qwen4_hc import HIDDEN, STREAMS, WIDTH
+from rl_engine.reference.mhc.qwen4_hc import HIDDEN, RANK, STREAMS, WIDTH
 
-_EPILOGUE_TILE = 512
+_EPILOGUE_TILE = 1024
 _GEMM_TILE_M = 32
 
 
-def _matmul(a, b):
+def _matmul(a, b, *, is_wgrad: bool = False):
     m, k = a.shape
     n = b.shape[1]
     out = a.new_empty((m, n))
-    block_m = _GEMM_TILE_M
-    block_n = 64 if n == WIDTH else 32
+    if is_wgrad and m == WIDTH:
+        block_m, block_n, num_stages = 64, 64, 3
+    elif n == WIDTH:
+        block_m, block_n, num_stages = _GEMM_TILE_M, 64, 3
+    else:
+        block_m, block_n, num_stages = _GEMM_TILE_M, 32, 4
     # Launch the existing FP32 accumulator kernel with BF16 tensor-core inputs.
     # The K tile and accumulation order are fixed for all batch sizes.
     _det_gemm_fp32_kernel[(triton.cdiv(m, block_m), triton.cdiv(n, block_n))](
@@ -40,6 +44,7 @@ def _matmul(a, b):
         BLOCK_K=64,
         PROMOTE_INPUTS=False,
         num_warps=4,
+        num_stages=num_stages,
     )
     return out
 
@@ -58,13 +63,133 @@ class _Linear(torch.autograd.Function):
             grad = grad.contiguous()
             return (
                 _matmul(grad, weight) if ctx.needs_input_grad[0] else None,
-                _matmul(grad.t(), x) if ctx.needs_input_grad[1] else None,
+                _matmul(grad.t(), x, is_wgrad=True) if ctx.needs_input_grad[1] else None,
             )
 
 
 def linear_cuda(x, weight):
     with torch.cuda.device(x.device):
         return _Linear.apply(x, weight)
+
+
+@triton.jit
+def _down_silu_forward(
+    down,
+    low_rank,
+    injection,
+    d_row,
+    d_col,
+    RANK_DIM: tl.constexpr = RANK,
+    HC: tl.constexpr = STREAMS,
+    HAS_INJECTION: tl.constexpr = False,
+):
+    row = tl.program_id(0).to(tl.int64)
+    col = tl.arange(0, RANK_DIM).to(tl.int64)
+    val = tl.load(down + row * d_row + col * d_col).to(tl.float32) * (1.0 / HC)
+    tl.store(low_rank + row * RANK_DIM + col, val * tl.sigmoid(val))
+    if HAS_INJECTION:
+        s = tl.arange(0, HC).to(tl.int64)
+        inj = tl.load(down + row * d_row + (RANK_DIM + s) * d_col)
+        tl.store(injection + row * HC + s, inj)
+
+
+@triton.jit
+def _down_silu_backward(
+    down,
+    d_low_rank,
+    d_injection,
+    d_down,
+    d_row,
+    d_col,
+    dl_row,
+    dl_col,
+    di_row,
+    di_col,
+    D: tl.constexpr,
+    RANK_DIM: tl.constexpr = RANK,
+    HC: tl.constexpr = STREAMS,
+    HAS_D_LOW: tl.constexpr = True,
+    HAS_INJECTION: tl.constexpr = False,
+    HAS_D_INJ: tl.constexpr = False,
+):
+    row = tl.program_id(0).to(tl.int64)
+    col = tl.arange(0, RANK_DIM).to(tl.int64)
+    out_base = d_down + row * D
+    if HAS_D_LOW:
+        val = tl.load(down + row * d_row + col * d_col).to(tl.float32) * (1.0 / HC)
+        sig = tl.sigmoid(val)
+        dy = tl.load(d_low_rank + row * dl_row + col * dl_col).to(tl.float32)
+        grad = dy * (sig * (1.0 + val * (1.0 - sig))) * (1.0 / HC)
+        tl.store(out_base + col, grad)
+    else:
+        tl.store(out_base + col, tl.zeros((RANK_DIM,), dtype=tl.bfloat16))
+    if HAS_INJECTION:
+        s = tl.arange(0, HC).to(tl.int64)
+        if HAS_D_INJ:
+            inj_g = tl.load(d_injection + row * di_row + s * di_col)
+        else:
+            inj_g = tl.zeros((HC,), dtype=tl.bfloat16)
+        tl.store(out_base + RANK_DIM + s, inj_g)
+        if D > RANK_DIM + HC:
+            pad_n: tl.constexpr = D - (RANK_DIM + HC)
+            # Round up to next power of 2 for Triton arange mask.
+            pad_blk: tl.constexpr = 16
+            p = tl.arange(0, pad_blk).to(tl.int64)
+            tl.store(
+                out_base + RANK_DIM + HC + p,
+                tl.zeros((pad_blk,), dtype=tl.bfloat16),
+                mask=p < pad_n,
+            )
+
+
+class _DownSplitSiLU(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, down):
+        ctx.save_for_backward(down)
+        has_injection = down.shape[1] > RANK
+        ctx.has_injection = has_injection
+        low_rank = down.new_empty((down.shape[0], RANK))
+        injection = down.new_empty((down.shape[0], STREAMS)) if has_injection else None
+        _down_silu_forward[(down.shape[0],)](
+            down,
+            low_rank,
+            injection if has_injection else low_rank,
+            *down.stride(),
+            HAS_INJECTION=has_injection,
+            num_warps=4,
+        )
+        return low_rank, injection
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, d_low_rank, d_injection):
+        (down,) = ctx.saved_tensors
+        if not ctx.needs_input_grad[0]:
+            return None
+        with torch.cuda.device(down.device):
+            d_down = down.new_empty(down.shape)
+            has_d_low = d_low_rank is not None
+            has_d_inj = ctx.has_injection and d_injection is not None
+            _down_silu_backward[(down.shape[0],)](
+                down,
+                d_low_rank if has_d_low else down,
+                d_injection if has_d_inj else down,
+                d_down,
+                *down.stride(),
+                *((0, 0) if not has_d_low else d_low_rank.stride()),
+                *((0, 0) if not has_d_inj else d_injection.stride()),
+                D=down.shape[1],
+                HAS_D_LOW=has_d_low,
+                HAS_INJECTION=ctx.has_injection,
+                HAS_D_INJ=has_d_inj,
+                num_warps=4,
+            )
+            return d_down
+
+
+def down_silu_cuda(down):
+    with torch.cuda.device(down.device):
+        return _DownSplitSiLU.apply(down)
 
 
 @triton.jit

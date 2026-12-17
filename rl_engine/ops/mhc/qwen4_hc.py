@@ -71,13 +71,14 @@ def qwen4_hc_lowrank_mix(
             return reference.lowrank_mix(normalized, down_weight, up_weight)
 
         _check_gemm_range(normalized, down_weight, up_weight)
-        from rl_engine.backends.cuda.mhc.qwen4_hc import gate_mix_cuda, linear_cuda
+        from rl_engine.backends.cuda.mhc.qwen4_hc import down_silu_cuda, gate_mix_cuda, linear_cuda
 
         return reference.lowrank_mix(
             normalized,
             down_weight,
             up_weight,
             linear=linear_cuda,
+            down_silu=down_silu_cuda,
             gate_mix=partial(gate_mix_cuda, launch_pdl=launch_pdl),
         )
 

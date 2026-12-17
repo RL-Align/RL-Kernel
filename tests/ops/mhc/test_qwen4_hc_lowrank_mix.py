@@ -313,3 +313,21 @@ def test_qw4_12_combine_write_back_bits(device):
     _assert_same_bits(
         torch.autograd.grad(output, inputs, grad), torch.autograd.grad(combined, inputs, grad)
     )
+
+
+@CUDA
+def test_cuda_lowrank_mix_partial_output_gradients():
+    inputs = _inputs(5, "cuda", inject=True)
+    mixed, injection = qwen4_hc_lowrank_mix(*inputs)
+    want, want_injection = _reference(*inputs)
+
+    got_mix_only = torch.autograd.grad(mixed, inputs, torch.ones_like(mixed), retain_graph=True)
+    ref_mix_only = torch.autograd.grad(want, inputs, torch.ones_like(want), retain_graph=True)
+    torch.testing.assert_close(got_mix_only, ref_mix_only, rtol=2e-2, atol=5e-3)
+    assert torch.count_nonzero(got_mix_only[1][RANK:]) == 0
+
+    got_inj_only = torch.autograd.grad(injection, inputs[:2], torch.ones_like(injection))
+    ref_inj_only = torch.autograd.grad(want_injection, inputs[:2], torch.ones_like(want_injection))
+    torch.testing.assert_close(got_inj_only, ref_inj_only, rtol=2e-2, atol=5e-3)
+    assert torch.count_nonzero(got_inj_only[1][:RANK]) == 0
+    assert torch.count_nonzero(got_inj_only[1][RANK + STREAMS :]) == 0

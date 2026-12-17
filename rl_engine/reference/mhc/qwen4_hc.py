@@ -25,11 +25,24 @@ def _torch_gate_mix(normalized: Tensor, logits: Tensor) -> Tensor:
     return (mixed / STREAMS).to(normalized.dtype)
 
 
-def lowrank_mix(normalized, down_weight, up_weight, *, linear=F.linear, gate_mix=_torch_gate_mix):
-    down = linear(normalized, down_weight)
-    low_rank = F.silu(down[:, :RANK].float() / STREAMS).to(normalized.dtype)
-    logits = linear(low_rank, up_weight)
+def _torch_down_silu(down: Tensor) -> tuple[Tensor, Tensor | None]:
+    low_rank = F.silu(down[:, :RANK].float() / STREAMS).to(down.dtype)
     injection = down[:, RANK : RANK + STREAMS] if down.shape[1] > RANK else None
+    return low_rank, injection
+
+
+def lowrank_mix(
+    normalized,
+    down_weight,
+    up_weight,
+    *,
+    linear=F.linear,
+    down_silu=_torch_down_silu,
+    gate_mix=_torch_gate_mix,
+):
+    down = linear(normalized, down_weight)
+    low_rank, injection = down_silu(down)
+    logits = linear(low_rank, up_weight)
     return gate_mix(normalized, logits), injection
 
 
