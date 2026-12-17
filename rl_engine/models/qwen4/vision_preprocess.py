@@ -74,14 +74,10 @@ EXPECTED_IMAGE_PROCESSOR_RUNTIME_TYPES: tuple[str, ...] = (
 )
 EXPECTED_VIDEO_PROCESSOR_TYPE = "Qwen3VLVideoProcessor"
 
-# pyproject.toml pin; must match the bring-up vLLM env (vllm 0.23 → tf 5.12.1).
-PYPROJECT_TRANSFORMERS_PIN = "5.12.1"
-
-# Interpreters known to carry a working ``import vllm, torch`` on this fleet.
-VLLM_PYTHON_CANDIDATES: tuple[str, ...] = (
-    "/mnt/2/44/dxsam/envs/vllm/bin/python",
-    "/mnt/2/hc/envs/vllm/bin/python",
-)
+# pyproject.toml pin (must stay aligned with the repo-wide dependency).
+# QW4-56/57/58 gates that need transformers≥5.26 belong in an isolated venv,
+# not a repo-wide downgrade.
+PYPROJECT_TRANSFORMERS_PIN = "5.13.1"
 
 # verl geo3k parquet-row keys (examples/data_preprocess/geo3k.py).
 GEO3K_REQUIRED_KEYS: tuple[str, ...] = (
@@ -335,80 +331,14 @@ def expected_temporal_grid_t(n_frames: int) -> int:
     return (int(n_frames) + EXPECTED_TEMPORAL_PATCH_SIZE - 1) // EXPECTED_TEMPORAL_PATCH_SIZE
 
 
-def resolve_vllm_python() -> str | None:
-    """Return a Python that can ``import vllm, torch``, else None.
-
-    Order: ``RL_KERNEL_VLLM_PYTHON`` → fleet candidates → ``sys.executable``.
-    """
-    import os
-    import subprocess
-    import sys
-
-    candidates = (
-        os.environ.get("RL_KERNEL_VLLM_PYTHON"),
-        *VLLM_PYTHON_CANDIDATES,
-        sys.executable,
-    )
-    for candidate in candidates:
-        if not candidate:
-            continue
-        path = Path(candidate)
-        if not path.is_file():
-            continue
-        probe = subprocess.run(
-            [str(path), "-c", "import vllm, torch; print(vllm.__version__)"],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=120,
-            env={**os.environ, "LD_LIBRARY_PATH": _vllm_ld_library_path(str(path))},
-        )
-        if probe.returncode == 0 and probe.stdout.strip():
-            return str(path)
-    return None
-
-
-def _vllm_ld_library_path(python_bin: str) -> str:
-    """Prepend torch's bundled CUDA 13 lib dir when present (QW4-58 pattern)."""
-    import os
-    import subprocess
-
-    probe = subprocess.run(
-        [
-            python_bin,
-            "-c",
-            "import pathlib, torch; "
-            "p=pathlib.Path(torch.__file__).resolve().parent.parent/"
-            "'nvidia'/'cu13'/'lib'; print(p if p.is_dir() else '')",
-        ],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    extra = probe.stdout.strip() if probe.returncode == 0 else ""
-    cur = os.environ.get("LD_LIBRARY_PATH", "")
-    return f"{extra}{os.pathsep}{cur}" if extra else cur
-
-
-def live_vllm_preprocess_status() -> Mapping[str, Any]:
-    """Probe whether a usable live vLLM install can participate in pixel parity."""
-    vpy = resolve_vllm_python()
-    if vpy is None:
-        return {
-            "available": False,
-            "python": None,
-            "reason": (
-                "no usable vLLM Python; set RL_KERNEL_VLLM_PYTHON or install under the fleet paths"
-            ),
-            "status": "INCONCLUSIVE",
-        }
-    return {
-        "available": True,
-        "python": vpy,
-        "reason": f"vllm+torch importable via {vpy}",
-        "status": "READY",
-    }
+def _pin_processor_device_cpu(processor: Any) -> Any:
+    """Force CPU for torchvision Fast processors (CUDA vs CPU pixels diverge)."""
+    if hasattr(processor, "to"):
+        try:
+            processor.to("cpu")
+        except Exception:
+            pass
+    return processor
 
 
 def load_image_processor(processor_dir: str | Path | None = None) -> Any:
@@ -417,7 +347,9 @@ def load_image_processor(processor_dir: str | Path | None = None) -> Any:
 
     root = resolve_processor_dir(processor_dir)
     assert_processor_config_pins(root)
-    return AutoImageProcessor.from_pretrained(str(root), trust_remote_code=True)
+    return _pin_processor_device_cpu(
+        AutoImageProcessor.from_pretrained(str(root), trust_remote_code=True)
+    )
 
 
 def load_video_processor(processor_dir: str | Path | None = None) -> Any:
@@ -426,7 +358,9 @@ def load_video_processor(processor_dir: str | Path | None = None) -> Any:
 
     root = resolve_processor_dir(processor_dir)
     assert_processor_config_pins(root)
-    return AutoVideoProcessor.from_pretrained(str(root), trust_remote_code=True)
+    return _pin_processor_device_cpu(
+        AutoVideoProcessor.from_pretrained(str(root), trust_remote_code=True)
+    )
 
 
 def tokenizer_assets_present(processor_dir: str | Path | None = None) -> bool:
@@ -435,100 +369,21 @@ def tokenizer_assets_present(processor_dir: str | Path | None = None) -> bool:
     return (root / "tiktoken.model").is_file() and (root / "tokenizer_config.json").is_file()
 
 
-def _patch_batch_feature_skip_tensor_conversion() -> None:
-    """Compat: transformers<5 BatchFeature lacks ``skip_tensor_conversion``."""
-    from transformers.feature_extraction_utils import BatchFeature
-
-    if getattr(BatchFeature, "_qwen4_skip_patch", False):
-        return
-    orig_init = BatchFeature.__init__
-
-    def _init(
-        self,
-        data=None,
-        tensor_type=None,
-        skip_tensor_conversion=None,
-        **kwargs,
-    ):
-        skip = set(skip_tensor_conversion or [])
-        held: dict[str, Any] = {}
-        if data is not None and skip:
-            for key in list(data.keys()):
-                if key in skip:
-                    held[key] = data.pop(key)
-        try:
-            orig_init(self, data=data, tensor_type=tensor_type, **kwargs)
-        except TypeError:
-            # Older signature without kwargs.
-            orig_init(self, data=data, tensor_type=tensor_type)
-        if held:
-            self.update(held)
-
-    BatchFeature.__init__ = _init  # type: ignore[method-assign]
-    BatchFeature._qwen4_skip_patch = True  # type: ignore[attr-defined]
-
-
-def _install_qwen4_processor_glue(processor_cls: type) -> type:
-    """Install missing multimodal glue referenced by released processing_qwen4.py.
-
-    The HF checkpoint's ``Qwen4VLProcessor.__call__`` calls ``_process_images``,
-    ``_process_videos``, and ``create_mm_token_type_ids``, but the shipped file
-    does not define them. We bind the contract documented by
-    ``replace_image_token`` / ``replace_video_token`` onto the class once.
-    """
-    if getattr(processor_cls, "_qwen4_glue_installed", False):
-        return processor_cls
-
-    processor_cls.attributes = ["image_processor", "tokenizer", "video_processor"]
-    processor_cls.image_processor_class = "AutoImageProcessor"
-    processor_cls.video_processor_class = "AutoVideoProcessor"
-    processor_cls.tokenizer_class = "AutoTokenizer"
-
-    def _process_images(self, images, **kwargs):
-        image_inputs = self.image_processor(images=images, **kwargs)
-        n_images = len(image_inputs["image_grid_thw"])
-        repls = [self.replace_image_token(image_inputs, idx) for idx in range(n_images)]
-        return image_inputs, repls
-
-    def _process_videos(self, videos, **kwargs):
-        video_inputs = self.video_processor(videos=videos, **kwargs)
-        if "video_metadata" not in video_inputs:
-            raise ValueError(
-                "Qwen4 video pad expansion requires video_metadata; pass "
-                "video_metadata=... (and prefer do_sample_frames=False for "
-                "pre-sampled frames)."
-            )
-        n_videos = len(video_inputs["video_grid_thw"])
-        repls = [self.replace_video_token(video_inputs, idx) for idx in range(n_videos)]
-        return video_inputs, repls
-
-    def create_mm_token_type_ids(self, input_ids):
-        rows: list[list[int]] = []
-        for ids in input_ids:
-            row: list[int] = []
-            for token in ids:
-                token_id = int(token)
-                if token_id == self.image_token_id:
-                    row.append(1)
-                elif token_id == self.video_token_id:
-                    row.append(2)
-                else:
-                    row.append(0)
-            rows.append(row)
-        return rows
-
-    processor_cls._process_images = _process_images  # type: ignore[attr-defined]
-    processor_cls._process_videos = _process_videos  # type: ignore[attr-defined]
-    processor_cls.create_mm_token_type_ids = create_mm_token_type_ids  # type: ignore[attr-defined]
-    processor_cls._qwen4_glue_installed = True  # type: ignore[attr-defined]
-    return processor_cls
+_REQUIRED_QWEN4_PROCESSOR_METHODS = (
+    "_process_images",
+    "_process_videos",
+    "create_mm_token_type_ids",
+)
 
 
 def load_qwen4_vl_processor(processor_dir: str | Path | None = None) -> Any:
     """Load full ``Qwen4VLProcessor`` with tokenizer + image/video sub-processors.
 
-    Requires tokenizer assets and ``xgrammar``. Applies a fail-closed glue shim
-    for methods the released ``processing_qwen4.py`` calls but does not define.
+    Fail-closed: does **not** monkey-patch HF classes or re-implement pad
+    expansion. If the released ``processing_qwen4.py`` is missing the methods
+    that define the train/vLLM boundary, raise so the gap is visible. Local
+    bring-up that needs a temporary shim must use
+    ``tests.models.qwen4.processor_compat.load_qwen4_vl_processor_with_compat_glue``.
     """
     from transformers import AutoImageProcessor, AutoTokenizer, AutoVideoProcessor
     from transformers.dynamic_module_utils import get_class_from_dynamic_module
@@ -541,29 +396,36 @@ def load_qwen4_vl_processor(processor_dir: str | Path | None = None) -> Any:
         )
     assert_processor_config_pins(root)
     assert_hf_revision_artifacts(root, require_tokenizer=True)
-    _patch_batch_feature_skip_tensor_conversion()
 
-    processor_cls = get_class_from_dynamic_module("processing_qwen4.Qwen4VLProcessor", str(root))
-    processor_cls = _install_qwen4_processor_glue(processor_cls)
+    processor_cls = get_class_from_dynamic_module(
+        "processing_qwen4.Qwen4VLProcessor", str(root)
+    )
+    missing = [
+        name
+        for name in _REQUIRED_QWEN4_PROCESSOR_METHODS
+        if not callable(getattr(processor_cls, name, None))
+    ]
+    if missing:
+        raise RuntimeError(
+            "Qwen4VLProcessor is missing "
+            f"{missing}; refusing to install a local pad-expansion shim in "
+            "library code. Pin an upstream transformers/vLLM processor that "
+            "defines these methods, or use the test-only compat loader under "
+            "tests.models.qwen4.processor_compat for local bring-up."
+        )
 
     tokenizer = AutoTokenizer.from_pretrained(str(root), trust_remote_code=True)
-    image_processor = AutoImageProcessor.from_pretrained(str(root), trust_remote_code=True)
-    video_processor = AutoVideoProcessor.from_pretrained(str(root), trust_remote_code=True)
-    processor = processor_cls(
+    image_processor = _pin_processor_device_cpu(
+        AutoImageProcessor.from_pretrained(str(root), trust_remote_code=True)
+    )
+    video_processor = _pin_processor_device_cpu(
+        AutoVideoProcessor.from_pretrained(str(root), trust_remote_code=True)
+    )
+    return processor_cls(
         image_processor=image_processor,
         tokenizer=tokenizer,
         video_processor=video_processor,
     )
-    # transformers≥5.12: unused_input_names / skip_tensor_conversion are
-    # read-only properties. Default skip already includes video_metadata.
-    skip = list(getattr(processor, "skip_tensor_conversion", []) or [])
-    if "video_metadata" not in skip:
-        # Older transformers only: try to extend; ignore if property is frozen.
-        try:
-            processor.skip_tensor_conversion = skip + ["video_metadata"]
-        except AttributeError:
-            pass
-    return processor
 
 
 def make_video_metadata(
@@ -847,7 +709,14 @@ def process_for_train(
     fps: float = DEFAULT_VIDEO_FPS,
     video_metadata: Sequence[Any] | None = None,
 ) -> Qwen4VisionPreprocessBatch:
-    """Train-path entry: identical implementation to the vLLM-facing helper."""
+    """Train-path entry over the pinned HF image/video **sub-processors**.
+
+    This is the shared SSOT for ``pixel_values`` / ``*_grid_thw`` produced by
+    ``AutoImageProcessor`` / ``AutoVideoProcessor``. It does **not** by itself
+    prove parity against a live vLLM multimodal processor — that gate is the
+    external/live comparison (``tests.models.qwen4.processor_compat`` + live
+    scripts), not a second wrapper around the same function.
+    """
     return _process_shared(
         images=images,
         videos=videos,
@@ -869,7 +738,12 @@ def process_for_vllm_rollout(
     fps: float = DEFAULT_VIDEO_FPS,
     video_metadata: Sequence[Any] | None = None,
 ) -> Qwen4VisionPreprocessBatch:
-    """vLLM-facing entry: must bitwise-match :func:`process_for_train`."""
+    """Rollout-facing entry over the **same pinned HF sub-processors**.
+
+    Callers that need bitwise equality with train must pass the same processor
+    objects (or the same ``processor_dir``) and keep them on CPU. External
+    vLLM processor parity is a separate live gate.
+    """
     return _process_shared(
         images=images,
         videos=videos,
@@ -1021,7 +895,31 @@ def assert_geo3k_verl_sample(sample: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _smart_resize_like_verl(image: Any) -> Any:
+    """Apply the same ``qwen_vl_utils.fetch_image`` / smart_resize path as verl.
+
+    Fail-closed: geo3k rows must go through ``fetch_image`` (min/max pixels +
+    patch factor) before the HF processor. Install ``qwen-vl-utils`` via the
+    ``qwen4-vision`` extra when exercising this path.
+    """
+    try:
+        from qwen_vl_utils import fetch_image  # type: ignore
+    except Exception as exc:  # pragma: no cover - import guard
+        raise RuntimeError(
+            "geo3k/verl image load requires qwen-vl-utils.fetch_image "
+            "(install the qwen4-vision extra); refusing RGB-only fallback"
+        ) from exc
+    # verl geo3k uses process_image → fetch_image with min/max pixels + patch factor.
+    return fetch_image({"image": image})
+
+
 def _load_geo3k_image(entry: Any, *, fixture_dir: Path | None) -> Any:
+    """Load a geo3k image entry to RGB PIL (verl ``_build_messages`` stage).
+
+    Does **not** apply ``fetch_image`` / smart_resize — that happens later in
+    :func:`_prepare_geo3k_image_for_processor`, matching verl's
+    ``process_image`` → HF processor boundary.
+    """
     from PIL import Image
 
     if isinstance(entry, Image.Image):
@@ -1043,6 +941,11 @@ def _load_geo3k_image(entry: Any, *, fixture_dir: Path | None) -> Any:
             raise FileNotFoundError(f"geo3k image not found: {entry}")
         return Image.open(path).convert("RGB")
     raise TypeError(f"unsupported geo3k image entry type: {type(entry)}")
+
+
+def _prepare_geo3k_image_for_processor(image: Any) -> Any:
+    """verl ``process_image`` equivalent: ``fetch_image`` then HF processor."""
+    return _smart_resize_like_verl(image)
 
 
 def build_verl_vlm_messages(
@@ -1158,7 +1061,12 @@ def process_geo3k_verl_sample(
     """
     assert_geo3k_verl_sample(sample)
     fixtures = Path(fixture_dir) if fixture_dir is not None else None
-    images = [_load_geo3k_image(entry, fixture_dir=fixtures) for entry in sample["images"]]
+    images = [
+        _prepare_geo3k_image_for_processor(
+            _load_geo3k_image(entry, fixture_dir=fixtures)
+        )
+        for entry in sample["images"]
+    ]
     if path == "train":
         batch = process_for_train(
             images=images,
@@ -1202,6 +1110,8 @@ def process_geo3k_verl_sample_full(
     messages, images, videos = build_verl_vlm_messages(sample, fixture_dir=fixture_dir)
     if videos:
         raise ValueError("geo3k full path in QW4-56 expects image-only samples; found videos")
+    # Match verl process_image → fetch_image before the HF processor.
+    images = [_prepare_geo3k_image_for_processor(image) for image in images]
     # Chat template expects multimodal parts without nested PIL under "image"
     # for Qwen4 (type=image alone is enough when images= is passed separately).
     chat_messages: list[dict[str, Any]] = []
@@ -1299,5 +1209,4 @@ def summarize_processor_pins() -> Mapping[str, Any]:
         "geo3k_data_source": GEO3K_DATA_SOURCE,
         "local_processor_dir": str(_DEFAULT_LOCAL_PROCESSOR_DIR),
         "pinned_artifact_files": sorted(_PINNED_ARTIFACT_SHA256),
-        "live_vllm": dict(live_vllm_preprocess_status()),
     }

@@ -15,35 +15,19 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-# Fleet / workspace candidates (first existing ``rl_dataset.py`` wins).
-VERL_RL_DATASET_CANDIDATES: tuple[Path, ...] = (
-    Path("/mnt/2/hc/FinAgent/verl/verl/utils/dataset/rl_dataset.py"),
-    Path(__file__).resolve().parents[4]
-    / "FinAgent"
-    / "verl"
-    / "verl"
-    / "utils"
-    / "dataset"
-    / "rl_dataset.py",
-)
-
-
 def resolve_verl_rl_dataset_path() -> Path | None:
-    """Return the first readable ``rl_dataset.py``, else None.
+    """Return ``rl_dataset.py`` from ``RL_KERNEL_VERL_RL_DATASET``, else None.
 
-    Honors ``RL_KERNEL_VERL_RL_DATASET`` when set to an explicit file path.
+    No hard-coded personal/fleet paths: callers must pin an explicit file via
+    the environment variable (or skip the AST-parity test).
     """
     import os
 
     override = os.environ.get("RL_KERNEL_VERL_RL_DATASET")
-    candidates: list[Path] = []
-    if override:
-        candidates.append(Path(override))
-    candidates.extend(VERL_RL_DATASET_CANDIDATES)
-    for path in candidates:
-        if path.is_file():
-            return path
-    return None
+    if not override:
+        return None
+    path = Path(override)
+    return path if path.is_file() else None
 
 
 def load_verl_build_messages() -> Callable[..., list[dict[str, Any]]] | None:
@@ -68,14 +52,10 @@ def load_verl_build_messages() -> Callable[..., list[dict[str, Any]]] | None:
     if method is None:
         raise RuntimeError(f"_build_messages not found in {path}")
 
-    func = ast.FunctionDef(
-        name="verl_build_messages",
-        args=method.args,
-        body=method.body,
-        decorator_list=[],
-        returns=method.returns,
-        type_comment=method.type_comment,
-    )
+    # Reuse the extracted FunctionDef node (keeps type_params on 3.12+).
+    method.name = "verl_build_messages"
+    method.decorator_list = []
+    func = method
     module = ast.Module(
         body=[
             ast.Import(names=[ast.alias("copy", None)]),
