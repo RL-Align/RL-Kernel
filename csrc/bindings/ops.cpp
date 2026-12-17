@@ -571,6 +571,31 @@ std::vector<torch::Tensor> deterministic_attention_backward(
     double scale,
     torch::optional<torch::Tensor> key_padding_mask);
 
+#if !defined(USE_ROCM) && !defined(KERNEL_ALIGN_WITH_ROCM)
+// Strict D256 / GQA-6 paged attention core (Qwen3.8-27B, RFC #954 row 14)
+std::vector<torch::Tensor> deterministic_attention_d256_forward(
+    torch::Tensor q,
+    torch::Tensor k_pages,
+    torch::Tensor v_pages,
+    torch::Tensor page_table,
+    torch::Tensor token_req,
+    torch::Tensor token_pos,
+    bool output_fp32);
+
+std::vector<torch::Tensor> deterministic_attention_d256_backward(
+    torch::Tensor grad_output,
+    torch::Tensor q,
+    torch::Tensor k_pages,
+    torch::Tensor v_pages,
+    torch::Tensor page_table,
+    torch::Tensor token_req,
+    torch::Tensor token_pos,
+    torch::Tensor query_start,
+    torch::Tensor seq_lens,
+    torch::Tensor jobs,
+    torch::Tensor state);
+#endif
+
 #if defined(KERNEL_ALIGN_WITH_ROCM)
 torch::Tensor deterministic_rope_apply_rocm(
     torch::Tensor x,
@@ -1196,6 +1221,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "deterministic_attention_backward",
         &deterministic_attention_backward,
         "Deterministic standard softmax attention backward (dQ, dK, dV)");
+#if !defined(USE_ROCM) && !defined(KERNEL_ALIGN_WITH_ROCM)
+    m.def(
+        "deterministic_attention_d256_forward",
+        &deterministic_attention_d256_forward,
+        "Strict D256 paged causal attention forward (out, state = (m, Z))");
+    m.def(
+        "deterministic_attention_d256_backward",
+        &deterministic_attention_d256_backward,
+        "Strict D256 paged causal attention backward (dQ, dK pages, dV pages)");
+#endif
 #if defined(KERNEL_ALIGN_WITH_ROCM)
     m.def(
         "deterministic_rope_apply_rocm",
