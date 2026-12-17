@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="960" height="808" viewBox="0 0 960 808"
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="826" viewBox="0 0 960 826"
      role="img" aria-labelledby="title desc" font-family="Arial, Liberation Sans, DejaVu Sans, sans-serif">
   <title id="title">Inside a MAGI-2 Preview block</title>
   <desc id="desc">Packed attention uses forward and reverse context-parallel exchanges. Dense layers use modality-specific SwiGLU7. MoE layers split and merge the expert-head path and sum the routed, shared and modality-specific shared experts before mHC restoration.</desc>
@@ -7,14 +7,14 @@
       <path d="M0 0L8 4L0 8Z" fill="#475d73"/>
     </marker>
   </defs>
-  <rect x="0.5" y="0.5" width="959" height="807" rx="16" fill="#ffffff" stroke="#cad8e6"/>
+  <rect x="0.5" y="0.5" width="959" height="825" rx="16" fill="#ffffff" stroke="#cad8e6"/>
   <text x="32" y="45" font-size="30" fill="#152840" font-weight="700" text-anchor="start">Inside a MAGI-2 Preview block</text>
   <text x="33" y="75" font-size="15" fill="#475d73" font-weight="400" text-anchor="start">WS1 operator boundaries and WS2 restoration paths</text>
   <rect x="24" y="93" width="912" height="227" rx="12" fill="#e0edfc" stroke="#a8c7e4"/>
   <text x="42" y="117" font-size="15" fill="#245983" font-weight="700" text-anchor="start">ATTENTION / ALL 40 LAYERS</text>
   <rect x="24" y="329" width="912" height="368" rx="12" fill="#e7f6f1" stroke="#a5cdbf"/>
   <text x="42" y="353" font-size="15" fill="#17665d" font-weight="700" text-anchor="start">FEEDFORWARD / PATH SELECTED BY LAYER</text>
-  <rect x="24" y="706" width="912" height="77" rx="12" fill="#f6f9fc" stroke="#cad8e6"/>
+  <rect x="24" y="706" width="912" height="95" rx="12" fill="#f6f9fc" stroke="#cad8e6"/>
   <text x="42" y="730" font-size="15" fill="#152840" font-weight="700" text-anchor="start">NUMERICAL AND OWNERSHIP CHECKS</text>
   <rect x="305" y="365" width="613" height="239" rx="10" fill="#ffffff" stroke="#a5cdbf"/>
   <text x="322" y="389" font-size="15" fill="#17665d" font-weight="700" text-anchor="start">Routed MoE and shared branches · 14–16, 22</text>
@@ -132,4 +132,5 @@
   </g>
   <text x="42" y="753" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">SwiGLU7: FP32 · α 1.702 · clamp limit 7 · linear branch +1</text>
   <text x="42" y="772" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Routing: gather unbiased scores, normalize and scale ×4.9 · EP8: 12 real heads in 16 slots</text>
+  <text x="42" y="791" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Rows 10 and 15 replay weight slices and paired tensors from the official capture in row 03.</text>
 </svg>

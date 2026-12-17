@@ -37,7 +37,8 @@
   <g data-card="true">
   <rect x="496" y="128" width="422" height="67" rx="8" fill="#ffffff" stroke="#b6cadd"/>
   <text x="509" y="150" font-size="15" fill="#152840" font-weight="700" text-anchor="start">SandAI inference reference</text>
-  <text x="509" y="168" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Independent official reference supplies comparison tensors</text>
+  <text x="509" y="168" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Official trace: CP8/EP8 on 8×H100</text>
+  <text x="509" y="184" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Dense and routed expert weight slices · 03</text>
   </g>
   <g data-card="true">
   <rect x="42" y="251" width="876" height="70" rx="8" fill="#e0edfc" stroke="#a8c7e4"/>
@@ -77,18 +78,18 @@
   <rect x="42" y="684" width="262" height="70" rx="8" fill="#f4effa" stroke="#c4b1d6"/>
   <text x="55" y="706" font-size="15" fill="#594276" font-weight="700" text-anchor="start">Preview output · 30–33</text>
   <text x="55" y="724" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Native conditioning and 540p decode</text>
-  <text x="55" y="740" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Interpolate and re-noise video latents</text>
+  <text x="55" y="740" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Sealed interpolation and re-noise · 33</text>
   </g>
   <g data-card="true">
   <rect x="329" y="684" width="308" height="70" rx="8" fill="#f4effa" stroke="#c4b1d6"/>
-  <text x="342" y="706" font-size="15" fill="#594276" font-weight="700" text-anchor="start">Refiner DiT · 43–44</text>
-  <text x="342" y="724" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">30 layers · width 4,096 · local windows</text>
-  <text x="342" y="740" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Separate weights and five video updates</text>
+  <text x="342" y="706" font-size="15" fill="#594276" font-weight="700" text-anchor="start">Isolated refiner parity · 43–44</text>
+  <text x="342" y="724" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Window planner · 30 layers · width 4,096</text>
+  <text x="342" y="740" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Five updates against sealed official inputs</text>
   </g>
   <g data-card="true">
   <rect x="662" y="684" width="256" height="70" rx="8" fill="#f4effa" stroke="#c4b1d6"/>
   <text x="675" y="706" font-size="15" fill="#594276" font-weight="700" text-anchor="start">1080p integration · 34</text>
-  <text x="675" y="724" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Turbo VAE decodes refined video.</text>
-  <text x="675" y="740" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Preview audio carries through.</text>
+  <text x="675" y="724" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Preview 26 → full 100+5 run</text>
+  <text x="675" y="740" font-size="13" fill="#475d73" font-weight="400" text-anchor="start">Turbo VAE · keep Preview audio</text>
   </g>
 </svg>
