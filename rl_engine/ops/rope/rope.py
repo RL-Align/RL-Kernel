@@ -76,6 +76,8 @@ def _validate_positions_tensor(positions: Tensor) -> None:
         raise ValueError(f"positions must be [S]/[T] or [B, S], got shape {tuple(positions.shape)}")
     if positions.dtype == torch.bool or positions.is_floating_point() or positions.is_complex():
         raise TypeError(f"positions must have an integer dtype, got {positions.dtype}")
+    if positions.device.type != "meta" and positions.numel() > 0 and bool((positions < 0).any()):
+        raise ValueError("positions must contain non-negative integers")
 
 
 def resolve_rotary_dim(
@@ -311,14 +313,16 @@ def plan_rope_layout(
     if layout == "thd":
         if x.ndim != 3:
             raise ValueError(f"layout='thd' requires 3D x [T, H, D], got shape {x_shape}")
-        if pos_ndim != 1:
-            raise ValueError(f"layout='thd' requires 1D positions [T], got shape {pos_shape}")
+        if pos_ndim not in (1, 2):
+            raise ValueError(
+                f"layout='thd' requires 1D [T] or 2D [B, S] positions, got shape {pos_shape}"
+            )
         if table_rows != x_shape[0]:
             raise ValueError(
                 f"positions shape {pos_shape} is incompatible with layout='thd' "
                 f"x shape {x_shape} (expected T={x_shape[0]})"
             )
-        return _make_plan(layout, x_shape, head_dim, r_dim, table_rows, 1, (1, 0, 2))
+        return _make_plan(layout, x_shape, head_dim, r_dim, table_rows, pos_ndim, (1, 0, 2))
 
     if layout in _EXPLICIT_4D_LAYOUTS:
         if x.ndim != 4:
@@ -496,15 +500,10 @@ def apply_rope(
     }
     if backend is not None:
         return backend(x, positions, **kwargs)
-    if x.device.type == "npu":
-        from rl_engine.backends.ascend.rope.rope import (
-            _NPU_EXT_AVAILABLE,
-            _C_npu,
-            apply_rope_ascend,
-        )
+    if isinstance(x, Tensor) and x.device.type == "npu":
+        from rl_engine.backends.ascend.rope.rope import apply_rope_ascend
 
-        if _NPU_EXT_AVAILABLE and hasattr(_C_npu, "rope_apply_ascend"):
-            return apply_rope_ascend(x, positions, **kwargs)
+        return apply_rope_ascend(x, positions, **kwargs)
     return apply_rope_pytorch(x, positions, **kwargs)
 
 

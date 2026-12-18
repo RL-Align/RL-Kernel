@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -357,6 +358,93 @@ class TestPackedTHDRegression:
         with pytest.raises(ValueError, match="layout='thd'"):
             op(_randn((5, 4, 64), seed=15), torch.arange(5, dtype=torch.long), theta=QWEN3_THETA)
 
+    @pytest.mark.parametrize("rotary_dim", [8, 4])
+    def test_thd_accepts_2d_positions_matching_1d_bitwise_forward_backward_and_cache(
+        self, ascend_rope_stub, monkeypatch: pytest.MonkeyPatch, rotary_dim: int
+    ):
+        """Packed [6, 3, 8] with layout='thd' must accept 2D [2, 3] and [1, 6] positions."""
+        op, _ = ascend_rope_stub
+        x = _randn((6, 3, 8), dtype=torch.float32, seed=123)
+        grad_out = _randn((6, 3, 8), dtype=torch.float32, seed=124)
+        pos_1d = torch.tensor([0, 3, 7, 1, 5, 11], dtype=torch.long)
+        pos_2x3 = pos_1d.reshape(2, 3)
+        pos_1x6 = pos_1d.reshape(1, 6)
+        pos_noncontig = pos_1d.reshape(3, 2).T  # shape [2, 3], non-contiguous
+        assert not pos_noncontig.is_contiguous()
+
+        def run_fwd_bwd(fn, positions: Tensor, **extra: Any) -> tuple[Tensor, Tensor]:
+            inp = x.clone().requires_grad_(True)
+            out = fn(
+                inp,
+                positions,
+                theta=QWEN3_THETA,
+                layout="thd",
+                rotary_dim=rotary_dim,
+                **extra,
+            )
+            out.backward(grad_out)
+            assert inp.grad is not None
+            return out, inp.grad
+
+        for fn in (op, apply_rope):
+            ref_out, ref_grad = run_fwd_bwd(fn, pos_1d)
+            for pos_2d in (pos_2x3, pos_1x6):
+                got_out, got_grad = run_fwd_bwd(fn, pos_2d)
+                assert torch.equal(got_out, ref_out)
+                assert torch.equal(got_grad, ref_grad)
+
+            # Non-contiguous 2D positions flatten in logical row-major order
+            nc_out, nc_grad = run_fwd_bwd(fn, pos_noncontig)
+            nc_ref_out, nc_ref_grad = run_fwd_bwd(fn, pos_noncontig.reshape(-1))
+            assert torch.equal(nc_out, nc_ref_out)
+            assert torch.equal(nc_grad, nc_ref_grad)
+
+        # Precomputed cos/sin with 2D positions on layout='thd' must not recompute trig
+        cos, sin = build_rope_cos_sin(pos_2x3, 8, theta=QWEN3_THETA, rotary_dim=rotary_dim)
+        cos_1d, sin_1d = build_rope_cos_sin(pos_1d, 8, theta=QWEN3_THETA, rotary_dim=rotary_dim)
+        assert torch.equal(cos, cos_1d) and torch.equal(sin, sin_1d)
+
+        def _forbid_trig(*args, **kwargs):
+            raise AssertionError("build_rope_cos_sin must not be called when cos/sin are provided")
+
+        monkeypatch.setattr(ops_rope_mod, "build_rope_cos_sin", _forbid_trig)
+        ref_out_asc, ref_grad_asc = run_fwd_bwd(op, pos_1d, cos=cos, sin=sin)
+        for pos_2d in (pos_2x3, pos_1x6):
+            got_out, got_grad = run_fwd_bwd(op, pos_2d, cos=cos, sin=sin)
+            assert torch.equal(got_out, ref_out_asc)
+            assert torch.equal(got_grad, ref_grad_asc)
+
+    def test_thd_2d_positions_fail_closed_on_mismatched_shape_rank_and_negative(
+        self, ascend_rope_stub
+    ):
+        op, _ = ascend_rope_stub
+        x = _randn((6, 3, 8), dtype=torch.float32, seed=125)
+
+        for bad_shape in ((2, 4), (2, 6), (0, 6)):
+            bad_pos = torch.zeros(bad_shape, dtype=torch.long)
+            with pytest.raises(ValueError, match="incompatible"):
+                op(x, bad_pos, layout="thd")
+            with pytest.raises(ValueError, match="incompatible"):
+                apply_rope(x, bad_pos, layout="thd")
+
+        # >2D rank fails closed even when numel == T
+        pos_3d = torch.arange(6, dtype=torch.long).reshape(1, 2, 3)
+        with pytest.raises(ValueError, match="positions must be"):
+            op(x, pos_3d, layout="thd")
+
+        # Negative positions fail closed for both 1D and 2D
+        with pytest.raises(ValueError, match="non-negative"):
+            op(x, torch.tensor([-1, 0, 1, 2, 3, 4], dtype=torch.long), layout="thd")
+        with pytest.raises(ValueError, match="non-negative"):
+            op(x, torch.tensor([[0, 1, -2], [3, 4, 5]], dtype=torch.long), layout="thd")
+
+        # Empty packed [0, 3, 8] accepts empty 2D positions [0, 3] and [2, 0]
+        x_empty = torch.empty((0, 3, 8), dtype=torch.float32, requires_grad=True)
+        out_empty = op(x_empty, torch.empty((0, 3), dtype=torch.long), layout="thd")
+        assert out_empty.shape == (0, 3, 8)
+        out_empty.backward(torch.empty_like(out_empty))
+        assert x_empty.grad is not None and x_empty.grad.shape == (0, 3, 8)
+
 
 # ---------------------------------------------------------------------------
 # 4. Partial RoPE (accuracy vs FP64 reference + bitwise pass-through tail)
@@ -595,8 +683,12 @@ class TestFailClosedValidation:
             plan_rope_layout(x_4d, pos, layout="nhd")  # type: ignore[arg-type]
         with pytest.raises(ValueError, match="3D"):
             op(x_4d, pos, layout="thd")
-        with pytest.raises(ValueError, match="1D positions"):
+        with pytest.raises(ValueError, match="incompatible"):
             op(x_3d, torch.zeros(2, 6, dtype=torch.long), layout="thd")
+        with pytest.raises(ValueError, match="positions must be"):
+            op(x_3d, torch.zeros(1, 2, 3, dtype=torch.long), layout="thd")
+        with pytest.raises(ValueError, match="non-negative"):
+            op(x_4d, torch.tensor([0, 1, -1, 3, 4, 5], dtype=torch.long), layout="bhsd")
         with pytest.raises(ValueError, match="4D"):
             op(x_3d, pos, layout="bshd")
         with pytest.raises(TypeError, match="integer dtype"):
@@ -613,6 +705,45 @@ class TestFailClosedValidation:
         op = ascend_rope_mod.RoPEAscendOp()
         with pytest.raises(RuntimeError, match="requires an NPU tensor"):
             op(_randn((1, 2, 4, 64)), torch.arange(4, dtype=torch.long))
+
+    @pytest.mark.parametrize(
+        "ext_available,c_npu_obj",
+        [(False, None), (True, SimpleNamespace())],
+    )
+    def test_npu_missing_native_kernel_fails_closed_without_pytorch_fallback(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        ext_available: bool,
+        c_npu_obj: Any,
+    ):
+        """apply_rope on NPU must fail closed if _C_npu.rope_apply_ascend is missing."""
+
+        class _FakeNPUTensor(torch.Tensor):
+            @property
+            def device(self):  # type: ignore[override]
+                return SimpleNamespace(type="npu")
+
+        def _forbid_pytorch_fallback(*args, **kwargs):
+            raise AssertionError("apply_rope must not silently fall back to PyTorch on NPU")
+
+        monkeypatch.setattr(ascend_rope_mod, "_NPU_EXT_AVAILABLE", ext_available)
+        monkeypatch.setattr(ascend_rope_mod, "_C_npu", c_npu_obj)
+        monkeypatch.setattr(ops_rope_mod, "apply_rope_pytorch", _forbid_pytorch_fallback)
+
+        fake_npu_x = _FakeNPUTensor._make_subclass(
+            _FakeNPUTensor, _randn((1, 2, 4, 8), dtype=torch.bfloat16)
+        )
+        fake_npu_empty = _FakeNPUTensor._make_subclass(
+            _FakeNPUTensor, torch.empty((0, 2, 4, 8), dtype=torch.bfloat16)
+        )
+        pos = torch.arange(4, dtype=torch.long)
+
+        with pytest.raises(RuntimeError, match="rope_apply_ascend is not compiled"):
+            apply_rope(fake_npu_x, pos)
+        with pytest.raises(RuntimeError, match="rope_apply_ascend is not compiled"):
+            ascend_rope_mod.apply_rope_ascend(fake_npu_x, pos)
+        with pytest.raises(RuntimeError, match="rope_apply_ascend is not compiled"):
+            ascend_rope_mod.apply_rope_ascend(fake_npu_empty, pos)
 
 
 # ---------------------------------------------------------------------------

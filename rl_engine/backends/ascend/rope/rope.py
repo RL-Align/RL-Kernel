@@ -36,6 +36,14 @@ def _check_ascend_device(x: Tensor) -> None:
         raise RuntimeError(f"RoPEAscendOp requires an NPU tensor, got device '{x.device}'.")
 
 
+def _check_ascend_kernel_available() -> None:
+    if not _NPU_EXT_AVAILABLE or not hasattr(_C_npu, "rope_apply_ascend"):
+        raise RuntimeError(
+            "rope_apply_ascend is not compiled into _C_npu. Rebuild on an Ascend host with "
+            "'KERNEL_ALIGN_FORCE_ASCEND=1 pip install --no-build-isolation -e .'."
+        )
+
+
 def _build_cos_sin(
     positions: Tensor,
     half: int,
@@ -155,6 +163,7 @@ def apply_rope_ascend(
 ) -> Tensor:
     """Validate and invoke the Ascend C RoPE kernel with autograd support."""
     _check_ascend_device(x)
+    _check_ascend_kernel_available()
     if x.dtype not in _SUPPORTED_DTYPES:
         raise TypeError(f"RoPEAscendOp supports fp16, bf16, and fp32, got {x.dtype}.")
     return _RoPEAscendFunction.apply(
@@ -175,11 +184,7 @@ class RoPEAscendOp:
     op_class = "elementwise"
 
     def __init__(self) -> None:
-        if not _NPU_EXT_AVAILABLE or not hasattr(_C_npu, "rope_apply_ascend"):
-            raise RuntimeError(
-                "rope_apply_ascend is not compiled into _C_npu. Rebuild on an Ascend host with "
-                "'KERNEL_ALIGN_FORCE_ASCEND=1 pip install --no-build-isolation -e .'."
-            )
+        _check_ascend_kernel_available()
         logger.info("Successfully linked to precompiled _C_npu.rope_apply_ascend kernel.")
 
     def __call__(
