@@ -1,0 +1,443 @@
+{
+ "cuda": "13.0",
+ "det_gemm": {
+  "cells": [
+   {
+    "P4_tma_tree": {
+     "bitwise_equal": true,
+     "elements": 3670016,
+     "max_abs_diff": 0.0,
+     "mismatched": 0
+    },
+    "P4_vs_unchunked_tp1": {
+     "bitwise_equal": true,
+     "elements": 3670016,
+     "max_abs_diff": 0.0,
+     "mismatched": 0
+    },
+    "P5_cublaslt_nosplitk": {
+     "bitwise_equal": false,
+     "elements": 3670016,
+     "max_abs_diff": 0.0078125,
+     "mismatched": 1375200
+    },
+    "k": 12288,
+    "op": "kda.o_proj",
+    "tp": 2,
+    "tp1_k_chunks": 1
+   },
+   {
+    "P4_tma_tree": {
+     "bitwise_equal": true,
+     "elements": 3670016,
+     "max_abs_diff": 0.0,
+     "mismatched": 0
+    },
+    "P4_vs_unchunked_tp1": {
+     "bitwise_equal": true,
+     "elements": 3670016,
+     "max_abs_diff": 0.0,
+     "mismatched": 0
+    },
+    "P5_cublaslt_nosplitk": {
+     "bitwise_equal": false,
+     "elements": 3670016,
+     "max_abs_diff": 0.0078125,
+     "mismatched": 1807017
+    },
+    "k": 12288,
+    "op": "kda.o_proj",
+    "tp": 4,
+    "tp1_k_chunks": 1
+   },
+   {
+    "P4_tma_tree": {
+     "bitwise_equal": true,
+     "elements": 3670016,
+     "max_abs_diff": 0.0,
+     "mismatched": 0
+    },
+    "P4_vs_unchunked_tp1": {
+     "bitwise_equal": true,
+     "elements": 3670016,
+     "max_abs_diff": 0.0,
+     "mismatched": 0
+    },
+    "P5_cublaslt_nosplitk": {
+     "bitwise_equal": false,
+     "elements": 3670016,
+     "max_abs_diff": 0.0087890625,
+     "mismatched": 2057450
+    },
+    "k": 12288,
+    "op": "kda.o_proj",
+    "tp": 8,
+    "tp1_k_chunks": 1
+   },
+   {
+    "P4_tma_tree": {
+     "bitwise_equal": true,
+     "elements": 3670016,
+     "max_abs_diff": 0.0,
+     "mismatched": 0
+    },
+    "P4_vs_unchunked_tp1": {
+     "bitwise_equal": true,
+     "elements": 3670016,
+     "max_abs_diff": 0.0,
+     "mismatched": 0
+    },
+    "P5_cublaslt_nosplitk": {
+     "bitwise_equal": false,
+     "elements": 3670016,
+     "max_abs_diff": 0.0078125,
+     "mismatched": 1373909
+    },
+    "k": 12288,
+    "op": "dsa.o_proj",
+    "tp": 2,
+    "tp1_k_chunks": 1
+   },
+   {
+    "P4_tma_tree": {
+     "bitwise_equal": true,
+     "elements": 3670016,
+     "max_abs_diff": 0.0,
+     "mismatched": 0
+    },
+    "P4_vs_unchunked_tp1": {
+     "bitwise_equal": true,
+     "elements": 3670016,
+     "max_abs_diff": 0.0,
+     "mismatched": 0
+    },
+    "P5_cublaslt_nosplitk": {
+     "bitwise_equal": false,
+     "elements": 3670016,
+     "max_abs_diff": 0.015625,
+     "mismatched": 1805527
+    },
+    "k": 12288,
+    "op": "dsa.o_proj",
+    "tp": 4,
+    "tp1_k_chunks": 1
+   },
+   {
+    "P4_tma_tree": {
+     "bitwise_equal": true,
+     "elements": 3670016,
+     "max_abs_diff": 0.0,
+     "mismatched": 0
+    },
+    "P4_vs_unchunked_tp1": {
+     "bitwise_equal": true,
+     "elements": 3670016,
+     "max_abs_diff": 0.0,
+     "mismatched": 0
+    },
+    "P5_cublaslt_nosplitk": {
+     "bitwise_equal": false,
+     "elements": 3670016,
+     "max_abs_diff": 0.01171875,
+     "mismatched": 2058120
+    },
+    "k": 12288,
+    "op": "dsa.o_proj",
+    "tp": 8,
+    "tp1_k_chunks": 1
+   },
+   {
+    "P4_tma_tree": {
+     "bitwise_equal": true,
+     "elements": 3670016,
+     "max_abs_diff": 0.0,
+     "mismatched": 0
+    },
+    "P4_vs_unchunked_tp1": {
+     "bitwise_equal": false,
+     "elements": 3670016,
+     "max_abs_diff": 0.03125,
+     "mismatched": 2755445
+    },
+    "P5_cublaslt_nosplitk": {
+     "bitwise_equal": false,
+     "elements": 3670016,
+     "max_abs_diff": 0.015625,
+     "mismatched": 1375009
+    },
+    "k": 33792,
+    "op": "dense.down_proj",
+    "tp": 2,
+    "tp1_k_chunks": 2
+   },
+   {
+    "P4_tma_tree": {
+     "bitwise_equal": true,
+     "elements": 3670016,
+     "max_abs_diff": 0.0,
+     "mismatched": 0
+    },
+    "P4_vs_unchunked_tp1": {
+     "bitwise_equal": false,
+     "elements": 3670016,
+     "max_abs_diff": 0.03125,
+     "mismatched": 2755445
+    },
+    "P5_cublaslt_nosplitk": {
+     "bitwise_equal": false,
+     "elements": 3670016,
+     "max_abs_diff": 0.015625,
+     "mismatched": 1807469
+    },
+    "k": 33792,
+    "op": "dense.down_proj",
+    "tp": 4,
+    "tp1_k_chunks": 2
+   },
+   {
+    "P4_tma_tree": {
+     "bitwise_equal": true,
+     "elements": 3670016,
+     "max_abs_diff": 0.0,
+     "mismatched": 0
+    },
+    "P4_vs_unchunked_tp1": {
+     "bitwise_equal": false,
+     "elements": 3670016,
+     "max_abs_diff": 0.03125,
+     "mismatched": 2755445
+    },
+    "P5_cublaslt_nosplitk": {
+     "bitwise_equal": false,
+     "elements": 3670016,
+     "max_abs_diff": 0.015625,
+     "mismatched": 2057875
+    },
+    "k": 33792,
+    "op": "dense.down_proj",
+    "tp": 8,
+    "tp1_k_chunks": 2
+   },
+   {
+    "P4_tma_tree": {
+     "bitwise_equal": true,
+     "elements": 3670016,
+     "max_abs_diff": 0.0,
+     "mismatched": 0
+    },
+    "P4_vs_unchunked_tp1": {
+     "bitwise_equal": true,
+     "elements": 3670016,
+     "max_abs_diff": 0.0,
+     "mismatched": 0
+    },
+    "P5_cublaslt_nosplitk": {
+     "bitwise_equal": false,
+     "elements": 3670016,
+     "max_abs_diff": 0.0078125,
+     "mismatched": 1375377
+    },
+    "k": 6144,
+    "op": "shared.down_proj",
+    "tp": 2,
+    "tp1_k_chunks": 1
+   },
+   {
+    "P4_tma_tree": {
+     "bitwise_equal": true,
+     "elements": 3670016,
+     "max_abs_diff": 0.0,
+     "mismatched": 0
+    },
+    "P4_vs_unchunked_tp1": {
+     "bitwise_equal": true,
+     "elements": 3670016,
+     "max_abs_diff": 0.0,
+     "mismatched": 0
+    },
+    "P5_cublaslt_nosplitk": {
+     "bitwise_equal": false,
+     "elements": 3670016,
+     "max_abs_diff": 0.0078125,
+     "mismatched": 1806251
+    },
+    "k": 6144,
+    "op": "shared.down_proj",
+    "tp": 4,
+    "tp1_k_chunks": 1
+   },
+   {
+    "P4_tma_tree": {
+     "bitwise_equal": true,
+     "elements": 3670016,
+     "max_abs_diff": 0.0,
+     "mismatched": 0
+    },
+    "P4_vs_unchunked_tp1": {
+     "bitwise_equal": true,
+     "elements": 3670016,
+     "max_abs_diff": 0.0,
+     "mismatched": 0
+    },
+    "P5_cublaslt_nosplitk": {
+     "bitwise_equal": false,
+     "elements": 3670016,
+     "max_abs_diff": 0.0078125,
+     "mismatched": 2056262
+    },
+    "k": 6144,
+    "op": "shared.down_proj",
+    "tp": 8,
+    "tp1_k_chunks": 1
+   }
+  ],
+  "det_gemm_tma_compiled": true
+ },
+ "ext_file": "_C.cpython-312-x86_64-linux-gnu.so",
+ "gated_mla": {
+  "cells": [
+   {
+    "P1_q_absorbed_heads_bitwise": true,
+    "P1_rank_detail": [
+     {
+      "bitwise_equal": true,
+      "elements": 14155776,
+      "max_abs_diff": 0.0,
+      "mismatched": 0
+     },
+     {
+      "bitwise_equal": true,
+      "elements": 14155776,
+      "max_abs_diff": 0.0,
+      "mismatched": 0
+     }
+    ],
+    "P1_replicated_q_lora_kv_bitwise": true,
+    "P2_output_gate_oproj_fixed_tree_vs_tp1": {
+     "bitwise_equal": false,
+     "elements": 3670016,
+     "max_abs_diff": 0.0009765625,
+     "mismatched": 1373614
+    },
+    "tp": 2
+   },
+   {
+    "P1_q_absorbed_heads_bitwise": true,
+    "P1_rank_detail": [
+     {
+      "bitwise_equal": true,
+      "elements": 7077888,
+      "max_abs_diff": 0.0,
+      "mismatched": 0
+     },
+     {
+      "bitwise_equal": true,
+      "elements": 7077888,
+      "max_abs_diff": 0.0,
+      "mismatched": 0
+     },
+     {
+      "bitwise_equal": true,
+      "elements": 7077888,
+      "max_abs_diff": 0.0,
+      "mismatched": 0
+     },
+     {
+      "bitwise_equal": true,
+      "elements": 7077888,
+      "max_abs_diff": 0.0,
+      "mismatched": 0
+     }
+    ],
+    "P1_replicated_q_lora_kv_bitwise": true,
+    "P2_output_gate_oproj_fixed_tree_vs_tp1": {
+     "bitwise_equal": false,
+     "elements": 3670016,
+     "max_abs_diff": 0.0009765625,
+     "mismatched": 1805648
+    },
+    "tp": 4
+   },
+   {
+    "P1_q_absorbed_heads_bitwise": true,
+    "P1_rank_detail": [
+     {
+      "bitwise_equal": true,
+      "elements": 3538944,
+      "max_abs_diff": 0.0,
+      "mismatched": 0
+     },
+     {
+      "bitwise_equal": true,
+      "elements": 3538944,
+      "max_abs_diff": 0.0,
+      "mismatched": 0
+     },
+     {
+      "bitwise_equal": true,
+      "elements": 3538944,
+      "max_abs_diff": 0.0,
+      "mismatched": 0
+     },
+     {
+      "bitwise_equal": true,
+      "elements": 3538944,
+      "max_abs_diff": 0.0,
+      "mismatched": 0
+     },
+     {
+      "bitwise_equal": true,
+      "elements": 3538944,
+      "max_abs_diff": 0.0,
+      "mismatched": 0
+     },
+     {
+      "bitwise_equal": true,
+      "elements": 3538944,
+      "max_abs_diff": 0.0,
+      "mismatched": 0
+     },
+     {
+      "bitwise_equal": true,
+      "elements": 3538944,
+      "max_abs_diff": 0.0,
+      "mismatched": 0
+     },
+     {
+      "bitwise_equal": true,
+      "elements": 3538944,
+      "max_abs_diff": 0.0,
+      "mismatched": 0
+     }
+    ],
+    "P1_replicated_q_lora_kv_bitwise": true,
+    "P2_output_gate_oproj_fixed_tree_vs_tp1": {
+     "bitwise_equal": false,
+     "elements": 3670016,
+     "max_abs_diff": 0.001953125,
+     "mismatched": 2057129
+    },
+    "tp": 8
+   }
+  ],
+  "tokens": 512
+ },
+ "gpu": "NVIDIA H100",
+ "indexer": {
+  "P3_query_chunked_vs_whole": {
+   "bitwise_equal": true,
+   "elements": 262144,
+   "max_abs_diff": NaN,
+   "mismatched": 0
+  },
+  "P3_run_to_run": {
+   "bitwise_equal": true,
+   "elements": 262144,
+   "max_abs_diff": NaN,
+   "mismatched": 0
+  },
+  "tokens": 512
+ },
+ "schema": "rlkernel.k31.tp_sm90_probe.v1",
+ "torch": "2.13.0+cu130"
+}
