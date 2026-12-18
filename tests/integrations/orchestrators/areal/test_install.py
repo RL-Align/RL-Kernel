@@ -5,9 +5,11 @@
 
 The routing assertions inject their own Megatron-shaped classes, so these tests
 run on a CPU box with no Megatron checkout: they pin what this module owns --
-off is a no-op, strict publishes all three switches before patching anything,
-observe publishes the switches that mean "native" while still recording
-evidence, and an unsupported route fails closed instead of falling back.
+off exports the off selection (mode=off, every group native) and removes the
+strict-only toggles, strict publishes every switch before patching anything,
+observe publishes its own mode with native cases plus the consistency
+selection while still recording evidence, and an unsupported route fails
+closed instead of falling back.
 """
 
 from __future__ import annotations
@@ -34,9 +36,24 @@ from rl_engine.integrations.orchestrators.areal.install import (
     export_runtime_environment,
     install_from_config,
 )
+from rl_engine.runtime.consistency import (
+    CONSISTENCY_ENV,
+    ConsistencyMode,
+    consistency_selection_from_environment,
+    resolve_consistency,
+)
+from rl_engine.runtime.policy import RLKernelMode, rl_kernel_mode_policy, strict_contract_enabled
 
 CASE_ENVS = ("RL_KERNEL_ATTENTION_CASE", "RL_KERNEL_FFN_CASE", "RL_KERNEL_LOGP_CASE")
-EXPORTED = EXPORTED_ENVIRON
+# Toggles only meaningful under strict: the installer must remove them in
+# observe/off so no strict-only operator survives a mode switch.
+STRICT_ONLY_EXPORTS = (
+    PROVIDER_STRICT_ENV,
+    "RL_KERNEL_STRICT_CANONICAL_TP",
+    "RL_KERNEL_STRICT_CANONICAL_VOCAB_SIZE",
+    "RL_KERNEL_MEGATRON_STRICT_MOE",
+    "RL_KERNEL_CANONICAL_CP_GRAD",
+)
 
 
 def _fake_ffn_class(name: str) -> type:
@@ -51,7 +68,7 @@ def _fake_ffn_class(name: str) -> type:
 @pytest.fixture(autouse=True)
 def clean_state(monkeypatch: pytest.MonkeyPatch) -> None:
     clear_active_integration("megatron")
-    for name in (MODE_ENV, *EXPORTED):
+    for name in (MODE_ENV, *EXPORTED_ENVIRON):
         monkeypatch.delenv(name, raising=False)
     yield
     clear_active_integration("megatron")
@@ -61,13 +78,26 @@ def _observe(tmp_path: Path, **extra) -> ArealConfig:
     return ArealConfig.from_mapping({MODE_FIELD: "observe", READBACK_FIELD: str(tmp_path), **extra})
 
 
-def test_off_install_is_a_no_op() -> None:
+def test_off_publishes_the_off_selection_and_installs_nothing() -> None:
     config = ArealConfig.from_environment()
 
     assert install_from_config(config) is None
     assert get_active_integration("megatron") is None
-    # Nothing was exported, so a child process cannot inherit a route either.
-    for name in EXPORTED:
+    # The off selection is exported, so a child process reads mode=off with
+    # every group native instead of policy.py's absent-variable strict default.
+    assert os.environ["RL_KERNEL_MODE"] == "off"
+    policy = rl_kernel_mode_policy()
+    assert policy.mode is RLKernelMode.OFF
+    assert policy.enabled is False
+    assert policy.fail_on_fallback is False
+    assert strict_contract_enabled() is False
+    for name in CASE_ENVS:
+        assert os.environ[name] == "P/P", name
+    assert os.environ[CONSISTENCY_ENV] == resolve_consistency("off").to_environment_value()
+    assert consistency_selection_from_environment() == resolve_consistency("off")
+    # Strict-only toggles and the readback directory are removed, so a switch
+    # from strict or observe cannot leak stale behavior into a native run.
+    for name in STRICT_ONLY_EXPORTS + (READBACK_ENV,):
         assert name not in os.environ, name
 
 
@@ -86,17 +116,22 @@ def test_observe_publishes_native_switches_and_records_evidence(tmp_path: Path) 
     )
 
     assert integration is not None
-    assert os.environ["RL_KERNEL_MODE"] == "off"
-    assert os.environ[PROVIDER_STRICT_ENV] == "0"
+    assert os.environ["RL_KERNEL_MODE"] == "observe"
     assert os.environ["RL_KERNEL_FFN_CASE"] == "P/P"
     assert os.environ[READBACK_ENV] == str(tmp_path)
+    assert os.environ[CONSISTENCY_ENV] == resolve_consistency("observe").to_environment_value()
+    # No strict-only toggle may survive into an observe worker.
+    for name in STRICT_ONLY_EXPORTS:
+        assert name not in os.environ, name
     records = sorted(tmp_path.glob("megatron-training-*.json"))
     assert len(records) == 1
     payload = json.loads(records[0].read_text(encoding="utf-8"))
     assert payload["plan"]["cases"]["ffn"]["training_implementation"] == "production"
 
 
-def test_strict_publishes_all_three_switches(tmp_path: Path) -> None:
+def test_strict_publishes_all_three_switches(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("RL_KERNEL_MEGATRON_STRICT_MOE", "1")
+    monkeypatch.setenv("RL_KERNEL_CANONICAL_CP_GRAD", "1")
     config = ArealConfig.from_mapping({MODE_FIELD: "strict", READBACK_FIELD: str(tmp_path)})
 
     export_runtime_environment(config)
@@ -106,6 +141,10 @@ def test_strict_publishes_all_three_switches(tmp_path: Path) -> None:
     for name in CASE_ENVS:
         assert os.environ[name] == "R/R", name
     assert os.environ[READBACK_ENV] == str(tmp_path)
+    assert os.environ[CONSISTENCY_ENV] == resolve_consistency("strict").to_environment_value()
+    # Strict keeps the launcher's strict-only toggles untouched.
+    assert os.environ["RL_KERNEL_MEGATRON_STRICT_MOE"] == "1"
+    assert os.environ["RL_KERNEL_CANONICAL_CP_GRAD"] == "1"
 
 
 def test_strict_install_forwards_the_all_rl_kernel_plan(tmp_path: Path, monkeypatch) -> None:
@@ -143,10 +182,10 @@ def test_export_runtime_environment_is_idempotent(tmp_path: Path) -> None:
     config = ArealConfig.from_mapping({MODE_FIELD: "strict", READBACK_FIELD: str(tmp_path)})
 
     export_runtime_environment(config)
-    first = {name: os.environ.get(name) for name in EXPORTED}
+    first = {name: os.environ.get(name) for name in EXPORTED_ENVIRON}
     export_runtime_environment(config)
 
-    assert {name: os.environ.get(name) for name in EXPORTED} == first
+    assert {name: os.environ.get(name) for name in EXPORTED_ENVIRON} == first
 
 
 def test_reinstalling_the_same_plan_returns_the_existing_integration(tmp_path: Path) -> None:
@@ -197,7 +236,7 @@ def test_a_failed_install_restores_the_environment(tmp_path: Path, monkeypatch) 
     assert os.environ["RL_KERNEL_MODE"] == "off"
     assert os.environ[PROVIDER_STRICT_ENV] == "0"
     # The case variables were never set before the attempt, so they must be gone.
-    for name in CASE_ENVS + (READBACK_ENV,):
+    for name in CASE_ENVS + (READBACK_ENV, CONSISTENCY_ENV):
         assert name not in os.environ, name
 
 
@@ -212,10 +251,11 @@ def test_a_successful_install_keeps_the_exported_environment(tmp_path: Path) -> 
 
     install_from_config(config, attention_classes=(), ffn_classes=(_fake_ffn_class("MLP"),))
 
-    assert os.environ["RL_KERNEL_MODE"] == "off"
-    assert os.environ[PROVIDER_STRICT_ENV] == "0"
+    assert os.environ["RL_KERNEL_MODE"] == "observe"
+    assert PROVIDER_STRICT_ENV not in os.environ
     for name in CASE_ENVS:
         assert os.environ[name] == "P/P"
+    assert consistency_selection_from_environment() == resolve_consistency("observe")
 
 
 @pytest.fixture
@@ -233,17 +273,24 @@ def strict_install_classes(monkeypatch):
     return attention, ffn, head
 
 
-def test_off_clears_stale_exports_before_a_strict_install(
+def test_off_switches_a_strict_export_to_the_off_selection(
     tmp_path, monkeypatch, strict_install_classes
 ):
     strict = ArealConfig.from_mapping({MODE_FIELD: "strict", READBACK_FIELD: str(tmp_path)})
+    monkeypatch.setenv("RL_KERNEL_MEGATRON_STRICT_MOE", "1")
+    monkeypatch.setenv("RL_KERNEL_CANONICAL_CP_GRAD", "1")
     export_runtime_environment(strict)
     monkeypatch.setenv(READBACK_ENV, "stale/relative")
     for name in EXPORTED_ENVIRON:
         monkeypatch.setenv(name, os.environ.get(name, "stale"))
 
     assert install_from_config(ArealConfig.from_mapping({MODE_FIELD: "off"})) is None
-    assert all(name not in os.environ for name in EXPORTED_ENVIRON)
+    assert os.environ["RL_KERNEL_MODE"] == "off"
+    assert consistency_selection_from_environment() == resolve_consistency("off")
+    for name in CASE_ENVS:
+        assert os.environ[name] == "P/P", name
+    for name in STRICT_ONLY_EXPORTS + (READBACK_ENV,):
+        assert name not in os.environ, name
 
     attention, ffn, _ = strict_install_classes
     active = install_from_config(strict, attention_classes=(attention,), ffn_classes=(ffn,))
@@ -362,7 +409,7 @@ def test_swallowed_nested_failure_restores_only_the_nested_savepoint():
     assert (Patched.outer, Patched.inner) == ("installed", "before")
 
 
-def test_outer_failure_restores_all_exports_cleared_by_off(monkeypatch):
+def test_outer_failure_restores_exports_overwritten_by_off(monkeypatch):
     for index, name in enumerate(EXPORTED_ENVIRON):
         if index % 2 == 0:
             monkeypatch.setenv(name, "" if index == 0 else f"previous-{index}")
@@ -370,26 +417,135 @@ def test_outer_failure_restores_all_exports_cleared_by_off(monkeypatch):
     with pytest.raises(RuntimeError, match="outer failed"):
         with megatron_runtime.megatron_install_transaction():
             install_from_config(ArealConfig.from_mapping({MODE_FIELD: "off"}))
-            assert all(name not in os.environ for name in EXPORTED_ENVIRON)
+            assert os.environ["RL_KERNEL_MODE"] == "off"
             raise RuntimeError("outer failed")
     assert {name: os.environ.get(name) for name in EXPORTED_ENVIRON} == before
 
 
 def test_explicit_null_readback_clears_stale_environment(monkeypatch, tmp_path):
     monkeypatch.setenv(READBACK_ENV, str(tmp_path))
-    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(tmp_path))
     config = ArealConfig.from_mapping({MODE_FIELD: "strict", READBACK_FIELD: None})
     assert config.readback_dir is None
     export_runtime_environment(config)
-    assert "RL_KERNEL_READBACK_DIR" not in os.environ
+    assert READBACK_ENV not in os.environ
 
 
 def test_observe_clears_stale_strict_layout(monkeypatch, tmp_path):
-    keys = ("RL_KERNEL_STRICT_CANONICAL_TP", "RL_KERNEL_STRICT_CANONICAL_VOCAB_SIZE")
+    keys = (
+        "RL_KERNEL_STRICT_CANONICAL_TP",
+        "RL_KERNEL_STRICT_CANONICAL_VOCAB_SIZE",
+        "RL_KERNEL_MEGATRON_STRICT_MOE",
+        "RL_KERNEL_CANONICAL_CP_GRAD",
+    )
     for key in keys:
         monkeypatch.setenv(key, "8")
     export_runtime_environment(_observe(tmp_path))
     assert all(key not in os.environ for key in keys)
+
+
+def test_observe_selection_round_trips_with_policy_diagnostics(tmp_path: Path) -> None:
+    """observe is diagnostics-enabled in the shared policy layer, not off."""
+    export_runtime_environment(_observe(tmp_path))
+
+    worker = consistency_selection_from_environment()
+
+    assert worker == resolve_consistency("observe")
+    assert worker.mode is ConsistencyMode.OBSERVE
+    assert worker.diagnostics is True
+    assert worker.rl_kernel_groups == ()
+    assert worker.integration_plan() == resolve_consistency("observe").integration_plan()
+    policy = rl_kernel_mode_policy()
+    assert policy.mode is RLKernelMode.OBSERVE
+    assert policy.report_only is True
+    assert policy.enabled is False
+    assert strict_contract_enabled() is False
+
+
+def test_observe_production_entry_installs_no_strict_toggle(tmp_path, monkeypatch):
+    """initialize_from_environment must see no strict MoE/CP switch under observe."""
+    attention = _fake_ffn_class("Attention")
+    ffn = _fake_ffn_class("MLP")
+    monkeypatch.setattr(megatron_runtime, "_discover_attention_classes", lambda: (attention,))
+    monkeypatch.setattr(megatron_runtime, "_discover_ffn_classes", lambda: (ffn,))
+    monkeypatch.setattr(megatron_runtime, "_install_torch_dist_object_compatibility", lambda: None)
+    cp_installs = []
+    monkeypatch.setattr(
+        megatron_runtime.canonical_cp, "install", lambda **kwargs: cp_installs.append(kwargs)
+    )
+    monkeypatch.setenv("RL_KERNEL_MEGATRON_STRICT_MOE", "1")
+    monkeypatch.setenv("RL_KERNEL_CANONICAL_CP_GRAD", "1")
+
+    integration = install_from_config(_observe(tmp_path))
+
+    assert integration is not None
+    # The adapter removed the toggles before the production entry ran.
+    assert "RL_KERNEL_MEGATRON_STRICT_MOE" not in os.environ
+    assert "RL_KERNEL_CANONICAL_CP_GRAD" not in os.environ
+    assert cp_installs == []
+    assert list(tmp_path.glob("megatron-training-*.json"))
+
+
+def test_off_inside_enclosing_transaction_discards_staged_strict(
+    tmp_path, strict_install_classes
+):
+    """off must not leave a staged strict install for the outer __exit__ to commit."""
+    attention, ffn, _ = strict_install_classes
+    strict = ArealConfig.from_mapping({MODE_FIELD: "strict", READBACK_FIELD: str(tmp_path)})
+    off = ArealConfig.from_mapping({MODE_FIELD: "off"})
+    snapshot = {cls: dict(vars(cls)) for cls in strict_install_classes}
+
+    with megatron_runtime.megatron_install_transaction():
+        staged = install_from_config(
+            strict, attention_classes=(attention,), ffn_classes=(ffn,)
+        )
+        assert staged is not None
+        assert get_active_integration("megatron") is None  # staged, not published
+        # Last call wins: off discards the staged strict install, so the outer
+        # __exit__ commits nothing even though it exits without error.
+        assert install_from_config(off) is None
+
+    assert get_active_integration("megatron") is None
+    assert all(dict(vars(cls)) == attrs for cls, attrs in snapshot.items())
+    assert os.environ["RL_KERNEL_MODE"] == "off"
+    for name in STRICT_ONLY_EXPORTS:
+        assert name not in os.environ, name
+
+
+@pytest.mark.parametrize("before_mode", ["strict", "observe"])
+def test_off_after_a_mode_leaves_no_stale_exports(tmp_path, monkeypatch, before_mode):
+    """Switching strict/observe -> off must not leak any strict-only variable."""
+    monkeypatch.setenv("RL_KERNEL_STRICT_CANONICAL_TP", "8")
+    monkeypatch.setenv("RL_KERNEL_STRICT_CANONICAL_VOCAB_SIZE", "262144")
+    monkeypatch.setenv("RL_KERNEL_MEGATRON_STRICT_MOE", "1")
+    monkeypatch.setenv("RL_KERNEL_CANONICAL_CP_GRAD", "1")
+    export_runtime_environment(
+        ArealConfig.from_mapping({MODE_FIELD: before_mode, READBACK_FIELD: str(tmp_path)})
+    )
+    assert os.environ["RL_KERNEL_MODE"] == before_mode
+    assert CONSISTENCY_ENV in os.environ
+
+    assert install_from_config(ArealConfig.from_mapping({MODE_FIELD: "off"})) is None
+
+    assert os.environ["RL_KERNEL_MODE"] == "off"
+    for name in CASE_ENVS:
+        assert os.environ[name] == "P/P", name
+    assert os.environ[CONSISTENCY_ENV] == resolve_consistency("off").to_environment_value()
+    # The managed set is the exported selection plus the strict-only toggles.
+    managed = (
+        "RL_KERNEL_MODE",
+        CONSISTENCY_ENV,
+        READBACK_ENV,
+        *CASE_ENVS,
+        *STRICT_ONLY_EXPORTS,
+    )
+    assert set(managed) == set(EXPORTED_ENVIRON)
+    for name in STRICT_ONLY_EXPORTS + (READBACK_ENV,):
+        assert name not in os.environ, name
+    policy = rl_kernel_mode_policy()
+    assert policy.mode is RLKernelMode.OFF
+    assert policy.enabled is False
+    assert policy.fail_on_fallback is False
+    assert strict_contract_enabled() is False
 
 
 @pytest.mark.parametrize(

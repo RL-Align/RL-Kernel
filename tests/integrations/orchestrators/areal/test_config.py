@@ -12,6 +12,7 @@ evidence is refused instead of accepted silently.
 from __future__ import annotations
 
 import dataclasses
+from pathlib import Path
 
 import pytest
 
@@ -23,6 +24,7 @@ from rl_engine.integrations.orchestrators.areal.config import (
     READBACK_FIELD,
     ArealConfig,
 )
+from rl_engine.runtime.consistency import ConsistencyMode, resolve_consistency
 
 
 @pytest.fixture(autouse=True)
@@ -89,9 +91,12 @@ def test_unknown_modes_are_rejected(mode: str) -> None:
         ArealConfig.from_mapping({MODE_FIELD: mode})
 
 
-def test_relaxed_points_at_the_task_that_adds_it() -> None:
-    with pytest.raises(ValueError, match="#872 task 2"):
+def test_relaxed_points_at_the_unexposed_preset_fields() -> None:
+    with pytest.raises(ValueError, match="does not expose yet"):
         ArealConfig.from_mapping({MODE_FIELD: "relaxed"})
+    # Direct construction resolves through the consistency module too.
+    with pytest.raises(ValueError):
+        ArealConfig(mode="relaxed")
 
 
 def test_mapping_wins_over_environment(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -136,6 +141,13 @@ def test_relative_readback_directory_is_rejected(value: str, mode: str) -> None:
         ArealConfig.from_mapping({MODE_FIELD: mode, READBACK_FIELD: value})
 
 
+def test_off_construction_drops_the_readback_directory() -> None:
+    """A hand-built off config cannot leak RL_KERNEL_READBACK_DIR either."""
+    config = ArealConfig("off", readback_dir=str(Path("/tmp/rb")))
+
+    assert config.readback_dir is None
+
+
 def test_off_does_not_read_the_readback_directory(monkeypatch: pytest.MonkeyPatch) -> None:
     """An off run installs and records nothing, so a stale value must not abort it."""
     monkeypatch.setenv(READBACK_ENV, "relative/readbacks")
@@ -152,14 +164,55 @@ def test_blank_readback_directory_means_none(value: str) -> None:
     assert config.readback_dir is None
 
 
-def test_policy_mode_keeps_observe_on_native_arithmetic() -> None:
+def test_policy_mode_comes_from_the_consistency_selection() -> None:
     strict = ArealConfig.from_mapping({MODE_FIELD: "strict"})
     observe = ArealConfig.from_mapping({MODE_FIELD: "observe", READBACK_FIELD: "/tmp/r"})
 
     assert strict.policy_mode == "strict"
     assert strict.provider_strict is True
-    assert observe.policy_mode == "off"
+    # observe keeps its own mode: the policy layer sees diagnostics, not off.
+    assert observe.policy_mode == "observe"
     assert observe.provider_strict is False
+
+
+def test_selection_is_reused_from_the_consistency_module() -> None:
+    strict = ArealConfig.from_mapping({MODE_FIELD: "strict"})
+    observe = ArealConfig.from_mapping({MODE_FIELD: "observe", READBACK_FIELD: "/tmp/r"})
+    off = ArealConfig.from_mapping({MODE_FIELD: "off"})
+
+    assert strict.selection == resolve_consistency("strict")
+    assert strict.selection.mode is ConsistencyMode.STRICT
+    assert strict.selection.rl_kernel_groups == ("attention", "ffn", "logp")
+    assert observe.selection == resolve_consistency("observe")
+    assert observe.selection.mode is ConsistencyMode.OBSERVE
+    assert observe.selection.diagnostics is True
+    assert observe.selection.native_groups == ("attention", "ffn", "logp")
+    assert off.selection == resolve_consistency("off")
+    assert off.selection.diagnostics is False
+
+
+def test_construction_resolves_the_selection_from_the_mode() -> None:
+    derived = ArealConfig(mode="strict")
+
+    assert derived.selection == resolve_consistency("strict")
+    assert derived.enabled is True
+    assert derived.provider_strict is True
+    assert derived.policy_mode == "strict"
+
+
+def test_enabled_and_provider_strict_come_from_the_selection() -> None:
+    off = ArealConfig(mode="off")
+    observe = ArealConfig(mode="observe", readback_dir="/tmp/r")
+
+    assert off.enabled is False
+    assert off.provider_strict is False
+    assert observe.enabled is True
+    assert observe.provider_strict is False
+
+
+def test_mismatched_mode_and_selection_are_rejected() -> None:
+    with pytest.raises(ValueError, match="does not match the selection mode"):
+        ArealConfig(mode="off", selection=resolve_consistency("strict"))
 
 
 def test_configuration_is_frozen() -> None:

@@ -13,11 +13,14 @@ The mapping is the primary interface because a launch wrapper can hand it over
 verbatim and a later AReaL-side hook (U1) can forward the same fields; the
 environment stays as the local-debugging path.
 
-The adapter supports off, observe and strict. Observe uses the native path
-and captures readback while the consistency policy support in #893 is pending.
-``relaxed`` needs the per-operator-group
-switches and the preset machinery of issue #872 task 2 (nothing in this package
-can select a subset of groups), so it is rejected rather than approximated.
+The adapter supports off, observe and strict, resolved through the shared
+consistency machinery of :mod:`rl_engine.runtime.consistency`: strict enables
+every operator group the model defines, while observe keeps every group native
+and exports its own mode (``RL_KERNEL_MODE=observe``) so the policy layer
+treats the run as diagnostics-enabled (``report_only=True``) instead of off.
+``relaxed`` exists in the consistency module but needs a preset or per-group
+overrides, which this adapter's mapping does not expose yet, so it is rejected
+rather than approximated.
 """
 
 from __future__ import annotations
@@ -26,6 +29,11 @@ import os
 from dataclasses import dataclass
 from typing import Any, Mapping
 
+from rl_engine.runtime.consistency import (
+    ConsistencyMode,
+    ConsistencySelection,
+    resolve_consistency,
+)
 from rl_engine.runtime.plan import IntegrationPlan
 
 MODE_FIELD = "rl_kernel_areal_mode"
@@ -33,12 +41,12 @@ MODE_ENV = "RL_KERNEL_AREAL_MODE"
 READBACK_FIELD = "rl_kernel_readback_dir"
 READBACK_ENV = "RL_KERNEL_READBACK_DIR"
 
-#: ``off`` does not install; ``observe`` installs pass-through hooks that change
-#: no arithmetic; ``strict`` installs every operator group the model defines.
-MODES = ("off", "observe", "strict")
-
-_STRICT_CASE = "R/R"
-_NATIVE_CASE = "P/P"
+#: The modes this adapter exposes: ``off`` installs nothing, ``observe``
+#: installs pass-through hooks that change no arithmetic, and ``strict``
+#: installs every operator group the model defines.
+MODES = tuple(
+    mode.value for mode in (ConsistencyMode.OFF, ConsistencyMode.OBSERVE, ConsistencyMode.STRICT)
+)
 
 
 def _resolve_mode(value: Any, *, source: str) -> str:
@@ -47,8 +55,8 @@ def _resolve_mode(value: Any, *, source: str) -> str:
         return text
     if text == "relaxed":
         raise ValueError(
-            f"{source}: relaxed mode needs per-operator-group selection, which issue "
-            "#872 task 2 adds; only off, observe and strict exist today"
+            f"{source}: relaxed mode needs a preset or per-group overrides, which this "
+            "adapter does not expose yet; only off, observe and strict exist today"
         )
     raise ValueError(f"{source} must be one of {', '.join(MODES)}; got {text!r}")
 
@@ -70,42 +78,74 @@ def _resolve_readback_dir(value: Any) -> str | None:
     return text
 
 
-def _plan_for(mode: str) -> IntegrationPlan:
-    case = _STRICT_CASE if mode == "strict" else _NATIVE_CASE
-    return IntegrationPlan.from_case_ids(attention=case, ffn=case, logp=case)
-
-
 @dataclass(frozen=True)
 class ArealConfig:
-    """Which numerics policy to install and where execution records go."""
+    """Which consistency selection to install and where execution records go."""
 
     mode: str
-    plan: IntegrationPlan
-    readback_dir: str | None
+    selection: ConsistencySelection | None = None
+    readback_dir: str | None = None
+
+    def __post_init__(self) -> None:
+        """Resolve the selection once so ``mode`` and ``selection`` cannot disagree."""
+        resolved = (
+            self.selection if self.selection is not None else resolve_consistency(self.mode)
+        )
+        if resolved.mode.value != self.mode:
+            raise ValueError(
+                f"{MODE_FIELD}={self.mode!r} does not match the selection mode "
+                f"{resolved.mode.value!r}"
+            )
+        object.__setattr__(self, "selection", resolved)
+        if resolved.mode is ConsistencyMode.OFF and self.readback_dir is not None:
+            # ``off`` records nothing, so a hand-built configuration cannot leak
+            # a readback directory into RL_KERNEL_READBACK_DIR.
+            object.__setattr__(self, "readback_dir", None)
+
+    @property
+    def _consistency(self) -> ConsistencySelection:
+        """The resolved selection; ``__post_init__`` guarantees it is set."""
+        assert self.selection is not None
+        return self.selection
+
+    @property
+    def plan(self) -> IntegrationPlan:
+        """The integration plan the selected consistency mode resolves to."""
+        return self._consistency.integration_plan()
 
     @property
     def enabled(self) -> bool:
-        return self.mode != "off"
+        """Whether this configuration installs anything (``off`` does not)."""
+        return self._consistency.mode is not ConsistencyMode.OFF
 
     @property
     def policy_mode(self) -> str:
-        """The ``RL_KERNEL_MODE`` this configuration is consistent with.
+        """The ``RL_KERNEL_MODE`` this configuration exports.
 
-        ``observe`` keeps native arithmetic, so for RL-Kernel it is ``off``; the
-        word "observe" is this integration's label for the run record, not a
-        numerics policy.
+        Taken from the selection, so this integration cannot drift from the
+        policy layer: ``observe`` stays ``observe`` (native arithmetic with
+        ``report_only=True`` diagnostics), ``strict`` stays ``strict``, and
+        ``off`` exports ``off`` so the policy layer never falls back to its
+        absent-variable ``strict`` default.
         """
-        return "strict" if self.mode == "strict" else "off"
+        return self._consistency.runtime_mode.value
+
+    @property
+    def consistency_environment(self) -> str:
+        """The ``RL_KERNEL_CONSISTENCY`` payload of the selection."""
+        return self._consistency.to_environment_value()
 
     @property
     def provider_strict(self) -> bool:
-        """Whether the selected-logprob provider must refuse partial context.
+        """Whether the strict contract (and with it ``VIME_RL_KERNEL_STRICT``) is on.
 
-        The provider reads its own switch, ``VIME_RL_KERNEL_STRICT``, and never
-        consults ``RL_KERNEL_MODE``; leaving it unset would install strict routes
-        next to a provider that degrades instead of failing closed.
+        Only the ``strict`` selection fails closed on fallback, so this -- not
+        the ``RL_KERNEL_MODE`` word -- decides the strict-only environment
+        toggles the installer exports.  The provider reads its own switch and
+        never consults ``RL_KERNEL_MODE``, so a stale ``VIME_RL_KERNEL_STRICT``
+        from an earlier strict export must not survive into a non-strict run.
         """
-        return self.mode == "strict"
+        return self._consistency.fail_on_fallback
 
     @classmethod
     def from_environment(cls) -> "ArealConfig":
@@ -139,7 +179,7 @@ class ArealConfig:
                 "directory or use mode=off"
             )
 
-        return cls(mode=mode, plan=_plan_for(mode), readback_dir=readback_dir)
+        return cls(mode=mode, readback_dir=readback_dir)
 
 
 __all__ = [

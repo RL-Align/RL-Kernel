@@ -148,7 +148,13 @@ def integration_environment_updates(
     *,
     readback_dir: str | None = None,
 ) -> dict[str, str | None]:
-    """Return the route environment, with None marking a variable to remove."""
+    """Return the route environment, with None marking a variable to remove.
+
+    ``readback_dir=None`` leaves any configured ``RL_KERNEL_READBACK_DIR``
+    untouched: shared exporters (vLLM rollout, consistency modes) pass no
+    directory, so handling the variable here would wipe a value they never
+    owned.  Installers that own the variable clear it in their own updates.
+    """
     updates = {
         variable: None if plan is None else plan.cases[module].case_id
         for module, variable in (
@@ -157,7 +163,8 @@ def integration_environment_updates(
             ("logp", "RL_KERNEL_LOGP_CASE"),
         )
     }
-    updates["RL_KERNEL_READBACK_DIR"] = readback_dir or None
+    if readback_dir:
+        updates["RL_KERNEL_READBACK_DIR"] = readback_dir
     return updates
 
 

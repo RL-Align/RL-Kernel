@@ -129,6 +129,27 @@ def megatron_install_transaction() -> Iterator[_MegatronInstall]:
             _INSTALL_TRANSACTION.reset(token)
 
 
+def staged_megatron_install() -> MegatronIntegration | None:
+    """The integration staged on the current transaction, if one is in flight."""
+    transaction = _INSTALL_TRANSACTION.get()
+    if transaction is None:
+        return None
+    return transaction.integration
+
+
+def discard_staged_megatron_install() -> None:
+    """Undo every staged change of the current transaction and drop its integration.
+
+    For a caller that staged an install it must no longer commit: the undo runs
+    immediately, so even an enclosing transaction that exits without error
+    publishes nothing.
+    """
+    transaction = _INSTALL_TRANSACTION.get()
+    if transaction is not None:
+        transaction.integration = None
+        transaction.rollback(0)
+
+
 def _patch_attribute(target: Any, name: str, value: Any) -> None:
     transaction = _INSTALL_TRANSACTION.get()
     if transaction is None:

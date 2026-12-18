@@ -7,19 +7,29 @@ Stock AReaL has no callback point that RL-Kernel may hook (issue #872 task 3
 adds one upstream), so this module is the piece a launcher calls directly: it
 turns :class:`ArealConfig` into installed Megatron routes inside one training
 worker.  Nothing here imports AReaL, and with the integration off the worker
-stays exactly native.
+runs the ``off`` selection: every group native and no strict-only behavior.
 
-Three independent switches decide what a strict worker actually does, and this
-module sets all three so they cannot disagree:
+The exported environment has one source per field, mirroring
+:func:`rl_engine.runtime.consistency.configure_consistency_environment`:
 
 ``RL_KERNEL_{ATTENTION,FFN,LOGP}_CASE``
-    selected by the plan through :func:`configure_integration_environment`.
-``RL_KERNEL_MODE``
-    read by :func:`rl_engine.runtime.policy.strict_contract_enabled`.
-``VIME_RL_KERNEL_STRICT``
-    read by the selected-logprob provider itself; it never consults
-    ``RL_KERNEL_MODE``, so leaving it unset would install strict routes next to
-    a provider that degrades instead of failing closed.
+    selected by the consistency selection's integration plan through
+    :func:`integration_environment_updates`.
+``RL_KERNEL_MODE`` and ``RL_KERNEL_CONSISTENCY``
+    exported from the same selection for every mode, ``off`` included, so
+    :func:`rl_engine.runtime.policy.rl_kernel_mode_policy` reports off instead
+    of its absent-variable ``strict`` default.  They are applied as a mapping
+    instead of through that helper because the install transaction below must
+    snapshot every managed variable for rollback.
+``RL_KERNEL_READBACK_DIR``
+    owned by this adapter: exported when configured, removed otherwise, so a
+    mode switch never leaves a stale directory behind.
+Strict-only toggles
+    ``VIME_RL_KERNEL_STRICT``, ``RL_KERNEL_STRICT_CANONICAL_{TP,VOCAB_SIZE}``,
+    ``RL_KERNEL_MEGATRON_STRICT_MOE`` and ``RL_KERNEL_CANONICAL_CP_GRAD`` --
+    the last two are read by :func:`initialize_from_environment` -- exist only
+    under ``strict``: strict passes the launcher's values through, observe and
+    off remove them so no strict-only operator survives a mode switch.
 """
 
 from __future__ import annotations
@@ -31,36 +41,50 @@ from typing import Any
 
 from rl_engine.integrations.common.state import get_active_integration
 from rl_engine.integrations.engines.train.megatron.runtime import (
+    discard_staged_megatron_install,
     initialize_from_environment,
     install_megatron_integration,
     megatron_install_transaction,
+    staged_megatron_install,
 )
 from rl_engine.integrations.orchestrators.areal.config import ArealConfig
+from rl_engine.runtime.consistency import CONSISTENCY_ENV
 from rl_engine.runtime.plan import apply_environment_updates, integration_environment_updates
 
 PROVIDER_STRICT_ENV = "VIME_RL_KERNEL_STRICT"
+
+#: Toggles that only mean something under ``strict``.  ``initialize_from_environment``
+#: reads the Megatron MoE and canonical-CP switches, so leaving them set outside
+#: strict would silently install strict-only operators.
+_STRICT_ONLY_TOGGLES = (
+    "RL_KERNEL_STRICT_CANONICAL_TP",
+    "RL_KERNEL_STRICT_CANONICAL_VOCAB_SIZE",
+    "RL_KERNEL_MEGATRON_STRICT_MOE",
+    "RL_KERNEL_CANONICAL_CP_GRAD",
+)
 
 logger = logging.getLogger(__name__)
 
 
 def _runtime_environment_updates(config: ArealConfig | None) -> dict[str, str | None]:
-    enabled = config is not None and config.enabled
-    strict = config is not None and config.provider_strict
-    return {
-        **integration_environment_updates(
-            config.plan if config is not None and enabled else None,
-            readback_dir=config.readback_dir if config is not None and enabled else None,
-        ),
-        "RL_KERNEL_MODE": config.policy_mode if config is not None and enabled else None,
-        PROVIDER_STRICT_ENV: ("1" if strict else "0") if enabled else None,
-        **{
-            name: os.environ.get(name) if strict else None
-            for name in (
-                "RL_KERNEL_STRICT_CANONICAL_TP",
-                "RL_KERNEL_STRICT_CANONICAL_VOCAB_SIZE",
-            )
-        },
+    if config is None:
+        # The managed-name shape for "nothing configured": the off selection.
+        config = ArealConfig(mode="off")
+    strict = config.provider_strict
+    updates: dict[str, str | None] = {
+        **integration_environment_updates(config.plan),
+        "RL_KERNEL_MODE": config.policy_mode,
+        CONSISTENCY_ENV: config.consistency_environment,
+        "RL_KERNEL_READBACK_DIR": config.readback_dir,
+        PROVIDER_STRICT_ENV: "1" if strict else None,
     }
+    updates.update(
+        {
+            name: os.environ.get(name) if strict else None
+            for name in _STRICT_ONLY_TOGGLES
+        }
+    )
+    return updates
 
 
 EXPORTED_ENVIRON = tuple(_runtime_environment_updates(None))
@@ -95,6 +119,16 @@ def install_from_config(
                 raise RuntimeError(
                     f"{__name__}: the AReaL integration is off but a Megatron "
                     "integration is already active in this process"
+                )
+            if staged_megatron_install() is not None:
+                # Last call wins: undo the staged install here, because a
+                # savepoint's exception handler would restore the very
+                # integration this discard drops -- and an enclosing
+                # transaction that exits without error would then commit it.
+                discard_staged_megatron_install()
+                logger.warning(
+                    "AReaL integration off; discarded the Megatron install "
+                    "staged on the enclosing transaction"
                 )
             apply_environment_updates(os.environ, updates)
             logger.info("AReaL integration off; the Megatron worker stays native")

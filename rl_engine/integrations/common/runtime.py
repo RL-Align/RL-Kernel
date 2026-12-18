@@ -94,13 +94,8 @@ class FrameworkOperatorIntegration:
         with self._lock:
             self._rl_kernel_operators[normalized] = operator
 
-    def record_installed_hook(
-        self,
-        module: str,
-        hook_id: str,
-        *,
-        on_rollback: Callable[[Callable[[], None]], None] | None = None,
-    ) -> None:
+    def record_installed_hook(self, module: str, hook_id: str) -> None:
+        """Record one installed hook and persist the readback when configured."""
         normalized = module.strip().lower()
         if normalized not in self.plan.cases:
             raise ValueError(f"unknown integration module {module!r}")
@@ -112,25 +107,19 @@ class FrameworkOperatorIntegration:
             if previous == current:
                 return
 
-            def restore() -> None:
-                if previous is None:
-                    self._installed_hooks.pop(normalized, None)
-                else:
-                    self._installed_hooks[normalized] = previous
-
-            def rollback() -> None:
-                with self._lock:
-                    restore()
-                    self._persist_readback()
-
             self._installed_hooks[normalized] = current
             try:
                 self._persist_readback()
             except BaseException:
-                restore()
+                # The readback never saw this record; keep memory consistent.
+                # Install attempts persist nothing until their transaction
+                # commits (defer_persist), so a discarded attempt leaves no
+                # record behind that would need a rollback hook.
+                if previous is None:
+                    self._installed_hooks.pop(normalized, None)
+                else:
+                    self._installed_hooks[normalized] = previous
                 raise
-            if on_rollback is not None:
-                on_rollback(rollback)
 
     def record_fallback(self, module: str, reason: str) -> None:
         normalized = module.strip().lower()
