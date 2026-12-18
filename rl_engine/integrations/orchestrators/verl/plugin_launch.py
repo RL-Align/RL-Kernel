@@ -269,7 +269,7 @@ def main():
     parser.add_argument(
         "--no-per-request-seed",
         action="store_true",
-        help="leave sampling_params as official verl builds them (performance runs); the default seeds "
+        help="leave sampling_params as official verl builds them; the default seeds "
         "every request with dataset index * rollout.n + session id (consistency runs)",
     )
     parser.add_argument("--dry-run", action="store_true")
