@@ -600,6 +600,20 @@ std::vector<torch::Tensor> indexer_q_rope_fp8_forward(torch::Tensor q, torch::Te
                                                       torch::Tensor cos_sin_cache,
                                                       torch::Tensor weights, double softmax_scale,
                                                       double head_scale);
+// Kimi-K3.1 DSA indexer (csrc/cuda/indexer/dsa_indexer_scores.cu)
+torch::Tensor dsa_indexer_layer_norm_cuda(const torch::Tensor& raw, const torch::Tensor& weight,
+                                         const torch::Tensor& bias);
+std::vector<torch::Tensor> dsa_indexer_quantize_q_cuda(const torch::Tensor& q,
+                                                      const torch::Tensor& gate);
+std::vector<torch::Tensor> dsa_indexer_quantize_k_cuda(const torch::Tensor& k);
+void dsa_indexer_store_k_cuda(const torch::Tensor& k, torch::Tensor cache,
+                             const torch::Tensor& slots, int64_t page_size);
+torch::Tensor dsa_indexer_scores_cuda(const torch::Tensor& q, const torch::Tensor& keys,
+                                     const torch::Tensor& weights,
+                                     const std::optional<torch::Tensor>& scales,
+                                     const torch::Tensor& starts, const torch::Tensor& ends,
+                                     int64_t width, const std::optional<torch::Tensor>& table,
+                                     int64_t page_size);
 // DSv4 indexer compressor (csrc/cuda/compressor/compress_fp8.cu)
 void compress_indexer_fp8_cuda(torch::Tensor state_cache, torch::Tensor block_table,
                                torch::Tensor token_to_req, torch::Tensor positions,
@@ -637,6 +651,9 @@ void dsv4_ds_mla_gather(torch::Tensor cache, int64_t block_size, torch::Tensor s
                         torch::Tensor out);
 void dsv4_save_states(torch::Tensor kv, torch::Tensor score, torch::Tensor ape,
                       torch::Tensor positions, torch::Tensor state, torch::Tensor slots);
+// Kimi-K3.1 operator trace deterministic GPU row fingerprint (csrc/cuda/utils/k31_row_fingerprint.cu)
+torch::Tensor k31_row_fingerprint_cuda(torch::Tensor x);
+torch::Tensor k31_row_fingerprint_diff_cuda(torch::Tensor hash_a, torch::Tensor hash_b);
 // Kimi-K3.1 unmerged all-linear & routed-expert LoRA (csrc/cuda/lora/k31_unmerged_lora.cu)
 torch::Tensor k31_lora_epilogue_add_cuda(torch::Tensor y_base, torch::Tensor delta, double scale);
 torch::Tensor k31_grouped_expert_lora_down_cuda(torch::Tensor x, torch::Tensor lora_a,
@@ -644,21 +661,6 @@ torch::Tensor k31_grouped_expert_lora_down_cuda(torch::Tensor x, torch::Tensor l
 torch::Tensor k31_grouped_expert_lora_up_add_cuda(torch::Tensor y_base, torch::Tensor h,
                                                   torch::Tensor lora_b, torch::Tensor expert_ids,
                                                   double scale);
-// Kimi-K3.1 hybrid state cache (csrc/cuda/attention/k31_hybrid_cache.cu)
-void k31_kda_state_scatter_cuda(torch::Tensor src_recurrent, torch::Tensor src_conv,
-                                torch::Tensor pool_recurrent, torch::Tensor pool_conv,
-                                torch::Tensor slots);
-void k31_kda_state_gather_cuda(torch::Tensor pool_recurrent, torch::Tensor pool_conv,
-                               torch::Tensor slots, torch::Tensor out_recurrent,
-                               torch::Tensor out_conv);
-void k31_dsa_cache_scatter_cuda(torch::Tensor src_kv, torch::Tensor src_idx_k,
-                                torch::Tensor src_idx_s, torch::Tensor paged_kv,
-                                torch::Tensor paged_idx_k, torch::Tensor paged_idx_s,
-                                torch::Tensor slots);
-void k31_dsa_cache_gather_cuda(torch::Tensor paged_kv, torch::Tensor paged_idx_k,
-                               torch::Tensor paged_idx_s, torch::Tensor slots,
-                               torch::Tensor out_kv, torch::Tensor out_idx_k,
-                               torch::Tensor out_idx_s);
 // DSv4 selected-token log-probability (csrc/cuda/logprob/dsv4_logprob.cu)
 std::vector<torch::Tensor> dsv4_logprob_tile_stats(torch::Tensor z, int64_t tile_len,
                                                    double temperature);
@@ -816,6 +818,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Left fold of FP32 rows over tokens (bit-identical to reduce_rows_fp32)");
     m.def("indexer_q_rope_fp8_forward", &indexer_q_rope_fp8_forward,
           "DSv4 indexer Q: RoPE + per-(token, head) FP8 quant, vLLM CuTe-DSL numerics");
+    m.def("dsa_indexer_layer_norm", &dsa_indexer_layer_norm_cuda,
+          "Kimi-K3.1 DSA key LayerNorm with sequential FP32 reductions");
+    m.def("dsa_indexer_quantize_q", &dsa_indexer_quantize_q_cuda,
+          "Kimi-K3.1 DSA E4M3FN query quantization and rounded head-gate weights");
+    m.def("dsa_indexer_quantize_k", &dsa_indexer_quantize_k_cuda,
+          "Kimi-K3.1 DSA E4M3FN key quantization and FP32 scales");
+    m.def("dsa_indexer_store_k", &dsa_indexer_store_k_cuda,
+          "Kimi-K3.1 DSA fused BF16 to SGLang SoA FP8 key cache");
+    m.def("dsa_indexer_scores", &dsa_indexer_scores_cuda,
+          "Kimi-K3.1 DSA sequential non-FMA BF16 or FP8 scores");
     m.def("compress_indexer_fp8", &compress_indexer_fp8_cuda,
           "DSv4 indexer compressor: window softmax, RMSNorm, RoPE, FP8 entry into the K cache");
     m.def("compress_main_ds_mla", &compress_main_ds_mla_cuda,
@@ -926,20 +938,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("situ_glu_bwd", &situ_glu_bwd_cuda, "Strict SiTU-GLU backward (situ-glu-cuda-v1)",
           py::arg("x"), py::arg("w"), py::arg("dout"), py::arg("beta"), py::arg("linear_beta"),
           py::arg("dx"), py::arg("dw"));
+    m.def("k31_row_fingerprint", &k31_row_fingerprint_cuda,
+          "Kimi-K3.1 bit-exact batch-invariant 64-bit per-row fingerprint (CUDA)");
+    m.def("k31_row_fingerprint_diff", &k31_row_fingerprint_diff_cuda,
+          "Kimi-K3.1 GPU row fingerprint diff: returns int64[2] = [mismatch_count, first_row]");
     m.def("k31_lora_epilogue_add", &k31_lora_epilogue_add_cuda,
           "Kimi-K3.1 fused unmerged LoRA epilogue: BF16(FP32(y_base) + scale * delta)");
     m.def("k31_grouped_expert_lora_down", &k31_grouped_expert_lora_down_cuda,
           "Kimi-K3.1 batch-invariant grouped routed-expert LoRA down projection h = BF16(x @ A[e]^T)");
     m.def("k31_grouped_expert_lora_up_add", &k31_grouped_expert_lora_up_add_cuda,
           "Kimi-K3.1 batch-invariant grouped routed-expert LoRA up projection + residual epilogue");
-    m.def("k31_kda_state_scatter", &k31_kda_state_scatter_cuda,
-          "Kimi-K3.1 bit-exact KDA recurrent+conv state scatter into slot pool (CUDA)");
-    m.def("k31_kda_state_gather", &k31_kda_state_gather_cuda,
-          "Kimi-K3.1 bit-exact KDA recurrent+conv state gather from slot pool (CUDA)");
-    m.def("k31_dsa_cache_scatter", &k31_dsa_cache_scatter_cuda,
-          "Kimi-K3.1 bit-exact DSA paged latent KV + FP8 index cache scatter (CUDA)");
-    m.def("k31_dsa_cache_gather", &k31_dsa_cache_gather_cuda,
-          "Kimi-K3.1 bit-exact DSA paged latent KV + FP8 index cache gather (CUDA)");
 #endif
 
 #if defined(__CUDACC__) || defined(KERNEL_ALIGN_WITH_SM90)
@@ -1244,6 +1252,19 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "Deterministic 64-bit per-row fixture tensor checksum CUDA kernel");
 #endif
 #if !defined(USE_ROCM)
+    // Kimi-K3.1 distributed ownership & comm-order trace (RFC #924 item 36)
+    m.def(
+        "k31_rank_slice_provenance_hash",
+        &k31_rank_slice_provenance_hash,
+        "Kimi-K3.1 streaming order-sensitive rank-slice provenance hash + non-finite guard CUDA",
+        py::arg("tensor"),
+        py::arg("salt") = 0);
+    m.def(
+        "k31_ep_token_ownership_map",
+        &k31_ep_token_ownership_map,
+        "Kimi-K3.1 EP 896-expert token ownership map, counts & routing digest CUDA");
+#endif
+#if !defined(USE_ROCM)
     // Kimi-K3.1 parallel & batch schedule ablation (RFC #924 item 52)
     m.def(
         "k31_det_fixed_order_reduce",
@@ -1260,19 +1281,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "k31_parallel_schedule_diff",
         &k31_parallel_schedule_diff,
         "Kimi-K3.1 fused bitwise/ULP/first-divergence parallel schedule diff CUDA");
-#endif
-#if !defined(USE_ROCM)
-    // Kimi-K3.1 distributed ownership & comm-order trace (RFC #924 item 36)
-    m.def(
-        "k31_rank_slice_provenance_hash",
-        &k31_rank_slice_provenance_hash,
-        "Kimi-K3.1 streaming order-sensitive rank-slice provenance hash + non-finite guard CUDA",
-        py::arg("tensor"),
-        py::arg("salt") = 0);
-    m.def(
-        "k31_ep_token_ownership_map",
-        &k31_ep_token_ownership_map,
-        "Kimi-K3.1 EP 896-expert token ownership map, counts & routing digest CUDA");
 #endif
 #if defined(KERNEL_ALIGN_WITH_ROCM)
     m.def(
