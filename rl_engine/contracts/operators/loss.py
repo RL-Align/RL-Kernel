@@ -354,13 +354,14 @@ class LossOutputSpec:
 
 @dataclass(frozen=True)
 class LossShardingSpec:
-    """Which sequences of the global batch this DP rank owns.
+    """Which sequences and sequence-token chunks of the global batch this rank owns.
 
     The global batch is ``num_sequences`` sequences of ``padded_seq_len`` token
     slots each.  ``sequence_shard_bounds`` lists every DP rank's half-open
-    ``[start, end)`` sequence range, indexed by rank; the full table is required
-    on every rank and must form a contiguous ``[0, num_sequences)`` partition,
-    exactly as ``ShardingSpec.vocab_shard_bounds`` does for the vocabulary.
+    ``[start, end)`` sequence range, indexed by DP rank; ``token_shard_bounds``
+    lists every CP/SP rank's half-open ``[start, end)`` token range within a
+    sequence, indexed by CP rank.  Both tables are required identically on
+    every rank and must form contiguous ``[0, extent)`` partitions.
     """
 
     dp_rank: int
@@ -371,6 +372,7 @@ class LossShardingSpec:
     group_boundaries: tuple[int, ...]
     cp_rank: int = 0
     cp_world_size: int = 1
+    token_shard_bounds: tuple[tuple[int, int], ...] | None = None
 
     def __post_init__(self) -> None:
         dp_world_size = _positive_int(self.dp_world_size, "dp_world_size")
@@ -380,66 +382,99 @@ class LossShardingSpec:
                 f"dp_rank={dp_rank} must be smaller than dp_world_size={dp_world_size}"
             )
         cp_world_size = _positive_int(self.cp_world_size, "cp_world_size")
-        _non_negative_int(self.cp_rank, "cp_rank")
-        if cp_world_size != 1:
+        cp_rank = _non_negative_int(self.cp_rank, "cp_rank")
+        if cp_rank >= cp_world_size:
             raise LossContractError(
-                f"cp_world_size={cp_world_size} is unsupported: context parallelism splits a "
-                "sequence's tokens across ranks, so the loss reduction would span an axis this "
-                "contract does not model. Reduce across CP outside this operator."
+                f"cp_rank={cp_rank} must be smaller than cp_world_size={cp_world_size}"
             )
-        if self.cp_rank != 0:
-            raise LossContractError(f"cp_rank must be 0 when cp_world_size=1; got {self.cp_rank}")
 
-        _positive_int(self.num_sequences, "num_sequences")
-        _positive_int(self.padded_seq_len, "padded_seq_len")
+        num_sequences = _positive_int(self.num_sequences, "num_sequences")
+        padded_seq_len = _positive_int(self.padded_seq_len, "padded_seq_len")
         object.__setattr__(
             self,
             "sequence_shard_bounds",
-            self._validated_bounds(self.sequence_shard_bounds, dp_world_size, self.num_sequences),
+            self._validated_partition(
+                self.sequence_shard_bounds,
+                dp_world_size,
+                num_sequences,
+                field_name="sequence_shard_bounds",
+                axis_label="DP rank",
+                total_name="num_sequences",
+            ),
+        )
+        raw_token_bounds = self.token_shard_bounds
+        if raw_token_bounds is None:
+            if padded_seq_len % cp_world_size != 0:
+                raise LossContractError(
+                    f"padded_seq_len={padded_seq_len} must be divisible by "
+                    f"cp_world_size={cp_world_size} when token_shard_bounds is omitted"
+                )
+            chunk = padded_seq_len // cp_world_size
+            raw_token_bounds = tuple(
+                (rank * chunk, (rank + 1) * chunk) for rank in range(cp_world_size)
+            )
+        object.__setattr__(
+            self,
+            "token_shard_bounds",
+            self._validated_partition(
+                raw_token_bounds,
+                cp_world_size,
+                padded_seq_len,
+                field_name="token_shard_bounds",
+                axis_label="CP rank",
+                total_name="padded_seq_len",
+            ),
         )
         object.__setattr__(
             self,
             "group_boundaries",
-            self._validated_groups(self.group_boundaries, self.num_sequences),
+            self._validated_groups(self.group_boundaries, num_sequences),
         )
 
     @staticmethod
-    def _validated_bounds(
-        raw: Any, dp_world_size: int, num_sequences: int
+    def _validated_partition(
+        raw: Any,
+        world_size: int,
+        total_extent: int,
+        *,
+        field_name: str,
+        axis_label: str,
+        total_name: str,
     ) -> tuple[tuple[int, int], ...]:
         try:
             bounds = tuple((pair[0], pair[1]) for pair in raw)
         except (TypeError, IndexError, KeyError) as exc:
             raise LossContractError(
-                "sequence_shard_bounds must be an iterable of (start, end) integer pairs"
+                f"{field_name} must be an iterable of (start, end) integer pairs"
             ) from exc
-        if len(bounds) != dp_world_size:
+        if len(bounds) != world_size:
             raise LossContractError(
-                "sequence_shard_bounds must declare exactly one (start, end) pair per DP rank; "
-                f"got {len(bounds)} pairs for dp_world_size={dp_world_size}"
+                f"{field_name} must declare exactly one (start, end) pair per {axis_label}; "
+                f"got {len(bounds)} pairs for world_size={world_size}"
             )
         expected_start = 0
         for rank, (start, end) in enumerate(bounds):
             for name, value in (
-                (f"sequence_shard_bounds[{rank}][0]", start),
-                (f"sequence_shard_bounds[{rank}][1]", end),
+                (f"{field_name}[{rank}][0]", start),
+                (f"{field_name}[{rank}][1]", end),
             ):
                 if isinstance(value, bool) or not isinstance(value, int):
                     raise LossContractError(f"{name} must be an integer; got {value!r}")
             if end <= start:
                 raise LossContractError(
-                    f"sequence_shard_bounds[{rank}] must satisfy end > start; got [{start}, {end})"
+                    f"{field_name}[{rank}] must satisfy end > start; got [{start}, {end})"
                 )
             if start != expected_start:
                 raise LossContractError(
-                    "sequence_shard_bounds must form a contiguous [0, num_sequences) partition "
-                    f"in DP-rank order; rank {rank} starts at {start}, expected {expected_start}"
+                    f"{field_name} must form a contiguous [0, {total_name}) partition "
+                    f"in {axis_label} order; rank {rank} starts at {start}, "
+                    f"expected {expected_start}"
                 )
             expected_start = end
-        if expected_start != num_sequences:
+        if expected_start != total_extent:
             raise LossContractError(
-                "sequence_shard_bounds must cover num_sequences exactly; covered "
-                f"{expected_start}, declared {num_sequences}"
+                f"{field_name} must cover {total_name} exactly; covered "
+                f"{expected_start}, declared {total_extent}"
             )
         return bounds
 
@@ -493,10 +528,24 @@ class LossShardingSpec:
         return end - start
 
     @property
+    def local_token_start(self) -> int:
+        assert self.token_shard_bounds is not None
+        return self.token_shard_bounds[self.cp_rank][0]
+
+    @property
+    def local_token_end(self) -> int:
+        assert self.token_shard_bounds is not None
+        return self.token_shard_bounds[self.cp_rank][1]
+
+    @property
+    def local_seq_len(self) -> int:
+        return self.local_token_end - self.local_token_start
+
+    @property
     def local_num_token_slots(self) -> int:
         """Token slots this rank holds -- the row count of its logprob call."""
 
-        return self.local_num_sequences * self.padded_seq_len
+        return self.local_num_sequences * self.local_seq_len
 
 
 @dataclass(frozen=True)
@@ -531,7 +580,7 @@ class GRPOLossContract:
                 f"logprob.mask.num_tokens={self.logprob.mask.num_tokens} must equal the "
                 f"{expected_tokens} token slots this rank owns "
                 f"({self.sharding.local_num_sequences} sequences x "
-                f"{self.sharding.padded_seq_len} slots per sequence)"
+                f"{self.sharding.local_seq_len} local slots per sequence)"
             )
         if self.logprob.reduction.determinism_scope is not self.reduction.determinism_scope:
             raise LossContractError(
@@ -544,6 +593,12 @@ class GRPOLossContract:
                 f"cp_world_size disagrees between the logprob contract "
                 f"({self.logprob.sharding.cp_world_size}) and the loss sharding "
                 f"({self.sharding.cp_world_size})"
+            )
+        if self.logprob.sharding.cp_rank != self.sharding.cp_rank:
+            raise LossContractError(
+                f"cp_rank disagrees between the logprob contract "
+                f"({self.logprob.sharding.cp_rank}) and the loss sharding "
+                f"({self.sharding.cp_rank})"
             )
         if self.objective.advantage.normalizer is AdvantageNormalizer.MEAN_STD_POPULATION:
             # A singleton group has zero population variance, so its advantage
@@ -563,6 +618,7 @@ class GRPOLossContract:
     def to_dict(self) -> dict[str, Any]:
         """Return stable, JSON-compatible requested-contract provenance."""
 
+        assert self.sharding.token_shard_bounds is not None
         sharding = {
             "dp_rank": self.sharding.dp_rank,
             "dp_world_size": self.sharding.dp_world_size,
@@ -571,9 +627,12 @@ class GRPOLossContract:
             "num_sequences": self.sharding.num_sequences,
             "padded_seq_len": self.sharding.padded_seq_len,
             "sequence_shard_bounds": [list(pair) for pair in self.sharding.sequence_shard_bounds],
+            "token_shard_bounds": [list(pair) for pair in self.sharding.token_shard_bounds],
             "group_boundaries": list(self.sharding.group_boundaries),
             "local_sequence_start": self.sharding.local_sequence_start,
             "local_sequence_end": self.sharding.local_sequence_end,
+            "local_token_start": self.sharding.local_token_start,
+            "local_token_end": self.sharding.local_token_end,
         }
         objective = {
             "clip_eps_low": self.objective.clip.clip_eps_low,
@@ -594,7 +653,7 @@ class GRPOLossContract:
             "downcast_at": self.reduction.downcast_at.value,
             "determinism_scope": self.reduction.determinism_scope.value,
             "fixed_normalizer_constant": self.reduction.fixed_normalizer_constant,
-            "cp_is_merge_axis": False,
+            "cp_is_merge_axis": self.sharding.cp_world_size > 1,
             "dp_is_merge_axis": True,
         }
         return {
@@ -632,7 +691,15 @@ class GRPOLossContract:
         payload["sharding"] = {
             key: value
             for key, value in payload["sharding"].items()
-            if key not in {"dp_rank", "cp_rank", "local_sequence_start", "local_sequence_end"}
+            if key
+            not in {
+                "dp_rank",
+                "cp_rank",
+                "local_sequence_start",
+                "local_sequence_end",
+                "local_token_start",
+                "local_token_end",
+            }
         }
         encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(encoded.encode("utf-8")).hexdigest()

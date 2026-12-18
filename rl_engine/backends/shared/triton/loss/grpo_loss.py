@@ -2,7 +2,7 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 from __future__ import annotations
 
-from typing import Optional, Sequence, Tuple
+from typing import Any, Optional, Sequence, Tuple
 
 import torch
 import triton
@@ -10,6 +10,7 @@ import triton.language as tl
 
 from rl_engine.backends.shared.triton.loss.ratio_kl import TritonRatioKLOp
 from rl_engine.backends.shared.triton.pair_tree import pair_tree_sum
+from rl_engine.reference.definitions import sp_masked_mean
 from rl_engine.reference.loss.group_advantages import variance_floor
 
 
@@ -89,6 +90,8 @@ class TritonGRPOLossOp:
         samples_per_prompt: Optional[int] = None,
         group_boundaries: Optional[Sequence[int] | torch.Tensor] = None,
         eps: float = 1e-6,
+        sp_group: Any = None,
+        token_shard_bounds: Optional[Sequence[Tuple[int, int]]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         return self.forward(
             policy_logits,
@@ -102,6 +105,8 @@ class TritonGRPOLossOp:
             samples_per_prompt=samples_per_prompt,
             group_boundaries=group_boundaries,
             eps=eps,
+            sp_group=sp_group,
+            token_shard_bounds=token_shard_bounds,
         )
 
     @staticmethod
@@ -204,6 +209,8 @@ class TritonGRPOLossOp:
         *,
         clip_eps: float = 0.2,
         beta: float = 0.0,
+        sp_group: Any = None,
+        token_shard_bounds: Optional[Sequence[Tuple[int, int]]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Evaluate the loss from logits + per-sequence advantages."""
         if policy_logits.device.type not in ("cuda", "hip", "xpu", "musa"):
@@ -222,8 +229,24 @@ class TritonGRPOLossOp:
         clipped = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv
         policy_loss_terms = -torch.minimum(unclipped, clipped)
 
-        policy_loss = self._masked_mean(policy_loss_terms, bool_mask)
-        kl = self._masked_mean(kl_terms, bool_mask)
+        if sp_group is None:
+            policy_loss = self._masked_mean(policy_loss_terms, bool_mask)
+            kl = self._masked_mean(kl_terms, bool_mask)
+        else:
+            policy_loss = sp_masked_mean(
+                policy_loss_terms,
+                bool_mask,
+                sp_group=sp_group,
+                token_shard_bounds=token_shard_bounds,
+                seq_dim=1,
+            )
+            kl = sp_masked_mean(
+                kl_terms,
+                bool_mask,
+                sp_group=sp_group,
+                token_shard_bounds=token_shard_bounds,
+                seq_dim=1,
+            )
         return policy_loss + beta * kl, policy_loss, kl
 
     def forward(
@@ -240,6 +263,8 @@ class TritonGRPOLossOp:
         samples_per_prompt: Optional[int] = None,
         group_boundaries: Optional[Sequence[int] | torch.Tensor] = None,
         eps: float = 1e-6,
+        sp_group: Any = None,
+        token_shard_bounds: Optional[Sequence[Tuple[int, int]]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         sample_advantages = self.group_advantages(
             rewards,
@@ -256,4 +281,6 @@ class TritonGRPOLossOp:
             completion_mask,
             clip_eps=clip_eps,
             beta=beta,
+            sp_group=sp_group,
+            token_shard_bounds=token_shard_bounds,
         )

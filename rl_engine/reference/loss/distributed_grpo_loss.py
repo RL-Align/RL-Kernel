@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""Deterministic DP-aware GRPO loss."""
+"""Deterministic DP- and CP/SP-aware GRPO loss."""
 
 from __future__ import annotations
 
@@ -72,6 +72,29 @@ def _require_distributed_initialized():
     return dist
 
 
+def _validate_group_membership(
+    dist: Any,
+    group: Any,
+    world_size: int,
+    rank: int,
+    *,
+    axis_name: str,
+) -> None:
+    group_world = dist.get_world_size(group=group)
+    group_rank = dist.get_rank(group=group)
+    if group_world != world_size:
+        raise LossContractError(
+            f"{axis_name}_group world size {group_world} does not match the contract "
+            f"{axis_name}_world_size={world_size}; pass the {axis_name.upper()} subgroup, "
+            "not the global group"
+        )
+    if group_rank != rank:
+        raise LossContractError(
+            f"{axis_name}_group rank {group_rank} does not match the contract "
+            f"{axis_name}_rank={rank}"
+        )
+
+
 def _validate_invocation(
     policy_local_logits: torch.Tensor,
     ref_local_logits: torch.Tensor | None,
@@ -80,6 +103,7 @@ def _validate_invocation(
     rewards: torch.Tensor,
     contract: GRPOLossContract,
     dp_group: Any,
+    cp_group: Any,
 ) -> None:
     sharding = contract.sharding
     num_rows = sharding.local_num_token_slots
@@ -117,42 +141,38 @@ def _validate_invocation(
 
     if sharding.dp_world_size > 1:
         dist = _require_distributed_initialized()
-        group_world = dist.get_world_size(group=dp_group)
-        group_rank = dist.get_rank(group=dp_group)
-        if group_world != sharding.dp_world_size:
-            raise LossContractError(
-                f"dp_group world size {group_world} does not match the contract "
-                f"dp_world_size={sharding.dp_world_size}; pass the DP subgroup, "
-                "not the global group"
-            )
-        if group_rank != sharding.dp_rank:
-            raise LossContractError(
-                f"dp_group rank {group_rank} does not match the contract dp_rank={sharding.dp_rank}"
-            )
+        _validate_group_membership(
+            dist,
+            dp_group,
+            sharding.dp_world_size,
+            sharding.dp_rank,
+            axis_name="dp",
+        )
+    if sharding.cp_world_size > 1:
+        dist = _require_distributed_initialized()
+        _validate_group_membership(
+            dist,
+            cp_group,
+            sharding.cp_world_size,
+            sharding.cp_rank,
+            axis_name="cp",
+        )
 
 
 def _preflight_cross_rank_agreement(
-    contract: GRPOLossContract, dp_group: Any, tp_group: Any, num_vocab_tiles: int
+    contract: GRPOLossContract, dp_group: Any, cp_group: Any, tp_group: Any, num_vocab_tiles: int
 ) -> None:
     """All-gather (fingerprint, backend id, vocab tile count) and abort on mismatch.
 
-    Checked over the DP group *and* the TP group.  Neither alone is sufficient:
-    the loss is replicated across TP, so two TP siblings that disagree on, say,
-    ``beta`` would compute different losses and produce inconsistent gradients
-    for one sharded model -- and the logprob path's own preflight cannot catch
-    that, because ``beta`` is not part of the logprob contract.  Agreement
-    within both groups implies agreement across the whole DP x TP grid by
-    transitivity.
-
-    Runs before any other collective, including the logprob path's own TP
-    preflight, so a rank that joined the wrong logical invocation fails here
-    rather than deadlocking a later reduction.
+    Checked over the DP, CP and TP groups so every sibling rank of one logical
+    invocation agrees before any reduction collective runs.
     """
 
     checks = [
         (axis, group, world_size)
         for axis, group, world_size in (
             ("DP", dp_group, contract.sharding.dp_world_size),
+            ("CP", cp_group, contract.sharding.cp_world_size),
             ("TP", tp_group, contract.logprob.sharding.tp_world_size),
         )
         if world_size > 1
@@ -225,11 +245,43 @@ def _group_advantages(global_rewards: torch.Tensor, contract: GRPOLossContract) 
     )
 
 
+def _assemble_cp_tokens(
+    local_values: torch.Tensor, contract: GRPOLossContract, cp_group: Any
+) -> torch.Tensor:
+    """Assemble ``[local_num_sequences, padded_seq_len, ...]`` across CP ranks.
+
+    Each CP rank holds ``[local_num_sequences, local_seq_len, ...]``; this
+    function gathers detached slices in CP-rank order and keeps the local rank's
+    slice live in autograd so backward gradients flow straight to the local shard
+    with fixed global token order.
+    """
+
+    sharding = contract.sharding
+    if sharding.cp_world_size == 1:
+        return local_values
+
+    assert sharding.token_shard_bounds is not None
+    dist = _require_distributed_initialized()
+    max_local = max(end - start for start, end in sharding.token_shard_bounds)
+    lead = local_values.shape[0]
+    trail = local_values.shape[2:]
+    padded = local_values.new_zeros((lead, max_local, *trail))
+    padded[:, : local_values.shape[1]] = local_values.detach()
+    gathered = [torch.empty_like(padded) for _ in range(sharding.cp_world_size)]
+    dist.all_gather(gathered, padded.contiguous(), group=cp_group)
+
+    pieces = [
+        local_values if rank == sharding.cp_rank else gathered[rank][:, : end - start]
+        for rank, (start, end) in enumerate(sharding.token_shard_bounds)
+    ]
+    return torch.cat(pieces, dim=1)
+
+
 def _sequence_totals(values: torch.Tensor, contract: GRPOLossContract) -> torch.Tensor:
-    """Reduce this rank's per-token values to one total per owned sequence.
+    """Reduce assembled per-token values to one total per owned sequence.
 
     The reduced extent is ``padded_seq_len``, which the contract fixes, so this
-    sum is byte-for-byte the same work at every DP degree.
+    sum is byte-for-byte the same work at every DP and CP/SP degree.
     """
 
     sharding = contract.sharding
@@ -323,6 +375,7 @@ class DistributedGRPOLossOp:
         ref_local_logits: torch.Tensor | None = None,
         tp_group: Any = None,
         dp_group: Any = None,
+        cp_group: Any = None,
         num_vocab_tiles: int = DEFAULT_NUM_VOCAB_TILES,
         validate: bool = True,
     ) -> GRPOLossResult:
@@ -336,11 +389,12 @@ class DistributedGRPOLossOp:
             rewards,
             contract,
             dp_group,
+            cp_group,
         )
         sharding = contract.sharding
         objective = contract.objective
         if validate:
-            _preflight_cross_rank_agreement(contract, dp_group, tp_group, num_vocab_tiles)
+            _preflight_cross_rank_agreement(contract, dp_group, cp_group, tp_group, num_vocab_tiles)
 
         logp_policy, _ = self._logprob.apply(
             policy_local_logits,
@@ -383,7 +437,7 @@ class DistributedGRPOLossOp:
         adv_tokens = (
             advantages[sharding.local_sequence_start : sharding.local_sequence_end]
             .reshape(-1, 1)
-            .expand(sharding.local_num_sequences, sharding.padded_seq_len)
+            .expand(sharding.local_num_sequences, sharding.local_seq_len)
             .reshape(-1)
         )
 
@@ -392,17 +446,32 @@ class DistributedGRPOLossOp:
         clipped = ratio.clamp(clip.lower_bound, clip.upper_bound) * adv_tokens
         policy_terms = (-torch.minimum(unclipped, clipped)).masked_fill(~active, 0.0)
 
+        packed_local = torch.stack((policy_terms, kl_terms), dim=-1).reshape(
+            sharding.local_num_sequences, sharding.local_seq_len, 2
+        )
+        assembled_terms = _assemble_cp_tokens(packed_local, contract, cp_group)
+        assembled_policy = assembled_terms[:, :, _CH_POLICY].reshape(-1)
+        assembled_kl = assembled_terms[:, :, _CH_KL].reshape(-1)
+
+        # Fixed-extent reductions: [local_seqs, padded_seq_len] -> [local_seqs],
+        # gathered into [num_sequences] -> scalar, at every DP and CP degree.
         packed = torch.stack(
-            (_sequence_totals(policy_terms, contract), _sequence_totals(kl_terms, contract)),
+            (
+                _sequence_totals(assembled_policy, contract),
+                _sequence_totals(assembled_kl, contract),
+            ),
             dim=1,
         )
-        # Fixed-extent reductions: [local_seqs, padded_seq_len] -> [local_seqs],
-        # gathered into [num_sequences] -> scalar, at every DP degree.
         totals = _assemble_global_vector(packed, contract, dp_group)
         per_sequence_policy = totals[:, _CH_POLICY]
         per_sequence_kl = totals[:, _CH_KL]
+        assembled_active = _assemble_cp_tokens(
+            active.to(torch.long).reshape(sharding.local_num_sequences, sharding.local_seq_len),
+            contract,
+            cp_group,
+        ).reshape(-1)
         per_sequence_counts = _assemble_global_vector(
-            _sequence_totals(active.to(torch.long), contract), contract, dp_group
+            _sequence_totals(assembled_active, contract), contract, dp_group
         )
 
         total_active = int(per_sequence_counts.sum().item())
