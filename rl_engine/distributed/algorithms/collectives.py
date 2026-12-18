@@ -269,6 +269,8 @@ class DeterministicCollective:
             "deterministic_collective_reduce_scatter",
             "deterministic_collective_all_gather",
             "deterministic_collective_all_gather_many",
+            "deterministic_collective_all_reduce_fused",
+            "deterministic_collective_all_gather_fused",
         )
         missing = [name for name in required_symbols if not hasattr(_C, name)]
         if missing:
