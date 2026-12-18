@@ -104,6 +104,14 @@ def validate_megatron_request(manifest: FixedInputManifest) -> str:
         raise ValueError("Megatron ablation worker does not support sequence_parallel=True")
 
     tp_size = manifest.parallel.tp_size
+    if tp_size > 1:
+        raise ValueError(
+            "Megatron ablation worker requires tp_size == 1: Megatron pads the embedding "
+            "to make_vocab_size_divisible_by * tp_size per TP rank, and the harness cannot "
+            "yet align that per-rank boundary with vocab_contract "
+            f"(got tp_size={tp_size}); see 'Known harness boundaries' in "
+            "docs/validation/fixed-input-ablation.md"
+        )
     vocab_contract = manifest.model.vocab_contract
     if vocab_contract is not None and vocab_contract.padded_vocab_size % tp_size != 0:
         raise ValueError(

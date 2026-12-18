@@ -20,6 +20,7 @@ from rl_engine.reference.logprob.logp import NativeLogpOp
 from rl_engine.validation.ablation.engines import SubprocessEngineScorer
 from rl_engine.validation.ablation.engines.worker_io import (
     WorkerInputs,
+    extract_sequence_slices,
     load_worker_inputs,
     persist_integration_readback,
     validate_worker_batch_contract,
@@ -200,6 +201,22 @@ def main():
         time.sleep(15.0)
         proc.wait()
         return
+
+    if mode == "crash_with_grandchild":
+        pid_file = Path(os.environ["GRANDCHILD_PID_FILE"])
+        subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import os, time; from pathlib import Path; "
+                "Path(os.environ['GRANDCHILD_PID_FILE']).write_text(str(os.getpid())); "
+                "time.sleep(30.0)",
+            ],
+            start_new_session=True,
+        )
+        while not pid_file.is_file():
+            time.sleep(0.01)
+        sys.exit(3)
 
     import torch
     from rl_engine.validation.ablation.engines.worker_io import (
@@ -436,6 +453,16 @@ def test_worker_io_preflight_and_persist_readback(tmp_path):
     zero_active.active_mask.fill_(False)
     with pytest.raises(ValueError, match="at least one active token"):
         validate_worker_batch_contract(zero_active)
+
+    # All-padding rows must fail closed in validation, matching the contract
+    # extract_sequence_slices enforces on the same batch.
+    padding_row = _batch(manifest.identity)
+    padding_row.attention_mask[1] = False
+    padding_row.active_mask[1] = False
+    with pytest.raises(ValueError, match="zero valid tokens"):
+        validate_worker_batch_contract(padding_row)
+    with pytest.raises(ValueError, match="zero valid tokens"):
+        extract_sequence_slices(padding_row)
 
     bad_pos = _batch(manifest.identity)
     bad_pos.position_ids[0, 2] = 99
@@ -968,6 +995,70 @@ def test_subprocess_timeout_kills_process_group_and_detached_grandchild(tmp_path
             break
         time.sleep(0.05)
     assert alive is False
+
+
+def test_subprocess_nonzero_exit_sweeps_detached_grandchild(tmp_path):
+    mod_dir = _write_dummy_worker(tmp_path)
+    manifest = _manifest()
+    store = _dumped_store(tmp_path / "store", manifest)
+    batch = _batch(manifest.identity)
+    pid_file = tmp_path / "grandchild.pid"
+
+    crash_rollout = DummySubprocessScorer(
+        ScoreSide.ROLLOUT,
+        worker_module_dir=mod_dir,
+        python_executable=sys.executable,
+        extra_env={
+            "DUMMY_BEHAVIOR": "crash_with_grandchild",
+            "GRANDCHILD_PID_FILE": str(pid_file),
+        },
+    )
+    ok_training = DummySubprocessScorer(
+        ScoreSide.TRAINING, worker_module_dir=mod_dir, python_executable=sys.executable
+    )
+    with pytest.raises(AblationRunnerError, match="exited with code 3"):
+        run_ablation_case(
+            store,
+            case=_native_case(),
+            manifest=manifest,
+            batch=batch,
+            rollout_scorer=crash_rollout,
+            training_scorer=ok_training,
+        )
+
+    assert pid_file.is_file()
+    grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    # Poll briefly for kernel process teardown after the run-token sweep.
+    deadline = time.monotonic() + 2.0
+    alive = True
+    while time.monotonic() < deadline:
+        try:
+            os.kill(grandchild_pid, 0)
+        except ProcessLookupError:
+            alive = False
+            break
+        time.sleep(0.05)
+    assert alive is False
+
+
+def test_selection_environment_beats_stale_host_preset(tmp_path, monkeypatch):
+    """The in-process scoring env must override a stale host RL_KERNEL_PRESET."""
+
+    from rl_engine.validation.ablation.scoring import (
+        _observe_in_process_env,
+        _selection_environment,
+    )
+
+    monkeypatch.setenv("RL_KERNEL_PRESET", "dense-no-g5")
+    manifest = _manifest()
+    selection = GroupSelection.from_groups(("G1",))
+
+    env = build_side_environment(
+        manifest, selection, side=ScoreSide.ROLLOUT, readback_dir=tmp_path / "rb"
+    )
+    with _selection_environment(env):
+        observed = _observe_in_process_env()
+    assert observed["selection"]["preset"] is None
 
 
 def test_subprocess_matrix_e2e_zero_parent_env_pollution_and_resume(tmp_path):

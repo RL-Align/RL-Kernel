@@ -521,6 +521,10 @@ class SubprocessEngineScorer(BaseCaseScorer, ABC):
             raise ScorerExecutionError(f"failed to launch {self.backend_id} worker: {exc}") from exc
 
         if returncode != 0:
+            # A crashed worker can leave orphaned children (vLLM V1 engine
+            # workers, NCCL helpers) holding GPU memory; sweep them by run
+            # token exactly like the timeout path does before failing.
+            self._sweep_run_token_processes(run_token)
             tail = _read_log_tail(log_path)
             raise ScorerExecutionError(
                 f"{self.backend_id} worker exited with code {returncode} "
