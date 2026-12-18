@@ -70,6 +70,17 @@ torch::Tensor det_gemm_ascend_db_transposed(torch::Tensor a, torch::Tensor dc);
 torch::Tensor rmsnorm_ascend_forward(torch::Tensor x,
                                      torch::Tensor weight,
                                      torch::Tensor rstd);
+std::vector<torch::Tensor> rmsnorm_ascend_forward_fused(torch::Tensor x,
+                                                torch::Tensor weight,
+                                                double eps);
+std::vector<torch::Tensor> rmsnorm_ascend_backward_fused(torch::Tensor x,
+                                                         torch::Tensor weight,
+                                                         torch::Tensor rstd,
+                                                         torch::Tensor dy);
+std::vector<torch::Tensor> rmsnorm_ascend_backward(torch::Tensor x,
+                                                   torch::Tensor weight,
+                                                   torch::Tensor rstd,
+                                                   torch::Tensor dy);
 
 int64_t deterministic_collective_create(
     torch::Tensor staging, int64_t world_size, int64_t rank);
@@ -123,7 +134,30 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           "Fixed-tree ordered reduction over gathered rank tensors (Ascend)");
     m.def("rmsnorm_ascend",
           &rmsnorm_ascend_forward,
+          py::arg("x"),
+          py::arg("weight"),
+          py::arg("rstd"),
           "Batch-invariant RMSNorm (Ascend C forward, rstd precomputed)");
+    m.def("rmsnorm_ascend_forward_fused",
+          &rmsnorm_ascend_forward_fused,
+          py::arg("x"),
+          py::arg("weight"),
+          py::arg("eps"),
+          "Batch-invariant RMSNorm (Ascend C forward, rstd computed in-kernel)");
+    m.def("rmsnorm_ascend_backward_fused",
+          &rmsnorm_ascend_backward_fused,
+          py::arg("x"),
+          py::arg("weight"),
+          py::arg("rstd"),
+          py::arg("dy"),
+          "Batch-invariant RMSNorm backward: dx and folded fp32 dgamma in one op");
+    m.def("rmsnorm_ascend_backward",
+          &rmsnorm_ascend_backward,
+          py::arg("x"),
+          py::arg("weight"),
+          py::arg("rstd"),
+          py::arg("dy"),
+          "Batch-invariant RMSNorm backward: dx and fp32 row dgamma contributions");
     m.def("embedding_ascend",
           &embedding_ascend_forward,
           "Batch-invariant token embedding (Ascend C forward)");

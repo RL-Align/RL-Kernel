@@ -9,13 +9,34 @@ import torch
 
 from rl_engine.utils.logger import logger
 
-_C_npu: Any = None
-try:
-    from rl_engine import _C_npu
 
-    _NPU_EXT_AVAILABLE = True
-except ImportError:  # pragma: no cover - Ascend extension not built
-    _NPU_EXT_AVAILABLE = False
+def _load_npu_ext() -> Any:
+    try:
+        from rl_engine import _C_npu as ext
+    except ImportError:  # pragma: no cover - Ascend extension not built
+        return None
+    return ext
+
+
+_C_npu: Any = _load_npu_ext()
+_NPU_EXT_AVAILABLE = _C_npu is not None
+
+
+def _npu_ext() -> Any:
+    """Return the compiled extension, retrying a too-early import.
+
+    Importing ``rl_engine._C_npu`` fails if it runs before ``torch_npu`` has
+    loaded the NPU runtime. That failure would otherwise be cached in
+    ``_NPU_EXT_AVAILABLE`` for the whole process and silently disable the
+    fused path; retry once the module is actually needed.
+    """
+    global _C_npu, _NPU_EXT_AVAILABLE
+    if _C_npu is None:
+        ext = _load_npu_ext()
+        if ext is not None:
+            _C_npu = ext
+            _NPU_EXT_AVAILABLE = True
+    return _C_npu
 
 
 def _ascend_supported(x: torch.Tensor) -> bool:
@@ -60,6 +81,16 @@ def _fixed_row_sum(values: torch.Tensor) -> torch.Tensor:
     return partial[..., 0]
 
 
+def _npu_backward_available() -> bool:
+    """Whether the fused Ascend C backward is compiled in."""
+    ext = _npu_ext()
+    return ext is not None and hasattr(ext, "rmsnorm_ascend_backward")
+
+
+def _needs_autograd(*tensors: torch.Tensor) -> bool:
+    return torch.is_grad_enabled() and any(t.requires_grad for t in tensors)
+
+
 def _rms_norm_backward_rows(
     x_2d: torch.Tensor,
     weight: torch.Tensor,
@@ -75,7 +106,51 @@ def _rms_norm_backward_rows(
     Both ordinary and canonical backward use this row-local computation.
     Parameter gradients are reduced by the caller, after all logical rows
     are available in the canonical case.
+
+    On NPU the fused Ascend C kernel computes both outputs in one pass. Its
+    per-row dot product is a fixed fp32 reduction over exactly H elements
+    (independent of N / block / chunk layout), and the elementwise ops keep
+    one fixed instruction order, so a logical row's dx is bitwise identical
+    under any batching. The FP32 contribution rows are `(dy * x) * rstd`,
+    bitwise equal to the PyTorch formula below.
     """
+    # The fused kernel requires every operand on the same NPU, one common
+    # dtype, and a 1-D fp32 rstd. Check here so mismatched inputs take the
+    # portable path instead of raising from the C++ TORCH_CHECKs.
+    fused_ready = (
+        x_2d.device.type == "npu"
+        and x_2d.dtype in (torch.float32, torch.bfloat16, torch.float16)
+        and weight.device == x_2d.device
+        and weight.dtype == x_2d.dtype
+        and grad_out_2d.device == x_2d.device
+        and grad_out_2d.dtype == x_2d.dtype
+        and rstd.device == x_2d.device
+        and rstd.dim() == 1
+        and rstd.numel() == x_2d.size(0)
+    )
+    if (
+        fused_ready
+        and _npu_backward_available()
+        and not _needs_autograd(x_2d, weight, rstd, grad_out_2d)
+    ):
+        dx, rows = _C_npu.rmsnorm_ascend_backward(
+            x_2d.contiguous(),
+            weight.contiguous(),
+            rstd.contiguous().float(),
+            grad_out_2d.contiguous(),
+        )
+        return dx, rows
+
+    return _rms_norm_backward_rows_portable(x_2d, weight, rstd, grad_out_2d)
+
+
+def _rms_norm_backward_rows_portable(
+    x_2d: torch.Tensor,
+    weight: torch.Tensor,
+    rstd: torch.Tensor,
+    grad_out_2d: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pure PyTorch row VJP; keeps the autograd graph for double backward."""
     dy_f = grad_out_2d.float()
     x_f = x_2d.float()
     w_f = weight.float()
@@ -89,16 +164,82 @@ def _rms_norm_backward_rows(
     return dx.to(x_2d.dtype), rows
 
 
+def _rows_to_weight(rows: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """Fold fp32 contribution rows into the weight dtype in row order.
+
+    This is the existing baseline formula (`reduce_rows_fp32`: an ordered FP32
+    left fold, then one round-to-nearest-even cast), kept unchanged so the
+    parameter-gradient contract does not depend on the fused backward.
+    """
+    from rl_engine.ops.autograd.vjp_fp32 import reduce_rows_fp32
+
+    return reduce_rows_fp32(rows).to(weight.dtype)
+
+
+# Mirrors the dgamma fold plan constants in csrc/ascend/rmsnorm_ascend.asc.
+_DG_MAX_BLOCKS = 128
+_DG_ALIGN = 16
+_DG_ROWS_PER_BATCH = 8
+_DG_UB_BYTES = 144 * 1024
+
+
+def _fold_ub_fits(hidden: int, elem_bytes: int) -> bool:
+    blocks = min(max((hidden + _DG_ALIGN - 1) // _DG_ALIGN, 1), _DG_MAX_BLOCKS)
+    per_block = (hidden + blocks - 1) // blocks
+    per_block = ((per_block + _DG_ALIGN - 1) // _DG_ALIGN) * _DG_ALIGN
+    ub = _DG_ROWS_PER_BATCH * per_block * 2 * elem_bytes
+    if elem_bytes != 4:
+        ub += _DG_ROWS_PER_BATCH * per_block * 2 * 4
+    ub += 2 * per_block * 4 + 64
+    return ub <= _DG_UB_BYTES
+
+
+def _fused_backward_ready(
+    x_2d: torch.Tensor,
+    weight: torch.Tensor,
+    rstd: torch.Tensor,
+    grad_out_2d: torch.Tensor,
+) -> bool:
+    """Whether the fused dx+dgamma kernel can run these operands."""
+    ext = _npu_ext()
+    if ext is None or not hasattr(ext, "rmsnorm_ascend_backward_fused"):
+        return False
+    elem_bytes = 4 if x_2d.dtype == torch.float32 else 2
+    return (
+        x_2d.device.type == "npu"
+        and x_2d.size(-1) > 0
+        and x_2d.dtype in (torch.float32, torch.bfloat16, torch.float16)
+        and weight.device == x_2d.device
+        and weight.dtype == x_2d.dtype
+        and grad_out_2d.device == x_2d.device
+        and grad_out_2d.dtype == x_2d.dtype
+        and rstd.device == x_2d.device
+        and rstd.dim() == 1
+        and rstd.numel() == x_2d.size(0)
+        and (x_2d.size(0) == 0 or _fold_ub_fits(x_2d.size(-1), elem_bytes))
+    )
+
+
 def _rms_norm_backward(
     x_2d: torch.Tensor,
     weight: torch.Tensor,
     rstd: torch.Tensor,
     grad_out_2d: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    from rl_engine.ops.autograd.vjp_fp32 import reduce_rows_fp32
-
+    if not _needs_autograd(x_2d, weight, rstd, grad_out_2d) and _fused_backward_ready(
+        x_2d, weight, rstd, grad_out_2d
+    ):
+        # One op: dx plus the device dgamma fold (bit-identical to
+        # reduce_rows_fp32).
+        dx, dw_fp32 = _C_npu.rmsnorm_ascend_backward_fused(
+            x_2d.contiguous(),
+            weight.contiguous(),
+            rstd.contiguous().float(),
+            grad_out_2d.contiguous(),
+        )
+        return dx, dw_fp32.to(weight.dtype)
     dx, rows = _rms_norm_backward_rows(x_2d, weight, rstd, grad_out_2d)
-    return dx, reduce_rows_fp32(rows).to(weight.dtype)
+    return dx, _rows_to_weight(rows, weight)
 
 
 def _fixed_rstd(x32: torch.Tensor, eps: float) -> torch.Tensor:
@@ -116,10 +257,26 @@ def _fixed_rstd(x32: torch.Tensor, eps: float) -> torch.Tensor:
     return shape_invariant_rstd(x32, float(eps)).contiguous()
 
 
+_FUSED_CHUNK_LIMIT = 64
+
+
+def _npu_fused_available() -> bool:
+    """Whether the in-kernel-rstd forward is compiled in."""
+    ext = _npu_ext()
+    return ext is not None and hasattr(ext, "rmsnorm_ascend_forward_fused")
+
+
+def _fused_rstd_supported(hidden: int) -> bool:
+    """H splits into 32-wide chunks whose count is a power of two <= limit."""
+    if not _npu_fused_available():
+        return False
+    chunks = hidden // 32
+    return hidden % 32 == 0 and 0 < chunks <= _FUSED_CHUNK_LIMIT and (chunks & (chunks - 1)) == 0
+
+
 class _RMSNormAscendFunction(torch.autograd.Function):
-    # Autograd wrapper: reference-formula rstd + Ascend C fused scale/cast
-    # forward, and the PyTorch-formula backward reusing the forward-saved
-    # rstd (same fp32 VJP as the PyTorch reference, like the CUDA op).
+    # Autograd wrapper: fused forward (in-kernel rstd) and the reference
+    # backward VJP reusing the saved rstd.
 
     @staticmethod
     def forward(ctx, x, weight, eps):
@@ -128,32 +285,60 @@ class _RMSNormAscendFunction(torch.autograd.Function):
 
         x_2d = x.reshape(-1, hidden).contiguous()
 
-        # rstd is computed with the exact torch ops of the PyTorch reference
-        # (rl_engine/reference/norm/rms_norm.py): fp32 mean of
-        # squares + torch.rsqrt. The Ascend C kernel then only performs the
-        # elementwise y = x * rstd * w scale and the round-to-nearest-even
-        # cast, which are order-free IEEE ops — this makes the fused output
-        # bitwise identical to NativeRMSNormOp instead of approximating its
-        # sum-of-squares/rsqrt arithmetic in-kernel.
-        x_f = x_2d.float()
-        rstd = _fixed_rstd(x_f, float(eps))
+        if _fused_rstd_supported(hidden):
+            # rstd is computed in-kernel with the reference arithmetic.
+            y, rstd = _C_npu.rmsnorm_ascend_forward_fused(x_2d, weight, float(eps))
+        else:
+            # Fallback: host rstd with the reference torch ops.
+            x_f = x_2d.float()
+            rstd = _fixed_rstd(x_f, float(eps))
+            y = _C_npu.rmsnorm_ascend(x_2d, weight, rstd)
 
-        y = _C_npu.rmsnorm_ascend(x_2d, weight, rstd)
-
-        ctx.save_for_backward(x_2d, weight, rstd)
+        ctx.save_for_backward(x, weight, rstd)
         ctx.eps = eps
         ctx.lead_shape = lead_shape
         return y.reshape(lead_shape + (hidden,))
 
     @staticmethod
     def backward(ctx, grad_output):
-        x_2d, weight, rstd = ctx.saved_tensors
-        hidden = x_2d.size(-1)
+        x, weight, rstd = ctx.saved_tensors
+        hidden = x.size(-1)
+        needs_x, needs_weight = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
 
+        if not needs_x and not needs_weight:
+            return None, None, None
+
+        x_2d = x.reshape(-1, hidden).contiguous()
         grad_out_2d = grad_output.reshape(-1, hidden).contiguous()
-        dx, dw = _rms_norm_backward(x_2d, weight, rstd, grad_out_2d)
+        if torch.is_grad_enabled():
+            # Recompute rstd on saved x; extension kernels do not record a graph.
+            rstd = _fixed_rstd(x_2d.float(), float(ctx.eps))
+            dx, rows = _rms_norm_backward_rows_portable(x_2d, weight, rstd, grad_out_2d)
+            dx = dx if needs_x else None
+            dw = _rows_to_weight(rows, weight) if needs_weight else None
+        elif needs_x and needs_weight:
+            dx, dw = _rms_norm_backward(x_2d, weight, rstd, grad_out_2d)
+        elif needs_x:
+            # dx is row-local; skip the dgamma row fold entirely.
+            dx, _ = _rms_norm_backward_rows(x_2d, weight, rstd, grad_out_2d)
+            dw = None
+        else:
+            # dgamma only: use the fused fold, discard dx (still cheaper
+            # than the Python fold).
+            if _fused_backward_ready(x_2d, weight, rstd, grad_out_2d):
+                _, dw_fp32 = _C_npu.rmsnorm_ascend_backward_fused(
+                    x_2d.contiguous(),
+                    weight.contiguous(),
+                    rstd.contiguous().float(),
+                    grad_out_2d.contiguous(),
+                )
+                dx, dw = None, dw_fp32.to(weight.dtype)
+            else:
+                _, rows = _rms_norm_backward_rows(x_2d, weight, rstd, grad_out_2d)
+                dx, dw = None, _rows_to_weight(rows, weight)
 
-        dx = dx.reshape(ctx.lead_shape + (hidden,))
+        if dx is not None:
+            dx = dx.reshape(ctx.lead_shape + (hidden,))
         return dx, dw, None
 
 
@@ -161,7 +346,8 @@ class RMSNormAscendOp:
     # Ascend C batch-invariant RMSNorm (forward kernel).
 
     def __init__(self) -> None:
-        if not _NPU_EXT_AVAILABLE or not hasattr(_C_npu, "rmsnorm_ascend"):
+        ext = _npu_ext()
+        if ext is None or not hasattr(ext, "rmsnorm_ascend"):
             raise RuntimeError(
                 "rmsnorm_ascend is not compiled into the extension. Rebuild with "
                 "KERNEL_ALIGN_FORCE_ASCEND=1 on an Ascend NPU host: 'pip install -e .'"
