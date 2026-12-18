@@ -11,6 +11,7 @@ error.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -169,3 +170,132 @@ def test_summarize_keeps_policy_lag_out_of_the_numerical_rate() -> None:
     assert summary["mismatch_rate"] == pytest.approx(0.5)
     assert summary["same_version_mismatch_rate"] == 0.0
     assert summary["historical_version_share"] == pytest.approx(0.5)
+
+
+@pytest.mark.parametrize("mask", [np.array([0, 0, 1]), np.array([False, False, True])])
+def test_boolean_and_integer_masks_select_the_same_versions(mask: np.ndarray) -> None:
+    comparison = mismatch.compare(
+        np.array([0, 0, 0]),
+        np.array([0, 0, 5]),
+        mask=mask,
+        policy_version=np.array([7, 7, 8]),
+        behaviour_version=np.array([6, 6, 8]),
+    )
+
+    assert comparison.tokens == 1
+    assert comparison.mismatched == 1
+    assert comparison.same_version.tokens == 1
+    assert comparison.same_version.mismatched == 1
+    assert comparison.historical_version.tokens == 0
+    assert comparison.historical_version.mismatched == 0
+
+
+@pytest.mark.parametrize("mask", [[0, 2, 1], [-1, 0, 1], [0.0, 0.0, 1.0]])
+def test_invalid_mask_values_or_dtype_are_rejected(mask: list) -> None:
+    with pytest.raises(ValueError, match="mask"):
+        mismatch.compare(np.zeros(3), np.zeros(3), mask=np.array(mask))
+
+
+@pytest.mark.parametrize("argument", ["policy_version", "behaviour_version"])
+@pytest.mark.parametrize("length", [2, 4])
+def test_version_lengths_are_validated_before_masking(argument: str, length: int) -> None:
+    versions = {"policy_version": np.zeros(3), "behaviour_version": np.zeros(3)}
+    versions[argument] = np.zeros(length)
+    with pytest.raises(ValueError, match="version arrays must match"):
+        mismatch.compare(np.zeros(3), np.zeros(3), mask=np.array([0, 0, 1]), **versions)
+
+
+def test_multidimensional_comparison_preserves_token_alignment():
+    train = np.zeros((2, 3))
+    roll = train.copy()
+    roll[0, 1] = -1
+    roll[1, 2] = -2
+    mask = np.array([[0, 1, 1], [1, 0, 0]])
+    versions = np.zeros_like(mask)
+
+    comparison = mismatch.compare(
+        train, roll, mask=mask, policy_version=versions, behaviour_version=versions
+    )
+    assert comparison.tokens == 3
+    assert comparison.same_version.mismatched == 1
+
+
+@pytest.mark.parametrize("shape, transposed", [((2, 3), (3, 2)), ((4, 1), (1, 4))])
+@pytest.mark.parametrize("field", ["rollout", "mask", "policy_version", "behaviour_version"])
+def test_equal_element_counts_do_not_make_shapes_interchangeable(shape, transposed, field):
+    common = np.zeros(shape)
+    other = np.zeros(transposed, dtype=int)
+    rollout = other if field == "rollout" else common
+    kwargs = {"policy_version": common, "behaviour_version": common}
+    if field != "rollout":
+        kwargs[field] = other
+    with pytest.raises(ValueError, match="shape"):
+        mismatch.compare(common, rollout, **kwargs)
+
+
+@pytest.mark.parametrize("field", ["policy_version", "behaviour_version"])
+def test_versions_must_be_supplied_as_a_pair(field):
+    values = np.zeros(2)
+    with pytest.raises(ValueError, match="together"):
+        mismatch.compare(values, values, **{field: values})
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf")])
+def test_clip_must_be_finite(value):
+    values = np.zeros(2)
+    with pytest.raises(ValueError, match="finite"):
+        mismatch.compare(values, values, clip=value)
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf")])
+def test_nonfinite_logprobs_are_only_allowed_outside_the_selected_tokens(value):
+    values = np.zeros(2)
+    train = np.array([0, value])
+    assert mismatch.compare(train, values, mask=np.array([1, 0])).tokens == 1
+    with pytest.raises(ValueError, match="finite"):
+        mismatch.compare(train, values)
+
+
+def test_signed_zero_bit_patterns_are_distinct():
+    comparison = mismatch.compare(np.array([0.0, -0.0]), np.array([-0.0, -0.0]))
+    assert comparison.mismatched == 1
+    assert comparison.logp_error.maximum == 0.0
+
+
+def test_extreme_log_ratios_have_finite_statistics_and_json(tmp_path):
+    comparison = mismatch.compare(np.array([-1000.0, 0.0]), np.array([0.0, -1000.0]), clip=5.0)
+    stats = comparison.importance_ratio
+    assert stats.minimum == pytest.approx(np.exp(-80.0))
+    assert stats.maximum == pytest.approx(np.exp(80.0))
+    assert all(np.isfinite(value) for value in stats.to_dict().values())
+    assert comparison.clipped_tokens == 2
+    path = mismatch.write_comparison(tmp_path, "extreme", comparison)
+    json.loads(path.read_text(), parse_constant=lambda value: pytest.fail(value))
+
+
+def test_clip_count_uses_unbounded_log_ratios():
+    comparison = mismatch.compare(np.array([100.0]), np.array([0.0]), clip=1e40)
+    assert comparison.clipped_tokens == 1
+
+
+def test_extreme_finite_fp32_values_do_not_overflow_difference():
+    maximum = np.finfo(np.float32).max
+    comparison = mismatch.compare(np.array([maximum]), np.array([-maximum]))
+    assert np.isfinite(comparison.logp_error.maximum)
+    assert comparison.logp_error.maximum == 2 * float(maximum)
+
+
+def test_writer_rejects_nonfinite_comparison(tmp_path):
+    comparison = mismatch.compare(np.zeros(1), np.zeros(1))
+    bad = replace(comparison, logp_error=replace(comparison.logp_error, mean=float("nan")))
+    with pytest.raises(ValueError, match="JSON compliant"):
+        mismatch.write_comparison(tmp_path, "bad", bad)
+    assert not (tmp_path / "bad.json").exists()
+
+
+def test_only_selected_logprobs_are_converted_to_fp32():
+    values = np.array([0.0, np.finfo(np.float64).max])
+    with np.errstate(over="raise"):
+        assert mismatch.compare(np.zeros(2), values, mask=np.array([1, 0])).mismatched == 0
+    with pytest.raises(ValueError, match="finite in FP32"):
+        mismatch.compare(np.zeros(2), values)

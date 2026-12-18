@@ -12,10 +12,17 @@ from the stock command.
 from __future__ import annotations
 
 import json
+import sys
+from collections.abc import Iterator
+from importlib import import_module
+from importlib.util import find_spec
+from types import ModuleType
+from unittest.mock import Mock
 
 import pytest
 
-from rl_engine.integrations.common.state import clear_active_integration
+from rl_engine.integrations.common.state import clear_active_integration, get_active_integration
+from rl_engine.integrations.engines.train.megatron import runtime as megatron_runtime
 from rl_engine.integrations.orchestrators.areal import worker_entry
 from rl_engine.integrations.orchestrators.areal.config import MODE_FIELD, READBACK_FIELD
 from rl_engine.integrations.orchestrators.areal.install import PROVIDER_STRICT_ENV
@@ -32,7 +39,7 @@ WATCHED = (
 
 
 @pytest.fixture(autouse=True)
-def clean_state() -> None:
+def clean_state() -> Iterator[None]:
     import os
 
     saved = {name: os.environ.pop(name, None) for name in WATCHED}
@@ -86,15 +93,49 @@ def test_split_config_argument_rejects_repeats() -> None:
         worker_entry.split_config_argument(["--rlk-config", "a.json", "--rlk-config", "b.json"])
 
 
-def test_main_installs_before_serving_and_preserves_areal_arguments(tmp_path) -> None:
+def test_main_installs_before_serving_and_preserves_areal_arguments(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    strategy_module = "megatron.core.dist_checkpointing.strategies.torch"
+    try:
+        megatron_core = find_spec("megatron.core")
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"megatron", "megatron.core"}:
+            raise
+        megatron_core = None
+    if megatron_core is None:
+        strategy = ModuleType(strategy_module)
+        strategy._replace_sharded_keys_with_state_dict_keys = Mock(spec=[])
+        monkeypatch.setitem(sys.modules, strategy_module, strategy)
+        monkeypatch.setattr(megatron_runtime, "_discover_attention_classes", lambda: ())
+        monkeypatch.setattr(megatron_runtime, "_discover_ffn_classes", lambda: ())
+    else:
+        strategy = import_module(strategy_module)
+
     config = _write_config(tmp_path, {MODE_FIELD: "observe", READBACK_FIELD: str(tmp_path)})
-    served: dict[str, object] = {}
+    served_argv: list[str] = []
+    served: dict[str, str | None] = {}
 
     def runner() -> None:
         import os
-        import sys
 
-        served["argv"] = list(sys.argv)
+        integration = get_active_integration("megatron")
+        assert integration is not None
+        cases = integration.readback()["plan"]["cases"]
+        assert {name: case["case_id"] for name, case in cases.items()} == {
+            "attention": "P/P",
+            "ffn": "P/P",
+            "logp": "P/P",
+        }
+        assert (
+            getattr(
+                strategy._replace_sharded_keys_with_state_dict_keys,
+                "__rl_kernel_dcp_object_compatibility__",
+                False,
+            )
+            is True
+        )
+        served_argv.extend(sys.argv)
         served["mode"] = os.getenv("RL_KERNEL_MODE")
         served["provider_strict"] = os.getenv(PROVIDER_STRICT_ENV)
 
@@ -103,9 +144,9 @@ def test_main_installs_before_serving_and_preserves_areal_arguments(tmp_path) ->
         runner=runner,
     )
 
-    assert served["argv"][1:] == ["--role", "actor", "--worker-index", "0"]
-    assert served["mode"] == "off"
-    assert served["provider_strict"] == "0"
+    assert served_argv[1:] == ["--role", "actor", "--worker-index", "0"]
+    assert served["mode"] == "observe"
+    assert served["provider_strict"] is None
 
 
 def test_main_forwards_the_strict_configuration(tmp_path, monkeypatch) -> None:
@@ -140,7 +181,7 @@ def test_main_forwards_the_strict_configuration(tmp_path, monkeypatch) -> None:
     assert os.environ[PROVIDER_STRICT_ENV] == "1"
 
 
-def test_main_without_a_config_warns_and_serves_stock(tmp_path, caplog) -> None:
+def test_main_without_a_config_warns_and_serves_stock(caplog) -> None:
     served: list[str] = []
 
     def runner() -> None:
@@ -164,5 +205,5 @@ def test_main_refuses_a_config_file_that_is_not_an_object(tmp_path) -> None:
 def test_main_rejects_an_unknown_mode_before_serving(tmp_path) -> None:
     config = _write_config(tmp_path, {MODE_FIELD: "relaxed", READBACK_FIELD: str(tmp_path)})
 
-    with pytest.raises(ValueError, match="#872 task 2"):
+    with pytest.raises(ValueError, match="does not expose yet"):
         worker_entry.main(["--rlk-config", str(config)], runner=lambda: None)

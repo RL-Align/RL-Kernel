@@ -3,19 +3,19 @@
 
 """Configuration for the AReaL orchestrator integration.
 
-AReaL exposes no numerics-backend hook yet (issue #872 task 3/5), so the
-integration is configured from one place RL-Kernel controls: an explicit mapping
-passed by the launcher, with the ``RL_KERNEL_AREAL_*`` environment variables as
-the per-field fallback.  Nothing is read from AReaL configuration objects, and
-no AReaL import happens here.
+The launcher injects the backend name and numerics_options mapping into the
+AReaL actor and reference engine configs. The backend resolves that mapping
+with the environment as a per-field fallback for standalone workers.
+This module does not import AReaL.
 
-The mapping is the primary interface because a launch wrapper can hand it over
-verbatim and a later AReaL-side hook (U1) can forward the same fields; the
-environment stays as the local-debugging path.
-
-Only two modes exist at this stage.  ``relaxed`` needs the per-operator-group
-switches and the preset machinery of issue #872 task 2 (nothing in this package
-can select a subset of groups), so it is rejected rather than approximated.
+The adapter supports off, observe and strict, resolved through the shared
+consistency machinery of :mod:`rl_engine.runtime.consistency`: strict enables
+every operator group the model defines, while observe keeps every group native
+and exports its own mode (``RL_KERNEL_MODE=observe``) so the policy layer
+treats the run as diagnostics-enabled (``report_only=True``) instead of off.
+``relaxed`` exists in the consistency module but needs a preset or per-group
+overrides, which this adapter's mapping does not expose yet, so it is rejected
+rather than approximated.
 """
 
 from __future__ import annotations
@@ -25,7 +25,10 @@ from dataclasses import dataclass
 from typing import Any, Mapping
 
 from rl_engine.integrations.common.layout import CANONICAL_TP_ENV, CANONICAL_VOCAB_ENV
+from rl_engine.runtime.consistency import ConsistencyMode, ConsistencySelection, resolve_consistency
 from rl_engine.runtime.plan import IntegrationPlan
+
+NUMERICS_BACKEND_NAME = "rl_kernel"
 
 MODE_FIELD = "rl_kernel_areal_mode"
 MODE_ENV = "RL_KERNEL_AREAL_MODE"
@@ -38,12 +41,19 @@ READBACK_ENV = "RL_KERNEL_READBACK_DIR"
 CANONICAL_TP_FIELD = "rl_kernel_canonical_tp"
 CANONICAL_VOCAB_FIELD = "rl_kernel_canonical_vocab_size"
 
-#: ``off`` does not install; ``observe`` installs pass-through hooks that change
-#: no arithmetic; ``strict`` installs every operator group the model defines.
-MODES = ("off", "observe", "strict")
+#: The vocabulary behind a padded LM head: the real one carries tokens, the
+#: canonical one above is the padded layout both engines shard.  The rollout
+#: side needs the pair, and reads it from the environment.
+REAL_VOCAB_FIELD = "rl_kernel_real_vocab_size"
+REAL_VOCAB_ENV = "RL_KERNEL_VLLM_REAL_VOCAB_SIZE"
+PADDED_VOCAB_ENV = "RL_KERNEL_VLLM_PADDED_VOCAB_SIZE"
 
-_STRICT_CASE = "R/R"
-_NATIVE_CASE = "P/P"
+#: The modes this adapter exposes: ``off`` installs nothing, ``observe``
+#: installs pass-through hooks that change no arithmetic, and ``strict``
+#: installs every operator group the model defines.
+MODES = tuple(
+    mode.value for mode in (ConsistencyMode.OFF, ConsistencyMode.OBSERVE, ConsistencyMode.STRICT)
+)
 
 
 def _resolve_mode(value: Any, *, source: str) -> str:
@@ -52,8 +62,8 @@ def _resolve_mode(value: Any, *, source: str) -> str:
         return text
     if text == "relaxed":
         raise ValueError(
-            f"{source}: relaxed mode needs per-operator-group selection, which issue "
-            "#872 task 2 adds; only off, observe and strict exist today"
+            f"{source}: relaxed mode needs a preset or per-group overrides, which this "
+            "adapter does not expose yet; only off, observe and strict exist today"
         )
     raise ValueError(f"{source} must be one of {', '.join(MODES)}; got {text!r}")
 
@@ -90,6 +100,24 @@ def _resolve_positive_int(value: Any, *, source: str) -> int | None:
     return number
 
 
+def check_vocab_layout(real_vocab_size: int | None, padded_vocab_size: int | None) -> None:
+    """Refuse a real/padded vocabulary pair the strict LM head cannot shard.
+
+    The rollout side builds its LM head at the padded size and reads the real
+    one as the prefix that carries tokens, so the padded size must be even and
+    larger than the real one -- the contract ``_patch_qwen_lm_head_padding``
+    enforces again on the rollout side.  A padded size on its own selects no
+    such patch and is left alone.
+    """
+    if real_vocab_size is None or padded_vocab_size is None:
+        return
+    if not 0 < real_vocab_size < padded_vocab_size or padded_vocab_size % 2:
+        raise ValueError(
+            f"{REAL_VOCAB_FIELD} must be smaller than an even {CANONICAL_VOCAB_FIELD}; got "
+            f"real={real_vocab_size}, padded={padded_vocab_size}"
+        )
+
+
 def _field_or_environment(mapping: Mapping[str, Any] | None, field: str, variable: str) -> Any:
     """The mapping wins field by field; the environment is the fallback.
 
@@ -101,44 +129,93 @@ def _field_or_environment(mapping: Mapping[str, Any] | None, field: str, variabl
     return os.getenv(variable, "") or None
 
 
-def _plan_for(mode: str) -> IntegrationPlan:
-    case = _STRICT_CASE if mode == "strict" else _NATIVE_CASE
-    return IntegrationPlan.from_case_ids(attention=case, ffn=case, logp=case)
-
-
 @dataclass(frozen=True)
 class ArealConfig:
-    """Which numerics policy to install and where execution records go."""
+    """Which consistency selection to install and where execution records go."""
 
     mode: str
-    plan: IntegrationPlan
-    readback_dir: str | None
+    selection: ConsistencySelection | None = None
+    readback_dir: str | None = None
     canonical_tp: int | None = None
     canonical_vocab_size: int | None = None
+    real_vocab_size: int | None = None
+
+    def __post_init__(self) -> None:
+        """Resolve the selection once so ``mode`` and ``selection`` cannot disagree."""
+        resolved = self.selection if self.selection is not None else resolve_consistency(self.mode)
+        if resolved.mode.value != self.mode:
+            raise ValueError(
+                f"{MODE_FIELD}={self.mode!r} does not match the selection mode "
+                f"{resolved.mode.value!r}"
+            )
+        object.__setattr__(self, "selection", resolved)
+        if resolved.mode is ConsistencyMode.OFF and self.readback_dir is not None:
+            # ``off`` records nothing, so a hand-built configuration cannot leak
+            # a readback directory into RL_KERNEL_READBACK_DIR.
+            object.__setattr__(self, "readback_dir", None)
+
+    @property
+    def _consistency(self) -> ConsistencySelection:
+        """The resolved selection; ``__post_init__`` guarantees it is set."""
+        assert self.selection is not None
+        return self.selection
+
+    @property
+    def plan(self) -> IntegrationPlan:
+        """The integration plan the selected consistency mode resolves to."""
+        return self._consistency.integration_plan()
 
     @property
     def enabled(self) -> bool:
-        return self.mode != "off"
+        """Whether this configuration installs anything (``off`` does not)."""
+        return self._consistency.mode is not ConsistencyMode.OFF
 
     @property
     def policy_mode(self) -> str:
-        """The ``RL_KERNEL_MODE`` this configuration is consistent with.
+        """The ``RL_KERNEL_MODE`` this configuration exports.
 
-        ``observe`` keeps native arithmetic, so for RL-Kernel it is ``off``; the
-        word "observe" is this integration's label for the run record, not a
-        numerics policy.
+        Taken from the selection, so this integration cannot drift from the
+        policy layer: ``observe`` stays ``observe`` (native arithmetic with
+        ``report_only=True`` diagnostics), ``strict`` stays ``strict``, and
+        ``off`` exports ``off`` so the policy layer never falls back to its
+        absent-variable ``strict`` default.
         """
-        return "strict" if self.mode == "strict" else "off"
+        return self._consistency.runtime_mode.value
+
+    @property
+    def consistency_environment(self) -> str:
+        """The ``RL_KERNEL_CONSISTENCY`` payload of the selection."""
+        return self._consistency.to_environment_value()
 
     @property
     def provider_strict(self) -> bool:
-        """Whether the selected-logprob provider must refuse partial context.
+        """Whether the strict contract (and with it ``VIME_RL_KERNEL_STRICT``) is on.
 
-        The provider reads its own switch, ``VIME_RL_KERNEL_STRICT``, and never
-        consults ``RL_KERNEL_MODE``; leaving it unset would install strict routes
-        next to a provider that degrades instead of failing closed.
+        Only the ``strict`` selection fails closed on fallback, so this -- not
+        the ``RL_KERNEL_MODE`` word -- decides the strict-only environment
+        toggles the installer exports.  The provider reads its own switch and
+        never consults ``RL_KERNEL_MODE``, so a stale ``VIME_RL_KERNEL_STRICT``
+        from an earlier strict export must not survive into a non-strict run.
         """
-        return self.mode == "strict"
+        return self._consistency.fail_on_fallback
+
+    def to_numerics_options(self) -> dict[str, Any]:
+        """The mapping ``from_mapping`` reads back to this configuration.
+
+        AReaL hands a numerics backend a free-form ``numerics_options`` dict, so
+        this is the document that travels through ``actor.megatron`` and
+        ``ref.megatron`` to reach the same configuration inside the worker.
+        """
+        options: dict[str, Any] = {MODE_FIELD: self.mode}
+        for field, value in (
+            (READBACK_FIELD, self.readback_dir),
+            (CANONICAL_TP_FIELD, self.canonical_tp),
+            (CANONICAL_VOCAB_FIELD, self.canonical_vocab_size),
+            (REAL_VOCAB_FIELD, self.real_vocab_size),
+        ):
+            if value is not None:
+                options[field] = value
+        return options
 
     @classmethod
     def from_environment(cls) -> "ArealConfig":
@@ -158,9 +235,11 @@ class ArealConfig:
         # relative RL_KERNEL_READBACK_DIR in the shell would otherwise abort it).
         readback_dir: str | None = None
         if mode != "off":
-            readback_value = None if mapping is None else mapping.get(READBACK_FIELD)
-            if readback_value is None:
-                readback_value = os.getenv(READBACK_ENV, "")
+            readback_value = (
+                mapping[READBACK_FIELD]
+                if mapping is not None and READBACK_FIELD in mapping
+                else os.getenv(READBACK_ENV, "")
+            )
             readback_dir = _resolve_readback_dir(readback_value)
 
         if mode == "observe" and readback_dir is None:
@@ -177,22 +256,24 @@ class ArealConfig:
         # launcher derives it once and writes it to both).
         canonical_tp: int | None = None
         canonical_vocab_size: int | None = None
+        real_vocab_size: int | None = None
         if mode == "strict":
-            canonical_tp = _resolve_positive_int(
-                _field_or_environment(mapping, CANONICAL_TP_FIELD, CANONICAL_TP_ENV),
-                source=CANONICAL_TP_FIELD,
+            canonical_tp, canonical_vocab_size, real_vocab_size = (
+                _resolve_positive_int(_field_or_environment(mapping, field, variable), source=field)
+                for field, variable in (
+                    (CANONICAL_TP_FIELD, CANONICAL_TP_ENV),
+                    (CANONICAL_VOCAB_FIELD, CANONICAL_VOCAB_ENV),
+                    (REAL_VOCAB_FIELD, REAL_VOCAB_ENV),
+                )
             )
-            canonical_vocab_size = _resolve_positive_int(
-                _field_or_environment(mapping, CANONICAL_VOCAB_FIELD, CANONICAL_VOCAB_ENV),
-                source=CANONICAL_VOCAB_FIELD,
-            )
+            check_vocab_layout(real_vocab_size, canonical_vocab_size)
 
         return cls(
             mode=mode,
-            plan=_plan_for(mode),
             readback_dir=readback_dir,
             canonical_tp=canonical_tp,
             canonical_vocab_size=canonical_vocab_size,
+            real_vocab_size=real_vocab_size,
         )
 
 
@@ -202,7 +283,12 @@ __all__ = [
     "MODE_ENV",
     "MODE_FIELD",
     "MODES",
+    "NUMERICS_BACKEND_NAME",
+    "PADDED_VOCAB_ENV",
     "READBACK_ENV",
     "READBACK_FIELD",
+    "REAL_VOCAB_ENV",
+    "REAL_VOCAB_FIELD",
     "ArealConfig",
+    "check_vocab_layout",
 ]

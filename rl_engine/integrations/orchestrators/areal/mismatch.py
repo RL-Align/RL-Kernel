@@ -24,6 +24,7 @@ from typing import Any, Mapping
 import numpy as np
 
 PERCENTILES = (50, 90, 99)
+MAX_LOG_RATIO = 80.0
 
 
 @dataclass(frozen=True)
@@ -129,6 +130,21 @@ def _group(tokens: int, mismatched: int, total: int) -> GroupSummary:
     )
 
 
+def _selection(mask: np.ndarray | None, shape: tuple[int, ...]) -> np.ndarray:
+    if mask is None:
+        return np.ones(shape, dtype=bool)
+    selected = np.asarray(mask)
+    if selected.shape != shape:
+        raise ValueError("mask must match the log-probability shape")
+    if selected.dtype == np.bool_:
+        return selected
+    if not np.issubdtype(selected.dtype, np.integer):
+        raise ValueError("mask must have boolean or integer dtype")
+    if not np.all((selected == 0) | (selected == 1)):
+        raise ValueError("integer mask must contain only 0 and 1")
+    return selected.astype(bool, copy=False)
+
+
 def compare(
     training_logprobs: np.ndarray,
     rollout_logprobs: np.ndarray,
@@ -140,36 +156,48 @@ def compare(
 ) -> Comparison:
     """Compare the two engines on the tokens both computed.
 
-    ``mask`` selects the tokens to compare (for example selected tokens only);
-    ``policy_version``/``behaviour_version`` split the result into same-version and
-    historical-version tokens; ``clip`` adds the fraction of importance ratios
-    outside ``[1/clip, clip]``.  A token is counted as mismatched when the two
-    values are not bitwise equal, which is the strict mode acceptance criterion.
+    The log-probabilities, mask and version arrays use the same token shape.
+    Supply both version arrays to split the result into same-version and
+    historical-version tokens. A mismatch is a difference after conversion to
+    FP32 bit patterns, including the sign of zero. Ratio summaries use
+    ``exp(clip(train - rollout, -80, 80))`` in FP64. A finite ``clip`` counts
+    unbounded importance ratios outside ``[1/clip, clip]``.
     """
-    train = np.asarray(training_logprobs, dtype=np.float32).reshape(-1)
-    roll = np.asarray(rollout_logprobs, dtype=np.float32).reshape(-1)
+    train = np.asarray(training_logprobs)
+    roll = np.asarray(rollout_logprobs)
     if train.shape != roll.shape:
         raise ValueError(
             f"training and rollout log-probs must have the same shape, got {train.shape} "
             f"and {roll.shape}"
         )
-    if clip is not None and clip < 1.0:
-        raise ValueError(f"clip must be >= 1, got {clip}")
+    if clip is not None and (not np.isfinite(clip) or clip < 1.0):
+        raise ValueError(f"clip must be >= 1 and finite, got {clip}")
+    if (policy_version is None) != (behaviour_version is None):
+        raise ValueError("policy and behaviour versions must be supplied together")
+    policy = None if policy_version is None else np.asarray(policy_version)
+    behaviour = None if behaviour_version is None else np.asarray(behaviour_version)
+    if (policy is not None and policy.shape != train.shape) or (
+        behaviour is not None and behaviour.shape != train.shape
+    ):
+        raise ValueError("version arrays must match the log-probability shape")
 
-    selected = np.ones(train.shape, dtype=bool) if mask is None else np.asarray(mask).reshape(-1)
-    if selected.shape != train.shape:
-        raise ValueError("mask must match the log-probability shape")
+    selected = _selection(mask, train.shape)
     train = train[selected]
     roll = roll[selected]
+    if not (np.isfinite(train).all() and np.isfinite(roll).all()):
+        raise ValueError("selected log-probabilities must be finite")
+    with np.errstate(over="ignore"):
+        train = train.astype(np.float32, copy=False)
+        roll = roll.astype(np.float32, copy=False)
+    if not (np.isfinite(train).all() and np.isfinite(roll).all()):
+        raise ValueError("selected log-probabilities must be finite in FP32")
 
-    mismatched_mask = train != roll
+    mismatched_mask = train.view(np.uint32) != roll.view(np.uint32)
     total = int(train.size)
     same_mask: np.ndarray | None = None
-    if policy_version is not None and behaviour_version is not None:
-        policy = np.asarray(policy_version).reshape(-1)[selected]
-        behaviour = np.asarray(behaviour_version).reshape(-1)[selected]
-        if policy.shape != train.shape:
-            raise ValueError("version arrays must match the log-probability shape")
+    if policy is not None and behaviour is not None:
+        policy = policy[selected]
+        behaviour = behaviour[selected]
         same_mask = policy == behaviour
         same_tokens = int(same_mask.sum())
         same_group = _group(same_tokens, int(mismatched_mask[same_mask].sum()), total)
@@ -182,18 +210,20 @@ def compare(
         same_group = _group(total, int(mismatched_mask.sum()), total)
         historical_group = _group(0, 0, total)
 
-    ratio = np.exp(train - roll)
+    difference = train.astype(np.float64) - roll.astype(np.float64)
+    ratio = np.exp(np.clip(difference, -MAX_LOG_RATIO, MAX_LOG_RATIO))
     if clip is None:
         clipped = 0
     else:
-        clipped = int(((ratio < 1.0 / clip) | (ratio > clip)).sum())
+        log_clip = np.log(clip)
+        clipped = int(((difference < -log_clip) | (difference > log_clip)).sum())
 
     return Comparison(
         tokens=total,
         mismatched=int(mismatched_mask.sum()),
         same_version=same_group,
         historical_version=historical_group,
-        logp_error=_distribution(np.abs(train - roll)),
+        logp_error=_distribution(np.abs(difference)),
         importance_ratio=_distribution(ratio),
         clipped_tokens=clipped,
         clip=clip,
@@ -207,7 +237,7 @@ def write_comparison(directory: str | Path, name: str, comparison: Comparison) -
     path = target / f"{name}.json"
     temporary = path.with_suffix(".tmp")
     temporary.write_text(
-        json.dumps(comparison.to_dict(), indent=2, sort_keys=True) + "\n",
+        json.dumps(comparison.to_dict(), indent=2, sort_keys=True, allow_nan=False) + "\n",
         encoding="utf-8",
     )
     temporary.replace(path)

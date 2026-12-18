@@ -7,12 +7,12 @@ AReaL's SPMD launcher builds the trainer command itself
 (``torchrun <script> --config``) and never reads ``SchedulingSpec.cmd``, so the
 wrapper cannot replace the command there.  It can still hand the trainer an
 environment (``SchedulingSpec.env_vars`` is honoured on both entries).  This
-module is what runs first in those processes: the wrapper writes a two-line
+module is what runs first in those processes: the wrapper writes a
 ``sitecustomize.py`` next to the generated config, puts that directory on
 ``PYTHONPATH``, and sets ``RLK_AREAL_CONFIG``.
 
-Installation happens once per process and never raises into the host: a broken
-integration must not stop a training run from importing.
+Installation happens once per process. Strict startup fails closed; other modes
+report installation errors and continue with stock numerics.
 """
 
 from __future__ import annotations
@@ -23,31 +23,47 @@ import sys
 from pathlib import Path
 
 CONFIG_ENV = "RLK_AREAL_CONFIG"
+STRICT_AT_START_ENV = "RL_KERNEL_AREAL_STRICT_AT_START"
+_INSTALLED: set[tuple[int, str]] = set()
 
 
 def install_from_environment() -> bool:
     """Install if ``RLK_AREAL_CONFIG`` points at a config. Returns whether it ran."""
-    raw = os.environ.pop(CONFIG_ENV, None)
-    if not raw:
-        return False
     strict = False
     try:
+        strict = os.environ.get(STRICT_AT_START_ENV) == "1"
+        raw = os.environ.get(CONFIG_ENV)
+        if not raw:
+            if strict:
+                raise ValueError("strict startup requires RLK_AREAL_CONFIG")
+            return False
+        key = (os.getpid(), str(Path(raw).resolve()))
+        payload = json.loads(Path(raw).read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("adapter configuration must contain a JSON object")
+        raw_mode = payload.get("rl_kernel_areal_mode")
+        strict = strict or str(raw_mode).strip().lower() == "strict"
+
         from rl_engine.integrations.orchestrators.areal.config import ArealConfig
         from rl_engine.integrations.orchestrators.areal.install import install_from_config
 
-        payload = json.loads(Path(raw).read_text(encoding="utf-8"))
         config = ArealConfig.from_mapping(payload)
-        strict = config.mode == "strict"
+        strict = strict or config.mode == "strict"
+        if strict and str(raw_mode).strip().lower() != "strict":
+            raise ValueError("strict startup requires an explicit strict adapter configuration")
+        if key in _INSTALLED:
+            return False
         install_from_config(config)
+        _INSTALLED.add(key)
         return True
     except BaseException as error:
-        print(f"[rlk] install at interpreter start failed: {error}", file=sys.stderr)
-        if strict or os.environ.get("RL_KERNEL_AREAL_STRICT_AT_START") == "1":
-            # A strict run whose routes are not installed must not train: exiting
-            # here is the whole point of failing closed. Non-strict modes degrade
-            # to stock numerics and keep going.
+        if strict:
+            print(f"[rlk] install at interpreter start failed: {error}", file=sys.stderr)
             raise SystemExit(1) from error
+        if not isinstance(error, Exception):
+            raise
+        print(f"[rlk] install at interpreter start failed: {error}", file=sys.stderr)
         return False
 
 
-__all__ = ["CONFIG_ENV", "install_from_environment"]
+__all__ = ["CONFIG_ENV", "STRICT_AT_START_ENV", "install_from_environment"]

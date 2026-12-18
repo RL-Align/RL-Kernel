@@ -21,11 +21,13 @@ from __future__ import annotations
 import importlib
 import json
 import logging
+import os
 import sys
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from rl_engine.integrations.orchestrators.areal.config import ArealConfig
+from rl_engine.integrations.orchestrators.areal.bootstrap import STRICT_AT_START_ENV
+from rl_engine.integrations.orchestrators.areal.config import MODE_FIELD, ArealConfig
 from rl_engine.integrations.orchestrators.areal.install import install_from_config
 
 #: Module AReaL runs by default as ``SchedulingSpec.cmd``.
@@ -73,6 +75,11 @@ def load_config(path: str) -> ArealConfig:
     payload = json.loads(Path(path).read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
         raise SystemExit(f"{path} must contain a JSON object")
+    if (
+        os.environ.get(STRICT_AT_START_ENV) == "1"
+        and str(payload.get(MODE_FIELD)).strip().lower() != "strict"
+    ):
+        raise SystemExit("strict worker requires an explicit strict adapter configuration")
     return ArealConfig.from_mapping(payload)
 
 
@@ -92,6 +99,8 @@ def main(
     config_path, remaining = split_config_argument(values)
 
     if config_path is None:
+        if os.environ.get(STRICT_AT_START_ENV) == "1":
+            raise SystemExit("strict worker requires --rlk-config")
         # Reachable only when a command line was written by hand: the launch
         # wrapper always adds the flag. Say so loudly instead of pretending the
         # worker is configured.

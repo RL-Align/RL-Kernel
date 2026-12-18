@@ -28,6 +28,9 @@ import re
 from dataclasses import dataclass
 from typing import Any, Iterable, Mapping
 
+from omegaconf import DictConfig, OmegaConf
+from omegaconf.errors import OmegaConfBaseException
+
 from rl_engine.integrations.common.layout import CANONICAL_TP_ENV, CANONICAL_VOCAB_ENV
 
 #: Dimensions AReaL's allocation grammar allows on a single allocation.
@@ -116,26 +119,73 @@ def _continuous_dims(dimensions: str) -> bool:
     return index == len(dimensions)
 
 
-def resolve_backend(document: Mapping[str, Any], value: Any) -> Any:
-    """Resolve ``${role.backend}`` indirections before their TP is read.
+def resolve_reference(document: Mapping[str, Any], value: Any) -> Any:
+    """Follow ``${a.b.c}`` references to the value they name in ``document``.
 
     AReaL resolves these references when it loads the file; the wrapper sees the
-    raw document, where ``ref.backend: ${actor.backend}`` is a string.
+    raw document, where ``ref.backend: ${actor.backend}`` is still a string and
+    one reference may name another.  A value that is not a reference comes back
+    unchanged; a reference that leaves the document, or comes back to itself,
+    is refused rather than guessed at.
     """
-    if not isinstance(value, str):
-        return value
-    match = _REFERENCE.match(value.strip())
-    if match is None:
-        return value
-    node: Any = document
-    for part in match.group(1).split("."):
-        if not isinstance(node, Mapping) or part not in node:
-            raise ParallelismError(
-                f"reference {value!r} does not resolve in this configuration, "
-                "so the TP it names cannot be read"
-            )
-        node = node[part]
-    return node
+    _, resolved = resolve_reference_chain(document, value)
+    return resolved
+
+
+def resolve_reference_chain(
+    document: Mapping[str, Any], value: Any, *, allow_unresolved: bool = False
+) -> tuple[list[str], Any]:
+    """Return the reference paths and their value, or the last unresolved reference."""
+    chain: list[str] = []
+    while isinstance(value, str):
+        match = _REFERENCE.match(value.strip())
+        if match is None:
+            break
+        path = match.group(1)
+        if path in chain:
+            if allow_unresolved:
+                return chain, value
+            trail = _describe_references([*chain, path])
+            raise ParallelismError(f"reference {trail} is circular, so it names no value")
+        chain.append(path)
+        node: Any = document
+        for part in path.replace("[", ".").replace("]", "").split("."):
+            try:
+                node = node[int(part)] if isinstance(node, list) else node[part]
+            except (KeyError, IndexError, TypeError, ValueError):
+                if allow_unresolved:
+                    return chain, value
+                trail = _describe_references(chain)
+                raise ParallelismError(
+                    f"reference {trail} does not resolve in this configuration"
+                ) from None
+        value = node
+    return chain, value
+
+
+def _describe_references(chain: Iterable[str]) -> str:
+    return " -> ".join(f"${{{step}}}" for step in chain)
+
+
+def resolve_scheduler_type(document: Mapping[str, Any]) -> str | None:
+    """Resolve the scheduler discriminator without evaluating its other fields."""
+    scheduler_type = select_leaf(document, "scheduler.type", throw_on_missing=False)
+    return scheduler_type if isinstance(scheduler_type, str) else None
+
+
+def select_leaf(
+    document: Mapping[str, Any], path: str, *, default: Any = None, throw_on_missing: bool = True
+) -> Any:
+    try:
+        root = document if isinstance(document, DictConfig) else OmegaConf.create(dict(document))
+        return OmegaConf.select(root, path, default=default, throw_on_missing=throw_on_missing)
+    except OmegaConfBaseException as error:
+        raise ParallelismError(f"cannot resolve {path}: {error}") from error
+
+
+def reference_enabled(document: Mapping[str, Any]) -> bool:
+    kl_ctl = select_leaf(document, "actor.kl_ctl", default=0.1)
+    return kl_ctl is not None and kl_ctl > 0 and bool(select_leaf(document, "ref"))
 
 
 def training_topologies(document: Mapping[str, Any], roles: Iterable[str]) -> list[Topology]:
@@ -145,16 +195,16 @@ def training_topologies(document: Mapping[str, Any], roles: Iterable[str]) -> li
     configuration error, not a run to guess about.  ``ref`` participates only when
     it declares its own backend; the examples share the actor's.
     """
+    root = document if isinstance(document, DictConfig) else OmegaConf.create(dict(document))
     topologies: list[Topology] = []
     for role in roles:
-        section = document.get(role)
-        if not isinstance(section, Mapping):
-            if role == "actor":
-                raise ParallelismError(
-                    "the configuration has no actor section, so the training TP cannot be read"
-                )
+        if role == "ref" and not reference_enabled(root):
             continue
-        backend = section.get("backend")
+        if role == "actor" and not isinstance(select_leaf(root, "actor"), Mapping):
+            raise ParallelismError(
+                "the configuration has no actor section, so the training TP cannot be read"
+            )
+        backend = select_leaf(root, f"{role}.backend")
         if backend is None:
             if role == "actor":
                 raise ParallelismError(
@@ -162,7 +212,7 @@ def training_topologies(document: Mapping[str, Any], roles: Iterable[str]) -> li
                     "(for example 'megatron:d1p1t1') or run with mode=observe"
                 )
             continue
-        topologies.append(parse_backend(resolve_backend(document, backend), role=role))
+        topologies.append(parse_backend(backend, role=role))
     return topologies
 
 
@@ -265,6 +315,8 @@ __all__ = [
     "Topology",
     "canonical_tp",
     "parse_backend",
-    "resolve_backend",
+    "resolve_scheduler_type",
+    "resolve_reference",
+    "resolve_reference_chain",
     "training_topologies",
 ]

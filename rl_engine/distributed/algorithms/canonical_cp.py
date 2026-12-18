@@ -228,7 +228,7 @@ class CPEmbedding(torch.autograd.Function):
         return None, dw, None, None
 
 
-def install():
+def install(*, patch_attribute=setattr):
     """Install at the batch/model boundaries; no arithmetic changes in VIME."""
     from megatron.core import parallel_state as mpu
     from megatron.core.models.gpt.gpt_model import GPTModel
@@ -242,7 +242,7 @@ def install():
         return
     from rl_engine.ops.norm.reproducible import install as install_norm
 
-    install_norm()
+    install_norm(patch_attribute=patch_attribute)
     original_loss = model.loss_function
 
     @wraps(original_loss)
@@ -254,8 +254,8 @@ def install():
             metrics,
         )
 
-    model.loss_function = loss_function
-    loss_module.loss_function = loss_function
+    patch_attribute(model, "loss_function", loss_function)
+    patch_attribute(loss_module, "loss_function", loss_function)
     from megatron.core.tensor_parallel.random import CheckpointFunction
 
     checkpoint_forward = CheckpointFunction.forward
@@ -267,7 +267,7 @@ def install():
             function = bind_layout(function, layout)
         return checkpoint_forward(ctx, function, distribute_saved_activations, *args)
 
-    CheckpointFunction.forward = staticmethod(checkpoint)
+    patch_attribute(CheckpointFunction, "forward", staticmethod(checkpoint))
     original_batch = data.get_batch
 
     @wraps(original_batch)
@@ -278,8 +278,8 @@ def install():
         )
         return batch
 
-    data.get_batch = get_batch
-    model.get_batch = get_batch
+    patch_attribute(data, "get_batch", get_batch)
+    patch_attribute(model, "get_batch", get_batch)
     original_forward = GPTModel.forward
 
     @wraps(original_forward)
@@ -320,6 +320,6 @@ def install():
         local = CPEmbedding.apply(ids, self.weight, self.vocab_start_index, layout)
         return reduce_from_tensor_model_parallel_region(local, group=self.tp_group)
 
-    VocabParallelEmbedding.forward = embedding
-    GPTModel.forward = forward
-    GPTModel._rlk_cp_parameter_grads = True
+    patch_attribute(VocabParallelEmbedding, "forward", embedding)
+    patch_attribute(GPTModel, "forward", forward)
+    patch_attribute(GPTModel, "_rlk_cp_parameter_grads", True)

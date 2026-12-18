@@ -61,23 +61,84 @@ def test_an_unresolved_reference_is_refused() -> None:
 def test_a_reference_resolves_against_the_document() -> None:
     document = {"actor": {"backend": "megatron:d4p1t1"}}
 
-    assert topology.resolve_backend(document, "${actor.backend}") == "megatron:d4p1t1"
+    assert topology.resolve_reference(document, "${actor.backend}") == "megatron:d4p1t1"
 
 
 def test_a_dangling_reference_is_refused() -> None:
     with pytest.raises(topology.ParallelismError, match="does not resolve"):
-        topology.resolve_backend({"ref": {}}, "${actor.backend}")
+        topology.resolve_reference({"ref": {}}, "${actor.backend}")
+
+
+def test_a_reference_follows_references_to_its_value() -> None:
+    document = {
+        "actor": {"backend": "megatron:d4p1t1"},
+        "ref": {"backend": "${actor.backend}"},
+        "critic": {"backend": "${ref.backend}"},
+    }
+
+    assert topology.resolve_reference(document, "${critic.backend}") == "megatron:d4p1t1"
+    assert topology.resolve_reference(document, " ${actor.backend} ") == "megatron:d4p1t1"
+
+
+def test_a_dangling_link_in_the_chain_is_named() -> None:
+    document = {"ref": {"backend": "${actor.backend}"}}
+
+    with pytest.raises(
+        topology.ParallelismError,
+        match=r"\$\{ref\.backend\} -> \$\{actor\.backend\} does not resolve",
+    ):
+        topology.resolve_reference(document, "${ref.backend}")
+
+
+@pytest.mark.parametrize(
+    "document, value",
+    [
+        ({"actor": {"backend": "${actor.backend}"}}, "${actor.backend}"),
+        (
+            {"actor": {"backend": "${ref.backend}"}, "ref": {"backend": "${actor.backend}"}},
+            "${actor.backend}",
+        ),
+    ],
+)
+def test_a_circular_reference_is_refused(document: dict, value: str) -> None:
+    with pytest.raises(topology.ParallelismError, match="is circular"):
+        topology.resolve_reference(document, value)
+
+
+def test_a_reference_through_a_leaf_is_refused() -> None:
+    with pytest.raises(topology.ParallelismError, match="does not resolve"):
+        topology.resolve_reference({"actor": {"backend": "megatron:d4p1t1"}}, "${actor.backend.tp}")
+
+
+@pytest.mark.parametrize("value", ["megatron:d4p1t1", " megatron:d4p1t1 ", "${actor", 4, None])
+def test_a_value_that_is_not_a_reference_comes_back_unchanged(value) -> None:
+    assert topology.resolve_reference({"actor": {}}, value) == value
+
+
+def test_resolve_reference_is_exported() -> None:
+    assert "resolve_reference" in topology.__all__
 
 
 def test_training_topologies_reads_the_roles_that_declare_a_backend() -> None:
     document = {
-        "actor": {"backend": "megatron:d1p1t4"},
+        "actor": {"kl_ctl": 0.1, "backend": "megatron:d1p1t4"},
         "ref": {"backend": "${actor.backend}"},
     }
 
     parsed = topology.training_topologies(document, ("actor", "ref"))
 
     assert [topology.tp for topology in parsed] == [4, 4]
+
+
+@pytest.mark.parametrize("ref", [None, {}, {"backend": "megatron:d2p1t1"}])
+def test_omitted_kl_ctl_enables_only_a_configured_reference(ref) -> None:
+    document = {"actor": {"backend": "megatron:d1p1t1"}}
+    if ref is not None:
+        document["ref"] = ref
+
+    parsed = topology.training_topologies(document, ("actor", "ref"))
+
+    assert [role.dp for role in parsed] == ([1, 2] if ref else [1])
 
 
 def test_an_actor_without_a_backend_is_refused() -> None:
