@@ -1,16 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 """Per-request seeds and the merged generated-batch files of the Plugin regression."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
 
 
-def request_seed(index, session_id, n):
-    """Dataset row index * rollout.n + session id: the sample's global index and, when seeding, its seed.
+def sample_key(index, session_id):
+    """Names one sample: the prompt's dataset ``index`` field (a UUID string for DAPO) and its replicate number."""
+    return f"{index}-{int(session_id)}"
 
-    Unique per sample and independent of the engine."""
-    return int(index) * int(n) + int(session_id)
+
+def request_seed(index, session_id):
+    """Per-request seed: the first 62 bits of sha256 of the sample key.
+
+    It depends only on the prompt's dataset index and the replicate number, so it is the same in every
+    rollout layout. Dataset ``index`` is not an integer (DAPO: UUID string), so it is hashed, not multiplied."""
+    return int.from_bytes(hashlib.sha256(sample_key(index, session_id).encode()).digest()[:8], "big") >> 2
 
 
 def write_json(path, value):
@@ -31,7 +38,7 @@ def assemble_generated_batches(run_directory, engines):
     for directory in sorted((root / "generated-samples").glob("step*")):
         step = int(directory.name.removeprefix("step"))
         samples = sorted(
-            (json.loads(p.read_text()) for p in directory.glob("sample-*.json")), key=lambda s: s["global_sample_index"]
+            (json.loads(p.read_text()) for p in directory.glob("sample-*.json")), key=lambda s: (s["step"], s["sample_index"], s["rollout_n"])
         )
         target = root / f"v{step - 1}-generate" / "generated-batch.json"
         write_json(
@@ -39,7 +46,7 @@ def assemble_generated_batches(run_directory, engines):
             dict(
                 weight_version=step - 1,
                 engines=engines,
-                sample_indices=[s["global_sample_index"] for s in samples],
+                sample_keys=[s["sample_key"] for s in samples],
                 generation_source="verl AgentLoopWorkerTQ (RecordingAgentLoopWorker)",
                 samples=samples,
                 response_tokens=sum(len(s["response_ids"]) for s in samples),

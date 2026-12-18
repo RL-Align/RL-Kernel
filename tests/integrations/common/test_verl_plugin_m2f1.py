@@ -11,6 +11,7 @@ from rl_engine.integrations.orchestrators.verl.m2f1 import (
     strict_response_parity,
     validate_actor_placement,
 )
+from rl_engine.integrations.orchestrators.verl.generated_batches import request_seed
 from rl_engine.integrations.orchestrators.verl.m2f1_report import verify_run
 from rl_engine.integrations.orchestrators.verl.plugin_launch import (
     launch_plan,
@@ -139,8 +140,11 @@ def write_raw_records(root, profile, version, world):
     samples = [
         dict(
             id=f"s{i}",
-            global_sample_index=i,
-            seed=i,
+            step=1,
+            sample_index=f"row-{i // 16}",
+            rollout_n=i % 16,
+            sample_key=f"row-{i // 16}-{i % 16}",
+            seed=request_seed(f"row-{i // 16}", i % 16),
             prompt_ids=[1, 2],
             response_ids=[3, 4, 5],
             rollout_logprobs=[-0.5, -0.25, -1.0],
@@ -379,19 +383,20 @@ def test_recording_worker_seeds_each_request_and_writes_the_raw_sample(tmp_path,
             dict(temperature=1.0),
             dict(validate=False, step=1),
             agent_name="single_turn_agent",
-            index=3,
+            index="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
             session_id=5,
             uid="u3",
             global_steps=1,
         )
     )
-    assert seen["sampling_params"] == dict(temperature=1.0, seed=53) and seen["trajectory"]["seed"] == 53
-    record = json.loads((tmp_path / "generated-samples" / "step1" / "sample-53.json").read_text())
+    seed = request_seed("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", 5)
+    assert seen["sampling_params"] == dict(temperature=1.0, seed=seed) and seen["trajectory"]["seed"] == seed
+    record = json.loads((tmp_path / "generated-samples" / "step1" / "sample-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa-5.json").read_text())
     assert (record["engine_index"], record["server_address"]) == ([2], ["10.0.0.1:8000"])
     assert record["prompt_ids"] == [1, 2] and record["response_ids"] == [3, 4]
     assert record["rollout_logprobs"] == [-0.5, -0.25] and record["raw_reward"] == 1.0
-    assert record["seed"] == record["global_sample_index"] == 53
-    assert (record["sample_index"], record["rollout_n"], record["group_id"]) == (3, 5, "u3")
+    assert record["seed"] == seed and record["sample_key"] == "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa-5"
+    assert (record["sample_index"], record["rollout_n"], record["group_id"]) == ("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", 5, "u3")
 
 
 def test_checkpoint_identity_is_read_from_the_two_lock_files(tmp_path):
@@ -484,7 +489,7 @@ def test_seed_off_leaves_sampling_params_untouched(monkeypatch):
     worker = object.__new__(recording.SeededAgentLoopWorker)
     worker.rollout_config = types.SimpleNamespace(n=16)
     params, trajectory = dict(temperature=1.0), dict(validate=False)
-    asyncio.run(worker._run_agent_loop(params, trajectory, agent_name="a", index=3, session_id=5))
+    asyncio.run(worker._run_agent_loop(params, trajectory, agent_name="a", index="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", session_id=5))
     assert seen["sampling_params"] == dict(temperature=1.0) and seen["trajectory"] == dict(validate=False)
 
 
@@ -507,10 +512,10 @@ def test_seeded_worker_adds_only_the_seed(tmp_path, monkeypatch):
     worker.rollout_config = types.SimpleNamespace(n=16)
     asyncio.run(
         worker._run_agent_loop(
-            dict(temperature=1.0), dict(validate=False), agent_name="a", index=3, session_id=5
+            dict(temperature=1.0), dict(validate=False), agent_name="a", index="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", session_id=5
         )
     )
-    assert seen["sampling_params"] == dict(temperature=1.0, seed=53)
+    assert seen["sampling_params"] == dict(temperature=1.0, seed=request_seed("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", 5))
     assert list(tmp_path.iterdir()) == []
 
 
@@ -543,25 +548,29 @@ def test_hbm_samples_must_name_the_phase(tmp_path):
         verify_run(root)
 
 
-def test_per_request_seed_and_generated_batch_assembly(tmp_path):
+def test_seed_is_a_function_of_dataset_index_and_replicate_only(tmp_path):
     from rl_engine.integrations.orchestrators.verl.generated_batches import (
         assemble_generated_batches,
-        request_seed,
+        sample_key,
         write_json,
     )
 
-    # step 1 with rollout.n = 16: dataset rows 0..7 give seeds 0..127, the harness's global sample index
-    assert [request_seed(index, n, 16) for index in (0, 7) for n in (0, 15)] == [0, 15, 112, 127]
-    for step, indices in ((1, (5, 3)), (2, (130,))):
-        for index in indices:
+    uuids = ["aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"]
+    seeds = {(u, n): request_seed(u, n) for u in uuids for n in range(16)}
+    assert len(set(seeds.values())) == 32 and all(0 <= v < 2**62 for v in seeds.values())
+    assert request_seed(uuids[0], 3) == request_seed(uuids[0], "3") == seeds[uuids[0], 3]
+    assert request_seed(7, 1) == request_seed("7", 1)  # integer dataset indices work too
+    assert sample_key(uuids[0], 3) == uuids[0] + "-3"
+    for step, rows in ((1, (("b", 1), ("a", 0))), (2, (("a", 0),))):
+        for index, n in rows:
             write_json(
-                tmp_path / "generated-samples" / f"step{step}" / f"sample-{index}.json",
-                dict(global_sample_index=index, seed=None, response_ids=[1, 2]),
+                tmp_path / "generated-samples" / f"step{step}" / f"sample-{index}-{n}.json",
+                dict(step=step, sample_index=index, rollout_n=n, sample_key=f"{index}-{n}", seed=None, response_ids=[1, 2]),
             )
     written = assemble_generated_batches(tmp_path, engines=4)
     assert [p.parent.name for p in written] == ["v0-generate", "v1-generate"]
     batch = json.loads(written[0].read_text())
-    assert batch["weight_version"] == 0 and batch["sample_indices"] == [3, 5]
+    assert batch["weight_version"] == 0 and batch["sample_keys"] == ["a-0", "b-1"]
     assert batch["response_tokens"] == 4 and batch["engines"] == 4
 
 

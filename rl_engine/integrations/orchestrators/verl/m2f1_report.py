@@ -6,6 +6,7 @@ import json
 import math
 from pathlib import Path
 
+from .generated_batches import request_seed
 from .m2f1 import recipe_profile, validate_actor_placement, validate_rollout_receipts
 from .plugin_launch import load_profile
 
@@ -63,9 +64,12 @@ def validate_raw_records(root, profile, version, last_stage_ranks, seeded=True):
     expected = grpo["train_batch_prompts"] * grpo["responses_per_prompt"]
     if batch["weight_version"] != version - 1 or len(samples) != expected:
         raise ValueError(f"generated batch for v{version - 1} must hold {expected} samples")
-    if len({s["global_sample_index"] for s in samples}) != expected:
-        raise ValueError("global sample indices are not unique")
-    if any(s["seed"] != (s["global_sample_index"] if seeded else None) for s in samples):
+    if len({s["sample_key"] for s in samples}) != expected:
+        raise ValueError("sample keys are not unique")
+    if any(
+        s["seed"] != (request_seed(s["sample_index"], s["rollout_n"]) if seeded else None)
+        for s in samples
+    ):
         raise ValueError("recorded seeds differ from the launch mode")
     for sample in samples:
         logprobs = sample["rollout_logprobs"]

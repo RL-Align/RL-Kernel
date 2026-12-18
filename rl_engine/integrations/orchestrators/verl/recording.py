@@ -12,7 +12,7 @@ from pathlib import Path
 import ray
 from verl.trainer.ppo.v1.agent_loop_tq import AgentLoopManagerTQ, AgentLoopWorkerTQ
 
-from .generated_batches import request_seed, write_json
+from .generated_batches import request_seed, sample_key, write_json
 
 # AgentLoopWorkerTQ is already a Ray actor class; its undecorated class is the first base of Ray's wrapper.
 _WORKER_BASE = AgentLoopWorkerTQ.__ray_metadata__.modified_class.__mro__[1]
@@ -31,7 +31,7 @@ class SeededAgentLoopWorker(_WORKER_BASE):
 
     async def _run_agent_loop(self, sampling_params, trajectory, *, agent_name, trace=True, **kwargs):
         if not trajectory["validate"] and per_request_seed_enabled():
-            seed = request_seed(kwargs["index"], kwargs["session_id"], self.rollout_config.n)
+            seed = request_seed(kwargs["index"], kwargs["session_id"])
             sampling_params, trajectory = dict(sampling_params, seed=seed), dict(trajectory, seed=seed)
         return await super()._run_agent_loop(
             sampling_params, trajectory, agent_name=agent_name, trace=trace, **kwargs
@@ -98,15 +98,15 @@ class RecordingAgentLoopWorker(SeededAgentLoopWorker):
         served = _SERVED.get() or []
         engines = [(sid, await self._engine_index(sid, handle)) for sid, handle in served]
         step, session = int(kwargs["global_steps"]), int(kwargs["session_id"])
-        global_index = request_seed(kwargs["index"], session, self.rollout_config.n)
+        key = sample_key(kwargs["index"], session)
         record = dict(
             id=f"step{step}-{kwargs['uid']}-{session}",
             group_id=str(kwargs["uid"]),
             step=step,
-            sample_index=int(kwargs["index"]),
+            sample_index=str(kwargs["index"]),
             rollout_n=session,
-            global_sample_index=global_index,
-            seed=global_index if per_request_seed_enabled() else None,
+            sample_key=key,
+            seed=request_seed(kwargs["index"], session) if per_request_seed_enabled() else None,
             engine_index=[engine for _, engine in engines],
             server_address=[sid for sid, _ in engines],
             prompt_ids=list(final.prompt_ids),
@@ -121,7 +121,7 @@ class RecordingAgentLoopWorker(SeededAgentLoopWorker):
             num_outputs=len(outputs),
         )
         root = Path(os.environ["RLK_PLUGIN_OUTPUT"])
-        write_json(root / "generated-samples" / f"step{step}" / f"sample-{global_index}.json", record)
+        write_json(root / "generated-samples" / f"step{step}" / f"sample-{key}.json", record)
 
 
 class SeededAgentLoopManager(AgentLoopManagerTQ):
