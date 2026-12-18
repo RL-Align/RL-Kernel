@@ -1,0 +1,97 @@
+{
+  "device": "NVIDIA H100 PCIe",
+  "device_capability": [
+    9,
+    0
+  ],
+  "flashmla_version": "1.0.0+b70aff3",
+  "flashmla_pinned": true,
+  "geometry": {
+    "d_qk": 576,
+    "d_v": 512,
+    "top_k": 2048,
+    "scale": 0.07216878364870322
+  },
+  "checks": {
+    "run_to_run_repeatability": {
+      "passed": true,
+      "H=12": {
+        "out_bit_diffs": 0,
+        "lse_bit_diffs": 0
+      },
+      "H=24": {
+        "out_bit_diffs": 0,
+        "lse_bit_diffs": 0
+      },
+      "H=48": {
+        "out_bit_diffs": 0,
+        "lse_bit_diffs": 0
+      },
+      "H=96": {
+        "out_bit_diffs": 0,
+        "lse_bit_diffs": 0
+      }
+    },
+    "query_batch_and_slice_invariance": {
+      "passed": true,
+      "H=96": {
+        "out_bit_diffs": 0,
+        "lse_bit_diffs": 0
+      },
+      "H=48": {
+        "out_bit_diffs": 0,
+        "lse_bit_diffs": 0
+      },
+      "H=24": {
+        "out_bit_diffs": 0,
+        "lse_bit_diffs": 0
+      },
+      "H=12": {
+        "out_bit_diffs": 0,
+        "lse_bit_diffs": 0
+      }
+    },
+    "kv_offset_shift_invariance": {
+      "passed": true,
+      "shift": 137,
+      "out_bit_diffs": 0,
+      "lse_bit_diffs": 0
+    },
+    "topk_length_and_nan_isolation": {
+      "passed": true,
+      "with_vs_without_topk_length_out_diffs": 0,
+      "with_vs_without_topk_length_lse_diffs": 0,
+      "unselected_nan_out_diffs": 0,
+      "unselected_nan_lse_diffs": 0
+    },
+    "tp_head_sharding_invariance": {
+      "passed": true,
+      "TP=2_H=48": {
+        "out_bit_diffs": 0,
+        "lse_bit_diffs": 0
+      },
+      "TP=4_H=24": {
+        "out_bit_diffs": 0,
+        "lse_bit_diffs": 0
+      },
+      "TP=8_H=12": {
+        "out_bit_diffs": 0,
+        "lse_bit_diffs": 0
+      }
+    },
+    "empty_row_convention": {
+      "passed": true,
+      "all_zero_out": true,
+      "all_posinf_lse": true,
+      "all_neginf_max_logits": true
+    },
+    "index_permutation_positive_control": {
+      "passed": true,
+      "raw_reversed_out_bit_diffs": 214507,
+      "raw_reversed_lse_bit_diffs": 222,
+      "recanonicalized_out_bit_diffs": 0,
+      "recanonicalized_lse_bit_diffs": 0
+    }
+  },
+  "all_passed": true
+}

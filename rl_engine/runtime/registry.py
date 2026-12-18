@@ -357,6 +357,82 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
             fallback_policy=OperatorFallbackPolicy.RUNTIME_MANAGED,
             version_or_build_fingerprint="runtime-native-ffn-unresolved-v1",
         ),
+        OperatorBackendDescriptor(
+            semantic_op="dsa_sparse_attention_fwd",
+            backend_id="kimi-k31-dsa-fwd-flashmla-sm90-v1",
+            supported_targets=frozenset({"rollout", "training"}),
+            supported_devices=frozenset({"cuda"}),
+            supported_dtypes=frozenset({"bfloat16"}),
+            supported_topologies={"*": "*"},
+            determinism_or_alignment_properties={
+                "algorithm": "flashmla_sm90_sparse_fwd_ascending_canonical",
+                "architecture": "sm90",
+                "d_qk": 576,
+                "d_v": 512,
+                "top_k": 2048,
+                "index_order": "ascending",
+                "paged_gather_default": "zero_copy_flat_bf16",
+                "batch_invariant": True,
+                "deterministic": True,
+                "cross_tp_head_bitwise": True,
+                "strict_observable": True,
+            },
+            lifecycle=OperatorLifecycle.ENGINE_CONSTRUCTION,
+            implementation_class_or_factory=(
+                "rl_engine.backends.cuda.attention.dsa_sparse_fwd.DSASparseAttnSM90Op"
+            ),
+            fallback_policy=OperatorFallbackPolicy.ERROR,
+            version_or_build_fingerprint="kimi-k31-dsa-fwd-flashmla-sm90-v1",
+        ),
+        OperatorBackendDescriptor(
+            semantic_op="dsa_sparse_attention_fwd",
+            backend_id="kimi-k31-dsa-fwd-flashmla-sm100-v1",
+            supported_targets=frozenset({"rollout", "training"}),
+            supported_devices=frozenset({"cuda"}),
+            supported_dtypes=frozenset({"bfloat16"}),
+            supported_topologies={"*": "*"},
+            determinism_or_alignment_properties={
+                "algorithm": "flashmla_sm100_sparse_fwd_ascending_canonical",
+                "architecture": "sm100",
+                "d_qk": 576,
+                "d_v": 512,
+                "top_k": 2048,
+                "padded_heads": 128,
+                "index_order": "ascending",
+                "paged_gather_default": "zero_copy_flat_bf16",
+                "batch_invariant": True,
+                "deterministic": True,
+                "cross_tp_head_bitwise": True,
+                "strict_observable": True,
+            },
+            lifecycle=OperatorLifecycle.ENGINE_CONSTRUCTION,
+            implementation_class_or_factory=(
+                "rl_engine.backends.cuda.attention.dsa_sparse_fwd.DSASparseAttnSM100Op"
+            ),
+            fallback_policy=OperatorFallbackPolicy.ERROR,
+            version_or_build_fingerprint="kimi-k31-dsa-fwd-flashmla-sm100-v1",
+        ),
+        OperatorBackendDescriptor(
+            semantic_op="dsa_sparse_attention_fwd",
+            backend_id="kimi-k31-dsa-fwd-reference-fp32-v1",
+            supported_targets=frozenset({"rollout", "training"}),
+            supported_devices=frozenset({"cpu", "cuda", "rocm"}),
+            supported_dtypes=frozenset({"bfloat16", "float32", "float64"}),
+            supported_topologies={"*": "*"},
+            determinism_or_alignment_properties={
+                "algorithm": "pytorch_explicit_gather_ascending_canonical_fp32",
+                "index_order": "ascending",
+                "batch_invariant": True,
+                "deterministic": True,
+                "strict_observable": True,
+            },
+            lifecycle=OperatorLifecycle.ENGINE_CONSTRUCTION,
+            implementation_class_or_factory=(
+                "rl_engine.ops.attention.dsa_sparse_fwd.DSASparseAttnReferenceOp"
+            ),
+            fallback_policy=OperatorFallbackPolicy.ERROR,
+            version_or_build_fingerprint="kimi-k31-dsa-fwd-reference-fp32-v1",
+        ),
     )
 
 
