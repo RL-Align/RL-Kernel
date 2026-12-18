@@ -809,3 +809,26 @@ def k31_ep_token_ownership_map(
     num_experts: int,
     ep_world: int,
 ) -> list[torch.Tensor]: ...
+def kimi_k31_dsa_canonicalize_indices(
+    indices: torch.Tensor,
+    seq_starts: torch.Tensor | None,
+    max_kv_len: int,
+    block_table: torch.Tensor | None,
+    token_req: torch.Tensor | None,
+    seq_lens: torch.Tensor | None,
+    block_size: int,
+    total_slots: int,
+    out_indices: torch.Tensor,
+    out_lengths: torch.Tensor,
+    error_flag: torch.Tensor | None = None,
+) -> None: ...
+def kimi_k31_dsa_gather_kv(
+    kv_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    token_req: torch.Tensor,
+    canonical_logical_ids: torch.Tensor,
+    workspace: torch.Tensor,
+    compact_indices: torch.Tensor,
+    error_flag: torch.Tensor | None = None,
+) -> None: ...
+def kimi_k31_dsa_pad_q(q: torch.Tensor, q_pad: torch.Tensor, zero_tail: bool = True) -> None: ...
