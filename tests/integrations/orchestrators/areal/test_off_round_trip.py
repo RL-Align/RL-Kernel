@@ -821,3 +821,246 @@ def test_off_restores_scheduling_env_across_strategies(tmp_path, strategy, basel
         for before, after in zip(specs, restored[role]["scheduling_spec"], strict=True):
             assert after.get("env_vars") == before.get("env_vars")
             assert ("env_vars" in after) == ("env_vars" in before)
+
+
+def _provenance_collision_fixture(tmp_path, *, reference=None):
+    source_dir = tmp_path / "source"
+    source_dir.mkdir(parents=True, exist_ok=True)
+    source = source_dir / "input.yaml"
+    env = {} if reference is None else {"RLK_AREAL_CONFIG": reference}
+    document = {
+        "scheduler": {"type": "local"},
+        "actor": {
+            "backend": "megatron:d1p1t1",
+            "megatron": {"enable_chunked_logits": True, "lm_head_loss_chunk_size": 1024},
+            "scheduling_spec": [{"env_vars": env}],
+        },
+        "rollout": {"backend": "vllm:d1p1t1", "scheduling_spec": [{"env_vars": {}}]},
+    }
+    source.write_bytes(yaml.safe_dump(document).encode("utf-8"))
+    return source
+
+
+def _write_collision_sidecar(source, sidecar, *, output_name=None):
+    sidecar.parent.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    restoration = {
+        "chunked_edits": {"actor": {"enable_chunked_logits": {"written": True, "original": False}}}
+    }
+    if output_name is None:
+        provenance = {"yaml_path": str(source.resolve()), "sha256": digest, **restoration}
+    else:
+        provenance = {
+            "provenance_by_output": {
+                output_name: {
+                    "yaml_path": str(source.resolve()),
+                    "yaml_sha256": digest,
+                    "restoration": restoration,
+                }
+            }
+        }
+    sidecar.write_text(json.dumps({"rl_kernel_areal_provenance": provenance}), encoding="utf-8")
+    return sidecar
+
+
+def _attempt_collision(
+    source,
+    *,
+    output=None,
+    verify_output=None,
+    work_dir=None,
+    injection="native",
+    entrypoint="prepare",
+):
+    if entrypoint == "prepare":
+        return launch.prepare(
+            areal_config=source,
+            mode="off",
+            output=output,
+            verify_output=verify_output,
+            work_dir=work_dir,
+            injection=injection,
+            script="train.py",
+        )
+    args = [
+        "--areal-config",
+        str(source),
+        "--mode",
+        "off",
+        "--injection",
+        injection,
+        "--script",
+        "train.py",
+    ]
+    if output is not None:
+        args.extend(["--output", str(output)])
+    if verify_output is not None:
+        args.extend(["--verify-output", str(verify_output)])
+    if work_dir is not None:
+        args.extend(["--work-dir", str(work_dir)])
+    if entrypoint == "dry-run":
+        args.append("--dry-run")
+
+    def should_not_run(command, environment):
+        pytest.fail("the aliased output reached the launcher")
+
+    return launch.main(args, run=should_not_run)
+
+
+def test_cli_dry_run_protects_direct_provenance_sidecar(tmp_path):
+    source = _provenance_collision_fixture(tmp_path)
+    sidecar = _write_collision_sidecar(
+        source, source.with_name(f"{source.name}.{launch.CONFIG_FILE_NAME}")
+    )
+    before = sidecar.read_bytes()
+    with pytest.raises(SystemExit, match="must differ from"):
+        _attempt_collision(source, output=sidecar, entrypoint="dry-run")
+    assert sidecar.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("output_kind", "injection"),
+    [
+        ("yaml", "native"),
+        ("runtime-json", "native"),
+        ("runtime-lock", "native"),
+        ("sitecustomize", "env"),
+        ("verify-output", "native"),
+    ],
+)
+def test_prepare_protects_embedded_sidecar_from_every_output(tmp_path, output_kind, injection):
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+    if output_kind == "yaml":
+        output = sidecar = output_dir / "generated.yaml"
+        verify = None
+    elif output_kind == "runtime-json":
+        output = output_dir / "generated"
+        sidecar = output.with_name(f"{output.name}.{launch.CONFIG_FILE_NAME}")
+        verify = None
+    elif output_kind == "runtime-lock":
+        output = output_dir / "generated-lock"
+        sidecar = output.with_name(f"{output.name}.rlk-areal-config.lock")
+        verify = None
+    elif output_kind == "sitecustomize":
+        output, verify = output_dir / "generated.yaml", None
+        sidecar = output_dir / launch.SITECUSTOMIZE_NAME
+    else:
+        output = output_dir / "generated.yaml"
+        sidecar = verify = output_dir / "verify-output.json"
+    reference = os.path.relpath(sidecar, tmp_path / "source")
+    source = _provenance_collision_fixture(tmp_path, reference=reference)
+    _write_collision_sidecar(source, sidecar)
+    before = sidecar.read_bytes()
+    with pytest.raises(SystemExit, match="must differ from"):
+        _attempt_collision(source, output=output, verify_output=verify, injection=injection)
+    assert sidecar.read_bytes() == before
+
+
+@pytest.mark.parametrize("alias", ["direct", "relative", "symlink", "hardlink"])
+@pytest.mark.parametrize("entrypoint", ["prepare", "main", "dry-run"])
+def test_off_rejects_verify_output_alias_and_still_restores_strict_input(
+    tmp_path, monkeypatch, alias, entrypoint
+):
+    document = {
+        "scheduler": {"type": "local"},
+        "actor": {
+            "backend": "megatron:d1p1t1",
+            "megatron": {"lm_head_loss_chunk_size": 0},
+        },
+        "rollout": {"backend": "vllm:d1p1t1"},
+    }
+    source = tmp_path / "input.yaml"
+    source.write_text(yaml.safe_dump(document))
+    strict = launch.prepare(
+        areal_config=source,
+        mode="strict",
+        injection="native",
+        work_dir=tmp_path / "strict",
+        script="train.py",
+        real_vocab_size=60,
+        canonical_vocab_size=64,
+    )
+    sidecar = strict.config_path
+    assert sidecar.name == launch.CONFIG_FILE_NAME
+    yaml_before, sidecar_before = strict.yaml_path.read_bytes(), sidecar.read_bytes()
+    generated = yaml.safe_load(yaml_before)
+    assert generated["actor"]["megatron"]["enable_chunked_logits"] is True
+    assert generated["actor"]["megatron"]["lm_head_loss_chunk_size"] > 0
+    assert generated["rollout"]["scheduling_spec"]
+
+    if alias == "direct":
+        verdict = sidecar
+    elif alias == "relative":
+        monkeypatch.chdir(tmp_path)
+        verdict = sidecar.relative_to(tmp_path)
+    else:
+        verdict = tmp_path / "alias.json"
+        if alias == "symlink":
+            verdict.symlink_to(sidecar)
+        else:
+            verdict.hardlink_to(sidecar)
+
+    rejected = tmp_path / "rejected"
+    with pytest.raises(SystemExit, match=r"--verify-output .* must differ from"):
+        _attempt_collision(
+            strict.yaml_path, verify_output=verdict, work_dir=rejected, entrypoint=entrypoint
+        )
+    assert not rejected.exists()
+    assert strict.yaml_path.read_bytes() == yaml_before
+    assert sidecar.read_bytes() == sidecar_before
+
+    off = launch.prepare(
+        areal_config=strict.yaml_path, mode="off", work_dir=tmp_path / "off", script="train.py"
+    )
+    restored = yaml.safe_load(off.yaml_path.read_bytes())
+    assert restored["actor"]["megatron"] == document["actor"]["megatron"]
+    assert restored["rollout"] == document["rollout"]
+
+
+def test_prepare_protects_shell_configured_sidecar(tmp_path, monkeypatch):
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+    source = _provenance_collision_fixture(tmp_path)
+    sidecar = _write_collision_sidecar(source, output_dir / "shell.json")
+    monkeypatch.setenv("RLK_AREAL_CONFIG", str(sidecar))
+    before = sidecar.read_bytes()
+    with pytest.raises(SystemExit, match="must differ from"):
+        _attempt_collision(source, output=sidecar, entrypoint="main")
+    assert sidecar.read_bytes() == before
+
+
+def test_prepare_protects_present_shared_sibling_sidecar(tmp_path):
+    source = _provenance_collision_fixture(tmp_path)
+    shared = _write_collision_sidecar(
+        source, source.parent / launch.CONFIG_FILE_NAME, output_name=launch.CONFIG_YAML_NAME
+    )
+    before = shared.read_bytes()
+    with pytest.raises(SystemExit, match="must differ from"):
+        _attempt_collision(source, work_dir=source.parent)
+    assert shared.read_bytes() == before
+    assert not (source.parent / launch.CONFIG_YAML_NAME).exists()
+
+
+@pytest.mark.parametrize("fallback", ["embedded", "shell"])
+def test_prepare_protects_external_candidate_when_shared_sibling_wins(
+    tmp_path, monkeypatch, fallback
+):
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+    external = output_dir / "external.json"
+    reference = os.path.relpath(external, tmp_path / "source") if fallback == "embedded" else None
+    source = _provenance_collision_fixture(tmp_path, reference=reference)
+    _write_collision_sidecar(source, external)
+    shared = _write_collision_sidecar(
+        source, source.parent / launch.CONFIG_FILE_NAME, output_name=source.name
+    )
+    if fallback == "shell":
+        monkeypatch.setenv("RLK_AREAL_CONFIG", str(external))
+    else:
+        monkeypatch.delenv("RLK_AREAL_CONFIG", raising=False)
+    external_before, shared_before = external.read_bytes(), shared.read_bytes()
+    with pytest.raises(SystemExit, match="must differ from"):
+        _attempt_collision(source, output=external)
+    assert external.read_bytes() == external_before
+    assert shared.read_bytes() == shared_before

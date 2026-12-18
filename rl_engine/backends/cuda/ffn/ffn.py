@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Callable
 from typing import Any
 
 import torch
@@ -48,22 +47,6 @@ _REQUIRED_SYMBOLS = _DET_GEMM_SYMBOLS + _SWIGLU_SYMBOLS
 _COLLECTIVE_MIN_CAPACITY_BYTES = 64 * 1024 * 1024
 # Backward-compatible test hook; ownership lives in the shared communication layer.
 _COLLECTIVES = _SHARED_COLLECTIVES
-_PACKED_INFERENCE_OBSERVERS: list[Callable[[], None]] = []
-
-
-def register_packed_inference_observer(callback: Callable[[], None]) -> None:
-    """Arm one execution callback for the graph-captured rollout custom op."""
-
-    if not callable(callback):
-        raise TypeError("packed inference observer must be callable")
-    _PACKED_INFERENCE_OBSERVERS.append(callback)
-
-
-def _notify_packed_inference_observers() -> None:
-    callbacks = tuple(_PACKED_INFERENCE_OBSERVERS)
-    _PACKED_INFERENCE_OBSERVERS.clear()
-    for callback in callbacks:
-        callback()
 
 
 def _packed_gate_up_inference(hidden: Tensor, weight: Tensor) -> Tensor:
@@ -78,7 +61,6 @@ def _qwen3_ffn_packed_inference_impl(
 ) -> Tensor:
     """Run the graph-safe compute portion of the strict rollout FFN."""
 
-    _notify_packed_inference_observers()
     input_shape = rmsnorm_output.shape
     hidden_2d = rmsnorm_output.reshape(-1, input_shape[-1]).contiguous()
     activated = _packed_gate_up_inference(hidden_2d, fused_gate_up_weight)
@@ -128,7 +110,6 @@ def _qwen3_ffn_packed_inference_to_staging_impl(
 ) -> None:
     """Run strict FFN compute with the down projection targeting IPC staging."""
 
-    _notify_packed_inference_observers()
     hidden_2d = rmsnorm_output.reshape(-1, rmsnorm_output.shape[-1]).contiguous()
     activated = _packed_gate_up_inference(hidden_2d, fused_gate_up_weight)
     det_gemm_linear(
@@ -181,7 +162,6 @@ def _qwen3_ffn_canonical_columns_impl(
     chunks: int,
 ) -> Tensor:
     """Share the column GEMM while preserving every canonical K chunk."""
-    _notify_packed_inference_observers()
     x = hidden.reshape(-1, hidden.size(-1)).contiguous()
     activated = _packed_gate_up_inference(x, gate_up_weight)
     width = activated.size(1) // chunks
