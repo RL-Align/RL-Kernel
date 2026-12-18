@@ -209,6 +209,7 @@ class FakeEvent:
 def recording_engine(module, monkeypatch, tmp_path):
     """A DSV4ROCmEngine with the recording state that _build_megatron_module sets, on CPU."""
     monkeypatch.setenv("RLK_PLUGIN_OUTPUT", str(tmp_path))
+    monkeypatch.setenv("RLK_PLUGIN_RECORD", "1")
     monkeypatch.setattr(torch.cuda, "Event", FakeEvent)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *args: None)
     monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
@@ -477,3 +478,42 @@ def test_worker_extension_import_version_and_failed_update(monkeypatch):
                 pass
     finally:
         sys.modules.pop(name, None)
+
+
+def test_without_recording_the_actor_writes_only_the_original_receipt(plugin, monkeypatch, tmp_path):
+    """Recording off: no extra tensors, files, events or synchronisation; the receipt keys are those of 74924e98."""
+    module, _ = plugin
+    monkeypatch.setenv("RLK_PLUGIN_M2F1", "1")
+    monkeypatch.setenv("RLK_PLUGIN_OUTPUT", str(tmp_path))
+    monkeypatch.delenv("RLK_PLUGIN_RECORD", raising=False)
+    synchronised = []
+    monkeypatch.setattr(torch.cuda, "Event", lambda **kwargs: pytest.fail("GPU event while recording is off"))
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *args: synchronised.append(1))
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *args, **kwargs: None)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: 128)
+    monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda: 256)
+    original_tensor = torch.tensor
+    monkeypatch.setattr(torch, "tensor", lambda *a, **k: original_tensor(*a, **dict(k, device="cpu")))
+    model = torch.nn.Linear(2, 2, bias=False)
+    model.weight.grad = torch.ones_like(model.weight)
+    model._rlk_p1 = P1Worker("verl", "training", backend="reference")
+    engine = module.DSV4ROCmEngine()
+    engine._rlk_models, engine._rlk_parity, engine._rlk_placement = [model], [], {}
+    engine.rlk_weight_version = 0
+
+    def step(self):
+        with torch.no_grad():
+            model.weight.add_(1.0)
+        self.rlk_weight_version += 1
+        return 1.0
+
+    monkeypatch.setattr(module.DSV4ROCmEngine.__bases__[0], "optimizer_step", step, raising=False)
+    engine.optimizer_step()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["actor-rank0-v1.json"]
+    keys = set(json.loads((tmp_path / "actor-rank0-v1.json").read_text()))
+    assert keys == {
+        "weight_version", "rank", "gradients_finite", "gradients_nonzero", "changed_parameters",
+        "parity", "optimizer_seconds", "peak_allocated_bytes", "peak_reserved_bytes", "placement",
+    }
+    assert not hasattr(engine, "_rlk_timers")

@@ -160,7 +160,7 @@ def write_raw_records(root, profile, version, world):
         torch.save(dict(current=torch.zeros(1)), root / f"update-forward-rank{rank}-v{version}-micro0.pt")
 
 
-def build_receipts(tmp_path, name):
+def build_receipts(tmp_path, name, with_recording=True):
     def write(file, value):
         (tmp_path / file).write_text(json.dumps(value))
 
@@ -168,7 +168,10 @@ def build_receipts(tmp_path, name):
     rollout = profile["rollout"]
     actors = placement(name)
     world = len(actors)
-    write("launch.json", dict(profile=name, steps=3, node_ips=["node0", "node1"]))
+    write(
+        "launch.json",
+        dict(profile=name, record_raw_data=with_recording, steps=3, node_ips=["node0", "node1"]),
+    )
     write("actor-placement.json", dict(ranks=actors))
     metrics = []
     for version in range(4):
@@ -190,7 +193,7 @@ def build_receipts(tmp_path, name):
                     weight_version=version,
                     checkpoint="f" * 64,
                     parameter_load_completed=True,
-                    gpu_memory_utilization=0.5,
+                    **(dict(gpu_memory_utilization=0.5) if with_recording else {}),
                     sync_seconds=0.1,
                     peak_allocated_bytes=1024,
                     verified_original_tensors={
@@ -221,8 +224,14 @@ def build_receipts(tmp_path, name):
                     gradients_finite=True,
                     gradients_nonzero=True,
                     changed_parameters=["weight"],
-                    grad_norm_before_clipping=1.5,
-                    timers=[dict(name="optimizer_step", wall_seconds=0.1, device_seconds=0.1)],
+                    **(
+                        dict(
+                            grad_norm_before_clipping=1.5,
+                            timers=[dict(name="optimizer_step", wall_seconds=0.1, device_seconds=0.1)],
+                        )
+                        if with_recording
+                        else {}
+                    ),
                     peak_allocated_bytes=2048,
                     parity=(
                         []
@@ -238,7 +247,8 @@ def build_receipts(tmp_path, name):
                     ),
                 ),
             )
-        write_raw_records(tmp_path, profile, version, world)
+        if with_recording:
+            write_raw_records(tmp_path, profile, version, world)
         metrics.append(
             dict(
                 step=version,
@@ -246,7 +256,7 @@ def build_receipts(tmp_path, name):
             )
         )
     (tmp_path / "metrics.jsonl").write_text("\n".join(json.dumps(m) for m in metrics))
-    for ip in ("node0", "node1"):
+    for ip in ("node0", "node1") if with_recording else ():
         line = dict(t_epoch=1.0, node_ip=ip, phases={"actor-rank0": "actor_idle"}, gpus=[])
         (tmp_path / f"hbm-{ip}.jsonl").write_text(json.dumps(line) + "\n")
     return tmp_path
@@ -331,7 +341,7 @@ def test_recording_worker_seeds_each_request_and_writes_the_raw_sample(tmp_path,
     from rl_engine.integrations.orchestrators.verl import recording
 
     worker_class = recording.RecordingAgentLoopWorker
-    base = worker_class.__mro__[1]
+    base = recording._WORKER_BASE
     seen = {}
 
     async def fake_run(self, sampling_params, trajectory, *, agent_name, trace=True, **kwargs):
@@ -411,3 +421,65 @@ def test_checkpoint_identity_is_read_from_the_two_lock_files(tmp_path):
     assert record["checkpoint_lock"]["index_sha256"] == "b" * 64
     with pytest.raises(ValueError, match="different model directory"):
         checkpoint_identity("/models/other", sources, lock)
+
+
+@pytest.mark.parametrize("name", ["M2F-1", "M2F-2", "M2F-3"])
+def test_receipts_without_recording_need_no_recording_files(tmp_path, name):
+    root = build_receipts(tmp_path, name, with_recording=False)
+    assert not list(root.glob("hbm-*")) and not list(root.glob("v*-generate"))
+    assert verify_run(root)["effective_updates"] == 3
+
+
+def test_recording_run_without_its_files_fails(tmp_path):
+    root = build_receipts(tmp_path, "M2F-1", with_recording=True)
+    launch = json.loads((root / "launch.json").read_text())
+    assert launch["record_raw_data"] is True
+    (root / "hbm-node0.jsonl").unlink()
+    with pytest.raises(ValueError, match="HBM"):
+        verify_run(root)
+
+
+def test_recording_flag_selects_manager_and_environment():
+    plan = launch_plan(
+        load_profile("M2F-2"), checkpoint="/c", train="/t", validation="/v"
+    )
+    kwargs = dict(
+        node_ips=["a", "b"],
+        ray_address="x:1",
+        output=__import__("pathlib").Path("/o"),
+        steps=3,
+        learning_rate=1e-4,
+        weight_decay=0.0,
+    )
+    on = m2f1_arguments(plan, record_raw_data=True, **kwargs)
+    off = m2f1_arguments(plan, **kwargs)
+    assert any(a.endswith('.RecordingAgentLoopManager"') for a in on)
+    assert any(a.endswith('.SeededAgentLoopManager"') for a in off)
+    assert 'ray_kwargs.ray_init.runtime_env.env_vars.RLK_PLUGIN_RECORD="1"' in on
+    assert 'ray_kwargs.ray_init.runtime_env.env_vars.RLK_PLUGIN_RECORD="0"' in off
+
+
+def test_seeded_worker_adds_only_the_seed(tmp_path, monkeypatch):
+    pytest.importorskip("verl")
+    import asyncio
+    import types
+
+    from rl_engine.integrations.orchestrators.verl import recording
+
+    worker_class = recording.SeededAgentLoopWorker
+    seen = {}
+
+    async def fake_run(self, sampling_params, trajectory, *, agent_name, trace=True, **kwargs):
+        seen.update(sampling_params=sampling_params, trajectory=trajectory)
+
+    monkeypatch.setattr(recording._WORKER_BASE, "_run_agent_loop", fake_run)
+    monkeypatch.setenv("RLK_PLUGIN_OUTPUT", str(tmp_path))
+    worker = object.__new__(worker_class)
+    worker.rollout_config = types.SimpleNamespace(n=16)
+    asyncio.run(
+        worker._run_agent_loop(
+            dict(temperature=1.0), dict(validate=False), agent_name="a", index=3, session_id=5
+        )
+    )
+    assert seen["sampling_params"] == dict(temperature=1.0, seed=53)
+    assert list(tmp_path.iterdir()) == []

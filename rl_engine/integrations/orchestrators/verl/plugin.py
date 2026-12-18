@@ -100,12 +100,13 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
     """Native verl schedule and loss, with RLK operator and weight boundaries."""
 
     def _build_megatron_module(self):
-        from .m2f1 import attest_actor, enabled
+        from .m2f1 import attest_actor, enabled, recording
 
         if enabled():
+            self._rlk_placement = attest_actor()
+        if recording():
             from .hbm import start_sampler
 
-            self._rlk_placement = attest_actor()
             self._rlk_timers = []
             self._rlk_loss_calls = []
             self._rlk_micro = 0
@@ -115,9 +116,9 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
         return super()._build_megatron_module()
 
     def _rlk_phase(self, name):
-        from .m2f1 import enabled
+        from .m2f1 import recording
 
-        if enabled():
+        if recording():
             from .hbm import mark_phase
 
             mark_phase(self._rlk_placement["node_ip"], f"actor-rank{self._rlk_placement['rank']}", name)
@@ -159,9 +160,9 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
         from .residency import clear_qnorm_activations, move_model_buffers
 
         models = getattr(self, "_rlk_models", ())
-        from .m2f1 import enabled
+        from .m2f1 import recording as recording_on
 
-        recording = enabled() and hasattr(self, "_rlk_timers")
+        recording = recording_on()
         if recording:
             self._rlk_phase(f"actor_to_{device}")
             torch.cuda.synchronize()
@@ -208,9 +209,9 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
         )
 
     def forward_backward_batch(self, data, loss_function=None, forward_only=False):
-        from .m2f1 import enabled, strict_response_parity
+        from .m2f1 import enabled, recording, strict_response_parity
 
-        if not enabled():
+        if not enabled() or (forward_only and not recording()):
             return super().forward_backward_batch(data, loss_function, forward_only)
         if forward_only:
             self._rlk_phase("actor_old_log_prob")
@@ -230,7 +231,8 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
         if getattr(loss_function, "func", None) is not ppo_loss:
             raise ValueError("M2F-1 requires the native verl PPO/GRPO loss")
         self._rlk_parity = []
-        self._rlk_loss_name = loss_function.func.__module__ + "." + loss_function.func.__name__
+        if recording():
+            self._rlk_loss_name = loss_function.func.__module__ + "." + loss_function.func.__name__
 
         def checked_loss(model_output, data, **kwargs):
             raw = no_padding_2_padding(model_output["log_probs"], data)
@@ -249,9 +251,12 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
             result = loss_function(model_output=model_output, data=data, **kwargs)
             if not torch.isfinite(result[0]).all():
                 raise RuntimeError("nonfinite native GRPO loss")
-            self._rlk_record_micro_batch(raw, fields, advantages, data, result[0], record)
+            if recording():
+                self._rlk_record_micro_batch(raw, fields, advantages, data, result[0], record)
             return result
 
+        if not recording():
+            return super().forward_backward_batch(data, checked_loss, False)
         self._rlk_phase("actor_update_forward_backward")
         try:
             return self._rlk_timed(
@@ -298,7 +303,7 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
         )
 
     def optimizer_step(self):
-        from .m2f1 import enabled, write_receipt
+        from .m2f1 import enabled, recording, write_receipt
 
         if not enabled():
             return super().optimizer_step()
@@ -323,7 +328,10 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
         before = {name: digest(p) for name, p in parameters.items()}
         self._rlk_phase("actor_optimizer_step")
         started = time.perf_counter()
-        result = self._rlk_timed("optimizer_step", super().optimizer_step)
+        if recording():
+            result = self._rlk_timed("optimizer_step", super().optimizer_step)
+        else:
+            result = super().optimizer_step()
         self._rlk_phase("actor_idle")
         changed = [name for name, p in parameters.items() if digest(p) != before[name]]
         flag.fill_(int(bool(changed)))
@@ -332,6 +340,11 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
             for model in self._rlk_models:
                 model._rlk_p1.invalidate()
             raise RuntimeError("M2F-1 optimizer did not change trainable state on every stage")
+        extra = (
+            dict(grad_norm_before_clipping=float(result), timers=self._rlk_take_timers())
+            if recording()
+            else {}
+        )
         write_receipt(
             f"actor-rank{dist.get_rank()}-v{self.rlk_weight_version}.json",
             dict(
@@ -342,11 +355,10 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
                 changed_parameters=changed,
                 parity=self._rlk_parity,
                 optimizer_seconds=time.perf_counter() - started,
-                grad_norm_before_clipping=float(result),
-                timers=self._rlk_take_timers(),
                 peak_allocated_bytes=torch.cuda.max_memory_allocated(),
                 peak_reserved_bytes=torch.cuda.max_memory_reserved(),
                 placement=self._rlk_placement,
+                **extra,
             ),
         )
         return result

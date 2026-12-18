@@ -10,6 +10,11 @@ def enabled():
     return os.environ.get("RLK_PLUGIN_M2F1") == "1"
 
 
+def recording():
+    """Debug recording of raw data (RLK_PLUGIN_RECORD=1); off, the Plugin writes only its own receipts."""
+    return enabled() and os.environ.get("RLK_PLUGIN_RECORD") == "1"
+
+
 def nodes():
     ips = os.environ.get("RLK_PLUGIN_NODE_IPS", "").split(",")
     if len(ips) != 2 or not all(ips) or len(set(ips)) != 2:

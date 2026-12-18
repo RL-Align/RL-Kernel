@@ -127,7 +127,9 @@ def launch_plan(profile, *, checkpoint, train, validation):
     )
 
 
-def m2f1_arguments(plan, *, node_ips, ray_address, output, steps, learning_rate, weight_decay):
+def m2f1_arguments(
+    plan, *, node_ips, ray_address, output, steps, learning_rate, weight_decay, record_raw_data=False
+):
     if len(node_ips) != 2 or len(set(node_ips)) != 2 or not all(node_ips):
         raise ValueError("supply two ordered Ray node IPs")
     if node_ips != sorted(node_ips):
@@ -146,8 +148,10 @@ def m2f1_arguments(plan, *, node_ips, ray_address, output, steps, learning_rate,
         "ray_kwargs.ray_init.runtime_env.env_vars.RLK_PLUGIN_PROFILE": plan["profile"],
         "ray_kwargs.ray_init.runtime_env.env_vars.RLK_PLUGIN_OUTPUT": str(output),
         "+actor_rollout_ref.rollout.agent.agent_loop_manager_class": (
-            "rl_engine.integrations.orchestrators.verl.recording.RecordingAgentLoopManager"
+            "rl_engine.integrations.orchestrators.verl.recording."
+            + ("RecordingAgentLoopManager" if record_raw_data else "SeededAgentLoopManager")
         ),
+        "ray_kwargs.ray_init.runtime_env.env_vars.RLK_PLUGIN_RECORD": "1" if record_raw_data else "0",
         "trainer.default_local_dir": str(output / "trainer"),
         "trainer.total_training_steps": steps,
         "actor_rollout_ref.actor.optim.lr": learning_rate,
@@ -250,6 +254,12 @@ def main():
     parser.add_argument("--validation", required=True)
     parser.add_argument("--sources-lock", help="recipe sources.lock.json (model.revision)")
     parser.add_argument("--checkpoint-lock", help="checkpoint.lock.json of the local checkpoint")
+    parser.add_argument(
+        "--record-raw-data",
+        action="store_true",
+        help="debug run: write raw samples, micro-batch tensors and losses, grad norm, timers and HBM "
+        "samples; its step time is not a performance result",
+    )
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--node-ips")
     parser.add_argument("--ray-address")
@@ -297,6 +307,7 @@ def main():
         steps=args.steps,
         learning_rate=args.learning_rate,
         weight_decay=args.weight_decay,
+        record_raw_data=args.record_raw_data,
     )
     if args.dry_run:
         plan.update(argv=command, command=shlex.join(command))
@@ -311,6 +322,7 @@ def main():
         json.dumps(
             dict(
                 profile=args.profile,
+                record_raw_data=args.record_raw_data,
                 argv=command,
                 runtime=runtime,
                 checkpoint_identity=identity,
@@ -325,7 +337,8 @@ def main():
     result = subprocess.run(command, env=environment)
     from .generated_batches import assemble_generated_batches
 
-    assemble_generated_batches(output, engines=plan["rollout"]["instances"])
+    if args.record_raw_data:
+        assemble_generated_batches(output, engines=plan["rollout"]["instances"])
     if result.returncode == 0:
         from .m2f1_report import verify_run
 

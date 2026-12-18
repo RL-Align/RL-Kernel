@@ -21,7 +21,19 @@ assert _WORKER_BASE.__name__ == "AgentLoopWorkerTQ"
 _SERVED = contextvars.ContextVar("rlk_served_servers", default=None)
 
 
-class RecordingAgentLoopWorker(_WORKER_BASE):
+class SeededAgentLoopWorker(_WORKER_BASE):
+    """Only adds the per-request seed to the sampling parameters; nothing is recorded or synchronised."""
+
+    async def _run_agent_loop(self, sampling_params, trajectory, *, agent_name, trace=True, **kwargs):
+        if not trajectory["validate"]:
+            seed = request_seed(kwargs["index"], kwargs["session_id"], self.rollout_config.n)
+            sampling_params, trajectory = dict(sampling_params, seed=seed), dict(trajectory, seed=seed)
+        return await super()._run_agent_loop(
+            sampling_params, trajectory, agent_name=agent_name, trace=trace, **kwargs
+        )
+
+
+class RecordingAgentLoopWorker(SeededAgentLoopWorker):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._rlk_engine_of_server = {}
@@ -47,16 +59,14 @@ class RecordingAgentLoopWorker(_WORKER_BASE):
             return await super()._run_agent_loop(
                 sampling_params, trajectory, agent_name=agent_name, trace=trace, **kwargs
             )
-        n = self.rollout_config.n
-        seed = request_seed(kwargs["index"], kwargs["session_id"], n)
         token = _SERVED.set([])
         if not self._rlk_in_flight:
             self._rlk_mark("generating")
         self._rlk_in_flight += 1
         try:
             return await super()._run_agent_loop(
-                dict(sampling_params, seed=seed),
-                dict(trajectory, seed=seed),
+                sampling_params,
+                trajectory,
                 agent_name=agent_name,
                 trace=trace,
                 **kwargs,
@@ -107,7 +117,17 @@ class RecordingAgentLoopWorker(_WORKER_BASE):
         write_json(root / "generated-samples" / f"step{step}" / f"sample-{record['seed']}.json", record)
 
 
-class RecordingAgentLoopManager(AgentLoopManagerTQ):
+class SeededAgentLoopManager(AgentLoopManagerTQ):
+    """Recording off: per-request seeds only."""
+
+    worker_class = SeededAgentLoopWorker
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.agent_loop_workers_class = ray.remote(RecordingAgentLoopWorker)
+        self.agent_loop_workers_class = ray.remote(self.worker_class)
+
+
+class RecordingAgentLoopManager(SeededAgentLoopManager):
+    """Recording on: per-request seeds and raw per-sample records."""
+
+    worker_class = RecordingAgentLoopWorker

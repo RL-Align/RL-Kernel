@@ -147,9 +147,9 @@ class DSV4ROCmWorkerExtension(vLLMColocateWorkerExtension):
         from rl_engine.integrations.orchestrators.verl.weight_protocol import WeightTransaction
 
         started = time.perf_counter()
-        from rl_engine.integrations.orchestrators.verl.m2f1 import enabled as plugin_enabled
+        from rl_engine.integrations.orchestrators.verl.m2f1 import recording
 
-        if plugin_enabled() and self._rlk_placement["tp_rank"] == 0:
+        if recording() and self._rlk_placement["tp_rank"] == 0:
             from rl_engine.integrations.orchestrators.verl.hbm import mark_phase
 
             mark_phase(
@@ -188,13 +188,14 @@ class DSV4ROCmWorkerExtension(vLLMColocateWorkerExtension):
             weight_changed=any(item["changed"] for item in transaction.checked.values()),
             verified_original_tensors=transaction.checked,
         )
-        from rl_engine.integrations.orchestrators.verl.m2f1 import enabled, write_receipt
+        from rl_engine.integrations.orchestrators.verl.m2f1 import enabled, recording, write_receipt
 
         if enabled():
             self._rlk_last_readback.update(self._rlk_placement)
-            self._rlk_last_readback.update(
-                gpu_memory_utilization=self.vllm_config.cache_config.gpu_memory_utilization
-            )
+            if recording():
+                self._rlk_last_readback.update(
+                    gpu_memory_utilization=self.vllm_config.cache_config.gpu_memory_utilization
+                )
             self._rlk_last_readback.update(
                 sync_seconds=time.perf_counter() - started,
                 peak_allocated_bytes=torch.cuda.max_memory_allocated(),
@@ -206,7 +207,7 @@ class DSV4ROCmWorkerExtension(vLLMColocateWorkerExtension):
                 f"rollout-engine{identity['engine']}-tp{identity['tp_rank']}-v{version}.json",
                 self._rlk_last_readback,
             )
-            if identity["tp_rank"] == 0:
+            if recording() and identity["tp_rank"] == 0:
                 from rl_engine.integrations.orchestrators.verl.hbm import mark_phase
 
                 mark_phase(identity["node_ip"], f"rollout-engine{identity['engine']}", "rollout_idle")

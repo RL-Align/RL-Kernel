@@ -101,6 +101,7 @@ def verify_run(directory, *, warmup=0, measured=3):
 
     launch = read("launch.json")
     profile = load_profile(launch.get("profile", "M2F-1"))
+    record = launch.get("record_raw_data", False)
     rollout, actor_shape = profile["rollout"], profile["actor"]
     world = actor_shape["pp"] * actor_shape["dense_dp"]
     last_stage = world - actor_shape["dense_dp"]
@@ -123,7 +124,7 @@ def verify_run(directory, *, warmup=0, measured=3):
             for t in range(rollout["tp"])
         ]
         validate_readbacks(receipts, policy, rollout)
-        if any(r.get("gpu_memory_utilization") is None for r in receipts):
+        if record and any(r.get("gpu_memory_utilization") is None for r in receipts):
             raise ValueError("Rollout receipt lacks gpu_memory_utilization")
         for r in receipts:
             node, gpu = rollout["engine_rank_map"][r["engine"]][r["tp_rank"]]
@@ -146,11 +147,12 @@ def verify_run(directory, *, warmup=0, measured=3):
                 or not actor["changed_parameters"]
             ):
                 raise ValueError("ineffective or unverified native optimizer update")
-        if any(
-            not math.isfinite(a["grad_norm_before_clipping"]) or not a["timers"] for a in actors
-        ):
-            raise ValueError("missing gradient norm or timers in an Actor receipt")
-        validate_raw_records(root, profile, version, range(last_stage, world))
+        if record:
+            if any(
+                not math.isfinite(a["grad_norm_before_clipping"]) or not a["timers"] for a in actors
+            ):
+                raise ValueError("missing gradient norm or timers in an Actor receipt")
+            validate_raw_records(root, profile, version, range(last_stage, world))
         parity = [p for a in actors[last_stage:] for p in a["parity"]]
         if (
             any(not a["parity"] for a in actors[last_stage:])
@@ -188,7 +190,8 @@ def verify_run(directory, *, warmup=0, measured=3):
                 peak_allocated_bytes=max(peaks),
             )
         )
-    validate_hbm_samples(root, launch["node_ips"])
+    if record:
+        validate_hbm_samples(root, launch["node_ips"])
     selected = summaries[warmup : warmup + measured]
     return dict(
         status="RECEIPTS_VERIFIED",
