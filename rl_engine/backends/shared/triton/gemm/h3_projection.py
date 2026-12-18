@@ -226,6 +226,8 @@ def _launch(a, b, bias, out_dtype, a_t, b_t, config, *, ieee):
         BLOCK_K=config["BLOCK_K"],
         num_warps=config["num_warps"],
         num_stages=config["num_stages"],
+        # No multiply outside tl.dot: the flag changes no instruction, it guards later edits.
+        **({} if torch.version.hip is not None else {"enable_fp_fusion": False}),
     )
     return c
 

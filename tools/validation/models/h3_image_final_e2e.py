@@ -683,11 +683,15 @@ async def _vllm(args: argparse.Namespace) -> int:
                 keep_steps=True,
             ),
         )
-        await vt._rpc(
+        e2e_install = await vt._rpc(
             engine,
             "rlk_e2e_install",
             kwargs={"bundles": str(args.bundles), "profile_comm": world > 1},
         )
+        # the text encoder off cuDNN SDPA on every rank: its plan is chosen per process
+        sdp = [r.get("text_encoder_cudnn_sdp") for r in e2e_install]
+        if any(v is not False for v in sdp):
+            raise RuntimeError(f"the text encoder's cuDNN SDPA is not off on every rank: {sdp}")
         for k, (name, arm, rep) in enumerate(plan):
             inject = arm in e2e.R_ARMS
             if inject:
@@ -756,6 +760,7 @@ async def _vllm(args: argparse.Namespace) -> int:
             },
             "environment": env,
             "install": install,
+            "e2e_install": e2e_install,
             "binding": {k: v for k, v in lead.items() if k != "requests"},
         },
     )
@@ -877,6 +882,8 @@ def cmd_sglang(args: argparse.Namespace) -> int:
     )
     if args.text_encoder:
         kwargs["component_paths"] = {"text_encoder": str(args.text_encoder)}
+    if args.master_port is not None:
+        kwargs["master_port"] = args.master_port
     gen = DiffGenerator.from_pretrained(**kwargs)
     table = st.requests(args.root)
     plan = [
@@ -1532,6 +1539,14 @@ def main(argv: list[str] | None = None) -> int:
         help="serve only this repeat (one request per process with one fixture and one arm)",
     )
     s.add_argument("--tag", default="", help="names this process's serve folder and record")
+    s.add_argument(
+        "--master-port",
+        type=int,
+        default=None,
+        help="the worker's torch.distributed port (SGLang's default 30005); give processes that "
+        "start together distinct ports: SGLang checks the port when it parses the arguments and "
+        "binds it later, so two of them can both take the default and one fails with EADDRINUSE",
+    )
 
     r = sub.add_parser("replay")
     r.add_argument("--root", required=True, type=Path)

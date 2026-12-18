@@ -461,7 +461,7 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
             determinism_or_alignment_properties={
                 "algorithm": "fixed_fp32_gemm_canonical_parameter_vjp",
                 "forward_bias": "fp32_epilogue",
-                "direct_gemm_fp_fusion": "compiler_default",
+                "direct_gemm_fp_fusion": False,
                 "chunked_gemm_fp_fusion": False,
                 "tree_gemm_fp_fusion": False,
                 "leaf_loop_bound": "max_logical_leaf_length",
@@ -473,7 +473,7 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
                 "strict_observable": True,
                 "training_mode": "eager",
                 "parameter_gradient_order": "logical_key",
-                "reduction": "fixed_128_chunks_balanced_fp32_merge",
+                "reduction": "fixed_128_chunks_in_order_compensated_fp32_merge",
                 "dx_dw_tile": (128, 32, 32),
                 "dx_dw_num_warps": 4,
                 "dx_dw_register_allocation": "compiler_default",

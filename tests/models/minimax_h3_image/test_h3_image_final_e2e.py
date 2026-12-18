@@ -471,6 +471,28 @@ def test_vllm_hooks_inject_only_armed_r_requests_and_time_every_bucket(tmp_path,
     assert second["label"] == "R" and state.armed["inject"] is False
 
 
+def test_vllm_hooks_turn_the_text_encoders_cudnn_sdpa_off(tmp_path):
+    from rl_engine.validation.models import h3_image_e2e_vllm as ev
+
+    bundle, _ = _bundle("edit")
+    pipeline, _ = _fake_vllm_pipeline(bundle)
+    state = ev.E2EOmniState(str(tmp_path), profile_comm=False, world=1)
+    assert ev.text_encoder_cudnn_sdp(pipeline) is None  # nothing to switch without an encoder
+    assert ev.install_e2e(pipeline, state)
+
+    class Encoder:
+        def __init__(self):
+            self.cudnn_sdp = True  # what MiniMaxH3ImagePipeline sets by default
+
+    pipeline, _ = _fake_vllm_pipeline(bundle)
+    pipeline.text_encoder = Encoder()
+    assert ev.text_encoder_cudnn_sdp(pipeline) is True
+    restore = ev.install_e2e(pipeline, ev.E2EOmniState(str(tmp_path), False, 1))
+    assert ev.text_encoder_cudnn_sdp(pipeline) is False
+    (entry,) = [e for e in restore if e[0] is pipeline.text_encoder]
+    assert entry[1:] == ("cudnn_sdp", True)  # restored to the engine's own value
+
+
 def test_vllm_injection_refuses_another_request(tmp_path, monkeypatch):
     from rl_engine.validation.models import h3_image_e2e_vllm as ev
 
