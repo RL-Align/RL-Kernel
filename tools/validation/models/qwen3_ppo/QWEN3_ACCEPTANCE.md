@@ -114,7 +114,8 @@ comparison lists such scalars under `explained_scalars`.
 Gradients and scores keep their frozen bounds, and they are checked as before. BF16
 rows (cross-precision bounds) and parameters missing from the checkpoint, such as the critic's
 score head, keep the frozen bound only. Each comparison lists every tensor that used this path
-under `explained_updates`.
+under `explained_updates`, with its element counts: all elements, those over the frozen bound,
+those whose residual needs more than the two-ulp weight term, and those over the tolerance.
 
 Weight decay (`lr * weight_decay = 1e-7`) is about one FP32 ulp per step. Neither this rule nor
 the 1e-7 update floor can resolve it elementwise.

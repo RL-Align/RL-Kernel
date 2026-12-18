@@ -14,7 +14,12 @@ from tools.validation.models.qwen3_ppo.compare_fixed import (
     fp32_ulp,
     scalar_rounding,
 )
-from tools.validation.models.qwen3_ppo.fixed_contract import CONFIG, OPTIMIZER, write_tensor
+from tools.validation.models.qwen3_ppo.fixed_contract import (
+    CONFIG,
+    OPTIMIZER,
+    read_tensor,
+    write_tensor,
+)
 
 NAME = "model.layers.0.post_attention_layernorm.weight"
 NORMS = (76.9235, 74.1)
@@ -193,3 +198,30 @@ def test_checkpoint_weight_reads_the_index_and_skips_missing_names(tmp_path):
     )
     assert torch.equal(checkpoint_weight(tmp_path, NAME), w.double())
     assert checkpoint_weight(tmp_path, "score.weight") is None
+
+
+def test_explained_update_reports_element_counts(tmp_path):
+    """Each explained update says how many elements it covers, exceed the frozen bound, need the
+    step term and fail (review condition c on PR #548)."""
+    p0, grads = _setup(tmp_path)
+    left = _run(tmp_path / "left", p0, grads)
+    right = _run(tmp_path / "right", p0, _perturbed(grads))
+    difference = (
+        read_tensor(tmp_path / "right", right["artifacts"][f"0/update/{NAME}"]).double()
+        - read_tensor(tmp_path / "left", left["artifacts"][f"0/update/{NAME}"]).double()
+    ).abs()
+    bound = float(difference.median())
+    check = explained_update(
+        f"0/update/{NAME}",
+        p0.double(),
+        tmp_path / "left",
+        left,
+        tmp_path / "right",
+        right,
+        bound=bound,
+    )
+    assert check["passed"] and check["elements"] == p0.numel()
+    assert check["elements_over_bound"] == int((difference > bound).sum()) > 0
+    assert 0 <= check["elements_over_rounding"] <= check["elements"]
+    assert check["elements_over_tolerance"] == 0
+    assert _explain(tmp_path, p0, left, right, 0)["elements_over_bound"] is None

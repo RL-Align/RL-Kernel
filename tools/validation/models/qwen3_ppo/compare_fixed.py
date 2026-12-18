@@ -103,7 +103,7 @@ def adamw_directions(root, row, name, steps, *, magnitude=False):
     return out
 
 
-def explained_update(key, p0, left_root, left, right_root, right):
+def explained_update(key, p0, left_root, left, right_root, right, bound=None):
     """Return how far an update difference is from the AdamW step difference of its gradients.
 
     ``key`` is ``"<t>/update/<name>"`` and ``p0`` the parameter before the first update, which
@@ -113,7 +113,10 @@ def explained_update(key, p0, left_root, left, right_root, right):
     :data:`STEP_ROUNDING_ULPS` FP32 ulps of the largest of both runs' weights before and after
     the step, plus :data:`STEP_VALUE_ULPS` FP32 ulps of ``lr`` times the larger of both runs'
     direction magnitudes. Returns ``passed``, the worst element by residual over tolerance,
-    its residual in weight ulps and the largest residual-to-tolerance ratio.
+    its residual in weight ulps and the largest residual-to-tolerance ratio, plus element counts:
+    ``elements`` in the tensor, ``elements_over_bound`` whose difference exceeds ``bound`` (the
+    frozen bound, when given), ``elements_over_rounding`` whose residual exceeds the
+    :data:`STEP_ROUNDING_ULPS` term alone, and ``elements_over_tolerance``, which fail.
     """
     t, name = int(key.split("/", 1)[0]), key.split("/update/", 1)[1]
     lr, wd = OPTIMIZER["lr"], OPTIMIZER["weight_decay"]
@@ -137,8 +140,13 @@ def explained_update(key, p0, left_root, left, right_root, right):
     ulps = residual / fp32_ulp(largest)
     ratio = residual / (STEP_ROUNDING_ULPS * fp32_ulp(largest) + STEP_VALUE_ULPS * fp32_ulp(scale))
     worst = int(ratio.flatten().argmax())
+    difference = (u_right - u_left).abs()
     return dict(
         passed=bool((ratio <= 1).all()),
+        elements=residual.numel(),
+        elements_over_bound=None if bound is None else int((difference > bound).sum()),
+        elements_over_rounding=int((ulps > STEP_ROUNDING_ULPS).sum()),
+        elements_over_tolerance=int((ratio > 1).sum()),
         max_tolerance_ratio=float(ratio.flatten()[worst]),
         max_residual_ulps=float(ulps.flatten()[worst]),
         max_residual=float(residual.max()),
@@ -354,7 +362,8 @@ def main():
             p0 = checkpoint_weight(a.checkpoint, name.split("/update/", 1)[1])
             if p0 is None:
                 return None
-            return explained_update(name, p0, a.reference, left, a.other, right)
+            bound = contract["bounds"][name]["max_abs"]
+            return explained_update(name, p0, a.reference, left, a.other, right, bound=bound)
 
         failures, explained = assess(rows, contract["bounds"], explain)
         result.update(
