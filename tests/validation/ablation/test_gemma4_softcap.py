@@ -1,0 +1,555 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
+import importlib.util
+import json
+
+import pytest
+import torch
+
+from rl_engine.reference.activation.final_logit_softcap import NativeFinalLogitSoftcapOp
+from rl_engine.reference.logprob.batch_invariant_logp import NativeBatchInvariantLogpOp
+from rl_engine.validation.ablation.gemma4_overlay import gemma4_ablation_overlay
+from rl_engine.validation.ablation.gemma4_softcap import run_logit_softcap_ablation
+
+
+@pytest.fixture(
+    params=[
+        "cpu",
+        pytest.param(
+            "cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
+        ),
+    ]
+)
+def device(request):
+    return request.param
+
+
+def test_fixed_replay_detects_each_softcap_fault(device):
+    logits = torch.tensor([[45.0, -13.0, 0.25], [-35.0, 12.0, 3.0]], device=device)
+    targets = torch.tensor([1, 0], device=device)
+    original_logits, original_targets = logits.clone(), targets.clone()
+    report = run_logit_softcap_ablation(logits, targets)
+    arms = report["arms"]
+
+    specs = {
+        p["name"]: p
+        for p in gemma4_ablation_overlay()["gemma4"]["subprobes"]
+        if p["task"] == "ablation_logit_softcap"
+    }
+    assert {name: arm["probe"] for name, arm in arms.items()} == specs
+    assert report["observed"] is None
+    assert report["comparisons"] == {}
+    assert report["schema_version"] == "rlkernel.gemma4.softcap_ablation.v2"
+    assert report["repeat_control"]["first_drift"] is None
+    assert arms["softcap_batch_composition"]["control_passed"] is True
+    for name in ("softcap_disabled", "softcap_bf16_arithmetic", "softcap_after_logprob"):
+        assert arms[name]["control_passed"] is None
+        assert arms[name]["first_drift"] == "pre_lse_logits"
+        assert arms[name]["selected_score"]["bitwise_mismatch_count"] > 0
+        assert arms[name]["selected_score"]["first_mismatch_index"] == [0]
+
+    # Independent FP64 calculation for the two placement extremes.
+    x = logits.double()
+    cap = 30 * torch.tanh(x / 30)
+    ref = cap.gather(-1, targets[:, None]).squeeze(-1) - torch.logsumexp(cap, -1)
+    uncapped = x.gather(-1, targets[:, None]).squeeze(-1) - torch.logsumexp(x, -1)
+    misplaced = 30 * torch.tanh(uncapped / 30)
+    assert arms["softcap_disabled"]["selected_score"]["max_abs"] == pytest.approx(
+        (uncapped - ref).abs().max().item(), rel=1e-5, abs=1e-5
+    )
+    assert arms["softcap_after_logprob"]["selected_score"]["max_abs"] == pytest.approx(
+        (misplaced - ref).abs().max().item(), rel=1e-5, abs=1e-5
+    )
+    assert torch.equal(logits, original_logits) and torch.equal(targets, original_targets)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
+def test_registry_triton_softcap_ablation():
+    if importlib.util.find_spec("triton") is None:
+        pytest.skip("Triton not installed")
+    from rl_engine.backends.shared.triton.activation.final_logit_softcap import (
+        TritonFinalLogitSoftcapOp,
+    )
+    from rl_engine.backends.shared.triton.logprob.batch_invariant_logp import (
+        TritonBatchInvariantLogpOp,
+    )
+    from rl_engine.runtime.registry import kernel_registry
+
+    logits = torch.zeros((2, 262144), device="cuda", dtype=torch.bfloat16)
+    logits[0, 0], logits[0, 1] = 45.0, -13.0
+    logits[1, 0], logits[1, 1] = -35.0, 12.0
+    targets = torch.tensor([1, 0], device="cuda")
+    softcap = kernel_registry.get_op("final_logit_softcap", device=logits.device)
+    logprob = kernel_registry.get_op("batch_invariant_logp", device=logits.device)
+    assert isinstance(softcap, TritonFinalLogitSoftcapOp)
+    # Hopper may prefer the compiled batch-invariant SM90 implementation.
+    assert isinstance(logprob, TritonBatchInvariantLogpOp) or type(logprob).__name__ == (
+        "BatchInvariantLogpSM90Op"
+    )
+
+    reference = logprob(softcap(logits), targets)
+    disabled = logprob(logits.float(), targets)
+    misplaced = softcap(disabled)
+    bf16_logits = (30.0 * torch.tanh(logits / 30.0)).float()
+    bf16_reference = NativeFinalLogitSoftcapOp()(logits)
+    bf16_diff = (logprob(bf16_logits, targets) - logprob(bf16_reference, targets)).abs()
+    report = run_logit_softcap_ablation(logits, targets, use_registry=True)
+    native = run_logit_softcap_ablation(logits, targets)
+
+    assert report["arms"]["softcap_batch_composition"]["control_passed"] is True
+    expected = report["provenance"]["preferred_backend"]
+    actual = {"softcap": type(softcap).__name__, "logprob": type(logprob).__name__}
+    assert report["provenance"]["actual_backend"] == actual
+    assert report["provenance"]["fallback"] is (expected != actual)
+    assert report["reference_implementations"]["softcap"] == type(softcap).__name__
+    assert report["reference_implementations"]["logprob"] == type(logprob).__name__
+    assert report["arms"]["softcap_bf16_arithmetic"]["pre_lse_logits"] == (
+        native["arms"]["softcap_bf16_arithmetic"]["pre_lse_logits"]
+    )
+    assert report["repeat_control"]["selected_score"]["bitwise_mismatch_count"] == 0
+    assert report["arms"]["softcap_disabled"]["first_drift"] == "pre_lse_logits"
+    assert report["arms"]["softcap_disabled"]["selected_score"]["bitwise_mismatch_count"] == 2
+    assert report["arms"]["softcap_disabled"]["selected_score"]["max_abs"] == pytest.approx(
+        (disabled - reference).abs().max().item(), abs=1e-6
+    )
+    assert report["arms"]["softcap_bf16_arithmetic"]["selected_score"]["max_abs"] == pytest.approx(
+        bf16_diff.max().item(), abs=1e-6
+    )
+    assert report["arms"]["softcap_after_logprob"]["score_semantics"] == "unnormalized_score"
+    assert report["arms"]["softcap_after_logprob"]["selected_score"]["max_abs"] == pytest.approx(
+        (misplaced - reference).abs().max().item(), abs=1e-6
+    )
+    mask = torch.tensor([True, False], device="cuda")
+    masked_targets = torch.tensor([1, -999], device="cuda")
+    masked = run_logit_softcap_ablation(logits, masked_targets, active_mask=mask, use_registry=True)
+    assert masked["arms"]["softcap_disabled"]["selected_score"]["active_count"] == 1
+    assert masked["arms"]["softcap_disabled"]["selected_score"]["bitwise_mismatch_count"] == 1
+
+
+def test_active_mask_and_noncontiguous_rows(device):
+    logits = torch.tensor(
+        [[[45.0, -13.0], [12.0, -7.0]], [[8.0, 20.0], [-35.0, 1.0]]], device=device
+    ).transpose(0, 1)
+    targets = torch.tensor([[0, -999], [1, 0]], device=device)
+    mask = torch.tensor([[True, False], [False, True]], device=device)
+    report = run_logit_softcap_ablation(logits, targets, active_mask=mask)
+    assert report["provenance"]["active_rows"] == 2
+    assert report["arms"]["softcap_disabled"]["selected_score"]["active_count"] == 2
+    assert report["arms"]["softcap_disabled"]["pre_lse_logits"]["active_count"] == 4
+    assert report["arms"]["softcap_disabled"]["pre_lse_logits"]["first_mismatch_index"] == [0, 0, 0]
+    # The first active row selects its dominant token and both scores round to
+    # zero; the second active row is the first selected-score mismatch.
+    assert report["arms"]["softcap_disabled"]["selected_score"]["first_mismatch_index"] == [1, 1]
+
+
+def test_no_drift_is_not_forced_and_bitwise_zero_is_distinguished(device):
+    logits = torch.zeros((1, 1), device=device)
+    report = run_logit_softcap_ablation(logits, torch.zeros(1, device=device, dtype=torch.long))
+    assert all(arm["first_drift"] is None for arm in report["arms"].values())
+    assert report["arms"]["softcap_batch_composition"]["synthetic_peer"]
+    observed = run_logit_softcap_ablation(logits, observed={"capped_logits": -logits})["observed"]
+    assert observed["mismatches"] == {"pre_lse_logits": 1}
+    assert observed["pre_lse_logits"]["first_mismatch_index"] == [0, 0]
+    assert observed["pre_lse_logits"]["max_abs"] == 0
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_input_dtypes_and_repeated_report(dtype, device):
+    logits = torch.tensor([[45, 3, -5], [0, 10, -20]], dtype=dtype, device=device)
+    targets = torch.tensor([0, 2], device=device, dtype=torch.int32)
+    first = run_logit_softcap_ablation(logits, targets)
+    assert first == run_logit_softcap_ablation(logits, targets)
+    assert first["provenance"]["input_dtype"] == str(dtype)
+    assert first["repeat_control"]["selected_score"]["bitwise_mismatch_count"] == 0
+    assert first["arms"]["softcap_bf16_arithmetic"]["comparison_input_dtype"] == "torch.bfloat16"
+    assert first["arms"]["softcap_bf16_arithmetic"]["input_quantized_for_comparison"] == (
+        dtype != torch.bfloat16
+    )
+
+
+def test_bf16_arithmetic_uses_the_same_quantized_input_for_both_paths(device):
+    # These FP32 values change on conversion to BF16, exposing a comparison
+    # that accidentally includes input quantization in the arithmetic arm.
+    logits = torch.tensor([[45.13, -13.06, 0.251]], device=device)
+    target = torch.tensor([1], device=device)
+    arm = run_logit_softcap_ablation(logits, target)["arms"]["softcap_bf16_arithmetic"]
+    common = logits.to(torch.bfloat16)
+    # Independently spell out each declared rounding boundary.
+    scaled = (common.float() / 30.0).to(torch.bfloat16)
+    activation = torch.tanh(scaled.float()).to(torch.bfloat16)
+    low = (activation.float() * 30.0).to(torch.bfloat16).float()
+    gold = (30.0 * torch.tanh(common.double() / 30.0)).float()
+    expected_max = (low - gold).abs().max().item()
+    assert arm["pre_lse_logits"]["max_abs"] == pytest.approx(expected_max, abs=1e-5)
+    low_score = low.double()[0, 1] - torch.logsumexp(low.double()[0], dim=0)
+    gold_score = gold.double()[0, 1] - torch.logsumexp(gold.double()[0], dim=0)
+    assert arm["selected_score"]["max_abs"] == pytest.approx(
+        (low_score - gold_score).abs().item(), abs=1e-5
+    )
+    assert arm["input_quantized_for_comparison"]
+
+
+def test_ablation_ignores_nonfinite_inactive_rows(device):
+    logits = torch.tensor([[45.0, -13.0], [float("nan"), float("inf")]], device=device)
+    targets = torch.tensor([1, -100], device=device)
+    mask = torch.tensor([True, False], device=device)
+    report = run_logit_softcap_ablation(logits, targets, active_mask=mask)
+    assert report["provenance"]["active_rows"] == 1
+    assert report["repeat_control"]["first_drift"] is None
+    json.dumps(report, allow_nan=False)
+
+
+@pytest.mark.parametrize("vocab", [257, 262144])
+def test_vocab_tail_and_batch_placement_invariance(device, vocab):
+    logits = torch.zeros((2, vocab), dtype=torch.bfloat16, device=device)
+    logits[0, 0], logits[0, -1] = 45.0, -13.0
+    logits[1, 0], logits[1, -1] = -35.0, 12.0
+    targets = torch.tensor([vocab - 1, 0], device=device)
+    report = run_logit_softcap_ablation(logits, targets)
+    assert report["repeat_control"]["selected_score"]["bitwise_mismatch_count"] == 0
+    assert report["arms"]["softcap_disabled"]["selected_score"]["bitwise_mismatch_count"] == 2
+
+    control = report["arms"]["softcap_batch_composition"]
+    assert control["control_passed"] is True
+    assert control["mismatches"] == {"pre_lse_logits": 0, "selected_score": 0}
+    assert not control["synthetic_peer"]
+    assert control["selected_score"]["active_count"] == 2
+
+
+def test_batch_dependent_score_passes_repeat_but_fails_c1(monkeypatch, device):
+    original = NativeBatchInvariantLogpOp.__call__
+
+    def bad_logprob(self, logits, targets):
+        result = original(self, logits, targets)
+        if targets.numel() > 1:
+            result[1, 0] = torch.nextafter(result[1, 0], result.new_tensor(torch.inf))
+        return result
+
+    monkeypatch.setattr(NativeBatchInvariantLogpOp, "__call__", bad_logprob)
+    logits = torch.zeros(2, 2, 3, device=device)
+    ids = torch.tensor([[0, -1], [1, -1]], device=device)
+    report = run_logit_softcap_ablation(logits, ids, active_mask=ids >= 0)
+    assert report["repeat_control"]["first_drift"] is None
+    control = report["arms"]["softcap_batch_composition"]
+    assert control["control_passed"] is False
+    assert control["first_drift"] == "selected_score"
+    assert control["mismatches"] == {"pre_lse_logits": 0, "selected_score": 1}
+    assert control["selected_score"]["first_mismatch_index"] == [1, 0]
+    # The unmodified score is -log(3), so one ULP is exactly 2**-23.
+    assert control["selected_score"]["max_abs"] == 2**-23
+
+
+def test_single_active_row_gets_a_peer_and_changes_position(monkeypatch):
+    original = NativeFinalLogitSoftcapOp.forward
+
+    def bad_softcap(self, x):
+        result = original(self, x)
+        if x.shape[0] > 1:
+            result[-1, 0] = -0.0
+        return result
+
+    monkeypatch.setattr(NativeFinalLogitSoftcapOp, "forward", bad_softcap)
+    report = run_logit_softcap_ablation(torch.zeros(1, 3))
+    control = report["arms"]["softcap_batch_composition"]
+    assert control["synthetic_peer"] and control["batch_rows"] == 2
+    assert control["control_passed"] is False
+    assert control["mismatches"] == {"pre_lse_logits": 1}
+    assert control["first_drift"] == "pre_lse_logits"
+    assert "softcap_after_logprob" not in report["arms"]
+    assert report["scope"] == "softcap_only"
+    assert "logprob" not in report["reference_implementations"]
+
+
+def test_runtime_captures_are_separate_and_masked():
+    logits = torch.tensor([[45.0, -13.0], [-35.0, 12.0]])
+    targets = torch.tensor([1, 0])
+    capped = NativeFinalLogitSoftcapOp()(logits)
+    scores = NativeBatchInvariantLogpOp()(capped, targets)
+    scores[1] += 1
+    report = run_logit_softcap_ablation(
+        logits, targets, observed={"capped_logits": capped, "logprob": scores}
+    )
+    assert report["observed"]["mismatches"] == {"pre_lse_logits": 0, "selected_score": 1}
+    assert report["observed"]["first_drift"] == "selected_score"
+    assert report["observed"]["selected_score"]["first_mismatch_index"] == [1]
+    assert report["arms"] == run_logit_softcap_ablation(logits, targets)["arms"]
+    scores[1] = torch.nan
+    masked = run_logit_softcap_ablation(
+        logits, targets, active_mask=targets > 0, observed={"logprob": scores}
+    )
+    assert masked["observed"]["mismatches"] == {"selected_score": 0}
+    json.dumps(masked, allow_nan=False)
+
+
+def test_registry_fallback_compares_actual_and_preferred(monkeypatch):
+    from rl_engine.runtime.registry import OpBackend, kernel_registry
+
+    logits, targets = torch.ones(1, 3), torch.tensor([0])
+    normal = run_logit_softcap_ablation(logits, targets, use_registry=True)
+    assert normal["provenance"]["fallback"] is False
+    # Simulate an unavailable first choice without importing GPU modules.
+    monkeypatch.setitem(
+        kernel_registry._priority_map["cpu"],
+        "final_logit_softcap",
+        [OpBackend.TRITON_FINAL_LOGIT_SOFTCAP, OpBackend.PYTORCH_NATIVE_FINAL_LOGIT_SOFTCAP],
+    )
+    monkeypatch.setattr(kernel_registry, "_instance_cache", {})
+    monkeypatch.setattr(kernel_registry, "_failed_backends", {"TRITON_FINAL_LOGIT_SOFTCAP"})
+    route = run_logit_softcap_ablation(logits, targets, use_registry=True)["provenance"]
+    assert route["preferred_backend"]["softcap"] == "TritonFinalLogitSoftcapOp"
+    assert route["actual_backend"]["softcap"] == "NativeFinalLogitSoftcapOp"
+    assert route["fallback"] is True
+
+
+def test_invalid_inputs_are_rejected():
+    logits = torch.ones((2, 3))
+    targets = torch.tensor([0, 1])
+    with pytest.raises(ValueError, match="target_ids must"):
+        run_logit_softcap_ablation(logits, targets.float())
+    with pytest.raises(ValueError, match="within the vocabulary"):
+        run_logit_softcap_ablation(logits, torch.tensor([0, 3]))
+    with pytest.raises(ValueError, match="at least one"):
+        run_logit_softcap_ablation(logits, targets, active_mask=torch.zeros(2, dtype=torch.bool))
+    with pytest.raises(ValueError, match="finite"):
+        run_logit_softcap_ablation(logits * float("nan"), targets)
+    with pytest.raises(ValueError, match="active_mask"):
+        run_logit_softcap_ablation(logits, targets, active_mask=torch.ones(2))
+    with pytest.raises(ValueError, match="requires target_ids"):
+        run_logit_softcap_ablation(logits, observed={"logprob": torch.zeros(2)})
+    with pytest.raises(ValueError, match="pre_lse_logits"):
+        run_logit_softcap_ablation(logits, observed={"capped_logits": logits.bfloat16()})
+    with pytest.raises(ValueError, match="selected_score"):
+        run_logit_softcap_ablation(logits, targets, observed={"logprob": torch.zeros(2, 1)})
+    with pytest.raises(ValueError, match="non-finite"):
+        run_logit_softcap_ablation(logits, observed={"capped_logits": logits * torch.nan})
+
+
+def test_only_runs_requested_paths(monkeypatch):
+    from rl_engine.runtime.registry import kernel_registry
+
+    x, ids = torch.tensor([[2.0, 36.0]]), torch.tensor([0])
+    calls = []
+
+    def get_op(name, device):
+        calls.append(name)
+        assert name == "final_logit_softcap"
+        return NativeFinalLogitSoftcapOp()
+
+    monkeypatch.setattr(kernel_registry, "get_op", get_op)
+    report = run_logit_softcap_ablation(
+        x, ids, use_registry=True, observed={"capped_logits": x}, only=["observed"]
+    )
+    assert calls == ["final_logit_softcap"]
+    assert report["observed"]["first_drift"] == "pre_lse_logits"
+    assert report["arms"] == {} and report["repeat_control"] is None
+    assert "logprob" not in report["provenance"]["actual_backend"]
+    calls.clear()
+    report = run_logit_softcap_ablation(x, use_registry=True, only=["softcap_bf16_arithmetic"])
+    assert calls == []  # The arithmetic pair always uses PyTorch softcap.
+    assert list(report["arms"]) == ["softcap_bf16_arithmetic"]
+    assert report["repeat_control"] is None
+
+
+def test_selecting_one_probe_reproduces_its_full_report(device):
+    x = torch.tensor([[20.0, 1.1], [-30.0, -40.1]], device=device)
+    ids = torch.tensor([1, 0], device=device)
+    full = run_logit_softcap_ablation(x, ids)
+    for name, expected in full["arms"].items():
+        result = run_logit_softcap_ablation(x, ids, only=[name])
+        assert result["arms"] == {name: expected}
+        assert result["repeat_control"] is None
+    repeat = run_logit_softcap_ablation(x, ids, only=["repeat_control"])
+    assert repeat["repeat_control"] == full["repeat_control"] and repeat["arms"] == {}
+
+
+@pytest.mark.parametrize(
+    "only",
+    [
+        [],
+        "observed",
+        ["unknown"],
+        ["repeat_control", "repeat_control"],
+        ["softcap_after_logprob"],
+        ["observed"],
+        ["C2"],
+    ],
+)
+def test_only_rejects_ambiguous_unknown_or_unavailable_checks(only):
+    with pytest.raises(ValueError, match="only|missing inputs"):
+        run_logit_softcap_ablation(torch.zeros(1, 2), only=only)
+
+
+def _pairs(capture):
+    return {
+        "C0": {
+            "baseline": dict(capture, ownership_id="same-heads", partition_id="plan-a"),
+            "repartitioned": dict(capture, ownership_id="same-heads", partition_id="plan-b"),
+        },
+        "C1": {"alone": dict(capture, batch_size=1), "batch": dict(capture, batch_size=3)},
+        "C2": {"prefill": dict(capture, query_count=8), "decode": dict(capture, query_count=1)},
+    }
+
+
+def _tail(device="cpu"):
+    raw = torch.tensor([[45.0, -13.0, 0.0]], dtype=torch.bfloat16, device=device)
+    ids = torch.tensor([1], device=device)
+    capped = NativeFinalLogitSoftcapOp()(raw)
+    return dict(
+        replay_id="weights-and-history",
+        sample_id=4,
+        position=7,
+        target_ids=ids,
+        raw_logits=raw,
+        capped_logits=capped,
+        logprob=NativeBatchInvariantLogpOp()(capped, ids),
+    )
+
+
+def test_external_pairs_are_separate_from_local_arms_and_observed(device):
+    tail = _tail(device)
+    pairs = _pairs(tail)
+    pairs["C0"]["repartitioned"]["raw_logits"] = -tail["raw_logits"]
+    pairs["C1"]["batch"]["capped_logits"] = tail["raw_logits"].float()
+    pairs["C2"]["decode"]["logprob"] = tail["logprob"] + 1
+    report = run_logit_softcap_ablation(
+        tail["raw_logits"],
+        tail["target_ids"],
+        observed={"logprob": tail["logprob"], "capped_logits": tail["capped_logits"]},
+        comparisons=pairs,
+    )
+    assert report["arms"]["softcap_batch_composition"]["control_passed"] is True
+    assert report["observed"]["first_drift"] is None
+    checks = report["comparisons"]
+    assert checks["C0"]["first_drift"] == "raw_logits"
+    assert checks["C1"]["first_drift"] == "pre_lse_logits"
+    assert checks["C2"]["first_drift"] == "selected_score"
+    assert checks["C2"]["mismatches"] == {"raw_logits": 0, "pre_lse_logits": 0, "selected_score": 1}
+    for check in checks.values():
+        assert check["bitwise_equal"] is False
+        assert "probe" not in check and "control_passed" not in check
+    json.dumps(report, allow_nan=False)
+
+
+def test_pair_only_checks_partial_coverage_without_running_operators(monkeypatch):
+    tail = _tail()
+    del tail["raw_logits"], tail["capped_logits"]
+    pairs = _pairs(tail)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("unexpected local replay")
+
+    monkeypatch.setattr(NativeFinalLogitSoftcapOp, "forward", unexpected)
+    monkeypatch.setattr(NativeBatchInvariantLogpOp, "__call__", unexpected)
+    report = run_logit_softcap_ablation(comparisons=pairs)
+    assert report["scope"] == "captured_pairs_only"
+    assert not report["arms"] and "provenance" not in report
+    for check in report["comparisons"].values():
+        assert check["bitwise_equal"] is True
+        assert check["mismatches"] == {"selected_score": 0}
+    c2 = run_logit_softcap_ablation(comparisons=pairs, only=["C2"])
+    assert list(c2["comparisons"]) == ["C2"]
+
+
+@pytest.mark.parametrize(
+    "row,side,key,value,reason",
+    [
+        ("C0", "baseline", "partition_id", "plan-b", "partition_id"),
+        ("C0", "baseline", "ownership_id", "other-heads", "ownership_id"),
+        ("C1", "batch", "batch_size", 1, "batch_size"),
+        ("C2", "prefill", "query_count", 1, "query_count"),
+        ("C2", "decode", "query_count", 2, "query_count"),
+        ("C2", "decode", "replay_id", "other-state", "replay_id"),
+        ("C2", "decode", "sample_id", 5, "sample_id"),
+        ("C2", "decode", "position", 6, "position"),
+        ("C2", "decode", "target_ids", torch.tensor([0]), "target_ids"),
+        ("C2", "decode", "raw_logits", torch.ones(1, 3), "raw_logits"),
+        ("C2", "decode", "capped_logits", torch.ones(2, 3), "capped_logits"),
+        ("C2", "decode", "logprob", torch.tensor([torch.inf]), "non-finite"),
+    ],
+)
+def test_incomparable_captures_are_rejected(row, side, key, value, reason):
+    pairs = _pairs(_tail())
+    pairs[row][side][key] = value
+    with pytest.raises(ValueError, match=reason):
+        run_logit_softcap_ablation(comparisons={row: pairs[row]})
+
+
+def test_rejects_incomplete_or_misspelled_captures():
+    with pytest.raises(ValueError, match="provide logits"):
+        run_logit_softcap_ablation()
+    with pytest.raises(ValueError, match="require logits"):
+        run_logit_softcap_ablation(observed={"logprob": torch.ones(1)})
+    with pytest.raises(ValueError, match="observed"):
+        run_logit_softcap_ablation(torch.ones(1, 2), observed={"logprobs": torch.ones(1)})
+    with pytest.raises(ValueError, match="comparisons"):
+        run_logit_softcap_ablation(comparisons={"C3": {}})
+    pairs = _pairs(_tail())
+    del pairs["C2"]["decode"]["raw_logits"]
+    with pytest.raises(ValueError, match="identical capture fields"):
+        run_logit_softcap_ablation(comparisons=pairs)
+    del pairs["C2"]["decode"]
+    with pytest.raises(ValueError, match="prefill and decode"):
+        run_logit_softcap_ablation(comparisons=pairs)
+
+
+def test_scores_require_matching_targets_but_logits_do_not():
+    tail = _tail()
+    del tail["target_ids"]
+    with pytest.raises(ValueError, match="logprob requires target_ids"):
+        run_logit_softcap_ablation(comparisons=_pairs(tail))
+    tail["target_ids"] = torch.tensor([3])
+    with pytest.raises(ValueError, match="outside vocabulary"):
+        run_logit_softcap_ablation(comparisons=_pairs(tail))
+    del tail["logprob"], tail["target_ids"]
+    comparisons = run_logit_softcap_ablation(comparisons=_pairs(tail))["comparisons"]
+    assert comparisons["C2"]["mismatches"] == {"raw_logits": 0, "pre_lse_logits": 0}
+
+
+def test_capture_order_and_signed_zero_survive_bf16_raw_inputs():
+    tail = _tail()
+    tail["raw_logits"] = tail.pop("raw_logits")  # Deliberately last in insertion order.
+    pairs = _pairs(tail)
+    decode = pairs["C2"]["decode"]
+    decode["raw_logits"] = tail["raw_logits"].clone()
+    decode["raw_logits"][0, -1] = -0.0
+    decode["logprob"] = tail["logprob"] + 1
+    result = run_logit_softcap_ablation(comparisons=pairs, only=["C2"])["comparisons"]["C2"]
+    assert result["first_drift"] == "raw_logits"
+    assert result["raw_logits"]["first_mismatch_index"] == [0, 2]
+    assert result["raw_logits"]["max_abs"] == 0
+    assert result["mismatches"] == {"raw_logits": 1, "pre_lse_logits": 0, "selected_score": 1}
+
+
+def test_bf16_input_overflow_is_not_hidden_by_tanh_saturation():
+    logits = torch.full((1, 2), torch.finfo(torch.float32).max)
+    with pytest.raises(ValueError, match="overflow"):
+        run_logit_softcap_ablation(logits, only=["softcap_bf16_arithmetic"])
+    assert (
+        run_logit_softcap_ablation(logits, only=["repeat_control"])["repeat_control"]["first_drift"]
+        is None
+    )
+
+
+def test_external_capture_cannot_make_an_unserializable_report():
+    logits = torch.zeros(2, 1)
+    scores = torch.full((2,), torch.finfo(torch.float32).max)
+    with pytest.raises(ValueError, match="non-finite"):
+        run_logit_softcap_ablation(
+            logits,
+            torch.zeros(2, dtype=torch.long),
+            observed={"logprob": scores},
+            only=["observed"],
+        )
+
+
+def test_c1_rejects_a_broadcastable_but_truncated_kernel_output(monkeypatch):
+    original = NativeFinalLogitSoftcapOp.forward
+
+    def truncated(self, x):
+        result = original(self, x)
+        return result[:, :1] if len(x) == 1 else result
+
+    monkeypatch.setattr(NativeFinalLogitSoftcapOp, "forward", truncated)
+    with pytest.raises(ValueError, match="aligned FP32"):
+        run_logit_softcap_ablation(torch.zeros(2, 3), only=["softcap_batch_composition"])
