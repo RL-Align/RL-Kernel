@@ -17,5 +17,5 @@ outside that allocator. The figure labels these as operator measurements.
 
     python -m tools.validation.kimi_k31_h100_perf /tmp/h100-new.json /tmp/h100-new.png
 
-[Raw samples](../../reports/kimi-k31-h100/performance/raw.json) ·
+[Latency, throughput and memory table](../../reports/kimi-k31-h100/performance/raw-table.md) ·
 [Latency, throughput, speedup and memory figure](../../reports/kimi-k31-h100/performance/h100.png)
