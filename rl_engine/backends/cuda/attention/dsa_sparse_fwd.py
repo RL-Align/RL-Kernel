@@ -1,17 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""SM90 FlashMLA + native CUDA backend for Kimi-K3.1 DSA sparse attention forward.
+"""SM90/SM100 FlashMLA + native CUDA backend for Kimi-K3.1 DSA sparse attention forward.
 
 Execution pipeline (strict WS1 / RFC #924 Item 17):
-  1. Fail-closed capability checks: SM90 + pinned ``flash_mla`` + compiled ``rl_engine._C``.
+  1. Fail-closed capability checks: SM90/SM100 + pinned ``flash_mla`` + compiled ``rl_engine._C``.
   2. Ascending logical canonicalization (``kimi_k31_dsa_canonicalize_indices``) with exact
      ``topk_lengths`` and optional zero-copy physical-slot translation (post-sort, so physical
      block shuffling never perturbs reduction order).
   3. Zero-copy flat paged BF16 view (``gather_mode="auto"`` / ``"zero_copy"``) or exact bit-copy
      vectorized BF16 gather (``kimi_k31_dsa_gather_kv``) for strided/oversized KV caches or
      ``gather_mode="explicit_gather"``.
-  4. Exact query head zero-padding to FlashMLA's ``{64, 128}`` head bucket (``kimi_k31_dsa_pad_q``).
+  4. Exact query head zero-padding to the profile's FlashMLA head bucket (``{64, 128}`` on SM90;
+     unified ``128`` on SM100 for full ``TP=1..16`` bit equality) via ``kimi_k31_dsa_pad_q``.
   5. Pinned ``flash_mla_sparse_fwd`` with ``d_v=512``, ``attn_sink=None``, ``topk_length=lengths``,
      returning BF16 ``out [T_q, H, 512]`` and FP32 natural-log ``lse [T_q, H]``.
 """
@@ -29,6 +30,7 @@ from torch import Tensor
 
 from rl_engine.contracts.operators.dsa_sparse_attn import (
     DSA_SPARSE_FWD_SM90_PROFILE,
+    DSA_SPARSE_FWD_SM100_PROFILE,
     DSA_SPARSE_INDEX_ALIGN,
     DSA_SPARSE_INT32_MAX,
     DSA_SPARSE_VALID_GATHER_MODES,
@@ -447,14 +449,15 @@ def _run_flashmla_core(
 def _make_provenance(
     *,
     contract: DSASparseAttnContract,
+    backend_id: str,
     cap: Any,
     gather_mode_requested: str,
     gather_mode_actual: str,
 ) -> DSASparseAttnProvenance:
     return DSASparseAttnProvenance(
         profile=contract.profile,
-        requested_backend=DSA_SPARSE_FWD_SM90_PROFILE,
-        actual_backend=DSA_SPARSE_FWD_SM90_PROFILE,
+        requested_backend=backend_id,
+        actual_backend=backend_id,
         flashmla_version=cap.version,
         device_capability=cap.device_capability,
         gather_mode_requested=gather_mode_requested,
@@ -472,28 +475,31 @@ def _make_provenance(
     )
 
 
-def dsa_sparse_attention_fwd_sm90(
+def _dsa_sparse_attention_fwd_flashmla(
     q: Tensor,
     kv: Tensor,
     indices: Tensor,
     *,
     contract: DSASparseAttnContract,
+    expected_profile: str,
+    expected_major: int,
     seq_starts: Tensor | None = None,
     check_indices: bool = True,
     return_aux: bool = False,
     buffers: DSADecodeBuffers | None = None,
 ) -> tuple[Tensor, Tensor] | tuple[Tensor, Tensor, DSASparseAttnAux]:
-    """Strict SM90 FlashMLA packed sparse attention forward."""
+    """Strict SM90/SM100 FlashMLA packed sparse attention forward."""
+    arch_label = f"SM{expected_major}0"
     check_forward_only_grad(q, kv, indices)
-    if contract.profile != DSA_SPARSE_FWD_SM90_PROFILE:
+    if contract.profile != expected_profile:
         raise ValueError(
-            f"SM90 backend requires contract.profile == {DSA_SPARSE_FWD_SM90_PROFILE!r}, "
+            f"{arch_label} backend requires contract.profile == {expected_profile!r}, "
             f"got {contract.profile!r}"
         )
     if not q.is_cuda:
-        raise ValueError(f"SM90 backend requires CUDA tensors, got {q.device}")
+        raise ValueError(f"{arch_label} backend requires CUDA tensors, got {q.device}")
 
-    fm, cap = require_flashmla(q.device)
+    fm, cap = require_flashmla(q.device, supported_majors=(expected_major,))
     _ext()  # Fail closed if CUDA helper symbols were not compiled.
 
     kv3 = contract.validate_packed(
@@ -539,6 +545,7 @@ def dsa_sparse_attention_fwd_sm90(
         max_logits=max_logits,
         provenance=_make_provenance(
             contract=contract,
+            backend_id=expected_profile,
             cap=cap,
             gather_mode_requested="packed",
             gather_mode_actual="packed",
@@ -547,7 +554,7 @@ def dsa_sparse_attention_fwd_sm90(
     return out, lse, aux
 
 
-def dsa_sparse_attention_paged_fwd_sm90(
+def _dsa_sparse_attention_paged_fwd_flashmla(
     q: Tensor,
     kv_cache: Tensor,
     block_table: Tensor,
@@ -555,22 +562,20 @@ def dsa_sparse_attention_paged_fwd_sm90(
     local_indices: Tensor,
     *,
     contract: DSASparseAttnContract,
+    expected_profile: str,
+    expected_major: int,
     seq_lens: Tensor | None = None,
     gather_mode: str = "auto",
     check_indices: bool = True,
     return_aux: bool = False,
     buffers: DSADecodeBuffers | None = None,
 ) -> tuple[Tensor, Tensor] | tuple[Tensor, Tensor, DSASparseAttnAux]:
-    """Strict SM90 FlashMLA paged sparse attention forward (zero-copy default, explicit fallback).
-
-    Both ``gather_mode="zero_copy"`` and ``gather_mode="explicit_gather"`` sort logical key
-    positions strictly ascending BEFORE physical block translation and feed FlashMLA the exact
-    same sequence of BF16 KV rows, guaranteeing bitwise parity with packed prefill.
-    """
+    """Strict SM90/SM100 FlashMLA paged sparse attention forward."""
+    arch_label = f"SM{expected_major}0"
     check_forward_only_grad(q, kv_cache, local_indices)
-    if contract.profile != DSA_SPARSE_FWD_SM90_PROFILE:
+    if contract.profile != expected_profile:
         raise ValueError(
-            f"SM90 backend requires contract.profile == {DSA_SPARSE_FWD_SM90_PROFILE!r}, "
+            f"{arch_label} backend requires contract.profile == {expected_profile!r}, "
             f"got {contract.profile!r}"
         )
     if gather_mode not in DSA_SPARSE_VALID_GATHER_MODES:
@@ -579,9 +584,9 @@ def dsa_sparse_attention_paged_fwd_sm90(
             f"got {gather_mode!r}"
         )
     if not q.is_cuda:
-        raise ValueError(f"SM90 backend requires CUDA tensors, got {q.device}")
+        raise ValueError(f"{arch_label} backend requires CUDA tensors, got {q.device}")
 
-    fm, cap = require_flashmla(q.device)
+    fm, cap = require_flashmla(q.device, supported_majors=(expected_major,))
     _ext()  # Fail closed if CUDA helper symbols were not compiled.
 
     kv4 = contract.validate_paged(
@@ -696,6 +701,7 @@ def dsa_sparse_attention_paged_fwd_sm90(
         max_logits=max_logits,
         provenance=_make_provenance(
             contract=contract,
+            backend_id=expected_profile,
             cap=cap,
             gather_mode_requested=gather_mode,
             gather_mode_actual=actual_mode,
@@ -704,6 +710,122 @@ def dsa_sparse_attention_paged_fwd_sm90(
         compact_indices=compact_idx_out,
     )
     return out, lse, aux
+
+
+def dsa_sparse_attention_fwd_sm90(
+    q: Tensor,
+    kv: Tensor,
+    indices: Tensor,
+    *,
+    contract: DSASparseAttnContract,
+    seq_starts: Tensor | None = None,
+    check_indices: bool = True,
+    return_aux: bool = False,
+    buffers: DSADecodeBuffers | None = None,
+) -> tuple[Tensor, Tensor] | tuple[Tensor, Tensor, DSASparseAttnAux]:
+    """Strict SM90 FlashMLA packed sparse attention forward."""
+    return _dsa_sparse_attention_fwd_flashmla(
+        q,
+        kv,
+        indices,
+        contract=contract,
+        expected_profile=DSA_SPARSE_FWD_SM90_PROFILE,
+        expected_major=9,
+        seq_starts=seq_starts,
+        check_indices=check_indices,
+        return_aux=return_aux,
+        buffers=buffers,
+    )
+
+
+def dsa_sparse_attention_paged_fwd_sm90(
+    q: Tensor,
+    kv_cache: Tensor,
+    block_table: Tensor,
+    token_req: Tensor,
+    local_indices: Tensor,
+    *,
+    contract: DSASparseAttnContract,
+    seq_lens: Tensor | None = None,
+    gather_mode: str = "auto",
+    check_indices: bool = True,
+    return_aux: bool = False,
+    buffers: DSADecodeBuffers | None = None,
+) -> tuple[Tensor, Tensor] | tuple[Tensor, Tensor, DSASparseAttnAux]:
+    """Strict SM90 FlashMLA paged sparse attention forward (zero-copy default)."""
+    return _dsa_sparse_attention_paged_fwd_flashmla(
+        q,
+        kv_cache,
+        block_table,
+        token_req,
+        local_indices,
+        contract=contract,
+        expected_profile=DSA_SPARSE_FWD_SM90_PROFILE,
+        expected_major=9,
+        seq_lens=seq_lens,
+        gather_mode=gather_mode,
+        check_indices=check_indices,
+        return_aux=return_aux,
+        buffers=buffers,
+    )
+
+
+def dsa_sparse_attention_fwd_sm100(
+    q: Tensor,
+    kv: Tensor,
+    indices: Tensor,
+    *,
+    contract: DSASparseAttnContract,
+    seq_starts: Tensor | None = None,
+    check_indices: bool = True,
+    return_aux: bool = False,
+    buffers: DSADecodeBuffers | None = None,
+) -> tuple[Tensor, Tensor] | tuple[Tensor, Tensor, DSASparseAttnAux]:
+    """Strict SM100 (Blackwell B100/B200) FlashMLA packed sparse attention forward."""
+    return _dsa_sparse_attention_fwd_flashmla(
+        q,
+        kv,
+        indices,
+        contract=contract,
+        expected_profile=DSA_SPARSE_FWD_SM100_PROFILE,
+        expected_major=10,
+        seq_starts=seq_starts,
+        check_indices=check_indices,
+        return_aux=return_aux,
+        buffers=buffers,
+    )
+
+
+def dsa_sparse_attention_paged_fwd_sm100(
+    q: Tensor,
+    kv_cache: Tensor,
+    block_table: Tensor,
+    token_req: Tensor,
+    local_indices: Tensor,
+    *,
+    contract: DSASparseAttnContract,
+    seq_lens: Tensor | None = None,
+    gather_mode: str = "auto",
+    check_indices: bool = True,
+    return_aux: bool = False,
+    buffers: DSADecodeBuffers | None = None,
+) -> tuple[Tensor, Tensor] | tuple[Tensor, Tensor, DSASparseAttnAux]:
+    """Strict SM100 (Blackwell B100/B200) FlashMLA paged sparse attention forward."""
+    return _dsa_sparse_attention_paged_fwd_flashmla(
+        q,
+        kv_cache,
+        block_table,
+        token_req,
+        local_indices,
+        contract=contract,
+        expected_profile=DSA_SPARSE_FWD_SM100_PROFILE,
+        expected_major=10,
+        seq_lens=seq_lens,
+        gather_mode=gather_mode,
+        check_indices=check_indices,
+        return_aux=return_aux,
+        buffers=buffers,
+    )
 
 
 class DSASparseAttnSM90Op:
@@ -766,12 +888,75 @@ class DSASparseAttnSM90Op:
     __call__ = forward
 
 
+class DSASparseAttnSM100Op:
+    """Semantic-registry callable wrapper for the strict SM100 FlashMLA DSA forward backend."""
+
+    backend_id = DSA_SPARSE_FWD_SM100_PROFILE
+
+    def forward(
+        self,
+        q: Tensor,
+        kv: Tensor,
+        indices: Tensor,
+        *,
+        contract: DSASparseAttnContract,
+        seq_starts: Tensor | None = None,
+        check_indices: bool = True,
+        return_aux: bool = False,
+        buffers: DSADecodeBuffers | None = None,
+    ) -> tuple[Tensor, Tensor] | tuple[Tensor, Tensor, DSASparseAttnAux]:
+        return dsa_sparse_attention_fwd_sm100(
+            q,
+            kv,
+            indices,
+            contract=contract,
+            seq_starts=seq_starts,
+            check_indices=check_indices,
+            return_aux=return_aux,
+            buffers=buffers,
+        )
+
+    def forward_paged(
+        self,
+        q: Tensor,
+        kv_cache: Tensor,
+        block_table: Tensor,
+        token_req: Tensor,
+        local_indices: Tensor,
+        *,
+        contract: DSASparseAttnContract,
+        seq_lens: Tensor | None = None,
+        gather_mode: str = "auto",
+        check_indices: bool = True,
+        return_aux: bool = False,
+        buffers: DSADecodeBuffers | None = None,
+    ) -> tuple[Tensor, Tensor] | tuple[Tensor, Tensor, DSASparseAttnAux]:
+        return dsa_sparse_attention_paged_fwd_sm100(
+            q,
+            kv_cache,
+            block_table,
+            token_req,
+            local_indices,
+            contract=contract,
+            seq_lens=seq_lens,
+            gather_mode=gather_mode,
+            check_indices=check_indices,
+            return_aux=return_aux,
+            buffers=buffers,
+        )
+
+    __call__ = forward
+
+
 __all__ = [
     "DSADecodeBuffers",
+    "DSASparseAttnSM100Op",
     "DSASparseAttnSM90Op",
     "canonicalize_indices_cuda",
     "cuda_dsa_fwd_ext_available",
+    "dsa_sparse_attention_fwd_sm100",
     "dsa_sparse_attention_fwd_sm90",
+    "dsa_sparse_attention_paged_fwd_sm100",
     "dsa_sparse_attention_paged_fwd_sm90",
     "gather_latent_kv_cuda",
     "pad_q_cuda",

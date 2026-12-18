@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""SM90 GPU accuracy, invariance, paged KV, and CUDA-graph tests for Kimi-K3.1 DSA sparse fwd.
+"""SM90/SM100 GPU accuracy, invariance, paged KV, and CUDA-graph tests for Kimi-K3.1 DSA sparse fwd.
 
-Run on an NVIDIA Hopper (SM90) GPU after building ``rl_engine._C`` and installing pinned
-``flash_mla`` (``1.0.0+a8f794d`` or ``1.0.0+b70aff3``):
+Run on an NVIDIA Hopper (SM90) or Blackwell (SM100: B100/B200) GPU after building ``rl_engine._C``
+and installing pinned ``flash_mla`` (``1.0.0+a8f794d`` or ``1.0.0+b70aff3``):
 
     pytest tests/ops/attention/test_dsa_sparse_fwd_k31.py -v
 """
@@ -27,9 +27,10 @@ from rl_engine.backends.cuda.attention.dsa_sparse_fwd import (
 from rl_engine.contracts.operators.dsa_sparse_attn import (
     DSA_SPARSE_FWD_REFERENCE_FP32_PROFILE,
     DSA_SPARSE_FWD_SM90_PROFILE,
+    DSA_SPARSE_FWD_SM100_PROFILE,
     DSASparseAttnContract,
 )
-from rl_engine.kernels.ops.cuda.attention.flashmla import flashmla_available
+from rl_engine.kernels.ops.cuda.attention.flashmla import FlashMlaUnavailable, flashmla_available
 from rl_engine.ops.attention.dsa_sparse_fwd import (
     dsa_sparse_attention_fwd,
     dsa_sparse_attention_paged_fwd,
@@ -45,17 +46,22 @@ from rl_engine.reference.attention.dsa_sparse_attn import (
 pytestmark = [pytest.mark.ws1, pytest.mark.cuda_only]
 
 
-def _require_sm90_stack() -> torch.device:
+def _require_flashmla_stack() -> tuple[torch.device, str, str]:
     if not torch.cuda.is_available() or torch.version.hip is not None:
         pytest.skip("NVIDIA CUDA GPU required")
     device = torch.device("cuda:0")
-    if torch.cuda.get_device_capability(device)[0] != 9:
-        pytest.skip("SM90 Hopper GPU required")
-    if not flashmla_available(device):
+    major = torch.cuda.get_device_capability(device)[0]
+    if major == 9:
+        profile, impl = DSA_SPARSE_FWD_SM90_PROFILE, "flashmla_sm90"
+    elif major == 10:
+        profile, impl = DSA_SPARSE_FWD_SM100_PROFILE, "flashmla_sm100"
+    else:
+        pytest.skip(f"SM90 Hopper or SM100 Blackwell GPU required, got SM{major}x")
+    if not flashmla_available(device, supported_majors=(major,)):
         pytest.skip("Pinned FlashMLA (1.0.0+a8f794d or 1.0.0+b70aff3) not installed")
     if not cuda_dsa_fwd_ext_available():
         pytest.skip("rl_engine._C lacks kimi_k31_dsa_* CUDA kernels; rebuild extension")
-    return device
+    return device, profile, impl
 
 
 def _assert_bit_equal(a: Tensor, b: Tensor, label: str = "") -> None:
@@ -97,7 +103,7 @@ def _make_shuffled_paged_cache(
 
 
 def test_cuda_helpers_bit_exact_vs_reference() -> None:
-    device = _require_sm90_stack()
+    device, _, _ = _require_flashmla_stack()
     gen = torch.Generator(device=device).manual_seed(101)
 
     # 1. Packed canonicalize + seq_starts
@@ -162,9 +168,9 @@ def test_cuda_helpers_bit_exact_vs_reference() -> None:
 
 
 def test_sm90_accuracy_vs_fp64_masked_and_unabsorbed_mla() -> None:
-    device = _require_sm90_stack()
+    device, profile, impl = _require_flashmla_stack()
     gen = torch.Generator(device=device).manual_seed(202)
-    contract = DSASparseAttnContract(num_heads=96, profile=DSA_SPARSE_FWD_SM90_PROFILE)
+    contract = DSASparseAttnContract(num_heads=96, profile=profile)
 
     # Reduced sequence fixture so unabsorbed FP64 [T, H, S_kv] fits comfortably.
     t_q, s_kv = 12, 160
@@ -188,10 +194,10 @@ def test_sm90_accuracy_vs_fp64_masked_and_unabsorbed_mla() -> None:
             )
 
     out_sm90, lse_sm90, aux = dsa_sparse_attention_fwd(
-        q_abs, kv_abs, indices, contract=contract, impl="flashmla_sm90", return_aux=True
+        q_abs, kv_abs, indices, contract=contract, impl=impl, return_aux=True
     )
     assert aux.provenance.fallback is False
-    assert aux.provenance.actual_backend == DSA_SPARSE_FWD_SM90_PROFILE
+    assert aux.provenance.actual_backend == profile
 
     # Compare vs FP64 explicit masked dense reference on identical BF16 inputs.
     out_m64, lse_m64, _ = dsa_sparse_attn_masked_reference(
@@ -230,9 +236,9 @@ def test_sm90_accuracy_vs_fp64_masked_and_unabsorbed_mla() -> None:
 
 
 def test_real_sparse_selection_above_2048_and_optional_dsa_topk_interop() -> None:
-    device = _require_sm90_stack()
+    device, profile, impl = _require_flashmla_stack()
     gen = torch.Generator(device=device).manual_seed(303)
-    contract = DSASparseAttnContract(num_heads=96, profile=DSA_SPARSE_FWD_SM90_PROFILE)
+    contract = DSASparseAttnContract(num_heads=96, profile=profile)
 
     from rl_engine.kernels.ops.cuda.topk import stable_topk_per_row_cuda
 
@@ -251,7 +257,7 @@ def test_real_sparse_selection_above_2048_and_optional_dsa_topk_interop() -> Non
 
         q_tail = q[-64:]
         out_sm90, lse_sm90 = dsa_sparse_attention_fwd(
-            q_tail, kv, topk_idx, contract=contract, impl="flashmla_sm90"
+            q_tail, kv, topk_idx, contract=contract, impl=impl
         )
         out_ref, lse_ref = dsa_sparse_attention_fwd(
             q_tail, kv, topk_idx, contract=contract, impl="reference_fp32"
@@ -262,7 +268,7 @@ def test_real_sparse_selection_above_2048_and_optional_dsa_topk_interop() -> Non
         # Verify canonicalization makes unsorted rank order identical to pre-sorted ascending order.
         sorted_idx = topk_idx.sort(dim=-1).values
         out_s, lse_s = dsa_sparse_attention_fwd(
-            q_tail, kv, sorted_idx, contract=contract, impl="flashmla_sm90"
+            q_tail, kv, sorted_idx, contract=contract, impl=impl
         )
         _assert_bit_equal(out_sm90, out_s, f"rank_vs_sorted_T={seq_len}_out")
         _assert_bit_equal(lse_sm90, lse_s, f"rank_vs_sorted_T={seq_len}_lse")
@@ -282,7 +288,7 @@ def test_real_sparse_selection_above_2048_and_optional_dsa_topk_interop() -> Non
             if isinstance(idx_op, tuple):
                 idx_op = idx_op[0]
             out_a, lse_a = dsa_sparse_attention_fwd(
-                q8, kv3, idx_op.to(torch.int32), contract=contract, impl="flashmla_sm90"
+                q8, kv3, idx_op.to(torch.int32), contract=contract, impl=impl
             )
             assert out_a.shape == (8, 96, 512) and lse_a.shape == (8, 96)
         except TypeError:
@@ -290,9 +296,9 @@ def test_real_sparse_selection_above_2048_and_optional_dsa_topk_interop() -> Non
 
 
 def test_prefill_chunked_decode_batch_and_packing_invariance() -> None:
-    device = _require_sm90_stack()
+    device, profile, _ = _require_flashmla_stack()
     gen = torch.Generator(device=device).manual_seed(404)
-    contract = DSASparseAttnContract(num_heads=96, profile=DSA_SPARSE_FWD_SM90_PROFILE)
+    contract = DSASparseAttnContract(num_heads=96, profile=profile)
 
     # Two sequences of lengths 180 and 140 packed into one KV buffer
     s0, s1 = 180, 140
@@ -361,9 +367,9 @@ def test_prefill_chunked_decode_batch_and_packing_invariance() -> None:
 
 @pytest.mark.parametrize("block_size", [16, 32, 64, 128])
 def test_paged_zero_copy_and_explicit_gather_match_packed(block_size: int) -> None:
-    device = _require_sm90_stack()
+    device, profile, _ = _require_flashmla_stack()
     gen = torch.Generator(device=device).manual_seed(500 + block_size)
-    contract = DSASparseAttnContract(num_heads=96, profile=DSA_SPARSE_FWD_SM90_PROFILE)
+    contract = DSASparseAttnContract(num_heads=96, profile=profile)
 
     kv_seqs = [
         torch.randn((260, 1, 576), generator=gen, device=device, dtype=torch.bfloat16) * 0.2,
@@ -447,9 +453,9 @@ def test_paged_zero_copy_and_explicit_gather_match_packed(block_size: int) -> No
 
 
 def test_index_permutation_tp_head_and_cp_query_sharding_invariance() -> None:
-    device = _require_sm90_stack()
+    device, profile, _ = _require_flashmla_stack()
     gen = torch.Generator(device=device).manual_seed(606)
-    c96 = DSASparseAttnContract(num_heads=96, profile=DSA_SPARSE_FWD_SM90_PROFILE)
+    c96 = DSASparseAttnContract(num_heads=96, profile=profile)
 
     t_q, s_kv = 16, 2500
     q = torch.randn((t_q, 96, 576), generator=gen, device=device, dtype=torch.bfloat16) * 0.2
@@ -473,7 +479,7 @@ def test_index_permutation_tp_head_and_cp_query_sharding_invariance() -> None:
     # 2. TP head-sharding invariance: H=96 sliced vs direct H=48, 24, 12
     for tp in (2, 4, 8):
         h_loc = 96 // tp
-        c_tp = DSASparseAttnContract(num_heads=h_loc, profile=DSA_SPARSE_FWD_SM90_PROFILE)
+        c_tp = DSASparseAttnContract(num_heads=h_loc, profile=profile)
         for rank in range(tp):
             lo, hi = rank * h_loc, (rank + 1) * h_loc
             o_loc, l_loc = dsa_sparse_attention_fwd(
@@ -503,9 +509,9 @@ def test_index_permutation_tp_head_and_cp_query_sharding_invariance() -> None:
 
 
 def test_boundary_topk_lengths_and_unselected_nan_isolation() -> None:
-    device = _require_sm90_stack()
+    device, profile, _ = _require_flashmla_stack()
     gen = torch.Generator(device=device).manual_seed(707)
-    contract = DSASparseAttnContract(num_heads=96, profile=DSA_SPARSE_FWD_SM90_PROFILE)
+    contract = DSASparseAttnContract(num_heads=96, profile=profile)
 
     boundary = [0, 1, 63, 64, 65, 127, 128, 129, 2047, 2048]
     s_kv = 2500
@@ -553,9 +559,9 @@ def test_boundary_topk_lengths_and_unselected_nan_isolation() -> None:
 
 @pytest.mark.parametrize("gather_mode", ["zero_copy", "explicit_gather"])
 def test_cuda_graph_capture_and_mutated_replay(gather_mode: str) -> None:
-    device = _require_sm90_stack()
+    device, profile, _ = _require_flashmla_stack()
     gen = torch.Generator(device=device).manual_seed(808)
-    contract = DSASparseAttnContract(num_heads=96, profile=DSA_SPARSE_FWD_SM90_PROFILE)
+    contract = DSASparseAttnContract(num_heads=96, profile=profile)
 
     b, block_size, blocks_per_req = 4, 64, 8
     total_blocks = b * blocks_per_req + 10
@@ -658,8 +664,8 @@ def test_cuda_graph_capture_and_mutated_replay(gather_mode: str) -> None:
 
 
 def test_fail_closed_gpu_negative_controls() -> None:
-    device = _require_sm90_stack()
-    contract = DSASparseAttnContract(num_heads=96, profile=DSA_SPARSE_FWD_SM90_PROFILE)
+    device, profile, impl = _require_flashmla_stack()
+    contract = DSASparseAttnContract(num_heads=96, profile=profile)
     q = torch.randn((2, 96, 576), device=device, dtype=torch.bfloat16)
     kv = torch.randn((16, 1, 576), device=device, dtype=torch.bfloat16)
 
@@ -728,13 +734,13 @@ def test_fail_closed_gpu_negative_controls() -> None:
             gather_mode="zero_copy",
         )
 
-    # 7. Wrong contract profile rejected on SM90 backend
+    # 7. Wrong contract profile rejected on active FlashMLA backend
     c_ref = DSASparseAttnContract(num_heads=96, profile=DSA_SPARSE_FWD_REFERENCE_FP32_PROFILE)
     valid_idx = torch.tensor([[0, 1, -1, -1], [0, -1, -1, -1]], dtype=torch.int32, device=device)
     with pytest.raises(ValueError, match="profile"):
-        dsa_sparse_attention_fwd(q, kv, valid_idx, contract=c_ref, impl="flashmla_sm90")
+        dsa_sparse_attention_fwd(q, kv, valid_idx, contract=c_ref, impl=impl)
 
-    # 8. Forward-only grad guard on SM90 backend (rejected under grad, allowed under no_grad)
+    # 8. Forward-only grad guard on active FlashMLA backend (rejected under grad, ok under no_grad)
     q_grad = q.clone().requires_grad_(True)
     kv_grad = kv.clone().requires_grad_(True)
     with pytest.raises(RuntimeError, match="forward-only"):
@@ -757,3 +763,14 @@ def test_fail_closed_gpu_negative_controls() -> None:
             contract=contract,
             check_indices=False,
         )
+
+    # 10. Wrong-architecture FlashMLA backend fails closed (SM90 on SM100 or SM100 on SM90)
+    wrong_profile = (
+        DSA_SPARSE_FWD_SM90_PROFILE
+        if profile == DSA_SPARSE_FWD_SM100_PROFILE
+        else DSA_SPARSE_FWD_SM100_PROFILE
+    )
+    wrong_impl = "flashmla_sm90" if impl == "flashmla_sm100" else "flashmla_sm100"
+    c_wrong_arch = DSASparseAttnContract(num_heads=96, profile=wrong_profile)
+    with pytest.raises(FlashMlaUnavailable):
+        dsa_sparse_attention_fwd(q, kv, valid_idx, contract=c_wrong_arch, impl=wrong_impl)

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""SM90 ablation, CUDA-graph latency, and roofline benchmark for Kimi-K3.1 DSA sparse forward.
+"""SM90/SM100 ablation, CUDA-graph latency, and roofline benchmark for Kimi-K3.1 DSA sparse fwd.
 
 RFC #924 Item 17 benchmark harness with three parts:
   - Part A: Controlled mismatch ablation at T in (2500, 4096, 8192) (H=96, K=2048, d_qk=576,
@@ -39,6 +39,7 @@ from rl_engine.backends.cuda.attention.dsa_sparse_fwd import (
 )
 from rl_engine.contracts.operators.dsa_sparse_attn import (
     DSA_SPARSE_FWD_SM90_PROFILE,
+    DSA_SPARSE_FWD_SM100_PROFILE,
     DSASparseAttnContract,
 )
 from rl_engine.kernels.ops.cuda.attention.flashmla import FlashMlaUnavailable, require_flashmla
@@ -74,11 +75,24 @@ def _detect_roofline_spec(device: torch.device) -> DeviceRooflineSpec:
             pass
     name = torch.cuda.get_device_name(device)
     upper = name.upper()
+    if "GB200" in upper:
+        return DeviceRooflineSpec(name=name, bf16_tflops=2500.0, hbm_gbps=8000.0)
+    if "B200" in upper:
+        return DeviceRooflineSpec(name=name, bf16_tflops=2250.0, hbm_gbps=8000.0)
+    if "B100" in upper:
+        return DeviceRooflineSpec(name=name, bf16_tflops=1750.0, hbm_gbps=8000.0)
     if "H200" in upper:
         return DeviceRooflineSpec(name=name, bf16_tflops=989.0, hbm_gbps=4800.0)
     if "H100" in upper and "PCI" in upper:
         return DeviceRooflineSpec(name=name, bf16_tflops=756.0, hbm_gbps=2039.0)
     return DeviceRooflineSpec(name=name, bf16_tflops=989.0, hbm_gbps=3350.0)
+
+
+def _active_flashmla_target(device: torch.device) -> tuple[Any, Any, str, str, str]:
+    fm, cap = require_flashmla(device, supported_majors=(9, 10))
+    if cap.device_capability[0] == 10:
+        return fm, cap, DSA_SPARSE_FWD_SM100_PROFILE, "flashmla_sm100", "SM100"
+    return fm, cap, DSA_SPARSE_FWD_SM90_PROFILE, "flashmla_sm90", "SM90"
 
 
 def _flops_and_bytes(
@@ -197,9 +211,9 @@ def run_ablation(
     seq_lens: list[int],
     seed: int = 2026,
 ) -> list[dict[str, Any]]:
-    fm, _ = require_flashmla(device)
+    fm, _, profile, impl, _ = _active_flashmla_target(device)
     gen = torch.Generator(device=device).manual_seed(seed)
-    contract = DSASparseAttnContract(num_heads=96, profile=DSA_SPARSE_FWD_SM90_PROFILE)
+    contract = DSASparseAttnContract(num_heads=96, profile=profile)
     rows: list[dict[str, Any]] = []
 
     for seq_len in seq_lens:
@@ -214,7 +228,7 @@ def run_ablation(
 
         # 1. Strict packed
         out_packed, lse_packed, aux_packed = dsa_sparse_attention_fwd(
-            q, kv, raw_indices, contract=contract, impl="flashmla_sm90", return_aux=True
+            q, kv, raw_indices, contract=contract, impl=impl, return_aux=True
         )
 
         # 2. Strict flat paged zero-copy (shuffled block_table, block_size=64)
@@ -230,7 +244,7 @@ def run_ablation(
             contract=contract,
             seq_lens=seq_lens_t,
             gather_mode="zero_copy",
-            impl="flashmla_sm90",
+            impl=impl,
         )
 
         # 3. Strict explicit gather on a 128-query tail slice (keeps workspace bounded for large T)
@@ -244,7 +258,7 @@ def run_ablation(
             contract=contract,
             seq_lens=seq_lens_t,
             gather_mode="explicit_gather",
-            impl="flashmla_sm90",
+            impl=impl,
         )
 
         # 4. Uncanonicalized rank-order raw FlashMLA (no ascending logical sort)
@@ -342,13 +356,13 @@ def run_decode_benchmarks(
     heads_list: list[int],
     seed: int = 2026,
 ) -> list[dict[str, Any]]:
-    fm, _ = require_flashmla(device)
+    fm, _, profile, impl, _ = _active_flashmla_target(device)
     gen = torch.Generator(device=device).manual_seed(seed)
     block_size = 64
     records: list[dict[str, Any]] = []
 
     for h in heads_list:
-        contract = DSASparseAttnContract(num_heads=h, profile=DSA_SPARSE_FWD_SM90_PROFILE)
+        contract = DSASparseAttnContract(num_heads=h, profile=profile)
         for ctx in contexts:
             blocks_per_req = (ctx + block_size - 1) // block_size
             for b in batches:
@@ -400,7 +414,7 @@ def run_decode_benchmarks(
                         contract=contract,
                         seq_lens=seq_lens_t,
                         gather_mode="zero_copy",
-                        impl="flashmla_sm90",
+                        impl=impl,
                         check_indices=False,
                         buffers=buf_zc,
                     )
@@ -416,7 +430,7 @@ def run_decode_benchmarks(
                     contract=contract,
                     seq_lens=seq_lens_t,
                     gather_mode="zero_copy",
-                    impl="flashmla_sm90",
+                    impl=impl,
                     check_indices=False,
                     return_aux=True,
                 )
@@ -449,7 +463,7 @@ def run_decode_benchmarks(
                             contract=contract,
                             seq_lens=seq_lens_t,
                             gather_mode="explicit_gather",
-                            impl="flashmla_sm90",
+                            impl=impl,
                             check_indices=False,
                             buffers=buf_eg,
                         )
@@ -497,9 +511,9 @@ def run_prefill_benchmarks(
     lengths: list[int],
     seed: int = 2026,
 ) -> list[dict[str, Any]]:
-    fm, _ = require_flashmla(device)
+    fm, _, profile, impl, _ = _active_flashmla_target(device)
     gen = torch.Generator(device=device).manual_seed(seed)
-    contract = DSASparseAttnContract(num_heads=96, profile=DSA_SPARSE_FWD_SM90_PROFILE)
+    contract = DSASparseAttnContract(num_heads=96, profile=profile)
     records: list[dict[str, Any]] = []
 
     for t_q in lengths:
@@ -515,7 +529,7 @@ def run_prefill_benchmarks(
                 kv,
                 raw_indices,
                 contract=contract,
-                impl="flashmla_sm90",
+                impl=impl,
                 check_indices=False,
                 buffers=buf,
             )
@@ -525,7 +539,7 @@ def run_prefill_benchmarks(
             kv,
             raw_indices,
             contract=contract,
-            impl="flashmla_sm90",
+            impl=impl,
             check_indices=False,
             return_aux=True,
         )
@@ -564,6 +578,7 @@ def _try_write_plots(
     spec: DeviceRooflineSpec,
     decode_rows: list[dict[str, Any]],
     prefill_rows: list[dict[str, Any]],
+    arch_tag: str = "SM90",
 ) -> list[str]:
     try:
         import matplotlib
@@ -580,7 +595,7 @@ def _try_write_plots(
         ys_strict = [r["strict_packed_ms"] for r in prefill_rows]
         ys_raw = [r["raw_flashmla_ms"] for r in prefill_rows]
         fig, ax = plt.subplots(figsize=(7, 4))
-        ax.plot(xs, ys_strict, marker="o", label="Strict DSA Fwd (SM90)")
+        ax.plot(xs, ys_strict, marker="o", label=f"Strict DSA Fwd ({arch_tag})")
         ax.plot(xs, ys_raw, marker="s", linestyle="--", label="Raw FlashMLA Baseline")
         ax.set_xlabel("Sequence Length T")
         ax.set_ylabel("Latency (ms)")
@@ -670,14 +685,17 @@ def _format_summary_md(
     decode: list[dict[str, Any]],
     prefill: list[dict[str, Any]],
     plots: list[str],
+    arch_tag: str = "SM90",
+    profile: str = DSA_SPARSE_FWD_SM90_PROFILE,
 ) -> str:
     lines = [
-        "# Kimi-K3.1 DSA Sparse Attention Forward — SM90 Validation & Benchmark Summary",
+        f"# Kimi-K3.1 DSA Sparse Attention Forward — {arch_tag} Validation & Benchmark Summary",
         "",
         (
             f"- **GPU**: {spec.name} ({spec.bf16_tflops:.0f} BF16 TFLOP/s, "
             f"{spec.hbm_gbps:.0f} GB/s HBM)"
         ),
+        f"- **Profile**: `{profile}`",
         f"- **FlashMLA**: `{flashmla_version}`",
         "",
         "## Part A: Controlled Mismatch Ablation (H=96, K=2048, d_qk=576, d_v=512)",
@@ -743,7 +761,7 @@ def _format_summary_md(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--device", default="cuda:0", help="Target SM90 CUDA device")
+    parser.add_argument("--device", default="cuda:0", help="Target SM90/SM100 CUDA device")
     parser.add_argument(
         "--out-dir",
         type=Path,
@@ -758,7 +776,7 @@ def main(argv: list[str] | None = None) -> int:
 
     device = torch.device(args.device)
     try:
-        _, cap = require_flashmla(device)
+        _, cap, profile, _, arch_tag = _active_flashmla_target(device)
     except FlashMlaUnavailable as exc:
         print(f"UNAVAILABLE: {exc}", file=sys.stderr)
         return 2
@@ -790,6 +808,7 @@ def main(argv: list[str] | None = None) -> int:
     args.out_dir.mkdir(parents=True, exist_ok=True)
     ablation_payload = {
         "gpu": asdict(spec),
+        "profile": profile,
         "flashmla_version": cap.version,
         "ablation": ablation,
     }
@@ -801,6 +820,7 @@ def main(argv: list[str] | None = None) -> int:
         json.dumps(
             {
                 "gpu": asdict(spec),
+                "profile": profile,
                 "flashmla_version": cap.version,
                 "prefill": prefill,
                 "decode": decode,
@@ -810,8 +830,17 @@ def main(argv: list[str] | None = None) -> int:
         + "\n",
         encoding="utf-8",
     )
-    plots = _try_write_plots(args.out_dir, spec, decode, prefill)
-    summary = _format_summary_md(spec, cap.version, ablation, decode, prefill, plots)
+    plots = _try_write_plots(args.out_dir, spec, decode, prefill, arch_tag=arch_tag)
+    summary = _format_summary_md(
+        spec,
+        cap.version,
+        ablation,
+        decode,
+        prefill,
+        plots,
+        arch_tag=arch_tag,
+        profile=profile,
+    )
     (args.out_dir / "summary.md").write_text(summary, encoding="utf-8")
     print(summary)
     return 0

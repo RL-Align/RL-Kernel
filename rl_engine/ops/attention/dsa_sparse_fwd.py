@@ -12,12 +12,16 @@ from rl_engine.backends.cuda.attention.dsa_sparse_fwd import (
     DSADecodeBuffers,
     canonicalize_indices_cuda,
     dsa_sparse_attention_fwd_sm90,
+    dsa_sparse_attention_fwd_sm100,
     dsa_sparse_attention_paged_fwd_sm90,
+    dsa_sparse_attention_paged_fwd_sm100,
     gather_latent_kv_cuda,
 )
 from rl_engine.contracts.operators.dsa_sparse_attn import (
     DSA_SPARSE_FWD_REFERENCE_FP32_PROFILE,
     DSA_SPARSE_FWD_REFERENCE_FP64_PROFILE,
+    DSA_SPARSE_FWD_SM90_PROFILE,
+    DSA_SPARSE_FWD_SM100_PROFILE,
     DSA_SPARSE_INDEX_ALIGN,
     DSASparseAttnAux,
     DSASparseAttnContract,
@@ -32,8 +36,28 @@ from rl_engine.reference.attention.dsa_sparse_attn import (
     paged_gather_kv_reference,
 )
 
-_VALID_IMPLS = frozenset({"flashmla_sm90", "reference_fp32", "reference_fp64"})
+_VALID_IMPLS = frozenset(
+    {"auto", "flashmla_sm90", "flashmla_sm100", "reference_fp32", "reference_fp64"}
+)
 _VALID_HELPER_IMPLS = frozenset({"auto", "cuda", "reference"})
+
+_PROFILE_TO_IMPL = {
+    DSA_SPARSE_FWD_SM90_PROFILE: "flashmla_sm90",
+    DSA_SPARSE_FWD_SM100_PROFILE: "flashmla_sm100",
+    DSA_SPARSE_FWD_REFERENCE_FP32_PROFILE: "reference_fp32",
+    DSA_SPARSE_FWD_REFERENCE_FP64_PROFILE: "reference_fp64",
+}
+
+
+def _resolve_impl(impl: str, contract: DSASparseAttnContract) -> str:
+    if impl not in _VALID_IMPLS:
+        raise ValueError(f"impl must be one of {sorted(_VALID_IMPLS)}, got {impl!r}")
+    if impl == "auto":
+        resolved = _PROFILE_TO_IMPL.get(contract.profile)
+        if resolved is None:
+            raise ValueError(f"no implementation registered for profile {contract.profile!r}")
+        return resolved
+    return impl
 
 
 def _device_capability_or_none(device: torch.device) -> tuple[int, int] | None:
@@ -214,7 +238,7 @@ def dsa_sparse_attention_fwd(
     *,
     contract: DSASparseAttnContract,
     seq_starts: Tensor | None = None,
-    impl: str = "flashmla_sm90",
+    impl: str = "auto",
     check_indices: bool = True,
     return_aux: bool = False,
     buffers: DSADecodeBuffers | None = None,
@@ -227,7 +251,8 @@ def dsa_sparse_attention_fwd(
         indices: int32 ``[T_q, K]`` selected key indices (``-1`` padded, ``K <= contract.top_k``).
         contract: validated :class:`DSASparseAttnContract`.
         seq_starts: optional int32 ``[T_q]`` per-token sequence offset added after ascending sort.
-        impl: ``"flashmla_sm90"`` (strict SM90), ``"reference_fp32"``, or ``"reference_fp64"``.
+        impl: ``"auto"`` (resolved strictly from ``contract.profile``), ``"flashmla_sm90"``,
+            ``"flashmla_sm100"``, ``"reference_fp32"``, or ``"reference_fp64"``.
         check_indices: validate index bounds/duplicates (set ``False`` for CUDA-graph capture).
         return_aux: also return :class:`DSASparseAttnAux` (canonical indices, lengths, provenance).
         buffers: optional preallocated :class:`DSADecodeBuffers` for allocation-free CUDA graphs.
@@ -236,11 +261,10 @@ def dsa_sparse_attention_fwd(
         ``(out, lse)`` or ``(out, lse, aux)`` where ``out`` is ``[T_q, H, d_v]`` and ``lse`` is
         FP32 natural-log ``[T_q, H]``.
     """
-    if impl not in _VALID_IMPLS:
-        raise ValueError(f"impl must be one of {sorted(_VALID_IMPLS)}, got {impl!r}")
+    resolved_impl = _resolve_impl(impl, contract)
     check_forward_only_grad(q, kv, indices)
 
-    if impl == "flashmla_sm90":
+    if resolved_impl == "flashmla_sm90":
         return dsa_sparse_attention_fwd_sm90(
             q,
             kv,
@@ -251,8 +275,19 @@ def dsa_sparse_attention_fwd(
             return_aux=return_aux,
             buffers=buffers,
         )
+    if resolved_impl == "flashmla_sm100":
+        return dsa_sparse_attention_fwd_sm100(
+            q,
+            kv,
+            indices,
+            contract=contract,
+            seq_starts=seq_starts,
+            check_indices=check_indices,
+            return_aux=return_aux,
+            buffers=buffers,
+        )
 
-    compute_dtype = torch.float32 if impl == "reference_fp32" else torch.float64
+    compute_dtype = torch.float32 if resolved_impl == "reference_fp32" else torch.float64
     kv3 = contract.validate_packed(
         q, kv, indices, seq_starts=seq_starts, check_indices=check_indices
     )
@@ -283,7 +318,7 @@ def dsa_sparse_attention_fwd(
         max_logits=max_logits,
         provenance=_make_reference_provenance(
             contract=contract,
-            impl=impl,
+            impl=resolved_impl,
             device=q.device,
             gather_mode_requested="packed",
             gather_mode_actual="packed",
@@ -302,7 +337,7 @@ def dsa_sparse_attention_paged_fwd(
     contract: DSASparseAttnContract,
     seq_lens: Tensor | None = None,
     gather_mode: str = "auto",
-    impl: str = "flashmla_sm90",
+    impl: str = "auto",
     check_indices: bool = True,
     return_aux: bool = False,
     buffers: DSADecodeBuffers | None = None,
@@ -311,13 +346,12 @@ def dsa_sparse_attention_paged_fwd(
 
     Defaults to ``gather_mode="auto"`` (zero-copy flat paged-slot indexing when ``kv_cache`` has
     uniform BF16 block stride and ``<= INT32_MAX`` slots, deterministic exact BF16 gather
-    otherwise). Both modes are bitwise identical to packed prefill on SM90.
+    otherwise). Both modes are bitwise identical to packed prefill on SM90 and SM100.
     """
-    if impl not in _VALID_IMPLS:
-        raise ValueError(f"impl must be one of {sorted(_VALID_IMPLS)}, got {impl!r}")
+    resolved_impl = _resolve_impl(impl, contract)
     check_forward_only_grad(q, kv_cache, local_indices)
 
-    if impl == "flashmla_sm90":
+    if resolved_impl == "flashmla_sm90":
         return dsa_sparse_attention_paged_fwd_sm90(
             q,
             kv_cache,
@@ -331,8 +365,22 @@ def dsa_sparse_attention_paged_fwd(
             return_aux=return_aux,
             buffers=buffers,
         )
+    if resolved_impl == "flashmla_sm100":
+        return dsa_sparse_attention_paged_fwd_sm100(
+            q,
+            kv_cache,
+            block_table,
+            token_req,
+            local_indices,
+            contract=contract,
+            seq_lens=seq_lens,
+            gather_mode=gather_mode,
+            check_indices=check_indices,
+            return_aux=return_aux,
+            buffers=buffers,
+        )
 
-    compute_dtype = torch.float32 if impl == "reference_fp32" else torch.float64
+    compute_dtype = torch.float32 if resolved_impl == "reference_fp32" else torch.float64
     with torch.no_grad():
         (
             out,
@@ -365,7 +413,7 @@ def dsa_sparse_attention_paged_fwd(
         max_logits=max_logits,
         provenance=_make_reference_provenance(
             contract=contract,
-            impl=impl,
+            impl=resolved_impl,
             device=q.device,
             gather_mode_requested=gather_mode,
             gather_mode_actual=actual_mode,

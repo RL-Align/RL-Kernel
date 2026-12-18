@@ -12,7 +12,7 @@ uncompressed BF16 latent KV (`kv_cache_scheme=null`, `mla_use_nope=true`, `rope_
 
 | Parameter | Pinned Value | Notes |
 | --- | --- | --- |
-| `num_attention_heads` | `96` (`96 / TP` local: `96, 48, 24, 12, 6`) | Zero-padded to SM90 FlashMLA head bucket `{64, 128}` |
+| `num_attention_heads` | `96` (`96 / TP` local: `96, 48, 24, 12, 6`) | Zero-padded to `{64, 128}` on SM90; unified `128` on SM100 for full `TP=1..16` bit equality |
 | `kv_lora_rank` (`d_v`) | `512` | Absorbed value width |
 | `qk_nope_head_dim` | `128` | Absorbed into `c_kv` via `W_kc` |
 | `qk_extra_head_dim` | `64` | Unrotated (`mla_use_nope=true`) |
@@ -47,13 +47,26 @@ in their own deterministic GEMM / gating operators.
 
 | Profile / Backend ID | Target | Execution |
 | --- | --- | --- |
-| `kimi-k31-dsa-fwd-flashmla-sm90-v1` | NVIDIA Hopper SM90 | Native `_C` canonicalize/pad/gather + pinned `vllm-project/FlashMLA` (`1.0.0+a8f794d` or `1.0.0+b70aff3`) |
+| `kimi-k31-dsa-fwd-flashmla-sm90-v1` | NVIDIA Hopper SM90 (H100 / H200) | Native `_C` canonicalize/pad/gather + pinned `vllm-project/FlashMLA` (`1.0.0+a8f794d` or `1.0.0+b70aff3`), `H_pad in {64, 128}` |
+| `kimi-k31-dsa-fwd-flashmla-sm100-v1` | NVIDIA Blackwell SM100 (B100 / B200) | Native `_C` canonicalize/pad/gather + pinned `vllm-project/FlashMLA` (`1.0.0+a8f794d` or `1.0.0+b70aff3`, built for `sm_100f`), unified `H_pad = 128` |
 | `kimi-k31-dsa-fwd-reference-fp32-v1` | CPU / CUDA / ROCm | FP32 explicit-gather PyTorch reference (no TF32, no autocast) |
 | `kimi-k31-dsa-fwd-reference-fp64-v1` | CPU / CUDA / ROCm | FP64 explicit-gather PyTorch reference (no TF32, no autocast) |
 
-Both `kimi-k31-dsa-fwd-flashmla-sm90-v1` and `kimi-k31-dsa-fwd-reference-fp32-v1` are registered
-under `semantic_op="dsa_sparse_attention_fwd"` in `rl_engine.runtime.registry` with
-`OperatorFallbackPolicy.ERROR`.
+`kimi-k31-dsa-fwd-flashmla-sm90-v1`, `kimi-k31-dsa-fwd-flashmla-sm100-v1`, and
+`kimi-k31-dsa-fwd-reference-fp32-v1` are registered under `semantic_op="dsa_sparse_attention_fwd"`
+in `rl_engine.runtime.registry` with `OperatorFallbackPolicy.ERROR`.
+
+### SM100 (Blackwell B100 / B200) Head-Bucket Unification
+
+On Hopper SM90, FlashMLA compiles a single sparse forward kernel template for both `H_pad=64` and
+`H_pad=128`, so `TP=1 (H=96 -> 128)` and `TP>=2 (H<=48 -> 64)` are bitwise identical. On Blackwell
+SM100, FlashMLA dispatches `head64` (`1-CTA`, `B_TOPK=64`) and `head128` (`2-CTA cluster`,
+`B_TOPK=128`) to distinct UMMA kernels whose online-softmax tile rescale boundaries differ by 1-2
+BF16 ULPs. To guarantee exact `0`-bit-diff cross-TP invariance across all `TP in {1, 2, 4, 8, 16}`,
+`kimi-k31-dsa-fwd-flashmla-sm100-v1` unifies all head counts onto `H_pad = 128` (`sm100::fwd::head128`).
+SM90 and SM100 are separate versioned profiles: each is strictly self-invariant within its
+architecture and numerically equivalent (`~1e-4` vs FP64) across architectures, but SM90 WGMMA and
+SM100 UMMA are not cross-architecture bit-identical.
 
 ## Canonical Index Ordering and Zero-Copy Flat Paged KV
 
@@ -94,8 +107,9 @@ under `semantic_op="dsa_sparse_attention_fwd"` in `rl_engine.runtime.registry` w
 ## Guarantees and Fail-Closed Rules
 
 - **Fail closed (no silent fallbacks)**:
-  - Unsupported hardware (non-SM90), unpinned/missing `flash_mla`, or uncompiled `rl_engine._C`
-    helpers raise `FlashMlaUnavailable` or `RuntimeError`.
+  - Unsupported hardware (non-SM90 for `sm90-v1`, non-SM100 for `sm100-v1`, or SM120 consumer
+    Blackwell), unpinned/missing `flash_mla`, or uncompiled `rl_engine._C` helpers raise
+    `FlashMlaUnavailable` or `RuntimeError`.
   - Invalid dtypes, non-unit last-dim stride, `index < -1`, duplicate valid indices in a row,
     out-of-bounds indices/blocks/slots, negative `seq_starts`, `int64` `token_req` when
     `check_indices=False`, `gather_mode="zero_copy"` on a strided cache, or config drift from
@@ -106,40 +120,41 @@ under `semantic_op="dsa_sparse_attention_fwd"` in `rl_engine.runtime.registry` w
     `ValueError`.
 - **Empty query rows (`n_valid == 0`)**:
   Produce `out = 0` (BF16), `lse = +inf` (FP32), and `max_logits = -inf` (FP32).
-- **Invariance targets on SM90** (verified by `tests/ops/attention/test_dsa_sparse_fwd_k31.py`):
+- **Invariance targets on SM90 and SM100** (verified by `tests/ops/attention/test_dsa_sparse_fwd_k31.py`):
   - Run-to-run, batch-size, packing, query-order, and index-permutation invariance (0 bit diffs).
   - Full prefill == chunked prefill == token-by-token decode == batched decode (0 bit diffs).
   - Packed == flat paged zero-copy (shuffled `block_table`, `block_size in {16, 32, 64, 128}`) ==
     explicit gather (0 bit diffs).
-  - TP head-sharding invariance: `H=96` (padded to `128`) sliced matches direct `H=48/24/12`
-    (padded to `64`) with 0 bit diffs.
+  - TP head-sharding invariance: `H=96` sliced matches direct `H=48/24/12` with 0 bit diffs
+    (using `{64, 128}` on SM90 and unified `128` on SM100).
   - Single-GPU CP zigzag & contiguous query-sharding invariance (0 bit diffs).
   - Unselected KV NaN isolation (0 bit diffs).
 
 ## Explicit Non-Claims (Deferred Follow-Ups)
 
-- **ROCm MI355X (`gfx950`)** sparse attention forward is out of scope for this SM90 PR and
+- **ROCm MI355X (`gfx950`)** sparse attention forward is out of scope for this CUDA PR and
   tracked in a follow-up Phase 5 PR.
-- **NVIDIA Blackwell (SM100 / SM103)** and `sgl-flash-mla` (`use_legacy=True`) qualification
-  are deferred (work item #40).
+- **Consumer Blackwell (`SM120`)** and `sgl-flash-mla` (`use_legacy=True`) qualification are
+  deferred (work item #40); datacenter **Blackwell SM100 (B100 / B200)** is qualified under
+  `kimi-k31-dsa-fwd-flashmla-sm100-v1`.
 - **Backward (`dsa_sparse_attention_bwd`)** and autograd `torch.autograd.Function` wiring are
   owned by work item #18 (this forward exports natural-log FP32 `lse` and `canonical_indices`
   directly in the format Item 18 consumes).
 - **Distributed multi-rank CP communication** (`all-gather KV` / `reduce-scatter dKV`) is owned
   by work items #29/#30.
 
-## SM90 Build, Probe, Test, and Benchmark Commands
+## SM90 / SM100 Build, Probe, Test, and Benchmark Commands
 
-Run on an NVIDIA Hopper (H100 / H200 SM90) machine:
+Run on an NVIDIA Hopper (H100 / H200 SM90) or Blackwell (B100 / B200 SM100) machine:
 
 ```bash
 # 1. Build RL-Kernel CUDA extension (includes csrc/cuda/attention/kimi_k31_dsa_fwd.cu)
 pip install -e . --no-build-isolation
 
-# 2. Verify pinned FlashMLA (1.0.0+a8f794d or 1.0.0+b70aff3) + SM90 BI probe
+# 2. Verify pinned FlashMLA (1.0.0+a8f794d or 1.0.0+b70aff3) + BI probe
 python scripts/probe_kimi_k31_flashmla_bi.py --output docs/assets/validation/kimi-k31-dsa-sparse-fwd/flashmla_bi_probe.json
 
-# 3. Run CPU contract tests + SM90 GPU invariance & accuracy test suite
+# 3. Run CPU contract tests + SM90/SM100 GPU invariance & accuracy test suite
 pytest tests/contracts/operators/test_dsa_sparse_attn_contract.py tests/ops/attention/test_dsa_sparse_fwd_k31.py -v
 
 # 4. Run ablation, CUDA-graph latency, and roofline benchmark

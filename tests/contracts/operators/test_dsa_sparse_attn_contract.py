@@ -17,6 +17,7 @@ from rl_engine.contracts.operators.dsa_sparse_attn import (
     DSA_SPARSE_FWD_REFERENCE_FP32_PROFILE,
     DSA_SPARSE_FWD_REFERENCE_FP64_PROFILE,
     DSA_SPARSE_FWD_SM90_PROFILE,
+    DSA_SPARSE_FWD_SM100_PROFILE,
     KIMI_K31_DSA_LAYERS,
     DSASparseAttnContract,
     align_topk_width,
@@ -118,6 +119,16 @@ def test_kimi_k31_config_factory_tp_shards(
     assert contract.lse_base == "natural"
     assert contract.profile == DSA_SPARSE_FWD_SM90_PROFILE
     assert len(contract.fingerprint()) == 64
+
+    # SM100 unifies all TP head counts onto H_pad=128 for full TP=1..16 bit equality.
+    contract_sm100 = kimi_k31_dsa_sparse_attn_contract(
+        cfg, tp_size=tp_size, profile=DSA_SPARSE_FWD_SM100_PROFILE
+    )
+    assert contract_sm100.num_heads == expected_heads
+    assert contract_sm100.padded_heads == 128
+    assert padded_head_count(expected_heads, profile=DSA_SPARSE_FWD_SM100_PROFILE) == 128
+    assert contract_sm100.profile == DSA_SPARSE_FWD_SM100_PROFILE
+    assert contract_sm100.fingerprint() != contract.fingerprint()
 
 
 def test_kimi_k31_config_factory_matches_release_config_if_present() -> None:
@@ -502,13 +513,20 @@ def test_empty_inputs_and_negative_controls() -> None:
     with pytest.raises(ValueError, match="impl"):
         dsa_sparse_attention_fwd(q2, kv, idx_all_neg, contract=contract, impl="nonexistent")
 
-    # SM90 impl on CPU fails closed
+    # SM90 & SM100 impls on CPU fail closed (and profile mismatches fail closed)
     c_sm90 = DSASparseAttnContract(num_heads=96, profile=DSA_SPARSE_FWD_SM90_PROFILE)
+    c_sm100 = DSASparseAttnContract(num_heads=96, profile=DSA_SPARSE_FWD_SM100_PROFILE)
     q_cpu = torch.randn((1, 96, 576), dtype=torch.bfloat16)
     kv_cpu = torch.randn((4, 1, 576), dtype=torch.bfloat16)
     idx_cpu = torch.tensor([[0, 1, -1, -1]], dtype=torch.int32)
     with pytest.raises(ValueError, match="CUDA"):
         dsa_sparse_attention_fwd(q_cpu, kv_cpu, idx_cpu, contract=c_sm90, impl="flashmla_sm90")
+    with pytest.raises(ValueError, match="CUDA"):
+        dsa_sparse_attention_fwd(q_cpu, kv_cpu, idx_cpu, contract=c_sm100, impl="flashmla_sm100")
+    with pytest.raises(ValueError, match="profile"):
+        dsa_sparse_attention_fwd(q_cpu, kv_cpu, idx_cpu, contract=c_sm90, impl="flashmla_sm100")
+    with pytest.raises(ValueError, match="profile"):
+        dsa_sparse_attention_fwd(q_cpu, kv_cpu, idx_cpu, contract=c_sm100, impl="flashmla_sm90")
 
     # Forward-only grad guard: fails closed when grad mode is active, allowed under torch.no_grad
     q_grad = q2.clone().requires_grad_(True)
@@ -603,6 +621,18 @@ def test_helper_apis_and_semantic_registry_registration() -> None:
     assert res_sm90.descriptor.determinism_or_alignment_properties["index_order"] == "ascending"
     sm90_op = session.instantiate(res_sm90)
     assert sm90_op.backend_id == DSA_SPARSE_FWD_SM90_PROFILE
+
+    res_sm100 = session.resolve(
+        semantic_op="dsa_sparse_attention_fwd",
+        requested_backend="kimi-k31-dsa-fwd-flashmla-sm100-v1",
+        target="rollout",
+        requirements=OperatorRequirements(device="cuda", dtype="bfloat16"),
+    )
+    assert res_sm100.descriptor.backend_id == DSA_SPARSE_FWD_SM100_PROFILE
+    assert res_sm100.descriptor.determinism_or_alignment_properties["architecture"] == "sm100"
+    assert res_sm100.descriptor.determinism_or_alignment_properties["padded_heads"] == 128
+    sm100_op = session.instantiate(res_sm100)
+    assert sm100_op.backend_id == DSA_SPARSE_FWD_SM100_PROFILE
 
     res_ref = session.resolve(
         semantic_op="dsa_sparse_attention_fwd",

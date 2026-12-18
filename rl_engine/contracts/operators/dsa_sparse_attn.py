@@ -15,19 +15,28 @@ import torch
 from torch import Tensor
 
 DSA_SPARSE_FWD_SM90_PROFILE = "kimi-k31-dsa-fwd-flashmla-sm90-v1"
+DSA_SPARSE_FWD_SM100_PROFILE = "kimi-k31-dsa-fwd-flashmla-sm100-v1"
+DSA_SPARSE_FWD_FLASHMLA_PROFILES = frozenset(
+    {
+        DSA_SPARSE_FWD_SM90_PROFILE,
+        DSA_SPARSE_FWD_SM100_PROFILE,
+    }
+)
 DSA_SPARSE_FWD_REFERENCE_FP32_PROFILE = "kimi-k31-dsa-fwd-reference-fp32-v1"
 DSA_SPARSE_FWD_REFERENCE_FP64_PROFILE = "kimi-k31-dsa-fwd-reference-fp64-v1"
 DSA_SPARSE_FWD_VALID_PROFILES = frozenset(
     {
         DSA_SPARSE_FWD_SM90_PROFILE,
+        DSA_SPARSE_FWD_SM100_PROFILE,
         DSA_SPARSE_FWD_REFERENCE_FP32_PROFILE,
         DSA_SPARSE_FWD_REFERENCE_FP64_PROFILE,
     }
 )
 
 DSA_SPARSE_MAX_TOPK = 2048
-DSA_SPARSE_INDEX_ALIGN = 128  # FlashMLA SM90 requires topk % (2 * B_TOPK) == 0 with B_TOPK = 64
+DSA_SPARSE_INDEX_ALIGN = 128  # FlashMLA requires topk % 128 == 0 (SM90: 2*64, SM100 head128: 128)
 DSA_SPARSE_FLASHMLA_HEAD_BUCKETS = (64, 128)
+DSA_SPARSE_SM100_HEAD_BUCKET = 128
 DSA_SPARSE_MAX_HEADS = 128
 DSA_SPARSE_VALID_GATHER_MODES = frozenset({"auto", "zero_copy", "explicit_gather"})
 DSA_SPARSE_INT32_MAX = 0x7FFF_FFFF
@@ -76,16 +85,46 @@ def align_topk_width(width: int, align: int = DSA_SPARSE_INDEX_ALIGN) -> int:
     return ((width + align - 1) // align) * align
 
 
-def padded_head_count(num_heads: int) -> int:
-    """Return the FlashMLA SM90 head bucket (64 or 128) covering ``num_heads``."""
+def padded_head_count(num_heads: int, *, profile: str = DSA_SPARSE_FWD_SM90_PROFILE) -> int:
+    """Return the FlashMLA head bucket covering ``num_heads`` for ``profile``.
+
+    On SM90, FlashMLA uses one unified kernel template for ``H_pad in {64, 128}`` so TP shards
+    across both buckets are bit-identical. On SM100 (Blackwell B100/B200), FlashMLA dispatches
+    ``head64`` (1-CTA, ``B_TOPK=64``) and ``head128`` (2-CTA, ``B_TOPK=128``) to distinct UMMA
+    kernels whose online-softmax rescale boundaries differ by 1-2 ULPs; unifying SM100 onto
+    ``H_pad=128`` guarantees exact 0-bit-diff TP invariance across ``TP=1..16``.
+    """
     if isinstance(num_heads, bool) or not isinstance(num_heads, int):
         raise ValueError(f"num_heads must be an integer, got {num_heads!r}")
     if not 1 <= num_heads <= DSA_SPARSE_MAX_HEADS:
         raise ValueError(f"num_heads must be in [1, {DSA_SPARSE_MAX_HEADS}], got {num_heads}")
+    if profile == DSA_SPARSE_FWD_SM100_PROFILE:
+        return DSA_SPARSE_SM100_HEAD_BUCKET
     for bucket in DSA_SPARSE_FLASHMLA_HEAD_BUCKETS:
         if num_heads <= bucket:
             return bucket
     raise ValueError(f"num_heads={num_heads} exceeds supported FlashMLA buckets")
+
+
+def default_dsa_flashmla_profile(device: torch.device | int | None = None) -> str:
+    """Return the strict FlashMLA DSA profile matching ``device`` (SM90 or SM100)."""
+    if torch.version.hip is not None or not torch.cuda.is_available():
+        raise ValueError("default_dsa_flashmla_profile requires NVIDIA CUDA")
+    if device is None:
+        idx = torch.cuda.current_device()
+    elif isinstance(device, int):
+        idx = device
+    else:
+        idx = device.index if device.index is not None else torch.cuda.current_device()
+    major, minor = torch.cuda.get_device_capability(idx)
+    if major == 9:
+        return DSA_SPARSE_FWD_SM90_PROFILE
+    if major == 10:
+        return DSA_SPARSE_FWD_SM100_PROFILE
+    raise ValueError(
+        f"no strict FlashMLA DSA profile is qualified for SM{major}{minor}; "
+        "supported architectures are SM90 (Hopper) and SM100 (Blackwell B100/B200)"
+    )
 
 
 def normalize_packed_kv(kv: Tensor, d_qk: int) -> Tensor:
@@ -221,18 +260,21 @@ class DSASparseAttnContract:
                 f"profile must be one of {sorted(DSA_SPARSE_FWD_VALID_PROFILES)}, "
                 f"got {self.profile!r}"
             )
-        if self.profile == DSA_SPARSE_FWD_SM90_PROFILE:
+        if self.profile in DSA_SPARSE_FWD_FLASHMLA_PROFILES:
             if self.kv_lora_rank != 512:
                 raise ValueError(
-                    f"SM90 FlashMLA profile requires kv_lora_rank == 512, got {self.kv_lora_rank}"
+                    f"FlashMLA profile {self.profile!r} requires kv_lora_rank == 512, "
+                    f"got {self.kv_lora_rank}"
                 )
             if self.d_qk not in (512, 576):
                 raise ValueError(
-                    f"SM90 FlashMLA profile requires d_qk in (512, 576), got {self.d_qk}"
+                    f"FlashMLA profile {self.profile!r} requires d_qk in (512, 576), "
+                    f"got {self.d_qk}"
                 )
             if self.kv_dtype != "bfloat16":
                 raise ValueError(
-                    f"SM90 FlashMLA profile requires kv_dtype == 'bfloat16', got {self.kv_dtype!r}"
+                    f"FlashMLA profile {self.profile!r} requires kv_dtype == 'bfloat16', "
+                    f"got {self.kv_dtype!r}"
                 )
         if self.index_order != "ascending":
             raise ValueError(
@@ -280,7 +322,7 @@ class DSASparseAttnContract:
 
     @property
     def padded_heads(self) -> int:
-        return padded_head_count(self.num_heads)
+        return padded_head_count(self.num_heads, profile=self.profile)
 
     @property
     def padded_top_k(self) -> int:
@@ -612,14 +654,17 @@ def kimi_k31_dsa_sparse_attn_contract(
 
 __all__ = [
     "DSA_SPARSE_FLASHMLA_HEAD_BUCKETS",
+    "DSA_SPARSE_FWD_FLASHMLA_PROFILES",
     "DSA_SPARSE_FWD_REFERENCE_FP32_PROFILE",
     "DSA_SPARSE_FWD_REFERENCE_FP64_PROFILE",
+    "DSA_SPARSE_FWD_SM100_PROFILE",
     "DSA_SPARSE_FWD_SM90_PROFILE",
     "DSA_SPARSE_FWD_VALID_PROFILES",
     "DSA_SPARSE_INDEX_ALIGN",
     "DSA_SPARSE_INT32_MAX",
     "DSA_SPARSE_MAX_HEADS",
     "DSA_SPARSE_MAX_TOPK",
+    "DSA_SPARSE_SM100_HEAD_BUCKET",
     "DSA_SPARSE_VALID_GATHER_MODES",
     "DSASparseAttnAux",
     "DSASparseAttnContract",
@@ -628,6 +673,7 @@ __all__ = [
     "KIMI_K31_PINNED_REVISION",
     "align_topk_width",
     "check_forward_only_grad",
+    "default_dsa_flashmla_profile",
     "is_flat_paged_bf16",
     "kimi_k31_dsa_sparse_attn_contract",
     "normalize_packed_kv",
