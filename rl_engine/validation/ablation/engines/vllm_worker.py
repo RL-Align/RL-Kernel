@@ -353,7 +353,9 @@ def install_prompt_logprobs_hook(
         orig_compute_logprobs = getattr(sampler_obj, "compute_logprobs", None)
         orig_gather_logprobs = getattr(sampler_obj, "gather_logprobs", None)
         if (
-            not callable(orig_compute_logits)
+            model_obj is None
+            or sampler_obj is None
+            or not callable(orig_compute_logits)
             or not callable(orig_compute_logprobs)
             or not callable(orig_gather_logprobs)
         ):
