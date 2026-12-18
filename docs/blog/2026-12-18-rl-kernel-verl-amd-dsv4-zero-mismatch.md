@@ -4,7 +4,7 @@ By RL-Kernel Team and AMD Team
 
 ## TL;DR
 
-**Train–rollout consistency for DeepSeek-V4-Flash across three two-node parallel configurations on AMD ROCm.** In collaboration with AMD, we evaluated train–rollout log-probability consistency using 16 AMD Instinct GPUs, varying rollout TP and actor EP. All three configurations (M2F-1, M2F-2 and M2F-3) reported a mean absolute log-probability difference of zero.
+**Train–rollout consistency for DeepSeek-V4-Flash across three two-node parallel configurations on AMD ROCm.** In collaboration with AMD, we evaluated train–rollout log-probability consistency using 16 AMD Instinct GPUs in three parallel configurations: M2F-1 (Actor EP8 / Rollout TP8), M2F-2 (Actor EP8 / Rollout TP4) and M2F-3 (Actor EP4 / Rollout TP8), all with Actor TP1/PP2 and Rollout PP1/EP1. All three reported a mean absolute log-probability difference of zero.
 
 ![Train–rollout mismatch, mean absolute log-probability difference and training reward for M2F-1, M2F-2 and M2F-3](../assets/blog/dsv4-rocm-zero-mismatch/m2f-mismatch.png)
 
@@ -190,6 +190,8 @@ Performance is measured for M2F-1 over 28 training steps with the first 8 as war
 | Peak GPU memory allocated (GiB) | 116.5 |
 
 Rollout throughput is the response tokens of the 20 steps divided by the generation time. Peak GPU memory is the maximum allocated memory over all steps and GPUs. In the step time, generation takes 51.9 %, the actor log-probability pass 5.1 %, the actor update 41.9 % and weight synchronization 1.1 %.
+
+These numbers (5,035 s per step, 81 response tokens/s) are a correctness baseline, not an optimized configuration. The rollout runs vLLM in eager mode with prefix caching disabled; the actor update keeps one micro-batch in flight per pipeline stage, with a micro-batch size of one; and optimizer state is offloaded between phases. We have not yet tuned these settings or compared against a matched native baseline.
 
 Over the 28 training steps of the M2F-1 performance run, the Plugin's receipt verification (`qualification.json`) reports 28 effective updates, 0 mismatched tokens and a mean absolute train–rollout log-probability difference of 0.0.
 
