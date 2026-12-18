@@ -240,10 +240,14 @@ def get_extensions():
             # This source contains NVIDIA PTX (cp.async, ldmatrix, and mma.sync).
             # The ROCm dispatcher falls back to PyTorch SDPA for this operator.
             cuda_sources.append("csrc/cuda/attention/prefix_shared_attention.cu")
+            # F2 uses BF16 and fixed FP32 arithmetic, without Hopper-only instructions.
+            cuda_sources.append("csrc/cuda/rope/qknorm_scaled_rope.cu")
 
         nvcc_flags = ["-O3", "-Xfatbin", "-compress-all"]
         if envs.env_flag(envs.KERNEL_ALIGN_USE_FAST_MATH):
             nvcc_flags.extend(["--use_fast_math", "-DRL_KERNEL_USE_FAST_MATH"])
+            if not is_rocm:
+                nvcc_flags.append("-DRL_KERNEL_F2_FAST_MATH_BUILD")
         if not is_rocm:
             cc_major, cc_minor = torch.cuda.get_device_capability()
             enable_sm90 = os.environ.get("KERNEL_ALIGN_FORCE_SM90") == "1"
