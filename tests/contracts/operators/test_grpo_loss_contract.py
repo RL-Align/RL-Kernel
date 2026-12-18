@@ -169,6 +169,8 @@ class TestSequenceOwnership:
             (((0, 4), (4, PADDED_SEQ_LEN - 1)), "cover padded_seq_len"),
             (((0, 3, 99), (3, PADDED_SEQ_LEN)), "exactly 2 endpoints"),
             (((0,), (0, PADDED_SEQ_LEN)), "exactly 2 endpoints"),
+            (((0, 3), (3, 6), (6, PADDED_SEQ_LEN)), "per CP rank"),
+            (((rank, rank + 1) for rank in range(100)), "more than 2"),
         ],
     )
     def test_invalid_token_shard_bounds_rejected(self, token_bounds, match):

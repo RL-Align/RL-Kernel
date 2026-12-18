@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-import math
+import itertools
 from collections.abc import Sequence
 from typing import Any
 
@@ -94,10 +94,16 @@ def _parse_token_shard_bounds(
 ) -> tuple[tuple[int, int], ...]:
     bounds_list: list[tuple[int, int]] = []
     try:
-        for pair in token_shard_bounds:
+        outer = list(itertools.islice(token_shard_bounds, world_size + 1))
+        if len(outer) != world_size:
+            count_desc = f"more than {world_size}" if len(outer) > world_size else str(len(outer))
+            raise ValueError(
+                f"token_shard_bounds must have length sp_world_size={world_size}; got {count_desc}"
+            )
+        for pair in outer:
             if isinstance(pair, (str, bytes)):
                 raise ValueError("token_shard_bounds entries must be (start, end) integer pairs")
-            items = tuple(pair)
+            items = tuple(itertools.islice(pair, 3))
             if len(items) != 2:
                 raise ValueError(
                     f"token_shard_bounds entries must each contain exactly 2 endpoints; "
@@ -118,10 +124,6 @@ def _parse_token_shard_bounds(
         ) from exc
 
     bounds = tuple(bounds_list)
-    if len(bounds) != world_size:
-        raise ValueError(
-            f"token_shard_bounds must have length sp_world_size={world_size}; got {len(bounds)}"
-        )
     expected_start = 0
     for rank, (start, end) in enumerate(bounds):
         if end <= start:
@@ -135,88 +137,70 @@ def _parse_token_shard_bounds(
     return bounds
 
 
-def _resolve_sp_shard_lengths(
-    local_len: int,
-    world_size: int,
-    sp_rank: int,
-    token_shard_bounds: Sequence[tuple[int, int]] | None,
-    *,
-    sp_group: Any = None,
-    non_seq_shape: tuple[int, ...] = (),
-) -> tuple[int, ...]:
+def _require_sp_group_world_size(sp_group: Any) -> int:
+    if sp_group is None:
+        return 0
+    import torch.distributed as dist
+
+    if not dist.is_available() or not dist.is_initialized():
+        raise RuntimeError(
+            "sp_group was provided for a sequence-parallel reduction, "
+            "but torch.distributed is not available or not initialized"
+        )
+    world_size = int(dist.get_world_size(group=sp_group))
+    if world_size < 1:
+        raise ValueError(
+            f"caller is not a member of sp_group (get_world_size returned {world_size})"
+        )
+    return world_size
+
+
+def _propagate_sp_error(sp_group: Any, local_error: Exception | None) -> None:
+    world_size = _require_sp_group_world_size(sp_group)
     if world_size <= 1:
-        if token_shard_bounds is None:
-            return (local_len,)
-        bounds = _parse_token_shard_bounds(token_shard_bounds, 1)
-        declared_len = bounds[0][1] - bounds[0][0]
-        if declared_len != local_len:
-            raise ValueError(
-                f"local sequence length {local_len} does not match "
-                f"token_shard_bounds[0] length {declared_len}"
-            )
-        return (local_len,)
+        if local_error is not None:
+            raise local_error
+        return
 
     import torch.distributed as dist
 
-    local_err: str | None = None
-    parsed_bounds: tuple[tuple[int, int], ...] | None = None
-    if token_shard_bounds is not None:
-        try:
-            parsed_bounds = _parse_token_shard_bounds(token_shard_bounds, world_size)
-        except ValueError as exc:
-            local_err = str(exc)
-
-    meta: list[Any] = [None] * world_size
-    dist.all_gather_object(
-        meta,
-        (int(local_len), tuple(non_seq_shape), parsed_bounds, local_err),
-        group=sp_group,
-    )
-
-    for rank, (_, _, _, err) in enumerate(meta):
-        if err is not None:
-            raise ValueError(f"SP shard validation failed on rank {rank}: {err}")
-
-    ref_non_seq = meta[0][1]
-    for rank, (_, rank_non_seq, _, _) in enumerate(meta):
-        if rank_non_seq != ref_non_seq:
-            raise ValueError(
-                f"SP ranks disagree on non-sequence tensor shape: rank 0 has {ref_non_seq} "
-                f"but rank {rank} has {rank_non_seq}"
-            )
-
-    ref_bounds = meta[0][2]
-    for rank, (_, _, rank_bounds, _) in enumerate(meta):
-        if rank_bounds != ref_bounds:
-            raise ValueError(
-                f"SP ranks disagree on token_shard_bounds: rank 0 has {ref_bounds} "
-                f"but rank {rank} has {rank_bounds}"
-            )
-
-    actual_lengths = tuple(int(entry[0]) for entry in meta)
-    if ref_bounds is None:
-        return actual_lengths
-
-    declared_lengths = tuple(end - start for start, end in ref_bounds)
-    for rank, (actual, declared) in enumerate(zip(actual_lengths, declared_lengths, strict=True)):
-        if actual != declared:
-            raise ValueError(
-                f"rank {rank} local sequence length {actual} does not match "
-                f"token_shard_bounds[{rank}] length {declared}"
-            )
-    return declared_lengths
+    err_msg = None if local_error is None else f"{type(local_error).__name__}: {local_error}"
+    gathered: list[Any] = [None] * world_size
+    dist.all_gather_object(gathered, err_msg, group=sp_group)
+    if local_error is not None:
+        raise local_error
+    for rank, other_err in enumerate(gathered):
+        if other_err is not None:
+            raise RuntimeError(f"peer SP rank {rank} failed before SP reduction: {other_err}")
 
 
-def _gather_sp_tensor(
-    local_tensor: torch.Tensor,
+def _masked_fp32_values(
+    values: torch.Tensor, mask: torch.Tensor | None
+) -> tuple[torch.Tensor, int]:
+    values_fp32 = values.float().contiguous()
+    if mask is None:
+        return values_fp32, int(values_fp32.numel())
+    bool_mask = _bool_mask(mask, device=values.device)
+    try:
+        bool_mask = bool_mask.expand_as(values_fp32)
+    except RuntimeError as exc:
+        raise ValueError(
+            f"mask shape {tuple(mask.shape)} is not broadcastable to "
+            f"values shape {tuple(values.shape)}"
+        ) from exc
+    masked = values_fp32.masked_fill(~bool_mask, 0.0).contiguous()
+    return masked, int(bool_mask.sum().item())
+
+
+def _sp_prepare_and_gather(
+    values: torch.Tensor,
+    mask: torch.Tensor | None,
     *,
     sp_group: Any,
     token_shard_bounds: Sequence[tuple[int, int]] | None,
     seq_dim: int,
-    keep_grad: bool,
-    shard_lengths: tuple[int, ...] | None = None,
-) -> tuple[torch.Tensor, tuple[int, ...]]:
-    """Gather shards along ``seq_dim`` in rank order while keeping local gradients live.
+) -> tuple[torch.Tensor, int]:
+    """Validate and gather shards along ``seq_dim`` in rank order, preserving local gradients.
 
     Because peer shards are gathered as detached constants and only this rank's
     local shard stays connected to autograd, backward produces exact per-token
@@ -227,78 +211,120 @@ def _gather_sp_tensor(
     gradients across SP ranks.
     """
 
-    if sp_group is None:
-        lengths = (
-            shard_lengths
-            if shard_lengths is not None
-            else _resolve_sp_shard_lengths(local_tensor.size(seq_dim), 1, 0, token_shard_bounds)
-        )
-        return local_tensor, lengths
+    world_size = _require_sp_group_world_size(sp_group)
+
+    dim = 0
+    local_len = 0
+    non_seq_shape: tuple[int, ...] = ()
+    local_active_count = 0
+    parsed_bounds: tuple[tuple[int, int], ...] | None = None
+    masked: torch.Tensor | None = None
+    local_err: ValueError | None = None
+
+    try:
+        dim = _normalize_seq_dim(values.ndim, seq_dim)
+        masked, local_active_count = _masked_fp32_values(values, mask)
+        local_len = masked.size(dim)
+        non_seq_shape = tuple(size for idx, size in enumerate(masked.shape) if idx != dim)
+        if token_shard_bounds is not None:
+            parsed_bounds = _parse_token_shard_bounds(token_shard_bounds, max(world_size, 1))
+    except ValueError as exc:
+        local_err = exc
+
+    if world_size <= 1:
+        if local_err is not None:
+            raise local_err
+        assert masked is not None
+        if parsed_bounds is not None:
+            declared_len = parsed_bounds[0][1] - parsed_bounds[0][0]
+            if declared_len != local_len:
+                raise ValueError(
+                    f"local sequence length {local_len} does not match "
+                    f"token_shard_bounds[0] length {declared_len}"
+                )
+        return masked, local_active_count
+
     import torch.distributed as dist
 
-    if not dist.is_available() or not dist.is_initialized():
-        raise RuntimeError(
-            "sp_group was provided for a sequence-parallel reduction, "
-            "but torch.distributed is not available or not initialized"
-        )
-    world_size = dist.get_world_size(group=sp_group)
-    if world_size <= 1:
-        lengths = (
-            shard_lengths
-            if shard_lengths is not None
-            else _resolve_sp_shard_lengths(local_tensor.size(seq_dim), 1, 0, token_shard_bounds)
-        )
-        return local_tensor, lengths
-
     sp_rank = dist.get_rank(group=sp_group)
-    local_len = local_tensor.size(seq_dim)
-    non_seq_shape = tuple(size for idx, size in enumerate(local_tensor.shape) if idx != seq_dim)
-    lengths = (
-        shard_lengths
-        if shard_lengths is not None
-        else _resolve_sp_shard_lengths(
-            local_len,
-            world_size,
-            sp_rank,
-            token_shard_bounds,
-            sp_group=sp_group,
-            non_seq_shape=non_seq_shape,
-        )
+    meta: list[Any] = [None] * world_size
+    dist.all_gather_object(
+        meta,
+        (
+            int(local_len),
+            int(dim),
+            non_seq_shape,
+            int(local_active_count),
+            parsed_bounds,
+            None if local_err is None else str(local_err),
+        ),
+        group=sp_group,
     )
+
+    for rank, (_, _, _, _, _, err) in enumerate(meta):
+        if err is not None:
+            if local_err is not None:
+                raise local_err
+            raise ValueError(f"SP shard validation failed on rank {rank}: {err}")
+
+    ref_dim = meta[0][1]
+    for rank, (_, rank_dim, _, _, _, _) in enumerate(meta):
+        if rank_dim != ref_dim:
+            raise ValueError(
+                f"SP ranks disagree on normalized seq_dim: rank 0 has {ref_dim} "
+                f"but rank {rank} has {rank_dim}"
+            )
+
+    ref_non_seq = meta[0][2]
+    for rank, (_, _, rank_non_seq, _, _, _) in enumerate(meta):
+        if rank_non_seq != ref_non_seq:
+            raise ValueError(
+                f"SP ranks disagree on non-sequence tensor shape: rank 0 has {ref_non_seq} "
+                f"but rank {rank} has {rank_non_seq}"
+            )
+
+    ref_bounds = meta[0][4]
+    for rank, (_, _, _, _, rank_bounds, _) in enumerate(meta):
+        if rank_bounds != ref_bounds:
+            raise ValueError(
+                f"SP ranks disagree on token_shard_bounds: rank 0 has {ref_bounds} "
+                f"but rank {rank} has {rank_bounds}"
+            )
+
+    actual_lengths = tuple(int(entry[0]) for entry in meta)
+    if ref_bounds is not None:
+        declared_lengths = tuple(end - start for start, end in ref_bounds)
+        for rank, (actual, declared) in enumerate(
+            zip(actual_lengths, declared_lengths, strict=True)
+        ):
+            if actual != declared:
+                raise ValueError(
+                    f"rank {rank} local sequence length {actual} does not match "
+                    f"token_shard_bounds[{rank}] length {declared}"
+                )
+        lengths = declared_lengths
+    else:
+        lengths = actual_lengths
+
+    total_active_count = sum(int(entry[3]) for entry in meta)
+    assert masked is not None
     max_local = max(lengths)
     if max_local == 0:
-        return local_tensor, lengths
+        return masked, total_active_count
 
-    pad_shape = list(local_tensor.shape)
-    pad_shape[seq_dim] = max_local
-    padded = local_tensor.new_zeros(pad_shape)
-    dest = padded.narrow(seq_dim, 0, local_len)
-    dest.copy_(local_tensor.detach() if keep_grad else local_tensor)
+    pad_shape = list(masked.shape)
+    pad_shape[dim] = max_local
+    padded = masked.new_zeros(pad_shape)
+    dest = padded.narrow(dim, 0, local_len)
+    dest.copy_(masked.detach())
 
     gathered = [torch.empty_like(padded) for _ in range(world_size)]
     dist.all_gather(gathered, padded.contiguous(), group=sp_group)
     pieces = [
-        local_tensor if rank == sp_rank else gathered[rank].narrow(seq_dim, 0, length)
+        masked if rank == sp_rank else gathered[rank].narrow(dim, 0, length)
         for rank, length in enumerate(lengths)
     ]
-    return torch.cat(pieces, dim=seq_dim), lengths
-
-
-def _masked_fp32_values(
-    values: torch.Tensor, mask: torch.Tensor | None
-) -> tuple[torch.Tensor, torch.Tensor | None]:
-    values_fp32 = values.float()
-    if mask is None:
-        return values_fp32, None
-    bool_mask = _bool_mask(mask, device=values.device)
-    try:
-        bool_mask = bool_mask.expand_as(values_fp32)
-    except RuntimeError as exc:
-        raise ValueError(
-            f"mask shape {tuple(mask.shape)} is not broadcastable to "
-            f"values shape {tuple(values.shape)}"
-        ) from exc
-    return values_fp32.masked_fill(~bool_mask, 0.0), bool_mask.to(dtype=torch.long)
+    return torch.cat(pieces, dim=dim).contiguous(), total_active_count
 
 
 def sp_masked_sum(
@@ -318,14 +344,12 @@ def sp_masked_sum(
     ``sp_world_size`` before ``backward()`` if an engine averages across SP ranks).
     """
 
-    dim = _normalize_seq_dim(values.ndim, seq_dim)
-    masked, _ = _masked_fp32_values(values, mask)
-    assembled, _ = _gather_sp_tensor(
-        masked,
+    assembled, _ = _sp_prepare_and_gather(
+        values,
+        mask,
         sp_group=sp_group,
         token_shard_bounds=token_shard_bounds,
-        seq_dim=dim,
-        keep_grad=True,
+        seq_dim=seq_dim,
     )
     return assembled.sum()
 
@@ -349,29 +373,14 @@ def sp_masked_mean(
     an engine averages across SP ranks).
     """
 
-    dim = _normalize_seq_dim(values.ndim, seq_dim)
-    masked, counts = _masked_fp32_values(values, mask)
-    assembled, lengths = _gather_sp_tensor(
-        masked,
+    assembled, total_active = _sp_prepare_and_gather(
+        values,
+        mask,
         sp_group=sp_group,
         token_shard_bounds=token_shard_bounds,
-        seq_dim=dim,
-        keep_grad=True,
+        seq_dim=seq_dim,
     )
-    if counts is None:
-        non_seq_elems = math.prod(size for idx, size in enumerate(values.shape) if idx != dim)
-        total_elems = non_seq_elems * sum(lengths)
-        denom = torch.tensor(total_elems, device=assembled.device, dtype=assembled.dtype)
-    else:
-        gathered_counts, _ = _gather_sp_tensor(
-            counts,
-            sp_group=sp_group,
-            token_shard_bounds=token_shard_bounds,
-            seq_dim=dim,
-            keep_grad=False,
-            shard_lengths=lengths,
-        )
-        denom = gathered_counts.sum().to(dtype=assembled.dtype)
+    denom = torch.tensor(total_active, device=assembled.device, dtype=assembled.dtype)
     return assembled.sum() / denom.clamp_min(eps)
 
 

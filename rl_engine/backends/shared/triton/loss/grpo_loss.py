@@ -10,7 +10,7 @@ import triton.language as tl
 
 from rl_engine.backends.shared.triton.loss.ratio_kl import TritonRatioKLOp
 from rl_engine.backends.shared.triton.pair_tree import pair_tree_sum
-from rl_engine.reference.definitions import sp_masked_mean
+from rl_engine.reference.definitions import _propagate_sp_error, sp_masked_mean
 from rl_engine.reference.loss.group_advantages import variance_floor
 
 
@@ -221,42 +221,67 @@ class TritonGRPOLossOp:
         ``loss`` scaled by ``sp_world_size`` before ``backward()`` if an engine
         averages across SP ranks).
         """
-        if sp_group is None and token_shard_bounds is not None:
-            raise ValueError("token_shard_bounds requires a non-None sp_group")
-        if policy_logits.device.type not in ("cuda", "hip", "xpu", "musa"):
-            raise RuntimeError(
-                "TritonGRPOLossOp requires accelerator tensors " "(CUDA / ROCm / XPU / MUSA)."
-            )
-        if completion_mask.ndim != 2:
-            raise ValueError("completion_mask must be 2D [num_sequences, completion_len].")
-
-        ratio, kl_terms = self._ratio_kl(
-            policy_logits, ref_logits, action_ids, completion_mask, old_logps
-        )
-        bool_mask = completion_mask.bool()
-        adv = self.expand_advantages(sample_advantages, completion_mask).float()
-        unclipped = ratio * adv
-        clipped = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv
-        policy_loss_terms = -torch.minimum(unclipped, clipped)
-
         if sp_group is None:
+            if token_shard_bounds is not None:
+                raise ValueError("token_shard_bounds requires a non-None sp_group")
+            if policy_logits.device.type not in ("cuda", "hip", "xpu", "musa"):
+                raise RuntimeError(
+                    "TritonGRPOLossOp requires accelerator tensors " "(CUDA / ROCm / XPU / MUSA)."
+                )
+            if completion_mask.ndim != 2:
+                raise ValueError("completion_mask must be 2D [num_sequences, completion_len].")
+
+            ratio, kl_terms = self._ratio_kl(
+                policy_logits, ref_logits, action_ids, completion_mask, old_logps
+            )
+            bool_mask = completion_mask.bool()
+            adv = self.expand_advantages(sample_advantages, completion_mask).float()
+            unclipped = ratio * adv
+            clipped = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv
+            policy_loss_terms = -torch.minimum(unclipped, clipped)
+
             policy_loss = self._masked_mean(policy_loss_terms, bool_mask)
             kl = self._masked_mean(kl_terms, bool_mask)
-        else:
-            policy_loss = sp_masked_mean(
-                policy_loss_terms,
-                bool_mask,
-                sp_group=sp_group,
-                token_shard_bounds=token_shard_bounds,
-                seq_dim=1,
+            return policy_loss + beta * kl, policy_loss, kl
+
+        prep_error: Exception | None = None
+        bool_mask: torch.Tensor | None = None
+        policy_loss_terms: torch.Tensor | None = None
+        kl_terms: torch.Tensor | None = None
+        try:
+            if policy_logits.device.type not in ("cuda", "hip", "xpu", "musa"):
+                raise RuntimeError(
+                    "TritonGRPOLossOp requires accelerator tensors (CUDA / ROCm / XPU / MUSA)."
+                )
+            if completion_mask.ndim != 2:
+                raise ValueError("completion_mask must be 2D [num_sequences, completion_len].")
+            ratio, kl_terms = self._ratio_kl(
+                policy_logits, ref_logits, action_ids, completion_mask, old_logps
             )
-            kl = sp_masked_mean(
-                kl_terms,
-                bool_mask,
-                sp_group=sp_group,
-                token_shard_bounds=token_shard_bounds,
-                seq_dim=1,
-            )
+            bool_mask = completion_mask.bool()
+            adv = self.expand_advantages(sample_advantages, completion_mask).float()
+            unclipped = ratio * adv
+            clipped = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv
+            policy_loss_terms = -torch.minimum(unclipped, clipped)
+        except Exception as exc:
+            prep_error = exc
+        _propagate_sp_error(sp_group, prep_error)
+        assert policy_loss_terms is not None and kl_terms is not None and bool_mask is not None
+
+        policy_loss = sp_masked_mean(
+            policy_loss_terms,
+            bool_mask,
+            sp_group=sp_group,
+            token_shard_bounds=token_shard_bounds,
+            seq_dim=1,
+        )
+        kl = sp_masked_mean(
+            kl_terms,
+            bool_mask,
+            sp_group=sp_group,
+            token_shard_bounds=token_shard_bounds,
+            seq_dim=1,
+        )
         return policy_loss + beta * kl, policy_loss, kl
 
     def forward(
@@ -276,12 +301,27 @@ class TritonGRPOLossOp:
         sp_group: Any = None,
         token_shard_bounds: Optional[Sequence[Tuple[int, int]]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        sample_advantages = self.group_advantages(
-            rewards,
-            samples_per_prompt=samples_per_prompt,
-            group_boundaries=group_boundaries,
-            eps=eps,
-        )
+        if sp_group is None:
+            sample_advantages = self.group_advantages(
+                rewards,
+                samples_per_prompt=samples_per_prompt,
+                group_boundaries=group_boundaries,
+                eps=eps,
+            )
+        else:
+            adv_error: Exception | None = None
+            sample_advantages: torch.Tensor | None = None
+            try:
+                sample_advantages = self.group_advantages(
+                    rewards,
+                    samples_per_prompt=samples_per_prompt,
+                    group_boundaries=group_boundaries,
+                    eps=eps,
+                )
+            except Exception as exc:
+                adv_error = exc
+            _propagate_sp_error(sp_group, adv_error)
+            assert sample_advantages is not None
         return self.apply(
             policy_logits,
             ref_logits,

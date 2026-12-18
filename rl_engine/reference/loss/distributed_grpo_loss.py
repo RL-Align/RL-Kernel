@@ -10,6 +10,7 @@ from typing import Any, Iterator
 
 import torch
 
+from rl_engine.contracts.operators.logprob import LogprobContractError
 from rl_engine.contracts.operators.loss import (
     AdvantageNormalizer,
     GRPOLossContract,
@@ -18,6 +19,9 @@ from rl_engine.contracts.operators.loss import (
     TokenNormalizer,
 )
 from rl_engine.reference.logprob.vocab_parallel_logp import (
+    _TORCH_TO_CONTRACT_DTYPE,
+    _tile_size,
+    _validate_active_targets,
     DEFAULT_NUM_VOCAB_TILES,
     VocabParallelLogprobOp,
 )
@@ -95,41 +99,46 @@ def _validate_group_membership(
         )
 
 
-def _validate_groups(
+def _resolve_mesh_groups(
     contract: GRPOLossContract,
     dp_group: Any,
     cp_group: Any,
     tp_group: Any,
-) -> None:
+) -> tuple[list[tuple[str, Any]], LossContractError | None]:
     sharding = contract.sharding
     tp_sharding = contract.logprob.sharding
-    if sharding.dp_world_size > 1:
+    axes: list[tuple[str, Any]] = []
+    group_error: LossContractError | None = None
+
+    for axis_name, group, world_size, rank in (
+        ("dp", dp_group, sharding.dp_world_size, sharding.dp_rank),
+        ("cp", cp_group, sharding.cp_world_size, sharding.cp_rank),
+        ("tp", tp_group, tp_sharding.tp_world_size, tp_sharding.tp_rank),
+    ):
+        if group is None and world_size <= 1:
+            continue
         dist = _require_distributed_initialized()
-        _validate_group_membership(
-            dist,
-            dp_group,
-            sharding.dp_world_size,
-            sharding.dp_rank,
-            axis_name="dp",
-        )
-    if sharding.cp_world_size > 1:
-        dist = _require_distributed_initialized()
-        _validate_group_membership(
-            dist,
-            cp_group,
-            sharding.cp_world_size,
-            sharding.cp_rank,
-            axis_name="cp",
-        )
-    if tp_sharding.tp_world_size > 1:
-        dist = _require_distributed_initialized()
-        _validate_group_membership(
-            dist,
-            tp_group,
-            tp_sharding.tp_world_size,
-            tp_sharding.tp_rank,
-            axis_name="tp",
-        )
+        group_world = int(dist.get_world_size(group=group))
+        if group_world < 1:
+            raise LossContractError(
+                f"caller is not a member of {axis_name}_group (world_size={group_world})"
+            )
+        group_rank = int(dist.get_rank(group=group))
+        if group_world > 1:
+            axes.append((axis_name.upper(), group))
+        if group_error is None:
+            if group_world != world_size:
+                group_error = LossContractError(
+                    f"{axis_name}_group world size {group_world} does not match the contract "
+                    f"{axis_name}_world_size={world_size}; pass the {axis_name.upper()} subgroup, "
+                    "not the global group"
+                )
+            elif group_rank != rank:
+                group_error = LossContractError(
+                    f"{axis_name}_group rank {group_rank} does not match the contract "
+                    f"{axis_name}_rank={rank}"
+                )
+    return axes, group_error
 
 
 def _validate_tensors(
@@ -139,6 +148,9 @@ def _validate_tensors(
     old_logps: torch.Tensor,
     rewards: torch.Tensor,
     contract: GRPOLossContract,
+    num_vocab_tiles: int,
+    *,
+    validate: bool,
 ) -> None:
     sharding = contract.sharding
     num_rows = sharding.local_num_token_slots
@@ -157,6 +169,11 @@ def _validate_tensors(
             f"ref_local_logits shape {tuple(ref_local_logits.shape)} must match "
             f"policy_local_logits shape {tuple(policy_local_logits.shape)}"
         )
+    if ref_local_logits is not None and ref_local_logits.device != policy_local_logits.device:
+        raise LossContractError(
+            f"ref_local_logits device {ref_local_logits.device} must match "
+            f"policy_local_logits device {policy_local_logits.device}"
+        )
     if ref_local_logits is None and contract.objective.uses_reference_model:
         raise LossContractError(
             f"objective.beta={contract.objective.beta} puts the reference KL in the loss, "
@@ -168,28 +185,69 @@ def _validate_tensors(
                 f"{name} must be 1-D with one entry per owned token slot; got shape "
                 f"{tuple(tensor.shape)} for {num_rows} slots"
             )
+        if tensor.device != policy_local_logits.device:
+            raise LossContractError(
+                f"{name} device {tensor.device} must match "
+                f"policy_local_logits device {policy_local_logits.device}"
+            )
     if rewards.dim() != 1 or rewards.shape[0] != sharding.local_num_sequences:
         raise LossContractError(
             "rewards must be 1-D with one entry per sequence this rank owns; got shape "
             f"{tuple(rewards.shape)} for {sharding.local_num_sequences} sequences"
         )
 
-
-def _active_mesh_axes(
-    contract: GRPOLossContract, dp_group: Any, cp_group: Any, tp_group: Any
-) -> list[tuple[str, Any]]:
-    return [
-        (axis, group)
-        for axis, group, world_size in (
-            ("DP", dp_group, contract.sharding.dp_world_size),
-            ("CP", cp_group, contract.sharding.cp_world_size),
-            ("TP", tp_group, contract.logprob.sharding.tp_world_size),
+    # Validate local logprob contract requirements before any nested TP collective runs.
+    _tile_size(contract.logprob, num_vocab_tiles)
+    lp_sharding = contract.logprob.sharding
+    if policy_local_logits.shape[1] != lp_sharding.local_vocab_size:
+        raise LogprobContractError(
+            f"policy_local_logits has {policy_local_logits.shape[1]} vocab columns but the "
+            f"contract declares local shard [{lp_sharding.local_vocab_start}, "
+            f"{lp_sharding.local_vocab_end}) of size {lp_sharding.local_vocab_size}"
         )
-        if world_size > 1
-    ]
+    if policy_local_logits.shape[0] != contract.logprob.mask.num_tokens:
+        raise LogprobContractError(
+            f"policy_local_logits has {policy_local_logits.shape[0]} tokens but MaskSpec "
+            f"declares num_tokens={contract.logprob.mask.num_tokens}"
+        )
+    if _TORCH_TO_CONTRACT_DTYPE.get(policy_local_logits.dtype) is not contract.logprob.dtype:
+        raise LogprobContractError(
+            f"policy_local_logits dtype {policy_local_logits.dtype} does not match the "
+            f"contract dtype {contract.logprob.dtype.value}"
+        )
+    if (
+        ref_local_logits is not None
+        and _TORCH_TO_CONTRACT_DTYPE.get(ref_local_logits.dtype) is not contract.logprob.dtype
+    ):
+        raise LogprobContractError(
+            f"ref_local_logits dtype {ref_local_logits.dtype} does not match the "
+            f"contract dtype {contract.logprob.dtype.value}"
+        )
+    if validate:
+        active_mask = torch.tensor(
+            contract.logprob.mask.active_mask,
+            dtype=torch.bool,
+            device=policy_local_logits.device,
+        )
+        _validate_active_targets(action_ids, active_mask, lp_sharding.real_vocab_size)
 
 
-def _propagate_mesh_error(local_error: Exception | None, axes: list[tuple[str, Any]]) -> None:
+def _orthogonal_coordinate(contract: GRPOLossContract, axis: str) -> tuple[int, ...]:
+    sharding = contract.sharding
+    tp_rank = contract.logprob.sharding.tp_rank
+    if axis == "DP":
+        return (sharding.cp_rank, tp_rank)
+    if axis == "CP":
+        return (sharding.dp_rank, tp_rank)
+    return (sharding.dp_rank, sharding.cp_rank)
+
+
+def _propagate_mesh_error(
+    local_error: Exception | None,
+    axes: list[tuple[str, Any]],
+    *,
+    has_ref: bool | None = None,
+) -> None:
     if not axes:
         if local_error is not None:
             raise local_error
@@ -199,14 +257,23 @@ def _propagate_mesh_error(local_error: Exception | None, axes: list[tuple[str, A
     err_msg: str | None = (
         None if local_error is None else f"{type(local_error).__name__}: {local_error}"
     )
+    ref_flag = None if has_ref is None else bool(has_ref)
     sweep = list(axes) + list(reversed(axes[:-1]))
     for _, group in sweep:
         gathered: list[Any] = [None] * dist.get_world_size(group=group)
-        dist.all_gather_object(gathered, err_msg, group=group)
+        dist.all_gather_object(gathered, (err_msg, ref_flag), group=group)
         if err_msg is None:
-            for other_err in gathered:
+            for other_err, _ in gathered:
                 if other_err is not None:
                     err_msg = other_err
+                    break
+        if err_msg is None and ref_flag is not None:
+            for rank, (_, other_ref) in enumerate(gathered):
+                if other_ref != ref_flag:
+                    err_msg = (
+                        "cross-rank check failed: sibling ranks disagree on "
+                        f"ref_local_logits presence ({ref_flag} vs rank {rank} {other_ref})"
+                    )
                     break
 
     if local_error is not None:
@@ -217,48 +284,56 @@ def _propagate_mesh_error(local_error: Exception | None, axes: list[tuple[str, A
 
 def _preflight_cross_rank_agreement(
     contract: GRPOLossContract,
-    dp_group: Any,
-    cp_group: Any,
-    tp_group: Any,
+    axes: list[tuple[str, Any]],
     num_vocab_tiles: int,
     *,
+    has_ref: bool,
     local_error: Exception | None = None,
     rewards_bits: tuple[int, ...] | None = None,
 ) -> None:
     """All-gather preflight metadata across all active axes without early-exit deadlocks."""
 
-    axes = _active_mesh_axes(contract, dp_group, cp_group, tp_group)
     if not axes:
         if local_error is not None:
             raise local_error
         return
 
     dist = _require_distributed_initialized()
-    payload = (contract.cross_rank_fingerprint(), BACKEND_ID, int(num_vocab_tiles))
+    payload = (contract.cross_rank_fingerprint(), BACKEND_ID, int(num_vocab_tiles), bool(has_ref))
     err_msg: str | None = (
         None if local_error is None else f"{type(local_error).__name__}: {local_error}"
     )
 
     for axis, group in axes:
         axis_rewards = rewards_bits if axis in ("CP", "TP") else None
+        coord = _orthogonal_coordinate(contract, axis)
         gathered: list[Any] = [None] * dist.get_world_size(group=group)
-        dist.all_gather_object(gathered, (payload, axis_rewards, err_msg), group=group)
-        for _, _, other_err in gathered:
+        dist.all_gather_object(gathered, (payload, axis_rewards, coord, err_msg), group=group)
+        for _, _, _, other_err in gathered:
             if err_msg is None and other_err is not None:
                 err_msg = other_err
                 break
         if err_msg is None:
-            for rank, (other_payload, _, _) in enumerate(gathered):
+            for rank, (other_payload, _, _, _) in enumerate(gathered):
                 if other_payload != payload:
                     err_msg = (
                         f"cross-rank preflight failed on the {axis} axis: this rank has {payload} "
                         f"but {axis} rank {rank} has {other_payload}; every rank must agree on "
-                        "the contract fingerprint, backend id and num_vocab_tiles before any "
-                        "collective"
+                        "the contract fingerprint, backend id, num_vocab_tiles and ref presence "
+                        "before any collective"
+                    )
+                    break
+        if err_msg is None:
+            for rank, (_, _, other_coord, _) in enumerate(gathered):
+                if other_coord != coord:
+                    err_msg = (
+                        f"cross-rank preflight failed on the {axis} axis: non-Cartesian group "
+                        f"peers disagree on orthogonal rank coordinate ({coord} vs rank {rank} "
+                        f"{other_coord})"
                     )
                     break
         if err_msg is None and axis_rewards is not None:
-            for rank, (_, other_rewards, _) in enumerate(gathered):
+            for rank, (_, other_rewards, _, _) in enumerate(gathered):
                 if other_rewards != axis_rewards:
                     err_msg = (
                         f"cross-rank preflight failed on the {axis} axis: this rank and "
@@ -475,28 +550,32 @@ class DistributedGRPOLossOp:
         therefore yields exact local per-token/per-logits gradients on each
         rank, so shared parameter gradients across CP and DP ranks must be
         SUM-reduced (or scaled by the averaging group size before ``backward()``
-        if an engine averages across those ranks).
+        if an engine averages across those ranks). Callers passing
+        ``validate=False`` must supply valid Cartesian ``(dp_group, cp_group,
+        tp_group)`` subgroups.
         """
         if not isinstance(contract, GRPOLossContract):
             raise LossContractError("contract must be a GRPOLossContract")
-        _validate_groups(contract, dp_group, cp_group, tp_group)
         sharding = contract.sharding
         objective = contract.objective
-        mesh_axes = _active_mesh_axes(contract, dp_group, cp_group, tp_group)
+        mesh_axes, local_error = _resolve_mesh_groups(contract, dp_group, cp_group, tp_group)
 
-        local_error: LossContractError | None = None
-        try:
-            _validate_tensors(
-                policy_local_logits,
-                ref_local_logits,
-                action_ids,
-                old_logps,
-                rewards,
-                contract,
-            )
-        except LossContractError as exc:
-            local_error = exc
+        if local_error is None:
+            try:
+                _validate_tensors(
+                    policy_local_logits,
+                    ref_local_logits,
+                    action_ids,
+                    old_logps,
+                    rewards,
+                    contract,
+                    num_vocab_tiles,
+                    validate=validate,
+                )
+            except (LossContractError, LogprobContractError) as exc:
+                local_error = exc
 
+        has_ref = ref_local_logits is not None
         rewards_bits: tuple[int, ...] | None = None
         if (
             local_error is None
@@ -510,17 +589,16 @@ class DistributedGRPOLossOp:
         if validate:
             _preflight_cross_rank_agreement(
                 contract,
-                dp_group,
-                cp_group,
-                tp_group,
+                mesh_axes,
                 num_vocab_tiles,
+                has_ref=has_ref,
                 local_error=local_error,
                 rewards_bits=rewards_bits,
             )
-        elif local_error is not None:
-            raise local_error
+        else:
+            _propagate_mesh_error(local_error, mesh_axes, has_ref=has_ref)
 
-        if validate and (sharding.dp_world_size > 1 or sharding.cp_world_size > 1):
+        if mesh_axes:
             logprob_error: Exception | None = None
             try:
                 logp_policy, _ = self._logprob.apply(
@@ -555,7 +633,7 @@ class DistributedGRPOLossOp:
         if ref_local_logits is None:
             kl_terms = torch.zeros_like(logp_policy)
         else:
-            if validate and (sharding.dp_world_size > 1 or sharding.cp_world_size > 1):
+            if mesh_axes:
                 ref_error: Exception | None = None
                 try:
                     with torch.no_grad():

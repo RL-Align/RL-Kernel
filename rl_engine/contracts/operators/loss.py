@@ -14,6 +14,7 @@ to a scalar::
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import math
 from dataclasses import dataclass, field
@@ -443,10 +444,19 @@ class LossShardingSpec:
     ) -> tuple[tuple[int, int], ...]:
         bounds_list: list[tuple[int, int]] = []
         try:
-            for pair in raw:
+            outer = list(itertools.islice(raw, world_size + 1))
+            if len(outer) != world_size:
+                count_desc = (
+                    f"more than {world_size}" if len(outer) > world_size else str(len(outer))
+                )
+                raise LossContractError(
+                    f"{field_name} must declare exactly one (start, end) pair per {axis_label}; "
+                    f"got {count_desc} pairs for world_size={world_size}"
+                )
+            for pair in outer:
                 if isinstance(pair, (str, bytes)):
                     raise TypeError("partition entry cannot be a string or bytes")
-                items = tuple(pair)
+                items = tuple(itertools.islice(pair, 3))
                 if len(items) != 2:
                     raise LossContractError(
                         f"{field_name} entries must each contain exactly 2 endpoints; got {pair!r}"
@@ -457,11 +467,6 @@ class LossShardingSpec:
                 f"{field_name} must be an iterable of (start, end) integer pairs"
             ) from exc
         bounds = tuple(bounds_list)
-        if len(bounds) != world_size:
-            raise LossContractError(
-                f"{field_name} must declare exactly one (start, end) pair per {axis_label}; "
-                f"got {len(bounds)} pairs for world_size={world_size}"
-            )
         expected_start = 0
         for rank, (start, end) in enumerate(bounds):
             for name, value in (
