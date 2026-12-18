@@ -86,6 +86,12 @@ jobs:
             tests/ops/rope/test_qwen3_6_partial_rope.py \
             tests/benchmarks/test_qwen3_6_partial_rope_benchmark.py
 
+      - name: Run MoE Fixed-Slot Combine Tests (CPU-safe)
+        run: |
+          python -m pytest -q -rs \
+            tests/ops/moe/test_fixed_slot_combine.py \
+            tests/benchmarks/test_fixed_slot_combine_benchmark.py
+
       - name: Run Cross-Configuration Contract Tests (CPU-safe)
         run: |
           PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q \

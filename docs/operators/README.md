@@ -27,6 +27,7 @@ Every operator page should include:
 - [GRPO Loss](grpo-loss.md)
 - [RoPE](rope.md)
 - [Qwen3.6-35B-A3B Partial RoPE](qwen3-6-partial-rope.md)
+- [MoE Fixed-Slot Combine](fixed-slot-combine.md)
 - [LM Head](lm_head.md)
 - [Policy Ratio + KL Penalty](ratio-kl.md)
 - [Pack and Pad](pack-and-pad.md)
