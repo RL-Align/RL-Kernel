@@ -168,6 +168,10 @@ class RoPESM90Op:
                 f"got compute capability {torch.cuda.get_device_capability(x.device)}"
             )
         _validate_rope_inputs(x, positions)
+        if x.dtype not in (torch.float32, torch.float64, torch.float16, torch.bfloat16):
+            raise ValueError(
+                f"RoPESM90Op requires float32, float64, float16 or bfloat16 input, got {x.dtype}"
+            )
         if x.numel() == 0:
             # There are no rows to rotate. An empty sequence would also make
             # _rope_table divide by a zero table length.
