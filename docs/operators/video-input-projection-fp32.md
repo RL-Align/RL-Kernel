@@ -109,9 +109,9 @@ GEMM. The Triton input and weight VJPs reuse that kernel with fixed 128-term
 chunks. Each chunk computes four ascending 32-term FP32 dots from zero. It adds
 the first pair and the second pair independently, then combines both 64-term halves.
 This balanced sum reduces cancellation error in the long weight VJP. Chunk
-partials remain FP32. A second grid uses a fixed balanced reduction over the
-next power-of-two chunk count, with zero padding. The merge uses 64 output
-elements per program and four warps. VJP GEMMs use fixed 128-by-32 output tiles,
+partials remain FP32. A second grid merges them in chunk order, one thread per
+output element, with a compensated (Kahan) FP32 sum; its result does not depend
+on the merge launch. VJP GEMMs use fixed 128-by-32 output tiles,
 32-term dot tiles, and four warps. The forward retains its 64-by-64 output tile.
 These settings define the Triton implementation identity. The K partition
 and VJP tile do not depend on M, row placement, or occupancy.
@@ -125,16 +125,17 @@ The fixed-chunk design follows the scheduling separation in merged PR #396.
 Its AMD BF16 MFMA instructions are not used by this CUDA FP32 implementation.
 The FP32 GEMM body is reused from the helper present in merged PR #325.
 The short forward path and long bias tree retain their earlier arithmetic.
-The merge layout defines its reduction instruction schedule. The implementation
-pins 64 output elements and four warps as part of its implementation identity.
+The merge order is written in the kernel, so it does not follow a `tl.sum`
+lowering, whose tree differs between Triton versions.
 
 The VJP schedule caps its FP32 partial workspace at 512 MiB by chunking
 output rows. The retained midpoint helper also supports output-column chunking
 when one complete row exceeds its budget. Existing BF16 callers retain their
 dtype and schedule.
 TF32 remains disabled. The shared direct FP32 GEMM, including the H3 forward,
-uses the compiler's default multiply-add fusion setting. The chunked VJP and
-midpoint reduction kernels explicitly disable compiler multiply-add fusion.
+the chunked VJP and the midpoint reduction kernels all disable compiler
+multiply-add fusion on NVIDIA. For the direct GEMM the flag changes no
+instruction (it has no multiply outside the dot); it guards later edits.
 The reused Triton `tl.dot` lowers its IEEE FP32 inner products to fixed SIMT
 `fma.rn.f32` instructions. The compiler fusion flag controls surrounding
 expressions; it does not remove the intrinsic dot's FMA instructions. This

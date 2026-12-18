@@ -1,0 +1,529 @@
+{
+ "schema": "triton-lowering-fingerprint-v1",
+ "triton": {
+  "3.7.1": {
+   "sm_100": {
+    "bf16_mma.down": [
+     [
+      "_det_gemm_fp32_kernel",
+      "cf203586eec5645cb3ec43434d399bb3736876f69b95f7dbed32230c3483540d"
+     ]
+    ],
+    "bf16_mma.projection": [
+     [
+      "_det_gemm_fp32_kernel",
+      "cf203586eec5645cb3ec43434d399bb3736876f69b95f7dbed32230c3483540d"
+     ]
+    ],
+    "fp32_chunk.default_tile": [
+     [
+      "_det_gemm_fp32_kernel",
+      "a8e6e770077f694fadeb3b3b8934db199bf0f12e9727a0fbe4392716a85d09f7"
+     ],
+     [
+      "_det_gemm_fp32_chunk_merge_kernel",
+      "687c80b0477d92f541b9c1cee5edfeea9db05f3e2791c850d60cbdb499619a32"
+     ]
+    ],
+    "fp32_chunk.head_forward": [
+     [
+      "_det_gemm_fp32_kernel",
+      "a8e6e770077f694fadeb3b3b8934db199bf0f12e9727a0fbe4392716a85d09f7"
+     ],
+     [
+      "_det_gemm_fp32_chunk_merge_kernel",
+      "a26223ad9a391ee5aa4ea4b91ee8f0f39291dbd35c81e90190ed0296c2dc7635"
+     ]
+    ],
+    "fp32_chunk.ragged_rows": [
+     [
+      "_det_gemm_fp32_kernel",
+      "a8e6e770077f694fadeb3b3b8934db199bf0f12e9727a0fbe4392716a85d09f7"
+     ],
+     [
+      "_det_gemm_fp32_chunk_merge_kernel",
+      "a26223ad9a391ee5aa4ea4b91ee8f0f39291dbd35c81e90190ed0296c2dc7635"
+     ]
+    ],
+    "fp32_chunk.weight_gradient": [
+     [
+      "_det_gemm_fp32_kernel",
+      "a8e6e770077f694fadeb3b3b8934db199bf0f12e9727a0fbe4392716a85d09f7"
+     ],
+     [
+      "_det_gemm_fp32_chunk_merge_kernel",
+      "a26223ad9a391ee5aa4ea4b91ee8f0f39291dbd35c81e90190ed0296c2dc7635"
+     ]
+    ],
+    "fp32_full_k.aligned_bias": [
+     [
+      "_det_gemm_fp32_kernel",
+      "308a6344866ee3422e778f3160bace85a73ab7e7eea960cde01210b68aa24a1b"
+     ]
+    ],
+    "fp32_full_k.bf16_promoted": [
+     [
+      "_det_gemm_fp32_kernel",
+      "7b233fc32c3bda782d51efebd157a7fa7061a82e9a2e06859c9f81b904363711"
+     ]
+    ],
+    "fp32_full_k.compensated": [
+     [
+      "_det_gemm_fp32_kernel",
+      "a7ddcbb8483fa229ac66953e49da3d35c1fed83ab7f28fb2aac94889879dcc60"
+     ]
+    ],
+    "fp32_full_k.plain": [
+     [
+      "_det_gemm_fp32_kernel",
+      "a7ddcbb8483fa229ac66953e49da3d35c1fed83ab7f28fb2aac94889879dcc60"
+     ]
+    ],
+    "h3_projection.bf16": [
+     [
+      "_projection_kernel",
+      "087c51e273b64dfae9a80e2a76443cc67d8ca5d8e5812e11be177acd68afe968"
+     ]
+    ],
+    "h3_projection.bf16_bias": [
+     [
+      "_projection_kernel",
+      "aaf3307f2820fe9950403f9a2937366d3584fd1a8e136327b0e5a99db0c75200"
+     ]
+    ],
+    "h3_projection.ieee": [
+     [
+      "_projection_kernel",
+      "a7ddcbb8483fa229ac66953e49da3d35c1fed83ab7f28fb2aac94889879dcc60"
+     ]
+    ],
+    "h3_projection.ieee_bias": [
+     [
+      "_projection_kernel",
+      "308a6344866ee3422e778f3160bace85a73ab7e7eea960cde01210b68aa24a1b"
+     ]
+    ],
+    "tree.bf16": [
+     [
+      "_det_gemm_tree_leaf_kernel",
+      "b13affdb370ef4ece6a14132b1dc9a7cc08f2bfe6c46a95cce2cdca3caa621ed"
+     ],
+     [
+      "_det_gemm_tree_reduce_kernel",
+      "3f018fe1e6a9cce9514743b8a161597b6ee23691b09a1a6481c761c0219df120"
+     ],
+     [
+      "_copy_tree_root_kernel",
+      "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+     ]
+    ],
+    "tree.fp32": [
+     [
+      "_det_gemm_tree_leaf_reduce_rocm_kernel",
+      "b1a1ec76e5284728b7d6e98e3e159d68a8e13ec0d6d8a379aa0336a4f11129d7"
+     ],
+     [
+      "_det_gemm_tree_reduce_two_levels_rocm_kernel",
+      "7ac2c5cec90873b34899d1276b4bc6c5a329028462edcae5d95a2b58e0924416"
+     ],
+     [
+      "_det_gemm_tree_reduce_two_levels_rocm_kernel",
+      "7ac2c5cec90873b34899d1276b4bc6c5a329028462edcae5d95a2b58e0924416"
+     ]
+    ]
+   },
+   "sm_90": {
+    "bf16_mma.down": [
+     [
+      "_det_gemm_fp32_kernel",
+      "def78bb9b2a9c0eb092ee4841c93693f8641d9780808485f63e519b6224fafcb"
+     ]
+    ],
+    "bf16_mma.projection": [
+     [
+      "_det_gemm_fp32_kernel",
+      "def78bb9b2a9c0eb092ee4841c93693f8641d9780808485f63e519b6224fafcb"
+     ]
+    ],
+    "fp32_chunk.default_tile": [
+     [
+      "_det_gemm_fp32_kernel",
+      "4983165120604abada0600a55218c4d4393f1ff1ca44ded5aed0826d55b79b26"
+     ],
+     [
+      "_det_gemm_fp32_chunk_merge_kernel",
+      "be507734c92da1b8dbd47893b6c6105eddab5cf1294f93720c3f773d156d22c2"
+     ]
+    ],
+    "fp32_chunk.head_forward": [
+     [
+      "_det_gemm_fp32_kernel",
+      "4983165120604abada0600a55218c4d4393f1ff1ca44ded5aed0826d55b79b26"
+     ],
+     [
+      "_det_gemm_fp32_chunk_merge_kernel",
+      "f5bd13aa918ae673b820e3fd06c13472d0b2bfc92cf3a4e18d89319778845876"
+     ]
+    ],
+    "fp32_chunk.ragged_rows": [
+     [
+      "_det_gemm_fp32_kernel",
+      "4983165120604abada0600a55218c4d4393f1ff1ca44ded5aed0826d55b79b26"
+     ],
+     [
+      "_det_gemm_fp32_chunk_merge_kernel",
+      "f5bd13aa918ae673b820e3fd06c13472d0b2bfc92cf3a4e18d89319778845876"
+     ]
+    ],
+    "fp32_chunk.weight_gradient": [
+     [
+      "_det_gemm_fp32_kernel",
+      "4983165120604abada0600a55218c4d4393f1ff1ca44ded5aed0826d55b79b26"
+     ],
+     [
+      "_det_gemm_fp32_chunk_merge_kernel",
+      "f5bd13aa918ae673b820e3fd06c13472d0b2bfc92cf3a4e18d89319778845876"
+     ]
+    ],
+    "fp32_full_k.aligned_bias": [
+     [
+      "_det_gemm_fp32_kernel",
+      "5abc2734bbafd01cbbd81bf362c6adf294cd2c4fc725e8f740d3581150bb5f0c"
+     ]
+    ],
+    "fp32_full_k.bf16_promoted": [
+     [
+      "_det_gemm_fp32_kernel",
+      "ba7196f574a09acc8809d2fce835ee176520bee97e1c3739d443ffeaae2ffa89"
+     ]
+    ],
+    "fp32_full_k.compensated": [
+     [
+      "_det_gemm_fp32_kernel",
+      "d93628ccc89807009ebb67aa164c3a1828782b5ce070d2abade07e613a42058b"
+     ]
+    ],
+    "fp32_full_k.plain": [
+     [
+      "_det_gemm_fp32_kernel",
+      "d93628ccc89807009ebb67aa164c3a1828782b5ce070d2abade07e613a42058b"
+     ]
+    ],
+    "h3_projection.bf16": [
+     [
+      "_projection_kernel",
+      "dbd52cb6806df895963ba5c5887de9b2355332ad4b1b0ad73fab90cdd1d3b527"
+     ]
+    ],
+    "h3_projection.bf16_bias": [
+     [
+      "_projection_kernel",
+      "e53318688eeca6931fb37f5930e108071635854c07c49d559d72050a8a197f0e"
+     ]
+    ],
+    "h3_projection.ieee": [
+     [
+      "_projection_kernel",
+      "d93628ccc89807009ebb67aa164c3a1828782b5ce070d2abade07e613a42058b"
+     ]
+    ],
+    "h3_projection.ieee_bias": [
+     [
+      "_projection_kernel",
+      "5abc2734bbafd01cbbd81bf362c6adf294cd2c4fc725e8f740d3581150bb5f0c"
+     ]
+    ],
+    "tree.bf16": [
+     [
+      "_det_gemm_tree_leaf_kernel",
+      "8dc20ef004b01a4a512a6d9104ab230e97d783c059a8d15cf7de0525405ab2f5"
+     ],
+     [
+      "_det_gemm_tree_reduce_kernel",
+      "3f018fe1e6a9cce9514743b8a161597b6ee23691b09a1a6481c761c0219df120"
+     ],
+     [
+      "_copy_tree_root_kernel",
+      "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+     ]
+    ],
+    "tree.fp32": [
+     [
+      "_det_gemm_tree_leaf_reduce_rocm_kernel",
+      "fd458087432f5f3d6b8b8f5e1b59bf219a3444c1c351ec8cc561c9cb4b3e6edb"
+     ],
+     [
+      "_det_gemm_tree_reduce_two_levels_rocm_kernel",
+      "6cb0f3e32a0ff044e3d869fa6629dabf115370db0b26b3c6ba5aa0b1a386728d"
+     ],
+     [
+      "_det_gemm_tree_reduce_two_levels_rocm_kernel",
+      "6cb0f3e32a0ff044e3d869fa6629dabf115370db0b26b3c6ba5aa0b1a386728d"
+     ]
+    ]
+   }
+  },
+  "3.8.0": {
+   "sm_100": {
+    "bf16_mma.down": [
+     [
+      "_det_gemm_fp32_kernel",
+      "cf203586eec5645cb3ec43434d399bb3736876f69b95f7dbed32230c3483540d"
+     ]
+    ],
+    "bf16_mma.projection": [
+     [
+      "_det_gemm_fp32_kernel",
+      "cf203586eec5645cb3ec43434d399bb3736876f69b95f7dbed32230c3483540d"
+     ]
+    ],
+    "fp32_chunk.default_tile": [
+     [
+      "_det_gemm_fp32_kernel",
+      "dda6f109dc2b41f982abcc20af57a85b6c70153c4fd82918da4c4b2b5df95ca9"
+     ],
+     [
+      "_det_gemm_fp32_chunk_merge_kernel",
+      "687c80b0477d92f541b9c1cee5edfeea9db05f3e2791c850d60cbdb499619a32"
+     ]
+    ],
+    "fp32_chunk.head_forward": [
+     [
+      "_det_gemm_fp32_kernel",
+      "dda6f109dc2b41f982abcc20af57a85b6c70153c4fd82918da4c4b2b5df95ca9"
+     ],
+     [
+      "_det_gemm_fp32_chunk_merge_kernel",
+      "a26223ad9a391ee5aa4ea4b91ee8f0f39291dbd35c81e90190ed0296c2dc7635"
+     ]
+    ],
+    "fp32_chunk.ragged_rows": [
+     [
+      "_det_gemm_fp32_kernel",
+      "dda6f109dc2b41f982abcc20af57a85b6c70153c4fd82918da4c4b2b5df95ca9"
+     ],
+     [
+      "_det_gemm_fp32_chunk_merge_kernel",
+      "a26223ad9a391ee5aa4ea4b91ee8f0f39291dbd35c81e90190ed0296c2dc7635"
+     ]
+    ],
+    "fp32_chunk.weight_gradient": [
+     [
+      "_det_gemm_fp32_kernel",
+      "fe1ee5a06db3b8a243ae00b0334ccbd503434bda34594c4d737be1d9c5885ea8"
+     ],
+     [
+      "_det_gemm_fp32_chunk_merge_kernel",
+      "a26223ad9a391ee5aa4ea4b91ee8f0f39291dbd35c81e90190ed0296c2dc7635"
+     ]
+    ],
+    "fp32_full_k.aligned_bias": [
+     [
+      "_det_gemm_fp32_kernel",
+      "57f34da97ea496fb267726cbba0c4773fd6faa79d1bb6ddcc9fcaccbd84604ab"
+     ]
+    ],
+    "fp32_full_k.bf16_promoted": [
+     [
+      "_det_gemm_fp32_kernel",
+      "f7107940e2d2ba0f2a17f935ab7ce0ef9fbda512bae9efd339e12be24a8ba080"
+     ]
+    ],
+    "fp32_full_k.compensated": [
+     [
+      "_det_gemm_fp32_kernel",
+      "f770c50f1c9800212e4fb882989d756b18cac5c70f9ac9f91d33bb361e59ffd8"
+     ]
+    ],
+    "fp32_full_k.plain": [
+     [
+      "_det_gemm_fp32_kernel",
+      "f770c50f1c9800212e4fb882989d756b18cac5c70f9ac9f91d33bb361e59ffd8"
+     ]
+    ],
+    "h3_projection.bf16": [
+     [
+      "_projection_kernel",
+      "087c51e273b64dfae9a80e2a76443cc67d8ca5d8e5812e11be177acd68afe968"
+     ]
+    ],
+    "h3_projection.bf16_bias": [
+     [
+      "_projection_kernel",
+      "aaf3307f2820fe9950403f9a2937366d3584fd1a8e136327b0e5a99db0c75200"
+     ]
+    ],
+    "h3_projection.ieee": [
+     [
+      "_projection_kernel",
+      "f770c50f1c9800212e4fb882989d756b18cac5c70f9ac9f91d33bb361e59ffd8"
+     ]
+    ],
+    "h3_projection.ieee_bias": [
+     [
+      "_projection_kernel",
+      "57f34da97ea496fb267726cbba0c4773fd6faa79d1bb6ddcc9fcaccbd84604ab"
+     ]
+    ],
+    "tree.bf16": [
+     [
+      "_det_gemm_tree_leaf_kernel",
+      "aff309a98274c432f4010380fcc6898d6af7cfab7b6e3c7dd526090c5eac08b2"
+     ],
+     [
+      "_det_gemm_tree_reduce_kernel",
+      "3f018fe1e6a9cce9514743b8a161597b6ee23691b09a1a6481c761c0219df120"
+     ],
+     [
+      "_copy_tree_root_kernel",
+      "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+     ]
+    ],
+    "tree.fp32": [
+     [
+      "_det_gemm_tree_leaf_reduce_rocm_kernel",
+      "61bb97a42d6fbfceb018a50896747b3ebbcd8191c3e3c426a807524f76891b4e"
+     ],
+     [
+      "_det_gemm_tree_reduce_two_levels_rocm_kernel",
+      "6cb0f3e32a0ff044e3d869fa6629dabf115370db0b26b3c6ba5aa0b1a386728d"
+     ],
+     [
+      "_det_gemm_tree_reduce_two_levels_rocm_kernel",
+      "6cb0f3e32a0ff044e3d869fa6629dabf115370db0b26b3c6ba5aa0b1a386728d"
+     ]
+    ]
+   },
+   "sm_90": {
+    "bf16_mma.down": [
+     [
+      "_det_gemm_fp32_kernel",
+      "def78bb9b2a9c0eb092ee4841c93693f8641d9780808485f63e519b6224fafcb"
+     ]
+    ],
+    "bf16_mma.projection": [
+     [
+      "_det_gemm_fp32_kernel",
+      "def78bb9b2a9c0eb092ee4841c93693f8641d9780808485f63e519b6224fafcb"
+     ]
+    ],
+    "fp32_chunk.default_tile": [
+     [
+      "_det_gemm_fp32_kernel",
+      "e209babdd06293efb807bdc7751b4b2318521399ce2716570c8bf129af814879"
+     ],
+     [
+      "_det_gemm_fp32_chunk_merge_kernel",
+      "be507734c92da1b8dbd47893b6c6105eddab5cf1294f93720c3f773d156d22c2"
+     ]
+    ],
+    "fp32_chunk.head_forward": [
+     [
+      "_det_gemm_fp32_kernel",
+      "e209babdd06293efb807bdc7751b4b2318521399ce2716570c8bf129af814879"
+     ],
+     [
+      "_det_gemm_fp32_chunk_merge_kernel",
+      "f5bd13aa918ae673b820e3fd06c13472d0b2bfc92cf3a4e18d89319778845876"
+     ]
+    ],
+    "fp32_chunk.ragged_rows": [
+     [
+      "_det_gemm_fp32_kernel",
+      "e209babdd06293efb807bdc7751b4b2318521399ce2716570c8bf129af814879"
+     ],
+     [
+      "_det_gemm_fp32_chunk_merge_kernel",
+      "f5bd13aa918ae673b820e3fd06c13472d0b2bfc92cf3a4e18d89319778845876"
+     ]
+    ],
+    "fp32_chunk.weight_gradient": [
+     [
+      "_det_gemm_fp32_kernel",
+      "e209babdd06293efb807bdc7751b4b2318521399ce2716570c8bf129af814879"
+     ],
+     [
+      "_det_gemm_fp32_chunk_merge_kernel",
+      "f5bd13aa918ae673b820e3fd06c13472d0b2bfc92cf3a4e18d89319778845876"
+     ]
+    ],
+    "fp32_full_k.aligned_bias": [
+     [
+      "_det_gemm_fp32_kernel",
+      "5abc2734bbafd01cbbd81bf362c6adf294cd2c4fc725e8f740d3581150bb5f0c"
+     ]
+    ],
+    "fp32_full_k.bf16_promoted": [
+     [
+      "_det_gemm_fp32_kernel",
+      "ba7196f574a09acc8809d2fce835ee176520bee97e1c3739d443ffeaae2ffa89"
+     ]
+    ],
+    "fp32_full_k.compensated": [
+     [
+      "_det_gemm_fp32_kernel",
+      "d93628ccc89807009ebb67aa164c3a1828782b5ce070d2abade07e613a42058b"
+     ]
+    ],
+    "fp32_full_k.plain": [
+     [
+      "_det_gemm_fp32_kernel",
+      "d93628ccc89807009ebb67aa164c3a1828782b5ce070d2abade07e613a42058b"
+     ]
+    ],
+    "h3_projection.bf16": [
+     [
+      "_projection_kernel",
+      "dbd52cb6806df895963ba5c5887de9b2355332ad4b1b0ad73fab90cdd1d3b527"
+     ]
+    ],
+    "h3_projection.bf16_bias": [
+     [
+      "_projection_kernel",
+      "e53318688eeca6931fb37f5930e108071635854c07c49d559d72050a8a197f0e"
+     ]
+    ],
+    "h3_projection.ieee": [
+     [
+      "_projection_kernel",
+      "d93628ccc89807009ebb67aa164c3a1828782b5ce070d2abade07e613a42058b"
+     ]
+    ],
+    "h3_projection.ieee_bias": [
+     [
+      "_projection_kernel",
+      "5abc2734bbafd01cbbd81bf362c6adf294cd2c4fc725e8f740d3581150bb5f0c"
+     ]
+    ],
+    "tree.bf16": [
+     [
+      "_det_gemm_tree_leaf_kernel",
+      "23e13d566d9b129fffe08070dfd30059133d465df12dd441aceb6b4eaddd3128"
+     ],
+     [
+      "_det_gemm_tree_reduce_kernel",
+      "3f018fe1e6a9cce9514743b8a161597b6ee23691b09a1a6481c761c0219df120"
+     ],
+     [
+      "_copy_tree_root_kernel",
+      "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+     ]
+    ],
+    "tree.fp32": [
+     [
+      "_det_gemm_tree_leaf_reduce_rocm_kernel",
+      "30ee58c56cfefc697929070bac5363a125098ee50f110f8f3b5419991fddc1ed"
+     ],
+     [
+      "_det_gemm_tree_reduce_two_levels_rocm_kernel",
+      "6cb0f3e32a0ff044e3d869fa6629dabf115370db0b26b3c6ba5aa0b1a386728d"
+     ],
+     [
+      "_det_gemm_tree_reduce_two_levels_rocm_kernel",
+      "6cb0f3e32a0ff044e3d869fa6629dabf115370db0b26b3c6ba5aa0b1a386728d"
+     ]
+    ]
+   }
+  }
+ }
+}
