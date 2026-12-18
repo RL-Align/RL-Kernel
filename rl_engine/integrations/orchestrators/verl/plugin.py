@@ -107,6 +107,9 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
         from .actor_bindings import bind_actor_operators
         from .weight_protocol import checkpoint_identity
 
+        from .schedule_hook import install_one_microbatch_in_flight
+
+        install_one_microbatch_in_flight(self.engine_config)
         super().initialize()
         self._rlk_checkpoint_identity = checkpoint_identity(self.model_config.local_path)
         for model in self._rlk_models:
