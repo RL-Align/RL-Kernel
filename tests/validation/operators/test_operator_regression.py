@@ -212,6 +212,36 @@ def test_layout_variant_is_judged_separately_from_run_to_run_bits():
     assert not result.passed
 
 
+def test_layout_judgment_rejects_variant_output_shape_mismatch():
+    x = torch.ones(2, 2)
+    case = _case(
+        lambda x: torch.ones(2, 2),
+        lambda x: x.double(),
+        x=x,
+        layout_inputs_fn=lambda inputs: {**inputs, "x": inputs["x"][:1]},
+    )
+    result = run_regression_case(case)
+
+    assert result.accuracy.passed
+    assert result.bitwise.passed
+    assert result.layout is not None
+    assert not result.layout.passed
+    assert "does not match reference shape" in result.layout.detail
+
+
+def test_layout_judgment_rejects_empty_variant_from_nonempty_input():
+    case = _case(
+        lambda x: x * 2.0,
+        lambda x: x.double() * 2.0,
+        layout_inputs_fn=lambda inputs: {**inputs, "x": inputs["x"][:0]},
+    )
+    result = run_regression_case(case)
+
+    assert result.layout is not None
+    assert not result.layout.passed
+    assert "is not a prefix" in result.layout.detail
+
+
 def test_repeatable_layout_invariant_candidate_passes_layout_judgment():
     case = _case(
         lambda x: x * 2.0,
@@ -250,6 +280,91 @@ def test_disconnected_candidate_backward_is_reported_without_aborting_suite():
     assert not failed.gradients.bitwise[0].passed
     assert "unavailable" in failed.gradients.accuracy[0].detail
     assert passed.passed
+
+
+def test_gradient_shape_change_on_requires_grad_is_reported():
+    def shape_changing_candidate(x):
+        return torch.cat([x, x]) if x.requires_grad else x
+
+    result = run_regression_case(
+        _case(
+            shape_changing_candidate,
+            lambda x: x.double(),
+            grad_input_names=("x",),
+        )
+    )
+
+    assert result.accuracy.passed
+    assert result.bitwise.passed
+    assert result.gradients is not None
+    assert not result.gradients.accuracy[0].passed
+    assert "does not match reference shape" in result.gradients.accuracy[0].detail
+
+
+def test_rerun_only_backward_failure_preserves_accuracy_judgment():
+    class _DropsRerunBackward:
+        def __init__(self) -> None:
+            self.gradient_calls = 0
+
+        def __call__(self, x):
+            if x.requires_grad:
+                self.gradient_calls += 1
+                if self.gradient_calls == 2:
+                    return x.detach()
+            return x * x
+
+    result = run_regression_case(
+        _case(
+            _DropsRerunBackward(),
+            lambda x: x.double() * x.double(),
+            grad_input_names=("x",),
+        )
+    )
+
+    assert result.gradients is not None
+    assert result.gradients.accuracy[0].passed
+    assert not result.gradients.bitwise[0].passed
+    assert "unavailable" in result.gradients.bitwise[0].detail
+
+
+def test_unused_candidate_gradient_fails_only_that_input():
+    x = torch.linspace(-1.0, 1.0, 8)
+    y = torch.linspace(1.0, 2.0, 8)
+    case = RegressionCase(
+        name="unused",
+        op_name="test_op",
+        op_class="elementwise",
+        dtype=torch.float32,
+        inputs={"x": x, "y": y},
+        candidate_fn=lambda x, y: x + y.detach(),
+        reference_fn=lambda x, y: x.double() + y.double(),
+        grad_input_names=("x", "y"),
+    )
+    result = run_regression_case(case)
+
+    assert result.accuracy.passed
+    assert result.bitwise.passed
+    assert result.gradients is not None
+    assert result.gradients.accuracy[0].passed
+    assert not result.gradients.accuracy[1].passed
+    assert "unavailable" in result.gradients.accuracy[1].detail
+    assert result.gradients.bitwise[0].passed
+    assert not result.gradients.bitwise[1].passed
+
+
+def test_call_uses_public_module_call_path_with_hooks():
+    class _HookedCandidate(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.register_forward_hook(lambda _module, _inputs, output: output + 1.0)
+
+        def forward(self, x):
+            return x
+
+    result = run_regression_case(_case(_HookedCandidate(), lambda x: x.double()))
+
+    assert not result.accuracy.passed
+    assert result.accuracy.max_abs_error == pytest.approx(1.0, abs=1e-6)
 
 
 def test_reference_must_be_float64():

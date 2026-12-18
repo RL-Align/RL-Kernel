@@ -50,6 +50,10 @@ class _CandidateGradientUnavailable(RuntimeError):
     """The candidate forward ran, but its declared backward path is absent."""
 
 
+class _CandidateGradientShapeMismatch(_CandidateGradientUnavailable):
+    """The candidate forward changed shape while gradients were requested."""
+
+
 _INT_VIEW_DTYPES = {
     torch.float16: torch.int16,
     torch.bfloat16: torch.int16,
@@ -392,7 +396,9 @@ def _bitwise_judgment(
         first_mismatch = None
         detail = "empty output: no elements compared" if first.numel() == 0 else ""
     else:
-        max_abs_error = float((first.double() - second.double()).abs().max().item())
+        max_abs_error = float(
+            (first.double() - second.double().to(device=first.device)).abs().max().item()
+        )
         flat_index = int(mismatches.reshape(-1).nonzero()[0].item())
         first_mismatch = tuple(
             int(value) for value in torch.unravel_index(torch.tensor(flat_index), first.shape)
@@ -429,6 +435,13 @@ def _layout_judgment(
     )
     variant_inputs = case.layout_inputs_fn(_clone_inputs(case.inputs))
     variant = _snapshot_candidate(case, variant_inputs)
+    expected_variant = _as_float_tensor(
+        _call(case.reference_fn, _clone_inputs(variant_inputs)), "reference"
+    )
+    if expected_variant.dtype != torch.float64:
+        raise ValueError(
+            f"case {case.name!r} layout reference must be float64, got {expected_variant.dtype}"
+        )
     if full_output.dtype != case.dtype or variant.dtype != case.dtype:
         return JudgmentResult(
             judgment=_LAYOUT_JUDGMENT,
@@ -440,6 +453,20 @@ def _layout_judgment(
             detail=(
                 f"layout variant dtype mismatch: full={full_output.dtype} "
                 f"variant={variant.dtype} case={case.dtype}"
+            ),
+            comparison_scope=_LAYOUT_SCOPE,
+        )
+    if variant.shape != expected_variant.shape:
+        return JudgmentResult(
+            judgment=_LAYOUT_JUDGMENT,
+            mode=spec.mode,
+            passed=False,
+            atol=spec.atol,
+            rtol=spec.rtol,
+            mismatched_elements=variant.numel(),
+            detail=(
+                f"layout variant shape {tuple(variant.shape)} does not match reference shape "
+                f"{tuple(expected_variant.shape)}"
             ),
             comparison_scope=_LAYOUT_SCOPE,
         )
@@ -458,7 +485,7 @@ def _layout_judgment(
             rtol=spec.rtol,
             mismatched_elements=variant.numel(),
             detail=(
-                f"layout variant shape {tuple(variant.shape)} is not a non-empty prefix "
+                f"layout variant shape {tuple(variant.shape)} is not a prefix "
                 f"of full output {tuple(full_output.shape)}"
             ),
             comparison_scope=_LAYOUT_SCOPE,
@@ -474,7 +501,9 @@ def _layout_judgment(
         first_mismatch = None
         detail = "empty output: no elements compared" if prefix.numel() == 0 else ""
     else:
-        max_abs_error = float((prefix.double() - variant.double()).abs().max().item())
+        max_abs_error = float(
+            (prefix.double() - variant.double().to(device=prefix.device)).abs().max().item()
+        )
         flat_index = int(mismatches.reshape(-1).nonzero()[0].item())
         first_mismatch = tuple(
             int(value) for value in torch.unravel_index(torch.tensor(flat_index), prefix.shape)
@@ -513,10 +542,9 @@ def _gradient_judgments(
         dtype=case.dtype,
     )
 
-    reference_grads = _gradient_run(case, reference=True)
+    reference_grads, reference_shape = _gradient_run(case, reference=True)
     try:
-        candidate_grads = _gradient_run(case, reference=False)
-        repeated_grads = _gradient_run(case, reference=False)
+        candidate_grads, _ = _gradient_run(case, reference=False, upstream_shape=reference_shape)
     except _CandidateGradientUnavailable as exc:
         detail = f"candidate backward unavailable: {exc}"
         return GradientResults(
@@ -554,6 +582,21 @@ def _gradient_judgments(
             case.grad_input_names, candidate_grads, reference_grads, strict=True
         )
     )
+    try:
+        repeated_grads, _ = _gradient_run(case, reference=False, upstream_shape=reference_shape)
+    except _CandidateGradientUnavailable as exc:
+        detail = f"candidate backward unavailable: {exc}"
+        bitwise = tuple(
+            _unavailable_gradient(
+                name,
+                "gradient_invariance",
+                bitwise_spec,
+                _DETERMINISM_SCOPE,
+                detail,
+            )
+            for name in case.grad_input_names
+        )
+        return GradientResults(accuracy=accuracy, bitwise=bitwise)
     bitwise = tuple(
         _compare_gradient_bits(name, first, second, bitwise_spec)
         for name, first, second in zip(
@@ -581,7 +624,12 @@ def _unavailable_gradient(
     )
 
 
-def _gradient_run(case: RegressionCase, *, reference: bool) -> list[torch.Tensor]:
+def _gradient_run(
+    case: RegressionCase,
+    *,
+    reference: bool,
+    upstream_shape: tuple[int, ...] | None = None,
+) -> tuple[list[torch.Tensor | None], tuple[int, ...]]:
     dtype = torch.float64 if reference else case.dtype
     inputs = _prepare_grad_inputs(case.inputs, case.grad_input_names, dtype)
     fn = case.reference_fn if reference else case.candidate_fn
@@ -593,19 +641,29 @@ def _gradient_run(case: RegressionCase, *, reference: bool) -> list[torch.Tensor
         )
     if not reference and not output.requires_grad:
         raise _CandidateGradientUnavailable("candidate output does not require grad")
-    upstream = _upstream_like(output, seed=123, quantization_dtype=case.dtype)
+    output_shape = tuple(output.shape)
+    if not reference and upstream_shape is not None and output_shape != upstream_shape:
+        raise _CandidateGradientShapeMismatch(
+            f"candidate output shape {output_shape} does not match reference shape {upstream_shape}"
+        )
+    upstream = _upstream_like(
+        output,
+        seed=123,
+        quantization_dtype=case.dtype,
+        shape=upstream_shape if upstream_shape is not None else output_shape,
+    )
     try:
         grads = torch.autograd.grad(
             [output],
             [inputs[name] for name in case.grad_input_names],
             grad_outputs=[upstream],
-            allow_unused=False,
+            allow_unused=not reference,
         )
     except RuntimeError as exc:
         if reference:
             raise
         raise _CandidateGradientUnavailable(str(exc)) from exc
-    return [grad.detach().clone() for grad in grads]
+    return [None if grad is None else grad.detach().clone() for grad in grads], output_shape
 
 
 def _prepare_grad_inputs(
@@ -633,19 +691,22 @@ def _upstream_like(
     *,
     seed: int,
     quantization_dtype: torch.dtype,
+    shape: tuple[int, ...] | None = None,
 ) -> torch.Tensor:
-    """Return one deterministic upstream gradient shared by both gradient runs.
+    """Return one deterministic upstream gradient shared by all gradient runs.
 
-    The sample is generated in FP32 on CPU, then quantized to the candidate's
-    execution dtype before being cast to ``output.dtype`` and moved to the
-    output device. CPU generation keeps CPU and CUDA runs on the same values,
-    and the FP64 reference receives exactly what the candidate's backward
-    sees, so a gradient mismatch cannot come from different upstream vectors.
+    The sample is generated in FP32 on CPU for ``shape`` (defaulting to the
+    output shape), then quantized to the candidate's execution dtype before
+    being cast to ``output.dtype`` and moved to the output device. CPU
+    generation keeps CPU and CUDA runs on the same values, and the FP64
+    reference receives exactly what the candidate's backward sees, so a
+    gradient mismatch cannot come from different upstream vectors.
     """
 
+    target_shape = tuple(output.shape) if shape is None else shape
     generator = torch.Generator(device="cpu").manual_seed(seed)
     base = torch.randn(
-        output.shape,
+        target_shape,
         generator=generator,
         device="cpu",
         dtype=torch.float32,
@@ -655,12 +716,23 @@ def _upstream_like(
 
 def _compare_gradient(
     name: str,
-    candidate: torch.Tensor,
-    reference: torch.Tensor,
+    candidate: torch.Tensor | None,
+    reference: torch.Tensor | None,
     spec: Any,
     *,
     expected_dtype: torch.dtype,
 ) -> JudgmentResult:
+    if candidate is None or reference is None:
+        missing = "candidate" if candidate is None else "reference"
+        return JudgmentResult(
+            judgment="gradient_accuracy",
+            mode=spec.mode,
+            passed=False,
+            atol=spec.atol,
+            rtol=spec.rtol,
+            detail=f"gradient:{name} {missing} backward unavailable for this input",
+            comparison_scope=_ACCURACY_SCOPE,
+        )
     if candidate.dtype != expected_dtype:
         return JudgmentResult(
             judgment="gradient_accuracy",
@@ -688,7 +760,7 @@ def _compare_gradient(
             ),
             comparison_scope=_ACCURACY_SCOPE,
         )
-    reference_double = reference.double()
+    reference_double = reference.to(device=candidate.device).double()
     if not torch.isfinite(reference_double).all():
         raise ValueError(f"gradient:{name} FP64 reference contains non-finite values")
     candidate_double = candidate.double()
@@ -738,10 +810,20 @@ def _compare_gradient(
 
 def _compare_gradient_bits(
     name: str,
-    first: torch.Tensor,
-    second: torch.Tensor,
+    first: torch.Tensor | None,
+    second: torch.Tensor | None,
     spec: Any,
 ) -> JudgmentResult:
+    if first is None or second is None:
+        return JudgmentResult(
+            judgment="gradient_invariance",
+            mode=spec.mode,
+            passed=False,
+            atol=spec.atol,
+            rtol=spec.rtol,
+            detail=f"gradient:{name} candidate backward unavailable for this input",
+            comparison_scope=_DETERMINISM_SCOPE,
+        )
     if first.shape != second.shape or first.dtype != second.dtype:
         return JudgmentResult(
             judgment="gradient_invariance",
@@ -764,7 +846,9 @@ def _compare_gradient_bits(
     first_mismatch = None
     max_abs_error = 0.0
     if mismatched_elements:
-        max_abs_error = float((first.double() - second.double()).abs().max().item())
+        max_abs_error = float(
+            (first.double() - second.double().to(device=first.device)).abs().max().item()
+        )
         flat = int(mismatches.reshape(-1).nonzero()[0].item())
         first_mismatch = tuple(
             int(value) for value in torch.unravel_index(torch.tensor(flat), first.shape)
@@ -790,10 +874,12 @@ def _compare_gradient_bits(
 
 
 def _call(operator: Callable[..., Any] | Any, inputs: Mapping[str, Any]) -> Any:
+    if callable(operator):
+        return operator(**inputs)
     forward = getattr(operator, "forward", None)
-    if not callable(forward):
-        forward = operator
-    return forward(**inputs)
+    if callable(forward):
+        return forward(**inputs)
+    raise TypeError(f"operator {operator!r} is not callable")
 
 
 def _as_float_tensor(value: Any, role: str) -> torch.Tensor:
