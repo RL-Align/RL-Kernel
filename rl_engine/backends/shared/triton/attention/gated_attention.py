@@ -900,6 +900,7 @@ if _TRITON_AVAILABLE:
         stride_dvt,
         stride_dvh,
         sm_scale,
+        GROUPS: tl.constexpr,
         D: tl.constexpr,
     ):
         """Canonical tree: 8 chunk partials per group, then the 4 groups (contract section 5)."""
@@ -908,18 +909,22 @@ if _TRITON_AVAILABLE:
         kv_head = tl.program_id(1)
         offs_d = tl.arange(0, D)
         base = tok * stride_pt + kv_head * stride_ph
-        k0 = _tree8(pdk_ptr, base + _offset(0, stride_pg), stride_pc, D)
-        k1 = _tree8(pdk_ptr, base + _offset(1, stride_pg), stride_pc, D)
-        k2 = _tree8(pdk_ptr, base + _offset(2, stride_pg), stride_pc, D)
-        k3 = _tree8(pdk_ptr, base + _offset(3, stride_pg), stride_pc, D)
-        v0 = _tree8(pdv_ptr, base + _offset(0, stride_pg), stride_pc, D)
-        v1 = _tree8(pdv_ptr, base + _offset(1, stride_pg), stride_pc, D)
-        v2 = _tree8(pdv_ptr, base + _offset(2, stride_pg), stride_pc, D)
-        v3 = _tree8(pdv_ptr, base + _offset(3, stride_pg), stride_pc, D)
-        dk = ((k0 + k1) + (k2 + k3)) * sm_scale
-        dv = (v0 + v1) + (v2 + v3)
-        tl.store(dk_ptr + tok * stride_dkt + kv_head * stride_dkh + offs_d, dk.to(tl.bfloat16))
-        tl.store(dv_ptr + tok * stride_dvt + kv_head * stride_dvh + offs_d, dv.to(tl.bfloat16))
+        # Only TP1/2 own all four groups. TP4/8 return FP32 subtree
+        # roots to be combined in the replica set before scaling and casting.
+        k0 = _tree8(pdk_ptr, base, stride_pc, D)
+        v0 = _tree8(pdv_ptr, base, stride_pc, D)
+        if GROUPS >= 2:
+            k0 += _tree8(pdk_ptr, base + _offset(1, stride_pg), stride_pc, D)
+            v0 += _tree8(pdv_ptr, base + _offset(1, stride_pg), stride_pc, D)
+        if GROUPS == 4:
+            k2 = _tree8(pdk_ptr, base + _offset(2, stride_pg), stride_pc, D)
+            k3 = _tree8(pdk_ptr, base + _offset(3, stride_pg), stride_pc, D)
+            v2 = _tree8(pdv_ptr, base + _offset(2, stride_pg), stride_pc, D)
+            v3 = _tree8(pdv_ptr, base + _offset(3, stride_pg), stride_pc, D)
+            k0 = (k0 + (k2 + k3)) * sm_scale
+            v0 = v0 + (v2 + v3)
+        tl.store(dk_ptr + tok * stride_dkt + kv_head * stride_dkh + offs_d, k0)
+        tl.store(dv_ptr + tok * stride_dvt + kv_head * stride_dvh + offs_d, v0)
 
     @triton.jit
     def _check_pages_kernel(
@@ -1003,11 +1008,13 @@ def forward(
     """
 
     _require_triton()
+    hq, hk = q.shape[1], k.shape[-2]
+    group = hq // hk
     total_q = q.shape[0]
-    y = torch.empty((total_q, NUM_Q_HEADS * HEAD_DIM), dtype=q.dtype, device=q.device)
+    y = torch.empty((total_q, hq * HEAD_DIM), dtype=q.dtype, device=q.device)
     ob = torch.empty_like(y) if save_aux else y.new_empty(0)
     lse = (
-        torch.empty((NUM_Q_HEADS, total_q), dtype=torch.float32, device=q.device)
+        torch.empty((hq, total_q), dtype=torch.float32, device=q.device)
         if save_aux
         else torch.empty(0, dtype=torch.float32, device=q.device)
     )
@@ -1015,7 +1022,7 @@ def forward(
         return y, (ob if save_aux else None), (lse if save_aux else None)
     paged = block_table is not None
     if block_table is not None:
-        kr, vr = k.view(-1, NUM_KV_HEADS, HEAD_DIM), v.view(-1, NUM_KV_HEADS, HEAD_DIM)
+        kr, vr = k.view(-1, hk, HEAD_DIM), v.view(-1, hk, HEAD_DIM)
         bt, bt_stride, kv_start_t = block_table, block_table.stride(0), seqlen_k
     else:
         kr, vr = k, v
@@ -1023,14 +1030,14 @@ def forward(
     batch = cu_seqlens_q.numel() - 1
     if schedule == "auto":
         schedule = (
-            "split" if max_seqlen_q * GROUP <= SCHEDULES["fwd_split"]["BLOCK_M"] else ("monolithic")
+            "split" if max_seqlen_q * group <= SCHEDULES["fwd_split"]["BLOCK_M"] else ("monolithic")
         )
     common = dict(
-        GROUP_SIZE=GROUP, BLOCK_N=BLOCK_N, CHUNK=CHUNK_KV, D=HEAD_DIM, PAGED=paged, PAGE=PAGE_SIZE
+        GROUP_SIZE=group, BLOCK_N=BLOCK_N, CHUNK=CHUNK_KV, D=HEAD_DIM, PAGED=paged, PAGE=PAGE_SIZE
     )
     if schedule == "monolithic":
         sch = SCHEDULES["fwd_monolithic"]
-        grid = (triton.cdiv(max_seqlen_q, sch["BLOCK_M"]), NUM_Q_HEADS, batch)
+        grid = (triton.cdiv(max_seqlen_q, sch["BLOCK_M"]), hq, batch)
         _fwd_monolithic_kernel[grid](
             q,
             kr,
@@ -1068,19 +1075,17 @@ def forward(
     if schedule != "split":
         raise ValueError("schedule must be 'auto', 'monolithic' or 'split'")
     sch = SCHEDULES["fwd_split"]
-    if max_seqlen_q * GROUP > sch["BLOCK_M"]:
+    if max_seqlen_q * group > sch["BLOCK_M"]:
         raise ValueError("split schedule requires max_seqlen_q * group <= BLOCK_M")
     max_kv = int(max_seqlen_k) if max_seqlen_k is not None else int(seqlen_k.max().item())
     if local:
         max_kv = min(max_kv, LOCAL_WINDOW + CHUNK_KV - 1)
     num_chunks = max(triton.cdiv(max_kv, CHUNK_KV), 1)
-    pm = torch.empty((num_chunks, total_q, NUM_Q_HEADS), dtype=torch.float32, device=q.device)
+    pm = torch.empty((num_chunks, total_q, hq), dtype=torch.float32, device=q.device)
     pl = torch.empty_like(pm)
-    pacc = torch.empty(
-        (num_chunks, total_q, NUM_Q_HEADS, HEAD_DIM), dtype=torch.float32, device=q.device
-    )
+    pacc = torch.empty((num_chunks, total_q, hq, HEAD_DIM), dtype=torch.float32, device=q.device)
     # Merge reads only the chunks written for the current sequence.
-    _fwd_split_partial_kernel[(num_chunks, NUM_KV_HEADS, batch)](
+    _fwd_split_partial_kernel[(num_chunks, hk, batch)](
         q,
         kr,
         vr,
@@ -1112,7 +1117,7 @@ def forward(
     if seq_of_token is None:
         tokens = torch.arange(total_q, dtype=torch.int32, device=q.device)
         seq_of_token = torch.searchsorted(cu_seqlens_q[1:], tokens, right=True).to(torch.int32)
-    _fwd_split_merge_kernel[(total_q, NUM_Q_HEADS)](
+    _fwd_split_merge_kernel[(total_q, hq)](
         pm,
         pl,
         pacc,
@@ -1158,20 +1163,22 @@ def backward(
     """Training backward (contract section 5); returns ``(dq, dk, dv, dgate)``."""
 
     _require_triton()
+    hq, hk = q.shape[1], k.shape[-2]
+    group = hq // hk
     total = q.shape[0]
     dq = torch.empty_like(q)
-    dk = torch.empty_like(k)
-    dv = torch.empty_like(v)
+    dk = torch.empty_like(k, dtype=torch.float32 if group < GQA_GROUP else k.dtype)
+    dv = torch.empty_like(dk)
     dgate = torch.empty_like(gate)
     if total == 0:
         return dq, dk, dv, dgate
     dy = dy.contiguous()
     batch = cu_seqlens.numel() - 1
-    do = torch.empty((total, NUM_Q_HEADS, HEAD_DIM), dtype=q.dtype, device=q.device)
+    do = torch.empty((total, hq, HEAD_DIM), dtype=q.dtype, device=q.device)
     do_lo = torch.empty_like(do)
-    delta = torch.empty((NUM_Q_HEADS, 2, total), dtype=torch.float32, device=q.device)
+    delta = torch.empty((hq, 2, total), dtype=torch.float32, device=q.device)
     sch = SCHEDULES["bwd_preprocess"]
-    _bwd_preprocess_kernel[(triton.cdiv(total, sch["BLOCK_T"]), NUM_Q_HEADS)](
+    _bwd_preprocess_kernel[(triton.cdiv(total, sch["BLOCK_T"]), hq)](
         dy,
         gate,
         ob,
@@ -1180,7 +1187,7 @@ def backward(
         dgate,
         total,
         LOG2E,
-        NUM_HEADS=NUM_Q_HEADS,
+        NUM_HEADS=hq,
         D=HEAD_DIM,
         BLOCK_T=sch["BLOCK_T"],
         num_warps=sch["num_warps"],
@@ -1189,7 +1196,7 @@ def backward(
     sch = SCHEDULES["bwd_dq"]
     # Deep pipelines spill registers on H20, especially with both dK and dV live.
     # Keep the MMA tile sizes and reduction order fixed across architectures.
-    _bwd_delta_kernel[(triton.cdiv(max_seqlen, sch["BLOCK_M"]), NUM_Q_HEADS, batch)](
+    _bwd_delta_kernel[(triton.cdiv(max_seqlen, sch["BLOCK_M"]), hq, batch)](
         q,
         k,
         v,
@@ -1208,7 +1215,7 @@ def backward(
         do.stride(1),
         lse.stride(0),
         SCALE_LOG2,
-        GROUP_SIZE=GROUP,
+        GROUP_SIZE=group,
         WINDOW=LOCAL_WINDOW if local else 0,
         BLOCK_M=sch["BLOCK_M"],
         BLOCK_N=BLOCK_N,
@@ -1217,7 +1224,7 @@ def backward(
         num_stages=1,
         **_COMPILE,
     )
-    _bwd_dq_kernel[(triton.cdiv(max_seqlen, sch["BLOCK_M"]), NUM_Q_HEADS, batch)](
+    _bwd_dq_kernel[(triton.cdiv(max_seqlen, sch["BLOCK_M"]), hq, batch)](
         q,
         k,
         v,
@@ -1240,7 +1247,7 @@ def backward(
         dq.stride(1),
         SCALE_LOG2,
         SM_SCALE,
-        GROUP_SIZE=GROUP,
+        GROUP_SIZE=group,
         WINDOW=LOCAL_WINDOW if local else 0,
         BLOCK_M=sch["BLOCK_M"],
         BLOCK_N=BLOCK_N,
@@ -1249,11 +1256,11 @@ def backward(
         num_stages=2,
         **_COMPILE,
     )
-    groups = GROUP // CANONICAL_HEAD_GROUP
+    groups = group // CANONICAL_HEAD_GROUP
     # Stripe independent keys while keeping all eight query leaves per key.
     rows = min(total, 16384) if batch == 1 else total
     pdk = torch.empty(
-        (CANONICAL_QUERY_CHUNKS, groups, rows, NUM_KV_HEADS, HEAD_DIM),
+        (CANONICAL_QUERY_CHUNKS, groups, rows, hk, HEAD_DIM),
         dtype=torch.float32,
         device=q.device,
     )
@@ -1263,7 +1270,7 @@ def backward(
         count = min(rows, total - first)
         keys = count if batch == 1 else max_seqlen
         _bwd_dkdv_partial_kernel[
-            (triton.cdiv(keys, BLOCK_N), NUM_KV_HEADS * groups * CANONICAL_QUERY_CHUNKS, batch)
+            (triton.cdiv(keys, BLOCK_N), hk * groups * CANONICAL_QUERY_CHUNKS, batch)
         ](
             q,
             k,
@@ -1290,7 +1297,7 @@ def backward(
             pdk.stride(2),
             pdk.stride(3),
             SCALE_LOG2,
-            GROUP_SIZE=GROUP,
+            GROUP_SIZE=group,
             HEAD_GROUP=CANONICAL_HEAD_GROUP,
             NUM_CHUNKS=CANONICAL_QUERY_CHUNKS,
             WINDOW=LOCAL_WINDOW if local else 0,
@@ -1301,7 +1308,7 @@ def backward(
             num_stages=1,
             **_COMPILE,
         )
-        _bwd_combine_kernel[(count, NUM_KV_HEADS)](
+        _bwd_combine_kernel[(count, hk)](
             pdk,
             pdv,
             dk[first:],
@@ -1315,6 +1322,7 @@ def backward(
             dv.stride(0),
             dv.stride(1),
             SM_SCALE,
+            GROUPS=groups,
             D=HEAD_DIM,
             num_warps=SCHEDULES["bwd_combine"]["num_warps"],
             **_COMPILE,
@@ -1336,7 +1344,7 @@ def write_kv_cache(k, v, k_cache, v_cache, slot_mapping) -> None:
         slot_mapping,
         k.stride(0),
         v.stride(0),
-        ROW=NUM_KV_HEADS * HEAD_DIM,
+        ROW=k.size(1) * HEAD_DIM,
         num_warps=1,
     )
 
