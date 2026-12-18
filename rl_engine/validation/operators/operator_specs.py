@@ -133,6 +133,55 @@ OP_SPECS = {
         },
         grad_input_names=("q", "k", "v"),
     ),
+    # Muse-Glimmer [F4] (RFC #501): full causal NoPE GQA, 32 Q / 2 KV heads, fused sigmoid
+    # output gate, packed [T, H, 128] inputs. The gold is the FP32 golden; the ``pytorch``
+    # candidate is the pinned eager BF16 model path. The CUDA and Triton candidates are the
+    # strict kernels and are bitwise equal to each other (tests/ops/attention/
+    # test_global_gated_attention_gpu.py). BF16 only: other dtypes fail closed.
+    "global_gated_attention": OperatorSpec(
+        name="global_gated_attention",
+        op_class="attention",
+        gold_path=(
+            "rl_engine.kernels.ops.pytorch.attention.gated_attention.NativeGlobalGatedAttentionOp"
+        ),
+        gold_method="forward_fp32",
+        candidate_paths={
+            "pytorch": (
+                "rl_engine.kernels.ops.pytorch.attention.gated_attention."
+                "NativeGlobalGatedAttentionOp"
+            ),
+            "triton": (
+                "rl_engine.kernels.ops.triton.attention.gated_attention."
+                "TritonGlobalGatedAttentionOp"
+            ),
+            "cuda": (
+                "rl_engine.kernels.ops.cuda.attention.gated_attention.CudaGlobalGatedAttentionOp"
+            ),
+        },
+        grad_input_names=("q", "k", "v", "gate"),
+    ),
+    "local_gated_attention": OperatorSpec(
+        name="local_gated_attention",
+        op_class="attention",
+        gold_path=(
+            "rl_engine.kernels.ops.pytorch.attention.gated_attention.NativeLocalGatedAttentionOp"
+        ),
+        gold_method="forward_fp32",
+        candidate_paths={
+            "pytorch": (
+                "rl_engine.kernels.ops.pytorch.attention.gated_attention."
+                "NativeLocalGatedAttentionOp"
+            ),
+            "triton": (
+                "rl_engine.kernels.ops.triton.attention.gated_attention."
+                "TritonLocalGatedAttentionOp"
+            ),
+            "cuda": (
+                "rl_engine.kernels.ops.cuda.attention.gated_attention.CudaLocalGatedAttentionOp"
+            ),
+        },
+        grad_input_names=("q", "k", "v", "gate"),
+    ),
     # GRPO decode: every G group attends over one shared K/V sequence
     # ([B, Skv, D] instead of [B, Hkv, Skv, D]). Forward-only (no backward),
     # same surface as the CUDA PrefixSharedAttentionOp.
