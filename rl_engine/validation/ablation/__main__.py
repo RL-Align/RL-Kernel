@@ -17,8 +17,10 @@ from rl_engine.validation.ablation.dumper import (
     CheckpointInputDumper,
     DumpSpec,
     load_samples_jsonl,
+    verify_checkpoint_weights,
 )
 from rl_engine.validation.ablation.fixed_input import (
+    FixedInputError,
     FixedInputParallelLayout,
     FixedInputRecord,
     load_fixed_input,
@@ -248,6 +250,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="skip strict readback enforcement in engine scorers (diagnostic only)",
     )
+    run_parser.add_argument(
+        "--trust-remote-code",
+        action="store_true",
+        help="allow executing remote code when engine scorers load model checkpoints",
+    )
 
     report_parser = commands.add_parser(
         "report", help="render the matrix report from sealed attempts"
@@ -436,12 +443,14 @@ def _build_engine_scorers(
             dtype=args.dtype,
             gpu_memory_utilization=args.gpu_memory_utilization,
             max_model_len=args.max_model_len,
+            trust_remote_code=args.trust_remote_code,
         )
         training_scorer = MegatronTrainingScorer(
             python_executable=args.python_executable,
             timeout_seconds=args.timeout_seconds,
             require_strict_readback=require_strict,
             dtype=args.dtype,
+            trust_remote_code=args.trust_remote_code,
         )
         return rollout_scorer, training_scorer
 
@@ -456,6 +465,10 @@ def _build_engine_scorers(
             f"--checkpoint ({resolved_ckpt}) does not match sealed checkpoint_path "
             f"({Path(sealed_ckpt).resolve()})"
         )
+    try:
+        verify_checkpoint_weights(record.manifest)
+    except FixedInputError as exc:
+        parser.error(f"sealed checkpoint failed weight verification: {exc}")
 
     score_dtype = parse_score_dtype(record.manifest.probability.score_dtype, error_cls=ValueError)
     model = _build_reference_model(resolved_ckpt, dtype_name=args.dtype)

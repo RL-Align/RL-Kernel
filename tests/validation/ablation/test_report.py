@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import math
@@ -37,6 +38,7 @@ from rl_engine.validation.ablation.report import (
 from rl_engine.validation.ablation.runner import run_matrix
 from rl_engine.validation.ablation.scoring import BaseCaseScorer, ScoringContext, SideScore
 from rl_engine.validation.ablation.selection import (
+    UNIT_IDS,
     AblationCase,
     GroupSelection,
     build_default_matrix,
@@ -388,6 +390,119 @@ def test_fp64_ratio_and_log_domain_overflow_handling(tmp_path):
     assert row_1000.importance_ratio_max is None
     assert row_1000.clip_rate == pytest.approx(1.0)
     assert row_1000.tis_trunc_rate == pytest.approx(1.0)
+
+
+def test_report_handles_custom_unit_case_id_without_attempt(tmp_path):
+    """A unit-granularity matrix.json case_id with no attempt must not crash."""
+
+    manifest, batch = _make_fixed_fixture("orphan-unit-exp")
+    store = ArtifactStore(tmp_path / "store")
+    dump_fixed_input(store, manifest, batch)
+    cases = build_default_matrix(granularity="unit")[:2]
+    zero_lp = torch.zeros_like(batch.input_ids, dtype=torch.float32)
+    run_matrix(
+        store,
+        manifest=manifest,
+        batch=batch,
+        rollout_scorer=_StaticReadbackScorer(ScoreSide.ROLLOUT, zero_lp),
+        training_scorer=_StaticReadbackScorer(ScoreSide.TRAINING, zero_lp),
+        cases=cases,
+    )
+
+    # Append an unknown custom case_id to the sealed matrix.json; it has no
+    # attempt directory on disk, so ordering falls back to a native selection.
+    matrix_path = store.experiment_dir("orphan-unit-exp") / "matrix.json"
+    payload = json.loads(matrix_path.read_text(encoding="utf-8"))
+    payload["case_ids"] = [*payload["case_ids"], "custom-orphan"]
+    matrix_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    report = build_matrix_report(store, "orphan-unit-exp")
+    rows_by_id = {row.case_id: row for row in report.rows}
+    assert "custom-orphan" in rows_by_id
+    orphan = rows_by_id["custom-orphan"]
+    assert orphan.present is False
+    assert orphan.category == "custom"
+    assert dict(orphan.units) == dict.fromkeys(UNIT_IDS, "native")
+
+
+def test_resolve_readback_valid_requires_both_sides_present():
+    from rl_engine.validation.ablation.report import _resolve_readback_valid
+
+    both_valid = {"rollout": {"valid": True}, "training": {"valid": True}}
+    both_invalid = {"rollout": {"valid": False}, "training": {"valid": False}}
+    mixed = {"rollout": {"valid": True}, "training": {"valid": False}}
+    missing_rollout = {"training": {"valid": True}}
+    missing_training = {"rollout": {"valid": True}}
+
+    assert _resolve_readback_valid(both_valid) is True
+    assert _resolve_readback_valid(both_invalid) is False
+    assert _resolve_readback_valid(mixed) is False
+    # A lone side can never resolve the pair to True.
+    assert _resolve_readback_valid(missing_rollout) is False
+    assert _resolve_readback_valid(missing_training) is False
+    assert _resolve_readback_valid({}) is None
+
+
+def test_markdown_surfaces_ratio_overflow_next_to_ratio_p99(tmp_path):
+    """Mixed finite/overflowed ratios must not silently understate the p99 tail."""
+
+    active = torch.tensor([[False, True, True, True, True]], dtype=torch.bool)
+    manifest, batch = _make_fixed_fixture("mixed-overflow-exp", active_mask=active)
+    store = ArtifactStore(tmp_path / "store")
+    dump_fixed_input(store, manifest, batch)
+    # delta on active tokens = [0, 1000, 0, 0]: one exp() overflow, three finite.
+    rollout = torch.tensor([[0.0, -1.0, -1001.0, -1.0, -1.0]], dtype=torch.float32)
+    training = torch.tensor([[0.0, -1.0, -1.0, -1.0, -1.0]], dtype=torch.float32)
+    cases = build_default_matrix(granularity="unit")[:1]
+    run_matrix(
+        store,
+        manifest=manifest,
+        batch=batch,
+        rollout_scorer=_StaticReadbackScorer(ScoreSide.ROLLOUT, rollout),
+        training_scorer=_StaticReadbackScorer(ScoreSide.TRAINING, training),
+        cases=cases,
+    )
+
+    report = build_matrix_report(store, "mixed-overflow-exp")
+    row = report.rows[0]
+    assert row.ratio_overflow_count == 1
+    assert row.importance_ratio_p99 is not None
+
+    md = render_markdown(report)
+    header_line = next(line for line in md.splitlines() if line.startswith("| case_id |"))
+    assert "ratio_overflow" in header_line
+    row_line = next(line for line in md.splitlines() if line.startswith("| native |"))
+    header_cells = [cell.strip() for cell in header_line.split("|")]
+    row_cells = [cell.strip() for cell in row_line.split("|")]
+    assert row_cells[header_cells.index("ratio_overflow")] == "1"
+
+
+def test_markdown_escapes_pipes_and_newlines_in_notes(tmp_path):
+    """Pipes and newlines in failure_reason must not break the markdown table."""
+
+    active = torch.tensor([[False, True, True, True, True]], dtype=torch.bool)
+    manifest, batch = _make_fixed_fixture("escape-exp", active_mask=active)
+    store = ArtifactStore(tmp_path / "store")
+    dump_fixed_input(store, manifest, batch)
+    zero_lp = torch.zeros_like(batch.input_ids, dtype=torch.float32)
+    run_matrix(
+        store,
+        manifest=manifest,
+        batch=batch,
+        rollout_scorer=_StaticReadbackScorer(ScoreSide.ROLLOUT, zero_lp),
+        training_scorer=_StaticReadbackScorer(ScoreSide.TRAINING, zero_lp),
+        cases=build_default_matrix(granularity="unit")[:1],
+    )
+    report = build_matrix_report(store, "escape-exp")
+    hostile_row = dataclasses.replace(
+        report.rows[0],
+        failure_reason="boom | inject | extra\nnewline",
+    )
+    hostile_report = dataclasses.replace(report, rows=(hostile_row,))
+
+    md = render_markdown(hostile_report)
+    assert "boom \\| inject \\| extra newline" in md
+    assert "boom | inject" not in md
 
 
 @pytest.mark.parametrize(
@@ -1060,3 +1175,112 @@ def test_cli_rejects_invalid_flags_and_missing_reference_checkpoint(tmp_path):
                 "native,strict",
             ]
         )
+
+
+def test_cli_reference_run_rejects_tampered_checkpoint_weights(tmp_path, monkeypatch, capsys):
+    ckpt = tmp_path / "tamper-ckpt"
+    ckpt.mkdir()
+    (ckpt / "config.json").write_text(json.dumps({"vocab_size": 64}), encoding="utf-8")
+    (ckpt / "model.safetensors").write_bytes(b"stub-weights")
+    samples_path = tmp_path / "samples.jsonl"
+    samples_path.write_text(
+        json.dumps({"sample_id": "s1", "prompt_token_ids": [1, 2], "response_token_ids": [3]})
+        + "\n",
+        encoding="utf-8",
+    )
+    root = tmp_path / "store"
+    assert (
+        cli_main(
+            [
+                "dump",
+                "--root",
+                str(root),
+                "--experiment-id",
+                "tamper-run-exp",
+                "--checkpoint",
+                str(ckpt),
+                "--samples",
+                str(samples_path),
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    (ckpt / "model.safetensors").write_bytes(b"tampered-weights")
+
+    import transformers
+
+    def _must_not_load(*args, **kwargs):
+        raise AssertionError("AutoModelForCausalLM must not load unverified checkpoint weights")
+
+    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", _must_not_load)
+    with pytest.raises(SystemExit):
+        cli_main(
+            [
+                "run",
+                "--root",
+                str(root),
+                "--experiment-id",
+                "tamper-run-exp",
+                "--engine",
+                "reference",
+                "--checkpoint",
+                str(ckpt),
+                "--dtype",
+                "float32",
+                "--granularity",
+                "unit",
+                "--cases",
+                "native",
+            ]
+        )
+    assert "weight verification" in capsys.readouterr().err
+
+
+def test_cli_run_forwards_trust_remote_code_to_engine_scorers(tmp_path, monkeypatch, capsys):
+    manifest, batch = _make_fixed_fixture("trust-remote-exp")
+    store = ArtifactStore(tmp_path / "store")
+    dump_fixed_input(store, manifest, batch)
+
+    captured: dict[str, dict[str, Any]] = {}
+
+    class _RecordingVllmScorer:
+        def __init__(self, **kwargs):
+            captured["vllm"] = kwargs
+
+    class _RecordingMegatronScorer:
+        def __init__(self, **kwargs):
+            captured["megatron"] = kwargs
+
+    monkeypatch.setattr(
+        "rl_engine.validation.ablation.engines.VllmRolloutScorer", _RecordingVllmScorer
+    )
+    monkeypatch.setattr(
+        "rl_engine.validation.ablation.engines.MegatronTrainingScorer", _RecordingMegatronScorer
+    )
+    monkeypatch.setattr("rl_engine.validation.ablation.__main__.run_matrix", lambda *a, **k: [])
+
+    for extra_flags, expected in ((["--trust-remote-code"], True), ([], False)):
+        assert (
+            cli_main(
+                [
+                    "run",
+                    "--root",
+                    str(tmp_path / "store"),
+                    "--experiment-id",
+                    "trust-remote-exp",
+                    "--engine",
+                    "vllm-megatron",
+                    "--granularity",
+                    "unit",
+                    "--cases",
+                    "native",
+                    *extra_flags,
+                ]
+            )
+            == 0
+        )
+        capsys.readouterr()
+        assert captured["vllm"]["trust_remote_code"] is expected
+        assert captured["megatron"]["trust_remote_code"] is expected

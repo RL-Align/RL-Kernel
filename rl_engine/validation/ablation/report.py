@@ -416,14 +416,15 @@ def render_markdown(report: AblationReport) -> str:
         "",
         f"| case_id | category | {switch_header} | active_tokens | mismatch_bits | mismatch_rate |"
         " logp_abs_mean | logp_abs_p99 | logp_abs_max | log_ratio_mean | ratio_p99 |"
-        " clip_rate | tis_trunc_rate | flags |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        " ratio_overflow | clip_rate | tis_trunc_rate | flags |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | ---"
+        " | --- |",
     ]
     for row in report.rows:
         lines.append(
             "| {case_id} | {category} | {switches} | {active} | {bits} | {mrate} |"
             " {abs_mean} | {abs_p99} | {abs_max} | {lr_mean} | {ratio_p99} |"
-            " {clip} | {tis} | {flags} |".format(
+            " {ratio_overflow} | {clip} | {tis} | {flags} |".format(
                 case_id=row.case_id,
                 category=row.category,
                 switches=_format_switches(row, switch_mode),
@@ -435,6 +436,7 @@ def render_markdown(report: AblationReport) -> str:
                 abs_max=_format_float(row.logp_abs_max),
                 lr_mean=_format_float(row.log_ratio_mean),
                 ratio_p99=_format_float(row.importance_ratio_p99),
+                ratio_overflow=_format_int(row.ratio_overflow_count),
                 clip=_format_float(row.clip_rate),
                 tis=_format_float(row.tis_trunc_rate),
                 flags=_format_flags(row),
@@ -471,7 +473,7 @@ def render_markdown(report: AblationReport) -> str:
                 ),
                 runtime_granularity=row.runtime_granularity if row.present else "-",
                 route=(row.prompt_logp_route or "-") if row.present else "-",
-                notes="; ".join(notes) if notes else "-",
+                notes=_escape_markdown_cell("; ".join(notes)) if notes else "-",
             )
         )
 
@@ -1142,7 +1144,7 @@ def _cases_from_matrix_manifest(
             selection = (
                 GroupSelection.from_groups(())
                 if fallback_gran == "group"
-                else GroupSelection.from_units()
+                else GroupSelection.from_units(dict.fromkeys(UNIT_IDS, "native"))
             )
             ordered.append(
                 AblationCase(
@@ -1230,13 +1232,19 @@ def _side_degraded(side_evidence: Any) -> bool:
 
 
 def _resolve_readback_valid(readback_map: Mapping[str, Any]) -> Optional[bool]:
+    observed = 0
     side_valid_flags: list[bool] = []
     for side_name in (ScoreSide.ROLLOUT.value, ScoreSide.TRAINING.value):
         entry = readback_map.get(side_name)
         if isinstance(entry, Mapping) and "valid" in entry and entry["valid"] is not None:
+            observed += 1
             side_valid_flags.append(bool(entry["valid"]))
-    if not side_valid_flags:
+    if observed == 0:
         return None
+    if observed < 2:
+        # A lone side can never vouch for both engines: an incomplete
+        # readback pair must not resolve to True.
+        return False
     return all(side_valid_flags)
 
 
@@ -1461,3 +1469,8 @@ def _format_int(value: Optional[int]) -> str:
 
 def _format_float(value: Optional[float]) -> str:
     return f"{value:.3e}" if value is not None else "-"
+
+
+def _escape_markdown_cell(value: str) -> str:
+    """Keep a markdown table cell on one line without breaking the column layout."""
+    return value.replace("|", "\\|").replace("\r", " ").replace("\n", " ")

@@ -284,6 +284,28 @@ def test_engine_scorers_command_and_env_construction(tmp_path):
     )
     assert megatron_scorer.build_worker_env(native_ctx, native_sel)["RL_KERNEL_MODE"] == "off"
 
+    trust_scorer = VllmRolloutScorer(
+        python_executable="/opt/py",
+        max_model_len=512,
+        enforce_eager=False,
+        trust_remote_code=True,
+    )
+    trust_cmd = trust_scorer.build_command(
+        tmp_path / "req.json", tmp_path / "batch.pt", tmp_path / "out.pt", rollout_ctx
+    )
+    assert "--trust-remote-code" in trust_cmd
+
+    trust_megatron = MegatronTrainingScorer(
+        python_executable="/opt/py",
+        make_vocab_size_divisible_by=128,
+        seed=7,
+        trust_remote_code=True,
+    )
+    trust_megatron_cmd = trust_megatron.build_command(
+        tmp_path / "req.json", tmp_path / "batch.pt", tmp_path / "out.pt", training_ctx
+    )
+    assert "--trust-remote-code" in trust_megatron_cmd
+
     vllm_cmd = vllm_scorer.build_command(
         tmp_path / "req.json", tmp_path / "batch.pt", tmp_path / "out.pt", rollout_ctx
     )
