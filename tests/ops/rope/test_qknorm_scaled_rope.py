@@ -145,6 +145,7 @@ def test_fp64_output_and_gradient_smoke(local, f2_forward_tol):
     for g, ref in zip(grads, grads64):
         relative_l2 = torch.linalg.vector_norm(g.double() - ref) / torch.linalg.vector_norm(ref)
         assert relative_l2 < 0.03
+    # The reference detaches both tables before indexing, even on local layers.
     assert grads_all[2:] == (None, None)
 
 

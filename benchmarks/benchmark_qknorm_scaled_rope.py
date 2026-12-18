@@ -16,6 +16,7 @@ from pathlib import Path
 import torch
 import triton
 
+from rl_engine.backends.shared.triton.rope.qknorm_scaled_rope import _positions_outside_table
 from rl_engine.ops.rope.qknorm_scaled_rope import qknorm_scaled_rope
 from rl_engine.ops.rope.rope_table import build_shared_rope_table, table_identity
 
@@ -78,6 +79,7 @@ def main():
     norm, rope = native_functions(args.model_source)
     cos, sin = build_shared_rope_table(131072)
     rows = []
+    validation_rows = []
     for tokens in (1, 128, 2048):
         generator = torch.Generator(device="cuda").manual_seed(501)
         q = (
@@ -94,9 +96,22 @@ def main():
             torch.randn(x.shape, device="cuda", generator=generator).bfloat16() for x in (q, k)
         )
         p = (torch.arange(tokens, device="cuda") * 17 + 2047) % 131072
+
+        def check_positions():
+            if _positions_outside_table(p, cos.shape[0]):
+                raise ValueError("positions outside the shared table")
+
+        # CUDA has its own scan. Do not subtract this timing from CUDA results.
+        validation = measure(lambda: check_positions, args.samples)
+        validation_rows.append(dict(tokens=tokens, implementation="triton", **validation))
+        print(f"T={tokens} eager/triton bounds check: {validation['median_us']:.1f} us", flush=True)
+
         for local in (False, True):
 
             def native():
+                # Match the public backends' single host read per local forward.
+                if local:
+                    check_positions()
                 a, b = norm(q) * 3.87, norm(k)
                 if local:
                     # Same prebuilt table and absolute positions as fused execution.
@@ -146,6 +161,11 @@ def main():
                         local=local,
                         backend=backend,
                         mode=mode,
+                        timed_position_check=(
+                            ("cuda" if backend == "cuda" else "triton")
+                            if local and mode != "backward"
+                            else None
+                        ),
                         errors=errors,
                         **measure(prepare, args.samples),
                     )
@@ -163,7 +183,11 @@ def main():
                 triton=triton.__version__,
                 gpu=torch.cuda.get_device_name(),
                 table_sha256=table_identity(cos, sin).sha256,
-                measurement="synchronized wall time, public API; eager native, no compile/graphs",
+                measurement=(
+                    "Synchronized end-to-end wall time. All local forwards include one "
+                    "position bounds check and host read. No compile or graph capture."
+                ),
+                position_validation=validation_rows,
                 rows=rows,
             ),
             indent=2,

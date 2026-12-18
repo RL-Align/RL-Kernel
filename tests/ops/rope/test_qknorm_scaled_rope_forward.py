@@ -184,7 +184,7 @@ def test_cuda_binding_checks_bounds_without_python_wrapper(cuda_extension):
 def test_forward_fails_closed_on_cpu_and_unknown_backend():
     q = torch.zeros(1, 1, 128, dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="backend"):
-        qknorm_scaled_rope_forward(q, q, is_local=False, backend="auto")
+        qknorm_scaled_rope_forward(q, q, is_local=False, backend="invalid")
     with pytest.raises(ValueError, match="GPU"):
         qknorm_scaled_rope_forward(q, q, is_local=False, backend="triton")
     q.requires_grad_()

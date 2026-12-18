@@ -4,6 +4,7 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAException.h>
+#include <c10/macros/Macros.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <limits>
@@ -125,6 +126,7 @@ __global__ void f2_backward(
     if constexpr (Local) {
         incoming[d] = g;
         __syncthreads();
+        // PyTorch's CUDA_KERNEL_ASSERT remains active on NVIDIA with NDEBUG.
         // Guard even a private caller that incorrectly claims saved positions.
         const int64_t pos = positions[token];
         CUDA_KERNEL_ASSERT(pos >= 0 && pos < coverage);

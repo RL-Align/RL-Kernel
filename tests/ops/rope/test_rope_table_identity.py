@@ -41,7 +41,7 @@ def test_load_identity_and_ownership():
     assert table_identity(a, b) == expected
 
 
-@pytest.mark.parametrize("bad", ["zero", "swap", "bit", "theta", "algorithm", "coverage"])
+@pytest.mark.parametrize("bad", ["zero", "swap", "bit", "theta", "algorithm", "manifest_length"])
 def test_reject_bad_artifact(bad):
     c, s, expected = artifact()
     if bad == "zero":
@@ -58,6 +58,13 @@ def test_reject_bad_artifact(bad):
         expected = replace(expected, length=2)
     with pytest.raises(ValueError):
         load_shared_rope_table(c, s, expected=expected, device="cpu")
+
+
+def test_reject_table_beyond_context():
+    table = torch.empty((131073, 64), dtype=torch.bfloat16)
+    expected = RoPETableIdentity(131073, "0" * 64)
+    with pytest.raises(ValueError, match="table coverage exceeds context"):
+        load_shared_rope_table(table, table, expected=expected, device="cpu")
 
 
 def test_reject_unregistered_mixed_and_modified_pairs():
