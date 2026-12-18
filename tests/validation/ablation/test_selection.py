@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import itertools
+import os
 import sys
 import types
 from dataclasses import dataclass
@@ -287,6 +288,7 @@ def test_case_env_and_runtime_env_across_granularities():
         GROUP_ENV_VARS["groups"]: "G1",
         GROUP_ENV_VARS["mode"]: "relaxed",
         GROUP_ENV_VARS["model_family"]: "dense",
+        GROUP_ENV_VARS["preset"]: "",
         GROUP_ENV_VARS["validated"]: "false",
     }
 
@@ -300,12 +302,34 @@ def test_case_env_and_runtime_env_across_granularities():
         GROUP_ENV_VARS["groups"]: "none",
         GROUP_ENV_VARS["mode"]: "observe",
         GROUP_ENV_VARS["model_family"]: "dense",
+        GROUP_ENV_VARS["preset"]: "",
         GROUP_ENV_VARS["validated"]: "true",
     }
 
     preset_group = GroupSelection.from_groups(["G1", "G2", "G3", "G4"], preset="dense-no-g5")
     assert selection_runtime_env(preset_group)[GROUP_ENV_VARS["preset"]] == "dense-no-g5"
     assert selection_runtime_env(preset_group)[GROUP_ENV_VARS["validated"]] == "true"
+
+
+def test_runtime_env_plan_overrides_stale_host_preset(monkeypatch):
+    """A preset-less runtime env plan must defeat a stale host RL_KERNEL_PRESET.
+
+    Runtime env plans are merged over the host environment, so a leftover
+    RL_KERNEL_PRESET from an earlier run must not leak into the selection the
+    scored process decodes when this plan pins preset=None.
+    """
+
+    monkeypatch.setenv(GROUP_ENV_VARS["preset"], "dense-no-g5")
+    g1_only = GroupSelection.from_groups(["G1"])
+
+    plan = selection_runtime_env(g1_only)
+    assert plan[GROUP_ENV_VARS["preset"]] == ""
+
+    merged = dict(os.environ)
+    merged.update(plan)
+    decoded = selection_from_environment(merged)
+    assert decoded.preset is None
+    assert decoded.enabled_groups() == ("G1",)
 
 
 def test_selection_from_environment_round_trip_and_errors(monkeypatch):
@@ -558,7 +582,10 @@ def test_upstream_adapters_and_resolve_contract(monkeypatch):
             )
         )
 
-    monkeypatch.delitem(sys.modules, "rl_engine.runtime.groups", raising=False)
+    # Simulate the module being unavailable even after rl_engine.runtime.groups
+    # exists on disk (#909): a None sys.modules entry makes importlib raise
+    # ImportError instead of importing the real module.
+    monkeypatch.setitem(sys.modules, "rl_engine.runtime.groups", None)
     with pytest.raises(ImportError, match="rl_engine.runtime.groups"):
         from_plan.to_group_switch_plan()
     with pytest.raises(GroupSelectionError, match="group granularity"):
