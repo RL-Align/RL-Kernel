@@ -75,9 +75,7 @@ def _reconcile_dump_meta(
     return r_mask, weight, precision
 
 
-def _compare_one_dir(
-    dump_dir: Path, *, require_release_profile: bool, num_layers: int
-) -> dict[str, Any]:
+def _compare_one_dir(dump_dir: Path, *, require_release_profile: bool) -> dict[str, Any]:
     rollout = _load_payload(dump_dir / "rollout.pt")
     actor = _load_payload(dump_dir / "actor.pt")
     active_mask, weight_version, precision_pair = _reconcile_dump_meta(rollout, actor)
@@ -90,7 +88,6 @@ def _compare_one_dir(
         actor_traces=actor.get("traces", ()),
         precision_pair=precision_pair,
         require_release_profile=require_release_profile,
-        num_layers=num_layers,
     )
 
 
@@ -144,13 +141,6 @@ def main(argv: list[str] | None = None) -> int:
     p_merge.add_argument("reports", nargs="+", help="input JSON report files")
     for parser in (p_cmp, p_diff, p_merge):
         parser.add_argument("--require-release-profile", action="store_true")
-        parser.add_argument(
-            "--num-layers",
-            type=int,
-            choices=(4, 40),
-            default=40,
-            help="release backbone size (40 by default, 4 for the test fixture)",
-        )
         parser.add_argument("--out", help="optional JSON report output path")
     for parser in (p_cmp, p_diff):
         parser.add_argument(
@@ -162,7 +152,7 @@ def main(argv: list[str] | None = None) -> int:
     if non_bi and getattr(args, "require_release_profile", False):
         ap.error("--non-bi cannot be combined with --require-release-profile")
 
-    policy = dict(require_release_profile=args.require_release_profile, num_layers=args.num_layers)
+    policy = dict(require_release_profile=args.require_release_profile)
     if args.cmd == "compare":
         if args.dp < 1:
             ap.error("--dp must be >= 1")

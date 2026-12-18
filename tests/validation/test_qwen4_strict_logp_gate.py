@@ -118,8 +118,8 @@ def _eval(**overrides: object) -> dict[str, Any]:
 
 
 def _backbone(size: int) -> list[LayerTraceRecord]:
-    gdn, _, qsa = _sample_traces()
-    return [replace(qsa if i % 4 == 3 else gdn, layer_id=i) for i in range(size)]
+    gdn, ple, qsa = _sample_traces()
+    return [*(replace(qsa if i % 4 == 3 else gdn, layer_id=i) for i in range(size)), ple]
 
 
 @pytest.mark.parametrize("field", ["schedule_id", "split_policy", "accumulation_dtype"])
@@ -151,10 +151,20 @@ def test_release_checks_full_backbone_and_merged_union(size: int) -> None:
         )
 
     assert evaluate(rows)["passed"]
-    incomplete = [rows[0], _sample_traces()[1], *rows[2:]]
+    ple_drift = _eval(
+        rollout_traces=rows,
+        actor_traces=[*rows[:-1], replace(rows[-1], ple_conv_state_hash="drifted_ple")],
+        precision_pair=precision,
+        require_release_profile=True,
+        num_layers=size,
+    )
+    assert not ple_drift["passed"]
+    assert ple_drift["first_drift"]["reason"] == "ple_conv_state_hash_mismatch"
+
+    incomplete = [rows[0], *rows[2:]]
     bad = evaluate(incomplete, expected_layer_ids=[0])
     assert not bad["passed"] and "coverage" in str(bad["failure_reasons"])
-    wrong = evaluate([*rows[:-1], replace(rows[0], layer_id=size - 1)])
+    wrong = evaluate([*rows[:-2], replace(rows[0], layer_id=size - 1), rows[-1]])
     assert not wrong["passed"]
 
     left, right = evaluate(rows[:2], release=False), evaluate(rows[2:], release=False)
@@ -201,7 +211,7 @@ def test_strict_gate_passes_on_exact_match() -> None:
     assert report["logprobs"]["tokens_compared"] == 3
     assert report["logprobs"]["k3_kl"] == 0.0
     assert report["first_drift"] is None
-    assert len(report["layers"]) == 40
+    assert len(report["layers"]) == 41
 
 
 def test_small_kl_nonzero_bit_mismatch_fails_closed() -> None:
@@ -338,7 +348,8 @@ def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
 def test_cli_compare_logprob_diff_and_non_bi(tmp_path: Path) -> None:
     lp = torch.tensor([-0.75, -1.25, -2.5], dtype=torch.float32)
     wv = _sync_version(4).__dict__
-    traces = [t.__dict__ for t in _backbone(4)]
+    traces = [t.__dict__ for t in _backbone(40)]
+    short_traces = [t.__dict__ for t in _backbone(4)]
     prec = _strict_precision().to_dict()
     dump_obj = {
         "selected_logprobs": lp,
@@ -355,8 +366,6 @@ def test_cli_compare_logprob_diff_and_non_bi(tmp_path: Path) -> None:
         "--dump",
         str(tmp_path),
         "--require-release-profile",
-        "--num-layers",
-        "4",
         "--out",
         str(out_json),
     )
@@ -364,25 +373,32 @@ def test_cli_compare_logprob_diff_and_non_bi(tmp_path: Path) -> None:
     assert res.returncode == 0, res.stderr
     assert json.loads(out_json.read_text(encoding="utf-8"))["passed"] is True
 
+    # A truncated 4-layer dump fails both compare and merge under --require-release-profile.
+    short_dump = {**dump_obj, "traces": short_traces}
+    torch.save(short_dump, tmp_path / "rollout.pt")
+    torch.save(short_dump, tmp_path / "actor.pt")
+    short_json = tmp_path / "short.json"
+    res = _run_cli("compare", "--dump", str(tmp_path), "--out", str(short_json))
+    assert res.returncode == 0, res.stderr
     merged_path = tmp_path / "merged.json"
-    res = _run_cli("merge", str(out_json), "--require-release-profile", "--out", str(merged_path))
+    res = _run_cli("merge", str(short_json), "--require-release-profile", "--out", str(merged_path))
     assert res.returncode == 1
     merged = json.loads(merged_path.read_text(encoding="utf-8"))
     assert not merged["passed"] and "coverage" in str(merged["failure_reasons"])
 
+    res = _run_cli(*compare_args)
+    assert res.returncode == 1
+    incomplete = json.loads(out_json.read_text(encoding="utf-8"))
+    assert not incomplete["passed"] and "coverage" in str(incomplete["failure_reasons"])
+
+    # Restore full 40-layer dump for non-finite / drift / mask tests.
+    torch.save(dump_obj, tmp_path / "rollout.pt")
     invalid = {**dump_obj, "selected_logprobs": torch.full_like(lp, float("nan"))}
     torch.save(invalid, tmp_path / "actor.pt")
     res = _run_cli(*compare_args)
     assert res.returncode == 1
     failed = json.loads(out_json.read_text(encoding="utf-8"))
     assert not failed["passed"] and failed["logprobs"]["max_abs_diff"] is None
-
-    res = _run_cli(
-        "compare", "--dump", str(tmp_path), "--require-release-profile", "--out", str(out_json)
-    )
-    assert res.returncode == 1
-    incomplete = json.loads(out_json.read_text(encoding="utf-8"))
-    assert not incomplete["passed"] and "coverage" in str(incomplete["failure_reasons"])
 
     # Only the actor score changes. Reading either file twice would hide this drift.
     torch.save({**dump_obj, "selected_logprobs": lp + 1e-3}, tmp_path / "actor.pt")
