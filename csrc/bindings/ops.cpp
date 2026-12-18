@@ -356,6 +356,28 @@ std::vector<torch::Tensor> k31_ep_token_ownership_map(
     torch::Tensor topk_ids,
     int64_t num_experts,
     int64_t ep_world);
+// Kimi-K3.1 parallel & batch schedule ablation (RFC #924 item 52)
+torch::Tensor k31_det_fixed_order_reduce(
+    torch::Tensor partials,
+    c10::optional<torch::Tensor> rank_order,
+    int64_t schedule_mode);
+torch::Tensor k31_pack_unpack_reorder(torch::Tensor src, torch::Tensor row_map);
+std::vector<torch::Tensor> k31_parallel_schedule_diff(torch::Tensor a, torch::Tensor b);
+// Kimi-K3.1 CP2/CP4 DSA global index mapping & KDA handoff (RFC #924 item 34)
+std::vector<torch::Tensor> k31_cp_zigzag_index_map(
+    torch::Tensor cu_seqlens,
+    int64_t cp_world,
+    int64_t cp_rank);
+std::vector<torch::Tensor> k31_cp_exact_topk_merge(
+    torch::Tensor cand_scores,
+    torch::Tensor cand_global_ids,
+    int64_t top_k,
+    c10::optional<torch::Tensor> valid_min_id,
+    c10::optional<torch::Tensor> valid_max_id);
+std::vector<torch::Tensor> k31_cp_kda_state_handoff(
+    torch::Tensor chunk_decay,
+    torch::Tensor chunk_state,
+    c10::optional<torch::Tensor> init_state);
 #endif
 
 static void rmsnorm_check_input(const torch::Tensor& x, const char* name) {
@@ -661,6 +683,21 @@ torch::Tensor k31_grouped_expert_lora_down_cuda(torch::Tensor x, torch::Tensor l
 torch::Tensor k31_grouped_expert_lora_up_add_cuda(torch::Tensor y_base, torch::Tensor h,
                                                   torch::Tensor lora_b, torch::Tensor expert_ids,
                                                   double scale);
+// Kimi-K3.1 hybrid state cache (csrc/cuda/attention/k31_hybrid_cache.cu)
+void k31_kda_state_scatter_cuda(torch::Tensor src_recurrent, torch::Tensor src_conv,
+                                torch::Tensor pool_recurrent, torch::Tensor pool_conv,
+                                torch::Tensor slots);
+void k31_kda_state_gather_cuda(torch::Tensor pool_recurrent, torch::Tensor pool_conv,
+                               torch::Tensor slots, torch::Tensor out_recurrent,
+                               torch::Tensor out_conv);
+void k31_dsa_cache_scatter_cuda(torch::Tensor src_kv, torch::Tensor src_idx_k,
+                                torch::Tensor src_idx_s, torch::Tensor paged_kv,
+                                torch::Tensor paged_idx_k, torch::Tensor paged_idx_s,
+                                torch::Tensor slots);
+void k31_dsa_cache_gather_cuda(torch::Tensor paged_kv, torch::Tensor paged_idx_k,
+                               torch::Tensor paged_idx_s, torch::Tensor slots,
+                               torch::Tensor out_kv, torch::Tensor out_idx_k,
+                               torch::Tensor out_idx_s);
 // DSv4 selected-token log-probability (csrc/cuda/logprob/dsv4_logprob.cu)
 std::vector<torch::Tensor> dsv4_logprob_tile_stats(torch::Tensor z, int64_t tile_len,
                                                    double temperature);
@@ -948,6 +985,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Kimi-K3.1 batch-invariant grouped routed-expert LoRA down projection h = BF16(x @ A[e]^T)");
     m.def("k31_grouped_expert_lora_up_add", &k31_grouped_expert_lora_up_add_cuda,
           "Kimi-K3.1 batch-invariant grouped routed-expert LoRA up projection + residual epilogue");
+    m.def("k31_kda_state_scatter", &k31_kda_state_scatter_cuda,
+          "Kimi-K3.1 bit-exact KDA recurrent+conv state scatter into slot pool (CUDA)");
+    m.def("k31_kda_state_gather", &k31_kda_state_gather_cuda,
+          "Kimi-K3.1 bit-exact KDA recurrent+conv state gather from slot pool (CUDA)");
+    m.def("k31_dsa_cache_scatter", &k31_dsa_cache_scatter_cuda,
+          "Kimi-K3.1 bit-exact DSA paged latent KV + FP8 index cache scatter (CUDA)");
+    m.def("k31_dsa_cache_gather", &k31_dsa_cache_gather_cuda,
+          "Kimi-K3.1 bit-exact DSA paged latent KV + FP8 index cache gather (CUDA)");
 #endif
 
 #if defined(__CUDACC__) || defined(KERNEL_ALIGN_WITH_SM90)
@@ -1281,6 +1326,29 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "k31_parallel_schedule_diff",
         &k31_parallel_schedule_diff,
         "Kimi-K3.1 fused bitwise/ULP/first-divergence parallel schedule diff CUDA");
+#endif
+#if !defined(USE_ROCM)
+    // Kimi-K3.1 CP2/CP4 DSA global index mapping & KDA handoff (RFC #924 item 34)
+    m.def(
+        "k31_cp_zigzag_index_map",
+        &k31_cp_zigzag_index_map,
+        "Kimi-K3.1 CP zigzag/global-packed varlen index mapping CUDA");
+    m.def(
+        "k31_cp_exact_topk_merge",
+        &k31_cp_exact_topk_merge,
+        "Kimi-K3.1 zero-atomic cross-CP exact top-2048 DSA merge CUDA",
+        py::arg("cand_scores"),
+        py::arg("cand_global_ids"),
+        py::arg("top_k"),
+        py::arg("valid_min_id") = py::none(),
+        py::arg("valid_max_id") = py::none());
+    m.def(
+        "k31_cp_kda_state_handoff",
+        &k31_cp_kda_state_handoff,
+        "Kimi-K3.1 deterministic CP KDA recurrent state partition handoff CUDA",
+        py::arg("chunk_decay"),
+        py::arg("chunk_state"),
+        py::arg("init_state") = py::none());
 #endif
 #if defined(KERNEL_ALIGN_WITH_ROCM)
     m.def(
