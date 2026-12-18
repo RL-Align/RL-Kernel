@@ -25,40 +25,64 @@ def _build_cos_sin(positions: Tensor, half: int, theta: float, device: torch.dev
     return freqs.cos().contiguous(), freqs.sin().contiguous()
 
 
-def _rope_table(x: Tensor, positions: Tensor, theta: float) -> tuple[Tensor, Tensor, Tensor]:
-    """Build (x_2d, cos, sin) for [S] or [B, S] positions. See Triton RoPE."""
-    D = x.shape[-1]
-    if D % 2 != 0:
-        raise ValueError(f"RoPE head_dim must be even, got {D}")
+def _validate_rope_inputs(x: Tensor, positions: Tensor) -> None:
+    """Validate the shape contract shared by empty and non-empty RoPE paths."""
+    dim = x.shape[-1]
+    if dim <= 0:
+        raise ValueError(f"RoPE head_dim must be positive, got {dim}")
+    if dim % 2 != 0:
+        raise ValueError(f"RoPE head_dim must be even, got {dim}")
+    rows = x.numel() // dim
     if positions.dim() == 1:
         table_len = int(positions.shape[0])
-        x_2d = x.contiguous().reshape(-1, D)
-        if x_2d.shape[0] % table_len != 0:
+        if x.dim() > 2 and x.shape[-2] != table_len:
             raise ValueError(
-                f"row count {x_2d.shape[0]} not divisible by seq length {table_len}; "
+                f"positions {tuple(positions.shape)} is incompatible with x {tuple(x.shape)}; "
+                f"expected sequence axis {table_len}, got {x.shape[-2]}"
+            )
+        if table_len == 0:
+            if rows != 0:
+                raise ValueError(f"row count {rows} is incompatible with empty seq length 0")
+            return
+        if rows % table_len != 0:
+            raise ValueError(
+                f"row count {rows} not divisible by seq length {table_len}; "
                 "expected a [..., S, D] contiguous layout."
             )
-        cos, sin = _build_cos_sin(positions, D // 2, float(theta), x.device)
-        return x_2d, cos, sin
+        return
     if positions.dim() != 2:
         raise ValueError(f"positions must be [S] or [B, S], got shape {tuple(positions.shape)}")
     batch, seq = positions.shape
+    if x.dim() not in (3, 4):
+        raise ValueError(
+            f"RoPE [B, S] positions require x [B, S, D] or [B, H, S, D], got {x.dim()}D"
+        )
     if x.shape[0] != batch or x.shape[-2] != seq:
         raise ValueError(
             f"positions {tuple(positions.shape)} is incompatible with x {tuple(x.shape)}; "
             "expected x [B, ..., S, D]"
         )
+    table_len = batch * seq
+    if table_len == 0:
+        if rows != 0:
+            raise ValueError(f"row count {rows} is incompatible with empty B*S=0")
+        return
+    if rows % table_len != 0:
+        raise ValueError(f"row count {rows} not divisible by B*S={table_len}")
+
+
+def _rope_table(x: Tensor, positions: Tensor, theta: float) -> tuple[Tensor, Tensor, Tensor]:
+    """Build (x_2d, cos, sin) for [S] or [B, S] positions. See Triton RoPE."""
+    _validate_rope_inputs(x, positions)
+    D = x.shape[-1]
+    if positions.dim() == 1:
+        x_2d = x.contiguous().reshape(-1, D)
+        cos, sin = _build_cos_sin(positions, D // 2, float(theta), x.device)
+        return x_2d, cos, sin
     if x.dim() == 4:
         x_2d = x.permute(1, 0, 2, 3).contiguous().reshape(-1, D)
-    elif x.dim() == 3:
-        x_2d = x.contiguous().reshape(-1, D)
     else:
-        raise ValueError(
-            f"RoPE [B, S] positions require x [B, S, D] or [B, H, S, D], got {x.dim()}D"
-        )
-    table_len = batch * seq
-    if x_2d.shape[0] % table_len != 0:
-        raise ValueError(f"row count {x_2d.shape[0]} not divisible by B*S={table_len}")
+        x_2d = x.contiguous().reshape(-1, D)
     cos, sin = _build_cos_sin(positions.reshape(-1), D // 2, float(theta), x.device)
     return x_2d, cos, sin
 
@@ -143,6 +167,7 @@ class RoPESM90Op:
                 "RoPESM90Op requires Hopper (SM90) CUDA; "
                 f"got compute capability {torch.cuda.get_device_capability(x.device)}"
             )
+        _validate_rope_inputs(x, positions)
         if x.numel() == 0:
             # There are no rows to rotate. An empty sequence would also make
             # _rope_table divide by a zero table length.
@@ -173,6 +198,7 @@ class RocmDeterministicRoPEOp:
             raise RuntimeError("ROCm deterministic RoPE requires a GPU tensor")
         if x.dtype not in (torch.float16, torch.bfloat16):
             raise ValueError("ROCm deterministic RoPE requires FP16 or BF16")
+        _validate_rope_inputs(x, positions)
         if x.numel() == 0:
             return x.clone()
         return _RoPEFunction.apply(x, positions, theta)

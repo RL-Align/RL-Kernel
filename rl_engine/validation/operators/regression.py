@@ -9,14 +9,19 @@ Each case reports independent judgments:
   reference using the tolerance contract.
 * ``forward_invariance`` reruns the candidate on identical inputs and compares
   raw bits, so a numerically plausible but non-repeatable result cannot hide
-  behind an accuracy tolerance. This is a run-to-run determinism judgment; the
-  contract's batch/chunk layout invariance is covered separately by
-  ``rl_engine.validation.operators.forward_invariance``. The contract judgment
-  names are used only to resolve tolerances: results here are not evidence of
-  the contract's ``batch_chunk_padding_layout`` invariance and must not be
-  reported as such until the report distinguishes the two comparison scopes.
+  behind an accuracy tolerance. Its ``comparison_scope`` is
+  ``run_to_run_determinism``; it is not the contract's
+  ``batch_chunk_padding_layout`` invariance, which ``rl_engine.validation.
+  operators.forward_invariance`` covers separately.
+* when a case declares ``layout_inputs_fn``, a separate ``forward_invariance``
+  judgment with ``comparison_scope`` ``batch_chunk_padding_layout`` compares
+  the candidate on a row subset against the matching full-batch prefix at the
+  raw-bit level.
 * ``gradient_accuracy`` / ``gradient_invariance`` apply the same split to the
   input gradients when the case declares ``grad_input_names``.
+
+The contract judgment names resolve tolerances; ``comparison_scope`` in each
+result states which property was actually exercised.
 
 Edge-case inputs (empty, skewed, extreme) belong to the case builders; this
 module only judges whatever it is given. A non-finite candidate output fails
@@ -35,6 +40,15 @@ from rl_engine.contracts.numerical import load_contract, resolve_tolerance
 
 _ACCURACY_JUDGMENT = "forward_accuracy"
 _BITWISE_JUDGMENT = "forward_invariance"
+_LAYOUT_JUDGMENT = "forward_invariance"
+_ACCURACY_SCOPE = "independent_fp64_reference"
+_DETERMINISM_SCOPE = "run_to_run_determinism"
+_LAYOUT_SCOPE = "batch_chunk_padding_layout"
+
+
+class _CandidateGradientUnavailable(RuntimeError):
+    """The candidate forward ran, but its declared backward path is absent."""
+
 
 _INT_VIEW_DTYPES = {
     torch.float16: torch.int16,
@@ -62,6 +76,7 @@ class RegressionCase:
     candidate_fn: Callable[..., Any]
     reference_fn: Callable[..., Any]
     grad_input_names: tuple[str, ...] = ()
+    layout_inputs_fn: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None
 
 
 @dataclass(frozen=True)
@@ -79,6 +94,7 @@ class JudgmentResult:
     mismatched_elements: int = 0
     first_mismatch: tuple[int, ...] | None = None
     detail: str = ""
+    comparison_scope: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -113,6 +129,7 @@ class RegressionResult:
     accuracy: JudgmentResult
     bitwise: JudgmentResult
     gradients: GradientResults | None = None
+    layout: JudgmentResult | None = None
 
     @property
     def passed(self) -> bool:
@@ -120,6 +137,7 @@ class RegressionResult:
             self.accuracy.passed
             and self.bitwise.passed
             and (self.gradients is None or self.gradients.passed)
+            and (self.layout is None or self.layout.passed)
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -131,6 +149,7 @@ class RegressionResult:
             "accuracy": self.accuracy.to_dict(),
             "bitwise": self.bitwise.to_dict(),
             "gradients": None if self.gradients is None else self.gradients.to_dict(),
+            "layout": None if self.layout is None else self.layout.to_dict(),
         }
 
 
@@ -161,6 +180,14 @@ class RegressionSuiteReport:
             if result.gradients is not None and not result.gradients.passed
         )
 
+    @property
+    def layout_failures(self) -> tuple[RegressionResult, ...]:
+        return tuple(
+            result
+            for result in self.results
+            if result.layout is not None and not result.layout.passed
+        )
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "suite_name": self.suite_name,
@@ -177,6 +204,8 @@ def run_regression_suite(
 ) -> RegressionSuiteReport:
     """Judge every case against both the accuracy and bitwise requirements."""
 
+    if not cases:
+        raise ValueError(f"regression suite {suite_name!r} requires at least one case")
     loaded = dict(contract or load_contract())
     return RegressionSuiteReport(
         suite_name=suite_name,
@@ -192,19 +221,47 @@ def run_regression_case(
     """Run one case and return independent accuracy and bitwise judgments."""
 
     loaded = dict(contract or load_contract())
+    candidate_first = _snapshot_candidate(case, _clone_inputs(case.inputs))
+    reference = _as_float_tensor(_call(case.reference_fn, _clone_inputs(case.inputs)), "reference")
+    accuracy = _accuracy_judgment(
+        case,
+        loaded,
+        candidate=candidate_first,
+        reference=reference,
+    )
+    candidate_rerun = _snapshot_candidate(case, _clone_inputs(case.inputs))
+    bitwise = _bitwise_judgment(
+        case,
+        loaded,
+        first=candidate_first,
+        second=candidate_rerun,
+    )
+    layout = _layout_judgment(case, loaded, candidate_first)
     return RegressionResult(
         case_name=case.name,
         op_name=case.op_name,
         dtype=str(case.dtype),
-        accuracy=_accuracy_judgment(case, loaded),
-        bitwise=_bitwise_judgment(case, loaded),
+        accuracy=accuracy,
+        bitwise=bitwise,
         gradients=_gradient_judgments(case, loaded),
+        layout=layout,
     )
+
+
+def _snapshot_candidate(
+    case: RegressionCase,
+    inputs: Mapping[str, Any],
+) -> torch.Tensor:
+    candidate = _as_float_tensor(_call(case.candidate_fn, inputs), "candidate")
+    return candidate.detach().clone()
 
 
 def _accuracy_judgment(
     case: RegressionCase,
     contract: Mapping[str, Any],
+    *,
+    candidate: torch.Tensor,
+    reference: torch.Tensor,
 ) -> JudgmentResult:
     spec = resolve_tolerance(
         contract,
@@ -212,8 +269,6 @@ def _accuracy_judgment(
         op_class=case.op_class,
         dtype=case.dtype,
     )
-    candidate = _as_float_tensor(_call(case.candidate_fn, case.inputs), "candidate")
-    reference = _as_float_tensor(_call(case.reference_fn, case.inputs), "reference")
     if reference.dtype != torch.float64:
         raise ValueError(f"case {case.name!r} reference must be float64, got {reference.dtype}")
     if candidate.dtype != case.dtype:
@@ -224,6 +279,7 @@ def _accuracy_judgment(
             atol=spec.atol,
             rtol=spec.rtol,
             detail=(f"candidate dtype {candidate.dtype} does not match case dtype {case.dtype}"),
+            comparison_scope=_ACCURACY_SCOPE,
         )
     if reference.shape != candidate.shape:
         return JudgmentResult(
@@ -239,6 +295,7 @@ def _accuracy_judgment(
                 f"shape mismatch: candidate={tuple(candidate.shape)} "
                 f"reference={tuple(reference.shape)}"
             ),
+            comparison_scope=_ACCURACY_SCOPE,
         )
 
     reference_device = reference.to(device=candidate.device)
@@ -258,8 +315,10 @@ def _accuracy_judgment(
             mean_abs_error=float("inf"),
             max_rel_error=float("inf"),
             detail="candidate produced a non-finite value",
+            comparison_scope=_ACCURACY_SCOPE,
         )
-    if abs_error.numel() == 0:
+    empty_output = abs_error.numel() == 0
+    if empty_output:
         max_abs_error = mean_abs_error = max_rel_error = 0.0
     else:
         max_abs_error = float(abs_error.max().item())
@@ -267,6 +326,10 @@ def _accuracy_judgment(
         max_rel_error = float((abs_error / reference_device.abs().clamp_min(1e-12)).max().item())
 
     passed = bool(torch.allclose(candidate_fp64, reference_device, atol=spec.atol, rtol=spec.rtol))
+    if passed:
+        detail = "empty output: no elements compared" if empty_output else ""
+    else:
+        detail = "candidate exceeds the FP64 reference tolerance"
     return JudgmentResult(
         judgment=_ACCURACY_JUDGMENT,
         mode=spec.mode,
@@ -276,13 +339,17 @@ def _accuracy_judgment(
         max_abs_error=max_abs_error,
         mean_abs_error=mean_abs_error,
         max_rel_error=max_rel_error,
-        detail="" if passed else "candidate exceeds the FP64 reference tolerance",
+        detail=detail,
+        comparison_scope=_ACCURACY_SCOPE,
     )
 
 
 def _bitwise_judgment(
     case: RegressionCase,
     contract: Mapping[str, Any],
+    *,
+    first: torch.Tensor,
+    second: torch.Tensor,
 ) -> JudgmentResult:
     spec = resolve_tolerance(
         contract,
@@ -290,8 +357,6 @@ def _bitwise_judgment(
         op_class=case.op_class,
         dtype=case.dtype,
     )
-    first = _as_float_tensor(_call(case.candidate_fn, _clone_inputs(case.inputs)), "candidate")
-    second = _as_float_tensor(_call(case.candidate_fn, _clone_inputs(case.inputs)), "candidate")
     if first.shape != second.shape or first.dtype != second.dtype:
         return JudgmentResult(
             judgment=_BITWISE_JUDGMENT,
@@ -304,6 +369,7 @@ def _bitwise_judgment(
                 f"output changed between runs: first={tuple(first.shape)}/{first.dtype} "
                 f"second={tuple(second.shape)}/{second.dtype}"
             ),
+            comparison_scope=_DETERMINISM_SCOPE,
         )
     if first.dtype != case.dtype:
         return JudgmentResult(
@@ -314,6 +380,7 @@ def _bitwise_judgment(
             rtol=spec.rtol,
             mismatched_elements=first.numel(),
             detail=f"candidate dtype {first.dtype} does not match case dtype {case.dtype}",
+            comparison_scope=_DETERMINISM_SCOPE,
         )
 
     first_bits = _raw_bits(first)
@@ -323,12 +390,14 @@ def _bitwise_judgment(
     if mismatched_elements == 0:
         max_abs_error = 0.0
         first_mismatch = None
+        detail = "empty output: no elements compared" if first.numel() == 0 else ""
     else:
         max_abs_error = float((first.double() - second.double()).abs().max().item())
         flat_index = int(mismatches.reshape(-1).nonzero()[0].item())
         first_mismatch = tuple(
             int(value) for value in torch.unravel_index(torch.tensor(flat_index), first.shape)
         )
+        detail = "two identical runs differ at the raw-bit level"
 
     passed = mismatched_elements == 0
     return JudgmentResult(
@@ -340,7 +409,88 @@ def _bitwise_judgment(
         max_abs_error=max_abs_error,
         mismatched_elements=mismatched_elements,
         first_mismatch=first_mismatch,
-        detail="" if passed else "two identical runs differ at the raw-bit level",
+        detail=detail,
+        comparison_scope=_DETERMINISM_SCOPE,
+    )
+
+
+def _layout_judgment(
+    case: RegressionCase,
+    contract: Mapping[str, Any],
+    full_output: torch.Tensor,
+) -> JudgmentResult | None:
+    if case.layout_inputs_fn is None:
+        return None
+    spec = resolve_tolerance(
+        contract,
+        judgment=_LAYOUT_JUDGMENT,
+        op_class=case.op_class,
+        dtype=case.dtype,
+    )
+    variant_inputs = case.layout_inputs_fn(_clone_inputs(case.inputs))
+    variant = _snapshot_candidate(case, variant_inputs)
+    if full_output.dtype != case.dtype or variant.dtype != case.dtype:
+        return JudgmentResult(
+            judgment=_LAYOUT_JUDGMENT,
+            mode=spec.mode,
+            passed=False,
+            atol=spec.atol,
+            rtol=spec.rtol,
+            mismatched_elements=variant.numel(),
+            detail=(
+                f"layout variant dtype mismatch: full={full_output.dtype} "
+                f"variant={variant.dtype} case={case.dtype}"
+            ),
+            comparison_scope=_LAYOUT_SCOPE,
+        )
+    if (
+        full_output.dim() == 0
+        or variant.dim() == 0
+        or variant.shape[1:] != full_output.shape[1:]
+        or variant.shape[0] > full_output.shape[0]
+        or (variant.shape[0] == 0 and full_output.shape[0] > 0)
+    ):
+        return JudgmentResult(
+            judgment=_LAYOUT_JUDGMENT,
+            mode=spec.mode,
+            passed=False,
+            atol=spec.atol,
+            rtol=spec.rtol,
+            mismatched_elements=variant.numel(),
+            detail=(
+                f"layout variant shape {tuple(variant.shape)} is not a non-empty prefix "
+                f"of full output {tuple(full_output.shape)}"
+            ),
+            comparison_scope=_LAYOUT_SCOPE,
+        )
+
+    prefix = full_output[: variant.shape[0]]
+    first_bits = _raw_bits(prefix)
+    second_bits = _raw_bits(variant).to(device=first_bits.device)
+    mismatches = first_bits != second_bits
+    mismatched_elements = int(mismatches.sum().item())
+    if mismatched_elements == 0:
+        max_abs_error = 0.0
+        first_mismatch = None
+        detail = "empty output: no elements compared" if prefix.numel() == 0 else ""
+    else:
+        max_abs_error = float((prefix.double() - variant.double()).abs().max().item())
+        flat_index = int(mismatches.reshape(-1).nonzero()[0].item())
+        first_mismatch = tuple(
+            int(value) for value in torch.unravel_index(torch.tensor(flat_index), prefix.shape)
+        )
+        detail = "row subset differs from the full-batch prefix at the raw-bit level"
+    return JudgmentResult(
+        judgment=_LAYOUT_JUDGMENT,
+        mode=spec.mode,
+        passed=mismatched_elements == 0,
+        atol=spec.atol,
+        rtol=spec.rtol,
+        max_abs_error=max_abs_error,
+        mismatched_elements=mismatched_elements,
+        first_mismatch=first_mismatch,
+        detail=detail,
+        comparison_scope=_LAYOUT_SCOPE,
     )
 
 
@@ -363,9 +513,34 @@ def _gradient_judgments(
         dtype=case.dtype,
     )
 
-    candidate_grads = _gradient_run(case, reference=False)
     reference_grads = _gradient_run(case, reference=True)
-    repeated_grads = _gradient_run(case, reference=False)
+    try:
+        candidate_grads = _gradient_run(case, reference=False)
+        repeated_grads = _gradient_run(case, reference=False)
+    except _CandidateGradientUnavailable as exc:
+        detail = f"candidate backward unavailable: {exc}"
+        return GradientResults(
+            accuracy=tuple(
+                _unavailable_gradient(
+                    name,
+                    "gradient_accuracy",
+                    accuracy_spec,
+                    _ACCURACY_SCOPE,
+                    detail,
+                )
+                for name in case.grad_input_names
+            ),
+            bitwise=tuple(
+                _unavailable_gradient(
+                    name,
+                    "gradient_invariance",
+                    bitwise_spec,
+                    _DETERMINISM_SCOPE,
+                    detail,
+                )
+                for name in case.grad_input_names
+            ),
+        )
 
     accuracy = tuple(
         _compare_gradient(
@@ -388,6 +563,24 @@ def _gradient_judgments(
     return GradientResults(accuracy=accuracy, bitwise=bitwise)
 
 
+def _unavailable_gradient(
+    name: str,
+    judgment: str,
+    spec: Any,
+    scope: str,
+    detail: str,
+) -> JudgmentResult:
+    return JudgmentResult(
+        judgment=judgment,
+        mode=spec.mode,
+        passed=False,
+        atol=spec.atol,
+        rtol=spec.rtol,
+        detail=f"gradient:{name} {detail}",
+        comparison_scope=scope,
+    )
+
+
 def _gradient_run(case: RegressionCase, *, reference: bool) -> list[torch.Tensor]:
     dtype = torch.float64 if reference else case.dtype
     inputs = _prepare_grad_inputs(case.inputs, case.grad_input_names, dtype)
@@ -398,14 +591,21 @@ def _gradient_run(case: RegressionCase, *, reference: bool) -> list[torch.Tensor
         raise ValueError(
             f"case {case.name!r} gradient reference must be float64, got {output.dtype}"
         )
+    if not reference and not output.requires_grad:
+        raise _CandidateGradientUnavailable("candidate output does not require grad")
     upstream = _upstream_like(output, seed=123, quantization_dtype=case.dtype)
-    grads = torch.autograd.grad(
-        [output],
-        [inputs[name] for name in case.grad_input_names],
-        grad_outputs=[upstream],
-        allow_unused=False,
-    )
-    return list(grads)
+    try:
+        grads = torch.autograd.grad(
+            [output],
+            [inputs[name] for name in case.grad_input_names],
+            grad_outputs=[upstream],
+            allow_unused=False,
+        )
+    except RuntimeError as exc:
+        if reference:
+            raise
+        raise _CandidateGradientUnavailable(str(exc)) from exc
+    return [grad.detach().clone() for grad in grads]
 
 
 def _prepare_grad_inputs(
@@ -436,20 +636,21 @@ def _upstream_like(
 ) -> torch.Tensor:
     """Return one deterministic upstream gradient shared by both gradient runs.
 
-    The sample is generated in FP32 and quantized to the candidate's execution
-    dtype before being cast to ``output.dtype``. The FP64 reference therefore
-    receives exactly the values the candidate's backward sees, so a gradient
-    mismatch cannot be caused by comparing two different upstream vectors.
+    The sample is generated in FP32 on CPU, then quantized to the candidate's
+    execution dtype before being cast to ``output.dtype`` and moved to the
+    output device. CPU generation keeps CPU and CUDA runs on the same values,
+    and the FP64 reference receives exactly what the candidate's backward
+    sees, so a gradient mismatch cannot come from different upstream vectors.
     """
 
-    generator = torch.Generator(device=output.device).manual_seed(seed)
+    generator = torch.Generator(device="cpu").manual_seed(seed)
     base = torch.randn(
         output.shape,
         generator=generator,
-        device=output.device,
+        device="cpu",
         dtype=torch.float32,
     )
-    return base.to(dtype=quantization_dtype).to(dtype=output.dtype)
+    return base.to(dtype=quantization_dtype).to(device=output.device, dtype=output.dtype)
 
 
 def _compare_gradient(
@@ -471,6 +672,7 @@ def _compare_gradient(
                 f"gradient:{name} dtype {candidate.dtype} does not match "
                 f"case dtype {expected_dtype}"
             ),
+            comparison_scope=_ACCURACY_SCOPE,
         )
     if candidate.shape != reference.shape:
         return JudgmentResult(
@@ -484,6 +686,7 @@ def _compare_gradient(
                 f"gradient:{name} shape mismatch: candidate={tuple(candidate.shape)} "
                 f"reference={tuple(reference.shape)}"
             ),
+            comparison_scope=_ACCURACY_SCOPE,
         )
     reference_double = reference.double()
     if not torch.isfinite(reference_double).all():
@@ -498,9 +701,11 @@ def _compare_gradient(
             rtol=spec.rtol,
             max_abs_error=float("inf"),
             detail=f"gradient:{name} produced a non-finite value",
+            comparison_scope=_ACCURACY_SCOPE,
         )
     abs_error = (candidate_double - reference_double).abs()
-    if abs_error.numel() == 0:
+    empty_output = abs_error.numel() == 0
+    if empty_output:
         max_abs_error = mean_abs_error = max_rel_error = 0.0
     else:
         max_abs_error = float(abs_error.max().item())
@@ -509,6 +714,14 @@ def _compare_gradient(
     passed = bool(
         torch.allclose(candidate_double, reference_double, atol=spec.atol, rtol=spec.rtol)
     )
+    if passed:
+        detail = (
+            f"gradient:{name}: empty output, no elements compared"
+            if empty_output
+            else f"gradient:{name}"
+        )
+    else:
+        detail = f"gradient:{name} exceeds tolerance"
     return JudgmentResult(
         judgment="gradient_accuracy",
         mode=spec.mode,
@@ -518,7 +731,8 @@ def _compare_gradient(
         max_abs_error=max_abs_error,
         mean_abs_error=mean_abs_error,
         max_rel_error=max_rel_error,
-        detail=f"gradient:{name}" if passed else f"gradient:{name} exceeds tolerance",
+        detail=detail,
+        comparison_scope=_ACCURACY_SCOPE,
     )
 
 
@@ -541,6 +755,7 @@ def _compare_gradient_bits(
                 f"first={tuple(first.shape)}/{first.dtype} "
                 f"second={tuple(second.shape)}/{second.dtype}"
             ),
+            comparison_scope=_DETERMINISM_SCOPE,
         )
     first_bits = _raw_bits(first)
     second_bits = _raw_bits(second)
@@ -554,6 +769,12 @@ def _compare_gradient_bits(
         first_mismatch = tuple(
             int(value) for value in torch.unravel_index(torch.tensor(flat), first.shape)
         )
+    if mismatched_elements != 0:
+        detail = f"gradient:{name} differs at the raw-bit level between runs"
+    elif first.numel() == 0:
+        detail = f"gradient:{name}: empty output, no elements compared"
+    else:
+        detail = f"gradient:{name}"
     return JudgmentResult(
         judgment="gradient_invariance",
         mode=spec.mode,
@@ -563,11 +784,8 @@ def _compare_gradient_bits(
         max_abs_error=max_abs_error,
         mismatched_elements=mismatched_elements,
         first_mismatch=first_mismatch,
-        detail=(
-            f"gradient:{name}"
-            if mismatched_elements == 0
-            else f"gradient:{name} differs at the raw-bit level between runs"
-        ),
+        detail=detail,
+        comparison_scope=_DETERMINISM_SCOPE,
     )
 
 
