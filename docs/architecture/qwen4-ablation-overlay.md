@@ -15,7 +15,7 @@ run kernels, choose runtime backends, or replace the existing taxonomy.
 | File | Role |
 | --- | --- |
 | `rl_engine/validation/ablation/qwen4_overlay.py` | Overlay manifest, probe metadata resolver, and boundary comparator |
-| `tests/validation/ablation/test_qwen4_overlay.py` | CPU contract tests and two CUDA-only tests |
+| `tests/validation/ablation/test_qwen4_overlay.py` | CPU contract tests and three CUDA-only tests |
 | `docs/architecture/qwen4-ablation-overlay.md` | This design and usage document |
 | `.github/workflows/ci.yml` | Adds the CPU overlay test module to an existing CPU-safe step |
 
@@ -323,8 +323,9 @@ report = compare_qwen4_boundaries(
   underlying storage with a nonempty candidate tensor.
 - Tensors use `layout == torch.strided`, are non-sparse, non-meta,
   non-quantized, non-complex, non-nested, with matching shape, dtype, and device
-  on both sides. Empty tensors (`numel() == 0`) are accepted when shapes match;
-  zero-stride expanded views are accepted (`is_contiguous()` is not required).
+  on both sides. Empty tensors (`numel() == 0`) are accepted only for optional
+  extra boundaries; required boundaries must be nonempty. Zero-stride expanded
+  views are accepted (`is_contiguous()` is not required).
   Supported dtypes are `bool`, `int8`, `uint8`, `int16`, `int32`, `int64`,
   `float16`, `bfloat16`, `float32`, and `float64`; others (including `float8_*`,
   wider unsigned integers, and complex) raise `ValueError`.
@@ -405,17 +406,18 @@ comparator, so the same Python code reads CPU and NVIDIA CUDA tensors:
    `_resolve_capture_platform` and checks the probe `capture_platforms` before
    finiteness/bit-view work, then checks storage independence and computes
    counts and compared-element totals in capture order.
-4. Two CUDA-only tests are gated by `cuda_only`; one runs with
+4. Three CUDA-only tests are gated by `cuda_only`; one runs with
    `skipif(not torch.cuda.is_available())` and checks CUDA counts, a
    non-contiguous view, signed zero, platform `cuda`, and CPU-vs-CUDA mismatch;
-   the other checks cross-device provenance only when two GPUs are visible.
+   the second checks cross-device provenance only when two GPUs are visible; the
+   third checks the HC fused/unfused probe with six CUDA capture boundaries.
    `tests/conftest.py` skips `cuda_only` on ROCm, so ROCm cannot satisfy the
    CUDA cases.
 
 ## Test strategy
 
 CPU tests are marked `unit` per test (no module marker marking the CUDA-only
-test `unit`). They cover:
+tests `unit`). They cover:
 
 - full base-manifest preservation after removing `qwen4`, JSON serializability,
   fresh mutable state per call, rejection of an existing `qwen4` key, every
@@ -448,7 +450,8 @@ test `unit`). They cover:
   the base classifier still rejects overlay names; `qwen4_probe_classification()`
   resolves every active probe through the live base row and returns exact
   expected labels (`Mask / sequence boundary`, `Numerical policy`, or null for
-  controls/overlay-scoped probes); `QWEN4_PLATFORM_STATUS` is immutable; contract-constant
+  controls/overlay-scoped probes), follows monkeypatched live row/label metadata,
+  and rejects pending probes; `QWEN4_PLATFORM_STATUS` is immutable; contract-constant
   tests assert the Qwen4 spec/precision/NVFP4 constants referenced by descriptions
   (`OFFICIAL_FINGERPRINT`, `TEXT_SEMANTICS`, `nvfp4_kv_quant`, QW4-05
   dataclass fields), and assert description numeric tokens against those
@@ -458,9 +461,11 @@ test `unit`). They cover:
   (`Qwen4ComparabilityGateError`, including overlay-scoped gates) without
   touching tensors; rejects non-mapping,
   empty/missing/extra/reordered/duplicate (custom `Mapping`)/whitespace/non-string
-  names, missing `required_boundaries`, `baseline is candidate`, shared-storage
-  pairs, and any probe with an empty required boundary (including a partially
-  empty required set, diagnostic or control) with `ValueError`; rejects
+  names, missing `required_boundaries`, `baseline is candidate`, overlapping
+  storage intervals (including partially overlapping external-buffer slices),
+  and an empty required boundary for every active probe (parameterized over the
+  literal table, including partial-empty multi-boundary diagnostics) with
+  `ValueError`; rejects
   non-tensor, sparse/non-strided, meta,
   quantized, complex, nested, mismatched shape/dtype, unsupported dtype
   (float8/wider unsigned), NaN/Inf tensors, and ROCm/unsupported labels via the
@@ -483,15 +488,17 @@ test `unit`). They cover:
   non-`None` `torch.version.hip` value asserted by mock; a CPU capture reports
   `platform == "cpu"`; mismatched-device rejection is covered by the CUDA-only
   test;
-- the two CUDA-only tests are marked `cuda_only`; one runs with
+- the three CUDA-only tests are marked `cuda_only`; one runs with
   `skipif(not torch.cuda.is_available())` and checks CUDA counts, a
   non-contiguous view, an explicit `+0.0` vs `-0.0` CUDA comparison,
   `platform == "cuda"`, and CPU-vs-CUDA mismatch; the other is skipped when
   fewer than two GPUs are visible and checks cross-device `cuda:0`/`cuda:1`
-  provenance when available. Both skip on CPU/ROCm hosts.
+  provenance when available; a third CUDA-only test checks the HC fused/unfused
+  probe accepts six CUDA capture boundaries and returns `control_passed`. All
+  skip on CPU/ROCm hosts.
 
 ```bash
-# New overlay contract tests (CPU cases run; CUDA case skips without a CUDA GPU)
+# New overlay contract tests (CPU cases run; CUDA cases skip without a CUDA GPU)
 python -m pytest -q tests/validation/ablation/test_qwen4_overlay.py
 
 # Existing #230 taxonomy/matrix regressions

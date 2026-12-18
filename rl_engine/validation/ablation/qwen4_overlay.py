@@ -841,12 +841,16 @@ def _element_bits(tensor: torch.Tensor) -> torch.Tensor:
         raise ValueError("could not view tensor bits") from exc
 
 
-def _storage_key(tensor: torch.Tensor) -> tuple[torch.device, int]:
+def _storage_interval(tensor: torch.Tensor) -> tuple[torch.device, int, int]:
     try:
-        pointer = int(tensor.untyped_storage().data_ptr())
+        storage = tensor.untyped_storage()
+        start = int(storage.data_ptr())
+        nbytes = int(storage.nbytes())
     except (RuntimeError, TypeError, NotImplementedError) as exc:
         raise ValueError("could not inspect tensor storage") from exc
-    return tensor.device, pointer
+    if nbytes <= 0:
+        raise ValueError("could not determine tensor storage extent")
+    return tensor.device, start, start + nbytes
 
 
 @torch.no_grad()
@@ -911,21 +915,22 @@ def compare_qwen4_boundaries(
         right_bits = _element_bits(right)
         validated.append((name, left, right, left_bits, right_bits))
 
-    left_storage: dict[tuple[torch.device, int], str] = {}
-    right_storage: dict[tuple[torch.device, int], str] = {}
+    left_spans: list[tuple[torch.device, int, int, str]] = []
+    right_spans: list[tuple[torch.device, int, int, str]] = []
     for name, left, right, _, _ in validated:
         if left.numel() > 0:
-            left_storage.setdefault(_storage_key(left), name)
+            left_spans.append((*_storage_interval(left), name))
         if right.numel() > 0:
-            right_storage.setdefault(_storage_key(right), name)
-    shared = set(left_storage) & set(right_storage)
-    if shared:
-        left_name = left_storage[next(iter(shared))]
-        right_name = right_storage[next(iter(shared))]
-        raise ValueError(
-            f"baseline boundary {left_name!r} and candidate boundary {right_name!r} "
-            "share underlying storage"
-        )
+            right_spans.append((*_storage_interval(right), name))
+    for left_device, left_start, left_end, left_name in left_spans:
+        for right_device, right_start, right_end, right_name in right_spans:
+            if left_device == right_device and max(left_start, right_start) < min(
+                left_end, right_end
+            ):
+                raise ValueError(
+                    f"baseline boundary {left_name!r} and candidate boundary {right_name!r} "
+                    "share underlying storage"
+                )
 
     counts: dict[str, int] = {}
     compared: dict[str, int] = {}

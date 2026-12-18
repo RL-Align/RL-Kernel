@@ -911,6 +911,53 @@ def test_probe_classification_uses_live_base_row():
             assert result["root_cause_label"] == labels.get(probe["row"])
     with pytest.raises(AttentionContractError, match="unknown Qwen4"):
         ov.qwen4_probe_classification("missing_probe")
+    with pytest.raises(ov.Qwen4PendingProbeError, match="pending"):
+        ov.qwen4_probe_classification("gdn_chunk_size_changed")
+    for probe in EXPECTED_SUBPROBES:
+        assert set(ov.qwen4_probe_classification(probe["name"])) == {
+            "name",
+            "task_id",
+            "category",
+            "root_cause_axis",
+            "root_cause_label",
+            "expected",
+        }
+    parent = attention_debug_matrix_row("A6")
+
+    class FakeRow:
+        category = "custom_category"
+        root_cause_axis = "custom_axis"
+        probe = parent.probe
+        expected = "diagnostic"
+
+    with (
+        patch.object(ov, "attention_debug_matrix_row", lambda _row: FakeRow()),
+        patch.object(
+            ov,
+            "attention_debug_probe_metadata",
+            return_value={"root_cause_label": "Custom label"},
+        ),
+    ):
+        live = ov.qwen4_probe_classification("kv_fp4_disabled")
+    assert live["category"] == "custom_category"
+    assert live["root_cause_axis"] == "custom_axis"
+    assert live["root_cause_label"] == "Custom label"
+
+
+@unit
+def test_empty_required_boundary_rejected_for_every_active_probe():
+    with patch.object(ov, "_resolve_capture_platform", return_value="cuda"):
+        for probe in EXPECTED_SUBPROBES:
+            required = probe["required_boundaries"]
+            if not required:
+                continue
+            baseline = {name: torch.tensor([1], dtype=torch.int32) for name in required}
+            candidate = {name: tensor.clone() for name, tensor in baseline.items()}
+            empty_name = required[0]
+            baseline[empty_name] = torch.empty(0, dtype=torch.int32)
+            candidate[empty_name] = torch.empty(0, dtype=torch.int32)
+            with pytest.raises(ValueError, match="empty required boundaries"):
+                ov.compare_qwen4_boundaries(probe["name"], baseline, candidate)
 
 
 @unit
@@ -1093,6 +1140,17 @@ def test_independence_and_incomparable_tensors():
             {"selected_block_ids": x},
             {"selected_block_ids": shared},  # noqa: E501
         )
+    import numpy as np
+
+    buffer = np.arange(8, dtype=np.float32)
+    overlapping_a = torch.from_numpy(buffer[0:4])
+    overlapping_b = torch.from_numpy(buffer[1:5])
+    with pytest.raises(ValueError, match="share underlying storage"):
+        ov.compare_qwen4_boundaries(
+            "qsa_indexer_tie_break_changed",
+            {"selected_block_ids": overlapping_a},
+            {"selected_block_ids": overlapping_b},
+        )
     with pytest.raises(ValueError, match="torch.Tensor"):
         ov.compare_qwen4_boundaries(
             "qsa_indexer_tie_break_changed",
@@ -1243,6 +1301,8 @@ def test_contract_constants_anchor_probe_descriptions():
     budget = TEXT_SEMANTICS["indexer_budget_blocks"]
     assert abs(round(math.log2(nvfp4.SCALE_MIN))) == 9
     assert "2^-9" in descriptions["kv_scale_clamp_min_changed"]
+    candidate_exp = abs(int(round(math.log2(2 * nvfp4.SCALE_MIN))))
+    assert f"2^-{candidate_exp}" in descriptions["kv_scale_clamp_min_changed"]
     assert str(int(nvfp4.SCALE_MAX)) in descriptions["kv_scale_clamp_max_changed"]
     assert str(int(nvfp4.SCALE_MAX) // 2) in descriptions["kv_scale_clamp_max_changed"]
     assert str(budget) in descriptions["qsa_selection_budget_changed"]
@@ -1330,3 +1390,22 @@ def test_cuda_cross_device_boundary_provenance():
     assert result["platform"] == "cuda"
     assert result["capture_provenance"]["selected_block_ids"]["device"] == "cuda:0"
     assert result["capture_provenance"]["extra"]["device"] == "cuda:1"
+
+
+@pytest.mark.cuda_only
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU required")
+def test_cuda_hc_fused_unfused_probe_accepts_cuda_captures():
+    names = (
+        "hc_residual",
+        "hc_normalized",
+        "hc_grad_residual",
+        "hc_grad_pending",
+        "hc_grad_alpha",
+        "hc_grad_weight",
+    )
+    baseline = {name: torch.tensor([1.0], device="cuda") for name in names}
+    candidate = {name: tensor.clone() for name, tensor in baseline.items()}
+    result = ov.compare_qwen4_boundaries("hc_fused_unfused_combine_norm", baseline, candidate)
+    assert result["platform"] == "cuda"
+    assert result["control_passed"] is True
+    assert result["total_compared_elements"] == len(names)
