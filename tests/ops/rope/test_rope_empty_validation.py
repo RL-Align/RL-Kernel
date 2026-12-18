@@ -25,6 +25,8 @@ def test_validation_rejects_bad_empty_shapes():
         _validate_rope_inputs(torch.empty(2, 4, 8, 64), torch.zeros(4, dtype=torch.long))
     with pytest.raises(ValueError, match="incompatible"):
         _validate_rope_inputs(torch.empty(2, 4, 0, 64), torch.zeros(8, dtype=torch.long))
+    with pytest.raises(ValueError, match="incompatible"):
+        _validate_rope_inputs(torch.empty(0, 4, 8, 64), torch.empty(0, dtype=torch.long))
 
 
 def test_validation_accepts_valid_empty_shapes():

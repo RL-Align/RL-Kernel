@@ -35,7 +35,7 @@ def _validate_rope_inputs(x: Tensor, positions: Tensor) -> None:
     rows = x.numel() // dim
     if positions.dim() == 1:
         table_len = int(positions.shape[0])
-        if table_len > 1 and x.dim() > 2 and x.shape[-2] != table_len:
+        if table_len != 1 and x.dim() > 2 and x.shape[-2] != table_len:
             raise ValueError(
                 f"positions {tuple(positions.shape)} is incompatible with x {tuple(x.shape)}; "
                 f"expected sequence axis {table_len}, got {x.shape[-2]}"
