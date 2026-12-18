@@ -13,7 +13,7 @@ Inputs:
 - `q [T, H, Dq]`, `k [S, Hkv, Dq]`, `v [S, Hkv, Dv]`: one dtype out of BF16, FP16 and FP32,
   last dim contiguous. Other strides are free, so `k` and `v` may be views of one cache.
 - `topk_indices [T, K]`: integer key ids in slot order. `-1` marks a padding slot, which may
-  sit anywhere in the row. Ids outside `[-1, S)` are rejected.
+  sit anywhere in the row. Ids outside `[-1, S)` are rejected, and so is a key id repeated within one row.
 - `scale`: always passed explicitly. K3.1 uses `192 ** -0.5` in both layouts.
 
 Head `h` reads kv head `h // (H // Hkv)`. Two K3.1 layouts:

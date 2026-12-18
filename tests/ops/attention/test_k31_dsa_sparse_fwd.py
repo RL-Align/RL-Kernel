@@ -307,6 +307,15 @@ class TestLatentAndValidation:
             dsa_sparse_attention_fwd(q, k, v, torch.full_like(idx, 16), **run)
         with pytest.raises(ValueError, match="outside"):
             dsa_sparse_attention_fwd(q, k, v, torch.full_like(idx, -2), **run)
+        dup = idx.clone()
+        dup[1, 1] = dup[1, 0]
+        with pytest.raises(ValueError, match="repeats"):
+            dsa_sparse_attention_fwd(q, k, v, dup, **run)
+        pad = torch.full_like(idx, -1)
+        pad[:, 0] = idx[:, 0]
+        _assert_same(  # repeated -1 padding stays legal
+            dsa_sparse_attention_fwd(q, k, v, pad, **run), _golden(q, k, v, pad)
+        )
         with pytest.raises(ValueError, match="integer"):
             dsa_sparse_attention_fwd(q, k, v, idx.float(), **run)
         with pytest.raises(ValueError, match="unknown impl"):

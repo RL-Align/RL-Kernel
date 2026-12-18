@@ -93,12 +93,18 @@ def _check(q: Tensor, k: Tensor, v: Tensor, idx: Tensor, scale: float, impl: str
 
 
 def _check_ids(idx: Tensor, s_kv: int) -> None:
-    """Fail closed on ids that are neither a key of the table nor ``-1`` padding."""
+    """Fail closed on ids that are neither a key of the table nor ``-1`` padding, and on a
+    key id repeated within one row (it would be counted twice in the softmax)."""
     if idx.numel() == 0:
         return
     bad = (idx < -1) | (idx >= s_kv)
     if bool(bad.any()):
         raise ValueError(f"topk_indices holds ids outside [-1, {s_kv}) (key table size {s_kv})")
+    if idx.shape[-1] > 1:
+        ids = idx.sort(dim=-1).values
+        dup = (ids[:, 1:] == ids[:, :-1]) & (ids[:, 1:] >= 0)
+        if bool(dup.any()):
+            raise ValueError("topk_indices repeats a key id within one row")
 
 
 def dsa_sparse_attention_fwd(
@@ -115,7 +121,8 @@ def dsa_sparse_attention_fwd(
 
     ``impl="cuda"`` runs the CUDA kernel, ``impl="golden"`` the PyTorch golden (any device);
     on one GPU the two are bitwise equal. ``check_indices`` (default on) rejects ids outside
-    ``[-1, S)`` with one device sync; with it off such slots are treated as padding.
+    ``[-1, S)`` and key ids repeated within a row, with device syncs; with it off out-of-range
+    slots are treated as padding.
     """
     _check(q, k, v, topk_indices, scale, impl)
     if check_indices:
