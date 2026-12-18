@@ -270,16 +270,18 @@ def _run_two_rank_worker(rank, world_size, init_method, result_queue, fn_name, c
         cp_group = dist.new_group(ranks=[0, 1])
 
         if fn_name == "distributed_grpo_cp":
-            token_bounds, normalizer, kl_estimator, failure_mode = case_args
+            token_bounds, normalizer, kl_estimator, mode = case_args
             data = _global_sp_problem(device=device, dtype=torch.bfloat16)
-            validate_flag = failure_mode != "validate_false_bad_dtype"
+            validate_flag = mode not in ("validate_false_ok", "validate_false_bad_dtype")
+            if mode == "validate_mode_mismatch" and rank == 1:
+                validate_flag = False
             objective = ObjectiveSpec(
-                beta=0.0 if failure_mode == "ref_mismatch_beta0" else BETA,
+                beta=0.0 if mode == "ref_mismatch_beta0" else BETA,
                 kl_estimator=kl_estimator,
             )
-            if failure_mode == "preflight" and rank == 1:
+            if mode == "preflight" and rank == 1:
                 objective = ObjectiveSpec(beta=BETA * 2.0, kl_estimator=kl_estimator)
-            cp_ws = 1 if (failure_mode == "cp_degree_mismatch" and rank == 0) else 2
+            cp_ws = 1 if (mode == "cp_degree_mismatch" and rank == 0) else 2
             rank_bounds = ((0, PADDED_SEQ_LEN),) if cp_ws == 1 else token_bounds
             contract = _build_cp_contract(
                 cp_rank=0 if cp_ws == 1 else rank,
@@ -301,21 +303,26 @@ def _run_two_rank_worker(rank, world_size, init_method, result_queue, fn_name, c
                 .clone()
                 .requires_grad_(True)
             )
-            if failure_mode == "validate_false_bad_dtype" and rank == 1:
+            if mode == "validate_false_bad_dtype" and rank == 1:
                 local_policy = local_policy.detach().float().requires_grad_(True)
             local_ref = data["ref"][:, start:end, :].reshape(-1, PADDED_VOCAB).clone()
-            if failure_mode == "ref_mismatch_beta0" and rank == 1:
+            if mode == "ref_mismatch_beta0" and rank == 1:
                 local_ref = None
             local_actions = data["action_ids"][:, start:end].reshape(-1).clone()
+            if mode == "cpu_action_ids_ok":
+                local_actions = local_actions.cpu()
             local_old = data["old_logps"][:, start:end].reshape(-1).clone()
-            if failure_mode == "cpu_old_logps" and rank == 1:
+            if mode == "cpu_old_logps" and rank == 1:
                 local_old = local_old.cpu()
             rewards = data["rewards"].clone()
-            if failure_mode == "reward_mismatch" and rank == 1:
+            if mode == "cpu_rewards" and rank == 1:
+                rewards = rewards.cpu()
+            if mode == "reward_mismatch" and rank == 1:
                 rewards = rewards + 1.0
-            if failure_mode == "bad_target" and rank == 1:
+            if mode == "bad_target" and rank == 1:
                 active_idx = (data["mask"][:, start:end].reshape(-1)).nonzero(as_tuple=False)[0, 0]
                 local_actions[active_idx] = REAL_VOCAB + 5
+            vocab_tiles = None if (mode == "bad_num_vocab_tiles" and rank == 1) else NUM_VOCAB_TILES
 
             res = DistributedGRPOLossOp().apply(
                 local_policy,
@@ -325,7 +332,7 @@ def _run_two_rank_worker(rank, world_size, init_method, result_queue, fn_name, c
                 contract=contract,
                 ref_local_logits=local_ref,
                 cp_group=cp_group,
-                num_vocab_tiles=NUM_VOCAB_TILES,
+                num_vocab_tiles=vocab_tiles,
                 validate=validate_flag,
             )
             res.loss.backward()
@@ -431,6 +438,12 @@ def _run_two_rank_worker(rank, world_size, init_method, result_queue, fn_name, c
             elif mode == "seq_dim_disagree":
                 local_val = torch.randn(2, 2, device=device, dtype=torch.float32)
                 seq_dim = 0 if rank == 0 else 1
+            elif mode == "sparse_coo" and rank == 1:
+                local_val = torch.sparse_coo_tensor(
+                    torch.tensor([[0], [0]], device=device),
+                    torch.tensor([1.0], device=device),
+                    (NUM_SEQUENCES, 12),
+                )
             sp_masked_mean(
                 local_val,
                 local_mask,
@@ -692,16 +705,19 @@ class TestDistributedGRPOLossCPBitwise:
         assert all("active target_ids" in item.get("error", "") for item in rank_results)
 
     @pytest.mark.parametrize(
-        "failure_mode",
+        ("failure_mode", "expected_substr"),
         [
-            "cp_degree_mismatch",
-            "ref_mismatch_beta0",
-            "cpu_old_logps",
-            "validate_false_bad_dtype",
+            ("cp_degree_mismatch", "cp_group world size"),
+            ("ref_mismatch_beta0", "ref_local_logits presence"),
+            ("cpu_old_logps", "old_logps device"),
+            ("cpu_rewards", "rewards device"),
+            ("validate_false_bad_dtype", "does not match the contract dtype"),
+            ("bad_num_vocab_tiles", "num_vocab_tiles"),
+            ("validate_mode_mismatch", "validate mode"),
         ],
     )
     def test_cp_rejects_collective_contract_and_input_mismatches_without_hanging(
-        self, failure_mode
+        self, failure_mode, expected_substr
     ):
         rank_results = _run_two_ranks(
             "distributed_grpo_cp",
@@ -713,6 +729,49 @@ class TestDistributedGRPOLossCPBitwise:
             ),
         )
         assert all(not item.get("ok") for item in rank_results)
+        assert all(expected_substr in item.get("error", "") for item in rank_results)
+
+    @pytest.mark.parametrize("mode", ["validate_false_ok", "cpu_action_ids_ok"])
+    def test_cp2_positive_compat_modes_match_cp1_bitwise(self, mode):
+        device = torch.device("cuda", 0)
+        data = _global_sp_problem(device=device, dtype=torch.bfloat16)
+        cp1_contract = _build_cp_contract(
+            cp_rank=0,
+            cp_world_size=1,
+            token_shard_bounds=((0, PADDED_SEQ_LEN),),
+            active_mask_2d=data["mask"],
+        )
+        policy_full = data["policy"].reshape(-1, PADDED_VOCAB).clone().requires_grad_(True)
+        base = DistributedGRPOLossOp().apply(
+            policy_full,
+            data["action_ids"].reshape(-1),
+            data["old_logps"].reshape(-1),
+            data["rewards"],
+            contract=cp1_contract,
+            ref_local_logits=data["ref"].reshape(-1, PADDED_VOCAB),
+            num_vocab_tiles=NUM_VOCAB_TILES,
+            validate=(mode != "validate_false_ok"),
+        )
+        base.loss.backward()
+        assert policy_full.grad is not None
+        base_grad = policy_full.grad.reshape(NUM_SEQUENCES, PADDED_SEQ_LEN, PADDED_VOCAB)
+
+        rank_results = _run_two_ranks(
+            "distributed_grpo_cp",
+            (
+                ((0, 12), (12, 24)),
+                TokenNormalizer.GLOBAL_ACTIVE_TOKENS,
+                KLEstimator.K3_UNBIASED,
+                mode,
+            ),
+        )
+        for item in rank_results:
+            assert item["ok"], item.get("error")
+            assert item["loss_bits"] == _scalar_bits(base.loss)
+            assert item["policy_loss_bits"] == _scalar_bits(base.policy_loss)
+            assert item["kl_bits"] == _scalar_bits(base.kl)
+            start, end = item["start"], item["end"]
+            assert item["grad_bits"] == _bits(base_grad[:, start:end, :])
 
 
 @_requires_gpus(2)
@@ -790,13 +849,23 @@ class TestSPHelpersAndGRPOOpsBitwise:
         assert torch.allclose(summed_w_grad, w_ref.grad.cpu().reshape(-1), atol=1e-6, rtol=1e-6)
 
     @pytest.mark.parametrize(
-        "mode",
-        ["width_mismatch", "rank_disagree", "bad_mask", "bad_seq_dim", "seq_dim_disagree"],
+        ("mode", "expected_error_type"),
+        [
+            ("width_mismatch", "ValueError"),
+            ("rank_disagree", "ValueError"),
+            ("bad_mask", "ValueError"),
+            ("bad_seq_dim", "ValueError"),
+            ("seq_dim_disagree", "ValueError"),
+            ("sparse_coo", ("RuntimeError", "NotImplementedError")),
+        ],
     )
-    def test_sp_masked_mean_rejects_bounds_mismatch_collectively(self, mode):
+    def test_sp_masked_mean_rejects_bounds_mismatch_collectively(self, mode, expected_error_type):
         rank_results = _run_two_ranks("sp_bounds_mismatch", (mode,))
         assert all(not item.get("ok") for item in rank_results)
-        assert all(item.get("error_type") == "ValueError" for item in rank_results)
+        allowed = (
+            (expected_error_type,) if isinstance(expected_error_type, str) else expected_error_type
+        )
+        assert all(item.get("error_type") in allowed for item in rank_results)
 
     def test_sp_masked_mean_mixed_mask_none_2gpu_bitwise(self):
         device = torch.device("cuda", 0)
@@ -828,20 +897,23 @@ class TestSPHelpersAndGRPOOpsBitwise:
             assert item["mean_bits"] == _scalar_bits(ref_mean)
 
     @pytest.mark.parametrize(
-        ("op_kind", "mode"),
+        ("op_kind", "mode", "expected_substr"),
         [
-            ("native", "bad_action_id"),
-            ("native", "bad_old_logps_shape"),
-            ("native", "bad_group_bounds"),
-            ("triton", "bad_old_logps_shape"),
-            ("triton", "bad_group_bounds"),
+            ("native", "bad_action_id", "active (unmasked) positions"),
+            ("native", "bad_old_logps_shape", "must match the size of tensor"),
+            ("native", "bad_group_bounds", "group sizes sum to"),
+            ("triton", "bad_old_logps_shape", "old_logps shape"),
+            ("triton", "bad_group_bounds", "group_boundaries"),
         ],
     )
-    def test_grpo_loss_ops_with_sp_group_reject_rank_local_errors_collectively(self, op_kind, mode):
+    def test_grpo_loss_ops_with_sp_group_reject_rank_local_errors_collectively(
+        self, op_kind, mode, expected_substr
+    ):
         if op_kind == "triton":
             pytest.importorskip("triton")
         rank_results = _run_two_ranks("grpo_op_sp_failure", (op_kind, mode))
         assert all(not item.get("ok") for item in rank_results)
+        assert all(expected_substr in item.get("error", "") for item in rank_results)
 
     @pytest.mark.parametrize("op_kind", ["native", "triton"])
     @pytest.mark.parametrize(

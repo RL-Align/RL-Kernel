@@ -219,7 +219,7 @@ def _sp_prepare_and_gather(
     local_active_count = 0
     parsed_bounds: tuple[tuple[int, int], ...] | None = None
     masked: torch.Tensor | None = None
-    local_err: ValueError | None = None
+    local_err: Exception | None = None
 
     try:
         dim = _normalize_seq_dim(values.ndim, seq_dim)
@@ -228,7 +228,7 @@ def _sp_prepare_and_gather(
         non_seq_shape = tuple(size for idx, size in enumerate(masked.shape) if idx != dim)
         if token_shard_bounds is not None:
             parsed_bounds = _parse_token_shard_bounds(token_shard_bounds, max(world_size, 1))
-    except ValueError as exc:
+    except Exception as exc:
         local_err = exc
 
     if world_size <= 1:
@@ -256,16 +256,21 @@ def _sp_prepare_and_gather(
             non_seq_shape,
             int(local_active_count),
             parsed_bounds,
-            None if local_err is None else str(local_err),
+            None if local_err is None else (type(local_err).__name__, str(local_err)),
         ),
         group=sp_group,
     )
 
-    for rank, (_, _, _, _, _, err) in enumerate(meta):
-        if err is not None:
+    for rank, (_, _, _, _, _, err_info) in enumerate(meta):
+        if err_info is not None:
             if local_err is not None:
                 raise local_err
-            raise ValueError(f"SP shard validation failed on rank {rank}: {err}")
+            err_type, err_text = err_info
+            if err_type == "ValueError":
+                raise ValueError(f"SP shard validation failed on rank {rank}: {err_text}")
+            raise RuntimeError(
+                f"SP shard preparation failed on rank {rank}: {err_type}: {err_text}"
+            )
 
     ref_dim = meta[0][1]
     for rank, (_, rank_dim, _, _, _, _) in enumerate(meta):

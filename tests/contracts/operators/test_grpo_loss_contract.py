@@ -11,6 +11,7 @@ The distributed behaviour they describe is exercised in
 from __future__ import annotations
 
 import json
+import sys
 
 import pytest
 
@@ -132,6 +133,17 @@ class TestSequenceOwnership:
     def test_empty_shard_rejected(self):
         with pytest.raises(LossContractError, match="end > start"):
             _sharding(dp=2, sequence_shard_bounds=((0, 0), (0, NUM_SEQUENCES)))
+
+    def test_partition_degree_exceeding_extent_rejected_before_slicing(self):
+        with pytest.raises(LossContractError, match="requires at least 1 slot"):
+            LossShardingSpec(
+                dp_rank=0,
+                dp_world_size=sys.maxsize,
+                num_sequences=2,
+                padded_seq_len=PADDED_SEQ_LEN,
+                sequence_shard_bounds=((0, 2),),
+                group_boundaries=(0, 2),
+            )
 
     def test_context_parallelism_equal_bounds_default(self):
         for cp in (1, 2, 4):

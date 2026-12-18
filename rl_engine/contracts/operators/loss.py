@@ -442,16 +442,26 @@ class LossShardingSpec:
         axis_label: str,
         total_name: str,
     ) -> tuple[tuple[int, int], ...]:
+        if world_size > total_extent:
+            raise LossContractError(
+                f"{field_name} cannot partition {total_name}={total_extent} across "
+                f"world_size={world_size} (each {axis_label} requires at least 1 slot)"
+            )
         bounds_list: list[tuple[int, int]] = []
         try:
-            outer = list(itertools.islice(raw, world_size + 1))
+            outer: list[Any] = []
+            for pair in raw:
+                if len(outer) >= world_size:
+                    raise LossContractError(
+                        f"{field_name} must declare exactly one (start, end) pair per "
+                        f"{axis_label}; got more than {world_size} pairs for "
+                        f"world_size={world_size}"
+                    )
+                outer.append(pair)
             if len(outer) != world_size:
-                count_desc = (
-                    f"more than {world_size}" if len(outer) > world_size else str(len(outer))
-                )
                 raise LossContractError(
                     f"{field_name} must declare exactly one (start, end) pair per {axis_label}; "
-                    f"got {count_desc} pairs for world_size={world_size}"
+                    f"got {len(outer)} pairs for world_size={world_size}"
                 )
             for pair in outer:
                 if isinstance(pair, (str, bytes)):
