@@ -229,8 +229,10 @@ class GroupGranularity(Granularity):
                 GROUP_ENV_VARS["validated"]: "true" if selection.validated else "false",
             }
         )
-        if selection.preset is not None:
-            env[GROUP_ENV_VARS["preset"]] = selection.preset
+        # Always pin the preset var so applying this plan over a host environment
+        # clears any stale RL_KERNEL_PRESET left there; the empty value decodes
+        # back to preset=None, so the leak cannot flip the decoded selection.
+        env[GROUP_ENV_VARS["preset"]] = selection.preset if selection.preset is not None else ""
         return env
 
     def decode_env(self, env: Mapping[str, str]) -> GroupSelection:

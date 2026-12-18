@@ -83,6 +83,13 @@ def validate_vllm_request(
         raise ValueError(f"temperature must be finite and positive, got {temperature}")
 
     tp_size = manifest.parallel.tp_size
+    if tp_size > 1:
+        raise ValueError(
+            "vLLM ablation worker requires tp_size == 1: the prompt-logprobs hook is a "
+            "driver-process-only patch, so tensor-parallel vLLM worker processes would "
+            f"bypass it (got tp_size={tp_size}); see 'Known harness boundaries' in "
+            "docs/validation/fixed-input-ablation.md"
+        )
     vocab_contract = manifest.model.vocab_contract
     if vocab_contract is not None and vocab_contract.padded_vocab_size % tp_size != 0:
         raise ValueError(

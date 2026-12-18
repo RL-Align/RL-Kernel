@@ -22,6 +22,21 @@ It is a measurement device, not a conclusion:
 | Report mismatch counts, logp error percentiles, FP64 ratio statistics, and honest readback flags | Online ratio decomposition in async runs |
 | Prove reruns are bitwise and readback reproducible | Any kernel, runtime or training change |
 
+### Known harness boundaries
+
+- **`TP > 1` is rejected in preflight.** Both engine workers fail fast, before
+  loading any model, when `manifest.parallel.tp > 1`:
+  `validate_vllm_request()` (`vllm_worker.py`) raises because the
+  prompt-logprobs hook is a driver-process-only patch — with
+  `tensor_parallel_size > 1`, vLLM V1 runs model forward in separate TP
+  worker processes that the driver-side patch never wraps, so strict
+  `rl_kernel` logp evidence cannot be collected for the whole batch.
+  `validate_megatron_request()` (`megatron_worker.py`) raises because Megatron
+  pads the embedding to `make_vocab_size_divisible_by * tp_size` per TP rank,
+  and the harness cannot yet align and verify that per-rank boundary against
+  the sealed `vocab_contract`. Fixed-input ablation runs must therefore use
+  `tp=1` (`cp > 1` and `sequence_parallel=True` are likewise rejected).
+
 ## Stages
 
 | Stage | Delivers | State |

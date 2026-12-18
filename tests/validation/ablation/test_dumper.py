@@ -25,6 +25,7 @@ from rl_engine.validation.ablation.fixed_input import (
     FixedInputError,
     FixedInputParallelLayout,
     fixed_input_fingerprint,
+    fixed_input_manifest_from_dict,
     load_fixed_input,
 )
 from rl_engine.validation.cross_config.artifacts import ArtifactStore
@@ -324,6 +325,73 @@ def test_checkpoint_digest_and_verify_weights_detects_midfile_tamper(tmp_path: P
     assert dumper.compute_checkpoint_digest(no_weight_ckpt, allow_missing_weights=True).startswith(
         "full_sha256:sha256:"
     )
+
+
+def _symlinked_checkpoint(tmp_path: Path) -> Path:
+    """HF Hub style layout: a snapshot dir of symlinked weights over blobs."""
+
+    blobs = tmp_path / "hub" / "blobs"
+    blobs.mkdir(parents=True)
+    weight_payload = b"symlinked-weights-payload"
+    (blobs / "weights-blob").write_bytes(weight_payload)
+    ckpt = tmp_path / "hub" / "snapshots" / "abc123"
+    ckpt.mkdir(parents=True)
+    (ckpt / "config.json").write_text(
+        json.dumps({"model_type": "qwen3", "vocab_size": 128}),
+        encoding="utf-8",
+    )
+    (ckpt / "model.safetensors").symlink_to("../../blobs/weights-blob")
+    return ckpt
+
+
+def test_verify_weights_accepts_hf_hub_symlinked_checkpoint(tmp_path: Path) -> None:
+    ckpt = _symlinked_checkpoint(tmp_path)
+    dumper = CheckpointInputDumper()
+    samples = [FixedInputSample(sample_id="s0", prompt_token_ids=(1, 2), response_token_ids=(3,))]
+
+    manifest, _ = dumper.build(
+        experiment_id="symlinked-ckpt",
+        checkpoint_dir=ckpt,
+        samples=samples,
+    )
+    assert manifest.model.checkpoint_path == str(ckpt.resolve())
+    verification = manifest.extra["checkpoint_verification"]
+    weight_entries = [f for f in verification["files"] if f["relpath"] == "model.safetensors"]
+    assert len(weight_entries) == 1
+    assert weight_entries[0]["size"] == len(b"symlinked-weights-payload")
+    assert len(weight_entries[0]["sha256"]) == 64
+
+    # The weight symlink resolves outside the snapshot dir into blobs/, yet the
+    # relpath itself stays inside the checkpoint, so verification must accept it.
+    assert verify_checkpoint_weights(manifest)["verified"] is True
+
+    # Tampering with the underlying blob (same length) is still detected.
+    (tmp_path / "hub" / "blobs" / "weights-blob").write_bytes(b"tymlinked-weights-payload")
+    with pytest.raises(FixedInputError, match="sha256 mismatch"):
+        verify_checkpoint_weights(manifest)
+
+
+def test_verify_weights_rejects_relpath_traversal(tmp_path: Path) -> None:
+    ckpt = _make_checkpoint(tmp_path, vocab_size=128)
+    dumper = CheckpointInputDumper()
+    samples = [FixedInputSample(sample_id="s0", prompt_token_ids=(1, 2), response_token_ids=(3,))]
+    manifest, _ = dumper.build(
+        experiment_id="traversal-guard",
+        checkpoint_dir=ckpt,
+        samples=samples,
+    )
+    base = manifest.to_dict()
+
+    for bad_relpath in (
+        "../escaped.safetensors",
+        "..\\..\\escaped.safetensors",
+        "/abs/escaped.safetensors",
+    ):
+        payload = json.loads(json.dumps(base))
+        payload["extra"]["checkpoint_verification"]["files"][0]["relpath"] = bad_relpath
+        tampered = fixed_input_manifest_from_dict(payload)
+        with pytest.raises(FixedInputError, match="escapes the checkpoint directory"):
+            verify_checkpoint_weights(tampered)
 
 
 def test_relative_checkpoint_dir_resolves_to_absolute_path(

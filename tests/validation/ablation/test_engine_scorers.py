@@ -205,8 +205,10 @@ def _make_plan(*, logp_impl: Implementation) -> IntegrationPlan:
 def test_build_side_environment_enforces_strict_rollout_vocab_contract(tmp_path):
     selection = GroupSelection.from_units({unit: "rl_kernel" for unit in UNIT_IDS})
 
-    for bad_padded in (None, 151936, 151937):
-        manifest = _manifest(real_vocab_size=151936, padded_vocab_size=bad_padded)
+    # (None, None) means no vocab_contract; half-set vocab fields are now
+    # rejected by FixedInputModel at construction (see test_fixed_input.py).
+    for bad_real, bad_padded in ((None, None), (151936, 151936), (151936, 151937)):
+        manifest = _manifest(real_vocab_size=bad_real, padded_vocab_size=bad_padded)
         with pytest.raises(AblationRunnerError, match="vocab_contract"):
             build_side_environment(
                 manifest, selection, side=ScoreSide.ROLLOUT, readback_dir=tmp_path / "rb_r"
@@ -374,6 +376,18 @@ def test_vllm_worker_request_validation_rejects_bad_topology_and_lengths():
         validate_vllm_request(_manifest(cp=2), slices=slices)
     with pytest.raises(ValueError, match="sequence_parallel=True"):
         validate_vllm_request(_manifest(sequence_parallel=True), slices=slices)
+    with pytest.raises(ValueError, match="tp_size == 1"):
+        validate_vllm_request(_manifest(tp=2), slices=slices)
+
+
+def test_tp_gt_1_fails_fast_in_preflight_before_model_load():
+    """tp_size > 1 is rejected by both worker preflights before any model loads."""
+
+    for tp in (2, 4):
+        with pytest.raises(ValueError, match="driver-process-only patch"):
+            validate_vllm_request(_manifest(tp=tp))
+        with pytest.raises(ValueError, match="make_vocab_size_divisible_by"):
+            validate_megatron_request(_manifest(tp=tp))
 
 
 def test_megatron_native_consumes_real_logits_and_trims_padded_vocab(monkeypatch):
@@ -389,7 +403,7 @@ def test_megatron_native_consumes_real_logits_and_trims_padded_vocab(monkeypatch
         def forward(self, input_ids, position_ids, attention_mask=None):
             del position_ids, attention_mask
             batch_sz, seq_ln = input_ids.shape
-            return torch.zeros((batch_sz, seq_ln, 3), dtype=torch.bfloat16)
+            return torch.zeros((batch_sz, seq_ln, 3), dtype=torch.bfloat16, device=input_ids.device)
 
     def _forbid_linear(*_args, **_kwargs):
         raise AssertionError("Megatron native path must not recompute F.linear")
@@ -704,6 +718,8 @@ def test_adversarial_batch_preflight_topology_and_tamper_rejections(tmp_path):
         verify_checkpoint_weights(dumped.manifest)
     with pytest.raises(ValueError, match="cp=2"):
         validate_megatron_request(_manifest(cp=2))
+    with pytest.raises(ValueError, match="tp_size == 1"):
+        validate_megatron_request(_manifest(tp=4))
 
 
 def test_megatron_worker_compat_isolation_only_for_native(monkeypatch):

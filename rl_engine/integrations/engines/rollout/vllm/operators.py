@@ -1562,6 +1562,14 @@ class VllmLogpOperator:
         prompt_temperature = getattr(sampling_metadata, "temperature", 1.0)
         if prompt_temperature is None:
             prompt_temperature = 1.0
+        # Greedy commands (temperature < 1e-5, including 0.0) return before the
+        # sampling-side clamp in __call__, so clamp here as well: the shared
+        # linear-logp scorer divides logits by temperature and must never see a
+        # non-positive value.
+        if isinstance(prompt_temperature, torch.Tensor):
+            prompt_temperature = torch.where(prompt_temperature < 1e-5, 1.0, prompt_temperature)
+        elif prompt_temperature < 1e-5:
+            prompt_temperature = 1.0
         selected = self._linear_logp.from_local_logits(
             local_logits,
             token_ids,

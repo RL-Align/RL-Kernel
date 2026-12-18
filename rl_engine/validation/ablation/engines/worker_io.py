@@ -166,10 +166,14 @@ def validate_worker_batch_contract(
     batch_size, seq_len = batch.input_ids.shape
     for idx in range(batch_size):
         row_attn = attention_mask[idx]
-        row_active = active_mask[idx]
         valid_len = int(row_attn.sum().item())
-        if valid_len == 0 and not bool(row_active.any().item()):
-            continue
+        if valid_len == 0:
+            # Fail closed on all-padding rows so validation and
+            # extract_sequence_slices agree on the same batch contract.
+            raise ValueError(
+                f"sample {idx} has zero valid tokens in attention_mask "
+                "(all-padding rows are rejected)"
+            )
         if not bool(row_attn[:valid_len].all().item()) or (
             valid_len < seq_len and bool(row_attn[valid_len:].any().item())
         ):
