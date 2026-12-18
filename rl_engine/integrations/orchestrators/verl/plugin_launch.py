@@ -156,6 +156,42 @@ def m2f1_arguments(plan, *, node_ips, ray_address, output, steps, learning_rate,
     return args + [key + "=" + json.dumps(value) for key, value in values.items()]
 
 
+def checkpoint_identity(checkpoint, sources_lock, checkpoint_lock):
+    """What the run record says about the checkpoint, each value with the file it was read from.
+
+    The revision is read from the recipe's sources lock (key model.revision). The checkpoint lock is
+    recorded in full per shard (46 hashes) with the sha256 of the lock file itself. Nothing here compares
+    the local shards with the Hugging Face listing; the record only states what the two lock files say.
+    """
+    sources_path, lock_path = Path(sources_lock), Path(checkpoint_lock)
+    sources = json.loads(sources_path.read_text())["model"]
+    lock = json.loads(lock_path.read_text())
+    if Path(lock["model_directory"]) != Path(checkpoint):
+        raise ValueError("checkpoint lock describes a different model directory than --checkpoint")
+    return dict(
+        huggingface_repo=sources["repo"],
+        huggingface_revision=sources["revision"],
+        revision_source=dict(
+            file=str(sources_path), key="model.revision", file_sha256=_file_sha256(sources_path)
+        ),
+        checkpoint_lock=dict(
+            file=str(lock_path),
+            file_sha256=_file_sha256(lock_path),
+            model_directory=lock["model_directory"],
+            index_sha256=lock["index_sha256"],
+            shards=lock["shards"],
+            snapshot_identity=lock["snapshot_identity"],
+            safetensors_sha256=lock["safetensors_sha256"],
+            safetensors_bytes=lock["safetensors_bytes"],
+        ),
+    )
+
+
+def _file_sha256(path):
+    with Path(path).open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
 def runtime_preflight(checkpoint, train, validation, node_ips, ray_address):
     from .runtime_versions import runtime_identity
 
@@ -212,6 +248,8 @@ def main():
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument("--train", required=True)
     parser.add_argument("--validation", required=True)
+    parser.add_argument("--sources-lock", help="recipe sources.lock.json (model.revision)")
+    parser.add_argument("--checkpoint-lock", help="checkpoint.lock.json of the local checkpoint")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--node-ips")
     parser.add_argument("--ray-address")
@@ -233,6 +271,8 @@ def main():
         value is not None
         for value in (
             args.node_ips,
+            args.sources_lock,
+            args.checkpoint_lock,
             args.ray_address,
             args.output,
             args.learning_rate,
@@ -244,7 +284,7 @@ def main():
         return 0
     if not complete:
         parser.error(
-            "execution requires node IPs, Ray address, fresh output, learning rate and weight decay"
+            "execution requires node IPs, sources lock, checkpoint lock, Ray address, fresh output, learning rate and weight decay"
         )
     output = Path(args.output)
     if not output.is_absolute() or (not args.dry_run and output.exists()):
@@ -265,6 +305,7 @@ def main():
     runtime = runtime_preflight(
         args.checkpoint, args.train, args.validation, args.node_ips.split(","), args.ray_address
     )
+    identity = checkpoint_identity(args.checkpoint, args.sources_lock, args.checkpoint_lock)
     output.mkdir(parents=True)
     (output / "launch.json").write_text(
         json.dumps(
@@ -272,6 +313,7 @@ def main():
                 profile=args.profile,
                 argv=command,
                 runtime=runtime,
+                checkpoint_identity=identity,
                 steps=args.steps,
                 node_ips=args.node_ips.split(","),
             ),

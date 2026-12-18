@@ -380,3 +380,34 @@ def test_recording_worker_seeds_each_request_and_writes_the_raw_sample(tmp_path,
     assert record["prompt_ids"] == [1, 2] and record["response_ids"] == [3, 4]
     assert record["rollout_logprobs"] == [-0.5, -0.25] and record["raw_reward"] == 1.0
     assert (record["sample_index"], record["rollout_n"], record["group_id"]) == (3, 5, "u3")
+
+
+def test_checkpoint_identity_is_read_from_the_two_lock_files(tmp_path):
+    import hashlib
+
+    from rl_engine.integrations.orchestrators.verl.plugin_launch import checkpoint_identity
+
+    sources = tmp_path / "sources.lock.json"
+    sources.write_text(json.dumps(dict(model=dict(repo="org/model", revision="abc123"))))
+    shards = {"model-00001-of-00002.safetensors": dict(sha256="a" * 64, bytes=1)}
+    lock = tmp_path / "checkpoint.lock.json"
+    lock.write_text(
+        json.dumps(
+            dict(
+                model_directory="/models/m",
+                index_sha256="b" * 64,
+                shards=shards,
+                snapshot_identity="s",
+                safetensors_sha256="c" * 64,
+                safetensors_bytes=1,
+            )
+        )
+    )
+    record = checkpoint_identity("/models/m", sources, lock)
+    assert record["huggingface_revision"] == "abc123" and record["huggingface_repo"] == "org/model"
+    assert record["revision_source"]["key"] == "model.revision"
+    assert record["checkpoint_lock"]["file_sha256"] == hashlib.sha256(lock.read_bytes()).hexdigest()
+    assert record["checkpoint_lock"]["shards"] == shards
+    assert record["checkpoint_lock"]["index_sha256"] == "b" * 64
+    with pytest.raises(ValueError, match="different model directory"):
+        checkpoint_identity("/models/other", sources, lock)
