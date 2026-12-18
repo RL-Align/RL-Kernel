@@ -26,6 +26,11 @@ def write_receipt(name, record):
     temporary.replace(path)
 
 
+def _same_runtime(a, b):
+    """Equal runtime identities, ignoring the host kernel release, which is still recorded."""
+    return {k: v for k, v in a.items() if k != "kernel"} == {k: v for k, v in b.items() if k != "kernel"}
+
+
 def validate_actor_placement(records, node_ips):
     if len(records) != 16 or {r["rank"] for r in records} != set(range(16)):
         raise ValueError("M2F-1 needs exactly 16 distinct Actor ranks")
@@ -33,7 +38,7 @@ def validate_actor_placement(records, node_ips):
     for r in records:
         if r["device"]["architecture"].split(":", 1)[0] != "gfx942":
             raise ValueError("this M2F-1 candidate targets the MI308X gfx942 operator path")
-        if r["runtime"] != records[0]["runtime"]:
+        if not _same_runtime(r["runtime"], records[0]["runtime"]):
             raise ValueError("Actor ranks have different runtime/source identities")
         pp, dp = divmod(r["rank"], 8)
         if (
@@ -150,7 +155,7 @@ def rollout_identity(worker):
     actor = next(r for r in actors["ranks"] if r["rank"] == replica * 8 + tp.rank_in_group)
     if identity["device"]["pci_bus_id"] != actor["device"]["pci_bus_id"]:
         raise ValueError("colocated Actor/Rollout ranks refer to different physical GPUs")
-    if identity["runtime"] != actor["runtime"]:
+    if not _same_runtime(identity["runtime"], actor["runtime"]):
         raise ValueError("colocated Actor/Rollout runtime/source identities differ")
     return identity
 
