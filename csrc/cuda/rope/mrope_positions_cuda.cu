@@ -12,8 +12,11 @@
 //
 // Two launches, one CTA per sequence:
 //   1. count the image and video pad runs of each sequence and check
-//      cu_seqlens and the grid rows;
-//   2. walk the sequence in tiles of kTile tokens. Block scans give each token
+//      cu_seqlens and the grid rows into a stage-1 error word;
+//   2. if stage 1 recorded any error (bad cu_seqlens or bad grids), forward
+//      those bits to the returned error word and return immediately so
+//      overlapping cu_seqlens ranges never execute concurrent writes; otherwise
+//      walk each sequence in tiles of kTile tokens. Block scans give each token
 //      its run number (and so its grid), the start of its run and the position
 //      before it; a run adds max(gh, gw) at its last token.
 // Between the launches the host turns the counts into each sequence's first
@@ -96,7 +99,7 @@ __global__ void __launch_bounds__(kThreads) count_runs_kernel(
     const int64_t image_id,
     const int64_t video_id,
     int64_t* __restrict__ counts,  // [num_seqs, 2]: image runs, video runs
-    int* __restrict__ error) {
+    int* __restrict__ stage1_error) {
   using Reduce = cub::BlockReduce<int64_t, kThreads>;
   __shared__ typename Reduce::TempStorage reduce_storage;
 
@@ -108,18 +111,18 @@ __global__ void __launch_bounds__(kThreads) count_runs_kernel(
     const bool bad = end <= start || start < 0 || end > num_tokens || (b == 0 && start != 0) ||
                      (b == num_seqs - 1 && end != num_tokens);
     if (bad) {
-      atomicOr(error, kBadCuSeqlens);
+      atomicOr(stage1_error, kBadCuSeqlens);
     }
   }
   if (b == 0) {
     for (int64_t g = threadIdx.x; g < num_images; g += kThreads) {
       if (!grid_row_ok(image_grid + 3 * g, merge, true)) {
-        atomicOr(error, kBadGrid);
+        atomicOr(stage1_error, kBadGrid);
       }
     }
     for (int64_t g = threadIdx.x; g < num_videos; g += kThreads) {
       if (!grid_row_ok(video_grid + 3 * g, merge, false)) {
-        atomicOr(error, kBadGrid);
+        atomicOr(stage1_error, kBadGrid);
       }
     }
   }
@@ -181,9 +184,20 @@ __global__ void __launch_bounds__(kThreads) positions_kernel(
     const int64_t* __restrict__ first_run,  // [num_seqs, 2], exclusive cumsum of counts
     int64_t* __restrict__ positions,        // [3, num_tokens]
     int64_t* __restrict__ deltas,           // [num_seqs]
+    const int* __restrict__ stage1_error,
     int* __restrict__ error) {
   using Scan = cub::BlockScan<int64_t, kThreads>;
   __shared__ typename Scan::TempStorage scan_storage;
+
+  // Stage 1 is stream-ordered before this kernel and stage1_error is read-only
+  // here, so all threads observe the same value without racing on *error.
+  const int pre_err = *stage1_error;
+  if (pre_err != 0) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+      *error = pre_err;
+    }
+    return;
+  }
 
   const int64_t b = blockIdx.x;
   int64_t lo = 0;
@@ -355,7 +369,10 @@ std::vector<torch::Tensor> mrope_vision_positions_cuda(
   auto positions = torch::empty({3, num_tokens}, input_ids.options());
   auto deltas = torch::empty({num_seqs}, input_ids.options());
   auto counts = torch::empty({num_seqs, 2}, input_ids.options());
-  auto error = torch::zeros({1}, input_ids.options().dtype(torch::kInt32));
+  auto error_buf = torch::zeros({2}, input_ids.options().dtype(torch::kInt32));
+  auto error = error_buf.narrow(0, 0, 1);
+  int* const error_ptr = error_buf.data_ptr<int>();
+  int* const stage1_error_ptr = error_ptr + 1;
   const auto stream = at::cuda::getCurrentCUDAStream();
   const auto grid = static_cast<unsigned int>(num_seqs);
 
@@ -371,7 +388,7 @@ std::vector<torch::Tensor> mrope_vision_positions_cuda(
       image_token_id,
       video_token_id,
       counts.data_ptr<int64_t>(),
-      error.data_ptr<int>());
+      stage1_error_ptr);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 
   // Integer cumsums are exact, so these stream-ordered ATen ops are deterministic.
@@ -394,7 +411,8 @@ std::vector<torch::Tensor> mrope_vision_positions_cuda(
       first_run.data_ptr<int64_t>(),
       positions.data_ptr<int64_t>(),
       deltas.data_ptr<int64_t>(),
-      error.data_ptr<int>());
+      stage1_error_ptr,
+      error_ptr);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return {positions, deltas, error};
 }

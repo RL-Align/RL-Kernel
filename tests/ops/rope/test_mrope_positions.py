@@ -376,6 +376,20 @@ INVALID_INPUTS = {
         dict(input_ids=_ids(TEXT, TEXT), cu_seqlens=_ids(0, 2, 1, 2)),
         "at least one token",
     ),
+    # Overlapping sequence ranges ([0, 4) and [2, 6), or [0, 6) and [3, 6))
+    # must fail closed before positions_kernel can issue concurrent writes.
+    "cu_seqlens_overlapping_ranges": (
+        dict(input_ids=_ids(*([TEXT] * 6)), cu_seqlens=_ids(0, 4, 2, 6)),
+        "at least one token",
+    ),
+    "cu_seqlens_overlapping_suffix": (
+        dict(input_ids=_ids(*([TEXT] * 6)), cu_seqlens=_ids(0, 6, 3, 6)),
+        "at least one token",
+    ),
+    "cu_seqlens_reversed": (
+        dict(input_ids=_ids(TEXT, TEXT), cu_seqlens=_ids(2, 0)),
+        "cu_seqlens must",
+    ),
     "cu_seqlens_without_sequence": (
         dict(input_ids=_ids(TEXT), cu_seqlens=_ids(0)),
         "at least one sequence",

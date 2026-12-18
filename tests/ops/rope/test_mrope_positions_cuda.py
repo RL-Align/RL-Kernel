@@ -145,6 +145,36 @@ def test_rejects_what_the_golden_rejects(name):
 
 
 @pytest.mark.parametrize(
+    "cu_seqlens",
+    [
+        [0, 4, 2, 6],  # overlapping [0, 4) and [2, 6)
+        [0, 6, 3, 6],  # overlapping [0, 6) and [3, 6)
+        [0, 6, 0, 6],  # duplicated [0, 6) ranges
+        [6, 0],  # reversed bounds
+    ],
+)
+def test_invalid_cu_seqlens_skips_positions_kernel(cu_seqlens):
+    # Pair invalid/overlapping cu_seqlens with a valid grid whose pad run length
+    # mismatches (3 image pads vs 2x2=4). If positions_kernel executed, it would
+    # both write concurrently to overlapping slots and set stage-2 error bits.
+    ids = torch.tensor([IMG, IMG, IMG, TEXT, TEXT, TEXT], device="cuda", dtype=torch.long)
+    cu = torch.tensor(cu_seqlens, device="cuda", dtype=torch.long)
+    image_grid = torch.tensor([[1, 4, 4]], device="cuda", dtype=torch.long)
+    empty_video = torch.empty((0, 3), device="cuda", dtype=torch.long)
+
+    ext = importlib.import_module("rl_engine._C")
+    _, _, error = ext.mrope_vision_positions_cuda(ids, cu, image_grid, empty_video, IMG, VID, 2)
+    assert int(error.item()) == 1  # kBadCuSeqlens only; no stage-2 error bits
+
+    with pytest.raises(ValueError, match="cu_seqlens must") as exc_info:
+        mrope_vision_positions_cuda(ids, image_grid_thw=image_grid, cu_seqlens=cu)
+    msg = str(exc_info.value)
+    assert "does not match" not in msg
+    assert "more image pad runs" not in msg
+    assert "image grids have no pad run" not in msg
+
+
+@pytest.mark.parametrize(
     ("make_ids", "error", "match"),
     [
         (lambda: torch.tensor([TEXT]), ValueError, "CUDA tensor"),
