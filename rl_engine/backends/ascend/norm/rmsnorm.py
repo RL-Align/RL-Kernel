@@ -32,8 +32,10 @@ def _npu_ext() -> Any:
     """
     global _C_npu, _NPU_EXT_AVAILABLE
     if _C_npu is None:
-        _C_npu = _load_npu_ext()
-        _NPU_EXT_AVAILABLE = _C_npu is not None
+        ext = _load_npu_ext()
+        if ext is not None:
+            _C_npu = ext
+            _NPU_EXT_AVAILABLE = True
     return _C_npu
 
 
@@ -85,6 +87,10 @@ def _npu_backward_available() -> bool:
     return ext is not None and hasattr(ext, "rmsnorm_ascend_backward")
 
 
+def _needs_autograd(*tensors: torch.Tensor) -> bool:
+    return torch.is_grad_enabled() and any(t.requires_grad for t in tensors)
+
+
 def _rms_norm_backward_rows(
     x_2d: torch.Tensor,
     weight: torch.Tensor,
@@ -122,7 +128,11 @@ def _rms_norm_backward_rows(
         and rstd.dim() == 1
         and rstd.numel() == x_2d.size(0)
     )
-    if fused_ready and _npu_backward_available():
+    if (
+        fused_ready
+        and _npu_backward_available()
+        and not _needs_autograd(x_2d, weight, rstd, grad_out_2d)
+    ):
         dx, rows = _C_npu.rmsnorm_ascend_backward(
             x_2d.contiguous(),
             weight.contiguous(),
@@ -131,6 +141,16 @@ def _rms_norm_backward_rows(
         )
         return dx, rows
 
+    return _rms_norm_backward_rows_portable(x_2d, weight, rstd, grad_out_2d)
+
+
+def _rms_norm_backward_rows_portable(
+    x_2d: torch.Tensor,
+    weight: torch.Tensor,
+    rstd: torch.Tensor,
+    grad_out_2d: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pure PyTorch row VJP; keeps the autograd graph for double backward."""
     dy_f = grad_out_2d.float()
     x_f = x_2d.float()
     w_f = weight.float()
@@ -156,6 +176,24 @@ def _rows_to_weight(rows: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     return reduce_rows_fp32(rows).to(weight.dtype)
 
 
+# Mirrors the dgamma fold plan constants in csrc/ascend/rmsnorm_ascend.asc.
+_DG_MAX_BLOCKS = 128
+_DG_ALIGN = 16
+_DG_ROWS_PER_BATCH = 8
+_DG_UB_BYTES = 144 * 1024
+
+
+def _fold_ub_fits(hidden: int, elem_bytes: int) -> bool:
+    blocks = min(max((hidden + _DG_ALIGN - 1) // _DG_ALIGN, 1), _DG_MAX_BLOCKS)
+    per_block = (hidden + blocks - 1) // blocks
+    per_block = ((per_block + _DG_ALIGN - 1) // _DG_ALIGN) * _DG_ALIGN
+    ub = _DG_ROWS_PER_BATCH * per_block * 2 * elem_bytes
+    if elem_bytes != 4:
+        ub += _DG_ROWS_PER_BATCH * per_block * 2 * 4
+    ub += 2 * per_block * 4 + 64
+    return ub <= _DG_UB_BYTES
+
+
 def _fused_backward_ready(
     x_2d: torch.Tensor,
     weight: torch.Tensor,
@@ -166,8 +204,10 @@ def _fused_backward_ready(
     ext = _npu_ext()
     if ext is None or not hasattr(ext, "rmsnorm_ascend_backward_fused"):
         return False
+    elem_bytes = 4 if x_2d.dtype == torch.float32 else 2
     return (
         x_2d.device.type == "npu"
+        and x_2d.size(-1) > 0
         and x_2d.dtype in (torch.float32, torch.bfloat16, torch.float16)
         and weight.device == x_2d.device
         and weight.dtype == x_2d.dtype
@@ -176,6 +216,7 @@ def _fused_backward_ready(
         and rstd.device == x_2d.device
         and rstd.dim() == 1
         and rstd.numel() == x_2d.size(0)
+        and (x_2d.size(0) == 0 or _fold_ub_fits(x_2d.size(-1), elem_bytes))
     )
 
 
@@ -185,7 +226,9 @@ def _rms_norm_backward(
     rstd: torch.Tensor,
     grad_out_2d: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if _fused_backward_ready(x_2d, weight, rstd, grad_out_2d):
+    if not _needs_autograd(x_2d, weight, rstd, grad_out_2d) and _fused_backward_ready(
+        x_2d, weight, rstd, grad_out_2d
+    ):
         # One op: dx plus the device dgamma fold (bit-identical to
         # reduce_rows_fp32).
         dx, dw_fp32 = _C_npu.rmsnorm_ascend_backward_fused(
@@ -251,22 +294,29 @@ class _RMSNormAscendFunction(torch.autograd.Function):
             rstd = _fixed_rstd(x_f, float(eps))
             y = _C_npu.rmsnorm_ascend(x_2d, weight, rstd)
 
-        ctx.save_for_backward(x_2d, weight, rstd)
+        ctx.save_for_backward(x, weight, rstd)
         ctx.eps = eps
         ctx.lead_shape = lead_shape
         return y.reshape(lead_shape + (hidden,))
 
     @staticmethod
     def backward(ctx, grad_output):
-        x_2d, weight, rstd = ctx.saved_tensors
-        hidden = x_2d.size(-1)
+        x, weight, rstd = ctx.saved_tensors
+        hidden = x.size(-1)
         needs_x, needs_weight = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
 
         if not needs_x and not needs_weight:
             return None, None, None
 
+        x_2d = x.reshape(-1, hidden).contiguous()
         grad_out_2d = grad_output.reshape(-1, hidden).contiguous()
-        if needs_x and needs_weight:
+        if torch.is_grad_enabled():
+            # Recompute rstd on saved x; extension kernels do not record a graph.
+            rstd = _fixed_rstd(x_2d.float(), float(ctx.eps))
+            dx, rows = _rms_norm_backward_rows_portable(x_2d, weight, rstd, grad_out_2d)
+            dx = dx if needs_x else None
+            dw = _rows_to_weight(rows, weight) if needs_weight else None
+        elif needs_x and needs_weight:
             dx, dw = _rms_norm_backward(x_2d, weight, rstd, grad_out_2d)
         elif needs_x:
             # dx is row-local; skip the dgamma row fold entirely.

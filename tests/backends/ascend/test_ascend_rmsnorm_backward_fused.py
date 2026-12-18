@@ -157,6 +157,27 @@ def test_forward_accuracy_matches_float64(rows, hidden, dtype):
     torch.testing.assert_close(actual, expected.float(), atol=atol, rtol=rtol)
 
 
+@pytest.mark.parametrize("hidden", (128, 256, 2048))
+@pytest.mark.parametrize("dtype", (torch.float32, torch.bfloat16, torch.float16))
+@pytest.mark.parametrize("rows", (1, 7, 17))
+def test_forward_fused_rstd_and_output_match_reference_bitwise(hidden, dtype, rows):
+    from rl_engine.reference.norm.rms_norm import NativeRMSNormOp, shape_invariant_rstd
+
+    assert ascend_rms._fused_rstd_supported(hidden)
+    torch.manual_seed(rows * 1000 + hidden)
+    x_cpu = torch.randn(rows, hidden)
+    w_cpu = torch.randn(hidden)
+    x = x_cpu.to("npu", dtype)
+    weight = w_cpu.to("npu", dtype)
+
+    y, rstd = ascend_rms._npu_ext().rmsnorm_ascend_forward_fused(x, weight, _EPS)
+    rstd_ref = shape_invariant_rstd(x.float(), _EPS)
+    y_ref = NativeRMSNormOp()(x, weight, eps=_EPS)
+
+    assert _mismatch(rstd.cpu(), rstd_ref.cpu()) == 0
+    assert _mismatch(y.cpu(), y_ref.cpu()) == 0
+
+
 @pytest.mark.parametrize(("rows", "hidden"), _TARGET_SHAPES + _EXTRA_SHAPES)
 @pytest.mark.parametrize("dtype", (torch.float32, torch.bfloat16))
 @pytest.mark.parametrize("seed", (0, 1))
@@ -239,7 +260,9 @@ def test_backward_epsilon_sweep(hidden, eps):
     weight = w_cpu.to("npu")
     dy = dy_cpu.to("npu")
     rstd = _fixed_rstd(x, eps)
-    dx, dw = _rms_norm_backward(x, weight, rstd, dy)
+    _, fused_rstd = ascend_rms._npu_ext().rmsnorm_ascend_forward_fused(x, weight, eps)
+    assert _mismatch(fused_rstd.cpu(), rstd.cpu()) == 0
+    dx, dw = _rms_norm_backward(x, weight, fused_rstd, dy)
 
     atol, rtol = _GRAD_TOL[torch.float32]
     torch.testing.assert_close(dx.cpu(), dx_ref.float(), atol=atol, rtol=rtol)
@@ -379,8 +402,9 @@ def test_backward_dx_cast_is_round_to_nearest_even(dtype):
     x = x_cpu.to("npu", dtype)
     weight = w_cpu.to("npu", dtype)
     dy = dy_cpu.to("npu", dtype)
-    dx, _ = _rms_norm_backward(x, weight, _fixed_rstd(x.float(), _EPS), dy)
-    dx_ref = ((dy_cpu * w_cpu) * _fixed_rstd(x_cpu, _EPS).cpu().unsqueeze(-1)).to(dtype)
+    rstd = _fixed_rstd(x.float(), _EPS)
+    dx, _ = _rms_norm_backward(x, weight, rstd, dy)
+    dx_ref = ((dy_cpu * w_cpu) * rstd.cpu().unsqueeze(-1)).to(dtype)
 
     assert _mismatch(dx.cpu(), dx_ref) == 0
 
@@ -457,6 +481,100 @@ def test_fused_ops_are_selected_for_target_shapes():
     weight = torch.randn(2048, device="npu", dtype=torch.float32)
     dy = torch.randn_like(x)
     assert ascend_rms._fused_backward_ready(x, weight, _fixed_rstd(x, _EPS), dy)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "hidden", "fits"),
+    [
+        (torch.bfloat16, 180224, True),
+        (torch.bfloat16, 180225, False),
+        (torch.float32, 260096, True),
+        (torch.float32, 260097, False),
+    ],
+)
+def test_fused_backward_budget_mirrors_kernel_limit(dtype, hidden, fits):
+    elem_bytes = 4 if dtype == torch.float32 else 2
+    assert ascend_rms._fold_ub_fits(hidden, elem_bytes) is fits
+
+
+@pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float32))
+def test_wide_hidden_routes_to_row_path_instead_of_raising(dtype):
+    hidden = 180225 if dtype == torch.bfloat16 else 260097
+    x = torch.randn(1, hidden, device="npu", dtype=dtype)
+    weight = torch.randn(hidden, device="npu", dtype=dtype)
+    dy = torch.randn_like(x)
+    rstd = _fixed_rstd(x.float(), _EPS)
+    assert not ascend_rms._fused_backward_ready(x, weight, rstd, dy)
+    dx, dw = _rms_norm_backward(x, weight, rstd, dy)
+    assert dx.shape == x.shape
+    assert dw.shape == weight.shape
+
+
+def test_zero_row_wide_hidden_stays_on_fused_path():
+    hidden = 300000
+    x = torch.empty((0, hidden), device="npu", dtype=torch.bfloat16)
+    weight = torch.zeros(hidden, device="npu", dtype=torch.bfloat16)
+    dy = torch.empty_like(x)
+    rstd = _fixed_rstd(x.float(), _EPS)
+    assert ascend_rms._fused_backward_ready(x, weight, rstd, dy)
+    dx, dw = _rms_norm_backward(x, weight, rstd, dy)
+    assert dx.shape == (0, hidden)
+    assert torch.equal(dw, torch.zeros_like(dw))
+
+
+def test_extension_accepts_keyword_arguments():
+    ext = ascend_rms._npu_ext()
+    x = torch.randn(3, 256, device="npu")
+    weight = torch.randn(256, device="npu")
+    rstd = _fixed_rstd(x, _EPS)
+    dy = torch.randn_like(x)
+
+    y = ext.rmsnorm_ascend(x=x, weight=weight, rstd=rstd)
+    y_fused, rstd_out = ext.rmsnorm_ascend_forward_fused(x=x, weight=weight, eps=_EPS)
+    dx, dw = ext.rmsnorm_ascend_backward_fused(x=x, weight=weight, rstd=rstd, dy=dy)
+    dx_rows, rows = ext.rmsnorm_ascend_backward(x=x, weight=weight, rstd=rstd, dy=dy)
+
+    assert y.shape == x.shape and y_fused.shape == x.shape
+    assert rstd_out.shape == rstd.shape
+    assert dx.shape == x.shape and dw.shape == weight.shape
+    assert dx_rows.shape == x.shape and rows.shape == x.shape
+
+
+def test_double_backward_keeps_dy_and_x_dependencies():
+    from rl_engine.reference.norm.rms_norm import NativeRMSNormOp
+
+    x_cpu, w_cpu, dy_cpu = _make_inputs(7, 256, seed=5)
+    x = x_cpu.to("npu").requires_grad_(True)
+    weight = w_cpu.to("npu").requires_grad_(True)
+    dy = dy_cpu.to("npu").requires_grad_(True)
+    y = RMSNormAscendOp()(x, weight, eps=_EPS)
+    _, dw = torch.autograd.grad(y, (x, weight), dy, create_graph=True)
+    grad_dy, grad_x = torch.autograd.grad(dw.sum(), (dy, x))
+
+    y_ref = NativeRMSNormOp()(x, weight, eps=_EPS)
+    _, dw_ref = torch.autograd.grad(y_ref, (x, weight), dy, create_graph=True)
+    grad_dy_ref, grad_x_ref = torch.autograd.grad(dw_ref.sum(), (dy, x))
+
+    torch.testing.assert_close(grad_dy, grad_dy_ref, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(grad_x, grad_x_ref, atol=1e-5, rtol=1e-5)
+
+
+def test_backward_helpers_keep_graph_when_grad_enabled():
+    x_cpu, w_cpu, dy_cpu = _make_inputs(7, 256, seed=6)
+    x = x_cpu.to("npu")
+    weight = w_cpu.to("npu")
+    rstd = _fixed_rstd(x, _EPS)
+    dy = dy_cpu.to("npu").requires_grad_(True)
+
+    _, dw = _rms_norm_backward(x, weight, rstd, dy)
+    (grad_dy,) = torch.autograd.grad(dw.sum(), dy, retain_graph=True)
+    expected = x * rstd.unsqueeze(-1)
+    torch.testing.assert_close(grad_dy, expected, atol=1e-5, rtol=1e-5)
+
+    dx, rows = _rms_norm_backward_rows(x, weight, rstd, dy)
+    (grad_rows_dy,) = torch.autograd.grad(rows.sum(), dy)
+    torch.testing.assert_close(grad_rows_dy, expected, atol=1e-5, rtol=1e-5)
+    assert dx.shape == x.shape
 
 
 @pytest.mark.parametrize(("need_x", "need_weight"), [(True, False), (False, True)])

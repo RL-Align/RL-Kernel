@@ -496,7 +496,7 @@ def test_ascend_rms_norm_forward_matches_manual_reference(hidden, dtype):
 
 
 @requires_ascend_rmsnorm
-@pytest.mark.parametrize("hidden", [_HIDDEN, _HEAD_DIM, 1000, 12288])
+@pytest.mark.parametrize("hidden", [_HIDDEN, _HEAD_DIM, 2048, 256, 1000, 12288])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("rows", [1, 7, 64, 257])
 def test_ascend_rms_norm_bitwise_identical_to_native(hidden, dtype, rows):
