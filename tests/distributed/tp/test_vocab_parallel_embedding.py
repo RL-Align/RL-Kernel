@@ -121,6 +121,12 @@ def _check_lookup(
     (packed_dw,) = torch.autograd.grad(packed, weight, dy[mask].to(device))
     assert torch.equal(packed_dw, weight.grad)
 
+    # Check an idle shard before all_reduce. Two -0.0 sign bytes (128 + 128)
+    # can wrap to zero in the uint8 sum and hide an incorrect local fill.
+    skipped_ids = torch.tensor([-1, -1], device=device)
+    skipped_rows = op.kernels.lookup_local(skipped_ids, weight.detach())
+    assert skipped_rows.view(torch.uint8).count_nonzero().item() == 0
+
     # A single token leaves every other owner idle. All-padding and empty
     # batches must likewise produce zero gradients without leaking into row 0.
     for token_ids, token_mask in [
@@ -145,7 +151,8 @@ def _check_lookup(
                 target[0].fill_(1)
                 target[0, 0] = 0.0  # FP32 left fold starts from positive zero.
         else:
-            assert result.count_nonzero().item() == 0
+            # Floating-point count_nonzero accepts both +0.0 and -0.0.
+            assert result.view(torch.uint8).count_nonzero().item() == 0
         assert torch.equal(
             grad.contiguous().view(torch.uint8), target.contiguous().view(torch.uint8)
         )
