@@ -17,6 +17,7 @@ loss, scoped to one operator.
 
     python -m tools.validation.kimi_k31_h100_consistency reports/kimi-k31-h100/consistency-new
 
-[Raw captures and update digests](../../reports/kimi-k31-h100/consistency)
+The [summary table](../../reports/kimi-k31-h100/consistency/summary-table.md),
+the [per-update table](../../reports/kimi-k31-h100/consistency/steps-table.md)
 and the [consistency figure](../../reports/kimi-k31-h100/consistency/h100.png)
-were recorded on an NVIDIA H100 80 GB.
+were recorded on an NVIDIA H100 80 GB. Raw token captures are not committed.
