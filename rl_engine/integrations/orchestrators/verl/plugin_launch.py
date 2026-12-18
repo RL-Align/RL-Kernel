@@ -128,7 +128,8 @@ def launch_plan(profile, *, checkpoint, train, validation):
 
 
 def m2f1_arguments(
-    plan, *, node_ips, ray_address, output, steps, learning_rate, weight_decay, record_raw_data=False
+    plan, *, node_ips, ray_address, output, steps, learning_rate, weight_decay, record_raw_data=False,
+    per_request_seed=True,
 ):
     if len(node_ips) != 2 or len(set(node_ips)) != 2 or not all(node_ips):
         raise ValueError("supply two ordered Ray node IPs")
@@ -147,9 +148,8 @@ def m2f1_arguments(
         "ray_kwargs.ray_init.runtime_env.env_vars.RLK_PLUGIN_NODE_IPS": ",".join(node_ips),
         "ray_kwargs.ray_init.runtime_env.env_vars.RLK_PLUGIN_PROFILE": plan["profile"],
         "ray_kwargs.ray_init.runtime_env.env_vars.RLK_PLUGIN_OUTPUT": str(output),
-        "+actor_rollout_ref.rollout.agent.agent_loop_manager_class": (
-            "rl_engine.integrations.orchestrators.verl.recording."
-            + ("RecordingAgentLoopManager" if record_raw_data else "SeededAgentLoopManager")
+        "ray_kwargs.ray_init.runtime_env.env_vars.RLK_PLUGIN_PER_REQUEST_SEED": (
+            "1" if per_request_seed else "0"
         ),
         "ray_kwargs.ray_init.runtime_env.env_vars.RLK_PLUGIN_RECORD": "1" if record_raw_data else "0",
         "trainer.default_local_dir": str(output / "trainer"),
@@ -157,6 +157,12 @@ def m2f1_arguments(
         "actor_rollout_ref.actor.optim.lr": learning_rate,
         "actor_rollout_ref.actor.optim.weight_decay": weight_decay,
     }
+    if record_raw_data or per_request_seed:
+        # With both off the official AgentLoopManagerTQ runs, as in 74924e98.
+        values["+actor_rollout_ref.rollout.agent.agent_loop_manager_class"] = (
+            "rl_engine.integrations.orchestrators.verl.recording."
+            + ("RecordingAgentLoopManager" if record_raw_data else "SeededAgentLoopManager")
+        )
     return args + [key + "=" + json.dumps(value) for key, value in values.items()]
 
 
@@ -260,6 +266,12 @@ def main():
         help="debug run: write raw samples, micro-batch tensors and losses, grad norm, timers and HBM "
         "samples; its step time is not a performance result",
     )
+    parser.add_argument(
+        "--no-per-request-seed",
+        action="store_true",
+        help="leave sampling_params as official verl builds them (performance runs); the default seeds "
+        "every request with dataset index * rollout.n + session id (consistency runs)",
+    )
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--node-ips")
     parser.add_argument("--ray-address")
@@ -308,6 +320,7 @@ def main():
         learning_rate=args.learning_rate,
         weight_decay=args.weight_decay,
         record_raw_data=args.record_raw_data,
+        per_request_seed=not args.no_per_request_seed,
     )
     if args.dry_run:
         plan.update(argv=command, command=shlex.join(command))
@@ -323,6 +336,7 @@ def main():
             dict(
                 profile=args.profile,
                 record_raw_data=args.record_raw_data,
+                per_request_seed=not args.no_per_request_seed,
                 argv=command,
                 runtime=runtime,
                 checkpoint_identity=identity,

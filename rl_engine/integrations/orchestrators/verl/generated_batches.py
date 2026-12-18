@@ -7,7 +7,9 @@ from pathlib import Path
 
 
 def request_seed(index, session_id, n):
-    """Dataset row index * rollout.n + session id; unique per sample, independent of the engine."""
+    """Dataset row index * rollout.n + session id: the sample's global index and, when seeding, its seed.
+
+    Unique per sample and independent of the engine."""
     return int(index) * int(n) + int(session_id)
 
 
@@ -29,7 +31,7 @@ def assemble_generated_batches(run_directory, engines):
     for directory in sorted((root / "generated-samples").glob("step*")):
         step = int(directory.name.removeprefix("step"))
         samples = sorted(
-            (json.loads(p.read_text()) for p in directory.glob("sample-*.json")), key=lambda s: s["seed"]
+            (json.loads(p.read_text()) for p in directory.glob("sample-*.json")), key=lambda s: s["global_sample_index"]
         )
         target = root / f"v{step - 1}-generate" / "generated-batch.json"
         write_json(
@@ -37,7 +39,7 @@ def assemble_generated_batches(run_directory, engines):
             dict(
                 weight_version=step - 1,
                 engines=engines,
-                sample_indices=[s["seed"] for s in samples],
+                sample_indices=[s["global_sample_index"] for s in samples],
                 generation_source="verl AgentLoopWorkerTQ (RecordingAgentLoopWorker)",
                 samples=samples,
                 response_tokens=sum(len(s["response_ids"]) for s in samples),

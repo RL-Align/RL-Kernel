@@ -139,6 +139,7 @@ def write_raw_records(root, profile, version, world):
     samples = [
         dict(
             id=f"s{i}",
+            global_sample_index=i,
             seed=i,
             prompt_ids=[1, 2],
             response_ids=[3, 4, 5],
@@ -389,6 +390,7 @@ def test_recording_worker_seeds_each_request_and_writes_the_raw_sample(tmp_path,
     assert (record["engine_index"], record["server_address"]) == ([2], ["10.0.0.1:8000"])
     assert record["prompt_ids"] == [1, 2] and record["response_ids"] == [3, 4]
     assert record["rollout_logprobs"] == [-0.5, -0.25] and record["raw_reward"] == 1.0
+    assert record["seed"] == record["global_sample_index"] == 53
     assert (record["sample_index"], record["rollout_n"], record["group_id"]) == (3, 5, "u3")
 
 
@@ -455,8 +457,35 @@ def test_recording_flag_selects_manager_and_environment():
     off = m2f1_arguments(plan, **kwargs)
     assert any(a.endswith('.RecordingAgentLoopManager"') for a in on)
     assert any(a.endswith('.SeededAgentLoopManager"') for a in off)
+    plain = m2f1_arguments(plan, per_request_seed=False, **kwargs)
+    assert not any("agent_loop_manager_class" in a for a in plain)
+    assert 'ray_kwargs.ray_init.runtime_env.env_vars.RLK_PLUGIN_PER_REQUEST_SEED="0"' in plain
+    assert 'ray_kwargs.ray_init.runtime_env.env_vars.RLK_PLUGIN_PER_REQUEST_SEED="1"' in off
+    both = m2f1_arguments(plan, record_raw_data=True, per_request_seed=False, **kwargs)
+    assert any(a.endswith('.RecordingAgentLoopManager"') for a in both)
     assert 'ray_kwargs.ray_init.runtime_env.env_vars.RLK_PLUGIN_RECORD="1"' in on
     assert 'ray_kwargs.ray_init.runtime_env.env_vars.RLK_PLUGIN_RECORD="0"' in off
+
+
+def test_seed_off_leaves_sampling_params_untouched(monkeypatch):
+    pytest.importorskip("verl")
+    import asyncio
+    import types
+
+    from rl_engine.integrations.orchestrators.verl import recording
+
+    seen = {}
+
+    async def fake_run(self, sampling_params, trajectory, *, agent_name, trace=True, **kwargs):
+        seen.update(sampling_params=sampling_params, trajectory=trajectory)
+
+    monkeypatch.setattr(recording._WORKER_BASE, "_run_agent_loop", fake_run)
+    monkeypatch.setenv("RLK_PLUGIN_PER_REQUEST_SEED", "0")
+    worker = object.__new__(recording.SeededAgentLoopWorker)
+    worker.rollout_config = types.SimpleNamespace(n=16)
+    params, trajectory = dict(temperature=1.0), dict(validate=False)
+    asyncio.run(worker._run_agent_loop(params, trajectory, agent_name="a", index=3, session_id=5))
+    assert seen["sampling_params"] == dict(temperature=1.0) and seen["trajectory"] == dict(validate=False)
 
 
 def test_seeded_worker_adds_only_the_seed(tmp_path, monkeypatch):
@@ -483,3 +512,79 @@ def test_seeded_worker_adds_only_the_seed(tmp_path, monkeypatch):
     )
     assert seen["sampling_params"] == dict(temperature=1.0, seed=53)
     assert list(tmp_path.iterdir()) == []
+
+
+def test_raw_records_are_required(tmp_path):
+    root = build_receipts(tmp_path, "M2F-1")
+    path = root / "v1-generate" / "generated-batch.json"
+    batch = json.loads(path.read_text())
+    batch["samples"][0]["rollout_logprobs"] = batch["samples"][0]["rollout_logprobs"][:-1]
+    path.write_text(json.dumps(batch))
+    with pytest.raises(ValueError, match="incomplete raw generated sample"):
+        verify_run(root)
+    path.unlink()
+    with pytest.raises(FileNotFoundError):
+        verify_run(root)
+
+
+def test_recorded_seeds_must_match_the_launch_mode(tmp_path):
+    root = build_receipts(tmp_path, "M2F-1")
+    launch = json.loads((root / "launch.json").read_text())
+    launch["per_request_seed"] = False
+    (root / "launch.json").write_text(json.dumps(launch))
+    with pytest.raises(ValueError, match="seeds differ from the launch mode"):
+        verify_run(root)
+
+
+def test_hbm_samples_must_name_the_phase(tmp_path):
+    root = build_receipts(tmp_path, "M2F-1")
+    (root / "hbm-node1.jsonl").write_text(json.dumps(dict(t_epoch=1.0, phases={}, gpus=[])) + "\n")
+    with pytest.raises(ValueError, match="phase names"):
+        verify_run(root)
+
+
+def test_per_request_seed_and_generated_batch_assembly(tmp_path):
+    from rl_engine.integrations.orchestrators.verl.generated_batches import (
+        assemble_generated_batches,
+        request_seed,
+        write_json,
+    )
+
+    # step 1 with rollout.n = 16: dataset rows 0..7 give seeds 0..127, the harness's global sample index
+    assert [request_seed(index, n, 16) for index in (0, 7) for n in (0, 15)] == [0, 15, 112, 127]
+    for step, indices in ((1, (5, 3)), (2, (130,))):
+        for index in indices:
+            write_json(
+                tmp_path / "generated-samples" / f"step{step}" / f"sample-{index}.json",
+                dict(global_sample_index=index, seed=None, response_ids=[1, 2]),
+            )
+    written = assemble_generated_batches(tmp_path, engines=4)
+    assert [p.parent.name for p in written] == ["v0-generate", "v1-generate"]
+    batch = json.loads(written[0].read_text())
+    assert batch["weight_version"] == 0 and batch["sample_indices"] == [3, 5]
+    assert batch["response_tokens"] == 4 and batch["engines"] == 4
+
+
+def test_hbm_sample_carries_gpu_identity_and_phases(tmp_path, monkeypatch):
+    import sys
+    import types
+
+    from rl_engine.integrations.orchestrators.verl import hbm
+
+    monkeypatch.setenv("RLK_PLUGIN_OUTPUT", str(tmp_path))
+    fake = types.SimpleNamespace(
+        amdsmi_get_gpu_device_bdf=lambda h: f"0000:{h:02X}:00.0",
+        amdsmi_get_gpu_vram_usage=lambda h: dict(vram_total=100, vram_used=h),
+    )
+    monkeypatch.setitem(sys.modules, "amdsmi", fake)
+    hbm.mark_phase("node0", "actor-rank0", "actor_update_forward_backward")
+    hbm.mark_phase("node0", "rollout-engine1", "rollout_weight_sync")
+    line = hbm.sample_once([3, 4], "node0")
+    assert line["phases"] == {
+        "actor-rank0": "actor_update_forward_backward",
+        "rollout-engine1": "rollout_weight_sync",
+    }
+    assert line["gpus"] == [
+        dict(pci_bus_id="0000:03:00.0", vram_used_raw=3),
+        dict(pci_bus_id="0000:04:00.0", vram_used_raw=4),
+    ]

@@ -55,7 +55,7 @@ def validate_readbacks(receipts, policy, rollout=None):
                 raise ValueError(f"TP readback does not cover original tensor: {name}")
 
 
-def validate_raw_records(root, profile, version, last_stage_ranks):
+def validate_raw_records(root, profile, version, last_stage_ranks, seeded=True):
     """The raw data a later comparison needs must exist in the run directory, not only summaries."""
     grpo = profile["grpo"]
     batch = json.loads((root / f"v{version - 1}-generate" / "generated-batch.json").read_text())
@@ -63,8 +63,10 @@ def validate_raw_records(root, profile, version, last_stage_ranks):
     expected = grpo["train_batch_prompts"] * grpo["responses_per_prompt"]
     if batch["weight_version"] != version - 1 or len(samples) != expected:
         raise ValueError(f"generated batch for v{version - 1} must hold {expected} samples")
-    if len({s["seed"] for s in samples}) != expected:
-        raise ValueError("per-request seeds are not unique")
+    if len({s["global_sample_index"] for s in samples}) != expected:
+        raise ValueError("global sample indices are not unique")
+    if any(s["seed"] != (s["global_sample_index"] if seeded else None) for s in samples):
+        raise ValueError("recorded seeds differ from the launch mode")
     for sample in samples:
         logprobs = sample["rollout_logprobs"]
         if (
@@ -152,7 +154,9 @@ def verify_run(directory, *, warmup=0, measured=3):
                 not math.isfinite(a["grad_norm_before_clipping"]) or not a["timers"] for a in actors
             ):
                 raise ValueError("missing gradient norm or timers in an Actor receipt")
-            validate_raw_records(root, profile, version, range(last_stage, world))
+            validate_raw_records(
+                root, profile, version, range(last_stage, world), launch.get("per_request_seed", True)
+            )
         parity = [p for a in actors[last_stage:] for p in a["parity"]]
         if (
             any(not a["parity"] for a in actors[last_stage:])
