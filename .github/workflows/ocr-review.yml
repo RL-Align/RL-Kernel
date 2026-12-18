@@ -105,6 +105,28 @@ jobs:
               .filter(Boolean);
             const { owner, repo } = context.repo;
             const number = context.payload.pull_request.number;
+            // Match bot comments on the leading marker only: other bot comments
+            // (e.g. the OCR summary) may quote PR content containing a marker.
+            const isBot = (comment) => comment.user?.login === 'github-actions[bot]';
+            const listComments = () => github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number: number,
+              per_page: 100,
+            });
+            // OCR will not review this head: drop the "review completed"
+            // reminder left by an earlier head. Best effort, never blocks.
+            const dropReminder = async (comments) => {
+              try {
+                const reminder = (comments ?? (await listComments())).find((comment) =>
+                  isBot(comment) && comment.body?.startsWith(reminderMarker));
+                if (reminder) {
+                  await github.rest.issues.deleteComment({ owner, repo, comment_id: reminder.id });
+                }
+              } catch (error) {
+                core.warning(`Could not remove the review-completed reminder: ${error.message}`);
+              }
+            };
             // Read fresh metadata: a re-run reuses the original event payload,
             // but should see labels a maintainer added afterwards.
             const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: number });
@@ -122,11 +144,13 @@ jobs:
             if (pr.draft) {
               core.setOutput('decision', 'draft');
               core.notice('OCR review skipped: the pull request is currently a draft.');
+              await dropReminder();
               return;
             }
             // Fail closed: unknown size must not be treated as an empty diff.
             if (!Number.isInteger(pr.additions) || !Number.isInteger(pr.deletions)) {
               core.setFailed('GitHub API did not report PR diff statistics; cannot enforce OCR_MAX_CHANGED_LINES.');
+              await dropReminder();
               return;
             }
             const additions = pr.additions;
@@ -175,27 +199,11 @@ jobs:
             }
 
             // Comment upkeep must not block the review decision above.
+            let comments = null;
             try {
-              const comments = await github.paginate(github.rest.issues.listComments, {
-                owner,
-                repo,
-                issue_number: number,
-                per_page: 100,
-              });
-              // Match on the leading marker only: other bot comments (e.g. the
-              // OCR summary) may quote PR content that contains the marker.
-              const isBot = (comment) => comment.user?.login === 'github-actions[bot]';
+              comments = await listComments();
               const previous = comments.find((comment) =>
                 isBot(comment) && comment.body?.startsWith(marker));
-              if (body) {
-                // OCR did not review this head: drop the "review completed"
-                // reminder left by an earlier, in-limit head.
-                const reminder = comments.find((comment) =>
-                  isBot(comment) && comment.body?.startsWith(reminderMarker));
-                if (reminder) {
-                  await github.rest.issues.deleteComment({ owner, repo, comment_id: reminder.id });
-                }
-              }
               if (body && previous) {
                 await github.rest.issues.updateComment({ owner, repo, comment_id: previous.id, body });
               } else if (body) {
@@ -206,6 +214,10 @@ jobs:
               }
             } catch (error) {
               core.warning(`Could not update the PR size comment: ${error.message}`);
+            }
+            // After the size comment, so a failed cleanup cannot suppress it.
+            if (body) {
+              await dropReminder(comments);
             }
 
       # The action checks out the trusted base and reads the PR head from Git
