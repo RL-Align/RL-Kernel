@@ -10,10 +10,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Mapping, Optional, Sequence
 
-from rl_engine.validation.ablation._common import (
-    freeze_json_value,
-    read_json_object,
-)
+from rl_engine.validation.ablation._common import freeze_json_value, read_json_object
 from rl_engine.validation.ablation.selection import (
     GROUP_TO_SUMMARY_UNIT,
     GroupSelection,

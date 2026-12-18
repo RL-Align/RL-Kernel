@@ -27,10 +27,7 @@ from rl_engine.validation.ablation.dumper import (
     FixedInputSample,
     verify_checkpoint_weights,
 )
-from rl_engine.validation.ablation.engines import (
-    MegatronTrainingScorer,
-    VllmRolloutScorer,
-)
+from rl_engine.validation.ablation.engines import MegatronTrainingScorer, VllmRolloutScorer
 from rl_engine.validation.ablation.engines.megatron_worker import (
     _score_megatron,
     maybe_install_linear_ce_compat,
@@ -66,11 +63,7 @@ from rl_engine.validation.ablation.runner import (
     run_matrix,
 )
 from rl_engine.validation.ablation.scoring import ScorerExecutionError, ScoringContext
-from rl_engine.validation.ablation.selection import (
-    UNIT_IDS,
-    AblationCase,
-    GroupSelection,
-)
+from rl_engine.validation.ablation.selection import UNIT_IDS, AblationCase, GroupSelection
 from rl_engine.validation.cross_config.artifacts import ArtifactStore
 from rl_engine.validation.cross_config.schema import (
     CanonicalScoringBatch,

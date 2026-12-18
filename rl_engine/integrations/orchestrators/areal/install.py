@@ -112,10 +112,7 @@ def _runtime_environment_updates(
         ),
     }
     updates.update(
-        {
-            name: os.environ.get(name) if strict else None
-            for name in _STRICT_ONLY_TOGGLES
-        }
+        {name: os.environ.get(name) if strict else None for name in _STRICT_ONLY_TOGGLES}
     )
     return updates
 

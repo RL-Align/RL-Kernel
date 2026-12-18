@@ -910,9 +910,7 @@ def test_observe_production_entry_installs_no_strict_toggle(tmp_path, monkeypatc
     assert list(tmp_path.glob("megatron-training-*.json"))
 
 
-def test_off_inside_enclosing_transaction_discards_staged_strict(
-    tmp_path, strict_install_classes
-):
+def test_off_inside_enclosing_transaction_discards_staged_strict(tmp_path, strict_install_classes):
     """off must not leave a staged strict install for the outer __exit__ to commit."""
     attention, ffn, _ = strict_install_classes
     strict = ArealConfig.from_mapping({MODE_FIELD: "strict", READBACK_FIELD: str(tmp_path)})
@@ -920,9 +918,7 @@ def test_off_inside_enclosing_transaction_discards_staged_strict(
     snapshot = {cls: dict(vars(cls)) for cls in strict_install_classes}
 
     with megatron_runtime.megatron_install_transaction():
-        staged = install_from_config(
-            strict, attention_classes=(attention,), ffn_classes=(ffn,)
-        )
+        staged = install_from_config(strict, attention_classes=(attention,), ffn_classes=(ffn,))
         assert staged is not None
         assert get_active_integration("megatron") is None  # staged, not published
         # Last call wins: off discards the staged strict install, so the outer

@@ -21,11 +21,7 @@ from rl_engine.runtime.consistency import (
     resolve_consistency,
 )
 from rl_engine.runtime.plan import Implementation, integration_plan_from_environment
-from rl_engine.runtime.policy import (
-    RLKernelMode,
-    rl_kernel_mode_policy,
-    strict_contract_enabled,
-)
+from rl_engine.runtime.policy import RLKernelMode, rl_kernel_mode_policy, strict_contract_enabled
 
 R = Implementation.RL_KERNEL
 P = Implementation.PRODUCTION

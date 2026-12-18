@@ -430,10 +430,7 @@ def _build_engine_scorers(
         parser.error(str(exc))
 
     if args.engine == "vllm-megatron":
-        from rl_engine.validation.ablation.engines import (
-            MegatronTrainingScorer,
-            VllmRolloutScorer,
-        )
+        from rl_engine.validation.ablation.engines import MegatronTrainingScorer, VllmRolloutScorer
 
         require_strict = not args.allow_unverified_strict
         return (
