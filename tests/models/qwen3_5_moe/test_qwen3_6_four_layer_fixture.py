@@ -19,12 +19,18 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 
+from rl_engine.validation.fixtures import reject_if_diagnostic_fixture
 from tests.models.qwen3_5_moe import fixture
 from tests.models.qwen3_5_moe._synthetic import build_synthetic_test_checkpoint
 
 LAYERS = ["linear_attention", "linear_attention", "linear_attention", "full_attention"]
 LM = "model.language_model."
 VISUAL = "model.visual.patch_embed.proj.weight"
+# Eager transformers and SGLang's triton path agree on the bf16 synthetic fixture
+# first-token logprob to ~1.85e-3 on RTX 5060; 1e-2 gives ~5x bf16 rounding margin.
+SYNTHETIC_LOGPROB_TOLERANCE = 0.01
+# Keep a wider bf16 tolerance for the full 248,320-vocab real-weight slice path.
+REAL_LOGPROB_TOLERANCE = 0.05
 
 
 def _read(path: Path) -> dict:
@@ -78,38 +84,6 @@ def test_official_identity_cannot_mask_a_smaller_topology(
         fixture.DiagnosticTopologySpec.from_manifest(manifest)
 
 
-@pytest.mark.parametrize(
-    ("name", "keep"),
-    [
-        ("lm_head.weight", True),
-        (f"{LM}embed_tokens.weight", True),
-        (f"{LM}norm.weight", True),
-        (f"{LM}layers.0.linear_attn.A_log", True),
-        (f"{LM}layers.3.self_attn.q_proj.weight", True),
-        (f"{LM}layers.4.mlp.gate.weight", False),
-        (f"{LM}layers.40.mlp.gate.weight", False),
-        (f"{LM}layers.\u0661.norm.weight", False),
-        (f"{LM}layers.-1.norm.weight", False),
-        (f"{LM}layers.03.norm.weight", False),
-        (f"{LM}layers.+1.norm.weight", False),
-        (f"{LM}layers. 1.norm.weight", False),
-        (f"{LM}layers..norm.weight", False),
-        (f"{LM}layers.2", False),
-        (f"{LM}layers.2.", False),
-        (f"{LM}layers.2..weight", False),
-        (f"{LM}norm.bias", False),
-        (f"{LM}embed_tokens.extra.weight", False),
-        ("model.visual.", False),
-        (VISUAL, True),
-        ("mtp.layers.0.self_attn.q_proj.weight", False),
-        ("model.other.weight", False),
-    ],
-)
-def test_keep_tensor(name: str, keep: bool) -> None:
-    assert fixture.keep_tensor(name) is keep
-    assert not fixture.keep_tensor(VISUAL, include_visual=False)
-
-
 @pytest.fixture(scope="module")
 def checkpoint(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
     return build_synthetic_test_checkpoint(tmp_path_factory.mktemp("qwen36-source"))
@@ -118,8 +92,6 @@ def checkpoint(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
 def test_include_visual_requires_bool(checkpoint: tuple[Path, Path], tmp_path: Path) -> None:
     root, manifest = checkpoint
     invalid_visual = cast(bool, 1)
-    with pytest.raises(fixture.FixtureError, match="include_visual"):
-        fixture.keep_tensor(VISUAL, include_visual=invalid_visual)
     with pytest.raises(fixture.FixtureError, match="include_visual"):
         fixture.build(root, tmp_path / "slice", manifest, include_visual=invalid_visual)
 
@@ -199,13 +171,26 @@ def test_slice_preserves_real_format(
     assert loaded["include_visual"] is include_visual
     assert fixture.describe(out) == {**loaded, "weights_verified": False}
     with pytest.raises(fixture.FixtureError, match="acceptance"):
-        fixture.reject_if_diagnostic_fixture(out)
+        reject_if_diagnostic_fixture(out)
+
+
+def test_default_slice_is_text_only(checkpoint: tuple[Path, Path], tmp_path: Path) -> None:
+    root, manifest = checkpoint
+    out = tmp_path / "slice"
+    record = fixture.build(root, out, manifest)
+    assert record["include_visual"] is False
+    assert record["dropped"] == "MTP and vision tensors"
+    with safe_open(out / "model.safetensors", framework="pt") as sliced:
+        assert not any(name.startswith("model.visual.") for name in sliced.keys())
+    loaded = fixture.load(out)
+    assert loaded["include_visual"] is False
+    assert loaded["diagnostic_topology"] is True
 
 
 @pytest.mark.parametrize("layers", [4, 40])
 def test_acceptance_requires_full_tensor_inventory(tmp_path: Path, layers: int) -> None:
     root, manifest = build_synthetic_test_checkpoint(tmp_path / "source", layers=40)
-    fixture.reject_if_diagnostic_fixture(root, manifest_path=manifest)
+    reject_if_diagnostic_fixture(root, manifest_path=manifest)
     out = tmp_path / "slice"
     fixture.build(root, out, manifest, layers)
     (out / fixture.RECORD).unlink()
@@ -216,23 +201,23 @@ def test_acceptance_requires_full_tensor_inventory(tmp_path: Path, layers: int) 
     _write(config_path, config)
     match = "layer_types" if layers == 4 else "mtp_num_hidden_layers"
     with pytest.raises(fixture.FixtureError, match=match):
-        fixture.reject_if_diagnostic_fixture(out, manifest_path=manifest)
+        reject_if_diagnostic_fixture(out, manifest_path=manifest)
 
     shutil.copyfile(root / "config.json", config_path)
     with pytest.raises(fixture.FixtureError, match="tensor inventory"):
-        fixture.reject_if_diagnostic_fixture(out, manifest_path=manifest)
+        reject_if_diagnostic_fixture(out, manifest_path=manifest)
     index = "model.safetensors.index.json"
     shutil.copyfile(root / index, out / index)
     with pytest.raises(fixture.FixtureError, match="Cannot read weight header"):
-        fixture.reject_if_diagnostic_fixture(out, manifest_path=manifest)
+        reject_if_diagnostic_fixture(out, manifest_path=manifest)
     for shard in root.glob("model-*.safetensors"):
         shutil.copyfile(shard, out / shard.name)
     with pytest.raises(fixture.FixtureError, match="tensor inventory"):
-        fixture.reject_if_diagnostic_fixture(out, manifest_path=manifest)
+        reject_if_diagnostic_fixture(out, manifest_path=manifest)
 
     (out / index).write_bytes((out / index).read_bytes() + b" ")
     with pytest.raises(fixture.FixtureError, match="index sha256"):
-        fixture.reject_if_diagnostic_fixture(out, manifest_path=manifest)
+        reject_if_diagnostic_fixture(out, manifest_path=manifest)
 
 
 def test_acceptance_verifies_pinned_weight_bytes(tmp_path: Path) -> None:
@@ -250,22 +235,22 @@ def test_acceptance_verifies_pinned_weight_bytes(tmp_path: Path) -> None:
     weights = out / "model.safetensors"
     save_file(tensors, weights)
     with pytest.raises(fixture.FixtureError, match="single-file weights"):
-        fixture.reject_if_diagnostic_fixture(out, manifest_path=manifest)
+        reject_if_diagnostic_fixture(out, manifest_path=manifest)
 
     index = snapshot["index_file"]
     for name in [index, *filenames]:
         shutil.copyfile(root / name, out / name)
     with pytest.raises(fixture.FixtureError, match="single-file weights"):
-        fixture.reject_if_diagnostic_fixture(out, manifest_path=manifest)
+        reject_if_diagnostic_fixture(out, manifest_path=manifest)
     weights.unlink()
-    fixture.reject_if_diagnostic_fixture(out, manifest_path=manifest)
+    reject_if_diagnostic_fixture(out, manifest_path=manifest)
 
     shard_path = out / filenames[-1]
     original = shard_path.read_bytes()
     shard_path.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
-    fixture.reject_if_diagnostic_fixture(out, manifest_path=manifest, verify_weights=False)
+    reject_if_diagnostic_fixture(out, manifest_path=manifest, verify_weights=False)
     with pytest.raises(fixture.FixtureError, match=f"{shard_path.name}: shard sha256"):
-        fixture.reject_if_diagnostic_fixture(out, manifest_path=manifest, verify_weights=True)
+        reject_if_diagnostic_fixture(out, manifest_path=manifest, verify_weights=True)
 
 
 @pytest.mark.parametrize(
@@ -414,7 +399,7 @@ def test_load_rejects_changed_geometry_with_matching_config_sha256(
 ) -> None:
     root, manifest = checkpoint
     out = tmp_path / "slice"
-    record = fixture.build(root, out, manifest)
+    record = fixture.build(root, out, manifest, include_visual=True)
     config_path = out / "config.json"
     config = _read(config_path)
     geometry = config
@@ -443,7 +428,7 @@ def test_load_rejects_invalid_header_even_with_matching_record(
 ) -> None:
     root, manifest = checkpoint
     out = tmp_path / "slice"
-    record = fixture.build(root, out, manifest)
+    record = fixture.build(root, out, manifest, include_visual=True)
     weights = out / "model.safetensors"
     tensors = load_file(weights)
     if wrong_shape:
@@ -542,7 +527,7 @@ def test_record_cannot_claim_the_wrong_visual_policy(
 ) -> None:
     root, manifest = checkpoint
     out = tmp_path / "slice"
-    record = fixture.build(root, out, manifest)
+    record = fixture.build(root, out, manifest, include_visual=True)
     record["include_visual"] = False
     _write(out / fixture.RECORD, record)
     with pytest.raises(fixture.FixtureError, match="include_visual"):
@@ -660,6 +645,13 @@ def test_synthetic_cuda_forward(
     if backend == "sglang":
         assert len(result["details"]["output_token_logprobs"]) == 2
         assert result["next_token_id"] == result["details"]["output_ids"][0]
+        reference = fixture.run_forward_diagnostic(out, backend="transformers", device="cuda")
+        assert reference["include_visual"] is include_visual
+        first_token = result["next_token_id"]
+        assert reference["next_token_id"] == first_token
+        reference_logprob = reference["details"]["first_token_logprobs"][first_token]
+        sglang_logprob = result["details"]["output_token_logprobs"][0]
+        assert abs(reference_logprob - sglang_logprob) <= SYNTHETIC_LOGPROB_TOLERANCE
     else:
         assert result["details"]["logits_shape"] == [1, 4, 64]
 
@@ -675,6 +667,23 @@ def test_cli_slice_verify_and_smoke(
     assert (
         fixture.main(
             ["slice", "--shards", str(root), "--out", str(out), "--manifest", str(manifest)]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["include_visual"] is False
+    visual_out = tmp_path / "slice-visual"
+    assert (
+        fixture.main(
+            [
+                "slice",
+                "--shards",
+                str(root),
+                "--out",
+                str(visual_out),
+                "--manifest",
+                str(manifest),
+                "--include-visual",
+            ]
         )
         == 0
     )
@@ -716,20 +725,28 @@ def test_cli_slice_verify_and_smoke(
 )
 def test_real_weight_slice(tmp_path: Path) -> None:
     root = Path(os.environ["RLK_QWEN3_6_WEIGHTS"])
+    reject_if_diagnostic_fixture(root)
     out = tmp_path / "slice"
-    record = fixture.build(root, out)
+    record = fixture.build(root, out, include_visual=True)
     assert record["tensors"] == 405
     assert len(record["source_shards"]) == 4
     assert record["include_visual"] is True
     assert fixture.load(out, verify_weights=True)["weights_verified"] is True
     with pytest.raises(fixture.FixtureError, match="acceptance"):
-        fixture.reject_if_diagnostic_fixture(out)
+        reject_if_diagnostic_fixture(out)
     if os.environ.get("RLK_QWEN3_6_FIXTURE_RUN_FORWARD") == "1":
         assert torch.cuda.is_available(), "real-weight forward requires CUDA"
-        result = fixture.run_forward_diagnostic(out, backend="transformers", device="cuda")
-        assert result["finite"] is True
-        assert result["details"]["logits_shape"] == [1, 4, 248320]
+        transformers_result = fixture.run_forward_diagnostic(
+            out, backend="transformers", device="cuda"
+        )
+        assert transformers_result["finite"] is True
+        assert transformers_result["details"]["logits_shape"] == [1, 4, 248320]
         if find_spec("sglang") is not None:
-            result = fixture.run_forward_diagnostic(out, backend="sglang", device="cuda")
-            assert result["finite"] is True
-            assert len(result["details"]["output_token_logprobs"]) == 2
+            sglang_result = fixture.run_forward_diagnostic(out, backend="sglang", device="cuda")
+            assert sglang_result["finite"] is True
+            assert len(sglang_result["details"]["output_token_logprobs"]) == 2
+            first_token = sglang_result["next_token_id"]
+            assert transformers_result["next_token_id"] == first_token
+            reference_logprob = transformers_result["details"]["first_token_logprobs"][first_token]
+            sglang_logprob = sglang_result["details"]["output_token_logprobs"][0]
+            assert abs(reference_logprob - sglang_logprob) <= REAL_LOGPROB_TOLERANCE

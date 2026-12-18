@@ -7,11 +7,17 @@ import json
 import math
 import os
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import patch
 
-from tests.models.qwen3_5_moe._tensor_layout import VISUAL_PREFIX
-from tests.models.qwen3_5_moe.fixture import _ARCHITECTURE, FixtureError
+from rl_engine.validation.fixtures.qwen3_6_checkpoint import (
+    ARCHITECTURE,
+    DIAGNOSTIC_LAYER_TYPES,
+    FixtureError,
+)
+from rl_engine.validation.fixtures.qwen3_6_layout import VISUAL_PREFIX
 
 
 def _transformers_forward(
@@ -19,40 +25,43 @@ def _transformers_forward(
 ) -> tuple[int, dict[str, Any]]:
     import torch
 
-    if device.type == "cpu":
-        for name in ("causal_conv1d", "fla"):
-            sys.modules[name] = None  # type: ignore[assignment]
-
-    from transformers import Qwen3_5MoeForConditionalGeneration
-
-    model, loading = cast(
-        tuple[Qwen3_5MoeForConditionalGeneration, dict[str, Any]],
-        Qwen3_5MoeForConditionalGeneration.from_pretrained(
-            model_dir,
-            local_files_only=True,
-            dtype=torch.float32 if device.type == "cpu" else "auto",
-            attn_implementation="eager",
-            output_loading_info=True,
-        ),
+    guard = (
+        patch.dict(sys.modules, {"causal_conv1d": None, "fla": None})
+        if device.type == "cpu"
+        else nullcontext()
     )
-    missing = [
-        name
-        for name in loading["missing_keys"]
-        if include_visual or not name.startswith(VISUAL_PREFIX)
-    ]
-    if missing or loading["unexpected_keys"] or loading["mismatched_keys"]:
-        raise FixtureError(f"Transformers did not load the fixture tensors exactly: {loading}")
-    model.eval().to(device)
-    inputs = torch.tensor([ids], device=device)
-    with torch.inference_mode():
-        logits = model(input_ids=inputs, use_cache=False).logits.float()
-        if not torch.isfinite(logits).all().item():
-            raise FixtureError("Transformers produced nonfinite logits")
-        return logits[0, -1].argmax().item(), {
-            "logits_shape": list(logits.shape),
-            "logits_min": logits.min().item(),
-            "logits_max": logits.max().item(),
-        }
+    with guard:
+        from transformers import Qwen3_5MoeForConditionalGeneration
+
+        model, loading = cast(
+            tuple[Qwen3_5MoeForConditionalGeneration, dict[str, Any]],
+            Qwen3_5MoeForConditionalGeneration.from_pretrained(
+                model_dir,
+                local_files_only=True,
+                dtype=torch.float32 if device.type == "cpu" else "auto",
+                attn_implementation="eager",
+                output_loading_info=True,
+            ),
+        )
+        missing = [
+            name
+            for name in loading["missing_keys"]
+            if include_visual or not name.startswith(VISUAL_PREFIX)
+        ]
+        if missing or loading["unexpected_keys"] or loading["mismatched_keys"]:
+            raise FixtureError(f"Transformers did not load the fixture tensors exactly: {loading}")
+        model.eval().to(device)
+        inputs = torch.tensor([ids], device=device)
+        with torch.inference_mode():
+            logits = model(input_ids=inputs, use_cache=False).logits.float()
+            if not torch.isfinite(logits).all().item():
+                raise FixtureError("Transformers produced nonfinite logits")
+            return logits[0, -1].argmax().item(), {
+                "logits_shape": list(logits.shape),
+                "logits_min": logits.min().item(),
+                "logits_max": logits.max().item(),
+                "first_token_logprobs": logits[0, -1].log_softmax(-1).tolist(),
+            }
 
 
 def _sglang_forward(
@@ -65,9 +74,14 @@ def _sglang_forward(
     from sglang.srt.server_args import ServerArgs
 
     supported = getattr(ServerArgs, "LANGUAGE_MODEL_ONLY_ARCHITECTURES", None)
-    if not include_visual and supported is not None and _ARCHITECTURE not in supported:
-        # The model implements the text-only path before SGLang registers it in this allowlist.
-        ServerArgs.LANGUAGE_MODEL_ONLY_ARCHITECTURES = (*supported, _ARCHITECTURE)
+    if not include_visual and supported is not None and ARCHITECTURE not in supported:
+        # Verified on sglang 0.5.22: model_hook validates language_model_only against
+        # ServerArgs.LANGUAGE_MODEL_ONLY_ARCHITECTURES, which lists only
+        # DeepseekV4ForCausalLM, MuseGlimmerForConditionalGeneration,
+        # Cosmos3ForConditionalGeneration, and Cosmos3EdgeForConditionalGeneration.
+        # Qwen3_5MoeForConditionalGeneration is not in the allowlist, so the
+        # text-only diagnostic appends it before engine startup.
+        ServerArgs.LANGUAGE_MODEL_ONLY_ARCHITECTURES = (*supported, ARCHITECTURE)
 
     engine = sglang.Engine(
         model_path=str(model_dir),
@@ -94,9 +108,18 @@ def _sglang_forward(
             return_logprob=True,
         )
         entries = result["meta_info"]["output_token_logprobs"]
-        logprobs = [float(row[0]) for row in entries]
         token_ids = result["output_ids"]
-        if not logprobs or len(logprobs) != len(token_ids) or not all(map(math.isfinite, logprobs)):
+        if (
+            not entries
+            or len(entries) != len(token_ids)
+            or any(
+                len(row) < 2 or row[1] != token_id
+                for row, token_id in zip(entries, token_ids, strict=True)
+            )
+        ):
+            raise FixtureError("SGLang output_token_logprobs do not align with output_ids")
+        logprobs = [float(row[0]) for row in entries]
+        if not all(map(math.isfinite, logprobs)):
             raise FixtureError("SGLang did not return finite logprobs for the generated tokens")
         return token_ids[0], {"output_ids": token_ids, "output_token_logprobs": logprobs}
     finally:
@@ -123,7 +146,7 @@ def _main() -> None:
                 "backend": backend,
                 "device": str(target),
                 "include_visual": include_visual,
-                "layers": 4,
+                "layers": len(DIAGNOSTIC_LAYER_TYPES),
                 "input_ids": ids,
                 "finite": True,
                 "next_token_id": token,

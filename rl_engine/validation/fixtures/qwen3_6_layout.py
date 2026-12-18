@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
 """Safetensors layout of the Qwen3.6 hybrid checkpoint."""
 
 from __future__ import annotations
