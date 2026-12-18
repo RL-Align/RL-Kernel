@@ -54,3 +54,6 @@ trainer:
   test_freq: -1
   val_before_train: false
   total_training_steps: 3
+
+data:
+  shuffle: false
