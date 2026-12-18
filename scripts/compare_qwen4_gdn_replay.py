@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Compare backward schedules on the exact same saved tensors and cotangents."""
 
+import argparse
 import json
 import statistics
 
@@ -30,10 +31,11 @@ def time_backward(call):
 
 
 @torch.no_grad()
-def compare(lengths, interval):
+def compare(lengths, interval, *, fp32_trial=False):
     from rl_engine.backends.shared.triton.linear_attn import qwen4_gdn_backward as backend
 
     args, seeds = inputs(lengths, torch.float32, "cuda")
+    # Keep the qualified hardware, version and geometry in experimental mode.
     if not supports_ordered_replay(
         args[0].dtype,
         C,
@@ -46,6 +48,11 @@ def compare(lengths, interval):
             )
         )
         return False
+    if fp32_trial:
+        # Widen the fixture just as the composition does. This is an isolated
+        # schedule comparison, not the latency of the convolution wrapper.
+        args = [x.float() for x in args]
+        seeds = tuple(g.float() for g in seeds)
     bounds = torch.tensor([0, *lengths]).cumsum(0)
     offsets, count = checkpoint_plan(bounds.tolist(), interval)
     metadata = (
@@ -78,6 +85,7 @@ def compare(lengths, interval):
         print(
             json.dumps(
                 dict(
+                    activation=str(args[0].dtype),
                     lengths=lengths,
                     interval=interval,
                     ordered=ordered,
@@ -94,6 +102,13 @@ def compare(lengths, interval):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--fp32-trial",
+        action="store_true",
+        help="Compare experimental FP32 replay schedules without changing production dispatch",
+    )
+    opts = parser.parse_args()
     if not torch.cuda.is_available() or torch.version.hip is not None:
         raise SystemExit("NVIDIA CUDA required")
     import triton
@@ -118,7 +133,7 @@ def main():
         ((128, 384, 512, 1024), 8),
         ((4096,), 8),
     ]:
-        failed |= compare(lengths, interval)
+        failed |= compare(lengths, interval, fp32_trial=opts.fp32_trial)
     return int(failed)
 
 

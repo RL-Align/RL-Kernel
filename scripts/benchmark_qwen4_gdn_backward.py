@@ -90,7 +90,7 @@ def fla_forward(args, bounds, chunk):
     out, final = chunk(
         q=q.bfloat16()[None],
         k=k.bfloat16()[None],
-        v=v.contiguous()[None],
+        v=v.bfloat16().contiguous()[None],
         g=g[None],
         beta=beta[None],
         scale=C.scale,
@@ -100,6 +100,18 @@ def fla_forward(args, bounds, chunk):
         use_qk_l2norm_in_kernel=False,
     )
     return out.squeeze(0), final.transpose(-1, -2).contiguous()
+
+
+def fla_chain(args, slots, bounds, device_bounds, chunk):
+    """Same FP32 SiLU convolution and state edges, BF16 Q/K/V at the FLA boundary."""
+    from rl_engine.ops.linear_attn import causal_conv1d_sequence
+
+    x, weight, history, a, b, al, bias, state = args
+    mixed, final_history = causal_conv1d_sequence(
+        x.float(), weight.float(), history.float(), slots, bounds, activation="silu"
+    )
+    out, final = fla_forward((mixed, a.float(), b.float(), al, bias, state), device_bounds, chunk)
+    return out, final_history, final
 
 
 def measure(forward, args, seeds, warmups, repeats):
@@ -193,7 +205,10 @@ def benchmark(lengths, options, chunk):
     operator = qwen4_gdn_conv_training if options.chain else qwen4_gdn
     methods = {"eager": lambda: baseline(args, lengths)}
     if chunk is not None:
-        methods["fla"] = lambda: fla_forward(args, device_bounds, chunk)
+        if options.chain:
+            methods["fla"] = lambda: fla_chain(args, slots, bounds, device_bounds, chunk)
+        else:
+            methods["fla"] = lambda: fla_forward(args, device_bounds, chunk)
     for interval in (8, 32):
         methods[f"triton_c{interval}"] = lambda interval=interval: operator(
             *args, slots, bounds, contract=C, gradient_policy=POLICY, checkpoint_interval=interval
@@ -214,18 +229,24 @@ def benchmark(lengths, options, chunk):
             times[name] = data["wall_ms"]
             row.update(data, tokens_per_second=sum(lengths) * 1000 / times[name])
             if name.startswith("triton"):
+                if chunk is not None and "fla" not in times:
+                    row["fla_comparison"] = "unavailable"
                 row["speedup_vs"] = {
                     k: v / times[name] for k, v in times.items() if k in ("eager", "fla")
                 }
             del result
         except torch.cuda.OutOfMemoryError:
-            failed = True
+            failed |= name != "fla"
             row["error"] = "CUDA out of memory"
+            row["optional_baseline"] = name == "fla"
         except (ValueError, TypeError, RuntimeError, AssertionError) as exc:
             if name != "fla":
                 raise
-            failed = True
+            row["optional_baseline"] = True
             row["error"] = repr(exc)
+        if "error" in row:
+            # Release failed method allocations after the exception traceback unwinds.
+            torch.cuda.empty_cache()
         print(json.dumps(row), flush=True)
     return failed
 
@@ -244,8 +265,6 @@ def main():
         "--quick", action="store_true", help="128 tokens only, one warmup and two samples"
     )
     options = parser.parse_args()
-    if options.chain and options.fla:
-        parser.error("--fla compares the recurrent core only")
     if options.quick:
         options.warmups, options.repeats = 1, 2
     if min(options.warmups, options.repeats) < 1:
@@ -270,6 +289,7 @@ def main():
                 capability=torch.cuda.get_device_capability(),
                 policy=POLICY,
                 seed=18,
+                convolution_seed=418 if options.chain else None,
                 options=vars(options),
                 fla=version("flash-linear-attention") if chunk else None,
             )

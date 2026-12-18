@@ -320,20 +320,18 @@ def _gate_vjp(Stats, AL, PD, PB, DA, DB, PAL, PBIAS, HV: tl.constexpr, NT: tl.co
     tl.store(PBIAS + t * HV + hv, da)
 
 
-@triton.jit
-def _parameters(PAL, PB, DAL, DBias, Bounds, Order, N, HV: tl.constexpr):
-    hv = tl.program_id(0)
-    da, db = tl.full((), 0, tl.float32), tl.full((), 0, tl.float32)
-    # Stable slot order, then logical token order within each request.
-    for i in range(N):
-        seq = tl.load(Order + i)
-        start = tl.load(Bounds + seq)
-        end = tl.load(Bounds + seq + 1)
-        for t in range(start, end):
-            da += tl.load(PAL + t * HV + hv)
-            db += tl.load(PB + t * HV + hv)
-    tl.store(DAL + hv, da)
-    tl.store(DBias + hv, db)
+def _sum_parameters(partials):
+    """Canonicalize finite per-token terms independently for each value head."""
+    # Physical slots and packed rows can both change between equivalent calls.
+    # Pair opposite ends of each sorted column before the FP32 reduction to
+    # cancel large terms early. Include an odd middle term exactly once.
+    ordered = partials.sort(dim=0).values
+    half = ordered.shape[0] // 2
+    pairs = ordered[:half] + ordered[ordered.shape[0] - half :].flip(0)
+    total = pairs.sum(dim=0)
+    if ordered.shape[0] % 2:
+        total = total + ordered[half]
+    return total
 
 
 OPTIONS = dict(num_warps=1, num_stages=3, enable_fp_fusion=False)
@@ -452,6 +450,6 @@ def backward(
             **OPTIONS,
         )
         _gate_vjp[(t, hv)](stats, al, pd, pb, da, db, pal, pbi, HV=hv, NT=nt, **OPTIONS)
-        order = torch.argsort(indices)
-        _parameters[(hv,)](pal, pbi, dal, dbias, bounds, order, indices.numel(), HV=hv, **OPTIONS)
+        dal = _sum_parameters(pal)
+        dbias = _sum_parameters(pbi)
     return dx, da, db, dal, dbias, dstate

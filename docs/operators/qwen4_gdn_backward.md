@@ -1,10 +1,106 @@
 # QW4-18 GDN backward and state gradients
 
+## CUDA review follow-up based on f66d300
+
+The forward contract is still open. The forward arithmetic is unchanged.
+The following diagnostics test two rollout candidates separately. They cannot
+establish end-to-end log probability parity.
+
+| Stage | QW4-18 | #1022 / #1023 |
+| --- | --- | --- |
+| Convolution | Widen input, history and weights before SiLU, return FP32 intermediate | Product dtype follows promoted history and weight types. BF16 history and weights round products to BF16. Output follows input dtype. |
+| Gates | log1p(exp(x)) through the cutoff | log(1 + exp(x)) at the same cutoff |
+| Q/K and scan | Grouped R32 reductions, FP fusion disabled | Single tile tl.sum with default compiler fusion settings |
+| State | FP32 bank and replay snapshots | Decode supports FP32 and BF16. Compare FP32 banks first. |
+| Rollout adapter #1121 | Calls this training forward at C=64 | Separate from native #1023 decode. It gathers live slots and casts history on cache writeback. |
+
+For example, x = -18 and A_log = 18 give CPU FP32 decay about 0.36787945
+with log1p and 1.0 with log(1 + exp). This stress case isolates cancellation.
+It is not evidence of the typical GPU error. The GPU probe sets Q/K/V to zero
+and the initial bank to ones so the first update exposes the decay directly.
+
+### Production replay qualification
+
+| Input to recurrent kernel | Geometry | Hardware and software | Backward |
+| --- | --- | --- | --- |
+| BF16 or FP32 (including the composed path) | 16 Q/K heads, 32 value heads, K=V=128 | SM90, Triton 3.4.0 | Four ordered warps, midpoint reuse for intervals >= 4 |
+| BF16 or FP32 | Any other supported geometry or hardware/software combination | Outside the row above | One warp |
+
+The original ascending-slot fold changed shared A_log and dt_bias gradients
+when equivalent requests acquired new physical slots. Sorting by packed
+position instead would make the result depend on request order. The revised
+backward sorts the finite FP32 partials in each head by value, adds opposite
+ends in pairs, reduces the pairs and adds any odd middle term once. This
+changes rounding. It adds sorting work and temporary storage proportional
+to token count times value heads. The intended guarantee is for the same
+multiset of partials on the same stack, within a single backward call.
+The probe remaps banks and cotangents together and compares in logical order.
+
+### Reproduction
+
+Use the six shared linear_attn files under rl_engine from #1023 at
+`ad404b17bf6ad560facd2f821073c828cf3c8d7b` in an isolated checkout.
+The convolution and gate kernels match #1022 at
+`d267b4db8c0c2f784cef87d326863932ade2710f` byte for byte.
+The cache model follows #1121 at `382df4eba198669c344bbe8b64a6bb180baf0a8b`.
+
+```bash
+python -m scripts.compare_qwen4_gdn_rollout
+python -m scripts.compare_qwen4_gdn_replay --fp32-trial
+python -m scripts.benchmark_qwen4_gdn_backward --fla
+python -m scripts.benchmark_qwen4_gdn_backward --chain --fla
+```
+
+The rollout diagnostic exits nonzero for any byte mismatch. Inspect the
+native prefill/decode control first, then the fixed-input recurrence, actual
+composition and cache model. The FP32 schedule trial widens the same seeded
+core tensors on the qualified SM90 stack. It measures isolated backward only.
+The FLA chain includes the same FP32 convolution, active slots and three
+cotangents. It converts Q/K/V to BF16 and transposes the recurrent bank for
+FLA. This is a performance comparison with different arithmetic. Check that
+each shape has a timed FLA row. A missing or failed optional baseline is not
+a valid speedup measurement.
+
 This branch starts QW4-18 independently from QW4-11 PR #1014. Base:
 `test-qwen4-35b-a3b` at `93384d0f5fc55a132607fee13b07d5c880edfb65`.
 The opt-in recurrent core has A40 and H100 measurements below. The composed
 convolution path passed H100 tests with both pinned providers. The training precision policy
 and integration with the upstream forward remain proposals.
+
+### H100 NVL review results
+
+Driver 595.112.07, PyTorch 2.8.0+cu129, Triton 3.4.0, FLA and fla-core
+0.6.1, transformers 5.4.0. The suite passed 312 tests with two opt-in
+cases skipped. Both passed separately. All 24 schedule comparisons for each
+of BF16 and FP32 matched the one-warp gradients byte for byte. Three slot
+remapping fixtures matched across all 11 returned outputs and gradients.
+
+Median synchronized forward plus backward wall time in ms, three warmups
+and ten samples. Packed lengths are 128 + 384 + 512 + 1024.
+
+| Path | Tokens | Eager | FLA | C=8 | C=32 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Core | 128 | 43.420 | 4.439 | 2.577 | 2.585 |
+| Core | 512 | 158.238 | 2.439 | 7.086 | 8.078 |
+| Core | 2048 | 646.698 | 3.107 | 27.309 | 31.473 |
+| Core | 4096 | 1366.283 | 3.498 | 54.282 | 62.553 |
+| Core | Packed | 651.916 | 3.600 | 22.225 | 25.791 |
+| Chain | 128 | 45.479 | 2.451 | 2.985 | 2.934 |
+| Chain | 512 | 161.927 | 3.217 | 8.077 | 9.457 |
+| Chain | 2048 | 665.920 | 4.320 | 29.749 | 35.500 |
+| Chain | 4096 | 1362.399 | 6.236 | 58.718 | 70.228 |
+| Chain | Packed | 667.679 | 3.910 | 24.403 | 28.756 |
+
+At 2048 tokens the chain peaked at 1198 MiB for C=8 and 814 MiB for C=32.
+FLA used 494.48 MiB and eager used 8760.73 MiB. FLA remains faster for
+every chain workload measured here.
+
+**Strict parity remains open.** Native #1023 prefill and decode agreed.
+For one token the training path differed from native rollout in 2102 token
+bytes and 1032196 state bytes. Feeding the same BF16 convolution result
+still left 2 token bytes and 102177 state bytes different. The GPU decay
+stress case above yielded 0.36787942 in training and 1.0 in native rollout.
+The shared forward arithmetic needs agreement before claiming parity.
 
 ## Composed training path
 
@@ -20,8 +116,7 @@ It keeps the intermediate and recurrence in FP32 and casts only the token
 result back to the activation dtype. Autograd returns leaf gradients in each
 source dtype. A native BF16 convolution intermediate produced gate-gradient
 violations in an exploratory same-source FP32 comparison. The FP32 bridge
-changes rounding and increases traffic. It takes the one-warp recurrent path.
-The BF16 core speedups below do not apply to this composition.
+changes rounding and increases traffic. It now takes the ordered schedule on the qualified stack above.
 
 The CPU tests use a one-token reference and an independent windowed FIR
 plus autograd oracle. They compare three outputs and eight gradients across
@@ -41,7 +136,7 @@ The chain benchmark uses seed 418 for convolution data and 18 for the core.
 It measures eager PyTorch and checkpoint intervals 8 and 32 with all three
 cotangents. Run separately without `--chain` for core timings and optional FLA.
 
-## Composed CUDA results
+## Historical composed CUDA results before the FP32 schedule change
 
 H100 NVL, driver 595.112.13, PyTorch 2.8.0+cu129 and Triton 3.4.0.
 The tested working tree based on ecc647b used wrapper SHA256
@@ -331,10 +426,9 @@ not a maintainer-approved extension of the existing forward contract:
 - Backward uses identity derivatives through casts (straight-through estimator).
   Recurrent cotangents and reduction partials remain FP32. Each returned gradient
   casts once to its input dtype, including state gradients.
-- CUDA accumulates FP32 A_log and dt_bias gradients in ascending state-slot
-  order, then token order within each request. This requires stable slot IDs
-  across permutations. Slot reassignment and regrouping across separate
-  backward calls remain outside this guarantee.
+- CUDA reduces A_log and dt_bias partials using the value ordering described
+  above. Regrouping contributions across separate backward calls remains
+  outside the guarantee.
 
 This policy differs from native BF16 autograd, which may round intermediate
 gradients. Tests use an independent FP32 autograd graph with explicit forward
@@ -430,7 +524,7 @@ full-model integration remain unverified.
 ## Backward schedules
 
 Run `python -m scripts.compare_qwen4_gdn_replay` on NVIDIA CUDA. The public
-operator selects the ordered four-warp schedule for BF16 activations and
+operator selects the ordered four-warp schedule for BF16 or FP32 activations and
 16/32 heads with K=V=128 on SM90 and Triton 3.4.0. Midpoint caching is
 enabled there for intervals >=4. Other configurations retain the one-warp
 baseline. The comparison reuses the same
@@ -519,7 +613,8 @@ time, CUDA-event forward and backward intervals, throughput, peak and incrementa
 PyTorch allocation, and baseline/candidate wall-time ratios. Raw samples are
 included. Timing covers the operator and autograd, including setup inside the
 wrapper. It excludes input generation and the separate numerical comparison.
-An out-of-memory row is a failed measurement and has no speedup.
+An out-of-memory row is a failed measurement and has no speedup. An optional
+FLA failure marks the comparison unavailable without failing candidate rows.
 
 ### Historical H100 NVL training validation, 2026-12-13 (before schedule selection)
 

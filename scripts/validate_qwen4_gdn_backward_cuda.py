@@ -28,8 +28,6 @@ def main():
     opts = parser.parse_args()
     if opts.long and not opts.chain:
         parser.error("--long requires --chain")
-    if opts.chain and opts.fla:
-        parser.error("--fla compares the recurrent core only")
     if not torch.cuda.is_available() or torch.version.hip is not None:
         raise SystemExit("NVIDIA CUDA is required; no qualification was performed.")
     import triton
@@ -40,6 +38,7 @@ def main():
     targets = [target]
     if opts.chain:
         targets.append("tests/reference/linear_attn/test_qwen4_gdn_chain.py")
+        targets.append("tests/reference/linear_attn/test_qwen4_gdn_review.py")
         probe = subprocess.run(
             [sys.executable, "-c", "from rl_engine.ops.linear_attn import causal_conv1d_sequence"],
             capture_output=True,
@@ -58,6 +57,8 @@ def main():
         "tests/reference/linear_attn/qwen4_gdn_oracle.py",
         "scripts/validate_qwen4_gdn_backward_cuda.py",
         "scripts/benchmark_qwen4_gdn_backward.py",
+        "scripts/compare_qwen4_gdn_rollout.py",
+        "scripts/compare_qwen4_gdn_replay.py",
         "rl_engine/backends/shared/triton/linear_attn/qwen4_gdn_backward.py",
         "rl_engine/ops/linear_attn/qwen4_gdn_backward.py",
         "rl_engine/contracts/profiles/precision/ws1.json",

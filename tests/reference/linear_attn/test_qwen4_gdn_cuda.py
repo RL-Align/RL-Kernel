@@ -31,7 +31,8 @@ def test_replay_qualification():
 
     other, _ = fixture(torch.float32, torch.float32)
     assert supports_ordered_replay(torch.bfloat16, C, (9, 0), "3.4.0")
-    assert not supports_ordered_replay(torch.float32, C, (9, 0), "3.4.0")
+    assert supports_ordered_replay(torch.float32, C, (9, 0), "3.4.0")
+    assert not supports_ordered_replay(torch.float16, C, (9, 0), "3.4.0")
     assert not supports_ordered_replay(torch.bfloat16, other, (9, 0), "3.4.0")
     assert not supports_ordered_replay(torch.bfloat16, C, (8, 0), "3.4.0")
     assert not supports_ordered_replay(torch.bfloat16, C, (9, 0), "3.5.0")
@@ -317,10 +318,11 @@ def test_cuda_small_softplus_is_not_lost():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires NVIDIA CUDA")
 @pytest.mark.parametrize("interval", [7, 8, 32])
-def test_cuda_public_backward_matches_one_warp(interval):
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_cuda_public_backward_matches_one_warp(interval, dtype):
     from rl_engine.backends.shared.triton.linear_attn import qwen4_gdn_backward as backend
 
-    c, args = fixture(torch.bfloat16, torch.float32, (16, 32, 128, 128), tokens=45)
+    c, args = fixture(dtype, torch.float32, (16, 32, 128, 128), tokens=45)
     gpu = [x.detach().cuda().requires_grad_() for x in args]
     bounds = torch.tensor([0, 0, 9, 45])
     slots = torch.tensor([1, 3, 0], device="cuda")

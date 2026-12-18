@@ -49,7 +49,7 @@ def supports_ordered_replay(dtype, contract, capability, triton_version):
     """The ordered fold matches the validated SM90 reduction tree only here."""
     c = contract
     return (
-        dtype == torch.bfloat16
+        dtype in (torch.bfloat16, torch.float32)
         and (c.num_k_heads, c.num_v_heads, c.key_dim, c.value_dim) == (16, 32, 128, 128)
         and capability == (9, 0)
         and triton_version == "3.4.0"
