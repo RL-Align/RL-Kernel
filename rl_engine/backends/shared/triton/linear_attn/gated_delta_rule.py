@@ -159,6 +159,9 @@ def launch_gated_delta_rule_recurrent(
     """
     tokens = mixed_qkv.shape[0]
     _, hv, v_dim, k_dim = state.shape
+    # The kernel reads sequence i's slot at ``indices + i``; a strided view (a
+    # column of a scheduler's slot table) would name wrong slots.
+    indices = indices.contiguous()
     sequences = indices.shape[0]
     out = torch.empty((tokens, hv, v_dim), device=mixed_qkv.device, dtype=mixed_qkv.dtype)
     state = state.contiguous()
@@ -246,6 +249,8 @@ def launch_gated_delta_rule_decode_(
     _, hv, v_dim, k_dim = state.shape
     if sequences == 0 or hv == 0:
         return out
+    # Unit stride, as in the recurrence; no copy when it already is.
+    indices = indices.contiguous()
     block_k = triton.next_power_of_2(k_dim)
     block_v = min(triton.next_power_of_2(v_dim), BLOCK_V)
     grid = (triton.cdiv(v_dim, block_v), sequences * hv)
