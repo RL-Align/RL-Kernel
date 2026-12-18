@@ -14,9 +14,10 @@ moe.inkling2_moe``, dense mode).  Backward: ``dX = dY @ W`` is row independent
 ``HiMidLoLinear``); ``dW = dY^T @ X`` reduces rows in fixed chunks summed in
 chunk order, with no atomics.  Graph capturable (no host synchronisation).
 
-Reuse: BF16-output forward and input-gradient GEMMs run on
+Reuse: on SM100, BF16-output forward and input-gradient GEMMs run on
 ``torch._grouped_mm`` with one group, which gives the Triton kernel's bits.
-The Triton kernel stays for FP32 outputs (no FP32 output in
+On SM90 they stay on the Triton kernel, which is faster there (same bits).
+The Triton kernel also stays for FP32 outputs (no FP32 output in
 ``torch._grouped_mm``) and for the weight gradient (its chunk fold is part of
 the strict gradient contract).
 
@@ -34,12 +35,13 @@ import torch
 from rl_engine.backends.shared.triton.moe import inkling2_moe as _k
 
 # The Triton kernel's id, then the library that runs the BF16-output forward
-# and input gradient (``torch._grouped_mm``, one group).  The weight gradient
-# and every FP32 output stay on the Triton kernel.
+# and input gradient on SM100 (``torch._grouped_mm``, one group).  On SM90, the
+# weight gradient and every FP32 output stay on the Triton kernel.  The bits
+# are the same on either path, so one id covers both architectures.
 FAST_LINEAR_KERNEL_ID = (
     "rl_engine.triton.inkling2_rowwise_tc_gemm"
     "[bf16-mma,fp32-acc,bm128-bk64,no-split-k;dw=row-chunks-in-order;cast-in-epilogue]"
-    "+bf16-fwd-dx=torch._grouped_mm[cutlass,no-split-k]"
+    "+bf16-fwd-dx[sm100]=torch._grouped_mm[cutlass,no-split-k]"
 )
 FAST_GEMM_KERNEL_ID = (
     "rl_engine.triton.inkling2_rowwise_tc_gemm"
@@ -47,20 +49,25 @@ FAST_GEMM_KERNEL_ID = (
 )
 
 
-# BF16-output forward and input-gradient GEMMs reuse ``torch._grouped_mm`` with
-# one group (CUTLASS grouped GEMM: no split-K, K accumulated in order, so batch
-# invariant and bitwise equal to the Triton kernel at these shapes).  It has no
-# FP32 output, so FP32 outputs and FP32 gradients use the Triton kernel.  The
-# weight gradient always uses the Triton kernel: it sums rows in >= 1024-row
-# chunks in chunk order, and that fold is part of the strict v2/v3 gradient
-# contract (``torch._grouped_mm`` reduces in one pass, other bits once M > 1024).
+# On SM100, BF16-output forward and input-gradient GEMMs reuse
+# ``torch._grouped_mm`` with one group (CUTLASS grouped GEMM: no split-K, K
+# accumulated in order, so batch invariant and bitwise equal to the Triton
+# kernel at these shapes).  On SM90 (H100) the Triton kernel is faster: the
+# reuse path took 4-34% more GPU time for dense forward + backward at 4k and
+# 16k rows (wq/wo +31-34% at 16k), so SM90 keeps the Triton kernel.  It gives
+# the same bits, and ``test_bf16_grouped_mm_reuse_matches_triton_kernel``
+# checks that on both architectures.  ``torch._grouped_mm`` has no FP32
+# output, so FP32 outputs and FP32 gradients use the Triton kernel.  The weight
+# gradient always uses the Triton kernel: it sums rows in >= 1024-row chunks in
+# chunk order, and that fold is part of the strict v2/v3 gradient contract
+# (``torch._grouped_mm`` reduces in one pass, other bits once M > 1024).
 
 
 def _one_group(m: int, device: torch.device) -> torch.Tensor:
     return torch.full((1,), m, dtype=torch.int32, device=device)
 
 
-def _use_grouped_mm(a: torch.Tensor, b: torch.Tensor, out_dtype: torch.dtype) -> bool:
+def _grouped_mm_supports(a: torch.Tensor, b: torch.Tensor, out_dtype: torch.dtype) -> bool:
     return (
         out_dtype == torch.bfloat16
         and a.dtype == torch.bfloat16
@@ -69,6 +76,25 @@ def _use_grouped_mm(a: torch.Tensor, b: torch.Tensor, out_dtype: torch.dtype) ->
         and b.shape[0] % 8 == 0
         and b.shape[1] % 8 == 0
         and a.shape[0] > 0
+    )
+
+
+def _use_grouped_mm(a: torch.Tensor, b: torch.Tensor, out_dtype: torch.dtype) -> bool:
+    # SM100 only: on SM90 the Triton kernel is faster (see the comment above).
+    return _grouped_mm_supports(a, b, out_dtype) and _k._is_sm100(a.device)
+
+
+def _grouped_mm_forward(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    return torch._grouped_mm(
+        x.contiguous(), weight.t().unsqueeze(0), offs=_one_group(x.shape[0], x.device)
+    )
+
+
+def _grouped_mm_input_grad(grad: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    return torch._grouped_mm(
+        grad.contiguous(),
+        weight.contiguous().unsqueeze(0),
+        offs=_one_group(grad.shape[0], grad.device),
     )
 
 
@@ -96,9 +122,7 @@ def _tma_ready(t: torch.Tensor) -> torch.Tensor:
 
 def _forward(x: torch.Tensor, weight: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
     if _use_grouped_mm(x, weight, out_dtype):
-        return torch._grouped_mm(
-            x.contiguous(), weight.t().unsqueeze(0), offs=_one_group(x.shape[0], x.device)
-        )
+        return _grouped_mm_forward(x, weight)
     return _triton_forward(x, weight, out_dtype)
 
 
@@ -115,11 +139,7 @@ def _triton_forward(x: torch.Tensor, weight: torch.Tensor, out_dtype: torch.dtyp
 
 def _input_grad(grad: torch.Tensor, weight: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     if _use_grouped_mm(grad, weight, dtype):
-        return torch._grouped_mm(
-            grad.contiguous(),
-            weight.contiguous().unsqueeze(0),
-            offs=_one_group(grad.shape[0], grad.device),
-        )
+        return _grouped_mm_input_grad(grad, weight)
     return _triton_input_grad(grad, weight, dtype)
 
 
