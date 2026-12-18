@@ -64,11 +64,6 @@ def _load_fa4_cute_module() -> tuple[Any, Callable[..., Any], str, str]:
     )
 
 
-def _load_fa4_cute_op() -> tuple[Callable[..., Any], str, str]:
-    _, op, package_version, api_source = _load_fa4_cute_module()
-    return op, package_version, api_source
-
-
 @lru_cache(maxsize=8)
 def _accepts_keyword(op: Callable[..., Any], name: str) -> bool:
     try:

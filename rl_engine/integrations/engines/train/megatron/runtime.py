@@ -1227,7 +1227,8 @@ def _patch_strict_attention_projections(
         **kwargs: Any,
     ) -> torch.Tensor:
         if hasattr(instance, _STRICT_ATTENTION_PROJECTION_MARKER):
-            return deterministic_output_projection(instance, input, weight)
+            output = deterministic_output_projection(instance, input, weight)
+            return _add_optional_bias(output, _normalize_optional_bias(kwargs.get("bias")))
         return row_forward_impl(instance, input, weight, *args, **kwargs)
 
     _patch_attribute(self_attention_cls, _STRICT_ATTENTION_PATCH_MARKER, attention_init)

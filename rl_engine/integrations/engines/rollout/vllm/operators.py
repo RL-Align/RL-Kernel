@@ -1088,6 +1088,9 @@ class VllmAttentionOperator:
                     "cp_rank": self._pcp.rank,
                     "tp_world_size": tp_world,
                     "runtime_platform": runtime_platform,
+                    "deterministic_projection": self._deterministic_projection_provenance(
+                        runtime_platform
+                    ),
                     "kv_storage": "token_sharded",
                     "attention_queries": "disjoint_cp_partitions",
                     "attention_merge": "rank_ordered_output_gather_no_reduction",

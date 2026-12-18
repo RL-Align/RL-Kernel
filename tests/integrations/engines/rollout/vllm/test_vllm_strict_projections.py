@@ -529,3 +529,53 @@ def test_persisted_readback_flushes_verified_projection_counts_after_two_attenti
         assert strict_readiness_issues(second) == []
     finally:
         clear_active_integration("vllm")
+
+
+def test_pcp_phase_records_deterministic_projection_and_gates_strict_readiness(monkeypatch):
+    from rl_engine.integrations.common.readiness import strict_readiness_issues
+    from rl_engine.integrations.engines.rollout.vllm import operators as framework_operators
+
+    stats = {
+        "bound_projections": {"qkv": 0, "o_proj": 0},
+        "executed_projections": {"qkv": 0, "o_proj": 0},
+    }
+
+    class FakeHandle:
+        provenance: dict[str, object] = {}
+
+        def get(self, tensor, *, topology):
+            del tensor, topology
+            return SimpleNamespace(bind_accelerator_runtime=lambda *_args, **_kwargs: object())
+
+    monkeypatch.setattr(framework_operators, "_require_attention_accelerator", lambda _t: "cuda")
+    monkeypatch.setattr(framework_operators, "_vllm_tp_coordinates", lambda: (1, 0, None))
+
+    op = VllmAttentionOperator(handle=FakeHandle(), projection_stats=lambda: dict(stats))
+    op._pcp = SimpleNamespace(
+        world=2,
+        rank=0,
+        forward=lambda _rt, _impl, _q, out, *_args: out,
+    )
+    query = torch.zeros(1, 2, 8, dtype=torch.bfloat16)
+    kv_cache = torch.zeros(2, 1, 4, 16, dtype=torch.bfloat16)
+    metadata = SimpleNamespace(
+        block_table=torch.tensor([[0]], dtype=torch.int32),
+        num_actual_tokens=1,
+    )
+    impl = SimpleNamespace(head_size=8, num_heads=2, num_kv_heads=1)
+
+    op(impl, object(), query, query, query, kv_cache, metadata)
+
+    plan = IntegrationPlan.from_case_ids(attention="R/R", ffn="P/P", logp="P/P")
+    integration = VllmIntegration(plan, rl_kernel_operators={"attention": op})
+    integration.record_installed_hook("attention", "fake.attn")
+    integration.record_execution("attention", op, call_count=1)
+
+    pcp_det_proj = op.provenance["execution"]["deterministic_projection"]
+    assert pcp_det_proj["bound_projections"] == {"qkv": 0, "o_proj": 0}
+    assert pcp_det_proj["executed_projections"] == {"qkv": 0, "o_proj": 0}
+    assert strict_readiness_issues(integration.readback())
+
+    stats["bound_projections"] = {"qkv": 1, "o_proj": 1}
+    stats["executed_projections"] = {"qkv": 1, "o_proj": 1}
+    assert strict_readiness_issues(integration.readback()) == []

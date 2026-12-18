@@ -233,6 +233,57 @@ def test_strict_attention_projection_bias(monkeypatch, projection, bias_kind, re
         assert proj_bias is None
 
 
+@pytest.mark.parametrize("bias_kind", ["none", "empty", "nonempty"])
+def test_strict_attention_row_forward_impl_preserves_bias(monkeypatch, bias_kind):
+    monkeypatch.setenv("RL_KERNEL_STRICT_CANONICAL_TP", "2")
+    monkeypatch.setattr(megatron_runtime, "_tp_world_size", lambda group: group.size())
+    group = SimpleNamespace(size=lambda: 2)
+
+    class Linear:
+        def __init__(self, width):
+            self.weight = torch.arange(width * 2, dtype=torch.bfloat16).reshape(width, 2)
+            self.bias = {
+                "none": None,
+                "empty": torch.empty(0),
+                "nonempty": torch.arange(1, width + 1, dtype=torch.float32),
+            }[bias_kind]
+            self.tp_group = group
+            self.input_is_parallel = True
+
+        def _forward_impl(self, *_args, **_kwargs):
+            pytest.fail("strict projection must bypass native GEMM")
+
+    class ColumnLinear(Linear):
+        pass
+
+    class RowLinear(Linear):
+        pass
+
+    class SelfAttention:
+        def __init__(self):
+            self.linear_qkv = ColumnLinear(3)
+            self.linear_proj = RowLinear(4)
+
+    _patch_strict_attention_projections(
+        self_attention_cls=SelfAttention,
+        column_linear_cls=ColumnLinear,
+        row_linear_cls=RowLinear,
+        det_gemm=lambda lhs, rhs: lhs @ rhs,
+        copy_to_tp=lambda value: value,
+        reduce_from_tp=lambda value: value,
+    )
+    proj = SelfAttention().linear_proj
+    hidden = torch.tensor([[1, 2], [2, 1]], dtype=torch.bfloat16)
+    expected = hidden @ proj.weight.T
+    if bias_kind == "nonempty":
+        expected = (expected + proj.bias).to(hidden.dtype)
+
+    output = proj._forward_impl(hidden, proj.weight, bias=proj.bias)
+
+    assert output.dtype == torch.bfloat16
+    torch.testing.assert_close(output, expected)
+
+
 def test_strict_logp_patch_is_skipped_when_megatron_lacks_the_module():
     """megatron-core 0.19 has no fused LM-head path, so there is nothing to patch.
 
