@@ -1,0 +1,4 @@
+Evidence bundle verified
+ValueError: Evidence bundle contents or metadata changed
+ValueError: Missing artifact: reports/kimi-k31-h100/performance/raw.json
+Evidence bundle verified
