@@ -217,7 +217,7 @@ def test_ambiguous_workload_declarations_are_rejected():
     desc = catalog.backend_descriptor("selected_logprob", "rlkernel.reference_logp")
     aliases = {"gpu": {}, "cuda": {}}
     invalid = {"cpu": {"shapes": ((True, 2, 17),)}}
-    with pytest.raises(ValueError, match="cuda"):
+    with pytest.raises(ValueError, match="duplicate validated_workloads device 'cuda'"):
         replace(desc, determinism_or_alignment_properties={"validated_workloads": aliases})
     with pytest.raises(ValueError, match="shapes"):
         replace(desc, determinism_or_alignment_properties={"validated_workloads": invalid})

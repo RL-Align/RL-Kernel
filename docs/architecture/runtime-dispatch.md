@@ -51,12 +51,15 @@ resolution = kernel_registry.semantic.session().resolve(
 
 Declare each device once under `validated_workloads`. The registry treats `gpu` and
 `cuda` as the same device. Shapes and expert counts match as whole, ordered tuples.
+An undeclared optional dimension accepts only `None`. A concrete value such as
+`speculative_draft_len=0` requires an explicit match or a wildcard (`*` or `any`).
 If a backend constrains an optional dimension, its domain must allow `None` for a
 request that omits it. A budget requires a known workspace bound at or below the
 limit. Rejections appear in `OperatorResolutionError.trace.capability_decisions`.
 
-Reference LogP covers contiguous CPU and CUDA inputs. Direct lookup checks the
-execution target. The selector also checks the `train`, `prefill` and `decode` tags.
+Reference LogP covers contiguous CPU and CUDA inputs. The `train`, `prefill` and
+`decode` tags record validation coverage for phase-aware selection. Direct lookup
+checks the execution target and does not enforce phase tags.
 The static bound covers four FP32 buffers at the largest declared shape, including
 backward. It overestimates smaller inputs and excludes caller-owned inputs and
 allocator overhead. ROCm, Ascend, sharded vocabularies and speculative decoding
