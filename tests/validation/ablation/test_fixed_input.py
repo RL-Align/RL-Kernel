@@ -37,10 +37,7 @@ from rl_engine.validation.ablation.fixed_input import (
     load_fixed_input,
 )
 from rl_engine.validation.cross_config.artifacts import ArtifactError, ArtifactStore
-from rl_engine.validation.cross_config.schema import (
-    CanonicalScoringBatch,
-    SemanticIdentitySpec,
-)
+from rl_engine.validation.cross_config.schema import CanonicalScoringBatch, SemanticIdentitySpec
 
 
 def _identity(token_offset: int = 0, *, position_ids: bool = False) -> SemanticIdentitySpec:

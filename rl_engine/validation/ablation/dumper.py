@@ -14,10 +14,7 @@ from typing import Any, Mapping, Optional, Sequence
 
 import torch
 
-from rl_engine.validation.ablation._common import (
-    SUPPORTED_SCORE_DTYPES,
-    read_json_object,
-)
+from rl_engine.validation.ablation._common import SUPPORTED_SCORE_DTYPES, read_json_object
 from rl_engine.validation.ablation.fixed_input import (
     SUPPORTED_PROBABILITY_DEFINITIONS,
     FixedInputError,
@@ -31,10 +28,7 @@ from rl_engine.validation.ablation.fixed_input import (
 )
 from rl_engine.validation.cross_config._json import strict_json_loads
 from rl_engine.validation.cross_config.artifacts import ArtifactStore
-from rl_engine.validation.cross_config.schema import (
-    CanonicalScoringBatch,
-    SemanticIdentitySpec,
-)
+from rl_engine.validation.cross_config.schema import CanonicalScoringBatch, SemanticIdentitySpec
 
 __all__ = [
     "CAUSAL_ALIGNMENT_CONVENTION",

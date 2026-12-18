@@ -25,11 +25,7 @@ from dataclasses import dataclass
 from typing import Any, Mapping
 
 from rl_engine.integrations.common.layout import CANONICAL_TP_ENV, CANONICAL_VOCAB_ENV
-from rl_engine.runtime.consistency import (
-    ConsistencyMode,
-    ConsistencySelection,
-    resolve_consistency,
-)
+from rl_engine.runtime.consistency import ConsistencyMode, ConsistencySelection, resolve_consistency
 from rl_engine.runtime.plan import IntegrationPlan
 
 NUMERICS_BACKEND_NAME = "rl_kernel"
@@ -146,9 +142,7 @@ class ArealConfig:
 
     def __post_init__(self) -> None:
         """Resolve the selection once so ``mode`` and ``selection`` cannot disagree."""
-        resolved = (
-            self.selection if self.selection is not None else resolve_consistency(self.mode)
-        )
+        resolved = self.selection if self.selection is not None else resolve_consistency(self.mode)
         if resolved.mode.value != self.mode:
             raise ValueError(
                 f"{MODE_FIELD}={self.mode!r} does not match the selection mode "
