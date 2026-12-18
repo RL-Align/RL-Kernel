@@ -104,6 +104,7 @@ def test_execution_command_requires_explicit_optimizer_and_three_updates(tmp_pat
         load_profile("M2F-1"), checkpoint="/model path", train="/train", validation="/val"
     )
     kwargs = dict(
+        rl_kernel_commit="a" * 40,
         node_ips=["node0", "node1"],
         ray_address="auto",
         output=tmp_path,
@@ -441,16 +442,87 @@ def test_checkpoint_identity_is_read_from_the_two_lock_files(tmp_path):
 def test_receipts_without_recording_need_no_recording_files(tmp_path, name):
     root = build_receipts(tmp_path, name, with_recording=False)
     assert not list(root.glob("hbm-*")) and not list(root.glob("v*-generate"))
-    assert verify_run(root)["effective_updates"] == 3
+    report = verify_run(root)
+    assert report["effective_updates"] == 3 and "hbm_samples" not in report
 
 
-def test_recording_run_without_its_files_fails(tmp_path):
+def test_recording_run_without_hbm_samples_still_gets_its_report_and_says_so(tmp_path):
     root = build_receipts(tmp_path, "M2F-1", with_recording=True)
     launch = json.loads((root / "launch.json").read_text())
     assert launch["record_raw_data"] is True
+    assert verify_run(root)["hbm_samples"] == dict(status="VERIFIED")
     (root / "hbm-node0.jsonl").unlink()
-    with pytest.raises(ValueError, match="HBM"):
-        verify_run(root)
+    report = verify_run(root)
+    assert report["status"] == "RECEIPTS_VERIFIED"
+    assert report["hbm_samples"] == dict(status="MISSING", reason="hbm-node0.jsonl is absent")
+
+
+@pytest.mark.parametrize(
+    "content, status, reason",
+    [
+        (None, "MISSING", "is absent"),
+        ("", "MISSING", "has no records"),
+        ("\n \n", "MISSING", "has no records"),
+        ("null\n", "INVALID", "not a JSON object"),
+        ("[]\n", "INVALID", "not a JSON object"),
+        ("3\n", "INVALID", "not a JSON object"),
+        ("{not json\n", "INVALID", "unreadable"),
+        ('{"error": "sampler failed"}\n', "INVALID", "error record"),
+        ('{"phases": null}\n', "INVALID", "phase names"),
+        ('{"phases": {"actor-rank0": "actor_idle"}}\nnull\n', "INVALID", "not a JSON object"),
+    ],
+)
+def test_hbm_sample_files_are_reported_as_missing_or_invalid_and_never_stop_the_report(
+    tmp_path, content, status, reason
+):
+    root = build_receipts(tmp_path, "M2F-1", with_recording=True)
+    path = root / "hbm-node1.jsonl"
+    path.unlink()
+    if content is not None:
+        path.write_text(content)
+    report = verify_run(root)
+    assert report["status"] == "RECEIPTS_VERIFIED"
+    assert report["hbm_samples"]["status"] == status and reason in report["hbm_samples"]["reason"]
+
+
+def test_an_hbm_sample_file_that_cannot_be_read_is_invalid(tmp_path, monkeypatch):
+    root = build_receipts(tmp_path, "M2F-1", with_recording=True)
+    read_text = type(root).read_text
+
+    def refuse(path, *args, **kwargs):
+        if path.name == "hbm-node1.jsonl":
+            raise PermissionError(13, "Permission denied")
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(type(root), "read_text", refuse)
+    report = verify_run(root)
+    assert report["status"] == "RECEIPTS_VERIFIED"
+    assert report["hbm_samples"]["status"] == "INVALID" and "PermissionError" in report["hbm_samples"]["reason"]
+
+
+def test_missing_and_invalid_hbm_samples_do_not_hide_each_other(tmp_path):
+    root = build_receipts(tmp_path, "M2F-1", with_recording=True)
+    (root / "hbm-node0.jsonl").unlink()
+    (root / "hbm-node1.jsonl").write_text("null\n")
+    hbm = verify_run(root)["hbm_samples"]
+    assert hbm["status"] == "INVALID" and "hbm-node0.jsonl is absent" in hbm["reason"]
+
+
+def test_decay_style_and_data_order_are_chosen_by_the_run_not_by_the_config():
+    plan = launch_plan(load_profile("M2F-1"), checkpoint="/c", train="/t", validation="/v")
+    kwargs = dict(
+        rl_kernel_commit="a" * 40,
+        node_ips=["a", "b"],
+        ray_address="x:1",
+        output=__import__("pathlib").Path("/o"),
+        steps=3,
+        learning_rate=1e-4,
+        weight_decay=0.0,
+    )
+    default = m2f1_arguments(plan, **kwargs)
+    assert not any(a.startswith(("data.shuffle", "actor_rollout_ref.actor.optim.lr_decay_style")) for a in default)
+    chosen = m2f1_arguments(plan, lr_decay_style="linear", fixed_data_order=True, **kwargs)
+    assert 'actor_rollout_ref.actor.optim.lr_decay_style="linear"' in chosen and "data.shuffle=false" in chosen
 
 
 def test_recording_flag_selects_manager_and_environment():
@@ -458,6 +530,7 @@ def test_recording_flag_selects_manager_and_environment():
         load_profile("M2F-2"), checkpoint="/c", train="/t", validation="/v"
     )
     kwargs = dict(
+        rl_kernel_commit="a" * 40,
         node_ips=["a", "b"],
         ray_address="x:1",
         output=__import__("pathlib").Path("/o"),
@@ -548,11 +621,12 @@ def test_recorded_seeds_must_match_the_launch_mode(tmp_path):
         verify_run(root)
 
 
-def test_hbm_samples_must_name_the_phase(tmp_path):
+def test_hbm_samples_without_phase_names_are_reported_not_fatal(tmp_path):
     root = build_receipts(tmp_path, "M2F-1")
     (root / "hbm-node1.jsonl").write_text(json.dumps(dict(t_epoch=1.0, phases={}, gpus=[])) + "\n")
-    with pytest.raises(ValueError, match="phase names"):
-        verify_run(root)
+    report = verify_run(root)
+    assert report["status"] == "RECEIPTS_VERIFIED"
+    assert report["hbm_samples"]["status"] == "INVALID" and "phase names" in report["hbm_samples"]["reason"]
 
 
 def test_seed_is_a_function_of_dataset_index_and_replicate_only(tmp_path):
@@ -633,6 +707,7 @@ def test_missing_gradient_hashes_fail_a_recording_run(tmp_path):
 def test_order_switch_selects_the_replay_buffer_and_environment():
     plan = launch_plan(load_profile("M2F-1"), checkpoint="/c", train="/t", validation="/v")
     kwargs = dict(
+        rl_kernel_commit="a" * 40,
         node_ips=["a", "b"], ray_address="x:1", output=__import__("pathlib").Path("/o"),
         steps=3, learning_rate=1e-4, weight_decay=0.0,
     )

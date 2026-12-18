@@ -124,7 +124,50 @@ def test_replay_buffer_orders_the_batch_by_dataset_index(monkeypatch):
         monkeypatch.setattr(tq, "kv_batch_get", kv_batch_get)
         buffer = object.__new__(module.OrderedReplayBuffer)
         batch = buffer._materialize_batch("train", [], {})
-        by_uid = {k.rsplit("_", 2)[0]: p for p, k in ((p, f"{u}_0_0") for p, u in enumerate([]))}
         outputs.append([(index[k.rsplit("_", 2)[0]], split_sample_key(k)[1]) for k in batch.keys])
         assert len(batch.tags) == len(batch.keys)
     assert outputs[0] == outputs[1] == sorted(outputs[0])
+
+
+@pytest.mark.parametrize("session_as_tensor", [True, False])
+def test_rows_with_equal_tokens_are_ordered_by_sample_identity_whatever_the_incoming_order(session_as_tensor):
+    from itertools import permutations
+
+    from tensordict import NonTensorData, NonTensorStack, TensorDict
+
+    from rl_engine.integrations.orchestrators.verl.batch_order import canonical_batch, sample_identities
+
+    samples = [
+        ([5, 6, 7], ("uuid-b", 1)),
+        ([5, 6, 7], ("uuid-a", 3)),
+        ([5, 6, 7], ("uuid-a", 0)),
+        ([1, 2], ("uuid-c", 0)),
+    ]
+    payload = {identity: float(position) for position, (_, identity) in enumerate(samples)}
+
+    def batch(order):
+        sessions = [identity[1] for _, identity in order]
+        return TensorDict(
+            dict(
+                input_ids=torch.nested.as_nested_tensor([torch.tensor(row) for row, _ in order], layout=torch.jagged),
+                index=NonTensorStack(*[NonTensorData(identity[0]) for _, identity in order]),
+                session_id=torch.tensor(sessions)
+                if session_as_tensor
+                else NonTensorStack(*[NonTensorData(s) for s in sessions]),
+                advantages=torch.tensor([payload[identity] for _, identity in order]),
+            ),
+            batch_size=[len(order)],
+        )
+
+    orders = set()
+    for permutation in permutations(samples):
+        ordered = canonical_batch(batch(permutation))
+        identities = sample_identities(ordered)
+        orders.add(tuple(identities))
+        assert ordered["advantages"].tolist() == [payload[identity] for identity in identities]
+    assert orders == {(("uuid-c", 0), ("uuid-a", 0), ("uuid-a", 3), ("uuid-b", 1))}
+
+
+def test_equal_rows_without_sample_columns_keep_their_incoming_order():
+    assert canonical_row_order([[3], [3], [1]]) == [2, 0, 1]
+    assert canonical_row_order([[3], [3], [1]], tie_keys=[("b", 0), ("a", 0), ("c", 0)]) == [2, 1, 0]

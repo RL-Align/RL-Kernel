@@ -318,3 +318,63 @@ def test_refuses_forward_only_and_unsupported_megatron_features():
         )
 
 
+def _fake_verl_megatron_engine(monkeypatch, getter):
+    """verl.workers.engine.megatron.transformer_impl with the module-level schedule getter the hook wraps."""
+    import sys
+    import types
+
+    names = (
+        "verl",
+        "verl.workers",
+        "verl.workers.engine",
+        "verl.workers.engine.megatron",
+        "verl.workers.engine.megatron.transformer_impl",
+    )
+    modules = {name: types.ModuleType(name) for name in names}
+    for parent, child in zip(names, names[1:]):
+        setattr(modules[parent], child.rsplit(".", 1)[1], modules[child])
+    modules[names[-1]].get_forward_backward_func = getter
+    for name, module in modules.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    return modules[names[-1]]
+
+
+def test_the_hook_selects_the_schedule_only_inside_the_dsv4_actor_scope(monkeypatch):
+    from rl_engine.integrations.orchestrators.verl import schedule_hook
+
+    def megatron_schedule(*args, **kwargs):
+        return "megatron"
+
+    impl = _fake_verl_megatron_engine(monkeypatch, lambda: megatron_schedule)
+    monkeypatch.setattr(
+        pipeline_schedule, "forward_backward_one_microbatch_in_flight", lambda *args, **kwargs: "one microbatch"
+    )
+    pp2 = SimpleNamespace(pipeline_model_parallel_size=2, virtual_pipeline_model_parallel_size=None)
+    assert schedule_hook.install_one_microbatch_in_flight(pp2)
+    # Another Megatron engine in the same process keeps Megatron's own schedule.
+    assert impl.get_forward_backward_func() is megatron_schedule
+    with schedule_hook.one_microbatch_in_flight():
+        inside = impl.get_forward_backward_func()
+        assert inside(forward_only=False) == "one microbatch"
+        assert inside(forward_only=True) == "megatron"
+        seen = []
+        thread = threading.Thread(target=lambda: seen.append(impl.get_forward_backward_func()))
+        thread.start()
+        thread.join()
+        assert seen == [megatron_schedule]
+    assert impl.get_forward_backward_func() is megatron_schedule
+    wrapped = impl.get_forward_backward_func
+    assert schedule_hook.install_one_microbatch_in_flight(pp2) and impl.get_forward_backward_func is wrapped
+
+
+@pytest.mark.parametrize("pipeline, virtual", [(1, None), (2, 2), (4, 3)])
+def test_the_hook_leaves_the_layouts_it_does_not_cover_alone(monkeypatch, pipeline, virtual):
+    from rl_engine.integrations.orchestrators.verl import schedule_hook
+
+    def getter():
+        return None
+
+    impl = _fake_verl_megatron_engine(monkeypatch, getter)
+    layout = SimpleNamespace(pipeline_model_parallel_size=pipeline, virtual_pipeline_model_parallel_size=virtual)
+    assert not schedule_hook.install_one_microbatch_in_flight(layout)
+    assert impl.get_forward_backward_func is getter

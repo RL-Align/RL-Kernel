@@ -8,11 +8,20 @@ sequences.
 `pipeline_schedule.py` is the schedule of the DSV4 verl branch, which keeps the same layout
 (PP2, EP8, dense DP8) inside memory; it runs the same per-microbatch forward and backward calls in the
 same order and only changes how forwards and backwards interleave on the stages other than the last.
+
+The getter is a module attribute, so it is wrapped once per process. The wrapper returns the one-microbatch
+schedule only while `one_microbatch_in_flight()` is active in the calling context, which the DSV4 actor's
+forward_backward_batch opens; every other Megatron engine in the process gets Megatron's own schedule.
 """
+
+import contextlib
+import contextvars
+
+_SELECTED = contextvars.ContextVar("rlk_one_microbatch_in_flight", default=False)
 
 
 def install_one_microbatch_in_flight(engine_config):
-    """Replace the schedule getter in verl's Megatron engine for training passes of a PP>=2 non-interleaved layout."""
+    """Prepare verl's getter for a PP>=2 non-interleaved layout and return whether this layout uses the schedule."""
     pipeline = getattr(engine_config, "pipeline_model_parallel_size", 1)
     virtual = getattr(engine_config, "virtual_pipeline_model_parallel_size", None)
     if pipeline < 2 or virtual not in (None, 1):
@@ -27,6 +36,8 @@ def install_one_microbatch_in_flight(engine_config):
 
     def get_forward_backward_func():
         megatron_schedule = current()
+        if not _SELECTED.get():
+            return megatron_schedule
 
         def schedule(*args, **kwargs):
             if kwargs.get("forward_only"):
@@ -38,3 +49,13 @@ def install_one_microbatch_in_flight(engine_config):
     get_forward_backward_func._rlk_one_microbatch_in_flight = True
     transformer_impl.get_forward_backward_func = get_forward_backward_func
     return True
+
+
+@contextlib.contextmanager
+def one_microbatch_in_flight(selected=True):
+    """Within this context (and no other) verl's getter returns the one-microbatch schedule for training passes."""
+    token = _SELECTED.set(selected)
+    try:
+        yield
+    finally:
+        _SELECTED.reset(token)

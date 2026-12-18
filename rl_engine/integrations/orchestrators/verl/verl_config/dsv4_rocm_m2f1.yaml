@@ -16,7 +16,7 @@ actor_rollout_ref:
       clip_grad: 1.0
       optimizer: adam
       betas: [0.9, 0.999]
-      lr_decay_style: linear
+      lr_decay_style: constant
       total_training_steps: ${trainer.total_training_steps}
     megatron:
       tensor_model_parallel_size: 1
@@ -48,6 +48,8 @@ ray_kwargs:
         RLK_PLUGIN_PER_REQUEST_SEED: ???
         RLK_PLUGIN_DETERMINISTIC_ORDER: ???
         RLK_PLUGIN_OUTPUT: ???
+        RL_KERNEL_COMMIT: ???
+        VERL_FILE_LOGGER_PATH: ???
         RLK_DSV4_PP_SPLIT: "22,21"
 
 trainer:
@@ -58,6 +60,3 @@ trainer:
   test_freq: -1
   val_before_train: false
   total_training_steps: 3
-
-data:
-  shuffle: false

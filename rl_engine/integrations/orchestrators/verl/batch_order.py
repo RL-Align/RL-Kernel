@@ -37,9 +37,37 @@ def canonical_key_order(keys, dataset_index):
     )
 
 
-def canonical_row_order(rows):
-    """Positions that sort token rows lexicographically; equal rows keep their incoming order."""
-    return sorted(range(len(rows)), key=lambda i: tuple(rows[i]))
+def canonical_row_order(rows, tie_keys=None):
+    """Positions that sort token rows lexicographically.
+
+    Rows with equal tokens are ordered by ``tie_keys`` (their stable sample identities); without ``tie_keys`` they
+    keep their incoming order, which is the order the driver happened to produce.
+    """
+    if tie_keys is None:
+        return sorted(range(len(rows)), key=lambda i: tuple(rows[i]))
+    return sorted(range(len(rows)), key=lambda i: (tuple(rows[i]), tie_keys[i]))
+
+
+def sample_identities(data):
+    """(dataset index as text, replicate number) of every row, or None when the batch carries no such columns.
+
+    The pair names the sample in every run and layout (``generated_batches.sample_key`` joins the same two values).
+    """
+    names = {str(name) for name in data.keys()}
+    if not {"index", "session_id"} <= names:
+        return None
+
+    def plain(column):
+        return [v.item() if isinstance(v, torch.Tensor) else v for v in list(column)]
+
+    return [(str(i), int(s)) for i, s in zip(plain(data["index"]), plain(data["session_id"]), strict=True)]
+
+
+def canonical_batch(data):
+    """``data`` with its rows in token order, ties between equal rows broken by sample identity."""
+    rows = [row.tolist() for row in data["input_ids"].detach().cpu().unbind()]
+    order = canonical_row_order(rows, sample_identities(data))
+    return data if order == list(range(len(rows))) else reorder_tensordict(data, order)
 
 
 def reorder_tensordict(data, order):

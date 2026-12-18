@@ -14,6 +14,7 @@ import torch
 
 from .m2f1 import reconcile_visible_devices
 from .native_engine import RLKNativeMcoreEngineConfig, RLKNativeMegatronEngine
+from .schedule_hook import one_microbatch_in_flight
 
 # native_engine installs the pinned process-local import adapters first.
 from verl.workers.engine.base import EngineRegistry  # noqa: E402
@@ -148,7 +149,7 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
 
         from .schedule_hook import install_one_microbatch_in_flight
 
-        install_one_microbatch_in_flight(self.engine_config)
+        self._rlk_one_microbatch = install_one_microbatch_in_flight(self.engine_config)
         super().initialize()
         self._rlk_checkpoint_identity = checkpoint_identity(self.model_config.local_path)
         for model in self._rlk_models:
@@ -215,6 +216,10 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
         )
 
     def forward_backward_batch(self, data, loss_function=None, forward_only=False):
+        with one_microbatch_in_flight(getattr(self, "_rlk_one_microbatch", False)):
+            return self._rlk_forward_backward_batch(data, loss_function, forward_only)
+
+    def _rlk_forward_backward_batch(self, data, loss_function=None, forward_only=False):
         from .m2f1 import deterministic_order, enabled, recording, strict_response_parity
 
         if not enabled() or (forward_only and not recording()):
@@ -280,11 +285,9 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
     @staticmethod
     def _rlk_ordered(data):
         """Rows in token order, so the micro-batch order does not depend on how the driver ordered the batch."""
-        from .batch_order import canonical_row_order, reorder_tensordict
+        from .batch_order import canonical_batch
 
-        rows = [row.detach().cpu().tolist() for row in data["input_ids"].unbind()]
-        order = canonical_row_order(rows)
-        return data if order == list(range(len(rows))) else reorder_tensordict(data, order)
+        return canonical_batch(data)
 
     def _rlk_record_micro_batch_order(self, data):
         """Raw sample keys of every row this rank processes, in the order of its micro-batches."""
@@ -292,14 +295,11 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
 
         from .generated_batches import sample_key
 
-        present = sorted(str(name) for name in data.keys())
-        keys = None
-        if "index" in present and "session_id" in present:
-            def plain(column):
-                return [v.item() if isinstance(v, torch.Tensor) else v for v in list(column)]
+        from .batch_order import sample_identities
 
-            index, session = plain(data["index"]), plain(data["session_id"])
-            keys = [sample_key(i, s) for i, s in zip(index, session, strict=True)]
+        present = sorted(str(name) for name in data.keys())
+        identities = sample_identities(data)
+        keys = None if identities is None else [sample_key(i, s) for i, s in identities]
         self._rlk_order_calls = getattr(self, "_rlk_order_calls", [])
         self._rlk_order_calls.append(
             dict(sample_keys=keys, fields_present=present, rows=int(data["input_ids"].size(0)))

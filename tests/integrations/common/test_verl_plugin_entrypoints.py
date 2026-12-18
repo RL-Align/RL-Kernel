@@ -421,6 +421,108 @@ def test_real_m2f1_hydra_configuration_requires_runtime_values(tmp_path, monkeyp
     assert env["RL_KERNEL_COMMIT"] == "a" * 40
 
 
+def test_real_m2f1_hydra_configuration_takes_decay_style_and_data_order_from_the_run(tmp_path):
+    pytest.importorskip("verl")
+    from hydra import compose, initialize_config_module
+
+    plan = launch_plan(load_profile("M2F-1"), checkpoint="/model", train="/train", validation="/val")
+    kwargs = dict(
+        rl_kernel_commit="a" * 40,
+        node_ips=["node0", "node1"],
+        ray_address="auto",
+        output=tmp_path,
+        steps=3,
+        learning_rate=1e-4,
+        weight_decay=0.0,
+    )
+    with initialize_config_module(
+        config_module="rl_engine.integrations.orchestrators.verl.verl_config", version_base=None
+    ):
+        default = compose(config_name="dsv4_rocm_m2f1", overrides=m2f1_arguments(plan, **kwargs)[7:])
+        chosen = compose(
+            config_name="dsv4_rocm_m2f1",
+            overrides=m2f1_arguments(plan, lr_decay_style="linear", fixed_data_order=True, **kwargs)[7:],
+        )
+    assert default.actor_rollout_ref.actor.optim.lr_decay_style == "constant" and default.data.shuffle
+    assert chosen.actor_rollout_ref.actor.optim.lr_decay_style == "linear" and chosen.data.shuffle is False
+
+
+def recipe_run_plugin_arguments(output):
+    """The argument list of the Recipe's run_plugin.sh, which passes no lock files."""
+    return [
+        "plugin_launch", "--profile", "M2F-1", "--checkpoint", "/model", "--train", "/train",
+        "--validation", "/val", "--node-ips", "10.0.0.1,10.0.0.2", "--ray-address", "10.0.0.1:6379",
+        "--output", str(output), "--steps", "3", "--learning-rate", "1e-4", "--weight-decay", "0.0",
+    ]
+
+
+def test_recipe_run_plugin_arguments_launch_and_ray_gets_the_resolved_values(tmp_path, monkeypatch):
+    from rl_engine.integrations.orchestrators.verl import plugin_launch
+
+    output = tmp_path / "run"
+    monkeypatch.setenv("RL_KERNEL_COMMIT", "b" * 40)
+    monkeypatch.setattr(sys, "argv", recipe_run_plugin_arguments(output))
+    monkeypatch.setattr(plugin_launch, "runtime_preflight", lambda *arguments: dict(runtime="double"))
+    launched = {}
+    monkeypatch.setattr(
+        plugin_launch.subprocess,
+        "run",
+        lambda command, env: launched.update(command=command) or types.SimpleNamespace(returncode=1),
+    )
+    assert plugin_launch.main() == 1
+    assert json.loads((output / "launch.json").read_text())["checkpoint_identity"] is None
+    prefix = "ray_kwargs.ray_init.runtime_env.env_vars."
+    assert prefix + 'RL_KERNEL_COMMIT="' + "b" * 40 + '"' in launched["command"]
+    assert prefix + f'VERL_FILE_LOGGER_PATH="{output}/metrics.jsonl"' in launched["command"]
+
+
+def test_lock_files_come_in_a_pair(tmp_path, monkeypatch):
+    from rl_engine.integrations.orchestrators.verl import plugin_launch
+
+    monkeypatch.setenv("RL_KERNEL_COMMIT", "b" * 40)
+    monkeypatch.setattr(
+        sys, "argv", recipe_run_plugin_arguments(tmp_path / "run") + ["--sources-lock", "/sources.lock.json"]
+    )
+    with pytest.raises(SystemExit):
+        plugin_launch.main()
+    assert not (tmp_path / "run").exists()
+
+
+def test_the_commit_passed_to_ray_defaults_to_the_environment_and_must_be_a_full_commit(tmp_path, monkeypatch):
+    plan = launch_plan(load_profile("M2F-1"), checkpoint="/model", train="/train", validation="/val")
+    kwargs = dict(
+        node_ips=["node0", "node1"], ray_address="auto", output=tmp_path, steps=3, learning_rate=1e-4, weight_decay=0.0
+    )
+    key = "ray_kwargs.ray_init.runtime_env.env_vars.RL_KERNEL_COMMIT="
+    monkeypatch.setenv("RL_KERNEL_COMMIT", "c" * 40)
+    assert key + '"' + "c" * 40 + '"' in m2f1_arguments(plan, **kwargs)
+    assert key + '"' + "d" * 40 + '"' in m2f1_arguments(plan, rl_kernel_commit="d" * 40, **kwargs)
+    for bad in ("", "e" * 39, "F" * 40):
+        with pytest.raises(ValueError, match="RL_KERNEL_COMMIT"):
+            m2f1_arguments(plan, rl_kernel_commit=bad, **kwargs)
+    monkeypatch.delenv("RL_KERNEL_COMMIT")
+    with pytest.raises(ValueError, match="RL_KERNEL_COMMIT"):
+        m2f1_arguments(plan, **kwargs)
+
+
+def test_the_dsv4_actor_opens_the_one_microbatch_scope_only_for_its_own_passes(plugin, monkeypatch):
+    module, _ = plugin
+    from rl_engine.integrations.orchestrators.verl import schedule_hook
+
+    seen = []
+    monkeypatch.setattr(
+        module.DSV4ROCmEngine,
+        "_rlk_forward_backward_batch",
+        lambda self, data, loss_function, forward_only: seen.append(schedule_hook._SELECTED.get()),
+    )
+    engine = object.__new__(module.DSV4ROCmEngine)
+    engine._rlk_one_microbatch = True
+    engine.forward_backward_batch(None)
+    engine._rlk_one_microbatch = False
+    engine.forward_backward_batch(None)
+    assert seen == [True, False] and not schedule_hook._SELECTED.get()
+
+
 def test_worker_extension_import_version_and_failed_update(monkeypatch):
     from tests.integrations.common.test_verl_plugin_weights import CHECKPOINT, Wrapper, stream
 

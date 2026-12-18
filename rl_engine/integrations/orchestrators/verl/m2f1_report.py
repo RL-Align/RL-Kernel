@@ -101,12 +101,38 @@ def validate_raw_records(root, profile, version, last_stage_ranks, seeded=True, 
             raise ValueError(f"missing update-forward tensors on rank {rank}")
 
 
-def validate_hbm_samples(root, node_ips):
+def hbm_samples_status(root, node_ips):
+    """VERIFIED, MISSING or INVALID for the HBM sampler's files, one ``hbm-<node ip>.jsonl`` per node.
+
+    MISSING: a file is absent or has no records. INVALID: a file cannot be read, a record is not a JSON object,
+    a record carries an error, or no record names a phase. INVALID wins over MISSING. This never raises: the sampler
+    is a debug aid and its files must not decide whether a finished run gets its report.
+    """
+    missing, invalid = [], []
     for ip in node_ips:
         path = root / f"hbm-{ip}.jsonl"
-        lines = [json.loads(line) for line in path.read_text().splitlines()] if path.is_file() else []
-        if not lines or any("error" in line for line in lines) or not any(line["phases"] for line in lines):
-            raise ValueError(f"HBM samples missing, unreadable or without phase names: {path.name}")
+        try:
+            if not path.is_file():
+                missing.append(f"{path.name} is absent")
+                continue
+            lines = [line for line in path.read_text().splitlines() if line.strip()]
+            records = [json.loads(line) for line in lines]
+        except (OSError, ValueError) as error:
+            invalid.append(f"{path.name} is unreadable: {type(error).__name__}: {error}")
+            continue
+        if not records:
+            missing.append(f"{path.name} has no records")
+        elif not all(isinstance(record, dict) for record in records):
+            invalid.append(f"{path.name} has a record that is not a JSON object")
+        elif any("error" in record for record in records):
+            invalid.append(f"{path.name} has an error record")
+        elif not any(record.get("phases") for record in records):
+            invalid.append(f"{path.name} has no record with phase names")
+    if invalid:
+        return dict(status="INVALID", reason="; ".join(invalid + missing))
+    if missing:
+        return dict(status="MISSING", reason="; ".join(missing))
+    return dict(status="VERIFIED")
 
 
 def verify_run(directory, *, warmup=0, measured=3):
@@ -208,10 +234,9 @@ def verify_run(directory, *, warmup=0, measured=3):
                 peak_allocated_bytes=max(peaks),
             )
         )
-    if record:
-        validate_hbm_samples(root, launch["node_ips"])
+    hbm = hbm_samples_status(root, launch["node_ips"]) if record else None
     selected = summaries[warmup : warmup + measured]
-    return dict(
+    report = dict(
         status="RECEIPTS_VERIFIED",
         effective_updates=steps,
         mismatch_count=0,
@@ -222,6 +247,9 @@ def verify_run(directory, *, warmup=0, measured=3):
         amd_historical_comparison="NOT_RUN: matched AMD run artifacts unavailable",
         note="Receipt consistency checks; retain native logs and review on AMD hardware.",
     )
+    if hbm is not None:
+        report["hbm_samples"] = hbm
+    return report
 
 
 def main():
