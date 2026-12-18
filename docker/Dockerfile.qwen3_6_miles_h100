@@ -1,0 +1,116 @@
+# docker/Dockerfile.qwen3_6_miles_h100
+# build: docker build -f docker/Dockerfile.qwen3_6_miles_h100 -t <registry>/rl-kernel-ci:qwen3_6_miles_h100 .
+#
+# Task 3 (RFC #642) H100 overlay: reproduces the validated
+# ngc-pytorch:25.06-cu12.9-py3.12-ubuntu24.04 worker environment on top of the
+# public NGC image. Every pin below is recorded with its verified provenance in
+# configs/hardware/qwen3_6_miles_h100.json. The native rl_engine._C extension is
+# NOT built here: docker build runs without a GPU, so tools/build_h100_ext.sh
+# runs on the H100 worker at container start (see CMD).
+
+FROM nvcr.io/nvidia/pytorch:25.06-cu12.9-py3.12-ubuntu24.04
+# The CCI worker pulls the same tag from the private mirror
+# registry.cn-sh-01g.sensecore.cn/lepton-trainingjob/ngc-pytorch:25.06-cu12.9-py3.12-ubuntu24.04.
+# validation_container_digest: UNVERIFIED - pending worker-side `crictl inspecti`
+# of that mirror tag; the private registry times out from the dev environment,
+# so no digest may be recorded here or in the manifest yet.
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends git patch \
+ && rm -rf /var/lib/apt/lists/*
+
+# Miles Python environment at the layout tools/build_h100_ext.sh expects
+# (${PWD}/venv/miles), stacked over the NGC system torch via --system-site-packages.
+WORKDIR /opt/rl-kernel
+RUN python -m venv --system-site-packages venv/miles
+ENV VIRTUAL_ENV=/opt/rl-kernel/venv/miles \
+    PATH="/opt/rl-kernel/venv/miles/bin:$PATH"
+
+# Miles training/rollout stack (revisions per the manifest).
+RUN pip install --no-cache-dir \
+      "sglang==0.5.22" \
+      --hash=sha256:3505e3744366201296f94d244b3e7d3b0bb91b69726dc15e994070adb338ea2f \
+      --hash=sha256:b3b44ba7c15a655ad26e457f72a8d78fc7951693290e9e783ded7d4527c57d57 \
+ && pip install --no-cache-dir \
+      "megatron-core==0.19.0" \
+      "humming-kernels[cu13]==0.1.12" \
+      "miles @ git+https://github.com/radixark/miles.git@65feb4a616bd935890cdac6ca06b1dca5cee28dd"
+
+# Transformer Engine 2.17.0+miles (radixark/miles-wheels, cu130-torch214-x86_64).
+# Verify each SHA-256 before installing; the digests were confirmed against the
+# GitHub release assets and the worker-side re-uploads in /root/wheels.
+RUN mkdir -p /tmp/te-wheels && cd /tmp/te-wheels \
+ && curl -fLsS --remove-on-error -O \
+      "https://github.com/radixark/miles-wheels/releases/download/cu130-torch214-x86_64/transformer_engine-2.17.0+miles-py3-none-any.whl" \
+ && curl -fLsS --remove-on-error -O \
+      "https://github.com/radixark/miles-wheels/releases/download/cu130-torch214-x86_64/transformer_engine_cu13-2.17.0+miles-py3-none-manylinux_2_28_x86_64.whl" \
+ && curl -fLsS --remove-on-error -O \
+      "https://github.com/radixark/miles-wheels/releases/download/cu130-torch214-x86_64/transformer_engine_torch-2.17.0+miles-cp312-cp312-linux_x86_64.whl" \
+ && printf '%s  %s\n' \
+      "2181038a48b318b8391d7611623144e22dcddcd9fcb5208a4874cdcff35fe7ee  transformer_engine-2.17.0+miles-py3-none-any.whl" \
+      "4a833aebdb3a543b2f7e3d12a1ddf4b45133f551b719ecd1d19b25f94deae1a2  transformer_engine_cu13-2.17.0+miles-py3-none-manylinux_2_28_x86_64.whl" \
+      "bbc1e17e063d2488837e69b85ee31127fa18d4baacd4bd8afcb652f9c6bd54bb  transformer_engine_torch-2.17.0+miles-cp312-cp312-linux_x86_64.whl" \
+      | sha256sum -c - \
+ && pip install --no-cache-dir transformer_engine-*.whl \
+ && cd / && rm -rf /tmp/te-wheels
+
+# FLA 0.5.2 + the KDA next-power-of-2 hoist (upstream fix
+# https://github.com/fla-org/flash-linear-attention/pull/1108, not in 0.5.2).
+# Same application pattern as the miles docker/Dockerfile: patch the installed
+# bytes on top of the wheel.
+COPY docker/patch/fla_kda_hoist_next_power_of_2.patch /tmp/fla_kda_hoist_next_power_of_2.patch
+RUN pip install --no-cache-dir "flash-linear-attention==0.5.2" "fla-core==0.5.2" \
+ && FLA_DIR=$(python -c 'import importlib.util; print(importlib.util.find_spec("fla").submodule_search_locations[0])') \
+ && patch --fuzz=0 -p1 -d "$FLA_DIR" < /tmp/fla_kda_hoist_next_power_of_2.patch \
+ && rm /tmp/fla_kda_hoist_next_power_of_2.patch
+
+# fake_int4_quant_cuda 0.0.0 (radixark/miles-wheels; digest verified identical to
+# the worker-side /root/wheels re-upload).
+RUN mkdir -p /tmp/fake-int4 && cd /tmp/fake-int4 \
+ && curl -fLsS --remove-on-error -O \
+      "https://github.com/radixark/miles-wheels/releases/download/cu130-torch214-x86_64/fake_int4_quant_cuda-0.0.0-cp312-cp312-linux_x86_64.whl" \
+ && printf '%s  %s\n' \
+      "c6abc77d1f13f08e527e781c32d7d3c985a534fdee1f1a15ebf587e1f80ef29a  fake_int4_quant_cuda-0.0.0-cp312-cp312-linux_x86_64.whl" \
+      | sha256sum -c - \
+ && pip install --no-cache-dir fake_int4_quant_cuda-*.whl \
+ && cd / && rm -rf /tmp/fake-int4
+
+# CUDA 13.0 build toolchain re-pin, AFTER humming-kernels[cu13]==0.1.12: it pulls
+# nvidia-cuda-nvcc without an upper pin (13.5.37 was observed on the pod), while
+# torch 2.14.1+cu130 ships nvidia-cuda-runtime==13.0.96 / nvidia-cuda-nvrtc==13.0.88.
+# With nvcc 13.0.88 matching nvidia-cuda-cccl==13.0.85, CCCL's toolkit
+# compatibility check passes unaided, so -DCCCL_DISABLE_CTK_COMPATIBILITY_CHECK=1
+# is no longer needed. nvcc 13.0.88 compiling <cuda/barrier> with -std=c++20 for
+# sm_90a was verified locally (compile only); the sm_90a link and the ci_smoke.py
+# rerun wait on the live H100 pod.
+RUN pip install --no-cache-dir --force-reinstall \
+      "nvidia-cuda-nvcc==13.0.88" \
+      "nvidia-cuda-nvrtc==13.0.88" \
+      "nvidia-cuda-crt==13.0.88" \
+      "nvidia-nvvm==13.0.88" \
+      "nvidia-cuda-cccl==13.0.85"
+
+# sglang-router 0.3.2 from PyPI (hash-pinned x86_64/aarch64). The validated pod
+# instead installed a radixark/miles-wheels re-upload
+# (sglang_router-0.3.2-cp38-abi3-manylinux_2_39_x86_64.whl,
+# sha256 3517563eacb5a8be833f7673c440eeaa795990e50f6fbd99588a7050103a3105)
+# whose bytes DIFFER from the /root/wheels copy used on the pod
+# (sha256 905677d2038b20e6b888e81e9371edc06201f993cd5c03b95cbd3c9b902e5ef2);
+# re-verify worker-side before swapping it in here.
+RUN pip install --no-cache-dir \
+      "sglang-router==0.3.2" \
+      --hash=sha256:ba5a24951e5e0357fe390782fcd1abd861448a87216832dbf2e501a1dd1548eb \
+      --hash=sha256:40a10f3817b80377c2ceb326b625f24bd06eb97426e5044de722295ec7fa79c0
+
+# Worker-side-only wheel with no public index: sglang-kernel 0.4.9+cu130.
+# Overlay it on the pod after recording its SHA-256 in the manifest, e.g.
+#   pip install /root/wheels/sglang_kernel-0.4.9+cu130-cp310-abi3-manylinux2014_x86_64.whl
+
+COPY tools/build_h100_ext.sh tools/build_h100_ext.sh
+
+# Worker runtime: build the native extension for the H100 (cuda-compat-13-0
+# 580.95.05 is downloaded and SHA-256-verified by the script only on driver
+# branches below 580), then run the smoke check against sm_90.
+CMD ["bash", "-c", "source tools/build_h100_ext.sh && python tools/checks/ci_smoke.py --miles --expect-sm 90"]
