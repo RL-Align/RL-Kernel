@@ -644,3 +644,27 @@ def test_order_switch_selects_the_replay_buffer_and_environment():
     assert 'trainer.v1.sampler.custom_sampler.path="pkg://rl_engine.integrations.orchestrators.verl.ordered_replay_buffer"' in on
     assert 'trainer.v1.sampler.custom_sampler.name="OrderedReplayBuffer"' in on
     assert not any("custom_sampler" in a for a in off)
+
+
+@pytest.mark.parametrize("manager_name", ["SeededAgentLoopManager", "RecordingAgentLoopManager"])
+def test_worker_class_of_each_manager_constructs_as_a_ray_actor(manager_name):
+    """The manager passes its worker class to ray.remote; construction must reach verl's base constructor.
+
+    The base constructor then fails on the missing config, which proves the super() chain
+    (worker -> AgentLoopWorkerTQ -> AgentLoopWorker) ran inside a real Ray actor process. This does not
+    construct a working worker (no tokenizer, model config or servers) and uses no GPU.
+    """
+    pytest.importorskip("verl")
+    ray = pytest.importorskip("ray")
+    from rl_engine.integrations.orchestrators.verl import recording
+
+    worker = ray.remote(getattr(recording, manager_name).worker_class)
+    ray.init(num_cpus=2, include_dashboard=False, logging_level="ERROR", ignore_reinit_error=True)
+    try:
+        handle = worker.remote(None, None, None, None)
+        with pytest.raises(ray.exceptions.RayActorError) as error:
+            ray.get(handle.__ray_ready__.remote())
+    finally:
+        ray.shutdown()
+    text = str(error.value)
+    assert "actor_rollout_ref" in text and "super(type, obj)" not in text

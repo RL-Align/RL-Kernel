@@ -29,6 +29,13 @@ _SERVED = contextvars.ContextVar("rlk_served_servers", default=None)
 class SeededAgentLoopWorker(_WORKER_BASE):
     """Only adds the per-request seed to the sampling parameters; nothing is recorded or synchronised."""
 
+    def __init__(self, *args, **kwargs):
+        # Ray pickles the wrappers it puts around an actor class's methods by value. The inherited
+        # AgentLoopWorkerTQ.__init__ cannot be looked up by import (the module name is the Ray actor class), so
+        # it would be copied together with its own class cell and its zero-argument super() would no longer
+        # match the worker's class. A method defined here is pickled by reference.
+        super().__init__(*args, **kwargs)
+
     async def _run_agent_loop(self, sampling_params, trajectory, *, agent_name, trace=True, **kwargs):
         if not trajectory["validate"] and per_request_seed_enabled():
             seed = request_seed(kwargs["index"], kwargs["session_id"])
