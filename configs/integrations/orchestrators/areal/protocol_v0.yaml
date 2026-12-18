@@ -1,0 +1,310 @@
+# SPDX-License-Identifier: Apache-2.0
+# Training-quality protocol for the AReaL x RL-Kernel pilots and full comparison
+# (RL-Align/RL-Kernel#872, task 16). Human-readable version:
+# docs/integrations/orchestrators/areal/training_protocol.md
+#
+# Status: proposal for maintainer review. Values are fixed before the pilots
+# start; any later change bumps protocol_version and is listed in `changelog`.
+# Scores are fractions in [0, 1]; margins are absolute score differences.
+# Validate with:
+#   python -m rl_engine.integrations.orchestrators.areal.experiments.protocol \
+#     configs/integrations/orchestrators/areal/protocol_v0.yaml
+
+schema_version: rlkernel.areal.training_protocol.v0
+protocol_id: areal-dense-v0
+protocol_version: 0.1.0
+status: proposal
+roadmap: RL-Align/RL-Kernel#872
+changelog:
+  - version: 0.1.0
+    change: initial proposal (task 16)
+
+model:
+  name: Qwen/Qwen3-8B-Base
+  dtype: bfloat16
+  chat_template: none  # plain-text DAPO prompt; no thinking tags
+
+hardware:
+  gpu: H100
+  nodes: 2
+  gpus_per_node: 4
+  rollout_backend: vllm:d1p1t4
+  train_backend: megatron:d1p1t4
+  cuda_graph_mode: FULL_DECODE_ONLY  # both arms; round-1 setting
+
+data:
+  train:
+    name: DAPO-Math-17k
+    hf_repo: BytedTsinghua-SIA/DAPO-Math-17k
+    prepare_script: rl_engine/integrations/orchestrators/vime/experiments/dense/prepare_dapo_data.py
+    dedup_key: extra_info.index
+    decontaminate_against: [aime2024, math500]
+    decontamination: normalized_problem_text_exact_or_13gram
+    # 13-grams found in this many training prompts or more are stock competition
+    # phrasing ("... relatively prime positive integers find m n"), not leakage;
+    # they are ignored. Exact matches are always removed.
+    decontamination_ignore_grams_in_min_prompts: 20
+  prompt_template: dapo_answer_line  # "... The last line of your response should be of the form Answer: $Answer"
+  prompt_suffix: "\n\n"  # appended to the DAPO user content; no chat template
+  max_prompt_tokens: 1024
+  reward:
+    grader: dapo_answer_line_v1  # train reward: DAPO answer line, normalized exact match
+    correct: 1.0
+    incorrect: -1.0
+
+training:
+  # AReaL config keys (the seed comes from the phase), rendered verbatim by the task-17 launcher for every arm
+  # before the arm's own overrides. Sources: DAPO (arXiv 2503.14476, Sec. 3-4),
+  # AReaL examples/cpu_staged_offload/dapo-math_grpo_cpu_staged.yaml and
+  # examples/math/boba_grpo.yaml at areal-project/AReaL@b7ae403.
+  areal_overrides:
+    train_dataset.batch_size: 32
+    train_dataset.shuffle: true
+    gconfig.n_samples: 8
+    gconfig.max_new_tokens: 8192
+    gconfig.temperature: 1.0
+    gconfig.top_p: 1.0
+    gconfig.greedy: false
+    actor.optimizer.type: adam
+    actor.optimizer.lr: 1.0e-6
+    actor.optimizer.weight_decay: 0.1
+    actor.optimizer.beta1: 0.9
+    actor.optimizer.beta2: 0.98
+    actor.optimizer.eps: 1.0e-8
+    actor.optimizer.lr_scheduler_type: constant
+    actor.optimizer.warmup_steps: 10
+    actor.optimizer.gradient_clipping: 1.0
+    actor.ppo_n_minibatches: 4
+    actor.eps_clip: 0.2
+    actor.eps_clip_higher: 0.28
+    actor.kl_ctl: 0.0
+    actor.overlong_reward_penalty: true
+    actor.overlong_tokens: 1024
+    actor.overlong_penalty_factor: 1.0
+    actor.reward_norm.mean_level: group
+    actor.reward_norm.std_level: group
+    actor.adv_norm.mean_level: batch
+    actor.adv_norm.std_level: batch
+    actor.recompute_logprob: true
+    actor.temperature: 1.0
+    rollout.max_head_offpolicyness: 1
+  dynamic_sampling: false  # fixed effective batch is a matched control
+  derived:
+    responses_per_step: 256  # batch_size * n_samples
+
+evaluation:
+  engine: native_vllm_fixed  # same engine, revision and hardware for every arm
+  mode: offline_checkpoints
+  hardware_fixed_per_comparison: true
+  eval_at_step_0: true
+  cadence_steps: 10
+  seed: 0
+  grader:
+    id: dapo_answer_line_math_verify_v1
+    extraction: dapo_answer_line_v1  # same answer-line extraction as the train reward
+    equivalence: math-verify==0.8.0  # pinned by AReaL; correct if exact OR equivalent
+    also_report: dapo_answer_line_v1  # strict score, reported alongside
+  sampling:
+    temperature: 1.0
+    top_p: 0.7
+    max_new_tokens: 8192
+  benchmarks:
+    - id: math500
+      hf_repo: HuggingFaceH4/MATH-500
+      split: test
+      problems: 500
+      samples_per_problem: 4
+      metric: avg_at_n
+      role: primary
+    - id: aime2024
+      hf_repo: Maxwell-Jia/AIME_2024
+      split: train
+      problems: 30
+      samples_per_problem: 32
+      metric: avg_at_n
+      role: secondary
+    - id: gsm8k
+      hf_repo: openai/gsm8k
+      split: test
+      problems: 1319
+      samples_per_problem: 1
+      metric: avg_at_n
+      role: smoke
+
+targets:
+  primary_benchmark: math500
+  rule: fraction_of_b0_gain
+  fraction_of_b0_gain: 0.8
+  baseline_arm: B0
+  final_window_evals: 3
+  min_b0_gain:
+    math500: 0.05
+    aime2024: 0.033
+  freeze_after: pilot_a_b0  # frozen targets are written into `frozen_targets`
+  frozen_targets: {}  # filled with numbers before the full comparison starts
+
+score_margin:
+  math500: 0.02
+  aime2024: 0.033
+
+time_to_target:
+  consecutive_evals: 3
+  # From launch (startup included) to the end of the step, minus in-run eval and
+  # checkpoint-save time (AReaL timeperf/eval + timeperf/save).
+  clock: launch_to_step_end_minus_eval_and_save
+  gpu_hours: gpus_times_wall_clock
+  censored_if_not_reached: true
+
+arms:
+  B0:
+    description: Native AReaL with fused native kernels
+    consistency_mode: "off"
+    fused_native_kernels: true
+    role: baseline
+    areal_overrides:
+      actor.use_decoupled_loss: false
+      actor.rejection_sampling: null
+  B0+:
+    description: Native + decoupled loss with a truncated behavior weight (TIS)
+    consistency_mode: "off"
+    fused_native_kernels: true
+    role: correction_baseline
+    areal_overrides:
+      actor.use_decoupled_loss: true
+      actor.prox_logp_method: recompute
+      actor.rejection_sampling:
+        level: token
+        action: clamp
+        metric: ratio
+        upper: 2.0
+  B1:
+    description: RL-Kernel strict, all Dense groups on both sides
+    consistency_mode: strict
+    groups: [G1, G2, G3, G4, G5]
+    fused_native_kernels: true  # ops outside the RL-Kernel set stay native and fused
+    role: candidate
+    areal_overrides:
+      actor.use_decoupled_loss: false
+      actor.rejection_sampling: null
+  B2:
+    description: RL-Kernel relaxed with the provisional preset from task 14
+    consistency_mode: relaxed
+    preset: relaxed-dense-v0
+    fused_native_kernels: true  # native groups keep their fused kernels
+    role: candidate
+    areal_overrides:
+      actor.use_decoupled_loss: false
+      actor.rejection_sampling: null
+
+phases:
+  pilot_a:
+    arms: [B0, B1]
+    rollout_mode: async
+    steps: 300
+    seeds: [1]
+  pilot_b:
+    arms: [B2]
+    rollout_mode: async
+    steps: 300
+    seeds: [1]
+    requires: [relaxed-dense-v0]
+  full_async:
+    arms: [B0, B0+, selected]
+    rollout_mode: async
+    steps: 300
+    seeds: [1, 2, 3]
+    paired: true
+  full_sync_control:
+    arms: [B0, selected]
+    rollout_mode: sync
+    steps: 150
+    seeds: [1]
+    areal_overrides:
+      rollout.max_head_offpolicyness: 0
+
+prototype_cost:
+  source: H100 2x4 re-run 2026-11-29 (hihaluemen/RL-Kernel#1), GSM8K, 10 steps
+  baseline: native fused RoPE, CUDA graphs
+  strict_vs_fused_native:
+    sync_step_time: 1.19   # 26.16 s / 21.98 s
+    sync_train_time: 1.27  # 6.85 s / 5.41 s
+    async_step_time: 1.27  # 20.90 s / 16.52 s
+
+pilot_decision:
+  faster_time_ratio: 0.95   # arm time-to-target / B0 time-to-target
+  fewer_steps_ratio: 0.90   # arm steps-to-target / B0 steps-to-target
+  outcomes:
+    - id: confirm_arm
+      when: within_margin and faster_in_time
+      next: confirm the arm with multiple seeds (task 20); finalize presets
+    - id: confirm_relaxed_first
+      when: strict fewer_steps and not faster_in_time; relaxed faster_in_time
+      next: confirm relaxed first; strict stays the reference
+    - id: optimize_strict_first
+      when: some arm fewer_steps; no arm faster_in_time
+      next: prioritize task 22, then confirm
+    - id: no_gain
+      when: no arm faster_in_time, or every arm outside margin
+      next: small multi-seed check (seeds 2, 3) before concluding
+
+success:
+  # Full comparison only; all three conditions must hold for an arm.
+  non_inferiority:
+    statistic: mean_over_seeds_of_paired_final_window_difference
+    min_difference: -score_margin
+    worst_seed_min_difference_factor: 2.0  # no seed below -2 * margin
+  faster:
+    statistic: geometric_mean_over_seeds_of_paired_time_to_target_ratio
+    max_ratio: 0.95
+    min_faster_seeds: 2
+    censored_arm_seed: slower
+    censored_b0_seed_only: faster
+    both_censored: excluded_and_reported
+  reach:
+    min_seeds_reached: same_as_B0
+  fewer_steps_alone_sufficient: false
+
+budget_rules:
+  calibration:  # before pilot a; counts for nothing else
+    arm: B0
+    steps: 20
+    seed: 1
+    max_projected_hours: 16
+    fallback_max_new_tokens: 6144  # applied as the next minor version before any pilot run
+  extend_full_if_b0_target_after_fraction: 0.8
+  extended_full_steps: 500
+  checkpoint_keep_every_steps: 50  # plus the final one; others deleted after eval
+
+controls:
+  matched:
+    - checkpoint
+    - data_order_and_split
+    - reward_and_grader
+    - algorithm_and_hyperparameters
+    - rollout_and_eval_sampling
+    - optimizer
+    - effective_batch
+    - staleness_setting
+    - hardware_and_layout
+    - software_revisions
+    - cuda_graph_mode
+  realized_staleness:
+    report: [lag0_fraction, lag1_fraction, lag2plus_fraction, mean_lag, max_lag]
+    confound_flag_lag0_fraction_diff: 0.10
+  rerun_policy: one rerun per failed run with the same seed; both runs reported
+
+stability:
+  events:
+    - non_finite_loss_or_grad
+    - grad_norm_spike_10x_median_of_previous_20
+    - entropy_below_10pct_of_step_1
+    - train_accuracy_drop_0.2_over_10_steps
+    - crash_or_restart
+
+reporting:
+  axes: [steps, generated_tokens, wall_clock, gpu_hours]
+  per_eval: [score, std_over_samples, mean_response_tokens, truncation_rate]
+  per_step: [train_reward, entropy, grad_norm, clip_fraction, behavior_weight_clamp_fraction,
+             same_version_mismatch_rate, ratio_deviation_numeric, ratio_deviation_policy_lag,
+             step_time, rollout_time, train_time, recompute_time, weight_update_time]
+  keep_non_reaching_runs: true

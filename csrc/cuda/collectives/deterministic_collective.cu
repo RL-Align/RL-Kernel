@@ -40,6 +40,17 @@ constexpr int64_t kSingleBlockFastPathMaxBytes = 256 * 1024;
 // canonical result, while leaving true large transfers on the established
 // parallel path.
 constexpr int64_t kOwnerReduceMaxBytes = 4 * 1024 * 1024;
+// Large fused all-reduces default to the two-shot schedule on TP >= 4, where
+// it halves the remote reads of the one-shot schedule (2 (W - 1) / W instead
+// of W - 1 payloads per rank). Below this size its extra handshake (about
+// 20 us) costs more than the saved bandwidth: on 4 x B200 the schedules tie at
+// 8 MiB and two-shot wins from 16 MiB (1.63x at 128 MiB). TP 2 reads the same
+// bytes either way.
+constexpr int64_t kTwoShotDefaultMinBytes = 8 * 1024 * 1024;
+constexpr int kTwoShotDefaultMinWorldSize = 4;
+// Byte offset of the per-rank "reduced" sequence in the frame-0 header
+// (stage, done and fused-next sequences occupy the first three words).
+constexpr int64_t kReducedSequenceOffsetBytes = 3 * sizeof(uint64_t);
 
 struct PeerPointers {
   const void* values[kMaxDeterministicWorldSize];
@@ -1137,6 +1148,41 @@ void launch_reduce_scatter_fast(
   }
 }
 
+// Two-shot gather: element range [peer * slice, (peer + 1) * slice) of the
+// result lives, already reduced, at the same offset of that peer's payload.
+// Pure data movement, so the gathered bytes equal the owner's reduced bytes.
+__global__ void two_shot_gather_kernel(
+    PeerPointers peers,
+    uint8_t* output,
+    int64_t slice_bytes,
+    int64_t total_bytes,
+    int world_size) {
+  const int64_t thread_index =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  const bool vectorized =
+      ((reinterpret_cast<uintptr_t>(output) | static_cast<uintptr_t>(slice_bytes)) & 15u) == 0u;
+  for (int peer = 0; peer < world_size; ++peer) {
+    const int64_t begin = static_cast<int64_t>(peer) * slice_bytes;
+    if (begin >= total_bytes) break;
+    const int64_t end = std::min<int64_t>(total_bytes, begin + slice_bytes);
+    const auto* source = static_cast<const uint8_t*>(peers.values[peer]);
+    int64_t scalar_begin = begin;
+    if (vectorized) {
+      const int64_t vectors = (end - begin) / 16;
+      const auto* source_vectors = reinterpret_cast<const uint4*>(source + begin);
+      auto* output_vectors = reinterpret_cast<uint4*>(output + begin);
+      for (int64_t index = thread_index; index < vectors; index += stride) {
+        output_vectors[index] = source_vectors[index];
+      }
+      scalar_begin = begin + vectors * 16;
+    }
+    for (int64_t index = scalar_begin + thread_index; index < end; index += stride) {
+      output[index] = source[index];
+    }
+  }
+}
+
 __global__ void deterministic_all_gather_kernel(
     PeerPointers peers,
     uint8_t* output,
@@ -1197,6 +1243,9 @@ class DeterministicCollectiveState {
       peers_.values[peer] = nullptr;
       peers_.stage_sequences[peer] = nullptr;
       peers_.done_sequences[peer] = nullptr;
+      reduced_peers_.values[peer] = nullptr;
+      reduced_peers_.stage_sequences[peer] = nullptr;
+      reduced_peers_.done_sequences[peer] = nullptr;
       for (int slot = 0; slot < kFusedStagingSlots; ++slot) {
         fused_peer_slots_.slots[slot].values[peer] = nullptr;
         fused_peer_slots_.slots[slot].stage_sequences[peer] = nullptr;
@@ -1240,6 +1289,12 @@ class DeterministicCollectiveState {
         peers_.done_sequences[peer] =
             reinterpret_cast<const uint64_t*>(bytes + sizeof(uint64_t));
         peers_.values[peer] = bytes + kSequenceHeaderBytes;
+        // The two-shot waits reuse the stage-wait kernel with the "reduced"
+        // header word in place of the stage sequence.
+        reduced_peers_.values[peer] = peers_.values[peer];
+        reduced_peers_.stage_sequences[peer] = reinterpret_cast<const uint64_t*>(
+            bytes + kReducedSequenceOffsetBytes);
+        reduced_peers_.done_sequences[peer] = peers_.done_sequences[peer];
         for (int slot = 0; slot < kFusedStagingSlots; ++slot) {
           auto* frame = bytes + (slot + 1) * frame_bytes_;
           fused_peer_slots_.slots[slot].stage_sequences[peer] =
@@ -1256,6 +1311,11 @@ class DeterministicCollectiveState {
           reinterpret_cast<uint64_t*>(local_bytes + sizeof(uint64_t));
       local_fused_sequence_ =
           reinterpret_cast<uint64_t*>(local_bytes + 2 * sizeof(uint64_t));
+      local_reduced_sequence_ =
+          reinterpret_cast<uint64_t*>(local_bytes + kReducedSequenceOffsetBytes);
+      two_shot_min_bytes_ = world_size_ >= kTwoShotDefaultMinWorldSize
+          ? kTwoShotDefaultMinBytes
+          : -1;
 
     } catch (...) {
       close_imports();
@@ -1630,7 +1690,104 @@ class DeterministicCollectiveState {
     }
 
     stage(input, stream);
+    if (use_two_shot(input_bytes)) {
+      two_shot_all_reduce(output, stream);
+      return;
+    }
     all_reduce(output, stream, /*allow_owner_path=*/false);
+  }
+
+  // Negative disables the two-shot schedule; otherwise large fused
+  // all-reduces of at least this many bytes use it on TP >= 2.
+  void set_two_shot_min_bytes(int64_t min_bytes) { two_shot_min_bytes_ = min_bytes; }
+
+  int64_t two_shot_min_bytes() const { return two_shot_min_bytes_; }
+
+  bool use_two_shot(int64_t input_bytes) const {
+    return world_size_ >= 2 && two_shot_min_bytes_ >= 0 &&
+        input_bytes > kSingleBlockFastPathMaxBytes && input_bytes >= two_shot_min_bytes_;
+  }
+
+  // Reduce-scatter then all-gather over the staged payloads. Every element
+  // is still evaluated exactly once by the same fixed tree (with the same
+  // vector/scalar split, because slices start on 16-byte boundaries), so the
+  // result is bitwise identical to the one-shot schedule; only the rank that
+  // evaluates each element changes. Each rank writes its reduced slice over
+  // its own staged slice, which no peer reads during the reduce phase.
+  void two_shot_all_reduce(torch::Tensor& output, cudaStream_t stream) {
+    TORCH_CHECK(has_staged_input_, "stage() must be called before the two-shot all-reduce");
+    TORCH_CHECK(
+        output.scalar_type() == staged_scalar_type_,
+        "all-reduce output dtype must match the staged input dtype");
+    TORCH_CHECK(
+        output.numel() * output.element_size() == staged_bytes_,
+        "all-reduce output size must match the staged input size");
+    const int64_t element_count = output.numel();
+    const int64_t element_size = output.element_size();
+    const int64_t align_elements = 16 / element_size;
+    const int64_t per_rank = (element_count + world_size_ - 1) / world_size_;
+    const int64_t slice_elements =
+        (per_rank + align_elements - 1) / align_elements * align_elements;
+    const int64_t begin = std::min<int64_t>(element_count, rank_ * slice_elements);
+    const int64_t count = std::min<int64_t>(element_count - begin, slice_elements);
+
+    wait_for_staged_peers(stream);
+    if (count > 0) {
+      PeerPointers slice_peers = peers_;
+      for (int peer = 0; peer < world_size_; ++peer) {
+        slice_peers.values[peer] =
+            static_cast<const uint8_t*>(peers_.values[peer]) + begin * element_size;
+      }
+      auto* local_slice = const_cast<uint8_t*>(
+          static_cast<const uint8_t*>(peers_.values[rank_])) + begin * element_size;
+      const int blocks = static_cast<int>(std::min<int64_t>(
+          kMaxBlocks, (count + kThreads - 1) / kThreads));
+      switch (output.scalar_type()) {
+        case at::ScalarType::Float:
+          launch_all_reduce<float>(
+              slice_peers, reinterpret_cast<float*>(local_slice),
+              count, blocks, world_size_, stream);
+          break;
+        case at::ScalarType::Half:
+          launch_all_reduce<half>(
+              slice_peers, reinterpret_cast<half*>(local_slice),
+              count, blocks, world_size_, stream);
+          break;
+#if (__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))
+        case at::ScalarType::BFloat16:
+          launch_all_reduce<nv_bfloat16>(
+              slice_peers, reinterpret_cast<nv_bfloat16*>(local_slice),
+              count, blocks, world_size_, stream);
+          break;
+#endif
+        default:
+          TORCH_CHECK(
+              false,
+              "deterministic all-reduce supports float32, float16, and bfloat16; got ",
+              output.scalar_type());
+      }
+      AT_CUDA_CHECK(cudaGetLastError());
+    }
+    // Publish the reduced slice, then wait until every peer has published.
+    publish_done_sequence_kernel<<<1, 1, 0, stream>>>(
+        local_reduced_sequence_, local_stage_sequence_);
+    AT_CUDA_CHECK(cudaGetLastError());
+    wait_for_staged_peers_kernel<<<1, 1, 0, stream>>>(
+        reduced_peers_, world_size_, local_stage_sequence_);
+    AT_CUDA_CHECK(cudaGetLastError());
+    if (staged_bytes_ > 0) {
+      const int64_t slice_bytes = slice_elements * element_size;
+      const int blocks = static_cast<int>(std::min<int64_t>(
+          kMaxBlocks, (staged_bytes_ / 16 + kThreads) / kThreads));
+      two_shot_gather_kernel<<<blocks, kThreads, 0, stream>>>(
+          peers_,
+          static_cast<uint8_t*>(output.data_ptr()),
+          slice_bytes,
+          staged_bytes_,
+          static_cast<int>(world_size_));
+      AT_CUDA_CHECK(cudaGetLastError());
+    }
+    publish_done(stream);
   }
 
   void all_gather_fused(
@@ -1943,6 +2100,9 @@ class DeterministicCollectiveState {
   uint64_t* local_stage_sequence_{nullptr};
   uint64_t* local_done_sequence_{nullptr};
   uint64_t* local_fused_sequence_{nullptr};
+  uint64_t* local_reduced_sequence_{nullptr};
+  int64_t two_shot_min_bytes_{-1};
+  PeerPointers reduced_peers_{};
   PeerPointers peers_{};
   FusedPeerPointers fused_peer_slots_{};
   std::array<void*, kMaxDeterministicWorldSize> imported_bases_{};
@@ -2088,6 +2248,14 @@ void deterministic_collective_all_reduce_fused(
   const c10::cuda::CUDAGuard device_guard(input.device());
   auto stream = c10::cuda::getCurrentCUDAStream().stream();
   state_from_handle(handle)->all_reduce_fused(input, output, stream);
+}
+
+void deterministic_collective_set_two_shot_min_bytes(int64_t handle, int64_t min_bytes) {
+  state_from_handle(handle)->set_two_shot_min_bytes(min_bytes);
+}
+
+int64_t deterministic_collective_two_shot_min_bytes(int64_t handle) {
+  return state_from_handle(handle)->two_shot_min_bytes();
 }
 
 void deterministic_collective_all_gather_fused(

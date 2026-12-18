@@ -9,10 +9,17 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+# (hidden, shard width): the original case and Qwen3-32B's TP4 FFN shard.
+_SHAPES = [(4096, 3584), (5120, 6400)]
+
+
 @pytest.mark.parametrize("tokens", [1, 513, 4096])
 @pytest.mark.parametrize("chunks", [2, 4, 8])
 @pytest.mark.parametrize("column", [False, True])
-def test_weight_gradient_matches_canonical_leaves(tokens, chunks, column, monkeypatch):
+@pytest.mark.parametrize(("hidden", "shard"), _SHAPES)
+def test_weight_gradient_matches_canonical_leaves(
+    tokens, chunks, column, hidden, shard, monkeypatch
+):
     from rl_engine.backends.cuda.ffn.ffn import _canonical_tp_weight_gradient
     from rl_engine.backends.cuda.gemm.det_gemm import det_gemm_linear_weight_gradient
     from rl_engine.distributed.algorithms.canonical_cp import weight_gradient
@@ -20,8 +27,8 @@ def test_weight_gradient_matches_canonical_leaves(tokens, chunks, column, monkey
     monkeypatch.setenv("RL_KERNEL_DET_GEMM_BACKEND", "cublaslt_nosplitk")
     monkeypatch.setenv("RL_KERNEL_STRICT_CANONICAL_TP", str(4 * chunks))
     torch.manual_seed(tokens + chunks)
-    x = torch.randn(tokens, 4096 if column else 3584, device="cuda", dtype=torch.bfloat16)
-    dy = torch.randn(tokens, 3584 if column else 4096, device="cuda", dtype=torch.bfloat16)
+    x = torch.randn(tokens, hidden if column else shard, device="cuda", dtype=torch.bfloat16)
+    dy = torch.randn(tokens, shard if column else hidden, device="cuda", dtype=torch.bfloat16)
     width = (dy if column else x).size(1) // chunks
     leaves = [
         det_gemm_linear_weight_gradient(
@@ -40,15 +47,18 @@ def test_weight_gradient_matches_canonical_leaves(tokens, chunks, column, monkey
 
 @pytest.mark.parametrize("tokens", [1, 513, 4096])
 @pytest.mark.parametrize("chunks", [2, 4, 8])
-def test_down_input_gradient_preserves_independent_columns(tokens, chunks, monkeypatch):
+@pytest.mark.parametrize(("hidden", "shard"), _SHAPES)
+def test_down_input_gradient_preserves_independent_columns(
+    tokens, chunks, hidden, shard, monkeypatch
+):
     from rl_engine.backends.cuda.ffn.ffn import _canonical_tp_input_gradient
     from rl_engine.backends.cuda.gemm.det_gemm import det_gemm_linear_input_gradient
 
     monkeypatch.setenv("RL_KERNEL_DET_GEMM_BACKEND", "cublaslt_nosplitk")
     monkeypatch.setenv("RL_KERNEL_STRICT_CANONICAL_TP", str(4 * chunks))
     torch.manual_seed(tokens + chunks)
-    dy = torch.randn(tokens, 4096, device="cuda", dtype=torch.bfloat16)
-    w = torch.randn(4096, 3584, device="cuda", dtype=torch.bfloat16)
+    dy = torch.randn(tokens, hidden, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(hidden, shard, device="cuda", dtype=torch.bfloat16)
     expected = torch.cat(
         [
             det_gemm_linear_input_gradient(dy, piece.contiguous())

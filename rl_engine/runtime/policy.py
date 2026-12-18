@@ -15,6 +15,11 @@ class RLKernelMode(str, Enum):
     AUDIT = "audit"
     AUTO = "auto"
     OFF = "off"
+    # Consistency modes (rl_engine.runtime.consistency). Relaxed enables some
+    # groups under the strict contract and records fallbacks; observe keeps
+    # native operators and only requests diagnostics.
+    RELAXED = "relaxed"
+    OBSERVE = "observe"
 
 
 @dataclass(frozen=True)
@@ -34,6 +39,11 @@ _POLICIES = {
     RLKernelMode.AUDIT: RLKernelModePolicy(RLKernelMode.AUDIT, True, "R/R", "strict", False, True),
     RLKernelMode.AUTO: RLKernelModePolicy(RLKernelMode.AUTO, True, "P/P", "auto", False, False),
     RLKernelMode.OFF: RLKernelModePolicy(RLKernelMode.OFF, False, "P/P", None, False, False),
+    # Relaxed mixes R/R and P/P per module; the cases come from IntegrationPlan.
+    RLKernelMode.RELAXED: RLKernelModePolicy(
+        RLKernelMode.RELAXED, True, "mixed", "strict", False, False
+    ),
+    RLKernelMode.OBSERVE: RLKernelModePolicy(RLKernelMode.OBSERVE, False, "P/P", None, False, True),
 }
 
 
@@ -58,7 +68,11 @@ def rl_kernel_mode_policy(
 def strict_contract_enabled() -> bool:
     configured = os.getenv("RL_KERNEL_MODE")
     if configured is not None:
-        return rl_kernel_mode(configured) in {RLKernelMode.STRICT, RLKernelMode.AUDIT}
+        return rl_kernel_mode(configured) in {
+            RLKernelMode.STRICT,
+            RLKernelMode.AUDIT,
+            RLKernelMode.RELAXED,
+        }
     legacy = os.getenv("VIME_RL_KERNEL_STRICT", "").strip().lower()
     return legacy in {"1", "true", "yes", "on"}
 

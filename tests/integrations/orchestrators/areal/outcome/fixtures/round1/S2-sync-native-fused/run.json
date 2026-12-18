@@ -1,0 +1,6 @@
+{
+  "arm": "native",
+  "elapsed_seconds": 679.9892644882202,
+  "returncode": 0,
+  "source": "handoff/h100-areal-rerun-results-20261129 runs/S2-sync-native-fused/run/native (trimmed: timing, token and consistency keys only)"
+}

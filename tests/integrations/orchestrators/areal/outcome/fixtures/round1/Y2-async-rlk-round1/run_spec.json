@@ -1,0 +1,16 @@
+{
+  "arm": "B1",
+  "max_offpolicyness": 1,
+  "mode": "async",
+  "n_gpus_per_node": 4,
+  "n_nodes": 2,
+  "phase": "round1",
+  "rollout_dp": 1,
+  "rollout_tp": 4,
+  "run_id": "Y2-async-rlk-round1",
+  "seed": 1,
+  "steps": 10,
+  "train_cp": 1,
+  "train_tp": 4,
+  "vllm_execution": "graph"
+}
