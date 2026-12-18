@@ -301,6 +301,29 @@ void rmsnorm_backward_reduce_dw_cuda(
 
 int64_t rmsnorm_backward_dw_chunks_cuda(int64_t rows);
 
+#if defined(KERNEL_ALIGN_WITH_MOT_QK_NORM_ROPE)
+std::vector<torch::Tensor> mot_qk_norm_rope_forward(
+  torch::Tensor query,
+  torch::Tensor key,
+  torch::Tensor q_weight,
+  torch::Tensor k_weight,
+  torch::Tensor route,
+  torch::Tensor cos_table,
+  torch::Tensor sin_table,
+  double eps);
+std::vector<torch::Tensor> mot_qk_norm_rope_backward(
+  torch::Tensor grad_query,
+  torch::Tensor grad_key,
+  torch::Tensor query,
+  torch::Tensor key,
+  torch::Tensor q_weight,
+  torch::Tensor k_weight,
+  torch::Tensor route,
+  torch::Tensor cos_table,
+  torch::Tensor sin_table,
+  double eps);
+#endif
+
 #if !defined(USE_ROCM)
 void reduce_rows_fp32_left_fold_cuda(
   torch::Tensor rows,
@@ -757,6 +780,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "reduce_rows_fp32_left_fold",
         &reduce_rows_fp32_left_fold,
         "Ascending-row FP32 left-fold reduction CUDA");
+#endif
+#if defined(KERNEL_ALIGN_WITH_MOT_QK_NORM_ROPE)
+    m.def(
+        "mot_qk_norm_rope_forward",
+        &mot_qk_norm_rope_forward,
+        "BAGEL routed per-head Q/K RMSNorm + NeoX RoPE forward (strict BF16 RoPE)");
+    m.def(
+        "mot_qk_norm_rope_backward",
+        &mot_qk_norm_rope_backward,
+        "BAGEL routed per-head Q/K RMSNorm + NeoX RoPE backward (dq, dk, fixed-order dw)");
 #endif
 
     // registry SiLU / SwiGLU (elementwise activation)

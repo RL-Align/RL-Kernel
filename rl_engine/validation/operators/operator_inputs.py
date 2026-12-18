@@ -37,6 +37,7 @@ def make_operator_inputs(
         "linear_logp": _make_linear_logp_inputs,
         "batch_invariant_logp": _make_batch_invariant_logp_inputs,
         "rope": _make_rope_inputs,
+        "mot_qk_norm_rope": _make_mot_qk_norm_rope_inputs,
         "silu": _make_silu_inputs,
         "swiglu": _make_swiglu_inputs,
         "final_logit_softcap": _make_final_logit_softcap_inputs,
@@ -68,6 +69,7 @@ def operator_shape_name(op_name: str, args: argparse.Namespace) -> str:
         "linear_logp": f"{batch}x{seq}x{_normalized_dim(args)}x{vocab}",
         "batch_invariant_logp": f"{batch}x{seq}x{vocab}",
         "rope": f"{batch}x{DEFAULT_N_HEADS}x{seq}x{DEFAULT_HEAD_DIM}",
+        "mot_qk_norm_rope": f"{batch * seq}x28+4x128",
         "silu": f"{batch}x{seq}x{DEFAULT_INTERMEDIATE}",
         "swiglu": f"{batch}x{seq}x{DEFAULT_INTERMEDIATE}",
         "final_logit_softcap": f"{batch}x{seq}x{vocab}",
@@ -249,6 +251,33 @@ def _make_batch_invariant_logp_inputs(
     return {
         "logits": _floating_tensor((batch, seq, vocab), args, dtype, device, offset=0),
         "target_ids": _token_ids((batch, seq), vocab, args, device),
+    }
+
+
+def _make_mot_qk_norm_rope_inputs(
+    args: argparse.Namespace, dtype: torch.dtype, device: torch.device
+) -> dict[str, Any]:
+    # BAGEL geometry: 28 query heads, 4 key heads, head_dim 128. Each request
+    # holds a text prefix (und) and one image whose latent rows (gen) share one
+    # position id.
+    batch, seq = _batch_seq(args)
+    text = max(1, seq // 4)
+    route, positions = [], []
+    for _ in range(batch):
+        route += [0] * text + [1] * (seq - text)
+        positions += list(range(text)) + [text] * (seq - text)
+    rows = torch.arange(batch * seq, device=device)
+    is_gen = torch.tensor(route, device=device, dtype=torch.bool)
+    return {
+        "query": _floating_tensor((batch * seq, 28, 128), args, dtype, device, offset=0),
+        "key": _floating_tensor((batch * seq, 4, 128), args, dtype, device, offset=1),
+        "und_query_weight": 1 + _floating_tensor((128,), args, dtype, device, offset=2) / 4,
+        "gen_query_weight": 1 + _floating_tensor((128,), args, dtype, device, offset=3) / 4,
+        "und_key_weight": 1 + _floating_tensor((128,), args, dtype, device, offset=4) / 4,
+        "gen_key_weight": 1 + _floating_tensor((128,), args, dtype, device, offset=5) / 4,
+        "positions": torch.tensor(positions, device=device, dtype=torch.int64),
+        "und_indices": rows[~is_gen],
+        "gen_indices": rows[is_gen],
     }
 
 

@@ -294,6 +294,28 @@ def deterministic_rope_apply_token_major_rocm(
     head_dim: int,
     sin_sign: float,
 ) -> torch.Tensor: ...
+def mot_qk_norm_rope_forward(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    route: torch.Tensor,
+    cos_table: torch.Tensor,
+    sin_table: torch.Tensor,
+    eps: float,
+) -> list[torch.Tensor]: ...
+def mot_qk_norm_rope_backward(
+    grad_query: torch.Tensor,
+    grad_key: torch.Tensor,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    route: torch.Tensor,
+    cos_table: torch.Tensor,
+    sin_table: torch.Tensor,
+    eps: float,
+) -> list[torch.Tensor]: ...
 def det_gemm_sm90_compiled() -> bool: ...
 def det_gemm_fwd(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor: ...
 def det_gemm_fwd_fp32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor: ...

@@ -143,6 +143,12 @@ _ROCM_NVCC_FLAGS_WITH_SEPARATE_VALUE = {
     "--generate-code",
 }
 
+# CUDA sources whose strict numerical profiles prohibit --use_fast_math.
+# Each entry is (source_path, cxx_define).
+_STRICT_ONLY_CUDA_SOURCES: tuple[tuple[str, str], ...] = (
+    ("csrc/cuda/rope/mot_qk_norm_rope.cu", "-DKERNEL_ALIGN_WITH_MOT_QK_NORM_ROPE"),
+)
+
 
 def _filter_rocm_incompatible_nvcc_flags(flags: list[str]) -> list[str]:
     """Remove CUDA-only device compiler flags before BuildExtension calls hipcc."""
@@ -329,6 +335,20 @@ def get_extensions():
 
         platform_define = "-DKERNEL_ALIGN_WITH_ROCM" if is_rocm else "-DKERNEL_ALIGN_WITH_CUDA"
         cxx_flags = ["-O3", "-std=c++17", platform_define]
+        if not is_rocm:
+            if envs.env_flag(envs.KERNEL_ALIGN_USE_FAST_MATH):
+                skipped = ", ".join(src for src, _ in _STRICT_ONLY_CUDA_SOURCES)
+                warnings.warn(
+                    f"Skipping strict-only CUDA sources ({skipped}) because "
+                    "KERNEL_ALIGN_USE_FAST_MATH is enabled. Set "
+                    "KERNEL_ALIGN_USE_FAST_MATH=0 to build them.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+            else:
+                for source, define in _STRICT_ONLY_CUDA_SOURCES:
+                    cuda_sources.append(source)
+                    cxx_flags.append(define)
         extra_link_args = list(torch_rpath)
         if os.name != "nt" and not is_rocm:
             # CUDA IPC metadata queries use the driver API (cuPointerGetAttribute).
