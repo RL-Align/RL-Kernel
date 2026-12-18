@@ -263,12 +263,18 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/topk/stable_topk.cu")
             # DSv4 indexer query RoPE + FP8 quant (uses cuda_fp8.h).
             cuda_sources.append("csrc/cuda/indexer/indexer_q_rope_fp8.cu")
+            # Strict Kimi-K3.1 attention-residual mix (RFC #924 item 24).
+            cuda_sources.append("csrc/cuda/norm/attn_res.cu")
             # DSv4 KV compressor (indexer entries).
             cuda_sources.append("csrc/cuda/compressor/compress_fp8.cu")
+            # Kimi-K3.1 AttnRes block-history commit (k31-attn-res-history-v1).
+            cuda_sources.append("csrc/cuda/norm/k31_attn_res_history.cu")
             # DSv4 attention query / output side.
             cuda_sources.append("csrc/cuda/attention/dsv4_qo.cu")
             cuda_sources.append("csrc/cuda/attention/dsv4_cache.cu")
             cuda_sources.append("csrc/cuda/attention/dsv4_attn_bwd.cu")
+            # Kimi-K3.1 hybrid state cache (69 KDA + 24 Gated DSA, RFC #924 item 19).
+            cuda_sources.append("csrc/cuda/attention/k31_hybrid_cache.cu")
             # DSv4 manifold hyper-connections (dsv4-mhc-v1).
             cuda_sources.append("csrc/cuda/mhc/dsv4_mhc.cu")
             # DSv4.1 Engram gate (dsv41-engram-v1).
@@ -283,10 +289,16 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/moe/k31_moe_combine.cu")
             # DSv4 MoE route plan (counting sort by expert).
             cuda_sources.append("csrc/cuda/moe/moe_route_plan.cu")
+            # Kimi-K3.1 KDA q/k/v short convolution (k31-kda-short-conv-v1, RFC #924 item 27).
+            cuda_sources.append("csrc/cuda/linear_attn/k31_kda_short_conv.cu")
             # P5 routed experts: standalone clamp-SwiGLU * p_s -> MXFP8 (LoRA path).
             cuda_sources.append("csrc/cuda/moe/moe_swiglu_quant.cu")
             # P5-1 MXFP8 activation quantization (was JIT-only).
             cuda_sources.append("csrc/cuda/moe/mxfp8_act_quant.cu")
+            # Kimi-K3.1 strict KDA recurrence (kda-recurrent-cuda-v1).
+            cuda_sources.append("csrc/cuda/linear_attn/kda_recurrent.cu")
+            # Kimi-K3.1 operator trace deterministic GPU row fingerprint (RFC #924 item 06).
+            cuda_sources.append("csrc/cuda/utils/k31_row_fingerprint.cu")
             # Kimi-K3.1 unmerged all-linear & grouped routed-expert LoRA (RFC #924 item 25).
             cuda_sources.append("csrc/cuda/lora/k31_unmerged_lora.cu")
             # Kimi-K3.1 deterministic fixture synthesis & shard checksum (RFC #924 item 07).
