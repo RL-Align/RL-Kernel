@@ -23,6 +23,11 @@ jobs:
           repository: verl-project/verl
           ref: cc35929bf8eedf5f3eb7c4ace3441dfd9f6d4c0e
           path: .plugin-verl
+      - uses: actions/checkout@v4
+        with:
+          repository: NVIDIA/Megatron-LM
+          ref: 97b50bdd936022ef58031c35db6d10581c181be0
+          path: .plugin-megatron
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -34,7 +39,7 @@ jobs:
       - name: Check plugin contracts against official verl
         run: |
           export RLK_VERL_CHECKOUT="$GITHUB_WORKSPACE/.plugin-verl"
-          export PYTHONPATH="$RLK_VERL_CHECKOUT:$GITHUB_WORKSPACE"
+          export PYTHONPATH="$RLK_VERL_CHECKOUT:$GITHUB_WORKSPACE/.plugin-megatron:$GITHUB_WORKSPACE"
           python -m pytest -q tests/integrations/common/test_verl_plugin_*.py \
             tests/integrations/common/test_original_sharded_checkpoint.py \
             tests/integrations/common/test_original_expert_partition.py \
