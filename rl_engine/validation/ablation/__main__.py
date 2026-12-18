@@ -436,23 +436,24 @@ def _build_engine_scorers(
         )
 
         require_strict = not args.allow_unverified_strict
-        rollout_scorer = VllmRolloutScorer(
-            python_executable=args.python_executable,
-            timeout_seconds=args.timeout_seconds,
-            require_strict_readback=require_strict,
-            dtype=args.dtype,
-            gpu_memory_utilization=args.gpu_memory_utilization,
-            max_model_len=args.max_model_len,
-            trust_remote_code=args.trust_remote_code,
+        return (
+            VllmRolloutScorer(
+                python_executable=args.python_executable,
+                timeout_seconds=args.timeout_seconds,
+                require_strict_readback=require_strict,
+                dtype=args.dtype,
+                gpu_memory_utilization=args.gpu_memory_utilization,
+                max_model_len=args.max_model_len,
+                trust_remote_code=args.trust_remote_code,
+            ),
+            MegatronTrainingScorer(
+                python_executable=args.python_executable,
+                timeout_seconds=args.timeout_seconds,
+                require_strict_readback=require_strict,
+                dtype=args.dtype,
+                trust_remote_code=args.trust_remote_code,
+            ),
         )
-        training_scorer = MegatronTrainingScorer(
-            python_executable=args.python_executable,
-            timeout_seconds=args.timeout_seconds,
-            require_strict_readback=require_strict,
-            dtype=args.dtype,
-            trust_remote_code=args.trust_remote_code,
-        )
-        return rollout_scorer, training_scorer
 
     if args.checkpoint is None:
         parser.error("--engine reference requires --checkpoint")
@@ -472,23 +473,24 @@ def _build_engine_scorers(
 
     score_dtype = parse_score_dtype(record.manifest.probability.score_dtype, error_cls=ValueError)
     model = _build_reference_model(resolved_ckpt, dtype_name=args.dtype)
-    rollout_scorer = ReferenceTorchScorer(
-        side=ScoreSide.ROLLOUT,
-        model=model,
-        model_id=record.manifest.model.model_id,
-        device="cpu",
-        temperature=float(record.manifest.probability.temperature),
-        score_dtype=score_dtype,
+    return (
+        ReferenceTorchScorer(
+            side=ScoreSide.ROLLOUT,
+            model=model,
+            model_id=record.manifest.model.model_id,
+            device="cpu",
+            temperature=float(record.manifest.probability.temperature),
+            score_dtype=score_dtype,
+        ),
+        ReferenceTorchScorer(
+            side=ScoreSide.TRAINING,
+            model=model,
+            model_id=record.manifest.model.model_id,
+            device="cpu",
+            temperature=float(record.manifest.probability.temperature),
+            score_dtype=score_dtype,
+        ),
     )
-    training_scorer = ReferenceTorchScorer(
-        side=ScoreSide.TRAINING,
-        model=model,
-        model_id=record.manifest.model.model_id,
-        device="cpu",
-        temperature=float(record.manifest.probability.temperature),
-        score_dtype=score_dtype,
-    )
-    return rollout_scorer, training_scorer
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -574,15 +576,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             stores=(store_a, store_b),
             experiment_id=args.experiment_id,
         )
-        report = verify_matrix_reproducibility(
+        repro_report = verify_matrix_reproducibility(
             store_a,
             store_b,
             args.experiment_id,
             cases=cases,
             check_readback=not args.no_check_readback,
         )
-        print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
-        return 0 if report.reproducible else 1
+        print(json.dumps(repro_report.to_dict(), indent=2, sort_keys=True))
+        return 0 if repro_report.reproducible else 1
 
     result = run_smoke(
         args.root,

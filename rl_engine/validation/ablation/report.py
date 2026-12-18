@@ -721,9 +721,18 @@ def _verify_case_identities(
     if req_b.get("fixed_input_fingerprint") != expected_fixed_fp:
         return False, exec_fp_a, exec_fp_b, "store_b requested fixed_input_fingerprint mismatch"
 
+    raw_case_a = req_a.get("ablation_case")
+    raw_case_b = req_b.get("ablation_case")
+    if not isinstance(raw_case_a, Mapping) or not isinstance(raw_case_b, Mapping):
+        return (
+            False,
+            exec_fp_a,
+            exec_fp_b,
+            "malformed recorded ablation_case: ablation case must be a JSON object",
+        )
     try:
-        case_a = ablation_case_from_dict(req_a.get("ablation_case"))
-        case_b = ablation_case_from_dict(req_b.get("ablation_case"))
+        case_a = ablation_case_from_dict(raw_case_a)
+        case_b = ablation_case_from_dict(raw_case_b)
     except (GroupSelectionError, TypeError, ValueError) as exc:
         return False, exec_fp_a, exec_fp_b, f"malformed recorded ablation_case: {exc}"
 
