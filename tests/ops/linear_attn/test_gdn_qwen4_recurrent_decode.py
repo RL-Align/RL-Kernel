@@ -158,6 +158,36 @@ def test_cuda_graph_replay_equals_eager_chain(state_dtype):
     assert _same(graph_bank, eager_bank)
 
 
+def _strided(slots):
+    """The slots as a column of a scheduler-style ``[B, 2]`` table (stride 2)."""
+    table = torch.zeros(slots.shape[0], 2, dtype=slots.dtype, device=slots.device)
+    table[:, 0] = slots
+    table[:, 1] = 7  # never read: a kernel that ignores the stride would pick these up
+    view = table[:, 0]
+    assert not view.is_contiguous()
+    return view
+
+
+@pytest.mark.parametrize("state_dtype", STATE_DTYPES)
+@pytest.mark.parametrize("slot_dtype", [torch.int32, torch.int64])
+def test_noncontiguous_slot_indices_name_the_same_slots(state_dtype, slot_dtype):
+    batch = 5
+    qkv, a, b = _inputs(batch, seed=11)
+    params = _params(1)
+    bank = _bank(batch + 4, state_dtype, seed=2)
+    slots = torch.tensor([6, 0, 3, 8, 1], dtype=slot_dtype, device=DEV)
+    cu = torch.arange(batch + 1)
+    want_out, want_bank = _recurrent(qkv, a, b, params, bank, slots, cu)
+    got_out, got_bank = _recurrent(qkv, a, b, params, bank, _strided(slots), cu)
+    assert _same(got_out, want_out)
+    assert _same(got_bank, want_bank)
+    # the in-place decode reads the same slots through the same view
+    live = bank.clone()
+    out = _decode(qkv, a, b, params, live, _strided(slots))
+    assert _same(out, want_out)
+    assert _same(live, want_bank)
+
+
 def test_rejects_bad_inputs():
     qkv, a, b = _inputs(2, seed=13)
     params = _params(14)
