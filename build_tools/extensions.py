@@ -253,6 +253,8 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/attention/prefix_shared_attention.cu")
             # DSv4 FP8 activation quantization for DeepGEMM (uses cuda_fp8.h).
             cuda_sources.append("csrc/cuda/quant/fp8_group_quant.cu")
+            # Qwen4 QSA NVFP4 (E2M1 + per-16 E4M3FN scale) KV quantization and round-trip.
+            cuda_sources.append("csrc/cuda/quant/nvfp4_kv_quant.cu")
             # DSv4 shared-expert clamped SwiGLU (fused with the FP8 quant above).
             cuda_sources.append("csrc/cuda/activation/silu_and_mul_clamp.cu")
             # DSv4 indexer stable top-k (uses CUB block radix sort).
