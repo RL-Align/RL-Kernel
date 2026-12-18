@@ -5,9 +5,9 @@ name: CI-Pipeline
 
 on:
   push:
-    branches: [ main, test ]
+    branches: [ main, test, areal-dev ]
   pull_request:
-    branches: [ main, test ]
+    branches: [ main, test, areal-dev ]
 
 permissions:
   contents: read
@@ -67,9 +67,15 @@ jobs:
           python -m pip install --upgrade pip
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           pip install -e ".[dev]"
+          pip install 'tomli; python_version < "3.11"'
 
-      - name: Check refactor packaging and compatibility
+      - name: Run layout compatibility tests
         run: python ci/run.py layout -q
+
+      - name: AReaL adapter contract (CPU-only)
+        env:
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+        run: python ci/run.py areal -q
 
       - name: Run Mocked Hardware Discovery Tests
         run: |

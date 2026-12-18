@@ -339,6 +339,8 @@ class MegatronStrictMoeOperator:
 
 def patch_megatron_moe_strict(
     operator: MegatronStrictMoeOperator | None = None,
+    *,
+    patch_attribute: Callable[[Any, str, Any], None] = setattr,
 ) -> MegatronStrictMoeOperator:
     """Install the strict forward on Megatron's ``MoELayer`` (idempotent per process)."""
 
@@ -384,9 +386,9 @@ def patch_megatron_moe_strict(
                 output = operator(layer, hidden_states)
             return output, None
 
-        setattr(MoELayer, _PATCH_MARKER, (original_init, original_forward, operator))
-        setattr(MoELayer, "__init__", strict_init)
-        setattr(MoELayer, "forward", strict_forward)
+        patch_attribute(MoELayer, _PATCH_MARKER, (original_init, original_forward, operator))
+        patch_attribute(MoELayer, "__init__", strict_init)
+        patch_attribute(MoELayer, "forward", strict_forward)
         return operator
 
 
@@ -397,6 +399,6 @@ def unpatch_megatron_moe_strict() -> None:
         saved = getattr(MoELayer, _PATCH_MARKER, None)
         if saved is None:
             return
-        setattr(MoELayer, "__init__", saved[0])
-        setattr(MoELayer, "forward", saved[1])
+        MoELayer.__init__ = saved[0]
+        MoELayer.forward = saved[1]
         delattr(MoELayer, _PATCH_MARKER)
