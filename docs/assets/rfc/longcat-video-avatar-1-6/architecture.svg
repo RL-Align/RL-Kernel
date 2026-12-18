@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="810" viewBox="0 0 960 810" role="img" aria-labelledby="title desc" font-family="Arial, Liberation Sans, DejaVu Sans, sans-serif">
+<title id="title">LongCat-Video-Avatar 1.6: audio-conditioned video architecture</title><desc id="desc">The diagram shows the pinned P0 conditioning, denoiser and rollout paths, plus a proposed supervised adapter update. The work-item roadmap defines implementation and acceptance gates.</desc>
+<defs><marker id="arrow" markerWidth="7" markerHeight="7" refX="6.3" refY="3.5" viewBox="0 0 7 7" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L7 3.5 L0 7 Z" fill="#527598"/></marker></defs>
+<rect width="960" height="810" fill="#ffffff"/>
+<text x="30" y="48" font-size="22" fill="#15344f" font-weight="700" text-anchor="start">LongCat-Video-Avatar 1.6: audio-conditioned video architecture</text>
+<text x="30" y="76" font-size="15" fill="#455e73" font-weight="400" text-anchor="start">P0 · BF16 single-avatar AI2V · Eight-step distilled route</text>
+<rect x="24" y="97" width="912" height="155" rx="12" fill="#f8fafd" stroke="#c5d5e2"/>
+<text x="40" y="120" font-size="13" fill="#264664" font-weight="700" text-anchor="start">CONDITIONING AND INITIAL LATENTS</text>
+<g><title>Reference image + noise</title>
+<rect x="40" y="133" width="277" height="100" rx="8" fill="#e7f1fc" stroke="#8db4d9"/>
+<text x="52" y="156" font-size="17" fill="#163f68" font-weight="700" text-anchor="start">Reference image + noise</text>
+<text x="52" y="177" font-size="13" fill="#455e73" font-weight="400" text-anchor="start">Wan VAE → fixed first latent</text>
+<text x="52" y="195" font-size="13" fill="#455e73" font-weight="400" text-anchor="start">24 latent frames · 60 × 104</text>
+<text x="52" y="213" font-size="13" fill="#455e73" font-weight="400" text-anchor="start">Generated video rows</text>
+</g>
+<g><title>Frozen UMT5 text</title>
+<rect x="341" y="133" width="277" height="100" rx="8" fill="#f5f8fb" stroke="#c2cfdd"/>
+<text x="353" y="156" font-size="17" fill="#264664" font-weight="700" text-anchor="start">Frozen UMT5 text</text>
+<text x="353" y="177" font-size="13" fill="#455e73" font-weight="400" text-anchor="start">Token states · zeroed padding</text>
+<text x="353" y="195" font-size="13" fill="#455e73" font-weight="400" text-anchor="start">All 512 tokens remain attended</text>
+<text x="353" y="213" font-size="13" fill="#455e73" font-weight="400" text-anchor="start">Positive prompt at scale 1</text>
+</g>
+<g><title>Speech conditioning</title>
+<rect x="642" y="133" width="277" height="100" rx="8" fill="#e8f6f1" stroke="#83bbac"/>
+<text x="654" y="156" font-size="17" fill="#17564e" font-weight="700" text-anchor="start">Speech conditioning</text>
+<text x="654" y="177" font-size="13" fill="#455e73" font-weight="400" text-anchor="start">16 kHz isolated speech</text>
+<text x="654" y="195" font-size="13" fill="#455e73" font-weight="400" text-anchor="start">Whisper → 25 fps features</text>
+<text x="654" y="213" font-size="13" fill="#455e73" font-weight="400" text-anchor="start">Five-window audio context</text>
+</g>
+<rect x="24" y="273" width="912" height="341" rx="12" fill="#f8fafd" stroke="#c5d5e2"/>
+<text x="40" y="296" font-size="13" fill="#264664" font-weight="700" text-anchor="start">DENOISER</text>
+<path d="M178 233 L178 307" fill="none" stroke="#527598" stroke-width="1.6" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M479 233 L479 307" fill="none" stroke="#527598" stroke-width="1.6" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M780 233 L780 307" fill="none" stroke="#527598" stroke-width="1.6" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<g><title>Video tokens</title>
+<rect x="40" y="307" width="277" height="75" rx="8" fill="#e7f1fc" stroke="#8db4d9"/>
+<text x="52" y="330" font-size="17" fill="#163f68" font-weight="700" text-anchor="start">Video tokens</text>
+<text x="52" y="351" font-size="13" fill="#455e73" font-weight="400" text-anchor="start">Patch 1 × 2 × 2 · 3D RoPE</text>
+<text x="52" y="369" font-size="13" fill="#455e73" font-weight="400" text-anchor="start">48 blocks · width 4,096</text>
+</g>
+<g><title>Text projection</title>
+<rect x="341" y="307" width="277" height="75" rx="8" fill="#f5f8fb" stroke="#c2cfdd"/>
+<text x="353" y="330" font-size="17" fill="#264664" font-weight="700" text-anchor="start">Text projection</text>
+<text x="353" y="351" font-size="13" fill="#455e73" font-weight="400" text-anchor="start">All-ones text attention mask</text>
+</g>
+<g><title>Audio projection</title>
+<rect x="642" y="307" width="277" height="75" rx="8" fill="#e8f6f1" stroke="#83bbac"/>
+<text x="654" y="330" font-size="17" fill="#17564e" font-weight="700" text-anchor="start">Audio projection</text>
+<text x="654" y="351" font-size="13" fill="#455e73" font-weight="400" text-anchor="start">VAE-aligned window grouping</text>
+<text x="654" y="369" font-size="13" fill="#455e73" font-weight="400" text-anchor="start">32 context tokens per frame</text>
+</g>
+<path d="M178 382 L178 401" fill="none" stroke="#527598" stroke-width="1.6" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M479 382 L479 401" fill="none" stroke="#527598" stroke-width="1.6" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M780 382 L780 401" fill="none" stroke="#527598" stroke-width="1.6" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<g><title>Avatar transformer block</title>
+<rect x="40" y="401" width="879" height="69" rx="8" fill="#e7f1fc" stroke="#8db4d9"/>
+<text x="52" y="424" font-size="17" fill="#163f68" font-weight="700" text-anchor="start">Avatar transformer block</text>
+<text x="52" y="445" font-size="13" fill="#455e73" font-weight="400" text-anchor="start">Video self-attention · text cross-attention · frame-aligned audio cross-attention</text>
+<text x="52" y="463" font-size="13" fill="#455e73" font-weight="400" text-anchor="start">Per-frame timestep modulation, residual gates and MLP follow the pinned block order.</text>
+</g>
+<path d="M178 470 L178 488" fill="none" stroke="#527598" stroke-width="1.6" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M780 470 L780 488" fill="none" stroke="#527598" stroke-width="1.6" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<g><title>Video velocity head</title>
+<rect x="40" y="488" width="400" height="94" rx="8" fill="#e7f1fc" stroke="#8db4d9"/>
+<text x="52" y="511" font-size="17" fill="#163f68" font-weight="700" text-anchor="start">Video velocity head</text>
+<text x="52" y="532" font-size="13" fill="#455e73" font-weight="400" text-anchor="start">Negate native prediction for Euler</text>
+<text x="52" y="550" font-size="13" fill="#455e73" font-weight="400" text-anchor="start">Update generated rows only</text>
+<text x="52" y="568" font-size="13" fill="#455e73" font-weight="400" text-anchor="start">First latent stays fixed</text>
+</g>
+<g><title>Time-dependent distill adapters</title>
+<rect x="520" y="488" width="399" height="94" rx="8" fill="#e8f6f1" stroke="#83bbac"/>
+<text x="532" y="511" font-size="17" fill="#17564e" font-weight="700" text-anchor="start">Time-dependent distill adapters</text>
+<text x="532" y="532" font-size="13" fill="#455e73" font-weight="400" text-anchor="start">Steps 0–3 DMD · steps 4–7 OPSD</text>
+<text x="532" y="550" font-size="13" fill="#455e73" font-weight="400" text-anchor="start">Fractional mix sums same-input deltas</text>
+<text x="532" y="568" font-size="13" fill="#455e73" font-weight="400" text-anchor="start">Separate frozen factors and base weights</text>
+</g>
+<rect x="24" y="633" width="912" height="150" rx="12" fill="#f8fafd" stroke="#c5d5e2"/>
+<text x="40" y="656" font-size="13" fill="#264664" font-weight="700" text-anchor="start">ROLLOUT AND TRAINING</text>
+<path d="M780 488 L780 470" fill="none" stroke="#527598" stroke-width="1.6" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M178 582 L178 615 L252 615 L252 671" fill="none" stroke="#527598" stroke-width="1.6" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M919 435 L930 435 L930 650 L706 650 L706 671" fill="none" stroke="#527598" stroke-width="1.6" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<g><title>Native avatar rollout</title>
+<rect x="40" y="671" width="424" height="93" rx="8" fill="#e7f1fc" stroke="#8db4d9"/>
+<text x="52" y="694" font-size="17" fill="#163f68" font-weight="700" text-anchor="start">Native avatar rollout</text>
+<text x="52" y="715" font-size="13" fill="#455e73" font-weight="400" text-anchor="start">Eight updates · fixed image latent</text>
+<text x="52" y="733" font-size="13" fill="#455e73" font-weight="400" text-anchor="start">Trace speech windows and adapter phase</text>
+<text x="52" y="751" font-size="13" fill="#455e73" font-weight="400" text-anchor="start">P1 decode and mux the supplied speech</text>
+</g>
+<g><title>Proposed supervised LoRA</title>
+<rect x="495" y="671" width="424" height="93" rx="8" fill="#fff2d6" stroke="#c29348"/>
+<text x="507" y="694" font-size="17" fill="#673d12" font-weight="700" text-anchor="start">Proposed supervised LoRA</text>
+<text x="507" y="715" font-size="13" fill="#455e73" font-weight="400" text-anchor="start">Frozen DMD/OPSD + trainable rank 32</text>
+<text x="507" y="733" font-size="13" fill="#455e73" font-weight="400" text-anchor="start">Masked video flow loss on generated rows</text>
+<text x="507" y="751" font-size="13" fill="#455e73" font-weight="400" text-anchor="start">Four-rank update → fresh adapter reload</text>
+</g>
+</svg>
