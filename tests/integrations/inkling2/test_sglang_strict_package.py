@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU tests of the SGLang strict package glue (SGLang itself is stubbed)."""
 
+import importlib
 import json
 import sys
 from types import ModuleType, SimpleNamespace
@@ -305,3 +306,46 @@ def test_pin_ptxas_keeps_an_explicit_choice(monkeypatch):
     monkeypatch.setattr("shutil.which", lambda name: None)
     empty: dict = {}
     assert env.pin_ptxas(empty) is None and env.PTXAS_BLACKWELL not in empty
+
+
+def test_temperature_is_checked_at_admission_without_a_device_read(monkeypatch):
+    class Pool:
+        def write(self, reqs):
+            return len(reqs)
+
+    class Sampler:
+        def forward(self, *args, **kwargs):
+            return None
+
+    stubs = {
+        "sglang": {},
+        "sglang.srt": {},
+        "sglang.srt.layers": {},
+        "sglang.srt.layers.logits_processor": {"LogitsMetadata": object},
+        "sglang.srt.layers.sampler": {"Sampler": Sampler},
+        "sglang.srt.model_executor": {},
+        "sglang.srt.model_executor.forward_batch_info": {"ForwardBatch": object},
+        "sglang.srt.models": {},
+        "sglang.srt.models.inkling2": {"Inkling2LogitsProcessor": object},
+        "sglang.srt.sampling": {},
+        "sglang.srt.sampling.sampler_params": {"SamplerParamsPool": Pool},
+    }
+    for name, members in stubs.items():
+        module = ModuleType(name)
+        module.__dict__.update(members)
+        monkeypatch.setitem(sys.modules, name, module)
+    name = "rl_engine.integrations.engines.rollout.sglang.inkling2_strict.logprob"
+    monkeypatch.delitem(sys.modules, name, raising=False)
+    logprob = importlib.import_module(name)
+    logprob.install_sampler_hook()
+
+    def req(temperature, top_k):
+        params = SimpleNamespace(temperature=temperature, top_k=top_k)
+        return SimpleNamespace(sampling_params=params)
+
+    assert Pool().write([req(0.7, 100)]) == 1  # no strict model: native behaviour
+    monkeypatch.setitem(logprob._STRICT, "head", object())
+    assert Pool().write([req(1.0, 100), req(0.7, 1)]) == 2
+    with pytest.raises(RuntimeError, match="temperature-1"):
+        Pool().write([req(1.0, 100), req(0.7, 100)])
+    sys.modules.pop(name, None)

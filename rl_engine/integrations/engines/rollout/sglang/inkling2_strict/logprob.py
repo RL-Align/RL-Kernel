@@ -151,12 +151,34 @@ def set_head(processor: "StrictLogitsProcessor", head: StrictHead) -> None:
 _INSTALLED = False
 
 
+def _install_temperature_guard() -> None:
+    """Strict returns temperature-1 logprobs only. Checked on the host when a request's
+    sampler params are written at admission: reading ``sampling_info.temperatures`` back in
+    ``Sampler.forward`` synchronized with the device on every decode step. Greedy rows
+    (``top_k`` 1) do not use their temperature.
+    """
+    from sglang.srt.sampling.sampler_params import SamplerParamsPool
+
+    native_write = SamplerParamsPool.write
+
+    def write(self, reqs):
+        if _STRICT.get("head") is not None:
+            for req in reqs:
+                params = req.sampling_params
+                if params.top_k > 1 and params.temperature != 1.0:
+                    raise RuntimeError("strict Inkling2 returns temperature-1 logprobs only")
+        return native_write(self, reqs)
+
+    SamplerParamsPool.write = write
+
+
 def install_sampler_hook() -> None:
     global _INSTALLED
     if _INSTALLED:
         return
     from sglang.srt.layers.sampler import Sampler
 
+    _install_temperature_guard()
     native_forward = Sampler.forward
 
     def forward(
@@ -181,8 +203,6 @@ def install_sampler_hook() -> None:
                 positions,
                 **kwargs,
             )
-        if not sampling_info.is_all_greedy and bool((sampling_info.temperatures != 1).any()):
-            raise RuntimeError("strict Inkling2 returns temperature-1 logprobs only")
         hidden = logits_output.hidden_states
         if hidden is None:
             raise RuntimeError("strict Inkling2: no hidden states for this sampled step")
