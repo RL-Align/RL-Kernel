@@ -40,7 +40,7 @@ There were five warmups and 20 CUDA-event samples per shape and route,
 measured via the managed foreground session. Incremental peak memory is the
 maximum live PyTorch allocation above the route's resident baseline. The table
 and raw samples below are from step `36`.
-[Raw samples and absolute allocator peaks](h100-nvl-benchmark.json)
+[Raw samples and absolute allocator peaks](h100-nvl-benchmark-table.md)
 
 | Tokens | Strict median (ms) | Native median (ms) | Strict incremental peak (MiB) | Native incremental peak (MiB) |
 | ---: | ---: | ---: | ---: | ---: |
