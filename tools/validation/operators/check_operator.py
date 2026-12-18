@@ -96,6 +96,7 @@ def parse_args() -> argparse.Namespace:
         description="Validate an operator candidate against a PyTorch gold path."
     )
     parser.add_argument("--op", choices=operator_names(), default="logp")
+    parser.add_argument("--f2-layer", choices=("local", "global"), default="local")
     parser.add_argument(
         "--candidate",
         default="pytorch",

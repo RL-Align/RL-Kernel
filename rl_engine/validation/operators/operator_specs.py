@@ -94,6 +94,18 @@ OP_SPECS = {
         },
         grad_input_names=("hidden", "residual", "post_weight", "pre_weight"),
     ),
+    "qknorm_scaled_rope": OperatorSpec(
+        name="qknorm_scaled_rope",
+        op_class="reduction",
+        gold_path="rl_engine.validation.operators.f2.NativeF2",
+        gold_method="gold",
+        candidate_paths={
+            "pytorch": "rl_engine.validation.operators.f2.NativeF2",
+            "cuda": "rl_engine.validation.operators.f2.CudaF2",
+            "triton": "rl_engine.validation.operators.f2.TritonF2",
+        },
+        grad_input_names=("q", "k"),
+    ),
     "qk_norm": OperatorSpec(
         name="qk_norm",
         op_class="reduction",

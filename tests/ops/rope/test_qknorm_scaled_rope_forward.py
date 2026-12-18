@@ -10,7 +10,7 @@ import pytest
 import torch
 
 from rl_engine.ops.rope.qknorm_scaled_rope import qknorm_scaled_rope, qknorm_scaled_rope_forward
-from rl_engine.ops.rope.rope_table import build_shared_rope_table as build_rope_table
+from rl_engine.ops.rope.rope_table import build_shared_rope_table
 from rl_engine.reference.rope.qknorm_scaled_rope import (
     fixed_sum_128,
     fp64_math,
@@ -18,6 +18,7 @@ from rl_engine.reference.rope.qknorm_scaled_rope import (
     qknorm_scaled_rope_fixed_tree_reference,
     qknorm_scaled_rope_fp64_reference,
 )
+from rl_engine.validation.operators.f2_tables import validation_table
 
 
 def _require_gpu():
@@ -45,7 +46,7 @@ def cuda_extension():
         std::vector<torch::Tensor> qknorm_scaled_rope_backward_cuda(
             torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor,
             torch::Tensor, torch::Tensor, c10::optional<torch::Tensor>,
-            c10::optional<torch::Tensor>, c10::optional<torch::Tensor>, bool);
+            c10::optional<torch::Tensor>, c10::optional<torch::Tensor>, bool, bool);
         """
         module = load_inline(
             name="rlk_f2_forward_test",
@@ -62,9 +63,15 @@ def cuda_extension():
                 "--prec-sqrt=true",
             ],
         )
+        # load_inline does not expose the standard binding's default argument.
+        def backward(q, k, gq, gk, rq, rk, p, c, s, local, saved_positions=False):
+            return module.qknorm_scaled_rope_backward_cuda(
+                q, k, gq, gk, rq, rk, p, c, s, local, saved_positions
+            )
+
         replacement = SimpleNamespace(
             qknorm_scaled_rope_forward=module.qknorm_scaled_rope_forward_cuda,
-            qknorm_scaled_rope_backward=module.qknorm_scaled_rope_backward_cuda,
+            qknorm_scaled_rope_backward=backward,
         )
         with patch.object(extension, "_C", replacement):
             yield replacement
@@ -84,14 +91,22 @@ def backend(request):
     return request.param
 
 
-def _inputs(tokens, hq=32, hk=2):
+def _inputs(tokens, hq=32, hk=2, *, local=True):
     gen = torch.Generator(device="cuda").manual_seed(501)
     q = torch.randn(tokens, hq, 128, device="cuda", generator=gen).bfloat16()
     k = torch.randn(tokens, hk, 128, device="cuda", generator=gen).bfloat16()
     if tokens:
         q[0, 0, :4] = torch.tensor([-0.0, 0.0, 1e-30, -1e-30], device="cuda").bfloat16()
     pos = (torch.arange(tokens, device="cuda", dtype=torch.int64) * 17 + 2047) % 131072
-    c, s = build_rope_table(131072, device="cuda")
+    if local:
+        if torch.version.hip is not None and not (
+            os.getenv("RL_KERNEL_F2_TABLE_DIR") or os.getenv("RL_KERNEL_F2_TRUSTED_MANIFEST")
+        ):
+            pytest.skip("HIP local F2 tests need the CUDA table fixtures and trusted manifest")
+        c, s = validation_table(131072)
+    else:
+        # Exercise ignored table arguments and their absence of gradients.
+        c, s = q.new_empty((0, 64)), q.new_empty((0, 64))
     return q, k, pos, c, s
 
 
@@ -104,7 +119,7 @@ def _assert_bits(a, b):
 @pytest.mark.parametrize("local", [False, True])
 @pytest.mark.parametrize("tokens,hq,hk", [(0, 32, 2), (1, 32, 2), (33, 32, 2), (7, 4, 1)])
 def test_forward_matches_fixed_tree_and_saved_rstd(backend, local, tokens, hq, hk):
-    q, k, p, c, s = _inputs(tokens, hq, hk)
+    q, k, p, c, s = _inputs(tokens, hq, hk, local=local)
     before = q.clone(), k.clone()
     actual = qknorm_scaled_rope_forward(q, k, p, c, s, is_local=local, backend=backend)
     expected = qknorm_scaled_rope_fixed_tree_reference(q, k, p, c, s, is_local=local)
@@ -118,8 +133,8 @@ def test_forward_matches_fixed_tree_and_saved_rstd(backend, local, tokens, hq, h
 
 
 @pytest.mark.parametrize("local", [False, True])
-def test_forward_partition_reorder_and_fp64(backend, local):
-    q, k, p, c, s = _inputs(7)
+def test_forward_partition_reorder_and_fp64(backend, local, f2_forward_tol):
+    q, k, p, c, s = _inputs(7, local=local)
     p[:] = torch.tensor([0, 1, 2047, 2048, 2049, 65535, 131071], device="cuda")
     run = lambda q, k, p: qknorm_scaled_rope_forward(q, k, p, c, s, is_local=local, backend=backend)
     full = run(q, k, p)
@@ -131,7 +146,7 @@ def test_forward_partition_reorder_and_fp64(backend, local):
         _assert_bits(full[i][order], perm[i])
     fp64 = qknorm_scaled_rope_fp64_reference(q, k, p, is_local=local)
     for y, ref in zip(full[:2], fp64):
-        # Same provisional reference smoke bound, not final operator acceptance.
+        torch.testing.assert_close(y.double(), ref, **f2_forward_tol)
         assert torch.linalg.vector_norm(y.double() - ref) / torch.linalg.vector_norm(ref) < 0.02
 
 
@@ -189,7 +204,7 @@ def _upstream(q, k):
 @pytest.mark.parametrize("local", [False, True])
 @pytest.mark.parametrize("tokens,hq,hk", [(0, 32, 2), (1, 32, 2), (7, 4, 1)])
 def test_backward_declared_vjp_and_fp64(backend, local, tokens, hq, hk):
-    q, k, p, c, s = _inputs(tokens, hq, hk)
+    q, k, p, c, s = _inputs(tokens, hq, hk, local=local)
     if tokens:
         q[0, 0] = 0
         k[0, 0] = 1e-4
@@ -223,7 +238,7 @@ def test_backward_declared_vjp_and_fp64(backend, local, tokens, hq, hk):
 
 @pytest.mark.parametrize("local", [False, True])
 def test_backward_partition_permutation_and_repeat(backend, local):
-    q, k, p, c, s = _inputs(9)
+    q, k, p, c, s = _inputs(9, local=local)
     gq, gk = _upstream(q, k)
 
     def run(q, k, p, gq, gk):
@@ -246,7 +261,7 @@ def test_backward_partition_permutation_and_repeat(backend, local):
 @pytest.mark.parametrize("local", [False, True])
 def test_backward_cuda_triton_parity(cuda_extension, local):
     pytest.importorskip("triton")
-    q, k, p, c, s = _inputs(129)
+    q, k, p, c, s = _inputs(129, local=local)
     q.requires_grad_()
     k.requires_grad_()
     gradients = []
@@ -272,12 +287,13 @@ def test_unused_output_and_no_higher_derivatives(backend, branch):
         torch.autograd.grad(grads[branch].float().sum(), (q, k)[branch])
 
 
-def test_saved_input_mutation_rejected(backend):
+@pytest.mark.parametrize("mutate_positions", [False, True])
+def test_saved_input_mutation_rejected(backend, mutate_positions):
     q, k, p, c, s = _inputs(1)
     q.requires_grad_()
     result = qknorm_scaled_rope(q, k, p, c, s, is_local=True, backend=backend)
     with torch.no_grad():
-        q.add_(1)
+        (p if mutate_positions else q).add_(1)
     with pytest.raises(RuntimeError, match="modified by an inplace operation"):
         result[0].float().sum().backward()
 
@@ -294,8 +310,7 @@ def test_cuda_backward_rejects_bad_saved_state(cuda_extension):
 
 @pytest.mark.parametrize("local", [False, True])
 def test_dynamic_range_and_structured_rows(backend, local):
-    # Stay within finite FP32 square/sum arithmetic; overflow policy is separate.
-    q, k, p, c, s = _inputs(257, 4, 1)
+    q, k, p, c, s = _inputs(257, 4, 1, local=local)
     scales = torch.exp2(torch.linspace(-60, 60, 257, device=q.device))
     for x in (q, k):
         x.copy_((x.float() * scales[:, None, None]).bfloat16())
@@ -305,6 +320,8 @@ def test_dynamic_range_and_structured_rows(backend, local):
         x[2, :, 0] = 1e10
         x[3, :, ::2] = 1
         x[3, :, 1::2] = -1
+        # Largest uniform BF16 magnitude with a finite 128-term FP32 square sum.
+        x[4] = 181 * 2**53
     p[:] = 131071  # Repeated positions must not couple independent rows.
     actual = qknorm_scaled_rope_forward(q, k, p, c, s, is_local=local, backend=backend)
     expected = qknorm_scaled_rope_fixed_tree_reference(q, k, p, c, s, is_local=local)
@@ -342,7 +359,7 @@ def test_positions_revalidated_after_success(backend, invalid):
 
 def test_nonempty_input_rejects_empty_table(backend):
     q, k, p, c, s = _inputs(1)
-    c, s = build_rope_table(0, device="cuda")
+    c, s = validation_table(0)
     with pytest.raises(ValueError, match="outside"):
         qknorm_scaled_rope_forward(q, k, p, c, s, is_local=True, backend=backend)
 
@@ -383,6 +400,18 @@ def test_triton_bounds_scan_large_and_empty():
     assert not _positions_outside_table(p[:0], 0)
 
 
+def test_cuda_autograd_backward_avoids_bounds_host_read(cuda_extension):
+    q, k, p, c, s = _inputs(2, 1, 1)
+    q.requires_grad_()
+    k.requires_grad_()
+    out = qknorm_scaled_rope(q, k, p, c, s, is_local=True, backend="cuda")
+    upstream = _upstream(q, k)
+    # Profile CPU dispatch only. The bounds scan used to call invalid.item<int>().
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as trace:
+        torch.autograd.grad(out, (q, k), grad_outputs=upstream)
+    assert "aten::item" not in {event.name for event in trace.events()}
+
+
 def test_native_backward_rechecks_positions(cuda_extension):
     q, k, p, c, s = _inputs(257, 1, 1)
     saved = qknorm_scaled_rope_forward(q, k, p, c, s, is_local=True, backend="cuda")
@@ -395,7 +424,7 @@ def test_native_backward_rechecks_positions(cuda_extension):
 
 @pytest.mark.parametrize("exponent", [50, 55, 60])
 def test_backward_large_constant_input_fp64(backend, exponent):
-    q, k, p, c, s = _inputs(1, 1, 1)
+    q, k, p, c, s = _inputs(1, 1, 1, local=False)
     q.fill_(2.0**exponent)
     k.fill_(2.0**exponent)
     q.requires_grad_()
@@ -415,7 +444,7 @@ def test_backward_large_constant_input_fp64(backend, exponent):
 
 @pytest.mark.parametrize("local", [False, True])
 def test_backward_dynamic_range_independent_fp64(backend, local):
-    q, k, p, c, s = _inputs(25, 4, 1)
+    q, k, p, c, s = _inputs(25, 4, 1, local=local)
     scales = torch.exp2(torch.linspace(-60, 60, 25, device=q.device))[:, None, None]
     q = (q.float() * scales).bfloat16().requires_grad_()
     k = (k.float() * scales).bfloat16().requires_grad_()
@@ -440,10 +469,13 @@ def test_shared_table_lifecycle_and_dispatch(backend):
 
     q, k, p, c, s = _inputs(2, 4, 1)
     identity = table_identity(c, s)
-    # Preserve the existing arithmetic/table bits; this change governs ownership.
-    rc, rs = reference_table(131072, device="cuda")
-    _assert_bits(c, rc)
-    _assert_bits(s, rs)
+    if torch.version.hip is None:
+        rc, rs = reference_table(131072, device="cuda")
+        _assert_bits(c, rc)
+        _assert_bits(s, rs)
+    else:
+        # HIP consumes the NVIDIA bits. Local trig need not reproduce them.
+        rc, rs = c.clone(), s.clone()
     loaded_c, loaded_s = load_shared_rope_table(c.cpu(), s.cpu(), expected=identity, device="cuda")
     assert table_identity(loaded_c, loaded_s) == identity
     original = qknorm_scaled_rope_forward(q, k, p, c, s, is_local=True, backend=backend)
@@ -462,11 +494,12 @@ def test_shared_table_lifecycle_and_dispatch(backend):
         qknorm_scaled_rope_forward(q, k, p, loaded_c, loaded_s, is_local=True, backend=backend)
 
 
+@pytest.mark.skipif(torch.version.hip is not None, reason="NVIDIA-only table producer")
 def test_shared_table_build_inference_mode():
     _require_gpu()
     from rl_engine.ops.rope.rope_table import table_identity
 
     with torch.inference_mode():
-        c, s = build_rope_table(8, device="cuda")
+        c, s = build_shared_rope_table(8, device="cuda")
         assert table_identity(c, s).length == 8
     assert not c.is_inference()

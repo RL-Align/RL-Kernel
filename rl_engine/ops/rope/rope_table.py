@@ -29,7 +29,7 @@ class RoPETableIdentity:
     layout: str = "cos-then-sin/bf16-le/row-major/Px64"
 
 
-def _metadata(cos, sin):
+def _metadata(cos, sin, *, require_version=True):
     if cos.ndim != 2 or cos.shape[1] != 64 or sin.shape != cos.shape:
         raise ValueError("tables must have matching shape [P, 64]")
     if not 0 <= cos.shape[0] <= 131072:
@@ -39,7 +39,7 @@ def _metadata(cos, sin):
     for t in (cos, sin):
         if t.dtype != torch.bfloat16 or not t.is_contiguous():
             raise ValueError("tables must be contiguous BF16 tensors")
-        if t.is_inference():
+        if require_version and t.is_inference():
             raise ValueError("tables need version counters; create outside inference_mode")
 
 
@@ -122,7 +122,9 @@ def load_shared_rope_table(cos, sin, *, expected: RoPETableIdentity, device):
     CPU loading supports artifact validation/tests, not CPU kernel execution.
     Never derive ``expected`` from the untrusted input being validated.
     """
-    _metadata(cos, sin)
+    # Source tensors may be inference tensors. _digest checks the full metadata
+    # (including version tracking) on the isolated copies before registration.
+    _metadata(cos, sin, require_version=False)
     if not isinstance(expected, RoPETableIdentity) or expected != RoPETableIdentity(
         cos.shape[0], expected.sha256
     ):

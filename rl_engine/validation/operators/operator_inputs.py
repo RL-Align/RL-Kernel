@@ -31,6 +31,7 @@ def make_operator_inputs(
         "rms_norm": _make_rms_norm_inputs,
         "fused_post_norm_residual_pre_norm": _make_fused_add_norm_inputs,
         "qk_norm": _make_qk_norm_inputs,
+        "qknorm_scaled_rope": _make_f2_inputs,
         "pack": _make_pack_inputs,
         "matmul": _make_matmul_inputs,
         "det_gemm": _make_det_gemm_inputs,
@@ -58,6 +59,7 @@ def operator_shape_name(op_name: str, args: argparse.Namespace) -> str:
     vocab = _arg_int(args, "vocab", DEFAULT_VOCAB)
     names = {
         "rms_norm": f"{batch}x{seq}x{_normalized_dim(args)}",
+        "qknorm_scaled_rope": f"{batch}x{seq}x32q2kvx128-{getattr(args, 'f2_layer', 'local')}",
         "fused_post_norm_residual_pre_norm": f"{batch}x{seq}x{_normalized_dim(args)}",
         "qk_norm": f"{batch}x{seq}x{_arg_int(args, 'n_heads', DEFAULT_N_HEADS)}x"
         f"{_arg_int(args, 'head_dim', DEFAULT_HEAD_DIM)}",
@@ -82,6 +84,36 @@ def operator_shape_name(op_name: str, args: argparse.Namespace) -> str:
         return names[op_name]
     except KeyError as exc:
         raise ValueError(f"unsupported operator shape: {op_name}") from exc
+
+
+def _make_f2_inputs(
+    args: argparse.Namespace, dtype: torch.dtype, device: torch.device
+) -> dict[str, Any]:
+    if dtype != torch.bfloat16:
+        raise ValueError("F2 requires BF16")
+    batch, seq = _batch_seq(args)
+    layer = getattr(args, "f2_layer", "local")
+    if layer not in ("local", "global"):
+        raise ValueError("F2 layer must be local or global")
+    positions = table = None
+    if layer == "local":
+        if device.type == "cpu":
+            from rl_engine.reference.rope.qknorm_scaled_rope import build_rope_table
+
+            table = build_rope_table(seq, device=device)
+        else:
+            from rl_engine.validation.operators.f2_tables import validation_table
+
+            table = validation_table(seq, device=device)
+        positions = torch.arange(seq, device=device, dtype=torch.int64).repeat(batch)
+    return {
+        "q": _floating_tensor((batch * seq, 32, 128), args, dtype, device, offset=0),
+        "k": _floating_tensor((batch * seq, 2, 128), args, dtype, device, offset=1),
+        "positions": positions,
+        # Keep the registered pair together. Cloning individual tensor inputs
+        # for the backward check would invalidate their table identity.
+        "table": table,
+    }
 
 
 def _make_rms_norm_inputs(

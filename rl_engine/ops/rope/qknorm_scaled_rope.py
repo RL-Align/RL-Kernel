@@ -82,6 +82,9 @@ def qknorm_scaled_rope_forward(
     arguments. No fallback or implicit detach of a requested training computation.
     Local tables must be a verified pair from build_shared_rope_table or
     load_shared_rope_table; table identity and mutation are checked before dispatch.
+
+    Q/K must be finite BF16 with finite FP32 squares and partial sums in each
+    128-channel head. Overflow silently zeros the affected head's output and rstd.
     """
     if backend not in ("cuda", "triton"):
         raise ValueError("backend must be 'cuda' or 'triton'")
@@ -116,7 +119,10 @@ def _dispatch_backward(q, k, gq, gk, rq, rk, positions, cos, sin, *, is_local, b
 
         if _C is None or not hasattr(_C, "qknorm_scaled_rope_backward"):
             raise RuntimeError("F2 CUDA backward extension is unavailable; rebuild rl_engine._C")
-        return _C.qknorm_scaled_rope_backward(q, k, gq, gk, rq, rk, positions, cos, sin, is_local)
+        # ctx.saved_tensors has checked versions since forward validated positions.
+        return _C.qknorm_scaled_rope_backward(
+            q, k, gq, gk, rq, rk, positions, cos, sin, is_local, True
+        )
     from rl_engine.backends.shared.triton.rope.qknorm_scaled_rope import _backward
 
     return _backward(q, k, gq, gk, rq, rk, positions, cos, sin, is_local=is_local)
@@ -173,5 +179,8 @@ def qknorm_scaled_rope(
     Position/table tensors are constants (no gradients), and higher derivatives
     are unsupported. Autograd saves Q/K, FP32 rstd and local table/position tensors;
     version counters reject mutation between forward and backward.
+
+    Q/K must be finite BF16 with finite FP32 squares and partial sums in each
+    128-channel head. Overflow silently zeros the affected head's forward output.
     """
     return _QKNormScaledRoPE.apply(q, k, positions, cos, sin, is_local, backend)

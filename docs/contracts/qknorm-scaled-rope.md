@@ -77,6 +77,19 @@ one final BF16 cast do not reproduce this eager behavior. Global layers return
 
 F2 accepts contiguous BF16 Q `[T,Hq,128]` and K `[T,Hk,128]` on the same GPU. Outputs preserve shape and dtype. Empty inputs return empty outputs. For local layers, absolute int64 positions `[T]` index a registered pair of BF16 tables `[P,64]`. Positions must be within the table and pinned context limit.
 
+## Supported numerical range
+
+For each 128-element Q or K head, callers must supply finite BF16 values
+whose FP32 squares and every partial sum in the reduction below remain finite.
+This precondition applies to both CUDA and Triton. Neither backend checks it
+at runtime. Results outside this range are unspecified.
+
+For example, a head filled with `2**60` has a representable sum of squares
+of `2**127`. With `2**61`, the sum reaches `2**129` and overflows FP32
+before division by 128, even though the mean square fits in FP32. With finite
+inputs, overflow makes the reciprocal RMS zero and silently produces an
+all-zero output for that head. No exception is raised.
+
 ## Strict arithmetic
 
 Use FP32 accumulation independent of batch size, row placement and chunk size.
@@ -191,8 +204,10 @@ loss.backward()
 
 CUDA/Triton backward use the same per-head mapping as forward. The raw CUDA
 backward binding validates gradient and saved-rstd geometry, device and dtype.
-Bounds validation remains synchronous; graph capture and runtime registry binding
-are not provided by this entry point.
+Forward and standalone CUDA backward check position bounds synchronously.
+Autograd reuses forward-validated positions after PyTorch checks saved tensor
+versions. CUDA backward guards table reads on device without a second host sync.
+Graph capture and runtime registry binding remain unsupported.
 
 ## Table identity contract
 
@@ -209,7 +224,10 @@ bits in little-endian row-major order. Metadata includes algorithm, theta,
 dimension, position start, length and layout; the digest excludes itself.
 `load_shared_rope_table(cos, sin, expected=identity, device=target)` validates
 metadata and content against a **trusted producer identity**, then registers
-isolated copies. An identity supplied alongside an untrusted payload is not proof
+isolated copies. The loader accepts source tensors created in inference mode.
+It checks their structure first, then checks version tracking and the digest
+on the owned copies before registration.
+An identity supplied alongside an untrusted payload is not proof
 of mathematical correctness. Runtime integrations must pin/distribute the trusted
 identity separately. Independent builds across GPUs/PyTorch versions may differ;
 share the same canonical artifact for cross-engine/cross-GPU consistency.
@@ -230,6 +248,10 @@ CPU artifact loading supports tests; it does not introduce a CPU kernel fallback
 ## Validation
 
 On A100, build the standard extension and run the F2 suites from the repository root.
+Use PyTorch headers compatible with the repository's C++17 host flags.
+For headers requiring C++20, the isolated F2 tests support
+`RL_KERNEL_F2_TEST_JIT=1` and use PyTorch's default compiler standard.
+The WS1 CUDA subprocess still needs a compatible standard extension build.
 
 ```bash
 export TORCH_CUDA_ARCH_LIST=8.0 RL_KERNEL_REQUIRE_EXT=1
@@ -238,6 +260,57 @@ python setup.py build_ext --inplace
 python -m pytest -q tests/ops/rope/test_qknorm_scaled_rope{,_forward}.py tests/ops/rope/test_rope_table_identity.py
 ```
 
-The suites check CUDA/Triton bit patterns, batch permutations and token partitions. The independent FP64 reference generates its own rotary angles. Current fixtures use provisional relative L2 bounds of 0.02 for forward outputs and 0.03 for gradients per token and head, with gradient reference norms clamped below at 1e-30. Final tolerances remain under review.
+The suites check CUDA/Triton bit patterns, batch permutations and token partitions.
+The GPU partition test compares Q and K elementwise against the independent
+FP64 formula using the WS1 BF16 reduction forward tolerances. The formula
+generates its own rotary angles. The CPU eager smoke test also evaluates a
+separate FP64 calculation with the model's required BF16 casts for its
+elementwise check. At long positions, cancellation can amplify these rounding
+differences. Both tests retain the 0.02 relative L2 smoke bound against the
+uncast formula. GPU gradient checks use a relative L2 bound of 0.03 per token
+and head with reference norms clamped below at 1e-30.
 
 [A100 validation evidence](https://github.com/cr-zhao/RL-Kernel/tree/8bf3e9ce3005b142c6ffe475d3823a0051a0cbf6) includes build logs, test results, device kernel traces and native eager benchmark samples. ROCm validation is pending.
+
+## ROCm test fixtures
+
+Export the full, empty and four-position tables once on NVIDIA CUDA.
+Keep the identity manifest under separate trusted control.
+
+```bash
+python -m rl_engine.validation.operators.f2_tables ./f2-tables ./f2-trusted.json
+```
+
+Copy the payload directory to the HIP host and provision the pinned manifest
+independently. Run from the repository root with paths to both.
+
+```bash
+export RL_KERNEL_F2_TABLE_DIR=/path/to/f2-tables
+export RL_KERNEL_F2_TRUSTED_MANIFEST=/trusted/f2-trusted.json
+python -m pytest -q -rs tests/ops/rope/test_qknorm_scaled_rope_forward.py
+```
+
+Global Triton cases require no artifact. HIP local cases skip when neither
+variable is set. Incomplete configuration or mismatched artifacts fail validation.
+The NVIDIA producer test runs only on CUDA.
+
+## WS1 operator validation
+
+Run the four NVIDIA SM80+ cases with the F2 extension built and Triton installed.
+
+```bash
+python -m pytest -v tests/validation/operators/test_ws1_gtest_gpu.py -k qknorm_scaled_rope
+```
+
+To reproduce one case, select `cuda` or `triton` and `local` or `global`.
+
+```bash
+python tools/validation/operators/check_operator.py --op qknorm_scaled_rope --candidate cuda --device cuda --dtype bf16 --batch 2 --seq 4 --f2-layer local --check-grad
+```
+
+The gate compares both outputs against the independent FP64 formula using the
+WS1 reduction profile. Autograd differentiates that formula with respect to the
+BF16 input leaves, so the reported Q and K gradients are rounded to BF16.
+Local cases reuse the registered CUDA table across forward and backward checks.
+Global cases omit positions and tables. For a CPU harness smoke test, use
+`--candidate pytorch --device cpu`. This exercises eager autograd only.

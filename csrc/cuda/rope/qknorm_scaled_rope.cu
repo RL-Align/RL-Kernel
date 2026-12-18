@@ -105,7 +105,7 @@ __global__ void f2_backward(
     const bf16* q, const bf16* k, const bf16* gq, const bf16* gk,
     const float* rq, const float* rk, const int64_t* positions,
     const bf16* cosine, const bf16* sine, bf16* dq, bf16* dk,
-    int64_t hq, int64_t hk
+    int64_t hq, int64_t hk, int64_t coverage
 ) {
     const int d = threadIdx.x;
     const int64_t row = blockIdx.x;
@@ -125,7 +125,10 @@ __global__ void f2_backward(
     if constexpr (Local) {
         incoming[d] = g;
         __syncthreads();
-        const int64_t idx = positions[token] * 64 + d % 64;
+        // Guard even a private caller that incorrectly claims saved positions.
+        const int64_t pos = positions[token];
+        CUDA_KERNEL_ASSERT(pos >= 0 && pos < coverage);
+        const int64_t idx = pos * 64 + d % 64;
         const float c = __bfloat162float(cosine[idx]);
         const float s = __bfloat162float(sine[idx]);
         const float partner = incoming[(d + 64) % 128];
@@ -157,7 +160,7 @@ static F2Inputs check_f2_inputs(
     const torch::Tensor& q, const torch::Tensor& k,
     const c10::optional<torch::Tensor>& positions,
     const c10::optional<torch::Tensor>& cosine,
-    const c10::optional<torch::Tensor>& sine, bool local
+    const c10::optional<torch::Tensor>& sine, bool local, bool saved_positions = false
 ) {
 #ifdef RL_KERNEL_F2_FAST_MATH_BUILD
     TORCH_CHECK(false, "F2 strict forward is unavailable in a fast-math build");
@@ -194,7 +197,7 @@ static F2Inputs check_f2_inputs(
                     cos.scalar_type() == at::kBFloat16 && sin.scalar_type() == at::kBFloat16 &&
                     cos.is_contiguous() && sin.is_contiguous(),
                     "F2 tables must be contiguous BF16 on the Q/K device");
-        if (pos.numel()) {
+        if (!saved_positions && pos.numel()) {
             auto invalid = torch::empty({}, pos.options().dtype(at::kInt));
             f2_check_positions<<<1, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
                 pos.data_ptr<int64_t>(), pos.numel(), cos.size(0), invalid.data_ptr<int>());
@@ -248,9 +251,9 @@ std::vector<torch::Tensor> qknorm_scaled_rope_backward_cuda(
     torch::Tensor rq, torch::Tensor rk,
     c10::optional<torch::Tensor> positions,
     c10::optional<torch::Tensor> cosine,
-    c10::optional<torch::Tensor> sine, bool local
+    c10::optional<torch::Tensor> sine, bool local, bool saved_positions
 ) {
-    const auto inputs = check_f2_inputs(q, k, positions, cosine, sine, local);
+    const auto inputs = check_f2_inputs(q, k, positions, cosine, sine, local, saved_positions);
     const c10::cuda::CUDAGuard guard(q.device());
     TORCH_CHECK(gq.device() == q.device() && gk.device() == q.device() &&
                 gq.scalar_type() == at::kBFloat16 && gk.scalar_type() == at::kBFloat16 &&
@@ -276,11 +279,11 @@ std::vector<torch::Tensor> qknorm_scaled_rope_backward_cuda(
     if (local) {
         f2_backward<true><<<inputs.rows, 128, 0, stream>>>(qp, kp, gqp, gkp,
             rq.data_ptr<float>(), rk.data_ptr<float>(), inputs.positions,
-            inputs.cosine, inputs.sine, dqp, dkp, q.size(1), k.size(1));
+            inputs.cosine, inputs.sine, dqp, dkp, q.size(1), k.size(1), cosine->size(0));
     } else {
         f2_backward<false><<<inputs.rows, 128, 0, stream>>>(qp, kp, gqp, gkp,
             rq.data_ptr<float>(), rk.data_ptr<float>(), nullptr,
-            nullptr, nullptr, dqp, dkp, q.size(1), k.size(1));
+            nullptr, nullptr, dqp, dkp, q.size(1), k.size(1), 0);
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return {dq, dk};

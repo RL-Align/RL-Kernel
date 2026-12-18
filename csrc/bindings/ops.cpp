@@ -15,7 +15,7 @@ std::vector<torch::Tensor> qknorm_scaled_rope_backward_cuda(
     torch::Tensor rq, torch::Tensor rk,
     c10::optional<torch::Tensor> positions,
     c10::optional<torch::Tensor> cosine,
-    c10::optional<torch::Tensor> sine, bool local);
+    c10::optional<torch::Tensor> sine, bool local, bool saved_positions);
 #endif
 
 // Fused LogP Declarations
@@ -663,6 +663,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("qknorm_scaled_rope_forward", &qknorm_scaled_rope_forward_cuda,
           "Muse Glimmer F2 fixed-tree BF16 forward (no autograd)");
     m.def("qknorm_scaled_rope_backward", &qknorm_scaled_rope_backward_cuda,
+          py::arg("q"), py::arg("k"), py::arg("gq"), py::arg("gk"),
+          py::arg("rq"), py::arg("rk"), py::arg("positions"), py::arg("cosine"),
+          py::arg("sine"), py::arg("local"), py::arg("saved_positions") = false,
           "Muse Glimmer F2 fixed-tree BF16 first-order backward");
 #endif
     m.doc() = "RL-Kernel High-Performance Operator Extension Library";

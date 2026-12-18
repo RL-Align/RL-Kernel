@@ -23,6 +23,21 @@ def inputs(tokens=5):
     return q, k
 
 
+def test_uniform_head_fp32_reduction_boundary():
+    # Adjacent BF16 values straddle the limit: 181**2 < 2**15 < 182**2.
+    x = torch.full((1, 1, 128), 181 * 2**53, dtype=torch.bfloat16)
+    assert torch.isfinite(fixed_sum_128(x.float().square())).all()
+    q, k = qknorm_scaled_rope_fixed_tree_reference(x, x, is_local=False)
+    assert torch.equal(q, torch.full_like(x, 3.87))
+    assert torch.equal(k, torch.ones_like(x))
+
+    # Check the excluded arithmetic only. F2 outputs here are unspecified.
+    for value in (182 * 2**53, 2**61):
+        squares = torch.full_like(x, value).float().square()
+        assert torch.isfinite(squares).all()
+        assert torch.isinf(fixed_sum_128(squares)).all()
+
+
 @pytest.mark.parametrize("local", [False, True])
 def test_model_source_expression_and_cast_sensitivity(local):
     q, k = inputs()
@@ -80,8 +95,28 @@ def test_partition_permutation_and_no_mutation(local):
     assert torch.equal(q, before[0]) and torch.equal(k, before[1])
 
 
+def _fp64_forward_with_model_casts(x, scale, positions):
+    """Compute in FP64 between the BF16 boundaries specified by the model."""
+    def rounded(t):
+        return t.bfloat16().double()
+
+    x = x.double()
+    z = rounded(x / (x.square().mean(-1, keepdim=True) + 1e-5).sqrt())
+    z = rounded(z * scale)
+    if positions is None:
+        return z
+    freq = 500000.0 ** (-torch.arange(64, dtype=torch.float64) / 64)
+    angles = positions[:, None, None] * freq
+    cos, sin = rounded(angles.cos()), rounded(angles.sin())
+    lo, hi = z.chunk(2, dim=-1)
+    return rounded(torch.cat((
+        rounded(lo * cos) - rounded(hi * sin),
+        rounded(hi * cos) + rounded(lo * sin),
+    ), dim=-1))
+
+
 @pytest.mark.parametrize("local", [False, True])
-def test_fp64_output_and_gradient_smoke(local):
+def test_fp64_output_and_gradient_smoke(local, f2_forward_tol):
     q, k = inputs(3)
     q.requires_grad_()
     k.requires_grad_()
@@ -100,8 +135,11 @@ def test_fp64_output_and_gradient_smoke(local):
     grads_all = torch.autograd.grad(actual, (q, k, c, s), grad_outputs=upstream, allow_unused=True)
     grads = grads_all[:2]
     grads64 = torch.autograd.grad(expected, (q64, k64), grad_outputs=[g.double() for g in upstream])
-    # Provisional broad smoke bounds, not kernel acceptance thresholds.
-    for y, ref in zip(actual, expected):
+    # At position 131071, cancellation can amplify required BF16 rounding.
+    # Check the model casts elementwise and retain the real-formula L2 check.
+    for y, ref, x, scale in zip(actual, expected, (q, k), (3.87, 1.0)):
+        model = _fp64_forward_with_model_casts(x.detach(), scale, pos if local else None)
+        torch.testing.assert_close(y.double(), model, **f2_forward_tol)
         relative_l2 = torch.linalg.vector_norm(y.double() - ref) / torch.linalg.vector_norm(ref)
         assert relative_l2 < 0.02
     for g, ref in zip(grads, grads64):
@@ -157,7 +195,7 @@ def test_fixed_tree_positive_sum_error_bound():
 
 
 @pytest.mark.parametrize("local", [False, True])
-def test_fixed_tree_reference_partition_and_fp64(local):
+def test_fixed_tree_reference_partition_and_fp64(local, f2_forward_tol):
     q, k = inputs()
     pos = torch.tensor([0, 17, 2047, 2048, 2049])
     c, s = build_rope_table(2050)
@@ -176,6 +214,7 @@ def test_fixed_tree_reference_partition_and_fp64(local):
             torch.cat([p[index] for p in pieces]).view(torch.int16),
         )
         assert torch.equal(whole[index][order].view(torch.int16), permuted[index].view(torch.int16))
+        torch.testing.assert_close(whole[index].double(), expected[index], **f2_forward_tol)
         error = torch.linalg.vector_norm(whole[index].double() - expected[index])
         assert error / torch.linalg.vector_norm(expected[index]) < 0.02
 
