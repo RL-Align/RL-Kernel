@@ -1323,24 +1323,47 @@ class DeterministicFSDP2Sharder:
                         _check_fp32_buffer(f"{name}.main_grad", mg, spec, param.device)
                         _check_fp32_buffer(f"{name}.main_grad_lo", mg_lo, spec, param.device)
                         param_modes[name] = "auto_compensated"
+                    elif param.grad is None:
+                        param_modes[name] = "absent"
                     else:
                         param_modes[name] = "param_grad"
 
             signature = {
                 "contract_version": CONTRACT_VERSION,
                 "op": "fsdp2_reduce_scatter_gradients",
-                "param_modes": sorted(param_modes.items()),
+                "use_explicit_main_grads": main_grads is not None,
+                "trainable_names": sorted(trainable_names),
             }
         except Exception as exc:
             local_error = f"{type(exc).__name__}: {exc}"
 
-        _two_sided_handshake(
+        _, peer_aux = _two_sided_handshake(
             self.collective.group,
             local_ok=(local_error is None),
             local_error=local_error,
             signature=signature,
             context="DeterministicFSDP2Sharder.reduce_scatter_gradients",
+            aux_payload={"param_modes": param_modes},
         )
+
+        # Resolve effective per-parameter mode identically across all ranks so
+        # untouched ("absent") trainable parameters on 0-token or empty-expert
+        # ranks promote cleanly to zero FP32 compensated buffers when peers use
+        # "auto_compensated", while genuine mode conflicts still fail closed.
+        effective_modes: dict[str, str] = {}
+        for name in sorted(trainable_names):
+            modes_set = {aux["param_modes"][name] for aux in peer_aux}
+            if modes_set == {"explicit"}:
+                effective_modes[name] = "explicit"
+            elif modes_set <= {"auto_compensated", "absent"} and "auto_compensated" in modes_set:
+                effective_modes[name] = "auto_compensated"
+            elif modes_set <= {"param_grad", "absent"}:
+                effective_modes[name] = "param_grad"
+            else:
+                raise Qwen4DistributedContractError(
+                    f"incompatible gradient modes across ranks for {name!r}: "
+                    f"{sorted(modes_set)}"
+                )
 
         grad_shards: dict[str, torch.Tensor] = {}
         for name, spec in self.specs.items():
@@ -1348,7 +1371,7 @@ class DeterministicFSDP2Sharder:
                 continue
             param = param_dict[name]
             out_dt = spec.dtype if target_dtype is None else target_dtype
-            mode = param_modes[name]
+            mode = effective_modes[name]
             if mode == "explicit":
                 assert main_grads is not None
                 full_grad = main_grads[name].detach().reshape(-1).contiguous()
@@ -1360,10 +1383,14 @@ class DeterministicFSDP2Sharder:
                     is_singleton_extra_parallel_axis=is_singleton_extra_parallel_axis,
                 )
             elif mode == "auto_compensated":
-                hi_tensor: torch.Tensor = param.main_grad  # type: ignore[attr-defined]
-                lo_tensor: torch.Tensor = param.main_grad_lo  # type: ignore[attr-defined]
-                hi = hi_tensor.detach().reshape(-1).contiguous()
-                lo = lo_tensor.detach().reshape(-1).contiguous()
+                if param_modes[name] == "absent":
+                    hi = torch.zeros(spec.orig_numel, dtype=torch.float32, device=param.device)
+                    lo = torch.zeros(spec.orig_numel, dtype=torch.float32, device=param.device)
+                else:
+                    hi_tensor: torch.Tensor = param.main_grad  # type: ignore[attr-defined]
+                    lo_tensor: torch.Tensor = param.main_grad_lo  # type: ignore[attr-defined]
+                    hi = hi_tensor.detach().reshape(-1).contiguous()
+                    lo = lo_tensor.detach().reshape(-1).contiguous()
                 grad_shards[name] = self.collective.reduce_scatter_1d_compensated(
                     hi,
                     lo,
@@ -2082,6 +2109,11 @@ def ep_combine(
             raise Qwen4DistributedContractError(
                 f"topk_weights must have a supported floating dtype, got {topk_weights.dtype}"
             )
+        if topk_weights.device != expert_outputs.device:
+            raise Qwen4DistributedContractError(
+                f"topk_weights device {topk_weights.device} != "
+                f"expert_outputs device {expert_outputs.device}"
+            )
         if not bool(torch.isfinite(topk_weights).all()):
             raise Qwen4DistributedContractError("topk_weights contains non-finite values")
         if not isinstance(plan.recv_meta, torch.Tensor):
@@ -2411,6 +2443,48 @@ def validate_ownership_layout(layout: ExpertOwnershipLayout) -> None:
         seen_replicas.add(r)
 
 
+def _effective_ownership_sha256(
+    layout: ExpertOwnershipLayout,
+    *,
+    include_ep: bool,
+    include_tp: bool,
+    include_shared: bool,
+) -> str:
+    """Compute canonical SHA-256 over the effective required ownership fields."""
+    if include_ep and include_tp and include_shared:
+        return layout.ownership_sha256
+    canonical: dict[str, Any] = {
+        "contract_version": CONTRACT_VERSION,
+        "layer_id": layout.layer_id,
+        "num_experts": layout.num_experts,
+        "routed_experts": [
+            {
+                "global_expert_id": e.global_expert_id,
+                "shard_key": e.shard_key,
+                **(
+                    {"ep_rank": e.ep_rank, "local_expert_id": e.local_expert_id}
+                    if include_ep
+                    else {}
+                ),
+                **({"tp_rank": e.tp_rank, "tp_size": e.tp_size} if include_tp else {}),
+            }
+            for e in sorted(layout.routed_experts, key=lambda x: x.global_expert_id)
+        ],
+    }
+    if include_ep:
+        canonical["ep_size"] = layout.ep_size
+    if include_tp:
+        canonical["tp_size"] = layout.tp_size
+    if include_shared:
+        canonical["shared_expert"] = {
+            "layer_id": layout.shared_expert.layer_id,
+            "replica_ranks": list(layout.shared_expert.replica_ranks),
+            "sharding_mode": layout.shared_expert.sharding_mode,
+            "shard_key": layout.shared_expert.shard_key,
+        }
+    return hashlib.sha256(_canonical_json_bytes(canonical)).hexdigest()
+
+
 def compare_train_vllm_ep_ownership(
     train_layout: ExpertOwnershipLayout,
     vllm_layout: ExpertOwnershipLayout,
@@ -2463,13 +2537,15 @@ def compare_train_vllm_ep_ownership(
     for eid in range(train_layout.num_experts):
         te = train_map[eid]
         ve = vllm_map[eid]
-        if (te.ep_rank, te.local_expert_id, te.shard_key, te.tp_rank, te.tp_size) != (
-            ve.ep_rank,
-            ve.local_expert_id,
-            ve.shard_key,
-            ve.tp_rank,
-            ve.tp_size,
-        ):
+        t_key: tuple[Any, ...] = (te.shard_key,)
+        v_key: tuple[Any, ...] = (ve.shard_key,)
+        if require_same_ep_size:
+            t_key += (te.ep_rank, te.local_expert_id)
+            v_key += (ve.ep_rank, ve.local_expert_id)
+        if require_same_tp_size:
+            t_key += (te.tp_rank, te.tp_size)
+            v_key += (ve.tp_rank, ve.tp_size)
+        if t_key != v_key:
             drifts.append(
                 f"expert {eid}: train=({te.ep_rank},{te.local_expert_id},{te.shard_key},"
                 f"tp={te.tp_rank}/{te.tp_size}) != vllm=({ve.ep_rank},{ve.local_expert_id},"
@@ -2486,8 +2562,18 @@ def compare_train_vllm_ep_ownership(
             f"!= vllm={vllm_layout.shared_expert!r}"
         )
 
-    train_sha = train_layout.ownership_sha256
-    vllm_sha = vllm_layout.ownership_sha256
+    train_sha = _effective_ownership_sha256(
+        train_layout,
+        include_ep=require_same_ep_size,
+        include_tp=require_same_tp_size,
+        include_shared=require_shared_expert_match,
+    )
+    vllm_sha = _effective_ownership_sha256(
+        vllm_layout,
+        include_ep=require_same_ep_size,
+        include_tp=require_same_tp_size,
+        include_shared=require_shared_expert_match,
+    )
     if train_sha != vllm_sha:
         return _mismatch(f"ownership_sha256 mismatch: train={train_sha} != vllm={vllm_sha}")
 

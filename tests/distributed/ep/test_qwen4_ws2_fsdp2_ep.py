@@ -1092,6 +1092,247 @@ def test_combined_fsdp2_ep_qwen4_moe_vs_ws1_bitwise_parity(
         assert raw_tensor_equal(got["updated_params"][name], ref_p), f"weight mismatch on {name}"
 
 
+def _worker_zero_token_rank_fsdp2_ep(
+    rank: int,
+    world_size: int,
+    port: int,
+    dtype_name: str,
+    result_path: str,
+) -> None:
+    """Rank 0 gets all 8 tokens, rank 1 gets 0 tokens (untouched router/shared/head)."""
+    _init_gloo(rank, world_size, port, timeout=_FAULT_GLOO_TIMEOUT)
+    try:
+        dtype = getattr(torch, dtype_name)
+        num_tokens = 8
+        lr = 0.05
+        x_global, target_ids, dout_logits = _make_global_inputs(
+            num_tokens=num_tokens, hidden_size=32, vocab_size=32, dtype=dtype
+        )
+        if rank == 0:
+            x_local = x_global.clone().requires_grad_(True)
+            t_local = target_ids.clone()
+            dout_local = dout_logits.clone()
+        else:
+            x_local = torch.empty((0, 32), dtype=dtype, requires_grad=True)
+            t_local = torch.empty((0,), dtype=torch.int64)
+            dout_local = torch.empty((0, 32), dtype=torch.float32)
+
+        model = Qwen4ReducedMoEBlock(
+            hidden_size=32,
+            moe_intermediate_size=16,
+            shared_intermediate_size=16,
+            num_experts=16,
+            top_k=QWEN4_TOP_K,
+            vocab_size=32,
+            ep_size=world_size,
+            ep_rank=rank,
+            dtype=dtype,
+            reduction_order="balanced_rank_tree",
+            include_frozen_ple=True,
+        )
+        with DeterministicFSDP2Collective(
+            dist.group.WORLD, device="cpu", reduction_order="balanced_rank_tree"
+        ) as coll:
+            sharder = DeterministicFSDP2Sharder(
+                model,
+                coll,
+                frozen_param_names=("ple_embedding",),
+                ep_sharded_param_names=_EP_SHARDED_PARAMS,
+            )
+            sharder.all_gather_parameters()
+            out = model(x_local, ep_group=dist.group.WORLD, target_token_ids=t_local)
+            out["logits"].backward(dout_local)
+
+            fsdp_grad_shards = sharder.reduce_scatter_gradients()
+            sharder.sgd_step(fsdp_grad_shards, lr=lr)
+            updated_fsdp = sharder.all_gather_parameters()
+
+            ep_grads: dict[str, torch.Tensor] = {}
+            ep_updated: dict[str, torch.Tensor] = {}
+            with torch.no_grad():
+                for pname in _EP_SHARDED_PARAMS:
+                    param = getattr(model, pname)
+                    mg = getattr(param, "main_grad", None)
+                    g = mg.detach().to(param.dtype) if mg is not None else torch.zeros_like(param)
+                    ep_grads[pname] = _gather_varlen_rows(g, dist.group.WORLD, world_size)
+                    param.copy_((param.float() - lr * g.float()).to(param.dtype))
+                    ep_updated[pname] = _gather_varlen_rows(
+                        param.detach().clone(), dist.group.WORLD, world_size
+                    )
+
+            full_fsdp_grads = {
+                name: coll.all_gather_1d(
+                    g_shard, unpadded_numel=sharder.specs[name].orig_numel
+                ).view(sharder.specs[name].shape)
+                for name, g_shard in fsdp_grad_shards.items()
+            }
+            logits_all = _gather_varlen_rows(out["logits"].detach(), dist.group.WORLD, world_size)
+            dx_all = _gather_varlen_rows(x_local.grad.detach(), dist.group.WORLD, world_size)
+            if rank == 0:
+                torch.save(
+                    {
+                        "logits": logits_all,
+                        "dx": dx_all,
+                        "grads": {**full_fsdp_grads, **ep_grads},
+                        "updated": {
+                            **{k: v.detach().clone() for k, v in updated_fsdp.items()},
+                            **ep_updated,
+                        },
+                    },
+                    result_path,
+                )
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.ws2
+@pytest.mark.parametrize("dtype_name", ["float32", "bfloat16"])
+def test_zero_token_rank_fsdp2_ep_bitwise_parity(dtype_name: str) -> None:
+    """Rank 1 with 0 tokens (untouched router/shared/head) reduces cleanly with WS=1 parity."""
+    dtype = getattr(torch, dtype_name)
+    ref = _run_ws1_reference(
+        num_tokens=8,
+        num_experts=16,
+        top_k=QWEN4_TOP_K,
+        dtype=dtype,
+        reduction_order="balanced_rank_tree",
+        lr=0.05,
+    )
+    port = _find_free_port()
+    with tempfile.TemporaryDirectory() as tmpdir:
+        result_path = str(Path(tmpdir) / "zero_tok.pt")
+        mp.spawn(
+            _worker_zero_token_rank_fsdp2_ep,
+            args=(2, port, dtype_name, result_path),
+            nprocs=2,
+            join=True,
+        )
+        got = torch.load(result_path, weights_only=True)
+
+    assert raw_tensor_equal(got["logits"], ref["logits"])
+    assert raw_tensor_equal(got["dx"], ref["grad_x"])
+    for name, ref_g in ref["grads"].items():
+        if ref_g is None:
+            assert name not in got["grads"]
+        else:
+            assert raw_tensor_equal(got["grads"][name], ref_g), f"grad mismatch on {name}"
+    for name, ref_p in ref["updated_params"].items():
+        assert raw_tensor_equal(got["updated"][name], ref_p), f"weight mismatch on {name}"
+
+
+def _worker_fsdp2_only_moe_untouched_experts(
+    rank: int,
+    world_size: int,
+    port: int,
+    result_path: str,
+) -> None:
+    """FSDP2-only MoE (ep_size=1 per rank) where each rank touches disjoint experts."""
+    _init_gloo(rank, world_size, port, timeout=_FAULT_GLOO_TIMEOUT)
+    try:
+        num_tokens = 8
+        lr = 0.05
+        x_global, target_ids, dout_logits = _make_global_inputs(
+            num_tokens=num_tokens, hidden_size=32, vocab_size=32, dtype=torch.bfloat16
+        )
+        # Rank 0 routes only to experts [0..3]; rank 1 routes only to experts [4..7].
+        r0_ids = torch.arange(4, dtype=torch.int64).unsqueeze(0).expand(4, 4).contiguous()
+        r1_ids = (torch.arange(4, dtype=torch.int64) + 4).unsqueeze(0).expand(4, 4).contiguous()
+        o_ids = r0_ids if rank == 0 else r1_ids
+        w = torch.tensor([0.4, 0.3, 0.2, 0.1], dtype=torch.float32)
+        o_w = w.unsqueeze(0).expand(4, 4).contiguous()
+
+        start = rank * 4
+        x_local = x_global[start : start + 4].clone().requires_grad_(True)
+        t_local = target_ids[start : start + 4].clone()
+        dout_local = dout_logits[start : start + 4].clone()
+
+        model = Qwen4ReducedMoEBlock(
+            hidden_size=32,
+            moe_intermediate_size=16,
+            shared_intermediate_size=16,
+            num_experts=8,
+            top_k=4,
+            vocab_size=32,
+            ep_size=1,
+            ep_rank=0,
+            dtype=torch.bfloat16,
+            reduction_order="balanced_rank_tree",
+            include_frozen_ple=True,
+        )
+        with DeterministicFSDP2Collective(
+            dist.group.WORLD, device="cpu", reduction_order="balanced_rank_tree"
+        ) as coll:
+            # No ep_sharded_param_names: ALL trainable params (including experts) are FSDP2-sharded.
+            sharder = DeterministicFSDP2Sharder(model, coll, frozen_param_names=("ple_embedding",))
+            sharder.all_gather_parameters()
+            out = model(
+                x_local,
+                ep_group=None,
+                target_token_ids=t_local,
+                override_topk_ids=o_ids,
+                override_topk_weights=o_w,
+            )
+            out["logits"].backward(dout_local)
+            grad_shards = sharder.reduce_scatter_gradients()
+            sharder.sgd_step(grad_shards, lr=lr)
+            updated = sharder.all_gather_parameters()
+            full_grads = {
+                name: coll.all_gather_1d(
+                    g_shard, unpadded_numel=sharder.specs[name].orig_numel
+                ).view(sharder.specs[name].shape)
+                for name, g_shard in grad_shards.items()
+            }
+            if rank == 0:
+                torch.save(
+                    {
+                        "grads": full_grads,
+                        "updated": {k: v.detach().clone() for k, v in updated.items()},
+                    },
+                    result_path,
+                )
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.ws2
+def test_fsdp2_only_moe_untouched_experts_bitwise_parity() -> None:
+    """FSDP2-only MoE with disjoint per-rank experts matches WS=1 bitwise."""
+    r0_ids = torch.arange(4, dtype=torch.int64).unsqueeze(0).expand(4, 4)
+    r1_ids = (torch.arange(4, dtype=torch.int64) + 4).unsqueeze(0).expand(4, 4)
+    all_ids = torch.cat([r0_ids, r1_ids], dim=0).contiguous()
+    w = torch.tensor([0.4, 0.3, 0.2, 0.1], dtype=torch.float32)
+    all_w = w.unsqueeze(0).expand(8, 4).contiguous()
+
+    ref = _run_ws1_reference(
+        num_tokens=8,
+        num_experts=8,
+        top_k=4,
+        dtype=torch.bfloat16,
+        reduction_order="balanced_rank_tree",
+        lr=0.05,
+        override_topk_ids=all_ids,
+        override_topk_weights=all_w,
+    )
+    port = _find_free_port()
+    with tempfile.TemporaryDirectory() as tmpdir:
+        result_path = str(Path(tmpdir) / "fsdp2_moe.pt")
+        mp.spawn(
+            _worker_fsdp2_only_moe_untouched_experts,
+            args=(2, port, result_path),
+            nprocs=2,
+            join=True,
+        )
+        got = torch.load(result_path, weights_only=True)
+
+    for name, ref_g in ref["grads"].items():
+        if ref_g is None:
+            assert name not in got["grads"]
+        else:
+            assert raw_tensor_equal(got["grads"][name], ref_g), f"grad mismatch on {name}"
+    for name, ref_p in ref["updated_params"].items():
+        assert raw_tensor_equal(got["updated"][name], ref_p), f"weight mismatch on {name}"
+
+
 # --------------------------------------------------------------------------- #
 # 5. vLLM EP Ownership Alignment Tests (Including TP Metadata - Finding #6)
 # --------------------------------------------------------------------------- #
@@ -1130,6 +1371,66 @@ def test_vllm_ep_ownership_tp_mismatch_fails_and_changes_hash() -> None:
 
     with pytest.raises(Qwen4DistributedContractError, match="tp_size mismatch"):
         compare_train_vllm_ep_ownership(train_tp1, vllm_tp8)
+
+
+@pytest.mark.unit
+@pytest.mark.ws2
+def test_vllm_ep_ownership_relaxed_flags_consistent() -> None:
+    """Relaxing require_same_ep_size / tp_size / shared_expert_match succeeds consistently."""
+    base_train = build_veomni_ep_ownership(num_experts=16, ep_size=4, tp_size=1, layer_id=0)
+
+    # 1) require_same_ep_size=False allows ep_size 4 vs 2 (and shared replica diff if also relaxed).
+    vllm_ep2 = build_vllm_ep_ownership(num_experts=16, ep_size=2, tp_size=1, layer_id=0)
+    rep_ep = compare_train_vllm_ep_ownership(
+        base_train,
+        vllm_ep2,
+        require_same_ep_size=False,
+        require_shared_expert_match=False,
+    )
+    assert rep_ep.matched is True
+    # Still fails when a non-relaxed dimension (tp_size) differs.
+    vllm_ep2_tp8 = build_vllm_ep_ownership(num_experts=16, ep_size=2, tp_size=8, layer_id=0)
+    rep_ep_bad_tp = compare_train_vllm_ep_ownership(
+        base_train,
+        vllm_ep2_tp8,
+        require_same_ep_size=False,
+        require_shared_expert_match=False,
+        fail_on_mismatch=False,
+    )
+    assert rep_ep_bad_tp.matched is False
+
+    # 2) require_same_tp_size=False allows tp_size 1 vs 8 when EP & shared match.
+    vllm_tp8 = build_vllm_ep_ownership(num_experts=16, ep_size=4, tp_size=8, layer_id=0)
+    rep_tp = compare_train_vllm_ep_ownership(base_train, vllm_tp8, require_same_tp_size=False)
+    assert rep_tp.matched is True
+    # Still fails when ep_size differs.
+    rep_tp_bad_ep = compare_train_vllm_ep_ownership(
+        base_train,
+        vllm_ep2_tp8,
+        require_same_tp_size=False,
+        fail_on_mismatch=False,
+    )
+    assert rep_tp_bad_ep.matched is False
+
+    # 3) require_shared_expert_match=False allows shared_expert_mode diff when EP & TP match.
+    vllm_shared_tp = build_vllm_ep_ownership(
+        num_experts=16, ep_size=4, tp_size=1, layer_id=0, shared_expert_mode="tp_sharded"
+    )
+    rep_sh = compare_train_vllm_ep_ownership(
+        base_train, vllm_shared_tp, require_shared_expert_match=False
+    )
+    assert rep_sh.matched is True
+    # Still fails when tp_size differs.
+    vllm_shared_tp8 = build_vllm_ep_ownership(
+        num_experts=16, ep_size=4, tp_size=8, layer_id=0, shared_expert_mode="tp_sharded"
+    )
+    rep_sh_bad_tp = compare_train_vllm_ep_ownership(
+        base_train,
+        vllm_shared_tp8,
+        require_shared_expert_match=False,
+        fail_on_mismatch=False,
+    )
+    assert rep_sh_bad_tp.matched is False
 
 
 @pytest.mark.unit
@@ -1381,6 +1682,12 @@ def test_fail_closed_contract_errors() -> None:
         ep_combine(
             torch.ones(2, 8, dtype=torch.float32),
             torch.tensor([[float("nan"), 0.5]], dtype=torch.float32),
+            plan,
+        )
+    with pytest.raises(Qwen4DistributedContractError, match="topk_weights device"):
+        ep_combine(
+            torch.ones(2, 8, dtype=torch.float32),
+            torch.empty((1, 2), dtype=torch.float32, device="meta"),
             plan,
         )
 
@@ -1911,6 +2218,21 @@ def _worker_unilateral_fault(
                 )
                 x_arg: Any = None if rank == 0 else torch.ones(2, 16, dtype=torch.float32)
                 model(x_arg, ep_group=dist.group.WORLD)
+            elif fault_kind == "weights_device_mismatch":
+                ids = torch.tensor([[0, 2]], dtype=torch.int64)
+                plan = build_ep_dispatch_plan(
+                    ids,
+                    num_experts=4,
+                    hidden_size=8,
+                    dtype=torch.float32,
+                    ep_group=dist.group.WORLD,
+                )
+                w = (
+                    torch.empty((1, 2), dtype=torch.float32, device="meta")
+                    if rank == 0
+                    else torch.tensor([[0.5, 0.5]], dtype=torch.float32)
+                )
+                ep_combine(torch.ones(sum(plan.recv_counts), 8, dtype=torch.float32), w, plan)
             else:
                 raise ValueError(f"unknown fault_kind {fault_kind}")
         except Qwen4DistributedContractError:
@@ -1960,6 +2282,7 @@ def _worker_unilateral_fault(
         "dispatch_plan_none",
         "combine_plan_none",
         "model_hidden_none",
+        "weights_device_mismatch",
     ],
 )
 def test_two_sided_fail_closed_unilateral_faults_no_timeout(fault_kind: str) -> None:
