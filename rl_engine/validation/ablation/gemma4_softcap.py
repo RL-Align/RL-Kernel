@@ -204,27 +204,18 @@ def _batch_composition(
         for name, value in _capture(_run_fp32(softcap, row), target, logprob).items():
             alone[name][i] = value[0]
 
-    batch = full
-    if len(rows) == 1:
-        # A one-row input still needs a genuine change of batch and row position.
-        mixed_logits = torch.cat((torch.zeros_like(rows), rows))
-        mixed_ids = torch.cat((torch.zeros_like(ids), ids)) if ids is not None else None
-        mixed = _capture(_run_fp32(softcap, mixed_logits), mixed_ids, logprob)
-        batch = {name: value[1:] for name, value in mixed.items()}
-
-    result = _compare(alone, batch, mask, probe="softcap_batch_composition")
-    result["synthetic_peer"] = len(rows) == 1
-    result["batch_rows"] = 2 if len(rows) == 1 else mask.numel()
+    result = _compare(alone, full, mask, probe="softcap_batch_composition")
+    result["batch_rows"] = mask.numel()
     return result
 
 
-def _observations(
+def _runtime_boundaries(
     values: Mapping[str, Tensor], logits: Tensor, targets: Tensor | None, mask: Tensor
 ) -> dict[str, Tensor]:
     if not isinstance(values, Mapping) or not values or values.keys() - _OUTPUTS.keys():
-        raise ValueError("observed expects capped_logits, logprob, or both")
+        raise ValueError("runtime_outputs expects capped_logits, logprob, or both")
     if "logprob" in values and targets is None:
-        raise ValueError("observed logprob requires target_ids")
+        raise ValueError("runtime_outputs logprob requires target_ids")
     packed = {}
     for key, name in _OUTPUTS.items():
         if key not in values:
@@ -340,12 +331,22 @@ def _local_replay(
     target_ids: Tensor | None,
     active_mask: Tensor | None,
     use_registry: bool,
-    observed: Mapping[str, Tensor] | None,
+    runtime_outputs: Mapping[str, Tensor] | None,
     selected: set[str],
 ) -> dict[str, Any]:
     mask, targets = _validate_inputs(logits, target_ids, active_mask)
-    external = _observations(observed, logits, targets, mask) if observed is not None else {}
-    if selected == {"observed"} and "selected_score" not in external:
+    active_rows = int(mask.sum().item())
+    if "softcap_batch_composition" in selected and active_rows < 2:
+        raise ValueError(
+            "C1 (softcap_batch_composition) requires at least two active rows after active_mask. "
+            "Provide another active row or select a subset such as checks=['repeat_control']."
+        )
+    external = (
+        _runtime_boundaries(runtime_outputs, logits, targets, mask)
+        if runtime_outputs is not None
+        else {}
+    )
+    if selected == {"runtime_outputs"} and "selected_score" not in external:
         targets = None
     softcap, logprob, route = _operators(
         logits.device,
@@ -417,14 +418,54 @@ def _local_replay(
             "hip_version": torch.version.hip,
             "input_dtype": str(logits.dtype),
             "shape": list(logits.shape),
-            "active_rows": int(mask.sum().item()),
+            "active_rows": active_rows,
             "cap": 30.0,
             **route,
         },
         "repeat_control": repeat,
-        "observed": check,
+        "runtime_outputs": check,
         "arms": arms,
     }
+
+
+def _select_checks(available: set[str], checks: Sequence[str] | None) -> set[str]:
+    """Resolve explicit requests or run everything supported by the supplied inputs."""
+    if checks is None:
+        if not available:
+            raise ValueError("provide logits or control_pairs")
+        return available
+    if (
+        not isinstance(checks, Sequence)
+        or isinstance(checks, str)
+        or not checks
+        or not all(isinstance(name, str) for name in checks)
+        or len(checks) != len(set(checks))
+    ):
+        raise ValueError("checks expects a nonempty sequence of unique names")
+    selected = set(checks)
+    # C1 is the only control that can be replayed from local softcap inputs.
+    if "C1" in selected and "softcap_batch_composition" in available:
+        selected.add("softcap_batch_composition")
+        if "C1" not in available:
+            selected.remove("C1")
+    missing = selected - available
+    if not missing:
+        return selected
+    unknown = missing.difference(_PAIRS, _LOCAL, {"runtime_outputs"})
+    if unknown:
+        raise ValueError(f"unknown checks {sorted(unknown)}")
+    for row, (left, right) in _PAIRS.items():
+        if row in missing:
+            alternative = "logits or " if row == "C1" else ""
+            raise ValueError(
+                f"{row} requires {alternative}control_pairs['{row}'] "
+                f"with {left} and {right} captures"
+            )
+    if "runtime_outputs" in missing:
+        raise ValueError("runtime_outputs requires logits and captured capped_logits or logprob")
+    if "softcap_after_logprob" in missing:
+        raise ValueError("softcap_after_logprob requires logits and target_ids")
+    raise ValueError(f"local checks {sorted(missing)} require logits")
 
 
 @torch.no_grad()
@@ -432,63 +473,58 @@ def run_logit_softcap_ablation(
     logits: Tensor | None = None,
     target_ids: Tensor | None = None,
     *,
+    runtime_outputs: Mapping[str, Tensor] | None = None,
+    control_pairs: Mapping[str, _Pair] | None = None,
+    checks: Sequence[str] | None = None,
     active_mask: Tensor | None = None,
     use_registry: bool = False,
-    observed: Mapping[str, Tensor] | None = None,
-    comparisons: Mapping[str, _Pair] | None = None,
-    only: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """Run the applicable softcap probes on fixed [*rows, vocab] logits.
+    """Replay Gemma 4 softcap or compare captures from two execution contexts.
 
-    Provide target_ids for selected-logprob checks. Pass aligned FP32 capped_logits
-    and/or logprob in observed to check actual outputs. comparisons accepts pairs
-    of externally captured rows under C0, C1 or C2, even without local logits.
-    Use only to select overlay names, repeat_control, observed or supplied pair IDs.
-    See docs/validation/gemma4-softcap.md for capture fields and scope.
+    Pass raw logits [*rows, vocab] and optional target_ids for local replay.
+    Local C1 compares each row alone with its result in the original batch.
+    It runs by default and requires at least two active rows after masking.
+
+    runtime_outputs compares aligned FP32 capped_logits and/or logprob with
+    the local reference. control_pairs compares captures supplied by the caller
+    for C0 (partition), C1 (batch) or C2 (prefill/decode), even without logits.
+
+    checks selects overlay probe names, repeat_control, runtime_outputs or
+    control IDs. With logits, "C1" includes the local batch probe. A supplied
+    C1 pair is reported separately. See docs/validation/gemma4-softcap.md.
     """
     if not isinstance(use_registry, bool):
         raise ValueError("use_registry must be boolean")
     if logits is None and (
-        target_ids is not None or active_mask is not None or observed is not None or use_registry
+        target_ids is not None
+        or active_mask is not None
+        or runtime_outputs is not None
+        or use_registry
     ):
-        raise ValueError("target_ids, active_mask, observed and use_registry require logits")
-    if comparisons is not None and (
-        not isinstance(comparisons, Mapping)
-        or not comparisons
-        or comparisons.keys() - _PAIRS.keys()
+        raise ValueError("target_ids, active_mask, runtime_outputs and use_registry require logits")
+    if control_pairs is not None and (
+        not isinstance(control_pairs, Mapping)
+        or not control_pairs
+        or control_pairs.keys() - _PAIRS.keys()
     ):
-        raise ValueError("comparisons expects nonempty C0, C1 or C2 pairs")
-    pairs = comparisons or {}
+        raise ValueError("control_pairs expects nonempty C0, C1 or C2 pairs")
+    pairs = control_pairs or {}
     available = set(pairs)
     if logits is not None:
         available.update(_LOCAL)
         if target_ids is None:
             available.remove("softcap_after_logprob")
-        if observed is not None:
-            available.add("observed")
-    if not available:
-        raise ValueError("provide logits or comparisons")
-    selected = available
-    if only is not None:
-        if (
-            not isinstance(only, Sequence)
-            or isinstance(only, str)
-            or not only
-            or not all(isinstance(name, str) for name in only)
-            or len(only) != len(set(only))
-        ):
-            raise ValueError("only expects a nonempty sequence of unique names")
-        selected = set(only)
-        if selected - available:
-            raise ValueError(f"unknown or missing inputs for {sorted(selected - available)}")
+        if runtime_outputs is not None:
+            available.add("runtime_outputs")
+    selected = _select_checks(available, checks)
 
     report: dict[str, Any] = {
         "schema_version": "rlkernel.gemma4.softcap_ablation.v2",
         "scope": "captured_pairs_only",
         "arms": {},
         "repeat_control": None,
-        "observed": None,
-        "comparisons": {row: _compare_pair(row, pairs[row]) for row in _PAIRS if row in selected},
+        "runtime_outputs": None,
+        "control_pairs": {row: _compare_pair(row, pairs[row]) for row in _PAIRS if row in selected},
     }
     local = selected - _PAIRS.keys()
     if local and logits is not None:
@@ -498,7 +534,7 @@ def run_logit_softcap_ablation(
                 target_ids,
                 active_mask,
                 use_registry,
-                observed if "observed" in selected else None,
+                runtime_outputs if "runtime_outputs" in selected else None,
                 local,
             )
         )
