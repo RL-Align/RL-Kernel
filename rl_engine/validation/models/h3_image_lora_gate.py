@@ -25,6 +25,13 @@ On every grid each gradient must equal the same step on ``Grid(1, 1)`` (one GPU)
 replicated tensors whole, sharded ones as this rank's cut of the single-GPU gradient
 (``cut``). The single-GPU run records every cut for TP 1 / 2 / 4 / 8 as SHA-256 digests
 (``cut_digests``), so a grid run compares without holding the reference.
+
+The contract covers one request per call. Across requests and data-parallel ranks a trainer
+keeps the bits only if the sum does not depend on placement: it upcasts each request's
+gradients to FP32 (exact for the BF16 LoRA gradients), adds them in a fixed pairwise tree over
+the request's index in the global batch (the same tree for every DP size and on every rank),
+and moves them between DP ranks with ``all_gather`` (each rank folds the same tree), never with
+an NCCL ``all_reduce``, whose order depends on the ring and the message size.
 """
 
 from __future__ import annotations
@@ -236,6 +243,35 @@ def expected_names(spec: TrainSpec, step: int) -> set[str]:
     return out
 
 
+def allowed_names(spec: TrainSpec, step: int, num_layers: int) -> set[str]:
+    """Every gradient a step of ``spec`` may return: ``expected_names``, the LoRA leaves of every
+    block and the projection shards of ``train_blocks``. A key outside it is a base weight that
+    trained."""
+
+    out = expected_names(spec, step)
+    if spec.lora:
+        out |= {
+            f"block.{b}.{leaf}"
+            for b in range(num_layers)
+            for target in pl.TARGETS
+            for leaf in h3_lora.leaf_names(target)
+        }
+    out |= {f"block.{b}.{s}" for b in spec.train_blocks for s in BLOCK_SHARDS}
+    return out
+
+
+def input_digests(inputs: hs.StepInputs, upstream: torch.Tensor) -> dict[str, str]:
+    """SHA-256 of the step's inputs and cotangent, so two runs show they trained the same step."""
+
+    return {
+        "image_rows": digest(inputs.image_rows),
+        "prompt_embeds": digest(inputs.prompt_embeds),
+        "unique_timesteps": digest(inputs.unique_timesteps),
+        "timestep_indices": digest(inputs.timestep_indices),
+        "upstream": digest(upstream),
+    }
+
+
 def generated_upstream(inputs: hs.StepInputs, seed: int) -> torch.Tensor:
     """A seeded FP32 cotangent on the generated rows; zero on the reference rows.
 
@@ -326,7 +362,8 @@ def train_step(
         # as the rollout records it: the selection and the projection it ran on
         "head": bound.heads.bind(inputs.step, bound.head_projection).artifact(),
         "plan": parallel.plan,
-        "base_frozen": all(t.grad is None for t in strict.weights.values()),
+        # every gradient is one the spec asks for: no base weight, no other head, no other block
+        "base_frozen": grads.keys() <= allowed_names(spec, inputs.step, strict.num_layers),
     }
 
 

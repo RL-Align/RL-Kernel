@@ -18,8 +18,10 @@ the same parameters without the LoRA against the plain rollout forward, and the 
 
 **Grid** (``--canonical canonical.json``, one process per GPU via ``srun`` / ``torchrun``): runs
 the same steps on the grid; every rank's gradients must have the digests of their cut of the
-single-GPU gradients, the velocity the canonical one, and the rollout of the LoRA on the grid the
-training velocity. Rank 0 writes ``summary.json`` (no paths). Exit 1 if a check fails anywhere.
+single-GPU gradients, the velocity the canonical one, the inputs and cotangent the canonical
+run's (SHA-256 of ``image_rows``, ``prompt_embeds``, the timesteps and the upstream, recorded in
+every summary), and the rollout of the LoRA on the grid the training velocity. Rank 0 writes
+``summary.json`` (no paths). Exit 1 if a check fails anywhere.
 
     torchrun --nproc_per_node 1 tools/validation/models/h3_image_lora_gate.py --root <H3-Image> \\
         --inputs <capture dir> --tp 1 --cp 1 --out evidence/canonical
@@ -113,9 +115,12 @@ def _served(strict, grid, sp, inputs, lora, spec) -> torch.Tensor:
         return hp.ParallelImageTransformer(strict, grid, sp=sp)(inputs, training=training)
 
 
-def _step_record(run: dict[str, Any], inputs: hs.StepInputs, seconds: float) -> dict[str, Any]:
+def _step_record(
+    run: dict[str, Any], inputs: hs.StepInputs, upstream: torch.Tensor, seconds: float
+) -> dict[str, Any]:
     checks = gate.finite_and_nonzero(run["grads"])
     return {
+        "inputs_sha256": gate.input_digests(inputs, upstream),
         "velocity_sha256": gate.digest(run["velocity"]),
         "gradients": len(run["grads"]),
         "not_finite": sorted(n for n, c in checks.items() if not c["finite"]),
@@ -240,7 +245,7 @@ def main() -> int:
             run, seconds = _timed(
                 lambda: gate.train_step(strict, grid, inputs, spec, upstream, sp=args.sp, lora=lora)
             )
-            record = _step_record(run, inputs, seconds)
+            record = _step_record(run, inputs, upstream, seconds)
             key = f"{fixture}.{k}"
             served = _served(strict, grid, args.sp, inputs, lora, spec)
             flags = {
@@ -255,6 +260,7 @@ def main() -> int:
             if canonical_mode:
                 digests[key] = gate.cut_digests(run["grads"])
                 digests[key]["velocity"] = record["velocity_sha256"]
+                digests[key].update({f"input.{n}": d for n, d in record["inputs_sha256"].items()})
                 if not args.no_controls and not summary.get("controls"):
                     summary["controls"] = _controls(strict, inputs, spec, lora, upstream, run)
                     ok &= summary["controls"]["ok"]
@@ -266,8 +272,7 @@ def main() -> int:
                 expected = {
                     n
                     for n in want
-                    if n != "velocity"
-                    and n.startswith(f"tp{args.tp}.")
+                    if n.startswith(f"tp{args.tp}.")
                     and (
                         n.split(".", 2)[1] == str(grid.tp_rank)
                         if n.split(".", 2)[2].startswith("block.")
@@ -276,6 +281,9 @@ def main() -> int:
                 }
                 flags["gradients_equal_canonical"] = not differ and set(mine) == expected
                 flags["velocity_equals_canonical"] = record["velocity_sha256"] == want["velocity"]
+                flags["inputs_equal_canonical"] = all(
+                    want.get(f"input.{n}") == d for n, d in record["inputs_sha256"].items()
+                )
                 record["first_differing"] = differ[:5]
             per_rank = PDD._gather_flags(flags, world)
             record["per_rank"] = per_rank
