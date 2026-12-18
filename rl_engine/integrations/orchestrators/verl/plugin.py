@@ -131,7 +131,7 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
             clear_qnorm_activations(models)
             release_cached_weight_transposes(p for m in models for p in m.parameters())
             self._rlk_residency = move_model_buffers(models, "cpu")
-        result = super().to(device, model=model and self.is_param_offload_enabled(), optimizer=optimizer, grad=grad)
+        result = super().to(device, model=model and self.is_param_offload_enabled, optimizer=optimizer, grad=grad)
         if model and device != "cpu" and models:
             self._rlk_residency = move_model_buffers(models, torch.device(device))
         return result
@@ -266,7 +266,7 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
         # Match its native exporter: NCCL broadcasts and HIP IPC need GPU storage.
         # Sync needs exported state, not the frozen packed bases. Rollout weights
         # have already resumed; restoring all Actor buffers here defeats phase reuse.
-        super().to("cuda", model=self.is_param_offload_enabled(), optimizer=False, grad=False)
+        super().to("cuda", model=self.is_param_offload_enabled, optimizer=False, grad=False)
         model = self._rlk_models[0]
         validate_trainable_export(model)
         state = {}
