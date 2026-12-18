@@ -6,7 +6,6 @@ defaults:
 
 _target_: verl.workers.config.McoreActorConfig
 strategy: megatron
-use_remove_padding: false
 use_dynamic_bsz: false
 ppo_micro_batch_size_per_gpu: 1
 ppo_epochs: 1

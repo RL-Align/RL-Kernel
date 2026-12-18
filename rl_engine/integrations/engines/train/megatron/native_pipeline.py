@@ -18,10 +18,13 @@ _DEFAULT_SPLITS = {4: "3,1", 7: "4,3"}
 
 
 def validate_native_parallel_layout(cfg, world_size=None):
-    """Admit EP1, or EP4/EP8 only as PP2 x DP=EP with TP=ETP=CP=1 and expert DP1.
+    """Admit EP1, or EP4/EP8 only as PP2 with TP=ETP=CP=1 and dense DP a multiple of EP.
 
-    ``cfg`` needs the MCore parallel-size attributes. ``world_size`` (optional)
-    additionally checks DP == EP, i.e. expert data parallel size 1.
+    EP4 with dense DP8 gives expert DP2 (M2F-3: two expert replicas per stage). ``cfg``
+    needs the MCore parallel-size attributes. ``world_size`` (optional) additionally checks
+    that dense DP is a multiple of EP; expert DP = DP / EP (Megatron parallel_state builds
+    the expert grid from world / (ETP x EP x PP)). Routed experts are frozen buffers, so
+    expert DP replicas hold identical bytes and reduce no expert gradients.
     """
     tp = getattr(cfg, "tensor_model_parallel_size", 1)
     cp = getattr(cfg, "context_parallel_size", 1)
@@ -38,10 +41,10 @@ def validate_native_parallel_layout(cfg, world_size=None):
             raise ValueError(f"native packed EP={ep} requires PP=2, got PP={pp}")
         if world_size is not None:
             dp = world_size // (tp * pp * cp)
-            if world_size % (tp * pp * cp) or dp != ep:
+            if world_size % (tp * pp * cp) or dp < ep or dp % ep:
                 raise ValueError(
-                    f"native packed EP={ep} requires DP == EP (expert DP 1); "
-                    f"world_size={world_size} gives DP={dp}"
+                    f"native packed EP={ep} requires dense DP to be a multiple of EP "
+                    f"(expert DP = DP / EP); world_size={world_size} gives DP={dp}"
                 )
     return ep
 

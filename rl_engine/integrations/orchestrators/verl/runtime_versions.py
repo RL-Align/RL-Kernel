@@ -38,16 +38,20 @@ def source_revision(distribution, module):
     raise ValueError(f"cannot attest {distribution} source; install the pinned git revision")
 
 
+def reviewed_commit(value):
+    """Return ``value`` if it is a full lowercase 40-character commit id."""
+    if len(value) != 40 or any(c not in "0123456789abcdef" for c in value):
+        raise ValueError("RL_KERNEL_COMMIT must identify the reviewed 40-character Plugin commit")
+    return value
+
+
 def runtime_identity():
     import torch
 
     if torch.__version__ != "2.13.0+rocm10.0.0" or not torch.version.hip:
         raise ValueError("M2F-1 Plugin requires the pinned ROCm torch 2.13.0+rocm10.0.0 build")
     pins = dict(PINS)
-    kernel = os.environ.get("RL_KERNEL_COMMIT", "")
-    if len(kernel) != 40 or any(c not in "0123456789abcdef" for c in kernel):
-        raise ValueError("RL_KERNEL_COMMIT must identify the reviewed 40-character Plugin commit")
-    pins["RL-Kernel"] = ("rl_engine", kernel)
+    pins["RL-Kernel"] = ("rl_engine", reviewed_commit(os.environ.get("RL_KERNEL_COMMIT", "")))
     versions = {}
     for distribution, (module, expected) in pins.items():
         revision = source_revision(distribution, module)
@@ -72,7 +76,7 @@ def runtime_identity():
     versions["megatron-bridge"] = metadata.version("megatron-bridge")
     versions["triton"] = metadata.version("triton")
     versions["transformer-engine"] = metadata.version("transformer-engine")
-    versions["torch"] = torch.__version__
+    versions["torch"] = str(torch.__version__)
     versions["kernel"] = platform.release()
     driver_version = Path("/sys/module/amdgpu/version")
     versions["amdgpu_module"] = (

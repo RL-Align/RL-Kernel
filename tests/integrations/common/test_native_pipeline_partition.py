@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Checkpoint ownership contracts only; these do not qualify multi-GPU execution."""
 
+import importlib.util
 from types import SimpleNamespace as NS
 
 import pytest
@@ -89,6 +90,9 @@ def test_unimplemented_parallel_axes_still_fail_closed(key):
 
 def test_pinned_bridge_builds_the_actual_uneven_native_pipeline_layout():
     pytest.importorskip("megatron.core")
+    # find_spec does not import it: install_native_import_adapters below must run before megatron.bridge is imported
+    if importlib.util.find_spec("megatron.bridge") is None:
+        pytest.skip("megatron.bridge is not installed")
     from rl_engine.integrations.orchestrators.verl.native_imports import (
         install_native_import_adapters,
     )
@@ -208,6 +212,9 @@ def test_seven_layer_pp2_rejects_wrong_layout_and_partial_pairs(numbers, pre, po
 
 def test_pinned_bridge_builds_the_seven_layer_four_three_layout():
     pytest.importorskip("megatron.core")
+    # find_spec does not import it: install_native_import_adapters below must run before megatron.bridge is imported
+    if importlib.util.find_spec("megatron.bridge") is None:
+        pytest.skip("megatron.bridge is not installed")
     from rl_engine.integrations.orchestrators.verl.native_imports import (
         install_native_import_adapters,
     )
@@ -261,10 +268,19 @@ def test_ep4_layout_guard_accepts_only_pp2_dp4_tp_etp_cp1():
     ):
         with pytest.raises(ValueError):
             validate_native_parallel_layout(_ep_cfg(**bad), world_size=8)
-    # DP != EP (expert DP > 1, or non-divisible world) is rejected.
-    for world in (16, 4, 6):
-        with pytest.raises(ValueError, match="DP == EP"):
+    # Dense DP below EP, not a multiple of EP, or a non-divisible world is rejected.
+    for world in (4, 6, 12, 7):
+        with pytest.raises(ValueError, match="multiple of EP"):
             validate_native_parallel_layout(_ep_cfg(), world_size=world)
+
+
+def test_ep4_layout_guard_accepts_dp8_expert_dp2():
+    """recipes M4-3: PP2 x DP8 with EP4, i.e. expert DP2 (two expert replicas per stage)."""
+    from rl_engine.integrations.engines.train.megatron.native_pipeline import (
+        validate_native_parallel_layout,
+    )
+
+    assert validate_native_parallel_layout(_ep_cfg(), world_size=16) == 4
 
 
 @pytest.mark.parametrize("rank", range(4))

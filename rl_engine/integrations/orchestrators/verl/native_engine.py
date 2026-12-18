@@ -71,7 +71,9 @@ class RLKNativeMegatronEngine(MegatronEngineWithLMHead):
         else:
             world_size = int(os.environ.get("WORLD_SIZE", 0)) or None
         if getattr(cfg, "expert_model_parallel_size", 1) != 1 and world_size is None:
-            raise ValueError("native packed DSV4 EP>1 needs a known world size to check DP == EP")
+            raise ValueError(
+                "native packed DSV4 EP>1 needs a known world size to check that DP is a multiple of EP"
+            )
         validate_native_parallel_layout(cfg, world_size)
         if cfg.pipeline_model_parallel_size < 1:
             raise ValueError("native packed DSV4 engine requires PP >= 1")

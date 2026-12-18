@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Launch the guarded M2F-1 candidate through the pinned official verl trainer."""
+"""Launch the guarded M2F-1, M2F-2 and M2F-3 candidates through the pinned official verl trainer."""
 
 import argparse
 import hashlib
@@ -12,7 +12,10 @@ import sys
 from importlib.resources import files
 from pathlib import Path
 
+from .runtime_versions import reviewed_commit
+
 CONFIG = "rl_engine.integrations.orchestrators.verl.verl_config"
+EXECUTABLE_PROFILES = ("M2F-1", "M2F-2", "M2F-3")
 PROFILES = tuple(f"{family}-{i}" for family in ("M2F", "M4") for i in range(1, 6))
 
 
@@ -63,15 +66,15 @@ def verify_rank_mapping(planned, observed):
 
 
 def blockers(profile):
-    if profile["name"] == "M2F-1":
+    if profile["name"] in EXECUTABLE_PROFILES:
         return []
     actor = profile["actor"]
     reasons = [
-        "Only M2F-1 has a Plugin runtime placement/residency and regression admission path.",
+        "Only M2F-1, M2F-2 and M2F-3 have a Plugin runtime placement/residency and regression admission path.",
         "This topology needs independent AMD GPU qualification; no fallback is permitted.",
     ]
-    if actor["pp"] != 2 or actor["expert_dp"] != 1:
-        reasons.append("Native packed EP engine requires PP2, dense DP=EP and expert DP1.")
+    if actor["pp"] != 2 or actor["dense_dp"] != actor["ep"] * actor["expert_dp"]:
+        reasons.append("Native packed EP engine requires PP2 and dense DP = EP x expert DP.")
     if profile["name"].endswith(("-4", "-5")):
         reasons.append(
             "Cross-node TP/EP placement needs an official placement adapter and RCCL evidence."
@@ -89,7 +92,7 @@ def launch_plan(profile, *, checkpoint, train, validation):
         "--config-path",
         "pkg://" + CONFIG,
         "--config-name",
-        "dsv4_rocm_m2f1" if profile["name"] == "M2F-1" else "dsv4_rocm_grpo",
+        "dsv4_rocm_m2f1" if profile["name"] in EXECUTABLE_PROFILES else "dsv4_rocm_grpo",
     ]
     values = {
         "actor_rollout_ref.model.path": checkpoint,
@@ -115,7 +118,7 @@ def launch_plan(profile, *, checkpoint, train, validation):
     args += [key + "=" + json.dumps(value, separators=(",", ":")) for key, value in values.items()]
     return dict(
         profile=profile["name"],
-        status="REQUIRES_RUNTIME_PREFLIGHT" if profile["name"] == "M2F-1" else "BLOCKED",
+        status="BLOCKED" if blockers(profile) else "REQUIRES_RUNTIME_PREFLIGHT",
         command=shlex.join(args),
         argv=args,
         environment={"RLK_DSV4_PP_SPLIT": ",".join(map(str, actor["layer_split"]))},
@@ -126,14 +129,28 @@ def launch_plan(profile, *, checkpoint, train, validation):
     )
 
 
-def m2f1_arguments(plan, *, node_ips, ray_address, output, steps, learning_rate, weight_decay):
+def m2f1_arguments(
+    plan, *, node_ips, ray_address, output, steps, learning_rate, weight_decay, record_raw_data=False,
+    per_request_seed=True,
+    deterministic_batch_order=True,
+    rl_kernel_commit=None,
+    lr_decay_style=None,
+    fixed_data_order=False,
+):
+    """The verl command line of one run.
+
+    ``rl_kernel_commit`` defaults to the environment variable RL_KERNEL_COMMIT that the Recipe's run_plugin.sh requires.
+    Both it and the metrics file are passed to Ray as resolved values: the verl pin does not resolve interpolations
+    inside ``runtime_env.env_vars``, and a Ray cluster started elsewhere does not inherit this process's environment.
+    """
+    commit = reviewed_commit(os.environ.get("RL_KERNEL_COMMIT", "") if rl_kernel_commit is None else rl_kernel_commit)
     if len(node_ips) != 2 or len(set(node_ips)) != 2 or not all(node_ips):
-        raise ValueError("supply two ordered Ray node IPs for M2F-1")
+        raise ValueError("supply two ordered Ray node IPs")
     if node_ips != sorted(node_ips):
         raise ValueError("node IP order must match official verl's lexicographic placement order")
     if steps < 3 or not math.isfinite(learning_rate) or learning_rate <= 0:
         raise ValueError(
-            "M2F-1 requires at least three updates and a positive finite learning rate"
+            "the Plugin regression requires at least three updates and a positive finite learning rate"
         )
     if not math.isfinite(weight_decay) or weight_decay < 0:
         raise ValueError("weight decay must be finite and nonnegative")
@@ -142,13 +159,75 @@ def m2f1_arguments(plan, *, node_ips, ray_address, output, steps, learning_rate,
     values = {
         "ray_kwargs.ray_init.address": ray_address,
         "ray_kwargs.ray_init.runtime_env.env_vars.RLK_PLUGIN_NODE_IPS": ",".join(node_ips),
+        "ray_kwargs.ray_init.runtime_env.env_vars.RLK_PLUGIN_PROFILE": plan["profile"],
         "ray_kwargs.ray_init.runtime_env.env_vars.RLK_PLUGIN_OUTPUT": str(output),
+        "ray_kwargs.ray_init.runtime_env.env_vars.RLK_PLUGIN_PER_REQUEST_SEED": (
+            "1" if per_request_seed else "0"
+        ),
+        "ray_kwargs.ray_init.runtime_env.env_vars.RLK_PLUGIN_DETERMINISTIC_ORDER": (
+            "1" if deterministic_batch_order else "0"
+        ),
+        "ray_kwargs.ray_init.runtime_env.env_vars.RLK_PLUGIN_RECORD": "1" if record_raw_data else "0",
+        "ray_kwargs.ray_init.runtime_env.env_vars.RL_KERNEL_COMMIT": commit,
+        "ray_kwargs.ray_init.runtime_env.env_vars.VERL_FILE_LOGGER_PATH": str(output / "metrics.jsonl"),
         "trainer.default_local_dir": str(output / "trainer"),
         "trainer.total_training_steps": steps,
         "actor_rollout_ref.actor.optim.lr": learning_rate,
         "actor_rollout_ref.actor.optim.weight_decay": weight_decay,
     }
+    if lr_decay_style is not None:
+        values["actor_rollout_ref.actor.optim.lr_decay_style"] = lr_decay_style
+    if fixed_data_order:
+        values["data.shuffle"] = False
+    if deterministic_batch_order:
+        # verl imports the sampler module in the driver with importlib (pkg:// form); it orders the batch by data.
+        values["trainer.v1.sampler.custom_sampler.path"] = (
+            "pkg://rl_engine.integrations.orchestrators.verl.ordered_replay_buffer"
+        )
+        values["trainer.v1.sampler.custom_sampler.name"] = "OrderedReplayBuffer"
+    if record_raw_data or per_request_seed:
+        # With both off the official AgentLoopManagerTQ runs.
+        values["+actor_rollout_ref.rollout.agent.agent_loop_manager_class"] = (
+            "rl_engine.integrations.orchestrators.verl.recording."
+            + ("RecordingAgentLoopManager" if record_raw_data else "SeededAgentLoopManager")
+        )
     return args + [key + "=" + json.dumps(value) for key, value in values.items()]
+
+
+def checkpoint_identity(checkpoint, sources_lock, checkpoint_lock):
+    """What the run record says about the checkpoint, each value with the file it was read from.
+
+    The revision is read from the recipe's sources lock (key model.revision). The checkpoint lock is
+    recorded in full per shard with the sha256 of the lock file itself. Nothing here compares
+    the local shards with the Hugging Face listing; the record only states what the two lock files say.
+    """
+    sources_path, lock_path = Path(sources_lock), Path(checkpoint_lock)
+    sources = json.loads(sources_path.read_text())["model"]
+    lock = json.loads(lock_path.read_text())
+    if Path(lock["model_directory"]) != Path(checkpoint):
+        raise ValueError("checkpoint lock describes a different model directory than --checkpoint")
+    return dict(
+        huggingface_repo=sources["repo"],
+        huggingface_revision=sources["revision"],
+        revision_source=dict(
+            file=str(sources_path), key="model.revision", file_sha256=_file_sha256(sources_path)
+        ),
+        checkpoint_lock=dict(
+            file=str(lock_path),
+            file_sha256=_file_sha256(lock_path),
+            model_directory=lock["model_directory"],
+            index_sha256=lock["index_sha256"],
+            shards=lock["shards"],
+            snapshot_identity=lock["snapshot_identity"],
+            safetensors_sha256=lock["safetensors_sha256"],
+            safetensors_bytes=lock["safetensors_bytes"],
+        ),
+    )
+
+
+def _file_sha256(path):
+    with Path(path).open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def runtime_preflight(checkpoint, train, validation, node_ips, ray_address):
@@ -158,7 +237,7 @@ def runtime_preflight(checkpoint, train, validation, node_ips, ray_address):
     model = Path(checkpoint)
     config = json.loads((model / "config.json").read_text())
     if config.get("num_hidden_layers") != 43:
-        raise ValueError("M2F-1 must use the original complete 43-layer checkpoint")
+        raise ValueError("the Plugin regression must use the original complete 43-layer checkpoint")
     assets = {}
     for path in (train, validation):
         if not Path(path).is_file():
@@ -187,7 +266,7 @@ def runtime_preflight(checkpoint, train, validation, node_ips, ray_address):
     gpu_nodes = {ip for ip, node in live.items() if node["Resources"].get("GPU", 0) > 0}
     if gpu_nodes != set(node_ips):
         raise ValueError(
-            "M2F-1 requires a dedicated Ray cluster with exactly the selected GPU nodes"
+            "the Plugin regression requires a dedicated Ray cluster with exactly the selected GPU nodes"
         )
     if any(ip not in live or live[ip]["Resources"].get("GPU", 0) != 8 for ip in node_ips):
         raise ValueError("each selected live Ray node must expose exactly eight allocated GPUs")
@@ -207,6 +286,43 @@ def main():
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument("--train", required=True)
     parser.add_argument("--validation", required=True)
+    parser.add_argument(
+        "--sources-lock",
+        help="recipe sources.lock.json (model.revision); with --checkpoint-lock the run record carries the "
+        "checkpoint identity, and the lock must describe --checkpoint",
+    )
+    parser.add_argument("--checkpoint-lock", help="checkpoint.lock.json of the local checkpoint")
+    parser.add_argument(
+        "--record-raw-data",
+        action="store_true",
+        help="debug run: write raw samples, micro-batch tensors and losses, grad norm, timers and HBM "
+        "samples; its step time is not a performance result",
+    )
+    parser.add_argument(
+        "--no-per-request-seed",
+        action="store_true",
+        help="leave sampling_params as official verl builds them; the default seeds "
+        "every request from a hash of its dataset index and replicate number",
+    )
+    parser.add_argument(
+        "--no-deterministic-batch-order",
+        action="store_true",
+        help="keep verl's batch order (sample completion order); the default orders the batch by dataset "
+        "index in the replay buffer and the micro-batches of each rank by token rows",
+    )
+    parser.add_argument(
+        "--lr-decay-style",
+        choices=("constant", "linear"),
+        help="learning-rate decay of the actor optimizer; the config's own value (constant) applies when absent. "
+        "The Recipe fixes learning rate and weight decay but not the decay, so a run that must match another "
+        "optimizer states it here",
+    )
+    parser.add_argument(
+        "--fixed-data-order",
+        action="store_true",
+        help="data.shuffle=false: the dataloader yields the parquet rows in file order; the default keeps verl's "
+        "shuffle. A run that must see the same prompts as another run states it here",
+    )
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--node-ips")
     parser.add_argument("--ray-address")
@@ -234,6 +350,8 @@ def main():
             args.weight_decay,
         )
     )
+    if (args.sources_lock is None) != (args.checkpoint_lock is None):
+        parser.error("--sources-lock and --checkpoint-lock are given together or not at all")
     if args.dry_run and not complete:
         print(json.dumps(plan, indent=2))
         return 0
@@ -252,6 +370,11 @@ def main():
         steps=args.steps,
         learning_rate=args.learning_rate,
         weight_decay=args.weight_decay,
+        record_raw_data=args.record_raw_data,
+        per_request_seed=not args.no_per_request_seed,
+        deterministic_batch_order=not args.no_deterministic_batch_order,
+        lr_decay_style=args.lr_decay_style,
+        fixed_data_order=args.fixed_data_order,
     )
     if args.dry_run:
         plan.update(argv=command, command=shlex.join(command))
@@ -260,11 +383,26 @@ def main():
     runtime = runtime_preflight(
         args.checkpoint, args.train, args.validation, args.node_ips.split(","), args.ray_address
     )
+    identity = (
+        None
+        if args.sources_lock is None
+        else checkpoint_identity(args.checkpoint, args.sources_lock, args.checkpoint_lock)
+    )
     output.mkdir(parents=True)
     (output / "launch.json").write_text(
         json.dumps(
             dict(
-                argv=command, runtime=runtime, steps=args.steps, node_ips=args.node_ips.split(",")
+                profile=args.profile,
+                record_raw_data=args.record_raw_data,
+                per_request_seed=not args.no_per_request_seed,
+                deterministic_batch_order=not args.no_deterministic_batch_order,
+                lr_decay_style=args.lr_decay_style,
+                fixed_data_order=args.fixed_data_order,
+                argv=command,
+                runtime=runtime,
+                checkpoint_identity=identity,
+                steps=args.steps,
+                node_ips=args.node_ips.split(","),
             ),
             indent=2,
         )
@@ -272,6 +410,10 @@ def main():
     environment = dict(os.environ, **plan["environment"])
     command[0] = sys.executable
     result = subprocess.run(command, env=environment)
+    from .generated_batches import assemble_generated_batches
+
+    if args.record_raw_data:
+        assemble_generated_batches(output, engines=plan["rollout"]["instances"])
     if result.returncode == 0:
         from .m2f1_report import verify_run
 

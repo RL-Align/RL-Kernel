@@ -5,11 +5,16 @@
 
 import hashlib
 import json
+import os
+import time
+from pathlib import Path
 from dataclasses import dataclass
 
 import torch
 
+from .m2f1 import reconcile_visible_devices
 from .native_engine import RLKNativeMcoreEngineConfig, RLKNativeMegatronEngine
+from .schedule_hook import one_microbatch_in_flight
 
 # native_engine installs the pinned process-local import adapters first.
 from verl.workers.engine.base import EngineRegistry  # noqa: E402
@@ -27,6 +32,11 @@ def logical_cases(input_ids):
     if not cases:
         raise ValueError("empty microbatch")
     return list(cases.values())
+
+
+# The Plugin is imported through model.external_lib in every verl process; in a vLLM server it runs after
+# verl set CUDA_VISIBLE_DEVICES and before the model registry inspection starts a subprocess.
+reconcile_visible_devices()
 
 
 @dataclass
@@ -97,16 +107,49 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
     """Native verl schedule and loss, with RLK operator and weight boundaries."""
 
     def _build_megatron_module(self):
-        from .m2f1 import attest_actor, enabled
+        from .m2f1 import attest_actor, enabled, recording
 
         if enabled():
             self._rlk_placement = attest_actor()
+        if recording():
+            from .hbm import start_sampler
+
+            self._rlk_timers = []
+            self._rlk_loss_calls = []
+            self._rlk_micro = 0
+            # One HBM sampler per node, on the rank that owns physical GPU 0 of that node.
+            if self._rlk_placement["physical_gpu"] == 0:
+                self._rlk_hbm_stop = start_sampler(self._rlk_placement["node_ip"])
         return super()._build_megatron_module()
+
+    def _rlk_phase(self, name):
+        from .m2f1 import recording
+
+        if recording():
+            from .hbm import mark_phase
+
+            mark_phase(self._rlk_placement["node_ip"], f"actor-rank{self._rlk_placement['rank']}", name)
+
+    def _rlk_timed(self, name, call, **fields):
+        """Run ``call`` and keep its host wall seconds and its device time between two GPU events."""
+        start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        began = time.perf_counter()
+        start.record()
+        try:
+            return call()
+        finally:
+            end.record()
+            self._rlk_timers.append(
+                dict(name=name, wall_seconds=time.perf_counter() - began, events=(start, end), **fields)
+            )
 
     def initialize(self):
         from .actor_bindings import bind_actor_operators
         from .weight_protocol import checkpoint_identity
 
+        from .schedule_hook import install_one_microbatch_in_flight
+
+        self._rlk_one_microbatch = install_one_microbatch_in_flight(self.engine_config)
         super().initialize()
         self._rlk_checkpoint_identity = checkpoint_identity(self.model_config.local_path)
         for model in self._rlk_models:
@@ -124,6 +167,13 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
         from .residency import clear_qnorm_activations, move_model_buffers
 
         models = getattr(self, "_rlk_models", ())
+        from .m2f1 import recording as recording_on
+
+        recording = recording_on()
+        if recording:
+            self._rlk_phase(f"actor_to_{device}")
+            torch.cuda.synchronize()
+            began = time.perf_counter()
         if model and device == "cpu" and models:
             from rl_engine.backends.rocm.gemm.det_gemm import release_cached_weight_transposes
 
@@ -131,9 +181,21 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
             clear_qnorm_activations(models)
             release_cached_weight_transposes(p for m in models for p in m.parameters())
             self._rlk_residency = move_model_buffers(models, "cpu")
-        result = super().to(device, model=model, optimizer=optimizer, grad=grad)
+        result = super().to(device, model=model and self.is_param_offload_enabled, optimizer=optimizer, grad=grad)
         if model and device != "cpu" and models:
             self._rlk_residency = move_model_buffers(models, torch.device(device))
+        if recording:
+            torch.cuda.synchronize()
+            self._rlk_timers.append(
+                dict(
+                    name=f"to_{device}",
+                    wall_seconds=time.perf_counter() - began,
+                    model=bool(model),
+                    optimizer=bool(optimizer),
+                    grad=bool(grad),
+                )
+            )
+            self._rlk_phase("actor_idle")
         return result
 
     def forward_step(self, batch_iter, model, logits_processor_func, postprocess_micro_batch_func):
@@ -154,16 +216,38 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
         )
 
     def forward_backward_batch(self, data, loss_function=None, forward_only=False):
-        from .m2f1 import enabled, strict_response_parity
+        with one_microbatch_in_flight(getattr(self, "_rlk_one_microbatch", False)):
+            return self._rlk_forward_backward_batch(data, loss_function, forward_only)
 
-        if not enabled() or forward_only:
+    def _rlk_forward_backward_batch(self, data, loss_function=None, forward_only=False):
+        from .m2f1 import deterministic_order, enabled, recording, strict_response_parity
+
+        if not enabled() or (forward_only and not recording()):
             return super().forward_backward_batch(data, loss_function, forward_only)
+        if forward_only:
+            self._rlk_phase("actor_old_log_prob")
+            try:
+                return self._rlk_timed(
+                    "forward_only",
+                    lambda: super(DSV4ROCmEngine, self).forward_backward_batch(
+                        data, loss_function, True
+                    ),
+                    forward_only=True,
+                )
+            finally:
+                self._rlk_phase("actor_idle")
+        if deterministic_order():
+            data = self._rlk_ordered(data)
+        if recording():
+            self._rlk_record_micro_batch_order(data)
         from verl.workers.utils.losses import ppo_loss
         from verl.workers.utils.padding import no_padding_2_padding
 
         if getattr(loss_function, "func", None) is not ppo_loss:
             raise ValueError("M2F-1 requires the native verl PPO/GRPO loss")
         self._rlk_parity = []
+        if recording():
+            self._rlk_loss_name = loss_function.func.__module__ + "." + loss_function.func.__name__
 
         def checked_loss(model_output, data, **kwargs):
             raw = no_padding_2_padding(model_output["log_probs"], data)
@@ -182,12 +266,87 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
             result = loss_function(model_output=model_output, data=data, **kwargs)
             if not torch.isfinite(result[0]).all():
                 raise RuntimeError("nonfinite native GRPO loss")
+            if recording():
+                self._rlk_record_micro_batch(raw, fields, advantages, data, result[0], record)
             return result
 
-        return super().forward_backward_batch(data, checked_loss, False)
+        if not recording():
+            return super().forward_backward_batch(data, checked_loss, False)
+        self._rlk_phase("actor_update_forward_backward")
+        try:
+            return self._rlk_timed(
+                "forward_backward",
+                lambda: super(DSV4ROCmEngine, self).forward_backward_batch(data, checked_loss, False),
+                forward_only=False,
+            )
+        finally:
+            self._rlk_phase("actor_idle")
+
+    @staticmethod
+    def _rlk_ordered(data):
+        """Rows in token order, so the micro-batch order does not depend on how the driver ordered the batch."""
+        from .batch_order import canonical_batch
+
+        return canonical_batch(data)
+
+    def _rlk_record_micro_batch_order(self, data):
+        """Raw sample keys of every row this rank processes, in the order of its micro-batches."""
+        import torch.distributed as dist
+
+        from .generated_batches import sample_key
+
+        from .batch_order import sample_identities
+
+        present = sorted(str(name) for name in data.keys())
+        identities = sample_identities(data)
+        keys = None if identities is None else [sample_key(i, s) for i, s in identities]
+        self._rlk_order_calls = getattr(self, "_rlk_order_calls", [])
+        self._rlk_order_calls.append(
+            dict(sample_keys=keys, fields_present=present, rows=int(data["input_ids"].size(0)))
+        )
+        root = Path(os.environ["RLK_PLUGIN_OUTPUT"])
+        version = self.rlk_weight_version + 1
+        (root / f"micro-batch-order-rank{dist.get_rank()}-v{version}.json").write_text(
+            json.dumps(self._rlk_order_calls, indent=2)
+        )
+
+    def _rlk_record_micro_batch(self, raw, fields, advantages, data, loss, parity):
+        """Keep the raw tensors of every micro-batch."""
+        import torch.distributed as dist
+        from megatron.core import parallel_state as mpu
+
+        root = Path(os.environ["RLK_PLUGIN_OUTPUT"])
+        rank, version = dist.get_rank(), self.rlk_weight_version + 1
+        torch.save(
+            dict(
+                current=raw.detach().cpu(),
+                old=fields["old_log_probs"].detach().cpu(),
+                rollout_log_probs=fields["rollout_log_probs"].detach().cpu(),
+                advantages=advantages.detach().cpu(),
+                response_mask=fields["response_mask"].detach().cpu(),
+                weight_version=self.rlk_weight_version,
+                input_token_rows=[row.detach().cpu().tolist() for row in data["input_ids"].unbind()],
+                rank=rank,
+                dp_rank=mpu.get_data_parallel_rank(),
+            ),
+            root / f"update-forward-rank{rank}-v{version}-micro{self._rlk_micro}.pt",
+        )
+        self._rlk_micro += 1
+        self._rlk_loss_calls.append(
+            dict(
+                callable=self._rlk_loss_name,
+                value=float(loss.detach()),
+                finite=bool(torch.isfinite(loss)),
+                requires_grad=loss.requires_grad,
+                update_forward_parity=parity,
+            )
+        )
+        (root / f"native-loss-rank{rank}-v{version}.json").write_text(
+            json.dumps(self._rlk_loss_calls, indent=2)
+        )
 
     def optimizer_step(self):
-        from .m2f1 import enabled, write_receipt
+        from .m2f1 import enabled, recording, write_receipt
 
         if not enabled():
             return super().optimizer_step()
@@ -210,8 +369,15 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
         if not flag.item():
             raise RuntimeError("M2F-1 requires nonzero finite gradients on every Actor stage")
         before = {name: digest(p) for name, p in parameters.items()}
+        if recording():
+            self._rlk_record_gradients(parameters)
+        self._rlk_phase("actor_optimizer_step")
         started = time.perf_counter()
-        result = super().optimizer_step()
+        if recording():
+            result = self._rlk_timed("optimizer_step", super().optimizer_step)
+        else:
+            result = super().optimizer_step()
+        self._rlk_phase("actor_idle")
         changed = [name for name, p in parameters.items() if digest(p) != before[name]]
         flag.fill_(int(bool(changed)))
         dist.all_reduce(flag, op=dist.ReduceOp.MIN)
@@ -219,6 +385,11 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
             for model in self._rlk_models:
                 model._rlk_p1.invalidate()
             raise RuntimeError("M2F-1 optimizer did not change trainable state on every stage")
+        extra = (
+            dict(grad_norm_before_clipping=float(result), timers=self._rlk_take_timers())
+            if recording()
+            else {}
+        )
         write_receipt(
             f"actor-rank{dist.get_rank()}-v{self.rlk_weight_version}.json",
             dict(
@@ -232,9 +403,49 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
                 peak_allocated_bytes=torch.cuda.max_memory_allocated(),
                 peak_reserved_bytes=torch.cuda.max_memory_reserved(),
                 placement=self._rlk_placement,
+                **extra,
             ),
         )
         return result
+
+    def _rlk_record_gradients(self, parameters):
+        """sha256 and L2 norm of the accumulated, not yet clipped gradient of every trainable parameter."""
+        import torch.distributed as dist
+
+        from .weight_protocol import digest
+
+        record = {}
+        for name, parameter in parameters.items():
+            grad = getattr(parameter, "main_grad", None)
+            grad = parameter.grad if grad is None else grad
+            record[name] = (
+                None
+                if grad is None
+                else dict(
+                    sha256=digest(grad),
+                    l2_norm=float(torch.linalg.vector_norm(grad.detach().float())),
+                    dtype=str(grad.dtype),
+                    shape=list(grad.shape),
+                )
+            )
+        version = self.rlk_weight_version + 1
+        write_path = Path(os.environ["RLK_PLUGIN_OUTPUT"]) / f"actor-gradients-rank{dist.get_rank()}-v{version}.json"
+        write_path.write_text(json.dumps(record))
+        self._rlk_order_calls = []
+
+    def _rlk_take_timers(self):
+        """Timers since the previous update receipt, in seconds (device time from GPU events)."""
+        torch.cuda.synchronize()
+        taken = []
+        for timer in self._rlk_timers:
+            events = timer.pop("events", None)
+            if events is not None:
+                timer["device_seconds"] = events[0].elapsed_time(events[1]) / 1000.0
+            taken.append(timer)
+        self._rlk_timers = []
+        self._rlk_loss_calls = []
+        self._rlk_micro = 0
+        return taken
 
     def _lm_head_logits_processor(self, logits, label, temperature, **kwargs):
         if not torch.all((temperature == 1) | (temperature == 0)):
@@ -266,7 +477,8 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
         # Match its native exporter: NCCL broadcasts and HIP IPC need GPU storage.
         # Sync needs exported state, not the frozen packed bases. Rollout weights
         # have already resumed; restoring all Actor buffers here defeats phase reuse.
-        super().to("cuda", model=True, optimizer=False, grad=False)
+        self._rlk_phase("actor_weight_export")
+        super().to("cuda", model=self.is_param_offload_enabled, optimizer=False, grad=False)
         model = self._rlk_models[0]
         validate_trainable_export(model)
         state = {}
@@ -285,7 +497,7 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
             ep_size=mpu.get_expert_model_parallel_world_size(),
             version=self.rlk_weight_version,
         )
-        from .m2f1 import enabled, write_receipt
+        from .m2f1 import enabled, recording, write_receipt
 
         if enabled() and torch.distributed.get_rank() == 0:
             write_receipt(
@@ -296,13 +508,21 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
                     checkpoint=self._rlk_checkpoint_identity,
                 ),
             )
-        return (
-            weight_stream(
-                tensors,
-                manifest=manifest,
-                version=self.rlk_weight_version,
-                checkpoint=self._rlk_checkpoint_identity,
-                device=next(iter(state.values())).device,
-            ),
-            None,
+        stream = weight_stream(
+            tensors,
+            manifest=manifest,
+            version=self.rlk_weight_version,
+            checkpoint=self._rlk_checkpoint_identity,
+            device=next(iter(state.values())).device,
         )
+        if not recording():
+            return stream, None
+
+        def phase_until_exhausted():
+            # The export is a lazy stream: the phase ends when the consumer has read all of it.
+            try:
+                yield from stream
+            finally:
+                self._rlk_phase("actor_idle")
+
+        return phase_until_exhausted(), None

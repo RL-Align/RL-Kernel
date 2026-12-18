@@ -12,10 +12,10 @@ rlk_canonical_scope: microbatch
 rlk_sparse_workspace_bytes: 17179869184
 use_remove_padding: false
 use_fused_kernels: false
-use_mbridge: false
+use_mbridge: true
 sequence_parallel: false
 use_distributed_optimizer: false
-param_offload: true
+param_offload: false
 optimizer_offload: true
 override_ddp_config:
   overlap_grad_reduce: false

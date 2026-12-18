@@ -110,6 +110,13 @@ def _load_native_checkpoint(model, directory, source):
 
         hf_config = AutoConfig.from_pretrained(directory)
     keys = set(source.keys())
+    # The original release carries one MTP block (``mtp.*``). The native path builds
+    # no MTP module (mtp_num_layers must be 0, see native_pipeline/native_mhc), so
+    # those tensors have no owner and are left unread.
+    if getattr(cfg, "mtp_num_layers", None):
+        raise ValueError("native packed checkpoint loading does not support MTP layers")
+    unread_mtp = {key for key in keys if key.startswith("mtp.")}
+    keys -= unread_mtp
     ep_size = cfg.expert_model_parallel_size
     partition = None
     if ep_size > 1:
@@ -306,6 +313,7 @@ def _load_native_checkpoint(model, directory, source):
         "expert_placement": model._rlk_expert_placement,
         "loaded_tensors": len(loaded),
         "checkpoint_tensors": len(keys),
+        "unread_mtp_tensors": len(unread_mtp),
         "original_layer_ids": list(stage.layer_ids),
         "pre_process": stage.pre_process,
         "post_process": stage.post_process,
