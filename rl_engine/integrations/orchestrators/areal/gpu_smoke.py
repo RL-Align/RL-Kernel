@@ -313,7 +313,13 @@ def _execute_arm(arm: Arm, root: Path, cwd: Path, env: dict[str, str]) -> dict[s
     directory.mkdir()
     log_path = directory / "run.log"
     started = monotonic()
-    row = {**asdict(arm), "process_exit_code": None, "log": str(log_path), "issues": []}
+    issues: list[str] = []
+    row: dict[str, Any] = {
+        **asdict(arm),
+        "process_exit_code": None,
+        "log": str(log_path),
+        "issues": issues,
+    }
     try:
         with log_path.open("w", encoding="utf-8") as log:
             child = subprocess.run(
@@ -327,9 +333,9 @@ def _execute_arm(arm: Arm, root: Path, cwd: Path, env: dict[str, str]) -> dict[s
         row["process_exit_code"] = child.returncode
         _collect_evidence(arm, directory, log_path, row)
     except (OSError, ValueError) as error:
-        row["issues"].append(str(error))
+        issues.append(str(error))
     row["wall_seconds"] = monotonic() - started
-    row["exit_code"] = row["process_exit_code"] or int(bool(row["issues"]))
+    row["exit_code"] = row["process_exit_code"] or int(bool(issues))
     return row
 
 
