@@ -130,5 +130,5 @@ def test_ep8_full_43_layer_checkpoint_stage_and_expert_ownership(monkeypatch):
             partition.verify_native(partition.expert_ids, etp=1, dense_dp=8, expert_dp=1)
             covered |= owned
     assert covered == keys
-    with pytest.raises(ValueError, match="DP == EP"):
-        validate_native_parallel_layout(config, world_size=32)
+    with pytest.raises(ValueError, match="multiple of EP"):
+        validate_native_parallel_layout(config, world_size=24)

@@ -20,27 +20,34 @@ from rl_engine.integrations.orchestrators.verl.plugin_launch import (
 )
 
 
-def placement():
-    return [
-        dict(
-            rank=rank,
-            pp=rank // 8,
-            dp=rank % 8,
-            ep=rank % 8,
-            expert_dp=0,
-            node_ip=f"node{rank // 8}",
-            physical_gpu=rank % 8,
-            device=dict(pci_bus_id=str(rank % 8), architecture="gfx942:sramecc+"),
-            runtime=dict(commit="CPU_FIXTURE"),
-            groups=dict(
-                dp=list(range(rank // 8 * 8, rank // 8 * 8 + 8)),
-                ep=list(range(rank // 8 * 8, rank // 8 * 8 + 8)),
-                pp=[rank % 8, rank % 8 + 8],
-                expert_dp=[rank],
-            ),
+def placement(name="M2F-1"):
+    """Records as Megatron orders ranks (tp-cp-ep-dp-pp, TP=CP=1): EP rank = dp % EP, expert DP = dp // EP."""
+    actor = load_profile(name)["actor"]
+    dense, ep, stages = actor["dense_dp"], actor["ep"], actor["pp"]
+    records = []
+    for rank in range(stages * dense):
+        pp, dp = divmod(rank, dense)
+        stage = pp * dense
+        records.append(
+            dict(
+                rank=rank,
+                pp=pp,
+                dp=dp,
+                ep=dp % ep,
+                expert_dp=dp // ep,
+                node_ip=f"node{pp}",
+                physical_gpu=dp,
+                device=dict(pci_bus_id=str(dp), architecture="gfx942:sramecc+"),
+                runtime=dict(commit="CPU_FIXTURE"),
+                groups=dict(
+                    dp=list(range(stage, stage + dense)),
+                    ep=[stage + dp // ep * ep + i for i in range(ep)],
+                    pp=[dp + p * dense for p in range(stages)],
+                    expert_dp=[stage + dp % ep + i * ep for i in range(dense // ep)],
+                ),
+            )
         )
-        for rank in range(16)
-    ]
+    return records
 
 
 @pytest.mark.parametrize(
@@ -55,12 +62,24 @@ def placement():
         ("groups", {}),
     ],
 )
-def test_actual_placement_rejects_different_physical_or_communicator_map(field, value):
-    records = placement()
-    validate_actor_placement(records, ["node0", "node1"])
+@pytest.mark.parametrize("name", ["M2F-1", "M2F-2", "M2F-3"])
+def test_actual_placement_rejects_different_physical_or_communicator_map(name, field, value):
+    profile = load_profile(name)
+    records = placement(name)
+    validate_actor_placement(records, ["node0", "node1"], profile)
     records[0][field] = value
     with pytest.raises(ValueError):
-        validate_actor_placement(records, ["node0", "node1"])
+        validate_actor_placement(records, ["node0", "node1"], profile)
+
+
+def test_expert_dp2_placement_names_the_replica_groups():
+    records = placement("M2F-3")
+    assert records[5]["ep"] == 1 and records[5]["expert_dp"] == 1
+    assert records[5]["groups"]["ep"] == [4, 5, 6, 7]
+    assert records[5]["groups"]["expert_dp"] == [1, 5]
+    # the M2F-1 grid (expert DP1) is not the M2F-3 grid
+    with pytest.raises(ValueError):
+        validate_actor_placement(placement("M2F-1"), ["node0", "node1"], load_profile("M2F-3"))
 
 
 def test_strict_response_bits_include_signed_zero_and_ignore_padding():
@@ -113,13 +132,14 @@ def test_preflight_cannot_execute_on_cpu():
         runtime_preflight("/missing", "/missing", "/missing", ["node0", "node1"], "auto")
 
 
-@pytest.fixture
-def receipts(tmp_path):
-    def write(name, value):
-        (tmp_path / name).write_text(json.dumps(value))
+def build_receipts(tmp_path, name):
+    def write(file, value):
+        (tmp_path / file).write_text(json.dumps(value))
 
-    actors = placement()
-    write("launch.json", dict(steps=3, node_ips=["node0", "node1"]))
+    profile = load_profile(name)
+    rollout = profile["rollout"]
+    actors = placement(name)
+    write("launch.json", dict(profile=name, steps=3, node_ips=["node0", "node1"]))
     write("actor-placement.json", dict(ranks=actors))
     metrics = []
     for version in range(4):
@@ -128,9 +148,10 @@ def receipts(tmp_path):
             f"policy-v{version}.json",
             dict(weight_version=version, checkpoint="f" * 64, manifest={"embed.weight": spec}),
         )
-        for engine in range(2):
-            for tp in range(8):
-                actor = actors[engine * 8 + tp]
+        for engine in range(rollout["instances"]):
+            for tp in range(rollout["tp"]):
+                node, gpu = rollout["engine_rank_map"][engine][tp]
+                actor = actors[node * 8 + gpu]
                 record = {
                     key: actor[key] for key in ("device", "runtime", "node_ip", "physical_gpu")
                 }
@@ -144,12 +165,15 @@ def receipts(tmp_path):
                     peak_allocated_bytes=1024,
                     verified_original_tensors={
                         "embed.weight": dict(
-                            shape=[2, 2],
+                            shape=[16 // rollout["tp"], 2],
                             dtype=spec["dtype"],
                             sha256=f"{tp + version:064x}",
                             logical_sha256=spec["sha256"],
                             tp_partition=dict(
-                                axis=0, start=tp * 2, stop=tp * 2 + 2, logical_shape=spec["shape"]
+                                axis=0,
+                                start=tp * 16 // rollout["tp"],
+                                stop=(tp + 1) * 16 // rollout["tp"],
+                                logical_shape=spec["shape"],
                             ),
                         )
                     },
@@ -190,6 +214,31 @@ def receipts(tmp_path):
         )
     (tmp_path / "metrics.jsonl").write_text("\n".join(json.dumps(m) for m in metrics))
     return tmp_path
+
+
+@pytest.fixture
+def receipts(tmp_path):
+    return build_receipts(tmp_path, "M2F-1")
+
+
+@pytest.mark.parametrize("name", ["M2F-2", "M2F-3"])
+def test_complete_receipts_for_other_executable_profiles(tmp_path, name):
+    report = verify_run(build_receipts(tmp_path, name))
+    assert report["effective_updates"] == 3 and report["mismatch_count"] == 0
+    assert report["steps"][0]["compared_tokens"] == 72
+
+
+def test_four_tp4_engines_must_all_report_and_agree(tmp_path):
+    root = build_receipts(tmp_path, "M2F-2")
+    path = root / "rollout-engine3-tp3-v2.json"
+    record = json.loads(path.read_text())
+    record["verified_original_tensors"]["embed.weight"]["sha256"] = "bad"
+    path.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="disagree"):
+        verify_run(root)
+    path.unlink()
+    with pytest.raises(FileNotFoundError):
+        verify_run(root)
 
 
 def test_complete_receipts_and_performance_window(receipts):

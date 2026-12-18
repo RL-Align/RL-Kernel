@@ -43,6 +43,7 @@ ray_kwargs:
       env_vars:
         RLK_PLUGIN_M2F1: "1"
         RLK_PLUGIN_NODE_IPS: ???
+        RLK_PLUGIN_PROFILE: ???
         RLK_PLUGIN_OUTPUT: ???
         RLK_DSV4_PP_SPLIT: "22,21"
 

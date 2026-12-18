@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Launch the guarded M2F-1 candidate through the pinned official verl trainer."""
+"""Launch the guarded M2F-1, M2F-2 and M2F-3 candidates through the pinned official verl trainer."""
 
 import argparse
 import hashlib
@@ -13,6 +13,7 @@ from importlib.resources import files
 from pathlib import Path
 
 CONFIG = "rl_engine.integrations.orchestrators.verl.verl_config"
+EXECUTABLE_PROFILES = ("M2F-1", "M2F-2", "M2F-3")
 PROFILES = tuple(f"{family}-{i}" for family in ("M2F", "M4") for i in range(1, 6))
 
 
@@ -63,15 +64,15 @@ def verify_rank_mapping(planned, observed):
 
 
 def blockers(profile):
-    if profile["name"] == "M2F-1":
+    if profile["name"] in EXECUTABLE_PROFILES:
         return []
     actor = profile["actor"]
     reasons = [
-        "Only M2F-1 has a Plugin runtime placement/residency and regression admission path.",
+        "Only M2F-1, M2F-2 and M2F-3 have a Plugin runtime placement/residency and regression admission path.",
         "This topology needs independent AMD GPU qualification; no fallback is permitted.",
     ]
-    if actor["pp"] != 2 or actor["expert_dp"] != 1:
-        reasons.append("Native packed EP engine requires PP2, dense DP=EP and expert DP1.")
+    if actor["pp"] != 2 or actor["dense_dp"] != actor["ep"] * actor["expert_dp"]:
+        reasons.append("Native packed EP engine requires PP2 and dense DP = EP x expert DP.")
     if profile["name"].endswith(("-4", "-5")):
         reasons.append(
             "Cross-node TP/EP placement needs an official placement adapter and RCCL evidence."
@@ -89,7 +90,7 @@ def launch_plan(profile, *, checkpoint, train, validation):
         "--config-path",
         "pkg://" + CONFIG,
         "--config-name",
-        "dsv4_rocm_m2f1" if profile["name"] == "M2F-1" else "dsv4_rocm_grpo",
+        "dsv4_rocm_m2f1" if profile["name"] in EXECUTABLE_PROFILES else "dsv4_rocm_grpo",
     ]
     values = {
         "actor_rollout_ref.model.path": checkpoint,
@@ -115,7 +116,7 @@ def launch_plan(profile, *, checkpoint, train, validation):
     args += [key + "=" + json.dumps(value, separators=(",", ":")) for key, value in values.items()]
     return dict(
         profile=profile["name"],
-        status="REQUIRES_RUNTIME_PREFLIGHT" if profile["name"] == "M2F-1" else "BLOCKED",
+        status="BLOCKED" if blockers(profile) else "REQUIRES_RUNTIME_PREFLIGHT",
         command=shlex.join(args),
         argv=args,
         environment={"RLK_DSV4_PP_SPLIT": ",".join(map(str, actor["layer_split"]))},
@@ -128,12 +129,12 @@ def launch_plan(profile, *, checkpoint, train, validation):
 
 def m2f1_arguments(plan, *, node_ips, ray_address, output, steps, learning_rate, weight_decay):
     if len(node_ips) != 2 or len(set(node_ips)) != 2 or not all(node_ips):
-        raise ValueError("supply two ordered Ray node IPs for M2F-1")
+        raise ValueError("supply two ordered Ray node IPs")
     if node_ips != sorted(node_ips):
         raise ValueError("node IP order must match official verl's lexicographic placement order")
     if steps < 3 or not math.isfinite(learning_rate) or learning_rate <= 0:
         raise ValueError(
-            "M2F-1 requires at least three updates and a positive finite learning rate"
+            "the Plugin regression requires at least three updates and a positive finite learning rate"
         )
     if not math.isfinite(weight_decay) or weight_decay < 0:
         raise ValueError("weight decay must be finite and nonnegative")
@@ -142,6 +143,7 @@ def m2f1_arguments(plan, *, node_ips, ray_address, output, steps, learning_rate,
     values = {
         "ray_kwargs.ray_init.address": ray_address,
         "ray_kwargs.ray_init.runtime_env.env_vars.RLK_PLUGIN_NODE_IPS": ",".join(node_ips),
+        "ray_kwargs.ray_init.runtime_env.env_vars.RLK_PLUGIN_PROFILE": plan["profile"],
         "ray_kwargs.ray_init.runtime_env.env_vars.RLK_PLUGIN_OUTPUT": str(output),
         "trainer.default_local_dir": str(output / "trainer"),
         "trainer.total_training_steps": steps,
@@ -158,7 +160,7 @@ def runtime_preflight(checkpoint, train, validation, node_ips, ray_address):
     model = Path(checkpoint)
     config = json.loads((model / "config.json").read_text())
     if config.get("num_hidden_layers") != 43:
-        raise ValueError("M2F-1 must use the original complete 43-layer checkpoint")
+        raise ValueError("the Plugin regression must use the original complete 43-layer checkpoint")
     assets = {}
     for path in (train, validation):
         if not Path(path).is_file():
@@ -187,7 +189,7 @@ def runtime_preflight(checkpoint, train, validation, node_ips, ray_address):
     gpu_nodes = {ip for ip, node in live.items() if node["Resources"].get("GPU", 0) > 0}
     if gpu_nodes != set(node_ips):
         raise ValueError(
-            "M2F-1 requires a dedicated Ray cluster with exactly the selected GPU nodes"
+            "the Plugin regression requires a dedicated Ray cluster with exactly the selected GPU nodes"
         )
     if any(ip not in live or live[ip]["Resources"].get("GPU", 0) != 8 for ip in node_ips):
         raise ValueError("each selected live Ray node must expose exactly eight allocated GPUs")
@@ -264,7 +266,11 @@ def main():
     (output / "launch.json").write_text(
         json.dumps(
             dict(
-                argv=command, runtime=runtime, steps=args.steps, node_ips=args.node_ips.split(",")
+                profile=args.profile,
+                argv=command,
+                runtime=runtime,
+                steps=args.steps,
+                node_ips=args.node_ips.split(","),
             ),
             indent=2,
         )

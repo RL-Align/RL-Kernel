@@ -17,6 +17,13 @@ def nodes():
     return ips
 
 
+def recipe_profile():
+    """The Recipe profile of this run; the launcher puts its name in RLK_PLUGIN_PROFILE."""
+    from .plugin_launch import load_profile
+
+    return load_profile(os.environ.get("RLK_PLUGIN_PROFILE", "M2F-1"))
+
+
 def write_receipt(name, record):
     root = Path(os.environ["RLK_PLUGIN_OUTPUT"])
     root.mkdir(parents=True, exist_ok=True)
@@ -31,30 +38,41 @@ def _same_runtime(a, b):
     return {k: v for k, v in a.items() if k != "kernel"} == {k: v for k, v in b.items() if k != "kernel"}
 
 
-def validate_actor_placement(records, node_ips):
-    if len(records) != 16 or {r["rank"] for r in records} != set(range(16)):
-        raise ValueError("M2F-1 needs exactly 16 distinct Actor ranks")
+def validate_actor_placement(records, node_ips, profile=None):
+    """Check every Actor rank against the profile's PP x dense DP grid.
+
+    Megatron orders ranks tp-cp-ep-dp-pp with TP=CP=1: the rank is pp * dense_dp + dp, the EP rank is
+    dp % EP and the expert DP rank is dp // EP. Dense DP and EP groups lie inside one stage; an expert DP
+    group holds the ranks of one stage with the same EP rank.
+    """
+    actor = (profile or recipe_profile())["actor"]
+    stages, dense_dp, ep_size = actor["pp"], actor["dense_dp"], actor["ep"]
+    world = stages * dense_dp
+    if len(records) != world or {r["rank"] for r in records} != set(range(world)):
+        raise ValueError(f"the Recipe needs exactly {world} distinct Actor ranks")
     devices = set()
     for r in records:
         if r["device"]["architecture"].split(":", 1)[0] != "gfx942":
-            raise ValueError("this M2F-1 candidate targets the MI308X gfx942 operator path")
+            raise ValueError("this Plugin candidate targets the gfx942 operator path")
         if not _same_runtime(r["runtime"], records[0]["runtime"]):
             raise ValueError("Actor ranks have different runtime/source identities")
-        pp, dp = divmod(r["rank"], 8)
+        pp, dp = divmod(r["rank"], dense_dp)
+        ep, expert_dp = dp % ep_size, dp // ep_size
         if (
-            (r["pp"], r["dp"], r["ep"], r["expert_dp"]) != (pp, dp, dp, 0)
+            (r["pp"], r["dp"], r["ep"], r["expert_dp"]) != (pp, dp, ep, expert_dp)
             or r["node_ip"] != node_ips[pp]
             or r["physical_gpu"] != dp
         ):
-            raise ValueError("actual Actor rank/node/GPU/EP order differs from M2F-1")
+            raise ValueError("actual Actor rank/node/GPU/EP order differs from the Recipe")
+        stage = pp * dense_dp
         groups = dict(
-            dp=list(range(pp * 8, pp * 8 + 8)),
-            ep=list(range(pp * 8, pp * 8 + 8)),
-            pp=[dp, dp + 8],
-            expert_dp=[r["rank"]],
+            dp=list(range(stage, stage + dense_dp)),
+            ep=[stage + expert_dp * ep_size + i for i in range(ep_size)],
+            pp=[dp + p * dense_dp for p in range(stages)],
+            expert_dp=[stage + ep + i * ep_size for i in range(dense_dp // ep_size)],
         )
         if r["groups"] != groups:
-            raise ValueError("actual MCore communicator membership differs from M2F-1")
+            raise ValueError("actual MCore communicator membership differs from the Recipe")
         key = (r["node_ip"], r["device"]["pci_bus_id"])
         if key in devices:
             raise ValueError("Actor ranks share a physical GPU")
@@ -96,7 +114,7 @@ def attest_actor():
         record["groups"][name] = dist.get_process_group_ranks(group)
     records = [None] * dist.get_world_size()
     dist.all_gather_object(records, record)
-    validate_actor_placement(records, nodes())
+    validate_actor_placement(records, nodes(), recipe_profile())
     if dist.get_rank() == 0:
         write_receipt("actor-placement.json", dict(ranks=records))
     dist.barrier()
@@ -122,28 +140,39 @@ def rollout_identity(worker):
 
     from .runtime_versions import runtime_identity
 
+    rollout = recipe_profile()["rollout"]
     replica = int(os.environ["VERL_REPLICA_RANK"])
     tp = get_tp_group()
-    if replica not in (0, 1) or tp.world_size != 8 or get_pp_group().world_size != 1:
-        raise ValueError("M2F-1 requires two PP1/TP8 Rollout engines")
-    # The mp workers inherit the server's physical device list. Their native
-    # local_rank is the TP rank in this node-local, DP1 engine.
-    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")
-    if visible != [str(i) for i in range(8)] or worker.local_rank != tp.rank_in_group:
-        raise ValueError("Rollout physical GPU order differs from M2F-1")
+    if (
+        not 0 <= replica < rollout["instances"]
+        or tp.world_size != rollout["tp"]
+        or get_pp_group().world_size != 1
+    ):
+        raise ValueError("Rollout engine count or TP size differs from the Recipe")
+    # Official verl gives replica r the Actor workers r * TP .. (r + 1) * TP - 1 and passes their Ray GPU ids
+    # as the server's device list; the mp workers inherit it, so the native local_rank is the TP rank and
+    # indexes that list. The Recipe's engine_rank_map names the (node, GPU) of each TP rank.
+    planned = [tuple(pair) for pair in rollout["engine_rank_map"][replica]]
+    visible = [int(i) for i in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")]
+    if (
+        visible != [gpu for _, gpu in planned]
+        or len({node for node, _ in planned}) != 1
+        or worker.local_rank != tp.rank_in_group
+    ):
+        raise ValueError("Rollout physical GPU order differs from the Recipe")
     local_addresses = {
         address.address.split("%", 1)[0]
         for addresses in psutil.net_if_addrs().values()
         for address in addresses
     }
-    host_ip = nodes()[replica]
+    host_ip = nodes()[planned[0][0]]
     if host_ip not in local_addresses:
         raise ValueError("Rollout engine is on the wrong allocated node")
     identity = dict(
         engine=replica,
         tp_rank=tp.rank_in_group,
         node_ip=host_ip,
-        physical_gpu=worker.local_rank,
+        physical_gpu=visible[worker.local_rank],
         hostname=socket.gethostname(),
         pid=os.getpid(),
         device=hip_device_identity(),
@@ -152,7 +181,9 @@ def rollout_identity(worker):
     actors = json.loads(
         (Path(os.environ["RLK_PLUGIN_OUTPUT"]) / "actor-placement.json").read_text()
     )
-    actor = next(r for r in actors["ranks"] if r["rank"] == replica * 8 + tp.rank_in_group)
+    node, gpu = planned[tp.rank_in_group]
+    actor_rank = node * recipe_profile()["hardware"]["gpus_per_node"] + gpu
+    actor = next(r for r in actors["ranks"] if r["rank"] == actor_rank)
     if identity["device"]["pci_bus_id"] != actor["device"]["pci_bus_id"]:
         raise ValueError("colocated Actor/Rollout ranks refer to different physical GPUs")
     if not _same_runtime(identity["runtime"], actor["runtime"]):
@@ -160,11 +191,12 @@ def rollout_identity(worker):
     return identity
 
 
-def validate_rollout_receipts(receipts, version):
-    expected = {(engine, tp) for engine in range(2) for tp in range(8)}
+def validate_rollout_receipts(receipts, version, rollout=None):
+    rollout = rollout or recipe_profile()["rollout"]
+    expected = {(e, t) for e in range(rollout["instances"]) for t in range(rollout["tp"])}
     actual = {(r["engine"], r["tp_rank"]) for r in receipts}
-    if len(receipts) != 16 or actual != expected:
-        raise ValueError("missing or duplicate readback from the two TP8 Rollout engines")
+    if len(receipts) != len(expected) or actual != expected:
+        raise ValueError("missing or duplicate readback from the Rollout engines")
     for r in receipts:
         if (
             r["weight_version"] != version

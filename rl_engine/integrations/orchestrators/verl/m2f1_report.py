@@ -6,26 +6,29 @@ import json
 import math
 from pathlib import Path
 
-from .m2f1 import validate_actor_placement, validate_rollout_receipts
+from .m2f1 import recipe_profile, validate_actor_placement, validate_rollout_receipts
+from .plugin_launch import load_profile
 
 
-def validate_readbacks(receipts, policy):
+def validate_readbacks(receipts, policy, rollout=None):
     version, manifest = policy["weight_version"], policy["manifest"]
-    validate_rollout_receipts(receipts, version)
+    rollout = rollout or recipe_profile()["rollout"]
+    validate_rollout_receipts(receipts, version, rollout)
     ordered = {(r["engine"], r["tp_rank"]): r for r in receipts}
     for r in receipts:
         if r["checkpoint"] != policy["checkpoint"]:
             raise ValueError("Rollout checkpoint identity differs from Actor")
         if set(r["verified_original_tensors"]) != set(manifest):
-            raise ValueError("TP8/PP1 worker did not verify the complete export")
+            raise ValueError("Rollout worker did not verify the complete export")
     for name, spec in manifest.items():
         partitions = []
-        for tp in range(8):
+        for tp in range(rollout["tp"]):
             left = ordered[0, tp]["verified_original_tensors"][name]
-            right = ordered[1, tp]["verified_original_tensors"][name]
-            for key in ("shape", "dtype", "sha256", "tp_partition", "logical_sha256"):
-                if left.get(key) != right.get(key):
-                    raise ValueError(f"two Rollout engines disagree on {name}, TP{tp}")
+            for engine in range(1, rollout["instances"]):
+                right = ordered[engine, tp]["verified_original_tensors"][name]
+                for key in ("shape", "dtype", "sha256", "tp_partition", "logical_sha256"):
+                    if left.get(key) != right.get(key):
+                        raise ValueError(f"Rollout engines disagree on {name}, TP{tp}")
             if left["dtype"] != spec["dtype"]:
                 raise ValueError(f"Rollout dtype differs: {name}")
             part = left.get("tp_partition")
@@ -43,7 +46,7 @@ def validate_readbacks(receipts, policy):
                 partitions.append((part["start"], part["stop"]))
         if partitions:
             if (
-                len(partitions) != 8
+                len(partitions) != rollout["tp"]
                 or partitions[0][0] != 0
                 or partitions[-1][1] != spec["shape"][0]
                 or any(a >= b for a, b in partitions)
@@ -59,11 +62,15 @@ def verify_run(directory, *, warmup=0, measured=3):
         return json.loads((root / name).read_text())
 
     launch = read("launch.json")
+    profile = load_profile(launch.get("profile", "M2F-1"))
+    rollout, actor_shape = profile["rollout"], profile["actor"]
+    world = actor_shape["pp"] * actor_shape["dense_dp"]
+    last_stage = world - actor_shape["dense_dp"]
     steps = launch["steps"]
     if warmup < 0 or measured < 3 or warmup + measured > steps:
         raise ValueError("require at least three measured updates after the requested warmup")
     placement = read("actor-placement.json")["ranks"]
-    validate_actor_placement(placement, launch["node_ips"])
+    validate_actor_placement(placement, launch["node_ips"], profile)
     placements = {r["rank"]: r for r in placement}
     metrics = [json.loads(line) for line in (root / "metrics.jsonl").read_text().splitlines()]
     by_step = {r["step"]: r["data"] for r in metrics}
@@ -73,11 +80,14 @@ def verify_run(directory, *, warmup=0, measured=3):
         if policy["weight_version"] != version:
             raise ValueError("stale policy manifest")
         receipts = [
-            read(f"rollout-engine{e}-tp{t}-v{version}.json") for e in range(2) for t in range(8)
+            read(f"rollout-engine{e}-tp{t}-v{version}.json")
+            for e in range(rollout["instances"])
+            for t in range(rollout["tp"])
         ]
-        validate_readbacks(receipts, policy)
+        validate_readbacks(receipts, policy, rollout)
         for r in receipts:
-            actor = placements[r["engine"] * 8 + r["tp_rank"]]
+            node, gpu = rollout["engine_rank_map"][r["engine"]][r["tp_rank"]]
+            actor = placements[node * profile["hardware"]["gpus_per_node"] + gpu]
             if any(r[k] != actor[k] for k in ("runtime", "node_ip", "physical_gpu")) or any(
                 r["device"].get(k) != actor["device"].get(k)
                 for k in ("pci_bus_id", "architecture", "device_name")
@@ -85,7 +95,7 @@ def verify_run(directory, *, warmup=0, measured=3):
                 raise ValueError("Rollout readback placement/runtime differs from Actor")
         if version == 0:
             continue
-        actors = [read(f"actor-rank{rank}-v{version}.json") for rank in range(16)]
+        actors = [read(f"actor-rank{rank}-v{version}.json") for rank in range(world)]
         for rank, actor in enumerate(actors):
             if (
                 actor["rank"] != rank
@@ -96,9 +106,9 @@ def verify_run(directory, *, warmup=0, measured=3):
                 or not actor["changed_parameters"]
             ):
                 raise ValueError("ineffective or unverified native optimizer update")
-        parity = [p for a in actors[8:] for p in a["parity"]]
+        parity = [p for a in actors[last_stage:] for p in a["parity"]]
         if (
-            any(not a["parity"] for a in actors[8:])
+            any(not a["parity"] for a in actors[last_stage:])
             or not parity
             or any(
                 p["compared_tokens"] <= 0
@@ -126,7 +136,7 @@ def verify_run(directory, *, warmup=0, measured=3):
             dict(
                 step=version,
                 compared_tokens=sum(p["compared_tokens"] for p in parity),
-                tokens_per_second=values["perf/throughput"] * 16,
+                tokens_per_second=values["perf/throughput"] * world,
                 step_seconds=values["perf/time_per_step"],
                 phase_seconds=times,
                 sync_max_seconds=max(r["sync_seconds"] for r in receipts),

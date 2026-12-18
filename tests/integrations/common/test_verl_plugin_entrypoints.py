@@ -301,7 +301,7 @@ def test_recipe_profiles_preserve_geometry_and_gate_execution(name):
         train="/data/train.parquet",
         validation="/data/val.parquet",
     )
-    if name == "M2F-1":
+    if name in ("M2F-1", "M2F-2", "M2F-3"):
         assert plan["status"] == "REQUIRES_RUNTIME_PREFLIGHT" and not plan["blockers"]
     else:
         assert plan["status"] == "BLOCKED" and plan["blockers"]
