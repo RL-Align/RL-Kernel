@@ -166,6 +166,44 @@ def test_ledger_verdict_flags_bypass_native_and_idle_seams():
     assert any("router_top16: never dispatched" in p for p in problems)
 
 
+def test_ledger_tallies_a_forward_on_the_host_and_adds_it_once():
+    ledger = _ledger(kda=3, situ_glu=2, logp=1)
+    for step in range(2):
+        ledger.begin_forward()
+        ledger.bump_forward()
+        for _ in range(3):
+            ledger.bump("kda", "strict")
+        ledger.bump("situ_glu", "strict")
+        ledger.bump("situ_glu", "native")
+        # nothing of this forward reaches the device counters before it closes
+        open_snap = ledger.snapshot()
+        assert open_snap["forwards"] == step
+        assert open_snap["seams"]["kda"]["strict"] == 3 * step
+        ledger.end_forward()
+        ledger.bump("logp", "strict")  # the sampler, outside the forward: at once
+    snap = ledger.snapshot()
+    assert snap["forwards"] == 2
+    assert snap["seams"]["kda"]["strict"] == 6
+    assert (snap["seams"]["situ_glu"]["strict"], snap["seams"]["situ_glu"]["native"]) == (2, 2)
+    assert snap["seams"]["logp"]["strict"] == 2
+    assert len(ledger._increments) == 1  # the same tally reuses one device increment
+
+
+def test_ledger_tally_matches_immediate_bumps_and_nests():
+    tallied, direct = _ledger(kda=1, rmsnorm=2), _ledger(kda=1, rmsnorm=2)
+    tallied.begin_forward()
+    tallied.begin_forward()  # a nested forward folds into the outer tally
+    for led in (tallied, direct):
+        led.bump_forward()
+        led.bump("kda", "strict")
+        led.bump("rmsnorm", "native")
+    tallied.end_forward()
+    assert tallied.snapshot()["seams"]["kda"]["strict"] == 0  # still open
+    tallied.end_forward()
+    tallied.end_forward()  # an unmatched close is a no-op
+    assert tallied.snapshot() == direct.snapshot()
+
+
 def test_ledger_verdict_is_silent_outside_strict():
     ledger = _ledger(kda=1)
     ledger.bump_forward()
@@ -184,51 +222,60 @@ def _release_resume(module, restore: bool):
             bufs[n][...] = t
 
 
-def _bumped(ledger, forwards):
+def _bumped(ledger, forwards, tally=False):
     for _ in range(forwards):
+        if tally:
+            ledger.begin_forward()
         ledger.bump_forward()
         for _ in range(3):
             ledger.bump("kda", "strict")
+        if tally:
+            ledger.end_forward()
 
 
-def test_ledger_survives_weights_release_as_registered_buffers():
+@pytest.mark.parametrize("tally", [False, True])
+def test_ledger_survives_weights_release_as_registered_buffers(tally):
+    # row 54's fix (H100 S3N2 r3): the counters must be in SGLang's restore set
     ledger = _ledger(kda=3)
     model = torch.nn.Module()
     register_buffers(model, ledger)
     names = {n for n, _ in model.named_buffers()}
-    assert names == {f"rlk_ledger_{k}" for k in ("calls", "forwards", "slots", "one")}
+    assert names == {f"rlk_ledger_{k}" for k in ("counts", "slots", "one")}
     assert not model.state_dict()  # non-persistent: no checkpoint key
     assert all(getattr(b, "_skip_weight_check", False) for b in model.buffers())
-    _bumped(ledger, 2)
+    _bumped(ledger, 2, tally)
     assert ledger.snapshot()["forwards"] == 2
     _release_resume(model, restore=True)
-    _bumped(ledger, 1)
+    _bumped(ledger, 1, tally)
     snap = ledger.snapshot()
     assert (snap["forwards"], snap["seams"]["kda"]["strict"], snap["resets"]) == (3, 9, 0)
     assert ledger_verdict(snap, "strict")["ok"]
 
 
-def test_ledger_follows_a_buffer_data_swap():
+@pytest.mark.parametrize("tally", [False, True])
+def test_ledger_follows_a_buffer_data_swap(tally):
     # SGLang's post-load staging may reassign a buffer's ``.data``
     ledger = _ledger(kda=3)
-    _bumped(ledger, 1)
+    _bumped(ledger, 1, tally)
     for t in ledger.buffers().values():
         t.data = t.data.clone()
-    _bumped(ledger, 1)
-    assert ledger.snapshot()["seams"]["kda"]["strict"] == 6
+    _bumped(ledger, 1, tally)
+    snap = ledger.snapshot()
+    assert (snap["forwards"], snap["seams"]["kda"]["strict"], snap["resets"]) == (2, 6, 0)
 
 
-def test_ledger_reports_lost_counters_not_bypass():
+@pytest.mark.parametrize("tally", [False, True])
+def test_ledger_reports_lost_counters_not_bypass(tally):
     # r3's failure mode: counters outside SGLang's restore set come back zeroed
     ledger = _ledger(kda=3)
     model = torch.nn.Module()
     register_buffers(model, ledger)
-    _bumped(ledger, 2)
+    _bumped(ledger, 2, tally)
     ledger.snapshot()
     _release_resume(model, restore=False)
-    _bumped(ledger, 1)
+    _bumped(ledger, 1, tally)
     snap = ledger.snapshot()
-    assert snap["resets"] == 1 and snap["seams"]["kda"]["strict"] == 0
+    assert snap["resets"] == 1 and snap["forwards"] == 1
     problems = ledger_verdict(snap, "strict")["problems"]
     assert problems[0] == "ledger: counters lost 1 time(s)"
 

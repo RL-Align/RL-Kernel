@@ -406,8 +406,9 @@ class StrictKDADispatcher:
         kda_layer = ctx.next_kda_layer()
         kind = ctx.kind()
         want = ctx.capture.wants(self.seam, kind)
-        idx = cache_indices.to(torch.int64)
-        before = ssm_states.index_select(0, idx).clone() if want else None
+        # the int64 slot copy only for a capture (the op takes its own in _run)
+        idx = cache_indices.to(torch.int64) if want else None
+        before = ssm_states.index_select(0, idx).clone() if idx is not None else None
         if ctx.strict:
             out, inputs = self._run(
                 q, k, v, a, b, A_log, dt_bias, ssm_states, cache_indices, None, lower_bound
@@ -420,7 +421,7 @@ class StrictKDADispatcher:
             )  # fmt: skip
             inputs = None
         ctx.ledger.bump(self.seam, ctx.path())
-        if want:
+        if idx is not None:
             if inputs is None:
                 inputs = self._inputs_for_capture(q, k, v, a, b, lower_bound)
             cu = torch.arange(idx.numel() + 1, dtype=torch.int64)
