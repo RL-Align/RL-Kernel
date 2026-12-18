@@ -14,6 +14,8 @@ import torch
 import triton
 import triton.language as tl
 
+from rl_engine.backends.shared.triton.pair_tree import pair_tree_sum
+
 # Tile width
 _MAX_BLOCK_V = 2048
 
@@ -51,12 +53,12 @@ def _ratio_kl_fwd_kernel(
 
             tmax_p = tl.max(p, axis=0)
             nmax_p = tl.maximum(max_p, tmax_p)
-            sum_p = sum_p * tl.exp(max_p - nmax_p) + tl.sum(tl.exp(p - nmax_p), axis=0)
+            sum_p = sum_p * tl.exp(max_p - nmax_p) + pair_tree_sum(tl.exp(p - nmax_p))
             max_p = nmax_p
 
             tmax_r = tl.max(r, axis=0)
             nmax_r = tl.maximum(max_r, tmax_r)
-            sum_r = sum_r * tl.exp(max_r - nmax_r) + tl.sum(tl.exp(r - nmax_r), axis=0)
+            sum_r = sum_r * tl.exp(max_r - nmax_r) + pair_tree_sum(tl.exp(r - nmax_r))
             max_r = nmax_r
 
         logz_p = max_p + tl.log(sum_p)
