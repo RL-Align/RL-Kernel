@@ -97,6 +97,8 @@ FIXTURES: dict[str, dict[str, Any]] = {
     "reduced_4layer_moe": {"base": "reduced_4layer", "routed_ffn": 64},
     "reduced_13layer_moe": {"base": "reduced_13layer", "routed_ffn": 64},
     "reduced_4layer": {"base": "reduced_4layer", "routed_ffn": 0},
+    # Item 38: the released checkpoint (all 93 layers, real experts, real tokens).
+    "k31_full93_ckpt": {"base": "k31_full93", "routed_ffn": 3072, "checkpoint": True},
 }
 
 #: Item 37 comm-order vocabulary: #977's strict set plus the two orders the
@@ -121,7 +123,6 @@ KERNEL_IDS.update(
         "cp_topk_merge": "rlk_k31_cp_exact_topk_merge",
         "row_fingerprint": "rlk_k31_row_fingerprint",
         "provenance_hash": "rlk_k31_rank_slice_provenance_hash",
-        "dsa": tpm.KERNEL_IDS["dsa_portable"],
     }
 )
 
@@ -321,6 +322,7 @@ def fixture_spec(fixture: str) -> dict[str, Any]:
     base = tpm.FIXTURES[spec["base"]]
     spec.update(num_layers=base["num_layers"], seqlens=tuple(base["seqlens"]))
     spec["reduced"] = bool(base.get("reduced"))
+    spec["checkpoint"] = bool(spec.get("checkpoint"))
     return spec
 
 
@@ -337,59 +339,14 @@ def set_routed_ffn(ffn: int) -> list[str]:
         raise MeshError("bad_routed_ffn", f"routed FFN must be positive, got {ffn}")
     changed = []
     for name, spec in FIXTURES.items():
-        if spec["routed_ffn"] and not tpm.FIXTURES[spec["base"]].get("reduced"):
+        if (
+            spec["routed_ffn"]
+            and not tpm.FIXTURES[spec["base"]].get("reduced")
+            and not spec.get("checkpoint")  # real expert width, never overridden
+        ):
             spec["routed_ffn"] = ffn
             changed.append(name)
     return changed
-
-
-#: Kernel paths of the DSA layer and the routed experts. ``portable`` / ``ref`` are the
-#: defaults and run anywhere. ``sm90_strict`` is the #956 gated MLA projections plus the
-#: #957 indexer, ``sm90mx`` item 32's MXFP8 x MXFP4 expert kernel: both refuse every
-#: device except SM90. ``emulated`` has the ``sm90_strict`` layer structure with native
-#: PyTorch ops on full-head weights (sliced to the local heads), so the plumbing can be
-#: dry-run off Hopper; it qualifies no kernel.
-DSA_PATHS = ("portable", "sm90_strict", "emulated")
-EXPERT_PATHS = ("ref", "sm90mx")
-KERNEL_PROFILE: dict[str, str] = {"dsa": "portable", "experts": "ref"}
-DSA_KERNEL_IDS = {
-    "portable": tpm.KERNEL_IDS["dsa_portable"],
-    "sm90_strict": "rlk_k31_dsa_sm90_strict(#956 gated_mla + #957 indexer; latent FP32 "
-    "masked softmax; fused o_proj replicated over TP)",
-    "emulated": "rlk_k31_dsa_latent_native_emulation(plumbing only)",
-}
-
-
-def set_kernel_profile(*, dsa: str = "portable", experts: str = "ref") -> dict[str, str]:
-    """Select the DSA and routed-expert kernel paths (``--dsa`` / ``--experts``).
-
-    A run with a non-default profile is its own qualification: its reference must come
-    from a run with the same profile (the agreement digest, the manifest and the
-    reference JSON carry it). The SM90-only paths need full-geometry fixtures.
-    """
-
-    if dsa not in DSA_PATHS:
-        raise MeshError("unknown_dsa_path", f"{dsa!r}; use one of {DSA_PATHS}")
-    if experts not in EXPERT_PATHS:
-        raise MeshError("unknown_expert_path", f"{experts!r}; use one of {EXPERT_PATHS}")
-    KERNEL_PROFILE.update(dsa=dsa, experts=experts)
-    KERNEL_IDS["dsa"] = DSA_KERNEL_IDS[dsa]
-    from rl_engine.models.kimi_k31.moe_ep import EXPERT_BACKENDS
-
-    KERNEL_IDS["routed_experts"] = EXPERT_BACKENDS[experts].kernel_id
-    return dict(KERNEL_PROFILE)
-
-
-def require_profile_device(capability: Sequence[int]) -> None:
-    """Fail closed before any cell when an SM90-only path is selected off SM90."""
-
-    sm90 = [k for k, v in KERNEL_PROFILE.items() if v in ("sm90_strict", "sm90mx")]
-    if sm90 and tuple(capability) != (9, 0):
-        raise MeshError(
-            "sm90_required",
-            f"{', '.join(f'--{k} {KERNEL_PROFILE[k]}' for k in sm90)} needs an SM90 GPU "
-            f"(cc 9.0), not cc {tuple(capability)}",
-        )
 
 
 def resolve_stage_map(layout: K31Layout, num_layers: int) -> Any:
@@ -529,10 +486,7 @@ def layout_agreement_digest(layout: K31Layout, placement: Placement, fixture: st
     """64-bit digest every rank must agree on before any data moves."""
 
     routed = fixture_spec(fixture)["routed_ffn"]
-    raw = json.dumps(
-        [asdict(layout), placement.digest(), fixture, routed, CONTRACT, KERNEL_PROFILE],
-        sort_keys=True,
-    ).encode()
+    raw = json.dumps([asdict(layout), placement.digest(), fixture, routed, CONTRACT]).encode()
     return int.from_bytes(hashlib.sha256(raw).digest()[:8], "little", signed=True)
 
 
@@ -789,29 +743,18 @@ class LayoutRecorder:
 
 
 class ExpertBankCache:
-    """One rank's routed expert bank, built once and sliced per EP size (views).
-
-    ``sm90mx`` slices are cached, and each owns an ``Sm90FusedMoeMlp(preexpand=False)``:
-    the backend caches prepared weights by data pointer, and the first slice of every EP
-    size aliases the full bank, so a backend shared between slices rebuilds (and holds two
-    copies of) its about 30 GB weight expansion at every switch. Item 32 hit that on H100
-    and fixed it the same way in its own branch (#984).
-    """
+    """One rank's routed expert bank, built once and sliced per EP size (views)."""
 
     def __init__(self) -> None:
-        self._full: dict[tuple[int, int, int, str, str], Any] = {}
-        self._slices: dict[tuple[int, int], Any] = {}
+        self._full: dict[tuple[int, int, int, str], Any] = {}
 
     def experts(self, *, latent: int, ffn: int, seed: int, lo: int, hi: int, device: Any) -> Any:
-        from rl_engine.models.kimi_k31.moe_ep import EXPERT_BACKENDS
+        from rl_engine.models.kimi_k31.moe_ep import K31ReferenceExperts
 
-        path = KERNEL_PROFILE["experts"]
-        key = (latent, ffn, seed, str(device), path)
+        key = (latent, ffn, seed, str(device))
         full = self._full.get(key)
         if full is None:
-            self._full.clear()  # one bank per rank: a new width or path replaces the old one
-            self._slices.clear()
-            full = EXPERT_BACKENDS[path](
+            full = K31ReferenceExperts(
                 range(NUM_ROUTED_EXPERTS),
                 latent=latent,
                 ffn=ffn,
@@ -820,16 +763,7 @@ class ExpertBankCache:
                 backward=False,
             )
             self._full[key] = full
-        if path == "ref":
-            return full.subset(lo, hi)
-        sub = self._slices.get((lo, hi))
-        if sub is None:
-            from rl_engine.moe.backends.sm90_fused_mlp import Sm90FusedMoeMlp
-
-            sub = full.subset(lo, hi)
-            sub.backend = Sm90FusedMoeMlp(preexpand=False)
-            self._slices[(lo, hi)] = sub
-        return sub
+        return full.subset(lo, hi)
 
 
 EXPERT_BANK = ExpertBankCache()
@@ -858,6 +792,8 @@ class ChainCtx:
     routed_ffn: int
     base_seed: int
     provenance: dict[str, Any] = field(default_factory=dict)
+    #: Item 38: weights come from the released checkpoint (real K3.1 structure).
+    ckpt: Any = None
 
     @property
     def tp(self) -> LayoutTPContext:
@@ -873,6 +809,7 @@ def _row_parallel(c: ChainCtx, x_local, name: str, out_rows: int, k_full: int, l
         and name.endswith(fault.weight)
         and fault.logical_rank == c.mesh.coords.logical
     ):
+        weight = weight.clone()  # a checkpoint bank caches its slices: never flip in place
         tpm._flip_one_bit_(weight)
     c.rec.weight(layer, f"{name}.weight_t", weight)
     partial = tpm.canonical_row_parallel_gemm(x_local, weight, lambda a, b: tpm._gemm(a, b, c.tp))
@@ -937,8 +874,12 @@ def _kda_layer(c: ChainCtx, x, layer: int) -> torch.Tensor:
         else:
             o = _kda_relay(c, args, a_log, dt_bias, contract, layer)
     rec.sharded(layer, "kda.recurrence", o.reshape(n, -1))
-    g_a = tpm._gemm(x, bank.full(f"{p}.g_a_proj", g.kda_gate_rank, g.hidden), tp)
-    gate = tpm._gemm(g_a, bank.rows(f"{p}.g_b_proj", width, g.kda_gate_rank, tp, unit=hd), tp)
+    if c.ckpt is not None:
+        # Released checkpoint: full-rank output gate (``use_full_rank_gate``).
+        gate = proj("g_proj")
+    else:
+        g_a = tpm._gemm(x, bank.full(f"{p}.g_a_proj", g.kda_gate_rank, g.hidden), tp)
+        gate = tpm._gemm(g_a, bank.rows(f"{p}.g_b_proj", width, g.kda_gate_rank, tp, unit=hd), tp)
     o_norm = tpm._rmsnorm(
         o.reshape(-1, hd).contiguous(),
         bank.vector(f"{p}.o_norm", hd, offset=1.0, scale=0.1),
@@ -1022,9 +963,12 @@ def _kda_relay(c: ChainCtx, args, a_log, dt_bias, contract, layer: int) -> torch
 def _dsa_layer(c: ChainCtx, x_local, layer: int) -> torch.Tensor:
     """Item 31 portable DSA on the CP-gathered sequence; #976 top-2048 merge for CP > 1."""
 
-    from rl_engine.contracts.operators.dsa_topk import DSATopKContract
-    from rl_engine.ops.attention.dsa_topk import dsa_topk_prefill
+    real = c.ckpt is not None
+    if real:
+        from rl_engine.validation.distributed import k31_full_model as fm
 
+        if fm.CONFIG.sm90_dsa:
+            return _dsa_layer_sm90(c, x_local, layer)
     g, tp, bank, rec, cp = c.geometry, c.tp, c.bank, c.rec, c.cp
     x = cp.gather_rows(x_local)
     cu = cp.cu
@@ -1033,10 +977,12 @@ def _dsa_layer(c: ChainCtx, x_local, layer: int) -> torch.Tensor:
     heads_local = g.num_heads // tp.tp_size
     qk_dim = g.qk_nope_head_dim + g.qk_rope_head_dim
     dev = x.device
+    # Released checkpoint: KimiRMSNorm default eps on the MLA latents (item 27).
+    lat_eps = fm.SMALL_NORM_EPS if real else g.rms_eps
 
     q_a = tpm._gemm(x, bank.full(f"{p}.q_a_proj", g.q_lora_rank, g.hidden), tp)
     q_a = tpm._rmsnorm(
-        q_a, bank.vector(f"{p}.q_a_norm", g.q_lora_rank, offset=1.0, scale=0.1), g.rms_eps
+        q_a, bank.vector(f"{p}.q_a_norm", g.q_lora_rank, offset=1.0, scale=0.1), lat_eps
     )
     q = tpm._gemm(
         q_a, bank.rows(f"{p}.q_b_proj", g.num_heads * qk_dim, g.q_lora_rank, tp, unit=qk_dim), tp
@@ -1047,7 +993,7 @@ def _dsa_layer(c: ChainCtx, x_local, layer: int) -> torch.Tensor:
     c_kv = tpm._rmsnorm(
         kv_a[:, : g.kv_lora_rank].contiguous(),
         bank.vector(f"{p}.kv_a_norm", g.kv_lora_rank, offset=1.0, scale=0.1),
-        g.rms_eps,
+        lat_eps,
     )
     kv_unit = g.qk_nope_head_dim + g.v_head_dim
     kv = tpm._gemm(
@@ -1059,41 +1005,42 @@ def _dsa_layer(c: ChainCtx, x_local, layer: int) -> torch.Tensor:
     rec.sharded_full(layer, "dsa.q_b", q)
     rec.sharded_full(layer, "dsa.kv_b", kv)
 
-    positions = torch.cat([torch.arange(e - s, device=dev) for s, e in zip(cu, cu[1:])])
-    cos, sin = tpm._rope_tables(positions, g.qk_rope_head_dim, g.rope_theta)
     q = q.view(t, heads_local, qk_dim).float()
-    q_rope = tpm._rotate_half(q[..., g.qk_nope_head_dim :], cos[:, None], sin[:, None])
-    q = torch.cat((q[..., : g.qk_nope_head_dim], q_rope), dim=-1)
-    k_rope = tpm._rotate_half(kv_a[:, g.kv_lora_rank :].float(), cos, sin)
+    if real:
+        # mla_use_nope: the extra Q/K channels are carried un-rotated.
+        k_rope = kv_a[:, g.kv_lora_rank :].float()
+    else:
+        positions = torch.cat([torch.arange(e - s, device=dev) for s, e in zip(cu, cu[1:])])
+        cos, sin = tpm._rope_tables(positions, g.qk_rope_head_dim, g.rope_theta)
+        q_rope = tpm._rotate_half(q[..., g.qk_nope_head_dim :], cos[:, None], sin[:, None])
+        q = torch.cat((q[..., : g.qk_nope_head_dim], q_rope), dim=-1)
+        k_rope = tpm._rotate_half(kv_a[:, g.kv_lora_rank :].float(), cos, sin)
     kv = kv.view(t, heads_local, kv_unit).float()
 
     ih, idim = g.index_heads, g.index_head_dim
-    iq = tpm._gemm(q_a, bank.full(f"{p}.indexer.wq_b", ih * idim, g.q_lora_rank), tp).float()
+    iq = tpm._gemm(q_a, bank.full(f"{p}.indexer.wq_b", ih * idim, g.q_lora_rank), tp)
     ik = tpm._gemm(x, bank.full(f"{p}.indexer.wk", idim, g.hidden), tp).float()
     ik = F.layer_norm(
         ik,
         (idim,),
         bank.vector(f"{p}.indexer.k_norm", idim, offset=1.0, scale=0.1),
         bank.vector(f"{p}.indexer.k_norm_bias", idim, offset=0.0, scale=0.1),
-        eps=1e-5,
+        eps=fm.INDEXER_LN_EPS if real else 1e-5,
     )
     iw = tpm._gemm(x, bank.full(f"{p}.indexer.weights_proj", ih, g.hidden), tp).float()
     iw = iw * (ih**-0.5 * idim**-0.5)
-    iq = iq.view(t, ih, idim)
-    scores = torch.zeros(t, t, dtype=torch.float32, device=dev)
-    for h in range(ih):
-        scores = scores + torch.relu(iq[:, h] @ ik.t()) * iw[:, h : h + 1]
-    rec.full(layer, "dsa.indexer_scores", scores)
-    if cp.size == 1:
-        cu_host = torch.tensor(cu, dtype=torch.int32)
-        selected = dsa_topk_prefill(scores, cu_host, contract=DSATopKContract(top_k=g.index_topk))
+    if real:
+        # Item 27: FP8 payload with power-of-two scales, BF16 keys before quantization.
+        q8, w_eff = fm.indexer_quantize_q(iq.view(t, ih, idim), iw)
+        k8, k_scale = fm.indexer_quantize_k(ik.to(torch.bfloat16))
+        scores = fm.indexer_scores(q8, w_eff, k8, k_scale)
     else:
-        selected = _cp_topk_merge(c, scores, g.index_topk, layer)
-    rec.full(layer, "dsa.top2048_ids_sorted", torch.sort(selected.long(), dim=-1).values)
-    mask = torch.zeros(t, t, dtype=torch.bool, device=dev)
-    valid = selected >= 0
-    rows = torch.arange(t, device=dev)[:, None].expand_as(selected)
-    mask[rows[valid], selected[valid].long()] = True
+        iq = iq.float().view(t, ih, idim)
+        scores = torch.zeros(t, t, dtype=torch.float32, device=dev)
+        for h in range(ih):
+            scores = scores + torch.relu(iq[:, h] @ ik.t()) * iw[:, h : h + 1]
+    rec.full(layer, "dsa.indexer_scores", scores)
+    mask = _dsa_select_mask(c, scores, layer)
 
     scale = qk_dim**-0.5
     outs = []
@@ -1104,6 +1051,8 @@ def _dsa_layer(c: ChainCtx, x_local, layer: int) -> torch.Tensor:
         prob = torch.softmax(logits, dim=-1)
         outs.append(prob @ kv[:, h, g.qk_nope_head_dim :])
     o = torch.stack(outs, dim=1)
+    if real:  # item 27: the sparse attention output is BF16 before the gate
+        o = o.to(torch.bfloat16).float()
     gate = tpm._gemm(
         x, bank.rows(f"{p}.g_proj", g.attn_out_width, g.hidden, tp, unit=g.v_head_dim), tp
     )
@@ -1114,174 +1063,119 @@ def _dsa_layer(c: ChainCtx, x_local, layer: int) -> torch.Tensor:
     return _row_parallel(c, o, f"{p}.o_proj", g.hidden, g.attn_out_width, layer)
 
 
-def _dsa_layer_latent(c: ChainCtx, x_local, layer: int) -> torch.Tensor:
-    """DSA with the strict SM90 kernels (``--dsa sm90_strict``) or their plumbing emulation.
+def _dsa_select_mask(c: ChainCtx, scores: torch.Tensor, layer: int) -> torch.Tensor:
+    """Top-2048 of the packed causal scores (#976 merge for CP > 1) as a [T, T] key mask."""
 
-    * Q / KV: #956 ``gated_mla_qkv_proj`` with a heads-local contract on the CP-gathered
-      sequence (item 31 probe P1: bitwise against the TP1 heads slice). NoPE, as the
-      strict contract requires (``mla_use_nope``).
-    * Indexer: #957 ``dsa_indexer_project`` / ``dsa_indexer_scores_prefill``, replicated
-      (its contract pins all 32 index heads). Top-2048 and the #976 CP merge as in the
-      portable layer.
-    * Sparse attention: per-head FP32 masked softmax in the absorbed latent space.
-    * Output: #956 ``gated_mla_output_gate_proj`` fuses ``o_proj``; its partials are not
-      split consistent over TP (item 31 probe P2), so the latent output is gathered over
-      TP (rank order = head order) and every rank runs the fused op on all heads. The
-      layer has no TP reduction; its output is replicated.
-    """
+    from rl_engine.contracts.operators.dsa_topk import DSATopKContract
+    from rl_engine.ops.attention.dsa_topk import dsa_topk_prefill
 
-    from rl_engine.contracts.operators.gated_mla import GatedMLAProjectionContract
-
-    g, tp, bank, rec, cp = c.geometry, c.tp, c.bank, c.rec, c.cp
-    if g.hidden != 7168:
-        raise MeshError("sm90_dsa_full_geometry_only", "the strict DSA contracts pin K3.1 widths")
-    strict = KERNEL_PROFILE["dsa"] == "sm90_strict"
-    x = cp.gather_rows(x_local)
-    cu = cp.cu
-    t, dev = x.shape[0], x.device
-    p = f"layers.{layer}.self_attn"
-    heads = g.num_heads
-    head_start, heads_local = tp.shard(heads)
-    qk = g.qk_nope_head_dim + g.qk_rope_head_dim
-    kv_unit = g.qk_nope_head_dim + g.v_head_dim
-
-    def norm(name: str, size: int) -> torch.Tensor:
-        return bank.full(name, 1, size, scale=0.1).reshape(-1) + 1
-
-    q_a = bank.full(f"{p}.q_a_proj", g.q_lora_rank, g.hidden)
-    kv_a = bank.full(f"{p}.kv_a_proj", g.kv_lora_rank + g.qk_rope_head_dim, g.hidden)
-    q_norm, kv_norm = norm(f"{p}.q_a_norm", g.q_lora_rank), norm(f"{p}.kv_a_norm", g.kv_lora_rank)
-    with torch.no_grad():
-        if strict:
-            from rl_engine.ops.attention.gated_mla import gated_mla_qkv_proj
-
-            q_b = bank.rows(f"{p}.q_b_proj", heads * qk, g.q_lora_rank, tp, unit=qk)
-            kv_b = bank.rows(f"{p}.kv_b_proj", heads * kv_unit, g.kv_lora_rank, tp, unit=kv_unit)
-            q_lora, q_abs, kv_c = gated_mla_qkv_proj(
-                x, q_a, q_norm, q_b, kv_a, kv_norm, kv_b,
-                contract=GatedMLAProjectionContract(num_attention_heads=heads_local),
-            )  # fmt: skip
-        else:
-            from rl_engine.reference.attention.gated_mla import gated_mla_qkv_proj_native
-
-            q_lora, q_abs, kv_c = gated_mla_qkv_proj_native(
-                x, q_a, q_norm, bank.full(f"{p}.q_b_proj", heads * qk, g.q_lora_rank),
-                kv_a, kv_norm, bank.full(f"{p}.kv_b_proj", heads * kv_unit, g.kv_lora_rank),
-                contract=GatedMLAProjectionContract(num_attention_heads=heads),
-            )  # fmt: skip
-            q_abs = q_abs[:, head_start : head_start + heads_local].contiguous()
-    rec.full(layer, "dsa.q_lora+kv_compressed", torch.cat((q_lora, kv_c), dim=1))
-    rec.sharded_full(layer, "dsa.q_absorbed", q_abs)
-
-    pi = f"{p}.indexer"
-    ih, idim = g.index_heads, g.index_head_dim
-    iargs = (
-        q_lora,
-        x,
-        bank.full(f"{pi}.wq_b", ih * idim, g.q_lora_rank),
-        bank.full(f"{pi}.wk", idim, g.hidden),
-        norm(f"{pi}.k_norm", idim),
-        bank.full(f"{pi}.k_norm_bias", 1, idim, scale=0.1).reshape(-1),
-        bank.full(f"{pi}.weights_proj", ih, g.hidden),
-    )
-    if strict:
-        from rl_engine.ops.attention.dsa_indexer import (
-            dsa_indexer_project,
-            dsa_indexer_scores_prefill,
-            dsa_indexer_weights_bf16,
-        )
-
-        iq, ik, gate = dsa_indexer_project(*iargs)
-        scores = dsa_indexer_scores_prefill(
-            iq, ik, dsa_indexer_weights_bf16(gate),
-            cu_seqlens=torch.tensor(cu, dtype=torch.int32, device=dev),
-        )  # fmt: skip
-    else:
-        scores = _indexer_scores_native(iargs, cu, ih, idim)
-    rec.full(layer, "dsa.indexer_scores", scores)
+    cp, g = c.cp, c.geometry
+    t, dev = scores.shape[0], scores.device
     if cp.size == 1:
-        from rl_engine.contracts.operators.dsa_topk import DSATopKContract
-        from rl_engine.ops.attention.dsa_topk import dsa_topk_prefill
-
-        cu_host = torch.tensor(cu, dtype=torch.int32)
+        cu_host = torch.tensor(cp.cu, dtype=torch.int32)
         selected = dsa_topk_prefill(scores, cu_host, contract=DSATopKContract(top_k=g.index_topk))
     else:
         selected = _cp_topk_merge(c, scores, g.index_topk, layer)
-    rec.full(layer, "dsa.top2048_ids_sorted", torch.sort(selected.long(), dim=-1).values)
+    c.rec.full(layer, "dsa.top2048_ids_sorted", torch.sort(selected.long(), dim=-1).values)
     mask = torch.zeros(t, t, dtype=torch.bool, device=dev)
     valid = selected >= 0
     rows = torch.arange(t, device=dev)[:, None].expand_as(selected)
     mask[rows[valid], selected[valid].long()] = True
+    return mask
 
-    keys = kv_c.float()
-    values = kv_c[:, : g.kv_lora_rank].float()
-    scale = qk**-0.5
+
+def _dsa_layer_sm90(c: ChainCtx, x_local, layer: int) -> torch.Tensor:
+    """Released-checkpoint DSA through the SM90 strict operators (item 38 per-layer cells).
+
+    #956 gated MLA projections (NoPE, absorbed ``q``, compressed ``kv``) with this TP
+    rank's head count; #957 indexer projections and Profile B FP8 scoring; item 37's
+    top-2048 (#976 merge for CP > 1); absorbed sparse attention in FP32, one head at a
+    time; #956 value head projection and output gate; item 37's canonical row-parallel
+    ``o_proj``. Hopper only (the operators refuse other devices).
+    """
+
+    from rl_engine.backends.cuda.attention import gated_mla as gm_cuda
+    from rl_engine.contracts.operators.dsa_indexer import FP8_CACHE_PROFILE, DSAIndexerContract
+    from rl_engine.contracts.operators.gated_mla import GatedMLAProjectionContract
+    from rl_engine.ops.attention import dsa_indexer as dix
+    from rl_engine.ops.attention.gated_mla import gated_mla_qkv_proj
+    from rl_engine.validation.distributed import k31_full_model as fm
+
+    g, tp, bank, rec, cp = c.geometry, c.tp, c.bank, c.rec, c.cp
+    x = cp.gather_rows(x_local)
+    p = f"layers.{layer}.self_attn"
+    t = x.shape[0]
+    heads_local = g.num_heads // tp.tp_size
+    qk_dim = g.qk_nope_head_dim + g.qk_rope_head_dim
+    kv_unit = g.qk_nope_head_dim + g.v_head_dim
+    dev = x.device
+
+    def bf16(v: torch.Tensor) -> torch.Tensor:
+        return v.to(torch.bfloat16).contiguous()
+
+    contract = GatedMLAProjectionContract(
+        num_attention_heads=heads_local, rms_norm_eps=fm.SMALL_NORM_EPS
+    )
+    kv_b = bank.rows(f"{p}.kv_b_proj", g.num_heads * kv_unit, g.kv_lora_rank, tp, unit=kv_unit)
+    with torch.no_grad():
+        qkv = gated_mla_qkv_proj(
+            x,
+            bank.full(f"{p}.q_a_proj", g.q_lora_rank, g.hidden),
+            bf16(bank.vector(f"{p}.q_a_norm", g.q_lora_rank, offset=1.0, scale=0.1)),
+            bank.rows(f"{p}.q_b_proj", g.num_heads * qk_dim, g.q_lora_rank, tp, unit=qk_dim),
+            bank.full(f"{p}.kv_a_proj", g.kv_lora_rank + g.qk_rope_head_dim, g.hidden),
+            bf16(bank.vector(f"{p}.kv_a_norm", g.kv_lora_rank, offset=1.0, scale=0.1)),
+            kv_b,
+            contract=contract,
+        )
+    rec.full(layer, "dsa_sm90.q_lora+kv_compressed", torch.cat((qkv.q_lora, qkv.kv_compressed), 1))
+    rec.sharded_full(layer, "dsa_sm90.q_absorbed", qkv.q_absorbed.reshape(t, -1))
+
+    fp8 = DSAIndexerContract.kimi_k31(profile=FP8_CACHE_PROFILE)
+    ih, idim = g.index_heads, g.index_head_dim
+    iq, ik, raw_gate = dix.dsa_indexer_project(
+        qkv.q_lora,
+        x,
+        bank.full(f"{p}.indexer.wq_b", ih * idim, g.q_lora_rank),
+        bank.full(f"{p}.indexer.wk", idim, g.hidden),
+        bf16(bank.vector(f"{p}.indexer.k_norm", idim, offset=1.0, scale=0.1)),
+        bf16(bank.vector(f"{p}.indexer.k_norm_bias", idim, offset=0.0, scale=0.1)),
+        bank.full(f"{p}.indexer.weights_proj", ih, g.hidden),
+        contract=fp8,
+    )
+    q8, _, w8 = dix.dsa_indexer_quantize_q_and_gate_fp8(iq, raw_gate, contract=fp8)
+    k8, k_scale = dix.dsa_indexer_quantize_k_fp8(ik, contract=fp8)
+    cu_dev = torch.tensor(cp.cu, dtype=torch.int32, device=dev)
+    scores = dix.dsa_indexer_scores_prefill(
+        q8, k8, w8, cu_seqlens=cu_dev, k_scale=k_scale, contract=fp8
+    )
+    rec.full(layer, "dsa_sm90.indexer_scores", scores)
+    mask = _dsa_select_mask(c, scores, layer)
+
+    q_abs = qkv.q_absorbed.float()
+    kvc = qkv.kv_compressed.float()
+    scale = qk_dim**-0.5
     outs = []
     for h in range(heads_local):
-        logits = (q_abs[:, h].float() @ keys.t()) * scale
+        logits = (q_abs[:, h] @ kvc.t()) * scale
         prob = torch.softmax(logits.masked_fill(~mask, float("-inf")), dim=-1)
-        outs.append(prob @ values)
-    latent = torch.stack(outs, dim=1).to(torch.bfloat16)  # [T, heads_local, kv_lora]
-    rec.sharded_full(layer, "dsa.latent_out", latent)
-    gathered = tp.all_gather_rank_ordered(latent.transpose(0, 1).contiguous())
-    latent_all = gathered.reshape(heads, t, g.kv_lora_rank).transpose(0, 1).contiguous()
+        outs.append(prob @ kvc[:, : g.kv_lora_rank])
+    latent = torch.stack(outs, dim=1).to(torch.bfloat16).contiguous()
+    rec.sharded_full(layer, "dsa_sm90.latent_out", latent.reshape(t, -1))
 
-    kv_b_all = bank.full(f"{p}.kv_b_proj", heads * kv_unit, g.kv_lora_rank)
-    g_proj = bank.full(f"{p}.g_proj", g.attn_out_width, g.hidden)
-    o_proj = bank.full(f"{p}.o_proj", g.hidden, g.attn_out_width)
-    fault = c.mesh.case.fault
-    if (
-        fault is not None
-        and fault.layer == layer
-        and f"{p}.o_proj".endswith(fault.weight)
-        and fault.logical_rank == c.mesh.coords.logical
-    ):
-        # Flip the lowest exponent bit (x2 or /2), not the mantissa LSB: one LSB of one
-        # replicated weight rounds away in every BF16 output row (seen in the dry run).
-        o_proj.view(torch.int16).view(-1)[0] ^= 0x0080
-    contract = GatedMLAProjectionContract(num_attention_heads=heads)
+    gm_cuda.require_backend()
+    g_proj = bank.rows(f"{p}.g_proj", g.attn_out_width, g.hidden, tp, unit=g.v_head_dim)
+    w_vc = kv_b.reshape(heads_local, kv_unit, g.kv_lora_rank)[:, g.qk_nope_head_dim :]
     with torch.no_grad():
-        if strict:
-            from rl_engine.ops.attention.gated_mla import gated_mla_output_gate_proj
-
-            out = gated_mla_output_gate_proj(
-                x, latent_all, kv_b_all, g_proj, o_proj, contract=contract
-            )
-        else:
-            from rl_engine.reference.attention.gated_mla import gated_mla_output_gate_proj_native
-
-            out = gated_mla_output_gate_proj_native(
-                x, latent_all, kv_b_all, g_proj, o_proj, contract=contract
-            )
+        values = gm_cuda.head_linear(
+            latent, w_vc, gm_cuda.ParameterReduction(None, f"{p}.w_vc", None)
+        ).flatten(1)
+        logits = gm_cuda.linear(x, g_proj, gm_cuda.ParameterReduction(None, f"{p}.g_proj", None))
+        o = gm_cuda.output_gate(values, logits)
     if cp.size > 1:
-        out = out.index_select(0, cp.local_ids.to(dev)).contiguous()
-    c.provenance.setdefault("dsa_path", {})[str(layer)] = {
-        "path": KERNEL_PROFILE["dsa"],
-        "heads": [head_start, head_start + heads_local],
-        "o_proj": "replicated_all_heads",
-    }
-    return out.to(torch.bfloat16)
-
-
-def _indexer_scores_native(iargs, cu: Sequence[int], ih: int, idim: int) -> torch.Tensor:
-    """Native-op indexer scores (``--dsa emulated``): -inf outside each causal range."""
-
-    q_lora, x, wq_b, wk, k_w, k_b, w_p = iargs
-    t, dev = x.shape[0], x.device
-    iq = F.linear(q_lora, wq_b).view(t, ih, idim).float()
-    ik = F.layer_norm(F.linear(x, wk).float(), (idim,), k_w.float(), k_b.float(), eps=1e-5)
-    ik = ik.to(torch.bfloat16).float()
-    w = F.linear(x, w_p).float() * 0.015625
-    scores = torch.zeros(t, t, dtype=torch.float32, device=dev)
-    for h in range(ih):
-        scores = scores + torch.relu(iq[:, h] @ ik.t()) * w[:, h : h + 1]
-    cols = torch.arange(t, device=dev)
-    starts = torch.empty(t, dtype=torch.long, device=dev)
-    for s, e in zip(cu, cu[1:]):
-        starts[s:e] = s
-    return scores.masked_fill(
-        (cols[None] < starts[:, None]) | (cols[None] > cols[:, None]), -torch.inf
-    )
+        o = o.index_select(0, cp.local_ids.to(dev)).contiguous()
+    rec.sharded(layer, "dsa.sparse_attn_gated", o)
+    return _row_parallel(c, o, f"{p}.o_proj", g.hidden, g.attn_out_width, layer)
 
 
 def _cp_topk_merge(c: ChainCtx, scores: torch.Tensor, top_k: int, layer: int) -> torch.Tensor:
@@ -1348,10 +1242,13 @@ def _routed(c: ChainCtx, x_local: torch.Tensor, ids16, w16, layer: int) -> torch
     ep, ep_rank = mesh.layout.ep, mesh.coords.ep
     own = K31ExpertOwnership.contiguous(ep)
     lo, hi = own.local_range(ep_rank)
-    experts = EXPERT_BANK.experts(
-        latent=lat_w, ffn=c.routed_ffn, seed=routed_seed(c.base_seed), lo=lo, hi=hi,
-        device=x_local.device,
-    )  # fmt: skip
+    if c.ckpt is not None:
+        experts = c.ckpt.experts(layer, lo, hi)
+    else:
+        experts = EXPERT_BANK.experts(
+            latent=lat_w, ffn=c.routed_ffn, seed=routed_seed(c.base_seed), lo=lo, hi=hi,
+            device=x_local.device,
+        )  # fmt: skip
     dispatcher = K31EPDispatcher(own, ep_rank, mesh.ep_group if ep > 1 else None)
     xs = x_local[sl].contiguous()
     x_lat = dense_rows_matmul(xs, down)
@@ -1363,6 +1260,11 @@ def _routed(c: ChainCtx, x_local: torch.Tensor, ids16, w16, layer: int) -> torch
     ar = torch.arange(per, device=x_local.device)
     inv = ar[:, None] * TOP_K + torch.arange(TOP_K, device=x_local.device)
     lat = k31_moe_combine_cuda(y_pairs, inv, torch.bfloat16) if per else x_lat.new_empty(0, lat_w)
+    if c.ckpt is not None:
+        # latent_moe_use_norm: RMSNorm on the combined latent before the up projection.
+        lat = tpm._rmsnorm(
+            lat, c.bank.vector(f"{p}.routed_expert_norm", lat_w, offset=1.0, scale=0.1), g.rms_eps
+        ) if per else lat  # fmt: skip
     out = dense_rows_matmul(lat, up)
     own_map = ep_token_ownership_map(ids16[sl].contiguous(), NUM_ROUTED_EXPERTS, ep)
     if own_map.rank_counts.cpu().tolist() != list(ex.send_splits):
@@ -1481,6 +1383,73 @@ class StageResult:
     trace: list[dict[str, Any]]
 
 
+def _make_mix(bank: Any, geometry: tpm.K31TPGeometry):
+    from rl_engine.contracts.operators.attn_res import AttnResContract
+    from rl_engine.ops.norm.attn_res import attn_res_mix
+
+    contract = AttnResContract(hidden=geometry.hidden, eps=geometry.rms_eps)
+
+    def mix(prefix, blocks, name):
+        norm = bank.vector(f"{name}.attn_res_norm", geometry.hidden, offset=1.0, scale=0.1)
+        proj = bank.full(f"{name}.attn_res_query", 1, geometry.hidden, scale=0.1).reshape(-1)
+        with torch.no_grad():
+            return attn_res_mix(prefix, blocks.contiguous(), norm, proj, contract=contract)
+
+    return mix
+
+
+def _run_layer(c: ChainCtx, lp: Any, h: torch.Tensor, blocks: torch.Tensor, mix: Any):
+    """One decoder layer on this rank's rows: ``(h, blocks) -> (h, blocks)``."""
+
+    geometry, bank, rec = c.geometry, c.bank, c.rec
+    i = lp.layer
+    x_in = h
+    prefix: torch.Tensor | None = x_in
+    if blocks.shape[1] > 0:
+        h = mix(x_in, blocks, f"layers.{i}.attn")
+        rec.replicated(i, "attn_res.attn_mix", h)
+    if lp.attn_res_push:
+        blocks = torch.cat((blocks, x_in.unsqueeze(1)), dim=1)
+        prefix = None
+    normed = tpm._rmsnorm(
+        h,
+        bank.vector(f"layers.{i}.input_layernorm", geometry.hidden, offset=1.0, scale=0.1),
+        geometry.rms_eps,
+    )
+    attn = _kda_layer(c, normed, i) if lp.attention == "kda" else _dsa_layer(c, normed, i)
+    rec.replicated(i, f"{lp.attention}.o_proj_reduced", attn)
+    prefix = attn if prefix is None else (prefix.float() + attn.float()).to(torch.bfloat16)
+    mlp_in = mix(prefix, blocks, f"layers.{i}.mlp")
+    normed = tpm._rmsnorm(
+        mlp_in,
+        bank.vector(f"layers.{i}.post_attention_layernorm", geometry.hidden, offset=1.0, scale=0.1),
+        geometry.rms_eps,
+    )
+    mlp = _mlp(c, normed, i, lp.mlp)
+    rec.replicated(i, f"{lp.mlp}.down_reduced", mlp)
+    h = (prefix.float() + mlp.float()).to(torch.bfloat16)
+    rec.replicated(i, "layer_out", h)
+    return h, blocks
+
+
+def _head(c: ChainCtx, h: torch.Tensor, blocks: torch.Tensor, targets_full, mix: Any):
+    """Output AttnRes, final norm and the selected-token logp, gathered over CP."""
+
+    geometry, cp = c.geometry, c.cp
+    out = mix(h, blocks, "output")
+    out = tpm._rmsnorm(
+        out, c.bank.vector("norm", geometry.hidden, offset=1.0, scale=0.1), geometry.rms_eps
+    )
+    c.rec.replicated(-1, "final_norm", out)
+    local = cp.local_ids.to(targets_full.device)
+    targets = targets_full.index_select(0, local) if cp.size > 1 else targets_full
+    lp_local, lse_local = tpm._selected_logp(out, targets, geometry, c.mesh.tp, c.bank, _NoRec())
+    logp = cp.gather_rows(lp_local.float().contiguous())
+    lse = cp.gather_rows(lse_local.float().contiguous())
+    c.rec.full(-1, "selected_logp", logp.view(-1, 1))
+    return logp, lse
+
+
 def run_layout_chain(
     fixture: str,
     mesh: RankMesh,
@@ -1491,27 +1460,30 @@ def run_layout_chain(
 ) -> StageResult:
     """Run this rank's stage of one cell (all ranks of the cell call it together)."""
 
-    from rl_engine.contracts.operators.attn_res import AttnResContract
-    from rl_engine.ops.norm.attn_res import attn_res_mix
-
     spec = fixture_spec(fixture)
-    geometry, plan, cu, x_full, targets_full = tpm.fixture_inputs(spec["base"], base_seed)
+    ckpt = None
+    dump: frozenset[int] = frozenset()
+    if spec["checkpoint"]:
+        from rl_engine.validation.distributed import k31_full_model as fm
+
+        ckpt = fm.rank_state(mesh)
+        geometry, plan, cu, x_full, targets_full = fm.fixture_inputs(
+            spec["base"], base_seed, ckpt, first_stage=mesh.coords.pp == 0
+        )
+        bank: Any = ckpt.bank
+        dump = fm.dump_layers_for(mesh.layout)
+    else:
+        geometry, plan, cu, x_full, targets_full = tpm.fixture_inputs(spec["base"], base_seed)
+        bank = tpm.WeightBank(base_seed)
     geometry.validate_tp(mesh.layout.tp)
-    dev = x_full.device
+    dev = targets_full.device
     cp = build_cp_state(cu, mesh.layout.cp, mesh.coords.cp, mesh.cp_group, mesh.cp_ranks, dev)
-    bank = tpm.WeightBank(base_seed)
     rec = LayoutRecorder(mesh.tp, cp, enabled=record)
-    c = ChainCtx(mesh, cp, geometry, bank, rec, spec["routed_ffn"], base_seed)
-    contract = AttnResContract(hidden=geometry.hidden, eps=geometry.rms_eps)
+    c = ChainCtx(mesh, cp, geometry, bank, rec, spec["routed_ffn"], base_seed, ckpt=ckpt)
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     local = cp.local_ids.to(dev)
-
-    def mix(prefix, blocks, name):
-        norm = bank.vector(f"{name}.attn_res_norm", geometry.hidden, offset=1.0, scale=0.1)
-        proj = bank.full(f"{name}.attn_res_query", 1, geometry.hidden, scale=0.1).reshape(-1)
-        with torch.no_grad():
-            return attn_res_mix(prefix, blocks.contiguous(), norm, proj, contract=contract)
+    mix = _make_mix(bank, geometry)
 
     stage = mesh.stage
     first, last = mesh.coords.pp == 0, mesh.coords.pp == mesh.layout.pp - 1
@@ -1527,57 +1499,93 @@ def run_layout_chain(
         c.provenance["pp_recv"] = info
     trace = []
     for lp in plan[stage.lo : stage.hi]:
-        i = lp.layer
-        prefix = h
-        if blocks.shape[1] > 0:
-            h = mix(prefix, blocks, f"layers.{i}.attn")
-            rec.replicated(i, "attn_res.attn_mix", h)
-        if lp.attn_res_push:
-            blocks = torch.cat((blocks, prefix.unsqueeze(1)), dim=1)
-            prefix = None
-        normed = tpm._rmsnorm(
-            h,
-            bank.vector(f"layers.{i}.input_layernorm", geometry.hidden, offset=1.0, scale=0.1),
-            geometry.rms_eps,
-        )
-        if lp.attention == "kda":
-            attn = _kda_layer(c, normed, i)
-        elif KERNEL_PROFILE["dsa"] == "portable":
-            attn = _dsa_layer(c, normed, i)
-        else:
-            attn = _dsa_layer_latent(c, normed, i)
-        rec.replicated(i, f"{lp.attention}.o_proj_reduced", attn)
-        prefix = attn if prefix is None else (prefix.float() + attn.float()).to(torch.bfloat16)
-        mlp_in = mix(prefix, blocks, f"layers.{i}.mlp")
-        normed = tpm._rmsnorm(
-            mlp_in,
-            bank.vector(
-                f"layers.{i}.post_attention_layernorm", geometry.hidden, offset=1.0, scale=0.1
-            ),
-            geometry.rms_eps,
-        )
-        mlp = _mlp(c, normed, i, lp.mlp)
-        rec.replicated(i, f"{lp.mlp}.down_reduced", mlp)
-        h = (prefix.float() + mlp.float()).to(torch.bfloat16)
-        rec.replicated(i, "layer_out", h)
+        h_in, blocks_in = h, blocks
+        h, blocks = _run_layer(c, lp, h, blocks, mix)
+        if lp.layer in dump:
+            c.provenance.setdefault("dumps", {})[str(lp.layer)] = fm.write_dump(
+                lp.layer, h_in=h_in, blocks_in=blocks_in, h_out=h, blocks_out=blocks, cu=cu,
+                targets=targets_full,
+            )  # fmt: skip
         if tracer is not None:
-            trace.append(_trace_event(tracer, c, i, lp, h))
+            trace.append(_trace_event(tracer, c, lp.layer, lp, h))
     logp = lse = None
     if last:
-        out = mix(h, blocks, "output")
-        out = tpm._rmsnorm(
-            out, bank.vector("norm", geometry.hidden, offset=1.0, scale=0.1), geometry.rms_eps
-        )
-        rec.replicated(-1, "final_norm", out)
-        targets = targets_full.index_select(0, local) if cp.size > 1 else targets_full
-        lp_local, lse_local = tpm._selected_logp(out, targets, geometry, mesh.tp, bank, _NoRec())
-        logp = cp.gather_rows(lp_local.float().contiguous())
-        lse = cp.gather_rows(lse_local.float().contiguous())
-        rec.full(-1, "selected_logp", logp.view(-1, 1))
+        logp, lse = _head(c, h, blocks, targets_full, mix)
+        if dump and plan[-1].layer in dump:
+            fm.write_head_dump(logp, lse)
     else:
         c.provenance["pp_send"] = _send_state(mesh, h, blocks)
     torch.cuda.synchronize()
     return StageResult(rec.records, logp, lse, time.perf_counter() - t0, c.provenance, trace)
+
+
+@dataclass
+class LayerCellResult:
+    records: list[tpm.BoundaryRecord]
+    h_out: torch.Tensor  # BF16 [T, H], global token order
+    blocks_out: torch.Tensor  # BF16 [T, k, H], global token order
+    selected_logp: torch.Tensor | None
+    lse: torch.Tensor | None
+    seconds: float
+    provenance: dict[str, Any]
+
+
+def run_layer_cell(
+    mesh: RankMesh, dump: dict[str, Any], *, head: bool = False, record: bool = True
+) -> LayerCellResult:
+    """Item 38 per-layer cell: one released-checkpoint layer from a reference dump.
+
+    The dump holds the layer's input ``(h, blocks)`` from the one-GPU reference; this
+    rank runs the layer (and, with ``head``, the output AttnRes / norm / logp) under
+    ``mesh``'s TP/CP/EP layout. PP and SP do not apply to a single layer.
+    """
+
+    from rl_engine.validation.distributed import k31_full_model as fm
+
+    if mesh.layout.pp != 1 or mesh.layout.sp != 1:
+        raise MeshError("layer_cell_layout", f"per-layer cells take PP1/SP1, not {mesh.layout}")
+    layer = int(dump["meta"]["layer"])
+    ckpt = fm.rank_state(mesh)
+    geometry = tpm.K31TPGeometry()
+    geometry.validate_tp(mesh.layout.tp)
+    plan = tpm.layer_plan(93, geometry)
+    lp = plan[layer]
+    if head and layer != plan[-1].layer:
+        raise MeshError("layer_cell_head", "the head follows the last layer only")
+    cu = [int(x) for x in dump["meta"]["cu"]]
+    dev = ckpt.device
+    cp = build_cp_state(cu, mesh.layout.cp, mesh.coords.cp, mesh.cp_group, mesh.cp_ranks, dev)
+    rec = LayoutRecorder(mesh.tp, cp, enabled=record)
+    bank: Any = ckpt.bank
+    c = ChainCtx(mesh, cp, geometry, bank, rec, 3072, 0, ckpt=ckpt)
+    c.provenance["layer_cell"] = {"layer": layer, "dump": dump["meta"]["digests"],
+                                  "sm90_dsa": fm.CONFIG.sm90_dsa}  # fmt: skip
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    local = cp.local_ids.to(dev)
+    h = dump["h_in"].to(dev)
+    blocks = dump["blocks_in"].to(dev)
+    if cp.size > 1:
+        h = h.index_select(0, local).contiguous()
+        blocks = blocks.index_select(0, local).contiguous()
+    targets_full = dump["targets"].to(dev)
+    mix = _make_mix(bank, geometry)
+    torch.cuda.synchronize()
+    t0 = time.perf_counter()
+    rec.replicated(layer - 1, "layer_cell_input", h)
+    h, blocks = _run_layer(c, lp, h, blocks, mix)
+    logp = lse = None
+    if head:
+        logp, lse = _head(c, h, blocks, targets_full, mix)
+    torch.cuda.synchronize()
+    seconds = time.perf_counter() - t0
+    h_full = cp.gather_rows(h.contiguous())
+    b_full = (
+        cp.gather_rows(blocks.contiguous())
+        if blocks.shape[1]
+        else blocks.new_zeros(cu[-1], 0, blocks.shape[2])
+    )
+    return LayerCellResult(rec.records, h_full, b_full, logp, lse, seconds, c.provenance)
 
 
 class _NoRec:
@@ -1885,31 +1893,13 @@ def _L(tp=1, pp=1, cp=1, ep=1, sp=1) -> K31Layout:  # noqa: N802 - table shortha
     return K31Layout(tp=tp, pp=pp, cp=cp, ep=ep, sp=sp)
 
 
-def default_cells(world: int, local_world: int, *, sm90_plan: bool = False) -> list[CellSpec]:
+def default_cells(world: int, local_world: int) -> list[CellSpec]:
     """The matrix for 1, 2 or 4 homogeneous nodes (``world = nodes * local_world``).
 
     8 GPUs per node is the main plan; 4 GPUs per node (e.g. 2 x 4 H100) has its own,
-    smaller plan with the same kinds of cells and controls. ``sm90_plan`` keeps the cells
-    of this module's chain (the SP cells run item 35's chain with the portable DSA, so they
-    are left out together with the item 35 cross-check and the SP control).
+    smaller plan with the same kinds of cells and controls.
     """
 
-    cells = _default_cells(world, local_world)
-    if sm90_plan:
-        sp = (SP_FIXTURE_4L, SP_FIXTURE_13L)
-        cells = [c for c in cells if c.fixture not in sp and c.case.chain != "item35"]
-        # The DSA layer (layer 3) has no TP reduction on this path: one rank's copy of
-        # the replicated o_proj is corrupted (one exponent bit), and the drift must show.
-        layout = _L(tp=2) if world < 8 else _L(tp=8)
-        fault = FaultSpec(layer=3, weight="o_proj", logical_rank=logical_rank(
-            layout, world, tp=1, cp=0, dp=0, pp=0))  # fmt: skip
-        cells.append(
-            CellSpec(FIXTURE_4L, layout, case=CellCase("nc_dsa_oproj_bitflip", fault=fault))
-        )
-    return cells
-
-
-def _default_cells(world: int, local_world: int) -> list[CellSpec]:
     if local_world == 4:
         return _cells_4gpu_nodes(world)
     if local_world != 8:
@@ -2139,7 +2129,6 @@ def manifest() -> dict[str, Any]:
         "tp_transports": list(TP_TRANSPORTS),
         "comm_orders": dict(COMM_ORDERS),
         "kernels": dict(KERNEL_IDS),
-        "kernel_profile": dict(KERNEL_PROFILE),
         "fixtures": {k: dict(v) for k, v in FIXTURES.items()},
         "stage_map_vs_977_93_layers": [stage_map_vs_977(pp) for pp in (2, 4, 8)],
         "pending": {
