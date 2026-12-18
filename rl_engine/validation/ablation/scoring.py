@@ -67,11 +67,11 @@ def _selection_environment(exported: Mapping[str, str]):
     try:
         yield
     finally:
-        for name, value in previous.items():
-            if value is None:
+        for name, previous_value in previous.items():
+            if previous_value is None:
                 os.environ.pop(name, None)
             else:
-                os.environ[name] = value
+                os.environ[name] = previous_value
 
 
 def _observe_in_process_env() -> dict[str, Any]:

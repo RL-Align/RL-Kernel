@@ -65,7 +65,7 @@ def maybe_isolate_flash_attn_cute(attention_impl: str) -> bool:
         return False
     except AttributeError:
         stub = types.ModuleType("flash_attn.cute")
-        stub.flash_attn_varlen_func = None
+        setattr(stub, "flash_attn_varlen_func", None)
         sys.modules["flash_attn.cute"] = stub
         return True
 
@@ -87,7 +87,7 @@ def maybe_install_linear_ce_compat() -> bool:
                     "megatron.core.transformer.linear_cross_entropy is unavailable"
                 )
 
-        module.LinearCrossEntropyModule = LinearCrossEntropyModule
+        setattr(module, "LinearCrossEntropyModule", LinearCrossEntropyModule)
         sys.modules["megatron.core.transformer.linear_cross_entropy"] = module
         return True
 
