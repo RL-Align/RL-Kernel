@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import importlib
+import math
 import os
 from enum import Enum, EnumMeta
 from typing import Any, Dict, Optional, Set, Type
@@ -209,6 +210,24 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
 
 
 def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
+    # Contiguous [batch, tokens, vocab] cases covered by the reference LogP tests.
+    logp_shapes = (
+        (1, 2, 17),
+        (2, 16, 257),
+        (3, 7, 1025),
+        (4, 128, 4096),
+        (1, 1, 151936),
+        (1, 4, 151936),
+        (4, 27, 151936),
+    )
+    logp_domain = {
+        "phases": ("train", "prefill", "decode"),
+        "layouts": ("contiguous",),
+        "shapes": logp_shapes,
+    }
+    # Conservative across the whole domain: FP32 input cast, saved log-softmax,
+    # gather backward and log-softmax backward, without assuming buffer reuse.
+    logp_workspace = 4 * torch.float32.itemsize * max(map(math.prod, logp_shapes))
     return (
         OperatorBackendDescriptor(
             semantic_op="selected_logprob",
@@ -229,6 +248,9 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
             },
             determinism_or_alignment_properties={
                 "algorithm": "pytorch.log_softmax_gather",
+                "numerical_contract_id": "contract.selected_logprob.strict.v1",
+                "validated_workloads": {"cpu": logp_domain, "cuda": logp_domain},
+                "workspace_bytes": logp_workspace,
                 "batch_invariant": True,
                 "deterministic": True,
                 "strict_observable": True,

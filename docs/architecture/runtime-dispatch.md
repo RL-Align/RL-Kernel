@@ -24,6 +24,44 @@ candidates produce explicit rejection reasons and are never used as an undeclare
 The contract objects and their normative reduction semantics are documented in
 `rl_engine.contracts.operators.logprob`.
 
+## Workload checks for semantic operators
+
+Set `OperatorRequirements.workload` to check the input before instantiating a backend.
+Omit it to keep the existing lookup and request serialization.
+
+```python
+from rl_engine.runtime.registry import kernel_registry
+from rl_engine.runtime.semantic_registry import OperatorRequirements, WorkloadRequirements
+
+resolution = kernel_registry.semantic.session().resolve(
+    semantic_op="selected_logprob",
+    requested_backend="rlkernel.reference_logp",
+    target="rollout",
+    requirements=OperatorRequirements(
+        device="cpu",
+        dtype="float32",
+        topology={"world_size": 1, "tensor_parallel_size": 1, "context_parallel_size": 1},
+        alignment_properties={"numerical_contract_id": "contract.selected_logprob.strict.v1"},
+        workload=WorkloadRequirements(
+            shape=(1, 4, 151936), layout="contiguous", max_workspace_bytes=256 * 1024**2
+        ),
+    ),
+)
+```
+
+Declare each device once under `validated_workloads`. The registry treats `gpu` and
+`cuda` as the same device. Shapes and expert counts match as whole, ordered tuples.
+If a backend constrains an optional dimension, its domain must allow `None` for a
+request that omits it. A budget requires a known workspace bound at or below the
+limit. Rejections appear in `OperatorResolutionError.trace.capability_decisions`.
+
+Reference LogP covers contiguous CPU and CUDA inputs. Direct lookup checks the
+execution target. The selector also checks the `train`, `prefill` and `decode` tags.
+The static bound covers four FP32 buffers at the largest declared shape, including
+backward. It overestimates smaller inputs and excludes caller-owned inputs and
+allocator overhead. ROCm, Ascend, sharded vocabularies and speculative decoding
+remain outside this validation scope.
+
 ## LogP Priority
 
 | Platform | Priority |
