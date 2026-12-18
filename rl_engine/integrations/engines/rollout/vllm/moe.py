@@ -18,12 +18,18 @@ The layer runs as the custom op ``rl_kernel::strict_moe_rollout``, opaque to
 working. Scope: one rank holds all experts (TP = EP = 1), no sequence-parallel MoE, no
 EPLB, no shared expert; anything else raises at model construction.
 
+Route capture (R3): with ``enable_return_routed_experts`` vLLM installs a ``capture_fn``
+on each FusedMoE router, but the strict forward never runs that router. The op therefore
+hands the strict ``topk_ids`` to the same ``capture_fn``, so ``RequestOutput.routed_experts``
+carries the routes the strict rollout used. With capture off nothing is called.
+
 Enabled with ``RL_KERNEL_VLLM_STRICT_MOE=1`` (see ``runtime.register_vllm_plugin``).
 Tested with vLLM 0.19.1 and 0.30.
 """
 
 from __future__ import annotations
 
+import itertools
 import threading
 from collections.abc import Mapping
 from typing import Any
@@ -38,7 +44,23 @@ _PATCH_MARKER = "_rl_kernel_strict_moe_original"
 _SPEC_ATTR = "_rl_kernel_strict_moe_spec"
 _EXPERTS_ATTR = "_rl_kernel_strict_moe_experts"
 _ACCEPTED_BACKENDS = {"TRITON", "BATCHED_TRITON"}
+_CAPTURE_ATTR = "_rl_kernel_strict_moe_capture_key"
 _LOCK = threading.Lock()
+# Capture key -> the vLLM router whose ``capture_fn`` receives the strict routes. The
+# custom op takes the key (a string), not the router, so it stays opaque to torch.compile.
+# Routers live as long as the model, so plain references are fine.
+_CAPTURE_ROUTERS: dict[str, Any] = {}
+_CAPTURE_KEYS = itertools.count()
+
+
+def capture_routes(capture_key: str, topk_ids: torch.Tensor) -> None:
+    """Pass the strict route to vLLM's routed-experts capturer, if vLLM installed one."""
+
+    router = _CAPTURE_ROUTERS.get(capture_key) if capture_key else None
+    capture_fn = getattr(router, "capture_fn", None)
+    if capture_fn is not None:
+        # vLLM routers hand int32 logical ids to the capturer.
+        capture_fn(topk_ids.to(torch.int32))
 
 
 @torch.library.custom_op("rl_kernel::strict_moe_rollout", mutates_args=())
@@ -50,13 +72,18 @@ def strict_moe_rollout(
     num_experts: int,
     top_k: int,
     normalize_topk: bool,
+    capture_key: str = "",
 ) -> torch.Tensor:
     spec = RouterSpec(num_experts=num_experts, top_k=top_k, normalize_topk=normalize_topk)
-    return strict_moe_forward(hidden, router_weight, w13, w2, spec).hidden
+    out = strict_moe_forward(hidden, router_weight, w13, w2, spec)
+    capture_routes(capture_key, out.topk_ids)
+    return out.hidden
 
 
 @strict_moe_rollout.register_fake
-def _strict_moe_rollout_fake(hidden, router_weight, w13, w2, num_experts, top_k, normalize_topk):
+def _strict_moe_rollout_fake(
+    hidden, router_weight, w13, w2, num_experts, top_k, normalize_topk, capture_key=""
+):
     return torch.empty_like(hidden)
 
 
@@ -68,6 +95,16 @@ def find_expert_weights(experts: torch.nn.Module) -> tuple[torch.nn.Module, Any,
         if "w13_weight" in params and "w2_weight" in params:
             return module, params["w13_weight"], params["w2_weight"]
     raise RuntimeError("strict MoE: no module with w13_weight and w2_weight under block.experts")
+
+
+def find_capture_router(experts: torch.nn.Module) -> Any | None:
+    """The vLLM router under ``block.experts`` that carries ``capture_fn``, or ``None``."""
+
+    for module in experts.modules():
+        router = getattr(module, "router", None)
+        if router is not None and hasattr(router, "capture_fn"):
+            return router
+    return None
 
 
 def check_expert_layout(owner: torch.nn.Module) -> str:
@@ -130,6 +167,7 @@ class VllmStrictMoeOperator:
 
     def __init__(self) -> None:
         self.bound_layers = 0
+        self.capture_layers = 0
         self.vllm_moe_backend: str | None = None
 
     @property
@@ -139,6 +177,7 @@ class VllmStrictMoeOperator:
             "operator": self.backend_id,
             "fallback": False,
             "bound_layers": self.bound_layers,
+            "route_capture_layers": self.capture_layers,
             "vllm_moe_backend": self.vllm_moe_backend,
             **strict_moe_provenance(),
         }
@@ -161,6 +200,13 @@ class VllmStrictMoeOperator:
             )
         setattr(block, _SPEC_ATTR, spec)
         setattr(block, _EXPERTS_ATTR, owner)
+        router = find_capture_router(block.experts)
+        key = ""
+        if router is not None:
+            key = f"strict_moe_{next(_CAPTURE_KEYS)}"
+            _CAPTURE_ROUTERS[key] = router
+            self.capture_layers += 1
+        setattr(block, _CAPTURE_ATTR, key)
         self.bound_layers += 1
 
     def __call__(self, block: Any, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -177,6 +223,7 @@ class VllmStrictMoeOperator:
             spec.num_experts,
             spec.top_k,
             spec.normalize_topk,
+            getattr(block, _CAPTURE_ATTR, ""),
         )
         return out.squeeze(0) if is_1d else out
 

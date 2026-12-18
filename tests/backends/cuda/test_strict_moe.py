@@ -236,6 +236,39 @@ def test_binding_refuses_wrong_shapes():
         vllm_moe.VllmStrictMoeOperator().bind(_fake_block(), config)
 
 
+class _Router:
+    """Stands in for a vLLM router: vLLM sets ``capture_fn`` after the model is built."""
+
+    def __init__(self):
+        self.capture_fn = None
+
+
+def test_binding_hands_strict_routes_to_the_vllm_capturer(cpu_backend):
+    block = _fake_block()
+    block.experts.router = _Router()
+    operator = vllm_moe.VllmStrictMoeOperator()
+    operator.bind(block, CONFIG)
+    assert operator.provenance["route_capture_layers"] == 1
+    hidden = _randn(9, H, seed=15)
+    operator(block, hidden)  # capture off: nothing to call
+    captured = []
+    block.experts.router.capture_fn = captured.append  # what enable_return_routed_experts does
+    operator(block, hidden)
+    owner = block.experts.inner
+    ids = sm.strict_moe_forward(hidden, block.gate.weight, owner.w13_weight, owner.w2_weight, SPEC)
+    assert len(captured) == 1
+    assert captured[0].dtype == torch.int32
+    assert torch.equal(captured[0], ids.topk_ids.to(torch.int32))
+
+
+def test_binding_without_a_router_runs_and_reports_no_capture(cpu_backend):
+    block = _fake_block()
+    operator = vllm_moe.VllmStrictMoeOperator()
+    operator.bind(block, CONFIG)
+    assert operator.provenance["route_capture_layers"] == 0
+    assert operator(block, _randn(3, H, seed=16)).shape == (3, H)
+
+
 def test_patch_and_unpatch_qwen3_moe_block():
     qwen3_moe = pytest.importorskip("vllm.model_executor.models.qwen3_moe")
     cls = qwen3_moe.Qwen3MoeSparseMoeBlock
@@ -285,6 +318,39 @@ def test_custom_op_eager_compiled_and_graph_captured_agree(gpu_router):
     graph.replay()
     torch.cuda.synchronize()
     assert _same(captured, ref)
+
+
+@gpu
+def test_route_capture_under_compile_and_cuda_graph(gpu_router):
+    router, w13, w2 = _layer("cuda", seed=22)
+    hidden = _randn(40, H, seed=23, device="cuda")
+    ids = sm.strict_moe_forward(hidden, router, w13, w2, SPEC).topk_ids.to(torch.int32)
+    buffer = torch.full_like(ids, -1)
+    vllm_router = _Router()
+    vllm_router.capture_fn = lambda topk_ids: buffer[: topk_ids.shape[0]].copy_(topk_ids)
+    key = "test_route_capture"
+    vllm_moe._CAPTURE_ROUTERS[key] = vllm_router
+    try:
+
+        def op(x):
+            return torch.ops.rl_kernel.strict_moe_rollout(x, router, w13, w2, E, K, True, key)
+
+        for run in (op, torch.compile(op, fullgraph=True)):
+            buffer.fill_(-1)
+            run(hidden)
+            assert torch.equal(buffer, ids)
+        static = hidden.clone()
+        op(static)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            op(static)
+        buffer.fill_(-1)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(buffer, ids)  # the copy into vLLM's buffer is part of the graph
+    finally:
+        del vllm_moe._CAPTURE_ROUTERS[key]
 
 
 @gpu
