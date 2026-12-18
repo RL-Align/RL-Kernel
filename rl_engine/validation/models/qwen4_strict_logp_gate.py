@@ -17,12 +17,8 @@ from rl_engine.contracts.profiles.precision.qwen4 import PrecisionPair
 from rl_engine.validation.common.logprob_drift import summarize_logprob_drift
 
 try:
-    from rl_engine.runtime.provenance.qwen4_trace import (
-        OperatorTraceRecord as _Qw402TraceRecord,
-    )
-    from rl_engine.runtime.provenance.qwen4_trace import (
-        hash_tensor as _qw402_hash_tensor,
-    )
+    from rl_engine.runtime.provenance.qwen4_trace import OperatorTraceRecord as _Qw402TraceRecord
+    from rl_engine.runtime.provenance.qwen4_trace import hash_tensor as _qw402_hash_tensor
 except ImportError:  # PR #1002 (QW4-02) not yet merged into test-qwen4-35b-a3b
     _Qw402TraceRecord = None
     _qw402_hash_tensor = None
@@ -40,7 +36,6 @@ _STATE_HASH_FIELDS = (
     "ple_conv_state_hash",
     "weight_hash",
 )
-_COMPARE_FIELDS = (*_STATE_HASH_FIELDS, *_EXECUTION_FIELDS)
 _REQUIRED_STR_FIELDS = (
     "sublayer",
     "tensor_role",
@@ -504,9 +499,13 @@ def find_first_drift(
                 if violation is not None:
                     reasons.append(f"layer {rec.layer_id}/{rec.sublayer}: {violation}")
 
-            # Legitimate train (chunked) vs rollout (recurrent/paged) kernel differences are
-            # recorded as annotations; only tensor/state-hash mismatches count as numeric drift.
-            if r.actual_backend != a.actual_backend or r.kernel_id != a.kernel_id:
+            execution = {
+                f"{side}_{field}": getattr(rec, field)
+                for field in _EXECUTION_FIELDS
+                if getattr(r, field) != getattr(a, field)
+                for side, rec in (("rollout", r), ("actor", a))
+            }
+            if execution or r.actual_backend != a.actual_backend or r.kernel_id != a.kernel_id:
                 annotations.append(
                     {
                         "index": idx,
@@ -517,10 +516,11 @@ def find_first_drift(
                         "actor_backend": a.actual_backend,
                         "rollout_kernel_id": r.kernel_id,
                         "actor_kernel_id": a.kernel_id,
+                        **execution,
                     }
                 )
 
-            for field in _COMPARE_FIELDS:
+            for field in _STATE_HASH_FIELDS:
                 rv, av = getattr(r, field), getattr(a, field)
                 if rv != av:
                     if field in _STATE_HASH_TO_COUNTER:
@@ -605,6 +605,23 @@ def _check_provenance(
     return wv_dict, precision_summary, reasons
 
 
+def _check_release_coverage(layers: list[dict[str, Any]], num_layers: int) -> None:
+    """Check the backbone independently of optional PLE, embedding and output sites."""
+    if type(num_layers) is not int or num_layers not in (4, 40):
+        raise ValueError("num_layers must be 40 (full model) or 4 (fixture)")
+    expected = {(i, "qsa" if i % 4 == 3 else "gdn") for i in range(num_layers)}
+    observed = {
+        (row["layer_id"], row["layer_type"])
+        for row in layers
+        if row["layer_type"] in ("gdn", "qsa") and row["nodes_compared"] > 0
+    }
+    if observed != expected:
+        raise ValueError(
+            f"invalid backbone coverage: missing={sorted(expected - observed)}, "
+            f"unexpected={sorted(observed - expected)}"
+        )
+
+
 def evaluate_qwen4_strict_logp_gate(
     *,
     rollout_logprobs: torch.Tensor,
@@ -616,6 +633,7 @@ def evaluate_qwen4_strict_logp_gate(
     precision_pair: PrecisionPair | Mapping[str, Any] | None = None,
     require_release_profile: bool = False,
     require_traces: bool = True,
+    num_layers: int = 40,
     expected_layer_ids: Sequence[int] | None = None,
 ) -> dict[str, Any]:
     """Run the full Qwen4 strict zero-mismatch logprob gate and return a JSON-ready report."""
@@ -650,16 +668,18 @@ def evaluate_qwen4_strict_logp_gate(
         first_drift, layers, trace_reasons, selection_mismatches, kernel_annotations = (
             find_first_drift(rollout_traces, actor_traces)
         )
+        reasons.extend(trace_reasons)
         if (require_traces or require_release_profile) and not layers:
             reasons.append(
                 "trace evidence missing: rollout_traces and actor_traces must be non-empty"
             )
+        if require_release_profile:
+            _check_release_coverage(layers, num_layers)
         if expected_layer_ids is not None:
             observed_layers = {row["layer_id"] for row in layers}
             missing_layers = sorted(set(expected_layer_ids) - observed_layers)
             if missing_layers:
                 reasons.append(f"missing expected layer coverage: {missing_layers}")
-        reasons.extend(trace_reasons)
     except (KeyError, TypeError, ValueError) as exc:
         reasons.append(f"trace: {exc}")
 
@@ -687,6 +707,7 @@ def evaluate_rollout_logprob_diff_payload(
     *,
     require_release_profile: bool = False,
     require_traces: bool = True,
+    num_layers: int = 40,
 ) -> dict[str, Any]:
     """Evaluate a verl rollout_logprob_diff.py payload under strict Qwen4 rules."""
     rollout_lp = payload.get("rollout_log_probs")
@@ -710,6 +731,7 @@ def evaluate_rollout_logprob_diff_payload(
         precision_pair=payload.get("precision_pair"),
         require_release_profile=require_release_profile,
         require_traces=require_traces,
+        num_layers=num_layers,
     )
 
 
@@ -794,7 +816,10 @@ def _weighted_avg(reports: Sequence[Mapping[str, Any]], key: str, total_tokens: 
 
 
 def merge_gate_reports(
-    reports: Sequence[Mapping[str, Any]], *, require_release_profile: bool = False
+    reports: Sequence[Mapping[str, Any]],
+    *,
+    require_release_profile: bool = False,
+    num_layers: int = 40,
 ) -> dict[str, Any]:
     """Merge per-rank gate reports, keeping original rank indices on invalid input."""
     if not reports:
@@ -847,6 +872,13 @@ def merge_gate_reports(
             acc["rollout_kernel_ids"].update(row["rollout_kernel_ids"])
             acc["actor_kernel_ids"].update(row["actor_kernel_ids"])
 
+    layers = _finalize_layers(layer_acc)
+    if require_release_profile:
+        try:
+            _check_release_coverage(layers, num_layers)
+        except ValueError as exc:
+            failure_reasons.append(str(exc))
+
     drifts = [
         {**r["first_drift"], "rank": rank_idx}
         for rank_idx, r in valid.items()
@@ -879,7 +911,7 @@ def merge_gate_reports(
             "pearson": min((r["logprobs"]["pearson"] for r in valid_lp), default=float("nan")),
         },
         "first_drift": earliest_drift,
-        "layers": _finalize_layers(layer_acc),
+        "layers": layers,
         "selection_mismatches": {
             k: sum(r["selection_mismatches"][k] for r in valid.values()) for k in _SELECTION_KEYS
         },

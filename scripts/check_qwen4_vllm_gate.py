@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import pickle
 import sys
 from pathlib import Path
@@ -39,7 +40,9 @@ def _load_payload(path: Path) -> dict[str, Any]:
     return payload
 
 
-def _reconcile_dump_meta(rollout: dict[str, Any], actor: dict[str, Any]) -> tuple[Any, Any, Any]:
+def _reconcile_dump_meta(
+    rollout: dict[str, Any], actor: dict[str, Any]
+) -> tuple[torch.Tensor | None, WeightVersionMeta, PrecisionPair | None]:
     r_wv, a_wv = rollout.get("weight_version"), actor.get("weight_version")
     r_mask, a_mask = resolve_token_mask(rollout), resolve_token_mask(actor)
     r_prec, a_prec = rollout.get("precision_pair"), actor.get("precision_pair")
@@ -61,10 +64,10 @@ def _reconcile_dump_meta(rollout: dict[str, Any], actor: dict[str, Any]) -> tupl
     weight = WeightVersionMeta.from_mapping(r_wv)
     if weight != WeightVersionMeta.from_mapping(a_wv):
         raise ValueError(f"rollout.pt and actor.pt weight_version disagree: {r_wv!r} != {a_wv!r}")
-    if r_mask is not None and not torch.equal(r_mask, a_mask):
+    if r_mask is not None and a_mask is not None and not torch.equal(r_mask, a_mask):
         raise ValueError("rollout.pt and actor.pt active_mask disagree")
     precision = None
-    if r_prec is not None:
+    if r_prec is not None and a_prec is not None:
         precision = PrecisionPair.from_dict(r_prec)
         if precision != PrecisionPair.from_dict(a_prec):
             raise ValueError("rollout.pt and actor.pt precision_pair disagree")
@@ -72,7 +75,9 @@ def _reconcile_dump_meta(rollout: dict[str, Any], actor: dict[str, Any]) -> tupl
     return r_mask, weight, precision
 
 
-def _compare_one_dir(dump_dir: Path, *, require_release_profile: bool) -> dict[str, Any]:
+def _compare_one_dir(
+    dump_dir: Path, *, require_release_profile: bool, num_layers: int
+) -> dict[str, Any]:
     rollout = _load_payload(dump_dir / "rollout.pt")
     actor = _load_payload(dump_dir / "actor.pt")
     active_mask, weight_version, precision_pair = _reconcile_dump_meta(rollout, actor)
@@ -85,6 +90,7 @@ def _compare_one_dir(dump_dir: Path, *, require_release_profile: bool) -> dict[s
         actor_traces=actor.get("traces", ()),
         precision_pair=precision_pair,
         require_release_profile=require_release_profile,
+        num_layers=num_layers,
     )
 
 
@@ -138,6 +144,13 @@ def main(argv: list[str] | None = None) -> int:
     p_merge.add_argument("reports", nargs="+", help="input JSON report files")
     for parser in (p_cmp, p_diff, p_merge):
         parser.add_argument("--require-release-profile", action="store_true")
+        parser.add_argument(
+            "--num-layers",
+            type=int,
+            choices=(4, 40),
+            default=40,
+            help="release backbone size (40 by default, 4 for the test fixture)",
+        )
         parser.add_argument("--out", help="optional JSON report output path")
     for parser in (p_cmp, p_diff):
         parser.add_argument(
@@ -149,32 +162,21 @@ def main(argv: list[str] | None = None) -> int:
     if non_bi and getattr(args, "require_release_profile", False):
         ap.error("--non-bi cannot be combined with --require-release-profile")
 
+    policy = dict(require_release_profile=args.require_release_profile, num_layers=args.num_layers)
     if args.cmd == "compare":
         if args.dp < 1:
             ap.error("--dp must be >= 1")
         dump = Path(args.dump)
         if args.dp == 1:
-            report = _compare_one_dir(dump, require_release_profile=args.require_release_profile)
+            report = _compare_one_dir(dump, **policy)
         else:
-            rank_reports = [
-                _compare_one_dir(
-                    dump / f"dp{r}", require_release_profile=args.require_release_profile
-                )
-                for r in range(args.dp)
-            ]
-            report = merge_gate_reports(
-                rank_reports, require_release_profile=args.require_release_profile
-            )
+            ranks = [_compare_one_dir(dump / f"dp{r}", **policy) for r in range(args.dp)]
+            report = merge_gate_reports(ranks, **policy)
     elif args.cmd == "logprob-diff":
-        payload = _load_payload(Path(args.input))
-        report = evaluate_rollout_logprob_diff_payload(
-            payload, require_release_profile=args.require_release_profile
-        )
+        report = evaluate_rollout_logprob_diff_payload(_load_payload(Path(args.input)), **policy)
     else:
-        report = merge_gate_reports(
-            [json.loads(Path(p).read_text(encoding="utf-8")) for p in args.reports],
-            require_release_profile=args.require_release_profile,
-        )
+        ranks = [json.loads(Path(p).read_text(encoding="utf-8")) for p in args.reports]
+        report = merge_gate_reports(ranks, **policy)
 
     if non_bi:
         report["diagnostic_only"] = True
@@ -184,7 +186,11 @@ def main(argv: list[str] | None = None) -> int:
         )
     _print_summary(report, non_bi=non_bi)
     if args.out:
-        Path(args.out).write_text(json.dumps(report, indent=2), encoding="utf-8")
+        # Failed comparisons can have undefined statistics. Keep the report valid JSON.
+        for key, value in report["logprobs"].items():
+            if isinstance(value, float) and not math.isfinite(value):
+                report["logprobs"][key] = None
+        Path(args.out).write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf-8")
     return 0 if report["passed"] or non_bi else 1
 
 
