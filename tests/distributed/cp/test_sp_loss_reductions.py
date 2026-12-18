@@ -14,7 +14,6 @@ import pytest
 import torch
 import torch.multiprocessing as mp
 
-from rl_engine.backends.shared.triton.loss.grpo_loss import TritonGRPOLossOp
 from rl_engine.contracts.operators.logprob import (
     LogprobContract,
     LogprobDType,
@@ -185,6 +184,59 @@ class TestSPHelpersFallback:
         with pytest.raises(ValueError, match="mask shape"):
             sp_masked_mean(x, mask=torch.ones(2, 5, dtype=torch.bool), seq_dim=1)
 
+    def test_sp_helpers_fail_closed_without_initialized_dist(self):
+        x = torch.randn(2, 6)
+        with pytest.raises(RuntimeError, match="torch.distributed"):
+            sp_masked_sum(x, sp_group=object(), seq_dim=1)
+        with pytest.raises(RuntimeError, match="torch.distributed"):
+            sp_masked_mean(x, sp_group=object(), seq_dim=1)
+
+    def test_sp_helpers_and_ops_reject_bounds_without_sp_group(self):
+        x = torch.randn(2, 6)
+        with pytest.raises(ValueError, match="token_shard_bounds"):
+            sp_masked_mean(x, token_shard_bounds=((0, 3), (3, 6)), seq_dim=1)
+        with pytest.raises(ValueError, match="token_shard_bounds"):
+            NativeGRPOLossOp().apply(
+                torch.randn(2, 6, 8),
+                torch.randn(2, 6, 8),
+                torch.zeros(2, 6, dtype=torch.long),
+                torch.zeros(2, 6),
+                torch.zeros(2),
+                torch.ones(2, 6, dtype=torch.bool),
+                token_shard_bounds=((0, 3), (3, 6)),
+            )
+
+    @pytest.mark.parametrize(
+        "bad_bounds",
+        [
+            ((0, 5.9),),
+            ((0, True),),
+            ((0, 6, 99),),
+        ],
+    )
+    def test_sp_helpers_reject_non_pair_or_non_int_bounds(self, bad_bounds):
+        x = torch.randn(2, 6)
+        with pytest.raises(ValueError, match="token_shard_bounds"):
+            sp_masked_mean(x, token_shard_bounds=bad_bounds, seq_dim=1)
+
+    @pytest.mark.parametrize("mask_shape", [(4, 1), (1, 12)])
+    def test_sp_helpers_support_broadcastable_masks(self, mask_shape):
+        gen = torch.Generator().manual_seed(29)
+        values = torch.randn(4, 12, generator=gen, dtype=torch.bfloat16, requires_grad=True)
+        mask = torch.rand(*mask_shape, generator=gen) > 0.3
+
+        ref_sum = masked_sum(values, mask)
+        got_sum = sp_masked_sum(values, mask, seq_dim=1)
+        assert _scalar_bits(got_sum) == _scalar_bits(ref_sum)
+
+        ref_mean = masked_mean(values, mask.expand_as(values))
+        got_mean = sp_masked_mean(values, mask, seq_dim=1)
+        assert _scalar_bits(got_mean) == _scalar_bits(ref_mean)
+
+        ref_grad = torch.autograd.grad(ref_mean, values, retain_graph=True)[0]
+        got_grad = torch.autograd.grad(got_mean, values)[0]
+        assert _bits(got_grad) == _bits(ref_grad)
+
 
 # --------------------------------------------------------------------------- #
 # 2-GPU NCCL helpers
@@ -204,10 +256,10 @@ def _run_two_rank_worker(rank, world_size, init_method, result_queue, fn_name, c
         cp_group = dist.new_group(ranks=[0, 1])
 
         if fn_name == "distributed_grpo_cp":
-            token_bounds, normalizer, kl_estimator, mismatch = case_args
+            token_bounds, normalizer, kl_estimator, failure_mode = case_args
             data = _global_sp_problem(device=device, dtype=torch.bfloat16)
             objective = ObjectiveSpec(beta=BETA, kl_estimator=kl_estimator)
-            if mismatch and rank == 1:
+            if failure_mode == "preflight" and rank == 1:
                 objective = ObjectiveSpec(beta=BETA * 2.0, kl_estimator=kl_estimator)
             reduction = LossReductionSpec(
                 token_normalizer=normalizer,
@@ -233,12 +285,18 @@ def _run_two_rank_worker(rank, world_size, init_method, result_queue, fn_name, c
             local_ref = data["ref"][:, start:end, :].reshape(-1, PADDED_VOCAB).clone()
             local_actions = data["action_ids"][:, start:end].reshape(-1).clone()
             local_old = data["old_logps"][:, start:end].reshape(-1).clone()
+            rewards = data["rewards"].clone()
+            if failure_mode == "reward_mismatch" and rank == 1:
+                rewards = rewards + 1.0
+            if failure_mode == "bad_target" and rank == 1:
+                active_idx = (data["mask"][:, start:end].reshape(-1)).nonzero(as_tuple=False)[0, 0]
+                local_actions[active_idx] = REAL_VOCAB + 5
 
             res = DistributedGRPOLossOp().apply(
                 local_policy,
                 local_actions,
                 local_old,
-                data["rewards"],
+                rewards,
                 contract=contract,
                 ref_local_logits=local_ref,
                 cp_group=cp_group,
@@ -263,22 +321,26 @@ def _run_two_rank_worker(rank, world_size, init_method, result_queue, fn_name, c
                 }
             )
         elif fn_name == "sp_masked_ops":
-            token_bounds, use_mask = case_args
+            token_bounds, pass_bounds, mask_mode = case_args
             gen = torch.Generator(device="cpu").manual_seed(91)
             full_val = torch.randn(
                 NUM_SEQUENCES, PADDED_SEQ_LEN, generator=gen, dtype=torch.float32
             )
-            full_mask = (
-                (torch.rand(NUM_SEQUENCES, PADDED_SEQ_LEN, generator=gen) > 0.25)
-                if use_mask
-                else None
-            )
+            if mask_mode == "full":
+                full_mask = torch.rand(NUM_SEQUENCES, PADDED_SEQ_LEN, generator=gen) > 0.25
+            elif mask_mode == "broadcast":
+                full_mask = torch.rand(NUM_SEQUENCES, 1, generator=gen) > 0.25
+            else:
+                full_mask = None
             start, end = token_bounds[rank]
             local_val = full_val[:, start:end].clone().to(device).requires_grad_(True)
-            local_mask = (
-                full_mask[:, start:end].clone().to(device) if full_mask is not None else None
-            )
-            bounds_arg = None if token_bounds == ((0, 12), (12, 24)) else token_bounds
+            if full_mask is None:
+                local_mask = None
+            elif mask_mode == "broadcast":
+                local_mask = full_mask.clone().to(device)
+            else:
+                local_mask = full_mask[:, start:end].clone().to(device)
+            bounds_arg = token_bounds if pass_bounds else None
 
             s = sp_masked_sum(
                 local_val, local_mask, sp_group=cp_group, token_shard_bounds=bounds_arg, seq_dim=1
@@ -297,18 +359,61 @@ def _run_two_rank_worker(rank, world_size, init_method, result_queue, fn_name, c
                     "grad_bits": _bits(local_val.grad),
                 }
             )
+        elif fn_name == "sp_shared_weight_grad":
+            token_bounds = case_args[0]
+            hidden_dim = 8
+            gen = torch.Generator(device="cpu").manual_seed(123)
+            x_full = torch.randn(
+                NUM_SEQUENCES, PADDED_SEQ_LEN, hidden_dim, generator=gen, dtype=torch.float32
+            )
+            w_init = torch.randn(hidden_dim, 1, generator=gen, dtype=torch.float32)
+            full_mask = torch.rand(NUM_SEQUENCES, PADDED_SEQ_LEN, generator=gen) > 0.25
+            start, end = token_bounds[rank]
+            x_local = x_full[:, start:end, :].clone().to(device)
+            w_local = w_init.clone().to(device).requires_grad_(True)
+            vals_local = (x_local @ w_local).squeeze(-1)
+            vals_local.retain_grad()
+            local_mask = full_mask[:, start:end].clone().to(device)
+
+            loss_local = sp_masked_mean(vals_local, local_mask, sp_group=cp_group, seq_dim=1)
+            loss_local.backward()
+            assert vals_local.grad is not None and w_local.grad is not None
+            payload.update(
+                {
+                    "ok": True,
+                    "start": start,
+                    "end": end,
+                    "mean_bits": _scalar_bits(loss_local),
+                    "vals_grad_bits": _bits(vals_local.grad),
+                    "w_grad": w_local.grad.detach().cpu().reshape(-1).tolist(),
+                }
+            )
+        elif fn_name == "sp_bounds_mismatch":
+            mode = case_args[0]
+            local_val = torch.randn(NUM_SEQUENCES, 12, device=device, dtype=torch.float32)
+            if mode == "width_mismatch":
+                bounds_arg = ((0, 12), (12, 23))
+            else:
+                bounds_arg = ((0, 12), (12, 24)) if rank == 0 else ((0, 7), (7, 24))
+            sp_masked_mean(local_val, sp_group=cp_group, token_shard_bounds=bounds_arg, seq_dim=1)
+            payload["ok"] = True
         elif fn_name == "grpo_op_sp":
-            op_kind, token_bounds, dtype_name = case_args
+            op_kind, token_bounds, pass_bounds, dtype_name = case_args
             dtype = torch.float32 if dtype_name == "fp32" else torch.bfloat16
             data = _global_sp_problem(device=device, dtype=dtype)
-            op = NativeGRPOLossOp() if op_kind == "native" else TritonGRPOLossOp()
+            if op_kind == "native":
+                op = NativeGRPOLossOp()
+            else:
+                from rl_engine.backends.shared.triton.loss.grpo_loss import TritonGRPOLossOp
+
+                op = TritonGRPOLossOp()
             start, end = token_bounds[rank]
             local_policy = data["policy"][:, start:end, :].clone().requires_grad_(True)
             local_ref = data["ref"][:, start:end, :].clone()
             local_actions = data["action_ids"][:, start:end].clone()
             local_old = data["old_logps"][:, start:end].clone()
             local_mask = data["mask"][:, start:end].clone()
-            bounds_arg = None if token_bounds == ((0, 12), (12, 24)) else token_bounds
+            bounds_arg = token_bounds if pass_bounds else None
 
             loss, pol_loss, kl = op.forward(
                 local_policy,
@@ -441,7 +546,7 @@ class TestDistributedGRPOLossCPBitwise:
 
         rank_results = _run_two_ranks(
             "distributed_grpo_cp",
-            (token_bounds, normalizer, kl_estimator, False),
+            (token_bounds, normalizer, kl_estimator, "none"),
         )
         for item in rank_results:
             assert item["ok"], item.get("error")
@@ -461,24 +566,51 @@ class TestDistributedGRPOLossCPBitwise:
                 ((0, 12), (12, 24)),
                 TokenNormalizer.GLOBAL_ACTIVE_TOKENS,
                 KLEstimator.K3_UNBIASED,
-                True,
+                "preflight",
             ),
         )
         assert all(not item.get("ok") for item in rank_results)
         assert any("CP axis" in item.get("error", "") for item in rank_results)
 
+    def test_cp_preflight_rejects_unequal_rewards(self):
+        rank_results = _run_two_ranks(
+            "distributed_grpo_cp",
+            (
+                ((0, 12), (12, 24)),
+                TokenNormalizer.GLOBAL_ACTIVE_TOKENS,
+                KLEstimator.K3_UNBIASED,
+                "reward_mismatch",
+            ),
+        )
+        assert all(not item.get("ok") for item in rank_results)
+        assert all("unequal rewards" in item.get("error", "") for item in rank_results)
+
+    def test_cp_rejects_local_target_error_across_all_ranks(self):
+        rank_results = _run_two_ranks(
+            "distributed_grpo_cp",
+            (
+                ((0, 12), (12, 24)),
+                TokenNormalizer.GLOBAL_ACTIVE_TOKENS,
+                KLEstimator.K3_UNBIASED,
+                "bad_target",
+            ),
+        )
+        assert all(not item.get("ok") for item in rank_results)
+        assert any("peer rank failed validation" in item.get("error", "") for item in rank_results)
+
 
 @_requires_gpus(2)
 class TestSPHelpersAndGRPOOpsBitwise:
     @pytest.mark.parametrize(
-        "token_bounds",
+        ("token_bounds", "pass_bounds"),
         [
-            pytest.param(((0, 12), (12, 24)), id="even"),
-            pytest.param(((0, 7), (7, 24)), id="uneven"),
+            pytest.param(((0, 12), (12, 24)), False, id="even-inferred"),
+            pytest.param(((0, 7), (7, 24)), True, id="uneven-explicit"),
+            pytest.param(((0, 7), (7, 24)), False, id="uneven-inferred"),
         ],
     )
-    @pytest.mark.parametrize("use_mask", [True, False])
-    def test_sp_masked_sum_and_mean_2gpu_bitwise(self, token_bounds, use_mask):
+    @pytest.mark.parametrize("mask_mode", ["full", "broadcast", "none"])
+    def test_sp_masked_sum_and_mean_2gpu_bitwise(self, token_bounds, pass_bounds, mask_mode):
         device = torch.device("cuda", 0)
         gen = torch.Generator(device="cpu").manual_seed(91)
         full_val = (
@@ -486,17 +618,21 @@ class TestSPHelpersAndGRPOOpsBitwise:
             .to(device)
             .requires_grad_(True)
         )
-        full_mask = (
-            (torch.rand(NUM_SEQUENCES, PADDED_SEQ_LEN, generator=gen) > 0.25).to(device)
-            if use_mask
-            else None
-        )
-        ref_sum = masked_sum(full_val, full_mask)
-        ref_mean = masked_mean(full_val, full_mask)
+        if mask_mode == "full":
+            full_mask = (torch.rand(NUM_SEQUENCES, PADDED_SEQ_LEN, generator=gen) > 0.25).to(device)
+            ref_mask = full_mask
+        elif mask_mode == "broadcast":
+            full_mask = (torch.rand(NUM_SEQUENCES, 1, generator=gen) > 0.25).to(device)
+            ref_mask = full_mask.expand_as(full_val)
+        else:
+            full_mask = None
+            ref_mask = None
+        ref_sum = masked_sum(full_val, ref_mask)
+        ref_mean = masked_mean(full_val, ref_mask)
         ref_mean.backward()
         assert full_val.grad is not None
 
-        rank_results = _run_two_ranks("sp_masked_ops", (token_bounds, use_mask))
+        rank_results = _run_two_ranks("sp_masked_ops", (token_bounds, pass_bounds, mask_mode))
         for item in rank_results:
             assert item["ok"], item.get("error")
             assert item["sum_bits"] == _scalar_bits(ref_sum)
@@ -504,22 +640,68 @@ class TestSPHelpersAndGRPOOpsBitwise:
             start, end = item["start"], item["end"]
             assert item["grad_bits"] == _bits(full_val.grad[:, start:end])
 
+    def test_sp_shared_weight_grad_sum_contract_2gpu(self):
+        token_bounds = ((0, 7), (7, 24))
+        device = torch.device("cuda", 0)
+        hidden_dim = 8
+        gen = torch.Generator(device="cpu").manual_seed(123)
+        x_full = torch.randn(
+            NUM_SEQUENCES, PADDED_SEQ_LEN, hidden_dim, generator=gen, dtype=torch.float32
+        ).to(device)
+        w_ref = (
+            torch.randn(hidden_dim, 1, generator=gen, dtype=torch.float32)
+            .to(device)
+            .requires_grad_(True)
+        )
+        full_mask = (torch.rand(NUM_SEQUENCES, PADDED_SEQ_LEN, generator=gen) > 0.25).to(device)
+
+        vals_ref = (x_full @ w_ref).squeeze(-1)
+        vals_ref.retain_grad()
+        loss_ref = masked_mean(vals_ref, full_mask)
+        loss_ref.backward()
+        assert vals_ref.grad is not None and w_ref.grad is not None
+
+        rank_results = _run_two_ranks("sp_shared_weight_grad", (token_bounds,))
+        for item in rank_results:
+            assert item["ok"], item.get("error")
+            assert item["mean_bits"] == _scalar_bits(loss_ref)
+            start, end = item["start"], item["end"]
+            assert item["vals_grad_bits"] == _bits(vals_ref.grad[:, start:end])
+
+        summed_w_grad = torch.tensor(rank_results[0]["w_grad"]) + torch.tensor(
+            rank_results[1]["w_grad"]
+        )
+        assert torch.allclose(summed_w_grad, w_ref.grad.cpu().reshape(-1), atol=1e-6, rtol=1e-6)
+
+    @pytest.mark.parametrize("mode", ["width_mismatch", "rank_disagree"])
+    def test_sp_masked_mean_rejects_bounds_mismatch_collectively(self, mode):
+        rank_results = _run_two_ranks("sp_bounds_mismatch", (mode,))
+        assert all(not item.get("ok") for item in rank_results)
+        assert all(item.get("error_type") == "ValueError" for item in rank_results)
+
     @pytest.mark.parametrize("op_kind", ["native", "triton"])
     @pytest.mark.parametrize(
-        "token_bounds",
+        ("token_bounds", "pass_bounds"),
         [
-            pytest.param(((0, 12), (12, 24)), id="even"),
-            pytest.param(((0, 7), (7, 24)), id="uneven"),
+            pytest.param(((0, 12), (12, 24)), False, id="even-inferred"),
+            pytest.param(((0, 7), (7, 24)), True, id="uneven-explicit"),
+            pytest.param(((0, 7), (7, 24)), False, id="uneven-inferred"),
         ],
     )
     @pytest.mark.parametrize("dtype_name", ["fp32", "bf16"])
     def test_grpo_loss_ops_with_sp_group_match_single_gpu_bitwise(
-        self, op_kind, token_bounds, dtype_name
+        self, op_kind, token_bounds, pass_bounds, dtype_name
     ):
         device = torch.device("cuda", 0)
         dtype = torch.float32 if dtype_name == "fp32" else torch.bfloat16
         data = _global_sp_problem(device=device, dtype=dtype)
-        op = NativeGRPOLossOp() if op_kind == "native" else TritonGRPOLossOp()
+        if op_kind == "native":
+            op = NativeGRPOLossOp()
+        else:
+            pytest.importorskip("triton")
+            from rl_engine.backends.shared.triton.loss.grpo_loss import TritonGRPOLossOp
+
+            op = TritonGRPOLossOp()
         policy_full = data["policy"].clone().requires_grad_(True)
 
         base_loss, base_pol, base_kl = op.forward(
@@ -536,7 +718,9 @@ class TestSPHelpersAndGRPOOpsBitwise:
         base_loss.backward()
         assert policy_full.grad is not None
 
-        rank_results = _run_two_ranks("grpo_op_sp", (op_kind, token_bounds, dtype_name))
+        rank_results = _run_two_ranks(
+            "grpo_op_sp", (op_kind, token_bounds, pass_bounds, dtype_name)
+        )
         for item in rank_results:
             assert item["ok"], item.get("error")
             assert item["loss_bits"] == _scalar_bits(base_loss)

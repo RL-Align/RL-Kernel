@@ -212,7 +212,17 @@ class TritonGRPOLossOp:
         sp_group: Any = None,
         token_shard_bounds: Optional[Sequence[Tuple[int, int]]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Evaluate the loss from logits + per-sequence advantages."""
+        """Evaluate the loss from logits + per-sequence advantages.
+
+        When ``sp_group`` is provided, ``loss`` is globally normalized over
+        active tokens across ``sp_group`` while keeping only the local shard live
+        in autograd; ``backward()`` produces exact local per-token gradients, so
+        shared parameter gradients across ``sp_group`` must be SUM-reduced (or
+        ``loss`` scaled by ``sp_world_size`` before ``backward()`` if an engine
+        averages across SP ranks).
+        """
+        if sp_group is None and token_shard_bounds is not None:
+            raise ValueError("token_shard_bounds requires a non-None sp_group")
         if policy_logits.device.type not in ("cuda", "hip", "xpu", "musa"):
             raise RuntimeError(
                 "TritonGRPOLossOp requires accelerator tensors " "(CUDA / ROCm / XPU / MUSA)."

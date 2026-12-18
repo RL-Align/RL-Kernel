@@ -95,15 +95,50 @@ def _validate_group_membership(
         )
 
 
-def _validate_invocation(
+def _validate_groups(
+    contract: GRPOLossContract,
+    dp_group: Any,
+    cp_group: Any,
+    tp_group: Any,
+) -> None:
+    sharding = contract.sharding
+    tp_sharding = contract.logprob.sharding
+    if sharding.dp_world_size > 1:
+        dist = _require_distributed_initialized()
+        _validate_group_membership(
+            dist,
+            dp_group,
+            sharding.dp_world_size,
+            sharding.dp_rank,
+            axis_name="dp",
+        )
+    if sharding.cp_world_size > 1:
+        dist = _require_distributed_initialized()
+        _validate_group_membership(
+            dist,
+            cp_group,
+            sharding.cp_world_size,
+            sharding.cp_rank,
+            axis_name="cp",
+        )
+    if tp_sharding.tp_world_size > 1:
+        dist = _require_distributed_initialized()
+        _validate_group_membership(
+            dist,
+            tp_group,
+            tp_sharding.tp_world_size,
+            tp_sharding.tp_rank,
+            axis_name="tp",
+        )
+
+
+def _validate_tensors(
     policy_local_logits: torch.Tensor,
     ref_local_logits: torch.Tensor | None,
     action_ids: torch.Tensor,
     old_logps: torch.Tensor,
     rewards: torch.Tensor,
     contract: GRPOLossContract,
-    dp_group: Any,
-    cp_group: Any,
 ) -> None:
     sharding = contract.sharding
     num_rows = sharding.local_num_token_slots
@@ -139,37 +174,12 @@ def _validate_invocation(
             f"{tuple(rewards.shape)} for {sharding.local_num_sequences} sequences"
         )
 
-    if sharding.dp_world_size > 1:
-        dist = _require_distributed_initialized()
-        _validate_group_membership(
-            dist,
-            dp_group,
-            sharding.dp_world_size,
-            sharding.dp_rank,
-            axis_name="dp",
-        )
-    if sharding.cp_world_size > 1:
-        dist = _require_distributed_initialized()
-        _validate_group_membership(
-            dist,
-            cp_group,
-            sharding.cp_world_size,
-            sharding.cp_rank,
-            axis_name="cp",
-        )
 
-
-def _preflight_cross_rank_agreement(
-    contract: GRPOLossContract, dp_group: Any, cp_group: Any, tp_group: Any, num_vocab_tiles: int
-) -> None:
-    """All-gather (fingerprint, backend id, vocab tile count) and abort on mismatch.
-
-    Checked over the DP, CP and TP groups so every sibling rank of one logical
-    invocation agrees before any reduction collective runs.
-    """
-
-    checks = [
-        (axis, group, world_size)
+def _active_mesh_axes(
+    contract: GRPOLossContract, dp_group: Any, cp_group: Any, tp_group: Any
+) -> list[tuple[str, Any]]:
+    return [
+        (axis, group)
         for axis, group, world_size in (
             ("DP", dp_group, contract.sharding.dp_world_size),
             ("CP", cp_group, contract.sharding.cp_world_size),
@@ -177,22 +187,99 @@ def _preflight_cross_rank_agreement(
         )
         if world_size > 1
     ]
-    if not checks:
+
+
+def _propagate_mesh_error(local_error: Exception | None, axes: list[tuple[str, Any]]) -> None:
+    if not axes:
+        if local_error is not None:
+            raise local_error
+        return
+
+    dist = _require_distributed_initialized()
+    err_msg: str | None = (
+        None if local_error is None else f"{type(local_error).__name__}: {local_error}"
+    )
+    sweep = list(axes) + list(reversed(axes[:-1]))
+    for _, group in sweep:
+        gathered: list[Any] = [None] * dist.get_world_size(group=group)
+        dist.all_gather_object(gathered, err_msg, group=group)
+        if err_msg is None:
+            for other_err in gathered:
+                if other_err is not None:
+                    err_msg = other_err
+                    break
+
+    if local_error is not None:
+        raise local_error
+    if err_msg is not None:
+        raise LossContractError(f"peer rank failed validation before collective: {err_msg}")
+
+
+def _preflight_cross_rank_agreement(
+    contract: GRPOLossContract,
+    dp_group: Any,
+    cp_group: Any,
+    tp_group: Any,
+    num_vocab_tiles: int,
+    *,
+    local_error: Exception | None = None,
+    rewards_bits: tuple[int, ...] | None = None,
+) -> None:
+    """All-gather preflight metadata across all active axes without early-exit deadlocks."""
+
+    axes = _active_mesh_axes(contract, dp_group, cp_group, tp_group)
+    if not axes:
+        if local_error is not None:
+            raise local_error
         return
 
     dist = _require_distributed_initialized()
     payload = (contract.cross_rank_fingerprint(), BACKEND_ID, int(num_vocab_tiles))
-    for axis, group, _ in checks:
+    err_msg: str | None = (
+        None if local_error is None else f"{type(local_error).__name__}: {local_error}"
+    )
+
+    for axis, group in axes:
+        axis_rewards = rewards_bits if axis in ("CP", "TP") else None
         gathered: list[Any] = [None] * dist.get_world_size(group=group)
-        dist.all_gather_object(gathered, payload, group=group)
-        mismatched = [(rank, other) for rank, other in enumerate(gathered) if other != payload]
-        if mismatched:
-            rank, other = mismatched[0]
-            raise LossContractError(
-                f"cross-rank preflight failed on the {axis} axis: this rank has {payload} "
-                f"but {axis} rank {rank} has {other}; every rank must agree on the contract "
-                "fingerprint, backend id and num_vocab_tiles before any collective"
-            )
+        dist.all_gather_object(gathered, (payload, axis_rewards, err_msg), group=group)
+        for _, _, other_err in gathered:
+            if err_msg is None and other_err is not None:
+                err_msg = other_err
+                break
+        if err_msg is None:
+            for rank, (other_payload, _, _) in enumerate(gathered):
+                if other_payload != payload:
+                    err_msg = (
+                        f"cross-rank preflight failed on the {axis} axis: this rank has {payload} "
+                        f"but {axis} rank {rank} has {other_payload}; every rank must agree on "
+                        "the contract fingerprint, backend id and num_vocab_tiles before any "
+                        "collective"
+                    )
+                    break
+        if err_msg is None and axis_rewards is not None:
+            for rank, (_, other_rewards, _) in enumerate(gathered):
+                if other_rewards != axis_rewards:
+                    err_msg = (
+                        f"cross-rank preflight failed on the {axis} axis: this rank and "
+                        f"{axis} rank {rank} received unequal rewards vectors"
+                    )
+                    break
+
+    if len(axes) > 1:
+        for _, group in reversed(axes[:-1]):
+            gathered_errs: list[Any] = [None] * dist.get_world_size(group=group)
+            dist.all_gather_object(gathered_errs, err_msg, group=group)
+            if err_msg is None:
+                for other_err in gathered_errs:
+                    if other_err is not None:
+                        err_msg = other_err
+                        break
+
+    if local_error is not None:
+        raise local_error
+    if err_msg is not None:
+        raise LossContractError(err_msg)
 
 
 def _gather_global_rewards(
@@ -253,7 +340,9 @@ def _assemble_cp_tokens(
     Each CP rank holds ``[local_num_sequences, local_seq_len, ...]``; this
     function gathers detached slices in CP-rank order and keeps the local rank's
     slice live in autograd so backward gradients flow straight to the local shard
-    with fixed global token order.
+    with fixed global token order. Shared parameter gradients across CP/DP
+    ranks must therefore be SUM-reduced (or the loss scaled by the averaging
+    group size before ``backward()`` if an engine averages across those ranks).
     """
 
     sharding = contract.sharding
@@ -379,31 +468,81 @@ class DistributedGRPOLossOp:
         num_vocab_tiles: int = DEFAULT_NUM_VOCAB_TILES,
         validate: bool = True,
     ) -> GRPOLossResult:
+        """Compute globally normalized deterministic GRPO loss over TP/DP/CP shards.
+
+        Peer DP and CP shards are assembled as detached constants while keeping
+        only this rank's local shard live in autograd. ``result.loss.backward()``
+        therefore yields exact local per-token/per-logits gradients on each
+        rank, so shared parameter gradients across CP and DP ranks must be
+        SUM-reduced (or scaled by the averaging group size before ``backward()``
+        if an engine averages across those ranks).
+        """
         if not isinstance(contract, GRPOLossContract):
             raise LossContractError("contract must be a GRPOLossContract")
-        _validate_invocation(
-            policy_local_logits,
-            ref_local_logits,
-            action_ids,
-            old_logps,
-            rewards,
-            contract,
-            dp_group,
-            cp_group,
-        )
+        _validate_groups(contract, dp_group, cp_group, tp_group)
         sharding = contract.sharding
         objective = contract.objective
-        if validate:
-            _preflight_cross_rank_agreement(contract, dp_group, cp_group, tp_group, num_vocab_tiles)
+        mesh_axes = _active_mesh_axes(contract, dp_group, cp_group, tp_group)
 
-        logp_policy, _ = self._logprob.apply(
-            policy_local_logits,
-            action_ids,
-            contract=contract.logprob,
-            tp_group=tp_group,
-            num_vocab_tiles=num_vocab_tiles,
-            validate=validate,
-        )
+        local_error: LossContractError | None = None
+        try:
+            _validate_tensors(
+                policy_local_logits,
+                ref_local_logits,
+                action_ids,
+                old_logps,
+                rewards,
+                contract,
+            )
+        except LossContractError as exc:
+            local_error = exc
+
+        rewards_bits: tuple[int, ...] | None = None
+        if (
+            local_error is None
+            and validate
+            and (sharding.cp_world_size > 1 or contract.logprob.sharding.tp_world_size > 1)
+        ):
+            rewards_bits = tuple(
+                rewards.detach().float().cpu().contiguous().view(torch.int32).tolist()
+            )
+
+        if validate:
+            _preflight_cross_rank_agreement(
+                contract,
+                dp_group,
+                cp_group,
+                tp_group,
+                num_vocab_tiles,
+                local_error=local_error,
+                rewards_bits=rewards_bits,
+            )
+        elif local_error is not None:
+            raise local_error
+
+        if validate and (sharding.dp_world_size > 1 or sharding.cp_world_size > 1):
+            logprob_error: Exception | None = None
+            try:
+                logp_policy, _ = self._logprob.apply(
+                    policy_local_logits,
+                    action_ids,
+                    contract=contract.logprob,
+                    tp_group=tp_group,
+                    num_vocab_tiles=num_vocab_tiles,
+                    validate=validate,
+                )
+            except Exception as exc:
+                logprob_error = exc
+            _propagate_mesh_error(logprob_error, mesh_axes)
+        else:
+            logp_policy, _ = self._logprob.apply(
+                policy_local_logits,
+                action_ids,
+                contract=contract.logprob,
+                tp_group=tp_group,
+                num_vocab_tiles=num_vocab_tiles,
+                validate=validate,
+            )
         active = torch.tensor(
             contract.logprob.mask.active_mask,
             dtype=torch.bool,
@@ -416,15 +555,31 @@ class DistributedGRPOLossOp:
         if ref_local_logits is None:
             kl_terms = torch.zeros_like(logp_policy)
         else:
-            with torch.no_grad():
-                logp_ref, _ = self._logprob.apply(
-                    ref_local_logits,
-                    action_ids,
-                    contract=contract.logprob,
-                    tp_group=tp_group,
-                    num_vocab_tiles=num_vocab_tiles,
-                    validate=False,
-                )
+            if validate and (sharding.dp_world_size > 1 or sharding.cp_world_size > 1):
+                ref_error: Exception | None = None
+                try:
+                    with torch.no_grad():
+                        logp_ref, _ = self._logprob.apply(
+                            ref_local_logits,
+                            action_ids,
+                            contract=contract.logprob,
+                            tp_group=tp_group,
+                            num_vocab_tiles=num_vocab_tiles,
+                            validate=False,
+                        )
+                except Exception as exc:
+                    ref_error = exc
+                _propagate_mesh_error(ref_error, mesh_axes)
+            else:
+                with torch.no_grad():
+                    logp_ref, _ = self._logprob.apply(
+                        ref_local_logits,
+                        action_ids,
+                        contract=contract.logprob,
+                        tp_group=tp_group,
+                        num_vocab_tiles=num_vocab_tiles,
+                        validate=False,
+                    )
             diff = (logp_ref - logp_policy).masked_fill(~active, 0.0)
             if objective.kl_estimator is KLEstimator.K3_UNBIASED:
                 kl_terms = diff.exp() - diff - 1.0
@@ -446,12 +601,16 @@ class DistributedGRPOLossOp:
         clipped = ratio.clamp(clip.lower_bound, clip.upper_bound) * adv_tokens
         policy_terms = (-torch.minimum(unclipped, clipped)).masked_fill(~active, 0.0)
 
-        packed_local = torch.stack((policy_terms, kl_terms), dim=-1).reshape(
-            sharding.local_num_sequences, sharding.local_seq_len, 2
-        )
-        assembled_terms = _assemble_cp_tokens(packed_local, contract, cp_group)
-        assembled_policy = assembled_terms[:, :, _CH_POLICY].reshape(-1)
-        assembled_kl = assembled_terms[:, :, _CH_KL].reshape(-1)
+        if sharding.cp_world_size == 1:
+            assembled_policy = policy_terms.contiguous()
+            assembled_kl = kl_terms.contiguous()
+        else:
+            packed_local = torch.stack((policy_terms, kl_terms), dim=-1).reshape(
+                sharding.local_num_sequences, sharding.local_seq_len, 2
+            )
+            assembled_terms = _assemble_cp_tokens(packed_local, contract, cp_group)
+            assembled_policy = assembled_terms[:, :, _CH_POLICY].contiguous().reshape(-1)
+            assembled_kl = assembled_terms[:, :, _CH_KL].contiguous().reshape(-1)
 
         # Fixed-extent reductions: [local_seqs, padded_seq_len] -> [local_seqs],
         # gathered into [num_sequences] -> scalar, at every DP and CP degree.

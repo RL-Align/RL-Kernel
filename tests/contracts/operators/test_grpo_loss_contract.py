@@ -167,11 +167,17 @@ class TestSequenceOwnership:
             (((0, 3), (4, PADDED_SEQ_LEN)), "contiguous"),
             (((0, 0), (0, PADDED_SEQ_LEN)), "end > start"),
             (((0, 4), (4, PADDED_SEQ_LEN - 1)), "cover padded_seq_len"),
+            (((0, 3, 99), (3, PADDED_SEQ_LEN)), "exactly 2 endpoints"),
+            (((0,), (0, PADDED_SEQ_LEN)), "exactly 2 endpoints"),
         ],
     )
     def test_invalid_token_shard_bounds_rejected(self, token_bounds, match):
         with pytest.raises(LossContractError, match=match):
             _sharding(cp_world_size=2, token_shard_bounds=token_bounds)
+
+    def test_json_list_token_shard_bounds_normalized_to_tuples(self):
+        sharding = _sharding(cp_world_size=2, token_shard_bounds=[[0, 3], [3, PADDED_SEQ_LEN]])
+        assert sharding.token_shard_bounds == ((0, 3), (3, PADDED_SEQ_LEN))
 
 
 class TestGroupBoundaries:

@@ -441,12 +441,22 @@ class LossShardingSpec:
         axis_label: str,
         total_name: str,
     ) -> tuple[tuple[int, int], ...]:
+        bounds_list: list[tuple[int, int]] = []
         try:
-            bounds = tuple((pair[0], pair[1]) for pair in raw)
-        except (TypeError, IndexError, KeyError) as exc:
+            for pair in raw:
+                if isinstance(pair, (str, bytes)):
+                    raise TypeError("partition entry cannot be a string or bytes")
+                items = tuple(pair)
+                if len(items) != 2:
+                    raise LossContractError(
+                        f"{field_name} entries must each contain exactly 2 endpoints; got {pair!r}"
+                    )
+                bounds_list.append((items[0], items[1]))
+        except TypeError as exc:
             raise LossContractError(
                 f"{field_name} must be an iterable of (start, end) integer pairs"
             ) from exc
+        bounds = tuple(bounds_list)
         if len(bounds) != world_size:
             raise LossContractError(
                 f"{field_name} must declare exactly one (start, end) pair per {axis_label}; "

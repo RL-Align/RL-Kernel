@@ -109,8 +109,15 @@ class NativeGRPOLossOp:
 
         ``sample_advantages`` is per-sequence and is broadcast to per-token here.
         The ratio and KL come from the fused ratio/KL op; gradients flow into
-        ``policy_logits``.
+        ``policy_logits``. When ``sp_group`` is provided, ``loss`` is globally
+        normalized over active tokens across ``sp_group`` while keeping only the
+        local shard live in autograd; ``backward()`` produces exact local
+        per-token gradients, so shared parameter gradients across ``sp_group``
+        must be SUM-reduced (or ``loss`` scaled by ``sp_world_size`` before
+        ``backward()`` if an engine averages across SP ranks).
         """
+        if sp_group is None and token_shard_bounds is not None:
+            raise ValueError("token_shard_bounds requires a non-None sp_group")
         ratio, kl_terms = self._ratio_kl(
             policy_logits, ref_logits, action_ids, completion_mask, old_logps
         )
