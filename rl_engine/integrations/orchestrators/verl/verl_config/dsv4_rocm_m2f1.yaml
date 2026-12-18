@@ -16,7 +16,7 @@ actor_rollout_ref:
       clip_grad: 1.0
       optimizer: adam
       betas: [0.9, 0.999]
-      lr_decay_style: constant
+      lr_decay_style: linear
       total_training_steps: ${trainer.total_training_steps}
     megatron:
       tensor_model_parallel_size: 1
