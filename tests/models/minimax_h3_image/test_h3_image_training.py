@@ -60,7 +60,10 @@ class _Toy:
         times = inputs.unique_timesteps.cpu()[inputs.timestep_indices.cpu()][layout.image_indices]
         pos = layout.position_ids[layout.image_indices].float().sum(-1)
         text = inputs.prompt_embeds.float().cpu()[:, :, : ph.HEAD_WIDTH].mean(1, keepdim=True)
-        mix = rows @ head.weight[:, : ph.HEAD_WIDTH].t()
+        # elementwise only, so each output row is a function of its own input row on any host: a
+        # BLAS GEMM's per-row result can depend on the number of rows and the CPU's kernel path
+        w = head.weight[:2, : ph.HEAD_WIDTH]
+        mix = rows * w[0] + rows.roll(1, -1) * w[1]
         out = torch.tanh(rows) + mix + text + head.bias + (times + 1e-3 * pos)[None, :, None]
         return out.to(inputs.image_rows.device)
 
