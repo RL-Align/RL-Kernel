@@ -218,6 +218,52 @@ def test_strided_slot_indices_equal_dense_indices():
         assert torch.equal(_bits(got), _bits(want))
 
 
+def _strided_slots(slots):
+    """The slots as a column of a scheduler-style ``[B, 2]`` table (stride 2)."""
+    table = torch.zeros(slots.shape[0], 2, dtype=slots.dtype, device=slots.device)
+    table[:, 0] = slots
+    table[:, 1] = 7  # never read: a kernel that ignores the stride would pick these up
+    view = table[:, 0]
+    assert not view.is_contiguous()
+    return view
+
+
+def test_noncontiguous_slot_indices_name_the_same_slots():
+    x, w, state, b, slots, cu = _case([7, 0, 33, 5], channels=130, blocks=8, bias=True)
+    y, s = _run(x, w, state, b, slots, cu)
+    y2, s2 = _run(x, w, state, b, _strided_slots(slots), cu)
+    assert torch.equal(_bits(y), _bits(y2))
+    assert torch.equal(_bits(s), _bits(s2))
+
+
+def test_noncontiguous_slot_indices_and_output_gradient_keep_backward_bits():
+    x, w, state, b, slots, cu = _case(
+        [7, 0, 33, 5], channels=130, blocks=8, dtype=torch.float32, w_dtype=torch.float32, bias=True
+    )
+
+    def grads(slot_view, gy, gs):
+        leaves = [t.detach().clone().requires_grad_(True) for t in (x, w, state, b)]
+        y, s = _run(*leaves, slot_view, cu)
+        return torch.autograd.grad((y, s), leaves, grad_outputs=(gy, gs))
+
+    gy = torch.randn(x.shape, device=DEV)
+    gs = torch.randn(state.shape, device=DEV)
+    want = grads(slots, gy, gs)
+    # a transposed copy has the right values but unit stride along tokens
+    gy_t = gy.t().contiguous().t()
+    assert not gy_t.is_contiguous()
+    gs_t = gs.transpose(1, 2).contiguous().transpose(1, 2)
+    assert not gs_t.is_contiguous()
+    for slot_view, g_y, g_s in (
+        (_strided_slots(slots), gy, gs),
+        (slots, gy_t, gs_t),
+        (_strided_slots(slots), gy_t, gs_t),
+    ):
+        got = grads(slot_view, g_y, g_s)
+        for a, c in zip(want, got):
+            assert torch.equal(_bits(a), _bits(c))
+
+
 def test_rejects_bad_inputs():
     x, w, state, b, slots, cu = _case([2, 2])
     with pytest.raises(ValueError):
