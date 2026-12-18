@@ -555,6 +555,10 @@ class CausalConv1dSequenceFunction(torch.autograd.Function):
         grid_c = triton.cdiv(channels, BLOCK_C)
         if grad_y is None:
             grad_y = torch.zeros_like(x)
+        else:
+            # The kernel indexes channels with unit stride; only the token
+            # stride is passed.
+            grad_y = grad_y.contiguous()
         dacc = torch.zeros((tokens, channels), device=x.device, dtype=torch.float32)
         dweight_part = torch.zeros(
             (n_tiles, channels * width), device=x.device, dtype=torch.float32
