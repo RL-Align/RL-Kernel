@@ -433,7 +433,7 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
             ep_size=mpu.get_expert_model_parallel_world_size(),
             version=self.rlk_weight_version,
         )
-        from .m2f1 import enabled, write_receipt
+        from .m2f1 import enabled, recording, write_receipt
 
         if enabled() and torch.distributed.get_rank() == 0:
             write_receipt(
@@ -444,13 +444,21 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
                     checkpoint=self._rlk_checkpoint_identity,
                 ),
             )
-        return (
-            weight_stream(
-                tensors,
-                manifest=manifest,
-                version=self.rlk_weight_version,
-                checkpoint=self._rlk_checkpoint_identity,
-                device=next(iter(state.values())).device,
-            ),
-            None,
+        stream = weight_stream(
+            tensors,
+            manifest=manifest,
+            version=self.rlk_weight_version,
+            checkpoint=self._rlk_checkpoint_identity,
+            device=next(iter(state.values())).device,
         )
+        if not recording():
+            return stream, None
+
+        def phase_until_exhausted():
+            # The export is a lazy stream: the phase ends when the consumer has read all of it.
+            try:
+                yield from stream
+            finally:
+                self._rlk_phase("actor_idle")
+
+        return phase_until_exhausted(), None
