@@ -32,9 +32,11 @@ from rl_engine.validation.fixtures.qwen3_6_checkpoint import (
     DiagnosticTopologySpec,
     FixtureError,
     check_bool,
+    check_dtype,
     check_fields,
     check_shape,
     check_shard_digest,
+    expected_safetensors_dtype,
     expected_shapes,
     has_record,
     nonempty_text,
@@ -282,6 +284,7 @@ def build(
     config = spec.slice_config(read_json(root / "config.json"), layers=layers)
     layer_types = spec.layer_types[:layers]
     expected = expected_shapes(config, layer_types, include_visual=include_visual)
+    expected_dtype = expected_safetensors_dtype(config)
     config_fingerprint = dict(spec.config_fingerprint)
     if include_visual:
         config_fingerprint["vision_config"] = config["vision_config"]
@@ -306,9 +309,9 @@ def build(
                             raise FixtureError(
                                 f"{filename}: index references missing tensor {name}"
                             )
-                        check_shape(
-                            name, tuple(handle.get_slice(name).get_shape()), expected[name], path
-                        )
+                        tensor_slice = handle.get_slice(name)
+                        check_shape(name, tuple(tensor_slice.get_shape()), expected[name], path)
+                        check_dtype(name, tensor_slice.get_dtype(), expected_dtype, path)
                         tensors[name] = handle.get_tensor(name)
             save_file(tensors, stage / WEIGHTS_FILE, metadata={"format": "pt"})
             write_json(stage / "config.json", config)
@@ -368,7 +371,7 @@ def load(model_dir: Path | str, *, verify_weights: bool = False) -> dict[str, An
 
     weights = model_dir / WEIGHTS_FILE
     expected = expected_shapes(config, record.layer_types, include_visual=record.include_visual)
-    verify_header(weights, expected)
+    verify_header(weights, expected, expected_dtype=expected_safetensors_dtype(config))
     if len(expected) != record.tensors:
         raise FixtureError(f"{weights}: tensor count differs from {RECORD}")
     if _tensor_names_sha256(list(expected)) != record.tensor_names_sha256:

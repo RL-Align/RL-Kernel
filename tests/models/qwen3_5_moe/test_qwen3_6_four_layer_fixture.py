@@ -447,6 +447,61 @@ def test_load_rejects_invalid_header_even_with_matching_record(
 
 
 @pytest.mark.parametrize(
+    ("wrong_dtype", "actual_label"),
+    [(torch.float32, "F32"), (torch.float16, "F16")],
+)
+def test_load_rejects_wrong_tensor_dtype_even_with_matching_record(
+    checkpoint: tuple[Path, Path],
+    tmp_path: Path,
+    wrong_dtype: torch.dtype,
+    actual_label: str,
+) -> None:
+    root, manifest = checkpoint
+    out = tmp_path / "slice"
+    record = fixture.build(root, out, manifest, include_visual=True)
+    weights = out / "model.safetensors"
+    tensors = load_file(weights)
+    target_name = f"{LM}layers.0.linear_attn.in_proj_z.weight"
+    tensors[target_name] = tensors[target_name].to(wrong_dtype)
+    save_file(tensors, weights, metadata={"format": "pt"})
+    record["model_safetensors_sha256"] = fixture.sha256_file(weights)
+    _write(out / fixture.RECORD, record)
+
+    match = rf"{target_name} dtype {actual_label}; expected BF16"
+    with pytest.raises(fixture.FixtureError, match=match):
+        fixture.load(out, verify_weights=False)
+    with pytest.raises(fixture.FixtureError, match=match):
+        fixture.load(out, verify_weights=True)
+
+
+def test_build_refuses_source_tensor_with_wrong_dtype(
+    checkpoint: tuple[Path, Path], tmp_path: Path
+) -> None:
+    source, original_manifest = checkpoint
+    root = tmp_path / "source"
+    shutil.copytree(source, root)
+    manifest = _read(original_manifest)
+    weight_map = _read(root / "model.safetensors.index.json")["weight_map"]
+    target_name = f"{LM}layers.0.linear_attn.in_proj_z.weight"
+    shard_name = weight_map[target_name]
+    shard_path = root / shard_name
+    shard_tensors = load_file(shard_path)
+    shard_tensors[target_name] = shard_tensors[target_name].to(torch.float32)
+    save_file(shard_tensors, shard_path, metadata={"format": "pt"})
+    for shard_entry in manifest["model_identity"]["weight_snapshot"]["shards"]:
+        if shard_entry["filename"] == shard_name:
+            shard_entry["sha256"] = fixture.sha256_file(shard_path)
+            shard_entry["size_bytes"] = shard_path.stat().st_size
+    manifest_path = tmp_path / "manifest.json"
+    _write(manifest_path, manifest)
+
+    out = tmp_path / "slice"
+    with pytest.raises(fixture.FixtureError, match=rf"{target_name} dtype F32; expected BF16"):
+        fixture.build(root, out, manifest_path)
+    assert not out.exists()
+
+
+@pytest.mark.parametrize(
     ("invalid", "match"),
     [
         ("index", "index sha256"),

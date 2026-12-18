@@ -28,6 +28,12 @@ RECORD = "fixture.json"
 _OFFICIAL_MODEL = "Qwen/Qwen3.6-35B-A3B"
 ARCHITECTURE = "Qwen3_5MoeForConditionalGeneration"
 WEIGHTS_FILE = "model.safetensors"
+_SAFETENSORS_DTYPES = {
+    "bfloat16": "BF16",
+    "float16": "F16",
+    "float32": "F32",
+}
+_VALID_SAFETENSORS_DTYPES = frozenset(_SAFETENSORS_DTYPES.values())
 ROPE_FIELDS = {
     "rope_theta",
     "rope_type",
@@ -398,14 +404,42 @@ def check_shape(name: str, actual: Shape, expected: Shape, location: Path) -> No
         raise FixtureError(f"{location}: tensor {name} shape {actual}; expected {expected}")
 
 
-def verify_header(path: Path, expected: Mapping[str, Shape]) -> None:
+def _require_valid_safetensors_dtype(expected_dtype: str) -> None:
+    if not isinstance(expected_dtype, str) or expected_dtype not in _VALID_SAFETENSORS_DTYPES:
+        raise FixtureError(
+            f"Unsupported expected safetensors dtype: {expected_dtype!r}; "
+            f"expected one of {sorted(_VALID_SAFETENSORS_DTYPES)}"
+        )
+
+
+def expected_safetensors_dtype(config: Mapping[str, Any]) -> str:
+    text = require_object(config.get("text_config"), "checkpoint config text_config")
+    dtype = text.get("dtype")
+    if not isinstance(dtype, str) or dtype not in _SAFETENSORS_DTYPES:
+        raise FixtureError(
+            f"Unsupported or missing checkpoint text_config.dtype: {dtype!r}; "
+            f"expected one of {sorted(_SAFETENSORS_DTYPES)}"
+        )
+    return _SAFETENSORS_DTYPES[dtype]
+
+
+def check_dtype(name: str, actual: str, expected: str, location: Path) -> None:
+    _require_valid_safetensors_dtype(expected)
+    if actual != expected:
+        raise FixtureError(f"{location}: tensor {name} dtype {actual}; expected {expected}")
+
+
+def verify_header(path: Path, expected: Mapping[str, Shape], expected_dtype: str = "BF16") -> None:
     from safetensors import SafetensorError, safe_open
 
+    _require_valid_safetensors_dtype(expected_dtype)
     try:
         with safe_open(path, framework="pt", device="cpu") as handle:
             _check_tensor_names(set(handle.keys()), expected, path)
             for name, shape in expected.items():
-                check_shape(name, tuple(handle.get_slice(name).get_shape()), shape, path)
+                tensor_slice = handle.get_slice(name)
+                check_shape(name, tuple(tensor_slice.get_shape()), shape, path)
+                check_dtype(name, tensor_slice.get_dtype(), expected_dtype, path)
     except (OSError, SafetensorError) as error:
         raise FixtureError(f"Cannot read weight header {path}: {error}") from error
 
@@ -433,6 +467,7 @@ def reject_if_diagnostic_fixture(
         include_visual=True,
         mtp_layers=spec.config_fingerprint["mtp_num_hidden_layers"],
     )
+    expected_dtype = expected_safetensors_dtype(config)
 
     snapshot = spec.weight_snapshot
     pinned = pinned_shards(snapshot) if verify_weights else None
@@ -449,7 +484,7 @@ def reject_if_diagnostic_fixture(
         for name, filename in weight_map.items():
             shards[require_file_name(filename)][name] = expected[name]
         for filename, tensors in shards.items():
-            verify_header(model_dir / filename, tensors)
+            verify_header(model_dir / filename, tensors, expected_dtype=expected_dtype)
         if pinned is not None:
             if shards.keys() != pinned.keys():
                 raise FixtureError(f"{index}: shard inventory differs from the manifest")
@@ -457,7 +492,7 @@ def reject_if_diagnostic_fixture(
                 check_shard_digest(model_dir / filename, digest)
         if not weights.exists() and not weights.is_symlink():
             return
-    verify_header(weights, expected)
+    verify_header(weights, expected, expected_dtype=expected_dtype)
     if pinned is not None:
         if pinned.keys() != {WEIGHTS_FILE}:
             raise FixtureError(f"{weights}: single-file weights differ from the sharded manifest")
