@@ -82,8 +82,10 @@ moved the result within FP32 rounding. The score tree, the max, `exp`, the divis
 
 ## CUDA kernels
 
-A canonicalize kernel (one CTA per token) sorts the row in shared memory with a bitonic
-network and counts the valid ids. In paged mode it then maps the sorted logical ids to
+A canonicalize kernel (one CTA per token) sorts the row and counts the valid ids. For
+`K <= 4096` it uses a CUB block radix sort over only the bits of the row's largest id (padding
+gets the sentinel `max_id + 1`); wider rows use a bitonic network in shared memory. Any
+correct sort gives the same sorted row. In paged mode it then maps the sorted logical ids to
 physical rows. The count stays on the device, and every later kernel reads it there, so no
 length crosses to the host.
 

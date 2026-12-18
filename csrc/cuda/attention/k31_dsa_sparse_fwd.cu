@@ -15,8 +15,9 @@
 //   lse [T, H]         fp32 (m + log(denom), the value the item 18 backward consumes)
 //
 // Step 0 (canonicalize kernel, one CTA per token): the valid ids of the row are sorted
-// ascending (bitonic sort in shared memory, repeats kept), padding last, and n = the valid
-// count is stored. Paged mode maps every sorted logical id to its physical row. The slot
+// ascending (repeats kept), padding last, and n = the valid count is stored. K <= 4096 uses a
+// CUB block radix sort over only the bits the row's largest id needs; wider rows use a
+// bitonic network in shared memory (any sort gives the same sorted row). Paged mode maps every sorted logical id to its physical row. The slot
 // tree of the row has L = max(32, next_pow2(n)) leaves; slots n..L-1 are +0 padding and
 // slots past L are never touched, so short contexts skip the padding work.
 //
@@ -51,6 +52,7 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cub/block/block_radix_sort.cuh>
 #include <torch/extension.h>
 
 #include <algorithm>
@@ -181,6 +183,103 @@ k31_dsa_canon_kernel(const int32_t* __restrict__ idx, int32_t* __restrict__ cano
     crow[pos] = out;
   }
   if (tid == 0) nvalid[t] = n;
+}
+
+// Same output as k31_dsa_canon_kernel for K <= 256 * ITEMS. Padding gets the sentinel
+// max_id + 1, so the radix sort only runs over the bits of the row's largest id (14 bits
+// for an 8192-key table) instead of 32.
+template <int ITEMS>
+__global__ void __launch_bounds__(kThreads)
+k31_dsa_canon_radix_kernel(const int32_t* __restrict__ idx, int32_t* __restrict__ canon,
+                           int32_t* __restrict__ nvalid, CParams P) {
+  using Sort = cub::BlockRadixSort<uint32_t, kThreads, ITEMS>;
+  __shared__ typename Sort::TempStorage tmp;
+  __shared__ int count;
+  __shared__ unsigned int max_id;
+  const int64_t t = blockIdx.x;
+  const int tid = threadIdx.x;
+  int64_t r = 0;
+  bool r_ok = true;
+  if (P.bt != nullptr) {
+    r = P.req[t];
+    r_ok = r >= 0 && r < P.nreq;
+  }
+  if (tid == 0) {
+    count = 0;
+    max_id = 0;
+  }
+  __syncthreads();
+  constexpr uint32_t kPad = 0xFFFFFFFFu;
+  uint32_t keys[ITEMS];
+  int local = 0;
+  uint32_t local_max = 0;
+  const int32_t* irow = idx + t * P.K;
+#pragma unroll
+  for (int j = 0; j < ITEMS; ++j) {
+    const int i = tid + j * kThreads;
+    uint32_t key = kPad;
+    if (i < P.K) {
+      const int32_t raw = irow[i];
+      bool ok = raw >= 0;
+      if (ok) ok = P.bt != nullptr ? (r_ok && paged_row(P, r, raw) >= 0)
+                                   : static_cast<int64_t>(raw) < P.S;
+      if (ok) {
+        key = static_cast<uint32_t>(raw);
+        local_max = max(local_max, key);
+        ++local;
+      }
+    }
+    keys[j] = key;
+  }
+  if (local) {
+    atomicAdd(&count, local);  // integer count and max: order free
+    atomicMax(&max_id, local_max);
+  }
+  __syncthreads();
+  const int n = count;
+  if (n > 0) {
+    const uint32_t sentinel = max_id + 1u;  // ids <= INT32_MAX, so no overflow
+    const int end_bit = 32 - __clz(static_cast<int>(sentinel));
+#pragma unroll
+    for (int j = 0; j < ITEMS; ++j) keys[j] = keys[j] == kPad ? sentinel : keys[j];
+    Sort(tmp).Sort(keys, 0, end_bit);  // blocked result: thread tid holds tid * ITEMS + j
+  }
+  int32_t* crow = canon + t * P.kpad;
+#pragma unroll
+  for (int j = 0; j < ITEMS; ++j) {
+    const int pos = tid * ITEMS + j;
+    if (pos < P.kpad) {
+      int32_t out = -1;
+      if (pos < n) {
+        out = P.bt != nullptr ? paged_row(P, r, keys[j]) : static_cast<int32_t>(keys[j]);
+      }
+      crow[pos] = out;
+    }
+  }
+  for (int pos = kThreads * ITEMS + tid; pos < P.kpad; pos += kThreads) crow[pos] = -1;
+  if (tid == 0) nvalid[t] = n;
+}
+
+template <int ITEMS>
+void launch_canon_radix(const int32_t* idx, int32_t* canon, int32_t* nvalid, const CParams& C,
+                        cudaStream_t stream) {
+  k31_dsa_canon_radix_kernel<ITEMS><<<static_cast<unsigned>(C.T), kThreads, 0, stream>>>(
+      idx, canon, nvalid, C);
+}
+
+void launch_canon(const int32_t* idx, int32_t* canon, int32_t* nvalid, const CParams& C,
+                  cudaStream_t stream) {
+  switch (std::max(1, C.nsort / kThreads)) {
+    case 1: launch_canon_radix<1>(idx, canon, nvalid, C, stream); break;
+    case 2: launch_canon_radix<2>(idx, canon, nvalid, C, stream); break;
+    case 4: launch_canon_radix<4>(idx, canon, nvalid, C, stream); break;
+    case 8: launch_canon_radix<8>(idx, canon, nvalid, C, stream); break;
+    case 16: launch_canon_radix<16>(idx, canon, nvalid, C, stream); break;
+    default:  // K > 4096: bitonic network in dynamic shared memory
+      k31_dsa_canon_kernel<<<static_cast<unsigned>(C.T), kThreads, sizeof(uint32_t) * C.nsort,
+                             stream>>>(idx, canon, nvalid, C);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 // ------------------------------------------------------------------------------------
@@ -1078,9 +1177,7 @@ std::vector<torch::Tensor> k31_dsa_sparse_fwd(
   int32_t* canon = reinterpret_cast<int32_t*>(base + W.canon);
   int32_t* nvalid = reinterpret_cast<int32_t*>(base + W.nvalid);
 
-  k31_dsa_canon_kernel<<<static_cast<unsigned>(P.T), kThreads, sizeof(uint32_t) * nsort, stream>>>(
-      idx.data_ptr<int32_t>(), canon, nvalid, C);
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  launch_canon(idx.data_ptr<int32_t>(), canon, nvalid, C, stream);
   switch (q.scalar_type()) {
     case torch::kBFloat16:
       dispatch_j<__nv_bfloat16>(J, grouped, q, k, v, canon, nvalid, o, lse, P, base, W, sms, stream);
