@@ -308,12 +308,13 @@ def test_manifest_field_validation():
         FixedInputProbability(definition="log_softmax_full_vocab")
     with pytest.raises(FixedInputError, match="tp"):
         FixedInputParallelLayout(tp=0)
-    with pytest.raises(FixedInputError, match="experiment_id"):
-        FixedInputManifest(
-            identity=identity,
-            experiment_id="nested/path",
-            model=FixedInputModel(model_id="m", checkpoint_digest="d"),
-        )
+    for bad_id in (".", "..", "nested/path", "nested\\path"):
+        with pytest.raises(FixedInputError, match="experiment_id"):
+            FixedInputManifest(
+                identity=identity,
+                experiment_id=bad_id,
+                model=FixedInputModel(model_id="m", checkpoint_digest="d"),
+            )
 
 
 def test_vocab_contract_resolve_and_compatibility() -> None:
@@ -351,9 +352,12 @@ def test_model_vocab_contract_validation() -> None:
     unset_model = FixedInputModel(model_id="m", checkpoint_digest="d")
     assert unset_model.vocab_contract is None
 
-    partial_model = FixedInputModel(model_id="m", checkpoint_digest="d", real_vocab_size=128)
+    # Half-set vocab fields are rejected at construction time, aligned with the
+    # vocab_contract property contract enforced below.
     with pytest.raises(FixedInputError, match="must both be set"):
-        _ = partial_model.vocab_contract
+        FixedInputModel(model_id="m", checkpoint_digest="d", real_vocab_size=128)
+    with pytest.raises(FixedInputError, match="must both be set"):
+        FixedInputModel(model_id="m", checkpoint_digest="d", padded_vocab_size=128)
 
     for bad_value in (True, False, 0, -1, "151936"):
         with pytest.raises(FixedInputError, match="real_vocab_size"):
