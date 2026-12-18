@@ -34,6 +34,33 @@ def test_qwen3_6_partial_rope_dispatch_is_separate_from_full_rope(monkeypatch):
     )
 
 
+def test_fixed_slot_combine_dispatch_and_fallback(monkeypatch):
+    """Prefer the shared kernel on CUDA and ROCm. CPU must work without Triton."""
+    from rl_engine.reference.moe.fixed_slot_combine import PyTorchFixedSlotCombineOp
+
+    registry = KernelRegistry()
+    reference = registry.get_op("fixed_slot_combine", device="cpu")
+    assert isinstance(reference, PyTorchFixedSlotCombineOp)
+    for platform in ("cuda", "rocm"):
+        assert registry._priority_map[platform]["fixed_slot_combine"] == [
+            OpBackend.TRITON_FIXED_SLOT_COMBINE,
+            OpBackend.PYTORCH_FIXED_SLOT_COMBINE,
+        ]
+    assert registry._priority_map["musa"]["fixed_slot_combine"] == [
+        OpBackend.PYTORCH_FIXED_SLOT_COMBINE
+    ]
+
+    original = registry._load_backend
+
+    def without_triton(backend):
+        if backend is OpBackend.TRITON_FIXED_SLOT_COMBINE:
+            return None
+        return original(backend)
+
+    monkeypatch.setattr(registry, "_load_backend", without_triton)
+    assert registry.get_op("fixed_slot_combine", device="cuda:0") is reference
+
+
 def test_rocm_attention_defaults_to_flash_attention(monkeypatch):
     monkeypatch.delenv("RL_KERNEL_ROCM_ATTN_BACKEND", raising=False)
 
