@@ -270,6 +270,26 @@ def test_semantic_handle_uses_operator_bridge_and_exposes_instance_provenance():
     assert handle.provenance["backend_id"] == first.backend_id
 
 
+def test_semantic_handle_rejects_meta_tensor_before_dispatching():
+    handle = SemanticOperatorHandle(
+        target="training",
+        semantic_op="attention",
+        backend_id="rlkernel.attention.deterministic.v1",
+    )
+
+    with pytest.raises(RuntimeError, match="meta tensor"):
+        handle.get(
+            torch.empty(1, 1, 1, 8, device="meta"),
+            topology={
+                "world_size": 1,
+                "tensor_parallel_size": 1,
+                "context_parallel_size": 1,
+            },
+        )
+
+    assert handle.provenance is None
+
+
 def test_plan_environment_is_shared_by_both_framework_installers(monkeypatch, tmp_path):
     for variable in (
         "RL_KERNEL_ATTENTION_CASE",

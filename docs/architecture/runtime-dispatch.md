@@ -83,10 +83,11 @@ default linear logp backend when the extension is built on Hopper.
 
 ## Platform Identity
 
-A device name is a request, not a fact. ROCm and MUSA expose their devices under the
-CUDA-shaped `torch.cuda` API, so the registry asks `resolve_device_type` in
-`rl_engine/platforms/device.py` before choosing a priority list: on those runtimes a request
-for `cuda` resolves to `rocm` or `musa` and can never select an NVIDIA backend.
+A device name is a request, not a fact. ROCm, MUSA and Ascend NPU (through `transfer_to_npu`)
+can expose their devices under the CUDA-shaped `torch.cuda` API, so the registry asks
+`resolve_device_type` in `rl_engine/platforms/device.py` before choosing a priority list: on
+those runtimes a request for `cuda` resolves to `rocm`, `musa` or `npu` and can never select an
+NVIDIA backend.
 `resolve_device_type` answers what the request means, so a ROCm wheel resolves to `rocm` even
 when no device is visible; `runtime_device_type` and `device_ctx` report the executable
 hardware, so such a headless ROCm build still reports `cpu`. On a machine without such a
@@ -115,11 +116,16 @@ falling back.
 For these four dimensions a request must name a concrete value; only a descriptor may declare
 the `*`/`any` wildcard. In `OperatorRequirements` the new dimensions are keyword-only, so
 `schema_version` stays the fifth positional argument; `OperatorBackendDescriptor` keeps
-`schema_version` in its thirteenth position. Both records are at schema `v2`; the older
-`device` and `dtype` requirements are unchanged. No shipped descriptor declares these
-dimensions yet: declarations belong with the adapter work that qualifies a phase, state dtype,
-gradient or numerical profile for a specific backend, so until then a request that constrains
-one fails loudly.
+`schema_version` in its thirteenth position. Both records keep schema `v1`: the added
+dimensions are optional keyword-only fields whose defaults mean "not constrained" on a request
+and "not declared" on a descriptor. Unset dimensions are omitted from serialized records, so
+records and undeclared descriptors keep their previous payload and descriptor fingerprint;
+descriptors that declare a capability necessarily change fingerprint because their declared
+identity changed. The shipped deterministic selected-logprob descriptors and the CPU smoke
+fixtures declare the `decode` and `training` phases, the `float32`/`bfloat16`/`float16` state
+dtypes, gradient support, and their algorithm profile. The unresolved runtime-native
+descriptors and the attention/ffn descriptors carry no declaration yet, so a request that
+constrains one of these dimensions for them fails loudly rather than assuming support.
 
 ## Relevant Files
 

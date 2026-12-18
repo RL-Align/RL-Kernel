@@ -127,7 +127,16 @@ class OperatorRequirements(_JsonRecord):
     state_dtype: Optional[str] = field(default=None, kw_only=True)
     gradient: Optional[bool] = field(default=None, kw_only=True)
     numerical_profile: Optional[str] = field(default=None, kw_only=True)
-    schema_version: str = "rlkernel.semantic_operator.requirements.v2"
+    schema_version: str = "rlkernel.semantic_operator.requirements.v1"
+
+    def to_dict(self) -> dict[str, Any]:
+        result = super().to_dict()
+        for name in ("phase", "state_dtype", "gradient", "numerical_profile"):
+            if getattr(self, name) is None:
+                # Unset dimensions are omitted so v1 records written before
+                # task 50 keep their exact serialized shape.
+                result.pop(name)
+        return result
 
     def __post_init__(self) -> None:
         normalized = (
@@ -204,7 +213,7 @@ class OperatorBackendDescriptor(_JsonRecord):
     supported_state_dtypes: frozenset[str] = field(default_factory=frozenset, kw_only=True)
     supports_gradients: Optional[bool] = field(default=None, kw_only=True)
     numerical_profiles: frozenset[str] = field(default_factory=frozenset, kw_only=True)
-    schema_version: str = "rlkernel.semantic_operator.backend_descriptor.v2"
+    schema_version: str = "rlkernel.semantic_operator.backend_descriptor.v1"
 
     def __post_init__(self) -> None:
         values: dict[str, Any] = {
@@ -273,6 +282,13 @@ class OperatorBackendDescriptor(_JsonRecord):
     def to_dict(self, *, include_descriptor_fingerprint: bool = True) -> dict[str, Any]:
         result = super().to_dict()
         result["implementation_class_or_factory"] = self.implementation_reference
+        for name in ("supported_phases", "supported_state_dtypes", "numerical_profiles"):
+            if not getattr(self, name):
+                # Undeclared dimensions are omitted so v1 descriptors that do
+                # not use the task 50 fields keep their prior fingerprint.
+                result.pop(name)
+        if self.supports_gradients is None:
+            result.pop("supports_gradients")
         if include_descriptor_fingerprint:
             result["descriptor_fingerprint"] = self.descriptor_fingerprint
         return result
