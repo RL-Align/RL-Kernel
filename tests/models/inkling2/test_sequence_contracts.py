@@ -1,13 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """INK-23, INK-34 and INK-71 sequence contract tests."""
 
+from collections import Counter
+
 import pytest
 import torch
 
+from rl_engine.models.inkling2.loop_schedule import inkling2_mini_visits
 from rl_engine.models.inkling2.sequence_contracts import (
     ChunkRange,
     LongContextPlan,
     SequenceContractError,
+    backward_recompute_order,
     build_recompute_schedule,
     causal_position_mask,
     chunked_prefill_ranges,
@@ -75,18 +79,51 @@ def test_recompute_preserves_forward_and_backward():
         torch.testing.assert_close(left, right)
 
 
-def test_three_pass_schedule_has_stable_logical_visit_ids():
-    schedule = build_recompute_schedule(2, repeated_passes=3)
+def test_recompute_schedule_matches_the_released_loop_schedule():
+    """INK-23: only core layers 6-17 repeat; prelude 0-5 and coda 18-23 run once."""
+    schedule = build_recompute_schedule()
+    visits = inkling2_mini_visits()
+    assert len(schedule) == len(visits) == 48
+    for entry, visit in zip(schedule, visits, strict=True):
+        assert (entry.physical_layer, entry.pass_index, entry.logical_visit, entry.phase) == (
+            visit.physical_layer,
+            visit.pass_index,
+            visit.logical_index,
+            visit.phase,
+        )
+    counts = Counter(entry.physical_layer for entry in schedule)
+    assert {layer: counts[layer] for layer in range(24)} == {
+        layer: 3 if 6 <= layer < 18 else 1 for layer in range(24)
+    }
+    assert [entry.physical_layer for entry in schedule[:8]] == [0, 1, 2, 3, 4, 5, 6, 7]
+    assert schedule[18].physical_layer == 6 and schedule[18].pass_index == 1
+    assert [entry.physical_layer for entry in schedule[-6:]] == list(range(18, 24))
+    assert all(entry.pass_index is None for entry in schedule[:6] + schedule[-6:])
+
+
+def test_recompute_schedule_small_loop_and_backward_order():
+    schedule = build_recompute_schedule(
+        prelude_layers=1, core_layers=2, coda_layers=1, repeated_passes=3
+    )
     assert [
         (entry.physical_layer, entry.pass_index, entry.logical_visit) for entry in schedule
     ] == [
-        (0, 0, 0),
+        (0, None, 0),
         (1, 0, 1),
-        (0, 1, 2),
+        (2, 0, 2),
         (1, 1, 3),
-        (0, 2, 4),
+        (2, 1, 4),
         (1, 2, 5),
+        (2, 2, 6),
+        (3, None, 7),
     ]
+    backward = backward_recompute_order(schedule)
+    assert [entry.logical_visit for entry in backward] == list(range(7, -1, -1))
+    assert [entry.pass_index for entry in backward if entry.physical_layer == 1] == [2, 1, 0]
+    with pytest.raises(SequenceContractError):
+        backward_recompute_order(schedule[1:])
+    with pytest.raises(SequenceContractError):
+        build_recompute_schedule(core_layers=0)
 
 
 def test_long_context_plan_and_relative_clipping():
