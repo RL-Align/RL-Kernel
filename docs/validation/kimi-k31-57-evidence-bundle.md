@@ -17,8 +17,6 @@ artifact and revision flags. The manifest uses a dedicated probe schema and
 the same `verify` command. Keep the raw results, command log, and any figures
 together so the recorded hashes can be checked.
 
-The [H100 probe manifest](../../reports/kimi-k31-h100/evidence/probe-manifest.json)
-covers the sibling PRs' raw inputs, logs and figures at their recorded
-repository-relative paths. To verify it, stage those files together
-under one root. The [verification log](../../reports/kimi-k31-h100/evidence/verification.txt)
-records checks against the actual outputs, a modified trace and a missing trace.
+The single-H100 probe's raw inputs, logs and manifest are not committed to
+the PR; the committed data are the Markdown tables and figures under
+`reports/kimi-k31-h100/`.
