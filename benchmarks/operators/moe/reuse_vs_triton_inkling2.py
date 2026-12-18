@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """INK-56 reuse path (``torch._grouped_mm``) vs the Triton kernels.
 
-The model runs its BF16 expert GEMMs and dense forward/dX on
-``torch._grouped_mm``; the dense weight gradient stays on the Triton kernel.
+The model runs its BF16 expert GEMMs on ``torch._grouped_mm``, and on SM100
+also the dense forward/dX (SM90 keeps the Triton kernel for them, which is
+faster there).  The dense weight gradient stays on the Triton kernel.
 This script records why (sections 1-3) and what it costs (section 4).
 
 1. Batch invariance of the one-group ``torch._grouped_mm`` used for the BF16
@@ -15,7 +16,9 @@ This script records why (sections 1-3) and what it costs (section 4).
 3. Expert GEMMs with skewed routing (one hot expert): bit equality.
 4. Speed and peak memory, forward + backward through autograd: the MoE layer
    (``routed_expert_mlp``, EP1, and grouped gate/up + down on EP8-local rows)
-   and the dense layers (``fast_linear``).  "reuse" is the model's path;
+   and the dense layers (``fast_linear``).  "reuse" forces every BF16 GEMM
+   it can onto ``torch._grouped_mm`` on any architecture (the model's path,
+   except that on SM90 the model runs the dense layers as in "triton");
    "triton" forces every GEMM onto the Triton kernels.
 
 Prints one JSON line per row and writes them to ``--out``.
@@ -189,12 +192,15 @@ def skew_section(emit) -> None:
 
 
 def _all_triton(on: bool):
-    """Force every expert and dense GEMM onto the Triton kernels (the pre-reuse path)."""
-    if not on:
-        return contextlib.nullcontext()
+    """``on``: every expert and dense GEMM on the Triton kernels (the pre-reuse
+    path).  Otherwise every BF16 GEMM that ``torch._grouped_mm`` supports runs on
+    it, also the dense layers on SM90, where the model keeps the Triton kernel."""
     stack = contextlib.ExitStack()
-    stack.enter_context(mock.patch.object(moe, "_use_grouped_mm", lambda *t: False))
-    stack.enter_context(mock.patch.object(dl, "_use_grouped_mm", lambda *t: False))
+    if on:
+        stack.enter_context(mock.patch.object(moe, "_use_grouped_mm", lambda *t: False))
+        stack.enter_context(mock.patch.object(dl, "_use_grouped_mm", lambda *t: False))
+    else:
+        stack.enter_context(mock.patch.object(dl, "_use_grouped_mm", dl._grouped_mm_supports))
     return stack
 
 
