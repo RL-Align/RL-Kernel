@@ -25,6 +25,24 @@ except ImportError:  # pragma: no cover - Ascend extension not built
 
 _SUPPORTED_DTYPES = {torch.float32, torch.float16, torch.bfloat16}
 _REQUIRED_DEVICE_TYPE = "npu"
+_NPU_COLLECTIVE_REQUIRED_SYMBOLS = (
+    "deterministic_collective_create",
+    "deterministic_collective_destroy",
+    "deterministic_collective_stage",
+    "deterministic_collective_reduce",
+)
+
+
+def _should_use_platform_npu_collective(device: torch.device, world_size: int) -> bool:
+    """Deterministically select the platform NPU collective before any comms."""
+    return (
+        device.type == "npu"
+        and device.index is not None
+        and world_size in (2, 4, 8)
+        and _NPU_EXT_AVAILABLE
+        and _C_npu is not None
+        and all(hasattr(_C_npu, symbol) for symbol in _NPU_COLLECTIVE_REQUIRED_SYMBOLS)
+    )
 
 
 def _is_integer_index_tensor(token_ids: torch.Tensor) -> bool:
@@ -111,10 +129,24 @@ def _resolve_shard_bounds(
         )
     if deterministic_reduce is not None and not callable(deterministic_reduce):
         raise TypeError("deterministic_reduce must be callable")
-    if reduce_output and tp_group is not None and deterministic_reduce is None:
+    if reduce_output and deterministic_reduce is None:
+        if tp_group is None:
+            raise ValueError(
+                "Sharded AscendEmbeddingOp with reduce_output=True requires either "
+                "tp_group or deterministic_reduce; pass reduce_output=False to explicitly "
+                "return the unreduced local shard"
+            )
         if not dist.is_available() or not dist.is_initialized():
             raise RuntimeError(
                 "AscendEmbeddingOp tp_group reduction requires torch.distributed to be initialized"
+            )
+        world_size = int(dist.get_world_size(group=tp_group))
+        if world_size <= 1 and vocab_start_index > 0:
+            raise ValueError(
+                "Sharded AscendEmbeddingOp with non-zero "
+                f"vocab_start_index={vocab_start_index} and reduce_output=True requires "
+                f"a multi-rank tp_group (got world_size={world_size}); pass "
+                "reduce_output=False to explicitly return the unreduced local shard"
             )
     return vocab_start_index, resolved_end
 
@@ -144,7 +176,10 @@ def _deterministic_tp_reduce(
         return reduced
 
     if tp_group is None:
-        return tensor
+        raise ValueError(
+            "_deterministic_tp_reduce requires either tp_group or deterministic_reduce; "
+            "pass reduce_output=False to explicitly return the unreduced local shard"
+        )
 
     if not dist.is_available() or not dist.is_initialized():
         raise RuntimeError(
@@ -157,27 +192,24 @@ def _deterministic_tp_reduce(
 
     contiguous = tensor.contiguous()
 
-    # Prefer the platform fixed-tree deterministic collective on NPU when
-    # compiled and supported for this world size.
-    if (
-        contiguous.device.type == "npu"
-        and contiguous.device.index is not None
-        and world_size in (2, 4, 8)
-    ):
-        try:
-            from rl_engine.distributed.algorithms.collectives import collective_for_group
+    # Select the collective primitive deterministically and uniformly across all
+    # ranks BEFORE issuing any collective. Never catch-and-switch from
+    # all_reduce to all_gather: a rank-local fallback would diverge ranks and
+    # deadlock HCCL/Gloo.
+    if _should_use_platform_npu_collective(contiguous.device, world_size):
+        from rl_engine.distributed.algorithms.collectives import collective_for_group
 
-            collective = collective_for_group(
-                tp_group,
-                min_size_bytes=contiguous.numel() * contiguous.element_size(),
-                device=contiguous.device,
+        collective = collective_for_group(
+            tp_group,
+            min_size_bytes=contiguous.numel() * contiguous.element_size(),
+            device=contiguous.device,
+        )
+        if collective is None:
+            raise RuntimeError(
+                "AscendEmbeddingOp expected a platform deterministic collective for "
+                f"tp_group (world_size={world_size}, device={contiguous.device}), got None"
             )
-            if collective is not None:
-                return collective.all_reduce(contiguous)
-        except Exception:
-            # Fall through to deterministic transport-only AllGather + fixed-order
-            # rank sum when the compiled collective extension is unavailable.
-            pass
+        return collective.all_reduce(contiguous)
 
     # Deterministic transport-only AllGather (raw bytes for exact bit preservation
     # across all dtypes and backends including Gloo bf16/fp16) followed by fixed-order
@@ -305,8 +337,9 @@ class AscendEmbeddingOp(torch.nn.Module):
     backward reuses the same sorted-segment dweight formula as the CUDA op.
     When ``vocab_start_index`` is provided, out-of-shard token IDs are safely
     masked before launching ``_C_npu.embedding_ascend``, zeroed in the partial
-    output, optionally reduced across ``tp_group`` with a deterministic
-    fixed-order reduction, and excluded from ``grad_weight``.
+    output, reduced across ``tp_group`` (or via ``deterministic_reduce``) when
+    ``reduce_output=True`` (or returned unreduced when ``reduce_output=False``),
+    and excluded from ``grad_weight``.
     """
 
     op_class = "elementwise"

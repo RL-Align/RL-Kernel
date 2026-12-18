@@ -21,9 +21,11 @@ import multiprocessing as mp
 import queue
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.distributed as dist
 
 from rl_engine.backends.ascend.embedding import embedding as ascend_emb
 from rl_engine.ops.autograd.embedding import _deterministic_embedding_grad_weight
@@ -297,50 +299,104 @@ _QWEN3_8B_TP4_SHARD = _QWEN3_8B_VOCAB // 4  # 37984
 
 @pytest.mark.skipif(not _npu_available(), reason="Ascend NPU is unavailable.")
 @requires_ascend
-def test_qwen3_8b_target_shape_and_sharded_slice_npu():
-    """Real Qwen3-8B shape (151936x4096, bf16): repeated tokens + TP4 shard slice."""
+def test_qwen3_8b_target_shape_npu():
+    """Full Qwen3-8B target shape (151936x4096, bf16): forward, forward_fp32, backward, BI."""
     op = _get_op()
     gen = torch.Generator(device="cpu").manual_seed(563)
-    weight = torch.randn(
-        _QWEN3_8B_VOCAB, _QWEN3_8B_HIDDEN, dtype=torch.bfloat16, generator=gen
-    ).to("npu")
+    weight = (
+        torch.randn(_QWEN3_8B_VOCAB, _QWEN3_8B_HIDDEN, dtype=torch.bfloat16, generator=gen)
+        .to("npu")
+        .requires_grad_()
+    )
     token_ids = torch.tensor(
         [
-            [0, 37984, 37984, 75967, 75968, _QWEN3_8B_VOCAB - 1],
-            [37984, 123, 50000, 50000, 75967, 0],
+            [0, 37983, 37984, 75967, 75968, _QWEN3_8B_VOCAB - 1],
+            [37984, 113951, 113952, 50000, 50000, 0],
         ],
         dtype=torch.int64,
         device="npu",
     )
     grad_out = torch.randn(2, 6, _QWEN3_8B_HIDDEN, dtype=torch.bfloat16, generator=gen).to("npu")
 
-    weight_full = weight.clone().requires_grad_()
-    out_full = op(token_ids, weight_full)
-    assert out_full.shape == (2, 6, _QWEN3_8B_HIDDEN)
-    assert out_full.dtype == torch.bfloat16
-    assert torch.equal(out_full, weight_full[token_ids])
-    out_full.backward(grad_out)
+    out = op(token_ids, weight)
+    assert out.shape == (2, 6, _QWEN3_8B_HIDDEN)
+    assert out.dtype == torch.bfloat16
+    assert torch.equal(out.view(torch.int16), weight.detach()[token_ids].view(torch.int16))
 
-    # TP4 rank-1 shard [37984, 75968)
-    start = _QWEN3_8B_TP4_SHARD
-    end = start + _QWEN3_8B_TP4_SHARD
-    weight_shard = weight[start:end].detach().clone().requires_grad_()
-    out_shard = op(
-        token_ids,
-        weight_shard,
-        vocab_start_index=start,
-        vocab_end_index=end,
-        reduce_output=False,
-    )
-    in_shard = (token_ids >= start) & (token_ids < end)
-    expected_shard = out_full.detach().masked_fill(~in_shard.unsqueeze(-1), 0)
-    assert torch.equal(out_shard.view(torch.int16), expected_shard.view(torch.int16))
-
-    out_shard.backward(grad_out)
+    out_fp32 = op.forward_fp32(token_ids, weight.detach())
+    assert out_fp32.shape == (2, 6, _QWEN3_8B_HIDDEN)
+    assert out_fp32.dtype == torch.float32
     assert torch.equal(
-        weight_shard.grad.view(torch.int16),
-        weight_full.grad[start:end].view(torch.int16),
+        out_fp32.view(torch.int32),
+        weight.detach()[token_ids].float().view(torch.int32),
     )
+
+    # Batch invariance at full 151936x4096 shape.
+    single_out = op(token_ids[0:1, 2:3], weight.detach())
+    assert torch.equal(single_out.view(torch.int16), out.detach()[0:1, 2:3].view(torch.int16))
+
+    out.backward(grad_out)
+    expected_grad = _deterministic_embedding_grad_weight(
+        token_ids.reshape(-1),
+        grad_out.reshape(-1, _QWEN3_8B_HIDDEN),
+        weight_shape=(_QWEN3_8B_VOCAB, _QWEN3_8B_HIDDEN),
+        weight_dtype=torch.bfloat16,
+    )
+    assert weight.grad is not None
+    assert torch.equal(weight.grad.view(torch.int16), expected_grad.view(torch.int16))
+
+
+@pytest.mark.skipif(not _npu_available(), reason="Ascend NPU is unavailable.")
+@requires_ascend
+def test_qwen3_8b_tp4_sharded_npu():
+    """Full Qwen3-8B (151936x4096, bf16) partitioned across all 4 TP4 shards (37984 each)."""
+    op = _get_op()
+    gen = torch.Generator(device="cpu").manual_seed(564)
+    weight = (
+        torch.randn(_QWEN3_8B_VOCAB, _QWEN3_8B_HIDDEN, dtype=torch.bfloat16, generator=gen)
+        .to("npu")
+        .requires_grad_()
+    )
+    token_ids = torch.tensor(
+        [
+            [0, 37983, 37984, 75967, 75968, _QWEN3_8B_VOCAB - 1],
+            [37984, 113951, 113952, 50000, 50000, 0],
+        ],
+        dtype=torch.int64,
+        device="npu",
+    )
+    grad_out = torch.randn(2, 6, _QWEN3_8B_HIDDEN, dtype=torch.bfloat16, generator=gen).to("npu")
+
+    out_full = op(token_ids, weight)
+    out_full.backward(grad_out)
+    assert weight.grad is not None
+
+    partial_outputs = []
+    for rank in range(4):
+        start = rank * _QWEN3_8B_TP4_SHARD
+        end = start + _QWEN3_8B_TP4_SHARD
+        weight_shard = weight.detach()[start:end].clone().requires_grad_()
+        out_shard = op(
+            token_ids,
+            weight_shard,
+            vocab_start_index=start,
+            vocab_end_index=end,
+            reduce_output=False,
+        )
+        in_shard = (token_ids >= start) & (token_ids < end)
+        expected_shard = out_full.detach().masked_fill(~in_shard.unsqueeze(-1), 0)
+        assert torch.equal(out_shard.view(torch.int16), expected_shard.view(torch.int16))
+
+        out_shard.backward(grad_out)
+        assert weight_shard.grad is not None
+        assert torch.equal(
+            weight_shard.grad.view(torch.int16),
+            weight.grad[start:end].view(torch.int16),
+        )
+        partial_outputs.append(out_shard.detach())
+
+    reduced = _balanced_tree_sum_list(partial_outputs)
+    assert torch.equal(reduced.view(torch.int16), out_full.detach().view(torch.int16))
 
 
 # ---------------------------------------------------------------------------
@@ -556,7 +612,11 @@ class TestAscendEmbeddingCPUForwardAndBackward:
         op, stub = cpu_ascend_op
         weight = torch.randn(16, 12, dtype=dtype, requires_grad=True)
         token_ids = torch.empty(empty_shape, dtype=torch.int64)
-        kwargs = {"vocab_start_index": 8, "vocab_end_index": 24} if sharded else {}
+        kwargs = (
+            {"vocab_start_index": 8, "vocab_end_index": 24, "reduce_output": False}
+            if sharded
+            else {}
+        )
 
         out = (
             op.forward_fp32(token_ids, weight, **kwargs)
@@ -789,6 +849,88 @@ class TestAscendEmbeddingCPUSharding:
         )
         _assert_bit_equal(weight_shard.grad, expected_grad)
 
+    def test_qwen3_8b_full_vocab_boundary_and_tp4_contract(self, cpu_ascend_op):
+        """Full Qwen3-8B vocab (151936) boundaries + all 4 TP4 shards (37984 each) on CPU.
+
+        Uses compact hidden=8 (~2.4 MB in bf16) so full-vocab boundary indexing and
+        complete 4-shard reconstruction run quickly without allocating 1.24 GB on CPU.
+        """
+        op, _ = cpu_ascend_op
+        hidden = 8
+        gen = torch.Generator().manual_seed(563)
+        weight_full = torch.randn(_QWEN3_8B_VOCAB, hidden, dtype=torch.bfloat16, generator=gen)
+        # Cover every TP4 shard boundary [0, 37984, 75968, 113952, 151936) + duplicates.
+        token_ids = torch.tensor(
+            [
+                [0, 37983, 37984, 75967, 75968, 113951],
+                [113952, _QWEN3_8B_VOCAB - 1, 37984, 0, _QWEN3_8B_VOCAB - 1, 75968],
+            ],
+            dtype=torch.int64,
+        )
+        grad_out = torch.randn(*token_ids.shape, hidden, dtype=torch.bfloat16, generator=gen)
+
+        w_unsharded = weight_full.clone().requires_grad_()
+        out_full = op(token_ids, w_unsharded)
+        _assert_bit_equal(out_full, weight_full[token_ids])
+        _assert_bit_equal(op.forward_fp32(token_ids, weight_full), weight_full[token_ids].float())
+        out_full.backward(grad_out)
+        assert w_unsharded.grad is not None
+
+        # Out-of-range full-vocab IDs fail closed.
+        with pytest.raises(RuntimeError, match="token ids must be in"):
+            op(torch.tensor([-1, 0], dtype=torch.int64), weight_full)
+        with pytest.raises(RuntimeError, match="token ids must be in"):
+            op(torch.tensor([0, _QWEN3_8B_VOCAB], dtype=torch.int64), weight_full)
+
+        # Complete 4-shard TP4 partition covering [0, 151936).
+        partial_outputs = []
+        shard_grads = []
+        for rank in range(4):
+            start = rank * _QWEN3_8B_TP4_SHARD
+            end = start + _QWEN3_8B_TP4_SHARD
+            w_shard = weight_full[start:end].detach().clone().requires_grad_()
+            y_partial = op(
+                token_ids,
+                w_shard,
+                vocab_start_index=start,
+                vocab_end_index=end,
+                reduce_output=False,
+            )
+            in_shard = (token_ids >= start) & (token_ids < end)
+            assert torch.equal(y_partial[~in_shard], torch.zeros_like(y_partial[~in_shard]))
+            y_partial.backward(grad_out)
+            assert w_shard.grad is not None
+            partial_outputs.append(y_partial.detach())
+            shard_grads.append(w_shard.grad.detach())
+
+        _assert_bit_equal(_balanced_tree_sum_list(partial_outputs), out_full.detach())
+        _assert_bit_equal(torch.cat(shard_grads, dim=0), w_unsharded.grad.detach())
+
+    def test_qwen3_8b_hidden_width_contract(self, cpu_ascend_op):
+        """Full Qwen3-8B hidden width (4096, bf16) with compact vocab on CPU."""
+        op, _ = cpu_ascend_op
+        gen = torch.Generator().manual_seed(565)
+        weight = torch.randn(16, _QWEN3_8B_HIDDEN, dtype=torch.bfloat16, generator=gen)
+        token_ids = torch.tensor([[0, 5, 5, 15], [15, 3, 5, 0]], dtype=torch.int64)
+        grad_out = torch.randn(2, 4, _QWEN3_8B_HIDDEN, dtype=torch.bfloat16, generator=gen)
+
+        w_req = weight.clone().requires_grad_()
+        out = op(token_ids, w_req)
+        assert out.shape == (2, 4, _QWEN3_8B_HIDDEN)
+        _assert_bit_equal(out, weight[token_ids])
+        _assert_bit_equal(op.forward_fp32(token_ids, weight), weight[token_ids].float())
+        _assert_bit_equal(op(token_ids[0:1, 1:2], weight), out.detach()[0:1, 1:2])
+
+        out.backward(grad_out)
+        expected_grad = _fixed_order_grad_weight_reference(
+            token_ids,
+            grad_out,
+            weight_shape=(16, _QWEN3_8B_HIDDEN),
+            weight_dtype=torch.bfloat16,
+        )
+        assert w_req.grad is not None
+        _assert_bit_equal(w_req.grad, expected_grad)
+
     def test_injectable_deterministic_reduce_hook(self, cpu_ascend_op):
         op, _ = cpu_ascend_op
         weight = torch.randn(8, 4, dtype=torch.float32)
@@ -939,3 +1081,162 @@ class TestAscendEmbeddingCPUValidation:
             op(torch.tensor([-1, 0], dtype=torch.int64), weight)
         with pytest.raises(RuntimeError, match="token ids must be in"):
             op(torch.tensor([0, 8], dtype=torch.int64), weight)
+
+    def test_sharded_without_reducer_fails_closed_unless_explicit_local_shard(
+        self, cpu_ascend_op, monkeypatch
+    ):
+        """Sharded calls with reduce_output=True must fail closed without a reducer/tp_group."""
+        op, _ = cpu_ascend_op
+        ids = torch.tensor([0, 8, 9, 15], dtype=torch.int64)
+        weight = torch.randn(8, 4, dtype=torch.float32)
+
+        # Partial shard with default reduce_output=True and no tp_group/deterministic_reduce
+        with pytest.raises(ValueError, match="requires either tp_group or deterministic_reduce"):
+            op(ids, weight, vocab_start_index=8, vocab_end_index=16)
+        with pytest.raises(ValueError, match="requires either tp_group or deterministic_reduce"):
+            op.forward_fp32(ids, weight, vocab_start_index=8, vocab_end_index=16)
+        # Rank-0 shard (vocab_start_index=0) also fails closed when reduce_output=True has no
+        # reducer, preventing rank-0 silent truncation when tp_group is omitted.
+        with pytest.raises(ValueError, match="requires either tp_group or deterministic_reduce"):
+            op(ids, weight, vocab_start_index=0, vocab_end_index=8)
+        # Empty token_ids still validates shard/reducer contract before early return.
+        with pytest.raises(ValueError, match="requires either tp_group or deterministic_reduce"):
+            op(
+                torch.empty((0,), dtype=torch.int64),
+                weight,
+                vocab_start_index=8,
+                vocab_end_index=16,
+            )
+        # Direct helper call also fails closed instead of silently returning unreduced tensor.
+        with pytest.raises(ValueError, match="requires either tp_group or deterministic_reduce"):
+            ascend_emb._deterministic_tp_reduce(torch.zeros(2, 4))
+
+        # Explicit local-shard-only opt-out succeeds cleanly.
+        local_out = op(ids, weight, vocab_start_index=8, vocab_end_index=16, reduce_output=False)
+        assert torch.equal(local_out[0], torch.zeros(4))
+        _assert_bit_equal(local_out[1], weight[0])
+        _assert_bit_equal(local_out[3], weight[7])
+
+        # Legitimate single-card / TP=1 full-vocab call (vocab_start_index=None) succeeds.
+        full_ids = torch.tensor([0, 1, 7], dtype=torch.int64)
+        _assert_bit_equal(op(full_ids, weight), weight[full_ids])
+
+        # Legitimate TP=1 group with vocab_start_index=0 succeeds; non-zero offset with TP=1 fails.
+        monkeypatch.setattr(dist, "is_available", lambda: True)
+        monkeypatch.setattr(dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(dist, "get_world_size", lambda group=None: 1)
+        tp1_group = object()
+        out_tp1 = op(
+            full_ids,
+            weight,
+            vocab_start_index=0,
+            vocab_end_index=8,
+            tp_group=tp1_group,
+            reduce_output=True,
+        )
+        _assert_bit_equal(out_tp1, weight[full_ids])
+        with pytest.raises(ValueError, match="multi-rank tp_group"):
+            op(
+                ids,
+                weight,
+                vocab_start_index=8,
+                vocab_end_index=16,
+                tp_group=tp1_group,
+                reduce_output=True,
+            )
+
+    def test_tp_reduce_all_reduce_failure_fails_closed_without_all_gather_fallback(
+        self, cpu_ascend_op, monkeypatch
+    ):
+        """An all_reduce failure must propagate fail-closed and NEVER fall back to all_gather."""
+        from rl_engine.distributed.algorithms import collectives as collectives_mod
+
+        op, _ = cpu_ascend_op
+        ids = torch.tensor([0, 1], dtype=torch.int64)
+        weight = torch.randn(8, 4, dtype=torch.float32)
+        tp_group = object()
+
+        all_reduce_calls = 0
+        all_gather_calls = 0
+
+        class _FailingCollective:
+            def all_reduce(self, tensor: torch.Tensor) -> torch.Tensor:
+                nonlocal all_reduce_calls
+                all_reduce_calls += 1
+                raise RuntimeError("simulated rank-local all_reduce failure")
+
+        def _forbid_all_gather(*_args, **_kwargs):
+            nonlocal all_gather_calls
+            all_gather_calls += 1
+            raise AssertionError("dist.all_gather fallback must never be invoked")
+
+        monkeypatch.setattr(dist, "is_available", lambda: True)
+        monkeypatch.setattr(dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
+        monkeypatch.setattr(
+            ascend_emb,
+            "_should_use_platform_npu_collective",
+            lambda _device, _world_size: True,
+        )
+        monkeypatch.setattr(
+            collectives_mod,
+            "collective_for_group",
+            lambda *_args, **_kwargs: _FailingCollective(),
+        )
+        monkeypatch.setattr(dist, "all_gather", _forbid_all_gather)
+
+        with pytest.raises(RuntimeError, match="simulated rank-local all_reduce failure"):
+            op(
+                ids,
+                weight,
+                vocab_start_index=0,
+                vocab_end_index=8,
+                tp_group=tp_group,
+                reduce_output=True,
+            )
+        assert all_reduce_calls == 1
+        assert all_gather_calls == 0
+
+        # Failure while acquiring the chosen platform collective also propagates without fallback.
+        def _failing_collective_lookup(*_args, **_kwargs):
+            raise RuntimeError("simulated collective_for_group failure")
+
+        monkeypatch.setattr(collectives_mod, "collective_for_group", _failing_collective_lookup)
+        with pytest.raises(RuntimeError, match="simulated collective_for_group failure"):
+            ascend_emb._deterministic_tp_reduce(torch.ones(2, 4), tp_group=tp_group)
+        assert all_gather_calls == 0
+
+        # Returning None on the platform collective branch also fails closed without fallback.
+        monkeypatch.setattr(collectives_mod, "collective_for_group", lambda *_args, **_kwargs: None)
+        with pytest.raises(RuntimeError, match="expected a platform deterministic collective"):
+            ascend_emb._deterministic_tp_reduce(torch.ones(2, 4), tp_group=tp_group)
+        assert all_gather_calls == 0
+
+    def test_platform_collective_selection_is_deterministic_without_comms(self, monkeypatch):
+        """Collective path selection depends solely on static device/world_size/extension state."""
+        full_ext = SimpleNamespace(
+            deterministic_collective_create=object(),
+            deterministic_collective_destroy=object(),
+            deterministic_collective_stage=object(),
+            deterministic_collective_reduce=object(),
+        )
+        partial_ext = SimpleNamespace(deterministic_collective_create=object())
+        npu_dev = SimpleNamespace(type="npu", index=0)
+        npu_no_idx = SimpleNamespace(type="npu", index=None)
+        cpu_dev = SimpleNamespace(type="cpu", index=None)
+
+        monkeypatch.setattr(ascend_emb, "_NPU_EXT_AVAILABLE", True)
+        monkeypatch.setattr(ascend_emb, "_C_npu", full_ext)
+        for ws in (2, 4, 8):
+            assert ascend_emb._should_use_platform_npu_collective(npu_dev, ws) is True
+        for ws in (1, 3, 6, 16):
+            assert ascend_emb._should_use_platform_npu_collective(npu_dev, ws) is False
+        assert ascend_emb._should_use_platform_npu_collective(npu_no_idx, 2) is False
+        assert ascend_emb._should_use_platform_npu_collective(cpu_dev, 2) is False
+
+        monkeypatch.setattr(ascend_emb, "_C_npu", partial_ext)
+        assert ascend_emb._should_use_platform_npu_collective(npu_dev, 2) is False
+
+        monkeypatch.setattr(ascend_emb, "_NPU_EXT_AVAILABLE", False)
+        monkeypatch.setattr(ascend_emb, "_C_npu", full_ext)
+        assert ascend_emb._should_use_platform_npu_collective(npu_dev, 2) is False
