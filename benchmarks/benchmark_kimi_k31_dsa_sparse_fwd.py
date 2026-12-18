@@ -12,12 +12,16 @@ Part A (consistency), per layout:
 
 * ``strict``: the CUDA kernel vs the PyTorch golden on the GPU and vs the one-hot masked
   reference (bit for bit), batch invariance (each row alone and inside 2x / shuffled
-  batches), prefill vs token-by-token decode over a growing cache, run to run;
+  batches), prefill vs token-by-token decode over a growing cache, run to run, the ids of
+  every row permuted, and (absorbed layout) a paged latent cache with shuffled blocks read
+  through a block table vs the packed cache;
 * ``native``: the eager path a non-strict stack runs (gather, BF16 SDPA with a padding mask),
   checked for the same batch / decode invariance, and its max error vs the FP64 masked
   softmax next to the strict one.
 
-Part B times both forwards for several query counts. Results go to ``--out`` as
+Part B times both forwards for several query counts. Part C times short-context decode:
+``K = 2048`` slots of which only ``n`` are valid (RL contexts are often shorter than 2048),
+and the paged absorbed forward against the packed one. Results go to ``--out`` as
 ``results.json`` and ``summary.md``.
 
 Run from the repo root: ``PYTHONPATH=. python benchmarks/benchmark_kimi_k31_dsa_sparse_fwd.py``.
@@ -34,7 +38,11 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
-from rl_engine.ops.attention.k31_dsa_sparse_fwd import dsa_sparse_attention_fwd, latent_kv
+from rl_engine.ops.attention.k31_dsa_sparse_fwd import (
+    dsa_sparse_attention_fwd,
+    dsa_sparse_attention_fwd_paged,
+    latent_kv,
+)
 from rl_engine.reference.attention.dsa_sparse_attention import (
     SPARSE_ATTN_PROFILE,
     dsa_sparse_attention_dense_fp64,
@@ -74,6 +82,34 @@ def make_case(layout: str, t_len: int, history: int, seed: int):
 
 def strict(q, k, v, idx):
     return dsa_sparse_attention_fwd(q, k, v, idx, scale=SCALE, impl="cuda", check_indices=False)
+
+
+def paged_cache(k, block_size: int, seed: int):
+    """The latent table behind ``k`` as a paged cache with shuffled blocks."""
+    latent = k[:, 0]
+    nblk = (latent.shape[0] + block_size - 1) // block_size
+    g = torch.Generator(device=DEV).manual_seed(seed)
+    perm = torch.randperm(nblk + 4, generator=g, device=DEV)[:nblk]
+    cache = torch.full(
+        (nblk + 4, block_size, latent.shape[1]), float("nan"), dtype=latent.dtype, device=DEV
+    )
+    for b in range(nblk):
+        rows_ = latent[b * block_size : (b + 1) * block_size]
+        cache[perm[b], : rows_.shape[0]] = rows_
+    return cache, perm.to(torch.int32).unsqueeze(0)
+
+
+def strict_paged(q, cache, bt, idx):
+    req = torch.zeros(q.shape[0], dtype=torch.int32, device=DEV)
+    return dsa_sparse_attention_fwd_paged(
+        q, cache, idx, bt, req, scale=SCALE, impl="cuda", check_indices=False
+    )
+
+
+def permuted_ids(idx, seed: int):
+    g = torch.Generator(device=DEV).manual_seed(seed)
+    perm = torch.argsort(torch.rand(idx.shape, generator=g, device=DEV), dim=1)
+    return torch.gather(idx, 1, perm)
 
 
 def native(q, k, v, idx):
@@ -157,12 +193,17 @@ def part_a(layout: str, history: int) -> dict:
     masked = dsa_sparse_attention_masked_reference(qs, k, v, idxs, scale=SCALE)
     fp64 = dsa_sparse_attention_dense_fp64(q, k, v, idx, scale=SCALE)
     nat = native(q, k, v, idx)
+    extra = {"ids_permuted": same(out, strict(q, k, v, permuted_ids(idx, 5)))}
+    if layout == "absorbed":
+        cache, bt = paged_cache(k, 64, seed=6)
+        extra["paged_equals_packed"] = same(out, strict_paged(q, cache, bt, idx))
     return {
         "strict": {
             "bitwise_vs_golden_gpu": same(out, gold),
             "bitwise_vs_masked_reference": same(rows(out, slice(0, 2)), masked),
             **invariance(strict, q, k, v, idx),
             "decode_equals_prefill": decode_equals_prefill(strict, q, k, v, idx),
+            **extra,
             "max_abs_err_vs_fp64": max_err(out, fp64),
         },
         "native": {
@@ -188,11 +229,39 @@ def part_b(layout: str, history: int, tokens) -> list[dict]:
     return res
 
 
+def part_c(layout: str, history: int, tokens, lengths) -> list[dict]:
+    """Short-context decode: K = 2048 slots, the first n valid, the rest -1."""
+    res = []
+    for t_len in tokens:
+        q, k, v, idx = make_case(layout, t_len, history, seed=3)
+        cache = bt = None
+        if layout == "absorbed":
+            cache, bt = paged_cache(k, 64, seed=7)
+        for n in lengths:
+            short = idx.clone()
+            short[:, n:] = -1
+            row = {
+                "tokens": t_len,
+                "valid": n,
+                "strict_ms": timeit(strict, q, k, v, short),
+                "native_ms": timeit(native, q, k, v, short),
+            }
+            if cache is not None:
+                row["strict_paged_ms"] = timeit(strict_paged, q, cache, bt, short)
+                row["paged_bitwise"] = same(
+                    strict(q, k, v, short), strict_paged(q, cache, bt, short)
+                )
+            res.append(row)
+    return res
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", type=Path, default=Path("dsa_sparse_fwd_results"))
     ap.add_argument("--history", type=int, default=8192)
     ap.add_argument("--tokens", type=int, nargs="+", default=[1, 16, 128, 512])
+    ap.add_argument("--decode-tokens", type=int, nargs="+", default=[1, 16, 64])
+    ap.add_argument("--valid", type=int, nargs="+", default=[128, 256, 512, 1024, 2048])
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     props = torch.cuda.get_device_properties(0)
@@ -208,10 +277,14 @@ def main() -> None:
         "layouts": {k: dict(v) for k, v in LAYOUTS.items()},
         "consistency": {},
         "perf": {},
+        "short_context": {},
     }
     for layout in LAYOUTS:
         result["consistency"][layout] = part_a(layout, args.history)
         result["perf"][layout] = part_b(layout, args.history, args.tokens)
+        result["short_context"][layout] = part_c(
+            layout, args.history, args.decode_tokens, args.valid
+        )
     (args.out / "results.json").write_text(json.dumps(result, indent=2) + "\n")
 
     lines = [
@@ -233,6 +306,20 @@ def main() -> None:
         for r in rows_:
             lines.append(
                 f"| {layout} | {r['tokens']} | {r['strict_ms']:.3f} | {r['native_ms']:.3f} |"
+            )
+    lines += [
+        "",
+        f"Short context: K = {TOPK} slots, n valid (strict / native ms; absorbed also paged).",
+        "",
+        "| layout | tokens | valid | strict ms | native ms | strict paged ms | paged bitwise |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for layout, rows_ in result["short_context"].items():
+        for r in rows_:
+            paged = f"{r['strict_paged_ms']:.3f}" if "strict_paged_ms" in r else "-"
+            lines.append(
+                f"| {layout} | {r['tokens']} | {r['valid']} | {r['strict_ms']:.3f} | "
+                f"{r['native_ms']:.3f} | {paged} | {r.get('paged_bitwise', '-')} |"
             )
     (args.out / "summary.md").write_text("\n".join(lines) + "\n")
     print("\n".join(lines))

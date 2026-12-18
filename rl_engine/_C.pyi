@@ -759,8 +759,19 @@ def stable_topk_per_row_out(
     threads: int = 0,
 ) -> None: ...
 def k31_dsa_sparse_fwd(
-    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, idx: torch.Tensor, scale: float
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    idx: torch.Tensor,
+    scale: float,
+    block_table: torch.Tensor | None = None,
+    token_req: torch.Tensor | None = None,
+    block_size: int = 1,
+    workspace: torch.Tensor | None = None,
+    out_o: torch.Tensor | None = None,
+    out_lse: torch.Tensor | None = None,
 ) -> list[torch.Tensor]: ...
+def k31_dsa_sparse_fwd_workspace_bytes(T: int, H: int, Hkv: int, K: int, Dv: int) -> int: ...
 def silu_and_mul_clamp_quant_forward(
     z: torch.Tensor, limit: float, scale_ue8m0: bool, write_h: bool
 ) -> list[torch.Tensor]: ...

@@ -23,11 +23,11 @@ from rl_engine.backends.extension import _C, _EXT_AVAILABLE
 __all__ = ["CUDA_SPARSE_ATTN_PROFILE", "backend", "backend_name"]
 
 #: Numeric profile implemented by the CUDA source (same bits as the PyTorch golden on CUDA).
-CUDA_SPARSE_ATTN_PROFILE = "k31-sparse-attn-tree-fp32-v1"
+CUDA_SPARSE_ATTN_PROFILE = "k31-sparse-attn-tree-fp32-v2"
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[4]
 _CU_SOURCE = _REPO_ROOT / "csrc" / "cuda" / "attention" / "k31_dsa_sparse_fwd.cu"
-_AOT_SYMBOLS = ("k31_dsa_sparse_fwd",)
+_AOT_SYMBOLS = ("k31_dsa_sparse_fwd", "k31_dsa_sparse_fwd_workspace_bytes")
 
 _lock = threading.Lock()
 _impl: Any = None
