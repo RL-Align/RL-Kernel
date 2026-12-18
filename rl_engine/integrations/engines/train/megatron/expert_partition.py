@@ -28,8 +28,10 @@ class OriginalExpertPartition:
             raise ValueError(
                 "native local expert indices differ from original contiguous ownership"
             )
-        if (etp, dense_dp, expert_dp) != (1, self.ep_size, 1):
-            raise ValueError("expected ETP1, dense DP=EP and expert DP1 for this PP2 layout")
+        # TP=CP=1: Megatron's expert grid is ETP x EP x expert DP x PP over the same
+        # world as the dense DP x PP grid, so dense DP = EP x expert DP.
+        if etp != 1 or expert_dp < 1 or dense_dp != self.ep_size * expert_dp:
+            raise ValueError("expected ETP1 and dense DP = EP x expert DP for this pipeline layout")
 
 
 def load_original_experts(source, prefix, partition, device):
