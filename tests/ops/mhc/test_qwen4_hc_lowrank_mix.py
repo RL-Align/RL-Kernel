@@ -288,8 +288,8 @@ def test_explicit_alpha_uses_supplied_bits_in_forward_and_backward(device):
 
 @pytest.mark.parametrize("device", DEVICES)
 def test_qw4_12_combine_write_back_bits(device):
-    # Run against the sibling QW4-12 implementation when it is present.
-    hc = pytest.importorskip("rl_engine.models.qwen4.hc", exc_type=ModuleNotFoundError)
+    from rl_engine.models.qwen4.hc import hc_combine_norm
+
     rng = torch.Generator(device=device).manual_seed(26)
 
     def rand(width):
@@ -299,7 +299,7 @@ def test_qw4_12_combine_write_back_bits(device):
     alpha = injection_alpha(logits)
     weight = x.new_zeros((STREAMS, HIDDEN))
     output = qwen4_hc_write_back(x, pending, alpha=alpha)
-    combined, _ = hc.hc_combine_norm(
+    combined, _ = hc_combine_norm(
         x.view(33, STREAMS, HIDDEN),
         pending,
         alpha,
