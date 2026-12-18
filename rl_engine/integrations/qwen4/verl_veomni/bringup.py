@@ -494,10 +494,9 @@ def preflight_cuda_veomni_environment() -> dict[str, Any]:
         "verl_installed": importlib.util.find_spec("verl") is not None,
         "vllm_installed": importlib.util.find_spec("vllm") is not None,
         "qw4_21_pytorch_installed": (
-            importlib.util.find_spec("rl_engine.kernels.ops.pytorch.quant.nvfp4_kv_quant")
-            is not None
+            importlib.util.find_spec("rl_engine.reference.quant.nvfp4_kv_quant") is not None
         ),
         "qw4_21_cuda_installed": (
-            importlib.util.find_spec("rl_engine.kernels.ops.cuda.quant.nvfp4_kv_quant") is not None
+            importlib.util.find_spec("rl_engine.backends.cuda.quant.nvfp4_kv_quant") is not None
         ),
     }

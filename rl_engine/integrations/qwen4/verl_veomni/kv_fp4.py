@@ -10,11 +10,11 @@ Aligned bit-for-bit with QW4-21 (PR #929) and vLLM PR #71659 (commit ``90d317c0`
 
 Backend delegation:
 - On CUDA, resolves QW4-21's exact CUDA symbols ``nvfp4_kv_quantize_cuda`` and
-  ``nvfp4_kv_dequantize_cuda`` from ``rl_engine.kernels.ops.cuda.quant.nvfp4_kv_quant``
+  ``nvfp4_kv_dequantize_cuda`` from ``rl_engine.backends.cuda.quant.nvfp4_kv_quant``
   (fail-closed when ``require_cuda_backend=True``).
 - On CPU (or non-strict fallback), resolves ``nvfp4_kv_quantize`` / ``nvfp4_kv_dequantize``
-  from ``rl_engine.kernels.ops.pytorch.quant.nvfp4_kv_quant``, falling back to the exact
-  standalone PyTorch reference when QW4-21 is not yet merged in the checkout.
+  from ``rl_engine.reference.quant.nvfp4_kv_quant``, falling back to the exact
+  standalone PyTorch reference when QW4-21 is unavailable.
 
 VeOmni QSA integration:
 - ``attach_qsa_kv_fp4_hook`` wraps ``qsa_module.veomni_qsa_attn`` at the exact post-QK-norm,
@@ -154,12 +154,12 @@ def _resolve_qw4_21_ops(
 
     if prefer_qw4_21 and (device_type == "cuda" or require_cuda_backend):
         try:
-            cuda_mod = importlib.import_module("rl_engine.kernels.ops.cuda.quant.nvfp4_kv_quant")
+            cuda_mod = importlib.import_module("rl_engine.backends.cuda.quant.nvfp4_kv_quant")
         except Exception as exc:
             if require_cuda_backend:
                 raise RuntimeError(
                     "Strict QW4-21 CUDA backend requested, but "
-                    "rl_engine.kernels.ops.cuda.quant.nvfp4_kv_quant is unavailable."
+                    "rl_engine.backends.cuda.quant.nvfp4_kv_quant is unavailable."
                 ) from exc
             cuda_mod = None
         if cuda_mod is not None:
@@ -169,7 +169,7 @@ def _resolve_qw4_21_ops(
                 return q_cuda, dq_cuda, "qw4_21_cuda"
             if require_cuda_backend:
                 raise RuntimeError(
-                    "rl_engine.kernels.ops.cuda.quant.nvfp4_kv_quant does not export "
+                    "rl_engine.backends.cuda.quant.nvfp4_kv_quant does not export "
                     "nvfp4_kv_quantize_cuda and nvfp4_kv_dequantize_cuda."
                 )
 
@@ -180,7 +180,7 @@ def _resolve_qw4_21_ops(
 
     if prefer_qw4_21:
         try:
-            pt_mod = importlib.import_module("rl_engine.kernels.ops.pytorch.quant.nvfp4_kv_quant")
+            pt_mod = importlib.import_module("rl_engine.reference.quant.nvfp4_kv_quant")
             q_pt = getattr(pt_mod, "nvfp4_kv_quantize", None)
             dq_pt = getattr(pt_mod, "nvfp4_kv_dequantize", None)
             if callable(q_pt) and callable(dq_pt):

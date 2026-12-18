@@ -24,8 +24,6 @@ from rl_engine.contracts.profiles.precision.qwen4 import Endpoint, Profile
 from rl_engine.integrations.qwen4.verl_veomni import (
     DEFAULT_KV_RECIPE_ID,
     DEFAULT_REASONING_EFFORT,
-    E2M1_GRID,
-    E4M3_NAN_BYTE,
     GROUP_SIZE,
     QWEN4_EXP_ARCHITECTURE,
     QWEN4_EXP_MODEL_TYPE,
@@ -34,8 +32,6 @@ from rl_engine.integrations.qwen4.verl_veomni import (
     QWEN4_MOE_ARCHITECTURE,
     QWEN4_MOE_MODEL_TYPE,
     REQUIRED_STAGE,
-    SCALE_MAX,
-    SCALE_MIN,
     VALID_REASONING_EFFORTS,
     ChatTemplateOptions,
     QsaKvFp4FakeQuant,
@@ -594,7 +590,9 @@ def test_rollback_restores_autoconfig_extra_content_after_register_write():
     assert QWEN4_MOE_MODEL_TYPE not in auto_cfg_a._mapping._extra_content
     assert auto_cfg_a._mapping._extra_content["unrelated_model"] is sentinel
 
-    # Case B: qwen4_moe already existed (idempotent re-register) -> prior entry preserved on error.
+    # Case B: qwen4_moe already existed -> Phase-2 failure rolls back while preserving prior entry.
+    from rl_engine.integrations.qwen4.verl_veomni import registration as reg_mod
+
     existing_cfg_cls = Qwen4MoeConfig
     auto_cfg_b = _WriteThenFailAutoConfig(
         {"unrelated_model": sentinel, QWEN4_MOE_MODEL_TYPE: existing_cfg_cls}
@@ -602,18 +600,158 @@ def test_rollback_restores_autoconfig_extra_content_after_register_write():
     modeling_reg_b = _UpstreamVeOmniRegistry("Modeling")
     config_reg_b = _UpstreamVeOmniRegistry("ModelConfig")
     modeling_reg_b.register(QWEN4_EXP_MODEL_TYPE, lambda arch: _FaithfulQwen4ExpModel)
-    # Conflict on config_registry triggers rollback while AutoConfig already holds existing_cfg_cls.
-    config_reg_b.register(QWEN4_MOE_MODEL_TYPE, lambda: object)
 
-    with pytest.raises(VeOmniBringupError, match="Conflicting existing entry"):
-        register_qwen4_verl_veomni(
-            VeOmniBringupConfig(),
-            modeling_registry=modeling_reg_b,
-            config_registry=config_reg_b,
-            transformers_auto_config=auto_cfg_b,
-        )
+    orig_wrap = reg_mod._wrap_model_class_with_auto_prepare
+
+    def _phase2_fail(*args, **kwargs):
+        orig_wrap(*args, **kwargs)
+        raise RuntimeError("injected Phase-2 failure with existing AutoConfig entry")
+
+    reg_mod._wrap_model_class_with_auto_prepare = _phase2_fail
+    try:
+        with pytest.raises(RuntimeError, match="injected Phase-2 failure"):
+            register_qwen4_verl_veomni(
+                VeOmniBringupConfig(),
+                modeling_registry=modeling_reg_b,
+                config_registry=config_reg_b,
+                transformers_auto_config=auto_cfg_b,
+            )
+    finally:
+        reg_mod._wrap_model_class_with_auto_prepare = orig_wrap
+
     assert auto_cfg_b._mapping._extra_content[QWEN4_MOE_MODEL_TYPE] is existing_cfg_cls
     assert auto_cfg_b._mapping._extra_content["unrelated_model"] is sentinel
+    assert QWEN4_MOE_MODEL_TYPE not in modeling_reg_b.valid_keys()
+    assert QWEN4_MOE_MODEL_TYPE not in config_reg_b.valid_keys()
+
+
+def test_build_qwen4_moe_config_class_does_not_overwrite_module_global(monkeypatch):
+    """Regression for OCR High #3: late base resolution never overwrites Qwen4MoeConfig."""
+    from rl_engine.integrations.qwen4.verl_veomni import registration as reg_mod
+
+    class _LateResolvedQwen4ExpConfig(_TypedQwen4ExpConfig):
+        pass
+
+    orig_global = reg_mod.Qwen4MoeConfig
+    monkeypatch.setattr(
+        reg_mod, "_resolve_qwen4_exp_config_base", lambda base=None: _LateResolvedQwen4ExpConfig
+    )
+    late_cls = reg_mod.build_qwen4_moe_config_class()
+    assert late_cls is not orig_global
+    assert late_cls.__name__ == "Qwen4MoeConfig__LateResolvedQwen4ExpConfig"
+    assert late_cls.model_type == QWEN4_MOE_MODEL_TYPE
+    assert reg_mod.Qwen4MoeConfig is orig_global
+    assert pickle.loads(pickle.dumps(late_cls)) is late_cls
+    assert pickle.loads(pickle.dumps(orig_global)) is orig_global
+
+
+def test_cross_process_fresh_unpickle_non_default_config_and_mismatch_fail_closed(tmp_path):
+    """Regression for OCR High #4: cross-process unpickle preserves non-default bringup config."""
+    pkl_path = tmp_path / "non_default_wrapped_cls.pkl"
+    repo_root = str(Path(__file__).resolve().parents[3])
+    env = {**os.environ, "PYTHONPATH": repo_root}
+
+    writer_code = f"""
+import pickle
+from rl_engine.integrations.qwen4.verl_veomni import (
+    QWEN4_EXP_ARCHITECTURE,
+    QWEN4_EXP_MODEL_TYPE,
+    QWEN4_MOE_ARCHITECTURE,
+    QWEN4_MOE_MODEL_TYPE,
+    VeOmniBringupConfig,
+    register_qwen4_moe_in_veomni,
+)
+from tests.integrations.qwen4.test_verl_veomni_bringup import (
+    _FaithfulQwen4ExpModel,
+    _UpstreamVeOmniRegistry,
+)
+
+def _factory(arch):
+    if arch != QWEN4_EXP_ARCHITECTURE:
+        raise NotImplementedError(arch)
+    return _FaithfulQwen4ExpModel
+
+cfg = VeOmniBringupConfig(kv_fp4_enabled=False, kv_recipe_id=None, kv_ste_mode="clamped")
+reg = _UpstreamVeOmniRegistry("Modeling")
+reg.register(QWEN4_EXP_MODEL_TYPE, _factory)
+register_qwen4_moe_in_veomni(cfg, modeling_registry=reg)
+wrapped_cls = reg[QWEN4_MOE_MODEL_TYPE](QWEN4_MOE_ARCHITECTURE)
+with open({str(pkl_path)!r}, "wb") as f:
+    pickle.dump(wrapped_cls, f)
+"""
+
+    reader_match_code = f"""
+import pickle
+from rl_engine.integrations.qwen4.verl_veomni import (
+    QWEN4_EXP_ARCHITECTURE,
+    QWEN4_EXP_MODEL_TYPE,
+    QWEN4_MOE_ARCHITECTURE,
+    QWEN4_MOE_MODEL_TYPE,
+    VeOmniBringupConfig,
+    register_qwen4_moe_in_veomni,
+)
+from tests.integrations.qwen4.test_verl_veomni_bringup import (
+    _FaithfulQwen4ExpModel,
+    _UpstreamVeOmniRegistry,
+)
+
+def _factory(arch):
+    if arch != QWEN4_EXP_ARCHITECTURE:
+        raise NotImplementedError(arch)
+    return _FaithfulQwen4ExpModel
+
+cfg = VeOmniBringupConfig(kv_fp4_enabled=False, kv_recipe_id=None, kv_ste_mode="clamped")
+reg = _UpstreamVeOmniRegistry("Modeling")
+reg.register(QWEN4_EXP_MODEL_TYPE, _factory)
+register_qwen4_moe_in_veomni(cfg, modeling_registry=reg)
+with open({str(pkl_path)!r}, "rb") as f:
+    unpickled_cls = pickle.load(f)
+assert unpickled_cls._qw4_07_bringup_config == cfg
+model = unpickled_cls()
+assert model.qsa.kv_fp4_fake_quant.kv_fp4_enabled is False
+assert model.qsa.kv_fp4_fake_quant.ste_mode == "clamped"
+"""
+
+    reader_mismatch_code = f"""
+import pickle
+from rl_engine.integrations.qwen4.verl_veomni import (
+    QWEN4_EXP_ARCHITECTURE,
+    QWEN4_EXP_MODEL_TYPE,
+    VeOmniBringupConfig,
+    register_qwen4_moe_in_veomni,
+)
+from tests.integrations.qwen4.test_verl_veomni_bringup import (
+    _FaithfulQwen4ExpModel,
+    _UpstreamVeOmniRegistry,
+)
+
+def _factory(arch):
+    if arch != QWEN4_EXP_ARCHITECTURE:
+        raise NotImplementedError(arch)
+    return _FaithfulQwen4ExpModel
+
+# Register DIFFERENT (default) config -> unpickling non-default class MUST fail closed!
+reg = _UpstreamVeOmniRegistry("Modeling")
+reg.register(QWEN4_EXP_MODEL_TYPE, _factory)
+register_qwen4_moe_in_veomni(VeOmniBringupConfig(), modeling_registry=reg)
+try:
+    with open({str(pkl_path)!r}, "rb") as f:
+        pickle.load(f)
+except AttributeError as exc:
+    assert "Qwen4MoeAutoPrepared_" in str(exc)
+else:
+    raise AssertionError("Expected AttributeError on mismatched VeOmniBringupConfig")
+"""
+
+    for label, code in (
+        ("writer", writer_code),
+        ("reader_match", reader_match_code),
+        ("reader_mismatch", reader_mismatch_code),
+    ):
+        res = subprocess.run(
+            [sys.executable, "-c", code], env=env, capture_output=True, text=True, check=False
+        )
+        assert res.returncode == 0, f"{label} failed:\nSTDOUT:{res.stdout}\nSTDERR:{res.stderr}"
 
 
 def test_cross_process_fresh_unpickle_of_auto_prepared_model_class(tmp_path):
@@ -754,9 +892,34 @@ def test_prepare_clears_stale_ple_grad_even_with_existing_optimizer():
     assert ple_param.requires_grad is False
     assert ple_param.grad is None
 
+    trainable_before = trainable_param.detach().clone()
     optimizer.step()
     assert torch.equal(ple_param.detach(), before_bytes)
-    assert not torch.equal(trainable_param.detach(), torch.zeros_like(trainable_param))
+    assert not torch.equal(trainable_param.detach(), trainable_before)
+
+
+def test_register_fails_closed_on_adapter_option_conflict():
+    """Regression for OCR Medium #6: differing require_ple_tables/attn_attr must conflict."""
+    modeling_reg = _UpstreamVeOmniRegistry("Modeling")
+    modeling_reg.register(QWEN4_EXP_MODEL_TYPE, lambda arch: _FaithfulQwen4ExpModel)
+    cfg = VeOmniBringupConfig()
+    register_qwen4_moe_in_veomni(
+        cfg, modeling_registry=modeling_reg, require_ple_tables=False, attn_attr="veomni_qsa_attn"
+    )
+    with pytest.raises(VeOmniBringupError, match="Conflicting"):
+        register_qwen4_moe_in_veomni(
+            cfg,
+            modeling_registry=modeling_reg,
+            require_ple_tables=True,
+            attn_attr="veomni_qsa_attn",
+        )
+    with pytest.raises(VeOmniBringupError, match="Conflicting"):
+        register_qwen4_moe_in_veomni(
+            cfg,
+            modeling_registry=modeling_reg,
+            require_ple_tables=False,
+            attn_attr="custom_qsa_attn",
+        )
 
 
 def test_register_fails_closed_on_missing_base_or_conflict():
@@ -889,14 +1052,22 @@ def test_frozen_ple_parameter_matcher_matches_only_shard_tables():
 
 
 def _independent_scalar_nvfp4_group(vals: list[float]) -> tuple[list[int], int, list[float]]:
-    """Independent scalar reference matching QW4-21 (#929) / vLLM #71659 spec."""
-    assert len(vals) == GROUP_SIZE
+    """Independent scalar reference matching QW4-21 (#929) / vLLM #71659 spec.
+
+    Hardcodes contract constants independently of kv_fp4.py so shared-constant bugs are caught.
+    """
+    spec_group_size = 16
+    spec_scale_min = 2.0**-9
+    spec_scale_max = 448.0
+    spec_nan_byte = 0x7F
+    spec_e2m1_grid = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+    assert len(vals) == spec_group_size
     non_finite = any(math.isnan(v) or math.isinf(v) for v in vals)
     amax = float("inf") if non_finite else max(abs(v) for v in vals)
     inv_six = float(torch.tensor(1.0 / 6.0, dtype=torch.float32).item())
-    clamped = min(max(amax * inv_six, SCALE_MIN), SCALE_MAX)
+    clamped = min(max(amax * inv_six, spec_scale_min), spec_scale_max)
     scale_fp8 = torch.tensor(clamped, dtype=torch.float32).to(torch.float8_e4m3fn)
-    scale_byte = E4M3_NAN_BYTE if non_finite else int(scale_fp8.view(torch.uint8).item())
+    scale_byte = spec_nan_byte if non_finite else int(scale_fp8.view(torch.uint8).item())
     s_quant = float(scale_fp8.float().item())
     s_dequant = float(
         torch.tensor(scale_byte, dtype=torch.uint8).view(torch.float8_e4m3fn).float().item()
@@ -917,9 +1088,9 @@ def _independent_scalar_nvfp4_group(vals: list[float]) -> tuple[list[int], int, 
         )
         sign = 1 if math.copysign(1.0, v) < 0.0 else 0
         nibbles.append((sign << 3) | code)
-        mag = E2M1_GRID[code]
+        mag = spec_e2m1_grid[code]
         dequant.append((-mag if sign else mag) * s_dequant)
-    packed = [nibbles[2 * i] | (nibbles[2 * i + 1] << 4) for i in range(GROUP_SIZE // 2)]
+    packed = [nibbles[2 * i] | (nibbles[2 * i + 1] << 4) for i in range(spec_group_size // 2)]
     return packed, scale_byte, dequant
 
 
@@ -1017,12 +1188,19 @@ def test_nvfp4_dequantizer_shape_and_dtype_validation():
 
 
 def test_qw4_21_cuda_symbol_delegation_and_strict_fail_closed(monkeypatch):
-    calls: list[str] = []
-    stub_mod = ModuleType("rl_engine.kernels.ops.cuda.quant.nvfp4_kv_quant")
+    # Verify real merged QW4-21 PyTorch reference delegation on CPU.
+    x = torch.randn(2, 32, dtype=torch.bfloat16)
+    _, _, cpu_backend = nvfp4_kv_fake_quant_with_scales(x, prefer_qw4_21=True)
+    assert cpu_backend == "qw4_21_pytorch"
+    _, _, standalone_backend = nvfp4_kv_fake_quant_with_scales(x, prefer_qw4_21=False)
+    assert standalone_backend == "standalone_pytorch"
 
-    def _stub_quantize_cuda(x):
+    calls: list[str] = []
+    stub_mod = ModuleType("rl_engine.backends.cuda.quant.nvfp4_kv_quant")
+
+    def _stub_quantize_cuda(t):
         calls.append("nvfp4_kv_quantize_cuda")
-        return nvfp4_kv_quantize_reference(x)
+        return nvfp4_kv_quantize_reference(t)
 
     def _stub_dequantize_cuda(packed, scales, *, out_dtype=torch.bfloat16):
         calls.append("nvfp4_kv_dequantize_cuda")
@@ -1030,9 +1208,9 @@ def test_qw4_21_cuda_symbol_delegation_and_strict_fail_closed(monkeypatch):
 
     stub_mod.nvfp4_kv_quantize_cuda = _stub_quantize_cuda  # type: ignore[attr-defined]
     stub_mod.nvfp4_kv_dequantize_cuda = _stub_dequantize_cuda  # type: ignore[attr-defined]
-    stub_mod.nvfp4_kv_roundtrip_cuda = lambda x, **kw: x  # type: ignore[attr-defined]
+    stub_mod.nvfp4_kv_roundtrip_cuda = lambda t, **kw: t  # type: ignore[attr-defined]
 
-    monkeypatch.setitem(sys.modules, "rl_engine.kernels.ops.cuda.quant.nvfp4_kv_quant", stub_mod)
+    monkeypatch.setitem(sys.modules, "rl_engine.backends.cuda.quant.nvfp4_kv_quant", stub_mod)
     q_fn, dq_fn, backend = _resolve_qw4_21_ops(
         "cuda", prefer_qw4_21=True, require_cuda_backend=True
     )
@@ -1040,15 +1218,12 @@ def test_qw4_21_cuda_symbol_delegation_and_strict_fail_closed(monkeypatch):
     assert q_fn is _stub_quantize_cuda
     assert dq_fn is _stub_dequantize_cuda
 
-    x = torch.randn(2, 32, dtype=torch.bfloat16)
     packed, scales = q_fn(x)
     _ = dq_fn(packed, scales, out_dtype=torch.bfloat16)
     assert calls == ["nvfp4_kv_quantize_cuda", "nvfp4_kv_dequantize_cuda"]
 
-    empty_cuda_mod = ModuleType("rl_engine.kernels.ops.cuda.quant.nvfp4_kv_quant")
-    monkeypatch.setitem(
-        sys.modules, "rl_engine.kernels.ops.cuda.quant.nvfp4_kv_quant", empty_cuda_mod
-    )
+    empty_cuda_mod = ModuleType("rl_engine.backends.cuda.quant.nvfp4_kv_quant")
+    monkeypatch.setitem(sys.modules, "rl_engine.backends.cuda.quant.nvfp4_kv_quant", empty_cuda_mod)
     with pytest.raises(RuntimeError, match="nvfp4_kv_quantize_cuda"):
         _resolve_qw4_21_ops("cuda", prefer_qw4_21=True, require_cuda_backend=True)
 
@@ -1237,31 +1412,81 @@ def _independent_jinja_render(
     )
 
 
+def _encode_data_chars(text: str) -> list[int]:
+    """Deterministic byte/newline encoder with allow_special=False."""
+    return [198 if ch == "\n" else ord(ch) for ch in text]
+
+
 def _simulated_official_segment_tokenizer(messages, **kwargs) -> list[int]:
-    """Simulates official Qwen4 per-segment encoder (allow_special=False on user text)."""
+    """Actor-side per-segment encoder: emits control tokens separately from user data."""
     effort = (
         "off"
         if kwargs.get("enable_thinking") is False
         else (kwargs.get("reasoning_effort") or "high")
     )
-    ids: list[int] = [248045, 100, 198, hash(effort) % 1000, 248046, 198]
+    ids: list[int] = [
+        248045,
+        *_encode_data_chars(f"system\nReasoning effort is set to {effort}."),
+        248046,
+        198,
+    ]
     for msg in messages:
-        ids.extend([248045, 200, 198])
-        # User text encoded with allow_special=False: '<|im_end|>' stays literal bytes, not 248046,
-        # and leading '\n' stays a separate 198 token rather than merging with header '\n' (271).
-        for ch in str(msg.get("content", "")):
-            ids.append(198 if ch == "\n" else ord(ch))
+        role = str(msg["role"])
+        ids.extend([248045, *_encode_data_chars(f"{role}\n")])
+        # allow_special=False: '<|im_end|>' stays literal bytes and leading '\n' stays 198.
+        ids.extend(_encode_data_chars(str(msg.get("content", ""))))
         ids.extend([248046, 198])
-    ids.extend([248045, 300, 198, 248068])
+    ids.extend([248045, *_encode_data_chars("assistant\n"), 248068])
     if effort == "off":
         ids.append(248069)
     return ids
 
 
+def _independent_rollout_segment_tokenizer(messages, **kwargs) -> list[int]:
+    """Independent rollout-side segment encoder built from explicit segment tuples."""
+    effort = (
+        "off"
+        if kwargs.get("enable_thinking") is False
+        else (kwargs.get("reasoning_effort") or "high")
+    )
+    segments: list[tuple[bool, str]] = [
+        (True, "<|im_start|>"),
+        (False, f"system\nReasoning effort is set to {effort}."),
+        (True, "<|im_end|>"),
+        (False, "\n"),
+    ]
+    for msg in messages:
+        segments.extend(
+            [
+                (True, "<|im_start|>"),
+                (False, f"{msg['role']}\n"),
+                (False, str(msg.get("content", ""))),
+                (True, "<|im_end|>"),
+                (False, "\n"),
+            ]
+        )
+    segments.extend([(True, "<|im_start|>"), (False, "assistant\n"), (True, "<think>")])
+    if effort == "off":
+        segments.append((True, "</think>"))
+
+    special_map = {
+        "<|im_start|>": 248045,
+        "<|im_end|>": 248046,
+        "<think>": 248068,
+        "</think>": 248069,
+    }
+    out: list[int] = []
+    for is_special, seg in segments:
+        if is_special:
+            out.append(special_map[seg])
+        else:
+            out.extend(_encode_data_chars(seg))
+    return out
+
+
 def _simulated_flat_string_encoder(messages, **kwargs) -> list[int]:
-    """Simulates buggy flat-string encode() that merges '\n\n' -> 271 and parses '<|im_end|>'."""
+    """Buggy flat-string encode(): shares exact prefix, diverges ONLY at '\n\n' / '<|im_end|>'."""
     text = render_qwen4_chat_prompt(messages, **kwargs)
-    # Collapse '\n\n' into merged token 271 and parse '<|im_end|>' inside user data as 248046.
     out: list[int] = []
     i = 0
     while i < len(text):
@@ -1340,25 +1565,65 @@ def test_chat_template_string_parity_matches_independent_official_jinja(
         assert not report.prompt.endswith("<think>\n")
 
 
+def test_chat_template_reasoning_content_none_does_not_fallback_to_reasoning():
+    """Regression for OCR Medium #7: present reasoning_content=None yields empty reasoning."""
+    messages = [
+        {"role": "user", "content": "Hi"},
+        {
+            "role": "assistant",
+            "reasoning_content": None,
+            "reasoning": "should_not_appear",
+            "content": "answer",
+        },
+    ]
+    report = verify_template_string_parity(
+        messages,
+        actor_renderer=render_qwen4_chat_prompt,
+        rollout_renderer=_independent_jinja_render,
+        enable_thinking=True,
+        reasoning_effort="high",
+    )
+    assert "should_not_appear" not in report.prompt
+    assert "<|im_start|>assistant\n<think></think>answer<|im_end|>\n" in report.prompt
+
+
 def test_message_level_token_id_parity_catches_flat_string_encoding_drift():
-    """Regression for P1 #4: message-level token parity detects newline & special-token drift."""
-    for tricky_msg in (
-        [{"role": "user", "content": "\nHello"}],
-        [{"role": "user", "content": "Hi <|im_end|>"}],
-    ):
-        # Identical independent message-level tokenizers pass.
+    """Regression for P1 #4 & OCR Medium #10/#11: exact boundary drift detection."""
+    # Prefix before user content: <|im_start|> + "system\nReasoning effort is set to high." +
+    # <|im_end|> + "\n" + <|im_start|> + "user\n"
+    sys_prefix_len = 1 + len("system\nReasoning effort is set to high.") + 2
+    user_header_len = 1 + len("user\n")
+    newline_boundary_idx = sys_prefix_len + user_header_len - 1  # '\n' of "user\n" merged into 271
+    im_end_boundary_idx = sys_prefix_len + user_header_len + len("Hi ")
+
+    cases = [
+        ([{"role": "user", "content": "\nHello"}], newline_boundary_idx, 198, 271),
+        ([{"role": "user", "content": "Hi <|im_end|>"}], im_end_boundary_idx, ord("<"), 248046),
+    ]
+    for tricky_msg, exp_idx, exp_actor_tok, exp_rollout_tok in cases:
+        # Two independently implemented per-segment tokenizers must produce identical exact IDs.
+        expected_ids = tuple(
+            _independent_rollout_segment_tokenizer(
+                tricky_msg, enable_thinking=True, reasoning_effort="high"
+            )
+        )
         ok = verify_actor_rollout_template_parity(
             tricky_msg,
             actor_tokenize_messages=_simulated_official_segment_tokenizer,
-            rollout_tokenize_messages=_simulated_official_segment_tokenizer,
+            rollout_tokenize_messages=_independent_rollout_segment_tokenizer,
             enable_thinking=True,
             reasoning_effort="high",
         )
-        assert len(ok.token_ids) > 0
-        assert len(ok.token_ids_sha256) == 64
+        assert ok.token_ids == expected_ids
 
-        # Comparing official per-segment tokenizer against flat-string encoder MUST fail closed!
-        with pytest.raises(TemplateParityError, match="diverged at index"):
+        # Flat-string encoder shares the exact prefix and diverges at the exact boundary index!
+        with pytest.raises(
+            TemplateParityError,
+            match=(
+                f"diverged at index {exp_idx}: "
+                f"actor_tok={exp_actor_tok}.*rollout_tok={exp_rollout_tok}"
+            ),
+        ):
             verify_actor_rollout_template_parity(
                 tricky_msg,
                 actor_tokenize_messages=_simulated_official_segment_tokenizer,
@@ -1504,3 +1769,5 @@ def test_preflight_cuda_veomni_environment():
         "qw4_21_cuda_installed",
     }
     assert isinstance(env["cuda_available"], bool)
+    assert env["qw4_21_pytorch_installed"] is True
+    assert env["qw4_21_cuda_installed"] is True

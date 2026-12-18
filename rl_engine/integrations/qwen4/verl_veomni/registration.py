@@ -26,8 +26,10 @@ Integrates directly with pinned upstream ``ByteDance-Seed/VeOmni`` (``3336c403``
 from __future__ import annotations
 
 import copy
+import hashlib
 import importlib
 import importlib.util
+import json
 import re
 from dataclasses import asdict, dataclass
 from typing import Any, Callable, Mapping, MutableMapping
@@ -313,9 +315,16 @@ def build_qwen4_moe_config_class(base_config_cls: type | None = None) -> type:
     if resolved_base in _CONFIG_CLASS_CACHE:
         return _CONFIG_CLASS_CACHE[resolved_base]
 
-    cls_name = (
-        "Qwen4MoeConfig" if base_config_cls is None else f"Qwen4MoeConfig_{resolved_base.__name__}"
-    )
+    if base_config_cls is None and "Qwen4MoeConfig" not in globals():
+        cls_name = "Qwen4MoeConfig"
+    else:
+        cls_name = f"Qwen4MoeConfig_{resolved_base.__name__}"
+    existing = globals().get(cls_name)
+    if existing is not None:
+        raise VeOmniBringupError(
+            f"Refusing to overwrite existing config class {cls_name!r} ({existing!r}) "
+            f"for base {resolved_base!r}."
+        )
     namespace: dict[str, Any] = {
         "__module__": __name__,
         "__qualname__": cls_name,
@@ -564,6 +573,26 @@ def _auto_prepared_from_pretrained(cls: type, *args: Any, **kwargs: Any) -> Any:
     return model
 
 
+def _auto_prepare_config_fingerprint(
+    bringup_config: VeOmniBringupConfig,
+    require_ple_tables: bool,
+    require_qsa_modules: bool,
+    attn_attr: str,
+) -> str:
+    """Compute a deterministic 12-hex fingerprint encoding the exact auto-prepare config."""
+    payload = json.dumps(
+        {
+            "bringup_config": bringup_config.to_dict(),
+            "require_ple_tables": require_ple_tables,
+            "require_qsa_modules": require_qsa_modules,
+            "attn_attr": attn_attr,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()[:12]
+
+
 def _wrap_model_class_with_auto_prepare(
     base_model_cls: type,
     bringup_config: VeOmniBringupConfig,
@@ -574,8 +603,9 @@ def _wrap_model_class_with_auto_prepare(
 ) -> type:
     """Create (and cache) a module-level, pickleable auto-preparing subclass of ``base_model_cls``.
 
-    Bound into module globals with proper ``__module__`` and ``__qualname__`` so
-    ``pickle.dumps(cls)`` works cleanly for Ray / FSDP worker serialization.
+    Encodes a deterministic ``VeOmniBringupConfig`` + adapter-option fingerprint in the class
+    name so distinct configs never collide and cross-process unpickling fails closed if the
+    exact matching config has not been registered.
     """
     cache_key = (
         base_model_cls,
@@ -589,12 +619,15 @@ def _wrap_model_class_with_auto_prepare(
         globals().setdefault(cached.__name__, cached)
         return cached
 
-    base_name = f"Qwen4MoeAutoPrepared_{base_model_cls.__name__}"
-    cls_name = base_name
-    suffix = 1
-    while cls_name in globals():
-        cls_name = f"{base_name}_{suffix}"
-        suffix += 1
+    fp = _auto_prepare_config_fingerprint(
+        bringup_config, require_ple_tables, require_qsa_modules, attn_attr
+    )
+    cls_name = f"{_AUTO_PREPARE_PREFIX}{base_model_cls.__name__}__{fp}"
+    existing = globals().get(cls_name)
+    if existing is not None:
+        raise VeOmniBringupError(
+            f"Refusing to overwrite existing auto-prepared model class {cls_name!r}."
+        )
 
     namespace: dict[str, Any] = {
         "__module__": __name__,
@@ -685,6 +718,11 @@ def _make_qwen4_moe_modeling_adapter(
 
     register_qwen4_moe_modeling._qw4_07_base = base_modeling_fn  # type: ignore[attr-defined]
     register_qwen4_moe_modeling._qw4_07_config = bringup_config  # type: ignore[attr-defined]
+    register_qwen4_moe_modeling._qw4_07_adapter_options = (  # type: ignore[attr-defined]
+        require_ple_tables,
+        require_qsa_modules,
+        attn_attr,
+    )
     return register_qwen4_moe_modeling
 
 
@@ -712,6 +750,7 @@ def _check_entry_conflict(
     registry_name: str,
     adapter_base: Any | None = None,
     adapter_config: VeOmniBringupConfig | None = None,
+    adapter_options: tuple[bool, bool, str] | None = None,
 ) -> bool:
     """Validate whether ``key`` can be registered without mutating ``registry``.
 
@@ -727,6 +766,7 @@ def _check_entry_conflict(
         adapter_base is not None
         and getattr(existing, "_qw4_07_base", None) is adapter_base
         and getattr(existing, "_qw4_07_config", None) == adapter_config
+        and getattr(existing, "_qw4_07_adapter_options", None) == adapter_options
     ):
         return False
     if getattr(existing, "_qw4_07_config_factory", False) and getattr(
@@ -864,6 +904,7 @@ def register_qwen4_moe_in_veomni(
         require_qsa_modules=require_qsa_modules,
         attn_attr=attn_attr,
     )
+    adapter_options = (require_ple_tables, require_qsa_modules, attn_attr)
     need_modeling_moe = _check_entry_conflict(
         modeling_registry,
         QWEN4_MOE_MODEL_TYPE,
@@ -871,13 +912,18 @@ def register_qwen4_moe_in_veomni(
         registry_name="veomni.MODELING_REGISTRY",
         adapter_base=base_modeling_fn,
         adapter_config=bringup_config,
+        adapter_options=adapter_options,
     )
 
     if getattr(existing_exp_fn, "_qw4_07_base", None) is base_modeling_fn:
         existing_moe = getattr(existing_exp_fn, "_qw4_07_moe_adapter", None)
-        if getattr(existing_moe, "_qw4_07_config", None) != bringup_config:
+        if (
+            getattr(existing_moe, "_qw4_07_config", None) != bringup_config
+            or getattr(existing_moe, "_qw4_07_adapter_options", None) != adapter_options
+        ):
             raise VeOmniBringupError(
-                "Conflicting bringup_config already wrapped on MODELING_REGISTRY['qwen4_exp']."
+                "Conflicting bringup_config or adapter options already wrapped on "
+                "MODELING_REGISTRY['qwen4_exp']."
             )
         need_exp_dispatch = False
     else:
@@ -1039,9 +1085,10 @@ def register_qwen4_verl_veomni(
 
 
 def __getattr__(name: str) -> Any:
-    """PEP 562 fallback so fresh processes can unpickle ``Qwen4MoeAutoPrepared_<Base>`` classes."""
+    """PEP 562 fallback for ``Qwen4MoeAutoPrepared_<Base>__<fp>``; fails closed on mismatch."""
     if name.startswith(_AUTO_PREPARE_PREFIX):
-        base_name = name[len(_AUTO_PREPARE_PREFIX) :]
+        suffix = name[len(_AUTO_PREPARE_PREFIX) :]
+        base_name = suffix.split("__", 1)[0]
         for adapter in reversed(_ACTIVE_MOE_ADAPTERS):
             for arch in (QWEN4_MOE_ARCHITECTURE, base_name):
                 try:
@@ -1051,26 +1098,9 @@ def __getattr__(name: str) -> Any:
                 if name in globals():
                     return globals()[name]
 
-        if base_name == QWEN4_EXP_ARCHITECTURE:
-            try:
-                veomni_mod = importlib.import_module(
-                    "veomni.models.transformers.qwen4_exp.modeling_qwen4_exp"
-                )
-                base_cls = getattr(veomni_mod, QWEN4_EXP_ARCHITECTURE, None)
-            except Exception:
-                base_cls = None
-            if isinstance(base_cls, type) and issubclass(base_cls, torch.nn.Module):
-                cfg = (
-                    getattr(_ACTIVE_MOE_ADAPTERS[-1], "_qw4_07_config", None)
-                    if _ACTIVE_MOE_ADAPTERS
-                    else None
-                )
-                wrapped = _wrap_model_class_with_auto_prepare(
-                    base_cls, cfg if isinstance(cfg, VeOmniBringupConfig) else VeOmniBringupConfig()
-                )
-                if wrapped.__name__ == name:
-                    return wrapped
-                if name in globals():
-                    return globals()[name]
+        raise AttributeError(
+            f"Cannot reconstruct {name!r} without a matching registered VeOmniBringupConfig; "
+            "call register_qwen4_verl_veomni(...) with the matching config before unpickling."
+        )
 
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

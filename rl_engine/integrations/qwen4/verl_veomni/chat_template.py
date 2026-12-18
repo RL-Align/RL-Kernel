@@ -258,10 +258,14 @@ def render_qwen4_chat_prompt(
         elif role == "assistant":
             if not opts.preserve_thinking and idx < last_user:
                 reasoning = ""
-            elif "reasoning_content" in msg and msg["reasoning_content"] is not None:
-                reasoning = str(msg["reasoning_content"]).strip()
-            elif "reasoning" in msg and msg["reasoning"] is not None:
-                reasoning = str(msg["reasoning"]).strip()
+            elif "reasoning_content" in msg:
+                reasoning = (
+                    ""
+                    if msg["reasoning_content"] is None
+                    else str(msg["reasoning_content"]).strip()
+                )
+            elif "reasoning" in msg:
+                reasoning = "" if msg["reasoning"] is None else str(msg["reasoning"]).strip()
             else:
                 reasoning = ""
             trimmed_content = content.strip()
