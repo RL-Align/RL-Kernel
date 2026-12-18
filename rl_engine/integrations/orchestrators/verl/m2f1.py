@@ -10,6 +10,22 @@ def enabled():
     return os.environ.get("RLK_PLUGIN_M2F1") == "1"
 
 
+def reconcile_visible_devices(environ=None):
+    """Make HIP_VISIBLE_DEVICES equal to CUDA_VISIBLE_DEVICES where both are set and differ.
+
+    verl's vLLMHttpServer sets CUDA_VISIBLE_DEVICES to its replica's Ray GPU ids (an engine on GPUs 4-7 gets
+    "4,5,6,7") but leaves the container's HIP_VISIBLE_DEVICES (all eight GPUs), and the HIP runtime aborts
+    on the conflict (agent.cpp "Conflicting visibility"). The container lists GPUs 0-7 in order, so Ray's GPU
+    ids are the HIP device ids and the CUDA value is the one to keep. Returns the value set, or None.
+    """
+    environ = os.environ if environ is None else environ
+    cuda, hip = environ.get("CUDA_VISIBLE_DEVICES"), environ.get("HIP_VISIBLE_DEVICES")
+    if enabled() and cuda and hip and cuda != hip:
+        environ["HIP_VISIBLE_DEVICES"] = cuda
+        return cuda
+    return None
+
+
 def recording():
     """Debug recording of raw data (RLK_PLUGIN_RECORD=1); off, the Plugin writes only its own receipts."""
     return enabled() and os.environ.get("RLK_PLUGIN_RECORD") == "1"
@@ -159,6 +175,9 @@ def rollout_identity(worker):
     # indexes that list. The Recipe's engine_rank_map names the (node, GPU) of each TP rank.
     planned = [tuple(pair) for pair in rollout["engine_rank_map"][replica]]
     visible = [int(i) for i in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")]
+    hip = os.environ.get("HIP_VISIBLE_DEVICES")
+    if hip is not None and [int(i) for i in hip.split(",")] != visible:
+        raise ValueError("HIP_VISIBLE_DEVICES and CUDA_VISIBLE_DEVICES differ in the Rollout worker")
     if (
         visible != [gpu for _, gpu in planned]
         or len({node for node, _ in planned}) != 1

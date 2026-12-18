@@ -597,3 +597,20 @@ def test_hbm_sample_carries_gpu_identity_and_phases(tmp_path, monkeypatch):
         dict(pci_bus_id="0000:03:00.0", vram_used_raw=3),
         dict(pci_bus_id="0000:04:00.0", vram_used_raw=4),
     ]
+
+
+def test_server_visible_devices_are_made_consistent(monkeypatch):
+    from rl_engine.integrations.orchestrators.verl.m2f1 import reconcile_visible_devices
+
+    monkeypatch.setenv("RLK_PLUGIN_M2F1", "1")
+    # a TP4 engine on GPUs 4-7: verl sets CUDA_VISIBLE_DEVICES, the container keeps all eight in HIP
+    environ = dict(CUDA_VISIBLE_DEVICES="4,5,6,7", HIP_VISIBLE_DEVICES="0,1,2,3,4,5,6,7")
+    assert reconcile_visible_devices(environ) == "4,5,6,7"
+    assert environ["HIP_VISIBLE_DEVICES"] == "4,5,6,7"
+    same = dict(CUDA_VISIBLE_DEVICES="0,1", HIP_VISIBLE_DEVICES="0,1")
+    only_hip = dict(HIP_VISIBLE_DEVICES="3")
+    assert reconcile_visible_devices(same) is None and reconcile_visible_devices(only_hip) is None
+    assert only_hip == dict(HIP_VISIBLE_DEVICES="3")
+    monkeypatch.delenv("RLK_PLUGIN_M2F1")
+    other = dict(CUDA_VISIBLE_DEVICES="4", HIP_VISIBLE_DEVICES="0,1,2,3")
+    assert reconcile_visible_devices(other) is None and other["HIP_VISIBLE_DEVICES"] == "0,1,2,3"

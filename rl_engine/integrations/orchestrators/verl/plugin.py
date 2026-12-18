@@ -12,6 +12,7 @@ from dataclasses import dataclass
 
 import torch
 
+from .m2f1 import reconcile_visible_devices
 from .native_engine import RLKNativeMcoreEngineConfig, RLKNativeMegatronEngine
 
 # native_engine installs the pinned process-local import adapters first.
@@ -30,6 +31,11 @@ def logical_cases(input_ids):
     if not cases:
         raise ValueError("empty microbatch")
     return list(cases.values())
+
+
+# The Plugin is imported through model.external_lib in every verl process; in a vLLM server it runs after
+# verl set CUDA_VISIBLE_DEVICES and before the model registry inspection starts a subprocess.
+reconcile_visible_devices()
 
 
 @dataclass
