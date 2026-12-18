@@ -147,6 +147,16 @@ class DSV4ROCmWorkerExtension(vLLMColocateWorkerExtension):
         from rl_engine.integrations.orchestrators.verl.weight_protocol import WeightTransaction
 
         started = time.perf_counter()
+        from rl_engine.integrations.orchestrators.verl.m2f1 import enabled as plugin_enabled
+
+        if plugin_enabled() and self._rlk_placement["tp_rank"] == 0:
+            from rl_engine.integrations.orchestrators.verl.hbm import mark_phase
+
+            mark_phase(
+                self._rlk_placement["node_ip"],
+                f"rollout-engine{self._rlk_placement['engine']}",
+                "rollout_weight_sync",
+            )
         if peft_config:
             raise ValueError("native packed DSV4 does not use LoRA synchronization")
         worker = self._rlk_worker
@@ -183,6 +193,9 @@ class DSV4ROCmWorkerExtension(vLLMColocateWorkerExtension):
         if enabled():
             self._rlk_last_readback.update(self._rlk_placement)
             self._rlk_last_readback.update(
+                gpu_memory_utilization=self.vllm_config.cache_config.gpu_memory_utilization
+            )
+            self._rlk_last_readback.update(
                 sync_seconds=time.perf_counter() - started,
                 peak_allocated_bytes=torch.cuda.max_memory_allocated(),
                 peak_reserved_bytes=torch.cuda.max_memory_reserved(),
@@ -193,6 +206,10 @@ class DSV4ROCmWorkerExtension(vLLMColocateWorkerExtension):
                 f"rollout-engine{identity['engine']}-tp{identity['tp_rank']}-v{version}.json",
                 self._rlk_last_readback,
             )
+            if identity["tp_rank"] == 0:
+                from rl_engine.integrations.orchestrators.verl.hbm import mark_phase
+
+                mark_phase(identity["node_ip"], f"rollout-engine{identity['engine']}", "rollout_idle")
         return self._rlk_last_readback
 
     def rlk_weight_readback(self):

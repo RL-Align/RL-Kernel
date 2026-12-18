@@ -132,6 +132,34 @@ def test_preflight_cannot_execute_on_cpu():
         runtime_preflight("/missing", "/missing", "/missing", ["node0", "node1"], "auto")
 
 
+def write_raw_records(root, profile, version, world):
+    """Generated batch of version - 1 and the update tensors/losses of the last stage ranks."""
+    grpo, rollout = profile["grpo"], profile["rollout"]
+    total = grpo["train_batch_prompts"] * grpo["responses_per_prompt"]
+    samples = [
+        dict(
+            id=f"s{i}",
+            seed=i,
+            prompt_ids=[1, 2],
+            response_ids=[3, 4, 5],
+            rollout_logprobs=[-0.5, -0.25, -1.0],
+            raw_reward=1.0,
+            engine_index=[i % rollout["instances"]],
+        )
+        for i in range(total)
+    ]
+    directory = root / f"v{version - 1}-generate"
+    directory.mkdir()
+    (directory / "generated-batch.json").write_text(
+        json.dumps(dict(weight_version=version - 1, samples=samples))
+    )
+    for rank in range(world - profile["actor"]["dense_dp"], world):
+        (root / f"native-loss-rank{rank}-v{version}.json").write_text(
+            json.dumps([dict(value=0.5, finite=True)])
+        )
+        torch.save(dict(current=torch.zeros(1)), root / f"update-forward-rank{rank}-v{version}-micro0.pt")
+
+
 def build_receipts(tmp_path, name):
     def write(file, value):
         (tmp_path / file).write_text(json.dumps(value))
@@ -139,6 +167,7 @@ def build_receipts(tmp_path, name):
     profile = load_profile(name)
     rollout = profile["rollout"]
     actors = placement(name)
+    world = len(actors)
     write("launch.json", dict(profile=name, steps=3, node_ips=["node0", "node1"]))
     write("actor-placement.json", dict(ranks=actors))
     metrics = []
@@ -161,6 +190,7 @@ def build_receipts(tmp_path, name):
                     weight_version=version,
                     checkpoint="f" * 64,
                     parameter_load_completed=True,
+                    gpu_memory_utilization=0.5,
                     sync_seconds=0.1,
                     peak_allocated_bytes=1024,
                     verified_original_tensors={
@@ -191,6 +221,8 @@ def build_receipts(tmp_path, name):
                     gradients_finite=True,
                     gradients_nonzero=True,
                     changed_parameters=["weight"],
+                    grad_norm_before_clipping=1.5,
+                    timers=[dict(name="optimizer_step", wall_seconds=0.1, device_seconds=0.1)],
                     peak_allocated_bytes=2048,
                     parity=(
                         []
@@ -206,6 +238,7 @@ def build_receipts(tmp_path, name):
                     ),
                 ),
             )
+        write_raw_records(tmp_path, profile, version, world)
         metrics.append(
             dict(
                 step=version,
@@ -213,6 +246,9 @@ def build_receipts(tmp_path, name):
             )
         )
     (tmp_path / "metrics.jsonl").write_text("\n".join(json.dumps(m) for m in metrics))
+    for ip in ("node0", "node1"):
+        line = dict(t_epoch=1.0, node_ip=ip, phases={"actor-rank0": "actor_idle"}, gpus=[])
+        (tmp_path / f"hbm-{ip}.jsonl").write_text(json.dumps(line) + "\n")
     return tmp_path
 
 
@@ -287,29 +323,60 @@ def test_tp_gap_or_cross_engine_byte_difference_fails(receipts):
         verify_run(receipts)
 
 
-def test_seeded_agent_loop_gives_each_request_its_batch_index_as_seed():
+def test_recording_worker_seeds_each_request_and_writes_the_raw_sample(tmp_path, monkeypatch):
     pytest.importorskip("verl")
     import asyncio
+    import types
 
-    from verl.experimental.agent_loop.single_turn_agent_loop import SingleTurnAgentLoop
+    from rl_engine.integrations.orchestrators.verl import recording
 
-    from rl_engine.integrations.orchestrators.verl.seeded_agent_loop import (
-        SeededSingleTurnAgentLoop,
+    worker_class = recording.RecordingAgentLoopWorker
+    base = worker_class.__mro__[1]
+    seen = {}
+
+    async def fake_run(self, sampling_params, trajectory, *, agent_name, trace=True, **kwargs):
+        seen.update(sampling_params=sampling_params, trajectory=trajectory)
+        recording._SERVED.get().append(
+            ("10.0.0.1:8000", types.SimpleNamespace(__ray_call__=types.SimpleNamespace(remote=engine_of)))
+        )
+        final = types.SimpleNamespace(
+            prompt_ids=[1, 2],
+            response_ids=[3, 4],
+            response_mask=[1, 1],
+            response_logprobs=[-0.5, -0.25],
+            reward_score=1.0,
+            extra_fields=dict(reward_extra_info=dict(acc=True), min_global_steps=0, max_global_steps=0),
+            metrics=types.SimpleNamespace(model_dump=lambda: dict(generate_sequences=0.5)),
+        )
+        await self._agent_loop_postprocess(final, False, **kwargs)
+
+    async def engine_of(function):
+        return 2
+
+    async def no_postprocess(self, output, validate, **kwargs):
+        return None
+
+    monkeypatch.setattr(base, "_run_agent_loop", fake_run)
+    monkeypatch.setattr(base, "_agent_loop_postprocess", no_postprocess)
+    monkeypatch.setenv("RLK_PLUGIN_OUTPUT", str(tmp_path))
+    worker = object.__new__(worker_class)
+    worker.rollout_config = types.SimpleNamespace(n=16)
+    worker._rlk_in_flight, worker._rlk_engine_of_server = 0, {}
+    worker._rlk_mark = lambda name: None
+    asyncio.run(
+        worker._run_agent_loop(
+            dict(temperature=1.0),
+            dict(validate=False, step=1),
+            agent_name="single_turn_agent",
+            index=3,
+            session_id=5,
+            uid="u3",
+            global_steps=1,
+        )
     )
-
-    seen = []
-
-    async def record(self, sampling_params, priority=0, **kwargs):
-        seen.append((dict(sampling_params), priority))
-
-    original = SingleTurnAgentLoop.run
-    SingleTurnAgentLoop.run = record
-    try:
-        loop = object.__new__(SeededSingleTurnAgentLoop)
-        base = dict(temperature=1.0)
-        for index in (0, 127):
-            asyncio.run(loop.run(base, priority=index))
-    finally:
-        SingleTurnAgentLoop.run = original
-    assert seen == [(dict(temperature=1.0, seed=0), 0), (dict(temperature=1.0, seed=127), 127)]
-    assert base == dict(temperature=1.0)
+    assert seen["sampling_params"] == dict(temperature=1.0, seed=53) and seen["trajectory"]["seed"] == 53
+    record = json.loads((tmp_path / "generated-samples" / "step1" / "sample-53.json").read_text())
+    assert (record["engine_index"], record["server_address"]) == ([2], ["10.0.0.1:8000"])
+    assert record["prompt_ids"] == [1, 2] and record["response_ids"] == [3, 4]
+    assert record["rollout_logprobs"] == [-0.5, -0.25] and record["raw_reward"] == 1.0
+    assert (record["sample_index"], record["rollout_n"], record["group_id"]) == (3, 5, "u3")

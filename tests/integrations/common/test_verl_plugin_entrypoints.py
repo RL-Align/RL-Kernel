@@ -4,6 +4,7 @@
 import ast
 import importlib
 import importlib.util
+import json
 import os
 import sys
 import types
@@ -194,9 +195,36 @@ def test_logical_tokens_padding_and_trainable_coverage(plugin):
         module.validate_trainable_export(model)
 
 
-def test_m2f1_native_loss_hook_checks_rollout_before_backward(plugin, monkeypatch):
+class FakeEvent:
+    def __init__(self, enable_timing=False):
+        pass
+
+    def record(self):
+        pass
+
+    def elapsed_time(self, other):
+        return 2.0
+
+
+def recording_engine(module, monkeypatch, tmp_path):
+    """A DSV4ROCmEngine with the recording state that _build_megatron_module sets, on CPU."""
+    monkeypatch.setenv("RLK_PLUGIN_OUTPUT", str(tmp_path))
+    monkeypatch.setattr(torch.cuda, "Event", FakeEvent)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *args: None)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    engine = module.DSV4ROCmEngine()
+    engine._rlk_timers, engine._rlk_loss_calls, engine._rlk_micro = [], [], 0
+    engine._rlk_placement = dict(node_ip="node0", rank=0, physical_gpu=1)
+    engine.rlk_weight_version = 0
+    return engine
+
+
+def test_m2f1_native_loss_hook_checks_rollout_before_backward(plugin, monkeypatch, tmp_path):
     module, _ = plugin
     monkeypatch.setenv("RLK_PLUGIN_M2F1", "1")
+    import megatron.core.parallel_state as mpu
+
+    monkeypatch.setattr(mpu, "get_data_parallel_rank", lambda: 3)
     calls = []
     losses = types.ModuleType("verl.workers.utils.losses")
 
@@ -223,9 +251,10 @@ def test_m2f1_native_loss_hook_checks_rollout_before_backward(plugin, monkeypatc
         def to_padded_tensor(self):
             return self
 
-    engine = module.DSV4ROCmEngine()
+    engine = recording_engine(module, monkeypatch, tmp_path)
     raw = torch.tensor([[-1.0, 0.0]], requires_grad=True)
     data = Data(
+        input_ids=torch.tensor([[7, 8]]),
         old_log_probs=raw.detach().clone(),
         rollout_log_probs=raw.detach().clone(),
         response_mask=torch.ones_like(raw),
@@ -234,6 +263,13 @@ def test_m2f1_native_loss_hook_checks_rollout_before_backward(plugin, monkeypatc
     result = engine.forward_backward_batch(data, partial(native_loss, object()))
     result[0].backward()
     assert torch.equal(raw.grad, torch.ones_like(raw)) and calls == ["native_loss"]
+    saved = torch.load(tmp_path / "update-forward-rank0-v1-micro0.pt")
+    assert saved["input_token_rows"] == [[7, 8]] and saved["dp_rank"] == 3
+    assert torch.equal(saved["current"], raw.detach()) and torch.equal(saved["old"], raw.detach())
+    assert saved["rollout_log_probs"].shape == raw.shape and saved["advantages"].shape == raw.shape
+    losses_written = json.loads((tmp_path / "native-loss-rank0-v1.json").read_text())
+    assert [c["value"] for c in losses_written] == [-1.0] and losses_written[0]["finite"]
+    assert [t["name"] for t in engine._rlk_timers] == ["forward_backward"]
     data["rollout_log_probs"][0, 1] = -0.0
     with pytest.raises(RuntimeError, match="bit mismatches"):
         engine.forward_backward_batch(data, partial(native_loss, object()))
@@ -248,16 +284,14 @@ def test_m2f1_effective_optimizer_receipts_and_closed_admission(
 
     module, _ = plugin
     monkeypatch.setenv("RLK_PLUGIN_M2F1", "1")
-    monkeypatch.setenv("RLK_PLUGIN_OUTPUT", str(tmp_path))
     model = torch.nn.Linear(2, 2, bias=False)
     model.weight.grad = (
         torch.zeros_like(model.weight) if mode == "zero_gradient" else torch.ones_like(model.weight)
     )
     model._rlk_p1 = P1Worker("verl", "training", backend="reference")
-    engine = module.DSV4ROCmEngine()
+    engine = recording_engine(module, monkeypatch, tmp_path)
     engine._rlk_models = [model]
-    engine._rlk_parity, engine._rlk_placement = [], {}
-    engine.rlk_weight_version = 0
+    engine._rlk_parity = []
 
     def step(self):
         if mode == "updated":
@@ -275,13 +309,14 @@ def test_m2f1_effective_optimizer_receipts_and_closed_admission(
 
     monkeypatch.setattr(torch, "tensor", cpu_flag)
     monkeypatch.setattr(torch.distributed, "all_reduce", lambda *args, **kwargs: None)
-    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
     monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: 128)
     monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda: 256)
     if mode == "updated":
         assert engine.optimizer_step() == 1.0
         record = json.loads((tmp_path / "actor-rank0-v1.json").read_text())
         assert record["changed_parameters"] == ["weight"] and record["gradients_nonzero"]
+        assert record["grad_norm_before_clipping"] == 1.0
+        assert [(t["name"], t["device_seconds"]) for t in record["timers"]] == [("optimizer_step", 0.002)]
     else:
         with pytest.raises(RuntimeError):
             engine.optimizer_step()

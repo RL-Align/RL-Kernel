@@ -55,6 +55,44 @@ def validate_readbacks(receipts, policy, rollout=None):
                 raise ValueError(f"TP readback does not cover original tensor: {name}")
 
 
+def validate_raw_records(root, profile, version, last_stage_ranks):
+    """The raw data a later comparison needs must exist in the run directory, not only summaries."""
+    grpo = profile["grpo"]
+    batch = json.loads((root / f"v{version - 1}-generate" / "generated-batch.json").read_text())
+    samples = batch["samples"]
+    expected = grpo["train_batch_prompts"] * grpo["responses_per_prompt"]
+    if batch["weight_version"] != version - 1 or len(samples) != expected:
+        raise ValueError(f"generated batch for v{version - 1} must hold {expected} samples")
+    if len({s["seed"] for s in samples}) != expected:
+        raise ValueError("per-request seeds are not unique")
+    for sample in samples:
+        logprobs = sample["rollout_logprobs"]
+        if (
+            not sample["prompt_ids"]
+            or not sample["response_ids"]
+            or logprobs is None
+            or len(logprobs) != len(sample["response_ids"])
+            or sample["raw_reward"] is None
+            or len(sample["engine_index"]) != 1
+            or not 0 <= sample["engine_index"][0] < profile["rollout"]["instances"]
+        ):
+            raise ValueError(f"incomplete raw generated sample: {sample['id']}")
+    for rank in last_stage_ranks:
+        calls = json.loads((root / f"native-loss-rank{rank}-v{version}.json").read_text())
+        if not calls or any(not math.isfinite(c["value"]) for c in calls):
+            raise ValueError(f"missing or nonfinite micro-batch losses on rank {rank}")
+        if not (root / f"update-forward-rank{rank}-v{version}-micro0.pt").is_file():
+            raise ValueError(f"missing update-forward tensors on rank {rank}")
+
+
+def validate_hbm_samples(root, node_ips):
+    for ip in node_ips:
+        path = root / f"hbm-{ip}.jsonl"
+        lines = [json.loads(line) for line in path.read_text().splitlines()] if path.is_file() else []
+        if not lines or any("error" in line for line in lines) or not any(line["phases"] for line in lines):
+            raise ValueError(f"HBM samples missing, unreadable or without phase names: {path.name}")
+
+
 def verify_run(directory, *, warmup=0, measured=3):
     root = Path(directory)
 
@@ -85,6 +123,8 @@ def verify_run(directory, *, warmup=0, measured=3):
             for t in range(rollout["tp"])
         ]
         validate_readbacks(receipts, policy, rollout)
+        if any(r.get("gpu_memory_utilization") is None for r in receipts):
+            raise ValueError("Rollout receipt lacks gpu_memory_utilization")
         for r in receipts:
             node, gpu = rollout["engine_rank_map"][r["engine"]][r["tp_rank"]]
             actor = placements[node * profile["hardware"]["gpus_per_node"] + gpu]
@@ -106,6 +146,11 @@ def verify_run(directory, *, warmup=0, measured=3):
                 or not actor["changed_parameters"]
             ):
                 raise ValueError("ineffective or unverified native optimizer update")
+        if any(
+            not math.isfinite(a["grad_norm_before_clipping"]) or not a["timers"] for a in actors
+        ):
+            raise ValueError("missing gradient norm or timers in an Actor receipt")
+        validate_raw_records(root, profile, version, range(last_stage, world))
         parity = [p for a in actors[last_stage:] for p in a["parity"]]
         if (
             any(not a["parity"] for a in actors[last_stage:])
@@ -143,6 +188,7 @@ def verify_run(directory, *, warmup=0, measured=3):
                 peak_allocated_bytes=max(peaks),
             )
         )
+    validate_hbm_samples(root, launch["node_ips"])
     selected = summaries[warmup : warmup + measured]
     return dict(
         status="RECEIPTS_VERIFIED",
