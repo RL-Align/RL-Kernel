@@ -25,6 +25,11 @@ def reconcile_visible_devices(environ=None):
     return None
 
 
+def deterministic_order():
+    """RLK_PLUGIN_DETERMINISTIC_ORDER=1: batch order from the data only (see batch_order.py)."""
+    return enabled() and os.environ.get("RLK_PLUGIN_DETERMINISTIC_ORDER") == "1"
+
+
 def recording():
     """Debug recording of raw data (RLK_PLUGIN_RECORD=1); off, the Plugin writes only its own receipts."""
     return enabled() and os.environ.get("RLK_PLUGIN_RECORD") == "1"

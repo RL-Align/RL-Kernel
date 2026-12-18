@@ -215,7 +215,7 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
         )
 
     def forward_backward_batch(self, data, loss_function=None, forward_only=False):
-        from .m2f1 import enabled, recording, strict_response_parity
+        from .m2f1 import deterministic_order, enabled, recording, strict_response_parity
 
         if not enabled() or (forward_only and not recording()):
             return super().forward_backward_batch(data, loss_function, forward_only)
@@ -231,6 +231,10 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
                 )
             finally:
                 self._rlk_phase("actor_idle")
+        if deterministic_order():
+            data = self._rlk_ordered(data)
+        if recording():
+            self._rlk_record_micro_batch_order(data)
         from verl.workers.utils.losses import ppo_loss
         from verl.workers.utils.padding import no_padding_2_padding
 
@@ -272,6 +276,39 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
             )
         finally:
             self._rlk_phase("actor_idle")
+
+    @staticmethod
+    def _rlk_ordered(data):
+        """Rows in token order, so the micro-batch order does not depend on how the driver ordered the batch."""
+        from .batch_order import canonical_row_order, reorder_tensordict
+
+        rows = [row.detach().cpu().tolist() for row in data["input_ids"].unbind()]
+        order = canonical_row_order(rows)
+        return data if order == list(range(len(rows))) else reorder_tensordict(data, order)
+
+    def _rlk_record_micro_batch_order(self, data):
+        """Raw sample keys of every row this rank processes, in the order of its micro-batches."""
+        import torch.distributed as dist
+
+        from .generated_batches import sample_key
+
+        present = sorted(str(name) for name in data.keys())
+        keys = None
+        if "index" in present and "session_id" in present:
+            def plain(column):
+                return [v.item() if isinstance(v, torch.Tensor) else v for v in list(column)]
+
+            index, session = plain(data["index"]), plain(data["session_id"])
+            keys = [sample_key(i, s) for i, s in zip(index, session, strict=True)]
+        self._rlk_order_calls = getattr(self, "_rlk_order_calls", [])
+        self._rlk_order_calls.append(
+            dict(sample_keys=keys, fields_present=present, rows=int(data["input_ids"].size(0)))
+        )
+        root = Path(os.environ["RLK_PLUGIN_OUTPUT"])
+        version = self.rlk_weight_version + 1
+        (root / f"micro-batch-order-rank{dist.get_rank()}-v{version}.json").write_text(
+            json.dumps(self._rlk_order_calls, indent=2)
+        )
 
     def _rlk_record_micro_batch(self, raw, fields, advantages, data, loss, parity):
         """Keep the raw tensors of every micro-batch."""
@@ -332,6 +369,8 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
         if not flag.item():
             raise RuntimeError("M2F-1 requires nonzero finite gradients on every Actor stage")
         before = {name: digest(p) for name, p in parameters.items()}
+        if recording():
+            self._rlk_record_gradients(parameters)
         self._rlk_phase("actor_optimizer_step")
         started = time.perf_counter()
         if recording():
@@ -368,6 +407,31 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
             ),
         )
         return result
+
+    def _rlk_record_gradients(self, parameters):
+        """sha256 and L2 norm of the accumulated, not yet clipped gradient of every trainable parameter."""
+        import torch.distributed as dist
+
+        from .weight_protocol import digest
+
+        record = {}
+        for name, parameter in parameters.items():
+            grad = getattr(parameter, "main_grad", None)
+            grad = parameter.grad if grad is None else grad
+            record[name] = (
+                None
+                if grad is None
+                else dict(
+                    sha256=digest(grad),
+                    l2_norm=float(torch.linalg.vector_norm(grad.detach().float())),
+                    dtype=str(grad.dtype),
+                    shape=list(grad.shape),
+                )
+            )
+        version = self.rlk_weight_version + 1
+        write_path = Path(os.environ["RLK_PLUGIN_OUTPUT"]) / f"actor-gradients-rank{dist.get_rank()}-v{version}.json"
+        write_path.write_text(json.dumps(record))
+        self._rlk_order_calls = []
 
     def _rlk_take_timers(self):
         """Timers since the previous update receipt, in seconds (device time from GPU events)."""

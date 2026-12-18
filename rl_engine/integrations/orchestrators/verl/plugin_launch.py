@@ -130,6 +130,7 @@ def launch_plan(profile, *, checkpoint, train, validation):
 def m2f1_arguments(
     plan, *, node_ips, ray_address, output, steps, learning_rate, weight_decay, record_raw_data=False,
     per_request_seed=True,
+    deterministic_batch_order=True,
 ):
     if len(node_ips) != 2 or len(set(node_ips)) != 2 or not all(node_ips):
         raise ValueError("supply two ordered Ray node IPs")
@@ -151,12 +152,21 @@ def m2f1_arguments(
         "ray_kwargs.ray_init.runtime_env.env_vars.RLK_PLUGIN_PER_REQUEST_SEED": (
             "1" if per_request_seed else "0"
         ),
+        "ray_kwargs.ray_init.runtime_env.env_vars.RLK_PLUGIN_DETERMINISTIC_ORDER": (
+            "1" if deterministic_batch_order else "0"
+        ),
         "ray_kwargs.ray_init.runtime_env.env_vars.RLK_PLUGIN_RECORD": "1" if record_raw_data else "0",
         "trainer.default_local_dir": str(output / "trainer"),
         "trainer.total_training_steps": steps,
         "actor_rollout_ref.actor.optim.lr": learning_rate,
         "actor_rollout_ref.actor.optim.weight_decay": weight_decay,
     }
+    if deterministic_batch_order:
+        # verl imports the sampler module in the driver with importlib (pkg:// form); it orders the batch by data.
+        values["trainer.v1.sampler.custom_sampler.path"] = (
+            "pkg://rl_engine.integrations.orchestrators.verl.ordered_replay_buffer"
+        )
+        values["trainer.v1.sampler.custom_sampler.name"] = "OrderedReplayBuffer"
     if record_raw_data or per_request_seed:
         # With both off the official AgentLoopManagerTQ runs.
         values["+actor_rollout_ref.rollout.agent.agent_loop_manager_class"] = (
@@ -272,6 +282,12 @@ def main():
         help="leave sampling_params as official verl builds them; the default seeds "
         "every request from a hash of its dataset index and replicate number",
     )
+    parser.add_argument(
+        "--no-deterministic-batch-order",
+        action="store_true",
+        help="keep verl's batch order (sample completion order); the default orders the batch by dataset "
+        "index in the replay buffer and the micro-batches of each rank by token rows",
+    )
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--node-ips")
     parser.add_argument("--ray-address")
@@ -321,6 +337,7 @@ def main():
         weight_decay=args.weight_decay,
         record_raw_data=args.record_raw_data,
         per_request_seed=not args.no_per_request_seed,
+        deterministic_batch_order=not args.no_deterministic_batch_order,
     )
     if args.dry_run:
         plan.update(argv=command, command=shlex.join(command))
@@ -337,6 +354,7 @@ def main():
                 profile=args.profile,
                 record_raw_data=args.record_raw_data,
                 per_request_seed=not args.no_per_request_seed,
+                deterministic_batch_order=not args.no_deterministic_batch_order,
                 argv=command,
                 runtime=runtime,
                 checkpoint_identity=identity,

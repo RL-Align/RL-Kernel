@@ -317,11 +317,14 @@ def test_m2f1_effective_optimizer_receipts_and_closed_admission(
         record = json.loads((tmp_path / "actor-rank0-v1.json").read_text())
         assert record["changed_parameters"] == ["weight"] and record["gradients_nonzero"]
         assert record["grad_norm_before_clipping"] == 1.0
+        gradients = json.loads((tmp_path / "actor-gradients-rank0-v1.json").read_text())
+        assert gradients["weight"]["l2_norm"] == 2.0 and len(gradients["weight"]["sha256"]) == 64
+        assert gradients["weight"]["shape"] == [2, 2]
         assert [(t["name"], t["device_seconds"]) for t in record["timers"]] == [("optimizer_step", 0.002)]
     else:
         with pytest.raises(RuntimeError):
             engine.optimizer_step()
-        assert not list(tmp_path.glob("*.json"))
+        assert not list(tmp_path.glob("actor-rank*.json"))
         if mode == "unchanged":
             with pytest.raises(RuntimeError, match="unavailable"):
                 with model._rlk_p1.request(0):

@@ -158,6 +158,13 @@ def write_raw_records(root, profile, version, world):
     (directory / "generated-batch.json").write_text(
         json.dumps(dict(weight_version=version - 1, samples=samples))
     )
+    for rank in range(world):
+        (root / f"actor-gradients-rank{rank}-v{version}.json").write_text(
+            json.dumps({"weight": dict(sha256="a" * 64, l2_norm=1.0, dtype="torch.float32", shape=[2])})
+        )
+        (root / f"micro-batch-order-rank{rank}-v{version}.json").write_text(
+            json.dumps([dict(sample_keys=None, fields_present=[], rows=16)])
+        )
     for rank in range(world - profile["actor"]["dense_dp"], world):
         (root / f"native-loss-rank{rank}-v{version}.json").write_text(
             json.dumps([dict(value=0.5, finite=True)])
@@ -614,3 +621,26 @@ def test_server_visible_devices_are_made_consistent(monkeypatch):
     monkeypatch.delenv("RLK_PLUGIN_M2F1")
     other = dict(CUDA_VISIBLE_DEVICES="4", HIP_VISIBLE_DEVICES="0,1,2,3")
     assert reconcile_visible_devices(other) is None and other["HIP_VISIBLE_DEVICES"] == "0,1,2,3"
+
+
+def test_missing_gradient_hashes_fail_a_recording_run(tmp_path):
+    root = build_receipts(tmp_path, "M2F-1")
+    (root / "actor-gradients-rank3-v2.json").write_text(json.dumps({"weight": None}))
+    with pytest.raises(ValueError, match="gradient hashes on rank 3"):
+        verify_run(root)
+
+
+def test_order_switch_selects_the_replay_buffer_and_environment():
+    plan = launch_plan(load_profile("M2F-1"), checkpoint="/c", train="/t", validation="/v")
+    kwargs = dict(
+        node_ips=["a", "b"], ray_address="x:1", output=__import__("pathlib").Path("/o"),
+        steps=3, learning_rate=1e-4, weight_decay=0.0,
+    )
+    on = m2f1_arguments(plan, **kwargs)
+    off = m2f1_arguments(plan, deterministic_batch_order=False, **kwargs)
+    name = "RLK_PLUGIN_DETERMINISTIC_ORDER"
+    assert f'ray_kwargs.ray_init.runtime_env.env_vars.{name}="1"' in on
+    assert f'ray_kwargs.ray_init.runtime_env.env_vars.{name}="0"' in off
+    assert 'trainer.v1.sampler.custom_sampler.path="pkg://rl_engine.integrations.orchestrators.verl.ordered_replay_buffer"' in on
+    assert 'trainer.v1.sampler.custom_sampler.name="OrderedReplayBuffer"' in on
+    assert not any("custom_sampler" in a for a in off)

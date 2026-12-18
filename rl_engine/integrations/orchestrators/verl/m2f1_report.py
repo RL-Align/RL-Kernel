@@ -56,7 +56,7 @@ def validate_readbacks(receipts, policy, rollout=None):
                 raise ValueError(f"TP readback does not cover original tensor: {name}")
 
 
-def validate_raw_records(root, profile, version, last_stage_ranks, seeded=True):
+def validate_raw_records(root, profile, version, last_stage_ranks, seeded=True, all_ranks=()):
     """The raw data a later comparison needs must exist in the run directory, not only summaries."""
     grpo = profile["grpo"]
     batch = json.loads((root / f"v{version - 1}-generate" / "generated-batch.json").read_text())
@@ -83,6 +83,16 @@ def validate_raw_records(root, profile, version, last_stage_ranks, seeded=True):
             or not 0 <= sample["engine_index"][0] < profile["rollout"]["instances"]
         ):
             raise ValueError(f"incomplete raw generated sample: {sample['id']}")
+    for rank in all_ranks:
+        gradients = json.loads((root / f"actor-gradients-rank{rank}-v{version}.json").read_text())
+        if not gradients or any(
+            entry is None or not entry["sha256"] or not math.isfinite(entry["l2_norm"])
+            for entry in gradients.values()
+        ):
+            raise ValueError(f"missing or unreadable gradient hashes on rank {rank}")
+        order = json.loads((root / f"micro-batch-order-rank{rank}-v{version}.json").read_text())
+        if not order or any(call["rows"] <= 0 for call in order):
+            raise ValueError(f"missing micro-batch order on rank {rank}")
     for rank in last_stage_ranks:
         calls = json.loads((root / f"native-loss-rank{rank}-v{version}.json").read_text())
         if not calls or any(not math.isfinite(c["value"]) for c in calls):
@@ -159,7 +169,7 @@ def verify_run(directory, *, warmup=0, measured=3):
             ):
                 raise ValueError("missing gradient norm or timers in an Actor receipt")
             validate_raw_records(
-                root, profile, version, range(last_stage, world), launch.get("per_request_seed", True)
+                root, profile, version, range(last_stage, world), launch.get("per_request_seed", True), range(world),
             )
         parity = [p for a in actors[last_stage:] for p in a["parity"]]
         if (
