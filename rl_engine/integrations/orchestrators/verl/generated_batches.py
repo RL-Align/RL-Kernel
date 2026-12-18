@@ -28,7 +28,7 @@ def write_json(path, value):
 
 
 def assemble_generated_batches(run_directory, engines):
-    """Merge the per-sample files into v<k>-generate/generated-batch.json, the M4 harness layout.
+    """Merge the per-sample files into v<k>-generate/generated-batch.json.
 
     Step ``s`` (verl global step, from 1) generates with the weights of version ``s - 1``: the policy is
     synchronised to the rollout before each step's generation and updated after it.

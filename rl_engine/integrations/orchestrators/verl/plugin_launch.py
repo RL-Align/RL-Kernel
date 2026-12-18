@@ -158,7 +158,7 @@ def m2f1_arguments(
         "actor_rollout_ref.actor.optim.weight_decay": weight_decay,
     }
     if record_raw_data or per_request_seed:
-        # With both off the official AgentLoopManagerTQ runs, as in 74924e98.
+        # With both off the official AgentLoopManagerTQ runs.
         values["+actor_rollout_ref.rollout.agent.agent_loop_manager_class"] = (
             "rl_engine.integrations.orchestrators.verl.recording."
             + ("RecordingAgentLoopManager" if record_raw_data else "SeededAgentLoopManager")
@@ -170,7 +170,7 @@ def checkpoint_identity(checkpoint, sources_lock, checkpoint_lock):
     """What the run record says about the checkpoint, each value with the file it was read from.
 
     The revision is read from the recipe's sources lock (key model.revision). The checkpoint lock is
-    recorded in full per shard (46 hashes) with the sha256 of the lock file itself. Nothing here compares
+    recorded in full per shard with the sha256 of the lock file itself. Nothing here compares
     the local shards with the Hugging Face listing; the record only states what the two lock files say.
     """
     sources_path, lock_path = Path(sources_lock), Path(checkpoint_lock)
@@ -270,7 +270,7 @@ def main():
         "--no-per-request-seed",
         action="store_true",
         help="leave sampling_params as official verl builds them; the default seeds "
-        "every request with dataset index * rollout.n + session id (consistency runs)",
+        "every request from a hash of its dataset index and replicate number",
     )
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--node-ips")

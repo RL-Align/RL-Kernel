@@ -13,10 +13,9 @@ def enabled():
 def reconcile_visible_devices(environ=None):
     """Make HIP_VISIBLE_DEVICES equal to CUDA_VISIBLE_DEVICES where both are set and differ.
 
-    verl's vLLMHttpServer sets CUDA_VISIBLE_DEVICES to its replica's Ray GPU ids (an engine on GPUs 4-7 gets
-    "4,5,6,7") but leaves the container's HIP_VISIBLE_DEVICES (all eight GPUs), and the HIP runtime aborts
-    on the conflict (agent.cpp "Conflicting visibility"). The container lists GPUs 0-7 in order, so Ray's GPU
-    ids are the HIP device ids and the CUDA value is the one to keep. Returns the value set, or None.
+    verl's vLLMHttpServer sets CUDA_VISIBLE_DEVICES to its replica's Ray GPU ids but leaves the container's
+    HIP_VISIBLE_DEVICES, and the HIP runtime aborts when the two differ. The container lists GPUs 0-7 in order, so
+    Ray's GPU ids are the HIP device ids and the CUDA value is the one to keep. Returns the value set, or None.
     """
     environ = os.environ if environ is None else environ
     cuda, hip = environ.get("CUDA_VISIBLE_DEVICES"), environ.get("HIP_VISIBLE_DEVICES")

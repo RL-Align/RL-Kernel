@@ -274,7 +274,7 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
             self._rlk_phase("actor_idle")
 
     def _rlk_record_micro_batch(self, raw, fields, advantages, data, loss, parity):
-        """Keep the raw tensors of every micro-batch: M4 update-forward-rank*.pt keys plus rollout/advantages."""
+        """Keep the raw tensors of every micro-batch."""
         import torch.distributed as dist
         from megatron.core import parallel_state as mpu
 

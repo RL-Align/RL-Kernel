@@ -481,7 +481,7 @@ def test_worker_extension_import_version_and_failed_update(monkeypatch):
 
 
 def test_without_recording_the_actor_writes_only_the_original_receipt(plugin, monkeypatch, tmp_path):
-    """Recording off: no extra tensors, files, events or synchronisation; the receipt keys are those of 74924e98."""
+    """Recording off: no extra tensors, files, events or synchronisation."""
     module, _ = plugin
     monkeypatch.setenv("RLK_PLUGIN_M2F1", "1")
     monkeypatch.setenv("RLK_PLUGIN_OUTPUT", str(tmp_path))

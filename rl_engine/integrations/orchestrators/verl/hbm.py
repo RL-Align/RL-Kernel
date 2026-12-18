@@ -8,7 +8,6 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-# "Every few seconds" (requirement from the run owner); this is the chosen period.
 SAMPLE_SECONDS = 5.0
 
 
@@ -70,7 +69,7 @@ def start_sampler(node_ip, period=SAMPLE_SECONDS):
                 while not stop.is_set():
                     stream.write(json.dumps(sample_once(handles, node_ip)) + "\n")
                     stop.wait(period)
-            except Exception as error:  # an unreadable GPU is evidence too: keep it in the file
+            except Exception as error:  # an unreadable GPU is written to the file
                 stream.write(json.dumps(dict(t_epoch=time.time(), error=repr(error))) + "\n")
 
     thread = threading.Thread(target=run, name="rlk-hbm-sampler", daemon=True)
