@@ -76,8 +76,11 @@ def compare_tokens(train, rollout, digest):
     if count == 0:
         raise ValueError("No compared response tokens")
     return {
-        "tokens": count, "mismatched_tokens": mismatch,
-        "mean_abs_diff": total / count, "max_abs_diff": maximum, "first_mismatch": first,
+        "tokens": count,
+        "mismatched_tokens": mismatch,
+        "mean_abs_diff": total / count,
+        "max_abs_diff": maximum,
+        "first_mismatch": first,
     }
 
 
@@ -121,8 +124,12 @@ def check_run(root, manifest, minimum_updates):
         if index < minimum_updates:
             update = step["update"]
             grad = update["grad_norm"]
-            if (not isinstance(grad, (int, float)) or isinstance(grad, bool)
-                    or not math.isfinite(grad) or grad <= 0):
+            if (
+                not isinstance(grad, (int, float))
+                or isinstance(grad, bool)
+                or not math.isfinite(grad)
+                or grad <= 0
+            ):
                 raise ValueError("Non-effective or nonfinite gradient")
             expected = require_sha(update["after_digest"])
             if update.get("before_digest") != policy or expected == policy:
@@ -130,16 +137,21 @@ def check_run(root, manifest, minimum_updates):
             if update.get("rollout_ack_digest") != expected:
                 raise ValueError("Rollout did not acknowledge the new adapter")
             base = require_sha(update.get("base_before_digest"))
-            if base != update.get("base_after_digest") or (frozen_base is not None and base != frozen_base):
+            if base != update.get("base_after_digest") or (
+                frozen_base is not None and base != frozen_base
+            ):
                 raise ValueError("Frozen base changed")
             frozen_base = base
         elif step.get("update") is not None:
             raise ValueError("Final rollout must verify the last update without another update")
     mismatch = sum(s["mismatched_tokens"] for s in summaries)
     return {
-        "schema": "kimi-k31.multiupdate-report.v1", "run_id": manifest["run_id"],
-        "updates": minimum_updates, "rollouts": summaries,
-        "tokens": sum(s["tokens"] for s in summaries), "mismatched_tokens": mismatch,
+        "schema": "kimi-k31.multiupdate-report.v1",
+        "run_id": manifest["run_id"],
+        "updates": minimum_updates,
+        "rollouts": summaries,
+        "tokens": sum(s["tokens"] for s in summaries),
+        "mismatched_tokens": mismatch,
         "pass": mismatch == 0,
         "scope": "provided token captures and policy-update evidence",
     }

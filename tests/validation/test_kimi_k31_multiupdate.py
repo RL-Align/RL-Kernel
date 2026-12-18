@@ -10,9 +10,20 @@ D = "a" * 64
 
 
 def token(source, bits="bf800000", **kwargs):
-    return dict(source=source, policy_digest=D, fallback=False, backend_id="strict-v1",
-                independent_recompute=True, sample_id="s", position=0, token_id=42,
-                logp_bits=bits) | kwargs
+    return (
+        dict(
+            source=source,
+            policy_digest=D,
+            fallback=False,
+            backend_id="strict-v1",
+            independent_recompute=True,
+            sample_id="s",
+            position=0,
+            token_id=42,
+            logp_bits=bits,
+        )
+        | kwargs
+    )
 
 
 def test_exact_bits_and_signed_zero():
@@ -22,11 +33,17 @@ def test_exact_bits_and_signed_zero():
     assert diff["max_abs_diff"] == 0
 
 
-@pytest.mark.parametrize("change", [
-    {"independent_recompute": False}, {"fallback": True}, {"backend_id": ["strict"]},
-    {"policy_digest": "b" * 64}, {"logp_bits": "7fc00000"},
-    {"position": 1},
-])
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"independent_recompute": False},
+        {"fallback": True},
+        {"backend_id": ["strict"]},
+        {"policy_digest": "b" * 64},
+        {"logp_bits": "7fc00000"},
+        {"position": 1},
+    ],
+)
 def test_bad_capture(change):
     with pytest.raises(ValueError):
         compare_tokens([token("trainer", **change)], [token("rollout")], D)
@@ -44,9 +61,14 @@ def test_full_update_chain(tmp_path, failure):
             record[source + "_file"] = name
         if i < 3:
             nxt = f"{i + 1:064x}"
-            record["update"] = dict(grad_norm=1.0, before_digest=d, after_digest=nxt,
-                                    rollout_ack_digest=nxt, base_before_digest=D,
-                                    base_after_digest=D)
+            record["update"] = dict(
+                grad_norm=1.0,
+                before_digest=d,
+                after_digest=nxt,
+                rollout_ack_digest=nxt,
+                base_before_digest=D,
+                base_after_digest=D,
+            )
         steps.append(record)
     manifest = {"schema": "kimi-k31.multiupdate.v1", "run_id": "strict", "rollouts": steps}
     assert check_run(tmp_path, manifest, 3)["pass"]
