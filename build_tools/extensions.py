@@ -300,7 +300,20 @@ def get_extensions():
                     "KERNEL_ALIGN_MOE_SM90=1 requires an SM90 (Hopper) build target, "
                     f"got compute capability {cc_major}.{cc_minor}"
                 )
-            if not enable_sm90 and not enable_moe_sm90:
+            # BuildExtension ignores TORCH_CUDA_ARCH_LIST once any flag names an
+            # arch, so target the visible GPU only when the list has no usable arch.
+            arch_list = os.environ.get("TORCH_CUDA_ARCH_LIST", "").replace(" ", ";")
+            arches = [arch for arch in arch_list.split(";") if arch]
+            # NGC images preset 7.5 and older, which cp.async cannot target.
+            pre_sm80 = ("3.", "5.", "6.", "7.", "Kepler", "Maxwell", "Pascal", "Volta", "Turing")
+            supported = [arch for arch in arches if not arch.startswith(pre_sm80)]
+            if supported != arches:
+                skipped = [arch for arch in arches if arch not in supported]
+                print(f"rl_engine._C needs SM80 or newer; skipping {', '.join(skipped)}")
+            if supported:
+                # Also drops the empty entries of "8.0; 9.0", which torch rejects.
+                os.environ["TORCH_CUDA_ARCH_LIST"] = ";".join(supported)
+            if not (enable_sm90 or enable_moe_sm90 or supported):
                 # SM90 build emits 90a below; mixing plain compute_90 breaks TMA ptxas.
                 nvcc_flags.append(
                     f"-gencode=arch=compute_{cc_major}{cc_minor},code=sm_{cc_major}{cc_minor}"
