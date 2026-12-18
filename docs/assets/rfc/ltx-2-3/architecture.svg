@@ -1,0 +1,126 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="1095" viewBox="0 0 960 1095" role="img" aria-labelledby="title desc" font-family="Arial, Liberation Sans, DejaVu Sans, sans-serif">
+  <title id="title">LTX-2.3: dual-stream architecture</title>
+  <desc id="desc">The 22B LTX-2.3 model uses 48 paired video and audio transformer blocks with separate text conditioning, bidirectional cross-attention and two velocity heads. Native Euler rollout and supervised LoRA training feed a shared replay and fresh adapter reload gate. Phase B adds media, video sequence sharding with replicated audio, and a separate converted-checkpoint CPS actor/rollout profile.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="7" markerHeight="7" refX="6.1" refY="3.5" viewBox="0 0 7 7" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0 0 L7 3.5 L0 7 Z" fill="#527598"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="960" height="1095" fill="#ffffff"/>
+  <text x="30" y="48" font-size="30" fill="#143153" font-weight="700" text-anchor="start">LTX-2.3: dual-stream architecture</text>
+  <text x="30" y="75" font-size="15" fill="#3e556e" font-weight="400" text-anchor="start">Native 22B dev · Joint video and audio denoising · One-stage reference profile</text>
+  <rect x="26" y="97" width="908" height="149" rx="13" fill="#f8fafd" stroke="#d5dfe8"/>
+  <text x="42" y="120" font-size="13" fill="#264664" font-weight="700" text-anchor="start">INPUTS AND FROZEN TEXT CONDITIONING</text>
+  <text x="917" y="120" font-size="12" fill="#3e556e" font-weight="400" text-anchor="end">P0 · 768 × 512 · 121 frames · 24 fps</text>
+  <g data-card="true"><title>Video latent + sigma</title>
+  <rect x="44" y="133" width="272" height="94" rx="8" fill="#e7f1fc" stroke="#8db4d9"/>
+  <text x="57" y="156" font-size="15" fill="#163f68" font-weight="700" text-anchor="start">Video latent + sigma</text>
+  <text x="57" y="176" font-size="13" fill="#3e556e" font-weight="400" text-anchor="start">[1, 6,144, 128] packed tokens</text>
+  <text x="57" y="194" font-size="13" fill="#3e556e" font-weight="400" text-anchor="start">3D video positions and denoise mask</text>
+  </g>
+  <g data-card="true"><title>Frozen Gemma 3 12B</title>
+  <rect x="344" y="133" width="272" height="94" rx="8" fill="#f5f8fb" stroke="#c2cfdd"/>
+  <text x="357" y="156" font-size="15" fill="#264664" font-weight="700" text-anchor="start">Frozen Gemma 3 12B</text>
+  <text x="357" y="176" font-size="13" fill="#3e556e" font-weight="400" text-anchor="start">Positive and negative text contexts</text>
+  <text x="357" y="194" font-size="13" fill="#3e556e" font-weight="400" text-anchor="start">V2 features → two AV connectors</text>
+  </g>
+  <g data-card="true"><title>Audio latent + sigma</title>
+  <rect x="644" y="133" width="272" height="94" rx="8" fill="#e8f6f1" stroke="#83bbac"/>
+  <text x="657" y="156" font-size="15" fill="#17564e" font-weight="700" text-anchor="start">Audio latent + sigma</text>
+  <text x="657" y="176" font-size="13" fill="#3e556e" font-weight="400" text-anchor="start">[1, 126, 128] packed tokens</text>
+  <text x="657" y="194" font-size="13" fill="#3e556e" font-weight="400" text-anchor="start">Temporal positions and denoise mask</text>
+  </g>
+  <rect x="26" y="264" width="908" height="373" rx="13" fill="#f8fafd" stroke="#d5dfe8"/>
+  <text x="480" y="286" font-size="13" fill="#143153" font-weight="700" text-anchor="middle">48 PAIRED TRANSFORMER BLOCKS</text>
+  <path d="M180 227 L180 305" fill="none" stroke="#527598" stroke-width="1.55" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M780 227 L780 305" fill="none" stroke="#527598" stroke-width="1.55" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M604 227 L604 238 L625 238 L625 420 L316 420" fill="none" stroke="#527598" stroke-width="1.55" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M625 420 L644 420" fill="none" stroke="#527598" stroke-width="1.55" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <g data-card="true"><title>Video self-attention</title>
+  <rect x="44" y="305" width="272" height="66" rx="8" fill="#e7f1fc" stroke="#8db4d9"/>
+  <text x="57" y="328" font-size="15" fill="#163f68" font-weight="700" text-anchor="start">Video self-attention</text>
+  <text x="57" y="348" font-size="13" fill="#3e556e" font-weight="400" text-anchor="start">Width 4,096 · 32 × 128 · Split 3D RoPE</text>
+  </g>
+  <g data-card="true"><title>Audio self-attention</title>
+  <rect x="644" y="305" width="272" height="66" rx="8" fill="#e8f6f1" stroke="#83bbac"/>
+  <text x="657" y="328" font-size="15" fill="#17564e" font-weight="700" text-anchor="start">Audio self-attention</text>
+  <text x="657" y="348" font-size="13" fill="#3e556e" font-weight="400" text-anchor="start">Width 2,048 · 32 × 64 · Temporal RoPE</text>
+  </g>
+  <text x="480" y="311" font-size="13" fill="#3e556e" font-weight="400" text-anchor="middle">Projected-channel Q/K RMSNorm</text>
+  <text x="480" y="331" font-size="13" fill="#3e556e" font-weight="400" text-anchor="middle">Adaptive modulation + attention gates</text>
+  <path d="M180 371 L180 392" fill="none" stroke="#527598" stroke-width="1.55" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M780 371 L780 392" fill="none" stroke="#527598" stroke-width="1.55" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <g data-card="true"><title>Video text cross-attention</title>
+  <rect x="44" y="392" width="272" height="64" rx="8" fill="#e7f1fc" stroke="#8db4d9"/>
+  <text x="57" y="415" font-size="15" fill="#163f68" font-weight="700" text-anchor="start">Video text cross-attention</text>
+  <text x="57" y="435" font-size="13" fill="#3e556e" font-weight="400" text-anchor="start">Video connector context + AdaLN</text>
+  </g>
+  <g data-card="true"><title>Audio text cross-attention</title>
+  <rect x="644" y="392" width="272" height="64" rx="8" fill="#e8f6f1" stroke="#83bbac"/>
+  <text x="657" y="415" font-size="15" fill="#17564e" font-weight="700" text-anchor="start">Audio text cross-attention</text>
+  <text x="657" y="435" font-size="13" fill="#3e556e" font-weight="400" text-anchor="start">Audio connector context + AdaLN</text>
+  </g>
+  <path d="M180 456 L180 477" fill="none" stroke="#527598" stroke-width="1.55" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M780 456 L780 477" fill="none" stroke="#527598" stroke-width="1.55" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <g data-card="true"><title>Bidirectional AV cross-attention</title>
+  <rect x="44" y="477" width="872" height="65" rx="8" fill="#eff5fb" stroke="#b4cbe0"/>
+  <text x="57" y="500" font-size="15" fill="#193d61" font-weight="700" text-anchor="start">Bidirectional AV cross-attention</text>
+  <text x="57" y="520" font-size="13" fill="#3e556e" font-weight="400" text-anchor="start">Video queries audio and audio queries video. Both directions read the same pre-exchange states.</text>
+  </g>
+  <path d="M180 542 L180 562" fill="none" stroke="#527598" stroke-width="1.55" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M780 542 L780 562" fill="none" stroke="#527598" stroke-width="1.55" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <g data-card="true"><title>Video feed-forward</title>
+  <rect x="44" y="562" width="272" height="60" rx="8" fill="#e7f1fc" stroke="#8db4d9"/>
+  <text x="57" y="585" font-size="15" fill="#163f68" font-weight="700" text-anchor="start">Video feed-forward</text>
+  <text x="57" y="605" font-size="13" fill="#3e556e" font-weight="400" text-anchor="start">Gated residual · GELU approximation</text>
+  </g>
+  <g data-card="true"><title>Audio feed-forward</title>
+  <rect x="644" y="562" width="272" height="60" rx="8" fill="#e8f6f1" stroke="#83bbac"/>
+  <text x="657" y="585" font-size="15" fill="#17564e" font-weight="700" text-anchor="start">Audio feed-forward</text>
+  <text x="657" y="605" font-size="13" fill="#3e556e" font-weight="400" text-anchor="start">Gated residual · GELU approximation</text>
+  </g>
+  <path d="M180 622 L180 654" fill="none" stroke="#527598" stroke-width="1.55" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M780 622 L780 654" fill="none" stroke="#527598" stroke-width="1.55" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <g data-card="true"><title>Video velocity head</title>
+  <rect x="44" y="654" width="272" height="62" rx="8" fill="#e7f1fc" stroke="#8db4d9"/>
+  <text x="57" y="677" font-size="15" fill="#163f68" font-weight="700" text-anchor="start">Video velocity head</text>
+  <text x="57" y="697" font-size="13" fill="#3e556e" font-weight="400" text-anchor="start">Raw video velocity per pass</text>
+  </g>
+  <g data-card="true"><title>Audio velocity head</title>
+  <rect x="644" y="654" width="272" height="62" rx="8" fill="#e8f6f1" stroke="#83bbac"/>
+  <text x="657" y="677" font-size="15" fill="#17564e" font-weight="700" text-anchor="start">Audio velocity head</text>
+  <text x="657" y="697" font-size="13" fill="#3e556e" font-weight="400" text-anchor="start">Raw audio velocity per pass</text>
+  </g>
+  <path d="M180 716 L180 741" fill="none" stroke="#527598" stroke-width="1.55" stroke-linejoin="round"/>
+  <path d="M780 716 L780 741" fill="none" stroke="#527598" stroke-width="1.55" stroke-linejoin="round"/>
+  <path d="M180 741 L780 741" fill="none" stroke="#527598" stroke-width="1.55" stroke-linejoin="round"/>
+  <path d="M254 741 L254 764" fill="none" stroke="#527598" stroke-width="1.55" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M706 741 L706 764" fill="none" stroke="#527598" stroke-width="1.55" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <g data-card="true"><title>Rollout · Native one-stage Euler</title>
+  <rect x="44" y="764" width="420" height="115" rx="8" fill="#eff5fb" stroke="#b4cbe0"/>
+  <text x="57" y="787" font-size="15" fill="#193d61" font-weight="700" text-anchor="start">Rollout · Native one-stage Euler</text>
+  <text x="57" y="807" font-size="13" fill="#3e556e" font-weight="400" text-anchor="start">Positive, negative, STG and modality-isolated passes</text>
+  <text x="57" y="825" font-size="13" fill="#3e556e" font-weight="400" text-anchor="start">Clean-prediction guidance → mask blend → Euler</text>
+  <text x="57" y="843" font-size="13" fill="#3e556e" font-weight="400" text-anchor="start">30 paired latent updates with captured branch traces</text>
+  </g>
+  <g data-card="true"><title>Training · Supervised rank-32 LoRA</title>
+  <rect x="496" y="764" width="420" height="115" rx="8" fill="#eff5fb" stroke="#b4cbe0"/>
+  <text x="509" y="787" font-size="15" fill="#193d61" font-weight="700" text-anchor="start">Training · Supervised rank-32 LoRA</text>
+  <text x="509" y="807" font-size="13" fill="#3e556e" font-weight="400" text-anchor="start">Shared training sigma, separate modality noise</text>
+  <text x="509" y="825" font-size="13" fill="#3e556e" font-weight="400" text-anchor="start">Masked video + audio velocity MSE</text>
+  <text x="509" y="843" font-size="13" fill="#3e556e" font-weight="400" text-anchor="start">Reduced FSDP gate → full-width four-GPU update</text>
+  </g>
+  <path d="M254 879 L254 906" fill="none" stroke="#527598" stroke-width="1.55" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M706 879 L706 906" fill="none" stroke="#527598" stroke-width="1.55" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <g data-card="true"><title>Phase A · Replay and fresh adapter reload</title>
+  <rect x="44" y="906" width="872" height="66" rx="8" fill="#fff2d6" stroke="#c29348"/>
+  <text x="57" y="929" font-size="15" fill="#673d12" font-weight="700" text-anchor="start">Phase A · Replay and fresh adapter reload</text>
+  <text x="57" y="949" font-size="13" fill="#3e556e" font-weight="400" text-anchor="start">Compare every step in both streams. Check unmerged and fused reloads in separate runs.</text>
+  </g>
+  <g data-card="true"><title>Phase B · Media and additional execution profiles</title>
+  <rect x="44" y="990" width="872" height="83" rx="8" fill="#f4eff9" stroke="#c3b0d7"/>
+  <text x="57" y="1013" font-size="15" fill="#533d6c" font-weight="700" text-anchor="start">Phase B · Media and additional execution profiles</text>
+  <text x="57" y="1033" font-size="13" fill="#3e556e" font-weight="400" text-anchor="start">Video VAE + audio VAE/vocoder → mux. Native sequence parallelism shards video and replicates audio.</text>
+  <text x="57" y="1051" font-size="13" fill="#3e556e" font-weight="400" text-anchor="start">CPS actor/rollout parity uses its own converted checkpoint and transition score.</text>
+  </g>
+</svg>
