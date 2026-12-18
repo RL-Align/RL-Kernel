@@ -44,9 +44,7 @@ ray_kwargs:
         RLK_PLUGIN_M2F1: "1"
         RLK_PLUGIN_NODE_IPS: ???
         RLK_PLUGIN_OUTPUT: ???
-        RL_KERNEL_COMMIT: ${oc.env:RL_KERNEL_COMMIT}
         RLK_DSV4_PP_SPLIT: "22,21"
-        VERL_FILE_LOGGER_PATH: ${ray_kwargs.ray_init.runtime_env.env_vars.RLK_PLUGIN_OUTPUT}/metrics.jsonl
 
 trainer:
   nnodes: 2
