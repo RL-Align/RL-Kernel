@@ -638,7 +638,9 @@ def test_input_logprobs_strict_are_ws2_per_chunk_in_order(tmp_path):
     weight, states = torch.randn(8, 256), torch.randn(6, 8)
     kw = _input_kwargs(weight, states)
     result, sampled = cs._input_logprob_forward(None, **kw)
-    z = (states @ weight)[torch.tensor([0, 1, 2, 4, 5])]
+    # the seam's input is the logits SGLang computed per chunk (rows 0:3, 3:6): a CPU GEMM
+    # may pick another kernel for 3 rows than for 6, so the full-batch product is not them
+    z = torch.cat([states[:3] @ weight, states[3:] @ weight])[torch.tensor([0, 1, 2, 4, 5])]
     ids = kw["logits_metadata"].extend_input_logprob_token_ids_gpu
     assert sampled == "sampled"
     assert torch.equal(result.token_logprobs, _ws2_reference(z, ids, _tiles()))

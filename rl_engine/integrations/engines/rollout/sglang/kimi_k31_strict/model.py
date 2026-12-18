@@ -95,7 +95,7 @@ class KimiK31ForConditionalGeneration(_NativeKimiK31):
         logger.info("RL-Kernel Kimi-K3.1 SGLang model package active, mode=%s", self.rlk_mode)
         if self.rlk_mode == "passthrough":
             return
-        from .dispatch import DispatchLedger, SeamCapture
+        from .dispatch import DispatchLedger, SeamCapture, register_buffers
         from .seams import SeamContext
 
         # one backend per operator group from the shared contract (ARITH + overrides)
@@ -107,6 +107,8 @@ class KimiK31ForConditionalGeneration(_NativeKimiK31):
         os.environ.setdefault("RL_KERNEL_REQUIRE_EXT", "1")
         device = torch.device("cuda", torch.cuda.current_device())
         ledger = DispatchLedger(self.rlk_seams, device)
+        # survives a weights release without host copy (see dispatch.py)
+        register_buffers(self, ledger)
         for seam, backend in backends.items():
             # noop_control claims the strict IDs too (see SeamContext.path)
             ledger.impl_ids[seam] = impl_id(seam, backend, str(self.rlk_backends["arith"]))
