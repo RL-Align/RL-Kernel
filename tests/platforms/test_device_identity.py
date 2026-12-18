@@ -3,9 +3,10 @@
 
 """A device name must not override the runtime that actually executes (RFC #642 task 50).
 
-ROCm and MUSA expose their devices under the CUDA-shaped API. Detection and
-dispatch therefore have to trust the vendor runtime, otherwise a MUSA machine
-would select an NVIDIA backend for a request that says ``cuda``.
+ROCm, MUSA and Ascend NPU (through ``transfer_to_npu``) expose their devices
+under the CUDA-shaped API. Detection and dispatch therefore have to trust the
+vendor runtime, otherwise a MUSA or NPU machine would select an NVIDIA backend
+for a request that says ``cuda``.
 """
 
 from __future__ import annotations
@@ -53,6 +54,29 @@ def test_nvidia_probe_reports_cuda(monkeypatch):
     _patch_probe(monkeypatch, musa=False, cuda=True, hip=None)
 
     assert runtime_device_type() == "cuda"
+
+
+def test_npu_probe_reports_npu(monkeypatch):
+    _patch_probe(monkeypatch, musa=False, cuda=False, hip=None, npu=True)
+
+    assert runtime_device_type() == "npu"
+
+
+def test_npu_alias_wins_over_the_cuda_api(monkeypatch):
+    # torch_npu's transfer_to_npu makes torch.cuda.is_available() true.
+    _patch_probe(monkeypatch, musa=False, cuda=True, hip=None, npu=True)
+
+    assert runtime_device_type() == "npu"
+
+
+def test_npu_process_resolves_the_cuda_alias_to_npu(monkeypatch):
+    _patch_process_runtime(monkeypatch, device_type="npu")
+    registry = registry_module.KernelRegistry()
+
+    assert resolve_device_type("cuda") == "npu"
+    assert resolve_device_type("gpu") == "npu"
+    assert resolve_device_type("npu") == "npu"
+    assert registry._platform_for_device("cuda:0") == "npu"
 
 
 def test_rocm_probe_reports_rocm(monkeypatch):
@@ -234,6 +258,35 @@ def test_registry_rejects_a_device_type_it_has_no_platform_for(monkeypatch):
     assert registry._platform_for_device("cpu") == "cpu"
 
 
+def test_registry_rejects_meta_dispatch_before_loading_a_backend(monkeypatch):
+    # A tracing-only device such as meta must fail before any backend is
+    # constructed instead of silently dispatching to the CPU implementation.
+    _patch_process_runtime(monkeypatch, device_type="cpu")
+    registry = registry_module.KernelRegistry()
+    loaded = []
+    monkeypatch.setattr(registry, "_load_backend", lambda backend: loaded.append(backend))
+
+    with pytest.raises(RuntimeError, match="unsupported device type"):
+        registry.get_op("logp", device="meta")
+
+    assert loaded == []
+
+
+def test_fake_tensor_keeps_its_logical_device_in_dispatch(monkeypatch):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    _patch_process_runtime(monkeypatch, device_type="cpu")
+    registry = registry_module.KernelRegistry()
+
+    with FakeTensorMode():
+        fake_cpu = torch.empty((1,), dtype=torch.float32, device="cpu")
+        fake_meta = torch.empty((1,), dtype=torch.float32, device="meta")
+
+    assert registry._platform_for_device(fake_cpu.device) == "cpu"
+    with pytest.raises(RuntimeError, match="unsupported device type"):
+        registry._platform_for_device(fake_meta.device)
+
+
 def test_registry_refuses_a_musa_request_without_a_musa_runtime(monkeypatch):
     monkeypatch.setattr(device_module.device_ctx, "device_type", "cpu")
     monkeypatch.setattr(device_module.device_ctx, "is_musa", False)
@@ -252,20 +305,57 @@ def test_registry_dispatches_musa_without_importing_torch_musa(monkeypatch):
     assert registry._platform_for_device("musa") == "musa"
 
 
+def _vendor_runtime_available(module_name: str, attribute: str) -> bool:
+    """Probe an optional vendor runtime without trusting production's probe."""
+
+    if importlib.util.find_spec(module_name) is None:
+        return False
+    try:
+        importlib.import_module(module_name)
+        runtime = getattr(torch, attribute, None)
+        return bool(runtime is not None and runtime.is_available())
+    except Exception:
+        # Match production's optional-runtime handling: a broken installation
+        # leaves the process on the remaining runtime instead of failing the
+        # classifier before it can compare the probe with the hardware.
+        return False
+
+
 def _expected_executable_runtime() -> str:
     """Classify the hardware from torch's own signals, not from the probe."""
 
-    if getattr(torch.version, "hip", None) is not None:
+    if _vendor_runtime_available("torch_musa", "musa"):
+        return "musa"
+    if _vendor_runtime_available("torch_npu", "npu"):
+        return "npu"
+    if getattr(torch.version, "hip", None) is not None and torch.cuda.is_available():
         return "rocm"
-    if importlib.util.find_spec("torch_musa") is not None:
-        import torch_musa  # noqa: F401
-
-        if hasattr(torch, "musa") and torch.musa.is_available():
-            return "musa"
     return "cuda"
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="real CUDA/ROCm/MUSA device required")
+def test_expected_executable_runtime_handles_broken_optional_runtimes(monkeypatch):
+    import sys
+
+    monkeypatch.setattr(device_module.torch.version, "hip", None, raising=False)
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: object())
+    monkeypatch.setitem(sys.modules, "torch_musa", None)
+    monkeypatch.setitem(sys.modules, "torch_npu", None)
+
+    assert _expected_executable_runtime() == "cuda"
+
+
+def _real_accelerator_available() -> bool:
+    return (
+        torch.cuda.is_available()
+        or _vendor_runtime_available("torch_musa", "musa")
+        or _vendor_runtime_available("torch_npu", "npu")
+    )
+
+
+@pytest.mark.skipif(
+    not _real_accelerator_available(),
+    reason="real CUDA/ROCm/MUSA/NPU device required",
+)
 def test_real_device_identity_matches_the_executable_runtime():
     """One real-device case: the probe and dispatch agree with the hardware.
 

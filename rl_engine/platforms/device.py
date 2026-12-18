@@ -55,12 +55,12 @@ def runtime_device_type() -> str:
 
     if is_musa_available():
         return DeviceType.MUSA.value
+    if _npu_available():
+        return DeviceType.NPU.value
     if getattr(torch.version, "hip", None) is not None and torch.cuda.is_available():
         return DeviceType.ROCM.value
     if torch.cuda.is_available():
         return DeviceType.CUDA.value
-    if _npu_available():
-        return DeviceType.NPU.value
     return DeviceType.CPU.value
 
 
@@ -76,14 +76,16 @@ def resolve_device_type(requested: str) -> str:
     dispatch cannot select an NVIDIA backend on hardware that is not NVIDIA.
     A machine without that vendor runtime keeps the requested name, including
     the CPU-only case where ``cuda`` still describes the caller's intent.
-    Explicit vendor names (``rocm``, ``hip``, ``musa``) are trusted as written
-    and returned unchanged. Dispatch is responsible for rejecting a request it
-    cannot satisfy: a ``musa`` request without a MUSA runtime raises, while a
-    ``rocm``/``hip`` request is passed through to the ROCm platform.
+    Explicit vendor names are trusted as written; ``hip`` normalizes to
+    ``rocm``, and ``musa``/``npu`` pass through. Dispatch is responsible for
+    rejecting a request it cannot satisfy: a ``musa`` request without a MUSA
+    runtime raises, while a ``rocm``/``hip`` request is passed through to the
+    ROCm platform.
 
-    The MUSA decision reuses ``device_ctx`` rather than probing the runtime
-    again, so it costs nothing per request. ROCm is decided by build identity:
-    a ROCm wheel cannot run NVIDIA kernels even when no device is visible.
+    The MUSA and NPU alias decisions reuse ``device_ctx`` rather than probing
+    the runtime again, so they cost nothing per request. ROCm is decided by
+    build identity: a ROCm wheel cannot run NVIDIA kernels even when no device
+    is visible.
     """
 
     name = str(requested).strip().lower()
@@ -93,6 +95,8 @@ def resolve_device_type(requested: str) -> str:
     if name in {"cuda", "gpu"}:
         if device_ctx.device_type == DeviceType.MUSA.value:
             return DeviceType.MUSA.value
+        if device_ctx.device_type == DeviceType.NPU.value:
+            return DeviceType.NPU.value
         if getattr(torch.version, "hip", None) is not None:
             return DeviceType.ROCM.value
         return DeviceType.CUDA.value

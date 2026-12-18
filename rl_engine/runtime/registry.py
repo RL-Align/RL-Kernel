@@ -327,6 +327,10 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
             ),
             fallback_policy=OperatorFallbackPolicy.ERROR,
             version_or_build_fingerprint="NativeLogpOp-selected-logprob-v1",
+            supported_phases=frozenset({"decode", "training"}),
+            supported_state_dtypes=frozenset({"float32", "bfloat16", "float16"}),
+            supports_gradients=True,
+            numerical_profiles=frozenset({"pytorch.log_softmax_gather"}),
         ),
         OperatorBackendDescriptor(
             semantic_op="selected_logprob",
@@ -364,6 +368,10 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
             ),
             fallback_policy=OperatorFallbackPolicy.ERROR,
             version_or_build_fingerprint="VocabParallelLogprobOp-fixed-tiles-v1",
+            supported_phases=frozenset({"decode", "training"}),
+            supported_state_dtypes=frozenset({"float32", "bfloat16", "float16"}),
+            supports_gradients=True,
+            numerical_profiles=frozenset({"fixed_global_vocab_tiles"}),
         ),
         OperatorBackendDescriptor(
             semantic_op="router_aux_loss",
