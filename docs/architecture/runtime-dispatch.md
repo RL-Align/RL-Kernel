@@ -57,7 +57,10 @@ If a backend constrains an optional dimension, its domain must allow `None` for 
 request that omits it. A budget requires a known workspace bound at or below the
 limit. Rejections appear in `OperatorResolutionError.trace.capability_decisions`.
 
-Reference LogP covers contiguous CPU and CUDA inputs. The `train`, `prefill` and
+With workload checks enabled, reference LogP accepts only contiguous CPU and CUDA
+inputs with one of seven `[batch, tokens, vocab]` shapes. These are `(1, 2, 17)`,
+`(2, 16, 257)`, `(3, 7, 1025)`, `(4, 128, 4096)`, `(1, 1, 151936)`, `(1, 4, 151936)`
+and `(4, 27, 151936)`. The `train`, `prefill` and
 `decode` tags record validation coverage for phase-aware selection. Direct lookup
 checks the execution target and does not enforce phase tags.
 The static bound covers four FP32 buffers at the largest declared shape, including

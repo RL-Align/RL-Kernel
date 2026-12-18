@@ -173,6 +173,7 @@ def test_logp_workspace_boundary():
     bound = 4 * fp32_bytes
     workload = WorkloadRequirements(shape, "contiguous", max_workspace_bytes=bound)
     result = _resolve_logp(workload)
+    assert result.trace.status == "resolved"
     props = result.descriptor.determinism_or_alignment_properties
     assert props["numerical_contract_id"] == "contract.selected_logprob.strict.v1"
     assert result.trace.fallback_attempts == ()
@@ -182,13 +183,14 @@ def test_logp_workspace_boundary():
 
 def test_logp_workload_checks_are_opt_in():
     legacy = _resolve_logp(device="rocm")
+    assert legacy.trace.status == "resolved"
     assert "workload" not in legacy.requirements.to_dict()
     workload = WorkloadRequirements((1, 2, 17), "contiguous")
     with pytest.raises(OperatorResolutionError, match="validated_workloads"):
         _resolve_logp(workload, device="rocm")
-    with pytest.raises(OperatorResolutionError, match="shape"):
+    with pytest.raises(OperatorResolutionError, match="shape is unsupported"):
         _resolve_logp(replace(workload, shape=(17, 2, 1)))
-    with pytest.raises(OperatorResolutionError, match="layout"):
+    with pytest.raises(OperatorResolutionError, match="layout is unsupported"):
         _resolve_logp(replace(workload, layout="strided"))
 
 

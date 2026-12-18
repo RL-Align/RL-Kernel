@@ -210,7 +210,7 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
 
 
 def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
-    # Contiguous [batch, tokens, vocab] cases covered by the reference LogP tests.
+    # Exact [batch, tokens, vocab] shapes validated for contiguous reference LogP on CPU and CUDA.
     logp_shapes = (
         (1, 2, 17),
         (2, 16, 257),
