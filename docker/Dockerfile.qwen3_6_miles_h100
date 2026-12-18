@@ -11,36 +11,50 @@
 FROM nvcr.io/nvidia/pytorch:25.06-cu12.9-py3.12-ubuntu24.04
 # The CCI worker pulls the same tag from the private mirror
 # registry.cn-sh-01g.sensecore.cn/lepton-trainingjob/ngc-pytorch:25.06-cu12.9-py3.12-ubuntu24.04.
-# validation_container_digest: UNVERIFIED - pending worker-side `crictl inspecti`
-# of that mirror tag; the private registry times out from the dev environment,
-# so no digest may be recorded here or in the manifest yet.
+# validation_container_digest: UNVERIFIED (tag-only; nvcr.io v2 registry returned
+# 401 and the private mirror times out from the dev environment). Record a digest
+# only after a worker-side `crictl inspecti` of the mirrored tag.
 
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends git patch \
+ && apt-get install -y --no-install-recommends curl git patch \
  && rm -rf /var/lib/apt/lists/*
 
-# Miles Python environment at the layout tools/build_h100_ext.sh expects
-# (${PWD}/venv/miles), stacked over the NGC system torch via --system-site-packages.
+# Miles Python environment lives at /opt/venv/miles (outside /opt/rl-kernel so a
+# runtime bind-mount of the repository at /opt/rl-kernel leaves the venv intact;
+# tools/build_h100_ext.sh honors MILES_VENV / VIRTUAL_ENV). Stacked over NGC
+# system packages via --system-site-packages; torch==2.14.1+cu130 overrides the
+# NGC cu12.9 base torch inside the venv.
 WORKDIR /opt/rl-kernel
-RUN python -m venv --system-site-packages venv/miles
-ENV VIRTUAL_ENV=/opt/rl-kernel/venv/miles \
-    PATH="/opt/rl-kernel/venv/miles/bin:$PATH"
+RUN python -m venv --system-site-packages /opt/venv/miles
+ENV VIRTUAL_ENV=/opt/venv/miles \
+    MILES_VENV=/opt/venv/miles \
+    PATH="/opt/venv/miles/bin:$PATH"
+
+# Install torch==2.14.1+cu130 explicitly from the PyTorch cu130 index so NGC's
+# cu12.9 system torch is overridden and sglang==0.5.22's torch==2.14.1 requirement
+# resolves against the cu130 build.
+RUN pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cu130 \
+      "torch==2.14.1+cu130"
 
 # Miles training/rollout stack (revisions per the manifest).
-RUN pip install --no-cache-dir \
-      "sglang==0.5.22" \
-      --hash=sha256:3505e3744366201296f94d244b3e7d3b0bb91b69726dc15e994070adb338ea2f \
-      --hash=sha256:b3b44ba7c15a655ad26e457f72a8d78fc7951693290e9e783ded7d4527c57d57 \
- && pip install --no-cache-dir \
+# Verify the sglang==0.5.22 wheel SHA-256 explicitly before installing; sglang
+# pulls humming-kernels[cu13]==0.1.12 transitively.
+RUN mkdir -p /tmp/sglang-whl && cd /tmp/sglang-whl \
+ && pip download --no-cache-dir --no-deps --only-binary=:all: "sglang==0.5.22" \
+ && printf '%s  %s\n' \
+      "3505e3744366201296f94d244b3e7d3b0bb91b69726dc15e994070adb338ea2f  sglang-0.5.22-cp312-cp312-manylinux_2_34_x86_64.whl" \
+      | sha256sum -c - \
+ && pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cu130 \
+      ./sglang-0.5.22-cp312-cp312-manylinux_2_34_x86_64.whl \
       "megatron-core==0.19.0" \
-      "humming-kernels[cu13]==0.1.12" \
-      "miles @ git+https://github.com/radixark/miles.git@65feb4a616bd935890cdac6ca06b1dca5cee28dd"
+      "miles @ git+https://github.com/radixark/miles.git@65feb4a616bd935890cdac6ca06b1dca5cee28dd" \
+ && cd / && rm -rf /tmp/sglang-whl
 
 # Transformer Engine 2.17.0+miles (radixark/miles-wheels, cu130-torch214-x86_64).
-# Verify each SHA-256 before installing; the digests were confirmed against the
-# GitHub release assets and the worker-side re-uploads in /root/wheels.
+# Verify each SHA-256 before installing; all three wheels are listed explicitly
+# because transformer_engine-*.whl skips the _cu13 and _torch underscore wheels.
 RUN mkdir -p /tmp/te-wheels && cd /tmp/te-wheels \
  && curl -fLsS --remove-on-error -O \
       "https://github.com/radixark/miles-wheels/releases/download/cu130-torch214-x86_64/transformer_engine-2.17.0+miles-py3-none-any.whl" \
@@ -53,7 +67,10 @@ RUN mkdir -p /tmp/te-wheels && cd /tmp/te-wheels \
       "4a833aebdb3a543b2f7e3d12a1ddf4b45133f551b719ecd1d19b25f94deae1a2  transformer_engine_cu13-2.17.0+miles-py3-none-manylinux_2_28_x86_64.whl" \
       "bbc1e17e063d2488837e69b85ee31127fa18d4baacd4bd8afcb652f9c6bd54bb  transformer_engine_torch-2.17.0+miles-cp312-cp312-linux_x86_64.whl" \
       | sha256sum -c - \
- && pip install --no-cache-dir transformer_engine-*.whl \
+ && pip install --no-cache-dir \
+      ./transformer_engine-2.17.0+miles-py3-none-any.whl \
+      ./transformer_engine_cu13-2.17.0+miles-py3-none-manylinux_2_28_x86_64.whl \
+      ./transformer_engine_torch-2.17.0+miles-cp312-cp312-linux_x86_64.whl \
  && cd / && rm -rf /tmp/te-wheels
 
 # FLA 0.5.2 + the KDA next-power-of-2 hoist (upstream fix
@@ -74,17 +91,14 @@ RUN mkdir -p /tmp/fake-int4 && cd /tmp/fake-int4 \
  && printf '%s  %s\n' \
       "c6abc77d1f13f08e527e781c32d7d3c985a534fdee1f1a15ebf587e1f80ef29a  fake_int4_quant_cuda-0.0.0-cp312-cp312-linux_x86_64.whl" \
       | sha256sum -c - \
- && pip install --no-cache-dir fake_int4_quant_cuda-*.whl \
+ && pip install --no-cache-dir ./fake_int4_quant_cuda-0.0.0-cp312-cp312-linux_x86_64.whl \
  && cd / && rm -rf /tmp/fake-int4
 
-# CUDA 13.0 build toolchain re-pin, AFTER humming-kernels[cu13]==0.1.12: it pulls
-# nvidia-cuda-nvcc without an upper pin (13.5.37 was observed on the pod), while
-# torch 2.14.1+cu130 ships nvidia-cuda-runtime==13.0.96 / nvidia-cuda-nvrtc==13.0.88.
-# With nvcc 13.0.88 matching nvidia-cuda-cccl==13.0.85, CCCL's toolkit
-# compatibility check passes unaided, so -DCCCL_DISABLE_CTK_COMPATIBILITY_CHECK=1
-# is no longer needed. nvcc 13.0.88 compiling <cuda/barrier> with -std=c++20 for
-# sm_90a was verified locally (compile only); the sm_90a link and the ci_smoke.py
-# rerun wait on the live H100 pod.
+# CUDA 13.0 build toolchain re-pin, AFTER sglang (which pulls humming-kernels[cu13]==0.1.12
+# and its unpinned nvidia-cuda-nvcc dependency), matching torch 2.14.1+cu130
+# (nvidia-cuda-runtime==13.0.96 / nvidia-cuda-nvrtc==13.0.88). With nvcc 13.0.88
+# matching nvidia-cuda-cccl==13.0.85, CCCL's toolkit compatibility check passes
+# unaided, so -DCCCL_DISABLE_CTK_COMPATIBILITY_CHECK=1 is no longer needed.
 RUN pip install --no-cache-dir --force-reinstall \
       "nvidia-cuda-nvcc==13.0.88" \
       "nvidia-cuda-nvrtc==13.0.88" \
@@ -92,23 +106,25 @@ RUN pip install --no-cache-dir --force-reinstall \
       "nvidia-nvvm==13.0.88" \
       "nvidia-cuda-cccl==13.0.85"
 
-# sglang-router 0.3.2 from PyPI (hash-pinned x86_64/aarch64). The validated pod
-# instead installed a radixark/miles-wheels re-upload
-# (sglang_router-0.3.2-cp38-abi3-manylinux_2_39_x86_64.whl,
-# sha256 3517563eacb5a8be833f7673c440eeaa795990e50f6fbd99588a7050103a3105)
-# whose bytes DIFFER from the /root/wheels copy used on the pod
-# (sha256 905677d2038b20e6b888e81e9371edc06201f993cd5c03b95cbd3c9b902e5ef2);
-# re-verify worker-side before swapping it in here.
-RUN pip install --no-cache-dir \
-      "sglang-router==0.3.2" \
-      --hash=sha256:ba5a24951e5e0357fe390782fcd1abd861448a87216832dbf2e501a1dd1548eb \
-      --hash=sha256:40a10f3817b80377c2ceb326b625f24bd06eb97426e5044de722295ec7fa79c0
+# sglang-router 0.3.2 from PyPI (explicit wheel SHA-256 verification before install).
+# The validated pod instead installed a radixark/miles-wheels re-upload whose bytes
+# differ from /root/wheels; see configs/hardware/qwen3_6_miles_h100.json.
+RUN mkdir -p /tmp/sglang-router-whl && cd /tmp/sglang-router-whl \
+ && pip download --no-cache-dir --no-deps --only-binary=:all: "sglang-router==0.3.2" \
+ && printf '%s  %s\n' \
+      "ba5a24951e5e0357fe390782fcd1abd861448a87216832dbf2e501a1dd1548eb  sglang_router-0.3.2-cp38-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl" \
+      | sha256sum -c - \
+ && pip install --no-cache-dir \
+      ./sglang_router-0.3.2-cp38-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl \
+ && cd / && rm -rf /tmp/sglang-router-whl
 
 # Worker-side-only wheel with no public index: sglang-kernel 0.4.9+cu130.
 # Overlay it on the pod after recording its SHA-256 in the manifest, e.g.
 #   pip install /root/wheels/sglang_kernel-0.4.9+cu130-cp310-abi3-manylinux2014_x86_64.whl
 
-COPY tools/build_h100_ext.sh tools/build_h100_ext.sh
+# Copy the repository so standalone container runs work out of the box; a runtime
+# bind-mount over /opt/rl-kernel leaves /opt/venv/miles untouched.
+COPY . /opt/rl-kernel
 
 # Worker runtime: build the native extension for the H100 (cuda-compat-13-0
 # 580.95.05 is downloaded and SHA-256-verified by the script only on driver

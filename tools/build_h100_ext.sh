@@ -21,14 +21,15 @@
 # the full sm_90a link plus ci_smoke.py --miles --expect-sm 90 rerun still waits
 # on live H100 pod execution.
 _rlk_build_h100_ext() {
-    local -I _rlk_venv_dir="${MILES_VENV:-${VIRTUAL_ENV:-$PWD/venv/miles}}" || return 1
-    local -I _rlk_build_env="$PWD/build/h100-env" || return 1
-    local -I _rlk_driver_dir=/usr/lib/x86_64-linux-gnu || return 1
-    local -I _rlk_host_driver= || return 1
-    local -I _rlk_deb_name=cuda-compat-13-0_580.95.05-0ubuntu1_amd64.deb || return 1
-    local -I _rlk_deb= || return 1
-    local -I _rlk_site_pkgs= || return 1
-    local -I _rlk_sha=6783ba6a2f2301498f8c69219930bfb6d0d3199c8ad7b4c04283eb17064a8d2f || return 1
+    local _rlk_venv_dir="${MILES_VENV:-${VIRTUAL_ENV:-$PWD/venv/miles}}" || return 1
+    local _rlk_build_env="$PWD/build/h100-env" || return 1
+    local _rlk_driver_dir=/usr/lib/x86_64-linux-gnu || return 1
+    local _rlk_host_driver= || return 1
+    local _rlk_deb_name=cuda-compat-13-0_580.95.05-0ubuntu1_amd64.deb || return 1
+    local _rlk_deb= || return 1
+    local _rlk_site_pkgs= || return 1
+    local _rlk_nvcc_version= || return 1
+    local _rlk_sha=6783ba6a2f2301498f8c69219930bfb6d0d3199c8ad7b4c04283eb17064a8d2f || return 1
 
     # shellcheck disable=SC1091  # venv activate path is provided by the environment
     source "$_rlk_venv_dir/bin/activate" || {
@@ -62,8 +63,8 @@ _rlk_build_h100_ext() {
         printf '             nvidia-cuda-crt==13.0.88 nvidia-nvvm==13.0.88 nvidia-cuda-cccl==13.0.85\n' >&2
         return 1
     fi
-    if [[ ! -r "$CUDA_HOME/include/cuda/barrier" ]]; then
-        printf 'ERROR: %s/include/cuda/barrier is not readable; nvidia-cuda-cccl==13.0.85 is missing.\n' "$CUDA_HOME" >&2
+    if [[ ! -r "$CUDA_HOME/include/cccl/cuda/barrier" ]]; then
+        printf 'ERROR: %s/include/cccl/cuda/barrier is not readable; nvidia-cuda-cccl==13.0.85 is missing.\n' "$CUDA_HOME" >&2
         return 1
     fi
 
@@ -120,15 +121,10 @@ CXX_WRAPPER
     python setup.py build_ext --inplace || return 1
 }
 
-_rlk_build_h100_ext && status=0 || status=$?
-unset -f _rlk_build_h100_ext
-if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
-    # Sourced: the helper is gone, the exports stay, and failures surface to the caller.
-    if [[ $status -ne 0 ]]; then
-        # Propagate the failure without killing an interactive caller's shell.
-        # shellcheck disable=SC2317  # exit is reached under `bash tools/build_h100_ext.sh`
-        return "$status" 2>/dev/null || exit "$status"
-    fi
-else
-    exit "$status"
-fi
+_rlk_entry() {
+    local _rlk_status=0
+    _rlk_build_h100_ext || _rlk_status=$?
+    unset -f _rlk_build_h100_ext _rlk_entry
+    return "$_rlk_status"
+}
+_rlk_entry

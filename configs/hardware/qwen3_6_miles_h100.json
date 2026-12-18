@@ -5,13 +5,16 @@
     "gpu_model": "NVIDIA H100 80GB HBM3",
     "gpu_count": 1,
     "compute_capability": "9.0",
-    "driver_version": "550.90.07"
+    "driver_version": "550.90.07",
+    "driver_version_note": "Recorded from the original PR #642 validation pod report; unverified locally."
   },
   "validation_container": "ngc-pytorch:25.06-cu12.9-py3.12-ubuntu24.04",
   "validation_container_digest": null,
-  "validation_container_digest_note": "Unverified: the private mirror registry.cn-sh-01g.sensecore.cn/lepton-trainingjob/ngc-pytorch:25.06-cu12.9-py3.12-ubuntu24.04 times out from the dev environment, so no image digest has been confirmed. Record a digest only after a worker-side `crictl inspecti` of the mirrored tag; never fabricate one.",
+  "validation_container_digest_note": "Unverified (tag-only): nvcr.io v2 registry returned 401 and the private mirror registry.cn-sh-01g.sensecore.cn/lepton-trainingjob/ngc-pytorch:25.06-cu12.9-py3.12-ubuntu24.04 times out from the dev environment. Record a digest only after a worker-side `crictl inspecti` of the mirrored tag; never fabricate one.",
   "cuda_toolchain_note": "The ngc-pytorch:25.06-cu12.9-py3.12-ubuntu24.04 base image provides CUDA 12.9 at the container layer, while the active CUDA 13 runtime (nvidia-cuda-runtime 13.0.96) comes from the torch 2.14.1+cu130 wheel stack. The nvcc 13.5.37 seen in the previously validated pod environment did NOT come from torch: humming-kernels[cu13]==0.1.12 declares unpinned nvidia-cuda-nvcc / nvidia-cuda-cccl dependencies, which pip resolved to 13.5.37 / 13.3.5.0.6. The corrected build pin is the CUDA 13.0 line (nvidia-cuda-nvcc==13.0.88, nvidia-cuda-nvrtc==13.0.88, nvidia-cuda-crt==13.0.88, nvidia-nvvm==13.0.88, nvidia-cuda-cccl==13.0.85); see packages.cuda_build_wheels.",
   "python": "3.12.13",
+  "python_note": "Recorded from the original PR #642 validation pod report; unverified locally (NGC base tag ships Python 3.12).",
+  "provenance_note": "Hashes verified on 2026-12-18: transformer_engine and fake_int4_quant_cuda against radixark/miles-wheels GitHub release digests and /root/wheels; flash_linear_attention, fla_core, sglang 0.5.22 and sglang_router PyPI alternative against the PyPI JSON API; cuda-compat-13-0 580.95.05-0ubuntu1 against the developer.download.nvidia.com ubuntu2404 repo index. Anything unverifiable locally (container digest, driver_version, python patch version, upstream_recipe_base_image digest) is explicitly marked unverified.",
   "packages": {
     "torch": "2.14.1+cu130",
     "miles": {
@@ -28,12 +31,12 @@
       "version": "0.5.22",
       "repository": "https://github.com/sgl-project/sglang",
       "revision": "801713b90b4330ba739614fce2fc500ba5019e48",
-      "note": "Pinned commit 801713b9 (sglang-miles fork) passes ci_smoke.py --miles (import sglang) but lacks encoding_dsv4/encoding_dsv41, so full miles.train training requires the PyPI sglang==0.5.22 release wheel recorded above. Task 26 (#1020) comparison: sglang/srt/plugins/hook_registry.py is byte-identical between the PyPI 0.5.22 and 0.5.23 cp312 manylinux_2_34 x86_64 wheels (md5 d32b4d0378ad40d0f10a4c6b368d7025; the whole sglang/srt/plugins/ directory matches), verified by wheel diff on 2026-12-18.",
+      "note": "Pinned commit 801713b9 (sglang-miles fork) passes ci_smoke.py --miles (import sglang) but lacks encoding_dsv4/encoding_dsv41, so full miles.train training requires the PyPI sglang==0.5.22 release wheel recorded below. Task 26 (#1020) comparison: sglang/srt/plugins/hook_registry.py is byte-identical between the PyPI 0.5.22 and 0.5.23 cp312 manylinux_2_34 x86_64 wheels (md5 d32b4d0378ad40d0f10a4c6b368d7025; the whole sglang/srt/plugins/ directory matches), verified by wheel diff on 2026-12-18.",
       "wheel": {
         "filename": "sglang-0.5.22-cp312-cp312-manylinux_2_34_x86_64.whl",
         "source": "https://pypi.org/project/sglang/0.5.22/",
         "sha256": "3505e3744366201296f94d244b3e7d3b0bb91b69726dc15e994070adb338ea2f",
-        "verification": "SHA-256 confirmed against the PyPI JSON API (2026-12-18); the same release wheel is what AGENTS.md calls the sglang==0.5.22 runtime package and what upstream_recipe_base_image lmsysorg/sglang:v0.5.22@sha256:e3a4f06001a29542fc4a8638536d9ffc5eb9c9942b08603c09b19a56eae4a1ae ships."
+        "verification": "SHA-256 confirmed against the PyPI JSON API (2026-12-18)."
       }
     },
     "transformer_engine": {
@@ -80,14 +83,13 @@
       "verification": "Wheel SHA-256 values confirmed against the PyPI JSON API (2026-12-18)."
     },
     "nvidia_cuda_runtime": "13.0.96",
-    "provenance_note": "Hashes verified on 2026-12-18: transformer_engine wheels against the radixark/miles-wheels cu130-torch214-x86_64 GitHub release digests and the /root/wheels re-uploads; flash_linear_attention, fla_core and sglang 0.5.22 against the PyPI JSON API; cuda-compat-13-0 580.95.05-0ubuntu1 against the developer.download.nvidia.com ubuntu2404 repo index. sglang revision 801713b9 (sglang-miles fork) passes ci_smoke.py --miles (import sglang), while full miles.train runs require the PyPI sglang==0.5.22 wheel recorded above; the sglang-miles fork lacks encoding_dsv4/encoding_dsv41. sglang_router records BOTH the release asset and the mismatching worker-side re-upload; fake_int4_quant_cuda matches on both sides. Nothing here is fabricated: anything unverifiable from the dev environment is marked unverified.",
     "cuda_build_wheels": {
       "nvidia-cuda-nvcc": "13.0.88",
       "nvidia-cuda-nvrtc": "13.0.88",
       "nvidia-cuda-crt": "13.0.88",
       "nvidia-nvvm": "13.0.88",
       "nvidia-cuda-cccl": "13.0.85",
-      "note": "Corrected pin replacing the observed-but-unpinned nvcc 13.5.37 stack, which humming-kernels[cu13]==0.1.12 pulled in through its unpinned nvidia-cuda-nvcc / nvidia-cuda-cccl dependencies. Matches the torch 2.14.1+cu130 wheel line (nvidia-cuda-runtime==13.0.96, nvidia-cuda-nvrtc==13.0.88). All pins confirmed present on PyPI (2026-12-18)."
+      "note": "Matches torch 2.14.1+cu130 (nvidia-cuda-runtime==13.0.96, nvidia-cuda-nvrtc==13.0.88); see cuda_toolchain_note for why the unpinned nvcc transitive resolution is overridden. All pins confirmed present on PyPI (2026-12-18)."
     },
     "sglang_router": {
       "version": "0.3.2",
@@ -122,18 +124,19 @@
     }
   },
   "upstream_recipe_base_image": "lmsysorg/sglang:v0.5.22@sha256:e3a4f06001a29542fc4a8638536d9ffc5eb9c9942b08603c09b19a56eae4a1ae",
+  "upstream_recipe_base_image_note": "Digest copied from the upstream Miles/SGLang recipe reference; unverified locally (not pulled or inspected in the dev environment).",
   "extension_build": {
     "cuda_home": "site-packages/nvidia/cu13",
     "build_script": "tools/build_h100_ext.sh",
     "command": "source tools/build_h100_ext.sh",
-    "command_note": "Run from a writable repository root in Bash with the Miles environment already provisioned: source tools/build_h100_ext.sh (exports persist so smoke_check inherits the driver library path) or run bash tools/build_h100_ext.sh. The script first verifies the pinned CUDA 13.0 toolchain (nvcc 13.0.88 plus a readable include/cuda/barrier) and fails with the exact pin command otherwise, then writes the driver overlay, linker symlinks and CXX wrapper under build/h100-env as needed and checks that both library targets are readable before creating the symlinks. If CUDA_COMPAT_DEB points to a missing file, its parent directory must already exist and be writable for download.",
+    "command_note": "Run from a writable repository root in Bash with the Miles environment already provisioned (MILES_VENV / VIRTUAL_ENV such as /opt/venv/miles in Docker, or $PWD/venv/miles): source tools/build_h100_ext.sh (exports persist so smoke_check inherits the driver library path) or run bash tools/build_h100_ext.sh. The script first verifies the pinned CUDA 13.0 toolchain (nvcc 13.0.88 plus a readable include/cccl/cuda/barrier) and fails with the exact pin command otherwise, then writes the driver overlay, linker symlinks and CXX wrapper under build/h100-env as needed and checks that both library targets are readable before creating the symlinks. If CUDA_COMPAT_DEB points to a missing file, its parent directory must already exist and be writable for download.",
     "nvcc": "13.0.88",
     "nvcc_note": "nvcc 13.0.88 compiling <cuda/barrier> with -std=c++20 and -gencode=arch=compute_90a,code=sm_90a was verified locally on 2026-12-18 (compile only, using the PyPI nvidia-cuda-cccl==13.0.85 headers). The full H100 sm_90a link and the final-head ci_smoke.py --miles --expect-sm 90 rerun still wait on live H100 pod execution (rlk-task3-h100-1gpu).",
     "local_sm120_probe": "2026-12-18, WSL RTX 5060 (sm_120): python setup.py build_ext --inplace with the system CUDA 13.0 toolkit (nvcc 13.0.88) and the same exec /usr/bin/c++ \"$@\" -std=c++20 CXX wrapper, then python tools/checks/ci_smoke.py --miles passed (fused_logp ran on sm_120, all Miles imports OK) without touching the /root/.venvs/rl-kernel-miles editable install. The probe also re-confirmed that torch 2.14.1 headers require the C++20 host wrapper: the plain -std=c++17 host compile fails with '#error C++20 or later compatible compiler is required to use PyTorch'.",
-    "nvcc_append_flags_note": "-DCCCL_DISABLE_CTK_COMPATIBILITY_CHECK=1 is deliberately not set: with the corrected pins nvidia-cuda-nvcc==13.0.88 and nvidia-cuda-cccl==13.0.85 the CCCL toolkit compatibility check passes unaided. The define was only needed by the mismatched nvcc 13.5.37 / cccl 13.3.5.0.6 stack that humming-kernels[cu13]==0.1.12 had pulled in.",
+    "nvcc_append_flags_note": "-DCCCL_DISABLE_CTK_COMPATIBILITY_CHECK=1 is deliberately not set: nvcc 13.0.88 matches nvidia-cuda-cccl==13.0.85, so CCCL's toolkit compatibility check passes unaided (see cuda_toolchain_note).",
     "kernel_align_force_sm90": "1",
     "cxx_standard": "c++20",
-    "cxx_standard_note": "build_tools/extensions.py passes -std=c++17 to the host CXX compiler. The validated H100 build used a temporary CXX wrapper, exec /usr/bin/c++ \"$@\" -std=c++20, so the trailing -std=c++20 wins; tools/build_h100_ext.sh writes the same wrapper under build/h100-env. PyTorch BuildExtension supplies -std=c++20 to NVCC. Unlike the originally validated environment, NVCC_APPEND_FLAGS is not needed with the corrected nvcc 13.0.88 / cccl 13.0.85 pin pair.",
+    "cxx_standard_note": "build_tools/extensions.py passes -std=c++17 to the host CXX compiler. The validated H100 build used a temporary CXX wrapper, exec /usr/bin/c++ \"$@\" -std=c++20, so the trailing -std=c++20 wins; tools/build_h100_ext.sh writes the same wrapper under build/h100-env. PyTorch BuildExtension supplies -std=c++20 to NVCC.",
     "torch_cuda_arch_list_note": "TORCH_CUDA_ARCH_LIST is deliberately not set: build_tools/extensions.py passes explicit -gencode flags for the active GPU (-gencode=arch=compute_90a,code=sm_90a for the KERNEL_ALIGN_FORCE_SM90=1 H100 build), so the variable is inert during compilation. The previously recorded 9.0+PTX value was dropped with this manifest revision.",
     "linker_names": {
       "libcudart.so": "libcudart.so.13",

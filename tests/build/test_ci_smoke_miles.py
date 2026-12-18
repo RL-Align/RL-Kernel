@@ -63,6 +63,9 @@ def test_normalize_sm_accepts_every_documented_spelling(value, expected):
         "09",
         "09.0",
         "90a",
+        "9",
+        "sm_9",
+        "sm__90",
         "⁹⁰",
         "²",
         "٣",
@@ -100,6 +103,10 @@ def test_parse_args_accepts_explicit_argv():
 
 
 _MILES_MODULES = ("miles", "megatron.core", "sglang", "transformer_engine", "fla")
+
+
+def test_miles_modules_matches_ci_smoke_imports():
+    assert ci_smoke._MILES_IMPORTS == _MILES_MODULES
 
 
 @pytest.fixture
