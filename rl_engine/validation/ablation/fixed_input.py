@@ -153,6 +153,10 @@ class FixedInputModel(SerializableModel):
             raise FixedInputError("checkpoint_digest must not be empty")
         _validate_optional_positive_int("real_vocab_size", self.real_vocab_size)
         _validate_optional_positive_int("padded_vocab_size", self.padded_vocab_size)
+        if (self.real_vocab_size is None) != (self.padded_vocab_size is None):
+            raise FixedInputError(
+                "real_vocab_size and padded_vocab_size must both be set or both be None"
+            )
         if (
             self.real_vocab_size is not None
             and self.padded_vocab_size is not None
@@ -254,6 +258,10 @@ class FixedInputManifest(SerializableModel):
             raise FixedInputError("unsupported FixedInputManifest schema_version")
         if not self.experiment_id:
             raise FixedInputError("experiment_id must not be empty")
+        if self.experiment_id in {".", ".."}:
+            raise FixedInputError("experiment_id must not be '.' or '..'")
+        if "/" in self.experiment_id or "\\" in self.experiment_id:
+            raise FixedInputError("experiment_id must not contain path separators")
         if Path(self.experiment_id).name != self.experiment_id:
             raise FixedInputError("experiment_id must be a single path component")
         if not isinstance(self.notes, Mapping):

@@ -9,7 +9,7 @@ import hashlib
 import json
 import math
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Mapping, Optional, Sequence
 
 import torch
@@ -302,6 +302,19 @@ def _discover_checkpoint_files(ckpt: Path, *, allow_missing_weights: bool) -> li
     )
 
 
+def _is_unsafe_checkpoint_relpath(relpath: str) -> bool:
+    """Reject absolute paths and ``..`` traversal before any symlink resolution.
+
+    HF Hub checkpoints store weights as symlinks (``snapshots/<hash>/*.safetensors``
+    pointing at ``../../blobs/<sha256>``) that legitimately resolve outside the
+    snapshot directory, so traversal has to be enforced lexically on the recorded
+    relpath instead of by checking containment of the fully resolved path.
+    """
+
+    normalized = PurePosixPath(relpath.replace("\\", "/"))
+    return normalized.is_absolute() or ".." in normalized.parts
+
+
 def _hash_checkpoint_file(
     overall_hasher: Any,
     path: Path,
@@ -403,9 +416,13 @@ def verify_checkpoint_weights(manifest: FixedInputManifest) -> dict[str, Any]:
             relpath = entry.get("relpath")
             if not isinstance(relpath, str) or not relpath:
                 raise FixedInputError("checkpoint_verification file entry is missing relpath")
-            candidate = (ckpt / relpath).resolve()
-            if ckpt not in candidate.parents or not candidate.is_file():
-                raise FixedInputError(f"checkpoint file is missing: {ckpt / relpath}")
+            if _is_unsafe_checkpoint_relpath(relpath):
+                raise FixedInputError(
+                    f"checkpoint file relpath escapes the checkpoint directory: {relpath!r}"
+                )
+            candidate = ckpt / relpath
+            if not candidate.is_file():
+                raise FixedInputError(f"checkpoint file is missing: {candidate}")
             expected_size = entry.get("size")
             if isinstance(expected_size, bool) or not isinstance(expected_size, int):
                 raise FixedInputError(f"invalid recorded size for {relpath!r}")
