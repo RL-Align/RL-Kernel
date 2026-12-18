@@ -38,7 +38,7 @@ def main() -> None:
     parser.add_argument("--layout", default="tiny")
     parser.add_argument("--local-size", type=int, default=4, help="GPUs per node")
     parser.add_argument("--iters", type=int, default=5)
-    parser.add_argument("--attention", choices=("interim", "h3_full"), default="interim")
+    parser.add_argument("--attention", choices=("interim", "h3_full", "fa4"), default="interim")
     parser.add_argument("--cp-mode", choices=("ulysses", "ring"), default="ulysses")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()

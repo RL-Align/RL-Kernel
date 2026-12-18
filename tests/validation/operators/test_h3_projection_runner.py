@@ -4,6 +4,7 @@ import copy
 import hashlib
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -233,3 +234,40 @@ def test_pinned_task_geometry():
     assert [row["rows"] for row in layouts] == [39982, 75658, 106238]
     assert all(row["activation_kind"] == "synthetic" for row in layouts)
     assert all(row["rows"] <= ops.H3_MAX_ROWS for row in layouts)
+
+
+@pytest.mark.parametrize(
+    ("mode", "baseline"), [("replay", "full.json"), ("tasks-replay", "tasks.json")]
+)
+def test_replay_modes_refuse_a_missing_baseline_before_gpu_work(
+    tmp_path, monkeypatch, mode, baseline
+):
+    commands = tmp_path / "commands"
+    commands.mkdir()
+    calls = tmp_path / "calls.log"
+    stub = commands / "python"
+    stub.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        f"with open({str(calls)!r}, 'a') as log:\n"
+        "    log.write(' '.join(sys.argv[1:]) + '\\n')\n"
+        "if sys.argv[1:] == ['-']:\n"
+        "    sys.stdin.read()\n"
+    )
+    stub.chmod(0o755)
+    evidence = tmp_path / "evidence"
+    monkeypatch.setenv("PATH", str(commands) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("H3_EVIDENCE_DIR", str(evidence))
+    script = ["bash", str(ROOT / "ci/scripts/run_h3_projections.sh"), mode]
+
+    result = subprocess.run(script, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert f"{mode} needs {evidence / baseline} from an earlier" in result.stderr
+    assert "docs/operators/h3-projections.md" in result.stderr
+    assert not calls.exists()  # no GPU probe, fixture download or validation ran
+
+    evidence.mkdir()
+    (evidence / baseline).write_text("{}")
+    result = subprocess.run(script, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "compare_h3_projection_replays.py" in calls.read_text()
