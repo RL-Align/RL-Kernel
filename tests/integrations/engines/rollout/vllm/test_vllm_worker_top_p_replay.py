@@ -103,3 +103,51 @@ def test_sampler_replays_active_request_support_and_preserves_raw_logits(
     )
     assert calls == expected
     assert torch.equal(actual.logprobs_tensors.logprobs, torch.tensor([[-2.5, -2.5, 0.0]]))
+
+
+def test_score_prompt_tokens_clamps_greedy_temperature(monkeypatch):
+    """Greedy (temperature=0.0) prompt requests clamp to 1.0 before the scorer."""
+
+    monkeypatch.setattr(operators, "_require_nvidia_cuda", lambda *_: None)
+    context = SimpleNamespace(
+        hidden=torch.zeros(2, 2),
+        lm_head_weight=torch.zeros(4, 2),
+        tp_group=None,
+        vocab_start_index=0,
+        global_vocab_size=4,
+        real_vocab_size=4,
+    )
+    captured = {}
+
+    class Wrapper:
+        backend_id = "test.logp"
+        provenance = {
+            "deterministic_linear_logp": True,
+            "actual_backend": "test.logp",
+            "strict_entrypoint": "sm90_deterministic_logp_from_local_logits_tp",
+        }
+
+        def from_local_logits(self, logits, ids, **kwargs):
+            captured["temperature"] = kwargs["temperature"]
+            return torch.zeros(ids.numel())
+
+    monkeypatch.setattr(operators, "LinearLogpWrapper", Wrapper)
+    op = operators.VllmLogpOperator(None, worker_sampler=False, strict_linear_logp=True)
+    source_logits = torch.zeros(2, 4)
+    target_ids = torch.tensor([1, 2])
+
+    # Greedy scalar and near-zero temperatures clamp to 1.0.
+    for greedy_value in (0.0, 1e-6):
+        metadata = SimpleNamespace(temperature=greedy_value, top_p=None, top_k=None)
+        op._score_prompt_tokens(source_logits, metadata, target_ids, rollout_context=context)
+        assert float(captured["temperature"]) == 1.0
+
+    # A greedy scalar tensor clamps elementwise to 1.0.
+    metadata = SimpleNamespace(temperature=torch.tensor(0.0), top_p=None, top_k=None)
+    op._score_prompt_tokens(source_logits, metadata, target_ids, rollout_context=context)
+    assert float(captured["temperature"]) == 1.0
+
+    # A normal temperature passes through untouched.
+    metadata = SimpleNamespace(temperature=0.7, top_p=None, top_k=None)
+    op._score_prompt_tokens(source_logits, metadata, target_ids, rollout_context=context)
+    assert float(captured["temperature"]) == 0.7
