@@ -8,6 +8,9 @@ import pytest
 import torch
 
 from rl_engine.reference.activation.final_logit_softcap import NativeFinalLogitSoftcapOp
+from rl_engine.reference.attention.cp_attention import DeterministicCPAttentionReferenceOp
+from rl_engine.reference.attention.stateful_kv import StatefulKVCache
+from rl_engine.reference.embedding.lm_head import NativeLMHeadOp
 from rl_engine.reference.logprob.batch_invariant_logp import NativeBatchInvariantLogpOp
 from rl_engine.validation.ablation.gemma4_overlay import gemma4_ablation_overlay
 from rl_engine.validation.ablation.gemma4_softcap import run_logit_softcap_ablation
@@ -553,3 +556,97 @@ def test_c1_rejects_a_broadcastable_but_truncated_kernel_output(monkeypatch):
     monkeypatch.setattr(NativeFinalLogitSoftcapOp, "forward", truncated)
     with pytest.raises(ValueError, match="aligned FP32"):
         run_logit_softcap_ablation(torch.zeros(2, 3), only=["softcap_batch_composition"])
+
+
+def _attention_inputs(device):
+    rng = torch.Generator().manual_seed(415)
+
+    def rand(*shape):
+        return torch.randn(*shape, generator=rng).to(device)
+
+    # Four query heads, two KV heads and eight positions. Each head shard
+    # contains a complete GQA group. The projection covers the full vocabulary.
+    return rand(1, 4, 8, 8), rand(1, 2, 8, 8), rand(1, 2, 8, 8), rand(257, 32)
+
+
+def _capture_last(context, weight, *, position, **metadata):
+    # Project and score the whole prefill before selecting the matching token.
+    hidden = context.transpose(1, 2).flatten(2).squeeze(0)
+    raw = NativeLMHeadOp().forward_fp32(hidden, weight)
+    ids = torch.full((len(raw),), len(weight) - 1, dtype=torch.long, device=raw.device)
+    capped = NativeFinalLogitSoftcapOp()(raw)
+    scores = NativeBatchInvariantLogpOp()(capped, ids)
+    return dict(
+        replay_id="seed-415",
+        sample_id=0,
+        position=position,
+        target_ids=ids[-1:],
+        raw_logits=raw[-1:],
+        capped_logits=capped[-1:],
+        logprob=scores[-1:],
+        **metadata,
+    )
+
+
+def test_c0_compares_independently_computed_head_shards(device):
+    q, k, v, weight = _attention_inputs(device)
+    attend = DeterministicCPAttentionReferenceOp(strict_bitwise=True).forward_fp32_with_lse
+    full, _ = attend(q, k, v)
+    # Simulate two contiguous head partitions on one device, without a process group.
+    shards = [
+        attend(q_part, k_part, v_part)[0]
+        for q_part, k_part, v_part in zip(q.chunk(2, 1), k.chunk(2, 1), v.chunk(2, 1), strict=True)
+    ]
+    baseline = _capture_last(
+        full, weight, position=full.size(2) - 1, ownership_id="kv-0-0-1-1", partition_id="one"
+    )
+
+    def check(parts):
+        gathered = torch.cat(parts, dim=1)
+        candidate = _capture_last(
+            gathered,
+            weight,
+            position=gathered.size(2) - 1,
+            ownership_id="kv-0-0-1-1",
+            partition_id="two",
+        )
+        pair = {"baseline": baseline, "repartitioned": candidate}
+        return run_logit_softcap_ablation(comparisons={"C0": pair})["comparisons"]["C0"]
+
+    assert check(shards)["bitwise_equal"] is True
+    # Deliberately assemble the buffers in the wrong order despite valid metadata.
+    wrong = check(shards[::-1])
+    assert wrong["first_drift"] == "raw_logits"
+    assert wrong["bitwise_equal"] is False
+
+
+def test_c2_compares_full_prefill_with_one_query_from_stateful_cache(device):
+    q, k, v, weight = _attention_inputs(device)
+    attend = DeterministicCPAttentionReferenceOp(strict_bitwise=True).forward_fp32_with_lse
+    full, _ = attend(q, k, v)
+    prefill = _capture_last(full, weight, position=full.size(2) - 1, query_count=full.size(2))
+    cache = StatefulKVCache.allocate(
+        n_layers=1,
+        batch=1,
+        n_kv_heads=k.size(1),
+        max_seq_len=k.size(2),
+        head_dim=k.size(3),
+        dtype=k.dtype,
+        device=device,
+    )
+    cache.write(k[:, :, :-1], v[:, :, :-1])
+    cache.write(k[:, :, -1:], v[:, :, -1:])
+
+    def check():
+        ck, cv, length = cache.read()
+        assert length == q.size(2)
+        step, _ = attend(q[:, :, -1:], ck, cv)
+        decode = _capture_last(step, weight, position=length - 1, query_count=step.size(2))
+        pair = {"prefill": prefill, "decode": decode}
+        return run_logit_softcap_ablation(comparisons={"C2": pair})["comparisons"]["C2"]
+
+    assert check()["mismatches"] == {"raw_logits": 0, "pre_lse_logits": 0, "selected_score": 0}
+    cache.v[0, 0, 0, -2, 0] += 5
+    corrupted = check()
+    assert corrupted["first_drift"] == "raw_logits"
+    assert corrupted["bitwise_equal"] is False
