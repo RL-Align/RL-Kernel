@@ -113,6 +113,7 @@ jobs:
         run: |
           PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q \
             tests/validation/ablation/test_attention_ablation.py \
+            tests/validation/ablation/test_qwen4_overlay.py \
             tests/contracts/operators/test_attention_contract.py \
             tests/ops/attention/test_attention_cross_config_binding.py \
             tests/ops/attention/test_attention_preprocess.py \
