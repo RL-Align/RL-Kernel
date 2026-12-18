@@ -97,6 +97,8 @@ def shape_invariant_rstd(x_f: torch.Tensor, eps: float) -> torch.Tensor:
     result is bitwise identical for every layout on every device.
     """
     hidden = x_f.shape[-1]
+    if hidden == 0:
+        raise ValueError("RMSNorm requires a non-empty last dimension")
     if x_f.numel() == 0:
         # No rows: keep the empty lead shape instead of asking reshape to
         # infer a -1 dimension from zero elements (ambiguous for M=0).

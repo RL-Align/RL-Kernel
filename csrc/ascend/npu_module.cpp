@@ -134,15 +134,29 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           "Fixed-tree ordered reduction over gathered rank tensors (Ascend)");
     m.def("rmsnorm_ascend",
           &rmsnorm_ascend_forward,
+          py::arg("x"),
+          py::arg("weight"),
+          py::arg("rstd"),
           "Batch-invariant RMSNorm (Ascend C forward, rstd precomputed)");
     m.def("rmsnorm_ascend_forward_fused",
           &rmsnorm_ascend_forward_fused,
+          py::arg("x"),
+          py::arg("weight"),
+          py::arg("eps"),
           "Batch-invariant RMSNorm (Ascend C forward, rstd computed in-kernel)");
     m.def("rmsnorm_ascend_backward_fused",
           &rmsnorm_ascend_backward_fused,
+          py::arg("x"),
+          py::arg("weight"),
+          py::arg("rstd"),
+          py::arg("dy"),
           "Batch-invariant RMSNorm backward: dx and folded fp32 dgamma in one op");
     m.def("rmsnorm_ascend_backward",
           &rmsnorm_ascend_backward,
+          py::arg("x"),
+          py::arg("weight"),
+          py::arg("rstd"),
+          py::arg("dy"),
           "Batch-invariant RMSNorm backward: dx and fp32 row dgamma contributions");
     m.def("embedding_ascend",
           &embedding_ascend_forward,
