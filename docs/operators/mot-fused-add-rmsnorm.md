@@ -107,6 +107,8 @@ and scatters back to the pack.
 
 ### Single-device measurements
 
+#### NVIDIA L4
+
 On 2026-12-18, all 36 focused tests and all six output and gradient comparisons
 in the shared checker passed on an NVIDIA L4 with PyTorch 2.14.1+cu130, CUDA 13.0
 and Triton 3.8.0. Both forward outputs matched the reference exactly in the
@@ -129,9 +131,51 @@ and JIT compilation are outside the timed region.
 
 With both scales trainable (`--train-und --latents 1024 --warmup 10 --iters 50`),
 forward plus backward took 1570.82 µs eager and 687.66 µs fused (2.28×).
-These are operator timings on one GPU. The ROCm gfx942 target was compiled
-offline to HSACO with Triton 3.8.0 and 3.9.0. Execution, numerical parity
-and performance on AMD hardware remain unverified.
+
+#### NVIDIA GeForce RTX 5090
+
+On 2026-12-18, all 36 focused tests passed on an RTX 5090 (SM120) with
+PyTorch 2.8.0+cu128, CUDA 12.8 and Triton 3.4.0. In the shared checker's
+32 × 3584 BF16 case, both Triton outputs and both scale gradients matched
+the reference exactly. The input and residual gradients each had a maximum
+absolute error of 0.00390625. All six comparisons passed with and without
+the optional native extension.
+
+Each row summarizes three separate runs of the benchmark above with seed 435
+and 130 understanding rows. Each run used 20 warmups and 100 timed iterations.
+The table reports the median of the three per-run median times, the ratio of
+the eager and Triton times, and the median incremental peak allocation.
+The generation scale was trainable in every run. The trainable understanding
+scale rows use `--train-und`.
+
+| Understanding scale | Latents | Mode | Eager (µs) | Triton (µs) | Speedup | Eager peak (MiB) | Triton peak (MiB) |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| Frozen | 256 | Forward | 161.22 | 73.12 | 2.20× | 14.70 | 5.28 |
+| Frozen | 256 | Forward + backward | 1872.72 | 904.27 | 2.07× | 32.20 | 8.03 |
+| Frozen | 1024 | Forward | 435.52 | 140.02 | 3.11× | 50.78 | 15.78 |
+| Frozen | 1024 | Forward + backward | 2033.12 | 889.52 | 2.29× | 110.34 | 24.12 |
+| Frozen | 4096 | Forward | 341.87 | 139.10 | 2.46× | 197.79 | 57.79 |
+| Frozen | 4096 | Forward + backward | 2052.19 | 898.86 | 2.28× | 425.34 | 88.44 |
+| Trainable | 256 | Forward | 161.60 | 73.52 | 2.20× | 14.70 | 5.28 |
+| Trainable | 256 | Forward + backward | 1755.87 | 1101.23 | 1.59× | 33.09 | 8.04 |
+| Trainable | 1024 | Forward | 401.90 | 139.63 | 2.88× | 50.78 | 15.78 |
+| Trainable | 1024 | Forward + backward | 2096.13 | 778.51 | 2.69× | 111.23 | 24.12 |
+| Trainable | 4096 | Forward | 309.09 | 81.84 | 3.78× | 197.79 | 57.79 |
+| Trainable | 4096 | Forward + backward | 2108.02 | 1111.42 | 1.90× | 426.23 | 88.45 |
+
+With the understanding scale frozen and 4096 latents, forward plus backward
+used 79.2% less incremental peak memory. Timings varied across runs, especially
+with both scales trainable. At 256 latents, the three forward-plus-backward
+speedups were 1.59×, 1.65× and 0.97×. Five additional trials in one process
+with the native extension loaded ranged from 1.68× to 1.93× and are excluded
+from the table. These operator measurements include any gaps between launches.
+The L4 and RTX 5090 runs used different software stacks.
+
+### Offline compilation
+
+Triton 3.8.0 compiled all 12 SM80 kernel variants to cubins. The ROCm gfx942
+target compiled to HSACO with Triton 3.8.0 and 3.9.0. Execution, numerical
+parity and performance on A100 and gfx942 hardware remain unverified.
 
 ## Limitations
 
