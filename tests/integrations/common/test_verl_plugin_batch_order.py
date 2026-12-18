@@ -94,6 +94,7 @@ def test_reorder_tensordict_keeps_every_field_type_aligned():
 
 def test_replay_buffer_orders_the_batch_by_dataset_index(monkeypatch):
     pytest.importorskip("verl")
+    pytest.importorskip("transfer_queue")
     import transfer_queue as tq
     from transfer_queue import KVBatchMeta
 

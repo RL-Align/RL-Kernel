@@ -348,6 +348,7 @@ def test_tp_gap_or_cross_engine_byte_difference_fails(receipts):
 
 def test_recording_worker_seeds_each_request_and_writes_the_raw_sample(tmp_path, monkeypatch):
     pytest.importorskip("verl")
+    pytest.importorskip("transfer_queue")
     import asyncio
     import types
 
@@ -554,6 +555,7 @@ def test_recording_flag_selects_manager_and_environment():
 
 def test_seed_off_leaves_sampling_params_untouched(monkeypatch):
     pytest.importorskip("verl")
+    pytest.importorskip("transfer_queue")
     import asyncio
     import types
 
@@ -575,6 +577,7 @@ def test_seed_off_leaves_sampling_params_untouched(monkeypatch):
 
 def test_seeded_worker_adds_only_the_seed(tmp_path, monkeypatch):
     pytest.importorskip("verl")
+    pytest.importorskip("transfer_queue")
     import asyncio
     import types
 
@@ -730,6 +733,7 @@ def test_worker_class_of_each_manager_constructs_as_a_ray_actor(manager_name):
     construct a working worker (no tokenizer, model config or servers) and uses no GPU.
     """
     pytest.importorskip("verl")
+    pytest.importorskip("transfer_queue")
     ray = pytest.importorskip("ray")
     from rl_engine.integrations.orchestrators.verl import recording
 
