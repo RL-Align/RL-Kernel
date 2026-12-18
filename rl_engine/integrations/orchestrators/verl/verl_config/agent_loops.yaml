@@ -1,0 +1,2 @@
+- name: rlk_seeded_single_turn
+  _target_: rl_engine.integrations.orchestrators.verl.seeded_agent_loop.SeededSingleTurnAgentLoop

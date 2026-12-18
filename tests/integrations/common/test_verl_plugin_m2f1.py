@@ -285,3 +285,31 @@ def test_tp_gap_or_cross_engine_byte_difference_fails(receipts):
         (receipts / f"rollout-engine{engine}-tp0-v3.json").write_text(json.dumps(original))
     with pytest.raises(ValueError, match="partition"):
         verify_run(receipts)
+
+
+def test_seeded_agent_loop_gives_each_request_its_batch_index_as_seed():
+    pytest.importorskip("verl")
+    import asyncio
+
+    from verl.experimental.agent_loop.single_turn_agent_loop import SingleTurnAgentLoop
+
+    from rl_engine.integrations.orchestrators.verl.seeded_agent_loop import (
+        SeededSingleTurnAgentLoop,
+    )
+
+    seen = []
+
+    async def record(self, sampling_params, priority=0, **kwargs):
+        seen.append((dict(sampling_params), priority))
+
+    original = SingleTurnAgentLoop.run
+    SingleTurnAgentLoop.run = record
+    try:
+        loop = object.__new__(SeededSingleTurnAgentLoop)
+        base = dict(temperature=1.0)
+        for index in (0, 127):
+            asyncio.run(loop.run(base, priority=index))
+    finally:
+        SingleTurnAgentLoop.run = original
+    assert seen == [(dict(temperature=1.0, seed=0), 0), (dict(temperature=1.0, seed=127), 127)]
+    assert base == dict(temperature=1.0)

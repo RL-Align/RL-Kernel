@@ -145,6 +145,10 @@ def m2f1_arguments(plan, *, node_ips, ray_address, output, steps, learning_rate,
         "ray_kwargs.ray_init.runtime_env.env_vars.RLK_PLUGIN_NODE_IPS": ",".join(node_ips),
         "ray_kwargs.ray_init.runtime_env.env_vars.RLK_PLUGIN_PROFILE": plan["profile"],
         "ray_kwargs.ray_init.runtime_env.env_vars.RLK_PLUGIN_OUTPUT": str(output),
+        "actor_rollout_ref.rollout.agent.agent_loop_config_path": str(
+            files(CONFIG).joinpath("agent_loops.yaml")
+        ),
+        "actor_rollout_ref.rollout.agent.default_agent_loop": "rlk_seeded_single_turn",
         "trainer.default_local_dir": str(output / "trainer"),
         "trainer.total_training_steps": steps,
         "actor_rollout_ref.actor.optim.lr": learning_rate,
