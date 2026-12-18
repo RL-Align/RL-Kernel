@@ -435,11 +435,11 @@ def reject_if_diagnostic_fixture(
     )
 
     snapshot = spec.weight_snapshot
-    pinned = pinned_shards(snapshot) if verify_weights and "shards" in snapshot else None
+    pinned = pinned_shards(snapshot) if verify_weights else None
     index = model_dir / "model.safetensors.index.json"
     weights = model_dir / WEIGHTS_FILE
     if index.exists() or index.is_symlink():
-        if snapshot and sha256_file(index) != require_digest(
+        if verify_weights and sha256_file(index) != require_digest(
             snapshot.get("index_sha256"), "index_sha256"
         ):
             raise FixtureError(f"{index}: index sha256 differs from the manifest")
@@ -466,8 +466,8 @@ def reject_if_diagnostic_fixture(
 
 def pinned_shards(snapshot: Mapping[str, Any]) -> dict[str, str]:
     shards = snapshot.get("shards")
-    if not isinstance(shards, list):
-        raise FixtureError("weight_snapshot.shards must be a list")
+    if not isinstance(shards, list) or not shards:
+        raise FixtureError("weight_snapshot.shards must be a non-empty list")
     pinned = {}
     for entry in shards:
         shard = require_object(entry, "weight_snapshot.shards entry")
