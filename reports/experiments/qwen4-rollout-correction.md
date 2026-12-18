@@ -10,7 +10,8 @@ relative to the trainer, even with both corrections enabled.
 From the repository root with CUDA-enabled PyTorch and one visible GPU, run
 
 ```sh
-python -m pytest -q tests/validation/ablation/test_rollout_correction.py
+python -m pytest -q tests/validation/ablation/test_rollout_correction.py \
+  tests/ops/moe/test_mx_format.py tests/contracts/test_qwen4_precision_profiles.py
 python -m rl_engine.validation.ablation.rollout_correction --device cuda --seed 47
 python -m rl_engine.validation.ablation.rollout_correction --device cuda --seed 47 --qwen4-expert-shape
 ```
@@ -28,12 +29,11 @@ E4M3 codec with one E8M0 scale per 32 input channels. Matmuls use FP32
 ## Measured CUDA results
 
 One RTX 4090, driver 595.112.13, PyTorch 2.8.0+cu129, CUDA build 12.9,
-seed 47. Both fixtures yielded byte-identical JSON on repeat. The run used
-staging `52bcb866e253dc259b243f4e77b4916938e19900` plus the two-file patch
-with SHA-256 `9eec1559f50ab943420e1ece19e9dbe62d98256588c79c661f93dfb1ba07d513`.
-These measurements precede input checks, FP32 handling for lower-precision
-inputs, report formatting and test updates. The fixture and correction
-arithmetic for FP32 logits are unchanged.
+seed 47. Both fixtures yielded byte-identical JSON on repeat in a clean
+checkout of `e181919af9e13c9b516107cd57aa100905380688` on staging `ae642c06`.
+All 17 focused tests passed, including six CUDA cases. The expanded command
+above passed all 67 tests, including the focused suite. Every numerical
+metric reproduced the earlier run on staging `52bcb866` with the initial patch.
 
 | Fixture | BF16 mismatches | MXFP8 mismatches | First MXFP8 (response, token) | Max absolute logprob difference |
 | --- | ---: | ---: | --- | ---: |
