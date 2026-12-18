@@ -1,0 +1,201 @@
+{
+  "device": "NVIDIA H100 80GB HBM3",
+  "accuracy_rel_l2_vs_fp64": {
+    "bfloat16": {
+      "native-eager": {
+        "out": 0.0005225127606453409,
+        "d_prefix": 0.0016296511748098918,
+        "d_block": 0.0016368078629504072,
+        "d_norm": 1.1047283761995302e-05,
+        "d_proj": 1.0932647734639388e-05
+      },
+      "native-compiled": {
+        "out": 0.0005225121229739614,
+        "d_prefix": 0.0016296449909794153,
+        "d_block": 0.0016367821131919081,
+        "d_norm": 6.253330349951861e-06,
+        "d_proj": 6.1762374547933674e-06
+      },
+      "native-triton": {
+        "out": 0.000522512276965697,
+        "d_prefix": 0.00162964933100719,
+        "d_block": 0.001636787495147681,
+        "d_norm": 7.934720201481733e-06,
+        "d_proj": 7.78780619278789e-06
+      },
+      "strict-cuda": {
+        "out": 0.0005225122518350071,
+        "d_prefix": 0.0016296544171414177,
+        "d_block": 0.001636790132392123,
+        "d_norm": 7.718079119809904e-06,
+        "d_proj": 7.803183469356506e-06
+      }
+    },
+    "float32": {
+      "native-eager": {
+        "out": 1.0898956721848422e-06,
+        "d_prefix": 1.0283097111411409e-05,
+        "d_block": 1.120706840149499e-05,
+        "d_norm": 1.0929803190110736e-05,
+        "d_proj": 1.1127640984061866e-05
+      },
+      "native-compiled": {
+        "out": 8.533293791283622e-07,
+        "d_prefix": 5.815809745012058e-06,
+        "d_block": 6.819918782124139e-06,
+        "d_norm": 6.5882629056116955e-06,
+        "d_proj": 6.766584875123076e-06
+      },
+      "native-triton": {
+        "out": 7.958203082582843e-07,
+        "d_prefix": 5.451053011323937e-06,
+        "d_block": 6.981208315604566e-06,
+        "d_norm": 7.033921364817244e-06,
+        "d_proj": 6.983256401552695e-06
+      },
+      "strict-cuda": {
+        "out": 8.258246129882035e-07,
+        "d_prefix": 5.1838935617367445e-06,
+        "d_block": 8.284521592530371e-06,
+        "d_norm": 8.128297336458188e-06,
+        "d_proj": 8.241664747735916e-06
+      }
+    }
+  },
+  "consistency": {
+    "tokens": 4096,
+    "k": 8,
+    "rollout_chunks": [
+      1,
+      7,
+      64,
+      256
+    ],
+    "micro_chunks": [
+      7,
+      64,
+      256,
+      1
+    ],
+    "train_vs_rollout": {
+      "native (compiled train vs eager rollout)": {
+        "max_abs": 0.015625,
+        "mismatch": 0.00024890899658203125
+      },
+      "native-eager (train vs rollout)": {
+        "max_abs": 0.0,
+        "mismatch": 0.0
+      },
+      "strict-cuda": {
+        "max_abs": 0.0,
+        "mismatch": 0.0
+      }
+    },
+    "batch_invariance": {
+      "native-eager": {
+        "out": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        },
+        "d_prefix": {
+          "max_abs": 1.232595164407831e-32,
+          "mismatch": 0.0006975446428571428
+        },
+        "d_block": {
+          "max_abs": 1.88079096131566e-37,
+          "mismatch": 0.00040108816964285713
+        },
+        "d_param": {
+          "max_abs": 0.0006103515625,
+          "mismatch": 0.8547712053571428
+        }
+      },
+      "native-compiled": {
+        "out": {
+          "max_abs": 0.015625,
+          "mismatch": 0.0003465924944196428
+        },
+        "d_prefix": {
+          "max_abs": 0.5,
+          "mismatch": 0.0014147077287946428
+        },
+        "d_block": {
+          "max_abs": 0.5,
+          "mismatch": 0.0010313306535993303
+        },
+        "d_param": {
+          "max_abs": 0.024261474609375,
+          "mismatch": 0.9968610491071428
+        }
+      },
+      "native-triton": {
+        "out": {
+          "max_abs": 0.015625,
+          "mismatch": 0.00025040762765066963
+        },
+        "d_prefix": {
+          "max_abs": 0.25,
+          "mismatch": 0.0009558541434151785
+        },
+        "d_block": {
+          "max_abs": 0.5,
+          "mismatch": 0.000894716807774135
+        },
+        "d_param": {
+          "max_abs": 0.00048828125,
+          "mismatch": 0.8621651785714285
+        }
+      },
+      "strict-cuda": {
+        "out": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        },
+        "d_prefix": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        },
+        "d_block": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        },
+        "d_param": {
+          "max_abs": 0.002197265625,
+          "mismatch": 0.9498465401785714
+        }
+      },
+      "strict-rows": {
+        "d_param": {
+          "max_abs": 0.0,
+          "mismatch": 0.0
+        }
+      }
+    },
+    "param_grad_determinism": {
+      "native-eager": {
+        "runs": 10,
+        "not_bitwise_equal_to_first": 0,
+        "max_abs": 0.0,
+        "max_mismatch": 0.0
+      },
+      "native-compiled": {
+        "runs": 10,
+        "not_bitwise_equal_to_first": 0,
+        "max_abs": 0.0,
+        "max_mismatch": 0.0
+      },
+      "native-triton": {
+        "runs": 10,
+        "not_bitwise_equal_to_first": 0,
+        "max_abs": 0.0,
+        "max_mismatch": 0.0
+      },
+      "strict-cuda": {
+        "runs": 10,
+        "not_bitwise_equal_to_first": 0,
+        "max_abs": 0.0,
+        "max_mismatch": 0.0
+      }
+    }
+  }
+}

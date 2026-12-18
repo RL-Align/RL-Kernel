@@ -1,0 +1,245 @@
+{
+ "consistency": {
+  "lengths": [
+   37,
+   700,
+   1,
+   129,
+   256,
+   513
+  ],
+  "rows": [
+   {
+    "check": "q: prefill y vs golden",
+    "group": "golden",
+    "mismatched": 0,
+    "elements": 20103168
+   },
+   {
+    "check": "q: final state vs golden",
+    "group": "golden",
+    "mismatched": 0,
+    "elements": 221184
+   },
+   {
+    "check": "q: dX vs golden",
+    "group": "golden",
+    "mismatched": 0,
+    "elements": 20103168
+   },
+   {
+    "check": "q: dW vs golden",
+    "group": "golden",
+    "mismatched": 0,
+    "elements": 49152
+   },
+   {
+    "check": "q: decode y + state vs golden",
+    "group": "golden",
+    "mismatched": 0,
+    "elements": 344064
+   },
+   {
+    "check": "chunked prefill, chunk=1 vs one-shot",
+    "group": "parity",
+    "mismatched": 0,
+    "elements": 20140032
+   },
+   {
+    "check": "chunked prefill, chunk=7 vs one-shot",
+    "group": "parity",
+    "mismatched": 0,
+    "elements": 20140032
+   },
+   {
+    "check": "chunked prefill, chunk=64 vs one-shot",
+    "group": "parity",
+    "mismatched": 0,
+    "elements": 20140032
+   },
+   {
+    "check": "chunked prefill, chunk=100 vs one-shot",
+    "group": "parity",
+    "mismatched": 0,
+    "elements": 20140032
+   },
+   {
+    "check": "prefill half + token-by-token decode vs one-shot",
+    "group": "parity",
+    "mismatched": 0,
+    "elements": 10088448
+   },
+   {
+    "check": "batch invariance: sequence alone vs packed (y, dX)",
+    "group": "invariance",
+    "mismatched": 0,
+    "elements": 40206336
+   },
+   {
+    "check": "run-to-run x5 (y, dX, dW)",
+    "group": "invariance",
+    "mismatched": 0,
+    "elements": 201277440
+   },
+   {
+    "check": "k: prefill y vs golden",
+    "group": "golden",
+    "mismatched": 0,
+    "elements": 20103168
+   },
+   {
+    "check": "k: final state vs golden",
+    "group": "golden",
+    "mismatched": 0,
+    "elements": 221184
+   },
+   {
+    "check": "k: dX vs golden",
+    "group": "golden",
+    "mismatched": 0,
+    "elements": 20103168
+   },
+   {
+    "check": "k: dW vs golden",
+    "group": "golden",
+    "mismatched": 0,
+    "elements": 49152
+   },
+   {
+    "check": "k: decode y + state vs golden",
+    "group": "golden",
+    "mismatched": 0,
+    "elements": 344064
+   },
+   {
+    "check": "v: prefill y vs golden",
+    "group": "golden",
+    "mismatched": 0,
+    "elements": 20103168
+   },
+   {
+    "check": "v: final state vs golden",
+    "group": "golden",
+    "mismatched": 0,
+    "elements": 221184
+   },
+   {
+    "check": "v: dX vs golden",
+    "group": "golden",
+    "mismatched": 0,
+    "elements": 20103168
+   },
+   {
+    "check": "v: dW vs golden",
+    "group": "golden",
+    "mismatched": 0,
+    "elements": 49152
+   },
+   {
+    "check": "v: decode y + state vs golden",
+    "group": "golden",
+    "mismatched": 0,
+    "elements": 344064
+   },
+   {
+    "check": "fused q|k|v launch vs 3 separate launches",
+    "group": "invariance",
+    "mismatched": 0,
+    "elements": 60973056
+   },
+   {
+    "check": "CONTRAST torch F.conv1d+silu vs golden",
+    "group": "contrast",
+    "mismatched": 3084022,
+    "elements": 12582912
+   }
+  ]
+ },
+ "perf": {
+  "prefill": {
+   "cuda": {
+    "2048": 0.13916799426078796,
+    "8192": 0.32070401310920715,
+    "32768": 1.1450239419937134,
+    "65536": 2.2368319034576416,
+    "131072": 4.407135963439941
+   },
+   "torch-golden": {
+    "2048": 1.3790719509124756,
+    "8192": 5.378848075866699,
+    "32768": 20.690303802490234,
+    "65536": 41.116607666015625
+   },
+   "torch-cudnn": {
+    "2048": 0.8786879777908325,
+    "8192": 3.4646079540252686,
+    "32768": 13.851743698120117,
+    "65536": 27.721439361572266,
+    "131072": 55.50271987915039
+   }
+  },
+  "fwd_bwd": {
+   "cuda": {
+    "2048": 0.4466559886932373,
+    "8192": 1.4347200393676758,
+    "32768": 5.075744152069092,
+    "65536": 9.896127700805664,
+    "131072": 19.686784744262695
+   },
+   "torch-golden": {
+    "2048": 78.8868179321289,
+    "8192": 74.2608642578125,
+    "32768": 111.29337310791016,
+    "65536": 205.44149780273438
+   },
+   "torch-cudnn": {
+    "2048": 2.2799038887023926,
+    "8192": 8.734687805175781,
+    "32768": 34.67033767700195,
+    "65536": 69.2992935180664,
+    "131072": 138.67782592773438
+   }
+  },
+  "decode": {
+   "cuda": {
+    "1": 0.016448000445961952,
+    "4": 0.016256000846624374,
+    "16": 0.01759999990463257,
+    "64": 0.019392000511288643,
+    "256": 0.05315199866890907,
+    "1024": 0.19152000546455383
+   },
+   "torch-golden": {
+    "1": 0.1833920031785965,
+    "4": 0.18361599743366241,
+    "16": 0.18137599527835846,
+    "64": 0.1855359971523285,
+    "256": 0.3984319865703583,
+    "1024": 1.5061440467834473
+   },
+   "torch-cudnn": {
+    "1": 0.039455998688936234,
+    "4": 0.03907199949026108,
+    "16": 0.039712000638246536,
+    "64": 0.06966400146484375,
+    "256": 0.24585600197315216,
+    "1024": 0.9906240105628967
+   }
+  },
+  "prefill_fused": {
+   "cuda": {
+    "4096": 0.4744639992713928,
+    "16384": 1.6955519914627075,
+    "32768": 3.3153600692749023
+   },
+   "torch-cudnn": {
+    "4096": 5.169600009918213,
+    "16384": 20.580448150634766,
+    "32768": 41.31907272338867
+   }
+  }
+ },
+ "weights": "real Kimi-K3.1 layer-0 q/k/v conv weights",
+ "device": "NVIDIA H20",
+ "measured_copy_bw_Bps": 3350484488883.6797
+}
