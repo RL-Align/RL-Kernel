@@ -1,0 +1,13 @@
+[
+  "/root/qw419-validation/.venv/bin/python",
+  "-m",
+  "pytest",
+  "tests/integrations/engines/test_gdn_cache_adapter.py",
+  "tests/integrations/engines/test_gdn_cache_session.py",
+  "tests/reference/linear_attn/test_gdn_cache_boundary.py",
+  "tests/reference/linear_attn/test_gdn_state_lifecycle.py",
+  "tests/reference/linear_attn/test_gdn_sequence.py",
+  "-q",
+  "-rs",
+  "--junitxml=/workspace/qw419-results/gpu-v2/tests.xml"
+]

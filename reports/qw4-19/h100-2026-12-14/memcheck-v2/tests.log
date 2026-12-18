@@ -1,0 +1,12 @@
+========= COMPUTE-SANITIZER
+........................................................................ [ 45%]
+........................................................................ [ 91%]
+..............                                                           [100%]
+=============================== warnings summary ===============================
+tests/integrations/engines/test_gdn_cache_adapter.py::test_eager_adapter_rejects_cuda_graph_capture
+  /usr/local/lib/python3.12/dist-packages/torch/cuda/graphs.py:104: UserWarning: The CUDA Graph is empty. This usually means that the graph was attempted to be captured on wrong device or stream. (Triggered internally at /pytorch/aten/src/ATen/cuda/CUDAGraph.cpp:139.)
+    super().capture_end()
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+158 passed, 1 warning in 3.11s
+========= ERROR SUMMARY: 0 errors

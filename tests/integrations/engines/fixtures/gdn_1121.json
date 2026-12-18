@@ -1,0 +1,7 @@
+{
+  "source_url": "https://github.com/WEIXILIN0307/RL-Kernel/blob/382df4eba198669c344bbe8b64a6bb180baf0a8b/rl_engine/integrations/qwen4/gdn.py",
+  "upstream_path": "rl_engine/integrations/qwen4/gdn.py",
+  "sha256": "710f7a9567a73fd83c4fa89ad650e6298acd0ce654a6c46cfeab67139d1dff28",
+  "upstream_commit": "382df4eba198669c344bbe8b64a6bb180baf0a8b",
+  "note": "Downloaded source snapshot; SHA256 pins local bytes including line endings. Tests execute only the unmodified _core AST with injected CPU test dependencies."
+}
