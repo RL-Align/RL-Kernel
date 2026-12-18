@@ -120,9 +120,7 @@ def test_sparse_provider_reuses_logits_temperature_and_monitoring_entropy(monkey
             assert kwargs["return_entropy"]
             return torch.ones(3), torch.full((3,), 2.0)
 
-    from rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider import (
-        _provider_impl,
-    )
+    from rl_engine.integrations.common.linear_logp_provider import _provider_impl
 
     result = _provider_impl(request, linear_logp=Sparse())
     assert torch.equal(result.logp, torch.ones(3, 1))
@@ -167,7 +165,7 @@ def test_provider_structural_path_returns_linear_logp_result(monkeypatch):
                 torch.arange(target_ids.size(0)), target_ids
             ]
 
-    import rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider as provider_module  # noqa: E501
+    import rl_engine.integrations.common.linear_logp_provider as provider_module
 
     monkeypatch.setattr(provider_module, "_default_strict_linear_logp", lambda: FakeLinearLogp())
     request = _structural_request()
@@ -203,7 +201,7 @@ def test_provider_applies_temperature_once_for_both_vime_contracts(
                 torch.arange(target_ids.size(0)), target_ids
             ]
 
-    import rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider as provider_module  # noqa: E501
+    import rl_engine.integrations.common.linear_logp_provider as provider_module
 
     monkeypatch.setattr(provider_module.torch.version, "hip", "6.0")
     monkeypatch.setattr(provider_module, "_default_strict_linear_logp", lambda: FakeLinearLogp())
@@ -249,7 +247,7 @@ def test_pre_scaled_marker_does_not_change_hidden_recomputation_temperature(
                 torch.arange(target_ids.size(0)), target_ids
             ]
 
-    import rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider as provider_module  # noqa: E501
+    import rl_engine.integrations.common.linear_logp_provider as provider_module
 
     monkeypatch.setattr(provider_module.torch.version, "hip", None)
     monkeypatch.setattr(provider_module, "_default_strict_linear_logp", lambda: FakeLinearLogp())
@@ -263,13 +261,85 @@ def test_pre_scaled_marker_does_not_change_hidden_recomputation_temperature(
     assert observed["temperature"] == 0.7
 
 
+def test_pre_scaled_marker_does_not_double_scale_supplied_logits_entropy(monkeypatch):
+    monkeypatch.setenv("VIME_RL_KERNEL_STRICT", "1")
+    observed = {}
+
+    class FakeLinearLogp:
+        backend_id = "fake-linear-logp"
+        provenance = {"actual_backend": "fake-linear-logp"}
+
+        def __call__(self, hidden, weight, target_ids, bias, **kwargs):
+            observed["temperature"] = kwargs["temperature"]
+            logits = hidden @ weight.transpose(0, 1)
+            if bias is not None:
+                logits = logits + bias
+            logits = logits / kwargs["temperature"]
+            return torch.log_softmax(logits[:, :7], dim=-1)[
+                torch.arange(target_ids.size(0)), target_ids
+            ]
+
+    import rl_engine.integrations.common.linear_logp_provider as provider_module
+
+    monkeypatch.setattr(provider_module.torch.version, "hip", None)
+    monkeypatch.setattr(provider_module, "_default_strict_linear_logp", lambda: FakeLinearLogp())
+    request = _structural_request(with_entropy=True)
+    request.with_entropy_grad = True
+    request.temperature = 0.7
+    raw_logits = request.logits.detach().clone()
+    request.logits = (raw_logits / 0.7).detach().requires_grad_(True)
+    request.metadata["logits_are_temperature_scaled"] = True
+
+    result = provider(request)
+    log_probs = torch.log_softmax(raw_logits[:, :7].float() / 0.7, dim=-1)
+    expected_entropy = -(log_probs.exp() * log_probs).sum(dim=-1)
+
+    assert observed["temperature"] == 0.7
+    torch.testing.assert_close(result.entropy, expected_entropy)
+
+
+def test_vime_strict_hidden_only_entropy_fails_closed(monkeypatch):
+    """Strict Vime entropy needs reusable or supplied logits; no eager GEMM."""
+
+    monkeypatch.setenv("VIME_RL_KERNEL_STRICT", "1")
+
+    class FakeLinearLogp:
+        backend_id = "fake-linear-logp"
+        provenance = {"actual_backend": "fake-linear-logp"}
+
+        def __call__(self, hidden, weight, target_ids, bias, **kwargs):
+            logits = hidden @ weight.transpose(0, 1)
+            if bias is not None:
+                logits = logits + bias
+            logits = logits / kwargs["temperature"]
+            return torch.log_softmax(logits[:, :7], dim=-1)[
+                torch.arange(target_ids.size(0)), target_ids
+            ]
+
+    import rl_engine.integrations.common.linear_logp_provider as provider_module
+
+    monkeypatch.setattr(provider_module.torch.version, "hip", None)
+    monkeypatch.setattr(provider_module, "_default_strict_linear_logp", lambda: FakeLinearLogp())
+    request = _structural_request(with_entropy=True)
+    request.with_entropy_grad = True
+    request.logits = None
+    request.temperature = 0.7
+    request.metadata["logits_are_temperature_scaled"] = True
+
+    with pytest.raises(RuntimeError, match="strict entropy requires materialized") as info:
+        provider(request)
+
+    assert not isinstance(info.value, LinearLogpProviderUnavailable)
+
+
 def test_megatron_adapter_forwards_structured_context(monkeypatch):
     request = _structural_request()
     observed = {}
 
-    def provider(actual_request, *, linear_logp):
+    def provider(actual_request, *, linear_logp, strict):
         observed["context"] = actual_request.context
         observed["wrapper"] = linear_logp
+        observed["strict"] = strict
         return LinearLogpResult(
             logp=actual_request.logits[:, :1],
             entropy=None,
@@ -284,6 +354,9 @@ def test_megatron_adapter_forwards_structured_context(monkeypatch):
 
     assert observed["context"] is request.context
     assert observed["wrapper"] is wrapper
+    # The operator resolves and passes strictness explicitly instead of letting
+    # the provider re-read the environment behind the installed route.
+    assert observed["strict"] is False
     assert result.logp.shape == (3, 1)
 
 
@@ -299,7 +372,7 @@ def test_provider_replays_top_p_mask_on_reused_local_logits(monkeypatch):
                 torch.arange(target_ids.size(0)), target_ids
             ]
 
-    import rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider as provider_module  # noqa: E501
+    import rl_engine.integrations.common.linear_logp_provider as provider_module
 
     monkeypatch.setattr(provider_module, "_default_strict_linear_logp", lambda: FakeLinearLogp())
     request = _structural_request()
@@ -334,7 +407,7 @@ def test_provider_reuses_cuda_request_logits_for_top_p_mask(monkeypatch):
                 torch.arange(target_ids.size(0)), target_ids
             ]
 
-    import rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider as provider_module  # noqa: E501
+    import rl_engine.integrations.common.linear_logp_provider as provider_module
 
     monkeypatch.setattr(provider_module, "_default_strict_linear_logp", lambda: FakeLinearLogp())
     request = _structural_request()

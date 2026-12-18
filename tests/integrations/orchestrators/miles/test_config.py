@@ -121,7 +121,7 @@ def test_configuration_has_no_install_or_filesystem_side_effects(monkeypatch, tm
     config = MilesConfig.from_environment()
 
     assert config.enabled is True
-    assert config.readback_dir == str(readback_dir)
+    assert config.readback_dir is None
     assert not readback_dir.exists()
     assert dict(os.environ) == environment
     assert get_active_integration("megatron") is active_megatron
@@ -163,7 +163,7 @@ def test_resolve_falls_back_field_by_field(monkeypatch):
     assert config.plan.cases["attention"].case_id == "P/R"
     assert config.plan.cases["ffn"].case_id == "R/P"
     assert config.plan.cases["logp"].case_id == "P/P"
-    assert config.readback_dir == "/tmp/from-env"
+    assert config.readback_dir is None
     assert config.readback_disabled is False
 
 
@@ -180,7 +180,7 @@ def test_resolve_without_arguments_reads_environment(monkeypatch):
         "ffn": "P/P",
         "logp": "R/P",
     }
-    assert resolved.readback_dir == "/tmp/from-env"
+    assert resolved.readback_dir is None
 
 
 def test_resolve_rejects_invalid_callback_flag():
@@ -265,7 +265,7 @@ def test_resolve_disabled_ignores_invalid_case(monkeypatch):
             },
             True,
             {"attention": "P/P", "ffn": "P/P", "logp": "R/P"},
-            "/tmp/from-env",
+            None,
         ),
         (
             {"RL_KERNEL_MILES_INTEGRATION": "0", "RL_KERNEL_LOGP_CASE": "invalid"},

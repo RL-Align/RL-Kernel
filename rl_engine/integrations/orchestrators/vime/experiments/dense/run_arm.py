@@ -74,6 +74,13 @@ TOPOLOGY = {
 }
 
 
+def data_parallel_size(world_size: Any, tp: Any, cp: Any, pp: Any) -> int | None:
+    if any(type(size) is not int or size <= 0 for size in (world_size, tp, cp, pp)):
+        return None
+    replicas, remainder = divmod(world_size, tp * cp * pp)
+    return replicas if replicas > 0 and remainder == 0 else None
+
+
 def _rollout_topology(
     rollout_tp_size: int,
     rollout_cp_size: int,
@@ -101,7 +108,10 @@ def _rollout_topology(
         raise ValueError("--rollout-cp-size must be positive")
     rollout_gpus = int(TOPOLOGY["rollout_gpus"])
     actor_gpus = int(TOPOLOGY["actor_gpus"])
-    if tensor_parallel_size * context_parallel_size != actor_gpus:
+    dp_size = data_parallel_size(
+        actor_gpus, tensor_parallel_size, context_parallel_size, TOPOLOGY["pp"]
+    )
+    if dp_size != 1:
         raise ValueError(
             "--tp-size * --cp-size must equal the configured colocated actor GPU count "
             f"({tensor_parallel_size * context_parallel_size} != {actor_gpus})"
@@ -119,6 +129,7 @@ def _rollout_topology(
     topology["offload_train"] = tensor_parallel_size == 1 and rollout_tp_size == 1
     topology["tp"] = tensor_parallel_size
     topology["cp"] = context_parallel_size
+    topology["dp"] = dp_size
     topology["rollout_tp"] = rollout_tp_size
     topology["rollout_cp"] = rollout_cp_size
     topology["rollout_gpus_per_engine"] = gpus_per_engine
@@ -140,6 +151,7 @@ def _rollout_topology(
 # Pinning the choice keeps the production arms independent of host-specific
 # backend auto-selection.
 MEGATRON_ATTENTION_BACKEND = "fused"
+RUN_MANIFEST_SCHEMA = "rlkernel.vime_qwen3_8b_tp4_cp2_200.run.v1"
 RL_KERNEL_LINEAR_LOGP_PROVIDER = (
     "rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider.provider"
 )
@@ -538,6 +550,7 @@ def main(argv: list[str] | None = None) -> int:
         "PYTHONPATH": os.pathsep.join(dict.fromkeys(pythonpath)),
         "LD_LIBRARY_PATH": args.ld_library_path,
         "PYTHONUNBUFFERED": "1",
+        "RAY_DEDUP_LOGS": "0",
         "PYTHONHASHSEED": str(args.seed),
         "CUDA_DEVICE_MAX_CONNECTIONS": "1",
         "NCCL_ALGO": "Ring",
@@ -741,7 +754,7 @@ def main(argv: list[str] | None = None) -> int:
     ray_command.extend(["--", *train_command])
 
     manifest = {
-        "schema_version": "rlkernel.vime_qwen3_8b_tp4_cp2_200.run.v1",
+        "schema_version": RUN_MANIFEST_SCHEMA,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "status": "planned" if args.dry_run else "submitting",
         "run_id": run_id,
