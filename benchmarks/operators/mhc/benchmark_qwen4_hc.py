@@ -24,7 +24,8 @@ from rl_engine.reference.mhc.qwen4_hc import (
 )
 
 CALLS_PER_REPLAY = 8
-TRIALS = 31
+WARMUP_REPLAYS = 5
+TRIALS = 30
 
 
 def _median_us(variants, stream):
@@ -38,6 +39,12 @@ def _median_us(variants, stream):
                 for _ in range(CALLS_PER_REPLAY):
                     run()
             graphs[name] = graph
+
+        # Warm up the captured graphs themselves before recording any samples.
+        for _ in range(WARMUP_REPLAYS):
+            for graph in graphs.values():
+                graph.replay()
+        stream.synchronize()
 
         names = tuple(graphs)
         events = {name: [torch.cuda.Event(enable_timing=True) for _ in range(2)] for name in names}
@@ -83,6 +90,7 @@ def main():
         "pytorch": torch.__version__,
         "triton": triton.__version__,
         "trials": TRIALS,
+        "warmup_replays": WARMUP_REPLAYS,
         "calls_per_replay": CALLS_PER_REPLAY,
     }
     print(json.dumps(env), flush=True)

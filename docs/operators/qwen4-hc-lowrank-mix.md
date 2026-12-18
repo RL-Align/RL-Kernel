@@ -60,9 +60,22 @@ python -m benchmarks.operators.mhc.benchmark_qwen4_hc
 The tests compare forward results and first-order gradients with PyTorch.
 They also check exact batch-split and CUDA Graph PDL equality on NVIDIA.
 
-The benchmark compares the fused gate with a PyTorch gate using the same CUDA
-projections, and includes a PyTorch linear reference. It also times write-back
-forward against PyTorch with the same precomputed FP32 alpha. It reports per-call medians from interleaved CUDA
-Graph replays. Each case uses 31 timed replays with eight calls per replay.
-Backward reuses the prepared autograd graph. Run on an idle GPU for comparable
-absolute latency across machines.
+## CUDA Graph latency
+
+On an RTX 5080 (SM120, WSL, PyTorch 2.9.1+cu128, Triton 3.5.1), each graph
+runs five untimed replays before stream synchronization. The timed loop rotates
+the starting variant over 30 trials so each variant runs first equally often.
+Values are median microseconds per call, with eight calls per replay. The
+desktop GPU was shared. These measurements cover the operators only.
+
+| Tokens | PyTorch mix F/B | Split gate F/B | Fused gate F/B | Write-back PyTorch / fused |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 36.8 / 54.0 | 50.4 / 66.0 | 25.3 / 32.8 | 5.6 / 2.2 |
+| 8 | 41.6 / 60.6 | 54.0 / 69.3 | 25.6 / 34.8 | 5.9 / 1.5 |
+| 32 | 41.6 / 64.6 | 55.1 / 72.6 | 26.1 / 36.5 | 6.9 / 1.5 |
+| 256 | 88.9 / 143.9 | 88.8 / 144.5 | 38.4 / 72.5 | 21.9 / 3.5 |
+| 1024 | 281.9 / 564.8 | 273.1 / 504.9 | 127.5 / 291.2 | 151.1 / 13.3 |
+
+F/B denotes forward and backward. Split and fused gates use the same fixed-order
+CUDA projections. Backward reuses a prepared autograd graph. Both write-back
+forward paths receive the same precomputed FP32 alpha, excluding gain evaluation.

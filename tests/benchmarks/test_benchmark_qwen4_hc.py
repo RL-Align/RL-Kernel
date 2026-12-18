@@ -9,7 +9,7 @@ import torch
     not torch.cuda.is_available() or torch.version.hip is not None, reason="Needs NVIDIA CUDA"
 )
 def test_benchmark_replays_on_supplied_stream(monkeypatch):
-    from benchmarks.operators.mhc.benchmark_qwen4_hc import TRIALS, _median_us
+    from benchmarks.operators.mhc.benchmark_qwen4_hc import TRIALS, WARMUP_REPLAYS, _median_us
 
     current = torch.cuda.current_stream()
     stream = torch.cuda.Stream()
@@ -28,7 +28,7 @@ def test_benchmark_replays_on_supplied_stream(monkeypatch):
 
     monkeypatch.setattr(torch.cuda.CUDAGraph, "replay", replay)
     assert _median_us({"probe": run}, stream)["probe"] > 0
-    assert replays == TRIALS
+    assert replays == WARMUP_REPLAYS + TRIALS
     assert torch.cuda.current_stream() == current
 
 
@@ -42,7 +42,9 @@ def test_benchmark_normalizes_per_call_and_associates_events(monkeypatch):
     variant_ms = {"fast": 0.8, "slow": 2.4}
     graph_owner = {}
     replay_log = []
+    replays = []
     clock = [0.0]
+    starts = []
 
     orig_graph = torch.cuda.graph
     orig_replay = torch.cuda.CUDAGraph.replay
@@ -65,7 +67,9 @@ def test_benchmark_normalizes_per_call_and_associates_events(monkeypatch):
 
         def __exit__(self, *exc):
             res = self._ctx.__exit__(*exc)
-            graph_owner[id(self._graph)] = replay_log[-1][1]
+            name = replay_log[-1][1]
+            assert replay_log == [("capture", name)] * bench.CALLS_PER_REPLAY
+            graph_owner[id(self._graph)] = name
             return res
 
     class _FakeEvent:
@@ -74,6 +78,7 @@ def test_benchmark_normalizes_per_call_and_associates_events(monkeypatch):
             self.ts = None
 
         def record(self):
+            starts.append(len(replays))
             self.ts = clock[0]
 
         def elapsed_time(self, end):
@@ -82,6 +87,7 @@ def test_benchmark_normalizes_per_call_and_associates_events(monkeypatch):
 
     def replay(graph):
         name = graph_owner[id(graph)]
+        replays.append(name)
         clock[0] += variant_ms[name]
         orig_replay(graph)
 
@@ -90,6 +96,10 @@ def test_benchmark_normalizes_per_call_and_associates_events(monkeypatch):
     monkeypatch.setattr(torch.cuda, "Event", _FakeEvent)
 
     result = bench._median_us({name: make_run(name) for name in variant_ms}, stream)
+    assert bench.WARMUP_REPLAYS > 0
+    warmup = list(variant_ms) * bench.WARMUP_REPLAYS
+    assert starts[0] == len(warmup)
+    assert replays == warmup + ["fast", "slow", "slow", "fast"] * (bench.TRIALS // 2)
     assert result == {
         name: round(ms * 1000 / bench.CALLS_PER_REPLAY, 3) for name, ms in variant_ms.items()
     }
@@ -100,7 +110,7 @@ def test_benchmark_normalizes_per_call_and_associates_events(monkeypatch):
 )
 @pytest.mark.parametrize("inject", [False, True])
 def test_backward_builds_graph_on_supplied_stream(inject):
-    from benchmarks.operators.mhc.benchmark_qwen4_hc import _backward
+    from benchmarks.operators.mhc.benchmark_qwen4_hc import _backward, _median_us
 
     current = torch.cuda.current_stream()
     stream = torch.cuda.Stream()
@@ -119,3 +129,4 @@ def test_backward_builds_graph_on_supplied_stream(inject):
         (grad,) = run_backward()
         stream.synchronize()
     assert torch.equal(grad, torch.full_like(x, 5 if inject else 2))
+    assert _median_us({"backward": run_backward}, stream)["backward"] > 0
