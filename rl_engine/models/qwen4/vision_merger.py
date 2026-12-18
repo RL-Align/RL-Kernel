@@ -132,14 +132,31 @@ class Qwen4VisionPatchMerger(nn.Module):
 def _per_frame_pre_merger_seqlens(
     grid_thw: Tensor, spatial_merge_size: int = 2
 ) -> Tensor:
-    """Per temporal-frame H×W lengths; each must be divisible by ``merge²``.
+    """Per temporal-frame H×W lengths for 2×2 spatial merge packing.
 
-    Matches ``vision_cu_seqlens`` frame splitting so post-merger counts never
-    silently merge tokens across a frame boundary (global ``T·H·W`` totals can
-    be divisible by the merge unit even when a single frame is not).
+    Fail-closed checks (same contract as ``vision_position_ids``):
+
+    * each image's ``H`` and ``W`` must be **independently** divisible by
+      ``spatial_merge_size`` (a grid like ``[[1, 1, 4]]`` has ``H×W`` divisible
+      by ``merge²`` but cannot form 2×2 blocks);
+    * each frame's ``H×W`` must also be divisible by ``merge²`` so post-merger
+      counts never silently merge across a frame boundary (global ``T·H·W``
+      can pass the unit check even when a single frame cannot).
     """
+    if spatial_merge_size < 1:
+        raise ValueError(f"spatial_merge_size must be >= 1, got {spatial_merge_size}")
     merge = int(spatial_merge_size)
     unit = merge * merge
+    if grid_thw.ndim != 2 or grid_thw.shape[-1] != 3:
+        raise ValueError(f"expected grid_thw [N,3], got {tuple(grid_thw.shape)}")
+    for row in grid_thw.tolist():
+        t, h, w = (int(row[0]), int(row[1]), int(row[2]))
+        if t < 1 or h < 1 or w < 1:
+            raise ValueError(f"grid_thw entries must be positive, got {(t, h, w)}")
+        if h % merge != 0 or w % merge != 0:
+            raise ValueError(
+                f"grid H/W must be divisible by merge={merge}, got {(h, w)}"
+            )
     seqlens = torch.repeat_interleave(grid_thw[:, 1] * grid_thw[:, 2], grid_thw[:, 0])
     if torch.any(seqlens % unit != 0):
         raise ValueError(f"frame seqlens {seqlens.tolist()} not divisible by {unit}")

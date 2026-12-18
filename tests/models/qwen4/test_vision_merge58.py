@@ -59,12 +59,38 @@ def test_merged_token_geometry() -> None:
 
 def test_merged_token_count_matches_cu_seqlens_per_frame() -> None:
     """Reject grids where only the *global* token total is merge-divisible."""
-    # Two frames of H*W=2: global T*H*W=4 is divisible by 4, but each frame is not.
+    # Two frames of H*W=2: global T*H*W=4 is divisible by 4, but H=1 is illegal.
     bad = torch.tensor([[2, 1, 2]], dtype=torch.int32)
-    with pytest.raises(ValueError, match="frame seqlens"):
+    with pytest.raises(ValueError, match="grid H/W must be divisible"):
         merged_token_count(bad)
-    with pytest.raises(ValueError, match="frame seqlens"):
+    with pytest.raises(ValueError, match="grid H/W must be divisible"):
         merged_cu_seqlens(bad)
+
+
+def test_merger_rejects_hw_not_independently_merge_aligned() -> None:
+    """H×W may be divisible by merge² while H or W alone is not.
+
+    Flink-ddd: ``[[1, 1, 4]]`` / ``[[1, 4, 1]]`` / ``[[1, 3, 4]]`` must fail
+    closed before the merger silently packs incomplete 2×2 blocks.
+    """
+    merger = Qwen4VisionPatchMerger(frozen=True, linear_backend="pytorch")
+    cases = (
+        torch.tensor([[1, 1, 4]], dtype=torch.int32),
+        torch.tensor([[1, 4, 1]], dtype=torch.int32),
+        torch.tensor([[1, 3, 4]], dtype=torch.int32),
+    )
+    for grid in cases:
+        n = int((grid[:, 0] * grid[:, 1] * grid[:, 2]).sum().item())
+        # Sanity: product *is* divisible by the merge unit — the old check alone
+        # would accept these; independent H/W validation must still reject.
+        assert n % 4 == 0
+        hidden = torch.randn(n, 1152)
+        with pytest.raises(ValueError, match="grid H/W must be divisible"):
+            merger(hidden, grid_thw=grid)
+        with pytest.raises(ValueError, match="grid H/W must be divisible"):
+            merged_token_count(grid)
+        with pytest.raises(ValueError, match="grid H/W must be divisible"):
+            merged_cu_seqlens(grid)
 
 
 def test_merger_freeze_policy_explicit() -> None:
