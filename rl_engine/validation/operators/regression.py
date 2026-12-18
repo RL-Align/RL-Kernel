@@ -434,9 +434,11 @@ def _layout_judgment(
         dtype=case.dtype,
     )
     variant_inputs = case.layout_inputs_fn(_clone_inputs(case.inputs))
-    variant = _snapshot_candidate(case, variant_inputs)
+    candidate_variant_inputs = _clone_inputs(variant_inputs)
+    reference_variant_inputs = _clone_inputs(variant_inputs)
+    variant = _snapshot_candidate(case, candidate_variant_inputs)
     expected_variant = _as_float_tensor(
-        _call(case.reference_fn, _clone_inputs(variant_inputs)), "reference"
+        _call(case.reference_fn, reference_variant_inputs), "reference"
     )
     if expected_variant.dtype != torch.float64:
         raise ValueError(

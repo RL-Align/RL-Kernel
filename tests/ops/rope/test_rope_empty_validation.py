@@ -30,6 +30,7 @@ def test_validation_rejects_bad_empty_shapes():
 def test_validation_accepts_valid_empty_shapes():
     _validate_rope_inputs(torch.empty(0, 4, 8, 8), torch.zeros(8, dtype=torch.long))
     _validate_rope_inputs(torch.empty(2, 4, 0, 8), torch.empty(0, dtype=torch.long))
+    _validate_rope_inputs(torch.empty(2, 4, 8, 64), torch.zeros(1, dtype=torch.long))
 
 
 def test_rocm_paired_empty_sequence_with_cached_inv_freq():
