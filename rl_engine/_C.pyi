@@ -389,12 +389,30 @@ def rmsnorm_backward_dx(
     weight: torch.Tensor,
     rstd: torch.Tensor,
 ) -> torch.Tensor: ...
+def rmsnorm_gated_forward(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    gate: torch.Tensor,
+    eps: float,
+    weight_offset: float = ...,
+    activation: int = ...,
+) -> list[torch.Tensor]: ...
+def rmsnorm_gated_backward_dx(
+    dy: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    gate: torch.Tensor,
+    rstd: torch.Tensor,
+    weight_offset: float = ...,
+    activation: int = ...,
+) -> torch.Tensor: ...
 def rmsnorm_backward_dw(
     dy: torch.Tensor,
     x: torch.Tensor,
     rstd: torch.Tensor,
     mask: torch.Tensor,
 ) -> torch.Tensor: ...
+def reduce_rows_fp32_tile_tree(rows: torch.Tensor, tile_rows: int) -> torch.Tensor: ...
 def deterministic_collective_rocm_ipc_allocate(size_bytes: int) -> torch.Tensor: ...
 def deterministic_collective_rocm_ipc_meta(tensor: torch.Tensor) -> tuple[list[int], int]: ...
 def deterministic_collective_rocm_ipc_create(
@@ -559,6 +577,30 @@ def dsv4_logprob_backward(
     temperature: float,
     col_offset: int,
 ) -> torch.Tensor: ...
+def k31_kda_short_conv_fwd(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    y: torch.Tensor,
+    final_state: torch.Tensor | None,
+) -> None: ...
+def k31_kda_short_conv_decode(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    state_pool: torch.Tensor,
+    slots: torch.Tensor,
+    y: torch.Tensor,
+) -> None: ...
+def k31_kda_short_conv_bwd(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    dy: torch.Tensor,
+    need_dx: bool,
+    need_dw: bool,
+) -> list[torch.Tensor]: ...
 def dsv4_mhc_pre(
     res: torch.Tensor,
     pmix: torch.Tensor,
@@ -860,3 +902,21 @@ def k31_cp_kda_state_handoff(
     chunk_state: torch.Tensor,
     init_state: torch.Tensor | None = None,
 ) -> list[torch.Tensor]: ...
+def k31_miles_independent_selected_logp(
+    logits: torch.Tensor,
+    token_ids: torch.Tensor,
+) -> list[torch.Tensor]: ...
+def k31_miles_logp_audit_compare(
+    trainer_logp: torch.Tensor,
+    rollout_logp: torch.Tensor,
+    active_mask: torch.Tensor | None = None,
+) -> torch.Tensor: ...
+def k31_miles_adapter_shard_audit(
+    cur_shard: torch.Tensor,
+    prev_shard: torch.Tensor | None = None,
+    salt: int = 0,
+) -> torch.Tensor: ...
+def k31_miles_base_weight_freeze_guard(
+    base_weight: torch.Tensor,
+    salt: int = 0,
+) -> torch.Tensor: ...
