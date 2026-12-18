@@ -45,7 +45,7 @@ SGLang-written pages with zero score bit differences against contiguous scoring.
 The IEEE Q path matched its reference bytes and scale bits. The upstream Triton Q
 path differed on 78 bytes, and its FP32 head weights matched exactly. The item 16
 selector and the standalone fallback returned identical top-2048 indices in the
-cross-check. [External parity results](external-parity-hopper.json),
+cross-check. [External parity results](external-parity-hopper-table.md),
 [SGLang revision](https://github.com/sgl-project/sglang/tree/2dbfb2f6abf84e5571003113c3c779315d75f255),
 [Item 16](https://github.com/RL-Align/RL-Kernel/pull/932)
 
@@ -58,7 +58,7 @@ ReLU, head aggregation, and range masking with TF32 disabled. The PyTorch batche
 path uses the same logical key slice, already contiguous, to isolate score arithmetic
 from cache gathering. The benchmark's minimum I/O bandwidth is based on logical input
 and output sizes. Its HBM floor uses the H100 NVL specification of 3900 GB/s.
-[Benchmark results](benchmark-h100-nvl.json), [GPU specifications](https://www.nvidia.com/en-us/data-center/h100/)
+[Benchmark results](benchmark-h100-nvl-table.md), [GPU specifications](https://www.nvidia.com/en-us/data-center/h100/)
 
 | Keys | BF16 strict prefill | BF16 strict paged | BF16 PyTorch prefill | FP8 strict prefill | FP8 strict paged | FP8 PyTorch prefill |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
