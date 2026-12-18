@@ -242,6 +242,27 @@ def test_layout_judgment_rejects_empty_variant_from_nonempty_input():
     assert "is not a prefix" in result.layout.detail
 
 
+def test_layout_reference_inputs_are_not_affected_by_candidate_mutation():
+    class _MutatingLayoutCandidate:
+        def __call__(self, x):
+            if x.shape[0] == 1:
+                return x.resize_(2, 2).fill_(1.0)
+            return x * 0.0 + 1.0
+
+    x = torch.ones(2, 2)
+    case = _case(
+        _MutatingLayoutCandidate(),
+        lambda x: x.double(),
+        x=x,
+        layout_inputs_fn=lambda inputs: {**inputs, "x": inputs["x"][:1]},
+    )
+    result = run_regression_case(case)
+
+    assert result.layout is not None
+    assert not result.layout.passed
+    assert "does not match reference shape" in result.layout.detail
+
+
 def test_repeatable_layout_invariant_candidate_passes_layout_judgment():
     case = _case(
         lambda x: x * 2.0,
