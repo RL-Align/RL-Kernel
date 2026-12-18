@@ -23,3 +23,74 @@ clocks, compiler flags, library versions and backend provenance identical for
 before/after comparisons. Report both raw samples and median latency; report
 throughput and peak memory separately. The refactor has no automatic performance
 regression percentage gate.
+
+### Qwen4 paired GRPO measurements (QW4-65)
+
+Run the same single-turn text workload in separate CUDA jobs. Use VeOmni
+for A and the RL-Kernel engine and rollout plugin for B. Keep R3 enabled,
+MTP disabled and generation lengths fixed. Retain the original JSON inputs.
+
+Use synchronous verl V1 with colocated actors and vLLM on one CUDA node.
+Put this checkout on PYTHONPATH. Set these variables in the launcher and
+Ray runtime. Use fresh output paths for A (VeOmni), B (RL-Kernel) and the
+optional second A.
+
+```bash
+export VERL_USE_EXTERNAL_MODULES=benchmarks.e2e.qwen4_verl
+export RLK_QWEN4_PERF_CONFIG="$PWD/config.json"
+export RLK_QWEN4_PERF_OUTPUT="$PWD/A.json"
+```
+
+Keep trainer mode `sync`. Enable R3 on the actor and rollout, set
+`actor_rollout_ref.rollout.disable_log_stats=false` and disable MTP.
+Use one completion per request, no filtering, padding or prompt rewriting.
+Run without diagnostic hooks or the QSA capture plugin. A uses native
+rollout. B requires a working `rlkernel` actor and
+`RL_KERNEL_QWEN4_ROLLOUT=strict`. The current diagnostic profiles cannot
+supply B.
+
+Provide the shared inputs in `config.json` for each run.
+
+- `precision` from QW4-05 `PrecisionPair.to_dict()` for the starting snapshot
+- `layout`, `revisions` (checkpoint, verl, VeOmni, vLLM and RL-Kernel) and
+  `environment` (driver, clocks, toolchain and libraries)
+- `sampling` and `grpo` with the resolved recipe, seed and batch sizes
+
+The actor worker must enable replay dispatch as well as have its engine
+configured for R3. In verl `73b8661`, the outer worker only enables
+dispatch for Megatron and VeOmni. The Qwen4 RL-Kernel engine needs
+equivalent wiring before a B run can qualify.
+
+The collector adds GPU UUIDs in rank order, R3 and MTP flags, the NVML
+interval and each server's live vLLM settings. These include scheduling
+limits, chunked prefill, eager/graph mode, KV dtype, prefix caching and
+TP/PP/DP. Each run stores the actor's engine settings separately. Compare
+parallelism, precision and offload across arms, keeping kernel choices
+visible since the two engines use different implementations.
+
+Each step includes measurement RPC overhead. `peak_allocated_gib` covers
+actor PyTorch allocations. `sampled_device_peak_gib` is the highest NVML
+reading on any participating GPU, sampled every 20 ms. It includes vLLM
+and other processes, and can miss shorter spikes. Use exclusive GPUs for
+performance claims. For external collection, pass actor peak bytes per rank
+to `measure_step`, plus `device_bytes` in GPU order and `concurrency` (peak
+overlapping requests per server).
+
+The trainer writes metadata to `A.json.jsonl` on the first step and appends
+one row per completed step. After interruption, inspect complete lines in
+the journal. Only normal completion writes the final `A.json` with
+`engine`, `actor_settings`, `config` and `steps`.
+
+Run A/B/A in order, then compare with
+
+```bash
+python -m benchmarks.e2e.qwen4_perf A.json B.json --repeat-native A2.json --warmup 5
+```
+
+Omit `--repeat-native` for one pair. Both comparisons check the full
+workload including warmup and require the same peak concurrency per
+server at each step. The report shows individual step times and rates,
+pooled tokens per second and each B/A ratio. Request medians exclude queue
+delay. Prefill ends at the first token and decode starts there. Equal peak
+overlap does not guarantee identical scheduler batches. Check QW4-53
+parity separately before treating any timing as release evidence.
