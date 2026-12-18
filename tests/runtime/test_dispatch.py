@@ -68,6 +68,8 @@ class TestMusaPlatform:
             return real_device(value)
 
         monkeypatch.setattr(device_module.torch, "device", fake_device)
+        # The process-wide context is the runtime identity dispatch trusts.
+        monkeypatch.setattr(device_module.device_ctx, "device_type", "musa")
 
     def test_musa_import_failure_falls_back_to_unavailable(self, monkeypatch):
         def failing_import(name):
@@ -178,10 +180,20 @@ def test_registry_explicit_device_selects_device_platform(monkeypatch):
     op = registry.get_op("logp", device="cuda:0")
 
     assert isinstance(op, DummyOp)
-    expected = (
-        OpBackend.ROCM_AITER if torch.version.hip is not None else OpBackend.CUDA_FUSED_LOGP_GENERIC
+    # Derive the platform from torch's runtime signals rather than from the
+    # function under test, so a misattributed device cannot pass by agreeing
+    # with itself.
+    expected_platform = (
+        "rocm"
+        if torch.version.hip is not None
+        else "musa" if device_ctx.device_type == "musa" else "cuda"
     )
-    assert loaded[0] == expected
+    expected_by_platform = {
+        "cuda": OpBackend.CUDA_FUSED_LOGP_GENERIC,
+        "rocm": OpBackend.ROCM_AITER,
+        "musa": OpBackend.MUSA_FUSED_LOGP_GENERIC,
+    }
+    assert loaded[0] == expected_by_platform[expected_platform]
 
 
 def test_npu_registry_preserves_per_operator_cpu_fallbacks(monkeypatch):
