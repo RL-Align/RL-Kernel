@@ -72,7 +72,7 @@ def runtime_identity():
     versions["megatron-bridge"] = metadata.version("megatron-bridge")
     versions["triton"] = metadata.version("triton")
     versions["transformer-engine"] = metadata.version("transformer-engine")
-    versions["torch"] = torch.__version__
+    versions["torch"] = str(torch.__version__)
     versions["kernel"] = platform.release()
     driver_version = Path("/sys/module/amdgpu/version")
     versions["amdgpu_module"] = (
