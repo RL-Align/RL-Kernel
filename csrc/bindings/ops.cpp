@@ -3,6 +3,7 @@
 
 #include <torch/extension.h>
 #include <cuda_bf16.h>
+#include <limits>
 
 // Fused LogP Declarations
 torch::Tensor fused_logp_forward(torch::Tensor logits, torch::Tensor token_ids);
@@ -347,13 +348,26 @@ static void rmsnorm_check_input(const torch::Tensor& x, const char* name) {
   TORCH_CHECK(x.is_contiguous(), name, " must be contiguous");
 }
 
+static void rmsnorm_check_float_input(const torch::Tensor& x, const char* name) {
+  rmsnorm_check_input(x, name);
+  TORCH_CHECK(
+      x.scalar_type() == torch::kFloat || x.scalar_type() == torch::kDouble ||
+          x.scalar_type() == torch::kHalf || x.scalar_type() == torch::kBFloat16,
+      name, " must be float32, float64, float16 or bfloat16");
+}
+
+static void rmsnorm_check_rstd_input(const torch::Tensor& x, const char* name) {
+  rmsnorm_check_input(x, name);
+  TORCH_CHECK(x.scalar_type() == torch::kFloat, name, " must be float32");
+}
+
 std::vector<torch::Tensor> rmsnorm_forward(
   torch::Tensor x,
   torch::Tensor weight,
   double eps)
 {
-  rmsnorm_check_input(x, "x");
-  rmsnorm_check_input(weight, "weight");
+  rmsnorm_check_float_input(x, "x");
+  rmsnorm_check_float_input(weight, "weight");
 
   TORCH_CHECK(x.dim() == 2, "x must be 2D [T, H]");
   TORCH_CHECK(weight.dim() == 1, "weight must be 1D [H]");
@@ -362,6 +376,11 @@ std::vector<torch::Tensor> rmsnorm_forward(
   auto T = x.size(0);
   auto y = torch::empty_like(x);
   auto rstd = torch::empty({T}, x.options().dtype(torch::kFloat32));
+  if (T > 0 && x.size(1) == 0) {
+    // Empty rows have no defined RMS; keep rstd deterministic (NaN, as the
+    // H == 0 kernel path produced) instead of uninitialized memory.
+    rstd.fill_(std::numeric_limits<float>::quiet_NaN());
+  }
 
   rmsnorm_forward_cuda(x, weight, y, rstd, eps);
 
@@ -374,14 +393,16 @@ torch::Tensor rmsnorm_backward_dx(
   torch::Tensor weight,
   torch::Tensor rstd)
 {
-  rmsnorm_check_input(dy, "dy");
-  rmsnorm_check_input(x, "x");
-  rmsnorm_check_input(weight, "weight");
-  rmsnorm_check_input(rstd, "rstd");
+  rmsnorm_check_float_input(dy, "dy");
+  rmsnorm_check_float_input(x, "x");
+  rmsnorm_check_float_input(weight, "weight");
+  rmsnorm_check_rstd_input(rstd, "rstd");
 
+  TORCH_CHECK(dy.scalar_type() == x.scalar_type(), "dy and x must have the same dtype");
   TORCH_CHECK(dy.sizes() == x.sizes(), "dy and x must have same shape");
   TORCH_CHECK(x.dim() == 2, "x must be 2D [T, H]");
   TORCH_CHECK(weight.dim() == 1, "weight must be 1D [H]");
+  TORCH_CHECK(weight.size(0) == x.size(1), "weight.size(0) must equal x.size(1)");
   TORCH_CHECK(rstd.dim() == 1, "rstd must be 1D [T]");
   TORCH_CHECK(rstd.size(0) == x.size(0), "rstd.size(0) must equal x.size(0)");
 
@@ -398,11 +419,12 @@ torch::Tensor rmsnorm_backward_dw(
   torch::Tensor rstd,
   torch::Tensor mask)
 {
-  rmsnorm_check_input(dy, "dy");
-  rmsnorm_check_input(x, "x");
-  rmsnorm_check_input(rstd, "rstd");
+  rmsnorm_check_float_input(dy, "dy");
+  rmsnorm_check_float_input(x, "x");
+  rmsnorm_check_rstd_input(rstd, "rstd");
   rmsnorm_check_input(mask, "mask");
 
+  TORCH_CHECK(dy.scalar_type() == x.scalar_type(), "dy and x must have the same dtype");
   TORCH_CHECK(dy.sizes() == x.sizes(), "dy and x must have same shape");
   TORCH_CHECK(x.dim() == 2, "x must be 2D [T, H]");
   TORCH_CHECK(rstd.dim() == 1, "rstd must be 1D [T]");

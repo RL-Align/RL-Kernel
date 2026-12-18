@@ -253,7 +253,7 @@ void rmsnorm_forward_cuda(
 ) {
     int T = x.size(0);
     int H = x.size(1);
-    if (T == 0) {
+    if (T == 0 || H == 0) {
         // A zero-sized grid launch is an invalid CUDA configuration.
         return;
     }
@@ -289,7 +289,7 @@ void rmsnorm_backward_dx_cuda(
 ) {
     int T = x.size(0);
     int H = x.size(1);
-    if (T == 0) {
+    if (T == 0 || H == 0) {
         // A zero-sized grid launch is an invalid CUDA configuration.
         return;
     }
@@ -327,7 +327,7 @@ void rmsnorm_backward_partial_dw_cuda(
     int H = x.size(1);
 
     int chunks = (T + RMSNORM_DW_ROWS_PER_CHUNK - 1) / RMSNORM_DW_ROWS_PER_CHUNK;
-    if (chunks == 0) {
+    if (chunks == 0 || H == 0) {
         // A zero-sized grid launch is an invalid CUDA configuration.
         return;
     }
@@ -356,6 +356,10 @@ void rmsnorm_backward_reduce_dw_cuda(
 ) {
     int chunks = partial_dw.size(0);
     int H = partial_dw.size(1);
+    if (H == 0) {
+        // A zero-sized grid launch is an invalid CUDA configuration.
+        return;
+    }
 
     dim3 blocks((H + RMSNORM_DW_H_TILE - 1) / RMSNORM_DW_H_TILE);
     dim3 threads(RMSNORM_DW_H_TILE);

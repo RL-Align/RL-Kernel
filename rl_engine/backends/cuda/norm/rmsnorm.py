@@ -104,7 +104,13 @@ class RMSNormCudaOp:
 
     def forward(self, x, weight, *, eps=1e-6):
         hidden = x.shape[-1]
-        x_2d = x.contiguous().view(-1, hidden)
+        if hidden == 0:
+            rows = 1
+            for size in x.shape[:-1]:
+                rows *= size
+            x_2d = x.contiguous().view(rows, 0)
+        else:
+            x_2d = x.contiguous().view(-1, hidden)
         y_2d = rmsnorm_cuda(x_2d, weight.contiguous(), eps=eps)
         return y_2d.view_as(x)
 

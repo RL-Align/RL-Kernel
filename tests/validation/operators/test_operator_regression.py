@@ -30,6 +30,7 @@ def _case(
     dtype=torch.float32,
     name: str = "case",
     grad_input_names: tuple[str, ...] = (),
+    layout_inputs_fn=None,
 ) -> RegressionCase:
     tensor = torch.linspace(-1.0, 1.0, 8, dtype=dtype) if x is None else x
     return RegressionCase(
@@ -41,6 +42,7 @@ def _case(
         candidate_fn=candidate_fn,
         reference_fn=reference_fn,
         grad_input_names=grad_input_names,
+        layout_inputs_fn=layout_inputs_fn,
     )
 
 
@@ -57,14 +59,14 @@ class _DriftingCandidate:
 
 
 class _SignedZeroCandidate:
-    """Returns +0.0 twice and -0.0 on the last call."""
+    """Returns +0.0 on the first call and -0.0 on the second."""
 
     def __init__(self) -> None:
         self.calls = 0
 
     def __call__(self, x):
         self.calls += 1
-        return torch.zeros_like(x) * (-1.0 if self.calls > 2 else 1.0)
+        return torch.zeros_like(x) * (-1.0 if self.calls > 1 else 1.0)
 
 
 def test_repeatable_candidate_passes_both_judgments():
@@ -139,6 +141,115 @@ def test_empty_input_is_a_zero_error_pass():
     assert result.passed
     assert result.accuracy.max_abs_error == 0.0
     assert result.accuracy.mean_abs_error == 0.0
+    assert "no elements compared" in result.accuracy.detail
+    assert "no elements compared" in result.bitwise.detail
+
+
+def test_empty_suite_is_rejected():
+    with pytest.raises(ValueError, match="requires at least one case"):
+        run_regression_suite("empty", [])
+
+
+def test_accuracy_judges_independent_input_copies():
+    x = torch.linspace(-1.0, 1.0, 8)
+    x_original = x.clone()
+
+    def mutating_candidate(x):
+        return x.add_(1.0)
+
+    result = run_regression_case(_case(mutating_candidate, lambda x: x.double(), x=x))
+
+    assert not result.accuracy.passed
+    assert result.accuracy.max_abs_error == pytest.approx(1.0, abs=1e-6)
+    assert torch.equal(x, x_original)
+
+
+class _ReusingBufferCandidate:
+    """Writes different values into one output buffer on every call."""
+
+    def __init__(self) -> None:
+        self._buffer = None
+        self.calls = 0
+
+    def __call__(self, x):
+        self.calls += 1
+        if self._buffer is None:
+            self._buffer = torch.empty_like(x)
+        self._buffer.fill_(float(self.calls))
+        return self._buffer
+
+
+def test_bitwise_snapshots_the_first_output_before_the_rerun():
+    candidate = _ReusingBufferCandidate()
+    result = run_regression_case(_case(candidate, lambda x: torch.ones_like(x).double()))
+
+    assert result.accuracy.passed
+    assert not result.bitwise.passed
+    assert result.bitwise.mismatched_elements == 8
+
+
+def test_layout_variant_is_judged_separately_from_run_to_run_bits():
+    def candidate(x):
+        return x + x.shape[0]
+
+    def reference(x):
+        return x.double() + x.shape[0]
+
+    case = _case(
+        candidate,
+        reference,
+        layout_inputs_fn=lambda inputs: {**inputs, "x": inputs["x"][:1]},
+    )
+    result = run_regression_case(case)
+
+    assert result.accuracy.passed
+    assert result.bitwise.passed
+    assert result.layout is not None
+    assert result.layout.judgment == "forward_invariance"
+    assert result.layout.comparison_scope == "batch_chunk_padding_layout"
+    assert not result.layout.passed
+    assert result.layout.mismatched_elements == 1
+    assert not result.passed
+
+
+def test_repeatable_layout_invariant_candidate_passes_layout_judgment():
+    case = _case(
+        lambda x: x * 2.0,
+        lambda x: x.double() * 2.0,
+        layout_inputs_fn=lambda inputs: {**inputs, "x": inputs["x"][:1]},
+    )
+    result = run_regression_case(case)
+
+    assert result.layout is not None
+    assert result.layout.passed
+    assert result.accuracy.comparison_scope == "independent_fp64_reference"
+    assert result.bitwise.comparison_scope == "run_to_run_determinism"
+
+
+def test_disconnected_candidate_backward_is_reported_without_aborting_suite():
+    def disconnected(x):
+        return x.detach()
+
+    disconnected_case = _case(
+        disconnected,
+        lambda x: x.double(),
+        name="disconnected",
+        grad_input_names=("x",),
+    )
+    passing_case = _case(lambda x: x * 2.0, lambda x: x.double() * 2.0, name="passing")
+
+    report = run_regression_suite("gradients", [disconnected_case, passing_case])
+
+    assert len(report.results) == 2
+    failed, passed = report.results
+    assert failed.accuracy.passed
+    assert failed.bitwise.passed
+    assert failed.gradients is not None
+    assert not failed.gradients.passed
+    assert not failed.gradients.accuracy[0].passed
+    assert not failed.gradients.bitwise[0].passed
+    assert "unavailable" in failed.gradients.accuracy[0].detail
+    assert passed.passed
 
 
 def test_reference_must_be_float64():
