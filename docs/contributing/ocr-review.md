@@ -44,7 +44,9 @@ budget, so OCR could only review part of it:
 Only users with triage access can apply labels, so the skip is a maintainer
 decision. Adding or removing a label does not start a run; after labeling an
 oversized PR, re-run the OCR job from the Actions UI or push a commit. The check
-reads current labels and size, not the original event payload. Skipping OCR does
+reads the current labels, size, head and base from the API rather than the original
+event payload, and OCR reviews that same head against that base, so a re-run
+cannot review an older head than the one it measured. Skipping OCR does
 not imply the PR passed review, and the job does not fail when it skips.
 
 ## Maintainer setup
