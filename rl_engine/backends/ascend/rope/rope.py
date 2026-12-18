@@ -9,6 +9,14 @@ from typing import Any
 import torch
 from torch import Tensor
 
+from rl_engine.ops.rope.rope import (
+    RoPELayout,
+    build_rope_cos_sin,
+    flatten_rotary_input,
+    plan_rope_layout,
+    prepare_rope_inputs,
+    restore_rotary_output,
+)
 from rl_engine.utils.logger import logger
 
 _C_npu: Any = None
@@ -19,6 +27,14 @@ try:
 except ImportError:  # pragma: no cover - Ascend extension not built
     _NPU_EXT_AVAILABLE = False
 
+_EXPECTED_DEVICE_TYPE = "npu"
+_SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+
+
+def _check_ascend_device(x: Tensor) -> None:
+    if x.device.type != _EXPECTED_DEVICE_TYPE:
+        raise RuntimeError(f"RoPEAscendOp requires an NPU tensor, got device '{x.device}'.")
+
 
 def _build_cos_sin(
     positions: Tensor,
@@ -26,97 +42,131 @@ def _build_cos_sin(
     theta: float,
     device: torch.device,
 ) -> tuple[Tensor, Tensor]:
-    """Build fp32 [table_rows, half] caches with the reference RoPE formula."""
-    inv_freq = 1.0 / (theta ** (torch.arange(0, half, dtype=torch.float32, device=device) / half))
-    freqs = positions.to(device=device, dtype=torch.float32).reshape(-1, 1) * inv_freq
-    return freqs.cos().contiguous(), freqs.sin().contiguous()
+    """Build fp32 [table_rows, half] caches with the canonical RoPE formula."""
+    return build_rope_cos_sin(positions, half * 2, theta=theta, device=device)
 
 
-def _rope_table(x: Tensor, positions: Tensor, theta: float) -> tuple[Tensor, Tensor, Tensor]:
-    """Flatten x so row modulo table length selects the correct position cache."""
-    if x.dim() < 2:
-        raise ValueError(f"x must have at least 2 dimensions, got shape {tuple(x.shape)}")
-    dim = x.shape[-1]
-    if dim <= 0 or dim % 2 != 0:
-        raise ValueError(f"RoPE head_dim must be a positive even number, got {dim}")
-
-    if positions.dim() == 1:
-        table_len = int(positions.shape[0])
-        x_2d = x.contiguous().reshape(-1, dim)
-        if table_len == 0:
-            if x_2d.shape[0] != 0:
-                raise ValueError("positions cannot be empty when x contains rows")
-        elif x_2d.shape[0] % table_len != 0:
-            raise ValueError(
-                f"row count {x_2d.shape[0]} not divisible by seq length {table_len}; "
-                "expected a [..., S, D] contiguous layout."
-            )
-        cos, sin = _build_cos_sin(positions, dim // 2, float(theta), x.device)
-        return x_2d, cos, sin
-
-    if positions.dim() != 2:
-        raise ValueError(f"positions must be [S] or [B, S], got shape {tuple(positions.shape)}")
-    batch, seq = positions.shape
-    if x.shape[0] != batch or x.shape[-2] != seq:
-        raise ValueError(
-            f"positions {tuple(positions.shape)} is incompatible with x {tuple(x.shape)}; "
-            "expected x [B, ..., S, D]"
-        )
-    if x.dim() == 4:
-        x_2d = x.permute(1, 0, 2, 3).contiguous().reshape(-1, dim)
-    elif x.dim() == 3:
-        x_2d = x.contiguous().reshape(-1, dim)
-    else:
-        raise ValueError(
-            f"RoPE [B, S] positions require x [B, S, D] or [B, H, S, D], got {x.dim()}D"
-        )
-
-    table_len = batch * seq
-    if table_len == 0:
-        if x_2d.shape[0] != 0:
-            raise ValueError("positions cannot be empty when x contains rows")
-    elif x_2d.shape[0] % table_len != 0:
-        raise ValueError(f"row count {x_2d.shape[0]} not divisible by B*S={table_len}")
-    cos, sin = _build_cos_sin(positions, dim // 2, float(theta), x.device)
-    return x_2d, cos, sin
+def _rope_table(
+    x: Tensor,
+    positions: Tensor | None,
+    theta: float,
+    *,
+    layout: RoPELayout = "auto",
+    rotary_dim: int | None = None,
+    partial_rotary_factor: float | None = None,
+    cos: Tensor | None = None,
+    sin: Tensor | None = None,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Flatten ``x[..., :rotary_dim]`` so ``row % table_rows`` selects the logical position."""
+    plan, cos_t, sin_t = prepare_rope_inputs(
+        x,
+        positions,
+        theta=theta,
+        layout=layout,
+        rotary_dim=rotary_dim,
+        partial_rotary_factor=partial_rotary_factor,
+        cos=cos,
+        sin=sin,
+    )
+    x_rot_2d = flatten_rotary_input(x, plan)
+    return x_rot_2d, cos_t, sin_t
 
 
-def _restore_rope(out_2d: Tensor, x: Tensor, positions: Tensor) -> Tensor:
-    if positions.dim() == 1 or x.dim() != 4:
-        return out_2d.reshape(x.shape)
-    heads, batch, seq, dim = x.shape[1], x.shape[0], x.shape[2], x.shape[3]
-    return out_2d.reshape(heads, batch, seq, dim).permute(1, 0, 2, 3).contiguous()
+def _restore_rope(
+    out_2d: Tensor,
+    x: Tensor,
+    positions: Tensor | None,
+    *,
+    layout: RoPELayout = "auto",
+    rotary_dim: int | None = None,
+    partial_rotary_factor: float | None = None,
+) -> Tensor:
+    """Restore ``[num_rows, rotary_dim]`` back to ``x.shape`` with any pass-through tail."""
+    plan = plan_rope_layout(
+        x,
+        positions,
+        layout=layout,
+        rotary_dim=rotary_dim,
+        partial_rotary_factor=partial_rotary_factor,
+    )
+    return restore_rotary_output(out_2d, x, plan)
 
 
 class _RoPEAscendFunction(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x: Tensor, positions: Tensor, theta: float) -> Tensor:
-        x_2d, cos, sin = _rope_table(x, positions, theta)
-        ctx.save_for_backward(cos, sin)
-        ctx.x_shape = tuple(x.shape)
-        ctx.pos_dim = positions.dim()
-        out_2d = _C_npu.rope_apply_ascend(x_2d, cos, sin, 1.0)
-        return _restore_rope(out_2d, x, positions)
+    def forward(
+        ctx,
+        x: Tensor,
+        positions: Tensor | None,
+        theta: float,
+        layout: RoPELayout,
+        rotary_dim: int | None,
+        partial_rotary_factor: float | None,
+        cos: Tensor | None,
+        sin: Tensor | None,
+    ) -> Tensor:
+        plan, cos_t, sin_t = prepare_rope_inputs(
+            x,
+            positions,
+            theta=theta,
+            layout=layout,
+            rotary_dim=rotary_dim,
+            partial_rotary_factor=partial_rotary_factor,
+            cos=cos,
+            sin=sin,
+        )
+        ctx.plan = plan
+        ctx.save_for_backward(cos_t, sin_t)
+        if x.numel() == 0:
+            ctx.is_empty = True
+            return torch.empty(x.shape, dtype=x.dtype, device=x.device)
+
+        ctx.is_empty = False
+        x_rot_2d = flatten_rotary_input(x, plan)
+        out_rot_2d = _C_npu.rope_apply_ascend(x_rot_2d, cos_t, sin_t, 1.0)
+        return restore_rotary_output(out_rot_2d, x, plan)
 
     @staticmethod
     def backward(ctx, grad_out: Tensor):
-        cos, sin = ctx.saved_tensors
+        cos_t, sin_t = ctx.saved_tensors
         grad_x = None
         if ctx.needs_input_grad[0]:
-            if ctx.pos_dim == 2 and len(ctx.x_shape) == 4:
-                grad_2d = grad_out.permute(1, 0, 2, 3).contiguous().reshape(-1, ctx.x_shape[-1])
-                out_2d = _C_npu.rope_apply_ascend(grad_2d, cos, sin, -1.0)
-                heads, batch, seq, dim = (
-                    ctx.x_shape[1],
-                    ctx.x_shape[0],
-                    ctx.x_shape[2],
-                    ctx.x_shape[3],
+            if ctx.is_empty:
+                grad_x = torch.empty(
+                    ctx.plan.x_shape, dtype=grad_out.dtype, device=grad_out.device
                 )
-                grad_x = out_2d.reshape(heads, batch, seq, dim).permute(1, 0, 2, 3).contiguous()
             else:
-                grad_2d = grad_out.contiguous().reshape(-1, grad_out.shape[-1])
-                grad_x = _C_npu.rope_apply_ascend(grad_2d, cos, sin, -1.0).reshape(grad_out.shape)
-        return grad_x, None, None
+                grad_rot_2d = flatten_rotary_input(grad_out, ctx.plan)
+                grad_x_rot_2d = _C_npu.rope_apply_ascend(grad_rot_2d, cos_t, sin_t, -1.0)
+                grad_x = restore_rotary_output(grad_x_rot_2d, grad_out, ctx.plan)
+        return grad_x, None, None, None, None, None, None, None
+
+
+def apply_rope_ascend(
+    x: Tensor,
+    positions: Tensor | None = None,
+    *,
+    theta: float = 1_000_000.0,
+    layout: RoPELayout = "auto",
+    rotary_dim: int | None = None,
+    partial_rotary_factor: float | None = None,
+    cos: Tensor | None = None,
+    sin: Tensor | None = None,
+) -> Tensor:
+    """Validate and invoke the Ascend C RoPE kernel with autograd support."""
+    _check_ascend_device(x)
+    if x.dtype not in _SUPPORTED_DTYPES:
+        raise TypeError(f"RoPEAscendOp supports fp16, bf16, and fp32, got {x.dtype}.")
+    return _RoPEAscendFunction.apply(
+        x,
+        positions,
+        theta,
+        layout,
+        rotary_dim,
+        partial_rotary_factor,
+        cos,
+        sin,
+    )
 
 
 class RoPEAscendOp:
@@ -135,21 +185,45 @@ class RoPEAscendOp:
     def __call__(
         self,
         x: Tensor,
-        positions: Tensor,
+        positions: Tensor | None = None,
         *,
         theta: float = 1_000_000.0,
+        layout: RoPELayout = "auto",
+        rotary_dim: int | None = None,
+        partial_rotary_factor: float | None = None,
+        cos: Tensor | None = None,
+        sin: Tensor | None = None,
     ) -> Tensor:
-        return self.forward(x, positions, theta=theta)
+        return self.forward(
+            x,
+            positions,
+            theta=theta,
+            layout=layout,
+            rotary_dim=rotary_dim,
+            partial_rotary_factor=partial_rotary_factor,
+            cos=cos,
+            sin=sin,
+        )
 
     def forward(
         self,
         x: Tensor,
-        positions: Tensor,
+        positions: Tensor | None = None,
         *,
         theta: float = 1_000_000.0,
+        layout: RoPELayout = "auto",
+        rotary_dim: int | None = None,
+        partial_rotary_factor: float | None = None,
+        cos: Tensor | None = None,
+        sin: Tensor | None = None,
     ) -> Tensor:
-        if x.device.type != "npu":
-            raise RuntimeError(f"RoPEAscendOp requires an NPU tensor, got device '{x.device}'.")
-        if x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
-            raise TypeError(f"RoPEAscendOp supports fp16, bf16, and fp32, got {x.dtype}.")
-        return _RoPEAscendFunction.apply(x, positions, float(theta))
+        return apply_rope_ascend(
+            x,
+            positions,
+            theta=theta,
+            layout=layout,
+            rotary_dim=rotary_dim,
+            partial_rotary_factor=partial_rotary_factor,
+            cos=cos,
+            sin=sin,
+        )
