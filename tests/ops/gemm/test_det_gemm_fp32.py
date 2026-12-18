@@ -165,3 +165,58 @@ def test_upstream_chunked_fp32_reduction_keeps_tail_and_repeat(k):
     tolerance = load_contract()["accuracy"]["default"]["reduction"]["float32"]
     torch.testing.assert_close(actual, (a.double() @ b.double()).float(), **tolerance)
     assert_same_bytes(actual, det_gemm._triton_chunked_gemm_fp32(a, b))
+
+
+def _in_order_compensated_sum(partial: torch.Tensor) -> torch.Tensor:
+    """The merge's declared arithmetic, in torch: chunk 0, 1, ... with Kahan compensation."""
+    total = partial[0].clone()
+    correction = torch.zeros_like(total)
+    for value in partial[1:]:
+        adjusted = value - correction
+        updated = total + adjusted
+        correction = (updated - total) - adjusted
+        total = updated
+    return total
+
+
+@pytest.mark.parametrize("chunks", [1, 2, 42, 43])
+def test_chunk_merge_is_the_in_order_compensated_sum(chunks):
+    generator = torch.Generator(device="cuda").manual_seed(738)
+    # Mixed magnitudes so the compensation changes the result.
+    scale = torch.logspace(-4, 4, chunks, device="cuda")[:, None, None]
+    partial = torch.randn((chunks, 37, 96), generator=generator, device="cuda") * scale
+    actual = det_gemm._merge_fp32_chunks(partial)
+    assert_same_bytes(actual, _in_order_compensated_sum(partial))
+    if chunks > 2:
+        plain = partial[0].clone()
+        for value in partial[1:]:
+            plain = plain + value
+        assert not torch.equal(actual, plain)  # the compensation was not folded away
+
+
+@pytest.mark.parametrize(("block_c", "num_warps"), [(64, 4), (256, 8), (512, 4), (1024, 2)])
+def test_chunk_merge_does_not_depend_on_launch(block_c, num_warps):
+    generator = torch.Generator(device="cuda").manual_seed(739)
+    partial = torch.randn((42, 129, 96), generator=generator, device="cuda")
+    reference = det_gemm._merge_fp32_chunks(partial)
+    assert_same_bytes(
+        det_gemm._merge_fp32_chunks(partial, block_c=block_c, num_warps=num_warps), reference
+    )
+
+
+def test_chunked_gemm_merges_its_partials_in_order(monkeypatch):
+    generator = torch.Generator(device="cuda").manual_seed(740)
+    a = torch.randn((65, 5376), generator=generator, device="cuda")
+    b = torch.randn((5376, 96), generator=generator, device="cuda")
+    partials = []
+    original = det_gemm._merge_fp32_chunks
+
+    def observe(partial, **kwargs):
+        partials.append(partial.clone())
+        return original(partial, **kwargs)
+
+    monkeypatch.setattr(det_gemm, "_merge_fp32_chunks", observe)
+    actual = det_gemm._triton_chunked_gemm_fp32(a, b)
+    (partial,) = partials
+    assert partial.shape == (42, 65, 96)
+    assert_same_bytes(actual, _in_order_compensated_sum(partial))
