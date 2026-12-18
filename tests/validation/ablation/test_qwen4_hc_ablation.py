@@ -18,6 +18,7 @@ def test_cast_points_and_injection_follow_projection_order():
     x = torch.ones((1, 16), dtype=torch.bfloat16)
     trace = lowrank_trace(x, torch.ones(8, 16), torch.ones(16, 4))
     assert tuple(trace) == ("down", "injection", "silu", "up", "mixed")
+    assert trace["injection"].shape == (1, 4)
     changed = dict(trace, injection=-trace["injection"], mixed=-trace["mixed"])
     assert first_drift(trace, changed) == {"tensor": "injection", "bit_mismatched_elements": 4}
 
@@ -43,6 +44,8 @@ def test_first_drift_rejects_incompatible_traces():
     for lhs, rhs in (({"x": x}, {}), ({}, {"x": x})):
         with pytest.raises(ValueError, match="tensor names"):
             first_drift(lhs, rhs)
+    with pytest.raises(ValueError, match="execution order"):
+        first_drift({"down": x, "up": x}, {"up": x, "down": x})
     for other in (x.reshape(1, 2), x.bfloat16()):
         with pytest.raises(ValueError, match="shape or dtype differs for x"):
             first_drift({"x": x}, {"x": other})
@@ -80,7 +83,8 @@ def test_residual_product_rounding_is_observable_before_normalization():
     injection = torch.tensor([[0.02, 0.0, 0.0, 0.0]], dtype=residual.dtype)
     strict = write_back_trace(residual, block, injection)
     eager = write_back_trace(residual, block, injection, round_product=True)
-    assert strict[0, 0] != 0
+    # The gain 2 * sigmoid(0.02 / 4) rounds to 1 in BF16, cancelling the -1 residual.
+    assert strict[0, 0] > 0
     assert eager[0, 0] == 0
 
 

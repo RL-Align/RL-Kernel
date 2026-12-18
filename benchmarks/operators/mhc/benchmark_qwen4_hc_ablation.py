@@ -22,7 +22,8 @@ from rl_engine.validation.ablation.qwen4_hc import (
 )
 
 CALLS_PER_REPLAY = 8
-TRIALS = 31
+WARMUP_REPLAYS = 5
+TRIALS = 36
 
 
 def _median_us(variants, stream):
@@ -36,6 +37,12 @@ def _median_us(variants, stream):
                 for _ in range(CALLS_PER_REPLAY):
                     run()
             graphs[name] = graph
+
+        # Warm up the captured graphs themselves before recording any samples.
+        for _ in range(WARMUP_REPLAYS):
+            for graph in graphs.values():
+                graph.replay()
+        stream.synchronize()
 
         names = tuple(graphs)
         events = {name: [torch.cuda.Event(enable_timing=True) for _ in range(2)] for name in names}
@@ -161,6 +168,7 @@ def main():
                 "triton": triton.__version__,
                 "qw4_13_available": has_qw4_13,
                 "trials": TRIALS,
+                "warmup_replays": WARMUP_REPLAYS,
                 "calls_per_replay": CALLS_PER_REPLAY,
             }
         ),

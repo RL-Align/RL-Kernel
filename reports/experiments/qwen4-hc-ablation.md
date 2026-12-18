@@ -28,6 +28,11 @@ while `vllm_shared_gemm` shares QW4-13's deterministic GEMMs to isolate the
 
 ## Numerical results
 
+The standalone cast, stream-order and product-rounding experiments share an
+FP32 `F.linear` emulation. The drift counts use that reference. The separate
+QW4-13 comparison uses the padded projection layout (256 rank rows, four
+injection rows, twelve padding rows) for every mix variant.
+
 - PDL on/off and `vllm_shared_gemm` produced identical `injection`, `mixed` and
   `residual` bits (`0` mismatches) at 1, 33 and 1024 tokens.
 - Replacing the shared deterministic GEMMs with cuBLAS `F.linear` (`vllm_cublas`)
@@ -51,18 +56,31 @@ SM120, the updated residuals matched bitwise. The normalized outputs differed
 in 1, 0 and 20 BF16 elements at 1, 33 and 1024 tokens respectively. The latency
 comparison below therefore covers numerically distinct vLLM paths.
 
-## Forward latency
+## Forward latency on RTX 5080 (SM120)
 
-Times are µs per call, reported as the median of three runs. Each run times 31
-interleaved CUDA Graph replays with eight calls per replay on a dedicated CUDA
-stream. The display GPU showed higher run-to-run variation on tiny launches.
+At one token the strict mix with PDL off took 28.1 µs versus 10.9 µs for
+vLLM cuBLAS. At 33 tokens the same paths took 33.0 and 16.3 µs.
+Multiplying the one-token difference by 80 serial HC sublayers gives
+1.37 ms of extra mix time per decode step. This extrapolation excludes
+overlap and other model work. H200 and B200 performance remains unmeasured.
 
-| Tokens | Mix: PDL off / PDL on / vLLM shared-GEMM / vLLM cuBLAS | Write-back: PDL off / PDL on / vLLM | Prototype norm: split / fused | vLLM norm: split / fused |
+Each cell reports the median of three runs in µs per call. Each graph received
+five untimed replays followed by a stream synchronization. Each run took the
+median of 36 interleaved CUDA Graph replays with eight calls per replay on a
+dedicated stream.
+
+### Companion kernels
+
+| Tokens | Mix PDL off / on / vLLM shared / cuBLAS | Write-back PDL off / on / vLLM | Prototype norm split / fused | vLLM norm split / fused |
 | ---: | ---: | ---: | ---: | ---: |
-| 1 | 27.900 / 28.096 / 24.820 / 10.992 | 2.628 / 1.564 / 1.384 | 2.632 / 1.808 | 2.008 / 1.844 |
-| 33 | 32.964 / 32.960 / 28.868 / 16.376 | 1.728 / 1.600 / 1.524 | 3.112 / 2.192 | 2.492 / 2.264 |
-| 1024 | 132.032 / 132.424 / 128.060 / 134.672 | 10.720 / 10.448 / 9.700 | 21.960 / 20.676 | 19.908 / 19.396 |
+| 1 | 28.096 / 27.870 / 24.848 / 10.950 | 1.674 / 1.562 / 1.448 | 2.652 / 1.922 | 2.304 / 2.458 |
+| 33 | 32.960 / 32.722 / 28.864 / 16.324 | 1.734 / 1.528 / 1.458 | 5.174 / 4.660 | 5.200 / 5.022 |
+| 1024 | 131.740 / 131.824 / 127.380 / 133.866 | 10.746 / 10.478 / 9.756 | 22.052 / 20.680 | 19.694 / 18.936 |
 
-On the standalone branch (`qw4_13_available=false`), the PyTorch trace baseline
-(`torch_trace`) measured 43.884 / 85.028 / 815.088 µs for `lowrank_trace` and
-9.144 / 11.140 / 151.588 µs for `write_back_trace` at 1, 33 and 1024 tokens.
+### Standalone PyTorch traces
+
+| Tokens | `lowrank_trace` | `write_back_trace` |
+| ---: | ---: | ---: |
+| 1 | 44.118 | 9.152 |
+| 33 | 84.664 | 10.834 |
+| 1024 | 819.454 | 148.600 |

@@ -90,8 +90,8 @@ def first_drift(
     Equal empty tensors have no differing bits. Benchmark callers must check
     that they actually measured a nonempty workload before claiming parity.
     """
-    if reference.keys() != actual.keys():
-        raise ValueError("trace tensor names differ")
+    if tuple(reference) != tuple(actual):
+        raise ValueError("trace tensor names or execution order differ")
     for name, expected in reference.items():
         got = actual[name]
         if got.shape != expected.shape or got.dtype != expected.dtype:
