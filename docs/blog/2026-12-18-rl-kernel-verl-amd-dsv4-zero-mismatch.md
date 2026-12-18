@@ -242,11 +242,11 @@ flowchart TB
 
 The [Plugin Recipe](https://github.com/RL-Align/recipes/blob/main/models/deepseek-v4/rocm/full-43l-no-dp/PLUGIN.md) contains the pinned dependencies, launch procedure and acceptance criteria. It uses official verl with RL-Kernel installed alongside the compatible ROCm runtime, invoking `python -m verl.trainer.main_ppo` with the packaged `dsv4_rocm_m2f1` configuration. The initial target is three effective updates with zero raw FP32 bit mismatches and verified weight readback from both rollout engines.
 
-To reproduce the runs, use the image built from the dependencies pinned in the [Plugin Recipe](https://github.com/RL-Align/recipes/blob/main/models/deepseek-v4/rocm/full-43l-no-dp/PLUGIN.md) and an RL-Kernel checkout at commit `15b25b946232466fbd94e1c5dc0b0fb035ceae8c` on [`dsv4-rocm`](https://github.com/RL-Align/RL-Kernel/tree/dsv4-rocm). On each of the two nodes, start the container with all eight GPUs, host networking, and the checkpoint, data, output directory and RL-Kernel checkout mounted at the same paths on both nodes:
+To reproduce the runs, use the image built from the dependencies pinned in the [Plugin Recipe](https://github.com/RL-Align/recipes/blob/main/models/deepseek-v4/rocm/full-43l-no-dp/PLUGIN.md) and an RL-Kernel checkout at commit `15b25b946232466fbd94e1c5dc0b0fb035ceae8c` on [`dsv4-rocm`](https://github.com/RL-Align/RL-Kernel/tree/dsv4-rocm). On each of the two nodes, start the container with all eight GPUs (one `--device=/dev/dri/renderD<N>` per GPU, eight in total), host networking, and the checkpoint, data, work directory and RL-Kernel checkout mounted at the same paths on both nodes. `$WORK` must be on storage shared by both nodes, because the run directory `OUTPUT` is created under it and both nodes write to it:
 
 ```bash
 docker run -d --init --name dsv4_plugin --network=host --ipc=private --shm-size=16g \
-  --device=/dev/kfd --device=/dev/dri/renderD<N> ...  # one render device per GPU, 8 in total
+  --device=/dev/kfd --device=/dev/dri/renderD<N> \
   --mount type=bind,source=$CHECKPOINT,target=$CHECKPOINT,readonly \
   --mount type=bind,source=$DATA,target=$DATA,readonly \
   --mount type=bind,source=$WORK,target=$WORK \
@@ -254,6 +254,7 @@ docker run -d --init --name dsv4_plugin --network=host --ipc=private --shm-size=
   --mount type=bind,source=$RL_KERNEL_CHECKOUT,target=/opt/dsv4/RL-Kernel,readonly \
   -e LD_PRELOAD=/opt/dsv4/lib/rlk-isolated-kfd.so -e RLK_ALLOWED_KFD_GPU_IDS=<KFD ids of the 8 GPUs> \
   -e HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 -e VLLM_HOST_IP=$NODE_IP \
+  -e NODE_IP=$NODE_IP -e HEAD_IP=$HEAD_IP -e WORK=$WORK -e RECIPES=$RECIPES \
   -e NCCL_SOCKET_IFNAME=$IFNAME -e GLOO_SOCKET_IFNAME=$IFNAME -e RAY_USAGE_STATS_ENABLED=0 \
   --entrypoint /bin/sh $IMAGE -c "exec sleep infinity"
 ```
@@ -264,6 +265,7 @@ Inside the container on each node, start Ray (the head on the first node in `NOD
 
 ```bash
 export RL_KERNEL_COMMIT=15b25b946232466fbd94e1c5dc0b0fb035ceae8c
+export OUTPUT=$WORK/runs/m2f2  # the same run directory as in the launch step below
 export VERL_FILE_LOGGER_PATH=$OUTPUT/metrics.jsonl
 COMMON="--node-ip-address=$NODE_IP --num-gpus=8 --num-cpus=48 --disable-usage-stats \
   --node-manager-port=16380 --object-manager-port=16381 \
@@ -285,7 +287,7 @@ export TRAIN_DATA=/path/to/dapo-math-17k-rows-128-151.parquet
 export VALIDATION_DATA=$TRAIN_DATA
 export NODE_IPS=<first node IP>,<second node IP>
 export RAY_ADDRESS=$HEAD_IP:16379
-export OUTPUT=/path/to/runs/m2f2  # must not exist
+export OUTPUT=$WORK/runs/m2f2  # on shared storage; must not exist
 export LR=1e-4 WEIGHT_DECAY=0.0 STEPS=3
 export RUNTIME_IMAGE_DIGEST=<image digest>
 timeout 24h bash $RECIPES/models/deepseek-v4/rocm/full-43l-no-dp/run_plugin.sh \
