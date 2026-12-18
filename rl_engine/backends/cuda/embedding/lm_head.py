@@ -9,6 +9,7 @@ import torch
 
 from rl_engine.backends.extension import _C, _EXT_AVAILABLE
 from rl_engine.ops.autograd.backward_runtime import record_backward
+from rl_engine.ops.embedding.bias_gradient import lm_head_bias_gradient
 from rl_engine.utils.logger import logger
 
 _SUPPORTED_DTYPES = {torch.float32, torch.float16, torch.bfloat16}
@@ -38,53 +39,70 @@ class _SM90LMHeadFunction(torch.autograd.Function):
         ctx.output_fp32 = bool(output_fp32)
         weight_c = weight.contiguous()
         if output_fp32:
+            if not hasattr(_C, "lm_head_sm90_forward_fp32"):
+                raise RuntimeError("SM90 LM-head requires _C.lm_head_sm90_forward_fp32")
             return _C.lm_head_sm90_forward_fp32(hidden, weight_c, bias)
         return _C.lm_head_sm90_forward(hidden, weight_c, bias)
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
         hidden, weight, bias = ctx.saved_tensors
-        if not _EXT_AVAILABLE or not hasattr(_C, "det_gemm_fwd"):
-            raise RuntimeError(
-                "SM90 LM-head backward requires _C.det_gemm_fwd; "
-                "torch.matmul / cuBLAS fallback is forbidden"
-            )
-        grad_2d = grad_output.reshape(-1, weight.size(0)).contiguous()
-        hidden_2d = hidden.reshape(-1, hidden.size(-1)).contiguous()
-        weight_c = weight.contiguous()
-        if grad_2d.dtype != torch.bfloat16:
-            grad_2d = grad_2d.to(torch.bfloat16)
-        if hidden_2d.dtype != torch.bfloat16:
-            hidden_2d = hidden_2d.to(torch.bfloat16)
-        if weight_c.dtype != torch.bfloat16:
-            weight_c = weight_c.to(torch.bfloat16)
+        hidden_rows = hidden.reshape(-1, hidden.size(-1))
+        dy = grad_output.reshape(hidden_rows.size(0), weight.size(0))
         grad_hidden = grad_weight = grad_bias = None
-        if ctx.needs_input_grad[0]:
-            grad_hidden = _C.det_gemm_fwd(grad_2d, weight_c).reshape_as(hidden).to(hidden.dtype)
-        if ctx.needs_input_grad[1]:
-            grad_weight = _C.det_gemm_fwd(grad_2d.t().contiguous(), hidden_2d).to(weight.dtype)
+        used_gemm = False
+        if not dy.numel():
+            if ctx.needs_input_grad[0]:
+                grad_hidden = torch.zeros_like(hidden)
+            if ctx.needs_input_grad[1]:
+                grad_weight = torch.zeros_like(weight)
+        elif any(ctx.needs_input_grad[:2]):
+            if not _EXT_AVAILABLE:
+                raise RuntimeError(
+                    "SM90 LM-head backward requires the deterministic GEMM extension"
+                )
+            symbol = "det_gemm_rowwise_fwd_fp32"
+            # Older extensions provide a deterministic BF16-only backward.
+            if (
+                not hasattr(_C, symbol)
+                and not ctx.output_fp32
+                and all(t.dtype == torch.bfloat16 for t in (grad_output, hidden, weight))
+            ):
+                symbol = "det_gemm_fwd"
+            gemm = getattr(_C, symbol, None)
+            if gemm is None:
+                raise RuntimeError(f"SM90 LM-head backward requires _C.{symbol}")
+            if ctx.needs_input_grad[0]:
+                grad_hidden = (
+                    gemm(dy.contiguous(), weight.contiguous()).reshape_as(hidden).to(hidden.dtype)
+                )
+            if ctx.needs_input_grad[1]:
+                grad_weight = gemm(dy.t().contiguous(), hidden_rows.contiguous()).to(weight.dtype)
+            used_gemm = True
         if ctx.has_bias and ctx.needs_input_grad[2]:
-            rows = grad_output.reshape(-1, weight.size(0)).float()
-            acc = torch.zeros((rows.shape[1],), device=rows.device, dtype=torch.float32)
-            for index in range(rows.shape[0]):
-                acc = acc + rows[index]
-            grad_bias = acc.to(bias.dtype)
-        record_backward(
-            "lm_head",
-            kernel_id="rl_engine._C.det_gemm_fwd",
-            impl="cuda_det_gemm",
-            family="cuda",
-        )
+            grad_bias = lm_head_bias_gradient(dy, bias.dtype)
+        if used_gemm:
+            record_backward(
+                "lm_head",
+                kernel_id=f"rl_engine._C.{symbol}",
+                impl="cuda_det_gemm",
+                family="cuda",
+            )
+        elif grad_bias is not None:
+            record_backward(
+                "lm_head",
+                kernel_id="rl_engine.ops.embedding.bias_gradient.lm_head_bias_gradient",
+                impl="cuda_lm_head_bias_gradient",
+                family="cuda",
+            )
         return grad_hidden, grad_weight, grad_bias, None
 
 
 class SM90LMHeadOp:
     """Single-card SM90 batch-invariant CUDA LM-head op.
 
-    The CUDA forward launches one CTA per output logit and performs the full K
-    reduction in that CTA. There is no Split-K and no cuBLAS algorithm selection
-    in the forward path, so a row's logits do not depend on batch layout.
-    Backward uses the declared CUDA deterministic GEMM (no torch.matmul).
+    Each output tile uses the same FP32 K reduction for every batch layout.
+    Backward projects through the deterministic GEMM extension.
     """
 
     op_class = "reduction"
@@ -139,7 +157,7 @@ class SM90LMHeadOp:
     def parameter_vjp_contributions_fp32(self, *, hidden, weight, grad_output, bias=None):
         del weight, bias
         rows_h = hidden.reshape(-1, hidden.size(-1)).float()
-        rows_g = grad_output.reshape(-1, grad_output.size(-1)).float()
+        rows_g = grad_output.reshape(rows_h.size(0), grad_output.size(-1)).float()
         return {"weight": rows_g[:, :, None] * rows_h[:, None, :]}
 
     @staticmethod

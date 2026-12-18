@@ -13,6 +13,9 @@ For Qwen3-8B the weight is the output projection `[vocab=151936, hidden=4096]` i
 HF `nn.Linear` `[out, in]` convention. It is independent from the embedding table
 (`tie_word_embeddings=false`), and Qwen3 has no bias (`bias=None`).
 
+Qwen3.6-35B-A3B uses `[vocab=248320, hidden=2048]` in `bfloat16`, with
+`tie_word_embeddings=false` and `bias=None`.
+
 ## Entry Point
 
 ```python
@@ -26,19 +29,21 @@ logits = lm_head(hidden, weight, bias=b)  # optional [vocab] bias
 
 The op exposes the WS1 dual-path contract:
 
-- `forward(...)` projects in the input dtype and returns the input dtype.
-- `forward_fp32(...)` upcasts to fp32, accumulates in fp32, and returns fp32. The
-  fixed-K projection runs with autocast disabled and CUDA TF32 turned off, so it
-  stays a true fp32 reference regardless of the caller's ambient precision context.
+- `forward(...)` returns the hidden dtype. The native reference projects in that
+  dtype, while SM90 and Triton accumulate in fp32 before casting the result.
+- `forward_fp32(...)` accumulates in fp32 and returns fp32. The native reference
+  upcasts the inputs and runs the fixed-K projection with autocast disabled and
+  CUDA TF32 turned off, regardless of the caller's ambient precision context.
 
 ## Backends
 
-| Backend | Wrapper | Native symbol | Status |
+| Backend | Wrapper | Native symbol / module | Status |
 | --- | --- | --- | --- |
-| PyTorch fallback | `NativeLMHeadOp` | None | fp32 ground-truth reference; CPU and any GPU. |
-| CUDA SM90 (H200/Hopper) | `SM90LMHeadOp` | `_C.lm_head_sm90_forward` | Single-card batch-invariant forward backend; no Split-K; bf16 backward uses deterministic GEMM. |
-| Ascend NPU | `AscendLMHeadOp` | `_C_npu.lm_head_ascend` | Single-card batch-invariant forward backend: one output element per block, full K reduction in fp32 over a fixed tile order; fp32-formula VJP backward. |
-| ROCm / Triton | N/A | N/A | Falls back to the PyTorch native reference. |
+| PyTorch fallback | `NativeLMHeadOp` | None | Fixed-K, row-wise fp32 ground-truth reference and native fallback on CPU and GPU. |
+| CUDA SM90 (H200/Hopper) | `SM90LMHeadOp` | `_C.lm_head_sm90_forward` / `_C.lm_head_sm90_forward_fp32` | Single-card batch-invariant forward with 16×16×16 BF16 WMMA tiles for BF16 hidden and weight with `H % 16 == 0`, or scalar `Dot2` for fp16, fp32, or non-16-aligned `H`. Both paths use Neumaier/FastTwoSum FP32 compensation and a 64-bit grid-stride launch without an `INT_MAX` work limit or Split-K. Backward uses `_C.det_gemm_rowwise_fwd_fp32` for `dX` and `dW`, preserves FP32 `dY` in `forward_fp32()` backward, and uses `lm_head_bias_gradient` for deterministic pairwise FP32 bias reduction on device. |
+| Shared Triton (Hopper H200 validated) | `TritonLMHeadOp` | `rl_engine.backends.shared.triton.embedding.lm_head` | Batch-invariant BF16-input forward with bf16 or fp32 output. Forward and backward use `_triton_gemm(..., output_dtype=torch.float32)` with `PROMOTE_INPUTS=True`, 64-bit stride addressing, and Neumaier/FastTwoSum FP32 compensation. Backward preserves FP32 `dY` from `forward_fp32()` and uses `lm_head_bias_gradient` for bias. |
+| Ascend NPU | `AscendLMHeadOp` | `_C_npu.lm_head_ascend` | Single-card batch-invariant forward with one output element per block iteration and full K reduction in fp32 over a fixed tile order. Backward uses the fp32 VJP formula. |
+| ROCm | `NativeLMHeadOp` | None | ROCm dispatch uses the PyTorch native fallback. The shared Triton LM head has not been validated on ROCm hardware. |
 
 ## Tensor Contract
 
@@ -49,7 +54,8 @@ The op exposes the WS1 dual-path contract:
 | `bias` | `[vocab]` or `None` | fp16/bf16/fp32 | Optional; Qwen3 uses `None`. |
 | output | `hidden.shape[:-1] + (vocab,)` | `forward`: hidden dtype; `forward_fp32`: fp32 | Logits. |
 
-Output dtype follows `hidden`. The op is pure: no randomness and no in-place mutation.
+Triton requires BF16 `hidden` and `weight`, and BF16 `bias` when supplied.
+The op is pure: no randomness and no in-place mutation.
 
 ## Accuracy
 
@@ -67,11 +73,10 @@ if bias is not None:
     out = out + bias.float()
 ```
 
-- **Ground truth**: `forward_fp32` accumulates in and returns fp32, with autocast and
+- **Ground truth**: native `forward_fp32` accumulates in and returns fp32, with autocast and
   CUDA TF32 disabled.
-- **Dtype path**: `forward` runs the projection in the input dtype. Because this is a
-  reduction over `hidden`, low-precision accumulation drifts from the fp32 reference and
-  is checked with tolerance.
+- **Dtype path**: `forward` returns logits in the hidden dtype. Low-precision logits
+  are checked against the fp32 reference with tolerance.
 - **Axis-A batch invariance**: a row's logits are bitwise-identical regardless of batch
   size or padding. The native reference enforces this by flattening leading dimensions
   and projecting each row through the same GEMV-shaped K reduction instead of relying on
@@ -82,38 +87,67 @@ if bias is not None:
 `kernel_registry.get_op("lm_head")` resolves through the `OpBackend` priority map. On
 CPU, ROCm, and CUDA devices without the SM90 extension, dispatch uses the PyTorch native op
 (`PYTORCH_NATIVE_LM_HEAD`). On H200/Hopper-class builds that expose `_C.lm_head_sm90_forward`,
-the CUDA SM90 single-card batch-invariant backend is prepended. Its forward path assigns
-one CTA to each output logit and performs the full K reduction without Split-K.
+the CUDA SM90 single-card batch-invariant backend is prepended.
 
-The one-CTA-per-logit design is a deliberate invariance tradeoff: CTAs re-read the
-hidden row and vocab weight row independently, so large-vocab projections are expected
-to be memory-bandwidth bound compared with a tiled GEMM. This path exists to preserve a
-fixed hidden-dimension accumulation order for the WS1/H200 correctness gate.
+For BF16 hidden and weight with `H % 16 == 0`, each warp owns a 16×16 output tile
+and traverses `H` in 16-element steps. It combines the FP32 WMMA partials in fixed
+order with Neumaier/FastTwoSum compensation. The scalar `Dot2` fallback recovers
+product roundoff and uses the same FP32 summation compensation, with a fixed
+compensated warp/block reduction for `H > 32`. For `H <= 32`, one thread completes
+each logit. Both paths perform the full hidden-dimension reduction without Split-K,
+add bias in FP32, and cast once to the output dtype. A bounded CUDA grid loops over
+tiles or logits with 64-bit indices and offsets, so the work size can exceed `INT_MAX`.
+
+The Hopper-validated Triton entry point is `TritonLMHeadOp` in
+`rl_engine.backends.shared.triton.embedding.lm_head`. Instantiate it directly to use
+its BF16 `forward()` or FP32 `forward_fp32()` output path.
 
 On `npu` the priority is:
 
 1. `ASCEND_LM_HEAD` — `AscendLMHeadOp` (batch-invariant Ascend C forward; fp32/bf16/fp16).
 2. `PYTORCH_NATIVE_LM_HEAD` — `NativeLMHeadOp` (fallback).
 
-The Ascend kernel implements the same structure as the SM90 CUDA kernel: one output
-element per block iteration, the full hidden-dimension reduction inside that block over
-a fixed tile order (products -> per-tile sum -> sequential scalar accumulation), bias
-added in fp32, final cast to the output dtype. There is no Split-K, so a row's logits
-depend only on H — never on N or block assignment — and are bitwise identical across
-batch sizes, row positions, and block assignments on the NPU. The per-tile sums use the
-Ascend vector unit's fixed hardware tree instead of CUDA's warp-shuffle tree, so the
-comparison against the PyTorch reference (torch.mv) is tolerance-based per the
-reduction contract, not bitwise.
+The Ascend kernel computes one output element per block iteration, with the full
+hidden-dimension reduction inside that block over a fixed tile order (products ->
+per-tile sum -> sequential scalar accumulation), bias added in fp32, and a final cast
+to the output dtype. With the full reduction in each block, a row's logits depend
+only on H and are bitwise identical across batch sizes, row positions, and block
+assignments on the NPU. The per-tile sums use the Ascend vector unit's fixed hardware
+tree. The comparison against the PyTorch reference (`torch.mv`) is tolerance-based
+per the reduction contract.
 
-For bf16 H200 training, `SM90LMHeadOp.backward` routes `dhidden` through
-`_C.det_gemm_da` and `dweight` through `_C.det_gemm_db` (`hidden.T @ dlogits`, transposed
-back to the HF `[vocab, hidden]` layout). The wrapper fails fast if those deterministic
-GEMM symbols are missing instead of silently falling back to cuBLAS for bf16 gradients.
+## Backward
+
+`SM90LMHeadOp` backward flattens the leading dimensions of `hidden` and the output
+gradient `dY`. It computes `dX = dY @ weight` and `dW = dY.T @ hidden_rows` through
+`_C.det_gemm_rowwise_fwd_fp32`, preserving FP32 `dY` from `forward_fp32()` and casting
+each gradient to its input dtype. Older BF16-only extensions can use
+`_C.det_gemm_fwd` only when the row-wise FP32 symbol is missing, `output_fp32=False`,
+and `dY`, `hidden`, and `weight` are all BF16. The wrapper raises an error when the
+required deterministic GEMM is unavailable, with no cuBLAS fallback.
+
+An empty flattened batch (`M=0`) or vocabulary (`V=0`) returns the requested zero
+gradients without invoking GEMM. For `grad_bias`, `lm_head_bias_gradient` sums adjacent
+rows in a deterministic pairwise FP32 reduction on device and casts to the bias dtype.
+Bias-only backward records `lm_head_bias_gradient` as the executed kernel in backward
+provenance. `TritonLMHeadOp` uses the same bias reduction and computes `dX` and `dW`
+with `_triton_gemm(..., output_dtype=torch.float32)`, also preserving FP32 `dY` from
+`forward_fp32()`.
+
+`canonical_cuda_lm_head_fp32` and `canonical_row_lm_head` in
+`rl_engine/ops/embedding/canonical_lm_head.py` provide bias-free LM-head projections
+for an active canonical backward session, which reduces weight gradients in logical
+row order across microbatches. The CUDA helper uses the SM90 FP32 forward and backward
+entry points. The row helper accepts backend-specific operators, including the shared
+Triton LM head and deterministic GEMM.
 
 ## Tests
 
 ```bash
-python -m pytest tests/ops/embedding/test_lm_head.py tests/backends/ascend/test_lm_head_ascend.py -v
+python -m pytest -v \
+  tests/ops/embedding/test_lm_head.py \
+  tests/ops/embedding/test_qwen36_lm_head.py \
+  tests/backends/ascend/test_lm_head_ascend.py
 ```
 
 Covers fp32 correctness vs the fixed-K reference, precision-context safety, bf16/fp16
@@ -124,14 +158,25 @@ reference (fp32/bf16/fp16, with and without bias), fp32-formula VJP backward, bi
 batch invariance (batch sizes 1 vs {2,4,16,300}, row positions, multi-tile H=10000,
 repeated runs), and NPU registry dispatch.
 
+The Qwen3.6 suite covers H200 SM90 and Triton forward accuracy and batch invariance,
+large output offsets, FP32 backward precision, empty dimensions, and canonical
+gradient invariance. `benchmarks/operators/embedding/benchmark_qwen36_lm_head.py`
+measures BF16 decode, prefill, and backward latency and GPU memory for full and
+sharded vocabularies on Hopper.
+
 ## Implementation Files
 
 - `rl_engine/reference/embedding/lm_head.py`
 - `rl_engine/backends/cuda/embedding/lm_head.py`
 - `csrc/cuda/embedding/embedding_lm_head_sm90.cu`
+- `rl_engine/backends/shared/triton/embedding/lm_head.py`
 - `rl_engine/backends/ascend/embedding/lm_head.py` — Ascend deterministic op
 - `csrc/ascend/lm_head_ascend.asc` — Ascend C forward kernel
 - `csrc/ascend/npu_module.cpp` — shared pybind entry for `rl_engine._C_npu`
+- `rl_engine/ops/embedding/bias_gradient.py`
+- `rl_engine/ops/embedding/canonical_lm_head.py`
 - `rl_engine/runtime/registry.py`
 - `tests/ops/embedding/test_lm_head.py`
+- `tests/ops/embedding/test_qwen36_lm_head.py`
 - `tests/backends/ascend/test_lm_head_ascend.py`
+- `benchmarks/operators/embedding/benchmark_qwen36_lm_head.py`
