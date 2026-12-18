@@ -34,7 +34,8 @@ budget, so OCR could only review part of it:
 - **Ordinary PR over the limit.** OCR is not run. The workflow posts one comment
   mentioning the author and asking them to split the PR into smaller PRs that can
   be reviewed independently, each within the limit. The maintainer review reminder
-  is not posted. The comment is updated on later pushes and deleted once the PR is
+  is not posted, and a reminder left by an earlier in-limit head is deleted. The
+  comment is updated on later pushes and deleted once the PR is
   within the limit, at which point OCR reviews it normally.
 - **Refactor PR over the limit.** If the PR carries one of the
   `OCR_OVERSIZE_SKIP_LABELS` labels (default `type: refactor`), OCR is skipped
@@ -46,8 +47,11 @@ decision. Adding or removing a label does not start a run; after labeling an
 oversized PR, re-run the OCR job from the Actions UI or push a commit. The check
 reads the current labels, size, head and base from the API rather than the original
 event payload, and OCR reviews that same head against that base, so a re-run
-cannot review an older head than the one it measured. Skipping OCR does
-not imply the PR passed review, and the job does not fail when it skips.
+cannot review an older head than the one it measured. A PR that is a draft at
+that point is skipped, even when the run was started while it was ready. If the API
+does not report the changed-line count, the job fails rather than assuming the PR
+is small. Skipping OCR does not imply the PR passed review, and the job does not
+fail when it skips.
 
 ## Maintainer setup
 
