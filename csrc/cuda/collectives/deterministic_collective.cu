@@ -602,6 +602,38 @@ __global__ void deterministic_reduce_scatter_fast_kernel(
   }
 }
 
+// output = the world_size peers' input_bytes, in rank order (a copy). 16-byte
+// loads when every pointer and the size allow them, else one byte per load.
+__device__ __forceinline__ void copy_rank_ordered(
+    const PeerPointers& peers,
+    int world_size,
+    uint8_t* output,
+    int64_t input_bytes,
+    int64_t first,
+    int64_t stride) {
+  uintptr_t bits = reinterpret_cast<uintptr_t>(output) | static_cast<uintptr_t>(input_bytes);
+  for (int peer = 0; peer < world_size; ++peer) {
+    bits |= reinterpret_cast<uintptr_t>(peers.values[peer]);
+  }
+  if ((bits & 15u) == 0u) {
+    const int64_t input_vectors = input_bytes / 16;
+    const int64_t output_vectors = input_vectors * world_size;
+    for (int64_t index = first; index < output_vectors; index += stride) {
+      const int peer = static_cast<int>(index / input_vectors);
+      const int64_t peer_offset = index - static_cast<int64_t>(peer) * input_vectors;
+      reinterpret_cast<uint4*>(output)[index] =
+          static_cast<const uint4*>(peers.values[peer])[peer_offset];
+    }
+    return;
+  }
+  const int64_t output_bytes = input_bytes * world_size;
+  for (int64_t index = first; index < output_bytes; index += stride) {
+    const int peer = static_cast<int>(index / input_bytes);
+    const int64_t peer_offset = index - static_cast<int64_t>(peer) * input_bytes;
+    output[index] = static_cast<const uint8_t*>(peers.values[peer])[peer_offset];
+  }
+}
+
 __global__ void deterministic_all_gather_fast_kernel(
     PeerPointers peers,
     int world_size,
@@ -614,12 +646,7 @@ __global__ void deterministic_all_gather_fast_kernel(
   }
   __syncthreads();
 
-  const int64_t output_bytes = input_bytes * world_size;
-  for (int64_t index = threadIdx.x; index < output_bytes; index += blockDim.x) {
-    const int peer = static_cast<int>(index / input_bytes);
-    const int64_t peer_offset = index - static_cast<int64_t>(peer) * input_bytes;
-    output[index] = static_cast<const uint8_t*>(peers.values[peer])[peer_offset];
-  }
+  copy_rank_ordered(peers, world_size, output, input_bytes, threadIdx.x, blockDim.x);
   __syncthreads();
 
   if (threadIdx.x == 0) {
@@ -694,6 +721,51 @@ __device__ __forceinline__ T fixed_tree_reduce(
   }
 }
 
+// Four independent FP32 elements per 16-byte load: every component runs the
+// same ordered_add tree as fixed_tree_reduce<float>, so the bytes are those of
+// the scalar path; only the peer reads are wider.
+__device__ __forceinline__ float4 add_f32x4(float4 a, float4 b) {
+  return make_float4(
+      ordered_add(a.x, b.x), ordered_add(a.y, b.y),
+      ordered_add(a.z, b.z), ordered_add(a.w, b.w));
+}
+
+template <int WorldSize>
+__device__ __forceinline__ float4 fixed_tree_reduce_f32x4(
+    const PeerPointers& peers, int64_t index) {
+  const float4 v0 = static_cast<const float4*>(peers.values[0])[index];
+  if constexpr (WorldSize == 1) {
+    return v0;
+  } else {
+    const float4 v1 = static_cast<const float4*>(peers.values[1])[index];
+    const float4 s01 = add_f32x4(v0, v1);
+    if constexpr (WorldSize == 2) {
+      return s01;
+    } else {
+      const float4 v2 = static_cast<const float4*>(peers.values[2])[index];
+      const float4 v3 = static_cast<const float4*>(peers.values[3])[index];
+      const float4 s03 = add_f32x4(s01, add_f32x4(v2, v3));
+      if constexpr (WorldSize == 4) {
+        return s03;
+      } else {
+        const float4 v4 = static_cast<const float4*>(peers.values[4])[index];
+        const float4 v5 = static_cast<const float4*>(peers.values[5])[index];
+        const float4 v6 = static_cast<const float4*>(peers.values[6])[index];
+        const float4 v7 = static_cast<const float4*>(peers.values[7])[index];
+        return add_f32x4(s03, add_f32x4(add_f32x4(v4, v5), add_f32x4(v6, v7)));
+      }
+    }
+  }
+}
+
+__device__ __forceinline__ bool peers_aligned16(const PeerPointers& peers, int world_size) {
+  uintptr_t bits = 0;
+  for (int peer = 0; peer < world_size; ++peer) {
+    bits |= reinterpret_cast<uintptr_t>(peers.values[peer]);
+  }
+  return (bits & 15u) == 0u;
+}
+
 template <typename T, int WorldSize>
 __global__ void deterministic_all_reduce_kernel(
     PeerPointers peers,
@@ -719,6 +791,20 @@ __global__ void deterministic_all_reduce_kernel(
     }
   }
 #endif
+  if constexpr (std::is_same_v<T, float>) {
+    if ((reinterpret_cast<uintptr_t>(output) & 15) == 0 && peers_aligned16(peers, WorldSize)) {
+      const int64_t vectors = element_count / 4;
+      for (int64_t index = thread_index; index < vectors; index += stride) {
+        reinterpret_cast<float4*>(output)[index] =
+            fixed_tree_reduce_f32x4<WorldSize>(peers, index);
+      }
+      for (int64_t index = vectors * 4 + thread_index;
+           index < element_count; index += stride) {
+        output[index] = fixed_tree_reduce<T, WorldSize>(peers, index);
+      }
+      return;
+    }
+  }
   for (int64_t index = thread_index; index < element_count; index += stride) {
     output[index] = fixed_tree_reduce<T, WorldSize>(peers, index);
   }
@@ -978,12 +1064,7 @@ __global__ void deterministic_all_gather_fused_fast_kernel(
   }
   __syncthreads();
 
-  const int64_t output_bytes = input_bytes * world_size;
-  for (int64_t index = threadIdx.x; index < output_bytes; index += blockDim.x) {
-    const int peer = static_cast<int>(index / input_bytes);
-    const int64_t peer_offset = index - static_cast<int64_t>(peer) * input_bytes;
-    output[index] = static_cast<const uint8_t*>(peers.values[peer])[peer_offset];
-  }
+  copy_rank_ordered(peers, world_size, output, input_bytes, threadIdx.x, blockDim.x);
   __syncthreads();
 
   if (threadIdx.x == 0) {
@@ -1039,6 +1120,21 @@ __global__ void deterministic_reduce_scatter_kernel(
     }
   }
 #endif
+  if constexpr (std::is_same_v<T, float>) {
+    if ((reinterpret_cast<uintptr_t>(output) & 15) == 0 && input_offset % 4 == 0 &&
+        peers_aligned16(peers, WorldSize)) {
+      const int64_t vectors = output_element_count / 4;
+      for (int64_t index = thread_index; index < vectors; index += stride) {
+        reinterpret_cast<float4*>(output)[index] =
+            fixed_tree_reduce_f32x4<WorldSize>(peers, input_offset / 4 + index);
+      }
+      for (int64_t index = vectors * 4 + thread_index;
+           index < output_element_count; index += stride) {
+        output[index] = fixed_tree_reduce<T, WorldSize>(peers, input_offset + index);
+      }
+      return;
+    }
+  }
   for (int64_t index = thread_index; index < output_element_count; index += stride) {
     output[index] = fixed_tree_reduce<T, WorldSize>(peers, input_offset + index);
   }
@@ -1142,15 +1238,11 @@ __global__ void deterministic_all_gather_kernel(
     uint8_t* output,
     int64_t input_bytes,
     int64_t world_size) {
-  const int64_t output_bytes = input_bytes * world_size;
   const int64_t thread_index =
       static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-  for (int64_t index = thread_index; index < output_bytes; index += stride) {
-    const int peer = static_cast<int>(index / input_bytes);
-    const int64_t peer_offset = index - static_cast<int64_t>(peer) * input_bytes;
-    output[index] = static_cast<const uint8_t*>(peers.values[peer])[peer_offset];
-  }
+  copy_rank_ordered(
+      peers, static_cast<int>(world_size), output, input_bytes, thread_index, stride);
 }
 
 class DeterministicCollectiveState {

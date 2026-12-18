@@ -39,6 +39,7 @@ def _external_relaxed_math() -> bool:
 def _clear_nvcc_env(monkeypatch) -> None:
     # The build reads these variables; a runner that sets one must not change what a test sees.
     monkeypatch.delenv("KERNEL_ALIGN_USE_FAST_MATH", raising=False)
+    monkeypatch.delenv("RL_KERNEL_H3_STRICT", raising=False)
     for name in _NVCC_ENV:
         monkeypatch.delenv(name, raising=False)
 
@@ -61,6 +62,8 @@ def _load_extension_config(monkeypatch, *, hip: str | None) -> dict[str, Any]:
         monkeypatch.setattr(torch.musa, "is_available", lambda: False)
     monkeypatch.delenv("KERNEL_ALIGN_FORCE_SM90", raising=False)
     monkeypatch.delenv("KERNEL_ALIGN_DET_GEMM_SM90", raising=False)
+    # An exported strict profile rejects fast math, external nvcc flags and ROCm; probe the default.
+    monkeypatch.delenv("RL_KERNEL_H3_STRICT", raising=False)
     if hip is None:
         monkeypatch.delenv("PYTORCH_ROCM_ARCH", raising=False)
         monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
@@ -89,6 +92,23 @@ def test_cuda_build_keeps_existing_ipc_collective(monkeypatch) -> None:
     assert "-DKERNEL_ALIGN_WITH_CUDA" in extension["extra_compile_args"]["cxx"]
     assert "-DKERNEL_ALIGN_WITH_ROCM" not in extension["extra_compile_args"]["cxx"]
     assert "-lcuda" in extension["extra_link_args"]
+
+
+def test_extension_probes_ignore_an_exported_h3_strict_profile(monkeypatch) -> None:
+    monkeypatch.setenv("RL_KERNEL_H3_STRICT", "1")
+    rocm = _load_extension_config(monkeypatch, hip="test")
+    assert "csrc/rocm/collectives/deterministic_collective.hip" in rocm["sources"]
+
+    monkeypatch.setenv("RL_KERNEL_H3_STRICT", "1")
+    monkeypatch.setenv("KERNEL_ALIGN_USE_FAST_MATH", "1")
+    fast = _load_extension_config(monkeypatch, hip=None)
+    assert "--use_fast_math" in fast["extra_compile_args"]["nvcc"]
+
+    monkeypatch.setenv("RL_KERNEL_H3_STRICT", "1")
+    _clear_nvcc_env(monkeypatch)
+    assert "RL_KERNEL_H3_STRICT" not in os.environ
+    default = _load_extension_config(monkeypatch, hip=None)
+    assert "-DRL_KERNEL_H3_STRICT=1" not in default["extra_compile_args"]["nvcc"]
 
 
 def test_force_musa_enables_cross_compile_without_visible_device(monkeypatch) -> None:

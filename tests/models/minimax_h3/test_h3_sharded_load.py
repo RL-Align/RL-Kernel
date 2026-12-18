@@ -48,6 +48,28 @@ def test_cut_shard_is_the_parallel_slicing(tp):
         assert torch.equal(second, par.shard_rows(rows[512:], tp, r))
 
 
+@pytest.mark.parametrize("tp", [1, 2, 4, 8])
+def test_the_adaln_cut_is_the_tp_adaln_shard(tp):
+    """``adaln_rows`` cuts the rows ``tp_adaln_3mod`` runs on (weight rows, bias entries)."""
+
+    from rl_engine.backends.cuda.model_specific.minimax_h3.tp_adaln_projection import (
+        shard_adaln_projection,
+    )
+
+    gen = torch.Generator().manual_seed(tp)
+    weight = torch.randn(18 * 256, 32, generator=gen).bfloat16()  # 3 x 6 x H, H = 256
+    bias = torch.randn(18 * 256, generator=gen).bfloat16()
+    pieces = []
+    for r in range(tp):
+        w_shard, b_shard = shard_adaln_projection(weight, bias, tp, r)
+        assert torch.equal(sl.cut_shard(weight, tuple(weight.shape), "adaln_rows", tp, r), w_shard)
+        assert torch.equal(sl.cut_shard(bias, tuple(bias.shape), "adaln_rows", tp, r), b_shard)
+        pieces.append(w_shard)
+    assert torch.equal(torch.cat(pieces), weight)  # every row once, in rank order
+    with pytest.raises(ValueError, match="chunk boundaries"):  # 18 x 8 rows: not 64 per rank
+        sl.cut_shard(torch.zeros(144, 4), (144, 4), "adaln_rows", 2, 0)
+
+
 def test_cut_shard_refuses_what_the_harness_refuses():
     with pytest.raises(ValueError):
         sl.cut_shard(torch.zeros(12, 4), (12, 4), "rows", 2, 0)  # 12 rows are not 8 units
@@ -80,6 +102,10 @@ def tiny_checkpoint(tmp_path_factory):
 
 @pytest.mark.parametrize("tp", [1, 2, 4, 8])
 def test_loader_matches_from_pretrained(tiny_checkpoint, tp):
+    from rl_engine.backends.cuda.model_specific.minimax_h3.tp_adaln_projection import (
+        shard_adaln_projection,
+    )
+
     root, reference = tiny_checkpoint
     ref = dict(reference.named_parameters())
     for r in range(tp):
@@ -114,6 +140,14 @@ def test_loader_matches_from_pretrained(tiny_checkpoint, tp):
                 "ff.hidden": par.shard_rows(fused[:half], tp, r),
                 "ff.gate": par.shard_rows(fused[half:], tp, r),
                 "ff.net.2.weight": par.shard_cols(full["ff.net.2.weight"], tp, r),
+                **dict(
+                    zip(
+                        ("adaln_proj.linear.weight", "adaln_proj.linear.bias"),
+                        shard_adaln_projection(
+                            full["adaln_proj.linear.weight"], full["adaln_proj.linear.bias"], tp, r
+                        ),
+                    )
+                ),
             }
             assert set(stored["tensors"]) == set(expected)
             for name, shard in stored["tensors"].items():
@@ -133,6 +167,23 @@ def test_a_sharded_model_does_not_run_outside_the_grid(tiny_checkpoint):
     for module in (block.attn.to_q, block.attn.to_out[0], block.ff.net[0].proj, block.ff.net[2]):
         with pytest.raises(RuntimeError, match="parallel_model_execution"):
             module(x)  # refused before any shape check
+    temb = torch.zeros(1, TINY["time_embed_dim"], dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError, match="parallel_model_execution"):
+        block.adaln_proj.linear(temb)  # the AdaLN projection is stored as rows too
+    assert len(block.adaln_proj.linear._forward_pre_hooks) == 1  # weight and bias: one hook
+
+
+def test_the_adaln_projection_is_not_held_in_full(tiny_checkpoint):
+    """Every block's ``adaln_proj.linear`` stays on ``meta``; a rank holds 1/tp of its rows."""
+
+    root, reference = tiny_checkpoint
+    full = reference.transformer_blocks[0].adaln_proj.linear.weight
+    for tp in (1, 2, 4):
+        model = sl.load_sharded_model(root, tp, tp - 1, "cpu")
+        for block in model.transformer_blocks:
+            assert block.adaln_proj.linear.weight.is_meta and block.adaln_proj.linear.bias.is_meta
+            stored = getattr(block, pm.SHARDS_ATTR)["tensors"]["adaln_proj.linear.weight"]
+            assert stored.shape == (full.shape[0] // tp, full.shape[1])
 
 
 def test_a_projection_of_the_wrong_shape_is_refused(tiny_checkpoint, tmp_path):
@@ -153,3 +204,67 @@ def test_a_projection_of_the_wrong_shape_is_refused(tiny_checkpoint, tmp_path):
     save_file(tensors, str(bad / file), metadata={"format": "pt"})
     with pytest.raises(ValueError, match="to_q.weight: checkpoint shape"):
         sl.load_sharded_model(bad, 2, 0, "cpu")
+
+
+@pytest.mark.parametrize("pp", [1, 2])
+def test_the_stages_of_a_pipeline_load_the_whole_model_once(tiny_checkpoint, pp):
+    """Each stage holds its own parameters and shards only; together they are the unsplit load."""
+    from rl_engine.validation.models import h3_pipeline as pipe
+
+    root, reference = tiny_checkpoint
+    ref, seen = dict(reference.named_parameters()), set()
+    whole = sl.load_sharded_model(root, 2, 1, "cpu")
+    for s in range(pp):
+        stage = pipe.StageSpec.make(TINY["num_layers"], pp, s)
+        model = sl.load_sharded_model(root, 2, 1, "cpu", stage=stage)
+        for name, p in model.named_parameters():
+            local = ".".join(name.split(".")[2:])
+            if name.startswith(sl.BLOCKS + ".") and local in sl.UNLOADED:
+                assert p.is_meta, name
+            elif stage.owns_parameter(name):
+                assert torch.equal(p, ref[name]), name
+                assert name not in seen, name
+                seen.add(name)
+            else:
+                assert p.is_meta, name
+        for i, block in enumerate(model.transformer_blocks):
+            if not stage.owns_block(i):
+                assert pm.SHARDS_ATTR not in block.__dict__
+                continue
+            mine = getattr(block, pm.SHARDS_ATTR)["tensors"]
+            for name, t in getattr(whole.transformer_blocks[i], pm.SHARDS_ATTR)["tensors"].items():
+                assert torch.equal(mine[name], t)
+        assert torch.equal(model.rope.inv_freq, reference.rope.inv_freq)  # on every stage
+    expected = {
+        n
+        for n in ref
+        if not (n.startswith(sl.BLOCKS + ".") and ".".join(n.split(".")[2:]) in sl.UNLOADED)
+    }
+    assert seen == expected
+
+
+def test_a_module_of_another_stage_raises_when_called(tiny_checkpoint):
+    """Its parameters are on ``meta``: running it would return a tensor without values."""
+    from rl_engine.validation.models import h3_pipeline as pipe
+
+    root, _ = tiny_checkpoint
+    first, last = (
+        sl.load_sharded_model(root, 1, 0, "cpu", stage=pipe.StageSpec.make(2, 2, s)) for s in (0, 1)
+    )
+    x = torch.zeros(1, 4, TINY["hidden_size"])
+    calls = [
+        lambda: first.proj_out(x),
+        lambda: first.norm_out(x, torch.zeros(1, 128), torch.zeros(4, dtype=torch.long)),
+        lambda: first.transformer_blocks[1](x, None, None, None),
+        lambda: first.transformer_blocks[1].norm1(x),
+        lambda: last.time_embedder(torch.zeros(1, 256)),
+        lambda: last.time_embedder.linear_1(torch.zeros(1, 256)),
+        lambda: last.token_refiner(x),
+        lambda: last.proj_in(torch.zeros(1, 4, 96)),
+    ]
+    for call in calls:
+        with pytest.raises(RuntimeError, match="another pipeline stage"):
+            call()
+    # owned modules, and the parameter-free ones every stage runs, are untouched
+    assert first.proj_in(torch.zeros(1, 4, 96)).shape == (1, 4, TINY["hidden_size"])
+    assert last.rope(torch.zeros(4, 3))[0].shape[0] == 4

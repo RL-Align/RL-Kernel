@@ -96,6 +96,42 @@ class TestCanonicalReduction:
         assert torch.equal(tree_add(parts), full)
         assert torch.equal(par.row_parallel_linear(x, w), full.bfloat16())
 
+    @pytest.mark.parametrize("tp", [1, 2, 4])
+    def test_row_parallel_units_in_one_launch_give_the_loop_bytes(self, monkeypatch, tp):
+        """``base_gemm.unit_gemms`` (one batched launch) against one GEMM per unit."""
+        _triton()
+        from rl_engine.backends.cuda.model_specific.minimax_h3 import base_gemm as bg
+
+        gen = torch.Generator().manual_seed(tp)
+        x = torch.randn(269, 14336 // tp, generator=gen).bfloat16().cuda()
+        w = (torch.randn(5376, 14336 // tp, generator=gen) / 120).bfloat16().cuda()
+        batched = par._units_partial(x, w, tp)
+        monkeypatch.setattr(bg, "BATCHED_UNITS", False)
+        assert torch.equal(batched, par._units_partial(x, w, tp))
+
+    @pytest.mark.parametrize("kernel", ["projection", "fixed"])
+    @pytest.mark.parametrize("tp", [1, 2, 4, 8])
+    def test_column_dx_units_in_one_launch_give_the_loop_bytes(self, monkeypatch, tp, kernel):
+        """``column_dx_partial`` (one batched launch per weight where quack applies) against
+        ``unit_sum(column_dx_pieces(...))`` with one GEMM per unit and weight."""
+        _triton()
+        import functools
+
+        from rl_engine.backends.cuda.model_specific.minimax_h3 import base_gemm as bg
+
+        fn = par.kernel_of(kernel)
+        gen = torch.Generator().manual_seed(tp)
+        n = (14336 if kernel == "fixed" else 5376) // tp
+        grads = [torch.randn(269, n, generator=gen).bfloat16().cuda() for _ in range(2)]
+        weights = [(torch.randn(n, 5376, generator=gen) / 120).bfloat16().cuda() for _ in range(2)]
+        local = par.UNITS // tp
+        if bg.backend() == "quack" and local > 1:  # the batched launch is the path under test
+            assert bg.unit_gemms(grads[0], weights[0], local, b_t=False) is not None
+        got = par.column_dx_partial(grads, weights, local, fn)
+        product = functools.partial(fn, out_dtype=torch.float32)
+        want = par.unit_sum(par.column_dx_pieces(grads, weights, local, product))
+        assert torch.equal(got.view(torch.int32), want.view(torch.int32))
+
     def test_row_parallel_close_to_fp64(self):
         _triton()
         gen = torch.Generator().manual_seed(2)
@@ -163,6 +199,94 @@ class TestCanonicalReduction:
 
 
 @needs_gpu
+def _eager_unit_sum(units):
+    sums = []
+    for unit in units:
+        acc = unit[0]
+        for piece in unit[1:]:
+            acc = acc + piece
+        sums.append(acc)
+    return tree_add(sums)
+
+
+def _fp32_values(shape, generator, device):
+    """FP32 values over a wide exponent range (so sums and casts round), with special values."""
+
+    exponent = torch.randint(-30, 30, shape, generator=generator, device=device).float()
+    t = torch.randn(shape, generator=generator, device=device) * torch.exp2(exponent)
+    flat = t.view(-1)
+    if flat.numel() >= 64:
+        special = torch.tensor(
+            [0.0, -0.0, float("inf"), -float("inf"), float("nan"), 1e-45, 3.4028235e38]
+            + [-3.4028235e38, 1.1754942e-38, 1.0039062, 1.0117188, 3.3895314e38, 65504.0],
+            device=device,
+        )
+        at = torch.randint(0, flat.numel(), (special.numel(),), generator=generator, device=device)
+        flat[at] = special
+    return t
+
+
+def _same_bits(a, b):
+    if a.dtype != b.dtype or a.shape != b.shape:
+        return False
+    if a.dtype == torch.float32:  # an FP32 NaN's payload is not part of the contract
+        return torch.equal(a.isnan(), b.isnan()) and torch.equal(
+            a.nan_to_num(nan=0.0).view(torch.int32), b.nan_to_num(nan=0.0).view(torch.int32)
+        )
+    return torch.equal(a.view(torch.int16), b.view(torch.int16))
+
+
+class TestFusedFP32:
+    """``unit_sum`` / ``scaled_add_cast`` are the eager expressions bit for bit, on the kernel and
+    on the fallback."""
+
+    @needs_gpu
+    @pytest.mark.parametrize("shape", [(1,), (3,), (5, 7), (257, 129), (1031, 64)])
+    @pytest.mark.parametrize("groups", [1, 2, 4, 8])
+    @pytest.mark.parametrize("width", [1, 2, 3, 4])
+    def test_unit_sum_is_the_eager_sum_bitwise(self, shape, groups, width):
+        gen = torch.Generator(device="cuda").manual_seed(groups * 10 + width)
+        units = [[_fp32_values(shape, gen, "cuda") for _ in range(width)] for _ in range(groups)]
+        got = par.unit_sum(units)
+        if groups * width == 1:
+            assert got is units[0][0]
+        else:
+            assert _same_bits(got, _eager_unit_sum(units))
+
+    @needs_gpu
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+    @pytest.mark.parametrize("scale", [2.0, 1.0, 0.3, -1.7, 1e-3])
+    @pytest.mark.parametrize("offset", [0, 1])  # 1: not 16-byte aligned, the scalar path
+    def test_scaled_add_cast_is_the_eager_expression_bitwise(self, dtype, scale, offset):
+        gen = torch.Generator(device="cuda").manual_seed(7)
+        n = 257 * 129
+        base = _fp32_values((n + 1,), gen, "cuda")[offset : offset + n]
+        low = _fp32_values((n + 1,), gen, "cuda")[offset : offset + n]
+        eager = (base + low).to(dtype) if scale == 1.0 else (base + scale * low).to(dtype)
+        assert _same_bits(par.scaled_add_cast(base, low, scale, dtype), eager)
+
+    def test_the_fallback_is_the_eager_expression(self):
+        gen = torch.Generator().manual_seed(3)
+        units = [[_fp32_values((33, 5), gen, "cpu") for _ in range(3)] for _ in range(4)]
+        assert _same_bits(par.unit_sum(units), _eager_unit_sum(units))
+        base, low = units[0][0], units[0][1]
+        got = par.scaled_add_cast(base, low, 2.0, torch.bfloat16)
+        assert _same_bits(got, (base + 2.0 * low).to(torch.bfloat16))
+        # FP64 pieces (a reference run) and other part counts stay on the eager path
+        double = [[t.double() for t in unit] for unit in units]
+        got, want = par.unit_sum(double), _eager_unit_sum(double)
+        assert got.dtype == torch.float64 and torch.equal(got.nan_to_num(), want.nan_to_num())
+
+    def test_unit_sum_refuses_ragged_or_non_power_of_two_units(self):
+        t = torch.zeros(4)
+        with pytest.raises(ValueError):
+            par.unit_sum([[t, t], [t]])
+        with pytest.raises(ValueError):
+            par.unit_sum([[t], [t], [t]])
+        with pytest.raises(ValueError):
+            par.unit_sum([])
+
+
 class TestPackedIO:
     @pytest.mark.parametrize("length", [1, 5, 261])
     def test_scatter_then_gather_is_identity_single_rank(self, length):
@@ -245,6 +369,31 @@ def test_parallel_block_equals_single_gpu_bitwise(tp, cp, sp, length, h3_block_w
             assert torch.equal(
                 r["dw." + name].cpu(), shards[int(r["rank"]) % tp]
             ), f"dW {name} differs between CP ranks"
+
+
+@needs_gpu
+@pytest.mark.parametrize("tp", [pytest.param(2, marks=gpus(2)), pytest.param(4, marks=gpus(4))])
+def test_tp_adaln_gives_every_rank_the_single_gpu_temb_gradient(tp, h3_block_weights_cuda):
+    """With ``tp > 1`` the block's AdaLN table is ``tp_adaln_3mod`` on the rank's rows; a trained
+    time embedder's input gradient is still the single-GPU one, bitwise, on every rank."""
+
+    _triton()
+    ranks = run_world(
+        tp,
+        h3_tp.block_target,
+        {"dummy": torch.zeros(1)},
+        tp=tp,
+        cp=1,
+        backward=True,
+        temb_grad=True,
+    )
+    ref = h3_tp.block_case(
+        h3_block_weights_cuda, h3_tp.Grid(1, 1, 0, 0), backward=True, temb_grad=True
+    )
+    out, _ = _assemble(ranks, tp, 1)
+    assert torch.equal(out.cpu(), ref["out"].cpu())
+    for r in ranks:
+        assert torch.equal(r["dtemb"].cpu(), ref["dtemb"].cpu()), f"rank {int(r['rank'])} d_temb"
 
 
 @needs_gpu
@@ -403,3 +552,125 @@ def test_chained_model_entry_refuses_a_sequence_shorter_than_cp_on_every_rank(ra
             sp=False,
             shard=shard,
         )
+
+
+def _ops_calls(fn) -> dict[str, int]:
+    """How often ``fn`` calls each ``ops.<name>(...)`` (from its syntax tree)."""
+
+    import ast
+    import inspect
+    import textwrap
+
+    calls: dict[str, int] = {}
+    for node in ast.walk(ast.parse(textwrap.dedent(inspect.getsource(fn)))):
+        f = node.func if isinstance(node, ast.Call) else None
+        if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id == "ops":
+            calls[f.attr] = calls.get(f.attr, 0) + 1
+    return calls
+
+
+def _references(source: str) -> set[str]:
+    """Every name the code in ``source`` refers to: names, attributes and imported names (not
+    comments or strings)."""
+
+    import ast
+    import textwrap
+
+    refs: set[str] = set()
+    for node in ast.walk(ast.parse(textwrap.dedent(source))):
+        if isinstance(node, ast.Name):
+            refs.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            refs.add(node.attr)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            refs.update(alias.name.rsplit(".", 1)[-1] for alias in node.names)
+    return refs
+
+
+def test_grid_block_runs_the_qk_norm_and_rope_rows_it_reports():
+    """The grid's ``kernels`` report lists ``CandidateOps``' ``qk_norm`` and ``rope``; the block
+    runs both for Q and K, and no longer the Diffusers rotation.
+
+    A wiring check: the rope row's forward is bitwise ``provider_apply_rotary`` (its parity and
+    backward are pinned in ``tests/ops/rope/test_h3_mm_rope.py``), so a block forward cannot
+    tell the two bindings apart."""
+
+    import inspect
+
+    calls = _ops_calls(h3_tp.run_tp_block_rows)
+    assert calls.get("qk_norm") == 2  # Q and K
+    assert calls.get("rope") == 2  # Q and K
+    assert "provider_apply_rotary" not in _references(inspect.getsource(h3_tp))
+
+
+def test_the_rotation_reference_check_sees_code_not_comments():
+    """The check above fails on the pre-row binding and ignores a comment or string naming it."""
+
+    before = (
+        "from rl_engine.validation.models import h3_provider as prov\n"
+        "q, k = prov.provider_apply_rotary(q, cos, sin), prov.provider_apply_rotary(k, cos, sin)\n"
+    )
+    assert "provider_apply_rotary" in _references(before)
+    assert "provider_apply_rotary" in _references(
+        "from rl_engine.validation.models.h3_provider import provider_apply_rotary\n"
+    )
+    after = (
+        "# bitwise provider_apply_rotary\n"
+        "q = ops.rope(q, cos, sin)\n"
+        "note = 'provider_apply_rotary'\n"
+    )
+    assert "provider_apply_rotary" not in _references(after)
+
+
+class _ProjectionOps:
+    """``ops`` stand-in: records the WS1 projection call."""
+
+    def __init__(self):
+        self.calls = []
+
+    def projection(self, temb, weight, bias):
+        self.calls.append((temb, weight, bias))
+        return ("ws1",)
+
+
+def test_adaln_table_runs_the_ws1_row_on_one_tp_rank():
+    ops = _ProjectionOps()
+    temb, weight, bias = torch.zeros(1, 4), torch.zeros(18 * 64, 4), torch.zeros(18 * 64)
+    assert h3_tp.adaln_table(temb, weight, bias, ops, h3_tp.Grid(1, 2, 0, 1)) == ("ws1",)
+    assert ops.calls == [(temb, weight, bias)]
+
+
+@pytest.mark.parametrize("tp", [2, 4])
+def test_adaln_table_runs_tp_adaln_on_the_rank_rows(monkeypatch, tp):
+    """``tp > 1``: ``tp_adaln_3mod`` on the TP collective, sized by the whole table."""
+
+    from rl_engine.backends.cuda.model_specific.minimax_h3 import tp_adaln_projection as tpa
+
+    made = []
+
+    class FakeOp:
+        def __init__(self, collective, n_total):
+            made.append((collective, n_total))
+
+        def __call__(self, temb, weight, bias):
+            return ("tp", weight.shape[0])
+
+    monkeypatch.setattr(tpa, "H3TPAdaLNProjectionCudaOp", FakeOp)
+    coll = object()
+    grid = h3_tp.Grid(tp, 1, tp - 1, 0, tp_collective=coll)
+    weight, bias = torch.zeros(18 * 64 * 4 // tp, 4), torch.zeros(18 * 64 * 4 // tp)
+    ops = _ProjectionOps()
+    assert h3_tp.adaln_table(torch.zeros(1, 4), weight, bias, ops, grid) == ("tp", weight.shape[0])
+    assert made == [(coll, 18 * 64 * 4)] and not ops.calls
+
+
+def test_adaln_table_refuses_a_trainable_projection_under_tp():
+    """``tp_adaln_3mod`` on the grid computes no weight gradient: refused, not dropped."""
+
+    grid = h3_tp.Grid(2, 1, 0, 0)
+    weight = torch.zeros(18 * 64, 4, requires_grad=True)
+    with pytest.raises(ValueError, match="frozen"):
+        h3_tp.adaln_table(torch.zeros(1, 4), weight, torch.zeros(18 * 64), None, grid)
+    with torch.no_grad(), pytest.raises(Exception) as info:  # no gradient: not refused for that
+        h3_tp.adaln_table(torch.zeros(1, 4), weight, torch.zeros(18 * 64), None, grid)
+    assert "frozen" not in str(info.value)
