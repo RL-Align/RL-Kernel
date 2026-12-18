@@ -179,7 +179,7 @@ The gradient norm is identical in all runs: 0.09988898038864136 / 0.100729569792
 
 Changing TP and EP also changes the number of rollout engines, memory footprint and communication pattern. We track the following metrics alongside numerical consistency.
 
-Performance is measured for M2F-1 over 28 training steps with the first 8 as warmup, on the full DAPO-Math-17k training set with the per-request seed and the deterministic batch order, without raw-data recording. The table gives the mean over the 20 measured steps.
+Performance is measured for M2F-1 over 28 training steps with the first 8 as warmup, on the full DAPO-Math-17k training set with the per-request seed and the deterministic batch order, without raw-data recording. The table gives the mean over the 20 measured steps. These numbers are an unoptimized correctness baseline: vLLM runs in eager mode with prefix caching disabled, the actor update keeps one micro-batch in flight per pipeline stage, and optimizer state is offloaded between phases.
 
 | Metric | M2F-1 |
 | --- | ---: |
@@ -190,8 +190,6 @@ Performance is measured for M2F-1 over 28 training steps with the first 8 as war
 | Peak GPU memory allocated (GiB) | 116.5 |
 
 Rollout throughput is the response tokens of the 20 steps divided by the generation time. Peak GPU memory is the maximum allocated memory over all steps and GPUs. In the step time, generation takes 51.9 %, the actor log-probability pass 5.1 %, the actor update 41.9 % and weight synchronization 1.1 %.
-
-These numbers (5,035 s per step, 81 response tokens/s) are a correctness baseline, not an optimized configuration. The rollout runs vLLM in eager mode with prefix caching disabled; the actor update keeps one micro-batch in flight per pipeline stage, with a micro-batch size of one; and optimizer state is offloaded between phases. We have not yet tuned these settings or compared against a matched native baseline.
 
 Over the 28 training steps of the M2F-1 performance run, the Plugin's receipt verification (`qualification.json`) reports 28 effective updates, 0 mismatched tokens and a mean absolute train–rollout log-probability difference of 0.0.
 
