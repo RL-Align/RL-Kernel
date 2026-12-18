@@ -1092,9 +1092,11 @@ def _strict_logp_vocab_summaries(
     rank with no extra launches.
     """
 
-    dist = _require_distributed_initialized()
-    physical_tp = dist.get_world_size(group=tp_group)
-    physical_rank = dist.get_rank(group=tp_group)
+    physical_rank, physical_tp = 0, 1
+    if tp_group is not None:
+        dist = _require_distributed_initialized()
+        physical_tp = dist.get_world_size(group=tp_group)
+        physical_rank = dist.get_rank(group=tp_group)
     raw_canonical_tp = os.getenv(_STRICT_LOGP_CANONICAL_TP_ENV, "").strip()
     canonical_tp = physical_tp if not raw_canonical_tp else int(raw_canonical_tp)
     if canonical_tp < physical_tp or canonical_tp % physical_tp:
@@ -1328,7 +1330,9 @@ def _strict_logp_from_local_logits_tp_run(
         global_vocab=global_vocab,
         tp_group=tp_group,
     )
-    logp, lse = _merge_tp_local_logp(local_lse, local_target, tp_group=tp_group)
+    logp, lse = _merge_tp_local_logp(
+        local_lse, local_target, tp_group=tp_group, local_only=tp_group is None
+    )
     lead_shape = target_ids.shape
     return logp, lse, target, logits, temp, lead_shape
 
@@ -1390,7 +1394,7 @@ def sm90_deterministic_logp_from_local_logits_tp(
     temperature: Optional[torch.Tensor] = None,
     tp_group: Any,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Merge a deterministic TP LM-head result without recomputing its GEMM."""
+    """Score a deterministic LM-head result, with a missing TP group meaning local vocab."""
 
     if torch.is_grad_enabled() and local_logits.requires_grad:
         return _StrictLocalLogitsTPAutograd.apply(
@@ -1483,7 +1487,9 @@ def sm90_deterministic_top_p_logp_from_local_logits_tp(
         tp_group=tp_group,
         top_p_args=(ids, values, temp),
     )
-    logp, lse = _merge_tp_local_logp(local_lse, local_target, tp_group=tp_group)
+    logp, lse = _merge_tp_local_logp(
+        local_lse, local_target, tp_group=tp_group, local_only=tp_group is None
+    )
     return logp.reshape(target_ids.shape), lse.reshape(target_ids.shape)
 
 
