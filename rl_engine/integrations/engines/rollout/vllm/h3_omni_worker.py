@@ -82,6 +82,7 @@ class H3OmniWorkerExtension:
         transformer_dir: str,
         *,
         strict_boundaries: bool = True,
+        attention: str = "h3_full",
         release_weights: bool = False,
         record_dir: str | None = None,
         record_calls: tuple[int, ...] = (0,),
@@ -89,16 +90,19 @@ class H3OmniWorkerExtension:
     ) -> list[dict[str, Any]]:
         """Bind the H3 rollout DiT on every TP rank, or on none.
 
+        ``attention`` is the actor grid's (``h3_full`` or ``fa4``), so that each DiT call equals
+        the training forward.
+
         ``record_digests`` keeps every DiT call's input and output digests for ``rlk_h3_report``
         (the G3 validation); rollout leaves it off, as each digest copies the tensors to the CPU.
 
         Three phases, each gathered over the TP group before the next starts (so no rank waits on
-        one that failed): (1) checks, a checkpoint preflight and rank 0's record directory: a
-        refusal changes nothing; (2) release of vLLM-Omni's DiT (``release_weights``) and the
-        load of this rank's shards: if a rank fails after a release, every rank's DiT is disabled
-        (``disable_engine_dit``) and the engine must be restarted; without a release nothing
-        changed and a retry is safe; (3) the binding, then request LoRAs are refused (the bound
-        model runs the actor's LoRA only).
+        one that failed): (1) checks (with ``attention="fa4"``, that FA4 resolves), a checkpoint
+        preflight and rank 0's record directory: a refusal changes nothing; (2) release of
+        vLLM-Omni's DiT (``release_weights``) and the load of this rank's shards: if a rank fails
+        after a release, every rank's DiT is disabled (``disable_engine_dit``) and the engine must
+        be restarted; without a release nothing changed and a retry is safe; (3) the binding, then
+        request LoRAs are refused (the bound model runs the actor's LoRA only).
         """
 
         from vllm.distributed.parallel_state import get_tp_group
@@ -118,8 +122,14 @@ class H3OmniWorkerExtension:
             if od_config is not None:
                 reasons += om.check_engine_config(od_config, tp=tp)
             reasons += om.check_process_world(tp)
+            if attention not in om.ROLLOUT_ATTENTIONS:
+                reasons.append(f"attention {attention!r} is not one of {om.ROLLOUT_ATTENTIONS}")
             if reasons:
                 raise RuntimeError("cannot bind the H3 rollout DiT: " + "; ".join(reasons))
+            if attention == "fa4":
+                from rl_engine.backends.cuda.model_specific.minimax_h3 import fa4_attention
+
+                fa4_attention.core()  # raises when FA4 is unavailable, before any release
             _preflight_checkpoint(transformer_dir)
             if record_dir is not None and tp_rank == 0:  # here, so a failure is gathered
                 Path(record_dir).mkdir(parents=True, exist_ok=True)
@@ -198,7 +208,9 @@ class H3OmniWorkerExtension:
         grids: dict[str, Any] = {}
 
         def make_grid() -> None:
-            grids["grid"] = om.tp_grid_from_group(tp_group.device_group, tp_rank, tp)
+            grids["grid"] = om.tp_grid_from_group(
+                tp_group.device_group, tp_rank, tp, attention=attention
+            )
 
         def bind() -> dict[str, Any]:
             binding = om.H3OmniModelBinding(
