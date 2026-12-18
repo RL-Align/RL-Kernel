@@ -13,6 +13,9 @@ the first PR's coverage for operators already on ``main``.
 
 from __future__ import annotations
 
+import math
+import os
+
 import pytest
 import torch
 
@@ -30,11 +33,17 @@ def _hopper_available() -> bool:
 requires_hopper = pytest.mark.skipif(not _hopper_available(), reason="Hopper SM90 required")
 
 
+def _skip_missing_extension(message: str) -> None:
+    if os.environ.get("RL_KERNEL_REQUIRE_EXT") == "1":
+        pytest.fail(message)
+    pytest.skip(message)
+
+
 def _require_extension() -> None:
     from rl_engine.backends.extension import _EXT_AVAILABLE
 
     if not _EXT_AVAILABLE:
-        pytest.skip("the rl_engine CUDA extension is not built on this host")
+        _skip_missing_extension("the rl_engine CUDA extension is not built on this host")
 
 
 def _randn(shape, dtype: torch.dtype, device: torch.device, *, seed: int) -> torch.Tensor:
@@ -86,7 +95,7 @@ def _rms_norm_case(dtype: torch.dtype, pressure: str) -> RegressionCase:
             return RMSNormCudaOp()(x, weight, eps=eps)
         except AssertionError as exc:
             if "unavailable" in str(exc):
-                pytest.skip(str(exc))
+                _skip_missing_extension(str(exc))
             raise
 
     eps = 1.0e-6
@@ -153,7 +162,7 @@ def _partial_rope_candidate(x: torch.Tensor, positions: torch.Tensor, theta: flo
     try:
         op = RoPESM90Op()
     except RuntimeError as exc:
-        pytest.skip(str(exc))
+        _skip_missing_extension(str(exc))
     rotated = op(x[..., :rot_dim].contiguous(), positions, theta=theta)
     return torch.cat((rotated, x[..., rot_dim:]), -1)
 
@@ -258,7 +267,7 @@ def _logp_case(
         try:
             op = FusedLogpGenericOp()
         except RuntimeError as exc:
-            pytest.skip(str(exc))
+            _skip_missing_extension(str(exc))
         return op(logits, token_ids)
 
     return RegressionCase(
@@ -299,15 +308,21 @@ def _embedding_case(dtype: torch.dtype, pressure: str) -> RegressionCase:
         weight = _randn((vocab, hidden), torch.float32, device, seed=41).to(dtype)
     else:
         weight = _randn((vocab, hidden), torch.float32, device, seed=41).to(dtype)
-        token_ids = torch.randint(0, vocab, token_shape, device=device)
+        token_generator = torch.Generator(device=device).manual_seed(42)
+        token_ids = torch.randint(0, vocab, token_shape, generator=token_generator, device=device)
         if pressure == "skewed":
-            # Skew the ids, but keep the largest multiplicity small so this
-            # case stays within tolerance. Duplicate-heavy BF16 accumulation
-            # is tracked separately as a strict xfail (see #1257).
-            token_ids.zero_()
-            flat_ids = token_ids.view(-1)
-            flat_ids[4:] = torch.randint(1, vocab, (flat_ids.numel() - 4,), device=device)
-            token_ids[0, 0] = vocab - 1
+            # Fixed ids: row 0 appears three times and every other row at most
+            # once, keeping multiplicity bounded so this case stays within
+            # tolerance. Duplicate-heavy BF16 accumulation is tracked
+            # separately as a strict xfail (see #1257).
+            token_ids = torch.tensor(
+                [
+                    [vocab - 1, 0, 0, 0, 1, 2, 3, 4],
+                    [5, 6, 7, 8, 9, 10, 11, 12],
+                ],
+                device=device,
+                dtype=torch.long,
+            )
             weight = weight.clone()
             weight[0].zero_()
             weight[1].fill_(1.0e4)
@@ -328,7 +343,7 @@ def _embedding_case(dtype: torch.dtype, pressure: str) -> RegressionCase:
         try:
             op = SM90EmbeddingOp()
         except RuntimeError as exc:
-            pytest.skip(str(exc))
+            _skip_missing_extension(str(exc))
         return op(token_ids, weight)
 
     return RegressionCase(
@@ -385,6 +400,21 @@ def test_partial_rope_edge_regression(dtype, pressure):
     _assert_result(_rope_case(dtype, pressure))
 
 
+@requires_hopper
+def test_partial_rope_empty_input_rejects_unsupported_dtype():
+    _require_extension()
+    from rl_engine.backends.cuda.rope.rope import RoPESM90Op
+
+    try:
+        op = RoPESM90Op()
+    except RuntimeError as exc:
+        _skip_missing_extension(str(exc))
+    x = torch.empty((0, 4, 8, 8), device="cuda", dtype=torch.int64)
+    positions = torch.zeros(8, device="cuda", dtype=torch.long)
+    with pytest.raises(ValueError, match="float32, float64, float16 or bfloat16"):
+        op(x, positions)
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("pressure", PRESSURES)
 def test_selected_logprob_edge_regression(dtype, pressure):
@@ -405,13 +435,47 @@ def test_embedding_edge_regression(dtype, pressure):
     _assert_result(_embedding_case(dtype, pressure))
 
 
+class _EmbeddingDuplicateGradientMismatch(AssertionError):
+    """Finite BF16 duplicate-row gradient mismatch tracked in #1257."""
+
+
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
 @requires_hopper
 @pytest.mark.xfail(
     strict=True,
+    raises=_EmbeddingDuplicateGradientMismatch,
     reason=(
         "BF16 backward accumulates duplicate embedding rows in execution dtype; tracked in #1257"
     ),
 )
 def test_embedding_bf16_duplicate_accumulation_xfail(dtype):
-    _assert_result(_embedding_case(dtype, "duplicate"))
+    result = run_regression_case(_embedding_case(dtype, "duplicate"))
+
+    assert result.accuracy.passed, (
+        f"{result.case_name} accuracy failed: {result.accuracy.detail}; "
+        f"max_abs_error={result.accuracy.max_abs_error}"
+    )
+    assert result.bitwise.passed, (
+        f"{result.case_name} bitwise failed: {result.bitwise.detail}; "
+        f"mismatched_elements={result.bitwise.mismatched_elements}"
+    )
+    assert result.layout is not None and result.layout.passed, (
+        f"{result.case_name} layout invariance failed: "
+        f"{None if result.layout is None else result.layout.detail}"
+    )
+    assert result.gradients is not None
+    assert all(judgement.passed for judgement in result.gradients.bitwise), (
+        f"{result.case_name} gradient repeatability failed: "
+        f"{[judgement.detail for judgement in result.gradients.bitwise]}"
+    )
+    assert len(result.gradients.accuracy) == 1
+    judgement = result.gradients.accuracy[0]
+    if judgement.passed:
+        return
+    assert judgement.judgment == "gradient_accuracy"
+    assert math.isfinite(judgement.max_abs_error)
+    assert "exceeds tolerance" in judgement.detail
+    raise _EmbeddingDuplicateGradientMismatch(
+        f"BF16 duplicate embedding gradient exceeds FP64 tolerance (#1257): "
+        f"{judgement.detail}; max_abs_error={judgement.max_abs_error}"
+    )
