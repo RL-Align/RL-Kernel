@@ -15,7 +15,7 @@ use_fused_kernels: false
 use_mbridge: true
 sequence_parallel: false
 use_distributed_optimizer: false
-param_offload: true
+param_offload: false
 optimizer_offload: true
 override_ddp_config:
   overlap_grad_reduce: false
