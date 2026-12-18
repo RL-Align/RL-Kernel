@@ -232,92 +232,38 @@ compares boundaries, not only logp.
 
 ## H100 results
 
-Measured on two H100 nodes with 4 GPUs each (93.1 GiB per card, sm_90a det_gemm TMA,
+Measured at `dcf4b6634` on two H100 nodes with 4 GPUs each (sm_90a det_gemm TMA,
 torch 2.13.0+cu130, Triton 3.7.1, NCCL 2.29.7). Nodes with 4 GPUs get their own plan
 (`default_cells(world, 4)`): 48 strict cells on 1 node and 40 on 2 nodes. Cells wider
-than 4 ranks span both nodes. The 2-node run loads the 1-node reference files. H100
-bits are their own qualification and are not compared with B200.
+than 4 ranks span both nodes. Both runs use `--routed-ffn 1024`. At the default FFN
+3072, the full 896-expert BF16 bank takes about 59 GB per rank (60.8 GiB TP1 peak on
+B200), which leaves little room on an 80 GB card. The 2-node run loads the 1-node
+reference files. H100 bits are their own qualification and are not compared with B200.
+Results: `results-h100-{1,2}node.json` in the same folder.
 
-There are two rounds. The main one, at `fc8baed2d`, uses the default routed FFN 3072
-(no `--routed-ffn`), so the full 896-expert BF16 bank is loaded on every rank. An
-earlier round at `dcf4b6634` used `--routed-ffn 1024`. Both are bitwise on every
-strict cell. Results: `results-h100-ffn3072-{1,2}node.json` (FFN 3072) and
-`results-h100-{1,2}node.json` (FFN 1024) in the same folder.
+| Nodes | Strict cells | Replica runs | Cells with a group across nodes (TP / CP / EP / PP) | Peak per rank | All bitwise |
+|---|---:|---:|---|---:|---|
+| 1 | 48 | 104 | - | 23.4 GiB | yes |
+| 2 | 40 | 146 | 10 / 6 / 6 / 14 | 23.4 GiB | yes |
 
-| FFN | Nodes | Strict cells | Replica runs | Cells with a group across nodes (TP / CP / EP / PP) | Peak per rank | Matrix time | All bitwise |
-|---:|---|---:|---:|---|---:|---:|---|
-| 3072 | 1 | 48 | 104 | - | 60.15 GiB | 129.5 s | yes |
-| 3072 | 2 | 40 | 146 | 10 / 6 / 6 / 14 | 60.15 GiB | 93.6 s | yes |
-| 1024 | 1 | 48 | 104 | - | 23.4 GiB | 73.9 s | yes |
-| 1024 | 2 | 40 | 146 | 10 / 6 / 6 / 14 | 23.4 GiB | 58.4 s | yes |
+Every strict cell passed its provenance checks, and all 15 rejected layouts were
+rejected on both runs. The test file passes on one H100 (61 tests, none skipped).
 
-In both rounds every strict cell passed its provenance checks, and all 15 rejected
-layouts were rejected on every run. The test file passes on one H100 (61 tests, none
-skipped).
-
-Negative controls at FFN 3072 (all detected or rejected; the FFN 1024 round detects
-the same controls at the same layer, tensor and owner):
+Negative controls (all detected or rejected):
 
 | Nodes | Control | Logp tokens | First drift | Owner |
 |---|---|---:|---|---|
-| 1 | weight bit flip, TP2 x PP2 | 2340 | layer 2 `o_proj.weight_t` | node 0, logical 3 (pp1 tp1) |
-| 1 | NCCL all-reduce, TP4 | 2927 | layer 0 `kda.o_proj_reduced` | node 0 |
-| 1 | PP wire corruption, PP2 | 2385 | layer 2 `attn_res.attn_mix` (hand-off digests differ) | node 0, logical 2 (pp1) |
-| 1 | KDA relay dropped, CP2 | 2146 | layer 0 `kda.recurrence` | node 0, logical 1 (cp1) |
+| 1 | weight bit flip, TP2 x PP2 | 1648 | layer 2 `o_proj.weight_t` | node 0, logical 3 (pp1 tp1) |
+| 1 | NCCL all-reduce, TP4 | 2928 | layer 0 `kda.o_proj_reduced` | node 0 |
+| 1 | PP wire corruption, PP2 | 2375 | layer 2 `attn_res.attn_mix` (hand-off digests differ) | node 0, logical 2 (pp1) |
+| 1 | KDA relay dropped, CP2 | 2152 | layer 0 `kda.recurrence` | node 0, logical 1 (cp1) |
 | 1 | SP reduce-scatter row fault, SP4 | 0 | layer 1 `kda.o_proj_reduced` | node 0, SP rank 3 |
 | 1 | layout disagreement | - | rejected before any data moved | - |
-| 2 | weight bit flip, TP4 x PP2 | 2039 | layer 2 `o_proj.weight_t` | node 1, logical 7 (pp1 tp3) |
-| 2 | NCCL all-reduce, TP8 across nodes | 2922 | layer 0 `kda.o_proj_reduced` | node 0 |
-| 2 | PP wire corruption, TP4 x PP2 (stage boundary = node boundary) | 2385 | layer 2 `attn_res.attn_mix` | node 1, logical 4 (pp1) |
-| 2 | KDA relay dropped, CP4 round-robin over nodes | 2504 | layer 0 `kda.recurrence` | node 1, logical 1 (cp1) |
+| 2 | weight bit flip, TP4 x PP2 | 240 | layer 2 `o_proj.weight_t` | node 1, logical 7 (pp1 tp3) |
+| 2 | NCCL all-reduce, TP8 across nodes | 2910 | layer 0 `kda.o_proj_reduced` | node 0 |
+| 2 | PP wire corruption, TP4 x PP2 (stage boundary = node boundary) | 2375 | layer 2 `attn_res.attn_mix` | node 1, logical 4 (pp1) |
+| 2 | KDA relay dropped, CP4 round-robin over nodes | 2513 | layer 0 `kda.recurrence` | node 1, logical 1 (cp1) |
 | 2 | SP reduce-scatter row fault, SP4 round-robin over nodes | 0 | layer 1 `kda.o_proj_reduced` | node 1, SP rank 3 (physical 5) |
-
-### SM90 strict kernels (H100)
-
-`--dsa sm90_strict --experts sm90mx` replaces the portable DSA and the BF16 reference
-experts with the SM90-only kernels (they refuse every other device before any cell
-runs):
-
-* DSA: Q / KV from #956 `gated_mla_qkv_proj` with a heads-local contract (NoPE, as the
-  strict contract requires); indexer from #957, replicated; top-2048 and the #976 CP
-  merge as on the portable path; per-head FP32 masked softmax in the absorbed latent
-  space. #956's fused `o_proj` is not split consistent over TP (item 31 probe P2), so
-  the latent output is gathered over TP and every rank runs the fused op on all heads:
-  the DSA layer has no TP reduction.
-* Routed experts: item 32's MXFP8 x MXFP4 WGMMA kernel (DSv4 clamp-SwiGLU stand-in, not
-  the item 22 SiTU-GLU kernel). Each EP slice owns its backend (`preexpand=False`).
-
-The plan of this round keeps the cells of this module's chain and drops the SP cells,
-the item 35 cross-check and the SP control (item 35's chain has only the portable DSA).
-It adds `nc_dsa_oproj_bitflip`: one exponent bit of one rank's copy of the replicated
-DSA `o_proj` (layer 3). Measured at `2511ac3ea` on the same two H100 nodes, default
-routed FFN 3072. Results: `results-h100-sm90-{1,2}node.json`.
-
-| Nodes | Strict cells | Replica runs | Cells with a group across nodes (TP / CP / EP / PP) | Peak per rank | Matrix time | All bitwise |
-|---|---:|---:|---|---:|---:|---|
-| 1 | 34 | 68 | - | 22.57 GiB | 48.2 s | yes |
-| 2 | 28 | 88 | 6 / 6 / 6 / 10 | 22.57 GiB | 42.4 s | yes |
-
-Every strict cell passed its provenance checks, all 15 rejected layouts were rejected,
-and the test file passes on one H100 (69 tests, none skipped). Controls (all detected or
-rejected):
-
-| Nodes | Control | Logp tokens | First drift | Owner |
-|---|---|---:|---|---|
-| 1 | weight bit flip, TP2 x PP2 | 2018 | layer 2 `o_proj.weight_t` | node 0, logical 3 |
-| 1 | NCCL all-reduce, TP4 | 2917 | layer 0 `kda.o_proj_reduced` | node 0 |
-| 1 | PP wire corruption, PP2 | 2383 | layer 2 `attn_res.attn_mix` | node 0, logical 2 |
-| 1 | KDA relay dropped, CP2 | 2130 | layer 0 `kda.recurrence` | node 0, logical 1 |
-| 1 | layout disagreement | - | rejected before any data moved | - |
-| 1 | DSA `o_proj` exponent flip, TP2 | 37 | layer 3 `moe.routed_latent_combine` | node 0 |
-| 2 | weight bit flip, TP4 x PP2 | 1358 | layer 2 `o_proj.weight_t` | node 1, logical 7 |
-| 2 | NCCL all-reduce, TP8 across nodes | 2924 | layer 0 `kda.o_proj_reduced` | node 0 |
-| 2 | PP wire corruption, TP4 x PP2 | 2383 | layer 2 `attn_res.attn_mix` | node 1, logical 4 |
-| 2 | KDA relay dropped, CP4 round-robin over nodes | 2509 | layer 0 `kda.recurrence` | node 1, logical 1 |
-| 2 | DSA `o_proj` exponent flip, TP8 across nodes | 32 | layer 3 `moe.routed_latent_combine` | node 0 |
-
-The DSA output is replicated and recorded from TP rank 0, so the flipped rank's drift
-first shows at the next boundary that mixes ranks (the routed-expert combine of layer 3).
 
 ## Not covered
 
@@ -327,8 +273,7 @@ first shows at the next boundary that mixes ranks (the routed-expert combine of 
   MLP.
 * Backward and optimizer steps (items 31/32/33 cover them per axis).
 * Query-sharded CP DSA.
-* The 4-node matrix on H100 (not run: no 4-node H100 allocation). B200 covers 1, 2 and
-  4 nodes.
-* The SP cells with the #956/#957 strict DSA: item 35's SP chain has only the portable
-  DSA. The SM90 round covers every other cell kind on 1 and 2 H100 nodes.
-* The item 22 SiTU-GLU MXFP4 kernel (the `sm90mx` experts are its DSv4 stand-in).
+* The 4-node matrix on H100, and the default routed FFN 3072 on H100.
+* The #956/#957 strict DSA kernels and the SM90 MXFP4 experts inside this chain (the
+  matrix uses the portable DSA path and BF16 reference experts; items 31 and 32 qualify
+  those kernels on H100).

@@ -111,7 +111,7 @@ def consistency(cells: list[dict], env: dict, out: Path) -> None:
             c["sp"],
             c["pp_policy"],
         )
-    rows = sorted(order, key=order.get)
+    rows = sorted(order, key=lambda r: order[r])
     fixtures = list(dict.fromkeys(c["fixture"] for c in strict))
 
     def text(i, j):

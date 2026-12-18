@@ -127,9 +127,14 @@ and labels it that way. The strict SM90 kernels are qualified by the H100
 probe:
 
 ```bash
+KERNEL_ALIGN_DET_GEMM_SM90=1 python setup.py build_ext --inplace  # on the H100
 CUBLAS_WORKSPACE_CONFIG=:16:8 CUBLASLT_WORKSPACE_SIZE=1 \
   python benchmarks/kimi_k31_tp_sm90_probe.py --out probe.json
 ```
+
+`KERNEL_ALIGN_DET_GEMM_SM90=1` defines `RL_KERNEL_ENABLE_SM90`, and with it the
+det_gemm TMA path (`_C.det_gemm_sm90_compiled()`). `KERNEL_ALIGN_FORCE_SM90=1`
+does not define that macro.
 
 | Cell | What it checks | Expected |
 | --- | --- | --- |
@@ -168,4 +173,45 @@ TP > 1 where expected:
 * NCCL and the SGLang reduce order are bitwise only at TP2.
 * The fault localizes to layer 1 `o_proj` on rank TP-1.
 
-The H100 cells are pending (see SM90 Gates).
+## H100 Results
+
+Code: this branch at `3726f6374`, built on the H100 with
+`KERNEL_ALIGN_DET_GEMM_SM90=1`. The environment was torch 2.13.0+cu130,
+CUDA 13.0, NCCL 2.29.7, Triton 3.7.1 and vLLM 0.30.0. These are a separate
+qualification from B200 and are not compared with it bit for bit.
+
+Assets:
+
+* `results-h100-2x4-matrix.json`: the matrix on 2 nodes x 4 H100.
+* `results-h100-2x4-prior-art.json`: strict and the two prior-art cases.
+* `sm90-probe-h100.json`: P1-P5.
+* `tp-matrix-consistency-h100.png` and `tp-matrix-latency-h100.png`.
+
+Results:
+
+* **Tests.** `tests/validation/distributed/test_k31_tp_matrix.py` gives 30
+  passed on 4 H100. The spawn tests use 4 ranks.
+* **Matrix (TP1/TP2/TP4).** TP groups stay inside a node, so TP8 needs an 8-GPU
+  H100 node and is not covered here.
+  * Every strict cell is bitwise equal to strict TP1: 56 in the matrix run and
+    28 in the prior-art run, with DP replicas on both nodes.
+  * The IPC fixed tree equals the software tree in all 14 TP groups. TP3 and
+    TP16 are rejected.
+  * The controls and prior-art cases behave as on B200. NCCL and the SGLang
+    reduce order are bitwise only at TP2, and the vLLM GEMM drifts at the first
+    row-parallel reduce. The fault localizes to layer 1 `o_proj`, owner rank
+    TP-1.
+* **Probe.**
+  * P1: `gated_mla_qkv_proj` is bitwise against the TP1 heads slice at TP2/4/8,
+    and the replicated `q_lora` / `kv` outputs are bitwise.
+  * P3: the indexer is bitwise run to run and query-chunked vs whole.
+  * P4: the sm_90a det_gemm TMA tree is bitwise at TP2/4/8 for every
+    row-parallel op. Without canonical chunking, dense `down_proj`
+    (K = 33792) differs in 2,755,445 of 3,670,016 elements.
+  * P5: cuBLASLt no-split-K drifts, as expected: 1.37M to 2.06M of 3.67M
+    elements, max 0.0156.
+  * **P2 finding.** The fused `gated_mla_output_gate_proj` (#956) is not split
+    consistent. Its TP partials combined by the fixed tree differ from TP1 in
+    1.37M / 1.81M / 2.06M of 3.67M elements at TP2/4/8 (max 2^-9). Row-parallel
+    TP of the MLA output projection must therefore use det_gemm K slices, as this
+    matrix does, not the fused op.
