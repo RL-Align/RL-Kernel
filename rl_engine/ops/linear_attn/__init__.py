@@ -215,7 +215,9 @@ def causal_conv1d_sequence(
         weight.contiguous(),
         None if bias is None else bias.contiguous(),
         conv_state.contiguous(),
-        indices,
+        # The kernels read slot ``i`` at ``indices + i``: a strided view (for
+        # example a column of a scheduler's slot table) would name wrong slots.
+        indices.contiguous(),
         torch.tensor(boundaries, dtype=torch.int64).to(x.device),
         build_tiles(boundaries, x.device),
         activation is not None,
