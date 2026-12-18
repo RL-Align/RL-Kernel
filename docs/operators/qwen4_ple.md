@@ -578,9 +578,9 @@ The comparison checks recorded tensor digests before evaluating accuracy status.
 
 ### Default CUDA arithmetic
 
-The CUDA pipeline uses `wide=True` by default. Select `wide=False` only to
-reproduce the earlier BF16 tree. Both training and rollout must use the
-same profile. The shared fixed-tile FP32 GEMM runs with TF32 disabled, including
+Training via `ple_forward_cuda` and rollout via `PLEDecodePlan` use the same
+FP32 arithmetic. Only private diagnostics can select the legacy BF16 tree.
+The shared fixed-tile FP32 GEMM runs with TF32 disabled, including
 the weight gradient. Its standard autograd wrapper rounds upstream gradients to
 BF16, so this frozen-table path calls the FP32 primitive directly in both directions.
 The gate, convolution and residual arithmetic stay FP32. The normalized convolution
@@ -673,3 +673,33 @@ in the current directory. The backward sweep runs with PLE_SWEEP=1.
 ```bash
 PYTHONPATH=. python docs/operators/evidence/qwen4_ple/h100-wide/compare_forward.py
 ```
+
+### Fixed-layout CUDA graph replay
+
+Construct and warm up `PLEDecodePlan(weights, lengths, heads)` outside capture
+on the capture stream. Keep the plan, weights, frozen table and static input
+storage alive through the last replay. Use one in-flight call per plan. Rebuild
+and recapture when the layout changes. The plan prepares offsets, scratch space
+and the address directory up front. Pinned host shards must be CUDA-mappable.
+A GPU gather reads them on a side stream and rejoins before projection.
+
+Inspect the per-ID CUDA flags (`invalid_ids`) before accepting output or updating
+cache history. Invalid IDs produce zero embeddings and set the corresponding
+flags. The checked eager API still raises synchronously. This inference plan
+covers local placement only. Distributed routing and runtime registration remain
+outside the operator.
+
+### Review validation on H100 PCIe
+
+With PyTorch 2.8.0+cu129, Triton 3.4.0 and the pinned QW4-10 overlay,
+`QW4_10_HANDOFF=1 bash scripts/validate_qwen4_ple_cuda.sh` passed 172 tests.
+Compute Sanitizer reported zero errors across a 128-test subset. All three
+accuracy fixtures passed unchanged thresholds. Separate byte comparisons cover
+prefill versus cached chunks across the 16-token dispatch boundary and graph
+replay across three local placements. Runtime fold lengths and request counts
+avoid compiling a new reduction for each packed shape. Repeat the byte checks
+on each target architecture before deployment.
+
+The early A40 and NVL BF16 tree timings describe the historical implementation.
+Compare optimized FP32 against baseline FP32 within the same GPU and workload.
+The SXM timings are historical measurements, not PCIe replay benchmarks.

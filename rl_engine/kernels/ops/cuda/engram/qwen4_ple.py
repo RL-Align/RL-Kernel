@@ -2,6 +2,8 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 """QW4-11 CUDA components with fixed-order first-order VJPs."""
 
+from itertools import accumulate
+
 import torch
 import torch.nn.functional as F
 from torch import Tensor
@@ -109,16 +111,16 @@ def ple_lookup_cuda(table: Tensor, indices: Tensor) -> Tensor:
         return output
 
 
+def _make_offsets(lengths, device):
+    return torch.tensor(list(accumulate(lengths, initial=0)), device=device, dtype=torch.int64)
+
+
 class _PLEConv(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, weight, state, lengths, dilation, save):
+    def forward(ctx, x, weight, state, lengths, dilation, save, offsets):
         from rl_engine.backends.shared.triton.embedding.qwen4_ple_conv import launch
 
         x, weight, state = (t.contiguous() for t in (x, weight, state))
-        offsets = [0]
-        for count in lengths:
-            offsets.append(offsets[-1] + count)
-        offsets = torch.tensor(offsets, device=x.device, dtype=torch.int64)
         output, new_state, z = launch(x, weight, state, offsets, lengths, dilation, save=save)
         if save:
             ctx.save_for_backward(x, weight, state, offsets, z)
@@ -132,10 +134,10 @@ class _PLEConv(torch.autograd.Function):
         from rl_engine.backends.shared.triton.embedding.qwen4_ple_conv import backward
 
         if dy is None and dstate is None:
-            return (None,) * 6
+            return (None,) * 7
         x, weight, state, offsets, z = ctx.saved_tensors
         grads = backward(x, weight, state, offsets, ctx.lengths, ctx.dilation, z, dy, dstate)
-        return (*grads, None, None, None)
+        return (*grads, None, None, None, None)
 
 
 def _validate_conv_grid(lengths: tuple[int, ...], reach: int) -> None:
@@ -152,6 +154,19 @@ def ple_conv_cuda(
     weight: Tensor,
     lengths: tuple[int, ...],
     *,
+    dilation: int = 3,
+    state: Tensor | None = None,
+) -> tuple[Tensor, Tensor]:
+    """Checked eager convolution. Use PLEDecodePlan for CUDA graph capture."""
+    return _ple_conv_cuda(x, weight, lengths, dilation=dilation, state=state, offsets=None)
+
+
+def _ple_conv_cuda(
+    x: Tensor,
+    weight: Tensor,
+    lengths: tuple[int, ...],
+    *,
+    offsets,
     dilation: int = 3,
     state: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
@@ -188,10 +203,12 @@ def ple_conv_cuda(
     if state.shape != shape or state.dtype != x.dtype or state.device != x.device:
         raise ValueError("state must match request count, history length, dtype/device")
     with torch.cuda.device(x.device):
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError("checked PLE convolution does not support CUDA graph capture")
+        if offsets is None:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("checked PLE convolution does not support CUDA graph capture")
+            offsets = _make_offsets(lengths, x.device)
         save = torch.is_grad_enabled() and any(t.requires_grad for t in (x, weight, state))
-        return _PLEConv.apply(x, weight, state, lengths, dilation, save)
+        return _PLEConv.apply(x, weight, state, lengths, dilation, save, offsets)
 
 
 def _project_frozen(embed, weight):
@@ -313,7 +330,7 @@ class _WideProjection(torch.autograd.Function):
             return None, _wide_weight_grad(dy, embed)
 
 
-def _wide_branch(embed, hidden, weights, lengths, dilation, eps, state, mask):
+def _wide_branch(embed, hidden, weights, lengths, dilation, eps, state, mask, offsets=None):
     # Round the convolution input even for prefill. Otherwise the same row
     # would change precision when it crosses a BF16 cache boundary.
     for t in (weights.conv, state):
@@ -334,10 +351,11 @@ def _wide_branch(embed, hidden, weights, lengths, dilation, eps, state, mask):
     if mask is not None:
         gated = gated * mask[:, None, None]
         norm = norm * mask[:, None, None]
-    out, history = ple_conv_cuda(
+    out, history = _ple_conv_cuda(
         norm.bfloat16().float(),
         weights.conv.float(),
         lengths,
+        offsets=offsets,
         dilation=dilation,
         state=None if state is None else state.float(),
     )
@@ -354,7 +372,33 @@ def ple_forward_cuda(
     eps: float = 1e-6,
     state: Tensor | None = None,
     mask: Tensor | None = None,
-    wide: bool = True,
+) -> tuple[Tensor, Tensor]:
+    """Shared training and inference arithmetic, including the BF16 cache boundary."""
+    return _forward(
+        hidden,
+        indices,
+        weights,
+        lengths,
+        dilation=dilation,
+        eps=eps,
+        state=state,
+        mask=mask,
+        wide=True,
+    )
+
+
+def _forward(
+    hidden: Tensor,
+    indices: Tensor,
+    weights: PLEWeights,
+    lengths: tuple[int, ...],
+    *,
+    dilation: int = 3,
+    eps: float = 1e-6,
+    state: Tensor | None = None,
+    mask: Tensor | None = None,
+    wide: bool,
+    plan=None,
 ) -> tuple[Tensor, Tensor]:
     """BF16 PLE operator from global IDs, with reused deterministic projections.
 
@@ -382,9 +426,11 @@ def ple_forward_cuda(
     if table_dtype != torch.bfloat16:
         raise ValueError("full CUDA PLE requires a BF16 table")
     with torch.cuda.device(hidden.device):
-        if torch.cuda.is_current_stream_capturing():
+        if plan is not None:
+            embed = plan._lookup(indices)
+        elif torch.cuda.is_current_stream_capturing():
             raise RuntimeError("checked PLE forward does not support CUDA graph capture")
-        if isinstance(weights.table, Tensor) and weights.table.device == hidden.device:
+        elif isinstance(weights.table, Tensor) and weights.table.device == hidden.device:
             embed = ple_lookup_cuda(weights.table, indices.to(hidden.device))
         else:
             embed = lookup_rows(weights.table, indices, device=hidden.device)
@@ -411,7 +457,17 @@ def ple_forward_cuda(
             raise ValueError("mask must be bool [T] on the hidden device")
 
         if wide:
-            return _wide_branch(embed, hidden, weights, lengths, dilation, eps, state, mask)
+            return _wide_branch(
+                embed,
+                hidden,
+                weights,
+                lengths,
+                dilation,
+                eps,
+                state,
+                mask,
+                None if plan is None else plan._offsets,
+            )
         if tokens:
             key = _project_frozen(embed, weights.key).reshape_as(hidden)
             value = _project_frozen(embed, weights.value)
@@ -429,3 +485,130 @@ def ple_forward_cuda(
             normalized, weights.conv, lengths, dilation=dilation, state=state
         )
         return hidden + (gated + conv), new_state
+
+
+def _mapped_address(table: Tensor) -> int:
+    """Resolve a pinned allocation through the CUDA driver once, outside capture."""
+    if table.is_cuda:
+        return table.data_ptr()
+    if table.device.type != "cpu" or not table.is_pinned():
+        raise ValueError("decode needs a CUDA or mapped pinned CPU table")
+    import ctypes
+    import sys
+
+    driver = ctypes.WinDLL("nvcuda.dll") if sys.platform == "win32" else ctypes.CDLL("libcuda.so.1")
+    address = ctypes.c_uint64()
+    # CU_POINTER_ATTRIBUTE_DEVICE_POINTER = 3. Registered memory may have
+    # a different device address, so never assume the host pointer is valid.
+    rc = driver.cuPointerGetAttribute(ctypes.byref(address), 3, ctypes.c_uint64(table.data_ptr()))
+    if rc or not address.value:
+        raise ValueError(f"pinned PLE shard is not CUDA mapped (driver status {rc})")
+    return address.value
+
+
+class PLEDecodePlan:
+    """Fixed-layout rollout. Construct and warm up outside capture on the capture stream.
+
+    Keep the plan, table storage and static graph inputs alive and unmodified in
+    shape/placement until the last replay completes. One in-flight call per plan.
+    Check invalid_ids on device or at the scheduler boundary before committing
+    output or history. A bad ID produces a zero embedding and an invalid flag.
+    """
+
+    def __init__(
+        self,
+        weights: PLEWeights,
+        lengths: tuple[int, ...],
+        heads: int,
+        *,
+        dilation: int = 3,
+        eps: float = 1e-6,
+    ):
+        device = weights.key.device
+        if device.type != "cuda" or torch.version.hip:
+            raise ValueError("PLE decode requires NVIDIA CUDA")
+        if (
+            not isinstance(lengths, tuple)
+            or not lengths
+            or any(type(n) is not int or n < 0 for n in lengths)
+            or type(heads) is not int
+            or heads < 1
+            or not 0 < sum(lengths) * heads < 2**31
+        ):
+            raise ValueError("expected a fixed, nonempty packed decode layout")
+        table = weights.table
+        if isinstance(table, PLECheckpointTable):
+            shards, span, rows = table.shards, table.rows_per_shard, table.logical_rows
+        else:
+            if table.ndim != 2:
+                raise ValueError("expected a two-dimensional PLE table")
+            shards, span, rows = (table,), table.shape[0], table.shape[0]
+        width = shards[0].shape[1]
+        if (
+            not rows
+            or not 0 < width <= 4096
+            or any(
+                t.dtype != torch.bfloat16
+                or not t.is_contiguous()
+                or t.device not in (device, torch.device("cpu"))
+                for t in shards
+            )
+        ):
+            raise ValueError("expected contiguous BF16 shards on CPU or the target GPU")
+        self._weights, self._lengths = weights, lengths
+        self._rows, self._span, self._width = rows, span, width
+        self._eps, self._dilation = eps, dilation
+        with torch.cuda.device(device):
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("prepare decode outside capture")
+            self._offsets = _make_offsets(lengths, device)
+            self._ptrs = torch.tensor(
+                [_mapped_address(t) for t in shards], dtype=torch.int64, device=device
+            )
+            self._embed = torch.empty(
+                (sum(lengths), heads * width), device=device, dtype=torch.bfloat16
+            )
+            self._invalid = torch.empty((sum(lengths), heads), device=device, dtype=torch.bool)
+            self._stream = (
+                torch.cuda.Stream(device=device) if any(not t.is_cuda for t in shards) else None
+            )
+
+    def _lookup(self, ids):
+        from rl_engine.backends.shared.triton.embedding.qwen4_ple_lookup import launch_mapped
+
+        if (
+            ids.shape != self._invalid.shape
+            or ids.device != self._embed.device
+            or ids.dtype != torch.int64
+            or not ids.is_contiguous()
+        ):
+            raise ValueError("expected static contiguous CUDA int64 [tokens, heads] IDs")
+        args = (self._ptrs, ids, self._embed, self._invalid, self._rows, self._span, self._width)
+        if self._stream is None:
+            launch_mapped(*args)
+        else:
+            caller = torch.cuda.current_stream()
+            self._stream.wait_stream(caller)
+            with torch.cuda.stream(self._stream):
+                launch_mapped(*args)
+            caller.wait_stream(self._stream)
+        return self._embed
+
+    @torch.no_grad()
+    def __call__(self, hidden, indices, *, state=None, mask=None):
+        """Return residual, new history and per-ID error flags, overwritten on replay."""
+        if hidden.device != self._embed.device:
+            raise ValueError("hidden must be on the plan device")
+        y, h = _forward(
+            hidden,
+            indices,
+            self._weights,
+            self._lengths,
+            dilation=self._dilation,
+            eps=self._eps,
+            state=state,
+            mask=mask,
+            wide=True,
+            plan=self,
+        )
+        return y, h, self._invalid

@@ -84,7 +84,7 @@ def test_cuda_default_profile_is_wide():
 
     from rl_engine.kernels.ops.cuda.engram.qwen4_ple import ple_forward_cuda
 
-    assert signature(ple_forward_cuda).parameters["wide"].default is True
+    assert "wide" not in signature(ple_forward_cuda).parameters
 
 
 @pytest.mark.parametrize("tokens", [0, 1, 31, 32, 33, 65])

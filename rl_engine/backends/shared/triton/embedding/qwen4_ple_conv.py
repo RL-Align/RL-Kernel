@@ -99,7 +99,7 @@ def _input_backward(
     tl.store(DX + (start + p - R) * F + j, acc, (j < F) & (p >= R) & (p < R + count))
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["REQUESTS"])
 def _weight_backward(
     X,
     S,
@@ -110,7 +110,7 @@ def _weight_backward(
     K: tl.constexpr,
     D: tl.constexpr,
     R: tl.constexpr,
-    REQUESTS: tl.constexpr,
+    REQUESTS,
     BLOCK: tl.constexpr,
 ):
     i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)

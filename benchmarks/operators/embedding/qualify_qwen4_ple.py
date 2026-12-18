@@ -15,6 +15,7 @@ import torch.nn.functional as F
 from rl_engine.contracts.numerical import load_contract, resolve_tolerance
 from rl_engine.kernels.ops.cuda.engram.qwen4_ple import (
     ple_conv_cuda,
+    _forward,
     ple_forward_cuda,
     ple_gate_cuda,
     ple_lookup_cuda,
@@ -119,7 +120,7 @@ def qualify(device, tokens, width, seed, compare_tree=False):
 
     gate = ple_gate_cuda if cuda else ple_gate_reference
     conv = ple_conv_cuda if cuda else dilated_conv
-    tree = partial(ple_forward_cuda, wide=False) if cuda else ple_forward
+    tree = partial(_forward, wide=False) if cuda else ple_forward
     digests = {}
 
     def record(name, tensor):

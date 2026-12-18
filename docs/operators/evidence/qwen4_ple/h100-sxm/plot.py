@@ -25,12 +25,17 @@ def plot(phase, rows):
         ):
             heights = []
             for t in ts:
-                values = [
-                    float(r["median_wall_us"]) / 1000
+                group = [
+                    r
                     for r in rows
                     if r["phase"] == phase and int(r["tokens"]) == t and r["implementation"] == key
                 ]
-                assert len(values) == 3
+                seeds = sorted(int(r["seed"]) for r in group)
+                if seeds != [92314, 92315, 92316]:
+                    raise ValueError(
+                        f"{phase} tokens={t} {key} expected unique seeds 92314-92316, got {seeds}"
+                    )
+                values = [float(r["median_wall_us"]) / 1000 for r in group]
                 heights.append(statistics.median(values))
             ax.bar(
                 [x + (j - 1) * 0.25 for x in range(len(ts))],

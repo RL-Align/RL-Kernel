@@ -44,3 +44,30 @@ def launch(table, indices, output):
             *indices.stride(),
             BLOCK=256,
         )
+
+
+@triton.jit
+def _mapped_lookup(PTRS, IDS, OUT, INVALID, ROWS, SPAN, DIM: tl.constexpr, BLOCK: tl.constexpr):
+    # One program per head. Clamp before even loading the pointer directory.
+    i = tl.program_id(0).to(tl.int64)
+    row = tl.load(IDS + i).to(tl.int64)
+    valid = (row >= 0) & (row < ROWS)
+    safe = tl.where(valid, row, 0)
+    addr = tl.load(PTRS + safe // SPAN).to(tl.pointer_type(tl.uint16))
+    col = tl.arange(0, BLOCK)
+    bits = tl.load(addr + (safe % SPAN) * DIM + col, mask=valid & (col < DIM), other=0)
+    tl.store(OUT + i * DIM + col, bits, mask=col < DIM)
+    tl.store(INVALID + i, ~valid)
+
+
+def launch_mapped(ptrs, ids, output, invalid, rows, span, width):
+    _mapped_lookup[(ids.numel(),)](
+        ptrs,
+        ids,
+        triton.reinterpret(output, tl.uint16),
+        invalid,
+        rows,
+        span,
+        width,
+        triton.next_power_of_2(width),
+    )

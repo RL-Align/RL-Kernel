@@ -166,8 +166,8 @@ def _backward_rows(
     tl.store(PNQ + offset, dnq, mask)
 
 
-@triton.jit
-def _fold_norm(P, D, T: tl.constexpr, C: tl.constexpr, H: tl.constexpr, BLOCK: tl.constexpr):
+@triton.jit(do_not_specialize=["T"])
+def _fold_norm(P, D, T, C: tl.constexpr, H: tl.constexpr, BLOCK: tl.constexpr):
     j = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     acc = tl.full((BLOCK,), 0, tl.float32)
     # Fixed left fold in logical token order, no atomics or batch-dependent tree.
@@ -176,14 +176,14 @@ def _fold_norm(P, D, T: tl.constexpr, C: tl.constexpr, H: tl.constexpr, BLOCK: t
     tl.store(D + j, acc, j < C * H)
 
 
-@triton.jit
-def _fold_value(P, D, T: tl.constexpr, C: tl.constexpr, H: tl.constexpr, BLOCK: tl.constexpr):
+@triton.jit(do_not_specialize=["T"])
+def _fold_value(P, D, T, C: tl.constexpr, H: tl.constexpr, BLOCK: tl.constexpr):
     j = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     token, feature = j // H, j % H
     acc = tl.full((BLOCK,), 0, tl.float32)
     for c in range(C):
-        acc = acc + tl.load(P + (token * C + c) * H + feature, j < T * H, 0)
-    tl.store(D + j, acc, j < T * H)
+        acc = acc + tl.load(P + (token * C + c) * H + feature, j < T.to(tl.int64) * H, 0)
+    tl.store(D + j, acc, j < T.to(tl.int64) * H)
 
 
 def backward(inputs, saved, d_gated, d_normalized):

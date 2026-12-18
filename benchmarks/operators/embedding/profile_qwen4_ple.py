@@ -16,6 +16,7 @@ import torch.nn.functional as F
 from benchmarks.operators.embedding.qualify_qwen4_ple import controlled, fixture
 from rl_engine.kernels.ops.cuda.engram.qwen4_ple import (
     ple_conv_cuda,
+    _forward,
     ple_forward_cuda,
     ple_gate_cuda,
     ple_lookup_cuda,
@@ -198,10 +199,10 @@ def profile(t, warmup, samples, trace):
         return x + (g + y), h
 
     full = {
-        "wide": lambda: ple_forward_cuda(x, ids, weights, lengths, state=s, wide=True),
+        "wide": lambda: ple_forward_cuda(x, ids, weights, lengths, state=s),
         "native": lambda: ple_forward(x, ids, weights, lengths, state=s),
         "tree_eager": hybrid,
-        "candidate": lambda: ple_forward_cuda(x, ids, weights, lengths, state=s, wide=False),
+        "candidate": lambda: _forward(x, ids, weights, lengths, state=s, wide=False),
     }
     with torch.no_grad():
         embed = lookup()
