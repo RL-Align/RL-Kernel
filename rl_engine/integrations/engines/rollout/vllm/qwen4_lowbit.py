@@ -5,13 +5,15 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 
 import torch
 
 from rl_engine.contracts.profiles.precision.qwen4 import PrecisionPair
+from rl_engine.integrations.engines.rollout.vllm.qwen4_qsa_capture import observe_qsa
 from rl_engine.integrations.engines.rollout.vllm.sampler import VLLMSharedPrefixSampler
 from rl_engine.models.qwen4.spec import OFFICIAL_FINGERPRINT
-from rl_engine.validation.models.qwen4_lowbit_rollout import RolloutCapture
+from rl_engine.validation.models.qwen4_lowbit_rollout import RolloutCapture, validate_qsa_layer
 
 
 def capture_qwen4_prompt(
@@ -21,11 +23,12 @@ def capture_qwen4_prompt(
     *,
     source_weight_sha256: str | None = None,
     ple_sha256: str | None = None,
+    qsa_layer: int | None = None,
 ) -> RolloutCapture:
     """Score a fixed token sequence, including any replayed completion, as one prompt.
 
-    Supply the observed QW4-05 settings. Only the score mode is read from the
-    engine here. Attach any independently recorded QSA blocks before comparison.
+    Supply the observed QW4-05 settings. The engine must return raw scores.
+    Optionally observe one QSA layer and verify its indexer KV precision.
     """
     ids = list(token_ids)
     vocab_size = OFFICIAL_FINGERPRINT["vocab_size"]
@@ -33,31 +36,39 @@ def capture_qwen4_prompt(
         raise ValueError("expected at least two valid Qwen4 token IDs")
     if precision.backend != "cuda":
         raise ValueError("QW4-67 expects a CUDA rollout profile")
+    if qsa_layer is not None:
+        validate_qsa_layer(qsa_layer)
     # Inspect the effective configuration, including when the engine was injected.
     model_config = sampler.engine.llm_engine.model_config
     if getattr(model_config, "logprobs_mode", None) != "raw_logprobs":
         raise ValueError("configure vLLM with logprobs_mode='raw_logprobs'")
 
-    result = sampler.generate(
-        {"prompt_token_ids": ids.copy()},
-        num_generations=1,
-        sampling_params={
-            "n": 1,
-            "min_tokens": 0,
-            "max_tokens": 1,
-            "temperature": 0.0,
-            "detokenize": False,
-            # Clear incompatible decode settings inherited from the sampler.
-            "stop": None,
-            "trace_decode_token_ids": None,
-            "logprobs": None,
-            "logprob_token_ids": None,
-            "prompt_logprob_token_ids": None,
-            "prompt_logprobs": 0,  # Actual token only, no top-k alternatives.
-            "prompt_logprob_start": 0,
-            "skip_reading_prefix_cache": True,
-        },
+    observer = (
+        nullcontext(None)
+        if qsa_layer is None
+        else observe_qsa(sampler.engine, qsa_layer, len(ids), precision.rollout.qsa_indexer_dtype)
     )
+    with observer as blocks:
+        result = sampler.generate(
+            {"prompt_token_ids": ids.copy()},
+            num_generations=1,
+            sampling_params={
+                "n": 1,
+                "min_tokens": 0,
+                "max_tokens": 1,
+                "temperature": 0.0,
+                "detokenize": False,
+                # Clear incompatible decode settings inherited from the sampler.
+                "stop": None,
+                "trace_decode_token_ids": None,
+                "logprobs": None,
+                "logprob_token_ids": None,
+                "prompt_logprob_token_ids": None,
+                "prompt_logprobs": 0,  # Actual token only, no top-k alternatives.
+                "prompt_logprob_start": 0,
+                "skip_reading_prefix_cache": True,
+            },
+        )
     # The normalized candidate contains completion scores. Only the original
     # RequestOutput has the next-token scores of the fixed input sequence.
     output = result["outputs"][0][0]
@@ -94,6 +105,7 @@ def capture_qwen4_prompt(
         precision=precision,
         token_ids=torch.tensor(ids, dtype=torch.long, device="cpu"),
         logprobs=torch.tensor(scores, dtype=torch.float32, device="cpu"),
+        qsa_blocks=blocks,
         source_weight_sha256=source_weight_sha256,
         ple_sha256=ple_sha256,
     )

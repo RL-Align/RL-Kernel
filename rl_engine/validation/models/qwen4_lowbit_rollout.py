@@ -91,15 +91,20 @@ def _sorted_blocks(ids: Tensor, length: int) -> Tensor:
     return ordered
 
 
+def validate_qsa_layer(layer: int) -> None:
+    """Reject GDN and out-of-range layers before capture or comparison."""
+    if (
+        type(layer) is not int
+        or not 0 <= layer < len(LAYER_TYPES)
+        or LAYER_TYPES[layer] != "full_attention"
+    ):
+        raise ValueError(f"invalid QSA layer {layer!r}")
+
+
 def _compare_blocks(base: RolloutCapture, trial: RolloutCapture) -> dict:
     left, right = base.qsa_blocks or {}, trial.qsa_blocks or {}
     for layer in (*left, *right):
-        if (
-            type(layer) is not int
-            or not 0 <= layer < len(LAYER_TYPES)
-            or LAYER_TYPES[layer] != "full_attention"
-        ):
-            raise ValueError(f"invalid QSA layer {layer!r}")
+        validate_qsa_layer(layer)
     if left.keys() != right.keys() or (
         trial.precision.rollout.qsa_indexer_dtype == "fp8" and not left
     ):

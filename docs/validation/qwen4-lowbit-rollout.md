@@ -85,13 +85,14 @@ from rl_engine.contracts.profiles.precision.qwen4 import PrecisionPair
 from rl_engine.integrations.engines.rollout.vllm.qwen4_lowbit import capture_qwen4_prompt
 
 
-def record(sampler, token_ids, settings, *, parent=None, ple=None):
+def record(sampler, token_ids, settings, *, parent=None, ple=None, qsa_layer=None):
     return capture_qwen4_prompt(
         sampler,
         token_ids,
         PrecisionPair.from_dict(settings),
         source_weight_sha256=parent,
         ple_sha256=ple,
+        qsa_layer=qsa_layer,
     )
 ```
 
@@ -103,10 +104,30 @@ with `T` token IDs and `T - 1` scores. For a prompt of length `P`, the first
 completion score is at index `P - 1`. Use a score mask to select that suffix.
 This measures teacher-forced prefill. It does not exercise incremental decode.
 
-For FP8 indexer comparisons, attach the independently observed QSA blocks
-to each returned capture with `dataclasses.replace(capture, qsa_blocks=blocks)`.
-The public prompt output has no block IDs. Copy the request-local selections
-before vLLM reuses the shared buffer, then align rows by logical position.
+### Observe one QSA layer
+
+For an FP8 indexer comparison, pass `qsa_layer=3` to both calls to `record`
+to observe the first QSA layer. The default `None` leaves the worker untouched.
+Use an idle, dedicated offline vLLM engine with one NVIDIA worker,
+`enforce_eager=True`, no speculative decoding and enough batch capacity
+for the whole prompt. Use at least 2,052 identical tokens to exercise selection
+above the block budget. Set the indexer KV dtype to `bf16` on the reference
+and `fp8` on the trial. Keep the main attention KV recipe fixed.
+
+vLLM's public prompt output omits block IDs. The adapter uses `LLM.apply_model`
+to attach a temporary forward hook to the
+[pinned indexer](https://github.com/vllm-project/vllm/blob/937ab3837e9b19af5e79681c800e3c2edd3920e5/vllm/models/qwen4_exp/nvidia/qsa_indexer.py#L215-L254).
+It checks the resolved indexer dtype and the request and position metadata
+from the private `_metadata()` method. It requires one full prefill invocation.
+It copies the selected IDs to CPU before another layer can overwrite them
+and removes the hook after generation, including on failure.
+The copy synchronizes the worker and transfers about 4 MiB for 2,052 tokens.
+Exclude this diagnostic run from throughput measurements.
+
+For independently captured selections use
+`dataclasses.replace(capture, qsa_blocks=blocks)` on each side. A trace hash
+can confirm that the copied IDs match a recorded selection. Comparing
+membership and order requires the IDs themselves.
 
 ### Verify FP8 checkpoint controls
 
