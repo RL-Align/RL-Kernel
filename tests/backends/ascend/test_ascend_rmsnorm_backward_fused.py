@@ -21,15 +21,17 @@ The suite covers the repository's four judgments separately:
   than relying on ``allclose``.
 
 The fused kernel is reached through the production wrapper
-(``_rms_norm_backward_rows`` / ``_rms_norm_backward``); the portable formula
-stays as the baseline and is asserted bitwise against the fused per-row
-contributions.
+(``_rms_norm_backward_rows`` / ``_rms_norm_backward``); dx and the portable
+FP32 contribution rows are asserted raw-bit identical, and the device fold is
+asserted bitwise equal to ``reduce_rows_fp32(rows)``.
 """
 
 from __future__ import annotations
 
 import pytest
 import torch
+
+from rl_engine.contracts.numerical import load_contract, resolve_tolerance
 
 try:  # torch_npu registers the npu device on import
     import torch_npu  # noqa: F401
@@ -50,6 +52,17 @@ if _HAS_NPU:
     )
 
 _EPS = 1e-6  # task card 02
+_CONTRACT = load_contract()
+
+
+def _contract_tolerance(judgment: str, dtype: torch.dtype) -> tuple[float, float]:
+    """Resolve the reduction tolerance through the shared contract resolver."""
+    spec = resolve_tolerance(_CONTRACT, judgment=judgment, op_class="reduction", dtype=dtype)
+    expected_status = "optional" if dtype is torch.float16 else "applicable"
+    assert spec.status == expected_status, spec
+    assert spec.mode == "tolerance", spec
+    return spec.atol, spec.rtol
+
 
 # Task card 02 target dimensions: text hidden 2048 and QK-Norm head_dim 256.
 _TARGET_SHAPES = (
@@ -67,16 +80,6 @@ _EXTRA_SHAPES = (
     (137, 4095),  # unaligned hidden tail
     (33, 100),  # small unaligned hidden
 )
-# Resolved from rl_engine.contracts.numerical for op_class="reduction".
-_FWD_TOL = {
-    torch.float32: (1e-4, 1e-4),
-    torch.bfloat16: (0.05, 0.02),
-}
-_GRAD_TOL = {
-    torch.float32: (1e-4, 1e-4),
-    torch.bfloat16: (0.1, 0.02),
-}
-_FP16_TOL = (1e-3, 1e-3)  # optional dtype
 
 
 def _make_inputs(rows: int, hidden: int, seed: int):
@@ -141,7 +144,7 @@ def _require_fused_ops():
 @pytest.mark.parametrize("dtype", (torch.float32, torch.bfloat16))
 def test_forward_accuracy_matches_float64(rows, hidden, dtype):
     """forward_accuracy: output vs the independent float64 definition."""
-    atol, rtol = _FWD_TOL[dtype]
+    atol, rtol = _contract_tolerance("forward_accuracy", dtype)
     x_cpu, w_cpu, _ = _make_inputs(rows, hidden, seed=rows * 3 + hidden)
     x_cpu = x_cpu.to(dtype).float()
     w_cpu = w_cpu.to(dtype).float()
@@ -157,7 +160,7 @@ def test_forward_accuracy_matches_float64(rows, hidden, dtype):
     torch.testing.assert_close(actual, expected.float(), atol=atol, rtol=rtol)
 
 
-@pytest.mark.parametrize("hidden", (128, 256, 2048))
+@pytest.mark.parametrize("hidden", (32, 64, 128, 256, 512, 1024, 2048))
 @pytest.mark.parametrize("dtype", (torch.float32, torch.bfloat16, torch.float16))
 @pytest.mark.parametrize("rows", (1, 7, 17))
 def test_forward_fused_rstd_and_output_match_reference_bitwise(hidden, dtype, rows):
@@ -178,12 +181,25 @@ def test_forward_fused_rstd_and_output_match_reference_bitwise(hidden, dtype, ro
     assert _mismatch(y.cpu(), y_ref.cpu()) == 0
 
 
+@pytest.mark.parametrize("hidden", (32, 64, 128, 256, 512, 1024, 2048))
+def test_forward_fused_empty_rows(hidden):
+    """rows=0 returns empty y/rstd without touching the rstd storage."""
+    ext = ascend_rms._npu_ext()
+    x = torch.empty(0, hidden, device="npu")
+    weight = torch.randn(hidden, device="npu")
+    y, rstd = ext.rmsnorm_ascend_forward_fused(x, weight, _EPS)
+    assert y.shape == (0, hidden) and y.dtype == x.dtype
+    assert rstd.shape == (0,) and rstd.dtype == torch.float32
+    y_wrap = RMSNormAscendOp()(x, weight, eps=_EPS)
+    assert y_wrap.shape == (0, hidden)
+
+
 @pytest.mark.parametrize(("rows", "hidden"), _TARGET_SHAPES + _EXTRA_SHAPES)
 @pytest.mark.parametrize("dtype", (torch.float32, torch.bfloat16))
 @pytest.mark.parametrize("seed", (0, 1))
 def test_backward_accuracy_matches_float64(rows, hidden, dtype, seed):
     """gradient_accuracy: dX and dWeight vs the independent float64 VJP."""
-    atol, rtol = _GRAD_TOL[dtype]
+    atol, rtol = _contract_tolerance("gradient_accuracy", dtype)
     x_cpu, w_cpu, dy_cpu = _make_inputs(rows, hidden, seed)
     # The op consumes dtype-quantized inputs, so the reference must too.
     x_cpu = x_cpu.to(dtype).float()
@@ -205,7 +221,7 @@ def test_backward_accuracy_matches_float64(rows, hidden, dtype, seed):
 def test_backward_zero_and_large_finite_values(dtype):
     """Card 02: zero rows and small/large finite values stay accurate."""
     rows, hidden = 8, 2048
-    atol, rtol = _GRAD_TOL[dtype]
+    atol, rtol = _contract_tolerance("gradient_accuracy", dtype)
     gen = torch.Generator().manual_seed(20261206)
     x_cpu = torch.randn(rows, hidden, generator=gen)
     x_cpu[0].zero_()
@@ -264,7 +280,7 @@ def test_backward_epsilon_sweep(hidden, eps):
     assert _mismatch(fused_rstd.cpu(), rstd.cpu()) == 0
     dx, dw = _rms_norm_backward(x, weight, fused_rstd, dy)
 
-    atol, rtol = _GRAD_TOL[torch.float32]
+    atol, rtol = _contract_tolerance("gradient_accuracy", torch.float32)
     torch.testing.assert_close(dx.cpu(), dx_ref.float(), atol=atol, rtol=rtol)
     torch.testing.assert_close(dw.cpu(), dw_ref.float(), atol=atol, rtol=rtol)
 
@@ -431,6 +447,44 @@ def test_backward_rows_keep_the_portable_baseline(dtype):
     assert _mismatch(fused_rows, portable_rows) == 0
 
 
+@pytest.mark.parametrize("hidden", (32, 100, 256, 512, 2048, 4095, 5120, 12288, 16384))
+@pytest.mark.parametrize("dtype", (torch.float32, torch.bfloat16, torch.float16))
+def test_backward_dx_and_rows_match_portable_vjp_bitwise(hidden, dtype):
+    """dx, rows and the folded dWeight equal the portable VJP on raw bits."""
+    rows = 5
+    x_cpu, w_cpu, dy_cpu = _make_inputs(rows, hidden, seed=rows * 13 + hidden)
+    x = x_cpu.to("npu", dtype)
+    weight = w_cpu.to("npu", dtype)
+    dy = dy_cpu.to("npu", dtype)
+    rstd = _fixed_rstd(x.float(), _EPS)
+    ext = ascend_rms._npu_ext()
+
+    dx_fused, dw_fused = _rms_norm_backward(x, weight, rstd, dy)
+    dx_rows, rows_fused = _rms_norm_backward_rows(x, weight, rstd, dy)
+    dx_kernel, rows_kernel = ext.rmsnorm_ascend_backward(x, weight, rstd, dy)
+    dx_portable, rows_portable = ascend_rms._rms_norm_backward_rows_portable(x, weight, rstd, dy)
+
+    assert _mismatch(dx_fused, dx_portable) == 0
+    assert _mismatch(dx_rows, dx_portable) == 0
+    assert _mismatch(dx_kernel, dx_portable) == 0
+    assert _mismatch(rows_fused, rows_portable) == 0
+    assert _mismatch(rows_kernel, rows_portable) == 0
+    assert _mismatch(dw_fused, ascend_rms._rows_to_weight(rows_portable, weight)) == 0
+
+
+def test_fixed_rstd_zero_rows_and_zero_width():
+    """M=0 is an empty rstd; zero-width hidden is rejected explicitly."""
+    hidden = 2048
+    z = torch.zeros(0, hidden, device="npu")
+    rstd = _fixed_rstd(z, _EPS)
+    assert rstd.shape == (0,) and rstd.dtype == torch.float32
+    for shape in ((0, 0), (2, 0)):
+        with pytest.raises(ValueError, match="non-empty last dimension"):
+            _fixed_rstd(torch.zeros(shape, device="npu"), _EPS)
+    with pytest.raises(ValueError, match="non-empty last dimension"):
+        RMSNormAscendOp()(torch.zeros(2, 0, device="npu"), torch.zeros(0, device="npu"), eps=_EPS)
+
+
 def test_backward_empty_and_invalid_inputs():
     """Card 02: empty input works; invalid shapes raise explicitly."""
     hidden = 2048
@@ -447,6 +501,50 @@ def test_backward_empty_and_invalid_inputs():
     with pytest.raises(RuntimeError):
         _C_npu_backward(z, weight[:-1], rstd, z)
 
+    ext = ascend_rms._npu_ext()
+    w0 = torch.zeros(0, device="npu")
+    z0 = torch.zeros(2, 0, device="npu")
+    r0 = torch.zeros(0, device="npu")
+    with pytest.raises(RuntimeError, match="hidden size must be positive"):
+        ext.rmsnorm_ascend_forward_fused(z0, w0, _EPS)
+    with pytest.raises(RuntimeError, match="hidden size must be positive"):
+        ext.rmsnorm_ascend_backward(z0, w0, r0, z0)
+    with pytest.raises(RuntimeError, match="hidden size must be positive"):
+        ext.rmsnorm_ascend_backward_fused(z0, w0, r0, z0)
+    with pytest.raises(ValueError, match="row reduction requires a non-empty"):
+        _rms_norm_backward_rows(z0, w0, r0, z0)
+    with pytest.raises(ValueError, match="row reduction requires a non-empty"):
+        _rms_norm_backward(z0, w0, r0, z0)
+
+
+@pytest.mark.parametrize("is_fused", (False, True))
+def test_extension_rejects_invalid_arguments(is_fused):
+    """Weight/rstd shape, dtype and device mismatches raise from the extension."""
+    ext = ascend_rms._npu_ext()
+    x = torch.randn(4, 256, device="npu")
+    weight = torch.randn(256, device="npu")
+    rstd = _fixed_rstd(x, _EPS)
+    dy = torch.randn_like(x)
+    bad_cases = (
+        (torch.randn(128, device="npu"), rstd),
+        (torch.randn(256, device="npu", dtype=torch.bfloat16), rstd),
+        (torch.randn(256), rstd),
+        (weight, rstd[:2]),
+    )
+    for bad_weight, bad_rstd in bad_cases:
+        with pytest.raises(RuntimeError):
+            if is_fused:
+                ext.rmsnorm_ascend_backward_fused(x, bad_weight, bad_rstd, dy)
+            else:
+                ext.rmsnorm_ascend_backward(x, bad_weight, bad_rstd, dy)
+    with pytest.raises(RuntimeError):
+        ext.rmsnorm_ascend_forward_fused(x, torch.randn(128, device="npu"), _EPS)
+    with pytest.raises(RuntimeError):
+        w_bf16 = torch.randn(256, device="npu", dtype=torch.bfloat16)
+        ext.rmsnorm_ascend_forward_fused(x, w_bf16, _EPS)
+    with pytest.raises(RuntimeError):
+        ext.rmsnorm_ascend_forward_fused(x, torch.randn(256), _EPS)
+
 
 def _C_npu_backward(x, weight, rstd, dy):
     from rl_engine import _C_npu
@@ -457,7 +555,7 @@ def _C_npu_backward(x, weight, rstd, dy):
 def test_backward_fp16_optional_accuracy():
     """fp16 is optional in the contract; report it separately, no relaxing."""
     rows, hidden = 128, 2048
-    atol, rtol = _FP16_TOL
+    atol, rtol = _contract_tolerance("gradient_accuracy", torch.float16)
     x_cpu, w_cpu, dy_cpu = _make_inputs(rows, hidden, seed=41)
     x_cpu = x_cpu.to(torch.float16).float()
     w_cpu = w_cpu.to(torch.float16).float()
@@ -495,6 +593,50 @@ def test_fused_ops_are_selected_for_target_shapes():
 def test_fused_backward_budget_mirrors_kernel_limit(dtype, hidden, fits):
     elem_bytes = 4 if dtype == torch.float32 else 2
     assert ascend_rms._fold_ub_fits(hidden, elem_bytes) is fits
+
+
+@pytest.mark.parametrize(
+    ("dtype", "hidden"),
+    [
+        (torch.bfloat16, 180224),
+        (torch.float32, 260096),
+    ],
+)
+def test_fused_backward_accepted_ub_boundary_runs(dtype, hidden):
+    """The accepted UB plan limit actually launches and matches the baseline."""
+    elem_bytes = 4 if dtype == torch.float32 else 2
+    assert ascend_rms._fold_ub_fits(hidden, elem_bytes)
+    gen = torch.Generator().manual_seed(hidden)
+    x = torch.randn(1, hidden, generator=gen).to(dtype).to("npu")
+    weight = torch.randn(hidden, generator=gen).to(dtype).to("npu")
+    dy = torch.randn(1, hidden, generator=gen).to(dtype).to("npu")
+    rstd = _fixed_rstd(x.float(), _EPS)
+    assert ascend_rms._fused_backward_ready(x, weight, rstd, dy)
+
+    dx, dw = _rms_norm_backward(x, weight, rstd, dy)
+    dx_portable, rows_portable = ascend_rms._rms_norm_backward_rows_portable(x, weight, rstd, dy)
+    assert _mismatch(dx, dx_portable) == 0
+    assert _mismatch(dw, ascend_rms._rows_to_weight(rows_portable, weight)) == 0
+
+
+@pytest.mark.parametrize(
+    ("dtype", "hidden"),
+    [
+        (torch.bfloat16, 180225),
+        (torch.float32, 260097),
+    ],
+)
+def test_fused_backward_rejects_over_ub_budget_directly(dtype, hidden):
+    """The extension rejects limit+1 before launching any kernel."""
+    elem_bytes = 4 if dtype == torch.float32 else 2
+    assert not ascend_rms._fold_ub_fits(hidden, elem_bytes)
+    ext = ascend_rms._npu_ext()
+    x = torch.randn(1, hidden, device="npu", dtype=dtype)
+    weight = torch.randn(hidden, device="npu", dtype=dtype)
+    dy = torch.randn_like(x)
+    rstd = _fixed_rstd(x.float(), _EPS)
+    with pytest.raises(RuntimeError, match="UB budget exceeded"):
+        ext.rmsnorm_ascend_backward_fused(x, weight, rstd, dy)
 
 
 @pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float32))
@@ -548,15 +690,23 @@ def test_double_backward_keeps_dy_and_x_dependencies():
     weight = w_cpu.to("npu").requires_grad_(True)
     dy = dy_cpu.to("npu").requires_grad_(True)
     y = RMSNormAscendOp()(x, weight, eps=_EPS)
-    _, dw = torch.autograd.grad(y, (x, weight), dy, create_graph=True)
-    grad_dy, grad_x = torch.autograd.grad(dw.sum(), (dy, x))
+    dx, dw = torch.autograd.grad(y, (x, weight), dy, create_graph=True)
+    grad_dy_w, grad_x_w = torch.autograd.grad(dw.sum(), (dy, x), retain_graph=True)
+    grad_dy_x, grad_x_x, grad_w_x = torch.autograd.grad(dx.sum(), (dy, x, weight))
 
     y_ref = NativeRMSNormOp()(x, weight, eps=_EPS)
-    _, dw_ref = torch.autograd.grad(y_ref, (x, weight), dy, create_graph=True)
-    grad_dy_ref, grad_x_ref = torch.autograd.grad(dw_ref.sum(), (dy, x))
+    dx_ref, dw_ref = torch.autograd.grad(y_ref, (x, weight), dy, create_graph=True)
+    grad_dy_w_ref, grad_x_w_ref = torch.autograd.grad(dw_ref.sum(), (dy, x), retain_graph=True)
+    grad_dy_x_ref, grad_x_x_ref, grad_w_x_ref = torch.autograd.grad(dx_ref.sum(), (dy, x, weight))
 
-    torch.testing.assert_close(grad_dy, grad_dy_ref, atol=1e-5, rtol=1e-5)
-    torch.testing.assert_close(grad_x, grad_x_ref, atol=1e-5, rtol=1e-5)
+    for actual, expected in (
+        (grad_dy_w, grad_dy_w_ref),
+        (grad_x_w, grad_x_w_ref),
+        (grad_dy_x, grad_dy_x_ref),
+        (grad_x_x, grad_x_x_ref),
+        (grad_w_x, grad_w_x_ref),
+    ):
+        torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
 
 
 def test_backward_helpers_keep_graph_when_grad_enabled():
@@ -582,7 +732,7 @@ def test_backward_helpers_keep_graph_when_grad_enabled():
 def test_backward_needs_input_grad_combinations(need_x, need_weight, dtype):
     """dx-only and dW-only paths match the independent float64 VJP."""
     rows, hidden = 32, 2048
-    atol, rtol = _GRAD_TOL[dtype]
+    atol, rtol = _contract_tolerance("gradient_accuracy", dtype)
     x_cpu, w_cpu, dy_cpu = _make_inputs(rows, hidden, seed=17)
     x_cpu = x_cpu.to(dtype).float()
     w_cpu = w_cpu.to(dtype).float()
