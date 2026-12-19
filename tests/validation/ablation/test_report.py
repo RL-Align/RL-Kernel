@@ -10,11 +10,20 @@ import hashlib
 import json
 import math
 import shutil
+from pathlib import Path
 from typing import Any, Mapping, Optional
 
 import pytest
 import torch
 
+from rl_engine.validation.ablation import (
+    DEFAULT_QUALITY_METRIC,
+    MATRIX_CONFIG_SCHEMA_VERSION,
+    PARETO_REPORT_JSON_FILENAME,
+    PARETO_REPORT_MARKDOWN_FILENAME,
+    PARETO_REPORT_SCHEMA_VERSION,
+    load_ablation_matrix_config,
+)
 from rl_engine.validation.ablation.__main__ import main as cli_main
 from rl_engine.validation.ablation.fixed_input import (
     FixedInputManifest,
@@ -53,6 +62,9 @@ from rl_engine.validation.cross_config.schema import (
     ScoreSide,
     SemanticIdentitySpec,
 )
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+MATRIX_CONFIG_PATH = REPO_ROOT / "configs" / "ablations" / "qwen3_8b_dense_matrix.json"
 
 
 class _StaticReadbackScorer(BaseCaseScorer):
@@ -939,7 +951,7 @@ def test_report_treats_unreadable_attempt_as_missing(tmp_path):
     assert strict_row.status == "missing"
 
 
-def test_cli_all_five_subcommands(tmp_path, monkeypatch, capsys):
+def test_cli_all_six_subcommands(tmp_path, monkeypatch, capsys):
     ckpt = tmp_path / "dummy-ckpt"
     ckpt.mkdir()
     (ckpt / "config.json").write_text(json.dumps({"vocab_size": 64}), encoding="utf-8")
@@ -1038,6 +1050,36 @@ def test_cli_all_five_subcommands(tmp_path, monkeypatch, capsys):
     assert (out_dir / "matrix_report.json").is_file()
     assert (out_dir / "matrix_report.md").is_file()
 
+    pareto_out_dir = tmp_path / "pareto-out"
+    assert (
+        cli_main(
+            [
+                "pareto",
+                str(root_a),
+                "cli-exp",
+                "--output-dir",
+                str(pareto_out_dir),
+            ]
+        )
+        == 0
+    )
+    pareto_stdout = capsys.readouterr().out
+    assert "# Pareto cost-quality report: cli-exp" in pareto_stdout
+    assert "| case_id | category | present |" in pareto_stdout
+    pareto_json_path = pareto_out_dir / PARETO_REPORT_JSON_FILENAME
+    pareto_markdown_path = pareto_out_dir / PARETO_REPORT_MARKDOWN_FILENAME
+    assert pareto_json_path.is_file()
+    assert pareto_markdown_path.is_file()
+    pareto_payload = json.loads(pareto_json_path.read_text(encoding="utf-8"))
+    assert pareto_payload["schema_version"] == PARETO_REPORT_SCHEMA_VERSION
+    assert pareto_payload["experiment_id"] == "cli-exp"
+    assert pareto_payload["quality_metric"] == DEFAULT_QUALITY_METRIC
+    pareto_rows = pareto_payload["rows"]
+    assert [row["case_id"] for row in pareto_rows] == ["native", "strict"]
+    assert all(row["excluded_reason"] is None for row in pareto_rows)
+    assert any(row["pareto_optimal"] is True for row in pareto_rows)
+    assert "| case_id | category | present |" in pareto_markdown_path.read_text(encoding="utf-8")
+
     assert (
         cli_main(
             [
@@ -1079,6 +1121,140 @@ def test_cli_all_five_subcommands(tmp_path, monkeypatch, capsys):
     smoke_out = capsys.readouterr().out
     assert "Fixed-input ablation report" in smoke_out
     assert '"kind": "synthetic_smoke"' in smoke_out
+
+    smoke_store_root = tmp_path / "cli-smoke" / "run-a"
+    smoke_store = ArtifactStore(smoke_store_root)
+    smoke_attempts = sorted(
+        path
+        for path in (smoke_store.experiment_dir("fixed-input-smoke") / "cases").glob("*/*")
+        if (path / "actual.json").is_file()
+    )
+    assert smoke_attempts
+    for attempt in smoke_attempts:
+        actual_path = attempt / "actual.json"
+        actual_payload = json.loads(actual_path.read_text(encoding="utf-8"))
+        actual_payload.pop("cost", None)
+        actual_path.write_text(
+            json.dumps(actual_payload, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        _reseal_attempt(attempt)
+    assert cli_main(["pareto", str(smoke_store_root), "fixed-input-smoke"]) == 1
+    no_cost_pareto_out = capsys.readouterr().out
+    assert "# Pareto cost-quality report: fixed-input-smoke" in no_cost_pareto_out
+    assert "cost_missing" in no_cost_pareto_out
+
+    matrix_root = tmp_path / "cli-matrix"
+    assert (
+        cli_main(
+            [
+                "dump",
+                "--root",
+                str(matrix_root),
+                "--experiment-id",
+                "cli-matrix-exp",
+                "--checkpoint",
+                str(ckpt),
+                "--samples",
+                str(samples_path),
+                "--digest-mode",
+                "fast_manifest",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    matrix_config_payload = json.loads(MATRIX_CONFIG_PATH.read_text(encoding="utf-8"))
+    assert matrix_config_payload["schema_version"] == MATRIX_CONFIG_SCHEMA_VERSION
+    expected_matrix_cases = load_ablation_matrix_config(MATRIX_CONFIG_PATH)
+    assert len(expected_matrix_cases) == 10
+    assert (
+        cli_main(
+            [
+                "run",
+                "--root",
+                str(matrix_root),
+                "--experiment-id",
+                "cli-matrix-exp",
+                "--engine",
+                "reference",
+                "--checkpoint",
+                str(ckpt),
+                "--dtype",
+                "float32",
+                "--matrix-config",
+                str(MATRIX_CONFIG_PATH),
+            ]
+        )
+        == 0
+    )
+    matrix_run_out = json.loads(capsys.readouterr().out)
+    assert [entry["case_id"] for entry in matrix_run_out["cases"]] == [
+        case.case_id for case in expected_matrix_cases
+    ]
+    matrix_store = ArtifactStore(matrix_root)
+    native_attempt = matrix_store.completed_attempt("cli-matrix-exp", "native")
+    assert native_attempt is not None
+    native_actual = json.loads((native_attempt / "actual.json").read_text(encoding="utf-8"))
+    cost = native_actual["cost"]
+    assert cost["schema_version"] == "ablation.cost.v1"
+    assert cost["measurement"] == "runner_wall_clock"
+    for key in ("rollout_ms", "training_ms"):
+        assert isinstance(cost[key], float)
+        assert math.isfinite(cost[key])
+        assert cost[key] >= 0.0
+
+    matrix_pareto_out_dir = tmp_path / "matrix-pareto-out"
+    assert (
+        cli_main(
+            [
+                "pareto",
+                str(matrix_root),
+                "cli-matrix-exp",
+                "--output-dir",
+                str(matrix_pareto_out_dir),
+            ]
+        )
+        == 0
+    )
+    matrix_pareto_stdout = capsys.readouterr().out
+    assert "| case_id | category | present |" in matrix_pareto_stdout
+    matrix_pareto_json = json.loads(
+        (matrix_pareto_out_dir / PARETO_REPORT_JSON_FILENAME).read_text(encoding="utf-8")
+    )
+    assert matrix_pareto_json["schema_version"] == PARETO_REPORT_SCHEMA_VERSION
+    assert matrix_pareto_json["experiment_id"] == "cli-matrix-exp"
+    assert len(matrix_pareto_json["rows"]) == 10
+    assert all(row["excluded_reason"] is None for row in matrix_pareto_json["rows"])
+    assert any(row["pareto_optimal"] is True for row in matrix_pareto_json["rows"])
+    assert (matrix_pareto_out_dir / PARETO_REPORT_MARKDOWN_FILENAME).is_file()
+
+    for extra_flags in (
+        ["--granularity", "group"],
+        ["--no-g5"],
+        ["--cases", "native"],
+    ):
+        with pytest.raises(SystemExit) as excinfo:
+            cli_main(
+                [
+                    "run",
+                    "--root",
+                    str(matrix_root),
+                    "--experiment-id",
+                    "cli-matrix-exp",
+                    "--engine",
+                    "reference",
+                    "--checkpoint",
+                    str(ckpt),
+                    "--dtype",
+                    "float32",
+                    "--matrix-config",
+                    str(MATRIX_CONFIG_PATH),
+                    *extra_flags,
+                ]
+            )
+        assert excinfo.value.code == 2
+        assert "--matrix-config cannot be combined with" in capsys.readouterr().err
 
 
 def test_cli_rejects_invalid_flags_and_missing_reference_checkpoint(tmp_path):
@@ -1173,6 +1349,17 @@ def test_cli_rejects_invalid_flags_and_missing_reference_checkpoint(tmp_path):
                 "neg-exp",
                 "--cases",
                 "native,strict",
+            ]
+        )
+
+    with pytest.raises(SystemExit):
+        cli_main(
+            [
+                "pareto",
+                str(root),
+                "neg-exp",
+                "--quality-metric",
+                "accuracy",
             ]
         )
 
