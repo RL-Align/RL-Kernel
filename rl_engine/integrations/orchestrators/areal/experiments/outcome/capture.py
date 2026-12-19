@@ -73,6 +73,16 @@ KEPT_METRICS = {
     "same_version_mismatch": "compute_logp/consistency/same_version_mismatch_tokens",
     "stale_tokens": "compute_logp/consistency/n_stale_tokens",
     "stale_mismatch": "compute_logp/consistency/stale_mismatch_tokens",
+    # Task 13 (AReaL#3 log_rollout_train_consistency_stats): importance-ratio deviations on
+    # disjoint token sets, reported side by side (never subtracted in the reports).
+    "same_version_ratio_abs_dev": (
+        "compute_logp/consistency/same_version_importance_ratio_abs_dev/avg"
+    ),
+    "same_version_ratio_abs_dev_max": (
+        "compute_logp/consistency/same_version_importance_ratio_abs_dev/max"
+    ),
+    "stale_ratio_abs_dev": "compute_logp/consistency/stale_importance_ratio_abs_dev/avg",
+    "stale_ratio_abs_dev_max": "compute_logp/consistency/stale_importance_ratio_abs_dev/max",
 }
 
 

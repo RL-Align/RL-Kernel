@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import copy
+import csv
 import importlib.util
 import json
 
@@ -205,3 +206,36 @@ def test_write_report_outputs(view, tmp_path):
     if has_mpl:
         assert (tmp_path / "figures" / f"heldout_{view.primary}.png").stat().st_size > 0
         assert (tmp_path / "figures" / "training.png").is_file()
+
+
+def test_per_step_csv_carries_task13_ratio_fields(view, tmp_path):
+    """per_step.csv reports same-version and stale ratio deviations from the steps."""
+
+    record = _record(view, "b0", "B0", [0.2] + [0.6] * 6)
+    n = len(record["steps"])
+    for i, step in enumerate(record["steps"]):
+        step["same_version_ratio_abs_dev"] = 0.05 * (i + 1)
+        step["stale_ratio_abs_dev"] = 0.30 - 0.01 * i
+    built = report.build_report([record], view)
+    report.write_report(built, view, tmp_path, figures=False)
+    with (tmp_path / "per_step.csv").open(newline="", encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+    assert len(rows) == n
+    for i, row in enumerate(rows):
+        assert float(row["same_version_ratio_abs_dev"]) == pytest.approx(0.05 * (i + 1))
+        assert float(row["stale_ratio_abs_dev"]) == pytest.approx(0.30 - 0.01 * i)
+
+
+def test_per_step_csv_ratio_fields_stay_empty_without_task13(view, tmp_path):
+    """Backward compatibility: steps without the ratio keys get empty cells, not errors."""
+
+    record = _record(view, "b0", "B0", [0.2] + [0.6] * 6)
+    built = report.build_report([record], view)
+    report.write_report(built, view, tmp_path, figures=False)
+    with (tmp_path / "per_step.csv").open(newline="", encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+    assert rows
+    for row in rows:
+        assert row["same_version_ratio_abs_dev"] == ""
+        assert row["stale_ratio_abs_dev"] == ""
+        assert float(row["train_reward"]) == pytest.approx(0.1)

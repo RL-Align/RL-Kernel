@@ -22,7 +22,7 @@ functions (`experiments/protocol.py`: `arm_overrides`, `target_from_b0`,
 | `matching.py` | two runs differ only in their arm: run spec, AReaL config, revisions, data manifest and code fingerprints compared key by key, grouped by the protocol's `controls.matched` |
 | `consistency_gate.py` | same-version consistency of a run; the strict arm's zero-mismatch gate |
 | `pilot_a.py` | one pilot-a arm (task 18): matched-controls preflight against B0, `run_arm`, then the gate and the matched check of the launched run |
-| `pilot_a_report.py` | pilot-a report: B0 vs B1 curves, time-to-target, step-time breakdown, realized staleness, consistency, ratio-decomposition fields (task 13), the partial pilot-decision row |
+| `pilot_a_report.py` | pilot-a report: B0 vs B1 curves, time-to-target, step-time breakdown, realized staleness, consistency, task 13's `same_version_ratio_abs_dev` / `stale_ratio_abs_dev` side by side (never subtracted), the partial pilot-decision row |
 
 `run_arm` needs the prototype launcher (`launch`, `run_trainer`, `worker` under
 `rl_engine/integrations/orchestrators/areal/`, hihaluemen/RL-Kernel#1) on the import path
@@ -97,4 +97,14 @@ python -m rl_engine.integrations.orchestrators.areal.experiments.outcome.pilot_a
   Published results carry no `launch/readback/`; `--readback-summary consistency.json`
   re-checks with the summary recorded where the run ran.
 - **Decision row**: B1's row only, marked provisional; the decision table needs pilot b's B2
-  (task 19). The ratio-decomposition fields stay empty until task 13 adds them to the stats.
+  (task 19).
+- **Ratio decomposition (task 13)**: `same_version_ratio_abs_dev` and `stale_ratio_abs_dev`
+  are wired through capture and reported side by side, never subtracted: they cover disjoint
+  token sets and the stale metric can be smaller than the same-version one. Under Strict
+  (`B1`), `same_version_ratio_abs_dev` is 0 and the stale metric is pure policy lag; under
+  Native (`B0`), it mixes policy lag with numerical mismatch. The `native` launch strategy in
+  consistency mode `off` does not install RL-Kernel worker entrypoints or `sitecustomize`
+  (`NativeHookInjection` leaves workers native), so it relies on upstream AReaL#3
+  (`log_rollout_train_consistency_stats`); runs launched through RL-Kernel worker entrypoints
+  (`install_from_config`, across `off`, `observe` and `strict`) attach the compatibility
+  fallback automatically.

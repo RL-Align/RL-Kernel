@@ -18,6 +18,7 @@ from rl_engine.integrations.orchestrators.areal.experiments.outcome.protocol_vie
 pytestmark = pytest.mark.unit
 
 ROUND1 = Path(__file__).parent / "fixtures" / "round1"
+SEED3 = Path(__file__).parent / "fixtures" / "pilot_a_seed3"
 
 
 @pytest.fixture(scope="module")
@@ -143,7 +144,7 @@ def test_time_to_target_breakdown_and_partial_decision(view, tmp_path):
         expected = "no_gain"
     assert row["provisional_outcome"] == expected
     assert pilot["arms"]["B1"]["consistency"]["verdict"] == "PASS"
-    assert pilot["arms"]["B1"]["ratio_decomposition"]["status"] == "pending task 13"
+    assert pilot["arms"]["B1"]["ratio_decomposition"]["status"] == "absent"
 
 
 def test_slower_strict_arm_is_not_faster_in_time(view, tmp_path):
@@ -207,6 +208,9 @@ def test_round1_fixtures_through_capture(view, tmp_path):
     assert any("nonfinite_tokens not measured" in p for p in gate["problems"])
     assert "B1 same-version zero-mismatch gate: FAIL" in pilot["problems"]
     assert pilot["arms"]["B0"]["consistency"]["same_version_mismatch_rate"] > 0.5
+    ratio = {a: pilot["arms"][a]["ratio_decomposition"] for a in ("B0", "B1")}
+    assert all(r["status"] == "absent" for r in ratio.values())
+    assert ratio["B0"]["regime"] == R.REGIME_NATIVE and ratio["B1"]["regime"] == R.REGIME_STRICT
     lag0 = {a: pilot["arms"][a]["realized_staleness"]["lag0_fraction"] for a in ("B0", "B1")}
     assert 0.35 < lag0["B0"] < 0.45 and 0.35 < lag0["B1"] < 0.45
     # no evaluations in the fixtures: no target, no decision
@@ -247,3 +251,77 @@ def test_write_and_cli(view, tmp_path):
         assert (out / name).is_file(), name  # fmt: skip
     header = (out / "pilot_a_curves.csv").read_text().splitlines()[0]
     assert "generated_tokens" in header and "gpu_hours" in header and "wall_clock_h" in header
+
+
+def test_ratio_decomposition_measured_b0_vs_b1(view, tmp_path):
+    """Task 13 measured: exact means and steps, distinct regimes, side-by-side rendering."""
+
+    b0, b1 = _pair(view)
+    for step in b0["steps"]:  # native: the stale metric can be smaller than same-version
+        step["same_version_ratio_abs_dev"] = 0.4
+        step["stale_ratio_abs_dev"] = 0.2
+    for step in b1["steps"]:  # strict: same-version is 0, stale is pure policy lag
+        step["same_version_ratio_abs_dev"] = 0.0
+        step["stale_ratio_abs_dev"] = 0.2
+    r0, r1 = R.ratio_decomposition(b0), R.ratio_decomposition(b1)
+    n = len(b0["steps"])
+    assert r0["status"] == r1["status"] == "measured"
+    assert r0["same_version_ratio_abs_dev"] == {"mean": pytest.approx(0.4), "steps": n}
+    assert r0["stale_ratio_abs_dev"] == {"mean": pytest.approx(0.2), "steps": n}
+    assert r1["same_version_ratio_abs_dev"]["mean"] == pytest.approx(0.0)
+    assert r1["stale_ratio_abs_dev"]["mean"] == pytest.approx(0.2)
+    assert r1["stale_ratio_abs_dev"]["steps"] == n
+    assert r0["regime"] == R.REGIME_NATIVE and r1["regime"] == R.REGIME_STRICT
+
+    pilot = R.build_pilot_report([b0, b1], view, run_dirs=_dirs(tmp_path, b0, b1))
+    section = R.render_markdown(pilot, view).split("## Ratio decomposition (task 13)", 1)[1]
+    assert (
+        "| arm | regime | same-version ratio dev | same-version steps | stale ratio dev "
+        "| stale steps | status |" in section
+    )
+    assert "never subtracted" in section and "disjoint token sets" in section
+    assert "pure policy lag" in section
+    assert "mixes policy lag with numerical mismatch" in section
+    # stale < same-version is rendered as-is: no stale-minus-same-version subtraction.
+    assert f"| B0 | {R.REGIME_NATIVE} | 0.400 | {n} | 0.200 | {n} | measured |" in section
+    assert f"| B1 | {R.REGIME_STRICT} | 0.000 | {n} | 0.200 | {n} | measured |" in section
+
+
+def test_ratio_decomposition_partial_when_stale_is_absent(view):
+    """All tokens same-version: the stale metric is never logged, so status is partial."""
+
+    b1 = _record(view, "pilot_a-B1-s1", "B1", B1_SCORES, step_s=12.7, rollout_s=5.5,
+                 lag0=1.0, mismatch_rate=0.0)  # fmt: skip
+    for step in b1["steps"]:
+        step["same_version_ratio_abs_dev"] = 0.0
+    ratio = R.ratio_decomposition(b1)
+    assert ratio["status"] == "partial"
+    n = len(b1["steps"])
+    assert ratio["same_version_ratio_abs_dev"] == {"mean": pytest.approx(0.0), "steps": n}
+    assert ratio["stale_ratio_abs_dev"] == {"mean": None, "steps": 0}
+    assert ratio["regime"] == R.REGIME_STRICT
+
+
+def test_ratio_regime_covers_arms():
+    assert R.ratio_decomposition({"arm": "b1", "steps": []})["regime"] == R.REGIME_STRICT
+    assert R.ratio_decomposition({"arm": "B2", "steps": []})["regime"] == R.REGIME_RELAXED
+    assert R.ratio_decomposition({"arm": "B0", "steps": []})["regime"] == R.REGIME_NATIVE
+    assert (
+        R.ratio_decomposition({"arm": "B0+", "steps": []})["regime"] == R.REGIME_NATIVE_CORRECTION
+    )
+    assert R.ratio_decomposition({"arm": "B9", "steps": []})["regime"] == R.REGIME_UNKNOWN
+    assert R.ratio_decomposition({"steps": []})["regime"] == R.REGIME_UNKNOWN
+    assert R.ratio_decomposition({"steps": []})["status"] == "absent"
+
+
+def test_ratio_decomposition_absent_on_old_fixtures(tmp_path):
+    """Seed-3 pilot-a fixtures predate task 13: absent, no exception."""
+
+    for run_name in ("pilot_a-B0-s3", "pilot_a-B1-s3"):
+        run = tmp_path / run_name
+        (run / "launch").mkdir(parents=True)
+        shutil.copy(SEED3 / run_name / "stats.jsonl", run / "launch" / "stats.jsonl")
+        ratio = R.ratio_decomposition(capture.capture(run))
+        assert ratio["status"] == "absent"
+        assert ratio["same_version_ratio_abs_dev"] == {"mean": None, "steps": 0}
+        assert ratio["stale_ratio_abs_dev"] == {"mean": None, "steps": 0}

@@ -19,6 +19,12 @@ Decision rules come from the task 16 protocol and its functions
         --runs <run dir or run_record.json> [...] --out <report dir> [--protocol <yaml>]
 
 Writes ``report.json``, ``REPORT.md``, ``per_eval.csv``, ``per_step.csv`` and ``figures/``.
+
+``configs/integrations/orchestrators/areal/protocol_v0.yaml`` (``reporting.per_step``) stays
+frozen at ``v0.1.0`` with the legacy placeholder names (``ratio_deviation_numeric``,
+``ratio_deviation_policy_lag``), which ``report.py`` and ``pilot_a_report.py`` expose as
+``same_version_ratio_abs_dev`` and ``stale_ratio_abs_dev`` so Native runs are not misread
+as pure policy lag.
 """
 
 from __future__ import annotations
@@ -47,7 +53,7 @@ ARM_ORDER = ("B0", "B0+", "B2", "B1")
 STEADY_SKIP = 1  # the first update carries one-off costs
 BOOTSTRAP_SAMPLES = 2000
 STALENESS_CONFOUND = 0.10  # protocol controls.realized_staleness.confound_flag_lag0_fraction_diff
-# protocol reporting.per_step -> run_record step field (None: not measured yet)
+# protocol reporting.per_step -> run_record step field (missing keys stay empty)
 PER_STEP_FIELDS = {
     "train_reward": "reward",
     "entropy": "entropy",
@@ -55,8 +61,8 @@ PER_STEP_FIELDS = {
     "clip_fraction": "clip_ratio",
     "behavior_weight_clamp_fraction": "behave_filtered_ratio",
     "same_version_mismatch_rate": "same_version_mismatch_rate",
-    "ratio_deviation_numeric": None,  # task 13
-    "ratio_deviation_policy_lag": None,  # task 13
+    "same_version_ratio_abs_dev": "same_version_ratio_abs_dev",
+    "stale_ratio_abs_dev": "stale_ratio_abs_dev",
 }
 PER_STEP_TIMES = {
     "rollout_time": "rollout",
@@ -614,7 +620,7 @@ def per_eval_rows(records: Mapping[str, Mapping[str, Any]]) -> list[dict[str, An
 
 
 def per_step_rows(records: Mapping[str, Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Protocol ``reporting.per_step`` (task 13 fields stay empty until it lands)."""
+    """Protocol ``reporting.per_step``."""
 
     rows = []
     for run_id, record in records.items():
@@ -625,7 +631,7 @@ def per_step_rows(records: Mapping[str, Mapping[str, Any]]) -> list[dict[str, An
                 "updates": step["updates"],
             }
             for name, key in PER_STEP_FIELDS.items():
-                row[name] = step.get(key) if key else None
+                row[name] = step.get(key)
             row["step_time"] = step["duration_s"] - step.get("excluded_s", 0.0)
             for name, key in PER_STEP_TIMES.items():
                 row[name] = step.get("timeperf", {}).get(key)
