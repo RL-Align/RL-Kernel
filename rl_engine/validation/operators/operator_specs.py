@@ -22,6 +22,8 @@ class OperatorSpec:
     gold_method: str
     candidate_paths: dict[str, str]
     grad_input_names: tuple[str, ...] = ()
+    grad_output_mode: str = "unit"
+    gold_grad_dtype: torch.dtype | None = None
 
 
 def _load_object(path: str) -> Any:
@@ -236,6 +238,26 @@ OP_SPECS = {
         },
         grad_input_names=("gate", "up"),
     ),
+    "mot_swiglu_mlp": OperatorSpec(
+        name="mot_swiglu_mlp",
+        op_class="reduction",
+        gold_path="rl_engine.reference.ffn.mot_swiglu_mlp.NativeMotSwiGLUMLPOp",
+        gold_method="forward_fp64",
+        candidate_paths={
+            "cuda": "rl_engine.backends.cuda.ffn.mot_swiglu_mlp.MotSwiGLUMLPCudaOp",
+            "cuda-sm90": "rl_engine.backends.cuda.ffn.mot_swiglu_mlp.MotSwiGLUMLPSm90Op",
+            "pytorch": "rl_engine.reference.ffn.mot_swiglu_mlp.NativeMotSwiGLUMLPOp",
+        },
+        grad_input_names=(
+            "x",
+            "und_gate_up_weight",
+            "und_down_weight",
+            "gen_gate_up_weight",
+            "gen_down_weight",
+        ),
+        grad_output_mode="token_mean",
+        gold_grad_dtype=torch.float64,
+    ),
     "final_logit_softcap": OperatorSpec(
         name="final_logit_softcap",
         op_class="elementwise",
@@ -365,6 +387,8 @@ def make_operator_case(
         inputs=make_operator_inputs(args.op, args, dtype, device),
         gold_fn=gold_fn,
         grad_input_names=spec.grad_input_names,
+        grad_output_mode=spec.grad_output_mode,
+        gold_grad_dtype=spec.gold_grad_dtype,
     )
 
 
