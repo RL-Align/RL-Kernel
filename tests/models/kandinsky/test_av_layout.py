@@ -12,11 +12,16 @@ from rl_engine.models.kandinsky.av_layout import (
     AUDIO_CHANNELS,
     AUDIO_LENGTH,
     AUDIO_SHAPE,
+    KANDINSKY_LITE_AUDIO_CHANNEL_LAST_SHAPE,
+    KANDINSKY_LITE_AUDIO_SPEC,
+    KANDINSKY_LITE_VIDEO_SPEC,
     VIDEO_LATENT_CHANNELS,
     VIDEO_LATENT_SHAPE,
     VIDEO_PATCH_DIM,
     VIDEO_PATCH_SIZE,
     VIDEO_PATCH_TOKENS,
+    AudioLayoutSpec,
+    VideoPatchSpec,
     audio_channel_first_indices,
     audio_channel_first_to_last,
     audio_channel_last_indices,
@@ -44,21 +49,21 @@ def _audio_latents() -> torch.Tensor:
 
 def test_video_patch_pack_shapes_and_round_trip():
     video = _video_latents()
-    tokens = video_patch_pack(video)
+    tokens = video_patch_pack(video, spec=KANDINSKY_LITE_VIDEO_SPEC)
     assert tokens.shape == (1, VIDEO_PATCH_TOKENS, VIDEO_PATCH_DIM)
-    reconstructed = video_patch_unpack(tokens, VIDEO_LATENT_SHAPE)
+    reconstructed = video_patch_unpack(tokens, VIDEO_LATENT_SHAPE, spec=KANDINSKY_LITE_VIDEO_SPEC)
     assert reconstructed.shape == video.shape
     assert torch.equal(reconstructed, video)
 
     # Reversed dtype and non-trivial batch of the same geometry.
     bf16 = torch.randn(2, VIDEO_LATENT_CHANNELS, 2, 4, 6, dtype=torch.bfloat16)
-    packed = video_patch_pack(bf16, patch_size=VIDEO_PATCH_SIZE)
+    packed = video_patch_pack(bf16, spec=KANDINSKY_LITE_VIDEO_SPEC)
     assert packed.shape == (2, 2 * 2 * 3, VIDEO_LATENT_CHANNELS * 4)
-    assert torch.equal(video_patch_unpack(packed, bf16.shape), bf16)
+    assert torch.equal(video_patch_unpack(packed, bf16.shape, spec=KANDINSKY_LITE_VIDEO_SPEC), bf16)
 
 
 def test_video_patch_integer_index_fixture_boundaries():
-    indices = video_patch_pack_indices()
+    indices = video_patch_pack_indices(VIDEO_LATENT_SHAPE, spec=KANDINSKY_LITE_VIDEO_SPEC)
     assert indices.shape == (1, VIDEO_PATCH_TOKENS, VIDEO_PATCH_DIM)
     assert indices.dtype == torch.int64
     assert int(indices[0, 0, 0]) == 0
@@ -76,12 +81,12 @@ def test_video_patch_integer_index_fixture_boundaries():
     video = _video_latents()
     assert torch.equal(
         video.reshape(-1)[indices],
-        video_patch_pack(video),
+        video_patch_pack(video, spec=KANDINSKY_LITE_VIDEO_SPEC),
     )
 
 
 def test_video_swapped_time_width_axes_fail_index_fixture_even_if_reversible():
-    canonical = video_patch_pack_indices()
+    canonical = video_patch_pack_indices(VIDEO_LATENT_SHAPE, spec=KANDINSKY_LITE_VIDEO_SPEC)
     tokens = canonical.reshape(
         1,
         VIDEO_LATENT_SHAPE[2],
@@ -101,19 +106,24 @@ def test_video_swapped_time_width_axes_fail_index_fixture_even_if_reversible():
 
 def test_audio_channel_layout_round_trip():
     audio = _audio_latents()
-    channel_last = audio_channel_first_to_last(audio)
+    channel_last = audio_channel_first_to_last(audio, spec=KANDINSKY_LITE_AUDIO_SPEC)
     assert channel_last.shape == (AUDIO_SHAPE[0], AUDIO_LENGTH, AUDIO_CHANNELS)
     assert channel_last.is_contiguous()
-    assert torch.equal(audio_channel_last_to_first(channel_last), audio)
+    assert torch.equal(
+        audio_channel_last_to_first(channel_last, spec=KANDINSKY_LITE_AUDIO_SPEC), audio
+    )
 
     channel_last_bf16 = torch.randn(2, AUDIO_CHANNELS, 7, dtype=torch.bfloat16)
-    converted = audio_channel_first_to_last(channel_last_bf16)
+    converted = audio_channel_first_to_last(channel_last_bf16, spec=KANDINSKY_LITE_AUDIO_SPEC)
     assert converted.shape == (2, 7, AUDIO_CHANNELS)
-    assert torch.equal(audio_channel_last_to_first(converted), channel_last_bf16)
+    assert torch.equal(
+        audio_channel_last_to_first(converted, spec=KANDINSKY_LITE_AUDIO_SPEC),
+        channel_last_bf16,
+    )
 
 
 def test_audio_integer_index_fixture_boundaries_and_swap_sensitivity():
-    indices = audio_channel_last_indices()
+    indices = audio_channel_last_indices(AUDIO_SHAPE, spec=KANDINSKY_LITE_AUDIO_SPEC)
     assert indices.shape == (1, AUDIO_LENGTH, AUDIO_CHANNELS)
     assert indices.dtype == torch.int64
     audio = _audio_latents()
@@ -124,15 +134,17 @@ def test_audio_integer_index_fixture_boundaries_and_swap_sensitivity():
     assert int(indices[0, -1, -1]) == indices.numel() - 1
     assert torch.equal(
         audio.reshape(-1)[indices],
-        audio_channel_first_to_last(audio),
+        audio_channel_first_to_last(audio, spec=KANDINSKY_LITE_AUDIO_SPEC),
     )
 
-    inverse = audio_channel_first_indices()
+    inverse = audio_channel_first_indices(
+        KANDINSKY_LITE_AUDIO_CHANNEL_LAST_SHAPE, spec=KANDINSKY_LITE_AUDIO_SPEC
+    )
     assert inverse.shape == AUDIO_SHAPE
     assert int(inverse[0, 1, 0]) == 1
     assert int(inverse[0, 0, 1]) == AUDIO_CHANNELS
     assert torch.equal(
-        audio_channel_first_to_last(audio).reshape(-1)[inverse],
+        audio_channel_first_to_last(audio, spec=KANDINSKY_LITE_AUDIO_SPEC).reshape(-1)[inverse],
         audio,
     )
 
@@ -159,21 +171,26 @@ def test_audio_integer_index_fixture_boundaries_and_swap_sensitivity():
 )
 def test_video_invalid_shapes(shape):
     with pytest.raises(ValueError):
-        validate_video_latent_shape(shape)
+        validate_video_latent_shape(shape, spec=KANDINSKY_LITE_VIDEO_SPEC)
 
 
 def test_video_invalid_patch_size_and_inputs():
-    video = torch.zeros(1, VIDEO_LATENT_CHANNELS, 2, 4, 6)
     with pytest.raises(ValueError, match="patch_size"):
-        video_patch_pack(video, patch_size=(1, 2))
+        VideoPatchSpec(channels=VIDEO_LATENT_CHANNELS, patch_size=(1, 2))
     with pytest.raises(ValueError, match="patch_size"):
-        video_patch_pack(video, patch_size=(1, 0, 2))
+        VideoPatchSpec(channels=VIDEO_LATENT_CHANNELS, patch_size=(1, 0, 2))
     with pytest.raises(TypeError, match="torch.Tensor"):
-        video_patch_pack([[1.0]])
+        video_patch_pack([[1.0]], spec=KANDINSKY_LITE_VIDEO_SPEC)
     with pytest.raises(ValueError, match="packed video tokens"):
-        video_patch_unpack(torch.zeros(1, 999, 64), VIDEO_LATENT_SHAPE)
+        video_patch_unpack(
+            torch.zeros(1, 999, 64), VIDEO_LATENT_SHAPE, spec=KANDINSKY_LITE_VIDEO_SPEC
+        )
     with pytest.raises(ValueError, match="packed video batch"):
-        video_patch_unpack(torch.zeros(2, VIDEO_PATCH_TOKENS, VIDEO_PATCH_DIM), VIDEO_LATENT_SHAPE)
+        video_patch_unpack(
+            torch.zeros(2, VIDEO_PATCH_TOKENS, VIDEO_PATCH_DIM),
+            VIDEO_LATENT_SHAPE,
+            spec=KANDINSKY_LITE_VIDEO_SPEC,
+        )
 
 
 @pytest.mark.parametrize(
@@ -187,7 +204,7 @@ def test_video_invalid_patch_size_and_inputs():
 )
 def test_audio_invalid_channel_first_shapes(shape):
     with pytest.raises(ValueError):
-        validate_audio_channel_first_shape(shape)
+        validate_audio_channel_first_shape(shape, spec=KANDINSKY_LITE_AUDIO_SPEC)
 
 
 @pytest.mark.parametrize(
@@ -200,13 +217,45 @@ def test_audio_invalid_channel_first_shapes(shape):
 )
 def test_audio_invalid_channel_last_shapes(shape):
     with pytest.raises(ValueError):
-        validate_audio_channel_last_shape(shape)
+        validate_audio_channel_last_shape(shape, spec=KANDINSKY_LITE_AUDIO_SPEC)
 
 
 def test_audio_conversion_rejects_invalid_tensor_inputs():
     with pytest.raises(TypeError, match="torch.Tensor"):
-        audio_channel_first_to_last([[1.0]])
+        audio_channel_first_to_last([[1.0]], spec=KANDINSKY_LITE_AUDIO_SPEC)
     with pytest.raises(ValueError, match="audio channels"):
-        audio_channel_first_to_last(torch.zeros(1, AUDIO_CHANNELS - 1, AUDIO_LENGTH))
+        audio_channel_first_to_last(
+            torch.zeros(1, AUDIO_CHANNELS - 1, AUDIO_LENGTH),
+            spec=KANDINSKY_LITE_AUDIO_SPEC,
+        )
     with pytest.raises(ValueError, match="audio channels"):
-        audio_channel_last_to_first(torch.zeros(1, AUDIO_LENGTH, AUDIO_CHANNELS + 1))
+        audio_channel_last_to_first(
+            torch.zeros(1, AUDIO_LENGTH, AUDIO_CHANNELS + 1),
+            spec=KANDINSKY_LITE_AUDIO_SPEC,
+        )
+
+
+def test_custom_layout_specs_support_other_models():
+    video_spec = VideoPatchSpec(channels=8, patch_size=(2, 1, 2))
+    video = torch.arange(2 * 8 * 4 * 3 * 6, dtype=torch.float32).reshape(2, 8, 4, 3, 6)
+    tokens = video_patch_pack(video, spec=video_spec)
+    assert tokens.shape == (2, 2 * 3 * 3, 8 * 2 * 1 * 2)
+    assert torch.equal(video_patch_unpack(tokens, video.shape, spec=video_spec), video)
+
+    audio_spec = AudioLayoutSpec(channels=7, sample_rate=16000, hop_size=320)
+    audio = torch.arange(2 * 7 * 11, dtype=torch.float32).reshape(2, 7, 11)
+    converted = audio_channel_first_to_last(audio, spec=audio_spec)
+    assert converted.shape == (2, 11, 7)
+    assert torch.equal(audio_channel_last_to_first(converted, spec=audio_spec), audio)
+    assert audio_channel_last_indices(audio.shape, spec=audio_spec).shape == (2, 11, 7)
+
+
+def test_layout_spec_validation():
+    with pytest.raises(ValueError, match="channels"):
+        VideoPatchSpec(channels=0, patch_size=(1, 2, 2))
+    with pytest.raises(ValueError, match="channels"):
+        AudioLayoutSpec(channels=0)
+    with pytest.raises(ValueError, match="sample_rate"):
+        AudioLayoutSpec(channels=40, sample_rate=0)
+    with pytest.raises(ValueError, match="hop_size"):
+        AudioLayoutSpec(channels=40, hop_size=0)
