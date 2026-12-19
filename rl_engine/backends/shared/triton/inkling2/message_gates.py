@@ -58,9 +58,18 @@ from .rmsnorm_tree import load_row_tile, row_config
 RANK = 64
 _EPS = tl.constexpr(1e-6)
 _BM = 64  # rows per tile, every kernel
-_BM_SKINNY = _BM  # rows per tile of each launch below (each row is independent: any
-_BM_BLEND = _BM  # value gives the same bits; small values spread decode batches over more SMs)
-_BM_NORM = _BM
+_SMALL_BATCH = 512  # decode-sized batches: small row tiles (measured, see _tiles)
+
+
+def _tiles(tokens: int) -> tuple[int, int, int]:
+    """Row tiles of the (skinny GEMM, blend, output norm) launches. Every row is independent,
+    so the tile changes no bit; a decode batch of 64 rows is one 64-row block, i.e. 18 programs
+    on a 148-SM part, and 16/8/8-row tiles spread it (B200: 28.4 -> 15.5 us per gate at 64 rows)."""
+    if tokens <= _SMALL_BATCH:
+        return 16, 8, 8
+    return _BM, _BM, _BM
+
+
 _BK = 64  # K step of the skinny GEMM
 _BN = 128  # columns per blend / norm-backward tile
 _K_SPLITS_PER_HALF = 4  # fixed split of each H-wide half of K
@@ -405,10 +414,11 @@ def _skinny(a0, a1, lda, b0, b1, b_strides, rstd, tokens, hidden, norm: bool) ->
     splits = 2 * _K_SPLITS_PER_HALF
     chunk = triton.cdiv(triton.cdiv(hidden, _K_SPLITS_PER_HALF), _BK) * _BK
     partial = torch.empty((splits, tokens, RANK), device=a0.device, dtype=torch.float32)
-    grid = (triton.cdiv(tokens, _BM_SKINNY), _K_SPLITS_PER_HALF, 2)
+    bm_skinny = _tiles(tokens)[0]
+    grid = (triton.cdiv(tokens, bm_skinny), _K_SPLITS_PER_HALF, 2)
     _skinny_partial_kernel[grid](
         a0, a1, b0, b1, rstd, partial, tokens, hidden, lda, chunk, *b_strides[:2], *b_strides[2:],
-        NORM=norm, S_HALF=_K_SPLITS_PER_HALF, R=RANK, BM=_BM_SKINNY, BK=_BK,
+        NORM=norm, S_HALF=_K_SPLITS_PER_HALF, R=RANK, BM=bm_skinny, BK=_BK,
         num_warps=4, num_stages=3, **LAUNCH_OPTS,
     )  # fmt: skip
     out = torch.empty((tokens, RANK), device=a0.device, dtype=torch.bfloat16)
@@ -420,9 +430,10 @@ def _skinny(a0, a1, lda, b0, b1, b_strides, rstd, tokens, hidden, norm: bool) ->
 
 def _blend(destination, message, gain, forget, h, out, ssp, nbp, norm: bool) -> None:
     tokens, hidden = destination.shape
-    _blend_kernel[(triton.cdiv(tokens, _BM_BLEND), triton.cdiv(hidden, _BN))](
+    bm = _tiles(tokens)[1]
+    _blend_kernel[(triton.cdiv(tokens, bm), triton.cdiv(hidden, _BN))](
         destination, message, gain, forget, h, out, ssp if ssp is not None else out,
-        tokens, hidden, nbp, R=RANK, BM=_BM_BLEND, BN=_BN, NORM=norm, num_warps=4, **LAUNCH_OPTS,
+        tokens, hidden, nbp, R=RANK, BM=bm, BN=_BN, NORM=norm, num_warps=4, **LAUNCH_OPTS,
     )  # fmt: skip
 
 
@@ -480,9 +491,10 @@ def message_gate_forward(
     _blend(destination, message, gain, forget, h, out, ssp, nbp, norm=True)
     y = torch.empty((tokens, hidden), device=dev, dtype=out_dtype)
     r_out = torch.empty((tokens,), device=dev, dtype=torch.float32)
-    _out_norm_kernel[(triton.cdiv(tokens, _BM_NORM), nb)](
+    bm_norm = _tiles(tokens)[2]
+    _out_norm_kernel[(triton.cdiv(tokens, bm_norm), nb)](
         out, ssp, norm_weight if norm_weight is not None else out, y, r_out, tokens, hidden,
-        nbp, inv_hidden(hidden), float(norm_eps), HAS_W=norm_weight is not None, BM=_BM_NORM,
+        nbp, inv_hidden(hidden), float(norm_eps), HAS_W=norm_weight is not None, BM=bm_norm,
         BN=_BN, NBPC=nbp, num_warps=4, **LAUNCH_OPTS,
     )  # fmt: skip
     return y, h, rstd, r_out
