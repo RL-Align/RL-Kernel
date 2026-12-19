@@ -20,11 +20,12 @@ BF16 = PrecisionPair(BASE, BASE, "bfloat16", "cuda", "disabled")
 MX = replace(BF16, rollout_expert_dtype="mxfp8")
 FP8 = replace(BASE, checkpoint_format="fp8", weight_sha256="b" * 64)
 INDEXER = replace(BASE, qsa_indexer_dtype="fp8")
+PLE = "e" * 64
 
 
 def capture(pair=BF16, length=5):
     return RolloutCapture(
-        pair, torch.arange(length), -torch.arange(length - 1, dtype=torch.float32)
+        pair, torch.arange(length), -torch.arange(length - 1, dtype=torch.float32), ple_sha256=PLE
     )
 
 
@@ -64,6 +65,32 @@ def test_converted_weight_lineage(pair):
     )
     assert report["source_weight_sha256"] == BASE.weight_sha256
     assert report["candidate"]["rollout"]["weight_sha256"] == pair.rollout.weight_sha256
+    assert report["ple_sha256"] == PLE
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [(None, None), (None, PLE), (PLE, None), (PLE, "d" * 64), ("bad", "bad")],
+)
+def test_fp8_checkpoint_requires_matching_frozen_ple_readbacks(before, after):
+    # The released FP8 conversion includes the PLE table. Even a BF16
+    # readback can have different bytes after dequantization.
+    reference = replace(capture(), ple_sha256=before)
+    trial = replace(
+        capture(replace(BF16, rollout=FP8)),
+        source_weight_sha256=BASE.weight_sha256,
+        ple_sha256=after,
+    )
+    with pytest.raises(ValueError, match="ple_sha256"):
+        compare_lowbit_rollout(reference, trial)
+
+
+def test_mx_only_accepts_no_ple_digest_but_rejects_contradictory_evidence():
+    reference = replace(capture(), ple_sha256=None)
+    trial = replace(capture(MX), ple_sha256=None)
+    assert compare_lowbit_rollout(reference, trial)["ple_sha256"] is None
+    with pytest.raises(ValueError, match="ple_sha256"):
+        compare_lowbit_rollout(capture(), replace(trial, ple_sha256="d" * 64))
 
 
 def test_raw_drift_uses_target_indices_and_excludes_masked_scores():

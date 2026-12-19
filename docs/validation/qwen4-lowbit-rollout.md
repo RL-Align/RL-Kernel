@@ -17,7 +17,7 @@ before sampling corrections or importance weighting.
 | :--- | :--- | :--- |
 | Routed experts | `rollout_expert_dtype` is `mxfp8` or `mxfp4` | Record the packing recipe and activation format |
 | FP8 indexer KV | `rollout.qsa_indexer_dtype` is `fp8` | Provide matched QSA block IDs and record the indexer scale recipe |
-| FP8 checkpoint | `rollout.checkpoint_format` is `fp8` | Use the actual distinct checkpoint digest and a verified BF16 parent |
+| FP8 checkpoint | `rollout.checkpoint_format` is `fp8` | Supply the distinct checkpoint digest, verified BF16 parent and matching frozen PLE digests |
 
 Keep the native attention KV-FP4 setting and recipe, frozen PLE storage and
 GDN state precision fixed. For converted or repacked weights with a new
@@ -71,6 +71,59 @@ unscored prompt rows. At 2,052 tokens the final query sees 513 complete
 blocks for the first time. Shorter sequences cannot test which block drops
 out of the top 512.
 
+## Capture prompt scores with vLLM
+
+Use the existing `VLLMSharedPrefixSampler` with the offline
+[Qwen4 vLLM revision](https://github.com/vllm-project/vllm/tree/937ab3837e9b19af5e79681c800e3c2edd3920e5).
+Run each profile separately. Pass the entire fixed sequence as a list of
+token IDs, including any completion you want to rescore. Bring your own
+effective profile and model settings. The adapter checks the engine's
+`logprobs_mode` and does not infer weight precision from a model name.
+
+```python
+from rl_engine.contracts.profiles.precision.qwen4 import PrecisionPair
+from rl_engine.integrations.engines.rollout.vllm.qwen4_lowbit import capture_qwen4_prompt
+
+
+def record(sampler, token_ids, settings, *, parent=None, ple=None):
+    return capture_qwen4_prompt(
+        sampler,
+        token_ids,
+        PrecisionPair.from_dict(settings),
+        source_weight_sha256=parent,
+        ple_sha256=ple,
+    )
+```
+
+The adapter requires `logprobs_mode="raw_logprobs"`, skips prefix-cache reads and asks for
+the actual token only (`prompt_logprobs=0`). It looks up each token by ID
+in the original `RequestOutput.prompt_logprobs`. It discards the unscored
+first row and the one generated token. The result contains CPU tensors
+with `T` token IDs and `T - 1` scores. For a prompt of length `P`, the first
+completion score is at index `P - 1`. Use a score mask to select that suffix.
+This measures teacher-forced prefill. It does not exercise incremental decode.
+
+For FP8 indexer comparisons, attach the independently observed QSA blocks
+to each returned capture with `dataclasses.replace(capture, qsa_blocks=blocks)`.
+The public prompt output has no block IDs. Copy the request-local selections
+before vLLM reuses the shared buffer, then align rows by logical position.
+
+### Verify FP8 checkpoint controls
+
+The [published FP8 configuration](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/blob/96ea0a8503cae69ab63ba4710bce595e50d2998e/config.json)
+uses 128 × 128 weight blocks with dynamic activations and explicitly includes
+the PLE embedding in conversion. Casting the table back to BF16 can leave
+different values. For an FP8 rollout checkpoint, supply `ple_sha256` on both
+captures using the QW4-04 manifest format for the effective frozen tables
+verified at load time (also used by QW4-35). Both digests must match.
+For other experiments, omit both PLE digests or supply matching ones.
+
+The [FP8 card](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/blob/96ea0a8503cae69ab63ba4710bce595e50d2998e/README.md)
+names the BF16 model without identifying the exact parent revision.
+Keep this pair pending until a trusted conversion record establishes the
+parent and the loaded PLE tables match. Repository revisions and index-file
+hashes cannot stand in for effective weight digests.
+
 ## Isolate weight storage error on CPU
 
 Start from one BF16 routed expert with a unit routing weight. This example
@@ -117,6 +170,7 @@ to include the optional device test on a configured host.
 
 ```bash
 python -m pytest -q \
+  tests/integrations/engines/rollout/vllm/test_qwen4_lowbit.py \
   tests/validation/models/test_qwen4_lowbit_rollout.py \
   tests/validation/models/test_qwen4_lowbit_expert.py
 ```

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import asdict, dataclass
 from math import isfinite
 
@@ -25,6 +26,7 @@ class RolloutCapture:
 
     precision describes the original run, even when comparing saved CPU tensors.
     Supply QW4-23 block IDs for the same observed QSA layers on both sides.
+    For FP8 checkpoints record the frozen PLE digest from each loaded model.
     """
 
     precision: PrecisionPair
@@ -32,6 +34,7 @@ class RolloutCapture:
     logprobs: Tensor  # raw FP32 [T-1]
     qsa_blocks: dict[int, Tensor] | None = None  # layer -> int32 [T, 512]
     source_weight_sha256: str | None = None  # BF16 parent of a converted snapshot
+    ple_sha256: str | None = None  # QW4-04/35 manifest of the effective frozen PLE tables
 
 
 def _check_profiles(base: PrecisionPair, trial: PrecisionPair, source: str | None) -> None:
@@ -63,6 +66,15 @@ def _check_profiles(base: PrecisionPair, trial: PrecisionPair, source: str | Non
             raise ValueError(
                 f"unmatched {side} weights: supply the BF16 source of converted weights"
             )
+
+
+def _check_ple(base: RolloutCapture, trial: RolloutCapture) -> None:
+    # FP8 conversion can change the table even if the loader restores BF16 storage.
+    before, after = base.ple_sha256, trial.ple_sha256
+    if before is None and after is None and trial.precision.rollout.checkpoint_format != "fp8":
+        return
+    if not isinstance(before, str) or not re.fullmatch(r"[0-9a-f]{64}", before) or before != after:
+        raise ValueError("expected matching ple_sha256 digests of the frozen BF16 tables")
 
 
 def _sorted_blocks(ids: Tensor, length: int) -> Tensor:
@@ -118,6 +130,7 @@ def compare_lowbit_rollout(
     every supplied QSA query, including prompt rows that influence later scores.
     """
     _check_profiles(reference.precision, candidate.precision, candidate.source_weight_sha256)
+    _check_ple(reference, candidate)
     ids = reference.token_ids
     length = ids.numel()
     for capture in (reference, candidate):
@@ -154,6 +167,7 @@ def compare_lowbit_rollout(
         "reference": reference.precision.to_dict(),
         "candidate": candidate.precision.to_dict(),
         "source_weight_sha256": reference.precision.rollout.weight_sha256,
+        "ple_sha256": reference.ple_sha256,
         "token_ids_sha256": tensor_sha256(ids),
         "mask_sha256": tensor_sha256(mask),
         "logprobs": {
