@@ -8,6 +8,10 @@ import torch
 
 from rl_engine.ops.autograd.canonical_backward import canonical_backward_session
 from rl_engine.ops.embedding.canonical_embedding import canonical_embedding
+from rl_engine.reference.embedding.scaled_embedding import (
+    NativeScaledTokenEmbeddingOp,
+    embedding_scale_for_dtype,
+)
 
 
 def _run_permutation(order: list[int]) -> tuple[torch.Tensor, torch.Tensor]:
@@ -98,6 +102,78 @@ def test_canonical_embedding_combines_multiple_uses_in_logical_order() -> None:
 
     assert torch.equal(single_use, reversed_chunks)
     assert single_use[2, 0].item() == 3.0
+
+
+def test_canonical_embedding_keeps_scaled_products_in_fp32() -> None:
+    # The cancelling rows of test_scaled_token_embedding: summing g * 73.5 in fp32 gives
+    # -7.90625, while rounding each product to bf16 first gives -8.1875.
+    op = NativeScaledTokenEmbeddingOp()
+    embed_scale = 5376**0.5
+    ids = torch.tensor([2, 2, 2], dtype=torch.long)
+    keys = torch.tensor([[0, 0], [0, 1], [0, 2]], dtype=torch.long)
+    grads = torch.tensor([[-0.85546875], [0.94140625], [-0.193359375]], dtype=torch.bfloat16)
+    weight = torch.zeros((4, 1), dtype=torch.bfloat16, requires_grad=True)
+
+    with canonical_backward_session() as session:
+        output = canonical_embedding(
+            ids,
+            weight,
+            keys,
+            forward_op=lambda token_ids, table: op(token_ids, table, embed_scale),
+            family="pytorch",
+            scale=embedding_scale_for_dtype(embed_scale, weight.dtype),
+        )
+        output.backward(grads)
+        session.validate_complete()
+
+    assert weight.grad is not None
+    assert weight.grad[2, 0].item() == -7.90625
+
+
+def test_canonical_embedding_scales_before_reduction() -> None:
+    # 73.5 + 73.5 * 2^-24 rounds up in fp32, so sum(g * s) is 2^-17 while sum(g) * s is 0.
+    ids = torch.tensor([2, 2, 2], dtype=torch.long)
+    keys = torch.tensor([[0, 0], [0, 1], [0, 2]], dtype=torch.long)
+    grads = torch.tensor([[1.0], [2.0**-24], [-1.0]], dtype=torch.bfloat16)
+    weight = torch.zeros((4, 1), dtype=torch.bfloat16, requires_grad=True)
+
+    with canonical_backward_session() as session:
+        output = canonical_embedding(
+            ids,
+            weight,
+            keys,
+            forward_op=lambda token_ids, table: table[token_ids] * 73.5,
+            family="pytorch",
+            scale=73.5,
+        )
+        output.backward(grads)
+        session.validate_complete()
+
+    assert weight.grad is not None
+    assert weight.grad[2, 0].item() == 2.0**-17
+
+
+def test_canonical_embedding_scales_each_use_by_its_own_scale() -> None:
+    weight = torch.zeros((4, 1), dtype=torch.float32, requires_grad=True)
+
+    outputs = []
+    with canonical_backward_session() as session:
+        for sample, scale in enumerate((2.0, 3.0)):
+            outputs.append(
+                canonical_embedding(
+                    torch.tensor([2], dtype=torch.long),
+                    weight,
+                    torch.tensor([[sample, 0]], dtype=torch.long),
+                    forward_op=lambda token_ids, table, scale=scale: table[token_ids] * scale,
+                    family="pytorch",
+                    scale=scale,
+                )
+            )
+        torch.autograd.backward(outputs, [torch.ones(1, 1), torch.ones(1, 1)])
+        session.validate_complete()
+
+    assert weight.grad is not None
+    assert weight.grad[2, 0].item() == 5.0
 
 
 def test_canonical_embedding_rejects_unknown_backward_family() -> None:

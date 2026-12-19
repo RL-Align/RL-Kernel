@@ -67,6 +67,7 @@ class _CanonicalEmbeddingFunction(torch.autograd.Function):
         parameter_id: str,
         forward_op: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
         family: str,
+        scale: float,
     ) -> torch.Tensor:
         session = active_session()
         if session is None:
@@ -91,6 +92,7 @@ class _CanonicalEmbeddingFunction(torch.autograd.Function):
         ctx.weight_shape = (int(weight.shape[0]), int(weight.shape[1]))
         ctx.weight_dtype = weight.dtype
         ctx.family = normalized_family
+        ctx.scale = float(scale)
         with torch.no_grad():
             return forward_op(token_ids, weight)
 
@@ -103,6 +105,10 @@ class _CanonicalEmbeddingFunction(torch.autograd.Function):
                 raise RuntimeError("canonical embedding gradient was not registered")
             hidden = ctx.weight_shape[1]
             grad_rows = grad_output.reshape(-1, hidden).contiguous()
+            if ctx.scale != 1.0:
+                # Scale here, not in the reducer: the session runs one reducer over the
+                # rows of every use, and each use has its own scale.
+                grad_rows = grad_rows.float() * ctx.scale
 
             def reducer(ordered_ids: torch.Tensor, ordered_grads: torch.Tensor) -> torch.Tensor:
                 return _reduce_embedding_grad_weight(
@@ -133,7 +139,7 @@ class _CanonicalEmbeddingFunction(torch.autograd.Function):
                 impl=f"{ctx.family}_embedding_canonical_rowfold",
                 family=ctx.family,
             )
-        return None, grad_weight, None, None, None, None
+        return None, grad_weight, None, None, None, None, None
 
 
 def canonical_embedding(
@@ -144,7 +150,11 @@ def canonical_embedding(
     forward_op: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
     family: str,
     parameter_id: str = "embed_tokens.weight",
+    scale: float = 1.0,
 ) -> torch.Tensor:
+    """``scale`` is the factor ``forward_op`` applies to each row, already rounded to the
+    weight dtype. The row gradients are multiplied by it in fp32 before they are summed.
+    """
     return _CanonicalEmbeddingFunction.apply(
         token_ids,
         weight,
@@ -152,6 +162,7 @@ def canonical_embedding(
         parameter_id,
         forward_op,
         family,
+        scale,
     )
 
 
