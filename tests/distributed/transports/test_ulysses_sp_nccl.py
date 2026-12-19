@@ -59,21 +59,24 @@ def _worker(rank: int, world: int, port: int, out_dir: str) -> None:
     )
     try:
         transport = TorchDistributedUlyssesTransport()
-        topo = UlyssesSPTopology.equal(world, 4, sp_rank=rank)
-        cpu_inputs = [
-            (torch.arange(2 * 4 * 3, dtype=torch.float32).reshape(2, 4, 3) + r * 100)
-            for r in range(world)
-        ]
-        x = cpu_inputs[rank].to(device).requires_grad_(True)
         from rl_engine.distributed.algorithms.ulysses_sp import ulysses_seq_to_head_sharded
 
-        y = ulysses_seq_to_head_sharded(x, topo, transport=transport)
-        expected = simulate_seq_to_head_sharded(cpu_inputs, topo, num_heads=4)[rank]
-        assert raw_bitwise_equal(y.detach().cpu(), expected)
-        cpu_grads = [torch.full((4, 4 // world, 3), float(s + 1)) for s in range(world)]
-        y.backward(cpu_grads[rank].to(device))
-        expected_grad = simulate_head_to_seq_sharded(cpu_grads, topo, num_heads=4)[rank]
-        assert raw_bitwise_equal(x.grad.cpu(), expected_grad)
+        for shards in ((2, 2), (1, 3)):
+            topo = UlyssesSPTopology(2, rank, shards)
+            cpu_inputs = [
+                (torch.arange(length * 4 * 3, dtype=torch.float32).reshape(length, 4, 3) + r * 100)
+                for r, length in enumerate(shards)
+            ]
+            x = cpu_inputs[rank].to(device).requires_grad_(True)
+            y = ulysses_seq_to_head_sharded(x, topo, transport=transport)
+            expected = simulate_seq_to_head_sharded(cpu_inputs, topo, num_heads=4)[rank]
+            assert raw_bitwise_equal(y.detach().cpu(), expected)
+            total = shards[0] + shards[1]
+            cpu_grads = [torch.full((total, 4 // world, 3), float(s + 1)) for s in range(world)]
+            y.backward(cpu_grads[rank].to(device))
+            expected_grad = simulate_head_to_seq_sharded(cpu_grads, topo, num_heads=4)[rank]
+            assert raw_bitwise_equal(x.grad.cpu(), expected_grad)
+        topo = UlyssesSPTopology(2, rank, (2, 2))
         # QSA SP2 wrapper on CUDA (device exchange only; arithmetic stays on CPU).
         qsa = Qwen4QSASPLayout(topo, dense_proxy=True)
         q_cpu = [torch.full((2, 16, 256), float(r + 1)) for r in range(world)]
@@ -91,18 +94,32 @@ def _worker(rank: int, world: int, port: int, out_dir: str) -> None:
         # Diagnostic-only CUDA strict-reference arithmetic check (non-gating).
         diagnostic = {"status": "failed", "error": "not_run"}
         try:
-            from rl_engine.validation.distributed.ulysses_sp import qsa_geometry_reference_attention
+            from rl_engine.reference.attention.cp_attention import (
+                DeterministicCPAttentionReferenceOp,
+            )
 
             t = 2
-            qd = torch.full((t, 16, 256), 0.01, device=device)
-            kd = torch.full((t, 2, 256), 0.02, device=device)
-            vd = torch.full((t, 2, 256), 0.03, device=device)
-            full_out, _ = qsa_geometry_reference_attention(
-                qd.cpu(), kd.cpu(), vd.cpu(), document_lengths=(t,), output_dtype=torch.float32
+            op = DeterministicCPAttentionReferenceOp(strict_bitwise=True)
+            qf = torch.full((1, 16, t, 256), 0.01, device=device)
+            kf = torch.full((1, 2, t, 256), 0.02, device=device)
+            vf = torch.full((1, 2, t, 256), 0.03, device=device)
+            full_out, full_lse = op.forward_with_lse(
+                qf, kf, vf, cp_world_size=1, output_dtype=torch.float32
             )
+            local_out, local_lse = op.forward_with_lse(
+                qf[:, :8].contiguous(),
+                kf[:, :1].contiguous(),
+                vf[:, :1].contiguous(),
+                cp_world_size=1,
+                output_dtype=torch.float32,
+            )
+            out_equal = raw_bitwise_equal(full_out[:, :8].detach().cpu(), local_out.detach().cpu())
+            lse_equal = raw_bitwise_equal(full_lse[:, :8].detach().cpu(), local_lse.detach().cpu())
             diagnostic = {
-                "status": "passed" if torch.isfinite(full_out).all() else "failed",
+                "status": "passed" if (out_equal and lse_equal) else "failed",
                 "scope": "exchange_module_diagnostic_only",
+                "output_bitwise_equal": bool(out_equal),
+                "lse_bitwise_equal": bool(lse_equal),
             }
         except Exception as exc:  # pragma: no cover - hardware path
             diagnostic = {"status": "failed", "error": str(exc)}
@@ -117,4 +134,5 @@ def _worker(rank: int, world: int, port: int, out_dir: str) -> None:
 
 def test_nccl_2rank_exchange_and_wrapper(tmp_path):
     mp.spawn(_worker, args=(2, _free_port(), str(tmp_path)), nprocs=2, join=True)
-    assert (tmp_path / "qw4-33-nccl-diagnostic.json").exists()
+    payload = json.loads((tmp_path / "qw4-33-nccl-diagnostic.json").read_text())
+    assert payload["qsa_cuda_reference_head_slice"]["status"] in {"passed", "failed"}

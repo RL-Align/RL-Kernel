@@ -130,17 +130,19 @@ def test_p1_helpers_identity_and_input_validation():
     with pytest.raises(UlyssesSPError):
         # wrong token count relative to topology
         ulysses_seq_to_head_sharded(torch.zeros(3, 3, 3), topo)
+    from rl_engine.distributed.algorithms.ulysses_sp import ulysses_seq_to_head_sharded_many
+
     obs_bad = [
         UlyssesRoleObservation(name="r", tensor=torch.zeros(4, 2, 2)),
         UlyssesRoleObservation(name="r", tensor=torch.zeros(4, 2, 2)),
     ]
     with pytest.raises(UlyssesSPError):
-        from rl_engine.distributed.algorithms.ulysses_sp import ulysses_seq_to_head_sharded_many
-
         ulysses_seq_to_head_sharded_many(obs_bad, topo)
+    with pytest.raises(UlyssesSPError):
         ulysses_seq_to_head_sharded_many(
             [UlyssesRoleObservation(name="r", tensor=torch.zeros(4, 2, 2), error="bad")], topo
         )
+    with pytest.raises(UlyssesSPError):
         ulysses_seq_to_head_sharded_many(
             [UlyssesRoleObservation(name="r", tensor=torch.zeros(4, 2, 2))],
             topo,

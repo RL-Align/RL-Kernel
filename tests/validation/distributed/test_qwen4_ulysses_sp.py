@@ -113,9 +113,15 @@ def test_qsa_harness_reports_and_schema(sp_size: int):
     assert "r0.step1.control.ownership.input.q" in report["checks"]
     assert "r0.step1.output.head_sharded" in report["checks"]
     assert "r0.step1.output.sequence_shard" in report["checks"]
-    assert report["status"] == ("passed" if _fingerprint_allowed(report) else report["status"])
     if _fingerprint_allowed(report):
         assert report["status"] == "passed" and report["diagnostic"] is None
+    else:
+        assert report["self_checks"]["qsa_oracle"]["status"] == "passed"
+        for check_name, check in report["checks"].items():
+            if ".control." in check_name:
+                assert check["status"] in ("passed", "empty"), (check_name, check)
+        if report["status"] == "failed":
+            assert report["diagnostic"] and report["diagnostic"]["status"] == "unexpected_drift"
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
@@ -129,9 +135,16 @@ def test_qsa_activation_dtypes_uneven_and_zero_shards(dtype: torch.dtype):
     )
     _assert_schema(uneven)
     assert uneven["run_params"]["shard_lengths"] == [5, 3]
-    assert uneven["checks"]["r0.step1.output.sequence_shard"]["status"] != "failed"
+    assert uneven["self_checks"]["qsa_oracle"]["status"] == "passed"
+    for check_name, check in uneven["checks"].items():
+        if ".control." in check_name:
+            assert check["status"] in ("passed", "empty"), (check_name, check)
     if _fingerprint_allowed(uneven):
         assert uneven["status"] == "passed"
+    else:
+        for check_name, check in uneven["checks"].items():
+            if check_name.endswith(".output.sequence_shard") and check["status"] == "failed":
+                assert uneven["diagnostic"]["status"] == "unexpected_drift"
     zero = v.run_qwen4_qsa_sp_equivalence(
         sp_size=2,
         shard_lengths=(0, 8),
@@ -142,6 +155,10 @@ def test_qsa_activation_dtypes_uneven_and_zero_shards(dtype: torch.dtype):
     _assert_schema(zero)
     assert zero["checks"]["r0.step1.control.ownership.input.q"]["status"] == "empty"
     assert zero["checks"]["r0.step1.output.sequence_shard"]["status"] == "empty"
+    assert zero["self_checks"]["qsa_oracle"]["status"] == "passed"
+    for check_name, check in zero["checks"].items():
+        if ".control." in check_name:
+            assert check["status"] in ("passed", "empty")
     if _fingerprint_allowed(zero):
         assert zero["status"] == "passed"
 
@@ -542,14 +559,35 @@ def test_suite_manifest_loader_consumer_and_invalid_manifests(tmp_path):
             )
         else:
             # Unvalidated dispatch: capability-independent checks/self-checks must pass.
-            assert report["self_checks"]
+            assert (
+                report["self_checks"]["qsa_oracle" if report["op"] == "qsa" else "gdn_oracle"][
+                    "status"
+                ]
+                == "passed"
+            )
             for check_name, check in report["checks"].items():
                 if ".control." in check_name:
                     assert check["status"] in ("passed", "empty"), (name, check_name)
-                if check_name.endswith(".output.sequence_shard"):
+            if report["op"] == "gdn":
+                assert report["status"] == "passed", (
+                    name,
+                    [k for k, c in report["checks"].items() if c["status"] == "failed"],
+                )
+            elif report["status"] == "failed":
+                assert report["diagnostic"]["status"] == "unexpected_drift"
+                assert "qsa_head_slice_invariance_not_established_on_dispatch" in report["notes"]
+                for check_name, check in report["checks"].items():
                     if check["status"] == "failed":
-                        assert report["diagnostic"] is not None
-                        assert report["diagnostic"]["status"] == "unexpected_drift"
+                        assert check_name.endswith(
+                            (".output.head_sharded", ".lse.head_sharded", ".output.sequence_shard")
+                        ), (name, check_name)
+                assert any(
+                    report["checks"].get(f"r{r}.step1.output.head_sharded", {}).get("status")
+                    == "failed"
+                    or report["checks"].get(f"r{r}.step1.lse.head_sharded", {}).get("status")
+                    == "failed"
+                    for r in range(report["topology"]["sp_size"])
+                )
     # Negative manifest loading cases.
     base = json.loads(manifest_path.read_text())
     bad_cases = []

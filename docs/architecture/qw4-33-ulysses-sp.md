@@ -1973,3 +1973,23 @@ unrun cells):
   - Design document intentionally retains known minor ambiguities/schema details that
     will be pinned by implementation tests; any divergence discovered during
     implementation is recorded in the PR draft and evidence report.
+
+### Implementation review record and remaining gaps
+
+- Implementation committed at `f01c5298`; one zero-context code review round reviewed
+  `ae642c06..HEAD`. Blocking findings fixed in the follow-up commit:
+  duplicate forward observe/preflight, missing forward CUDA device guard and
+  tensor-index validation, malformed gathered-record/observation-metadata crashes,
+  runtime failure wrapping in forward/backward, hardware zero-shard probe
+  implementation/evidence schema, hardware NCCL diagnostic scope, ownership/bounds
+  false-pass controls and unvalidated-consumer test strictness.
+- Remaining non-blocking gaps recorded for follow-up (not fixed in this local
+  candidate): manifest loader accepts some malformed field/kwarg types; GDN oracle
+  fixture literals/report `parameters` differ from the design's worked values and no
+  SHA-256 constant is pinned by tests; test matrix and negative-case coverage is
+  smaller than the design plan (e.g., some transport/backward/harness combinations);
+  isolated overflow/unhashable-type edge cases may raise non-`UlyssesSPError`;
+  missing transport attribute presence is classified as `UlyssesSPUnavailable` rather
+  than observation error; `tensor_struct` includes an internal `status` field; anchor
+  save/backward stores the input tensor reference; hardware-gated NCCL modules are
+  minimal exchange/autograd/diagnostic smoke tests and are unrun locally.

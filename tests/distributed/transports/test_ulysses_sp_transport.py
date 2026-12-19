@@ -111,18 +111,28 @@ class _CustomTransport:
         self._a2a_fn = a2a_fn
         self._snapshot_fn = snapshot_fn
         self.name = name
+        self.observe_calls = 0
+        self.preflight_calls = 0
+        self.fail_preflight = False
+        self.a2a_fail = False
 
     def observe(self):
+        self.observe_calls += 1
         if self._snapshot_fn is not None:
             return self._snapshot_fn()
         return _snapshot(self.rank, self.world_size)
 
     def preflight(self, record):
+        self.preflight_calls += 1
+        if self.fail_preflight:
+            raise RuntimeError("preflight runtime boom")
         if self._preflight_fn is not None:
             return self._preflight_fn(record)
         return (record,)
 
     def all_to_all_single(self, input, *, input_split_sizes, output_split_sizes):
+        if self.a2a_fail:
+            raise RuntimeError("a2a runtime boom")
         if self._a2a_fn is not None:
             return self._a2a_fn(input, input_split_sizes, output_split_sizes)
         raise AssertionError("not reached")
@@ -447,3 +457,125 @@ def test_real_gloo_4rank_exchange_and_wrappers():
     if not dist.is_available() or not dist.is_gloo_available():
         pytest.skip("Gloo is unavailable")
     mp.spawn(_worker_4rank, args=(_free_port(),), nprocs=4, join=True)
+
+
+def test_forward_single_observe_preflight_and_runtime_failure_mapping():
+    topo = UlyssesSPTopology(2, 0, (2, 2))
+    obs = [UlyssesRoleObservation(name="r", tensor=torch.zeros(2, 4, 3))]
+
+    def valid_a2a(inp, ins, outs):
+        return torch.cat([inp[0:2], inp[2:4]], dim=0)
+
+    transport = _CustomTransport(
+        preflight_fn=lambda record: _peer_records(record),
+        a2a_fn=valid_a2a,
+    )
+    x = torch.zeros(2, 4, 3, requires_grad=True)
+    out = ulysses_seq_to_head_sharded_many(
+        [UlyssesRoleObservation(name="r", tensor=x)], topo, transport=transport
+    )[0]
+    assert transport.observe_calls == 1
+    assert transport.preflight_calls == 1
+    out.backward(torch.zeros_like(out))
+    assert transport.observe_calls == 2
+    assert transport.preflight_calls == 2
+    # Preflight runtime failure wraps as Unavailable.
+    failing_preflight = _CustomTransport(preflight_fn=lambda record: _peer_records(record))
+    failing_preflight.fail_preflight = True
+    with pytest.raises(UlyssesSPUnavailable):
+        ulysses_seq_to_head_sharded_many(obs, topo, transport=failing_preflight)
+    # all_to_all_single runtime failure wraps as Unavailable.
+    failing_a2a = _CustomTransport(preflight_fn=lambda record: _peer_records(record))
+    failing_a2a.a2a_fail = True
+    with pytest.raises(UlyssesSPUnavailable):
+        ulysses_seq_to_head_sharded_many(obs, topo, transport=failing_a2a)
+    # Backward preflight failure maps to Unavailable.
+    backward_fail = _CustomTransport(
+        preflight_fn=lambda record: _peer_records(record),
+        a2a_fn=valid_a2a,
+    )
+    y = torch.zeros(2, 4, 3, requires_grad=True)
+    z = ulysses_seq_to_head_sharded_many(
+        [UlyssesRoleObservation(name="r", tensor=y)], topo, transport=backward_fail
+    )[0]
+    backward_fail.fail_preflight = True
+    with pytest.raises(UlyssesSPUnavailable):
+        z.backward(torch.zeros_like(z))
+
+
+def test_malformed_gathered_fields_and_observation_metadata_fail_cleanly():
+    topo = UlyssesSPTopology(2, 0, (2, 2))
+    obs = [UlyssesRoleObservation(name="r", tensor=torch.zeros(2, 4, 3))]
+
+    def malformed_case(mutator):
+        def make(record):
+            recs = list(_peer_records(record))
+            mutator(recs)
+            return tuple(recs)
+
+        return _CustomTransport(preflight_fn=make)
+
+    mutators = [
+        lambda recs: recs[1].update(transport=None),
+        lambda recs: recs[1].update(input_split_sizes=5),
+        lambda recs: recs[1].update(output_split_sizes={"bad": 1}),
+        lambda recs: recs[1].update(topology=None),
+        lambda recs: recs[1]["roles"].__setitem__(0, {"bad": "role"}),
+        lambda recs: recs[1].update(layout_meta={"x": object()}),
+    ]
+    for mutate in mutators:
+        with pytest.raises(UlyssesSPPreflightError):
+            ulysses_seq_to_head_sharded_many(obs, topo, transport=malformed_case(mutate))
+    # Malformed observation metadata folds at P>1 and raises UlyssesSPError at P=1.
+    bad_obs_list = (
+        {
+            "name": "r",
+            "tensor": torch.zeros(2, 4, 3),
+            "expected_global_heads": "16",
+        },
+        {"name": "r", "tensor": torch.zeros(2, 4, 3), "original_shape": 5},
+        {"name": "r", "tensor": torch.zeros(2, 4, 3), "expected_head_dim": []},
+    )
+    for bad_obs_kwargs in bad_obs_list:
+        bad_obs = [UlyssesRoleObservation(**bad_obs_kwargs)]  # type: ignore[arg-type]
+        with pytest.raises(UlyssesSPPreflightError):
+            ulysses_seq_to_head_sharded_many(
+                bad_obs,
+                topo,
+                transport=_CustomTransport(preflight_fn=lambda record: (record, record)),
+            )
+        p1 = UlyssesSPTopology.equal(1, 2)
+        with pytest.raises(UlyssesSPError):
+            ulysses_seq_to_head_sharded_many(bad_obs, p1)
+
+
+def test_snapshot_validation_rejects_wrong_cuda_tensor_index():
+    from rl_engine.distributed.algorithms.ulysses_sp import _validate_transport_snapshot
+
+    class T:
+        rank = 0
+        world_size = 2
+
+    topo = UlyssesSPTopology(2, 0, (2, 2))
+    snapshot = {
+        "backend": "nccl",
+        "backend_supported": True,
+        "backend_device_type": "cuda",
+        "api_available": True,
+        "group_rank": 0,
+        "group_world_size": 2,
+        "configured_device": None,
+        "current_cuda_device": 0,
+        "observe_error": None,
+    }
+    errors: list[str] = []
+    _validate_transport_snapshot(
+        snapshot,
+        topo,
+        T(),
+        "cuda",
+        errors,
+        group_supplied=False,
+        common_device=torch.device("cuda", 1),
+    )
+    assert any("device index" in e for e in errors), errors

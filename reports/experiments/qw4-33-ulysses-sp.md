@@ -35,7 +35,7 @@ OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONPATH=. python3 -m pytest \
   tests/distributed/transports/test_ulysses_sp_nccl_zero_shard.py -q -rs
 ```
 
-Result: **80 passed, 3 skipped** in 58.26s. Skipped items:
+Result: **83 passed, 3 skipped** in 50.66s (after code-review blocking fixes). Skipped items:
 
 - `test_ulysses_sp_nccl.py`: requires 2 visible CUDA GPUs + NCCL (unrun locally)
 - `test_ulysses_sp_nccl_sp4.py`: requires 4 visible CUDA GPUs + NCCL (unrun locally)
@@ -49,7 +49,7 @@ python3 -m pytest tests/validation/distributed/test_qwen4_ulysses_sp.py -q -rs \
   -k "qsa_harness or gdn_harness_reports or gdn_oracle"
 ```
 
-Result: **4 passed, 8 deselected** in 72.25s. Both QSA and GDN harness reports
+Result: **4 passed, 8 deselected** in 12.71s. Both QSA and GDN harness reports
 passed with the AVX2 fingerprint; QSA strict-reference head-slice invariance and
 GDN per-head/batched oracle cases passed.
 
@@ -59,7 +59,7 @@ Repository layout check:
 PYTHONPATH=. python3 ci/run.py layout -q
 ```
 
-Result: **40 passed, 1 skipped** in 33.26s (after final implementation/test files).
+Result: **40 passed, 1 skipped** in 11.61s (after final implementation/test files).
 
 Pre-commit on all changed files: trailing-whitespace, end-of-file, large-file,
 black, isort and flake8 hooks **Passed** (check-yaml no files).
@@ -70,15 +70,16 @@ tests; ROCm qualification; 4-rank GPU arithmetic invariance.
 ## Harness claims and limits measured
 
 - QSA dense causal stand-in: oracle self-check cases (`fp32`, `bf16`, `fp16`,
-  actual-geometry `fp32/bf16/fp16`, `reduced_hkv1_fp32`) passed; SP1/SP2 equal,
-  uneven `(5,3)`, and zero-token `(0,8)` reports passed for FP32/BF16/FP16 on
-  AVX512, and bounded reports passed under forced AVX2.
+  actual-geometry `fp32/bf16/fp16`, `reduced_hkv1_fp32`) passed; tested reports were
+  SP1/SP2 FP32 equal, SP2 BF16/FP16 uneven `(5,3)`, and SP2 FP32 zero-token `(0,8)`;
+  bounded SP1/SP2 FP32 report cases passed under forced AVX2.
 - GDN recurrence proxy: oracle self-check cases (closed-form ratio 2/3, two-token
   FP32/BF16-state with raw-bit BF16 state and rounding discriminator, packed
   multi-slot K=40, QK L2 norm K!=V, softplus threshold, actual geometry one/two
-  token, batched ratio2/two-token) passed. SP1/SP2/SP4 reports with equal, uneven,
-  and zero shards, BF16 state, per-head norm, non-default `channel_order`, and
-  two-step carry passed on AVX512; bounded SP1/SP2 report cases passed under AVX2.
+  token, batched ratio2/two-token) passed. Tested reports were SP1/SP2 FP32 baseline
+  equal shards, SP2 two-step carry, SP4 BF16-state/zero-shard `(0,2,0,2)` with
+  per-head norm and non-default `channel_order`, and the suite-manifest SP1/SP2 FP32
+  cases; bounded SP1/SP2 report cases passed under forced AVX2.
 - Real Gloo exchange/autograd (2-ranked and 4-ranked) compared raw-bit against
   independent simulation index math, including zero-token shards, QSA SP2 and GDN
   SP2/SP4 wrappers, QSA default SP2 and dense-proxy SP4 fail-closed behavior.
@@ -103,4 +104,11 @@ tests; ROCm qualification; 4-rank GPU arithmetic invariance.
 - Suite manifest `ws2_suite/v1` is a new local format with no existing repo
   consumer; CLI/CI registration remains a maintainer decision.
 - The harness implementation was reviewed in one zero-context code review round
-  after commit; findings/outstanding blockers are recorded in the PR draft.
+  after commit; blocking findings were fixed, remaining non-blocking findings and
+  coverage gaps are recorded in the design §9 and PR draft. Hardware NCCL modules
+  remain unrun minimal smoke/diagnostic implementations (2-rank QSA diagnostic is
+  diagnostic-only; SP4 main module covers equal/uneven positive shards; world 2/4
+  zero-shard probe is opt-in supervised); production GPU arithmetic invariance stays
+  with WS1/QW4-14..24 or maintainer waiver. The suite manifest loader/test matrix
+  gaps, oracle fixture recipe divergence, unpinned SHA-256 constants, and edge-case
+  validation gaps from code review are recorded as follow-up, not claimed fixed.

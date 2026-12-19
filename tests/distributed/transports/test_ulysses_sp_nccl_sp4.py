@@ -59,7 +59,7 @@ def _worker(rank: int, port: int) -> None:
     )
     try:
         transport = TorchDistributedUlyssesTransport()
-        shards = (1, 0, 2, 1)
+        shards = (1, 2, 1, 1)
         topo = UlyssesSPTopology(4, rank, shards)
         cpu_inputs = [
             torch.arange(length * 4 * 3, dtype=torch.float32).reshape(length, 4, 3) + r * 100
@@ -69,7 +69,7 @@ def _worker(rank: int, port: int) -> None:
         y = ulysses_seq_to_head_sharded(x, topo, transport=transport)
         expected = simulate_seq_to_head_sharded(cpu_inputs, topo, num_heads=4)[rank]
         assert raw_bitwise_equal(y.detach().cpu(), expected)
-        cpu_grads = [torch.full((4, 1, 3), float(s + 1)) for s in range(4)]
+        cpu_grads = [torch.full((5, 1, 3), float(s + 1)) for s in range(4)]
         y.backward(cpu_grads[rank].to(device))
         expected_grad = simulate_head_to_seq_sharded(cpu_grads, topo, num_heads=4)[rank]
         assert raw_bitwise_equal(x.grad.cpu(), expected_grad)

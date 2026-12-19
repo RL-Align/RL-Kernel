@@ -227,6 +227,7 @@ def _validate_transport_snapshot(
     errors: list[str],
     *,
     group_supplied: bool,
+    common_device: torch.device | None = None,
 ) -> tuple[str | None, str | None]:
     """Validate an observe() snapshot; return (canonical_backend, canonical_configured_device)."""
     if not isinstance(snapshot, Mapping):
@@ -296,6 +297,9 @@ def _validate_transport_snapshot(
             errors.append("CUDA configured_device must match current_cuda_device")
         if device_type != "cuda":
             errors.append("CUDA backend requires CUDA role tensors")
+        if common_device is not None and common_device.type == "cuda" and _is_int(current):
+            if common_device.index != current:
+                errors.append("role tensor device index must equal current_cuda_device")
     elif expected_device_type == "cpu":
         if configured not in (None, "cpu"):
             errors.append("Gloo requires configured_device None or 'cpu'")
@@ -366,12 +370,21 @@ def _build_local_record(
                 role_errors.append("role error must be a string or None")
             else:
                 role_errors.append(obs.error)
-        for attr, val in (
-            ("expected_global_heads", obs.expected_global_heads),
-            ("expected_head_dim", obs.expected_head_dim),
-        ):
-            if val is not None and (not _is_int(val) or val <= 0):
-                role_errors.append(f"{attr} must be a positive int or None")
+        expected_heads_valid = (
+            obs.expected_global_heads is not None
+            and _is_int(obs.expected_global_heads)
+            and obs.expected_global_heads > 0
+        )
+        if obs.expected_global_heads is not None and not expected_heads_valid:
+            role_errors.append("expected_global_heads must be a positive int or None")
+        expected_dim_valid = (
+            obs.expected_head_dim is not None
+            and _is_int(obs.expected_head_dim)
+            and obs.expected_head_dim > 0
+        )
+        if obs.expected_head_dim is not None and not expected_dim_valid:
+            role_errors.append("expected_head_dim must be a positive int or None")
+        original_shape_norm: tuple[int, ...] | None = None
         if obs.original_shape is not None:
             if isinstance(obs.original_shape, (str, bytes)) or not isinstance(
                 obs.original_shape, (tuple, list)
@@ -382,14 +395,7 @@ def _build_local_record(
                 if any(not _is_int(v) or v < 0 for v in shape):
                     role_errors.append("original_shape must contain nonnegative ints")
                 else:
-                    obs = UlyssesRoleObservation(
-                        name=obs.name,
-                        tensor=obs.tensor,
-                        expected_global_heads=obs.expected_global_heads,
-                        expected_head_dim=obs.expected_head_dim,
-                        original_shape=shape,
-                        error=obs.error,
-                    )
+                    original_shape_norm = shape
         tensor = obs.tensor
         dtype_str: str | None = None
         observed_shape: list[int] | None = None
@@ -421,7 +427,7 @@ def _build_local_record(
                     role_errors.append(
                         f"expected {expected_tokens} tokens for {direction}, got {tokens}"
                     )
-                if obs.expected_global_heads is not None:
+                if expected_heads_valid:
                     if obs.expected_global_heads % topology.sp_size:
                         role_errors.append("expected_global_heads must be divisible by sp_size")
                     expected_heads = (
@@ -432,18 +438,19 @@ def _build_local_record(
                     if heads != expected_heads:
                         role_errors.append("unexpected local/global head count")
                     resolved_heads = obs.expected_global_heads
-                else:
+                elif obs.expected_global_heads is None:
                     if direction == "seq_to_head":
                         if heads % topology.sp_size:
                             role_errors.append("inferred global heads must be divisible by sp_size")
                         resolved_heads = heads
                     else:
                         resolved_heads = heads * topology.sp_size
-                if obs.expected_head_dim is not None and head_dim != obs.expected_head_dim:
+                if expected_dim_valid and head_dim != obs.expected_head_dim:
                     role_errors.append("unexpected head_dim")
-                resolved_dim = (
-                    obs.expected_head_dim if obs.expected_head_dim is not None else head_dim
-                )
+                if obs.expected_head_dim is None:
+                    resolved_dim = head_dim
+                elif expected_dim_valid:
+                    resolved_dim = obs.expected_head_dim
             tensors_for_device.append(tensor)
         role_entries.append(
             {
@@ -453,7 +460,7 @@ def _build_local_record(
                 "dtype": dtype_str,
                 "observed_shape": observed_shape,
                 "original_shape": (
-                    list(obs.original_shape) if obs.original_shape is not None else None
+                    list(original_shape_norm) if original_shape_norm is not None else None
                 ),
                 "error": "; ".join(role_errors) if role_errors else None,
             }
@@ -462,6 +469,7 @@ def _build_local_record(
             errors.extend(f"role {obs.name!r}: {e}" for e in role_errors)
         role_tensors.append(tensor if tensor is not None else None)
     device_type: str | None = None
+    common_device: torch.device | None = None
     if tensors_for_device:
         devices = {t.device for t in tensors_for_device}
         if len(devices) != 1:
@@ -472,6 +480,7 @@ def _build_local_record(
                 errors.append(f"unsupported role device type {device.type!r}")
             else:
                 device_type = device.type
+                common_device = device
     input_splits, output_splits = _split_arrays(direction, topology)
     transport_snapshot: Any = None
     if validate_transport:
@@ -486,6 +495,7 @@ def _build_local_record(
             device_type,
             errors,
             group_supplied=group_supplied,
+            common_device=common_device,
         )
     record = {
         "op": op if isinstance(op, str) else "",
@@ -504,12 +514,142 @@ def _build_local_record(
     return record, role_tensors
 
 
+def _validate_record_fields(
+    record: dict[str, Any], index: int
+) -> tuple[dict[str, Any] | None, list[str]]:
+    errors: list[str] = []
+    if set(record.keys()) != _CANONICAL_RECORD_KEYS:
+        return None, [f"rank index {index}: record keys do not match schema"]
+    op = record["op"]
+    if not isinstance(op, str) or not op:
+        errors.append(f"rank {index}: op must be a nonempty str")
+    direction = record["direction"]
+    if direction not in {"seq_to_head", "head_to_seq"}:
+        errors.append(f"rank {index}: invalid direction")
+    validation_ok = record["validation_ok"]
+    if not isinstance(validation_ok, bool):
+        errors.append(f"rank {index}: validation_ok must be bool")
+    elif not validation_ok:
+        errors.append(f"rank {index}: validation_ok false: {record['general_errors']}")
+    general_errors = record["general_errors"]
+    if not isinstance(general_errors, list) or any(not isinstance(e, str) for e in general_errors):
+        errors.append(f"rank {index}: general_errors must be a list of strings")
+    topology = record["topology"]
+    topo_norm = None
+    if not isinstance(topology, Mapping) or set(topology.keys()) != {
+        "sp_size",
+        "shard_lengths",
+        "total_tokens",
+    }:
+        errors.append(f"rank {index}: malformed topology")
+    else:
+        sp_size = topology["sp_size"]
+        shards = topology["shard_lengths"]
+        total = topology["total_tokens"]
+        if not _is_int(sp_size) or sp_size <= 0:
+            errors.append(f"rank {index}: topology.sp_size must be a positive int")
+        if isinstance(shards, (str, bytes)) or not isinstance(shards, (list, tuple)):
+            errors.append(f"rank {index}: topology.shard_lengths must be a list/tuple")
+        else:
+            shards_list = list(shards)
+            if any(not _is_int(v) or v < 0 for v in shards_list):
+                errors.append(f"rank {index}: invalid shard_lengths entries")
+            elif _is_int(sp_size) and len(shards_list) != sp_size:
+                errors.append(f"rank {index}: shard_lengths length must equal sp_size")
+            if not _is_int(total) or total <= 0 or (_is_int(total) and sum(shards_list) != total):
+                errors.append(f"rank {index}: invalid topology.total_tokens")
+            if not errors:
+                topo_norm = {
+                    "sp_size": sp_size,
+                    "shard_lengths": shards_list,
+                    "total_tokens": total,
+                }
+    sp_rank = record["sp_rank"]
+    if not _is_int(sp_rank) or sp_rank < 0:
+        errors.append(f"rank {index}: sp_rank must be a nonnegative int")
+    layout_meta = record["layout_meta"]
+    if not isinstance(layout_meta, dict):
+        errors.append(f"rank {index}: layout_meta must be a dict")
+    else:
+        try:
+            json_safe(layout_meta)
+        except (TypeError, ValueError) as exc:
+            errors.append(f"rank {index}: layout_meta is not JSON-safe: {exc}")
+    device_type = record["device_type"]
+    if device_type not in {"cpu", "cuda"}:
+        errors.append(f"rank {index}: device_type must be cpu or cuda")
+    roles = record["roles"]
+    if not isinstance(roles, list) or not roles:
+        errors.append(f"rank {index}: roles must be a nonempty list")
+    else:
+        for r_idx, role in enumerate(roles):
+            if not isinstance(role, dict) or set(role.keys()) != _ROLE_KEYS:
+                errors.append(f"rank {index}: malformed role {r_idx}")
+                continue
+            if not isinstance(role["name"], str) or not role["name"]:
+                errors.append(f"rank {index}: role {r_idx} name must be nonempty str")
+            for field in ("global_heads", "head_dim"):
+                if not _is_int(role[field]) or role[field] <= 0:
+                    errors.append(f"rank {index}: role {r_idx} {field} must be positive int")
+            if role["dtype"] not in {"float32", "float16", "bfloat16"}:
+                errors.append(f"rank {index}: role {r_idx} invalid dtype")
+            for field in ("observed_shape", "original_shape"):
+                val = role[field]
+                if val is not None:
+                    if (
+                        isinstance(val, (str, bytes))
+                        or not isinstance(val, (list, tuple))
+                        or any(not _is_int(v) or v < 0 for v in val)
+                    ):
+                        errors.append(f"rank {index}: role {r_idx} invalid {field}")
+            if role["error"] is not None and not isinstance(role["error"], str):
+                errors.append(f"rank {index}: role {r_idx} error must be str or None")
+    for field in ("input_split_sizes", "output_split_sizes"):
+        splits = record[field]
+        if isinstance(splits, (str, bytes)) or not isinstance(splits, (list, tuple)):
+            errors.append(f"rank {index}: {field} must be a list")
+        else:
+            if any(not _is_int(v) or v < 0 for v in splits):
+                errors.append(f"rank {index}: {field} entries must be nonnegative ints")
+            elif _is_int(topology.get("sp_size") if isinstance(topology, Mapping) else None):
+                if len(splits) != topology["sp_size"]:
+                    errors.append(f"rank {index}: {field} length must equal sp_size")
+    transport = record["transport"]
+    if not isinstance(transport, Mapping) or set(transport.keys()) != _TRANSPORT_OBSERVE_KEYS:
+        errors.append(f"rank {index}: transport snapshot malformed")
+    else:
+        if not isinstance(transport["backend"], str):
+            errors.append(f"rank {index}: transport backend must be str")
+        for field in ("backend_supported", "api_available"):
+            if not isinstance(transport[field], bool):
+                errors.append(f"rank {index}: transport {field} must be bool")
+        for field in ("group_rank", "group_world_size"):
+            if not _is_int(transport[field]):
+                errors.append(f"rank {index}: transport {field} must be int")
+        if transport["backend_device_type"] not in {None, "cpu", "cuda"}:
+            errors.append(f"rank {index}: transport backend_device_type invalid")
+        if transport["configured_device"] is not None and not isinstance(
+            transport["configured_device"], str
+        ):
+            errors.append(f"rank {index}: transport configured_device invalid")
+        if transport["current_cuda_device"] is not None and not _is_int(
+            transport["current_cuda_device"]
+        ):
+            errors.append(f"rank {index}: transport current_cuda_device invalid")
+        if transport["observe_error"] is not None and not isinstance(
+            transport["observe_error"], str
+        ):
+            errors.append(f"rank {index}: transport observe_error invalid")
+    return topo_norm, errors
+
+
 def _validate_gathered(
     gathered: Any,
     topology: UlyssesSPTopology,
     transport_world: int,
     transport_rank: int | None,
 ) -> tuple[dict[str, Any], ...]:
+    del transport_rank
     if isinstance(gathered, (str, bytes)) or not isinstance(gathered, Sequence):
         raise UlyssesSPUnavailable("transport.preflight must return a sequence of records")
     if len(gathered) not in {topology.sp_size, transport_world}:
@@ -518,42 +658,20 @@ def _validate_gathered(
         raise UlyssesSPUnavailable("transport.preflight records must be mappings")
     records = tuple(dict(item) for item in gathered)
     errors: list[str] = []
+    topo_norms: list[dict[str, Any] | None] = []
     for index, record in enumerate(records):
-        if set(record.keys()) != _CANONICAL_RECORD_KEYS:
-            errors.append(f"rank index {index}: record keys do not match schema")
-            continue
-        if record.get("validation_ok") is not True:
-            errs = record.get("general_errors")
-            errors.append(f"rank index {index}: validation_ok false: {errs}")
-        roles = record.get("roles")
-        if not isinstance(roles, list):
-            errors.append(f"rank index {index}: roles must be a list")
-        else:
-            for role in roles:
-                if not isinstance(role, dict) or set(role.keys()) != _ROLE_KEYS:
-                    errors.append(f"rank index {index}: malformed role entry")
+        topo_norm, rec_errors = _validate_record_fields(record, index)
+        errors.extend(rec_errors)
+        topo_norms.append(topo_norm)
     if errors:
         raise UlyssesSPPreflightError("; ".join(errors))
+    if len(records) != topology.sp_size:
+        raise UlyssesSPPreflightError("gathered record count does not match topology.sp_size")
     canonical: list[tuple[Any, ...]] = []
     for index, record in enumerate(records):
-        topo = record["topology"]
-        if not isinstance(topo, Mapping) or set(topo.keys()) != {
-            "sp_size",
-            "shard_lengths",
-            "total_tokens",
-        }:
-            raise UlyssesSPPreflightError(f"record {index}: malformed topology")
-        shards = topo["shard_lengths"]
-        if isinstance(shards, (str, bytes)) or not isinstance(shards, (list, tuple)):
-            raise UlyssesSPPreflightError(f"record {index}: malformed shard_lengths")
-        topo_norm = {
-            "sp_size": topo["sp_size"],
-            "shard_lengths": list(shards),
-            "total_tokens": topo["total_tokens"],
-        }
         if record["sp_rank"] != index:
             raise UlyssesSPPreflightError("sp_rank must equal gathered index")
-        if record["transport"].get("group_rank") != record["sp_rank"]:
+        if record["transport"]["group_rank"] != record["sp_rank"]:
             raise UlyssesSPPreflightError("group_rank must equal sp_rank")
         roles = record["roles"]
         role_specs = [(r["name"], r["global_heads"], r["head_dim"], r["dtype"]) for r in roles]
@@ -561,14 +679,13 @@ def _validate_gathered(
             (
                 record["op"],
                 record["direction"],
-                topo,
+                topo_norms[index],
                 role_specs,
                 record["layout_meta"],
-                record["transport"].get("backend"),
+                record["transport"]["backend"],
                 record["device_type"],
             )
         )
-        # Validate per-rank splits against topology expectation for its own sp_rank.
         expected_local = topology.shard_lengths[index]
         if record["direction"] == "seq_to_head":
             exp_input = [expected_local] * topology.sp_size
@@ -581,7 +698,6 @@ def _validate_gathered(
             or list(record["output_split_sizes"]) != exp_output
         ):
             raise UlyssesSPPreflightError("per-rank split arrays do not match topology expectation")
-        record["_canonical_topo"] = topo_norm
     first = canonical[0]
     for index, item in enumerate(canonical[1:], start=1):
         if item != first:
@@ -590,9 +706,31 @@ def _validate_gathered(
         for dst in range(len(records)):
             if records[src]["input_split_sizes"][dst] != records[dst]["output_split_sizes"][src]:
                 raise UlyssesSPPreflightError("pairwise split compatibility failed")
-    if len(records) != topology.sp_size:
-        raise UlyssesSPPreflightError("gathered record count does not match topology.sp_size")
     return records
+
+
+def _preflight_and_validate(
+    transport: Any,
+    record: dict[str, Any],
+    topology: UlyssesSPTopology,
+) -> tuple[dict[str, Any], ...]:
+    transport_world = (
+        record["transport"].get("group_world_size")
+        if isinstance(record.get("transport"), Mapping)
+        else None
+    )
+    try:
+        gathered = transport.preflight(record)
+    except UlyssesSPError:
+        raise
+    except Exception as exc:
+        raise UlyssesSPUnavailable(f"preflight collective failed: {exc}") from exc
+    return _validate_gathered(
+        gathered,
+        topology,
+        transport_world if _is_int(transport_world) else topology.sp_size,
+        getattr(transport, "rank", None),
+    )
 
 
 def _validate_exchange_output(
@@ -644,85 +782,41 @@ def _run_exchange_tensor(
     transport: Any,
 ) -> torch.Tensor:
     input_splits, output_splits = _split_arrays(direction, topology)
-    if direction == "seq_to_head":
-        send = _pack_seq_to_head(tensor, topology)
+    send = (
+        _pack_seq_to_head(tensor, topology) if direction == "seq_to_head" else tensor.contiguous()
+    )
+    try:
         out = transport.all_to_all_single(
             send, input_split_sizes=input_splits, output_split_sizes=output_splits
         )
-        out = _validate_exchange_output(out, send, output_splits)
-        return out.contiguous()
-    send = tensor.contiguous()
-    out = transport.all_to_all_single(
-        send, input_split_sizes=input_splits, output_split_sizes=output_splits
-    )
+    except UlyssesSPError:
+        raise
+    except Exception as exc:
+        raise UlyssesSPUnavailable(f"all_to_all_single failed: {exc}") from exc
     out = _validate_exchange_output(out, send, output_splits)
+    if direction == "seq_to_head":
+        return out.contiguous()
     return _unpack_head_to_seq(out, topology, output_splits)
 
 
 class _UlyssesExchangeFn(torch.autograd.Function):
     @staticmethod
-    def forward(
-        ctx,
-        *args,
-    ):
-        # Last positional metadata block: topology, role_meta, op, direction,
-        # general_errors, layout_meta, transport, group_supplied.
-        num_tensors = len(args) - 8
+    def forward(ctx, *args):
+        # Last four positional metadata arguments: topology, record, transport, group_supplied.
+        num_tensors = len(args) - 4
         tensors = args[:num_tensors]
-        (
-            topology,
-            role_meta,
-            op,
-            direction,
-            general_errors,
-            layout_meta,
-            transport,
-            group_supplied,
-        ) = args[num_tensors:]
-        observations = [
-            UlyssesRoleObservation(
-                name=meta["name"],
-                tensor=tensor,
-                expected_global_heads=meta["global_heads"],
-                expected_head_dim=meta["head_dim"],
-                original_shape=(
-                    tuple(meta["original_shape"]) if meta["original_shape"] is not None else None
-                ),
-                error=meta.get("error"),
-            )
-            for tensor, meta in zip(tensors, role_meta, strict=True)
-        ]
-        record, _ = _build_local_record(
-            observations,
-            topology,
-            direction=direction,
-            op=op,
-            general_errors=general_errors,
-            layout_meta=layout_meta,
-            transport=transport,
-            group_supplied=group_supplied,
-            validate_transport=True,
+        topology, record, transport, group_supplied = args[num_tensors:]
+        _preflight_and_validate(transport, record, topology)
+        outputs = tuple(
+            _run_exchange_tensor(t, topology, record["direction"], transport) for t in tensors
         )
-        transport_world = (
-            record["transport"].get("group_world_size")
-            if isinstance(record["transport"], Mapping)
-            else None
-        )
-        gathered = transport.preflight(record)
-        _validate_gathered(
-            gathered,
-            topology,
-            transport_world if _is_int(transport_world) else topology.sp_size,
-            getattr(transport, "rank", None),
-        )
-        outputs = tuple(_run_exchange_tensor(t, topology, direction, transport) for t in tensors)
         ctx.set_materialize_grads(False)
         ctx.topology = topology
-        ctx.role_meta = role_meta
-        ctx.op = op
-        ctx.direction = direction
-        ctx.general_errors = tuple(general_errors)
-        ctx.layout_meta = layout_meta
+        ctx.role_meta = record["roles"]
+        ctx.op = record["op"]
+        ctx.direction = record["direction"]
+        ctx.general_errors = tuple(record["general_errors"])
+        ctx.layout_meta = record["layout_meta"]
         ctx.transport = transport
         ctx.group_supplied = group_supplied
         ctx.input_shapes = [tuple(t.shape) for t in tensors]
@@ -740,11 +834,9 @@ class _UlyssesExchangeFn(torch.autograd.Function):
         device = ctx.device
         guard = torch.cuda.device(device) if device.type == "cuda" else _NullDeviceGuard()
         with guard:
-            grad_tensors: list[torch.Tensor] = []
             if len(grad_outputs) != len(ctx.output_shapes):
-                # Single-output Function returns a grad tensor directly if one output.
-                if len(ctx.output_shapes) == 1:
-                    grad_outputs = (grad_outputs[0] if len(grad_outputs) == 1 else grad_outputs,)
+                raise UlyssesSPError("output gradient count mismatch")
+            grad_tensors: list[torch.Tensor] = []
             for grad, shape, dtype in zip(
                 grad_outputs, ctx.output_shapes, ctx.output_dtypes, strict=True
             ):
@@ -767,7 +859,7 @@ class _UlyssesExchangeFn(torch.autograd.Function):
                         if meta["original_shape"] is not None
                         else None
                     ),
-                    error=meta.get("error"),
+                    error=None,
                 )
                 for grad, meta in zip(grad_tensors, ctx.role_meta, strict=True)
             ]
@@ -782,25 +874,14 @@ class _UlyssesExchangeFn(torch.autograd.Function):
                 group_supplied=ctx.group_supplied,
                 validate_transport=True,
             )
-            gathered = ctx.transport.preflight(record)
-            transport_world = (
-                record["transport"].get("group_world_size")
-                if isinstance(record["transport"], Mapping)
-                else None
-            )
-            _validate_gathered(
-                gathered,
-                topology,
-                transport_world if _is_int(transport_world) else topology.sp_size,
-                getattr(ctx.transport, "rank", None),
-            )
+            _preflight_and_validate(ctx.transport, record, topology)
             input_grads = [
                 _run_exchange_tensor(g, topology, backward_direction, ctx.transport)
                 for g in grad_tensors
             ]
         needs = ctx.needs_input_grad[: len(input_grads)]
         result = [g if need else None for g, need in zip(input_grads, needs, strict=True)]
-        result.extend([None] * 8)
+        result.extend([None] * 4)
         return tuple(result)
 
 
@@ -915,58 +996,46 @@ def _many_impl(
     else:
         group_supplied = False
     resolved = _resolve_transport(group, transport)
-    record, _ = _build_local_record(
-        observations,
-        topology,
-        direction=direction,
-        op=op,
-        general_errors=general_errors,
-        layout_meta=layout_meta,
-        transport=resolved,
-        group_supplied=group_supplied,
-        validate_transport=True,
+    candidate_tensors = (
+        [
+            obs.tensor
+            for obs in observations
+            if isinstance(obs, UlyssesRoleObservation) and isinstance(obs.tensor, torch.Tensor)
+        ]
+        if isinstance(observations, Sequence) and not isinstance(observations, (str, bytes))
+        else []
     )
-    transport_world = (
-        record["transport"].get("group_world_size")
-        if isinstance(record["transport"], Mapping)
-        else None
+    common_device = None
+    if candidate_tensors and len({t.device for t in candidate_tensors}) == 1:
+        common_device = candidate_tensors[0].device
+    guard = (
+        torch.cuda.device(common_device)
+        if common_device is not None and common_device.type == "cuda"
+        else _NullDeviceGuard()
     )
-    try:
-        gathered = resolved.preflight(record)
-    except UlyssesSPError:
-        raise
-    except Exception as exc:
-        raise UlyssesSPUnavailable(f"preflight collective failed: {exc}") from exc
-    _validate_gathered(
-        gathered,
-        topology,
-        transport_world if _is_int(transport_world) else topology.sp_size,
-        getattr(resolved, "rank", None),
-    )
-    tensors = [obs.tensor for obs in observations]
-    if any(t is None for t in tensors):
-        raise UlyssesSPPreflightError("preflight succeeded with missing role tensor")
-    canonical_role_meta = [
-        {
-            "name": role["name"],
-            "global_heads": role["global_heads"],
-            "head_dim": role["head_dim"],
-            "original_shape": role["original_shape"],
-            "error": None,
-        }
-        for role in record["roles"]
-    ]
-    outputs = _UlyssesExchangeFn.apply(
-        *tensors,
-        topology,
-        canonical_role_meta,
-        op,
-        direction,
-        tuple(general_errors),
-        _canonical_layout_meta(layout_meta, []),
-        resolved,
-        group_supplied,
-    )
+    with guard:
+        record, _ = _build_local_record(
+            observations,
+            topology,
+            direction=direction,
+            op=op,
+            general_errors=general_errors,
+            layout_meta=layout_meta,
+            transport=resolved,
+            group_supplied=group_supplied,
+            validate_transport=True,
+        )
+        if not record["validation_ok"]:
+            _preflight_and_validate(resolved, record, topology)
+            raise UlyssesSPPreflightError(
+                "; ".join(record["general_errors"]) or "invalid local record"
+            )
+        tensors: list[torch.Tensor] = []
+        for obs in observations:
+            if not isinstance(obs.tensor, torch.Tensor):
+                raise UlyssesSPPreflightError(f"role {obs.name!r} tensor missing after validation")
+            tensors.append(obs.tensor)
+        outputs = _UlyssesExchangeFn.apply(*tensors, topology, record, resolved, group_supplied)
     if len(tensors) == 1:
         return (outputs,)
     return tuple(outputs)

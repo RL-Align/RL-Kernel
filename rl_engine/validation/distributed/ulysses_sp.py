@@ -1578,12 +1578,11 @@ def run_qwen4_qsa_sp_equivalence(
         local_lses: list[torch.Tensor] = []
         for rank in range(sp_size):
             start, end = bounds[rank]
-            q_slice = q[start:end].contiguous()
-            k_slice = k[start:end].contiguous()
-            v_slice = v[start:end].contiguous()
-            for role_name, t in (("q", q_slice), ("k", k_slice), ("v", v_slice)):
+            for role_idx, (role_name, full_t) in enumerate((("q", q), ("k", k), ("v", v))):
                 name = f"r{rank}.step1.control.ownership.input.{role_name}"
-                check = _check_object(t, t)
+                expected_input = full_t.narrow(0, start, end - start).contiguous()
+                observed_input = per_rank_inputs[rank][role_idx]
+                check = _check_object(expected_input, observed_input)
                 checks[name] = check
                 if check["status"] == "failed":
                     failed_checks.append(name)
@@ -1604,11 +1603,17 @@ def run_qwen4_qsa_sp_equivalence(
             tb_name = f"r{rank}.step1.control.expected_token_bounds"
             topo_start, topo_end = topology.token_range(rank)
             if (start, end) != (topo_start, topo_end):
-                checks[tb_name] = _check_object(
-                    q[start:end], q[start : max(start, end - 1)] if end > start else q[start:end]
+                tb_check = _check_object(
+                    q.narrow(0, start, end - start).contiguous(),
+                    q.narrow(0, topo_start, topo_end - topo_start).contiguous(),
                 )
+                tb_check["status"] = "failed"
             else:
-                checks[tb_name] = _check_object(q[start:end], q[start:end])
+                tb_check = _check_object(
+                    q.narrow(0, start, end - start).contiguous(),
+                    q.narrow(0, topo_start, topo_end - topo_start).contiguous(),
+                )
+            checks[tb_name] = tb_check
             if checks[tb_name]["status"] == "failed":
                 failed_checks.append(tb_name)
             # Local geometry strict attention (direct SP1 slice vs post-exchange).
@@ -2123,16 +2128,20 @@ def run_qwen4_gdn_sp_equivalence(
                 layout_r = layouts[r]
                 ex_q, ex_k, ex_v, ex_z, ex_a, ex_b = exchanged[r]
                 # input ownership token slices
-                for role_name, expected_slice, local_slice in (
-                    ("q", full_q[start:end], full_q[start:end]),
-                    ("k", full_k[start:end], full_k[start:end]),
-                    ("v", full_v[start:end], full_v[start:end]),
-                    ("z", z[start:end], z[start:end]),
-                    ("a", a_in[start:end], a_in[start:end]),
-                    ("b", b_in[start:end], b_in[start:end]),
+                for role_idx, (role_name, full_t) in enumerate(
+                    (
+                        ("q", full_q),
+                        ("k", full_k),
+                        ("v", full_v),
+                        ("z", z),
+                        ("a", a_in),
+                        ("b", b_in),
+                    )
                 ):
                     name = f"r{r}.step{step}.control.ownership.input.{role_name}"
-                    check = _check_object(expected_slice.contiguous(), local_slice.contiguous())
+                    expected_slice = full_t.narrow(0, start, end - start).contiguous()
+                    local_slice = per_rank_inputs[r][role_idx][: (end - start)]
+                    check = _check_object(expected_slice, local_slice.contiguous())
                     checks[name] = check
                 # exchanged roles ownership
                 q_hs, q_he = _head_slice_range(hk, sp_size, r)
