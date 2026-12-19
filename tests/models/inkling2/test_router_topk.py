@@ -31,19 +31,39 @@ def test_a_row_does_not_depend_on_its_batch():
         assert torch.equal(stable_topk_descending(x[i : i + 1], 8), full[i : i + 1])
 
 
-def test_route_uses_the_same_ids_as_the_reference_sort():
+@pytest.mark.parametrize("rows", [1, 5, 64, 777])
+@pytest.mark.parametrize("quantize", [False, True])
+def test_fused_route_is_bitwise_the_eager_sequence(rows, quantize):
+    from rl_engine.backends.shared.triton.inkling2_ws1.router_topk import route_topk_weights
+    from rl_engine.models.inkling2.strict.ops import fold_last
+
+    g = torch.Generator(device="cuda").manual_seed(rows)
+    logits = torch.randn(rows, 128, device="cuda", generator=g) * 3
+    if quantize:
+        logits = (logits * 2).round() / 2
+    scores = torch.sigmoid(logits)
+    bias = torch.randn(128, device="cuda", generator=g) * 0.1
+    if quantize:
+        bias = torch.zeros_like(bias)
+    ids, weights = route_topk_weights(scores, bias, 8, 2.5)
+    choice = scores + bias.float()
+    want_ids = torch.argsort(choice, dim=-1, descending=True, stable=True)[:, :8]
+    selected = scores.gather(1, want_ids)
+    want_w = selected / (fold_last(selected) + 1e-20).unsqueeze(-1) * 2.5
+    assert torch.equal(ids, want_ids)
+    assert torch.equal(weights, want_w)
+    assert weights.dtype == torch.float32 and ids.dtype == torch.int64
+
+
+def test_route_with_gradients_keeps_the_eager_path():
     from rl_engine.models.inkling2.strict.ops import route
 
     g = torch.Generator(device="cuda").manual_seed(2)
-    x = torch.randn(64, 256, device="cuda", generator=g).bfloat16()
-    w = torch.randn(128, 256, device="cuda", generator=g).bfloat16()
+    x = torch.randn(16, 256, device="cuda", generator=g).bfloat16()
+    w = torch.randn(128, 256, device="cuda", generator=g).bfloat16().requires_grad_()
     bias = torch.randn(128, device="cuda", generator=g)
-    ids, weights = route(x, w, bias, top_k=8, route_scale=2.5)
-    from rl_engine.models.inkling2.strict import ops
-
-    scores = torch.sigmoid(ops.det_linear(x, w, out_dtype=torch.float32))
-    want = torch.argsort(scores + bias.float(), dim=-1, descending=True, stable=True)[:, :8]
-    assert torch.equal(ids, want)
+    _, weights = route(x, w, bias, top_k=8, route_scale=2.5)
+    assert weights.requires_grad
 
 
 @pytest.mark.parametrize("tokens", [1, 2, 7, 64, 130, 512])
