@@ -172,14 +172,25 @@ def test_inner_tree_caller_padding_signed_zero():
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("width", [4096, 32768])
-def test_inner_tree_long_strided_row(dtype, width):
+def test_long_strided_row(order, dtype, width):
     """Exercise long stride-two rows up to the largest benchmark width."""
-    order = torch_ordered.ReductionOrdering.INNER_TREE
     x = torch.randn((1, 2 * width), generator=torch.Generator().manual_seed(41)).to("cuda", dtype)
     row = x[:, ::2]
     actual = triton_rows(row, reduction_ordering=order)
     expected = torch_ordered.sum(row, -1, order)
     assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+
+
+@pytest.mark.parametrize("stride", [1, 2])
+def test_left_fold_carries_across_chunks(stride):
+    """Independent reductions of the two halves would return zero instead of one."""
+    order = torch_ordered.ReductionOrdering.LEFT_FOLD
+    x = torch.zeros((1, 32768 * stride), device="cuda", dtype=torch.float32)[:, ::stride]
+    x[0, 0] = 1e8
+    x[0, 16384] = -1e8
+    x[0, 16385] = 1
+    actual = triton_rows(x, reduction_ordering=order)
+    assert actual.item() == 1.0
 
 
 @pytest.mark.parametrize(("dtype", "magnitude"), [(torch.float32, 1e8), (torch.bfloat16, 1024)])
