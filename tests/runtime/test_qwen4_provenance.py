@@ -1789,10 +1789,19 @@ def test_qsa_and_ple_fp8_recipe_precedence(fixture_catalog, fixture_prov):
     codes = _codes(q4.validate_qwen4_runtime_provenance(bad, allow_metadata_only=True))
     assert q4.OPERATOR_QUANT_RECIPE_MISMATCH in codes
 
-    # FP16 training FP4 is diagnostic but strict profile-unsupported.
+    # FP16 training FP4 is diagnostic but strict profile-unsupported (both K/V checked).
     bad = _resign(
         fixture_prov,
         qsa_cache=q4.QSACacheReadback.from_layers(_training_fp4_layers(dequant_dtype="float16")),
+    )
+    codes = _codes(q4.validate_qwen4_runtime_provenance(bad, allow_metadata_only=True))
+    assert q4.PROFILE_UNSUPPORTED_V1 in codes
+    mixed_layers = list(_training_fp4_layers())
+    k_obs, v_obs = mixed_layers[0].kv_tensors
+    mixed_layers[0] = replace(mixed_layers[0], kv_tensors=(k_obs, replace(v_obs, dtype="float16")))
+    bad = _resign(
+        fixture_prov,
+        qsa_cache=q4.QSACacheReadback.from_layers(mixed_layers),
     )
     codes = _codes(q4.validate_qwen4_runtime_provenance(bad, allow_metadata_only=True))
     assert q4.PROFILE_UNSUPPORTED_V1 in codes
@@ -2381,6 +2390,10 @@ def test_gpu_guarded_live_observations_and_topology():
     assert obs.storage_kind == "live"
     assert obs.device == device
     assert obs.is_contiguous
+    gdn_state = torch.zeros((1, 32, 128, 128), device="cuda", dtype=torch.bfloat16)
+    assert rb.TensorObservation.from_tensor(gdn_state).shape == (1, 32, 128, 128)
+    qsa_kv = torch.zeros((2, 4, 2, 256), device="cuda", dtype=torch.bfloat16)
+    assert rb.TensorObservation.from_tensor(qsa_kv).dtype == "bfloat16"
     # Small live GPU PLE safetensors_stream observation.
     ple_conv = torch.zeros((1, 2048, 3), device="cuda", dtype=torch.bfloat16)
     ple_layer = q4.PLELayerReadback(
@@ -2471,3 +2484,28 @@ def test_catalog_missing_vs_empty_diagnostics(monkeypatch, fixture_prov):
         _set_entry(fixture_prov, key, entry), allow_metadata_only=True
     )
     assert q4.OPERATOR_POLICY_INVALID in _codes(verdict)
+
+
+def test_live_cpu_under_cuda_meta_and_gpu_table_negatives(fixture_catalog, fixture_prov):
+    live_conv = rb.TensorObservation.from_tensor(torch.zeros((1, 8192, 3), dtype=torch.bfloat16))
+    layers = list(_gdn_layers())
+    layers[0] = replace(layers[0], conv_state=live_conv)
+    bad = _resign(fixture_prov, gdn_cache=q4.GDNCacheReadback.from_layers(layers))
+    assert q4.CACHE_DEVICE_MISMATCH in _codes(
+        q4.validate_qwen4_runtime_provenance(bad, allow_metadata_only=True)
+    )
+    layers = list(_gdn_layers())
+    layers[0] = replace(layers[0], recurrent_state=_meta((1, 32, 128, 128), device="meta"))
+    bad = _resign(fixture_prov, gdn_cache=q4.GDNCacheReadback.from_layers(layers))
+    assert q4.CACHE_DEVICE_MISMATCH in _codes(
+        q4.validate_qwen4_runtime_provenance(bad, allow_metadata_only=True)
+    )
+    gpu_table = _meta(
+        (q4.ple_table_geometry()["rounded_logical_rows"], 128),
+        dtype="bfloat16",
+        device="cuda:0",
+    )
+    bad = _resign(fixture_prov, ple_cache=_ple_cache(placement="pinned_host", table=gpu_table))
+    assert q4.PLE_PLACEMENT_MISMATCH in _codes(
+        q4.validate_qwen4_runtime_provenance(bad, allow_metadata_only=True)
+    )
