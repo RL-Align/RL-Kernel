@@ -249,6 +249,9 @@ class FrameworkOperatorIntegration:
         missing_hooks: list[str] = []
         missing_calls: list[str] = []
         wrong_backends: list[str] = []
+        platforms = {"cuda", "rocm"}
+        if (self.framework, self.target) == ("vllm", "rollout"):
+            platforms.add("npu")
         for module in self.plan.cases:
             selected = self.plan.implementation_for(module, self.target)
             if selected is not Implementation.RL_KERNEL:
@@ -264,8 +267,8 @@ class FrameworkOperatorIntegration:
                 wrong_backends.append(f"{module}={operator['backend_id']}")
             elif _contains_triton(operator):
                 wrong_backends.append(f"{module}=triton")
-            elif _runtime_platform(operator.get("provenance")) not in {"cuda", "rocm"}:
-                wrong_backends.append(f"{module}=non-cuda/rocm")
+            elif _runtime_platform(operator.get("provenance")) not in platforms:
+                wrong_backends.append(f"{module}=non-{'/'.join(sorted(platforms))}")
         failures: list[str] = []
         if missing_hooks:
             failures.append("missing hooks: " + ", ".join(missing_hooks))
