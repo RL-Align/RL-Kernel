@@ -2705,6 +2705,7 @@ def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
         integration = VllmIntegration(plan, rl_kernel_operators={}, defer_persist=True)
         rollback.callback(integration.disarm)
         _install_vllm_patches(integration, rollback)
+        _allow_vllm_parameters_on_eager_fast_path()
         set_active_integration("vllm", integration)
         rollback.callback(clear_active_integration, "vllm", expected=integration)
         integration.activate_persistence()

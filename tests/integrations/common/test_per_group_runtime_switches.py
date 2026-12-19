@@ -83,11 +83,18 @@ def test_vllm_install_switches_and_worker_ipc(monkeypatch, selected):
         vllm.distributed, "get_tp_group", lambda: NS(world_size=2, device_group=group)
     )
     monkeypatch.setattr(collectives, "collective_for_group", allocations)
-    worker = NS(vllm_config=NS(parallel_config=NS(prefill_context_parallel_size=1)))
+    worker = NS(
+        vllm_config=NS(
+            parallel_config=NS(prefill_context_parallel_size=1),
+            scheduler_config=NS(max_num_batched_tokens=8192),
+            model_config=NS(get_hidden_size=lambda: 5120, dtype=torch.bfloat16),
+        )
+    )
     monkeypatch.setattr(
         memory, "patch_weight_pool", lambda *, prepare: prepare(worker) if prepare else None
     )
     for name in (
+        "_allow_vllm_parameters_on_eager_fast_path",
         "_install_flash_attn_ops_compatibility",
         "_patch_rocm_weight_cache_refresh",
         "_patch_qwen3_layer_alignment_diagnostics",
@@ -112,9 +119,11 @@ def test_vllm_install_switches_and_worker_ipc(monkeypatch, selected):
     assert vrun.install_vllm_integration(plan) is integration
     with pytest.raises(RuntimeError, match="another plan"):
         vrun.install_vllm_integration(IntegrationPlan.from_mode("off"))
-    assert allocations.call_count == int(plan.group_enabled(G5))
+    vrun._allow_vllm_parameters_on_eager_fast_path.assert_called_once_with()
     if plan.group_enabled(G5):
-        allocations.assert_called_once_with(group)
+        allocations.assert_called_once_with(group, min_size_bytes=8192 * 5120 * 2)
+    else:
+        allocations.assert_not_called()
     assert vrun._patch_sampler.called == plan.group_enabled(G4)
     assert vrun._patch_strict_lm_head_linear.called == plan.group_enabled(G4)
     if plan.group_enabled(G1) or plan.group_enabled(G2):
@@ -131,9 +140,9 @@ def test_vllm_install_switches_and_worker_ipc(monkeypatch, selected):
 @pytest.mark.parametrize("selected", ["G1", "G2", "G3", "G4", "G2,G5"])
 def test_megatron_install_switches(monkeypatch, selected):
     plan = IntegrationPlan.from_groups(selected)
-    active = {}
-    monkeypatch.setattr(mrun, "get_active_integration", active.get)
-    monkeypatch.setattr(mrun, "set_active_integration", active.__setitem__)
+    from rl_engine.integrations.common import state
+
+    monkeypatch.setattr(state, "_ACTIVE", {})
     for name in (
         "_patch_layer_alignment_diagnostics",
         "_patch_strict_rocm_rope",

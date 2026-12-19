@@ -936,7 +936,16 @@ def test_off_inside_enclosing_transaction_discards_staged_strict(tmp_path, stric
 
 @pytest.mark.parametrize("before_mode", ["strict", "observe"])
 def test_off_after_a_mode_leaves_no_stale_exports(tmp_path, monkeypatch, before_mode):
-    """Switching strict/observe -> off must not leak any strict-only variable."""
+    """Switching to off must clear stale group overrides and strict-only variables."""
+    group_envs = (
+        "RL_KERNEL_GROUPS",
+        "RL_KERNEL_GROUP_MODE",
+        "RL_KERNEL_MODEL_FAMILY",
+        "RL_KERNEL_PRESET",
+        "RL_KERNEL_GROUPS_VALIDATED",
+    )
+    for name in group_envs:
+        monkeypatch.setenv(name, "stale")
     monkeypatch.setenv("RL_KERNEL_STRICT_CANONICAL_TP", "8")
     monkeypatch.setenv("RL_KERNEL_STRICT_CANONICAL_VOCAB_SIZE", "262144")
     monkeypatch.setenv("RL_KERNEL_MEGATRON_STRICT_MOE", "1")
@@ -953,13 +962,16 @@ def test_off_after_a_mode_leaves_no_stale_exports(tmp_path, monkeypatch, before_
     for name in CASE_ENVS:
         assert os.environ[name] == "P/P", name
     assert os.environ[CONSISTENCY_ENV] == resolve_consistency("off").to_environment_value()
-    # The managed set is the exported selection plus the rollout and strict-only toggles.
+    # Group settings would override the legacy P/P cases in worker processes.
+    for name in group_envs:
+        assert name not in os.environ, name
     managed = (
         "RL_KERNEL_MODE",
         CONSISTENCY_ENV,
         READBACK_ENV,
         VLLM_INTEGRATION_ENV,
         *CASE_ENVS,
+        *group_envs,
         *STRICT_ONLY_EXPORTS,
     )
     assert set(managed) == set(EXPORTED_ENVIRON)

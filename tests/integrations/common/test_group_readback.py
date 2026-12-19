@@ -81,3 +81,16 @@ def test_fallback_guard():
         relaxed.execute_group(G4, "selected_logp", operator, None, backend="rlkernel.logp")
     assert strict.readback()["groups"]["G4"]["fallback"]
     assert relaxed.readback()["groups"]["G4"]["call_count"] == 0
+
+
+@pytest.mark.parametrize("previous", [None, "old"])
+def test_hook_rollback_restores_group_and_module_evidence(previous):
+    integration = _integration(IntegrationPlan.from_groups("G4"))
+    if previous is not None:
+        integration.record_installed_hook("logp", previous)
+    before = integration.readback()
+    undo = []
+    integration.record_installed_hook("logp", "new", on_rollback=undo.append)
+    assert "new" in integration.readback()["groups"]["G4"]["installed_hooks"]
+    undo.pop()()
+    assert integration.readback() == before
