@@ -6,15 +6,21 @@ and FP32 accumulation. The strict path always applies routing weights in
 SiTU before the BF16 store. The home combine folds the 16 returned slots
 in router order without another multiplication.
 
+The [validation summary](summary.json) covers the paired kernel run,
+the separate BMM comparison, both full-owner runs and the checkpoint
+audit. For the 16-expert measurements, each array follows `tokens` order
+(1, 8, 64, 512, 2,048 and 4,096). Memory peaks are incremental MiB above
+resident tensors.
+
 ## Comparing the two kernels
 
-The [paired run](h100-weighted-comparison.json) compares the previous
+The paired run compares the
 `k31-mxfp4-tile16x128-sm90-v2` kernel at `3c9f2c6e` with
-`k31-mxfp4-triton-sm90-v3` at `a3398c23` on one H100 NVL. Both runs select
-`route_weight_placement="situ_glu"`. SHA-256 matched across the two runs
-for packed weights, scales, latent inputs, route probabilities and upstream
-gradients. The previous default applied weights after the down projection
-and would change the comparison.
+`k31-mxfp4-triton-sm90-v3` (source tree at `d85d7350`) on one H100 NVL.
+Both runs set `route_weight_placement="situ_glu"` to isolate the kernel
+change. SHA-256 digests matched for packed weights, scales, latent inputs,
+route probabilities and upstream gradients. The previous default applied
+weights after the down projection.
 
 Each token selects the same 16 of 28 local experts. The two projections,
 weighted activation and home combine run on one GPU with the EP=32 rank-0
@@ -23,21 +29,14 @@ this measurement. The forward uses `no_grad`. The backward measures the
 vector-Jacobian product (VJP) for the owner inputs and route weights on a
 retained graph. All timings are median CUDA-event milliseconds after three
 warmups and seven samples. The last column counts changed BF16 elements
-of the combined forward output out of `T × 3584`.
+in the combined forward output (`T × 3584` elements). The table shows the
+smallest and largest batches. The summary includes all six sizes.
 
 | Profile | T | v2 forward | v3 forward | v2 VJP | v3 VJP | BF16 changes |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | W4A16 | 1 | 1.018 | 1.418 | 1.396 | 1.143 | 66 |
-| W4A16 | 8 | 1.524 | 1.441 | 2.222 | 1.191 | 298 |
-| W4A16 | 64 | 4.961 | 1.499 | 5.019 | 1.213 | 3,932 |
-| W4A16 | 512 | 33.024 | 2.493 | 32.858 | 2.127 | 34,310 |
-| W4A16 | 2048 | 129.446 | 6.511 | 128.496 | 5.858 | 143,604 |
 | W4A16 | 4096 | 257.926 | 11.612 | 255.806 | 10.873 | 281,253 |
 | W4A8 | 1 | 1.180 | 1.625 | 1.394 | 1.230 | 1 |
-| W4A8 | 8 | 1.688 | 1.580 | 2.232 | 1.194 | 6 |
-| W4A8 | 64 | 5.248 | 1.631 | 5.011 | 1.216 | 518 |
-| W4A8 | 512 | 35.098 | 2.610 | 32.866 | 2.106 | 2,653 |
-| W4A8 | 2048 | 137.526 | 6.740 | 128.509 | 5.876 | 13,447 |
 | W4A8 | 4096 | 274.160 | 12.226 | 256.271 | 10.958 | 22,795 |
 
 At T=4096, W4A16 forward improved **22.21×** and the VJP improved
@@ -55,8 +54,8 @@ The old `grouped-v1` profiles are rejected. The new profiles are
 
 ## Comparison with active-expert BMM
 
-A [separate run](h100-benchmark.json) decodes the same 16 active matrices
-on each projection and calls `torch.bmm` for the baseline. It shares the
+In a separate run, the baseline decodes the same 16 active matrices for
+each projection and calls `torch.bmm`. It shares the
 weighted SiTU, combine and, for W4A8, activation quantizer with v3. The
 CUDA Graph column times only forward replay after warmup and capture.
 
@@ -74,7 +73,7 @@ contract fixes the tile order independently of cuBLAS and batch size.
 
 ## Training with all 896 experts active
 
-Both [full-owner runs](h100-training.json) use synthetic W4A16 banks for
+Both full-owner runs use synthetic W4A16 banks for
 all 896 experts on one GPU at EP=1. Each of 4,096 tokens independently
 selects 16 distinct experts. The 65,536 pre-dispatched rows produce 48 to
 101 rows per expert. Timing starts after dispatch and includes both
@@ -109,8 +108,7 @@ regression passed 750 tests including the grouped suite. Nine tests need
 optional quantization baselines. These 13 tests were skipped. Separate
 extension, build and runtime layout checks passed 41 tests.
 
-The [checkpoint audit](h100-qualification.json) uses layer 1 expert 0
-from the second shard of
+The checkpoint audit uses layer 1, expert 0 from the second shard of
 `moonshotai/Kimi-K3.1-Pro@80aff651e9b2d2f5b9f70f92a0a7a77054418e16`.
 It checks each tensor against its cached SHA-256 and the pinned first row.
 Only expert 0 uses unmodified checkpoint data. The other 15 active experts
@@ -143,7 +141,8 @@ tile with eight warps and three stages. The generated PTX contains
 
 Run from the repository root on SM90 with enough memory for the selected
 bank size. The 896-expert packed bank occupies 15,722,348,544 bytes before
-load-time validation copies, scratch and activations.
+load-time validation copies, scratch and activations. The benchmark
+commands write individual samples to the selected output files.
 
 ```bash
 export PYTHONPATH="$PWD"
