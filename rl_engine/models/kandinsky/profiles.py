@@ -53,11 +53,13 @@ LITE_CONFIG_CONTRACT = {
     },
 }
 
+LITE_MANIFEST_FINGERPRINT = "3220c70d5add461520ccb207353b206b835a3cde904e165715582e4166446e18"
 LITE_PROFILE_SPEC = CheckpointProfile(
     profile=LITE_PROFILE,
     repo_id=LITE_REPO_ID,
     revision=LITE_REVISION,
     component_roles=LITE_COMPONENT_ROLES,
     config_contract=LITE_CONFIG_CONTRACT,
+    manifest_fingerprint=LITE_MANIFEST_FINGERPRINT,
 )
 LITE_MANIFEST_PATH = Path(__file__).with_name("pinned_lite_5s.json")

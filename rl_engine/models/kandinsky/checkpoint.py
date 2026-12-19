@@ -33,6 +33,7 @@ class CheckpointProfile:
     config_contract: Mapping[str, Mapping[str, Any]] = field(
         default_factory=lambda: MappingProxyType({})
     )
+    manifest_fingerprint: str | None = None
 
     def __post_init__(self) -> None:
         for name in ("profile", "repo_id", "revision"):
@@ -40,6 +41,11 @@ class CheckpointProfile:
             _require(
                 isinstance(value, str) and bool(value),
                 f"profile {name} must be a non-empty string",
+            )
+        if self.manifest_fingerprint is not None:
+            _require(
+                _is_sha256(self.manifest_fingerprint),
+                "profile manifest_fingerprint must be a lowercase sha256",
             )
         _require(
             isinstance(self.component_roles, Mapping) and bool(self.component_roles),
@@ -380,6 +386,13 @@ class CheckpointManifest:
                 self.components[name].config_expect,
                 context=name,
             )
+        if profile.manifest_fingerprint is not None:
+            actual_fingerprint = self.fingerprint()
+            _require(
+                actual_fingerprint == profile.manifest_fingerprint,
+                f"checkpoint manifest fingerprint changed: expected "
+                f"{profile.manifest_fingerprint}, got {actual_fingerprint}",
+            )
 
     def component(self, name: str) -> PinnedComponent:
         try:
@@ -632,7 +645,11 @@ def verify_checkpoint(
     verify_tensors: bool = True,
     verify_configs: bool = True,
 ) -> CheckpointManifest:
-    """Verify all pinned components of a local checkpoint directory."""
+    """Verify all pinned components of a local checkpoint directory.
+
+    When ``manifest`` is supplied, ``profile`` is required so identity checks
+    cannot be bypassed; omitting both uses the pinned Lite manifest.
+    """
     if manifest is None:
         if profile is not None:
             raise CheckpointIdentityError(
@@ -640,6 +657,10 @@ def verify_checkpoint(
             )
         manifest = load_lite_manifest()
     else:
+        if profile is None:
+            raise CheckpointIdentityError(
+                "verify_checkpoint requires a profile when a manifest is supplied"
+            )
         manifest.validate(profile=profile)
     root_path = Path(root)
     for name in sorted(manifest.components):

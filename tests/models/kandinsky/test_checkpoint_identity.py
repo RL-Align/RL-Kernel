@@ -9,6 +9,7 @@ import copy
 import hashlib
 import json
 import struct
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -25,6 +26,7 @@ from rl_engine.models.kandinsky.checkpoint import (
 from rl_engine.models.kandinsky.profiles import (
     AUDIO_SAMPLE_RATE,
     AUDIO_VAE_SCALING_FACTOR,
+    LITE_MANIFEST_FINGERPRINT,
     LITE_PROFILE,
     LITE_PROFILE_SPEC,
     LITE_REPO_ID,
@@ -34,6 +36,8 @@ from rl_engine.models.kandinsky.profiles import (
     SCHEDULER_SHIFT,
     VIDEO_VAE_SCALING_FACTOR,
 )
+
+SYNTHETIC_PROFILE = replace(LITE_PROFILE_SPEC, manifest_fingerprint=None)
 
 
 def _write_file(path: Path, data: bytes) -> dict:
@@ -71,13 +75,14 @@ def _synthetic_checkpoint(tmp_path: Path) -> tuple[CheckpointManifest, dict]:
             entry["tensors"] = copy.deepcopy(tensor_entry)
             files[tensor_path] = entry
         component["files"] = files
-    manifest = CheckpointManifest.from_dict(data, profile=LITE_PROFILE_SPEC)
+    manifest = CheckpointManifest.from_dict(data, profile=SYNTHETIC_PROFILE)
     return manifest, data
 
 
 def test_pinned_lite_manifest_identity_and_inventory():
     manifest = load_lite_manifest()
     manifest.validate(profile=LITE_PROFILE_SPEC)
+    assert manifest.fingerprint() == LITE_MANIFEST_FINGERPRINT
     assert manifest.schema_version == MANIFEST_SCHEMA_VERSION
     assert manifest.profile == LITE_PROFILE
     assert manifest.repo_id == LITE_REPO_ID
@@ -148,6 +153,17 @@ def test_load_lite_manifest_returns_detached_objects():
     first.component("text_encoder").config_expect["hidden_size"] = 1
     second = load_lite_manifest()
     assert second.component("text_encoder").config_expect["hidden_size"] == 3584
+
+
+def test_profile_rejects_manifest_content_drift():
+    base = json.loads(load_lite_manifest().to_json())
+    slim = copy.deepcopy(base)
+    for component in slim["components"].values():
+        config_path = component["config_file"]
+        component["files"] = {config_path: component["files"][config_path]}
+    assert CheckpointManifest.from_dict(slim).profile == LITE_PROFILE
+    with pytest.raises(CheckpointIdentityError, match="fingerprint"):
+        CheckpointManifest.from_dict(slim, profile=LITE_PROFILE_SPEC)
 
 
 def test_manifest_rejects_changed_revision_and_missing_components():
@@ -224,7 +240,15 @@ def test_manifest_validation_is_profile_driven():
 
 def test_verify_checkpoint_accepts_matching_synthetic_artifacts(tmp_path: Path):
     manifest, _ = _synthetic_checkpoint(tmp_path)
-    assert verify_checkpoint(tmp_path, manifest) is manifest
+    assert verify_checkpoint(tmp_path, manifest, profile=SYNTHETIC_PROFILE) is manifest
+
+
+def test_verify_checkpoint_requires_profile_with_manifest(tmp_path: Path):
+    manifest, _ = _synthetic_checkpoint(tmp_path)
+    with pytest.raises(CheckpointIdentityError, match="requires a profile"):
+        verify_checkpoint(tmp_path, manifest)
+    with pytest.raises(CheckpointIdentityError, match="requires a manifest"):
+        verify_checkpoint(tmp_path, profile=SYNTHETIC_PROFILE)
 
 
 def test_verify_checkpoint_rejects_corrupted_file(tmp_path: Path):
@@ -234,19 +258,19 @@ def test_verify_checkpoint_rejects_corrupted_file(tmp_path: Path):
     payload[-1] ^= 0xFF
     target.write_bytes(bytes(payload))
     with pytest.raises(CheckpointIdentityError, match="sha256 mismatch"):
-        verify_checkpoint(tmp_path, manifest)
+        verify_checkpoint(tmp_path, manifest, profile=SYNTHETIC_PROFILE)
 
 
 def test_verify_checkpoint_rejects_missing_component(tmp_path: Path):
     manifest, data = _synthetic_checkpoint(tmp_path)
     (tmp_path / "scheduler" / "scheduler_config.json").unlink()
     with pytest.raises(CheckpointIdentityError, match="missing component 'scheduler'"):
-        verify_checkpoint(tmp_path, manifest)
+        verify_checkpoint(tmp_path, manifest, profile=SYNTHETIC_PROFILE)
 
     missing_component = copy.deepcopy(data)
     del missing_component["components"]["vocoder"]
     with pytest.raises(CheckpointIdentityError, match="missing required component"):
-        CheckpointManifest.from_dict(missing_component, profile=LITE_PROFILE_SPEC)
+        CheckpointManifest.from_dict(missing_component, profile=SYNTHETIC_PROFILE)
 
 
 def test_verify_checkpoint_rejects_tensor_name_and_shape_changes(tmp_path: Path):
@@ -260,7 +284,8 @@ def test_verify_checkpoint_rejects_tensor_name_and_shape_changes(tmp_path: Path)
     with pytest.raises(CheckpointIdentityError, match="missing tensor"):
         verify_checkpoint(
             tmp_path,
-            CheckpointManifest.from_dict(renamed, profile=LITE_PROFILE_SPEC),
+            CheckpointManifest.from_dict(renamed, profile=SYNTHETIC_PROFILE),
+            profile=SYNTHETIC_PROFILE,
             verify_configs=False,
         )
 
@@ -269,7 +294,8 @@ def test_verify_checkpoint_rejects_tensor_name_and_shape_changes(tmp_path: Path)
     with pytest.raises(CheckpointIdentityError, match="tensor 'weight' changed"):
         verify_checkpoint(
             tmp_path,
-            CheckpointManifest.from_dict(reshaped, profile=LITE_PROFILE_SPEC),
+            CheckpointManifest.from_dict(reshaped, profile=SYNTHETIC_PROFILE),
+            profile=SYNTHETIC_PROFILE,
             verify_configs=False,
         )
 
@@ -281,7 +307,8 @@ def test_verify_checkpoint_rejects_config_drift(tmp_path: Path):
     with pytest.raises(CheckpointIdentityError, match="text_encoder.hidden_size changed"):
         verify_checkpoint(
             tmp_path,
-            CheckpointManifest.from_dict(drifted, profile=LITE_PROFILE_SPEC),
+            CheckpointManifest.from_dict(drifted, profile=SYNTHETIC_PROFILE),
+            profile=SYNTHETIC_PROFILE,
         )
 
 
@@ -289,9 +316,9 @@ def test_verify_checkpoint_rejects_wrong_manifest_hash(tmp_path: Path):
     manifest, data = _synthetic_checkpoint(tmp_path)
     bad = copy.deepcopy(data)
     bad["components"]["pipeline"]["files"]["model_index.json"]["sha256"] = "a" * 64
-    tampered_manifest = CheckpointManifest.from_dict(bad, profile=LITE_PROFILE_SPEC)
+    tampered_manifest = CheckpointManifest.from_dict(bad, profile=SYNTHETIC_PROFILE)
     with pytest.raises(CheckpointIdentityError, match="sha256 mismatch"):
-        verify_checkpoint(tmp_path, tampered_manifest)
+        verify_checkpoint(tmp_path, tampered_manifest, profile=SYNTHETIC_PROFILE)
 
 
 @pytest.mark.parametrize(
