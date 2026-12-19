@@ -126,6 +126,9 @@ GPU tests instead of silently testing the native fallback.
 CUDA validation logs and hardware details are recorded in
 [PR #444](https://github.com/RL-Align/RL-Kernel/pull/444#2-validation-and-performance).
 
+For fixed-input diagnostics and batch-composition checks, see
+[Gemma 4 softcap ablation](../validation/gemma4-softcap.md).
+
 ## Benchmark
 
 Run on a CUDA (NVIDIA) or ROCm (AMD) host with the development dependencies
