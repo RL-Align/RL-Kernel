@@ -3,6 +3,7 @@
 
 import pytest
 
+from rl_engine.platforms import cuda_arch
 from rl_engine.runtime import registry as registry_module
 from rl_engine.runtime.registry import KernelRegistry, OpBackend
 
@@ -97,6 +98,8 @@ def test_sm90_linear_ops_prioritize_cuda_when_extension_symbols_exist(monkeypatc
     monkeypatch.setattr(registry_module.torch.cuda, "get_device_capability", lambda: (9, 0))
     monkeypatch.setattr(base_module, "_EXT_AVAILABLE", True)
     monkeypatch.setattr(base_module, "_C", FakeExtension())
+    # The fatbin probe reads the installed rl_engine._C, not the fake one above.
+    monkeypatch.setattr(cuda_arch, "module_binary_runs_on", lambda module, arch: None)
 
     registry = KernelRegistry()
 
@@ -116,6 +119,7 @@ def test_sm90_linear_ops_do_not_prioritize_cuda_on_non_hopper(monkeypatch):
     monkeypatch.setattr(registry_module.torch.cuda, "get_device_capability", lambda: (8, 0))
     monkeypatch.setattr(base_module, "_EXT_AVAILABLE", True)
     monkeypatch.setattr(base_module, "_C", FakeExtension())
+    monkeypatch.setattr(cuda_arch, "module_binary_runs_on", lambda module, arch: None)
 
     registry = KernelRegistry()
 
