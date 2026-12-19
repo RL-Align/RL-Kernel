@@ -2,18 +2,11 @@
 
 [Gemma 4 overlay](gemma4-ablation.md) · [Final-logit softcap](../operators/final-logit-softcap.md)
 
-Use `run_logit_softcap_ablation` to locate the first changed value on the path
-from raw LM-head logits to a target token's logprob. The examples below run in
-order. They use small synthetic tensors.
+Use `run_logit_softcap_ablation` for a local replay, a comparison with your
+implementation, or a bitwise check of saved runs. The examples run in order
+on small synthetic inputs.
 
-| Question | What to pass | Where to look in the report |
-| --- | --- | --- |
-| Is the local calculation repeatable and batch invariant? What if I change softcap? | `logits, target_ids` | `repeat_control` and `arms` |
-| Does my implementation agree with a local reference? | Add `runtime_outputs` from that run | `runtime_outputs` |
-| Does the same token agree across two runs? | Add `control_pairs` keyed by control ID | `control_pairs` |
-| Can I run a subset? | Set `checks`, optionally `active_mask` and `use_registry` | Only selected results are populated |
-
-## 1. Start with the batch you already have
+## Replay a batch
 
 ```python
 import torch
@@ -24,183 +17,145 @@ target_ids = torch.tensor([1, 0])
 quick = run(logits, target_ids)
 assert quick["repeat_control"]["first_drift"] is None
 assert quick["arms"]["softcap_batch_composition"]["control_passed"]
-assert quick["arms"]["softcap_disabled"]["first_drift"] == "pre_lse_logits"
-assert quick["runtime_outputs"] is None and quick["control_pairs"] == {}
+before_scoring = run(logits)  # Omit IDs for logits only, skipping the after-logprob probe.
 ```
 
-Pass the **raw** FP16, BF16 or FP32 logits of shape `[*rows, vocab]`, before
-softcap. Optional int32/int64 `target_ids` and boolean `active_mask` match
-`[*rows]` on the same device. The reference applies
-`30 * tanh(logits.float() / 30)` before vocabulary normalization. Omit IDs
-to compare only the pre-LSE logits and skip the after-logprob arm.
+Pass raw LM-head `logits` (FP16, BF16 or FP32, `[*rows, vocab]`) before
+`30 * tanh(logits.float() / 30)`. Optional `target_ids` (int32/int64) and
+`active_mask` (bool) have shape `[*rows]` on the same device.
 
-`repeat_control` reruns the same batch. A reproducible batch-dependent error
-can pass this check. The four probes below use the names in the Gemma 4 overlay.
+`repeat_control` repeats the original batch. Local C1 also runs each active
+row alone. **Local C1 requires at least two active rows after masking.**
+With one row, the default call raises `ValueError`. Select a non-C1 check below.
 
-| Probe in `arms` | Row | What changes |
+| Probe in `arms` | Experiment | What changes |
 | --- | --- | --- |
-| `softcap_batch_composition` | C1 | Recompute each active row alone and compare it with the same row in the original batch. |
-| `softcap_disabled` | A6 | Feed raw FP32 logits to normalization. |
-| `softcap_bf16_arithmetic` | A6 | Use identical BF16 inputs on both sides and change the arithmetic precision of PyTorch softcap. |
-| `softcap_after_logprob` | A6 | Cap the selected score after normalization. The result is unnormalized. |
+| `softcap_batch_composition` | C1 | Compare each row alone with its original batch result. |
+| `softcap_disabled` | A6 | Normalize raw FP32 logits. |
+| `softcap_bf16_arithmetic` | A6 | Compare FP32 and BF16 arithmetic on the same BF16 inputs using PyTorch softcap. |
+| `softcap_after_logprob` | A6 | Cap the selected score after normalization. This score is unnormalized. |
 
-**Local C1 requires at least two active rows after masking.** The default
-call and explicit C1 both raise `ValueError` with one active row. No synthetic
-row is added. Local C1 costs one extra replay per active row. A6 measures
-sensitivity to an intervention and may legitimately show zero drift.
+## Check your implementation
 
-## 2. Compare one implementation with the reference
-
-The raw logits and target IDs describe the inputs. To check your implementation,
-also capture its FP32 `capped_logits` immediately before log-sum-exp, its FP32
-`logprob` for the selected token, or both. Keep the same row order, shapes and
-device. Save a copy before any in-place changes. Scores require target IDs.
+Provide one or both FP32 outputs on the same device in the original row order.
+`capped_logits` matches the shape of `logits`. `logprob` requires and matches
+`target_ids`. The example uses reference operators as stand-ins for your code.
+When testing a registered kernel, keep the default PyTorch reference independent.
 
 ```python
 from rl_engine.reference.activation.final_logit_softcap import NativeFinalLogitSoftcapOp
 from rl_engine.reference.logprob.batch_invariant_logp import NativeBatchInvariantLogpOp
 
-# Stand-ins for outputs saved by your application.
-cap = NativeFinalLogitSoftcapOp()
-score = NativeBatchInvariantLogpOp()
+cap, score = NativeFinalLogitSoftcapOp(), NativeBatchInvariantLogpOp()
 capped_logits = cap(logits)
 logprob = score(capped_logits, target_ids)
 runtime = {"capped_logits": capped_logits, "logprob": logprob}
 actual = run(logits, target_ids, runtime_outputs=runtime)
 assert actual["runtime_outputs"]["first_drift"] is None
 
-# Simulate a runtime that forwarded the raw logits. Compare just that boundary.
-bad = run(logits, runtime_outputs={"capped_logits": logits.float()},
-          checks=["runtime_outputs"])
+# Check only the pre-LSE boundary. Simulate a runtime that skipped softcap.
+bad = run(logits, runtime_outputs={"capped_logits": logits}, checks=["runtime_outputs"])
 assert bad["runtime_outputs"]["first_drift"] == "pre_lse_logits"
-assert bad["arms"] == {}
+
+# A single score can be checked without local C1.
+single = run(logits[:1], target_ids[:1], runtime_outputs={"logprob": logprob[:1]},
+             checks=["runtime_outputs"])
+assert list(single["runtime_outputs"]["mismatches"]) == ["selected_score"]
 ```
 
-The report contains statistics for the supplied boundaries. A matching final
-score alone cannot rule out earlier drift.
+## Compare saved runs
 
-## 3. Add C0 and C2 to the same call
+Local C1 can split the input batch. C0 and C2 need separate executions by
+the caller. Save **one matching token** on each side. Clone outputs when you
+capture them, before buffers are reused. Two views of the same output row
+are rejected. Each pair is checked independently of the local batch. The
+caller must verify execution paths and logical ownership.
 
-C1 can change the batch locally because the raw rows are already available.
-A logits tensor does not contain a second partition plan or a KV-cache history.
-For C0 and C2, run both workloads in the caller and capture **one aligned
-logical token** on each side. This function does not launch distributed workers
-or a serving engine.
-
-| Control | Two captures | What the caller must establish |
+| ID | Pair keys | What must change |
 | --- | --- | --- |
-| C0 | `baseline`, `repartitioned` | Change physical partitioning. Preserve logical ownership, gather full vocabulary rows in global order and compute global scores. Use distinct `partition_id` strings and a shared `ownership_id` string. |
-| C1 (optional external check) | `alone`, `batch` | Run the same token alone and in a batch. Set integer `batch_size` to 1 and greater than 1, respectively. |
-| C2 | `prefill`, `decode` | Compare the last query of multi-query prefill with single-query decode at the same position and history. Set integer `query_count` to greater than 1 and 1, respectively. |
+| C0 | `baseline`, `repartitioned` | Use distinct `partition_id` strings after trimming whitespace, with the same `ownership_id`. Gather the full vocabulary in global order and use global scores. |
+| C1 | `alone`, `batch` | Capture the token alone and in a batch. Integer `batch_size` is 1 then greater than 1. |
+| C2 | `prefill`, `decode` | Compare the last query of prefill with single-query decode at the same history and position. Integer `query_count` is greater than 1 then 1. |
 
-Each pair shares a nonempty `replay_id` identifying checkpoint, history, masks,
-cache semantics and pre-update state, a `sample_id` (nonempty string or
-nonnegative integer) and a nonnegative integer `position`. Metadata is checked
-within each pair. The caller is responsible for the actual execution paths.
+Match `replay_id` (checkpoint, history, masks, cache semantics and pre-update
+state), `sample_id` and `position` within each pair. Use nonempty string IDs
+and a nonnegative integer position. A sample ID may also be a nonnegative
+integer. Supply the same nonempty subset of `raw_logits`, `capped_logits`
+(both `[1, vocab]`) and `logprob` (`[1]`). Scores require matching `target_ids`
+of shape `[1]`. Match dtypes and devices on both sides, including the ID dtype.
+Only `raw_logits` can be FP16 or BF16. Supply FP32 for the other outputs.
+For score-only pairs, verify the vocabulary limit yourself.
 
-Both records must contain the same nonempty subset of `raw_logits`,
-`capped_logits` and `logprob`, checked in that order. Use full rows of shape
-`[1, vocab]` for logits. Scores and matching integer `target_ids` have shape
-`[1]`. IDs are required for scores. Use matching devices and dtypes. Only raw
-logits may be FP16 or BF16.
-
-The next example illustrates the record format with synthetic snapshots. It
-simulates a changed partition output. For independent head-shard and cache
+These snapshots illustrate the format. For actual head-shard and KV-cache
 calculations, see `tests/validation/ablation/test_gemma4_softcap.py`.
 
 ```python
-def snapshot(raw, ids, **context):
-    # In a real run, save these three tensors at their respective boundaries.
-    capped = cap(raw)
-    scores = score(capped, ids)
-    return dict(
-        replay_id="checkpoint-A-prefix-7", sample_id=4, position=1,
-        target_ids=ids[-1:].clone(), raw_logits=raw[-1:].clone(),
-        capped_logits=capped[-1:].clone(), logprob=scores[-1:].clone(),
-        **context,
-    )
+def snapshot(x, ids, **context):
+    z = cap(x)
+    scores = score(z, ids)
+    return dict(replay_id="weights-and-history", sample_id=4, position=1,
+                raw_logits=x[-1:].clone(), capped_logits=z[-1:].clone(),
+                target_ids=ids[-1:].clone(), logprob=scores[-1:].clone(), **context)
 
-changed = logits.clone()
-changed[-1, 2] += 1
+tail = logits[-1:], target_ids[-1:]
 c0 = {
     "baseline": snapshot(logits, target_ids, ownership_id="heads-A", partition_id="p1"),
-    "repartitioned": snapshot(changed, target_ids, ownership_id="heads-A", partition_id="p2"),
+    "repartitioned": snapshot(logits, target_ids, ownership_id="heads-A", partition_id="p2"),
 }
-c2 = {
-    "prefill": snapshot(logits, target_ids, query_count=2),
-    "decode": snapshot(logits[-1:], target_ids[-1:], query_count=1),
-}
+c1 = {"alone": snapshot(*tail, batch_size=1), "batch": snapshot(logits, target_ids, batch_size=2)}
+c2 = {"prefill": snapshot(logits, target_ids, query_count=2), "decode": snapshot(*tail, query_count=1)}
+
+# Extend a basic replay with either pair.
 with_c0 = run(logits, target_ids, control_pairs={"C0": c0})
 with_c2 = run(logits, target_ids, control_pairs={"C2": c2})
-assert with_c0["control_pairs"]["C0"]["raw_logits"]["first_mismatch_index"] == [0, 2]
-assert with_c2["control_pairs"]["C2"]["bitwise_equal"]
+
+# Omit local inputs to compare any saved pair(s) without running operators.
+saved = run(control_pairs={"C1": c1})
+assert saved["control_pairs"]["C1"]["bitwise_equal"]
 ```
 
-### Get one report with all three controls
-
-Omit `checks` to retain the repeat, all three A6 probes, local C1, the runtime
-comparison and both added pairs. Omit `runtime_outputs` if you only have the
-pairs and local inputs. The two pairs are independent of the local batch.
+## Get a full report or select specific checks
 
 ```python
 pairs = {"C0": c0, "C2": c2}
 full = run(logits, target_ids, runtime_outputs=runtime, control_pairs=pairs)
-assert full["arms"] == quick["arms"]
-assert full["repeat_control"] == quick["repeat_control"]
-assert full["runtime_outputs"]["first_drift"] is None
-assert full["control_pairs"]["C0"]["first_drift"] == "raw_logits"
-assert full["arms"]["softcap_batch_composition"]["control_passed"]
-assert full["control_pairs"]["C2"]["bitwise_equal"]
-```
+both = run(logits, target_ids, runtime_outputs=runtime, control_pairs={**pairs, "C1": c1})
+assert both["arms"]["softcap_batch_composition"]["control_passed"]  # local C1
+assert both["control_pairs"]["C1"]["bitwise_equal"]  # captured C1
 
-An optional `"C1": {"alone": ..., "batch": ...}` entry in `control_pairs`
-adds an independent runtime comparison under `control_pairs["C1"]`. It does
-not replace the local C1 in `arms`. Only the latter replays the operators.
-Equality of a captured pair applies only to the supplied values.
-
-## 4. Select checks, rows and implementation
-
-```python
-# Require all three controls. Omitting either pair now raises ValueError.
+# Require all three controls. A missing C0 or C2 pair now raises ValueError.
 controls = run(logits, target_ids, control_pairs=pairs, checks=["C0", "C1", "C2"])
-assert controls["control_pairs"] == full["control_pairs"]
-assert set(controls["arms"]) == {"softcap_batch_composition"}
-assert controls["repeat_control"] is None
-
-# A single active row is fine when local C1 is not requested.
-one = run(logits[-1:], target_ids[-1:], runtime_outputs={"logprob": logprob[-1:]},
-          checks=["runtime_outputs"])
-assert one["runtime_outputs"]["first_drift"] is None and one["arms"] == {}
-
-# No local inputs or operators are needed to compare saved pairs.
-saved = run(control_pairs={"C2": c2})
-assert saved["control_pairs"]["C2"] == full["control_pairs"]["C2"]
+local_c1 = run(logits, target_ids, checks=["C1"])
+repeat = run(logits, target_ids, checks=["repeat_control"])
+mask = torch.tensor([True, False])
+one_probe = run(logits, target_ids, active_mask=mask, use_registry=True,
+                checks=["softcap_disabled"])
 ```
 
-- `checks` accepts the four overlay names above, `repeat_control`,
-  `runtime_outputs` and control IDs. `C1` selects the local probe when logits
-  are present and an external C1 pair if supplied. Select
-  `softcap_batch_composition` for the local probe alone. Missing inputs for a
-  requested check, unknown names, duplicate names and empty lists raise
-  `ValueError`. Unrequested checks contribute no verdict.
-- `active_mask` selects rows for local statistics and single-row replays.
-  The batch retains its original shape. At least one active row is always
-  required for local work. Local C1 requires two.
-- PyTorch is the default. With `use_registry=True`, see `provenance` for
-  preferred and actual classes. `fallback` indicates that they differ.
-  The BF16 arithmetic pair uses PyTorch for both softcaps and the chosen
-  logprob operator for both scores.
+- Omit `checks` for all applicable checks. Otherwise list overlay names,
+  control IDs, `repeat_control` or `runtime_outputs`. An empty list, unknown
+  or duplicate names and missing required inputs raise `ValueError`.
+  `C1` includes both forms when available. Use `softcap_batch_composition`
+  alone for local C1. Do not request both names together.
+- `active_mask` filters local comparisons and preserves original coordinates.
+  The batch stays intact. At least one row must be active. Active values
+  must be finite and target IDs within the vocabulary.
+- `use_registry=True` selects local operators
+  through the registry. See `provenance` for preferred and actual classes and
+  `fallback`. The default is PyTorch. The BF16 probe always uses PyTorch
+  for both softcaps and the selected logprob operator for both scores.
 
-Read `first_drift` and `mismatches` in order of the supplied boundaries.
-`raw_logits` precedes `pre_lse_logits` (capped logits) and `selected_score`
-(the selected logprob, except for the unnormalized after-logprob arm).
-Each boundary reports active elements, maximum and mean absolute differences,
-and the first mismatch in original coordinates. Scores include p95 and p99.
-A change in the sign of zero counts even if the absolute difference is zero.
+Read `first_drift` and `mismatches` in the fixed order of available boundaries, from
+`raw_logits` through `pre_lse_logits` (capped logits) to `selected_score`.
+`None` means all compared bits matched, including signed zero. A matching
+score alone cannot exclude earlier drift. Check each boundary's
+`first_mismatch_index` for the original row and optional vocabulary column.
+Scores also report p95 and p99 absolute drift. Unrequested checks give no
+verdict. A6 measures sensitivity. These checks cannot certify train/rollout parity.
 
-The v2 report uses overlay probe names and `first_drift` in place of v1's short
-arm names and `first_drift_stage`. The old `control` is now `repeat_control`.
-These diagnostics do not certify end-to-end train/rollout parity.
+For v1 callers, import from `gemma4_softcap` in place of `gemma_softcap`.
+The v2 report uses the overlay names above, `repeat_control` in place of
+`arms["control"]`, and `first_drift` in place of `first_drift_stage`.
 
 ```bash
 python -m pytest tests/validation/ablation/test_gemma4_softcap.py -q -rs
