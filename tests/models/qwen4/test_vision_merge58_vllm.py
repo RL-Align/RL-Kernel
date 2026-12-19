@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import os
 import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -25,41 +24,31 @@ HAS_WEIGHTS = (UPSTREAM / "model-00033-of-00033.safetensors").is_file()
 _LIVE_CHECK = Path(__file__).resolve().parent / "_live_vllm_merger_check.py"
 _LIVE_TP2_CHECK = Path(__file__).resolve().parent / "_live_vllm_merger_tp2_check.py"
 
-# Prefer an explicit override, then common local installs on this machine.
-_VLLM_PYTHON_CANDIDATES = (
-    os.environ.get("RL_KERNEL_VLLM_PYTHON"),
-    "/mnt/2/44/dxsam/envs/vllm/bin/python",
-    "/mnt/2/hc/envs/vllm/bin/python",
-    sys.executable,
-)
-
-
 def _resolve_vllm_python() -> str | None:
-    """Return a Python that can ``import vllm`` (+ torch), else None."""
-    for candidate in _VLLM_PYTHON_CANDIDATES:
-        if not candidate:
-            continue
-        path = Path(candidate)
-        if not path.is_file():
-            continue
-        probe = subprocess.run(
-            [
-                str(path),
-                "-c",
-                "import vllm, torch; print(vllm.__version__)",
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=120,
-            env={
-                **os.environ,
-                # Let the child locate CUDA 13 runtime shipped next to torch.
-                "LD_LIBRARY_PATH": _augment_ld_library_path(str(path)),
-            },
-        )
-        if probe.returncode == 0 and probe.stdout.strip():
-            return str(path)
+    """Return ``RL_KERNEL_VLLM_PYTHON`` if it can ``import vllm`` (+ torch)."""
+    candidate = os.environ.get("RL_KERNEL_VLLM_PYTHON")
+    if not candidate:
+        return None
+    path = Path(candidate)
+    if not path.is_file():
+        return None
+    probe = subprocess.run(
+        [
+            str(path),
+            "-c",
+            "import vllm, torch; print(vllm.__version__)",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env={
+            **os.environ,
+            "LD_LIBRARY_PATH": _augment_ld_library_path(str(path)),
+        },
+    )
+    if probe.returncode == 0 and probe.stdout.strip():
+        return str(path)
     return None
 
 
@@ -136,16 +125,14 @@ def test_live_vllm_merger_tp1_identical_features_bitwise() -> None:
 
     Base conda often lacks a working ``import vllm`` (wrong env / missing
     libcudart). This gate discovers a vLLM interpreter via
-    ``RL_KERNEL_VLLM_PYTHON`` or known local paths and runs the live check
-    there. Same-pixel full-tower parity remains RoPE-blocked (QW4-57/59).
+    ``RL_KERNEL_VLLM_PYTHON`` and runs the live check there. Same-pixel
+    full-tower parity remains RoPE-blocked (QW4-57/59).
     """
     vpy = _resolve_vllm_python()
     if vpy is None:
         pytest.skip(
             "no usable vLLM Python found; set RL_KERNEL_VLLM_PYTHON to "
-            "an interpreter that can `import vllm, torch` "
-            "(tried RL_KERNEL_VLLM_PYTHON, /mnt/2/44/dxsam/envs/vllm, "
-            "/mnt/2/hc/envs/vllm, sys.executable)"
+            "an interpreter that can `import vllm, torch`"
         )
     assert _LIVE_CHECK.is_file(), _LIVE_CHECK
     env = {
