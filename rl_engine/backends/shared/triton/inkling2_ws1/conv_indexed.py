@@ -160,6 +160,13 @@ def _indexed_next_state_kernel(
         tl.debug_barrier()  # the next (lower) slot's read must see this block's old state
 
 
+def _launch_config(tokens: int) -> dict:
+    """Decode batches are a few dozen rows: small token tiles spread them over more programs."""
+    if tokens <= 512:
+        return {"bt": 4, "warps": 2, "state_bc": BLOCK_C, "state_warps": 4}
+    return {"bt": BLOCK_T, "warps": 4, "state_bc": BLOCK_C, "state_warps": 4}
+
+
 def short_conv_forward_indexed(
     spec: ConvSpec,
     x: torch.Tensor,
@@ -172,8 +179,14 @@ def short_conv_forward_indexed(
     weight: torch.Tensor | None,
     static_w: torch.Tensor | None,
     coef: torch.Tensor | None,
+    *,
+    launch: dict | None = None,
 ) -> torch.Tensor:
-    """Return ``out [T, C]``; ``pool[rows]`` is read as the state and rewritten as the next one."""
+    """Return ``out [T, C]``; ``pool[rows]`` is read as the state and rewritten as the next one.
+
+    ``launch`` overrides the tile shape (``bt``, ``warps``, ``state_bc``, ``state_warps``): every
+    output element is computed independently, so the tiling changes no bit."""
+    cfg = {**_launch_config(x.shape[0]), **(launch or {})}
     require_cuda(x, positions, pool, rows)
     tokens, channels = x.shape
     km1 = spec.kernel_size - 1
@@ -190,7 +203,7 @@ def short_conv_forward_indexed(
     meta = spec.meta()
     meta.pop("HAS_SEQ")
     if tokens:
-        grid = (triton.cdiv(tokens, BLOCK_T), triton.cdiv(channels, BLOCK_C))
+        grid = (triton.cdiv(tokens, cfg["bt"]), triton.cdiv(channels, BLOCK_C))
         _indexed_fwd_kernel[grid](
             x,
             out,
@@ -208,14 +221,14 @@ def short_conv_forward_indexed(
             tokens,
             HAS_SEQ=spec.has_seq,
             HAS_KEEP=keep is not None,
-            BT=BLOCK_T,
+            BT=cfg["bt"],
             BC=BLOCK_C,
-            num_warps=4,
+            num_warps=cfg["warps"],
             **meta,
             **ELEMENTWISE_OPTS,
         )
     if spec.num_seqs:
-        _indexed_next_state_kernel[(spec.num_seqs, triton.cdiv(channels, BLOCK_C))](
+        _indexed_next_state_kernel[(spec.num_seqs, triton.cdiv(channels, cfg["state_bc"]))](
             x,
             cu_seqlens if cu_seqlens is not None else positions,
             pool,
@@ -227,7 +240,7 @@ def short_conv_forward_indexed(
             KM1=km1,
             HAS_SEQ=spec.has_seq,
             HAS_KEEP=keep is not None,
-            BC=BLOCK_C,
-            num_warps=4,
+            BC=cfg["state_bc"],
+            num_warps=cfg["state_warps"],
         )
     return out

@@ -229,7 +229,7 @@ def inkling_dynamic_conv_with_coefficients(
 
 
 def _run_indexed(
-    x, positions, cu_seqlens, state_ref, weight, static_w, coef, *, kernel_size, heads
+    x, positions, cu_seqlens, state_ref, weight, static_w, coef, *, kernel_size, heads, launch=None
 ):
     """Inference-only: the carried state is ``pool[rows]`` of ``state_ref = (pool, rows, keep)``,
     read where ``keep`` is non-zero (``None``: everywhere) and rewritten in place."""
@@ -263,22 +263,32 @@ def _run_indexed(
         weight,
         static_w,
         coef,
+        launch=launch,
     )
 
 
-def inkling_short_conv_indexed(x, positions, weight, *, cu_seqlens, state_ref):
+def inkling_short_conv_indexed(x, positions, weight, *, cu_seqlens, state_ref, launch=None):
     """``inkling_short_conv`` with the state read from and written to a pool in place;
     returns only ``out``."""
     kernel_size = weight.shape[-1]
     _check_common(x, positions, cu_seqlens, None, kernel_size)
     w = weight.reshape(x.shape[1], kernel_size).contiguous()
     return _run_indexed(
-        x, positions, cu_seqlens, state_ref, w, None, None, kernel_size=kernel_size, heads=1
+        x,
+        positions,
+        cu_seqlens,
+        state_ref,
+        w,
+        None,
+        None,
+        kernel_size=kernel_size,
+        heads=1,
+        launch=launch,
     )
 
 
 def inkling_dynamic_conv_with_coefficients_indexed(
-    x, positions, static_w, coef, *, heads, cu_seqlens, state_ref
+    x, positions, static_w, coef, *, heads, cu_seqlens, state_ref, launch=None
 ):
     """``inkling_dynamic_conv_with_coefficients`` with an in-place pooled state; returns ``out``."""
     kernel_size = static_w.shape[0]
@@ -295,6 +305,7 @@ def inkling_dynamic_conv_with_coefficients_indexed(
         coef.contiguous(),
         kernel_size=kernel_size,
         heads=heads,
+        launch=launch,
     )
 
 
