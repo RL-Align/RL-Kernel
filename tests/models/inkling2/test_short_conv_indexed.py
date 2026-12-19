@@ -69,6 +69,7 @@ def test_indexed_conv_is_bitwise_the_gathered_kernel(lengths, dynamic):
 
 def test_indexed_conv_without_a_keep_mask():
     sc, x, cu, pos, pool, rows, _, g = _case([1, 1, 1], [1, 1, 1], seed=9)
+    pool.nan_to_num_()  # no mask here: the stale NaN/inf slots would be read as state
     w = torch.randn(C, 1, K, device="cuda", generator=g).bfloat16()
     want, want_next = sc.inkling_short_conv(x, pos, w, cu_seqlens=cu, state=pool[rows].clone())
     got = sc.inkling_short_conv_indexed(x, pos, w, cu_seqlens=cu, state_ref=(pool, rows, None))
