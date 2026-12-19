@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""Reversible video patch packing and audio channel layout contracts."""
+"""Reversible video patchify/unpatchify and audio channel layout contracts."""
 
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ def _validate_shape_dims(shape: Sequence[int], *, rank: int, name: str) -> tuple
 
 @dataclass(frozen=True)
 class VideoPatchSpec:
-    """Channel and patch geometry for a video latent packing profile."""
+    """Channel and patch geometry for a video latent patch profile."""
 
     channels: int
     patch_size: tuple[int, int, int]
@@ -52,7 +52,7 @@ class VideoPatchSpec:
         return self.channels * pt * ph * pw
 
     def validate_shape(self, shape: Sequence[int]) -> tuple[int, int, int, int, int]:
-        """Validate a batched ``(B, C, T, H, W)`` video latent shape."""
+        """Validate a batched channel-first ``(B, C, T, H, W)`` video shape."""
         batch, channel_dim, time, height, width = _validate_shape_dims(
             shape, rank=5, name="video latent shape"
         )
@@ -68,9 +68,96 @@ class VideoPatchSpec:
             )
         return batch, channel_dim, time, height, width
 
-    def pack(self, x: torch.Tensor) -> torch.Tensor:
+    def _validate_tokens(
+        self,
+        tokens: torch.Tensor,
+        video_shape: Sequence[int],
+    ) -> tuple[int, int, int, int, int, int, int, int]:
+        if not isinstance(tokens, torch.Tensor):
+            raise TypeError(f"video token processing expects a torch.Tensor, got {type(tokens)!r}")
+        batch, channels, time, height, width = self.validate_shape(video_shape)
+        pt, ph, pw = self.patch_size
+        time_patches = time // pt
+        height_patches = height // ph
+        width_patches = width // pw
+        expected_tokens = time_patches * height_patches * width_patches
+        if tokens.dim() != 3:
+            raise ValueError(f"packed video tokens must be 3D [B, N, P], got {tuple(tokens.shape)}")
+        if tokens.shape[0] != batch:
+            raise ValueError(
+                f"packed video batch {tokens.shape[0]} does not match video shape batch {batch}"
+            )
+        if tokens.shape[1] != expected_tokens or tokens.shape[2] != self.patch_dim:
+            raise ValueError(
+                f"packed video tokens must have shape "
+                f"[{batch}, {expected_tokens}, {self.patch_dim}], got {tuple(tokens.shape)}"
+            )
+        return batch, channels, time_patches, height_patches, width_patches, pt, ph, pw
+
+    def patchify_input(self, x: torch.Tensor) -> torch.Tensor:
+        """Patchify ``[B, C, T, H, W]`` for the visual input projection.
+
+        Patch feature order is ``(pt, ph, pw, C)``, matching Diffusers
+        ``Kandinsky6VisualEmbeddings.forward``.
+        """
         if not isinstance(x, torch.Tensor):
-            raise TypeError(f"video patch packing expects a torch.Tensor, got {type(x)!r}")
+            raise TypeError(f"video patchify expects a torch.Tensor, got {type(x)!r}")
+        batch, channels, time, height, width = self.validate_shape(tuple(x.shape))
+        pt, ph, pw = self.patch_size
+        time_patches = time // pt
+        height_patches = height // ph
+        width_patches = width // pw
+        return (
+            x.reshape(
+                batch,
+                channels,
+                time_patches,
+                pt,
+                height_patches,
+                ph,
+                width_patches,
+                pw,
+            )
+            .permute(0, 2, 4, 6, 3, 5, 7, 1)
+            .reshape(batch, time_patches * height_patches * width_patches, self.patch_dim)
+        )
+
+    def unpatchify_input(
+        self,
+        tokens: torch.Tensor,
+        video_shape: Sequence[int],
+    ) -> torch.Tensor:
+        """Inverse of :meth:`patchify_input` (feature order ``(pt, ph, pw, C)``)."""
+        batch, channels, tp, hp, wp, pt, ph, pw = self._validate_tokens(tokens, video_shape)
+        return (
+            tokens.reshape(batch, tp, hp, wp, pt, ph, pw, channels)
+            .permute(0, 7, 1, 4, 2, 5, 3, 6)
+            .reshape(
+                batch,
+                channels,
+                tp * pt,
+                hp * ph,
+                wp * pw,
+            )
+        )
+
+    def input_patchify_indices(self, video_shape: Sequence[int]) -> torch.Tensor:
+        """Map input-patchify token positions to flat channel-first latent indices."""
+        shape = self.validate_shape(video_shape)
+        total = 1
+        for dim in shape:
+            total *= dim
+        flat = torch.arange(total, dtype=torch.int64).reshape(shape)
+        return self.patchify_input(flat)
+
+    def patchify_output(self, x: torch.Tensor) -> torch.Tensor:
+        """Patchify ``[B, C, T, H, W]`` with output feature order ``(C, pt, ph, pw)``.
+
+        This is the inverse of :meth:`unpatchify_output` and matches the
+        token feature order consumed by Diffusers ``Kandinsky6OutLayer.forward``.
+        """
+        if not isinstance(x, torch.Tensor):
+            raise TypeError(f"video patchify expects a torch.Tensor, got {type(x)!r}")
         batch, channels, time, height, width = self.validate_shape(tuple(x.shape))
         pt, ph, pw = self.patch_size
         time_patches = time // pt
@@ -91,49 +178,37 @@ class VideoPatchSpec:
             .reshape(batch, time_patches * height_patches * width_patches, self.patch_dim)
         )
 
-    def unpack(self, tokens: torch.Tensor, video_shape: Sequence[int]) -> torch.Tensor:
-        if not isinstance(tokens, torch.Tensor):
-            raise TypeError(f"video patch unpacking expects a torch.Tensor, got {type(tokens)!r}")
-        batch, channels, time, height, width = self.validate_shape(video_shape)
-        pt, ph, pw = self.patch_size
-        time_patches = time // pt
-        height_patches = height // ph
-        width_patches = width // pw
-        expected_tokens = time_patches * height_patches * width_patches
-        if tokens.dim() != 3:
-            raise ValueError(f"packed video tokens must be 3D [B, N, P], got {tuple(tokens.shape)}")
-        if tokens.shape[0] != batch:
-            raise ValueError(
-                f"packed video batch {tokens.shape[0]} does not match video shape batch {batch}"
-            )
-        if tokens.shape[1] != expected_tokens or tokens.shape[2] != self.patch_dim:
-            raise ValueError(
-                f"packed video tokens must have shape "
-                f"[{batch}, {expected_tokens}, {self.patch_dim}], got {tuple(tokens.shape)}"
-            )
+    def unpatchify_output(
+        self,
+        tokens: torch.Tensor,
+        video_shape: Sequence[int],
+    ) -> torch.Tensor:
+        """Unpatchify output tokens with feature order ``(C, pt, ph, pw)``.
+
+        Returns channel-first ``[B, C, T, H, W]`` latents and matches Diffusers
+        ``Kandinsky6OutLayer.forward`` patch ordering.
+        """
+        batch, channels, tp, hp, wp, pt, ph, pw = self._validate_tokens(tokens, video_shape)
         return (
-            tokens.reshape(
-                batch,
-                time_patches,
-                height_patches,
-                width_patches,
-                channels,
-                pt,
-                ph,
-                pw,
-            )
+            tokens.reshape(batch, tp, hp, wp, channels, pt, ph, pw)
             .permute(0, 4, 1, 5, 2, 6, 3, 7)
-            .reshape(batch, channels, time, height, width)
+            .reshape(
+                batch,
+                channels,
+                tp * pt,
+                hp * ph,
+                wp * pw,
+            )
         )
 
-    def pack_indices(self, video_shape: Sequence[int]) -> torch.Tensor:
-        """Map packed ``[B, N, P]`` positions to flat source indices."""
+    def output_unpatchify_indices(self, video_shape: Sequence[int]) -> torch.Tensor:
+        """Map output-unpatchify token positions to flat channel-first latent indices."""
         shape = self.validate_shape(video_shape)
         total = 1
         for dim in shape:
             total *= dim
         flat = torch.arange(total, dtype=torch.int64).reshape(shape)
-        return self.pack(flat)
+        return self.patchify_output(flat)
 
 
 @dataclass(frozen=True)
@@ -203,6 +278,7 @@ class AudioLayoutSpec:
 
 
 KANDINSKY_LITE_VIDEO_SPEC = VideoPatchSpec(channels=16, patch_size=(1, 2, 2))
+KANDINSKY_LITE_VISUAL_INPUT_SPEC = VideoPatchSpec(channels=33, patch_size=(1, 2, 2))
 KANDINSKY_LITE_VIDEO_SHAPE = (1, KANDINSKY_LITE_VIDEO_SPEC.channels, 31, 60, 108)
 KANDINSKY_LITE_AUDIO_SPEC = AudioLayoutSpec(
     channels=40,
@@ -235,86 +311,3 @@ def _video_patch_tokens(shape: Sequence[int], spec: VideoPatchSpec) -> int:
 
 
 VIDEO_PATCH_TOKENS = _video_patch_tokens(KANDINSKY_LITE_VIDEO_SHAPE, KANDINSKY_LITE_VIDEO_SPEC)
-
-
-def validate_video_latent_shape(
-    shape: Sequence[int],
-    *,
-    spec: VideoPatchSpec,
-) -> tuple[int, int, int, int, int]:
-    """Validate a batched ``(B, C, T, H, W)`` video latent shape."""
-    return spec.validate_shape(shape)
-
-
-def video_patch_pack(x: torch.Tensor, *, spec: VideoPatchSpec) -> torch.Tensor:
-    """Pack ``[B, C, T, H, W]`` video latents into ``[B, N, P]`` tokens.
-
-    Token order is time, height, width; patch feature order is channel, time,
-    height, width.
-    """
-    return spec.pack(x)
-
-
-def video_patch_unpack(
-    tokens: torch.Tensor,
-    video_shape: Sequence[int],
-    *,
-    spec: VideoPatchSpec,
-) -> torch.Tensor:
-    """Inverse of :func:`video_patch_pack` for a given latent shape."""
-    return spec.unpack(tokens, video_shape)
-
-
-def video_patch_pack_indices(
-    video_shape: Sequence[int],
-    *,
-    spec: VideoPatchSpec,
-) -> torch.Tensor:
-    """Integer index fixture mapping packed ``[B, N, P]`` positions to flat source indices."""
-    return spec.pack_indices(video_shape)
-
-
-def validate_audio_channel_first_shape(
-    shape: Sequence[int],
-    *,
-    spec: AudioLayoutSpec,
-) -> tuple[int, int, int]:
-    """Validate a batched channel-major ``(B, C, L)`` audio latent shape."""
-    return spec.validate_channel_first_shape(shape)
-
-
-def validate_audio_channel_last_shape(
-    shape: Sequence[int],
-    *,
-    spec: AudioLayoutSpec,
-) -> tuple[int, int, int]:
-    """Validate a batched channel-last ``(B, L, C)`` audio latent shape."""
-    return spec.validate_channel_last_shape(shape)
-
-
-def audio_channel_first_to_last(x: torch.Tensor, *, spec: AudioLayoutSpec) -> torch.Tensor:
-    """Convert ``[B, C, L]`` audio latents to ``[B, L, C]``."""
-    return spec.to_channel_last(x)
-
-
-def audio_channel_last_to_first(x: torch.Tensor, *, spec: AudioLayoutSpec) -> torch.Tensor:
-    """Convert ``[B, L, C]`` audio latents to ``[B, C, L]``."""
-    return spec.to_channel_first(x)
-
-
-def audio_channel_last_indices(
-    audio_shape: Sequence[int],
-    *,
-    spec: AudioLayoutSpec,
-) -> torch.Tensor:
-    """Integer index fixture mapping ``[B, L, C]`` positions to flat ``[B, C, L]`` indices."""
-    return spec.channel_last_indices(audio_shape)
-
-
-def audio_channel_first_indices(
-    audio_shape: Sequence[int],
-    *,
-    spec: AudioLayoutSpec,
-) -> torch.Tensor:
-    """Integer index fixture mapping ``[B, C, L]`` positions to flat ``[B, L, C]`` indices."""
-    return spec.channel_first_indices(audio_shape)
