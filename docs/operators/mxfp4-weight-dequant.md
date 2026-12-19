@@ -37,7 +37,7 @@ handle = validate_k31_mxfp4_weight_pair(packed, scales)
 # 2. Dequantize to BF16 (default) or FP32 on Hopper SM90.
 weight_bf16 = mxfp4_dequant_weight(handle, dtype=torch.bfloat16)
 
-# 3. The grouped projection already applied the block scales during GEMM.
+# 3. The input accumulator already includes all block scales.
 acc = torch.randn(4, 3072, dtype=torch.float32, device="cuda")
 delta = torch.randn(4, 3072, dtype=torch.float32, device="cuda")
 
@@ -61,7 +61,7 @@ For training and rollout, validate packed weights once during checkpoint load.
 Keep the owned handle across batches. A raw weight pair forces a CUDA-to-host
 check for scale code 255 on **every** call. Raw scale vectors also synchronize
 in eager mode. Use `validate_e8m0_scale` and `validate_finite_scale` for static
-vectors. Construction clones and fingerprints the buffers. Reusing those
+vectors. Construction clones the buffers and fingerprints them with at most 64 MiB of host staging. Reusing those
 handles avoids the checks. Requantization still checks output finiteness.
 
 ### When row and column scales apply
@@ -72,7 +72,7 @@ has one scale per output column. The epilogue can apply exactly these two
 vectors before adding a LoRA delta. The test `test_single_block_epilogue_scales` exercises this case.
 
 For the routed projections with K=3584 or K=3072, scales can differ every 32
-elements. Apply each scale to its own block in the GEMM main loop. Leave
+elements. Apply each scale to its own block during decoding or inside the GEMM main loop. Leave
 `row_scale` and `col_scale` unset on the final accumulator. The routed MLP
 applies the route weight inside SiTU, so it also leaves `out_scale_vec` unset.
 
