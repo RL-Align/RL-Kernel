@@ -258,7 +258,13 @@ def test_video_rejects_shorter_than_temporal_patch_and_pads_odd_frames() -> None
 
 
 @pytest.mark.skipif(not HAS_PROCESSOR, reason="processor checkout missing")
-def test_train_and_vllm_rollout_paths_bitwise_identical_image_separate_processors() -> None:
+def test_ssot_train_and_rollout_helpers_deterministic_image_separate_processors() -> None:
+    """SSOT/determinism: two independent processor instances, same helper path.
+
+    This is **not** a live vLLM comparison — both entries call the same
+    pinned HF sub-processor helper. External vLLM parity is
+    ``test_live_vllm_call_hf_processor_parity``.
+    """
     image = Image.open(FIXTURES / "qw4_56_rect_48x80.png").convert("RGB")
     train_proc = load_image_processor(PROCESSOR_DIR)
     rollout_proc = load_image_processor(PROCESSOR_DIR)
@@ -271,7 +277,8 @@ def test_train_and_vllm_rollout_paths_bitwise_identical_image_separate_processor
 
 
 @pytest.mark.skipif(not HAS_PROCESSOR, reason="processor checkout missing")
-def test_train_and_vllm_rollout_paths_bitwise_identical_video_separate_processors() -> None:
+def test_ssot_train_and_rollout_helpers_deterministic_video_separate_processors() -> None:
+    """SSOT/determinism for video; live vLLM is a separate env-gated check."""
     frames = _synthetic_video_frames(n_frames=2, height=48, width=48)
     meta = make_video_metadata(n_frames=2, fps=DEFAULT_VIDEO_FPS, height=48, width=48)
     train_proc = load_video_processor(PROCESSOR_DIR)
@@ -319,7 +326,8 @@ def test_process_rejects_both_or_neither_modality() -> None:
 
 @pytest.mark.skipif(not HAS_PROCESSOR, reason="processor checkout missing")
 @pytest.mark.skipif(not HAS_QWEN_VL_UTILS, reason="qwen-vl-utils missing")
-def test_geo3k_verl_sample_schema_and_train_vllm_bitwise() -> None:
+def test_geo3k_verl_sample_schema_and_ssot_determinism() -> None:
+    """geo3k schema + SSOT determinism across train/rollout helper aliases."""
     sample = json.loads((FIXTURES / "qw4_56_geo3k_verl_sample.json").read_text())
     meta = assert_geo3k_verl_sample(sample)
     assert meta["data_source"] == GEO3K_DATA_SOURCE
@@ -1005,23 +1013,67 @@ def test_load_geo3k_image_accepts_all_verl_encodings() -> None:
     assert _load_geo3k_image(rgba, fixture_dir=None).mode == "RGB"
 
 
+def _verl_qwen4_smart_resize_hw(height: int, width: int, *, patch_size: int = 16) -> tuple[int, int]:
+    """Independent verl/Qwen4 resize: factor = merge(2) * patch_size, min/max pixels.
+
+    Mirrors ``qwen_vl_utils.smart_resize`` without calling ``fetch_image``, so
+    the gate is not self-referential. Defaults match qwen-vl-utils 0.0.14
+    (IMAGE_MIN_TOKEN_NUM=4, IMAGE_MAX_TOKEN_NUM=16384).
+    """
+    import math
+
+    factor = 2 * int(patch_size)
+    min_pixels = 4 * factor * factor
+    max_pixels = 16384 * factor * factor
+
+    def _round(n: int) -> int:
+        return max(factor, int(round(n / factor) * factor))
+
+    def _floor(n: float) -> int:
+        return max(factor, int(math.floor(n / factor) * factor))
+
+    def _ceil(n: float) -> int:
+        return max(factor, int(math.ceil(n / factor) * factor))
+
+    h_bar = _round(height)
+    w_bar = _round(width)
+    if h_bar * w_bar > max_pixels:
+        beta = math.sqrt((height * width) / max_pixels)
+        h_bar = _floor(height / beta)
+        w_bar = _floor(width / beta)
+    elif h_bar * w_bar < min_pixels:
+        beta = math.sqrt(min_pixels / (height * width))
+        h_bar = _ceil(height * beta)
+        w_bar = _ceil(width * beta)
+    return h_bar, w_bar
+
+
 @pytest.mark.skipif(not HAS_QWEN_VL_UTILS, reason="qwen-vl-utils missing")
 def test_prepare_geo3k_image_for_processor_applies_verl_smart_resize() -> None:
-    """Processor stage must run ``fetch_image`` like verl ``process_image``."""
-    from qwen_vl_utils import fetch_image
+    """Processor stage must use Qwen4 patch-16 / factor-32 smart_resize.
 
+    2048×1536 is the factor-28 vs factor-32 discriminator: default
+    ``fetch_image`` (patch 14) yields 2044×1540; verl/Qwen4 keeps 2048×1536.
+    Expected size comes from the verl formula, not from ``fetch_image``.
+    """
     from rl_engine.models.qwen4.vision_preprocess import (
+        EXPECTED_PATCH_SIZE,
         _load_geo3k_image,
         _prepare_geo3k_image_for_processor,
     )
 
+    assert EXPECTED_PATCH_SIZE == 16
     big = Image.new("RGB", (2048, 1536), (7, 8, 9))
     loaded = _load_geo3k_image(big, fixture_dir=None)
     assert loaded.size == (2048, 1536)
     prepared = _prepare_geo3k_image_for_processor(loaded)
-    expected = fetch_image({"image": big.copy()})
-    assert prepared.size == expected.size
-    assert prepared.size != (2048, 1536)
+    exp_h, exp_w = _verl_qwen4_smart_resize_hw(1536, 2048, patch_size=EXPECTED_PATCH_SIZE)
+    assert (exp_h, exp_w) == (1536, 2048)
+    assert prepared.size == (exp_w, exp_h)
+    # Guard: a silent fall-back to qwen-vl-utils default patch 14 would fail.
+    wrong_h, wrong_w = _verl_qwen4_smart_resize_hw(1536, 2048, patch_size=14)
+    assert (wrong_w, wrong_h) == (2044, 1540)
+    assert prepared.size != (wrong_w, wrong_h)
 
 
 def test_load_geo3k_image_rejects_bad_entries() -> None:
@@ -1483,7 +1535,7 @@ def test_build_verl_vlm_messages_matches_upstream_multi_image() -> None:
 
 
 def test_live_vllm_call_hf_processor_parity() -> None:
-    """Live vLLM: ``_call_hf_processor`` pixels ≡ our SSOT (no LLM weights)."""
+    """Live vLLM ``Qwen3VLMultiModalProcessor``: pixels/grids/expanded ids ≡ SSOT."""
     status = live_vllm_preprocess_status()
     vpy = status.get("python") or resolve_vllm_python()
     if not status["available"] or vpy is None:

@@ -8,9 +8,8 @@ shared batch so the **train path** and the **vLLM-facing path** consume the
 same ``pixel_values`` / ``*_grid_thw`` tensors (bitwise).
 
 When the tokenizer is available (``tiktoken.model`` + ``xgrammar``), this module
-also loads the full ``Qwen4VLProcessor`` (with a fail-closed shim for glue that
-the released ``processing_qwen4.py`` references but does not define under
-current transformers) and proves that conversation / chat-pad expansion yields
+also loads the full ``Qwen4VLProcessor``. Missing pad-expansion methods fail
+closed in library code; conversation / chat-pad expansion must yield
 **identical** vision tensors to the sub-processor path.
 
 geo3k / verl: :func:`assert_geo3k_verl_sample` / :func:`process_geo3k_verl_sample`
@@ -909,8 +908,10 @@ def _smart_resize_like_verl(image: Any) -> Any:
             "geo3k/verl image load requires qwen-vl-utils.fetch_image "
             "(install the qwen4-vision extra); refusing RGB-only fallback"
         ) from exc
-    # verl geo3k uses process_image → fetch_image with min/max pixels + patch factor.
-    return fetch_image({"image": image})
+    # verl geo3k (c32d2e92) passes image_patch_size=processor.patch_size (16 for
+    # Qwen4 → factor 32). qwen-vl-utils defaults to 14 (factor 28), which would
+    # resize 2048×1536 to 2044×1540 and diverge from verl.
+    return fetch_image({"image": image}, image_patch_size=EXPECTED_PATCH_SIZE)
 
 
 def _load_geo3k_image(entry: Any, *, fixture_dir: Path | None) -> Any:
