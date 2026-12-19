@@ -9,11 +9,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import importlib.util
 import json
 import os
 import socket
-import sys
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -22,6 +20,7 @@ import torch
 from torch import Tensor
 
 from rl_engine.contracts.numerical import load_contract, resolve_tolerance
+from rl_engine.models.kimi_k31 import moe_ep
 from rl_engine.ops.moe.latent_expert_mapping import build_k31_expert_dispatch_map
 from rl_engine.ops.moe.mxfp4_grouped_expert_gemm import (
     W4A8,
@@ -32,10 +31,15 @@ from rl_engine.ops.moe.mxfp4_grouped_expert_gemm import (
 )
 from rl_engine.ops.moe.mxfp4_grouped_expert_gemm import K31MXFP4GroupedGemmContract as Config
 from rl_engine.ops.moe.mxfp4_grouped_expert_gemm import k31_mxfp4_ep_combine as combine
+from rl_engine.ops.moe.mxfp4_grouped_expert_gemm import k31_mxfp4_grouped_gemm as project
 from rl_engine.ops.moe.mxfp4_grouped_expert_gemm import k31_mxfp4_routed_expert_mlp as mlp
 from rl_engine.ops.moe.mxfp4_grouped_expert_gemm import validate_k31_dispatcher_ranges
-from rl_engine.ops.moe.mxfp4_weight_dequant import validate_k31_mxfp4_weight_pair
-from rl_engine.reference.moe.mxfp4_grouped_expert_gemm import route_dot
+from rl_engine.ops.moe.mxfp4_weight_dequant import (
+    mxfp4_dequant_weight,
+    validate_k31_mxfp4_weight_pair,
+)
+from rl_engine.reference.moe.mxfp4_grouped_expert_gemm import situ
+from rl_engine.reference.moe.mxfp4_weight_dequant import mxfp4_dequant_fp32
 
 ACTIVE = (0, 52, 110, 168, 225, 281, 338, 398, 447, 448, 560, 612, 700, 777, 818, 895)
 BF = torch.bfloat16
@@ -100,17 +104,37 @@ def compare(got: Tensor, want: Tensor) -> int:
     return count
 
 
+def check_real_weights(raw: dict[str, Tensor]) -> dict[str, Any]:
+    """Check every decoded value of the three original expert matrices."""
+    results = {}
+    for proj in ("w1", "w3", "w2"):
+        codes = raw[proj + ".weight_packed"]
+        scales = raw[proj + ".weight_scale"]
+        weight = validate_k31_mxfp4_weight_pair(codes, scales)
+        expected = mxfp4_dequant_fp32(codes.cpu(), scales.cpu())
+        results[proj] = dict(
+            fingerprint=weight.fingerprint,
+            elements=expected.numel(),
+            bf16_bit_diff=compare(mxfp4_dequant_weight(weight).cpu(), expected.bfloat16()),
+            fp32_bit_diff=compare(
+                mxfp4_dequant_weight(weight, dtype=torch.float32).cpu(), expected
+            ),
+        )
+    return results
+
+
 def real_route(banks: Banks, profile: str) -> dict[str, Any]:
     torch.manual_seed(92422)
     cfg = Config(profile=profile)
     x = torch.randn(4096, 3584, device="cuda", dtype=BF)
-    g = torch.stack([torch.randn_like(x) for _ in range(16)])
     offsets = torch.full((897,), 4096, dtype=torch.int32, device="cuda")
     offsets[0] = 0
-    y = mlp(x, *banks, offsets, contract=cfg)
-    # Replicate each expert output across the token's slots. Audit slot zero
-    # against each of the sixteen independent BF16 upstream batches.
-    paired = y[:, None, :].expand(-1, 16, -1)
+    p = torch.rand(4096, device="cuda", requires_grad=True)
+    z = project(x, banks[0], offsets, contract=cfg)
+    h = situ(z, p)["h"].bfloat16().detach().requires_grad_()
+    down = project(h, banks[1], offsets, contract=cfg)
+    y = mlp(x, *banks, offsets, contract=cfg, p_s=p)
+    compare(y, down)
     spec = resolve_tolerance(
         load_contract(),
         judgment="gradient_accuracy",
@@ -120,13 +144,13 @@ def real_route(banks: Banks, profile: str) -> dict[str, Any]:
         backend_profile="cuda_bf16",
     )
     stats: dict[str, dict[str, Any]] = {}
-    for grad in g:
-        weights = torch.ones(4096, 16, device="cuda", requires_grad=True)
-        out = combine(paired, weights)
-        dp = torch.autograd.grad(out, weights, grad)[0][:, 0]
-        compare(dp, route_dot(grad, y))
+    for _ in range(16):
+        grad = torch.randn_like(y)
+        (dp,) = torch.autograd.grad(y, p, grad, retain_graph=True)
+        (dh,) = torch.autograd.grad(down, h, grad, retain_graph=True)
+        compare(dp, situ(z, p, dh)["dp"])
         for dtype in (torch.float32, torch.float64):
-            ref = (grad.to(dtype) * y.to(dtype)).sum(dim=1)
+            ref = (dh.to(dtype) * situ(z, None, dtype=dtype)["h"]).sum(dim=1)
             error = (dp.to(dtype) - ref).abs()
             stat = stats.setdefault(str(dtype), dict(elements=0, violations=0, max_abs=0.0))
             stat["elements"] += len(error)
@@ -151,13 +175,10 @@ def run(
     world: int,
     data: tuple[Tensor, ...],
     profile: str,
-    early: bool,
     params: list[Tensor],
 ) -> dict[str, Tensor]:
     x, ids, prob, g = data
-    c = Config(
-        ep_size=world, profile=profile, route_weight_placement="situ_glu" if early else "combine"
-    )
+    c = Config(ep_size=world, profile=profile)
     p = prob.detach().requires_grad_()
     rows = []
     slots = []
@@ -180,7 +201,7 @@ def run(
             *banks,
             plan.expert_offsets,
             contract=cfg,
-            p_s=plan.route_weights if early else None,
+            p_s=plan.route_weights,
             global_slot_keys=plan.global_slot_keys,
             lora13=a,
             lora2=b,
@@ -193,9 +214,7 @@ def run(
     if not torch.equal(pos[inv], torch.arange(len(ids) * 16, device=x.device)):
         raise AssertionError("incomplete return")
     y_rows = torch.cat(ys)
-    out = combine(
-        y_rows, None if early else p, inv=inv, route_weight_placement=c.route_weight_placement
-    )
+    out = combine(y_rows, inv=inv)
     dp, *rest = torch.autograd.grad(out, (p, *rows, *params), g)
     dx = torch.cat(rest[: len(rows)])[inv]
     result = dict(
@@ -203,7 +222,7 @@ def run(
         dx=dx,
         dp=dp.flatten(),
         out=out.detach(),
-        d_lat=combine(dx, route_weight_placement="situ_glu"),
+        d_lat=combine(dx),
     )
     names = ("da13", "db13", "da2", "db2") if params else ()
     for name, grad in zip(names, rest[len(rows) :], strict=True):
@@ -211,27 +230,15 @@ def run(
     return result
 
 
-def load_pinned(name: str, path: Path, digest: str) -> Any:
-    if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
-        raise ValueError(f"expected reviewed #984 source for {name}")
-    spec = importlib.util.spec_from_file_location(name, path)
-    if spec is None or spec.loader is None:
-        raise ImportError(name)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
 @torch.no_grad()
 def exercise_dispatcher(
-    ep: Any, banks: Banks, data: tuple[Tensor, ...], expected: dict[str, Tensor]
+    banks: Banks, data: tuple[Tensor, ...], expected: dict[str, Tensor]
 ) -> dict[str, int]:
     x, ids, p, g = data
-    payload = K31MXFP4ExpertCompute(*banks, contract=Config(route_weight_placement="situ_glu"))
-    layer = ep.K31LatentMoEEP(
-        ep.K31EPFixtureConfig(),
-        ep.K31ExpertOwnership.contiguous(1),
+    payload = K31MXFP4ExpertCompute(*banks, contract=Config())
+    layer = moe_ep.K31LatentMoEEP(
+        moe_ep.K31EPFixtureConfig(),
+        moe_ep.K31ExpertOwnership.contiguous(1),
         0,
         experts=payload,
         shared=object(),
@@ -255,12 +262,8 @@ def exercise_dispatcher(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--expert", type=Path, required=True)
-    parser.add_argument("--router", type=Path)
-    parser.add_argument("--dispatcher", type=Path)
     parser.add_argument("--json", type=Path, required=True)
     args = parser.parse_args()
-    if bool(args.router) != bool(args.dispatcher):
-        parser.error("provide both #984 source files or neither")
     torch.manual_seed(92422)
     torch.backends.cuda.matmul.allow_tf32 = False
     raw = read_expert(args.expert)
@@ -283,6 +286,7 @@ def main() -> None:
         args.json.write_text(json.dumps(report, indent=2) + "\n")
         print(name, "OK", flush=True)
 
+    record("real_expert", check_real_weights(raw))
     data = inputs(2048)
     tiny = tuple(v[:17] for v in data)
     params = [
@@ -295,41 +299,26 @@ def main() -> None:
     expected = {}
     for profile in (W4A16, W4A8):
         record(profile + "/route", real_route(banks, profile))
-        for early in (False, True):
-            name = profile + ("/situ_glu" if early else "/combine")
-            base = run({0: banks}, 1, tiny, profile, early, [])
-            if args.router and profile == W4A16 and early:
-                load_pinned(
-                    "rl_engine.contracts.operators.k31_router",
-                    args.router,
-                    "a922f6e7b6146e14e84209ec624102a9f63a51e4823b6c939a2608236421e522",
-                )
-                ep = load_pinned(
-                    "ep984",
-                    args.dispatcher,
-                    "477cbdbc5dafc1f4878a9913f767f853c04892b9c0f03dda43ed956797f3804b",
-                )
-                record("dispatcher", exercise_dispatcher(ep, banks, tiny, base))
-            one = run({0: banks}, 1, tuple(v[:1] for v in data), profile, early, [])
-            counts = {}
-            for t in (17, 64, 512, 2048):
-                got = (
-                    base
-                    if t == 17
-                    else run({0: banks}, 1, tuple(v[:t] for v in data), profile, early, [])
-                )
-                counts[str(t)] = {k: compare(v, got[k][: len(v)]) for k, v in one.items()}
-            record(name + "/singleton", counts)
-            expected[profile, early] = run({0: banks}, 1, tiny, profile, early, params)
+        base = run({0: banks}, 1, tiny, profile, [])
+        if profile == W4A16:
+            record("dispatcher", exercise_dispatcher(banks, tiny, base))
+        one = run({0: banks}, 1, tuple(v[:1] for v in data), profile, [])
+        counts = {}
+        for t in (17, 64, 512, 2048):
+            got = base if t == 17 else run({0: banks}, 1, tuple(v[:t] for v in data), profile, [])
+            counts[str(t)] = {k: compare(v, got[k][: len(v)]) for k, v in one.items()}
+        record(profile + "/singleton", counts)
+        expected[profile] = run({0: banks}, 1, tiny, profile, params)
     for world in (2, 4, 8, 16, 32):
         owners = {}
         for rank in sorted({e // (896 // world) for e in ACTIVE}):
             cfg = Config(ep_size=world, ep_rank=rank)
             owners[rank] = (bank(raw, cfg, "w13"), bank(raw, cfg, "w2"))
-        for (profile, early), want in expected.items():
-            got = run(owners, world, tiny, profile, early, params)
-            name = profile + ("/situ_glu" if early else "/combine")
-            record(f"{name}/per_expert_ep{world}", {k: compare(v, got[k]) for k, v in want.items()})
+        for profile, want in expected.items():
+            got = run(owners, world, tiny, profile, params)
+            record(
+                f"{profile}/per_expert_ep{world}", {k: compare(v, got[k]) for k, v in want.items()}
+            )
         del owners
     after = digests(banks)
     if after != before:

@@ -1,41 +1,39 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""Hopper forward timing for 16 equally populated Kimi K3.1 routed experts."""
+"""Hopper K3.1 grouped forward, graph replay and training VJP measurements."""
 from __future__ import annotations
 
 import argparse
 import hashlib
-import importlib.util
 import json
 import os
 import socket
 import statistics
 from collections.abc import Callable
 from pathlib import Path
-from types import ModuleType
 from typing import Any
 
 import torch
 from torch import Tensor
 
+from rl_engine.backends.cuda.moe.k31_grouped_matmul import quantized_input
 from rl_engine.backends.extension import _C
-from rl_engine.moe.mx_format import e4m3_decode
+from rl_engine.ops.activation.situ_glu import situ_glu
+from rl_engine.ops.moe.latent_expert_mapping import build_k31_expert_dispatch_map
 from rl_engine.ops.moe.mxfp4_grouped_expert_gemm import (
     W4A8,
     W4A16,
+    K31ExpertLoRASpec,
     K31GroupedWeight,
     K31MXFP4GroupedGemmContract,
     k31_mxfp4_ep_combine,
     k31_mxfp4_grouped_gemm_provenance,
     k31_mxfp4_routed_expert_mlp,
 )
-from rl_engine.ops.moe.mxfp4_weight_dequant import (
-    mxfp4_dequant_weight,
-    validate_k31_mxfp4_weight_pair,
-)
+from rl_engine.ops.moe.mxfp4_weight_dequant import validate_k31_mxfp4_weight_pair
 
 
-def measure(fn: Callable[[], Tensor], warmups: int, samples: int) -> dict[str, Any]:
+def measure(fn: Callable[[], object], warmups: int, samples: int) -> dict[str, Any]:
     for _ in range(warmups):
         fn()
     torch.cuda.synchronize()
@@ -58,11 +56,11 @@ def measure(fn: Callable[[], Tensor], warmups: int, samples: int) -> dict[str, A
     )
 
 
-def make_bank(name: str, n: int, k: int) -> K31GroupedWeight:
-    codes = torch.randint(0, 256, (28, n, k // 2), device="cuda", dtype=torch.uint8)
-    scales = torch.randint(114, 119, (28, n, k // 32), device="cuda", dtype=torch.uint8)
+def make_bank(name: str, n: int, k: int, experts: int = 28) -> K31GroupedWeight:
+    codes = torch.randint(0, 256, (experts, n, k // 2), device="cuda", dtype=torch.uint8)
+    scales = torch.randint(114, 119, (experts, n, k // 32), device="cuda", dtype=torch.uint8)
     pair = validate_k31_mxfp4_weight_pair(codes, scales)
-    return K31GroupedWeight(pair, name, 1, tuple(range(28)))
+    return K31GroupedWeight(pair, name, 1, tuple(range(experts)))
 
 
 def hashes(banks: tuple[K31GroupedWeight, ...]) -> list[str]:
@@ -76,65 +74,10 @@ def hashes(banks: tuple[K31GroupedWeight, ...]) -> list[str]:
 def baseline(v: Tensor, bank: K31GroupedWeight, mx: bool) -> Tensor:
     # Diagnostic only. Expand exactly the active experts on every invocation.
     if mx:
-        codes, scales, _ = _C.mxfp8_act_quant_forward(v, False)
-        blocks = e4m3_decode(codes).view(len(v), -1, 32)
-        v = torch.ldexp(blocks, scales.int().unsqueeze(-1) - 127).reshape(v.shape).bfloat16()
-    w = mxfp4_dequant_weight(bank.weight._packed[:16], bank.weight._scales[:16])
+        v = quantized_input(v)
+    # Slice the already validated snapshot, exactly as in the grouped path.
+    w = _C.k31_mxfp4_dequant_bf16(bank.weight._packed[:16], bank.weight._scales[:16])
     return torch.bmm(v.view(16, -1, v.shape[1]), w.transpose(1, 2)).view(-1, w.shape[1])
-
-
-def load_comparison(path: Path) -> ModuleType:
-    """Load one explicitly requested, trusted build with the same Python ABI."""
-    spec = importlib.util.spec_from_file_location("comparison._C", path)
-    if spec is None or spec.loader is None:
-        raise ImportError(path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    if module is _C or not module.__file__ or not path.samefile(module.__file__):
-        raise RuntimeError("failed to load a distinct comparison extension")
-    return module
-
-
-def verify_bits(
-    previous: ModuleType,
-    x: Tensor,
-    p: Tensor,
-    banks: tuple[K31GroupedWeight, K31GroupedWeight],
-    mx: bool,
-    inv: Tensor,
-) -> dict[str, int]:
-    """Compare the exact packed path, including both unrounded FP32 projections and VJPs."""
-    t = len(p)
-    ids = torch.arange(16, device=x.device, dtype=torch.int32).repeat_interleave(t)
-    generator = torch.Generator(device=x.device).manual_seed(92422)
-    grad = torch.randn(t, 3584, device=x.device, dtype=x.dtype, generator=generator)
-    first, second = ((b.weight._packed, b.weight._scales, ids) for b in banks)
-
-    def run(lib: ModuleType) -> dict[str, Tensor]:
-        z = lib.k31_mxfp4_grouped_gemm_fwd(x, *first, mx)
-        h = lib.k31_mxfp4_situ(z.bfloat16(), None, None)[0]
-        y = lib.k31_mxfp4_grouped_gemm_fwd(h, *second, mx)
-        rows = y.bfloat16().index_select(0, inv.flatten())
-        out = lib.k31_mxfp4_ep_combine_fwd(rows, p)
-        dy, dp = lib.k31_mxfp4_ep_combine_bwd(rows, p, grad)
-        dy = dy.view(t, 16, 3584).transpose(0, 1).reshape(-1, 3584)
-        dh = lib.k31_mxfp4_grouped_gemm_bwd_dx(dy, *second)
-        dz = lib.k31_mxfp4_situ(z.bfloat16(), None, dh.bfloat16())[0]
-        dx = lib.k31_mxfp4_grouped_gemm_bwd_dx(dz, *first)
-        d_lat = lib.k31_mxfp4_ep_combine_fwd(dx.bfloat16().index_select(0, inv.flatten()), None)
-        return dict(z=z, h=h, y=y, out=out, dy=dy, dp=dp, dh=dh, dz=dz, dx=dx, d_lat=d_lat)
-
-    expected, actual = run(previous), run(_C)
-    counts = {}
-    for name, a in actual.items():
-        b = expected[name]
-        if a.shape != b.shape or a.dtype != b.dtype or not torch.isfinite(a).all():
-            raise AssertionError(f"invalid shape, dtype or nonfinite value at {name}")
-        view = torch.int16 if a.dtype == torch.bfloat16 else torch.int32
-        counts[name] = int((a.view(view) != b.view(view)).sum())
-        if counts[name]:
-            raise AssertionError(f"{counts[name]} different bit patterns at {name}")
-    return counts
 
 
 def case(
@@ -144,7 +87,8 @@ def case(
     roof: float,
     warmups: int,
     samples: int,
-    previous: ModuleType | None = None,
+    backward: bool,
+    graph_replay: bool,
 ) -> dict[str, Any]:
     cfg = K31MXFP4GroupedGemmContract(ep_size=32, profile=profile)
     x = torch.randn(t, 3584, device="cuda", dtype=torch.bfloat16).repeat(16, 1)
@@ -153,15 +97,17 @@ def case(
     offsets = torch.arange(29, device="cuda", dtype=torch.int32).clamp(max=16) * t
     inv = torch.arange(16 * t, device="cuda").view(16, t).T.contiguous()
 
+    p_s = p.t().contiguous().flatten()
+
     def strict() -> Tensor:
-        y = k31_mxfp4_routed_expert_mlp(x, *banks, offsets, contract=cfg)
-        return k31_mxfp4_ep_combine(y, p, inv=inv)
+        y = k31_mxfp4_routed_expert_mlp(x, *banks, offsets, contract=cfg, p_s=p_s)
+        return k31_mxfp4_ep_combine(y, inv=inv)
 
     def expanded() -> Tensor:
         z = baseline(x, banks[0], profile == W4A8)
-        h = _C.k31_mxfp4_situ(z, None, None)[0]
+        h = situ_glu(z, beta=4.0, linear_beta=25.0, routing_weights=p_s)
         y = baseline(h, banks[1], profile == W4A8)
-        return k31_mxfp4_ep_combine(y, p, inv=inv)
+        return k31_mxfp4_ep_combine(y, inv=inv)
 
     # This logical traffic lower bound counts active packed bytes once. It
     # deliberately excludes rereads, scratch and any baseline expansion.
@@ -185,9 +131,123 @@ def case(
         metric["logical_gbps"] = traffic / (ms * 1e6)
         metric["fraction_copy_roof"] = metric["logical_gbps"] / roof
         stats[key] = metric
-    if previous is not None:
-        stats["packed_bit_differences"] = verify_bits(previous, x, p, banks, profile == W4A8, inv)
+    if graph_replay:
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            eager = strict()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                captured = strict()
+            graph.replay()
+            if not torch.equal(captured.view(torch.int16), eager.view(torch.int16)):
+                raise RuntimeError("graph replay differs from eager output")
+            replay = measure(graph.replay, warmups, samples)
+            # The graph owns preallocated buffers, so report only timing.
+            stats["graph_replay"] = {
+                "median_ms": replay["median_ms"],
+                "sample_ms": replay["sample_ms"],
+                "bit_differences": 0,
+            }
+            del graph, captured, eager
+        torch.cuda.current_stream().wait_stream(stream)
+    if backward:
+        with torch.enable_grad():
+            x.requires_grad_()
+            p_s.requires_grad_()
+            output = strict()
+            # An independent VJP seed keeps every forward input identical with or
+            # without --backward, including the cases that follow this one.
+            rng = torch.Generator(device=x.device).manual_seed(torch.initial_seed() + t)
+            grad = torch.randn(output.shape, dtype=output.dtype, device=x.device, generator=rng)
+
+            def vjp():
+                return torch.autograd.grad(output, (x, p_s), grad, retain_graph=True)
+
+            dx, dp = vjp()
+            if not (torch.isfinite(dx).all() and torch.isfinite(dp).all()):
+                raise AssertionError("non-finite input or routing gradient")
+            del dx, dp
+            stats["packed_backward"] = measure(vjp, warmups, samples)
     return stats
+
+
+def full_owner(t: int, warmups: int, samples: int) -> dict[str, Any]:
+    """Time an EP=1 synthetic bank with uneven routing and trainable rank-8 adapters."""
+    cfg = K31MXFP4GroupedGemmContract()
+    experts = cfg.owner.num_local_experts
+    banks = (
+        make_bank("w13", 6144, 3584, experts),
+        make_bank("w2", 3584, 3072, experts),
+    )
+    ids = torch.rand(t, experts, device="cuda").topk(16).indices
+    p = torch.rand(t, 16, device="cuda").softmax(1)
+    plan = build_k31_expert_dispatch_map(ids, p)
+    counts = plan.expert_offsets.diff()
+    inv = plan.output_slot.argsort()
+    latent = torch.randn(t, 3584, device="cuda", dtype=torch.bfloat16)
+    x = plan.gather_latent(latent).requires_grad_()
+    weights = plan.route_weights.requires_grad_()
+    grad = torch.randn_like(latent)
+    result: dict[str, Any] = dict(
+        scope="W4A16 EP=1 synthetic weights, precomputed dispatch, autograd forward and VJP",
+        tokens=t,
+        active_experts=int((counts > 0).sum()),
+        min_rows=int(counts.min()),
+        max_rows=int(counts.max()),
+        bank_fingerprints=[bank.weight.fingerprint for bank in banks],
+    )
+
+    def adapter(n: int, k: int) -> K31ExpertLoRASpec:
+        a = (torch.randn(experts, 8, k, device=x.device, dtype=x.dtype) / 128).requires_grad_()
+        b = (torch.randn(experts, n, 8, device=x.device, dtype=x.dtype) / 128).requires_grad_()
+        return K31ExpertLoRASpec(a, b, alpha=8.0)
+
+    @torch.enable_grad()
+    def training_case(
+        first: K31ExpertLoRASpec | None, second: K31ExpertLoRASpec | None
+    ) -> dict[str, Any]:
+        leaves = [x, weights]
+        for spec in (first, second):
+            if spec is not None:
+                leaves.extend((spec.a, spec.b))
+
+        def forward() -> Tensor:
+            y = k31_mxfp4_routed_expert_mlp(
+                x,
+                *banks,
+                plan.expert_offsets,
+                contract=cfg,
+                p_s=weights,
+                global_slot_keys=plan.global_slot_keys,
+                lora13=first,
+                lora2=second,
+            )
+            return k31_mxfp4_ep_combine(y, inv=inv)
+
+        forward_stats = measure(forward, warmups, samples)
+        out = forward()
+
+        def backward() -> tuple[Tensor, ...]:
+            return torch.autograd.grad(out, leaves, grad, retain_graph=True)
+
+        grads = backward()
+        if not all(torch.isfinite(v).all() for v in (out, *grads)):
+            raise RuntimeError("non-finite full-owner training value")
+        for lhs, rhs in zip(grads, backward(), strict=True):
+            bits = torch.int16 if lhs.dtype == torch.bfloat16 else torch.int32
+            if not torch.equal(lhs.view(bits), rhs.view(bits)):
+                raise RuntimeError("non-repeatable full-owner VJP")
+        del grads, lhs, rhs
+        return dict(
+            forward=forward_stats,
+            backward=measure(backward, warmups, samples),
+            bitwise_repeatable_gradients=len(leaves),
+        )
+
+    result["base"] = training_case(None, None)
+    result["rank8"] = training_case(adapter(6144, 3584), adapter(3584, 3072))
+    return result
 
 
 def copy_roof(warmups: int, samples: int) -> tuple[dict[str, Any], float]:
@@ -205,7 +265,13 @@ def main() -> None:
     parser.add_argument("--samples", type=int, default=5)
     parser.add_argument("--seed", type=int, default=92422)
     parser.add_argument(
-        "--compare-extension", type=Path, help="compare bits with a trusted earlier _C.so build"
+        "--backward", action="store_true", help="time dX and dP on a retained graph"
+    )
+    parser.add_argument("--graph", action="store_true", help="also time forward CUDA Graph replay")
+    parser.add_argument(
+        "--full-owner",
+        action="store_true",
+        help="also time all 896 experts and rank-8 LoRA at the largest T (large GPU required)",
     )
     parser.add_argument("--json", type=Path, required=True)
     args = parser.parse_args()
@@ -213,7 +279,6 @@ def main() -> None:
         parser.error("positive tokens and samples, nonnegative warmups required")
     torch.manual_seed(args.seed)
     torch.backends.cuda.matmul.allow_tf32 = False
-    previous = load_comparison(args.compare_extension) if args.compare_extension else None
     copy, roof = copy_roof(args.warmups, args.samples)
     banks = (make_bank("w13", 6144, 3584), make_bank("w2", 3584, 3072))
     before = hashes(banks)
@@ -228,7 +293,7 @@ def main() -> None:
         samples=args.samples,
         copy=copy,
         copy_roof_gbps=roof,
-        scope="owner MLP and local weighted combine, no transport, no LoRA",
+        scope="owner MLP with weighted SiTU and local unweighted combine, no transport or LoRA",
         packed_bytes=28 * 33030144 * 17 // 32,
         active_packed_bytes=16 * 33030144 * 17 // 32,
         validation_clone_bytes=[w.weight._packed.nbytes + w.weight._scales.nbytes for w in banks],
@@ -243,17 +308,12 @@ def main() -> None:
             for p in (W4A16, W4A8)
         ],
     )
-    if previous is not None:
-        assert previous.__file__ and _C.__file__
-        previous_sha = hashlib.sha256(Path(previous.__file__).read_bytes()).hexdigest()
-        current_sha = hashlib.sha256(Path(_C.__file__).read_bytes()).hexdigest()
-        if current_sha == previous_sha:
-            raise ValueError("the two extension builds are identical")
-        report["comparison"] = dict(previous=previous_sha, current=current_sha, grad_seed=92422)
     args.json.parent.mkdir(parents=True, exist_ok=True)
     for profile in (W4A16, W4A8):
         for t in args.tokens:
-            result = case(t, profile, banks, roof, args.warmups, args.samples, previous)
+            result = case(
+                t, profile, banks, roof, args.warmups, args.samples, args.backward, args.graph
+            )
             cases.append(result)
             print(
                 profile,
@@ -264,6 +324,10 @@ def main() -> None:
             )
             args.json.write_text(json.dumps(report, indent=2) + "\n")
     report["hashes_after"] = hashes(banks)
+    if args.full_owner:
+        torch.manual_seed(args.seed)
+        report["full_owner"] = full_owner(max(args.tokens), args.warmups, args.samples)
+        print("full owner", report["full_owner"], flush=True)
     args.json.write_text(json.dumps(report, indent=2) + "\n")
     if report["hashes_after"] != before:
         raise RuntimeError("packed bank mutated")
