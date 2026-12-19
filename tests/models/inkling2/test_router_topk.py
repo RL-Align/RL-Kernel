@@ -44,3 +44,27 @@ def test_route_uses_the_same_ids_as_the_reference_sort():
     scores = torch.sigmoid(ops.det_linear(x, w, out_dtype=torch.float32))
     want = torch.argsort(scores + bias.float(), dim=-1, descending=True, stable=True)[:, :8]
     assert torch.equal(ids, want)
+
+
+@pytest.mark.parametrize("tokens", [1, 2, 7, 64, 130, 512])
+@pytest.mark.parametrize("experts,top_k", [(128, 8), (16, 4), (5, 5)])
+def test_small_route_plan_equals_the_sorted_layout(tokens, experts, top_k):
+    from rl_engine.models.inkling2 import moe_triton as moe
+
+    g = torch.Generator(device="cuda").manual_seed(tokens * 31 + experts)
+    ids = torch.stack(
+        [torch.randperm(experts, device="cuda", generator=g)[:top_k] for _ in range(tokens)]
+    )
+    ids[: tokens // 2, 0] = ids[0, 0].clone()  # many routes to one expert
+    plan = moe.plan_routes(ids, experts)
+    flat = ids.reshape(-1).to(torch.int64)
+    sorted_experts, order = torch.sort(flat, stable=True)
+    rank = torch.empty_like(order)
+    rank[order] = torch.arange(flat.numel(), device="cuda")
+    offsets = torch.searchsorted(
+        sorted_experts, torch.arange(experts + 1, device="cuda", dtype=torch.int64)
+    ).to(torch.int32)
+    assert torch.equal(plan.source_to_routed, rank.view(tokens, top_k))
+    assert torch.equal(plan.expert_offsets, offsets)
+    assert torch.equal(plan.row_token, torch.div(order, top_k, rounding_mode="floor").int())
+    assert plan.source_to_routed.dtype == torch.int64 and plan.row_token.dtype == torch.int32
