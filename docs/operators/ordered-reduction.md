@@ -5,8 +5,8 @@ need to combine the same values in the same order. They share two signatures.
 The registered strategies are `COLUMN_FOLD_256`, `LEFT_FOLD`, and `INNER_TREE`.
 
 ```python
-sum(input, axis=None, reduction_ordering=None)
-reduce(input, axis, combine_fn, reduction_ordering=None)
+sum(input, axis=None, reduction_ordering=ReductionOrdering.INNER_TREE)
+reduce(input, axis, combine_fn, reduction_ordering=ReductionOrdering.INNER_TREE)
 ```
 
 The API reduces the selected axis in the input dtype. For a tensor of rank
@@ -24,8 +24,13 @@ backend. Matching results across backends requires matching arithmetic as well
 as matching input values, padding and order. For example, to count true entries,
 pass `mask.to(torch.int32)` to the PyTorch sum and `mask.to(tl.int32)` to the Triton sum.
 
-Both reduction packages export the same `ReductionOrdering` enum alongside `ordered`.
-Omit the ordering to use the default, or pass a member explicitly.
+Both packages export the same `ReductionOrdering` enum alongside `ordered`.
+Omitting `reduction_ordering` or passing `None` selects `INNER_TREE` for both
+`sum` and `reduce`. The default stays fixed across devices, batch sizes and layouts.
+
+Changing the tree can change the result. For the FP32 row `[1e8, 1, -1e8, 1]`,
+`INNER_TREE` gives `+0.0`, `COLUMN_FOLD_256` gives `2.0` and `LEFT_FOLD` gives
+`1.0`. To reproduce the previous default, pass `COLUMN_FOLD_256` explicitly.
 
 ```python
 from rl_engine.reference.reduction import ReductionOrdering, ordered
@@ -109,12 +114,20 @@ The caller supplies the same power-of-two tile and dtype to both backends.
 For a sum of five `-0.0` terms, append three `+0.0` terms to form an
 eight-lane tile. The expected sum is `+0.0` on both backends.
 
+### Why this is the default
+
+After all three strategies passed the bitwise checks, we compared their
+median call times on an NVIDIA A40 and an AMD Instinct MI350X with Triton
+3.7.1. In the full benchmark run, the adjacent-pair tree was within 3% of
+the fastest ordered Triton implementation in 38 of 40 sum workloads on the
+A40 and 39 of 40 on the MI350X. It was the fastest ordered PyTorch reference
+in all 80 workloads and in 78 of 80 on a second run. The native sums serve
+as timing baselines and can use a different tree.
+
 ## Adding a strategy
 
 Each strategy decides which operands to pass to the supplied `combine_fn` and
-in what order. For example, an adjacent-pair tree reduces `[a, b, c]` as
-`combine_fn(combine_fn(a, b), c)`. A lone input is already its result.
-Use an explicit starting value when the algorithm being reproduced calls for one.
+in what order. A lone input is already its result.
 
 Import `ReductionOrdering` from `rl_engine.contracts.operators.ordered_reduction`.
 Add the member alongside both implementations. Put each strategy in a module
@@ -124,9 +137,11 @@ Keep the built-in binary functions in each backend's `order/combiners.py`.
 Register each strategy in the public entry point, `reduction/ordered.py`.
 Both backends pass `(input, axis, combine_fn)` to the strategy with the original
 tensor shape. The strategy arranges the selected axis for its own computation.
-Both tables use the enum member as the key. Triton selects the function at compile time.
-Omitting the ordering currently selects `COLUMN_FOLD_256` on both backends.
-Task 5 will choose the release default after comparing all strategies.
+Use the enum member as the PyTorch key. In the Triton entry point, add a
+keyword matching the member's string value to `builtins.dict(...)`. The lookup
+runs at compile time. Keep the lookup in the same expression because Triton
+3.3.1 wraps a dictionary assigned to a `tl.constexpr` variable and does not
+expose its methods. Both backends read `DEFAULT_ORDERING` from the shared contract.
 
 The `order` pytest fixture and the benchmark iterate over the enum. Each new
 member runs the CPU sum tests and gets a benchmark case for each backend.
