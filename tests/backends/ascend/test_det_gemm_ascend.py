@@ -166,6 +166,50 @@ def _DetGemmAscendFn_rhs_transposed(a, bt):
     return _C_npu.det_gemm_ascend_fwd_rhs_transposed(a, bt)
 
 
+@requires_ascend
+class TestAscendDetGemmLinearOutBuffer:
+    """``linear(out=...)`` mirrors the CUDA op's keyword for shared callers.
+
+    The strict vLLM projection path calls ``linear(x, weight, out=...)``
+    unconditionally, so the Ascend op must accept the keyword and must not
+    change the value it produces.
+    """
+
+    def test_out_buffer_receives_the_same_values(self):
+        op = _get_op()
+        a = _rand(8, 64, seed=11)
+        weight = _rand(32, 64, seed=12)
+        with torch.no_grad():
+            expected = op.linear(a, weight)
+            buffer = torch.empty_like(expected)
+            returned = op.linear(a, weight, out=buffer)
+        assert returned is buffer
+        assert torch.equal(buffer, expected)
+
+    def test_out_none_keeps_the_existing_contract(self):
+        op = _get_op()
+        a = _rand(8, 64, seed=13)
+        weight = _rand(32, 64, seed=14)
+        assert torch.equal(op.linear(a, weight, out=None), op.linear(a, weight))
+
+    def test_mismatched_out_buffer_is_rejected(self):
+        op = _get_op()
+        a = _rand(8, 64, seed=15)
+        weight = _rand(32, 64, seed=16)
+        with torch.no_grad():
+            wrong = torch.empty(8, 31, dtype=torch.bfloat16, device="npu")
+            with pytest.raises(RuntimeError, match="out buffer must match"):
+                op.linear(a, weight, out=wrong)
+
+    def test_out_buffer_is_inference_only(self):
+        op = _get_op()
+        a = _rand(8, 64, seed=17).requires_grad_(True)
+        weight = _rand(32, 64, seed=18)
+        buffer = torch.empty(8, 32, dtype=torch.bfloat16, device="npu")
+        with pytest.raises(RuntimeError, match="inference-only"):
+            op.linear(a, weight, out=buffer)
+
+
 # ---------------------------------------------------------------------------
 # Batch invariance
 # ---------------------------------------------------------------------------

@@ -43,7 +43,7 @@ def test_ffn_descriptor_advertises_rocm_support():
         for item in _default_semantic_descriptors()
         if item.backend_id == "rlkernel.ffn.qwen3.deterministic.v1"
     )
-    assert descriptor.supported_devices == frozenset({"cuda", "rocm"})
+    assert descriptor.supported_devices == frozenset({"cuda", "rocm", "npu"})
 
 
 def test_rocm_prepare_binds_eager_fixed_tree_without_cuda_graph_staging(monkeypatch):

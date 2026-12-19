@@ -27,7 +27,10 @@ from rl_engine.integrations.common.linear_logp import (
     clear_rollout_linear_logp_context,
     publish_rollout_linear_logp_context,
 )
-from rl_engine.integrations.common.operators import _strict_attention_projection_op
+from rl_engine.integrations.common.operators import (
+    _npu_available,
+    _strict_attention_projection_op,
+)
 from rl_engine.integrations.common.state import get_active_integration, set_active_integration
 from rl_engine.integrations.engines.rollout.vllm.adapter import VllmIntegration
 from rl_engine.integrations.engines.rollout.vllm.operators import (
@@ -35,11 +38,6 @@ from rl_engine.integrations.engines.rollout.vllm.operators import (
     VllmFFNOperator,
     VllmLogpOperator,
 )
-
-if torch.version.hip is not None:
-    from rl_engine.backends.rocm.ffn.ffn import register_packed_inference_observer
-else:
-    from rl_engine.backends.cuda.ffn.ffn import register_packed_inference_observer
 from rl_engine.reference.norm.rms_norm import strict_add_rms_norm, strict_rms_norm
 from rl_engine.runtime.plan import (
     Implementation,
@@ -71,6 +69,8 @@ _STRICT_TOKENS_LOGPROBS_PATCH_MARKER = "__rl_kernel_original_tokens_logprobs__"
 _STRICT_DIRECT_STAGING_MARKER = "__rl_kernel_direct_staging_active__"
 _STRICT_LAYER_DIAGNOSTIC_PATCH_MARKER = "__rl_kernel_original_layer_diagnostic_forward__"
 _STRICT_WEIGHT_CACHE_REFRESH_MARKER = "__rl_kernel_original_finish_weight_update__"
+_ASCEND_ATTENTION_HOOK_MARKER = "__rl_kernel_ascend_attn_backend_hook__"
+_ASCEND_DENSE_ATTENTION_BACKEND_SUFFIX = "attention_v1.AscendAttentionBackend"
 _RLK_ATTENTION_BACKEND: type[Any] | None = None
 _RLK_ATTENTION_IMPL: type[Any] | None = None
 _RLK_ATTENTION_BUILDER: type[Any] | None = None
@@ -558,6 +558,55 @@ def _is_v1_sampler_profile_batch(value: Any) -> bool:
     )
 
 
+def _rollout_platform() -> str:
+    """Return the rollout accelerator platform for this process.
+
+    Ascend's ``transfer_to_npu`` can make ``torch.cuda.is_available()`` true, so
+    NPU must be detected before treating the process as CUDA.
+    """
+
+    npu = _npu_available()
+    hip = getattr(torch.version, "hip", None)
+    if npu:
+        platform = "npu"
+    elif hip is not None:
+        platform = "rocm"
+    else:
+        platform = "cuda"
+    return platform
+
+
+def _register_packed_inference_observer(observer: Any) -> None:
+    """Lazy FFN packed-inference evidence callback for graph-captured backends.
+
+    CUDA/ROCm arm the custom-op observer used by ``_patch_qwen_ffn``. Ascend
+    currently accepts the same registration as a no-op until an ACL-graph
+    custom op exists; this does not gate ACL graph capture itself.
+    """
+
+    platform = _rollout_platform()
+    if platform == "rocm":
+        from rl_engine.backends.rocm.ffn.ffn import (
+            register_packed_inference_observer as register,
+        )
+    elif platform == "cuda":
+        from rl_engine.backends.cuda.ffn.ffn import (
+            register_packed_inference_observer as register,
+        )
+    elif platform == "npu":
+        # Transitional: Ascend FFN has no ACL-graph custom op yet, so the
+        # observer is accepted as a no-op. Revisit when packed custom-op lands.
+        from rl_engine.backends.ascend.ffn.ffn import (
+            register_packed_inference_observer as register,
+        )
+    else:
+        raise RuntimeError(
+            "packed FFN inference observer is not wired for "
+            f"platform {platform!r}"
+        )
+    register(observer)
+
+
 def plan_from_environment() -> IntegrationPlan:
     """Compatibility alias for the shared process plan loader."""
 
@@ -570,9 +619,14 @@ def configure_vllm_environment(plan: IntegrationPlan, *, readback_dir: str | Non
     os.environ["RL_KERNEL_VLLM_INTEGRATION"] = "1"
     configure_integration_environment(plan, readback_dir=readback_dir)
     if plan.implementation_for("attention", "rollout") is Implementation.RL_KERNEL:
-        os.environ["VLLM_ATTENTION_BACKEND"] = (
-            "ROCM_AITER_FA" if torch.version.hip is not None else "FLASH_ATTN"
-        )
+        platform = _rollout_platform()
+        # Ascend selects dense attention via NPUPlatform.get_attn_backend_cls
+        # (hardcoded AscendAttentionBackend), not VLLM_ATTENTION_BACKEND. Leave
+        # the env unset and install hooks in _install_ascend_attention_hooks.
+        if platform == "rocm":
+            os.environ["VLLM_ATTENTION_BACKEND"] = "ROCM_AITER_FA"
+        elif platform == "cuda":
+            os.environ["VLLM_ATTENTION_BACKEND"] = "FLASH_ATTN"
     if plan.implementation_for("logp", "rollout") is Implementation.RL_KERNEL:
         real_vocab = os.getenv("RL_KERNEL_VLLM_REAL_VOCAB_SIZE", "").strip()
         padded_vocab = os.getenv("RL_KERNEL_VLLM_PADDED_VOCAB_SIZE", "").strip()
@@ -584,6 +638,41 @@ def configure_vllm_environment(plan: IntegrationPlan, *, readback_dir: str | Non
             )
 
 
+def _resolve_lm_head_classes() -> tuple[type[Any], ...]:
+    """Return every LM-head class whose ``__init__`` the engine actually runs.
+
+    vLLM-Ascend registers ``AscendParallelLMHead`` in place of upstream
+    ``ParallelLMHead``, and its ``__init__`` calls
+    ``AscendVocabParallelEmbedding.__init__`` directly instead of
+    ``super().__init__``. Patching only the upstream base would leave the
+    Megatron padded-vocab contract silently unapplied while strict LogP still
+    assumed it, so the Ascend entry point must be patched as its own class.
+    ``AscendParallelLMHead310`` chains through ``super().__init__`` and is
+    therefore already covered by the base Ascend class.
+    """
+
+    from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+
+    classes: list[type[Any]] = [ParallelLMHead]
+    if not (_rollout_platform() == "npu" or _npu_available()):
+        return tuple(classes)
+    try:
+        from vllm_ascend.ops.vocab_parallel_embedding import AscendParallelLMHead
+    except ImportError as exc:
+        raise RuntimeError(
+            "strict rollout linear_logp on NPU requires vllm_ascend's "
+            "AscendParallelLMHead; without it the Megatron padded-vocab "
+            "contract cannot be applied to the LM-head the engine builds"
+        ) from exc
+    # vLLM keeps the upstream symbol and swaps the instance in CustomOp.__new__,
+    # so the two names are normally distinct classes. Only a subclass that
+    # bypasses ParallelLMHead.__init__ needs its own patch; one that chains into
+    # the base is already covered.
+    if AscendParallelLMHead is not ParallelLMHead and "__init__" in vars(AscendParallelLMHead):
+        classes.append(AscendParallelLMHead)
+    return tuple(classes)
+
+
 def _patch_qwen_lm_head_padding() -> None:
     """Make vLLM's TP LM-head partition identical to Megatron's padded layout."""
 
@@ -592,7 +681,10 @@ def _patch_qwen_lm_head_padding() -> None:
         VocabParallelEmbedding,
     )
 
-    if hasattr(ParallelLMHead, _PATCH_MARKER):
+    # A subclass inherits the base marker, so membership must be checked on the
+    # class' own namespace or the OOT Ascend head would look already patched.
+    pending = [cls for cls in _resolve_lm_head_classes() if _PATCH_MARKER not in vars(cls)]
+    if not pending:
         return
     real_vocab = int(os.environ["RL_KERNEL_VLLM_REAL_VOCAB_SIZE"])
     padded_vocab = int(os.environ["RL_KERNEL_VLLM_PADDED_VOCAB_SIZE"])
@@ -603,7 +695,6 @@ def _patch_qwen_lm_head_padding() -> None:
     # vLLM rounds to a multiple, rather than adding this many rows. The
     # already padded canonical size must remain unchanged for every TP.
     padding_size = padded_vocab
-    original = ParallelLMHead.__init__
     original_weight_loader = VocabParallelEmbedding.weight_loader
     original_tie_weights = getattr(ParallelLMHead, "tie_weights", None)
 
@@ -637,28 +728,40 @@ def _patch_qwen_lm_head_padding() -> None:
         original_weight_loader(instance, param, loaded_weight)
         _mark_lm_head_weight_cache_refreshable(param)
 
-    def wrapped(instance: Any, *args: Any, **kwargs: Any) -> None:
-        if args:
-            args = (padded_vocab, *args[1:])
-        else:
-            kwargs["num_embeddings"] = padded_vocab
-        # vLLM normally stores original-vocab and added-vocab rows as separate
-        # segments. Strict R/R needs Megatron's single contiguous padded vocab.
-        kwargs["org_num_embeddings"] = padded_vocab
-        kwargs["padding_size"] = padding_size
-        original(instance, *args, **kwargs)
-        instance._rl_kernel_real_vocab_size = real_vocab
-        setattr(instance, _STRICT_PROJECTION_MARKER, "lm_head")
-        if (
-            int(getattr(instance, "org_vocab_size", -1)) != padded_vocab
-            or int(getattr(instance, "num_embeddings_padded", -1)) != padded_vocab
-        ):
-            raise RuntimeError(
-                "strict rollout LM-head padding did not produce the Megatron "
-                f"padded vocab layout {padded_vocab}"
-            )
+    def make_wrapped(original: Any) -> Any:
+        def wrapped(instance: Any, *args: Any, **kwargs: Any) -> None:
+            if args:
+                args = (padded_vocab, *args[1:])
+            else:
+                kwargs["num_embeddings"] = padded_vocab
+            # ``org_num_embeddings`` and ``padding_size`` are arguments 5 and 6
+            # of every LM-head signature here. Rewriting them by keyword while
+            # the caller passed them positionally would raise an opaque
+            # duplicate-argument TypeError, so reject that shape explicitly.
+            if len(args) > 4:
+                raise RuntimeError(
+                    "strict rollout LM-head padding cannot rewrite a positional "
+                    "vocab contract; expected org_num_embeddings / padding_size "
+                    "to be passed by keyword"
+                )
+            # vLLM normally stores original-vocab and added-vocab rows as separate
+            # segments. Strict R/R needs Megatron's single contiguous padded vocab.
+            kwargs["org_num_embeddings"] = padded_vocab
+            kwargs["padding_size"] = padding_size
+            original(instance, *args, **kwargs)
+            instance._rl_kernel_real_vocab_size = real_vocab
+            setattr(instance, _STRICT_PROJECTION_MARKER, "lm_head")
+            if (
+                int(getattr(instance, "org_vocab_size", -1)) != padded_vocab
+                or int(getattr(instance, "num_embeddings_padded", -1)) != padded_vocab
+            ):
+                raise RuntimeError(
+                    "strict rollout LM-head padding did not produce the Megatron "
+                    f"padded vocab layout {padded_vocab}"
+                )
 
-    setattr(ParallelLMHead, _PATCH_MARKER, original)
+        return wrapped
+
     if callable(original_tie_weights) and not hasattr(
         ParallelLMHead, _STRICT_LM_HEAD_TIE_PATCH_MARKER
     ):
@@ -681,7 +784,10 @@ def _patch_qwen_lm_head_padding() -> None:
             original_weight_loader,
         )
         setattr(VocabParallelEmbedding, "weight_loader", strict_weight_loader)
-    setattr(ParallelLMHead, "__init__", wrapped)
+    for head_cls in pending:
+        head_original = vars(head_cls)["__init__"]
+        setattr(head_cls, _PATCH_MARKER, head_original)
+        setattr(head_cls, "__init__", make_wrapped(head_original))
 
 
 def _patch_qwen_compute_logits(integration: VllmIntegration) -> None:
@@ -1022,12 +1128,15 @@ def _patch_qwen_ffn(integration: VllmIntegration) -> None:
             original_init(instance, *args, **kwargs)
             _handle, tp_world_size = operator.bind_packed_inference(instance)
             if not compiled_evidence_armed:
-                execution_mode = (
-                    "compiled_hip_graph"
-                    if getattr(torch.version, "hip", None) is not None
-                    else "compiled_cuda_graph"
-                )
-                register_packed_inference_observer(
+                # NPU must be resolved before HIP: Ascend's transfer_to_npu can
+                # make the HIP/CUDA probes answer for a torch_npu build.
+                if _rollout_platform() == "npu":
+                    execution_mode = "compiled_acl_graph"
+                elif getattr(torch.version, "hip", None) is not None:
+                    execution_mode = "compiled_hip_graph"
+                else:
+                    execution_mode = "compiled_cuda_graph"
+                _register_packed_inference_observer(
                     lambda: integration.record_execution(
                         "ffn", operator, execution_mode=execution_mode
                     )
@@ -1068,6 +1177,28 @@ def _install_flash_attn_ops_compatibility() -> None:
     sys.modules.setdefault("flash_attn.ops.triton.rotary", bundled_rotary)
 
 
+def _resolve_linear_method_cls() -> type[Any]:
+    """Return the linear method class the running engine actually dispatches.
+
+    vLLM calls ``layer.quant_method.apply`` rather than the module-level
+    ``UnquantizedLinearMethod``. vLLM-Ascend installs OOT linear layers whose
+    ``quant_method`` is ``AscendUnquantizedLinearMethod``, and that subclass
+    overrides ``apply``. Patching only the upstream base class would leave the
+    strict QKV / o_proj projections on the native Ascend GEMM while provenance
+    still advertised RL-Kernel det_gemm, so resolve the Ascend class on NPU.
+    """
+
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
+    if _rollout_platform() == "npu" or _npu_available():
+        try:
+            from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
+        except ImportError:
+            return UnquantizedLinearMethod
+        return AscendUnquantizedLinearMethod
+    return UnquantizedLinearMethod
+
+
 def _patch_qwen3_strict_model(
     *,
     rms_norm_cls: type[Any] | None = None,
@@ -1082,19 +1213,25 @@ def _patch_qwen3_strict_model(
     production_classes = rms_norm_cls is None or linear_method_cls is None or attention_cls is None
     if production_classes:
         from vllm.model_executor.layers.layernorm import RMSNorm
-        from vllm.model_executor.layers.linear import RowParallelLinear, UnquantizedLinearMethod
+        from vllm.model_executor.layers.linear import RowParallelLinear
         from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding
         from vllm.model_executor.models.qwen3 import Qwen3Attention
 
         rms_norm_cls = RMSNorm
         rotary_cls = RotaryEmbedding
-        linear_method_cls = UnquantizedLinearMethod
+        linear_method_cls = _resolve_linear_method_cls()
         attention_cls = Qwen3Attention
         row_parallel_cls = RowParallelLinear
     assert rms_norm_cls is not None
     assert linear_method_cls is not None
     assert attention_cls is not None
-    if rotary_cls is not None:
+    # Ascend OOT CustomOps (AscendRotaryEmbedding / Ascend RMSNorm) select
+    # forward_oot via CustomOp.dispatch_forward. Forcing forward_cuda makes
+    # RoPE call torch.ops._C.rotary_embedding (missing on NPU) and breaks
+    # ACL-graph / Dynamo profile_run. Prefer platform + class-module guards
+    # over a single _npu_available() snapshot at plugin-load time.
+    npu_runtime = _rollout_platform() == "npu" or _npu_available()
+    if rotary_cls is not None and not npu_runtime:
         _patch_strict_rocm_rotary_embedding(rotary_cls)
     if det_gemm is None:
         det_gemm = _strict_attention_projection_op()
@@ -1415,7 +1552,7 @@ def _patch_qwen3_strict_model(
         setattr(row_parallel_cls, _STRICT_ROW_PARALLEL_PATCH_MARKER, row_parallel_forward)
         row_parallel_cls.forward = strict_row_parallel_forward
 
-    if not hasattr(rms_norm_cls, _STRICT_RMS_NORM_INIT_MARKER):
+    if not npu_runtime and not hasattr(rms_norm_cls, _STRICT_RMS_NORM_INIT_MARKER):
         rms_norm_init = rms_norm_cls.__init__
 
         def rms_norm_init_wrapped(instance: Any, *args: Any, **kwargs: Any) -> None:
@@ -1431,6 +1568,11 @@ def _patch_qwen3_strict_model(
 
         def rotary_init_wrapped(instance: Any, *args: Any, **kwargs: Any) -> None:
             rotary_init(instance, *args, **kwargs)
+            # AscendRotaryEmbedding subclasses RotaryEmbedding; keep OOT even
+            # when this wrap still runs from the shared RotaryEmbedding init.
+            if type(instance).__module__.startswith("vllm_ascend"):
+                instance._forward_method = instance.forward_oot
+                return
             instance._forward_method = instance.forward_cuda
             cache = getattr(instance, "cos_sin_cache", None)
             prepare = getattr(instance, "_rl_kernel_prepare_strict_rocm_tables", None)
@@ -1438,6 +1580,8 @@ def _patch_qwen3_strict_model(
                 prepare(cache.device)
 
         setattr(rotary_cls, _STRICT_ROTARY_INIT_MARKER, rotary_init)
+        # On Ascend still install the wrap so any residual forward_cuda force
+        # from parent RotaryEmbedding init is corrected back to OOT.
         rotary_cls.__init__ = rotary_init_wrapped
 
     if hasattr(attention_cls, _STRICT_MODEL_PATCH_MARKER):
@@ -1475,11 +1619,35 @@ def _patch_qwen3_strict_model(
         output, _ = instance.o_proj(instance.attn(query.reshape(q.shape), key.reshape(k.shape), v))
         return output
 
+    def assert_strict_projection_bound(layer: Any, name: str) -> None:
+        """Fail closed when the engine would not dispatch into RL-Kernel.
+
+        The marker alone does not prove the route: only the class that owns
+        the live ``quant_method.apply`` executes. A quantized or OOT method
+        that never resolves to ``deterministic_linear_apply`` must raise here
+        instead of silently running the native projection under strict
+        provenance. Layers that expose no ``quant_method`` are left alone:
+        every real vLLM ``LinearBase`` sets one, so the absent case is a test
+        double rather than a route this patch can verify.
+        """
+
+        method = getattr(layer, "quant_method", None)
+        if method is None:
+            return
+        if getattr(type(method), "apply", None) is not deterministic_linear_apply:
+            actual = f"{type(method).__module__}.{type(method).__name__}"
+            raise RuntimeError(
+                f"strict {name} projection did not bind the RL-Kernel deterministic "
+                f"GEMM; the engine dispatches {actual}.apply"
+            )
+
     def attention_init_wrapped(instance: Any, *args: Any, **kwargs: Any) -> None:
         require_rocm_graph_runtime()
         attention_init(instance, *args, **kwargs)
         setattr(instance.qkv_proj, _STRICT_PROJECTION_MARKER, "qkv")
         setattr(instance.o_proj, _STRICT_PROJECTION_MARKER, "o_proj")
+        assert_strict_projection_bound(instance.qkv_proj, "qkv")
+        assert_strict_projection_bound(instance.o_proj, "o_proj")
         if torch.version.hip is not None and production_classes:
             bind_attention_rms_norm(instance, "q_norm")
             bind_attention_rms_norm(instance, "k_norm")
@@ -1624,8 +1792,15 @@ def _record_native_ffn_graph_completion(integration: VllmIntegration) -> bool:
     def native_ffn_graph() -> None:
         return None
 
-    runtime_platform = "rocm" if getattr(torch.version, "hip", None) is not None else "cuda"
-    execution_mode = "compiled_hip_graph" if runtime_platform == "rocm" else "compiled_cuda_graph"
+    if _rollout_platform() == "npu" or _npu_available():
+        runtime_platform = "npu"
+        execution_mode = "compiled_acl_graph"
+    elif getattr(torch.version, "hip", None) is not None:
+        runtime_platform = "rocm"
+        execution_mode = "compiled_hip_graph"
+    else:
+        runtime_platform = "cuda"
+        execution_mode = "compiled_cuda_graph"
     integration.record_execution(
         "ffn",
         native_ffn_graph,
@@ -1690,8 +1865,167 @@ def _patch_tokens_api_top_logprobs() -> None:
     ServingTokens._create_tokens_logprobs = wrapped
 
 
+def _install_ascend_attention_hooks(integration: VllmIntegration) -> None:
+    """Route Ascend dense GQA through RL-Kernel without wrapping fusion arithmetic.
+
+    vLLM-Ascend resolves dense attention by returning the
+    ``AscendAttentionBackend`` qualname from ``NPUPlatform.get_attn_backend_cls``,
+    ignoring ``AttentionBackendEnum`` overrides. Patch that selector and subclass
+    the Ascend backend so ``P`` keeps production FIA/paged while ``R`` enters
+    ``integration.execute`` → ``VllmAttentionOperator``.
+    """
+
+    global _RLK_ATTENTION_BACKEND, _RLK_ATTENTION_BUILDER, _RLK_ATTENTION_IMPL
+
+    try:
+        from vllm_ascend.attention.attention_v1 import (
+            AscendAttentionBackend,
+            AscendAttentionBackendImpl,
+            AscendAttentionMetadataBuilder,
+        )
+        from vllm_ascend.platform import NPUPlatform
+    except ImportError as exc:
+        raise RuntimeError(
+            "Ascend rollout attention hooks require vllm-ascend "
+            "(vllm_ascend.attention.attention_v1 / vllm_ascend.platform)"
+        ) from exc
+
+    operator: VllmAttentionOperator | None = None
+    if integration.plan.implementation_for("attention", "rollout") is Implementation.RL_KERNEL:
+        operator = VllmAttentionOperator(projection_collective_backend=_o_proj_collective_backend)
+        integration.install_operator("attention", operator)
+
+    class RlKernelAscendAttentionImpl(AscendAttentionBackendImpl):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            if operator is not None:
+                # Fail closed early on TP!=1; NPU arithmetic binds in the operator.
+                operator.bind_inference()
+
+        def forward(self, *args: Any, **kwargs: Any) -> Any:
+            # Hot path under ACL-graph / Dynamo: no print()/logging here.
+            active = get_active_integration("vllm")
+            if active is not integration:
+                raise RuntimeError("vLLM Attention executed without its installed integration")
+
+            def native(_impl: Any, *call_args: Any, **call_kwargs: Any) -> Any:
+                return AscendAttentionBackendImpl.forward(self, *call_args, **call_kwargs)
+
+            return integration.execute("attention", native, self, *args, **kwargs)
+
+    class RlKernelAscendAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
+        def build(
+            self,
+            common_prefix_len: int,
+            common_attn_metadata: Any,
+            fast_build: bool = False,
+        ) -> Any:
+            metadata = super().build(
+                common_prefix_len,
+                common_attn_metadata,
+                fast_build=fast_build,
+            )
+            # Stash the live CPU schedule tensors before ACL-graph capture.
+            # Device .tolist() syncs D2H and is rejected under GLOBAL capture
+            # (EE1016). Keep the tensor objects themselves so replay reads the
+            # lengths vLLM refreshes in place, rather than capture-time ints.
+            starts = getattr(common_attn_metadata, "query_start_loc_cpu", None)
+            if not isinstance(starts, torch.Tensor) or starts.device.type != "cpu":
+                starts = getattr(metadata, "query_start_loc_cpu", None)
+            if isinstance(starts, torch.Tensor) and starts.device.type == "cpu":
+                setattr(metadata, "_rlk_query_start_loc_cpu", starts)
+
+            lengths = getattr(common_attn_metadata, "seq_lens_cpu", None)
+            if not isinstance(lengths, torch.Tensor) or lengths.device.type != "cpu":
+                lengths = getattr(metadata, "seq_lens_cpu", None)
+            if not isinstance(lengths, torch.Tensor) or lengths.device.type != "cpu":
+                lengths = getattr(common_attn_metadata, "seq_lens_cpu_upper_bound", None)
+            if isinstance(lengths, torch.Tensor) and lengths.device.type == "cpu":
+                setattr(metadata, "_rlk_seq_lens_cpu", lengths)
+            return metadata
+
+    class RlKernelAscendAttentionBackend(AscendAttentionBackend):
+        @staticmethod
+        def get_impl_cls() -> type[Any]:
+            from vllm_ascend.attention.utils import enable_dcp
+
+            if enable_dcp():
+                raise RuntimeError(
+                    "RL-Kernel Ascend attention hooks do not support DCP yet; "
+                    "use prefill_context_parallel_size=1"
+                )
+            return RlKernelAscendAttentionImpl
+
+        @staticmethod
+        def get_builder_cls() -> type[Any]:
+            from vllm_ascend.attention.utils import enable_dcp
+
+            if enable_dcp():
+                raise RuntimeError(
+                    "RL-Kernel Ascend attention hooks do not support DCP yet; "
+                    "use prefill_context_parallel_size=1"
+                )
+            return RlKernelAscendAttentionMetadataBuilder
+
+        @classmethod
+        def supports_pcp(cls) -> bool:
+            # Ascend only claims PCP on the exact AscendAttentionBackend class.
+            return False
+
+    RlKernelAscendAttentionImpl.__module__ = __name__
+    RlKernelAscendAttentionImpl.__qualname__ = "RlKernelAscendAttentionImpl"
+    RlKernelAscendAttentionMetadataBuilder.__module__ = __name__
+    RlKernelAscendAttentionMetadataBuilder.__qualname__ = (
+        "RlKernelAscendAttentionMetadataBuilder"
+    )
+    RlKernelAscendAttentionBackend.__module__ = __name__
+    RlKernelAscendAttentionBackend.__qualname__ = "RlKernelAscendAttentionBackend"
+    _RLK_ATTENTION_IMPL = RlKernelAscendAttentionImpl
+    _RLK_ATTENTION_BUILDER = RlKernelAscendAttentionMetadataBuilder
+    _RLK_ATTENTION_BACKEND = RlKernelAscendAttentionBackend
+    globals()["RlKernelAscendAttentionImpl"] = RlKernelAscendAttentionImpl
+    globals()["RlKernelAscendAttentionMetadataBuilder"] = (
+        RlKernelAscendAttentionMetadataBuilder
+    )
+    globals()["RlKernelAscendAttentionBackend"] = RlKernelAscendAttentionBackend
+
+    if not getattr(NPUPlatform, _ASCEND_ATTENTION_HOOK_MARKER, False):
+        original_get_attn_backend_cls = NPUPlatform.__dict__["get_attn_backend_cls"]
+
+        @classmethod  # type: ignore[misc]
+        def get_attn_backend_cls_wrapped(
+            cls: type[Any],
+            selected_backend: Any,
+            attn_selector_config: Any,
+            num_heads: int | None = None,
+        ) -> str:
+            path = original_get_attn_backend_cls.__func__(
+                cls,
+                selected_backend,
+                attn_selector_config,
+                num_heads=num_heads,
+            )
+            if isinstance(path, str) and path.endswith(_ASCEND_DENSE_ATTENTION_BACKEND_SUFFIX):
+                rewritten = f"{__name__}.RlKernelAscendAttentionBackend"
+                return rewritten
+            return path
+
+        NPUPlatform.get_attn_backend_cls = get_attn_backend_cls_wrapped
+        setattr(NPUPlatform, _ASCEND_ATTENTION_HOOK_MARKER, True)
+
+    integration.record_installed_hook(
+        "attention",
+        f"{__name__}.RlKernelAscendAttentionBackend",
+    )
+
+
 def _register_attention_backend(integration: VllmIntegration) -> None:
     global _RLK_ATTENTION_BACKEND, _RLK_ATTENTION_BUILDER, _RLK_ATTENTION_IMPL
+
+    platform = _rollout_platform()
+    if platform == "npu":
+        _install_ascend_attention_hooks(integration)
+        return
 
     from vllm.v1.attention.backends.registry import AttentionBackendEnum, register_backend
 
@@ -1902,14 +2236,50 @@ def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
         return existing
     integration = VllmIntegration(plan, rl_kernel_operators={})
     set_active_integration("vllm", integration)
+    platform = _rollout_platform()
+    strict_linear_logp = plan.implementation_for("logp", "rollout") is Implementation.RL_KERNEL
+    strict_attention = plan.implementation_for("attention", "rollout") is Implementation.RL_KERNEL
+
+    # Ascend: attention + FFN + logp hooks. Skip CUDA FA shims, gpu_worker
+    # weight pool, and ROCm layer / top-p capture diagnostics.
+    if platform == "npu":
+        if strict_attention:
+            try:
+                _patch_qwen3_strict_model()
+            except Exception as exc:
+                raise RuntimeError(
+                    "Ascend strict attention model patches failed; "
+                    "confirm vLLM-Ascend still exposes "
+                    "vllm.model_executor.models.qwen3.Qwen3Attention"
+                ) from exc
+        if strict_linear_logp:
+            # Transitional: pad LM-head to Megatron layout, route projection
+            # through Ascend det_gemm, publish context. AscendSampler subclasses
+            # vLLM Sampler; patching Sampler.forward covers it. No CUDA capture
+            # / ROCm worker sampler path.
+            from rl_engine.backends.ascend.gemm.det_gemm import DetGemmAscendOp
+
+            _patch_qwen_lm_head_padding()
+            _patch_strict_lm_head_linear(det_gemm=DetGemmAscendOp())
+            _patch_qwen_compute_logits(integration)
+        _register_attention_backend(integration)
+        _patch_qwen_ffn(integration)
+        # Always patch Sampler so P/R also produces production readback; R
+        # routes through VllmLogpOperator + FusedLogpAscendOp (TP=1).
+        _patch_sampler(integration, strict_linear_logp=strict_linear_logp)
+        if strict_linear_logp:
+            integration.record_installed_hook(
+                "logp",
+                "vllm.model_executor.models.qwen3.Qwen3ForCausalLM.compute_logits,"
+                "vllm.v1.sample.sampler.Sampler.forward",
+            )
+        return integration
+
     # vLLM imports this legacy rotary path even when every operator is routed
     # to production. FA4-only installations need the bundled compatibility
     # namespace before any attention backend is imported.
-    if torch.version.hip is None:
+    if platform == "cuda":
         _install_flash_attn_ops_compatibility()
-    strict_linear_logp = plan.implementation_for("logp", "rollout") is Implementation.RL_KERNEL
-    strict_attention = plan.implementation_for("attention", "rollout") is Implementation.RL_KERNEL
-    if torch.version.hip is None:
         from rl_engine.integrations.engines.rollout.vllm.memory import (
             patch_weight_pool,
             prepare_worker_ipc,
@@ -1925,7 +2295,7 @@ def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
         _patch_rocm_weight_cache_refresh()
     _patch_qwen3_layer_alignment_diagnostics()
     if strict_linear_logp:
-        if torch.version.hip is not None:
+        if platform == "rocm":
             _patch_rocm_top_p_scan(integration)
         else:
             from rl_engine.integrations.engines.rollout.vllm.sampling_support import install_capture
@@ -1940,7 +2310,7 @@ def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
     # integration object chooses native versus RL-Kernel per module.
     _register_attention_backend(integration)
     _patch_qwen_ffn(integration)
-    if torch.version.hip is not None:
+    if platform == "rocm":
         # Current ROCm deployments use vLLM's V2 runner and its worker sampler.
         _patch_worker_sampler(integration, strict_linear_logp=strict_linear_logp)
     else:
@@ -1948,7 +2318,7 @@ def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
     if strict_linear_logp:
         sampler_hook = (
             "vllm.v1.worker.gpu.sample.sampler.Sampler.__call__"
-            if torch.version.hip is not None
+            if platform == "rocm"
             else "vllm.v1.sample.sampler.Sampler.forward"
         )
         integration.record_installed_hook(
@@ -1971,12 +2341,16 @@ def register_vllm_plugin() -> None:
         from rl_engine.integrations.dsv41.vllm_model import register as register_v41
 
         register_v41()
-    if os.getenv("RL_KERNEL_VLLM_INTEGRATION", "").strip() not in {"1", "true", "True"}:
+    flag = os.getenv("RL_KERNEL_VLLM_INTEGRATION", "")
+    if flag.strip() not in {"1", "true", "True"}:
         return
     install_vllm_integration(plan_from_environment())
 
 
 __all__ = [
+    "_install_ascend_attention_hooks",
+    "_register_attention_backend",
+    "_rollout_platform",
     "configure_vllm_environment",
     "install_vllm_integration",
     "plan_from_environment",

@@ -38,13 +38,18 @@ from rl_engine.integrations.common.operators import (
     _dense_attention_contract,
     _device_name,
     _dtype_name,
+    _npu_available,
     _require_attention_accelerator,
+    _require_ffn_accelerator,
+    _require_logp_accelerator,
     _require_nvidia_cuda,
     _split_gate_up,
     _strict_attention_projection_provenance,
     _tensor_cache_token,
     _weight,
 )
+
+ASCEND_ATTENTION_BACKEND_ID = "rlkernel.ascend.deterministic_attention"
 from rl_engine.ops.gemm.det_gemm import det_gemm_backend_id
 from rl_engine.reference.logprob.vocab_parallel_logp import BACKEND_ID as LOGP_BACKEND_ID
 from rl_engine.reference.logprob.vocab_parallel_logp import DEFAULT_NUM_VOCAB_TILES
@@ -236,13 +241,22 @@ class VllmAttentionOperator:
         self._rocm_kv_indptr_cache: dict[tuple[Any, ...], torch.Tensor] = {}
         self._phase_provenance: dict[str, dict[str, Any]] = {}
         self._pcp: Any | None = None
+        self._ascend_attention: Any | None = None
 
     def bind_inference(self) -> None:
-        """Resolve the backend after vLLM has selected the worker CUDA device."""
+        """Resolve TP coordinates (and CUDA/ROCm semantic runtime) after worker init."""
 
         if self._tp_coordinates is not None:
             return
         tp_world, tp_rank, tp_group = _vllm_tp_coordinates()
+        if _npu_available():
+            if tp_world != 1:
+                raise RuntimeError(
+                    "strict Ascend rollout Attention requires TP=1, "
+                    f"got TP={tp_world}"
+                )
+            self._tp_coordinates = (tp_world, tp_rank, tp_group)
+            return
         device = torch.device("cuda", torch.cuda.current_device())
         self._handle.get(
             torch.empty((1,), device=device, dtype=torch.bfloat16),
@@ -253,6 +267,187 @@ class VllmAttentionOperator:
             },
         )
         self._tp_coordinates = (tp_world, tp_rank, tp_group)
+
+    def _npu_attention_op(self) -> Any:
+        attention = self._ascend_attention
+        if attention is None:
+            from rl_engine.backends.ascend.attention.deterministic_attn import (
+                DeterministicAttentionAscendOp,
+            )
+
+            attention = DeterministicAttentionAscendOp()
+            self._ascend_attention = attention
+        return attention
+
+    @staticmethod
+    def _ascend_kv_cache_views(
+        kv_cache: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if isinstance(kv_cache, (list, tuple)) and len(kv_cache) >= 2:
+            key_cache, value_cache = kv_cache[0], kv_cache[1]
+        elif isinstance(kv_cache, torch.Tensor) and kv_cache.dim() >= 1 and kv_cache.size(0) == 2:
+            key_cache, value_cache = kv_cache[0], kv_cache[1]
+        else:
+            raise RuntimeError(
+                "Ascend vLLM Attention KV cache must be a (K, V) pair or "
+                "tensor with leading size 2"
+            )
+        if not isinstance(key_cache, torch.Tensor) or not isinstance(value_cache, torch.Tensor):
+            raise RuntimeError("Ascend KV cache views must be tensors")
+        return key_cache, value_cache
+
+    @staticmethod
+    def _gather_ascend_paged_kv(
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        block_table_row: torch.Tensor,
+        *,
+        seq_len: int,
+        use_bnsd: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Gather one request's paged K/V into dense [Hkv, S, D] (transitional B4)."""
+
+        from rl_engine.backends.ascend.attention.vllm_paged_dense import (
+            gather_ascend_paged_kv,
+        )
+
+        return gather_ascend_paged_kv(
+            key_cache,
+            value_cache,
+            block_table_row,
+            seq_len=seq_len,
+            use_bnsd=use_bnsd,
+        )
+
+    def _npu_attention(
+        self,
+        impl: Any,
+        query: torch.Tensor,
+        key: torch.Tensor | None,
+        value: torch.Tensor | None,
+        kv_cache: Any,
+        attn_metadata: Any,
+        output: torch.Tensor,
+        *,
+        num_actual: int,
+        tp_world: int,
+    ) -> torch.Tensor:
+        """Approach B: Ascend reshape_and_cache, then graph-safe dense gather+op."""
+
+        # No print()/logging here: this runs under ACL-graph / Dynamo fullgraph.
+        # Ensure the custom op is registered before the compiled region sees it.
+        from rl_engine.backends.ascend.attention import vllm_paged_dense as _ascend_attn_r
+
+        del _ascend_attn_r
+
+        if tp_world != 1:
+            raise RuntimeError(
+                "strict Ascend rollout Attention requires TP=1, "
+                f"got TP={tp_world}"
+            )
+        if output is None:
+            raise RuntimeError("Ascend vLLM Attention requires an output buffer")
+        if num_actual < output.size(0):
+            output[num_actual:].zero_()
+        if num_actual == 0:
+            self._record_phase_provenance(
+                "decode",
+                {
+                    "framework_layout": "vllm_ascend_paged_kv",
+                    "materialization": "skipped_empty_batch",
+                    "dense_kv_materialized": False,
+                    "runtime_platform": "npu",
+                    "tp_world_size": tp_world,
+                    "actual_backend": ASCEND_ATTENTION_BACKEND_ID,
+                    "fallback": False,
+                },
+            )
+            return output
+
+        # B6① — keep Ascend KV write; do not run FIA. Remains outside the
+        # custom op because it is an Ascend AttentionImpl method.
+        if key is not None and value is not None:
+            reshape_and_cache = getattr(impl, "reshape_and_cache", None)
+            if not callable(reshape_and_cache):
+                raise RuntimeError(
+                    "Ascend Attention impl is missing reshape_and_cache for RL-Kernel R"
+                )
+            query, key, value, output = reshape_and_cache(
+                query, key, value, kv_cache, attn_metadata, output
+            )
+
+        key_cache, value_cache = self._ascend_kv_cache_views(kv_cache)
+        block_tables = self._metadata_tensor(
+            attn_metadata, "block_tables", "block_table", "block_table_tensor"
+        )
+        # Pass the live CPU schedule tensors into the custom op. Materializing
+        # Python ints here would freeze capture-time lengths; ACL-graph replay
+        # reruns the custom-op body against the same tensor storage after vLLM
+        # refreshes seq_lens. Device .tolist() is forbidden under GLOBAL capture.
+        query_start_loc = self._host_cpu_schedule_tensor(
+            attn_metadata,
+            "_rlk_query_start_loc_cpu",
+            "query_start_loc_cpu",
+            "query_start_loc",
+        )
+        seq_lens_cpu = self._host_cpu_schedule_tensor(
+            attn_metadata,
+            "_rlk_seq_lens_cpu",
+            "seq_lens_cpu",
+            "seq_lens",
+            list_attr="seq_lens_list",
+        )
+        use_bnsd = bool(getattr(impl, "use_bnsd_kv_cache", False))
+        scale = float(getattr(impl, "scale", query.size(-1) ** -0.5))
+        # Warm the singleton so the custom-op body does not construct/log under
+        # capture. Tests may inject ``_ascend_attention``; honour that handle.
+        from rl_engine.backends.ascend.attention import vllm_paged_dense as ascend_attn_r
+
+        ascend_attn_r._ATTENTION_OP = (
+            self._ascend_attention
+            if self._ascend_attention is not None
+            else self._npu_attention_op()
+        )
+
+        torch.ops.rl_kernel.ascend_vllm_attention_r(
+            query,
+            key_cache,
+            value_cache,
+            block_tables,
+            query_start_loc,
+            seq_lens_cpu,
+            output,
+            int(num_actual),
+            int(impl.num_heads),
+            int(impl.head_size),
+            scale,
+            use_bnsd,
+        )
+
+        if not torch._dynamo.is_compiling():
+            phase = (
+                "decode" if int(getattr(attn_metadata, "num_decodes", 0)) > 0 else "prefill"
+            )
+            self._record_phase_provenance(
+                phase,
+                {
+                    "framework_layout": "vllm_ascend_paged_kv",
+                    "materialization": (
+                        "ascend_reshape_and_cache_then_dense_gather_bhsd"
+                    ),
+                    "dense_kv_materialized": True,
+                    "tp_world_size": tp_world,
+                    "runtime_platform": "npu",
+                    "triton_used": False,
+                    "actual_backend": ASCEND_ATTENTION_BACKEND_ID,
+                    "operator": ASCEND_ATTENTION_BACKEND_ID,
+                    "request_count": max(0, int(query_start_loc.numel()) - 1),
+                    "num_actual_tokens": num_actual,
+                    "fallback": False,
+                    "graph_entry": "rl_kernel::ascend_vllm_attention_r",
+                },
+            )
+        return output
 
     def warmup_rocm_decode(self, impl: Any, *, dtype: torch.dtype) -> None:
         """Warm the exact strict decode schedule before rollout timing."""
@@ -352,16 +547,28 @@ class VllmAttentionOperator:
     @property
     def provenance(self) -> Mapping[str, Any]:
         execution = self._phase_provenance.get("decode", self._last_provenance)
-        return {
+        if not execution and self._phase_provenance:
+            execution = next(iter(self._phase_provenance.values()))
+        operator_id = self.backend_id
+        if isinstance(execution, Mapping) and execution.get("runtime_platform") == "npu":
+            operator_id = ASCEND_ATTENTION_BACKEND_ID
+        payload: dict[str, Any] = {
             "interface": "vllm.attention.forward",
-            "operator": self.backend_id,
+            "operator": operator_id,
             "fallback": False,
-            "semantic_instance": self._handle.provenance,
+            "semantic_instance": (
+                {"backend_id": ASCEND_ATTENTION_BACKEND_ID, "direct_bind": True}
+                if operator_id == ASCEND_ATTENTION_BACKEND_ID
+                else self._handle.provenance
+            ),
             "execution": {
                 **dict(execution),
                 "captured_attention_phases": sorted(self._phase_provenance),
             },
         }
+        if operator_id == ASCEND_ATTENTION_BACKEND_ID:
+            payload["runtime_platform"] = "npu"
+        return payload
 
     def _record_phase_provenance(self, phase: str, provenance: dict[str, Any]) -> None:
         self._last_provenance = provenance
@@ -374,6 +581,85 @@ class VllmAttentionOperator:
             if isinstance(value, torch.Tensor):
                 return value
         raise RuntimeError(f"vLLM Attention metadata is missing {'/'.join(names)}")
+
+    @staticmethod
+    def _host_int_list(
+        metadata: Any,
+        *names: str,
+        list_attr: str | None = None,
+    ) -> list[int]:
+        """Read schedule ints from host-side metadata only (ACL-graph safe).
+
+        Device ``.tolist()`` performs a synchronous D2H copy and is rejected
+        while an ACL/CUDA graph is capturing in GLOBAL mode.
+        """
+
+        if list_attr is not None:
+            listed = getattr(metadata, list_attr, None)
+            if isinstance(listed, list) and listed:
+                return [int(value) for value in listed]
+            if isinstance(listed, tuple) and listed:
+                return [int(value) for value in listed]
+
+        for name in names:
+            value = getattr(metadata, name, None)
+            if isinstance(value, (list, tuple)) and value:
+                return [int(item) for item in value]
+            if not isinstance(value, torch.Tensor):
+                continue
+            if value.device.type != "cpu":
+                continue
+            return [int(item) for item in value.tolist()]
+
+        missing = list(names)
+        if list_attr is not None:
+            missing = [list_attr, *missing]
+        raise RuntimeError(
+            "Ascend Attention needs host-side schedule metadata for ACL-graph "
+            f"(looked for {'/'.join(missing)}); device .tolist() is forbidden "
+            "during GLOBAL capture"
+        )
+
+    @staticmethod
+    def _host_cpu_schedule_tensor(
+        metadata: Any,
+        *names: str,
+        list_attr: str | None = None,
+    ) -> torch.Tensor:
+        """Return the live CPU schedule tensor for ACL-graph replay.
+
+        Prefer the metadata CPU tensor so replay reads lengths that vLLM
+        refreshes in place. A tensor built from Python ints would keep the
+        capture-time schedule.
+        """
+
+        for name in names:
+            value = getattr(metadata, name, None)
+            if isinstance(value, torch.Tensor) and value.device.type == "cpu":
+                return value.reshape(-1)
+
+        if list_attr is not None:
+            listed = getattr(metadata, list_attr, None)
+            if isinstance(listed, (list, tuple)) and listed:
+                return torch.tensor(
+                    [int(value) for value in listed], dtype=torch.int64, device="cpu"
+                )
+
+        for name in names:
+            value = getattr(metadata, name, None)
+            if isinstance(value, (list, tuple)) and value:
+                return torch.tensor(
+                    [int(item) for item in value], dtype=torch.int64, device="cpu"
+                )
+
+        missing = list(names)
+        if list_attr is not None:
+            missing = [list_attr, *missing]
+        raise RuntimeError(
+            "Ascend Attention needs host-side schedule metadata for ACL-graph "
+            f"(looked for {'/'.join(missing)}); device .tolist() is forbidden "
+            "during GLOBAL capture"
+        )
 
     def _dense_prefill_layout(
         self,
@@ -1010,8 +1296,21 @@ class VllmAttentionOperator:
             raise RuntimeError("vLLM output buffer is smaller than num_actual_tokens")
         output_heads = output.view(output.size(0), impl.num_heads, impl.head_size)
         if self._tp_coordinates is None:
-            self._tp_coordinates = _vllm_tp_coordinates()
+            self.bind_inference()
+        assert self._tp_coordinates is not None
         tp_world, tp_rank, tp_group = self._tp_coordinates
+        if runtime_platform == "npu":
+            return self._npu_attention(
+                impl,
+                query,
+                key,
+                value,
+                kv_cache,
+                attn_metadata,
+                output,
+                num_actual=num_actual,
+                tp_world=tp_world,
+            )
         operator = self._handle.get(
             query,
             topology={
@@ -1215,7 +1514,19 @@ class VllmFFNOperator:
 
         fused_gate_up = _weight(module.gate_up_proj, "gate_up_proj")
         down = _weight(module.down_proj, "down_proj")
+        # Bind may run while weights are still on CPU in unit tests; hard
+        # accelerator checks belong in ``__call__``.
+        if fused_gate_up.device.type == "npu":
+            runtime_platform = "npu"
+        elif torch.version.hip is not None:
+            runtime_platform = "rocm"
+        else:
+            runtime_platform = "cuda"
         tp_world, tp_rank, tp_group = _vllm_tp_coordinates()
+        if runtime_platform == "npu" and tp_world != 1:
+            raise RuntimeError(
+                f"strict Ascend rollout FFN requires TP=1, got TP={tp_world}"
+            )
         self._tp_coordinates = (tp_world, tp_rank, tp_group)
         operator = self._handle.get(
             fused_gate_up,
@@ -1246,13 +1557,41 @@ class VllmFFNOperator:
             bound_tp_world,
             backend_id,
         )
-        self._set_runtime_provenance(tp_world, backend_id)
+        self._set_runtime_provenance(
+            tp_world, backend_id, runtime_platform=runtime_platform
+        )
         return collective_handle, bound_tp_world
 
     def _set_runtime_provenance(
-        self, tp_world: int, deterministic_all_reduce_backend: str = "unbound"
+        self,
+        tp_world: int,
+        deterministic_all_reduce_backend: str = "unbound",
+        *,
+        runtime_platform: str | None = None,
     ) -> None:
-        runtime_platform = "rocm" if torch.version.hip is not None else "cuda"
+        if runtime_platform is None:
+            runtime_platform = "rocm" if torch.version.hip is not None else "cuda"
+        if runtime_platform == "npu":
+            if tp_world != 1:
+                raise RuntimeError(
+                    f"strict Ascend rollout FFN requires TP=1, got TP={tp_world}"
+                )
+            self._last_provenance = {
+                "framework_layout": "vllm_tensor_parallel",
+                "tp_world_size": tp_world,
+                "runtime_platform": "npu",
+                "actual_backend": "rlkernel.ascend.det_gemm_swiglu",
+                "gemm_backend": "rlkernel.ascend.det_gemm",
+                "fallback": False,
+                "gate_up_projection": "separate_linear",
+                "deterministic_all_reduce_backend": (
+                    "none"
+                    if deterministic_all_reduce_backend in {"none", "unbound"}
+                    else deterministic_all_reduce_backend
+                ),
+                "triton_used": False,
+            }
+            return
         self._last_provenance = {
             "framework_layout": "vllm_tensor_parallel",
             "tp_world_size": tp_world,
@@ -1266,12 +1605,16 @@ class VllmFFNOperator:
         }
 
     def __call__(self, module: Any, hidden_states: torch.Tensor) -> torch.Tensor:
-        _require_nvidia_cuda(hidden_states, "FFN")
+        runtime_platform = _require_ffn_accelerator(hidden_states)
         fused_gate_up = _weight(module.gate_up_proj, "gate_up_proj").contiguous()
         down = _weight(module.down_proj, "down_proj").contiguous()
         if self._tp_coordinates is None:
             self._tp_coordinates = _vllm_tp_coordinates()
         tp_world, _tp_rank, tp_group = self._tp_coordinates
+        if runtime_platform == "npu" and tp_world != 1:
+            raise RuntimeError(
+                f"strict Ascend rollout FFN requires TP=1, got TP={tp_world}"
+            )
         operator = self._handle.get(
             hidden_states,
             topology={
@@ -1283,7 +1626,9 @@ class VllmFFNOperator:
         bound_backend = "unbound"
         if self._packed_inference_binding is not None:
             bound_backend = self._packed_inference_binding[2]
-        self._set_runtime_provenance(tp_world, bound_backend)
+        self._set_runtime_provenance(
+            tp_world, bound_backend, runtime_platform=runtime_platform
+        )
         if self._packed_inference_binding is not None:
             collective_handle, bound_tp_world, _ = self._packed_inference_binding
             if bound_tp_world != tp_world:
@@ -1372,6 +1717,46 @@ def _diagnostic_vocab_contract(
         ),
         reduction=LogprobReductionSpec(),
     )
+
+
+def _sampling_filter_active(value: Any, predicate: Any) -> bool:
+    """True when a vLLM top-p/top-k parameter would drop vocabulary mass."""
+
+    if value is None:
+        return False
+    values = value.detach() if isinstance(value, torch.Tensor) else torch.as_tensor(value)
+    if values.numel() == 0:
+        return False
+    if values.device.type != "cpu":
+        values = values.to("cpu")
+    return bool(predicate(values))
+
+
+def _reject_unsupported_npu_sampling(sampling_metadata: Any, *, vocab_size: int) -> None:
+    """Fail closed when Ascend selected logp would ignore top-p or top-k.
+
+    ``from_local_logits`` scores the full vocabulary. vLLM disables top-p at
+    1.0 and top-k at ``<= 0``; any tighter setting changes the sampled
+    distribution and must not be dropped silently.
+    """
+
+    top_p = getattr(sampling_metadata, "top_p", None)
+    top_k = getattr(sampling_metadata, "top_k", None)
+    active: list[str] = []
+    if _sampling_filter_active(top_p, lambda values: (values < 1).any()):
+        active.append("top_p")
+    if _sampling_filter_active(
+        top_k,
+        lambda values: ((values > 0) & (values < vocab_size)).any(),
+    ):
+        active.append("top_k")
+    if active:
+        raise RuntimeError(
+            "NPU from_local_logits does not support "
+            + " or ".join(active)
+            + "; this path scores the full vocabulary. "
+            "Disable top_p (1.0) and top_k (<=0) before using it."
+        )
 
 
 class VllmLogpOperator:
@@ -1463,7 +1848,7 @@ class VllmLogpOperator:
         # Native sampling owns logits; strict selected-logp preserves its raw
         # local shard before the sampler applies in-place transformations.
         source_logits = logits
-        _require_nvidia_cuda(source_logits, "Logp")
+        runtime_platform = _require_logp_accelerator(source_logits)
         context = None
         local_logits = None
         sampling_mask = None
@@ -1476,7 +1861,7 @@ class VllmLogpOperator:
         replicated_sparse = (
             self._strict_linear_logp
             and self._worker_sampler
-            and torch.version.hip is not None
+            and runtime_platform == "rocm"
             and not torch.is_grad_enabled()
             and bool(
                 (sampler.sampling_states.top_p.np[sampling_metadata.idx_mapping_np] != 1.0).any()
@@ -1486,10 +1871,11 @@ class VllmLogpOperator:
         if sampling_temperature is None:
             sampling_temperature = 1.0
         support_temperature = sampling_temperature
-        if torch.version.hip is None:
-            # CUDA supports greedy sampling here. ROCm uses the command's
-            # positive scalar temperature inside the shared HIP scorer, as in
-            # the historical path; do not launch unused CUDA preprocessing.
+        if runtime_platform in {"cuda", "npu"}:
+            # Greedy requests carry temperature 0. Score them at 1.0 so
+            # from_local_logits does not reject a non-positive temperature.
+            # ROCm keeps the framework temperature and does not launch unused
+            # CUDA preprocessing.
             if isinstance(sampling_temperature, torch.Tensor):
                 sampling_temperature = torch.where(
                     sampling_temperature < 1e-5, 1.0, sampling_temperature
@@ -1547,7 +1933,7 @@ class VllmLogpOperator:
                             available,
                         )
                     )
-            if getattr(torch.version, "hip", None) is None and (
+            if runtime_platform == "cuda" and (
                 getattr(sampling_metadata, "top_p", None) is not None
                 or getattr(sampling_metadata, "top_k", None) is not None
             ):
@@ -1607,7 +1993,29 @@ class VllmLogpOperator:
                     f"{context.hidden.size(0)} != {token_ids.numel()}"
                 )
             assert self._linear_logp is not None
-            if getattr(torch.version, "hip", None) is not None:
+            if runtime_platform == "npu":
+                # Transitional Ascend path: TP=1 selected logp from reused logits.
+                # Skip CUDA capture / ROCm sparse-nucleus replay for now.
+                # from_local_logits has no top-p/top-k support; refuse those
+                # requests instead of scoring the unfiltered vocabulary.
+                _reject_unsupported_npu_sampling(
+                    sampling_metadata,
+                    vocab_size=context.real_vocab_size,
+                )
+                selected = self._linear_logp.from_local_logits(
+                    local_logits,
+                    token_ids,
+                    tp_group=context.tp_group,
+                    vocab_start_index=context.vocab_start_index,
+                    global_vocab_size=context.global_vocab_size,
+                    real_vocab_size=context.real_vocab_size,
+                    temperature=sampling_temperature,
+                    target="rollout",
+                    diagnostics_hidden=context.hidden,
+                    diagnostics_lm_head_weight=context.lm_head_weight,
+                )
+                top_p_replay = False
+            elif getattr(torch.version, "hip", None) is not None:
                 top_p_replay = False
                 if self._worker_sampler:
                     # The GPU worker passes InputBatch, with sampling parameters
@@ -1694,18 +2102,19 @@ class VllmLogpOperator:
                     diagnostics_lm_head_weight=context.lm_head_weight,
                 )
             strict_provenance = self._linear_logp.provenance
-            expected_entrypoints = {
-                (
+            if runtime_platform == "npu":
+                expected_entrypoints = {"ascend_fused_logp_from_local_logits_tp1"}
+            elif torch.version.hip is not None:
+                expected_entrypoints = {
                     (
                         "sparse_nucleus_logp_from_local_logits_tp"
                         if top_p_replay
                         else "rocm_vocab_parallel_logp_from_local_logits_tp"
                     )
-                    if torch.version.hip is not None
-                    else "sm90_deterministic_logp_from_local_logits_tp"
-                )
-            }
-            if top_p_replay and torch.version.hip is None:
+                }
+            else:
+                expected_entrypoints = {"sm90_deterministic_logp_from_local_logits_tp"}
+            if top_p_replay and runtime_platform == "cuda":
                 expected_entrypoints.add("sm90_deterministic_top_p_logp_from_local_logits_tp")
             if replicated_sparse:
                 expected_entrypoints.add("sparse_nucleus_logp_from_replicated_logits")
@@ -1721,7 +2130,7 @@ class VllmLogpOperator:
             provenance = {
                 **dict(strict_provenance),
                 "runtime_platform": _device_name(local_logits),
-                "triton_used": torch.version.hip is not None,
+                "triton_used": runtime_platform == "rocm",
                 "execution": {
                     "role": "vllm_rollout_linear_logprob",
                     "strict_backend": True,
