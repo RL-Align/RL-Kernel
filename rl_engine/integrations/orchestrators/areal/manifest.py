@@ -113,7 +113,7 @@ def build_run_manifest(
     workers = [
         _worker_dispatch(source, record, cases) for source, record in sorted(readbacks.items())
     ]
-    observed = {"training": set(), "rollout": set()}
+    observed: dict[str, set[str]] = {"training": set(), "rollout": set()}
     for worker in workers:
         target = worker["target"]
         if target in observed:
