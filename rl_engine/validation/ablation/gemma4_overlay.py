@@ -39,6 +39,7 @@ _PROBES = (
     _Probe("ablation_hybrid_layer_type", "A3", "sliding_vs_full_attention"),
     _Probe("ablation_rope_family", "A1", "sliding_vs_proportional_rope"),
     _Probe("ablation_global_k_eq_v", "A2", "independent_global_v_projection"),
+    _Probe("ablation_global_k_eq_v", "A7", "retied_global_kv_gradient"),
     _Probe("ablation_attention_window_mask", "A3", "sliding_window_boundary"),
     _Probe("ablation_attention_window_mask", "A3", "vision_bidirectional_mask"),
     _Probe("ablation_gelu_tanh", "A6", "gelu_tanh_gating"),

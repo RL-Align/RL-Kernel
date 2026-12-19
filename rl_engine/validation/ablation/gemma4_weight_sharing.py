@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from typing import Any
 
 import torch
@@ -14,6 +15,17 @@ from torch import Tensor
 
 from rl_engine.reference.embedding.lm_head import NativeLMHeadOp
 from rl_engine.reference.embedding.scaled_embedding import NativeScaledTokenEmbeddingOp
+from rl_engine.validation.ablation._gemma4_replay import (
+    FLOATS,
+    Capture,
+    ControlPairs,
+    Outputs,
+    Schema,
+    compare,
+    dimension,
+    plan,
+    reference,
+)
 from rl_engine.validation.ablation.gemma4_overlay import compare_gemma4_boundaries
 
 
@@ -57,63 +69,173 @@ def _replay(x: Tensor) -> Tensor:
     return x.detach().contiguous()
 
 
+_SPLIT = "independent_global_v_projection"
+_RETIED = "retied_global_kv_gradient"
+_UNTIED = "untied_lm_head"
+_ORDER = "shared_gradient_order"
+
+
+def _kv_schema(c: Capture) -> Schema:
+    width = dimension(c, "shared_grad", 0) or dimension(c, "k_proj", 1)
+    return {
+        "k_proj": ((1, width), FLOATS),
+        "v_proj": ((1, width), FLOATS),
+        "shared_grad": ((width, None), FLOATS),
+    }
+
+
+def _tied_schema(c: Capture) -> Schema:
+    vocab = dimension(c, "shared_grad", 0)
+    width = dimension(c, "shared_grad", 1)
+    return {
+        "embedding": ((1, width), FLOATS),
+        "lm_head": ((1, vocab), FLOATS),
+        "shared_grad": ((vocab, width), FLOATS),
+    }
+
+
 @torch.inference_mode(False)
 def run_global_k_eq_v_ablation(
-    hidden: Tensor,
-    kv_weight: Tensor,
-    grad_k: Tensor,
-    grad_v: Tensor,
+    hidden: Tensor | None = None,
+    kv_weight: Tensor | None = None,
+    grad_k: Tensor | None = None,
+    grad_v: Tensor | None = None,
     *,
     independent_v_weight: Tensor | None = None,
+    runtime_outputs: Outputs | None = None,
+    control_pairs: ControlPairs | None = None,
+    checks: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """Split a global kv_proj before K-only RoPE and the distinct K/V norms.
+    """Replay the raw shared projection before K/V norms and K-only RoPE.
 
-    Supply upstream gradients at the raw projection boundary [tokens, kv_width].
-    By default the independent V starts at identical bits. A separate V matrix can
-    replay an actual mapping error. Compare each role against the shared VJP.
+    Compare split roles (A2) and the rounding of re-tied gradients (A7).
+    For external runs, supply k_proj, v_proj and/or shared_grad.
     """
+    report, selected = plan(
+        (hidden, kv_weight, grad_k, grad_v),
+        {_SPLIT, _RETIED},
+        _kv_schema,
+        runtime_outputs,
+        control_pairs,
+        checks,
+        local_options=independent_v_weight is not None,
+    )
+    if not selected:
+        return report
+    assert (
+        hidden is not None and kv_weight is not None and grad_k is not None and grad_v is not None
+    )
     _check_projection(hidden, kv_weight, grad_k)
     _matrix("grad_v", grad_v, grad_k, grad_k.shape)
     if independent_v_weight is not None:
         _matrix("independent_v_weight", independent_v_weight, kv_weight, kv_weight.shape)
     inputs = _replay(hidden)
+    shared = _replay(kv_weight).requires_grad_()
     gradients = (_replay(grad_k), _replay(grad_v))
-    with torch.autocast(device_type=hidden.device.type, enabled=False):
-        shared = _replay(kv_weight).requires_grad_()
-        kv = F.linear(inputs, shared)
-        (d_shared,) = torch.autograd.grad((kv, kv), shared, gradients)
 
+    def tied() -> dict[str, Tensor]:
+        kv = F.linear(inputs, shared)
+        (grad,) = torch.autograd.grad((kv, kv), shared, gradients)
+        return {"k_proj": kv, "v_proj": kv, "shared_grad": grad}
+
+    with torch.autocast(device_type=hidden.device.type, enabled=False):
+        base = reference(report, selected, tied, runtime_outputs)
+        if not selected & {_SPLIT, _RETIED}:
+            return report
         k_weight = shared.detach().requires_grad_()
-        v_source = shared if independent_v_weight is None else independent_v_weight
-        v_weight = v_source.detach().clone(memory_format=torch.contiguous_format).requires_grad_()
+        # A changed V mapping belongs only to A2. A7 always starts with identical weights.
+        v_weight = shared.detach().clone().requires_grad_()
         k, v = F.linear(inputs, k_weight), F.linear(inputs, v_weight)
         dk, dv = torch.autograd.grad((k, v), (k_weight, v_weight), gradients)
+        if _SPLIT in selected and independent_v_weight is not None:
+            v = F.linear(inputs, _replay(independent_v_weight))
 
-    return compare_gemma4_boundaries(
-        "independent_global_v_projection",
-        {"k_proj": kv, "v_proj": kv, "k_weight_grad": d_shared, "v_weight_grad": d_shared},
-        {"k_proj": k, "v_proj": v, "k_weight_grad": dk, "v_weight_grad": dv},
+    grad = base["shared_grad"]
+    arms = report["arms"]
+    if _SPLIT in selected:
+        arms[_SPLIT] = compare_gemma4_boundaries(
+            _SPLIT,
+            {
+                "k_proj": base["k_proj"],
+                "v_proj": base["v_proj"],
+                "k_weight_grad": grad,
+                "v_weight_grad": grad,
+            },
+            {"k_proj": k, "v_proj": v, "k_weight_grad": dk, "v_weight_grad": dv},
+        )
+        report.update(arms[_SPLIT])  # Preserve the original single-probe fields.
+    if _RETIED in selected:
+        # Casting after each GEMM preserves its rounding. Only the add changes precision.
+        arms[_RETIED] = compare_gemma4_boundaries(
+            _RETIED,
+            {"shared_grad": grad, "shared_grad_fp32": grad.float()},
+            {"shared_grad": dk + dv, "shared_grad_fp32": dk.float() + dv.float()},
+        )
+    return report
+
+
+def _operators(weight: Tensor, use_triton: bool, use_registry: bool) -> tuple[Any, Any]:
+    if use_registry:
+        from rl_engine.runtime.registry import kernel_registry
+
+        return (
+            kernel_registry.get_op("scaled_token_embedding", device=weight.device),
+            kernel_registry.get_op("lm_head", device=weight.device),
+        )
+    if not use_triton:
+        return NativeScaledTokenEmbeddingOp(), NativeLMHeadOp()
+    if weight.device.type != "cuda" or weight.dtype != torch.bfloat16:
+        raise ValueError("the Triton pair requires BF16 on CUDA or ROCm")
+    from rl_engine.backends.shared.triton.embedding.lm_head import TritonLMHeadOp
+    from rl_engine.backends.shared.triton.embedding.scaled_embedding import (
+        TritonScaledTokenEmbeddingOp,
     )
+
+    return TritonScaledTokenEmbeddingOp(), TritonLMHeadOp()
 
 
 @torch.inference_mode(False)
 def run_tied_weight_ablation(
-    token_ids: Tensor,
-    weight: Tensor,
-    hidden: Tensor,
-    grad_embedding: Tensor,
-    grad_logits: Tensor,
+    token_ids: Tensor | None = None,
+    weight: Tensor | None = None,
+    hidden: Tensor | None = None,
+    grad_embedding: Tensor | None = None,
+    grad_logits: Tensor | None = None,
     *,
     prior_grad: Tensor | None = None,
     use_triton: bool = False,
+    use_registry: bool = False,
+    runtime_outputs: Outputs | None = None,
+    control_pairs: ControlPairs | None = None,
+    checks: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """Untie an identical LM-head copy with fixed inputs and upstream gradients.
+    """Compare tied/untied gradients and optional FP32 accumulation orders.
 
-    Use [tokens] IDs, [vocab, hidden] weights, [tokens, hidden] hidden states and
-    embedding gradients, and [tokens, vocab] logit gradients. The two sites are
-    isolated with independent upstream signals. An optional FP32 running gradient
-    enables a separate A7 replay with both contributions in opposite orders.
+    Supply embedding, lm_head or shared_grad in runtime_outputs. The latter
+    is autograd's parameter gradient before adding an optional prior_grad.
     """
+    if (
+        type(use_registry) is not bool
+        or type(use_triton) is not bool
+        or (use_registry and use_triton)
+    ):
+        raise ValueError("choose at most one boolean backend option: use_triton or use_registry")
+    probes = {_UNTIED}
+    if prior_grad is not None:
+        probes.add(_ORDER)
+    report, selected = plan(
+        (token_ids, weight, hidden, grad_embedding, grad_logits),
+        probes,
+        _tied_schema,
+        runtime_outputs,
+        control_pairs,
+        checks,
+        local_options=use_triton or use_registry or prior_grad is not None,
+    )
+    if not selected:
+        return report
+    assert token_ids is not None and weight is not None and hidden is not None
+    assert grad_embedding is not None and grad_logits is not None
     _check_projection(hidden, weight, grad_logits)
     _matrix("grad_embedding", grad_embedding, hidden, hidden.shape)
     if (
@@ -128,50 +250,51 @@ def run_tied_weight_ablation(
     if prior_grad is not None:
         _matrix("prior_grad", prior_grad, weight, weight.shape, dtype=torch.float32)
 
-    embedding: Any = NativeScaledTokenEmbeddingOp()
-    head: Any = NativeLMHeadOp()
-    if use_triton:
-        if weight.device.type != "cuda" or weight.dtype != torch.bfloat16:
-            raise ValueError("the Triton pair requires BF16 on CUDA or ROCm")
-        from rl_engine.backends.shared.triton.embedding.lm_head import TritonLMHeadOp
-        from rl_engine.backends.shared.triton.embedding.scaled_embedding import (
-            TritonScaledTokenEmbeddingOp,
-        )
-
-        embedding, head = TritonScaledTokenEmbeddingOp(), TritonLMHeadOp()
-
+    embedding, head = _operators(weight, use_triton, use_registry)
+    report["operators"] = [type(embedding).__name__, type(head).__name__]
     scale = math.sqrt(weight.size(1))
-    inputs = _replay(hidden)
-    ids = _replay(token_ids)
+    ids, inputs = _replay(token_ids), _replay(hidden)
+    shared = _replay(weight).requires_grad_()
     gradients = (_replay(grad_embedding), _replay(grad_logits))
-    with torch.autocast(device_type=weight.device.type, enabled=False):
-        shared = _replay(weight).requires_grad_()
-        rows, logits = embedding(ids, shared, scale), head(inputs, shared)
-        (d_shared,) = torch.autograd.grad((rows, logits), shared, gradients)
 
+    def tied() -> dict[str, Tensor]:
+        rows, logits = embedding(ids, shared, scale), head(inputs, shared)
+        (grad,) = torch.autograd.grad((rows, logits), shared, gradients)
+        return {"embedding": rows, "lm_head": logits, "shared_grad": grad}
+
+    with torch.autocast(device_type=weight.device.type, enabled=False):
+        base = reference(report, selected, tied, runtime_outputs)
+        if not selected & {_UNTIED, _ORDER}:
+            return report
         table = shared.detach().requires_grad_()
         output = shared.detach().clone().requires_grad_()
-        untied_rows, untied_logits = embedding(ids, table, scale), head(inputs, output)
-        d_table, d_head = torch.autograd.grad(
-            (untied_rows, untied_logits), (table, output), gradients
-        )
+        rows, logits = embedding(ids, table, scale), head(inputs, output)
+        d_table, d_head = torch.autograd.grad((rows, logits), (table, output), gradients)
 
-    report = compare_gemma4_boundaries(
-        "untied_lm_head",
-        {"embedding": rows, "lm_head": logits, "embedding_grad": d_shared, "head_grad": d_shared},
-        {
-            "embedding": untied_rows,
-            "lm_head": untied_logits,
-            "embedding_grad": d_table,
-            "head_grad": d_head,
-        },
-    )
-    report["operators"] = [type(embedding).__name__, type(head).__name__]
-    if prior_grad is not None:
-        prior = prior_grad.detach()
-        report["gradient_order"] = compare_gemma4_boundaries(
-            "shared_gradient_order",
-            {"shared_grad": (prior + d_table.float()) + d_head.float()},
-            {"shared_grad": (prior + d_head.float()) + d_table.float()},
+    grad = base["shared_grad"]
+    arms = report["arms"]
+    if _UNTIED in selected:
+        arms[_UNTIED] = compare_gemma4_boundaries(
+            _UNTIED,
+            {
+                "embedding": base["embedding"],
+                "lm_head": base["lm_head"],
+                "embedding_grad": grad,
+                "head_grad": grad,
+            },
+            {"embedding": rows, "lm_head": logits, "embedding_grad": d_table, "head_grad": d_head},
         )
+        report.update(arms[_UNTIED])
+    if _ORDER in selected:
+        assert prior_grad is not None
+        prior = prior_grad.detach()
+        table_first = {"shared_grad": (prior + d_table.float()) + d_head.float()}
+        head_first = {"shared_grad": (prior + d_head.float()) + d_table.float()}
+        actual = {"shared_grad": prior + grad.float()}
+        order = compare_gemma4_boundaries(_ORDER, table_first, head_first)
+        order["vs_autograd"] = {
+            "embedding_first": compare(actual, table_first),
+            "head_first": compare(actual, head_first),
+        }
+        arms[_ORDER] = report["gradient_order"] = order
     return report

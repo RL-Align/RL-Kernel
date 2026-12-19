@@ -1,61 +1,96 @@
 # Gemma 4 weight sharing
 
-These two diagnostics use the [Gemma 4 overlay](gemma4-ablation.md) for
-[RFC #415](https://github.com/RL-Align/RL-Kernel/issues/415). Each compares
-one intervention with a local baseline, using the same inputs on both sides.
-The result records the first changed boundary and per-boundary element counts.
-An unchanged result is possible. The count includes differences in signed zero.
+These [RFC #415](https://github.com/RL-Align/RL-Kernel/issues/415) diagnostics
+use the [Gemma 4 overlay](gemma4-ablation.md) with fixed inputs and upstream
+gradients. Local autograd leaves the caller's parameters and `.grad` untouched.
+See [comparing captures](gemma4-captures.md) for the common call options.
 
-## Parameter sharing
+## Global K=V projection
 
-`run_global_k_eq_v_ablation` compares one raw projection with separate K and
-V projections. Supply the gradients **before** the distinct K/V norms and
-K-only RoPE. By default both projections start with the same weight values.
-Pass `independent_v_weight` to replay a different V mapping.
-
-`run_tied_weight_ablation` freezes hidden states and upstream gradients at
-the scaled embedding and LM head. Both sites read the same parameter in the
-baseline. Only the candidate head gets an independent copy.
+Supply hidden states `[T,H]`, one weight `[D,H]` and two `[T,D]` upstream
+gradients at the raw projection, before the separate K/V norms and K-only
+RoPE. Use FP16, BF16 or FP32 on a single device.
 
 ```python
 import torch
-
 from rl_engine.validation.ablation.gemma4_weight_sharing import (
-    run_global_k_eq_v_ablation,
-    run_tied_weight_ablation,
+    run_global_k_eq_v_ablation as kv,
+    run_tied_weight_ablation as tied,
 )
 
-x = torch.eye(2)
-w = torch.ones(2, 2)
-report = run_global_k_eq_v_ablation(x, w, x, w)
-assert report["mismatches"]["v_proj"] == 0
-assert report["first_drift"] == "k_weight_grad"
+x, w = torch.eye(2), torch.ones(2, 2)
+quick = kv(x, w, x, w)
+assert quick["first_drift"] == "k_weight_grad"
+assert quick["arms"]["retied_global_kv_gradient"]["first_drift"] is None
 
-ids = torch.tensor([0, 0])
-report = run_tied_weight_ablation(ids, w, x, w, x, prior_grad=torch.zeros_like(w))
-assert report["first_drift"] == "embedding_grad"
-assert report["gradient_order"]["first_drift"] is None
+actual = kv(x, w, x, w, runtime_outputs={"v_proj": x @ w.T}, checks=["runtime_outputs"])
+assert actual["runtime_outputs"]["bitwise_equal"]
 ```
 
-## Reading the gradients
+- **A2** `independent_global_v_projection` compares each split role with
+  the shared projection and gradient. `independent_v_weight` changes only
+  this arm's V mapping.
+- **A7** `retied_global_kv_gradient` compares autograd's one weight GEMM
+  after adding activation gradients with two separate weight GEMMs followed
+  by an add. Both roles use the original weights. `shared_grad` adds in the
+  weight dtype. `shared_grad_fp32` adds the already-rounded role gradients
+  in FP32 and compares with the upcast shared gradient.
 
-Each role's weight gradient is compared with the gradient of the shared
-parameter. A nonzero count at both roles can reflect one broken tie.
-For the tied embedding, passing an FP32 `prior_grad` adds an independent
-A7 probe for the order of adding the two contributions to that accumulator.
-The contributions have already rounded to the weight dtype.
+This isolates accumulation using PyTorch `F.linear`. A strict `dense_gemm`
+integration would need to exercise the same backend for both forward and
+weight backward before drawing any kernel-level conclusions.
 
-Use `use_triton=True` on BF16 GPU inputs to exercise the shared Triton scaled
-embedding and LM head, including backward. The default uses the native
-references. The K/V probe uses PyTorch linear projections. Both probes use
-local autograd without updating parameters or writing to caller gradients.
-Use a small vocabulary slice with locally remapped IDs for the tied probe.
-Several full weight-sized buffers are needed during backward.
+## Tied embedding and LM head
 
-## Tests
+Pass IDs `[T]`, weights `[V,H]`, hidden states and embedding gradients
+`[T,H]`, and logit gradients `[T,V]`. Use a small vocabulary slice with
+remapped IDs to limit gradient memory.
+
+```python
+ids = torch.tensor([0, 0])
+result = tied(ids, w, x, w, x, prior_grad=torch.zeros_like(w))
+assert result["first_drift"] == "embedding_grad"
+orders = result["gradient_order"]["vs_autograd"]
+assert orders["embedding_first"]["bitwise_equal"]
+assert orders["head_first"]["bitwise_equal"]
+```
+
+- **A6** `untied_lm_head` compares the two sites with an independent LM
+  head initialized to the same bits. Forward values can agree even when the
+  per-role gradients differ from the shared gradient.
+- **A7** `shared_gradient_order` needs an FP32 `prior_grad` shaped like the
+  weight. Compare both explicit FP32 addition orders to each other and to
+  `prior_grad + d_shared.float()`. Either order, both or neither can match.
+  Equality on a fixture cannot establish autograd's internal scheduling.
+
+Use the native operators by default. Set `use_registry=True` for registry
+dispatch or `use_triton=True` for the explicit BF16 GPU pair. Inspect
+`operators` for the actual classes. Original top-level probe fields and
+`gradient_order` remain available when those probes run.
+
+## Comparing external results
+
+Use a subset of `k_proj`, `v_proj`, `shared_grad` for K=V, or `embedding`,
+`lm_head`, `shared_grad` for the tied probe. For `control_pairs`, capture
+one row of each forward output (keep the leading dimension). Supply the
+complete shared weight gradient **before** adding any prior. These weight
+probes use `replay_id` to identify the parameter, layer and loss.
+
+```python
+def project(parts, name):
+    chunks = [x[:1] @ shard.T for shard in w.chunk(parts)]
+    return dict(replay_id="layer5-kv", sample_id=0, position=0, ownership_id="all",
+                partition_id=name, k_proj=torch.cat(chunks, dim=1))
+
+c0 = {"baseline": project(1, "whole"), "repartitioned": project(2, "split")}
+saved = kv(control_pairs={"C0": c0})
+assert saved["control_pairs"]["C0"]["bitwise_equal"]
+full = kv(x, w, x, w, runtime_outputs={"k_proj": x @ w.T}, control_pairs={"C0": c0})
+```
+
+This C0 example reassembles local output shards. It does not start a
+distributed process group.
 
 ```bash
-python -m pytest -v -rs tests/validation/ablation/test_gemma4_weight_sharing.py
+python -m pytest -q -rs tests/validation/ablation/test_gemma4_weight_sharing.py tests/validation/ablation/test_gemma4_replay.py
 ```
-
-Check the parameter IDs to confirm execution on the intended accelerator.

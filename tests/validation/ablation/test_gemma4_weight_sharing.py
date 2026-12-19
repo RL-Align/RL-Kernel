@@ -77,6 +77,8 @@ def test_repeated_tokens_and_tied_gradient_order(gemma_device):
     assert order["probe"]["task"] == "ablation_tied_weight"
     assert order["probe"]["row"] == "A7"
     assert order["mismatches"] == {"shared_grad": 4}
+    assert order["vs_autograd"]["embedding_first"]["bitwise_equal"]
+    assert order["vs_autograd"]["head_first"]["mismatches"] == {"shared_grad": 4}
     assert torch.equal(weight.grad, torch.ones_like(weight))
     assert torch.count_nonzero(weight) == 0
     assert torch.all(prior == 2.0**24)
@@ -147,3 +149,130 @@ def test_weight_sharing_rejects_bad_inputs():
     for bad in (ids.float(), ids[None], ids - 1, ids + 1, ids.to("meta")):
         with pytest.raises(ValueError, match="token_ids"):
             run_tied_weight_ablation(bad, x, x, x, x)
+
+
+@pytest.mark.parametrize(
+    "dtype,exponent", [(torch.float32, 24), (torch.bfloat16, 8), (torch.float16, 11)]
+)
+def test_retied_weight_gemm_rounding(gemma_device, dtype, exponent):
+    # One GEMM sees [big+1,-big] rounded to [big,-big]. Split GEMMs produce 0 and 1.
+    x = torch.ones(2, 1, device=gemma_device, dtype=dtype)
+    w = x[:1]
+    k = x.new_tensor([[2**exponent], [-(2**exponent)]])
+    v = x.new_tensor([[1.0], [0.0]])
+    name = "retied_global_kv_gradient"
+    result = run_global_k_eq_v_ablation(x, w, k, v, checks=[name])
+    assert list(result["arms"]) == [name] and result["repeat_control"] is None
+    arm = result["arms"][name]
+    assert arm["probe"]["row"] == "A7"
+    assert arm["mismatches"] == {"shared_grad": 1, "shared_grad_fp32": 1}
+    exact = run_global_k_eq_v_ablation(x, w, k, torch.zeros_like(v))
+    assert exact["arms"][name]["first_drift"] is None
+    assert exact["repeat_control"]["bitwise_equal"]
+
+
+@pytest.mark.parametrize("triton", [False, True])
+def test_embedding_order_against_shared_autograd(gemma_device, triton):
+    if triton and gemma_device.type != "cuda":
+        pytest.skip("requires Triton on a GPU")
+    if triton:
+        pytest.importorskip("triton")
+    ids = torch.tensor([1, 1], device=gemma_device)
+    w = torch.zeros(128, 64, device=gemma_device, dtype=torch.bfloat16)
+    x = w.new_ones(2, 64)
+    g = w.new_zeros(2, 128)
+    g[0, 1] = 1
+    prior = torch.full_like(w, 2.0**24, dtype=torch.float32)
+    r = run_tied_weight_ablation(
+        ids,
+        w,
+        x,
+        x * (-(2.0**20)),
+        g,
+        prior_grad=prior,
+        use_triton=triton,
+        checks=["shared_gradient_order"],
+    )
+    assert list(r["arms"]) == ["shared_gradient_order"]
+    order = r["gradient_order"]
+    assert order["mismatches"] == {"shared_grad": 64}
+    assert order["vs_autograd"]["embedding_first"]["mismatches"] == {"shared_grad": 64}
+    assert order["vs_autograd"]["head_first"]["bitwise_equal"]
+
+
+def test_stored_weight_controls_and_runtime_gradients():
+    x = torch.eye(2)
+    w = torch.ones_like(x)
+    ids = torch.arange(2)
+    for run, args in [
+        (run_global_k_eq_v_ablation, (x, w, x, w)),
+        (run_tied_weight_ablation, (ids, w, x, x, w)),
+    ]:
+        expected = (x + w).T if run is run_global_k_eq_v_ablation else x * 2**0.5 + w
+        value = expected.clone()
+        for row, side, tag in [
+            ("C0", ("baseline", "repartitioned"), ("partition_id", "a", "b")),
+            ("C1", ("alone", "batch"), ("batch_size", 1, 2)),
+            ("C2", ("prefill", "decode"), ("query_count", 2, 1)),
+        ]:
+            meta = dict(replay_id="grad", position=1, sample_id=4)
+            if row == "C0":
+                meta["ownership_id"] = "same"
+            pair = {
+                s: dict(meta, shared_grad=value.clone(), **{tag[0]: t})
+                for s, t in zip(side, tag[1:])
+            }
+            pair[side[1]]["shared_grad"][1, 0] += 1
+            result = run(control_pairs={row: pair})["control_pairs"][row]
+            assert result["first_mismatch_index"] == {"shared_grad": [1, 0]}
+        clean = run(*args, runtime_outputs={"shared_grad": value})
+        assert (
+            clean["runtime_outputs"]["bitwise_equal"] and clean["repeat_control"]["bitwise_equal"]
+        )
+        value[1, 1] += 1
+        bad = run(*args, runtime_outputs={"shared_grad": value}, checks=["runtime_outputs"])
+        assert not bad["arms"] and bad["runtime_outputs"]["first_mismatch_index"] == {
+            "shared_grad": [1, 1]
+        }
+        with pytest.raises(ValueError):
+            run(*args, checks=["C0"])
+        with pytest.raises(ValueError, match="subset"):
+            run(*args, runtime_outputs={"typo": value})
+    with pytest.raises(ValueError, match="shared_gradient_order"):
+        run_tied_weight_ablation(ids, w, x, x, w, checks=["shared_gradient_order"])
+    with pytest.raises(ValueError, match="backend"):
+        run_tied_weight_ablation(ids, w, x, x, w, use_registry=True, use_triton=True)
+    assert run_tied_weight_ablation(ids, w, x, x, w, use_registry=True)["repeat_control"][
+        "bitwise_equal"
+    ]
+
+
+def test_retie_uses_the_original_mapping_and_separates_add_precision():
+    w = torch.ones(1, 1, dtype=torch.bfloat16)
+    k = w * 256
+    result = run_global_k_eq_v_ablation(w, w, k, w, independent_v_weight=w + 1)
+    assert result["first_drift"] == "v_proj"
+    # The BF16 add rounds to 256 just like the shared projection. The FP32 sum is 257.
+    assert result["arms"]["retied_global_kv_gradient"]["mismatches"] == {
+        "shared_grad": 0,
+        "shared_grad_fp32": 1,
+    }
+    assert result["repeat_control"]["bitwise_equal"]
+
+
+def test_runtime_only_skips_split_gemms(monkeypatch):
+    import torch.nn.functional as functional
+
+    linear = functional.linear
+    calls = []
+
+    def record(*args):
+        calls.append(1)
+        return linear(*args)
+
+    monkeypatch.setattr(functional, "linear", record)
+    x = torch.eye(2)
+    result = run_global_k_eq_v_ablation(
+        x, x, x, x, runtime_outputs={"v_proj": x, "k_proj": x}, checks=["runtime_outputs"]
+    )
+    assert len(calls) == 1 and result["runtime_outputs"]["bitwise_equal"]
