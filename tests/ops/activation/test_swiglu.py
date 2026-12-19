@@ -361,41 +361,105 @@ def _make_swiglu_op(impl: str):
     raise ValueError(impl)
 
 
+def _assert_same_bits(actual: torch.Tensor, expected: torch.Tensor, *, label: str = "") -> None:
+    """Compare shape, dtype, finiteness, and stored bytes without floating-point tolerance."""
+    prefix = f"{label}: " if label else ""
+    assert actual.shape == expected.shape, f"{prefix}shape {actual.shape} != {expected.shape}"
+    assert actual.dtype == expected.dtype, f"{prefix}dtype {actual.dtype} != {expected.dtype}"
+    assert torch.isfinite(actual).all(), f"{prefix}actual contains non-finite values"
+    assert torch.isfinite(expected).all(), f"{prefix}expected contains non-finite values"
+    assert torch.equal(
+        actual.contiguous().flatten().view(torch.uint8),
+        expected.contiguous().flatten().view(torch.uint8),
+    ), f"{prefix}stored bytes differ"
+
+
+def _activation_batch(
+    names: tuple[str, ...],
+    shape: tuple[int, ...],
+    seed: int,
+    *,
+    device: str = "cuda",
+    dtype: torch.dtype = torch.bfloat16,
+) -> dict[str, torch.Tensor]:
+    return {
+        name: _rand(shape, seed=seed + idx, device=device, dtype=dtype)
+        for idx, name in enumerate(names)
+    }
+
+
+def _evaluate_activation(
+    fn, batch: dict[str, torch.Tensor], dy: torch.Tensor
+) -> tuple[torch.Tensor, ...]:
+    """Evaluate one fresh autograd graph and return detached output and every operand gradient."""
+    leaves = {name: tensor.detach().clone().requires_grad_(True) for name, tensor in batch.items()}
+    output = fn(**leaves)
+    output.backward(dy)
+    grads = []
+    for name, leaf in leaves.items():
+        assert leaf.grad is not None, f"missing gradient for operand {name!r}"
+        grads.append(leaf.grad.detach())
+    return output.detach(), *grads
+
+
+# SiLU and separate-input SwiGLU share the same row-local forward/backward contract.
+@pytest.fixture(
+    params=[
+        pytest.param(
+            (_make_silu_op, NativeSiLUOp, ("x",), (32, 1024), (0, 5, 8, 10, 15)),
+            id="silu",
+        ),
+        pytest.param(
+            (_make_swiglu_op, NativeSwiGLUOp, ("gate", "up"), (16, 256), (2, 6, 25, 12, 19)),
+            id="swiglu",
+        ),
+    ]
+)
+def activation_case(request, impl: str):
+    build, reference_cls, names, repeat_shape, seeds = request.param
+    return SimpleNamespace(
+        op=build(impl),
+        native=reference_cls(),
+        names=names,
+        repeat_shape=repeat_shape,
+        seeds=dict(zip(("accuracy", "slice", "repeat", "grad", "pad"), seeds, strict=True)),
+    )
+
+
 @requires_cuda
 @pytest.mark.parametrize("impl", _silu_impls())
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
 @pytest.mark.parametrize(
     "shape",
-    [
-        (1, 64),
-        (8, 256),
-        (4, 32, 512),
-        (2, 8, _INTERMEDIATE),  # Qwen3-8B intermediate width
-    ],
+    [(1, 64), (8, 256), (4, 32, 512), (2, 8, _INTERMEDIATE)],  # incl. Qwen3-8B intermediate width
 )
-def test_cuda_triton_silu_matches_native_forward_and_backward(impl, dtype, shape):
-    if impl == "cuda" and not _HAS_CUDA_ACTIVATION:
-        pytest.skip("CUDA SiLU extension is not available")
-
-    native = NativeSiLUOp()
-    cand = _make_silu_op(impl)
-
-    x_cpu = _rand(shape, seed=0, dtype=torch.float32)
-    dy_cpu = _rand(shape, seed=1, dtype=torch.float32)
-
-    x_ref = x_cpu.to(dtype).float().detach().requires_grad_(True)
-    dy_ref = dy_cpu.to(dtype).float()
-    y_ref = native.forward_fp32(x_ref)
-    y_ref.backward(dy_ref)
-
-    x_gpu = x_cpu.to(device="cuda", dtype=dtype).detach().requires_grad_(True)
-    dy_gpu = dy_cpu.to(device="cuda", dtype=dtype)
-    y_gpu = cand.forward(x_gpu)
-    y_gpu.backward(dy_gpu)
-
+def test_cuda_triton_activation_matches_native_forward_and_backward(
+    impl, activation_case, dtype, shape
+):
+    """Compare GPU output and every operand gradient against the independent FP32 reference."""
+    batch = _activation_batch(
+        (*activation_case.names, "dy"),
+        shape,
+        activation_case.seeds["accuracy"],
+        device="cpu",
+        dtype=dtype,
+    )
+    dy = batch.pop("dy")
+    expected = _evaluate_activation(
+        activation_case.native.forward_fp32, {k: v.float() for k, v in batch.items()}, dy.float()
+    )
+    actual = _evaluate_activation(
+        activation_case.op.forward, {k: v.cuda() for k, v in batch.items()}, dy.cuda()
+    )
     atol, rtol = _dtype_tolerance(dtype)
-    torch.testing.assert_close(y_gpu.detach().cpu().float(), y_ref.detach(), atol=atol, rtol=rtol)
-    torch.testing.assert_close(x_gpu.grad.detach().cpu().float(), x_ref.grad, atol=atol, rtol=rtol)
+    for label, got, want in zip(("output", *activation_case.names), actual, expected, strict=True):
+        torch.testing.assert_close(
+            got.cpu().float(),
+            want,
+            atol=atol,
+            rtol=rtol,
+            msg=lambda detail, name=label: f"{name}: {detail}",
+        )
 
 
 @requires_cuda
@@ -414,101 +478,33 @@ def test_triton_silu_preserves_signed_zero(dtype, method):
 
 @requires_cuda
 @pytest.mark.parametrize("impl", _silu_impls())
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
-@pytest.mark.parametrize(
-    "shape",
-    [
-        (1, 64),
-        (8, 256),
-        (4, 32, 512),
-        (2, 8, _INTERMEDIATE),
-    ],
-)
-def test_cuda_triton_swiglu_matches_native_forward_and_backward(impl, dtype, shape):
-    """Compare GPU outputs and both gradients with the independent FP32 reference."""
-    if impl == "cuda" and not _HAS_CUDA_ACTIVATION:
-        pytest.skip("CUDA SwiGLU extension is not available")
+def test_cuda_triton_activation_batch_invariance_bitwise(impl, activation_case):
+    """Require GPU output bytes to match across batch-1 (row 0) and multi-row slices."""
+    batch = _activation_batch(activation_case.names, (8, 32, 256), activation_case.seeds["slice"])
+    full = activation_case.op.forward(**batch)
+    for rows in (slice(1), slice(3, 5)):
+        sliced = activation_case.op.forward(**{k: v[rows] for k, v in batch.items()})
+        _assert_same_bits(sliced, full[rows], label=f"output[{rows.start}:{rows.stop}]")
 
-    native = NativeSwiGLUOp()
-    cand = _make_swiglu_op(impl)
 
-    gate_cpu = _rand(shape, seed=2, dtype=torch.float32)
-    up_cpu = _rand(shape, seed=3, dtype=torch.float32)
-    dy_cpu = _rand(shape, seed=4, dtype=torch.float32)
-
-    gate_ref = gate_cpu.to(dtype).float().detach().requires_grad_(True)
-    up_ref = up_cpu.to(dtype).float().detach().requires_grad_(True)
-    dy_ref = dy_cpu.to(dtype).float()
-    y_ref = native.forward_fp32(gate=gate_ref, up=up_ref)
-    y_ref.backward(dy_ref)
-
-    gate_gpu = gate_cpu.to(device="cuda", dtype=dtype).detach().requires_grad_(True)
-    up_gpu = up_cpu.to(device="cuda", dtype=dtype).detach().requires_grad_(True)
-    dy_gpu = dy_cpu.to(device="cuda", dtype=dtype)
-    y_gpu = cand.forward(gate=gate_gpu, up=up_gpu)
-    y_gpu.backward(dy_gpu)
-
-    atol, rtol = _dtype_tolerance(dtype)
-    torch.testing.assert_close(y_gpu.detach().cpu().float(), y_ref.detach(), atol=atol, rtol=rtol)
-    torch.testing.assert_close(
-        gate_gpu.grad.detach().cpu().float(), gate_ref.grad, atol=atol, rtol=rtol
+@requires_cuda
+@pytest.mark.parametrize("impl", _silu_impls())
+def test_cuda_triton_activation_deterministic_repeat(impl, activation_case):
+    """Repeated GPU evaluations must reproduce output and every operand gradient bit-for-bit."""
+    batch = _activation_batch(
+        (*activation_case.names, "dy"),
+        activation_case.repeat_shape,
+        activation_case.seeds["repeat"],
     )
-    torch.testing.assert_close(
-        up_gpu.grad.detach().cpu().float(), up_ref.grad, atol=atol, rtol=rtol
-    )
-
-
-@requires_cuda
-@pytest.mark.parametrize("impl", _silu_impls())
-def test_cuda_triton_silu_batch_invariance_bitwise(impl):
-    if impl == "cuda" and not _HAS_CUDA_ACTIVATION:
-        pytest.skip("CUDA SiLU extension is not available")
-
-    op = _make_silu_op(impl)
-    x = _rand((8, 32, 256), seed=5, dtype=torch.bfloat16, device="cuda")
-    full = op.forward(x)
-    assert torch.equal(op.forward(x[:1]), full[:1])
-    assert torch.equal(op.forward(x[3:5]), full[3:5])
-
-
-@requires_cuda
-@pytest.mark.parametrize("impl", _silu_impls())
-def test_cuda_triton_swiglu_batch_invariance_bitwise(impl):
-    """Require GPU output bits to be unchanged when evaluating batch slices."""
-    if impl == "cuda" and not _HAS_CUDA_ACTIVATION:
-        pytest.skip("CUDA SwiGLU extension is not available")
-
-    op = _make_swiglu_op(impl)
-    gate = _rand((8, 32, 256), seed=6, dtype=torch.bfloat16, device="cuda")
-    up = _rand((8, 32, 256), seed=7, dtype=torch.bfloat16, device="cuda")
-    full = op.forward(gate=gate, up=up)
-    assert torch.equal(op.forward(gate=gate[:1], up=up[:1]), full[:1])
-    assert torch.equal(op.forward(gate=gate[3:5], up=up[3:5]), full[3:5])
-
-
-@requires_cuda
-@pytest.mark.parametrize("impl", _silu_impls())
-def test_cuda_triton_silu_deterministic_repeat(impl):
-    if impl == "cuda" and not _HAS_CUDA_ACTIVATION:
-        pytest.skip("CUDA SiLU extension is not available")
-
-    op = _make_silu_op(impl)
-    x = _rand((32, 1024), seed=8, dtype=torch.bfloat16, device="cuda")
-    dy = _rand((32, 1024), seed=9, dtype=torch.bfloat16, device="cuda")
-
-    def _run():
-        x_r = x.detach().clone().requires_grad_(True)
-        y = op.forward(x_r)
-        y.backward(dy)
-        return y.detach(), x_r.grad.detach()
-
-    y0, dx0 = _run()
+    dy = batch.pop("dy")
+    expected = _evaluate_activation(activation_case.op.forward, batch, dy)
     torch.cuda.synchronize()
+    labels = ("output", *activation_case.names)
     for _ in range(5):
-        y, dx = _run()
+        actual = _evaluate_activation(activation_case.op.forward, batch, dy)
         torch.cuda.synchronize()
-        assert torch.equal(y0, y)
-        assert torch.equal(dx0, dx)
+        for label, got, want in zip(labels, actual, expected, strict=True):
+            _assert_same_bits(got, want, label=label)
 
 
 @requires_cuda
@@ -527,113 +523,34 @@ def test_cuda_triton_swiglu_rejects_mismatched_shape(impl):
 
 @requires_cuda
 @pytest.mark.parametrize("impl", _silu_impls())
-def test_cuda_triton_silu_backward_batch_invariance_bitwise(impl):
-    op = _make_silu_op(impl)
-    x = _rand((6, 4, 64), seed=10, dtype=torch.bfloat16, device="cuda")
-    dy = _rand(x.shape, seed=11, dtype=torch.bfloat16, device="cuda")
-
-    x_full = x.detach().clone().requires_grad_(True)
-    op.forward(x_full).backward(dy)
-    full_grad = x_full.grad[2:4].clone()
-
-    x_slice = x[2:4].detach().clone().requires_grad_(True)
-    op.forward(x_slice).backward(dy[2:4])
-    assert torch.equal(x_slice.grad, full_grad)
-
-
-@requires_cuda
-@pytest.mark.parametrize("impl", _silu_impls())
-def test_cuda_triton_swiglu_backward_batch_invariance_bitwise(impl):
-    """Require both operand gradients to match bitwise across full and sliced batches."""
-    op = _make_swiglu_op(impl)
-    gate = _rand((6, 4, 64), seed=12, dtype=torch.bfloat16, device="cuda")
-    up = _rand((6, 4, 64), seed=13, dtype=torch.bfloat16, device="cuda")
-    dy = _rand(gate.shape, seed=14, dtype=torch.bfloat16, device="cuda")
-
-    gate_full = gate.detach().clone().requires_grad_(True)
-    up_full = up.detach().clone().requires_grad_(True)
-    op.forward(gate=gate_full, up=up_full).backward(dy)
-    full_d_gate = gate_full.grad[2:4].clone()
-    full_d_up = up_full.grad[2:4].clone()
-
-    gate_slice = gate[2:4].detach().clone().requires_grad_(True)
-    up_slice = up[2:4].detach().clone().requires_grad_(True)
-    op.forward(gate=gate_slice, up=up_slice).backward(dy[2:4])
-    assert torch.equal(gate_slice.grad, full_d_gate)
-    assert torch.equal(up_slice.grad, full_d_up)
+def test_cuda_triton_activation_backward_batch_invariance_bitwise(impl, activation_case):
+    """Require every operand gradient to match raw bytes across batch-1 (row 0) and slices."""
+    batch = _activation_batch(
+        (*activation_case.names, "dy"), (6, 4, 64), activation_case.seeds["grad"]
+    )
+    dy = batch.pop("dy")
+    full_grads = _evaluate_activation(activation_case.op.forward, batch, dy)[1:]
+    for rows in (slice(1), slice(2, 4)):
+        sliced_grads = _evaluate_activation(
+            activation_case.op.forward, {k: v[rows] for k, v in batch.items()}, dy[rows]
+        )[1:]
+        for name, got, want in zip(activation_case.names, sliced_grads, full_grads, strict=True):
+            _assert_same_bits(got, want[rows], label=f"grad[{name}][{rows.start}:{rows.stop}]")
 
 
 @requires_cuda
 @pytest.mark.parametrize("impl", _silu_impls())
-def test_cuda_triton_silu_padding_invariance_forward_and_backward(impl):
-    op = _make_silu_op(impl)
-    x = _rand((4, 64), seed=15, dtype=torch.bfloat16, device="cuda")
-    dy = _rand(x.shape, seed=16, dtype=torch.bfloat16, device="cuda")
-    x_padded = torch.cat(
-        [x, _rand((3, 64), seed=17, dtype=torch.bfloat16, device="cuda")], dim=0
-    ).requires_grad_(True)
-    dy_padded = torch.cat([dy, _rand((3, 64), seed=18, dtype=torch.bfloat16, device="cuda")], dim=0)
-
-    y_padded = op.forward(x_padded)
-    y_padded.backward(dy_padded)
-
-    x_real = x.detach().clone().requires_grad_(True)
-    y_real = op.forward(x_real)
-    y_real.backward(dy)
-    assert torch.equal(y_padded[:4], y_real)
-    assert torch.equal(x_padded.grad[:4], x_real.grad)
-
-
-@requires_cuda
-@pytest.mark.parametrize("impl", _silu_impls())
-def test_cuda_triton_swiglu_padding_invariance_forward_and_backward(impl):
-    """Unrelated padded rows must not change real rows' outputs or either gradient."""
-    op = _make_swiglu_op(impl)
-    gate = _rand((4, 64), seed=19, dtype=torch.bfloat16, device="cuda")
-    up = _rand((4, 64), seed=20, dtype=torch.bfloat16, device="cuda")
-    dy = _rand(gate.shape, seed=21, dtype=torch.bfloat16, device="cuda")
-    gate_padded = torch.cat(
-        [gate, _rand((3, 64), seed=22, dtype=torch.bfloat16, device="cuda")], dim=0
-    ).requires_grad_(True)
-    up_padded = torch.cat(
-        [up, _rand((3, 64), seed=23, dtype=torch.bfloat16, device="cuda")], dim=0
-    ).requires_grad_(True)
-    dy_padded = torch.cat([dy, _rand((3, 64), seed=24, dtype=torch.bfloat16, device="cuda")], dim=0)
-
-    y_padded = op.forward(gate=gate_padded, up=up_padded)
-    y_padded.backward(dy_padded)
-
-    gate_real = gate.detach().clone().requires_grad_(True)
-    up_real = up.detach().clone().requires_grad_(True)
-    y_real = op.forward(gate=gate_real, up=up_real)
-    y_real.backward(dy)
-    assert torch.equal(y_padded[:4], y_real)
-    assert torch.equal(gate_padded.grad[:4], gate_real.grad)
-    assert torch.equal(up_padded.grad[:4], up_real.grad)
-
-
-@requires_cuda
-@pytest.mark.parametrize("impl", _silu_impls())
-def test_cuda_triton_swiglu_deterministic_repeat(impl):
-    """Repeated GPU evaluations must reproduce output and gradient bits exactly."""
-    op = _make_swiglu_op(impl)
-    gate = _rand((16, 256), seed=25, dtype=torch.bfloat16, device="cuda")
-    up = _rand((16, 256), seed=26, dtype=torch.bfloat16, device="cuda")
-    dy = _rand(gate.shape, seed=27, dtype=torch.bfloat16, device="cuda")
-
-    def _run():
-        """Evaluate one fresh autograd graph and return detached output and gradients."""
-        gate_r = gate.detach().clone().requires_grad_(True)
-        up_r = up.detach().clone().requires_grad_(True)
-        y = op.forward(gate=gate_r, up=up_r)
-        y.backward(dy)
-        return y.detach(), gate_r.grad.detach(), up_r.grad.detach()
-
-    expected = _run()
-    for _ in range(5):
-        actual = _run()
-        torch.cuda.synchronize()
-        assert all(torch.equal(lhs, rhs) for lhs, rhs in zip(expected, actual, strict=True))
+def test_cuda_triton_activation_padding_invariance_forward_and_backward(impl, activation_case):
+    """Unrelated padded rows must not alter real rows' output or operand gradient bytes."""
+    seed = activation_case.seeds["pad"]
+    batch = _activation_batch((*activation_case.names, "dy"), (4, 64), seed)
+    pad = _activation_batch((*activation_case.names, "dy"), (3, 64), seed + len(batch))
+    padded = {k: torch.cat((v, pad[k]), dim=0) for k, v in batch.items()}
+    dy_pad, dy = padded.pop("dy"), batch.pop("dy")
+    actual = _evaluate_activation(activation_case.op.forward, padded, dy_pad)
+    expected = _evaluate_activation(activation_case.op.forward, batch, dy)
+    for label, got, want in zip(("output", *activation_case.names), actual, expected, strict=True):
+        _assert_same_bits(got[:4], want, label=label)
 
 
 @requires_cuda
