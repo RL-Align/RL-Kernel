@@ -8,12 +8,16 @@ and the [item 10 packed weights](mxfp4-weight-dequant.md). Shared experts,
 router normalization, latent projections and transport belong to their
 respective operators.
 
-The default computes both projections with BF16 activations and applies
-FP32 router weights at the home rank. The alternative MXFP8 profile and
-owner-side weighting each change the arithmetic. Select them explicitly
-and keep the same configuration through backward and replay.
+The default uses BF16 activations. Both supported profiles multiply the
+FP32 routing weight into SiTU-GLU on the expert owner before the BF16 store.
+Training and rollout must share that placement. Passing weights to the home
+combine or selecting `route_weight_placement="combine"` raises an error.
+This changes the output and route-gradient bits from the previous default.
+Use `k31-mxfp4-w4a16-grouped-v2` or `k31-mxfp4-w4a8-grouped-v2` on
+both sides. Old scalar-kernel artifacts require requalification even if they
+already used weighted SiTU. The new GEMM changes the accumulation order.
 
-Strict execution requires a CUDA build of `rl_engine._C` with the grouped
+Strict execution requires Triton and a CUDA build of `rl_engine._C` with the grouped
 expert symbols. Unsupported devices and missing kernels raise an error.
 The independent Python reference is available for tests only. Place every
 tensor on the same GPU. The Python wrapper accepts strided activations
@@ -50,17 +54,13 @@ def routed_layer(layer, latent, ids, weights, token_ids, lora13=None, lora2=None
     plan = build_k31_expert_dispatch_map(
         ids, weights, layer_idx=cfg.layer_idx, global_token_ids=token_ids
     )
-    early = cfg.route_weight_placement == "situ_glu"
     rows = k31_mxfp4_routed_expert_mlp(
         plan.gather_latent(latent), w13, w2, plan.expert_offsets,
         contract=cfg, global_slot_keys=plan.global_slot_keys,
-        p_s=plan.route_weights if early else None,
+        p_s=plan.route_weights,
         lora13=lora13, lora2=lora2,
     )
-    return k31_mxfp4_ep_combine(
-        rows, None if early else weights,
-        inv=plan.output_slot.argsort(), route_weight_placement=cfg.route_weight_placement,
-    )
+    return k31_mxfp4_ep_combine(rows, inv=plan.output_slot.argsort())
 ```
 
 For one projection use `k31_mxfp4_grouped_gemm(x, bank, expert_offsets,
@@ -80,38 +80,48 @@ Retain the handles and keep the underlying private tensors immutable.
 | `w13` | UInt8 `[L,6144,1792]` and `[L,6144,112]`, gate then up |
 | `w2` | UInt8 `[L,3584,1536]` and `[L,3584,96]` |
 | `inv` | Integer `[T,16]` or flat inverse permutation of returned rows |
-| `p_s` | Owner-aligned FP32 `[M]` only in `"situ_glu"` mode |
+| `p_s` | Required owner-aligned FP32 `[M]` for the MLP |
 
 ## Numerical order
 
-- `W4A16` multiplies original BF16 activations by E2M1 weights decoded
-  with E8M0 scales. The FP32 accumulator carries across K blocks.
-- `W4A8` independently quantizes the two projection inputs to block-32
-  MXFP8 E4M3. It folds each block in K order, multiplies by the activation
-  scale and then the weight scale, then folds the blocks. Both quantizers
-  use an identity STE. WS1 excludes FP8, so report these checks separately.
-- Both paths decode weights in registers. The `k31-mxfp4-tile16x128-sm90-v2`
-  kernel divides the owner rows into 16-row windows. Each contiguous run of
-  one expert in a window shares the decoded weights. Forward uses 128 threads
-  across 128 output columns and stages 1, 4, 8 or 16 rows in shared memory.
-  Unaligned packed buffers use single-row byte loads. Backward stages 2, 8
-  or 16 rows. Each thread reads one packed byte for two adjacent K columns
-  and uses a separate accumulator for each. It reads the original K scales,
-  rounds weights to BF16 and folds over ascending N. Both paths write only
-  the rows in the run. No output dot is split across threads.
-- The packed SiTU-GLU implementation follows `situ-glu-cuda-v1` at beta 4
-  and linear beta 25. The weighted backward uses 256 logical threads, groups
-  of eight and a binary tree. For home weighting the router derivative
-  uses 32 lanes, each with four accumulators over 28 groups. Fold the four
-  values left to right and then use strides 16, 8, 4, 2, 1.
-- Home output and latent input gradients start with slot zero, add slots
-  1 through 15 in FP32 and cast to BF16 once. This preserves negative zero.
-  Supply `[T,16,3584]` directly for already ordered rows.
+### Grouped projections
 
-Use the SM90 `cuda_bf16` tolerances from `ws1-c1-v2` on isolated operations
-with identical stage inputs. Each bound is `atol + rtol * abs(reference)`.
-The staged FP32 reference, permutations, batch splits and fixed-shape
-replay require bitwise agreement, including the sign of zero.
+`k31-mxfp4-triton-sm90-v3` decodes the packed E2M1 values and each
+block-32 E8M0 scale into BF16 with the item 10 decoder. The loader rejects
+non-finite decoded weights. The scale is applied to the corresponding K
+block before GEMM. Two device-side prefix sums over expert lengths assign
+slots to nonempty experts and partition row tiles. The decoder reuses
+`min(16, L, M)` scratch slots across windows. Dummy slots skip decoding.
+W13 uses 42 MiB per slot (up to 672 MiB) and W2 uses 21 MiB per slot
+(up to 336 MiB). Neither projection keeps decoded weights in autograd.
+
+Each Triton program owns a single output tile of one expert. Forward and
+input-gradient GEMMs use BF16 tensor-core products and FP32 accumulation
+in ascending reduction tiles, with no split-K, atomics or autotuning.
+Row counts, expert permutation and EP size cannot select a new reduction.
+Both directions use a fixed 128 × 256 × 64 (M, N, K) tile, eight warps and
+three pipeline stages. Kernel provenance records these settings. Use the
+same GPU architecture and software versions for bitwise comparisons.
+
+- `W4A16` uses the original BF16 input in both projections.
+- `W4A8` quantizes each projection input independently to block-32 MXFP8
+  E4M3, expands each block to BF16 and uses the same GEMM. Backward uses
+  an identity STE. This optional profile is reported separately from WS1.
+- The shared `situ-glu-cuda-v1` implementation evaluates the gate at beta 4
+  and the linear branch at beta 25. It applies the owner-aligned route
+  probability once. Its probability gradient follows a fixed reduction over
+  256 virtual threads. The down projection consumes the BF16 activation.
+- The shared CUDA combine starts at slot zero, adds slots 1 through 15 in
+  FP32 and casts to BF16 once. Its backward inverts the bijection and gives
+  each row its token gradient. Supply `[T,16,3584]` for already ordered rows.
+
+### Validation
+
+Tests compare the grouped tensor-core results against separately decoded,
+single-expert dense products, then check repacking and graph replay bitwise.
+Independent FP32 and FP64 references audit isolated stages under the SM90
+`cuda_bf16` tolerances from `ws1-c1-v2`. Each bound uses
+`atol + rtol * abs(reference)`.
 
 | Quantity | Forward (atol, rtol) | Backward (atol, rtol) |
 | --- | --- | --- |
@@ -123,8 +133,8 @@ replay require bitwise agreement, including the sign of zero.
 
 Pass `K31ExpertLoRASpec(a, b, alpha)` for either or both projections.
 A is BF16 `[P,r,K]` and B is BF16 `[P,N,r]`. Use `P=L` for local expert
-banks or `P=1` for a shared adapter. LoRA reads the original BF16 input
-on both profiles. Its down dot folds groups of eight over 32 lanes, then
+banks or `P=1` for a shared adapter. The [shared LoRA forward](https://github.com/RL-Align/RL-Kernel/pull/968)
+reads the original BF16 input on both profiles. Its down dot folds groups of eight over 32 lanes, then
 folds lanes in order. The rank activation rounds to BF16. Scale the up
 delta once by `alpha/r` and add it before rounding the base output.
 Backward keeps the scaled gradient and rank gradient in FP32 through
@@ -139,8 +149,11 @@ requires coordination across ranks.
 
 Warm up before capture. Use a fresh session, fixed capacities, and a Boolean
 `active_mask[M]` for variable occupancy. Inactive rows contribute zero.
-Device assertions reject invalid replay inputs. A failing assertion invalidates
-the CUDA context, so test it in a subprocess. Collect
+CUDA finiteness checks use asynchronous device assertions in eager execution
+and graph replay. Invalid results surface at a subsequent synchronization and
+can invalidate the CUDA context. Test faults in a subprocess. Eager metadata
+checks for offsets, inverse maps and logical keys can still synchronize to
+raise a Python exception. Graph replay checks those values on the GPU. Collect
 `k31_mxfp4_grouped_gemm_provenance` outside capture with the banks, adapters
 and logical routes. Compare using `require_k31_grouped_compatibility`.
 
@@ -162,11 +175,8 @@ Use the autograd MLP to train adapters.
 ## Tests and performance
 
 Run `python -m pytest -q tests/ops/moe/test_mxfp4_grouped_expert_gemm_k31.py`
-for the contract and CUDA tests. The benchmark can check exact bit patterns
-against a previous compiled extension outside timed regions. Rebuild the
-extension after upgrading. Strict calls reject an outdated kernel ID.
-On H200 the packed implementation beats active-weight expansion plus BF16
-BMM at T=1. At larger measured sizes the BMM baseline runs faster and
-produces different output bits. The
+for the contract and CUDA tests. Rebuild the extension after upgrading.
+Strict calls reject an outdated kernel ID. The
 [Hopper validation report](../assets/validation/kimi-k31-mxfp4-grouped-gemm/README.md)
-includes benchmark commands, exact timings, tested scope and limitations.
+includes the forward and backward benchmark, active-expert BMM comparison,
+checkpoint test, supported scopes and limitations.

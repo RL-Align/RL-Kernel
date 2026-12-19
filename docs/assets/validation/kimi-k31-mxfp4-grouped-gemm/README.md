@@ -1,217 +1,184 @@
-# Kimi K3.1 grouped experts on one H200
+# Kimi K3.1 grouped expert validation on H100 NVL
 
-## Tested configuration
+RFC #924 item 22 uses the [grouped expert operator](../../../operators/mxfp4-grouped-expert-gemm.md)
+with exact block-32 BF16 weight decoding, fixed BF16 tensor-core products
+and FP32 accumulation. The strict path always applies routing weights in
+SiTU before the BF16 store. The home combine folds the 16 returned slots
+in router order without another multiplication.
 
-Run on 2026-12-13 with PyTorch 2.14.0+cu130, CUDA 13.0, GCC 12.2, SM90a,
-C++20, `-O3` and precise FP32 math. The optimized build at `143b74eb`
-uses `k31-mxfp4-tile16x128-sm90-v2`. The comparison build at `26206a05`
-uses `k31-mxfp4-tile8x128-sm90-v1`, introduced in `fff4452d`. Both descend
-from `9877b324` (item 10 `068fa75c`, item 21 `6e848c76`, common base
-`8990c226`). In v2, 128 threads share weight decodes across consecutive
-rows of one expert within a 16-row window. Each output keeps the original
-ascending K or N order and separate FP32 multiply and add instructions.
-The [operator guide](../../../operators/mxfp4-grouped-expert-gemm.md)
-describes the rounding rules and operator API.
+## Comparing the two kernels
 
-Slurm step `19862270.45` passed 451 tests in `tests/ops/moe`, including all
-95 item 22 cases. Two item 10 cases needed the complete second shard.
-Two optional comparisons needed `torchao` and `triton_kernels`. These four
-cases were skipped. An existing item 21 test triggered a cuBLAS context
-initialization warning. The item 22 file alone passed its 18 CPU cases on a
-host without CUDA devices. The other 77 require SM90.
+The [paired run](h100-weighted-comparison.json) compares the previous
+`k31-mxfp4-tile16x128-sm90-v2` kernel at `3c9f2c6e` with
+`k31-mxfp4-triton-sm90-v3` at `a3398c23` on one H100 NVL. Both runs select
+`route_weight_placement="situ_glu"`. SHA-256 matched across the two runs
+for packed weights, scales, latent inputs, route probabilities and upstream
+gradients. The previous default applied weights after the down projection
+and would change the comparison.
 
-The MoE suite exercises full-width synthetic banks, isolated FP32 and FP64
-audits, keyed adapter gradients, duplicate keys, reused key storage,
-empty chunks, repeated backward, misaligned inputs and graph replay. It
-tests invalid keys, offsets, inverse maps and route weights in isolated
-CUDA processes. The precision thresholds come from `ws1-c1-v2` for SM90.
-For W4A8 they are additional item 22 checks on decoded inputs. The tests
-also compare MXFP8 codes and scales byte for byte at both quantization points.
-One-hot inputs exercise every finite E2M1 and E8M0 combination in the
-last K block. Unequal groups test short runs, 16-row boundaries and
-misaligned loads against independent one-row launches on both projections.
-The suite checks that an outdated CUDA kernel ID fails closed.
+Each token selects the same 16 of 28 local experts. The two projections,
+weighted activation and home combine run on one GPU with the EP=32 rank-0
+layout. Routing, transport, latent projections and adapters are outside
+this measurement. The forward uses `no_grad`. The backward measures the
+vector-Jacobian product (VJP) for the owner inputs and route weights on a
+retained graph. All timings are median CUDA-event milliseconds after three
+warmups and seven samples. The last column counts changed BF16 elements
+of the combined forward output out of `T × 3584`.
 
-For the complete home fold, two tokens selected the same 16 distinct
-experts in different orders on a single owner. The oracle computed each
-projection and backward pass directly in router order. In both profiles
-and both placements it found zero differing bit patterns in the returned
-rows, combined outputs, returned-row gradients, owner input gradients,
-latent gradients, route gradients and all four shared adapter gradients.
+| Profile | T | v2 forward | v3 forward | v2 VJP | v3 VJP | BF16 changes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| W4A16 | 1 | 1.018 | 1.418 | 1.396 | 1.143 | 66 |
+| W4A16 | 8 | 1.524 | 1.441 | 2.222 | 1.191 | 298 |
+| W4A16 | 64 | 4.961 | 1.499 | 5.019 | 1.213 | 3,932 |
+| W4A16 | 512 | 33.024 | 2.493 | 32.858 | 2.127 | 34,310 |
+| W4A16 | 2048 | 129.446 | 6.511 | 128.496 | 5.858 | 143,604 |
+| W4A16 | 4096 | 257.926 | 11.612 | 255.806 | 10.873 | 281,253 |
+| W4A8 | 1 | 1.180 | 1.625 | 1.394 | 1.230 | 1 |
+| W4A8 | 8 | 1.688 | 1.580 | 2.232 | 1.194 | 6 |
+| W4A8 | 64 | 5.248 | 1.631 | 5.011 | 1.216 | 518 |
+| W4A8 | 512 | 35.098 | 2.610 | 32.866 | 2.106 | 2,653 |
+| W4A8 | 2048 | 137.526 | 6.740 | 128.509 | 5.876 | 13,447 |
+| W4A8 | 4096 | 274.160 | 12.226 | 256.271 | 10.958 | 22,795 |
 
-### Precision across the owner MLP
+At T=4096, W4A16 forward improved **22.21×** and the VJP improved
+**23.53×**. At T=1 the W4A16 eager forward took **39% longer**. Decoding
+16 active W13 matrices needs 672 MiB of transient scratch even for this
+single token. The decoder reuses these slots across windows at larger
+expert counts. The largest W2 window uses 336 MiB.
 
-Each profile and placement ran with no adapters, shared adapters or
-per-expert adapters. Each adapter layout covered FC1 alone, FC2 alone and
-both together, with rank 3, nonzero B and scale 1.1. Each case used three
-rows. Per-expert cases used local experts 0 and 27. Across all 28 cases
-the staged FP32 reference matched all observed BF16 outputs and gradients
-and the owner FP32 routing derivative bitwise. Isolated FP32 and FP64
-checks used the rounded inputs of each stage. No element exceeded its
-threshold.
+**Compatibility.** Tensor cores change the summation order. At T=4096,
+1.916% of W4A16 and 0.155% of W4A8 output elements changed. The largest
+absolute difference was 1.526e-5 for both synthetic cases. Training and
+rollout must use the same new profile, software stack and kernel identity.
+The old `grouped-v1` profiles are rejected. The new profiles are
+`k31-mxfp4-w4a16-grouped-v2` and `k31-mxfp4-w4a8-grouped-v2`.
 
-The diagnostic below omits intermediate BF16 rounding, including the
-adapter rank activation. FC1 was the first observed projection to differ
-in every case. The table reports maximum absolute differences and total
-elements per reference precision. These values include rounding effects
-from preceding stages. The isolated operation bounds apply only when the
-stage inputs are identical. Only weighted SiTU computes an owner `dp`.
+## Comparison with active-expert BMM
 
-| Tensor | Cases | Elements | FP32 max | FP64 max |
+A [separate run](h100-benchmark.json) decodes the same 16 active matrices
+on each projection and calls `torch.bmm` for the baseline. It shares the
+weighted SiTU, combine and, for W4A8, activation quantizer with v3. The
+CUDA Graph column times only forward replay after warmup and capture.
+
+| Profile | T | v3 eager ms | v3 graph ms | Decode + BMM ms |
 | --- | ---: | ---: | ---: | ---: |
-| z1 | 28 | 516,096 | 0.00507462 | 0.00507452 |
-| h | 28 | 258,048 | 0.00452328 | 0.00452308 |
-| y | 28 | 301,056 | 0.00144696 | 0.00144690 |
-| dh | 28 | 258,048 | 0.00385523 | 0.00385594 |
-| dz1 | 28 | 516,096 | 0.00194818 | 0.00194839 |
-| dx | 28 | 301,056 | 0.00138435 | 0.00138409 |
-| dp | 14 | 42 | 0.00188786 | 0.00188707 |
-| da13 | 16 | 2,494,464 | 0.00128217 | 0.00128274 |
-| db13 | 16 | 4,276,224 | 0.00399154 | 0.00399184 |
-| da2 | 16 | 2,138,112 | 0.00625354 | 0.00625346 |
-| db2 | 16 | 2,494,464 | 0.00162289 | 0.00162274 |
+| W4A16 | 1 | 1.411 | 0.957 | 0.936 |
+| W4A16 | 4096 | 11.668 | 11.617 | 9.797 |
+| W4A8 | 1 | 1.824 | 1.074 | 1.164 |
+| W4A8 | 4096 | 12.286 | 13.419 | 10.271 |
 
-### Independent activation comparison
+The strict W4A16 path took 1.19× the BMM time at T=4096. Eager v3
+matched both BMM and graph replay bitwise in all 12 measured cases.
+These results cover the sampled shapes and inputs only. The strict
+contract fixes the tile order independently of cuBLAS and batch size.
 
-The v1 comparison against the independently built item 23 CUDA operator
-from #931 (`0f13377d`) gave
-zero differing bytes for activation outputs and input gradients, with and
-without routing weights, and for weighted route gradients at 1, 17, 4095,
-4096 and 65536 rows. The comparison used seed 92422. The SiTU-GLU
-kernel source is unchanged in v2.
+## Training with all 896 experts active
 
-## Checkpoint and routing
+Both [full-owner runs](h100-training.json) use synthetic W4A16 banks for
+all 896 experts on one GPU at EP=1. Each of 4,096 tokens independently
+selects 16 distinct experts. The 65,536 pre-dispatched rows produce 48 to
+101 rows per expert. Timing starts after dispatch and includes both
+projections, weighted SiTU and the local home combine. The forward records
+autograd state. The VJP reuses the retained graph. The table gives medians
+from the first run with five samples after two warmups. Memory is the peak
+PyTorch allocation above the resident tensors for each timed operation.
 
-The cached six tensors of layer 1 expert 0 came from shard 02 of
+| Adapters | Forward ms | VJP ms | Forward MiB | VJP MiB | Repeatable gradients |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| None | 58.591 | 55.899 | 1,936.27 | 1,888.25 | 2 |
+| Per-expert rank 8 on W13 and W2 | 67.746 | 85.967 | 2,501.27 | 5,085.25 | 6 |
+
+With `alpha=8`, the repeated VJP returned identical bits for the two
+owner inputs (latent rows and probabilities) and the four adapter matrices.
+Outputs and gradients were finite. The measurements cover one owner MLP.
+They exclude the outer model, optimization and inter-GPU communication.
+
+A second run with the same bank fingerprints measured 66.749 ms forward
+and 85.590 ms backward with adapters. After timing it shuffled all 4,096
+tokens and split them into microbatches of 1, 2,048 and 2,047. Each
+microbatch used the original global token IDs for dispatch. A single
+canonical backward session processed them in reverse order. The combined
+output, input gradient, route gradient and all four LoRA gradients matched
+the unsplit run bit for bit.
+
+## Correctness and checkpoint coverage
+
+The grouped suite passed 86 tests. The wider MoE, SiTU, LoRA and EP
+regression passed 750 tests including the grouped suite. Nine tests need
+`deep_gemm`, two need the full second checkpoint shard and two need
+optional quantization baselines. These 13 tests were skipped. Separate
+extension, build and runtime layout checks passed 41 tests.
+
+The [checkpoint audit](h100-qualification.json) uses layer 1 expert 0
+from the second shard of
 `moonshotai/Kimi-K3.1-Pro@80aff651e9b2d2f5b9f70f92a0a7a77054418e16`.
-The audit checked each tensor's SHA-256 and the pinned first rows before
-loading. Only expert 0 uses unmodified checkpoint data. The other 15 active
-experts use deterministic row rotations. The full 896-expert address space
-tests 64-bit indexing through global expert 895.
+It checks each tensor against its cached SHA-256 and the pinned first row.
+Only expert 0 uses unmodified checkpoint data. The other 15 active experts
+use deterministic row rotations. Inactive entries fill out the complete
+896-expert address space.
 
-For each profile, 4096 BF16 inputs and 16 independent upstream batches gave
-65,536 route dots. Both profiles had zero bit differences from the independent
-32-lane, four-accumulator reference and zero violations against FP32 and
-FP64 reductions at `atol=rtol=1e-4`. The maximum absolute errors against
-FP64 were `4.72218e-5` (W4A16) and `4.58881e-5` (W4A8).
-
-| Coverage | Result |
-| --- | --- |
-| Batch prefixes | The first token at T=1 matched T=17, 64, 512 and 2048 for both profiles and both placements without adapters. Returned rows, combined output, row and latent gradients and route gradients had zero differing bits. |
-| Simulated EP | At T=17, EP 2, 4, 8, 16 and 32 matched EP=1 on a single H200. All four configurations had zero differing bits for the same five tensors and four per-expert adapter gradients. Both projections used rank 2 and scale 1.1. |
-| Frozen dispatcher | The #984 constructor and dispatcher (`03e363f3`, EP=1) exchanged 272 rows through the explicit W4A16 weighted SiTU payload under `no_grad`. Returned outputs, input and route gradients matched item 21 ordering bitwise, including key `INT64_MAX`. |
-| Packed weights | SHA-256 was unchanged for both code and both scale buffers in the full bank. |
-| Physical EP | Multi-rank NCCL was not exercised. Globally shared trainable adapters require a cross-rank reducer. |
-
-## Exclusive forward timings
-
-The same H200 ran the v1 baseline in Slurm step `19862270.42` and v2
-in `19862270.45`. Both used seed 92422, two warmups and five CUDA event
-samples per shape. The table reports medians. Each call computes both
-projections, SiTU, return ordering and a weighted home combine with 16
-equally populated active experts in one 28-expert bank. It excludes
-transport, input dispatch, backward and LoRA. Speedup is v1 time divided
-by v2 time. The old kernel shared weight decodes only for full, aligned
-eight-row runs. T=17 and T=97 exercise runs that cross tile boundaries.
-
-### Bitwise comparison
-
-Outside the timed region the benchmark loaded the previous extension and
-used the same tensors for both versions. All 18 configurations had zero
-differing bit patterns in each of ten tensors. This covers 6,504,087,904
-scalar comparisons in total. These include both FP32
-projection accumulators and both FP32 input gradients before BF16 rounding,
-the SiTU output and input gradient, the home output, returned-row gradient,
-FP32 route gradient and folded latent gradient. The comparison reinterprets
-the bits as integers and preserves the distinction between the two zeros.
-The two builds also retained the same packed-weight hashes.
-
-A separate local check in step `19862270.47` compared the installed v2
-extension and backend with the archived v1 extension and backend. With
-seed 92422, 37 tokens selected 16 of 28 experts each, giving 17–26 rows
-per expert. Both profiles and placements each ran the seven adapter
-configurations described above. All 232 tensor comparisons across 28 cases
-matched bitwise. They covered the expert rows, home outputs, row gradients,
-owner and latent input gradients, route gradients and every active LoRA
-parameter gradient. Shared adapters used rank-local gradients. This run
-was separate from the timings. All 12 selected installation tests passed.
-
-### Interpreting the timings
-
-The BMM comparison expands all 16 active experts on every call, with
-matching activations, quantization policy, SiTU and combine. It rounds the
-GEMM differently. The final column counts differing BF16 output elements
-between **v2 and BMM**. The packed kernel wins at T=1. Active-only BMM
-is faster at the other sizes. At T=16 the isolated W4A16 FC2 projection
-in a separate development run was about 4% slower than v1, while the
-complete local forward improved by 1.25×.
-
-The TFLOP/s, bandwidth and roof columns describe v2. Useful TFLOP/s counts
-both projections. GB/s counts active packed weights once, owner input,
-routing weights and combined output. It is a logical lower bound on
-traffic. Roof percentages use a measured 4027.18 GB/s device copy. Peaks
-are incremental allocations above resident inputs.
-
-| Profile | T | v1 ms | v2 ms | Speedup | BMM ms | TFLOP/s | GB/s | Roof % | v2 peak MiB | BMM peak MiB | BF16 differences vs BMM |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| W4A16 | 1 | 1.769 | 0.739 | 2.39× | 1.000 | 1.430 | 380.091 | 9.438 | 0.66 | 672.19 | 62 |
-| W4A16 | 8 | 1.504 | 1.165 | 1.29× | 1.006 | 7.258 | 241.838 | 6.005 | 5.25 | 673.50 | 239 |
-| W4A16 | 16 | 2.072 | 1.662 | 1.25× | 0.999 | 10.176 | 170.118 | 4.224 | 10.50 | 675.00 | 1,292 |
-| W4A16 | 17 | 9.820 | 2.188 | 4.49× | 0.999 | 8.213 | 129.275 | 3.210 | 12.11 | 675.19 | 1,032 |
-| W4A16 | 64 | 5.497 | 4.276 | 1.29× | 1.032 | 15.818 | 67.477 | 1.676 | 42.00 | 684.00 | 3,875 |
-| W4A16 | 97 | 14.532 | 6.544 | 2.22× | 1.061 | 15.666 | 44.707 | 1.110 | 63.76 | 690.19 | 7,244 |
-| W4A16 | 512 | 39.094 | 29.704 | 1.32× | 1.724 | 18.219 | 11.553 | 0.287 | 336.03 | 768.00 | 34,303 |
-| W4A16 | 2048 | 154.230 | 116.483 | 1.32× | 4.499 | 18.584 | 4.554 | 0.113 | 1344.12 | 1360.00 | 143,340 |
-| W4A16 | 4096 | 307.669 | 232.246 | 1.32× | 8.177 | 18.641 | 3.359 | 0.083 | 2688.25 | 2720.00 | 279,827 |
-| W4A8 | 1 | 1.823 | 0.846 | 2.15× | 1.096 | 1.249 | 331.888 | 8.241 | 0.66 | 672.57 | 21 |
-| W4A8 | 8 | 1.436 | 1.281 | 1.12× | 1.111 | 6.603 | 219.993 | 5.463 | 5.25 | 676.58 | 1 |
-| W4A8 | 16 | 1.990 | 1.722 | 1.16× | 1.105 | 9.821 | 164.178 | 4.077 | 10.50 | 682.09 | 8 |
-| W4A8 | 17 | 9.812 | 2.277 | 4.31× | 1.115 | 7.892 | 124.217 | 3.084 | 12.11 | 681.73 | 86 |
-| W4A8 | 64 | 5.784 | 4.515 | 1.28× | 1.157 | 14.981 | 63.905 | 1.587 | 42.00 | 708.61 | 173 |
-| W4A8 | 97 | 15.042 | 7.018 | 2.14× | 1.188 | 14.608 | 41.688 | 1.035 | 63.76 | 727.49 | 1,353 |
-| W4A8 | 512 | 41.849 | 31.511 | 1.33× | 2.171 | 17.174 | 10.891 | 0.270 | 336.03 | 964.88 | 3,408 |
-| W4A8 | 2048 | 165.210 | 123.837 | 1.33× | 6.208 | 17.480 | 4.283 | 0.106 | 1344.12 | 1843.50 | 16,153 |
-| W4A8 | 4096 | 329.388 | 246.797 | 1.33× | 11.541 | 17.542 | 3.161 | 0.078 | 2688.25 | 3286.00 | 32,699 |
-
-The 28-expert packed bank occupies 491,323,392 bytes. The load-time validation
-clones of 327,548,928 and 163,774,464 bytes become the resident banks.
-The benchmark releases the original input allocations before timing.
-A full layer contains 15,722,348,544 packed bytes including scales, versus
-59,190,018,048 bytes in BF16. The measured peaks include activation
-and validation scratch. Neither production GEMM materializes a weight
-matrix or its transpose in global memory.
+- All 33,030,144 weights in W1, W3 and W2 matched the independent CPU
+  decoder bitwise in FP32 and BF16.
+- Each profile used 4,096 real-expert rows and 16 upstream gradients.
+  All 65,536 route gradients matched the independent 256-virtual-thread
+  reduction bitwise. There were zero FP32 or FP64 tolerance violations
+  at `atol=rtol=1e-4`. Maximum absolute errors against FP64 were 7.213e-5
+  for W4A16 and 7.876e-5 for W4A8.
+- For both profiles the first token matched its singleton result at
+  T=17, 64, 512 and 2048 for returned rows, combined output, row gradients,
+  latent gradients and route gradients.
+- With rank-2 per-expert adapters on both projections at T=17, sequential
+  owner simulations for EP=2, 4, 8, 16 and 32 matched EP=1 for those five
+  tensors and all four adapter gradients. The four full-bank SHA-256
+  digests were unchanged.
+- The #984 dispatcher at EP=1 matched the W4A16 owner output and both
+  gradients bitwise. Physical multi-rank NCCL remains untested.
 
 ## Reproduction
 
-Run from the repository root in a CUDA environment with a visible SM90 GPU.
-The measured build was cross-compiled for SM90a on a CPU host. Its local
-build driver selected the Hopper extension sources at configuration time.
-The commands below select the same target on a GPU host.
-The test, audit and benchmark use seed 92422. For the bitwise comparison,
-set `PREVIOUS_EXTENSION` to the path of a trusted v1 `_C*.so` built at
-`26206a05` for the same Python, CUDA and PyTorch ABI. Omit the
-`--compare-extension` option for timing alone. The measured SHA-256 values
-identify the exact binaries used here.
+The run used SM90a, Python 3.12.16, PyTorch 2.14.0+cu130, CUDA 13.0,
+GCC 12.2, Triton 3.8.0 and seed 92422. Triton compiled the 128 × 256 × 64
+tile with eight warps and three stages. The generated PTX contains
+`wgmma.mma_async.sync.aligned.m64n256k16.f32.bf16.bf16`.
 
-- v1 `d1f4e377ba6b7ed9560b63722bb53f7f0d7dd1151c7b1f57480931310edad819`
-- v2 `7d46d921447d9118c6731359b9c97c6a46d6092f06db4a90cf13de990edab493`
-
-The validation command uses an item 10 expert cache with `weights.json`
-and six `w{1,2,3}.weight_{packed,scale}.bin` files. The optional router
-and dispatcher arguments select the reviewed #984 Python sources by hash.
-Raw timing samples and local reports stay in `artifacts/`.
+Run from the repository root on SM90 with enough memory for the selected
+bank size. The 896-expert packed bank occupies 15,722,348,544 bytes before
+load-time validation copies, scratch and activations.
 
 ```bash
 export PYTHONPATH="$PWD"
 export RL_KERNEL_REQUIRE_EXT=1 KERNEL_ALIGN_FORCE_SM90=1 KERNEL_ALIGN_DET_GEMM_SM90=1
 TORCH_CUDA_ARCH_LIST=9.0a python setup.py build_ext --inplace
 out=artifacts/kimi-k31-mxfp4-grouped-gemm
-mkdir -p "$out"
-python -m pytest -q -ra -o junit_family=legacy --junitxml="$out/v2-suite.xml" tests/ops/moe
+python -m pytest -q -ra tests/ops/moe tests/ops/activation/test_situ_glu*.py \
+    tests/models/test_k31_lora.py tests/models/kimi_k31/test_moe_ep_contract.py
+python -m pytest -q -ra tests/build/test_extension_smoke.py \
+    tests/runtime/test_layout_compatibility.py tests/build/test_envs.py \
+    tests/build/test_build_platform_collectives.py
 python benchmarks/benchmark_kimi_k31_mxfp4_grouped_gemm.py \
-    --tokens 1 8 64 512 2048 4096 16 17 97 --samples 5 --warmups 2 \
-    --compare-extension "$PREVIOUS_EXTENSION" --json "$out/bitwise-v2.json"
-python benchmarks/validate_kimi_k31_mxfp4_grouped_gemm.py \
-    --expert "$EXPERT_CACHE" --router "$ROUTER_984" --dispatcher "$DISPATCHER_984" \
-    --json "$out/qualification-v2.json"
+    --tokens 1 8 64 512 2048 4096 --warmups 3 --samples 7 --graph --backward \
+    --json "$out/benchmark.json"
+python benchmarks/benchmark_kimi_k31_mxfp4_grouped_gemm.py \
+    --tokens 4096 --warmups 2 --samples 5 --full-owner --json "$out/training.json"
 ```
+
+For the checkpoint audit set `EXPERT_CACHE` to the directory containing
+`weights.json` and six files named `<key>.bin`. The keys are the combinations
+of `w1`, `w3` and `w2` with `.weight_packed` and `.weight_scale`.
+Each JSON entry contains the corresponding `sha256` field. The
+[pinned rows](../kimi-k31-mxfp4-dequant/shard-02-first-rows.json) give
+shapes and checkpoint keys.
+
+```bash
+python benchmarks/validate_kimi_k31_mxfp4_grouped_gemm.py \
+    --expert "$EXPERT_CACHE" --json "$out/qualification.json"
+```
+
+To repeat the historical comparison, use separate processes and matching
+extension builds for each revision. Reuse the same benchmark input order
+and seed. In both revisions set `route_weight_placement="situ_glu"`
+explicitly on the EP=32 contract and home combine. Pass
+`p_s=p.T.contiguous().flatten()` to the MLP and only the inverse permutation
+to the combine. For each T use a separate CUDA generator seeded with
+`92422 + T` for the upstream gradient. Compare the raw BF16 output bits
+after verifying the four weight digests and each case's input digests.
