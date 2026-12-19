@@ -61,7 +61,7 @@ For training and rollout, validate packed weights once during checkpoint load.
 Keep the owned handle across batches. A raw weight pair forces a CUDA-to-host
 check for scale code 255 on **every** call. Raw scale vectors also synchronize
 in eager mode. Use `validate_e8m0_scale` and `validate_finite_scale` for static
-vectors. Construction clones the buffers and fingerprints them with at most 64 MiB of host staging. Reusing those
+vectors. Construction clones the buffers and fingerprints them in chunks of at most 64 MiB. Reusing those
 handles avoids the checks. Requantization still checks output finiteness.
 
 ### When row and column scales apply
@@ -166,15 +166,16 @@ incremental peak memory above resident inputs/handle/copy buffers):
 | `w2` | 64 | 0.5104 | 3.495 | 84.5% | 1,344 | 14.6732 | 8,736.0 |
 | `w2` | 112 | 0.8783 | 3.554 | 86.0% | 2,352 | 25.6288 | 15,288.0 |
 
-Raw benchmark samples and validation details are recorded in
-`docs/assets/validation/kimi-k31-mxfp4-dequant/README.md` and
-`docs/assets/validation/kimi-k31-mxfp4-dequant/h200-benchmark.json`.
-
-Reproduce on Hopper SM90:
+The [validation report](../assets/validation/kimi-k31-mxfp4-dequant/README.md)
+links to the H100 and H200 measurements and the first-row checkpoint fixtures.
+Run the following from the repository root on Hopper SM90.
 
 ```bash
+export PYTHONPATH="$PWD"
+export RL_KERNEL_REQUIRE_EXT=1 KERNEL_ALIGN_FORCE_SM90=1 KERNEL_ALIGN_DET_GEMM_SM90=1
 TORCH_CUDA_ARCH_LIST=9.0a python setup.py build_ext --inplace
-python benchmarks/benchmark_kimi_k31_mxfp4_dequant.py --output /tmp/k31-mxfp4-h200.json
+python benchmarks/benchmark_kimi_k31_mxfp4_dequant.py \
+  --output artifacts/kimi-k31-mxfp4-dequant/benchmark.json
 ```
 
 ## Tests
@@ -188,7 +189,7 @@ CUDA_VISIBLE_DEVICES="" python -m pytest -q \
   tests/ops/moe/test_mxfp4_weight_dequant_k31.py tests/ops/moe/test_mx_format.py
 
 # Optional full Shard #2 checkpoint verification (2 tests skipped unless set)
-RLK_KIMI_K31_SHARD_PATH=/path/to/model-00002-of-000096.safetensors \
+RLK_KIMI_K31_SHARD_PATH="$CHECKPOINT_DIR/model-00002-of-000096.safetensors" \
   python -m pytest -q tests/ops/moe/test_mxfp4_weight_dequant_k31.py
 ```
 
