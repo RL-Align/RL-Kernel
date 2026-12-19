@@ -38,14 +38,16 @@ if torch.cuda.is_available():
         tl.store(out, total)
 
     @triton.jit
-    def _both_orders(x, out):
-        """Use both enum members and the default in the same compiled kernel."""
+    def _all_orders(x, out):
+        """Use every enum member and the default in the same compiled kernel."""
         row = tl.load(x + tl.arange(0, 4))
         column: tl.constexpr = ordered.ReductionOrdering.COLUMN_FOLD_256
         left: tl.constexpr = ordered.ReductionOrdering.LEFT_FOLD
+        inner: tl.constexpr = ordered.ReductionOrdering.INNER_TREE
         tl.store(out, ordered.sum(row))
         tl.store(out + 1, ordered.sum(row, reduction_ordering=column))
         tl.store(out + 2, ordered.sum(row, reduction_ordering=left))
+        tl.store(out + 3, ordered.sum(row, reduction_ordering=inner))
 
     @triton.jit
     def _single_leaf(x, out, ORDER: tl.constexpr):
@@ -148,20 +150,30 @@ def test_column_fold_negative_zero_across_blocks():
     assert torch.equal(result.view(torch.int32), x[:, 0].view(torch.int32))
 
 
-def test_two_orderings_share_one_kernel():
-    """The default retains the column tree when the sequential fold is registered."""
+def test_inner_tree_caller_padding_signed_zero():
+    order = torch_ordered.ReductionOrdering.INNER_TREE
+    tile = torch.tensor([[-0.0] * 5 + [0.0] * 3], dtype=torch.float32, device="cuda")
+    expected = torch_ordered.sum(tile, axis=-1, reduction_ordering=order)
+    actual = triton_rows(tile, reduction_ordering=order)
+    assert expected.view(torch.int32).item() == 0
+    assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+
+
+def test_orderings_share_one_kernel():
+    """The default retains the column fold with both alternative strategies registered."""
     x = torch.tensor([1e8, 1, -1e8, 1], device="cuda")
-    actual = x.new_empty(3)
-    _both_orders[(1,)](x, actual, enable_fp_fusion=False)
+    actual = x.new_empty(4)
+    _all_orders[(1,)](x, actual, enable_fp_fusion=False)
     order = torch_ordered.ReductionOrdering
     expected = torch.stack(
         (
             torch_ordered.sum(x),
             torch_ordered.sum(x, reduction_ordering=order.COLUMN_FOLD_256),
             torch_ordered.sum(x, reduction_ordering=order.LEFT_FOLD),
+            torch_ordered.sum(x, reduction_ordering=order.INNER_TREE),
         )
     )
-    assert expected.tolist() == [2.0, 2.0, 1.0]
+    assert expected.tolist() == [2.0, 2.0, 1.0, 0.0]
     assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
 
 

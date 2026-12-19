@@ -2,7 +2,7 @@
 
 Use these helpers when a fused Triton kernel and an eager PyTorch reference
 need to combine the same values in the same order. They share two signatures.
-Choose `COLUMN_FOLD_256` for the column tree or `LEFT_FOLD` to combine successive inputs.
+The registered strategies are `COLUMN_FOLD_256`, `LEFT_FOLD`, and `INNER_TREE`.
 
 ```python
 sum(input, axis=None, reduction_ordering=None)
@@ -99,6 +99,15 @@ through the whole tile and apply `f` once per subsequent element.
 A single input returns its original bits, including `-0.0`. On BF16 input
 `[256, 1, 1, 0]` each addition of one rounds back to 256. Preparing that
 same input in FP32 gives 258.
+
+## Inner tree (`INNER_TREE`)
+
+Pair adjacent values in each round and preserve left and right operand order.
+For `[a, b, c, d]`, combine `a` with `b` and `c` with `d` before combining
+the two results. This order differs from column fold even for short tiles.
+The caller supplies the same power-of-two tile and dtype to both backends.
+For a sum of five `-0.0` terms, append three `+0.0` terms to form an
+eight-lane tile. The expected sum is `+0.0` on both backends.
 
 ## Adding a strategy
 
