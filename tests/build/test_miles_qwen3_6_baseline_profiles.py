@@ -195,7 +195,14 @@ def _load_json(path: Path) -> dict[str, Any]:
 
 
 def _miles_checkout_at_pinned_revision() -> Path | None:
-    if not LOCAL_MILES_CHECKOUT.is_dir():
+    # The probe may itself raise on hardened layouts: on a non-root CI runner
+    # the mode-700 /root prefix makes stat() fail with EACCES, and pathlib
+    # only swallows ENOENT/ENOTDIR-class errors. Treat any inaccessible
+    # checkout the same as an absent one and skip the deepened verification.
+    try:
+        if not LOCAL_MILES_CHECKOUT.is_dir():
+            return None
+    except OSError:
         return None
     try:
         result = subprocess.run(
