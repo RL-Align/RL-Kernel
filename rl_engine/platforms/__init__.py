@@ -3,6 +3,11 @@
 
 """Device discovery, SoC classification, software-stack schema, and capability checks."""
 
+from __future__ import annotations
+
+import importlib
+from typing import TYPE_CHECKING, Any
+
 from rl_engine.platforms.capabilities import (
     KNOWN_CAPABILITY_NAMES,
     PLATFORM_CAPABILITIES_SCHEMA_VERSION,
@@ -25,7 +30,23 @@ from rl_engine.platforms.capabilities import (
     version_at_least,
 )
 from rl_engine.platforms.constants import BackendLib, Constants, DeviceType, PrecisionType
-from rl_engine.platforms.device import DeviceContext, device_ctx, is_musa_available
+
+if TYPE_CHECKING:
+    from rl_engine.platforms.device import DeviceContext, device_ctx, is_musa_available
+
+_LAZY_DEVICE_EXPORTS = frozenset({"DeviceContext", "device_ctx", "is_musa_available"})
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_DEVICE_EXPORTS:
+        device_mod = importlib.import_module("rl_engine.platforms.device")
+        return getattr(device_mod, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
+
 
 __all__ = [
     "AscendSocProfile",

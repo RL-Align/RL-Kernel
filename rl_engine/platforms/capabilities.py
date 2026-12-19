@@ -94,7 +94,18 @@ _ASCEND_910A_RE = re.compile(r"(?:ascend)?910(pro[ab]|premiuma|a)?")
 _ASCEND_310P_RE = re.compile(r"(?:ascend)?310p([1-9][a-z]?)?")
 _ASCEND_310B_RE = re.compile(r"(?:ascend)?310b([1-9][a-z]?)?")
 
+_ROCM_GCN_ARCH_RE = re.compile(
+    r"(gfx(?:[89][0-9a-f]{2}|1[0-2][0-9a-f]{2}))(?::(?:sramecc|xnack)[+-])*"
+)
+_ROCM_CDNA4_ARCHS = frozenset({"gfx950"})
+_ROCM_CDNA3_ARCHS = frozenset({"gfx940", "gfx941", "gfx942"})
+
 _GENERIC_MUSA_PLACEHOLDERS = frozenset({"musa", "musa_gpu", "unknown", "generic", "device"})
+_MUSA_MODEL_TO_ARCH: Mapping[str, str] = MappingProxyType(
+    {"s80": "mp_21", "s3000": "mp_21", "s4000": "mp_22", "s5000": "mp_31"}
+)
+_MUSA_MODEL_RE = re.compile(r"(?:moore[\s_-]*threads[\s_-]*)?mtt[\s_-]*(s(?:80|3000|4000|5000))")
+_MUSA_ARCH_RE = re.compile(r"mp[_-]?(21|22|31)")
 
 _VERSION_QUALIFIER_TOKEN = (
     r"(?:rc\d+|alpha\d*|beta\d*|post\d+|dev\d+|patch\d*|hotfix\d*|nightly\d*|"
@@ -540,23 +551,24 @@ def _classify_rocm_device(
     gcn_arch_name: Optional[str],
 ) -> tuple[str, str, str, str, bool]:
     cleaned_arch = _clean_optional_str(gcn_arch_name)
-    arch = cleaned_arch.split(":", 1)[0].strip().lower() if cleaned_arch else _UNKNOWN
-    family = _UNKNOWN
-    generation = _UNKNOWN
-    is_known = False
-    if arch.startswith("gfx95"):
-        family, generation, is_known = "amd_cdna4", "cdna4", True
-    elif arch.startswith("gfx94"):
-        family, generation, is_known = "amd_cdna3", "cdna3", True
+    match = _ROCM_GCN_ARCH_RE.fullmatch(cleaned_arch.lower()) if cleaned_arch else None
+    if match is None:
+        return _UNKNOWN, _UNKNOWN, _UNKNOWN, _UNKNOWN, False
+
+    arch = match.group(1)
+    if arch in _ROCM_CDNA4_ARCHS:
+        family, generation = "amd_cdna4", "cdna4"
+    elif arch in _ROCM_CDNA3_ARCHS:
+        family, generation = "amd_cdna3", "cdna3"
     elif arch == "gfx90a":
-        family, generation, is_known = "amd_cdna2", "cdna2", True
+        family, generation = "amd_cdna2", "cdna2"
     elif arch == "gfx908":
-        family, generation, is_known = "amd_cdna1", "cdna1", True
-    elif arch.startswith("gfx"):
-        family, generation, is_known = "amd_other", arch, True
+        family, generation = "amd_cdna1", "cdna1"
+    else:
+        family, generation = "amd_other", arch
     cleaned_name = _clean_optional_str(raw_name)
     soc_model = _slugify(cleaned_name) if cleaned_name is not None else arch
-    return soc_model, family, arch, generation, is_known
+    return soc_model, family, arch, generation, True
 
 
 def _classify_musa_device(
@@ -565,16 +577,26 @@ def _classify_musa_device(
 ) -> tuple[str, str, str, str, bool]:
     cleaned_name = _clean_optional_str(raw_name)
     cleaned_arch = _clean_optional_str(arch_hint)
-    arch = _slugify(cleaned_arch) if cleaned_arch else _UNKNOWN
-    if arch in _GENERIC_MUSA_PLACEHOLDERS:
-        arch = _UNKNOWN
-    soc_model = _slugify(cleaned_name) if cleaned_name else _UNKNOWN
-    if soc_model in _GENERIC_MUSA_PLACEHOLDERS:
-        soc_model = _UNKNOWN
-    is_known = soc_model != _UNKNOWN or arch != _UNKNOWN
-    family = "musa_gpu" if is_known else _UNKNOWN
-    generation = arch if arch != _UNKNOWN else _UNKNOWN
-    return soc_model, family, arch, generation, is_known
+    if cleaned_name and _slugify(cleaned_name) in _GENERIC_MUSA_PLACEHOLDERS:
+        cleaned_name = None
+    if cleaned_arch and _slugify(cleaned_arch) in _GENERIC_MUSA_PLACEHOLDERS:
+        cleaned_arch = None
+
+    name_match = _MUSA_MODEL_RE.fullmatch(cleaned_name.lower()) if cleaned_name else None
+    arch_match = _MUSA_ARCH_RE.fullmatch(cleaned_arch.lower()) if cleaned_arch else None
+    if (cleaned_name and not name_match) or (cleaned_arch and not arch_match):
+        return _UNKNOWN, _UNKNOWN, _UNKNOWN, _UNKNOWN, False
+
+    sku = name_match.group(1) if name_match else None
+    model_arch = _MUSA_MODEL_TO_ARCH[sku] if sku else None
+    parsed_arch = f"mp_{arch_match.group(1)}" if arch_match else None
+    if model_arch and parsed_arch and model_arch != parsed_arch:
+        return _UNKNOWN, _UNKNOWN, _UNKNOWN, _UNKNOWN, False
+
+    arch = parsed_arch or model_arch
+    if arch is None:
+        return _UNKNOWN, _UNKNOWN, _UNKNOWN, _UNKNOWN, False
+    return (f"mtt_{sku}" if sku else arch), "musa_gpu", arch, arch, True
 
 
 @dataclass(frozen=True)
@@ -779,11 +801,28 @@ class CapabilityRequirements:
     min_torch_npu_version: Optional[str] = None
 
     def __post_init__(self) -> None:
-        normalized_caps = tuple(
-            dict.fromkeys(str(c).strip() for c in self.required_capabilities if str(c).strip())
+        raw_caps = (
+            (self.required_capabilities,)
+            if isinstance(self.required_capabilities, str)
+            else self.required_capabilities
         )
+        normalized_caps = tuple(dict.fromkeys(str(c).strip() for c in raw_caps if str(c).strip()))
         object.__setattr__(self, "required_capabilities", normalized_caps)
-        normalized_flags = {str(k).strip(): bool(v) for k, v in self.capability_flags.items()}
+        normalized_flags: dict[str, bool] = {}
+        for k, v in self.capability_flags.items():
+            key = str(k).strip()
+            if not key:
+                continue
+            val = bool(v)
+            if key in normalized_flags and normalized_flags[key] != val:
+                raise ValueError(f"contradictory capability_flags for {key!r}")
+            normalized_flags[key] = val
+        conflicts = sorted(cap for cap in normalized_caps if normalized_flags.get(cap) is False)
+        if conflicts:
+            raise ValueError(
+                f"contradictory capability requirements for {conflicts}: "
+                "cannot both require and forbid the same capability"
+            )
         object.__setattr__(self, "capability_flags", MappingProxyType(normalized_flags))
 
         for attr in (
@@ -1059,12 +1098,13 @@ def derive_capabilities(
         if not known:
             return CapabilityFlags()
         arch = device.architecture
+        is_cdna3_or_4 = arch in _ROCM_CDNA3_ARCHS or arch in _ROCM_CDNA4_ARCHS
         nccl = bool(software.nccl_available)
         return CapabilityFlags(
             fp32=True,
-            fp16=arch in {"gfx908", "gfx90a"} or arch.startswith(("gfx94", "gfx95")),
-            bf16=arch == "gfx90a" or arch.startswith(("gfx94", "gfx95")),
-            fp8=arch.startswith(("gfx94", "gfx95")),
+            fp16=arch in {"gfx908", "gfx90a"} or is_cdna3_or_4,
+            bf16=arch == "gfx90a" or is_cdna3_or_4,
+            fp8=is_cdna3_or_4,
             cube_gemm=False,
             supernode_interconnect=False,
             hccl=False,
@@ -1110,6 +1150,8 @@ def check_capabilities(
         reqs = required
     elif isinstance(required, Mapping):
         reqs = CapabilityRequirements(capability_flags=required)
+    elif isinstance(required, str):
+        reqs = CapabilityRequirements(required_capabilities=(required,))
     else:
         reqs = CapabilityRequirements(required_capabilities=tuple(required))
 
@@ -1128,12 +1170,24 @@ def check_capabilities(
         if cap not in missing:
             missing.append(cap)
 
-    # Check boolean capability flags (both list-style and mapping-style).
+    # Check boolean capability flags without letting a False flag overwrite a required True.
     flag_checks: dict[str, bool] = {cap: True for cap in reqs.required_capabilities}
+    conflicts: set[str] = set()
     for cap, expected in reqs.capability_flags.items():
-        flag_checks[cap] = bool(expected)
+        if cap in flag_checks and flag_checks[cap] != bool(expected):
+            conflicts.add(cap)
+        else:
+            flag_checks[cap] = bool(expected)
 
     for cap in sorted(flag_checks):
+        if cap in conflicts:
+            _add_exclusion(
+                cap,
+                True,
+                platform_caps.supports(cap) if cap in KNOWN_CAPABILITY_NAMES else False,
+                f"contradictory requirements for capability {cap!r}",
+            )
+            continue
         expected = flag_checks[cap]
         if cap not in KNOWN_CAPABILITY_NAMES:
             # Unknown capability names are always excluded when required True.

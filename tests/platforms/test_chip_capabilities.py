@@ -666,15 +666,21 @@ class TestCodexReviewRegressions:
         assert isinstance(rl_engine.platforms.constants, ModuleType)
         assert rl_engine.platforms.constants is constants_mod
 
-        # Verify both import orders in clean subprocesses.
+        # Verify both import orders in clean subprocesses without eager device probing.
         for snippet in (
             (
-                "import rl_engine.platforms; "
-                "import rl_engine.platforms.constants as m; assert m.Constants"
+                "import sys, rl_engine.platforms, rl_engine.platforms.constants as m; "
+                "assert m.Constants and 'rl_engine.platforms.device' not in sys.modules"
             ),
             (
-                "import rl_engine.platforms.constants as m; "
-                "import rl_engine.platforms; assert m.Constants"
+                "import sys, rl_engine.platforms.constants as m, rl_engine.platforms as p; "
+                "assert m.Constants and 'rl_engine.platforms.device' not in sys.modules; "
+                "assert p.DeviceContext is not None and p.device_ctx is not None; "
+                "assert 'rl_engine.platforms.device' in sys.modules"
+            ),
+            (
+                "import sys, rl_engine.platforms.capabilities; "
+                "assert 'rl_engine.platforms.device' not in sys.modules"
             ),
         ):
             completed = subprocess.run(
@@ -716,9 +722,10 @@ class TestCodexSecondReviewRegressions:
             assert bad_prof.is_known_soc is False
             assert bad_prof.soc_model == "unknown"
 
-        # Runtime SocVersion IntEnum on torch_npu takes priority over fallback table.
+        # Runtime SocVersion IntEnum on torch_npu takes priority over static fallback table
+        # (222 is statically Ascend910B2C, overridden at runtime to Ascend910B3).
         class RuntimeSocVersion(IntEnum):
-            Ascend910B3 = 777
+            Ascend910B3 = 222
 
         fake_torch_npu = ModuleType("torch_npu")
         fake_npu_sub = ModuleType("torch_npu.npu")
@@ -726,8 +733,9 @@ class TestCodexSecondReviewRegressions:
         fake_torch_npu.npu = fake_npu_sub  # type: ignore[attr-defined]
         monkeypatch.setitem(sys.modules, "torch_npu", fake_torch_npu)
 
-        assert normalize_ascend_soc_version(777) == "Ascend910B3"
-        assert classify_ascend_soc("Ascend910B3", 777).soc_model == "ascend910b3"
+        assert normalize_ascend_soc_version(222) == "Ascend910B3"
+        assert classify_ascend_soc("Ascend910B3", 222).soc_model == "ascend910b3"
+        assert classify_ascend_soc("Ascend910B2C", 222).is_known_soc is False
 
     def test_p2_5_version_parser_rejects_trailing_garbage_and_disables_fp8(self):
         for malformed in ("8.2garbage", "8.2.garbage", "8.2 extra", "8.2.rc", "abc8.2"):
@@ -762,3 +770,54 @@ class TestCodexSecondReviewRegressions:
         )
         assert caps_valid.supports("fp8") is True
         assert caps_valid.supports("acl_graph_capture") is True
+
+    def test_ocr_finding1_and_5_requirements_validation_and_single_str(self):
+        with pytest.raises(ValueError, match="contradictory"):
+            CapabilityRequirements(required_capabilities=("fp8",), capability_flags={"fp8": False})
+        with pytest.raises(ValueError, match="contradictory"):
+            CapabilityRequirements(capability_flags={"fp8": True, " fp8 ": False})
+
+        reqs = CapabilityRequirements(required_capabilities=("fp8",))
+        object.__setattr__(reqs, "capability_flags", {"fp8": False})
+        caps = _make_ascend_caps(raw_device_name="Ascend910B2C")
+        assert check_capabilities(caps, reqs).supported is False
+        assert check_capabilities(caps, reqs).missing_capabilities == ("fp8",)
+
+        assert check_capabilities(caps, "bf16").supported is True
+        assert caps.check("bf16").supported is True
+        assert caps.check("fp8").missing_capabilities == ("fp8",)
+
+    def test_ocr_finding3_and_4_rocm_and_musa_fail_closed(self):
+        sw = SoftwareStackInfo(python_version="3.11.9", torch_version="2.5.1")
+        unknown = ("unknown", "unknown", "unknown", "unknown", False)
+        for bad_arch in ("gfx95junk", "gfx942junk", "gfx942:bad+", "gfx942:", "gfx"):
+            res = _classify_rocm_device("AMD GPU", bad_arch)
+            assert res == unknown
+            assert (
+                derive_capabilities(DeviceIdentity("rocm", "AMD GPU", *res), sw)
+                == CapabilityFlags()
+            )
+        assert _classify_rocm_device("MI350X", "gfx950:sramecc+:xnack-")[1:] == (
+            "amd_cdna4",
+            "gfx950",
+            "cdna4",
+            True,
+        )
+
+        for raw, hint in (
+            ("unverified_future_gpu", None),
+            ("unverified_future_gpu", "musa"),
+            ("unverified_future_gpu", "mp_22"),
+            ("MTT S4000", "mp_31"),
+        ):
+            res = _classify_musa_device(raw, hint)
+            assert res == unknown
+            assert derive_capabilities(DeviceIdentity("musa", raw, *res), sw) == CapabilityFlags()
+        assert _classify_musa_device("Moore Threads MTT S4000", "mp_22") == (
+            "mtt_s4000",
+            "musa_gpu",
+            "mp_22",
+            "mp_22",
+            True,
+        )
+        assert _classify_musa_device(None, "mp_31") == ("mp_31", "musa_gpu", "mp_31", "mp_31", True)
