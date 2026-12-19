@@ -807,13 +807,14 @@ def test_gather_backward_irregular_layouts(layout):
 
 @pytest.mark.cuda_only
 @hopper
-def test_gather_backward_memory():
+@pytest.mark.parametrize("broadcast", [False, True])
+def test_gather_backward_memory(broadcast):
     tokens = 512
     ids = torch.arange(16, device="cuda").repeat(tokens, 1)
     plan = build_k31_expert_dispatch_map(ids, torch.ones_like(ids, dtype=torch.float32))
     x = torch.zeros((tokens, LATENT_SIZE), device="cuda", dtype=torch.bfloat16, requires_grad=True)
     rows = plan.gather_latent(x)
-    dy = torch.randn_like(rows)
+    dy = x.new_ones(()).expand_as(rows) if broadcast else torch.randn_like(rows)
     baseline = torch.cuda.memory_allocated()
     torch.cuda.reset_peak_memory_stats()
     (dx,) = torch.autograd.grad(rows, x, dy)

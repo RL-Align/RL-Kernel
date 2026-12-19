@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""Synchronized strict and native forward measurements on Hopper SM90."""
+"""Synchronized forward and optional gather backward measurements on Hopper SM90."""
 
 from __future__ import annotations
 
@@ -148,14 +148,54 @@ def _cases(name: str, sizes: list[int], gen: torch.Generator) -> Iterator[tuple[
             yield tokens, partial(mlp, x, gate, up, down), partial(_native_mlp, x, gate, up, down)
 
 
+@torch.inference_mode(False)
+def _gather_backward(tokens: int, warmup: int, samples: int) -> dict[str, object]:
+    """Measure the public VJP and its previous materialized FP32 implementation."""
+    gen = torch.Generator(device="cuda").manual_seed(SEED)
+    ids = torch.arange(TOP_K, device="cuda").flip(0).repeat(tokens, 1)
+    plan = build_k31_expert_dispatch_map(ids, torch.ones_like(ids, dtype=torch.float32))
+    x = torch.zeros((tokens, LATENT_SIZE), dtype=torch.bfloat16, device="cuda", requires_grad=True)
+    rows = plan.gather_latent(x)
+    dy = torch.randn(rows.shape, dtype=x.dtype, device=x.device, generator=gen)
+
+    def strict() -> Tensor:
+        return torch.autograd.grad(rows, x, dy, retain_graph=True)[0]
+
+    def materialized() -> Tensor:
+        slot_grads = dy.new_zeros(dy.shape, dtype=torch.float32)
+        slot_grads.index_copy_(0, plan.output_slot.long(), dy.float())
+        grid = slot_grads.view(tokens, TOP_K, LATENT_SIZE)
+        acc = grid[:, 0]
+        for slot in range(1, TOP_K):
+            acc = acc + grid[:, slot]
+        return acc.bfloat16()
+
+    if not torch.equal(strict().view(torch.int16), materialized().view(torch.int16)):
+        raise RuntimeError("gather backward differs from the ascending FP32 slot fold")
+    return {
+        "tokens": tokens,
+        "bitwise_equal": True,
+        "strict": _measure(strict, warmup, samples),
+        "materialized_fp32": _measure(materialized, warmup, samples),
+    }
+
+
 @torch.inference_mode()
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tokens", type=int, nargs="+", default=list(TOKENS))
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--samples", type=int, default=20)
+    parser.add_argument(
+        "--gather-backward-tokens",
+        type=int,
+        default=0,
+        help="also measure the EP=1 gather VJP and FP32 scatter baseline at this token count",
+    )
     parser.add_argument("--json", type=Path, required=True)
     args = parser.parse_args()
+    if args.gather_backward_tokens < 0:
+        parser.error("gather backward token count cannot be negative")
     if min(*args.tokens, args.warmup, args.samples) <= 0:
         parser.error("token counts, warmups, and samples must be positive")
     if (
@@ -217,6 +257,11 @@ def main() -> None:
                 f"/ {native_stats['incremental_peak_mib']:8.3f} MiB",
                 flush=True,
             )
+    if args.gather_backward_tokens:
+        result["gather_backward"] = _gather_backward(
+            args.gather_backward_tokens, args.warmup, args.samples
+        )
+        print("gather backward", result["gather_backward"], flush=True)
     args.json.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
 
 

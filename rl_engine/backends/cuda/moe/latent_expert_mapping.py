@@ -285,9 +285,15 @@ def situ_glu_backend() -> str:
 
 def combine_slots(rows: Tensor, inv: Tensor) -> Tensor:
     """Read each returned row once in ascending slot order, with no FP32 row buffer."""
-    rows = rows.resolve_neg()
+    # A scalar or one-row upstream gradient (for example, rows.sum()) can
+    # share one aligned row. Preserve its zero row stride through resolve_neg.
+    broadcast = rows.stride(0) == 0 and len(rows) > 1
+    count = len(rows)
+    rows = (rows[:1] if broadcast else rows).resolve_neg()
     # The shared combine vectorizes eight BF16 elements per load. An offset
     # contiguous slice can be misaligned even after calling contiguous().
     if rows.stride(1) != 1 or rows.stride(0) % 8 or rows.data_ptr() % 16:
         rows = rows.clone(memory_format=torch.contiguous_format)
+    if broadcast:
+        rows = rows.expand(count, -1)
     return k31_moe_combine_cuda(rows, inv, out_dtype=torch.bfloat16)
