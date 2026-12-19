@@ -11,6 +11,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
+from types import MappingProxyType
 from typing import Any
 
 import torch
@@ -540,7 +541,7 @@ class RuntimeTopologyReadback:
             normalized_groups[axis] = value
         if self.sp_layout is not None and not isinstance(self.sp_layout, SpLayoutReadback):
             raise ValueError("sp_layout must be SpLayoutReadback or None")
-        object.__setattr__(self, "groups", normalized_groups)
+        object.__setattr__(self, "groups", MappingProxyType(normalized_groups))
 
     def to_dict(self) -> dict[str, Any]:
         return {

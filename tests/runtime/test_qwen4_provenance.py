@@ -633,7 +633,7 @@ def test_gdn_qsa_ple_cache_negatives(fixture_catalog):
     )
 
 
-def test_operator_policy_domain_fallback_negatives(fixture_catalog, fixture_prov):
+def test_operator_policy_domain_fallback_negatives(monkeypatch, fixture_catalog, fixture_prov):
     key = "gemm"
     base = fixture_prov.operators[key]
     for aux, code in (
@@ -685,8 +685,30 @@ def test_operator_policy_domain_fallback_negatives(fixture_catalog, fixture_prov
     # QSA producer is required independently of catalog required_aux.
     qkey = "qsa.qk_norm"
     qbase = fixture_prov.operators[qkey]
+    relaxed = dict(fixture_catalog)
+    qidentity = relaxed[qkey][0]
+    relaxed[qkey] = (
+        replace(
+            qidentity,
+            required_aux={
+                key: value for key, value in qidentity.required_aux.items() if key != "qsa.producer"
+            },
+        ),
+    )
+    monkeypatch.setattr(q4, "QWEN4_QUALIFIED_OPERATOR_IDS", relaxed)
+    assert q4.validate_qwen4_runtime_provenance(fixture_prov, allow_metadata_only=True).passed
     aux = dict(qbase.auxiliary_evidence)
     aux.pop("qsa.producer")
+    bad = _set_entry(fixture_prov, qkey, replace(qbase, auxiliary_evidence=aux))
+    verdict = q4.validate_qwen4_runtime_provenance(bad, allow_metadata_only=True)
+    assert any(
+        issue.code == q4.OPERATOR_QSA_EVIDENCE and "qsa.producer" in issue.path
+        for issue in verdict.issues
+    )
+    # A catalog-pinned producer value mismatch is also rejected.
+    monkeypatch.setattr(q4, "QWEN4_QUALIFIED_OPERATOR_IDS", fixture_catalog)
+    aux = dict(qbase.auxiliary_evidence)
+    aux["qsa.producer"] = "other_qsa_producer"
     bad = _set_entry(fixture_prov, qkey, replace(qbase, auxiliary_evidence=aux))
     assert q4.OPERATOR_QSA_EVIDENCE in _codes(
         q4.validate_qwen4_runtime_provenance(bad, allow_metadata_only=True)
@@ -1239,7 +1261,8 @@ def test_gemm_adapter_probes_and_fallback(monkeypatch):
     assert record.entry.fallback is False
     with pytest.raises(ValueError):
         call(gemm_sm90_probe=lambda: False)
-    # Default probe handles absent extension without AttributeError.
+    # Unconfigured/default sm90 probe is fail-closed (host-independent).
+    monkeypatch.setattr(q4, "_default_sm90_probe", lambda: False)
     with pytest.raises(ValueError):
         call()
 
@@ -1635,7 +1658,7 @@ def test_tp_head_sharding_fixture_and_mismatch(monkeypatch, fixture_catalog):
                 indexer_kv_heads=_head(1, 1, axis="tp", replication=2, ids=(0,)),
                 kv_cache_dtype="bfloat16",
                 kv_cache_layout="paged_bf16_kv",
-                kv_axis_order="pages_page_kvhead_head" if False else "pages_page_kvheads_head",
+                kv_axis_order="pages_page_kvheads_head",
                 indexer_cache_dtype="bfloat16",
                 indexer_cache_layout="paged_compressed_block_bfloat16",
                 indexer_quant_rounding_id=None,
@@ -2731,3 +2754,429 @@ def test_rank2_tp_head_alignment_uses_global_ids():
     issues = []
     q4._validate_qsa_cache(q4.QSACacheReadback.from_layers((qsa_layer,)), topology, issues)
     assert q4.HEAD_SHARDING_MISMATCH not in {issue.code for issue in issues}
+
+
+def test_code_review_round1_fixes(monkeypatch, fixture_catalog, fixture_prov):
+    # Unobserved phase entry is rejected, not silently ignored.
+    observed_key = "gemm@phase=prefill"
+    base = fixture_prov.operators["gemm"]
+    prefill_entry = _entry("gemm", phase_scope="phase:prefill", catalog=fixture_catalog)
+    operators = dict(fixture_prov.operators)
+    operators[observed_key] = prefill_entry
+    verdict = q4.validate_qwen4_runtime_provenance(
+        _resign(fixture_prov, operators=operators), allow_metadata_only=True
+    )
+    assert q4.OPERATOR_PHASE_MISMATCH in _codes(verdict)
+    assert verdict.complete is False
+
+    # OperatorReadback phase-scoped entries need no fabricated phase aux.
+    readback = SimpleNamespace(
+        framework="vime",
+        target="training",
+        module="m",
+        case_id="c",
+        implementation="rl_kernel",
+        backend_id=base.actual_backend,
+        call_count=1,
+        execution_mode="eager",
+        provenance={
+            "platform": "cuda",
+            "execution": {"actual_backend": base.actual_backend},
+            "fallback": False,
+        },
+    )
+    phase_record = q4.operator_backend_from_operator_readback(
+        readback,
+        role="gemm",
+        layer_scope="all_layers",
+        phase_scope="phase:decode",
+        platform="cuda",
+        kernel_id=base.kernel_id,
+        schedule_id=base.schedule_id,
+        accumulator_dtype="float32",
+        split_policy=_disabled_split(),
+        requested_backend=base.actual_backend,
+        production_ready=True,
+        reference_only=False,
+    )
+    assert not any(
+        key.startswith("dispatch.attention_phase")
+        or key.startswith("dispatch.chunked_prefill_attested")
+        for key in phase_record.entry.auxiliary_evidence
+    )
+    # Recorded provenance requested_backend must agree with explicit value.
+    conflicting = SimpleNamespace(
+        **{
+            **vars(readback),
+            "provenance": {
+                **readback.provenance,
+                "requested_backend": "reference",
+            },
+        }
+    )
+    with pytest.raises(ValueError):
+        q4.operator_backend_from_operator_readback(
+            conflicting,
+            role="gemm",
+            layer_scope="all_layers",
+            phase_scope="phase:decode",
+            platform="cuda",
+            kernel_id=base.kernel_id,
+            schedule_id=base.schedule_id,
+            accumulator_dtype="float32",
+            split_policy=_disabled_split(),
+            requested_backend=base.actual_backend,
+            production_ready=True,
+            reference_only=False,
+        )
+
+    # Serialized empty provenance_sha256 is rejected.
+    payload = fixture_prov.to_dict()
+    payload["provenance_sha256"] = ""
+    with pytest.raises(ValueError):
+        q4.Qwen4RuntimeProvenance.from_dict(payload)
+    # Type-exact serialized parsing.
+    bad_entry = fixture_prov.operators["gemm"].to_dict()
+    bad_entry["fallback_reasons"] = "abc"
+    with pytest.raises(ValueError):
+        q4.Qwen4OperatorEntry.from_dict(bad_entry)
+    bad_entry = fixture_prov.operators["gemm"].to_dict()
+    bad_entry["prior_rejections"] = 5
+    with pytest.raises(ValueError):
+        q4.Qwen4OperatorEntry.from_dict(bad_entry)
+    bad_entry = fixture_prov.operators["gemm"].to_dict()
+    bad_entry["auxiliary_evidence"] = [["a", "b"]]
+    with pytest.raises(ValueError):
+        q4.Qwen4OperatorEntry.from_dict(bad_entry)
+    qsa_payload = fixture_prov.qsa_cache.to_dict()
+    qsa_payload["page_size"] = 4.0
+    with pytest.raises(ValueError):
+        q4.QSACacheReadback.from_dict(qsa_payload)
+    ple_payload = fixture_prov.ple_cache.to_dict()
+    ple_payload["frozen"] = 1
+    with pytest.raises(ValueError):
+        q4.PLECacheReadback.from_dict(ple_payload)
+
+    # Phase default zero counts/empty captured arrays are phase-agnostic and pass.
+    aux = dict(base.auxiliary_evidence)
+    aux["prefill_request_count"] = "0"
+    aux["decode_request_count"] = "0"
+    aux["captured_attention_phases"] = "[]"
+    verdict = q4.validate_qwen4_runtime_provenance(
+        _set_entry(fixture_prov, "gemm", replace(base, auxiliary_evidence=aux)),
+        allow_metadata_only=True,
+    )
+    assert verdict.passed, verdict.issues
+    aux["prefill_request_count"] = "1"
+    verdict = q4.validate_qwen4_runtime_provenance(
+        _set_entry(fixture_prov, "gemm", replace(base, auxiliary_evidence=aux)),
+        allow_metadata_only=True,
+    )
+    assert q4.OPERATOR_PHASE_MISMATCH in _codes(verdict)
+    with pytest.raises(ValueError):
+        q4._extract_phase_attestation({"mode": "generate"}, phase_scope="all")
+    with pytest.raises(ValueError):
+        q4._extract_phase_attestation({"attention_mode": "pcp"}, phase_scope="all")
+
+    # Dispatch decode rejects chunked attestation true and invalid PCP metadata.
+    key = "qsa.attention.decode@phase=decode"
+    qsa_entry = fixture_prov.operators[key]
+    bad_aux = dict(qsa_entry.auxiliary_evidence)
+    bad_aux["dispatch.provenance_source"] = "vllm"
+    bad_aux["dispatch.attention_phase"] = "decode"
+    bad_aux["dispatch.chunked_prefill_attested"] = "true"
+    verdict = q4.validate_qwen4_runtime_provenance(
+        _set_entry(fixture_prov, key, replace(qsa_entry, auxiliary_evidence=bad_aux)),
+        allow_metadata_only=True,
+    )
+    assert q4.OPERATOR_PHASE_MISMATCH in _codes(verdict)
+    pcp_aux = dict(qsa_entry.auxiliary_evidence)
+    pcp_aux.update(
+        {
+            "dispatch.provenance_source": "vllm",
+            "dispatch.attention_phase": "decode",
+            "dispatch.pcp_cp_world_size": "junk",
+            "dispatch.pcp_cp_rank": "junk",
+            "dispatch.pcp_kv_storage": "junk",
+            "dispatch.pcp_attention_queries": "junk",
+            "dispatch.pcp_attention_merge": "junk",
+        }
+    )
+    verdict = q4.validate_qwen4_runtime_provenance(
+        _set_entry(fixture_prov, key, replace(qsa_entry, auxiliary_evidence=pcp_aux)),
+        allow_metadata_only=True,
+    )
+    assert q4.OPERATOR_PHASE_MISMATCH in _codes(verdict)
+
+    # Non-split entry fallback true with split fallback false is allowed.
+    split_entry = fixture_prov.operators["gemm"]
+    fb_entry = replace(
+        split_entry,
+        fallback=True,
+        fallback_reasons=("non-split fallback",),
+    )
+    verdict = q4.validate_qwen4_runtime_provenance(
+        _set_entry(fixture_prov, "gemm", fb_entry), allow_metadata_only=True
+    )
+    assert q4.OPERATOR_FALLBACK in _codes(verdict)
+    assert q4.OPERATOR_SPLIT_MISMATCH not in _codes(verdict)
+
+    # QSA-prefixed descriptor reusing semantic_op=attention is not flagged and
+    # validates strict-positive through the dispatch adapter.
+    qsa_actual = fixture_prov.operators["qsa.attention.decode@phase=decode"]
+    qsa_descriptor_payload = {
+        "requested_backend": "auto",
+        "actual_backend": qsa_actual.actual_backend,
+        "platform": "cuda",
+        "fallback": False,
+        "attention_phase": "decode",
+        "capability": {
+            "backend_id": qsa_actual.actual_backend,
+            "implementation_kind": "production",
+        },
+        "contract": {},
+        "semantic_instance": {
+            "backend_id": "qwen4.qsa.attention",
+            "semantic_op": "attention",
+            "implementation_reference": "qwen4.qsa.attention.op",
+        },
+    }
+    qsa_record = q4.operator_backend_from_dispatch_provenance(
+        qsa_descriptor_payload,
+        role="qsa.attention.decode",
+        layer_scope="qsa_layers",
+        phase_scope="phase:decode",
+        platform="cuda",
+        kernel_id=qsa_actual.kernel_id,
+        schedule_id=qsa_actual.schedule_id,
+        accumulator_dtype="float32",
+        split_policy=_disabled_split(),
+        provenance_source="registry",
+        readback_domain="qwen4_qsa",
+        source_producer="qwen4_qsa_runtime",
+        auxiliary_evidence=_qsa_aux("qsa.attention.decode", include_generated=False),
+    )
+    qsa_verdict = q4.validate_qwen4_runtime_provenance(
+        _set_entry(fixture_prov, qsa_record.operator_key, qsa_record.entry),
+        allow_metadata_only=True,
+    )
+    assert qsa_verdict.passed, qsa_verdict.issues
+
+    # Immutable mappings prevent stale-fingerprint mutation.
+    with pytest.raises(TypeError):
+        fixture_prov.operators["injected"] = base  # type: ignore[index]
+    with pytest.raises(TypeError):
+        base.auxiliary_evidence["injected"] = "true"  # type: ignore[index]
+    assert fixture_prov.operators["gemm"] is base
+
+
+def test_multi_phase_lm_head_branch_and_nvfp4_qsa_positive(monkeypatch, fixture_catalog):
+    # Multi-phase fixture with per-phase logp fused_lm_head true/false.
+    gdn = q4.GDNCacheReadback.from_layers(_gdn_layers())
+    qsa = q4.QSACacheReadback.from_layers(_qsa_layers_bf16())
+    ple = _ple_cache()
+    catalog = dict(fixture_catalog)
+    catalog["logp"] = (replace(catalog["logp"][0], required_aux={}),)
+    monkeypatch.setattr(q4, "QWEN4_QUALIFIED_OPERATOR_IDS", catalog)
+    operators = {}
+    for role in q4.ALL_ROLES:
+        if role == "qsa.kv_quant":
+            continue
+        if role == "logp":
+            for phase, fused in (("prefill", "true"), ("decode", "false")):
+                entry = _entry(
+                    role,
+                    phase_scope=f"phase:{phase}",
+                    catalog=catalog,
+                    auxiliary_evidence={"logp.fused_lm_head": fused},
+                )
+                operators[
+                    q4._derive_operator_key(
+                        role, entry.layer_scope, entry.phase_scope, entry.callsite_scope
+                    )
+                ] = entry
+            continue
+        if role == "lm_head":
+            entry = _entry(role, phase_scope="phase:decode", catalog=catalog)
+            operators[
+                q4._derive_operator_key(
+                    role, entry.layer_scope, entry.phase_scope, entry.callsite_scope
+                )
+            ] = entry
+            continue
+        if role.endswith(".prefill"):
+            phase_scope = "phase:prefill"
+        elif role.endswith(".decode"):
+            phase_scope = "phase:decode"
+        else:
+            phase_scope = "all"
+        entry = _entry(role, phase_scope=phase_scope, catalog=catalog)
+        operators[
+            q4._derive_operator_key(
+                role, entry.layer_scope, entry.phase_scope, entry.callsite_scope
+            )
+        ] = entry
+    multi = q4.Qwen4RuntimeProvenance(
+        schema=q4.QWEN4_RUNTIME_PROVENANCE_SCHEMA,
+        model=_model(),
+        topology=_topology_cuda(),
+        gdn_cache=gdn,
+        qsa_cache=qsa,
+        ple_cache=ple,
+        precision=q4.derive_precision_summary(gdn, qsa, ple),
+        execution_side="training",
+        observed_phases=("decode", "prefill"),
+        operators=operators,
+    )
+    verdict = q4.validate_qwen4_runtime_provenance(multi, allow_metadata_only=True)
+    assert verdict.passed, verdict.issues
+    # lm_head entry covering forbidden prefill phase is rejected.
+    bad_ops = dict(operators)
+    bad_ops["lm_head"] = _entry("lm_head", phase_scope="all", catalog=catalog)
+    bad_multi = _resign(multi, operators=bad_ops)
+    assert q4.OPERATOR_PHASE_MISMATCH in _codes(
+        q4.validate_qwen4_runtime_provenance(bad_multi, allow_metadata_only=True)
+    )
+
+    # Positive NVFP4 qsa.kv_quant complete fixture.
+    recipe = "e4m3-per16/rounding-v1"
+    nv_catalog = dict(fixture_catalog)
+    for role in (
+        "qsa.attention.prefill",
+        "qsa.attention.decode",
+        "qsa.block_select.prefill",
+        "qsa.block_select.decode",
+        "qsa.kv_quant",
+    ):
+        nv_catalog[role] = (replace(nv_catalog[role][0], required_aux=_qsa_aux(role, "nvfp4")),)
+    monkeypatch.setattr(q4, "QWEN4_QUALIFIED_OPERATOR_IDS", nv_catalog)
+    nv_qsa = q4.QSACacheReadback.from_layers(_nvfp4_paged_layers(recipe=recipe))
+    nv_operators = {}
+    for role in q4.ALL_ROLES:
+        if role.endswith(".prefill"):
+            continue
+        phase_scope = "phase:decode" if role.endswith(".decode") else "all"
+        overrides = {}
+        if role in {"qsa.attention.decode", "qsa.kv_quant"}:
+            overrides["quant_scale_rounding_id"] = recipe
+            if role == "qsa.kv_quant":
+                overrides["auxiliary_evidence"] = {
+                    **_qsa_aux(role, "nvfp4"),
+                    "qsa.kv_quant.kind": "paged_cache_write",
+                }
+            else:
+                overrides["auxiliary_evidence"] = _qsa_aux(role, "nvfp4")
+        entry = _entry(
+            role,
+            phase_scope=phase_scope,
+            catalog=nv_catalog,
+            **overrides,
+        )
+        nv_operators[
+            q4._derive_operator_key(
+                role, entry.layer_scope, entry.phase_scope, entry.callsite_scope
+            )
+        ] = entry
+    nv_prov = q4.Qwen4RuntimeProvenance(
+        schema=q4.QWEN4_RUNTIME_PROVENANCE_SCHEMA,
+        model=_model(),
+        topology=_topology_cuda(),
+        gdn_cache=gdn,
+        qsa_cache=nv_qsa,
+        ple_cache=ple,
+        precision=q4.derive_precision_summary(gdn, nv_qsa, ple),
+        execution_side="training",
+        observed_phases=("decode",),
+        operators=nv_operators,
+    )
+    verdict = q4.validate_qwen4_runtime_provenance(nv_prov, allow_metadata_only=True)
+    assert verdict.passed, verdict.issues
+
+    # Positive training_fp4_roundtrip qsa.kv_quant fixture.
+    train_qsa = q4.QSACacheReadback.from_layers(_training_fp4_layers())
+    train_operators = {}
+    for role in q4.ALL_ROLES:
+        if role.endswith(".prefill"):
+            continue
+        phase_scope = "phase:decode" if role.endswith(".decode") else "all"
+        overrides = {}
+        if role in {"qsa.attention.decode", "qsa.kv_quant"}:
+            overrides["quant_scale_rounding_id"] = recipe
+            if role == "qsa.kv_quant":
+                overrides["auxiliary_evidence"] = {
+                    **_qsa_aux(role, "nvfp4"),
+                    "qsa.kv_quant.kind": "fused_roundtrip",
+                }
+            else:
+                overrides["auxiliary_evidence"] = _qsa_aux(role, "nvfp4")
+        entry = _entry(
+            role,
+            phase_scope=phase_scope,
+            catalog=nv_catalog,
+            **overrides,
+        )
+        train_operators[
+            q4._derive_operator_key(
+                role, entry.layer_scope, entry.phase_scope, entry.callsite_scope
+            )
+        ] = entry
+    train_prov = q4.Qwen4RuntimeProvenance(
+        schema=q4.QWEN4_RUNTIME_PROVENANCE_SCHEMA,
+        model=_model(),
+        topology=_topology_cuda(),
+        gdn_cache=gdn,
+        qsa_cache=train_qsa,
+        ple_cache=ple,
+        precision=q4.derive_precision_summary(gdn, train_qsa, ple),
+        execution_side="training",
+        observed_phases=("decode",),
+        operators=train_operators,
+    )
+    verdict = q4.validate_qwen4_runtime_provenance(train_prov, allow_metadata_only=True)
+    assert verdict.passed, verdict.issues
+
+
+def test_default_aten_positive_and_split_forbidden_variants(
+    monkeypatch, fixture_catalog, fixture_prov
+):
+    catalog = dict(fixture_catalog)
+    catalog["ple.hash"] = q4._base_qualified_catalog()["ple.hash"]
+    monkeypatch.setattr(q4, "QWEN4_QUALIFIED_OPERATOR_IDS", catalog)
+    prov = _complete_fixture(catalog=catalog)
+    verdict = q4.validate_qwen4_runtime_provenance(prov, allow_metadata_only=True)
+    assert verdict.passed, verdict.issues
+
+    # Forbidden plan backend variants take precedence even if allowlisted.
+    base = fixture_prov.operators["gemm"]
+    split = rb.SplitPolicyReadback(
+        split_kind="reduction_k",
+        requested_mode="fixed",
+        requested_split_size=2,
+        actual_mode="fixed",
+        actual_split_size=2,
+        splits=2,
+        boundaries=((0, 2), (2, 4)),
+        total_units=4,
+        merge_order="k_ascending",
+        downcast_at="final_write",
+        source="contract_exact",
+        fallback=False,
+        fallback_reasons=(),
+    )
+    for bad_backend in ("deterministic_cp_fallback", "contract_reference"):
+        monkeypatch.setattr(
+            q4,
+            "QWEN4_QUALIFIED_SPLIT_PLAN_BACKENDS",
+            {"cuda": (bad_backend,), "rocm": ()},
+        )
+        aux = dict(base.auxiliary_evidence)
+        aux["split.plan_backend"] = bad_backend
+        verdict = q4.validate_qwen4_runtime_provenance(
+            _set_entry(
+                fixture_prov,
+                "gemm",
+                replace(base, split_policy=split, auxiliary_evidence=aux),
+            ),
+            allow_metadata_only=True,
+        )
+        assert q4.OPERATOR_SPLIT_MISMATCH in _codes(verdict)

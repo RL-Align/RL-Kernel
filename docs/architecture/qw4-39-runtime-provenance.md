@@ -825,9 +825,11 @@ Split policy (`SplitPolicyReadback`: `split_kind`, `requested_mode`, `requested_
   tuple; entry/split constructors canonicalize reasons sorted unique, while strict checks the
   invariants: entry fallback/reasons disagreement emits `OPERATOR_FALLBACK`; split
   fallback/reasons disagreement emits `OPERATOR_SPLIT_MISMATCH` (with split fallback true also
-  `OPERATOR_FALLBACK`). A plan fallback must propagate into the enclosing operator entry
-  (`entry.fallback = True`, all split reasons included in `entry.fallback_reasons`);
-  requested/actual mode/size mismatch is structurally accepted only when
+  `OPERATOR_FALLBACK`). A split fallback must propagate into the enclosing operator entry
+  (`entry.fallback = True`, all split reasons included in `entry.fallback_reasons`); an
+  entry fallback true with split fallback false is allowed when caused by non-split
+  fallback (for example gemm auto fallback); requested/actual mode/size mismatch is
+  structurally accepted only when
   `split_policy.fallback is True` (strict rejects `OPERATOR_FALLBACK`); otherwise
   `OPERATOR_SPLIT_MISMATCH`. Plan adapter sets both split and entry fallback from the plan;
   caller/plan disagreement fails closed. `aggregate_role_readbacks` excludes split fallback
@@ -1172,13 +1174,14 @@ a scope outside the role's catalog scope raises. Field sourcing is explicit per 
     top-level `platform`/`runtime_platform` and nested `execution.runtime_platform` when
     present are all compared to explicit `platform`; any mismatch raises `ValueError`/emits
     `OPERATOR_PLATFORM_MISMATCH`. Phase-attestation rules are pinned for
-    framework-provenance payloads and apply when
-    `operator_backend_from_dispatch_provenance` or
-    `operator_backend_from_operator_readback` extracts source provenance; non-framework
-    adapters (`operator_backend_from_gemm_backend`,
-    `operator_backend_from_attention_plan`, `operator_backend_from_semantic_instance`) and
-    direct entries use explicit `phase_scope`/selector rules only and neither inspect nor
-    fabricate phase-attestation aux keys.
+    dispatch-provenance payloads and apply when
+    `operator_backend_from_dispatch_provenance` extracts source provenance; non-dispatch
+    adapters (`operator_backend_from_operator_readback`,
+    `operator_backend_from_gemm_backend`, `operator_backend_from_attention_plan`,
+    `operator_backend_from_semantic_instance`) and direct entries use explicit
+    `phase_scope`/selector rules only and neither inspect nor fabricate phase-attestation
+    aux keys (a phase-scoped non-dispatch entry is accepted on explicit `phase_scope`
+    without source/aux phase markers).
     Scalar phase markers (each top-level or under `execution.`; `attention_mode` also under
     `execution.operator`): `attention_phase`, `attention_mode`, `mode` (decode only),
     `prefill_request_count`, `decode_request_count`, `chunked_prefill_attested`,
@@ -1198,17 +1201,20 @@ a scope outside the role's catalog scope raises. Field sourcing is explicit per 
     `execution.cp_rank` int in `[0,cp_world_size)`, `execution.kv_storage=="token_sharded"`,
     `execution.attention_queries=="disjoint_cp_partitions"`,
     `execution.attention_merge=="rank_ordered_output_gather_no_reduction"`; missing/conflict
-    raises `ValueError`. Phase-scoped framework-provenance entries (`phase_scope="phase:<p>"`;
-    phase-suffixed `all` forbidden) require explicit `attention_phase == p` (or
-    `mode=="decode"` for decode), or explicit `attention_mode == p` (FlashInfer/VIME
-    providers emit `attention_mode`; it maps to `dispatch.attention_phase=p`); PCP inner
-    phase still requires explicit `attention_phase`; prefill/chunked also require
-    `chunked_prefill_attested` `"false"`/`"true"` matching `prefill`/`chunked_prefill`.
-    Framework-provenance adapters (`operator_backend_from_dispatch_provenance` and
-    `operator_backend_from_operator_readback`) record attestation in aux
+    raises `ValueError`. Phase-scoped dispatch-provenance entries
+    (`phase_scope="phase:<p>"`; phase-suffixed `all` forbidden) require explicit
+    `attention_phase == p` (or `mode=="decode"` for decode), or explicit
+    `attention_mode == p` (FlashInfer/VIME providers emit `attention_mode`; it maps to
+    `dispatch.attention_phase=p`); PCP inner phase still requires explicit
+    `attention_phase`; prefill/chunked also require `chunked_prefill_attested`
+    `"false"`/`"true"` matching `prefill`/`chunked_prefill`. `attention_mode=="pcp"` is
+    rejected (PCP detection uses `attention_phase`/`framework_layout`/captured pcp only).
+    Only `operator_backend_from_dispatch_provenance` records attestation aux
     `dispatch.attention_phase` and `dispatch.chunked_prefill_attested` (for prefill/chunked),
-    plus `dispatch.pcp_*` keys when PCP. Non-framework adapters and direct entries do not
-    fabricate these keys and are accepted on explicit `phase_scope` without them.
+    plus `dispatch.pcp_*` keys when PCP. Non-dispatch adapters (including
+    `operator_backend_from_operator_readback`, gemm, attention-plan, semantic) and direct
+    entries do not fabricate these keys and are accepted on explicit `phase_scope` without
+    them.
     Strict validator re-checks aux attestation only on entries carrying
     `dispatch.attention_phase`, `dispatch.chunked_prefill_attested`, `dispatch.pcp_*`, or
     `dispatch.provenance_source`: for those entries phase-scoped values must match
@@ -1226,11 +1232,14 @@ a scope outside the role's catalog scope raises. Field sourcing is explicit per 
     (`attention_phase`, `attention_mode`, `mode`, `prefill_request_count`,
     `decode_request_count`, `chunked_prefill_attested`, per-phase/single-phase
     `captured_attention_phases`) are present, directing callers to emit `@phase` entries
-    instead; `framework_layout` is not a phase marker and is not rejected here. Current
-    vLLM/Megatron provenance exposes `attention_phase`/`prefill_request_count` only on some
-    ROCm paths; dense/non-ROCm and `pcp` payloads lack complete phase attestation and/or
-    nested execution backend evidence, so those shapes fail closed for phase-scoped entries
-    until QW4-34/48/50 expose complete markers and backend fields.
+    instead; zero `prefill_request_count`/`decode_request_count` values and empty
+    `captured_attention_phases` arrays are default/no-op markers and are accepted on
+    phase-agnostic entries; `framework_layout` is not a phase marker and is not rejected
+    here. Current vLLM/Megatron provenance exposes `attention_phase`/
+    `prefill_request_count` only on some ROCm paths; dense/non-ROCm and `pcp` payloads lack
+    complete phase attestation and/or nested execution backend evidence, so those shapes
+    fail closed for phase-scoped dispatch entries until QW4-34/48/50 expose complete markers
+    and backend fields.
 - `operator_backend_from_operator_readback(readback, *, role, layer_scope, phase_scope,
   platform, kernel_id, schedule_id, accumulator_dtype, split_policy, requested_backend,
   production_ready=None, reference_only=None, readback_domain=None,
@@ -1268,8 +1277,10 @@ a scope outside the role's catalog scope raises. Field sourcing is explicit per 
   capability consultation: if shared classifier marks actual backend/kernel/schedule
   reference-like, flags are forced `reference_only=True, production_ready=False` and any
   contradictory explicit flag raises `ValueError`; otherwise both `production_ready` and
-  `reference_only` are required explicit arguments (missing raises). `platform`/`requested`
-  are explicit and cross-checked against provenance; `readback_domain` rules apply for qsa
+  `reference_only` are required explicit arguments (missing raises). `platform` and
+  `requested_backend` are explicit and cross-checked against provenance (recorded
+  `requested_backend` at top-level/`execution`/`execution.operator` must agree and must
+  equal the explicit value, never overwritten); `readback_domain` rules apply for qsa
   roles. Fail closed on missing fields.
 - `operator_backend_from_gemm_backend`: lazily calls `det_gemm_backend_id()` /
   `det_gemm_fallback_reason()`; caller supplies explicit role/scope/phase/platform/kernel_id/
@@ -1609,8 +1620,8 @@ Strict rule-to-issue mapping (implementation/tests follow this table):
   split fallback -> `OPERATOR_FALLBACK`. Source syntax/classifier, split-plan
   forbidden/not-qualified backend under populated allowlist, requested/actual size/mode
   mismatch without split fallback, forbidden `split.*` auxiliary keys other than
-  `split.plan_backend` (including `split.plan_source`), and serialized split/entry fallback
-  propagation disagreement -> `OPERATOR_SPLIT_MISMATCH`; empty split-plan backend
+  `split.plan_backend` (including `split.plan_source`), and split fallback true not
+  propagated to entry fallback/reasons -> `OPERATOR_SPLIT_MISMATCH`; empty split-plan backend
   allowlist for a non-none non-fallback plan -> `PROFILE_UNSUPPORTED_V1`; active `kv_tokens`
   at CP>1 or SP>1 -> `PROFILE_UNSUPPORTED_V1` (plan-set/SP split evidence deferred).
   Adapter construction failures (including caller/plan `expected_fallback` disagreement,
@@ -1642,7 +1653,10 @@ Canonical sorting applies to layers/operator keys/axes/aux keys, missing IDs,
 phases, and reasons/prior rejections (sorted unique). Exact keys per object; partial layers/
 operators deserialize with partial summaries and fail strict; unknown roles/keys
 rejected; `from_dict` recomputes derived summaries and canonicalizes order before fingerprint
-comparison; `from_json` rejects duplicate keys and NaN/Infinity. TensorObservation dtypes use
+comparison; a serialized `provenance_sha256` must be a 64-lowercase-hex string equal to the
+computed digest (empty string/None/wrong digest rejected; the programmatic constructor's
+unset default only applies when the argument is omitted). `from_json` rejects duplicate keys
+and NaN/Infinity. TensorObservation dtypes use
 the normalized PyTorch name spelling above (no `torch.` prefix); accumulator uses normalized
 contract names. The programmatic complete
 fixture is the normative strict-positive schema test; no abbreviated example is normative
@@ -1936,7 +1950,8 @@ CPU-only (`tests/runtime/test_qwen4_provenance.py`, `tests/runtime/test_provenan
      attestation markers; PCP exact metadata keys; validator re-checks aux
      dispatch.attention_phase/chunked_prefill_attested only on dispatch entries carrying
      those keys or dispatch.provenance_source (plan/gemm/semantic/operator_readback/direct
-     phase-scoped entries pass without phase aux); nested strict_core_id/
+     phase-scoped entries pass without phase aux; operator_readback phase-scoped test
+     confirms no fabricated phase aux); nested strict_core_id/
      strict_schedule/acc_dtype/accum_dtype mismatch raises; qwen4_qsa readback_domain on gemm/lm_head
      rejected; dispatch.target route mismatch/standalone rejected; ROCm-shaped
      operator_readback provenance (authored platform rocm vs injected top-level

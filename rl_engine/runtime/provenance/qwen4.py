@@ -12,6 +12,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import Enum
 from functools import lru_cache
+from types import MappingProxyType
 from typing import Any
 
 from rl_engine.contracts.operators.gdn import GDNContract
@@ -420,7 +421,7 @@ class QualifiedOperatorIdentity:
             )
         acc = normalize_accumulator_dtype(self.accumulator_dtype)
         object.__setattr__(self, "platforms", platforms)
-        object.__setattr__(self, "required_aux", dict(self.required_aux))
+        object.__setattr__(self, "required_aux", MappingProxyType(dict(self.required_aux)))
         object.__setattr__(self, "accumulator_dtype", acc)
         if not isinstance(self.production_ready, bool) or not isinstance(self.reference_only, bool):
             raise ValueError("QualifiedOperatorIdentity flags must be bool")
@@ -436,6 +437,9 @@ class ATenProviderIdentity:
     production_ready: bool
     reference_only: bool
     accumulator_dtype: str | None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "required_aux", MappingProxyType(dict(self.required_aux)))
 
 
 def _build_aten_provider_policy() -> dict[str, tuple[ATenProviderIdentity, ...]]:
@@ -1033,7 +1037,12 @@ class QSALayerReadback:
         if self.kv_cache_dtype == "nvfp4":
             if not isinstance(self.quant_scale_rounding_id, str):
                 raise ValueError("nvfp4 QSA cache requires quant_scale_rounding_id string")
-            if self.scale_dtype != "e4m3fn" or self.scale_group_size != 16:
+            if (
+                self.scale_dtype != "e4m3fn"
+                or not isinstance(self.scale_group_size, int)
+                or isinstance(self.scale_group_size, bool)
+                or self.scale_group_size != 16
+            ):
                 raise ValueError("nvfp4 QSA cache requires scale_dtype e4m3fn and group size 16")
         else:
             if any(
@@ -1288,10 +1297,12 @@ class QSACacheReadback:
             first = layers[0]
             for field_name in _QSA_SUMMARY_FIELDS:
                 expected = getattr(first, field_name)
-                if getattr(self, field_name) != expected:
+                actual = getattr(self, field_name)
+                if type(actual) is not type(expected) or actual != expected:
                     raise ValueError(f"QSA summary {field_name} must equal uniform layer value")
                 for layer in layers[1:]:
-                    if getattr(layer, field_name) != expected:
+                    layer_value = getattr(layer, field_name)
+                    if type(layer_value) is not type(expected) or layer_value != expected:
                         raise ValueError("QSA cache layers must have uniform summaries")
             if self.kv_fp4 is not (self.kv_cache_dtype == "nvfp4"):
                 raise ValueError("QSA kv_fp4 must equal (kv_cache_dtype == 'nvfp4')")
@@ -1580,7 +1591,9 @@ class PLECacheReadback:
                 "storage_scale_group_size",
                 "frozen",
             ):
-                if getattr(self, field_name) != getattr(layer, field_name):
+                actual = getattr(self, field_name)
+                expected = getattr(layer, field_name)
+                if type(actual) is not type(expected) or actual != expected:
                     raise ValueError(f"PLE cache summary {field_name} must equal layer value")
         else:
             for field_name in (
@@ -1879,7 +1892,9 @@ class Qwen4OperatorEntry:
         ):
             raise ValueError(f"invalid operator callsite_scope: {self.callsite_scope!r}")
         object.__setattr__(
-            self, "auxiliary_evidence", _normalize_auxiliary_evidence(self.auxiliary_evidence)
+            self,
+            "auxiliary_evidence",
+            MappingProxyType(_normalize_auxiliary_evidence(self.auxiliary_evidence)),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -1912,6 +1927,14 @@ class Qwen4OperatorEntry:
             not isinstance(value, str) for value in aux_payload.values()
         ):
             raise ValueError("serialized auxiliary_evidence values must be strings")
+        for tuple_field in ("fallback_reasons", "prior_rejections"):
+            raw_tuple = payload[tuple_field]
+            if not isinstance(raw_tuple, (list, tuple)) or any(
+                not isinstance(item, str) for item in raw_tuple
+            ):
+                raise ValueError(f"serialized {tuple_field} must be a list of strings")
+        if not isinstance(payload["split_policy"], Mapping):
+            raise ValueError("serialized split_policy must be a mapping")
         return cls(
             requested_backend=payload["requested_backend"],
             actual_backend=payload["actual_backend"],
@@ -1922,8 +1945,8 @@ class Qwen4OperatorEntry:
             quant_scale_rounding_id=payload["quant_scale_rounding_id"],
             split_policy=SplitPolicyReadback.from_dict(payload["split_policy"]),
             fallback=payload["fallback"],
-            fallback_reasons=tuple(payload["fallback_reasons"]),
-            prior_rejections=tuple(payload["prior_rejections"]),
+            fallback_reasons=payload["fallback_reasons"],
+            prior_rejections=payload["prior_rejections"],
             production_ready=payload["production_ready"],
             reference_only=payload["reference_only"],
             layer_scope=payload["layer_scope"],
@@ -2000,7 +2023,7 @@ class Qwen4RuntimeProvenance:
     execution_side: str
     observed_phases: tuple[str, ...]
     operators: Mapping[str, Qwen4OperatorEntry]
-    provenance_sha256: str = ""
+    provenance_sha256: str | None = None
 
     def __post_init__(self) -> None:
         if self.schema != QWEN4_RUNTIME_PROVENANCE_SCHEMA:
@@ -2044,7 +2067,9 @@ class Qwen4RuntimeProvenance:
         object.__setattr__(
             self,
             "operators",
-            {key: normalized_operators[key] for key in sorted(normalized_operators)},
+            MappingProxyType(
+                {key: normalized_operators[key] for key in sorted(normalized_operators)}
+            ),
         )
         derived = derive_precision_summary(self.gdn_cache, self.qsa_cache, self.ple_cache)
         if self.precision != derived:
@@ -2062,10 +2087,10 @@ class Qwen4RuntimeProvenance:
             operators=self.operators,
         )
         computed = sha256_hex(body)
-        if not isinstance(self.provenance_sha256, str):
-            raise ValueError("provenance_sha256 must be a string")
-        if self.provenance_sha256 == "":
+        if self.provenance_sha256 is None:
             object.__setattr__(self, "provenance_sha256", computed)
+        elif not isinstance(self.provenance_sha256, str):
+            raise ValueError("provenance_sha256 must be a string")
         elif _HEX64_RE.fullmatch(self.provenance_sha256) is None:
             raise ValueError("provenance_sha256 must be 64 lowercase hex characters")
         elif self.provenance_sha256 != computed:
@@ -2088,6 +2113,7 @@ class Qwen4RuntimeProvenance:
         return body
 
     def fingerprint(self) -> str:
+        assert isinstance(self.provenance_sha256, str)
         return self.provenance_sha256
 
     @classmethod
@@ -3221,13 +3247,6 @@ def _validate_split_policy(
                     f"{base}.fallback_reasons",
                     "fallback_reasons must be empty when split fallback is false",
                 )
-            if entry.fallback:
-                _add_issue(
-                    issues,
-                    OPERATOR_SPLIT_MISMATCH,
-                    f"{base}.fallback",
-                    "entry fallback disagrees with split_policy.fallback false",
-                )
     else:
         if sp.actual_mode is None:
             _add_issue(
@@ -3451,13 +3470,6 @@ def _validate_split_policy(
                     OPERATOR_SPLIT_MISMATCH,
                     f"{base}.fallback_reasons",
                     "fallback_reasons must be empty when split fallback is false",
-                )
-            if entry.fallback:
-                _add_issue(
-                    issues,
-                    OPERATOR_SPLIT_MISMATCH,
-                    f"{base}.fallback",
-                    "entry fallback disagrees with split_policy.fallback false",
                 )
         if kind != "none" and not sp.fallback:
             if not isinstance(aux_plan, str) or not aux_plan:
@@ -3818,6 +3830,7 @@ def _validate_operator_entry(
     topology: RuntimeTopologyReadback,
     qsa_cache: QSACacheReadback,
     execution_side: str,
+    observed_phases: tuple[str, ...],
     issues: list[RuntimeProvenanceIssue],
 ) -> bool:
     """Validate static entry rules; return whether this entry carries fallback evidence."""
@@ -3896,12 +3909,21 @@ def _validate_operator_entry(
                 f"{op_path}.phase_scope",
                 "key @phase selector must match phase_scope=phase:<p>",
             )
-        if key_phase not in _role_allowed_phases(role):
+        if key_phase not in _role_allowed_phases(role) or key_phase not in observed_phases:
             _add_issue(
                 issues,
                 OPERATOR_PHASE_MISMATCH,
                 f"{op_path}.phase_scope",
-                "phase selector is not allowed for role",
+                "phase selector is not allowed for role/observed phases",
+            )
+    if entry.phase_scope.startswith("phase:"):
+        entry_phase = entry.phase_scope[len("phase:") :]
+        if entry_phase not in _role_allowed_phases(role) or entry_phase not in observed_phases:
+            _add_issue(
+                issues,
+                OPERATOR_PHASE_MISMATCH,
+                f"{op_path}.phase_scope",
+                "phase_scope is outside role allowed/observed phases",
             )
     if role in PHASE_SUFFIXED_ROLES and entry.phase_scope == "all":
         _add_issue(
@@ -4241,10 +4263,13 @@ def _validate_operator_entry(
             "chunked_prefill_attested",
             "captured_attention_phases",
         }
-        for aux_key in aux:
-            if aux_key.rsplit(".", 1)[-1] in phase_marker_tails or aux_key.startswith(
-                "dispatch.pcp_"
-            ):
+        for aux_key, aux_value in aux.items():
+            tail = aux_key.rsplit(".", 1)[-1]
+            if tail in phase_marker_tails or aux_key.startswith("dispatch.pcp_"):
+                if tail in ("prefill_request_count", "decode_request_count") and aux_value == "0":
+                    continue
+                if tail == "captured_attention_phases" and aux_value == "[]":
+                    continue
                 _add_issue(
                     issues,
                     OPERATOR_PHASE_MISMATCH,
@@ -4278,6 +4303,15 @@ def _validate_operator_entry(
                         f"{op_path}.auxiliary_evidence.dispatch.chunked_prefill_attested",
                         "prefill/chunked_prefill requires matching chunked attestation aux",
                     )
+            else:
+                chunked_value = aux.get("dispatch.chunked_prefill_attested")
+                if chunked_value is not None and chunked_value != "false":
+                    _add_issue(
+                        issues,
+                        OPERATOR_PHASE_MISMATCH,
+                        f"{op_path}.auxiliary_evidence.dispatch.chunked_prefill_attested",
+                        "decode cannot attest chunked prefill",
+                    )
         else:
             if "dispatch.attention_phase" in aux or "dispatch.chunked_prefill_attested" in aux:
                 _add_issue(
@@ -4301,6 +4335,28 @@ def _validate_operator_entry(
                 op_path,
                 "PCP auxiliary attestation is incomplete",
             )
+        else:
+            world_raw = aux["dispatch.pcp_cp_world_size"]
+            rank_raw = aux["dispatch.pcp_cp_rank"]
+            world_ok = re.fullmatch(r"[0-9]+", world_raw) is not None and int(world_raw) > 0
+            rank_ok = (
+                re.fullmatch(r"[0-9]+", rank_raw) is not None
+                and world_ok
+                and 0 <= int(rank_raw) < int(world_raw)
+            )
+            if (
+                not world_ok
+                or not rank_ok
+                or aux["dispatch.pcp_kv_storage"] != "token_sharded"
+                or aux["dispatch.pcp_attention_queries"] != "disjoint_cp_partitions"
+                or aux["dispatch.pcp_attention_merge"] != "rank_ordered_output_gather_no_reduction"
+            ):
+                _add_issue(
+                    issues,
+                    OPERATOR_PHASE_MISMATCH,
+                    op_path,
+                    "PCP auxiliary attestation has invalid metadata values",
+                )
     _validate_quant_recipe(entry, role=role, qsa_cache=qsa_cache, op_path=op_path, issues=issues)
     _validate_split_policy(entry, role=role, topology=topology, op_path=op_path, issues=issues)
     if entry.split_policy.fallback:
@@ -4338,14 +4394,13 @@ def _entry_phase_cells(
     else:
         expected_phases = tuple(observed_phases)
     if parsed["phase"] is not None:
-        phase_cells = {parsed["phase"]} if parsed["phase"] in expected_phases else set()
+        phase_cells = {parsed["phase"]}
     elif entry.phase_scope == "all":
         phase_cells = set(expected_phases)
     else:
         phase_cells = (
             {entry.phase_scope[len("phase:") :]}
             if entry.phase_scope.startswith("phase:")
-            and entry.phase_scope[len("phase:") :] in expected_phases
             else set()
         )
     callsites = _role_callsites(role)
@@ -4391,6 +4446,7 @@ def _validate_operators(
             topology=topology,
             qsa_cache=qsa_cache,
             execution_side=execution_side,
+            observed_phases=observed,
             issues=issues,
         ):
             has_fallback = True
@@ -5072,6 +5128,32 @@ def _extract_dispatch_target(
     return values[0] if values else None
 
 
+def _extract_recorded_requested_backend(provenance: Mapping[str, Any]) -> str | None:
+    values: list[tuple[str, str]] = []
+    for path in (
+        "requested_backend",
+        "execution.requested_backend",
+        "execution.operator.requested_backend",
+    ):
+        cur: Any = provenance
+        ok = True
+        for part in path.split("."):
+            if not isinstance(cur, Mapping) or part not in cur:
+                ok = False
+                break
+            cur = cur[part]
+        if not ok or cur is None:
+            continue
+        if not isinstance(cur, str) or not cur.strip():
+            raise ValueError(f"invalid source requested_backend at {path}: {cur!r}")
+        values.append((path, cur))
+    if not values:
+        return None
+    if len({value for _, value in values}) > 1:
+        raise ValueError("conflicting requested_backend fields in source provenance")
+    return values[0][1]
+
+
 def _extract_phase_attestation(
     provenance: Mapping[str, Any], *, phase_scope: str
 ) -> dict[str, str]:
@@ -5094,6 +5176,8 @@ def _extract_phase_attestation(
         if not isinstance(value, str):
             raise ValueError(f"{key} must be a string, got {value!r}")
         if value == "pcp":
+            if key == "attention_mode":
+                raise ValueError("unsupported attention_mode value 'pcp'")
             return "pcp"
         if value in ("prefill", "chunked_prefill", "decode"):
             return value
@@ -5116,10 +5200,10 @@ def _extract_phase_attestation(
             raise ValueError("mode provenance marker must be a string")
         if v == "mixed":
             raise ValueError("attention mode 'mixed' cannot be attributed to a phase")
-        if v == "decode":
-            mode_values.append("decode")
-        elif v in ("prefill", "chunked_prefill"):
+        if v in ("prefill", "decode", "chunked_prefill"):
             mode_values.append(v)
+        else:
+            raise ValueError(f"unknown mode provenance marker {v!r}")
     phase_candidates = set()
     if explicit_attention_phase is not None and explicit_attention_phase != "pcp":
         phase_candidates.add(explicit_attention_phase)
@@ -5365,11 +5449,7 @@ def operator_backend_from_dispatch_provenance(
         source = provenance_source
     else:
         source = _infer_dispatch_source(prov)
-    recorded_requested = prov.get("requested_backend")
-    if recorded_requested is not None and (
-        not isinstance(recorded_requested, str) or not recorded_requested.strip()
-    ):
-        raise ValueError("recorded requested_backend must be a non-empty string")
+    recorded_requested = _extract_recorded_requested_backend(prov)
     if requested_backend is None:
         if recorded_requested is None:
             raise ValueError("requested_backend is required")
@@ -5576,6 +5656,9 @@ def operator_backend_from_operator_readback(
         raise ValueError("schedule_id must be a non-empty string")
     if not isinstance(requested_backend, str) or not requested_backend.strip():
         raise ValueError("requested_backend must be a non-empty string")
+    recorded_requested = _extract_recorded_requested_backend(prov)
+    if recorded_requested is not None and recorded_requested != requested_backend:
+        raise ValueError("requested_backend must not overwrite recorded provenance value")
     acc = _resolve_accumulator(accumulator_dtype, role)
     split = _resolve_split_policy(split_policy, role)
     try:
@@ -5629,7 +5712,6 @@ def operator_backend_from_operator_readback(
     )
     if helper_injected:
         flat.pop("operator_readback.provenance.runtime_platform", None)
-    phase_aux = _extract_phase_attestation(prov, phase_scope=phase_scope)
     base_aux: dict[str, str] = {
         "operator_readback.actual_backend_source": actual_source,
         "operator_readback.actual_backend": actual,
@@ -5642,7 +5724,6 @@ def operator_backend_from_operator_readback(
         "operator_readback.execution_mode": readback.execution_mode,
         "operator_readback.platform_source": platform_source,
         **flat,
-        **phase_aux,
     }
     standard = (
         _detect_standard_attention(readback.backend_id)
@@ -5698,11 +5779,11 @@ def _default_cublaslt_probe() -> bool:
 def _default_sm90_probe() -> bool:
     try:
         from rl_engine.backends import extension
-    except Exception:
-        return False
-    marker = getattr(extension._C, "det_gemm_sm90_compiled", None)
-    try:
-        return bool(extension._EXT_AVAILABLE and callable(marker) and marker())
+
+        extension_c = getattr(extension, "_C", None)
+        marker = getattr(extension_c, "det_gemm_sm90_compiled", None)
+        ext_available = bool(getattr(extension, "_EXT_AVAILABLE", False))
+        return bool(ext_available and callable(marker) and marker())
     except Exception:
         return False
 
@@ -5723,11 +5804,9 @@ def _default_rocm_mfma_probe() -> bool:
         from rl_engine.ops.gemm import det_gemm as gemm
 
         backend = getattr(gemm, "det_gemm_backend", None)
-        if callable(backend):
-            return backend() == "triton_mfma"
+        return bool(callable(backend) and backend() == "triton_mfma")
     except Exception:
         return False
-    return True
 
 
 _MFMA_GEMM_CONTRACT_ID = "rlkernel.det_gemm.triton_mfma_rocm.v1"
