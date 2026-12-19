@@ -83,7 +83,7 @@ def _rstd_kernel(
 
 
 @triton.jit
-def _skinny_partial_kernel(
+def _skinny_partial_body(
     A,
     B,
     RSTD,
@@ -94,7 +94,7 @@ def _skinny_partial_kernel(
     CHUNK,
     sbk,
     sbr,
-    HALF: tl.constexpr,
+    HALF,
     NORM: tl.constexpr,
     S_HALF: tl.constexpr,
     R: tl.constexpr,
@@ -133,6 +133,40 @@ def _skinny_partial_kernel(
     tl.store(
         P + split.to(tl.int64) * T * R + rows[:, None] * R + rr[None, :], acc, mask=rmask[:, None]
     )
+
+
+@triton.jit
+def _skinny_partial_kernel(
+    A0,
+    A1,
+    B0,
+    B1,
+    RSTD,
+    P,
+    T,
+    H,
+    LDA,
+    CHUNK,
+    sbk0,
+    sbr0,
+    sbk1,
+    sbr1,
+    NORM: tl.constexpr,
+    S_HALF: tl.constexpr,
+    R: tl.constexpr,
+    BM: tl.constexpr,
+    BK: tl.constexpr,
+):
+    """Both halves in one launch: program_id(2) is the half, each runs the body of the
+    single-half kernel unchanged (the halves were two launches of the same grid)."""
+    if tl.program_id(2) == 0:
+        _skinny_partial_body(
+            A0, B0, RSTD, P, T, H, LDA, CHUNK, sbk0, sbr0, 0, NORM, S_HALF, R, BM, BK
+        )
+    else:
+        _skinny_partial_body(
+            A1, B1, RSTD, P, T, H, LDA, CHUNK, sbk1, sbr1, 1, NORM, S_HALF, R, BM, BK
+        )
 
 
 @triton.jit
@@ -368,28 +402,12 @@ def _skinny(a0, a1, lda, b0, b1, b_strides, rstd, tokens, hidden, norm: bool) ->
     splits = 2 * _K_SPLITS_PER_HALF
     chunk = triton.cdiv(triton.cdiv(hidden, _K_SPLITS_PER_HALF), _BK) * _BK
     partial = torch.empty((splits, tokens, RANK), device=a0.device, dtype=torch.float32)
-    grid = (triton.cdiv(tokens, _BM), _K_SPLITS_PER_HALF)
-    for half, (a, b, strides) in enumerate(((a0, b0, b_strides[:2]), (a1, b1, b_strides[2:]))):
-        _skinny_partial_kernel[grid](
-            a,
-            b,
-            rstd,
-            partial,
-            tokens,
-            hidden,
-            lda,
-            chunk,
-            *strides,
-            HALF=half,
-            NORM=norm,
-            S_HALF=_K_SPLITS_PER_HALF,
-            R=RANK,
-            BM=_BM,
-            BK=_BK,
-            num_warps=4,
-            num_stages=3,
-            **LAUNCH_OPTS,
-        )
+    grid = (triton.cdiv(tokens, _BM), _K_SPLITS_PER_HALF, 2)
+    _skinny_partial_kernel[grid](
+        a0, a1, b0, b1, rstd, partial, tokens, hidden, lda, chunk, *b_strides[:2], *b_strides[2:],
+        NORM=norm, S_HALF=_K_SPLITS_PER_HALF, R=RANK, BM=_BM, BK=_BK,
+        num_warps=4, num_stages=3, **LAUNCH_OPTS,
+    )  # fmt: skip
     out = torch.empty((tokens, RANK), device=a0.device, dtype=torch.bfloat16)
     _fold_kernel[(triton.cdiv(tokens, 32),)](
         partial, out, tokens, S=splits, R=RANK, BM=32, num_warps=4, **LAUNCH_OPTS
