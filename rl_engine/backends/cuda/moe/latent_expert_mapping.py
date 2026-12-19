@@ -56,8 +56,9 @@ if triton is not None:
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
         BLOCK_K: tl.constexpr,
+        FULL_TILES: tl.constexpr = False,
     ):
-        tile = tl.program_id(0).to(tl.int64)
+        tile = tl.program_id(0)
         n_tiles = tl.cdiv(n, BLOCK_N)
         # Reuse the same weight tiles across up to eight adjacent row tiles.
         group_m: tl.constexpr = 8
@@ -72,9 +73,16 @@ if triton is not None:
 
         accum = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
         for block in range(tl.cdiv(k, BLOCK_K)):
-            valid = tl.cast(block, tl.int64) * BLOCK_K + inner < k
-            lhs = tl.load(a_tile, (row[:, None] < m) & valid[None, :], other=0)
-            rhs = tl.load(b_tile, valid[:, None] & (col[None, :] < n), other=0)
+            # All K3.1 projections span full N and K tiles. Only arbitrary
+            # reduction lengths (e.g. dW) need the inner mask. Removing it
+            # lets the compiler pipeline vectorized loads on Hopper.
+            if FULL_TILES:
+                lhs = tl.load(a_tile, row[:, None] < m, other=0)
+                rhs = tl.load(b_tile)
+            else:
+                valid = tl.cast(block, tl.int64) * BLOCK_K + inner < k
+                lhs = tl.load(a_tile, (row[:, None] < m) & valid[None, :], other=0)
+                rhs = tl.load(b_tile, valid[:, None] & (col[None, :] < n), other=0)
             accum = tl.dot(lhs, rhs, accum, input_precision="ieee")
             a_tile += tl.full((), BLOCK_K, tl.int64) * stride_ak
             b_tile += tl.full((), BLOCK_K, tl.int64) * stride_bk
@@ -108,7 +116,18 @@ def matmul(a: Tensor, b: Tensor) -> Tensor:
         block_m, block_n, block_k = 64, 128, 64
         with torch.cuda.device(a.device):
             _gemm[(triton.cdiv(m, block_m) * triton.cdiv(n, block_n),)](
-                a, b, result, m, n, k, *a.stride(), *b.stride(), block_m, block_n, block_k
+                a,
+                b,
+                result,
+                m,
+                n,
+                k,
+                *a.stride(),
+                *b.stride(),
+                block_m,
+                block_n,
+                block_k,
+                FULL_TILES=k % block_k == 0 and n % block_n == 0,
             )
     return result
 
