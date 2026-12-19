@@ -3,6 +3,7 @@
 
 """Exercise the eager module interfaces without installing VeOmni or QW4-02."""
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -11,6 +12,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from rl_engine.validation.models.qwen4_veomni_trace import trace_veomni_forward
+from rl_engine.validation.models.qwen4_ws1_forward_chain import compare_forward_chains
 
 
 class HC(nn.Module):
@@ -152,6 +154,13 @@ def test_refuse_unsafe_profiles(case):
         trace_veomni_forward(**case)
 
 
+def test_check_declared_depth_before_running_decoder(case):
+    case["header"].num_layers = 40
+    with pytest.raises(ValueError, match="num_layers"):
+        trace_veomni_forward(**case)
+    assert not hasattr(case["text_model"], "history")
+
+
 def test_reject_changed_ple_dilation_and_placement(case):
     ple_layer = case["text_model"].layers[1]
     ple_layer.ple.conv1d.dilation = (1,)
@@ -160,3 +169,97 @@ def test_reject_changed_ple_dilation_and_placement(case):
     ple_layer.ple = None
     with pytest.raises(ValueError, match="placement"):
         trace_veomni_forward(**case)
+
+
+@pytest.fixture
+def upstream_case(case):
+    api = pytest.importorskip("rl_engine.runtime.provenance.qwen4_trace")
+    header = api.RuntimeProvenance(
+        checkpoint_revision="fixture",
+        weight_hash="a" * 64,
+        requested_backend="cpu",
+        actual_backend="cpu",
+        kernel_schedule_id="eager",
+        accumulator_dtype="float32",
+        quant_scale_rounding_id="fixture",
+        gdn_state_dtype="float32",
+        qsa_indexer_dtype="bfloat16",
+        ple_placement="cpu",
+        ple_dtype="bfloat16",
+        split_policy="single",
+        topology=api.Topology(1, 1, 1, 1, 1),
+        fallback_state=False,
+    )
+
+    def metadata(module, index, stage):
+        return dict(
+            kernel_id=type(module).__name__,
+            requested_backend="cpu",
+            actual_backend="cpu",
+            schedule_id="eager",
+            split_policy="single",
+            accumulation_dtype="float32",
+            weight_hash=header.weight_hash,
+            fallback_used=False,
+        )
+
+    case.update(api=api, header=header, metadata=metadata)
+    original, _ = trace_veomni_forward(**case)
+    return case, api.OperatorTrace.from_json(original.to_json())
+
+
+def test_qw4_02_one_bit_after_implementation_change(upstream_case):
+    case, reference = upstream_case
+
+    def relabel(trace):
+        # Change only deployment metadata on a copy of the CPU observations.
+        header = replace(trace.header, topology=replace(trace.header.topology, tp=2))
+        rows = tuple(
+            replace(r, requested_backend="other", actual_backend="other", kernel_id="other")
+            for r in trace.records
+        )
+        return replace(trace, header=header, records=rows)
+
+    assert compare_forward_chains(reference, relabel(reference), depth=4) is None
+
+    def flip_one_bit(module, args, output):
+        value, *rest = output
+        changed = value.contiguous().clone()
+        changed.view(torch.int32)[0, 1, 0].bitwise_xor_(1)
+        return changed, *rest
+
+    # The second HC visit has the same key as the first.
+    hc = case["text_model"].layers[0].mlp_hyper_connection
+    with hc.register_forward_hook(flip_one_bit):
+        changed, _ = trace_veomni_forward(**case)
+    assert reference.records[2].key == reference.records[4].key
+    diff = compare_forward_chains(reference, relabel(changed), depth=4)
+    assert (diff.category, diff.index, diff.key) == ("tensor", 4, reference.records[4].key)
+
+
+def test_qw4_02_policy_rejects_invalid_runs_before_drift(upstream_case):
+    _, ref = upstream_case
+    last = ref.records[-1]
+    for bad in (
+        replace(ref, header=replace(ref.header, fallback_state=True)),
+        replace(ref, header=replace(ref.header, actual_backend="other")),
+        replace(ref, records=(*ref.records[:-1], replace(last, fallback_used=True))),
+        replace(ref, records=(*ref.records[:-1], replace(last, actual_backend="other"))),
+    ):
+        for left, right in ((bad, bad), (ref, bad), (bad, ref)):
+            with pytest.raises(ValueError, match="fallback|backend"):
+                compare_forward_chains(left, right, depth=4)
+
+
+def test_qw4_02_qsa_state_is_compared_at_its_own_site(upstream_case):
+    _, ref = upstream_case
+    proj = ref.records[16]
+    scale = replace(proj, sublayer="qsa_kv_fp4", kv_fp4_scale_hash="b" * 64)
+    select = replace(proj, sublayer="qsa_block_select", qsa_selected_block_hash="c" * 64)
+
+    def insert(selection):
+        return replace(ref, records=(*ref.records[:16], scale, selection, *ref.records[16:]))
+
+    changed = replace(select, qsa_selected_block_hash="d" * 64)
+    diff = compare_forward_chains(insert(select), insert(changed), depth=4)
+    assert (diff.category, diff.index, diff.key) == ("state", 17, select.key)

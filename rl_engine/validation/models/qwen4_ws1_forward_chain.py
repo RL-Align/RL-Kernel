@@ -21,7 +21,16 @@ _STATE = (
     "ple_conv_state_hash",
     "route_replay_hash",
 )
-_IMPLEMENTATION = ("kernel_id", "schedule_id", "split_policy")
+# These fields describe how a run executed. The original traces retain them
+# for diagnosis. New header fields (e.g. a policy version) must match by default.
+_HEADER_ANNOTATIONS = {
+    "topology",
+    "ple_placement",
+    "requested_backend",
+    "actual_backend",
+    "kernel_schedule_id",
+    "split_policy",
+}
 _BOUNDARIES = {
     "token_embedding",
     "ple_conv",
@@ -113,38 +122,47 @@ def _coverage(records, boundaries, side):
         )
 
 
-def _check_backend(record, fallback, location):
-    if fallback or record.requested_backend != record.actual_backend:
-        raise ValueError(f"{location}: fallback or substituted backend")
+def check_trace_depth(header, depth: int) -> None:
+    """Bind a declared QW4-02 depth to the requested chain, including at capture."""
+    declared = getattr(header, "num_layers", depth)
+    if type(declared) is not int or declared != depth:
+        raise ValueError(f"trace num_layers={declared!r} does not match chain depth {depth}")
 
 
-def compare_forward_chains(reference, candidate, *, depth: int) -> ForwardDifference | None:
-    """Locate the first differing observation in two validated QW4-02 OperatorTraces.
+def compare_forward_chains(
+    reference, candidate, *, depth: int, api=None
+) -> ForwardDifference | None:
+    """Compare single-pass observations already in the same logical layout.
 
-    The caller supplies identical teacher-forced inputs and the requested depth.
-    Check coverage independently so two truncated runs cannot pass together.
-    Keep implementation changes visible without hiding a later numerical mismatch.
-    This diagnoses a single text forward pass, not release or logprob acceptance.
+    Pass the pinned QW4-02 module as api while #1002 is staged separately.
+    Policy violations raise even for identical traces. Implementation annotations
+    stay on the input traces and do not count as first differences.
     """
+    if api is None:
+        from rl_engine.runtime.provenance import qwen4_trace as api
+
     boundaries = forward_boundaries(depth)
+    # A later fallback must never be hidden by an earlier mismatch.
+    for trace in (reference, candidate):
+        api.assert_strict_provenance(trace)
+        check_trace_depth(trace.header, depth)
+
+    names = [field.name for field in fields(reference.header)]
+    if set(names) != {field.name for field in fields(candidate.header)}:
+        raise ValueError("cannot compare different QW4-02 header schemas")
+    for name in names:
+        if name in _HEADER_ANNOTATIONS:
+            continue
+        a, b = getattr(reference.header, name), getattr(candidate.header, name)
+        if a != b:
+            return ForwardDifference("provenance", name, a, b)
+
+    # Two identically truncated runs must not pass just because their keys match.
     gap = None
     for side, trace in (("reference", reference), ("candidate", candidate)):
-        _check_backend(trace.header, trace.header.fallback_state, side)
-        for index, row in enumerate(trace.records):
-            _check_backend(row, row.fallback_used, f"{side}.records[{index}]")
         failure = _coverage(trace.records, boundaries, side)
         if failure is not None and (gap is None or failure.index < gap.index):
             gap = failure
-
-    implementation = None
-    for field in fields(reference.header):
-        name = field.name
-        a, b = getattr(reference.header, name), getattr(candidate.header, name)
-        if a != b:
-            difference = ForwardDifference("provenance", name, a, b)
-            if name not in ("kernel_schedule_id", "split_policy"):
-                return difference
-            implementation = implementation or difference
 
     for i, (left, right) in enumerate(zip_longest(reference.records, candidate.records)):
         if gap is not None and i >= gap.index:
@@ -154,7 +172,7 @@ def compare_forward_chains(reference, candidate, *, depth: int) -> ForwardDiffer
         if key != other:
             return ForwardDifference("interface", "key", key, other, i, key or other)
 
-        for name in ("weight_hash", "accumulation_dtype", "actual_backend"):
+        for name in ("weight_hash", "accumulation_dtype"):
             a, b = getattr(left, name), getattr(right, name)
             if a != b:
                 return ForwardDifference("provenance", name, a, b, i, key)
@@ -168,10 +186,4 @@ def compare_forward_chains(reference, candidate, *, depth: int) -> ForwardDiffer
             return ForwardDifference(
                 category, "tensor_hash", left.tensor_hash, right.tensor_hash, i, key
             )
-        if implementation is None:
-            for name in _IMPLEMENTATION:
-                a, b = getattr(left, name), getattr(right, name)
-                if a != b:
-                    implementation = ForwardDifference("provenance", name, a, b, i, key)
-                    break
-    return gap or implementation
+    return gap

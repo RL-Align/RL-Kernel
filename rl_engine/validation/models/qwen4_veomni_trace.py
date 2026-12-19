@@ -13,6 +13,7 @@ import torch
 from rl_engine.models.qwen4.spec import LAYER_TYPES, OFFICIAL_FINGERPRINT
 from rl_engine.reference.logprob.logp import NativeLogpOp
 from rl_engine.validation.models.qwen4_ws1_forward_chain import (
+    check_trace_depth,
     forward_boundaries,
     record_activation,
 )
@@ -41,6 +42,7 @@ def trace_veomni_forward(api, text_model, lm_head, token_ids, *, header, metadat
     config = text_model.config
     depth = len(text_model.layers)
     required = forward_boundaries(depth)
+    check_trace_depth(header, depth)
     if config.num_hidden_layers != depth or tuple(config.layer_types) != LAYER_TYPES[:depth]:
         raise ValueError("decoder depth or layer types differ from the Qwen4 text schedule")
     if config.hc_count != OFFICIAL_FINGERPRINT["hc_count"]:

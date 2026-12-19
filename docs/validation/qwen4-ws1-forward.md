@@ -64,22 +64,48 @@ from rl_engine.validation.models.qwen4_ws1_forward_chain import compare_forward_
 
 reference = api.OperatorTrace.from_json(saved_trace)
 candidate = api.OperatorTrace(header, tuple(records))
-difference = compare_forward_chains(reference, candidate, depth=4)
+difference = compare_forward_chains(reference, candidate, depth=4, api=api)
 ```
 
 Keep the original reference while testing a changed provider. First reproduce
 the four-layer case, then repeat with `depth=40`. Report the visit index, key,
-expected value and actual value. A fallback or backend substitution raises
-`ValueError` even if it happened on both sides.
+expected value and actual value. Pass the same QW4-02 module used for capture.
+When installed at `rl_engine.runtime.provenance.qwen4_trace`, it is the default.
+
+Following the [QW4-02 review](https://github.com/RL-Align/RL-Kernel/pull/1002#issuecomment-7830473608),
+comparison separates policy checks from numerical differences.
+
+1. QW4-02's `assert_strict_provenance` checks each trace before comparing
+   values. A fallback or backend substitution raises `ValueError` even on
+   identical traces. The pinned validator checks the requested backend
+   against the actual backend. Site-specific permissions belong to QW4-02.
+2. The header schemas must agree. If present, `num_layers` must match the
+   requested depth and a weight version or policy step must match across runs.
+   The pinned schema at `a82b5b21` lacks these fields. Keep the weight version
+   with the input manifest and check it before comparing older traces.
+3. Deployment topology, PLE placement, kernel, schedule, split policy and
+   valid backend choices remain available on the original traces. A difference
+   in these annotations alone returns `None`. Compare the same logical tensors
+   and observation order even if the two deployments differ.
 
 | Result | Investigate |
 | --- | --- |
 | `input` | The captured prompt IDs differ. Replay the same sequence before comparing operators. |
 | `interface` | Missing, reordered or renamed observations, or a missing state field. Verify the adapter against the provider. |
-| `provenance` | Checkpoint, weights, numerical profile or execution metadata. A kernel rename alone remains visible but does not mask a later tensor change. |
+| `provenance` | Checkpoint, weights, version or numerical profile mismatch. Resolve it before interpreting tensor differences. |
 | `state` | The first differing cache, routing, selection or scale digest. Inspect that state before investigating later outputs. |
 | `tensor` | QW4-02 hashes cover dtype, shape and bits. Check the first two before attributing the change to arithmetic. |
-| `None` | All required boundaries and supplied observations agree for these inputs. |
+| `None` | All required boundaries, supplied tensor and state digests, and required provenance agree for these inputs. |
+
+### Alignment limits
+
+This locator compares whole observations in visit order. It reports an
+operator and a visit index, including repeated HC visits. A hash from a
+full forward pass cannot be compared directly with a sequence of hashes
+from chunked prefill or decode. QW4-02 owns canonical row hashing, shard
+assembly and alignment by request ID, logical token position and site.
+Use matching full passes until that API lands. Do not infer a token
+position from a visit index.
 
 An observation identifies the first visible difference. To find its cause,
 replay that operator on identical inputs and capture intermediate tensors.
@@ -127,3 +153,8 @@ Run the CPU contract tests from the repository root.
 python -m pytest -q tests/validation/models/test_qwen4_ws1_forward_chain.py \
     tests/validation/models/test_qwen4_veomni_trace.py
 ```
+
+The QW4-02 integration tests run when its module is available and otherwise
+skip. They round-trip a CPU trace, flip one bit at the second HC visit,
+check strict policy on identical invalid traces and compare QSA scale and
+block-selection digests at separate sites.
