@@ -25,25 +25,32 @@ class CanonicalRowOrder:
     @classmethod
     def from_keys(cls, keys: torch.Tensor, *, fixed_size: bool) -> CanonicalRowOrder:
         if fixed_size:
-            # Graph replay cannot resize tensors based on the current key values.
-            order = torch.arange(keys.shape[0], device=keys.device)
-        else:
-            order = torch.nonzero(keys[:, 0] >= 0, as_tuple=False).reshape(-1)
+            result, duplicate = cls.fixed_order(keys)
+            torch._assert_async(~duplicate, "duplicate active logical keys")
+            return result
+        active = torch.nonzero(keys[:, 0] >= 0, as_tuple=False).reshape(-1)
+        return cls(cls._sort(keys, active, padding_last=False))
+
+    @staticmethod
+    def _sort(keys: torch.Tensor, order: torch.Tensor, *, padding_last: bool) -> torch.Tensor:
         for column in range(keys.shape[1] - 1, -1, -1):
             values = keys[:, column].index_select(0, order)
-            if fixed_size and column == 0:
+            if padding_last and column == 0:
                 # Sort the first column as unsigned so every negative (padding)
                 # key follows even INT64_MAX, without reserving a sentinel.
                 values = values ^ torch.iinfo(values.dtype).min
             order = order.index_select(0, torch.argsort(values, stable=True))
-        if not fixed_size:
-            return cls(order)
+        return order
 
+    @classmethod
+    def fixed_order(cls, keys: torch.Tensor) -> tuple[CanonicalRowOrder, torch.Tensor]:
+        """Sort on device and expose the duplicate flag for synchronous or graph validation."""
+        indices = torch.arange(keys.shape[0], device=keys.device)
+        order = cls._sort(keys, indices, padding_last=True)
         ordered = keys.index_select(0, order)
         padding = ordered[:, 0] < 0
         duplicate = (ordered[1:] == ordered[:-1]).all(dim=1) & ~padding[1:]
-        torch._assert_async(~duplicate.any(), "duplicate active logical keys")
-        return cls(order, padding)
+        return cls(order, padding), duplicate.any()
 
     def select(self, rows: torch.Tensor) -> torch.Tensor:
         ordered = rows.index_select(0, self.indices)

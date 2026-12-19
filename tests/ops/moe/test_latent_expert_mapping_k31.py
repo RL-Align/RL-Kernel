@@ -5,9 +5,8 @@
 
 from __future__ import annotations
 
-import sys
 from dataclasses import asdict
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -28,7 +27,6 @@ from rl_engine.contracts.operators.latent_moe import (
     K31LatentMoEContract,
     LatentMoEContractError,
 )
-from rl_engine.ops import activation
 from rl_engine.ops.autograd.canonical_backward import CanonicalRowOrder, canonical_backward_session
 from rl_engine.ops.moe.latent_expert_mapping import (
     K31ExpertDispatchMap,
@@ -309,31 +307,34 @@ def test_ep_source_global_uniqueness_and_int64_roundtrip(device):
     _bits(torch.cat((last.route_weights, a.route_weights))[order], reconstructed.route_weights)
 
 
-def test_situ_fallback_and_dynamic_pr931_signature(monkeypatch):
+def test_situ_uses_only_shared_cuda_profile(monkeypatch):
     packed = torch.tensor([[-32, -1, -0.0, 3, 40, -1, 0.5, 60]], dtype=torch.bfloat16)
+
+    def unavailable(x, *, beta, linear_beta, impl):
+        assert x is packed and x.is_contiguous()
+        assert (beta, linear_beta, impl) == (4.0, 25.0, "cuda")
+        raise RuntimeError("missing shared SiTU")
+
+    monkeypatch.setattr(cuda, "_situ_glu", unavailable)
+    with pytest.raises(RuntimeError, match="missing shared SiTU"):
+        cuda.situ_glu(packed)
+    assert k31_latent_moe_provenance()["situ_glu"] == "situ-glu-cuda-v1"
+
+
+@pytest.mark.cuda_only
+@hopper
+def test_shared_situ_reference_and_grad():
+    packed = torch.tensor(
+        [[-32, -1, -0.0, 3, 40, -1, 0.5, 60]], dtype=torch.bfloat16, device="cuda"
+    )
     expected = reference_situ_glu(packed, dtype=torch.float32).bfloat16()
-    _bits(cuda.standalone_situ_glu(packed), expected)
     candidate = packed.detach().requires_grad_()
     golden = packed.double().requires_grad_()
-    (actual_grad,) = torch.autograd.grad(cuda.standalone_situ_glu(candidate).sum(), candidate)
+    out = cuda.situ_glu(candidate)
+    _bits(out, expected)
+    (actual_grad,) = torch.autograd.grad(out.sum(), candidate)
     (golden_grad,) = torch.autograd.grad(reference_situ_glu(golden).sum(), golden)
     torch.testing.assert_close(actual_grad, golden_grad.bfloat16(), atol=0.0, rtol=0.009)
-    registered = ModuleType("rl_engine.ops.activation.situ_glu")
-    calls = []
-
-    def real_signature(x, *, beta, linear_beta, routing_weights=None, impl="cuda"):
-        assert x is packed and x.is_contiguous()
-        calls.append((beta, linear_beta, routing_weights, impl))
-        return expected
-
-    monkeypatch.setattr(registered, "situ_glu", real_signature, raising=False)
-    monkeypatch.setitem(sys.modules, registered.__name__, registered)
-    monkeypatch.setattr(activation, "situ_glu", real_signature, raising=False)
-    _bits(cuda.situ_glu(packed), expected)
-    monkeypatch.delattr(activation, "situ_glu")
-    _bits(cuda.situ_glu(packed), expected)
-    assert calls == [(4.0, 25.0, None, "cuda")] * 2
-    assert k31_latent_moe_provenance()["situ_glu"] == "pr931_cuda"
 
 
 def test_final_add():
@@ -471,23 +472,39 @@ def test_rmsnorm_strict_and_hf_rounding():
     gamma = torch.full((LATENT_SIZE,), 1.015625, device=x.device, dtype=x.dtype)
     native, rstd = _C.rmsnorm_forward(x, gamma, RMS_NORM_EPS)
     result = cuda.rmsnorm(x, gamma, None)
-    strict = (x.float() * rstd[:, None] * gamma.float()).bfloat16()
-    _bits(result, native)
-    _bits(result, strict)
     hf = reference_rmsnorm(x, gamma, hf=True)
-    _accuracy(result, hf, gradient=False, kind="elementwise")
-    assert result[0, 0].item() == 0.640625
-    assert hf[0, 0].item() == 0.64453125
+    _bits(result, (x.float() * rstd[:, None]).bfloat16() * gamma)
+    _bits(result, hf)
+    assert native[0, 0].item() == 0.640625
+    assert result[0, 0].item() == 0.64453125
+    assert k31_latent_moe_provenance()["rmsnorm"] == "cuda_extension_bf16_cast_then_scale"
 
     gamma[0] = 32
     native, rstd = _C.rmsnorm_forward(x, gamma, RMS_NORM_EPS)
     result = cuda.rmsnorm(x, gamma, None)
-    hf = reference_rmsnorm(x, gamma, hf=True)
-    _bits(result, native)
-    _bits(result, (x.float() * rstd[:, None] * gamma.float()).bfloat16())
-    assert result[1, 0].view(torch.int16).item() == 4
-    assert hf[1, 0].view(torch.int16).item() == 0
-    _accuracy(result[1], hf[1], gradient=False, kind="elementwise")
+    _bits(result, reference_rmsnorm(x, gamma, hf=True))
+    assert native[1, 0].view(torch.int16).item() == 4
+    assert result[1, 0].view(torch.int16).item() == 0
+
+
+@pytest.mark.cuda_only
+@hopper
+def test_rmsnorm_bf16_product_vjp():
+    from rl_engine import _C
+
+    x, (gamma, _), _ = _inputs("norm_up", 7, trainable=True)
+    x.requires_grad_()
+    dy = torch.randn_like(x)
+    unit = torch.ones_like(gamma)
+    normalized, rstd = _C.rmsnorm_forward(x, unit, RMS_NORM_EPS)
+    out = cuda.rmsnorm(x, gamma, None)
+    dx, dg = torch.autograd.grad(out, (x, gamma), dy)
+    _bits(out, normalized * gamma)
+    _bits(dx, _C.rmsnorm_backward_dx(dy * gamma.detach(), x, unit, rstd))
+    expected = torch.zeros_like(gamma, dtype=torch.float32)
+    for row in (dy * normalized).float():
+        expected = expected + row
+    _bits(dg, expected.bfloat16())
 
 
 @pytest.mark.cuda_only
@@ -570,7 +587,7 @@ def test_session_fresh_transposes_and_distinct_packed_slices():
 @pytest.mark.parametrize("name", ["down", "norm_up", "situ"])
 def test_lazy_negative_views(name):
     if name == "situ":
-        op = cuda.standalone_situ_glu
+        op = cuda.situ_glu
         x = torch.randn(2, 1024, device="cuda", dtype=torch.bfloat16)
         weights = ()
         dy = torch.randn_like(x[:, :512])
@@ -737,17 +754,17 @@ def test_logical_keys_without_session_retain_graph(name):
 
 @pytest.mark.cuda_only
 @hopper
-def test_standalone_situ_pr931_witness_bits():
+def test_shared_situ_pr931_witness_bits():
     # Exact witness points where PyTorch eager tanh/sigmoid/div or Triton FTZ diverges from PR #931.
     packed_fwd = torch.tensor([[10.4375, 15.0]], device="cuda", dtype=torch.bfloat16)
-    out = cuda.standalone_situ_glu(packed_fwd)
+    out = cuda.situ_glu(packed_fwd)
     _bits(out, torch.tensor([[53.0]], device="cuda", dtype=torch.bfloat16))
 
     packed_bwd = torch.tensor(
         [[-9.9375, -27.125]], device="cuda", dtype=torch.bfloat16, requires_grad=True
     )
     dy = torch.tensor([[0.8515625]], device="cuda", dtype=torch.bfloat16)
-    (dx,) = torch.autograd.grad(cuda.standalone_situ_glu(packed_bwd), packed_bwd, dy)
+    (dx,) = torch.autograd.grad(cuda.situ_glu(packed_bwd), packed_bwd, dy)
     _bits(
         dx[:, 1:],
         torch.tensor([[-5.9604644775390625e-05]], device="cuda", dtype=torch.bfloat16),
@@ -755,14 +772,53 @@ def test_standalone_situ_pr931_witness_bits():
 
     # Subnormal / non-FTZ witnesses matching PR #931 CUDA bit-for-bit.
     sub_fwd = torch.tensor([[2.0**-7, 2.0**-126]], device="cuda", dtype=torch.bfloat16)
-    sub_out = cuda.standalone_situ_glu(sub_fwd)
+    sub_out = cuda.situ_glu(sub_fwd)
     assert sub_out.view(torch.int16).item() == 0x0001
 
     gate_0002 = torch.tensor([0x0002], device="cuda", dtype=torch.int16).view(torch.bfloat16)
     one = torch.ones((1,), device="cuda", dtype=torch.bfloat16)
     sub_bwd = torch.stack((gate_0002, one), dim=-1).requires_grad_()
-    (sub_dx,) = torch.autograd.grad(cuda.standalone_situ_glu(sub_bwd), sub_bwd, one.view(1, 1))
+    (sub_dx,) = torch.autograd.grad(cuda.situ_glu(sub_bwd), sub_bwd, one.view(1, 1))
     assert sub_dx[0, 1].view(torch.int16).item() == 0x0001
+
+
+@pytest.mark.cuda_only
+@hopper
+@pytest.mark.parametrize("layout", ["misaligned", "expanded", "negative"])
+def test_gather_backward_irregular_layouts(layout):
+    tokens = 3
+    ids = torch.arange(16, device="cuda").flip(0).repeat(tokens, 1)
+    plan = build_k31_expert_dispatch_map(ids, torch.ones_like(ids, dtype=torch.float32))
+    x = torch.zeros((tokens, LATENT_SIZE), device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    rows = plan.gather_latent(x)
+    if layout == "misaligned":
+        dy = torch.randn(rows.numel() + 1, device="cuda", dtype=x.dtype)[1:].view_as(rows)
+    elif layout == "expanded":
+        dy = x.new_full((), -0.0).expand_as(rows)
+    else:
+        dy = torch._neg_view(torch.randn_like(rows))
+    (dx,) = torch.autograd.grad(rows, x, dy)
+    ordered = dy[plan.output_slot.argsort()].view(tokens, 16, LATENT_SIZE)
+    ref = ordered[:, 0].float()
+    for slot in range(1, 16):
+        ref = ref + ordered[:, slot].float()
+    _bits(dx, ref.bfloat16())
+
+
+@pytest.mark.cuda_only
+@hopper
+def test_gather_backward_memory():
+    tokens = 512
+    ids = torch.arange(16, device="cuda").repeat(tokens, 1)
+    plan = build_k31_expert_dispatch_map(ids, torch.ones_like(ids, dtype=torch.float32))
+    x = torch.zeros((tokens, LATENT_SIZE), device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    rows = plan.gather_latent(x)
+    dy = torch.randn_like(rows)
+    baseline = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    (dx,) = torch.autograd.grad(rows, x, dy)
+    # Leave room for the inverse permutation and the allocator size classes.
+    assert torch.cuda.max_memory_allocated() - baseline < 3 * dx.nbytes
 
 
 def test_gather_latent_ep_backward_fail_closed_and_scatter_grad():
@@ -785,7 +841,7 @@ def test_gather_latent_ep_backward_fail_closed_and_scatter_grad():
 
 @pytest.mark.cuda_only
 @hopper
-def test_session_duplicate_check_linear_host_reads(monkeypatch):
+def test_session_duplicate_check_never_copies_keys_to_host(monkeypatch):
     x, weights, dy = _inputs("shared", 64, trainable=True)
     keys = torch.stack(
         (torch.zeros(64, device="cuda", dtype=torch.int64), torch.arange(64, device="cuda")),
@@ -810,8 +866,7 @@ def test_session_duplicate_check_linear_host_reads(monkeypatch):
         grads = torch.autograd.grad(outputs, weights, [dy[i : i + 1] for i in range(64)])
         session.validate_complete()
     assert all(grad is not None for grad in grads)
-    # 64 valid microbatches + 1 rejected duplicate check = 65 calls (O(N), not O(N^2) ~ 6112).
-    assert calls == 65
+    assert calls == 0
 
 
 @pytest.mark.cuda_only

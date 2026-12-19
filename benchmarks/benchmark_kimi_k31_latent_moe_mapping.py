@@ -51,7 +51,8 @@ def _native_mlp(x: Tensor, gate: Tensor, up: Tensor, down: Tensor) -> Tensor:
 
 
 def _native_norm_up(comb: Tensor, gamma: Tensor, weight: Tensor) -> Tensor:
-    return F.linear(reference_rmsnorm(comb, gamma, hf=True), weight)
+    normed = reference_rmsnorm(comb, gamma, hf=True).bfloat16()
+    return F.linear(normed, weight)
 
 
 def _native_dispatch(ids: Tensor, weights: Tensor) -> K31ExpertDispatchMap:
@@ -164,6 +165,7 @@ def main() -> None:
     ):
         parser.error("benchmark requires NVIDIA Hopper SM90")
 
+    args.json.parent.mkdir(parents=True, exist_ok=True)
     gen = torch.Generator(device="cuda").manual_seed(SEED)
     cases: list[dict[str, object]] = []
     result = {
@@ -182,6 +184,7 @@ def main() -> None:
             "samples": args.samples,
             "memory": "incremental torch.cuda.max_memory_allocated above resident inputs",
             "scope": "single-stream synchronized eager BF16 forward",
+            "activation": "FP32 SiTU to BF16, fused CUDA strict vs eager PyTorch native",
         },
         "strict_provenance": k31_latent_moe_provenance(),
         "cases": cases,

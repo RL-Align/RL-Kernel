@@ -27,11 +27,7 @@ from rl_engine.contracts.operators.latent_moe import (
     LatentMoEContractError,
     require_layer,
 )
-from rl_engine.ops.autograd.canonical_backward import (
-    CanonicalBackwardSession,
-    CanonicalRowOrder,
-    active_session,
-)
+from rl_engine.ops.autograd.canonical_backward import CanonicalRowOrder, active_session
 
 
 class _GatherLatent(torch.autograd.Function):
@@ -51,12 +47,14 @@ class _GatherLatent(torch.autograd.Function):
             return dy_rows.new_empty((0, LATENT_SIZE)), None, None, None
         if output_slot.numel() == 0:
             return dy_rows.new_zeros((num_tokens, LATENT_SIZE)), None, None, None
-        slot_grads = dy_rows.new_zeros((num_tokens * TOP_K, LATENT_SIZE), dtype=torch.float32)
-        slot_grads.index_copy_(0, output_slot.long(), dy_rows.float())
-        grid = slot_grads.view(num_tokens, TOP_K, LATENT_SIZE)
-        acc = grid[:, 0]
+        # EP=1 owns every slot exactly once. Only the inverse permutation
+        # needs materializing, even at long context length.
+        inv = output_slot.argsort().view(num_tokens, TOP_K)
+        if dy_rows.is_cuda and torch.version.hip is None:
+            return cuda.combine_slots(dy_rows, inv), None, None, None
+        acc = dy_rows.index_select(0, inv[:, 0]).float()
         for slot in range(1, TOP_K):
-            acc = acc + grid[:, slot]
+            acc = acc + dy_rows.index_select(0, inv[:, slot]).float()
         return acc.to(dy_rows.dtype), None, None, None
 
 
@@ -329,15 +327,6 @@ def _matrix_rows(x: Tensor, width: int, name: str) -> int:
     return x.shape[0]
 
 
-def _session_key_cache(
-    session: CanonicalBackwardSession,
-) -> dict[str, tuple[int, torch.device, set[tuple[int, ...]]]]:
-    return cast(
-        dict[str, tuple[int, torch.device, set[tuple[int, ...]]]],
-        session.__dict__.setdefault("_k31_seen_keys", {}),
-    )
-
-
 def _parameter_id(weight: Tensor, prefix: str, index: int) -> str:
     # A fresh transpose or packed slice creates a new Tensor on every call.
     # Keep distinct leaves independent even if they alias the same storage.
@@ -369,20 +358,12 @@ def _reductions(
         raise LatentMoEContractError("CUDA Graph capture requires logical_keys on the input device")
     keys = logical_keys.detach().to(device=x.device, dtype=torch.int64, copy=True)
     trainable = tuple(weight.requires_grad and torch.is_grad_enabled() for weight in weights)
-    unique: set[tuple[int, ...]] = set()
-    if not fixed_size:
-        active = [tuple(row) for row in keys.tolist() if row[0] >= 0]
-        unique = set(active)
-        if len(unique) != len(active):
-            raise LatentMoEContractError("duplicate active logical keys within a chunk")
-
-    if not any(trainable):
+    if session is None or not any(trainable):
+        order, duplicate = CanonicalRowOrder.fixed_order(keys)
         if fixed_size:
-            # Validate replay inputs even when there is no parameter VJP.
-            CanonicalRowOrder.from_keys(keys, fixed_size=True)
-        return (None,) * len(weights)
-    if session is None:
-        order = CanonicalRowOrder.from_keys(keys, fixed_size=fixed_size)
+            torch._assert_async(~duplicate, "duplicate active logical keys")
+        elif bool(duplicate):
+            raise LatentMoEContractError("duplicate active logical keys within a chunk")
         return tuple(
             cuda.ParameterReduction(None, None, None, order=order) if need else None
             for need in trainable
@@ -396,42 +377,40 @@ def _reductions(
         raise LatentMoEContractError("cannot register canonical rows after backward started")
     if session.__dict__.setdefault("_k31_fixed_size", fixed_size) != fixed_size:
         raise LatentMoEContractError("cannot mix captured and eager chunks in one session")
-    cache = _session_key_cache(session)
-    # Inspect cached per-parameter keys before mutating any state, so a rejected
-    # multi-weight call leaves all parameter registrations and caches intact.
-    pending_init: dict[str, tuple[int, torch.device, set[tuple[int, ...]]]] = {}
-    for parameter_id in ids:
-        if parameter_id is None:
-            continue
-        meta = cache.get(parameter_id)
-        if meta is None and not fixed_size:
-            entries = session.uses.get(parameter_id)
-            if entries:
-                seen = {
-                    tuple(row) for entry in entries for row in entry.keys.tolist() if row[0] >= 0
-                }
-                meta = (entries[0].keys.shape[1], entries[0].keys.device, seen)
-                pending_init[parameter_id] = meta
-        if meta is not None:
-            key_width, key_device, seen = meta
-            if key_width != keys.shape[1] or key_device != keys.device:
-                raise LatentMoEContractError(
-                    "logical key width and device must match across chunks"
-                )
-            if unique and not seen.isdisjoint(unique):
-                raise LatentMoEContractError("duplicate active logical keys across chunks")
 
-    cache.update(pending_init)
-    # Graph replay can change the padding pattern. Register every captured
-    # chunk and check the concatenated keys on-device in backward.
-    empty = not fixed_size and not unique
+    # Validate the entire call before registering any parameter. Gate/up/down
+    # commonly share the same sequence of key buffers, so check that sequence once.
+    histories: dict[tuple[int, ...], list[Tensor]] = {}
+    for parameter_id in ids:
+        if parameter_id is None or parameter_id not in session.uses:
+            continue
+        previous = [entry.keys for entry in session.uses[parameter_id]]
+        if previous[0].shape[1] != keys.shape[1] or previous[0].device != keys.device:
+            raise LatentMoEContractError("logical key width and device must match across chunks")
+        if not fixed_size:
+            histories[tuple(k.data_ptr() for k in previous)] = previous
+
+    empty = False
+    if not fixed_size:
+        # Only a scalar status crosses to the host. Eager mode raises before
+        # changing session state. Graph replay checks all keys in backward.
+        _, duplicate = CanonicalRowOrder.fixed_order(keys)
+        status = duplicate.int() | ((keys[:, 0] < 0).all().int() << 1)
+        for previous in histories.values():
+            _, repeated = CanonicalRowOrder.fixed_order(torch.cat([*previous, keys]))
+            status |= repeated.int() << 2
+        flags = int(status)
+        if flags & 1:
+            raise LatentMoEContractError("duplicate active logical keys within a chunk")
+        if flags & 4:
+            raise LatentMoEContractError("duplicate active logical keys across chunks")
+        empty = bool(flags & 2)
+
     results: list[cuda.ParameterReduction | None] = []
     for parameter_id in ids:
         if parameter_id is None:
             results.append(None)
             continue
-        entry = cache.setdefault(parameter_id, (keys.shape[1], keys.device, set()))
-        entry[2].update(unique)
         slot = None if empty else session.register(parameter_id, keys)
         results.append(
             cuda.ParameterReduction(
@@ -542,7 +521,7 @@ def k31_latent_moe_provenance() -> dict[str, str]:
     return {
         "platform": "cuda_sm90",
         "linear": "triton_sm90_fixed_tile_fp32_no_split_k",
-        "rmsnorm": "cuda_extension_scale_then_cast",
+        "rmsnorm": "cuda_extension_bf16_cast_then_scale",
         "situ_glu": cuda.situ_glu_backend(),
         "dispatch_order": "expert_asc,global_token_asc,slot_asc",
         "parameter_gradients": "canonical_backward_session_logical_key_order",
