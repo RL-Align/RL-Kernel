@@ -22,6 +22,8 @@ class OperatorSpec:
     gold_method: str
     candidate_paths: dict[str, str]
     grad_input_names: tuple[str, ...] = ()
+    grad_output_mode: str = "unit"
+    gold_grad_dtype: torch.dtype | None = None
 
 
 def _load_object(path: str) -> Any:
@@ -166,6 +168,35 @@ OP_SPECS = {
             "ascend": "rl_engine.kernels.ops.ascend.linear.embedding.AscendEmbeddingOp",
         },
         grad_input_names=("weight",),
+    ),
+    "bagel_latent_embed_io": OperatorSpec(
+        name="bagel_latent_embed_io",
+        op_class="reduction",
+        gold_path=(
+            "rl_engine.reference.model_specific.bagel.latent_embed_io.BagelLatentEmbedIOReference"
+        ),
+        gold_method="forward",
+        candidate_paths={
+            "cuda": (
+                "rl_engine.backends.cuda.model_specific.bagel.latent_embed_io."
+                "BagelLatentEmbedIOCudaOp"
+            ),
+            "cuda-sm90": (
+                "rl_engine.backends.cuda.model_specific.bagel.latent_embed_io."
+                "BagelLatentEmbedIOSm90Op"
+            ),
+        },
+        grad_input_names=(
+            "packed_latent",
+            "vae2llm_weight",
+            "vae2llm_bias",
+            "fc1_weight",
+            "fc1_bias",
+            "fc2_weight",
+            "fc2_bias",
+        ),
+        grad_output_mode="token_mean",
+        gold_grad_dtype=torch.float64,
     ),
     "lm_head": OperatorSpec(
         name="lm_head",
@@ -365,6 +396,8 @@ def make_operator_case(
         inputs=make_operator_inputs(args.op, args, dtype, device),
         gold_fn=gold_fn,
         grad_input_names=spec.grad_input_names,
+        grad_output_mode=spec.grad_output_mode,
+        gold_grad_dtype=spec.gold_grad_dtype,
     )
 
 
