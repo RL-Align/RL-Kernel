@@ -816,6 +816,7 @@ class GDNCacheReadback:
         missing = _optional_slots_tuple(self.missing_layer_ids, "missing_layer_ids")
         if missing is None:
             raise ValueError("missing_layer_ids must be a tuple")
+        missing = tuple(sorted(missing))
         expected_missing = tuple(sorted(OFFICIAL_GDN_IDS - set(ids)))
         expected_complete = set(ids) == OFFICIAL_GDN_IDS
         if missing != expected_missing or self.complete is not expected_complete:
@@ -1304,6 +1305,7 @@ class QSACacheReadback:
         missing = _optional_slots_tuple(self.missing_layer_ids, "missing_layer_ids")
         if missing is None:
             raise ValueError("missing_layer_ids must be a tuple")
+        missing = tuple(sorted(missing))
         expected_missing = tuple(sorted(OFFICIAL_QSA_IDS - set(ids)))
         expected_complete = set(ids) == OFFICIAL_QSA_IDS
         if missing != expected_missing or self.complete is not expected_complete:
@@ -1596,6 +1598,7 @@ class PLECacheReadback:
         missing = _optional_slots_tuple(self.missing_layer_ids, "missing_layer_ids")
         if missing is None:
             raise ValueError("missing_layer_ids must be a tuple")
+        missing = tuple(sorted(missing))
         expected_complete = PLE_LAYER_ID in ids
         expected_missing = () if expected_complete else (PLE_LAYER_ID,)
         if self.complete is not expected_complete or missing != expected_missing:
@@ -2871,7 +2874,7 @@ def _validate_qsa_cache(
                         issues,
                         PROFILE_UNSUPPORTED_V1,
                         f"{base}.kv_tensors[{obs_index}].dtype",
-                        "FP16/FP32 training_fp4_roundtrip dequantized tensors are unsupported in v1",
+                        "FP16/FP32 training_fp4_roundtrip dequantized tensors unsupported in v1",
                     )
         # Tensor observations metadata/device/contiguity checks.
         observations: list[tuple[str, TensorObservation]] = []
