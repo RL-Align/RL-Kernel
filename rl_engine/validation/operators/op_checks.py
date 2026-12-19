@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from typing import Any
@@ -575,6 +576,14 @@ def _compare_output(
     message: str = "",
     check_relative_l2: bool = False,
 ) -> OutputCheck:
+    # Exact comparison already rejects every nonzero error. Otherwise an
+    # absolute tolerance alone can hide an entire token-mean gradient.
+    if check_relative_l2 and not (atol == rtol == 0 or 0 < rtol < math.inf):
+        raise ValueError(
+            "token_mean gradient checks require a finite rtol > 0 "
+            "or exact comparison (atol=rtol=0)"
+        )
+
     if candidate.shape != gold.shape:
         return OutputCheck(
             output_index=output_index,

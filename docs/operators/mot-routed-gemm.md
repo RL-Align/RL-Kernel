@@ -86,6 +86,8 @@ Tests use fan-in scaled weights and token-mean loss gradients. For each nonzero
 reference gradient, the tests and operator checker additionally require
 `||candidate - reference||₂ / ||reference||₂ <= 0.02`. This catches missing
 gradients even when all entries are smaller than the absolute tolerance.
+Custom `token_mean` gradient tolerances require a finite positive `rtol`
+unless both `atol` and `rtol` are zero for exact comparison.
 An exact BF16 case checks both experts at 2048 tokens.
 
 The eager API validates the full partition on each call. The resulting device
