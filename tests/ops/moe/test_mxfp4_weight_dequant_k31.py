@@ -378,6 +378,19 @@ def _bits_digest(*values: torch.Tensor) -> str:
     ).hexdigest()
 
 
+@pytest.mark.parametrize("device", _DEVICES)
+def test_fingerprint_across_chunk_boundaries(device: str, monkeypatch: pytest.MonkeyPatch):
+    from rl_engine.contracts.operators import mxfp4_weight
+
+    monkeypatch.setattr(mxfp4_weight, "_FINGERPRINT_CHUNK_BYTES", 17)
+    packed = torch.arange(96, device=device, dtype=torch.uint8).view(2, 3, 16)
+    scales = torch.arange(6, device=device, dtype=torch.uint8).view(2, 3, 1)
+    vec = torch.arange(23, device=device, dtype=torch.float32)
+    handle = validate_k31_mxfp4_weight_pair(packed, scales)
+    assert handle.fingerprint == _bits_digest(packed, scales)
+    assert validate_finite_scale(vec).fingerprint == _bits_digest(vec)
+
+
 def test_clone_first_validates_and_hashes_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
     packed = torch.full((2, 16), 0x21, dtype=torch.uint8)
     scales = torch.full((2, 1), 127, dtype=torch.uint8)

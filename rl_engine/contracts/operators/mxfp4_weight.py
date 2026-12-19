@@ -243,7 +243,7 @@ def _check_dtype_shape(
 
 
 def _check_e8m0_values(scales: torch.Tensor) -> None:
-    if (scales == 255).any().item():
+    if scales.numel() and scales.amax().item() == 255:
         raise MXFP4ContractError("E8M0 NaN code 255 is not allowed")
 
 
@@ -252,10 +252,17 @@ def _check_finite_values(tensor: torch.Tensor, name: str) -> None:
         raise MXFP4ContractError(f"non-finite values in {name}")
 
 
+# A complete K3.1 W13 bank is over 9 GiB. Bound the host copy made at
+# checkpoint load without changing the byte sequence hashed by older handles.
+_FINGERPRINT_CHUNK_BYTES = 64 << 20
+
+
 def _fingerprint(*tensors: torch.Tensor) -> str:
     digest = hashlib.sha256()
     for tensor in tensors:
-        digest.update(tensor.detach().cpu().view(torch.uint8).numpy())
+        raw = tensor.detach().view(torch.uint8).reshape(-1)
+        for chunk in raw.split(_FINGERPRINT_CHUNK_BYTES):
+            digest.update(chunk.cpu().numpy())
     return digest.hexdigest()
 
 
