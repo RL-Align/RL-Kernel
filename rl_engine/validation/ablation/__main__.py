@@ -25,6 +25,14 @@ from rl_engine.validation.ablation.fixed_input import (
     FixedInputRecord,
     load_fixed_input,
 )
+from rl_engine.validation.ablation.matrix_config import load_ablation_matrix_config
+from rl_engine.validation.ablation.pareto import (
+    DEFAULT_QUALITY_METRIC,
+    QUALITY_METRICS,
+    build_pareto_report,
+    render_pareto_markdown,
+    write_pareto_report,
+)
 from rl_engine.validation.ablation.report import (
     DEFAULT_CLIP_EPSILON,
     DEFAULT_TIS_CAP,
@@ -220,7 +228,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="local HF checkpoint directory (required for --engine reference)",
     )
-    _add_matrix_filter_args(run_parser, default_granularity="group")
+    _add_matrix_filter_args(run_parser, default_granularity=None)
+    run_parser.add_argument(
+        "--matrix-config",
+        type=Path,
+        default=None,
+        help="path to an ablation matrix config JSON; mutually exclusive with "
+        "--granularity/--no-g5/--cases",
+    )
     run_parser.add_argument("--dtype", default="bfloat16", help="model execution dtype")
     run_parser.add_argument(
         "--gpu-memory-utilization",
@@ -281,6 +296,37 @@ def build_parser() -> argparse.ArgumentParser:
         help="TIS upper cap for tis_trunc_rate",
     )
 
+    pareto_parser = commands.add_parser(
+        "pareto", help="render the deterministic cost-quality Pareto frontier"
+    )
+    pareto_parser.add_argument("root", type=Path, help="artifact store root")
+    pareto_parser.add_argument("experiment_id", help="the fixed-input experiment id")
+    _add_matrix_filter_args(pareto_parser, default_granularity=None)
+    pareto_parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="write pareto_report.json and pareto_report.md here",
+    )
+    pareto_parser.add_argument(
+        "--clip-epsilon",
+        type=float,
+        default=DEFAULT_CLIP_EPSILON,
+        help="PPO clip epsilon for clip_rate",
+    )
+    pareto_parser.add_argument(
+        "--tis-cap",
+        type=float,
+        default=DEFAULT_TIS_CAP,
+        help="TIS upper cap for tis_trunc_rate",
+    )
+    pareto_parser.add_argument(
+        "--quality-metric",
+        choices=QUALITY_METRICS,
+        default=DEFAULT_QUALITY_METRIC,
+        help="quality axis minimized by the Pareto frontier",
+    )
+
     repro_parser = commands.add_parser(
         "reproducibility", help="compare two independent runs of the same matrix"
     )
@@ -318,6 +364,11 @@ def build_parser() -> argparse.ArgumentParser:
         "scores to exercise the mismatch path; a simulation, never a measurement",
     )
     return parser
+
+
+def _matrix_granularity(cases: Sequence[AblationCase]) -> str:
+    granularities = {case.selection.granularity for case in cases}
+    return next(iter(granularities)) if len(granularities) == 1 else "mixed"
 
 
 def _parse_case_ids(raw_cases: str) -> tuple[str, ...]:
@@ -500,14 +551,34 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     if args.command == "run":
+        matrix_cases: Optional[tuple[AblationCase, ...]] = None
+        if args.matrix_config is not None:
+            for flag_name, combined in (
+                ("--granularity", args.granularity is not None),
+                ("--no-g5", args.no_g5),
+                ("--cases", args.cases is not None),
+            ):
+                if combined:
+                    parser.error(f"--matrix-config cannot be combined with {flag_name}")
+            try:
+                matrix_cases = load_ablation_matrix_config(args.matrix_config)
+            except ValueError as exc:
+                parser.error(str(exc))
+        elif args.granularity is None:
+            args.granularity = "group"
         store = ArtifactStore(args.root)
         record = load_fixed_input(store, args.experiment_id)
-        cases = _resolve_cases_for_args(
-            args,
-            parser=parser,
-            stores=(store,),
-            experiment_id=args.experiment_id,
-        )
+        if matrix_cases is not None:
+            cases: Optional[tuple[AblationCase, ...]] = matrix_cases
+            granularity_label = _matrix_granularity(matrix_cases)
+        else:
+            cases = _resolve_cases_for_args(
+                args,
+                parser=parser,
+                stores=(store,),
+                experiment_id=args.experiment_id,
+            )
+            granularity_label = args.granularity
         rollout_scorer, training_scorer = _build_engine_scorers(args, record, parser=parser)
         results = run_matrix(
             store,
@@ -520,7 +591,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         summary = {
             "experiment_id": args.experiment_id,
             "engine": args.engine,
-            "granularity": args.granularity,
+            "granularity": granularity_label,
             "cases": [
                 {
                     "case_id": res.case.case_id,
@@ -563,6 +634,35 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             paths = write_report(report, args.output_dir)
             print(f"wrote {paths['json']} and {paths['markdown']}", file=sys.stderr)
         return 0
+
+    if args.command == "pareto":
+        try:
+            validate_report_thresholds(args.clip_epsilon, args.tis_cap)
+        except ValueError as exc:
+            parser.error(str(exc))
+        store = ArtifactStore(args.root)
+        cases = _resolve_cases_for_args(
+            args,
+            parser=parser,
+            stores=(store,),
+            experiment_id=args.experiment_id,
+        )
+        try:
+            report = build_matrix_report(
+                store,
+                args.experiment_id,
+                cases=cases,
+                clip_epsilon=args.clip_epsilon,
+                tis_cap=args.tis_cap,
+            )
+            pareto_report = build_pareto_report(report, quality_metric=args.quality_metric)
+        except (ValueError, AblationReportError) as exc:
+            parser.error(str(exc))
+        print(render_pareto_markdown(pareto_report))
+        if args.output_dir is not None:
+            paths = write_pareto_report(pareto_report, args.output_dir)
+            print(f"wrote {paths['json']} and {paths['markdown']}", file=sys.stderr)
+        return 0 if any(row.pareto_optimal is not None for row in pareto_report.rows) else 1
 
     if args.command == "reproducibility":
         store_a = ArtifactStore(args.root_a)
