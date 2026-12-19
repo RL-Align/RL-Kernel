@@ -167,7 +167,12 @@ class FrameworkOperatorIntegration:
                 f"{self.framework} {normalized} execution evidence did not use "
                 "the installed RL-Kernel operator"
             )
-        if execution_mode not in {"eager", "compiled_cuda_graph", "compiled_hip_graph"}:
+        if execution_mode not in {
+            "eager",
+            "compiled_cuda_graph",
+            "compiled_hip_graph",
+            "compiled_acl_graph",
+        }:
             raise ValueError(f"unknown execution mode {execution_mode!r}")
         backend_id = getattr(selected, "backend_id", None)
         if not isinstance(backend_id, str) or not backend_id.strip():

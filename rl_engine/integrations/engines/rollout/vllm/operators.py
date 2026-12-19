@@ -307,38 +307,17 @@ class VllmAttentionOperator:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Gather one request's paged K/V into dense [Hkv, S, D] (transitional B4)."""
 
-        if seq_len < 1:
-            raise RuntimeError("Ascend paged KV gather requires positive seq_len")
-        if key_cache.ndim != 4 or value_cache.ndim != 4:
-            raise RuntimeError(
-                "Ascend KV cache must be 4-D "
-                f"[blocks, ...], got K={tuple(key_cache.shape)} V={tuple(value_cache.shape)}"
-            )
-        if use_bnsd:
-            # [blocks, Hkv, block_size, D]
-            block_size = int(key_cache.size(2))
-            num_pages = (seq_len + block_size - 1) // block_size
-            pages = block_table_row[:num_pages].to(dtype=torch.long)
-            # [num_pages, Hkv, block_size, D] -> [Hkv, num_pages * block_size, D]
-            key = key_cache.index_select(0, pages).permute(1, 0, 2, 3).reshape(
-                key_cache.size(1), -1, key_cache.size(3)
-            )
-            value = value_cache.index_select(0, pages).permute(1, 0, 2, 3).reshape(
-                value_cache.size(1), -1, value_cache.size(3)
-            )
-        else:
-            # [blocks, block_size, Hkv, D]
-            block_size = int(key_cache.size(1))
-            num_pages = (seq_len + block_size - 1) // block_size
-            pages = block_table_row[:num_pages].to(dtype=torch.long)
-            key = key_cache.index_select(0, pages).reshape(-1, key_cache.size(2), key_cache.size(3))
-            value = value_cache.index_select(0, pages).reshape(
-                -1, value_cache.size(2), value_cache.size(3)
-            )
-            # [S_padded, Hkv, D] -> [Hkv, S_padded, D]
-            key = key.permute(1, 0, 2).contiguous()
-            value = value.permute(1, 0, 2).contiguous()
-        return key[:, :seq_len].contiguous(), value[:, :seq_len].contiguous()
+        from rl_engine.backends.ascend.attention.vllm_paged_dense import (
+            gather_ascend_paged_kv,
+        )
+
+        return gather_ascend_paged_kv(
+            key_cache,
+            value_cache,
+            block_table_row,
+            seq_len=seq_len,
+            use_bnsd=use_bnsd,
+        )
 
     def _npu_attention(
         self,
@@ -353,9 +332,14 @@ class VllmAttentionOperator:
         num_actual: int,
         tp_world: int,
     ) -> torch.Tensor:
-        """Approach B: Ascend reshape_and_cache, then transitional dense gather+op."""
+        """Approach B: Ascend reshape_and_cache, then graph-safe dense gather+op."""
 
         # No print()/logging here: this runs under ACL-graph / Dynamo fullgraph.
+        # Ensure the custom op is registered before the compiled region sees it.
+        from rl_engine.backends.ascend.attention import vllm_paged_dense as _ascend_attn_r
+
+        del _ascend_attn_r
+
         if tp_world != 1:
             raise RuntimeError(
                 "strict Ascend rollout Attention requires TP=1, "
@@ -380,7 +364,8 @@ class VllmAttentionOperator:
             )
             return output
 
-        # B6① — keep Ascend KV write; do not run FIA.
+        # B6① — keep Ascend KV write; do not run FIA. Remains outside the
+        # custom op because it is an Ascend AttentionImpl method.
         if key is not None and value is not None:
             reshape_and_cache = getattr(impl, "reshape_and_cache", None)
             if not callable(reshape_and_cache):
@@ -392,122 +377,76 @@ class VllmAttentionOperator:
             )
 
         key_cache, value_cache = self._ascend_kv_cache_views(kv_cache)
-        if key_cache.dtype != query.dtype or value_cache.dtype != query.dtype:
-            raise RuntimeError("strict Ascend Attention requires an unquantized KV cache")
-
         block_tables = self._metadata_tensor(
             attn_metadata, "block_tables", "block_table", "block_table_tensor"
         )
-        # Host ints only: .tolist() on NPU tensors syncs D2H and is forbidden
-        # under ACL-graph GLOBAL capture (EE1016 / aclrtMemcpy 107030).
-        starts = self._host_int_list(
+        # Pass the live CPU schedule tensors into the custom op. Materializing
+        # Python ints here would freeze capture-time lengths; ACL-graph replay
+        # reruns the custom-op body against the same tensor storage after vLLM
+        # refreshes seq_lens. Device .tolist() is forbidden under GLOBAL capture.
+        query_start_loc = self._host_cpu_schedule_tensor(
             attn_metadata,
             "_rlk_query_start_loc_cpu",
             "query_start_loc_cpu",
             "query_start_loc",
-            "query_start_loc_gpu",
-            list_attr=None,
         )
-        seq_lens = self._host_int_list(
+        seq_lens_cpu = self._host_cpu_schedule_tensor(
             attn_metadata,
             "_rlk_seq_lens_cpu",
             "seq_lens_cpu",
             "seq_lens",
-            "seq_lens_gpu",
             list_attr="seq_lens_list",
         )
-        if len(starts) < 2:
-            raise RuntimeError("Ascend query_start_loc must contain at least two entries")
-        request_count = len(starts) - 1
-        if len(seq_lens) < request_count:
-            raise RuntimeError(
-                "Ascend seq_lens shorter than query_start_loc request count: "
-                f"{len(seq_lens)} < {request_count}"
-            )
-        if block_tables.size(0) < request_count:
-            raise RuntimeError(
-                "Ascend block_tables shorter than request count: "
-                f"{block_tables.size(0)} < {request_count}"
-            )
-
         use_bnsd = bool(getattr(impl, "use_bnsd_kv_cache", False))
-        ascend_op = self._npu_attention_op()
         scale = float(getattr(impl, "scale", query.size(-1) ** -0.5))
-        output_heads = output.view(output.size(0), int(impl.num_heads), int(impl.head_size))
-        hq = int(impl.num_heads)
-        next_token = 0
-        for request_index in range(request_count):
-            q_start = int(starts[request_index])
-            q_end = int(starts[request_index + 1])
-            if q_end < q_start:
-                raise RuntimeError("Ascend query_start_loc is not non-decreasing")
-            query_len = q_end - q_start
-            if query_len == 0:
-                continue
-            if q_end > num_actual:
-                raise RuntimeError("Ascend query range exceeds num_actual_tokens")
-            if q_start != next_token:
-                raise RuntimeError(
-                    "Ascend query ranges must be contiguous from 0 without gaps "
-                    f"(expected start {next_token}, got {q_start})"
-                )
-            next_token = q_end
-            seq_len = int(seq_lens[request_index])
-            if seq_len < query_len:
-                raise RuntimeError(
-                    f"Ascend seq_lens[{request_index}]={seq_len} < query_len={query_len}"
-                )
-            key_dense, value_dense = self._gather_ascend_paged_kv(
-                key_cache,
-                value_cache,
-                block_tables[request_index],
-                seq_len=seq_len,
-                use_bnsd=use_bnsd,
-            )
-            # B5: packed [T,H,D] -> [1,H,S,D]
-            q_dense = query[q_start:q_end].transpose(0, 1).unsqueeze(0).contiguous()
-            k_dense = key_dense.unsqueeze(0)
-            v_dense = value_dense.unsqueeze(0)
-            if q_dense.size(1) != hq:
-                raise RuntimeError(
-                    f"Ascend query head count mismatch: got {q_dense.size(1)}, expected {hq}"
-                )
-            attn_out = ascend_op.forward(
-                q_dense,
-                k_dense,
-                v_dense,
-                causal=True,
-                scale=scale,
-                key_padding_mask=None,
-            )
-            # [1, Hq, Sq, D] -> [Sq, Hq, D]
-            output_heads[q_start:q_end].copy_(attn_out.squeeze(0).transpose(0, 1))
+        # Warm the singleton so the custom-op body does not construct/log under
+        # capture. Tests may inject ``_ascend_attention``; honour that handle.
+        from rl_engine.backends.ascend.attention import vllm_paged_dense as ascend_attn_r
 
-        if next_token != num_actual:
-            raise RuntimeError(
-                "Ascend attention did not cover every actual token: "
-                f"covered={next_token}, num_actual={num_actual}"
-            )
-
-        phase = "decode" if int(getattr(attn_metadata, "num_decodes", 0)) > 0 else "prefill"
-        self._record_phase_provenance(
-            phase,
-            {
-                "framework_layout": "vllm_ascend_paged_kv",
-                "materialization": (
-                    "ascend_reshape_and_cache_then_dense_gather_bhsd"
-                ),
-                "dense_kv_materialized": True,
-                "tp_world_size": tp_world,
-                "runtime_platform": "npu",
-                "triton_used": False,
-                "actual_backend": ASCEND_ATTENTION_BACKEND_ID,
-                "operator": ASCEND_ATTENTION_BACKEND_ID,
-                "request_count": request_count,
-                "num_actual_tokens": num_actual,
-                "fallback": False,
-            },
+        ascend_attn_r._ATTENTION_OP = (
+            self._ascend_attention
+            if self._ascend_attention is not None
+            else self._npu_attention_op()
         )
+
+        torch.ops.rl_kernel.ascend_vllm_attention_r(
+            query,
+            key_cache,
+            value_cache,
+            block_tables,
+            query_start_loc,
+            seq_lens_cpu,
+            output,
+            int(num_actual),
+            int(impl.num_heads),
+            int(impl.head_size),
+            scale,
+            use_bnsd,
+        )
+
+        if not torch._dynamo.is_compiling():
+            phase = (
+                "decode" if int(getattr(attn_metadata, "num_decodes", 0)) > 0 else "prefill"
+            )
+            self._record_phase_provenance(
+                phase,
+                {
+                    "framework_layout": "vllm_ascend_paged_kv",
+                    "materialization": (
+                        "ascend_reshape_and_cache_then_dense_gather_bhsd"
+                    ),
+                    "dense_kv_materialized": True,
+                    "tp_world_size": tp_world,
+                    "runtime_platform": "npu",
+                    "triton_used": False,
+                    "actual_backend": ASCEND_ATTENTION_BACKEND_ID,
+                    "operator": ASCEND_ATTENTION_BACKEND_ID,
+                    "request_count": max(0, int(query_start_loc.numel()) - 1),
+                    "num_actual_tokens": num_actual,
+                    "fallback": False,
+                    "graph_entry": "rl_kernel::ascend_vllm_attention_r",
+                },
+            )
         return output
 
     def warmup_rocm_decode(self, impl: Any, *, dtype: torch.dtype) -> None:
@@ -671,6 +610,47 @@ class VllmAttentionOperator:
             if value.device.type != "cpu":
                 continue
             return [int(item) for item in value.tolist()]
+
+        missing = list(names)
+        if list_attr is not None:
+            missing = [list_attr, *missing]
+        raise RuntimeError(
+            "Ascend Attention needs host-side schedule metadata for ACL-graph "
+            f"(looked for {'/'.join(missing)}); device .tolist() is forbidden "
+            "during GLOBAL capture"
+        )
+
+    @staticmethod
+    def _host_cpu_schedule_tensor(
+        metadata: Any,
+        *names: str,
+        list_attr: str | None = None,
+    ) -> torch.Tensor:
+        """Return the live CPU schedule tensor for ACL-graph replay.
+
+        Prefer the metadata CPU tensor so replay reads lengths that vLLM
+        refreshes in place. A tensor built from Python ints would keep the
+        capture-time schedule.
+        """
+
+        for name in names:
+            value = getattr(metadata, name, None)
+            if isinstance(value, torch.Tensor) and value.device.type == "cpu":
+                return value.reshape(-1)
+
+        if list_attr is not None:
+            listed = getattr(metadata, list_attr, None)
+            if isinstance(listed, (list, tuple)) and listed:
+                return torch.tensor(
+                    [int(value) for value in listed], dtype=torch.int64, device="cpu"
+                )
+
+        for name in names:
+            value = getattr(metadata, name, None)
+            if isinstance(value, (list, tuple)) and value:
+                return torch.tensor(
+                    [int(item) for item in value], dtype=torch.int64, device="cpu"
+                )
 
         missing = list(names)
         if list_attr is not None:
@@ -1891,9 +1871,11 @@ class VllmLogpOperator:
         if sampling_temperature is None:
             sampling_temperature = 1.0
         support_temperature = sampling_temperature
-        if runtime_platform == "cuda":
-            # CUDA supports greedy sampling here. ROCm/NPU keep the framework
-            # temperature; do not launch unused CUDA preprocessing on them.
+        if runtime_platform in {"cuda", "npu"}:
+            # Greedy requests carry temperature 0. Score them at 1.0 so
+            # from_local_logits does not reject a non-positive temperature.
+            # ROCm keeps the framework temperature and does not launch unused
+            # CUDA preprocessing.
             if isinstance(sampling_temperature, torch.Tensor):
                 sampling_temperature = torch.where(
                     sampling_temperature < 1e-5, 1.0, sampling_temperature

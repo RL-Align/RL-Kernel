@@ -4,7 +4,8 @@
 
 Rollout transitional path (TP=1 / CP=1): separate gate/up linears, then
 ``SwiGLUAscendOp``, then down projection. No packed SwiGLU kernel and no
-TP collective yet — ACL-graph custom-op observer wiring is deferred.
+TP collective yet. The packed inference entry is a registered custom op so
+vLLM's Dynamo capture can hold it as a single node.
 """
 
 from __future__ import annotations
@@ -17,18 +18,22 @@ from torch import Tensor
 
 BACKEND_ID = "rlkernel.ffn.qwen3.deterministic.v1"
 
+_PACKED_INFERENCE_OBSERVERS: list[Callable[[], None]] = []
+
 
 def register_packed_inference_observer(callback: Callable[[], None]) -> None:
-    """Accept the CUDA/ROCm-style observer without arming it on Ascend yet.
-
-    Ascend rollout FFN does not yet register an ACL-graph-safe custom op, so
-    there is no graph-captured execution point to notify. Returning here keeps
-    ``_patch_qwen_ffn`` installable on NPU without failing closed on the
-    observer. Wire a real callback when the ACL-graph custom op lands.
-    """
+    """Arm one execution callback for the graph-captured rollout custom op."""
 
     if not callable(callback):
         raise TypeError("packed inference observer must be callable")
+    _PACKED_INFERENCE_OBSERVERS.append(callback)
+
+
+def _notify_packed_inference_observers() -> None:
+    callbacks = tuple(_PACKED_INFERENCE_OBSERVERS)
+    _PACKED_INFERENCE_OBSERVERS.clear()
+    for callback in callbacks:
+        callback()
 
 
 def _split_gate_up(weight: Tensor, name: str) -> tuple[Tensor, Tensor]:
@@ -84,16 +89,26 @@ def _tp_world_size(tp_group: Any) -> int:
     return int(dist.get_world_size(group=tp_group))
 
 
-def _gemm() -> Any:
-    from rl_engine.backends.ascend.gemm.det_gemm import DetGemmAscendOp
+_GEMM: Any | None = None
+_SWIGLU: Any | None = None
 
-    return DetGemmAscendOp()
+
+def _gemm() -> Any:
+    global _GEMM
+    if _GEMM is None:
+        from rl_engine.backends.ascend.gemm.det_gemm import DetGemmAscendOp
+
+        _GEMM = DetGemmAscendOp()
+    return _GEMM
 
 
 def _swiglu() -> Any:
-    from rl_engine.backends.ascend.activation.swiglu import SwiGLUAscendOp
+    global _SWIGLU
+    if _SWIGLU is None:
+        from rl_engine.backends.ascend.activation.swiglu import SwiGLUAscendOp
 
-    return SwiGLUAscendOp()
+        _SWIGLU = SwiGLUAscendOp()
+    return _SWIGLU
 
 
 def qwen3_ffn(
@@ -140,6 +155,45 @@ def qwen3_ffn(
     return output.reshape(*input_shape[:-1], down_weight.shape[0])
 
 
+@torch.library.custom_op("rl_kernel::qwen3_ffn_packed_inference_ascend", mutates_args=())
+def _qwen3_ffn_packed_inference_ascend(
+    rmsnorm_output: Tensor,
+    fused_gate_up_weight: Tensor,
+    down_weight: Tensor,
+) -> Tensor:
+    """Run the strict rollout FFN as one node vLLM's compiled graph can hold.
+
+    The gate/up GEMMs, SwiGLU and down GEMM all bottom out in ``_C_npu``
+    pybind entry points, which Dynamo refuses to trace. vLLM compiles the Qwen3
+    decoder layer without allowing graph breaks, so the whole FFN enters the
+    graph through this registered op. Arithmetic is unchanged.
+    """
+
+    _notify_packed_inference_observers()
+    gate, up = _split_gate_up(fused_gate_up_weight, "fused_gate_up_weight")
+    return qwen3_ffn(
+        rmsnorm_output,
+        gate,
+        up,
+        down_weight,
+        fused_gate_up_weight=None,
+        tp_group=None,
+        cp_group=None,
+        sequence_parallel=False,
+        deterministic=True,
+    )
+
+
+@_qwen3_ffn_packed_inference_ascend.register_fake
+def _qwen3_ffn_packed_inference_ascend_fake(
+    rmsnorm_output: Tensor,
+    fused_gate_up_weight: Tensor,
+    down_weight: Tensor,
+) -> Tensor:
+    del fused_gate_up_weight
+    return rmsnorm_output.new_empty((*rmsnorm_output.shape[:-1], down_weight.shape[0]))
+
+
 def qwen3_ffn_packed_inference(
     rmsnorm_output: Tensor,
     fused_gate_up_weight: Tensor,
@@ -156,17 +210,10 @@ def qwen3_ffn_packed_inference(
         raise RuntimeError(
             f"strict Ascend packed FFN requires TP=1, got TP={tp_world_size}"
         )
-    gate, up = _split_gate_up(fused_gate_up_weight, "fused_gate_up_weight")
-    return qwen3_ffn(
+    return torch.ops.rl_kernel.qwen3_ffn_packed_inference_ascend(
         rmsnorm_output,
-        gate,
-        up,
+        fused_gate_up_weight,
         down_weight,
-        fused_gate_up_weight=None,
-        tp_group=None,
-        cp_group=None,
-        sequence_parallel=False,
-        deterministic=True,
     )
 
 

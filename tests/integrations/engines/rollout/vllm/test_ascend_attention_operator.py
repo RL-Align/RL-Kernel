@@ -153,6 +153,77 @@ def test_host_int_list_prefers_cpu_and_rejects_device_only():
         )
 
 
+def test_npu_attention_reads_refreshed_cpu_seq_lens(monkeypatch):
+    monkeypatch.setattr(vllm_operators, "_npu_available", lambda: True)
+    monkeypatch.setattr(vllm_operators, "_vllm_tp_coordinates", lambda: (1, 0, None))
+    monkeypatch.setattr(
+        vllm_operators,
+        "_require_attention_accelerator",
+        lambda tensor: "npu",
+    )
+
+    seen_seq_lens = []
+
+    class Impl:
+        num_heads = 4
+        num_kv_heads = 2
+        head_size = 8
+        scale = 0.1
+        use_bnsd_kv_cache = False
+
+        def reshape_and_cache(self, query, key, value, kv_cache, attn_metadata, output):
+            return query, key, value, output
+
+    class AscendOp:
+        def forward(self, q, k, v, *, causal=True, scale=None, key_padding_mask=None):
+            seen_seq_lens.append(int(k.size(2)))
+            return torch.zeros_like(q)
+
+    operator = VllmAttentionOperator()
+    operator._ascend_attention = AscendOp()
+    key_cache = torch.zeros(2, 4, 2, 8, dtype=torch.bfloat16)
+    value_cache = torch.zeros_like(key_cache)
+    query = torch.randn(1, 4, 8, dtype=torch.bfloat16)
+    key = torch.randn(1, 2, 8, dtype=torch.bfloat16)
+    value = torch.randn(1, 2, 8, dtype=torch.bfloat16)
+    output = torch.zeros(1, 32, dtype=torch.bfloat16)
+    seq_lens = torch.tensor([2], dtype=torch.int32)
+    attn_metadata = SimpleNamespace(
+        num_actual_tokens=1,
+        num_decodes=1,
+        query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
+        _rlk_query_start_loc_cpu=torch.tensor([0, 1], dtype=torch.int32),
+        _rlk_seq_lens_cpu=seq_lens,
+        seq_lens_list=[2],
+        block_tables=torch.tensor([[0, 1]], dtype=torch.int32),
+    )
+
+    operator(
+        Impl(),
+        layer=SimpleNamespace(),
+        query=query,
+        key=key,
+        value=value,
+        kv_cache=(key_cache, value_cache),
+        attn_metadata=attn_metadata,
+        output=output,
+    )
+    seq_lens[0] = 5
+    attn_metadata.seq_lens_list = [2]
+    operator(
+        Impl(),
+        layer=SimpleNamespace(),
+        query=query,
+        key=key,
+        value=value,
+        kv_cache=(key_cache, value_cache),
+        attn_metadata=attn_metadata,
+        output=output,
+    )
+
+    assert seen_seq_lens == [2, 5]
+
+
 def test_npu_attention_rejects_tp_greater_than_one(monkeypatch):
     monkeypatch.setattr(vllm_operators, "_npu_available", lambda: True)
     monkeypatch.setattr(

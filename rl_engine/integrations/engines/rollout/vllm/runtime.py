@@ -638,6 +638,41 @@ def configure_vllm_environment(plan: IntegrationPlan, *, readback_dir: str | Non
             )
 
 
+def _resolve_lm_head_classes() -> tuple[type[Any], ...]:
+    """Return every LM-head class whose ``__init__`` the engine actually runs.
+
+    vLLM-Ascend registers ``AscendParallelLMHead`` in place of upstream
+    ``ParallelLMHead``, and its ``__init__`` calls
+    ``AscendVocabParallelEmbedding.__init__`` directly instead of
+    ``super().__init__``. Patching only the upstream base would leave the
+    Megatron padded-vocab contract silently unapplied while strict LogP still
+    assumed it, so the Ascend entry point must be patched as its own class.
+    ``AscendParallelLMHead310`` chains through ``super().__init__`` and is
+    therefore already covered by the base Ascend class.
+    """
+
+    from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+
+    classes: list[type[Any]] = [ParallelLMHead]
+    if not (_rollout_platform() == "npu" or _npu_available()):
+        return tuple(classes)
+    try:
+        from vllm_ascend.ops.vocab_parallel_embedding import AscendParallelLMHead
+    except ImportError as exc:
+        raise RuntimeError(
+            "strict rollout linear_logp on NPU requires vllm_ascend's "
+            "AscendParallelLMHead; without it the Megatron padded-vocab "
+            "contract cannot be applied to the LM-head the engine builds"
+        ) from exc
+    # vLLM keeps the upstream symbol and swaps the instance in CustomOp.__new__,
+    # so the two names are normally distinct classes. Only a subclass that
+    # bypasses ParallelLMHead.__init__ needs its own patch; one that chains into
+    # the base is already covered.
+    if AscendParallelLMHead is not ParallelLMHead and "__init__" in vars(AscendParallelLMHead):
+        classes.append(AscendParallelLMHead)
+    return tuple(classes)
+
+
 def _patch_qwen_lm_head_padding() -> None:
     """Make vLLM's TP LM-head partition identical to Megatron's padded layout."""
 
@@ -646,7 +681,10 @@ def _patch_qwen_lm_head_padding() -> None:
         VocabParallelEmbedding,
     )
 
-    if hasattr(ParallelLMHead, _PATCH_MARKER):
+    # A subclass inherits the base marker, so membership must be checked on the
+    # class' own namespace or the OOT Ascend head would look already patched.
+    pending = [cls for cls in _resolve_lm_head_classes() if _PATCH_MARKER not in vars(cls)]
+    if not pending:
         return
     real_vocab = int(os.environ["RL_KERNEL_VLLM_REAL_VOCAB_SIZE"])
     padded_vocab = int(os.environ["RL_KERNEL_VLLM_PADDED_VOCAB_SIZE"])
@@ -657,7 +695,6 @@ def _patch_qwen_lm_head_padding() -> None:
     # vLLM rounds to a multiple, rather than adding this many rows. The
     # already padded canonical size must remain unchanged for every TP.
     padding_size = padded_vocab
-    original = ParallelLMHead.__init__
     original_weight_loader = VocabParallelEmbedding.weight_loader
     original_tie_weights = getattr(ParallelLMHead, "tie_weights", None)
 
@@ -691,28 +728,40 @@ def _patch_qwen_lm_head_padding() -> None:
         original_weight_loader(instance, param, loaded_weight)
         _mark_lm_head_weight_cache_refreshable(param)
 
-    def wrapped(instance: Any, *args: Any, **kwargs: Any) -> None:
-        if args:
-            args = (padded_vocab, *args[1:])
-        else:
-            kwargs["num_embeddings"] = padded_vocab
-        # vLLM normally stores original-vocab and added-vocab rows as separate
-        # segments. Strict R/R needs Megatron's single contiguous padded vocab.
-        kwargs["org_num_embeddings"] = padded_vocab
-        kwargs["padding_size"] = padding_size
-        original(instance, *args, **kwargs)
-        instance._rl_kernel_real_vocab_size = real_vocab
-        setattr(instance, _STRICT_PROJECTION_MARKER, "lm_head")
-        if (
-            int(getattr(instance, "org_vocab_size", -1)) != padded_vocab
-            or int(getattr(instance, "num_embeddings_padded", -1)) != padded_vocab
-        ):
-            raise RuntimeError(
-                "strict rollout LM-head padding did not produce the Megatron "
-                f"padded vocab layout {padded_vocab}"
-            )
+    def make_wrapped(original: Any) -> Any:
+        def wrapped(instance: Any, *args: Any, **kwargs: Any) -> None:
+            if args:
+                args = (padded_vocab, *args[1:])
+            else:
+                kwargs["num_embeddings"] = padded_vocab
+            # ``org_num_embeddings`` and ``padding_size`` are arguments 5 and 6
+            # of every LM-head signature here. Rewriting them by keyword while
+            # the caller passed them positionally would raise an opaque
+            # duplicate-argument TypeError, so reject that shape explicitly.
+            if len(args) > 4:
+                raise RuntimeError(
+                    "strict rollout LM-head padding cannot rewrite a positional "
+                    "vocab contract; expected org_num_embeddings / padding_size "
+                    "to be passed by keyword"
+                )
+            # vLLM normally stores original-vocab and added-vocab rows as separate
+            # segments. Strict R/R needs Megatron's single contiguous padded vocab.
+            kwargs["org_num_embeddings"] = padded_vocab
+            kwargs["padding_size"] = padding_size
+            original(instance, *args, **kwargs)
+            instance._rl_kernel_real_vocab_size = real_vocab
+            setattr(instance, _STRICT_PROJECTION_MARKER, "lm_head")
+            if (
+                int(getattr(instance, "org_vocab_size", -1)) != padded_vocab
+                or int(getattr(instance, "num_embeddings_padded", -1)) != padded_vocab
+            ):
+                raise RuntimeError(
+                    "strict rollout LM-head padding did not produce the Megatron "
+                    f"padded vocab layout {padded_vocab}"
+                )
 
-    setattr(ParallelLMHead, _PATCH_MARKER, original)
+        return wrapped
+
     if callable(original_tie_weights) and not hasattr(
         ParallelLMHead, _STRICT_LM_HEAD_TIE_PATCH_MARKER
     ):
@@ -735,7 +784,10 @@ def _patch_qwen_lm_head_padding() -> None:
             original_weight_loader,
         )
         setattr(VocabParallelEmbedding, "weight_loader", strict_weight_loader)
-    setattr(ParallelLMHead, "__init__", wrapped)
+    for head_cls in pending:
+        head_original = vars(head_cls)["__init__"]
+        setattr(head_cls, _PATCH_MARKER, head_original)
+        setattr(head_cls, "__init__", make_wrapped(head_original))
 
 
 def _patch_qwen_compute_logits(integration: VllmIntegration) -> None:
@@ -1076,11 +1128,14 @@ def _patch_qwen_ffn(integration: VllmIntegration) -> None:
             original_init(instance, *args, **kwargs)
             _handle, tp_world_size = operator.bind_packed_inference(instance)
             if not compiled_evidence_armed:
-                execution_mode = (
-                    "compiled_hip_graph"
-                    if getattr(torch.version, "hip", None) is not None
-                    else "compiled_cuda_graph"
-                )
+                # NPU must be resolved before HIP: Ascend's transfer_to_npu can
+                # make the HIP/CUDA probes answer for a torch_npu build.
+                if _rollout_platform() == "npu":
+                    execution_mode = "compiled_acl_graph"
+                elif getattr(torch.version, "hip", None) is not None:
+                    execution_mode = "compiled_hip_graph"
+                else:
+                    execution_mode = "compiled_cuda_graph"
                 _register_packed_inference_observer(
                     lambda: integration.record_execution(
                         "ffn", operator, execution_mode=execution_mode
@@ -1122,6 +1177,28 @@ def _install_flash_attn_ops_compatibility() -> None:
     sys.modules.setdefault("flash_attn.ops.triton.rotary", bundled_rotary)
 
 
+def _resolve_linear_method_cls() -> type[Any]:
+    """Return the linear method class the running engine actually dispatches.
+
+    vLLM calls ``layer.quant_method.apply`` rather than the module-level
+    ``UnquantizedLinearMethod``. vLLM-Ascend installs OOT linear layers whose
+    ``quant_method`` is ``AscendUnquantizedLinearMethod``, and that subclass
+    overrides ``apply``. Patching only the upstream base class would leave the
+    strict QKV / o_proj projections on the native Ascend GEMM while provenance
+    still advertised RL-Kernel det_gemm, so resolve the Ascend class on NPU.
+    """
+
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
+    if _rollout_platform() == "npu" or _npu_available():
+        try:
+            from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
+        except ImportError:
+            return UnquantizedLinearMethod
+        return AscendUnquantizedLinearMethod
+    return UnquantizedLinearMethod
+
+
 def _patch_qwen3_strict_model(
     *,
     rms_norm_cls: type[Any] | None = None,
@@ -1136,13 +1213,13 @@ def _patch_qwen3_strict_model(
     production_classes = rms_norm_cls is None or linear_method_cls is None or attention_cls is None
     if production_classes:
         from vllm.model_executor.layers.layernorm import RMSNorm
-        from vllm.model_executor.layers.linear import RowParallelLinear, UnquantizedLinearMethod
+        from vllm.model_executor.layers.linear import RowParallelLinear
         from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding
         from vllm.model_executor.models.qwen3 import Qwen3Attention
 
         rms_norm_cls = RMSNorm
         rotary_cls = RotaryEmbedding
-        linear_method_cls = UnquantizedLinearMethod
+        linear_method_cls = _resolve_linear_method_cls()
         attention_cls = Qwen3Attention
         row_parallel_cls = RowParallelLinear
     assert rms_norm_cls is not None
@@ -1542,11 +1619,35 @@ def _patch_qwen3_strict_model(
         output, _ = instance.o_proj(instance.attn(query.reshape(q.shape), key.reshape(k.shape), v))
         return output
 
+    def assert_strict_projection_bound(layer: Any, name: str) -> None:
+        """Fail closed when the engine would not dispatch into RL-Kernel.
+
+        The marker alone does not prove the route: only the class that owns
+        the live ``quant_method.apply`` executes. A quantized or OOT method
+        that never resolves to ``deterministic_linear_apply`` must raise here
+        instead of silently running the native projection under strict
+        provenance. Layers that expose no ``quant_method`` are left alone:
+        every real vLLM ``LinearBase`` sets one, so the absent case is a test
+        double rather than a route this patch can verify.
+        """
+
+        method = getattr(layer, "quant_method", None)
+        if method is None:
+            return
+        if getattr(type(method), "apply", None) is not deterministic_linear_apply:
+            actual = f"{type(method).__module__}.{type(method).__name__}"
+            raise RuntimeError(
+                f"strict {name} projection did not bind the RL-Kernel deterministic "
+                f"GEMM; the engine dispatches {actual}.apply"
+            )
+
     def attention_init_wrapped(instance: Any, *args: Any, **kwargs: Any) -> None:
         require_rocm_graph_runtime()
         attention_init(instance, *args, **kwargs)
         setattr(instance.qkv_proj, _STRICT_PROJECTION_MARKER, "qkv")
         setattr(instance.o_proj, _STRICT_PROJECTION_MARKER, "o_proj")
+        assert_strict_projection_bound(instance.qkv_proj, "qkv")
+        assert_strict_projection_bound(instance.o_proj, "o_proj")
         if torch.version.hip is not None and production_classes:
             bind_attention_rms_norm(instance, "q_norm")
             bind_attention_rms_norm(instance, "k_norm")
@@ -1691,8 +1792,15 @@ def _record_native_ffn_graph_completion(integration: VllmIntegration) -> bool:
     def native_ffn_graph() -> None:
         return None
 
-    runtime_platform = "rocm" if getattr(torch.version, "hip", None) is not None else "cuda"
-    execution_mode = "compiled_hip_graph" if runtime_platform == "rocm" else "compiled_cuda_graph"
+    if _rollout_platform() == "npu" or _npu_available():
+        runtime_platform = "npu"
+        execution_mode = "compiled_acl_graph"
+    elif getattr(torch.version, "hip", None) is not None:
+        runtime_platform = "rocm"
+        execution_mode = "compiled_hip_graph"
+    else:
+        runtime_platform = "cuda"
+        execution_mode = "compiled_cuda_graph"
     integration.record_execution(
         "ffn",
         native_ffn_graph,
@@ -1817,28 +1925,23 @@ def _install_ascend_attention_hooks(integration: VllmIntegration) -> None:
                 common_attn_metadata,
                 fast_build=fast_build,
             )
-            # Stash host schedule ints before ACL-graph capture. Device
-            # query_start_loc / seq_lens .tolist() syncs D2H and is rejected
-            # under GLOBAL capture (EE1016).
+            # Stash the live CPU schedule tensors before ACL-graph capture.
+            # Device .tolist() syncs D2H and is rejected under GLOBAL capture
+            # (EE1016). Keep the tensor objects themselves so replay reads the
+            # lengths vLLM refreshes in place, rather than capture-time ints.
             starts = getattr(common_attn_metadata, "query_start_loc_cpu", None)
             if not isinstance(starts, torch.Tensor) or starts.device.type != "cpu":
                 starts = getattr(metadata, "query_start_loc_cpu", None)
             if isinstance(starts, torch.Tensor) and starts.device.type == "cpu":
                 setattr(metadata, "_rlk_query_start_loc_cpu", starts)
 
-            lengths = getattr(common_attn_metadata, "seq_lens_cpu_upper_bound", None)
-            if not isinstance(lengths, torch.Tensor) or lengths.device.type != "cpu":
-                lengths = getattr(common_attn_metadata, "seq_lens_cpu", None)
+            lengths = getattr(common_attn_metadata, "seq_lens_cpu", None)
             if not isinstance(lengths, torch.Tensor) or lengths.device.type != "cpu":
                 lengths = getattr(metadata, "seq_lens_cpu", None)
+            if not isinstance(lengths, torch.Tensor) or lengths.device.type != "cpu":
+                lengths = getattr(common_attn_metadata, "seq_lens_cpu_upper_bound", None)
             if isinstance(lengths, torch.Tensor) and lengths.device.type == "cpu":
                 setattr(metadata, "_rlk_seq_lens_cpu", lengths)
-                if not getattr(metadata, "seq_lens_list", None):
-                    setattr(
-                        metadata,
-                        "seq_lens_list",
-                        [int(value) for value in lengths.tolist()],
-                    )
             return metadata
 
     class RlKernelAscendAttentionBackend(AscendAttentionBackend):

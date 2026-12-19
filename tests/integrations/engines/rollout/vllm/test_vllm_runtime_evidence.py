@@ -28,6 +28,28 @@ def test_native_ffn_graph_completion_records_production_route(monkeypatch):
     }
 
 
+def test_native_ffn_graph_completion_records_npu_acl_graph(monkeypatch):
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(
+        "rl_engine.integrations.engines.rollout.vllm.runtime._npu_available",
+        lambda: True,
+    )
+    monkeypatch.setattr(
+        "rl_engine.integrations.engines.rollout.vllm.runtime._rollout_platform",
+        lambda: "npu",
+    )
+    integration = VllmIntegration(
+        IntegrationPlan.from_case_ids(ffn="P/P"),
+        rl_kernel_operators={},
+    )
+
+    assert _record_native_ffn_graph_completion(integration)
+
+    record = integration.readback()["operators"]["ffn"]
+    assert record["execution_mode"] == "compiled_acl_graph"
+    assert record["provenance"]["runtime_platform"] == "npu"
+
+
 def test_native_ffn_graph_completion_does_not_mask_strict_route():
     integration = VllmIntegration(
         IntegrationPlan.from_case_ids(ffn="R/R"),

@@ -331,7 +331,10 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
             semantic_op="ffn",
             backend_id="rlkernel.ffn.qwen3.deterministic.v1",
             supported_targets=frozenset({"rollout", "training"}),
-            supported_devices=frozenset({"cuda", "rocm"}),
+            # Ascend owns the same backend_id via ops/ffn/qwen3 import-time
+            # binding to backends/ascend/ffn; omit "npu" and rollout bind fails
+            # with "device is unsupported" before Qwen3MLP.forward runs.
+            supported_devices=frozenset({"cuda", "rocm", "npu"}),
             supported_dtypes=frozenset({"bfloat16"}),
             supported_topologies={"*": "*"},
             determinism_or_alignment_properties={

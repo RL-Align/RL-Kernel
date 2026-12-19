@@ -1141,14 +1141,23 @@ class LinearLogpWrapper:
                     "strict Ascend fused linear_logp does not support temperature yet; "
                     "use from_local_logits for rollout scoring"
                 )
+            # The fused kernel requires contiguous inputs and scores every
+            # weight row. Materialize views, then drop padded vocab rows so
+            # softmax matches the validated real_vocab_size.
+            fused_hidden = hidden.contiguous()
+            fused_weight = effective_weight.contiguous()
+            fused_global_vocab = requested_global_vocab
+            if real < fused_weight.size(0):
+                fused_weight = fused_weight[:real].contiguous()
+                fused_global_vocab = real
             result = self._resolve_ascend_linear_logp()(
-                hidden,
-                effective_weight,
+                fused_hidden,
+                fused_weight,
                 target_ids,
                 None,
                 tp_group=None,
                 vocab_start_index=0,
-                global_vocab_size=requested_global_vocab,
+                global_vocab_size=fused_global_vocab,
             )
             kernel_backend = "rlkernel.ascend.fused_linear_logp"
             runtime_platform = "npu"

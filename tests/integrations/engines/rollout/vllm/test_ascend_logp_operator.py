@@ -81,6 +81,51 @@ def test_linear_logp_from_local_logits_npu_tp1(monkeypatch):
     assert wrapper.provenance["deterministic_linear_logp"] is True
 
 
+def test_linear_logp_npu_fused_trims_padding_and_materializes_views(monkeypatch):
+    calls = []
+
+    class FakeLinearLogp:
+        def __call__(self, hidden, weight, target_ids, bias, **kwargs):
+            calls.append(
+                {
+                    "hidden_contiguous": hidden.is_contiguous(),
+                    "weight_shape": tuple(weight.shape),
+                    "weight_contiguous": weight.is_contiguous(),
+                    "global_vocab_size": kwargs.get("global_vocab_size"),
+                    "target": int(target_ids.reshape(-1)[0]),
+                }
+            )
+            return torch.tensor([-0.5], dtype=torch.float32)
+
+    _force_tensor_device_type(monkeypatch, "npu")
+    wrapper = LinearLogpWrapper()
+    monkeypatch.setattr(wrapper, "_resolve_ascend_linear_logp", lambda: FakeLinearLogp())
+    monkeypatch.setattr(wrapper, "_tp_coordinates", lambda _group: (0, 1))
+
+    hidden = torch.arange(8, dtype=torch.float32).reshape(2, 4)[:, ::2]
+    weight = torch.arange(24, dtype=torch.float32).reshape(6, 4)[:, ::2]
+    target_ids = torch.tensor([1], dtype=torch.long)
+    result = wrapper(
+        hidden[:1],
+        weight,
+        target_ids,
+        global_vocab_size=6,
+        real_vocab_size=4,
+    )
+
+    assert torch.equal(result, torch.tensor([-0.5]))
+    assert calls == [
+        {
+            "hidden_contiguous": True,
+            "weight_shape": (4, 2),
+            "weight_contiguous": True,
+            "global_vocab_size": 4,
+            "target": 1,
+        }
+    ]
+    assert wrapper.provenance["strict_entrypoint"] == "ascend_fused_linear_logp_tp1"
+
+
 def test_linear_logp_from_local_logits_npu_rejects_tp(monkeypatch):
     _force_tensor_device_type(monkeypatch, "npu")
     wrapper = LinearLogpWrapper()
@@ -238,6 +283,21 @@ def test_vllm_logp_npu_allows_disabled_top_p_top_k(monkeypatch):
     actual = op(SimpleNamespace(), torch.arange(4, dtype=torch.float32).reshape(1, 4), metadata)
     assert calls == [1.0]
     assert torch.equal(actual.logprobs_tensors.logprobs, torch.tensor([[-3.5, 0.0, 0.0]]))
+
+
+@pytest.mark.parametrize(
+    "temperature",
+    [0.0, torch.tensor([0.0]), torch.tensor([0.0, 0.7])],
+)
+def test_vllm_logp_npu_maps_greedy_temperature_to_one(monkeypatch, temperature):
+    op, calls = _npu_logp_operator(monkeypatch)
+    metadata = SimpleNamespace(temperature=temperature, top_p=None, top_k=None)
+    op(SimpleNamespace(), torch.arange(4, dtype=torch.float32).reshape(1, 4), metadata)
+    scored = calls[0]
+    if isinstance(temperature, torch.Tensor) and temperature.numel() > 1:
+        assert torch.equal(scored, torch.tensor([1.0, 0.7]))
+    else:
+        assert scored == 1.0
 
 
 def test_npu_install_patches_strict_logp(monkeypatch):

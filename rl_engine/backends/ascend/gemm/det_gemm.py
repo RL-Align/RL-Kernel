@@ -113,6 +113,49 @@ class _DetLinearAscendFn(Function):
         return da, dweight
 
 
+@torch.library.custom_op("rl_kernel::ascend_det_gemm_linear_inference", mutates_args=())
+def _det_linear_inference_ascend(a: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """Graph-safe inference entry for the native [N,K] linear kernel.
+
+    ``_C_npu.det_gemm_ascend_fwd_rhs_transposed`` is a pybind entry point, and
+    Dynamo refuses to trace one ("Attempted to call function marked as
+    skipped"). vLLM compiles the Qwen3 model with no graph breaks allowed, so
+    the projection and FFN GEMMs have to enter the graph as a registered
+    custom op. The kernel, operands and reduction order are unchanged, so the
+    result stays bitwise identical to the eager autograd path.
+    """
+
+    return _C_npu.det_gemm_ascend_fwd_rhs_transposed(a.contiguous(), weight.contiguous())
+
+
+@_det_linear_inference_ascend.register_fake
+def _det_linear_inference_ascend_fake(a: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    return a.new_empty((*a.shape[:-1], weight.shape[0]))
+
+
+@torch.library.custom_op(
+    "rl_kernel::ascend_det_gemm_linear_inference_out",
+    mutates_args={"out"},
+)
+def _det_linear_inference_out_ascend(
+    a: torch.Tensor,
+    weight: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    """Same kernel, writing into a caller-owned buffer inside the graph."""
+
+    out.copy_(_C_npu.det_gemm_ascend_fwd_rhs_transposed(a.contiguous(), weight.contiguous()))
+
+
+@_det_linear_inference_out_ascend.register_fake
+def _det_linear_inference_out_ascend_fake(
+    a: torch.Tensor,
+    weight: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    del a, weight, out
+
+
 def _rowwise_fp32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     if not hasattr(_C_npu, "det_gemm_rowwise_ascend_fwd_fp32"):
         raise RuntimeError(
@@ -171,7 +214,9 @@ class DetGemmAscendOp:
         if missing:
             raise RuntimeError(f"missing {', '.join(missing)} in _C_npu; rebuild the extension")
         self.has_hardware_op = True
-        logger.info("Successfully linked to precompiled _C_npu.det_gemm_ascend kernels.")
+        # Debug: FFN constructs this once and reuses it; avoid INFO spam under
+        # ACL-graph capture when older call sites still allocate per layer.
+        logger.debug("Successfully linked to precompiled _C_npu.det_gemm_ascend kernels.")
 
     def __call__(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         assert a.dtype == torch.bfloat16 and b.dtype == torch.bfloat16, "BF16 only"
@@ -200,10 +245,41 @@ class DetGemmAscendOp:
         assert a.device.type == "npu" and b.device.type == "npu", "Inputs must be on NPU"
         return _DetGemmAscendAccumFn.apply(a.contiguous(), b.contiguous())
 
-    def linear(self, a: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-        """Apply a native [N,K] linear weight without materializing weight.T."""
+    def linear(
+        self,
+        a: torch.Tensor,
+        weight: torch.Tensor,
+        *,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Apply a native [N,K] linear weight without materializing weight.T.
+
+        ``out`` mirrors the CUDA op's keyword so shared callers stay portable.
+        Ascend has no direct-output kernel entry, so the result is produced by
+        the same deterministic path and then copied into the caller's buffer;
+        the reduction order, and therefore the value, is unchanged.
+
+        Inference runs through the registered custom ops: rollout compiles this
+        projection with Dynamo, which cannot trace the raw pybind kernel the
+        autograd ``Function`` calls.
+        """
         assert a.dtype == torch.bfloat16 and weight.dtype == torch.bfloat16, "BF16 only"
         assert a.device.type == "npu" and weight.device.type == "npu", "Inputs must be on NPU"
+        requires_grad = torch.is_grad_enabled() and (a.requires_grad or weight.requires_grad)
+        expected_shape = (*a.shape[:-1], weight.shape[0])
+        if not requires_grad:
+            if out is None:
+                return torch.ops.rl_kernel.ascend_det_gemm_linear_inference(a, weight)
+            if tuple(out.shape) != expected_shape or out.dtype != a.dtype:
+                raise RuntimeError(
+                    "Ascend deterministic linear out buffer must match the result "
+                    f"shape/dtype, got {tuple(out.shape)}/{out.dtype} vs "
+                    f"{expected_shape}/{a.dtype}"
+                )
+            torch.ops.rl_kernel.ascend_det_gemm_linear_inference_out(a, weight, out)
+            return out
+        if out is not None:
+            raise RuntimeError("direct-output deterministic GEMM is inference-only")
         return _DetLinearAscendFn.apply(a.contiguous(), weight.contiguous())
 
     def parameter_vjp_contributions_fp32(
