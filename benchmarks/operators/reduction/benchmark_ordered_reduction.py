@@ -21,6 +21,29 @@ import torch
 from rl_engine.contracts.operators.ordered_reduction import ReductionOrdering
 
 _OPERATIONS = ("sum", "add", "mul", "sub")
+_LENGTHS = (16, 32, 64, 128, 255, 256, 257, 512, 513, 1024, 2048, 4096, 8192, 16384, 32768)
+_ROW_COUNTS = (1, 8, 32, 128, 512, 2048)
+_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+
+
+def _source_rows(
+    operation: str, length: int, device: torch.device, generator: torch.Generator
+) -> torch.Tensor:
+    """Prepare one seeded batch per length, shared by all dtypes and layouts."""
+    width = 1 << (length - 1).bit_length()
+    rows = max(_ROW_COUNTS)
+    if device.type == "meta":
+        # Listing shapes must not allocate the full 2048 x 32768 batch.
+        return torch.empty((rows, width), device=device, dtype=torch.float32)
+
+    values = torch.randn(rows, length, device="cpu", dtype=torch.float32, generator=generator)
+    if operation == "mul":
+        # Keep long products in range while varying factors on both sides of one.
+        values.clamp_(-1, 1).div_(128).add_(1)
+    if width != length:
+        padding = 1 if operation == "mul" else 0
+        values = torch.nn.functional.pad(values, (0, width - length), value=padding)
+    return values.to(device)
 
 
 def benchmark_inputs(
@@ -33,35 +56,28 @@ def benchmark_inputs(
     padding is one for multiplication and zero for the other operations.
     Reduce the full padded width and pass the same tensor to every provider.
 
-    Each source length has one-row and 32-row batches, column strides of 1
-    and 2, and BF16 values paired with their exact FP32 casts.
+    Each length uses six row counts and column strides of 1 and 2. Cast the
+    same FP32 source independently to each dtype. Smaller batches are prefixes
+    of the largest batch. Pass device="meta" to inspect shapes without storage.
 
     >>> length, rows = next(benchmark_inputs())
     >>> length, tuple(rows.shape), rows.dtype
-    (255, (1, 256), torch.bfloat16)
+    (16, (1, 16), torch.float16)
     """
     if operation not in _OPERATIONS:
         raise ValueError(f"No benchmark inputs defined for {operation!r}")
     generator = torch.Generator(device="cpu").manual_seed(0)
-    batch_size = 32
-    for length in (255, 256, 257, 513, 4096):
-        width = 1 << (length - 1).bit_length()
-        values = torch.randn(
-            batch_size, length, device="cpu", dtype=torch.float32, generator=generator
-        )
-        if operation == "mul":
-            # Keep long products in range while varying factors on both sides of one.
-            values = 1 + values.clamp(-1, 1) / 128
-        padded = torch.nn.functional.pad(
-            values.to(torch.bfloat16), (0, width - length), value=1 if operation == "mul" else 0
-        ).to(device)
-        for dtype in (torch.bfloat16, torch.float32):
+    device = torch.device(device)
+    for length in _LENGTHS:
+        padded = _source_rows(operation, length, device, generator)
+        rows, width = padded.shape
+        for dtype in _DTYPES:
             contiguous = padded.to(dtype)
-            strided = contiguous.new_full((batch_size, 2 * width), torch.nan)[:, ::2]
+            strided = contiguous.new_full((rows, 2 * width), torch.nan)[:, ::2]
             strided.copy_(contiguous)
             for batch in (contiguous, strided):
-                yield length, batch[:1]
-                yield length, batch
+                for count in _ROW_COUNTS:
+                    yield length, batch[:count]
 
 
 def benchmark_cases(
@@ -207,7 +223,7 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     if args.list_inputs:
         print("rows source_length padded_width dtype column_stride")
-        for length, x in benchmark_inputs(args.operation):
+        for length, x in benchmark_inputs(args.operation, device="meta"):
             print(x.shape[0], length, x.shape[1], x.dtype, x.stride(1))
         return
     if args.measure:

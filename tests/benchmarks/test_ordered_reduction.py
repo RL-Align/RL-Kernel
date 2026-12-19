@@ -22,23 +22,42 @@ class _ExampleOrdering(str, Enum):
     SECOND = "second"
 
 
+def test_list_inputs_covers_full_matrix(capsys, monkeypatch):
+    """Enumerate every timed shape without generating large random batches."""
+    monkeypatch.setattr(torch, "randn", Mock(side_effect=AssertionError("unexpected allocation")))
+    benchmark.main(["--list-inputs"])
+    header, *cases = capsys.readouterr().out.splitlines()
+    assert header == "rows source_length padded_width dtype column_stride"
+    lengths = (16, 32, 64, 128, 255, 256, 257, 512, 513, 1024, 2048, 4096, 8192, 16384, 32768)
+    expected = {
+        f"{rows} {length} {1 << (length - 1).bit_length()} {dtype} {stride}"
+        for length in lengths
+        for rows in (1, 8, 32, 128, 512, 2048)
+        for dtype in (torch.float16, torch.bfloat16, torch.float32)
+        for stride in (1, 2)
+    }
+    assert len(cases) == len(expected) == 540
+    assert set(cases) == expected
+
+
 @pytest.mark.parametrize(("operation", "padding"), [("sum", 0), ("add", 0), ("mul", 1), ("sub", 0)])
-def test_benchmark_inputs_share_values_across_layouts(operation, padding):
-    """Compare every layout with the seeded source rows and operation-specific padding."""
+def test_benchmark_inputs_share_values_across_layouts(operation, padding, monkeypatch):
+    """Check the seeded values, casts and padding on a small set of real tensors."""
+    widths = [(16, 16), (255, 256), (256, 256), (257, 512), (513, 1024), (4096, 4096)]
+    monkeypatch.setattr(benchmark, "_LENGTHS", tuple(length for length, _ in widths))
+    monkeypatch.setattr(benchmark, "_ROW_COUNTS", (1, 8, 32))
     inputs = {
         (length, x.shape[0], x.dtype, x.stride(-1)): x
         for length, x in benchmark.benchmark_inputs(operation)
     }
-    widths = [(255, 256), (256, 256), (257, 512), (513, 1024), (4096, 4096)]
-    assert len(inputs) == len(widths) * 2 * 2 * 2  # Batch sizes, dtypes and column strides.
+    assert len(inputs) == len(widths) * 3 * 3 * 2  # Row counts, dtypes and column strides.
     generator = torch.Generator(device="cpu").manual_seed(0)
     for length, width in widths:
         source = torch.randn(32, length, generator=generator, dtype=torch.float32, device="cpu")
         if operation == "mul":
             source = 1 + source.clamp(-1, 1) / 128
-        source = source.to(torch.bfloat16)
-        for rows in (1, 32):
-            for dtype in (torch.bfloat16, torch.float32):
+        for rows in (1, 8, 32):
+            for dtype in (torch.float16, torch.bfloat16, torch.float32):
                 expected = source[:rows].to(dtype)
                 for stride in (1, 2):
                     x = inputs[length, rows, dtype, stride]

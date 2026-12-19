@@ -170,11 +170,12 @@ def test_inner_tree_caller_padding_signed_zero():
     assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
 
 
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-def test_inner_tree_long_strided_row(dtype):
-    """Compile and run the longest stride-two row from the shared benchmark."""
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("width", [4096, 32768])
+def test_inner_tree_long_strided_row(dtype, width):
+    """Exercise long stride-two rows up to the largest benchmark width."""
     order = torch_ordered.ReductionOrdering.INNER_TREE
-    x = torch.randn((1, 8192), generator=torch.Generator().manual_seed(41)).to("cuda", dtype)
+    x = torch.randn((1, 2 * width), generator=torch.Generator().manual_seed(41)).to("cuda", dtype)
     row = x[:, ::2]
     actual = triton_rows(row, reduction_ordering=order)
     expected = torch_ordered.sum(row, -1, order)

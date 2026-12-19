@@ -169,22 +169,27 @@ python -m benchmarks.operators.reduction.benchmark_ordered_reduction --measure -
 The benchmark CLI lists providers by default. With an empty ordering registry,
 `sum` and `add` print a notice that only the two native baselines are available.
 Listing or timing `mul` or `sub` reports an error until a strategy is available.
-Use `--list-inputs` to see the row count, source length, padded width, dtype and
-column stride of each input.
-`benchmark_inputs(operation, device=device)` yields `(source_length, x)` for
-1 and 32 rows of length 255, 256, 257, 513 and 4096. A CPU generator seeded
-with 0 draws FP32 standard-normal samples. For multiplication, clamp each sample
-to `[-1, 1]`, divide by 128 and add 1 before casting to BF16. Each operation
-uses the BF16 values and their exact FP32 casts. Contiguous and stride-two
-views contain the same logical values. For example, lengths 255, 256 and 257 use
-padded widths 256, 256 and 512. Padding uses zero for sum, addition and
-subtraction, or one for multiplication.
+Use `--list-inputs` to inspect all 540 configurations per operation without
+allocating the input tensors. `benchmark_inputs(operation, device=device)`
+yields `(source_length, x)` for each combination of the following dimensions.
+
+- Source lengths 16, 32, 64, 128, 255, 256, 257, 512, 513, 1024, 2048, 4096, 8192, 16384 and 32768
+- Row counts 1, 8, 32, 128, 512 and 2048
+- FP16, BF16 and FP32
+- Column strides 1 and 2
+
+A CPU generator seeded once with 0 draws one FP32 batch per length from a
+standard normal distribution. For multiplication, clamp each sample to `[-1, 1]`, divide by
+128 and add 1. Cast the same FP32 batch directly to each dtype and take row
+prefixes for smaller batches. Contiguous and stride-two views contain the same
+logical values. Lengths 255, 256 and 257 use padded widths 256, 256 and 512.
+Padding uses zero for sum, addition and subtraction, or one for multiplication.
 
 To time one input, bind all providers to the same tensor and axis. In the
 example below, the caller supplies `launch_native_sum` and `launch_ordered_sum`
 to launch the two Triton kernels, and `synchronize` to wait for `device`.
-Check the ordered pair on this input before timing it. Comparing integer
-views of the same width also checks signed zero. The two native sums serve
+Check the ordered pair on this input before timing it. Comparing raw byte
+views also checks signed zero. The two native sums serve
 as timing baselines and can use different reduction trees.
 
 ```python
@@ -203,13 +208,14 @@ providers = {
     "triton": partial(launch_ordered_sum, x, axis=-1),
     "pytorch": partial(torch_ordered.sum, x, axis=-1),
 }
-bits = torch.int16 if x.dtype == torch.bfloat16 else torch.int32
 for member in ReductionOrdering:
     actual = providers["triton"](reduction_ordering=member)
     expected = providers["pytorch"](reduction_ordering=member)
     if actual.dtype != x.dtype or expected.dtype != x.dtype:
         raise ValueError(f"Expected {x.dtype} output for {member.value}")
-    torch.testing.assert_close(actual.view(bits), expected.view(bits), rtol=0, atol=0)
+    torch.testing.assert_close(
+        actual.contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8), rtol=0, atol=0
+    )
 
 samples = run_benchmark("sum", providers, synchronize=synchronize)
 ```
