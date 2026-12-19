@@ -4,6 +4,7 @@
 """Shared deterministic GEMM profiles for BAGEL projections on CUDA SM80+."""
 
 import os
+from functools import lru_cache
 from threading import Lock
 
 import torch
@@ -26,7 +27,12 @@ from rl_engine.backends.cuda.gemm.det_gemm import (
 )
 from rl_engine.backends.extension import _C
 
-_SPLIT_K_LOCK = Lock()
+_SETUP_LOCK = Lock()
+_INITIALIZED: set[tuple[int, int, str]] = set()
+_CUBLASLT_UNSUPPORTED = (
+    "BAGEL cublaslt_nosplitk requires PyTorch with tuple reduction controls "
+    "and a readable BF16 Split-K flag"
+)
 _BAGEL_BACKEND_ENV = "RL_KERNEL_BAGEL_GEMM_BACKEND"
 _SHARED_BACKEND_ENV = "RL_KERNEL_DET_GEMM_BACKEND"
 _TRITON_BACKEND = "triton"
@@ -168,11 +174,12 @@ def _triton_reduce_rows_fp32_left_fold(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
-def bagel_gemm_backend(device: torch.device | None = None) -> str:
-    """Resolve the active strict GEMM backend for CUDA SM80+ without silent fallback."""
+@lru_cache(maxsize=32)
+def _backend_pins(shared_raw: str, bagel_raw: str) -> tuple[str, str]:
+    """Parse and validate a pair of environment values, independent of the device."""
     aliases = {"cuda": "sm90", "cublaslt": "cublaslt_nosplitk"}
-    shared_raw = os.getenv(_SHARED_BACKEND_ENV, "auto").strip().lower()
-    bagel_raw = os.getenv(_BAGEL_BACKEND_ENV, "").strip().lower() or "auto"
+    shared_raw = shared_raw.strip().lower()
+    bagel_raw = bagel_raw.strip().lower() or "auto"
     shared = aliases.get(shared_raw, shared_raw)
     bagel = aliases.get(bagel_raw, bagel_raw)
     if shared not in {"auto", "sm90", "cublaslt_nosplitk"}:
@@ -189,7 +196,22 @@ def bagel_gemm_backend(device: torch.device | None = None) -> str:
         raise RuntimeError(
             f"{_BAGEL_BACKEND_ENV}={bagel!r} conflicts with {_SHARED_BACKEND_ENV}={shared!r}"
         )
-    requested = shared if bagel == "auto" else bagel
+    return shared, shared if bagel == "auto" else bagel
+
+
+@lru_cache(maxsize=32)
+def _hopper_auto_backend(pid: int, index: int, workspace: str, workspace_size: str) -> str:
+    # The shared resolver reads the current device and both workspace settings.
+    # Include them in the key so changes between forward and backward are visible.
+    with torch.cuda.device(index):
+        return det_gemm_backend()
+
+
+def bagel_gemm_backend(device: torch.device | None = None) -> str:
+    """Resolve the active strict GEMM backend for CUDA SM80+ without silent fallback."""
+    shared, requested = _backend_pins(
+        os.getenv(_SHARED_BACKEND_ENV, "auto"), os.getenv(_BAGEL_BACKEND_ENV, "")
+    )
     if requested == _TRITON_BACKEND:
         return _TRITON_BACKEND
     cc_major = torch.cuda.get_device_capability(device)[0]
@@ -199,9 +221,13 @@ def bagel_gemm_backend(device: torch.device | None = None) -> str:
         raise RuntimeError(f"BAGEL GEMM backend {requested!r} requires SM90")
     if shared != "auto":
         return shared
-    # The shared auto resolver inspects the current device.
-    with torch.cuda.device(device):
-        shared_backend = det_gemm_backend()
+    index = torch.device(device).index if device is not None else None
+    shared_backend = _hopper_auto_backend(
+        os.getpid(),
+        torch.cuda.current_device() if index is None else index,
+        os.getenv("CUBLAS_WORKSPACE_CONFIG", ""),
+        os.getenv("CUBLASLT_WORKSPACE_SIZE", ""),
+    )
     if requested != "auto" and shared_backend != requested:
         raise RuntimeError(
             f"{_BAGEL_BACKEND_ENV}={requested!r} conflicts with shared det_gemm backend "
@@ -224,38 +250,60 @@ def assert_split_k_disabled() -> None:
         raise RuntimeError("strict cublaslt_nosplitk requires BF16 Split-K disabled")
 
 
+def _configure_reductions(matmul, *, first_use: bool) -> None:
+    # These flags belong to the process. Other operators may change them even
+    # when the selected device and profile are unchanged.
+    if not first_use and (
+        matmul.allow_bf16_reduced_precision_reduction_split_k is False
+        and getattr(matmul, "allow_bf16_reduced_precision_reduction", None) is False
+        and getattr(matmul, "allow_fp16_reduced_precision_reduction", None) is False
+        and getattr(matmul, "allow_fp16_reduced_precision_reduction_split_k", None) is False
+    ):
+        return
+    try:
+        matmul.allow_bf16_reduced_precision_reduction = (False, False)
+        matmul.allow_fp16_reduced_precision_reduction = (False, False)
+    except (AttributeError, TypeError, RuntimeError) as exc:
+        raise RuntimeError(_CUBLASLT_UNSUPPORTED) from exc
+    assert_split_k_disabled()
+
+
 def configure_strict_backend(backend: str, *, required_symbols: tuple[str, ...] = ()) -> None:
-    """Prepare the resolved backend inside the caller's CUDA device context."""
+    """Initialize once per process, active CUDA device and strict profile."""
     if backend == _TRITON_BACKEND:
         if not _TRITON_AVAILABLE:
             raise RuntimeError("BAGEL triton backend requires triton")
         return
-    if backend == "cublaslt_nosplitk":
-        # Older PyTorch versions accept only a scalar and cannot verify Split-K.
-        # Check before DetGemmOp changes the process-wide BLAS configuration.
-        matmul = torch.backends.cuda.matmul
-        unsupported = (
-            "BAGEL cublaslt_nosplitk requires PyTorch with tuple reduction controls "
-            "and a readable BF16 Split-K flag"
-        )
-        if not hasattr(matmul, "allow_bf16_reduced_precision_reduction_split_k"):
-            raise RuntimeError(unsupported)
-        with _SPLIT_K_LOCK:
-            # Finish det_gemm's lazy scalar setup before setting the strict flags.
-            DetGemmOp()
-            try:
-                matmul.allow_bf16_reduced_precision_reduction = (False, False)
-                matmul.allow_fp16_reduced_precision_reduction = (False, False)
-            except (AttributeError, TypeError, RuntimeError) as exc:
-                raise RuntimeError(unsupported) from exc
-            assert_split_k_disabled()
-    elif backend == "sm90":
-        DetGemmOp()
-    else:
+    if backend not in {"sm90", "cublaslt_nosplitk"}:
         raise RuntimeError(f"Unknown BAGEL GEMM backend {backend!r}")
-    for symbol in required_symbols:
-        if not callable(getattr(_C, symbol, None)):
-            raise RuntimeError(f"BAGEL GEMM requires rl_engine._C.{symbol}")
+
+    if backend == "cublaslt_nosplitk":
+        matmul = torch.backends.cuda.matmul
+        # Check before DetGemmOp changes the process-wide BLAS configuration.
+        if not hasattr(matmul, "allow_bf16_reduced_precision_reduction_split_k"):
+            raise RuntimeError(_CUBLASLT_UNSUPPORTED)
+
+    key = (os.getpid(), torch.cuda.current_device(), backend)
+    with _SETUP_LOCK:
+        first_use = key not in _INITIALIZED
+        if first_use:
+            # Complete det_gemm's lazy scalar setup before applying strict flags.
+            DetGemmOp()
+        if backend == "cublaslt_nosplitk":
+            _configure_reductions(matmul, first_use=first_use)
+
+        # A different operator can require additional symbols on the same device.
+        # Keep DetGemmOp's extension contract live on cache hits as well.
+        for symbol in (
+            "det_gemm_fwd",
+            "det_gemm_fwd_rhs_transposed",
+            "det_gemm_db_transposed",
+            *required_symbols,
+        ):
+            if not callable(getattr(_C, symbol, None)):
+                raise RuntimeError(f"BAGEL GEMM requires rl_engine._C.{symbol}")
+        if first_use:
+            _INITIALIZED.add(key)
 
 
 def linear(rows: torch.Tensor, weight: torch.Tensor, backend: str) -> torch.Tensor:

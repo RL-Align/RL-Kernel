@@ -298,6 +298,14 @@ def test_cublaslt_split_k_cold_start():
         matmul.allow_bf16_reduced_precision_reduction = (False, True)
         assert matmul.allow_bf16_reduced_precision_reduction_split_k is True
 
+        constructor = shared.DetGemmOp
+        setups = []
+
+        def counted_setup():
+            setups.append(1)
+            return constructor()
+
+        shared.DetGemmOp = counted_setup
         original = shared.det_gemm_linear
         calls = []
 
@@ -310,14 +318,22 @@ def test_cublaslt_split_k_cold_start():
             return out
 
         shared.det_gemm_linear = checked_linear
-        x = torch.ones((2, 64), device="cuda", dtype=torch.bfloat16)
+        x = torch.ones((2, 64), device="cuda", dtype=torch.bfloat16, requires_grad=True)
         w = torch.ones((128, 64), device=x.device, dtype=x.dtype)
         y = mot_routed_gemm(x, w, w, torch.arange(2, device=x.device),
                             torch.arange(0, device=x.device))
         assert y[0, 0].item() == 64
         assert calls == [1]
         assert matmul.allow_bf16_reduced_precision_reduction_split_k is False
-        print("CuBLASLt cold start: Split-K disabled before and after the first GEMM")
+
+        # A different operator can re-enable Split-K between the two passes.
+        matmul.allow_bf16_reduced_precision_reduction = (False, True)
+        assert matmul.allow_bf16_reduced_precision_reduction_split_k is True
+        y.sum().backward()
+        assert x.grad[0, 0].item() == 128
+        assert matmul.allow_bf16_reduced_precision_reduction_split_k is False
+        assert setups == [1]
+        print("CuBLASLt Split-K disabled at cold start and restored on cached backward")
     """
     )
     env = dict(
@@ -530,6 +546,7 @@ def test_missing_extension_symbol_fails_closed(monkeypatch, symbol):
 
 @pytest.mark.unit
 def test_split_k_guard_fails_closed(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(gemm, "DetGemmOp", lambda: None)
 
     class MatmulFlags:
@@ -751,6 +768,8 @@ def test_split_k_unsupported_pytorch_rejected_before_setup(monkeypatch):
 @pytest.mark.unit
 @pytest.mark.parametrize("exception", [TypeError, RuntimeError])
 def test_split_k_rejects_scalar_only_setter(monkeypatch, exception):
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
     class ScalarOnly:
         allow_bf16_reduced_precision_reduction_split_k = False
 
