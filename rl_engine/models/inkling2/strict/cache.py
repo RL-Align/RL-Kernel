@@ -23,6 +23,22 @@ CONV_STREAMS = ("k", "v", "attn", "mlp")
 
 
 class StrictKVPool:
+    """Per-visit paged K/V buffers.
+
+    ``max_chunk=None`` (default): every visit owns ``num_pages`` pages, ``k`` / ``v`` are
+    ``[visits, num_pages * page_size, Hkv, D]`` and a sequence's local (sliding-window)
+    visits use the same pages as its full-attention visits.
+
+    ``max_chunk=N`` (windowed local KV, for long contexts): a local visit never reads
+    further back than ``sliding_window - 1`` keys, so a sequence keeps only a ring of
+    ``ring_pages`` pages for each of them, enough for the window plus one chunk of at
+    most ``N`` new rows (the model writes a chunk before attending). Local visits then
+    have ``max_sequences * ring_pages`` pages and only the full-attention visits
+    (8 of 48 for Inkling 2 Mini) hold ``num_pages``. At 128K tokens the pool shrinks
+    from 24 GiB to about 5 GiB (N = 8192). A sequence may append at most ``N`` rows per
+    call; ``k`` and ``v`` are ``None`` here, use ``kv_buffers`` / ``nbytes``.
+    """
+
     def __init__(
         self,
         config: StrictInkling2Config,
@@ -31,16 +47,48 @@ class StrictKVPool:
         page_size: int = 128,
         device: torch.device | str = "cuda",
         dtype: torch.dtype = torch.bfloat16,
+        max_chunk: int | None = None,
+        max_sequences: int = 1,
     ) -> None:
         if num_pages <= 0 or page_size <= 0:
             raise ValueError("pool needs positive page count and size")
+        if max_chunk is not None and (max_chunk <= 0 or max_sequences <= 0):
+            raise ValueError("a windowed pool needs a positive max_chunk and max_sequences")
         self.config = config
         self.page_size = page_size
         self.num_pages = num_pages
-        shape = (config.num_visits, num_pages * page_size, config.n_kv_heads, config.head_dim)
-        self.k = torch.zeros(shape, device=device, dtype=dtype)
-        self.v = torch.zeros(shape, device=device, dtype=dtype)
+        self.device = torch.device(device)
+        self.max_chunk = max_chunk
+        self._local = [config.is_local(v.physical) for v in config.visits()]
         self._free = list(range(num_pages))
+        kv = (config.n_kv_heads, config.head_dim)
+        if max_chunk is None:
+            self.ring_pages = 0
+            shape = (config.num_visits, num_pages * page_size, *kv)
+            self.k: torch.Tensor | None = torch.zeros(shape, device=device, dtype=dtype)
+            self.v: torch.Tensor | None = torch.zeros(shape, device=device, dtype=dtype)
+            self._k = list(self.k.unbind(0))
+            self._v = list(self.v.unbind(0))
+            self._free_rings: list[int] = []
+        else:
+            # keys of the window (sliding_window - 1 back) plus the chunk's rows, at any
+            # page alignment, span at most this many pages
+            self.ring_pages = -(-(config.sliding_window - 1 + max_chunk) // page_size) + 1
+            self.k = self.v = None
+            self._k, self._v = [], []
+            self._free_rings = list(range(max_sequences))
+            for local in self._local:
+                rows = (max_sequences * self.ring_pages if local else num_pages) * page_size
+                self._k.append(torch.zeros((rows, *kv), device=device, dtype=dtype))
+                self._v.append(torch.zeros((rows, *kv), device=device, dtype=dtype))
+
+    @property
+    def windowed(self) -> bool:
+        return self.max_chunk is not None
+
+    @property
+    def nbytes(self) -> int:
+        return sum(t.numel() * t.element_size() for t in (*self._k, *self._v))
 
     def allocate(self, count: int) -> list[int]:
         if count > len(self._free):
@@ -52,11 +100,22 @@ class StrictKVPool:
         self._free.extend(pages)
         self._free.sort()
 
+    def allocate_ring(self) -> list[int]:
+        """The page ids of one sequence's local ring (windowed pools)."""
+        if not self._free_rings:
+            raise RuntimeError("KV pool exhausted: no free local ring (raise max_sequences)")
+        first = self._free_rings.pop(0) * self.ring_pages
+        return list(range(first, first + self.ring_pages))
+
+    def release_ring(self, pages: list[int]) -> None:
+        self._free_rings.append(pages[0] // self.ring_pages)
+        self._free_rings.sort()
+
     def kv_buffers(self, visit: int) -> tuple[torch.Tensor, torch.Tensor]:
-        return self.k[visit], self.v[visit]
+        return self._k[visit], self._v[visit]
 
     def visit_is_local(self, visit: int) -> bool:
-        return self.config.is_local(self.config.visits()[visit].physical)
+        return self._local[visit]
 
 
 @dataclass
@@ -68,13 +127,14 @@ class StrictSequenceState:
     pages: list[int] = field(default_factory=list)
     conv: dict[str, torch.Tensor] = field(default_factory=dict)
     # Optional separate page list for local (sliding-window) visits; None = ``pages``.
+    # A windowed pool puts the sequence's local ring here (block ``b`` -> ``ring[b % len]``).
     local_pages: list[int] | None = None
 
     @classmethod
     def new(cls, pool: StrictKVPool) -> "StrictSequenceState":
         cfg = pool.config
         taps = cfg.sconv_kernel - 1
-        device = pool.k.device
+        device = pool.device
         conv = {
             name: torch.zeros(
                 (cfg.num_visits, taps, cfg.kv_dim if name in ("k", "v") else cfg.hidden),
@@ -86,12 +146,21 @@ class StrictSequenceState:
         return cls(pool=pool, conv=conv)
 
     def reserve(self, new_tokens: int) -> None:
-        need = -(-(self.length + new_tokens) // self.pool.page_size) - len(self.pages)
+        pool = self.pool
+        if pool.max_chunk is not None:
+            if new_tokens > pool.max_chunk:
+                raise ValueError(f"a windowed pool takes at most {pool.max_chunk} rows per call")
+            if self.local_pages is None:
+                self.local_pages = pool.allocate_ring()
+        need = -(-(self.length + new_tokens) // pool.page_size) - len(self.pages)
         if need > 0:
-            self.pages.extend(self.pool.allocate(need))
+            self.pages.extend(pool.allocate(need))
 
     def release(self) -> None:
         self.pool.release(self.pages)
+        if self.local_pages is not None and self.pool.windowed:
+            self.pool.release_ring(self.local_pages)
+            self.local_pages = None
         self.pages = []
         self.length = 0
         for tensor in self.conv.values():
@@ -147,12 +216,20 @@ class PagedSequenceCache:
         for state, count in zip(states, counts, strict=True):
             self.segments.append((row, row + count, state.length))
             row += count
-        device = pool.k.device
+        device = pool.device
         self._tables = {}
         for local in (False, True):
-            pages = [
-                (s.local_pages if local and s.local_pages is not None else s.pages) for s in states
-            ]
+            if local and pool.windowed:
+                ring = pool.ring_pages
+                width = max(len(s.pages) for s in states)
+                rings = [s.local_pages for s in states]
+                assert all(r is not None for r in rings)
+                pages = [[r[b % ring] for b in range(width)] for r in rings]  # type: ignore[index]
+            else:
+                pages = [
+                    (s.local_pages if local and s.local_pages is not None else s.pages)
+                    for s in states
+                ]
             width = max(len(p) for p in pages)
             self._tables[local] = torch.tensor(
                 [p + [p[0]] * (width - len(p)) for p in pages], device=device, dtype=torch.int32

@@ -282,8 +282,8 @@ class StrictInkling2Model:
     def _kv(self, ctx: _ForwardContext, visit: Visit, k, v):
         layout, cache = ctx.layout, ctx.cache
         if cache is None:
-            assert layout.block_table is not None
-            return k, v, layout.block_table, layout.block_size
+            table, block = layout.table_for(ctx.attention)
+            return k, v, table, block
         table, block = cache.block_table(visit.logical)
         # Visits share one or two tables (full / local): compute their slots once per forward.
         # Keyed on the table object itself (kept alive in the entry), never on an address.
