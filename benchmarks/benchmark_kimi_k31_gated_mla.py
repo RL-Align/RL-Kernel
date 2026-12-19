@@ -5,8 +5,6 @@
 
 import argparse
 import json
-import os
-import socket
 import statistics
 from dataclasses import asdict
 from datetime import datetime, timezone
@@ -83,9 +81,6 @@ def benchmark(args):
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "gpu": torch.cuda.get_device_name(),
         "capability": list(torch.cuda.get_device_capability()),
-        "node": socket.gethostname(),
-        "slurm_job_id": os.getenv("SLURM_JOB_ID"),
-        "slurm_step_id": os.getenv("SLURM_STEP_ID"),
         "shared_gpu": args.shared_gpu,
         "torch": str(torch.__version__),
         "cuda": torch.version.cuda,

@@ -45,7 +45,7 @@ class ParameterReduction:
             return reducer(rows, grads)
         assert self.slot is not None
         return self.session.submit_linear(
-            self.parameter_id, self.slot, rows, grads, reducer, allow_empty=True
+            self.parameter_id, self.slot, rows, grads, reducer, fixed_size=True
         )
 
     def rmsnorm(self, rows: Tensor, dtype: torch.dtype) -> Tensor | None:
@@ -55,7 +55,9 @@ class ParameterReduction:
         if self.session is None:
             return reducer(rows)
         assert self.slot is not None
-        return self.session.submit_rows(self.parameter_id, self.slot, rows, reducer)
+        return self.session.submit_rows(
+            self.parameter_id, self.slot, rows, reducer, fixed_size=True
+        )
 
 
 def matmul(a: Tensor, b: Tensor, *, output_dtype: torch.dtype = torch.bfloat16) -> Tensor:
