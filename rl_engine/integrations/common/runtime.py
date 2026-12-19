@@ -592,14 +592,18 @@ class FrameworkOperatorIntegration:
         if self.plan.uses_group_routing:
             operator = self._rl_kernel_operators.get(normalized)
             group, subpath = _MODULE_GROUPS[normalized]
-            if operator is None and self.plan.group_enabled(group):
-                raise RuntimeError(
-                    f"{self.framework} {group.value}.{subpath} has no installed operator"
-                )
+
+            def run_operator() -> Any:
+                if operator is None:
+                    raise RuntimeError(
+                        f"{self.framework} {group.value}.{subpath} has no installed operator"
+                    )
+                return operator(*args, **kwargs)
+
             return self.execute_group(
                 group,
                 subpath,
-                lambda: operator(*args, **kwargs),
+                run_operator,
                 None if native is None else lambda: native(*args, **kwargs),
                 backend=getattr(operator, "backend_id", f"rlkernel.{subpath}"),
                 coupled_collective="ffn_collective" if normalized == "ffn" else None,
@@ -686,7 +690,10 @@ class FrameworkOperatorIntegration:
             group, subpath = _MODULE_GROUPS[normalized]
             if selected is not self._rl_kernel_operators.get(normalized):
                 raise RuntimeError(f"{group.value}.{subpath} did not use the installed operator")
-            self.record_group_execution(group, subpath, selected.backend_id)
+            backend_id = getattr(selected, "backend_id", None)
+            if not isinstance(backend_id, str) or not backend_id.strip():
+                raise RuntimeError(f"{group.value}.{subpath} has no backend ID for readback")
+            self.record_group_execution(group, subpath, backend_id)
             return
         implementation = self.plan.implementation_for(normalized, self.target)
         if implementation is Implementation.RL_KERNEL and (
