@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""Versioned evidence trace schema for Kandinsky 6.0 Lite runs."""
+"""Versioned evidence trace schema for Kandinsky 6.0 joint AV runs."""
 
 from __future__ import annotations
 

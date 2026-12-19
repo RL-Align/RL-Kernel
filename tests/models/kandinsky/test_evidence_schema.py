@@ -322,6 +322,15 @@ def test_invalid_schema_version_and_trace_metadata():
         EvidenceTrace.from_dict(data)
 
 
+def test_trace_schema_is_profile_agnostic():
+    trace = _create_evidence(profile="kandinsky-6.0-pro-5s")
+    assert trace.profile == "kandinsky-6.0-pro-5s"
+    loaded = EvidenceTrace.from_json_text(trace.to_json())
+    assert loaded.profile == "kandinsky-6.0-pro-5s"
+    assert loaded.digest == trace.digest
+    assert loaded.to_dict() == trace.to_dict()
+
+
 def test_tensor_digest_sensitivity_and_bf16():
     base = torch.arange(12, dtype=torch.float32).reshape(3, 4)
     digest = tensor_digest(base, layout="BC")
