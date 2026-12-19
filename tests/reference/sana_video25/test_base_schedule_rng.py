@@ -177,6 +177,10 @@ REPLAY_EDITS = {  # name: (edit of a valid ledger, error it must raise)
         lambda d: [(0, "video", d[0][2].double()), *d[1:]],
         r"draw 0 \(step 0, video\)",
     ),
+    "wrong device": (
+        lambda d: [(0, "video", d[0][2].to("meta")), *d[1:]],
+        r"draw 0 \(step 0, video\)",
+    ),
     "steps reordered": (lambda d: d[:4] + d[6:8] + d[4:6] + d[8:], r"draw 4 \(step 2, video\)"),
     "truncated": (lambda d: d[:-1], r"draw 57 \(step 28, audio\)"),
     "extra draw": (lambda d: [*d, d[-1]], "1 supplied re-noise draws were not consumed"),
@@ -187,3 +191,9 @@ REPLAY_EDITS = {  # name: (edit of a valid ledger, error it must raise)
 def test_replay_fails_at_the_first_incorrect_draw(edit, match):
     with pytest.raises(ValueError, match=match):
         ref.rollout(stub, *valid()[0], draws=edit(valid()[1]))
+
+
+def test_latents_on_different_devices_are_rejected_before_any_update():
+    video, audio = initial(0)
+    with pytest.raises(ValueError, match="video is on meta but audio is on cpu"):
+        ref.rollout(stub, video.to("meta"), audio)

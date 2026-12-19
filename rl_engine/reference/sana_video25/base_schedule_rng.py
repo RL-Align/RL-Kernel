@@ -39,12 +39,14 @@ def initial_noise(video_shape, audio_shape, seed, device="cpu"):
     return video, torch.randn(audio_shape, device=device, dtype=torch.float32, generator=audio_gen)
 
 
-def _draw(draws, k, step, stream, shape, generator):
+def _draw(draws, k, step, stream, like, generator):
     if draws is None:
-        return torch.randn(shape, device=generator.device, dtype=torch.float32, generator=generator)
-    want = (step, stream, shape, torch.float32)
-    if k < len(draws) and (*draws[k][:2], draws[k][2].shape, draws[k][2].dtype) == want:
-        return draws[k][2]
+        return torch.randn(like.shape, device=like.device, dtype=torch.float32, generator=generator)
+    want = (step, stream, like.shape, torch.float32, like.device)
+    if k < len(draws):
+        noise = draws[k][2]
+        if (*draws[k][:2], noise.shape, noise.dtype, noise.device) == want:
+            return noise
     raise ValueError(f"re-noise draw {k} (step {step}, {stream}) is missing or does not match")
 
 
@@ -59,6 +61,8 @@ def rollout(velocity_fn, video, audio, seed=0, *, draws=None, steps=STEPS, eta=E
     the request raises.
     """
     device, batch = audio.device, audio.shape[0]
+    if video.device != device:
+        raise ValueError(f"video is on {video.device} but audio is on {device}")
     sigmas = dict(zip(STREAMS, sigma_tables(steps, device), strict=True))
     generator = None
     if draws is None:
@@ -74,7 +78,7 @@ def rollout(velocity_fn, video, audio, seed=0, *, draws=None, steps=STEPS, eta=E
             s1 = float(sigmas[stream][i + 1])
             x0, eps = x[stream] - s0 * v, x[stream] + (1 - s0) * v
             if s1 > 0:
-                noise = _draw(draws, len(ledger), i, stream, x[stream].shape, generator)
+                noise = _draw(draws, len(ledger), i, stream, x[stream], generator)
                 ledger.append((i, stream, noise))
                 eps = math.sqrt(1 - eta**2) * eps + eta * noise
             x[stream] = (1 - s1) * x0 + s1 * eps
