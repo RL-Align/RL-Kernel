@@ -43,4 +43,5 @@ Every operator page should include:
   - [DSv4 Decoder Layer and Model](dsv4-model.md)
   - [DSv4 Selected-Token Log-Probability](dsv4-logprob.md)
 - [Final Logit Softcap](final-logit-softcap.md)
+- [MXFP4 Weight Dequantization and Epilogue (Kimi K3.1)](mxfp4-weight-dequant.md)
 - [Operator Doc Template](../contributing/operator-doc-template.md)
