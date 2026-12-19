@@ -4,6 +4,7 @@
 
 import argparse
 import json
+from importlib.util import find_spec
 from typing import NamedTuple
 
 import torch
@@ -184,6 +185,22 @@ def _handoff(evaluate, baseline, table, ids, hidden) -> dict:
     return results
 
 
+def _missing_operator(device: str) -> str | None:
+    modules = ["rl_engine.kernels.ops.pytorch.engram.qwen4_ple", "rl_engine.models.qwen4.ple"]
+    if device == "cuda":
+        modules.append("rl_engine.kernels.ops.cuda.engram.qwen4_ple")
+    for module in modules:
+        try:
+            if find_spec(module) is None:
+                return module
+        except ModuleNotFoundError as exc:
+            # find_spec imports parents. Only a missing part of this path is optional.
+            if exc.name and module.startswith(exc.name + "."):
+                return exc.name
+            raise
+    return None
+
+
 @torch.no_grad()
 def run_ablation(device: str = "cpu", *, width: int = 2048) -> dict:
     """Run local layer-2 controls. Only the embedding vocabulary is scaled down."""
@@ -193,28 +210,19 @@ def run_ablation(device: str = "cpu", *, width: int = 2048) -> dict:
         raise RuntimeError("QW4-45 CUDA checks require NVIDIA CUDA")
     if type(width) is not int or width <= 0 or width % 16:
         raise ValueError("width must be a positive multiple of 16")
-    try:
-        from rl_engine.kernels.ops.pytorch.engram.qwen4_ple import (
-            PLEWeights,
-            lookup_rows,
-            ple_forward,
+    if missing := _missing_operator(device):
+        raise RuntimeError(
+            f"QW4-45 needs QW4-10 and QW4-11. Missing {missing}. "
+            "See reports/experiments/qwen4-ple.md"
         )
 
-        target = torch.device(device)
-        ids, rows = _ids(target)
-    except ModuleNotFoundError as exc:
-        if exc.name not in (
-            "rl_engine.models.qwen4.ple",
-            "rl_engine.kernels.ops.pytorch.engram.qwen4_ple",
-        ):
-            raise
-        raise RuntimeError(
-            "QW4-45 needs QW4-10 and QW4-11. See reports/experiments/qwen4-ple.md"
-        ) from exc
+    from rl_engine.kernels.ops.pytorch.engram.qwen4_ple import PLEWeights, lookup_rows, ple_forward
 
     if device == "cuda":
         from rl_engine.kernels.ops.cuda.engram.qwen4_ple import ple_forward_cuda, ple_lookup_cuda
 
+    target = torch.device(device)
+    ids, rows = _ids(target)
     rng = torch.Generator().manual_seed(SEED)
 
     def rand(*shape, scale=0.1):
@@ -238,9 +246,8 @@ def run_ablation(device: str = "cpu", *, width: int = 2048) -> dict:
         weights = PLEWeights(table, *params)
         saved = None if state is None else state.clone()
         if x.is_cuda:
-            residual, history = ple_forward_cuda(
-                x, indices, weights, lengths, state=state, wide=True
-            )
+            # Wide arithmetic was the default before QW4-11 removed the public switch.
+            residual, history = ple_forward_cuda(x, indices, weights, lengths, state=state)
         else:
             residual, history = ple_forward(x, indices, weights, lengths, state=state)
         if saved is not None and _difference(saved, state)["mismatches"]:

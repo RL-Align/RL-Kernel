@@ -2,7 +2,7 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 
 import json
-from importlib.util import find_spec
+import sys
 
 import pytest
 import torch
@@ -93,12 +93,37 @@ def test_chunk_replay_preserves_packed_order_and_per_request_state(requests, chu
     assert torch.equal(replay.history, expected[:, -1:])
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "missing",
+    ["rl_engine.kernels.ops.pytorch.engram", "rl_engine.kernels.ops.pytorch.engram.qwen4_ple"],
+)
+def test_missing_operator_or_parent(monkeypatch, missing):
+    monkeypatch.delitem(
+        sys.modules, "rl_engine.kernels.ops.pytorch.engram.qwen4_ple", raising=False
+    )
+    monkeypatch.setitem(sys.modules, missing, None)
+    assert ple._missing_operator("cpu") == missing
+    with pytest.raises(RuntimeError, match="QW4-45 needs QW4-10 and QW4-11"):
+        ple.run_ablation()
+
+
+@pytest.mark.unit
+def test_unrelated_import_failure_is_not_an_optional_operator(monkeypatch):
+    def broken_parent(module):
+        raise ModuleNotFoundError(name="unrelated_dependency")
+
+    monkeypatch.setattr(ple, "find_spec", broken_parent)
+    with pytest.raises(ModuleNotFoundError) as exc:
+        ple.run_ablation()
+    assert exc.value.name == "unrelated_dependency"
+
+
 @pytest.fixture
-def operators():
-    # The two PRs can land independently on the staging branch.
-    for module in ("rl_engine.models.qwen4.ple", "rl_engine.kernels.ops.pytorch.engram.qwen4_ple"):
-        if find_spec(module) is None:
-            pytest.skip("needs QW4-10 and QW4-11 (see reports/experiments/qwen4-ple.md)")
+def operators(request):
+    device = "cuda" if request.node.get_closest_marker("cuda_only") else "cpu"
+    if missing := ple._missing_operator(device):
+        pytest.skip(f"missing {missing} (see reports/experiments/qwen4-ple.md)")
 
 
 @pytest.mark.unit

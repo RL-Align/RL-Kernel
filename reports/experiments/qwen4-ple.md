@@ -124,12 +124,19 @@ CUDA graph capture.
 The H100 run used the probe at local revision `6403d828` on `d2ee3873` with
 [QW4-10](https://github.com/RL-Align/RL-Kernel/pull/1038) at `27eb25c1` and
 [QW4-11](https://github.com/RL-Align/RL-Kernel/pull/1014) at `5759a967`.
-The probe and tests at `4106796f` have identical contents. Staging `ae642c06`
-includes the same QW4-10 hash implementation. Only QW4-11 needs to be added
-to reproduce the integration checks on this branch.
+The probe and tests at `4106796f` matched that run. Staging `ae642c06` includes
+the same QW4-10 hash implementation. Only QW4-11 needs to be added.
+
+The updated probe calls `ple_forward_cuda(..., state=state)`. At `5759a967` the
+public `wide` argument defaulted to true. At `a08881db` the wrapper selects wide
+arithmetic internally. CPU checks verified both signatures and state forwarding.
+The H100 results above cover `5759a967` only. Repeat the CUDA checks with the
+merged QW4-11 revision once available. Fixed-layout CUDA graph replay remains
+outside this probe.
 
 Run in Bash from this PR's checkout with PyTorch, NumPy, tabulate and pytest.
 The commands export a temporary source tree and leave the checkout unchanged.
+To check the newer wrapper, set `forward` to `a08881db5da879e26f4908ad81e407b549a9c056`.
 
 ```bash
 set -euo pipefail
@@ -161,8 +168,9 @@ compute-sanitizer --tool memcheck --error-exitcode 86 --log-file memcheck.txt \
   python -m rl_engine.validation.ablation.qwen4_ple --device cuda
 ```
 
-The wider CPU suite with both operators passed 76 tests on the original base and
-78 on `ae642c06`, each with three CUDA-only skips. Without QW4-11, five integration
-cases skip and the CLI identifies the missing dependency. The H100 measurements
-above cover the original pinned code. No model checkpoint, training engine,
+With the three dependency regression cases, the CPU suite passed 81 tests with
+three CUDA-only skips on each of the two QW4-11 revisions. Both full-width CPU
+reports matched the original fixture. If an operator or its parent package is
+absent, the five CPU integration cases skip and the CLI names the missing module.
+Unrelated import errors still propagate. No model checkpoint, training engine,
 vLLM server or logprob comparison is involved.
