@@ -18,12 +18,23 @@ def _round_bf16(x):
 class MotFusedAddRMSNormReferenceOp:
     """Use a dense per-row weight selection independent of the candidate's gather schedule."""
 
-    def __call__(self, x, residual, und_weight, gen_weight, und_indices, gen_indices, eps=EPS):
-        validate_inputs(
-            x, residual, und_weight, gen_weight, und_indices, gen_indices, eps, gold=True
+    def __call__(
+        self,
+        x,
+        residual,
+        und_weight,
+        gen_weight,
+        und_indices=None,
+        gen_indices=None,
+        eps=EPS,
+        *,
+        routes=None,
+    ):
+        routes = validate_inputs(
+            x, residual, und_weight, gen_weight, und_indices, gen_indices, eps, routes, gold=True
         )
         is_gen = torch.zeros(x.shape[0], device=x.device, dtype=torch.bool)
-        is_gen[gen_indices.long()] = True
+        is_gen[routes._order[routes._n_und :]] = True
         weight = torch.where(is_gen[:, None], gen_weight.double(), und_weight.double())
         u = x.double() if residual is None else _round_bf16(x.double() + residual.double())
         normalized = u / torch.sqrt(u.square().mean(dim=-1, keepdim=True) + eps)

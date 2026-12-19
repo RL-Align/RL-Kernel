@@ -25,8 +25,8 @@ routes = MotRMSNormRoutes(und, gen)
 y, updated = mot_fused_add_rmsnorm(x, residual, und_weight, gen_weight, routes=routes)
 y.float().sum().backward()
 
-# Norm only, using the raw-index convenience form and the final layer's scales.
-final, _ = mot_fused_add_rmsnorm(updated.detach(), None, und_weight, gen_weight, und, gen)
+# The final norm can reuse the same routes when row assignments are unchanged.
+final, _ = mot_fused_add_rmsnorm(updated.detach(), None, und_weight, gen_weight, routes=routes)
 ```
 
 ## Tensor contract
@@ -46,10 +46,14 @@ including an entirely empty pack. Index sets must be disjoint and cover
 `[0, T)` exactly. Within each expert, keep the original logical order when
 remapping row IDs after repacking.
 
-Pass either the two index tensors or a `routes=` snapshot. Constructing the
-snapshot copies the indices, validates the partition by sorting, and synchronizes
-with the host once. Reuse it across layers of the same pack. Construct a new
-snapshot whenever row assignments change.
+The public operator, eager baseline and FP64 reference all accept either
+`und_indices` and `gen_indices` or a `routes=` snapshot. Passing the two tensors
+builds a snapshot on every call, copying and sorting the indices to validate
+the partition and synchronizing with the host.
+
+Build `MotRMSNormRoutes` once per pack before the decoder loop and outside
+CUDA graph capture. Pass `routes=routes` to each layer and rebuild the snapshot
+when row assignments change.
 
 ## Backends and dispatch
 

@@ -49,7 +49,7 @@ def _pack(nu, ng, device="cpu", add=True):
     )
 
 
-def _evaluate(op, args, dy, du, *, gold=False, freeze=False):
+def _evaluate(op, args, dy, du, *, gold=False, freeze=False, routes=None):
     inputs = []
     for i, a in enumerate(args[:4]):
         if a is None:
@@ -58,7 +58,7 @@ def _evaluate(op, args, dy, du, *, gold=False, freeze=False):
         val = a.detach().double() if gold else a.detach()
         inputs.append(val.requires_grad_(i != 2 or not freeze))
     leaves = [v for v in inputs if v is not None and v.requires_grad]
-    y, u = op(*inputs, *args[4:])
+    y, u = op(*inputs, *args[4:], routes=routes)
     outputs, grads = [], []
     for out, grad in ((y, dy), (u, du)):
         if grad is not None:
@@ -94,6 +94,21 @@ def test_oracle_matches_explicit_vjp_and_native(nu, ng, add):
         torch.testing.assert_close(got, want, atol=1e-11, rtol=1e-11)
 
 
+@pytest.mark.parametrize("nu,ng,add", [(3, 33, True), (0, 7, False), (5, 0, False), (0, 0, True)])
+def test_oracle_route_snapshot_matches_indices_and_gradients(nu, ng, add):
+    args = _pack(nu, ng, add=add)
+    x, _, _, _, und, gen = args
+    routes = MotRMSNormRoutes(und, gen)
+    dy, du = _rand(*x.shape, seed=4), _rand(*x.shape, seed=5)
+    expected = _evaluate(_GOLD, args, dy, du, gold=True)
+
+    # The packer may reuse its index buffers after the snapshot is built.
+    und.zero_()
+    gen.zero_()
+    actual = _evaluate(_GOLD, args[:4], dy, du, gold=True, routes=routes)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 def test_rounding_boundaries_and_expert_isolation():
     args = _pack(2, 3)
     x, r, wu, wg, und, gen = args
@@ -125,6 +140,8 @@ def test_validate_and_snapshot():
     _bits(before[0], after[0])
     with pytest.raises(ValueError, match="either"):
         _NATIVE(*args, routes=routes)
+    with pytest.raises(ValueError, match="either"):
+        _GOLD(*args, routes=routes)
     with pytest.raises(ValueError, match="cover"):
         _NATIVE(x[:3], r[:3], wu, wg, routes=routes)
     with pytest.raises(TypeError, match="int32"):
