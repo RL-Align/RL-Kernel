@@ -186,11 +186,50 @@ oracle on the same packed tensors. Both use clamped SwiGLU, MXFP8 activations
 and MXFP4 weights. This comparison isolates implementation differences under
 P5 arithmetic. It cannot establish Qwen4 equivalence or MXFP8 weight support.
 
+### Run the isolated expert probe
+
+The standalone script uses synthetic matrices and the existing P5 provider.
+It needs no checkpoint, tokenizer or vLLM server. From the repository root
+run the CPU reference first.
+
+```bash
+python tools/validation/models/qwen4_sm90_probe.py --output cpu.json
+```
+
+For the device comparison, use one H100 or H200 on Linux with a CUDA
+PyTorch build, a matching CUDA development toolkit, a host C++ compiler,
+setuptools, wheel, Ninja and NumPy. On a fresh checkout, check the visible
+GPU and compiler before building. If the flagged extension is already built,
+run only the final command.
+
+```bash
+set -e
+python tools/validation/models/qwen4_sm90_probe.py --mode host --output host.json
+nvcc --version
+KERNEL_ALIGN_MOE_SM90=1 RL_KERNEL_REQUIRE_EXT=1 TORCH_CUDA_ARCH_LIST=9.0 \
+  MAX_JOBS=4 python setup.py build_ext --inplace
+python tools/validation/models/qwen4_sm90_probe.py --mode sm90 --output sm90.json
+```
+
+The host check only tests CUDA availability, compute capability 9.0 and
+`nvcc` discovery. The SM90 run exits with an error for a missing provider
+or any changed word in the two-row constant fixture. This fixture yields
+one row of 96s and one row of zeros. The eight-row fixture uses the same
+seed and Qwen4 widths as the CPU example. Compare its input hashes across
+runs before interpreting the output drift. Different accumulation orders
+can change the result, so the wide case reports differences without a
+pass threshold. Peak PyTorch allocated and reserved bytes cover this
+isolated experiment. They exclude other processes and model-level caches.
+
+The script never provisions or releases a host. If using a rental, save
+the reports and terminate the instance through the provider to end billing.
+
 Run the CPU checks from the repository root. Set `RL_KERNEL_TEST_QW4_SM90=1`
 to include the optional device test on a configured host.
 
 ```bash
 python -m pytest -q \
+  tests/validation/models/test_qwen4_sm90_probe.py \
   tests/integrations/engines/rollout/vllm/test_qwen4_lowbit.py \
   tests/validation/models/test_qwen4_lowbit_rollout.py \
   tests/validation/models/test_qwen4_lowbit_expert.py
