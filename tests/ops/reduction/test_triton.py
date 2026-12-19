@@ -16,6 +16,7 @@ if torch.cuda.is_available():
 
     @triton.jit
     def _fused_sum(x, out, SHAPE: tl.constexpr, AXIS: tl.constexpr, ORDER: tl.constexpr):
+        """Sum squared values of a computed 3-D tile along one axis or all axes."""
         size: tl.constexpr = SHAPE[0] * SHAPE[1] * SHAPE[2]
         tile = tl.reshape(tl.load(x + tl.arange(0, size)), SHAPE)
         result = ordered.sum(tile * tile, axis=AXIS, reduction_ordering=ORDER)
@@ -26,6 +27,7 @@ if torch.cuda.is_available():
 
     @triton.jit
     def _custom_add(a, b):
+        """Exercise a user-supplied addition."""
         return a + b
 
     @triton.jit
@@ -36,7 +38,18 @@ if torch.cuda.is_available():
         tl.store(out, total)
 
     @triton.jit
+    def _both_orders(x, out):
+        """Use both enum members and the default in the same compiled kernel."""
+        row = tl.load(x + tl.arange(0, 4))
+        column: tl.constexpr = ordered.ReductionOrdering.COLUMN_FOLD_256
+        left: tl.constexpr = ordered.ReductionOrdering.LEFT_FOLD
+        tl.store(out, ordered.sum(row))
+        tl.store(out + 1, ordered.sum(row, reduction_ordering=column))
+        tl.store(out + 2, ordered.sum(row, reduction_ordering=left))
+
+    @triton.jit
     def _single_leaf(x, out, ORDER: tl.constexpr):
+        """Compare three combiners on the same scalar."""
         leaf = tl.load(x)
         tl.store(out, ordered.reduce(leaf, 0, _custom_add, ORDER))
         tl.store(out + 1, ordered.sum(leaf, reduction_ordering=ORDER))
@@ -44,6 +57,7 @@ if torch.cuda.is_available():
 
     @triton.jit
     def _masked_rows(x, lengths, out, ORDER: tl.constexpr):
+        """Let the fused caller select padding and its logical-empty-row result."""
         row = tl.program_id(0)
         length = tl.load(lengths + row)
         cols = tl.arange(0, 4)
@@ -66,8 +80,9 @@ pytestmark = [
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("length", [1, 5, 255, 256, 257, 513])
 def test_row_conformance(order, check_row_results, operation, dtype, length):
+    """Compare a strided training row with the same compact inference row."""
     width = 1 << (length - 1).bit_length()
-    stride_two = torch.full((3, 2 * width), torch.nan, device="cuda", dtype=dtype)[:, ::2]
+    stride_two = torch.full((3, 2 * width), torch.nan, device="cuda", dtype=dtype)[:, 1::2]
     stride_two.fill_(1 if operation == "mul" else 0)
     samples = torch.randn((3, length), generator=torch.Generator().manual_seed(41))
     values = 1 + samples.clamp(-1, 1) / 128 if operation == "mul" else samples
@@ -90,6 +105,7 @@ def test_row_conformance(order, check_row_results, operation, dtype, length):
     [((2, 4, 4), axis) for axis in (None, 0, 1, -1)] + [((2, 512, 4), 1), ((1, 1, 4096), -1)],
 )
 def test_computed_tile_axes(order, shape, axis):
+    """Remove the selected axis and preserve the remaining dimension order."""
     x = torch.randn(shape, generator=torch.Generator().manual_seed(9)).to("cuda")
     expected = torch_ordered.sum(x * x, axis, order)
     actual = torch.empty_like(expected)
@@ -98,6 +114,7 @@ def test_computed_tile_axes(order, shape, axis):
 
 
 def test_fused_caller_handles_masked_lanes(order):
+    """Distinguish a logical empty row from a row that contains real zeros."""
     x = torch.tensor([[9, 9, 9, 9], [0, 0, 0, 0], [2, 3, 9, 9]], device="cuda", dtype=torch.float32)
     lengths = torch.tensor([0, 4, 2], device=x.device)
     actual = x.new_empty((3, 3))
@@ -107,8 +124,10 @@ def test_fused_caller_handles_masked_lanes(order):
     assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
 
 
-def test_single_leaf(order):
-    x = torch.tensor(-0.0, device="cuda")
+@pytest.mark.parametrize("bits", [-0x80000000, 0x7F800001], ids=["negative_zero", "signaling_nan"])
+def test_single_leaf(order, bits):
+    """Loading a single leaf preserves its bits for all three combiners."""
+    x = torch.tensor(bits, dtype=torch.int32, device="cuda").view(torch.float32)
     actual = x.new_empty(3)
     _single_leaf[(1,)](x, actual, order, enable_fp_fusion=False)
     expected = torch.stack(
@@ -119,6 +138,7 @@ def test_single_leaf(order):
         )
     )
     assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+    assert actual.view(torch.int32).tolist() == [bits] * 3
 
 
 def test_column_fold_negative_zero_across_blocks():
@@ -128,7 +148,39 @@ def test_column_fold_negative_zero_across_blocks():
     assert torch.equal(result.view(torch.int32), x[:, 0].view(torch.int32))
 
 
+def test_two_orderings_share_one_kernel():
+    """The default retains the column tree when the sequential fold is registered."""
+    x = torch.tensor([1e8, 1, -1e8, 1], device="cuda")
+    actual = x.new_empty(3)
+    _both_orders[(1,)](x, actual, enable_fp_fusion=False)
+    order = torch_ordered.ReductionOrdering
+    expected = torch.stack(
+        (
+            torch_ordered.sum(x),
+            torch_ordered.sum(x, reduction_ordering=order.COLUMN_FOLD_256),
+            torch_ordered.sum(x, reduction_ordering=order.LEFT_FOLD),
+        )
+    )
+    assert expected.tolist() == [2.0, 2.0, 1.0]
+    assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+
+
+def test_left_fold_keeps_one_accumulator_across_groups():
+    """Adding group subtotals would lose the final one on these FP32 rows."""
+    x = torch.zeros((2, 512), device="cuda", dtype=torch.float32)
+    x[:, 0] = 1e8
+    x[:, 1] = 1
+    for row, boundary in enumerate((32, 256)):
+        x[row, boundary] = -1e8
+        x[row, boundary + 1] = 1
+    order = torch_ordered.ReductionOrdering.LEFT_FOLD
+    expected = x.new_ones(2)
+    assert torch.equal(torch_ordered.sum(x, 1, order), expected)
+    assert torch.equal(triton_rows(x, reduction_ordering=order), expected)
+
+
 def test_benchmark_row_shape(order):
+    """Return zero output rows directly and reject an unprepared zero-width input."""
     empty = torch.empty(3, 0, device="cuda")
     with pytest.raises(ValueError, match="positive power-of-two width"):
         triton_rows(empty, reduction_ordering=order)
@@ -157,18 +209,25 @@ def test_integer_columns(order, source_dtype, operand_dtype, value):
 
 
 def test_backward_and_rollout(order, check_row_results):
+    """Compare a weight gradient with an inference sum over the same contributions."""
+
     class ScaleRows(torch.autograd.Function):
+        """Reduce along the row on the autograd backward path."""
+
         @staticmethod
         def forward(ctx, x, weight):
+            """Scale each row by its shared weight."""
             ctx.save_for_backward(x)
             return x * weight[:, None]
 
         @staticmethod
         def backward(ctx, grad_y):
+            """Reduce the contributions to each weight using the selected ordering."""
             (x,) = ctx.saved_tensors
             return None, triton_rows(x * grad_y, reduction_ordering=order, split_load=True)
 
     def weight_gradient(x, *, reduction_ordering):
+        """Use a unit upstream gradient to compare with the inference sum."""
         weight = x.new_ones(x.shape[0], requires_grad=True)
         return torch.autograd.grad(ScaleRows.apply(x, weight).sum(), weight)[0]
 
