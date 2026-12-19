@@ -39,10 +39,12 @@ bounds checks while keeping the same 64 × 128 × 64 reduction tiles.
 
 ## Performance
 
-The [per-sample report](h100-benchmark.json) covers all 30 forward cases,
-five warmups and 20 synchronized samples per case. The table gives the
-median CUDA-event time at 4,096 tokens and the incremental PyTorch memory
-peak above resident inputs.
+The [benchmark summary](perf.json) lists CUDA-event and wall-clock
+medians and incremental memory peaks for all 30 forward cases and the
+gather backward comparison. Forward arrays follow `tokens` order (1, 8,
+64, 512, 2,048 and 4,096). Each case used five warmups and 20 synchronized
+samples. The table shows CUDA-event times at 4,096 tokens and peak
+PyTorch allocations above resident inputs.
 
 | Operation | Strict ms | Native ms | Strict MiB | Native MiB |
 | --- | ---: | ---: | ---: | ---: |
@@ -68,6 +70,7 @@ The new path allocates the inverse permutation and the BF16 output.
 
 Run from a checkout of this branch on SM90. The extra long-context comparison
 allocates both the input gradients and the previous FP32 scatter buffers.
+The benchmark writes individual samples to the specified output file.
 
 ```bash
 export PYTHONPATH="$PWD"
