@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""Pinned Kandinsky 6.0 Lite checkpoint identity and CPU verification gate."""
+"""Pinned checkpoint identity and CPU verification gate."""
 
 from __future__ import annotations
 
@@ -15,50 +15,75 @@ from types import MappingProxyType
 from typing import Any, Mapping
 
 MANIFEST_SCHEMA_VERSION = "kandinsky6-checkpoint-manifest-v1"
-LITE_PROFILE = "kandinsky-6.0-lite-5s"
-LITE_REPO_ID = "kandinskylab/Kandinsky-6.0-Lite-5s-Diffusers"
-LITE_REVISION = "8ec017692475fd8e7908d8e75442bba0737649af"
-
-VIDEO_VAE_SCALING_FACTOR = 0.476986
-AUDIO_VAE_SCALING_FACTOR = 0.5302
-AUDIO_SAMPLE_RATE = 44100
-AUDIO_DOWNSAMPLE_FACTOR = 1024
-SCHEDULER_SHIFT = 5.0
-SCHEDULER_NUM_TRAIN_TIMESTEPS = 1000
-TRANSFORMER_PATCH_SIZE = (1, 2, 2)
-AUDIO_FREQS_SCALING = 0.144
-
-REQUIRED_COMPONENTS = (
-    "pipeline",
-    "transformer",
-    "text_encoder",
-    "tokenizer",
-    "text_encoder_2",
-    "tokenizer_2",
-    "vae",
-    "audio_vae",
-    "vocoder",
-    "scheduler",
-)
-_REQUIRED_COMPONENT_SET = frozenset(REQUIRED_COMPONENTS)
-_REQUIRED_ROLE_BY_COMPONENT = {
-    "pipeline": "pipeline",
-    "transformer": "dit",
-    "text_encoder": "qwen_text_encoder",
-    "tokenizer": "qwen_tokenizer",
-    "text_encoder_2": "clip_text_encoder",
-    "tokenizer_2": "clip_tokenizer",
-    "vae": "video_vae",
-    "audio_vae": "audio_vae",
-    "vocoder": "vocoder",
-    "scheduler": "scheduler",
-}
 _HEX_DIGITS = frozenset("0123456789abcdef")
-_DEFAULT_MANIFEST_PATH = Path(__file__).with_name("pinned_lite_5s.json")
 
 
 class CheckpointIdentityError(ValueError):
     """Raised when a checkpoint manifest or artifact fails identity checks."""
+
+
+@dataclass(frozen=True)
+class CheckpointProfile:
+    """Declarative identity constraints for one pinned checkpoint profile."""
+
+    profile: str
+    repo_id: str
+    revision: str
+    component_roles: Mapping[str, str]
+    config_contract: Mapping[str, Mapping[str, Any]] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
+
+    def __post_init__(self) -> None:
+        for name in ("profile", "repo_id", "revision"):
+            value = getattr(self, name)
+            _require(
+                isinstance(value, str) and bool(value),
+                f"profile {name} must be a non-empty string",
+            )
+        _require(
+            isinstance(self.component_roles, Mapping) and bool(self.component_roles),
+            "profile component_roles must be a non-empty mapping",
+        )
+        for component, role in self.component_roles.items():
+            _require(
+                isinstance(component, str) and bool(component),
+                "profile component_roles keys must be non-empty strings",
+            )
+            _require(
+                isinstance(role, str) and bool(role),
+                f"profile role for {component!r} must be a non-empty string",
+            )
+        roles = list(self.component_roles.values())
+        _require(len(set(roles)) == len(roles), "profile component_roles must be unique")
+        _require(
+            isinstance(self.config_contract, Mapping),
+            "profile config_contract must be a mapping",
+        )
+        for component, contract in self.config_contract.items():
+            _require(
+                component in self.component_roles,
+                f"profile config_contract component {component!r} is unknown",
+            )
+            _require(
+                isinstance(contract, Mapping),
+                f"profile config_contract[{component!r}] must be a mapping",
+            )
+        object.__setattr__(
+            self,
+            "component_roles",
+            MappingProxyType(dict(self.component_roles)),
+        )
+        object.__setattr__(
+            self,
+            "config_contract",
+            MappingProxyType(
+                {
+                    component: copy.deepcopy(dict(contract))
+                    for component, contract in self.config_contract.items()
+                }
+            ),
+        )
 
 
 def _require(condition: bool, message: str) -> None:
@@ -286,31 +311,22 @@ class CheckpointManifest:
     revision: str
     components: Mapping[str, PinnedComponent]
 
-    def validate(self) -> None:
+    def validate(self, *, profile: CheckpointProfile | None = None) -> None:
         _require(
             self.schema_version == MANIFEST_SCHEMA_VERSION,
             f"unsupported manifest schema_version {self.schema_version!r}, "
             f"expected {MANIFEST_SCHEMA_VERSION!r}",
         )
+        for name in ("profile", "repo_id", "revision"):
+            value = getattr(self, name)
+            _require(
+                isinstance(value, str) and bool(value),
+                f"manifest {name} must be a non-empty string",
+            )
         _require(
-            self.profile == LITE_PROFILE,
-            f"unsupported checkpoint profile {self.profile!r}, expected {LITE_PROFILE!r}",
+            isinstance(self.components, Mapping) and bool(self.components),
+            "manifest components must be a non-empty mapping",
         )
-        _require(
-            self.revision == LITE_REVISION,
-            f"changed checkpoint revision {self.revision!r}, expected {LITE_REVISION!r}",
-        )
-        _require(
-            self.repo_id == LITE_REPO_ID,
-            f"changed checkpoint repo_id {self.repo_id!r}, expected {LITE_REPO_ID!r}",
-        )
-        keys = set(self.components)
-        missing = sorted(_REQUIRED_COMPONENT_SET - keys)
-        if missing:
-            raise CheckpointIdentityError(f"missing required component(s): {', '.join(missing)}")
-        extra = sorted(keys - _REQUIRED_COMPONENT_SET)
-        if extra:
-            raise CheckpointIdentityError(f"unexpected component(s): {', '.join(extra)}")
         for name, component in self.components.items():
             _require(
                 isinstance(component, PinnedComponent),
@@ -318,49 +334,52 @@ class CheckpointManifest:
             )
             _require(component.name == name, f"component key {name!r} != {component.name!r}")
             component.validate()
-            expected_role = _REQUIRED_ROLE_BY_COMPONENT[name]
+        if profile is not None:
             _require(
-                component.role == expected_role,
-                f"component {name!r} role changed: expected {expected_role!r}, "
-                f"got {component.role!r}",
+                isinstance(profile, CheckpointProfile),
+                "profile must be a CheckpointProfile",
             )
+            self._validate_profile(profile)
+        roles = [component.role for component in self.components.values()]
+        _require(
+            len(set(roles)) == len(roles),
+            f"component roles must be unique, got {sorted(roles)}",
+        )
 
-        transformer = self.components["transformer"].config_expect
+    def _validate_profile(self, profile: CheckpointProfile) -> None:
         _require(
-            list(transformer.get("patch_size", ())) == list(TRANSFORMER_PATCH_SIZE),
-            f"transformer patch_size changed: {transformer.get('patch_size')!r}",
+            self.profile == profile.profile,
+            f"unsupported checkpoint profile {self.profile!r}, expected {profile.profile!r}",
         )
         _require(
-            transformer.get("audio_freqs_scaling") == AUDIO_FREQS_SCALING,
-            f"transformer audio_freqs_scaling changed: {transformer.get('audio_freqs_scaling')!r}",
+            self.revision == profile.revision,
+            f"changed checkpoint revision {self.revision!r}, expected {profile.revision!r}",
         )
         _require(
-            self.components["vae"].scaling_factor == VIDEO_VAE_SCALING_FACTOR,
-            f"video VAE scaling_factor changed: {self.components['vae'].scaling_factor!r}",
+            self.repo_id == profile.repo_id,
+            f"changed checkpoint repo_id {self.repo_id!r}, expected {profile.repo_id!r}",
         )
-        audio_vae = self.components["audio_vae"]
-        _require(
-            audio_vae.scaling_factor == AUDIO_VAE_SCALING_FACTOR,
-            f"audio VAE scaling_factor changed: {audio_vae.scaling_factor!r}",
-        )
-        _require(
-            audio_vae.config_expect.get("sample_rate") == AUDIO_SAMPLE_RATE,
-            f"audio VAE sample_rate changed: {audio_vae.config_expect.get('sample_rate')!r}",
-        )
-        _require(
-            audio_vae.config_expect.get("downsample_factor") == AUDIO_DOWNSAMPLE_FACTOR,
-            "audio VAE downsample_factor changed: "
-            f"{audio_vae.config_expect.get('downsample_factor')!r}",
-        )
-        scheduler = self.components["scheduler"].config_expect
-        _require(
-            scheduler.get("shift") == SCHEDULER_SHIFT,
-            f"scheduler shift changed: {scheduler.get('shift')!r}",
-        )
-        _require(
-            scheduler.get("num_train_timesteps") == SCHEDULER_NUM_TRAIN_TIMESTEPS,
-            f"scheduler num_train_timesteps changed: {scheduler.get('num_train_timesteps')!r}",
-        )
+        expected_components = set(profile.component_roles)
+        keys = set(self.components)
+        missing = sorted(expected_components - keys)
+        if missing:
+            raise CheckpointIdentityError(f"missing required component(s): {', '.join(missing)}")
+        extra = sorted(keys - expected_components)
+        if extra:
+            raise CheckpointIdentityError(f"unexpected component(s): {', '.join(extra)}")
+        for name, expected_role in profile.component_roles.items():
+            actual_role = self.components[name].role
+            _require(
+                actual_role == expected_role,
+                f"component {name!r} role changed: expected {expected_role!r}, "
+                f"got {actual_role!r}",
+            )
+        for name, contract in profile.config_contract.items():
+            _check_config_subset(
+                contract,
+                self.components[name].config_expect,
+                context=name,
+            )
 
     def component(self, name: str) -> PinnedComponent:
         try:
@@ -387,7 +406,13 @@ class CheckpointManifest:
         return hashlib.sha256(blob).hexdigest()
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any], *, validate: bool = True) -> "CheckpointManifest":
+    def from_dict(
+        cls,
+        data: Mapping[str, Any],
+        *,
+        validate: bool = True,
+        profile: CheckpointProfile | None = None,
+    ) -> "CheckpointManifest":
         _require(isinstance(data, Mapping), "manifest root must be a mapping")
         _check_field_names(
             data,
@@ -407,31 +432,54 @@ class CheckpointManifest:
             components=MappingProxyType(components),
         )
         if validate:
-            manifest.validate()
+            manifest.validate(profile=profile)
         return manifest
 
     @classmethod
-    def from_json_text(cls, text: str, *, validate: bool = True) -> "CheckpointManifest":
+    def from_json_text(
+        cls,
+        text: str,
+        *,
+        validate: bool = True,
+        profile: CheckpointProfile | None = None,
+    ) -> "CheckpointManifest":
         try:
             data = json.loads(text)
         except json.JSONDecodeError as exc:
             raise CheckpointIdentityError(f"invalid manifest JSON: {exc}") from exc
-        return cls.from_dict(data, validate=validate)
+        return cls.from_dict(data, validate=validate, profile=profile)
 
     @classmethod
-    def from_json_file(cls, path: str | Path, *, validate: bool = True) -> "CheckpointManifest":
+    def from_json_file(
+        cls,
+        path: str | Path,
+        *,
+        validate: bool = True,
+        profile: CheckpointProfile | None = None,
+    ) -> "CheckpointManifest":
         manifest_path = Path(path)
         try:
             text = manifest_path.read_text(encoding="utf-8")
         except OSError as exc:
             raise CheckpointIdentityError(f"cannot read manifest {manifest_path}: {exc}") from exc
-        return cls.from_json_text(text, validate=validate)
+        return cls.from_json_text(text, validate=validate, profile=profile)
+
+
+def load_manifest(
+    path: str | Path,
+    *,
+    profile: CheckpointProfile | None = None,
+) -> CheckpointManifest:
+    """Load and validate a fresh checkpoint manifest."""
+    return CheckpointManifest.from_json_file(path, profile=profile)
 
 
 def load_lite_manifest(path: str | Path | None = None) -> CheckpointManifest:
     """Load and validate a fresh copy of the pinned Lite manifest."""
-    manifest_path = _DEFAULT_MANIFEST_PATH if path is None else Path(path)
-    return CheckpointManifest.from_json_file(manifest_path)
+    from rl_engine.models.kandinsky.profiles import LITE_MANIFEST_PATH, LITE_PROFILE_SPEC
+
+    manifest_path = LITE_MANIFEST_PATH if path is None else Path(path)
+    return load_manifest(manifest_path, profile=LITE_PROFILE_SPEC)
 
 
 def file_sha256(path: str | Path, *, chunk_size: int = 1 << 20) -> str:
@@ -580,14 +628,21 @@ def verify_checkpoint(
     root: str | Path,
     manifest: CheckpointManifest | None = None,
     *,
+    profile: CheckpointProfile | None = None,
     verify_tensors: bool = True,
     verify_configs: bool = True,
 ) -> CheckpointManifest:
     """Verify all pinned components of a local checkpoint directory."""
-    manifest = load_lite_manifest() if manifest is None else manifest
-    manifest.validate()
+    if manifest is None:
+        if profile is not None:
+            raise CheckpointIdentityError(
+                "verify_checkpoint requires a manifest when a profile is supplied"
+            )
+        manifest = load_lite_manifest()
+    else:
+        manifest.validate(profile=profile)
     root_path = Path(root)
-    for name in REQUIRED_COMPONENTS:
+    for name in sorted(manifest.components):
         component = manifest.components[name]
         for pinned_file in component.files.values():
             relative = PurePosixPath(pinned_file.path)
