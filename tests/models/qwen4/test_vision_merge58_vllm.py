@@ -24,6 +24,7 @@ HAS_WEIGHTS = (UPSTREAM / "model-00033-of-00033.safetensors").is_file()
 _LIVE_CHECK = Path(__file__).resolve().parent / "_live_vllm_merger_check.py"
 _LIVE_TP2_CHECK = Path(__file__).resolve().parent / "_live_vllm_merger_tp2_check.py"
 
+
 def _resolve_vllm_python() -> str | None:
     """Return ``RL_KERNEL_VLLM_PYTHON`` if it can ``import vllm`` (+ torch)."""
     candidate = os.environ.get("RL_KERNEL_VLLM_PYTHON")
