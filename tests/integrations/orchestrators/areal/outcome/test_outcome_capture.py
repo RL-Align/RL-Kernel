@@ -8,6 +8,7 @@ keys only) of the joint re-run on ``handoff/h100-areal-rerun-results-20261129``.
 from __future__ import annotations
 
 import json
+import shutil
 import statistics
 from pathlib import Path
 
@@ -17,6 +18,7 @@ from rl_engine.integrations.orchestrators.areal.experiments.outcome import captu
 
 pytestmark = pytest.mark.unit
 ROUND1 = Path(__file__).parent / "fixtures" / "round1"
+SEED3 = Path(__file__).parent / "fixtures" / "pilot_a_seed3"
 
 
 def _round1(name: str) -> dict:
@@ -205,3 +207,86 @@ def test_staleness_is_token_weighted():
     assert out["mean_lag"] == pytest.approx(0.375 + 2 * 0.375)
     assert out["max_lag"] == 2.0
     assert capture.realized_staleness([])["mean_lag"] is None
+
+
+# Task 13 (AReaL#3 log_rollout_train_consistency_stats): importance-ratio deviations.
+RATIO_ABS_DEV_KEYS = {
+    "same_version_ratio_abs_dev": (
+        "compute_logp/consistency/same_version_importance_ratio_abs_dev/avg"
+    ),
+    "same_version_ratio_abs_dev_max": (
+        "compute_logp/consistency/same_version_importance_ratio_abs_dev/max"
+    ),
+    "stale_ratio_abs_dev": "compute_logp/consistency/stale_importance_ratio_abs_dev/avg",
+    "stale_ratio_abs_dev_max": "compute_logp/consistency/stale_importance_ratio_abs_dev/max",
+}
+
+
+def test_task13_ratio_abs_dev_keys_are_captured(tmp_path):
+    """The full AReaL#3 avg/max ratio keys land in the per-step records."""
+
+    rows = [_row(0, 10.0), _row(1, 20.0)]
+    values = {
+        "same_version_ratio_abs_dev": [0.25, 0.5],
+        "same_version_ratio_abs_dev_max": [1.0, 2.0],
+        "stale_ratio_abs_dev": [0.05, 0.15],
+        "stale_ratio_abs_dev_max": [0.5, 1.5],
+    }
+    for i, row in enumerate(rows):
+        for name, key in RATIO_ABS_DEV_KEYS.items():
+            row["stats"][key] = values[name][i]
+    record = capture.capture(_write_run(tmp_path / "r", rows, {"returncode": 0}))
+    steps = record["steps"]
+    assert steps[0]["same_version_ratio_abs_dev"] == pytest.approx(0.25)
+    assert steps[0]["same_version_ratio_abs_dev_max"] == pytest.approx(1.0)
+    assert steps[0]["stale_ratio_abs_dev"] == pytest.approx(0.05)
+    assert steps[1]["stale_ratio_abs_dev"] == pytest.approx(0.15)
+    assert steps[1]["stale_ratio_abs_dev_max"] == pytest.approx(1.5)
+
+
+def test_task13_nonfinite_ratio_abs_dev_keeps_only_the_flag(tmp_path):
+    """NaN/inf ratios (teed as strings or floats) are flagged, never read as values."""
+
+    row = _row(0, 10.0)
+    row["stats"].update(
+        {
+            "compute_logp/consistency/same_version_importance_ratio_abs_dev/avg": "nan",
+            "compute_logp/consistency/same_version_importance_ratio_abs_dev/max": "inf",
+            "compute_logp/consistency/stale_importance_ratio_abs_dev/avg": float("inf"),
+            "compute_logp/consistency/stale_importance_ratio_abs_dev/max": 0.25,
+        }
+    )
+    step = capture.capture(_write_run(tmp_path / "r", [row], {"returncode": 0}))["steps"][0]
+    for name in ("same_version_ratio_abs_dev", "same_version_ratio_abs_dev_max",
+                 "stale_ratio_abs_dev"):  # fmt: skip
+        assert name not in step
+        assert step[f"{name}_nonfinite"] is True
+    assert step["stale_ratio_abs_dev_max"] == pytest.approx(0.25)
+    assert "stale_ratio_abs_dev_max_nonfinite" not in step
+
+
+def test_task13_ratio_abs_dev_keys_are_omitted_per_step_when_absent(tmp_path):
+    """Older stats without the keys leave the fields out instead of writing zeros."""
+
+    rows = [_row(0, 10.0), _row(1, 20.0)]
+    rows[0]["stats"]["compute_logp/consistency/stale_importance_ratio_abs_dev/avg"] = 0.4
+    record = capture.capture(_write_run(tmp_path / "r", rows, {"returncode": 0}))
+    assert record["steps"][0]["stale_ratio_abs_dev"] == pytest.approx(0.4)
+    for step in record["steps"][1:]:
+        for metric in RATIO_ABS_DEV_KEYS:
+            assert metric not in step
+
+
+def test_pilot_a_seed3_regression_omits_ratio_abs_dev(tmp_path):
+    """The seed-3 pilot fixtures predate task 13: capture stays clean without the keys."""
+
+    for run_name in ("pilot_a-B0-s3", "pilot_a-B1-s3"):
+        run = tmp_path / run_name
+        (run / "launch").mkdir(parents=True)
+        shutil.copy(SEED3 / run_name / "stats.jsonl", run / "launch" / "stats.jsonl")
+        record = capture.capture(run)
+        assert record["steps_completed"] == 10
+        assert record["steps"][0]["same_version_tokens"] > 0
+        for step in record["steps"]:
+            for metric in RATIO_ABS_DEV_KEYS:
+                assert metric not in step

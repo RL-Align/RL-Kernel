@@ -14,8 +14,9 @@ margins, summary-table rows, curves) and adds what task 18 delivers for both arm
 - realized staleness (``controls.realized_staleness``) and the confound flag;
 - same-version consistency per arm and B1's zero-mismatch gate (``consistency_gate``), and
   the matched-controls check (``matching``) the launch wrote;
-- the ratio-decomposition fields (``ratio_deviation_numeric`` / ``_policy_lag``), empty until
-  task 13 provides them;
+- task 13's ratio decomposition: ``same_version_ratio_abs_dev`` and ``stale_ratio_abs_dev``
+  aggregated side by side per arm (never subtracted), with the consistency regime and a
+  measured / partial / absent status;
 - the **partial** pilot-decision row for B1. The decision table itself needs pilot b's B2
   (task 19); this row is marked provisional.
 
@@ -42,7 +43,7 @@ from rl_engine.integrations.orchestrators.areal.experiments.outcome.protocol_vie
     load_view,
 )
 
-SCHEMA = "rlkernel.areal.outcome.pilot_a.v1"
+SCHEMA = "rlkernel.areal.outcome.pilot_a.v2"
 PHASE = "pilot_a"
 BASELINE, CANDIDATE = "B0", "B1"
 # AReaL timeperf phases of one update, in pipeline order (save/eval/recovery are excluded).
@@ -50,7 +51,7 @@ PHASES = (
     "rollout", "recompute_logp", "compute_advantage", "train_step", "update_weights",
     "clear_batches",
 )  # fmt: skip
-RATIO_FIELDS = ("ratio_deviation_numeric", "ratio_deviation_policy_lag")
+RATIO_FIELDS = ("same_version_ratio_abs_dev", "stale_ratio_abs_dev")
 STALENESS_FIELDS = ("lag0_fraction", "lag1_fraction", "lag2plus_fraction", "mean_lag", "max_lag")
 
 
@@ -83,16 +84,45 @@ def step_breakdown(
     return out
 
 
+REGIME_STRICT = "Strict (stale = policy lag)"
+REGIME_RELAXED = "Relaxed (mixed)"
+REGIME_NATIVE = "Native (mixed lag + numeric)"
+REGIME_NATIVE_CORRECTION = "Native + correction (mixed lag + numeric)"
+REGIME_UNKNOWN = "Unknown"
+_REGIME_BY_ARM = {
+    "b1": REGIME_STRICT,
+    "b2": REGIME_RELAXED,
+    "b0": REGIME_NATIVE,
+    "b0+": REGIME_NATIVE_CORRECTION,
+}
+
+
+def _ratio_regime(record: Mapping[str, Any]) -> str:
+    """What the stale ratio metric means for this arm's consistency regime."""
+    arm = str(record.get("arm") or "").strip().lower()
+    return _REGIME_BY_ARM.get(arm, REGIME_UNKNOWN)
+
+
 def ratio_decomposition(record: Mapping[str, Any]) -> dict[str, Any]:
-    """Run means of task 13's per-step fields; ``pending`` until a run carries them."""
+    """Task 13's ratio deviations per arm, each field aggregated independently.
+
+    The two metrics live on disjoint token sets and are never subtracted. ``status`` is
+    ``measured`` when both fields cover steps, ``partial`` when exactly one does, and
+    ``absent`` when neither does (runs that predate task 13).
+    """
 
     out: dict[str, Any] = {}
-    present = False
     for name in RATIO_FIELDS:
         values = [float(s[name]) for s in record.get("steps", []) if s.get(name) is not None]
-        present = present or bool(values)
-        out[name] = _mean(values)
-    out["status"] = "measured" if present else "pending task 13"
+        out[name] = {"mean": _mean(values), "steps": len(values)}
+    out["regime"] = _ratio_regime(record)
+    steps = [out[name]["steps"] for name in RATIO_FIELDS]
+    if all(steps):
+        out["status"] = "measured"
+    elif any(steps):
+        out["status"] = "partial"
+    else:
+        out["status"] = "absent"
     return out
 
 
@@ -416,13 +446,28 @@ def render_markdown(pilot: Mapping[str, Any], view: ProtocolView) -> str:
                 f"against {entry['reference']}; allowed revision differences: "
                 f"{entry['allowed_revision_differences'] or 'none'}"
             )
-    lines += ["", "## Ratio decomposition (task 13)", "",
-              "| arm | numeric | policy lag | status |", "|---|---:|---:|---|"]  # fmt: skip
+    lines += [
+        "",
+        "## Ratio decomposition (task 13)",
+        "",
+        "`same_version_ratio_abs_dev` and `stale_ratio_abs_dev` live on disjoint token sets "
+        "and are reported side by side, never subtracted: the stale deviation can be smaller "
+        "than the same-version one. Under Strict (`B1`), same-version tokens compare identical "
+        "weights (deviation 0) and the stale metric is pure policy lag; under Relaxed (`B2`) "
+        "it mixes policy lag with residual mismatch; under Native (`B0`) and Native + "
+        "correction (`B0+`) it mixes policy lag with numerical mismatch.",
+        "",
+        "| arm | regime | same-version ratio dev | same-version steps | stale ratio dev "
+        "| stale steps | status |",
+        "|---|---|---:|---:|---:|---:|---|",
+    ]
     for arm in order:
         r = arms[arm]["ratio_decomposition"]
+        same = r["same_version_ratio_abs_dev"]
+        stale = r["stale_ratio_abs_dev"]
         lines.append(
-            f"| {arm} | {_f(r['ratio_deviation_numeric'])} | "
-            f"{_f(r['ratio_deviation_policy_lag'])} | {r['status']} |"
+            f"| {arm} | {r['regime']} | {_f(same['mean'])} | {_f(same['steps'])} | "
+            f"{_f(stale['mean'])} | {_f(stale['steps'])} | {r['status']} |"
         )
     row = pilot["decision_row"]
     lines += ["", "## Pilot decision row (partial: B1 only)", ""]
