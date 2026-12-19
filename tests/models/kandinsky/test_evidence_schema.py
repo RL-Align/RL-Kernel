@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 
 import pytest
 import torch
@@ -197,6 +198,29 @@ def test_synthetic_trace_round_trip():
 
 def _payload() -> dict:
     return json.loads(_trace().to_json())
+
+
+def _create_evidence(**overrides):
+    trace = _trace()
+    kwargs = {
+        "run_id": trace.run_id,
+        "profile": trace.profile,
+        "checkpoint_digest": trace.checkpoint_digest,
+        "component_digests": dict(trace.component_digests),
+        "code_revision": trace.code_revision,
+        "device": trace.device,
+        "driver": trace.driver,
+        "dtype": trace.dtype,
+        "attention_route": trace.attention_route,
+        "deterministic_flags": dict(trace.deterministic_flags),
+        "scheduler_config": dict(trace.scheduler_config),
+        "initial_rng_state": dict(trace.initial_rng_state),
+        "inputs": trace.inputs,
+        "adapter": trace.adapter,
+        "steps": trace.steps,
+    }
+    kwargs.update(overrides)
+    return EvidenceTrace.create(**kwargs)
 
 
 def test_rejects_missing_fields():
@@ -397,6 +421,88 @@ def test_scheduler_state_normalizes_numeric_fields():
     state = StreamSchedulerState("video", 0, 1000, 1)
     assert isinstance(state.timestep, float)
     assert isinstance(state.sigma, float)
+
+
+def test_rejects_nested_mapping_non_string_keys():
+    with pytest.raises(EvidenceError, match="keys must be strings"):
+        _create_evidence(scheduler_config={"per_step": {2: "a"}})
+    with pytest.raises(EvidenceError, match="keys must be strings"):
+        _create_evidence(initial_rng_state={"nested": [{"2": "a", 10: "b"}]})
+
+
+def test_enum_fields_reject_unhashable_values():
+    with pytest.raises(EvidenceError, match="unsupported tensor dtype"):
+        TensorRecord(
+            name="x",
+            role="r",
+            dtype=[],
+            shape=(1,),
+            layout="B",
+            digest="a" * 64,
+            device="cpu",
+        )
+    with pytest.raises(EvidenceError, match="invalid scheduler stream"):
+        StreamSchedulerState([], 0, 1.0, 1.0)
+    with pytest.raises(EvidenceError, match="invalid adapter kind"):
+        AdapterProvenance([], "a" * 64, None, None, None, None, "base", ())
+    with pytest.raises(EvidenceError, match="invalid adapter merge_mode"):
+        AdapterProvenance("base", "a" * 64, None, None, None, None, [], ())
+    with pytest.raises(EvidenceError, match="unsupported run dtype"):
+        _create_evidence(dtype=[])
+
+
+def test_numeric_overflow_raises_evidence_error():
+    with pytest.raises(EvidenceError, match="scheduler timestep"):
+        StreamSchedulerState("video", 0, 10**400, 1.0)
+    with pytest.raises(EvidenceError, match="adapter alpha"):
+        AdapterProvenance.lora(
+            base_digest="a" * 64,
+            adapter_digest="b" * 64,
+            rank=32,
+            alpha=10**400,
+            scale=1.0,
+            merge_mode="fused",
+            target_modules=("to_query",),
+        )
+
+
+def test_constructors_detach_mutable_inputs():
+    mask = {"kind": "clean_tail", "nested": {"values": [1, 2]}}
+    record = TensorRecord.from_tensor(
+        torch.zeros(1),
+        name="latent",
+        role="video_latent",
+        layout="B",
+        mask=mask,
+    )
+    mask["nested"]["values"].append(3)
+    assert record.mask["kind"] == "clean_tail"
+    assert list(record.mask["nested"]["values"]) == [1, 2]
+    with pytest.raises(TypeError):
+        record.mask["nested"]["values"] = (9,)
+    serialized = record.to_dict()
+    serialized["mask"]["nested"]["values"].append(9)
+    assert list(record.to_dict()["mask"]["nested"]["values"]) == [1, 2]
+
+    original = _step(0)
+    branches = dict(original.branches)
+    step = replace(original, branches=branches)
+    branches.clear()
+    assert set(step.branches) == {"positive", "negative"}
+    serialized_step = step.to_dict()
+    serialized_step["branches"]["positive"]["video_velocity"]["digest"] = "f" * 64
+    assert step.branches["positive"].video_velocity.digest != "f" * 64
+
+    nested_config = {"per_step": {"2": "a"}}
+    trace = _create_evidence(scheduler_config=nested_config)
+    nested_config["per_step"]["2"] = "mutated"
+    assert trace.scheduler_config["per_step"]["2"] == "a"
+    with pytest.raises(TypeError):
+        trace.scheduler_config["per_step"]["2"] = "mutated"
+    trace_dict = trace.to_dict()
+    trace_dict["scheduler_config"]["per_step"]["2"] = "mutated"
+    assert trace.scheduler_config["per_step"]["2"] == "a"
+    trace.validate()
 
 
 def test_stream_scheduler_state_rejects_swapped_streams():

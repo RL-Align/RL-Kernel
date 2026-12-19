@@ -72,14 +72,14 @@ def _require_int(value: Any, name: str, *, minimum: int = 0) -> int:
 
 
 def _require_number(value: Any, name: str, *, positive: bool = False) -> float:
-    _require(
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(float(value))
-        and (not positive or float(value) > 0.0),
-        f"{name} must be a finite{' positive' if positive else ''} number",
-    )
-    return float(value)
+    message = f"{name} must be a finite{' positive' if positive else ''} number"
+    _require(isinstance(value, (int, float)) and not isinstance(value, bool), message)
+    try:
+        normalized = float(value)
+    except (OverflowError, ValueError) as exc:
+        raise EvidenceError(message) from exc
+    _require(math.isfinite(normalized) and (not positive or normalized > 0.0), message)
+    return normalized
 
 
 def _plain_json(value: Any) -> Any:
@@ -90,10 +90,19 @@ def _plain_json(value: Any) -> Any:
     return value
 
 
+def _validate_json_keys(value: Any, name: str) -> None:
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            _require(isinstance(key, str), f"{name} keys must be strings")
+            _validate_json_keys(item, name)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _validate_json_keys(item, name)
+
+
 def _validate_json_mapping(value: Any, name: str) -> Mapping[str, Any]:
     _require(isinstance(value, Mapping), f"{name} must be a mapping")
-    for key in value:
-        _require(isinstance(key, str), f"{name} keys must be strings")
+    _validate_json_keys(value, name)
     try:
         json.dumps(_plain_json(value), sort_keys=True, allow_nan=False)
     except (TypeError, ValueError) as exc:
@@ -101,13 +110,17 @@ def _validate_json_mapping(value: Any, name: str) -> Mapping[str, Any]:
     return value
 
 
-def _prepare_json_mapping(value: Any, name: str) -> dict[str, Any]:
-    _validate_json_mapping(value, name)
-    return _plain_json(value)
+def _freeze_json(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return MappingProxyType({key: _freeze_json(item) for key, item in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_json(item) for item in value)
+    return value
 
 
 def _freeze_json_mapping(value: Any, name: str) -> Mapping[str, Any]:
-    return MappingProxyType(_prepare_json_mapping(value, name))
+    _validate_json_mapping(value, name)
+    return _freeze_json(value)
 
 
 def _check_fields(
@@ -166,7 +179,10 @@ class TensorRecord:
     def __post_init__(self) -> None:
         _require_str(self.name, "tensor name")
         _require_str(self.role, "tensor role")
-        _require(self.dtype in SUPPORTED_DTYPES, f"unsupported tensor dtype {self.dtype!r}")
+        _require(
+            isinstance(self.dtype, str) and self.dtype in SUPPORTED_DTYPES,
+            f"unsupported tensor dtype {self.dtype!r}",
+        )
         _require(
             isinstance(self.shape, tuple)
             and all(
@@ -179,7 +195,9 @@ class TensorRecord:
         _require_sha(self.digest, f"tensor {self.name!r} digest")
         _require_str(self.device, f"tensor {self.name!r} device")
         if self.mask is not None:
-            _validate_json_mapping(self.mask, f"tensor {self.name!r} mask")
+            object.__setattr__(
+                self, "mask", _freeze_json_mapping(self.mask, f"tensor {self.name!r} mask")
+            )
 
     @classmethod
     def from_tensor(
@@ -202,7 +220,7 @@ class TensorRecord:
             layout=layout,
             digest=tensor_digest(cpu, layout=layout),
             device=device if device is not None else str(tensor.device),
-            mask=_prepare_json_mapping(mask, f"tensor {name!r} mask") if mask is not None else None,
+            mask=mask,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -244,7 +262,7 @@ class TensorRecord:
             layout=data["layout"],
             digest=data["digest"],
             device=data["device"],
-            mask=_prepare_json_mapping(mask, f"{context}.mask") if mask is not None else None,
+            mask=mask,
         )
 
 
@@ -258,12 +276,15 @@ class StreamSchedulerState:
     sigma: float
 
     def __post_init__(self) -> None:
-        _require(self.stream in {"video", "audio"}, f"invalid scheduler stream {self.stream!r}")
+        _require(
+            isinstance(self.stream, str) and self.stream in {"video", "audio"},
+            f"invalid scheduler stream {self.stream!r}",
+        )
         _require_int(self.cursor, f"{self.stream} scheduler cursor")
-        _require_number(self.timestep, f"{self.stream} scheduler timestep")
-        _require_number(self.sigma, f"{self.stream} scheduler sigma")
-        object.__setattr__(self, "timestep", float(self.timestep))
-        object.__setattr__(self, "sigma", float(self.sigma))
+        timestep = _require_number(self.timestep, f"{self.stream} scheduler timestep")
+        sigma = _require_number(self.sigma, f"{self.stream} scheduler sigma")
+        object.__setattr__(self, "timestep", timestep)
+        object.__setattr__(self, "sigma", sigma)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -386,6 +407,7 @@ class StepTrace:
                 isinstance(branch, BranchTrace) and branch.name == name,
                 f"branch {name!r} does not match its key",
             )
+        object.__setattr__(self, "branches", MappingProxyType(dict(self.branches)))
         _require_sha(self.digest, f"step {self.step} digest")
 
     def _payload_dict(self) -> dict[str, Any]:
@@ -493,10 +515,13 @@ class AdapterProvenance:
     target_modules: tuple[str, ...]
 
     def __post_init__(self) -> None:
-        _require(self.kind in {"base", "lora"}, f"invalid adapter kind {self.kind!r}")
+        _require(
+            isinstance(self.kind, str) and self.kind in {"base", "lora"},
+            f"invalid adapter kind {self.kind!r}",
+        )
         _require_sha(self.base_digest, "adapter base_digest")
         _require(
-            self.merge_mode in SUPPORTED_MERGE_MODES,
+            isinstance(self.merge_mode, str) and self.merge_mode in SUPPORTED_MERGE_MODES,
             f"invalid adapter merge_mode {self.merge_mode!r}",
         )
         _require(
@@ -518,11 +543,11 @@ class AdapterProvenance:
         )
         _require_sha(self.adapter_digest, "adapter adapter_digest")
         _require_int(self.rank, "adapter rank", minimum=1)
-        _require_number(self.alpha, "adapter alpha", positive=True)
-        _require_number(self.scale, "adapter scale", positive=True)
+        alpha = _require_number(self.alpha, "adapter alpha", positive=True)
+        scale = _require_number(self.scale, "adapter scale", positive=True)
         _require(bool(self.target_modules), "LoRA adapter must list target_modules")
-        object.__setattr__(self, "alpha", float(self.alpha))
-        object.__setattr__(self, "scale", float(self.scale))
+        object.__setattr__(self, "alpha", alpha)
+        object.__setattr__(self, "scale", scale)
 
     @classmethod
     def base(cls, base_digest: str) -> "AdapterProvenance":
@@ -637,25 +662,32 @@ class EvidenceTrace:
             f"unsupported trace schema_version {self.schema_version!r}, "
             f"expected {TRACE_SCHEMA_VERSION!r}",
         )
+        for field_name in (
+            "component_digests",
+            "deterministic_flags",
+            "scheduler_config",
+            "initial_rng_state",
+        ):
+            frozen = _freeze_json_mapping(getattr(self, field_name), field_name)
+            object.__setattr__(self, field_name, frozen)
         _require_str(self.run_id, "run_id")
         _require_str(self.profile, "profile")
         _require_sha(self.checkpoint_digest, "checkpoint_digest")
-        _validate_json_mapping(self.component_digests, "component_digests")
         _require(bool(self.component_digests), "component_digests must not be empty")
         for name, digest in self.component_digests.items():
             _require_sha(digest, f"component_digests[{name!r}]")
         _require_str(self.code_revision, "code_revision")
         _require_str(self.device, "device")
         _require_str(self.driver, "driver")
-        _require(self.dtype in SUPPORTED_DTYPES, f"unsupported run dtype {self.dtype!r}")
+        _require(
+            isinstance(self.dtype, str) and self.dtype in SUPPORTED_DTYPES,
+            f"unsupported run dtype {self.dtype!r}",
+        )
         _require_str(self.attention_route, "attention_route")
-        _validate_json_mapping(self.deterministic_flags, "deterministic_flags")
         _require(
             all(isinstance(value, bool) for value in self.deterministic_flags.values()),
             "deterministic_flags values must be booleans",
         )
-        _validate_json_mapping(self.scheduler_config, "scheduler_config")
-        _validate_json_mapping(self.initial_rng_state, "initial_rng_state")
         _require(isinstance(self.inputs, tuple), "inputs must be a tuple of TensorRecord")
         for tensor in self.inputs:
             _require(isinstance(tensor, TensorRecord), "inputs entries must be TensorRecord")
@@ -757,15 +789,15 @@ class EvidenceTrace:
             run_id=run_id,
             profile=profile,
             checkpoint_digest=checkpoint_digest,
-            component_digests=_freeze_json_mapping(component_digests, "component_digests"),
+            component_digests=component_digests,
             code_revision=code_revision,
             device=device,
             driver=driver,
             dtype=dtype,
             attention_route=attention_route,
-            deterministic_flags=_freeze_json_mapping(deterministic_flags, "deterministic_flags"),
-            scheduler_config=_freeze_json_mapping(scheduler_config, "scheduler_config"),
-            initial_rng_state=_freeze_json_mapping(initial_rng_state, "initial_rng_state"),
+            deterministic_flags=deterministic_flags,
+            scheduler_config=scheduler_config,
+            initial_rng_state=initial_rng_state,
             inputs=tuple(inputs),
             adapter=adapter,
             steps=tuple(sealed_steps),
@@ -820,23 +852,15 @@ class EvidenceTrace:
             run_id=data["run_id"],
             profile=data["profile"],
             checkpoint_digest=data["checkpoint_digest"],
-            component_digests=_freeze_json_mapping(
-                data["component_digests"], "trace.component_digests"
-            ),
+            component_digests=data["component_digests"],
             code_revision=data["code_revision"],
             device=data["device"],
             driver=data["driver"],
             dtype=data["dtype"],
             attention_route=data["attention_route"],
-            deterministic_flags=_freeze_json_mapping(
-                data["deterministic_flags"], "trace.deterministic_flags"
-            ),
-            scheduler_config=_freeze_json_mapping(
-                data["scheduler_config"], "trace.scheduler_config"
-            ),
-            initial_rng_state=_freeze_json_mapping(
-                data["initial_rng_state"], "trace.initial_rng_state"
-            ),
+            deterministic_flags=data["deterministic_flags"],
+            scheduler_config=data["scheduler_config"],
+            initial_rng_state=data["initial_rng_state"],
             inputs=inputs,
             adapter=AdapterProvenance.from_dict(data["adapter"]),
             steps=steps,
