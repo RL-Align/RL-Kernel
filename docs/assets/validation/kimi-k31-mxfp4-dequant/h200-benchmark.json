@@ -109,9 +109,7 @@
           0.3479680120944977,
           0.35209599137306213
         ],
-        "incremental_peak_bytes": 143131136,
-        "effective_tbps": 0.07988186015789199,
-        "percent_of_copy_roof": 1.9326238885347045
+        "incremental_peak_bytes": 143131136
       }
     },
     {
@@ -175,9 +173,7 @@
           3.741568088531494,
           3.7434239387512207
         ],
-        "incremental_peak_bytes": 2290090496,
-        "effective_tbps": 0.11901464581564988,
-        "percent_of_copy_roof": 2.879383969454269
+        "incremental_peak_bytes": 2290090496
       }
     },
     {
@@ -241,9 +237,7 @@
           14.672479629516602,
           14.677056312561035
         ],
-        "incremental_peak_bytes": 9160360448,
-        "effective_tbps": 0.12154769145908406,
-        "percent_of_copy_roof": 2.940667275971838
+        "incremental_peak_bytes": 9160360448
       }
     },
     {
@@ -307,9 +301,7 @@
           25.60220718383789,
           25.618816375732422
         ],
-        "incremental_peak_bytes": 16030630400,
-        "effective_tbps": 0.12185837244491066,
-        "percent_of_copy_roof": 2.9481837445885573
+        "incremental_peak_bytes": 16030630400
       }
     },
     {
@@ -373,9 +365,7 @@
           0.35705599188804626,
           0.36377599835395813
         ],
-        "incremental_peak_bytes": 143131136,
-        "effective_tbps": 0.07711621595348393,
-        "percent_of_copy_roof": 1.8657132026034815
+        "incremental_peak_bytes": 143131136
       }
     },
     {
@@ -439,9 +429,7 @@
           3.74182391166687,
           3.7417280673980713
         ],
-        "incremental_peak_bytes": 2290090496,
-        "effective_tbps": 0.11911689253404006,
-        "percent_of_copy_roof": 2.881857678129738
+        "incremental_peak_bytes": 2290090496
       }
     },
     {
@@ -505,9 +493,7 @@
           14.67033576965332,
           14.671392440795898
         ],
-        "incremental_peak_bytes": 9160360448,
-        "effective_tbps": 0.12155670524292671,
-        "percent_of_copy_roof": 2.9408853511887387
+        "incremental_peak_bytes": 9160360448
       }
     },
     {
@@ -571,9 +557,7 @@
           25.615840911865234,
           25.61689567565918
         ],
-        "incremental_peak_bytes": 16030630400,
-        "effective_tbps": 0.12179066363777018,
-        "percent_of_copy_roof": 2.946545629778947
+        "incremental_peak_bytes": 16030630400
       }
     }
   ]

@@ -26,8 +26,10 @@ def _require_sm90(device: torch.device) -> ModuleType:
         raise MXFP4ContractError("K31 MXFP4 operators require NVIDIA CUDA Hopper SM90")
     if torch.cuda.get_device_capability(device) != (9, 0):
         raise MXFP4ContractError("K31 MXFP4 operators require NVIDIA CUDA Hopper SM90")
-    if _C is None or not hasattr(_C, "k31_mxfp4_dequant_bf16"):
-        raise RuntimeError("rl_engine._C was built without the K31 MXFP4 operators")
+    required = ("k31_mxfp4_dequant_bf16", "k31_mxfp4_dequant_fp32", "k31_mxfp4_epilogue")
+    missing = [name for name in required if not callable(getattr(_C, name, None))]
+    if missing:
+        raise RuntimeError(f"Rebuild rl_engine._C with the K31 MXFP4 operators, missing {missing}")
     return _C
 
 

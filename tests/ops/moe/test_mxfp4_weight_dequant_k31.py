@@ -304,6 +304,57 @@ def test_weight_metadata_guards(shape, scale_shape, packed_dtype, scale_device, 
             fn(packed, scales)
 
 
+@pytest.mark.parametrize("missing", ["dequant_bf16", "dequant_fp32", "epilogue"])
+def test_partial_extension_fails_closed(monkeypatch, missing):
+    from rl_engine.backends.cuda.moe import mxfp4_weight_dequant as backend
+
+    ext = SimpleNamespace()
+    for name in ("dequant_bf16", "dequant_fp32", "epilogue"):
+        if name != missing:
+            setattr(ext, "k31_mxfp4_" + name, lambda: None)
+    monkeypatch.setattr(backend, "_C", ext)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (9, 0))
+    monkeypatch.setattr(torch.version, "hip", None)
+    with pytest.raises(RuntimeError, match="k31_mxfp4_" + missing):
+        backend._require_sm90(torch.device("cuda"))
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_single_block_epilogue_scales(device: str) -> None:
+    # One K=32 block per row. Independent pre-scaled products are exact here.
+    x = torch.tensor([[1.0, 0.5], [-2.0, 1.0]], device=device).repeat(1, 16)
+    w = torch.tensor([[1.5, 1.0], [0.5, -3.0]], device=device).repeat(1, 16)
+    rows = torch.tensor([126, 129], dtype=torch.uint8, device=device)
+    cols = torch.tensor([128, 125], dtype=torch.uint8, device=device)
+    acc = (x[:, None, :] * w[None, :, :]).sum(-1)
+    scaled_x = x * x.new_tensor([[0.5], [4.0]])
+    scaled_w = w * w.new_tensor([[2.0], [0.25]])
+    expected = (scaled_x[:, None, :] * scaled_w[None, :, :]).sum(-1).bfloat16()
+    epilogue = mxfp4_apply_epilogue if device == "cuda" else ref.mxfp4_epilogue
+    out = epilogue(acc, validate_e8m0_scale(rows), validate_e8m0_scale(cols))
+    assert isinstance(out, torch.Tensor)
+    _assert_bits(out, expected)
+
+
+@_HOPPER_ONLY
+def test_repeated_validated_calls_do_not_extract_scalars(monkeypatch):
+    codes = torch.full((2, 16), 0x22, dtype=torch.uint8, device="cuda")
+    weight = validate_k31_mxfp4_weight_pair(codes, codes.new_full((2, 1), 127))
+    rows = validate_e8m0_scale(codes.new_full((2,), 127))
+    routing = validate_finite_scale(torch.ones(2, device="cuda"))
+
+    def reject_item(*args, **kwargs):
+        pytest.fail("unexpected scalar read after validation")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.Tensor, "item", reject_item)
+        for _ in range(2):
+            acc = mxfp4_dequant_weight(weight, dtype=torch.float32)
+            out = mxfp4_apply_epilogue(acc, row_scale=rows, out_scale_vec=routing)
+    assert isinstance(out, torch.Tensor)
+    _assert_bits(out, torch.ones_like(out))
+
+
 def test_load_guards_and_cpu_dispatch() -> None:
     packed = torch.zeros((2, 16), dtype=torch.uint8)
     scales = torch.full((2, 1), 255, dtype=torch.uint8)

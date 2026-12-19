@@ -129,14 +129,15 @@ def run(warmups: int, samples: int, seed: int) -> dict[str, Any]:
         n, k = schema.logical_shape("w1" if projection == "w1/w3" else "w2")
         for experts in (1, 16, 64, 112):
             case = _measure_case(projection, (experts, n, k), generator, flush, warmups, samples)
-            for label in ("strict", "pytorch"):
-                measurement = case[label]
-                measurement["effective_tbps"] = case["logical_read_write_bytes"] / (
-                    measurement["median_ms"] * 1e9
-                )
-                measurement["percent_of_copy_roof"] = (
-                    100 * measurement["effective_tbps"] / roof["bandwidth_tbps"]
-                )
+            # Only the single-pass strict kernel has this traffic model.
+            # PyTorch materializes FP32 intermediates before its BF16 cast.
+            measurement = case["strict"]
+            measurement["effective_tbps"] = case["logical_read_write_bytes"] / (
+                measurement["median_ms"] * 1e9
+            )
+            measurement["percent_of_copy_roof"] = (
+                100 * measurement["effective_tbps"] / roof["bandwidth_tbps"]
+            )
             cases.append(case)
             print(
                 f"{projection:5s} E={experts:3d}: "
@@ -170,6 +171,7 @@ def main() -> None:
     args = parser.parse_args()
     if args.samples < 1 or args.warmups < 0:
         parser.error("samples must be positive and warmups non-negative")
+    args.output.parent.mkdir(parents=True, exist_ok=True)
     result = run(args.warmups, args.samples, args.seed)
     args.output.write_text(json.dumps(result, indent=2) + "\n")
     print(f"Copy roof {result['copy_roof']['bandwidth_tbps']:.3f} TB/s")
