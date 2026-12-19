@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""WS1 acceptance for the two strict Hopper routed projection profiles."""
+"""WS1 acceptance for the strict BAGEL routed projection profiles."""
 
-import importlib
 import json
 import os
 import subprocess
@@ -15,6 +14,7 @@ from importlib.resources import files
 import pytest
 import torch
 
+from rl_engine.backends.cuda.gemm import bagel_strict_gemm as gemm
 from rl_engine.backends.cuda.gemm.det_gemm import DetGemmOp
 from rl_engine.backends.cuda.gemm.mot_routed_gemm import mot_routed_gemm_backend
 from rl_engine.contracts.operators.mot_routed_gemm import validate_mot_routed_gemm
@@ -199,7 +199,7 @@ def test_ws1_accuracy(t_und, t_gen, n, bias, rank):
         inputs, dy.double(), op=MotRoutedGemmReferenceOp(), dtype=torch.float64
     )
 
-    def check(name, candidate, gold, tolerance):
+    def check(name, candidate, gold, tolerance, *, gradient=False):
         assert candidate.dtype == BF16
         promoted = candidate.double()
         diffs = (
@@ -212,11 +212,51 @@ def test_ws1_accuracy(t_und, t_gen, n, bias, rank):
             f"{diffs}/{gold.numel()} outside gate"
         )
         torch.testing.assert_close(promoted, gold, **tolerance)
+        if gradient and gold.numel():
+            # A token-mean gradient can fit entirely below the absolute tolerance.
+            norm = torch.linalg.vector_norm(gold)
+            if norm > 0:
+                relative_l2 = torch.linalg.vector_norm(promoted - gold) / norm
+                assert relative_l2 <= tolerance["rtol"], (name, relative_l2.item())
 
     check("y", actual, expected, _tolerance("forward_accuracy"))
     grad_tolerance = _tolerance("gradient_accuracy")
     for name in grads:
-        check(f"d({name})", grads[name], gold_grads[name], grad_tolerance)
+        check(f"d({name})", grads[name], gold_grads[name], grad_tolerance, gradient=True)
+
+
+@pytest.mark.ws1
+@requires_cuda_bf16
+def test_token_mean_gradients_exact_for_both_experts():
+    # Powers of two give exact BF16 sums on every reduction tree. Each expert
+    # receives half the rows, with a different input, weight and upstream.
+    tokens, width = 2048, 64
+    rows = torch.arange(tokens, device="cuda")
+    x = torch.ones((tokens, width), device="cuda", dtype=BF16)
+    x[1::2] = 2
+    eye = torch.eye(width, device=x.device, dtype=BF16)
+    inputs = dict(
+        x=x,
+        und_indices=rows[::2],
+        gen_indices=rows[1::2],
+        und_weight=eye,
+        gen_weight=eye * 2,
+        und_bias=x.new_zeros(width),
+        gen_bias=x.new_zeros(width),
+    )
+    dy = torch.full_like(x, 1 / tokens)
+    dy[1::2] = -2 / tokens
+    _, grads = _vjp(inputs, dy, names=("x", "und_weight", "gen_weight", "und_bias", "gen_bias"))
+    dx = dy.clone()
+    dx[1::2] *= 2
+    assert_bitwise_equal(grads["x"], dx)
+    for name, value in (
+        ("und_weight", 0.5),
+        ("gen_weight", -2.0),
+        ("und_bias", 0.5),
+        ("gen_bias", -1.0),
+    ):
+        assert_bitwise_equal(grads[name], torch.full_like(inputs[name], value))
 
 
 @pytest.mark.ws1
@@ -226,24 +266,24 @@ def test_backend_separation_cancellation():
     weight = torch.zeros((3584, 64), device="cuda", dtype=BF16)
     weight[:, 0], weight[:, 1], weight[:, 32] = 256, 1, -256
     bias = torch.ones(3584, device="cuda", dtype=BF16)
-    y = mot_routed_gemm(
-        x,
-        weight,
-        weight,
-        torch.arange(1, device="cuda"),
-        torch.arange(0, device="cuda"),
-        bias,
-        bias,
-    )
+    und = torch.arange(1, device="cuda")
+    args = (x, weight, weight, und, und[:0])
     active = mot_routed_gemm_backend()
-    value = {"sm90": 1.0, "cublaslt_nosplitk": 2.0, "triton": 2.0}[active]
-    print(f"{active} cancellation output = {y[0, 0].item()}")
-    assert_bitwise_equal(y, torch.full_like(y, value))
+    # SM90 rounds each K=32 tile to BF16 before merging: 257 -> 256, then
+    # 256 + (-256) = 0. Full-K FP32 accumulation retains the low bit.
+    expected = {"sm90": 0.0, "cublaslt_nosplitk": 1.0, "triton": 1.0}[active]
+    raw = mot_routed_gemm(*args)
+    biased = mot_routed_gemm(*args, bias, bias)
+    assert_bitwise_equal(raw, torch.full_like(raw, expected))
+    assert_bitwise_equal(biased, torch.full_like(raw, expected + 1.0))
+    print(f"{active} cancellation: {raw[0, 0].item()} -> {biased[0, 0].item()} with bias")
 
 
 @pytest.mark.ws1
 @requires_hopper
 def test_cublaslt_split_k_cold_start():
+    if not hasattr(torch.backends.cuda.matmul, "allow_bf16_reduced_precision_reduction_split_k"):
+        pytest.skip("PyTorch lacks Split-K controls, covered by the unsupported-version test")
     code = textwrap.dedent(
         """
         import importlib
@@ -251,14 +291,14 @@ def test_cublaslt_split_k_cold_start():
 
         from rl_engine.ops.gemm import mot_routed_gemm
 
-        routed = importlib.import_module("rl_engine.backends.cuda.gemm.mot_routed_gemm")
+        shared = importlib.import_module("rl_engine.backends.cuda.gemm.bagel_strict_gemm")
         base = importlib.import_module("rl_engine.backends.cuda.gemm.det_gemm")
         assert not base._CUBLASLT_CONFIGURED
         matmul = torch.backends.cuda.matmul
         matmul.allow_bf16_reduced_precision_reduction = (False, True)
         assert matmul.allow_bf16_reduced_precision_reduction_split_k is True
 
-        original = routed.det_gemm_linear
+        original = shared.det_gemm_linear
         calls = []
 
         def checked_linear(*args):
@@ -269,7 +309,7 @@ def test_cublaslt_split_k_cold_start():
             calls.append(1)
             return out
 
-        routed.det_gemm_linear = checked_linear
+        shared.det_gemm_linear = checked_linear
         x = torch.ones((2, 64), device="cuda", dtype=torch.bfloat16)
         w = torch.ones((128, 64), device=x.device, dtype=x.dtype)
         y = mot_routed_gemm(x, w, w, torch.arange(2, device=x.device),
@@ -316,7 +356,6 @@ def test_bias_reduction_follows_expert_index_order():
 def test_lora_early_scaled_vjp():
     inputs = _random_inputs(2, 17, k=128, n=96)
     dy = torch.randn((96, 19), device="cuda", dtype=BF16).t()
-    backend_mod = importlib.import_module("rl_engine.backends.cuda.gemm.mot_routed_gemm")
     active = mot_routed_gemm_backend()
 
     if active == "triton":
@@ -325,17 +364,13 @@ def test_lora_early_scaled_vjp():
             @staticmethod
             def forward(ctx, a, w):
                 ctx.save_for_backward(a, w)
-                return backend_mod._triton_bf16_mm(a, w.t())
+                return gemm._triton_bf16_mm(a, w.t())
 
             @staticmethod
             def backward(ctx, grad_out):
                 a, w = ctx.saved_tensors
-                da = backend_mod._triton_bf16_mm(grad_out, w) if ctx.needs_input_grad[0] else None
-                dw = (
-                    backend_mod._triton_bf16_mm(grad_out.t(), a)
-                    if ctx.needs_input_grad[1]
-                    else None
-                )
+                da = gemm._triton_bf16_mm(grad_out, w) if ctx.needs_input_grad[0] else None
+                dw = gemm._triton_bf16_mm(grad_out.t(), a) if ctx.needs_input_grad[1] else None
                 return da, dw
 
         linear_fn = _TritonLinearFn.apply
@@ -454,21 +489,23 @@ def test_modality_mix_invariance(fixed, other_count):
 @requires_cuda_bf16
 @pytest.mark.parametrize(("t_und", "t_gen"), [(3, 0), (0, 3), (0, 0)])
 def test_empty_expert_gradients_and_gemm_launches(monkeypatch, t_und, t_gen):
-    backend = importlib.import_module("rl_engine.backends.cuda.gemm.mot_routed_gemm")
     for name in (
         "det_gemm_linear",
         "det_gemm_linear_input_gradient",
         "det_gemm_linear_weight_gradient",
         "_triton_bf16_mm",
     ):
-        original = getattr(backend, name)
+        original = getattr(gemm, name)
 
         def nonempty(a, b, fn=original):
             assert a.numel() and b.numel()
             return fn(a, b)
 
-        monkeypatch.setattr(backend, name, nonempty)
+        monkeypatch.setattr(gemm, name, nonempty)
     inputs = _random_inputs(t_und, t_gen)
+    if t_und + t_gen == 0:
+        inputs["und_indices"] = inputs["und_indices"].int()
+        inputs["gen_indices"] = inputs["gen_indices"].int()
     y, grads = _vjp(inputs, torch.ones((t_und + t_gen, 128), device="cuda", dtype=BF16))
     assert y.shape == (t_und + t_gen, 128)
     for expert, count in (("und", t_und), ("gen", t_gen)):
@@ -486,24 +523,21 @@ def test_empty_expert_gradients_and_gemm_launches(monkeypatch, t_und, t_gen):
 def test_missing_extension_symbol_fails_closed(monkeypatch, symbol):
     if mot_routed_gemm_backend() == "triton":
         pytest.skip("extension symbol check applies to SM90 backends")
-    backend = importlib.import_module("rl_engine.backends.cuda.gemm.mot_routed_gemm")
-    monkeypatch.delattr(backend._C, symbol)
+    monkeypatch.delattr(gemm._C, symbol)
     with pytest.raises(RuntimeError, match=symbol):
         mot_routed_gemm(**_random_inputs(1, 2))
 
 
-@pytest.mark.ws1
-@requires_cuda_bf16
+@pytest.mark.unit
 def test_split_k_guard_fails_closed(monkeypatch):
-    backend = importlib.import_module("rl_engine.backends.cuda.gemm.mot_routed_gemm")
-    monkeypatch.setattr(backend, "DetGemmOp", lambda: None)
+    monkeypatch.setattr(gemm, "DetGemmOp", lambda: None)
 
     class MatmulFlags:
         allow_bf16_reduced_precision_reduction_split_k = True
 
     monkeypatch.setattr(torch.backends.cuda, "matmul", MatmulFlags())
     with pytest.raises(RuntimeError, match="requires BF16 Split-K disabled"):
-        backend._configure_strict_backend("cublaslt_nosplitk")
+        gemm.configure_strict_backend("cublaslt_nosplitk")
 
 
 @pytest.mark.ws1
@@ -511,7 +545,7 @@ def test_split_k_guard_fails_closed(monkeypatch):
 @pytest.mark.parametrize("requested", ["sm90", "cublaslt_nosplitk"])
 def test_non_sm90_rejects_hopper_backends(monkeypatch, requested):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_args, **_kwargs: (8, 0))
-    monkeypatch.delenv("RL_KERNEL_BAGEL_GEMM_BACKEND", raising=False)
+    monkeypatch.setenv("RL_KERNEL_BAGEL_GEMM_BACKEND", "auto")
     monkeypatch.setenv("RL_KERNEL_DET_GEMM_BACKEND", requested)
     with pytest.raises(RuntimeError, match="requires SM90"):
         mot_routed_gemm(**_random_inputs(1, 2))
@@ -670,6 +704,7 @@ def test_reference_and_native_validate_routes_and_preserve_fp64(op_cls):
 @requires_cuda_bf16
 @pytest.mark.parametrize("n_width", [4_194_240, 4_194_241])
 def test_triton_wide_output_exceeds_grid_y_limit(monkeypatch, n_width):
+    monkeypatch.delenv("RL_KERNEL_DET_GEMM_BACKEND", raising=False)
     monkeypatch.setenv("RL_KERNEL_BAGEL_GEMM_BACKEND", "triton")
     x = torch.ones((1, 1), device="cuda", dtype=BF16)
     w = torch.ones((n_width, 1), device="cuda", dtype=BF16)
@@ -686,3 +721,95 @@ def test_cuda_registry_matches_public_entrypoint():
     op = KernelRegistry().get_op("mot_routed_gemm", "cuda")
     inputs = _random_inputs(1, 2)
     assert_bitwise_equal(op(**inputs), mot_routed_gemm(**inputs))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "shared,bagel",
+    [
+        ("sm90", "triton"),
+        ("cublaslt_nosplitk", "triton"),
+        ("cuda", "cublaslt"),
+        ("cublaslt", "sm90"),
+    ],
+)
+def test_conflicting_backend_pins_rejected(monkeypatch, shared, bagel):
+    monkeypatch.setenv("RL_KERNEL_DET_GEMM_BACKEND", shared)
+    monkeypatch.setenv("RL_KERNEL_BAGEL_GEMM_BACKEND", bagel)
+    with pytest.raises(RuntimeError, match="conflicts with RL_KERNEL_DET_GEMM_BACKEND"):
+        mot_routed_gemm_backend()
+
+
+@pytest.mark.unit
+def test_split_k_unsupported_pytorch_rejected_before_setup(monkeypatch):
+    monkeypatch.setattr(torch.backends.cuda, "matmul", object())
+    monkeypatch.setattr(gemm, "DetGemmOp", lambda: pytest.fail("unexpected BLAS setup"))
+    with pytest.raises(RuntimeError, match="requires PyTorch.*Split-K"):
+        gemm.configure_strict_backend("cublaslt_nosplitk")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("exception", [TypeError, RuntimeError])
+def test_split_k_rejects_scalar_only_setter(monkeypatch, exception):
+    class ScalarOnly:
+        allow_bf16_reduced_precision_reduction_split_k = False
+
+        def __setattr__(self, name, value):
+            if not isinstance(value, bool):
+                raise exception("expected bool")
+
+    monkeypatch.setattr(torch.backends.cuda, "matmul", ScalarOnly())
+    monkeypatch.setattr(gemm, "DetGemmOp", object)
+    with pytest.raises(RuntimeError, match="requires PyTorch.*Split-K"):
+        gemm.configure_strict_backend("cublaslt_nosplitk")
+
+
+@pytest.mark.ws1
+@requires_hopper
+def test_backend_change_between_passes_fails_closed(monkeypatch):
+    monkeypatch.setenv("RL_KERNEL_DET_GEMM_BACKEND", "sm90")
+    monkeypatch.delenv("RL_KERNEL_BAGEL_GEMM_BACKEND", raising=False)
+    inputs = _random_inputs(1, 2)
+    inputs["x"].requires_grad_()
+    y = mot_routed_gemm(**inputs)
+    monkeypatch.delenv("RL_KERNEL_DET_GEMM_BACKEND")
+    monkeypatch.setenv("RL_KERNEL_BAGEL_GEMM_BACKEND", "triton")
+    with pytest.raises(RuntimeError, match="same GEMM backend"):
+        y.sum().backward()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("factor", [0.0, 0.5])
+def test_token_mean_detects_broken_small_gradients(factor):
+    from rl_engine.validation.operators.op_checks import CandidateSpec, run_operator_suite
+
+    args = Namespace(op="mot_routed_gemm", batch=2, seq=1024, k_dim=128, n_dim=96, seed=123)
+    case = make_operator_case(args, BF16, torch.device("cpu"))
+
+    def bad_backward(**inputs):
+        y = case.gold_fn(**inputs).to(BF16)
+        y.register_hook(lambda dy: dy * factor)
+        return y
+
+    report = run_operator_suite(
+        "mot_routed_gemm",
+        candidates=[CandidateSpec("bad_backward", bad_backward)],
+        cases=[case],
+        check_grad=True,
+        grad_seed=436,
+    )
+    forward, *grads = report.candidates[0].cases[0].outputs
+    assert forward.passed and len(grads) == 5
+    for check in grads:
+        assert check.max_abs_error < check.atol
+        assert not check.passed and "relative_l2" in check.message
+
+
+@pytest.mark.unit
+def test_rocm_binding_reports_unsupported_without_cuda_import(monkeypatch):
+    import runpy
+
+    monkeypatch.setattr(torch.version, "hip", "test")
+    binding = runpy.run_path(str(files("rl_engine").joinpath("ops/gemm/mot_routed_gemm.py")))
+    with pytest.raises(NotImplementedError, match="ROCm is unsupported"):
+        binding["mot_routed_gemm"](**_cpu_example())

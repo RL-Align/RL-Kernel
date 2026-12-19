@@ -9,12 +9,9 @@ import statistics
 import subprocess
 import sys
 import time
+from contextlib import redirect_stdout
 
 import torch
-
-from rl_engine.backends.cuda.gemm.mot_routed_gemm import mot_routed_gemm_backend_id
-from rl_engine.ops.gemm import mot_routed_gemm
-from rl_engine.reference.gemm import NativeMotRoutedGemmOp
 
 K = 3584
 WORKLOADS = (("512px", 2, 1024), ("1024px", 2, 4096), ("1024px-3CFG", 6, 12288))
@@ -63,13 +60,9 @@ def _measure(fn, warmup, iters):
     return statistics.median(gpu_ms), statistics.median(wall_ms), peak_mib
 
 
-def _benchmark(op, name, warmup, iters):
+def _benchmark(op, name, warmup, iters, *, output):
     print(
         f"{name} on {torch.cuda.get_device_name()}, warmup={warmup}, iterations={iters}", flush=True
-    )
-    print(
-        "implementation,workload,projection,T_und,T_gen,K,N,mode,gpu_ms,wall_ms,peak_extra_mib",
-        flush=True,
     )
     for workload, t_und, t_gen in WORKLOADS:
         for projection, n, bias in PROJECTIONS:
@@ -99,6 +92,7 @@ def _benchmark(op, name, warmup, iters):
                 print(
                     f"{name},{workload},{projection},{t_und},{t_gen},{K},{n},{mode},"
                     f"{gpu:.3f},{wall:.3f},{peak:.1f}",
+                    file=output,
                     flush=True,
                 )
 
@@ -140,10 +134,25 @@ def main():
             env=env,
             check=True,
         )
-    if args.implementation == "native":
-        _benchmark(NativeMotRoutedGemmOp(), "native_f_linear", args.warmup, args.iters)
     else:
-        _benchmark(mot_routed_gemm, mot_routed_gemm_backend_id(), args.warmup, args.iters)
+        # In combined mode the native subprocess already wrote the header.
+        print(
+            "implementation,workload,projection,T_und,T_gen,K,N,mode,gpu_ms,wall_ms,peak_extra_mib",
+            flush=True,
+        )
+
+    # Keep initialization logs and backend reports out of the CSV stream.
+    output = sys.stdout
+    with redirect_stdout(sys.stderr):
+        from rl_engine.backends.cuda.gemm.mot_routed_gemm import mot_routed_gemm_backend_id
+        from rl_engine.ops.gemm import mot_routed_gemm
+        from rl_engine.reference.gemm import NativeMotRoutedGemmOp
+
+        if args.implementation == "native":
+            op, name = NativeMotRoutedGemmOp(), "native_f_linear"
+        else:
+            op, name = mot_routed_gemm, mot_routed_gemm_backend_id()
+        _benchmark(op, name, args.warmup, args.iters, output=output)
 
 
 if __name__ == "__main__":
