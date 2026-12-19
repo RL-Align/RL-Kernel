@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 import torch
@@ -15,7 +16,18 @@ from rl_engine.models.gemma.gemma4_operator_trace import (
     SLIDING_ATTENTION,
     Gemma4Spec,
 )
+from rl_engine.reference.attention.standard_attn import NativeAttentionOp
 from rl_engine.reference.attention.stateful_kv import StatefulKVCache
+from rl_engine.validation.ablation._gemma4_replay import (
+    FLOATS,
+    FP32,
+    Capture,
+    ControlPairs,
+    Outputs,
+    Schema,
+    compare,
+    plan,
+)
 from rl_engine.validation.ablation.gemma4_overlay import (
     compare_gemma4_boundaries,
     gemma4_ablation_overlay,
@@ -69,19 +81,85 @@ def _check_capture(
     return spec, family
 
 
+_GATE = "wrong_layer_geometry"
+_SWITCH = "sliding_vs_full_attention"
+_COPY = "cache_copy"
+_HANDOFF = "cache_prefill_decode_tail"
+_LAYOUT = "sliding_vs_full_cache_layout"
+_BLOCK = "cache_block_plan"
+_ORDER = "cache_merge_order"
+
+
+def _tail_spec(c: Capture) -> tuple[Gemma4Spec, str, int, int, int]:
+    spec = Gemma4Spec.from_manifest()
+    if c["layer_index"] >= spec.num_hidden_layers or c["position"] >= spec.max_position_embeddings:
+        raise ValueError("invalid layer_index or position")
+    layer = spec.layer_type(c["layer_index"])
+    heads, dim = _geometry(spec, layer)
+    return spec, layer, heads, dim, c["position"] + 1
+
+
+def _layer_schema(c: Capture) -> Schema:
+    spec, _, _, dim, tokens = _tail_spec(c)
+    return {
+        "allowed": ((tokens,), (torch.bool,)),
+        "lse": ((spec.num_attention_heads,), FP32),
+        "output": ((spec.num_attention_heads, dim), FP32),
+    }
+
+
+def _cache_schema(c: Capture) -> Schema:
+    spec, layer, heads, dim, tokens = _tail_spec(c)
+    active = min(tokens, spec.sliding_window) if layer == SLIDING_ATTENTION else tokens
+    return {
+        "positions": ((active,), (torch.int64,)),
+        "key": ((active, heads, dim), FLOATS),
+        "value": ((active, heads, dim), FLOATS),
+        "lse": ((spec.num_attention_heads,), FP32),
+        "output": ((spec.num_attention_heads, dim), FP32),
+    }
+
+
 def _attention(
-    q: Tensor, k: Tensor, v: Tensor, block_size: int, *, reverse: bool = False
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    block_size: int,
+    *,
+    reverse: bool = False,
+    window: int | None = None,
 ) -> dict[str, Tensor]:
-    """GQA with Gemma 4 unit scale. Merge max, mass and unnormalized output in FP32."""
+    """FP32 GQA with unit scale. A 3-D Q evaluates every causal prefill row."""
     tokens, heads, dim = k.shape
-    starts = range(0, tokens, block_size)
-    with torch.autocast(device_type=q.device.type, enabled=False):
-        query = q.float().reshape(heads, -1, dim)
-        for i, start in enumerate(reversed(starts) if reverse else starts):
-            block = slice(start, start + block_size)
-            # Canonicalize the block strides for both direct and stateful reads.
+    multi = q.ndim == 3
+    count = q.size(0) if multi else 1
+    group = q.size(-2) // heads
+    # Align the tail's active blocks with decode even after sliding-window eviction.
+    start = max(0, tokens - window) if window is not None else 0
+    offset = start % block_size
+    starts = range(offset - block_size if offset else 0, tokens, block_size)
+    with NativeAttentionOp._strict_fp32_math(q.device.type):
+        query = (
+            q.float()
+            .reshape(count, heads, group, dim)
+            .transpose(0, 1)
+            .reshape(heads, count * group, dim)
+        )
+        if multi:
+            positions = torch.arange(count, device=q.device).repeat_interleave(group)[:, None]
+        for i, begin in enumerate(reversed(starts) if reverse else starts):
+            block = slice(max(0, begin), begin + block_size)
             scores = torch.bmm(query, k[block].float().contiguous().permute(1, 2, 0))
-            peak = scores.amax(-1, keepdim=True)
+            if multi:
+                indices = torch.arange(
+                    max(0, begin), min(tokens, begin + block_size), device=q.device
+                )
+                allowed = indices <= positions
+                if window is not None:
+                    allowed &= indices > positions - window
+                scores.masked_fill_(~allowed, -torch.inf)
+            # Empty blocks carry zero mass. Avoid (-inf)-(-inf) before the first visible key.
+            peak = scores.amax(-1, keepdim=True).clamp_min(torch.finfo(torch.float32).min)
             weights = (scores - peak).exp()
             mass = weights.sum(-1, keepdim=True)
             weighted = torch.bmm(weights, v[block].float().contiguous().transpose(0, 1))
@@ -93,46 +171,62 @@ def _attention(
                 total = total * old_scale + mass * new_scale
                 acc = acc * old_scale + weighted * new_scale
                 maximum = new_max
-        return {
-            "lse": (maximum + total.log()).reshape(-1),
-            "output": (acc / total).reshape_as(q),
-        }
+        lse = (maximum + total.log()).reshape(heads, count, group).transpose(0, 1)
+        out = (acc / total).reshape(heads, count, group, dim).transpose(0, 1)
+        return {"lse": lse.reshape(q.shape[:-1]), "output": out.reshape_as(q)}
 
 
 @torch.no_grad()
 def run_hybrid_layer_type_ablation(
-    q: Tensor,
-    k: Tensor,
-    v: Tensor,
+    q: Tensor | None = None,
+    k: Tensor | None = None,
+    v: Tensor | None = None,
     *,
-    layer_index: int,
+    layer_index: int | None = None,
     captured_layer_index: int | None = None,
+    runtime_outputs: Outputs | None = None,
+    control_pairs: ControlPairs | None = None,
+    checks: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """Reject a foreign geometry (A4), then switch only attention visibility (A3).
-
-    Supply post-norm, post-RoPE tail Q [32, D] and the unpadded K/V prefix
-    [tokens, KV heads, D] including that token. V has no RoPE. Positions start
-    at zero. Pass captured_layer_index to check even same-family provenance.
-    """
-    spec, family = _check_capture(q, k, v, layer_index, captured_layer_index)
-    other = FULL_ATTENTION if family == SLIDING_ATTENTION else SLIDING_ATTENTION
-    rejected = not _matches_geometry(spec, other, q, k, v)
-    gate = next(
-        p
-        for p in gemma4_ablation_overlay()["gemma4"]["subprobes"]
-        if p["name"] == "wrong_layer_geometry"
+    """Validate source geometry and optional layer identity before any attention replay."""
+    report, selected = plan(
+        (q, k, v, layer_index),
+        {_GATE, _SWITCH},
+        _layer_schema,
+        runtime_outputs,
+        control_pairs,
+        checks,
+        layered=True,
+        local_options=captured_layer_index is not None,
     )
+    if not selected:
+        return report
+    assert q is not None and k is not None and v is not None and layer_index is not None
+    spec, family = _check_capture(q, k, v, layer_index, captured_layer_index)
     tokens, heads, dim = k.shape
+    report.update(layer_index=layer_index, layer_type=family, prefix_tokens=tokens)
+    if _GATE in selected:
+        gate = next(
+            p for p in gemma4_ablation_overlay()["gemma4"]["subprobes"] if p["name"] == _GATE
+        )
+        report["arms"][_GATE] = dict(
+            probe=gate,
+            requested_layer_index=layer_index,
+            captured_layer_index=captured_layer_index,
+            captured_kv_shape=list(k.shape[1:]),
+            expected_kv_shape=list(_geometry(spec, family)),
+            captured_q_shape=list(q.shape),
+            expected_q_shape=[spec.num_attention_heads, _geometry(spec, family)[1]],
+        )
+    if selected == {_GATE}:
+        return report
     positions = torch.arange(tokens, device=q.device)
-
-    # Keep the reduction extent and the QK scores identical in both arms.
-    # Slicing the prefix would also move the block boundaries.
-    with torch.autocast(device_type=q.device.type, enabled=False):
+    with NativeAttentionOp._strict_fp32_math(q.device.type):
         query = q.float().reshape(heads, -1, dim)
-        scores = torch.bmm(query, k.float().permute(1, 2, 0))
+        keys = k.float().permute(1, 2, 0)
         values = v.float().transpose(0, 1)
 
-        def capture(policy: str) -> dict[str, Tensor]:
+        def capture(scores: Tensor, policy: str) -> dict[str, Tensor]:
             start = tokens - spec.sliding_window if policy == SLIDING_ATTENTION else 0
             allowed = positions >= start
             masked = scores.masked_fill(~allowed, -torch.inf)
@@ -142,24 +236,21 @@ def run_hybrid_layer_type_ablation(
                 "output": torch.bmm(masked.softmax(dim=-1), values).reshape_as(q),
             }
 
-        report = compare_gemma4_boundaries(
-            "sliding_vs_full_attention", capture(family), capture(other)
-        )
-    return {
-        "layer_index": layer_index,
-        "layer_type": family,
-        "injected_layer_type": other,
-        "prefix_tokens": tokens,
-        "arms": {
-            "wrong_layer_geometry": {
-                "probe": gate,
-                "captured_kv_shape": list(k.shape[1:]),
-                "injected_kv_shape": list(_geometry(spec, other)),
-                "rejected": rejected,
-            },
-            "sliding_vs_full_attention": report,
-        },
-    }
+        # Both visibility policies see the same scores and reduction length.
+        scores = torch.bmm(query, keys)
+        base = capture(scores, family)
+        if "repeat_control" in selected:
+            report["repeat_control"] = compare(base, capture(torch.bmm(query, keys), family))
+        if "runtime_outputs" in selected:
+            assert runtime_outputs is not None
+            report["runtime_outputs"] = compare(base, runtime_outputs)
+        if _SWITCH in selected:
+            other = FULL_ATTENTION if family == SLIDING_ATTENTION else SLIDING_ATTENTION
+            report["injected_layer_type"] = other
+            report["arms"][_SWITCH] = compare_gemma4_boundaries(
+                _SWITCH, base, capture(scores, other)
+            )
+    return report
 
 
 def _decode_tail(k: Tensor, v: Tensor, chunk: int) -> tuple[Tensor, Tensor]:
@@ -204,22 +295,54 @@ def _layout_views(
 
 @torch.no_grad()
 def run_hybrid_kv_cache_ablation(
-    q: Tensor,
-    k: Tensor,
-    v: Tensor,
+    q: Tensor | None = None,
+    k: Tensor | None = None,
+    v: Tensor | None = None,
     *,
-    layer_index: int,
+    layer_index: int | None = None,
     captured_layer_index: int | None = None,
     block_size: int = 128,
     prefill_chunk_size: int | None = None,
+    runtime_outputs: Outputs | None = None,
+    control_pairs: ControlPairs | None = None,
+    checks: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """Replay a complete unpadded prefix with the same inputs as the layer probe.
+    """Compare a full [T,32,D] prefill tail to single-query decode through StatefulKVCache.
 
-    Compare a direct tail with a stateful prefill/decode handoff. Separately,
-    misread the cache layout, double the attention block size, or reverse the
-    merge of intact blocks. The cache here is a local diagnostic fixture.
+    A single [32,D] query supports the copy control and A5/A7, but cannot establish C2.
     """
-    spec, family = _check_capture(q, k, v, layer_index, captured_layer_index)
+    probes = {_COPY, _LAYOUT, _BLOCK, _ORDER}
+    full = isinstance(q, Tensor) and q.ndim == 3
+    if full:
+        probes.add(_HANDOFF)
+    report, selected = plan(
+        (q, k, v, layer_index),
+        probes,
+        _cache_schema,
+        runtime_outputs,
+        control_pairs,
+        checks,
+        layered=True,
+        local_c2=_HANDOFF,
+        local_options=captured_layer_index is not None
+        or prefill_chunk_size is not None
+        or block_size != 128,
+    )
+    if not selected:
+        return report
+    assert q is not None and k is not None and v is not None and layer_index is not None
+    if full:
+        if not isinstance(k, Tensor) or k.ndim != 3 or q.size(0) != k.size(0) or q.size(0) < 2:
+            raise ValueError("C2 requires all prefill queries matching the complete K/V prefix")
+        if (
+            q.layout != torch.strided
+            or q.device.type not in ("cpu", "cuda")
+            or q.device != k.device
+            or not torch.isfinite(q).all()
+        ):
+            raise ValueError("prefill Q must be finite on the K/V device")
+    tail = q[-1] if full else q
+    spec, family = _check_capture(tail, k, v, layer_index, captured_layer_index)
     tokens = k.size(0)
     if tokens < 2:
         raise ValueError("prefill and decode require at least two tokens")
@@ -233,37 +356,64 @@ def run_hybrid_kv_cache_ablation(
     start = max(0, tokens - spec.sliding_window) if sliding else 0
     positions = torch.arange(start, tokens, device=k.device)
     keys, values = k[start:], v[start:]
-    baseline = _attention(q, keys, values, block_size)
+
+    report.update(
+        layer_index=layer_index,
+        layer_type=family,
+        prefix_tokens=tokens,
+        active_tokens=tokens - start,
+        prefill_chunk_size=chunk,
+        layout="ring" if sliding else "linear",
+        block_size=block_size,
+        alternate_block_size=2 * block_size,
+        cache_copy=None,
+    )
+    arms = report["arms"]
+
+    original = {}
+    if selected & {"repeat_control", "runtime_outputs", _COPY, _BLOCK, _ORDER}:
+        original = _attention(tail, keys, values, block_size)
+    if "repeat_control" in selected:
+        report["repeat_control"] = compare(original, _attention(tail, keys, values, block_size))
+    if "runtime_outputs" in selected:
+        assert runtime_outputs is not None
+        report["runtime_outputs"] = compare(
+            {"positions": positions, "key": keys, "value": values, **original}, runtime_outputs
+        )
+    if _BLOCK in selected:
+        arms[_BLOCK] = compare_gemma4_boundaries(
+            _BLOCK, original, _attention(tail, keys, values, 2 * block_size)
+        )
+    if _ORDER in selected:
+        arms[_ORDER] = compare_gemma4_boundaries(
+            _ORDER, original, _attention(tail, keys, values, block_size, reverse=True)
+        )
+    if not selected & {_COPY, _HANDOFF, _LAYOUT}:
+        return report
     tail_k, tail_v = _decode_tail(k, v, chunk)
-    aligned, swapped = _layout_views(
-        positions, tail_k[start:], tail_v[start:], sliding, spec.sliding_window
-    )
-    for view in (aligned, swapped):
-        view.update(_attention(q, view["key"], view["value"], block_size))
-    control = compare_gemma4_boundaries(
-        "cache_prefill_decode_tail",
-        {"position": positions, "key": keys, "value": values, **baseline},
-        aligned,
-    )
-    return {
-        "layer_index": layer_index,
-        "layer_type": family,
-        "prefix_tokens": tokens,
-        "active_tokens": tokens - start,
-        "prefill_chunk_size": chunk,
-        "layout": "ring" if sliding else "linear",
-        "block_size": block_size,
-        "alternate_block_size": 2 * block_size,
-        "arms": {
-            "cache_prefill_decode_tail": control,
-            "sliding_vs_full_cache_layout": compare_gemma4_boundaries(
-                "sliding_vs_full_cache_layout", aligned, swapped
-            ),
-            "cache_block_plan": compare_gemma4_boundaries(
-                "cache_block_plan", baseline, _attention(q, keys, values, 2 * block_size)
-            ),
-            "cache_merge_order": compare_gemma4_boundaries(
-                "cache_merge_order", baseline, _attention(q, keys, values, block_size, reverse=True)
-            ),
-        },
-    }
+    read_k, read_v = tail_k[start:], tail_v[start:]
+    # Only compare actual readbacks. Synthetic position tags belong to the layout probe.
+    if selected & {_COPY, _HANDOFF}:
+        decoded = {"key": read_k, "value": read_v, **_attention(tail, read_k, read_v, block_size)}
+    if _COPY in selected:
+        report["cache_copy"] = compare({"key": keys, "value": values, **original}, decoded)
+    if _HANDOFF in selected:
+        prefill = _attention(q, k, v, block_size, window=spec.sliding_window if sliding else None)
+        control = compare_gemma4_boundaries(
+            _HANDOFF,
+            {
+                "key": keys,
+                "value": values,
+                "lse": prefill["lse"][-1],
+                "output": prefill["output"][-1],
+            },
+            decoded,
+        )
+        control.update(prefill_queries=tokens, decode_queries=1)
+        arms[_HANDOFF] = control
+    if _LAYOUT in selected:
+        aligned, swapped = _layout_views(positions, read_k, read_v, sliding, spec.sliding_window)
+        for view in (aligned, swapped):
+            view.update(_attention(tail, view["key"], view["value"], block_size))
+        arms[_LAYOUT] = compare_gemma4_boundaries(_LAYOUT, aligned, swapped)
+    return report

@@ -36,9 +36,10 @@ def test_hybrid_tail_switch(gemma_device, layer, length):
     assert result["injected_layer_type"] != result["layer_type"]
     gate = result["arms"]["wrong_layer_geometry"]
     assert gate["probe"]["task"] == "ablation_hybrid_layer_type"
-    assert gate["probe"]["row"] == "A4" and gate["rejected"]
+    assert gate["probe"]["row"] == "A4" and "rejected" not in gate
+    assert gate["captured_layer_index"] is None and gate["requested_layer_index"] == layer
     assert gate["captured_kv_shape"] == list(k.shape[1:])
-    assert gate["injected_kv_shape"] == ([4, 512] if layer == 4 else [16, 256])
+    assert gate["expected_kv_shape"] == list(k.shape[1:])
     assert "mismatches" not in gate
     arm = result["arms"]["sliding_vs_full_attention"]
     assert arm["probe"]["task"] == "ablation_hybrid_layer_type"
@@ -62,8 +63,9 @@ def test_hybrid_cache_wrap(gemma_device, layer):
     assert result["active_tokens"] == (1024 if sliding else 1025)
     arms = result["arms"]
     assert all(a["probe"]["task"] == "ablation_hybrid_kv_cache" for a in arms.values())
-    tail = arms["cache_prefill_decode_tail"]
-    assert tail["probe"]["row"] == "C2" and tail["control_passed"]
+    assert "cache_prefill_decode_tail" not in arms
+    tail = result["cache_copy"]
+    assert tail["bitwise_equal"]
     assert all(n == 0 for n in tail["mismatches"].values())
     layout = arms["sliding_vs_full_cache_layout"]
     assert layout["probe"]["row"] == "A5" and layout["first_drift"] == "position"
@@ -86,7 +88,7 @@ def test_hybrid_second_wrap_identical_content(gemma_device, layer, length):
     result = run_hybrid_kv_cache_ablation(
         q, k, v, layer_index=layer, block_size=127, prefill_chunk_size=511
     )
-    assert result["arms"]["cache_prefill_decode_tail"]["control_passed"]
+    assert result["cache_copy"]["bitwise_equal"]
     count = (0 if length == 2048 else 1024) if layer == 4 else length - 1024
     layout = result["arms"]["sliding_vs_full_cache_layout"]
     assert layout["mismatches"] == {
@@ -105,7 +107,9 @@ def test_hybrid_cache_reduction_order(gemma_device, layer, dtype):
     # In FP32 the tiny final addend survives a left fold but is rounded
     # away both in the last pair and at the start of a right fold.
     v[0, :, 0], v[2, :, 0], v[3, :, 0] = 2**15, -(2**15), 2**-11
-    result = run_hybrid_kv_cache_ablation(q, k, v, layer_index=layer, block_size=1)
+    result = run_hybrid_kv_cache_ablation(
+        q.expand(4, -1, -1), k, v, layer_index=layer, block_size=1
+    )
     arms = result["arms"]
     assert arms["cache_prefill_decode_tail"]["control_passed"]
     assert arms["sliding_vs_full_cache_layout"]["first_drift"] is None
@@ -161,10 +165,11 @@ def test_hybrid_gqa_against_dense_oracle(gemma_device, layer):
         result = _attention(q, k, v, 5, reverse=reverse)
         torch.testing.assert_close(result["output"].cpu(), expected.float(), atol=1e-6, rtol=1e-5)
         torch.testing.assert_close(result["lse"].cpu(), scores.logsumexp(0).float())
-    arms = run_hybrid_kv_cache_ablation(
+    result = run_hybrid_kv_cache_ablation(
         q, k, v, layer_index=layer, block_size=5, prefill_chunk_size=5
-    )["arms"]
-    assert arms["cache_prefill_decode_tail"]["control_passed"]
+    )
+    arms = result["arms"]
+    assert result["cache_copy"]["bitwise_equal"]
     assert arms["sliding_vs_full_cache_layout"]["first_drift"] is None
 
 
@@ -180,14 +185,17 @@ def test_hybrid_corrupt_decode_fails_control(gemma_device, monkeypatch):
             self.v[0, 0, 0, -1, 0] = 1
 
     monkeypatch.setattr(StatefulKVCache, "write", corrupt)
-    arms = run_hybrid_kv_cache_ablation(q, k, v, layer_index=5, prefill_chunk_size=3)["arms"]
+    result = run_hybrid_kv_cache_ablation(
+        q.expand(7, -1, -1), k, v, layer_index=5, prefill_chunk_size=3
+    )
+    arms = result["arms"]
+    assert result["cache_copy"]["first_drift"] == "value"
     assert chunks == [3, 3, 1]
     control = arms["cache_prefill_decode_tail"]
     assert control["control_passed"] is False
     assert control["first_drift"] == "value"
-    assert control["mismatches"] == {"position": 0, "key": 0, "value": 1, "lse": 0, "output": 8}
-    # Both layout readers see the same corruption. Only the C2 control compares
-    # that cache with the direct input.
+    assert control["mismatches"] == {"key": 0, "value": 1, "lse": 0, "output": 8}
+    # Both hypothetical layout readers see the same corruption.
     assert all(a["first_drift"] is None for a in arms.values() if a is not control)
 
 
@@ -222,3 +230,160 @@ def test_hybrid_rejects_invalid_plans():
                 run_hybrid_kv_cache_ablation(q, k, v, layer_index=0, **{field: invalid})
     with pytest.raises(ValueError, match="two tokens"):
         run_hybrid_kv_cache_ablation(q, k[:1], v[:1], layer_index=0)
+
+
+@pytest.mark.parametrize("layer", [4, 5])
+def test_full_causal_prefill_and_decode(gemma_device, layer):
+    # A uniform-score oracle exercises every causal query and a ragged final block.
+    q, k, v = _prefix(gemma_device, layer, 7)
+    queries = q.expand(7, -1, -1).clone()
+    v[:, :, 0] = torch.arange(7, device=gemma_device)[:, None]
+    dense = _attention(queries, k, v, 3, window=3)
+    expected = torch.tensor([0.0, 0.5, 1.0, 2.0, 3.0, 4.0, 5.0], device=gemma_device)
+    torch.testing.assert_close(dense["output"][:, :, 0], expected[:, None].expand(7, 32))
+    real = run_hybrid_kv_cache_ablation(
+        queries, k, v, layer_index=layer, block_size=3, checks=["C2"]
+    )
+    assert list(real["arms"]) == ["cache_prefill_decode_tail"]
+    control = real["arms"]["cache_prefill_decode_tail"]
+    assert (control["prefill_queries"], control["decode_queries"]) == (7, 1)
+    assert control["probe"]["row"] == "C2" and control["control_passed"]
+    assert real["repeat_control"] is None and real["cache_copy"] is None
+
+
+def test_prefill_only_error_escapes_cache_copy(gemma_device, monkeypatch):
+    from rl_engine.validation.ablation import gemma4_hybrid as hybrid
+
+    q, k, v = _prefix(gemma_device, 5, 4)
+
+    def broken(q, *args, **kw):
+        result = _attention(q, *args, **kw)
+        if q.ndim == 3 and q.size(0) > 1:
+            result["output"][-1, 0, 0] += 1
+        return result
+
+    monkeypatch.setattr(hybrid, "_attention", broken)
+    report = run_hybrid_kv_cache_ablation(q.expand(4, -1, -1), k, v, layer_index=5)
+    assert report["cache_copy"]["bitwise_equal"]
+    c2 = report["arms"]["cache_prefill_decode_tail"]
+    assert not c2["control_passed"] and c2["first_drift"] == "output"
+    assert c2["mismatches"] == {"key": 0, "value": 0, "lse": 0, "output": 1}
+    with pytest.raises(ValueError, match="C2"):
+        run_hybrid_kv_cache_ablation(q, k, v, layer_index=5, checks=["C2"])
+    with pytest.raises(ValueError, match="prefill"):
+        run_hybrid_kv_cache_ablation(q.expand(2, -1, -1), k, v, layer_index=5)
+    with pytest.raises(ValueError, match="duplicate"):
+        run_hybrid_kv_cache_ablation(
+            q.expand(4, -1, -1), k, v, layer_index=5, checks=["C2", "cache_prefill_decode_tail"]
+        )
+
+
+def test_gate_and_runtime_only_skip_unrequested_paths(monkeypatch):
+    q, k, v = _prefix("cpu", 4, 4)
+
+    def forbidden(*a, **kw):
+        pytest.fail("unselected cache write or attention")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "bmm", forbidden)
+        a = run_hybrid_layer_type_ablation(
+            q, k, v, layer_index=4, captured_layer_index=4, checks=["wrong_layer_geometry"]
+        )
+        gate = a["arms"]["wrong_layer_geometry"]
+        assert gate["captured_layer_index"] == 4
+        assert gate["expected_q_shape"] == gate["captured_q_shape"] == [32, 256]
+    monkeypatch.setattr(StatefulKVCache, "write", forbidden)
+    for run in (run_hybrid_layer_type_ablation, run_hybrid_kv_cache_ablation):
+        candidate = q.float()
+        for drift in (False, True):
+            candidate[1, 2] = float(drift)
+            result = run(
+                q,
+                k,
+                v,
+                layer_index=4,
+                runtime_outputs={"output": candidate},
+                checks=["runtime_outputs"],
+            )
+            assert result["arms"] == {}
+            check = result["runtime_outputs"]
+            assert check["bitwise_equal"] is not drift
+            if drift:
+                assert check["first_mismatch_index"] == {"output": [1, 2]}
+    with pytest.raises(ValueError, match="A4"):
+        run_hybrid_layer_type_ablation(
+            q, k, v, layer_index=4, captured_layer_index=0, checks=["repeat_control"]
+        )
+
+
+def test_tf32_is_disabled_and_restored(gemma_device, monkeypatch):
+    if gemma_device.type != "cuda" or torch.version.hip:
+        pytest.skip("NVIDIA TF32 setting")
+    q, k, v = _prefix(gemma_device, 5, 3, torch.float32)
+    original = torch.bmm
+
+    def checked(*args, **kwargs):
+        assert not torch.backends.cuda.matmul.allow_tf32
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "bmm", checked)
+    before = torch.backends.cuda.matmul.allow_tf32
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        run_hybrid_layer_type_ablation(q, k, v, layer_index=5)
+        assert torch.backends.cuda.matmul.allow_tf32
+        run_hybrid_kv_cache_ablation(q.expand(3, -1, -1), k, v, layer_index=5)
+        assert torch.backends.cuda.matmul.allow_tf32
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = before
+
+
+@pytest.mark.parametrize("run", [run_hybrid_layer_type_ablation, run_hybrid_kv_cache_ablation])
+def test_saved_controls_on_hybrid_outputs(run):
+    q, k, v = _prefix("cpu", 4, 4)
+
+    def snap(**kw):
+        return dict(
+            replay_id="same", sample_id="s", position=3, layer_index=4, output=q.float(), **kw
+        )
+
+    pairs = {
+        "C0": {
+            "baseline": snap(ownership_id="h", partition_id="a"),
+            "repartitioned": snap(ownership_id="h", partition_id="b"),
+        },
+        "C1": {"alone": snap(batch_size=1), "batch": snap(batch_size=2)},
+        "C2": {"prefill": snap(query_count=4), "decode": snap(query_count=1)},
+    }
+    assert all(c["bitwise_equal"] for c in run(control_pairs=pairs)["control_pairs"].values())
+    pairs["C2"]["decode"]["output"][0, 0] = 1
+    query = q if run is run_hybrid_layer_type_ablation else q.expand(4, -1, -1)
+    out = run(query, k, v, layer_index=4, control_pairs=pairs, checks=["C2"])
+    assert out["control_pairs"]["C2"]["first_drift"] == "output"
+    if run is run_hybrid_kv_cache_ablation:
+        assert out["arms"]["cache_prefill_decode_tail"]["control_passed"]
+    else:
+        assert not out["arms"]
+    pairs["C2"]["prefill"]["layer_index"] = 0
+    with pytest.raises(ValueError, match="layer_index"):
+        run(control_pairs=pairs)
+
+
+@pytest.mark.parametrize("layer", [4, 5])
+def test_every_prefill_query_against_dense_gqa(gemma_device, layer):
+    # Nonzero, distinct queries and KV heads catch a head/query transpose.
+    q, k, v = _prefix("cpu", layer, 9)
+    gen = torch.Generator().manual_seed(415)
+    q = q.expand(9, -1, -1)
+    q, k, v = [(torch.randn(x.shape, generator=gen) * 0.125).to(x.dtype) for x in (q, k, v)]
+    copies = q.size(1) // k.size(1)
+    scores = torch.einsum("qhd,khd->qhk", q.double(), k.double().repeat_interleave(copies, 1))
+    positions = torch.arange(9)
+    visible = (positions <= positions[:, None]) & (positions > positions[:, None] - 5)
+    scores.masked_fill_(~visible[:, None], -torch.inf)
+    expected = torch.einsum(
+        "qhk,khd->qhd", scores.softmax(-1), v.double().repeat_interleave(copies, 1)
+    )
+    actual = _attention(q.to(gemma_device), k.to(gemma_device), v.to(gemma_device), 3, window=5)
+    torch.testing.assert_close(actual["lse"].cpu(), scores.logsumexp(-1).float())
+    torch.testing.assert_close(actual["output"].cpu(), expected.float(), atol=1e-6, rtol=1e-5)
