@@ -2782,13 +2782,14 @@ def _validate_qsa_cache(
                     f"{base}.kv_tensors",
                     "training FP4 K/V must have identical shape and device",
                 )
-            if k.dtype not in ("bfloat16", "float16", "float32"):
-                _add_issue(
-                    issues,
-                    OPERATOR_QUANT_RECIPE_MISMATCH,
-                    f"{base}.kv_tensors[0].dtype",
-                    "training FP4 dequantized dtype must be bfloat16/float16/float32",
-                )
+            for obs_index, obs in enumerate((k, v)):
+                if obs.dtype not in ("bfloat16", "float16", "float32"):
+                    _add_issue(
+                        issues,
+                        OPERATOR_QUANT_RECIPE_MISMATCH,
+                        f"{base}.kv_tensors[{obs_index}].dtype",
+                        "training FP4 dequantized dtype must be bfloat16/float16/float32",
+                    )
             if len(k.shape) == 3 and layer.kv_axis_order == "tokens_kvheads_head":
                 valid_shape = (
                     k.shape[1] == layer.kv_heads.local_heads and k.shape[2] == QSA_HEAD_DIM
@@ -2859,13 +2860,14 @@ def _validate_qsa_cache(
                         f"{base}.kv_scales",
                         "scale K/V observations must match shape and device",
                     )
-            if k.dtype in ("float16", "float32"):
-                _add_issue(
-                    issues,
-                    PROFILE_UNSUPPORTED_V1,
-                    f"{base}.kv_tensors[0].dtype",
-                    "FP16/FP32 training_fp4_roundtrip dequantized tensors are unsupported in v1",
-                )
+            for obs_index, obs in enumerate((k, v)):
+                if obs.dtype in ("float16", "float32"):
+                    _add_issue(
+                        issues,
+                        PROFILE_UNSUPPORTED_V1,
+                        f"{base}.kv_tensors[{obs_index}].dtype",
+                        "FP16/FP32 training_fp4_roundtrip dequantized tensors are unsupported in v1",
+                    )
         # Tensor observations metadata/device/contiguity checks.
         observations: list[tuple[str, TensorObservation]] = []
         observations.append(("kv_tensors[0]", layer.kv_tensors[0]))
