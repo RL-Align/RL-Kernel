@@ -10,7 +10,6 @@ import hashlib
 import json
 import struct
 from dataclasses import dataclass, field
-from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import Any, Mapping
@@ -429,15 +428,10 @@ class CheckpointManifest:
         return cls.from_json_text(text, validate=validate)
 
 
-@lru_cache(maxsize=4)
-def _load_manifest_cached(path: str) -> CheckpointManifest:
-    return CheckpointManifest.from_json_file(path)
-
-
 def load_lite_manifest(path: str | Path | None = None) -> CheckpointManifest:
-    """Load and validate the pinned Lite manifest."""
+    """Load and validate a fresh copy of the pinned Lite manifest."""
     manifest_path = _DEFAULT_MANIFEST_PATH if path is None else Path(path)
-    return _load_manifest_cached(str(manifest_path.resolve()))
+    return CheckpointManifest.from_json_file(manifest_path)
 
 
 def file_sha256(path: str | Path, *, chunk_size: int = 1 << 20) -> str:

@@ -135,6 +135,13 @@ def test_manifest_round_trip_and_fingerprint():
     )
 
 
+def test_load_lite_manifest_returns_detached_objects():
+    first = load_lite_manifest()
+    first.component("text_encoder").config_expect["hidden_size"] = 1
+    second = load_lite_manifest()
+    assert second.component("text_encoder").config_expect["hidden_size"] == 3584
+
+
 def test_manifest_rejects_changed_revision_and_missing_components():
     base = json.loads(load_lite_manifest().to_json())
 
