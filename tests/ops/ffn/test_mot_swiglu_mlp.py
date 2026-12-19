@@ -155,7 +155,7 @@ def test_public_cuda_operator_and_registry_reject_cpu(small_operands):
 
 def test_split_k_guard_refuses_to_run_if_permission_stays_enabled(monkeypatch):
     mlp = importlib.import_module("rl_engine.backends.cuda.ffn.mot_swiglu_mlp")
-    monkeypatch.setattr(mlp, "DetGemmOp", object)
+    monkeypatch.setattr(mlp.gemm, "DetGemmOp", object)
     monkeypatch.setattr(
         torch.backends.cuda,
         "matmul",
@@ -439,6 +439,7 @@ def test_backend_switch_between_forward_and_backward_fails_closed(small_operands
         monkeypatch.delenv("RL_KERNEL_BAGEL_GEMM_BACKEND", raising=False)
         monkeypatch.setenv("RL_KERNEL_DET_GEMM_BACKEND", "sm90")
     else:
+        monkeypatch.delenv("RL_KERNEL_DET_GEMM_BACKEND", raising=False)
         monkeypatch.setenv("RL_KERNEL_BAGEL_GEMM_BACKEND", "triton")
     with pytest.raises(RuntimeError, match="same GEMM backend|requires SM90"):
         y.sum().backward()
@@ -514,6 +515,7 @@ def test_sm90_candidate_rejects_non_sm90_and_triton(small_operands, monkeypatch)
     with pytest.raises(RuntimeError, match="requires an NVIDIA Hopper"):
         candidate.fn(*operands, und, gen)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_args, **_kwargs: (9, 0))
+    monkeypatch.delenv("RL_KERNEL_DET_GEMM_BACKEND", raising=False)
     monkeypatch.setenv("RL_KERNEL_BAGEL_GEMM_BACKEND", "triton")
     with pytest.raises(RuntimeError, match="refuses the Triton backend"):
         candidate.fn(*operands, und, gen)
@@ -524,13 +526,15 @@ def test_sm90_candidate_rejects_non_sm90_and_triton(small_operands, monkeypatch)
 def test_cublaslt_split_k_is_disabled_on_first_gemm_in_fresh_process():
     if mot_swiglu_mlp_backend() != "cublaslt_nosplitk":
         pytest.skip("cold-start test applies to the cuBLASLt profile")
+    if not hasattr(torch.backends.cuda.matmul, "allow_bf16_reduced_precision_reduction_split_k"):
+        pytest.skip("PyTorch lacks Split-K controls")
     script = """
         import importlib
         import torch
 
         gemm = importlib.import_module("rl_engine.backends.cuda.gemm.det_gemm")
         mlp = importlib.import_module("rl_engine.backends.cuda.ffn.mot_swiglu_mlp")
-        mm = mlp.det_gemm_linear
+        mm = mlp.gemm.det_gemm_linear
         matmul = torch.backends.cuda.matmul
         matmul.allow_bf16_reduced_precision_reduction = (False, True)
         assert not gemm._CUBLASLT_CONFIGURED
@@ -545,7 +549,7 @@ def test_cublaslt_split_k_is_disabled_on_first_gemm_in_fresh_process():
             calls.append(result.shape)
             return result
 
-        mlp.det_gemm_linear = checked_mm
+        mlp.gemm.det_gemm_linear = checked_mm
         x = torch.ones((2, 4), dtype=torch.bfloat16, device="cuda", requires_grad=True)
         gate_up = torch.ones((8, 4), dtype=x.dtype, device=x.device)
         down = torch.eye(4, dtype=x.dtype, device=x.device)
@@ -615,6 +619,7 @@ def test_frozen_weights_skip_saving_unused_expert_activations():
 @CUDA_BF16
 @pytest.mark.parametrize("intermediate", [2_097_120, 2_097_121])
 def test_triton_wide_intermediate_exceeding_grid_y_limit(monkeypatch, intermediate):
+    monkeypatch.delenv("RL_KERNEL_DET_GEMM_BACKEND", raising=False)
     monkeypatch.setenv("RL_KERNEL_BAGEL_GEMM_BACKEND", "triton")
     x = torch.zeros((1, 1), device="cuda", dtype=BF16)
     gate_up = x.new_zeros((2 * intermediate, 1))

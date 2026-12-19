@@ -54,6 +54,11 @@ SM80+ CUDA GPUs (such as A100) select `triton`. Explicitly requesting `sm90` or
 `cublaslt_nosplitk` on non-SM90 GPUs, or setting
 `RL_KERNEL_DET_GEMM_BACKEND=triton`, fails closed without falling back.
 
+The shared BAGEL resolver rejects conflicting explicit pins. For Triton, leave
+`RL_KERNEL_DET_GEMM_BACKEND` unset or set it to `auto`. A BAGEL setting of
+`auto` honors an explicit shared pin. The cuBLASLt profile requires PyTorch
+tuple reduction controls and a readable BF16 Split-K flag.
+
 The cuBLASLt profile disables BF16 and FP16 reduced-precision reduction and
 Split-K before the first GEMM. Route selection fails closed if the required
 kernels or device are unavailable. Both the compiled packed SwiGLU kernel (SM90)
@@ -75,7 +80,8 @@ The acceptance suite uses the `ws1-c1-v2` BF16 `reduction` tolerances against
 an independent FP64 model. Forward uses `atol=0.05, rtol=0.02` and backward
 uses `atol=0.1, rtol=0.02`. It draws unit-normal activations, scales gate/up
 and down weights by `1/sqrt(H)` and `1/sqrt(I)`, and supplies BF16 upstream
-gradients from a token-mean loss. Packing, modality mix, frozen-`und` and
+gradients from a token-mean loss. The operator checker also requires relative
+L2 error at most `0.02` for each nonzero reference gradient. Packing, modality mix, frozen-`und` and
 index dtype parity use integer bit-pattern checks.
 
 - Acceptance suite `tests/ops/ffn/test_mot_swiglu_mlp.py`
