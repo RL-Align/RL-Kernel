@@ -6,6 +6,7 @@
 
 import functools
 import json
+import platform
 
 import pytest
 import torch
@@ -52,6 +53,9 @@ def valid_replay():
 def test_fixture_baselines():
     assert FX["upstream"]["blob_sha1"] == BLOB_SHA
     assert {"NO AVX", "AVX2", "AVX512"} <= set(FX["profiles"])
+    # An x86 runner must resolve to a baseline, so a new dispatch level fails here instead of
+    # letting every parity test skip.
+    assert isinstance(GOLD, dict) or platform.machine() not in ("x86_64", "AMD64"), CAPABILITY
 
 
 @golden
