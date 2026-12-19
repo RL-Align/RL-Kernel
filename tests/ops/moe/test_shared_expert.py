@@ -287,6 +287,24 @@ def test_projection_cancellation(fp32_oracle):
 
 
 @hopper
+def test_input_gradient_adds_scalar_branch_last_before_rounding():
+    x, wg, wu, wd, wq, dy = args = _one_hot()
+    x[0, 1] = 0
+    wg[0, :3] = x.new_tensor([32, -(2**30), 2**13])
+    wu[0, :3] = x.new_tensor([1, 2**25, 1])
+    wd[:, 0] = 1 / 16
+    wq[0, :3] = x.new_tensor([0, 2, -512])
+    dy[:, 1:] = 0
+    # G=32, U=1, p=1/2, dG=1/32, dU=1 and dz=1/2 in FP32.
+    # Channel 1 computes (-2**25 + 2**25) + 1. Adding 1 first loses it.
+    # Channel 2 computes (256 + 1) - 256. A BF16 partial sum loses the 1.
+    s, dx = _run(args, needs=(True, False, False, False, False))
+    expected = torch.zeros_like(x)
+    expected[0, :3] = x.new_tensor([2, 1, 1])
+    _bits((s, dx), (torch.ones_like(s), expected))
+
+
+@hopper
 def test_channel_tree_and_gate_broadcast():
     from rl_engine.backends.cuda.moe.shared_expert_gate import gate_backward, gate_forward
 

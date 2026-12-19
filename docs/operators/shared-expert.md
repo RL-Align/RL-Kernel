@@ -84,8 +84,11 @@ dX = (dG @ Wg + dU @ Wu) + dz * Wq
 The sigmoid derivative uses the same FP32 probability as the forward. At
 `z=6.25`, storing it in BF16 first would round it to one and erase the
 gate gradient. Each requested leaf gradient rounds to BF16 after the full
-reduction. Keep token order fixed for weight gradients. To compare chunked
-or permuted results, restore the complete ordered valid input rows and
+reduction. For `dX`, add the gate and up projections in FP32 first, then
+add the scalar branch in FP32. For example, the three contributions
+`(-2**25, 2**25, 1)` sum to one in this order. Adding the scalar contribution
+first loses it. Keep token order fixed for weight gradients. To compare
+chunked or permuted results, restore the complete ordered valid input rows and
 cotangents before computing those gradients. Adding rounded partial gradients
 can change the bits.
 
