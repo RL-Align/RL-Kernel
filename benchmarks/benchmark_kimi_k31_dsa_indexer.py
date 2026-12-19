@@ -10,8 +10,6 @@ import argparse
 import hashlib
 import importlib.util
 import json
-import os
-import socket
 import statistics
 from collections.abc import Callable
 from functools import partial
@@ -30,6 +28,7 @@ from rl_engine.contracts.operators.dsa_indexer import (
 from rl_engine.kernels.ops.cuda.indexer.select import indexer_logits_prefill
 from rl_engine.kernels.ops.cuda.matmul.deepgemm import DeepGemmUnavailable, require_deepgemm
 from rl_engine.ops.attention.dsa_indexer import (
+    dsa_indexer_provenance,
     dsa_indexer_quantize_k_fp8,
     dsa_indexer_quantize_q_and_gate_fp8,
     dsa_indexer_store_k_fp8,
@@ -327,17 +326,76 @@ def benchmark_length(length: int, args, rng: torch.Generator, deepgemm: bool, mi
     return results
 
 
+def benchmark_causal_prefill(length: int, replays: int, rng: torch.Generator) -> dict:
+    """Measure the scorer alone for all T query rows, with precomputed causal ranges."""
+    q = torch.randn((length, 32, 128), generator=rng, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn((length, 128), generator=rng, device="cuda", dtype=torch.bfloat16)
+    gate = torch.randn((length, 32), generator=rng, device="cuda", dtype=torch.bfloat16)
+    starts = torch.zeros(length, dtype=torch.int32, device=q.device)
+    ends = torch.arange(1, length + 1, dtype=torch.int32, device=q.device)
+    q8, _, weights8 = dsa_indexer_quantize_q_and_gate_fp8(q, gate)
+    k8, scales = dsa_indexer_quantize_k_fp8(k)
+    output = torch.empty((length, length), dtype=torch.float32, device=q.device)
+    result: dict = {"query_rows": length, "keys": length, "profiles": {}}
+    for contract, query, keys, weights, scale in (
+        (DSAIndexerContract.kimi_k31(), q, k, dsa_indexer_weights_bf16(gate), None),
+        (DSAIndexerContract.kimi_k31(profile=FP8_CACHE_PROFILE), q8, k8, weights8, scales),
+    ):
+        score = partial(
+            scores_cuda,
+            query,
+            keys,
+            weights,
+            scale,
+            starts,
+            ends,
+            width=length,
+            profile=contract.profile,
+            out=output,
+        )
+        score()
+        for row in (0, length // 2, length - 1):
+            single = scores_cuda(
+                query[row : row + 1],
+                keys,
+                weights[row : row + 1],
+                scale,
+                starts[row : row + 1],
+                ends[row : row + 1],
+                width=length,
+                profile=contract.profile,
+            )
+            assert torch.equal(single[0].view(torch.int32), output[row].view(torch.int32))
+        latency = latency_us(score, replays)
+        result["profiles"][contract.profile] = {
+            "strict_causal_prefill_us": latency,
+            "valid_pairs_per_second": length * (length + 1) * 0.5e6 / latency,
+        }
+    return result
+
+
 @torch.inference_mode()
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--lengths", type=int, nargs="+", default=LENGTHS)
+    parser.add_argument("--lengths", type=int, nargs="*", default=LENGTHS)
+    parser.add_argument(
+        "--prefill-lengths",
+        type=int,
+        nargs="+",
+        default=[],
+        help="Also measure all T causal rows. Use empty --lengths for only these.",
+    )
     parser.add_argument("--rows", type=int, default=17)
     parser.add_argument("--replays", type=int, default=20)
     parser.add_argument("--peak-hbm-gbps", type=float, default=3900.0, help="H100 NVL default")
     parser.add_argument("--miles-indexer", type=Path, help="optional upstream Triton scorer module")
     parser.add_argument("--json", dest="output", type=Path, required=True)
     args = parser.parse_args()
-    if not 0 < args.rows <= min(args.lengths) or any(k % PAGE_SIZE for k in args.lengths):
+    if not (args.lengths or args.prefill_lengths) or any(t < 1 for t in args.prefill_lengths):
+        parser.error("provide at least one positive length")
+    if args.lengths and (
+        not 0 < args.rows <= min(args.lengths) or any(k % PAGE_SIZE for k in args.lengths)
+    ):
         parser.error("lengths must be page multiples and at least as large as the query-row count")
     if args.replays <= 0 or args.peak_hbm_gbps <= 0:
         parser.error("--replays and --peak-hbm-gbps must be positive")
@@ -363,8 +421,10 @@ def main() -> None:
         "compute_capability": torch.cuda.get_device_capability(),
         "torch": torch.__version__,
         "cuda": torch.version.cuda,
-        "node": socket.gethostname(),
-        "slurm_job": os.environ.get("SLURM_JOB_ID"),
+        "provenance": [
+            dsa_indexer_provenance(DSAIndexerContract.kimi_k31()),
+            dsa_indexer_provenance(DSAIndexerContract.kimi_k31(profile=FP8_CACHE_PROFILE)),
+        ],
         "backend": BACKEND_ID,
         "seed": 92415,
         "rows": args.rows,
@@ -379,7 +439,12 @@ def main() -> None:
         "lossless_fp8_head_gate_rounding": lossless_rounding_probe(),
         "non_fma_probe": non_fma_probe(),
         "measurements": [],
+        "causal_prefill": [],
     }
+    for length in args.prefill_lengths:
+        measurement = benchmark_causal_prefill(length, args.replays, rng)
+        report["causal_prefill"].append(measurement)
+        print(json.dumps(measurement), flush=True)
     for length in args.lengths:
         measurement = benchmark_length(length, args, rng, deepgemm, miles)
         report["measurements"].append(measurement)

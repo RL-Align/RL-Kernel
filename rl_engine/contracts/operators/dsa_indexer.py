@@ -56,6 +56,7 @@ class DSAIndexerContract:
     index_skip_topk_offset: int = 1
     q_lora_rank: int = 1536
     hidden_size: int = 7168
+    selector: str = "stable_topk"
 
     def __post_init__(self) -> None:
         for name, expected in {**_DSA_FIELDS, **_TEXT_FIELDS}.items():
@@ -64,19 +65,30 @@ class DSAIndexerContract:
                 raise ValueError(f"{name} must be {expected!r} for Kimi-K3.1, got {value!r}")
         if self.profile not in (BF16_PROFILE, FP8_CACHE_PROFILE):
             raise ValueError(f"unsupported DSA indexer profile {self.profile!r}")
+        if self.selector not in ("stable_topk", "item16"):
+            raise ValueError("selector must be stable_topk or item16")
         if self.scale_fmt is not None:
             raise ValueError("DSA indexer scale_fmt must be None (SM90 linear FP32 scales)")
 
     @classmethod
     def kimi_k31(
-        cls, *, profile: str = BF16_PROFILE, scale_fmt: str | None = None
+        cls,
+        *,
+        profile: str = BF16_PROFILE,
+        scale_fmt: str | None = None,
+        selector: str = "stable_topk",
     ) -> DSAIndexerContract:
         """Build from the pinned release values without a model-package dependency."""
-        return cls(profile=profile, scale_fmt=scale_fmt)
+        return cls(profile=profile, scale_fmt=scale_fmt, selector=selector)
 
     @classmethod
     def from_text_config(
-        cls, text_config: object, *, profile: str = BF16_PROFILE, scale_fmt: str | None = None
+        cls,
+        text_config: object,
+        *,
+        profile: str = BF16_PROFILE,
+        scale_fmt: str | None = None,
+        selector: str = "stable_topk",
     ) -> DSAIndexerContract:
         """Accept nested text config or a flat DSA/architecture config."""
         dsa = _get(text_config, "dsa_config", text_config)
@@ -85,19 +97,25 @@ class DSAIndexerContract:
         return cls(
             profile=profile,
             scale_fmt=scale_fmt,
+            selector=selector,
             **{name: _get(dsa, name) for name in _DSA_FIELDS},
             **{name: _get(text_config, name, default) for name, default in _TEXT_FIELDS.items()},
         )
 
     @classmethod
     def from_config(
-        cls, cfg: object, *, profile: str = BF16_PROFILE, scale_fmt: str | None = None
+        cls,
+        cfg: object,
+        *,
+        profile: str = BF16_PROFILE,
+        scale_fmt: str | None = None,
+        selector: str = "stable_topk",
     ) -> DSAIndexerContract:
         """Accept a release mapping or a duck-typed full, text, or DSA config."""
         if scale_fmt is None:
             scale_fmt = _get(cfg, "scale_fmt", None)
         return cls.from_text_config(
-            _get(cfg, "text_config", cfg), profile=profile, scale_fmt=scale_fmt
+            _get(cfg, "text_config", cfg), profile=profile, scale_fmt=scale_fmt, selector=selector
         )
 
     @property
@@ -106,9 +124,17 @@ class DSAIndexerContract:
 
 
 def validate_row_ranges(
-    row_starts: Tensor, row_ends: Tensor, *, rows: int, width: int, device: torch.device
+    row_starts: Tensor,
+    row_ends: Tensor,
+    *,
+    rows: int,
+    width: int,
+    device: torch.device,
+    check: bool = True,
 ) -> tuple[Tensor, Tensor]:
     """Validate the exact half-open ranges and normalize to the selector's int32 ABI."""
+    if type(check) is not bool:
+        raise TypeError("check must be a bool")
     if not 0 <= width <= _MAX_WIDTH:
         raise ValueError("score width must fit in nonnegative int32")
     for name, tensor in (("row_starts", row_starts), ("row_ends", row_ends)):
@@ -116,6 +142,10 @@ def validate_row_ranges(
             raise ValueError(f"{name} must be int32 or int64 [{rows}]")
         if tensor.device != device:
             raise ValueError(f"{name} must be on {device}")
+        if not check and (tensor.dtype != torch.int32 or not tensor.is_contiguous()):
+            raise ValueError(f"check=False requires contiguous int32 {name}")
+    if not check:
+        return row_starts, row_ends
     if bool(((row_starts < 0) | (row_ends < row_starts) | (row_ends > width)).any()):
         raise ValueError(f"row ranges must satisfy 0 <= start <= end <= {width}")
     return row_starts.to(torch.int32).contiguous(), row_ends.to(torch.int32).contiguous()

@@ -1,7 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
+import hashlib
+import json
+import os
+import sys
 from dataclasses import asdict, replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -73,6 +78,45 @@ def _topk_ranges(device: str) -> None:
     assert scores[1, :2].view(torch.int32).tolist() == [0, -2147483648]
 
 
+def test_pinned_release_indexer_metadata():
+    """Read just the config, index and safetensors headers for the 24 DSA layers."""
+    root = os.environ.get("RLK_KIMI_K31_CHECKPOINT_DIR")
+    if not root:
+        pytest.skip("set RLK_KIMI_K31_CHECKPOINT_DIR for the pinned checkpoint metadata")
+    checkpoint = Path(root)
+    config = (checkpoint / "config.json").read_bytes()
+    index = (checkpoint / "model.safetensors.index.json").read_bytes()
+    # SHA-256 values from the pinned Kimi-K3.1-Pro release manifest (80aff651).
+    assert hashlib.sha256(config).hexdigest() == (
+        "d95037631e3f23bf527a9f476f25209b231b46853a84877b9c56d5672b8d1202"
+    )
+    assert hashlib.sha256(index).hexdigest() == (
+        "6500b553254ae3955e19bbf93d8cf3eee17101df4430493b33ce44d8ea1e2925"
+    )
+    release = json.loads(config)
+    assert DSAIndexerContract.from_config(release) == A
+    dsa = release["text_config"]["dsa_config"]
+    assert dsa["index_rope_dim"] == 0
+    # The release config uses one-based layer numbers, the checkpoint uses zero-based keys.
+    expected = {
+        f"language_model.model.layers.{layer - 1}.self_attn.indexer.k_norm.{suffix}"
+        for layer in dsa["dsa_layers"]
+        for suffix in ("weight", "bias")
+    }
+    mapping = json.loads(index)["weight_map"]
+    assert len(expected) == 48
+    assert {k for k in mapping if ".indexer.k_norm." in k} == expected
+    for shard in {mapping[k] for k in expected}:
+        with (checkpoint / shard).open("rb") as handle:
+            length = int.from_bytes(handle.read(8), "little")
+            assert 0 < length <= 100_000_000
+            header = json.loads(handle.read(length))
+        for key in expected:
+            if mapping[key] == shard:
+                assert header[key]["dtype"] == "BF16", key
+                assert header[key]["shape"] == [A.index_head_dim], key
+
+
 def test_standalone_config_factories():
     data = asdict(A)
     data.pop("profile")
@@ -80,6 +124,9 @@ def test_standalone_config_factories():
     text = {name: data.pop(name) for name in ("q_lora_rank", "hidden_size")}
     text["dsa_config"] = data
     assert DSAIndexerContract.from_config({"text_config": text}) == A
+    assert DSAIndexerContract.from_config({"text_config": text}, selector="item16") == replace(
+        A, selector="item16"
+    )
     assert DSAIndexerContract.from_text_config(data, profile=FP8_CACHE_PROFILE) == B
     assert DSAIndexerContract.from_config(SimpleNamespace(**{**text, **data})) == A
     assert DSAIndexerContract.from_config(SimpleNamespace(**{**data, "hidden_size": 7168})) == A
@@ -166,22 +213,87 @@ def test_handoff_cpu():
     _topk_ranges("cpu")
 
 
-def test_handoff_prefers_installed_item_16(monkeypatch):
-    def select(scores, starts, ends, *, contract, impl):
+def test_handoff_pins_item_16_and_forwards_out(monkeypatch):
+    calls = []
+    buf = torch.empty((1, 2048), dtype=torch.int32)
+
+    def select(scores, starts, ends, *, contract, impl, check_ranges, out):
+        calls.append(impl)
         assert contract.top_k == 2048 and contract.tie_rule == "larger_index"
-        assert impl == "golden"
+        assert impl == "golden" and not check_ranges and out is buf
         assert starts.tolist() == [1] and ends.tolist() == [3]
-        return stable_topk_per_row(scores, starts, ends, contract.top_k)
+        return out.copy_(stable_topk_per_row(scores, starts, ends, contract.top_k))
 
-    def import_topk(name):
-        assert name == "rl_engine.ops.attention.dsa_topk"
-        return SimpleNamespace(DSATopKContract=SimpleNamespace, dsa_topk_select=select)
-
-    monkeypatch.setattr(ops, "import_module", import_topk)
-    result = ops.dsa_indexer_topk(
-        torch.tensor([[100.0, 0.0, -0.0, 100.0]]), torch.tensor([1]), torch.tensor([3])
+    module = "rl_engine.ops.attention.dsa_topk"
+    monkeypatch.setitem(
+        sys.modules,
+        module,
+        SimpleNamespace(DSATopKContract=SimpleNamespace, dsa_topk_select=select),
     )
-    assert result[0, :3].tolist() == [0, 1, -1]
+    args = torch.tensor([[100.0, 0.0, -0.0, 100.0]]), torch.tensor([1]), torch.tensor([3])
+    result = ops.dsa_indexer_topk(*args, out=buf)
+    assert not calls and result is buf and result[0, :3].tolist() == [0, 1, -1]
+    pinned = DSAIndexerContract.kimi_k31(selector="item16")
+    result = ops.dsa_indexer_topk(*args, contract=pinned, out=buf)
+    assert calls == ["golden"] and result is buf and result[0, :3].tolist() == [0, 1, -1]
+    monkeypatch.setitem(sys.modules, module, None)
+    with pytest.raises(ModuleNotFoundError):
+        ops.dsa_indexer_topk(*args, contract=pinned)
+
+
+def test_pinned_profile_and_selector_provenance():
+    a, b = (ops.dsa_indexer_provenance(c) for c in (A, B))
+    assert a["profile"] == BF16_PROFILE and b["profile"] == FP8_CACHE_PROFILE
+    assert a["index_rope_dim"] == b["index_rope_dim"] == 0
+    assert a["qk_dtype"] != b["qk_dtype"]
+    assert a["selector"] == "stable_topk"
+    assert ops.dsa_indexer_provenance(replace(A, selector="item16"))["selector"] == "item16"
+    with pytest.raises(ValueError, match="selector"):
+        replace(A, selector="auto")
+
+
+def test_trusted_decode_preserves_structural_checks():
+    q = torch.empty((2, 32, 128), dtype=BF16)
+    cache = torch.empty((1, PAGE_SIZE, 128), dtype=BF16)
+    w = torch.empty((2, 32), dtype=torch.float32)
+    table = torch.zeros((2, 1), dtype=torch.int32)
+    starts, ends = _bounds(2, PAGE_SIZE, device="cpu")
+    args = q, cache, w, table, ends
+    kwargs = dict(check=False, max_context_len=PAGE_SIZE, zero_starts=starts)
+    with pytest.raises(ValueError, match="max_context_len"):
+        ops.dsa_indexer_scores_decode(*args, check=False, zero_starts=starts)
+    with pytest.raises(ValueError, match="zero_starts"):
+        ops.dsa_indexer_scores_decode(*args, check=False, max_context_len=PAGE_SIZE)
+    with pytest.raises(ValueError, match="zero_starts"):
+        ops.dsa_indexer_scores_decode(*args, zero_starts=starts + 1)
+    with pytest.raises(ValueError, match="block_table"):
+        ops.dsa_indexer_scores_decode(q, cache, w, table.long(), ends, **kwargs)
+    with pytest.raises(ValueError, match="row_ends"):
+        ops.dsa_indexer_scores_decode(q, cache, w, table, ends.long(), **kwargs)
+    with pytest.raises(ValueError, match="out"):
+        ops.dsa_indexer_scores_decode(*args, **kwargs, out=torch.empty((2, 1)))
+    with pytest.raises(ValueError, match="out"):
+        ops.dsa_indexer_scores_decode(*args, **kwargs, out=torch.empty((PAGE_SIZE, 2)).t())
+    with pytest.raises(ValueError, match="int64 loc"):
+        ops.dsa_indexer_store_k_fp8(
+            q[:, 0].contiguous(),
+            torch.empty((1, PAGE_SIZE * 132), dtype=torch.uint8),
+            starts,
+            check=False,
+        )
+    with pytest.raises(ValueError, match="distinct"):
+        ops.dsa_indexer_store_k_fp8(
+            q[:, 0].contiguous(), torch.empty((1, PAGE_SIZE * 132), dtype=torch.uint8), starts
+        )
+    with pytest.raises(ValueError, match="separate storage"):
+        scores = torch.empty((2, 2048))
+        ops.dsa_indexer_topk(scores, starts, ends, check=False, out=scores.view(torch.int32))
+    with pytest.raises(TypeError, match="check must be a bool"):
+        ops.dsa_indexer_topk(torch.empty((2, 64)), starts, ends, check=None)
+    with pytest.raises(ValueError, match="row_starts"):
+        ops.dsa_indexer_topk(torch.empty((2, 64)), starts.long(), ends, check=False)
+    with pytest.raises(ValueError, match="row ranges"):
+        ops.dsa_indexer_topk(torch.empty((2, 64)), starts, ends + 1)
 
 
 def test_cache_alignment_and_cuda_only_cpu():
@@ -733,3 +845,101 @@ def test_empty_inputs_and_masked_nan(contract):
     )
     assert torch.isfinite(result[:, :1]).all()
     assert torch.isneginf(result[:, 1:]).all()
+
+
+@HOPPER
+@PROFILE_CASES
+def test_capture_store_decode_select_replays_with_new_metadata(contract):
+    rows, width = 3, 4096
+    pages = width // PAGE_SIZE
+    rng = torch.Generator(device="cuda").manual_seed(92415)
+    q = torch.randn((rows, 32, 128), device="cuda", generator=rng, dtype=BF16)
+    gate = torch.randn((rows, 32), device="cuda", generator=rng, dtype=BF16)
+    keys = torch.randn((width, 128), device="cuda", generator=rng, dtype=BF16)
+    slots = torch.arange(width, device="cuda", dtype=torch.int64)
+    cache = _cache(contract, keys, slots, pages)
+    expected_cache = cache.clone()
+    update = keys[:rows].clone()
+    loc = slots[:rows].clone()
+    if contract == B:
+        q, _, weights = ops.dsa_indexer_quantize_q_and_gate_fp8(q, gate)
+    else:
+        weights = ops.dsa_indexer_weights_bf16(gate)
+    table = torch.arange(pages, device="cuda", dtype=torch.int32).repeat(rows, 1)
+    starts, ends = _bounds(rows, width, device="cuda")
+    scores = torch.empty((rows, width), device="cuda", dtype=torch.float32)
+    indices = torch.empty((rows, 2048), device="cuda", dtype=torch.int32)
+
+    def run():
+        if contract == B:
+            ops.dsa_indexer_store_k_fp8(update, cache, loc, check=False)
+        result = ops.dsa_indexer_scores_decode(
+            q,
+            cache,
+            weights,
+            table,
+            ends,
+            contract=contract,
+            check=False,
+            zero_starts=starts,
+            max_context_len=width,
+            out=scores,
+        )
+        assert result is scores
+        assert (
+            ops.dsa_indexer_topk(result, starts, ends, contract=contract, check=False, out=indices)
+            is indices
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            run()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        run()
+    for lengths in ([0, 63, 2049], [1, 2051, 4096]):
+        ends.copy_(ends.new_tensor(lengths))
+        table.copy_(table.roll(1, 1))
+        loc.add_(PAGE_SIZE)
+        update.neg_()
+        scores.fill_(torch.nan)
+        indices.fill_(-2)
+        graph.replay()
+        if contract == B:
+            ops.dsa_indexer_store_k_fp8(update, expected_cache, loc)
+            assert torch.equal(cache, expected_cache)
+        expected = ops.dsa_indexer_scores_decode(
+            q, expected_cache, weights, table, ends, contract=contract, max_context_len=width
+        )
+        _bits(scores, expected)
+        assert torch.equal(indices, ops.dsa_indexer_topk(expected, starts, ends, contract=contract))
+
+
+@HOPPER
+def test_score_output_buffer_safety_and_empty_width():
+    q = torch.zeros((2, 32, 128), device="cuda", dtype=BF16)
+    cache = torch.zeros((1, PAGE_SIZE, 128), device="cuda", dtype=BF16)
+    weights = torch.ones((2, 32), device="cuda")
+    table = torch.zeros((2, 1), dtype=torch.int32, device="cuda")
+    starts, ends = _bounds(2, 32, device="cuda")
+    args = q, cache, weights, table, ends
+    with pytest.raises(RuntimeError, match="separate storage"):
+        ops.dsa_indexer_scores_decode(*args, out=weights)
+    with pytest.raises(ValueError, match="detached"):
+        ops.dsa_indexer_scores_decode(*args, out=torch.empty_like(weights, requires_grad=True))
+    zero = weights.new_empty((2, 0))
+    result = ops.dsa_indexer_scores_decode(
+        q,
+        cache,
+        weights,
+        table,
+        starts,
+        check=False,
+        zero_starts=starts,
+        max_context_len=0,
+        out=zero,
+    )
+    assert result is zero

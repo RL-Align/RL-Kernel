@@ -9,7 +9,10 @@ layers on NVIDIA Hopper SM90. [RFC #924](https://github.com/RL-Align/RL-Kernel/i
 Build a `DSAIndexerContract.kimi_k31()` or use `from_config(cfg)` and
 `from_text_config(text_config)` with mappings or attribute-based objects. The contract pins 32
 query heads, head width 128, one shared key, top-2048, top-k frequency and skip offset 1,
-zero RoPE dimensions, and affine LayerNorm.
+zero RoPE dimensions, and affine LayerNorm. The pinned config has `index_rope_dim=0`.
+The 24 checkpoint layers each have BF16 `k_norm.weight` and `k_norm.bias` of shape
+`[128]`. The optional metadata test reads only the release config, index and shard
+headers. Set `RLK_KIMI_K31_CHECKPOINT_DIR` to the pinned release directory to run it.
 
 `dsa_indexer_project(q_lora, hidden, wq_b, wk, k_norm_weight, k_norm_bias, weights_proj)`
 returns BF16 `(index_q, index_k, raw_gate)` with shapes `[T, 32, 128]`, `[T, 128]`, and
@@ -78,8 +81,42 @@ accumulates weighted terms in head order 0 through 31. Each product uses `__fmul
 and each sum uses `__fadd_rn`. The FP8 scorer decodes E4M3FN to FP32 and applies the
 key scale once after the head sum. Scales and activations used for numerical validation
 are finite. The contiguous and paged kernels use the same arithmetic for each logical
-key. Runtime route reporting records the backend and precision profile when enabled.
-Public scoring and cache APIs validate metadata values, which can synchronize CUDA.
+key.
+
+## Capture and replay
+
+Keep the default `check=True` for untrusted inputs. It reads GPU metadata to check
+values, including distinct cache slots. When the scheduler has already established
+the invariants below, specify `check=False` on the store, decode and selection calls.
+Shape, dtype, device and output layout checks still run. Use the trusted path with
+persistent buffers to avoid host reads and temporary device allocations.
+
+- Supply contiguous BF16 keys and distinct in-range contiguous int64 slots.
+  Two writes to one slot are a race. Validate each scheduling update before replay.
+- Keep `q` and `weights` contiguous. Use contiguous BF16 pages or the aligned FP8
+  layout above. All slots in the visible range must already be initialized.
+- Supply a contiguous int32 page table with valid physical pages for every visible
+  token, contiguous int32 lengths in `[0, min(width, table_width * page_size)]`
+  and an all-zero contiguous int32 vector. The width is a fixed Python integer.
+- Use separate FP32 `scores [R, width]` and int32 `ids [R, 2048]` buffers.
+  Scores must be contiguous. Indices can have row padding with unit column stride.
+  The CUDA scorer writes directly to `out`. Keep tensor addresses stable on replay.
+
+```python
+# Profile B. Prepare these buffers and validate the schedule outside capture.
+dsa_indexer_store_k_fp8(new_k, cache, slots, contract=contract, check=False)
+dsa_indexer_scores_decode(
+    q, cache, weights, table, lengths, contract=contract, check=False,
+    max_context_len=width, zero_starts=zeros, out=scores,
+)
+dsa_indexer_topk(scores, zeros, lengths, contract=contract, check=False, out=ids)
+```
+
+Persist `dsa_indexer_provenance(contract)` with the training and rollout records
+and compare them before using the results. It includes the precision profile,
+scorer, selector, dtype, top-k, tie rule and RoPE dimension. A profile change can
+change the selected set. The benchmark writes these fields independently of route
+logging. End-to-end comparison belongs to the runtime that creates both records.
 
 ## Top-2048 handoff and validation
 
@@ -87,8 +124,11 @@ The scorer writes FP32 `-inf` outside every valid range. Pass the exact same ran
 `dsa_indexer_topk(scores, row_starts, row_ends)`. A score of `-inf` inside a supplied range
 is a selectable candidate. The selector emits request-local indices, favors the larger
 index at equal score bits, ranks positive zero ahead of negative zero, and pads with
-`-1`. The handoff uses item 16 when installed and the same stable top-k kernels on the
-standalone branch. [Item 16 and its ordering contract](https://github.com/RL-Align/RL-Kernel/pull/932)
+`-1`. The standalone contract pins `selector="stable_topk"`. When item 16 is
+available, `DSAIndexerContract.kimi_k31(selector="item16")` explicitly selects it.
+A missing requested selector fails at import. No import probes change the route.
+Both paths use the same CUDA kernel. The item 16 call receives `check_ranges=False`
+because the wrapper already validated the ranges or the scheduler supplied them. [Item 16 and its ordering contract](https://github.com/RL-Align/RL-Kernel/pull/932)
 
 The sequential FP32 reference checks raw bits, including signed zero. The independent
 FP64 reference checks mathematical accuracy on standard-normal inputs at

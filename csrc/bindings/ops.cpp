@@ -573,7 +573,8 @@ torch::Tensor dsa_indexer_scores_cuda(const torch::Tensor& q, const torch::Tenso
                                      const std::optional<torch::Tensor>& scales,
                                      const torch::Tensor& starts, const torch::Tensor& ends,
                                      int64_t width, const std::optional<torch::Tensor>& table,
-                                     int64_t page_size);
+                                     int64_t page_size,
+                                     const std::optional<torch::Tensor>& out);
 // DSv4 indexer compressor (csrc/cuda/compressor/compress_fp8.cu)
 void compress_indexer_fp8_cuda(torch::Tensor state_cache, torch::Tensor block_table,
                                torch::Tensor token_to_req, torch::Tensor positions,
@@ -736,7 +737,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("dsa_indexer_store_k", &dsa_indexer_store_k_cuda,
           "Kimi-K3.1 DSA fused BF16 to SGLang SoA FP8 key cache");
     m.def("dsa_indexer_scores", &dsa_indexer_scores_cuda,
-          "Kimi-K3.1 DSA sequential non-FMA BF16 or FP8 scores");
+          "Kimi-K3.1 DSA sequential non-FMA BF16 or FP8 scores",
+          py::arg("q"), py::arg("keys"), py::arg("weights"), py::arg("scales"),
+          py::arg("starts"), py::arg("ends"), py::arg("width"), py::arg("table"),
+          py::arg("page_size"), py::arg("out") = py::none());
     m.def("compress_indexer_fp8", &compress_indexer_fp8_cuda,
           "DSv4 indexer compressor: window softmax, RMSNorm, RoPE, FP8 entry into the K cache");
     m.def("compress_main_ds_mla", &compress_main_ds_mla_cuda,

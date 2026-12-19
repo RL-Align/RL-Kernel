@@ -5,12 +5,15 @@
 
 from __future__ import annotations
 
-from importlib import import_module
-
 import torch
 from torch import Tensor
 
-from rl_engine.backends.cuda.attention.dsa_indexer import cuda_op, linear_cuda, scores_cuda
+from rl_engine.backends.cuda.attention.dsa_indexer import (
+    BACKEND_ID,
+    cuda_op,
+    linear_cuda,
+    scores_cuda,
+)
 from rl_engine.contracts.operators.dsa_indexer import (
     FP8_CACHE_PROFILE,
     HEAD_DIM,
@@ -24,6 +27,21 @@ from rl_engine.contracts.operators.dsa_indexer import (
 
 _DEFAULT_CONTRACT = DSAIndexerContract.kimi_k31()
 _FP8_CONTRACT = DSAIndexerContract.kimi_k31(profile=FP8_CACHE_PROFILE)
+
+
+def dsa_indexer_provenance(
+    contract: DSAIndexerContract = _DEFAULT_CONTRACT,
+) -> dict[str, str | int]:
+    """Return the CUDA execution fields to persist and compare across both model runtimes."""
+    return {
+        "profile": contract.profile,
+        "scorer": BACKEND_ID,
+        "qk_dtype": str(contract.qk_dtype),
+        "selector": contract.selector,
+        "top_k": contract.index_topk,
+        "tie_rule": "larger_index",
+        "index_rope_dim": contract.index_rope_dim,
+    }
 
 
 def _check(
@@ -129,6 +147,7 @@ def dsa_indexer_store_k_fp8(
     *,
     page_size: int = PAGE_SIZE,
     contract: DSAIndexerContract = _FP8_CONTRACT,
+    check: bool = True,
 ) -> None:
     """Quantize BF16 keys directly into the given distinct physical cache slots in place."""
     _require_fp8(contract)
@@ -142,9 +161,15 @@ def dsa_indexer_store_k_fp8(
         or loc.dtype not in (torch.int32, torch.int64)
     ):
         raise ValueError("loc must be an int32 or int64 vector on the key device")
-    if bool(((loc < 0) | (loc >= buf.size(0) * page_size)).any()):
+    if type(check) is not bool:
+        raise TypeError("check must be a bool")
+    if not check and (
+        loc.dtype != torch.int64 or not loc.is_contiguous() or not index_k.is_contiguous()
+    ):
+        raise ValueError("check=False requires contiguous index_k and contiguous int64 loc")
+    if check and bool(((loc < 0) | (loc >= buf.size(0) * page_size)).any()):
         raise ValueError("loc must name in-range physical cache slots")
-    if loc.unique().numel() != loc.numel():
+    if check and loc.unique().numel() != loc.numel():
         raise ValueError("loc must name distinct physical cache slots")
     cuda_op(index_k, "store_k")(
         index_k.contiguous(), buf, loc.to(torch.int64).contiguous(), page_size
@@ -212,6 +237,9 @@ def dsa_indexer_scores_decode(
     *,
     page_size: int = PAGE_SIZE,
     max_context_len: int | None = None,
+    check: bool = True,
+    zero_starts: Tensor | None = None,
+    out: Tensor | None = None,
     contract: DSAIndexerContract = _DEFAULT_CONTRACT,
 ) -> Tensor:
     """Score logical history `[0, context_lens[r])` through per-row physical page mappings."""
@@ -239,18 +267,40 @@ def dsa_indexer_scores_decode(
     ):
         raise ValueError("context_lens must be int32 or int64 [R] on the query device")
 
-    longest = int(context_lens.max().item()) if rows else 0
-    width = longest if max_context_len is None else max_context_len
-    if type(width) is not int or width < longest or longest > block_table.size(1) * page_size:
-        raise ValueError("context_lens must fit within the output width and block table")
+    if type(check) is not bool:
+        raise TypeError("check must be a bool")
+    if check:
+        longest = int(context_lens.max().item()) if rows else 0
+        width = longest if max_context_len is None else max_context_len
+        if type(width) is not int or width < longest or longest > block_table.size(1) * page_size:
+            raise ValueError("context_lens must fit within the output width and block table")
+        if zero_starts is None:
+            zero_starts = torch.zeros_like(context_lens)
+        elif bool((zero_starts != 0).any()):
+            raise ValueError("zero_starts must contain only zeros")
+    else:
+        if type(max_context_len) is not int or zero_starts is None:
+            raise ValueError("check=False requires max_context_len and zero_starts")
+        width = max_context_len
+        if block_table.dtype != torch.int32 or not block_table.is_contiguous():
+            raise ValueError("check=False requires a contiguous int32 block_table")
+        if not q.is_contiguous() or not weights.is_contiguous():
+            raise ValueError("check=False requires contiguous q and weights")
+        if contract.profile != FP8_CACHE_PROFILE and not cache.is_contiguous():
+            raise ValueError("check=False requires a contiguous BF16 cache")
     starts, ends = validate_row_ranges(
-        torch.zeros_like(context_lens), context_lens, rows=rows, width=width, device=q.device
+        zero_starts, context_lens, rows=rows, width=width, device=q.device, check=check
     )
-    page_positions = torch.arange(block_table.size(1), device=q.device) * page_size
-    used_pages = page_positions < ends[:, None]
-    bad_page = (block_table < 0) | (block_table >= cache.size(0))
-    if bool((used_pages & bad_page).any()):
-        raise ValueError("block_table must name in-range physical pages for each visible key")
+    if check:
+        page_positions = torch.arange(block_table.size(1), device=q.device) * page_size
+        used_pages = page_positions < ends[:, None]
+        bad_page = (block_table < 0) | (block_table >= cache.size(0))
+        if bool((used_pages & bad_page).any()):
+            raise ValueError("block_table must name in-range physical pages for each visible key")
+    if out is not None:
+        _check(out, "out", (rows, width), torch.float32, q.device)
+        if not out.is_contiguous() or out.requires_grad:
+            raise ValueError("score out must be contiguous and detached")
     return scores_cuda(
         q,
         cache,
@@ -262,6 +312,7 @@ def dsa_indexer_scores_decode(
         profile=contract.profile,
         block_table=block_table.to(torch.int32).contiguous(),
         page_size=page_size,
+        out=out,
     )
 
 
@@ -272,29 +323,44 @@ def dsa_indexer_topk(
     row_ends: Tensor,
     *,
     contract: DSAIndexerContract = _DEFAULT_CONTRACT,
+    check: bool = True,
+    out: Tensor | None = None,
 ) -> Tensor:
-    """Pass the exact valid ranges to item 16 and return request-local indices."""
+    """Pass exact ranges to the pinned selector. Trusted callers must guarantee valid bounds."""
     if scores.ndim != 2 or scores.dtype != torch.float32:
         raise ValueError("scores must be FP32 [R, W]")
     starts, ends = validate_row_ranges(
-        row_starts, row_ends, rows=scores.size(0), width=scores.size(1), device=scores.device
+        row_starts,
+        row_ends,
+        rows=scores.size(0),
+        width=scores.size(1),
+        device=scores.device,
+        check=check,
     )
+    if out is not None:
+        _check(out, "out", (scores.size(0), contract.index_topk), torch.int32, scores.device)
+        if out.stride(1) != 1 or (out.size(0) > 1 and out.stride(0) < out.size(1)):
+            raise ValueError("top-k out requires distinct rows with unit column stride")
+        if any(torch._C._overlaps(out, src) for src in (scores, starts, ends)):
+            raise ValueError("top-k out must use separate storage from inputs")
     use_cuda = scores.is_cuda and torch.version.hip is None
-    module_name = "rl_engine.ops.attention.dsa_topk"
-    try:
-        topk = import_module(module_name)
-    except ModuleNotFoundError as exc:
-        if exc.name != module_name:
-            raise
-    else:
-        topk_contract = topk.DSATopKContract(top_k=contract.index_topk, tie_rule="larger_index")
-        return topk.dsa_topk_select(
-            scores, starts, ends, contract=topk_contract, impl="cuda" if use_cuda else "golden"
+    if contract.selector == "item16":
+        from rl_engine.ops.attention.dsa_topk import DSATopKContract, dsa_topk_select
+
+        return dsa_topk_select(
+            scores,
+            starts,
+            ends,
+            contract=DSATopKContract(top_k=contract.index_topk, tie_rule="larger_index"),
+            impl="cuda" if use_cuda else "golden",
+            check_ranges=False,
+            out=out,
         )
     if use_cuda:
         from rl_engine.kernels.ops.cuda.topk import stable_topk_per_row_cuda
 
-        return stable_topk_per_row_cuda(scores, starts, ends, top_k=contract.index_topk)
+        return stable_topk_per_row_cuda(scores, starts, ends, top_k=contract.index_topk, out=out)
     from rl_engine.kernels.ops.pytorch.topk import stable_topk_per_row
 
-    return stable_topk_per_row(scores, starts, ends, top_k=contract.index_topk)
+    result = stable_topk_per_row(scores, starts, ends, top_k=contract.index_topk)
+    return result if out is None else out.copy_(result)

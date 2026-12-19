@@ -1,12 +1,52 @@
 # Kimi-K3.1 DSA indexer validation
 
-2026-12-06. PyTorch 2.14.0+cu130, CUDA 13.0, and a local `rl_engine._C` build with
+The initial run used PyTorch 2.14.0+cu130, CUDA 13.0, and a local `rl_engine._C` build with
 C++20 and `TORCH_CUDA_ARCH_LIST=9.0a`. Import checks on both GPUs resolved the extension
 from the item 15 worktree and confirmed the five DSA indexer symbols. The SM90 and
 SM90a scorer disassembly contained FP32 multiply and add instructions and zero `FFMA`
 instructions.
 
-## Projection review follow-up
+## Review checks on H100 NVL
+
+The public indexer suite passed 70 tests on H100 NVL with the pinned checkpoint
+metadata available. The CPU run passed 35 and skipped 35 Hopper cases. The shared
+indexer and top-k suites passed 99 tests, with two optional DeepGEMM cases skipped.
+The metadata check compared the release config and index digests, matched the 24
+one-based DSA entries to the zero-based checkpoint keys, then checked all 48 BF16
+`[128]` LayerNorm parameters from the shard headers. No weight payload was needed.
+
+The CUDA Graph regression changes page mappings, context lengths and cache writes
+between replays. Both precision profiles matched checked eager scoring by raw FP32
+bits and exact top-2048 indices. A separate Profile B run used eight rows, width
+4096 and lengths `[0, 1, 63, 64, 65, 2047, 2049, 4096]`. With the standalone selector
+and item 16 at `8a7a94b6`, each run completed 20 warmed calls with sync debugging
+set to `error` and zero additional allocations reported by the PyTorch CUDA allocator.
+Both captured store, decode and selection together and matched eager output.
+
+### Full causal prefill
+
+These are scorer-only CUDA Graph medians over five samples of ten replays with
+T queries, T keys, visible keys `[0, i+1)` for row i and preallocated FP32 output.
+Projection, quantization, range construction and top-k are outside the timing.
+The first, middle and last rows matched singleton scoring by raw bits.
+
+| T | BF16 (ms) | FP8 cache profile (ms) |
+| ---: | ---: | ---: |
+| 1,024 | 0.553 | 0.554 |
+| 2,048 | 2.129 | 2.122 |
+| 4,096 | 8.512 | 8.463 |
+
+The sequential scorer still loads a query for each 32-key tile. These timings
+establish its cost without changing the arithmetic contract.
+
+```bash
+python -m pytest -q tests/ops/attention/test_dsa_indexer_k31.py
+python -m pytest -q tests/ops/indexer tests/ops/topk
+PYTHONPATH=. python benchmarks/benchmark_kimi_k31_dsa_indexer.py \
+  --lengths --prefill-lengths 1024 2048 4096 --replays 10 --json prefill.json
+```
+
+## Earlier projection checks
 
 The projection route uses fixed-tile SM90 Triton GEMM with FP32 accumulation across the
 full K dimension. The GPU regressions cover the `1 + 2^-10 - 1` residual in all three
@@ -16,7 +56,7 @@ keys. The latter runs with the ambient GEMM setting unset, set to `auto`, and se
 regressions exercise a CUDA default device with CPU and CUDA sequence boundaries.
 
 Offline SM90 compilation produced BF16 MMA with FP32 accumulators and a final BF16
-conversion for all three projection shapes. On NVIDIA H100 NVL (`cn273`, Slurm `19711824`),
+conversion for all three projection shapes. On NVIDIA H100 NVL,
 with `RL_KERNEL_DET_GEMM_BACKEND` unset, `tests/ops/attention/test_dsa_indexer_k31.py`
 passed **64 tests** (including the 3-projection `1 + 2^-10 - 1` cancellation check, the
 `T=1` vs `T=256` end-to-end top-2048 invariance checks across `None`/`auto`/`cublaslt_nosplitk`,
@@ -27,8 +67,8 @@ passed **99 tests (2 skipped)**, and the CPU-only run passed **32 tests (32 Hopp
 
 | Suite | Environment | Result |
 | --- | --- | --- |
-| `tests/ops/attention/test_dsa_indexer_k31.py` | H200, `cn276`, Slurm `19712001` | 57 passed |
-| `tests/ops/indexer tests/ops/topk` | H200, `cn276`, Slurm `19712001` | 99 passed, 2 skipped for the optional pinned DeepGEMM dependency |
+| `tests/ops/attention/test_dsa_indexer_k31.py` | H200 | 57 passed |
+| `tests/ops/indexer tests/ops/topk` | H200 | 99 passed, 2 skipped for the optional pinned DeepGEMM dependency |
 | `tests/ops/attention/test_dsa_indexer_k31.py` | `CUDA_VISIBLE_DEVICES=""` | 31 passed, 26 Hopper skips |
 
 Both profiles matched the sequential FP32 reference by raw bits and passed the FP64
@@ -44,21 +84,21 @@ boundary rows at page size 64 and byte stride 8480. The paged scorer read the
 SGLang-written pages with zero score bit differences against contiguous scoring.
 The IEEE Q path matched its reference bytes and scale bits. The upstream Triton Q
 path differed on 78 bytes, and its FP32 head weights matched exactly. The item 16
-selector and the standalone fallback returned identical top-2048 indices in the
-cross-check. [External parity results](external-parity-hopper.json),
+selector and the standalone stable top-k returned identical top-2048 indices in the
+cross-check.
 [SGLang revision](https://github.com/sgl-project/sglang/tree/2dbfb2f6abf84e5571003113c3c779315d75f255),
 [Item 16](https://github.com/RL-Align/RL-Kernel/pull/932)
 
 ## H100 NVL latency and drift
 
-Slurm `19711824` on `cn273`, with 17 query rows and shuffled cache pages. Times are in
+The earlier run used 17 query rows and shuffled cache pages. Times are in
 microseconds and are the median of five batches of 20 CUDA Graph replays. Strict
 timings cover scorer launches with prevalidated metadata. PyTorch runs FP32 matmul,
 ReLU, head aggregation, and range masking with TF32 disabled. The PyTorch batched
 path uses the same logical key slice, already contiguous, to isolate score arithmetic
 from cache gathering. The benchmark's minimum I/O bandwidth is based on logical input
 and output sizes. Its HBM floor uses the H100 NVL specification of 3900 GB/s.
-[Benchmark results](benchmark-h100-nvl.json), [GPU specifications](https://www.nvidia.com/en-us/data-center/h100/)
+[GPU specifications](https://www.nvidia.com/en-us/data-center/h100/)
 
 | Keys | BF16 strict prefill | BF16 strict paged | BF16 PyTorch prefill | FP8 strict prefill | FP8 strict paged | FP8 PyTorch prefill |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -71,8 +111,7 @@ and output sizes. Its HBM floor uses the H100 NVL specification of 3900 GB/s.
 Across the five lengths, strict prefill and paged decode had zero raw-bit score
 differences and zero top-2048 rank mismatches. PyTorch's flattened and batched FP32
 matmul paths also agreed on these inputs. Both strict non-FMA probes produced
-`7.62939453125e-6` on the H100 NVL. The benchmark used the managed foreground
-session and restored the keepalive as Slurm step `19711824.25`.
+`7.62939453125e-6` on the H100 NVL.
 
 At 4096 keys, the scorer outputs in both profiles had zero raw-bit differences
 against the sequential FP32 reference. Maximum absolute errors against the FP64
@@ -88,7 +127,7 @@ Miles's pinned SM90 Triton scorer differed from strict BF16 scoring by at most
 same 4096-key inputs. The environment did not have the optional pinned DeepGEMM
 package. [Miles source at the measured revision](https://github.com/radixark/miles/blob/164fafb77cf76d0d1fb7b4c370a3f6728e9f39a5/miles/kernels/attention/dsa/triton/indexer_fwd.py)
 
-## Static checks
+## Earlier static checks
 
 Black, isort, Ruff, Flake8, mypy on changed Python files, and `git diff --check`
 passed. The full-repository mypy run reported the same 133 errors in 17 files as
