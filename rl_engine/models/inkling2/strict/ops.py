@@ -355,7 +355,14 @@ def route(
     logits = det_linear(x, weight, out_dtype=torch.float32)
     scores = torch.sigmoid(logits)
     choice = scores.detach() + bias.float()
-    ids = torch.argsort(choice, dim=-1, descending=True, stable=True)[:, :top_k]
+    if choice.is_cuda and choice.dtype == torch.float32 and choice.shape[-1] <= 1024:
+        from rl_engine.backends.shared.triton.inkling2_ws1.router_topk import (
+            stable_topk_descending,
+        )
+
+        ids = stable_topk_descending(choice, top_k)
+    else:
+        ids = torch.argsort(choice, dim=-1, descending=True, stable=True)[:, :top_k]
     selected = scores.gather(1, ids)
     weights = selected / (fold_last(selected) + 1e-20).unsqueeze(-1) * route_scale
     return ids, weights
