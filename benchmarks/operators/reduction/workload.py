@@ -12,6 +12,7 @@ from rl_engine.reference.reduction import ordered as torch_ordered
 
 @triton.jit
 def _subtract(left, right):
+    """Exercise an order-sensitive custom combiner."""
     return left - right
 
 
@@ -26,6 +27,7 @@ def _row_kernel(
     ORDER: tl.constexpr,
     SPLIT_LOAD: tl.constexpr,
 ):
+    """Reduce one row per program, preserving position order for both load patterns."""
     row = tl.program_id(0).to(tl.int64)
     start = x + row * row_stride
     if SPLIT_LOAD and WIDTH > 1:
@@ -52,6 +54,7 @@ def _row_kernel(
 
 
 def triton_rows(x, operation="sum", reduction_ordering=None, *, split_load=False):
+    """Launch the native or ordered Triton provider on prepared power-of-two rows."""
     rows, width = x.shape
     if rows == 0 and width > 0:
         return x.reshape(0)
@@ -73,6 +76,7 @@ def triton_rows(x, operation="sum", reduction_ordering=None, *, split_load=False
 
 
 def torch_rows(x, operation="sum", reduction_ordering=None):
+    """Run the matching eager operation along the last axis of the same input."""
     if operation == "sum":
         return torch_ordered.sum(x, -1, reduction_ordering)
     combine = {"add": torch_ordered.add, "mul": torch_ordered.mul, "sub": torch.sub}[operation]
