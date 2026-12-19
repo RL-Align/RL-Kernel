@@ -461,6 +461,26 @@ def test_full_width_forward_and_backward_accuracy(name):
 
 @pytest.mark.cuda_only
 @hopper
+@pytest.mark.parametrize("transpose", ["weight", "input", "none"])
+def test_full_tile_loads_match_masked_kernel(transpose):
+    import triton
+
+    m, n, k = 129, 3584, 7168
+    a = torch.randn((m, k), device="cuda", dtype=torch.bfloat16)
+    b = torch.randn((k, n), device="cuda", dtype=torch.bfloat16)
+    if transpose == "input":
+        a = a.T.contiguous().T
+    if transpose == "weight":
+        b = b.T.contiguous().T
+    reference = a.new_empty((m, n))
+    cuda._gemm[(triton.cdiv(m, 64) * triton.cdiv(n, 128),)](
+        a, b, reference, m, n, k, *a.stride(), *b.stride(), 64, 128, 64
+    )
+    _bits(cuda.matmul(a, b), reference)
+
+
+@pytest.mark.cuda_only
+@hopper
 def test_rmsnorm_strict_and_hf_rounding():
     from rl_engine import _C
 
