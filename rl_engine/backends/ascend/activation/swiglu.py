@@ -8,7 +8,6 @@ from typing import Any
 
 import torch
 from torch import Tensor
-from torch.autograd.function import once_differentiable
 
 _C_npu: Any = None
 try:
@@ -33,30 +32,8 @@ def _validate_inputs(gate: Tensor, up: Tensor) -> None:
         raise TypeError("gate and up must share dtype.")
 
 
-class _SwiGLUAscendFunction(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, gate: Tensor, up: Tensor) -> Tensor:
-        gate_c, up_c = gate.contiguous(), up.contiguous()
-        result = _C_npu.swiglu_forward(gate_c, up_c)
-        ctx.save_for_backward(gate_c, up_c)
-        return result
-
-    @staticmethod
-    @once_differentiable
-    def backward(ctx, grad_out: Tensor):
-        gate, up = ctx.saved_tensors
-        d_gate = d_up = None
-        if any(ctx.needs_input_grad):
-            grads = _C_npu.swiglu_backward(grad_out.contiguous(), gate, up)
-            if ctx.needs_input_grad[0]:
-                d_gate = grads[0]
-            if ctx.needs_input_grad[1]:
-                d_up = grads[1]
-        return d_gate, d_up
-
-
 class SwiGLUAscendOp:
-    """``(gate * sigmoid(gate)) * up`` on NPU, with first-order autograd.
+    """``(gate * sigmoid(gate)) * up`` on NPU, with C++ autograd.
 
     Inputs share shape, dtype and device. Arbitrary shapes, empty tensors and
     strided views are supported; the native kernels receive contiguous tensors.
@@ -66,7 +43,8 @@ class SwiGLUAscendOp:
 
     def __init__(self) -> None:
         if _C_npu is None or not all(
-            hasattr(_C_npu, name) for name in ("swiglu_forward", "swiglu_backward")
+            hasattr(_C_npu, name)
+            for name in ("swiglu_forward", "swiglu_backward", "swiglu_autograd")
         ):
             raise RuntimeError(
                 "Ascend C SwiGLU kernels are not compiled into rl_engine._C_npu. "
@@ -80,9 +58,14 @@ class SwiGLUAscendOp:
     def forward(self, gate: Tensor, up: Tensor) -> Tensor:
         """Compute in FP32 and return the input dtype."""
         _validate_inputs(gate, up)
-        return _SwiGLUAscendFunction.apply(gate, up)
+        if not torch.is_grad_enabled() or not (gate.requires_grad or up.requires_grad):
+            return _C_npu.swiglu_forward(gate.contiguous(), up.contiguous())
+        return _C_npu.swiglu_autograd(gate, up)
 
     def forward_fp32(self, gate: Tensor, up: Tensor) -> Tensor:
         """Compute and return FP32, preserving gradients to the original inputs."""
         _validate_inputs(gate, up)
-        return _SwiGLUAscendFunction.apply(gate.float(), up.float())
+        gate_f, up_f = gate.float(), up.float()
+        if not torch.is_grad_enabled() or not (gate_f.requires_grad or up_f.requires_grad):
+            return _C_npu.swiglu_forward(gate_f.contiguous(), up_f.contiguous())
+        return _C_npu.swiglu_autograd(gate_f, up_f)
