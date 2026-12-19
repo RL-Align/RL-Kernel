@@ -5,7 +5,7 @@
 import triton
 import triton.language as tl
 
-from rl_engine.backends.shared.triton.reduction.order._common import _combine_pairs, _reshape_result
+from rl_engine.backends.shared.triton.reduction.order._common import _combine_pairs
 
 
 @triton.jit
@@ -20,7 +20,7 @@ def _combine_adjacent(values, axis: tl.constexpr, combine_fn: tl.constexpr):
 def _inner_tree(input, axis: tl.constexpr, combine_fn: tl.constexpr):
     """Pair adjacent terms on each round, preserving left and right operands."""
     if len(input.shape) == 0:
-        tl.static_assert(axis is None or (axis == 0 or axis == -1), "axis out of range")
+        tl.static_assert(axis is None or axis == 0 or axis == -1, "axis out of range")
         return input
     else:
         values = tl.ravel(input) if axis is None else input
@@ -40,5 +40,4 @@ def _inner_tree(input, axis: tl.constexpr, combine_fn: tl.constexpr):
             if values.shape[reduce_axis] > 1:
                 values = _combine_adjacent(values, reduce_axis, combine_fn)
         tl.static_assert(values.shape[reduce_axis] == 1, "ordered reduction tile is too large")
-        output_shape: tl.constexpr = values.shape[:reduce_axis] + values.shape[reduce_axis + 1 :]
-        return _reshape_result(values, output_shape)
+        return tl.reshape(values, values.shape[:reduce_axis] + values.shape[reduce_axis + 1 :])

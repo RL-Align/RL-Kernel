@@ -15,11 +15,10 @@ if torch.cuda.is_available():
     from rl_engine.backends.shared.triton.reduction import ordered
 
     @triton.jit
-    def _fused_sum(
-        x, out, SIZE: tl.constexpr, SHAPE: tl.constexpr, AXIS: tl.constexpr, ORDER: tl.constexpr
-    ):
+    def _fused_sum(x, out, SHAPE: tl.constexpr, AXIS: tl.constexpr, ORDER: tl.constexpr):
         """Sum squared values of a computed 3-D tile along one axis or all axes."""
-        tile = tl.reshape(tl.load(x + tl.arange(0, SIZE)), SHAPE)
+        size: tl.constexpr = SHAPE[0] * SHAPE[1] * SHAPE[2]
+        tile = tl.reshape(tl.load(x + tl.arange(0, size)), SHAPE)
         result = ordered.sum(tile * tile, axis=AXIS, reduction_ordering=ORDER)
         if AXIS is None:
             tl.store(out, result)
@@ -123,7 +122,7 @@ def test_computed_tile_axes(order, shape, axis):
     x = torch.randn(shape, generator=torch.Generator().manual_seed(9)).to("cuda")
     expected = torch_ordered.sum(x * x, axis, order)
     actual = torch.empty_like(expected)
-    _fused_sum[(1,)](x, actual, x.numel(), shape, axis, order, enable_fp_fusion=False)
+    _fused_sum[(1,)](x, actual, shape, axis, order, enable_fp_fusion=False)
     assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
 
 

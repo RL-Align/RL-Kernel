@@ -3,6 +3,8 @@
 Use these helpers when a fused Triton kernel and an eager PyTorch reference
 need to combine the same values in the same order. They share two signatures.
 The registered strategies are `COLUMN_FOLD_256`, `LEFT_FOLD`, and `INNER_TREE`.
+The Triton backend targets Triton 3.4.0 or later for scalar results via
+`tl.reshape(values, ())`.
 
 ```python
 sum(input, axis=None, reduction_ordering=ReductionOrdering.INNER_TREE)
@@ -139,9 +141,7 @@ Both backends pass `(input, axis, combine_fn)` to the strategy with the original
 tensor shape. The strategy arranges the selected axis for its own computation.
 Use the enum member as the PyTorch key. In the Triton entry point, add a
 keyword matching the member's string value to `builtins.dict(...)`. The lookup
-runs at compile time. Keep the lookup in the same expression because Triton
-3.3.1 wraps a dictionary assigned to a `tl.constexpr` variable and does not
-expose its methods. Both backends read `DEFAULT_ORDERING` from the shared contract.
+runs at compile time. Both backends read `DEFAULT_ORDERING` from the shared contract.
 
 The `order` pytest fixture and the benchmark iterate over the enum. Each new
 member runs the CPU sum tests and gets a benchmark case for each backend.

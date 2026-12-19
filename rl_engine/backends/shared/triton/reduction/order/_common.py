@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""Triton helpers for combining explicit pairs and restoring output shapes."""
+"""Pairwise combination shared by INNER_TREE and COLUMN_FOLD_256."""
 
 import triton
 import triton.language as tl
@@ -18,20 +18,3 @@ def _combine_pairs(pairs, axis: tl.constexpr, combine_fn: tl.constexpr):
     left = tl.reshape(tl.gather(pairs, first, axis), prefix + suffix)
     right = tl.reshape(tl.gather(pairs, first + 1, axis), prefix + suffix)
     return combine_fn(left, right)
-
-
-@triton.jit
-def _take_first(left, right):
-    """Keep the sole element without arithmetic or dtype promotion."""
-    return left
-
-
-@triton.jit
-def _reshape_result(values, shape: tl.constexpr):
-    """Return a scalar for a fully reduced tile and preserve all other dimensions."""
-    if len(shape) == 0:
-        # Triton 3.3 rejects reshape(..., ()). Mirror 3.4's scalar extraction
-        # on a single lane, after the strategy has finished every combine.
-        return tl.reduce(tl.reshape(values, (1,)), 0, _take_first)
-    else:
-        return tl.reshape(values, shape)

@@ -24,7 +24,7 @@ from rl_engine.contracts.operators.ordered_reduction import DEFAULT_ORDERING
 
 __all__ = ["ReductionOrdering", "add", "mul", "reduce", "sum"]
 
-# Triton 3.3 and 3.4 need a constexpr default for enum arguments in nested JIT calls.
+# Triton 3.4 needs a constexpr default for enum arguments in nested JIT calls.
 _DEFAULT_ORDERING = tl.constexpr(DEFAULT_ORDERING)  # type: ignore[operator]
 
 
@@ -53,7 +53,6 @@ def reduce(
     """
     # An explicit None bypasses the parameter default.
     order: tl.constexpr = _DEFAULT_ORDERING if reduction_ordering is None else reduction_ordering
-    # Look up the string enum before Triton wraps the dict in a constexpr.
     # Keep the JIT functions visible here so changes invalidate the caller's cache.
     implementation: tl.constexpr = builtins.dict(
         COLUMN_FOLD_256=_column_fold_256,

@@ -5,7 +5,7 @@
 import triton
 import triton.language as tl
 
-from rl_engine.backends.shared.triton.reduction.order._common import _combine_pairs, _reshape_result
+from rl_engine.backends.shared.triton.reduction.order._common import _combine_pairs
 
 
 @triton.jit
@@ -37,11 +37,11 @@ def _fold_columns(rows, combine_fn: tl.constexpr):
 def _column_fold_256(input, axis: tl.constexpr, combine_fn: tl.constexpr):
     """Apply the column fold along the selected axis of a tile."""
     if len(input.shape) == 0:
-        tl.static_assert(axis is None or (axis == 0 or axis == -1), "axis out of range")
+        tl.static_assert(axis is None or axis == 0 or axis == -1, "axis out of range")
         return input
     elif axis is None:
         rows = tl.reshape(input, (1, input.numel))
-        return _reshape_result(_fold_columns(rows, combine_fn), ())
+        return tl.reshape(_fold_columns(rows, combine_fn), ())
     else:
         RANK: tl.constexpr = len(input.shape)
         tl.static_assert(-RANK <= axis and axis < RANK, "axis out of range")
@@ -55,5 +55,6 @@ def _column_fold_256(input, axis: tl.constexpr, combine_fn: tl.constexpr):
             INNER: tl.constexpr = tl.block_type(input.dtype, input.shape[DIM + 1 :]).numel
             tile = tl.reshape(input, (ROWS // INNER, WIDTH, INNER))
             rows = tl.reshape(tl.permute(tile, (0, 2, 1)), (ROWS, WIDTH))
-        OUTPUT_SHAPE: tl.constexpr = input.shape[:DIM] + input.shape[DIM + 1 :]
-        return _reshape_result(_fold_columns(rows, combine_fn), OUTPUT_SHAPE)
+        return tl.reshape(
+            _fold_columns(rows, combine_fn), input.shape[:DIM] + input.shape[DIM + 1 :]
+        )
