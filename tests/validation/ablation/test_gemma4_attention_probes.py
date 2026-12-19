@@ -67,7 +67,7 @@ def test_proportional_rope_pairing_and_denominator(gemma_device):
         x,
         x,
         torch.tensor([1], device=gemma_device),
-        {"rope_theta": 1e6, "partial_rotary_factor": 0.25},
+        {"rope_type": "proportional", "rope_theta": 1e6, "partial_rotary_factor": 0.25},
     )
     for y in result.values():
         for i in (0, 1, 63):
@@ -150,3 +150,159 @@ def test_attention_rejects_incomparable_inputs():
         run_attention_window_mask_ablation(
             torch.zeros(1, 1), pos, layer_index=1, mm_token_type_ids=pos + 3
         )
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"rope_type": "dynamic"},
+        {"rope_type": None},
+        {"factor": 2.0},
+        {"factor": True},
+        {"factor": float("nan")},
+        {"partial_rotary_factor": -0.5},
+        {"rope_theta": float("inf")},
+        {"new_scaling": 2},
+    ],
+)
+def test_unknown_rope_policies_fail_closed(override):
+    x = torch.ones(1, 1, 256)
+    params = {"rope_type": "default", "rope_theta": 1e4, **override}
+    with pytest.raises(ValueError):
+        _rotate(x, x, torch.tensor([1]), params)
+
+
+def test_runtime_only_does_not_run_the_injected_rope(monkeypatch):
+    spec = Gemma4Spec.from_manifest()
+    monkeypatch.setitem(spec.rope_parameters[FULL_ATTENTION], "factor", 2.0)
+    monkeypatch.setitem(spec.rope_parameters[SLIDING_ATTENTION], "factor", 1.0)
+    monkeypatch.setattr(Gemma4Spec, "from_manifest", lambda: spec)
+    q = torch.ones(1, 32, 256)
+    k = q[:, :16]
+    runtime = run_rope_family_ablation(
+        q,
+        k,
+        torch.tensor([0]),
+        layer_index=0,
+        runtime_outputs={"rope_k": k.clone()},
+        checks=["runtime_outputs"],
+    )
+    assert runtime["runtime_outputs"]["bitwise_equal"] and not runtime["arms"]
+    assert runtime["repeat_control"] is None
+    with pytest.raises(ValueError, match="factor"):
+        run_rope_family_ablation(q, k, torch.tensor([0]), layer_index=0)
+
+
+def test_runtime_mask_and_rope_report_original_coordinates(gemma_device):
+    q = torch.ones(3, 32, 256, device=gemma_device)
+    k = q[:, :16]
+    rows = torch.tensor([False, True, True], device=gemma_device)
+    pos = torch.zeros(3, dtype=torch.long, device=gemma_device)
+    observed = k.clone()
+    observed[0, 0, 0] = 2
+    result = run_rope_family_ablation(
+        q, k, pos, layer_index=0, active_mask=rows, runtime_outputs={"rope_k": observed}
+    )
+    assert result["runtime_outputs"]["bitwise_equal"]
+    assert result["repeat_control"]["bitwise_equal"]
+    observed[2, 3, 4] += 1
+    bad = run_rope_family_ablation(
+        q,
+        k,
+        pos,
+        layer_index=0,
+        active_mask=rows,
+        runtime_outputs={"rope_k": observed, "rope_q": q},
+    )
+    assert bad["runtime_outputs"]["first_drift"] == "rope_k"
+    assert bad["runtime_outputs"]["first_mismatch_index"] == {"rope_k": [2, 3, 4]}
+    assert bad["first_drift"] is None
+
+    positions = torch.arange(3, device=gemma_device)
+    scores = q.new_zeros(3, 3)
+    allowed = torch.ones_like(scores, dtype=torch.bool).tril()
+    good = run_attention_window_mask_ablation(
+        scores, positions, layer_index=0, runtime_outputs={"allowed": allowed}
+    )
+    assert good["runtime_outputs"]["bitwise_equal"]
+    allowed[1, 2] = True
+    bad = run_attention_window_mask_ablation(
+        scores,
+        positions,
+        layer_index=0,
+        runtime_outputs={"allowed": allowed},
+        active_mask=rows,
+        checks=["runtime_outputs"],
+    )
+    assert bad["runtime_outputs"]["first_mismatch_index"] == {"allowed": [1, 2]}
+    assert not bad["arms"] and bad["repeat_control"] is None
+    with pytest.raises(ValueError, match="allowed"):
+        run_attention_window_mask_ablation(
+            scores, positions, layer_index=0, runtime_outputs={"allowed": allowed.float()}
+        )
+    with pytest.raises(ValueError, match="vision_bidirectional_mask"):
+        run_attention_window_mask_ablation(
+            scores, positions, layer_index=0, checks=["vision_bidirectional_mask"]
+        )
+    with pytest.raises(ValueError, match="active_mask"):
+        run_rope_family_ablation(q, k, pos, layer_index=0, active_mask=~torch.ones_like(rows))
+
+
+@pytest.mark.parametrize(
+    "run,key",
+    [
+        (run_rope_family_ablation, "rope_k"),
+        (run_attention_window_mask_ablation, "allowed"),
+    ],
+)
+def test_saved_attention_controls(run, key):
+    tensor = torch.ones(1, 16, 256) if key == "rope_k" else torch.ones(1, 4, dtype=torch.bool)
+
+    def snap(**kw):
+        return dict(
+            replay_id="same",
+            sample_id="s",
+            position=3,
+            layer_index=0,
+            **{key: tensor.clone()},
+            **kw,
+        )
+
+    pairs = {
+        "C0": {
+            "baseline": snap(ownership_id="h", partition_id="a"),
+            "repartitioned": snap(ownership_id="h", partition_id="b"),
+        },
+        "C1": {"alone": snap(batch_size=1), "batch": snap(batch_size=2)},
+        "C2": {"prefill": snap(query_count=4), "decode": snap(query_count=1)},
+    }
+    assert all(c["bitwise_equal"] for c in run(control_pairs=pairs)["control_pairs"].values())
+    pairs["C2"]["decode"][key].flatten()[0] = 0
+    saved = run(control_pairs=pairs, checks=["C2"])
+    assert list(saved["control_pairs"]) == ["C2"]
+    assert saved["control_pairs"]["C2"]["first_drift"] == key
+    for v in pairs["C2"].values():
+        v[key] = torch.ones(1, 1)
+    with pytest.raises(ValueError):
+        run(control_pairs=pairs)
+
+
+def test_capture_from_native_rope_and_one_ulp(gemma_device):
+    from rl_engine.reference.rope.rope import NativeRoPEOp
+
+    q = torch.ones(3, 32, 256, device=gemma_device)
+    k = q[:, :16]
+    pos = torch.tensor([0, 17, 8192], device=gemma_device)
+    actual = NativeRoPEOp()(k.transpose(0, 1)[None], pos, theta=10000.0)[0].transpose(0, 1)
+
+    def check():
+        return run_rope_family_ablation(
+            q, k, pos, layer_index=4, runtime_outputs={"rope_k": actual}, checks=["runtime_outputs"]
+        )["runtime_outputs"]
+
+    assert check()["bitwise_equal"]
+    actual[2, 3, 4] = torch.nextafter(actual[2, 3, 4], actual.new_tensor(torch.inf))
+    observed = check()
+    assert observed["mismatches"] == {"rope_k": 1}
+    assert observed["first_mismatch_index"] == {"rope_k": [2, 3, 4]}
+    assert observed["signed_zero_only"] == {"rope_k": False}

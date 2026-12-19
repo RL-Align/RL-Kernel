@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import math
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import torch
@@ -14,6 +16,17 @@ from rl_engine.models.gemma.gemma4_operator_trace import (
     FULL_ATTENTION,
     SLIDING_ATTENTION,
     Gemma4Spec,
+)
+from rl_engine.validation.ablation._gemma4_replay import (
+    FLOATS,
+    FP32,
+    Capture,
+    ControlPairs,
+    Outputs,
+    Schema,
+    dimension,
+    plan,
+    reference,
 )
 from rl_engine.validation.ablation.gemma4_overlay import compare_gemma4_boundaries
 
@@ -54,10 +67,31 @@ def _indices(name: str, x: Tensor, like: Tensor, count: int, limit: int) -> Tens
 def _rotate(q: Tensor, k: Tensor, positions: Tensor, params: dict[str, Any]) -> dict[str, Tensor]:
     # Proportional RoPE keeps the full head width in the exponent. Unrotated
     # pairs receive zero frequency, with partners separated by half a head.
+    kind = params.get("rope_type")
+    if kind not in ("default", "proportional"):
+        raise ValueError(f"unsupported rope_type {kind!r}")
+    factor = params.get("factor", 1.0)
+    if type(factor) not in (int, float) or factor != 1.0:
+        raise ValueError("unsupported RoPE factor")
+    theta = params.get("rope_theta")
+    if (
+        isinstance(theta, bool)
+        or not isinstance(theta, (int, float))
+        or not math.isfinite(theta)
+        or theta <= 0
+    ):
+        raise ValueError("invalid rope_theta")
+    partial = params.get("partial_rotary_factor", 1.0 if kind == "default" else None)
+    if isinstance(partial, bool) or not isinstance(partial, (int, float)) or not 0 < partial <= 1:
+        raise ValueError("invalid partial_rotary_factor")
+    if params.keys() - {"rope_type", "factor", "rope_theta", "partial_rotary_factor"}:
+        raise ValueError("unexpected RoPE parameters")
     half = q.size(-1) // 2
-    rotated = int(half * params.get("partial_rotary_factor", 1.0))
+    rotated = int(half * partial)
+    if rotated < 1:
+        raise ValueError("partial_rotary_factor rotates no pairs")
     index = torch.arange(rotated, device=q.device, dtype=torch.float32)
-    inverse = 1.0 / (params["rope_theta"] ** (index / half))
+    inverse = 1.0 / (theta ** (index / half))
     angles = positions.float()[:, None] * torch.nn.functional.pad(inverse, (0, half - rotated))
     phase = torch.cat((angles, angles), dim=-1)[:, None, :]
     cos, sin = phase.cos().to(q.dtype), phase.sin().to(q.dtype)
@@ -69,16 +103,104 @@ def _rotate(q: Tensor, k: Tensor, positions: Tensor, params: dict[str, Any]) -> 
     return {"rope_q": apply(q), "rope_k": apply(k)}
 
 
+_ROPE = "sliding_vs_proportional_rope"
+_WINDOW = "sliding_window_boundary"
+_VISION = "vision_bidirectional_mask"
+
+
+def _rope_schema(c: Capture) -> Schema:
+    spec, family = _layer(c["layer_index"])
+    if c["position"] >= spec.max_position_embeddings:
+        raise ValueError("RoPE position exceeds context length")
+    sliding = family == SLIDING_ATTENTION
+    dim = spec.head_dim if sliding else spec.global_head_dim
+    heads = spec.num_key_value_heads if sliding else spec.num_global_key_value_heads
+    return {
+        "rope_q": ((1, spec.num_attention_heads, dim), FLOATS),
+        "rope_k": ((1, heads, dim), FLOATS),
+    }
+
+
+def _mask_schema(c: Capture) -> Schema:
+    spec, _ = _layer(c["layer_index"])
+    keys = dimension(c, "allowed", 1) or dimension(c, "probabilities", 1)
+    if c["position"] >= spec.max_position_embeddings or (
+        keys is not None and not c["position"] < keys <= spec.max_position_embeddings
+    ):
+        raise ValueError("mask position outside key prefix")
+    return {
+        "allowed": ((1, keys), (torch.bool,)),
+        "lse": ((1,), FP32),
+        "probabilities": ((1, keys), FP32),
+    }
+
+
+def _rows(
+    mask: Tensor | None,
+    like: Tensor,
+    report: dict[str, Any],
+    selected: set[str],
+    runtime: Outputs | None,
+) -> tuple[Tensor | slice, Outputs | None]:
+    if mask is None:
+        return slice(None), runtime
+    if (
+        not isinstance(mask, Tensor)
+        or mask.layout != torch.strided
+        or mask.dtype != torch.bool
+        or mask.device != like.device
+        or mask.shape != like.shape[:1]
+        or not mask.any()
+    ):
+        raise ValueError("active_mask must select at least one row on the input device")
+    report["active_rows"] = mask.nonzero().flatten().tolist()
+    if "runtime_outputs" in selected:
+        if not isinstance(runtime, Mapping) or not all(
+            isinstance(t, Tensor)
+            and t.device == like.device
+            and t.layout == torch.strided
+            and t.shape[:1] == mask.shape
+            for t in runtime.values()
+        ):
+            raise ValueError("runtime_outputs must match the original input rows")
+        runtime = {name: t[mask] for name, t in runtime.items()}
+    return mask, runtime
+
+
+def _original_indices(report: dict[str, Any]) -> None:
+    if "active_rows" in report:
+        for key in ("repeat_control", "runtime_outputs"):
+            if report[key] is not None:
+                for index in report[key]["first_mismatch_index"].values():
+                    index[0] = report["active_rows"][index[0]]
+
+
 @torch.no_grad()
 def run_rope_family_ablation(
-    q: Tensor, k: Tensor, positions: Tensor, *, layer_index: int
+    q: Tensor | None = None,
+    k: Tensor | None = None,
+    positions: Tensor | None = None,
+    *,
+    layer_index: int | None = None,
+    active_mask: Tensor | None = None,
+    runtime_outputs: Outputs | None = None,
+    control_pairs: ControlPairs | None = None,
+    checks: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """Swap only the frequency policy at the original layer geometry.
-
-    Supply post-norm, pre-RoPE Q/K as [tokens, heads, head_dim] and absolute
-    positions as [tokens]. The other family's theta and rotation fraction are
-    evaluated at the original width. No heads are sliced, padded or reassigned.
-    """
+    """Swap only the frequency policy on fixed post-norm Q/K, or check captured rotations."""
+    report, selected = plan(
+        (q, k, positions, layer_index),
+        {_ROPE},
+        _rope_schema,
+        runtime_outputs,
+        control_pairs,
+        checks,
+        layered=True,
+        local_options=active_mask is not None,
+    )
+    if not selected:
+        return report
+    assert q is not None and k is not None and positions is not None and layer_index is not None
     spec, layer = _layer(layer_index)
     _check_values("q", q, 3)
     _check_values("k", k, 3)
@@ -93,13 +215,21 @@ def run_rope_family_ablation(
     ):
         raise ValueError(f"incomparable Q/K geometry, device or dtype for {layer}")
     pos = _indices("positions", positions, q, q.size(0), spec.max_position_embeddings)
-    other = FULL_ATTENTION if sliding else SLIDING_ATTENTION
-    report = compare_gemma4_boundaries(
-        "sliding_vs_proportional_rope",
-        _rotate(q, k, pos, spec.rope_parameters[layer]),
-        _rotate(q, k, pos, spec.rope_parameters[other]),
+
+    rows, runtime = _rows(active_mask, q, report, selected, runtime_outputs)
+    q, k, pos = q[rows], k[rows], pos[rows]
+    report.update(layer_index=layer_index, layer_type=layer)
+    base = reference(
+        report, selected, lambda: _rotate(q, k, pos, spec.rope_parameters[layer]), runtime
     )
-    report.update(layer_index=layer_index, layer_type=layer, injected_family=other)
+    if _ROPE in selected:
+        other = FULL_ATTENTION if sliding else SLIDING_ATTENTION
+        arm = compare_gemma4_boundaries(
+            _ROPE, base, _rotate(q, k, pos, spec.rope_parameters[other])
+        )
+        report["arms"][_ROPE] = arm
+        report.update(arm, injected_family=other)
+    _original_indices(report)
     return report
 
 
@@ -114,47 +244,70 @@ def _capture_mask(scores: Tensor, allowed: Tensor) -> dict[str, Tensor]:
 
 @torch.no_grad()
 def run_attention_window_mask_ablation(
-    scores: Tensor,
-    query_positions: Tensor,
+    scores: Tensor | None = None,
+    query_positions: Tensor | None = None,
     *,
-    layer_index: int,
+    layer_index: int | None = None,
     mm_token_type_ids: Tensor | None = None,
+    active_mask: Tensor | None = None,
+    runtime_outputs: Outputs | None = None,
+    control_pairs: ControlPairs | None = None,
+    checks: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """Toggle window and vision rules separately on [sampled queries, keys].
-
-    Keys cover the unpadded prefix 0..K-1. Each query must be in that prefix.
-    Optional [K] modality IDs use 0 for text, 1/2 for image/video. The pinned
-    Gemma 4 runtime keeps full layers causal. Sliding layers permit look-ahead
-    within one contiguous vision block, subject to the lower window bound.
-    """
+    """Check a captured boolean mask, FP32 LSE or probabilities. Toggle one rule per arm."""
+    probes = {_WINDOW}
+    if mm_token_type_ids is not None:
+        probes.add(_VISION)
+    report, selected = plan(
+        (scores, query_positions, layer_index),
+        probes,
+        _mask_schema,
+        runtime_outputs,
+        control_pairs,
+        checks,
+        layered=True,
+        local_options=active_mask is not None or mm_token_type_ids is not None,
+    )
+    if not selected:
+        return report
+    assert scores is not None and query_positions is not None and layer_index is not None
     spec, layer = _layer(layer_index)
     _check_values("scores", scores, 2)
     rows, keys = scores.shape
     if keys > spec.max_position_embeddings:
         raise ValueError("key prefix exceeds Gemma 4 context length")
     pos = _indices("query_positions", query_positions, scores, rows, keys)
-    key = torch.arange(keys, device=scores.device)
-    causal = key <= pos[:, None]
-    window = key > pos[:, None] - spec.sliding_window
-    sliding = layer == SLIDING_ATTENTION
-    with_vision = causal
+    selected_rows, runtime = _rows(active_mask, scores, report, selected, runtime_outputs)
+    scores, pos = scores[selected_rows], pos[selected_rows]
+    types = None
     if mm_token_type_ids is not None:
         types = _indices("mm_token_type_ids", mm_token_type_ids, scores, keys, 3)
-        vision = types != 0
-        # Every intervening text token separates vision groups.
-        group = (~vision).long().cumsum(0)
-        same = vision[pos, None] & vision & (group[pos, None] == group)
-        with_vision = causal | same
+    sliding = layer == SLIDING_ATTENTION
+    key = torch.arange(keys, device=scores.device)
 
-    visible = with_vision if sliding else causal
-    baseline = _capture_mask(scores, visible & window if sliding else visible)
-    candidates = {"sliding_window_boundary": visible if sliding else visible & window}
-    if mm_token_type_ids is not None:
-        candidates["vision_bidirectional_mask"] = causal & window if sliding else with_vision
-    reports = {}
-    for probe, mask in candidates.items():
-        report = compare_gemma4_boundaries(probe, baseline, _capture_mask(scores, mask))
-        report["newly_visible"] = int((mask & ~baseline["allowed"]).sum().item())
-        report["newly_hidden"] = int((~mask & baseline["allowed"]).sum().item())
-        reports[probe] = report
-    return {"layer_index": layer_index, "layer_type": layer, "arms": reports}
+    def capture(use_window: bool, use_vision: bool) -> dict[str, Tensor]:
+        allowed = key <= pos[:, None]
+        if use_vision and types is not None:
+            vision = types != 0
+            # Every intervening text token separates vision groups.
+            group = (~vision).long().cumsum(0)
+            allowed |= vision[pos, None] & vision & (group[pos, None] == group)
+        if use_window:
+            allowed &= key > pos[:, None] - spec.sliding_window
+        return _capture_mask(scores, allowed)
+
+    report.update(layer_index=layer_index, layer_type=layer)
+    baseline = reference(report, selected, lambda: capture(sliding, sliding), runtime)
+    for probe in (_WINDOW, _VISION):
+        if probe not in selected:
+            continue
+        candidate = (
+            capture(not sliding, sliding) if probe == _WINDOW else capture(sliding, not sliding)
+        )
+        arm = compare_gemma4_boundaries(probe, baseline, candidate)
+        mask = candidate["allowed"]
+        arm["newly_visible"] = int((mask & ~baseline["allowed"]).sum().item())
+        arm["newly_hidden"] = int((~mask & baseline["allowed"]).sum().item())
+        report["arms"][probe] = arm
+    _original_indices(report)
+    return report
