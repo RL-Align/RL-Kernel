@@ -100,7 +100,9 @@ SM90 rounds the tile merges to BF16. cuBLASLt accumulates the full K in FP32
 and requires `CUBLAS_WORKSPACE_CONFIG=:16:8` and `CUBLASLT_WORKSPACE_SIZE=1`
 at process startup. The bridge disables reduced-precision reduction and
 Split-K after the base GEMM initializes and before the first cuBLASLt GEMM.
-Triton uses fixed 64x64x32 tiles with FP32 accumulation and no Split-K.
+This requires PyTorch tuple reduction controls and a readable BF16 Split-K
+flag. The shared BAGEL resolver rejects unsupported cuBLASLt configurations
+before GEMM. Triton uses fixed 64x64x32 tiles with FP32 accumulation and no Split-K.
 
 Every linear layer adds its bias in FP32 after GEMM writes its BF16 result,
 then casts back to BF16. Backward uses deterministic GEMMs for activation
@@ -109,7 +111,9 @@ row-order left fold for bias gradients. The position table remains frozen.
 
 Acceptance uses the repository's [WS1 precision profile](../contracts/ws1-numerical-precision-standard.md).
 The FP64 comparison uses fan-in-scaled weights and a token-mean loss cotangent.
-At 1024 and 4096 tokens, separate tests use analytically known gradients
+The operator checker also requires relative L2 error at most `0.02` for
+each nonzero reference gradient. At 1024 and 4096 tokens, separate tests
+use analytically known gradients
 and compare their BF16 bit patterns. This detects missing gradients that
 fit under the absolute tolerance. Repeated backward passes also check
 parameter gradients bitwise. For batch invariance, move the target request

@@ -614,6 +614,8 @@ def test_batch_cfg_and_varlen_invariance():
 
 @requires_hopper
 def test_cublaslt_cold_start_split_k_guard():
+    if not hasattr(torch.backends.cuda.matmul, "allow_bf16_reduced_precision_reduction_split_k"):
+        pytest.skip("PyTorch lacks Split-K controls")
     code = """
 import torch
 from rl_engine.backends.cuda.gemm import det_gemm
@@ -690,9 +692,9 @@ def test_linear_with_bias_scopes_device_for_backend_and_gemm(monkeypatch):
     monkeypatch.setattr(
         cuda_io, "bagel_latent_backend", wrap("backend", cuda_io.bagel_latent_backend)
     )
-    monkeypatch.setattr(cuda_io, "_linear", wrap("fwd", cuda_io._linear))
-    monkeypatch.setattr(cuda_io, "_input_gradient", wrap("dx", cuda_io._input_gradient))
-    monkeypatch.setattr(cuda_io, "_weight_gradient", wrap("dw", cuda_io._weight_gradient))
+    monkeypatch.setattr(cuda_io.gemm, "linear", wrap("fwd", cuda_io.gemm.linear))
+    monkeypatch.setattr(cuda_io.gemm, "input_gradient", wrap("dx", cuda_io.gemm.input_gradient))
+    monkeypatch.setattr(cuda_io.gemm, "weight_gradient", wrap("dw", cuda_io.gemm.weight_gradient))
 
     x = torch.randn(4, 3584, dtype=torch.bfloat16, device="cuda", requires_grad=True)
     w = torch.randn(64, 3584, dtype=torch.bfloat16, device="cuda", requires_grad=True)
