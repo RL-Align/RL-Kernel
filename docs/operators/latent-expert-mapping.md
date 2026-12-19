@@ -18,8 +18,8 @@ two shared experts, and dense-first-layer semantics for `moonshotai/Kimi-K3.1-Pr
   to `2^59 - 1`, where `slot = 15` encodes `INT64_MAX`), two-tier EP uniqueness
   validation, and zero-atomic FP32 ascending-slot `gather_latent` backward for
   `ep_size=1`.
-- Integrates parameter gradients with `CanonicalBackwardSession` using O(N)
-  per-session active-key deduplication, all-padding microbatch handling, and
+- Integrates parameter gradients with `CanonicalBackwardSession` using
+  on-device active-key deduplication, all-padding microbatch handling, and
   stateless single-call `logical_keys` reductions supporting `retain_graph=True`.
 
 ## Entry Point
@@ -65,7 +65,7 @@ resolved via `k31_layer_weight_map(layer_idx, config)`.
 
 | Backend | Wrapper | Native symbol / kernel | Status |
 | --- | --- | --- | --- |
-| CUDA (Hopper SM90) | `rl_engine.backends.cuda.moe.latent_expert_mapping` | Fixed-tile `64 × 128 × 64` FP32-accumulating Triton GEMM, `_C.rmsnorm_forward` / `_C.rmsnorm_backward_dx`, PR #931 `situ_glu` (dynamic) or standalone non-FMA/non-FTZ Triton SiTU-GLU | Supported on SM90; fails closed on CPU, ROCm, and non-SM90 CUDA GPUs |
+| CUDA (Hopper SM90) | `rl_engine.backends.cuda.moe.latent_expert_mapping` | Fixed-tile `64 × 128 × 64` FP32-accumulating Triton GEMM, `_C.rmsnorm_forward` / `_C.rmsnorm_backward_dx`, `situ-glu-cuda-v1` (#931) and `k31_moe_combine` (#960) | Supported on SM90; fails closed on CPU, ROCm, and non-SM90 CUDA GPUs |
 | ROCm | — | — | Not implemented; tracked under RFC #924 |
 | PyTorch reference | `rl_engine.reference.moe.latent_expert_mapping` | Pure PyTorch (TF32-disabled FP32, FP64, HF-order RMSNorm, Python tuple-sort oracle) | Reference oracle only; not used as an implicit fallback from the SM90 projection API |
 
@@ -106,10 +106,14 @@ direct-module MoE operator pattern).
   The RMSNorm wrapper limits each forward and input-gradient launch to
   `floor(INT32_MAX / 3584)` rows. The scale gradient still uses one reduction
   over the entire logical batch.
-- When `rl_engine.ops.activation.situ_glu` (PR #931) is importable, both dense
-  and shared MLPs invoke it with a single contiguous packed `[g | u]` tensor
-  (`beta=4.0, linear_beta=25.0`); otherwise they execute the standalone non-FMA,
-  non-FTZ Triton kernel.
+- Dense and shared MLPs call the shared [SiTU-GLU operator](https://github.com/RL-Align/RL-Kernel/pull/931)
+  with `impl="cuda"`, a contiguous packed `[gate | up]` tensor, `beta=4.0`
+  and `linear_beta=25.0`. Failure to load that implementation is an error.
+- EP=1 gather backward inverts the slot permutation and calls the shared
+  [CUDA combine](https://github.com/RL-Align/RL-Kernel/pull/960). The kernel
+  reads the BF16 gradients directly, adds slots 0 through 15 in FP32 and
+  stores the final BF16 token gradient. Broadcast gradients can share one row.
+  Misaligned or strided rows may need a BF16 copy.
 
 ### Parameter gradients and CUDA Graphs
 
@@ -120,8 +124,9 @@ Reuse the same parameter across chunks. Recreating an equivalent transpose or
 slice of that parameter is supported. Different offsets in a packed weight
 identify separate parameters. Cloning the weight creates a new identity.
 
-Eager execution skips all-padding chunks and checks active keys for duplicates
-on the host. During CUDA Graph capture, place the keys on the input device and
+Eager execution sorts keys on the input device. It reads one status scalar to
+report invalid keys before registering a call and skips all-padding chunks in a
+session. The key vectors stay on device. For CUDA Graphs, put keys on the input device and
 capture all chunks and their backward pass together in a fresh session.
 Stateless single calls also support capture. Keep shapes fixed across replays.
 The key values, order and number of active rows may change. The graph sorts
@@ -137,15 +142,15 @@ Reference implementations live in `rl_engine.reference.moe.latent_expert_mapping
   (`H=7168, H_lat=3584, I_shared=6144, I_dense=33792`).
   Reference projections disable ambient autocast. Wrap the reference forward
   and VJP in `reference_math(x.device.type)` when computing gradients under AMP.
-- **RMSNorm rounding order:** Strict path pins `_C.rmsnorm_forward`
-  (FP32 scale-then-BF16-cast, matching PR #983 `StrictOps.rmsnorm`) with 0 raw-bit
-  diff against the staged formula; HF `modeling_kimi_linear.py:232-239`
-  cast-before-scale (`HFOps`) is validated under `ws1-c1-v2` `atol`/`rtol`
-  (normal witness `0.640625` vs `0.64453125`; subnormal witness `0x0004` vs `0x0000`).
-- **SiTU-GLU parity vs PR #931 CUDA:** Across all 12 exhaustive finite-BF16 input
-  sweeps (`3` variables × `4` constants `[1.0, -4.0, 90.0, 2^-126]`), the
-  standalone non-FTZ Triton kernel achieves **0 / 783,360** forward bit diffs and
-  **0 / 1,566,720** backward bit diffs against PR #931's native CUDA kernel.
+- **RMSNorm rounding order** follows the HF reference. A unit weight in
+  `_C.rmsnorm_forward` rounds the normalized value to BF16 before the BF16
+  multiplication by gamma. The ordinary rounding witness produces `0.64453125`
+  and the subnormal witness produces `0x0000`. Applying gamma in FP32 would
+  give `0.640625` and `0x0004` respectively. The VJP multiplies the incoming
+  gradient by gamma in BF16 before `_C.rmsnorm_backward_dx`. Each gamma
+  contribution is rounded to BF16 before the canonical FP32 reduction.
+- **SiTU-GLU** uses the same CUDA profile for all calls. Regression tests cover
+  the rounding order, subnormals and lazy negative gradients.
 - **Raw-bit invariance:** 0 raw-bit diffs across singleton `T=1` vs packed
   `T ∈ {17, 64, 512, 2048}` and row permutation for row-local outputs/`dX`/`d_comb`,
   and 0 raw-bit diffs for reduced `dW`/`dγ` across permutations and microbatch
@@ -153,35 +158,15 @@ Reference implementations live in `rl_engine.reference.moe.latent_expert_mapping
 
 ## Performance Notes
 
-Single-stream synchronized eager BF16 forward benchmarks were collected on an
-exclusive NVIDIA H100 NVL (`cn270.fast`, SM90, seed `92421`, 5 warmups, 20
-samples) across `T ∈ {1, 8, 64, 512, 2048, 4096}`:
+The [Hopper validation report](../assets/validation/kimi-k31-latent-moe-mapping/README.md)
+records forward timing and the gather backward memory comparison. Run from
+a checkout with the CUDA extension built for SM90.
 
 ```bash
-mkdir -p artifacts/kimi-k31-latent-moe-mapping
+python -m pytest -q tests/ops/moe/test_latent_expert_mapping_k31.py
 PYTHONPATH=. python benchmarks/benchmark_kimi_k31_latent_moe_mapping.py \
+  --gather-backward-tokens 16384 \
   --json artifacts/kimi-k31-latent-moe-mapping/benchmark.json
-```
-
-At `T=4096`:
-
-- **Dense MLP (`7168 -> 33792 -> 7168`):** `57.403 ms` strict vs `16.824 ms` native; **`1,056 MiB`** strict vs `3,168 MiB` native incremental peak memory.
-- **Shared MLP (`7168 -> 6144 -> 7168`):** `10.752 ms` strict vs `3.036 ms` native; **`200 MiB`** strict vs `576 MiB` native incremental peak memory.
-- **Latent RMSNorm + up (`3584 -> 7168`):** `2.246 ms` strict vs `0.622 ms` native; **`84 MiB`** strict vs `168 MiB` native incremental peak memory.
-- **Latent down (`7168 -> 3584`):** `2.248 ms` strict vs `0.410 ms` native; `28 MiB` strict vs `28 MiB` native.
-- **Dispatch (`896 experts, top-16`):** `0.536 ms` strict vs `0.313 ms` native; `4.037 MiB` strict vs `2.761 MiB` native.
-
-Full 30-case results and reproduction steps live in
-[validation notes](../assets/validation/kimi-k31-latent-moe-mapping/README.md).
-
-## Tests
-
-```bash
-# Full Hopper SM90 suite (90 passed, 0 skipped on H100 NVL)
-python -m pytest tests/ops/moe/test_latent_expert_mapping_k31.py -v
-
-# CPU-only contract, reference, dispatch, and fail-closed suite (33 passed, 57 skipped)
-CUDA_VISIBLE_DEVICES="" python -m pytest tests/ops/moe/test_latent_expert_mapping_k31.py -v
 ```
 
 ## Known Limitations
