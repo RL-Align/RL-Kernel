@@ -18,6 +18,27 @@ def _integration(plan):
     )
 
 
+def test_only_enabled_groups_require_an_installed_operator():
+    integration = _integration(IntegrationPlan.from_groups("G4"))
+    native = Mock(return_value="native")
+    assert integration.execute("ffn", native) == "native"
+    with pytest.raises(RuntimeError, match="no installed operator"):
+        integration.execute("logp", native)
+    native.assert_called_once_with()
+
+
+def test_group_execution_requires_identifiable_backend():
+    integration = _integration(IntegrationPlan.from_groups("G4"))
+    operator = Mock(backend_id="")
+    integration.install_operator("logp", operator)
+    with pytest.raises(RuntimeError, match="no backend ID"):
+        integration.record_execution("logp", operator)
+    assert integration.readback()["groups"]["G4"]["call_count"] == 0
+    operator.backend_id = "rlkernel.logp"
+    integration.record_execution("logp", operator)
+    assert integration.readback()["groups"]["G4"]["call_count"] == 1
+
+
 def test_relaxed_coupled_fallback_and_unused_paths():
     integration = _integration(IntegrationPlan.from_groups("G2,G5"))
     native = Mock()

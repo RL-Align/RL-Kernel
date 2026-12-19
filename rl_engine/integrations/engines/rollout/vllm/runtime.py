@@ -1249,6 +1249,8 @@ def _patch_qwen3_strict_model(
     ) -> torch.Tensor:
         if not hasattr(layer, _STRICT_PROJECTION_MARKER):
             return unquantized_apply(method, layer, x, bias)
+        if det_gemm is None:
+            raise RuntimeError("strict attention projection requires a GEMM operator")
         x_2d = x.reshape(-1, x.shape[-1])
         linear = getattr(det_gemm, "linear", None)
         marker = getattr(layer, _STRICT_PROJECTION_MARKER)
@@ -1379,10 +1381,10 @@ def _patch_qwen3_strict_model(
         output = output_2d.reshape(*x.shape[:-1], layer.weight.shape[0])
         return output
 
-    route_row_projection = (
-        use_strict_projections
-        and row_parallel_cls is not None
-        and (integration is not None or deterministic_collectives)
+    routed_row_cls = (
+        row_parallel_cls
+        if use_strict_projections and (integration is not None or deterministic_collectives)
+        else None
     )
 
     def projection_rejection(layer: Any, x: torch.Tensor, partitions: int = 1) -> str | None:
@@ -1408,7 +1410,7 @@ def _patch_qwen3_strict_model(
         if integration is None or marker not in {"qkv", "o_proj"}:
             return deterministic_linear_apply(method, layer, x, bias)
 
-        if marker == "o_proj" and route_row_projection and isinstance(layer, row_parallel_cls):
+        if marker == "o_proj" and routed_row_cls is not None and isinstance(layer, routed_row_cls):
             # RowParallelLinear owns routing and the collective. Its native
             # forward can be selected because a different rank rejected.
             native_fallback = (
@@ -1585,8 +1587,10 @@ def _patch_qwen3_strict_model(
                 canonical_tp == int(module.tp_size),
             )
 
-    if route_row_projection and not hasattr(row_parallel_cls, _STRICT_ROW_PARALLEL_PATCH_MARKER):
-        row_parallel_forward = row_parallel_cls.forward
+    if routed_row_cls is not None and not hasattr(
+        routed_row_cls, _STRICT_ROW_PARALLEL_PATCH_MARKER
+    ):
+        row_parallel_forward = routed_row_cls.forward
 
         def deterministic_row_parallel_forward(instance: Any, input_: torch.Tensor) -> Any:
             collective = getattr(instance, _STRICT_O_PROJ_COLLECTIVE_MARKER, None)
@@ -1710,10 +1714,8 @@ def _patch_qwen3_strict_model(
                 coupled_collective="o_proj_collective",
             )
 
-        set_patch_attribute(
-            row_parallel_cls, _STRICT_ROW_PARALLEL_PATCH_MARKER, row_parallel_forward
-        )
-        set_patch_attribute(row_parallel_cls, "forward", strict_row_parallel_forward)
+        set_patch_attribute(routed_row_cls, _STRICT_ROW_PARALLEL_PATCH_MARKER, row_parallel_forward)
+        set_patch_attribute(routed_row_cls, "forward", strict_row_parallel_forward)
 
     if use_strict_norm and not hasattr(rms_norm_cls, _STRICT_RMS_NORM_INIT_MARKER):
         rms_norm_init = rms_norm_cls.__init__
@@ -1737,6 +1739,8 @@ def _patch_qwen3_strict_model(
         rotary_forward = rotary_cls.forward_cuda
 
         def routed_rotary(instance: Any, *args: Any, **kwargs: Any):
+            assert integration is not None
+
             def native():
                 return rotary_forward(instance, *args, **kwargs)
 
@@ -1827,7 +1831,7 @@ def _patch_qwen3_strict_model(
                 "o_proj",
                 (
                     "vllm.RowParallelLinear.forward"
-                    if route_row_projection
+                    if routed_row_cls is not None
                     else "vllm.UnquantizedLinearMethod.apply"
                 ),
             )

@@ -1274,6 +1274,7 @@ def _patch_strict_attention_projections(
         if hasattr(qkv, "layer_norm_weight"):
 
             def te_qkv_rejection(module: Any, input_value: torch.Tensor) -> str | None:
+                assert integration is not None
                 reason = qkv_rejection(module, input_value)
                 if reason is not None:
                     return reason
@@ -1428,7 +1429,7 @@ def _patch_fused_norm_with_native_linear(
         if projection_name == "linear_qkv":
             _mark_attention_norms(instance)
         projection = getattr(instance, projection_name, None)
-        if getattr(projection, "layer_norm_weight", None) is None:
+        if projection is None or getattr(projection, "layer_norm_weight", None) is None:
             return
         native = projection.forward
 

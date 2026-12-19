@@ -1757,7 +1757,7 @@ class VllmLogpOperator:
             return self._score_prompt_tokens(
                 logits, sampling_metadata, target_token_ids, rollout_context=rollout_context
             )
-        sampled = []
+        sampled: list[Any] = []
 
         def native() -> Any:
             if sampled:
