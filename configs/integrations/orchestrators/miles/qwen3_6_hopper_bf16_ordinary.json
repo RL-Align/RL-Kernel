@@ -1,0 +1,111 @@
+{
+  "schema_version": "rlkernel.miles.profile.v1",
+  "profile_id": "miles_qwen3_6_hopper_bf16_ordinary",
+  "name": "qwen3_6_hopper_bf16_ordinary",
+  "description": "Ordinary BF16 text-only Hopper baseline profile for Qwen3.6-35B-A3B with miles; derived from the pinned upstream MTP launcher with MTP training, speculative decoding, and SGLANG_ENABLE_SPEC_V2 disabled, plus a --mtp-num-layers 0 model-args override.",
+  "rfc": 642,
+  "task": 5,
+  "ordinary_baseline_eligible": true,
+  "scope": {
+    "acceptance_scope": "rfc642_task5_ordinary_bf16_hopper_baseline",
+    "text_only": true,
+    "dtype": "bfloat16",
+    "ordinary_decode": true,
+    "mtp_enabled": false,
+    "mtp_training": false,
+    "speculative_decoding": false,
+    "vision_inputs": false,
+    "fp8_quantization": false,
+    "lora_adapters": false,
+    "prefill_decode_disaggregation": false
+  },
+  "model": {
+    "manifest_path": "configs/models/qwen3_6_35b_a3b.json",
+    "manifest_id": "qwen3_6_35b_a3b_text_v1",
+    "model_id": "Qwen/Qwen3.6-35B-A3B",
+    "hf_repo": "Qwen/Qwen3.6-35B-A3B",
+    "revision": "345d467b117d1fd5eda9b879a5988de9ae5f47a7",
+    "architecture": "Qwen3_5MoeForConditionalGeneration",
+    "model_type": "qwen3_5_moe",
+    "text_model_type": "qwen3_5_moe_text",
+    "config_fingerprint_model_type": "qwen3_5_moe_text",
+    "dtype": "bfloat16",
+    "num_hidden_layers": 40,
+    "mtp_num_hidden_layers": 1
+  },
+  "upstream": {
+    "repository": "https://github.com/radixark/miles",
+    "revision": "65feb4a616bd935890cdac6ca06b1dca5cee28dd",
+    "recipe_doc": "docs/models/qwen/qwen3-6-moe.md",
+    "recipe_launcher": "scripts/run_qwen3_6_35b_a3b_mtp.py",
+    "model_arguments": "scripts/models/qwen3.6-35B-A3B.py",
+    "model_spec": "miles_plugins/models/qwen3_5.py"
+  },
+  "upstream_env_excluded": [
+    "SGLANG_ENABLE_SPEC_V2"
+  ],
+  "model_args_overrides": [
+    "--mtp-num-layers 0"
+  ],
+  "retained_upstream_args": [
+    "--advantage-estimator grpo",
+    "--use-kl-loss",
+    "--kl-loss-coef 0.00",
+    "--kl-loss-type low_var_kl",
+    "--optimizer adam",
+    "--lr 1e-6",
+    "--lr-decay-style constant",
+    "--weight-decay 0.1",
+    "--rollout-temperature 1",
+    "--apply-chat-template",
+    "--sglang-mem-fraction-static 0.7",
+    "--sglang-max-running-requests 256",
+    "--sglang-mamba-radix-cache-strategy extra_buffer",
+    "--attention-backend flash",
+    "--moe-token-dispatcher-type flex",
+    "--colocate"
+  ],
+  "derivation_note": "Derived from scripts/run_qwen3_6_35b_a3b_mtp.py at the pinned miles revision. Retain the non-MTP baseline flags listed in retained_upstream_args, exclude the MTP/EAGLE flags listed in mtp.upstream_args_excluded, and note that SGLANG_ENABLE_SPEC_V2 must be unset because the launcher sets SGLANG_ENABLE_SPEC_V2=1 via extra_env_vars. Override --mtp-num-layers 1 with --mtp-num-layers 0 because scripts/models/qwen3.6-35B-A3B.py hardcodes --mtp-num-layers 1, so dropping only the launcher flag does not disable MTP layer construction.",
+  "mtp": {
+    "enabled": false,
+    "training": false,
+    "speculative_decoding": false,
+    "upstream_args_excluded": [
+      "--enable-mtp-training",
+      "--mtp-num-layers",
+      "--mtp-loss-scaling-factor",
+      "--sglang-speculative-algorithm",
+      "--sglang-speculative-num-steps",
+      "--sglang-speculative-eagle-topk",
+      "--sglang-speculative-num-draft-tokens"
+    ],
+    "note": "The Task 1 model manifest records mtp_num_hidden_layers=1 from the official model config while excluding mtp_training and speculative_decoding from the initial ordinary BF16 scope. This profile does not apply the upstream MTP training or EAGLE speculative-decoding arguments, leaves SGLANG_ENABLE_SPEC_V2 unset, and overrides the model-args script's --mtp-num-layers 1 with --mtp-num-layers 0."
+  },
+  "hardware": {
+    "target": "hopper",
+    "reference_gpu_model": "NVIDIA H100 80GB HBM3",
+    "reference_manifest": "configs/hardware/qwen3_6_miles_h100.json",
+    "reference_manifest_pr": "https://github.com/RL-Align/RL-Kernel/pull/1042",
+    "reference_manifest_status": "pending_pr_1042_merge",
+    "upstream_launcher_hardware_note": "The pinned upstream launcher docstring names an 8xH200 configuration; no live Hopper run is recorded here.",
+    "gpu_count": null,
+    "gpu_count_status": "pending",
+    "topology": null,
+    "topology_status": "pending",
+    "container_digest": null,
+    "container_digest_status": "pending",
+    "driver_version": null,
+    "driver_version_status": "pending",
+    "reference_driver_note": "See PR #1042 (https://github.com/RL-Align/RL-Kernel/pull/1042): its pod-reported driver version is unverified and is not duplicated here; driver_version stays null until a live pinned H100 run records it.",
+    "live_h100_run": null,
+    "live_h100_run_status": "pending"
+  },
+  "acceptance": {
+    "status": "pending",
+    "gate": "RFC #642 Task 5 ordinary BF16 Hopper baseline: full-model decode, backward, one optimizer update and refreshed rollout",
+    "bitwise_claim": false,
+    "live_h100_run": null,
+    "evidence": null,
+    "note": "Profile declaration only; no live H100 run, container digest or acceptance evidence is recorded yet."
+  }
+}
