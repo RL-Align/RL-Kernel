@@ -12,15 +12,16 @@ the Attention and FFN hooks.
 from __future__ import annotations
 
 from collections.abc import Callable
-from threading import Lock
+from threading import RLock
 from typing import Literal
 
 from rl_engine.integrations.common.runtime import FrameworkOperatorIntegration
 
 FrameworkName = Literal["megatron", "vllm"]
 
-_ACTIVE: dict[FrameworkName, FrameworkOperatorIntegration] = {}
-_LOCK = Lock()
+_ACTIVE: dict[str, FrameworkOperatorIntegration] = {}
+# Publishing an integration can persist readback and check the current owner.
+_LOCK = RLock()
 
 
 def set_active_integration(
@@ -43,15 +44,18 @@ def set_active_integration(
 
 
 def get_active_integration(
-    framework: FrameworkName,
+    framework: str,
 ) -> FrameworkOperatorIntegration | None:
     with _LOCK:
         return _ACTIVE.get(framework)
 
 
-def clear_active_integration(framework: FrameworkName) -> None:
+def clear_active_integration(
+    framework: FrameworkName, *, expected: FrameworkOperatorIntegration | None = None
+) -> None:
     with _LOCK:
-        _ACTIVE.pop(framework, None)
+        if expected is None or _ACTIVE.get(framework) is expected:
+            _ACTIVE.pop(framework, None)
 
 
 __all__ = [

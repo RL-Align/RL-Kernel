@@ -10,6 +10,7 @@ from collections import namedtuple
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -270,6 +271,7 @@ def test_semantic_handle_uses_operator_bridge_and_exposes_instance_provenance():
     assert handle.provenance["backend_id"] == first.backend_id
 
 
+@patch.dict(os.environ)
 def test_plan_environment_is_shared_by_both_framework_installers(monkeypatch, tmp_path):
     for variable in (
         "RL_KERNEL_ATTENTION_CASE",
@@ -285,6 +287,7 @@ def test_plan_environment_is_shared_by_both_framework_installers(monkeypatch, tm
     assert Path(os.environ["RL_KERNEL_READBACK_DIR"]) == tmp_path
 
 
+@patch.dict(os.environ)
 def test_vllm_rlkernel_attention_overrides_selected_flash_attn_backend(
     monkeypatch,
 ):
@@ -297,6 +300,7 @@ def test_vllm_rlkernel_attention_overrides_selected_flash_attn_backend(
     assert os.environ["VLLM_ATTENTION_BACKEND"] == expected
 
 
+@patch.dict(os.environ)
 def test_vllm_rocm_attention_selects_aiter_metadata_backend(monkeypatch):
     monkeypatch.delenv("VLLM_ATTENTION_BACKEND", raising=False)
     monkeypatch.setattr(torch.version, "hip", "7.1")
