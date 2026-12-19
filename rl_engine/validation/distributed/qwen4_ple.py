@@ -30,7 +30,7 @@ def _digest(parts: Iterable[Tensor]) -> bytes:
         # Bound host scratch space even with a strided device view. Preserve BF16 bits.
         if part.numel():
             for block in part.detach().split(32768):
-                digest.update(block.view(torch.int16).cpu().contiguous().numpy())
+                digest.update(block.contiguous().view(torch.int16).cpu().numpy())
     return digest.digest()
 
 

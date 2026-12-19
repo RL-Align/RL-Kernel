@@ -103,7 +103,18 @@ def _exercise(rank, world, device, group):
         ids[0, 0] = 46
     with pytest.raises(ValueError):
         table.lookup(ids.to(device))
-    # Reuse the very same group and weights after the failed exchange.
+
+    # Only rank 1 supplies a misplaced shard. Every rank must finish the layout check.
+    misplaced = list(shards)
+    if rank == 1:
+        misplaced[2] = shards[2].to("cpu" if device.type == "cuda" else "meta")
+    with pytest.raises(ValueError, match="group") as exc:
+        PLEParallelTable(layout, tuple(misplaced), group=group)
+    if rank == 1:
+        detail = f"group rank 1: shard 2 is on {misplaced[2].device}, expected {device}"
+        assert detail in str(exc.value)
+
+    # Reuse the very same group and weights after the failed checks.
     _check_invariance(table, host, heads)
 
     with pytest.raises(ValueError, match="layout"):

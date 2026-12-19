@@ -146,6 +146,13 @@ class PLEParallelTable:
             dist.all_gather(peers, local, group=group)
             valid = valid and all(torch.equal(local, peer) for peer in peers)
         if not valid:
+            # Diagnose local placement only after every rank has joined the layout check.
+            for index, shard in enumerate(self.shards):
+                if isinstance(shard, Tensor) and shard.device != self.device:
+                    raise ValueError(
+                        f"PLE group rank {self.rank}: shard {index} is on {shard.device}, "
+                        f"expected {self.device}"
+                    )
             raise ValueError(
                 "inconsistent PLE group, layout or local shards: expected "
                 f"{layout.size} ranks and {layout.split_ngram_parts} frozen BF16 "
