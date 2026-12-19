@@ -1904,6 +1904,11 @@ class Qwen4OperatorEntry:
     def from_dict(cls, payload: Mapping[str, Any]) -> "Qwen4OperatorEntry":
         if not isinstance(payload, Mapping) or set(payload) != set(_OPERATOR_ENTRY_KEYS):
             raise ValueError("operator entry keys mismatch")
+        aux_payload = payload["auxiliary_evidence"]
+        if not isinstance(aux_payload, Mapping) or any(
+            not isinstance(value, str) for value in aux_payload.values()
+        ):
+            raise ValueError("serialized auxiliary_evidence values must be strings")
         return cls(
             requested_backend=payload["requested_backend"],
             actual_backend=payload["actual_backend"],

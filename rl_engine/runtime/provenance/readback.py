@@ -179,7 +179,10 @@ def _require_exact_keys(mapping: Mapping[str, Any], keys: tuple[str, ...], name:
 
 
 def _probe_get(obj: Any, name: str) -> Any:
-    return getattr(obj, name)
+    try:
+        return getattr(obj, name)
+    except AttributeError as exc:
+        raise ValueError(f"topology probe missing required attribute {name!r}") from exc
 
 
 def _normalize_transport(value: str) -> str:
