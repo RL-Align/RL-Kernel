@@ -157,6 +157,9 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
 
     # RMSNorm(pre-norm / QK-Norm) - pure Pytorch reference(ws1 ground-truth)
     TRITON_RMS_NORM = "rl_engine.kernels.ops.triton.rmsnorm_triton.RMSNormTritonOp"
+    TRITON_MOT_FUSED_ADD_RMSNORM = (
+        "rl_engine.backends.shared.triton.norm.mot_fused_add_rmsnorm.MotFusedAddRMSNormTritonOp"
+    )
     PYTORCH_NATIVE_RMS_NORM = "rl_engine.kernels.ops.pytorch.norm.rms_norm.NativeRMSNormOp"
 
     # Generic fallback
@@ -597,6 +600,7 @@ class KernelRegistry:
                     OpBackend.PYTORCH_BATCH_INVARIANT_LOGP,
                 ],
                 "rms_norm": [OpBackend.PYTORCH_NATIVE_RMS_NORM],
+                "mot_fused_add_rmsnorm": [OpBackend.TRITON_MOT_FUSED_ADD_RMSNORM],
                 "lm_head": [OpBackend.PYTORCH_NATIVE_LM_HEAD],
                 "embedding": [OpBackend.PYTORCH_NATIVE_EMBEDDING],
                 "silu": [
@@ -656,6 +660,7 @@ class KernelRegistry:
                 ],
                 "matmul": [OpBackend.PYTORCH_NATIVE_MATMUL],
                 "rms_norm": [OpBackend.PYTORCH_NATIVE_RMS_NORM],
+                "mot_fused_add_rmsnorm": [OpBackend.TRITON_MOT_FUSED_ADD_RMSNORM],
                 "lm_head": [OpBackend.PYTORCH_NATIVE_LM_HEAD],
                 "embedding": [OpBackend.PYTORCH_NATIVE_EMBEDDING],
                 "silu": [OpBackend.TRITON_SILU, OpBackend.PYTORCH_NATIVE_SILU],
@@ -1055,6 +1060,8 @@ class KernelRegistry:
         """Select the best legacy operator for the requested device."""
 
         platform = self._platform_for_device(device)
+        if op_type == "mot_fused_add_rmsnorm" and platform not in ("cuda", "rocm"):
+            raise RuntimeError("mot_fused_add_rmsnorm requires CUDA or ROCm")
         candidates = self._priority_map.get(platform, {}).get(op_type, [OpBackend.PYTORCH_NATIVE])
 
         for backend in candidates:

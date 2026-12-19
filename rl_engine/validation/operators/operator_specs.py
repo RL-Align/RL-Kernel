@@ -32,6 +32,20 @@ def _load_object(path: str) -> Any:
 
 
 OP_SPECS = {
+    "mot_fused_add_rmsnorm": OperatorSpec(
+        name="mot_fused_add_rmsnorm",
+        op_class="reduction",
+        gold_path="rl_engine.reference.norm.mot_fused_add_rmsnorm.MotFusedAddRMSNormReferenceOp",
+        gold_method="__call__",
+        candidate_paths={
+            "pytorch": "rl_engine.reference.norm.mot_fused_add_rmsnorm.NativeMotFusedAddRMSNormOp",
+            "triton": (
+                "rl_engine.backends.shared.triton.norm.mot_fused_add_rmsnorm."
+                "MotFusedAddRMSNormTritonOp"
+            ),
+        },
+        grad_input_names=("x", "residual", "und_weight", "gen_weight"),
+    ),
     "rms_norm": OperatorSpec(
         name="rms_norm",
         op_class="reduction",

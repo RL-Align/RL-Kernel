@@ -8,6 +8,8 @@ from typing import Any
 
 import torch
 
+from rl_engine.contracts.operators.mot_fused_add_rmsnorm import HIDDEN as MOT_HIDDEN
+
 DEFAULT_HIDDEN = 4096
 DEFAULT_N_HEADS = 32
 DEFAULT_N_KV_HEADS = 8
@@ -26,6 +28,7 @@ def make_operator_inputs(
 ) -> dict[str, Any]:
     builders = {
         "rms_norm": _make_rms_norm_inputs,
+        "mot_fused_add_rmsnorm": _make_mot_fused_add_rmsnorm_inputs,
         "qk_norm": _make_qk_norm_inputs,
         "pack": _make_pack_inputs,
         "matmul": _make_matmul_inputs,
@@ -55,6 +58,7 @@ def operator_shape_name(op_name: str, args: argparse.Namespace) -> str:
     vocab = _arg_int(args, "vocab", DEFAULT_VOCAB)
     names = {
         "rms_norm": f"{batch}x{seq}x{_normalized_dim(args)}",
+        "mot_fused_add_rmsnorm": f"{batch * seq}x{MOT_HIDDEN}",
         "qk_norm": f"{batch}x{seq}x{_arg_int(args, 'n_heads', DEFAULT_N_HEADS)}x"
         f"{_arg_int(args, 'head_dim', DEFAULT_HEAD_DIM)}",
         "pack": f"{batch}x{seq}x{_normalized_dim(args)}",
@@ -89,6 +93,24 @@ def _make_rms_norm_inputs(
     return {
         "x": _floating_tensor((batch, seq, normalized_dim), args, dtype, device, offset=0),
         "weight": _floating_tensor((normalized_dim,), args, dtype, device, offset=1),
+        "eps": _arg_float(args, "eps", DEFAULT_RMS_EPS),
+    }
+
+
+def _make_mot_fused_add_rmsnorm_inputs(
+    args: argparse.Namespace, dtype: torch.dtype, device: torch.device
+) -> dict[str, Any]:
+    batch, seq = _batch_seq(args)
+    rows = torch.arange(batch * seq, device=device)
+    marker = (rows % seq == 0) | (rows % seq == seq - 1)
+    shape = (batch * seq, MOT_HIDDEN)
+    return {
+        "x": _floating_tensor(shape, args, dtype, device, offset=0),
+        "residual": _floating_tensor(shape, args, dtype, device, offset=1),
+        "und_weight": _floating_tensor((MOT_HIDDEN,), args, dtype, device, offset=2),
+        "gen_weight": _floating_tensor((MOT_HIDDEN,), args, dtype, device, offset=3),
+        "und_indices": rows[marker],
+        "gen_indices": rows[~marker],
         "eps": _arg_float(args, "eps", DEFAULT_RMS_EPS),
     }
 
