@@ -10,6 +10,7 @@ from typing import Any, Dict, Optional, Set, Type
 
 import torch
 
+from rl_engine.contracts.operators import shared_expert
 from rl_engine.contracts.operators.attention import (
     AttentionBackendCapability,
     AttentionContract,
@@ -179,6 +180,7 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
     PYTORCH_NATIVE_SILU = "rl_engine.kernels.ops.pytorch.activation.swiglu.NativeSiLUOp"
     PYTORCH_NATIVE_SWIGLU = "rl_engine.kernels.ops.pytorch.activation.swiglu.NativeSwiGLUOp"
     CUDA_SILU = "rl_engine.kernels.ops.cuda.activation.swiglu.SiLUCudaOp"
+    CUDA_SHARED_EXPERT = "rl_engine.backends.cuda.moe.shared_expert.SharedExpertOp"
     CUDA_SWIGLU = "rl_engine.kernels.ops.cuda.activation.swiglu.SwiGLUCudaOp"
     ASCEND_SWIGLU = "rl_engine.kernels.ops.ascend.activation.swiglu.SwiGLUAscendOp"
     ASCEND_SILU = "rl_engine.kernels.ops.ascend.activation.silu.SiLUAscendOp"
@@ -363,6 +365,25 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
             implementation_class_or_factory=None,
             fallback_policy=OperatorFallbackPolicy.RUNTIME_MANAGED,
             version_or_build_fingerprint="runtime-native-ffn-unresolved-v1",
+        ),
+        OperatorBackendDescriptor(
+            semantic_op="shared_expert",
+            backend_id=shared_expert.BACKEND_ID,
+            supported_targets=frozenset({"rollout", "training"}),
+            supported_devices=frozenset({"cuda"}),
+            supported_dtypes=frozenset({"bfloat16"}),
+            supported_topologies={"world_size": (1,), "tensor_parallel_size": (1,)},
+            determinism_or_alignment_properties={
+                "algorithm": "fp32_swiglu_shared_gate_pairwise",
+                "architecture": "sm90",
+                "batch_invariant": True,
+                "deterministic": True,
+                "strict_observable": True,
+            },
+            lifecycle=OperatorLifecycle.ENGINE_CONSTRUCTION,
+            implementation_class_or_factory=OpBackend.CUDA_SHARED_EXPERT.value,
+            fallback_policy=OperatorFallbackPolicy.ERROR,
+            version_or_build_fingerprint=shared_expert.BACKEND_ID,
         ),
     )
 
@@ -611,6 +632,7 @@ class KernelRegistry:
                     OpBackend.TRITON_SILU,
                     OpBackend.PYTORCH_NATIVE_SILU,
                 ],
+                "shared_expert": [OpBackend.CUDA_SHARED_EXPERT],
                 "swiglu": [
                     OpBackend.CUDA_SWIGLU,
                     OpBackend.TRITON_SWIGLU,
@@ -674,6 +696,7 @@ class KernelRegistry:
                 "lm_head": [OpBackend.PYTORCH_NATIVE_LM_HEAD],
                 "embedding": [OpBackend.PYTORCH_NATIVE_EMBEDDING],
                 "silu": [OpBackend.TRITON_SILU, OpBackend.PYTORCH_NATIVE_SILU],
+                "shared_expert": [],
                 "swiglu": [OpBackend.TRITON_SWIGLU, OpBackend.PYTORCH_NATIVE_SWIGLU],
                 "final_logit_softcap": [
                     OpBackend.TRITON_FINAL_LOGIT_SOFTCAP,
@@ -727,6 +750,7 @@ class KernelRegistry:
                     OpBackend.PYTORCH_NATIVE_EMBEDDING,
                 ],
                 "silu": [OpBackend.TRITON_SILU, OpBackend.PYTORCH_NATIVE_SILU],
+                "shared_expert": [],
                 "swiglu": [OpBackend.TRITON_SWIGLU, OpBackend.PYTORCH_NATIVE_SWIGLU],
                 "final_logit_softcap": [OpBackend.PYTORCH_NATIVE_FINAL_LOGIT_SOFTCAP],
             },
@@ -754,6 +778,7 @@ class KernelRegistry:
                 "lm_head": [OpBackend.PYTORCH_NATIVE_LM_HEAD],
                 "embedding": [OpBackend.PYTORCH_NATIVE_EMBEDDING],
                 "silu": [OpBackend.PYTORCH_NATIVE_SILU],
+                "shared_expert": [],
                 "swiglu": [OpBackend.PYTORCH_NATIVE_SWIGLU],
                 "final_logit_softcap": [OpBackend.PYTORCH_NATIVE_FINAL_LOGIT_SOFTCAP],
             },

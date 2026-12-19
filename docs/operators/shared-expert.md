@@ -1,0 +1,126 @@
+# Qwen3.6 shared expert and learned gate
+
+[RFC #642, task 33](https://github.com/RL-Align/RL-Kernel/issues/642) computes the
+shared contribution for the original token rows of Qwen3.6-35B-A3B. Every token
+gets one shared row even when it selects eight routed experts.
+
+## Entry point
+
+```python
+from rl_engine.ops.moe.shared_expert import shared_expert
+
+# x contains normalized MoE inputs flattened in logical token order.
+branch = block.shared_expert
+shared = shared_expert(
+    x,
+    branch.gate_proj.weight,
+    branch.up_proj.weight,
+    branch.down_proj.weight,
+    block.shared_expert_gate.weight,
+)
+moe_output = routed + shared
+```
+
+Here `routed` is the BF16 result after weighted combination and restoration to
+the original row order. The caller adds the two BF16 tensors once. In an
+overlapped dispatcher that already performs the addition, omit it in MoE
+postprocessing. The decoder owns the residual. Keep the learned scalar gate
+independent of top-k routing, including during route replay.
+
+## Tensor contract
+
+| Argument | Shape | Meaning |
+| --- | --- | --- |
+| `x` | `[T, 2048]` | Original MoE rows before routing |
+| `gate_weight` | `[512, 2048]` | Gate projection of the inner SwiGLU |
+| `up_weight` | `[512, 2048]` | Up projection |
+| `down_weight` | `[2048, 512]` | Down projection |
+| `shared_gate_weight` | `[1, 2048]` | One learned logit per original token |
+| Return value | `[T, 2048]` | Shared contribution with its sigmoid gate already applied |
+
+All inputs and outputs use BF16 on one NVIDIA Hopper GPU. Projections have no
+bias. The operator accepts strided views and makes contiguous copies as needed.
+The fixed GEMM uses signed 32-bit element offsets, so `T * 2048 < 2**31`.
+For `T=0` it skips all projections, preserves the gradient connection and
+returns an empty input gradient and zeros for every requested weight gradient.
+
+## Dispatch and arithmetic
+
+The registered CUDA implementation is
+`rlkernel.moe.shared_expert.cuda.fp32.v1` for training and rollout on a
+single SM90 device with tensor parallel size one. The entry point requires
+Triton and the packed SwiGLU forward and backward symbols in `rl_engine._C`.
+An unavailable kernel, unsupported platform, shape or dtype raises an error.
+There is no fallback to a different arithmetic profile.
+
+```text
+G = X @ Wg.T              U = X @ Wu.T
+A = SiLU(G) * U           B = A @ Wd.T
+z = X @ Wq.T              p = sigmoid(z)
+S = BF16(B * p)
+```
+
+This profile keeps **all internal values in FP32**, including the down
+projection, logit, probability and cotangents. Each forward repacks the two
+input projections from the current weights. The wide projections and weight
+gradients use `TritonDetGemmOp.forward_fp32` with fixed K steps of 32,
+TF32 disabled and no split-K. Packed CUDA SwiGLU operates on FP32 rows.
+A Triton program owns a complete 2048-channel row, reduces the scalar
+projection in 11 adjacent-pair levels and applies the sigmoid and product.
+The BF16 output rounds to nearest with ties to even.
+
+For the first-order backward, let `D` be the gradient of the shared result.
+The scalar and MLP paths both contribute to the input gradient.
+
+```text
+dB = D * p                da = pairwise_sum(D * B, channels)
+dz = (da * p) * (1 - p)   dWq = dz.T @ X
+dWd = dB.T @ A            dA = dB @ Wd
+dG = dA * U * SiLU'(G)    dU = dA * SiLU(G)
+dWg = dG.T @ X            dWu = dU.T @ X
+dX = (dG @ Wg + dU @ Wu) + dz * Wq
+```
+
+The sigmoid derivative uses the same FP32 probability as the forward. At
+`z=6.25`, storing it in BF16 first would round it to one and erase the
+gate gradient. Each requested leaf gradient rounds to BF16 after the full
+reduction. Keep token order fixed for weight gradients. To compare chunked
+or permuted results, restore the complete ordered valid input rows and
+cotangents before computing those gradients. Adding rounded partial gradients
+can change the bits.
+
+## Accuracy and tests
+
+The independent PyTorch oracle
+`rl_engine.reference.moe.shared_expert.shared_expert_reference` accepts FP32
+or FP64 leaves. Promote the same BF16 inputs and upstream gradients, disable
+TF32 and autocast, and differentiate the formula. The tests resolve the
+WS1 CUDA BF16 SM90 reduction thresholds from the numerical contract for
+each element. The forward uses `atol=0.05, rtol=0.02`, and the gradients
+use `atol=0.10, rtol=0.02`.
+
+The tests compare raw bits across repeats, grad-enabled and no-grad forwards,
+neighboring tokens, padding, permutations and chunking. Other cases cover
+gate saturation, projection cancellation, parameter views, partial gradients,
+CUDA Graph replay, and one addition of the shared contribution. With
+Transformers installed, a locally constructed `Qwen3_5MoeSparseMoeBlock`
+checks the addition site and the four shared weight gradients without
+downloading model weights. The CUDA case also compares the registered
+operator plus a fixed routed result against that block in FP32.
+
+```bash
+python -m pytest -q -rs tests/ops/moe/test_shared_expert.py
+python -m benchmarks.operators.moe.benchmark_shared_expert --output artifacts/shared-expert.json
+```
+
+The benchmark alternates the native BF16 and registered calls on identical
+data. It records CUDA-event samples, median, p95 and peak memory increments
+for forward and forward plus backward. The complete call includes weight
+packing and casts. Separate forward timings isolate the MLP and the combined
+scalar projection, sigmoid and multiplication. Routing and the final addition
+are outside the measured operator.
+
+Native BF16 implementations may round intermediate activations or the
+sigmoid earlier. Check provider parity separately before enabling this
+profile in a training and rollout pair. The operator does not handle
+distributed dispatch, overlap scheduling, higher-order gradients or MUSA.
