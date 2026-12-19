@@ -154,6 +154,7 @@ def test_public_cuda_operator_and_registry_reject_cpu(small_operands):
 
 
 def test_split_k_guard_refuses_to_run_if_permission_stays_enabled(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     mlp = importlib.import_module("rl_engine.backends.cuda.ffn.mot_swiglu_mlp")
     monkeypatch.setattr(mlp.gemm, "DetGemmOp", object)
     monkeypatch.setattr(
