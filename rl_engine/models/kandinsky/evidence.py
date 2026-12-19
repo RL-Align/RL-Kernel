@@ -175,6 +175,7 @@ class TensorRecord:
     digest: str
     device: str
     mask: Mapping[str, Any] | None = None
+    nonfinite_count: int = 0
 
     def __post_init__(self) -> None:
         _require_str(self.name, "tensor name")
@@ -194,6 +195,16 @@ class TensorRecord:
         _validate_layout(self.layout)
         _require_sha(self.digest, f"tensor {self.name!r} digest")
         _require_str(self.device, f"tensor {self.name!r} device")
+        _require(
+            isinstance(self.nonfinite_count, int)
+            and not isinstance(self.nonfinite_count, bool)
+            and self.nonfinite_count >= 0,
+            f"tensor {self.name!r} nonfinite_count must be a non-negative integer",
+        )
+        _require(
+            self.nonfinite_count == 0,
+            f"tensor {self.name!r} contains {self.nonfinite_count} non-finite value(s)",
+        )
         if self.mask is not None:
             object.__setattr__(
                 self, "mask", _freeze_json_mapping(self.mask, f"tensor {self.name!r} mask")
@@ -212,6 +223,10 @@ class TensorRecord:
     ) -> "TensorRecord":
         _require(isinstance(tensor, torch.Tensor), "from_tensor expects a torch.Tensor")
         cpu = tensor.detach().to("cpu").contiguous()
+        if cpu.is_floating_point() or cpu.is_complex():
+            nonfinite_count = int((~torch.isfinite(cpu)).sum().item())
+        else:
+            nonfinite_count = 0
         return cls(
             name=name,
             role=role,
@@ -221,6 +236,7 @@ class TensorRecord:
             digest=tensor_digest(cpu, layout=layout),
             device=device if device is not None else str(tensor.device),
             mask=mask,
+            nonfinite_count=nonfinite_count,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -233,13 +249,24 @@ class TensorRecord:
             "digest": self.digest,
             "device": self.device,
             "mask": _plain_json(self.mask) if self.mask is not None else None,
+            "nonfinite_count": self.nonfinite_count,
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any], *, context: str = "tensor") -> "TensorRecord":
         _check_fields(
             data,
-            fields=("name", "role", "dtype", "shape", "layout", "digest", "device", "mask"),
+            fields=(
+                "name",
+                "role",
+                "dtype",
+                "shape",
+                "layout",
+                "digest",
+                "device",
+                "mask",
+                "nonfinite_count",
+            ),
             context=context,
         )
         shape = data["shape"]
@@ -263,6 +290,7 @@ class TensorRecord:
             digest=data["digest"],
             device=data["device"],
             mask=mask,
+            nonfinite_count=data["nonfinite_count"],
         )
 
 
@@ -315,14 +343,17 @@ class BranchTrace:
 
     def __post_init__(self) -> None:
         _require(self.name in BRANCH_NAMES, f"invalid branch name {self.name!r}")
-        _require(
-            isinstance(self.video_velocity, TensorRecord),
-            f"branch {self.name!r} video_velocity must be a TensorRecord",
-        )
-        _require(
-            isinstance(self.audio_velocity, TensorRecord),
-            f"branch {self.name!r} audio_velocity must be a TensorRecord",
-        )
+        for field_name in ("video_velocity", "audio_velocity"):
+            tensor = getattr(self, field_name)
+            _require(
+                isinstance(tensor, TensorRecord),
+                f"branch {self.name!r} {field_name} must be a TensorRecord",
+            )
+            _require(
+                tensor.role == field_name,
+                f"branch {self.name!r} {field_name} role must be {field_name!r}, "
+                f"got {tensor.role!r}",
+            )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -393,14 +424,22 @@ class StepTrace:
             "next_video_latent",
             "next_audio_latent",
         ):
+            tensor = getattr(self, name)
             _require(
-                isinstance(getattr(self, name), TensorRecord),
+                isinstance(tensor, TensorRecord),
                 f"{name} must be a TensorRecord",
             )
+            _require(
+                tensor.role == name,
+                f"{name} role must be {name!r}, got {tensor.role!r}",
+            )
         _require(isinstance(self.branches, Mapping), "branches must be a mapping")
+        _require(bool(self.branches), "branches must not be empty")
+        unknown_branches = sorted(set(self.branches) - set(BRANCH_NAMES))
         _require(
-            set(self.branches) == set(BRANCH_NAMES),
-            f"branches must be exactly {list(BRANCH_NAMES)}, got {sorted(self.branches)}",
+            not unknown_branches,
+            f"branches must be a non-empty subset of {list(BRANCH_NAMES)}, "
+            f"got {sorted(self.branches)}",
         )
         for name, branch in self.branches.items():
             _require(
@@ -674,6 +713,9 @@ class EvidenceTrace:
         _require_str(self.profile, "profile")
         _require_sha(self.checkpoint_digest, "checkpoint_digest")
         _require(bool(self.component_digests), "component_digests must not be empty")
+        _require(bool(self.deterministic_flags), "deterministic_flags must not be empty")
+        _require(bool(self.scheduler_config), "scheduler_config must not be empty")
+        _require(bool(self.initial_rng_state), "initial_rng_state must not be empty")
         for name, digest in self.component_digests.items():
             _require_sha(digest, f"component_digests[{name!r}]")
         _require_str(self.code_revision, "code_revision")
@@ -689,6 +731,7 @@ class EvidenceTrace:
             "deterministic_flags values must be booleans",
         )
         _require(isinstance(self.inputs, tuple), "inputs must be a tuple of TensorRecord")
+        _require(bool(self.inputs), "inputs must not be empty")
         for tensor in self.inputs:
             _require(isinstance(tensor, TensorRecord), "inputs entries must be TensorRecord")
         _require(isinstance(self.adapter, AdapterProvenance), "adapter must be AdapterProvenance")
@@ -703,6 +746,18 @@ class EvidenceTrace:
         _require(
             indices == expected,
             f"steps must be ordered with contiguous indices {expected}, got {indices}",
+        )
+        for stream in ("video", "audio"):
+            cursors = tuple(getattr(step, f"{stream}_scheduler").cursor for step in self.steps)
+            _require(
+                cursors == expected,
+                f"{stream} scheduler cursors must match step indices {expected}, got {cursors}",
+            )
+        branch_sets = {frozenset(step.branches) for step in self.steps}
+        _require(
+            len(branch_sets) == 1,
+            f"all steps must contain the same branch set, "
+            f"got {sorted(tuple(sorted(names)) for names in branch_sets)}",
         )
         _require_sha(self.digest, "trace digest")
 

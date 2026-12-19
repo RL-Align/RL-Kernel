@@ -51,11 +51,12 @@ def _record(
     )
 
 
-def _step(index: int) -> StepTrace:
+def _step(index: int, branch_names: tuple[str, ...] = ("positive", "negative")) -> StepTrace:
     video_shape = (1, 16, 2, 4, 4)
     audio_shape = (1, 40, 6)
     branches = {}
-    for branch_name, sign in (("positive", 1.0), ("negative", -1.0)):
+    for branch_name in branch_names:
+        sign = 1.0 if branch_name == "positive" else -1.0
         branches[branch_name] = BranchTrace(
             name=branch_name,
             video_velocity=_record(
@@ -115,13 +116,13 @@ def _step(index: int) -> StepTrace:
         ),
         next_video_latent=_record(
             f"step{index}.next_video_latent",
-            "video_latent",
+            "next_video_latent",
             video_shape,
             "BCTHW",
         ),
         next_audio_latent=_record(
             f"step{index}.next_audio_latent",
-            "audio_latent",
+            "next_audio_latent",
             audio_shape,
             "BCL",
         ),
@@ -231,6 +232,7 @@ def test_rejects_missing_fields():
         lambda data: data["steps"][0].pop("video_scheduler"),
         lambda data: data["steps"][0].pop("video_latent"),
         lambda data: data["steps"][0]["video_latent"].pop("digest"),
+        lambda data: data["steps"][0]["video_latent"].pop("nonfinite_count"),
         lambda data: data["steps"][0]["branches"]["positive"].pop("audio_velocity"),
         lambda data: data["inputs"][0].pop("mask"),
         lambda data: data["adapter"].pop("base_digest"),
@@ -243,7 +245,7 @@ def test_rejects_missing_fields():
 
     data = _payload()
     data["steps"][0]["branches"].pop("negative")
-    with pytest.raises(EvidenceError, match="branches must be exactly"):
+    with pytest.raises(EvidenceError, match="same branch set"):
         EvidenceTrace.from_dict(data)
 
 
@@ -274,7 +276,7 @@ def test_rejects_reordered_steps():
     data["steps"][0], data["steps"][1] = data["steps"][1], data["steps"][0]
     data["steps"][0]["step"] = 0
     data["steps"][1]["step"] = 1
-    with pytest.raises(EvidenceError, match="corrupted digest for step 0"):
+    with pytest.raises(EvidenceError, match="scheduler cursors must match step indices"):
         EvidenceTrace.from_dict(data)
 
 
@@ -303,6 +305,82 @@ def test_rejects_corrupted_digests():
     data["steps"][0]["video_latent"]["mask"]["kind"] = "tampered"
     with pytest.raises(EvidenceError, match="corrupted digest for step 0"):
         EvidenceTrace.from_dict(data)
+
+
+def test_rejects_reordered_scheduler_cursors():
+    step0 = replace(
+        _step(0),
+        video_scheduler=StreamSchedulerState("video", 1, 1000.0, 1.0),
+        audio_scheduler=StreamSchedulerState("audio", 1, 999.0, 1.0),
+    )
+    step1 = replace(
+        _step(1),
+        video_scheduler=StreamSchedulerState("video", 0, 980.0, 0.98),
+        audio_scheduler=StreamSchedulerState("audio", 0, 979.0, 0.98),
+    )
+    with pytest.raises(EvidenceError, match="scheduler cursors must match step indices"):
+        _create_evidence(steps=(step0, step1))
+
+
+def test_rejects_swapped_tensor_roles():
+    step = _step(0)
+    branch = step.branches["positive"]
+    with pytest.raises(EvidenceError, match="role must be"):
+        BranchTrace(
+            name="positive",
+            video_velocity=branch.audio_velocity,
+            audio_velocity=branch.video_velocity,
+        )
+    with pytest.raises(EvidenceError, match="role must be"):
+        replace(
+            step,
+            video_latent=step.audio_latent,
+            audio_latent=step.video_latent,
+        )
+
+
+@pytest.mark.parametrize(
+    "field,empty",
+    [
+        ("inputs", ()),
+        ("deterministic_flags", {}),
+        ("scheduler_config", {}),
+        ("initial_rng_state", {}),
+    ],
+)
+def test_rejects_empty_evidence(field: str, empty):
+    with pytest.raises(EvidenceError, match="must not be empty"):
+        _create_evidence(**{field: empty})
+
+
+def test_single_branch_trace_is_supported():
+    trace = _create_evidence(steps=(_step(0, ("positive",)), _step(1, ("positive",))))
+    assert set(trace.steps[0].branches) == {"positive"}
+    loaded = EvidenceTrace.from_json_text(trace.to_json())
+    assert set(loaded.steps[0].branches) == {"positive"}
+    assert loaded.to_dict() == trace.to_dict()
+
+
+def test_rejects_inconsistent_branch_sets():
+    with pytest.raises(EvidenceError, match="same branch set"):
+        _create_evidence(steps=(_step(0, ("positive",)), _step(1)))
+
+
+def test_tensor_record_rejects_nonfinite_values():
+    for value in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(EvidenceError, match="non-finite"):
+            TensorRecord.from_tensor(
+                torch.tensor([value]),
+                name="x",
+                role="video_velocity",
+                layout="B",
+            )
+    record = TensorRecord.from_tensor(torch.ones(2), name="x", role="video_velocity", layout="B")
+    assert record.nonfinite_count == 0
+    corrupted = record.to_dict()
+    corrupted["nonfinite_count"] = 1
+    with pytest.raises(EvidenceError, match="non-finite"):
+        TensorRecord.from_dict(corrupted)
 
 
 def test_invalid_schema_version_and_trace_metadata():
@@ -532,6 +610,6 @@ def test_stream_scheduler_state_rejects_swapped_streams():
             },
             guided_video_velocity=_record("gv", "guided_video_velocity", (1, 2), "BC"),
             guided_audio_velocity=_record("ga", "guided_audio_velocity", (1, 2), "BC"),
-            next_video_latent=_record("nv", "video_latent", (1, 2), "BC"),
-            next_audio_latent=_record("na", "audio_latent", (1, 2), "BC"),
+            next_video_latent=_record("nv", "next_video_latent", (1, 2), "BC"),
+            next_audio_latent=_record("na", "next_audio_latent", (1, 2), "BC"),
         )
