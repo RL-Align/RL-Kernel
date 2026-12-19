@@ -42,7 +42,11 @@ def mxfp4_dequant_weight(
     *,
     dtype: torch.dtype = torch.bfloat16,
 ) -> torch.Tensor:
-    """Dequantize on Hopper. Retain validated handles for the CUDA Graph lifetime."""
+    """Dequantize on Hopper. Validate once at load time and reuse the owned handle.
+
+    Raw tensors are for one-off calls. Checking their E8M0 codes synchronizes
+    the CUDA stream on each call. Only validated handles support graph replay.
+    """
     return cuda.dequant_weight(packed, scales, dtype)
 
 
@@ -60,6 +64,10 @@ def mxfp4_apply_epilogue(
 ) -> torch.Tensor | MXTensor:
     """Apply the staged FP32 epilogue and optionally requantize BF16 to MXFP8.
 
+    Row and column scales apply only to an accumulator with one scale per
+    output row and column, e.g. a single K=32 block. Apply varying block
+    scales inside the GEMM reduction and omit both arguments afterwards.
+    Reuse validated static vectors to avoid eager device-to-host checks.
     Retain static handles for the graph lifetime. For dynamic routing, zero the
     flag before the replay window and check it after synchronization before
     consuming results. Replays can set the flag and preserve an earlier fault.
