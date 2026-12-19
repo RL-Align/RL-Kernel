@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""Independent, deliberately slow K3.1 oracles. Only tests may expand a base weight."""
+"""K3.1 scalar audits and staged references with a pluggable dense BF16 dot."""
 from __future__ import annotations
+
+from collections.abc import Callable
 
 import torch
 from torch import Tensor
@@ -14,8 +16,8 @@ from rl_engine.contracts.operators.mxfp4_grouped_gemm import (
 )
 from rl_engine.moe.mx_format import (
     e2m1_decode,
-    e4m3_decode,
     e8m0_decode,
+    mx_dequantize,
     mx_quantize,
     unpack_nibbles,
 )
@@ -26,16 +28,6 @@ def _tree(x: Tensor) -> Tensor:
         left, right = x.chunk(2, dim=-1)
         x = left + right
     return x[..., 0]
-
-
-def route_dot(v: Tensor, y: Tensor, dtype: torch.dtype = torch.float32) -> Tensor:
-    """Home dot for independent arbitrary leading dimensions, including [T,16]."""
-    prod = (v.to(dtype) * y.to(dtype)).unflatten(-1, (28, 32, 4))
-    acc = torch.zeros_like(prod[..., 0, :, :])
-    for part in prod.unbind(-3):
-        acc = acc + part
-    a, b, c, d = acc.unbind(-1)
-    return _tree(((a + b) + c) + d)
 
 
 def slot_sum(
@@ -104,20 +96,15 @@ def _decode(bank: K31GroupedWeight, e: int, dtype: torch.dtype) -> tuple[Tensor,
     )
 
 
-def _base(x: Tensor, w: Tensor, scales: Tensor, profile: str) -> Tensor:
-    if profile == W4A16:
-        return dot(x, w * scales.repeat_interleave(32, dim=1))
-    if profile != W4A8:
+BaseDot = Callable[[Tensor, Tensor], Tensor]
+
+
+def _base(x: Tensor, w: Tensor, scales: Tensor, profile: str, base_dot: BaseDot) -> Tensor:
+    if profile == W4A8:
+        x = mx_dequantize(mx_quantize(x, "e4m3")).bfloat16().to(x.dtype)
+    elif profile != W4A16:
         raise ValueError("unknown grouped profile")
-    q = mx_quantize(x, "e4m3")
-    a = e4m3_decode(q.codes).to(x.dtype)
-    sa = e8m0_decode(q.scales).to(x.dtype)
-    out = x.new_zeros((len(x), len(w)))
-    for j in range(x.shape[1] // 32):
-        cols = slice(j * 32, (j + 1) * 32)
-        partial = dot(a[:, cols], w[:, cols])
-        out = out + (partial * sa[:, j, None]) * scales[:, j]
-    return out
+    return base_dot(x, w * scales.repeat_interleave(32, dim=1))
 
 
 @torch.no_grad()
@@ -130,6 +117,7 @@ def projection(
     lora: K31ExpertLoRASpec | None = None,
     dtype: torch.dtype = torch.float32,
     staged: bool = True,
+    base_dot: BaseDot = dot,
 ) -> dict[str, Tensor]:
     """Unrounded output from a staged input. Set staged=False to omit U rounding."""
     v = x.to(dtype)
@@ -137,7 +125,7 @@ def projection(
     result = {"base": out}
     for e in ids.unique().tolist():
         select = ids == e
-        out[select] = _base(v[select], *_decode(bank, e, dtype), profile)
+        out[select] = _base(v[select], *_decode(bank, e, dtype), profile, base_dot)
     if lora is None:
         result["y"] = out
         return result
@@ -165,6 +153,7 @@ def projection_vjp(
     keys: Tensor | None = None,
     dtype: torch.dtype = torch.float32,
     staged: bool = True,
+    base_dot: BaseDot = dot,
 ) -> dict[str, Tensor]:
     """Unrounded input and leaf gradients, with keys ordering every parameter dot."""
     v = x.to(dtype)
@@ -176,7 +165,7 @@ def projection_vjp(
         w = raw * s.repeat_interleave(32, dim=1)
         if staged:
             w = w.bfloat16().to(dtype)
-        dx[select] = dot(grad[select], w.T)
+        dx[select] = base_dot(grad[select], w.T)
     if lora is None:
         return {"dx": dx}
     if u is None:
@@ -211,24 +200,47 @@ def mlp(
     lora2: K31ExpertLoRASpec | None = None,
     dtype: torch.dtype = torch.float32,
     staged: bool = True,
+    base_dot: BaseDot = dot,
 ) -> dict[str, Tensor]:
     """Audit the owner chain. The wide diagnostic removes intermediate BF16 casts."""
 
     def cast(v: Tensor) -> Tensor:
         return v.bfloat16() if staged else v
 
-    first = projection(x, w13, ids, profile=profile, lora=lora13, dtype=dtype, staged=staged)
+    first = projection(
+        x, w13, ids, profile=profile, lora=lora13, dtype=dtype, staged=staged, base_dot=base_dot
+    )
     z = cast(first["y"])
     h = cast(situ(z, p_s, dtype=dtype)["h"])
-    second = projection(h, w2, ids, profile=profile, lora=lora2, dtype=dtype, staged=staged)
+    second = projection(
+        h, w2, ids, profile=profile, lora=lora2, dtype=dtype, staged=staged, base_dot=base_dot
+    )
     down = projection_vjp(
-        dy, h, w2, ids, lora=lora2, u=second.get("u"), keys=keys, dtype=dtype, staged=staged
+        dy,
+        h,
+        w2,
+        ids,
+        lora=lora2,
+        u=second.get("u"),
+        keys=keys,
+        dtype=dtype,
+        staged=staged,
+        base_dot=base_dot,
     )
     dh = cast(down["dx"])
     act = situ(z, p_s, dh, dtype=dtype)
     dz = cast(act["dz1"])
     up = projection_vjp(
-        dz, x, w13, ids, lora=lora13, u=first.get("u"), keys=keys, dtype=dtype, staged=staged
+        dz,
+        x,
+        w13,
+        ids,
+        lora=lora13,
+        u=first.get("u"),
+        keys=keys,
+        dtype=dtype,
+        staged=staged,
+        base_dot=base_dot,
     )
     result = dict(z1=z, h=h, y=cast(second["y"]), dh=dh, dz1=dz, dx=cast(up["dx"]))
     if "dp" in act:

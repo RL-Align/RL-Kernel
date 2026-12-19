@@ -11,6 +11,7 @@ from typing import Any
 import torch
 from torch import Tensor
 
+from rl_engine.backends.cuda.moe import k31_grouped_matmul as gemm
 from rl_engine.backends.cuda.moe.mxfp4_grouped_expert_gemm import (
     KERNEL_ID,
     K31MXFP4ExpertCompute,
@@ -27,6 +28,7 @@ from rl_engine.contracts.operators.mxfp4_grouped_gemm import (
     K31MXFP4GroupedGemmContract,
 )
 from rl_engine.contracts.operators.mxfp4_weight import K31MXFP4WeightContract, MXFP4ContractError
+from rl_engine.ops.activation.situ_glu import SITU_PROFILES
 from rl_engine.ops.moe.latent_expert_mapping import (
     build_k31_expert_dispatch_map,
     validate_k31_ep_token_ranges,
@@ -109,19 +111,18 @@ def k31_mxfp4_grouped_gemm_provenance(
         "arch": "sm90",
         "cuda": torch.version.cuda,
         "torch": str(torch.__version__),
-        "math": "rn-fp32,no-fast-math,no-tf32",
-        "launch": "flat 128 threads, expert runs within 16-row windows",
-        "forward_tile": "1/4/8/16 rows x 128 columns, 1 row for unaligned codes",
-        "dx_tile": "2/8/16 rows x 256 columns, paired K columns",
+        "math": "bf16-tensor-core,fp32-accumulator,no-split-k",
+        "triton": getattr(gemm.triton, "__version__", None),
+        "launch": [gemm.WARPS, gemm.STAGES],
+        "tile_mnk": [gemm.BLOCK_M, gemm.BLOCK_N, gemm.BLOCK_K],
+        "decode_window": gemm.WINDOW,
         "profile": contract.profile,
         "route_weight_placement": contract.route_weight_placement,
         "quantizer": "mx-e4m3-block32-ste" if contract.profile == W4A8 else None,
-        "situ": "situ-glu-cuda-v1/standalone-256",
-        "route_gradient": (
-            "32x4/28/16,8,4,2,1" if contract.route_weight_placement == "combine" else "256x8/128..1"
-        ),
-        "gemm": ("ascending-k" if contract.profile == W4A16 else "ascending-32,sa,sw,blocks"),
-        "dx": "ascending-n,bf16-weight",
+        "situ": SITU_PROFILES["cuda"],
+        "route_gradient": "256x8/128..1",
+        "gemm": "e2m1-e8m0-exact-bf16,ascending-k-tiles",
+        "dx": "same-decoded-weights,ascending-n-tiles",
         "combine": "slot0,1..15,fp32,bf16",
         "epilogue": "fp32-base+fp32-scaled-delta,bf16-rne",
         "layer": contract.layer_idx,

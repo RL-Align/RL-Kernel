@@ -9,7 +9,10 @@ from types import ModuleType
 import torch
 from torch import Tensor
 
+from rl_engine.backends.cuda.moe.k31_grouped_matmul import GroupedRows, grouped_dot, quantized_input
+from rl_engine.backends.cuda.moe.latent_expert_mapping import combine_slots
 from rl_engine.backends.extension import _C
+from rl_engine.contracts.operators.latent_moe import SITU_BETA, SITU_LINEAR_BETA
 from rl_engine.contracts.operators.mxfp4_grouped_gemm import (
     DEFAULT_CONTRACT,
     MAX_ROWS,
@@ -27,22 +30,24 @@ from rl_engine.contracts.operators.mxfp4_grouped_gemm import (
     tensor,
 )
 from rl_engine.contracts.operators.mxfp4_weight import MXFP4ContractError
+from rl_engine.ops.activation.situ_glu import situ_glu
 from rl_engine.ops.autograd.canonical_backward import (
     CanonicalBackwardSession,
     CanonicalRowOrder,
     active_session,
 )
 
-KERNEL_ID = "k31-mxfp4-tile16x128-sm90-v2"
+KERNEL_ID = "k31-mxfp4-triton-sm90-v3"
 _SYMBOLS = (
-    "grouped_gemm_fwd",
-    "grouped_gemm_bwd_dx",
-    "ep_combine_fwd",
-    "ep_combine_bwd",
-    "lora_linear",
-    "lora_grad",
-    "situ",
-    "epilogue",
+    "k31_mxfp4_dequant_selected",
+    "k31_mxfp4_lora_vjp",
+    "k31_mxfp4_lora_grad",
+    "k31_grouped_expert_lora_down",
+    "k31_grouped_expert_lora_up_add",
+    "situ_glu_fwd",
+    "situ_glu_bwd",
+    "k31_moe_combine",
+    "mxfp8_act_quant_forward",
 )
 
 
@@ -56,7 +61,7 @@ def _extension(device: torch.device) -> ModuleType:
     if (
         _C is None
         or getattr(_C, "k31_mxfp4_grouped_gemm_kernel_id", None) != KERNEL_ID
-        or not all(hasattr(_C, "k31_mxfp4_" + s) for s in _SYMBOLS)
+        or not all(callable(getattr(_C, s, None)) for s in _SYMBOLS)
     ):
         raise RuntimeError("rebuild rl_engine._C with K31 MXFP4 grouped experts")
     return _C
@@ -76,7 +81,6 @@ def _identity(param: Tensor, projection: str, side: str) -> str:
 class _Reduction:
     keys: Tensor
     banks: int
-    fixed: bool
     session: CanonicalBackwardSession | None
     name: str
     slot: int | None = None
@@ -107,13 +111,13 @@ class _Reduction:
                 )
             return _C.k31_mxfp4_lora_grad(rows, grads, offsets)
 
+        # Keep padding at the end. The segment offsets above exclude it,
+        # so neither an active-count readback nor nonzero() is needed.
         if session is None:
-            if not self.fixed and not bool((self.keys[:, 0] >= 0).any()):
-                return torch.zeros_like(param)
-            order = CanonicalRowOrder.from_keys(self.keys, fixed_size=self.fixed)
+            order = CanonicalRowOrder.from_keys(self.keys, fixed_size=True)
             return reduce(order.select(x), order.select(d))
         assert self.slot is not None
-        return session.submit_linear(self.name, self.slot, x, d, reduce, fixed_size=self.fixed)
+        return session.submit_linear(self.name, self.slot, x, d, reduce, fixed_size=True)
 
 
 def _plans(
@@ -166,7 +170,7 @@ def _plans(
                     ((packed[1:] < 0) | (packed[1:] != packed[:-1])).all(),
                     "duplicate active key across chunks",
                 )
-            plans[projection, side] = _Reduction(keys, len(param), fixed, session, name)
+            plans[projection, side] = _Reduction(keys, len(param), session, name)
     # Validate both projections before registering any use.
     if session is not None and len(ids) and (fixed or active is None or bool(active.any())):
         for plan in plans.values():
@@ -176,18 +180,20 @@ def _plans(
 
 class _Projection(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, codes, scales, ids, a, b, scale, mx, plan_a, plan_b):
+    def forward(ctx, x, codes, scales, ids, a, b, scale, mx, plan_a, plan_b, group):
         ctx.set_materialize_grads(False)
-        acc = _C.k31_mxfp4_grouped_gemm_fwd(x, codes, scales, ids, mx)
+        base_input = quantized_input(x) if mx else x
+        acc = grouped_dot(base_input, codes, scales, group, fp32=a is not None)
         u = None
         if a is None:
-            out = acc.bfloat16()
+            out = acc
         else:
-            u = _C.k31_mxfp4_lora_linear(x, a, ids, True, False).bfloat16()
-            delta = _C.k31_mxfp4_lora_linear(u, b, ids, False, False)
-            out = _C.k31_mxfp4_epilogue(acc, None, None, delta, scale, None, 1.0, False, None)
-        ctx.save_for_backward(x, codes, scales, ids, a, b, u)
+            adapter_ids = torch.zeros_like(ids) if len(a) == 1 else ids
+            u = _C.k31_grouped_expert_lora_down(x, a, adapter_ids)
+            out = _C.k31_grouped_expert_lora_up_add(acc, u, b, adapter_ids, scale)
+        ctx.save_for_backward(x if a is not None else None, codes, scales, ids, a, b, u)
         ctx.scale, ctx.plan_a, ctx.plan_b = scale, plan_a, plan_b
+        ctx.group = group
         return out
 
     @staticmethod
@@ -197,12 +203,12 @@ class _Projection(torch.autograd.Function):
         finite(g, "projection gradient")
         dx = da = db = None
         if ctx.needs_input_grad[0]:
-            dx = _C.k31_mxfp4_grouped_gemm_bwd_dx(g, codes, scales, ids)
+            dx = grouped_dot(g, codes, scales, ctx.group, dx=True, fp32=a is not None)
         if a is not None:
             d = g.float() * ctx.scale
-            du = _C.k31_mxfp4_lora_linear(d, b, ids, False, True)
+            du = _C.k31_mxfp4_lora_vjp(d, b, ids)
             if dx is not None:
-                dx = dx + _C.k31_mxfp4_lora_linear(du, a, ids, False, True)
+                dx = dx + _C.k31_mxfp4_lora_vjp(du, a, ids)
             if ctx.plan_a is not None:
                 da = ctx.plan_a.submit(x, du, a)
             if ctx.plan_b is not None:
@@ -218,37 +224,26 @@ class _Projection(torch.autograd.Function):
             None,
             None,
             None,
+            None,
         )
-
-
-class _SiTU(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, z, p):
-        ctx.save_for_backward(z, p)
-        return _C.k31_mxfp4_situ(z, p, None)[0]
-
-    @staticmethod
-    def backward(ctx, dh):
-        z, p = ctx.saved_tensors
-        dz, dp = _C.k31_mxfp4_situ(z, p, _dense(dh))
-        return dz, None if p is None else dp
 
 
 class _Combine(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, rows, p, inv):
-        ordered = rows if inv is None else rows.index_select(0, inv)
-        ctx.save_for_backward(ordered, p, inv)
-        return _C.k31_mxfp4_ep_combine_fwd(ordered, p)
+    def forward(ctx, rows, inv):
+        ctx.save_for_backward(inv)
+        if inv is None:
+            inv = torch.arange(len(rows), device=rows.device)
+        return combine_slots(rows, inv.view(-1, 16))
 
     @staticmethod
     def backward(ctx, g):
-        ordered, p, inv = ctx.saved_tensors
+        (inv,) = ctx.saved_tensors
         finite(g, "home gradient")
-        dy, dp = _C.k31_mxfp4_ep_combine_bwd(ordered, p, _dense(g))
-        if inv is not None:
-            dy = torch.empty_like(dy).index_copy_(0, inv, dy)
-        return dy, None if p is None else dp, None
+        if inv is None:
+            return g.repeat_interleave(16, dim=0), None
+        # inv is a bijection. Each owner row receives one token gradient.
+        return g.index_select(0, inv.argsort() // 16), None
 
 
 def _project(
@@ -258,6 +253,7 @@ def _project(
     spec: K31ExpertLoRASpec | None,
     contract: K31MXFP4GroupedGemmContract,
     plans: dict[tuple[str, str], _Reduction],
+    group: GroupedRows,
 ) -> Tensor:
     a = b = None
     scale = 1.0
@@ -275,6 +271,7 @@ def _project(
         contract.profile == W4A8,
         plans.get((key, "a")),
         plans.get((key, "b")),
+        group,
     )
 
 
@@ -313,7 +310,8 @@ def k31_mxfp4_grouped_gemm(
     if lora is not None:
         lora.require(weight, contract)
     plans = _plans(ids, global_slot_keys, active_mask, ((weight.projection, lora),))
-    y = _project(x, weight, ids, lora, contract, plans)
+    group = GroupedRows.from_offsets(expert_offsets, len(x))
+    y = _project(x, weight, ids, lora, contract, plans, group)
     return y if active_mask is None else y.masked_fill(~active_mask[:, None], 0)
 
 
@@ -330,23 +328,30 @@ def k31_mxfp4_routed_expert_mlp(
     lora2: K31ExpertLoRASpec | None = None,
     active_mask: Tensor | None = None,
 ) -> Tensor:
-    """Compute owned rows. Pass p_s only when SiTU-GLU owns the routing derivative."""
+    """Compute owner rows with the route weight applied once inside SiTU-GLU."""
     if not isinstance(w13, K31GroupedWeight) or not isinstance(w2, K31GroupedWeight):
         raise MXFP4ContractError("expected grouped packed weights")
     w13.require(contract, "w13", x_rows.device)
     w2.require(contract, "w2", x_rows.device)
     x, ids = _prepare(x_rows, expert_offsets, contract, 3584, active_mask)
-    check_p(p_s, (len(x),), x.device, required=contract.route_weight_placement == "situ_glu")
+    check_p(p_s, (len(x),), x.device, required=True)
+    assert p_s is not None
     if lora13 is not None:
         lora13.require(w13, contract)
     if lora2 is not None:
         lora2.require(w2, contract)
     plans = _plans(ids, global_slot_keys, active_mask, (("w13", lora13), ("w2", lora2)))
-    z = _project(x, w13, ids, lora13, contract, plans)
+    group = GroupedRows.from_offsets(expert_offsets, len(x))
+    z = _project(x, w13, ids, lora13, contract, plans, group)
     finite(z, "FC1 output")
-    h = _SiTU.apply(z, None if p_s is None else _dense(p_s))
+    h = situ_glu(
+        z, beta=SITU_BETA, linear_beta=SITU_LINEAR_BETA, routing_weights=_dense(p_s), impl="cuda"
+    )
+    # In inference release the gate/up result before allocating W2 scratch.
+    # During training SiTU autograd retains the input it needs.
+    del z
     finite(h, "SiTU output")
-    y = _project(h, w2, ids, lora2, contract, plans)
+    y = _project(h, w2, ids, lora2, contract, plans, group)
     return y if active_mask is None else y.masked_fill(~active_mask[:, None], 0)
 
 
@@ -355,7 +360,7 @@ def k31_mxfp4_ep_combine(
     topk_weights: Tensor | None = None,
     *,
     inv: Tensor | None = None,
-    route_weight_placement: str = "combine",
+    route_weight_placement: str = "situ_glu",
 ) -> Tensor:
     """Fold complete home slots. inv[t,s] addresses a returned row in plan order."""
     check_placement(route_weight_placement)
@@ -369,13 +374,10 @@ def k31_mxfp4_ep_combine(
     if rows % 16 or rows > MAX_ROWS:
         raise MXFP4ContractError("expected complete sets of 16 returned rows")
     finite(y_rows, "returned rows")
-    check_p(
-        topk_weights, (rows // 16, 16), y_rows.device, required=route_weight_placement == "combine"
-    )
+    check_p(topk_weights, (rows // 16, 16), y_rows.device, required=False)
     if inv is not None:
         inv = inverse_slots(inv, rows, y_rows.device)
-    p = None if topk_weights is None else _dense(topk_weights)
-    return _Combine.apply(_dense(y_rows), p, inv)
+    return _Combine.apply(y_rows, inv)
 
 
 class K31MXFP4ExpertCompute:

@@ -16,8 +16,8 @@ from rl_engine.contracts.operators.mxfp4_weight import (
     _fp32_scalar,
 )
 
-W4A16 = "k31-mxfp4-w4a16-grouped-v1"
-W4A8 = "k31-mxfp4-w4a8-grouped-v1"
+W4A16 = "k31-mxfp4-w4a16-grouped-v2"
+W4A8 = "k31-mxfp4-w4a8-grouped-v2"
 MAX_ROWS = torch.iinfo(torch.int32).max
 
 
@@ -46,12 +46,23 @@ def tensor(
 
 
 def finite(x: Tensor, name: str) -> None:
-    check(torch.isfinite(x).all(), f"non-finite {name}")
+    if x.numel() == 0:
+        return
+    # aminmax propagates NaN and detects both infinities. Reduce before
+    # checking finiteness so even a large activation needs no full-size mask.
+    lo, hi = torch.aminmax(x.detach())
+    # Strict comparisons also reject NaNs. Keep both comparisons on device.
+    valid = (lo > -torch.inf) & (hi < torch.inf)
+    if x.is_cuda:
+        with torch.cuda.device(x.device):
+            torch._assert_async(valid, f"non-finite {name}")
+    else:
+        check(valid, f"non-finite {name}")
 
 
 def check_placement(placement: str) -> None:
-    if placement not in ("combine", "situ_glu"):
-        raise MXFP4ContractError("route_weight_placement must be combine or situ_glu")
+    if placement != "situ_glu":
+        raise MXFP4ContractError("K31 requires route_weight_placement='situ_glu'")
 
 
 def check_p(
@@ -79,7 +90,7 @@ def inverse_slots(inv: Tensor, rows: int, device: torch.device) -> Tensor:
         or inv.device != device
     ):
         raise MXFP4ContractError("inverse slot map must be integer [T,16] or [16*T]")
-    flat = inv.reshape(-1).long()
+    flat = inv.reshape(-1).long().resolve_neg()
     check(
         (flat.sort().values == torch.arange(rows, device=device)).all(),
         "duplicate, missing or out-of-range return slot",
@@ -109,7 +120,7 @@ class K31MXFP4GroupedGemmContract:
     ep_size: int = 1
     ep_rank: int = 0
     profile: str = W4A16
-    route_weight_placement: str = "combine"
+    route_weight_placement: str = "situ_glu"
     shared_grad_scope: str = "global"
 
     def __post_init__(self) -> None:

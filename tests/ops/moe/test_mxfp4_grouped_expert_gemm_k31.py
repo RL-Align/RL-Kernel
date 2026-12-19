@@ -12,16 +12,21 @@ from pathlib import Path
 import pytest
 import torch
 
+from rl_engine.backends.cuda.moe import k31_grouped_matmul as grouped
+from rl_engine.backends.cuda.moe import latent_expert_mapping as dense
+from rl_engine.backends.cuda.moe.k31_grouped_matmul import GroupedRows, grouped_dot, quantized_input
 from rl_engine.backends.extension import _C
 from rl_engine.contracts.numerical import load_contract, resolve_tolerance
 from rl_engine.contracts.operators.mxfp4_grouped_gemm import (
     check_decode,
     check_keys,
     check_p,
+    finite,
     ids_from_offsets,
     inverse_slots,
 )
 from rl_engine.moe.mx_format import mx_dequantize, mx_quantize
+from rl_engine.ops.activation.situ_glu import situ_glu
 from rl_engine.ops.autograd.canonical_backward import canonical_backward_session
 from rl_engine.ops.moe.latent_expert_mapping import build_k31_expert_dispatch_map
 from rl_engine.ops.moe.mxfp4_grouped_expert_gemm import (
@@ -87,6 +92,33 @@ def accurate(actual, expected, gradient=True, element=False):
     torch.testing.assert_close(actual.to(expected.dtype), expected, atol=tol.atol, rtol=tol.rtol)
 
 
+def dense_dot(x, w):
+    """Independent item 21 dense GEMM on one fully decoded expert in router order.
+
+    Use a different tile shape and no group offsets. Keep the FP32 accumulator
+    so adapter rounding and all downstream bits are checked independently.
+    """
+    import triton
+
+    a, b = x.bfloat16().contiguous(), w.bfloat16().t()
+    m, k = a.shape
+    n = b.shape[1]
+    out = x.new_empty((m, n), dtype=torch.float32)
+    grid = (triton.cdiv(m, 64) * triton.cdiv(n, 128),)
+    dense._gemm[grid](a, b, out, m, n, k, *a.stride(), *b.stride(), 64, 128, 64)
+    return out
+
+
+def activation(z, p, dh=None):
+    with torch.enable_grad():
+        z = z.detach().requires_grad_()
+        p = p.detach().requires_grad_()
+        h = situ_glu(z, beta=4.0, linear_beta=25.0, routing_weights=p)
+        if dh is None:
+            return h.detach()
+        return torch.autograd.grad(h, (z, p), dh)
+
+
 @pytest.mark.parametrize(
     "kwargs",
     [
@@ -96,6 +128,8 @@ def accurate(actual, expected, gradient=True, element=False):
         {"layer_idx": 93},
         {"profile": "fp8"},
         {"route_weight_placement": "both"},
+        {"route_weight_placement": "combine"},
+        {"profile": "k31-mxfp4-w4a16-grouped-v1"},
         {"shared_grad_scope": "allreduce"},
     ],
 )
@@ -195,25 +229,34 @@ def test_logical_provenance():
 
     initial = record()
     require_k31_grouped_compatibility(initial, record(order=[1, 0]))
-    for changed in (replace(CFG, profile=W4A8), replace(CFG, route_weight_placement="situ_glu")):
+    assert initial["route_weight_placement"] == "situ_glu"
+    for changed in (
+        record(replace(CFG, profile=W4A8)),
+        {**initial, "route_weight_placement": "combine"},
+        {**initial, "tile_mnk": [1, 1, 1]},
+    ):
         with pytest.raises(ValueError):
-            require_k31_grouped_compatibility(initial, record(changed))
+            require_k31_grouped_compatibility(initial, changed)
     p[0, 0] = -0.0
     with pytest.raises(ValueError, match="routes"):
         require_k31_grouped_compatibility(initial, record())
 
 
-def cancellation(device):
-    row = torch.zeros(3584, device=device, dtype=BF)
-    row[:1024] = 1
-    row[1024:1027] = 2**-14
-    row[1027:2051] = -1
-    return row
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=HOPPER)])
+def test_weighted_situ_route_gradient_order(device):
+    # Saturate both branches so that the unweighted product is exactly 100.
+    # Groups 0 and 256 cancel within virtual thread 0 before adding thread 1.
+    z = torch.full((1, 6144), 1024.0, device=device, dtype=BF)
+    p = torch.ones(1, device=device)
+    dh = z.new_zeros((1, 3072))
+    dh[0, 0], dh[0, 8], dh[0, 2048] = 2**24, 1, -(2**24)
+    dp = ref.situ(z, p, dh)["dp"]
+    assert dp.item() == 100.0
+    if device == "cuda":
+        bits(activation(z, p, dh)[1], dp)
 
 
 def test_fixed_orders():
-    row = cancellation("cpu")
-    assert ref.route_dot(torch.ones_like(row), row).item() == 3 * 2**-14
     terms = torch.zeros(16, 3584, dtype=BF)
     terms[:4, 0] = torch.tensor([2**24, 1, -(2**24), 1])
     assert ref.slot_sum(terms)[0, 0] == 1
@@ -269,55 +312,136 @@ def adapter(proj="w2", shared=True):
     return K31ExpertLoRASpec(rand(size, 3, k, grad=True), rand(size, n, 3, grad=True), 3.3)
 
 
+@pytest.mark.parametrize(
+    "lengths",
+    [
+        [0] * 28,
+        [0, 1, 0, 2, 0],
+        [1] * 896,
+        [0, 129, 256, 0, 127, 1, 0, 0, 65537],
+        [i * 181 % 521 if i % 3 else 0 for i in range(112)],
+    ],
+)
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=HOPPER)])
+def test_tile_plan(lengths, device):
+    offsets = torch.tensor([0, *lengths]).cumsum(0, dtype=torch.int32)
+    active = [i for i, n in enumerate(lengths) if n]
+    limit = min(sum(lengths), len(lengths))
+    capacity = grouped.tile_capacity(sum(lengths), len(lengths))
+    expected = [
+        [slot, begin, int(offsets[expert + 1])]
+        for slot, expert in enumerate(active)
+        for begin in range(int(offsets[expert]), int(offsets[expert + 1]), grouped.BLOCK_M)
+    ]
+    assert len(expected) <= capacity <= sum(lengths)
+    if device == "cuda":
+        plan = GroupedRows.from_offsets(offsets.cuda(), sum(lengths))
+        assert plan.active.tolist() == active + [len(lengths)] * (limit - len(active))
+        assert plan.tiles.T.tolist() == expected + [[-1] * 3] * (capacity - len(expected))
+
+
 @HOPPER
-def test_combine_tree_and_inverse():
+def test_eager_finite_checks_stay_on_device(monkeypatch):
+    x = rand(8, 3584)
+    p = torch.rand(8, device="cuda")
+
+    def reject_readback(*args, **kwargs):
+        pytest.fail("unexpected eager scalar readback")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.Tensor, "item", reject_readback)
+        patch.setattr(torch.Tensor, "__bool__", reject_readback)
+        finite(x, "activation")
+        check_p(p, (8,), p.device, required=True)
+    torch.cuda.synchronize()
+
+
+@HOPPER
+def test_quantized_input_matches_block32_oracle():
+    x = rand(7, 3584)
+    x[0].zero_()
+    x[1].fill_(-0.0)
+    x[2].fill_(2.0**-126)
+    x[3].fill_(2.0**-133)
+    x[4].fill_(2.0**120)
+    expected = mx_dequantize(mx_quantize(x, "e4m3")).bfloat16()
+    bits(quantized_input(x), expected)
+
+
+@HOPPER
+def test_selected_decoder_and_multiple_windows(banks, monkeypatch):
+    bank = banks[1].weight
+    raw, scales = bank._packed, bank._scales
+    selected = torch.tensor([27, 2, 28], device="cuda", dtype=torch.int32)
+    scratch = torch.full((3, 3584, 3072), 1.0, device="cuda", dtype=BF)
+    _C.k31_mxfp4_dequant_selected(raw, scales, selected, scratch)
+    for j, expert in enumerate((27, 2)):
+        bits(scratch[j], _C.k31_mxfp4_dequant_bf16(raw[expert], scales[expert]))
+    assert (scratch[2] == 1).all()
+    aliased = raw[:4].view(BF).view_as(scratch[:1])
+    with pytest.raises(RuntimeError, match="memory location"):
+        _C.k31_mxfp4_dequant_selected(raw, scales, selected[:1], aliased)
+    with pytest.raises(RuntimeError, match="scratch"):
+        _C.k31_mxfp4_dequant_selected(raw, scales, selected, scratch[:1])
+    with pytest.raises(RuntimeError, match="selection"):
+        _C.k31_mxfp4_dequant_selected(raw, scales, selected[:0], scratch[:0])
+    ids = torch.tensor([0, 3, 7, 12, 13] + [27] * 129, dtype=torch.int32, device="cuda")
+    plan = GroupedRows.from_offsets(offset(ids), len(ids))
+    x = rand(len(ids), 3072)
+    g = rand(len(ids), 3584)
+    y = grouped_dot(x, raw, scales, plan)
+    dx = grouped_dot(g, raw, scales, plan, dx=True)
+    monkeypatch.setattr(grouped, "WINDOW", 3)
+    bits(y, grouped_dot(x, raw, scales, plan))
+    bits(dx, grouped_dot(g, raw, scales, plan, dx=True))
+
+
+@HOPPER
+def test_unweighted_combine_and_inverse():
     storage = rand(32 * 3584 + 1)
-    rows = storage[1:].view(32, 3584)
-    rows[0] = cancellation("cuda")
-    rows.requires_grad_()
-    p = torch.rand(2, 16, device="cuda", requires_grad=True)
-    g = torch.ones(2, 3584, device="cuda", dtype=BF)
+    rows = storage[1:].view(32, 3584).requires_grad_()
+    p = torch.rand(2, 16, device="cuda")
+    g = rand(2, 3584)
     inv = torch.randperm(32, device="cuda").reshape(2, 16)
-    y = combine(rows, p, inv=inv)
-    dy, dp = torch.autograd.grad(y, (rows, p), g)
-    bits(y, ref.slot_sum(rows[inv], p))
-    bits(dp, ref.route_dot(g[:, None], rows[inv]))
-    assert dp[inv == 0].item() == 3 * 2**-14
-    bits(dy[inv], (g.float()[:, None] * p[..., None]).bfloat16())
+    y = combine(rows, inv=inv)
+    (dy,) = torch.autograd.grad(y, rows, g)
+    bits(y, ref.slot_sum(rows[inv]))
+    bits(y, combine(rows, inv=torch._neg_view(-inv)))
+    bits(dy[inv], g[:, None].expand(-1, 16, -1))
+    with pytest.raises(ValueError, match="exactly"):
+        combine(rows, p, inv=inv)
+    with pytest.raises(ValueError, match="situ_glu"):
+        combine(rows, p, inv=inv, route_weight_placement="combine")
     for bad in (inv * 0, inv + 1, inv[:1]):
         with pytest.raises(ValueError):
-            combine(rows, p, inv=bad)
+            combine(rows, inv=bad)
     empty = torch.empty(0, 16, 3584, dtype=BF, device="cuda", requires_grad=True)
-    combine(empty, torch.empty(0, 16, device="cuda")).sum().backward()
+    combine(empty).sum().backward()
     assert empty.grad.shape == empty.shape
     neg = torch.full_like(rows, -0.0)
     neg[:4, 0] = torch.tensor([2**24, 1, -(2**24), 1], device="cuda")
-    result = combine(neg, route_weight_placement="situ_glu")
+    result = combine(neg)
     bits(result, ref.slot_sum(neg))
     assert result[0, 0] == 1 and result[1, 0].view(torch.int16) == -32768
 
 
 @HOPPER
-@pytest.mark.parametrize(
-    "placement,expected",
-    [
-        ("combine", (0.000759124755859375, 0.0103759765625)),
-        ("situ_glu", (0.000762939453125, 0.010413632728159428)),
-    ],
-)
-def test_placement_rounding(banks, placement, expected):
-    early = placement == "situ_glu"
-    c = replace(CFG, route_weight_placement=placement)
+def test_placement_rounding(banks):
     x = rand(16, 3584).zero_()
     x[0, 0], x[0, 1] = 0.03125, 0.21875
     p = torch.full((16,), 0.073, device="cuda", requires_grad=True)
     off = offset(torch.ones(16, device="cuda", dtype=torch.int32))
-    rows = mlp(x, *banks, off, contract=c, p_s=p if early else None)
-    out = combine(rows, None if early else p[None], route_weight_placement=placement)
+    rows = mlp(x, *banks, off, contract=CFG, p_s=p)
+    out = combine(rows)
     (dp,) = torch.autograd.grad(out[0, 0], p)
-    assert (out[0, 0].item(), dp[0].item()) == expected
+    assert (out[0, 0].item(), dp[0].item()) == (0.000762939453125, 0.010413632728159428)
+    # Negative control: moving the scale past the BF16 casts changes both bits.
+    unweighted = mlp(x, *banks, off, contract=CFG, p_s=torch.ones_like(p))
+    late = ref.slot_sum(unweighted, p[None])
+    (late_dp,) = torch.autograd.grad(late[0, 0], p)
+    assert (late[0, 0].item(), late_dp[0].item()) == (0.000759124755859375, 0.0103759765625)
     with pytest.raises(ValueError, match="exactly"):
-        mlp(x, *banks, off, contract=c, p_s=None if early else p)
+        mlp(x, *banks, off, contract=CFG)
 
 
 @HOPPER
@@ -327,7 +451,7 @@ def test_native_lora_down_order_and_unquantized_input(banks):
     ids = torch.ones(2, dtype=torch.int32, device="cuda")
     a = torch.ones(1, 1, 3072, device="cuda", dtype=BF)
     b = torch.ones(1, 3584, 1, device="cuda", dtype=BF)
-    u = _C.k31_mxfp4_lora_linear(x, a, ids, True, False)
+    u = _C.k31_grouped_expert_lora_down(x, a, torch.zeros_like(ids))
     assert u.tolist() == [[1.0], [1.0625]]
     y = project(
         x,
@@ -358,13 +482,15 @@ def test_adapter_joint_cast_and_ste(banks, profile):
         global_slot_keys=keys,
     )
     dx, da, db = torch.autograd.grad(y, (x, spec.a, spec.b), g)
-    expected = ref.projection(x, bank, ids, lora=spec, profile=profile)
-    vjp = ref.projection_vjp(g, x, bank, ids, lora=spec, u=expected["u"], keys=keys)
+    expected = ref.projection(x, bank, ids, lora=spec, profile=profile, base_dot=dense_dot)
+    vjp = ref.projection_vjp(
+        g, x, bank, ids, lora=spec, u=expected["u"], keys=keys, base_dot=dense_dot
+    )
     bits(y, expected["y"].bfloat16())
     bits(dx, vjp["dx"].bfloat16())
     bits(da, vjp["da"].bfloat16())
     bits(db, vjp["db"].bfloat16())
-    bits(_C.k31_mxfp4_lora_linear(vjp["d"], spec.b, ids, False, True), vjp["du"])
+    bits(_C.k31_mxfp4_lora_vjp(vjp["d"], spec.b, ids), vjp["du"])
     if profile == W4A8:
         q = mx_quantize(x, "e4m3")
         codes, scales, _ = _C.mxfp8_act_quant_forward(x, True)
@@ -374,10 +500,9 @@ def test_adapter_joint_cast_and_ste(banks, profile):
 
 @HOPPER
 @pytest.mark.parametrize("profile", [W4A16, W4A8])
-@pytest.mark.parametrize("early", [True, False])
 @pytest.mark.parametrize("adapters", ["none", "shared", "per_expert", "first", "last"])
-def test_owner_invariance_and_gradients(banks, profile, early, adapters):
-    c = replace(CFG, profile=profile, route_weight_placement="situ_glu" if early else "combine")
+def test_owner_invariance_and_gradients(banks, profile, adapters):
+    c = replace(CFG, profile=profile)
     shared = adapters == "shared"
     a = None if adapters in ("none", "last") else adapter("w13", shared)
     b = None if adapters in ("none", "first") else adapter("w2", shared)
@@ -396,19 +521,14 @@ def test_owner_invariance_and_gradients(banks, profile, early, adapters):
             *banks,
             offset(ids[sel]),
             contract=c,
-            p_s=ps if early else None,
+            p_s=ps,
             global_slot_keys=keys[sel],
             lora13=a,
             lora2=b,
         )
-        # Each selected row represents slot zero of its own token. Use the
-        # actual home VJP so a generic broadcast reduction cannot change dp.
         pairs = torch.cat((y[:, None], y.new_zeros(len(y), 15, 3584)), 1)
-        weights = None if early else torch.cat((ps[:, None], ps.new_zeros(len(ps), 15)), 1)
-        out = combine(pairs, weights, route_weight_placement=c.route_weight_placement)
+        out = combine(pairs)
         grads = torch.autograd.grad(out, (xx, ps, *params), g[sel])
-        if not early:
-            bits(grads[1], ref.route_dot(g[sel], y))
         return y, *grads
 
     base = call(slice(None))
@@ -561,23 +681,22 @@ def test_dynamic_rejections_and_native_checks(banks):
     ids = torch.zeros(2, device="cuda", dtype=torch.int32)
     off = offset(ids)
     c = banks[0].weight
-    with pytest.raises(RuntimeError):
-        _C.k31_mxfp4_grouped_gemm_fwd(x, c._packed, c._scales, ids[:1], False)
-    with pytest.raises(RuntimeError):
-        _C.k31_mxfp4_grouped_gemm_bwd_dx(x, c._packed, c._scales, ids)
+    p = torch.ones(2, device="cuda")
+    scratch = x.new_empty((1, 6144, 3584))
+    with pytest.raises(RuntimeError, match="selection"):
+        _C.k31_mxfp4_dequant_selected(c._packed, c._scales, ids.long(), scratch)
+    with pytest.raises(RuntimeError, match="scratch"):
+        _C.k31_mxfp4_dequant_selected(c._packed, c._scales, ids, scratch)
     with pytest.raises(ValueError, match="duplicate"):
-        mlp(x, *banks, off, contract=CFG, global_slot_keys=ids.long())
+        mlp(x, *banks, off, contract=CFG, p_s=p, global_slot_keys=ids.long())
     with pytest.raises(ValueError, match="ownership"):
-        mlp(x, *banks, off, contract=replace(CFG, ep_rank=1))
+        mlp(x, *banks, off, contract=replace(CFG, ep_rank=1), p_s=p)
     with pytest.raises(ValueError, match="offsets"):
         project(x, banks[0], off + 1, contract=CFG)
-    with pytest.raises(ValueError, match="finite"):
-        mlp(x.fill_(float("inf")), *banks, off, contract=CFG)
 
 
 @HOPPER
 @pytest.mark.parametrize("profile", [W4A16, W4A8])
-@pytest.mark.parametrize("early", [False, True])
 @pytest.mark.parametrize(
     "scope,layers",
     [
@@ -591,8 +710,8 @@ def test_dynamic_rejections_and_native_checks(banks):
     ],
     ids=["base", "shared13", "shared2", "shared", "local13", "local2", "local"],
 )
-def test_staged_chain_and_wide_audit(banks, profile, early, scope, layers, record_property):
-    c = replace(CFG, profile=profile, route_weight_placement="situ_glu" if early else "combine")
+def test_staged_chain_and_wide_audit(banks, profile, scope, layers, record_property):
+    c = replace(CFG, profile=profile)
     shared = scope == "shared"
     ids = torch.tensor([0, 0, 27 if scope == "per_expert" else 0], dtype=torch.int32, device="cuda")
     keys = torch.tensor([16, 2**63 - 1, 1], device="cuda")
@@ -600,7 +719,7 @@ def test_staged_chain_and_wide_audit(banks, profile, early, scope, layers, recor
     b = adapter("w2", shared) if 2 in layers else None
     x = rand(3, 3584, grad=True)
     g = rand(3, 3584)
-    p = torch.rand(3, device="cuda", requires_grad=True) if early else None
+    p = torch.rand(3, device="cuda", requires_grad=True)
     y = mlp(x, *banks, offset(ids), contract=c, p_s=p, global_slot_keys=keys, lora13=a, lora2=b)
     leaves = {"dx": x}
     for suffix, spec in (("13", a), ("2", b)):
@@ -613,7 +732,7 @@ def test_staged_chain_and_wide_audit(banks, profile, early, scope, layers, recor
     actual["y"] = y
     with torch.no_grad():
         z = project(x, banks[0], offset(ids), contract=c, lora=a)
-        h = _C.k31_mxfp4_situ(z, p, None)[0]
+        h = activation(z, p)
         if profile == W4A8:
             for v in (x, h):
                 q = mx_quantize(v, "e4m3")
@@ -624,20 +743,26 @@ def test_staged_chain_and_wide_audit(banks, profile, early, scope, layers, recor
     isolated = project(h, banks[1], offset(ids), contract=c, lora=b)
     bits(y, isolated)
     (dh,) = torch.autograd.grad(isolated, h, g)
-    dz, owner_dp = _C.k31_mxfp4_situ(z, p, dh)
-    if early:
-        bits(owner_dp, actual["dp"])
+    dz, owner_dp = activation(z, p, dh)
+    bits(owner_dp, actual["dp"])
     actual.update(dh=dh, dz1=dz)
+    expected = ref.mlp(
+        x,
+        *banks,
+        ids,
+        g,
+        profile=profile,
+        p_s=p,
+        keys=keys,
+        lora13=a,
+        lora2=b,
+        base_dot=dense_dot,
+    )
+    bits(z, expected["z1"])
+    bits(h, expected["h"])
+    for name, v in actual.items():
+        bits(v, expected[name])
     for precision in (torch.float32, torch.float64):
-        expected = ref.mlp(
-            x, *banks, ids, g, profile=profile, p_s=p, keys=keys, lora13=a, lora2=b, dtype=precision
-        )
-        if precision == torch.float32:
-            bits(z, expected["z1"])
-            bits(h, expected["h"])
-        for name, v in actual.items():
-            if precision == torch.float32:
-                bits(v, expected[name])
         first = ref.projection(x, banks[0], ids, profile=profile, lora=a, dtype=precision)
         second = ref.projection(h, banks[1], ids, profile=profile, lora=b, dtype=precision)
         accurate(z, first["y"], gradient=False)
@@ -654,8 +779,7 @@ def test_staged_chain_and_wide_audit(banks, profile, early, scope, layers, recor
         accurate(dh, down["dx"])
         accurate(dz, act["dz1"], element=True)
         accurate(actual["dx"], up["dx"])
-        if early:
-            accurate(owner_dp, act["dp"])
+        accurate(owner_dp, act["dp"])
         for name, part in (("13", up), ("2", down)):
             for side in ("da", "db"):
                 if side in part:
@@ -683,11 +807,10 @@ def test_staged_chain_and_wide_audit(banks, profile, early, scope, layers, recor
 
 @HOPPER
 @pytest.mark.parametrize("profile", [W4A16, W4A8])
-@pytest.mark.parametrize("early", [False, True])
-def test_dispatch_through_home_vjp(banks, profile, early):
+def test_dispatch_through_home_vjp(banks, profile):
     # Route all slots to rank zero. The oracle stays in original token/slot
     # order throughout, independent of the dispatcher and its inverse.
-    c = replace(CFG, profile=profile, route_weight_placement="situ_glu" if early else "combine")
+    c = replace(CFG, profile=profile)
     ids = torch.stack([torch.randperm(16, device="cuda") for _ in range(2)]).int() + 3
     tokens = torch.tensor([2**59 - 1, 4], device="cuda")
     p = torch.rand(2, 16, device="cuda").softmax(1).requires_grad_()
@@ -702,25 +825,24 @@ def test_dispatch_through_home_vjp(banks, profile, early):
         plan.expert_offsets,
         contract=c,
         global_slot_keys=plan.global_slot_keys,
-        p_s=plan.route_weights if early else None,
+        p_s=plan.route_weights,
         lora13=a,
         lora2=b,
     )
-    comb = combine(
-        y, None if early else p, inv=inv, route_weight_placement=c.route_weight_placement
-    )
+    comb = combine(y, inv=inv)
     dy, dx, dp, *grads = torch.autograd.grad(comb, (y, rows, p, a.a, a.b, b.a, b.b), g)
     d_lat = combine(dx, inv=inv, route_weight_placement="situ_glu")
     keys = (tokens[:, None] * 16 + torch.arange(16, device="cuda")).flatten()
     v = g.repeat_interleave(16, dim=0)
-    upstream = v if early else (v.float() * p.reshape(-1, 1)).bfloat16()
+    upstream = v
     expected = ref.mlp(
         x.repeat_interleave(16, dim=0),
         *banks,
         ids.flatten(),
         upstream,
         profile=profile,
-        p_s=p.flatten() if early else None,
+        p_s=p.flatten(),
+        base_dot=dense_dot,
         keys=keys,
         lora13=a,
         lora2=b,
@@ -728,60 +850,50 @@ def test_dispatch_through_home_vjp(banks, profile, early):
     bits(dy[inv], upstream)
     bits(y[inv], expected["y"])
     bits(dx[inv], expected["dx"])
-    bits(comb, ref.slot_sum(expected["y"], None if early else p))
+    bits(comb, ref.slot_sum(expected["y"]))
     bits(d_lat, ref.slot_sum(expected["dx"]))
-    bits(dp.flatten(), expected["dp"] if early else ref.route_dot(v, expected["y"]))
+    bits(dp.flatten(), expected["dp"])
     for val, name in zip(grads, ("da13", "db13", "da2", "db2"), strict=True):
         bits(val, expected[name])
     for dtype in (torch.float32, torch.float64):
-        home = ref.slot_sum(y[inv], None if early else p, dtype=dtype, rounded=False)
+        home = ref.slot_sum(y[inv], dtype=dtype, rounded=False)
         accurate(comb, home, gradient=False)
         accurate(d_lat, ref.slot_sum(dx[inv], dtype=dtype, rounded=False))
-        if early:
-            accurate(dy[inv], v.to(dtype), element=True)
-        else:
-            accurate(dy[inv], v.to(dtype) * p.to(dtype).reshape(-1, 1), element=True)
-            accurate(dp.flatten(), (v.to(dtype) * y[inv].to(dtype)).sum(1))
+        accurate(dy[inv], v.to(dtype), element=True)
 
 
 @HOPPER
 def test_large_home_and_replay():
     rows = rand(4096, 16, 3584, grad=True)
     grad = rand(4096, 3584)
-    p = torch.rand(4096, 16, device="cuda", requires_grad=True)
 
-    def run(r, w, g):
-        y = combine(r, w)
-        dy, dp = torch.autograd.grad(y, (r, w), g)
-        return y, dy, dp
+    def run(r, g):
+        y = combine(r)
+        (dy,) = torch.autograd.grad(y, r, g)
+        return y, dy
 
-    y, dy, dp = run(rows, p, grad)
+    y, dy = run(rows, grad)
     for start in range(0, len(rows), 256):
         sel = slice(start, start + 256)
-        v = grad[sel, None]
-        bits(dp[sel], ref.route_dot(v, rows[sel]))
-        bits(y[sel], ref.slot_sum(rows[sel], p[sel]))
-        for dtype in (torch.float32, torch.float64):
-            accurate(dp[sel], (v.to(dtype) * rows[sel].to(dtype)).sum(-1))
+        bits(y[sel], ref.slot_sum(rows[sel]))
+        bits(dy[sel], grad[sel, None].expand(-1, 16, -1))
     for t in (1, 8):
-        result = run(rows[:t], p[:t], grad[:t])
-        for actual, want in zip(result, (y, dy, dp), strict=True):
+        result = run(rows[:t], grad[:t])
+        for actual, want in zip(result, (y, dy), strict=True):
             bits(actual, want[:t])
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         static = rows[:8].detach().clone().requires_grad_()
-        weights = p[:8].detach().clone().requires_grad_()
-        run(static, weights, grad[:8])
+        run(static, grad[:8])
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=stream):
-            replay = run(static, weights, grad[:8])
+            replay = run(static, grad[:8])
         for size in (1, 3, 8):
             with torch.no_grad():
                 static.copy_(rows[size : size + 8])
-                weights.copy_(p[size : size + 8])
             graph.replay()
-            for actual, want in zip(replay, run(static, weights, grad[:8]), strict=True):
+            for actual, want in zip(replay, run(static, grad[:8]), strict=True):
                 bits(actual, want)
     torch.cuda.current_stream().wait_stream(stream)
 
@@ -792,7 +904,7 @@ def test_kernel_identity_matches_loaded_extension(monkeypatch):
     assert getattr(_C, key) == provenance(CFG)["actual_kernel"]
     monkeypatch.setattr(_C, key, "k31-mxfp4-tile8x128-sm90-v1")
     with pytest.raises(RuntimeError, match="rebuild"):
-        combine(rand(16, 3584), torch.ones(1, 16, device="cuda"))
+        combine(rand(16, 3584))
 
 
 @HOPPER
@@ -816,17 +928,17 @@ def test_packed_dot_all_finite_scale_and_nibble_pairs(n, k):
     powers = torch.tensor([2.0**i for i in range(-127, 128)], device="cuda")
     values = torch.where(code < 8, lut[code & 7], -lut[code & 7]) * powers[scale, None]
     expected = torch.zeros_like(values) + values
-    ids = torch.zeros(32, device="cuda", dtype=torch.int32)
+    plan = GroupedRows.from_offsets(torch.tensor([0, 32], device="cuda", dtype=torch.int32), 32)
     x = torch.zeros(32, k, device="cuda", dtype=BF)
     x[col, k - 32 + col] = 1
     for mx in (False, True):
-        bits(_C.k31_mxfp4_grouped_gemm_fwd(x, raw, scales, ids, mx), expected.T)
+        bits(grouped_dot(quantized_input(x) if mx else x, raw, scales, plan, fp32=True), expected.T)
     g = torch.zeros(32, n, device="cuda", dtype=BF)
     selected = (col + 1) * 127 % n
     g[col, selected] = 1
     dx = torch.zeros_like(x, dtype=torch.float32)
     dx[:, -32:] = expected[selected]
-    bits(_C.k31_mxfp4_grouped_gemm_bwd_dx(g, raw, scales, ids), dx)
+    bits(grouped_dot(g, raw, scales, plan, dx=True, fp32=True), dx)
 
 
 @HOPPER
@@ -835,9 +947,8 @@ def test_packed_dot_all_finite_scale_and_nibble_pairs(n, k):
 def test_expert_runs_match_single_row_dots(banks, profile, projection):
     w = banks[projection].weight
     _, n, k = w.shape
-    # Exercise every tile width, mixed 16-row windows, a run spanning
-    # several windows and a short tail in the last expert.
-    lengths = [16, 9, 7, 1, 2, 4, 1, 8, 15, 33, 3]
+    # Empty groups, a full tile plus tail, and a run in the last expert.
+    lengths = [16, 9, 7, 1, 2, 4, 1, 8, 15, 129, 3]
     experts = [0, 2, 3, 5, 6, 8, 13, 14, 15, 16, 27]
     ids = torch.tensor(
         [e for e, size in zip(experts, lengths, strict=True) for _ in range(size)],
@@ -848,9 +959,11 @@ def test_expert_runs_match_single_row_dots(banks, profile, projection):
     g = rand(len(ids) * n + 1)[1:].reshape(-1, n)
 
     def run(sel):
+        plan = GroupedRows.from_offsets(offset(ids[sel]), len(ids[sel]))
+        v = quantized_input(x[sel]) if profile == W4A8 else x[sel]
         return (
-            _C.k31_mxfp4_grouped_gemm_fwd(x[sel], w._packed, w._scales, ids[sel], profile == W4A8),
-            _C.k31_mxfp4_grouped_gemm_bwd_dx(g[sel], w._packed, w._scales, ids[sel]),
+            grouped_dot(v, w._packed, w._scales, plan, fp32=True),
+            grouped_dot(g[sel], w._packed, w._scales, plan, dx=True, fp32=True),
         )
 
     together = run(slice(None))
@@ -860,9 +973,9 @@ def test_expert_runs_match_single_row_dots(banks, profile, projection):
             bits(packed[sel], scalar)
     misaligned = torch.empty(w._packed[0].numel() + 1, dtype=torch.uint8, device="cuda")[1:]
     misaligned = misaligned.view_as(w._packed[:1]).copy_(w._packed[:1])
-    check = _C.k31_mxfp4_grouped_gemm_fwd(
-        x[:16], misaligned, w._scales[:1], ids[:16], profile == W4A8
-    )
+    plan = GroupedRows.from_offsets(offset(ids[:16])[:2], 16)
+    v = quantized_input(x[:16]) if profile == W4A8 else x[:16]
+    check = grouped_dot(v, misaligned, w._scales[:1], plan, fp32=True)
     bits(together[0][:16], check)
 
 
@@ -914,7 +1027,8 @@ def _graph_fault(name):
         def call():
             ids_from_offsets(off, 16, 1, z.device)
             check_keys(q, 16, z.device)
-            return combine(z, p, inv=inv)
+            check_p(p, (1, 16), z.device, required=True)
+            return combine(z, inv=inv)
 
         call()
         graph = torch.cuda.CUDAGraph()
@@ -926,6 +1040,8 @@ def _graph_fault(name):
             q[0] = 1
         elif name == "offsets":
             off[-1] = -1
+        elif name == "activation":
+            z[0, 0] = float("nan")
         elif name == "route":
             p[0, 0] = float("inf")
         else:
@@ -936,7 +1052,7 @@ def _graph_fault(name):
 
 
 @HOPPER
-@pytest.mark.parametrize("fault", ["keys", "offsets", "route", "inverse"])
+@pytest.mark.parametrize("fault", ["keys", "offsets", "route", "activation", "inverse"])
 def test_invalid_graph_replay_in_isolated_process(fault):
     code = "import runpy,sys; runpy.run_path(sys.argv[1])['_graph_fault'](sys.argv[2])"
     result = subprocess.run(
