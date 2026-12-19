@@ -7,8 +7,9 @@ so we exercise the *real* vLLM multimodal entry (including the Qwen3-VL video
 branch) without loading the 35B LLM weights.
 
 Compares ``pixel_values`` / ``image_grid_thw`` / ``pixel_values_videos`` /
-``video_grid_thw`` bitwise against :func:`process_images` /
-:func:`process_videos`. Prints ``PASS`` on success.
+``video_grid_thw`` **and expanded prompt ``input_ids``** bitwise against the
+HF processor vLLM binds (``Qwen3VLProcessor``) and our vision SSOT
+(:func:`process_images` / :func:`process_videos`). Prints ``PASS`` on success.
 """
 
 from __future__ import annotations
@@ -100,9 +101,23 @@ def main() -> int:
         raise SystemExit("FAIL image: pixel_values ours != _call_hf_processor")
     if not torch.equal(ours_image.image_grid_thw, image_out["image_grid_thw"].to(torch.int32)):
         raise SystemExit("FAIL image: image_grid_thw ours != _call_hf_processor")
+    if "input_ids" not in image_out:
+        raise SystemExit("FAIL image: _call_hf_processor missing expanded input_ids")
+    image_prompt = "<|vision_start|><|image_pad|><|vision_end|>"
+    hf_image = hf_processor(text=[image_prompt], images=[image], return_tensors="pt")
+    if not torch.equal(image_out["input_ids"], hf_image["input_ids"]):
+        raise SystemExit("FAIL image: expanded input_ids _call_hf_processor != HF processor")
+    merge = int(hf_processor.image_processor.merge_size) ** 2
+    n_image_tokens = int(ours_image.image_grid_thw.prod().item()) // merge
+    n_expanded = int((image_out["input_ids"] == hf_processor.image_token_id).sum().item())
+    if n_expanded != n_image_tokens:
+        raise SystemExit(
+            f"FAIL image: expanded image tokens {n_expanded} != grid/merge {n_image_tokens}"
+        )
     print(
         f"OK image _call_hf_processor tokens={ours_image.pixel_values.shape[0]} "
-        f"grid={ours_image.image_grid_thw.tolist()}"
+        f"grid={ours_image.image_grid_thw.tolist()} "
+        f"expanded_ids={tuple(image_out['input_ids'].shape)}"
     )
 
     # --- video (vLLM expects (array, metadata_dict) items) ---
@@ -136,9 +151,17 @@ def main() -> int:
         raise SystemExit("FAIL video: pixel_values_videos ours != _call_hf_processor")
     if not torch.equal(ours_video.video_grid_thw, video_out["video_grid_thw"].to(torch.int32)):
         raise SystemExit("FAIL video: video_grid_thw ours != _call_hf_processor")
+    if "input_ids" not in video_out:
+        raise SystemExit("FAIL video: _call_hf_processor missing expanded input_ids")
+    video_prompt = "<|vision_start|><|video_pad|><|vision_end|>"
+    n_video_tokens = int((video_out["input_ids"] == hf_processor.video_token_id).sum().item())
+    if n_video_tokens <= 0:
+        raise SystemExit("FAIL video: expanded prompt has no video pad tokens")
     print(
         f"OK video _call_hf_processor tokens={ours_video.pixel_values_videos.shape[0]} "
-        f"grid={ours_video.video_grid_thw.tolist()}"
+        f"grid={ours_video.video_grid_thw.tolist()} "
+        f"expanded_ids={tuple(video_out['input_ids'].shape)} "
+        f"video_pads={n_video_tokens} prompt={video_prompt!r}"
     )
     print("PASS")
     return 0

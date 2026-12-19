@@ -18,7 +18,7 @@ identical inputs for vLLM rollout* · *Extend verl VLM path*.
 | Image preprocess + tower consume | `process_images` | fixture + tower smoke, `test_process_image_fixture_shapes_and_tower_consume` → pass | none |
 | Smart-resize / aspect-ratio path | large + tiny + wide images | `test_smart_resize_min_pixels_and_aspect_ratio` → pass | none |
 | Video temporal contract | reject `n<2`; odd frames `T=ceil(n/2)` | `test_video_rejects_shorter_than_temporal_patch_and_pads_odd_frames`, `test_process_videos_rejects_short_clip_and_heterogeneous_fps` → pass | none |
-| Train ≡ vLLM-facing inputs (bitwise), **separate** processor instances | `process_for_train` / `process_for_vllm_rollout` | image + video dual-instance, `assert_batches_bitwise_equal` negative cases → pass | not live vLLM |
+| Train / rollout helper SSOT determinism (separate processor instances) | `process_for_train` / `process_for_vllm_rollout` (same helper; **not** live vLLM) | `test_ssot_train_and_rollout_helpers_deterministic_*` → pass | live vLLM is the `_call_hf_processor` gate |
 | geo3k / verl schema (`data_source`, `<image>` count) | `assert_geo3k_verl_sample` | happy path + reward/extra/message/images drift → pass | corpus not vendored |
 | geo3k media encodings (PIL / `str` / `Path` / `{"bytes"}` / `{"image"}` / `{"path"}`) | `_load_geo3k_image` | `test_load_geo3k_image_accepts_all_verl_encodings` + rejects bad entries → pass | none |
 | geo3k → verl `_build_messages` (string **and** structured content, multi-image, `<video>`) | `build_verl_vlm_messages` + AST bridge to FinAgent/verl | placeholder order + **upstream ``RLHFDataset._build_messages`` type-sequence golden** → pass | does not patch verl itself |
@@ -29,7 +29,8 @@ identical inputs for vLLM rollout* · *Extend verl VLM path*.
 | Fail-closed when tokenizer present but xgrammar missing | `test_full_processor_deps_fail_closed_when_tokenizer_present` | pass with `.[qwen4-vision]` | none |
 | pyproject `transformers==5.13.1` (repo pin; no fleet downgrade) | pin + runtime assert + `ci/scripts/run_gpu_ci.sh` | `test_transformers_runtime_matches_pyproject_pin` → pass | HF≥5.26 gold stays in isolated `.venv_hf526` |
 | Live vLLM preprocess pixel parity | `_live_vllm_preprocess_check.py` via `RL_KERNEL_VLLM_PYTHON` (ours ≡ Auto* ≡ vLLM HF classes) | `test_live_vllm_preprocess_parity` → skip unless env set | none at processor-class layer |
-| Live vLLM `_call_hf_processor` inputs | `_live_vllm_call_hf_processor_check.py` (lightweight ctx, **no 35B weights**) | image + video pixels/grids ≡ SSOT → **executed and passed** | full LLM / tower features are QW4-57+ |
+| Live vLLM `_call_hf_processor` inputs | `_live_vllm_call_hf_processor_check.py` via `RL_KERNEL_VLLM_PYTHON` (**no 35B weights**) | pixels/grids/**expanded `input_ids`** vs `Qwen3VLMultiModalProcessor` | full LLM / tower features are QW4-57+ |
+| geo3k `fetch_image` uses Qwen4 `patch_size=16` (factor 32) | `_smart_resize_like_verl(..., image_patch_size=16)` | `test_prepare_geo3k_image_for_processor_applies_verl_smart_resize` asserts verl formula; 2048×1536 stays 2048×1536 (factor 28 would yield 2044×1540) | none |
 | Platform ROCm | — | hip unset → **INCONCLUSIVE** | MI35x smoke |
 | mRoPE / ViT / merger / full VLM GRPO | out of scope | — | QW4-59 / 57 / 58 / 60 |
 
