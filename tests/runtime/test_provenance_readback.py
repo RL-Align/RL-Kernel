@@ -1,0 +1,419 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU tests for model-neutral QW4-39 readback primitives and helpers."""
+
+from __future__ import annotations
+
+import hashlib
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from rl_engine.runtime.provenance import readback as rb
+
+
+def _probe(**overrides):
+    values = dict(
+        platform="cuda",
+        architecture="sm90",
+        device_type="cuda",
+        device_name="NVIDIA H100",
+        device_index=0,
+        torch_version="2.15.0",
+        hip_version=None,
+        cuda_available=True,
+        device_count=1,
+        distributed_available=True,
+        distributed_initialized=False,
+        world_size=1,
+        rank=0,
+        current_device=lambda: 0,
+        get_rank=lambda group: 0,
+        get_world_size=lambda group: 1,
+        get_backend=lambda group: "gloo",
+        get_process_group_ranks=lambda group: [0],
+    )
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+def test_tensor_observation_contract():
+    t = torch.zeros(2, 3, dtype=torch.bfloat16)
+    obs = rb.TensorObservation.from_tensor(t)
+    assert obs.shape == (2, 3)
+    assert obs.dtype == "bfloat16"
+    assert obs.device == "cpu"
+    assert obs.is_contiguous is True
+    assert obs.storage_kind == "live"
+    assert rb.TensorObservation.from_dict(obs.to_dict()) == obs
+
+    meta = rb.TensorObservation.metadata(shape=[160_003_584, 128], dtype="bfloat16", device="cpu")
+    assert meta.storage_kind == "metadata"
+    assert meta.to_dict()["shape"] == [160_003_584, 128]
+
+    with pytest.raises(ValueError):
+        rb.TensorObservation((1,), "float8_e4m3fnuz", "cuda:0", True, "live")
+    with pytest.raises(ValueError):
+        rb.TensorObservation((1,), "bfloat16", "gpu:0", True, "live")
+    with pytest.raises(ValueError):
+        rb.TensorObservation.from_dict({**obs.to_dict(), "extra": 1})
+
+
+def test_sp_layout_factory_and_digest():
+    members = [2, 0, 1]
+    mapping = {
+        "sp_rank": 1,
+        "sp_size": 3,
+        "total_tokens": 5,
+        "shard_lengths": [0, 2, 3],
+        "local_token_start": 0,
+        "local_token_end": 2,
+    }
+    layout = rb.SpLayoutReadback.from_mapping(mapping, sp_members=members)
+    assert layout.shard_lengths == (0, 2, 3)
+    payload = {
+        **mapping,
+        "shard_lengths": [0, 2, 3],
+        "sp_members": members,
+    }
+    assert (
+        layout.cross_rank_sha256 == hashlib.sha256(rb.canonical_json(payload).encode()).hexdigest()
+    )
+    assert rb.SpLayoutReadback.from_dict(layout.to_dict()) == layout
+
+    with pytest.raises(ValueError):
+        rb.SpLayoutReadback.from_mapping(mapping, sp_members=[0, 1])
+    with pytest.raises(ValueError):
+        rb.SpLayoutReadback.from_mapping(
+            {**mapping, "cross_rank_sha256": layout.cross_rank_sha256},
+            sp_members=members,
+        )
+    with pytest.raises(ValueError):
+        rb.SpLayoutReadback.from_mapping({**mapping, "local_token_start": 1}, sp_members=members)
+    with pytest.raises(ValueError):
+        rb.SpLayoutReadback.from_dict({**layout.to_dict(), "sp_members": members})
+
+
+def test_read_topology_uninitialized_sentinel_and_validation():
+    groups = {axis: None for axis in rb.TOPOLOGY_AXES}
+    topology = rb.read_qwen4_topology(groups=groups, probe=_probe())
+    assert topology.world_size == 1 and topology.rank == 0
+    assert topology.distributed_initialized is False
+    assert topology.sp_layout is None
+    for axis in rb.TOPOLOGY_AXES:
+        axis_value = topology.groups[axis]
+        assert axis_value.to_dict() == {
+            "size": 1,
+            "rank": 0,
+            "transport": "none",
+            "members": [],
+        }
+    assert rb.RuntimeTopologyReadback.from_dict(topology.to_dict()) == topology
+
+    with pytest.raises(ValueError):
+        rb.read_qwen4_topology(
+            groups=groups,
+            sp_layout=rb.SpLayoutReadback.from_mapping(
+                {
+                    "sp_rank": 0,
+                    "sp_size": 2,
+                    "total_tokens": 1,
+                    "shard_lengths": [1, 0],
+                    "local_token_start": 0,
+                    "local_token_end": 1,
+                },
+                sp_members=[0, 1],
+            ),
+            probe=_probe(),
+        )
+    with pytest.raises(ValueError):
+        rb.read_qwen4_topology(groups=groups, probe=_probe(cuda_available=False))
+    with pytest.raises(ValueError):
+        rb.read_qwen4_topology(groups=groups, probe=_probe(platform="rocm", architecture="gfx942"))
+    with pytest.raises(ValueError):
+        rb.read_qwen4_topology(
+            groups=groups,
+            probe=_probe(architecture="bad"),
+        )
+
+
+def test_read_topology_explicit_group_order_and_sp_layout():
+    def fake_group_probe(**overrides):
+        return _probe(
+            distributed_initialized=True,
+            world_size=2,
+            rank=0,
+            get_rank=lambda group: 0,
+            get_world_size=lambda group: 2,
+            get_backend=lambda group: "NCCL:0",
+            get_process_group_ranks=lambda group: [0, 1],
+            **overrides,
+        )
+
+    layout = rb.SpLayoutReadback.from_mapping(
+        {
+            "sp_rank": 0,
+            "sp_size": 2,
+            "total_tokens": 3,
+            "shard_lengths": [1, 2],
+            "local_token_start": 0,
+            "local_token_end": 1,
+        },
+        sp_members=[0, 1],
+    )
+    groups = {axis: None for axis in rb.TOPOLOGY_AXES}
+    groups["sp"] = object()
+    topology = rb.read_qwen4_topology(groups=groups, sp_layout=layout, probe=fake_group_probe())
+    assert topology.groups["sp"].transport == "nccl"
+    assert topology.groups["sp"].members == (0, 1)
+    expected = hashlib.sha256(
+        rb.canonical_json(
+            {
+                "sp_rank": 0,
+                "sp_size": 2,
+                "total_tokens": 3,
+                "shard_lengths": [1, 2],
+                "local_token_start": 0,
+                "local_token_end": 1,
+                "sp_members": [0, 1],
+            }
+        ).encode()
+    ).hexdigest()
+    assert rb.canonical_sp_layout_sha256(topology) == expected
+
+    # Members are kept in group-rank order, not sorted.
+    order_probe = _probe(
+        distributed_initialized=True,
+        world_size=3,
+        rank=2,
+        get_rank=lambda group: 1,
+        get_world_size=lambda group: 3,
+        get_backend=lambda group: "nccl",
+        get_process_group_ranks=lambda group: [0, 2, 1],
+        device_count=2,
+    )
+    groups3 = {axis: None for axis in rb.TOPOLOGY_AXES}
+    groups3["tp"] = object()
+    topology3 = rb.read_qwen4_topology(groups=groups3, probe=order_probe)
+    assert topology3.groups["tp"].members == (0, 2, 1)
+
+
+def test_read_topology_real_gloo_single_rank():
+    if not torch.distributed.is_available():
+        pytest.skip("torch.distributed unavailable")
+    import os
+    import tempfile
+
+    with tempfile.NamedTemporaryFile(delete=False) as handle:
+        store_path = handle.name
+    os.unlink(store_path)
+    try:
+        torch.distributed.init_process_group(
+            backend="gloo",
+            init_method=f"file://{store_path}",
+            rank=0,
+            world_size=1,
+        )
+    except Exception as exc:  # pragma: no cover - environment dependent
+        pytest.skip(f"gloo init unavailable: {exc}")
+    try:
+        group = torch.distributed.new_group(ranks=[0], backend="gloo")
+        probe = _probe(
+            distributed_initialized=True,
+            distributed_available=True,
+            world_size=1,
+            rank=0,
+            get_rank=lambda g: torch.distributed.get_rank(g),
+            get_world_size=lambda g: torch.distributed.get_world_size(g),
+            get_backend=lambda g: torch.distributed.get_backend(g),
+            get_process_group_ranks=lambda g: list(torch.distributed.get_process_group_ranks(g)),
+        )
+        groups = {axis: None for axis in rb.TOPOLOGY_AXES}
+        groups["fsdp"] = group
+        topology = rb.read_qwen4_topology(groups=groups, probe=probe)
+        assert topology.groups["fsdp"].members == (0,)
+        assert topology.groups["fsdp"].transport == "gloo"
+    finally:
+        torch.distributed.destroy_process_group()
+        if os.path.exists(store_path):
+            os.unlink(store_path)
+
+
+def test_flattening_rules_and_collisions():
+    payload = {
+        "none": None,
+        "empty_map": {},
+        "empty_list": [],
+        "fallback_reasons": [],
+        "bool": True,
+        "int": 3,
+        "float": 1.5,
+        "non_ascii": "é",
+        "semantic_instance": {"b": 2, "a": 1},
+        "deterministic_projection": {"x": 1},
+        "execution": {
+            "operator": {"actual_backend": "kernel.v1"},
+            "sequences": [{"operator": {"actual_backend": "kernel.v1"}}],
+            "captured_attention_phases": ["decode", "prefill"],
+        },
+        "provider": {"contract": {"sharding": {"rank": 0}}},
+        "big_list": [[1], [2]],
+    }
+    flat = rb.flatten_provenance(payload, source="vime")
+    assert "vime.none" not in flat
+    assert "vime.empty_map" not in flat
+    assert flat["vime.empty_list"] == "[]"
+    assert "vime.fallback_reasons" not in flat
+    assert flat["vime.bool"] == "true"
+    assert flat["vime.non_ascii"] == '"\\u00e9"'
+    assert flat["vime.semantic_instance_sha256"] == rb.sha256_hex(payload["semantic_instance"])
+    assert flat["vime.deterministic_projection_sha256"] == rb.sha256_hex(
+        payload["deterministic_projection"]
+    )
+    assert flat["vime.execution.operator.actual_backend"] == "kernel.v1"
+    assert flat["vime.execution.sequences_sha256"] == rb.sha256_hex(
+        payload["execution"]["sequences"]
+    )
+    assert flat["vime.execution.captured_attention_phases"] == '["decode","prefill"]'
+    assert flat["vime.provider.contract.sharding_sha256"] == rb.sha256_hex(
+        payload["provider"]["contract"]["sharding"]
+    )
+    assert flat["vime.big_list_sha256"] == rb.sha256_hex(payload["big_list"])
+    with pytest.raises(ValueError):
+        rb.flatten_provenance({"a.b": 1, "a": {"b": 2}}, source="x")
+    with pytest.raises(ValueError):
+        rb.flatten_provenance({"bad": {1, 2}}, source="x")
+
+
+def test_classifiers_and_recipe_validation():
+    assert rb.is_reference_like("pytorch-deterministic-cp-attention-reference")
+    assert rb.is_reference_like("torch_distributed_balanced_tree")
+    assert rb.is_reference_like("rl_engine.kernels.ops.pytorch.matmul.det_gemm.NativeGemmOp")
+    assert not rb.is_reference_like("rl_engine.ops.ffn.qwen3.Qwen3FFNOp")
+    assert not rb.is_reference_like("aten.ple_hash.cuda")
+    assert not rb.is_reference_like("qwen4.qsa.attention")
+
+    assert rb.is_raw_module_or_class_path("rl_engine.ops.ffn.qwen3.Qwen3FFNOp")
+    assert rb.is_raw_module_or_class_path("DetGemmOp")
+    assert rb.is_operator_id("rlkernel.det_gemm.sm90.v1")
+    assert not rb.is_operator_id("rl_engine.ops.ffn.qwen3.Qwen3FFNOp")
+    assert not rb.is_operator_id("Upper.case")
+
+    assert rb.validate_kv_recipe_id("e4m3-per16/rounding-v1")
+    assert not rb.validate_kv_recipe_id("e4m3-per16/")
+    assert not rb.validate_kv_recipe_id("e4m3-per16/reference")
+    assert not rb.validate_kv_recipe_id("e4m3-per15/rounding-v1")
+    assert rb.is_valid_namespaced_recipe_id("e4m3-per16/qwen4-v1")
+    assert not rb.is_valid_namespaced_recipe_id("placeholder")
+
+    assert rb.is_selector_dependent_aux_key("dispatch.attention_phase")
+    assert rb.is_selector_dependent_aux_key("dispatch.pcp_cp_rank")
+    assert rb.is_selector_dependent_aux_key("dispatch.actual_backend_source")
+    assert not rb.is_selector_dependent_aux_key("operator_readback.execution_mode")
+
+    assert rb.platform_token_mismatch("rlkernel.det_gemm.sm90.v1", "cuda") is False
+    assert rb.platform_token_mismatch("rlkernel.det_gemm.sm90.v1", "rocm") is True
+    assert rb.platform_token_mismatch("aiter.rocm.kernel", "cuda") is True
+    assert rb.platform_token_mismatch("aten.ple_hash.rocm", "rocm") is False
+
+
+def test_fallback_scan_and_backend_extraction():
+    fallback, reasons = rb.scan_fallback(
+        {
+            "fallback": False,
+            "nested": {"fallback_reason": "used native"},
+            "prior_rejections": ["bad backend"],
+        }
+    )
+    assert fallback is True
+    assert reasons == ("used native",)
+    assert rb.scan_fallback({"fallback": "no", "fallback_reasons": []}) == (False, ())
+    assert rb.scan_fallback({"fallback_used": "true"})[0] is True
+
+    vllm_ffn = {
+        "interface": "vllm.qwen3.mlp.forward",
+        "execution": {
+            "actual_backend": "rlkernel.cuda.det_gemm_swiglu",
+            "gemm_backend": "rlkernel.det_gemm.sm90.v1",
+        },
+    }
+    assert rb.extract_actual_backend(vllm_ffn, role="gemm") == (
+        "rlkernel.det_gemm.sm90.v1",
+        "execution.gemm_backend",
+    )
+    assert rb.extract_actual_backend(vllm_ffn, role="moe.router") == (
+        "rlkernel.cuda.det_gemm_swiglu",
+        "execution.actual_backend",
+    )
+    packed = {
+        "execution": {
+            "sequences": [
+                {"operator": {"actual_backend": "core.v1"}},
+                {"operator": {"actual_backend": "core.v1"}},
+            ],
+            "actual_backend": "outer.v1",
+        }
+    }
+    assert rb.extract_actual_backend(packed, role="qsa.attention.decode") == (
+        "core.v1",
+        "execution.sequences[*].operator.actual_backend",
+    )
+    partial = {
+        "execution": {
+            "sequences": [
+                {"operator": {"actual_backend": "core.v1"}},
+                {"operator": {}},
+            ]
+        }
+    }
+    with pytest.raises(ValueError):
+        rb.extract_actual_backend(partial, role="qsa.attention.decode")
+    conflict = {
+        "execution": {
+            "sequences": [
+                {"operator": {"actual_backend": "a.v1"}},
+                {"operator": {"actual_backend": "b.v1"}},
+            ]
+        }
+    }
+    with pytest.raises(ValueError):
+        rb.extract_actual_backend(conflict, role="qsa.attention.decode")
+
+
+def test_split_policy_and_head_sharding_raw_parsing():
+    raw_split = rb.SplitPolicyReadback(
+        split_kind="kv_tokens",
+        requested_mode=None,
+        requested_split_size=-1,
+        actual_mode=None,
+        actual_split_size=None,
+        splits=0,
+        boundaries=((1, 1),),
+        total_units=None,
+        merge_order="bad",
+        downcast_at="bad",
+        source="reference",
+        fallback=False,
+        fallback_reasons=(),
+    )
+    assert rb.SplitPolicyReadback.from_dict(raw_split.to_dict()) == raw_split
+    with pytest.raises(ValueError):
+        rb.SplitPolicyReadback(
+            split_kind="bad",
+            requested_mode=None,
+            requested_split_size=None,
+            actual_mode=None,
+            actual_split_size=None,
+            splits=None,
+            boundaries=None,
+            total_units=None,
+            merge_order=None,
+            downcast_at=None,
+            source=None,
+            fallback=False,
+            fallback_reasons=(),
+        )
+    head = rb.HeadShardingReadback(16, 4, (0, 1, 2, 3), "tp", 1, "contiguous")
+    assert rb.HeadShardingReadback.from_dict(head.to_dict()) == head
+    with pytest.raises(ValueError):
+        rb.HeadShardingReadback(16, 4, (0, 1, 2, 3), "tp", 1, "cyclic")
