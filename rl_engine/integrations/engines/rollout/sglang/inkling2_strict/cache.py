@@ -30,6 +30,8 @@ from dataclasses import dataclass
 
 import torch
 
+from .conv_state import gather_conv_rows, scatter_conv_rows
+
 # debug: check every slot the strict model writes against SGLang's (host sync per table)
 CHECK_SLOTS = "RL_KERNEL_INKLING2_SGLANG_CHECK_SLOTS"
 
@@ -127,6 +129,10 @@ class SGLangStrictCache:
         self.req_index = forward_batch.req_pool_indices[:n].to(torch.int64)
         meta = self.backend.conv_state_metadata(0, forward_batch)
         self.conv_rows = meta.cache_indices[:n].to(torch.int64)
+        # one int32 flag per request: 0 = its first forward (conv state reads as zeros)
+        self.keep_flags = (
+            None if self.keep_state is None else self.keep_state.view(-1).to(torch.int32)
+        )
 
     # ---- visits -------------------------------------------------------------------
     def physical_layer(self, visit: int) -> int:
@@ -191,13 +197,7 @@ class SGLangStrictCache:
         return self.backend.sconv_state(layer_id=visit, stream=stream)
 
     def conv_state(self, visit: int, name: str) -> torch.Tensor:
-        rows = self.conv_buffer(visit, name).index_select(0, self.conv_rows)
-        if self.keep_state is None:
-            return rows
-        return torch.where(
-            self.keep_state, rows, torch.zeros((), dtype=rows.dtype, device=rows.device)
-        )
+        return gather_conv_rows(self.conv_buffer(visit, name), self.conv_rows, self.keep_flags)
 
     def set_conv_state(self, visit: int, name: str, value: torch.Tensor) -> None:
-        buf = self.conv_buffer(visit, name)
-        buf.index_copy_(0, self.conv_rows, value.to(buf.dtype).view(-1, *buf.shape[1:]))
+        scatter_conv_rows(self.conv_buffer(visit, name), self.conv_rows, value)
