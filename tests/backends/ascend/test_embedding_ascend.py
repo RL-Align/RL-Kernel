@@ -19,6 +19,7 @@ dtype -- there is no reduction tolerance to calibrate.
 
 import multiprocessing as mp
 import queue
+import socket
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -294,6 +295,7 @@ class TestAscendRegistryDispatch:
 
 _QWEN3_8B_VOCAB = 151936
 _QWEN3_8B_HIDDEN = 4096
+_QWEN3_8B_TP2_SHARD = _QWEN3_8B_VOCAB // 2  # 75968
 _QWEN3_8B_TP4_SHARD = _QWEN3_8B_VOCAB // 4  # 37984
 
 
@@ -397,6 +399,221 @@ def test_qwen3_8b_tp4_sharded_npu():
 
     reduced = _balanced_tree_sum_list(partial_outputs)
     assert torch.equal(reduced.view(torch.int16), out_full.detach().view(torch.int16))
+
+
+def _find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _hccl_tp2_embedding_worker(rank, init_method, q, done_event):
+    initialized = False
+    try:
+        import torch_npu  # noqa: F401
+        from rl_engine.distributed.algorithms.collectives import _COLLECTIVES
+
+        torch.npu.set_device(rank)
+        device = torch.device("npu", rank)
+        dist.init_process_group(
+            backend="hccl",
+            init_method=init_method,
+            rank=rank,
+            world_size=2,
+        )
+        initialized = True
+
+        use_platform = ascend_emb._should_use_platform_npu_collective(device, 2)
+        if not use_platform:
+            raise RuntimeError(
+                f"expected platform NPU deterministic collective on {device} for world_size=2"
+            )
+
+        op = _get_op()
+        start = rank * _QWEN3_8B_TP2_SHARD
+        end = start + _QWEN3_8B_TP2_SHARD
+
+        gen = torch.Generator(device="cpu").manual_seed(566)
+        weight_full_cpu = torch.randn(
+            _QWEN3_8B_VOCAB, _QWEN3_8B_HIDDEN, dtype=torch.bfloat16, generator=gen
+        )
+        token_ids = torch.tensor(
+            [
+                [0, 1, 37984, 75967, 75968, 113952, _QWEN3_8B_VOCAB - 1, 75967],
+                [75968, 0, 50000, 50000, 100000, 100000, _QWEN3_8B_VOCAB - 1, 0],
+            ],
+            dtype=torch.int64,
+            device=device,
+        )
+        grad_out_bf16 = torch.randn(
+            2, 8, _QWEN3_8B_HIDDEN, dtype=torch.bfloat16, generator=gen
+        ).to(device)
+        grad_out_fp32 = torch.randn(
+            2, 8, _QWEN3_8B_HIDDEN, dtype=torch.float32, generator=gen
+        ).to(device)
+
+        # Single-card full reference on this NPU.
+        weight_full = weight_full_cpu.to(device).requires_grad_()
+        y_full_bf16 = op(token_ids, weight_full)
+        y_full_bf16.backward(grad_out_bf16)
+        grad_full_bf16 = weight_full.grad[start:end].detach().clone()
+
+        weight_full_f32 = weight_full_cpu.to(device).requires_grad_()
+        y_full_fp32 = op.forward_fp32(token_ids, weight_full_f32)
+        y_full_fp32.backward(grad_out_fp32)
+        grad_full_fp32 = weight_full_f32.grad[start:end].detach().clone()
+
+        # Real 2-card HCCL TP2 sharded BF16 forward + backward + repeatability.
+        weight_shard_1 = weight_full_cpu[start:end].to(device).requires_grad_()
+        y_tp_bf16_1 = op(
+            token_ids,
+            weight_shard_1,
+            vocab_start_index=start,
+            vocab_end_index=end,
+            tp_group=dist.group.WORLD,
+            reduce_output=True,
+        )
+        y_tp_bf16_1.backward(grad_out_bf16)
+
+        weight_shard_2 = weight_full_cpu[start:end].to(device).requires_grad_()
+        y_tp_bf16_2 = op(
+            token_ids,
+            weight_shard_2,
+            vocab_start_index=start,
+            vocab_end_index=end,
+            tp_group=dist.group.WORLD,
+            reduce_output=True,
+        )
+        y_tp_bf16_2.backward(grad_out_bf16)
+
+        # Real 2-card HCCL TP2 sharded FP32 forward_fp32 + backward + repeatability.
+        weight_shard_f32_1 = weight_full_cpu[start:end].to(device).requires_grad_()
+        y_tp_fp32_1 = op.forward_fp32(
+            token_ids,
+            weight_shard_f32_1,
+            vocab_start_index=start,
+            vocab_end_index=end,
+            tp_group=dist.group.WORLD,
+            reduce_output=True,
+        )
+        y_tp_fp32_1.backward(grad_out_fp32)
+
+        weight_shard_f32_2 = weight_full_cpu[start:end].to(device).requires_grad_()
+        y_tp_fp32_2 = op.forward_fp32(
+            token_ids,
+            weight_shard_f32_2,
+            vocab_start_index=start,
+            vocab_end_index=end,
+            tp_group=dist.group.WORLD,
+            reduce_output=True,
+        )
+        y_tp_fp32_2.backward(grad_out_fp32)
+
+        dist.barrier()
+        torch.npu.synchronize(device)
+
+        q.put(
+            {
+                "ok": True,
+                "rank": rank,
+                "bf16_shape": tuple(y_tp_bf16_1.shape),
+                "fp32_shape": tuple(y_tp_fp32_1.shape),
+                "bf16_fwd_exact": bool(
+                    torch.equal(_bit_view(y_tp_bf16_1), _bit_view(y_full_bf16))
+                ),
+                "bf16_fwd_repeat_exact": bool(
+                    torch.equal(_bit_view(y_tp_bf16_1), _bit_view(y_tp_bf16_2))
+                ),
+                "bf16_bwd_exact": bool(
+                    torch.equal(_bit_view(weight_shard_1.grad), _bit_view(grad_full_bf16))
+                ),
+                "bf16_bwd_repeat_exact": bool(
+                    torch.equal(_bit_view(weight_shard_1.grad), _bit_view(weight_shard_2.grad))
+                ),
+                "fp32_fwd_exact": bool(
+                    torch.equal(_bit_view(y_tp_fp32_1), _bit_view(y_full_fp32))
+                ),
+                "fp32_fwd_repeat_exact": bool(
+                    torch.equal(_bit_view(y_tp_fp32_1), _bit_view(y_tp_fp32_2))
+                ),
+                "fp32_bwd_exact": bool(
+                    torch.equal(_bit_view(weight_shard_f32_1.grad), _bit_view(grad_full_fp32))
+                ),
+                "fp32_bwd_repeat_exact": bool(
+                    torch.equal(
+                        _bit_view(weight_shard_f32_1.grad),
+                        _bit_view(weight_shard_f32_2.grad),
+                    )
+                ),
+            }
+        )
+        for collective in list(_COLLECTIVES.values()):
+            collective.close()
+        _COLLECTIVES.clear()
+    except BaseException as exc:  # pragma: no cover - surfaced in parent
+        q.put({"ok": False, "rank": rank, "error": f"{type(exc).__name__}: {exc}"})
+    finally:
+        if initialized:
+            try:
+                torch.npu.synchronize()
+            finally:
+                dist.destroy_process_group()
+        done_event.wait(timeout=60)
+
+
+@pytest.mark.skipif(
+    not _npu_available() or torch.npu.device_count() < 2,
+    reason="Real 2-card Ascend HCCL TP2 test requires at least 2 Ascend NPUs.",
+)
+@requires_ascend
+def test_qwen3_8b_hccl_tp2_npu():
+    """Real 2-card HCCL TP2 Qwen3-8B (151936x4096) sharded embedding via _C_npu collective."""
+    torch.npu.empty_cache()
+    port = _find_free_port()
+    init_method = f"tcp://127.0.0.1:{port}"
+    ctx = mp.get_context("spawn")
+    result_queue = ctx.Queue()
+    done_event = ctx.Event()
+    processes = [
+        ctx.Process(
+            target=_hccl_tp2_embedding_worker,
+            args=(rank, init_method, result_queue, done_event),
+        )
+        for rank in range(2)
+    ]
+    for proc in processes:
+        proc.start()
+
+    results = []
+    try:
+        for _ in processes:
+            results.append(result_queue.get(timeout=120))
+    except queue.Empty:
+        done_event.set()
+        for proc in processes:
+            if proc.is_alive():
+                proc.terminate()
+        pytest.fail("timed out waiting for 2-card HCCL TP2 NPU embedding workers")
+    finally:
+        done_event.set()
+        for proc in processes:
+            proc.join(timeout=30)
+            if proc.is_alive():
+                proc.terminate()
+
+    sorted_results = sorted(results, key=lambda item: item["rank"])
+    for res in sorted_results:
+        assert res["ok"], f"rank {res['rank']} failed: {res.get('error')}"
+        assert res["bf16_shape"] == (2, 8, _QWEN3_8B_HIDDEN)
+        assert res["fp32_shape"] == (2, 8, _QWEN3_8B_HIDDEN)
+        assert res["bf16_fwd_exact"], f"rank {res['rank']} BF16 forward bit mismatch"
+        assert res["bf16_fwd_repeat_exact"], f"rank {res['rank']} BF16 forward repeat mismatch"
+        assert res["bf16_bwd_exact"], f"rank {res['rank']} BF16 backward bit mismatch"
+        assert res["bf16_bwd_repeat_exact"], f"rank {res['rank']} BF16 backward repeat mismatch"
+        assert res["fp32_fwd_exact"], f"rank {res['rank']} FP32 forward bit mismatch"
+        assert res["fp32_fwd_repeat_exact"], f"rank {res['rank']} FP32 forward repeat mismatch"
+        assert res["fp32_bwd_exact"], f"rank {res['rank']} FP32 backward bit mismatch"
+        assert res["fp32_bwd_repeat_exact"], f"rank {res['rank']} FP32 backward repeat mismatch"
 
 
 # ---------------------------------------------------------------------------
@@ -644,7 +861,18 @@ def _balanced_tree_sum_list(tensors: list[torch.Tensor]) -> torch.Tensor:
     return level[0]
 
 
-def _gloo_sharded_embedding_worker(rank, world_size, init_method, q):
+def _tensor_to_raw_bits(tensor: torch.Tensor) -> tuple[bytes, tuple[int, ...]]:
+    bits = _bit_view(tensor.detach().cpu())
+    return bits.numpy().tobytes(), tuple(tensor.shape)
+
+
+def _raw_bits_to_tensor(raw: bytes, shape: tuple[int, ...], dtype_name: str) -> torch.Tensor:
+    dtype = getattr(torch, dtype_name)
+    bit_dtype = torch.int32 if dtype == torch.float32 else torch.int16
+    return torch.frombuffer(bytearray(raw), dtype=bit_dtype).view(dtype).reshape(shape)
+
+
+def _gloo_sharded_embedding_worker(rank, world_size, init_method, q, done_event):
     try:
         import torch.distributed as dist
 
@@ -720,8 +948,8 @@ def _gloo_sharded_embedding_worker(rank, world_size, init_method, q):
                         "bwd_exact": torch.equal(
                             _bit_view(w_shard.grad), _bit_view(w_ref.grad[start:end])
                         ),
-                        "grad_shard": w_shard.grad.detach().clone(),
-                        "grad_ref": w_ref.grad.detach().clone() if rank == 0 else None,
+                        "grad_shard": _tensor_to_raw_bits(w_shard.grad),
+                        "grad_ref": _tensor_to_raw_bits(w_ref.grad) if rank == 0 else None,
                     }
             q.put({"ok": True, "rank": rank, "cases": cases})
         finally:
@@ -731,6 +959,8 @@ def _gloo_sharded_embedding_worker(rank, world_size, init_method, q):
             dist.destroy_process_group()
     except BaseException as exc:  # pragma: no cover - surfaced in parent
         q.put({"ok": False, "rank": rank, "error": f"{type(exc).__name__}: {exc}"})
+    finally:
+        done_event.wait(timeout=30)
 
 
 class TestAscendEmbeddingCPUSharding:
@@ -970,10 +1200,11 @@ class TestAscendEmbeddingCPUSharding:
         with tempfile.TemporaryDirectory() as tmpdir:
             init_method = (Path(tmpdir) / "gloo_init").as_uri()
             result_queue = ctx.Queue()
+            done_event = ctx.Event()
             processes = [
                 ctx.Process(
                     target=_gloo_sharded_embedding_worker,
-                    args=(rank, world_size, init_method, result_queue),
+                    args=(rank, world_size, init_method, result_queue, done_event),
                 )
                 for rank in range(world_size)
             ]
@@ -985,11 +1216,13 @@ class TestAscendEmbeddingCPUSharding:
                 for _ in processes:
                     results.append(result_queue.get(timeout=45))
             except queue.Empty:
+                done_event.set()
                 for proc in processes:
                     if proc.is_alive():
                         proc.terminate()
                 pytest.fail(f"timed out waiting for Gloo TP{world_size} workers")
             finally:
+                done_event.set()
                 for proc in processes:
                     proc.join(timeout=10)
                     if proc.is_alive():
@@ -1000,14 +1233,22 @@ class TestAscendEmbeddingCPUSharding:
             assert res["ok"], f"rank {res['rank']} failed: {res.get('error')}"
 
         for case_key in sorted_results[0]["cases"]:
+            dtype_name, _ = case_key
             for res in sorted_results:
                 case = res["cases"][case_key]
                 assert case["fwd_exact"], f"rank {res['rank']} {case_key} forward bit mismatch"
                 assert case["bwd_exact"], f"rank {res['rank']} {case_key} backward bit mismatch"
             full_grad = torch.cat(
-                [res["cases"][case_key]["grad_shard"] for res in sorted_results], dim=0
+                [
+                    _raw_bits_to_tensor(*res["cases"][case_key]["grad_shard"], dtype_name)
+                    for res in sorted_results
+                ],
+                dim=0,
             )
-            _assert_bit_equal(full_grad, sorted_results[0]["cases"][case_key]["grad_ref"])
+            grad_ref = _raw_bits_to_tensor(
+                *sorted_results[0]["cases"][case_key]["grad_ref"], dtype_name
+            )
+            _assert_bit_equal(full_grad, grad_ref)
 
 
 class TestAscendEmbeddingCPUValidation:
