@@ -28,6 +28,7 @@ from rl_engine.backends.shared.triton.inkling2_ws1.conv import (
     short_conv_backward,
     short_conv_forward,
 )
+from rl_engine.backends.shared.triton.inkling2_ws1.conv_indexed import short_conv_forward_indexed
 
 KERNEL_SIZE = 4
 
@@ -219,6 +220,76 @@ def inkling_dynamic_conv_with_coefficients(
         positions,
         cu_seqlens,
         state,
+        None,
+        static_w.contiguous(),
+        coef.contiguous(),
+        kernel_size=kernel_size,
+        heads=heads,
+    )
+
+
+def _run_indexed(
+    x, positions, cu_seqlens, state_ref, weight, static_w, coef, *, kernel_size, heads
+):
+    """Inference-only: the carried state is ``pool[rows]`` of ``state_ref = (pool, rows, keep)``,
+    read where ``keep`` is non-zero (``None``: everywhere) and rewritten in place."""
+    if torch.is_grad_enabled() and (x.requires_grad or coef is not None and coef.requires_grad):
+        raise RuntimeError("the in-place state convolution is inference only")
+    pool, rows, keep = state_ref
+    if cu_seqlens is None or rows.numel() != cu_seqlens.numel() - 1:
+        raise ValueError("an indexed state needs cu_seqlens with one row per sequence")
+    if pool.dtype != x.dtype or pool.device != x.device:
+        raise ValueError("the state pool must be in the input dtype and device")
+    dynamic = static_w is not None
+    spec = ConvSpec(
+        x,
+        kernel_size=kernel_size,
+        dynamic=dynamic,
+        heads=heads,
+        cu_seqlens=cu_seqlens,
+        state=pool,
+        scale=short_conv_scale(kernel_size, dynamic=dynamic),
+    )
+    cu = cu_seqlens.contiguous()
+    return short_conv_forward_indexed(
+        spec,
+        x.contiguous(),
+        positions.contiguous(),
+        _seq_ids(cu, x.shape[0]),
+        cu,
+        pool,
+        rows,
+        keep,
+        weight,
+        static_w,
+        coef,
+    )
+
+
+def inkling_short_conv_indexed(x, positions, weight, *, cu_seqlens, state_ref):
+    """``inkling_short_conv`` with the state read from and written to a pool in place;
+    returns only ``out``."""
+    kernel_size = weight.shape[-1]
+    _check_common(x, positions, cu_seqlens, None, kernel_size)
+    w = weight.reshape(x.shape[1], kernel_size).contiguous()
+    return _run_indexed(
+        x, positions, cu_seqlens, state_ref, w, None, None, kernel_size=kernel_size, heads=1
+    )
+
+
+def inkling_dynamic_conv_with_coefficients_indexed(
+    x, positions, static_w, coef, *, heads, cu_seqlens, state_ref
+):
+    """``inkling_dynamic_conv_with_coefficients`` with an in-place pooled state; returns ``out``."""
+    kernel_size = static_w.shape[0]
+    _check_common(x, positions, cu_seqlens, None, kernel_size)
+    if coef.shape != (x.shape[0], heads * kernel_size) or x.shape[1] % heads:
+        raise ValueError("coefficients must be [T, heads * K] and channels divide into heads")
+    return _run_indexed(
+        x,
+        positions,
+        cu_seqlens,
+        state_ref,
         None,
         static_w.contiguous(),
         coef.contiguous(),

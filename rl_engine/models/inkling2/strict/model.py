@@ -233,6 +233,11 @@ class StrictInkling2Model:
     # ------------------------------------------------------------- sub-blocks
     def _conv(self, ctx: _ForwardContext, visit: Visit, stream: str, x, kernel, **dyn):
         layout, cache = ctx.layout, ctx.cache
+        if ctx.v2 and cache is not None and hasattr(cache, "conv_state_ref"):
+            # The engine's state pool is read and rewritten in place: no gather, no scatter.
+            ref = cache.conv_state_ref(visit.logical, stream)
+            if ref is not None:
+                return self._conv_in_place(ctx, visit, stream, x, kernel, ref, **dyn)
         state = None if cache is None else cache.conv_state(visit.logical, stream)
         if ctx.v2:
             # WS1 packed short convolution: no per-row history gather.
@@ -277,6 +282,37 @@ class StrictInkling2Model:
             )
         return ctx.call(
             f"short_conv.{stream}", visit.logical, short_conv, x, history, layout.pos, kernel, **dyn
+        )
+
+    def _conv_in_place(self, ctx: _ForwardContext, visit, stream, x, kernel, ref, **dyn):
+        from rl_engine.models.inkling2.short_conv_triton import (
+            inkling_dynamic_conv_with_coefficients_indexed,
+            inkling_short_conv_indexed,
+        )
+
+        layout = ctx.layout
+        if dyn:
+            return ctx.call(
+                f"short_conv.{stream}",
+                visit.logical,
+                inkling_dynamic_conv_with_coefficients_indexed,
+                x,
+                layout.pos,
+                kernel,
+                dyn["dynamic"],
+                heads=dyn["heads"],
+                cu_seqlens=layout.cu_seqlens,
+                state_ref=ref,
+            )
+        return ctx.call(
+            f"short_conv.{stream}",
+            visit.logical,
+            inkling_short_conv_indexed,
+            x,
+            layout.pos,
+            kernel,
+            cu_seqlens=layout.cu_seqlens,
+            state_ref=ref,
         )
 
     def _kv(self, ctx: _ForwardContext, visit: Visit, k, v):

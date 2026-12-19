@@ -196,6 +196,17 @@ class SGLangStrictCache:
         stream = _STREAMS[(name, self.is_local(visit))]
         return self.backend.sconv_state(layer_id=visit, stream=stream)
 
+    def conv_state_ref(self, visit: int, name: str):
+        """``(pool, rows, keep)`` for the in-place short convolution, or ``None`` when the
+        pool's slots are not contiguous ``[taps, C]`` blocks (then the gather/scatter pair
+        serves). ``keep`` is 0 for a request's first forward, whose slot may hold stale values."""
+        buf = self.conv_buffer(visit, name)
+        if not (
+            buf.is_cuda and buf.dim() == 3 and buf.stride(1) == buf.shape[2] and buf.stride(2) == 1
+        ):
+            return None
+        return buf, self.conv_rows, self.keep_flags
+
     def conv_state(self, visit: int, name: str) -> torch.Tensor:
         return gather_conv_rows(self.conv_buffer(visit, name), self.conv_rows, self.keep_flags)
 
