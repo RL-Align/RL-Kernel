@@ -3,6 +3,7 @@
 
 #include <torch/extension.h>
 #include <cuda_bf16.h>
+#include <variant>
 
 // Fused LogP Declarations
 torch::Tensor fused_logp_forward(torch::Tensor logits, torch::Tensor token_ids);
@@ -714,6 +715,21 @@ void k31_router_backward_dx(torch::Tensor logits, torch::Tensor ids, torch::Tens
 // P5-1 MXFP8 activation quantization (csrc/cuda/moe/mxfp8_act_quant.cu)
 std::vector<torch::Tensor> mxfp8_act_quant_forward_cuda(torch::Tensor x, bool check_finite);
 torch::Tensor mxfp8_act_quant_ste_backward_cuda(torch::Tensor dy);
+// Kimi K3.1 MXFP4 weight dequantization and reproducible epilogue.
+torch::Tensor k31_mxfp4_dequant_bf16(const torch::Tensor& packed, const torch::Tensor& scales);
+const char* k31_mxfp4_grouped_gemm_kernel_id();
+void k31_mxfp4_dequant_selected(const torch::Tensor&, const torch::Tensor&,
+    const torch::Tensor&, torch::Tensor);
+torch::Tensor k31_mxfp4_lora_vjp(const torch::Tensor&, const torch::Tensor&,
+    const torch::Tensor&);
+torch::Tensor k31_mxfp4_lora_grad(const torch::Tensor&, const torch::Tensor&,
+    const torch::Tensor&);
+torch::Tensor k31_mxfp4_dequant_fp32(const torch::Tensor& packed, const torch::Tensor& scales);
+std::variant<torch::Tensor, std::vector<torch::Tensor>> k31_mxfp4_epilogue(
+    const torch::Tensor& acc, const std::optional<torch::Tensor>& row_scale,
+    const std::optional<torch::Tensor>& col_scale, const std::optional<torch::Tensor>& delta,
+    float lora_scale, const std::optional<torch::Tensor>& out_scale_vec, float out_scale,
+    bool requant, const std::optional<torch::Tensor>& out_nonfinite_flag);
 // DSv4 attention backward helpers (csrc/cuda/attention/dsv4_attn_bwd.cu)
 void dsv4_norm_rope_backward(torch::Tensor dy, c10::optional<torch::Tensor> src_rows,
                              c10::optional<torch::Tensor> x, c10::optional<torch::Tensor> w,
@@ -837,6 +853,19 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("x"), py::arg("check_finite") = true);
     m.def("mxfp8_act_quant_ste_backward", &mxfp8_act_quant_ste_backward_cuda,
           "Straight-through estimator backward for mxfp8_act_quant (dX = dY)");
+    m.attr("k31_mxfp4_grouped_gemm_kernel_id") = py::str(k31_mxfp4_grouped_gemm_kernel_id());
+    m.def("k31_mxfp4_dequant_selected", &k31_mxfp4_dequant_selected);
+    m.def("k31_mxfp4_lora_vjp", &k31_mxfp4_lora_vjp);
+    m.def("k31_mxfp4_lora_grad", &k31_mxfp4_lora_grad);
+    m.def("k31_mxfp4_dequant_bf16", &k31_mxfp4_dequant_bf16,
+          py::arg("packed"), py::arg("scales"));
+    m.def("k31_mxfp4_dequant_fp32", &k31_mxfp4_dequant_fp32,
+          py::arg("packed"), py::arg("scales"));
+    m.def("k31_mxfp4_epilogue", &k31_mxfp4_epilogue,
+          py::arg("acc"), py::arg("row_scale") = py::none(), py::arg("col_scale") = py::none(),
+          py::arg("delta") = py::none(), py::arg("lora_scale") = 1.0f,
+          py::arg("out_scale_vec") = py::none(), py::arg("out_scale") = 1.0f,
+          py::arg("requant") = false, py::arg("out_nonfinite_flag") = py::none());
     m.def("dsv4_norm_rope_backward", &dsv4_norm_rope_backward,
           "DSv4 attention backward: (gathered) rows -> RoPE transpose -> RMSNorm backward",
           py::arg("dy"), py::arg("src_rows"), py::arg("x"), py::arg("w"), py::arg("positions"),
