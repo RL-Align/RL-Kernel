@@ -213,10 +213,19 @@ def test_single_leaf_preserves_bits(order, bits):
     combine.assert_not_called()
 
 
-def test_default_still_selects_column_fold():
-    x = torch.tensor([1e8, 1, -1e8, 1], dtype=torch.float32)
-    assert ordered.sum(x).item() == 2.0
-    assert ordered.sum(x, reduction_ordering=ReductionOrdering.INNER_TREE).item() == 0.0
+@pytest.mark.parametrize(("dtype", "magnitude"), [(torch.float32, 1e8), (torch.bfloat16, 1024)])
+def test_default_ordering(dtype, magnitude):
+    """An omitted ordering and None must select the same tree for both entry points."""
+    x = torch.tensor([[magnitude, 1, -magnitude, 1], [-0.0] * 4], dtype=dtype)
+    expected = x.new_tensor([0.0, -0.0])
+    for kwargs in (
+        {},
+        {"reduction_ordering": None},
+        {"reduction_ordering": ReductionOrdering.INNER_TREE},
+    ):
+        for result in (ordered.sum(x, 1, **kwargs), ordered.reduce(x, 1, torch.add, **kwargs)):
+            assert result.dtype == dtype and result.shape == expected.shape
+            assert torch.equal(result.view(torch.uint8), expected.view(torch.uint8))
 
 
 def test_inner_tree_caller_padding_signed_zero():

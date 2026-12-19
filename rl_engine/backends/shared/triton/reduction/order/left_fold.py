@@ -5,13 +5,15 @@
 import triton
 import triton.language as tl
 
+from rl_engine.backends.shared.triton.reduction.order._common import _reshape_result
+
 
 @triton.jit
 def _left_fold(input, axis: tl.constexpr, combine_fn: tl.constexpr):
     """Start with the first element and fold the rest of the axis from left to right."""
     RANK: tl.constexpr = len(input.shape)
     if RANK == 0 or axis is None:
-        tl.static_assert(axis is None or axis == 0 or axis == -1, "axis out of range")
+        tl.static_assert(axis is None or (axis == 0 or axis == -1), "axis out of range")
         # Triton 3.4 needs a block before it can gather from a scalar.
         values = tl.expand_dims(input, 0) if RANK == 0 else tl.reshape(input, (input.numel,))
         DIM: tl.constexpr = 0
@@ -44,4 +46,4 @@ def _left_fold(input, axis: tl.constexpr, combine_fn: tl.constexpr):
             acc = combine_fn(acc, tl.gather(terms, indices, DIM))
         for index in tl.static_range(1, GROUP):
             acc = combine_fn(acc, tl.gather(terms, indices + index, DIM))
-    return tl.reshape(acc, OUTPUT_SHAPE)
+    return _reshape_result(acc, OUTPUT_SHAPE)

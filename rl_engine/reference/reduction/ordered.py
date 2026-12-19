@@ -4,11 +4,12 @@
 
 Import ``ordered`` from ``rl_engine.reference.reduction``. To compare the two
 backends, prepare the same values, dtype and padding, then pass the same axis
-and ordering. Omitting the ordering selects ``COLUMN_FOLD_256``.
+and ordering. Omitting the ordering selects ``INNER_TREE``.
 """
 
 from torch import Tensor
 
+from rl_engine.contracts.operators.ordered_reduction import DEFAULT_ORDERING
 from rl_engine.reference.reduction import ReductionOrdering
 from rl_engine.reference.reduction.order.column_fold_256 import _column_fold_256
 from rl_engine.reference.reduction.order.combiners import Combine, add, mul
@@ -44,7 +45,7 @@ def reduce(
     Triton, supply equivalent arithmetic on the same prepared values and pass the
     same ``ReductionOrdering`` member, or ``None`` for the shared default.
     """
-    order = ReductionOrdering.COLUMN_FOLD_256 if reduction_ordering is None else reduction_ordering
+    order = DEFAULT_ORDERING if reduction_ordering is None else reduction_ordering
     implementation = _IMPLEMENTATIONS.get(order)
     if implementation is None:
         raise ValueError("unknown reduction_ordering")

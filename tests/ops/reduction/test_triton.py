@@ -15,10 +15,11 @@ if torch.cuda.is_available():
     from rl_engine.backends.shared.triton.reduction import ordered
 
     @triton.jit
-    def _fused_sum(x, out, SHAPE: tl.constexpr, AXIS: tl.constexpr, ORDER: tl.constexpr):
+    def _fused_sum(
+        x, out, SIZE: tl.constexpr, SHAPE: tl.constexpr, AXIS: tl.constexpr, ORDER: tl.constexpr
+    ):
         """Sum squared values of a computed 3-D tile along one axis or all axes."""
-        size: tl.constexpr = SHAPE[0] * SHAPE[1] * SHAPE[2]
-        tile = tl.reshape(tl.load(x + tl.arange(0, size)), SHAPE)
+        tile = tl.reshape(tl.load(x + tl.arange(0, SIZE)), SHAPE)
         result = ordered.sum(tile * tile, axis=AXIS, reduction_ordering=ORDER)
         if AXIS is None:
             tl.store(out, result)
@@ -48,6 +49,17 @@ if torch.cuda.is_available():
         tl.store(out + 1, ordered.sum(row, reduction_ordering=column))
         tl.store(out + 2, ordered.sum(row, reduction_ordering=left))
         tl.store(out + 3, ordered.sum(row, reduction_ordering=inner))
+
+    @triton.jit
+    def _default_order(x, out, ORDER: tl.constexpr):
+        """Compare omitted, None and explicit orderings in the same compiled caller."""
+        row = tl.load(x + tl.arange(0, 4))
+        tl.store(out, ordered.sum(row))
+        tl.store(out + 1, ordered.sum(row, reduction_ordering=None))
+        tl.store(out + 2, ordered.sum(row, reduction_ordering=ORDER))
+        tl.store(out + 3, ordered.reduce(row, 0, _custom_add))
+        tl.store(out + 4, ordered.reduce(row, 0, _custom_add, None))
+        tl.store(out + 5, ordered.reduce(row, 0, _custom_add, ORDER))
 
     @triton.jit
     def _single_leaf(x, out, ORDER: tl.constexpr):
@@ -111,7 +123,7 @@ def test_computed_tile_axes(order, shape, axis):
     x = torch.randn(shape, generator=torch.Generator().manual_seed(9)).to("cuda")
     expected = torch_ordered.sum(x * x, axis, order)
     actual = torch.empty_like(expected)
-    _fused_sum[(1,)](x, actual, shape, axis, order, enable_fp_fusion=False)
+    _fused_sum[(1,)](x, actual, x.numel(), shape, axis, order, enable_fp_fusion=False)
     assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
 
 
@@ -159,8 +171,31 @@ def test_inner_tree_caller_padding_signed_zero():
     assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_inner_tree_long_strided_row(dtype):
+    """Compile and run the longest stride-two row from the shared benchmark."""
+    order = torch_ordered.ReductionOrdering.INNER_TREE
+    x = torch.randn((1, 8192), generator=torch.Generator().manual_seed(41)).to("cuda", dtype)
+    row = x[:, ::2]
+    actual = triton_rows(row, reduction_ordering=order)
+    expected = torch_ordered.sum(row, -1, order)
+    assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+
+
+@pytest.mark.parametrize(("dtype", "magnitude"), [(torch.float32, 1e8), (torch.bfloat16, 1024)])
+def test_default_ordering(dtype, magnitude):
+    """Check a tree-sensitive sum and the sign of a zero result against PyTorch."""
+    order = torch_ordered.ReductionOrdering.INNER_TREE
+    for values in ([magnitude, 1, -magnitude, 1], [-0.0] * 4):
+        x = torch.tensor(values, device="cuda", dtype=dtype)
+        actual = x.new_empty(6)
+        _default_order[(1,)](x, actual, order, enable_fp_fusion=False)
+        expected = torch_ordered.sum(x, reduction_ordering=order).repeat(6)
+        assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+
+
 def test_orderings_share_one_kernel():
-    """The default retains the column fold with both alternative strategies registered."""
+    """The default matches the adjacent-pair tree alongside both alternative strategies."""
     x = torch.tensor([1e8, 1, -1e8, 1], device="cuda")
     actual = x.new_empty(4)
     _all_orders[(1,)](x, actual, enable_fp_fusion=False)
@@ -173,7 +208,7 @@ def test_orderings_share_one_kernel():
             torch_ordered.sum(x, reduction_ordering=order.INNER_TREE),
         )
     )
-    assert expected.tolist() == [2.0, 2.0, 1.0, 0.0]
+    assert expected.tolist() == [0.0, 2.0, 1.0, 0.0]
     assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
 
 

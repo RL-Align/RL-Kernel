@@ -7,7 +7,7 @@ scope and call its helpers inside ``@triton.jit``. The caller prepares the tile,
 including its dtype and masked lanes. Every lane participates. A caller
 splitting a row across programs also merges their partial results.
 
-Omitting the ordering selects ``COLUMN_FOLD_256``.
+Omitting the ordering selects ``INNER_TREE``.
 """
 
 import builtins
@@ -49,17 +49,15 @@ def reduce(
     of a two-dimensional tile. An unknown ordering triggers a static assertion.
     """
     order: tl.constexpr = (
-        contract.ReductionOrdering.COLUMN_FOLD_256
-        if reduction_ordering is None
-        else reduction_ordering
+        contract.DEFAULT_ORDERING if reduction_ordering is None else reduction_ordering
     )
-    # Referencing each JIT function here lets Triton track changes to its implementation.
-    implementations: tl.constexpr = builtins.dict()
-    implementations.setdefault(contract.ReductionOrdering.COLUMN_FOLD_256, _column_fold_256)
-    implementations.setdefault(contract.ReductionOrdering.LEFT_FOLD, _left_fold)
-    implementations.setdefault(contract.ReductionOrdering.INNER_TREE, _inner_tree)
-    # Look up the enum itself. Triton 3.4's constexpr wrapper is unhashable.
-    implementation: tl.constexpr = implementations.get(tl.constexpr(order).value)
+    # Look up the string enum before Triton wraps the dict in a constexpr.
+    # Keep the JIT functions visible here so changes invalidate the caller's cache.
+    implementation: tl.constexpr = builtins.dict(
+        COLUMN_FOLD_256=_column_fold_256,
+        LEFT_FOLD=_left_fold,
+        INNER_TREE=_inner_tree,
+    ).get(tl.constexpr(order).value)
     tl.static_assert(implementation is not None, "unknown reduction_ordering")
     return implementation(input, axis, combine_fn)
 
