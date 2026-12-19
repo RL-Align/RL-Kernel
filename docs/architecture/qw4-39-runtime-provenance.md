@@ -109,8 +109,10 @@ those seven serialized keys/types (`sp_members` is NOT a stored field; field sem
 validator-owned for raw records). `SpLayoutReadback.from_mapping(mapping, *, sp_members)`
 is the producer factory: `mapping` must have exactly the six non-digest keys (any extra key
 including `cross_rank_sha256`/`sp_members` raises `ValueError`), `sp_members` must be a
-list of ints with length == `sp_size` > 1 and valid range/structural totals/cumulative
-start/end (else `ValueError`), and it assembles the seven-key digest payload `{six fields,
+nonnegative unique ints with length == `sp_size` > 1 and valid structural
+totals/cumulative start/end (else `ValueError`); world-range/global-rank membership is
+validated only in strict against topology `groups["sp"].members`, and it assembles the
+seven-key digest payload `{six fields,
 sp_members}` and computes `cross_rank_sha256`. It has no digest input and does not inspect a
 topology; ordered-membership
 verification happens in strict: `cross_rank_sha256 == canonical_sp_layout_sha256(topology)`
@@ -123,8 +125,9 @@ and recomputed digest equality under `TOPOLOGY_SP_LAYOUT` (any tampered layout/m
 digest mismatch emits `TOPOLOGY_SP_LAYOUT`). `sp_layout` must be non-None iff
 `groups["sp"].size > 1`: non-None at SP size 1 (including explicit size-1 groups) and None
 at SP>1 both emit `TOPOLOGY_SP_LAYOUT`. A
-qw4-33 `UlyssesSPTopology` producer adapter (gated until QW4-33 lands) must convert its
-`local_tokens`/`token_range`/`to_dict`/`cross_rank_dict` vocabulary into these six fields
+proposed QW4-33 producer adapter (gated until QW4-33 lands; `UlyssesSPTopology` and its
+`local_tokens`/`token_range`/`to_dict`/`cross_rank_dict` names are provisional coordination
+vocabulary, not an API present on base) must convert that vocabulary into these six fields
 and pass topology `sp_members`; exact QW4-33 key mapping is confirmed at that merge gate and
 tests use the canonical mapping fixture. This records and verifies the observed token-shard
 layout (including unequal/zero shards) and rejects missing/inconsistent/tampered layouts
@@ -207,16 +210,20 @@ Partial replication supported: any divisor `R | G`, `S=G//R`, `full_heads % S ==
 `shard_index = linear_rank // R` (contiguous replica groups); expected
 `local_head_ids == range(shard_index*local_heads, (shard_index+1)*local_heads)`; record must
 match (wrong order/IDs/axis rejected). Cross-head alignment is required:
-- QSA: for every local query head `q`, its global GQA KV group `q // (16 // 2) = q // 8` must
-  be present in `kv_heads.local_head_ids`; extra replicated KV heads are allowed only when
-  `kv_heads.replication_factor == G` (full KV replication). This rejects unaligned cyclic
-  partial KV replication (rank 1 owning q4-7/group0 with KV head1) and misaligned shard
-  orders; the cyclic TP4/KV2 case is a negative test.
-- GDN: formal local key/value coverage predicate: `local_value_heads == (HV/H) *
-  local_key_heads == 2 * local_key_heads`, every local value head `v` has its global key
-  group `v // (32 // 16) = v // 2` in `key_heads.local_head_ids`, and every local key head
-  `k` has both paired value heads `2k` and `2k+1` in `value_heads.local_head_ids` (no
-  unused key heads). Reject partial/inconsistent local groups.
+- QSA: in all alignment predicates `q`/`v`/`k` denote **global head IDs** taken from the
+  respective `local_head_ids` tuple (not local positional indices), so rank>0 shards are
+  checked correctly. For every local query head `q`, its global GQA KV group
+  `q // (16 // 2) = q // 8` must be present in `kv_heads.local_head_ids`; extra replicated KV
+  heads are allowed only when `kv_heads.replication_factor == G` (full KV replication). This
+  rejects unaligned cyclic partial KV replication (rank 1 owning q4-7/group0 with KV head1)
+  and misaligned shard orders; the cyclic TP4/KV2 case is a negative test; rank>0 TP4/KV2
+  partial-shard alignment is positive-tested.
+- GDN: formal local key/value coverage predicate uses global head IDs from
+  `local_head_ids`: `local_value_heads == (HV/H) * local_key_heads == 2 *
+  local_key_heads`, every local value head `v` has its global key group
+  `v // (32 // 16) = v // 2` in `key_heads.local_head_ids`, and every local key head `k`
+  has both paired value heads `2k` and `2k+1` in `value_heads.local_head_ids` (no unused key
+  heads). Reject partial/inconsistent local groups; rank>0 TP alignment is positive-tested.
 - SP indexer gate: until QW4-22/23/33 qualify SP for the QSA indexer, strict rejects SP head
   sharding for `indexer_query_heads`/`indexer_kv_heads` when `topology.groups["sp"].size > 1`
   (they must be fully replicated, `R == G`, with `PROFILE_UNSUPPORTED_V1` if sharded).
@@ -232,7 +239,8 @@ group permutations `{q_k_v, q_v_k, k_q_v, k_v_q, v_q_k, v_k_q}`; unknown/grouped
 orders fail construction/from_dict). Readback records any of the six permutations; v1 strict
 supports only `q_k_v` and emits `PROFILE_UNSUPPORTED_V1` for other permutations (explicit
 owner-confirmed QW4-14/33 limitation until local channel mapping against QW4-33
-`GDNHeadSlicing.local_channel_ranges` is implemented; not a silent schema extension),
+proposed QW4-33 `GDNHeadSlicing.local_channel_ranges` (provisional name to be confirmed at
+the QW4-33 merge gate) is implemented; not a silent schema extension),
 `recurrent_layout` (`v_major`/`k_major`, explicit attestation).
 
 Geometry derived from `spec.OFFICIAL_FINGERPRINT` (`H=16,HV=32,K=V=128,W=4,history=3`) and
@@ -659,7 +667,14 @@ Entry fields: `requested_backend`, `actual_backend`, `platform`, `kernel_id`, `s
   path is never accepted as a production identity. Production wrappers must report canonical
   wrapper IDs plus explicit flags/core evidence, never raw Python module/class paths or
   reference-named packages. `torch_distributed_balanced_tree` is reference/diagnostic, not
-  production. Production flags from capability `implementation_kind`:
+  production. Repo-approved-route note: the existing WS2 selected-logprob backend
+  `pytorch-vocab-parallel-logp-ws2` (used by vLLM/Megatron/Vime wrappers and accepted by
+  existing `FrameworkOperatorIntegration.assert_strict_ready` prefix matching) matches the
+  `pytorch-` reference rule and remains reference-like under QW4-39; strict rejects it
+  (catalog/policy/reference codes) until QW4-48/50/53 and integration owners publish a
+  production wrapper identity (for example `rlkernel.linear_logp.bitwise.v1` or production
+  vocab-parallel IDs) or explicitly confirm an exact owner-approved alias; v1 adds no
+  implicit alias exemption. Production flags from capability `implementation_kind`:
   production->(True,False), reference->(False,True), deterministic->(False,False); callers
   may not contradict; explicit flags required without capability/plan evidence;
   reference/placeholder IDs never production-ready. Precedence: a reference-like ID always
@@ -800,7 +815,8 @@ Split policy (`SplitPolicyReadback`: `split_kind`, `requested_mode`, `requested_
   `boundaries=None`, `total_units=None`, `source=None`, `merge_order=None`, `downcast_at=None`,
   and `split.plan_backend` aux key absent (presence emits `OPERATOR_SPLIT_KIND_MISMATCH`).
   The only split-plan aux key is `split.plan_backend`; source is carried solely in
-  `split_policy.source` (no duplicate `split.plan_source` aux key).
+  `split_policy.source`. Strict rejects any serialized `split.*` auxiliary key other than
+  `split.plan_backend` (including `split.plan_source`) with `OPERATOR_SPLIT_MISMATCH`.
 - Strict requires `requested_mode` observed (disabled/fixed/auto; None emits
   `OPERATOR_SPLIT_REQUESTED_MISSING`/is parsed by the permissive constructor per §2.11),
   `requested_split_size` positive iff fixed else None; `actual_mode` non-None (None emits
@@ -1062,7 +1078,9 @@ a scope outside the role's catalog scope raises. Field sourcing is explicit per 
     `runtime_platform` and nested `execution.runtime_platform`; requested explicit or
     recorded provenance `requested_backend` (never overwritten). Target extraction paths
     are top-level `target`, `execution.target`, `execution.provider_target`,
-    `provider.target`, and `linear_logp.target`; all present string values must agree and
+    `provider.target`, `linear_logp.target`, `semantic_instance.target`, and
+    `execution.semantic_instance.target` (the semantic_instance target is extracted before
+    semantic_instance hashing on flatten); all present string values must agree and
     equal explicit keyword-only `target` when supplied, otherwise `ValueError`; the agreed
     value is recorded as aux `dispatch.target` (absent if no source value and explicit
     target None). Strict cross-checks all route-target aux keys (exact `dispatch.target`,
@@ -1142,19 +1160,36 @@ a scope outside the role's catalog scope raises. Field sourcing is explicit per 
     `vime.execution.role`, `vime.request.tp_world_size`,
     `vime.num_vocab_tiles`, `vime.cp_row_ownership.layout`; ProviderResult/LinearLogpResult
     dataclass field `contract_id` is outside `.provenance` and is not flattened unless
-    caller passes it explicitly as auxiliary evidence).
+    caller passes it explicitly as auxiliary evidence). The strict linear `_provider_impl`
+    branch in `integrations/orchestrators/vime/providers/linear_logp_provider.py` builds
+    provenance from `linear_logp.provenance` plus `execution`/`request` and may lack
+    top-level `capability`/`contract`/`interface`/`provider`; it matches none of the
+    inference rules and requires explicit `provenance_source="vime"` (flattened under
+    `vime.*`).
     Any flattened-path collision (with another flattened path or caller aux) raises
     `ValueError`; unsupported Python types raise `ValueError`.
   - Platform/phase attestation paths are pinned for framework provenance. Platform:
     top-level `platform`/`runtime_platform` and nested `execution.runtime_platform` when
     present are all compared to explicit `platform`; any mismatch raises `ValueError`/emits
-    `OPERATOR_PLATFORM_MISMATCH`. Phase paths (each top-level or under `execution.`):
-    `attention_phase`, `mode` (decode only), `prefill_request_count`,
-    `decode_request_count`, `chunked_prefill_attested`, `framework_layout`,
-    `captured_attention_phases`; include `attention_mode` top-level/`execution`/
-    `execution.operator` (FlashInfer/vIME provider) in phase marker paths and map exact
-    values `prefill`/`decode`/`chunked_prefill` only (unknown/ambiguous raises). PCP
-    detection: `framework_layout=="vllm_pcp_interleaved_kv"`
+    `OPERATOR_PLATFORM_MISMATCH`. Phase-attestation rules are pinned for
+    framework-provenance payloads and apply when
+    `operator_backend_from_dispatch_provenance` or
+    `operator_backend_from_operator_readback` extracts source provenance; non-framework
+    adapters (`operator_backend_from_gemm_backend`,
+    `operator_backend_from_attention_plan`, `operator_backend_from_semantic_instance`) and
+    direct entries use explicit `phase_scope`/selector rules only and neither inspect nor
+    fabricate phase-attestation aux keys.
+    Scalar phase markers (each top-level or under `execution.`; `attention_mode` also under
+    `execution.operator`): `attention_phase`, `attention_mode`, `mode` (decode only),
+    `prefill_request_count`, `decode_request_count`, `chunked_prefill_attested`,
+    `captured_attention_phases`; map exact values `prefill`/`decode`/`chunked_prefill` only
+    (unknown/ambiguous/mixed raises; `attention_mode` maps to
+    `dispatch.attention_phase=p`). `framework_layout` is a layout/PCP indicator, not a scalar
+    phase marker: real values include `vllm_paged_kv`, `vllm_dense_qkv_prefill`,
+    `vllm_tensor_parallel`, `megatron_sbh_zigzag_cp`, `megatron_thd_packed_zigzag_cp`; only
+    `vllm_pcp_interleaved_kv` is a phase-relevant PCP trigger, while other layout strings are
+    recorded and are never phase errors, and phase-agnostic entries do not reject
+    `framework_layout`. PCP detection: `framework_layout=="vllm_pcp_interleaved_kv"`
     or `attention_phase=="pcp"` or `"pcp"` in `captured_attention_phases`; PCP provenance
     requires an explicit inner `attention_phase` in `{"decode","prefill","chunked_prefill"}`
     matching phase_scope plus nested PCP metadata, else raises `ValueError` (mixed
@@ -1163,37 +1198,39 @@ a scope outside the role's catalog scope raises. Field sourcing is explicit per 
     `execution.cp_rank` int in `[0,cp_world_size)`, `execution.kv_storage=="token_sharded"`,
     `execution.attention_queries=="disjoint_cp_partitions"`,
     `execution.attention_merge=="rank_ordered_output_gather_no_reduction"`; missing/conflict
-    raises `ValueError`. Phase-scoped entries (`phase_scope="phase:<p>"`; phase-suffixed
-    `all` forbidden) require explicit `attention_phase == p` (or `mode=="decode"` for
-    decode), or explicit `attention_mode == p` (FlashInfer/VIME providers emit
-    `attention_mode`; it maps to `dispatch.attention_phase=p`); PCP inner phase still requires
-    explicit `attention_phase`; prefill/chunked also require `chunked_prefill_attested`
-    `"false"`/`"true"` matching `prefill`/`chunked_prefill`. Adapter records attestation in aux
+    raises `ValueError`. Phase-scoped framework-provenance entries (`phase_scope="phase:<p>"`;
+    phase-suffixed `all` forbidden) require explicit `attention_phase == p` (or
+    `mode=="decode"` for decode), or explicit `attention_mode == p` (FlashInfer/VIME
+    providers emit `attention_mode`; it maps to `dispatch.attention_phase=p`); PCP inner
+    phase still requires explicit `attention_phase`; prefill/chunked also require
+    `chunked_prefill_attested` `"false"`/`"true"` matching `prefill`/`chunked_prefill`.
+    Framework-provenance adapters (`operator_backend_from_dispatch_provenance` and
+    `operator_backend_from_operator_readback`) record attestation in aux
     `dispatch.attention_phase` and `dispatch.chunked_prefill_attested` (for prefill/chunked),
-    plus `dispatch.pcp_*` keys when PCP. Only the dispatch adapter records these
-    `dispatch.phase_attestation` aux keys; `operator_backend_from_operator_readback`,
-    `operator_backend_from_gemm_backend`, `operator_backend_from_attention_plan`,
-    `operator_backend_from_semantic_instance`, and direct entries do not fabricate them and
-    are accepted on explicit `phase_scope` without them. Strict validator re-checks the aux
-    attestation only on entries that carry `dispatch.attention_phase`,
-    `dispatch.chunked_prefill_attested`, or `dispatch.provenance_source`: for those entries
-    phase-scoped values must match `phase_scope` (and chunked attestation), and
-    phase-agnostic entries must carry none. Entries without those dispatch keys are not
-    required to have phase aux. Missing/ambiguous
+    plus `dispatch.pcp_*` keys when PCP. Non-framework adapters and direct entries do not
+    fabricate these keys and are accepted on explicit `phase_scope` without them.
+    Strict validator re-checks aux attestation only on entries carrying
+    `dispatch.attention_phase`, `dispatch.chunked_prefill_attested`, `dispatch.pcp_*`, or
+    `dispatch.provenance_source`: for those entries phase-scoped values must match
+    `phase_scope` (and chunked attestation); phase-agnostic entries may carry
+    `dispatch.provenance_source` but must carry none of `dispatch.attention_phase`,
+    `dispatch.chunked_prefill_attested`, or `dispatch.pcp_*`. Entries without those dispatch
+    phase keys are not required to have phase aux. Missing/ambiguous
     marker, `mode/attention_phase/attention_mode="mixed"`, both
     `prefill_request_count>0` and `decode_request_count>0`, `decode` with
     `prefill_request_count>0`, `prefill`/`chunked_prefill` with `decode_request_count>0`,
     or `captured_attention_phases` with multiple phases and no matching explicit inner
-    phase raises `ValueError`. Non-suffixed `phase_scope="all"`
-    entries require phase-agnostic provenance: they reject mixed/pcp-without-inner/unknown
-    markers and raise if single-phase attestation markers (`attention_phase`, `mode`,
-    `prefill_request_count`, `decode_request_count`, `chunked_prefill_attested`, per-phase
-    `captured_attention_phases`) are present, directing callers to emit
-    `@phase` entries instead. Current vLLM/Megatron provenance exposes
-    `attention_phase`/`prefill_request_count` only on some ROCm paths; dense/non-ROCm and
-    `pcp` payloads lack complete phase attestation and/or nested execution backend evidence,
-    so those shapes fail closed for phase-scoped entries until QW4-34/48/50 expose complete
-    markers and backend fields.
+    phase raises `ValueError`. Non-suffixed `phase_scope="all"` entries built from
+    framework provenance require phase-agnostic provenance: they reject
+    mixed/pcp-without-inner/unknown markers and raise if single-phase attestation markers
+    (`attention_phase`, `attention_mode`, `mode`, `prefill_request_count`,
+    `decode_request_count`, `chunked_prefill_attested`, per-phase/single-phase
+    `captured_attention_phases`) are present, directing callers to emit `@phase` entries
+    instead; `framework_layout` is not a phase marker and is not rejected here. Current
+    vLLM/Megatron provenance exposes `attention_phase`/`prefill_request_count` only on some
+    ROCm paths; dense/non-ROCm and `pcp` payloads lack complete phase attestation and/or
+    nested execution backend evidence, so those shapes fail closed for phase-scoped entries
+    until QW4-34/48/50 expose complete markers and backend fields.
 - `operator_backend_from_operator_readback(readback, *, role, layer_scope, phase_scope,
   platform, kernel_id, schedule_id, accumulator_dtype, split_policy, requested_backend,
   production_ready=None, reference_only=None, readback_domain=None,
@@ -1213,9 +1250,12 @@ a scope outside the role's catalog scope raises. Field sourcing is explicit per 
   scan over provenance;
   reasons extracted from nested `fallback_reason`/`fallback_reasons`, `prior_rejections`,
   or explicit `fallback_reason` (a non-empty explicit reason sets fallback true even when
-  nested scan is false; if fallback true and no reason, raise `ValueError`). The adapter runs
-  the shared target extractor over provenance and requires any extracted target to equal
-  `readback.target`, else `ValueError`. Provenance flattened by the shared scalar-only rules under
+  nested scan is false; `prior_rejections` contributes to `fallback_reasons` only when
+  fallback is true and otherwise only populates entry `prior_rejections` (sorted unique);
+  if fallback true and no reason, raise `ValueError`). The adapter runs the shared target
+  extractor (including `semantic_instance.target`) over provenance and requires any
+  extracted target to equal `readback.target`, else `ValueError`. Provenance flattened by
+  the shared scalar-only rules under
   `operator_readback.provenance.*` with hash rules for structured subfields.
   Route metadata recorded in aux (`operator_readback.implementation`,
   `.framework`, `.target`, `.module`, `.case_id`, `.execution_mode`, `.backend_id`); QW4-39
@@ -1485,7 +1525,16 @@ Public interface names/shapes (pinned):
   str, entry: Qwen4OperatorEntry)`, `Qwen4ProvenanceVerdict(passed, complete,
   fallback_free, issues: tuple[RuntimeProvenanceIssue, ...])`, issue-code constants,
   `QWEN4_QUALIFIED_OPERATOR_IDS`, `QWEN4_QUALIFIED_SPLIT_PLAN_BACKENDS`,
-  `ATEN_PROVIDER_POLICY`, operator adapters, geometry/catalog helpers.
+  `QWEN4_KV_FP4_RECIPE_ID` (proposal constant), `QWEN4_OPERATOR_PROVENANCE_SCHEMA`,
+  `ATEN_PROVIDER_POLICY`, `QualifiedOperatorIdentity`, `ATenProviderIdentity`,
+  `operator_backend_from_dispatch_provenance(provenance, *, ...)`,
+  `operator_backend_from_operator_readback(readback, *, ...)`,
+  `operator_backend_from_gemm_backend(*, ...)`,
+  `operator_backend_from_attention_plan(plan: SplitKVExecutionPlan, *, ...)` (plan
+  positional-or-keyword, all following arguments keyword-only; duck-typed plan attributes
+  per §2.8), `operator_backend_from_semantic_instance(resolution, instance, *, ...)`
+  (positional-or-keyword objects, following args keyword-only),
+  `aggregate_role_readbacks(role, entries, *, observed_phases)`, geometry/catalog helpers.
 - `from_dict`/`from_json` live on `Qwen4RuntimeProvenance`; component classes expose
   `to_dict`/`from_dict` exact-key parsers and validate derived summaries.
 
@@ -1559,8 +1608,9 @@ Strict rule-to-issue mapping (implementation/tests follow this table):
   intervals/coverage -> `OPERATOR_SPLIT_BOUNDARIES`; downcast -> `OPERATOR_SPLIT_DOWNCAST`;
   split fallback -> `OPERATOR_FALLBACK`. Source syntax/classifier, split-plan
   forbidden/not-qualified backend under populated allowlist, requested/actual size/mode
-  mismatch without split fallback, and serialized split/entry fallback propagation
-  disagreement -> `OPERATOR_SPLIT_MISMATCH`; empty split-plan backend
+  mismatch without split fallback, forbidden `split.*` auxiliary keys other than
+  `split.plan_backend` (including `split.plan_source`), and serialized split/entry fallback
+  propagation disagreement -> `OPERATOR_SPLIT_MISMATCH`; empty split-plan backend
   allowlist for a non-none non-fallback plan -> `PROFILE_UNSUPPORTED_V1`; active `kv_tokens`
   at CP>1 or SP>1 -> `PROFILE_UNSUPPORTED_V1` (plan-set/SP split evidence deferred).
   Adapter construction failures (including caller/plan `expected_fallback` disagreement,
@@ -1647,7 +1697,10 @@ fixture is the normative strict-positive schema test; no abbreviated example is 
   deferred collective hook/tracker ownership and `SplitKVRuntimePlanSet` split-plan digest
   follow-up require owner confirmation before implementation;
   QW4-48/50/53 producers of `auxiliary_evidence["logp.fused_lm_head"]` (`"true"`/`"false"`)
-  on every logp entry (strict fails closed if absent); QW4-21/22/23/24/25 and all other
+  on every logp entry (strict fails closed if absent), and QW4-48/50/53/integration owners
+  to publish production wrapper identities (or confirm an exact owner-approved alias) for
+  logp readbacks currently carrying reference-named `pytorch-vocab-parallel-logp-ws2`
+  (strict fails closed as reference-like until then); QW4-21/22/23/24/25 and all other
   operator row owners to populate `QWEN4_QUALIFIED_OPERATOR_IDS` for every required role
   (default base catalog only `ple.hash`; unpublished roles fail strict closed) including
   platform/required_aux; QW4-10/11/35 confirmation of `ple.hash` ATen provider identity
@@ -1847,7 +1900,13 @@ CPU-only (`tests/runtime/test_qwen4_provenance.py`, `tests/runtime/test_provenan
      aux scalar-only nested rejection; adapter `OperatorReadbackRecord(operator_key,
      entry)` return contract and missing-required-arg ValueError; placeholder deny-token
      handling incl. requested policy auto exemption; fallback token detection; reference
-     names `torch_distributed_balanced_tree` rejected production.
+     names `torch_distributed_balanced_tree` and `pytorch-vocab-parallel-logp-ws2`
+     rejected production; semantic_instance.target extraction/agreement in dispatch and
+     operator_readback; non-fallback `prior_rejections` populates only entry
+     prior_rejections and not fallback_reasons; Vime linear `_provider_impl` provenance
+     requires explicit provenance_source=vime; split.* aux keys other than
+     split.plan_backend (incl. split.plan_source) rejected; attention_mode phase-agnostic
+     negative; rank>0 TP4/KV2 QSA and GDN global-head alignment positive tests.
    - adapter edge rules: semantic registry concrete implementation paths without deny
      tokens (`rl_engine.ops.ffn.qwen3.Qwen3FFNOp`) do not force reference (explicit flags
      required) while pytorch/native/reference paths force reference/contradiction; semantic

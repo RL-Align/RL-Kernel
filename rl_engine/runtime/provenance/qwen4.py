@@ -3155,13 +3155,14 @@ def _validate_split_policy(
             f"{base}.actual_mode",
             "auto split mode is rejected in strict mode",
         )
-    if "split.plan_source" in aux:
-        _add_issue(
-            issues,
-            OPERATOR_SPLIT_MISMATCH,
-            f"{op_path}.auxiliary_evidence.split.plan_source",
-            "split.plan_source auxiliary key is forbidden; use split_policy.source",
-        )
+    for aux_key in sorted(aux):
+        if aux_key.startswith("split.") and aux_key != "split.plan_backend":
+            _add_issue(
+                issues,
+                OPERATOR_SPLIT_MISMATCH,
+                f"{op_path}.auxiliary_evidence.{aux_key}",
+                "only split.plan_backend auxiliary key is allowed; use split_policy.source",
+            )
     if kind == "none":
         disabled_ok = (
             sp.requested_mode == "disabled"
@@ -4257,7 +4258,7 @@ def _validate_operator_entry(
             "dispatch.attention_phase",
             "dispatch.chunked_prefill_attested",
         )
-    )
+    ) or any(key.startswith("dispatch.pcp_") for key in aux)
     if dispatch_attested:
         if entry.phase_scope.startswith("phase:"):
             expected_phase = entry.phase_scope[len("phase:") :]
@@ -5044,6 +5045,8 @@ def _extract_dispatch_target(
         "execution.provider_target",
         "provider.target",
         "linear_logp.target",
+        "semantic_instance.target",
+        "execution.semantic_instance.target",
     )
     for path in paths:
         cur: Any = provenance

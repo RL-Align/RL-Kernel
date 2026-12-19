@@ -2509,3 +2509,225 @@ def test_live_cpu_under_cuda_meta_and_gpu_table_negatives(fixture_catalog, fixtu
     assert q4.PLE_PLACEMENT_MISMATCH in _codes(
         q4.validate_qwen4_runtime_provenance(bad, allow_metadata_only=True)
     )
+
+
+def test_round28_semantic_target_fallback_prior_and_vime_linear(fixture_catalog, fixture_prov):
+    # Dispatch/operator-readback extract semantic_instance.target real shape.
+    base = fixture_prov.operators["gemm"]
+    payload = {
+        "requested_backend": "auto",
+        "actual_backend": base.actual_backend,
+        "platform": "cuda",
+        "fallback": False,
+        "capability": {
+            "backend_id": base.actual_backend,
+            "implementation_kind": "production",
+        },
+        "contract": {},
+        "semantic_instance": {"target": "training"},
+    }
+    record = q4.operator_backend_from_dispatch_provenance(
+        payload,
+        role="gemm",
+        layer_scope="all_layers",
+        phase_scope="all",
+        platform="cuda",
+        kernel_id=base.kernel_id,
+        schedule_id=base.schedule_id,
+        accumulator_dtype="float32",
+        split_policy=_disabled_split(),
+        provenance_source="registry",
+    )
+    assert record.entry.auxiliary_evidence["dispatch.target"] == "training"
+
+    readback = SimpleNamespace(
+        framework="vime",
+        target="training",
+        module="m",
+        case_id="c",
+        implementation="rl_kernel",
+        backend_id=base.actual_backend,
+        call_count=1,
+        execution_mode="eager",
+        provenance={
+            "platform": "cuda",
+            "execution": {"actual_backend": base.actual_backend},
+            "semantic_instance": {"target": "rollout"},
+            "fallback": False,
+            "prior_rejections": ["skipped by requested policy"],
+        },
+    )
+    with pytest.raises(ValueError):
+        q4.operator_backend_from_operator_readback(
+            readback,
+            role="gemm",
+            layer_scope="all_layers",
+            phase_scope="all",
+            platform="cuda",
+            kernel_id=base.kernel_id,
+            schedule_id=base.schedule_id,
+            accumulator_dtype="float32",
+            split_policy=_disabled_split(),
+            requested_backend=base.actual_backend,
+            production_ready=True,
+            reference_only=False,
+        )
+    # Non-fallback prior_rejections do not populate fallback_reasons.
+    readback_ok = SimpleNamespace(
+        **{
+            **vars(readback),
+            "provenance": {
+                "platform": "cuda",
+                "execution": {"actual_backend": base.actual_backend},
+                "semantic_instance": {"target": "training"},
+                "fallback": False,
+                "prior_rejections": ["skipped by requested policy"],
+            },
+        }
+    )
+    ok_record = q4.operator_backend_from_operator_readback(
+        readback_ok,
+        role="gemm",
+        layer_scope="all_layers",
+        phase_scope="all",
+        platform="cuda",
+        kernel_id=base.kernel_id,
+        schedule_id=base.schedule_id,
+        accumulator_dtype="float32",
+        split_policy=_disabled_split(),
+        requested_backend=base.actual_backend,
+        production_ready=True,
+        reference_only=False,
+    )
+    assert ok_record.entry.fallback is False
+    assert ok_record.entry.fallback_reasons == ()
+    assert ok_record.entry.prior_rejections == ("skipped by requested policy",)
+
+    # Vime linear-provider branch provenance matches no inference rule and
+    # requires explicit provenance_source='vime'.
+    linear_payload = {
+        "actual_backend": base.actual_backend,
+        "target": "training",
+        "runtime_platform": "cuda",
+        "fallback": False,
+        "execution": {"role": "vime_training_linear_logp"},
+        "request": {"tp_world_size": 1},
+    }
+    with pytest.raises(ValueError):
+        q4.operator_backend_from_dispatch_provenance(
+            linear_payload,
+            role="logp",
+            layer_scope="output",
+            phase_scope="all",
+            platform="cuda",
+            kernel_id="kernel.logp.v1",
+            schedule_id="schedule.logp.v1",
+            accumulator_dtype="float32",
+            split_policy=_disabled_split(),
+            requested_backend="auto",
+            production_ready=True,
+            reference_only=False,
+            auxiliary_evidence={"logp.fused_lm_head": "false"},
+        )
+    linear_record = q4.operator_backend_from_dispatch_provenance(
+        linear_payload,
+        role="logp",
+        layer_scope="output",
+        phase_scope="all",
+        platform="cuda",
+        kernel_id="kernel.logp.v1",
+        schedule_id="schedule.logp.v1",
+        accumulator_dtype="float32",
+        split_policy=_disabled_split(),
+        provenance_source="vime",
+        requested_backend="auto",
+        production_ready=True,
+        reference_only=False,
+        auxiliary_evidence={"logp.fused_lm_head": "false"},
+    )
+    assert linear_record.entry.auxiliary_evidence["vime.execution.role"] == (
+        "vime_training_linear_logp"
+    )
+
+    # Existing reference-named logp backend stays reference-like/fail-closed.
+    key = "logp"
+    logp_entry = fixture_prov.operators[key]
+    bad_logp = replace(
+        logp_entry,
+        actual_backend="pytorch-vocab-parallel-logp-ws2",
+        requested_backend="pytorch-vocab-parallel-logp-ws2",
+    )
+    codes = _codes(
+        q4.validate_qwen4_runtime_provenance(
+            _set_entry(fixture_prov, key, bad_logp), allow_metadata_only=True
+        )
+    )
+    assert q4.OPERATOR_REFERENCE_ONLY in codes
+
+    # Forbidden split.* aux keys other than split.plan_backend are rejected.
+    entry = fixture_prov.operators["gemm"]
+    aux = dict(entry.auxiliary_evidence)
+    aux["split.plan_source"] = "contract_exact"
+    codes = _codes(
+        q4.validate_qwen4_runtime_provenance(
+            _set_entry(fixture_prov, "gemm", replace(entry, auxiliary_evidence=aux)),
+            allow_metadata_only=True,
+        )
+    )
+    assert q4.OPERATOR_SPLIT_MISMATCH in codes
+
+    # attention_mode single-phase marker on a phase-agnostic entry raises.
+    with pytest.raises(ValueError):
+        q4._extract_phase_attestation({"attention_mode": "decode"}, phase_scope="all")
+
+
+def test_rank2_tp_head_alignment_uses_global_ids():
+    axes = {axis: rb.TopologyAxisReadback(1, 0, "none", ()) for axis in rb.TOPOLOGY_AXES}
+    axes["tp"] = rb.TopologyAxisReadback(4, 2, "nccl", (0, 1, 2, 3))
+    topology = _topology(world_size=4, rank=2, initialized=True, axes=axes)
+    gdn_layer = q4.GDNLayerReadback(
+        layer_id=0,
+        layer_type="gdn",
+        key_heads=_head(16, 4, axis="tp", ids=(8, 9, 10, 11)),
+        value_heads=_head(32, 8, axis="tp", ids=tuple(range(16, 24))),
+        slots=1,
+        active_slots=(0,),
+        conv_state=_meta((1, 2048, 3)),
+        recurrent_state=_meta((1, 8, 128, 128)),
+        conv_layout="dim_first",
+        conv_channel_order="q_k_v",
+        recurrent_layout="v_major",
+    )
+    issues: list[q4.RuntimeProvenanceIssue] = []
+    q4._validate_gdn_cache(q4.GDNCacheReadback.from_layers((gdn_layer,)), topology, issues)
+    assert q4.HEAD_SHARDING_MISMATCH not in {issue.code for issue in issues}
+
+    qsa_layer = q4.QSALayerReadback(
+        layer_id=3,
+        layer_type="qsa",
+        query_heads=_head(16, 4, axis="tp", ids=(8, 9, 10, 11)),
+        kv_heads=_head(2, 1, axis="tp", replication=2, ids=(1,)),
+        indexer_query_heads=_head(4, 1, axis="tp", ids=(2,)),
+        indexer_kv_heads=_head(1, 1, axis="tp", replication=4, ids=(0,)),
+        kv_cache_dtype="bfloat16",
+        kv_cache_layout="paged_bf16_kv",
+        kv_axis_order="pages_page_kvheads_head",
+        indexer_cache_dtype="bfloat16",
+        indexer_cache_layout="paged_compressed_block_bfloat16",
+        indexer_quant_rounding_id=None,
+        indexer_scale_dtype=None,
+        indexer_scale_group_size=None,
+        quant_scale_rounding_id=None,
+        scale_dtype=None,
+        scale_group_size=None,
+        page_size=4,
+        num_pages=2,
+        used_pages=1,
+        kv_tensors=(_meta((2, 4, 1, 256)), _meta((2, 4, 1, 256))),
+        kv_packed=None,
+        kv_scales=None,
+        indexer_cache=_meta((2, 1, 128)),
+    )
+    issues = []
+    q4._validate_qsa_cache(q4.QSACacheReadback.from_layers((qsa_layer,)), topology, issues)
+    assert q4.HEAD_SHARDING_MISMATCH not in {issue.code for issue in issues}
