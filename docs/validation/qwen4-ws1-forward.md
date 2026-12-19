@@ -1,0 +1,129 @@
+# QW4-29 forward-chain diagnostics
+
+[Issue #923](https://github.com/RL-Align/RL-Kernel/issues/923) asks where two
+teacher-forced Qwen4 text passes first diverge. A changed activation can round
+away at the next residual addition. Final logits alone cannot locate that change.
+
+## Collect one pass
+
+Use the same checkpoint, tokens, positions, masks, precision profile and replay
+decisions for both runs. Save provider revisions and the input manifest alongside
+each trace. A QW4-02 header alone cannot verify token identity.
+
+The model adapter calls `record_activation` at the producing operator, before
+scratch buffers are reused. Pass the [QW4-02 module](https://github.com/RL-Align/RL-Kernel/pull/1002)
+as `api`. It owns tensor hashing, schema checks and serialization. This also lets
+the validator run against a pinned version while the trace PR is in review.
+
+```python
+from rl_engine.validation.models.qwen4_ws1_forward_chain import record_activation
+
+# provider_metadata comes from the execution being observed. It includes
+# the actual kernel ID, backend, weight digest and scheduling information.
+records.append(
+    record_activation(
+        api,
+        ple_residual,
+        layer_index=1,
+        layer_type="ple",
+        sublayer="ple_conv",
+        hc_stream=None,
+        tensor_role="output",
+        ple_conv_state_hash=api.hash_tensor(outgoing_history),
+        **provider_metadata,
+    )
+)
+```
+
+Use physical, zero-based backbone indices. At QW4-02 revision `a82b5b21`,
+the PLE record alone uses configuration ID 2 for `layers.1.ple`. Its visit
+still occurs before the second layer's first HC. Keep this convention in
+`_trace_id` if the upstream schema changes. Never sort traces by layer ID.
+
+For each run, use `forward_boundaries(depth)` to inspect the required order.
+These combined observations have `tensor_role="output"` and `hc_stream=None`.
+
+1. Capture the token embedding.
+2. At the configured PLE layer, capture the residual and outgoing convolution
+   history before attention.
+3. For every layer, capture HC before attention, the GDN or QSA output
+   projection, HC before MoE, and the combined MoE output. Keep both HC visits
+   even when their keys are identical.
+4. Capture the LM head at the final backbone index.
+
+This gives 19 required records for the four-layer fixture and 163 for the
+40-layer chain. Include finer observations in execution order on both sides
+to localize changes within an operator. Preserve available GDN state, selected
+QSA blocks, KV scales and route replay digests. Missing state cannot be
+reconstructed from an activation hash.
+
+## Compare revisions
+
+```python
+from rl_engine.validation.models.qwen4_ws1_forward_chain import compare_forward_chains
+
+reference = api.OperatorTrace.from_json(saved_trace)
+candidate = api.OperatorTrace(header, tuple(records))
+difference = compare_forward_chains(reference, candidate, depth=4)
+```
+
+Keep the original reference while testing a changed provider. First reproduce
+the four-layer case, then repeat with `depth=40`. Report the visit index, key,
+expected value and actual value. A fallback or backend substitution raises
+`ValueError` even if it happened on both sides.
+
+| Result | Investigate |
+| --- | --- |
+| `input` | The captured prompt IDs differ. Replay the same sequence before comparing operators. |
+| `interface` | Missing, reordered or renamed observations, or a missing state field. Verify the adapter against the provider. |
+| `provenance` | Checkpoint, weights, numerical profile or execution metadata. A kernel rename alone remains visible but does not mask a later tensor change. |
+| `state` | The first differing cache, routing, selection or scale digest. Inspect that state before investigating later outputs. |
+| `tensor` | QW4-02 hashes cover dtype, shape and bits. Check the first two before attributing the change to arithmetic. |
+| `None` | All required boundaries and supplied observations agree for these inputs. |
+
+An observation identifies the first visible difference. To find its cause,
+replay that operator on identical inputs and capture intermediate tensors.
+A matching pair of reduced traces is insufficient evidence for real-checkpoint
+parity, CUDA qualification or QW4-53 selected-token logprob acceptance.
+
+## Capture a VeOmni text pass
+
+For a single unpadded, unsharded sequence, use the loaded Qwen4-Exp text
+decoder and its untied LM head in eager eval mode. The adapter calls the
+decoder with caching disabled and lets the model construct its positions.
+It leaves model weights and arithmetic alone. Hooks are scoped to the call
+and removed on both success and failure. Hashing synchronizes device work,
+so keep it out of throughput measurements.
+
+```python
+from rl_engine.validation.models.qwen4_veomni_trace import trace_veomni_forward
+
+trace, logp = trace_veomni_forward(
+    api, text_model, lm_head, tokens, header=run_header, metadata=read_provider
+)
+```
+
+- `tokens` is a one-dimensional int64 sequence with at least two tokens.
+  `run_header` is the QW4-02 runtime provenance for this checkpoint and run.
+- `read_provider(module, index, sublayer)` returns keyword arguments for the
+  QW4-02 record. Include requested and actual backends, fallback flag,
+  kernel ID, accumulator dtype, schedule ID, split policy and weight hash.
+  Supply optional state hashes only from actual observations. The adapter
+  supplies the site, tensor hash and PLE convolution history itself.
+- VeOmni returns a PLE update. The adapter observes the sum at the next HC
+  input and the final nine inputs of the padded dilated convolution. It
+  checks that PLE is attached to the second decoder layer. The uncached
+  forward does not establish recurrent-cache parity.
+- In addition to the required outputs, the adapter records the input IDs
+  and FP32 selected-token logprobs. This gives 21 or 165 observations.
+  Use the same observation set on both sides. The diagnostic uses
+  `NativeLogpOp.forward_fp32` with logits at positions 0 through T-2 and
+  target IDs at positions 1 through T-1. The returned CPU scores are
+  independent of the production sampler.
+
+Run the CPU contract tests from the repository root.
+
+```sh
+python -m pytest -q tests/validation/models/test_qwen4_ws1_forward_chain.py \
+    tests/validation/models/test_qwen4_veomni_trace.py
+```
