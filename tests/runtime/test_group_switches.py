@@ -3,6 +3,7 @@
 
 import itertools
 import os
+from unittest.mock import patch
 
 import pytest
 
@@ -123,3 +124,37 @@ def test_malformed_environment(monkeypatch, mode, groups):
     monkeypatch.setenv("RL_KERNEL_GROUPS", groups)
     with pytest.raises(ValueError):
         integration_plan_from_environment()
+
+
+@pytest.mark.parametrize(
+    ("groups", "preset", "observe"),
+    [
+        ([], None, True),
+        (["G1"], None, False),
+        (["G2", "G5"], None, False),
+        (["G1", "G2", "G3", "G4"], "dense-no-g5", False),
+        (["G1", "G2", "G3", "G4", "G5"], None, False),
+    ],
+)
+def test_ablation_selection_reaches_runtime(monkeypatch, groups, preset, observe):
+    from rl_engine.validation.ablation.selection import GroupSelection, selection_runtime_env
+
+    selection = GroupSelection.from_groups(groups, preset=preset)
+    monkeypatch.setenv("RL_KERNEL_PRESET", "stale")
+    for key, value in selection_runtime_env(selection, observe_when_native=observe).items():
+        monkeypatch.setenv(key, value)
+
+    plan = integration_plan_from_environment()
+    assert plan.group_plan.mode.value == selection.mode_name(observe_when_native=observe)
+    assert plan.group_plan.preset == preset
+    assert plan.group_plan.validated == selection.validated
+    assert {group.value for group in plan.group_plan.enabled_groups} == set(groups)
+
+
+@patch.dict(os.environ)
+def test_legacy_refresh_preserves_caller_readback_directory(monkeypatch, tmp_path):
+    for key in ("RL_KERNEL_GROUP_MODE", "RL_KERNEL_GROUPS"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(tmp_path))
+    configure_integration_environment(IntegrationPlan.from_case_ids())
+    assert os.environ["RL_KERNEL_READBACK_DIR"] == str(tmp_path)
