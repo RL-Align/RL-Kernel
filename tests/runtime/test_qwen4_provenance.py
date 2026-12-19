@@ -2830,11 +2830,24 @@ def test_code_review_round1_fixes(monkeypatch, fixture_catalog, fixture_prov):
             reference_only=False,
         )
 
-    # Serialized empty provenance_sha256 is rejected.
+    # Serialized empty/null provenance_sha256 is rejected.
     payload = fixture_prov.to_dict()
     payload["provenance_sha256"] = ""
     with pytest.raises(ValueError):
         q4.Qwen4RuntimeProvenance.from_dict(payload)
+    payload["provenance_sha256"] = None
+    with pytest.raises(ValueError):
+        q4.Qwen4RuntimeProvenance.from_dict(payload)
+    with pytest.raises(ValueError):
+        q4.validate_qwen4_runtime_provenance(payload, allow_metadata_only=True)
+    with pytest.raises(ValueError):
+        replace(fixture_prov, provenance_sha256=None)
+    tampered_ops = dict(fixture_prov.operators)
+    tampered_ops["gemm"] = replace(tampered_ops["gemm"], prior_rejections=("tampered",))
+    tampered = _resign(fixture_prov, operators=tampered_ops).to_dict()
+    tampered["provenance_sha256"] = None
+    with pytest.raises(ValueError):
+        q4.validate_qwen4_runtime_provenance(tampered, allow_metadata_only=True)
     # Type-exact serialized parsing.
     bad_entry = fixture_prov.operators["gemm"].to_dict()
     bad_entry["fallback_reasons"] = "abc"

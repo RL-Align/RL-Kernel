@@ -58,6 +58,7 @@ from rl_engine.runtime.provenance.readback import (
 )
 
 QWEN4_RUNTIME_PROVENANCE_SCHEMA = "rlkernel.qwen4.runtime_provenance.v1"
+_PROVENANCE_HASH_UNSET = object()
 QWEN4_KV_FP4_RECIPE_ID = "e4m3-per16/qwen4-qsa-nvfp4-v1"
 QWEN4_OPERATOR_PROVENANCE_SCHEMA = "rlkernel.qwen4.operator_provenance.v1"
 
@@ -2023,7 +2024,7 @@ class Qwen4RuntimeProvenance:
     execution_side: str
     observed_phases: tuple[str, ...]
     operators: Mapping[str, Qwen4OperatorEntry]
-    provenance_sha256: str | None = None
+    provenance_sha256: Any = _PROVENANCE_HASH_UNSET
 
     def __post_init__(self) -> None:
         if self.schema != QWEN4_RUNTIME_PROVENANCE_SCHEMA:
@@ -2087,7 +2088,7 @@ class Qwen4RuntimeProvenance:
             operators=self.operators,
         )
         computed = sha256_hex(body)
-        if self.provenance_sha256 is None:
+        if self.provenance_sha256 is _PROVENANCE_HASH_UNSET:
             object.__setattr__(self, "provenance_sha256", computed)
         elif not isinstance(self.provenance_sha256, str):
             raise ValueError("provenance_sha256 must be a string")
@@ -2140,6 +2141,9 @@ class Qwen4RuntimeProvenance:
         operators = {
             key: Qwen4OperatorEntry.from_dict(entry) for key, entry in operators_payload.items()
         }
+        hash_value = payload["provenance_sha256"]
+        if not isinstance(hash_value, str) or _HEX64_RE.fullmatch(hash_value) is None:
+            raise ValueError("serialized provenance_sha256 must be 64 lowercase hex characters")
         return cls(
             schema=payload["schema"],
             model=Qwen4ModelIdentityReadback.from_dict(payload["model"]),
@@ -2151,7 +2155,7 @@ class Qwen4RuntimeProvenance:
             execution_side=payload["execution_side"],
             observed_phases=phases,
             operators=operators,
-            provenance_sha256=payload["provenance_sha256"],
+            provenance_sha256=hash_value,
         )
 
     @classmethod
