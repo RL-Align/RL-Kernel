@@ -25,16 +25,23 @@ RTX PRO 6000D; run it on any other real device.
   (including the ambiguous `12`) raises when the registry is built on a CUDA host.
 * `rl_engine/runtime/registry.py::CUDA_BACKEND_ARCH_RULES` maps each
   arch-specific CUDA `OpBackend` to an `ArchRequirement`.
-  `build_cuda_priority()` (called from `_adjust_priority_for_hardware`)
-  inserts the SM90 kernels that `_C` exports only where their rule allows the
+  `build_cuda_priority()` inserts the SM90 kernels that `_C` exports only where their rule allows the
   arch, then drops every cuda candidate whose rule rejects the device. Backends
   without a rule (all Triton and PyTorch backends) are never dropped, so every
   op type keeps its portable tail. Dropped entries are logged at INFO and are
   available as `kernel_registry.arch_filtered_backends`.
+* Gating follows the device a backend is selected for, not the one that was
+  current when the registry was built. `get_op`, `get_logprob_op` and
+  `get_attention_op` take an optional `device` (default: the current device),
+  read its compute capability and use the lists for that architecture, so an
+  SM90 and an SM120 GPU in one process each get their own backends. The lists
+  are built once per architecture. An operator that was already handed out is not
+  re-selected: ask again for each device. `kernel_registry.cuda_arch` and
+  `arch_filtered_backends` describe the device that was current at construction.
 * When a dropped backend would otherwise have been selected (it ranked first and
   it instantiates, i.e. its entry point is compiled into `_C`), the replacement
   can use different arithmetic. `get_op` then logs a WARNING once per op type
-  and records the change in `kernel_registry.arch_fallbacks`; with
+  and architecture and records the change in `kernel_registry.arch_fallbacks`; with
   `RL_KERNEL_MODE=strict` it raises instead (unset only warns). No gated backend
   can serve a WS2 contract today, so `get_logprob_op` and `get_attention_op`
   only add `cuda_arch` to their provenance. This covers one process: a rollout

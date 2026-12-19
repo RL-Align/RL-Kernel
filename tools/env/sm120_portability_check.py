@@ -105,7 +105,7 @@ def _smoke_inputs(op_type: str, device: torch.device) -> Optional[Callable[[Any]
 def _backend_name(registry: KernelRegistry, op: Any) -> Optional[str]:
     for name, instance in registry._instance_cache.items():
         if instance is op:
-            return name
+            return name.partition("@")[0]  # arch-gated backends are cached per arch
     return None
 
 
@@ -182,14 +182,6 @@ def run_gpu(args: argparse.Namespace) -> Dict[str, Any]:
     return report
 
 
-class _UngatedRegistry(KernelRegistry):
-    """Registry whose cuda lists are the static base lists, whatever the host GPU."""
-
-    def _adjust_priority_for_hardware(self):
-        self._arch_filtered = []
-        self._cuda_arch = None
-
-
 def run_simulation(args: argparse.Namespace) -> Dict[str, Any]:
     cc_text = args.cc or os.getenv(cuda_arch.FORCE_CC_ENV) or "12.0"
     major, minor = cuda_arch.parse_cc(cc_text)
@@ -204,7 +196,7 @@ def run_simulation(args: argparse.Namespace) -> Dict[str, Any]:
             extension = _C if _EXT_AVAILABLE else None
         except ImportError:
             extension = None
-    registry = _UngatedRegistry()
+    registry = KernelRegistry()
     priority, filtered = registry.cuda_candidates_for_arch(
         arch,
         extension=extension,

@@ -11,7 +11,10 @@ importable in this checkout.
 
 from __future__ import annotations
 
+import contextlib
+
 import pytest
+import torch
 
 from rl_engine.platforms import cuda_arch
 from rl_engine.platforms.cuda_arch import make_arch
@@ -186,7 +189,6 @@ def test_hopper_only_kernels_are_dropped_on_blackwell(monkeypatch, cc):
     assert cuda["det_gemm"][0] is OpBackend.CUDA_DET_GEMM
     assert cuda["silu"][0] is OpBackend.CUDA_SILU
     assert cuda["logp_deterministic"][0] is OpBackend.CUDA_DETERMINISTIC_LOGP
-    assert OpBackend.CUDA_BATCH_INVARIANT_LOGP_SM90 not in registry._logprob_candidates["cuda"]
     filtered = {(f["op_type"], f["backend"]) for f in registry.arch_filtered_backends}
     assert ("rope", "CUDA_ROPE_SM90") in filtered
 
@@ -314,6 +316,150 @@ def test_contract_dispatch_provenance_names_the_arch(monkeypatch):
     _install_dummy_loader(monkeypatch, registry)
     provenance = registry.get_logprob_op(_contract()).provenance
     assert provenance["platform"] == "cuda" and provenance["cuda_arch"]["sm"] == "sm_120"
+
+
+def _make_mixed_registry(monkeypatch, ccs):
+    """A registry in a process that sees ``ccs[i]`` as cuda:i, with cuda:0 current."""
+
+    current = [0]
+
+    def index(device):
+        resolved = None if device is None else torch.device(device).index
+        return current[0] if resolved is None else resolved
+
+    @contextlib.contextmanager
+    def device_context(device):
+        previous, current[0] = current[0], index(device)
+        ccs[current[0]]  # an unknown ordinal raises, as in torch
+        try:
+            yield
+        finally:
+            current[0] = previous
+
+    _make_registry(monkeypatch, ccs[0])
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: current[0])
+    monkeypatch.setattr(torch.cuda, "device", device_context)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: ccs[index(device)])
+    return KernelRegistry(), current
+
+
+# Op type -> what an SM90 device and an SM120 device select when ``_C`` exports all kernels.
+_MIXED_SELECTIONS = {
+    "rope": ("CUDA_ROPE_SM90", "TRITON_ROPE"),
+    "linear_logp": ("CUDA_FUSED_LINEAR_LOGP_SM90", "TRITON_LINEAR_LOGP"),
+    "embedding": ("CUDA_SM90_EMBEDDING", "PYTORCH_NATIVE_EMBEDDING"),
+    "lm_head": ("CUDA_SM90_LM_HEAD", "PYTORCH_NATIVE_LM_HEAD"),
+    "logp": ("CUDA_FUSED_LOGP_SM90", "CUDA_FUSED_LOGP_GENERIC"),
+}
+
+
+@pytest.mark.parametrize("ccs", [(SM90, SM120), (SM120, SM90)], ids=["sm90_first", "sm120_first"])
+def test_mixed_architectures_select_per_device(monkeypatch, ccs):
+    registry, current = _make_mixed_registry(monkeypatch, ccs)
+    _install_dummy_loader(monkeypatch, registry)
+    for _ in range(2):  # the second round runs with both gates and all instances cached
+        for op_type, (on_sm90, on_sm120) in _MIXED_SELECTIONS.items():
+            for device, cc in enumerate(ccs):
+                expected = on_sm90 if cc == SM90 else on_sm120
+                assert registry.get_op(op_type, f"cuda:{device}").backend.name == expected
+                # Without a device, the current one decides, not the one at construction.
+                current[0] = device
+                assert registry.get_op(op_type).backend.name == expected
+            current[0] = 0
+    assert registry.cuda_arch.capability == ccs[0]
+
+
+def test_mixed_architectures_report_fallbacks_per_device(monkeypatch, warnings_logged):
+    registry, _ = _make_mixed_registry(monkeypatch, (SM90, SM120))
+    _install_dummy_loader(monkeypatch, registry)
+    monkeypatch.setenv("RL_KERNEL_MODE", "strict")
+    assert registry.get_op("rope", "cuda:0").backend is OpBackend.CUDA_ROPE_SM90
+    assert registry.arch_fallbacks == {}
+    with pytest.raises(RuntimeError, match="TRITON_ROPE on sm_120.*CUDA_ROPE_SM90"):
+        registry.get_op("rope", "cuda:1")
+    assert registry.get_op("rope", "cuda:0").backend is OpBackend.CUDA_ROPE_SM90
+
+    # Same op, both devices fall back: one warning per architecture.
+    monkeypatch.setenv("RL_KERNEL_MODE", "audit")
+    registry, _ = _make_mixed_registry(monkeypatch, (SM103, SM120))
+    _install_dummy_loader(monkeypatch, registry)
+    for device in ("cuda:0", "cuda:1", "cuda:0", "cuda:1"):
+        registry.get_op("rope", device)
+    warned = [m for m in warnings_logged if "'rope' uses TRITON_ROPE" in m]
+    assert len(warned) == 2 and "sm_103" in warned[0] and "sm_120" in warned[1]
+
+
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)], ids=["sm120_first", "sm90_first"])
+def test_constructor_verdicts_are_kept_per_architecture(monkeypatch, order):
+    # DetGemmOp checks the current device when cuBLASLt is requested: it must be
+    # refused for the SM120 device and built for the SM90 one, in either order.
+    registry, _ = _make_mixed_registry(monkeypatch, (SM120, SM90))
+
+    def load(backend):
+        def init(self):
+            if backend is OpBackend.CUDA_DET_GEMM:
+                if registry_module.torch.cuda.get_device_capability()[0] != 9:
+                    raise RuntimeError("validated only on SM90")
+
+        return type(f"Dummy{backend.name}", (), {"backend": backend, "__init__": init})
+
+    monkeypatch.setattr(registry, "_load_backend", load)
+    expected = (OpBackend.TRITON_DET_GEMM, OpBackend.CUDA_DET_GEMM)
+    for device in order:
+        assert registry.get_op("det_gemm", f"cuda:{device}").backend is expected[device]
+
+
+def test_invalid_device_raises_and_disables_nothing(monkeypatch):
+    registry, _ = _make_mixed_registry(monkeypatch, (SM120,))
+    _install_dummy_loader(monkeypatch, registry)
+    with pytest.raises(IndexError):
+        registry.get_op("rope", "cuda:5")
+    assert registry.get_op("rope", "cuda:0").backend is OpBackend.TRITON_ROPE
+
+
+def test_mixed_architectures_gate_contract_dispatch(monkeypatch):
+    from tests.contracts.operators.test_logprob_contract import _contract
+
+    registry, current = _make_mixed_registry(monkeypatch, (SM120, SM90))
+    _install_dummy_loader(monkeypatch, registry)
+    for device, sm in (("cuda:0", "sm_120"), ("cuda:1", "sm_90")):
+        dispatch = registry.get_logprob_op(_contract(), device=device)
+        assert dispatch.provenance["cuda_arch"]["sm"] == sm
+    current[0] = 1
+    assert registry.get_logprob_op(_contract()).provenance["cuda_arch"]["sm"] == "sm_90"
+
+    # The error lists every candidate that was considered for the device.
+    def considered(device):
+        with pytest.raises(RuntimeError, match="No logprob backend") as error:
+            registry.get_logprob_op(_contract(), requested_backend="none", device=device)
+        return str(error.value)
+
+    assert "CUDA_BATCH_INVARIANT_LOGP_SM90" in considered("cuda:1")
+    assert "CUDA_BATCH_INVARIANT_LOGP_SM90" not in considered("cuda:0")
+
+
+def test_backend_registered_after_dispatch_reaches_every_architecture(monkeypatch):
+    from tests.runtime.test_attention_dispatch import _capability, _contract
+
+    registry, _ = _make_mixed_registry(monkeypatch, (SM120, SM90))
+    _install_dummy_loader(monkeypatch, registry)
+    registry.get_op("rope", "cuda:1")  # builds the lists of the second architecture
+    registry.register_attention_backend(
+        OpBackend.ROCM_STRICT_ATTENTION, _capability(), platform="cuda", prepend=True
+    )
+    for device, sm in (("cuda:0", "sm_120"), ("cuda:1", "sm_90")):
+        dispatch = registry.get_attention_op(
+            _contract(), requested_backend="test.strict.core", device=device
+        )
+        assert dispatch.op.backend is OpBackend.ROCM_STRICT_ATTENTION
+        assert dispatch.provenance["cuda_arch"]["sm"] == sm
+
+
+def test_unreadable_second_device_is_warned_about(monkeypatch, warnings_logged):
+    registry, _ = _make_mixed_registry(monkeypatch, (SM120, None))
+    _install_dummy_loader(monkeypatch, registry)
+    assert registry.get_op("rope", "cuda:1").backend is OpBackend.TRITON_ROPE
+    assert any("capability of device cuda:1" in m for m in warnings_logged)
 
 
 def test_malformed_force_cc_raises_instead_of_leaving_the_registry_ungated(monkeypatch):

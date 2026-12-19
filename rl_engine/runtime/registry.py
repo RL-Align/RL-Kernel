@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import importlib
 import os
+from contextlib import nullcontext
+from dataclasses import dataclass, field
 from enum import Enum, EnumMeta
 from typing import Any, Callable, Dict, List, Optional, Set, Type
 
@@ -337,6 +339,18 @@ def build_cuda_priority(
     return priority, filtered
 
 
+@dataclass
+class _CudaGate:
+    """The cuda priority lists for one architecture, and what gating dropped."""
+
+    arch: Optional[CudaArch]
+    priority: Dict[str, list]
+    filtered: List[Dict[str, str]] = field(default_factory=list)
+
+    def dropped(self, op_type: str) -> Set[str]:
+        return {item["backend"] for item in self.filtered if item["op_type"] == op_type}
+
+
 def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
     return (
         OperatorBackendDescriptor(
@@ -579,7 +593,7 @@ class KernelRegistry:
         self._instance_cache: Dict[str, Any] = {}
         self._failed_backends: Set[str] = set()
         self._arch_filtered_instantiates: Dict[str, bool] = {}
-        self._arch_fallback_warned: Set[str] = set()
+        self._arch_fallback_warned: Set[tuple[str, Optional[str]]] = set()
         self.semantic = SemanticOperatorCatalog(_default_semantic_descriptors())
 
         common_roles = frozenset({AttentionRole.TRAIN, AttentionRole.INFER})
@@ -934,6 +948,12 @@ class KernelRegistry:
             OpBackend.ASCEND_DET_GEMM,
         ]
         logger.info(f"KernelRegistry initialized for {device_ctx.device_type}")
+        self._arch_fallbacks: Dict[str, Dict[str, Any]] = {}
+        self._cuda_base: Dict[str, list] = {
+            op_type: list(candidates) for op_type, candidates in self._priority_map["cuda"].items()
+        }
+        self._cuda_gates: Dict[tuple[int, int], _CudaGate] = {}
+        self._cuda_default_gate = _CudaGate(None, self._priority_map["cuda"])
         self._adjust_priority_for_hardware()
         self._adjust_priority_from_env()
 
@@ -944,6 +964,11 @@ class KernelRegistry:
             platform: list(ops.get("batch_invariant_logp", []))
             for platform, ops in self._priority_map.items()
         }
+        # An SM90 kernel compiled into _C stays a candidate even when the current
+        # device is not Hopper: get_logprob_op drops it per selected device.
+        sm90_logp = OpBackend.CUDA_BATCH_INVARIANT_LOGP_SM90
+        if sm90_logp.name in self._cuda_default_gate.dropped("batch_invariant_logp"):
+            self._logprob_candidates["cuda"].insert(0, sm90_logp)
         # Capabilities are scoped per platform: the same backend enum may
         # truthfully declare different support on cuda vs rocm vs cpu.
         self._logprob_capabilities: Dict[str, Dict[OpBackend, LogprobBackendCapability]] = {
@@ -1095,12 +1120,16 @@ class KernelRegistry:
                 f"{sorted(self._priority_map)}"
             )
         self._attention_capabilities[backend] = capability
-        candidates = self._priority_map[resolved_platform].setdefault("ws2_attention", [])
-        if backend not in candidates:
-            if prepend:
-                candidates.insert(0, backend)
-            else:
-                candidates.append(backend)
+        registered = [self._priority_map[resolved_platform].setdefault("ws2_attention", [])]
+        if resolved_platform == "cuda":
+            registered.append(self._cuda_base.setdefault("ws2_attention", []))
+            self._cuda_gates.clear()  # rebuilt from _cuda_base on the next dispatch
+        for candidates in registered:
+            if backend not in candidates:
+                if prepend:
+                    candidates.insert(0, backend)
+                else:
+                    candidates.append(backend)
 
     def _adjust_priority_from_env(self):
         rocm_attn_backend = os.getenv("RL_KERNEL_ROCM_ATTN_BACKEND", "").strip().lower()
@@ -1127,20 +1156,14 @@ class KernelRegistry:
             )
 
     def _adjust_priority_for_hardware(self):
-        """Gate CUDA priorities on the device architecture and the ``_C`` build.
+        """Gate the CUDA priorities for the current device and keep the ungated lists.
 
-        Inserts the arch-specific CUDA kernels compiled into ``_C`` and allowed
-        on this arch, then drops every cuda candidate whose
-        ``CUDA_BACKEND_ARCH_RULES`` entry rejects the device (SM90-only
-        kernels on SM100/SM103/SM120, ``_C`` built for another arch, ...).
-        Triton/PyTorch candidates have no rule and are always kept. When a
-        dropped backend would otherwise have been selected, dispatch reports it
-        (see ``_report_arch_fallback``).
+        ``_priority_map["cuda"]`` holds the lists for the device that is current
+        now. Dispatch resolves the architecture of the device it selects for and
+        uses ``_cuda_gate_for_device``, so another CUDA architecture in the same
+        process gets its own lists.
         """
 
-        self._arch_filtered: List[Dict[str, str]] = []
-        self._arch_fallbacks: Dict[str, Dict[str, Any]] = {}
-        self._cuda_arch: Optional[CudaArch] = None
         if device_ctx.device_type != "cuda" or not torch.cuda.is_available():
             return
         # Outside the try: a malformed RL_KERNEL_FORCE_CC must raise, not leave
@@ -1153,75 +1176,116 @@ class KernelRegistry:
                     "for this device."
                 )
             return
+        self._cuda_default_gate.arch = arch
         try:
-            from rl_engine.backends.extension import _C, _EXT_AVAILABLE
-
-            self._cuda_arch = arch
-            if arch.is_simulated:
-                logger.warning(
-                    f"{_cuda_arch.FORCE_CC_ENV}={os.getenv(_cuda_arch.FORCE_CC_ENV)!r} overrides "
-                    f"the detected CUDA device: CUDA backends are gated for {arch.sm}, not for "
-                    "the real GPU. Unset it unless you are simulating another architecture."
-                )
-            priority, filtered = build_cuda_priority(
-                self._priority_map["cuda"],
-                arch,
-                _C if _EXT_AVAILABLE else None,
-                sm90_logp_enabled=os.getenv("RL_KERNEL_ENABLE_EXPERIMENTAL_SM90_LOGP") == "1",
-                binary_probe=_cuda_arch.module_binary_runs_on,
-            )
-            for op_type, candidates in priority.items():
-                self._priority_map["cuda"][op_type][:] = candidates
-            self._arch_filtered = filtered
-            if priority.get("logp") and priority["logp"][0] is OpBackend.CUDA_FUSED_LOGP_SM90:
-                logger.info(
-                    f"Detected TMA-capable architecture ({arch.sm}); "
-                    "prioritizing experimental fused TMA LogP kernel."
-                )
-            if filtered:
-                summary = ", ".join(f"{item['op_type']}:{item['backend']}" for item in filtered)
-                logger.info(
-                    f"{arch.sm} ({arch.family}, smem opt-in {arch.max_smem_optin_bytes} B): "
-                    f"filtered CUDA backends not built for this arch: {summary}"
-                )
-                for item in filtered:
-                    logger.debug(
-                        f"{arch.sm}: dropped {item['backend']} from '{item['op_type']}': "
-                        f"{item['reason']}"
-                    )
-            elif arch.cc >= 90 and OpBackend.CUDA_FUSED_LINEAR_LOGP_SM90 not in priority.get(
-                "linear_logp", []
-            ):
-                logger.debug(
-                    f"{arch.sm}: fused linear-logp SM90 kernel not compiled into _C; "
-                    "using generic linear-logp backend."
-                )
+            gate = self._build_cuda_gate(arch)
         except Exception as exc:
             logger.warning(f"Failed to probe device capability: {exc}")
+            return
+        for op_type, candidates in gate.priority.items():
+            self._priority_map["cuda"][op_type][:] = candidates
+        self._cuda_default_gate.filtered = gate.filtered
+
+    def _build_cuda_gate(self, arch: CudaArch) -> _CudaGate:
+        """Gate the CUDA lists on ``arch`` and the ``_C`` build.
+
+        Inserts the arch-specific CUDA kernels compiled into ``_C`` and allowed
+        on this arch, then drops every cuda candidate whose
+        ``CUDA_BACKEND_ARCH_RULES`` entry rejects the device (SM90-only
+        kernels on SM100/SM103/SM120, ``_C`` built for another arch, ...).
+        Triton/PyTorch candidates have no rule and are always kept. When a
+        dropped backend would otherwise have been selected, dispatch reports it
+        (see ``_report_arch_fallback``).
+        """
+
+        from rl_engine.backends.extension import _C, _EXT_AVAILABLE
+
+        if arch.is_simulated:
+            logger.warning(
+                f"{_cuda_arch.FORCE_CC_ENV}={os.getenv(_cuda_arch.FORCE_CC_ENV)!r} overrides "
+                f"the detected CUDA device: CUDA backends are gated for {arch.sm}, not for "
+                "the real GPU. Unset it unless you are simulating another architecture."
+            )
+        priority, filtered = build_cuda_priority(
+            self._cuda_base,
+            arch,
+            _C if _EXT_AVAILABLE else None,
+            sm90_logp_enabled=os.getenv("RL_KERNEL_ENABLE_EXPERIMENTAL_SM90_LOGP") == "1",
+            binary_probe=_cuda_arch.module_binary_runs_on,
+        )
+        if priority.get("logp") and priority["logp"][0] is OpBackend.CUDA_FUSED_LOGP_SM90:
+            logger.info(
+                f"Detected TMA-capable architecture ({arch.sm}); "
+                "prioritizing experimental fused TMA LogP kernel."
+            )
+        if filtered:
+            summary = ", ".join(f"{item['op_type']}:{item['backend']}" for item in filtered)
+            logger.info(
+                f"{arch.sm} ({arch.family}, smem opt-in {arch.max_smem_optin_bytes} B): "
+                f"filtered CUDA backends not built for this arch: {summary}"
+            )
+            for item in filtered:
+                logger.debug(
+                    f"{arch.sm}: dropped {item['backend']} from '{item['op_type']}': "
+                    f"{item['reason']}"
+                )
+        elif arch.cc >= 90 and OpBackend.CUDA_FUSED_LINEAR_LOGP_SM90 not in priority.get(
+            "linear_logp", []
+        ):
+            logger.debug(
+                f"{arch.sm}: fused linear-logp SM90 kernel not compiled into _C; "
+                "using generic linear-logp backend."
+            )
+        return _CudaGate(arch, priority, filtered)
+
+    def _cuda_gate_for_device(self, device: torch.device | str | None) -> _CudaGate:
+        """The CUDA lists for ``device`` (default: the current device), by architecture."""
+
+        default = self._cuda_default_gate
+        if not torch.cuda.is_available():
+            return default
+        arch = _cuda_arch.current_arch(device)
+        if arch is None:
+            if default.arch is not None:
+                logger.warning(
+                    f"Could not read the CUDA compute capability of device {device}; using the "
+                    f"CUDA backends gated for {default.arch.sm}."
+                )
+            return default
+        if default.arch is not None and arch.capability == default.arch.capability:
+            return default
+        gate = self._cuda_gates.get(arch.capability)
+        if gate is None:
+            gate = self._cuda_gates[arch.capability] = self._build_cuda_gate(arch)
+        return gate
 
     @property
     def cuda_arch(self) -> Optional[CudaArch]:
-        """CUDA arch the cuda priority lists were gated for (``None`` off CUDA)."""
+        """CUDA arch of the device that was current at construction (``None`` off CUDA).
 
-        return getattr(self, "_cuda_arch", None)
+        Dispatch gates for the device it selects for, which may differ.
+        """
+
+        return self._cuda_default_gate.arch
 
     @property
     def arch_filtered_backends(self) -> List[Dict[str, str]]:
-        """Cuda candidates dropped by ``CUDA_BACKEND_ARCH_RULES`` at construction."""
+        """Cuda candidates dropped by ``CUDA_BACKEND_ARCH_RULES`` for ``cuda_arch``."""
 
-        return [dict(item) for item in getattr(self, "_arch_filtered", [])]
+        return [dict(item) for item in self._cuda_default_gate.filtered]
 
     @property
     def arch_fallbacks(self) -> Dict[str, Dict[str, Any]]:
         """Per op type, the last dispatch whose selection the arch gate changed."""
 
-        return {op: dict(record) for op, record in getattr(self, "_arch_fallbacks", {}).items()}
+        return {op: dict(record) for op, record in self._arch_fallbacks.items()}
 
     def _arch_displaced(
         self,
         op_type: str,
         selected: OpBackend,
-        candidates: List[OpBackend],
+        gate: _CudaGate,
+        device: torch.device | str | None,
     ) -> List[Dict[str, str]]:
         """Arch-filtered backends that would have been selected before ``selected``.
 
@@ -1231,7 +1295,8 @@ class KernelRegistry:
         """
 
         displaced = []
-        for item in getattr(self, "_arch_filtered", []):
+        candidates = gate.priority[op_type]
+        for item in gate.filtered:
             if item["op_type"] != op_type or "next_candidate" not in item:
                 continue
             successor = OpBackend[item["next_candidate"]]
@@ -1240,23 +1305,31 @@ class KernelRegistry:
             if candidates.index(selected) < candidates.index(successor):
                 continue
             backend = OpBackend[item["backend"]]
-            if self._instantiates(backend):
+            if self._instantiates(backend, gate.arch, device):
                 displaced.append({"backend": backend.name, "reason": item["reason"]})
         return displaced
 
-    def _instantiates(self, backend: OpBackend) -> bool:
-        if backend.name not in self._arch_filtered_instantiates:
-            try:
-                op_class = self._load_backend(backend)
-                usable = op_class is not None and op_class() is not None
-            except Exception as exc:
-                logger.debug(f"Arch-filtered {backend.name} is not usable here: {exc}")
-                usable = False
-            self._arch_filtered_instantiates[backend.name] = usable
-        return self._arch_filtered_instantiates[backend.name]
+    def _instantiates(
+        self, backend: OpBackend, arch: Optional[CudaArch], device: torch.device | str | None
+    ) -> bool:
+        key = self._cache_key(backend, arch)
+        if key not in self._arch_filtered_instantiates:
+            with self._construction_device(device):
+                try:
+                    op_class = self._load_backend(backend)
+                    usable = op_class is not None and op_class() is not None
+                except Exception as exc:
+                    logger.debug(f"Arch-filtered {backend.name} is not usable here: {exc}")
+                    usable = False
+            self._arch_filtered_instantiates[key] = usable
+        return self._arch_filtered_instantiates[key]
 
     def _report_arch_fallback(
-        self, op_type: str, selected: OpBackend, displaced: List[Dict[str, str]]
+        self,
+        op_type: str,
+        selected: OpBackend,
+        displaced: List[Dict[str, str]],
+        arch: Optional[CudaArch],
     ) -> None:
         """Record a selection the arch gate changed; raise in strict mode, else warn once.
 
@@ -1266,7 +1339,6 @@ class KernelRegistry:
 
         if not displaced:
             return
-        arch = self._cuda_arch
         self._arch_fallbacks[op_type] = {
             "selected": selected.name,
             "displaced": displaced,
@@ -1283,8 +1355,9 @@ class KernelRegistry:
                 f"{message} RL_KERNEL_MODE=strict does not allow this; rebuild the extension for "
                 "this GPU, or use RL_KERNEL_MODE=audit to only warn."
             )
-        if op_type not in self._arch_fallback_warned:
-            self._arch_fallback_warned.add(op_type)
+        warned = (op_type, arch.sm if arch is not None else None)
+        if warned not in self._arch_fallback_warned:
+            self._arch_fallback_warned.add(warned)
             logger.warning(message)
 
     def cuda_candidates_for_arch(
@@ -1297,12 +1370,11 @@ class KernelRegistry:
     ) -> tuple[Dict[str, list], List[Dict[str, str]]]:
         """What the cuda lists would be on ``arch`` (simulation; mutates nothing).
 
-        Starts from this registry's current cuda lists, so call it on a
-        registry that was not itself gated for another arch (e.g. on CPU).
+        Starts from the ungated lists, whatever arch this registry was built on.
         """
 
         return build_cuda_priority(
-            self._priority_map["cuda"],
+            self._cuda_base,
             arch,
             extension,
             sm90_logp_enabled=sm90_logp_enabled,
@@ -1310,17 +1382,22 @@ class KernelRegistry:
         )
 
     def get_op(self, op_type: str, device: torch.device | str | None = None) -> Any:
-        """Select the best legacy operator for the requested device."""
+        """Select the best legacy operator for ``device`` (default: the current device).
+
+        On CUDA the candidates are those allowed on that device's architecture.
+        """
 
         platform = self._platform_for_device(device)
-        candidates = self._priority_map.get(platform, {}).get(op_type, [OpBackend.PYTORCH_NATIVE])
+        gate = self._cuda_gate_for_device(device) if platform == "cuda" else None
+        lists = gate.priority if gate is not None else self._priority_map.get(platform, {})
+        candidates = lists.get(op_type, [OpBackend.PYTORCH_NATIVE])
 
         for backend in candidates:
-            op_instance = self._get_or_create_backend(backend)
+            op_instance = self._get_or_create_backend(backend, gate, device)
             if op_instance is not None:
-                if platform == "cuda":
-                    displaced = self._arch_displaced(op_type, backend, candidates)
-                    self._report_arch_fallback(op_type, backend, displaced)
+                if gate is not None and op_type in gate.priority:
+                    displaced = self._arch_displaced(op_type, backend, gate, device)
+                    self._report_arch_fallback(op_type, backend, displaced, gate.arch)
                 return op_instance
 
         raise RuntimeError(f"No functional backend found for {op_type} on {platform}")
@@ -1377,6 +1454,7 @@ class KernelRegistry:
         contract: LogprobContract,
         *,
         requested_backend: str = "auto",
+        device: torch.device | str | None = None,
     ) -> LogprobDispatchResult:
         """Resolve only a backend that explicitly supports the WS2 logprob contract.
 
@@ -1389,6 +1467,8 @@ class KernelRegistry:
         exact, case-sensitive stable backend id.  Strictness comes from the
         contract's capability checks, not from this policy string, so the
         default is ``auto``.
+
+        ``device`` is the CUDA device to select for (default: the current one).
         """
 
         if not isinstance(contract, LogprobContract):
@@ -1405,6 +1485,10 @@ class KernelRegistry:
 
         platform = self._platform()
         candidates = self._logprob_candidates.get(platform, [])
+        gate = self._cuda_gate_for_device(device) if platform == "cuda" else None
+        if gate is not None:
+            dropped = gate.dropped("batch_invariant_logp")
+            candidates = [backend for backend in candidates if backend.name not in dropped]
         rejected: list[str] = []
         # provenance["fallback"] reports only capability/load rejections of
         # otherwise-eligible candidates; skips caused purely by the caller's
@@ -1441,7 +1525,7 @@ class KernelRegistry:
                 "actual_backend": capability.backend_id,
                 "backend_enum": backend.name,
                 "platform": platform,
-                "cuda_arch": self.cuda_arch.to_dict() if self.cuda_arch else None,
+                "cuda_arch": gate.arch.to_dict() if gate is not None and gate.arch else None,
                 "fallback": capability_rejections > 0,
                 "prior_rejections": list(rejected),
                 "contract": contract.to_dict(),
@@ -1490,8 +1574,12 @@ class KernelRegistry:
         contract: AttentionContract,
         *,
         requested_backend: str = "deterministic",
+        device: torch.device | str | None = None,
     ) -> AttentionDispatchResult:
-        """Resolve only a backend that explicitly supports the WS2 contract."""
+        """Resolve only a backend that explicitly supports the WS2 contract.
+
+        ``device`` is the CUDA device to select for (default: the current one).
+        """
 
         if not isinstance(contract, AttentionContract):
             raise AttentionContractError("contract must be an AttentionContract")
@@ -1507,7 +1595,9 @@ class KernelRegistry:
             )
 
         platform = self._platform()
-        candidates = self._priority_map.get(platform, {}).get("ws2_attention", [])
+        gate = self._cuda_gate_for_device(device) if platform == "cuda" else None
+        lists = gate.priority if gate is not None else self._priority_map.get(platform, {})
+        candidates = lists.get("ws2_attention", [])
         rejected: list[str] = []
         # A candidate skipped only because it does not satisfy the caller's
         # explicit backend/policy request is not a fallback. Count only an
@@ -1548,7 +1638,7 @@ class KernelRegistry:
                     "actual_backend": capability.backend_id,
                     "backend_enum": backend.name,
                     "platform": platform,
-                    "cuda_arch": self.cuda_arch.to_dict() if self.cuda_arch else None,
+                    "cuda_arch": gate.arch.to_dict() if gate is not None and gate.arch else None,
                     "fallback": capability_rejections > 0,
                     "prior_rejections": list(rejected),
                     "contract": contract.to_dict(),
@@ -1598,23 +1688,51 @@ class KernelRegistry:
             return "musa"
         return "cpu"
 
-    def _get_or_create_backend(self, backend: OpBackend) -> Optional[Any]:
-        if backend.name in self._instance_cache:
-            return self._instance_cache[backend.name]
-        if backend.name in self._failed_backends:
+    @staticmethod
+    def _cache_key(backend: OpBackend, arch: Optional[CudaArch]) -> str:
+        """Arch-gated backends may construct on one architecture and not on another."""
+
+        if arch is None or backend not in CUDA_BACKEND_ARCH_RULES:
+            return backend.name
+        return f"{backend.name}@{arch.sm}"
+
+    @staticmethod
+    def _construction_device(device: torch.device | str | None) -> Any:
+        """Make ``device`` current while a backend is constructed for it.
+
+        Constructors that check the GPU (``DetGemmOp``) read the current device. Enter
+        this outside the constructor's ``try``: an invalid ``device`` must raise, not
+        mark the backend as failed.
+        """
+
+        if device is None or not torch.cuda.is_available():
+            return nullcontext()
+        return torch.cuda.device(device)
+
+    def _get_or_create_backend(
+        self,
+        backend: OpBackend,
+        gate: Optional[_CudaGate] = None,
+        device: torch.device | str | None = None,
+    ) -> Optional[Any]:
+        key = self._cache_key(backend, gate.arch if gate is not None else None)
+        if key in self._instance_cache:
+            return self._instance_cache[key]
+        if key in self._failed_backends:
             return None
 
         op_class = self._load_backend(backend)
         if op_class is None:
-            self._failed_backends.add(backend.name)
+            self._failed_backends.add(key)
             return None
-        try:
-            op = op_class()
-        except Exception as exc:
-            logger.error(f"Failed to instantiate {backend.name}: {exc}")
-            self._failed_backends.add(backend.name)
-            return None
-        self._instance_cache[backend.name] = op
+        with self._construction_device(device if gate is not None else None):
+            try:
+                op = op_class()
+            except Exception as exc:
+                logger.error(f"Failed to instantiate {backend.name}: {exc}")
+                self._failed_backends.add(key)
+                return None
+        self._instance_cache[key] = op
         return op
 
     def _load_backend(self, backend: OpBackend) -> Optional[Type]:
