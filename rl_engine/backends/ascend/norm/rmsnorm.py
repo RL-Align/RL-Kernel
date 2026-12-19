@@ -108,17 +108,17 @@ def _rms_norm_backward_rows(
     are available in the canonical case.
 
     On NPU the fused Ascend C kernel computes both outputs in one pass. Its
-    per-row dot product is a fixed fp32 reduction over exactly H elements
-    (independent of N / block / chunk layout), and the elementwise ops keep
-    one fixed instruction order, so a logical row's dx is bitwise identical
-    under any batching. The FP32 contribution rows are `(dy * x) * rstd`,
-    bitwise equal to the PyTorch formula below.
+    per-row dot product reproduces the adjacent-pair FP32 tree over 32-wide
+    chunk sums (the `_fixed_row_sum` order) and the elementwise order matches
+    the PyTorch formula below, so dx and the FP32 contribution rows are
+    bitwise identical to the portable path and invariant to batch layout.
     """
     # The fused kernel requires every operand on the same NPU, one common
     # dtype, and a 1-D fp32 rstd. Check here so mismatched inputs take the
     # portable path instead of raising from the C++ TORCH_CHECKs.
     fused_ready = (
         x_2d.device.type == "npu"
+        and x_2d.size(-1) > 0
         and x_2d.dtype in (torch.float32, torch.bfloat16, torch.float16)
         and weight.device == x_2d.device
         and weight.dtype == x_2d.dtype
@@ -247,13 +247,20 @@ def _fixed_rstd(x32: torch.Tensor, eps: float) -> torch.Tensor:
 
     torch mean/sum select shape-dependent reduction kernels on NPU and flip
     single-ULP results between batch layouts (e.g. [1,7,H] vs [1,20,H]),
-    which breaks the chunked-vs-full model invariance. The rowwise FP32
-    GEMM reduces each output row in one fixed per-row order regardless of
-    the batch layout, so the sum of squares -- and hence the rstd -- is
-    bitwise identical for every layout.
+    which breaks the chunked-vs-full model invariance. The shared reference
+    splits the row sum into fixed 32-wide chunks, so the intermediate shapes
+    -- and hence the reduction kernels -- never depend on the batch layout.
+
+    Zero-row inputs and zero-width hidden sizes are handled here (Ascend
+    local) without changing the shared reference semantics: M=0 yields an
+    empty rstd, while H=0 is rejected explicitly.
     """
     from rl_engine.reference.norm.rms_norm import shape_invariant_rstd
 
+    if x32.dim() > 0 and x32.size(-1) == 0:
+        raise ValueError("RMSNorm requires a non-empty last dimension")
+    if x32.numel() == 0:
+        return torch.empty(x32.shape[:-1], device=x32.device, dtype=x32.dtype)
     return shape_invariant_rstd(x32, float(eps)).contiguous()
 
 
@@ -282,6 +289,8 @@ class _RMSNormAscendFunction(torch.autograd.Function):
     def forward(ctx, x, weight, eps):
         lead_shape = x.shape[:-1]
         hidden = x.size(-1)
+        if hidden == 0:
+            raise ValueError("RMSNorm requires a non-empty last dimension")
 
         x_2d = x.reshape(-1, hidden).contiguous()
 
@@ -319,7 +328,8 @@ class _RMSNormAscendFunction(torch.autograd.Function):
         elif needs_x and needs_weight:
             dx, dw = _rms_norm_backward(x_2d, weight, rstd, grad_out_2d)
         elif needs_x:
-            # dx is row-local; skip the dgamma row fold entirely.
+            # dx-only: the row-contribution extension still exports rows;
+            # skipping that export would need a write_rows binding switch.
             dx, _ = _rms_norm_backward_rows(x_2d, weight, rstd, grad_out_2d)
             dw = None
         else:

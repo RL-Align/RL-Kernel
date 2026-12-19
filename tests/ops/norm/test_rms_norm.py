@@ -502,11 +502,10 @@ def test_ascend_rms_norm_forward_matches_manual_reference(hidden, dtype):
 def test_ascend_rms_norm_bitwise_identical_to_native(hidden, dtype, rows):
     """Ascend forward must be bitwise identical to the PyTorch reference.
 
-    The row scale rstd is computed with the exact reference torch ops
-    (fp32 mean of squares + torch.rsqrt), so the fused kernel — which only
-    performs order-free elementwise multiplies and an RNE cast — must match
-    NativeRMSNormOp bit-for-bit on every dtype, including the H > tile and
-    H % 8 != 0 paths.
+    H=128/256/2048 go through the fused in-kernel-rstd kernel; H=4096/1000/
+    12288 use the host-rstd forward kernel (outside the power-of-two chunk
+    scope or unaligned). Both paths reproduce the reference FP32 arithmetic
+    and must match NativeRMSNormOp bit-for-bit on every dtype.
     """
     from rl_engine.backends.ascend.norm.rmsnorm import RMSNormAscendOp
 
