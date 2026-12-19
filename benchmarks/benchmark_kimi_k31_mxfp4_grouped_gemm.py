@@ -19,6 +19,7 @@ from torch import Tensor
 from rl_engine.backends.cuda.moe.k31_grouped_matmul import quantized_input
 from rl_engine.backends.extension import _C
 from rl_engine.ops.activation.situ_glu import situ_glu
+from rl_engine.ops.autograd.canonical_backward import canonical_backward_session
 from rl_engine.ops.moe.latent_expert_mapping import build_k31_expert_dispatch_map
 from rl_engine.ops.moe.mxfp4_grouped_expert_gemm import (
     W4A8,
@@ -172,6 +173,16 @@ def case(
     return stats
 
 
+def _check_bits(actual: Tensor | None, expected: Tensor, name: str) -> None:
+    bits = torch.int16 if expected.dtype == torch.bfloat16 else torch.int32
+    if (
+        actual is None
+        or actual.dtype != expected.dtype
+        or not torch.equal(actual.view(bits), expected.view(bits))
+    ):
+        raise RuntimeError(f"full-owner bit mismatch for {name}")
+
+
 def full_owner(t: int, warmups: int, samples: int) -> dict[str, Any]:
     """Time an EP=1 synthetic bank with uneven routing and trainable rank-8 adapters."""
     cfg = K31MXFP4GroupedGemmContract()
@@ -235,15 +246,53 @@ def full_owner(t: int, warmups: int, samples: int) -> dict[str, Any]:
         if not all(torch.isfinite(v).all() for v in (out, *grads)):
             raise RuntimeError("non-finite full-owner training value")
         for lhs, rhs in zip(grads, backward(), strict=True):
-            bits = torch.int16 if lhs.dtype == torch.bfloat16 else torch.int32
-            if not torch.equal(lhs.view(bits), rhs.view(bits)):
-                raise RuntimeError("non-repeatable full-owner VJP")
+            _check_bits(lhs, rhs, "repeated VJP")
         del grads, lhs, rhs
-        return dict(
+        stats = dict(
             forward=forward_stats,
             backward=measure(backward, warmups, samples),
             bitwise_repeatable_gradients=len(leaves),
         )
+
+        # Outside the timing loop, regroup the same logical tokens. A singleton
+        # changes active windows and the number of valid rows per tile.
+        if first is not None and second is not None and t > 1:
+            expected = backward()
+            order = torch.randperm(t, device=x.device)
+            parts = [order[:1], *order[1:].tensor_split(2)]
+            runs = []
+            with canonical_backward_session() as session:
+                for tokens in parts:
+                    if not len(tokens):
+                        continue
+                    sub = build_k31_expert_dispatch_map(
+                        ids[tokens], p[tokens], global_token_ids=tokens
+                    )
+                    rows = sub.gather_latent(latent[tokens]).requires_grad_()
+                    prob = sub.route_weights.requires_grad_()
+                    y = k31_mxfp4_routed_expert_mlp(
+                        rows,
+                        *banks,
+                        sub.expert_offsets,
+                        contract=cfg,
+                        p_s=prob,
+                        global_slot_keys=sub.global_slot_keys,
+                        lora13=first,
+                        lora2=second,
+                    )
+                    combined = k31_mxfp4_ep_combine(y, inv=sub.output_slot.argsort())
+                    _check_bits(combined, out[tokens], "split output")
+                    pos = inv[sub.global_slot_keys]
+                    runs.append((combined, tokens, rows, prob, pos))
+                for combined, tokens, rows, prob, pos in reversed(runs):
+                    combined.backward(grad[tokens])
+                    _check_bits(rows.grad, expected[0][pos], "split input gradient")
+                    _check_bits(prob.grad, expected[1][pos], "split route gradient")
+                session.validate_complete()
+            for param, target in zip(leaves[2:], expected[2:], strict=True):
+                _check_bits(param.grad, target, "split adapter gradient")
+            stats["bitwise_split_tokens"] = [len(part) for part in parts if len(part)]
+        return stats
 
     result["base"] = training_case(None, None)
     result["rank8"] = training_case(adapter(6144, 3584), adapter(3584, 3072))
