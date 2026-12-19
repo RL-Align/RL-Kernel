@@ -1,0 +1,263 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
+"""CPU manifest tests for the Kandinsky 6.0 Lite checkpoint identity gate."""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import struct
+from pathlib import Path
+
+import pytest
+
+from rl_engine.models.kandinsky.checkpoint import (
+    AUDIO_SAMPLE_RATE,
+    AUDIO_VAE_SCALING_FACTOR,
+    LITE_PROFILE,
+    LITE_REPO_ID,
+    LITE_REVISION,
+    MANIFEST_SCHEMA_VERSION,
+    REQUIRED_COMPONENTS,
+    SCHEDULER_NUM_TRAIN_TIMESTEPS,
+    SCHEDULER_SHIFT,
+    VIDEO_VAE_SCALING_FACTOR,
+    CheckpointIdentityError,
+    CheckpointManifest,
+    load_lite_manifest,
+    read_safetensors_header,
+    verify_checkpoint,
+)
+
+
+def _write_file(path: Path, data: bytes) -> dict:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    return {"sha256": hashlib.sha256(data).hexdigest(), "size_bytes": len(data)}
+
+
+def _safetensors_bytes(header: dict) -> bytes:
+    payload = json.dumps(header, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return struct.pack("<Q", len(payload)) + payload + b"\x00" * 24
+
+
+def _synthetic_checkpoint(tmp_path: Path) -> tuple[CheckpointManifest, dict]:
+    data = json.loads(load_lite_manifest().to_json())
+    header = {
+        "weight": {"dtype": "F32", "shape": [2, 3], "data_offsets": [0, 24]},
+        "bias": {"dtype": "F32", "shape": [3], "data_offsets": [24, 36]},
+    }
+    tensor_entry = {
+        "weight": ["F32", [2, 3]],
+        "bias": ["F32", [3]],
+    }
+    for name, component in data["components"].items():
+        config_path = component["config_file"]
+        files = {
+            config_path: _write_file(
+                tmp_path / config_path,
+                json.dumps(component["config_expect"], sort_keys=True).encode("utf-8"),
+            )
+        }
+        if name in {"transformer", "vae"}:
+            tensor_path = f"{name}/model.safetensors"
+            entry = _write_file(tmp_path / tensor_path, _safetensors_bytes(header))
+            entry["tensors"] = copy.deepcopy(tensor_entry)
+            files[tensor_path] = entry
+        component["files"] = files
+    manifest = CheckpointManifest.from_dict(data)
+    return manifest, data
+
+
+def test_pinned_lite_manifest_identity_and_inventory():
+    manifest = load_lite_manifest()
+    manifest.validate()
+    assert manifest.schema_version == MANIFEST_SCHEMA_VERSION
+    assert manifest.profile == LITE_PROFILE
+    assert manifest.repo_id == LITE_REPO_ID
+    assert manifest.revision == LITE_REVISION
+    assert set(manifest.components) == set(REQUIRED_COMPONENTS)
+    roles = {component.role for component in manifest.components.values()}
+    assert roles == {
+        "pipeline",
+        "dit",
+        "qwen_text_encoder",
+        "qwen_tokenizer",
+        "clip_text_encoder",
+        "clip_tokenizer",
+        "video_vae",
+        "audio_vae",
+        "vocoder",
+        "scheduler",
+    }
+
+    video_vae = manifest.component("vae")
+    audio_vae = manifest.component("audio_vae")
+    scheduler = manifest.component("scheduler")
+    assert video_vae.scaling_factor == VIDEO_VAE_SCALING_FACTOR
+    assert audio_vae.scaling_factor == AUDIO_VAE_SCALING_FACTOR
+    assert audio_vae.config_expect["sample_rate"] == AUDIO_SAMPLE_RATE
+    assert scheduler.config_expect["shift"] == SCHEDULER_SHIFT
+    assert scheduler.config_expect["num_train_timesteps"] == SCHEDULER_NUM_TRAIN_TIMESTEPS
+
+    for component in manifest.components.values():
+        for pinned in component.files.values():
+            assert len(pinned.sha256) == 64
+            assert pinned.sha256 == pinned.sha256.lower()
+            assert all(ch in "0123456789abcdef" for ch in pinned.sha256)
+            if pinned.path.endswith(".safetensors"):
+                assert pinned.tensors
+                for dtype, shape in pinned.tensors.values():
+                    assert dtype
+                    assert all(isinstance(dim, int) and dim >= 0 for dim in shape)
+            else:
+                assert not pinned.tensors
+
+    transformer = manifest.component("transformer").files[
+        "transformer/diffusion_pytorch_model.safetensors"
+    ]
+    assert transformer.tensors["audio_embeddings.in_layer.weight"] == ("F32", (896, 40))
+    assert transformer.tensors["audio_out_layer.modulation.out_layer.bias"] == (
+        "F32",
+        (1792,),
+    )
+
+
+def test_manifest_round_trip_and_fingerprint():
+    manifest = load_lite_manifest()
+    assert CheckpointManifest.from_json_text(manifest.to_json()).fingerprint() == (
+        manifest.fingerprint()
+    )
+    assert CheckpointManifest.from_dict(manifest.to_dict()).fingerprint() == (
+        manifest.fingerprint()
+    )
+
+
+def test_manifest_rejects_changed_revision_and_missing_components():
+    base = json.loads(load_lite_manifest().to_json())
+
+    changed_revision = copy.deepcopy(base)
+    changed_revision["revision"] = "0" * 40
+    with pytest.raises(CheckpointIdentityError, match="revision"):
+        CheckpointManifest.from_dict(changed_revision)
+
+    missing = copy.deepcopy(base)
+    del missing["components"]["scheduler"]
+    with pytest.raises(CheckpointIdentityError, match="missing required component"):
+        CheckpointManifest.from_dict(missing)
+
+    extra = copy.deepcopy(base)
+    extra["components"]["speculative"] = copy.deepcopy(extra["components"]["scheduler"])
+    with pytest.raises(CheckpointIdentityError, match="unexpected component"):
+        CheckpointManifest.from_dict(extra)
+
+    missing_field = copy.deepcopy(base)
+    del missing_field["components"]["audio_vae"]["files"]
+    with pytest.raises(CheckpointIdentityError, match="missing field"):
+        CheckpointManifest.from_dict(missing_field)
+
+    unknown_field = copy.deepcopy(base)
+    unknown_field["unexpected"] = True
+    with pytest.raises(CheckpointIdentityError, match="unknown field"):
+        CheckpointManifest.from_dict(unknown_field)
+
+    swapped_roles = copy.deepcopy(base)
+    swapped_roles["components"]["vae"]["role"] = "audio_vae"
+    swapped_roles["components"]["audio_vae"]["role"] = "video_vae"
+    with pytest.raises(CheckpointIdentityError, match="role changed"):
+        CheckpointManifest.from_dict(swapped_roles)
+
+
+@pytest.mark.parametrize(
+    ("component", "expected_constant"),
+    [
+        ("vae", VIDEO_VAE_SCALING_FACTOR),
+        ("audio_vae", AUDIO_VAE_SCALING_FACTOR),
+    ],
+)
+def test_manifest_rejects_changed_scaling_factor(component: str, expected_constant: float):
+    base = json.loads(load_lite_manifest().to_json())
+    tampered = copy.deepcopy(base)
+    tampered["components"][component]["scaling_factor"] = expected_constant + 0.01
+    tampered["components"][component]["config_expect"]["scaling_factor"] = expected_constant + 0.01
+    with pytest.raises(CheckpointIdentityError, match="scaling_factor"):
+        CheckpointManifest.from_dict(tampered)
+
+
+def test_verify_checkpoint_accepts_matching_synthetic_artifacts(tmp_path: Path):
+    manifest, _ = _synthetic_checkpoint(tmp_path)
+    assert verify_checkpoint(tmp_path, manifest) is manifest
+
+
+def test_verify_checkpoint_rejects_corrupted_file(tmp_path: Path):
+    manifest, _ = _synthetic_checkpoint(tmp_path)
+    target = tmp_path / "transformer" / "model.safetensors"
+    payload = bytearray(target.read_bytes())
+    payload[-1] ^= 0xFF
+    target.write_bytes(bytes(payload))
+    with pytest.raises(CheckpointIdentityError, match="sha256 mismatch"):
+        verify_checkpoint(tmp_path, manifest)
+
+
+def test_verify_checkpoint_rejects_missing_component(tmp_path: Path):
+    manifest, data = _synthetic_checkpoint(tmp_path)
+    (tmp_path / "scheduler" / "scheduler_config.json").unlink()
+    with pytest.raises(CheckpointIdentityError, match="missing component 'scheduler'"):
+        verify_checkpoint(tmp_path, manifest)
+
+    missing_component = copy.deepcopy(data)
+    del missing_component["components"]["vocoder"]
+    with pytest.raises(CheckpointIdentityError, match="missing required component"):
+        CheckpointManifest.from_dict(missing_component)
+
+
+def test_verify_checkpoint_rejects_tensor_name_and_shape_changes(tmp_path: Path):
+    manifest, data = _synthetic_checkpoint(tmp_path)
+
+    renamed = copy.deepcopy(data)
+    tensor_path = "transformer/model.safetensors"
+    renamed["components"]["transformer"]["files"][tensor_path]["tensors"]["renamed"] = renamed[
+        "components"
+    ]["transformer"]["files"][tensor_path]["tensors"].pop("weight")
+    with pytest.raises(CheckpointIdentityError, match="missing tensor"):
+        verify_checkpoint(tmp_path, CheckpointManifest.from_dict(renamed), verify_configs=False)
+
+    reshaped = copy.deepcopy(data)
+    reshaped["components"]["transformer"]["files"][tensor_path]["tensors"]["weight"][1] = [3, 2]
+    with pytest.raises(CheckpointIdentityError, match="tensor 'weight' changed"):
+        verify_checkpoint(tmp_path, CheckpointManifest.from_dict(reshaped), verify_configs=False)
+
+
+def test_verify_checkpoint_rejects_config_drift(tmp_path: Path):
+    manifest, data = _synthetic_checkpoint(tmp_path)
+    drifted = copy.deepcopy(data)
+    drifted["components"]["text_encoder"]["config_expect"]["hidden_size"] = 1
+    with pytest.raises(CheckpointIdentityError, match="text_encoder.hidden_size changed"):
+        verify_checkpoint(tmp_path, CheckpointManifest.from_dict(drifted))
+
+
+def test_verify_checkpoint_rejects_wrong_manifest_hash(tmp_path: Path):
+    manifest, data = _synthetic_checkpoint(tmp_path)
+    bad = copy.deepcopy(data)
+    bad["components"]["pipeline"]["files"]["model_index.json"]["sha256"] = "a" * 64
+    tampered_manifest = CheckpointManifest.from_dict(bad)
+    with pytest.raises(CheckpointIdentityError, match="sha256 mismatch"):
+        verify_checkpoint(tmp_path, tampered_manifest)
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        {"weight": {"dtype": "F32", "shape": [2.0, 3]}},
+        {"weight": {"dtype": "F32", "shape": [True, 3]}},
+        {"weight": {"dtype": "F32", "shape": "23"}},
+        {"weight": {"dtype": None, "shape": [2, 3]}},
+    ],
+)
+def test_read_safetensors_header_rejects_malformed_tensor_metadata(tmp_path: Path, header: dict):
+    path = tmp_path / "bad.safetensors"
+    path.write_bytes(_safetensors_bytes(header))
+    with pytest.raises(CheckpointIdentityError, match="invalid (dtype|shape)"):
+        read_safetensors_header(path)
