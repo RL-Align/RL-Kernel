@@ -74,3 +74,45 @@ def test_indexed_conv_without_a_keep_mask():
     want, want_next = sc.inkling_short_conv(x, pos, w, cu_seqlens=cu, state=pool[rows].clone())
     got = sc.inkling_short_conv_indexed(x, pos, w, cu_seqlens=cu, state_ref=(pool, rows, None))
     assert torch.equal(got, want) and torch.equal(pool[rows].nan_to_num(), want_next.nan_to_num())
+
+
+@pytest.mark.parametrize("lengths", [[1, 1, 1], [5, 2, 1, 8, 3]])
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_pair_launch_is_bitwise_two_single_launches(lengths, dynamic):
+    keep = [1, 0, 1, 1, 0][: len(lengths)] if len(lengths) > 1 else [1]
+    sc, x, cu, pos, pool, rows, keep_t, g = _case(lengths, keep, seed=3)
+    x1 = torch.randn(x.shape, device="cuda", generator=g).bfloat16()
+    pool1 = torch.randn(pool.shape, device="cuda", generator=g).bfloat16()
+    pool1[1, 2, 3] = float("inf")
+    singles = [(pool.clone(), pool1.clone()), (pool.clone(), pool1.clone())]
+    refs = (
+        (singles[0][0], rows, keep_t),
+        (singles[0][1], rows, keep_t),
+    )
+    pair = ((singles[1][0], rows, keep_t), (singles[1][1], rows, keep_t))
+    if dynamic:
+        sws = tuple(torch.randn(K, C, device="cuda", generator=g) for _ in range(2))
+        coefs = tuple(
+            torch.randn(x.shape[0], HEADS * K, device="cuda", generator=g).bfloat16()
+            for _ in range(2)
+        )
+        want = [
+            sc.inkling_dynamic_conv_with_coefficients_indexed(
+                xx, pos, sw, cf, heads=HEADS, cu_seqlens=cu, state_ref=r
+            )
+            for xx, sw, cf, r in zip((x, x1), sws, coefs, refs, strict=True)
+        ]
+        got = sc.inkling_dynamic_conv_with_coefficients_indexed_pair(
+            (x, x1), pos, sws, coefs, heads=HEADS, cu_seqlens=cu, state_refs=pair
+        )
+    else:
+        ws = tuple(torch.randn(C, 1, K, device="cuda", generator=g).bfloat16() for _ in range(2))
+        want = [
+            sc.inkling_short_conv_indexed(xx, pos, w, cu_seqlens=cu, state_ref=r)
+            for xx, w, r in zip((x, x1), ws, refs, strict=True)
+        ]
+        got = sc.inkling_short_conv_indexed_pair((x, x1), pos, ws, cu_seqlens=cu, state_refs=pair)
+    for a, b in zip(got, want, strict=True):
+        assert torch.equal(a, b)
+    for a, b in zip(pair, refs, strict=True):
+        assert torch.equal(a[0].nan_to_num(), b[0].nan_to_num())

@@ -60,8 +60,8 @@ def _indexed_source(
     return tl.where(pos2 >= lag, value, 0.0)
 
 
-@triton.jit(do_not_specialize=["T"])
-def _indexed_fwd_kernel(
+@triton.jit
+def _fwd_body(
     X,
     OUT,
     POS,
@@ -114,8 +114,8 @@ def _indexed_fwd_kernel(
     tl.store(OUT + t2 * C + c2, out.to(OUT.dtype.element_ty), mask=tmask2 & cmask2)
 
 
-@triton.jit(do_not_specialize=["T"])
-def _indexed_next_state_kernel(
+@triton.jit
+def _next_body(
     X,
     CU,
     POOL,
@@ -158,6 +158,98 @@ def _indexed_next_state_kernel(
         value = tl.where(idx >= 0, value, carried)
         tl.store(POOL + srow * SS + j * C + c, value, mask=cmask)
         tl.debug_barrier()  # the next (lower) slot's read must see this block's old state
+
+
+@triton.jit(do_not_specialize=["T"])
+def _indexed_fwd_kernel(
+    X,
+    OUT,
+    POS,
+    SEQ_IDS,
+    CU,
+    POOL,
+    ROWS,
+    KEEP,
+    SS,
+    W,
+    SW,
+    COEF,
+    scale,
+    T,
+    C: tl.constexpr,
+    K: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    HEADS: tl.constexpr,
+    DYNAMIC: tl.constexpr,
+    HAS_SEQ: tl.constexpr,
+    HAS_KEEP: tl.constexpr,
+    BT: tl.constexpr,
+    BC: tl.constexpr,
+):
+    _fwd_body(
+        X, OUT, POS, SEQ_IDS, CU, POOL, ROWS, KEEP, SS, W, SW, COEF, scale, T,
+        C, K, HEAD_DIM, HEADS, DYNAMIC, HAS_SEQ, HAS_KEEP, BT, BC,
+    )  # fmt: skip
+
+
+@triton.jit(do_not_specialize=["T"])
+def _indexed_fwd_pair_kernel(
+    X0, X1, OUT0, OUT1, POS, SEQ_IDS, CU, POOL0, POOL1, ROWS, KEEP, SS0, SS1,
+    W0, W1, SW0, SW1, COEF0, COEF1, scale, T,
+    C: tl.constexpr,
+    K: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    HEADS: tl.constexpr,
+    DYNAMIC: tl.constexpr,
+    HAS_SEQ: tl.constexpr,
+    HAS_KEEP: tl.constexpr,
+    BT: tl.constexpr,
+    BC: tl.constexpr,
+):  # fmt: skip
+    """Two streams of one visit (k and v) in one launch: program_id(2) picks the stream."""
+    if tl.program_id(2) == 0:
+        _fwd_body(
+            X0, OUT0, POS, SEQ_IDS, CU, POOL0, ROWS, KEEP, SS0, W0, SW0, COEF0, scale, T,
+            C, K, HEAD_DIM, HEADS, DYNAMIC, HAS_SEQ, HAS_KEEP, BT, BC,
+        )  # fmt: skip
+    else:
+        _fwd_body(
+            X1, OUT1, POS, SEQ_IDS, CU, POOL1, ROWS, KEEP, SS1, W1, SW1, COEF1, scale, T,
+            C, K, HEAD_DIM, HEADS, DYNAMIC, HAS_SEQ, HAS_KEEP, BT, BC,
+        )  # fmt: skip
+
+
+@triton.jit(do_not_specialize=["T"])
+def _indexed_next_state_kernel(
+    X,
+    CU,
+    POOL,
+    ROWS,
+    KEEP,
+    SS,
+    T,
+    C: tl.constexpr,
+    KM1: tl.constexpr,
+    HAS_SEQ: tl.constexpr,
+    HAS_KEEP: tl.constexpr,
+    BC: tl.constexpr,
+):
+    _next_body(X, CU, POOL, ROWS, KEEP, SS, T, C, KM1, HAS_SEQ, HAS_KEEP, BC)
+
+
+@triton.jit(do_not_specialize=["T"])
+def _indexed_next_state_pair_kernel(
+    X0, X1, CU, POOL0, POOL1, ROWS, KEEP, SS0, SS1, T,
+    C: tl.constexpr,
+    KM1: tl.constexpr,
+    HAS_SEQ: tl.constexpr,
+    HAS_KEEP: tl.constexpr,
+    BC: tl.constexpr,
+):  # fmt: skip
+    if tl.program_id(2) == 0:
+        _next_body(X0, CU, POOL0, ROWS, KEEP, SS0, T, C, KM1, HAS_SEQ, HAS_KEEP, BC)
+    else:
+        _next_body(X1, CU, POOL1, ROWS, KEEP, SS1, T, C, KM1, HAS_SEQ, HAS_KEEP, BC)
 
 
 def _launch_config(tokens: int) -> dict:
@@ -244,3 +336,62 @@ def short_conv_forward_indexed(
             num_warps=cfg["state_warps"],
         )
     return out
+
+
+def short_conv_forward_indexed_pair(
+    spec: ConvSpec,
+    xs: tuple[torch.Tensor, torch.Tensor],
+    positions: torch.Tensor,
+    seq_ids: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None,
+    pools: tuple[torch.Tensor, torch.Tensor],
+    rows: torch.Tensor,
+    keep: torch.Tensor | None,
+    weights: tuple[torch.Tensor | None, torch.Tensor | None],
+    static_ws: tuple[torch.Tensor | None, torch.Tensor | None],
+    coefs: tuple[torch.Tensor | None, torch.Tensor | None],
+    *,
+    launch: dict | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``short_conv_forward_indexed`` for two streams of equal shape in two launches (one
+    forward, one next-state) instead of four. Each stream has its own input, pool, taps and
+    coefficients; the rows, keep flags, positions and layout are shared."""
+    x0, x1 = xs
+    require_cuda(x0, x1, positions, pools[0], pools[1], rows)
+    tokens, channels = x0.shape
+    km1 = spec.kernel_size - 1
+    if x1.shape != x0.shape or x1.dtype != x0.dtype:
+        raise ValueError("the two streams must have the same shape and dtype")
+    for pool in pools:
+        if tuple(pool.shape[1:]) != (km1, channels) or pool.stride(1) != channels:
+            raise ValueError("each state pool must be [slots, K-1, C] with contiguous slots")
+        if pool.stride(2) != 1:
+            raise ValueError("each state pool must be [slots, K-1, C] with contiguous slots")
+    if rows.dtype != torch.int64 or rows.numel() != spec.num_seqs:
+        raise ValueError("rows must be int64 with one slot per sequence")
+    cfg = {**_launch_config(tokens), **(launch or {})}
+    outs = (torch.empty_like(x0), torch.empty_like(x1))
+    meta = spec.meta()
+    meta.pop("HAS_SEQ")
+    dummy = x0
+    seq = seq_ids if seq_ids is not None else positions
+    cu = cu_seqlens if cu_seqlens is not None else positions
+    kp = keep if keep is not None else rows
+    if tokens:
+        grid = (triton.cdiv(tokens, cfg["bt"]), triton.cdiv(channels, BLOCK_C), 2)
+        _indexed_fwd_pair_kernel[grid](
+            x0, x1, outs[0], outs[1], positions, seq, cu, pools[0], pools[1], rows, kp,
+            pools[0].stride(0), pools[1].stride(0),
+            *(a if a is not None else dummy for a in (*weights, *static_ws, *coefs)),
+            spec.scale, tokens,
+            HAS_SEQ=spec.has_seq, HAS_KEEP=keep is not None, BT=cfg["bt"], BC=BLOCK_C,
+            num_warps=cfg["warps"], **meta, **ELEMENTWISE_OPTS,
+        )  # fmt: skip
+    if spec.num_seqs:
+        grid = (spec.num_seqs, triton.cdiv(channels, cfg["state_bc"]), 2)
+        _indexed_next_state_pair_kernel[grid](
+            x0, x1, cu, pools[0], pools[1], rows, kp, pools[0].stride(0), pools[1].stride(0),
+            tokens, C=channels, KM1=km1, HAS_SEQ=spec.has_seq, HAS_KEEP=keep is not None,
+            BC=cfg["state_bc"], num_warps=cfg["state_warps"],
+        )  # fmt: skip
+    return outs

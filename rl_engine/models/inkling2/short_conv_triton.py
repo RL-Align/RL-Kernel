@@ -28,7 +28,10 @@ from rl_engine.backends.shared.triton.inkling2_ws1.conv import (
     short_conv_backward,
     short_conv_forward,
 )
-from rl_engine.backends.shared.triton.inkling2_ws1.conv_indexed import short_conv_forward_indexed
+from rl_engine.backends.shared.triton.inkling2_ws1.conv_indexed import (
+    short_conv_forward_indexed,
+    short_conv_forward_indexed_pair,
+)
 
 KERNEL_SIZE = 4
 
@@ -307,6 +310,78 @@ def inkling_dynamic_conv_with_coefficients_indexed(
         heads=heads,
         launch=launch,
     )
+
+
+def _run_indexed_pair(
+    xs, positions, cu_seqlens, state_refs, weights, static_ws, coefs, *, kernel_size, heads, launch
+):
+    """Two streams of one visit through the in-place convolution in one launch pair."""
+    if torch.is_grad_enabled() and any(x.requires_grad for x in xs):
+        raise RuntimeError("the in-place state convolution is inference only")
+    (pool0, rows, keep), (pool1, rows1, keep1) = state_refs
+    if rows1 is not rows or keep1 is not keep:
+        raise ValueError("both streams must address the same rows")
+    if cu_seqlens is None or rows.numel() != cu_seqlens.numel() - 1:
+        raise ValueError("an indexed state needs cu_seqlens with one row per sequence")
+    if any(
+        p.dtype != x.dtype or p.device != x.device for p, x in zip((pool0, pool1), xs, strict=True)
+    ):
+        raise ValueError("the state pools must be in the input dtype and device")
+    dynamic = static_ws[0] is not None
+    spec = ConvSpec(
+        xs[0],
+        kernel_size=kernel_size,
+        dynamic=dynamic,
+        heads=heads,
+        cu_seqlens=cu_seqlens,
+        state=pool0,
+        scale=short_conv_scale(kernel_size, dynamic=dynamic),
+    )
+    cu = cu_seqlens.contiguous()
+    return short_conv_forward_indexed_pair(
+        spec,
+        (xs[0].contiguous(), xs[1].contiguous()),
+        positions.contiguous(),
+        _seq_ids(cu, xs[0].shape[0]),
+        cu,
+        (pool0, pool1),
+        rows,
+        keep,
+        weights,
+        static_ws,
+        coefs,
+        launch=launch,
+    )
+
+
+def inkling_short_conv_indexed_pair(xs, positions, weights, *, cu_seqlens, state_refs, launch=None):
+    """``inkling_short_conv_indexed`` for the k and v streams in one launch; returns two outputs."""
+    kernel_size = weights[0].shape[-1]
+    for x in xs:
+        _check_common(x, positions, cu_seqlens, None, kernel_size)
+    ws = tuple(
+        w.reshape(x.shape[1], kernel_size).contiguous() for w, x in zip(weights, xs, strict=True)
+    )
+    return _run_indexed_pair(
+        xs, positions, cu_seqlens, state_refs, ws, (None, None), (None, None),
+        kernel_size=kernel_size, heads=1, launch=launch,
+    )  # fmt: skip
+
+
+def inkling_dynamic_conv_with_coefficients_indexed_pair(
+    xs, positions, static_ws, coefs, *, heads, cu_seqlens, state_refs, launch=None
+):
+    """The dynamic-tap form of ``inkling_short_conv_indexed_pair``."""
+    kernel_size = static_ws[0].shape[0]
+    for x, coef in zip(xs, coefs, strict=True):
+        _check_common(x, positions, cu_seqlens, None, kernel_size)
+        if coef.shape != (x.shape[0], heads * kernel_size) or x.shape[1] % heads:
+            raise ValueError("coefficients must be [T, heads * K] and channels divide into heads")
+    return _run_indexed_pair(
+        xs, positions, cu_seqlens, state_refs, (None, None),
+        tuple(w.contiguous() for w in static_ws), tuple(c.contiguous() for c in coefs),
+        kernel_size=kernel_size, heads=heads, launch=launch,
+    )  # fmt: skip
 
 
 def short_conv_rows(
