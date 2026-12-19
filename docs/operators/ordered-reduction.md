@@ -100,9 +100,11 @@ A single input retains its exact bits.
 Each call reduces one prepared tile. Start with the first value along the axis
 and combine each subsequent value on the right. For a row `[a, b, c, d]`,
 every combiner `f` follows `f(f(f(a, b), c), d)`.
-A Triton program fetches neighboring terms in groups. The eager PyTorch
-reference creates its operand views in batches. Both carry the same accumulator
-through the whole tile and apply `f` once per subsequent element.
+A Triton program fetches neighboring terms in groups. For a single row wider
+than 16,384 elements, it processes chunks of 16,384 to limit shared memory
+use. The last accumulator of each chunk becomes the starting value for the
+next one. The eager PyTorch reference creates its operand views in batches.
+Both apply `f` once per subsequent element in the original order.
 A single input returns its original bits, including `-0.0`. On BF16 input
 `[256, 1, 1, 0]` each addition of one rounds back to 256. Preparing that
 same input in FP32 gives 258.
@@ -118,13 +120,19 @@ eight-lane tile. The expected sum is `+0.0` on both backends.
 
 ### Why this is the default
 
-After all three strategies passed the bitwise checks, we compared their
-median call times on an NVIDIA A40 and an AMD Instinct MI350X with Triton
-3.7.1. In the full benchmark run, the adjacent-pair tree was within 3% of
-the fastest ordered Triton implementation in 38 of 40 sum workloads on the
-A40 and 39 of 40 on the MI350X. It was the fastest ordered PyTorch reference
-in all 80 workloads and in 78 of 80 on a second run. The native sums serve
-as timing baselines and can use a different tree.
+We compared 540 sum configurations per GPU on an NVIDIA A40 and an AMD
+Instinct MI350X with Triton 3.7.1. For each configuration, we took the median
+of three runs, each with two warmups and seven timed calls. `INNER_TREE`
+finished within 3% of the fastest ordered Triton strategy in 463 of 540
+configurations on the A40 and 521 of 540 on the MI350X. It was the fastest
+ordered PyTorch implementation in 1,079 of 1,080 configurations.
+
+`COLUMN_FOLD_256` won more often at source lengths 257 through 2,048.
+At lengths of 4,096 or more, `INNER_TREE` was fastest in 275 of 288 Triton
+cases. We use one default across both backends so that changing the device
+or batch size preserves the reduction order. The
+[benchmark results](https://github.com/RL-Align/RL-Kernel/pull/1282)
+also include the native sums as timing baselines.
 
 ## Adding a strategy
 
