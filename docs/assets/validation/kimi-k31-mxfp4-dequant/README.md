@@ -1,11 +1,40 @@
-# Kimi K3.1 MXFP4 dequantization validation on H200
+# Kimi K3.1 MXFP4 dequantization validation
+
+## H100 NVL review run
+
+The item 10 suite passed 88 tests on SM90 with PyTorch 2.14.0+cu130 and
+CUDA 13.0. The two optional cases that require the entire second checkpoint
+shard were skipped. CPU-only execution passed 59 tests and skipped 31.
+The suite covers all 4,080 E2M1/E8M0 pairs, the pinned first rows, repeated
+handle use without scalar extraction and the K=32 epilogue example.
+Fingerprinting reads the owned snapshot in chunks of at most 64 MiB.
+
+The [H100 results](h100-benchmark.json) contain all eight full-batch
+comparisons, five warmups and 20 CUDA-event samples per case. All BF16
+results matched the independent MX decoder bit for bit. For 112 experts,
+W1/W3 took 1.0242 ms and W2 took 1.0338 ms. The measured D2D copy roof was
+3.464 TB/s. The strict bandwidth includes packed bytes, scale bytes and BF16
+output bytes. It excludes the one-time handle construction. Only the strict
+path reports this bandwidth because the eager reference creates intermediates.
+
+Run from the repository root with a compiled SM90 extension. Set
+`RLK_KIMI_K31_SHARD_PATH` to the pinned shard for the optional checks.
+
+```bash
+export PYTHONPATH="$PWD"
+python -m pytest -q -ra tests/ops/moe/test_mxfp4_weight_dequant_k31.py
+python benchmarks/benchmark_kimi_k31_mxfp4_dequant.py \
+    --output artifacts/kimi-k31-mxfp4-dequant/h100-benchmark.json
+```
+
+## Earlier H200 measurements
 
 NVIDIA H200 SM90 on `cn271` (Slurm `19795454`, initial validation & exclusive GPU benchmark)
 and `cn275` (Slurm `19837927`, final review-hardened suite), PyTorch `2.14.0+cu130`, CUDA `13.0`.
 The extension was built for `sm_90a` with node-local build intermediates. Disassembly
 showed 128-bit loads on both aligned variants and 64-bit addresses in the dequantization kernels.
 
-## Correctness
+### Correctness
 
 - H200 pytest for the K31 and existing MX suites passed **88 tests** and skipped **2**
   on `cn275` (`19837927`). The two optional full Shard #2 cases skip unless
@@ -25,7 +54,7 @@ showed 128-bit loads on both aligned variants and 64-bit addresses in the dequan
   rejection (while permitting omitted `actorder`/`block_structure`), and eager rejection of
   invalid scales and requant inputs. [Item 07](https://github.com/RL-Align/RL-Kernel/pull/970)
 
-## Exclusive GPU measurements
+### Exclusive GPU measurements
 
 Measured on `cn271` (Slurm `19795454`); subsequent review-hardening commits modified only
 Python validation/dispatch and a host-side `!t.is_neg()` guard, leaving all device kernel code
@@ -48,5 +77,4 @@ casts to BF16. Both outputs matched bit-for-bit for every full batch.
 | w2 | 64 | 0.5104 | 3.495 | 84.5% | 1,344 | 14.6732 | 8,736.0 |
 | w2 | 112 | 0.8783 | 3.554 | 86.0% | 2,352 | 25.6288 | 15,288.0 |
 
-The managed foreground session stopped `sol-perf-background` before benchmarking and
-restored it afterward as step `19795454.29`. [Per-sample benchmark results](h200-benchmark.json)
+[H200 per-sample benchmark results](h200-benchmark.json)
