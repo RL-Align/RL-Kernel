@@ -9,6 +9,7 @@ import torch
 
 from rl_engine.moe.backends.sm90_fused_mlp import PROFILE, Sm90FusedMoeMlp
 from rl_engine.moe.contract import ORACLE_PROFILE
+from rl_engine.moe.mx_format import mx_quantize
 from rl_engine.moe.oracle import routed_expert_forward
 from rl_engine.validation.models.qwen4_lowbit_expert import (
     _prepare_expert,
@@ -46,6 +47,16 @@ def test_weight_payloads_include_scales_against_original_bf16():
     assert (down == 1.125).all()
 
 
+def test_weight_comparison_is_independent_of_cpu_autocast():
+    rng = torch.Generator().manual_seed(923)
+    inputs = [
+        torch.randn(shape, generator=rng).bfloat16() for shape in ((3, 32), (64, 32), (32, 32))
+    ]
+    expected = compare_expert_weights(*inputs)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        assert compare_expert_weights(*inputs) == expected
+
+
 def test_no_silent_padding_or_nonfinite_weights():
     x, gate_up, down = _inputs(ffn=33)
     with pytest.raises(ValueError, match="divisible"):
@@ -66,6 +77,15 @@ def test_p5_unit_route_clamps_and_requantizes():
     # BF16. MXFP8 rounds the tie to 96 before the down projection averages it.
     assert (saved["h_bf16"][0] == 100).all()
     assert torch.equal(result, batch.x * 96)
+
+
+def test_p5_packs_transposed_activations_for_sm90():
+    x, gate_up, down = _inputs()
+    transposed = x.T.contiguous().T
+    assert not transposed.is_contiguous()
+    batch = _prepare_expert(transposed, gate_up, down)
+    assert torch.equal(batch.x, x)
+    assert mx_quantize(batch.x, "e4m3").codes.is_contiguous()
 
 
 def test_reject_invalid_expert_inputs():

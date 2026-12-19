@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+from math import isfinite
 
 import torch
 from torch import Tensor
@@ -140,6 +141,12 @@ def compare_lowbit_rollout(
     a, b = a[mask], b[mask]
     if not torch.isfinite(a - b).all():
         raise ValueError("non-finite active logprob or difference")
+    if ((a > 0) | (b > 0)).any():
+        raise ValueError("active logprobs cannot be positive")
+    stats = asdict(summarize_logprob_drift(b, a))
+    if not isfinite(stats["mean_abs"]):
+        # The FP32 sum can overflow even when every absolute difference is finite.
+        stats["mean_abs"] = (b - a).abs().mean(dtype=torch.float64).item()
     diff = b.view(torch.int32) != a.view(torch.int32)
     return {
         "comparison_only": True,
@@ -150,7 +157,7 @@ def compare_lowbit_rollout(
         "token_ids_sha256": tensor_sha256(ids),
         "mask_sha256": tensor_sha256(mask),
         "logprobs": {
-            **asdict(summarize_logprob_drift(b, a)),
+            **stats,
             "changed_fp32_words": int(diff.sum()),
             "first_changed_token": (
                 int(mask.nonzero().flatten()[diff][0]) + 1 if diff.any() else None

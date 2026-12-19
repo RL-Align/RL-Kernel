@@ -80,6 +80,24 @@ def test_raw_drift_uses_target_indices_and_excludes_masked_scores():
         compare_lowbit_rollout(capture(), trial)
 
 
+def test_extreme_finite_scores_have_a_json_safe_mean():
+    base, trial = capture(), capture(MX)
+    base.logprobs.zero_()
+    trial.logprobs.fill_(torch.finfo(torch.float32).min)
+    report = compare_lowbit_rollout(base, trial)
+    json.dumps(report, allow_nan=False)
+    assert report["logprobs"]["mean_abs"] == torch.finfo(torch.float32).max
+
+
+def test_positive_values_are_not_logprobs():
+    trial = capture(MX)
+    trial.logprobs[0] = 0.5
+    with pytest.raises(ValueError, match="positive"):
+        compare_lowbit_rollout(capture(), trial)
+    mask = torch.tensor([False, True, True, True])
+    assert compare_lowbit_rollout(capture(), trial, mask=mask)["logprobs"]["active_count"] == 3
+
+
 def test_signed_zero_is_visible_even_with_zero_absolute_drift():
     base, trial = capture(), capture(MX)
     base.logprobs[0], trial.logprobs[0] = -0.0, 0.0

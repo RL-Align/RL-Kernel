@@ -56,7 +56,9 @@ assert report["comparison_only"] and not report["release_gate"]
 ```
 
 Score `i` predicts token `i + 1`. The optional boolean `mask` selects scores
-only. The first changed token is a zero-based position in the full sequence.
+only. Active scores must be finite and nonpositive. If the FP32 sum of
+absolute differences overflows, the comparator recomputes the mean in FP64.
+The first changed token is a zero-based position in the full sequence.
 The report counts changed FP32 words and summarizes absolute score differences.
 A sign change at zero counts as a word change with zero absolute error.
 
@@ -74,9 +76,9 @@ out of the top 512.
 Start from one BF16 routed expert with a unit routing weight. This example
 uses the model's hidden and intermediate widths with synthetic data.
 It quantizes both weight matrices independently from the same source.
-All three paths use FP32 matrix products, unclamped SwiGLU and BF16 rounding
-after the activation and down projection. The MX codecs use one E8M0 scale
-per 32 weights along the last dimension.
+The probe disables CPU autocast so all three paths use FP32 matrix products,
+unclamped SwiGLU and BF16 rounding after the activation and down projection.
+The MX codecs use one E8M0 scale per 32 weights along the last dimension.
 
 ```python
 import json

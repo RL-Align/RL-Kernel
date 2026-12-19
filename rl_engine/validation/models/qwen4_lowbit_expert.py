@@ -54,6 +54,7 @@ def _expert(x: Tensor, gate_up: Tensor, down: Tensor) -> Tensor:
 
 
 @torch.no_grad()
+@torch.autocast("cpu", enabled=False)
 def compare_expert_weights(x: Tensor, gate_up: Tensor, down: Tensor) -> dict:
     """Measure MXFP8 and MXFP4 storage against identical BF16 source weights on CPU.
 
@@ -90,7 +91,8 @@ def _prepare_expert(x: Tensor, gate_up: Tensor, down: Tensor) -> ExpertBatch:
     if hidden % 128 or ffn % 128:
         raise ValueError("SM90 requires H and F to be multiples of 128")
     return ExpertBatch(
-        x=x,
+        # Quantization can preserve strides, but the kernel requires packed rows.
+        x=x.contiguous(),
         expert_offsets=torch.tensor([0, rows], dtype=torch.int32, device=x.device),
         p_s=torch.ones(rows, dtype=torch.float32, device=x.device),
         w1=mx_quantize(gate_up.unsqueeze(0), "e2m1"),
@@ -116,7 +118,7 @@ def compare_sm90_expert(x: Tensor, gate_up: Tensor, down: Tensor) -> dict:
     batch = _prepare_expert(x, gate_up, down)
     reference, _ = routed_expert_forward(batch)
     candidate = replace(batch, numeric_profile=backend.numeric_profile).to("cuda")
-    output = backend.forward(candidate, mx_quantize(x, "e4m3").to("cuda"))
+    output = backend.forward(candidate, mx_quantize(batch.x, "e4m3").to("cuda"))
     if not output.is_cuda or output.dtype != torch.bfloat16 or output.shape != x.shape:
         raise RuntimeError("expected a CUDA BF16 expert output of shape [M,H]")
     actual = output.cpu()
