@@ -57,12 +57,44 @@ assert report["comparison_only"] and not report["release_gate"]
 3. **Check before scoring.** Supply the consuming actor's weight version, ordered sample IDs and loss masks directly from the trainer. A dataloader step cannot identify the generating policy. A mismatched snapshot, row or mask raises `ContractResolveError`.
 4. **Read the report.** Each histogram key is the actor version minus the token's policy version. Counts are per active token. The optional `max_staleness` is inclusive and defaults to no ceiling. The example limit of two is caller policy. `report["trainer"]` preserves the validated QW4-38 batch for replay.
 
-## Scope and tests
+## Enable the verl V1 integration
 
-The profile requires explicit calls at capture and consumption. It leaves scheduling, weight installation, importance weighting and loss computation to the trainer. Importing the module does not enable tracing. A missing QW4-38 dependency stops profiling.
+The companion patch targets the CUDA `colocate_async` trainer in verl at `64aef647d08113b2dc3643624ec916dbf025926d`. It is opt-in. Use a separate, clean checkout at that revision and make RL-Kernel with QW4-38 importable on the driver and rollout workers. This adapter uses the existing V1 TransferQueue path.
+
+From the RL-Kernel root, set `VERL_DIR` to the pinned verl checkout and apply the patch there.
+
+```bash
+patch="$PWD/rl_engine/integrations/orchestrators/verl/patches/qw4-68-verl.patch"
+git -C "$VERL_DIR" apply --check "$patch" && git -C "$VERL_DIR" apply "$patch"
+```
+
+Append these overrides to an existing CUDA V1 launch. Use a fresh report directory for each run, including restarts. The optional limit of two is an example.
+
+```bash
+trainer.v1.trainer_mode=colocate_async \
+  +trainer.v1.qw4_68.mode=colocate_async \
+  +trainer.v1.qw4_68.report_dir=/tmp/qw4-68-run-1 \
+  +trainer.v1.qw4_68.max_staleness=2
+```
+
+Omit the `qw4_68` settings to disable the profile. To label an off-policy comparison, change only `qw4_68.mode` to `off_policy`. Scheduling, importance weighting and the loss stay under verl's control. The adapter requires one local update per publication (`parameter_sync_step=1`) so the previous completed step identifies the actor used for scoring.
+
+### What crosses the queue
+
+1. Each training session gets a separate trace. The client captures raw replies before merging retries. Validation, teacher and reward calls do not contribute tokens. Cancellation clears the session trace.
+2. The worker aligns the generated IDs to the response and stores `qw4_policy_versions` as an int64 vector with `-1` at inactive positions. A digest in the tag binds the trajectory key, response IDs and versions. One session must produce one response. If a tool loop truncates generated tokens, the alignment check fails. The worker follows verl's failed-group handling.
+3. The trainer waits for the weight update to commit at initialization and after each step. After balancing it filters synthetic padding rows, reads the remaining keys in actor order, verifies the digest and both masks, and applies QW4-38 before computing old log probabilities. The acknowledgment comes from the checkpoint manager. It does not measure the weight bytes on each GPU.
+4. The driver writes `step-00000009.json` for actor version 9 and records active tokens, stale tokens, mixed-version samples and maximum lag under `qw4_68/`. Existing files are protected against overwrite. Store the reports with the run's private artifacts because they include trajectory IDs.
+
+The extra queue read, digest calculation, refit wait and report write can affect throughput. Keep profiled runs separate from performance measurements. A live CUDA run still needs to confirm that a request interrupted across a refit records the correct transition with real weights.
+
+## CPU tests
+
+Run with QW4-38 and its tests available in the checkout.
 
 ```bash
 python -m pytest -q tests/integrations/engines/rollout/test_qwen4_async.py \
+  tests/integrations/orchestrators/verl/test_qwen4_async.py \
   tests/contracts/test_qwen4_async_trainer.py \
   tests/contracts/test_qwen4_ws2_trainer_mode.py
 ```

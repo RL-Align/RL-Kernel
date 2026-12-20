@@ -1,0 +1,200 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
+"""CPU integration checks for QW4-68 at the rollout queue and actor boundaries."""
+
+import json
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from rl_engine.contracts.numerical import ContractResolveError
+from rl_engine.integrations.engines.rollout.qwen4_async import ResponseTrace
+from rl_engine.integrations.orchestrators.verl.qwen4_async import (
+    AsyncTrainerProfile,
+    attach_policy_versions,
+)
+
+
+class Queue:
+    def __init__(self):
+        self.rows = {}
+        self.tags = {}
+        self.reads = []
+
+    def put(self, key, split, gap):
+        trace = ResponseTrace(key)
+        ids = [11, 12, 13, 14, 15, 16]
+        trace.record_chunk(ids[:split], policy_version=7)
+        trace.record_chunk(ids[split:], policy_version=9)
+        mask = torch.tensor([1] * split + [0] * gap + [1] * (6 - split))
+        field = {
+            "responses": torch.tensor(ids[:split] + [90] * gap + ids[split:]),
+            "response_mask": mask,
+            "loss_mask": mask.clone(),
+        }
+        tag = {"global_steps": 1}  # The prompt's enqueue time is unrelated to the policy.
+        attach_policy_versions(trace, key, field, tag)
+        self.rows[key], self.tags[key] = field, tag
+
+    def kv_batch_get(self, *, keys, partition_id, select_fields):
+        assert partition_id == "train"
+        self.reads.append(keys)
+        return {
+            name: torch.nested.as_nested_tensor(
+                [self.rows[key][name] for key in keys], layout=torch.jagged
+            )
+            for name in select_fields
+        }
+
+
+class Manager:
+    def __init__(self):
+        self.events = []
+        self.fail = False
+
+    def update_weights(self, step):
+        self.events.append(("publish", step))
+
+    def wait_for_weight_update(self):
+        if self.fail:
+            raise RuntimeError("replica failed")
+        self.events.append(("commit", self.events[-1][1]))
+
+
+def profile(tmp_path, mode="colocate_async", limit=2):
+    settings = {"mode": mode, "report_dir": str(tmp_path), "max_staleness": limit}
+    return AsyncTrainerProfile({"trainer_mode": "colocate_async", "qw4_68": settings}, 1)
+
+
+@pytest.fixture
+def queued():
+    queue = Queue()
+    queue.put("a", 1, 2)
+    queue.put("b", 5, 1)
+    # The padding helper copies a real trajectory tag and injects a synthetic row.
+    batch = SimpleNamespace(
+        partition_id="train",
+        keys=["b", "pad", "a"],
+        tags=[queue.tags["b"], dict(queue.tags["a"], is_padding=True), queue.tags["a"]],
+    )
+    return queue, batch
+
+
+@pytest.mark.parametrize("mode", ["colocate_async", "off_policy"])
+def test_reordered_ragged_responses_before_scoring(tmp_path, queued, mode):
+    pytest.importorskip("rl_engine.contracts.qwen4_trainer_mode", reason="requires QW4-38")
+    queue, batch = queued
+    tracker = profile(tmp_path, mode)
+    manager = Manager()
+    tracker.publish(manager, 7)
+    tracker.publish(manager, 9)
+    assert manager.events == [("publish", 7), ("commit", 7), ("publish", 9), ("commit", 9)]
+    metrics = {}
+    report = tracker.before_scoring(queue, batch, 9, metrics)
+    assert queue.reads == [["b", "a"]]
+    assert report["trainer"]["mode"] == mode
+    assert report["trainer"]["refit_acked"] is True
+    assert report["comparison_only"] and not report["release_gate"]
+    assert report["tokens_by_staleness"] == {"0": 6, "2": 6}
+    first, second = report["trainer"]["samples"]
+    assert [first["sample_id"], second["sample_id"]] == ["b", "a"]
+    assert first["token_policy_versions"] == [7, 7, 7, 7, 7, -1, 9]
+    assert second["token_policy_versions"] == [7, -1, -1, 9, 9, 9, 9, 9]
+    assert metrics == {
+        "qw4_68/active_tokens": 12,
+        "qw4_68/stale_tokens": 6,
+        "qw4_68/mixed_version_samples": 2,
+        "qw4_68/max_token_staleness": 2,
+    }
+    assert json.loads((tmp_path / "step-00000009.json").read_text()) == report
+
+
+@pytest.mark.parametrize("field", ["qw4_policy_versions", "responses", "loss_mask"])
+def test_corrupted_row_stops_before_scoring(tmp_path, queued, field):
+    queue, batch = queued
+    tracker = profile(tmp_path)
+    tracker.publish(Manager(), 9)
+    queue.rows["a"][field][0] -= 1
+    with pytest.raises(ContractResolveError, match="in transit|loss_mask"):
+        tracker.before_scoring(queue, batch, 9, {})
+    assert not list(tmp_path.iterdir())
+
+
+def test_swapped_rows_with_identical_tokens_and_masks(tmp_path):
+    queue = Queue()
+    queue.put("a", 1, 0)
+    queue.put("b", 5, 0)
+    queue.rows["a"], queue.rows["b"] = queue.rows["b"], queue.rows["a"]
+    batch = SimpleNamespace(partition_id="train", keys=["a", "b"], tags=list(queue.tags.values()))
+    tracker = profile(tmp_path)
+    tracker.publish(Manager(), 9)
+    with pytest.raises(ContractResolveError, match="in transit"):
+        tracker.before_scoring(queue, batch, 9, {})
+
+
+def test_failed_refit_invalidates_previous_ack(tmp_path, queued):
+    queue, batch = queued
+    manager = Manager()
+    tracker = profile(tmp_path)
+    tracker.publish(manager, 9)
+    with pytest.raises(ContractResolveError, match="acknowledged"):
+        tracker.before_scoring(queue, batch, 10, {})
+    manager.fail = True
+    with pytest.raises(RuntimeError, match="replica failed"):
+        tracker.publish(manager, 10)
+    for version in (9, 10):
+        with pytest.raises(ContractResolveError, match="acknowledged"):
+            tracker.before_scoring(queue, batch, version, {})
+    assert not queue.reads
+
+
+def test_queue_cannot_override_trainer_limit(tmp_path, queued):
+    pytest.importorskip("rl_engine.contracts.qwen4_trainer_mode", reason="requires QW4-38")
+    queue, batch = queued
+    tracker = profile(tmp_path, limit=1)
+    tracker.publish(Manager(), 9)
+    batch.tags[0]["max_staleness"] = 99
+    with pytest.raises(ContractResolveError, match="exceeds"):
+        tracker.before_scoring(queue, batch, 9, {})
+    assert not list(tmp_path.iterdir())
+
+
+def test_reject_ambiguous_publication_schedule(tmp_path):
+    v1 = {"trainer_mode": "colocate_async", "qw4_68": {"report_dir": str(tmp_path)}}
+    with pytest.raises(ContractResolveError, match="parameter_sync_step"):
+        AsyncTrainerProfile(v1, 2)
+    with pytest.raises(ContractResolveError, match="colocate_async"):
+        AsyncTrainerProfile(dict(v1, trainer_mode="sync"), 1)
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [{"mode": "sync_colocate"}, {"max_staleness": True}, {"max_staleness": -1}, {"strict": True}],
+)
+def test_bad_options_rejected_before_weight_publication(tmp_path, invalid):
+    settings = {"report_dir": str(tmp_path), **invalid}
+    with pytest.raises(ContractResolveError):
+        AsyncTrainerProfile({"trainer_mode": "colocate_async", "qw4_68": settings}, 1)
+
+
+def test_missing_tag_or_synthetic_only_batch_stops_before_scoring(tmp_path, queued):
+    queue, batch = queued
+    tracker = profile(tmp_path)
+    tracker.publish(Manager(), 9)
+    batch.tags[0] = {}
+    with pytest.raises(ContractResolveError, match="in transit"):
+        tracker.before_scoring(queue, batch, 9, {})
+    batch.tags = [{"is_padding": True} for _ in batch.keys]
+    with pytest.raises(ContractResolveError, match="non-empty training batch"):
+        tracker.before_scoring(queue, batch, 9, {})
+    assert len(queue.reads) == 1
+
+
+def test_capture_rejects_relabelled_session():
+    trace = ResponseTrace("prompt_0_0")
+    trace.record_chunk([0], policy_version=0)
+    field = {"responses": torch.tensor([0]), "response_mask": torch.tensor([1])}
+    with pytest.raises(ContractResolveError, match="different trajectory"):
+        attach_policy_versions(trace, "prompt_1_0", field, {})
