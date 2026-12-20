@@ -1,0 +1,116 @@
+{
+  "workers": [
+    {
+      "arithmetic": {
+        "indexer": {
+          "hadamard": false,
+          "kernel": "rl_engine.backends.rocm.attention.v41_index_mxfp4",
+          "logits": "fp32; exact per-32 block dots, blocks then heads added in index order",
+          "order": "rope_then_quant",
+          "quant": "mxfp4",
+          "quant_block": 32,
+          "row": "68 bytes: 64 code bytes, low nibble first, then 4 ue8m0 bytes",
+          "scale_fmt": "ue8m0",
+          "tie_break": "smaller_logical_id",
+          "topk": 512,
+          "weights": "fp32(weights_proj(x)) * fp32(index_head_dim**-0.5 * index_n_heads**-0.5)"
+        },
+        "mhc": {
+          "controller_eps": "norm_eps",
+          "controller_order": "project_then_scale",
+          "controller_rms": "fp32 over flattened hc*dim, one statistic per token",
+          "hc_mult": 4,
+          "sinkhorn_eps": 1e-06,
+          "sinkhorn_iters": 20
+        },
+        "rms_norm_eps": 1e-20,
+        "rope": {
+          "compress_theta": 160000,
+          "rope_head_dim": 64,
+          "theta": 10000,
+          "yarn_factor": 16
+        },
+        "swa": {
+          "cache": "fp8",
+          "window": 128
+        },
+        "weights": {
+          "block": [
+            32,
+            32
+          ],
+          "experts": "fp4",
+          "scale_fmt": "ue8m0"
+        }
+      },
+      "config_sha256": "8be45ce0476004a3f529fd896115a4a2e800a129ad2d3ec05b16050f52e21879",
+      "features": {
+        "bounded_replay": false,
+        "cp": false,
+        "dspark": false,
+        "graph": false,
+        "multimodal": false,
+        "prefix_cache": false,
+        "tp": false
+      },
+      "fingerprints": {
+        "checkpoint": "8471a465bbadeb33ed326f1a79f6194818742041251c2f45eecc5afe67c5afa2",
+        "engram": "8dd6ebb2995e3e9a6da130f0e0f2ff19c055b4f6f26b13f71ace9cd2e0c58c0d"
+      },
+      "model_id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+      "profile": {
+        "decoder_layer_ids": [
+          20,
+          21,
+          22,
+          24
+        ],
+        "encoder_layer_ids": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "fingerprint": "f2706647dbc489bf74a78d6ecbf06e7b22e15a59661ec6a53bd76aade1beedb3",
+        "model_id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        "name": "4+4",
+        "revision": "08c8657f02291e11b6f6b63e0e16014f8e748518"
+      },
+      "revision": "08c8657f02291e11b6f6b63e0e16014f8e748518",
+      "stack": {
+        "gpu_arch": "gfx950:sramecc+:xnack-",
+        "hip": "7.15.26333",
+        "rccl": [
+          2,
+          30,
+          4
+        ],
+        "versions": {
+          "amd-aiter": "0.1.29",
+          "torch": "2.13.0+rocm10.0.0",
+          "triton": "3.8.0+git669b31ac",
+          "vllm": "0.34.0rc1.dev366+gc07d58dc8.rocm100"
+        }
+      }
+    }
+  ],
+  "env": {
+    "AITER_ROCM_ARCH": "gfx942;gfx950",
+    "HIP_PATH": "/usr/local/lib/python3.12/dist-packages/_rocm_sdk_devel",
+    "HIP_VISIBLE_DEVICES": "4",
+    "TRITON_CACHE_DIR": "/home/huxie/RLkernel/work/cache/triton",
+    "HIP_FORCE_DEV_KERNARG": "1",
+    "HIP_DEVICE_LIB_PATH": "/usr/local/lib/python3.12/dist-packages/_rocm_sdk_core/lib/llvm/amdgcn/bitcode",
+    "HIP_CLANG_PATH": "/usr/local/lib/python3.12/dist-packages/_rocm_sdk_devel/lib/llvm/bin",
+    "AITER_GPU_ARCHS": "gfx950",
+    "AITER_ASM_DIR": "/usr/local/lib/python3.12/dist-packages/aiter_meta/hsa/",
+    "RLK_DSV41_ROLLOUT": "1",
+    "RLK_DSV41_PROVENANCE_DIR": "/home/huxie/RLkernel/work/evidence/mi355_engine_4p4/runA",
+    "RLK_DSV41_INDEXER_RECORD": "/home/huxie/RLkernel/work/evidence/mi355_engine_4p4/recA",
+    "TRITON_CACHE_AUTOTUNING": "1",
+    "AITER_SITUV2_A4W4": "1",
+    "VLLM_USE_DEEP_GEMM_E8M0": "1",
+    "VLLM_USE_TRITON_AWQ": "1",
+    "VLLM_WORKER_MULTIPROC_METHOD": "spawn"
+  }
+}
