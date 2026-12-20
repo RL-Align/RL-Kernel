@@ -13,7 +13,7 @@ import math
 import os
 import platform
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 from typing import Any
 
@@ -117,6 +117,64 @@ def _check_object(expected: torch.Tensor, observed: torch.Tensor) -> dict[str, A
     else:
         status = "passed" if passed else "failed"
     return {"status": status, **stats}
+
+
+def _error_check(error: BaseException) -> dict[str, Any]:
+    """Schema-compatible failed check for an exception raised by the tested helper."""
+    return {
+        "status": "failed",
+        "expected_shape": [],
+        "observed_shape": [],
+        "expected_dtype": "unavailable",
+        "observed_dtype": "unavailable",
+        "shape_match": False,
+        "dtype_match": False,
+        "bitwise_equal": False,
+        "mismatched_elements": None,
+        "first_flat_index": None,
+        "total_elements": 0,
+        "error": f"{type(error).__name__}: {error}",
+    }
+
+
+def _metadata_check(expected: Sequence[int], observed_fn: Callable[[], Any]) -> dict[str, Any]:
+    """Compare tested integer geometry metadata against independent geometry."""
+    try:
+        expected_tensor = torch.tensor(tuple(expected), dtype=torch.int64)
+    except Exception as exc:
+        return _error_check(exc)
+    try:
+        observed = observed_fn()
+        if isinstance(observed, (str, bytes)) or not isinstance(observed, (tuple, list)):
+            raise TypeError(f"observed metadata must be tuple/list, got {type(observed).__name__}")
+        observed_values = tuple(observed)
+        if any(not _is_int(value) for value in observed_values):
+            raise TypeError("observed metadata entries must be ints")
+        observed_tensor = torch.tensor(observed_values, dtype=torch.int64)
+    except Exception as exc:
+        return _error_check(exc)
+    return _check_object(expected_tensor, observed_tensor)
+
+
+def _safe_check(
+    expected_fn: Callable[[], torch.Tensor], observed_fn: Callable[[], torch.Tensor]
+) -> dict[str, Any]:
+    try:
+        expected = expected_fn()
+    except Exception as exc:
+        return _error_check(exc)
+    try:
+        observed = observed_fn()
+    except Exception as exc:
+        return _error_check(exc)
+    return _check_object(expected, observed)
+
+
+def _attempt(fn: Callable[[], Any]) -> tuple[Any | None, BaseException | None]:
+    try:
+        return fn(), None
+    except Exception as exc:
+        return None, exc
 
 
 def _oracle_entry(
@@ -1894,19 +1952,55 @@ def _independent_gdn_rank_geometry(
     }
 
 
+def _gdn_expected_channel_slices(
+    full: torch.Tensor,
+    *,
+    channel_axis: int,
+    geometry: Mapping[str, Any],
+    order: Sequence[str] | None = None,
+) -> torch.Tensor:
+    effective_order = geometry["channel_order"] if order is None else order
+    pieces = []
+    for group in effective_order:
+        key = f"{group}_channel_range"
+        start, count = geometry[key]
+        pieces.append(full.narrow(channel_axis, start, count))
+    return torch.cat(pieces, dim=channel_axis).contiguous()
+
+
 def _gdn_explicit_expected_channel_slices(
     full: torch.Tensor,
     *,
     channel_axis: int,
     geometry: Mapping[str, Any],
 ) -> torch.Tensor:
-    order = geometry["channel_order"]
-    pieces = []
-    for group in order:
-        key = f"{group}_channel_range"
-        start, count = geometry[key]
-        pieces.append(full.narrow(channel_axis, start, count))
-    return torch.cat(pieces, dim=channel_axis).contiguous()
+    return _gdn_expected_channel_slices(full, channel_axis=channel_axis, geometry=geometry)
+
+
+_GDN_CHANNEL_ORDER_CODES = {"q": 0, "k": 1, "v": 2}
+_GDN_PERSISTENT_OWNERSHIP_CHECK_SUFFIXES = (
+    "A_log",
+    "dt_bias",
+    "state_initial",
+    "conv_weight",
+    "conv_bias",
+    "conv_state.dim_first",
+    "conv_state.sd",
+    "conv_state_bf16.dim_first",
+    "conv_state_bf16.sd",
+    "norm_weight",
+    "channel_order",
+    "channel_total",
+    "local_channel_total",
+    "global_channel_range.q",
+    "global_channel_range.k",
+    "global_channel_range.v",
+    "local_channel_range.q",
+    "local_channel_range.k",
+    "local_channel_range.v",
+    "reorder_local_conv_weight",
+    "reorder_local_conv_state",
+)
 
 
 def run_qwen4_gdn_sp_equivalence(
@@ -1948,12 +2042,25 @@ def run_qwen4_gdn_sp_equivalence(
         if sum(shards) != total:
             raise UlyssesSPError("shard_lengths must sum to total tokens")
     topology = UlyssesSPTopology(sp_size=sp_size, sp_rank=0, shard_lengths=shards)
-    layout0 = Qwen4GDNSPLayout(topology, channel_order=order)
-    slicing0 = layout0.require_supported()
     bounds = _rank_bounds(shards)
     hk, hv, k_dim, v_dim = 16, 32, 128, 128
     blocks = len(seqs)
     conv_width = 4
+    # Fixture sizing/ownership metadata come from independent geometry, never from
+    # the layout/slicing implementation under test.
+    geometries = [
+        _independent_gdn_rank_geometry(
+            num_k_heads=hk,
+            num_v_heads=hv,
+            key_dim=k_dim,
+            value_dim=v_dim,
+            sp_size=sp_size,
+            rank=r,
+            channel_order=order,
+        )
+        for r in range(sp_size)
+    ]
+    channel_total = geometries[0]["channel_total"]
 
     with _harness_numeric_context() as ambient_threads:
         environment = _environment(ambient_threads)
@@ -1961,9 +2068,9 @@ def run_qwen4_gdn_sp_equivalence(
         kw = dict(generator=g_param, dtype=torch.float32, device="cpu")
         A_log = torch.randn(hv, **kw) * 0.5
         dt_bias = torch.randn(hv, **kw) * 0.1
-        conv_weight = torch.randn(slicing0.channel_total, conv_width, **kw) * 0.05
-        conv_bias = torch.randn(slicing0.channel_total, **kw) * 0.05
-        conv_state = torch.randn(blocks, slicing0.channel_total, conv_width - 1, **kw) * 0.1
+        conv_weight = torch.randn(channel_total, conv_width, **kw) * 0.05
+        conv_bias = torch.randn(channel_total, **kw) * 0.05
+        conv_state = torch.randn(blocks, channel_total, conv_width - 1, **kw) * 0.1
         initial_state = torch.randn(blocks, hv, v_dim, k_dim, **kw) * 0.1
         norm_shape = (hv, v_dim) if norm_weight_per_head else (v_dim,)
         norm_weight = (1.0 + 0.1 * torch.randn(*norm_shape, **kw)).contiguous()
@@ -2057,23 +2164,43 @@ def run_qwen4_gdn_sp_equivalence(
             )
             for r in range(sp_size)
         ]
-        geometries = [
-            _independent_gdn_rank_geometry(
-                num_k_heads=hk,
-                num_v_heads=hv,
-                key_dim=k_dim,
-                value_dim=v_dim,
-                sp_size=sp_size,
-                rank=r,
-                channel_order=order,
-            )
-            for r in range(sp_size)
-        ]
         # SP1 persistent ownership checks at step 1.
+        expected_order_codes = tuple(_GDN_CHANNEL_ORDER_CODES[g] for g in order)
         for r in range(sp_size):
             layout_r = layouts[r]
             geom = geometries[r]
             v_range = geom["v_head_range"]
+            checks[f"r{r}.step1.control.ownership.channel_order"] = _metadata_check(
+                expected_order_codes,
+                lambda lay=layout_r: tuple(
+                    _GDN_CHANNEL_ORDER_CODES[g] for g in lay.require_supported().channel_order
+                ),
+            )
+            checks[f"r{r}.step1.control.ownership.channel_total"] = _metadata_check(
+                (geom["channel_total"],),
+                lambda lay=layout_r: (lay.require_supported().channel_total,),
+            )
+            checks[f"r{r}.step1.control.ownership.local_channel_total"] = _metadata_check(
+                (geom["local_channel_total"],),
+                lambda lay=layout_r: (lay.require_supported().local_channel_total,),
+            )
+            for group in ("q", "k", "v"):
+                checks[f"r{r}.step1.control.ownership.global_channel_range.{group}"] = (
+                    _metadata_check(
+                        geom[f"{group}_channel_range"],
+                        lambda lay=layout_r, g=group: lay.require_supported().global_channel_range(
+                            g
+                        ),
+                    )
+                )
+                checks[f"r{r}.step1.control.ownership.local_channel_range.{group}"] = (
+                    _metadata_check(
+                        geom["local_channel_ranges"][group],
+                        lambda lay=layout_r, g=group: (
+                            lay.require_supported().local_channel_ranges()[g]
+                        ),
+                    )
+                )
             slicing_checks = [
                 (
                     "A_log",
@@ -2090,12 +2217,11 @@ def run_qwen4_gdn_sp_equivalence(
             ]
             for suffix, full, observed_fn, expected_fn in slicing_checks:
                 name = f"r{r}.step1.control.ownership.{suffix}"
-                check = _check_object(expected_fn(), observed_fn())
-                checks[name] = check
+                checks[name] = _safe_check(expected_fn, observed_fn)
             exp_state = initial_state.to(state_dtype).narrow(1, *v_range)
-            obs_state = layout_r.slice_initial_state(initial_state.to(state_dtype))
-            checks[f"r{r}.step1.control.ownership.state_initial"] = _check_object(
-                exp_state, obs_state
+            checks[f"r{r}.step1.control.ownership.state_initial"] = _safe_check(
+                lambda es=exp_state: es,
+                lambda lay=layout_r: lay.slice_initial_state(initial_state.to(state_dtype)),
             )
             exp_weight = _gdn_explicit_expected_channel_slices(
                 conv_weight, channel_axis=0, geometry=geom
@@ -2107,52 +2233,112 @@ def run_qwen4_gdn_sp_equivalence(
                 conv_state, channel_axis=1, geometry=geom
             )
             exp_cs_sd = exp_cs_df
-            obs_w, obs_b, obs_cs = layout_r.slice_conv_parameters(
-                conv_weight, conv_bias, conv_state, state_layout="dim_first"
+            obs_df, err_df = _attempt(
+                lambda lay=layout_r: lay.slice_conv_parameters(
+                    conv_weight, conv_bias, conv_state, state_layout="dim_first"
+                )
             )
-            _, _, obs_cs_sd = layout_r.slice_conv_parameters(
-                conv_weight,
-                conv_bias,
-                conv_state.transpose(-1, -2).contiguous(),
-                state_layout="sd",
+            obs_w = obs_b = obs_cs = None
+            if err_df is None:
+                obs_w, obs_b, obs_cs = obs_df
+                checks[f"r{r}.step1.control.ownership.conv_weight"] = _check_object(
+                    exp_weight, obs_w
+                )
+                checks[f"r{r}.step1.control.ownership.conv_bias"] = _check_object(exp_bias, obs_b)
+                checks[f"r{r}.step1.control.ownership.conv_state.dim_first"] = _check_object(
+                    exp_cs_df, obs_cs
+                )
+            else:
+                for suffix in ("conv_weight", "conv_bias", "conv_state.dim_first"):
+                    checks[f"r{r}.step1.control.ownership.{suffix}"] = _error_check(err_df)
+            obs_sd, err_sd = _attempt(
+                lambda lay=layout_r: lay.slice_conv_parameters(
+                    conv_weight,
+                    conv_bias,
+                    conv_state.transpose(-1, -2).contiguous(),
+                    state_layout="sd",
+                )
             )
-            checks[f"r{r}.step1.control.ownership.conv_weight"] = _check_object(exp_weight, obs_w)
-            checks[f"r{r}.step1.control.ownership.conv_bias"] = _check_object(exp_bias, obs_b)
-            checks[f"r{r}.step1.control.ownership.conv_state.dim_first"] = _check_object(
-                exp_cs_df, obs_cs
-            )
-            checks[f"r{r}.step1.control.ownership.conv_state.sd"] = _check_object(
-                exp_cs_sd, obs_cs_sd
-            )
+            if err_sd is None:
+                _, _, obs_cs_sd = obs_sd
+                checks[f"r{r}.step1.control.ownership.conv_state.sd"] = _check_object(
+                    exp_cs_sd, obs_cs_sd
+                )
+            else:
+                checks[f"r{r}.step1.control.ownership.conv_state.sd"] = _error_check(err_sd)
             exp_cs_bf_df = _gdn_explicit_expected_channel_slices(
                 conv_state.to(torch.bfloat16), channel_axis=1, geometry=geom
             )
             exp_cs_bf_sd = exp_cs_bf_df
-            _, _, obs_bf_df = layout_r.slice_conv_parameters(
-                conv_weight, conv_bias, conv_state.to(torch.bfloat16), state_layout="dim_first"
+            obs_bf_df, err_bf_df = _attempt(
+                lambda lay=layout_r: lay.slice_conv_parameters(
+                    conv_weight, conv_bias, conv_state.to(torch.bfloat16), state_layout="dim_first"
+                )
             )
-            _, _, obs_bf_sd = layout_r.slice_conv_parameters(
-                conv_weight,
-                conv_bias,
-                conv_state.to(torch.bfloat16).transpose(-1, -2).contiguous(),
-                state_layout="sd",
-            )
-            checks[f"r{r}.step1.control.ownership.conv_state_bf16.dim_first"] = _check_object(
-                exp_cs_bf_df, obs_bf_df
-            )
-            checks[f"r{r}.step1.control.ownership.conv_state_bf16.sd"] = _check_object(
-                exp_cs_bf_sd, obs_bf_sd
-            )
-            obs_norm, policy = layout_r.slice_norm_weight(norm_weight)
-            if norm_weight_per_head:
-                exp_norm = norm_weight.narrow(0, *v_range)
-                exp_policy = "per_head"
+            if err_bf_df is None:
+                _, _, obs_bf_df_tensor = obs_bf_df
+                checks[f"r{r}.step1.control.ownership.conv_state_bf16.dim_first"] = _check_object(
+                    exp_cs_bf_df, obs_bf_df_tensor
+                )
             else:
-                exp_norm = norm_weight
-                exp_policy = "replicated"
-            norm_check = _check_object(exp_norm, obs_norm)
-            if policy != exp_policy:
-                norm_check["status"] = "failed"
+                checks[f"r{r}.step1.control.ownership.conv_state_bf16.dim_first"] = _error_check(
+                    err_bf_df
+                )
+            obs_bf_sd, err_bf_sd = _attempt(
+                lambda lay=layout_r: lay.slice_conv_parameters(
+                    conv_weight,
+                    conv_bias,
+                    conv_state.to(torch.bfloat16).transpose(-1, -2).contiguous(),
+                    state_layout="sd",
+                )
+            )
+            if err_bf_sd is None:
+                _, _, obs_bf_sd_tensor = obs_bf_sd
+                checks[f"r{r}.step1.control.ownership.conv_state_bf16.sd"] = _check_object(
+                    exp_cs_bf_sd, obs_bf_sd_tensor
+                )
+            else:
+                checks[f"r{r}.step1.control.ownership.conv_state_bf16.sd"] = _error_check(err_bf_sd)
+            exp_reordered_w = _gdn_expected_channel_slices(
+                conv_weight, channel_axis=0, geometry=geom, order=("q", "k", "v")
+            )
+            exp_reordered_cs = _gdn_expected_channel_slices(
+                conv_state, channel_axis=1, geometry=geom, order=("q", "k", "v")
+            )
+            if err_df is None:
+                checks[f"r{r}.step1.control.ownership.reorder_local_conv_weight"] = _safe_check(
+                    lambda ew=exp_reordered_w: ew,
+                    lambda lay=layout_r, w=obs_w: lay.reorder_local_conv_channels(
+                        w.transpose(0, 1).contiguous(), channel_axis=1
+                    )
+                    .transpose(0, 1)
+                    .contiguous(),
+                )
+                checks[f"r{r}.step1.control.ownership.reorder_local_conv_state"] = _safe_check(
+                    lambda ecs=exp_reordered_cs: ecs,
+                    lambda lay=layout_r, cs=obs_cs: lay.reorder_local_conv_channels(cs),
+                )
+            else:
+                checks[f"r{r}.step1.control.ownership.reorder_local_conv_weight"] = _error_check(
+                    err_df
+                )
+                checks[f"r{r}.step1.control.ownership.reorder_local_conv_state"] = _error_check(
+                    err_df
+                )
+            norm_obs, norm_err = _attempt(lambda lay=layout_r: lay.slice_norm_weight(norm_weight))
+            if norm_err is not None:
+                norm_check = _error_check(norm_err)
+            else:
+                obs_norm, policy = norm_obs
+                if norm_weight_per_head:
+                    exp_norm = norm_weight.narrow(0, *v_range)
+                    exp_policy = "per_head"
+                else:
+                    exp_norm = norm_weight
+                    exp_policy = "replicated"
+                norm_check = _check_object(exp_norm, obs_norm)
+                if policy != exp_policy:
+                    norm_check["status"] = "failed"
             checks[f"r{r}.step1.control.ownership.norm_weight"] = norm_check
 
         # Arm state banks.
@@ -2434,18 +2620,7 @@ def run_qwen4_gdn_sp_equivalence(
                 # persistent ownership failures taint all steps
                 persistent_failed = any(
                     checks.get(f"r{r}.step1.control.ownership.{name}", {}).get("status") == "failed"
-                    for name in (
-                        "A_log",
-                        "dt_bias",
-                        "state_initial",
-                        "conv_weight",
-                        "conv_bias",
-                        "conv_state.dim_first",
-                        "conv_state.sd",
-                        "conv_state_bf16.dim_first",
-                        "conv_state_bf16.sd",
-                        "norm_weight",
-                    )
+                    for name in _GDN_PERSISTENT_OWNERSHIP_CHECK_SUFFIXES
                 )
                 if persistent_failed:
                     out_struct["status"] = state_struct["status"] = "control_failure"

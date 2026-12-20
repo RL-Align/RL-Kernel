@@ -830,14 +830,69 @@ def _invalid_input_worker(rank: int, port: int, scenario: str, result_dir: str) 
             z = _pattern((2, 32, 128), offset=1.25)
             b = _pattern((2, 32), offset=1.5)
             if rank == 0:
-                rows = torch.tensor([0, 0, 1, 1], dtype=torch.int64)
+                rows = torch.tensor([0, 2, 4], dtype=torch.int64)
                 cols = torch.tensor([0, 1, 0, 1], dtype=torch.int64)
                 vals = torch.tensor([0.1, 0.2, 0.3, 0.4], dtype=torch.float32)
-                a = torch.sparse_csr_tensor(rows, cols, vals, size=(2, 32))
+                a = torch.sparse_csr_tensor(rows, cols, vals, size=(2, 32), check_invariants=True)
             else:
                 a = _pattern((2, 32), offset=1.75)
             try:
                 gdn.to_head_sharded(q, k, v, z, a, b, transport=transport)
+            except UlyssesSPPreflightError as exc:
+                outcome = "preflight_error"
+                message = str(exc)
+            except Exception as exc:  # pragma: no cover - failure path probe
+                outcome = f"other:{type(exc).__name__}:{exc}"
+        elif scenario == "gdn_nested_q":
+            gdn = Qwen4GDNSPLayout(topo)
+            if rank == 0:
+                q = torch.nested.nested_tensor(
+                    [_pattern((1, 16, 128), offset=0.5), _pattern((1, 16, 128), offset=0.55)],
+                    layout=torch.strided,
+                )
+            else:
+                q = _pattern((2, 16, 128), offset=0.5)
+            k = _pattern((2, 16, 128), offset=0.75)
+            v = _pattern((2, 32, 128), offset=1.0)
+            z = _pattern((2, 32, 128), offset=1.25)
+            a = _pattern((2, 32), offset=1.5)
+            b = _pattern((2, 32), offset=1.75)
+            try:
+                gdn.to_head_sharded(q, k, v, z, a, b, transport=transport)
+            except UlyssesSPPreflightError as exc:
+                outcome = "preflight_error"
+                message = str(exc)
+            except Exception as exc:  # pragma: no cover - failure path probe
+                outcome = f"other:{type(exc).__name__}:{exc}"
+        elif scenario == "qsa_nested_q":
+            qsa = Qwen4QSASPLayout(topo, dense_proxy=True)
+            if rank == 0:
+                q = torch.nested.nested_tensor(
+                    [_pattern((1, 16, 256), offset=0.5), _pattern((1, 16, 256), offset=0.55)],
+                    layout=torch.strided,
+                )
+            else:
+                q = _pattern((2, 16, 256), offset=0.5)
+            k = _pattern((2, 2, 256), offset=0.75)
+            v = _pattern((2, 2, 256), offset=1.0)
+            try:
+                qsa.to_head_sharded(q, k, v, transport=transport)
+            except UlyssesSPPreflightError as exc:
+                outcome = "preflight_error"
+                message = str(exc)
+            except Exception as exc:  # pragma: no cover - failure path probe
+                outcome = f"other:{type(exc).__name__}:{exc}"
+        elif scenario == "gdn_nested_out":
+            gdn = Qwen4GDNSPLayout(topo)
+            if rank == 0:
+                out = torch.nested.nested_tensor(
+                    [_pattern((2, 16, 128), offset=0.5), _pattern((2, 16, 128), offset=0.55)],
+                    layout=torch.strided,
+                )
+            else:
+                out = _pattern((4, 16, 128), offset=0.5)
+            try:
+                gdn.to_sequence_sharded(out, transport=transport)
             except UlyssesSPPreflightError as exc:
                 outcome = "preflight_error"
                 message = str(exc)
@@ -869,9 +924,11 @@ def _invalid_input_worker(rank: int, port: int, scenario: str, result_dir: str) 
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("scenario", ["gdn_csr_a", "sparse_grad"])
+@pytest.mark.parametrize(
+    "scenario", ["gdn_csr_a", "sparse_grad", "gdn_nested_q", "qsa_nested_q", "gdn_nested_out"]
+)
 def test_single_rank_invalid_input_synchronized_preflight_without_hang(tmp_path, scenario):
-    """One rank's invalid layout must fail both ranks synchronously (no hang)."""
+    """One rank's invalid input must fail both ranks synchronously (no hang)."""
     result_dir = str(tmp_path)
     port = _free_port()
     _run_forked_workers(
@@ -882,6 +939,8 @@ def test_single_rank_invalid_input_synchronized_preflight_without_hang(tmp_path,
     for rank in range(2):
         data = json.loads(Path(result_dir, f"r{rank}_{scenario}.json").read_text())
         assert data["outcome"] == "preflight_error", data
+        if "nested" in scenario:
+            assert "nested" in data["message"].lower(), data
 
 
 def test_forward_single_observe_preflight_and_runtime_failure_mapping():

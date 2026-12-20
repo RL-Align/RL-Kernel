@@ -1058,11 +1058,13 @@ Harness module `rl_engine/validation/distributed/ulysses_sp.py`:
     inputs in order: `mixed_qkv[T, 2*Hk*K+Hv*V] randn*0.1`, `a[T,Hv] randn*0.5`,
     `b[T,Hv] randn`, `z[T,Hv,V] randn*0.1` (domain-separated from `g_param`).
   Casts: `mixed_qkv/a/b/z` -> activation dtype at draw time; `initial_state` -> state
-  dtype; harness conv fixtures (`conv_weight`/`conv_bias`/`conv_state`) are generated
-  directly in the layout's global `channel_order` (not canonical q|k|v unless
-  `channel_order=("q","k","v")`), and expected ownership slices use explicit global
-  channel indices for that order; adapter checkpoint-order permutation is tested
-  separately; `A_log`/`dt_bias` and conv/norm fixtures stay FP32. The single `initial_state`
+  dtype; harness conv fixtures (`conv_weight`/`conv_bias`/`conv_state`) are sized by
+  the independent geometry helper's `channel_total` (never the tested
+  `layout.require_supported().channel_total`) and generated directly in the layout's
+  global `channel_order` (not canonical q|k|v unless `channel_order=("q","k","v")`),
+  and expected ownership slices use explicit global channel indices for that order;
+  adapter checkpoint-order permutation is tested separately; `A_log`/`dt_bias` and
+  conv/norm fixtures stay FP32. The single `initial_state`
   drawn from `g_param` (cast to `state_dtype`) is used only at step 1; later steps use
   carried state. `state_blocks = len(sequence_lengths)`, slots
   `indices = arange(B, dtype=int32)`, `cu_seqlens` CPU int32 prefix sums (derived
@@ -1177,7 +1179,10 @@ activation_dtype=torch.bfloat16, seed=34) -> dict`:
      `control.ownership.q|k|v|z|a|b` (post-exchange local roles),
      `control.ownership.A_log`, `.dt_bias`, `.state_initial`, `.conv_weight`,
      `.conv_bias`, `.conv_state.dim_first`, `.conv_state.sd`,
-     `.conv_state_bf16.dim_first`, `.conv_state_bf16.sd`, `.norm_weight`;
+     `.conv_state_bf16.dim_first`, `.conv_state_bf16.sd`, `.norm_weight`,
+     `.channel_order`, `.channel_total`, `.local_channel_total`,
+     `.global_channel_range.q|k|v`, `.local_channel_range.q|k|v`,
+     `.reorder_local_conv_weight`, `.reorder_local_conv_state`;
      outputs/states: `output.head_sharded`, `state.head_sharded`,
      `output.sequence_shard`; controls: `control.no_exchange_output`,
      `control.no_exchange_state`, `control.exchange_roundtrip.output` (restored
@@ -1375,8 +1380,17 @@ norm_weight_per_head=False, channel_order=("q", "k", "v")) -> dict`:
    fixed global geometry + `rank`/`sp_size`/`channel_order` -> head/channel ranges,
    never calling `GDNHeadSlicing`/`global_channel_range`), independent of the
    layout/slicing helpers under test; fault-injection tests swap Q/K channel ranges,
-   shift channel offsets, use wrong rank and ignore non-default channel order and require
-   failed ownership controls; observed per-rank slices use the rank-`r` layout
+   shift channel offsets, use wrong rank, ignore non-default channel order (including
+   equal-width `("k","q","v")` Q/K swap), break local channel restoration, and inflate
+   the tested `channel_total` by 128; all require failed ownership controls, and
+   exceptions raised by tested slicing helpers are recorded as failed checks rather
+   than escaping the harness. Per-rank per-role metadata checks compare tested channel
+   order, channel totals, global/local channel ranges and canonical local channel
+   restoration (conv weight/state) against the independent geometry
+   (`control.ownership.channel_order`, `.channel_total`, `.local_channel_total`,
+   `.global_channel_range.q|k|v`, `.local_channel_range.q|k|v`,
+   `.reorder_local_conv_weight`, `.reorder_local_conv_state`); observed per-rank slices
+   use the rank-`r` layout
    (`sp_rank=r`, same topology/shards) so observed and expected refer to the same rank,
    and the rank-`r` layout supplies the rank-local initial state to recurrence; the
    input-slice checks verify the shard construction/simulation token partition (not
@@ -1518,11 +1532,11 @@ asserted in pytest tests; backward is not part of the harness report dict.
 | --- | --- | --- |
 | locally invalid topology construction (`T=0`, negative/bad shards, bad rank) | `UlyssesSPError` | local `UlyssesSPError` (caller must agree topology before call; a rank raising first can leave peers blocking — caller precondition) |
 | invalid `channel_order` at layout construction | `UlyssesSPError` | local `UlyssesSPError` (not folded; caller must agree `channel_order` before collectives) |
-| invalid role tensor/geometry/dtype/device, wrapper shape, `expected_global_heads`; empty observations; `general_errors`/role `error` | `UlyssesSPError` | observation -> `UlyssesSPPreflightError` on every rank |
+| invalid role tensor/geometry/dtype/device (including nested tensors rejected via `is_nested` before any `.shape`/shape transform), wrapper shape, `expected_global_heads`; empty observations; `general_errors`/role `error` | `UlyssesSPError` | observation -> `UlyssesSPPreflightError` on every rank |
 | `TorchDistributedUlyssesTransport` invalid `device` syntax at construction | `UlyssesSPError` | `UlyssesSPError` |
 | transport backend/API/device/group/configured mismatch; `group`+`transport` both set; `observe_error`; malformed transport observation/attributes/inconsistent metadata | Ignored / N/A (`P=1` does not inspect transport or dist) | observation -> `UlyssesSPPreflightError` on every rank |
-| simulation split/shape/type/CPU errors | `UlyssesSPError` | `UlyssesSPError` |
-| public topology/layout/slicing helper invalid input (including `slice_*`, `slice_norm_weight`, `reorder_local_conv_channels`) | `UlyssesSPError` | `UlyssesSPError` |
+| simulation split/shape/type/CPU/nested-tensor errors | `UlyssesSPError` | `UlyssesSPError` |
+| public topology/layout/slicing helper invalid input (including `slice_*`, `slice_norm_weight`, `reorder_local_conv_channels`, nested tensors) | `UlyssesSPError` | `UlyssesSPError` |
 | dist unavailable/uninitialized, missing `all_gather_object`, cannot join group, supplied transport missing/non-callable `observe`/`preflight`/`all_to_all_single`, collective runtime failure/timeout | N/A (`P=1` ignores dist) | local `UlyssesSPUnavailable` |
 | `require_qwen4_qsa_indexer_sp(sp_size)` | `1`: no-op | `>1`: `UlyssesSPError`; invalid int/bool: `UlyssesSPError` |
 | QSA/P-dependent geometry unsupported (QSA default layout P>1 or dense-proxy P>2; GDN SP=3/32): construction succeeds | N/A (both geometries supported at P=1; invalid constructor args such as `channel_order` raise local `UlyssesSPError`) | direct property access/`simulate_*`/`slice_*` raise local `UlyssesSPError`; distributed wrapper entry catches and folds into observation -> `UlyssesSPPreflightError` on every rank |
@@ -1828,10 +1842,11 @@ what is implemented and locally verified from hardware-gated or deferred items.
 | --- | --- |
 | CPU/Gloo exchange both directions, equal/uneven/zero shards, FP32/BF16/FP16, all-role gradients | **verified** (real 2-rank/4-rank Gloo tests) |
 | Real Gloo SP1-reference closed loop (GDN per-head, QSA dense reference, inverse exchange) | **verified** (2-rank Gloo) |
-| Qwen4 wrapper forward + inverse backward, mixed `requires_grad`, unused outputs | **verified** (2-rank Gloo QSA SP2/GDN SP2; 4-rank GDN SP4) |
+| Qwen4 wrapper forward + inverse backward | **verified** (2-rank Gloo QSA SP2 and GDN SP2, both directions; 4-rank Gloo GDN SP4 covers `to_head_sharded` forward/backward only — SP4 inverse is not covered) |
+| Mixed `requires_grad` and unused outputs | **verified** (2-rank Gloo GDN SP2) |
 | Non-default subgroup with group-local ranks | **verified** (4-rank CPU Gloo); CUDA **hardware-gated unrun** |
-| GDN ownership oracle independent geometry + fault injection | **verified** |
-| Single-rank invalid CSR `a` / sparse-COO grad synchronized preflight | **verified** (2-rank Gloo fork workers, bounded timeout) |
+| GDN ownership oracle independent geometry + fault injection (incl. equal-width Q/K order swap, local channel restore, inflated `channel_total`) | **verified** |
+| Single-rank invalid CSR `a` / sparse-COO grad / nested-tensor GDN+QSA synchronized preflight | **verified** (2-rank Gloo fork workers, bounded timeout) |
 | Gathered record contradiction validation | **verified** |
 | Default-dtype fixture isolation + pinned SHA-256 constants | **verified** on allowlisted fingerprints |
 | Simulation/real wrapper unified input contract | **verified** |
@@ -2077,6 +2092,18 @@ unrun cells):
     §7 status matrix corrected; real-Gloo SP1-reference closed loop, stronger
     all-role gradient/subgroup/mixed-requires_grad tests and pinned fixture hashes
     added.
+  - Second independent review (`review2-33.md`) found two remaining P1s; fixed in the
+    next local commit: (1) GDN ownership oracle sizes fixtures from independent
+    geometry, validates per-role global/local channel ranges/order/totals and
+    canonical local channel restoration (`reorder_local_conv_*`) against independent
+    geometry, records tested-helper exceptions as failed checks, and adds equal-width
+    Q/K order-swap, broken local-restore and inflated-`channel_total` negative tests;
+    (2) nested tensors are rejected via `is_nested` before any `.shape`/shape
+    transform in Qwen4 GDN/QSA wrappers, algorithm observation/backward/output
+    validation, simulation helpers and transport, folding into synchronized preflight
+    with bounded 2-rank Gloo regression scenarios (`gdn_nested_q`, `qsa_nested_q`,
+    `gdn_nested_out`); CSR fixture `crow_indices` corrected to legal `[0,2,4]` with
+    invariants enabled; status matrix wording narrowed to actual SP4 inverse coverage.
 - Remaining gaps/limitations (not claimed fixed):
   - **CUDA/NCCL hardware execution is still unrun** (2-rank/4-rank modules, zero-shard
     world 2/4 probe, CUDA QSA strict-reference diagnostic, CUDA device binding/peer

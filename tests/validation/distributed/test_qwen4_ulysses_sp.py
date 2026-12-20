@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
 
@@ -542,6 +543,113 @@ def test_gdn_ownership_oracle_rejects_ignored_channel_order(monkeypatch):
     assert report["status"] == "failed"
     assert report["checks"]["r0.step1.control.ownership.conv_weight"]["status"] == "failed"
     assert "r0.step1.control.ownership.conv_weight" in _ownership_failed(report)
+
+
+def test_gdn_ownership_oracle_rejects_equal_width_qk_order_swap(monkeypatch):
+    """channel_order=("k","q","v") with ignored order is byte-equal on Q/K slices.
+
+    The raw concatenated conv slice is identical because Q/K have equal width, but
+    the per-role geometry metadata and canonical local channel restoration differ.
+    """
+    original = qwen4_ulysses.gdn_head_slicing
+
+    def canonical_only(
+        num_k_heads,
+        num_v_heads,
+        key_dim,
+        value_dim,
+        sp_size,
+        sp_rank,
+        channel_order=("q", "k", "v"),
+    ):
+        return original(
+            num_k_heads,
+            num_v_heads,
+            key_dim,
+            value_dim,
+            sp_size,
+            sp_rank,
+            channel_order=("q", "k", "v"),
+        )
+
+    monkeypatch.setattr(qwen4_ulysses, "gdn_head_slicing", canonical_only)
+    report = v.run_qwen4_gdn_sp_equivalence(
+        sp_size=2,
+        sequence_lengths=(1, 1),
+        activation_dtype=torch.float32,
+        state_dtype=torch.float32,
+        seed=33,
+        channel_order=("k", "q", "v"),
+    )
+    assert report["status"] == "failed"
+    for name in (
+        "r0.step1.control.ownership.channel_order",
+        "r0.step1.control.ownership.global_channel_range.q",
+        "r0.step1.control.ownership.global_channel_range.k",
+        "r0.step1.control.ownership.local_channel_range.q",
+        "r0.step1.control.ownership.local_channel_range.k",
+        "r0.step1.control.ownership.reorder_local_conv_state",
+        "r0.step1.control.ownership.reorder_local_conv_weight",
+    ):
+        assert report["checks"][name]["status"] == "failed", name
+    # Equal-width concatenation is the blind spot; per-role/restore checks catch it.
+    assert report["checks"]["r0.step1.control.ownership.conv_weight"]["status"] == "passed"
+
+
+def test_gdn_ownership_oracle_rejects_broken_local_channel_restore(monkeypatch):
+    def identity_reorder(self, tensor, *, channel_axis=1):
+        return tensor.contiguous()
+
+    monkeypatch.setattr(
+        qwen4_ulysses.Qwen4GDNSPLayout, "reorder_local_conv_channels", identity_reorder
+    )
+    report = v.run_qwen4_gdn_sp_equivalence(
+        sp_size=2,
+        sequence_lengths=(1, 1),
+        activation_dtype=torch.float32,
+        state_dtype=torch.float32,
+        seed=33,
+        channel_order=("k", "q", "v"),
+    )
+    assert report["status"] == "failed"
+    assert (
+        report["checks"]["r0.step1.control.ownership.reorder_local_conv_state"]["status"]
+        == "failed"
+    )
+    assert (
+        report["checks"]["r0.step1.control.ownership.reorder_local_conv_weight"]["status"]
+        == "failed"
+    )
+    assert report["checks"]["r0.step1.control.ownership.conv_weight"]["status"] == "passed"
+
+
+def test_gdn_ownership_oracle_rejects_inflated_channel_total(monkeypatch, gdn_sp2_baseline):
+    original = qwen4_ulysses.gdn_head_slicing
+
+    def inflated(*args, **kwargs):
+        slicing = original(*args, **kwargs)
+        return dataclasses.replace(slicing, channel_total=slicing.channel_total + 128)
+
+    monkeypatch.setattr(qwen4_ulysses, "gdn_head_slicing", inflated)
+    report = v.run_qwen4_gdn_sp_equivalence(
+        sp_size=2,
+        sequence_lengths=(1, 1),
+        activation_dtype=torch.float32,
+        state_dtype=torch.float32,
+        seed=33,
+    )
+    assert report["status"] == "failed"
+    assert report["checks"]["r0.step1.control.ownership.channel_total"]["status"] == "failed"
+    assert report["checks"]["r0.step1.control.ownership.conv_weight"]["status"] == "failed"
+    assert report["checks"]["r0.step1.control.ownership.conv_bias"]["status"] == "failed"
+    assert report["checks"]["r0.step1.control.ownership.conv_state.dim_first"]["status"] == "failed"
+    assert report["checks"]["r0.step1.control.ownership.conv_state.sd"]["status"] == "failed"
+    assert "r0.step1.control.ownership.conv_weight" in _ownership_failed(report)
+    # Fixture sizing is independent of the tested slicing.channel_total.
+    assert (
+        report["fixture"]["step_hashes"][0]["sha256"]
+        == gdn_sp2_baseline["fixture"]["step_hashes"][0]["sha256"]
+    )
 
 
 def test_fixture_generation_isolated_from_global_default_dtype():

@@ -33,6 +33,47 @@ def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _is_nested_tensor(tensor: torch.Tensor) -> bool:
+    """Detect nested tensors without touching shape metadata."""
+    return bool(getattr(tensor, "is_nested", False))
+
+
+def _observe_dense_role(
+    name: str,
+    tensor: Any,
+    *,
+    expected_global_heads: int,
+    expected_head_dim: int,
+) -> UlyssesRoleObservation:
+    """Observe a dense role tensor; never call ``.shape`` on nested tensors."""
+    if not isinstance(tensor, torch.Tensor):
+        return UlyssesRoleObservation(
+            name=name,
+            tensor=None,
+            expected_global_heads=expected_global_heads,
+            expected_head_dim=expected_head_dim,
+            original_shape=None,
+            error=f"{name} must be a Tensor",
+        )
+    if _is_nested_tensor(tensor):
+        return UlyssesRoleObservation(
+            name=name,
+            tensor=tensor,
+            expected_global_heads=expected_global_heads,
+            expected_head_dim=expected_head_dim,
+            original_shape=None,
+            error=f"{name} must be a dense tensor, not a nested tensor",
+        )
+    return UlyssesRoleObservation(
+        name=name,
+        tensor=tensor,
+        expected_global_heads=expected_global_heads,
+        expected_head_dim=expected_head_dim,
+        original_shape=tuple(tensor.shape),
+        error=None,
+    )
+
+
 def _positive_finite_scale(scale: float | None, *, default: float) -> float:
     if scale is None:
         return float(default)
@@ -184,6 +225,8 @@ def _validate_simulation_tensor(tensor: Any, name: str) -> torch.Tensor:
     """Shared CPU/dense/dtype contract for simulation wrapper tensors."""
     if not isinstance(tensor, torch.Tensor):
         raise UlyssesSPError(f"{name} must be a Tensor")
+    if _is_nested_tensor(tensor):
+        raise UlyssesSPError(f"{name} must be a dense tensor, not a nested tensor")
     if tensor.device.type != "cpu":
         raise UlyssesSPError("simulation tensors must be CPU tensors")
     if tensor.layout != torch.strided:
@@ -198,6 +241,8 @@ def slice_v_axis(tensor: torch.Tensor, axis: int, slicing: GDNHeadSlicing) -> to
     slicing = _require_slicing(slicing)
     if not isinstance(tensor, torch.Tensor):
         raise UlyssesSPError("slice_v_axis requires a Tensor")
+    if _is_nested_tensor(tensor):
+        raise UlyssesSPError("slice_v_axis requires a dense tensor, not a nested tensor")
     if tensor.dtype not in _FLOAT_DTYPES:
         raise UlyssesSPError("slice_v_axis requires FP32/BF16/FP16 tensor")
     if not _is_int(axis) or not (0 <= axis < tensor.ndim):
@@ -213,6 +258,8 @@ def slice_gdn_state_v_heads(state: torch.Tensor, slicing: GDNHeadSlicing) -> tor
     slicing = _require_slicing(slicing)
     if not isinstance(state, torch.Tensor):
         raise UlyssesSPError("state must be a Tensor")
+    if _is_nested_tensor(state):
+        raise UlyssesSPError("state must be a dense tensor, not a nested tensor")
     if state.dtype not in _STATE_DTYPES:
         raise UlyssesSPError("state dtype must be FP32/BF16")
     if state.ndim != 4 or state.shape[0] <= 0:
@@ -255,6 +302,8 @@ def slice_conv_state(
         raise UlyssesSPError("conv_width must be a positive int")
     if not isinstance(tensor, torch.Tensor) or tensor.dtype not in _STATE_DTYPES:
         raise UlyssesSPError("conv state must be FP32/BF16 Tensor")
+    if _is_nested_tensor(tensor):
+        raise UlyssesSPError("conv state must be a dense tensor, not a nested tensor")
     if tensor.ndim != 3 or tensor.shape[0] <= 0:
         raise UlyssesSPError("conv state must be [blocks, C, W-1] or [blocks, W-1, C]")
     if state_layout not in {"dim_first", "sd"}:
@@ -286,12 +335,16 @@ def slice_gdn_conv_channels(
         raise UlyssesSPError("state_layout must be 'dim_first' or 'sd'")
     if not isinstance(weight, torch.Tensor) or weight.dtype not in _FLOAT_DTYPES:
         raise UlyssesSPError("conv weight must be FP32/BF16/FP16 Tensor")
+    if _is_nested_tensor(weight):
+        raise UlyssesSPError("conv weight must be a dense tensor, not a nested tensor")
     if weight.ndim != 2 or tuple(weight.shape) != (slicing.channel_total, conv_width):
         raise UlyssesSPError("conv weight must have shape [C, W]")
     tensors = [weight, state]
     if bias is not None:
         if not isinstance(bias, torch.Tensor) or bias.dtype not in _FLOAT_DTYPES:
             raise UlyssesSPError("conv bias must be FP32/BF16/FP16 Tensor or None")
+        if _is_nested_tensor(bias):
+            raise UlyssesSPError("conv bias must be a dense tensor, not a nested tensor")
         if bias.ndim != 1 or bias.shape[0] != slicing.channel_total:
             raise UlyssesSPError("conv bias must have shape [C]")
         tensors.append(bias)
@@ -395,6 +448,8 @@ class Qwen4GDNSPLayout:
     def slice_a_log(self, tensor: torch.Tensor) -> torch.Tensor:
         if not isinstance(tensor, torch.Tensor) or tensor.dtype != torch.float32:
             raise UlyssesSPError("A_log must be an FP32 Tensor")
+        if _is_nested_tensor(tensor):
+            raise UlyssesSPError("A_log must be a dense tensor, not a nested tensor")
         if tensor.ndim != 1 or tensor.shape[0] != self.num_v_heads:
             raise UlyssesSPError("A_log must have shape [num_v_heads]")
         return self.slice_v_axis(tensor, 0)
@@ -402,6 +457,8 @@ class Qwen4GDNSPLayout:
     def slice_dt_bias(self, tensor: torch.Tensor) -> torch.Tensor:
         if not isinstance(tensor, torch.Tensor) or tensor.dtype != torch.float32:
             raise UlyssesSPError("dt_bias must be an FP32 Tensor")
+        if _is_nested_tensor(tensor):
+            raise UlyssesSPError("dt_bias must be a dense tensor, not a nested tensor")
         if tensor.ndim != 1 or tensor.shape[0] != self.num_v_heads:
             raise UlyssesSPError("dt_bias must have shape [num_v_heads]")
         return self.slice_v_axis(tensor, 0)
@@ -437,6 +494,8 @@ class Qwen4GDNSPLayout:
         slicing = self._slicing()
         if not isinstance(weight, torch.Tensor) or weight.dtype not in _FLOAT_DTYPES:
             raise UlyssesSPError("norm weight must be FP32/BF16/FP16 Tensor")
+        if _is_nested_tensor(weight):
+            raise UlyssesSPError("norm weight must be a dense tensor, not a nested tensor")
         if weight.ndim == 1 and tuple(weight.shape) == (slicing.value_dim,):
             return weight.contiguous(), "replicated"
         if weight.ndim == 1 and weight.shape[0] == slicing.num_v_heads * slicing.value_dim:
@@ -452,6 +511,8 @@ class Qwen4GDNSPLayout:
         slicing = self._slicing()
         if not isinstance(tensor, torch.Tensor):
             raise UlyssesSPError("tensor must be a Tensor")
+        if _is_nested_tensor(tensor):
+            raise UlyssesSPError("tensor must be a dense tensor, not a nested tensor")
         if not _is_int(channel_axis) or channel_axis != 1:
             raise UlyssesSPError("channel_axis must be the non-bool int 1")
         if tensor.ndim not in (2, 3):
@@ -504,6 +565,10 @@ class Qwen4GDNSPLayout:
                 error = f"{name} tensor is None"
             elif not isinstance(tensor, torch.Tensor):
                 error = f"{name} must be a Tensor"
+            elif _is_nested_tensor(tensor):
+                error = f"{name} must be a dense tensor, not a nested tensor"
+                tensors_for_dtype.append(tensor)
+                tensors_for_device.append(tensor)
             else:
                 original_shape = tuple(tensor.shape)
                 tensors_for_dtype.append(tensor)
@@ -548,6 +613,9 @@ class Qwen4GDNSPLayout:
             if not isinstance(tensor, torch.Tensor):
                 wire_tensors[idx] = None
                 general_errors.append(f"{name} must be a Tensor")
+            elif _is_nested_tensor(tensor):
+                wire_tensors[idx] = None
+                general_errors.append(f"{name} must be a dense strided tensor, not a nested tensor")
             elif tensor.layout != torch.strided:
                 # Check layout before unsqueeze(): sparse tensors raise RuntimeError
                 # there and would bypass synchronized preflight.
@@ -588,13 +656,11 @@ class Qwen4GDNSPLayout:
         except UlyssesSPError as exc:
             general_errors.append(str(exc))
         observations = [
-            UlyssesRoleObservation(
-                name="out",
-                tensor=out if isinstance(out, torch.Tensor) else None,
+            _observe_dense_role(
+                "out",
+                out,
                 expected_global_heads=self.num_v_heads,
                 expected_head_dim=self.value_dim,
-                original_shape=tuple(out.shape) if isinstance(out, torch.Tensor) else None,
-                error=None if isinstance(out, torch.Tensor) else "out must be a Tensor",
             )
         ]
         return ulysses_head_to_seq_sharded_many(
@@ -752,18 +818,25 @@ class Qwen4QSASPLayout:
         observations: list[UlyssesRoleObservation] = []
         valid = []
         for (name, global_heads, head_dim), tensor in zip(specs, tensors, strict=True):
-            error = None if isinstance(tensor, torch.Tensor) else f"{name} must be a Tensor"
-            if isinstance(tensor, torch.Tensor):
+            tensor_valid = isinstance(tensor, torch.Tensor)
+            nested = tensor_valid and _is_nested_tensor(tensor)
+            error = None
+            original_shape = None
+            if not tensor_valid:
+                error = f"{name} must be a Tensor"
+            elif nested:
+                error = f"{name} must be a dense tensor, not a nested tensor"
+            else:
+                original_shape = tuple(tensor.shape)
+            if tensor_valid and not nested:
                 valid.append(tensor)
             observations.append(
                 UlyssesRoleObservation(
                     name=name,
-                    tensor=tensor if isinstance(tensor, torch.Tensor) else None,
+                    tensor=tensor if tensor_valid else None,
                     expected_global_heads=global_heads,
                     expected_head_dim=head_dim,
-                    original_shape=(
-                        tuple(tensor.shape) if isinstance(tensor, torch.Tensor) else None
-                    ),
+                    original_shape=original_shape,
                     error=error,
                 )
             )
@@ -809,13 +882,11 @@ class Qwen4QSASPLayout:
         except UlyssesSPError as exc:
             general_errors.append(str(exc))
         observations = [
-            UlyssesRoleObservation(
-                name="out",
-                tensor=out if isinstance(out, torch.Tensor) else None,
+            _observe_dense_role(
+                "out",
+                out,
                 expected_global_heads=self.num_q_heads,
                 expected_head_dim=self.head_dim,
-                original_shape=tuple(out.shape) if isinstance(out, torch.Tensor) else None,
-                error=None if isinstance(out, torch.Tensor) else "out must be a Tensor",
             )
         ]
         return ulysses_head_to_seq_sharded_many(

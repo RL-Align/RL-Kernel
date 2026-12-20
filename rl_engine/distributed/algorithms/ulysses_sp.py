@@ -66,6 +66,11 @@ def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _is_nested_tensor(tensor: torch.Tensor) -> bool:
+    """Detect nested tensors without touching shape metadata."""
+    return bool(getattr(tensor, "is_nested", False))
+
+
 @dataclass(frozen=True)
 class UlyssesSPTopology:
     """Immutable Ulysses topology: rank-order token shards and head divisibility."""
@@ -404,6 +409,11 @@ def _build_local_record(
         if not isinstance(tensor, torch.Tensor):
             role_errors.append("role tensor must be a torch.Tensor")
             tensor = None
+        elif _is_nested_tensor(tensor):
+            role_errors.append("role tensor must be a dense tensor, not a nested tensor")
+            if tensor.dtype in _SUPPORTED_ACT_DTYPES:
+                dtype_str = dtype_name(tensor.dtype)
+            tensors_for_device.append(tensor)
         else:
             observed_shape = list(tensor.shape)
             if tensor.layout != torch.strided:
@@ -896,6 +906,8 @@ def _validate_exchange_output(
 ) -> torch.Tensor:
     if not isinstance(output, torch.Tensor):
         raise UlyssesSPUnavailable("all_to_all_single must return a torch.Tensor")
+    if _is_nested_tensor(output):
+        raise UlyssesSPUnavailable("all_to_all_single must return a dense non-nested tensor")
     expected_shape = (sum(output_split_sizes), *input_tensor.shape[1:])
     if (
         tuple(output.shape) != expected_shape
@@ -1008,6 +1020,9 @@ class _UlyssesExchangeFn(torch.autograd.Function):
                     elif not isinstance(grad, torch.Tensor):
                         error = "output gradient must be a Tensor or None"
                         grad = None
+                    elif _is_nested_tensor(grad):
+                        error = "output gradient must be a dense strided tensor, not nested"
+                        grad = None
                     elif tuple(grad.shape) != shape or grad.dtype != dtype or grad.device != device:
                         error = "output gradient shape/dtype/device mismatch"
                         grad = None
@@ -1075,6 +1090,8 @@ def ulysses_backward_anchor(tensor: torch.Tensor) -> torch.Tensor:
     """Zero-gradient seeding anchor for empty-loss/zero-shard backward participation."""
     if not isinstance(tensor, torch.Tensor) or not tensor.requires_grad:
         raise UlyssesSPError("ulysses_backward_anchor requires a Tensor with requires_grad=True")
+    if _is_nested_tensor(tensor):
+        raise UlyssesSPError("ulysses_backward_anchor requires a dense non-nested Tensor")
 
     class _Anchor(torch.autograd.Function):
         @staticmethod
@@ -1338,7 +1355,11 @@ def simulate_all_to_all_single(
                 raise UlyssesSPError("pairwise split compatibility failed")
     inputs = []
     for idx, tensor in enumerate(per_rank_inputs):
-        if not isinstance(tensor, torch.Tensor) or tensor.ndim < 1:
+        if not isinstance(tensor, torch.Tensor):
+            raise UlyssesSPError("per_rank_inputs must be 1-D-or-higher tensors")
+        if _is_nested_tensor(tensor):
+            raise UlyssesSPError("per_rank_inputs must be dense non-nested tensors")
+        if tensor.ndim < 1:
             raise UlyssesSPError("per_rank_inputs must be 1-D-or-higher tensors")
         if sum(in_splits[idx]) != tensor.shape[0]:
             raise UlyssesSPError("input_split_sizes must sum to input rows")
@@ -1384,6 +1405,8 @@ def _validate_sim_sequence_inputs(
     for rank, tensor in enumerate(per_rank_inputs):
         if not isinstance(tensor, torch.Tensor):
             raise UlyssesSPError("simulation inputs must be Tensors")
+        if _is_nested_tensor(tensor):
+            raise UlyssesSPError("simulation inputs must be dense non-nested Tensors")
         if tensor.device.type != "cpu":
             raise UlyssesSPError("simulation inputs must be CPU tensors")
         if tensor.ndim != 3:

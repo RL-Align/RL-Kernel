@@ -154,7 +154,11 @@ class TorchDistributedUlyssesTransport:
         input_split_sizes: Sequence[int],
         output_split_sizes: Sequence[int],
     ) -> torch.Tensor:
-        if not isinstance(input, torch.Tensor) or input.ndim < 1:
+        if not isinstance(input, torch.Tensor):
+            raise UlyssesSPError("all_to_all_single input must be a Tensor")
+        if bool(getattr(input, "is_nested", False)):
+            raise UlyssesSPError("all_to_all_single input must be a dense non-nested Tensor")
+        if input.ndim < 1:
             raise UlyssesSPError("all_to_all_single input must be 1-D-or-higher Tensor")
         if not input.is_contiguous():
             raise UlyssesSPError("all_to_all_single input must be contiguous")
