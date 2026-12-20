@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -5895,3 +5896,349 @@ def test_review39_round3_reviewer_followups(fixture_catalog, fixture_prov):
     )
     assert "vime.request.mode" not in mode_agg.auxiliary_evidence
     assert "vime.contract.split_kv.mode" not in mode_agg.auxiliary_evidence
+
+
+def test_review39_review3_counterexamples(monkeypatch, fixture_catalog, fixture_prov):
+    from rl_engine.contracts.operators.attention import (
+        DowncastPoint,
+        ReductionOrder,
+        SplitKVExecutionPlan,
+        SplitKVMode,
+    )
+
+    base = fixture_prov.operators["gemm"]
+    dispatch_kwargs = dict(
+        role="gemm",
+        layer_scope="all_layers",
+        phase_scope="all",
+        platform="cuda",
+        kernel_id=base.kernel_id,
+        schedule_id=base.schedule_id,
+        accumulator_dtype="float32",
+        split_policy=_disabled_split(),
+        provenance_source="megatron",
+        production_ready=True,
+        reference_only=False,
+    )
+    readback_kwargs = dict(
+        role="gemm",
+        layer_scope="all_layers",
+        phase_scope="all",
+        platform="cuda",
+        kernel_id=base.kernel_id,
+        schedule_id=base.schedule_id,
+        accumulator_dtype="float32",
+        split_policy=_disabled_split(),
+        requested_backend=base.actual_backend,
+        production_ready=True,
+        reference_only=False,
+    )
+
+    def make_readback(prov):
+        return SimpleNamespace(
+            framework="vime",
+            target="training",
+            module="m",
+            case_id="c",
+            implementation="rl_kernel",
+            backend_id=base.actual_backend,
+            call_count=1,
+            execution_mode="eager",
+            provenance=prov,
+        )
+
+    def check_both_adapters_raise(payload, message, **overrides):
+        dispatch_values = {**dispatch_kwargs, **overrides}
+        readback_values = {**readback_kwargs, **overrides}
+        readback_prov = {
+            key: value for key, value in payload.items() if key != "requested_backend"
+        }
+        with pytest.raises(ValueError, match=message):
+            q4.operator_backend_from_dispatch_provenance(payload, **dispatch_values)
+        with pytest.raises(ValueError, match=message):
+            q4.operator_backend_from_operator_readback(
+                make_readback(readback_prov), **readback_values
+            )
+
+    disabled_plan = SplitKVExecutionPlan(
+        requested_mode=SplitKVMode.DISABLED,
+        requested_split_size=None,
+        actual_mode=SplitKVMode.DISABLED,
+        actual_split_size=None,
+        boundaries=((0, 8),),
+        merge_order=ReductionOrder.GLOBAL_BLOCK_INDEX,
+        downcast_at=DowncastPoint.FINAL_WRITE,
+        backend="reference",
+        source="contract_exact",
+        fallback=False,
+    )
+
+    # P1-1: parent requested evidence is merged into single planar list entry even
+    # when the parent carries no direct actual fields; contradictory requested vs
+    # actual split mode without fallback fails closed.
+    base_payload = {
+        "requested_backend": "auto",
+        "actual_backend": base.actual_backend,
+        "platform": "cuda",
+        "fallback": False,
+        "capability": {
+            "backend_id": base.actual_backend,
+            "implementation_kind": "production",
+        },
+        "contract": {},
+    }
+    for plan_entry in (
+        disabled_plan.to_dict(),
+        {
+            key: value
+            for key, value in disabled_plan.to_dict().items()
+            if key not in {"requested_split_kv_policy", "requested_split_kv_size"}
+        },
+    ):
+        check_both_adapters_raise(
+            {
+                **base_payload,
+                "requested_split_kv_policy": "fixed",
+                "requested_split_kv_size": 2,
+                "actual_split_kv_plans": [plan_entry],
+            },
+            "split",
+        )
+    # Real producer shape with matching requested/disabled evidence remains valid.
+    disabled_payload = {
+        **base_payload,
+        "requested_split_kv_policy": "disabled",
+        "requested_split_kv_size": None,
+        "actual_split_kv_plans": [disabled_plan.to_dict()],
+    }
+    disabled_record = q4.operator_backend_from_dispatch_provenance(
+        disabled_payload, **dispatch_kwargs
+    )
+    assert disabled_record.operator_key == "gemm"
+    verdict = q4.validate_qwen4_runtime_provenance(
+        _set_entry(fixture_prov, disabled_record.operator_key, disabled_record.entry),
+        allow_metadata_only=True,
+    )
+    assert verdict.passed, verdict.issues
+    disabled_readback = q4.operator_backend_from_operator_readback(
+        make_readback(
+            {key: value for key, value in disabled_payload.items() if key != "requested_backend"}
+        ),
+        **readback_kwargs,
+    )
+    verdict = q4.validate_qwen4_runtime_provenance(
+        _set_entry(fixture_prov, disabled_readback.operator_key, disabled_readback.entry),
+        allow_metadata_only=True,
+    )
+    assert verdict.passed, verdict.issues
+
+    # Nested plan-set inside a single plan list entry is still rejected when the
+    # parent also carries direct actual fields.
+    nested_plan_set_payload = {
+        **base_payload,
+        **disabled_plan.to_dict(),
+        "actual_split_kv_plans": [
+            {
+                **disabled_plan.to_dict(),
+                "actual_split_kv_plan_set": {"entries": [disabled_plan.to_dict()]},
+            }
+        ],
+    }
+    check_both_adapters_raise(nested_plan_set_payload, "plan set")
+
+    # Directly supplied unverified plan digests are rejected instead of stripped.
+    for digest_key in ("actual_split_kv_plans_sha256", "strict_core_row_plans_sha256"):
+        check_both_adapters_raise(
+            {**base_payload, digest_key: "ab" * 32},
+            "digest",
+        )
+
+    # P1-2: normalized capability field names and dotted semantic evidence fail
+    # closed in both adapters before flattening can hash them.
+    for capability in (
+        {"Backend_ID": "rlkernel.other.v1", "implementation_kind": "production"},
+        {"Backend_ID": "rlkernel.other.v1", "Implementation_Kind": "production"},
+    ):
+        check_both_adapters_raise(
+            {
+                "requested_backend": "auto",
+                "platform": "cuda",
+                "fallback": False,
+                "capability": capability,
+                "contract": {},
+                "execution": {"operator": {"actual_backend": base.actual_backend}},
+            },
+            "backend",
+        )
+    for execution_extra in (
+        {"operator.profile_only": True},
+        {"operator.reference_only": True},
+        {"operator.production_ready": False},
+        {"operator.actual_backend": "rlkernel.other.v1"},
+        {"capability.Backend_ID": "rlkernel.other.v1"},
+    ):
+        check_both_adapters_raise(
+            {**base_payload, "execution": execution_extra},
+            "provenance|backend|reference|production_ready|profile_only",
+        )
+    check_both_adapters_raise(
+        {**base_payload, "operator.reference_only": True},
+        "reference_only",
+    )
+    for capability in (
+        {"Backend_ID": base.actual_backend, "Implementation_Kind": "production"},
+        {"backend_id": base.actual_backend, "implementation_kind": "production"},
+    ):
+        payload = {
+            "requested_backend": "auto",
+            "platform": "cuda",
+            "fallback": False,
+            "capability": capability,
+            "contract": {},
+            "execution": {"operator": {"actual_backend": base.actual_backend}},
+        }
+        record = q4.operator_backend_from_dispatch_provenance(payload, **dispatch_kwargs)
+        readback_record = q4.operator_backend_from_operator_readback(
+            make_readback({k: v for k, v in payload.items() if k != "requested_backend"}),
+            **readback_kwargs,
+        )
+        for candidate in (record, readback_record):
+            verdict = q4.validate_qwen4_runtime_provenance(
+                _set_entry(fixture_prov, candidate.operator_key, candidate.entry),
+                allow_metadata_only=True,
+            )
+            assert verdict.passed, verdict.issues
+    dotted_ok_payload = {
+        **base_payload,
+        "execution": {
+            "operator.actual_backend": base.actual_backend,
+            "operator.production_ready": True,
+            "operator.reference_only": False,
+        },
+    }
+    dotted_ok = q4.operator_backend_from_dispatch_provenance(dotted_ok_payload, **dispatch_kwargs)
+    verdict = q4.validate_qwen4_runtime_provenance(
+        _set_entry(fixture_prov, dotted_ok.operator_key, dotted_ok.entry),
+        allow_metadata_only=True,
+    )
+    assert verdict.passed, verdict.issues
+
+    # P1-3: raw and serialized phase evidence enforce the same multi-phase
+    # ambiguity rule.
+    phase_prov = {
+        "platform": "cuda",
+        "fallback": False,
+        "execution": {
+            "actual_backend": base.actual_backend,
+            "captured_attention_phases": ["decode", "prefill"],
+        },
+    }
+    with pytest.raises(ValueError, match="captured_attention_phases"):
+        q4.operator_backend_from_operator_readback(
+            make_readback(phase_prov),
+            **{**readback_kwargs, "phase_scope": "phase:decode"},
+        )
+    operators = dict(fixture_prov.operators)
+    operators.pop("gemm")
+    operators["gemm@phase=decode"] = replace(
+        base,
+        phase_scope="phase:decode",
+        auxiliary_evidence={
+            **base.auxiliary_evidence,
+            "operator_readback.provenance.captured_attention_phases": json.dumps(
+                ["decode", "prefill"]
+            ),
+        },
+    )
+    bad_phase_prov = _resign(fixture_prov, operators=operators)
+    verdict = q4.validate_qwen4_runtime_provenance(bad_phase_prov, allow_metadata_only=True)
+    assert q4.OPERATOR_PHASE_MISMATCH in _codes(verdict)
+    assert not verdict.passed
+    operators["gemm@phase=decode"] = replace(
+        base,
+        phase_scope="phase:decode",
+        auxiliary_evidence={
+            **base.auxiliary_evidence,
+            "operator_readback.provenance.execution.attention_phase": "decode",
+            "operator_readback.provenance.captured_attention_phases": json.dumps(
+                ["decode", "prefill"]
+            ),
+        },
+    )
+    good_phase_prov = _resign(fixture_prov, operators=operators)
+    verdict = q4.validate_qwen4_runtime_provenance(good_phase_prov, allow_metadata_only=True)
+    assert verdict.passed, verdict.issues
+    operators["gemm@phase=decode"] = replace(
+        base,
+        phase_scope="phase:decode",
+        auxiliary_evidence={
+            **base.auxiliary_evidence,
+            "operator_readback.provenance.execution.attention_phase": "decode",
+            "operator_readback.provenance.execution.core.captured_attention_phases": json.dumps(
+                ["prefill"]
+            ),
+        },
+    )
+    deep_phase_prov = _resign(fixture_prov, operators=operators)
+    verdict = q4.validate_qwen4_runtime_provenance(deep_phase_prov, allow_metadata_only=True)
+    assert q4.OPERATOR_PHASE_MISMATCH in _codes(verdict)
+
+    # P1-5: list traversal keeps semantic path segments for topology recognition
+    # while using separate indexed output segments.
+    for topology_payload in (
+        {**base_payload, "topology": [{"world_size": 4, "rank": 3}]},
+        {**base_payload, "execution": {"topology": [{"world_size": 4, "rank": 3}]}},
+    ):
+        record = q4.operator_backend_from_dispatch_provenance(
+            topology_payload, **dispatch_kwargs
+        )
+        assert any(
+            key.endswith(".topology.0.world_size")
+            for key in record.entry.auxiliary_evidence
+        )
+        verdict = q4.validate_qwen4_runtime_provenance(
+            _set_entry(fixture_prov, record.operator_key, record.entry),
+            allow_metadata_only=True,
+        )
+        assert q4.TOPOLOGY_MEMBERSHIP in _codes(verdict)
+        assert not verdict.passed
+        readback_record = q4.operator_backend_from_operator_readback(
+            make_readback(
+                {k: v for k, v in topology_payload.items() if k != "requested_backend"}
+            ),
+            **readback_kwargs,
+        )
+        verdict = q4.validate_qwen4_runtime_provenance(
+            _set_entry(fixture_prov, readback_record.operator_key, readback_record.entry),
+            allow_metadata_only=True,
+        )
+        assert q4.TOPOLOGY_MEMBERSHIP in _codes(verdict)
+        assert not verdict.passed
+
+    for legal_config, expect_aux in (
+        ({"execution": {"config": [{"tp_world_size": 4}]}}, False),
+        ({"execution": {"config": {"tp_world_size": 4}}}, True),
+        ({"config": [{"tp_world_size": 4}]}, False),
+    ):
+        payload = {**base_payload, **legal_config}
+        record = q4.operator_backend_from_dispatch_provenance(payload, **dispatch_kwargs)
+        has_requested_aux = any(
+            key.endswith("tp_world_size")
+            for key in record.entry.auxiliary_evidence
+            if ".config" in key
+        )
+        assert has_requested_aux is expect_aux
+        verdict = q4.validate_qwen4_runtime_provenance(
+            _set_entry(fixture_prov, record.operator_key, record.entry),
+            allow_metadata_only=True,
+        )
+        assert verdict.passed, verdict.issues
+        readback_record = q4.operator_backend_from_operator_readback(
+            make_readback({k: v for k, v in payload.items() if k != "requested_backend"}),
+            **readback_kwargs,
+        )
+        verdict = q4.validate_qwen4_runtime_provenance(
+            _set_entry(fixture_prov, readback_record.operator_key, readback_record.entry),
+            allow_metadata_only=True,
+        )
+        assert verdict.passed, verdict.issues

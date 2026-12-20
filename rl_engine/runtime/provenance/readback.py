@@ -1326,16 +1326,39 @@ def scan_fallback(provenance: Any) -> tuple[bool, tuple[str, ...]]:
 def _present_backend(mapping: Any, dotted: str) -> tuple[bool, str]:
     if not isinstance(mapping, Mapping):
         return False, ""
-    cur: Any = mapping
-    for part in dotted.split("."):
-        if not isinstance(cur, Mapping) or part not in cur:
-            return False, ""
-        cur = cur[part]
-    if cur is None:
+    remaining = tuple(part.strip().lower() for part in dotted.split("."))
+    matches: list[Any] = []
+
+    def collect(cur: Any, parts: tuple[str, ...]) -> None:
+        if not isinstance(cur, Mapping) or not parts:
+            return
+        for key, raw in cur.items():
+            if not isinstance(key, str):
+                continue
+            key_parts = tuple(part.strip().lower() for part in key.split("."))
+            if not key_parts or len(key_parts) > len(parts):
+                continue
+            if key_parts != parts[: len(key_parts)]:
+                continue
+            rest = parts[len(key_parts) :]
+            if not rest:
+                if raw is not None:
+                    matches.append(raw)
+            elif isinstance(raw, Mapping):
+                collect(raw, rest)
+
+    collect(mapping, remaining)
+    if not matches:
         return False, ""
-    if not isinstance(cur, str) or not cur.strip():
-        raise ValueError(f"invalid actual backend value at {dotted}: {cur!r}")
-    return True, cur
+    values: list[str] = []
+    for raw in matches:
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError(f"invalid actual backend value at {dotted}: {raw!r}")
+        values.append(raw)
+    if len(set(values)) > 1:
+        details = ", ".join(sorted(set(values)))
+        raise ValueError(f"conflicting actual backend values at {dotted}: {details}")
+    return True, values[0]
 
 
 GEMM_ROLES = frozenset({"gemm", "moe.experts", "moe.shared_expert"})
@@ -1381,6 +1404,41 @@ def _validate_component_backend(value: str, path: str) -> None:
         raise ValueError(f"wrapper/component backend evidence at {path} is reference/placeholder")
 
 
+def _capability_backend_evidence(mapping: Mapping[str, Any]) -> list[tuple[str, str]]:
+    """Return normalized capability backend_id evidence (keys strip/lowercase)."""
+    findings: list[tuple[str, str]] = []
+
+    def visit(value: Any, path: tuple[str, ...]) -> None:
+        if not isinstance(value, Mapping):
+            return
+        for key, raw in value.items():
+            if not isinstance(key, str):
+                continue
+            key_parts = tuple(part.strip().lower() for part in key.split("."))
+            if not key_parts:
+                continue
+            full = (*path, *key_parts)
+            if len(full) >= 2 and full[-2:] == ("capability", "backend_id"):
+                if raw is None:
+                    continue
+                if not isinstance(raw, str) or not raw.strip():
+                    raise ValueError(
+                        f"invalid actual backend value at {'.'.join(full)}: {raw!r}"
+                    )
+                label = (
+                    "capability.backend_id"
+                    if full == ("capability", "backend_id")
+                    else ".".join(full)
+                )
+                findings.append((label, raw))
+                continue
+            if isinstance(raw, Mapping):
+                visit(raw, full)
+
+    visit(mapping, ())
+    return findings
+
+
 def extract_actual_backend(provenance: Mapping[str, Any], *, role: str) -> tuple[str, str]:
     """Return (actual_backend, source_path) using the pinned role-aware precedence.
 
@@ -1406,9 +1464,7 @@ def extract_actual_backend(provenance: Mapping[str, Any], *, role: str) -> tuple
     present, value = _present_backend(mapping, "operator.actual_backend")
     if present:
         direct.append(("operator.actual_backend", value))
-    present, capability_backend = _present_backend(mapping, "capability.backend_id")
-    if present:
-        direct.append(("capability.backend_id", capability_backend))
+    direct.extend(_capability_backend_evidence(mapping))
     if len({item for _, item in direct}) > 1:
         details = ", ".join(f"{path}={item!r}" for path, item in direct)
         raise ValueError(f"conflicting actual backend evidence: {details}")

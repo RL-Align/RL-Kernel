@@ -167,7 +167,12 @@ malformed integer evidence fails closed, and `dispatch.pcp_cp_world_size`/`dispa
 must equal topology `groups["cp"]` (`TOPOLOGY_MEMBERSHIP`). Requested/configured topology fields
 (path segments such as `request`, `requested`, `config`, `contract`, `sharding`, `spec`,
 `plan`, or explicit `requested_*` key names) are explicitly not compared to actual topology,
-so configuration values are distinguished from recorded live execution evidence. Adapters
+so configuration values are distinguished from recorded live execution evidence. List
+traversal keeps the semantic path segments (for example `topology`/`config`) for
+requested-vs-actual and global-vs-axis recognition while emitting a separate numeric index
+segment in aux keys (`<prefix>.topology.0.world_size`), so `topology=[{"world_size":4}]`
+is lifted and checked by strict while `execution.config=[{"tp_world_size":4}]` remains
+requested configuration like its mapping form. Adapters
 semantically walk nested provenance mappings and lists (including packed sequence containers)
 before flattening hashes depth>=3 mappings, lift detected topology fields into aux keys so
 strict still compares them against topology axes (malformed integers and conflicting
@@ -933,13 +938,18 @@ Split policy (`SplitPolicyReadback`: `split_kind`, `requested_mode`, `requested_
   bypass reconciliation), multi-plan lists and plan-set evidence
   (`actual_split_kv_plan_set`/`split_kv_runtime_plan_set`/`split_kv_plan_set`) raise
   `ValueError`, and a single consistent active plan backend synthesizes missing
-  `split.plan_backend`. Legacy summary mappings carrying summary-level split fields plus a
-  single complete nested `actual_split_kv_plans` entry are merged and conflict-checked
-  rather than rejected as incomplete; nested mappings inside those list entries are also
-  recursively visited so a wrapped active plan cannot hide behind merged summary fields,
-  and dotted source keys whose final segment is a plan field/list/set name are normalized
-  into the same validation (conflicting aliases fail closed) instead of being stripped as
-  unknown keys. Validated plan fields are normalized into flattened
+  `split.plan_backend`. Legacy summary mappings carrying summary-level split fields (including
+  requested-only summary fields without parent actual fields) plus a single complete nested
+  `actual_split_kv_plans` entry are merged and conflict-checked rather than having parent
+  requested evidence dropped (for example FlashInfer `_split_kv_provenance` shape with
+  parent `requested_split_kv_policy=fixed` and a disabled plan fails closed without
+  fallback); nested mappings inside those list entries are also recursively visited so a
+  wrapped active plan or nested plan-set cannot hide behind merged summary fields, direct
+  unverified `actual_split_kv_plans_sha256`/`strict_core_row_plans_sha256` evidence is
+  rejected rather than stripped (boundary digests must match a validated plan), and dotted
+  source keys whose final segment is a plan field/list/set name are normalized into the
+  same validation (conflicting aliases fail closed) instead of being stripped as unknown
+  keys. Validated plan fields are normalized into flattened
   aux (`<prefix>.split_kv.*`, single-plan list hashes omitted; unverified plan-list/plan-set
   aux keys fail strict). Requested-only `requested_split_kv_*` aux fields accompanying no
   actual plan field are treated as requested configuration and ignored rather than
@@ -1181,12 +1191,19 @@ a scope outside the role's catalog scope raises. Field sourcing is explicit per 
     and `core_actual_backends` conflicts before hashing (including nested
     `semantic_instance`/`deterministic_projection` descriptors for backend identity
     reference checks while their raw mappings remain hashed for aux). Both adapters apply
-    the same `capability.implementation_kind` flag resolution. Source production/reference
+    the same `capability.implementation_kind` flag resolution. Capability field keys are
+    normalized in the actual-backend extractor as well, so a conflicting normalized
+    `Backend_ID` (including dotted capability paths) cannot bypass same-level direct
+    backend agreement, and direct aux backend/flag/capability-tail matching is
+    strip/lowercase normalized in strict. Source production/reference
     evidence (`production_ready`/`reference_only` bool keys found recursively in
-    provenance) must agree and be bool (conflicts/non-bool raise `ValueError`); explicit
+    provenance, including dotted keys whose final segment is the flag name) must agree and
+    be bool (conflicts/non-bool raise `ValueError`); explicit
     flags and capability-derived flags may not contradict source flags (dispatch and
-    OperatorReadback adapters). Truthy `profile_only` anywhere in source provenance raises
-    `ValueError` as it is not real execution evidence; strict also fails closed on truthy
+    OperatorReadback adapters). Dotted semantic keys are inspected before flattening can
+    hash them: truthy `profile_only` anywhere (any dotted segment) raises `ValueError` as
+    it is not real execution evidence, and dotted backend evidence conflicts fail closed;
+    strict also fails closed on truthy
     `profile_only` aux, source `production_ready=false`/`reference_only=true` aux
     (`OPERATOR_NOT_PRODUCTION_READY`/`OPERATOR_REFERENCE_ONLY`), and contradictory
     flattened actual backend aux evidence (`OPERATOR_REFERENCE_ONLY`/
@@ -1351,12 +1368,16 @@ a scope outside the role's catalog scope raises. Field sourcing is explicit per 
     `dispatch.provenance_source`: phase-scoped values must match `phase_scope` (and chunked
     attestation); phase-agnostic entries may carry `dispatch.provenance_source` but none of
     the single-phase dispatch keys. It also re-checks flattened non-dispatch phase markers
-    (aux keys whose path is a bare marker, or `<source>`/`operator_readback.provenance`
-    top-level, `execution.<marker>`, or `execution.operator.<marker>` for marker tails
-    `attention_phase`/`attention_mode`/`mode`/`prefill_request_count`/
-    `decode_request_count`/`chunked_prefill_attested`/`captured_attention_phases`): on
-    phase-scoped entries markers must be non-mixed/known and match `phase_scope`/chunked/
-    captured/count rules (`OPERATOR_PHASE_MISMATCH`); on phase-agnostic entries non-default
+    (aux keys whose path is a bare marker or under `<source>`/`operator_readback.provenance`
+    after any depth without non-phase segments such as `request`/`config`/`contract`/
+    `split`/`capability`, with `.mode` only on `provenance`/`execution`/`execution.operator`
+    paths, for marker tails `attention_phase`/`attention_mode`/`mode`/
+    `prefill_request_count`/`decode_request_count`/`chunked_prefill_attested`/
+    `captured_attention_phases`): on phase-scoped entries markers must be non-mixed/known
+    and match `phase_scope`/chunked/captured/count rules (`OPERATOR_PHASE_MISMATCH`), and
+    `captured_attention_phases` with multiple phases requires a matching explicit phase
+    marker (and each individual captured source must include it), matching raw adapter
+    semantics; on phase-agnostic entries non-default
     single-phase markers are rejected (zero counts and `[]` captured are default no-ops).
     Non-phase `.mode` keys outside those paths (for example `split_kv.mode`,
     `request.mode`, or `contract.split_kv.mode`) are not phase markers. Adapters recursively
