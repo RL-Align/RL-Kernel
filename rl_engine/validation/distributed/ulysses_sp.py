@@ -14,6 +14,7 @@ import os
 import platform
 import sys
 from collections.abc import Mapping, Sequence
+from contextlib import contextmanager
 from typing import Any
 
 import torch
@@ -93,6 +94,19 @@ def _as_tuple(value: Any, name: str, *, reject_strings: bool = True) -> tuple:
     if not isinstance(value, (list, tuple)):
         raise UlyssesSPError(f"{name} must be a list/tuple")
     return tuple(value)
+
+
+@contextmanager
+def _harness_numeric_context():
+    """Single-threaded CPU FP32-default, autocast-disabled fixture context."""
+    previous_dtype = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float32)
+    try:
+        with single_thread_context() as ambient_threads:
+            with torch.autocast(device_type="cpu", enabled=False):
+                yield ambient_threads
+    finally:
+        torch.set_default_dtype(previous_dtype)
 
 
 def _check_object(expected: torch.Tensor, observed: torch.Tensor) -> dict[str, Any]:
@@ -487,12 +501,12 @@ def _mixed_qkv_from(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.
 
 
 def _make_one_token_fixture(hk: int, hv: int, k_dim: int, v_dim: int):
-    q = torch.zeros(1, hk, k_dim)
-    k = torch.zeros(1, hk, k_dim)
+    q = torch.zeros(1, hk, k_dim, dtype=torch.float32, device="cpu")
+    k = torch.zeros(1, hk, k_dim, dtype=torch.float32, device="cpu")
     for h in range(hk):
         q[0, h, h] = 1.0
         k[0, h, h] = 1.0
-    v = torch.zeros(1, hv, v_dim)
+    v = torch.zeros(1, hv, v_dim, dtype=torch.float32, device="cpu")
     for j in range(hv):
         v[0, j, 0] = float(2 + 2 * (j // 2))
         v[0, j, 1] = float(3 + 2 * (j // 2))
@@ -501,17 +515,17 @@ def _make_one_token_fixture(hk: int, hv: int, k_dim: int, v_dim: int):
             v[0, j, 0] = float(2 + j)
             v[0, j, 1] = float(3 + j)
     mixed_qkv = _mixed_qkv_from(q, k, v)
-    a = torch.zeros(1, hv)
+    a = torch.zeros(1, hv, dtype=torch.float32, device="cpu")
     if hv <= 6:
         b_values = [math.log(x) for x in (3, 7, 5, 11, 13, 17)[:hv]]
     else:
         b_values = [math.log(3 + 2 * j) for j in range(hv)]
-    b = torch.tensor([b_values], dtype=torch.float32)
-    A_log = torch.zeros(hv)
-    dt_bias = torch.zeros(hv)
-    state = torch.zeros(1, hv, v_dim, k_dim)
-    indices = torch.tensor([0], dtype=torch.int32)
-    cu_seqlens = torch.tensor([0, 1], dtype=torch.int32)
+    b = torch.tensor([b_values], dtype=torch.float32, device="cpu")
+    A_log = torch.zeros(hv, dtype=torch.float32, device="cpu")
+    dt_bias = torch.zeros(hv, dtype=torch.float32, device="cpu")
+    state = torch.zeros(1, hv, v_dim, k_dim, dtype=torch.float32, device="cpu")
+    indices = torch.tensor([0], dtype=torch.int32, device="cpu")
+    cu_seqlens = torch.tensor([0, 1], dtype=torch.int32, device="cpu")
     params = {
         "num_k_heads": hk,
         "num_v_heads": hv,
@@ -539,14 +553,15 @@ def _make_one_token_fixture(hk: int, hv: int, k_dim: int, v_dim: int):
 
 def _seed37_fixture():
     gen = torch.Generator().manual_seed(37)
-    A_log = torch.randn(4, generator=gen) * 0.5
-    dt_bias = torch.randn(4, generator=gen) * 0.1
-    initial_state = torch.randn(1, 4, 2, 2, generator=gen) * 0.2
-    mixed_qkv = torch.randn(2, 16, generator=gen) * 0.2
-    a = torch.randn(2, 4, generator=gen) * 0.3
-    b = torch.randn(2, 4, generator=gen)
-    indices = torch.tensor([0], dtype=torch.int32)
-    cu_seqlens = torch.tensor([0, 2], dtype=torch.int32)
+    kw = dict(generator=gen, dtype=torch.float32, device="cpu")
+    A_log = torch.randn(4, **kw) * 0.5
+    dt_bias = torch.randn(4, **kw) * 0.1
+    initial_state = torch.randn(1, 4, 2, 2, **kw) * 0.2
+    mixed_qkv = torch.randn(2, 16, **kw) * 0.2
+    a = torch.randn(2, 4, **kw) * 0.3
+    b = torch.randn(2, 4, **kw)
+    indices = torch.tensor([0], dtype=torch.int32, device="cpu")
+    cu_seqlens = torch.tensor([0, 2], dtype=torch.int32, device="cpu")
     return dict(
         A_log=A_log,
         dt_bias=dt_bias,
@@ -572,14 +587,15 @@ def _gen_fixture(
     a_override: torch.Tensor | None = None,
 ):
     gen = torch.Generator().manual_seed(seed)
-    A_log = torch.randn(hv, generator=gen) * 0.5
-    dt_bias = torch.randn(hv, generator=gen) * 0.1
-    state = torch.randn(blocks, hv, value_dim, key_dim, generator=gen) * 0.2
+    kw = dict(generator=gen, dtype=torch.float32, device="cpu")
+    A_log = torch.randn(hv, **kw) * 0.5
+    dt_bias = torch.randn(hv, **kw) * 0.1
+    state = torch.randn(blocks, hv, value_dim, key_dim, **kw) * 0.2
     width = 2 * hk * key_dim + hv * value_dim
-    mixed_qkv = torch.randn(tokens, width, generator=gen) * 0.2
-    a = a_override if a_override is not None else torch.randn(tokens, hv, generator=gen) * 0.3
-    b = torch.randn(tokens, hv, generator=gen)
-    indices = torch.arange(blocks, dtype=torch.int32)
+    mixed_qkv = torch.randn(tokens, width, **kw) * 0.2
+    a = a_override if a_override is not None else torch.randn(tokens, hv, **kw) * 0.3
+    b = torch.randn(tokens, hv, **kw)
+    indices = torch.arange(blocks, dtype=torch.int32, device="cpu")
     cu = [0]
     for s in seq:
         cu.append(cu[-1] + s)
@@ -591,7 +607,7 @@ def _gen_fixture(
         a=a,
         b=b,
         indices=indices,
-        cu_seqlens=torch.tensor(cu, dtype=torch.int32),
+        cu_seqlens=torch.tensor(cu, dtype=torch.int32, device="cpu"),
     )
 
 
@@ -1163,7 +1179,7 @@ def _gdn_oracle_self_check_cached() -> dict[str, Any]:
 
 
 def _gdn_oracle_self_check() -> dict[str, Any]:
-    with single_thread_context():
+    with _harness_numeric_context():
         return copy.deepcopy(_gdn_oracle_self_check_cached())
 
 
@@ -1294,9 +1310,10 @@ def _naive_attention(
 def _qsa_oracle_self_check_cached() -> dict[str, Any]:
     cases: dict[str, Any] = {}
     gen35 = torch.Generator().manual_seed(35)
-    q35 = torch.randn(5, 4, 8, generator=gen35) * 0.5
-    k35 = torch.randn(5, 2, 8, generator=gen35) * 0.5
-    v35 = torch.randn(5, 2, 8, generator=gen35) * 0.5
+    kw = dict(generator=gen35, dtype=torch.float32, device="cpu")
+    q35 = torch.randn(5, 4, 8, **kw) * 0.5
+    k35 = torch.randn(5, 2, 8, **kw) * 0.5
+    v35 = torch.randn(5, 2, 8, **kw) * 0.5
     for case, dtype, atol, rtol in (
         ("fp32", torch.float32, 1e-5, 1e-5),
         ("bf16", torch.bfloat16, 1e-3, 1.6e-2),
@@ -1329,9 +1346,10 @@ def _qsa_oracle_self_check_cached() -> dict[str, Any]:
             },
         )
     gen36 = torch.Generator().manual_seed(36)
-    q36 = torch.randn(2, 16, 256, generator=gen36) * 0.5
-    k36 = torch.randn(2, 2, 256, generator=gen36) * 0.5
-    v36 = torch.randn(2, 2, 256, generator=gen36) * 0.5
+    kw = dict(generator=gen36, dtype=torch.float32, device="cpu")
+    q36 = torch.randn(2, 16, 256, **kw) * 0.5
+    k36 = torch.randn(2, 2, 256, **kw) * 0.5
+    v36 = torch.randn(2, 2, 256, **kw) * 0.5
     for case, dtype, atol, rtol in (
         ("actual_geometry_fp32", torch.float32, 1e-5, 1e-5),
         ("actual_geometry_bf16", torch.bfloat16, 1e-3, 1.6e-2),
@@ -1364,9 +1382,10 @@ def _qsa_oracle_self_check_cached() -> dict[str, Any]:
             },
         )
     gen41 = torch.Generator().manual_seed(41)
-    q41 = torch.randn(5, 4, 8, generator=gen41) * 0.5
-    k41 = torch.randn(5, 1, 8, generator=gen41) * 0.5
-    v41 = torch.randn(5, 1, 8, generator=gen41) * 0.5
+    kw = dict(generator=gen41, dtype=torch.float32, device="cpu")
+    q41 = torch.randn(5, 4, 8, **kw) * 0.5
+    k41 = torch.randn(5, 1, 8, **kw) * 0.5
+    v41 = torch.randn(5, 1, 8, **kw) * 0.5
     out, lse = qsa_geometry_reference_attention(
         q41, k41, v41, document_lengths=(2, 3), output_dtype=torch.float32
     )
@@ -1395,7 +1414,7 @@ def _qsa_oracle_self_check_cached() -> dict[str, Any]:
 
 
 def _qsa_oracle_self_check() -> dict[str, Any]:
-    with single_thread_context():
+    with _harness_numeric_context():
         return copy.deepcopy(_qsa_oracle_self_check_cached())
 
 
@@ -1538,12 +1557,13 @@ def run_qwen4_qsa_sp_equivalence(
     layout.require_supported()
     bounds = _rank_bounds(shards)
 
-    with single_thread_context() as ambient_threads:
+    with _harness_numeric_context() as ambient_threads:
         environment = _environment(ambient_threads)
         gen = torch.Generator().manual_seed(seed)
-        q = torch.randn(total, 16, 256, generator=gen) * 0.1
-        k = torch.randn(total, 2, 256, generator=gen) * 0.1
-        v = torch.randn(total, 2, 256, generator=gen) * 0.1
+        kw = dict(generator=gen, dtype=torch.float32, device="cpu")
+        q = torch.randn(total, 16, 256, **kw) * 0.1
+        k = torch.randn(total, 2, 256, **kw) * 0.1
+        v = torch.randn(total, 2, 256, **kw) * 0.1
         q = q.to(activation_dtype).contiguous()
         k = k.to(activation_dtype).contiguous()
         v = v.to(activation_dtype).contiguous()
@@ -1806,14 +1826,81 @@ def _pack_local(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tens
     return torch.cat((q.reshape(t, -1), k.reshape(t, -1), v.reshape(t, -1)), dim=1).contiguous()
 
 
+def _independent_gdn_rank_geometry(
+    *,
+    num_k_heads: int,
+    num_v_heads: int,
+    key_dim: int,
+    value_dim: int,
+    sp_size: int,
+    rank: int,
+    channel_order: Sequence[str],
+) -> dict[str, Any]:
+    """Compute expected GDN ownership from global geometry without layout helpers.
+
+    This deliberately does not touch ``GDNHeadSlicing`` or the layout under test:
+    wrong Q/K channel ranges, wrong ranks, wrong offsets or ignored channel order
+    must fail the harness controls.
+    """
+    if not _is_int(sp_size) or sp_size <= 0 or not _is_int(rank) or not (0 <= rank < sp_size):
+        raise UlyssesSPError("invalid independent GDN geometry rank/sp_size")
+    for name, value in (
+        ("num_k_heads", num_k_heads),
+        ("num_v_heads", num_v_heads),
+        ("key_dim", key_dim),
+        ("value_dim", value_dim),
+    ):
+        _positive_int(value, name)
+    if num_v_heads % num_k_heads:
+        raise UlyssesSPError("num_v_heads must be divisible by num_k_heads")
+    order = _validate_channel_order_for_harness(channel_order)
+    local_k_heads = num_k_heads // sp_size
+    local_v_heads = num_v_heads // sp_size
+    group_totals = {
+        "q": num_k_heads * key_dim,
+        "k": num_k_heads * key_dim,
+        "v": num_v_heads * value_dim,
+    }
+    if any(total % sp_size for total in group_totals.values()):
+        raise UlyssesSPError("channel group totals must be divisible by sp_size")
+    global_channel_ranges: dict[str, tuple[int, int]] = {}
+    cursor = 0
+    for group in order:
+        total = group_totals[group]
+        local_count = total // sp_size
+        global_channel_ranges[group] = (cursor + rank * local_count, local_count)
+        cursor += total
+    local_channel_ranges: dict[str, tuple[int, int]] = {}
+    local_cursor = 0
+    for group in order:
+        count = global_channel_ranges[group][1]
+        local_channel_ranges[group] = (local_cursor, count)
+        local_cursor += count
+    channel_total = sum(group_totals.values())
+    return {
+        "channel_order": order,
+        "k_head_range": (rank * local_k_heads, local_k_heads),
+        "v_head_range": (rank * local_v_heads, local_v_heads),
+        "q_channel_range": global_channel_ranges["q"],
+        "k_channel_range": global_channel_ranges["k"],
+        "v_channel_range": global_channel_ranges["v"],
+        "local_channel_ranges": local_channel_ranges,
+        "channel_total": channel_total,
+        "local_channel_total": channel_total // sp_size,
+    }
+
+
 def _gdn_explicit_expected_channel_slices(
-    slicing, full: torch.Tensor, *, channel_axis: int, expected_dim_mapping: Any = None
-):
-    # channel_order segments are global in input; take local channel slices explicitly.
-    ranges = {group: slicing.global_channel_range(group) for group in slicing.channel_order}
+    full: torch.Tensor,
+    *,
+    channel_axis: int,
+    geometry: Mapping[str, Any],
+) -> torch.Tensor:
+    order = geometry["channel_order"]
     pieces = []
-    for group in slicing.channel_order:
-        start, count = ranges[group]
+    for group in order:
+        key = f"{group}_channel_range"
+        start, count = geometry[key]
         pieces.append(full.narrow(channel_axis, start, count))
     return torch.cat(pieces, dim=channel_axis).contiguous()
 
@@ -1864,36 +1951,36 @@ def run_qwen4_gdn_sp_equivalence(
     blocks = len(seqs)
     conv_width = 4
 
-    with single_thread_context() as ambient_threads:
+    with _harness_numeric_context() as ambient_threads:
         environment = _environment(ambient_threads)
         g_param = torch.Generator().manual_seed(seed)
-        A_log = torch.randn(hv, generator=g_param) * 0.5
-        dt_bias = torch.randn(hv, generator=g_param) * 0.1
-        conv_weight = torch.randn(slicing0.channel_total, conv_width, generator=g_param) * 0.05
-        conv_bias = torch.randn(slicing0.channel_total, generator=g_param) * 0.05
-        conv_state = (
-            torch.randn(blocks, slicing0.channel_total, conv_width - 1, generator=g_param) * 0.1
-        )
-        initial_state = torch.randn(blocks, hv, v_dim, k_dim, generator=g_param) * 0.1
+        kw = dict(generator=g_param, dtype=torch.float32, device="cpu")
+        A_log = torch.randn(hv, **kw) * 0.5
+        dt_bias = torch.randn(hv, **kw) * 0.1
+        conv_weight = torch.randn(slicing0.channel_total, conv_width, **kw) * 0.05
+        conv_bias = torch.randn(slicing0.channel_total, **kw) * 0.05
+        conv_state = torch.randn(blocks, slicing0.channel_total, conv_width - 1, **kw) * 0.1
+        initial_state = torch.randn(blocks, hv, v_dim, k_dim, **kw) * 0.1
         norm_shape = (hv, v_dim) if norm_weight_per_head else (v_dim,)
-        norm_weight = (1.0 + 0.1 * torch.randn(*norm_shape, generator=g_param)).contiguous()
-        indices = torch.arange(blocks, dtype=torch.int32)
+        norm_weight = (1.0 + 0.1 * torch.randn(*norm_shape, **kw)).contiguous()
+        indices = torch.arange(blocks, dtype=torch.int32, device="cpu")
         cu_parts = [0]
         for s in seqs:
             cu_parts.append(cu_parts[-1] + s)
-        cu_seqlens = torch.tensor(cu_parts, dtype=torch.int32)
+        cu_seqlens = torch.tensor(cu_parts, dtype=torch.int32, device="cpu")
 
         step_inputs = []
         step_hashes = []
         for step in range(1, steps + 1):
             input_seed = seed + 1000 + step - 1
             gen = torch.Generator().manual_seed(input_seed)
-            mixed_qkv = (torch.randn(total, 2 * hk * k_dim + hv * v_dim, generator=gen) * 0.1).to(
+            kw = dict(generator=gen, dtype=torch.float32, device="cpu")
+            mixed_qkv = (torch.randn(total, 2 * hk * k_dim + hv * v_dim, **kw) * 0.1).to(
                 activation_dtype
             )
-            a = (torch.randn(total, hv, generator=gen) * 0.5).to(activation_dtype)
-            b = torch.randn(total, hv, generator=gen).to(activation_dtype)
-            z = (torch.randn(total, hv, v_dim, generator=gen) * 0.1).to(activation_dtype)
+            a = (torch.randn(total, hv, **kw) * 0.5).to(activation_dtype)
+            b = torch.randn(total, hv, **kw).to(activation_dtype)
+            z = (torch.randn(total, hv, v_dim, **kw) * 0.1).to(activation_dtype)
             fixed_meta = {
                 "seed": seed,
                 "sequence_lengths": list(seqs),
@@ -1966,39 +2053,55 @@ def run_qwen4_gdn_sp_equivalence(
             )
             for r in range(sp_size)
         ]
-        slicings = [lay.require_supported() for lay in layouts]
+        geometries = [
+            _independent_gdn_rank_geometry(
+                num_k_heads=hk,
+                num_v_heads=hv,
+                key_dim=k_dim,
+                value_dim=v_dim,
+                sp_size=sp_size,
+                rank=r,
+                channel_order=order,
+            )
+            for r in range(sp_size)
+        ]
         # SP1 persistent ownership checks at step 1.
         for r in range(sp_size):
-            slicing = slicings[r]
             layout_r = layouts[r]
+            geom = geometries[r]
+            v_range = geom["v_head_range"]
             slicing_checks = [
                 (
                     "A_log",
                     A_log,
                     lambda lay=layout_r: lay.slice_a_log(A_log),
-                    lambda sl=slicing: A_log.narrow(0, *sl.v_head_range),
+                    lambda vr=v_range: A_log.narrow(0, *vr),
                 ),
                 (
                     "dt_bias",
                     dt_bias,
                     lambda lay=layout_r: lay.slice_dt_bias(dt_bias),
-                    lambda sl=slicing: dt_bias.narrow(0, *sl.v_head_range),
+                    lambda vr=v_range: dt_bias.narrow(0, *vr),
                 ),
             ]
             for suffix, full, observed_fn, expected_fn in slicing_checks:
                 name = f"r{r}.step1.control.ownership.{suffix}"
                 check = _check_object(expected_fn(), observed_fn())
                 checks[name] = check
-            init_r = slicing.v_head_range
-            exp_state = initial_state.to(state_dtype).narrow(1, *init_r)
+            exp_state = initial_state.to(state_dtype).narrow(1, *v_range)
             obs_state = layout_r.slice_initial_state(initial_state.to(state_dtype))
             checks[f"r{r}.step1.control.ownership.state_initial"] = _check_object(
                 exp_state, obs_state
             )
-            exp_w = slicing  # explicit global channel slices
-            exp_weight = _gdn_explicit_expected_channel_slices(slicing, conv_weight, channel_axis=0)
-            exp_bias = _gdn_explicit_expected_channel_slices(slicing, conv_bias, channel_axis=0)
-            exp_cs_df = _gdn_explicit_expected_channel_slices(slicing, conv_state, channel_axis=1)
+            exp_weight = _gdn_explicit_expected_channel_slices(
+                conv_weight, channel_axis=0, geometry=geom
+            )
+            exp_bias = _gdn_explicit_expected_channel_slices(
+                conv_bias, channel_axis=0, geometry=geom
+            )
+            exp_cs_df = _gdn_explicit_expected_channel_slices(
+                conv_state, channel_axis=1, geometry=geom
+            )
             exp_cs_sd = exp_cs_df
             obs_w, obs_b, obs_cs = layout_r.slice_conv_parameters(
                 conv_weight, conv_bias, conv_state, state_layout="dim_first"
@@ -2018,7 +2121,7 @@ def run_qwen4_gdn_sp_equivalence(
                 exp_cs_sd, obs_cs_sd
             )
             exp_cs_bf_df = _gdn_explicit_expected_channel_slices(
-                slicing, conv_state.to(torch.bfloat16), channel_axis=1
+                conv_state.to(torch.bfloat16), channel_axis=1, geometry=geom
             )
             exp_cs_bf_sd = exp_cs_bf_df
             _, _, obs_bf_df = layout_r.slice_conv_parameters(
@@ -2038,7 +2141,7 @@ def run_qwen4_gdn_sp_equivalence(
             )
             obs_norm, policy = layout_r.slice_norm_weight(norm_weight)
             if norm_weight_per_head:
-                exp_norm = norm_weight.narrow(0, *slicing.v_head_range)
+                exp_norm = norm_weight.narrow(0, *v_range)
                 exp_policy = "per_head"
             else:
                 exp_norm = norm_weight
@@ -2047,7 +2150,6 @@ def run_qwen4_gdn_sp_equivalence(
             if policy != exp_policy:
                 norm_check["status"] = "failed"
             checks[f"r{r}.step1.control.ownership.norm_weight"] = norm_check
-            del exp_w
 
         # Arm state banks.
         sp1_state = initial_state.to(state_dtype).clone()
@@ -2124,7 +2226,6 @@ def run_qwen4_gdn_sp_equivalence(
             batched_a_states = []
             for r in range(sp_size):
                 start, end = bounds[r]
-                slicing = slicings[r]
                 layout_r = layouts[r]
                 ex_q, ex_k, ex_v, ex_z, ex_a, ex_b = exchanged[r]
                 # input ownership token slices
@@ -2256,7 +2357,6 @@ def run_qwen4_gdn_sp_equivalence(
                     sp1_out[start:end].contiguous(), restored[r]
                 )
                 # per-rank batched diagnostic
-                slicing = slicings[r]
                 exp_batched_out = sp1_batched_out[:, v_hs:v_he].contiguous()
                 exp_batched_state = sp1_batched_state_new[:, v_hs:v_he].contiguous()
                 obs_out = local_batched_outputs[r]
@@ -2568,6 +2668,57 @@ def run_qwen4_ws2_suite(manifest: Mapping[str, Any]) -> dict[str, Any]:
     return reports
 
 
+def _terminate_process_group(
+    proc: Any,
+    pgid: int,
+    *,
+    grace: float = 0.5,
+    kill_wait: float = 2.0,
+) -> None:
+    """Terminate an entire process group with bounded waiting.
+
+    SIGKILL is escalated for the whole group whenever any group member survives
+    SIGTERM, even if the direct child already exited (descendants may still hold
+    stdout/stderr pipes).
+    """
+    import signal
+    import time
+
+    def group_alive() -> bool:
+        try:
+            os.killpg(pgid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline:
+        proc.poll()
+        if not group_alive():
+            break
+        time.sleep(0.02)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    kill_deadline = time.monotonic() + kill_wait
+    while time.monotonic() < kill_deadline:
+        proc.poll()
+        if proc.returncode is not None and not group_alive():
+            break
+        time.sleep(0.02)
+    try:
+        proc.wait(timeout=0.2)
+    except Exception:
+        pass
+
+
 def run_supervised_probe(
     command: Sequence[str],
     *,
@@ -2577,7 +2728,6 @@ def run_supervised_probe(
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Run a child probe in its own process group with a hard timeout and marker check."""
-    import signal
     import subprocess
 
     if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or timeout <= 0:
@@ -2602,19 +2752,26 @@ def run_supervised_probe(
         returncode = proc.returncode
     except subprocess.TimeoutExpired:
         status = "timeout"
+        _terminate_process_group(proc, proc.pid)
         try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        try:
-            proc.wait(timeout=1.0)
+            stdout, stderr = proc.communicate(timeout=2.0)
         except subprocess.TimeoutExpired:
+            # Unkillable descendant holding pipes: never block forever.
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
+                proc.kill()
+            except Exception:
                 pass
-            proc.wait(timeout=5.0)
-        stdout, stderr = proc.communicate()
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
+            stdout = stderr = ""
         returncode = proc.returncode
     marker: Any = None
     if status != "timeout":

@@ -11,8 +11,9 @@ from pathlib import Path
 import pytest
 import torch
 
+import rl_engine.models.qwen4.ulysses_sp as qwen4_ulysses
 import rl_engine.validation.distributed.ulysses_sp as v
-from rl_engine.models.qwen4.ulysses_sp import Qwen4QSASPLayout
+from rl_engine.models.qwen4.ulysses_sp import GDNHeadSlicing, Qwen4QSASPLayout
 
 pytestmark = pytest.mark.ws2
 
@@ -31,6 +32,12 @@ MEASURED_CPU_FINGERPRINTS = (
         "byteorder": "little",
     },
 )
+
+
+PINNED_FIXTURE_SHA256 = {
+    "qsa_default": "caf0cd15b01b335f925c3577a1cc978e772ea2dbbc6bc5dd816c04035f33cf85",
+    "gdn_default_step1": "dae166517ce46803660d47a88fdd01859cf4dc3b59dc1b917f08c133cbd2b08a",
+}
 
 
 def _fingerprint_allowed(report: dict) -> bool:
@@ -207,6 +214,24 @@ def test_qsa_fail_closed_unexpected_drift_and_control_failure(monkeypatch):
     assert restored["checks"]["r0.step1.control.exchange_roundtrip.output"]["status"] == "failed"
 
 
+def test_default_fixture_sha256_pinned_on_allowlisted_hosts():
+    qsa = v.run_qwen4_qsa_sp_equivalence(sp_size=1)
+    gdn = v.run_qwen4_gdn_sp_equivalence(sp_size=1)
+    # Repeat-run determinism is asserted on every host; pinned constants only on
+    # the recorded allowlisted CPU fingerprints.
+    assert (
+        qsa["fixture"]["sha256"] == v.run_qwen4_qsa_sp_equivalence(sp_size=1)["fixture"]["sha256"]
+    )
+    assert (
+        gdn["fixture"]["step_hashes"][0]["sha256"]
+        == v.run_qwen4_gdn_sp_equivalence(sp_size=1)["fixture"]["step_hashes"][0]["sha256"]
+    )
+    if not (_fingerprint_allowed(qsa) and _fingerprint_allowed(gdn)):
+        pytest.skip("unallowlisted CPU fingerprint; pinned sha256 constants not checked")
+    assert qsa["fixture"]["sha256"] == PINNED_FIXTURE_SHA256["qsa_default"]
+    assert gdn["fixture"]["step_hashes"][0]["sha256"] == PINNED_FIXTURE_SHA256["gdn_default_step1"]
+
+
 def test_qsa_validation_and_reference_helper_errors():
     for kwargs in (
         {"sp_size": 3},
@@ -350,6 +375,217 @@ def test_gdn_oracle_self_check_and_fixtures():
     bf_state = oracle["cases"]["two_token_bf16_state"]["tensors"]["state"]
     assert bf_state["comparison"] == "raw_bit"
     json.dumps(oracle)
+
+
+def _ownership_failed(report: dict) -> list[str]:
+    return [
+        name
+        for name, check in report["checks"].items()
+        if ".ownership." in name and check["status"] == "failed"
+    ]
+
+
+def test_gdn_ownership_oracle_independent_geometry():
+    geom = v._independent_gdn_rank_geometry(
+        num_k_heads=16,
+        num_v_heads=32,
+        key_dim=128,
+        value_dim=128,
+        sp_size=4,
+        rank=2,
+        channel_order=("v", "q", "k"),
+    )
+    assert geom["k_head_range"] == (8, 4)
+    assert geom["v_head_range"] == (16, 8)
+    assert geom["v_channel_range"] == (2048, 1024)
+    assert geom["q_channel_range"] == (5120, 512)
+    assert geom["k_channel_range"] == (7168, 512)
+    assert geom["local_channel_ranges"] == {"v": (0, 1024), "q": (1024, 512), "k": (1536, 512)}
+    # Matches layout geometry in the normal case but uses no slicing helpers.
+    slicing = qwen4_ulysses.gdn_head_slicing(16, 32, 128, 128, 4, 2, channel_order=("v", "q", "k"))
+    assert geom["k_head_range"] == slicing.k_head_range
+    assert geom["v_head_range"] == slicing.v_head_range
+    assert geom["q_channel_range"] == slicing.q_channel_range
+    assert geom["k_channel_range"] == slicing.k_channel_range
+    assert geom["v_channel_range"] == slicing.v_channel_range
+    full = torch.arange(8192 * 2, dtype=torch.float32).reshape(8192, 2)
+    sliced = v._gdn_explicit_expected_channel_slices(full, channel_axis=0, geometry=geom)
+    expected = torch.cat(
+        [full[2048:3072], full[5120:5632], full[7168:7680]],
+        dim=0,
+    )
+    assert torch.equal(sliced, expected)
+
+
+def test_gdn_ownership_oracle_rejects_qk_channel_swap(monkeypatch):
+    original = GDNHeadSlicing.global_channel_range
+
+    def swapped(self, group):
+        if group == "q":
+            return original(self, "k")
+        if group == "k":
+            return original(self, "q")
+        return original(self, group)
+
+    monkeypatch.setattr(GDNHeadSlicing, "global_channel_range", swapped)
+    report = v.run_qwen4_gdn_sp_equivalence(
+        sp_size=2,
+        sequence_lengths=(1, 1),
+        activation_dtype=torch.float32,
+        state_dtype=torch.float32,
+        seed=33,
+    )
+    assert report["status"] == "failed"
+    assert report["checks"]["r0.step1.control.ownership.conv_weight"]["status"] == "failed"
+    assert report["checks"]["r0.step1.control.ownership.conv_bias"]["status"] == "failed"
+    assert report["checks"]["r0.step1.control.ownership.conv_state.dim_first"]["status"] == "failed"
+    assert "r0.step1.control.ownership.conv_weight" in _ownership_failed(report)
+
+
+def test_gdn_ownership_oracle_rejects_wrong_rank_slicing(monkeypatch):
+    original = qwen4_ulysses.gdn_head_slicing
+
+    def wrong_rank(
+        num_k_heads,
+        num_v_heads,
+        key_dim,
+        value_dim,
+        sp_size,
+        sp_rank,
+        channel_order=("q", "k", "v"),
+    ):
+        return original(
+            num_k_heads,
+            num_v_heads,
+            key_dim,
+            value_dim,
+            sp_size,
+            (sp_rank + 1) % sp_size,
+            channel_order=channel_order,
+        )
+
+    monkeypatch.setattr(qwen4_ulysses, "gdn_head_slicing", wrong_rank)
+    report = v.run_qwen4_gdn_sp_equivalence(
+        sp_size=2,
+        sequence_lengths=(1, 1),
+        activation_dtype=torch.float32,
+        state_dtype=torch.float32,
+        seed=33,
+        norm_weight_per_head=True,
+    )
+    assert report["status"] == "failed"
+    for name in (
+        "A_log",
+        "dt_bias",
+        "state_initial",
+        "conv_weight",
+        "conv_state.dim_first",
+        "norm_weight",
+    ):
+        assert report["checks"][f"r0.step1.control.ownership.{name}"]["status"] == "failed", name
+
+
+def test_gdn_ownership_oracle_rejects_channel_offset(monkeypatch):
+    original = GDNHeadSlicing.global_channel_range
+
+    def shifted(self, group):
+        start, count = original(self, group)
+        if self.sp_rank == 0:
+            return start + 1, count
+        return start, count
+
+    monkeypatch.setattr(GDNHeadSlicing, "global_channel_range", shifted)
+    report = v.run_qwen4_gdn_sp_equivalence(
+        sp_size=2,
+        sequence_lengths=(1, 1),
+        activation_dtype=torch.float32,
+        state_dtype=torch.float32,
+        seed=33,
+    )
+    assert report["status"] == "failed"
+    assert report["checks"]["r0.step1.control.ownership.conv_weight"]["status"] == "failed"
+    assert report["checks"]["r0.step1.control.ownership.conv_state.dim_first"]["status"] == "failed"
+    assert "r0.step1.control.ownership.conv_weight" in _ownership_failed(report)
+
+
+def test_gdn_ownership_oracle_rejects_ignored_channel_order(monkeypatch):
+    original = qwen4_ulysses.gdn_head_slicing
+
+    def canonical_only(
+        num_k_heads,
+        num_v_heads,
+        key_dim,
+        value_dim,
+        sp_size,
+        sp_rank,
+        channel_order=("q", "k", "v"),
+    ):
+        return original(
+            num_k_heads,
+            num_v_heads,
+            key_dim,
+            value_dim,
+            sp_size,
+            sp_rank,
+            channel_order=("q", "k", "v"),
+        )
+
+    monkeypatch.setattr(qwen4_ulysses, "gdn_head_slicing", canonical_only)
+    report = v.run_qwen4_gdn_sp_equivalence(
+        sp_size=2,
+        sequence_lengths=(1, 1),
+        activation_dtype=torch.float32,
+        state_dtype=torch.float32,
+        seed=33,
+        channel_order=("v", "q", "k"),
+    )
+    assert report["status"] == "failed"
+    assert report["checks"]["r0.step1.control.ownership.conv_weight"]["status"] == "failed"
+    assert "r0.step1.control.ownership.conv_weight" in _ownership_failed(report)
+
+
+def test_fixture_generation_isolated_from_global_default_dtype():
+    previous = torch.get_default_dtype()
+    v._gdn_oracle_self_check_cached.cache_clear()
+    v._qsa_oracle_self_check_cached.cache_clear()
+    try:
+        torch.set_default_dtype(torch.float64)
+        qsa64 = v.run_qwen4_qsa_sp_equivalence(
+            sp_size=1, document_lengths=(2, 2), activation_dtype=torch.float32, seed=34
+        )
+        gdn64 = v.run_qwen4_gdn_sp_equivalence(
+            sp_size=1,
+            sequence_lengths=(1, 1),
+            activation_dtype=torch.float32,
+            state_dtype=torch.float32,
+            seed=33,
+        )
+        assert v._gdn_oracle_self_check()["status"] == "passed"
+        assert v._qsa_oracle_self_check()["status"] == "passed"
+    finally:
+        torch.set_default_dtype(previous)
+        v._gdn_oracle_self_check_cached.cache_clear()
+        v._qsa_oracle_self_check_cached.cache_clear()
+    qsa32 = v.run_qwen4_qsa_sp_equivalence(
+        sp_size=1, document_lengths=(2, 2), activation_dtype=torch.float32, seed=34
+    )
+    gdn32 = v.run_qwen4_gdn_sp_equivalence(
+        sp_size=1,
+        sequence_lengths=(1, 1),
+        activation_dtype=torch.float32,
+        state_dtype=torch.float32,
+        seed=33,
+    )
+    assert qsa64["fixture"]["sha256"] == qsa32["fixture"]["sha256"]
+    assert len(qsa64["fixture"]["sha256"]) == 64
+    assert (
+        gdn64["fixture"]["step_hashes"][0]["sha256"] == gdn32["fixture"]["step_hashes"][0]["sha256"]
+    )
+    for report in (qsa64, qsa32, gdn64, gdn32):
+        oracle_key = "qsa_oracle" if report["op"] == "qsa" else "gdn_oracle"
+        assert report["self_checks"][oracle_key]["status"] == "passed"
+        if _fingerprint_allowed(report):
+            assert report["status"] == "passed"
 
 
 def test_gdn_harness_reports_schema_and_checks(gdn_sp1_baseline, gdn_sp2_baseline):

@@ -375,3 +375,102 @@ def test_simulation_mapping_works_for_sp4_and_sp16():
     assert out_q[0][0].shape == (4, 8, 256) and out_q[1][1].shape == (4, 1, 256)
     restored = qsa.simulate_to_sequence_sharded([out_q[0][0], out_q[1][0]])
     assert torch.equal(restored[0], inputs_q[0][0]) and torch.equal(restored[1], inputs_q[1][0])
+
+
+def test_simulated_wrapper_contract_matches_real_wrapper_boundaries():
+    topo = UlyssesSPTopology(2, 0, (2, 2))
+    transport = _FoldTransport()
+    qsa = Qwen4QSASPLayout(topo, dense_proxy=True)
+    gdn = Qwen4GDNSPLayout(topo)
+    # Review-reproduced examples: int64 and wrong fixed head dims/head counts.
+    bad_qsa_outputs = [
+        torch.zeros(4, 8, 1, dtype=torch.int64),
+        torch.zeros(4, 8, 1, dtype=torch.float32),
+        torch.zeros(4, 4, 256, dtype=torch.float32),
+        torch.zeros(4, 8, 256, dtype=torch.int64),
+        torch.zeros(4, 8, 256).to_sparse(),
+        torch.zeros(4, 8, 255, dtype=torch.float32),
+    ]
+    for bad in bad_qsa_outputs:
+        with pytest.raises(UlyssesSPError):
+            qsa.simulate_to_sequence_sharded([bad, torch.zeros(4, 8, 256)])
+        with pytest.raises(UlyssesSPError):
+            qsa.to_sequence_sharded(bad, transport=transport)
+    with pytest.raises(UlyssesSPError):
+        qsa.simulate_to_sequence_sharded(
+            [torch.zeros(4, 8, 256), torch.zeros(4, 8, 256, dtype=torch.bfloat16)]
+        )
+    bad_gdn_outputs = [
+        torch.zeros(4, 16, 1, dtype=torch.int64),
+        torch.zeros(4, 16, 1, dtype=torch.float32),
+        torch.zeros(4, 8, 128, dtype=torch.float32),
+        torch.zeros(4, 16, 128, dtype=torch.int64),
+        torch.zeros(4, 16, 128).to_sparse(),
+        torch.zeros(4, 16, 127, dtype=torch.float32),
+    ]
+    for bad in bad_gdn_outputs:
+        with pytest.raises(UlyssesSPError):
+            gdn.simulate_to_sequence_sharded([bad, torch.zeros(4, 16, 128)])
+        with pytest.raises(UlyssesSPError):
+            gdn.to_sequence_sharded(bad, transport=transport)
+    with pytest.raises(UlyssesSPError):
+        gdn.simulate_to_sequence_sharded(
+            [torch.zeros(4, 16, 128), torch.zeros(4, 16, 128, dtype=torch.bfloat16)]
+        )
+
+    gdn_valid = (
+        torch.zeros(2, 16, 128, dtype=torch.bfloat16),
+        torch.zeros(2, 16, 128, dtype=torch.bfloat16),
+        torch.zeros(2, 32, 128, dtype=torch.bfloat16),
+        torch.zeros(2, 32, 128, dtype=torch.bfloat16),
+        torch.zeros(2, 32, dtype=torch.bfloat16),
+        torch.zeros(2, 32, dtype=torch.bfloat16),
+    )
+    assert len(gdn.simulate_to_head_sharded([gdn_valid, gdn_valid])) == 2
+    gdn_mutators = (
+        lambda t: (t[0].to(torch.int64), t[1], t[2], t[3], t[4], t[5]),
+        lambda t: (t[0], t[1], t[2], t[3], t[4].unsqueeze(-1), t[5]),
+        lambda t: (t[0].to_sparse(), t[1], t[2], t[3], t[4], t[5]),
+        lambda t: (t[0], t[1], t[2], t[3], t[4].to_sparse(), t[5]),
+        lambda t: (t[0].to("meta"), t[1], t[2], t[3], t[4], t[5]),
+        lambda t: (t[0].to(torch.float16), t[1], t[2], t[3], t[4], t[5]),
+        lambda t: (t[0][:1], t[1][:1], t[2][:1], t[3][:1], t[4][:1], t[5][:1]),
+    )
+    for mutate in gdn_mutators:
+        mutated = [mutate(t) for t in (gdn_valid, gdn_valid)]
+        with pytest.raises(UlyssesSPError):
+            gdn.simulate_to_head_sharded(mutated)
+        with pytest.raises(UlyssesSPError):
+            gdn.to_head_sharded(*mutated[0], transport=transport)
+
+    qsa_valid = (
+        torch.zeros(2, 16, 256),
+        torch.zeros(2, 2, 256),
+        torch.zeros(2, 2, 256),
+    )
+    assert len(qsa.simulate_to_head_sharded([qsa_valid, qsa_valid])) == 2
+    qsa_mutators = (
+        lambda t: (t[0].to(torch.int64), t[1], t[2]),
+        lambda t: (t[0].to_sparse(), t[1], t[2]),
+        lambda t: (t[0], t[1], t[2].to("meta")),
+        lambda t: (t[0][:, :8], t[1], t[2]),
+        lambda t: (t[0].to(torch.float16), t[1], t[2]),
+    )
+    for mutate in qsa_mutators:
+        mutated = [mutate(t) for t in (qsa_valid, qsa_valid)]
+        with pytest.raises(UlyssesSPError):
+            qsa.simulate_to_head_sharded(mutated)
+        with pytest.raises(UlyssesSPError):
+            qsa.to_head_sharded(*mutated[0], transport=transport)
+    # Cross-rank activation dtype mismatch is rejected by both paths.
+    with pytest.raises(UlyssesSPError):
+        qsa.simulate_to_head_sharded(
+            [
+                qsa_valid,
+                (
+                    qsa_valid[0].to(torch.bfloat16),
+                    qsa_valid[1].to(torch.bfloat16),
+                    qsa_valid[2].to(torch.bfloat16),
+                ),
+            ]
+        )

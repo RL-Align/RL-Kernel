@@ -524,7 +524,7 @@ def _validate_record_fields(
     if not isinstance(op, str) or not op:
         errors.append(f"rank {index}: op must be a nonempty str")
     direction = record["direction"]
-    if direction not in {"seq_to_head", "head_to_seq"}:
+    if not isinstance(direction, str) or direction not in {"seq_to_head", "head_to_seq"}:
         errors.append(f"rank {index}: invalid direction")
     validation_ok = record["validation_ok"]
     if not isinstance(validation_ok, bool):
@@ -534,8 +534,11 @@ def _validate_record_fields(
     general_errors = record["general_errors"]
     if not isinstance(general_errors, list) or any(not isinstance(e, str) for e in general_errors):
         errors.append(f"rank {index}: general_errors must be a list of strings")
+    elif validation_ok is True and general_errors:
+        errors.append(f"rank {index}: validation_ok true with nonempty general_errors")
     topology = record["topology"]
-    topo_norm = None
+    topo_norm: dict[str, Any] | None = None
+    sp_size_value: int | None = None
     if not isinstance(topology, Mapping) or set(topology.keys()) != {
         "sp_size",
         "shard_lengths",
@@ -546,27 +549,45 @@ def _validate_record_fields(
         sp_size = topology["sp_size"]
         shards = topology["shard_lengths"]
         total = topology["total_tokens"]
+        topo_ok = True
         if not _is_int(sp_size) or sp_size <= 0:
             errors.append(f"rank {index}: topology.sp_size must be a positive int")
+            topo_ok = False
+        else:
+            sp_size_value = sp_size
+        shards_list: list[int] = []
+        shards_valid = False
         if isinstance(shards, (str, bytes)) or not isinstance(shards, (list, tuple)):
             errors.append(f"rank {index}: topology.shard_lengths must be a list/tuple")
+            topo_ok = False
         else:
-            shards_list = list(shards)
-            if any(not _is_int(v) or v < 0 for v in shards_list):
+            raw_shards = list(shards)
+            if any(not _is_int(v) or v < 0 for v in raw_shards):
                 errors.append(f"rank {index}: invalid shard_lengths entries")
-            elif _is_int(sp_size) and len(shards_list) != sp_size:
+                topo_ok = False
+            else:
+                shards_list = raw_shards
+                shards_valid = True
+            if _is_int(sp_size) and len(raw_shards) != sp_size:
                 errors.append(f"rank {index}: shard_lengths length must equal sp_size")
-            if not _is_int(total) or total <= 0 or (_is_int(total) and sum(shards_list) != total):
-                errors.append(f"rank {index}: invalid topology.total_tokens")
-            if not errors:
-                topo_norm = {
-                    "sp_size": sp_size,
-                    "shard_lengths": shards_list,
-                    "total_tokens": total,
-                }
+                topo_ok = False
+        if not _is_int(total) or total <= 0:
+            errors.append(f"rank {index}: invalid topology.total_tokens")
+            topo_ok = False
+        elif shards_valid and sum(shards_list) != total:
+            errors.append(f"rank {index}: invalid topology.total_tokens")
+            topo_ok = False
+        if topo_ok:
+            topo_norm = {
+                "sp_size": sp_size,
+                "shard_lengths": shards_list,
+                "total_tokens": total,
+            }
     sp_rank = record["sp_rank"]
     if not _is_int(sp_rank) or sp_rank < 0:
         errors.append(f"rank {index}: sp_rank must be a nonnegative int")
+    elif sp_size_value is not None and sp_rank >= sp_size_value:
+        errors.append(f"rank {index}: sp_rank must be smaller than sp_size")
     layout_meta = record["layout_meta"]
     if not isinstance(layout_meta, dict):
         errors.append(f"rank {index}: layout_meta must be a dict")
@@ -576,34 +597,90 @@ def _validate_record_fields(
         except (TypeError, ValueError) as exc:
             errors.append(f"rank {index}: layout_meta is not JSON-safe: {exc}")
     device_type = record["device_type"]
-    if device_type not in {"cpu", "cuda"}:
+    if not isinstance(device_type, str) or device_type not in {"cpu", "cuda"}:
         errors.append(f"rank {index}: device_type must be cpu or cuda")
     roles = record["roles"]
     if not isinstance(roles, list) or not roles:
         errors.append(f"rank {index}: roles must be a nonempty list")
     else:
+        seen_role_names: set[str] = set()
         for r_idx, role in enumerate(roles):
             if not isinstance(role, dict) or set(role.keys()) != _ROLE_KEYS:
                 errors.append(f"rank {index}: malformed role {r_idx}")
                 continue
-            if not isinstance(role["name"], str) or not role["name"]:
+            role_name = role["name"]
+            if not isinstance(role_name, str) or not role_name:
                 errors.append(f"rank {index}: role {r_idx} name must be nonempty str")
+            elif role_name in seen_role_names:
+                errors.append(f"rank {index}: duplicate role name {role_name!r}")
+            else:
+                seen_role_names.add(role_name)
+            role_fields_ok = True
             for field in ("global_heads", "head_dim"):
                 if not _is_int(role[field]) or role[field] <= 0:
                     errors.append(f"rank {index}: role {r_idx} {field} must be positive int")
-            if role["dtype"] not in {"float32", "float16", "bfloat16"}:
+                    role_fields_ok = False
+            role_dtype = role["dtype"]
+            if not isinstance(role_dtype, str) or role_dtype not in {
+                "float32",
+                "float16",
+                "bfloat16",
+            }:
                 errors.append(f"rank {index}: role {r_idx} invalid dtype")
+            shape_values: dict[str, list[int] | None] = {}
+            shape_valid: dict[str, bool] = {}
             for field in ("observed_shape", "original_shape"):
                 val = role[field]
-                if val is not None:
-                    if (
-                        isinstance(val, (str, bytes))
-                        or not isinstance(val, (list, tuple))
-                        or any(not _is_int(v) or v < 0 for v in val)
-                    ):
-                        errors.append(f"rank {index}: role {r_idx} invalid {field}")
-            if role["error"] is not None and not isinstance(role["error"], str):
+                if val is None:
+                    shape_values[field] = None
+                    shape_valid[field] = True
+                elif (
+                    isinstance(val, (str, bytes))
+                    or not isinstance(val, (list, tuple))
+                    or any(not _is_int(v) or v < 0 for v in val)
+                ):
+                    errors.append(f"rank {index}: role {r_idx} invalid {field}")
+                    shape_values[field] = None
+                    shape_valid[field] = False
+                else:
+                    shape_values[field] = list(val)
+                    shape_valid[field] = True
+            role_error = role["error"]
+            if role_error is not None and not isinstance(role_error, str):
                 errors.append(f"rank {index}: role {r_idx} error must be str or None")
+            elif role_error is not None and validation_ok is True:
+                errors.append(f"rank {index}: role {r_idx} nonempty error with validation_ok true")
+            if (
+                topo_norm is not None
+                and isinstance(direction, str)
+                and direction in {"seq_to_head", "head_to_seq"}
+                and role_fields_ok
+                and shape_valid["observed_shape"]
+            ):
+                global_heads = role["global_heads"]
+                head_dim = role["head_dim"]
+                if direction == "seq_to_head":
+                    expected_tokens = topo_norm["shard_lengths"][index]
+                    expected_heads: int | None = global_heads
+                else:
+                    expected_tokens = topo_norm["total_tokens"]
+                    if global_heads % topo_norm["sp_size"]:
+                        errors.append(
+                            f"rank {index}: role {r_idx} global_heads must be divisible by sp_size"
+                        )
+                        expected_heads = None
+                    else:
+                        expected_heads = global_heads // topo_norm["sp_size"]
+                observed_shape = shape_values["observed_shape"]
+                if observed_shape is None:
+                    errors.append(f"rank {index}: role {r_idx} observed_shape is required")
+                elif expected_heads is not None:
+                    expected_shape = [expected_tokens, expected_heads, head_dim]
+                    if observed_shape != expected_shape:
+                        errors.append(
+                            f"rank {index}: role {r_idx} observed_shape {observed_shape} "
+                            f"does not match expected {expected_shape}"
+                        )
     for field in ("input_split_sizes", "output_split_sizes"):
         splits = record[field]
         if isinstance(splits, (str, bytes)) or not isinstance(splits, (list, tuple)):
@@ -611,35 +688,100 @@ def _validate_record_fields(
         else:
             if any(not _is_int(v) or v < 0 for v in splits):
                 errors.append(f"rank {index}: {field} entries must be nonnegative ints")
-            elif _is_int(topology.get("sp_size") if isinstance(topology, Mapping) else None):
-                if len(splits) != topology["sp_size"]:
-                    errors.append(f"rank {index}: {field} length must equal sp_size")
+            elif sp_size_value is not None and len(splits) != sp_size_value:
+                errors.append(f"rank {index}: {field} length must equal sp_size")
     transport = record["transport"]
     if not isinstance(transport, Mapping) or set(transport.keys()) != _TRANSPORT_OBSERVE_KEYS:
         errors.append(f"rank {index}: transport snapshot malformed")
     else:
-        if not isinstance(transport["backend"], str):
+        backend = transport["backend"]
+        backend_supported = transport["backend_supported"]
+        api_available = transport["api_available"]
+        canonical_backend: str | None = None
+        if not isinstance(backend, str):
             errors.append(f"rank {index}: transport backend must be str")
-        for field in ("backend_supported", "api_available"):
-            if not isinstance(transport[field], bool):
-                errors.append(f"rank {index}: transport {field} must be bool")
+        else:
+            canonical = backend.lower()
+            if torch.version.hip is not None and canonical == "nccl":
+                canonical = "rccl"
+            if backend != canonical:
+                errors.append(
+                    f"rank {index}: transport backend must already be canonical "
+                    "lowercase/HIP-normalized"
+                )
+            elif canonical not in {"gloo", "nccl"}:
+                errors.append(f"rank {index}: unsupported transport backend {canonical!r}")
+            else:
+                canonical_backend = canonical
+        if not isinstance(backend_supported, bool):
+            errors.append(f"rank {index}: transport backend_supported must be bool")
+        elif backend_supported is not True:
+            errors.append(f"rank {index}: transport backend_supported must be true")
+        if not isinstance(api_available, bool):
+            errors.append(f"rank {index}: transport api_available must be bool")
+        elif api_available is not True:
+            errors.append(f"rank {index}: transport api_available must be true")
         for field in ("group_rank", "group_world_size"):
-            if not _is_int(transport[field]):
+            value = transport[field]
+            if not _is_int(value):
                 errors.append(f"rank {index}: transport {field} must be int")
-        if transport["backend_device_type"] not in {None, "cpu", "cuda"}:
-            errors.append(f"rank {index}: transport backend_device_type invalid")
-        if transport["configured_device"] is not None and not isinstance(
-            transport["configured_device"], str
+            elif field == "group_rank" and value < 0:
+                errors.append(f"rank {index}: transport group_rank must be nonnegative")
+            elif field == "group_world_size" and value <= 0:
+                errors.append(f"rank {index}: transport group_world_size must be positive")
+        backend_device_type = transport["backend_device_type"]
+        if not (
+            backend_device_type is None
+            or (isinstance(backend_device_type, str) and backend_device_type in {"cpu", "cuda"})
         ):
-            errors.append(f"rank {index}: transport configured_device invalid")
-        if transport["current_cuda_device"] is not None and not _is_int(
-            transport["current_cuda_device"]
+            errors.append(f"rank {index}: transport backend_device_type invalid")
+        if canonical_backend is not None:
+            expected_device_type = {"gloo": "cpu", "nccl": "cuda"}[canonical_backend]
+            if backend_device_type != expected_device_type:
+                errors.append(f"rank {index}: transport backend_device_type does not match backend")
+            if (
+                isinstance(device_type, str)
+                and device_type in {"cpu", "cuda"}
+                and device_type != expected_device_type
+            ):
+                errors.append(
+                    f"rank {index}: transport backend_device_type must match "
+                    "role tensor device type"
+                )
+        configured_device = transport["configured_device"]
+        if configured_device is not None:
+            if not isinstance(configured_device, str) or (
+                configured_device != "cpu"
+                and not (configured_device.startswith("cuda:") and configured_device[5:].isdigit())
+            ):
+                errors.append(f"rank {index}: transport configured_device invalid")
+        current_cuda_device = transport["current_cuda_device"]
+        if current_cuda_device is not None and (
+            not _is_int(current_cuda_device) or current_cuda_device < 0
         ):
             errors.append(f"rank {index}: transport current_cuda_device invalid")
-        if transport["observe_error"] is not None and not isinstance(
-            transport["observe_error"], str
-        ):
+        if canonical_backend == "nccl":
+            if not _is_int(current_cuda_device) or current_cuda_device < 0:
+                errors.append(
+                    f"rank {index}: CUDA transport requires nonnegative int current_cuda_device"
+                )
+            if (
+                configured_device is not None
+                and isinstance(configured_device, str)
+                and _is_int(current_cuda_device)
+                and configured_device != f"cuda:{current_cuda_device}"
+            ):
+                errors.append(
+                    f"rank {index}: transport configured_device must match current_cuda_device"
+                )
+        elif canonical_backend == "gloo":
+            if configured_device not in (None, "cpu"):
+                errors.append(f"rank {index}: Gloo requires configured_device None or 'cpu'")
+        observe_error = transport["observe_error"]
+        if observe_error is not None and not isinstance(observe_error, str):
             errors.append(f"rank {index}: transport observe_error invalid")
+        elif observe_error not in (None, ""):
+            errors.append(f"rank {index}: transport observe_error: {observe_error}")
     return topo_norm, errors
 
 
@@ -667,12 +809,21 @@ def _validate_gathered(
         raise UlyssesSPPreflightError("; ".join(errors))
     if len(records) != topology.sp_size:
         raise UlyssesSPPreflightError("gathered record count does not match topology.sp_size")
+    expected_topology = {
+        "sp_size": topology.sp_size,
+        "shard_lengths": list(topology.shard_lengths),
+        "total_tokens": topology.total_tokens,
+    }
     canonical: list[tuple[Any, ...]] = []
     for index, record in enumerate(records):
+        if topo_norms[index] != expected_topology:
+            raise UlyssesSPPreflightError("record topology does not match local topology")
         if record["sp_rank"] != index:
             raise UlyssesSPPreflightError("sp_rank must equal gathered index")
         if record["transport"]["group_rank"] != record["sp_rank"]:
             raise UlyssesSPPreflightError("group_rank must equal sp_rank")
+        if record["transport"]["group_world_size"] != topology.sp_size:
+            raise UlyssesSPPreflightError("group_world_size must equal topology.sp_size")
         roles = record["roles"]
         role_specs = [(r["name"], r["global_heads"], r["head_dim"], r["dtype"]) for r in roles]
         canonical.append(
@@ -834,19 +985,34 @@ class _UlyssesExchangeFn(torch.autograd.Function):
         device = ctx.device
         guard = torch.cuda.device(device) if device.type == "cuda" else _NullDeviceGuard()
         with guard:
-            if len(grad_outputs) != len(ctx.output_shapes):
-                raise UlyssesSPError("output gradient count mismatch")
-            grad_tensors: list[torch.Tensor] = []
-            for grad, shape, dtype in zip(
-                grad_outputs, ctx.output_shapes, ctx.output_dtypes, strict=True
-            ):
-                if grad is None:
-                    grad = torch.zeros(shape, dtype=dtype, device=device)
-                elif not isinstance(grad, torch.Tensor):
-                    raise UlyssesSPError("output gradient must be a Tensor or None")
-                elif tuple(grad.shape) != shape or grad.dtype != dtype or grad.device != device:
-                    raise UlyssesSPError("output gradient shape/dtype/device mismatch")
-                grad_tensors.append(grad.contiguous())
+            grad_tensors: list[torch.Tensor | None] = []
+            grad_errors: list[str | None] = []
+            count_ok = len(grad_outputs) == len(ctx.output_shapes)
+            if not count_ok:
+                grad_errors = ["output gradient count mismatch"] * len(ctx.role_meta)
+                grad_tensors = [None] * len(ctx.role_meta)
+            else:
+                for index, grad in enumerate(grad_outputs):
+                    shape = ctx.output_shapes[index]
+                    dtype = ctx.output_dtypes[index]
+                    error: str | None = None
+                    if grad is None:
+                        grad = torch.zeros(shape, dtype=dtype, device=device)
+                    elif not isinstance(grad, torch.Tensor):
+                        error = "output gradient must be a Tensor or None"
+                        grad = None
+                    elif tuple(grad.shape) != shape or grad.dtype != dtype or grad.device != device:
+                        error = "output gradient shape/dtype/device mismatch"
+                        grad = None
+                    elif grad.layout != torch.strided:
+                        # Must be recorded before contiguous(), which raises on
+                        # sparse layouts and would bypass synchronized preflight.
+                        error = "output gradient must be a strided dense tensor"
+                        grad = None
+                    else:
+                        grad = grad.contiguous()
+                    grad_tensors.append(grad)
+                    grad_errors.append(error)
             backward_direction = "head_to_seq" if ctx.direction == "seq_to_head" else "seq_to_head"
             observations = [
                 UlyssesRoleObservation(
@@ -859,9 +1025,9 @@ class _UlyssesExchangeFn(torch.autograd.Function):
                         if meta["original_shape"] is not None
                         else None
                     ),
-                    error=None,
+                    error=error,
                 )
-                for grad, meta in zip(grad_tensors, ctx.role_meta, strict=True)
+                for grad, error, meta in zip(grad_tensors, grad_errors, ctx.role_meta, strict=True)
             ]
             record, _ = _build_local_record(
                 observations,
@@ -875,9 +1041,14 @@ class _UlyssesExchangeFn(torch.autograd.Function):
                 validate_transport=True,
             )
             _preflight_and_validate(ctx.transport, record, topology)
+            if not record["validation_ok"]:
+                raise UlyssesSPPreflightError(
+                    "; ".join(record["general_errors"]) or "invalid local backward record"
+                )
             input_grads = [
                 _run_exchange_tensor(g, topology, backward_direction, ctx.transport)
                 for g in grad_tensors
+                if g is not None
             ]
         needs = ctx.needs_input_grad[: len(input_grads)]
         result = [g if need else None for g, need in zip(input_grads, needs, strict=True)]

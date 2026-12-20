@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
 
@@ -61,3 +62,42 @@ def test_supervised_probe_passed_failed_missing_marker_and_timeout(tmp_path):
     assert json.loads(sidecar.read_text())["status"] == "timeout"
     with pytest.raises(Exception):
         run_supervised_probe([sys.executable, "-c", "pass"], timeout=0, marker_path=str(marker))
+
+
+def test_supervised_probe_timeout_kills_descendant_process_group(tmp_path):
+    marker = tmp_path / "marker.json"
+    pid_file = tmp_path / "grandchild.pid"
+    child_code = (
+        "import os, pathlib, signal, time; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid())); "
+        "time.sleep(60)"
+    )
+    parent_code = (
+        "import subprocess, sys, time; "
+        f"p = subprocess.Popen([sys.executable, '-c', {child_code!r}]); "
+        "time.sleep(60)"
+    )
+    start = time.monotonic()
+    result = run_supervised_probe(
+        [sys.executable, "-c", parent_code],
+        timeout=0.5,
+        marker_path=str(marker),
+    )
+    elapsed = time.monotonic() - start
+    assert result["status"] == "timeout"
+    # Bounded cleanup: TERM grace + KILL escalation, never an unbounded communicate().
+    assert elapsed < 3.0
+    deadline = time.monotonic() + 2.0
+    pid = int(pid_file.read_text())
+    gone = False
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            gone = True
+            break
+        except PermissionError:
+            break
+        time.sleep(0.02)
+    assert gone

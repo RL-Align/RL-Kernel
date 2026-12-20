@@ -180,6 +180,19 @@ def _require_slicing(slicing: Any) -> GDNHeadSlicing:
     return slicing
 
 
+def _validate_simulation_tensor(tensor: Any, name: str) -> torch.Tensor:
+    """Shared CPU/dense/dtype contract for simulation wrapper tensors."""
+    if not isinstance(tensor, torch.Tensor):
+        raise UlyssesSPError(f"{name} must be a Tensor")
+    if tensor.device.type != "cpu":
+        raise UlyssesSPError("simulation tensors must be CPU tensors")
+    if tensor.layout != torch.strided:
+        raise UlyssesSPError(f"{name} must be a dense strided tensor")
+    if tensor.dtype not in _FLOAT_DTYPES:
+        raise UlyssesSPError("simulation tensors must share FP32/BF16/FP16 dtype")
+    return tensor
+
+
 def slice_v_axis(tensor: torch.Tensor, axis: int, slicing: GDNHeadSlicing) -> torch.Tensor:
     """Slice the global V-head axis using a GDNHeadSlicing (generic dtype helper)."""
     slicing = _require_slicing(slicing)
@@ -531,12 +544,18 @@ class Qwen4GDNSPLayout:
             general_errors.append(str(exc))
         wire_tensors: list[torch.Tensor | None] = [q, k, v, z, None, None]
         for idx, tensor in ((4, a), (5, b)):
+            name = "a" if idx == 4 else "b"
             if not isinstance(tensor, torch.Tensor):
                 wire_tensors[idx] = None
-                general_errors.append(f"{'a' if idx == 4 else 'b'} must be a Tensor")
+                general_errors.append(f"{name} must be a Tensor")
+            elif tensor.layout != torch.strided:
+                # Check layout before unsqueeze(): sparse tensors raise RuntimeError
+                # there and would bypass synchronized preflight.
+                wire_tensors[idx] = None
+                general_errors.append(f"{name} must be a strided dense tensor")
             elif tensor.ndim != 2:
                 wire_tensors[idx] = None
-                general_errors.append(f"{'a' if idx == 4 else 'b'} must be 2-D wrapper shape")
+                general_errors.append(f"{name} must be 2-D wrapper shape")
             else:
                 wire_tensors[idx] = tensor.unsqueeze(-1)
         observations = self._observations(
@@ -591,18 +610,21 @@ class Qwen4GDNSPLayout:
     def simulate_to_head_sharded(
         self, per_rank_inputs: Sequence[Sequence[torch.Tensor]]
     ) -> list[tuple[torch.Tensor, ...]]:
-        slicing = self._slicing()
+        self._slicing()
         if isinstance(per_rank_inputs, (str, bytes)) or not isinstance(per_rank_inputs, Sequence):
             raise UlyssesSPError("per_rank_inputs must be a sequence")
         if len(per_rank_inputs) != self.topology.sp_size:
             raise UlyssesSPError("per_rank_inputs length must equal sp_size")
         parsed: list[tuple[torch.Tensor, ...]] = []
+        shared_dtype: torch.dtype | None = None
+        role_names = ("q", "k", "v", "z", "a", "b")
         for rank, item in enumerate(per_rank_inputs):
             if isinstance(item, (str, bytes)) or not isinstance(item, Sequence) or len(item) != 6:
                 raise UlyssesSPError("each per-rank input must be a 6-tensor GDN tuple")
-            tensors = tuple(item)
-            if any(not isinstance(t, torch.Tensor) or t.device.type != "cpu" for t in tensors):
-                raise UlyssesSPError("simulation inputs must be CPU tensors")
+            tensors = tuple(
+                _validate_simulation_tensor(tensor, name)
+                for tensor, name in zip(item, role_names, strict=True)
+            )
             q, k, v, z, a, b = tensors
             tokens = self.topology.shard_lengths[rank]
             if q.shape != (tokens, self.num_k_heads, self.key_dim):
@@ -615,8 +637,12 @@ class Qwen4GDNSPLayout:
                 raise UlyssesSPError("z wrapper shape does not match v")
             if a.shape != (tokens, self.num_v_heads) or b.shape != (tokens, self.num_v_heads):
                 raise UlyssesSPError("a/b wrapper shape must be [S_r, num_v_heads]")
-            if len({t.dtype for t in tensors}) != 1 or tensors[0].dtype not in _FLOAT_DTYPES:
+            if len({t.dtype for t in tensors}) != 1:
                 raise UlyssesSPError("simulation inputs must share FP32/BF16/FP16 dtype")
+            if shared_dtype is None:
+                shared_dtype = q.dtype
+            elif q.dtype != shared_dtype:
+                raise UlyssesSPError("simulation inputs must share one dtype across ranks")
             parsed.append(tensors)
 
         def _sim(role_index: int, num_heads: int, squeeze: bool = False) -> list[torch.Tensor]:
@@ -632,7 +658,6 @@ class Qwen4GDNSPLayout:
         z_out = _sim(3, self.num_v_heads)
         a_out = _sim(4, self.num_v_heads, squeeze=True)
         b_out = _sim(5, self.num_v_heads, squeeze=True)
-        del slicing
         return [
             (q_out[r], k_out[r], v_out[r], z_out[r], a_out[r], b_out[r])
             for r in range(self.topology.sp_size)
@@ -646,14 +671,23 @@ class Qwen4GDNSPLayout:
             raise UlyssesSPError("per_rank_outputs must be a sequence")
         if len(per_rank_outputs) != self.topology.sp_size:
             raise UlyssesSPError("per_rank_outputs length must equal sp_size")
-        for tensor in per_rank_outputs:
-            if not isinstance(tensor, torch.Tensor) or tensor.device.type != "cpu":
-                raise UlyssesSPError("simulation outputs must be CPU tensors")
-            if tensor.ndim != 3 or tensor.shape[0] != self.topology.total_tokens:
-                raise UlyssesSPError("simulation output shape must be [T, local_v, V]")
-        return simulate_head_to_seq_sharded(
-            per_rank_outputs, self.topology, num_heads=self.num_v_heads
+        expected_shape = (
+            self.topology.total_tokens,
+            self.num_v_heads // self.topology.sp_size,
+            self.value_dim,
         )
+        validated: list[torch.Tensor] = []
+        shared_dtype: torch.dtype | None = None
+        for tensor in per_rank_outputs:
+            tensor = _validate_simulation_tensor(tensor, "simulation output")
+            if tuple(tensor.shape) != expected_shape:
+                raise UlyssesSPError("simulation output shape must be [T, local_v, V]")
+            if shared_dtype is None:
+                shared_dtype = tensor.dtype
+            elif tensor.dtype != shared_dtype:
+                raise UlyssesSPError("simulation outputs must share one dtype across ranks")
+            validated.append(tensor)
+        return simulate_head_to_seq_sharded(validated, self.topology, num_heads=self.num_v_heads)
 
 
 class Qwen4QSASPLayout:
@@ -803,12 +837,15 @@ class Qwen4QSASPLayout:
         if len(per_rank_inputs) != self.topology.sp_size:
             raise UlyssesSPError("per_rank_inputs length must equal sp_size")
         parsed = []
+        shared_dtype: torch.dtype | None = None
+        role_names = ("q", "k", "v")
         for rank, item in enumerate(per_rank_inputs):
             if isinstance(item, (str, bytes)) or not isinstance(item, Sequence) or len(item) != 3:
                 raise UlyssesSPError("each per-rank input must be a 3-tensor QSA tuple")
-            tensors = tuple(item)
-            if any(not isinstance(t, torch.Tensor) or t.device.type != "cpu" for t in tensors):
-                raise UlyssesSPError("simulation inputs must be CPU tensors")
+            tensors = tuple(
+                _validate_simulation_tensor(tensor, name)
+                for tensor, name in zip(item, role_names, strict=True)
+            )
             q, k, v = tensors
             tokens = self.topology.shard_lengths[rank]
             if q.shape != (tokens, self.num_q_heads, self.head_dim):
@@ -817,8 +854,12 @@ class Qwen4QSASPLayout:
                 raise UlyssesSPError("k wrapper shape does not match topology")
             if v.shape != k.shape:
                 raise UlyssesSPError("v wrapper shape does not match k")
-            if len({t.dtype for t in tensors}) != 1 or tensors[0].dtype not in _FLOAT_DTYPES:
+            if len({t.dtype for t in tensors}) != 1:
                 raise UlyssesSPError("simulation inputs must share FP32/BF16/FP16 dtype")
+            if shared_dtype is None:
+                shared_dtype = q.dtype
+            elif q.dtype != shared_dtype:
+                raise UlyssesSPError("simulation inputs must share one dtype across ranks")
             parsed.append(tensors)
         q_out = simulate_seq_to_head_sharded(
             [item[0] for item in parsed], self.topology, num_heads=self.num_q_heads
@@ -839,14 +880,23 @@ class Qwen4QSASPLayout:
             raise UlyssesSPError("per_rank_outputs must be a sequence")
         if len(per_rank_outputs) != self.topology.sp_size:
             raise UlyssesSPError("per_rank_outputs length must equal sp_size")
-        for tensor in per_rank_outputs:
-            if not isinstance(tensor, torch.Tensor) or tensor.device.type != "cpu":
-                raise UlyssesSPError("simulation outputs must be CPU tensors")
-            if tensor.ndim != 3 or tensor.shape[0] != self.topology.total_tokens:
-                raise UlyssesSPError("simulation output shape must be [T, local_q, D]")
-        return simulate_head_to_seq_sharded(
-            per_rank_outputs, self.topology, num_heads=self.num_q_heads
+        expected_shape = (
+            self.topology.total_tokens,
+            self.num_q_heads // self.topology.sp_size,
+            self.head_dim,
         )
+        validated: list[torch.Tensor] = []
+        shared_dtype: torch.dtype | None = None
+        for tensor in per_rank_outputs:
+            tensor = _validate_simulation_tensor(tensor, "simulation output")
+            if tuple(tensor.shape) != expected_shape:
+                raise UlyssesSPError("simulation output shape must be [T, local_q, D]")
+            if shared_dtype is None:
+                shared_dtype = tensor.dtype
+            elif tensor.dtype != shared_dtype:
+                raise UlyssesSPError("simulation outputs must share one dtype across ranks")
+            validated.append(tensor)
+        return simulate_head_to_seq_sharded(validated, self.topology, num_heads=self.num_q_heads)
 
 
 __all__ = [

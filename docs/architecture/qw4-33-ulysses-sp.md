@@ -865,14 +865,14 @@ Harness module `rl_engine/validation/distributed/ulysses_sp.py`:
     initial state `state[1,Hv,2,2]`, `a=zeros[1,Hv]`, `A_log=zeros[Hv]`,
     `dt_bias=zeros[Hv]`, `use_qk_l2norm=False`, `scale=1.0`): ratio-2
     `num_k_heads=2, num_v_heads=4, K=2, V=2`, `q`/`k` per QK head `(1,0)` and `(0,1)`
-    (so `dot(k,q)=1` per matched pair), `v=[(2,0),(0,3),(4,0),(0,5)]`,
-    `b=[ln 3, ln 7, ln 5, ln 11]` in `b[1,4]`, `q_h=k_h` per QK head, tensors
-    `mixed_qkv[1,2*2*2+4*2]`,
-    `state[1,4,2,2]`, `a[1,4]`, `A_log[4]`, `dt_bias[4]`; ratio-3
-    `num_k_heads=2, num_v_heads=6,
-    K=2, V=2` with the same `q`/`k`, `v=[(2,0),(0,3),(4,0),(0,5),(6,0),(0,7)]`,
-    `b=[ln 3, ln 7, ln 5, ln 11, ln 13, ln 17]` in `b[1,6]`, tensors
-    `mixed_qkv[1,2*2*2+6*2]`, `state[1,6,2,2]`, `a[1,6]`, `A_log[6]`, `dt_bias[6]`.
+    (so `dot(k,q)=1` per matched pair), `q_h=k_h` per QK head; `v` uses
+    `v_j[0]=2+2*(j//2)`, `v_j[1]=3+2*(j//2)` when `Hv % 4 == 0`, otherwise
+    per-head distinct `v_j=(2+j, 3+j)`; `b` uses the first `Hv` entries of
+    `[ln 3, ln 7, ln 5, ln 11, ln 13, ln 17]` when `Hv <= 6`, otherwise
+    `b_j = ln(3 + 2j)`; tensors `mixed_qkv[1,2*2*2+Hv*2]`, `state[1,Hv,2,2]`,
+    `a[1,Hv]`, `A_log[Hv]`, `dt_bias[Hv]`; ratio-3 uses `Hv=6` and the same `q`/`k`.
+    A ratio-2/ratio-3 closed-form self-check verifies the mapping independently of
+    the batched reference (tolerance `atol=1e-6, rtol=1e-5`).
     `gdn_per_head_reference` is compared against the closed-form formula
     `out_j = (v_j * sigmoid(b_j)) * dot(k[j//group], q[j//group])`,
     `state_j = outer(v_j * sigmoid(b_j), k[j//group])` via `within_tolerance`
@@ -940,9 +940,9 @@ Harness module `rl_engine/validation/distributed/ulysses_sp.py`:
   - `actual_geometry_one_token_fp32`: Qwen4 actual geometry (`num_k_heads=16,
     num_v_heads=32, K=V=128, T=1`, zero state, `use_qk_l2norm=False`, `scale=1.0`,
     `A_log/dt_bias=0`, `a=0`, deterministic one-hot `q_h=k_h` per QK head at dim `h`,
-    `v_j=1+(j%4)` constant over V, `b_j=ln(j+2)`), compared against the closed-form
-    one-token formula (`atol=1e-5, rtol=1e-4` FP32; exercises actual geometry mapping
-    independently of the harness).
+    `v_j[0]=2+2*(j//2)`, `v_j[1]=3+2*(j//2)`, `b_j=ln(3+2j)`), compared against the
+    closed-form one-token formula (`atol=1e-5, rtol=1e-4` FP32; exercises actual
+    geometry mapping independently of the harness).
   - `actual_geometry_two_token_fp32`: `Generator().manual_seed(42)` drawing FP32
     `A_log[32] randn*0.5`, `dt_bias[32] randn*0.1`,
     `initial_state[1,32,128,128] randn*0.2`, `mixed_qkv[T=2, 2*16*128+32*128]
@@ -1036,7 +1036,11 @@ Harness module `rl_engine/validation/distributed/ulysses_sp.py`:
   strict per-query CPU reference is expensive near length 2048; tests use bounded
   lengths.
 - The **entire harness body** (fixture generation, SP1 references, exchange
-  simulation, controls, diagnostics) runs inside `single_thread_context`;
+  simulation, controls, diagnostics) and the oracle self-checks run inside a pinned
+  numeric context: single thread, `torch.set_default_dtype(torch.float32)`, and CPU
+  autocast disabled (previous values restored on exit). Every fixture/oracle tensor
+  explicitly specifies CPU and its dtype (FP32/int32); changing the global default
+  dtype does not change fixture bytes or oracle results (regression test included).
   `ambient_torch_num_threads` (captured before entering) and
   `execution_torch_num_threads` (=1) plus `torch_version`, `python_version`, `platform`
   and `cpu_capability` are recorded in `environment`.
@@ -1088,7 +1092,8 @@ Harness module `rl_engine/validation/distributed/ulysses_sp.py`:
   step 1 and default QSA fixtures only on the allowlisted environment fingerprint
   (little-endian CPU, pinned torch version/platform/cpu_capability recorded in the
   evidence report); other hosts assert internal determinism/repeat-run equality and
-  skip the pinned-value check with an explicit reason.
+  skip the pinned-value check with an explicit reason. The pinned constants are in
+  `tests/validation/distributed/test_qwen4_ulysses_sp.py` (`PINNED_FIXTURE_SHA256`).
   `fixture = {generator: "two CPU torch.Generator streams: g_param seed, g_step(k)
   seed+1000+k-1; FP32 randn*scale fixed role order then casts", seed, sequence_lengths,
   activation_dtype, state_dtype, norm_weight_per_head, channel_order,
@@ -1366,8 +1371,12 @@ norm_weight_per_head=False, channel_order=("q", "k", "v")) -> dict`:
 2. SP1: `gdn_per_head_reference` at full geometry (16/32) and `gdn_batched_reference`
    (diagnostic reference). For each rank, SP1 local slices are the V/QK head ranges.
 3. Expected SP1 slices for ownership controls are computed with explicit rank arithmetic
-   (direct head/channel narrowing and explicit state axis), independent of the
-   layout/slicing helpers under test; observed per-rank slices use the rank-`r` layout
+   by an independent validation-local geometry helper (`_independent_gdn_rank_geometry`:
+   fixed global geometry + `rank`/`sp_size`/`channel_order` -> head/channel ranges,
+   never calling `GDNHeadSlicing`/`global_channel_range`), independent of the
+   layout/slicing helpers under test; fault-injection tests swap Q/K channel ranges,
+   shift channel offsets, use wrong rank and ignore non-default channel order and require
+   failed ownership controls; observed per-rank slices use the rank-`r` layout
    (`sp_rank=r`, same topology/shards) so observed and expected refer to the same rank,
    and the rank-`r` layout supplies the rank-local initial state to recurrence; the
    input-slice checks verify the shard construction/simulation token partition (not
@@ -1650,9 +1659,17 @@ Tests (CPU local; GPU-gated):
   anchor including detached error and nonempty zero-loss seeding. 4-rank tests: generic
   exchange equal/uneven/zero shards, GDN SP4 wrapper forward/backward, multi-role
   backward with `None`/mixed `requires_grad`/2-D a,b, non-default subgroup backward,
-  and QSA SP4 wrapper unsupported-geometry negative;
-  bounded 2-rank CPU Gloo end-to-end harness case comparing real wrapper exchange
-  results raw-bit to simulated harness/report expectations).
+  and QSA SP4 wrapper unsupported-geometry negative; bounded 2-rank CPU Gloo
+  end-to-end SP1-reference closed loop (SP1 full reference -> token shard -> real Gloo
+  exchange -> local per-head GDN / dense QSA reference -> real inverse exchange ->
+  SP1 output/state/LSE raw-bit compare); all-role raw-bit gradient checks for QSA/GDN
+  wrappers and both exchange directions in FP32/BF16/FP16 from distinct asymmetric
+  patterns; mixed `requires_grad`/unused-output `None` handling; 4-rank subgroup with
+  group-local ranks; single-rank invalid CSR `a` and sparse-COO output-grad
+  synchronized preflight rejection with bounded multi-process timeout; and
+  gathered-record contradiction cases (`api_available`, `group_world_size`,
+  `observed_shape`, `shard_lengths` containing `None`, role/general errors with
+  `validation_ok=true`)).
 - `tests/models/qwen4/test_ulysses_sp_layout.py` (`unit`): GDN/QSA geometry/channel
   ranges/local_channel_ranges/qk alias, `slice_v_axis`/`slice_conv_state`/
   `slice_conv_parameters`/`slice_norm_weight` ownership slicing (dim-first and SD,
@@ -1679,7 +1696,9 @@ Tests (CPU local; GPU-gated):
   NVFP4/FP8 dtype rejection and paged/indexer shape rejection, mixed wrapper
   dtype/device rejection, `T=1` wrapper forward/backward shape preservation,
   simulation bad-length/type/shape/non-CPU errors, nonzero-rank layout simulation
-  equivalence, and bounded SP8/SP16 layout
+  equivalence, simulation/real wrapper unified input-contract negative matrix
+  (wrong fixed head dims/head counts, int64/mixed dtype, sparse layout, non-CPU,
+  bad token/2-D `a`/`b`/cross-rank dtype), and bounded SP8/SP16 layout
   geometry/channel-range/slicing/simulation-mapping tests (GDN divisors of 16).
 - ShardingSpec negative limits are added as cases in existing
   `tests/contracts/operators/test_attention_contract.py` (no new contract test file);
@@ -1721,7 +1740,11 @@ Tests (CPU local; GPU-gated):
   (non-string key/object) one-rank-bad synchronized preflight failure/P=1
   `UlyssesSPError`; self-check pass-gated entries;
   report `exchange_execution`/simulation note and fixture determinism/hash including
-  metadata fields; suite manifest loader rejects malformed manifests/unknown kwargs and
+  metadata fields and pinned default fixture SHA-256 constants on allowlisted
+  fingerprints; independent GDN ownership geometry/fault-injection tests (Q/K channel
+  swap, wrong rank, channel offset, ignored non-default channel order all fail
+  ownership controls); global default-dtype isolation test (fixture hashes/oracle
+  results unchanged under `torch.float64` default); suite manifest loader rejects malformed manifests/unknown kwargs and
   converts dtype strings/lists, the consumer runs bounded manifest cases and asserts
   schema + control/self-check pass plus `status=="passed"` only on measured
   environment-fingerprint allowlist entries (with forced-AVX2 subprocess env mechanism
@@ -1736,58 +1759,89 @@ Tests (CPU local; GPU-gated):
   step2; non-control check failure with diagnostic bitwise_equal; full report
   `json.dumps`/round-trip; non-floating metric/budget fields. Parametrization is bounded (shorter sequences for non-audit cases)
   so the single-threaded CPU suite stays practical.
-- `tests/distributed/transports/test_ulysses_sp_nccl.py` (`ws2`, hardware-gated, 2-rank;
-  same bounded parent-supervisor helper/timeouts as the zero-shard probe so a
-  collective/preflight hang cannot hang the GPU job): skip
-  unless `int(os.environ.get("WORLD_SIZE", "1")) == 1`, `torch.version.hip is None` (no
-  ROCm claim in this row), `torch.cuda.is_available()`, `torch.cuda.device_count() >= 2`,
-  `torch.distributed.is_available()` and NCCL availability; uses `mp.spawn`,
-  `torch.cuda.set_device(rank)`, free TCP port with timeout, asserts distinct device
-  indices. **GPU test scope:** device exchange/wrapper/autograd only — rank-local CUDA
-  tensors are exchanged via `Qwen4*SPLayout` and generic helpers (equal and uneven
-  shards in the main test; zero shards only in the isolated probe), moved to CPU
-  without arithmetic, and compared raw-bit to SP1 CPU slices;
-  backward uses arbitrary CPU-defined output-gradient patterns compared against the
-  independent index-mapping oracle. In addition, the GPU module runs an optional
-  CUDA-side QSA strict-reference arithmetic head-slice check: small actual-geometry
-  CUDA FP32 `q/k/v` (`T=2`, docs `(2,)`) through
-  `DeterministicCPAttentionReferenceOp(strict_bitwise=True)` at full geometry vs local
-  head slices per rank, comparing output/LSE raw-bit. This check is **diagnostic-only
-  (non-gating)** in the exchange/autograd hardware module: it always records sidecar
-  `qsa_cuda_reference_head_slice.status="passed"|"failed"` but a mismatch does not fail
-  exchange/autograd tests, because CUDA GEMM head-shape algorithm changes can affect
-  arithmetic independently of exchange. Pass-gating reference-op arithmetic invariance
-  is a separate WS1-owned hardware-gated test
-  `tests/validation/distributed/test_qw4_qsa_cuda_reference_invariance.py` (or explicit
-  maintainer waiver); it establishes only reference-op behavior, not production-kernel
-  equality. GDN arithmetic references stay on
-  CPU because `gated_delta_rule_sequence` is CPU-only; production GPU arithmetic
-  head-count invariance remains owned by WS1/QW4-14..24. Zero-count NCCL behavior is unverified locally; the main hardware test
-  covers equal/uneven shards only, and the separate opt-in hardware-gated
-  `test_ulysses_sp_nccl_zero_shard.py` parent-supervisor test spawns world-2 and
-  world-4 children (forward + anchor backward zero-shard probes with explicit child
-  success markers required alongside exit code 0) in their own process groups under
-  bounded subprocess timeouts, kills the process group on timeout, and writes
-  `artifacts/qw4-33-nccl-zero-shard.json` `zero_shard_probe: {world2: {forward,
-  backward, status}, world4: {forward, backward, status}}`
+- `tests/distributed/transports/test_ulysses_sp_nccl.py` (`ws2`, hardware-gated 2-rank
+  test plus always-collected CPU fixture-validity test): the hardware test skips unless
+  `int(os.environ.get("WORLD_SIZE", "1")) == 1`, `torch.version.hip is None`, CUDA/NCCL
+  available and `device_count() >= 2`. It launches its child through
+  `run_supervised_probe` in a new session/process group with a bounded timeout and
+  explicit success marker (child runs `mp.spawn` and writes the marker only after all
+  ranks finish), so a collective/preflight hang cannot hang the GPU job.
+  **GPU test scope:** device exchange/wrapper/autograd only — rank-local CUDA tensors
+  are exchanged via generic helpers and `Qwen4*SPLayout`, moved to CPU without
+  arithmetic, and compared raw-bit to independent CPU simulation; both exchange
+  directions are covered over equal `(2,2)` and uneven `(1,3)` shards in
+  FP32/BF16/FP16 with distinct per-rank/head/token input and output-gradient patterns,
+  all-role QSA/GDN wrapper forward + inverse forward/backward gradient checks (QSA
+  SP2 dense proxy; GDN SP2; 2-D a/b), and a non-default subgroup. A diagnostic-only
+  (non-gating) CUDA QSA strict-reference head-slice check (`T=2`, docs `(2,)`,
+  FP32 actual geometry, distinguishable per-rank/head/token inputs) compares each
+  rank's owned q/v head slice against the full-geometry reference using
+  `DeterministicCPAttentionReferenceOp(strict_bitwise=True)`, gathers every rank's
+  record, and writes sidecar `qsa_cuda_reference_head_slice` with
+  `status` aggregate over per-rank `ranks` entries (`output_bitwise_equal`/
+  `lse_bitwise_equal`) under `scope="exchange_module_diagnostic_only"`; a mismatch
+  does not gate exchange/autograd tests (CUDA GEMM head-shape algorithm changes can
+  affect arithmetic independently of exchange). Pass-gating reference-op arithmetic
+  invariance remains a separate WS1-owned hardware-gated test or maintainer waiver;
+  GDN arithmetic stays CPU because `gated_delta_rule_sequence` is CPU-only. The CPU
+  fixture-validity test checks the shared simulation patterns/shapes and runs locally.
+  Zero-count NCCL behavior is verified only by the separate opt-in hardware-gated
+  `test_ulysses_sp_nccl_zero_shard.py` parent-supervisor test, which spawns world-2
+  and world-4 children (`num_heads=4` covering both worlds, shards
+  `(0,...,0,4)`, forward + zero-loss anchor backward + nonzero per-rank-distinct
+  gradient routing with explicit child success markers) in their own process groups
+  under bounded subprocess timeouts, terminates the entire process group (SIGTERM
+  grace then SIGKILL group even if the direct child exited, bounded pipe drain) and
+  writes `artifacts/qw4-33-nccl-zero-shard.json` `zero_shard_probe: {world2:
+  {forward, backward, status}, world4: {forward, backward, status}}`
   (`passed|failed|timeout`; diagnostic-only for equal/uneven acceptance, release gate
-  for CUDA zero-token support; fail closed with no fallback if unsupported; risk
-  below). Fake-child supervisor tests live in always-collected CPU module
-  `test_ulysses_sp_zero_shard_supervisor.py` (passed/failed/timeout/process-group
-  cleanup/missing-marker). CPU test coverage
-  also records that Gloo `all_to_all_single` works for equal/uneven/zero splits in
+  for CUDA zero-token support; fail closed with no fallback if unsupported). A
+  CPU fixture-validity test in the probe module checks the world-2/world-4 fixture
+  geometry without GPU. Fake-child supervisor tests live in always-collected CPU module
+  `test_ulysses_sp_zero_shard_supervisor.py` (passed/failed/timeout/descendant
+  process-group termination with bounded wait/missing-marker). CPU test coverage also
+  records that Gloo `all_to_all_single` works for equal/uneven/zero splits in
   FP32/BF16/FP16/int32 on PyTorch 2.15.0+cpu. Command:
   `OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONPATH=. python3 -m pytest
-  tests/distributed/transports/test_ulysses_sp_nccl.py -q -rs` (skipped locally).
-- `tests/distributed/transports/test_ulysses_sp_nccl_sp4.py` (`ws2`, hardware-gated,
-  4-rank; bounded parent-supervisor helper/timeouts): same hardware gates with
-  `torch.cuda.device_count() >= 4` and `mp.spawn` world 4; covers generic 4-rank exchange/autograd (equal/uneven shards only; zero
-  shards are covered only by the supervised opt-in probe below), GDN SP4 wrapper
-  forward/backward (2-D a/b, multi-role), QSA SP4 wrapper unsupported-geometry
-  negative, and a non-default subgroup with group-local rank convention; same
-  device-exchange/wrapper/autograd-only scope (no GPU arithmetic claim). Command:
+  tests/distributed/transports/test_ulysses_sp_nccl.py -q -rs` (hardware test skipped locally).
+- `tests/distributed/transports/test_ulysses_sp_nccl_sp4.py` (`ws2`, hardware-gated
+  4-rank test plus always-collected CPU fixture-validity test): same hardware gates
+  with `torch.cuda.device_count() >= 4`; launches its child through the bounded
+  `run_supervised_probe` supervisor with explicit success marker. Covers generic
+  4-rank exchange in both directions over uneven `(1,2,1,1)` shards in
+  FP32/BF16/FP16 with distinct asymmetric gradient patterns, GDN SP4 wrapper
+  forward/backward (all six roles' gradients raw-bit compared) and inverse
+  forward/backward, non-default 2-rank subgroups (`[0,1]` and `[2,3]`) with
+  group-local rank convention, and QSA SP4 wrapper unsupported-geometry negative
+  synchronized over NCCL preflight; device-exchange/wrapper/autograd-only scope (no GPU
+  arithmetic claim). The CPU fixture-validity test checks world-4 simulation
+  shapes/patterns locally. Command:
   `OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONPATH=. python3 -m pytest
-  tests/distributed/transports/test_ulysses_sp_nccl_sp4.py -q -rs` (skipped locally).
+  tests/distributed/transports/test_ulysses_sp_nccl_sp4.py -q -rs` (hardware test skipped locally).
+
+**Authoritative local test-status matrix (after the independent implementation review):**
+
+Earlier bullets in this section describe design targets; the table below distinguishes
+what is implemented and locally verified from hardware-gated or deferred items.
+
+| Area | Status |
+| --- | --- |
+| CPU/Gloo exchange both directions, equal/uneven/zero shards, FP32/BF16/FP16, all-role gradients | **verified** (real 2-rank/4-rank Gloo tests) |
+| Real Gloo SP1-reference closed loop (GDN per-head, QSA dense reference, inverse exchange) | **verified** (2-rank Gloo) |
+| Qwen4 wrapper forward + inverse backward, mixed `requires_grad`, unused outputs | **verified** (2-rank Gloo QSA SP2/GDN SP2; 4-rank GDN SP4) |
+| Non-default subgroup with group-local ranks | **verified** (4-rank CPU Gloo); CUDA **hardware-gated unrun** |
+| GDN ownership oracle independent geometry + fault injection | **verified** |
+| Single-rank invalid CSR `a` / sparse-COO grad synchronized preflight | **verified** (2-rank Gloo fork workers, bounded timeout) |
+| Gathered record contradiction validation | **verified** |
+| Default-dtype fixture isolation + pinned SHA-256 constants | **verified** on allowlisted fingerprints |
+| Simulation/real wrapper unified input contract | **verified** |
+| BF16/FP16 NCCL exchange/gradients/wrappers, both directions | **implemented, hardware-gated unrun** |
+| GDN SP2/SP4 CUDA wrappers (incl. SP4 backward), QSA SP2 CUDA wrapper backward | **implemented, hardware-gated unrun** |
+| CUDA QSA strict-reference diagnostic (per-rank distinguishable inputs, all-rank records) | **implemented (diagnostic-only), hardware-gated unrun** |
+| CUDA zero-shard probe world 2/4 + CPU fixture-validity test | **implemented, hardware-gated unrun** |
+| CUDA parent supervision + bounded process-group cleanup | **implemented**; CPU descendant regression verified; hardware unrun |
+| Other design-target negative/harness combinations not listed above | **deferred / not claimed** |
+
 
 Commands:
 
@@ -1801,7 +1855,10 @@ python3 -m pytest \
   tests/models/qwen4/test_ulysses_sp_layout.py \
   tests/contracts/operators/test_attention_contract.py \
   tests/validation/common/test_tensor_comparison.py \
-  tests/validation/distributed/test_qwen4_ulysses_sp.py -q -rs
+  tests/validation/distributed/test_qwen4_ulysses_sp.py \
+  tests/distributed/transports/test_ulysses_sp_nccl.py \
+  tests/distributed/transports/test_ulysses_sp_nccl_sp4.py \
+  tests/distributed/transports/test_ulysses_sp_nccl_zero_shard.py -q -rs
 mkdocs build --strict -f mkdocs.yaml   # if docs dependencies are available locally
 pre-commit run --files docs/architecture/qw4-33-ulysses-sp.md \
   rl_engine/distributed/algorithms/ulysses_sp.py \
@@ -1836,8 +1893,9 @@ unrun cells):
 
 | Area | Required evidence | Status here |
 | --- | --- | --- |
-| Exchange byte equality (CPU/Gloo) | 2-rank and 4-rank Gloo exchange/autograd tests; SP1-equivalence harness | planned local validation (recorded in evidence report after implementation) |
-| Exchange byte equality (CUDA equal/uneven) | 2-rank CUDA NCCL device exchange/wrapper/autograd | **unrun** (hardware-gated test) |
+| Exchange byte equality (CPU/Gloo) | 2-rank and 4-rank Gloo exchange/autograd tests; SP1-equivalence harness | **verified locally** (recorded in evidence report) |
+| Exchange byte equality (CUDA equal/uneven) | 2-rank CUDA NCCL device exchange/wrapper/autograd (both directions, FP32/BF16/FP16, GDN/QSA wrapper forward+backward) | **implemented; unrun** (hardware-gated test) |
+| BF16/FP16 + subgroup + wrapper-backward CUDA coverage | 2-rank/4-rank NCCL tests with distinct inputs/gradients and non-default subgroups | **implemented; unrun** (hardware-gated tests) |
 | CUDA zero-token support (forward+anchor backward, world 2/4) | isolated zero-shard NCCL probe sidecar passed | **unrun** (diagnostic for equal/uneven acceptance; release gate for zero-token claim) |
 | CUDA arithmetic SP1 equality | WS1-owned pass-gated CUDA QSA strict-reference invariance test + WS1/QW4-14..24 GPU arithmetic head-count invariance evidence, or explicit maintainer waiver (exchange modules record `qsa_cuda_reference_head_slice` diagnostic only) | **unrun; production operator invariance waived/owned by WS1 rows** |
 | ROCm qualification | RCCL transport and arithmetic qualification | **unqualified; rccl fails closed** |
@@ -1857,21 +1915,26 @@ unrun cells):
   4-rank CPU Gloo tests plus the unrun 4-rank NCCL module define the SP4 exchange
   evidence. This local candidate does not claim CUDA platform acceptance. The harness reports declare `exchange_execution:
   "in_process_simulation"` and a simulation note so they are not misread as distributed
-  runs. The 2-rank CUDA NCCL main test runs equal/uneven exchange evidence only. The
-  zero-shard probe is a separate opt-in hardware-gated test module
+  runs. The 2-rank CUDA NCCL main test covers with both exchange directions over equal
+  and uneven shards, FP32/BF16/FP16, nonzero distinguishable gradients, GDN/QSA wrapper
+  forward/backward and a non-default subgroup, and is launched through the bounded
+  parent supervisor (`run_supervised_probe`, explicit marker required) like the 4-rank
+  module. The zero-shard probe is a separate opt-in hardware-gated test module
   `tests/distributed/transports/test_ulysses_sp_nccl_zero_shard.py`, opt-in via
-  `QW4_33_RUN_NCCL_ZERO_SHARD_PROBE=1` (module-level skip otherwise) plus the hardware
-  gates. Its pytest body is a parent supervisor: for each world size in `{2, 4}` it
-  launches a child NCCL zero-shard probe with `subprocess.Popen([...],
-  start_new_session=True)` (child runs `mp.spawn` in its own process group) and waits
-  via `communicate(timeout=...)`; on timeout the parent calls
-  `os.killpg(p.pid, SIGTERM)`, waits briefly, then `os.killpg(p.pid, SIGKILL)` and
-  records returncode, so blocked `mp.spawn` workers/GPU contexts do not leak. The
-  child runs **both** forward zero-shard exchange and backward with
-  `ulysses_backward_anchor` for zero-shard and nonzero-shard ranks and writes explicit
-  per-rank success markers (`zero_shard_child_ok` JSON) only after both complete; the
-  parent marks `passed` only when exit code is 0 **and** all expected markers are
-  present, else `failed`, and timeout -> `timeout`. It writes JSON sidecar
+  `QW4_33_RUN_NCCL_ZERO_SHARD_PROBE=1` (hardware-test-level skip otherwise) plus the
+  hardware gates; its always-collected CPU fixture test checks the shared world-2/4
+  geometry (`num_heads=4`). Its pytest body is a parent supervisor: for each world size
+  in `{2, 4}` it launches a child NCCL zero-shard probe via `run_supervised_probe`
+  (`subprocess.Popen([...], start_new_session=True)`), waits via
+  `communicate(timeout=...)`; on timeout it sends SIGTERM to the process group, waits
+  a bounded grace period while polling entire-group liveness, then sends SIGKILL to the
+  whole group even if the direct child already exited (descendants may hold pipes),
+  and drains pipes with a bounded timeout, so blocked `mp.spawn` workers/GPU contexts do
+  not leak or hang. The child runs forward zero-shard exchange, zero-loss anchor
+  backward, and a second nonzero per-rank-distinct-gradient forward/backward for
+  zero-shard and nonzero-shard ranks, and writes explicit per-rank success markers
+  (`rank{rank}.json`) only after all complete; the parent marks `passed` only when exit
+  code is 0 **and** the marker is present, else `failed`, and timeout -> `timeout`. It writes JSON sidecar
   `artifacts/qw4-33-nccl-zero-shard.json` (directory overridable by
   `QW4_33_EVIDENCE_DIR`) from the parent even on timeout as
   `zero_shard_probe: {world2: {forward: status, backward: status, status}, world4:
@@ -1976,20 +2039,57 @@ unrun cells):
 
 ### Implementation review record and remaining gaps
 
-- Implementation committed at `f01c5298`; one zero-context code review round reviewed
-  `ae642c06..HEAD`. Blocking findings fixed in the follow-up commit:
-  duplicate forward observe/preflight, missing forward CUDA device guard and
-  tensor-index validation, malformed gathered-record/observation-metadata crashes,
-  runtime failure wrapping in forward/backward, hardware zero-shard probe
-  implementation/evidence schema, hardware NCCL diagnostic scope, ownership/bounds
-  false-pass controls and unvalidated-consumer test strictness.
-- Remaining non-blocking gaps recorded for follow-up (not fixed in this local
-  candidate): manifest loader accepts some malformed field/kwarg types; GDN oracle
-  fixture literals/report `parameters` differ from the design's worked values and no
-  SHA-256 constant is pinned by tests; test matrix and negative-case coverage is
-  smaller than the design plan (e.g., some transport/backward/harness combinations);
-  isolated overflow/unhashable-type edge cases may raise non-`UlyssesSPError`;
-  missing transport attribute presence is classified as `UlyssesSPUnavailable` rather
-  than observation error; `tensor_struct` includes an internal `status` field; anchor
-  save/backward stores the input tensor reference; hardware-gated NCCL modules are
-  minimal exchange/autograd/diagnostic smoke tests and are unrun locally.
+- Implementation committed at `f01c5298`; first zero-context code review round reviewed
+  `ae642c06..HEAD`, fixed in `fc024f6b` (duplicate forward observe/preflight, missing
+  forward CUDA device guard and tensor-index validation, malformed
+  gathered-record/observation-metadata crashes, runtime failure wrapping, hardware
+  zero-shard probe implementation/evidence schema, hardware NCCL diagnostic scope,
+  ownership/bounds false-pass controls and unvalidated-consumer test strictness).
+- Independent review (`codex-review-33.md`) found P1/P2 issues still present after
+  `fc024f6b`; all were addressed in the follow-up branch commits:
+  - P1.1 zero-shard probe now uses `num_heads=4` valid for world 2/4, has a CPU
+    fixture-validity test, and checks nonzero per-rank-distinct gradient routing in
+    addition to the zero-loss anchor.
+  - P1.2 GDN ownership expected slices are computed by independent fixed-geometry
+    arithmetic (`_independent_gdn_rank_geometry`) with no `GDNHeadSlicing` calls;
+    fault-injection tests for Q/K channel swap, wrong rank, channel offset and
+    ignored non-default channel order require failed ownership controls.
+  - P1.3 GDN `a`/`b` layout is checked before `unsqueeze()`, and all backward
+    output-gradient validation (layout/shape/dtype/device) folds into the synchronized
+    backward preflight record; single-rank CSR `a` and sparse-COO grad tests over real
+    2-rank Gloo with bounded worker timeout verify both ranks reject without hanging.
+  - P1.4 CUDA tests expanded (both directions, FP32/BF16/FP16, all-role gradients,
+    GDN SP2/SP4 and QSA SP2 wrappers/inverse, non-default subgroups, per-rank
+    distinguishable diagnostic inputs with all-rank records) with CPU fixture checks;
+    **no GPU was available, so all CUDA/NCCL runs remain unrun and unclaimed**.
+  - P2.5 supervisor terminates the whole process group with bounded waits and escalates
+    to SIGKILL even if the direct child exited; descendant regression test added; main
+    NCCL modules now use `run_supervised_probe`.
+  - P2.6 simulation wrappers now enforce the same fixed-shape/dtype/dense-CPU
+    contract as real wrappers, with negative matrix tests.
+  - P2.7 all fixture/oracle tensors specify CPU + dtype explicitly and run under a
+    pinned FP32/autocast-off context; default-dtype regression and pinned SHA-256
+    constants added.
+  - P2.8 gathered record validation rejects `api_available=false`,
+    `group_world_size != sp_size`, mismatched `observed_shape`, `None` shard lengths,
+    and `validation_ok=true` contradictions without crashing.
+  - Engineering follow-ups: design §5 fixture recipes aligned with implementation and
+    §7 status matrix corrected; real-Gloo SP1-reference closed loop, stronger
+    all-role gradient/subgroup/mixed-requires_grad tests and pinned fixture hashes
+    added.
+- Remaining gaps/limitations (not claimed fixed):
+  - **CUDA/NCCL hardware execution is still unrun** (2-rank/4-rank modules, zero-shard
+    world 2/4 probe, CUDA QSA strict-reference diagnostic, CUDA device binding/peer
+    device validation). The test code is implemented and CPU fixture-validated only.
+  - GPU arithmetic SP1 equality (production GDN/QSA kernels; reference-op head-count
+    invariance) is owned by WS1/QW4-14..24 or a maintainer waiver.
+  - GDN harness is a pre-conv recurrence proxy; QSA is a dense causal stand-in with
+    `dense_proxy=True` ceiling SP2; sparse/indexer/conv/gate/mRoPE/FP4/output-gate
+    device paths remain unexercised.
+  - The suite manifest `ws2_suite/v1` loader/runner is a new local format with no
+    existing repo consumer; some malformed field/kwarg edge cases in the loader may
+    still raise non-`UlyssesSPError`; no CLI wrapper or CI registration exists.
+  - Mixed-rank all-detached backward graph deadlock remains a documented caller
+    precondition; cross-SP state resharding is out of scope.
+  - Earlier design-target test bullets not realized in repo tests remain deferred and
+    are explicitly not claimed (see §7 status matrix).
