@@ -380,6 +380,32 @@ def test_fallback_scan_and_backend_extraction():
         rb.extract_actual_backend(conflict, role="qsa.attention.decode")
 
 
+def test_fallback_scan_plural_nested_and_merge():
+    assert rb.scan_fallback({"fallback_reasons": ["backend failed"]}) == (
+        True,
+        ("backend failed",),
+    )
+    assert rb.scan_fallback(
+        {"fallback_reasons": [["nested a"], ["nested b", "nested a"], []]}
+    ) == (True, ("nested a", "nested b"))
+    assert rb.scan_fallback({"fallback_reasons": []}) == (False, ())
+    merged = {
+        "first": {"fallback_reasons": ["reason one", "shared reason"]},
+        "second": [
+            {"fallback_reason": "shared reason"},
+            {"fallback_reasons": ("reason two", "")},
+        ],
+    }
+    assert rb.scan_fallback(merged) == (
+        True,
+        ("reason one", "reason two", "shared reason"),
+    )
+    assert rb.scan_fallback({"fallback": False, "fallback_reasons": ["x"]}) == (
+        True,
+        ("x",),
+    )
+
+
 def test_split_policy_and_head_sharding_raw_parsing():
     raw_split = rb.SplitPolicyReadback(
         split_kind="kv_tokens",

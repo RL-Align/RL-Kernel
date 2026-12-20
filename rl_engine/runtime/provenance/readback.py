@@ -1223,6 +1223,29 @@ def scan_fallback(provenance: Any) -> tuple[bool, tuple[str, ...]]:
     fallback = False
     reasons: set[str] = set()
 
+    def collect_reason_element(element: Any) -> None:
+        nonlocal fallback
+        if isinstance(element, str):
+            if element.strip():
+                fallback = True
+                reasons.add(element)
+        elif isinstance(element, (list, tuple)):
+            if element:
+                fallback = True
+            for nested in element:
+                collect_reason_element(nested)
+        elif isinstance(element, Mapping):
+            if element:
+                fallback = True
+        elif isinstance(element, bool):
+            if element:
+                fallback = True
+        elif element is not None:
+            text = str(element)
+            if text:
+                fallback = True
+                reasons.add(text)
+
     def visit(value: Any) -> None:
         nonlocal fallback
         if isinstance(value, Mapping):
@@ -1230,7 +1253,9 @@ def scan_fallback(provenance: Any) -> tuple[bool, tuple[str, ...]]:
                 if isinstance(key, str):
                     low = key.lower()
                     toks = set(_tokens(key))
-                    is_reason_key = "fallback" in toks and "reason" in toks
+                    is_reason_key = "fallback" in toks and (
+                        "reason" in toks or "reasons" in toks
+                    )
                     is_fallback_key = (
                         "fallback" in toks
                         or low.endswith("_fallback")
@@ -1248,15 +1273,8 @@ def scan_fallback(provenance: Any) -> tuple[bool, tuple[str, ...]]:
                             elif isinstance(item, (list, tuple)):
                                 if item:
                                     fallback = True
-                                    for element in item:
-                                        if isinstance(element, str) and element.strip():
-                                            reasons.add(element)
-                                        elif element is not None and not isinstance(
-                                            element, (Mapping, list, tuple)
-                                        ):
-                                            text = str(element)
-                                            if text:
-                                                reasons.add(text)
+                                for element in item:
+                                    collect_reason_element(element)
                             elif isinstance(item, bool):
                                 if item:
                                     fallback = True

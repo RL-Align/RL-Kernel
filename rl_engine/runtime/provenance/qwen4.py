@@ -4660,6 +4660,8 @@ def validate_qwen4_runtime_provenance(
     *,
     allow_metadata_only: bool = False,
 ) -> Qwen4ProvenanceVerdict:
+    if type(allow_metadata_only) is not bool:
+        raise ValueError("allow_metadata_only must be bool")
     if isinstance(provenance, Mapping):
         provenance = Qwen4RuntimeProvenance.from_dict(provenance)
     if not isinstance(provenance, Qwen4RuntimeProvenance):

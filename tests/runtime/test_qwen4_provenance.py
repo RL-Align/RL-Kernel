@@ -3193,3 +3193,41 @@ def test_default_aten_positive_and_split_forbidden_variants(
             allow_metadata_only=True,
         )
         assert q4.OPERATOR_SPLIT_MISMATCH in _codes(verdict)
+
+
+def test_review39_p2_metadata_flag_and_plural_fallback(fixture_prov):
+    for bad_flag in ("false", "true", 1, 0, None, []):
+        with pytest.raises(ValueError):
+            q4.validate_qwen4_runtime_provenance(fixture_prov, allow_metadata_only=bad_flag)
+        with pytest.raises(ValueError):
+            q4.assert_qwen4_runtime_provenance(fixture_prov, allow_metadata_only=bad_flag)
+    assert q4.validate_qwen4_runtime_provenance(
+        fixture_prov, allow_metadata_only=True
+    ).passed
+
+    payload = {
+        "requested_backend": "auto",
+        "actual_backend": "rlkernel.qwen4.gemm.v1",
+        "platform": "cuda",
+        "fallback": False,
+        "fallback_reasons": ["backend failed"],
+        "capability": {
+            "backend_id": "rlkernel.qwen4.gemm.v1",
+            "implementation_kind": "production",
+        },
+        "contract": {},
+    }
+    record = q4.operator_backend_from_dispatch_provenance(
+        payload,
+        role="gemm",
+        layer_scope="all_layers",
+        phase_scope="all",
+        platform="cuda",
+        kernel_id="kernel.gemm.v1",
+        schedule_id="schedule.gemm.v1",
+        accumulator_dtype="float32",
+        split_policy=_disabled_split(),
+        provenance_source="registry",
+    )
+    assert record.entry.fallback is True
+    assert "backend failed" in record.entry.fallback_reasons
