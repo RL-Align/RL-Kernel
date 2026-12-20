@@ -3472,6 +3472,21 @@ def test_review39_p1_2_backend_and_flag_conflicts(fixture_catalog, fixture_prov)
             "true",
             q4.OPERATOR_POLICY_MISMATCH,
         ),
+        (
+            "operator_readback.provenance.execution.operator.actual_backend",
+            "torch.reference",
+            q4.OPERATOR_REFERENCE_ONLY,
+        ),
+        (
+            "operator_readback.provenance.execution.operator.actual_backend",
+            "rlkernel.other.v1",
+            q4.OPERATOR_POLICY_MISMATCH,
+        ),
+        (
+            "operator_readback.provenance.execution.actual_backend",
+            "torch.reference",
+            q4.OPERATOR_REFERENCE_ONLY,
+        ),
     ):
         aux = dict(base.auxiliary_evidence)
         aux[aux_key] = aux_value
@@ -3480,6 +3495,15 @@ def test_review39_p1_2_backend_and_flag_conflicts(fixture_catalog, fixture_prov)
             allow_metadata_only=True,
         )
         assert code in _codes(verdict)
+    wrapper_aux = {
+        **base.auxiliary_evidence,
+        "vllm.execution.actual_backend": "rlkernel.cuda.det_gemm_swiglu",
+    }
+    verdict = q4.validate_qwen4_runtime_provenance(
+        _set_entry(fixture_prov, "gemm", replace(base, auxiliary_evidence=wrapper_aux)),
+        allow_metadata_only=True,
+    )
+    assert verdict.passed, verdict.issues
 
 
 def test_review39_p1_1_split_plan_cross_check(monkeypatch, fixture_catalog, fixture_prov):

@@ -25,6 +25,7 @@ from rl_engine.models.qwen4 import spec as qwen4_spec
 from rl_engine.models.qwen4.ple import PleHashLayout
 from rl_engine.runtime.provenance.readback import (
     DOWNCAST_POINTS,
+    GEMM_ROLES,
     PLATFORMS,
     SPLIT_MODES,
     STANDARD_ATTENTION_IDS,
@@ -4699,6 +4700,66 @@ def _validate_aux_topology_evidence(
             )
 
 
+def _validate_aux_actual_backend_evidence(
+    entry: Qwen4OperatorEntry,
+    *,
+    role: str,
+    op_path: str,
+    issues: list[RuntimeProvenanceIssue],
+) -> None:
+    for aux_key, aux_value in sorted(entry.auxiliary_evidence.items()):
+        if "semantic_instance" in aux_key:
+            continue
+        tail = aux_key.rsplit(".", 1)[-1]
+        kind: str | None = None
+        if aux_key == "operator_readback.backend_id":
+            continue
+        if tail == "actual_backend":
+            kind = (
+                "wrapper"
+                if aux_key.endswith("execution.actual_backend")
+                and not aux_key.endswith("operator.actual_backend")
+                else "direct"
+            )
+        elif tail == "gemm_backend":
+            kind = "gemm"
+        elif tail == "backend_id":
+            kind = "direct"
+        if kind is None:
+            continue
+        path = f"{op_path}.auxiliary_evidence.{aux_key}"
+        if is_reference_like(aux_value):
+            _add_issue(
+                issues,
+                OPERATOR_REFERENCE_ONLY,
+                path,
+                "auxiliary execution backend evidence is reference-like",
+            )
+            continue
+        if placeholder_tokens_in(aux_value):
+            _add_issue(
+                issues,
+                OPERATOR_PLACEHOLDER,
+                path,
+                "auxiliary execution backend evidence contains placeholder token",
+            )
+            continue
+        if kind == "direct" and aux_value != entry.actual_backend:
+            _add_issue(
+                issues,
+                OPERATOR_POLICY_MISMATCH,
+                path,
+                "auxiliary actual backend evidence conflicts with entry actual_backend",
+            )
+        elif kind == "gemm" and role in GEMM_ROLES and aux_value != entry.actual_backend:
+            _add_issue(
+                issues,
+                OPERATOR_POLICY_MISMATCH,
+                path,
+                "auxiliary gemm backend evidence conflicts with entry actual_backend",
+            )
+
+
 def _validate_operator_entry(
     entry: Qwen4OperatorEntry,
     key: str,
@@ -5164,6 +5225,7 @@ def _validate_operator_entry(
             )
     _validate_entry_phase_rules(entry, op_path=op_path, issues=issues)
     _validate_aux_topology_evidence(entry, topology=topology, op_path=op_path, issues=issues)
+    _validate_aux_actual_backend_evidence(entry, role=role, op_path=op_path, issues=issues)
     _validate_quant_recipe(entry, role=role, qsa_cache=qsa_cache, op_path=op_path, issues=issues)
     _validate_split_policy(entry, role=role, topology=topology, op_path=op_path, issues=issues)
     if entry.split_policy.fallback:
