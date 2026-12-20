@@ -3668,3 +3668,114 @@ def test_review39_p1_1_split_plan_cross_check(monkeypatch, fixture_catalog, fixt
         allow_metadata_only=True,
     )
     assert q4.OPERATOR_SPLIT_MISMATCH in _codes(verdict)
+
+
+def test_review39_p1_3_operator_readback_phase_attribution(fixture_prov):
+    from rl_engine.integrations.common.runtime import OperatorReadback
+
+    base = fixture_prov.operators["gemm"]
+
+    def make_readback(phase_fields):
+        return OperatorReadback(
+            framework="vime",
+            target="training",
+            module="m",
+            case_id="c",
+            implementation="rl_kernel",
+            backend_id=base.actual_backend,
+            call_count=1,
+            execution_mode="eager",
+            provenance={
+                "platform": "cuda",
+                "execution": {
+                    "actual_backend": base.actual_backend,
+                    **phase_fields,
+                },
+                "fallback": False,
+            },
+        )
+
+    adapter_kwargs = dict(
+        role="gemm",
+        layer_scope="all_layers",
+        platform="cuda",
+        kernel_id=base.kernel_id,
+        schedule_id=base.schedule_id,
+        accumulator_dtype="float32",
+        split_policy=_disabled_split(),
+        requested_backend=base.actual_backend,
+        production_ready=True,
+        reference_only=False,
+    )
+    # Source phase evidence cannot be attributed to a contradictory declared phase.
+    with pytest.raises(ValueError):
+        q4.operator_backend_from_operator_readback(
+            make_readback({"attention_phase": "prefill"}),
+            phase_scope="phase:decode",
+            **adapter_kwargs,
+        )
+    with pytest.raises(ValueError):
+        q4.operator_backend_from_operator_readback(
+            make_readback({"attention_phase": "mixed"}),
+            phase_scope="phase:decode",
+            **adapter_kwargs,
+        )
+    with pytest.raises(ValueError):
+        q4.operator_backend_from_operator_readback(
+            make_readback({"attention_mode": "prefill"}),
+            phase_scope="phase:decode",
+            **adapter_kwargs,
+        )
+    with pytest.raises(ValueError):
+        q4.operator_backend_from_operator_readback(
+            make_readback({"captured_attention_phases": ["prefill", "decode"]}),
+            phase_scope="phase:decode",
+            **adapter_kwargs,
+        )
+    matching = q4.operator_backend_from_operator_readback(
+        make_readback({"attention_phase": "prefill"}),
+        phase_scope="phase:prefill",
+        **adapter_kwargs,
+    )
+    assert matching.entry.phase_scope == "phase:prefill"
+    assert matching.entry.auxiliary_evidence[
+        "operator_readback.provenance.execution.attention_phase"
+    ] == "prefill"
+    # Generic operator readback without phase fields still uses explicit phase_scope.
+    generic = q4.operator_backend_from_operator_readback(
+        make_readback({}),
+        phase_scope="phase:decode",
+        **adapter_kwargs,
+    )
+    assert generic.entry.phase_scope == "phase:decode"
+
+    # Serialized entries with flattened source phase evidence are checked too.
+    operators = dict(fixture_prov.operators)
+    operators.pop("gemm")
+    good_aux = {
+        **base.auxiliary_evidence,
+        "operator_readback.provenance.execution.attention_phase": "decode",
+    }
+    good_entry = replace(base, phase_scope="phase:decode", auxiliary_evidence=good_aux)
+    operators["gemm@phase=decode"] = good_entry
+    good_prov = _resign(fixture_prov, operators=operators)
+    verdict = q4.validate_qwen4_runtime_provenance(good_prov, allow_metadata_only=True)
+    assert verdict.passed, verdict.issues
+    for aux_key, aux_value in (
+        ("operator_readback.provenance.execution.attention_phase", "prefill"),
+        ("operator_readback.provenance.execution.attention_phase", "mixed"),
+        ("operator_readback.provenance.execution.attention_mode", "prefill"),
+        ("operator_readback.provenance.execution.mode", "mixed"),
+        ("operator_readback.provenance.execution.captured_attention_phases", '["prefill"]'),
+        ("operator_readback.provenance.execution.chunked_prefill_attested", "true"),
+        ("operator_readback.provenance.execution.prefill_request_count", "1"),
+    ):
+        aux = dict(good_aux)
+        aux[aux_key] = aux_value
+        bad = _set_entry(
+            good_prov,
+            "gemm@phase=decode",
+            replace(good_entry, auxiliary_evidence=aux),
+        )
+        verdict = q4.validate_qwen4_runtime_provenance(bad, allow_metadata_only=True)
+        assert q4.OPERATOR_PHASE_MISMATCH in _codes(verdict), (aux_key, aux_value, verdict)

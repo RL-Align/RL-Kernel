@@ -4339,6 +4339,164 @@ def _validate_catalog_entry(
         )
 
 
+_PHASE_MARKER_TAILS = frozenset(
+    {
+        "attention_phase",
+        "attention_mode",
+        "mode",
+        "prefill_request_count",
+        "decode_request_count",
+        "chunked_prefill_attested",
+        "captured_attention_phases",
+    }
+)
+
+
+def _validate_non_dispatch_phase_aux(
+    entry: Qwen4OperatorEntry,
+    *,
+    op_path: str,
+    issues: list[RuntimeProvenanceIssue],
+) -> None:
+    if not entry.phase_scope.startswith("phase:"):
+        return
+    expected_phase = entry.phase_scope[len("phase:") :]
+    aux = entry.auxiliary_evidence
+    markers: list[tuple[str, str, str]] = []
+    for aux_key, aux_value in sorted(aux.items()):
+        if aux_key.startswith("dispatch."):
+            continue
+        tail = aux_key.rsplit(".", 1)[-1]
+        if tail in _PHASE_MARKER_TAILS:
+            markers.append((aux_key, tail, aux_value))
+    if not markers:
+        return
+    prefill_positive = False
+    decode_positive = False
+    for aux_key, tail, aux_value in markers:
+        path = f"{op_path}.auxiliary_evidence.{aux_key}"
+        lowered = aux_value.strip().lower()
+        if tail in {"attention_phase", "attention_mode", "mode"}:
+            if lowered == "mixed" or lowered not in OFFICIAL_PHASES:
+                _add_issue(
+                    issues,
+                    OPERATOR_PHASE_MISMATCH,
+                    path,
+                    "phase marker is mixed or outside the official phase vocabulary",
+                )
+            elif lowered != expected_phase:
+                _add_issue(
+                    issues,
+                    OPERATOR_PHASE_MISMATCH,
+                    path,
+                    "phase marker conflicts with phase_scope",
+                )
+        elif tail in {"prefill_request_count", "decode_request_count"}:
+            if re.fullmatch(r"[0-9]+", lowered) is None:
+                _add_issue(
+                    issues,
+                    OPERATOR_PHASE_MISMATCH,
+                    path,
+                    "request count phase marker must be a nonnegative int",
+                )
+                continue
+            count = int(lowered)
+            if count <= 0:
+                continue
+            if tail == "prefill_request_count":
+                prefill_positive = True
+                if expected_phase == "decode":
+                    _add_issue(
+                        issues,
+                        OPERATOR_PHASE_MISMATCH,
+                        path,
+                        "decode phase_scope conflicts with positive prefill_request_count",
+                    )
+            else:
+                decode_positive = True
+                if expected_phase in ("prefill", "chunked_prefill"):
+                    _add_issue(
+                        issues,
+                        OPERATOR_PHASE_MISMATCH,
+                        path,
+                        "prefill phase_scope conflicts with positive decode_request_count",
+                    )
+        elif tail == "chunked_prefill_attested":
+            if lowered not in {"true", "false"}:
+                _add_issue(
+                    issues,
+                    OPERATOR_PHASE_MISMATCH,
+                    path,
+                    "chunked_prefill_attested must be true/false",
+                )
+                continue
+            chunked = lowered == "true"
+            if expected_phase == "chunked_prefill" and not chunked:
+                _add_issue(
+                    issues,
+                    OPERATOR_PHASE_MISMATCH,
+                    path,
+                    "chunked_prefill phase_scope requires chunked attestation true",
+                )
+            elif expected_phase in ("prefill", "decode") and chunked:
+                _add_issue(
+                    issues,
+                    OPERATOR_PHASE_MISMATCH,
+                    path,
+                    "non-chunked phase_scope cannot attest chunked prefill",
+                )
+        elif tail == "captured_attention_phases":
+            try:
+                payload = json.loads(aux_value)
+            except (TypeError, ValueError):
+                _add_issue(
+                    issues,
+                    OPERATOR_PHASE_MISMATCH,
+                    path,
+                    "captured_attention_phases must be a JSON list",
+                )
+                continue
+            if not isinstance(payload, list) or any(not isinstance(item, str) for item in payload):
+                _add_issue(
+                    issues,
+                    OPERATOR_PHASE_MISMATCH,
+                    path,
+                    "captured_attention_phases must be a list of phase strings",
+                )
+                continue
+            if "mixed" in payload:
+                _add_issue(
+                    issues,
+                    OPERATOR_PHASE_MISMATCH,
+                    path,
+                    "captured_attention_phases cannot contain mixed",
+                )
+                continue
+            unknown = sorted(set(payload) - set(OFFICIAL_PHASES))
+            if unknown:
+                _add_issue(
+                    issues,
+                    OPERATOR_PHASE_MISMATCH,
+                    path,
+                    "captured_attention_phases contains unknown phase values",
+                )
+                continue
+            if payload and expected_phase not in payload:
+                _add_issue(
+                    issues,
+                    OPERATOR_PHASE_MISMATCH,
+                    path,
+                    "captured_attention_phases does not include phase_scope",
+                )
+    if prefill_positive and decode_positive:
+        _add_issue(
+            issues,
+            OPERATOR_PHASE_MISMATCH,
+            op_path,
+            "both prefill_request_count and decode_request_count are positive",
+        )
+
+
 def _validate_operator_entry(
     entry: Qwen4OperatorEntry,
     key: str,
@@ -4869,6 +5027,7 @@ def _validate_operator_entry(
                     op_path,
                     "phase-agnostic dispatch entry must not record single-phase aux",
                 )
+    _validate_non_dispatch_phase_aux(entry, op_path=op_path, issues=issues)
     pcp_keys = (
         "dispatch.pcp_cp_world_size",
         "dispatch.pcp_cp_rank",
@@ -5790,7 +5949,10 @@ def _extract_recorded_requested_backend(provenance: Mapping[str, Any]) -> str | 
 
 
 def _extract_phase_attestation(
-    provenance: Mapping[str, Any], *, phase_scope: str
+    provenance: Mapping[str, Any],
+    *,
+    phase_scope: str,
+    require_phase_marker: bool = True,
 ) -> dict[str, str]:
     maps: list[Mapping[str, Any]] = [provenance]
     execution = provenance.get("execution")
@@ -5806,6 +5968,25 @@ def _extract_phase_attestation(
             if key in mapping and mapping[key] is not None:
                 found.append(mapping[key])
         return found
+
+    if not require_phase_marker:
+        marker_keys = (
+            "attention_phase",
+            "attention_mode",
+            "mode",
+            "prefill_request_count",
+            "decode_request_count",
+            "chunked_prefill_attested",
+            "captured_attention_phases",
+        )
+        has_signal = any(collect(key) for key in marker_keys)
+        if not has_signal:
+            has_signal = any(
+                isinstance(value, str) and value == "vllm_pcp_interleaved_kv"
+                for value in collect("framework_layout")
+            )
+        if not has_signal:
+            return {}
 
     def phase_value(value: Any, key: str) -> str:
         if not isinstance(value, str):
@@ -5922,7 +6103,12 @@ def _extract_phase_attestation(
             raise ValueError("PCP inner attention_phase must match phase_scope")
         if inner in ("prefill", "chunked_prefill"):
             expected_chunk = "true" if inner == "chunked_prefill" else "false"
-            if chunked != expected_chunk:
+            if chunked is None:
+                if require_phase_marker:
+                    raise ValueError(
+                        "PCP prefill/chunked requires matching chunked_prefill_attested"
+                    )
+            elif chunked != expected_chunk:
                 raise ValueError("PCP prefill/chunked requires matching chunked_prefill_attested")
         elif chunked == "true":
             raise ValueError("PCP decode cannot attest chunked_prefill")
@@ -5965,14 +6151,20 @@ def _extract_phase_attestation(
     if phase_scope.startswith("phase:"):
         expected_phase = phase_scope[len("phase:") :]
         if explicit_phase is None:
-            raise ValueError("phase-scoped entry requires explicit attention_phase/mode marker")
-        if explicit_phase != expected_phase:
+            if require_phase_marker:
+                raise ValueError("phase-scoped entry requires explicit attention_phase/mode marker")
+        elif explicit_phase != expected_phase:
             raise ValueError("explicit phase marker does not match phase_scope")
         if captured_set and expected_phase not in captured_set:
             raise ValueError("captured_attention_phases does not include phase_scope")
         if expected_phase in ("prefill", "chunked_prefill"):
             expected_chunk = "true" if expected_phase == "chunked_prefill" else "false"
-            if chunked != expected_chunk:
+            if chunked is None:
+                if require_phase_marker:
+                    raise ValueError(
+                        "prefill/chunked_prefill requires matching chunked attestation"
+                    )
+            elif chunked != expected_chunk:
                 raise ValueError("prefill/chunked_prefill requires matching chunked attestation")
         elif chunked == "true":
             raise ValueError("decode cannot attest chunked prefill")
@@ -6318,6 +6510,9 @@ def operator_backend_from_operator_readback(
         schedule_id=schedule_id,
         accumulator_dtype=acc,
         role=role,
+    )
+    _extract_phase_attestation(
+        prov, phase_scope=phase_scope, require_phase_marker=False
     )
     platform_source, helper_injected = _reconcile_operator_readback_platform(prov, platform)
     provenance_target = _extract_dispatch_target(prov, None)
