@@ -50,7 +50,15 @@ def _npu_available() -> bool:
 
 
 def _raw_bytes(tensor: torch.Tensor) -> bytes:
-    return bytes(tensor.detach().cpu().contiguous().untyped_storage())
+    snap = tensor.detach().cpu()
+    nbytes = int(snap.numel() * snap.element_size())
+    if nbytes == 0:
+        return b""
+    if not snap.is_contiguous():
+        snap = snap.contiguous()
+    start = int(snap.storage_offset()) * int(snap.element_size())
+    raw = torch.empty(0, dtype=torch.uint8).set_(snap.untyped_storage(), start, (nbytes,), (1,))
+    return raw.numpy().tobytes()
 
 
 class _TinyMLP(torch.nn.Module):
@@ -111,25 +119,14 @@ def _make_mock_npu_runtime(
 @pytest.mark.parametrize(
     "kwargs",
     [
-        {"rank": True},
-        {"world_size": True},
-        {"data_parallel_size": True},
-        {"tensor_parallel_size": False},
-        {"rank": -1},
-        {"rank": 2, "world_size": 2},
+        {"rank": True}, {"world_size": True}, {"data_parallel_size": True},
+        {"tensor_parallel_size": False}, {"rank": -1}, {"rank": 2, "world_size": 2},
         {"world_size": 3, "data_parallel_size": 2, "tensor_parallel_size": 1},
-        {"strategy": "custom_rl_kernel_zero"},
-        {"strategy": 3},
-        {"scope": "activations_only"},
-        {"device": "meta"},
-        {"device": ""},
-        {"host_device": "npu:0"},
-        {"host_device": "cuda:0"},
-        {"host_device": "cpu:0"},
+        {"strategy": "custom_rl_kernel_zero"}, {"strategy": 3}, {"scope": "activations_only"},
+        {"device": "meta"}, {"device": ""}, {"host_device": "npu:0"}, {"host_device": "cuda:0"},
+        {"host_device": "cpu:0"}, {"pin_memory": 1}, {"verify_checksum_on_restore": "yes"},
         {"device": "cpu", "scope": OffloadScope.OPTIMIZER_ONLY, "pin_memory": True},
         {"device": "npu:0", "scope": OffloadScope.NONE, "pin_memory": True},
-        {"pin_memory": 1},
-        {"verify_checksum_on_restore": "yes"},
     ],
 )
 def test_sharding_offload_config_rejects_invalid_fields_fail_closed(kwargs: dict[str, Any]) -> None:
@@ -142,13 +139,8 @@ def test_config_provenance_and_engine_adapter_wiring() -> None:
     cfg = ShardingOffloadConfig(
         strategy=EngineShardingStrategy.MEGATRON_DISTRIBUTED_OPTIMIZER,
         scope=OffloadScope.PARAMETERS_AND_OPTIMIZER,
-        rank=1,
-        world_size=8,
-        data_parallel_size=4,
-        tensor_parallel_size=2,
-        device="npu:1",
-        pin_memory=True,
-        verify_checksum_on_restore=True,
+        rank=1, world_size=8, data_parallel_size=4, tensor_parallel_size=2,
+        device="npu:1", pin_memory=True, verify_checksum_on_restore=True,
     )
     prov = cfg.provenance
     assert prov["delegated_to_engine"] is True
@@ -218,11 +210,7 @@ def test_multistep_adamw_offload_restore_bitwise_parity(dtype: torch.dtype) -> N
     cfg = ShardingOffloadConfig(
         strategy=EngineShardingStrategy.DEEPSPEED_ZERO3,
         scope=OffloadScope.PARAMETERS_AND_OPTIMIZER,
-        rank=0,
-        world_size=2,
-        data_parallel_size=2,
-        device="cpu",
-        verify_checksum_on_restore=True,
+        rank=0, world_size=2, data_parallel_size=2, device="cpu", verify_checksum_on_restore=True,
     )
     ctrl = TrainStateOffloadController(
         off_model, cfg, optimizer=off_opt, gather_full_parameters_hook=simulated_sharded_gather
@@ -283,12 +271,8 @@ def test_stream_sync_ordering_and_step_guards_mocked_npu() -> None:
     cfg = ShardingOffloadConfig(
         strategy=EngineShardingStrategy.MEGATRON_DISTRIBUTED_OPTIMIZER,
         scope=OffloadScope.PARAMETERS_AND_OPTIMIZER,
-        rank=0,
-        world_size=2,
-        data_parallel_size=2,
-        device="npu:0",
-        pin_memory=True,
-        verify_checksum_on_restore=True,
+        rank=0, world_size=2, data_parallel_size=2, device="npu:0",
+        pin_memory=True, verify_checksum_on_restore=True,
     )
     ctrl = TrainStateOffloadController(model, cfg, optimizer=optimizer, runtime=runtime)
 
@@ -335,28 +319,22 @@ def test_stream_sync_ordering_and_step_guards_mocked_npu() -> None:
 @pytest.mark.unit
 def test_partial_restore_quarantines_and_zero_mutation_rolls_back() -> None:
     # Partial parameter restore failure -> QUARANTINED fail-closed.
-    events: list[tuple[str, Any]] = []
     model = _TinyMLP(8)
     optimizer = _seed_adamw(model)
     cfg = ShardingOffloadConfig(
         strategy=EngineShardingStrategy.FSDP_FULL_SHARD,
-        scope=OffloadScope.PARAMETERS_AND_OPTIMIZER,
-        device="npu:0",
-        pin_memory=True,
+        scope=OffloadScope.PARAMETERS_AND_OPTIMIZER, device="npu:0", pin_memory=True,
     )
     ctrl = TrainStateOffloadController(
-        model, cfg, optimizer=optimizer, runtime=_make_mock_npu_runtime(events, fail_on_h2d_index=1)
+        model, cfg, optimizer=optimizer, runtime=_make_mock_npu_runtime([], fail_on_h2d_index=1)
     )
     ctrl.offload_parameters()
     with pytest.raises(RuntimeError, match="simulated NPU OOM on H2D tensor #1"):
         ctrl.restore_parameters()
     assert ctrl.parameter_state is StateResidency.QUARANTINED
     for call in (
-        ctrl.assert_ready_for_step,
-        ctrl.guarded_step,
-        ctrl.restore_parameters,
-        ctrl.offload_optimizer,
-        ctrl.export_full_weight_snapshot,
+        ctrl.assert_ready_for_step, ctrl.guarded_step, ctrl.restore_parameters,
+        ctrl.offload_optimizer, ctrl.export_full_weight_snapshot,
     ):
         with pytest.raises(OffloadQuarantineError):
             call()
@@ -366,9 +344,7 @@ def test_partial_restore_quarantines_and_zero_mutation_rolls_back() -> None:
     opt2 = _seed_adamw(opt_model)
     opt_cfg = ShardingOffloadConfig(
         strategy=EngineShardingStrategy.MEGATRON_DISTRIBUTED_OPTIMIZER,
-        scope=OffloadScope.OPTIMIZER_ONLY,
-        device="npu:0",
-        pin_memory=True,
+        scope=OffloadScope.OPTIMIZER_ONLY, device="npu:0", pin_memory=True,
     )
     opt_ctrl = TrainStateOffloadController(
         opt_model, opt_cfg, optimizer=opt2, runtime=_make_mock_npu_runtime([], fail_on_h2d_index=1)
@@ -420,10 +396,7 @@ def test_sharded_offloaded_gather_weight_publish_preserves_optimizer_state() -> 
     cfg = ShardingOffloadConfig(
         strategy=EngineShardingStrategy.DEEPSPEED_ZERO3,
         scope=OffloadScope.PARAMETERS_AND_OPTIMIZER,
-        rank=0,
-        world_size=2,
-        data_parallel_size=2,
-        device="cpu",
+        rank=0, world_size=2, data_parallel_size=2, device="cpu",
     )
     with pytest.raises(OffloadStateError, match="gather_full_parameters_hook"):
         TrainStateOffloadController(model, cfg, optimizer=optimizer).export_full_weight_snapshot()
@@ -489,12 +462,8 @@ def test_per_rank_accounting_record_json_strict_and_metric_separation() -> None:
     cfg = ShardingOffloadConfig(
         strategy=EngineShardingStrategy.MEGATRON_DISTRIBUTED_OPTIMIZER,
         scope=OffloadScope.PARAMETERS_AND_OPTIMIZER,
-        rank=3,
-        world_size=8,
-        data_parallel_size=4,
-        tensor_parallel_size=2,
-        device="npu:3",
-        pin_memory=True,
+        rank=3, world_size=8, data_parallel_size=4, tensor_parallel_size=2,
+        device="npu:3", pin_memory=True,
     )
     ctrl = TrainStateOffloadController(model, cfg, optimizer=optimizer, runtime=runtime)
     ctrl.offload_optimizer()
@@ -532,6 +501,140 @@ def test_per_rank_accounting_record_json_strict_and_metric_separation() -> None:
         OffloadAccountingRecord(**{**base_kw, "rank": True})
     with pytest.raises(OffloadConfigError):
         OffloadAccountingRecord(**{**base_kw, "d2h_offload_time_ms": float("nan")})
+
+
+@pytest.mark.unit
+def test_shared_flat_buffer_offload_preserves_aliasing_and_step_parity() -> None:
+    base_flat = torch.nn.Parameter(torch.arange(4.0, dtype=torch.float32))
+    base_model = torch.nn.Linear(2, 2, bias=False)
+    base_model.weight = torch.nn.Parameter(base_flat.view(2, 2))
+    base_opt = torch.optim.SGD([base_flat], lr=0.1)
+
+    flat = torch.nn.Parameter(torch.arange(4.0, dtype=torch.float32))
+    model = torch.nn.Linear(2, 2, bias=False)
+    model.weight = torch.nn.Parameter(flat.view(2, 2))
+    opt = torch.optim.SGD([flat], lr=0.1)
+    cfg = ShardingOffloadConfig(
+        strategy=EngineShardingStrategy.MEGATRON_DISTRIBUTED_OPTIMIZER,
+        scope=OffloadScope.PARAMETERS_ONLY, verify_checksum_on_restore=True,
+    )
+    ctrl = TrainStateOffloadController(model, cfg, optimizer=opt)
+    assert model.weight.untyped_storage().data_ptr() == flat.untyped_storage().data_ptr()
+    for _ in range(2):
+        ctrl.offload_parameters()
+        assert model.weight.untyped_storage().data_ptr() == flat.untyped_storage().data_ptr()
+        ctrl.restore_parameters()
+        ctrl.assert_ready_for_step()
+        assert model.weight.untyped_storage().data_ptr() == flat.untyped_storage().data_ptr()
+        base_flat.grad, flat.grad = torch.ones_like(base_flat), torch.ones_like(flat)
+        base_opt.step()
+        ctrl.guarded_step()
+        assert torch.equal(model.weight, base_model.weight)
+        assert _raw_bytes(model.weight) == _raw_bytes(base_model.weight)
+        assert torch.equal(model.weight.reshape(-1), flat)
+
+    # External aliasing breakage after restore fails assert_ready_for_step closed.
+    model.weight.data = model.weight.data.clone()
+    with pytest.raises(OffloadIntegrityError, match="shared backing storage broken"):
+        ctrl.assert_ready_for_step()
+
+    # Multi-view sliced/transposed flat buffer preserves offsets, strides, and step updates.
+    big = torch.nn.Parameter(torch.arange(12.0, dtype=torch.float32))
+    multi = torch.nn.Module()
+    multi.w1, multi.w2 = torch.nn.Parameter(big[0:4].view(2, 2)), torch.nn.Parameter(
+        big[4:8].view(2, 2).t()
+    )
+    m_ctrl = TrainStateOffloadController(multi, cfg, optimizer=torch.optim.SGD([big], lr=0.1))
+    m_ctrl.offload_parameters()
+    m_ctrl.restore_parameters()
+    ptr = big.untyped_storage().data_ptr()
+    assert multi.w1.untyped_storage().data_ptr() == ptr and multi.w1.storage_offset() == 0
+    assert multi.w2.untyped_storage().data_ptr() == ptr and multi.w2.storage_offset() == 4
+    assert multi.w2.stride() == (1, 2)
+    big.grad = torch.ones_like(big)
+    m_ctrl.guarded_step()
+    assert torch.equal(multi.w1, big[0:4].view(2, 2)) and torch.equal(
+        multi.w2, big[4:8].view(2, 2).t()
+    )
+
+
+@pytest.mark.unit
+def test_unowned_sharded_slice_rejects_before_mutation_and_native_hook_verifies_aliases() -> None:
+    bucket = torch.arange(12.0, dtype=torch.float32)
+    sharded_cfg = ShardingOffloadConfig(
+        strategy=EngineShardingStrategy.MEGATRON_DISTRIBUTED_OPTIMIZER,
+        scope=OffloadScope.PARAMETERS_ONLY,
+    )
+    for sl in (bucket[4:8].view(2, 2), bucket[0:4].view(2, 2)):
+        m = torch.nn.Linear(2, 2, bias=False)
+        m.weight = torch.nn.Parameter(sl)
+        orig_ptr, orig_st = m.weight.data_ptr(), m.weight.untyped_storage().data_ptr()
+        ctrl = TrainStateOffloadController(m, sharded_cfg)
+        with pytest.raises(OffloadStateError, match="unowned backing storage"):
+            ctrl.offload_parameters()
+        assert ctrl.parameter_state is StateResidency.RESIDENT_DEVICE
+        assert m.weight.data_ptr() == orig_ptr
+        assert m.weight.untyped_storage().data_ptr() == orig_st
+        assert orig_st == bucket.untyped_storage().data_ptr()
+
+    with pytest.raises(OffloadConfigError, match="must be paired"):
+        TrainStateOffloadController(
+            torch.nn.Linear(2, 2, bias=False),
+            ShardingOffloadConfig(scope=OffloadScope.PARAMETERS_ONLY),
+            engine_offload_parameters_hook=lambda _m: None,
+        )
+
+    flat = torch.nn.Parameter(torch.arange(4.0, dtype=torch.float32))
+    m2 = torch.nn.Linear(2, 2, bias=False)
+    m2.weight = torch.nn.Parameter(flat.view(2, 2))
+    opt2 = torch.optim.SGD([flat], lr=0.1)
+    events: list[str] = []
+    opt2.offload_model_params = lambda: events.append("offload_params")  # type: ignore[attr-defined]
+
+    def _broken_reload() -> None:
+        events.append("reload_params")
+        m2.weight.data = m2.weight.data.clone()
+
+    opt2.reload_model_params = _broken_reload  # type: ignore[attr-defined]
+    meg_ctrl = create_megatron_offload_controller(
+        m2, megatron_config=SimpleNamespace(use_distributed_optimizer=True),
+        optimizer=opt2, scope=OffloadScope.PARAMETERS_ONLY,
+    )
+    meg_ctrl.offload_parameters()
+    with pytest.raises(OffloadIntegrityError, match="shared backing storage broken"):
+        meg_ctrl.restore_parameters()
+    assert events == ["offload_params", "reload_params"]
+    assert meg_ctrl.parameter_state is StateResidency.QUARANTINED
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+def test_checksum_uses_logical_tensor_bytes_on_slices_and_strided_views(dtype: torch.dtype) -> None:
+    bucket = torch.arange(12, dtype=torch.int64).to(dtype)
+    chk_cfg = ShardingOffloadConfig(
+        scope=OffloadScope.PARAMETERS_ONLY, verify_checksum_on_restore=True
+    )
+    for view in (
+        bucket[4:8].view(2, 2), bucket[::2], bucket[4:8].view(2, 2).t(), bucket[5], bucket[4:4]
+    ):
+        mod = torch.nn.Module()
+        mod.w = torch.nn.Parameter(view)
+        expected = mod.w.detach().clone()
+        ctrl = TrainStateOffloadController(mod, chk_cfg)
+        ctrl.offload_parameters()
+        ctrl.restore_parameters()
+        assert ctrl.parameter_state is StateResidency.RESIDENT_DEVICE
+        assert torch.equal(mod.w, expected) and _raw_bytes(mod.w) == _raw_bytes(expected)
+
+    mod2 = torch.nn.Linear(2, 2, bias=False)
+    mod2.weight = torch.nn.Parameter(bucket[4:8].view(2, 2))
+    ctrl2 = TrainStateOffloadController(mod2, chk_cfg)
+    ctrl2.offload_parameters()
+    with torch.no_grad():
+        mod2.weight.data[0, 1] = mod2.weight.data[0, 1] + 1
+    with pytest.raises(OffloadIntegrityError, match="checksum mismatch"):
+        ctrl2.restore_parameters()
+    assert ctrl2.parameter_state is StateResidency.QUARANTINED
 
 
 @pytest.mark.skipif(not _npu_available(), reason="Ascend NPU runtime (torch.npu) is unavailable")

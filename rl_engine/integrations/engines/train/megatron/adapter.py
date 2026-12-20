@@ -12,7 +12,6 @@ import torch
 
 from rl_engine.integrations.common.runtime import FrameworkOperatorIntegration
 from rl_engine.integrations.engines.train.offload import (
-    DeviceSpec,
     EngineShardingStrategy,
     OffloadConfigError,
     OffloadScope,
@@ -131,22 +130,34 @@ def create_megatron_offload_controller(
             verify_checksum_on_restore=verify_checksum_on_restore,
         )
     )
-    if controller_kwargs.get("engine_offload_optimizer_hook") is None and optimizer is not None:
-        native_offload = getattr(optimizer, "offload_optimizer_states", None)
-        if callable(native_offload):
+    def _wire(
+        off_key: str, res_key: str, owners: tuple[Any, ...], pairs: tuple[tuple[str, str], ...]
+    ) -> None:
+        if controller_kwargs.get(off_key) is not None or controller_kwargs.get(res_key) is not None:
+            return
+        for owner in owners:
+            for oa, ra in pairs:
+                ofn, rfn = getattr(owner, oa, None), getattr(owner, ra, None)
+                if callable(ofn) and callable(rfn):
+                    controller_kwargs[off_key] = lambda _x, _f=ofn: _f()
+                    controller_kwargs[res_key] = lambda _x, _d, _f=rfn: _f()
+                    return
 
-            def _megatron_offload_opt(_opt: torch.optim.Optimizer) -> None:
-                native_offload()
-
-            controller_kwargs["engine_offload_optimizer_hook"] = _megatron_offload_opt
-    if controller_kwargs.get("engine_restore_optimizer_hook") is None and optimizer is not None:
-        native_reload = getattr(optimizer, "reload_optimizer_states", None)
-        if callable(native_reload):
-
-            def _megatron_reload_opt(_opt: torch.optim.Optimizer, _dev: DeviceSpec) -> None:
-                native_reload()
-
-            controller_kwargs["engine_restore_optimizer_hook"] = _megatron_reload_opt
+    _wire(
+        "engine_offload_optimizer_hook",
+        "engine_restore_optimizer_hook",
+        (optimizer,),
+        (("offload_optimizer_states", "reload_optimizer_states"),),
+    )
+    _wire(
+        "engine_offload_parameters_hook",
+        "engine_restore_parameters_hook",
+        (optimizer, model),
+        (
+            ("offload_model_params", "reload_model_params"),
+            ("offload_parameters", "reload_parameters"),
+        ),
+    )
     return TrainStateOffloadController(
         model, resolved_config, optimizer=optimizer, **controller_kwargs
     )

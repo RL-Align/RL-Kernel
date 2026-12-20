@@ -88,6 +88,7 @@ class _StrategySpec:
     zero_stage: int
 
 
+_DS_Z12 = "deepspeed.runtime.zero.stage_1_and_2.DeepSpeedZeroOptimizer"
 _STRATEGY_SPECS: Mapping[EngineShardingStrategy, _StrategySpec] = {
     EngineShardingStrategy.NONE: _StrategySpec(
         "pytorch", "pytorch.native_resident", False, False, 0
@@ -96,18 +97,10 @@ _STRATEGY_SPECS: Mapping[EngineShardingStrategy, _StrategySpec] = {
         "megatron", "megatron.core.optimizer.distrib_optimizer.DistributedOptimizer", False, True, 1
     ),
     EngineShardingStrategy.DEEPSPEED_ZERO1: _StrategySpec(
-        "deepspeed",
-        "deepspeed.runtime.zero.stage_1_and_2.DeepSpeedZeroOptimizer(1)",
-        False,
-        True,
-        1,
+        "deepspeed", f"{_DS_Z12}(1)", False, True, 1
     ),
     EngineShardingStrategy.DEEPSPEED_ZERO2: _StrategySpec(
-        "deepspeed",
-        "deepspeed.runtime.zero.stage_1_and_2.DeepSpeedZeroOptimizer(2)",
-        False,
-        True,
-        2,
+        "deepspeed", f"{_DS_Z12}(2)", False, True, 2
     ),
     EngineShardingStrategy.DEEPSPEED_ZERO3: _StrategySpec(
         "deepspeed", "deepspeed.runtime.zero.stage3.DeepSpeedZeroOptimizer_Stage3", True, True, 3
@@ -285,42 +278,27 @@ class ShardingOffloadConfig:
 
     @property
     def provenance(self) -> dict[str, Any]:
+        fields = (
+            "engine_family", "engine_mechanism", "shards_parameters", "shards_optimizer",
+            "rank", "world_size", "data_parallel_size", "tensor_parallel_size",
+            "device", "host_device", "pin_memory",
+        )
         return {
             "delegated_to_engine": True,
             "custom_sharding_engine": False,
-            "engine_family": self.engine_family,
-            "engine_mechanism": self.engine_mechanism,
             "sharding_strategy": self.strategy.value,
             "offload_scope": self.scope.value,
-            "shards_parameters": self.shards_parameters,
-            "shards_optimizer": self.shards_optimizer,
-            "rank": self.rank,
-            "world_size": self.world_size,
-            "data_parallel_size": self.data_parallel_size,
-            "tensor_parallel_size": self.tensor_parallel_size,
-            "device": self.device,
-            "host_device": self.host_device,
-            "pin_memory": self.pin_memory,
+            **{k: getattr(self, k) for k in fields},
         }
 
     def to_dict(self) -> dict[str, Any]:
+        keys = (
+            "rank", "world_size", "data_parallel_size", "tensor_parallel_size", "device",
+            "host_device", "pin_memory", "verify_checksum_on_restore",
+            "release_device_cache_on_offload", "require_stream_sync", "engine_mechanism",
+        )
         return {
-            **{
-                k: getattr(self, k)
-                for k in (
-                    "rank",
-                    "world_size",
-                    "data_parallel_size",
-                    "tensor_parallel_size",
-                    "device",
-                    "host_device",
-                    "pin_memory",
-                    "verify_checksum_on_restore",
-                    "release_device_cache_on_offload",
-                    "require_stream_sync",
-                    "engine_mechanism",
-                )
-            },
+            **{k: getattr(self, k) for k in keys},
             "strategy": self.strategy.value,
             "scope": self.scope.value,
             "provenance": self.provenance,
@@ -461,33 +439,26 @@ class OffloadAccountingRecord:
         return self.d2h_offload_time_ms + self.h2d_restore_time_ms
 
     def to_dict(self) -> dict[str, Any]:
+        top = (
+            "schema_version", "rank", "world_size", "step_index", "sharding_strategy",
+            "offload_scope", "engine_mechanism", "device", "hardware_executed",
+        )
+        mem = (
+            "device_memory_before_offload_bytes", "device_memory_after_offload_bytes",
+            "device_memory_freed_bytes", "device_memory_before_restore_bytes",
+            "device_memory_after_restore_bytes", "device_memory_restored_delta_bytes",
+            "peak_device_memory_bytes", "host_bytes_offloaded",
+        )
+        timing = (
+            "d2h_offload_time_ms", "h2d_restore_time_ms",
+            "total_transfer_overhead_ms", "full_step_time_ms",
+        )
+        mem_dict: dict[str, Any] = {k: getattr(self, k) for k in mem}
+        mem_dict["claims_throughput_speedup"] = False
         return {
-            "schema_version": self.schema_version,
-            "rank": self.rank,
-            "world_size": self.world_size,
-            "step_index": self.step_index,
-            "sharding_strategy": self.sharding_strategy,
-            "offload_scope": self.offload_scope,
-            "engine_mechanism": self.engine_mechanism,
-            "device": self.device,
-            "hardware_executed": self.hardware_executed,
-            "memory_metrics": {
-                "device_memory_before_offload_bytes": self.device_memory_before_offload_bytes,
-                "device_memory_after_offload_bytes": self.device_memory_after_offload_bytes,
-                "device_memory_freed_bytes": self.device_memory_freed_bytes,
-                "device_memory_before_restore_bytes": self.device_memory_before_restore_bytes,
-                "device_memory_after_restore_bytes": self.device_memory_after_restore_bytes,
-                "device_memory_restored_delta_bytes": self.device_memory_restored_delta_bytes,
-                "peak_device_memory_bytes": self.peak_device_memory_bytes,
-                "host_bytes_offloaded": self.host_bytes_offloaded,
-                "claims_throughput_speedup": False,
-            },
-            "timing_metrics": {
-                "d2h_offload_time_ms": self.d2h_offload_time_ms,
-                "h2d_restore_time_ms": self.h2d_restore_time_ms,
-                "total_transfer_overhead_ms": self.total_transfer_overhead_ms,
-                "full_step_time_ms": self.full_step_time_ms,
-            },
+            **{k: getattr(self, k) for k in top},
+            "memory_metrics": mem_dict,
+            "timing_metrics": {k: getattr(self, k) for k in timing},
             "semantics": {"memory_reduction_implies_speedup": False},
         }
 
@@ -513,6 +484,15 @@ class _TensorSlot:
     preserve_cpu_origin: bool = False
 
 
+@dataclass(frozen=True)
+class _AliasMember:
+    key: str
+    dtype: torch.dtype
+    shape: tuple[int, ...]
+    stride: tuple[int, ...]
+    storage_offset: int
+
+
 def _tensor_nbytes(tensor: torch.Tensor) -> int:
     return int(tensor.numel() * tensor.element_size())
 
@@ -521,9 +501,59 @@ def _tensor_sha256(tensor: torch.Tensor) -> str:
     snap = tensor.detach()
     if snap.device.type != "cpu":
         snap = snap.cpu()
+    nbytes = _tensor_nbytes(snap)
+    if nbytes == 0:
+        return hashlib.sha256(b"").hexdigest()
     if not snap.is_contiguous():
         snap = snap.contiguous()
-    return hashlib.sha256(bytes(snap.untyped_storage())).hexdigest()
+    start = int(snap.storage_offset()) * int(snap.element_size())
+    raw = torch.empty(0, dtype=torch.uint8, device="cpu").set_(
+        snap.untyped_storage(), start, (nbytes,), (1,)
+    )
+    try:
+        return hashlib.sha256(memoryview(raw.numpy())).hexdigest()
+    except RuntimeError:
+        return hashlib.sha256(bytes(snap.untyped_storage()[start : start + nbytes])).hexdigest()
+
+
+def _group_slots_by_storage(slots: list[_TensorSlot]) -> list[list[_TensorSlot]]:
+    groups: list[list[_TensorSlot]] = []
+    by_key: dict[tuple[str, int, int], list[_TensorSlot]] = {}
+    for slot in slots:
+        t = slot.get_tensor()
+        st = t.untyped_storage()
+        nbytes, ptr = int(st.nbytes()), int(st.data_ptr())
+        if nbytes > 0 and ptr != 0:
+            bucket = by_key.setdefault((str(t.device), ptr, nbytes), [])
+            if not bucket:
+                groups.append(bucket)
+            bucket.append(slot)
+        else:
+            groups.append([slot])
+    return groups
+
+
+def _transfer_shared_storage_group(
+    group: list[_TensorSlot],
+    transfer_fn: Callable[..., torch.Tensor],
+    target_device: DeviceSpec,
+    *,
+    pin_memory: bool,
+) -> tuple[dict[str, torch.Tensor], int]:
+    tensors = [(s.key, s.get_tensor()) for s in group]
+    ref = tensors[0][1]
+    st = ref.untyped_storage()
+    nbytes = int(st.nbytes())
+    raw = torch.empty(0, dtype=torch.uint8, device=ref.device).set_(st, 0, (nbytes,), (1,))
+    moved = transfer_fn(raw, target_device, pin_memory=pin_memory)
+    new_st = moved.untyped_storage()
+    views = {
+        k: torch.empty(0, dtype=t.dtype, device=moved.device).set_(
+            new_st, t.storage_offset(), t.size(), t.stride()
+        )
+        for k, t in tensors
+    }
+    return views, nbytes
 
 
 def _fingerprint_tensor(tensor: torch.Tensor, *, include_checksum: bool) -> _TensorFingerprint:
@@ -555,11 +585,10 @@ def _verify_fingerprint(
             f"got {_tensor_nbytes(tensor)}B"
         )
     if verify_checksum and expected.sha256 is not None:
-        actual_sha = _tensor_sha256(tensor)
-        if actual_sha != expected.sha256:
+        actual = _tensor_sha256(tensor)
+        if actual != expected.sha256:
             raise OffloadIntegrityError(
-                f"restored {label!r} checksum mismatch: expected {expected.sha256}, "
-                f"got {actual_sha}"
+                f"restored {label!r} checksum mismatch: expected {expected.sha256}, got {actual}"
             )
 
 
@@ -608,6 +637,14 @@ class TrainStateOffloadController:
             raise TypeError(f"model must be torch.nn.Module, got {type(model).__name__}")
         if not isinstance(config, ShardingOffloadConfig):
             raise TypeError(f"config must be ShardingOffloadConfig, got {type(config).__name__}")
+        if (engine_offload_parameters_hook is None) != (engine_restore_parameters_hook is None):
+            raise OffloadConfigError(
+                "engine_offload_parameters_hook and engine_restore_parameters_hook must be paired"
+            )
+        if (engine_offload_optimizer_hook is None) != (engine_restore_optimizer_hook is None):
+            raise OffloadConfigError(
+                "engine_offload_optimizer_hook and engine_restore_optimizer_hook must be paired"
+            )
         self.model = model
         self.config = config
         self.optimizer = optimizer
@@ -625,21 +662,18 @@ class TrainStateOffloadController:
             "parameters": {},
             "optimizer": {},
         }
+        self._tracked_opt_params: list[tuple[str, torch.Tensor]] = []
+        self._param_alias_groups: list[tuple[_AliasMember, ...]] = []
         self._quarantine_reason: Optional[str] = None
         self._accounting_history: list[OffloadAccountingRecord] = []
         self._step_counter = 0
         self._reset_step_acc()
 
     def _reset_step_acc(self) -> None:
-        self._step_mem_before_offload: Optional[int] = None
-        self._step_mem_after_offload: Optional[int] = None
-        self._step_mem_before_restore: Optional[int] = None
-        self._step_mem_after_restore: Optional[int] = None
-        self._step_peak_mem = 0
-        self._step_host_bytes_offloaded = 0
-        self._step_d2h_ms = 0.0
-        self._step_h2d_ms = 0.0
-        self._step_full_step_ms = 0.0
+        self._step_mem_before_offload = self._step_mem_after_offload = None
+        self._step_mem_before_restore = self._step_mem_after_restore = None
+        self._step_peak_mem = self._step_host_bytes_offloaded = 0
+        self._step_d2h_ms = self._step_h2d_ms = self._step_full_step_ms = 0.0
 
     @property
     def parameter_state(self) -> StateResidency:
@@ -680,25 +714,122 @@ class TrainStateOffloadController:
             self._step_peak_mem, self.runtime.max_memory_allocated(device), *samples
         )
 
-    def _parameter_slots(self) -> list[_TensorSlot]:
+    def _collect_parameter_slots(
+        self, *, discover_opt_aliases: bool = False
+    ) -> tuple[list[_TensorSlot], list[tuple[str, torch.Tensor]]]:
         slots: list[_TensorSlot] = []
-        for name, param in self.model.named_parameters(remove_duplicate=True):
+        model_ids: set[int] = set()
+        model_ptrs: set[int] = set()
+
+        def _add(pkey: str, gkey: str, param: torch.Tensor, record: bool) -> None:
+            if record:
+                for t in (param.data, param.grad):
+                    if t is not None and t.untyped_storage().nbytes() > 0:
+                        if ptr := int(t.untyped_storage().data_ptr()):
+                            model_ptrs.add(ptr)
             slots.append(
-                _TensorSlot(
-                    f"param:{name}",
-                    lambda p=param: p.data,
-                    lambda t, p=param: setattr(p, "data", t),
-                )
+                _TensorSlot(pkey, lambda p=param: p.data, lambda t, p=param: setattr(p, "data", t))
             )
             if param.grad is not None:
                 slots.append(
                     _TensorSlot(
-                        f"grad:{name}",
+                        gkey,
                         lambda p=param: p.grad,  # type: ignore[return-value]
                         lambda t, p=param: setattr(p, "grad", t),
                     )
                 )
-        return slots
+
+        for name, param in self.model.named_parameters(remove_duplicate=True):
+            model_ids.add(id(param))
+            _add(f"param:{name}", f"grad:{name}", param, True)
+        if discover_opt_aliases and self.optimizer is not None:
+            tracked: list[tuple[str, torch.Tensor]] = []
+            seen = set(model_ids)
+            for gi, group in enumerate(self.optimizer.param_groups):
+                for pi, param in enumerate(group.get("params", ())):
+                    if not isinstance(param, torch.Tensor) or id(param) in seen:
+                        continue
+                    seen.add(id(param))
+                    if any(
+                        t is not None
+                        and t.untyped_storage().nbytes() > 0
+                        and int(t.untyped_storage().data_ptr()) in model_ptrs
+                        for t in (param.data, param.grad)
+                    ):
+                        tracked.append((f"opt_param:{gi}:{pi}", param))
+        else:
+            tracked = [] if discover_opt_aliases else list(self._tracked_opt_params)
+        for key, param in tracked:
+            _add(key, key.replace("opt_param:", "opt_grad:", 1), param, False)
+        return slots, tracked
+
+    def _inspect_parameter_layout(
+        self, slots: list[_TensorSlot], *, has_engine_hook: bool
+    ) -> list[tuple[_AliasMember, ...]]:
+        alias_groups: list[tuple[_AliasMember, ...]] = []
+        for group in _group_slots_by_storage(slots):
+            tensors = [(s.key, s.get_tensor()) for s in group]
+            st_nbytes = int(tensors[0][1].untyped_storage().nbytes())
+            has_full = any(
+                t.storage_offset() == 0 and t.is_contiguous() and _tensor_nbytes(t) == st_nbytes
+                for _, t in tensors
+            )
+            has_slice = any(
+                t.storage_offset() != 0 or _tensor_nbytes(t) < st_nbytes for _, t in tensors
+            )
+            if (
+                not has_engine_hook
+                and self.config.strategy is not EngineShardingStrategy.NONE
+                and has_slice
+                and not has_full
+            ):
+                keys = ", ".join(k for k, _ in tensors)
+                raise OffloadStateError(
+                    f"refusing to offload slice/view parameter(s) [{keys}] into unowned backing "
+                    f"storage ({st_nbytes}B) under strategy={self.config.strategy.value!r} "
+                    "without paired engine hooks or a tracked full-buffer owner"
+                )
+            if len(group) > 1:
+                alias_groups.append(
+                    tuple(
+                        _AliasMember(
+                            k,
+                            t.dtype,
+                            tuple(int(d) for d in t.shape),
+                            tuple(int(s) for s in t.stride()),
+                            int(t.storage_offset()),
+                        )
+                        for k, t in tensors
+                    )
+                )
+        return alias_groups
+
+    def _verify_parameter_aliases(self, slots: Optional[list[_TensorSlot]] = None) -> None:
+        if not self._param_alias_groups:
+            return
+        resolved = self._collect_parameter_slots()[0] if slots is None else slots
+        slot_map = {s.key: s for s in resolved}
+        for group in self._param_alias_groups:
+            ptrs: set[int] = set()
+            for m in group:
+                slot = slot_map.get(m.key)
+                if slot is None:
+                    raise OffloadIntegrityError(f"shared-storage alias tensor {m.key!r} is missing")
+                t = slot.get_tensor()
+                st = t.untyped_storage()
+                if st.nbytes() == 0 or st.data_ptr() == 0:
+                    raise OffloadIntegrityError(f"alias tensor {m.key!r} has empty backing storage")
+                ptrs.add(int(st.data_ptr()))
+                if (
+                    t.dtype != m.dtype
+                    or tuple(int(d) for d in t.shape) != m.shape
+                    or tuple(int(s) for s in t.stride()) != m.stride
+                    or int(t.storage_offset()) != m.storage_offset
+                ):
+                    raise OffloadIntegrityError(f"alias view layout diverged for {m.key!r}")
+            if len(ptrs) != 1:
+                keys = ", ".join(m.key for m in group)
+                raise OffloadIntegrityError(f"shared backing storage broken across [{keys}]")
 
     def _optimizer_slots(self) -> list[_TensorSlot]:
         if self.optimizer is None:
@@ -731,9 +862,11 @@ class TrainStateOffloadController:
     ) -> dict[str, Any]:
         device, host = self.config.device_spec, self.config.host_device_spec
         mem_before = self.runtime.memory_allocated(device)
-        include_sha = self.config.verify_checksum_on_restore
         fingerprints = {
-            s.key: _fingerprint_tensor(s.get_tensor(), include_checksum=include_sha) for s in slots
+            s.key: _fingerprint_tensor(
+                s.get_tensor(), include_checksum=self.config.verify_checksum_on_restore
+            )
+            for s in slots
         }
         self._states[target] = StateResidency.TRANSITIONING
         t0 = time.perf_counter()
@@ -747,17 +880,25 @@ class TrainStateOffloadController:
                 host_bytes = sum(fp.nbytes for fp in fingerprints.values())
             else:
                 staged: dict[str, torch.Tensor] = {}
-                for slot in slots:
-                    tensor = slot.get_tensor()
-                    use_pin = self.config.pin_memory and (
-                        not slot.preserve_cpu_origin
-                        or tensor.device.type != "cpu"
+                for group in _group_slots_by_storage(slots):
+                    use_pin = self.config.pin_memory and any(
+                        not s.preserve_cpu_origin
+                        or s.get_tensor().device.type != "cpu"
                         or self.runtime.virtual_device_emulation
+                        for s in group
                     )
-                    staged[slot.key] = self.runtime.transfer_tensor(
-                        tensor, host, pin_memory=use_pin
-                    )
-                    host_bytes += _tensor_nbytes(staged[slot.key])
+                    if len(group) > 1:
+                        views, nbytes = _transfer_shared_storage_group(
+                            group, self.runtime.transfer_tensor, host, pin_memory=use_pin
+                        )
+                        staged.update(views)
+                        host_bytes += nbytes
+                    else:
+                        slot = group[0]
+                        staged[slot.key] = self.runtime.transfer_tensor(
+                            slot.get_tensor(), host, pin_memory=use_pin
+                        )
+                        host_bytes += _tensor_nbytes(staged[slot.key])
                 # Synchronize device stream BEFORE releasing device storage.
                 self._sync_if_required(device)
                 with torch.no_grad():
@@ -783,12 +924,9 @@ class TrainStateOffloadController:
         self._step_d2h_ms += elapsed_ms
         self._record_peak(device, mem_before, mem_after)
         return {
-            "state": self._states[target].value,
-            "tensor_count": len(fingerprints),
-            "host_bytes_offloaded": host_bytes,
-            "d2h_offload_time_ms": elapsed_ms,
-            "device_memory_before_bytes": mem_before,
-            "device_memory_after_bytes": mem_after,
+            "state": self._states[target].value, "tensor_count": len(fingerprints),
+            "host_bytes_offloaded": host_bytes, "d2h_offload_time_ms": elapsed_ms,
+            "device_memory_before_bytes": mem_before, "device_memory_after_bytes": mem_after,
         }
 
     def _restore_target(
@@ -815,21 +953,30 @@ class TrainStateOffloadController:
                 engine_hook(dest)
             else:
                 with torch.no_grad():
-                    for slot in slots:
-                        fp = expected[slot.key]
-                        keep_cpu = (
-                            slot.preserve_cpu_origin
-                            and fp.origin_device_type == "cpu"
+                    for group in _group_slots_by_storage(slots):
+                        keep_cpu = all(
+                            s.preserve_cpu_origin
+                            and expected[s.key].origin_device_type == "cpu"
                             and dest.type != "cpu"
                             and not self.runtime.virtual_device_emulation
+                            for s in group
                         )
                         tensor_dest = DeviceSpec("cpu") if keep_cpu else dest
-                        slot.set_tensor(
-                            self.runtime.transfer_tensor(
-                                slot.get_tensor(), tensor_dest, pin_memory=False
+                        if len(group) > 1:
+                            views, _ = _transfer_shared_storage_group(
+                                group, self.runtime.transfer_tensor, tensor_dest, pin_memory=False
                             )
-                        )
-                        mutated_count += 1
+                            for slot in group:
+                                slot.set_tensor(views[slot.key])
+                                mutated_count += 1
+                        else:
+                            slot = group[0]
+                            slot.set_tensor(
+                                self.runtime.transfer_tensor(
+                                    slot.get_tensor(), tensor_dest, pin_memory=False
+                                )
+                            )
+                            mutated_count += 1
             # Synchronize device stream AFTER restore before verification/compute.
             self._sync_if_required(dest)
             for slot in slots:
@@ -839,6 +986,8 @@ class TrainStateOffloadController:
                     expected[slot.key],
                     verify_checksum=self.config.verify_checksum_on_restore,
                 )
+            if target == "parameters":
+                self._verify_parameter_aliases(slots)
         except Exception as exc:
             if mutated_count > 0 or isinstance(exc, OffloadIntegrityError):
                 self._quarantine(target, f"restore failed: {exc}")
@@ -854,12 +1003,16 @@ class TrainStateOffloadController:
         self._step_h2d_ms += elapsed_ms
         self._record_peak(dest, mem_before, mem_after)
         return {
-            "state": self._states[target].value,
-            "tensor_count": len(slots),
+            "state": self._states[target].value, "tensor_count": len(slots),
             "h2d_restore_time_ms": elapsed_ms,
-            "device_memory_before_bytes": mem_before,
-            "device_memory_after_bytes": mem_after,
+            "device_memory_before_bytes": mem_before, "device_memory_after_bytes": mem_after,
         }
+
+    def _require_state(self, target: str, expected: StateResidency, verb: str) -> None:
+        if self._states[target] is not expected:
+            raise OffloadStateError(
+                f"cannot {verb} {target} from state {self._states[target].value!r}"
+            )
 
     def offload_parameters(self) -> dict[str, Any]:
         """Offload model parameters from training device to host memory."""
@@ -868,32 +1021,25 @@ class TrainStateOffloadController:
             raise OffloadStateError(
                 f"parameter offload is disabled by scope={self.config.scope.value!r}"
             )
-        if self.parameter_state is not StateResidency.RESIDENT_DEVICE:
-            raise OffloadStateError(
-                f"cannot offload parameters from state {self.parameter_state.value!r}"
-            )
-        hook = (
-            (lambda: self._engine_offload_parameters_hook(self.model))  # type: ignore[misc]
-            if self._engine_offload_parameters_hook is not None
-            else None
-        )
-        return self._offload_target("parameters", self._parameter_slots(), hook)
+        self._require_state("parameters", StateResidency.RESIDENT_DEVICE, "offload")
+        fn = self._engine_offload_parameters_hook
+        hook = (lambda: fn(self.model)) if fn is not None else None
+        slots, tracked_opt_params = self._collect_parameter_slots(discover_opt_aliases=True)
+        alias_groups = self._inspect_parameter_layout(slots, has_engine_hook=hook is not None)
+        result = self._offload_target("parameters", slots, hook)
+        self._tracked_opt_params, self._param_alias_groups = tracked_opt_params, alias_groups
+        return result
 
     def restore_parameters(
         self, device: Optional[DeviceSpec | torch.device | str] = None
     ) -> dict[str, Any]:
         """Restore offloaded model parameters back to the training device."""
         self._check_not_quarantined()
-        if self.parameter_state is not StateResidency.OFFLOADED_HOST:
-            raise OffloadStateError(
-                f"cannot restore parameters from state {self.parameter_state.value!r}"
-            )
-        hook = (
-            (lambda d: self._engine_restore_parameters_hook(self.model, d))  # type: ignore[misc]
-            if self._engine_restore_parameters_hook is not None
-            else None
-        )
-        return self._restore_target("parameters", self._parameter_slots(), device, hook)
+        self._require_state("parameters", StateResidency.OFFLOADED_HOST, "restore")
+        fn = self._engine_restore_parameters_hook
+        hook = (lambda d: fn(self.model, d)) if fn is not None else None
+        slots, _ = self._collect_parameter_slots()
+        return self._restore_target("parameters", slots, device, hook)
 
     def offload_optimizer(self) -> dict[str, Any]:
         """Offload optimizer state tensors from training device to host memory."""
@@ -904,16 +1050,9 @@ class TrainStateOffloadController:
             )
         if self.optimizer is None:
             raise OffloadStateError("cannot offload optimizer: no optimizer attached")
-        if self.optimizer_state is not StateResidency.RESIDENT_DEVICE:
-            raise OffloadStateError(
-                f"cannot offload optimizer from state {self.optimizer_state.value!r}"
-            )
-        opt = self.optimizer
-        hook = (
-            (lambda: self._engine_offload_optimizer_hook(opt))  # type: ignore[misc]
-            if self._engine_offload_optimizer_hook is not None
-            else None
-        )
+        self._require_state("optimizer", StateResidency.RESIDENT_DEVICE, "offload")
+        opt, fn = self.optimizer, self._engine_offload_optimizer_hook
+        hook = (lambda: fn(opt)) if fn is not None else None
         return self._offload_target("optimizer", self._optimizer_slots(), hook)
 
     def restore_optimizer(
@@ -923,16 +1062,9 @@ class TrainStateOffloadController:
         self._check_not_quarantined()
         if self.optimizer is None:
             raise OffloadStateError("cannot restore optimizer: no optimizer attached")
-        if self.optimizer_state is not StateResidency.OFFLOADED_HOST:
-            raise OffloadStateError(
-                f"cannot restore optimizer from state {self.optimizer_state.value!r}"
-            )
-        opt = self.optimizer
-        hook = (
-            (lambda d: self._engine_restore_optimizer_hook(opt, d))  # type: ignore[misc]
-            if self._engine_restore_optimizer_hook is not None
-            else None
-        )
+        self._require_state("optimizer", StateResidency.OFFLOADED_HOST, "restore")
+        opt, fn = self.optimizer, self._engine_restore_optimizer_hook
+        hook = (lambda d: fn(opt, d)) if fn is not None else None
         return self._restore_target("optimizer", self._optimizer_slots(), device, hook)
 
     def release_transient_buffers(
@@ -947,10 +1079,8 @@ class TrainStateOffloadController:
         mem_after = self.runtime.memory_allocated(target)
         self._record_peak(target, mem_before, mem_after)
         return {
-            "device": str(target),
-            "synchronized": self.config.require_stream_sync,
-            "device_memory_before_bytes": mem_before,
-            "device_memory_after_bytes": mem_after,
+            "device": str(target), "synchronized": self.config.require_stream_sync,
+            "device_memory_before_bytes": mem_before, "device_memory_after_bytes": mem_after,
             "freed_bytes": mem_before - mem_after,
         }
 
@@ -982,6 +1112,12 @@ class TrainStateOffloadController:
                         f"gradient for {name!r} resides on {param.grad.device}, "
                         f"expected {expected_type}"
                     )
+            for key, param in self._tracked_opt_params:
+                if param.device.type != expected_type:
+                    raise OffloadStateError(
+                        f"parameter {key!r} resides on {param.device}, expected {expected_type}"
+                    )
+        self._verify_parameter_aliases()
 
     def guarded_step(self, step_fn: Optional[Callable[[], _T]] = None) -> _T:
         """Execute a training or optimizer step only when all required states are resident."""
@@ -1026,22 +1162,14 @@ class TrainStateOffloadController:
             cur,
         )
         record = OffloadAccountingRecord(
-            rank=self.config.rank,
-            world_size=self.config.world_size,
-            step_index=resolved,
-            sharding_strategy=self.config.strategy.value,
-            offload_scope=self.config.scope.value,
-            engine_mechanism=self.config.engine_mechanism,
-            device=self.config.device,
+            rank=self.config.rank, world_size=self.config.world_size, step_index=resolved,
+            sharding_strategy=self.config.strategy.value, offload_scope=self.config.scope.value,
+            engine_mechanism=self.config.engine_mechanism, device=self.config.device,
             hardware_executed=self.runtime.is_hardware_executed(dev),
-            device_memory_before_offload_bytes=b_off,
-            device_memory_after_offload_bytes=a_off,
-            device_memory_before_restore_bytes=b_res,
-            device_memory_after_restore_bytes=a_res,
-            peak_device_memory_bytes=peak,
-            host_bytes_offloaded=self._step_host_bytes_offloaded,
-            d2h_offload_time_ms=self._step_d2h_ms,
-            h2d_restore_time_ms=self._step_h2d_ms,
+            device_memory_before_offload_bytes=b_off, device_memory_after_offload_bytes=a_off,
+            device_memory_before_restore_bytes=b_res, device_memory_after_restore_bytes=a_res,
+            peak_device_memory_bytes=peak, host_bytes_offloaded=self._step_host_bytes_offloaded,
+            d2h_offload_time_ms=self._step_d2h_ms, h2d_restore_time_ms=self._step_h2d_ms,
             full_step_time_ms=self._step_full_step_ms,
         )
         self._accounting_history.append(record)
@@ -1121,23 +1249,20 @@ class TrainStateOffloadController:
         )
         manifest_metadata = dict(metadata or {})
         layout = {
-            "kind": "full-state",
-            "world_size": self.config.world_size,
-            "rank": self.config.rank,
-            "tensor_parallel_size": 1,
-            "data_parallel_size": self.config.data_parallel_size,
+            "kind": "full-state", "world_size": self.config.world_size, "rank": self.config.rank,
+            "tensor_parallel_size": 1, "data_parallel_size": self.config.data_parallel_size,
             "zero_stage": self.config.zero_stage,
         }
         if isinstance(manifest_metadata.get("layout"), Mapping):
             layout.update(dict(manifest_metadata["layout"]))
         manifest_metadata["layout"] = layout
+        export_method = (
+            "engine_gather_hook"
+            if self._gather_full_parameters_hook is not None
+            else "model_state_dict"
+        )
         manifest_metadata["sharding_offload"] = {
-            **self.config.provenance,
-            "export_method": (
-                "engine_gather_hook"
-                if self._gather_full_parameters_hook is not None
-                else "model_state_dict"
-            ),
+            **self.config.provenance, "export_method": export_method,
             "tensor_count": len(snapshot),
             "parameter_state_after_export": self.parameter_state.value,
             "optimizer_state_after_export": self.optimizer_state.value,
@@ -1163,10 +1288,8 @@ def build_deepspeed_offload_controller(
     """Build a controller wired to DeepSpeed ZeRO stage 0/1/2/3."""
     stage = _require_strict_int(zero_stage, "zero_stage", min_value=0)
     by_stage = (
-        EngineShardingStrategy.NONE,
-        EngineShardingStrategy.DEEPSPEED_ZERO1,
-        EngineShardingStrategy.DEEPSPEED_ZERO2,
-        EngineShardingStrategy.DEEPSPEED_ZERO3,
+        EngineShardingStrategy.NONE, EngineShardingStrategy.DEEPSPEED_ZERO1,
+        EngineShardingStrategy.DEEPSPEED_ZERO2, EngineShardingStrategy.DEEPSPEED_ZERO3,
     )
     if stage >= len(by_stage):
         raise OffloadConfigError(f"unsupported DeepSpeed zero_stage: {stage}; expected 0..3")
