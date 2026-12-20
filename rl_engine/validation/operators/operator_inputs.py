@@ -39,6 +39,7 @@ def make_operator_inputs(
         "rope": _make_rope_inputs,
         "silu": _make_silu_inputs,
         "swiglu": _make_swiglu_inputs,
+        "softcapped_selected_logprob": _make_softcapped_selected_logprob_inputs,
         "final_logit_softcap": _make_final_logit_softcap_inputs,
         "embedding": _make_embedding_inputs,
         "scaled_token_embedding": _make_scaled_token_embedding_inputs,
@@ -71,6 +72,7 @@ def operator_shape_name(op_name: str, args: argparse.Namespace) -> str:
         "rope": f"{batch}x{DEFAULT_N_HEADS}x{seq}x{DEFAULT_HEAD_DIM}",
         "silu": f"{batch}x{seq}x{DEFAULT_INTERMEDIATE}",
         "swiglu": f"{batch}x{seq}x{DEFAULT_INTERMEDIATE}",
+        "softcapped_selected_logprob": f"{batch * seq}x{vocab}",
         "final_logit_softcap": f"{batch}x{seq}x{vocab}",
         "embedding": f"{batch}x{seq}x{vocab}x{_normalized_dim(args)}",
         "scaled_token_embedding": f"{batch}x{seq}x{vocab}x{_normalized_dim(args)}",
@@ -283,6 +285,19 @@ def _make_swiglu_inputs(
     return {
         "gate": _floating_tensor((batch, seq, DEFAULT_INTERMEDIATE), args, dtype, device, 0),
         "up": _floating_tensor((batch, seq, DEFAULT_INTERMEDIATE), args, dtype, device, 1),
+    }
+
+
+def _make_softcapped_selected_logprob_inputs(
+    args: argparse.Namespace, dtype: torch.dtype, device: torch.device
+) -> dict[str, Any]:
+    batch, seq = _batch_seq(args)
+    vocab = _arg_int(args, "vocab", DEFAULT_VOCAB)
+    n_rows = batch * seq
+    return {
+        "logits": _floating_tensor((n_rows, vocab), args, dtype, device, 0),
+        "token_ids": _token_ids((n_rows,), vocab, args, device),
+        "softcap": 30.0,  # This validation case explicitly uses Gemma's softcap.
     }
 
 
