@@ -4,11 +4,14 @@
 
 Import ``ordered`` from ``rl_engine.reference.reduction``. To compare the two
 backends, prepare the same values, dtype and padding, then pass the same axis
-and ordering. Omitting the ordering selects ``COLUMN_FOLD_256``.
+and ordering. Omitting the ordering selects ``INNER_TREE``.
 """
+
+from collections.abc import Callable
 
 from torch import Tensor
 
+from rl_engine.contracts.operators.ordered_reduction import DEFAULT_ORDERING
 from rl_engine.reference.reduction import ReductionOrdering
 from rl_engine.reference.reduction.order.column_fold_256 import _column_fold_256
 from rl_engine.reference.reduction.order.combiners import Combine, add, mul
@@ -17,18 +20,21 @@ from rl_engine.reference.reduction.order.left_fold import _left_fold
 
 __all__ = ["ReductionOrdering", "add", "mul", "reduce", "sum"]
 
-_IMPLEMENTATIONS = {
+_IMPLEMENTATIONS: dict[
+    ReductionOrdering | None, Callable[[Tensor, int | None, Combine], Tensor]
+] = {
     ReductionOrdering.COLUMN_FOLD_256: _column_fold_256,
     ReductionOrdering.LEFT_FOLD: _left_fold,
     ReductionOrdering.INNER_TREE: _inner_tree,
 }
+_IMPLEMENTATIONS[None] = _IMPLEMENTATIONS[DEFAULT_ORDERING]
 
 
 def reduce(
     input: Tensor,
     axis: int | None,
     combine_fn: Combine,
-    reduction_ordering: ReductionOrdering | None = None,
+    reduction_ordering: ReductionOrdering | None = DEFAULT_ORDERING,
 ) -> Tensor:
     """Reduce a prepared tensor along one axis with a pure elementwise binary callable.
 
@@ -44,8 +50,7 @@ def reduce(
     Triton, supply equivalent arithmetic on the same prepared values and pass the
     same ``ReductionOrdering`` member, or ``None`` for the shared default.
     """
-    order = ReductionOrdering.COLUMN_FOLD_256 if reduction_ordering is None else reduction_ordering
-    implementation = _IMPLEMENTATIONS.get(order)
+    implementation = _IMPLEMENTATIONS.get(reduction_ordering)
     if implementation is None:
         raise ValueError("unknown reduction_ordering")
     return implementation(input, axis, combine_fn)
@@ -54,7 +59,7 @@ def reduce(
 def sum(
     input: Tensor,
     axis: int | None = None,
-    reduction_ordering: ReductionOrdering | None = None,
+    reduction_ordering: ReductionOrdering | None = DEFAULT_ORDERING,
 ) -> Tensor:
     """Sum a prepared tile using ``reduce(input, axis, add, reduction_ordering)``.
 

@@ -7,7 +7,7 @@ scope and call its helpers inside ``@triton.jit``. The caller prepares the tile,
 including its dtype and masked lanes. Every lane participates. A caller
 splitting a row across programs also merges their partial results.
 
-Omitting the ordering selects ``COLUMN_FOLD_256``.
+Omitting the ordering selects ``INNER_TREE``.
 """
 
 import builtins
@@ -20,9 +20,12 @@ from rl_engine.backends.shared.triton.reduction.order.column_fold_256 import _co
 from rl_engine.backends.shared.triton.reduction.order.combiners import add, mul
 from rl_engine.backends.shared.triton.reduction.order.inner_tree import _inner_tree
 from rl_engine.backends.shared.triton.reduction.order.left_fold import _left_fold
-from rl_engine.contracts.operators import ordered_reduction as contract
+from rl_engine.contracts.operators.ordered_reduction import DEFAULT_ORDERING
 
 __all__ = ["ReductionOrdering", "add", "mul", "reduce", "sum"]
+
+# Triton 3.4 needs a constexpr default for enum arguments in nested JIT calls.
+_DEFAULT_ORDERING = tl.constexpr(DEFAULT_ORDERING)  # type: ignore[operator]
 
 
 @triton.jit
@@ -30,7 +33,7 @@ def reduce(
     input,
     axis: tl.constexpr,
     combine_fn: tl.constexpr,
-    reduction_ordering: tl.constexpr = None,
+    reduction_ordering: tl.constexpr = _DEFAULT_ORDERING,
 ):
     """Reduce a prepared ``tl.tensor`` along one axis with a binary operation.
 
@@ -48,18 +51,14 @@ def reduce(
     ``ordered.reduce(tile, -1, ordered.mul, ORDER)`` gives one product per row
     of a two-dimensional tile. An unknown ordering triggers a static assertion.
     """
-    order: tl.constexpr = (
-        contract.ReductionOrdering.COLUMN_FOLD_256
-        if reduction_ordering is None
-        else reduction_ordering
-    )
-    # Referencing each JIT function here lets Triton track changes to its implementation.
-    implementations: tl.constexpr = builtins.dict()
-    implementations.setdefault(contract.ReductionOrdering.COLUMN_FOLD_256, _column_fold_256)
-    implementations.setdefault(contract.ReductionOrdering.LEFT_FOLD, _left_fold)
-    implementations.setdefault(contract.ReductionOrdering.INNER_TREE, _inner_tree)
-    # Look up the enum itself. Triton 3.4's constexpr wrapper is unhashable.
-    implementation: tl.constexpr = implementations.get(tl.constexpr(order).value)
+    # An explicit None bypasses the parameter default.
+    order: tl.constexpr = _DEFAULT_ORDERING if reduction_ordering is None else reduction_ordering
+    # Keep the JIT functions visible here so changes invalidate the caller's cache.
+    implementation: tl.constexpr = builtins.dict(
+        COLUMN_FOLD_256=_column_fold_256,
+        LEFT_FOLD=_left_fold,
+        INNER_TREE=_inner_tree,
+    ).get(order.value)
     tl.static_assert(implementation is not None, "unknown reduction_ordering")
     return implementation(input, axis, combine_fn)
 
@@ -68,7 +67,7 @@ def reduce(
 def sum(
     input,
     axis: tl.constexpr = None,
-    reduction_ordering: tl.constexpr = None,
+    reduction_ordering: tl.constexpr = _DEFAULT_ORDERING,
 ):
     """Sum a prepared tile using ``reduce(input, axis, add, reduction_ordering)``.
 

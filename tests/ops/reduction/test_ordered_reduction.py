@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""Check the public signatures and run each registered PyTorch ordering on CPU.
-
-The signature tests run with an empty registry. Registering a
-strategy enables the row, cancellation and combiner cases through ``order``.
-"""
+"""Check the public signatures and run each registered PyTorch ordering on CPU."""
 
 import ast
 from importlib.resources import files
@@ -22,8 +18,8 @@ pytestmark = pytest.mark.unit
 _PUBLIC_SIGNATURES = {
     "add": "(left, right)",
     "mul": "(left, right)",
-    "sum": "(input, axis=None, reduction_ordering=None)",
-    "reduce": "(input, axis, combine_fn, reduction_ordering=None)",
+    "sum": "(input, axis=None, reduction_ordering={ordering})",
+    "reduce": "(input, axis, combine_fn, reduction_ordering={ordering})",
 }
 
 
@@ -37,7 +33,7 @@ def _call_signature(fn):
 def test_public_signatures(name, expected):
     """Check the eager callable and the Triton source declaration on any CPU installation."""
     fn = getattr(ordered, name)
-    assert _call_signature(fn) == expected
+    assert _call_signature(fn) == expected.format(ordering=repr(ReductionOrdering.INNER_TREE))
     if name in ("sum", "reduce"):
         assert signature(fn).parameters["reduction_ordering"].annotation == ReductionOrdering | None
         filename = "ordered.py"
@@ -57,17 +53,22 @@ def test_public_signatures(name, expected):
     for param in ast.walk(args):
         if isinstance(param, ast.arg):
             param.annotation = None
-    assert f"({ast.unparse(args)})" == expected
+    assert f"({ast.unparse(args)})" == expected.format(ordering="_DEFAULT_ORDERING")
 
 
 @pytest.mark.parametrize(("name", "expected"), _PUBLIC_SIGNATURES.items())
 def test_triton_jit_signatures(name, expected):
     """Check the callable wrapped by Triton's JIT when the package is installed."""
     pytest.importorskip("triton.runtime.jit", reason="Inspecting the JIT wrapper requires Triton")
+    import triton.language as tl
+
     from rl_engine.backends.shared.triton.reduction import ordered as triton_ordered
 
     assert ordered.ReductionOrdering is triton_ordered.ReductionOrdering is ReductionOrdering
-    assert _call_signature(getattr(triton_ordered, name).fn) == expected
+    default = tl.constexpr(ReductionOrdering.INNER_TREE)
+    assert _call_signature(getattr(triton_ordered, name).fn) == expected.format(
+        ordering=repr(default)
+    )
 
 
 @pytest.mark.parametrize("axis", [None, -3, -2, -1, 0, 1, 2])
@@ -213,10 +214,19 @@ def test_single_leaf_preserves_bits(order, bits):
     combine.assert_not_called()
 
 
-def test_default_still_selects_column_fold():
-    x = torch.tensor([1e8, 1, -1e8, 1], dtype=torch.float32)
-    assert ordered.sum(x).item() == 2.0
-    assert ordered.sum(x, reduction_ordering=ReductionOrdering.INNER_TREE).item() == 0.0
+@pytest.mark.parametrize(("dtype", "magnitude"), [(torch.float32, 1e8), (torch.bfloat16, 1024)])
+def test_default_ordering(dtype, magnitude):
+    """An omitted ordering and None must select the same tree for both entry points."""
+    x = torch.tensor([[magnitude, 1, -magnitude, 1], [-0.0] * 4], dtype=dtype)
+    expected = x.new_tensor([0.0, -0.0])
+    for kwargs in (
+        {},
+        {"reduction_ordering": None},
+        {"reduction_ordering": ReductionOrdering.INNER_TREE},
+    ):
+        for result in (ordered.sum(x, 1, **kwargs), ordered.reduce(x, 1, torch.add, **kwargs)):
+            assert result.dtype == dtype and result.shape == expected.shape
+            assert torch.equal(result.view(torch.uint8), expected.view(torch.uint8))
 
 
 def test_inner_tree_caller_padding_signed_zero():

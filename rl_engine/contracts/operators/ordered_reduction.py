@@ -20,3 +20,7 @@ class ReductionOrdering(str, Enum):
     COLUMN_FOLD_256 = "COLUMN_FOLD_256"
     LEFT_FOLD = "LEFT_FOLD"
     INNER_TREE = "INNER_TREE"
+
+
+# Both backends use the same tree for an omitted ordering and an explicit None.
+DEFAULT_ORDERING = ReductionOrdering.INNER_TREE

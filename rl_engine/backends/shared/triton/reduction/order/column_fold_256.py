@@ -5,6 +5,8 @@
 import triton
 import triton.language as tl
 
+from rl_engine.backends.shared.triton.reduction.order._common import _combine_pairs
+
 
 @triton.jit
 def _fold_columns(rows, combine_fn: tl.constexpr):
@@ -27,8 +29,7 @@ def _fold_columns(rows, combine_fn: tl.constexpr):
     for stage in tl.static_range(8):
         if COLS > (128 >> stage):
             halves = tl.reshape(columns, (ROWS, 2, columns.shape[1] // 2))
-            left, right = tl.split(tl.permute(halves, (0, 2, 1)))
-            columns = combine_fn(left, right)
+            columns = _combine_pairs(halves, 1, combine_fn)
     return tl.reshape(columns, (ROWS,))
 
 

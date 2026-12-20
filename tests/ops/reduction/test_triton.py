@@ -50,6 +50,17 @@ if torch.cuda.is_available():
         tl.store(out + 3, ordered.sum(row, reduction_ordering=inner))
 
     @triton.jit
+    def _default_order(x, out, ORDER: tl.constexpr):
+        """Compare omitted, None and explicit orderings in the same compiled caller."""
+        row = tl.load(x + tl.arange(0, 4))
+        tl.store(out, ordered.sum(row))
+        tl.store(out + 1, ordered.sum(row, reduction_ordering=None))
+        tl.store(out + 2, ordered.sum(row, reduction_ordering=ORDER))
+        tl.store(out + 3, ordered.reduce(row, 0, _custom_add))
+        tl.store(out + 4, ordered.reduce(row, 0, _custom_add, None))
+        tl.store(out + 5, ordered.reduce(row, 0, _custom_add, ORDER))
+
+    @triton.jit
     def _single_leaf(x, out, ORDER: tl.constexpr):
         """Compare three combiners on the same scalar."""
         leaf = tl.load(x)
@@ -159,8 +170,43 @@ def test_inner_tree_caller_padding_signed_zero():
     assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("width", [4096, 32768])
+def test_long_strided_row(order, dtype, width):
+    """Exercise long stride-two rows up to the largest benchmark width."""
+    x = torch.randn((1, 2 * width), generator=torch.Generator().manual_seed(41)).to("cuda", dtype)
+    row = x[:, ::2]
+    actual = triton_rows(row, reduction_ordering=order)
+    expected = torch_ordered.sum(row, -1, order)
+    assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+
+
+@pytest.mark.parametrize("stride", [1, 2])
+def test_left_fold_carries_across_chunks(stride):
+    """Independent reductions of the two halves would return zero instead of one."""
+    order = torch_ordered.ReductionOrdering.LEFT_FOLD
+    x = torch.zeros((1, 32768 * stride), device="cuda", dtype=torch.float32)[:, ::stride]
+    x[0, 0] = 1e8
+    x[0, 16384] = -1e8
+    x[0, 16385] = 1
+    actual = triton_rows(x, reduction_ordering=order)
+    assert actual.item() == 1.0
+
+
+@pytest.mark.parametrize(("dtype", "magnitude"), [(torch.float32, 1e8), (torch.bfloat16, 1024)])
+def test_default_ordering(dtype, magnitude):
+    """Check a tree-sensitive sum and the sign of a zero result against PyTorch."""
+    order = torch_ordered.ReductionOrdering.INNER_TREE
+    for values in ([magnitude, 1, -magnitude, 1], [-0.0] * 4):
+        x = torch.tensor(values, device="cuda", dtype=dtype)
+        actual = x.new_empty(6)
+        _default_order[(1,)](x, actual, order, enable_fp_fusion=False)
+        expected = torch_ordered.sum(x, reduction_ordering=order).repeat(6)
+        assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+
+
 def test_orderings_share_one_kernel():
-    """The default retains the column fold with both alternative strategies registered."""
+    """The default matches the adjacent-pair tree alongside both alternative strategies."""
     x = torch.tensor([1e8, 1, -1e8, 1], device="cuda")
     actual = x.new_empty(4)
     _all_orders[(1,)](x, actual, enable_fp_fusion=False)
@@ -173,7 +219,7 @@ def test_orderings_share_one_kernel():
             torch_ordered.sum(x, reduction_ordering=order.INNER_TREE),
         )
     )
-    assert expected.tolist() == [2.0, 2.0, 1.0, 0.0]
+    assert expected.tolist() == [0.0, 2.0, 1.0, 0.0]
     assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
 
 

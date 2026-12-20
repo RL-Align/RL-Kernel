@@ -5,25 +5,15 @@
 import triton
 import triton.language as tl
 
+from rl_engine.backends.shared.triton.reduction.order._common import _combine_pairs
+
 
 @triton.jit
 def _combine_adjacent(values, axis: tl.constexpr, combine_fn: tl.constexpr):
+    """Pair even and odd coordinates along the selected axis."""
     half: tl.constexpr = values.shape[axis] // 2
-    if axis == len(values.shape) - 1:
-        pairs = tl.reshape(values, values.shape[:-1] + (half, 2))
-        left, right = tl.split(pairs)
-        return combine_fn(left, right)
-
-    indices = tl.arange(0, half) * 2
-    for dimension in tl.static_range(0, len(values.shape)):
-        if dimension != axis:
-            indices = tl.expand_dims(indices, dimension)
-    pair_shape: tl.constexpr = (
-        values.shape[:axis] + indices.shape[axis : axis + 1] + values.shape[axis + 1 :]
-    )
-    left = tl.gather(values, tl.broadcast_to(indices, pair_shape), axis)
-    right = tl.gather(values, tl.broadcast_to(indices + 1, pair_shape), axis)
-    return combine_fn(left, right)
+    pair_shape: tl.constexpr = values.shape[:axis] + (half, 2) + values.shape[axis + 1 :]
+    return _combine_pairs(tl.reshape(values, pair_shape), axis + 1, combine_fn)
 
 
 @triton.jit
