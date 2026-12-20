@@ -3180,6 +3180,9 @@ _ACTUAL_SPLIT_PLAN_KEYS = frozenset(
         "split_kv_fallback_reason",
     }
 )
+_SPLIT_PLAN_REQUESTED_KEYS = frozenset(
+    {"requested_split_kv_policy", "requested_split_kv_size"}
+)
 _SPLIT_PLAN_LIST_KEYS = frozenset({"actual_split_kv_plans", "strict_core_row_plans"})
 _SPLIT_PLAN_SET_KEYS = frozenset(
     {"actual_split_kv_plan_set", "split_kv_runtime_plan_set", "split_kv_plan_set"}
@@ -3325,10 +3328,12 @@ def _validate_normalized_split_plan(
         raise ValueError(f"{path} active split plan evidence requires boundaries")
 
 
+def _split_plan_key_tail(raw_key: str) -> str:
+    return raw_key.rsplit(".", 1)[-1].strip().lower()
+
+
 def _split_plan_raw_field_key(raw_key: str) -> str | None:
-    if raw_key in _SPLIT_PLAN_FIELD_MAP:
-        return raw_key
-    tail = raw_key.rsplit(".", 1)[-1]
+    tail = _split_plan_key_tail(raw_key)
     if tail in _SPLIT_PLAN_FIELD_MAP:
         return tail
     return None
@@ -3338,6 +3343,7 @@ def _extract_source_split_plans(provenance: Mapping[str, Any]) -> list[dict[str,
     plans: list[dict[str, Any]] = []
     seen: set[str] = set()
     boundary_digests: list[tuple[str, Any]] = []
+    requested_observations: list[tuple[str, str, Any]] = []
 
     def add_plan(plan: dict[str, Any]) -> None:
         key = canonical_json(plan)
@@ -3369,32 +3375,23 @@ def _extract_source_split_plans(provenance: Mapping[str, Any]) -> list[dict[str,
             for raw_key in list(value):
                 if not isinstance(raw_key, str):
                     continue
-                tail = raw_key if raw_key in _SPLIT_PLAN_SET_KEYS else raw_key.rsplit(".", 1)[-1]
+                tail = _split_plan_key_tail(raw_key)
                 if tail in _SPLIT_PLAN_SET_KEYS and value[raw_key] is not None:
                     raise ValueError(
                         f"split plan set evidence at {path}.{raw_key} is unsupported in strict mode"
                     )
-                digest_tail = (
-                    raw_key
-                    if raw_key in _SPLIT_PLAN_DIGEST_KEYS
-                    else raw_key.rsplit(".", 1)[-1]
-                )
-                if digest_tail in _SPLIT_PLAN_DIGEST_KEYS and value[raw_key] is not None:
+                if tail in _SPLIT_PLAN_DIGEST_KEYS and value[raw_key] is not None:
                     raise ValueError(
                         f"unverified split plan digest evidence at {path}.{raw_key} "
                         "is unsupported in strict mode"
                     )
-                if (
-                    raw_key == "actual_split_boundaries_sha256"
-                    or raw_key.rsplit(".", 1)[-1] == "actual_split_boundaries_sha256"
-                ) and value[raw_key] is not None:
+                if tail == "actual_split_boundaries_sha256" and value[raw_key] is not None:
                     boundary_digests.append((f"{path}.{raw_key}", value[raw_key]))
             list_matches: list[tuple[str, list[Any] | tuple[Any, ...]]] = []
             for raw_key, raw_list in value.items():
                 if not isinstance(raw_key, str) or raw_list is None:
                     continue
-                tail = raw_key if raw_key in _SPLIT_PLAN_LIST_KEYS else raw_key.rsplit(".", 1)[-1]
-                if tail not in _SPLIT_PLAN_LIST_KEYS:
+                if _split_plan_key_tail(raw_key) not in _SPLIT_PLAN_LIST_KEYS:
                     continue
                 if not isinstance(raw_list, (list, tuple)):
                     raise ValueError(f"{path}.{raw_key} must be a list or tuple")
@@ -3415,16 +3412,14 @@ def _extract_source_split_plans(provenance: Mapping[str, Any]) -> list[dict[str,
             if list_matches:
                 active_list_key, active_list = list_matches[0]
             local_fields = normalized_fields(value, path)
+            for key, item in local_fields.items():
+                if key in _SPLIT_PLAN_REQUESTED_KEYS:
+                    requested_observations.append((path, key, item))
             combined = dict(inherited) if inherited else {}
             for key, item in local_fields.items():
                 if key in combined and combined[key] != item:
                     raise ValueError(f"conflicting split plan summary at {path}.{key}")
                 combined[key] = item
-            field_raw_keys = {
-                raw_key
-                for raw_key in value
-                if isinstance(raw_key, str) and _split_plan_raw_field_key(raw_key) is not None
-            }
             inherited_children = combined if combined else None
             if active_list is not None and len(active_list) == 1:
                 visit(
@@ -3434,7 +3429,7 @@ def _extract_source_split_plans(provenance: Mapping[str, Any]) -> list[dict[str,
                     list_entry=True,
                 )
                 for raw_key in sorted(value):
-                    if raw_key == active_list_key or raw_key in field_raw_keys:
+                    if raw_key == active_list_key:
                         continue
                     visit(
                         value[raw_key],
@@ -3449,8 +3444,6 @@ def _extract_source_split_plans(provenance: Mapping[str, Any]) -> list[dict[str,
             ):
                 add_plan(_validate_split_plan_mapping(combined, path))
             for raw_key in sorted(value):
-                if raw_key in field_raw_keys:
-                    continue
                 visit(
                     value[raw_key],
                     f"{path}.{raw_key}",
@@ -3477,8 +3470,41 @@ def _extract_source_split_plans(provenance: Mapping[str, Any]) -> list[dict[str,
                     f"unverified split boundary digest evidence at {digest_path} "
                     "is unsupported in strict mode"
                 )
+    if plans and requested_observations:
+        requested: dict[str, Any] = {}
+        for obs_path, key, value in requested_observations:
+            if key in requested and requested[key] != value:
+                raise ValueError(
+                    f"conflicting requested split summary evidence at {obs_path}.{key}"
+                )
+            requested[key] = value
+        if "requested_split_kv_policy" in requested:
+            mode = requested["requested_split_kv_policy"]
+            if not isinstance(mode, str) or mode not in SPLIT_MODES:
+                raise ValueError(f"invalid requested split plan mode {mode!r}")
+        if "requested_split_kv_size" in requested:
+            size = requested["requested_split_kv_size"]
+            if size is not None and (
+                isinstance(size, bool) or not isinstance(size, int) or size <= 0
+            ):
+                raise ValueError(f"invalid requested split plan size {size!r}")
+        for plan in plans:
+            changed = False
+            if (
+                "requested_split_kv_policy" in requested
+                and "requested_mode" not in plan
+            ):
+                plan["requested_mode"] = requested["requested_split_kv_policy"]
+                changed = True
+            if (
+                "requested_split_kv_size" in requested
+                and "requested_split_size" not in plan
+            ):
+                plan["requested_split_size"] = requested["requested_split_kv_size"]
+                changed = True
+            if changed:
+                _validate_normalized_split_plan(plan, "provenance")
     return plans
-
 
 def _split_plan_conflicts(
     plan: Mapping[str, Any],
@@ -3679,7 +3705,7 @@ def _extract_aux_split_plan_evidence(
     boundary_hashes: list[str] = []
     has_actual_evidence = False
     for key in aux:
-        tail = key.rsplit(".", 1)[-1]
+        tail = key.rsplit(".", 1)[-1].strip().lower()
         if tail == "actual_split_boundaries_sha256":
             has_actual_evidence = True
         elif tail in _SPLIT_PLAN_FIELD_MAP:
@@ -3687,7 +3713,7 @@ def _extract_aux_split_plan_evidence(
             if canonical not in _AUX_REQUESTED_SPLIT_CANONICALS:
                 has_actual_evidence = True
     for key, value in sorted(aux.items()):
-        tail = key.rsplit(".", 1)[-1]
+        tail = key.rsplit(".", 1)[-1].strip().lower()
         if tail in _SPLIT_PLAN_FIELD_MAP:
             canonical = _SPLIT_PLAN_FIELD_MAP[tail]
             if not has_actual_evidence and canonical in _AUX_REQUESTED_SPLIT_CANONICALS:
@@ -3751,9 +3777,9 @@ def _extract_aux_split_plan_evidence(
                 f"auxiliary split plan list evidence at {key} is unsupported/unverified in strict"
             )
         elif (
-            "actual_split_kv_plan_set" in key
-            or "split_kv_plan_set" in key
-            or "split_kv_runtime_plan_set" in key
+            "actual_split_kv_plan_set" in key.strip().lower()
+            or "split_kv_plan_set" in key.strip().lower()
+            or "split_kv_runtime_plan_set" in key.strip().lower()
         ):
             problems.append(f"auxiliary split plan set evidence at {key} is unsupported in strict")
     if len(set(boundary_hashes)) > 1:
@@ -4530,7 +4556,7 @@ def _is_phase_marker_aux_key(aux_key: str) -> bool:
         return False
     if len(parts) == 1:
         return True
-    if aux_key in {"dispatch.attention_phase", "dispatch.chunked_prefill_attested"}:
+    if ".".join(parts) in {"dispatch.attention_phase", "dispatch.chunked_prefill_attested"}:
         return True
 
     def marker_tail_after_prefix(rest: list[str]) -> bool:
@@ -4573,6 +4599,9 @@ def _validate_non_dispatch_phase_aux(
     decode_positive = False
     explicit_phase_markers: list[str] = []
     captured_phase_sources: list[tuple[str, set[str]]] = []
+    dispatch_phase_marker = aux.get("dispatch.attention_phase")
+    if isinstance(dispatch_phase_marker, str) and dispatch_phase_marker in OFFICIAL_PHASES:
+        explicit_phase_markers.append(dispatch_phase_marker)
     for aux_key, tail, aux_value in markers:
         path = f"{op_path}.auxiliary_evidence.{aux_key}"
         lowered = aux_value.strip().lower()
@@ -4674,7 +4703,9 @@ def _validate_non_dispatch_phase_aux(
                     "captured_attention_phases cannot contain mixed",
                 )
                 continue
-            unknown = sorted(set(payload) - set(OFFICIAL_PHASES))
+            pcp_captured = "pcp" in payload
+            phase_payload = [item for item in payload if item != "pcp"]
+            unknown = sorted(set(phase_payload) - set(OFFICIAL_PHASES))
             if unknown:
                 _add_issue(
                     issues,
@@ -4683,14 +4714,24 @@ def _validate_non_dispatch_phase_aux(
                     "captured_attention_phases contains unknown phase values",
                 )
                 continue
-            if payload and expected_phase not in payload:
+            if pcp_captured and not any(
+                key.startswith("dispatch.pcp_") for key in aux
+            ):
+                _add_issue(
+                    issues,
+                    OPERATOR_PHASE_MISMATCH,
+                    path,
+                    "captured_attention_phases pcp requires PCP auxiliary attestation",
+                )
+                continue
+            if phase_payload and expected_phase not in phase_payload:
                 _add_issue(
                     issues,
                     OPERATOR_PHASE_MISMATCH,
                     path,
                     "captured_attention_phases does not include phase_scope",
                 )
-            source_phases = set(payload)
+            source_phases = set(phase_payload)
             if source_phases:
                 captured_phase_sources.append((path, source_phases))
     if prefill_positive and decode_positive:
@@ -4837,6 +4878,19 @@ def _validate_entry_phase_rules(
                     "PCP auxiliary attestation has invalid metadata values",
                 )
 
+
+def _assert_phase_aux_serializable(
+    entry: Qwen4OperatorEntry,
+    *,
+    op_path: str,
+) -> None:
+    issues: list[RuntimeProvenanceIssue] = []
+    _validate_entry_phase_rules(entry, op_path=op_path, issues=issues)
+    if issues:
+        raise ValueError(
+            "source phase evidence is not consistent with serialized phase auxiliary "
+            f"evidence: {issues[0].message}"
+        )
 
 _TOPOLOGY_AUX_RE = re.compile(r"^(fsdp|ep|sp|ple|tp|cp|dp)_(world_size|rank)$")
 _TOPOLOGY_AUX_ALIASES: dict[str, tuple[str, str]] = {
@@ -5229,7 +5283,7 @@ def _validate_aux_actual_backend_evidence(
         elif tail == "gemm_backend":
             kind = "gemm"
         elif tail == "backend_id":
-            if len(segments) >= 2 and segments[-2] == "capability":
+            if "capability" in segments[:-1]:
                 kind = "direct"
             elif len(segments) == 2 and segments[0] in {
                 "registry",
@@ -5541,6 +5595,16 @@ def _validate_operator_entry(
         )
     for aux_key, aux_value in aux.items():
         tail = aux_key.rsplit(".", 1)[-1]
+        lowered_parts = [part.strip().lower() for part in aux_key.split(".")]
+        if any(
+            part in {"production_ready", "reference_only"} for part in lowered_parts[:-1]
+        ):
+            _add_issue(
+                issues,
+                OPERATOR_POLICY_INVALID,
+                f"{op_path}.auxiliary_evidence.{aux_key}",
+                "nested source production/reference flag auxiliary evidence is invalid",
+            )
         if tail in ("platform", "runtime_platform") and aux_value != topology.platform:
             _add_issue(
                 issues,
@@ -6282,9 +6346,7 @@ def _extract_provenance_flags(
                     normalized = tuple(
                         part.strip().lower() for part in key.split(".")
                     )[-1]
-                    if normalized in {"production_ready", "reference_only"} and not isinstance(
-                        item, Mapping
-                    ):
+                    if normalized in {"production_ready", "reference_only"}:
                         if not isinstance(item, bool):
                             raise ValueError(
                                 f"source provenance {normalized} must be bool, got {item!r}"
@@ -6740,11 +6802,7 @@ def _validate_nested_backend_evidence(provenance: Mapping[str, Any]) -> None:
                         raise ValueError(
                             f"invalid capability implementation_kind at {child_path}: {raw!r}"
                         )
-                    is_top_level = (
-                        len(key_parts) == 1
-                        and context == ("capability",)
-                        and lowered_parts == ("capability", "implementation_kind")
-                    )
+                    is_top_level = lowered_parts == ("capability", "implementation_kind")
                     if not is_top_level and kind != "production":
                         raise ValueError(
                             f"nested capability implementation_kind at {child_path} "
@@ -7279,6 +7337,7 @@ def operator_backend_from_dispatch_provenance(
         callsite_scope=callsite_scope,
         auxiliary_evidence=aux,
     )
+    _assert_phase_aux_serializable(entry, op_path="operator")
     return OperatorReadbackRecord(key, entry)
 
 
@@ -7506,6 +7565,7 @@ def operator_backend_from_operator_readback(
         callsite_scope=callsite_scope,
         auxiliary_evidence=aux,
     )
+    _assert_phase_aux_serializable(entry, op_path="operator")
     return OperatorReadbackRecord(key, entry)
 
 
@@ -7686,7 +7746,7 @@ def _strip_validated_split_plan_flat(
     plans: Sequence[Mapping[str, Any]],
 ) -> None:
     for key in list(flat):
-        tail = key.rsplit(".", 1)[-1]
+        tail = key.rsplit(".", 1)[-1].strip().lower()
         if (
             tail in _AUX_SPLIT_PLAN_LIST_TAILS
             or tail in _SPLIT_PLAN_FIELD_MAP

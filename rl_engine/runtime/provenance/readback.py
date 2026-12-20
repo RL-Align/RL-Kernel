@@ -1330,7 +1330,14 @@ def _present_backend(mapping: Any, dotted: str) -> tuple[bool, str]:
     matches: list[Any] = []
 
     def collect(cur: Any, parts: tuple[str, ...]) -> None:
-        if not isinstance(cur, Mapping) or not parts:
+        if not parts:
+            return
+        if isinstance(cur, (list, tuple)):
+            for item in cur:
+                if isinstance(item, (Mapping, list, tuple)):
+                    collect(item, parts)
+            return
+        if not isinstance(cur, Mapping):
             return
         for key, raw in cur.items():
             if not isinstance(key, str):
@@ -1344,7 +1351,7 @@ def _present_backend(mapping: Any, dotted: str) -> tuple[bool, str]:
             if not rest:
                 if raw is not None:
                     matches.append(raw)
-            elif isinstance(raw, Mapping):
+            elif isinstance(raw, (Mapping, list, tuple)):
                 collect(raw, rest)
 
     collect(mapping, remaining)
@@ -1409,6 +1416,11 @@ def _capability_backend_evidence(mapping: Mapping[str, Any]) -> list[tuple[str, 
     findings: list[tuple[str, str]] = []
 
     def visit(value: Any, path: tuple[str, ...]) -> None:
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                if isinstance(item, (Mapping, list, tuple)):
+                    visit(item, path)
+            return
         if not isinstance(value, Mapping):
             return
         for key, raw in value.items():
@@ -1418,7 +1430,7 @@ def _capability_backend_evidence(mapping: Mapping[str, Any]) -> list[tuple[str, 
             if not key_parts:
                 continue
             full = (*path, *key_parts)
-            if len(full) >= 2 and full[-2:] == ("capability", "backend_id"):
+            if full[-1] == "backend_id" and "capability" in full[:-1]:
                 if raw is None:
                     continue
                 if not isinstance(raw, str) or not raw.strip():
@@ -1432,7 +1444,7 @@ def _capability_backend_evidence(mapping: Mapping[str, Any]) -> list[tuple[str, 
                 )
                 findings.append((label, raw))
                 continue
-            if isinstance(raw, Mapping):
+            if isinstance(raw, (Mapping, list, tuple)):
                 visit(raw, full)
 
     visit(mapping, ())

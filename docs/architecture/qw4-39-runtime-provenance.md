@@ -943,13 +943,15 @@ Split policy (`SplitPolicyReadback`: `split_kind`, `requested_mode`, `requested_
   `actual_split_kv_plans` entry are merged and conflict-checked rather than having parent
   requested evidence dropped (for example FlashInfer `_split_kv_provenance` shape with
   parent `requested_split_kv_policy=fixed` and a disabled plan fails closed without
-  fallback); nested mappings inside those list entries are also recursively visited so a
-  wrapped active plan or nested plan-set cannot hide behind merged summary fields, direct
+  fallback); sibling requested-only summary mappings are also applied to actual plans and
+  conflicting requested evidence fails closed. All nested values of split field keys,
+  wrapper mappings, and list entries are recursively visited so a wrapped active plan or
+  nested plan-set cannot hide behind a field value, list, or merged summary fields; direct
   unverified `actual_split_kv_plans_sha256`/`strict_core_row_plans_sha256` evidence is
-  rejected rather than stripped (boundary digests must match a validated plan), and dotted
-  source keys whose final segment is a plan field/list/set name are normalized into the
-  same validation (conflicting aliases fail closed) instead of being stripped as unknown
-  keys. Validated plan fields are normalized into flattened
+  rejected rather than stripped (boundary digests must match a validated plan), and
+  source/aux split field, list, set, and digest keys are matched case-insensitively after
+  strip/lowercase (dotted tails and conflicting aliases fail closed) instead of being
+  stripped as unknown keys. Validated plan fields are normalized into flattened
   aux (`<prefix>.split_kv.*`, single-plan list hashes omitted; unverified plan-list/plan-set
   aux keys fail strict). Requested-only `requested_split_kv_*` aux fields accompanying no
   actual plan field are treated as requested configuration and ignored rather than
@@ -1193,9 +1195,12 @@ a scope outside the role's catalog scope raises. Field sourcing is explicit per 
     reference checks while their raw mappings remain hashed for aux). Both adapters apply
     the same `capability.implementation_kind` flag resolution. Capability field keys are
     normalized in the actual-backend extractor as well, so a conflicting normalized
-    `Backend_ID` (including dotted capability paths) cannot bypass same-level direct
-    backend agreement, and direct aux backend/flag/capability-tail matching is
-    strip/lowercase normalized in strict. Source production/reference
+    `Backend_ID` (including nested/dotted capability paths and list containers) cannot
+    bypass same-level direct backend agreement, and direct aux backend/flag/capability-tail
+    matching is strip/lowercase normalized in strict. Backend/capability evidence and source
+    flags inside list containers are traversed (dotted path segments included), and
+    mapping-valued `production_ready`/`reference_only` source flags fail closed as non-bool
+    (strict also rejects nested flag-subtree aux). Source production/reference
     evidence (`production_ready`/`reference_only` bool keys found recursively in
     provenance, including dotted keys whose final segment is the flag name) must agree and
     be bool (conflicts/non-bool raise `ValueError`); explicit
@@ -1386,7 +1391,14 @@ a scope outside the role's catalog scope raises. Field sourcing is explicit per 
     and split subtrees), validate `captured_attention_phases` per source so one sequence
     cannot mask another sequence's conflicting phase list, and only treat `mode` as a phase
     marker on pinned paths (`provenance` top-level, `execution`, `execution.operator`, or
-    sequence `operator`), ignoring unrelated nested/sequence metadata modes. Entries with no
+    sequence `operator`), ignoring unrelated nested/sequence metadata modes. Dispatch and
+    OperatorReadback adapters also pre-validate the phase rules on the entry/aux they are
+    about to emit so a raw payload cannot be accepted while its serialized record fails
+    strict phase validation (for example a sequence-local explicit marker hidden behind
+    `sequences_sha256` is rejected by readback, while dispatch's canonical
+    `dispatch.attention_phase` attestation satisfies the same captured multi-phase rule);
+    strict normalized dispatch marker tails are case-insensitive and `pcp` entries in
+    `captured_attention_phases` require PCP auxiliary attestation. Entries with no
     phase markers at all are accepted on explicit `phase_scope`; PCP metadata is validated and
     `dispatch.pcp_cp_world_size`/`cp_rank` must match topology CP axis. Missing/ambiguous
     marker, `mode/attention_phase/attention_mode="mixed"`, both
