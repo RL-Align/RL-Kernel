@@ -4763,7 +4763,7 @@ def _validate_aux_topology_evidence(
     issues: list[RuntimeProvenanceIssue],
 ) -> None:
     for aux_key, aux_value in sorted(entry.auxiliary_evidence.items()):
-        tail = aux_key.rsplit(".", 1)[-1]
+        tail = aux_key.rsplit(".", 1)[-1].strip().lower()
         segments = [segment.strip().lower() for segment in aux_key.split(".")[:-1]]
         target = _topology_aux_target(tail, segments)
         if target is None:
@@ -4881,8 +4881,6 @@ def _walk_mapping_topology_evidence(
                         f"{prefix}{location} execution topology evidence must be an integer"
                     )
                 entries.append((child_parts, target, raw))
-                continue
-            if tail == "sequences" and isinstance(raw, (list, tuple)):
                 continue
             if isinstance(raw, Mapping):
                 entries.extend(_walk_mapping_topology_evidence(raw, child_parts, label=label))
@@ -5041,8 +5039,6 @@ def _validate_aux_actual_backend_evidence(
     issues: list[RuntimeProvenanceIssue],
 ) -> None:
     for aux_key, aux_value in sorted(entry.auxiliary_evidence.items()):
-        if "semantic_instance" in aux_key:
-            continue
         segments = aux_key.split(".")
         tail = segments[-1]
         if tail == "core_actual_backends":
@@ -5425,8 +5421,8 @@ def _validate_operator_entry(
                     "source provenance reports reference_only=true",
                 )
         elif lowered_tail == "implementation_kind":
-            segments = aux_key.split(".")
-            if len(segments) >= 2 and segments[-2].strip().lower() == "capability":
+            segments = [part.strip().lower() for part in aux_key.split(".")]
+            if len(segments) >= 2 and "capability" in segments[:-1]:
                 if lowered_value not in {"production", "reference", "deterministic"}:
                     _add_issue(
                         issues,
@@ -6498,8 +6494,10 @@ def _extract_capability_evidence(
     provenance: Mapping[str, Any],
 ) -> tuple[str | None, str | None]:
     capability = provenance.get("capability")
-    if not isinstance(capability, Mapping):
+    if capability is None:
         return None, None
+    if not isinstance(capability, Mapping):
+        raise ValueError("capability must be a mapping")
     raw_kind = capability.get("implementation_kind")
     if raw_kind is not None and not isinstance(raw_kind, str):
         raise ValueError("capability.implementation_kind must be a string")
@@ -6510,6 +6508,7 @@ def _extract_capability_evidence(
 
 
 _BACKEND_EVIDENCE_TAILS = frozenset({"actual_backend", "gemm_backend", "backend_id"})
+_CAPABILITY_KINDS = frozenset({"production", "reference", "deterministic"})
 
 
 def _validate_nested_backend_evidence(provenance: Mapping[str, Any]) -> None:
@@ -6520,10 +6519,36 @@ def _validate_nested_backend_evidence(provenance: Mapping[str, Any]) -> None:
                     continue
                 key_parts = tuple(part for part in key.split("."))
                 lowered_parts = tuple(part.strip().lower() for part in (*context, *key_parts))
-                if any(part in _OPAQUE_PROVENANCE_SEGMENTS for part in lowered_parts):
-                    continue
                 tail = lowered_parts[-1]
                 child_path = f"{path}.{key}"
+                if tail == "capability":
+                    if raw is None:
+                        continue
+                    if not isinstance(raw, Mapping):
+                        raise ValueError(f"{child_path} capability must be a mapping")
+                    visit(raw, child_path, lowered_parts)
+                    continue
+                if tail == "implementation_kind" and "capability" in lowered_parts[:-1]:
+                    if not isinstance(raw, str) or not raw.strip():
+                        raise ValueError(
+                            f"invalid capability implementation_kind at {child_path}: {raw!r}"
+                        )
+                    kind = raw.strip().lower()
+                    if kind not in _CAPABILITY_KINDS:
+                        raise ValueError(
+                            f"invalid capability implementation_kind at {child_path}: {raw!r}"
+                        )
+                    is_top_level = (
+                        len(key_parts) == 1
+                        and context == ("capability",)
+                        and lowered_parts == ("capability", "implementation_kind")
+                    )
+                    if not is_top_level and kind != "production":
+                        raise ValueError(
+                            f"nested capability implementation_kind at {child_path} "
+                            "must be production"
+                        )
+                    continue
                 if tail == "core_actual_backends":
                     if raw is None:
                         continue
@@ -6553,38 +6578,79 @@ def _validate_nested_backend_evidence(provenance: Mapping[str, Any]) -> None:
     visit(provenance, "provenance", ())
 
 
+_PHASE_NON_MARKER_SEGMENTS = frozenset(
+    {
+        "request",
+        "requests",
+        "requested",
+        "config",
+        "configuration",
+        "contract",
+        "sharding",
+        "spec",
+        "plan",
+        "plans",
+        "plan_only",
+        "split",
+        "split_kv",
+        "capability",
+        "provider",
+        "linear_logp",
+        "semantic_instance",
+        "deterministic_projection",
+    }
+)
+
+
 def _extract_phase_attestation(
     provenance: Mapping[str, Any],
     *,
     phase_scope: str,
     require_phase_marker: bool = True,
 ) -> dict[str, str]:
-    maps: list[Mapping[str, Any]] = [provenance]
+    sources: list[tuple[Mapping[str, Any], bool]] = []
+
+    def walk(value: Any, path_parts: tuple[str, ...], *, in_sequence: bool) -> None:
+        if isinstance(value, Mapping):
+            allow_mode = (not in_sequence) or ("operator" in path_parts)
+            sources.append((value, allow_mode))
+            for key, raw in value.items():
+                if not isinstance(key, str):
+                    continue
+                key_parts = tuple(part for part in key.split("."))
+                lowered_parts = tuple(part.strip().lower() for part in key_parts)
+                if any(part in _PHASE_NON_MARKER_SEGMENTS for part in lowered_parts):
+                    continue
+                if lowered_parts[-1] == "sequences" and isinstance(raw, (list, tuple)):
+                    continue
+                walk(raw, (*path_parts, *key_parts), in_sequence=in_sequence)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                walk(item, path_parts, in_sequence=in_sequence)
+
+    walk(provenance, (), in_sequence=False)
     execution = provenance.get("execution")
     if isinstance(execution, Mapping):
-        maps.append(execution)
-        operator = execution.get("operator")
-        if isinstance(operator, Mapping):
-            maps.append(operator)
         sequences = execution.get("sequences")
         if isinstance(sequences, (list, tuple)):
             for sequence in sequences:
                 if isinstance(sequence, Mapping):
-                    maps.append(sequence)
-                    sequence_operator = sequence.get("operator")
-                    if isinstance(sequence_operator, Mapping):
-                        maps.append(sequence_operator)
+                    walk(sequence, (), in_sequence=True)
 
     def collect(key: str) -> list[Any]:
         found: list[Any] = []
-        for mapping in maps:
+        for mapping, allow_mode in sources:
+            if key == "mode" and not allow_mode:
+                continue
             if key in mapping and mapping[key] is not None:
                 found.append(mapping[key])
         return found
 
     def collect_sources(key: str) -> list[tuple[int, Any]]:
         found: list[tuple[int, Any]] = []
-        for index, mapping in enumerate(maps):
+        for index, (mapping, allow_mode) in enumerate(sources):
+            if key == "mode" and not allow_mode:
+                continue
             if key in mapping and mapping[key] is not None:
                 found.append((index, mapping[key]))
         return found
@@ -8163,9 +8229,7 @@ def aggregate_role_readbacks(
             if getattr(entry.split_policy, field_name) != getattr(first.split_policy, field_name):
                 raise ValueError(f"aggregate split semantic divergence in {field_name}")
         for key, value in entry.auxiliary_evidence.items():
-            if is_selector_dependent_aux_key(key) and not (
-                key.rsplit(".", 1)[-1] == "mode" and not _is_phase_marker_aux_key(key)
-            ):
+            if is_selector_dependent_aux_key(key):
                 continue
             if key in merged_aux and merged_aux[key] != value:
                 raise ValueError(f"aggregate auxiliary evidence conflict at {key!r}")

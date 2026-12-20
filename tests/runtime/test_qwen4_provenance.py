@@ -5299,3 +5299,379 @@ def test_review39_round3_counterexamples(monkeypatch, fixture_catalog, fixture_p
         missing_entries[f"gemm@layer={layer_id}@phase=decode"] = entry
     with pytest.raises(ValueError, match="identity"):
         q4.aggregate_role_readbacks("gemm", missing_entries, observed_phases=("decode",))
+
+
+def test_review39_round3_reviewer_followups(fixture_catalog, fixture_prov):
+    base = fixture_prov.operators["gemm"]
+    dispatch_kwargs = dict(
+        role="gemm",
+        layer_scope="all_layers",
+        phase_scope="all",
+        platform="cuda",
+        kernel_id=base.kernel_id,
+        schedule_id=base.schedule_id,
+        accumulator_dtype="float32",
+        split_policy=_disabled_split(),
+        provenance_source="megatron",
+        production_ready=True,
+        reference_only=False,
+    )
+
+    def make_readback(prov):
+        return SimpleNamespace(
+            framework="vime",
+            target="training",
+            module="m",
+            case_id="c",
+            implementation="rl_kernel",
+            backend_id=base.actual_backend,
+            call_count=1,
+            execution_mode="eager",
+            provenance=prov,
+        )
+
+    def readback_kwargs(**overrides):
+        values = dict(
+            role="gemm",
+            layer_scope="all_layers",
+            phase_scope="all",
+            platform="cuda",
+            kernel_id=base.kernel_id,
+            schedule_id=base.schedule_id,
+            accumulator_dtype="float32",
+            split_policy=_disabled_split(),
+            requested_backend=base.actual_backend,
+            production_ready=True,
+            reference_only=False,
+        )
+        values.update(overrides)
+        return values
+
+    # F1: mixed-case deep topology keys must still be compared by strict.
+    for topo_key in ("TP_WORLD_SIZE", "Tp_Rank"):
+        value = 4 if "SIZE" in topo_key.upper() else 1
+        payload = {
+            "requested_backend": "auto",
+            "actual_backend": base.actual_backend,
+            "platform": "cuda",
+            "fallback": False,
+            "execution": {"operator": {"core": {topo_key: value}}},
+        }
+        record = q4.operator_backend_from_dispatch_provenance(payload, **dispatch_kwargs)
+        assert record.entry.auxiliary_evidence[
+            f"megatron.execution.operator.core.{topo_key}"
+        ] == str(value)
+        verdict = q4.validate_qwen4_runtime_provenance(
+            _set_entry(fixture_prov, "gemm", record.entry), allow_metadata_only=True
+        )
+        assert q4.TOPOLOGY_MEMBERSHIP in _codes(verdict), (topo_key, verdict.issues)
+        readback_record = q4.operator_backend_from_operator_readback(
+            make_readback(
+                {
+                    "platform": "cuda",
+                    "actual_backend": base.actual_backend,
+                    "fallback": False,
+                    "execution": {"operator": {"core": {topo_key: value}}},
+                }
+            ),
+            **readback_kwargs(),
+        )
+        assert readback_record.entry.auxiliary_evidence[
+            f"operator_readback.provenance.execution.operator.core.{topo_key}"
+        ] == str(value)
+        verdict = q4.validate_qwen4_runtime_provenance(
+            _set_entry(fixture_prov, "gemm", readback_record.entry),
+            allow_metadata_only=True,
+        )
+        assert q4.TOPOLOGY_MEMBERSHIP in _codes(verdict), (topo_key, verdict.issues)
+
+    # F2: sequence-level and nested sequence topology evidence is also lifted and
+    # checked; conflicting sequence-level evidence fails closed.
+    for sequence in (
+        {"tp_world_size": 4, "operator": {"actual_backend": base.actual_backend}},
+        {
+            "operator": {"actual_backend": base.actual_backend},
+            "meta": {"tp_world_size": 4},
+        },
+    ):
+        payload = {
+            "requested_backend": "auto",
+            "actual_backend": base.actual_backend,
+            "platform": "cuda",
+            "fallback": False,
+            "execution": {"sequences": [sequence]},
+        }
+        record = q4.operator_backend_from_dispatch_provenance(payload, **dispatch_kwargs)
+        verdict = q4.validate_qwen4_runtime_provenance(
+            _set_entry(fixture_prov, "gemm", record.entry), allow_metadata_only=True
+        )
+        assert q4.TOPOLOGY_MEMBERSHIP in _codes(verdict), (sequence, verdict.issues)
+        readback_record = q4.operator_backend_from_operator_readback(
+            make_readback(
+                {
+                    "platform": "cuda",
+                    "actual_backend": base.actual_backend,
+                    "fallback": False,
+                    "execution": {"sequences": [sequence]},
+                }
+            ),
+            **readback_kwargs(),
+        )
+        verdict = q4.validate_qwen4_runtime_provenance(
+            _set_entry(fixture_prov, "gemm", readback_record.entry),
+            allow_metadata_only=True,
+        )
+        assert q4.TOPOLOGY_MEMBERSHIP in _codes(verdict), (sequence, verdict.issues)
+    with pytest.raises(ValueError, match="topology"):
+        q4.operator_backend_from_dispatch_provenance(
+            {
+                "requested_backend": "auto",
+                "actual_backend": base.actual_backend,
+                "platform": "cuda",
+                "fallback": False,
+                "execution": {
+                    "tp_world_size": 1,
+                    "sequences": [
+                        {
+                            "tp_world_size": 4,
+                            "operator": {"actual_backend": base.actual_backend},
+                        }
+                    ],
+                },
+            },
+            **dispatch_kwargs,
+        )
+
+    # F3: nested capability implementation_kind=reference fails closed in both
+    # adapters, and nested capability strict aux is rejected.
+    for nested_capability in (
+        {"implementation_kind": "production", "sub": {"implementation_kind": "reference"}},
+    ):
+        with pytest.raises(ValueError, match="capability"):
+            q4.operator_backend_from_dispatch_provenance(
+                {
+                    "requested_backend": "auto",
+                    "actual_backend": base.actual_backend,
+                    "platform": "cuda",
+                    "fallback": False,
+                    "capability": nested_capability,
+                },
+                **dispatch_kwargs,
+            )
+        with pytest.raises(ValueError, match="capability"):
+            q4.operator_backend_from_operator_readback(
+                make_readback(
+                    {
+                        "platform": "cuda",
+                        "actual_backend": base.actual_backend,
+                        "fallback": False,
+                        "capability": nested_capability,
+                    }
+                ),
+                **readback_kwargs(),
+            )
+    with pytest.raises(ValueError, match="capability"):
+        q4.operator_backend_from_dispatch_provenance(
+            {
+                "requested_backend": "auto",
+                "actual_backend": base.actual_backend,
+                "platform": "cuda",
+                "fallback": False,
+                "execution": {
+                    "operator": {
+                        "capability": {"implementation_kind": "reference"},
+                    }
+                },
+            },
+            **dispatch_kwargs,
+        )
+    with pytest.raises(ValueError, match="capability"):
+        q4.operator_backend_from_operator_readback(
+            make_readback(
+                {
+                    "platform": "cuda",
+                    "actual_backend": base.actual_backend,
+                    "fallback": False,
+                    "execution": {
+                        "capability": {"implementation_kind": "reference"},
+                    },
+                }
+            ),
+            **readback_kwargs(),
+        )
+    with pytest.raises(ValueError, match="capability"):
+        q4.operator_backend_from_dispatch_provenance(
+            {
+                "requested_backend": "auto",
+                "actual_backend": base.actual_backend,
+                "platform": "cuda",
+                "fallback": False,
+                "capability": "production",
+            },
+            **dispatch_kwargs,
+        )
+    aux = dict(base.auxiliary_evidence)
+    aux["vllm.capability.sub.implementation_kind"] = "reference"
+    verdict = q4.validate_qwen4_runtime_provenance(
+        _set_entry(fixture_prov, "gemm", replace(base, auxiliary_evidence=aux)),
+        allow_metadata_only=True,
+    )
+    assert q4.OPERATOR_REFERENCE_ONLY in _codes(verdict)
+
+    # F7: reference backend evidence inside semantic_instance descriptors is not
+    # exempt from adapter or strict reference checks.
+    for semantic_descriptor in (
+        {"actual_backend": "torch.reference"},
+        {"backend_id": "torch.reference"},
+    ):
+        with pytest.raises(ValueError, match="reference"):
+            q4.operator_backend_from_dispatch_provenance(
+                {
+                    "requested_backend": "auto",
+                    "actual_backend": base.actual_backend,
+                    "platform": "cuda",
+                    "fallback": False,
+                    "semantic_instance": semantic_descriptor,
+                },
+                **dispatch_kwargs,
+            )
+        with pytest.raises(ValueError, match="reference"):
+            q4.operator_backend_from_operator_readback(
+                make_readback(
+                    {
+                        "platform": "cuda",
+                        "actual_backend": base.actual_backend,
+                        "fallback": False,
+                        "semantic_instance": semantic_descriptor,
+                    }
+                ),
+                **readback_kwargs(),
+            )
+    aux = dict(base.auxiliary_evidence)
+    aux["vime.semantic_instance.backend_id"] = "torch.reference"
+    verdict = q4.validate_qwen4_runtime_provenance(
+        _set_entry(fixture_prov, "gemm", replace(base, auxiliary_evidence=aux)),
+        allow_metadata_only=True,
+    )
+    assert q4.OPERATOR_REFERENCE_ONLY in _codes(verdict)
+
+    # F4: deep phase markers inside hashed mappings are inspected by both adapters.
+    deep_phase_payload = {
+        "requested_backend": "auto",
+        "actual_backend": base.actual_backend,
+        "platform": "cuda",
+        "fallback": False,
+        "attention_phase": "decode",
+        "execution": {
+            "actual_backend": base.actual_backend,
+            "attention_phase": "decode",
+            "operator": {"core": {"captured_attention_phases": ["prefill"]}},
+        },
+    }
+    phase_kwargs = {**dispatch_kwargs, "phase_scope": "phase:decode"}
+    with pytest.raises(ValueError, match="captured_attention_phases"):
+        q4.operator_backend_from_dispatch_provenance(deep_phase_payload, **phase_kwargs)
+    with pytest.raises(ValueError, match="captured_attention_phases"):
+        q4.operator_backend_from_operator_readback(
+            make_readback(
+                {
+                    "platform": "cuda",
+                    "attention_phase": "decode",
+                    "fallback": False,
+                    "execution": {
+                        "actual_backend": base.actual_backend,
+                        "attention_phase": "decode",
+                        "operator": {"core": {"captured_attention_phases": ["prefill"]}},
+                    },
+                }
+            ),
+            **readback_kwargs(phase_scope="phase:decode"),
+        )
+    deep_sequence_phase_payload = {
+        "requested_backend": "auto",
+        "actual_backend": base.actual_backend,
+        "platform": "cuda",
+        "fallback": False,
+        "attention_phase": "decode",
+        "execution": {
+            "actual_backend": base.actual_backend,
+            "attention_phase": "decode",
+            "sequences": [
+                {
+                    "operator": {
+                        "actual_backend": base.actual_backend,
+                        "attention_phase": "decode",
+                        "core": {"captured_attention_phases": ["prefill"]},
+                    }
+                }
+            ],
+        },
+    }
+    with pytest.raises(ValueError, match="captured_attention_phases"):
+        q4.operator_backend_from_dispatch_provenance(deep_sequence_phase_payload, **phase_kwargs)
+
+    # F6: unrelated sequence-level metadata named mode is not treated as a phase
+    # marker.
+    ragged_payload = {
+        "requested_backend": "auto",
+        "actual_backend": base.actual_backend,
+        "platform": "cuda",
+        "fallback": False,
+        "attention_phase": "decode",
+        "execution": {
+            "actual_backend": base.actual_backend,
+            "attention_phase": "decode",
+            "sequences": [
+                {
+                    "mode": "ragged",
+                    "operator": {
+                        "actual_backend": base.actual_backend,
+                        "attention_phase": "decode",
+                    },
+                }
+            ],
+        },
+    }
+    ragged_record = q4.operator_backend_from_dispatch_provenance(ragged_payload, **phase_kwargs)
+    assert ragged_record.operator_key == "gemm@phase=decode"
+
+    # F5: non-phase .mode auxiliary keys remain selector-dependent during
+    # aggregation instead of causing spurious conflicts.
+    att = _entry(
+        "hc.combine_norm",
+        layer_scope="all_layers",
+        phase_scope="phase:decode",
+        callsite_scope="callsite:attention",
+        auxiliary_evidence={
+            "vime.request.mode": "rollout_a",
+            "vime.contract.split_kv.mode": "split_a",
+        },
+        catalog=fixture_catalog,
+    )
+    moe = _entry(
+        "hc.combine_norm",
+        layer_scope="all_layers",
+        phase_scope="phase:decode",
+        callsite_scope="callsite:moe",
+        auxiliary_evidence={
+            "vime.request.mode": "rollout_b",
+            "vime.contract.split_kv.mode": "split_b",
+        },
+        catalog=fixture_catalog,
+    )
+    mode_entries = {
+        "hc.combine_norm@phase=decode@callsite=attention": att,
+        "hc.combine_norm@phase=decode@callsite=moe": moe,
+    }
+    operators = dict(fixture_prov.operators)
+    operators.pop("hc.combine_norm")
+    operators.update(mode_entries)
+    raw_verdict = q4.validate_qwen4_runtime_provenance(
+        _resign(fixture_prov, operators=operators), allow_metadata_only=True
+    )
+    assert raw_verdict.passed, raw_verdict.issues
+    mode_agg = q4.aggregate_role_readbacks(
+        "hc.combine_norm", mode_entries, observed_phases=("decode",)
+    )
+    assert "vime.request.mode" not in mode_agg.auxiliary_evidence
+    assert "vime.contract.split_kv.mode" not in mode_agg.auxiliary_evidence

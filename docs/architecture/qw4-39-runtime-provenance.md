@@ -159,17 +159,20 @@ aliases (`tensor_parallel_size`/`context_parallel_size` etc.) and bare `world_si
 under row-ownership (`token_row_ownership`/`cp_row_ownership` -> CP axis) or
 `topology`/`execution`/source-top-level/`operator_readback.provenance` top-level
 (-> global topology world/rank) are also checked; packed `execution.sequences[*].operator`
-topology fields are checked against outer/mutually-consistent values and lifted into aux
-(`<prefix>.execution.sequences_operator.<axis>_<kind>`) for strict topology comparison;
+topology fields (and sequence-level/nested sequence fields) are checked against
+outer/mutually-consistent values and lifted into aux
+(`<prefix>.execution.sequences_operator.<axis>_<kind>` plus nested sequence paths) for
+strict topology comparison; aux tails are matched case-insensitively;
 malformed integer evidence fails closed, and `dispatch.pcp_cp_world_size`/`dispatch.pcp_cp_rank`
 must equal topology `groups["cp"]` (`TOPOLOGY_MEMBERSHIP`). Requested/configured topology fields
 (path segments such as `request`, `requested`, `config`, `contract`, `sharding`, `spec`,
 `plan`, or explicit `requested_*` key names) are explicitly not compared to actual topology,
 so configuration values are distinguished from recorded live execution evidence. Adapters
-semantically walk nested provenance mappings before flattening hashes depth>=3 mappings,
-lift detected topology fields into aux keys so strict still compares them against topology
-axes (malformed integers and conflicting outer/nested values raise `ValueError`), and skip
-opaque `semantic_instance`/`deterministic_projection` and requested/config subtrees.
+semantically walk nested provenance mappings and lists (including packed sequence containers)
+before flattening hashes depth>=3 mappings, lift detected topology fields into aux keys so
+strict still compares them against topology axes (malformed integers and conflicting
+outer/nested/sequence values raise `ValueError`), and skip opaque
+`semantic_instance`/`deterministic_projection` and requested/config subtrees.
 
 Axis `{size, rank, transport, members}` has two distinct forms:
 - **Unsharded sentinel** (`None` input): exactly `{size:1, rank:0, transport:"none",
@@ -1166,8 +1169,13 @@ a scope outside the role's catalog scope raises. Field sourcing is explicit per 
     scoped while any reference/placeholder value fails closed. Both dispatch and
     OperatorReadback adapters semantically scan nested mappings (including maps that
     flattening would hash to `_sha256`) for `actual_backend`/`gemm_backend`/`backend_id`
-    reference or placeholder values and `core_actual_backends` conflicts before hashing,
-    and apply the same `capability.implementation_kind` flag resolution. Source production/reference
+    reference or placeholder values, nested `capability.implementation_kind` (non-top-level
+    non-production kinds such as `reference` fail closed; top-level capability kind is
+    resolved into entry flags and may not contradict explicit/source flags), non-mapping
+    `capability`, and `core_actual_backends` conflicts before hashing (including nested
+    `semantic_instance`/`deterministic_projection` descriptors for backend identity
+    reference checks while their raw mappings remain hashed for aux). Both adapters apply
+    the same `capability.implementation_kind` flag resolution. Source production/reference
     evidence (`production_ready`/`reference_only` bool keys found recursively in
     provenance) must agree and be bool (conflicts/non-bool raise `ValueError`); explicit
     flags and capability-derived flags may not contradict source flags (dispatch and
@@ -1180,8 +1188,10 @@ a scope outside the role's catalog scope raises. Field sourcing is explicit per 
     `execution.actual_backend` wrapper to differ. Known same-level direct aux paths must
     equal entry `actual_backend`; nested/component `actual_backend`/`backend_id` paths and
     `operator_readback.backend_id` must be non-reference/non-placeholder (readback
-    `backend_id` reference also raises at the adapter), and flattened
-    `core_actual_backends` JSON lists must be non-conflicting and non-reference. `kernel_id`/`schedule_id` remain
+    `backend_id` reference also raises at the adapter), flattened
+    `core_actual_backends` JSON lists must be non-conflicting and non-reference, and aux
+    keys carrying `semantic_instance` backend evidence are not exempt from reference/
+    placeholder checks. `kernel_id`/`schedule_id` remain
     explicit required args; platform explicit cross-checked against top-level `platform`/
     `runtime_platform` and nested `execution.runtime_platform`; requested explicit or
     recorded provenance `requested_backend` (never overwritten). Target extraction paths
@@ -1343,7 +1353,11 @@ a scope outside the role's catalog scope raises. Field sourcing is explicit per 
     captured/count rules (`OPERATOR_PHASE_MISMATCH`); on phase-agnostic entries non-default
     single-phase markers are rejected (zero counts and `[]` captured are default no-ops).
     Non-phase `.mode` keys outside those paths (for example `split_kv.mode`,
-    `request.mode`, or `contract.split_kv.mode`) are not phase markers. Entries with no phase
+    `request.mode`, or `contract.split_kv.mode`) are not phase markers. Adapters recursively
+    inspect nested phase markers inside mappings that flattening would hash (skipping
+    requested/config and split subtrees), validate `captured_attention_phases` per source
+    so one sequence cannot mask another sequence's conflicting phase list, and ignore bare
+    `mode` metadata on sequence containers outside `operator`. Entries with no phase
     markers at all are accepted on explicit `phase_scope`; PCP metadata is validated and
     `dispatch.pcp_cp_world_size`/`cp_rank` must match topology CP axis. Missing/ambiguous
     marker, `mode/attention_phase/attention_mode="mixed"`, both
@@ -1818,8 +1832,10 @@ fixture is the normative strict-positive schema test; no abbreviated example is 
     requested-policy resolution (including `production`/`rl_kernel` and fallback
     requirements); QW4-02/join must accept a resolved `auto`/`default`/policy
     `requested_backend` backed by QW4-39 production evidence (or defer to the QW4-39 verdict)
-    and compare `actual_backend`/kernel/schedule/accumulator/recipe directly. This join
-    mapping remains a proposal/merge gate with QW4-02 before enabling any join emitter.
+    and compare `actual_backend`/kernel/schedule/accumulator/recipe directly; QW4-39 strict
+    itself accepts only the literal policy tokens `auto`, `production`, and `rl_kernel`, so
+    any QW4-02 `default` token must be normalized before a QW4-39 entry is constructed. This
+    join mapping remains a proposal/merge gate with QW4-02 before enabling any join emitter.
   Proposed join schema literal `rlkernel.qwen4.qw4_02_join.v1` with exact keys: `schema`;
   `layer_id` (QW4-02 numeric ID; null only if QW4-02 emits null for embedding/output until
   confirmed); `layer_type` in `{"gdn","qsa","ple","embedding","output"}`; `sublayer`
