@@ -25,6 +25,7 @@ from rl_engine.distributed.algorithms.ulysses_sp import (
     UlyssesSPPreflightError,
     UlyssesSPTopology,
     UlyssesSPUnavailable,
+    simulate_all_to_all_single,
     simulate_head_to_seq_sharded,
     simulate_seq_to_head_sharded,
     ulysses_backward_anchor,
@@ -809,7 +810,34 @@ def _run_forked_workers(worker, args_list, *, timeout: float = 20.0) -> None:
     assert all(proc.exitcode == 0 for proc in procs), [proc.exitcode for proc in procs]
 
 
-def _invalid_input_worker(rank: int, port: int, scenario: str, result_dir: str) -> None:
+def _nested_scenario_input(scenario: str):
+    """Build nested tensors in the parent process to avoid fork/threadpool deadlocks."""
+    if scenario in ("gdn_nested_q", "gdn_nested_q_rank1"):
+        return torch.nested.nested_tensor(
+            [_pattern((1, 16, 128), offset=0.5), _pattern((1, 16, 128), offset=0.55)],
+            layout=torch.strided,
+        )
+    if scenario == "qsa_nested_q":
+        return torch.nested.nested_tensor(
+            [_pattern((1, 16, 256), offset=0.5), _pattern((1, 16, 256), offset=0.55)],
+            layout=torch.strided,
+        )
+    if scenario == "qsa_nested_out":
+        return torch.nested.nested_tensor(
+            [_pattern((2, 8, 256), offset=0.5), _pattern((2, 8, 256), offset=0.55)],
+            layout=torch.strided,
+        )
+    if scenario == "gdn_nested_out":
+        return torch.nested.nested_tensor(
+            [_pattern((2, 16, 128), offset=0.5), _pattern((2, 16, 128), offset=0.55)],
+            layout=torch.strided,
+        )
+    return None
+
+
+def _invalid_input_worker(
+    rank: int, port: int, scenario: str, result_dir: str, nested_input: Any = None
+) -> None:
     dist.init_process_group(
         backend="gloo",
         init_method=f"tcp://127.0.0.1:{port}",
@@ -843,15 +871,10 @@ def _invalid_input_worker(rank: int, port: int, scenario: str, result_dir: str) 
                 message = str(exc)
             except Exception as exc:  # pragma: no cover - failure path probe
                 outcome = f"other:{type(exc).__name__}:{exc}"
-        elif scenario == "gdn_nested_q":
+        elif scenario in ("gdn_nested_q", "gdn_nested_q_rank1"):
             gdn = Qwen4GDNSPLayout(topo)
-            if rank == 0:
-                q = torch.nested.nested_tensor(
-                    [_pattern((1, 16, 128), offset=0.5), _pattern((1, 16, 128), offset=0.55)],
-                    layout=torch.strided,
-                )
-            else:
-                q = _pattern((2, 16, 128), offset=0.5)
+            nested_rank = 0 if scenario == "gdn_nested_q" else 1
+            q = nested_input if rank == nested_rank else _pattern((2, 16, 128), offset=0.5)
             k = _pattern((2, 16, 128), offset=0.75)
             v = _pattern((2, 32, 128), offset=1.0)
             z = _pattern((2, 32, 128), offset=1.25)
@@ -866,13 +889,7 @@ def _invalid_input_worker(rank: int, port: int, scenario: str, result_dir: str) 
                 outcome = f"other:{type(exc).__name__}:{exc}"
         elif scenario == "qsa_nested_q":
             qsa = Qwen4QSASPLayout(topo, dense_proxy=True)
-            if rank == 0:
-                q = torch.nested.nested_tensor(
-                    [_pattern((1, 16, 256), offset=0.5), _pattern((1, 16, 256), offset=0.55)],
-                    layout=torch.strided,
-                )
-            else:
-                q = _pattern((2, 16, 256), offset=0.5)
+            q = nested_input if rank == 0 else _pattern((2, 16, 256), offset=0.5)
             k = _pattern((2, 2, 256), offset=0.75)
             v = _pattern((2, 2, 256), offset=1.0)
             try:
@@ -884,15 +901,19 @@ def _invalid_input_worker(rank: int, port: int, scenario: str, result_dir: str) 
                 outcome = f"other:{type(exc).__name__}:{exc}"
         elif scenario == "gdn_nested_out":
             gdn = Qwen4GDNSPLayout(topo)
-            if rank == 0:
-                out = torch.nested.nested_tensor(
-                    [_pattern((2, 16, 128), offset=0.5), _pattern((2, 16, 128), offset=0.55)],
-                    layout=torch.strided,
-                )
-            else:
-                out = _pattern((4, 16, 128), offset=0.5)
+            out = nested_input if rank == 0 else _pattern((4, 16, 128), offset=0.5)
             try:
                 gdn.to_sequence_sharded(out, transport=transport)
+            except UlyssesSPPreflightError as exc:
+                outcome = "preflight_error"
+                message = str(exc)
+            except Exception as exc:  # pragma: no cover - failure path probe
+                outcome = f"other:{type(exc).__name__}:{exc}"
+        elif scenario == "qsa_nested_out":
+            qsa = Qwen4QSASPLayout(topo, dense_proxy=True)
+            out = nested_input if rank == 0 else _pattern((4, 8, 256), offset=0.5)
+            try:
+                qsa.to_sequence_sharded(out, transport=transport)
             except UlyssesSPPreflightError as exc:
                 outcome = "preflight_error"
                 message = str(exc)
@@ -925,15 +946,25 @@ def _invalid_input_worker(rank: int, port: int, scenario: str, result_dir: str) 
 
 
 @pytest.mark.parametrize(
-    "scenario", ["gdn_csr_a", "sparse_grad", "gdn_nested_q", "qsa_nested_q", "gdn_nested_out"]
+    "scenario",
+    [
+        "gdn_csr_a",
+        "sparse_grad",
+        "gdn_nested_q",
+        "gdn_nested_q_rank1",
+        "qsa_nested_q",
+        "gdn_nested_out",
+        "qsa_nested_out",
+    ],
 )
 def test_single_rank_invalid_input_synchronized_preflight_without_hang(tmp_path, scenario):
     """One rank's invalid input must fail both ranks synchronously (no hang)."""
     result_dir = str(tmp_path)
     port = _free_port()
+    nested_input = _nested_scenario_input(scenario)
     _run_forked_workers(
         _invalid_input_worker,
-        [(rank, port, scenario, result_dir) for rank in range(2)],
+        [(rank, port, scenario, result_dir, nested_input) for rank in range(2)],
         timeout=20.0,
     )
     for rank in range(2):
@@ -1109,3 +1140,19 @@ def test_snapshot_validation_rejects_wrong_cuda_tensor_index():
         common_device=torch.device("cuda", 1),
     )
     assert any("device index" in e for e in errors), errors
+
+
+def test_nested_tensors_rejected_by_algorithm_and_transport_helpers():
+    nt = torch.nested.nested_tensor([torch.zeros(1, 4), torch.zeros(1, 4)], layout=torch.strided)
+    topo = UlyssesSPTopology(1, 0, (2,))
+    with pytest.raises(UlyssesSPError):
+        simulate_seq_to_head_sharded([nt], topo, num_heads=4)
+    with pytest.raises(UlyssesSPError):
+        simulate_head_to_seq_sharded([nt], topo, num_heads=4)
+    with pytest.raises(UlyssesSPError):
+        simulate_all_to_all_single([nt], [[2]], [[2]])
+    with pytest.raises(UlyssesSPError):
+        ulysses_backward_anchor(nt.requires_grad_(True))
+    transport = TorchDistributedUlyssesTransport(dist_module=FakeDist(world=1))
+    with pytest.raises(UlyssesSPError):
+        transport.all_to_all_single(nt, input_split_sizes=[2], output_split_sizes=[2])

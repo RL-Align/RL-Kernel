@@ -474,3 +474,39 @@ def test_simulated_wrapper_contract_matches_real_wrapper_boundaries():
                 ),
             ]
         )
+
+
+def test_nested_tensors_rejected_by_layout_helpers_and_simulations():
+    nt = torch.nested.nested_tensor([torch.zeros(1, 4), torch.zeros(1, 4)], layout=torch.strided)
+    topo = UlyssesSPTopology(1, 0, (2,))
+    gdn = Qwen4GDNSPLayout(topo)
+    qsa = Qwen4QSASPLayout(topo)
+    slicing = gdn_head_slicing(16, 32, 128, 128, 1, 0)
+    calls = (
+        lambda: slice_v_axis(nt, 0, slicing),
+        lambda: slice_gdn_state_v_heads(nt, slicing),
+        lambda: gdn.slice_a_log(nt),
+        lambda: gdn.slice_dt_bias(nt),
+        lambda: gdn.slice_conv_state(nt),
+        lambda: gdn.slice_conv_parameters(nt, nt, nt),
+        lambda: gdn.slice_norm_weight(nt),
+        lambda: gdn.reorder_local_conv_channels(nt),
+        lambda: gdn.to_head_sharded(
+            nt,
+            torch.zeros(2, 16, 128),
+            torch.zeros(2, 32, 128),
+            torch.zeros(2, 32, 128),
+            torch.zeros(2, 32),
+            torch.zeros(2, 32),
+        ),
+        lambda: gdn.to_sequence_sharded(nt),
+        lambda: qsa.to_head_sharded(nt, torch.zeros(2, 2, 256), torch.zeros(2, 2, 256)),
+        lambda: qsa.to_sequence_sharded(nt),
+        lambda: gdn.simulate_to_head_sharded([(nt,) * 6]),
+        lambda: gdn.simulate_to_sequence_sharded([nt]),
+        lambda: qsa.simulate_to_head_sharded([(nt,) * 3]),
+        lambda: qsa.simulate_to_sequence_sharded([nt]),
+    )
+    for call in calls:
+        with pytest.raises(UlyssesSPError):
+            call()

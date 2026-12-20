@@ -1383,8 +1383,9 @@ norm_weight_per_head=False, channel_order=("q", "k", "v")) -> dict`:
    shift channel offsets, use wrong rank, ignore non-default channel order (including
    equal-width `("k","q","v")` Q/K swap), break local channel restoration, and inflate
    the tested `channel_total` by 128; all require failed ownership controls, and
-   exceptions raised by tested slicing helpers are recorded as failed checks rather
-   than escaping the harness. Per-rank per-role metadata checks compare tested channel
+   exceptions raised by tested ownership-check slicing helpers are recorded as failed
+   checks rather than escaping the harness (recurrence-loop calls after ownership checks
+   are not wrapped). Per-rank per-role metadata checks compare tested channel
    order, channel totals, global/local channel ranges and canonical local channel
    restoration (conv weight/state) against the independent geometry
    (`control.ownership.channel_order`, `.channel_total`, `.local_channel_total`,
@@ -1533,6 +1534,7 @@ asserted in pytest tests; backward is not part of the harness report dict.
 | locally invalid topology construction (`T=0`, negative/bad shards, bad rank) | `UlyssesSPError` | local `UlyssesSPError` (caller must agree topology before call; a rank raising first can leave peers blocking — caller precondition) |
 | invalid `channel_order` at layout construction | `UlyssesSPError` | local `UlyssesSPError` (not folded; caller must agree `channel_order` before collectives) |
 | invalid role tensor/geometry/dtype/device (including nested tensors rejected via `is_nested` before any `.shape`/shape transform), wrapper shape, `expected_global_heads`; empty observations; `general_errors`/role `error` | `UlyssesSPError` | observation -> `UlyssesSPPreflightError` on every rank |
+| nested output gradient passed to public `Tensor.backward` | N/A | PyTorch autograd rejects nested gradients before entering the custom backward (`RuntimeError: NestedTensorImpl doesn't support sizes`); documented caller precondition, not synchronized preflight |
 | `TorchDistributedUlyssesTransport` invalid `device` syntax at construction | `UlyssesSPError` | `UlyssesSPError` |
 | transport backend/API/device/group/configured mismatch; `group`+`transport` both set; `observe_error`; malformed transport observation/attributes/inconsistent metadata | Ignored / N/A (`P=1` does not inspect transport or dist) | observation -> `UlyssesSPPreflightError` on every rank |
 | simulation split/shape/type/CPU/nested-tensor errors | `UlyssesSPError` | `UlyssesSPError` |
@@ -2047,7 +2049,9 @@ unrun cells):
     wrapper, no CI registration). Maintainers should confirm the format/scope or waive.
   - QSA/GDN fallback scenarios not covered by CPU tests: actual NCCL zero-count
     behavior (release gate for CUDA zero-token support), CUDA device binding/peer
-    device validation, and mixed-rank backward deadlock (documented precondition).
+    device validation, mixed-rank backward deadlock (documented precondition), and
+    nested output gradients passed to public `Tensor.backward` (PyTorch autograd
+    rejects before custom backward; caller precondition).
   - Design document intentionally retains known minor ambiguities/schema details that
     will be pinned by implementation tests; any divergence discovered during
     implementation is recorded in the PR draft and evidence report.
@@ -2096,13 +2100,16 @@ unrun cells):
     next local commit: (1) GDN ownership oracle sizes fixtures from independent
     geometry, validates per-role global/local channel ranges/order/totals and
     canonical local channel restoration (`reorder_local_conv_*`) against independent
-    geometry, records tested-helper exceptions as failed checks, and adds equal-width
-    Q/K order-swap, broken local-restore and inflated-`channel_total` negative tests;
-    (2) nested tensors are rejected via `is_nested` before any `.shape`/shape
-    transform in Qwen4 GDN/QSA wrappers, algorithm observation/backward/output
+    geometry, records tested ownership-check helper exceptions as failed checks, and
+    adds equal-width Q/K order-swap, broken local-restore and inflated-`channel_total`
+    negative tests; (2) nested tensors are rejected via `is_nested` before any
+    `.shape`/shape transform in Qwen4 GDN/QSA wrappers, algorithm observation/output
     validation, simulation helpers and transport, folding into synchronized preflight
-    with bounded 2-rank Gloo regression scenarios (`gdn_nested_q`, `qsa_nested_q`,
-    `gdn_nested_out`); CSR fixture `crow_indices` corrected to legal `[0,2,4]` with
+    with bounded 2-rank Gloo regression scenarios (`gdn_nested_q`,
+    `gdn_nested_q_rank1`, `qsa_nested_q`, `gdn_nested_out`, `qsa_nested_out`);
+    nested output gradients passed to public `Tensor.backward` are rejected by
+    PyTorch autograd before entering the custom backward and remain a documented
+    caller precondition; CSR fixture `crow_indices` corrected to legal `[0,2,4]` with
     invariants enabled; status matrix wording narrowed to actual SP4 inverse coverage.
 - Remaining gaps/limitations (not claimed fixed):
   - **CUDA/NCCL hardware execution is still unrun** (2-rank/4-rank modules, zero-shard

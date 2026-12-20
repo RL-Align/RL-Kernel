@@ -413,6 +413,10 @@ def _build_local_record(
             role_errors.append("role tensor must be a dense tensor, not a nested tensor")
             if tensor.dtype in _SUPPORTED_ACT_DTYPES:
                 dtype_str = dtype_name(tensor.dtype)
+            if expected_heads_valid:
+                resolved_heads = obs.expected_global_heads
+            if expected_dim_valid:
+                resolved_dim = obs.expected_head_dim
             tensors_for_device.append(tensor)
         else:
             observed_shape = list(tensor.shape)
@@ -690,7 +694,8 @@ def _validate_record_fields(
                         expected_heads = global_heads // topo_norm["sp_size"]
                 observed_shape = shape_values["observed_shape"]
                 if observed_shape is None:
-                    errors.append(f"rank {index}: role {r_idx} observed_shape is required")
+                    if role_error is None:
+                        errors.append(f"rank {index}: role {r_idx} observed_shape is required")
                 elif expected_heads is not None and expected_tokens is not None:
                     expected_shape = [expected_tokens, expected_heads, head_dim]
                     if observed_shape != expected_shape:
@@ -1019,9 +1024,6 @@ class _UlyssesExchangeFn(torch.autograd.Function):
                         grad = torch.zeros(shape, dtype=dtype, device=device)
                     elif not isinstance(grad, torch.Tensor):
                         error = "output gradient must be a Tensor or None"
-                        grad = None
-                    elif _is_nested_tensor(grad):
-                        error = "output gradient must be a dense strided tensor, not nested"
                         grad = None
                     elif tuple(grad.shape) != shape or grad.dtype != dtype or grad.device != device:
                         error = "output gradient shape/dtype/device mismatch"

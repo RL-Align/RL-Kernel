@@ -119,30 +119,27 @@ def _check_object(expected: torch.Tensor, observed: torch.Tensor) -> dict[str, A
     return {"status": status, **stats}
 
 
-def _error_check(error: BaseException) -> dict[str, Any]:
-    """Schema-compatible failed check for an exception raised by the tested helper."""
-    return {
-        "status": "failed",
-        "expected_shape": [],
-        "observed_shape": [],
-        "expected_dtype": "unavailable",
-        "observed_dtype": "unavailable",
-        "shape_match": False,
-        "dtype_match": False,
-        "bitwise_equal": False,
-        "mismatched_elements": None,
-        "first_flat_index": None,
-        "total_elements": 0,
-        "error": f"{type(error).__name__}: {error}",
-    }
+def _failed_check(expected: torch.Tensor | None = None) -> dict[str, Any]:
+    """Schema-compatible failed check when a tested helper raises."""
+    if expected is None:
+        expected = torch.zeros(1, dtype=torch.float32)
+        observed = torch.ones(1, dtype=torch.float32)
+    else:
+        observed = torch.empty(0, dtype=expected.dtype)
+    check = _check_object(expected, observed)
+    if check["status"] != "failed":
+        expected = torch.zeros(1, dtype=expected.dtype)
+        observed = torch.ones(1, dtype=expected.dtype)
+        check = _check_object(expected, observed)
+    return check
 
 
 def _metadata_check(expected: Sequence[int], observed_fn: Callable[[], Any]) -> dict[str, Any]:
     """Compare tested integer geometry metadata against independent geometry."""
     try:
         expected_tensor = torch.tensor(tuple(expected), dtype=torch.int64)
-    except Exception as exc:
-        return _error_check(exc)
+    except Exception:
+        return _failed_check()
     try:
         observed = observed_fn()
         if isinstance(observed, (str, bytes)) or not isinstance(observed, (tuple, list)):
@@ -151,8 +148,8 @@ def _metadata_check(expected: Sequence[int], observed_fn: Callable[[], Any]) -> 
         if any(not _is_int(value) for value in observed_values):
             raise TypeError("observed metadata entries must be ints")
         observed_tensor = torch.tensor(observed_values, dtype=torch.int64)
-    except Exception as exc:
-        return _error_check(exc)
+    except Exception:
+        return _failed_check(expected_tensor)
     return _check_object(expected_tensor, observed_tensor)
 
 
@@ -161,12 +158,12 @@ def _safe_check(
 ) -> dict[str, Any]:
     try:
         expected = expected_fn()
-    except Exception as exc:
-        return _error_check(exc)
+    except Exception:
+        return _failed_check()
     try:
         observed = observed_fn()
-    except Exception as exc:
-        return _error_check(exc)
+    except Exception:
+        return _failed_check(expected)
     return _check_object(expected, observed)
 
 
@@ -2249,8 +2246,12 @@ def run_qwen4_gdn_sp_equivalence(
                     exp_cs_df, obs_cs
                 )
             else:
-                for suffix in ("conv_weight", "conv_bias", "conv_state.dim_first"):
-                    checks[f"r{r}.step1.control.ownership.{suffix}"] = _error_check(err_df)
+                for suffix, exp_tensor in (
+                    ("conv_weight", exp_weight),
+                    ("conv_bias", exp_bias),
+                    ("conv_state.dim_first", exp_cs_df),
+                ):
+                    checks[f"r{r}.step1.control.ownership.{suffix}"] = _failed_check(exp_tensor)
             obs_sd, err_sd = _attempt(
                 lambda lay=layout_r: lay.slice_conv_parameters(
                     conv_weight,
@@ -2265,7 +2266,7 @@ def run_qwen4_gdn_sp_equivalence(
                     exp_cs_sd, obs_cs_sd
                 )
             else:
-                checks[f"r{r}.step1.control.ownership.conv_state.sd"] = _error_check(err_sd)
+                checks[f"r{r}.step1.control.ownership.conv_state.sd"] = _failed_check(exp_cs_sd)
             exp_cs_bf_df = _gdn_explicit_expected_channel_slices(
                 conv_state.to(torch.bfloat16), channel_axis=1, geometry=geom
             )
@@ -2281,8 +2282,8 @@ def run_qwen4_gdn_sp_equivalence(
                     exp_cs_bf_df, obs_bf_df_tensor
                 )
             else:
-                checks[f"r{r}.step1.control.ownership.conv_state_bf16.dim_first"] = _error_check(
-                    err_bf_df
+                checks[f"r{r}.step1.control.ownership.conv_state_bf16.dim_first"] = _failed_check(
+                    exp_cs_bf_df
                 )
             obs_bf_sd, err_bf_sd = _attempt(
                 lambda lay=layout_r: lay.slice_conv_parameters(
@@ -2298,7 +2299,9 @@ def run_qwen4_gdn_sp_equivalence(
                     exp_cs_bf_sd, obs_bf_sd_tensor
                 )
             else:
-                checks[f"r{r}.step1.control.ownership.conv_state_bf16.sd"] = _error_check(err_bf_sd)
+                checks[f"r{r}.step1.control.ownership.conv_state_bf16.sd"] = _failed_check(
+                    exp_cs_bf_sd
+                )
             exp_reordered_w = _gdn_expected_channel_slices(
                 conv_weight, channel_axis=0, geometry=geom, order=("q", "k", "v")
             )
@@ -2319,23 +2322,23 @@ def run_qwen4_gdn_sp_equivalence(
                     lambda lay=layout_r, cs=obs_cs: lay.reorder_local_conv_channels(cs),
                 )
             else:
-                checks[f"r{r}.step1.control.ownership.reorder_local_conv_weight"] = _error_check(
-                    err_df
+                checks[f"r{r}.step1.control.ownership.reorder_local_conv_weight"] = _failed_check(
+                    exp_reordered_w
                 )
-                checks[f"r{r}.step1.control.ownership.reorder_local_conv_state"] = _error_check(
-                    err_df
+                checks[f"r{r}.step1.control.ownership.reorder_local_conv_state"] = _failed_check(
+                    exp_reordered_cs
                 )
+            if norm_weight_per_head:
+                exp_norm = norm_weight.narrow(0, *v_range)
+                exp_policy = "per_head"
+            else:
+                exp_norm = norm_weight
+                exp_policy = "replicated"
             norm_obs, norm_err = _attempt(lambda lay=layout_r: lay.slice_norm_weight(norm_weight))
             if norm_err is not None:
-                norm_check = _error_check(norm_err)
+                norm_check = _failed_check(exp_norm)
             else:
                 obs_norm, policy = norm_obs
-                if norm_weight_per_head:
-                    exp_norm = norm_weight.narrow(0, *v_range)
-                    exp_policy = "per_head"
-                else:
-                    exp_norm = norm_weight
-                    exp_policy = "replicated"
                 norm_check = _check_object(exp_norm, obs_norm)
                 if policy != exp_policy:
                     norm_check["status"] = "failed"
