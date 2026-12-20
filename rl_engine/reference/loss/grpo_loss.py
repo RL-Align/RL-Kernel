@@ -7,6 +7,7 @@ from typing import Optional, Sequence, Tuple
 
 import torch
 
+from rl_engine.reference.loss.group_advantages import group_advantages_fixed_order
 from rl_engine.reference.loss.ratio_kl import NativeRatioKLOp
 
 
@@ -68,20 +69,11 @@ class NativeGRPOLossOp:
             group_boundaries=group_boundaries,
         )
 
-        num_groups = int(group_id.max().item()) + 1 if num_sequences else 0
-        counts = flat_rewards.new_zeros(num_groups).index_add_(
-            0, group_id, torch.ones_like(flat_rewards)
-        )
-        sums = flat_rewards.new_zeros(num_groups).index_add_(0, group_id, flat_rewards)
-        sq_sums = flat_rewards.new_zeros(num_groups).index_add_(
-            0, group_id, flat_rewards * flat_rewards
-        )
-
-        means = sums / counts
-        variance = (sq_sums / counts) - means * means
-        stds = variance.clamp_min(eps**2).sqrt()
-
-        return (flat_rewards - means[group_id]) / stds[group_id]
+        # One fixed floating-point order, shared with the distributed reference and the Triton
+        # kernel (see group_advantages.py): the three agree to the bit.
+        sizes = torch.bincount(group_id)
+        boundaries = torch.cat([sizes.new_zeros(1), sizes.cumsum(0)])
+        return group_advantages_fixed_order(flat_rewards, boundaries, std_eps=eps)
 
     @staticmethod
     def expand_advantages(
