@@ -1,0 +1,250 @@
+{
+  "schema_version": "rlkernel.verl.ascend.qwen3_8b_dense_paired.v1",
+  "name": "qwen3-8b-dense-ascend-910b-tp1-cp1-native",
+  "description": "Qwen3-8B Dense single-node Ascend 910B TP=1/CP=1 paired profile, native P path.",
+  "pair": {
+    "pair_id": "qwen3-8b-dense-ascend-910b-tp1-cp1",
+    "role": "native",
+    "counterpart": "qwen3-8b-dense-tp1-cp1-rlkernel.json"
+  },
+  "provenance": {
+    "issue": "RL-Align/RL-Kernel#563",
+    "tasks": [
+      "Task 39",
+      "Task 40"
+    ],
+    "prs": [
+      {
+        "number": 752,
+        "state": "merged",
+        "commit": "5ba0e5f836d2c3e577e0f13c035a3ec6268ef19f",
+        "scope": "Megatron/MindSpeed Ascend training init hooks"
+      },
+      {
+        "number": 892,
+        "state": "open",
+        "branch": "feat/ascend-vllm-rollout-r",
+        "head": "a061970da0dcdd0039cd98ccebf452f47d630b97",
+        "scope": "vLLM-Ascend rollout Attention/FFN/LogP R wiring"
+      }
+    ],
+    "base_main_commit": "3c483c62317f6627c0210f936aa226e275eaaac3",
+    "pr_892_merge_commit": "cf2c27ef35a631cafae042df561ada28ad1a9cb4",
+    "hardware_validation": {
+      "executed": false,
+      "status": "pending_ascend_hardware_and_pr_892_merge",
+      "note": "Configuration and CPU/mock validation only; no NPU end-to-end result is claimed."
+    }
+  },
+  "model": {
+    "repo_id": "Qwen/Qwen3-8B",
+    "revision": "b968826d9c46dd6066d109eabc6255188de91218",
+    "tokenizer_repo_id": "Qwen/Qwen3-8B",
+    "tokenizer_revision": "b968826d9c46dd6066d109eabc6255188de91218",
+    "architecture": "Qwen3ForCausalLM",
+    "model_type": "qwen3",
+    "density": "dense",
+    "num_hidden_layers": 36,
+    "hidden_size": 4096,
+    "intermediate_size": 12288,
+    "num_attention_heads": 32,
+    "num_key_value_heads": 8,
+    "head_dim": 128,
+    "vocab_size": 151936,
+    "padded_vocab_size": 152064,
+    "max_position_embeddings": 40960,
+    "rope_theta": 1000000.0,
+    "rms_norm_eps": 1e-06,
+    "hidden_act": "silu",
+    "swiglu": true,
+    "tie_word_embeddings": false,
+    "attention_bias": false,
+    "qk_norm": true,
+    "dtype": "bfloat16",
+    "quantization": "none"
+  },
+  "hardware": {
+    "platform": "ascend",
+    "device_type": "npu",
+    "chip": "Ascend 910B",
+    "node_count": 1,
+    "device_count": 1,
+    "topology": {
+      "tensor_parallel": 1,
+      "context_parallel": 1,
+      "pipeline_parallel": 1,
+      "data_parallel": 1,
+      "expert_parallel": 1,
+      "sequence_parallel": false,
+      "rollout_prefill_context_parallel": 1,
+      "rollout_decode_context_parallel": 1
+    }
+  },
+  "software": {
+    "python": "3.12",
+    "torch": "2.7.1",
+    "torch_npu": "2.7.1",
+    "cann": "8.2.RC1",
+    "hccn_tool": "8.2.RC1",
+    "vllm": "0.10.2",
+    "vllm_ascend": "0.10.2",
+    "verl": "0.6.0",
+    "megatron_core": "0.18.0",
+    "mindspeed": "0.18.0",
+    "rl_kernel_pr_752_commit": "5ba0e5f836d2c3e577e0f13c035a3ec6268ef19f",
+    "rl_kernel_pr_892_head": "a061970da0dcdd0039cd98ccebf452f47d630b97"
+  },
+  "precision": {
+    "weights": "bfloat16",
+    "activations": "bfloat16",
+    "logits": "float32",
+    "logprob": "float32",
+    "accumulation": "float32",
+    "reduction": "float32"
+  },
+  "batching": {
+    "train_global_batch_size": 8,
+    "train_micro_batch_size": 1,
+    "rollout_batch_size": 1,
+    "samples_per_prompt": 8,
+    "max_prompt_len": 1024,
+    "max_response_len": 7168,
+    "max_model_len": 8192,
+    "max_tokens_per_gpu": 4096,
+    "rollout_steps": 2,
+    "generation_update_interval": 1,
+    "save_freq": 1
+  },
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "top_k": -1,
+    "top_k_disabled": true,
+    "min_p": 0.0,
+    "frequency_penalty": 0.0,
+    "presence_penalty": 0.0,
+    "repetition_penalty": 1.0,
+    "seed": 20260812,
+    "rollout_seed": 42,
+    "logprobs_mode": "processed_logprobs",
+    "skip_special_tokens": false
+  },
+  "data": {
+    "dataset": "BytedTsinghua-SIA/DAPO-Math-17k",
+    "revision": "65877096c24ffa7abc4e4fa5edb95cf3413a5674",
+    "split": "train",
+    "source_file": "data/train-00000-of-00001.parquet",
+    "prompt_format": "vime_dense_math_jsonl",
+    "seed": 20260812,
+    "deduplicate_by_source_index": true,
+    "prepare_script": "rl_engine/integrations/orchestrators/vime/experiments/dense/prepare_dapo_data.py"
+  },
+  "operators": {
+    "attention": {
+      "training": "production",
+      "rollout": "production"
+    },
+    "ffn": {
+      "training": "production",
+      "rollout": "production"
+    },
+    "logp": {
+      "training": "production",
+      "rollout": "production"
+    }
+  },
+  "weight_update": {
+    "protocol": "versioned-publish-import-ack-reject-release",
+    "transport": "shared-memory",
+    "staging": "cpu-full-state",
+    "install_adapter": "in-process-reload",
+    "cache_fence": "VLLMWeightUpdateCacheFence",
+    "full_state_only": true,
+    "lora_supported": false,
+    "require_parameter_change": true,
+    "fail_closed": true
+  },
+  "launch": {
+    "orchestrator": "verl",
+    "entrypoint": "verl.trainer.main_ppo",
+    "launcher": null,
+    "training": {
+      "custom_init_path": null,
+      "native_entrypoint": "megatron.training.initialize"
+    },
+    "rollout": {
+      "plugin": null,
+      "plugin_entry_point": "rl_kernel = rl_engine.integrations.engines.rollout.vllm.runtime:register_vllm_plugin",
+      "native_entrypoint": "vllm_ascend.attention.attention_v1.AscendAttentionBackend",
+      "attention_backend_env": null
+    },
+    "env": {
+      "RL_KERNEL_ATTENTION_CASE": "P/P",
+      "RL_KERNEL_FFN_CASE": "P/P",
+      "RL_KERNEL_LOGP_CASE": "P/P",
+      "RL_KERNEL_VLLM_INTEGRATION": "0",
+      "RL_KERNEL_CUDA_ONLY": "0",
+      "RL_KERNEL_SEED": "20260812",
+      "RL_KERNEL_ROLLOUT_SEED": "42"
+    },
+    "command_template": [
+      "{python}",
+      "-m",
+      "{launch_target}",
+      "--config-name=ppo_megatron_trainer",
+      "actor_rollout_ref.model.path={model_path}",
+      "actor_rollout_ref.actor.optim.lr={learning_rate}",
+      "actor_rollout_ref.actor.megatron.seed={seed}",
+      "actor_rollout_ref.actor.megatron.tensor_model_parallel_size=1",
+      "actor_rollout_ref.actor.megatron.context_parallel_size=1",
+      "actor_rollout_ref.actor.megatron.pipeline_model_parallel_size=1",
+      "actor_rollout_ref.actor.megatron.sequence_parallel=false",
+      "actor_rollout_ref.actor.ppo_mini_batch_size=8",
+      "actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=1",
+      "actor_rollout_ref.rollout.name=vllm",
+      "actor_rollout_ref.rollout.tensor_model_parallel_size=1",
+      "actor_rollout_ref.rollout.temperature={temperature}",
+      "actor_rollout_ref.rollout.top_p={top_p}",
+      "actor_rollout_ref.rollout.top_k={top_k}",
+      "actor_rollout_ref.rollout.max_model_len={max_model_len}",
+      "actor_rollout_ref.rollout.max_num_seqs={rollout_batch_size}",
+      "actor_rollout_ref.rollout.n={samples_per_prompt}",
+      "actor_rollout_ref.rollout.calculate_log_probs=true",
+      "actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=1",
+      "actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=1",
+      "critic.ppo_mini_batch_size=8",
+      "critic.ppo_micro_batch_size_per_gpu=1",
+      "data.tokenizer={tokenizer_path}",
+      "data.train_files={prompt_data}",
+      "data.train_batch_size={train_global_batch_size}",
+      "data.max_prompt_length={max_prompt_len}",
+      "data.max_response_length={max_response_len}",
+      "trainer.device=npu",
+      "trainer.nnodes=1",
+      "trainer.n_gpus_per_node=1",
+      "trainer.total_training_steps={rollout_steps}",
+      "trainer.save_freq={save_freq}"
+    ],
+    "repro_command": "python scripts/check_ascend_qwen3_8b_paired_config.py --mode dry-run --config-dir configs/integrations/orchestrators/verl/ascend"
+  },
+  "paths": {
+    "workspace": null,
+    "model_root": null,
+    "tokenizer_root": null,
+    "prompt_data": null,
+    "output_root": null,
+    "verl_root": null,
+    "vllm_root": null,
+    "megatron_root": null,
+    "mindspeed_root": null,
+    "python": null
+  },
+  "defaults": {
+    "learning_rate": 1e-05,
+    "weight_decay": 0.0,
+    "max_grad_norm": 1.0,
+    "optimizer": "adamw",
+    "gradient_accumulation_steps": 1,
+    "kl_coefficient": 0.0
+  }
+}
