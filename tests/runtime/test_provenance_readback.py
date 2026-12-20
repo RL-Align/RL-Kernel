@@ -507,3 +507,14 @@ def test_split_policy_and_head_sharding_raw_parsing():
     assert rb.HeadShardingReadback.from_dict(head.to_dict()) == head
     with pytest.raises(ValueError):
         rb.HeadShardingReadback(16, 4, (0, 1, 2, 3), "tp", 1, "cyclic")
+
+
+def test_default_topology_probe_distributed_failure_is_explicit(monkeypatch):
+    import torch
+
+    def fail_probe():
+        raise RuntimeError("distributed probe failed")
+
+    monkeypatch.setattr(torch.distributed, "is_initialized", fail_probe)
+    with pytest.raises(ValueError):
+        rb._DefaultTopologyProbe()

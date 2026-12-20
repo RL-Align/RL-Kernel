@@ -4611,6 +4611,94 @@ def _validate_entry_phase_rules(
                 )
 
 
+_TOPOLOGY_AUX_RE = re.compile(r"^(fsdp|ep|sp|ple|tp|cp|dp)_(world_size|rank)$")
+_TOPOLOGY_REQUESTED_SEGMENTS = frozenset(
+    {
+        "request",
+        "requests",
+        "requested",
+        "config",
+        "configuration",
+        "contract",
+        "sharding",
+        "spec",
+        "expected",
+        "desired",
+        "plan",
+        "plans",
+        "plan_only",
+    }
+)
+
+
+def _topology_segment_is_requested(segment: str) -> bool:
+    return (
+        segment in _TOPOLOGY_REQUESTED_SEGMENTS
+        or segment.startswith("request")
+        or segment.endswith("_config")
+    )
+
+
+def _validate_aux_topology_evidence(
+    entry: Qwen4OperatorEntry,
+    *,
+    topology: RuntimeTopologyReadback,
+    op_path: str,
+    issues: list[RuntimeProvenanceIssue],
+) -> None:
+    for aux_key, aux_value in sorted(entry.auxiliary_evidence.items()):
+        tail = aux_key.rsplit(".", 1)[-1]
+        match = _TOPOLOGY_AUX_RE.fullmatch(tail)
+        if match is None:
+            continue
+        segments = [segment.strip().lower() for segment in aux_key.split(".")[:-1]]
+        if any(_topology_segment_is_requested(segment) for segment in segments):
+            continue
+        path = f"{op_path}.auxiliary_evidence.{aux_key}"
+        if re.fullmatch(r"-?[0-9]+", aux_value.strip()) is None:
+            _add_issue(
+                issues,
+                TOPOLOGY_MEMBERSHIP,
+                path,
+                "execution topology evidence must be an integer",
+            )
+            continue
+        value = int(aux_value.strip())
+        axis = match.group(1)
+        kind = match.group(2)
+        item = topology.groups[axis]
+        expected = item.size if kind == "world_size" else item.rank
+        if value != expected:
+            _add_issue(
+                issues,
+                TOPOLOGY_MEMBERSHIP,
+                path,
+                f"execution topology evidence {axis} {kind}={value} conflicts with "
+                f"topology axis value {expected}",
+            )
+    aux = entry.auxiliary_evidence
+    world_raw = aux.get("dispatch.pcp_cp_world_size")
+    rank_raw = aux.get("dispatch.pcp_cp_rank")
+    if (
+        isinstance(world_raw, str)
+        and isinstance(rank_raw, str)
+        and re.fullmatch(r"[0-9]+", world_raw) is not None
+        and re.fullmatch(r"[0-9]+", rank_raw) is not None
+    ):
+        world = int(world_raw)
+        rank = int(rank_raw)
+        cp_axis = topology.groups["cp"]
+        if world > 0 and 0 <= rank < world and (
+            world != cp_axis.size or rank != cp_axis.rank
+        ):
+            _add_issue(
+                issues,
+                TOPOLOGY_MEMBERSHIP,
+                op_path,
+                "PCP cp_world_size/cp_rank must match topology CP axis",
+            )
+
+
 def _validate_operator_entry(
     entry: Qwen4OperatorEntry,
     key: str,
@@ -5075,6 +5163,7 @@ def _validate_operator_entry(
                 "logp entry requires logp.fused_lm_head true/false evidence",
             )
     _validate_entry_phase_rules(entry, op_path=op_path, issues=issues)
+    _validate_aux_topology_evidence(entry, topology=topology, op_path=op_path, issues=issues)
     _validate_quant_recipe(entry, role=role, qsa_cache=qsa_cache, op_path=op_path, issues=issues)
     _validate_split_policy(entry, role=role, topology=topology, op_path=op_path, issues=issues)
     if entry.split_policy.fallback:
@@ -7254,6 +7343,8 @@ def _aggregate_entry_problems(role: str, entry: Qwen4OperatorEntry) -> list[str]
         problems.append("split fallback invariants are not propagated to entry fallback")
     if _aux_has_fallback(aux) and not entry.fallback:
         problems.append("auxiliary fallback evidence present while entry fallback is false")
+    if any(key.startswith("dispatch.pcp_") for key in aux):
+        problems.append("PCP topology/phase evidence cannot be aggregated and dropped")
     phase_issues: list[RuntimeProvenanceIssue] = []
     _validate_entry_phase_rules(entry, op_path="aggregate", issues=phase_issues)
     problems.extend(

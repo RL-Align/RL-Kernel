@@ -628,8 +628,10 @@ class _DefaultTopologyProbe:
         self.distributed_available = bool(torch.distributed.is_available())
         try:
             self.distributed_initialized = bool(torch.distributed.is_initialized())
-        except Exception:
-            self.distributed_initialized = False
+        except Exception as exc:
+            raise ValueError(
+                "failed to probe torch.distributed initialization state"
+            ) from exc
         if self.distributed_initialized and self.distributed_available:
             self.world_size = int(torch.distributed.get_world_size())
             self.rank = int(torch.distributed.get_rank())

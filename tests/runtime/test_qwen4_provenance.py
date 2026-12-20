@@ -3892,3 +3892,63 @@ def test_review39_p1_4_aggregate_preserves_strict_failures(
         q4.aggregate_role_readbacks(
             key, {key: missing_plan_backend}, observed_phases=("decode",)
         )
+
+
+def test_review39_p1_5_topology_evidence_consistency(fixture_catalog, fixture_prov):
+    base = fixture_prov.operators["gemm"]
+    # Execution topology evidence contradicting the topology axes fails strict.
+    for aux_key, aux_value in (
+        ("dispatch.execution.tp_world_size", "4"),
+        ("vllm.execution.tp_world_size", "4"),
+        ("operator_readback.provenance.execution.tp_world_size", "4"),
+        ("vllm.execution.cp_world_size", "2"),
+        ("vllm.execution.tp_rank", "1"),
+        ("vllm.execution.tp_world_size", "not-an-int"),
+    ):
+        aux = dict(base.auxiliary_evidence)
+        aux[aux_key] = aux_value
+        verdict = q4.validate_qwen4_runtime_provenance(
+            _set_entry(fixture_prov, "gemm", replace(base, auxiliary_evidence=aux)),
+            allow_metadata_only=True,
+        )
+        assert q4.TOPOLOGY_MEMBERSHIP in _codes(verdict), (aux_key, verdict)
+
+    # Requested/config topology fields are distinct from actual execution evidence.
+    aux = dict(base.auxiliary_evidence)
+    aux["vime.request.tp_world_size"] = "4"
+    aux["operator_readback.provenance.request.tp_world_size"] = "4"
+    aux["vllm.execution.tp_world_size"] = "1"
+    verdict = q4.validate_qwen4_runtime_provenance(
+        _set_entry(fixture_prov, "gemm", replace(base, auxiliary_evidence=aux)),
+        allow_metadata_only=True,
+    )
+    assert verdict.passed, verdict.issues
+
+    # PCP evidence must agree with the topology CP axis.
+    qsa_key = "qsa.attention.decode@phase=decode"
+    qsa_base = fixture_prov.operators[qsa_key]
+    pcp_aux = dict(qsa_base.auxiliary_evidence)
+    pcp_aux.update(
+        {
+            "dispatch.attention_phase": "decode",
+            "dispatch.pcp_cp_world_size": "2",
+            "dispatch.pcp_cp_rank": "1",
+            "dispatch.pcp_kv_storage": "token_sharded",
+            "dispatch.pcp_attention_queries": "disjoint_cp_partitions",
+            "dispatch.pcp_attention_merge": "rank_ordered_output_gather_no_reduction",
+        }
+    )
+    verdict = q4.validate_qwen4_runtime_provenance(
+        _set_entry(fixture_prov, qsa_key, replace(qsa_base, auxiliary_evidence=pcp_aux)),
+        allow_metadata_only=True,
+    )
+    assert q4.TOPOLOGY_MEMBERSHIP in _codes(verdict)
+    assert not verdict.passed
+
+    axes = {axis: rb.TopologyAxisReadback(1, 0, "none", ()) for axis in rb.TOPOLOGY_AXES}
+    axes["cp"] = rb.TopologyAxisReadback(2, 1, "nccl", (0, 1))
+    cp_topology = _topology(world_size=2, rank=1, initialized=True, axes=axes)
+    cp_prov = _resign(fixture_prov, topology=cp_topology)
+    matched = _set_entry(cp_prov, qsa_key, replace(qsa_base, auxiliary_evidence=pcp_aux))
+    verdict = q4.validate_qwen4_runtime_provenance(matched, allow_metadata_only=True)
+    assert verdict.passed, verdict.issues
