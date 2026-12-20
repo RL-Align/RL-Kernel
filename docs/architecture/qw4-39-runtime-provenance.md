@@ -165,7 +165,11 @@ malformed integer evidence fails closed, and `dispatch.pcp_cp_world_size`/`dispa
 must equal topology `groups["cp"]` (`TOPOLOGY_MEMBERSHIP`). Requested/configured topology fields
 (path segments such as `request`, `requested`, `config`, `contract`, `sharding`, `spec`,
 `plan`, or explicit `requested_*` key names) are explicitly not compared to actual topology,
-so configuration values are distinguished from recorded live execution evidence.
+so configuration values are distinguished from recorded live execution evidence. Adapters
+semantically walk nested provenance mappings before flattening hashes depth>=3 mappings,
+lift detected topology fields into aux keys so strict still compares them against topology
+axes (malformed integers and conflicting outer/nested values raise `ValueError`), and skip
+opaque `semantic_instance`/`deterministic_projection` and requested/config subtrees.
 
 Axis `{size, rank, transport, members}` has two distinct forms:
 - **Unsharded sentinel** (`None` input): exactly `{size:1, rank:0, transport:"none",
@@ -928,7 +932,8 @@ Split policy (`SplitPolicyReadback`: `split_kind`, `requested_mode`, `requested_
   `ValueError`, and a single consistent active plan backend synthesizes missing
   `split.plan_backend`. Legacy summary mappings carrying summary-level split fields plus a
   single complete nested `actual_split_kv_plans` entry are merged and conflict-checked
-  rather than rejected as incomplete. Validated plan fields are normalized into flattened
+  rather than rejected as incomplete; nested mappings inside those list entries are also
+  recursively visited so a wrapped active plan cannot hide behind merged summary fields. Validated plan fields are normalized into flattened
   aux (`<prefix>.split_kv.*`, single-plan list hashes omitted; unverified plan-list/plan-set
   aux keys fail strict). Requested-only `requested_split_kv_*` aux fields accompanying no
   actual plan field are treated as requested configuration and ignored rather than
@@ -1158,7 +1163,11 @@ a scope outside the role's catalog scope raises. Field sourcing is explicit per 
     checks, phase markers (shared phase attestation rules), and topology fields consistent
     with outer execution evidence (lifted into aux for strict topology comparison as above);
     non-reference nested component `actual_backend`/`backend_id` paths remain component
-    scoped while any reference/placeholder value fails closed. Source production/reference
+    scoped while any reference/placeholder value fails closed. Both dispatch and
+    OperatorReadback adapters semantically scan nested mappings (including maps that
+    flattening would hash to `_sha256`) for `actual_backend`/`gemm_backend`/`backend_id`
+    reference or placeholder values and `core_actual_backends` conflicts before hashing,
+    and apply the same `capability.implementation_kind` flag resolution. Source production/reference
     evidence (`production_ready`/`reference_only` bool keys found recursively in
     provenance) must agree and be bool (conflicts/non-bool raise `ValueError`); explicit
     flags and capability-derived flags may not contradict source flags (dispatch and
@@ -1803,12 +1812,14 @@ fixture is the normative strict-positive schema test; no abbreviated example is 
     `operators[runtime_role]`; no lossy string flattening for validation (a string consumer
     may project `split_kind`/modes only after field-level comparison).
   - Requested backend: QW4-39 admits policy tokens (`auto`, `production`, `rl_kernel`) when
-    the entry is production-ready/reference-free; QW4-02 strict currently requires
-    requested == actual. To avoid divergent verdicts, QW4-39 owns the operator strict verdict
-    for policy resolution; QW4-02/join must accept a resolved `auto`/policy requested_backend
-    backed by QW4-39 production evidence (or defer to the QW4-39 verdict) and compare
-    `actual_backend`/kernel/schedule/accumulator/recipe directly. This remains a merge gate
-    with QW4-02 before enabling any join emitter.
+    the entry is production-ready/reference-free; QW4-02 PR #1002 now also permits
+    `auto`/`default` requested policies whose resolved actual backend differs from the policy
+    token. To avoid divergent verdicts, QW4-39 still owns the operator strict verdict for
+    requested-policy resolution (including `production`/`rl_kernel` and fallback
+    requirements); QW4-02/join must accept a resolved `auto`/`default`/policy
+    `requested_backend` backed by QW4-39 production evidence (or defer to the QW4-39 verdict)
+    and compare `actual_backend`/kernel/schedule/accumulator/recipe directly. This join
+    mapping remains a proposal/merge gate with QW4-02 before enabling any join emitter.
   Proposed join schema literal `rlkernel.qwen4.qw4_02_join.v1` with exact keys: `schema`;
   `layer_id` (QW4-02 numeric ID; null only if QW4-02 emits null for embedding/output until
   confirmed); `layer_type` in `{"gdn","qsa","ple","embedding","output"}`; `sublayer`

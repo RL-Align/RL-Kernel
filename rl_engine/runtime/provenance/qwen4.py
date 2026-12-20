@@ -3375,6 +3375,12 @@ def _extract_source_split_plans(provenance: Mapping[str, Any]) -> list[dict[str,
                         if key not in merged:
                             merged[key] = item
                     add_plan(_validate_split_plan_mapping(merged, path))
+                    # Nested plan evidence inside the list entry must not hide behind
+                    # the merged direct fields (for example {"split_kv": active_plan}).
+                    for key in sorted(child):
+                        if key in _SPLIT_PLAN_FIELD_MAP:
+                            continue
+                        visit(child[key], f"{path}.{active_list_key}[0].{key}")
                     for key in sorted(value):
                         if key == active_list_key:
                             continue
@@ -4844,24 +4850,109 @@ def _core_actual_backends_problems(value: Any) -> list[tuple[str, str]]:
     return problems
 
 
+_OPAQUE_PROVENANCE_SEGMENTS = frozenset({"semantic_instance", "deterministic_projection"})
+
+
+def _walk_mapping_topology_evidence(
+    value: Any,
+    path_parts: tuple[str, ...],
+    *,
+    label: str,
+) -> list[tuple[tuple[str, ...], tuple[str | None, str], int]]:
+    entries: list[tuple[tuple[str, ...], tuple[str | None, str], int]] = []
+    if isinstance(value, Mapping):
+        for key, raw in value.items():
+            if not isinstance(key, str):
+                continue
+            key_parts = tuple(part for part in key.split("."))
+            child_parts = (*path_parts, *key_parts)
+            lowered_parts = tuple(part.strip().lower() for part in child_parts)
+            if any(part in _OPAQUE_PROVENANCE_SEGMENTS for part in lowered_parts):
+                continue
+            if any(_topology_segment_is_requested(part) for part in lowered_parts[:-1]):
+                continue
+            tail = lowered_parts[-1]
+            target = _topology_aux_target(tail, list(lowered_parts[:-1]))
+            if target is not None:
+                if isinstance(raw, bool) or not isinstance(raw, int):
+                    location = ".".join(child_parts)
+                    prefix = f"{label}." if label else ""
+                    raise ValueError(
+                        f"{prefix}{location} execution topology evidence must be an integer"
+                    )
+                entries.append((child_parts, target, raw))
+                continue
+            if tail == "sequences" and isinstance(raw, (list, tuple)):
+                continue
+            if isinstance(raw, Mapping):
+                entries.extend(_walk_mapping_topology_evidence(raw, child_parts, label=label))
+            elif isinstance(raw, (list, tuple)):
+                for index, item in enumerate(raw):
+                    if isinstance(item, (Mapping, list, tuple)):
+                        list_parts = (*child_parts[:-1], f"{child_parts[-1]}_{index}")
+                        entries.extend(
+                            _walk_mapping_topology_evidence(item, list_parts, label=label)
+                        )
+    elif isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            if isinstance(item, (Mapping, list, tuple)):
+                if path_parts:
+                    list_parts = (*path_parts[:-1], f"{path_parts[-1]}_{index}")
+                else:
+                    list_parts = (f"item_{index}",)
+                entries.extend(_walk_mapping_topology_evidence(item, list_parts, label=label))
+    return entries
+
+
 def _mapping_topology_evidence(
-    mapping: Mapping[str, Any], path: str
+    mapping: Mapping[str, Any],
+    path: str,
+    *,
+    base_segments: tuple[str, ...] = (),
 ) -> dict[tuple[str | None, str], int]:
     evidence: dict[tuple[str | None, str], int] = {}
-    for key, raw in mapping.items():
-        if not isinstance(key, str):
-            continue
-        tail = key.rsplit(".", 1)[-1]
-        segments = [segment.strip().lower() for segment in key.split(".")[:-1]]
-        target = _topology_aux_target(tail, segments)
-        if target is None:
-            continue
-        if any(_topology_segment_is_requested(segment) for segment in segments):
-            continue
-        if isinstance(raw, bool) or not isinstance(raw, int):
-            raise ValueError(f"{path}.{key} execution topology evidence must be an integer")
-        evidence[target] = raw
+    for _, target, value in _walk_mapping_topology_evidence(
+        mapping, tuple(base_segments), label=path
+    ):
+        if target in evidence and evidence[target] != value:
+            raise ValueError("conflicting execution topology evidence in source provenance")
+        evidence[target] = value
     return evidence
+
+
+def _topology_aux_from_provenance(
+    provenance: Mapping[str, Any], *, prefix_parts: tuple[str, ...]
+) -> dict[str, str]:
+    evidence: dict[tuple[str | None, str], tuple[int, str]] = {}
+    aux: dict[str, str] = {}
+    for key_parts, target, value in _walk_mapping_topology_evidence(
+        provenance, tuple(prefix_parts), label=""
+    ):
+        aux_key = ".".join(key_parts)
+        if target in evidence and evidence[target][0] != value:
+            raise ValueError(
+                "conflicting execution topology evidence between "
+                f"{evidence[target][1]!r} and {aux_key!r}"
+            )
+        evidence[target] = (value, aux_key)
+        aux[aux_key] = str(value)
+    return aux
+
+
+def _merge_nested_topology_aux(
+    flat: dict[str, str],
+    provenance: Mapping[str, Any],
+    *,
+    prefix_parts: tuple[str, ...],
+) -> None:
+    for aux_key, aux_value in _topology_aux_from_provenance(
+        provenance, prefix_parts=prefix_parts
+    ).items():
+        if aux_key in flat:
+            if flat[aux_key] != aux_value:
+                raise ValueError(f"auxiliary evidence key collision at {aux_key!r}")
+            continue
+        flat[aux_key] = aux_value
 
 
 def _validate_packed_sequence_evidence(
@@ -4916,7 +5007,9 @@ def _validate_packed_sequence_evidence(
                         f"execution.sequences[{index}].operator.{field} has placeholder token"
                     )
         for target, value in _mapping_topology_evidence(
-            operator, f"execution.sequences[{index}].operator"
+            operator,
+            f"execution.sequences[{index}].operator",
+            base_segments=("execution",),
         ).items():
             if target in outer and outer[target] != value:
                 raise ValueError(
@@ -5331,6 +5424,30 @@ def _validate_operator_entry(
                     f"{op_path}.auxiliary_evidence.{aux_key}",
                     "source provenance reports reference_only=true",
                 )
+        elif lowered_tail == "implementation_kind":
+            segments = aux_key.split(".")
+            if len(segments) >= 2 and segments[-2].strip().lower() == "capability":
+                if lowered_value not in {"production", "reference", "deterministic"}:
+                    _add_issue(
+                        issues,
+                        OPERATOR_POLICY_INVALID,
+                        f"{op_path}.auxiliary_evidence.{aux_key}",
+                        "capability implementation_kind auxiliary evidence is invalid",
+                    )
+                elif lowered_value == "reference":
+                    _add_issue(
+                        issues,
+                        OPERATOR_REFERENCE_ONLY,
+                        f"{op_path}.auxiliary_evidence.{aux_key}",
+                        "source capability reports implementation_kind=reference",
+                    )
+                elif lowered_value == "deterministic" and entry.production_ready:
+                    _add_issue(
+                        issues,
+                        OPERATOR_POLICY_MISMATCH,
+                        f"{op_path}.auxiliary_evidence.{aux_key}",
+                        "deterministic capability conflicts with production_ready entry",
+                    )
     platform_source = aux.get("operator_readback.platform_source")
     if platform_source is not None:
         if platform_source not in {
@@ -6377,6 +6494,65 @@ def _extract_recorded_requested_backend(provenance: Mapping[str, Any]) -> str | 
     return values[0][1]
 
 
+def _extract_capability_evidence(
+    provenance: Mapping[str, Any],
+) -> tuple[str | None, str | None]:
+    capability = provenance.get("capability")
+    if not isinstance(capability, Mapping):
+        return None, None
+    raw_kind = capability.get("implementation_kind")
+    if raw_kind is not None and not isinstance(raw_kind, str):
+        raise ValueError("capability.implementation_kind must be a string")
+    cap_backend = capability.get("backend_id")
+    if cap_backend is not None and (not isinstance(cap_backend, str) or not cap_backend.strip()):
+        raise ValueError("capability.backend_id must be a non-empty string")
+    return raw_kind, cap_backend
+
+
+_BACKEND_EVIDENCE_TAILS = frozenset({"actual_backend", "gemm_backend", "backend_id"})
+
+
+def _validate_nested_backend_evidence(provenance: Mapping[str, Any]) -> None:
+    def visit(value: Any, path: str, context: tuple[str, ...]) -> None:
+        if isinstance(value, Mapping):
+            for key, raw in value.items():
+                if not isinstance(key, str):
+                    continue
+                key_parts = tuple(part for part in key.split("."))
+                lowered_parts = tuple(part.strip().lower() for part in (*context, *key_parts))
+                if any(part in _OPAQUE_PROVENANCE_SEGMENTS for part in lowered_parts):
+                    continue
+                tail = lowered_parts[-1]
+                child_path = f"{path}.{key}"
+                if tail == "core_actual_backends":
+                    if raw is None:
+                        continue
+                    problems = _core_actual_backends_problems(raw)
+                    if problems:
+                        raise ValueError(
+                            f"{child_path}: " + "; ".join(message for _, message in problems)
+                        )
+                    continue
+                if tail in _BACKEND_EVIDENCE_TAILS:
+                    if raw is None:
+                        continue
+                    if not isinstance(raw, str) or not raw.strip():
+                        raise ValueError(f"invalid backend evidence at {child_path}: {raw!r}")
+                    if is_reference_like(raw):
+                        raise ValueError(f"backend evidence at {child_path} is reference-like")
+                    if placeholder_tokens_in(raw):
+                        raise ValueError(
+                            f"backend evidence at {child_path} contains placeholder token"
+                        )
+                    continue
+                visit(raw, child_path, lowered_parts)
+        elif isinstance(value, (list, tuple)):
+            for index, item in enumerate(value):
+                visit(item, f"{path}[{index}]", context)
+
+    visit(provenance, "provenance", ())
+
+
 def _extract_phase_attestation(
     provenance: Mapping[str, Any],
     *,
@@ -6394,6 +6570,7 @@ def _extract_phase_attestation(
         if isinstance(sequences, (list, tuple)):
             for sequence in sequences:
                 if isinstance(sequence, Mapping):
+                    maps.append(sequence)
                     sequence_operator = sequence.get("operator")
                     if isinstance(sequence_operator, Mapping):
                         maps.append(sequence_operator)
@@ -6403,6 +6580,13 @@ def _extract_phase_attestation(
         for mapping in maps:
             if key in mapping and mapping[key] is not None:
                 found.append(mapping[key])
+        return found
+
+    def collect_sources(key: str) -> list[tuple[int, Any]]:
+        found: list[tuple[int, Any]] = []
+        for index, mapping in enumerate(maps):
+            if key in mapping and mapping[key] is not None:
+                found.append((index, mapping[key]))
         return found
 
     if not require_phase_marker:
@@ -6478,10 +6662,12 @@ def _extract_phase_attestation(
         pcp_marker = True
     # captured phases
     captured_set: set[str] = set()
-    captured_lists = collect("captured_attention_phases")
-    for value in captured_lists:
+    captured_sources: list[tuple[int, set[str]]] = []
+    captured_lists = collect_sources("captured_attention_phases")
+    for source_index, value in captured_lists:
         if not isinstance(value, (list, tuple)):
             raise ValueError("captured_attention_phases must be a list or tuple")
+        source_phases: set[str] = set()
         for item in value:
             if not isinstance(item, str):
                 raise ValueError("captured_attention_phases entries must be strings")
@@ -6490,15 +6676,24 @@ def _extract_phase_attestation(
             if item == "pcp":
                 pcp_marker = True
             elif item in ("prefill", "chunked_prefill", "decode"):
+                source_phases.add(item)
                 captured_set.add(item)
             else:
                 raise ValueError(f"unknown captured attention phase {item!r}")
+        captured_sources.append((source_index, source_phases))
     captured_single = next(iter(captured_set)) if len(captured_set) == 1 else None
     if len(captured_set) > 1:
         if explicit_phase is None or explicit_phase not in captured_set:
             raise ValueError(
                 "captured_attention_phases with multiple phases requires matching explicit phase"
             )
+    if explicit_phase is not None:
+        for _, source_phases in captured_sources:
+            if source_phases and explicit_phase not in source_phases:
+                raise ValueError(
+                    "captured_attention_phases at an individual source does not include "
+                    "the explicit phase"
+                )
 
     # counts
     def int_marker(key: str) -> int | None:
@@ -6593,6 +6788,9 @@ def _extract_phase_attestation(
             raise ValueError("explicit phase marker does not match phase_scope")
         if captured_set and expected_phase not in captured_set:
             raise ValueError("captured_attention_phases does not include phase_scope")
+        for _, source_phases in captured_sources:
+            if source_phases and expected_phase not in source_phases:
+                raise ValueError("captured_attention_phases does not include phase_scope")
         if expected_phase in ("prefill", "chunked_prefill"):
             expected_chunk = "true" if expected_phase == "chunked_prefill" else "false"
             if chunked is None:
@@ -6699,6 +6897,7 @@ def operator_backend_from_dispatch_provenance(
     prov = _require_mapping(provenance, "provenance")
     if _contains_profile_only_evidence(prov):
         raise ValueError("profile_only provenance is not real execution evidence")
+    _validate_nested_backend_evidence(prov)
     key = _validate_adapter_scope(role, layer_scope, phase_scope, callsite_scope, operator_key)
     if not isinstance(platform, str) or platform not in PLATFORMS:
         raise ValueError(f"invalid platform: {platform!r}")
@@ -6736,22 +6935,13 @@ def operator_backend_from_dispatch_provenance(
         role=role,
     )
     _dispatch_platform_check(prov, platform)
-    capability = prov.get("capability")
-    cap_kind = None
-    if isinstance(capability, Mapping):
-        raw_kind = capability.get("implementation_kind")
-        if raw_kind is not None:
-            if not isinstance(raw_kind, str):
-                raise ValueError("capability.implementation_kind must be a string")
-            cap_kind = raw_kind
-        cap_backend = capability.get("backend_id")
-        if (
-            actual_source in {"actual_backend", "capability.backend_id"}
-            and isinstance(cap_backend, str)
-            and cap_backend.strip()
-            and cap_backend != actual
-        ):
-            raise ValueError("capability.backend_id disagrees with actual_backend")
+    cap_kind, cap_backend = _extract_capability_evidence(prov)
+    if (
+        actual_source in {"actual_backend", "capability.backend_id"}
+        and cap_backend is not None
+        and cap_backend != actual
+    ):
+        raise ValueError("capability.backend_id disagrees with actual_backend")
     prod_flag, ref_flag = _resolve_flags(
         actual,
         kernel_id,
@@ -6785,10 +6975,11 @@ def operator_backend_from_dispatch_provenance(
     phase_aux = _extract_phase_attestation(prov, phase_scope=phase_scope)
     flat = flatten_provenance(prov, source=source, prefix=source)
     _strip_validated_split_plan_flat(flat, prefix=source, plans=source_split_plans)
+    _merge_nested_topology_aux(flat, prov, prefix_parts=(source,))
     sequence_aux = _sequence_topology_aux(source, sequence_topology)
-    for key, value in sequence_aux.items():
-        if key in flat and flat[key] != value:
-            raise ValueError(f"auxiliary evidence key collision at {key!r}")
+    for aux_key, value in sequence_aux.items():
+        if aux_key in flat and flat[aux_key] != value:
+            raise ValueError(f"auxiliary evidence key collision at {aux_key!r}")
     base_aux: dict[str, str] = {
         "dispatch.provenance_source": source,
         "dispatch.actual_backend_source": actual_source,
@@ -6927,6 +7118,7 @@ def operator_backend_from_operator_readback(
     prov = _require_mapping(readback.provenance, "readback.provenance")
     if _contains_profile_only_evidence(prov):
         raise ValueError("profile_only provenance is not real execution evidence")
+    _validate_nested_backend_evidence(prov)
     if not isinstance(kernel_id, str) or not kernel_id.strip():
         raise ValueError("kernel_id must be a non-empty string")
     if not isinstance(schedule_id, str) or not schedule_id.strip():
@@ -6981,12 +7173,20 @@ def operator_backend_from_operator_readback(
         reasons.update(raw_prior)
     if fallback and not reasons:
         raise ValueError("operator readback fallback requires a reason")
+    cap_kind, cap_backend = _extract_capability_evidence(prov)
+    if (
+        actual_source in {"actual_backend", "capability.backend_id"}
+        and cap_backend is not None
+        and cap_backend != actual
+    ):
+        raise ValueError("capability.backend_id disagrees with actual_backend")
     prod_flag, ref_flag = _resolve_flags(
         actual,
         kernel_id,
         schedule_id,
         production_ready,
         reference_only,
+        capability_kind=cap_kind,
         reference_fields=(),
         source_flags=_extract_provenance_flags(prov),
     )
@@ -7000,10 +7200,11 @@ def operator_backend_from_operator_readback(
     )
     if helper_injected:
         flat.pop("operator_readback.provenance.runtime_platform", None)
+    _merge_nested_topology_aux(flat, prov, prefix_parts=("operator_readback", "provenance"))
     sequence_aux = _sequence_topology_aux("operator_readback.provenance", sequence_topology)
-    for key, value in sequence_aux.items():
-        if key in flat and flat[key] != value:
-            raise ValueError(f"auxiliary evidence key collision at {key!r}")
+    for aux_key, value in sequence_aux.items():
+        if aux_key in flat and flat[aux_key] != value:
+            raise ValueError(f"auxiliary evidence key collision at {aux_key!r}")
     base_aux: dict[str, str] = {
         "operator_readback.actual_backend_source": actual_source,
         "operator_readback.actual_backend": actual,
@@ -7736,6 +7937,11 @@ def _aggregate_entry_problems(role: str, entry: Qwen4OperatorEntry) -> list[str]
         problems.append("auxiliary fallback evidence present while entry fallback is false")
     if any(key.startswith("dispatch.pcp_") for key in aux):
         problems.append("PCP topology/phase evidence cannot be aggregated and dropped")
+    for aux_key in sorted(aux):
+        if aux_key.startswith("split.") and aux_key != "split.plan_backend":
+            problems.append(
+                f"split auxiliary evidence {aux_key!r} is not allowed; use split_policy.source"
+            )
     requested = entry.requested_backend
     if requested != entry.actual_backend:
         low_requested = requested.strip().lower()
@@ -7810,15 +8016,39 @@ def _aggregate_entry_problems(role: str, entry: Qwen4OperatorEntry) -> list[str]
         identities = tuple(
             item for item in catalog[role] if isinstance(item, QualifiedOperatorIdentity)
         )
-        required: dict[str, set[str]] = {}
-        for identity in identities:
-            for key, expected in identity.required_aux.items():
-                required.setdefault(key, set()).add(expected)
-        for key, expected_values in sorted(required.items()):
-            if aux.get(key) not in expected_values:
-                problems.append(
-                    f"required qualified auxiliary evidence {key!r} is missing or mismatched"
-                )
+        if identities:
+            base_matches = [
+                identity
+                for identity in identities
+                if entry.actual_backend == identity.actual_backend
+                and entry.kernel_id == identity.kernel_id
+                and entry.schedule_id == identity.schedule_id
+            ]
+            if not base_matches:
+                problems.append("identity does not match a qualified catalog identity")
+            else:
+                matched = False
+                for identity in base_matches:
+                    if entry.platform not in identity.platforms:
+                        continue
+                    if any(
+                        aux.get(key) != expected for key, expected in identity.required_aux.items()
+                    ):
+                        continue
+                    if entry.accumulator_dtype != identity.accumulator_dtype:
+                        continue
+                    if (
+                        entry.production_ready != identity.production_ready
+                        or entry.reference_only != identity.reference_only
+                    ):
+                        continue
+                    matched = True
+                    break
+                if not matched:
+                    problems.append(
+                        "identity does not match a qualified catalog identity or required "
+                        "auxiliary evidence is missing/mismatched"
+                    )
     return problems
 
 
@@ -7933,7 +8163,9 @@ def aggregate_role_readbacks(
             if getattr(entry.split_policy, field_name) != getattr(first.split_policy, field_name):
                 raise ValueError(f"aggregate split semantic divergence in {field_name}")
         for key, value in entry.auxiliary_evidence.items():
-            if is_selector_dependent_aux_key(key):
+            if is_selector_dependent_aux_key(key) and not (
+                key.rsplit(".", 1)[-1] == "mode" and not _is_phase_marker_aux_key(key)
+            ):
                 continue
             if key in merged_aux and merged_aux[key] != value:
                 raise ValueError(f"aggregate auxiliary evidence conflict at {key!r}")
