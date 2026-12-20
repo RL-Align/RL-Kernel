@@ -77,6 +77,5 @@ def test_matches_vllm_topk_softmax_bitwise(dtype, renormalize):
         got_w, got_ids = route_topk(logits, K, renormalize=renormalize)
         where = f"{name}, {dtype}, renormalize={renormalize}, vLLM {_VLLM}"
         assert torch.equal(got_ids, want_ids), f"expert ids differ ({where})"
-        assert torch.equal(
-            got_w.view(torch.int32), want_w.view(torch.int32)
-        ), f"weight bits differ ({where})"
+        same_bits = torch.equal(got_w.view(torch.int32), want_w.view(torch.int32))
+        assert same_bits, f"weight bits differ ({where})"
