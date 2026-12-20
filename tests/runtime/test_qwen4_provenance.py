@@ -5635,6 +5635,226 @@ def test_review39_round3_reviewer_followups(fixture_catalog, fixture_prov):
     ragged_record = q4.operator_backend_from_dispatch_provenance(ragged_payload, **phase_kwargs)
     assert ragged_record.operator_key == "gemm@phase=decode"
 
+    # R1: deep phase evidence in nested sequences and dotted keys is inspected
+    # by both adapters, and strict checks deep phase aux paths.
+    for deep_execution in (
+        {"operator": {"core": {"sequences": [{"captured_attention_phases": ["prefill"]}]}}},
+        {"operator.core.captured_attention_phases": ["prefill"]},
+    ):
+        deep_phase_payload = {
+            "requested_backend": "auto",
+            "actual_backend": base.actual_backend,
+            "platform": "cuda",
+            "fallback": False,
+            "attention_phase": "decode",
+            "execution": {
+                "actual_backend": base.actual_backend,
+                "attention_phase": "decode",
+                **deep_execution,
+            },
+        }
+        with pytest.raises(ValueError, match="captured_attention_phases"):
+            q4.operator_backend_from_dispatch_provenance(deep_phase_payload, **phase_kwargs)
+        with pytest.raises(ValueError, match="captured_attention_phases"):
+            q4.operator_backend_from_operator_readback(
+                make_readback(
+                    {
+                        "platform": "cuda",
+                        "attention_phase": "decode",
+                        "fallback": False,
+                        "execution": {
+                            "actual_backend": base.actual_backend,
+                            "attention_phase": "decode",
+                            **deep_execution,
+                        },
+                    }
+                ),
+                **readback_kwargs(phase_scope="phase:decode"),
+            )
+    bad_phase_entry = replace(
+        base,
+        phase_scope="phase:decode",
+        auxiliary_evidence={
+            **base.auxiliary_evidence,
+            "vime.execution.operator.core.captured_attention_phases": '["prefill"]',
+        },
+    )
+    operators = dict(fixture_prov.operators)
+    operators.pop("gemm")
+    operators["gemm@phase=decode"] = bad_phase_entry
+    verdict = q4.validate_qwen4_runtime_provenance(
+        _resign(fixture_prov, operators=operators), allow_metadata_only=True
+    )
+    assert q4.OPERATOR_PHASE_MISMATCH in _codes(verdict)
+
+    # R2: split-plan fields encoded with dotted source keys are validated rather
+    # than silently stripped; requested-only dotted fields remain inert.
+    dotted_split_fields = {
+        "split_kv.requested_split_kv_policy": "fixed",
+        "split_kv.requested_split_kv_size": 2,
+        "split_kv.actual_split_kv_policy": "fixed",
+        "split_kv.actual_split_kv_size": 2,
+        "split_kv.actual_split_kv_count": 2,
+        "split_kv.actual_split_boundaries": [[0, 2], [2, 4]],
+        "split_kv.split_kv_merge_order": "global_block_index",
+        "split_kv.split_kv_downcast_at": "final_write",
+        "split_kv.split_kv_backend": "rlkernel.qwen4.split.qsa.v1",
+        "split_kv.split_kv_plan_source": "contract_exact",
+        "split_kv.split_kv_fallback": False,
+    }
+    with pytest.raises(ValueError, match="split"):
+        q4.operator_backend_from_dispatch_provenance(
+            {
+                "requested_backend": "auto",
+                "actual_backend": base.actual_backend,
+                "platform": "cuda",
+                "fallback": False,
+                **dotted_split_fields,
+            },
+            **dispatch_kwargs,
+        )
+    with pytest.raises(ValueError, match="split"):
+        q4.operator_backend_from_operator_readback(
+            make_readback(
+                {
+                    "platform": "cuda",
+                    "actual_backend": base.actual_backend,
+                    "fallback": False,
+                    **dotted_split_fields,
+                }
+            ),
+            **readback_kwargs(),
+        )
+    requested_only_record = q4.operator_backend_from_dispatch_provenance(
+        {
+            "requested_backend": "auto",
+            "actual_backend": base.actual_backend,
+            "platform": "cuda",
+            "fallback": False,
+            "split_kv.requested_split_kv_policy": "disabled",
+            "split_kv.requested_split_kv_size": None,
+        },
+        **dispatch_kwargs,
+    )
+    assert requested_only_record.operator_key == "gemm"
+
+    # R3: capability keys are normalized consistently across semantic scan and
+    # flag extraction.
+    for capability_payload in (
+        {"Implementation_Kind": "reference", "backend_id": base.actual_backend},
+        {" implementation_kind ": "reference", "backend_id": base.actual_backend},
+    ):
+        with pytest.raises(ValueError, match="capability"):
+            q4.operator_backend_from_dispatch_provenance(
+                {
+                    "requested_backend": "auto",
+                    "actual_backend": base.actual_backend,
+                    "platform": "cuda",
+                    "fallback": False,
+                    "capability": capability_payload,
+                },
+                **dispatch_kwargs,
+            )
+        with pytest.raises(ValueError, match="capability"):
+            q4.operator_backend_from_operator_readback(
+                make_readback(
+                    {
+                        "platform": "cuda",
+                        "actual_backend": base.actual_backend,
+                        "fallback": False,
+                        "capability": capability_payload,
+                    }
+                ),
+                **readback_kwargs(),
+            )
+    normalized_capability_record = q4.operator_backend_from_dispatch_provenance(
+        {
+            "requested_backend": "auto",
+            "actual_backend": base.actual_backend,
+            "platform": "cuda",
+            "fallback": False,
+            "capability": {
+                "Implementation_Kind": "production",
+                "Backend_ID": base.actual_backend,
+            },
+        },
+        **dispatch_kwargs,
+    )
+    assert normalized_capability_record.entry.production_ready is True
+
+    # R4: semantic implementation/reference fields are scanned for reference
+    # identities while non-reference raw module paths remain allowed.
+    for semantic_field in (
+        "implementation_reference",
+        "concrete_implementation",
+        "factory_reference",
+        "concrete_backend",
+    ):
+        with pytest.raises(ValueError, match="reference"):
+            q4.operator_backend_from_dispatch_provenance(
+                {
+                    "requested_backend": "auto",
+                    "actual_backend": base.actual_backend,
+                    "platform": "cuda",
+                    "fallback": False,
+                    "semantic_instance": {semantic_field: "torch.reference"},
+                },
+                **dispatch_kwargs,
+            )
+        with pytest.raises(ValueError, match="reference"):
+            q4.operator_backend_from_operator_readback(
+                make_readback(
+                    {
+                        "platform": "cuda",
+                        "actual_backend": base.actual_backend,
+                        "fallback": False,
+                        "semantic_instance": {semantic_field: "torch.reference"},
+                    }
+                ),
+                **readback_kwargs(),
+            )
+    semantic_raw_path = "rl_engine.ops.ffn.qwen3.Qwen3FFNOp"
+    semantic_ok_record = q4.operator_backend_from_dispatch_provenance(
+        {
+            "requested_backend": "auto",
+            "actual_backend": base.actual_backend,
+            "platform": "cuda",
+            "fallback": False,
+            "semantic_instance": {
+                "implementation_reference": semantic_raw_path,
+                "concrete_implementation": semantic_raw_path,
+                "factory_reference": semantic_raw_path,
+            },
+        },
+        **dispatch_kwargs,
+    )
+    verdict = q4.validate_qwen4_runtime_provenance(
+        _set_entry(fixture_prov, "gemm", semantic_ok_record.entry),
+        allow_metadata_only=True,
+    )
+    assert verdict.passed, verdict.issues
+
+    # R5: nested non-phase mode metadata is not treated as a phase marker.
+    nested_mode_record = q4.operator_backend_from_dispatch_provenance(
+        {
+            "requested_backend": "auto",
+            "actual_backend": base.actual_backend,
+            "platform": "cuda",
+            "fallback": False,
+            "session": {"mode": "training"},
+            "execution": {
+                "actual_backend": base.actual_backend,
+                "operator": {"core": {"mode": "eager"}},
+            },
+        },
+        **dispatch_kwargs,
+    )
+    verdict = q4.validate_qwen4_runtime_provenance(
+        _set_entry(fixture_prov, "gemm", nested_mode_record.entry),
+        allow_metadata_only=True,
+    )
+    assert verdict.passed, verdict.issues
+
     # F5: non-phase .mode auxiliary keys remain selector-dependent during
     # aggregation instead of causing spurious conflicts.
     att = _entry(

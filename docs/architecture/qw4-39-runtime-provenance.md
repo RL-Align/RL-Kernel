@@ -936,7 +936,10 @@ Split policy (`SplitPolicyReadback`: `split_kind`, `requested_mode`, `requested_
   `split.plan_backend`. Legacy summary mappings carrying summary-level split fields plus a
   single complete nested `actual_split_kv_plans` entry are merged and conflict-checked
   rather than rejected as incomplete; nested mappings inside those list entries are also
-  recursively visited so a wrapped active plan cannot hide behind merged summary fields. Validated plan fields are normalized into flattened
+  recursively visited so a wrapped active plan cannot hide behind merged summary fields,
+  and dotted source keys whose final segment is a plan field/list/set name are normalized
+  into the same validation (conflicting aliases fail closed) instead of being stripped as
+  unknown keys. Validated plan fields are normalized into flattened
   aux (`<prefix>.split_kv.*`, single-plan list hashes omitted; unverified plan-list/plan-set
   aux keys fail strict). Requested-only `requested_split_kv_*` aux fields accompanying no
   actual plan field are treated as requested configuration and ignored rather than
@@ -1169,10 +1172,13 @@ a scope outside the role's catalog scope raises. Field sourcing is explicit per 
     scoped while any reference/placeholder value fails closed. Both dispatch and
     OperatorReadback adapters semantically scan nested mappings (including maps that
     flattening would hash to `_sha256`) for `actual_backend`/`gemm_backend`/`backend_id`
-    reference or placeholder values, nested `capability.implementation_kind` (non-top-level
-    non-production kinds such as `reference` fail closed; top-level capability kind is
-    resolved into entry flags and may not contradict explicit/source flags), non-mapping
-    `capability`, and `core_actual_backends` conflicts before hashing (including nested
+    and semantic `implementation_reference`/`concrete_implementation`/`factory_reference`/
+    `concrete_backend` reference or placeholder values (non-reference raw module paths
+    remain allowed), nested `capability.implementation_kind` (non-top-level non-production
+    kinds such as `reference` fail closed; top-level capability kind is resolved into entry
+    flags and may not contradict explicit/source flags; capability mapping/field keys are
+    normalized by strip/lowercase), non-mapping `capability`, duplicate capability fields,
+    and `core_actual_backends` conflicts before hashing (including nested
     `semantic_instance`/`deterministic_projection` descriptors for backend identity
     reference checks while their raw mappings remain hashed for aux). Both adapters apply
     the same `capability.implementation_kind` flag resolution. Source production/reference
@@ -1354,11 +1360,13 @@ a scope outside the role's catalog scope raises. Field sourcing is explicit per 
     single-phase markers are rejected (zero counts and `[]` captured are default no-ops).
     Non-phase `.mode` keys outside those paths (for example `split_kv.mode`,
     `request.mode`, or `contract.split_kv.mode`) are not phase markers. Adapters recursively
-    inspect nested phase markers inside mappings that flattening would hash (skipping
-    requested/config and split subtrees), validate `captured_attention_phases` per source
-    so one sequence cannot mask another sequence's conflicting phase list, and ignore bare
-    `mode` metadata on sequence containers outside `operator`. Entries with no phase
-    markers at all are accepted on explicit `phase_scope`; PCP metadata is validated and
+    inspect nested phase markers inside mappings that flattening would hash (including
+    nested `sequences` containers and dotted source keys, while skipping requested/config
+    and split subtrees), validate `captured_attention_phases` per source so one sequence
+    cannot mask another sequence's conflicting phase list, and only treat `mode` as a phase
+    marker on pinned paths (`provenance` top-level, `execution`, `execution.operator`, or
+    sequence `operator`), ignoring unrelated nested/sequence metadata modes. Entries with no
+    phase markers at all are accepted on explicit `phase_scope`; PCP metadata is validated and
     `dispatch.pcp_cp_world_size`/`cp_rank` must match topology CP axis. Missing/ambiguous
     marker, `mode/attention_phase/attention_mode="mixed"`, both
     `prefill_request_count>0` and `decode_request_count>0`, `decode` with
