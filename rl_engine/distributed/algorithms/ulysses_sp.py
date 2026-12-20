@@ -660,7 +660,14 @@ def _validate_record_fields(
                 global_heads = role["global_heads"]
                 head_dim = role["head_dim"]
                 if direction == "seq_to_head":
-                    expected_tokens = topo_norm["shard_lengths"][index]
+                    if index >= len(topo_norm["shard_lengths"]):
+                        errors.append(
+                            f"rank {index}: record index out of range for declared "
+                            "topology.sp_size"
+                        )
+                        expected_tokens = None
+                    else:
+                        expected_tokens = topo_norm["shard_lengths"][index]
                     expected_heads: int | None = global_heads
                 else:
                     expected_tokens = topo_norm["total_tokens"]
@@ -674,7 +681,7 @@ def _validate_record_fields(
                 observed_shape = shape_values["observed_shape"]
                 if observed_shape is None:
                     errors.append(f"rank {index}: role {r_idx} observed_shape is required")
-                elif expected_heads is not None:
+                elif expected_heads is not None and expected_tokens is not None:
                     expected_shape = [expected_tokens, expected_heads, head_dim]
                     if observed_shape != expected_shape:
                         errors.append(

@@ -433,7 +433,9 @@ def _independent_gdn_loop(
     q_width = num_k_heads * key_dim
     v_start = 2 * q_width
     boundaries = [int(x) for x in cu_seqlens.tolist()]
-    out_bank = torch.zeros(tokens, num_v_heads, value_dim, dtype=mixed_qkv.dtype)
+    out_bank = torch.zeros(
+        tokens, num_v_heads, value_dim, dtype=mixed_qkv.dtype, device=mixed_qkv.device
+    )
     state_bank = state.to(state_dtype).clone()
     for j in range(num_v_heads):
         kh = j // group
@@ -926,7 +928,7 @@ def _gdn_oracle_self_check_cached() -> dict[str, Any]:
 
     # Softplus threshold branch.
     fx40 = _gen_fixture(40, hk=2, hv=4, key_dim=2, value_dim=2, tokens=1, blocks=1, seq=(1,))
-    fx40["a"] = torch.tensor([[25.0, -25.0, 20.5, 0.0]], dtype=torch.float32)
+    fx40["a"] = torch.tensor([[25.0, -25.0, 20.5, 0.0]], dtype=torch.float32, device="cpu")
     ref_out, ref_state = gdn_per_head_reference(
         fx40["mixed_qkv"],
         fx40["a"],
@@ -1295,7 +1297,9 @@ def _naive_attention(
         vd = v[start:end].to(torch.float64).repeat_interleave(group, dim=1)
         scores = torch.einsum("shd,thd->hst", qd, kd) * resolved_scale
         if causal:
-            mask = torch.triu(torch.ones(length, length, dtype=torch.bool), diagonal=1)
+            mask = torch.triu(
+                torch.ones(length, length, dtype=torch.bool, device=q.device), diagonal=1
+            )
             scores = scores.masked_fill(mask.unsqueeze(0), float("-inf"))
         lse = torch.logsumexp(scores, dim=-1)
         probs = torch.softmax(scores, dim=-1)

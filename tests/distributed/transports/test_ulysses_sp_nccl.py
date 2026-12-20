@@ -304,6 +304,8 @@ def _worker(rank: int, port: int, out_dir: str) -> None:
             "error": "not_run",
             "q_head_range": [rank * 8, (rank + 1) * 8],
             "kv_head_range": [rank, rank + 1],
+            "output_bitwise_equal": False,
+            "lse_bitwise_equal": False,
         }
         try:
             from rl_engine.reference.attention.cp_attention import (

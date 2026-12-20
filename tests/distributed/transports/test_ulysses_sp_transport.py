@@ -997,10 +997,27 @@ def test_gathered_record_contradictions_rejected_with_preflight_error():
         lambda recs: recs[1]["transport"].update(backend_supported=False),
         lambda recs: recs[1]["transport"].update(backend="GLOO"),
         lambda recs: recs[1]["transport"].update(backend_device_type="cuda"),
+        lambda recs: recs[1]["topology"].update(sp_size=1, shard_lengths=[4], total_tokens=4),
     ]
     for mutate in mutators:
         with pytest.raises(UlyssesSPPreflightError):
             ulysses_seq_to_head_sharded_many(obs, topo, transport=make(mutate))
+
+
+def test_mixed_topology_gathered_record_rejected_without_index_error():
+    topo = UlyssesSPTopology(4, 0, (1, 1, 1, 1))
+    obs = [UlyssesRoleObservation(name="r", tensor=torch.zeros(1, 16, 3))]
+
+    def preflight(record):
+        recs = list(_peer_records(record, world=4))
+        # Peer at gather index 2 declares a smaller SP2 topology (2 shards).
+        recs[2]["topology"] = {"sp_size": 2, "shard_lengths": [1, 1], "total_tokens": 2}
+        return tuple(recs)
+
+    with pytest.raises(UlyssesSPPreflightError):
+        ulysses_seq_to_head_sharded_many(
+            obs, topo, transport=_CustomTransport(world=4, preflight_fn=preflight)
+        )
 
 
 def test_snapshot_validation_rejects_wrong_cuda_tensor_index():
