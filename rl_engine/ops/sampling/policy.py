@@ -28,10 +28,10 @@ TRANSFORM_RULES: tuple[str, ...] = (
     "validate_inputs_fail_closed",
     "apply_valid_mask",
     "temperature_scale_fp32",
-    "stable_descending_sort_ascending_token_id_tiebreak",
-    "top_k_rank_filter",
-    "top_p_nucleus_filter",
-    "fp32_log_softmax",
+    "stable_ascending_sort_vllm_contract",
+    "top_k_threshold_preserve_ties",
+    "top_p_ascending_nucleus_filter",
+    "padding_invariant_fp32_log_softmax",
 )
 _UNSET: Any = object()
 
@@ -63,41 +63,30 @@ class SamplingPolicy:
     def __post_init__(self) -> None:
         temp = _validate_finite_float(self.temperature, "temperature")
         if temp < 0.0:
-            raise ValueError(
-                f"temperature must be >= 0.0 (0.0 selects greedy decoding), got {temp!r}"
-            )
+            raise ValueError(f"temperature must be >= 0.0, got {temp!r}")
         object.__setattr__(self, "temperature", temp)
-
         if self.top_k is not None:
             k = _validate_plain_int(self.top_k, "top_k")
             if k < 0:
                 raise ValueError(f"top_k must be >= 0 or None, got {k!r}")
             object.__setattr__(self, "top_k", None if k == 0 else k)
-
         if self.top_p is not None:
             p = _validate_finite_float(self.top_p, "top_p")
             if p <= 0.0 or p > 1.0:
                 raise ValueError(f"top_p must be in (0.0, 1.0], got {p!r}")
             object.__setattr__(self, "top_p", p)
-
-        min_keep = _validate_plain_int(self.min_tokens_to_keep, "min_tokens_to_keep")
-        if min_keep < 1:
-            raise ValueError(f"min_tokens_to_keep must be >= 1, got {min_keep!r}")
-        object.__setattr__(self, "min_tokens_to_keep", min_keep)
+        mk = _validate_plain_int(self.min_tokens_to_keep, "min_tokens_to_keep")
+        if mk < 1:
+            raise ValueError(f"min_tokens_to_keep must be >= 1, got {mk!r}")
+        object.__setattr__(self, "min_tokens_to_keep", mk)
 
     @property
     def is_greedy(self) -> bool:
-        """Return True when policy collapses deterministically to a single argmax token."""
-        return self.temperature < GREEDY_TEMPERATURE_EPS or (
-            self.top_k == 1 and self.min_tokens_to_keep == 1
-        )
+        return self.temperature < GREEDY_TEMPERATURE_EPS
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "temperature": self.temperature,
-            "top_k": self.top_k,
-            "top_p": self.top_p,
-            "min_tokens_to_keep": self.min_tokens_to_keep,
+            **self.__dict__,
             "is_greedy": self.is_greedy,
             "tie_breaking_rule": TIE_BREAKING_RULE,
         }
@@ -105,8 +94,6 @@ class SamplingPolicy:
 
 @dataclass(frozen=True)
 class SamplingPolicyResult:
-    """Transformed FP32 sampling distribution shared between rollout and training."""
-
     masked_logits: torch.Tensor
     keep_mask: torch.Tensor
     log_probs: torch.Tensor
@@ -117,8 +104,6 @@ class SamplingPolicyResult:
 
 @dataclass(frozen=True)
 class SamplingOutput:
-    """Sampled tokens together with exact policy logprobs, probabilities, and provenance."""
-
     token_ids: torch.Tensor
     token_logprobs: torch.Tensor
     log_probs: torch.Tensor
@@ -130,8 +115,6 @@ class SamplingOutput:
 
 @dataclass(frozen=True)
 class SamplingBackendCapability:
-    """Capabilities declared by a concrete sampling backend for registry dispatch."""
-
     backend_id: str
     platforms: frozenset[str]
     dtypes: frozenset[str] = frozenset({"float16", "bfloat16", "float32"})
@@ -147,40 +130,28 @@ class SamplingBackendCapability:
     def __post_init__(self) -> None:
         if not isinstance(self.backend_id, str) or not self.backend_id.strip():
             raise ValueError("backend_id must be a non-empty string")
-        object.__setattr__(self, "backend_id", self.backend_id.strip())
         if not self.platforms:
             raise ValueError("platforms must not be empty")
-        object.__setattr__(self, "platforms", frozenset(p.strip().lower() for p in self.platforms))
-        object.__setattr__(self, "dtypes", frozenset(d.strip().lower() for d in self.dtypes))
         if not isinstance(self.deterministic, bool):
             raise TypeError("deterministic must be a bool")
         if self.implementation_kind not in ("production", "reference"):
-            raise ValueError(
-                f"implementation_kind must be 'production' or 'reference', "
-                f"got {self.implementation_kind!r}"
-            )
+            raise ValueError(f"invalid implementation_kind: {self.implementation_kind!r}")
+        object.__setattr__(self, "backend_id", self.backend_id.strip())
+        object.__setattr__(self, "platforms", frozenset(p.strip().lower() for p in self.platforms))
+        object.__setattr__(self, "dtypes", frozenset(d.strip().lower() for d in self.dtypes))
         object.__setattr__(self, "transform_rules", tuple(self.transform_rules))
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "backend_id": self.backend_id,
+            **self.__dict__,
             "platforms": sorted(self.platforms),
             "dtypes": sorted(self.dtypes),
-            "deterministic": self.deterministic,
-            "tie_breaking_rule": self.tie_breaking_rule,
             "transform_rules": list(self.transform_rules),
-            "supports_greedy": self.supports_greedy,
-            "supports_top_k": self.supports_top_k,
-            "supports_top_p": self.supports_top_p,
-            "supports_generator": self.supports_generator,
-            "implementation_kind": self.implementation_kind,
         }
 
 
 @dataclass(frozen=True)
 class SamplingDispatchResult:
-    """Concrete sampling operator together with capability and traceable provenance."""
-
     op: Any
     capability: SamplingBackendCapability
     provenance: dict[str, Any]
@@ -194,16 +165,12 @@ def coerce_sampling_policy(
     top_p: Any = _UNSET,
     min_tokens_to_keep: Any = _UNSET,
 ) -> SamplingPolicy:
-    """Build or validate a SamplingPolicy without allowing conflicting overrides."""
     explicit = (temperature, top_k, top_p, min_tokens_to_keep)
     if policy is not None:
         if not isinstance(policy, SamplingPolicy):
             raise TypeError(f"policy must be a SamplingPolicy, got {type(policy).__name__}")
-        if any(value is not _UNSET for value in explicit):
-            raise ValueError(
-                "pass either policy or explicit temperature/top_k/top_p/min_tokens_to_keep, "
-                "not both"
-            )
+        if any(v is not _UNSET for v in explicit):
+            raise ValueError("pass either policy or explicit sampling args, not both")
         return policy
     return SamplingPolicy(
         temperature=1.0 if temperature is _UNSET else temperature,
@@ -213,60 +180,185 @@ def coerce_sampling_policy(
     )
 
 
-def _check_finite_unmasked(
-    tensor: torch.Tensor, mask: torch.Tensor | None, message: str
-) -> None:
+def _check_finite_unmasked(tensor: torch.Tensor, mask: torch.Tensor | None, msg: str) -> None:
     selected = tensor if mask is None else tensor.masked_select(mask)
     if not bool(torch.isfinite(selected).all().item()):
-        raise ValueError(message)
+        raise ValueError(msg)
 
 
 def validate_sampling_logits(
-    logits: torch.Tensor,
-    *,
-    valid_mask: torch.Tensor | None = None,
+    logits: torch.Tensor, *, valid_mask: torch.Tensor | None = None
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Fail-closed validation for sampling logits and optional valid-token mask."""
     if not isinstance(logits, torch.Tensor):
         raise TypeError(f"logits must be a torch.Tensor, got {type(logits).__name__}")
     if logits.ndim != 2:
         raise ValueError(f"logits must have rank 2 [batch, vocab], got shape {tuple(logits.shape)}")
     if logits.dtype not in SUPPORTED_SAMPLING_DTYPES:
-        raise TypeError(
-            f"logits dtype must be one of {SUPPORTED_SAMPLING_DTYPES}, got {logits.dtype}"
-        )
-    batch_size, vocab_size = logits.shape
-    if vocab_size <= 0:
-        raise ValueError(f"vocab dimension must be >= 1, got {vocab_size}")
-
-    resolved_mask: torch.Tensor | None = None
+        raise TypeError(f"logits dtype must be in {SUPPORTED_SAMPLING_DTYPES}, got {logits.dtype}")
+    bsz, vocab = logits.shape
+    if vocab <= 0:
+        raise ValueError(f"vocab dimension must be >= 1, got {vocab}")
+    resolved: torch.Tensor | None = None
     if valid_mask is not None:
-        if not isinstance(valid_mask, torch.Tensor):
-            raise TypeError(f"valid_mask must be a torch.Tensor, got {type(valid_mask).__name__}")
-        if valid_mask.dtype != torch.bool:
-            raise TypeError(f"valid_mask must have dtype torch.bool, got {valid_mask.dtype}")
+        if not isinstance(valid_mask, torch.Tensor) or valid_mask.dtype != torch.bool:
+            raise TypeError("valid_mask must be a bool torch.Tensor")
         if valid_mask.device != logits.device:
-            raise ValueError(
-                f"valid_mask device {valid_mask.device} must match logits device {logits.device}"
-            )
-        if valid_mask.ndim == 1 and valid_mask.shape[0] == vocab_size:
-            resolved_mask = valid_mask.unsqueeze(0).expand(batch_size, vocab_size)
+            raise ValueError("valid_mask device must match logits device")
+        if valid_mask.ndim == 1 and valid_mask.shape[0] == vocab:
+            resolved = valid_mask.unsqueeze(0).expand(bsz, vocab)
         elif valid_mask.shape == logits.shape:
-            resolved_mask = valid_mask
+            resolved = valid_mask
         else:
-            raise ValueError(
-                f"valid_mask shape {tuple(valid_mask.shape)} must match "
-                f"{tuple(logits.shape)} or ({vocab_size},)"
-            )
-        if batch_size > 0 and not bool(resolved_mask.any(dim=-1).all().item()):
+            raise ValueError(f"valid_mask shape {tuple(valid_mask.shape)} mismatches logits")
+        if bsz > 0 and not bool(resolved.any(dim=-1).all().item()):
             raise ValueError("valid_mask must keep at least one valid token per row")
-
     logits_fp32 = logits.to(dtype=torch.float32)
-    if batch_size > 0:
+    if bsz > 0:
+        _check_finite_unmasked(logits_fp32, resolved, "unmasked logits contain non-finite values")
+    return logits_fp32, resolved
+
+
+def _pairwise_sum_last_dim(x: torch.Tensor) -> torch.Tensor:
+    """Trailing-zero-invariant dyadic pairwise tree sum over dim=-1 (shape [B, 1])."""
+    cur = x
+    while cur.size(-1) > 1:
+        half = cur.size(-1) // 2
+        paired = cur[:, : 2 * half].view(cur.size(0), half, 2)
+        reduced = paired[:, :, 0] + paired[:, :, 1]
+        cur = torch.cat((reduced, cur[:, -1:]), dim=-1) if cur.size(-1) % 2 else reduced
+    return cur
+
+
+def _padding_invariant_log_softmax(
+    scaled_logits: torch.Tensor, keep_mask: torch.Tensor
+) -> torch.Tensor:
+    """Compute FP32 log-softmax strictly over ``keep_mask`` with fixed reduction order."""
+    row_max = (
+        scaled_logits.detach().masked_fill(~keep_mask, float("-inf")).max(dim=-1, keepdim=True)
+    ).values
+    shifted = torch.where(keep_mask, scaled_logits - row_max, torch.zeros_like(scaled_logits))
+    exp_vals = torch.where(keep_mask, torch.exp(shifted), torch.zeros_like(scaled_logits))
+    log_sum_exp = torch.log(_pairwise_sum_last_dim(exp_vals))
+    return torch.where(
+        keep_mask, shifted - log_sum_exp, torch.full_like(scaled_logits, float("-inf"))
+    )
+
+
+@torch.no_grad()
+def _deterministic_argmax(values: torch.Tensor, keep_mask: torch.Tensor) -> torch.Tensor:
+    """Deterministic argmax over ``keep_mask`` breaking ties by ascending token ID."""
+    vocab_size, device = values.size(-1), values.device
+    masked = values.masked_fill(~keep_mask, float("-inf"))
+    is_max = keep_mask & (masked == masked.max(dim=-1, keepdim=True).values)
+    ids = torch.arange(vocab_size, dtype=torch.long, device=device).unsqueeze(0)
+    return torch.where(is_max, ids, torch.full_like(ids, vocab_size)).min(dim=-1).values
+
+
+@torch.no_grad()
+def _compute_sampling_keep_mask(
+    values: torch.Tensor,
+    *,
+    greedy: torch.Tensor,
+    top_k: Any = None,
+    top_p: Any = None,
+    min_tokens_to_keep: int = 1,
+) -> torch.Tensor:
+    """Canonical ascending-sort support mask shared by sampling, vLLM, and TP entrypoints."""
+    batch_size, vocab_size = values.shape
+    device = values.device
+    finite_mask = torch.isfinite(values)
+    if batch_size == 0 or (top_p is None and top_k is None) or bool(greedy.all().item()):
+        return finite_mask
+
+    sorted_values, ids = values.sort(dim=-1, descending=False, stable=True)
+    min_keep = min(min_tokens_to_keep, vocab_size)
+
+    if top_k is not None:
+        k = torch.as_tensor(top_k, dtype=torch.long, device=device).reshape(-1)
+        k = torch.where(k <= 0, vocab_size, k)
+        if min_keep > 1:
+            k = torch.maximum(k, torch.tensor(min_keep, dtype=torch.long, device=device))
+        k = k.clamp(max=vocab_size).expand(batch_size)
+        threshold = sorted_values.gather(1, (vocab_size - k).unsqueeze(1))
+        sorted_values.masked_fill_(sorted_values < threshold, float("-inf"))
+
+    if top_p is not None:
+        p = torch.as_tensor(top_p, dtype=torch.float32, device=device).reshape(-1, 1)
+        if bool((p < 1.0).any().item()):
+            cumulative = sorted_values.softmax(dim=-1).cumsum(dim=-1)
+            removed = (p < 1.0) & (cumulative <= 1 - p)
+            removed[:, -min_keep:] = False
+            sorted_values.masked_fill_(removed, float("-inf"))
+
+    keep_sorted = torch.isfinite(sorted_values)
+    if values.is_cuda and torch.version.hip is None:
+        from rl_engine.backends.cuda.sampling.unique_scatter import scatter_permuted_columns
+
+        mask = scatter_permuted_columns(keep_sorted, ids)
+    else:
+        mask = torch.zeros_like(values, dtype=torch.bool).scatter_(1, ids, keep_sorted)
+    return torch.where(greedy.reshape(-1, 1), finite_mask, mask)
+
+
+def _row_param(param: Any, row_idx: int) -> Any:
+    if isinstance(param, torch.Tensor) and param.ndim > 0 and param.numel() > 1:
+        return param.reshape(-1)[row_idx : row_idx + 1]
+    return param
+
+
+def _uniform_valid_cols(
+    valid_mask: torch.Tensor | None, resolved: torch.Tensor
+) -> torch.Tensor | None:
+    if valid_mask is not None and valid_mask.ndim == 1:
+        return valid_mask
+    return resolved[0] if bool((resolved == resolved[:1]).all().item()) else None
+
+
+def _scatter_policy_tensors(
+    batch_size: int,
+    vocab_size: int,
+    indices: torch.Tensor,
+    tensors: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    c_masked, c_keep, c_log_probs, c_probs = tensors
+    dev = c_masked.device
+    neg_inf = torch.full((batch_size, vocab_size), float("-inf"), dtype=torch.float32, device=dev)
+    zeros = torch.zeros((batch_size, vocab_size), dtype=torch.float32, device=dev)
+    keep = torch.zeros((batch_size, vocab_size), dtype=torch.bool, device=dev)
+    keep.index_copy_(1, indices, c_keep)
+    return (
+        neg_inf.index_copy(1, indices, c_masked),
+        keep,
+        neg_inf.index_copy(1, indices, c_log_probs),
+        zeros.index_copy(1, indices, c_probs),
+    )
+
+
+def _apply_policy_unmasked(
+    logits_fp32: torch.Tensor, resolved_policy: SamplingPolicy
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    device = logits_fp32.device
+    clean_logits = logits_fp32 + 0.0  # Canonicalize -0.0 to +0.0.
+    greedy = torch.tensor(resolved_policy.is_greedy, dtype=torch.bool, device=device)
+    if resolved_policy.is_greedy or resolved_policy.temperature == 1.0:
+        scaled = clean_logits
+    else:
+        scaled = clean_logits / resolved_policy.temperature
         _check_finite_unmasked(
-            logits_fp32, resolved_mask, "unmasked logits contain non-finite (NaN or Inf) values"
+            scaled, None, "temperature scaling produced non-finite logits; increase temperature"
         )
-    return logits_fp32, resolved_mask
+    keep_mask = _compute_sampling_keep_mask(
+        scaled.detach().clone(),
+        greedy=greedy,
+        top_k=resolved_policy.top_k,
+        top_p=resolved_policy.top_p,
+        min_tokens_to_keep=resolved_policy.min_tokens_to_keep,
+    )
+    masked_logits = scaled.masked_fill(~keep_mask, float("-inf"))
+    log_probs = _padding_invariant_log_softmax(scaled, keep_mask)
+    safe_lp = torch.where(keep_mask, log_probs, torch.zeros_like(log_probs))
+    probs = torch.where(keep_mask, torch.exp(safe_lp), torch.zeros_like(log_probs))
+    return masked_logits, keep_mask, log_probs, probs
 
 
 def apply_sampling_policy(
@@ -279,12 +371,7 @@ def apply_sampling_policy(
     min_tokens_to_keep: Any = _UNSET,
     valid_mask: torch.Tensor | None = None,
 ) -> SamplingPolicyResult:
-    """Apply deterministic FP32 policy transforms with ascending-token-ID tie-breaking.
-
-    Rollout sampling and training recomputation call this exact function so
-    keep masks, masked logits, log-probabilities, and probabilities match
-    bit-for-bit.
-    """
+    """Apply deterministic FP32 policy transforms using the canonical vLLM support contract."""
     resolved_policy = coerce_sampling_policy(
         policy,
         temperature=temperature,
@@ -298,79 +385,40 @@ def apply_sampling_policy(
 
     if batch_size == 0:
         empty_f32 = torch.empty((0, vocab_size), dtype=torch.float32, device=device)
-        empty_bool = torch.empty((0, vocab_size), dtype=torch.bool, device=device)
         return SamplingPolicyResult(
             masked_logits=empty_f32,
-            keep_mask=empty_bool,
+            keep_mask=torch.empty((0, vocab_size), dtype=torch.bool, device=device),
             log_probs=empty_f32.clone(),
             probs=empty_f32.clone(),
             is_greedy=resolved_policy.is_greedy,
             policy=resolved_policy,
         )
 
-    # Zero out masked positions before scaling/canonicalizing so non-finite
-    # masked padding entries cannot propagate into scaling or autograd.
-    clean_logits = (
-        logits_fp32
-        if resolved_mask is None
-        else torch.where(resolved_mask, logits_fp32, torch.zeros_like(logits_fp32))
-    )
-    # Canonicalize -0.0 to +0.0 for bit-exact tie comparisons.
-    clean_logits = clean_logits + 0.0
-
-    if resolved_policy.temperature < GREEDY_TEMPERATURE_EPS:
-        scaled = clean_logits
-        with torch.no_grad():
-            work = (
-                scaled.detach()
-                if resolved_mask is None
-                else scaled.detach().masked_fill(~resolved_mask, float("-inf"))
-            )
-            _, sorted_ids = torch.sort(work, dim=-1, descending=True, stable=True)
-            keep_mask = torch.zeros(
-                (batch_size, vocab_size), dtype=torch.bool, device=device
-            ).scatter_(1, sorted_ids[:, :1], True)
+    if resolved_mask is None or bool(resolved_mask.all().item()):
+        outputs = _apply_policy_unmasked(logits_fp32, resolved_policy)
     else:
-        scaled = (
-            clean_logits
-            if resolved_policy.temperature == 1.0
-            else clean_logits / resolved_policy.temperature
-        )
-        _check_finite_unmasked(
-            scaled,
-            resolved_mask,
-            "temperature scaling produced non-finite logits; increase temperature",
-        )
-        with torch.no_grad():
-            work = (
-                scaled.detach()
-                if resolved_mask is None
-                else scaled.detach().masked_fill(~resolved_mask, float("-inf"))
+        uniform_cols = _uniform_valid_cols(valid_mask, resolved_mask)
+        if uniform_cols is not None:
+            idx = uniform_cols.nonzero(as_tuple=False).squeeze(-1)
+            outputs = _scatter_policy_tensors(
+                batch_size,
+                vocab_size,
+                idx,
+                _apply_policy_unmasked(logits_fp32.index_select(1, idx), resolved_policy),
             )
-            sorted_vals, sorted_ids = torch.sort(work, dim=-1, descending=True, stable=True)
-            keep_sorted = torch.isfinite(sorted_vals)
-            min_keep = min(resolved_policy.min_tokens_to_keep, vocab_size)
-            if resolved_policy.top_k is not None and resolved_policy.top_k < vocab_size:
-                k_eff = max(resolved_policy.top_k, min_keep)
-                keep_sorted = keep_sorted & (
-                    torch.arange(vocab_size, device=device).unsqueeze(0) < k_eff
+        else:
+            rows = []
+            for row_idx in range(batch_size):
+                idx = resolved_mask[row_idx].nonzero(as_tuple=False).squeeze(-1)
+                row_compact = logits_fp32[row_idx : row_idx + 1].index_select(1, idx)
+                rows.append(
+                    _scatter_policy_tensors(
+                        1, vocab_size, idx, _apply_policy_unmasked(row_compact, resolved_policy)
+                    )
                 )
-                sorted_vals = sorted_vals.masked_fill(~keep_sorted, float("-inf"))
-            if resolved_policy.top_p is not None and resolved_policy.top_p < 1.0:
-                cumsum = torch.cumsum(torch.softmax(sorted_vals, dim=-1), dim=-1)
-                shifted_cumsum = torch.zeros_like(cumsum)
-                if vocab_size > 1:
-                    shifted_cumsum[:, 1:] = cumsum[:, :-1]
-                remove = shifted_cumsum >= resolved_policy.top_p
-                remove[:, :min_keep] = False
-                keep_sorted = keep_sorted & (~remove)
-            keep_mask = torch.zeros(
-                (batch_size, vocab_size), dtype=torch.bool, device=device
-            ).scatter_(1, sorted_ids, keep_sorted)
+            outputs = tuple(torch.cat(parts, dim=0) for parts in zip(*rows, strict=True))
 
-    masked_logits = scaled.masked_fill(~keep_mask, float("-inf"))
-    log_probs = torch.log_softmax(masked_logits, dim=-1)
-    probs = torch.where(keep_mask, torch.exp(log_probs), torch.zeros_like(log_probs))
+    masked_logits, keep_mask, log_probs, probs = outputs
     return SamplingPolicyResult(
         masked_logits=masked_logits,
         keep_mask=keep_mask,
@@ -392,40 +440,36 @@ def compute_policy_logprobs(
     result = apply_sampling_policy(logits, policy, **kwargs)
     if token_ids is None:
         return result.log_probs
-    if not isinstance(token_ids, torch.Tensor):
-        raise TypeError(f"token_ids must be a torch.Tensor, got {type(token_ids).__name__}")
-    if token_ids.dtype not in (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8):
-        raise TypeError(f"token_ids must have an integer dtype, got {token_ids.dtype}")
-    if token_ids.device != logits.device:
-        raise ValueError(
-            f"token_ids device {token_ids.device} must match logits device {logits.device}"
-        )
-    batch_size, vocab_size = logits.shape
-    if token_ids.shape != (batch_size,):
-        raise ValueError(f"token_ids shape {tuple(token_ids.shape)} must match ({batch_size},)")
-    if batch_size == 0:
+    if not isinstance(token_ids, torch.Tensor) or token_ids.dtype not in (
+        torch.int8,
+        torch.int16,
+        torch.int32,
+        torch.int64,
+        torch.uint8,
+    ):
+        raise TypeError("token_ids must be an integer torch.Tensor")
+    bsz, vocab = logits.shape
+    if token_ids.device != logits.device or token_ids.shape != (bsz,):
+        raise ValueError("token_ids device/shape must match logits")
+    if bsz == 0:
         return torch.empty((0,), dtype=torch.float32, device=logits.device)
     ids_long = token_ids.to(torch.long)
-    if bool(((ids_long < 0) | (ids_long >= vocab_size)).any().item()):
-        raise ValueError(f"token_ids must be in [0, {vocab_size})")
+    if bool(((ids_long < 0) | (ids_long >= vocab)).any().item()):
+        raise ValueError(f"token_ids must be in [0, {vocab})")
     return result.log_probs.gather(-1, ids_long.unsqueeze(-1)).squeeze(-1)
 
 
 def compute_policy_probs(logits: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
-    """Compute exact FP32 transformed policy probabilities."""
     return apply_sampling_policy(logits, *args, **kwargs).probs
 
 
 def _validate_rng_args(
-    batch_size: int,
-    *,
-    generator: torch.Generator | None,
-    seed: int | Sequence[int] | None,
+    batch_size: int, *, generator: torch.Generator | None, seed: int | Sequence[int] | None
 ) -> int | list[int] | None:
     if generator is not None and seed is not None:
         raise ValueError("pass at most one of generator or seed, not both")
     if generator is not None and not isinstance(generator, torch.Generator):
-        raise TypeError(f"generator must be a torch.Generator, got {type(generator).__name__}")
+        raise TypeError("generator must be a torch.Generator")
     if seed is None:
         return None
     if isinstance(seed, bool):
@@ -434,11 +478,9 @@ def _validate_rng_args(
         return seed
     if isinstance(seed, Sequence) and not isinstance(seed, (str, bytes)):
         if len(seed) != batch_size:
-            raise ValueError(
-                f"per-row seed sequence length {len(seed)} must match batch size {batch_size}"
-            )
+            raise ValueError("per-row seed sequence length must match batch size")
         return [_validate_plain_int(s, "seed") for s in seed]
-    raise TypeError(f"seed must be an int or sequence of ints, got {type(seed).__name__}")
+    raise TypeError("seed must be an int or sequence of ints")
 
 
 def _draw_uniforms(
@@ -451,20 +493,14 @@ def _draw_uniforms(
     if generator is not None:
         return torch.rand(
             (batch_size, 1), generator=generator, device=generator.device, dtype=torch.float32
-        ).to(device=device, dtype=torch.float32)
+        ).to(device=device)
     if isinstance(validated_seed, int):
-        local_gen = torch.Generator(device="cpu").manual_seed(validated_seed)
-        return torch.rand((batch_size, 1), generator=local_gen, dtype=torch.float32).to(
-            device=device, dtype=torch.float32
-        )
+        gen = torch.Generator(device="cpu").manual_seed(validated_seed)
+        return torch.rand((batch_size, 1), generator=gen, dtype=torch.float32).to(device=device)
     if isinstance(validated_seed, list):
         draws = [
-            torch.rand(
-                (1,),
-                generator=torch.Generator(device="cpu").manual_seed(row_seed),
-                dtype=torch.float32,
-            )
-            for row_seed in validated_seed
+            torch.rand((1,), generator=torch.Generator(device="cpu").manual_seed(s))
+            for s in validated_seed
         ]
         return torch.stack(draws, dim=0).to(device=device, dtype=torch.float32)
     return torch.rand((batch_size, 1), device=device, dtype=torch.float32)
@@ -491,21 +527,12 @@ def sample_from_policy_result(
         )
 
     if policy_result.is_greedy:
-        token_ids = torch.argmax(policy_result.keep_mask.to(dtype=torch.int8), dim=-1).to(
-            torch.long
-        )
+        token_ids = _deterministic_argmax(policy_result.masked_logits, policy_result.keep_mask)
     else:
         u = _draw_uniforms(batch_size, device, generator=generator, validated_seed=validated_seed)
         cdf = torch.cumsum(policy_result.probs, dim=-1)
         sampled = torch.searchsorted(cdf, u * cdf[:, -1:], right=True).squeeze(-1)
-        fallback_ids = torch.argmax(
-            torch.where(
-                policy_result.keep_mask,
-                policy_result.probs,
-                torch.full_like(policy_result.probs, -1.0),
-            ),
-            dim=-1,
-        )
+        fallback_ids = _deterministic_argmax(policy_result.probs, policy_result.keep_mask)
         safe_sampled = sampled.clamp(min=0, max=vocab_size - 1)
         valid_pick = (sampled < vocab_size) & policy_result.keep_mask.gather(
             1, safe_sampled.unsqueeze(1)
@@ -517,41 +544,51 @@ def sample_from_policy_result(
 
 
 @torch.no_grad()
-def sampling_keep_mask(logits, *, temperature=1.0, top_p=None, top_k=None):
+def sampling_keep_mask(
+    logits,
+    *,
+    temperature=1.0,
+    top_p=None,
+    top_k=None,
+    min_tokens_to_keep: int = 1,
+    valid_mask: torch.Tensor | None = None,
+):
     """Return the full support for scalar or per-row sampling parameters."""
     if logits.ndim != 2:
         raise ValueError("sampling logits must be [rows, real_vocab]")
+    if min_tokens_to_keep < 1:
+        raise ValueError(f"min_tokens_to_keep must be >= 1, got {min_tokens_to_keep!r}")
     # Conversion already owns new storage for BF16/FP16 inputs. A single
     # explicit copy also keeps FP32 callers safe from the in-place masking.
     values = logits.detach().to(dtype=torch.float32, copy=True)
     temp = torch.as_tensor(temperature, dtype=torch.float32, device=values.device)
-    greedy = temp < 1e-5
-    values.div_(torch.where(greedy, 1.0, temp).reshape(-1, 1))
-    if top_p is None and top_k is None:
-        return torch.isfinite(values)
-    sorted_values, ids = values.sort(dim=-1, descending=False)
-    if top_k is not None:
-        k = torch.as_tensor(top_k, dtype=torch.long, device=values.device).reshape(-1)
-        k = torch.where(k <= 0, values.size(1), k).clamp(max=values.size(1))
-        k = k.expand(values.size(0))
-        threshold = sorted_values.gather(1, (values.size(1) - k).unsqueeze(1))
-        sorted_values.masked_fill_(sorted_values < threshold, float("-inf"))
-    if top_p is not None:
-        p = torch.as_tensor(top_p, dtype=torch.float32, device=values.device)
-        probabilities = sorted_values.softmax(dim=-1)
-        cumulative = probabilities.cumsum(dim=-1)
-        removed = cumulative <= 1 - p.reshape(-1, 1)
-        removed[:, -1] = False
-        sorted_values.masked_fill_(removed, float("-inf"))
-    if values.is_cuda and torch.version.hip is None:
-        from rl_engine.backends.cuda.sampling.unique_scatter import scatter_permuted_columns
-
-        mask = scatter_permuted_columns(torch.isfinite(sorted_values), ids)
-    else:
-        mask = torch.zeros_like(values, dtype=torch.bool).scatter_(
-            1, ids, torch.isfinite(sorted_values)
+    greedy = temp < GREEDY_TEMPERATURE_EPS
+    effective_temp = torch.where(greedy, torch.ones_like(temp), temp).reshape(-1, 1)
+    values.div_(effective_temp)
+    if valid_mask is None or bool(valid_mask.all().item()):
+        return _compute_sampling_keep_mask(
+            values, greedy=greedy, top_k=top_k, top_p=top_p, min_tokens_to_keep=min_tokens_to_keep
         )
-    return torch.where(greedy.reshape(-1, 1), torch.isfinite(values), mask)
+    bsz, vocab = values.shape
+    res = valid_mask.unsqueeze(0).expand(bsz, vocab) if valid_mask.ndim == 1 else valid_mask
+    full = torch.zeros((bsz, vocab), dtype=torch.bool, device=values.device)
+    kw = dict(top_k=top_k, top_p=top_p, min_tokens_to_keep=min_tokens_to_keep)
+    ucols = _uniform_valid_cols(valid_mask, res)
+    if ucols is not None:
+        idx = ucols.nonzero(as_tuple=False).squeeze(-1)
+        cm = _compute_sampling_keep_mask(values.index_select(1, idx), greedy=greedy, **kw)
+        return full.index_copy_(1, idx, cm)
+    for r in range(bsz):
+        idx = res[r].nonzero(as_tuple=False).squeeze(-1)
+        rm = _compute_sampling_keep_mask(
+            values[r : r + 1].index_select(1, idx),
+            greedy=_row_param(greedy, r),
+            top_k=_row_param(top_k, r),
+            top_p=_row_param(top_p, r),
+            min_tokens_to_keep=min_tokens_to_keep,
+        )
+        full[r].index_copy_(0, idx, rm.squeeze(0))
+    return full
 
 
 @torch.no_grad()
