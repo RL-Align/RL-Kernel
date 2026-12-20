@@ -47,7 +47,7 @@ def ledger():
     return ref.record(Stub(), video, audio, 7, guide=GUIDE, **HEADER)
 
 
-def rejected(ledger, message, calls=0, stub=None, guide=GUIDE, **header):
+def expect_reject(ledger, message, calls=0, stub=None, guide=GUIDE, **header):
     """Replay must raise ``message`` after exactly the first ``calls`` denoiser calls."""
     stub = stub or Stub()
     with pytest.raises(ValueError, match=message):
@@ -70,7 +70,7 @@ def test_replay_matches(ledger):
     assert stub.calls == ALL_CALLS
 
 
-def test_record_keeps_copies(ledger):
+def test_record_copies(ledger):
     # The guide overwrites the null video with the guided one, so a ledger that stored
     # references would hold the guided value twice.
     first = ledger["records"][0]
@@ -89,9 +89,9 @@ def test_record_keeps_copies(ledger):
     ],
     ids=["missing", "short", "surplus", "swapped"],
 )
-def test_draw_order_before_calls(ledger, edit, message):
+def test_draw_order(ledger, edit, message):
     edit(ledger["draws"])
-    rejected(ledger, message)
+    expect_reject(ledger, message)
 
 
 @pytest.mark.parametrize(
@@ -105,18 +105,18 @@ def test_draw_order_before_calls(ledger, edit, message):
     ],
     ids=["checkpoint", "steps", "eta", "version", "shifts"],
 )
-def test_header_before_calls(ledger, edit, expect, message):
-    rejected(ledger | edit, message, **expect)
+def test_header_mismatch(ledger, edit, expect, message):
+    expect_reject(ledger | edit, message, **expect)
 
 
 def test_guidance_flag(ledger):
-    rejected(ledger, "step 3: guidance flag", 5, guide=guide_at(0))  # call missing
+    expect_reject(ledger, "step 3: guidance flag", 5, guide=guide_at(0))  # call missing
     # A null call the ledger does not have is refused before it reaches the denoiser.
-    rejected(ledger, "step 1: guidance flag", 3, guide=guide_at(0, 1, 3))
+    expect_reject(ledger, "step 1: guidance flag", 3, guide=guide_at(0, 1, 3))
 
 
 def test_denoiser_change(ledger):
-    rejected(ledger, "step 0: video conditional", 1, stub=Stub(1.0))
+    expect_reject(ledger, "step 0: video conditional", 1, stub=Stub(1.0))
 
 
 @pytest.mark.parametrize(
@@ -134,11 +134,11 @@ def test_denoiser_change(ledger):
 )
 def test_tensor_change(ledger, tensor, message, calls):
     tensor(ledger).view(-1)[0] += 1.0
-    rejected(ledger, message, calls)
+    expect_reject(ledger, message, calls)
 
 
 @pytest.mark.parametrize("other", [torch.float32, torch.int32], ids=["signed_zero", "dtype"])
-def test_bytes_and_dtype_compared(other):
+def test_byte_compare(other):
     zero = torch.zeros(1, dtype=torch.float32)
     other = -torch.zeros(1, dtype=other)  # -0.0 has equal value, int32 0 has equal bytes
     with pytest.raises(ValueError, match="here: video x differs"):

@@ -42,11 +42,11 @@ def _match(where: str, name: str, want: Pair, got: Pair) -> None:
             raise ValueError(f"{where}: {stream} {name} differs from the ledger")
 
 
-def _stepper(denoise: DenoiseFn, guide: GuideFn | None, put: Callable, flag: Callable):
-    """Row 04 ``velocity_fn`` that hands each pair to ``put(step, name, pair)`` as it appears.
+def _wrap_denoiser(denoise: DenoiseFn, guide: GuideFn | None, on_pair: Callable, on_flag: Callable):
+    """Row 04 ``velocity_fn`` that hands each pair to ``on_pair(step, name, pair)`` as it appears.
 
-    ``flag(step, True)`` runs before the null call and ``flag(step, False)`` when a step ends
-    without one.
+    ``on_flag(step, True)`` runs before the null call and ``on_flag(step, False)`` when a
+    step ends without one.
     """
 
     def velocity_fn(video, audio, sigma_v, sigma_a, step):
@@ -54,20 +54,20 @@ def _stepper(denoise: DenoiseFn, guide: GuideFn | None, put: Callable, flag: Cal
 
         def null_call() -> Pair:
             nonlocal ran
-            flag(step, True)
+            on_flag(step, True)
             ran = True
             null = denoise(video, audio, sigma_v, sigma_a, step, True)
-            put(step, "null", null)
+            on_pair(step, "null", null)
             return null
 
-        put(step, "latents", (video, audio))
+        on_pair(step, "latents", (video, audio))
         velocity = denoise(video, audio, sigma_v, sigma_a, step, False)
-        put(step, "conditional", velocity)
+        on_pair(step, "conditional", velocity)
         if guide is not None:
             velocity = guide(step, sigma_v, sigma_a, velocity, null_call)
         if not ran:
-            flag(step, False)
-        put(step, "guided", velocity)
+            on_flag(step, False)
+        on_pair(step, "guided", velocity)
         return velocity
 
     return velocity_fn
@@ -93,11 +93,11 @@ def record(
     """
     records: list[dict] = [{"null": None} for _ in range(steps)]
 
-    def put(step: int, name: str, pair: Pair) -> None:
+    def on_pair(step: int, name: str, pair: Pair) -> None:
         records[step][name] = pair[0].clone(), pair[1].clone()  # a guide may work in place
 
-    stepper = _stepper(denoise, guide, put, lambda step, ran: None)
-    video, audio, draws = base.rollout(stepper, video, audio, seed, steps=steps, eta=eta)
+    velocity_fn = _wrap_denoiser(denoise, guide, on_pair, lambda step, ran: None)
+    video, audio, draws = base.rollout(velocity_fn, video, audio, seed, steps=steps, eta=eta)
     ledger = {"records": records, "draws": draws, "final": (video, audio)}
     return _header(checkpoint, steps, eta) | ledger
 
@@ -130,14 +130,14 @@ def replay(
         if got != want:
             raise ValueError(f"draw {k}: expected {want}, found {got}")
 
-    def flag(step: int, ran: bool) -> None:
+    def on_flag(step: int, ran: bool) -> None:
         if (records[step]["null"] is not None) != ran:
             raise ValueError(f"step {step}: guidance flag differs from the ledger")
 
-    def put(step: int, name: str, pair: Pair) -> None:
+    def on_pair(step: int, name: str, pair: Pair) -> None:
         _match(f"step {step}", name, records[step][name], pair)
 
-    stepper = _stepper(denoise, guide, put, flag)
-    final = base.rollout(stepper, *records[0]["latents"], draws=draws, steps=steps, eta=eta)[:2]
+    velocity_fn = _wrap_denoiser(denoise, guide, on_pair, on_flag)
+    final = base.rollout(velocity_fn, *records[0]["latents"], draws=draws, steps=steps, eta=eta)[:2]
     _match("after the last step", "latents", ledger["final"], final)
     return final
