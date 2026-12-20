@@ -84,6 +84,9 @@ def main():
         swa_bounded_replay=False,
         limit_mm_per_prompt={"image": 0},
         logprobs_mode="raw_logprobs",
+        # The RLK MXFP4 index rows live in FP8-sized slots; CDNA4 may otherwise pick
+        # aiter's own MXFP4 cache layout.
+        attention_config={"indexer_kv_dtype": "fp8"},
         max_model_len=args.max_model_len,
         gpu_memory_utilization=args.gpu_memory_utilization,
         seed=0,

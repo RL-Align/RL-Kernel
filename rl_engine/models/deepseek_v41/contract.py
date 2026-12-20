@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Frozen M0 contract for DeepSeek-V4.1-Flash-1017 on MI300X, checked fail-closed.
+"""Frozen M0 contract for DeepSeek-V4.1-Flash-1017 on MI300X and MI355X, checked fail-closed.
 
 Every run, on both training and rollout, calls ``preflight`` before touching
 weights. It returns the provenance record that goes into evidence and raises
@@ -25,7 +25,8 @@ RELEASE_SHA256 = {
     "inference/engram.py": "11f35ecbead8150c35aa002b3d180ef290b05a25afe883a11884f94d476d3897",
 }
 
-# Distribution versions measured inside rlk/vllm-rocm:c07d58dc-gfx942.
+# Distribution versions measured inside both platform images below: one stack
+# (rocm/vllm-ci stack/runtime/test-deps), with only vLLM's csrc built per arch.
 STACK = {
     "torch": "2.13.0+rocm10.0.0",
     "triton": "3.8.0+git669b31ac",
@@ -34,7 +35,16 @@ STACK = {
 }
 HIP_VERSION = "7.15.26333"
 RCCL_VERSION = (2, 30, 4)
-GPU_ARCH = "gfx942"
+# Byte identity is claimed between training and rollout on one platform, never
+# across platforms; evidence from different archs is not comparable.
+PLATFORMS = {
+    "gfx942": {"gpu": "MI300X", "image": "rlk/vllm-rocm:c07d58dc-gfx942"},
+    "gfx950": {
+        "gpu": "MI355X",
+        "image": "rlk/vllm-rocm:c07d58dc-gfx950",
+        "image_id": "sha256:ab0d20d85bf037d0f6333d584b932591dc8868db0c300e10be6f0592b81c4ca5",
+    },
+}
 SOURCE_SHAS = {
     "vllm": "c07d58dc82d75f7d1a947b3264b460384ec3e18d",
     # Checked once the training stack joins the image (M3/M4 sync point).
@@ -51,8 +61,8 @@ ARITHMETIC = {
         "scale_fmt": "ue8m0",
         "topk": 512,
         "tie_break": "smaller_logical_id",
-        # The reference sums in BF16 and pinned vLLM on gfx942 keeps an FP8 index
-        # cache; both sides here use v41_index_mxfp4 instead.
+        # The reference sums in BF16 and pinned vLLM keeps an FP8 index cache for
+        # deepseek_v41 on gfx942 and gfx950; both sides here use v41_index_mxfp4 instead.
         "logits": "fp32; exact per-32 block dots, blocks then heads added in index order",
         "weights": "fp32(weights_proj(x)) * fp32(index_head_dim**-0.5 * index_n_heads**-0.5)",
         "row": "68 bytes: 64 code bytes, low nibble first, then 4 ue8m0 bytes",
@@ -203,8 +213,8 @@ def check_stack(stack: dict[str, Any], *, require_gpu: bool) -> None:
     if require_gpu:
         if stack["rccl"] != list(RCCL_VERSION):
             raise ContractError(f"RCCL {stack['rccl']!r} != pinned {list(RCCL_VERSION)!r}")
-        if not (stack["gpu_arch"] or "").startswith(GPU_ARCH):
-            raise ContractError(f"GPU arch {stack['gpu_arch']!r} is not {GPU_ARCH}")
+        if (stack["gpu_arch"] or "").split(":")[0] not in PLATFORMS:
+            raise ContractError(f"GPU arch {stack['gpu_arch']!r} is not one of {list(PLATFORMS)}")
 
 
 def check_features(features: dict[str, bool]) -> dict[str, bool]:

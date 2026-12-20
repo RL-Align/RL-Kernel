@@ -69,7 +69,7 @@ def test_pinned_image_passes_runtime_preflight():
     if not torch.cuda.is_available():
         pytest.skip("needs the pinned image on a GPU")
     record = c.preflight(config_path=CONFIG)
-    assert record["stack"]["gpu_arch"].startswith("gfx942")
+    assert record["stack"]["gpu_arch"].split(":")[0] in c.PLATFORMS
 
 
 def test_fixture_is_the_pinned_inference_config():
@@ -103,13 +103,18 @@ def test_stack_mismatch_rejected(field, value):
 
 
 def test_gpu_checks_only_when_required():
-    stack = {**pinned_stack(), "gpu_arch": "gfx950", "rccl": None}
+    stack = {**pinned_stack(), "gpu_arch": "gfx90a", "rccl": None}
     with pytest.raises(c.ContractError, match="RCCL"):
         c.preflight(config_path=CONFIG, stack=stack)
     stack["rccl"] = list(c.RCCL_VERSION)
-    with pytest.raises(c.ContractError, match="gfx942"):
+    with pytest.raises(c.ContractError, match="gfx90a"):
         c.preflight(config_path=CONFIG, stack=stack)
     c.preflight(config_path=CONFIG, stack=stack, require_gpu=False)
+
+
+@pytest.mark.parametrize("arch", ["gfx942:sramecc+:xnack-", "gfx950:sramecc+:xnack-"])
+def test_both_platforms_pass(arch):
+    c.preflight(config_path=CONFIG, stack={**pinned_stack(), "gpu_arch": arch})
 
 
 @pytest.mark.parametrize("feature", c.FEATURES)
