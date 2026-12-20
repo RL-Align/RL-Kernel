@@ -55,6 +55,7 @@ from rl_engine.integrations.orchestrators.areal.experiments.outcome.protocol_vie
 )
 
 SCHEMA = "rlkernel.areal.outcome.pilot_summary.v1"
+PILOT_SEED = 1  # the seed of phases pilot_a and pilot_b
 # B2's per-run files (written by the B2 launch path; read here only).
 PRESET_SELECTION_FILE = "preset_selection.json"
 PRESET_EVIDENCE_FILE = "preset_evidence.json"
@@ -321,7 +322,8 @@ def next_runs(view: ProtocolView, outcome: str | None, arms: Sequence[str], ran:
     """What to run after the pilot, per the decision table."""
 
     full = view.phase("full_async")
-    extra_seeds = [s for s in full["seeds"] if s != seed]
+    # The protocol's multi-seed check after a no_gain pilot: the full comparison's other seeds.
+    check_seeds = [s for s in full["seeds"] if s != PILOT_SEED]
     if outcome == "confirm_arm":
         return {"phase": "full_async", "arms": ["B0", "B0+", *arms], "seeds": list(full["seeds"]),
                 "note": "finalize presets after the multi-seed comparison (task 15)"}  # fmt: skip
@@ -336,15 +338,50 @@ def next_runs(view: ProtocolView, outcome: str | None, arms: Sequence[str], ran:
             "note": "reduce strict-path step time (task 22), then confirm these arms",
         }
     if outcome == "no_gain":
+        note = (
+            "small multi-seed check before concluding; if confirmed on Dense, longer "
+            "sequences or MoE; if still none, report strict as a reproducibility and "
+            "diagnosis tool"
+        )
+        if seed in check_seeds:
+            note = f"seed {seed} is part of that check; read it with the other seeds. " + note
         return {"phase": "pilot check", "arms": ["B0", *[a for a in CANDIDATES if a in ran]],
-                "seeds": extra_seeds,
-                "note": "small multi-seed check before concluding; if confirmed on Dense, longer "
-                        "sequences or MoE; if still none, report strict as a reproducibility and "
-                        "diagnosis tool"}  # fmt: skip
+                "seeds": check_seeds, "note": note}  # fmt: skip
     return {"phase": None, "arms": [], "seeds": [], "note": "no decision: run the missing arms"}
 
 
-def build_summary(runs: Sequence[PilotRun], view: ProtocolView, *, seed: int = 1) -> dict[str, Any]:
+def with_frozen_targets(view: ProtocolView, targets: Mapping[str, float]) -> ProtocolView:
+    """``view`` with ``targets.frozen_targets`` set, without editing the protocol file.
+
+    The protocol freezes the targets after pilot a and later seeds do not recompute them
+    (``targets.freeze_after``); until its file carries the numbers (which needs status
+    ``accepted``), a summary of a later seed takes them from pilot a's summary.
+    """
+
+    data = copy.deepcopy(dict(view.data))
+    data["targets"] = {**data["targets"], "frozen_targets": dict(targets)}
+    return ProtocolView(data, source=view.source)
+
+
+def frozen_targets_from(path: Path) -> tuple[dict[str, float], str]:
+    """Targets and their origin from an earlier ``pilot_summary.json`` (pilot a, seed 1)."""
+
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    targets = {b: float(v) for b, v in (payload.get("targets") or {}).items() if v is not None}
+    if not targets:
+        raise ValueError(f"{path.name} has no targets to freeze")
+    b0 = (payload.get("arms") or {}).get("B0") or {}
+    source = f"frozen from seed {payload.get('seed')} B0 ({b0.get('run_id', 'n/a')})"
+    return targets, source
+
+
+def build_summary(
+    runs: Sequence[PilotRun],
+    view: ProtocolView,
+    *,
+    seed: int = 1,
+    targets_source: str | None = None,
+) -> dict[str, Any]:
     selection = select_runs(runs, view, seed)
     used = selection.runs
     joined = []
@@ -435,7 +472,13 @@ def build_summary(runs: Sequence[PilotRun], view: ProtocolView, *, seed: int = 1
         "budget_updates": planned,
         "primary": primary,
         "targets": targets,
-        "target_notes": group["target_notes"] if group else {},
+        "target_notes": (
+            {b: (targets_source if b in view.frozen_targets and targets_source else note)
+             for b, note in group["target_notes"].items()}
+            if group else {}
+        ),  # fmt: skip
+        "targets_source": targets_source
+        or ("protocol frozen_targets" if view.frozen_targets else "this seed's B0"),
         "rows": rows,
         "decision": {
             "outcome": outcome,
@@ -697,9 +740,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--protocol", type=Path)
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--no-figures", action="store_true")
+    parser.add_argument(
+        "--frozen-targets-from",
+        type=Path,
+        help="pilot a's pilot_summary.json: use its targets (the protocol freezes them after "
+        "pilot a) instead of this seed's B0",
+    )
     args = parser.parse_args(argv)
     view = load_view(args.protocol)
-    summary = build_summary([load_run(p) for p in args.runs], view, seed=args.seed)
+    source = None
+    if args.frozen_targets_from is not None:
+        frozen, source = frozen_targets_from(args.frozen_targets_from)
+        view = with_frozen_targets(view, frozen)
+    summary = build_summary(
+        [load_run(p) for p in args.runs], view, seed=args.seed, targets_source=source
+    )
     write_summary(summary, view, args.out, figures=not args.no_figures)
     print("\n".join(table_lines(summary, view)))
     print("\n".join(decision_lines(summary)))

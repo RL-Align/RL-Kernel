@@ -385,3 +385,49 @@ def test_cli_end_to_end(view, tmp_path):
                                "--no-figures"]) == 0  # fmt: skip
     payload = json.loads((tmp_path / "o" / "pilot_summary.json").read_text())
     assert payload["decision"]["outcome"] == "confirm_arm"
+
+
+def test_frozen_targets_from_pilot_a_summary(view, tmp_path):
+    seed1 = summarize(view, record(view, "B0", B0), record(view, "B1", ramp(95)))
+    path = tmp_path / "pilot_summary.json"
+    path.write_text(json.dumps({k: v for k, v in seed1.items() if not k.startswith("_")}))
+    frozen, source = pilot_summary.frozen_targets_from(path)
+    assert frozen[view.primary] == pytest.approx(seed1["targets"][view.primary])
+    assert source == "frozen from seed 1 B0 (pilot_a-B0-s1)"
+    frozen_view = pilot_summary.with_frozen_targets(view, frozen)
+    assert view.frozen_targets == {}  # the loaded protocol is not changed
+
+    # Seed 2's own B0 rises higher, so its own target would be higher than the frozen one.
+    high = ramp(190, final=0.80)
+    runs2 = runs(record(view, "B0", high, seed=2), record(view, "B1", ramp(95, final=0.80), seed=2))
+    own = pilot_summary.build_summary(runs2, view, seed=2)
+    held = pilot_summary.build_summary(runs2, frozen_view, seed=2, targets_source=source)
+    assert own["targets"][view.primary] > held["targets"][view.primary]
+    assert held["targets"][view.primary] == pytest.approx(frozen[view.primary])
+    assert held["target_notes"][view.primary] == source
+    assert held["targets_source"] == source and own["targets_source"] == "this seed's B0"
+    assert "frozen from seed 1" in pilot_summary.render_markdown(held, view)
+
+
+def test_no_gain_next_seeds_on_a_check_seed(view):
+    s1 = summarize(view, record(view, "B0", B0), record(view, "B1", ramp(190), step_s=12.0))
+    assert s1["decision"]["next_runs"]["seeds"] == [2, 3]
+    runs2 = runs(record(view, "B0", B0, seed=2), record(view, "B1", ramp(190), step_s=12.0, seed=2))
+    s2 = pilot_summary.build_summary(runs2, view, seed=2)
+    nxt = s2["decision"]["next_runs"]
+    assert nxt["seeds"] == [2, 3] and nxt["note"].startswith("seed 2 is part of that check")
+
+
+def test_cli_frozen_targets_option(view, tmp_path):
+    root = tmp_path / "runs"
+    dirs = [
+        _write_run(root, record(view, "B0", B0)),
+        _write_run(root, record(view, "B1", ramp(95))),
+    ]
+    assert pilot_summary.main(["--runs", *map(str, dirs), "--out", str(tmp_path / "s1"),
+                               "--no-figures"]) == 0  # fmt: skip
+    assert pilot_summary.main(["--runs", *map(str, dirs), "--out", str(tmp_path / "s1f"),
+                               "--no-figures", "--frozen-targets-from",
+                               str(tmp_path / "s1" / "pilot_summary.json")]) == 0  # fmt: skip
+    payload = json.loads((tmp_path / "s1f" / "pilot_summary.json").read_text())
+    assert payload["targets_source"].startswith("frozen from seed 1")
