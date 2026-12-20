@@ -99,6 +99,10 @@ that `replay_identity`/`row_baseline` are nonempty strings and
 is recorded in the `qwen4.base_schema_version` envelope field. Metadata changes
 within that fixed PR #230 row set propagate live; row-set changes, new base row
 IDs, or a new base schema version fail closed until the overlay is versioned.
+The same fail-closed base-manifest validation runs in every public overlay entry
+point (`qwen4_ablation_overlay()`, `qwen4_probe_metadata()`,
+`qwen4_probe_classification()`, and `compare_qwen4_boundaries()`), so an
+incompatible base schema or row set is rejected consistently across APIs.
 Attached probe expectations are derived from `attention_debug_matrix_row(row).expected`
 at metadata resolution, never duplicated in the static table.
 
@@ -221,19 +225,19 @@ candidate. `expected` is inherited live from `row` when `row` is non-null;
 | `QW4-41` `ablation_kv_fp4` | `kv_scale_rounding_changed` | `A6` | `diagnostic` | `kv_scales_k`, `kv_scales_v` | `cpu`, `cuda` | Baseline clamp(amax * fp32(1/6)) E4M3 scale vs candidate amax / 6 E4M3 rounding |
 | `QW4-41` `ablation_kv_fp4` | `kv_e2m1_code_rounding_changed` | `A6` | `diagnostic` | `kv_codes_k`, `kv_codes_v` | `cpu`, `cuda` | Baseline scaled-midpoint RNE E2M1 codes vs candidate truncation toward zero |
 | `QW4-41` `ablation_kv_fp4` | `kv_group_boundary_16` | `A6` | `diagnostic` | `kv_logical_k`, `kv_logical_v` | `cpu`, `cuda` | Baseline 16-element groups from element 0 vs candidate groups shifted by one element |
-| `QW4-41` `ablation_kv_fp4` | `kv_partial_qsa_block` | `A3` | `diagnostic` | `kv_logical_k`, `kv_logical_v`, `selected_tokens` | `cpu`, `cuda` | Baseline NVFP4 for all visible K/V vs candidate BF16 for current partial-block K/V only; selected tokens unchanged |
+| `QW4-41` `ablation_kv_fp4` | `kv_partial_qsa_block` | `A6` | `diagnostic` | `kv_logical_k`, `kv_logical_v`, `selected_tokens` | `cpu`, `cuda` | Baseline NVFP4 for all visible K/V vs candidate BF16 for current partial-block K/V only; selected tokens unchanged |
 | `QW4-41` `ablation_kv_fp4` | `kv_fp4_batch_composition_control` | `C1` | `exact_zero` | `kv_logical_k`, `kv_logical_v`, `kv_fp4_raw_k`, `kv_fp4_raw_v` | `cpu`, `cuda` | Same NVFP4 row evaluated alone vs in packed batch; dequantized values and raw bytes exact zero |
 | `QW4-42` `ablation_qsa_selection` | `qsa_indexer_tie_break_changed` | `null` | `diagnostic` | `selected_block_ids` | `cpu`, `cuda` | Baseline ties break toward larger block ID vs candidate smaller block ID |
 | `QW4-42` `ablation_qsa_selection` | `qsa_selection_budget_changed` | `null` | `diagnostic` | `selected_block_ids` | `cpu`, `cuda` | Baseline 512-block budget vs candidate 511-block budget -1 padded to 512 |
 | `QW4-42` `ablation_qsa_selection` | `qsa_partial_block_omitted` | `A3` | `diagnostic` | `selected_tokens` | `cpu`, `cuda` | Baseline includes current partial block vs candidate omits it |
 | `QW4-42` `ablation_qsa_selection` | `qsa_selection_batch_composition_control` | `C1` | `exact_zero` | `selected_block_ids` | `cpu`, `cuda` | Selected block IDs for a row match alone vs packed batch; exact zero |
-| `QW4-43` `ablation_gdn_state` | `gdn_state_dtype_bf16` | `A6` | `diagnostic` | `gdn_output`, `gdn_conv_state`, `gdn_recurrent_state` | `cpu`, `cuda` | Baseline FP32 state vs candidate BF16 state captured at common lossless float32 |
+| `QW4-43` `ablation_gdn_state` | `gdn_state_dtype_bf16` | `A6` | `diagnostic` | `gdn_output`, `gdn_conv_state`, `gdn_recurrent_state` | `cpu`, `cuda` | Baseline FP32 recurrent state vs candidate BF16 recurrent state, with BF16 convolution history held fixed, captured at common lossless float32 |
 | `QW4-43` `ablation_gdn_state` | `gdn_conv_state_reset` | `null` | `diagnostic` | `gdn_output`, `gdn_conv_state`, `gdn_recurrent_state` | `cpu`, `cuda` | Baseline preserved conv history vs candidate reset conv bank at boundary |
 | `QW4-43` `ablation_gdn_state` | `gdn_recurrent_state_reset` | `null` | `diagnostic` | `gdn_output`, `gdn_conv_state`, `gdn_recurrent_state` | `cpu`, `cuda` | Baseline preserved recurrent bank vs candidate reset at handoff |
 | `QW4-43` `ablation_gdn_state` | `gdn_packed_batch_control` | `C1` | `exact_zero` | `gdn_output`, `gdn_conv_state`, `gdn_recurrent_state` | `cpu`, `cuda` | Packed row compared alone vs in packed batch including both banks; exact zero |
 | `QW4-43` `ablation_gdn_state` | `gdn_prefill_decode_tail_control` | `C2` | `exact_zero` | `gdn_output`, `gdn_conv_state`, `gdn_recurrent_state` | `cpu`, `cuda` | Prefill tail vs decode tail at same state including both banks; exact zero |
 | `QW4-44` `ablation_hyper_connection` | `hc_fused_unfused_combine_norm` | `null` | `exact_zero` | `hc_residual`, `hc_normalized`, `hc_grad_residual`, `hc_grad_pending`, `hc_grad_alpha`, `hc_grad_weight` | `cuda` | Baseline unfused vs candidate fused combine+norm forward and local gradients byte parity |
-| `QW4-44` `ablation_hyper_connection` | `hc_batch_composition_control` | `C1` | `exact_zero` | `hc_residual`, `hc_normalized`, `hc_grad_residual`, `hc_grad_pending`, `hc_grad_alpha`, `hc_grad_weight` | `cpu`, `cuda` | HC residual, normalized, and local gradients row match alone vs packed batch; exactly zero |
+| `QW4-44` `ablation_hyper_connection` | `hc_batch_composition_control` | `C1` | `exact_zero` | `hc_residual`, `hc_normalized`, `hc_grad_residual`, `hc_grad_pending`, `hc_grad_alpha`, `hc_grad_weight_rows` | `cpu`, `cuda` | HC residual, normalized, and local gradients row match alone vs packed batch; hc_grad_weight_rows captures target-token FP32 pre-reduction weight-gradient rows; exactly zero |
 | `QW4-45` `ablation_ple` | `ple_placement_owner_mismatch` | `null` | `rejected` | none | `cpu`, `cuda` | Logical PLE shard/owner mapping differs (comparability gate) |
 
 Pending probes (ROCm-only cells and probes whose owning row contract is
@@ -279,8 +283,20 @@ inputs), and pre-update state; clones captures before in-place operations; and
 supplies matching, aligned boundary tensors for both arms in capture order.
 The `hc_residual` boundary name denotes the updated forward output
 `residual_next` (not the input residual `R`); `hc_normalized` is `N`;
-`hc_grad_residual`/`hc_grad_pending`/`hc_grad_alpha`/`hc_grad_weight` map to the
-QW4-12 local gradients `dR`/`du`/`dalpha`/`dw`.
+`hc_grad_residual`/`hc_grad_pending`/`hc_grad_alpha` map to the QW4-12 local
+gradients `dR`/`du`/`dalpha`. `hc_grad_weight` maps to the call-level local
+gradient `dw = cast(LeftFold_{t in call}(grad_N_t * (x_t * rstd_t)))`, which is
+shared across the whole call and is used by `hc_fused_unfused_combine_norm`
+where both arms share the same token set. `hc_batch_composition_control`
+instead requires `hc_grad_weight_rows`: the target-token FP32 pre-reduction row
+contributions `grad_N_t * (x_t * rstd_t)` in logical token order, shape
+`[T_target, 4, H]`, before the call-level FP32 left-fold and weight-dtype cast.
+Call-level `dw` is not batch-composition invariant when packed neighbor tokens
+carry nonzero cotangents (their contributions legitimately change the shared
+sum); a harness that captures call-level `dw` can make it comparable only by
+zeroing all non-target cotangents, keeping the same target tokens, logical token
+order, and FP32 left-fold reduction rule on both arms. This control compares
+target-scoped rows directly so packed neighbors may carry arbitrary cotangents.
 Qwen4 operator shapes and contracts remain in
 `rl_engine/contracts/profiles/precision/qwen4.py`, `rl_engine/models/qwen4/spec.py`,
 `rl_engine/contracts/operators/{gdn,qsa_block_select}.py`,
@@ -345,7 +361,10 @@ report = compare_qwen4_boundaries(
   (A4 or overlay-scoped) raise `Qwen4ComparabilityGateError(AttentionContractError)`
   before any tensor is inspected. `AttentionContractError` is a `ValueError` subclass.
 - Every required boundary must be nonempty for every active probe; an empty
-  required boundary is rejected with `ValueError` even when optional extra
+  required boundary is rejected with `ValueError` during tensor-metadata
+  validation (using `numel()`, after shape/dtype/device and platform checks and
+  before `isfinite`, bit-view, storage, or mismatch work, so an invalid request
+  does not launch comparison kernels on CUDA) even when optional extra
   boundaries are nonempty (no vacuous zero-drift result). Empty optional extra
   boundaries are allowed and included as zero-count entries.
 
@@ -425,13 +444,20 @@ tests `unit`). They cover:
   added/altered rows, malformed
   row lookups (including a lookup exception propagating), and isolated
   fail-closed behavior when `attention_debug_matrix_row()` is monkeypatched to
-  disagree with the base manifest; a metadata change within the fixed row set
+  disagree with the base manifest; the same incompatible base schema/row set
+  is rejected by every public API (`qwen4_ablation_overlay`,
+  `qwen4_probe_metadata`, `qwen4_probe_classification`,
+  `compare_qwen4_boundaries`); a metadata change within the fixed row set
   (for example a monkeypatched row expectation paired with a matching base
   manifest) propagates into probe metadata;
-- the complete literal active probe metadata table (`task_id`, `task`, `row`,
-  `name`, `expected`, `required_boundaries`, `capture_platforms`, `description`)
-  and pending metadata table (`task_id`, `task`, `name`, `required_boundaries`,
-  `platform`, `status`, `reason`) pinned exactly; all `QW4-41`-`QW4-47` tasks
+- the active probe core metadata table (`task_id`, `task`, `row`, `name`,
+  `expected`, `required_boundaries`, `capture_platforms`) and pending core
+  metadata table (`task_id`, `task`, `name`, `required_boundaries`, `platform`,
+  `status`) pinned exactly; description and pending reason text checked to be
+  nonempty strings with targeted semantic anchors rather than duplicated
+  verbatim in tests, plus a documentation consistency test that parses the
+  probe tables in this document and checks every field, including descriptions
+  and pending reasons, against the live manifest; all `QW4-41`-`QW4-47` tasks
   present across active and pending entries; unique names; names disjoint from
   base subprobe/control names; no probe on `A0`/`A1`/`A2`/`A4`/`A5`/`A7`/`C0`; `C1` and
   `C2` each have an active `exact_zero` probe; the overlay-scoped gate has empty
@@ -451,7 +477,12 @@ tests `unit`). They cover:
   resolves every active probe through the live base row and returns exact
   expected labels (`Mask / sequence boundary`, `Numerical policy`, or null for
   controls/overlay-scoped probes), follows monkeypatched live row/label metadata,
-  and rejects pending probes; `QWEN4_PLATFORM_STATUS` is immutable; contract-constant
+  and rejects pending probes; semantic classification tests pin
+  `kv_partial_qsa_block` to `A6`/`numerical_policy` (KV precision changed,
+  selected tokens unchanged) while `qsa_partial_block_omitted` stays on
+  `A3`/`mask_sequence_boundary`; GDN dtype description states recurrent state
+  is changed with BF16 convolution history held fixed; `QWEN4_PLATFORM_STATUS`
+  is immutable; contract-constant
   tests assert the Qwen4 spec/precision/NVFP4 constants referenced by descriptions
   (`OFFICIAL_FINGERPRINT`, `TEXT_SEMANTICS`, `nvfp4_kv_quant`, QW4-05
   dataclass fields), and assert description numeric tokens against those
@@ -479,7 +510,9 @@ tests `unit`). They cover:
   changed boundary, `control_passed` true/false/null including an allowed extra
   boundary changing a control to false, `capture_provenance`); empty required
   boundaries fail for every probe while empty optional extra boundaries remain
-  allowed; checks inputs
+  allowed; an empty required boundary is rejected before the finiteness scan or
+  bit-view work (verified by patching `torch.isfinite` and `_element_bits`);
+  checks inputs
   are not mutated, result is JSON-serializable, float32 widening of BF16 and
   FP16 with a nontrivial `1.5 + 2^-7` value round-trips bitwise while narrowed
   BF16 capture is rejected by dtype matching, raw uint8 `0x7F` bytes compare,
@@ -488,6 +521,13 @@ tests `unit`). They cover:
   non-`None` `torch.version.hip` value asserted by mock; a CPU capture reports
   `platform == "cpu"`; mismatched-device rejection is covered by the CUDA-only
   test;
+- lightweight real-operator capture tests bind the overlay to merged CPU
+  contracts: `hc_combine_norm` packed-vs-alone with nonzero neighbor cotangents
+  (reproducing call-level `dw` drift while target-sliced outputs/gradients and
+  `hc_grad_weight_rows` pass the C1 control), NVFP4 reference quantization/
+  dequantization and raw vLLM row bytes for `kv_fp4_batch_composition_control`,
+  QSA golden selection order sensitivity for the same block set, and QW4-43
+  `Trace` captures covering both GDN state banks and named boundary mapping;
 - the three CUDA-only tests are marked `cuda_only`; one runs with
   `skipif(not torch.cuda.is_available())` and checks CUDA counts, a
   non-contiguous view, an explicit `+0.0` vs `-0.0` CUDA comparison,
@@ -547,6 +587,10 @@ or selected-token parity is claimed.
   mismatched dtypes/shapes raise `ValueError`. Selected-block capacity
   conventions (512 blocks / 2051 tokens) and HC/PLE/router shapes are owned by
   row harnesses and RFC #923 contracts (QW4-11/#1014, QW4-13/#946).
+- Call-level HC `hc_grad_weight` (`dw`) is a call-shared reduction and is not a
+  batch-composition invariant when packed neighbors have nonzero cotangents;
+  `hc_batch_composition_control` therefore compares target-token FP32
+  pre-reduction rows (`hc_grad_weight_rows`), not the call-level sum.
 - Floating-point NaN/Inf is rejected; non-finite NVFP4 cases use raw `uint8`
   boundaries. Pass/fail follows repository contracts and tolerances, not this
   diagnostic alone.

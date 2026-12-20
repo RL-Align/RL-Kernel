@@ -5,7 +5,9 @@ import copy
 import dataclasses
 import json
 import math
+import re
 from collections.abc import Mapping
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -22,7 +24,9 @@ from rl_engine.validation.ablation import qwen4_overlay as ov
 
 unit = pytest.mark.unit
 
-
+# Core schema/classification fields are pinned verbatim; free-text descriptions
+# and pending reasons are checked semantically and against the design document
+# to avoid maintaining three verbatim copies of the same probe table.
 EXPECTED_SUBPROBES = [
     {
         "task_id": "QW4-41",
@@ -32,7 +36,6 @@ EXPECTED_SUBPROBES = [
         "expected": "diagnostic",
         "required_boundaries": ["kv_logical_k", "kv_logical_v"],
         "capture_platforms": ["cpu", "cuda"],
-        "description": "Baseline NVFP4 K/V vs candidate BF16 K/V",
     },
     {
         "task_id": "QW4-41",
@@ -42,7 +45,6 @@ EXPECTED_SUBPROBES = [
         "expected": "diagnostic",
         "required_boundaries": ["kv_logical_k", "kv_logical_v"],
         "capture_platforms": ["cpu", "cuda"],
-        "description": "Baseline NVFP4 K/V vs candidate NVFP4 K + BF16 V",
     },
     {
         "task_id": "QW4-41",
@@ -52,7 +54,6 @@ EXPECTED_SUBPROBES = [
         "expected": "diagnostic",
         "required_boundaries": ["kv_logical_k", "kv_logical_v"],
         "capture_platforms": ["cpu", "cuda"],
-        "description": "Baseline NVFP4 K/V vs candidate BF16 K + NVFP4 V",
     },
     {
         "task_id": "QW4-41",
@@ -62,7 +63,6 @@ EXPECTED_SUBPROBES = [
         "expected": "diagnostic",
         "required_boundaries": ["kv_logical_k", "kv_logical_v"],
         "capture_platforms": ["cpu", "cuda"],
-        "description": "Baseline NVFP4 K/V vs candidate E4M3 FP8 K/V (comparison-only)",
     },
     {
         "task_id": "QW4-41",
@@ -72,7 +72,6 @@ EXPECTED_SUBPROBES = [
         "expected": "diagnostic",
         "required_boundaries": ["kv_scales_k", "kv_scales_v"],
         "capture_platforms": ["cpu", "cuda"],
-        "description": "Baseline E4M3 scale clamp minimum 2^-9 vs candidate minimum 2^-8; maximum 448 unchanged",  # noqa: E501
     },
     {
         "task_id": "QW4-41",
@@ -82,7 +81,6 @@ EXPECTED_SUBPROBES = [
         "expected": "diagnostic",
         "required_boundaries": ["kv_scales_k", "kv_scales_v"],
         "capture_platforms": ["cpu", "cuda"],
-        "description": "Baseline E4M3 scale clamp maximum 448 vs candidate maximum 224; minimum 2^-9 unchanged",  # noqa: E501
     },
     {
         "task_id": "QW4-41",
@@ -92,7 +90,6 @@ EXPECTED_SUBPROBES = [
         "expected": "diagnostic",
         "required_boundaries": ["kv_scales_k", "kv_scales_v"],
         "capture_platforms": ["cpu", "cuda"],
-        "description": "Baseline clamp(amax * fp32(1/6)) E4M3 scale vs candidate amax / 6 E4M3 rounding",  # noqa: E501
     },
     {
         "task_id": "QW4-41",
@@ -102,7 +99,6 @@ EXPECTED_SUBPROBES = [
         "expected": "diagnostic",
         "required_boundaries": ["kv_codes_k", "kv_codes_v"],
         "capture_platforms": ["cpu", "cuda"],
-        "description": "Baseline scaled-midpoint RNE E2M1 codes vs candidate truncation toward zero",  # noqa: E501
     },
     {
         "task_id": "QW4-41",
@@ -112,17 +108,15 @@ EXPECTED_SUBPROBES = [
         "expected": "diagnostic",
         "required_boundaries": ["kv_logical_k", "kv_logical_v"],
         "capture_platforms": ["cpu", "cuda"],
-        "description": "Baseline 16-element groups from element 0 vs candidate groups shifted by one element",  # noqa: E501
     },
     {
         "task_id": "QW4-41",
         "task": "ablation_kv_fp4",
-        "row": "A3",
+        "row": "A6",
         "name": "kv_partial_qsa_block",
         "expected": "diagnostic",
         "required_boundaries": ["kv_logical_k", "kv_logical_v", "selected_tokens"],
         "capture_platforms": ["cpu", "cuda"],
-        "description": "Baseline NVFP4 for all visible K/V vs candidate BF16 for current partial-block K/V only; selected tokens unchanged",  # noqa: E501
     },
     {
         "task_id": "QW4-41",
@@ -132,7 +126,6 @@ EXPECTED_SUBPROBES = [
         "expected": "exact_zero",
         "required_boundaries": ["kv_logical_k", "kv_logical_v", "kv_fp4_raw_k", "kv_fp4_raw_v"],
         "capture_platforms": ["cpu", "cuda"],
-        "description": "Same NVFP4 row evaluated alone vs in packed batch; dequantized values and raw bytes exact zero",  # noqa: E501
     },
     {
         "task_id": "QW4-42",
@@ -142,7 +135,6 @@ EXPECTED_SUBPROBES = [
         "expected": "diagnostic",
         "required_boundaries": ["selected_block_ids"],
         "capture_platforms": ["cpu", "cuda"],
-        "description": "Baseline ties break toward larger block ID vs candidate smaller block ID",
     },
     {
         "task_id": "QW4-42",
@@ -152,7 +144,6 @@ EXPECTED_SUBPROBES = [
         "expected": "diagnostic",
         "required_boundaries": ["selected_block_ids"],
         "capture_platforms": ["cpu", "cuda"],
-        "description": "Baseline 512-block budget vs candidate 511-block budget -1 padded to 512",
     },
     {
         "task_id": "QW4-42",
@@ -162,7 +153,6 @@ EXPECTED_SUBPROBES = [
         "expected": "diagnostic",
         "required_boundaries": ["selected_tokens"],
         "capture_platforms": ["cpu", "cuda"],
-        "description": "Baseline includes current partial block vs candidate omits it",
     },
     {
         "task_id": "QW4-42",
@@ -172,7 +162,6 @@ EXPECTED_SUBPROBES = [
         "expected": "exact_zero",
         "required_boundaries": ["selected_block_ids"],
         "capture_platforms": ["cpu", "cuda"],
-        "description": "Selected block IDs for a row match alone vs packed batch; exact zero",
     },
     {
         "task_id": "QW4-43",
@@ -182,7 +171,6 @@ EXPECTED_SUBPROBES = [
         "expected": "diagnostic",
         "required_boundaries": ["gdn_output", "gdn_conv_state", "gdn_recurrent_state"],
         "capture_platforms": ["cpu", "cuda"],
-        "description": "Baseline FP32 state vs candidate BF16 state captured at common lossless float32",  # noqa: E501
     },
     {
         "task_id": "QW4-43",
@@ -192,7 +180,6 @@ EXPECTED_SUBPROBES = [
         "expected": "diagnostic",
         "required_boundaries": ["gdn_output", "gdn_conv_state", "gdn_recurrent_state"],
         "capture_platforms": ["cpu", "cuda"],
-        "description": "Baseline preserved conv history vs candidate reset conv bank at boundary",
     },
     {
         "task_id": "QW4-43",
@@ -202,7 +189,6 @@ EXPECTED_SUBPROBES = [
         "expected": "diagnostic",
         "required_boundaries": ["gdn_output", "gdn_conv_state", "gdn_recurrent_state"],
         "capture_platforms": ["cpu", "cuda"],
-        "description": "Baseline preserved recurrent bank vs candidate reset at handoff",
     },
     {
         "task_id": "QW4-43",
@@ -212,7 +198,6 @@ EXPECTED_SUBPROBES = [
         "expected": "exact_zero",
         "required_boundaries": ["gdn_output", "gdn_conv_state", "gdn_recurrent_state"],
         "capture_platforms": ["cpu", "cuda"],
-        "description": "Packed row compared alone vs in packed batch including both banks; exact zero",  # noqa: E501
     },
     {
         "task_id": "QW4-43",
@@ -222,7 +207,6 @@ EXPECTED_SUBPROBES = [
         "expected": "exact_zero",
         "required_boundaries": ["gdn_output", "gdn_conv_state", "gdn_recurrent_state"],
         "capture_platforms": ["cpu", "cuda"],
-        "description": "Prefill tail vs decode tail at same state including both banks; exact zero",
     },
     {
         "task_id": "QW4-44",
@@ -239,7 +223,6 @@ EXPECTED_SUBPROBES = [
             "hc_grad_weight",
         ],
         "capture_platforms": ["cuda"],
-        "description": "Baseline unfused vs candidate fused combine+norm forward and local gradients byte parity",  # noqa: E501
     },
     {
         "task_id": "QW4-44",
@@ -253,10 +236,9 @@ EXPECTED_SUBPROBES = [
             "hc_grad_residual",
             "hc_grad_pending",
             "hc_grad_alpha",
-            "hc_grad_weight",
+            "hc_grad_weight_rows",
         ],
         "capture_platforms": ["cpu", "cuda"],
-        "description": "HC residual, normalized, and local gradients row match alone vs packed batch; exactly zero",  # noqa: E501
     },
     {
         "task_id": "QW4-45",
@@ -266,7 +248,6 @@ EXPECTED_SUBPROBES = [
         "expected": "rejected",
         "required_boundaries": [],
         "capture_platforms": ["cpu", "cuda"],
-        "description": "Logical PLE shard/owner mapping differs (comparability gate)",
     },
 ]
 
@@ -278,7 +259,6 @@ EXPECTED_PENDING = [
         "required_boundaries": ["selected_block_ids"],
         "platform": "cuda",
         "status": "pending_contract",
-        "reason": "QW4-23 selection replay/export follow-up not merged",
     },
     {
         "task_id": "QW4-42",
@@ -287,7 +267,6 @@ EXPECTED_PENDING = [
         "required_boundaries": ["indexer_scores", "selected_block_ids"],
         "platform": "cuda",
         "status": "pending_contract",
-        "reason": "QW4-22 indexer score contract not merged",
     },
     {
         "task_id": "QW4-43",
@@ -296,7 +275,6 @@ EXPECTED_PENDING = [
         "required_boundaries": ["gdn_output", "gdn_conv_state", "gdn_recurrent_state"],
         "platform": "cuda",
         "status": "pending_contract",
-        "reason": "QW4-14/QW4-17 #1023 recurrent ops not merged",
     },
     {
         "task_id": "QW4-41",
@@ -305,7 +283,6 @@ EXPECTED_PENDING = [
         "required_boundaries": ["paged_kv_rows_k", "paged_kv_rows_v"],
         "platform": "cuda",
         "status": "pending_contract",
-        "reason": "QW4-25 paged NVFP4 cache contract not merged",
     },
     {
         "task_id": "QW4-46",
@@ -314,7 +291,6 @@ EXPECTED_PENDING = [
         "required_boundaries": ["router_logits", "router_expert_ids", "moe_output"],
         "platform": "cuda",
         "status": "pending_contract",
-        "reason": "QW4-26/QW4-27 router/R3 contract not merged",
     },
     {
         "task_id": "QW4-46",
@@ -323,7 +299,6 @@ EXPECTED_PENDING = [
         "required_boundaries": ["router_logits", "router_expert_ids", "moe_output"],
         "platform": "cuda",
         "status": "pending_contract",
-        "reason": "QW4-26/QW4-27 router/R3 contract not merged",
     },
     {
         "task_id": "QW4-46",
@@ -332,7 +307,6 @@ EXPECTED_PENDING = [
         "required_boundaries": ["router_logits", "router_expert_ids", "moe_output"],
         "platform": "cuda",
         "status": "pending_contract",
-        "reason": "QW4-26/QW4-27 router/R3 contract not merged",
     },
     {
         "task_id": "QW4-46",
@@ -341,7 +315,6 @@ EXPECTED_PENDING = [
         "required_boundaries": ["router_logits", "router_expert_ids", "moe_output"],
         "platform": "cuda",
         "status": "pending_contract",
-        "reason": "QW4-26/QW4-27 router/R3 contract not merged",
     },
     {
         "task_id": "QW4-46",
@@ -350,7 +323,6 @@ EXPECTED_PENDING = [
         "required_boundaries": ["router_logits", "router_expert_ids", "moe_output"],
         "platform": "cuda",
         "status": "pending_contract",
-        "reason": "QW4-26/QW4-27 router/R3 contract not merged",
     },
     {
         "task_id": "QW4-47",
@@ -359,7 +331,6 @@ EXPECTED_PENDING = [
         "required_boundaries": ["selected_token_logprobs"],
         "platform": "cuda",
         "status": "pending_contract",
-        "reason": "QW4-47 rollout correction contract not merged",
     },
     {
         "task_id": "QW4-47",
@@ -368,7 +339,6 @@ EXPECTED_PENDING = [
         "required_boundaries": ["selected_token_logprobs"],
         "platform": "cuda",
         "status": "pending_contract",
-        "reason": "QW4-47 rollout correction contract not merged",
     },
     {
         "task_id": "QW4-47",
@@ -377,7 +347,6 @@ EXPECTED_PENDING = [
         "required_boundaries": ["expert_output", "selected_token_logprobs"],
         "platform": "cuda",
         "status": "pending_contract",
-        "reason": "QW4-47 rollout correction contract not merged",
     },
     {
         "task_id": "QW4-44",
@@ -386,7 +355,6 @@ EXPECTED_PENDING = [
         "required_boundaries": ["hc_mixed"],
         "platform": "cuda",
         "status": "pending_contract",
-        "reason": "QW4-13/#946 HC low-rank mix contract not merged",
     },
     {
         "task_id": "QW4-44",
@@ -395,7 +363,6 @@ EXPECTED_PENDING = [
         "required_boundaries": ["hc_down"],
         "platform": "cuda",
         "status": "pending_contract",
-        "reason": "QW4-13/#946 HC low-rank mix contract not merged",
     },
     {
         "task_id": "QW4-44",
@@ -404,7 +371,6 @@ EXPECTED_PENDING = [
         "required_boundaries": ["hc_silu"],
         "platform": "cuda",
         "status": "pending_contract",
-        "reason": "QW4-13/#946 HC low-rank mix contract not merged",
     },
     {
         "task_id": "QW4-44",
@@ -413,7 +379,6 @@ EXPECTED_PENDING = [
         "required_boundaries": ["hc_up"],
         "platform": "cuda",
         "status": "pending_contract",
-        "reason": "QW4-13/#946 HC low-rank mix contract not merged",
     },
     {
         "task_id": "QW4-44",
@@ -422,7 +387,6 @@ EXPECTED_PENDING = [
         "required_boundaries": ["hc_residual"],
         "platform": "cuda",
         "status": "pending_contract",
-        "reason": "QW4-13/#946 HC low-rank mix contract not merged",
     },
     {
         "task_id": "QW4-44",
@@ -438,7 +402,6 @@ EXPECTED_PENDING = [
         ],
         "platform": "cuda",
         "status": "pending_contract",
-        "reason": "QW4-13/#946 PDL-chain parity contract not merged",
     },
     {
         "task_id": "QW4-45",
@@ -447,7 +410,6 @@ EXPECTED_PENDING = [
         "required_boundaries": ["ple_hash_rows", "ple_lookup", "ple_residual", "ple_conv_history"],
         "platform": "cuda",
         "status": "pending_contract",
-        "reason": "QW4-11/#1014 PLE lookup/conv contract not merged",
     },
     {
         "task_id": "QW4-45",
@@ -456,7 +418,6 @@ EXPECTED_PENDING = [
         "required_boundaries": ["ple_hash_rows", "ple_lookup", "ple_residual", "ple_conv_history"],
         "platform": "cuda",
         "status": "pending_contract",
-        "reason": "QW4-11/#1014 PLE lookup/conv contract not merged",
     },
     {
         "task_id": "QW4-45",
@@ -465,7 +426,6 @@ EXPECTED_PENDING = [
         "required_boundaries": ["ple_hash_rows", "ple_lookup", "ple_residual", "ple_conv_history"],
         "platform": "cuda",
         "status": "pending_contract",
-        "reason": "QW4-11/#1014 PLE lookup/conv contract not merged",
     },
     {
         "task_id": "QW4-45",
@@ -474,7 +434,6 @@ EXPECTED_PENDING = [
         "required_boundaries": ["ple_hash_rows", "ple_lookup", "ple_residual", "ple_conv_history"],
         "platform": "cuda",
         "status": "pending_contract",
-        "reason": "QW4-11/#1014 PLE lookup/conv contract not merged",
     },
     {
         "task_id": "QW4-45",
@@ -483,7 +442,6 @@ EXPECTED_PENDING = [
         "required_boundaries": ["ple_hash_rows", "ple_lookup", "ple_residual", "ple_conv_history"],
         "platform": "cuda",
         "status": "pending_contract",
-        "reason": "QW4-11/#1014 PLE lookup/conv contract not merged",
     },
     {
         "task_id": "QW4-45",
@@ -492,7 +450,6 @@ EXPECTED_PENDING = [
         "required_boundaries": ["ple_hash_rows", "ple_lookup", "ple_residual", "ple_conv_history"],
         "platform": "cuda",
         "status": "pending_contract",
-        "reason": "QW4-11/#1014 PLE lookup/conv contract not merged",
     },
     {
         "task_id": "QW4-45",
@@ -501,7 +458,6 @@ EXPECTED_PENDING = [
         "required_boundaries": ["ple_hash_rows", "ple_lookup", "ple_residual", "ple_conv_history"],
         "platform": "cuda",
         "status": "pending_contract",
-        "reason": "QW4-11/#1014 PLE lookup/conv contract not merged",
     },
     {
         "task_id": "QW4-45",
@@ -510,7 +466,6 @@ EXPECTED_PENDING = [
         "required_boundaries": ["ple_hash_rows", "ple_lookup", "ple_residual", "ple_conv_history"],
         "platform": "cuda",
         "status": "pending_contract",
-        "reason": "QW4-11/#1014 PLE lookup/conv contract not merged",
     },
     {
         "task_id": "QW4-46",
@@ -519,7 +474,6 @@ EXPECTED_PENDING = [
         "required_boundaries": ["router_logits", "router_expert_ids", "moe_output"],
         "platform": "rocm",
         "status": "open",
-        "reason": "AITER online-tuned selection is ROCm-only; MI35x track is open",
     },
     {
         "task_id": "QW4-46",
@@ -528,7 +482,6 @@ EXPECTED_PENDING = [
         "required_boundaries": ["router_logits", "router_expert_ids", "moe_output"],
         "platform": "rocm",
         "status": "open",
-        "reason": "Monokernel on/off is ROCm-only; MI35x track is open",
     },
 ]
 
@@ -576,8 +529,22 @@ def test_exact_probe_and_pending_tables():
     manifest = ov.qwen4_ablation_overlay()
     subprobes = manifest["qwen4"]["subprobes"]
     pending = manifest["qwen4"]["pending_subprobes"]
-    assert subprobes == EXPECTED_SUBPROBES
-    assert pending == EXPECTED_PENDING
+    assert [
+        {key: value for key, value in probe.items() if key != "description"} for probe in subprobes
+    ] == EXPECTED_SUBPROBES
+    assert [
+        {key: value for key, value in probe.items() if key != "reason"} for probe in pending
+    ] == EXPECTED_PENDING
+    active_keys = set(EXPECTED_SUBPROBES[0]) | {"description"}
+    pending_keys = set(EXPECTED_PENDING[0]) | {"reason"}
+    for probe in subprobes:
+        assert set(probe) == active_keys
+        assert isinstance(probe["description"], str)
+        assert probe["description"] and probe["description"] == probe["description"].strip()
+    for probe in pending:
+        assert set(probe) == pending_keys
+        assert isinstance(probe["reason"], str)
+        assert probe["reason"] and probe["reason"] == probe["reason"].strip()
 
     base = attention_debug_matrix()
     rows = {row["id"]: row for row in base["rows"]}
@@ -625,14 +592,24 @@ def test_exact_probe_and_pending_tables():
 @unit
 def test_live_inheritance_and_metadata_resolution(monkeypatch):
     meta = ov.qwen4_probe_metadata(" kv_fp4_disabled ")
-    assert meta == EXPECTED_SUBPROBES[0]
+    assert {key: value for key, value in meta.items() if key != "description"} == (
+        EXPECTED_SUBPROBES[0]
+    )
+    assert meta["description"]
     meta["required_boundaries"].append("mutated")
-    assert ov.qwen4_probe_metadata("kv_fp4_disabled") == EXPECTED_SUBPROBES[0]
+    fresh = ov.qwen4_probe_metadata("kv_fp4_disabled")
+    assert {key: value for key, value in fresh.items() if key != "description"} == (
+        EXPECTED_SUBPROBES[0]
+    )
     for probe in EXPECTED_SUBPROBES:
         first = ov.qwen4_probe_metadata(probe["name"])
-        assert first == probe
+        assert {key: value for key, value in first.items() if key != "description"} == probe
+        assert isinstance(first["description"], str) and first["description"].strip()
+        description = first["description"]
         first["description"] = "mutated"
-        assert ov.qwen4_probe_metadata(probe["name"]) == probe
+        fresh = ov.qwen4_probe_metadata(probe["name"])
+        assert fresh["description"] == description
+        assert {key: value for key, value in fresh.items() if key != "description"} == probe
 
     with pytest.raises(AttentionContractError, match="unknown Qwen4"):
         ov.qwen4_probe_metadata("missing_probe")
@@ -759,6 +736,28 @@ def test_base_manifest_fail_closed(monkeypatch):
         patch_ctx.setattr(ov, "attention_debug_matrix_row", raising_row)
         with pytest.raises(ValueError, match="row lookup failed"):
             ov.qwen4_ablation_overlay()
+
+
+@unit
+def test_all_public_apis_fail_closed_on_incompatible_base_schema(monkeypatch):
+    matrix = copy.deepcopy(attention_debug_matrix())
+    matrix["schema_version"] = "rlkernel.attention.debug_matrix.v2"
+    baseline = {"selected_block_ids": torch.tensor([1], dtype=torch.int32)}
+    candidate = {"selected_block_ids": torch.tensor([1], dtype=torch.int32)}
+    with monkeypatch.context() as patch_ctx:
+        patch_ctx.setattr(ov, "attention_debug_matrix", lambda: matrix)
+        calls = (
+            ov.qwen4_ablation_overlay,
+            lambda: ov.qwen4_probe_metadata("kv_fp4_disabled"),
+            lambda: ov.qwen4_probe_metadata("router_rocm_aiter_online_tune"),
+            lambda: ov.qwen4_probe_classification("kv_fp4_disabled"),
+            lambda: ov.compare_qwen4_boundaries(
+                "qsa_indexer_tie_break_changed", baseline, candidate
+            ),
+        )
+        for call in calls:
+            with pytest.raises(AttentionContractError, match="schema_version"):
+                call()
 
 
 @unit
@@ -931,6 +930,7 @@ def test_probe_classification_uses_live_base_row():
         expected = "diagnostic"
 
     with (
+        patch.object(ov, "_validate_base_manifest", lambda _matrix: None),
         patch.object(ov, "attention_debug_matrix_row", lambda _row: FakeRow()),
         patch.object(
             ov,
@@ -958,6 +958,21 @@ def test_empty_required_boundary_rejected_for_every_active_probe():
             candidate[empty_name] = torch.empty(0, dtype=torch.int32)
             with pytest.raises(ValueError, match="empty required boundaries"):
                 ov.compare_qwen4_boundaries(probe["name"], baseline, candidate)
+
+
+@unit
+def test_empty_required_boundary_rejected_before_scan_and_bit_view():
+    empty = torch.empty(0, dtype=torch.float32)
+    with (
+        patch.object(torch, "isfinite", side_effect=AssertionError("isfinite must not run")),
+        patch.object(ov, "_element_bits", side_effect=AssertionError("bit view must not run")),
+    ):
+        with pytest.raises(ValueError, match="empty required boundaries"):
+            ov.compare_qwen4_boundaries(
+                "qsa_selection_batch_composition_control",
+                {"selected_block_ids": empty},
+                {"selected_block_ids": empty.clone()},
+            )
 
 
 @unit
@@ -1297,7 +1312,10 @@ def test_contract_constants_anchor_probe_descriptions():
     assert OFFICIAL_FINGERPRINT["heads_per_ngram"] == 8
     assert 2 * OFFICIAL_FINGERPRINT["heads_per_ngram"] == 16
     assert OFFICIAL_FINGERPRINT["ple_conv_kernel_size"] == 4
-    descriptions = {item["name"]: item["description"] for item in EXPECTED_SUBPROBES}
+    descriptions = {
+        probe["name"]: probe["description"]
+        for probe in ov.qwen4_ablation_overlay()["qwen4"]["subprobes"]
+    }
     budget = TEXT_SEMANTICS["indexer_budget_blocks"]
     assert abs(round(math.log2(nvfp4.SCALE_MIN))) == 9
     assert "2^-9" in descriptions["kv_scale_clamp_min_changed"]
@@ -1337,6 +1355,376 @@ def test_isfinite_patch_reaches_comparator(isfinite):
         {"selected_block_ids": x.clone()},  # noqa: E501
     )
     assert isfinite.called
+
+
+_DESIGN_DOC = (
+    Path(__file__).resolve().parents[3] / "docs" / "architecture" / "qwen4-ablation-overlay.md"
+)
+
+
+def _parse_design_doc_probe_tables():
+    lines = _DESIGN_DOC.read_text(encoding="utf-8").splitlines()
+    start = lines.index("## Probe table")
+    active = []
+    pending = []
+    in_pending = False
+    for line in lines[start + 1 :]:
+        if line.startswith("## "):
+            break
+        if line.startswith("Pending probes"):
+            in_pending = True
+            continue
+        if not line.startswith("| `QW4-"):
+            continue
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        task_match = re.fullmatch(r"`(QW4-\d+)` `([^`]+)`", cells[0])
+        assert task_match, line
+        if not in_pending:
+            assert len(cells) == 7, line
+            row = None if cells[2] == "`null`" else cells[2].strip("`")
+            active.append(
+                {
+                    "task_id": task_match.group(1),
+                    "task": task_match.group(2),
+                    "row": row,
+                    "name": cells[1].strip("`"),
+                    "expected": cells[3].strip("`"),
+                    "required_boundaries": re.findall(r"`([^`]+)`", cells[4]),
+                    "capture_platforms": re.findall(r"`([^`]+)`", cells[5]),
+                    "description": cells[6],
+                }
+            )
+        else:
+            assert len(cells) == 6, line
+            pending.append(
+                {
+                    "task_id": task_match.group(1),
+                    "task": task_match.group(2),
+                    "name": cells[1].strip("`"),
+                    "required_boundaries": re.findall(r"`([^`]+)`", cells[2]),
+                    "platform": cells[3].strip("`"),
+                    "status": cells[4].strip("`"),
+                    "reason": cells[5].strip("`"),
+                }
+            )
+    return active, pending
+
+
+@unit
+def test_probe_semantics_design_doc_consistency_and_classification():
+    manifest = ov.qwen4_ablation_overlay()
+    active = manifest["qwen4"]["subprobes"]
+    pending = manifest["qwen4"]["pending_subprobes"]
+    doc_active, doc_pending = _parse_design_doc_probe_tables()
+    assert doc_active == active
+    assert doc_pending == pending
+
+    descriptions = {probe["name"]: probe["description"] for probe in active}
+    assert "selected tokens unchanged" in descriptions["kv_partial_qsa_block"]
+    gdn_description = descriptions["gdn_state_dtype_bf16"]
+    assert "FP32 recurrent state" in gdn_description
+    assert "BF16 recurrent state" in gdn_description
+    assert "convolution history held fixed" in gdn_description
+    hc_description = descriptions["hc_batch_composition_control"]
+    assert "hc_grad_weight_rows" in hc_description
+    assert "pre-reduction" in hc_description
+
+    kv_class = ov.qwen4_probe_classification("kv_partial_qsa_block")
+    assert kv_class == {
+        "name": "kv_partial_qsa_block",
+        "task_id": "QW4-41",
+        "category": "root_cause",
+        "root_cause_axis": "numerical_policy",
+        "root_cause_label": "Numerical policy",
+        "expected": "diagnostic",
+    }
+    qsa_class = ov.qwen4_probe_classification("qsa_partial_block_omitted")
+    assert qsa_class["category"] == "root_cause"
+    assert qsa_class["root_cause_axis"] == "mask_sequence_boundary"
+    assert qsa_class["root_cause_label"] == "Mask / sequence boundary"
+
+
+@unit
+def test_real_hc_combine_norm_batch_control_with_packed_neighbor_gradients():
+    from rl_engine.models.qwen4.hc import hc_combine_norm
+    from rl_engine.ops.autograd.vjp_fp32 import reduce_rows_fp32
+
+    generator = torch.Generator().manual_seed(40)
+    tokens, hidden = 6, 16
+    target_positions = (1, 4)
+    target_index = torch.tensor(target_positions)
+    residual = torch.randn((tokens, 4, hidden), generator=generator).bfloat16()
+    pending = torch.randn((tokens, hidden), generator=generator).bfloat16()
+    alpha = torch.rand((tokens, 4), generator=generator)
+    weight = torch.randn((4, hidden), generator=generator)
+    grad_next = torch.randn((tokens, 4, hidden), generator=generator).bfloat16()
+    grad_norm = torch.randn((tokens, 4, hidden), generator=generator).bfloat16()
+
+    def run(residual_in, pending_in, alpha_in, weight_in, grad_next_in, grad_norm_in):
+        residual_arg = residual_in.clone().requires_grad_()
+        pending_arg = pending_in.clone().requires_grad_()
+        alpha_arg = alpha_in.clone().requires_grad_()
+        weight_arg = weight_in.clone().requires_grad_()
+        next_residual, normalized = hc_combine_norm(
+            residual_arg, pending_arg, alpha_arg, weight_arg
+        )
+        grads = torch.autograd.grad(
+            (next_residual, normalized),
+            (residual_arg, pending_arg, alpha_arg, weight_arg),
+            (grad_next_in, grad_norm_in),
+        )
+        return (
+            next_residual.detach(),
+            normalized.detach(),
+            *(grad.detach() for grad in grads),
+        )
+
+    def weight_rows(residual_in, pending_in, alpha_in, weight_in, grad_next_in, grad_norm_in):
+        rows = []
+        for token in range(residual_in.shape[0]):
+            *_, dw = run(
+                residual_in[token : token + 1],
+                pending_in[token : token + 1],
+                alpha_in[token : token + 1],
+                weight_in,
+                grad_next_in[token : token + 1],
+                grad_norm_in[token : token + 1],
+            )
+            rows.append(dw)
+        return torch.stack(rows)
+
+    packed = run(residual, pending, alpha, weight, grad_next, grad_norm)
+    alone = run(
+        residual[target_index],
+        pending[target_index],
+        alpha[target_index],
+        weight,
+        grad_next[target_index],
+        grad_norm[target_index],
+    )
+    # Call-level dw includes packed neighbor contributions, so the old capture
+    # definition mismatches even though each target row is bitwise invariant.
+    packed_dw, alone_dw = packed[-1], alone[-1]
+    assert int((packed_dw.view(torch.int32) != alone_dw.view(torch.int32)).sum()) > 0
+    isolated_next = grad_next.clone()
+    isolated_norm = grad_norm.clone()
+    outside = [token for token in range(tokens) if token not in target_positions]
+    isolated_next[outside] = 0
+    isolated_norm[outside] = 0
+    isolated = run(residual, pending, alpha, weight, isolated_next, isolated_norm)
+    assert torch.equal(isolated[-1].view(torch.int32), alone_dw.view(torch.int32))
+
+    packed_rows_all = weight_rows(residual, pending, alpha, weight, grad_next, grad_norm)
+    assert torch.equal(
+        reduce_rows_fp32(packed_rows_all).view(torch.int32), packed_dw.view(torch.int32)
+    )
+    packed_target_rows = packed_rows_all[target_index]
+    alone_rows = weight_rows(
+        residual[target_index],
+        pending[target_index],
+        alpha[target_index],
+        weight,
+        grad_next[target_index],
+        grad_norm[target_index],
+    )
+    assert torch.equal(packed_target_rows.view(torch.int32), alone_rows.view(torch.int32))
+
+    baseline = {
+        "hc_residual": alone[0].clone(),
+        "hc_normalized": alone[1].clone(),
+        "hc_grad_residual": alone[2].clone(),
+        "hc_grad_pending": alone[3].clone(),
+        "hc_grad_alpha": alone[4].clone(),
+        "hc_grad_weight_rows": alone_rows.clone(),
+    }
+    candidate = {
+        "hc_residual": packed[0][target_index].clone(),
+        "hc_normalized": packed[1][target_index].clone(),
+        "hc_grad_residual": packed[2][target_index].clone(),
+        "hc_grad_pending": packed[3][target_index].clone(),
+        "hc_grad_alpha": packed[4][target_index].clone(),
+        "hc_grad_weight_rows": packed_target_rows.clone(),
+    }
+    report = ov.compare_qwen4_boundaries("hc_batch_composition_control", baseline, candidate)
+    assert report["control_passed"] is True
+    assert report["first_drift"] is None
+    assert report["mismatches"] == {name: 0 for name in baseline}
+    assert report["compared_elements"]["hc_grad_weight_rows"] == (
+        len(target_positions) * 4 * hidden
+    )
+
+
+@unit
+def test_real_nvfp4_batch_control_captures_logical_and_raw_bytes():
+    from rl_engine.reference.quant.nvfp4_kv_quant import (
+        nvfp4_kv_dequantize,
+        nvfp4_kv_quantize,
+        pack_vllm_nvfp4_row,
+    )
+
+    generator = torch.Generator().manual_seed(41)
+    target_index = torch.tensor([1, 3])
+    keys = torch.randn((5, 256), generator=generator)
+    values = torch.randn((5, 256), generator=generator)
+
+    def capture(tensor):
+        packed, scales = nvfp4_kv_quantize(tensor)
+        logical = nvfp4_kv_dequantize(packed, scales, out_dtype=torch.float32)
+        raw = pack_vllm_nvfp4_row(packed, scales)
+        return logical, raw
+
+    keys_logical, keys_raw = capture(keys)
+    values_logical, values_raw = capture(values)
+    alone_keys_logical, alone_keys_raw = capture(keys[target_index].contiguous())
+    alone_values_logical, alone_values_raw = capture(values[target_index].contiguous())
+    baseline = {
+        "kv_logical_k": alone_keys_logical.clone(),
+        "kv_logical_v": alone_values_logical.clone(),
+        "kv_fp4_raw_k": alone_keys_raw.clone(),
+        "kv_fp4_raw_v": alone_values_raw.clone(),
+    }
+    candidate = {
+        "kv_logical_k": keys_logical[target_index].clone(),
+        "kv_logical_v": values_logical[target_index].clone(),
+        "kv_fp4_raw_k": keys_raw[target_index].clone(),
+        "kv_fp4_raw_v": values_raw[target_index].clone(),
+    }
+    report = ov.compare_qwen4_boundaries("kv_fp4_batch_composition_control", baseline, candidate)
+    assert report["control_passed"] is True
+    assert report["mismatches"] == {name: 0 for name in baseline}
+    assert report["compared_elements"]["kv_logical_k"] == 2 * 256
+    assert report["compared_elements"]["kv_fp4_raw_k"] == 2 * 144
+    assert report["capture_provenance"]["kv_logical_k"]["dtype"] == "float32"
+    assert report["capture_provenance"]["kv_fp4_raw_k"]["dtype"] == "uint8"
+
+    raw_changed = {name: tensor.clone() for name, tensor in candidate.items()}
+    raw_changed["kv_fp4_raw_k"][0, 0] ^= 1
+    raw_report = ov.compare_qwen4_boundaries(
+        "kv_fp4_batch_composition_control", baseline, raw_changed
+    )
+    assert raw_report["control_passed"] is False
+    assert raw_report["first_drift"] == "kv_fp4_raw_k"
+    assert raw_report["mismatches"]["kv_fp4_raw_k"] == 1
+
+    logical_changed = {name: tensor.clone() for name, tensor in candidate.items()}
+    logical_changed["kv_logical_k"][0, 0] += 1.0
+    logical_report = ov.compare_qwen4_boundaries(
+        "kv_fp4_batch_composition_control", baseline, logical_changed
+    )
+    assert logical_report["control_passed"] is False
+    assert logical_report["first_drift"] == "kv_logical_k"
+    assert logical_report["mismatches"]["kv_logical_k"] == 1
+
+
+@unit
+def test_real_qsa_golden_selection_detects_reordered_same_block_set():
+    from rl_engine.contracts.operators.qsa_block_select import QSABlockSelectContract
+    from rl_engine.ops.attention.qsa_block_select import qsa_select_blocks
+
+    contract = QSABlockSelectContract(block_topk=4, compress_ratio=4)
+    positions = torch.tensor([15], dtype=torch.int32)
+    scores_a = torch.tensor([[4.0, 3.0, 2.0, 1.0]], dtype=torch.float32)
+    scores_b = torch.tensor([[1.0, 2.0, 3.0, 4.0]], dtype=torch.float32)
+    selected_a = qsa_select_blocks(scores_a, positions, contract=contract, impl="golden")
+    selected_b = qsa_select_blocks(scores_b, positions, contract=contract, impl="golden")
+    assert selected_a.tolist() == [[0, 1, 2, 3]]
+    assert selected_b.tolist() == [[3, 2, 1, 0]]
+    assert set(selected_a.flatten().tolist()) == set(selected_b.flatten().tolist())
+    same = ov.compare_qwen4_boundaries(
+        "qsa_selection_batch_composition_control",
+        {"selected_block_ids": selected_a},
+        {"selected_block_ids": selected_a.clone()},
+    )
+    assert same["control_passed"] is True
+    reordered = ov.compare_qwen4_boundaries(
+        "qsa_selection_batch_composition_control",
+        {"selected_block_ids": selected_a},
+        {"selected_block_ids": selected_b.clone()},
+    )
+    assert reordered["control_passed"] is False
+    assert reordered["first_drift"] == "selected_block_ids"
+    assert reordered["mismatches"] == {"selected_block_ids": 4}
+
+
+@unit
+def test_real_gdn_trace_captures_both_banks_and_dtype_ablation():
+    from rl_engine.contracts.operators.gdn import GDNContract
+    from rl_engine.validation.ablation import qwen4_gdn as gdn
+
+    contract = GDNContract(1, 2, 32, 16, scale=32**-0.5)
+    generator = torch.Generator().manual_seed(42)
+    batch, length = 2, 9
+    heads = contract.num_v_heads
+    width = 2 * contract.num_k_heads * contract.key_dim + heads * contract.value_dim
+
+    def rand(*shape):
+        return torch.randn(*shape, generator=generator)
+
+    data = tuple(rand(batch, length, n).bfloat16() for n in (width, heads, heads))
+    params = ((rand(width, 4) * 0.25).bfloat16(), rand(heads), rand(heads))
+
+    def trace(tensor_data, dtype):
+        return gdn._run(
+            tensor_data,
+            params,
+            contract=contract,
+            dtype=dtype,
+            triton=False,
+            segment=length,
+        )
+
+    packed_fp32 = trace(data, torch.float32)
+    alone_fp32 = trace(tuple(tensor[:1] for tensor in data), torch.float32)
+    packed_bf16 = trace(data, torch.bfloat16)
+
+    baseline = {
+        "gdn_output": alone_fp32.output.clone(),
+        "gdn_conv_state": alone_fp32.conv.clone(),
+        "gdn_recurrent_state": alone_fp32.recurrent.clone(),
+    }
+    candidate = {
+        "gdn_output": packed_fp32.output[:1].clone(),
+        "gdn_conv_state": packed_fp32.conv[:1].clone(),
+        "gdn_recurrent_state": packed_fp32.recurrent[:1].clone(),
+    }
+    report = ov.compare_qwen4_boundaries("gdn_packed_batch_control", baseline, candidate)
+    assert report["control_passed"] is True
+    assert report["mismatches"] == {name: 0 for name in baseline}
+    assert report["capture_provenance"]["gdn_conv_state"]["dtype"] == "bfloat16"
+    assert report["capture_provenance"]["gdn_recurrent_state"]["dtype"] == "float32"
+
+    corrupted_conv = {name: tensor.clone() for name, tensor in baseline.items()}
+    corrupted_conv["gdn_conv_state"][0, 0, 0] += 1
+    conv_report = ov.compare_qwen4_boundaries("gdn_packed_batch_control", baseline, corrupted_conv)
+    assert conv_report["control_passed"] is False
+    assert conv_report["first_drift"] == "gdn_conv_state"
+    assert conv_report["mismatches"]["gdn_output"] == 0
+    assert conv_report["mismatches"]["gdn_recurrent_state"] == 0
+
+    corrupted_recurrent = {name: tensor.clone() for name, tensor in baseline.items()}
+    corrupted_recurrent["gdn_recurrent_state"][0, 0, 0, 0] += 1
+    recurrent_report = ov.compare_qwen4_boundaries(
+        "gdn_packed_batch_control", baseline, corrupted_recurrent
+    )
+    assert recurrent_report["control_passed"] is False
+    assert recurrent_report["first_drift"] == "gdn_recurrent_state"
+    assert recurrent_report["mismatches"]["gdn_output"] == 0
+    assert recurrent_report["mismatches"]["gdn_conv_state"] == 0
+
+    fp32_capture = {
+        "gdn_output": packed_fp32.output.float().clone(),
+        "gdn_conv_state": packed_fp32.conv.float().clone(),
+        "gdn_recurrent_state": packed_fp32.recurrent.float().clone(),
+    }
+    bf16_capture = {
+        "gdn_output": packed_bf16.output.float().clone(),
+        "gdn_conv_state": packed_bf16.conv.float().clone(),
+        "gdn_recurrent_state": packed_bf16.recurrent.float().clone(),
+    }
+    dtype_report = ov.compare_qwen4_boundaries("gdn_state_dtype_bf16", fp32_capture, bf16_capture)
+    assert dtype_report["control_passed"] is None
+    assert dtype_report["mismatches"]["gdn_conv_state"] == 0
+    assert dtype_report["mismatches"]["gdn_recurrent_state"] > 0
 
 
 @pytest.mark.cuda_only

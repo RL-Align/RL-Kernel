@@ -255,7 +255,7 @@ _PROBES: tuple[_Probe, ...] = (
     _probe(
         "QW4-41",
         QW4_41,
-        "A3",
+        "A6",
         "kv_partial_qsa_block",
         ("kv_logical_k", "kv_logical_v", "selected_tokens"),
         "Baseline NVFP4 for all visible K/V vs candidate BF16 for current "
@@ -312,7 +312,8 @@ _PROBES: tuple[_Probe, ...] = (
         "A6",
         "gdn_state_dtype_bf16",
         ("gdn_output", "gdn_conv_state", "gdn_recurrent_state"),
-        "Baseline FP32 state vs candidate BF16 state captured at common lossless float32",
+        "Baseline FP32 recurrent state vs candidate BF16 recurrent state, with BF16 "
+        "convolution history held fixed, captured at common lossless float32",
     ),
     _probe(
         "QW4-43",
@@ -376,10 +377,11 @@ _PROBES: tuple[_Probe, ...] = (
             "hc_grad_residual",
             "hc_grad_pending",
             "hc_grad_alpha",
-            "hc_grad_weight",
+            "hc_grad_weight_rows",
         ),
         "HC residual, normalized, and local gradients row match alone vs packed "
-        "batch; exactly zero",
+        "batch; hc_grad_weight_rows captures target-token FP32 pre-reduction "
+        "weight-gradient rows; exactly zero",
     ),
     # QW4-45 PLE ablation (QW4-11 lookup/conv probes pending contract)
     _probe(
@@ -735,10 +737,15 @@ def _validate_base_manifest(matrix: Any) -> None:
             )
 
 
-def qwen4_ablation_overlay() -> dict[str, Any]:
-    """Return a fresh additive manifest. Subprobes describe cases, not results."""
+def _validated_base_manifest() -> dict[str, Any]:
     matrix = attention_debug_matrix()
     _validate_base_manifest(matrix)
+    return matrix
+
+
+def qwen4_ablation_overlay() -> dict[str, Any]:
+    """Return a fresh additive manifest. Subprobes describe cases, not results."""
+    matrix = _validated_base_manifest()
     return {
         **matrix,
         "qwen4": {
@@ -755,8 +762,7 @@ def qwen4_ablation_overlay() -> dict[str, Any]:
     }
 
 
-def qwen4_probe_metadata(probe: str) -> dict[str, Any]:
-    """Resolve one active overlay probe to fresh metadata."""
+def _resolve_probe_metadata(probe: str) -> dict[str, Any]:
     if not isinstance(probe, str) or not probe.strip():
         raise AttentionContractError("Qwen4 probe name must be a non-empty string")
     normalized = probe.strip()
@@ -770,6 +776,12 @@ def qwen4_probe_metadata(probe: str) -> dict[str, Any]:
                 f"(status {pending.status})"
             )
     raise AttentionContractError(f"unknown Qwen4 ablation probe {probe!r}")
+
+
+def qwen4_probe_metadata(probe: str) -> dict[str, Any]:
+    """Resolve one active overlay probe to fresh metadata."""
+    _validated_base_manifest()
+    return _resolve_probe_metadata(probe)
 
 
 def _device_platform(device_type: str, hip_version: str | None) -> str:
@@ -902,6 +914,17 @@ def compare_qwen4_boundaries(
             f"got {platform!r}"
         )
 
+    required_names = set(metadata["required_boundaries"])
+    empty_required = [
+        name
+        for name, left, right in meta_pairs
+        if name in required_names and (left.numel() == 0 or right.numel() == 0)
+    ]
+    if empty_required:
+        raise ValueError(
+            f"{metadata['name']} has empty required boundaries: " + ", ".join(empty_required)
+        )
+
     validated = []
     for name, left, right in meta_pairs:
         if left.is_floating_point():
@@ -944,11 +967,6 @@ def compare_qwen4_boundaries(
             "shape": list(left.shape),
         }
     total = sum(compared.values())
-    empty_required = [name for name in metadata["required_boundaries"] if compared[name] == 0]
-    if empty_required:
-        raise ValueError(
-            f"{metadata['name']} has empty required boundaries: " + ", ".join(empty_required)
-        )
     first = next((name for name, count in counts.items() if count), None)
     return {
         "schema_version": QWEN4_RESULT_SCHEMA_VERSION,
@@ -968,7 +986,8 @@ def compare_qwen4_boundaries(
 
 def qwen4_probe_classification(probe: str) -> dict[str, Any]:
     """Classify an active probe for report aggregation through the live base row."""
-    meta = qwen4_probe_metadata(probe)
+    _validated_base_manifest()
+    meta = _resolve_probe_metadata(probe)
     row = meta["row"]
     if row is None:
         categories = {
