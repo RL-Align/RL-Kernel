@@ -38,19 +38,16 @@ def _left_fold(input, axis: tl.constexpr, combine_fn: tl.constexpr):
         tl.static_assert(axis is None or axis == 0 or axis == -1, "axis out of range")
         # Triton 3.4 needs a block before it can gather from a scalar.
         values = tl.expand_dims(input, 0) if RANK == 0 else tl.reshape(input, (input.numel,))
-        DIM: tl.constexpr = 0
-        OUTPUT_SHAPE: tl.constexpr = ()
     else:
         tl.static_assert(-RANK <= axis and axis < RANK, "axis out of range")
-        AXIS: tl.constexpr = (axis + RANK) % RANK
-        OUTPUT_SHAPE: tl.constexpr = input.shape[:AXIS] + input.shape[AXIS + 1 :]
-        if input.shape[AXIS] == input.numel:
-            # Gather on a single row when all other dimensions are singleton.
-            values = tl.reshape(input, (input.numel,))
-            DIM: tl.constexpr = 0
-        else:
-            values = input
-            DIM: tl.constexpr = AXIS
+        values = input
+
+    # Save the output shape before flattening a single row for the gather.
+    AXIS: tl.constexpr = 0 if axis is None else axis % len(values.shape)
+    OUTPUT_SHAPE: tl.constexpr = values.shape[:AXIS] + values.shape[AXIS + 1 :]
+    if len(values.shape) > 1 and values.shape[AXIS] == values.numel:
+        values = tl.reshape(values, (values.numel,))
+    DIM: tl.constexpr = 0 if len(values.shape) == 1 else AXIS
 
     # Gathering from a full 32K FP32 row can require 128 KiB of shared memory.
     # Carry the running value into each chunk so no partial sums are regrouped.
