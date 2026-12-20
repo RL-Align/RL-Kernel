@@ -739,25 +739,36 @@ def test_base_manifest_fail_closed(monkeypatch):
 
 
 @unit
-def test_all_public_apis_fail_closed_on_incompatible_base_schema(monkeypatch):
-    matrix = copy.deepcopy(attention_debug_matrix())
-    matrix["schema_version"] = "rlkernel.attention.debug_matrix.v2"
+def test_all_public_apis_fail_closed_on_incompatible_base_manifest(monkeypatch):
     baseline = {"selected_block_ids": torch.tensor([1], dtype=torch.int32)}
     candidate = {"selected_block_ids": torch.tensor([1], dtype=torch.int32)}
-    with monkeypatch.context() as patch_ctx:
-        patch_ctx.setattr(ov, "attention_debug_matrix", lambda: matrix)
-        calls = (
-            ov.qwen4_ablation_overlay,
-            lambda: ov.qwen4_probe_metadata("kv_fp4_disabled"),
-            lambda: ov.qwen4_probe_metadata("router_rocm_aiter_online_tune"),
-            lambda: ov.qwen4_probe_classification("kv_fp4_disabled"),
-            lambda: ov.compare_qwen4_boundaries(
-                "qsa_indexer_tie_break_changed", baseline, candidate
+    mutations = (
+        (
+            lambda matrix: matrix.__setitem__(
+                "schema_version", "rlkernel.attention.debug_matrix.v2"
             ),
-        )
-        for call in calls:
-            with pytest.raises(AttentionContractError, match="schema_version"):
-                call()
+            "schema_version",
+        ),
+        (lambda matrix: matrix["rows"].reverse(), "exact ordered"),
+        (lambda matrix: matrix.__setitem__("method", "wrong"), "one-at-a-time"),
+    )
+    for mutate, match in mutations:
+        matrix = copy.deepcopy(attention_debug_matrix())
+        mutate(matrix)
+        with monkeypatch.context() as patch_ctx:
+            patch_ctx.setattr(ov, "attention_debug_matrix", lambda current=matrix: current)
+            calls = (
+                ov.qwen4_ablation_overlay,
+                lambda: ov.qwen4_probe_metadata("kv_fp4_disabled"),
+                lambda: ov.qwen4_probe_metadata("router_rocm_aiter_online_tune"),
+                lambda: ov.qwen4_probe_classification("kv_fp4_disabled"),
+                lambda: ov.compare_qwen4_boundaries(
+                    "qsa_indexer_tie_break_changed", baseline, candidate
+                ),
+            )
+            for call in calls:
+                with pytest.raises(AttentionContractError, match=match):
+                    call()
 
 
 @unit
@@ -963,15 +974,17 @@ def test_empty_required_boundary_rejected_for_every_active_probe():
 @unit
 def test_empty_required_boundary_rejected_before_scan_and_bit_view():
     empty = torch.empty(0, dtype=torch.float32)
+    optional = torch.tensor([1.0])
     with (
         patch.object(torch, "isfinite", side_effect=AssertionError("isfinite must not run")),
         patch.object(ov, "_element_bits", side_effect=AssertionError("bit view must not run")),
+        patch.object(ov, "_storage_interval", side_effect=AssertionError("storage must not run")),
     ):
         with pytest.raises(ValueError, match="empty required boundaries"):
             ov.compare_qwen4_boundaries(
                 "qsa_selection_batch_composition_control",
-                {"selected_block_ids": empty},
-                {"selected_block_ids": empty.clone()},
+                {"selected_block_ids": empty, "extra": optional},
+                {"selected_block_ids": empty.clone(), "extra": optional.clone()},
             )
 
 
@@ -1552,6 +1565,50 @@ def test_real_hc_combine_norm_batch_control_with_packed_neighbor_gradients():
     assert report["compared_elements"]["hc_grad_weight_rows"] == (
         len(target_positions) * 4 * hidden
     )
+
+    # BF16 weight still folds the same FP32 pre-reduction rows before its cast.
+    def bf16_weight_rows(next_residual, grad_norm_in):
+        x = next_residual.float()
+        rstd = (x.square().mean(dim=-1, keepdim=True) + 1e-6).rsqrt()
+        return grad_norm_in.float() * (x * rstd)
+
+    bf16_weight = weight.bfloat16()
+    bf16_packed = run(residual, pending, alpha, bf16_weight, grad_next, grad_norm)
+    bf16_alone = run(
+        residual[target_index],
+        pending[target_index],
+        alpha[target_index],
+        bf16_weight,
+        grad_next[target_index],
+        grad_norm[target_index],
+    )
+    bf16_packed_rows = bf16_weight_rows(bf16_packed[0], grad_norm)
+    assert torch.equal(
+        reduce_rows_fp32(bf16_packed_rows).to(torch.bfloat16).view(torch.int16),
+        bf16_packed[-1].view(torch.int16),
+    )
+    bf16_alone_rows = bf16_weight_rows(bf16_alone[0], grad_norm[target_index])
+    bf16_baseline = {
+        "hc_residual": bf16_alone[0].clone(),
+        "hc_normalized": bf16_alone[1].clone(),
+        "hc_grad_residual": bf16_alone[2].clone(),
+        "hc_grad_pending": bf16_alone[3].clone(),
+        "hc_grad_alpha": bf16_alone[4].clone(),
+        "hc_grad_weight_rows": bf16_alone_rows.clone(),
+    }
+    bf16_candidate = {
+        "hc_residual": bf16_packed[0][target_index].clone(),
+        "hc_normalized": bf16_packed[1][target_index].clone(),
+        "hc_grad_residual": bf16_packed[2][target_index].clone(),
+        "hc_grad_pending": bf16_packed[3][target_index].clone(),
+        "hc_grad_alpha": bf16_packed[4][target_index].clone(),
+        "hc_grad_weight_rows": bf16_packed_rows[target_index].clone(),
+    }
+    bf16_report = ov.compare_qwen4_boundaries(
+        "hc_batch_composition_control", bf16_baseline, bf16_candidate
+    )
+    assert bf16_report["control_passed"] is True
+    assert bf16_report["mismatches"] == {name: 0 for name in bf16_baseline}
 
 
 @unit

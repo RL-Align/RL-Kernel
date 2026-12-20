@@ -102,7 +102,10 @@ IDs, or a new base schema version fail closed until the overlay is versioned.
 The same fail-closed base-manifest validation runs in every public overlay entry
 point (`qwen4_ablation_overlay()`, `qwen4_probe_metadata()`,
 `qwen4_probe_classification()`, and `compare_qwen4_boundaries()`), so an
-incompatible base schema or row set is rejected consistently across APIs.
+incompatible base schema or row set is rejected consistently across APIs. Base
+validation precedes probe-name resolution as well as comparability-gate,
+pending-probe, and tensor handling, so an incompatible base schema fails closed
+first even for unknown, pending, or gate probe names.
 Attached probe expectations are derived from `attention_debug_matrix_row(row).expected`
 at metadata resolution, never duplicated in the static table.
 
