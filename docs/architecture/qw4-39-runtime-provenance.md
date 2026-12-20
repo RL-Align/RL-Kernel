@@ -149,6 +149,18 @@ if `device_index is None` resolve `probe.current_device()`; reject explicit inde
 probe. `device_index` is recorded; strict tensor device checks expect
 canonical `cuda:<device_index>`.
 
+Default probe failure is never silently converted into a single-rank sentinel: if
+`torch.distributed.is_initialized()` raises, `_DefaultTopologyProbe` propagates a
+`ValueError` instead of setting `distributed_initialized=False`/`world_size=1, rank=0`.
+Strict cross-checks actual execution topology evidence in operator `auxiliary_evidence`:
+aux keys whose dotted tail is `<axis>_world_size` or `<axis>_rank` for axes
+`fsdp/ep/sp/ple/tp/cp/dp` must equal the corresponding topology axis size/rank, malformed
+integer evidence fails closed, and `dispatch.pcp_cp_world_size`/`dispatch.pcp_cp_rank` must
+equal topology `groups["cp"]` (`TOPOLOGY_MEMBERSHIP`). Requested/configured topology fields
+(path segments such as `request`, `requested`, `config`, `contract`, `sharding`, `spec`,
+`plan`, or explicit `requested_*` key names) are explicitly not compared to actual topology,
+so configuration values are distinguished from recorded live execution evidence.
+
 Axis `{size, rank, transport, members}` has two distinct forms:
 - **Unsharded sentinel** (`None` input): exactly `{size:1, rank:0, transport:"none",
   members:[]}`. Identified by `transport=="none"` and empty `members`; any sentinel with
@@ -593,6 +605,19 @@ aggregated in v1 (`aggregate_role_readbacks` raises `ValueError` for them; use p
 entries) because `phase_scope="all"` is invalid for multi-observed suffixed roles. Any
 semantic divergence or partial partition raises.
 
+Before merging, `aggregate_role_readbacks` validates each input entry independently:
+entry/split fallback invariants (reasons present iff fallback, split fallback propagated to
+entry reasons, no mismatched auxiliary fallback evidence), role-required aux evidence on
+every entry (QSA domain/producer/fixed attention evidence/`qsa.kv_quant.kind`,
+`logp.fused_lm_head`, and qualified catalog `required_aux` keys/values), active split
+`split.plan_backend` presence/absence and flattened split-plan evidence consistency, and
+all phase-attestation rules (including PCP completeness/metadata) before any
+selector-dependent aux key is dropped. PCP aux keys are rejected in aggregation because
+dropping them would erase topology/phase evidence; malformed phase markers, missing
+per-entry required aux keys, or illegal fallback reasons raise `ValueError` instead of
+being filled from another entry or discarded. Consequently a strict failure present in a
+raw input entry cannot disappear through a legal aggregation.
+
 Entry fields: `requested_backend`, `actual_backend`, `platform`, `kernel_id`, `schedule_id`,
 `accumulator_dtype`, `quant_scale_rounding_id`, `split_policy`, `fallback`, `fallback_reasons`,
 `prior_rejections`, `production_ready`, `reference_only`, `layer_scope`, `phase_scope`,
@@ -796,7 +821,13 @@ Entry fields: `requested_backend`, `actual_backend`, `platform`, `kernel_id`, `s
   aux key against topology platform and requires `operator_readback.platform_source` (when
   present) in `{"authored_platform","runtime_platform","helper_injected_runtime_platform"}`
   with `helper_injected_runtime_platform` only valid on topology platform `"rocm"` and no
-  conflicting runtime_platform aux.
+  conflicting runtime_platform aux. Strict additionally fails closed on truthy
+  `profile_only` aux, source `production_ready=false`/`reference_only=true` aux, malformed
+  or contradictory source flag aux, and conflicting flattened actual-backend aux
+  (`OPERATOR_REFERENCE_ONLY`/`OPERATOR_PLACEHOLDER`/`OPERATOR_POLICY_MISMATCH`), while
+  allowing a non-reference `execution.actual_backend` wrapper to differ from component
+  evidence; actual execution topology fields are checked against topology axes while
+  requested/config/contract topology fields are ignored (§2.2).
 
 Split policy (`SplitPolicyReadback`: `split_kind`, `requested_mode`, `requested_split_size`,
 `actual_mode`, `actual_split_size`, `splits`, `boundaries`, `total_units`, `merge_order`,
@@ -851,7 +882,7 @@ Split policy (`SplitPolicyReadback`: `split_kind`, `requested_mode`, `requested_
   `requested_only`/`deterministic_cp_fallback`/`contract_reference`; reference/placeholder
   tokens (`reference`, `unverified`, `native`, `torch`, `pytorch`, atomics). Forbidden rule
   applies even if a fixture allowlist includes the ID. Forbidden/placeholder/not-listed under
-  populated catalog -> `OPERATOR_SPLIT_MISMATCH`; empty platform catalog -> 
+  populated catalog -> `OPERATOR_SPLIT_MISMATCH`; empty platform catalog ->
   `PROFILE_UNSUPPORTED_V1`. Adapter layer validates the same and raises `ValueError` before
   construction for non-fallback unqualified/forbidden/reference plans; validator reports
   issue codes for constructed/serialized entries. Plan-level `fallback=True` entries are
@@ -871,6 +902,26 @@ Split policy (`SplitPolicyReadback`: `split_kind`, `requested_mode`, `requested_
   `topology.sp.size > 1`, every `qsa.attention.*` entry must be kind `none` disabled
   (`splits=1`); active `kv_tokens` or plan backend aux at CP>1/SP>1 emits
   `PROFILE_UNSUPPORTED_V1` (plan-set/SP-extended split evidence deferred follow-up).
+- Source split evidence binding: dispatch and `OperatorReadback` adapters recursively scan
+  source mappings for actual `SplitKVExecutionPlan.to_dict()` fields
+  (`requested_split_kv_policy`, `requested_split_kv_size`, `actual_split_kv_policy`,
+  `actual_split_kv_size`, `actual_split_kv_count`, `actual_split_boundaries`,
+  `split_kv_merge_order`, `split_kv_accum_dtype`, `split_kv_downcast_at`,
+  `split_kv_backend`, `split_kv_plan_source`, `split_kv_fallback`,
+  `split_kv_fallback_reason`), including nested `split_kv` maps and single-entry
+  `actual_split_kv_plans`/`strict_core_row_plans` lists. Each plan is validated and
+  cross-checked field-by-field (mode, size, count, boundaries, merge order, downcast,
+  backend, source, fallback and fallback reason) against explicit `split_policy`; an
+  active plan vs disabled policy conflict (or vice versa) raises `ValueError`, active
+  evidence missing required fields fails closed, multi-plan lists and plan-set evidence
+  (`actual_split_kv_plan_set`/`split_kv_runtime_plan_set`/`split_kv_plan_set`) raise
+  `ValueError`, and a single consistent active plan backend synthesizes missing
+  `split.plan_backend`. Validated single-plan list hashes are omitted from flattened aux
+  (unverified plan-list/plan-set aux keys fail strict). Serialized entries re-derive plan
+  evidence from flattened aux fields and `actual_split_boundaries_sha256`, compare against
+  the structured split policy, and emit `OPERATOR_SPLIT_KIND_MISMATCH`/
+  `OPERATOR_SPLIT_MISMATCH`/`OPERATOR_SPLIT_BOUNDARIES` on any conflict; a caller-declared
+  disabled policy can no longer hide actual active split execution evidence.
 - Strict: auto modes rejected, missing requested_mode rejected, non-none requires source,
   requested/actual mismatch without split fallback rejected, split fallback rejected,
   downcast and backend allowlist rules enforced.
@@ -1061,12 +1112,23 @@ a scope outside the role's catalog scope raises. Field sourcing is explicit per 
   `implementation_kind`; absent capability and non-reference entries require explicit
   flags; extracts platform/runtime_platform. Real vLLM/Megatron/registry provenance shapes
   use a shared deterministic extractor/flattener:
-  - Actual-backend precedence (first present dotted path; selected path recorded as
-    `dispatch.actual_backend_source`): top-level `actual_backend` (registry dispatch) >
-    `execution.operator.actual_backend` > Megatron packed
-    `execution.sequences[*].operator.actual_backend` (absent/empty sequences or all sequence
-    mappings lacking `operator.actual_backend` fall through; all present and equal use that
-    backend; partial present/absent or conflicting values raise `ValueError`) > then role-aware:
+  - Actual-backend selection and conflict checks (selected path recorded as
+    `dispatch.actual_backend_source`): same-level direct evidence is collected from
+    top-level `actual_backend` (registry dispatch), `execution.operator.actual_backend`,
+    Megatron packed `execution.sequences[*].operator.actual_backend` (absent/empty sequences
+    or all sequence mappings lacking `operator.actual_backend` fall through; any present
+    entry requires all present and equal; partial/conflicting values raise `ValueError`),
+    mapping `operator.actual_backend`, and `capability.backend_id`; all present direct
+    values must agree regardless of which is selected, so a higher-priority field cannot
+    hide a conflicting nested/sequence backend. `execution.actual_backend` is the sole
+    wrapper-level field: it may legitimately differ from component evidence (vLLM FFN
+    composite `det_gemm_swiglu` wrapping component `det_gemm.sm90.v1`, or packed attention
+    wrapper vs per-sequence core), but wrapper and gemm component (`gemm_backend`/
+    `execution.gemm_backend`, which must agree with each other) must be non-reference and
+    non-placeholder; `core_actual_backends` rows must form a consistent non-reference list;
+    for `gemm`/`moe.experts`/`moe.shared_expert` component evidence must also agree with
+    same-level direct evidence. Selection precedence: top-level `actual_backend` >
+    `execution.operator.actual_backend` > packed sequence backend > role-aware:
     for `gemm`/`moe.experts`/`moe.shared_expert` roles, `execution.gemm_backend` >
     `gemm_backend` > `execution.actual_backend`; for all other roles,
     `execution.actual_backend` > `operator.actual_backend` > `gemm_backend`; then
@@ -1075,7 +1137,17 @@ a scope outside the role's catalog scope raises. Field sourcing is explicit per 
     roles record component `det_gemm` (`execution.gemm_backend`) rather than the composite
     `execution.actual_backend` (`rlkernel.<platform>.det_gemm_swiglu`), while attention
     roles use nested core `execution.operator.actual_backend`; wrapper scalar `operator` IDs
-    never override an available nested execution backend. `kernel_id`/`schedule_id` remain
+    never override an available nested execution backend. Source production/reference
+    evidence (`production_ready`/`reference_only` bool keys found recursively in
+    provenance) must agree and be bool (conflicts/non-bool raise `ValueError`); explicit
+    flags and capability-derived flags may not contradict source flags (dispatch and
+    OperatorReadback adapters). Truthy `profile_only` anywhere in source provenance raises
+    `ValueError` as it is not real execution evidence; strict also fails closed on truthy
+    `profile_only` aux, source `production_ready=false`/`reference_only=true` aux
+    (`OPERATOR_NOT_PRODUCTION_READY`/`OPERATOR_REFERENCE_ONLY`), and contradictory
+    flattened actual backend aux evidence (`OPERATOR_REFERENCE_ONLY`/
+    `OPERATOR_POLICY_MISMATCH`/`OPERATOR_PLACEHOLDER`) while allowing a non-reference
+    `execution.actual_backend` wrapper to differ.`kernel_id`/`schedule_id` remain
     explicit required args; platform explicit cross-checked against top-level `platform`/
     `runtime_platform` and nested `execution.runtime_platform`; requested explicit or
     recorded provenance `requested_backend` (never overwritten). Target extraction paths
@@ -1093,10 +1165,13 @@ a scope outside the role's catalog scope raises. Field sourcing is explicit per 
     `OPERATOR_ROUTE_MISMATCH`.
   - Fallback scan over original nested provenance (mappings and lists): fallback-like keys
     tokenize `fallback` or end `_fallback`/`.fallback`/`_fallback_reason`/
-    `_fallback_reasons`. Values under fallback-like keys: boolean/string truthy
-    (`true/1/yes/on`) or non-empty value under a `fallback_reason(s)` key sets fallback true
-    and collects reason strings; false/0/no/off, None, empty string, and empty list are
-    ignored (empty reason lists are omitted on flatten). Any other non-empty value under a
+    `_fallback_reasons`; both singular `fallback_reason` and plural `fallback_reasons`
+    (token `reasons`) are recognized as reason keys. Values under fallback-like keys:
+    boolean/string truthy (`true/1/yes/on`) or non-empty value under a
+    `fallback_reason(s)` key sets fallback true and collects reason strings; nested
+    list/tuple reason entries are traversed recursively, and reasons from multiple sources
+    are merged, deduplicated, and sorted; false/0/no/off, None, empty string, and empty
+    list are ignored (empty reason lists are omitted on flatten). Any other non-empty value under a
     generic fallback-like key also sets fallback true (fail closed). A non-empty explicit
     `fallback_reason` sets fallback true and contributes its reason even when the nested scan
     found no fallback (empty/whitespace explicit reason raises `ValueError`); reasons are
@@ -1175,13 +1250,18 @@ a scope outside the role's catalog scope raises. Field sourcing is explicit per 
     present are all compared to explicit `platform`; any mismatch raises `ValueError`/emits
     `OPERATOR_PLATFORM_MISMATCH`. Phase-attestation rules are pinned for
     dispatch-provenance payloads and apply when
-    `operator_backend_from_dispatch_provenance` extracts source provenance; non-dispatch
-    adapters (`operator_backend_from_operator_readback`,
+    `operator_backend_from_dispatch_provenance` extracts source provenance.
+    `operator_backend_from_operator_readback` also inspects source provenance with the
+    shared phase rules in optional-marker mode: provenance without any phase marker is
+    accepted on explicit `phase_scope` (generic readback), while presence of any scalar
+    phase marker/captured phases/chunked/count/PCP marker is validated against
+    `phase_scope`; contradiction, mixed/unknown values, or ambiguous multi-captured markers
+    raise `ValueError` (prefill/chunked chunked attestation is optional in this mode when
+    absent but checked when present). It does not fabricate `dispatch.*` keys; source
+    markers are flattened under `operator_readback.provenance.*`.
     `operator_backend_from_gemm_backend`, `operator_backend_from_attention_plan`,
-    `operator_backend_from_semantic_instance`) and direct entries use explicit
-    `phase_scope`/selector rules only and neither inspect nor fabricate phase-attestation
-    aux keys (a phase-scoped non-dispatch entry is accepted on explicit `phase_scope`
-    without source/aux phase markers).
+    `operator_backend_from_semantic_instance`, and direct entries use explicit
+    `phase_scope`/selector rules only and do not inspect source phase markers.
     Scalar phase markers (each top-level or under `execution.`; `attention_mode` also under
     `execution.operator`): `attention_phase`, `attention_mode`, `mode` (decode only),
     `prefill_request_count`, `decode_request_count`, `chunked_prefill_attested`,
@@ -1215,13 +1295,20 @@ a scope outside the role's catalog scope raises. Field sourcing is explicit per 
     `operator_backend_from_operator_readback`, gemm, attention-plan, semantic) and direct
     entries do not fabricate these keys and are accepted on explicit `phase_scope` without
     them.
-    Strict validator re-checks aux attestation only on entries carrying
+    Strict validator re-checks dispatch phase aux on entries carrying
     `dispatch.attention_phase`, `dispatch.chunked_prefill_attested`, `dispatch.pcp_*`, or
-    `dispatch.provenance_source`: for those entries phase-scoped values must match
-    `phase_scope` (and chunked attestation); phase-agnostic entries may carry
-    `dispatch.provenance_source` but must carry none of `dispatch.attention_phase`,
-    `dispatch.chunked_prefill_attested`, or `dispatch.pcp_*`. Entries without those dispatch
-    phase keys are not required to have phase aux. Missing/ambiguous
+    `dispatch.provenance_source`: phase-scoped values must match `phase_scope` (and chunked
+    attestation); phase-agnostic entries may carry `dispatch.provenance_source` but none of
+    the single-phase dispatch keys. It also re-checks flattened non-dispatch phase markers
+    (any aux key with dotted tail `attention_phase`/`attention_mode`/`mode`/
+    `prefill_request_count`/`decode_request_count`/`chunked_prefill_attested`/
+    `captured_attention_phases`, e.g. `operator_readback.provenance.*` or `vllm.*`): on
+    phase-scoped entries markers must be non-mixed/known and match `phase_scope`/chunked/
+    captured/count rules (`OPERATOR_PHASE_MISMATCH`); on phase-agnostic entries non-default
+    single-phase markers are rejected (zero counts and `[]` captured are default no-ops).
+    Entries with no phase markers at all are accepted on explicit `phase_scope`; PCP
+    metadata is validated and `dispatch.pcp_cp_world_size`/`cp_rank` must match topology CP
+    axis. Missing/ambiguous
     marker, `mode/attention_phase/attention_mode="mixed"`, both
     `prefill_request_count>0` and `decode_request_count>0`, `decode` with
     `prefill_request_count>0`, `prefill`/`chunked_prefill` with `decode_request_count>0`,
@@ -1558,7 +1645,9 @@ verdict. No external tracker/plan-set inputs are required in v1 (collective trac
 plan-set digest deferred). `from_dict`/`from_json` perform structural/type/exact-key checks,
 derived-summary recomputation, canonicalization, and fingerprint verification; strict
 validation uses module catalogs/record evidence only. The `allow_metadata_only=True` keyword
-is test-only (see §2.10) and never serialized. Issue codes stable:
+is test-only (see §2.10) and never serialized; its type is checked strictly
+(`type(allow_metadata_only) is bool`), so non-bool values such as `"false"` raise
+`ValueError` rather than being interpreted by Python truthiness. Issue codes stable:
 `MODEL_IDENTITY_UNPINNED`, `PROFILE_UNSUPPORTED_V1`, `TOPOLOGY_TRANSPORT`,
 `TOPOLOGY_MEMBERSHIP`, `TOPOLOGY_SP_LAYOUT`, `TENSOR_OBSERVATION_UNVERIFIED`,
 `GDN_CACHE_INCOMPLETE`, `QSA_CACHE_INCOMPLETE`, `PLE_CACHE_INCOMPLETE`, `PLE_NOT_FROZEN`,
@@ -1666,30 +1755,62 @@ fixture is the normative strict-positive schema test; no abbreviated example is 
 
 - QW4-02 owns per-layer trace/hash; QW4-39 owns runtime readback. Join interface is a
   **gated proposal only** in this PR (no join builder/validator code shipped; QW4-02 trace
-  schema is not on base—confirm before implementation). Proposed join schema literal
-  `rlkernel.qwen4.qw4_02_join.v1` with exact keys: `schema`; `layer_id` (int 0..39, or null
-  only for `layer_type="global"` embedding/output records); `layer_type` in
-  `{"gdn","qsa","ple","global"}` (`gdn`/`qsa` architectural layers; `ple` only layer 2 PLE
-  sublayer; `global` only null-layer embedding/output); `sublayer` in proposed enum
-  `{"gdn","qsa","ple","hc","moe","embedding","output"}` (layer 2 GDN vs PLE distinguished by
-  sublayer); `phase` in `{"prefill","chunked_prefill","decode"}`; `callsite` in
+  schema is not on base). The proposal is synchronized against open QW4-02 PR #1002 and
+  records field mappings so the same run does not receive divergent verdicts:
+  - Layer type: QW4-02 uses `embedding`/`output` (not QW4-39's earlier `global`); the join
+    adopts `layer_type in {"gdn","qsa","ple","embedding","output"}`.
+  - Layer ID: QW4-02 assigns numeric IDs to embedding/output records (embedding `0`; output
+    tail-layer record as defined by PR #1002), while QW4-39 runtime roles use null-layer
+    scopes `embedding`/`output`. The join keeps QW4-02's numeric `layer_id`; runtime entry
+    coverage is checked through `runtime_role` scope (`embedding`/`output` null layer cells)
+    rather than by reinterpreting the numeric trace layer ID.
+  - Sublayer: QW4-02 uses finer concrete names (for example `gdn_scan`,
+    `qsa_sparse_attn`) than QW4-39's coarse role scopes; `sublayer` remains QW4-02-owned and
+    maps to `runtime_role` in `provenance.operators`; explicit mapping tables are pinned when
+    QW4-02 confirms them.
+  - Accumulator: QW4-02 `accumulation_dtype` maps directly to QW4-39 entry
+    `accumulator_dtype` (same normalized `float32`/`bfloat16`/`float16` vocabulary).
+  - Split: QW4-02 trace carries split as a string while QW4-39 stores structured
+    `SplitPolicyReadback`; the join carries `runtime_role` and reads structured fields from
+    `operators[runtime_role]`; no lossy string flattening for validation (a string consumer
+    may project `split_kind`/modes only after field-level comparison).
+  - Requested backend: QW4-39 admits policy tokens (`auto`, `production`, `rl_kernel`) when
+    the entry is production-ready/reference-free; QW4-02 strict currently requires
+    requested == actual. To avoid divergent verdicts, QW4-39 owns the operator strict verdict
+    for policy resolution; QW4-02/join must accept a resolved `auto`/policy requested_backend
+    backed by QW4-39 production evidence (or defer to the QW4-39 verdict) and compare
+    `actual_backend`/kernel/schedule/accumulator/recipe directly. This remains a merge gate
+    with QW4-02 before enabling any join emitter.
+  Proposed join schema literal `rlkernel.qwen4.qw4_02_join.v1` with exact keys: `schema`;
+  `layer_id` (QW4-02 numeric ID; null only if QW4-02 emits null for embedding/output until
+  confirmed); `layer_type` in `{"gdn","qsa","ple","embedding","output"}`; `sublayer`
+  (QW4-02-owned concrete vocabulary mapped to `runtime_role`); `phase` in
+  `{"prefill","chunked_prefill","decode"}`; `callsite` in
   `{"default","attention","moe"}` matching the role's CALLSITE_CATALOG (HC roles concrete
-  label; other roles `default`); `hc_stream` int 0..3 or
-  null for non-HC; `tensor_role` non-empty token matching `[a-z][a-z0-9_.-]*` (exact
-  vocabulary owned/confirmed by QW4-02 trace); `runtime_role` exact canonical operator key
-  from §2.8 grammar (`role`, `role@layer=<id>`, `role@phase=<phase>`,
-  `role@layer=<id>@phase=<phase>`, optionally `@callsite=<label>`), present in
-  `provenance.operators`, whose entry coverage includes the join record's
-  `layer_id`/`phase`/`callsite` (exact selector match when selectors are present; base
-  scope/observed phase/all-callsite aggregate coverage otherwise; concrete callsite must be
-  in catalog; embedding/output records require null layer_id); and
-  `runtime_provenance_sha256`. The hash is a **per-operator digest**
+  label; other roles `default`); `hc_stream` int 0..3 or null for non-HC; `tensor_role`
+  non-empty token matching `[a-z][a-z0-9_.-]*` (exact vocabulary owned/confirmed by QW4-02
+  trace); `runtime_role` exact canonical operator key from §2.8 grammar (`role`,
+  `role@layer=<id>`, `role@phase=<phase>`, `role@layer=<id>@phase=<phase>`, optionally
+  `@callsite=<label>`), present in `provenance.operators`, whose entry coverage includes the
+  join record's `layer_id`/`phase`/`callsite` (exact selector match when selectors are
+  present; base scope/observed phase/all-callsite aggregate coverage otherwise; concrete
+  callsite must be in catalog; embedding/output records use the runtime role's null-layer
+  scope); and `runtime_provenance_sha256`. The hash is a **per-operator digest**
   (not whole-record fingerprint):
   `SHA-256(canonical_json({"schema":"rlkernel.qwen4.operator_provenance.v1",
   "operator_key":runtime_role,"entry":operators[runtime_role].to_dict(),
   "execution_side":execution_side,"observed_phases":sorted observed_phases,
   "topology":topology.to_dict(),"precision":precision.to_dict()}))`. The whole-record
   fingerprint remains separate. QW4-02 confirmation gates emitter/schema adoption.
+- QW4-33 `sp_layout` digest semantics: `cross_rank_sha256` includes `sp_rank`, local token
+  range, and ordered `sp_members`, so different ranks normally produce different digests.
+  It is a local layout-integrity digest for one rank/topology record, not a rank-independent
+  common digest; downstream cross-rank comparison must use a separately defined global-common
+  summary rather than comparing `cross_rank_sha256` across ranks.
+- QW4-53 / logprob gate split: QW4-39 supplies single-side, single-rank runtime evidence;
+  QW4-53 checks both sides, weight revision/version, and actual logprob bits. Whole-record
+  provenance fingerprints on the two sides are not expected to be equal (topology,
+  `execution_side`, and local layout differ); compare mapped fields and per-operator digests.
 - Reuse: registry provenance, `SplitKVExecutionPlan` (single-plan), `OperatorReadback`,
   semantic registry, det_gemm helpers, QW4-05 AXES (read-only import; local recipe validator
   syntax/valid-fixture parity-tested against `Endpoint`, deny tokens stricter). Existing
@@ -1735,8 +1856,10 @@ fixture is the normative strict-positive schema test; no abbreviated example is 
   Layout/profile assumptions are documented qualification gates for those rows, not claims
   here.
 - Fixture scope: strict is official 40-layer; this PR creates both the 40-layer synthetic
-  fixture and a local 4-layer partial fixture inside tests/runtime (no dependency on absent
-  QW4-03/02 fixture files); QW4-02 join schema remains a gated proposal only.
+  fixture and an independent 4-layer partial joint fixture inside tests/runtime (three GDN
+  layers 0/1/2 + one QSA layer 3 + layer 2 PLE; no dependency on absent QW4-03/02 fixture
+  files); the four-layer fixture serialization-roundtrips and reports incomplete 40-layer
+  cache/operator coverage as expected. QW4-02 join schema remains a gated proposal only.
 
 ## 5. CUDA implementation plan
 
@@ -2053,9 +2176,19 @@ CPU-only (`tests/runtime/test_qwen4_provenance.py`, `tests/runtime/test_provenan
    `rl_engine.integrations` at runtime (no-QW4-05/attention-binding source-edit check is a
    PR diff/CI review check, not a brittle pytest file-hash assertion).
 
+Review-39 regression tests cover: split plan vs disabled policy conflict (dispatch,
+OperatorReadback, serialized records); backend/flag/profile-only conflicts (adapters and
+serialized aux); OperatorReadback prefill/mixed phase misattribution; aggregation
+pre-validation and non-disappearing strict failures; topology probe failure and
+TP/CP execution/PCP topology conflicts with requested-vs-actual separation; plural/nested
+fallback reasons; strict bool `allow_metadata_only`; complete SP2 unequal-shard positive;
+four-layer joint fixture; and the full GPU guarded path.
+
 GPU-guarded test: skipif no GPU; `read_qwen4_topology` incl. process group ranks/membership
-with an actual single-GPU group if initialized or None axes, small GPU observations GDN/QSA/
-PLE safetensors_stream; synthetic only.
+with an actual single-GPU group if initialized or None axes; builds a complete strict record
+with live official-geometry GDN/QSA observations, PLE `safetensors_stream`, checks live
+evidence/serialization/wrong-device negatives, and includes a separate two-GPU
+`skipif(device_count<2)` NCCL membership test (unrun in CPU-only CI).
 
 Not run locally: no GPU (`torch 2.15.0+cpu`), GPU test skipped; ROCm/multi-rank/real engines/
 real hashes/full PLE table not validated; SM100 swizzled NVFP4 and FP8 indexer/PLE marked
@@ -2112,6 +2245,18 @@ mkdocs build --strict -f mkdocs.yaml  # if docs tooling installed
     self-attestation (not cryptographically verifiable from JSON), relying on trusted runtime
     producers. QW4-02 join schema/per-operator digest is a gated proposal only (no join code
     shipped). GPU/ROCm/real-engine paths are unrun locally.
+11. PLE `pinned_host` placement is producer attestation only: `TensorObservation` records
+    shape/dtype/device/contiguity but not `is_pinned()`, so strict requires a CPU
+    `loaded_tensor` observation but cannot independently prove pinned memory; adding
+    explicit pinned readback requires a schema version bump. `sp_layout`
+    `cross_rank_sha256` is a local ranked digest, not a cross-rank equality digest.
+12. GDN/QSA geometry constants remain pinned in `qwen4.py` (GDN 16/32 heads, 128 dims; QSA
+    16/2/4/1 heads, 256/128 dims; NVFP4 144-byte rows); `_GDN_CONTRACT`, `PleHashLayout`,
+    `qwen4_qsa_block_select_contract`, and `ple_table_geometry()` are instantiations/test
+    checks rather than full derivation, and future qualification should derive/assert them
+    directly from contracts/fingerprint. `qwen4.py` remains a large single module (~6.6k
+    lines); an internal module split is optional follow-up to avoid churn/risk and preserve
+    public import paths.
 
 ## 8. Resolved notes
 

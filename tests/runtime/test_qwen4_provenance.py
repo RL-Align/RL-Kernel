@@ -2402,23 +2402,104 @@ def test_round27_edge_cases(fixture_catalog, fixture_prov):
     )
 
 
+def _nccl_membership_worker(rank, world_size, init_file):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    torch.cuda.set_device(rank)
+    dist.init_process_group(
+        "nccl",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        groups = {axis: None for axis in rb.TOPOLOGY_AXES}
+        groups["dp"] = dist.group.WORLD
+        topology = rb.read_qwen4_topology(groups=groups)
+        assert topology.world_size == world_size
+        assert topology.rank == rank
+        dp = topology.groups["dp"]
+        assert dp.size == world_size and dp.rank == rank
+        assert dp.members == tuple(range(world_size))
+        assert dp.transport == "nccl"
+    finally:
+        dist.destroy_process_group()
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA/ROCm GPU unavailable")
-def test_gpu_guarded_live_observations_and_topology():
-    topology = rb.read_qwen4_topology(groups={axis: None for axis in rb.TOPOLOGY_AXES})
+def test_gpu_guarded_live_observations_and_topology(monkeypatch):
+    groups = {axis: None for axis in rb.TOPOLOGY_AXES}
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        groups["dp"] = torch.distributed.group.WORLD
+    topology = rb.read_qwen4_topology(groups=groups)
     assert topology.platform in rb.PLATFORMS
     assert topology.architecture.startswith(("sm", "gfx"))
     device = f"cuda:{topology.device_index}"
-    conv = torch.zeros((1, 8192, 3), device="cuda", dtype=torch.bfloat16)
-    obs = rb.TensorObservation.from_tensor(conv)
-    assert obs.storage_kind == "live"
-    assert obs.device == device
-    assert obs.is_contiguous
-    gdn_state = torch.zeros((1, 32, 128, 128), device="cuda", dtype=torch.bfloat16)
-    assert rb.TensorObservation.from_tensor(gdn_state).shape == (1, 32, 128, 128)
-    qsa_kv = torch.zeros((2, 4, 2, 256), device="cuda", dtype=torch.bfloat16)
-    assert rb.TensorObservation.from_tensor(qsa_kv).dtype == "bfloat16"
-    # Small live GPU PLE safetensors_stream observation.
-    ple_conv = torch.zeros((1, 2048, 3), device="cuda", dtype=torch.bfloat16)
+    catalog = _fixture_catalog(topology.platform)
+    monkeypatch.setattr(q4, "QWEN4_QUALIFIED_OPERATOR_IDS", catalog)
+    gdn_layers = []
+    for layer_id in q4.GDN_LAYER_IDS:
+        conv = torch.zeros((1, 8192, 3), device=device, dtype=torch.bfloat16)
+        recurrent = torch.zeros((1, 32, 128, 128), device=device, dtype=torch.bfloat16)
+        obs_conv = rb.TensorObservation.from_tensor(conv)
+        obs_recurrent = rb.TensorObservation.from_tensor(recurrent)
+        assert obs_conv.storage_kind == "live" and obs_conv.device == device
+        assert obs_recurrent.storage_kind == "live"
+        gdn_layers.append(
+            q4.GDNLayerReadback(
+                layer_id=layer_id,
+                layer_type="gdn",
+                key_heads=_head(16),
+                value_heads=_head(32),
+                slots=1,
+                active_slots=(0,),
+                conv_state=obs_conv,
+                recurrent_state=obs_recurrent,
+                conv_layout="dim_first",
+                conv_channel_order="q_k_v",
+                recurrent_layout="v_major",
+            )
+        )
+    qsa_layers = []
+    for layer_id in q4.QSA_LAYER_IDS:
+        k = torch.zeros((2, 4, 2, 256), device=device, dtype=torch.bfloat16)
+        v = torch.zeros((2, 4, 2, 256), device=device, dtype=torch.bfloat16)
+        indexer = torch.zeros((2, 1, 128), device=device, dtype=torch.bfloat16)
+        qsa_layers.append(
+            q4.QSALayerReadback(
+                layer_id=layer_id,
+                layer_type="qsa",
+                query_heads=_head(16),
+                kv_heads=_head(2),
+                indexer_query_heads=_head(4),
+                indexer_kv_heads=_head(1),
+                kv_cache_dtype="bfloat16",
+                kv_cache_layout="paged_bf16_kv",
+                kv_axis_order="pages_page_kvheads_head",
+                indexer_cache_dtype="bfloat16",
+                indexer_cache_layout="paged_compressed_block_bfloat16",
+                indexer_quant_rounding_id=None,
+                indexer_scale_dtype=None,
+                indexer_scale_group_size=None,
+                quant_scale_rounding_id=None,
+                scale_dtype=None,
+                scale_group_size=None,
+                page_size=4,
+                num_pages=2,
+                used_pages=1,
+                kv_tensors=(
+                    rb.TensorObservation.from_tensor(k),
+                    rb.TensorObservation.from_tensor(v),
+                ),
+                kv_packed=None,
+                kv_scales=None,
+                indexer_cache=rb.TensorObservation.from_tensor(indexer),
+            )
+        )
+    ple_conv = torch.zeros((1, 2048, 3), device=device, dtype=torch.bfloat16)
     ple_layer = q4.PLELayerReadback(
         layer_id=2,
         layer_type="ple",
@@ -2437,9 +2518,75 @@ def test_gpu_guarded_live_observations_and_topology():
         slots=1,
         active_slots=(0,),
     )
-    assert q4.PLECacheReadback.from_layers((ple_layer,)).complete
-    assert ple_layer.conv_state.storage_kind == "live"
+    gdn = q4.GDNCacheReadback.from_layers(gdn_layers)
+    qsa = q4.QSACacheReadback.from_layers(qsa_layers)
+    ple = q4.PLECacheReadback.from_layers((ple_layer,))
+    assert gdn.complete and qsa.complete and ple.complete
+    operators = {}
+    for role in q4.ALL_ROLES:
+        if role == "qsa.kv_quant" or role.endswith(".prefill"):
+            continue
+        phase_scope = "phase:decode" if role.endswith(".decode") else "all"
+        entry = _entry(
+            role,
+            phase_scope=phase_scope,
+            platform=topology.platform,
+            catalog=catalog,
+        )
+        key = q4._derive_operator_key(
+            role, entry.layer_scope, entry.phase_scope, entry.callsite_scope
+        )
+        operators[key] = entry
+    prov = q4.Qwen4RuntimeProvenance(
+        schema=q4.QWEN4_RUNTIME_PROVENANCE_SCHEMA,
+        model=_model(),
+        topology=topology,
+        gdn_cache=gdn,
+        qsa_cache=qsa,
+        ple_cache=ple,
+        precision=q4.derive_precision_summary(gdn, qsa, ple),
+        execution_side="training",
+        observed_phases=("decode",),
+        operators=operators,
+    )
+    verdict = q4.assert_qwen4_runtime_provenance(prov)
+    assert verdict.passed and verdict.complete and verdict.fallback_free
+    parsed = q4.Qwen4RuntimeProvenance.from_json(prov.to_json())
+    assert parsed.to_dict() == prov.to_dict()
+    assert parsed.gdn_cache.layers[0].conv_state.storage_kind == "live"
+    # Wrong-device live tensor observations fail strict validation.
+    cpu_conv = rb.TensorObservation.from_tensor(torch.zeros((1, 8192, 3), dtype=torch.bfloat16))
+    bad_gdn = list(gdn_layers)
+    bad_gdn[0] = replace(bad_gdn[0], conv_state=cpu_conv)
+    verdict = q4.validate_qwen4_runtime_provenance(
+        _resign(prov, gdn_cache=q4.GDNCacheReadback.from_layers(bad_gdn))
+    )
+    assert q4.CACHE_DEVICE_MISMATCH in _codes(verdict)
+    cpu_ple_conv = rb.TensorObservation.from_tensor(
+        torch.zeros((1, 2048, 3), dtype=torch.bfloat16)
+    )
+    verdict = q4.validate_qwen4_runtime_provenance(
+        _resign(
+            prov,
+            ple_cache=q4.PLECacheReadback.from_layers(
+                (replace(ple_layer, conv_state=cpu_ple_conv),)
+            ),
+        )
+    )
+    assert q4.CACHE_DEVICE_MISMATCH in _codes(verdict)
 
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.device_count() < 2
+    or not torch.distributed.is_available(),
+    reason="two-CUDA NCCL test requires 2 GPUs and torch.distributed",
+)
+def test_gpu_two_card_nccl_membership(tmp_path):
+    import torch.multiprocessing as mp
+
+    init_file = tmp_path / "nccl_init"
+    mp.spawn(_nccl_membership_worker, args=(2, str(init_file)), nprocs=2, join=True)
 
 def test_runtime_modules_import_boundary_and_mapping_input(fixture_prov):
     import ast
@@ -3976,3 +4123,169 @@ def test_review39_p1_5_topology_evidence_consistency(fixture_catalog, fixture_pr
     matched = _set_entry(cp_prov, qsa_key, replace(qsa_base, auxiliary_evidence=pcp_aux))
     verdict = q4.validate_qwen4_runtime_provenance(matched, allow_metadata_only=True)
     assert verdict.passed, verdict.issues
+
+
+def _four_layer_fixture(catalog):
+    gdn = q4.GDNCacheReadback.from_layers(
+        tuple(layer for layer in _gdn_layers() if layer.layer_id in (0, 1, 2))
+    )
+    qsa = q4.QSACacheReadback.from_layers(
+        tuple(layer for layer in _qsa_layers_bf16() if layer.layer_id == 3)
+    )
+    ple = _ple_cache()
+    topology = _topology_cuda()
+    layers_by_scope = {
+        "gdn_layers": (0, 1, 2),
+        "qsa_layers": (3,),
+        "ple_layers": (2,),
+        "all_layers": (0, 1, 2, 3),
+    }
+    operators = {}
+    for role in q4.ALL_ROLES:
+        if role == "qsa.kv_quant" or role.endswith(".prefill"):
+            continue
+        phase_scope = "phase:decode" if role.endswith(".decode") else "all"
+        scope = q4.ROLE_SCOPES[role]
+        layer_ids = layers_by_scope.get(scope)
+        if layer_ids is None:
+            entry = _entry(role, phase_scope=phase_scope, catalog=catalog)
+            key = q4._derive_operator_key(
+                role, entry.layer_scope, entry.phase_scope, entry.callsite_scope
+            )
+            operators[key] = entry
+            continue
+        for layer_id in layer_ids:
+            entry = _entry(
+                role,
+                layer_scope=f"layer:{layer_id}",
+                phase_scope=phase_scope,
+                catalog=catalog,
+            )
+            key = q4._derive_operator_key(
+                role, entry.layer_scope, entry.phase_scope, entry.callsite_scope
+            )
+            operators[key] = entry
+    return q4.Qwen4RuntimeProvenance(
+        schema=q4.QWEN4_RUNTIME_PROVENANCE_SCHEMA,
+        model=_model(),
+        topology=topology,
+        gdn_cache=gdn,
+        qsa_cache=qsa,
+        ple_cache=ple,
+        precision=q4.derive_precision_summary(gdn, qsa, ple),
+        execution_side="training",
+        observed_phases=("decode",),
+        operators=operators,
+    )
+
+
+def test_four_layer_joint_fixture_roundtrip_and_incomplete_coverage(fixture_catalog):
+    prov = _four_layer_fixture(fixture_catalog)
+    assert [layer.layer_id for layer in prov.gdn_cache.layers] == [0, 1, 2]
+    assert [layer.layer_id for layer in prov.qsa_cache.layers] == [3]
+    assert [layer.layer_id for layer in prov.ple_cache.layers] == [2]
+    assert not prov.gdn_cache.complete and not prov.qsa_cache.complete
+    assert prov.ple_cache.complete
+    parsed = q4.Qwen4RuntimeProvenance.from_json(prov.to_json())
+    assert parsed.to_dict() == prov.to_dict()
+    assert parsed.fingerprint() == prov.fingerprint()
+    verdict = q4.validate_qwen4_runtime_provenance(prov, allow_metadata_only=True)
+    codes = _codes(verdict)
+    assert q4.GDN_CACHE_INCOMPLETE in codes
+    assert q4.QSA_CACHE_INCOMPLETE in codes
+    assert q4.OPERATOR_LAYER_COVERAGE in codes
+    assert not verdict.complete
+    assert not verdict.passed
+
+
+def test_complete_sp2_unequal_shard_fixture_positive(fixture_catalog):
+    axes = {axis: rb.TopologyAxisReadback(1, 0, "none", ()) for axis in rb.TOPOLOGY_AXES}
+    axes["sp"] = rb.TopologyAxisReadback(2, 0, "nccl", (0, 1))
+    layout = rb.SpLayoutReadback.from_mapping(
+        {
+            "sp_rank": 0,
+            "sp_size": 2,
+            "total_tokens": 3,
+            "shard_lengths": [1, 2],
+            "local_token_start": 0,
+            "local_token_end": 1,
+        },
+        sp_members=[0, 1],
+    )
+    assert layout.total_tokens == 3 and layout.shard_lengths == (1, 2)
+    topology = _topology(world_size=2, rank=0, initialized=True, axes=axes, sp_layout=layout)
+    gdn_layers = []
+    for layer_id in q4.GDN_LAYER_IDS:
+        gdn_layers.append(
+            q4.GDNLayerReadback(
+                layer_id=layer_id,
+                layer_type="gdn",
+                key_heads=_head(16, 8, axis="sp", ids=tuple(range(8))),
+                value_heads=_head(32, 16, axis="sp", ids=tuple(range(16))),
+                slots=1,
+                active_slots=(0,),
+                conv_state=_meta((1, 4096, 3)),
+                recurrent_state=_meta((1, 16, 128, 128)),
+                conv_layout="dim_first",
+                conv_channel_order="q_k_v",
+                recurrent_layout="v_major",
+            )
+        )
+    qsa_layers = []
+    for layer_id in q4.QSA_LAYER_IDS:
+        qsa_layers.append(
+            q4.QSALayerReadback(
+                layer_id=layer_id,
+                layer_type="qsa",
+                query_heads=_head(16, 8, axis="sp", ids=tuple(range(8))),
+                kv_heads=_head(2, 2, axis="sp", replication=2, ids=(0, 1)),
+                indexer_query_heads=_head(4, 4, axis="sp", replication=2, ids=(0, 1, 2, 3)),
+                indexer_kv_heads=_head(1, 1, axis="sp", replication=2, ids=(0,)),
+                kv_cache_dtype="bfloat16",
+                kv_cache_layout="paged_bf16_kv",
+                kv_axis_order="pages_page_kvheads_head",
+                indexer_cache_dtype="bfloat16",
+                indexer_cache_layout="paged_compressed_block_bfloat16",
+                indexer_quant_rounding_id=None,
+                indexer_scale_dtype=None,
+                indexer_scale_group_size=None,
+                quant_scale_rounding_id=None,
+                scale_dtype=None,
+                scale_group_size=None,
+                page_size=4,
+                num_pages=2,
+                used_pages=1,
+                kv_tensors=(_meta((2, 4, 2, 256)), _meta((2, 4, 2, 256))),
+                kv_packed=None,
+                kv_scales=None,
+                indexer_cache=_meta((2, 1, 128)),
+            )
+        )
+    gdn = q4.GDNCacheReadback.from_layers(gdn_layers)
+    qsa = q4.QSACacheReadback.from_layers(qsa_layers)
+    ple = _ple_cache()
+    operators = {}
+    for role in q4.ALL_ROLES:
+        if role == "qsa.kv_quant" or role.endswith(".prefill"):
+            continue
+        phase_scope = "phase:decode" if role.endswith(".decode") else "all"
+        entry = _entry(role, phase_scope=phase_scope, catalog=fixture_catalog)
+        key = q4._derive_operator_key(
+            role, entry.layer_scope, entry.phase_scope, entry.callsite_scope
+        )
+        operators[key] = entry
+    prov = q4.Qwen4RuntimeProvenance(
+        schema=q4.QWEN4_RUNTIME_PROVENANCE_SCHEMA,
+        model=_model(),
+        topology=topology,
+        gdn_cache=gdn,
+        qsa_cache=qsa,
+        ple_cache=ple,
+        precision=q4.derive_precision_summary(gdn, qsa, ple),
+        execution_side="training",
+        observed_phases=("decode",),
+        operators=operators,
+    )
+    verdict = q4.validate_qwen4_runtime_provenance(prov, allow_metadata_only=True)
+    assert verdict.passed, verdict.issues
+    assert verdict.complete and verdict.fallback_free
