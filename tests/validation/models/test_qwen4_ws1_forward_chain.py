@@ -42,7 +42,7 @@ class Header:
 
 @dataclass(frozen=True)
 class VersionedHeader(Header):
-    # Proposed header fields are absent from QW4-02 at a82b5b21.
+    # The earlier QW4-02 schema lacks these fields.
     num_layers: int = 4
     weight_version: int = 1
 
@@ -265,9 +265,10 @@ def test_different_checkpoint_is_not_activation_drift():
     assert (diff.category, diff.field, diff.index) == ("provenance", "checkpoint_revision", None)
 
 
-def test_different_prompt_is_not_operator_drift():
+@pytest.mark.parametrize("role", ["input", "input_ids"])
+def test_different_prompt_is_not_operator_drift(role):
     a, b = trace(), trace()
-    ids = replace(a.records[0], tensor_role="input_ids")
+    ids = replace(a.records[0], tensor_role=role)
     a.records = (ids, *a.records)
     b.records = (replace(ids, tensor_hash="other_tokens"), *b.records)
     diff = compare(a, b, depth=4)
@@ -327,7 +328,8 @@ def test_extra_inputs_are_compared_but_cannot_stand_in_for_outputs():
     a.records += (b.records[-1],)
     assert compare(a, a, depth=4) is None
     b.records = (*b.records[:-1], replace(head_input, tensor_hash="changed"), b.records[-1])
-    assert compare(a, b, depth=4).key == head_input.key
+    diff = compare(a, b, depth=4)
+    assert (diff.category, diff.key) == ("tensor", head_input.key)
 
 
 def test_late_truncation_does_not_hide_an_earlier_drift():

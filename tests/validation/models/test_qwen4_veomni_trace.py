@@ -28,18 +28,18 @@ class QSA(nn.Module):
 class Text(nn.Module):
     """Minimal VeOmni shape and call order, with an actual dilated convolution."""
 
-    def __init__(self):
+    def __init__(self, depth=4):
         super().__init__()
         self.config = SimpleNamespace(
             hidden_size=2,
             hc_count=4,
             vocab_size=8,
-            num_hidden_layers=4,
-            layer_types=["linear_attention"] * 3 + ["full_attention"],
+            num_hidden_layers=depth,
+            layer_types=(["linear_attention"] * 3 + ["full_attention"]) * (depth // 4),
         )
         self.embed_tokens = nn.Embedding(8, 2)
         self.layers = nn.ModuleList()
-        for i in range(4):
+        for i in range(depth):
             layer = nn.Module()
             layer.ple = None
             if i == 1:
@@ -47,7 +47,7 @@ class Text(nn.Module):
                 layer.ple.conv1d = nn.Conv1d(8, 8, 4, groups=8, dilation=3, bias=False)
             layer.attn_hyper_connection = HC()
             layer.mlp_hyper_connection = HC()
-            if i < 3:
+            if i % 4 < 3:
                 layer.linear_attn = nn.Identity()
             else:
                 layer.self_attn = QSA()
@@ -64,7 +64,7 @@ class Text(nn.Module):
                 self.history = padded[0, :, -9:].clone()
                 self.residual = x[0].unflatten(-1, (4, 2)).clone()
             y = layer.attn_hyper_connection(x)[0]
-            y = layer.linear_attn(y) if i < 3 else layer.self_attn(y)[0]
+            y = layer.linear_attn(y) if i % 4 < 3 else layer.self_attn(y)[0]
             x = x + y.repeat(1, 1, 4) * 0.125
             x = x + layer.mlp(layer.mlp_hyper_connection(x)[0]).repeat(1, 1, 4) * 0.125
         return SimpleNamespace(last_hidden_state=x.unflatten(-1, (4, 2)).mean(-2))
@@ -77,10 +77,10 @@ def snapshot(**fields):
 
 
 @pytest.fixture
-def case():
+def case(request):
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(923)
-        text = Text().eval()
+        text = Text(getattr(request, "param", 4)).eval()
         head = nn.Linear(2, 8, bias=False).eval()
     api = SimpleNamespace(
         hash_tensor=lambda x: x.detach().clone(),
@@ -174,6 +174,10 @@ def test_reject_changed_ple_dilation_and_placement(case):
 @pytest.fixture
 def upstream_case(case):
     api = pytest.importorskip("rl_engine.runtime.provenance.qwen4_trace")
+    depth = len(case["text_model"].layers)
+    profile = {}
+    if hasattr(api.RuntimeProvenance, "num_layers"):
+        profile = dict(num_layers=depth, weight_version=7)
     header = api.RuntimeProvenance(
         checkpoint_revision="fixture",
         weight_hash="a" * 64,
@@ -189,9 +193,17 @@ def upstream_case(case):
         split_policy="single",
         topology=api.Topology(1, 1, 1, 1, 1),
         fallback_state=False,
+        **profile,
     )
 
     def metadata(module, index, stage):
+        # Synthetic provider state. Live callers must read their own state.
+        state = {}
+        if stage == "gdn_out_proj":
+            state["gdn_state_hash"] = api.hash_tensor(torch.tensor([index]))
+        elif stage == "qsa_out_proj":
+            state["kv_fp4_scale_hash"] = api.hash_tensor(torch.tensor([1.0]))
+            state["qsa_selected_block_hash"] = api.hash_tensor(torch.tensor([0, index]))
         return dict(
             kernel_id=type(module).__name__,
             requested_backend="cpu",
@@ -201,6 +213,7 @@ def upstream_case(case):
             accumulation_dtype="float32",
             weight_hash=header.weight_hash,
             fallback_used=False,
+            **state,
         )
 
     case.update(api=api, header=header, metadata=metadata)
@@ -208,8 +221,11 @@ def upstream_case(case):
     return case, api.OperatorTrace.from_json(original.to_json())
 
 
+@pytest.mark.parametrize("case", [4, 40], indirect=True)
 def test_qw4_02_one_bit_after_implementation_change(upstream_case):
     case, reference = upstream_case
+    depth = len(case["text_model"].layers)
+    assert len(reference.records) == 4 * depth + 5
 
     def relabel(trace):
         # Change only deployment metadata on a copy of the CPU observations.
@@ -220,7 +236,7 @@ def test_qw4_02_one_bit_after_implementation_change(upstream_case):
         )
         return replace(trace, header=header, records=rows)
 
-    assert compare_forward_chains(reference, relabel(reference), depth=4) is None
+    assert compare_forward_chains(reference, relabel(reference), depth=depth) is None
 
     def flip_one_bit(module, args, output):
         value, *rest = output
@@ -228,12 +244,18 @@ def test_qw4_02_one_bit_after_implementation_change(upstream_case):
         changed.view(torch.int32)[0, 1, 0].bitwise_xor_(1)
         return changed, *rest
 
-    # The second HC visit has the same key as the first.
+    # Flip a bit only at the pre-MoE HC visit.
     hc = case["text_model"].layers[0].mlp_hyper_connection
     with hc.register_forward_hook(flip_one_bit):
         changed, _ = trace_veomni_forward(**case)
-    assert reference.records[2].key == reference.records[4].key
-    diff = compare_forward_chains(reference, relabel(changed), depth=4)
+    first, second = reference.records[2], reference.records[4]
+    if hasattr(first, "alignment_key"):
+        assert first.alignment_key[:2] == second.alignment_key[:2]
+        assert (first.tensor_role, second.tensor_role) == ("output", "hc_hidden")
+        assert first.hc_stream is second.hc_stream is None
+    else:
+        assert first.key == second.key
+    diff = compare_forward_chains(reference, relabel(changed), depth=depth)
     assert (diff.category, diff.index, diff.key) == ("tensor", 4, reference.records[4].key)
 
 
@@ -254,8 +276,8 @@ def test_qw4_02_policy_rejects_invalid_runs_before_drift(upstream_case):
 def test_qw4_02_qsa_state_is_compared_at_its_own_site(upstream_case):
     _, ref = upstream_case
     proj = ref.records[16]
-    scale = replace(proj, sublayer="qsa_kv_fp4", kv_fp4_scale_hash="b" * 64)
-    select = replace(proj, sublayer="qsa_block_select", qsa_selected_block_hash="c" * 64)
+    scale = replace(proj, sublayer="qsa_kv_fp4", qsa_selected_block_hash=None)
+    select = replace(proj, sublayer="qsa_block_select", kv_fp4_scale_hash=None)
 
     def insert(selection):
         return replace(ref, records=(*ref.records[:16], scale, selection, *ref.records[16:]))
@@ -263,3 +285,79 @@ def test_qw4_02_qsa_state_is_compared_at_its_own_site(upstream_case):
     changed = replace(select, qsa_selected_block_hash="d" * 64)
     diff = compare_forward_chains(insert(select), insert(changed), depth=4)
     assert (diff.category, diff.index, diff.key) == ("state", 17, select.key)
+
+
+def test_qw4_02_prompt_mismatch_survives_round_trip(upstream_case):
+    case, ref = upstream_case
+    ids = case["token_ids"].clone()
+    ids[0] += 1
+    other, _ = trace_veomni_forward(**{**case, "token_ids": ids})
+    diff = compare_forward_chains(ref, other, depth=4)
+    assert (diff.category, diff.index) == ("input", 0)
+
+
+@pytest.fixture
+def aligned_case(upstream_case):
+    if not hasattr(upstream_case[1].records[0], "alignment_key"):
+        pytest.skip("requires QW4-02 with canonical alignment keys")
+    return upstream_case
+
+
+def test_qw4_02_header_contract_and_annotations(aligned_case):
+    case, ref = aligned_case
+    header = replace(ref.header, requested_backend="auto", accumulator_dtype="bfloat16")
+    other, _ = trace_veomni_forward(**{**case, "header": header})
+    rows = tuple(replace(r, accumulation_dtype="bfloat16") for r in other.records)
+    other = replace(other, records=rows)
+    assert compare_forward_chains(ref, other, depth=4) is None
+    other = replace(other, header=replace(header, weight_version=8))
+    diff = compare_forward_chains(ref, other, depth=4)
+    assert (diff.category, diff.field) == ("provenance", "weight_version")
+
+
+@pytest.mark.parametrize(
+    "field", ["gdn_state_hash", "qsa_selected_block_hash", "kv_fp4_scale_hash"]
+)
+def test_qw4_02_missing_provider_state_is_rejected(aligned_case, field):
+    case, _ = aligned_case
+
+    def incomplete(*args):
+        values = case["metadata"](*args)
+        values.pop(field, None)
+        return values
+
+    with pytest.raises(ValueError, match=field):
+        trace_veomni_forward(**{**case, "metadata": incomplete})
+
+
+def test_qw4_02_swapped_hc_roles_cannot_pass_together(aligned_case):
+    _, ref = aligned_case
+    rows = list(ref.records)
+    rows[2], rows[4] = rows[4], rows[2]
+    wrong = replace(ref, records=tuple(rows))
+    diff = compare_forward_chains(wrong, wrong, depth=4)
+    assert (diff.category, diff.index, diff.field) == ("interface", 2, "reference.hc_role")
+
+
+def test_qw4_02_reject_mixed_requests_at_capture(aligned_case):
+    case, _ = aligned_case
+
+    def mixed(module, index, stage):
+        values = case["metadata"](module, index, stage)
+        if stage == "lm_head":
+            values["request_id"] = "another"
+        return values
+
+    with pytest.raises(ValueError, match="capture.coordinates"):
+        trace_veomni_forward(**{**case, "metadata": mixed})
+
+
+@pytest.mark.parametrize("change", [{"request_id": "other"}, {"logical_position": 1}])
+def test_qw4_02_matching_site_keys_require_matching_coordinates(aligned_case, change):
+    _, ref = aligned_case
+    other = replace(ref, records=tuple(replace(r, **change) for r in ref.records))
+    diff = compare_forward_chains(ref, other, depth=4)
+    assert (diff.category, diff.index, diff.field) == ("interface", 0, "coordinates")
+    mixed = replace(ref, records=(*ref.records[:-1], other.records[-1]))
+    diff = compare_forward_chains(mixed, mixed, depth=4)
+    assert (diff.category, diff.index) == ("interface", len(ref.records) - 1)

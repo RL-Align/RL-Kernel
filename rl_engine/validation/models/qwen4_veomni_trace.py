@@ -13,6 +13,7 @@ import torch
 from rl_engine.models.qwen4.spec import LAYER_TYPES, OFFICIAL_FINGERPRINT
 from rl_engine.reference.logprob.logp import NativeLogpOp
 from rl_engine.validation.models.qwen4_ws1_forward_chain import (
+    check_forward_coverage,
     check_trace_depth,
     forward_boundaries,
     record_activation,
@@ -33,7 +34,8 @@ def trace_veomni_forward(api, text_model, lm_head, token_ids, *, header, metadat
         raise ValueError("expected one unpadded int64 sequence of at least two tokens")
     if text_model.training or lm_head.training:
         raise ValueError("set the decoder and LM head to eval mode before tracing")
-    if header.fallback_state or header.actual_backend != header.requested_backend:
+    auto = header.requested_backend in getattr(api, "AUTO_BACKEND_REQUESTS", ())
+    if header.fallback_state or (not auto and header.actual_backend != header.requested_backend):
         raise ValueError("cannot run a substituted backend as the requested reference")
     topology = header.topology
     if (topology.tp, topology.sp, topology.ep, topology.fsdp, topology.ple_parallel) != (1,) * 5:
@@ -50,6 +52,9 @@ def trace_veomni_forward(api, text_model, lm_head, token_ids, *, header, metadat
     tokens, hidden = token_ids.numel(), config.hidden_size
     records = []
     history = {}
+    # QW4-02 now checks tensor roles and disallows duplicate sites. Keep
+    # the original role names when replaying traces with the older API.
+    roles = getattr(api, "TensorRole", None)
 
     def emit(module, i, kind, stage, value, *, role="output", **state):
         records.append(
@@ -66,7 +71,7 @@ def trace_veomni_forward(api, text_model, lm_head, token_ids, *, header, metadat
             )
         )
 
-    def observe(i, kind, stage, module, args, output):
+    def observe(i, kind, stage, role, module, args, output):
         if stage in ("hc_combine", "qsa_out_proj"):
             arity = 3 if stage == "hc_combine" else 2
             if not isinstance(output, tuple) or len(output) != arity:
@@ -75,8 +80,8 @@ def trace_veomni_forward(api, text_model, lm_head, token_ids, *, header, metadat
         if not isinstance(output, torch.Tensor) or output.shape != (1, tokens, hidden):
             raise ValueError(f"layer {i} {stage} expected [1, T, H]")
         if stage == "token_embedding":
-            emit(module, i, kind, stage, args[0][0], role="input_ids")
-        emit(module, i, kind, stage, output[0])
+            emit(module, i, kind, stage, args[0][0], role=roles.INPUT if roles else "input_ids")
+        emit(module, i, kind, stage, output[0], role=role)
 
     def save_history(i, conv, args):
         # A dilated, left-padded depthwise conv sees [1, 4H, reach + T].
@@ -109,8 +114,8 @@ def trace_veomni_forward(api, text_model, lm_head, token_ids, *, header, metadat
 
     with ExitStack() as hooks:
 
-        def watch(module, i, kind, stage):
-            handle = module.register_forward_hook(partial(observe, i, kind, stage))
+        def watch(module, i, kind, stage, role="output"):
+            handle = module.register_forward_hook(partial(observe, i, kind, stage, role))
             hooks.callback(handle.remove)
 
         watch(text_model.embed_tokens, 0, "embedding", "token_embedding")
@@ -131,7 +136,10 @@ def trace_veomni_forward(api, text_model, lm_head, token_ids, *, header, metadat
             kind = "gdn" if linear else "qsa"
             watch(layer.attn_hyper_connection, i, kind, "hc_combine")
             watch(layer.linear_attn if linear else layer.self_attn, i, kind, f"{kind}_out_proj")
-            watch(layer.mlp_hyper_connection, i, kind, "hc_combine")
+            # Both calls combine all streams at the same token position.
+            # The second produces the hidden input to the MoE.
+            moe_role = roles.HC_HIDDEN if roles else "output"
+            watch(layer.mlp_hyper_connection, i, kind, "hc_combine", role=moe_role)
             watch(layer.mlp, i, kind, "moe_combine")
 
         result = text_model(input_ids=token_ids.unsqueeze(0), use_cache=False)
@@ -146,6 +154,9 @@ def trace_veomni_forward(api, text_model, lm_head, token_ids, *, header, metadat
 
     trace = api.OperatorTrace(header, tuple(records))
     api.assert_strict_provenance(trace)
-    if history or tuple(row.key[:3] for row in records[1:-1]) != required:
-        raise ValueError("incomplete or reordered VeOmni forward boundaries")
+    failure = check_forward_coverage(records, required, "capture")
+    if failure is not None:
+        raise ValueError(f"invalid VeOmni forward trace: {failure}")
+    if history:
+        raise ValueError("unconsumed PLE history")
     return trace, selected.cpu()

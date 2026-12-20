@@ -35,20 +35,24 @@ records.append(
 )
 ```
 
-Use physical, zero-based backbone indices. At QW4-02 revision `a82b5b21`,
+Use physical, zero-based backbone indices. In both tested QW4-02 revisions,
 the PLE record alone uses configuration ID 2 for `layers.1.ple`. Its visit
 still occurs before the second layer's first HC. Keep this convention in
 `_trace_id` if the upstream schema changes. Never sort traces by layer ID.
 
 For each run, use `forward_boundaries(depth)` to inspect the required order.
-These combined observations have `tensor_role="output"` and `hc_stream=None`.
+These combined observations have `hc_stream=None`. Use the `output` role
+except for the pre-MoE HC visit described below.
 
 1. Capture the token embedding.
 2. At the configured PLE layer, capture the residual and outgoing convolution
    history before attention.
 3. For every layer, capture HC before attention, the GDN or QSA output
-   projection, HC before MoE, and the combined MoE output. Keep both HC visits
-   even when their keys are identical.
+   projection, HC before MoE, and the combined MoE output. Both HC visits
+   use `hc_combine`. At [QW4-02 revision b10f3afe](https://github.com/RL-Align/RL-Kernel/commit/b10f3afed1ef3d79183798750978f5f7a092e05f),
+   use `output` for the first and `hc_hidden` for the hidden input to MoE.
+   This keeps the sites unique without changing token positions or HC streams.
+   With the older `a82b5b21` API, the adapter retains two `output` visits.
 4. Capture the LM head at the final backbone index.
 
 This gives 19 required records for the four-layer fixture and 163 for the
@@ -77,15 +81,16 @@ comparison separates policy checks from numerical differences.
 
 1. QW4-02's `assert_strict_provenance` checks each trace before comparing
    values. A fallback or backend substitution raises `ValueError` even on
-   identical traces. The pinned validator checks the requested backend
-   against the actual backend. Site-specific permissions belong to QW4-02.
+   identical traces. QW4-02 defines which requests permit automatic backend
+   selection and which state hashes each layer must supply.
 2. The header schemas must agree. If present, `num_layers` must match the
    requested depth and a weight version or policy step must match across runs.
-   The pinned schema at `a82b5b21` lacks these fields. Keep the weight version
+   The older schema at `a82b5b21` lacks these fields. Keep the weight version
    with the input manifest and check it before comparing older traces.
 3. Deployment topology, PLE placement, kernel, schedule, split policy and
-   valid backend choices remain available on the original traces. A difference
-   in these annotations alone returns `None`. Compare the same logical tensors
+   valid backend choices remain available on the original traces. QW4-02
+   at `b10f3afe` also treats accumulator dtypes as annotations. A difference
+   in annotations alone returns `None`. Compare the same logical tensors
    and observation order even if the two deployments differ.
 
 | Result | Investigate |
@@ -99,13 +104,15 @@ comparison separates policy checks from numerical differences.
 
 ### Alignment limits
 
-This locator compares whole observations in visit order. It reports an
-operator and a visit index, including repeated HC visits. A hash from a
-full forward pass cannot be compared directly with a sequence of hashes
-from chunked prefill or decode. QW4-02 owns canonical row hashing, shard
-assembly and alignment by request ID, logical token position and site.
-Use matching full passes until that API lands. Do not infer a token
-position from a visit index.
+This locator compares whole observations in visit order. Each trace must
+use one request ID and one logical position for the whole pass when the
+schema provides them. Capture rejects mixed coordinates. Comparison reports
+an interface difference if the two passes use different coordinates.
+
+The result identifies an operator and a visit index. A visit index does
+not identify a token. For chunked prefill or decode, capture canonical
+token rows on both sides and use QW4-02's `compare_traces` to align them.
+Whole-tensor hashes cannot be split into token hashes after capture.
 
 An observation identifies the first visible difference. To find its cause,
 replay that operator on identical inputs and capture intermediate tensors.
@@ -131,11 +138,19 @@ trace, logp = trace_veomni_forward(
 
 - `tokens` is a one-dimensional int64 sequence with at least two tokens.
   `run_header` is the QW4-02 runtime provenance for this checkpoint and run.
+  At `b10f3afe`, explicitly set `num_layers=4` for the reduced fixture
+  (the default is 40) and set `weight_version` to the actual policy step.
+  The prompt uses the `input` role at `token_embedding` (`input_ids` on the
+  older API).
 - `read_provider(module, index, sublayer)` returns keyword arguments for the
   QW4-02 record. Include requested and actual backends, fallback flag,
   kernel ID, accumulator dtype, schedule ID, split policy and weight hash.
-  Supply optional state hashes only from actual observations. The adapter
-  supplies the site, tensor hash and PLE convolution history itself.
+  At `b10f3afe`, supply `gdn_state_hash` at each `gdn_out_proj` and both
+  `qsa_selected_block_hash` and `kv_fp4_scale_hash` at each `qsa_out_proj`.
+  The adapter supplies the site, tensor hash and PLE history itself.
+  Strict capture fails if the provider cannot expose the required state.
+  An uncached decoder may need additional instrumentation for this step.
+  Never substitute placeholder digests for live state.
 - VeOmni returns a PLE update. The adapter observes the sum at the next HC
   input and the final nine inputs of the padded dilated convolution. It
   checks that PLE is attached to the second decoder layer. The uncached
@@ -154,7 +169,7 @@ python -m pytest -q tests/validation/models/test_qwen4_ws1_forward_chain.py \
     tests/validation/models/test_qwen4_veomni_trace.py
 ```
 
-The QW4-02 integration tests run when its module is available and otherwise
-skip. They round-trip a CPU trace, flip one bit at the second HC visit,
-check strict policy on identical invalid traces and compare QSA scale and
-block-selection digests at separate sites.
+The QW4-02 integration tests run when its module is available. They use
+synthetic provider state, round-trip 4- and 40-layer CPU traces, flip one
+bit at the second HC visit and check strict policy on identical invalid
+traces. Tests for unique sites and mandatory state require the newer API.
