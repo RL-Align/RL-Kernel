@@ -1246,6 +1246,10 @@ class KernelRegistry:
             return default
         arch = _cuda_arch.current_arch(device)
         if arch is None:
+            if device is not None and torch.version.hip is None:
+                # An ordinal that does not exist raises torch's error here, also
+                # when the backend for the current device is already cached.
+                torch.cuda.get_device_capability(device)
             if default.arch is not None:
                 logger.warning(
                     f"Could not read the CUDA compute capability of device {device}; using the "

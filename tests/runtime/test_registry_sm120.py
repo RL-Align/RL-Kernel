@@ -412,9 +412,10 @@ def test_constructor_verdicts_are_kept_per_architecture(monkeypatch, order):
 def test_invalid_device_raises_and_disables_nothing(monkeypatch):
     registry, _ = _make_mixed_registry(monkeypatch, (SM120,))
     _install_dummy_loader(monkeypatch, registry)
-    with pytest.raises(IndexError):
-        registry.get_op("rope", "cuda:5")
-    assert registry.get_op("rope", "cuda:0").backend is OpBackend.TRITON_ROPE
+    for _ in range(2):  # the second round runs with the cuda:0 instance cached
+        with pytest.raises(IndexError):
+            registry.get_op("rope", "cuda:5")
+        assert registry.get_op("rope", "cuda:0").backend is OpBackend.TRITON_ROPE
 
 
 def test_mixed_architectures_gate_contract_dispatch(monkeypatch):
