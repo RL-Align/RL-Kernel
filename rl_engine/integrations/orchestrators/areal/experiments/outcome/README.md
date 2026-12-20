@@ -23,6 +23,7 @@ functions (`experiments/protocol.py`: `arm_overrides`, `target_from_b0`,
 | `consistency_gate.py` | same-version consistency of a run; the strict arm's zero-mismatch gate |
 | `pilot_a.py` | one pilot-a arm (task 18): matched-controls preflight against B0, `run_arm`, then the gate and the matched check of the launched run |
 | `pilot_a_report.py` | pilot-a report: B0 vs B1 curves, time-to-target, step-time breakdown, realized staleness, consistency, ratio-decomposition fields (task 13), the partial pilot-decision row |
+| `pilot_summary.py`, `summary_figures.py` | pilot summary (task 19): B0, B1 (pilot a) and B2 (pilot b) of one seed joined into one comparison; the #872 summary table, the protocol's pilot decision and what to confirm next; per-arm matched controls, same-version consistency, B2 preset identity and adherence, step-time breakdown; a draft summary comment and charts |
 
 `run_arm` needs the prototype launcher (`launch`, `run_trainer`, `worker` under
 `rl_engine/integrations/orchestrators/areal/`, hihaluemen/RL-Kernel#1) on the import path
@@ -98,3 +99,26 @@ python -m rl_engine.integrations.orchestrators.areal.experiments.outcome.pilot_a
   re-checks with the summary recorded where the run ran.
 - **Decision row**: B1's row only, marked provisional; the decision table needs pilot b's B2
   (task 19). The ratio-decomposition fields stay empty until task 13 adds them to the stats.
+
+## Pilot summary (task 19)
+
+```bash
+python -m rl_engine.integrations.orchestrators.areal.experiments.outcome.pilot_summary \
+    --runs "$RUNS/pilot_a-B0-s1" "$RUNS/pilot_a-B1-s1" ["$RUNS/pilot_b-B2-s1"] \
+    --seed 1 --out "$SUMMARY"
+```
+
+- Pilot a and pilot b are separate protocol phases, so the report above never pairs B2 with B0;
+  the summary joins the runs of one seed and scores them with the same functions (targets from
+  B0, sustained time-to-target, margins, `classify_pilot_outcome`). B0+ is shown if given and
+  left out of the decision.
+- Missing, failed and censored arms stay in the table. The decision is marked provisional, with
+  its reasons, when an arm is missing, B0 does not reach the target, a run failed or deviates from
+  the protocol, controls differ, realized staleness is confounded, B1 has no passed strict gate, or
+  B2 has no verified preset adherence.
+- B1 is called bitwise only with a passed strict gate (`consistency.json`); B2 (relaxed) never is.
+  B2's matched-controls check lists the differences it has by construction (phase, launcher,
+  RL-Kernel environment, revision, code and built `_C`) apart, never dropping them; the outcome
+  definitions (protocol, graders, evaluation, data preparation, baseline) must still match.
+- Writes `pilot_summary.json`, `PILOT_SUMMARY.md`, `comment-872.md` (a draft of the #872
+  summary comment, chart links as `{{ASSET:<file>}}`) and `figures/`; no paths, hosts or users.
