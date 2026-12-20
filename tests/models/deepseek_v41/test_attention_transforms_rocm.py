@@ -120,3 +120,28 @@ def test_candidate_blocks_partial_newest_and_unreachable():
     keep = candidate_blocks(scores, torch.tensor([[6]], device="cuda"), 2, 2)
     expected = torch.tensor([[[True, True, False, False, True, True, False]]], device="cuda")
     assert torch.equal(keep, expected)
+
+
+def test_candidate_blocks_ties_keep_smaller_block():
+    from rl_engine.models.deepseek_v41.attention import candidate_blocks
+
+    scores = torch.tensor([[[5.0, 1.0, 5.0, 1.0, 5.0, 1.0, 0.0, 0.0]]], device="cuda")
+    keep = candidate_blocks(scores, torch.tensor([[8]], device="cuda"), 2, 2)
+    expected = torch.tensor([[[True, True, False, False, False, False, True, True]]], device="cuda")
+    assert torch.equal(keep, expected)
+
+
+@pytest.mark.parametrize("width,k", [(7, 7), (40, 16), (3000, 512), (20000, 2048)])
+def test_stable_topk_matches_reference_order(width, k):
+    from rl_engine.backends.rocm.attention.v41_topk import stable_topk
+
+    torch.manual_seed(width)
+    scores = torch.randint(-3, 4, (2, 5, width), device="cuda").float()
+    scores[0, 0, width // 2 :] = -torch.inf
+    picked = stable_topk(scores, k)
+    flat = scores.reshape(-1, width)
+    order = torch.argsort(-flat, dim=1, stable=True)[:, :k]
+    ref = torch.where(flat.gather(1, order) > -torch.inf, order, width).sort(-1).values
+    ref = torch.where(ref == width, -1, ref).reshape(2, 5, k)
+    assert torch.equal(picked.long(), ref)
+    assert torch.equal(picked, stable_topk(scores, k))

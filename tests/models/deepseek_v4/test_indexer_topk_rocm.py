@@ -112,9 +112,9 @@ def test_rejects(op, monkeypatch):
         with torch.cuda.graph(torch.cuda.CUDAGraph()):
             op(s)
     monkeypatch.setattr(
-        torch.cuda, "get_device_properties", lambda *_: SimpleNamespace(gcnArchName="gfx950")
+        torch.cuda, "get_device_properties", lambda *_: SimpleNamespace(gcnArchName="gfx90a")
     )
-    with pytest.raises(IndexerTopKError, match="gfx950"):
+    with pytest.raises(IndexerTopKError, match="gfx90a"):
         TritonIndexerTopKBackend()
 
 
