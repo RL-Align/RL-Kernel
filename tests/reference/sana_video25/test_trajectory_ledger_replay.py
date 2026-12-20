@@ -28,17 +28,17 @@ class Stub:
         return v, k * audio.roll(1, dims=1) + 0.25 * sigma_a.view(-1, 1, 1)
 
 
-def guide_at(*steps):
-    def guide(step, sigma_v, sigma_a, conditional, null_call):
+def make_guide(*steps):
+    def guide(step, sigma_v, sigma_a, conditional, call_null):
         if step not in steps:
             return conditional
         # In place, as a real guide may: 2 * conditional - null, written into the null video.
-        return null_call()[0].mul_(-1.0).add_(conditional[0], alpha=2.0), conditional[1]
+        return call_null()[0].mul_(-1.0).add_(conditional[0], alpha=2.0), conditional[1]
 
     return guide
 
 
-GUIDE = guide_at(0, 3)
+GUIDE = make_guide(0, 3)
 
 
 @pytest.fixture
@@ -110,9 +110,9 @@ def test_header_mismatch(ledger, edit, expect, message):
 
 
 def test_guidance_flag(ledger):
-    expect_reject(ledger, "step 3: guidance flag", 5, guide=guide_at(0))  # call missing
+    expect_reject(ledger, "step 3: guidance flag", 5, guide=make_guide(0))  # call missing
     # A null call the ledger does not have is refused before it reaches the denoiser.
-    expect_reject(ledger, "step 1: guidance flag", 3, guide=guide_at(0, 1, 3))
+    expect_reject(ledger, "step 1: guidance flag", 3, guide=make_guide(0, 1, 3))
 
 
 def test_denoiser_change(ledger):

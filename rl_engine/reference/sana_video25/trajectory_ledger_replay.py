@@ -23,8 +23,8 @@ Pair = tuple[torch.Tensor, torch.Tensor]
 # Each call returns new tensors and leaves its inputs alone. The rollout and the training entry
 # point both reach the denoiser through this signature.
 DenoiseFn = Callable[[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, bool], Pair]
-# ``guide(step, sigma_v, sigma_a, conditional, null_call) -> (velocity_v, velocity_a)`` owns the
-# guidance arithmetic (row 16). It calls ``null_call()`` at most once, when a stream needs the
+# ``guide(step, sigma_v, sigma_a, conditional, call_null) -> (velocity_v, velocity_a)`` owns the
+# guidance arithmetic (row 16). It calls ``call_null()`` at most once, when a stream needs the
 # empty-text velocities. Whether it called is the guidance flag of the step.
 GuideFn = Callable[[int, torch.Tensor, torch.Tensor, Pair, Callable[[], Pair]], Pair]
 
@@ -52,7 +52,7 @@ def _wrap_denoiser(denoise: DenoiseFn, guide: GuideFn | None, on_pair: Callable,
     def velocity_fn(video, audio, sigma_v, sigma_a, step):
         ran = False
 
-        def null_call() -> Pair:
+        def call_null() -> Pair:
             nonlocal ran
             on_flag(step, True)
             ran = True
@@ -64,7 +64,7 @@ def _wrap_denoiser(denoise: DenoiseFn, guide: GuideFn | None, on_pair: Callable,
         velocity = denoise(video, audio, sigma_v, sigma_a, step, False)
         on_pair(step, "conditional", velocity)
         if guide is not None:
-            velocity = guide(step, sigma_v, sigma_a, velocity, null_call)
+            velocity = guide(step, sigma_v, sigma_a, velocity, call_null)
         if not ran:
             on_flag(step, False)
         on_pair(step, "guided", velocity)
