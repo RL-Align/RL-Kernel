@@ -10,7 +10,12 @@ import triton.language as tl
 
 from rl_engine.backends.shared.triton.loss.ratio_kl import TritonRatioKLOp
 from rl_engine.backends.shared.triton.pair_tree import pair_tree_sum
-from rl_engine.reference.definitions import _propagate_sp_error, sp_masked_mean
+from rl_engine.reference.definitions import (
+    _propagate_sp_error,
+    _sp_loss_signature,
+    _sp_reward_signature,
+    sp_masked_mean,
+)
 from rl_engine.reference.loss.group_advantages import variance_floor
 
 
@@ -245,6 +250,7 @@ class TritonGRPOLossOp:
             return policy_loss + beta * kl, policy_loss, kl
 
         prep_error: Exception | None = None
+        signature = None
         bool_mask: torch.Tensor | None = None
         policy_loss_terms: torch.Tensor | None = None
         kl_terms: torch.Tensor | None = None
@@ -263,9 +269,10 @@ class TritonGRPOLossOp:
             unclipped = ratio * adv
             clipped = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv
             policy_loss_terms = -torch.minimum(unclipped, clipped)
+            signature = _sp_loss_signature(sample_advantages, clip_eps, beta)
         except Exception as exc:
             prep_error = exc
-        _propagate_sp_error(sp_group, prep_error)
+        _propagate_sp_error(sp_group, prep_error, signature)
         assert policy_loss_terms is not None and kl_terms is not None and bool_mask is not None
 
         policy_loss = sp_masked_mean(
@@ -310,6 +317,7 @@ class TritonGRPOLossOp:
             )
         else:
             adv_error: Exception | None = None
+            signature = None
             sample_advantages: torch.Tensor | None = None
             try:
                 sample_advantages = self.group_advantages(
@@ -318,9 +326,10 @@ class TritonGRPOLossOp:
                     group_boundaries=group_boundaries,
                     eps=eps,
                 )
+                signature = _sp_reward_signature(rewards, group_boundaries, samples_per_prompt, eps)
             except Exception as exc:
                 adv_error = exc
-            _propagate_sp_error(sp_group, adv_error)
+            _propagate_sp_error(sp_group, adv_error, signature)
             assert sample_advantages is not None
         return self.apply(
             policy_logits,

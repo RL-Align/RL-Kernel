@@ -155,7 +155,36 @@ def _require_sp_group_world_size(sp_group: Any) -> int:
     return world_size
 
 
-def _propagate_sp_error(sp_group: Any, local_error: Exception | None) -> None:
+def _fp32_bits(values: torch.Tensor) -> tuple[int, ...]:
+    return tuple(values.detach().float().reshape(-1).cpu().contiguous().view(torch.int32).tolist())
+
+
+def _sp_reward_signature(
+    rewards: torch.Tensor,
+    group_boundaries: Sequence[int] | torch.Tensor | None,
+    samples_per_prompt: int | None,
+    eps: float,
+) -> tuple:
+    if samples_per_prompt is not None:
+        bounds = tuple(range(0, rewards.numel() + 1, samples_per_prompt))
+    else:
+        bounds = tuple(torch.as_tensor(group_boundaries, dtype=torch.long).cpu().tolist())
+    return ("rewards/grouping", tuple(rewards.shape), _fp32_bits(rewards), bounds, float(eps))
+
+
+def _sp_loss_signature(sample_advantages: torch.Tensor, clip_eps: float, beta: float) -> tuple:
+    return (
+        "sample_advantages/clip_eps/beta",
+        tuple(sample_advantages.shape),
+        _fp32_bits(sample_advantages),
+        float(clip_eps),
+        float(beta),
+    )
+
+
+def _propagate_sp_error(
+    sp_group: Any, local_error: Exception | None, signature: tuple | None
+) -> None:
     world_size = _require_sp_group_world_size(sp_group)
     if world_size <= 1:
         if local_error is not None:
@@ -166,12 +195,15 @@ def _propagate_sp_error(sp_group: Any, local_error: Exception | None) -> None:
 
     err_msg = None if local_error is None else f"{type(local_error).__name__}: {local_error}"
     gathered: list[Any] = [None] * world_size
-    dist.all_gather_object(gathered, err_msg, group=sp_group)
+    dist.all_gather_object(gathered, (err_msg, signature), group=sp_group)
     if local_error is not None:
         raise local_error
-    for rank, other_err in enumerate(gathered):
+    for rank, (other_err, _) in enumerate(gathered):
         if other_err is not None:
             raise RuntimeError(f"peer SP rank {rank} failed before SP reduction: {other_err}")
+    assert signature is not None
+    if any(other != signature for _, other in gathered):
+        raise ValueError(f"SP ranks disagree on {signature[0]} before SP reduction")
 
 
 def _masked_fp32_values(
@@ -211,6 +243,8 @@ def _sp_prepare_and_gather(
     gradients across SP ranks.
     """
 
+    import torch.distributed as dist
+
     world_size = _require_sp_group_world_size(sp_group)
 
     dim = 0
@@ -222,6 +256,8 @@ def _sp_prepare_and_gather(
     local_err: Exception | None = None
 
     try:
+        if world_size > 1 and dist.get_backend(sp_group) == "nccl" and not values.is_cuda:
+            raise ValueError(f"NCCL SP reduction requires CUDA values, got {values.device}")
         dim = _normalize_seq_dim(values.ndim, seq_dim)
         masked, local_active_count = _masked_fp32_values(values, mask)
         local_len = masked.size(dim)
@@ -243,8 +279,6 @@ def _sp_prepare_and_gather(
                     f"token_shard_bounds[0] length {declared_len}"
                 )
         return masked, local_active_count
-
-    import torch.distributed as dist
 
     sp_rank = dist.get_rank(group=sp_group)
     meta: list[Any] = [None] * world_size

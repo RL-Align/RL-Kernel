@@ -18,6 +18,7 @@ from rl_engine.contracts.operators.loss import (
     LossContractError,
     TokenNormalizer,
 )
+from rl_engine.reference.definitions import _fp32_bits
 from rl_engine.reference.logprob.vocab_parallel_logp import (
     _TORCH_TO_CONTRACT_DTYPE,
     _tile_size,
@@ -187,6 +188,15 @@ def _validate_tensors(
                 f"{name} must be 1-D with one entry per owned token slot; got shape "
                 f"{tuple(tensor.shape)} for {num_rows} slots"
             )
+    for name, tensor in (
+        ("action_ids", action_ids),
+        ("old_logps", old_logps),
+        ("rewards", rewards),
+        ("policy_local_logits", policy_local_logits),
+        ("ref_local_logits", ref_local_logits),
+    ):
+        if tensor is not None and (tensor.layout != torch.strided or tensor.is_quantized):
+            raise LossContractError(f"{name} must be a dense, non-quantized tensor")
     if old_logps.device != policy_local_logits.device:
         raise LossContractError(
             f"old_logps device {old_logps.device} must match "
@@ -243,14 +253,30 @@ def _validate_tensors(
     return target_ids
 
 
-def _orthogonal_coordinate(contract: GRPOLossContract, axis: str) -> tuple[int, ...]:
-    sharding = contract.sharding
-    tp_rank = contract.logprob.sharding.tp_rank
-    if axis == "DP":
-        return (sharding.cp_rank, tp_rank)
-    if axis == "CP":
-        return (sharding.dp_rank, tp_rank)
-    return (sharding.dp_rank, sharding.cp_rank)
+def _is_cartesian_mesh(rows: list[tuple[int, tuple[tuple[int, ...], ...]]]) -> bool:
+    """Check every gathered rank's actual process groups against the replica grid.
+
+    Each axis gather concatenates the earlier axes in group-rank order, so
+    the first axis varies fastest. A crossed replica has at least one edge
+    pointing outside this grid, even when all logical coordinates agree.
+    """
+    ranks = [rank for rank, _ in rows]
+    if len(set(ranks)) != len(rows):
+        return False
+    widths = tuple(map(len, rows[0][1]))
+    for index, (_, groups) in enumerate(rows):
+        if tuple(map(len, groups)) != widths:
+            return False
+        stride = 1
+        for members in groups:
+            span = stride * len(members)
+            start = index - index % span + index % stride
+            if tuple(ranks[start : start + span : stride]) != members:
+                return False
+            stride = span
+        if stride != len(rows):
+            return False
+    return True
 
 
 def _propagate_mesh_error(
@@ -317,18 +343,24 @@ def _preflight_cross_rank_agreement(
         safe_tiles = None if local_error is not None else int(num_vocab_tiles)
         payload: Any = (contract.cross_rank_fingerprint(), BACKEND_ID, safe_tiles)
     else:
-        payload = None
+        payload = (contract.sharding.group_boundaries, contract.objective)
     err_msg: str | None = (
         None if local_error is None else f"{type(local_error).__name__}: {local_error}"
     )
 
+    # Carry only membership metadata through the existing subgroup exchanges.
+    # Never involve unrelated replicas in a WORLD collective.
+    groups = tuple(
+        tuple(dist.get_process_group_ranks(group if group is not None else dist.group.WORLD))
+        for _, group in axes
+    )
+    rows = [(dist.get_rank(), groups)]
     for axis, group in axes:
-        axis_rewards = rewards_bits if (validate_mode and axis in ("CP", "TP")) else None
-        coord = _orthogonal_coordinate(contract, axis) if validate_mode else None
+        axis_rewards = rewards_bits if axis in ("CP", "TP") else None
         gathered: list[Any] = [None] * dist.get_world_size(group=group)
         dist.all_gather_object(
             gathered,
-            (validate_mode, ref_flag, payload, axis_rewards, coord, err_msg),
+            (validate_mode, ref_flag, payload, axis_rewards, rows, err_msg),
             group=group,
         )
         for _, _, _, _, _, other_err in gathered:
@@ -349,9 +381,12 @@ def _preflight_cross_rank_agreement(
                         f"on ref_local_logits presence ({ref_flag} vs rank {rank} {other_ref})"
                     )
                     break
-        if err_msg is None and validate_mode:
+        if err_msg is None:
             for rank, (_, _, other_payload, _, _, _) in enumerate(gathered):
                 if other_payload != payload:
+                    if not validate_mode:
+                        err_msg = f"unequal reward grouping or objective on the {axis} axis"
+                        break
                     err_msg = (
                         f"cross-rank preflight failed on the {axis} axis: this rank has {payload} "
                         f"but {axis} rank {rank} has {other_payload}; every rank must agree on "
@@ -359,16 +394,8 @@ def _preflight_cross_rank_agreement(
                         "collective"
                     )
                     break
-        if err_msg is None and validate_mode:
-            for rank, (_, _, _, _, other_coord, _) in enumerate(gathered):
-                if other_coord != coord:
-                    err_msg = (
-                        f"cross-rank preflight failed on the {axis} axis: non-Cartesian group "
-                        f"peers disagree on orthogonal rank coordinate ({coord} vs rank {rank} "
-                        f"{other_coord})"
-                    )
-                    break
-        if err_msg is None and validate_mode and axis_rewards is not None:
+        rows = [row for record in gathered for row in record[4]]
+        if err_msg is None and axis in ("CP", "TP"):
             for rank, (_, _, _, other_rewards, _, _) in enumerate(gathered):
                 if other_rewards != axis_rewards:
                     err_msg = (
@@ -376,6 +403,9 @@ def _preflight_cross_rank_agreement(
                         f"{axis} rank {rank} received unequal rewards vectors"
                     )
                     break
+
+    if err_msg is None and not _is_cartesian_mesh(rows):
+        err_msg = "cross-rank preflight failed: non-Cartesian group membership"
 
     if len(axes) > 1:
         for _, group in reversed(axes[:-1]):
@@ -404,7 +434,7 @@ def _gather_global_rewards(
     """
 
     sharding = contract.sharding
-    local = rewards.float()
+    local = rewards
     if sharding.dp_world_size == 1:
         return local.contiguous()
 
@@ -586,9 +616,8 @@ class DistributedGRPOLossOp:
         therefore yields exact local per-token/per-logits gradients on each
         rank, so shared parameter gradients across CP and DP ranks must be
         SUM-reduced (or scaled by the averaging group size before ``backward()``
-        if an engine averages across those ranks). Callers passing
-        ``validate=False`` must supply valid Cartesian ``(dp_group, cp_group,
-        tp_group)`` subgroups.
+        if an engine averages across those ranks). Mesh membership and reward
+        agreement are checked even with ``validate=False``.
         """
         if not isinstance(contract, GRPOLossContract):
             raise LossContractError("contract must be a GRPOLossContract")
@@ -598,6 +627,7 @@ class DistributedGRPOLossOp:
 
         local_error: Exception | None = group_error
         normalized_action_ids = action_ids
+        rewards_bits = None
         if local_error is None:
             try:
                 normalized_action_ids = _validate_tensors(
@@ -610,20 +640,14 @@ class DistributedGRPOLossOp:
                     num_vocab_tiles,
                     validate=validate,
                 )
+                old_logps = old_logps.float()
+                rewards = rewards.float().contiguous()
+                if sharding.cp_world_size > 1 or contract.logprob.sharding.tp_world_size > 1:
+                    rewards_bits = _fp32_bits(rewards)
             except Exception as exc:
                 local_error = exc
 
         has_ref = ref_local_logits is not None
-        rewards_bits: tuple[int, ...] | None = None
-        if (
-            local_error is None
-            and validate
-            and (sharding.cp_world_size > 1 or contract.logprob.sharding.tp_world_size > 1)
-        ):
-            rewards_bits = tuple(
-                rewards.detach().float().cpu().contiguous().view(torch.int32).tolist()
-            )
-
         _preflight_cross_rank_agreement(
             contract,
             mesh_axes,
@@ -663,7 +687,7 @@ class DistributedGRPOLossOp:
             device=policy_local_logits.device,
         )
 
-        delta = (logp_policy - old_logps.float()).masked_fill(~active, 0.0)
+        delta = (logp_policy - old_logps).masked_fill(~active, 0.0)
         ratio = delta.exp()
 
         if ref_local_logits is None:

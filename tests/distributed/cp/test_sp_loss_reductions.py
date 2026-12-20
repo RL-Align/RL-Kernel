@@ -36,7 +36,7 @@ from rl_engine.reference.definitions import (
     sp_masked_mean,
     sp_masked_sum,
 )
-from rl_engine.reference.loss.distributed_grpo_loss import DistributedGRPOLossOp
+from rl_engine.reference.loss.distributed_grpo_loss import DistributedGRPOLossOp, _is_cartesian_mesh
 from rl_engine.reference.loss.grpo_loss import NativeGRPOLossOp
 
 NUM_SEQUENCES = 6
@@ -160,6 +160,39 @@ def _build_cp_contract(
 # Single-device / fallback unit checks
 # --------------------------------------------------------------------------- #
 class TestSPHelpersFallback:
+    def test_mesh_rejects_crossed_replicas_with_matching_coordinates(self):
+        dp = ((0, 4), (2, 6), (1, 5), (3, 7))
+        for crossed, cp in (
+            (False, ((0, 2), (4, 6), (1, 3), (5, 7))),
+            (True, ((0, 3), (4, 6), (1, 2), (5, 7))),
+        ):
+            dp_of = {rank: group for group in dp for rank in group}
+            cp_of = {rank: group for group in cp for rank in group}
+            # Reproduce the DP then CP gather from each rank's perspective.
+            for rank in range(8):
+                rows = [(r, (dp_of[r], cp_of[r])) for c in cp_of[rank] for r in dp_of[c]]
+                assert _is_cartesian_mesh(rows) == (not crossed)
+
+    def test_rejects_quantized_old_logps_before_logprob(self):
+        data = _global_sp_problem()
+        contract = _build_cp_contract(
+            cp_rank=0,
+            cp_world_size=1,
+            token_shard_bounds=((0, PADDED_SEQ_LEN),),
+            active_mask_2d=data["mask"],
+        )
+        old = torch.quantize_per_tensor(data["old_logps"].flatten(), 0.1, 0, torch.qint8)
+        with pytest.raises(ValueError, match="old_logps must be a dense, non-quantized"):
+            DistributedGRPOLossOp().apply(
+                data["policy"].flatten(0, 1),
+                data["action_ids"].flatten(),
+                old,
+                data["rewards"],
+                contract=contract,
+                ref_local_logits=data["ref"].flatten(0, 1),
+                validate=False,
+            )
+
     def test_sp_masked_sum_and_mean_match_single_gpu_when_no_group(self):
         gen = torch.Generator().manual_seed(17)
         values = torch.randn(4, 12, generator=gen, dtype=torch.bfloat16, requires_grad=True)
@@ -272,7 +305,7 @@ def _run_two_rank_worker(rank, world_size, init_method, result_queue, fn_name, c
         if fn_name == "distributed_grpo_cp":
             token_bounds, normalizer, kl_estimator, mode = case_args
             data = _global_sp_problem(device=device, dtype=torch.bfloat16)
-            validate_flag = mode not in ("validate_false_ok", "validate_false_bad_dtype")
+            validate_flag = not mode.startswith("validate_false")
             if mode == "validate_mode_mismatch" and rank == 1:
                 validate_flag = False
             objective = ObjectiveSpec(
@@ -315,9 +348,16 @@ def _run_two_rank_worker(rank, world_size, init_method, result_queue, fn_name, c
             if mode == "cpu_old_logps" and rank == 1:
                 local_old = local_old.cpu()
             rewards = data["rewards"].clone()
+            if rank == 1:
+                if mode == "validate_false_sparse_actions":
+                    local_actions = local_actions.to_sparse()
+                elif mode == "sparse_old_logps":
+                    local_old = local_old.to_sparse()
+                elif mode in ("sparse_rewards", "validate_false_sparse_rewards"):
+                    rewards = rewards.to_sparse()
             if mode == "cpu_rewards" and rank == 1:
                 rewards = rewards.cpu()
-            if mode == "reward_mismatch" and rank == 1:
+            if mode in ("reward_mismatch", "validate_false_reward_mismatch") and rank == 1:
                 rewards = rewards + 1.0
             if mode == "bad_target" and rank == 1:
                 active_idx = (data["mask"][:, start:end].reshape(-1)).nonzero(as_tuple=False)[0, 0]
@@ -438,6 +478,8 @@ def _run_two_rank_worker(rank, world_size, init_method, result_queue, fn_name, c
             elif mode == "seq_dim_disagree":
                 local_val = torch.randn(2, 2, device=device, dtype=torch.float32)
                 seq_dim = 0 if rank == 0 else 1
+            elif mode == "cpu_values" and rank == 1:
+                local_val = local_val.cpu()
             elif mode == "sparse_coo" and rank == 1:
                 local_val = torch.sparse_coo_tensor(
                     torch.tensor([[0], [0]], device=device),
@@ -490,6 +532,22 @@ def _run_two_rank_worker(rank, world_size, init_method, result_queue, fn_name, c
                 local_old = local_old[:, :-1]
             elif mode == "bad_group_bounds" and rank == 1:
                 boundaries = (0, 2)
+            elif mode == "different_groups" and rank == 1:
+                boundaries = (0, 2, NUM_SEQUENCES)
+            elif mode == "different_rewards" and rank == 1:
+                data["rewards"] = data["rewards"] + 1.0
+            if mode == "different_advantages":
+                op.apply(
+                    local_policy,
+                    local_ref,
+                    local_actions,
+                    local_old,
+                    data["rewards"] + rank,
+                    local_mask,
+                    sp_group=cp_group,
+                )
+                payload["ok"] = True
+                return
             op.forward(
                 local_policy,
                 local_ref,
@@ -497,8 +555,8 @@ def _run_two_rank_worker(rank, world_size, init_method, result_queue, fn_name, c
                 local_old,
                 data["rewards"],
                 local_mask,
-                clip_eps=0.2,
-                beta=BETA,
+                clip_eps=0.1 if mode == "different_clip" and rank == 1 else 0.2,
+                beta=0.0 if mode == "different_beta" and rank == 1 else BETA,
                 group_boundaries=boundaries,
                 sp_group=cp_group,
             )
@@ -711,6 +769,11 @@ class TestDistributedGRPOLossCPBitwise:
             ("ref_mismatch_beta0", "ref_local_logits presence"),
             ("cpu_old_logps", "old_logps device"),
             ("cpu_rewards", "rewards device"),
+            ("validate_false_sparse_actions", "action_ids must be a dense"),
+            ("sparse_old_logps", "old_logps must be a dense"),
+            ("sparse_rewards", "rewards must be a dense"),
+            ("validate_false_sparse_rewards", "rewards must be a dense"),
+            ("validate_false_reward_mismatch", "unequal rewards"),
             ("validate_false_bad_dtype", "does not match the contract dtype"),
             ("bad_num_vocab_tiles", "num_vocab_tiles"),
             ("validate_mode_mismatch", "validate mode"),
@@ -857,6 +920,7 @@ class TestSPHelpersAndGRPOOpsBitwise:
             ("bad_seq_dim", "ValueError"),
             ("seq_dim_disagree", "ValueError"),
             ("sparse_coo", ("RuntimeError", "NotImplementedError")),
+            ("cpu_values", "ValueError"),
         ],
     )
     def test_sp_masked_mean_rejects_bounds_mismatch_collectively(self, mode, expected_error_type):
@@ -866,6 +930,10 @@ class TestSPHelpersAndGRPOOpsBitwise:
             (expected_error_type,) if isinstance(expected_error_type, str) else expected_error_type
         )
         assert all(item.get("error_type") in allowed for item in rank_results)
+        if mode == "cpu_values":
+            assert all(
+                "NCCL SP reduction requires CUDA values" in item["error"] for item in rank_results
+            )
 
     def test_sp_masked_mean_mixed_mask_none_2gpu_bitwise(self):
         device = torch.device("cuda", 0)
@@ -899,6 +967,12 @@ class TestSPHelpersAndGRPOOpsBitwise:
     @pytest.mark.parametrize(
         ("op_kind", "mode", "expected_substr"),
         [
+            ("native", "different_rewards", "SP ranks disagree on rewards"),
+            ("native", "different_groups", "SP ranks disagree on rewards"),
+            ("native", "different_advantages", "SP ranks disagree on sample_advantages"),
+            ("native", "different_clip", "SP ranks disagree on sample_advantages"),
+            ("triton", "different_beta", "SP ranks disagree on sample_advantages"),
+            ("triton", "different_rewards", "SP ranks disagree on rewards"),
             ("native", "bad_action_id", "active (unmasked) positions"),
             ("native", "bad_old_logps_shape", "must match the size of tensor"),
             ("native", "bad_group_bounds", "group sizes sum to"),
