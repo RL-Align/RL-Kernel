@@ -131,7 +131,7 @@ def _framework_stubs(monkeypatch, request):
         yield
         return
 
-    packages = ("megatron", "vime") if canonical else ("megatron",)
+    packages = ("megatron",)
 
     def framework_modules():
         return {
@@ -891,7 +891,6 @@ def canonical_checkpoint(monkeypatch, _framework_stubs):
     checkpoint_module = "megatron.core.tensor_parallel.random"
     make_module(checkpoint_module, CheckpointFunction=CheckpointFunction)
     make_module("megatron.core.optimizer", clip_grads=clip_grads, optimizer=optimizer)
-    make_module("vime.backends.megatron_utils", model=model, loss=loss, data=data)
 
     class Attention(_FakeAttention):
         pass
@@ -930,7 +929,21 @@ def canonical_checkpoint(monkeypatch, _framework_stubs):
         assert_clean=assert_clean,
         assert_partial_patches=assert_partial_patches,
         checkpoint_module=checkpoint_module,
+        model=model,
+        loss=loss,
+        data=data,
+        loss_owners=(model, loss),
+        batch_owners=(model, data),
     )
+
+
+@pytest.fixture
+def canonical_cp_targets(monkeypatch, canonical_checkpoint):
+    def resolve_targets():
+        return canonical_checkpoint.loss_owners, canonical_checkpoint.batch_owners
+
+    monkeypatch.setattr(install_module, "_unsupported_miles_canonical_cp_targets", resolve_targets)
+    return resolve_targets
 
 
 def test_canonical_cp_dispatches_to_each_wrapped_entry_point(monkeypatch, canonical_checkpoint):
@@ -940,7 +953,9 @@ def test_canonical_cp_dispatches_to_each_wrapped_entry_point(monkeypatch, canoni
     monkeypatch.setattr(
         core, "parallel_state", types.SimpleNamespace(get_context_parallel_world_size=lambda: 2)
     )
-    vime = sys.modules["vime.backends.megatron_utils"]
+    model = canonical_checkpoint.model
+    loss = canonical_checkpoint.loss
+    data = canonical_checkpoint.data
 
     def model_loss():
         return torch.tensor(1.0, requires_grad=True), 1, {"source": "model"}
@@ -954,29 +969,342 @@ def test_canonical_cp_dispatches_to_each_wrapped_entry_point(monkeypatch, canoni
             "unconcat_tokens": [torch.arange(length)],
         }
 
-    monkeypatch.setattr(vime.model, "loss_function", model_loss)
-    monkeypatch.setattr(vime.loss, "loss_function", module_loss)
-    monkeypatch.setattr(vime.model, "get_batch", lambda: make_batch(2))
-    monkeypatch.setattr(vime.data, "get_batch", lambda: make_batch(3))
+    monkeypatch.setattr(model, "loss_function", model_loss)
+    monkeypatch.setattr(loss, "loss_function", module_loss)
+    monkeypatch.setattr(model, "get_batch", lambda: make_batch(2))
+    monkeypatch.setattr(data, "get_batch", lambda: make_batch(3))
     active = False
 
     def patch_attribute(owner, name, value):
         monkeypatch.setattr(owner, name, value, raising=False)
 
-    canonical_cp.install(patch_attribute=patch_attribute, is_active=lambda: active)
+    canonical_cp.install(
+        patch_attribute=patch_attribute,
+        is_active=lambda: active,
+        loss_owners=canonical_checkpoint.loss_owners,
+        batch_owners=canonical_checkpoint.batch_owners,
+    )
 
-    assert vime.loss.loss_function()[1:] == (2, {"source": "loss"})
-    assert not hasattr(vime.model.get_batch()["packed_seq_params"], "_rlk_true_lengths")
+    assert loss.loss_function()[1:] == (2, {"source": "loss"})
+    assert not hasattr(model.get_batch()["packed_seq_params"], "_rlk_true_lengths")
     active = True
-    assert vime.model.loss_function()[1:] == (1, {"source": "model"})
-    assert vime.loss.loss_function()[1:] == (2, {"source": "loss"})
-    assert vime.model.get_batch()["packed_seq_params"]._rlk_true_lengths == (2,)
-    assert vime.data.get_batch()["packed_seq_params"]._rlk_true_lengths == (3,)
+    assert model.loss_function()[1:] == (1, {"source": "model"})
+    assert loss.loss_function()[1:] == (2, {"source": "loss"})
+    assert model.get_batch()["packed_seq_params"]._rlk_true_lengths == (2,)
+    assert data.get_batch()["packed_seq_params"]._rlk_true_lengths == (3,)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {},
+        {"loss_owners": None, "batch_owners": None},
+        {"loss_owners": (), "batch_owners": ()},
+        {"loss_owners": [object()], "batch_owners": ()},
+        {"loss_owners": (), "batch_owners": [object()]},
+    ],
+)
+def test_canonical_cp_install_requires_explicit_targets(kwargs):
+    from rl_engine.distributed.algorithms import canonical_cp
+
+    patches = []
+
+    def patch_attribute(owner, name, value):
+        patches.append((owner, name, value))
+
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"canonical_cp\.install\(\) requires explicit non-empty "
+            r"loss_owners and batch_owners"
+        ),
+    ):
+        canonical_cp.install(patch_attribute=patch_attribute, **kwargs)
+
+    assert patches == []
+
+
+def test_miles_canonical_cp_env_fails_closed_without_vime(
+    monkeypatch, tmp_path, canonical_checkpoint
+):
+    patched = canonical_checkpoint
+    monkeypatch.setenv("RL_KERNEL_CANONICAL_CP_GRAD", "1")
+    args = _callback_args(
+        rl_kernel_miles_enabled="1",
+        rl_kernel_attention_case="P/P",
+        rl_kernel_ffn_case="P/P",
+        rl_kernel_logp_case="P/P",
+        rl_kernel_readback_dir=str(tmp_path),
+    )
+    vime_prefixes = ("vime", "rl_engine.integrations.orchestrators.vime")
+    with monkeypatch.context() as modules:
+        for name in list(sys.modules):
+            if any(name == prefix or name.startswith(prefix + ".") for prefix in vime_prefixes):
+                modules.delitem(sys.modules, name)
+        with pytest.raises(RuntimeError) as error:
+            custom_megatron_init(args)
+        assert "PR-C" in str(error.value)
+        assert "Vime" in str(error.value)
+        assert not any(
+            name == prefix or name.startswith(prefix + ".")
+            for name in sys.modules
+            for prefix in vime_prefixes
+        )
+    assert get_active_integration("megatron") is None
+    assert not list(tmp_path.iterdir())
+    patched.assert_clean()
+    assert patched.attention.forward is patched.native_forward
+    assert not hasattr(patched.attention, megatron_runtime._PATCH_MARKER)
+
+
+_SUBPROCESS_ISOLATION_SCRIPT = """import os
+import sys
+import types
+from types import SimpleNamespace
+
+import torch
+
+
+def make_module(name, **attrs):
+    parts = name.split(".")
+    parent = None
+    for index in range(1, len(parts) + 1):
+        full_name = ".".join(parts[:index])
+        module = sys.modules.get(full_name)
+        if module is None:
+            module = types.ModuleType(full_name)
+            module.__path__ = []
+            sys.modules[full_name] = module
+            if parent is not None:
+                setattr(parent, parts[index - 1], module)
+        parent = module
+    vars(parent).update(attrs)
+    return parent
+
+
+class GPTModel:
+    def forward(self):
+        ...
+
+
+class VocabParallelEmbedding:
+    def forward(self):
+        ...
+
+
+class CheckpointFunction:
+    @staticmethod
+    def forward():
+        ...
+
+
+def model_loss():
+    return torch.tensor(1.0, requires_grad=True), 1, {"source": "model"}
+
+
+def module_loss():
+    return torch.tensor(2.0, requires_grad=True), 2, {"source": "loss"}
+
+
+def get_batch():
+    return {
+        "packed_seq_params": SimpleNamespace(),
+        "unconcat_tokens": [torch.arange(2), torch.arange(3)],
+    }
+
+
+def get_norm():
+    ...
+
+
+model = SimpleNamespace(loss_function=model_loss, get_batch=get_batch)
+loss_module = SimpleNamespace(loss_function=module_loss)
+data = SimpleNamespace(get_batch=get_batch)
+make_module(
+    "megatron.core",
+    parallel_state=SimpleNamespace(get_context_parallel_world_size=lambda: 2),
+)
+make_module("megatron.core.tensor_parallel.layers", VocabParallelEmbedding=VocabParallelEmbedding)
+make_module(
+    "megatron.core.tensor_parallel.mappings",
+    reduce_from_tensor_model_parallel_region=lambda: None,
+)
+make_module("megatron.core.models.gpt.gpt_model", GPTModel=GPTModel)
+make_module("megatron.core.tensor_parallel.random", CheckpointFunction=CheckpointFunction)
+make_module(
+    "megatron.core.optimizer",
+    clip_grads=SimpleNamespace(get_grad_norm_fp32=get_norm),
+    optimizer=SimpleNamespace(get_grad_norm_fp32=get_norm),
+)
+make_module(
+    "megatron.core.dist_checkpointing.strategies.torch",
+    _replace_sharded_keys_with_state_dict_keys=lambda state_dict, *args: state_dict,
+)
+
+patches = []
+
+
+def patch_attribute(owner, name, value):
+    patches.append((owner, name, value))
+    setattr(owner, name, value)
+
+
+from rl_engine.distributed.algorithms import canonical_cp
+
+canonical_cp.install(
+    patch_attribute=patch_attribute,
+    loss_owners=(model, loss_module),
+    batch_owners=(model, data),
+)
+assert model.loss_function is not model_loss
+assert loss_module.loss_function is not module_loss
+assert model.loss_function is not loss_module.loss_function
+assert model.get_batch is not get_batch
+assert data.get_batch is model.get_batch
+assert model.loss_function()[1:] == (1, {"source": "model"})
+assert loss_module.loss_function()[1:] == (2, {"source": "loss"})
+batch = model.get_batch()
+assert batch["packed_seq_params"]._rlk_true_lengths == (2, 3)
+
+from rl_engine.integrations.engines.train.megatron import runtime as megatron_runtime
+
+megatron_runtime._discover_attention_classes = lambda: ()
+megatron_runtime._discover_ffn_classes = lambda: ()
+
+from rl_engine.integrations.orchestrators.miles.install import custom_megatron_init
+
+try:
+    custom_megatron_init()
+except RuntimeError as error:
+    assert "PR-C" in str(error), str(error)
+    assert "Vime" in str(error), str(error)
+else:
+    raise AssertionError("Miles canonical CP install did not fail closed")
+
+assert "vime" not in sys.modules
+assert "rl_engine.integrations.orchestrators.vime" not in sys.modules
+assert not any(name == "vime" or name.startswith("vime.") for name in sys.modules)
+assert not any(
+    name.startswith("rl_engine.integrations.orchestrators.vime.") for name in sys.modules
+)
+"""
+
+
+def test_canonical_cp_subprocess_isolation():
+    root = Path(__file__).resolve().parents[4]
+    env = os.environ.copy()
+    for name in list(env):
+        if name.startswith("RL_KERNEL_"):
+            env.pop(name)
+    env.update(
+        {
+            "RL_KERNEL_MILES_INTEGRATION": "1",
+            "RL_KERNEL_ATTENTION_CASE": "P/P",
+            "RL_KERNEL_FFN_CASE": "P/P",
+            "RL_KERNEL_LOGP_CASE": "P/P",
+            "RL_KERNEL_CANONICAL_CP_GRAD": "1",
+        }
+    )
+    existing_path = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = str(root) if not existing_path else str(root) + os.pathsep + existing_path
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", _SUBPROCESS_ISOLATION_SCRIPT],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+
+
+def test_vime_canonical_cp_adapter_preserves_targets_and_aliases(monkeypatch, canonical_checkpoint):
+    from rl_engine.distributed.algorithms import canonical_cp
+    from rl_engine.integrations.orchestrators.vime import canonical_cp as vime_canonical_cp
+
+    core = sys.modules["megatron.core"]
+    monkeypatch.setattr(
+        core, "parallel_state", types.SimpleNamespace(get_context_parallel_world_size=lambda: 2)
+    )
+    vime_modules = {}
+    for name in ("vime", "vime.backends", "vime.backends.megatron_utils"):
+        module = types.ModuleType(name)
+        module.__path__ = []
+        monkeypatch.setitem(sys.modules, name, module)
+        vime_modules[name] = module
+
+    def make_submodule(name, **attrs):
+        module = types.ModuleType(name)
+        vars(module).update(attrs)
+        monkeypatch.setitem(sys.modules, name, module)
+        parent_name, _, child = name.rpartition(".")
+        setattr(vime_modules[parent_name], child, module)
+        vime_modules[name] = module
+        return module
+
+    def shared_loss():
+        return torch.tensor(1.0, requires_grad=True), 1, {"source": "shared"}
+
+    def shared_batch():
+        return {
+            "packed_seq_params": types.SimpleNamespace(),
+            "unconcat_tokens": [torch.arange(2), torch.arange(3)],
+        }
+
+    model = make_submodule(
+        "vime.backends.megatron_utils.model",
+        loss_function=shared_loss,
+        get_batch=shared_batch,
+    )
+    loss_module = make_submodule(
+        "vime.backends.megatron_utils.loss",
+        loss_function=shared_loss,
+    )
+    data = make_submodule(
+        "vime.backends.megatron_utils.data",
+        get_batch=shared_batch,
+    )
+
+    loss_owners, batch_owners = vime_canonical_cp.resolve_targets()
+
+    assert loss_owners == (model, loss_module)
+    assert batch_owners == (model, data)
+
+    active = False
+    patches = []
+
+    def patch_attribute(owner, name, value):
+        patches.append((owner, name))
+        monkeypatch.setattr(owner, name, value, raising=False)
+
+    canonical_cp.install(
+        patch_attribute=patch_attribute,
+        is_active=lambda: active,
+        loss_owners=loss_owners,
+        batch_owners=batch_owners,
+    )
+
+    assert [pair for pair in patches if pair[0] in (model, loss_module, data)] == [
+        (model, "loss_function"),
+        (loss_module, "loss_function"),
+        (model, "get_batch"),
+        (data, "get_batch"),
+    ]
+    assert model.loss_function is not shared_loss
+    assert loss_module.loss_function is model.loss_function
+    assert model.get_batch is not shared_batch
+    assert data.get_batch is model.get_batch
+    assert not hasattr(model.get_batch()["packed_seq_params"], "_rlk_true_lengths")
+    active = True
+    assert model.loss_function()[1:] == (1, {"source": "shared"})
+    assert loss_module.loss_function()[1:] == (1, {"source": "shared"})
+    assert model.get_batch()["packed_seq_params"]._rlk_true_lengths == (2, 3)
+    assert data.get_batch()["packed_seq_params"]._rlk_true_lengths == (2, 3)
 
 
 @pytest.mark.parametrize("reuse_existing", [False, True], ids=["new", "reused"])
 def test_checkpoint_import_failure_rolls_back_megatron_and_canonical_cp(
-    monkeypatch, request, tmp_path, reuse_existing, canonical_checkpoint
+    monkeypatch, request, tmp_path, reuse_existing, canonical_checkpoint, canonical_cp_targets
 ):
     patched = canonical_checkpoint
     registered, unregistered = _track_readback_registrations(monkeypatch, request)
@@ -1100,7 +1428,7 @@ def test_callback_installs_dcp_compatibility_without_canonical_cp(
 
 @pytest.mark.parametrize("failure", ["commit", "rename", "hook", "after-stage", "after-forward"])
 def test_failed_install_never_leaves_worker_readback(
-    monkeypatch, request, tmp_path, canonical_checkpoint, failure
+    monkeypatch, request, tmp_path, canonical_checkpoint, failure, canonical_cp_targets
 ):
     registered, unregistered = _track_readback_registrations(monkeypatch, request)
     monkeypatch.setenv("RL_KERNEL_CANONICAL_CP_GRAD", "1")
@@ -1437,7 +1765,17 @@ def test_custom_megatron_init_exposes_callback_arguments():
 def test_custom_megatron_init_passes_callback_plan_to_the_installer(monkeypatch):
     seen = []
 
-    def fake_initialize(args, *, plan=None, readback_dir=None, transaction=None):
+    def fake_initialize(
+        args,
+        *,
+        plan=None,
+        readback_dir=None,
+        transaction=None,
+        canonical_cp_targets_provider=None,
+    ):
+        assert canonical_cp_targets_provider is (
+            install_module._unsupported_miles_canonical_cp_targets
+        )
         seen.append((args, plan, readback_dir))
         return "installed"
 
@@ -1522,7 +1860,7 @@ def test_callback_arguments_parse_into_a_resolved_config():
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
 @pytest.mark.parametrize("new_context", [False, True], ids=["same-context", "new-context"])
 def test_fork_during_canonical_cp_rolls_back_before_child_resumes(
-    monkeypatch, request, tmp_path, canonical_checkpoint, new_context
+    monkeypatch, request, tmp_path, canonical_checkpoint, new_context, canonical_cp_targets
 ):
     patched = canonical_checkpoint
     registered, _ = _track_readback_registrations(monkeypatch, request)
@@ -1601,7 +1939,7 @@ def test_fork_during_canonical_cp_rolls_back_before_child_resumes(
     "boundary", ["reuse-owner-check", "reuse-before-publish", "fresh-owner-check"]
 )
 def test_fork_at_install_return_boundary_aborts_child(
-    monkeypatch, request, tmp_path, canonical_checkpoint, boundary
+    monkeypatch, request, tmp_path, canonical_checkpoint, boundary, canonical_cp_targets
 ):
     patched = canonical_checkpoint
     registered, unregistered = _track_readback_registrations(monkeypatch, request)
@@ -1973,7 +2311,7 @@ def test_waiting_backfill_cannot_use_uncommitted_readback(
 
 @pytest.mark.parametrize("boundary", ["finalize", "partial-environment", "transient-unlink"])
 def test_prepublication_interrupt_restores_state(
-    monkeypatch, request, tmp_path, canonical_checkpoint, boundary
+    monkeypatch, request, tmp_path, canonical_checkpoint, boundary, canonical_cp_targets
 ):
     registered, unregistered = _track_readback_registrations(monkeypatch, request)
     monkeypatch.setenv("RL_KERNEL_CANONICAL_CP_GRAD", "1")

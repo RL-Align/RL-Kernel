@@ -26,7 +26,7 @@ from argparse import ArgumentParser
 from collections.abc import Callable, Iterable
 from functools import partial
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, NoReturn
 
 from rl_engine.integrations.common.state import get_active_integration, megatron_installation
 from rl_engine.integrations.engines.train.megatron.runtime import (
@@ -71,6 +71,13 @@ def _log_installation(config: MilesConfig, readback_dir: str | None) -> None:
         "miles integration installed: plan=%s readback_dir=%s",
         {module: case.case_id for module, case in config.plan.cases.items()},
         readback_dir,
+    )
+
+
+def _unsupported_miles_canonical_cp_targets() -> NoReturn:
+    raise RuntimeError(
+        "Miles canonical CP boundary targets are not yet qualified (tracked in "
+        "RFC #642 Task 45 PR-C); refusing to fall back to Vime."
     )
 
 
@@ -126,7 +133,11 @@ def custom_megatron_init(args: Any = None) -> Any:
     )
     return _install(
         lambda: MilesConfig.resolve(callback),
-        partial(initialize_from_environment, attention_args),
+        partial(
+            initialize_from_environment,
+            attention_args,
+            canonical_cp_targets_provider=_unsupported_miles_canonical_cp_targets,
+        ),
         log_disabled=True,
     )
 
