@@ -13,7 +13,7 @@ A six-token response can start under policy 7 and finish under policy 9. These t
 
 Keep one `ResponseTrace` per trajectory, using a key unique to the individual completion. A prompt ID can be shared by several completions. Append only newly emitted tokens, in order, while each chunk still has one known serving weight version.
 
-For the [pinned verl client](https://github.com/verl-project/verl/blob/64aef647d08113b2dc3643624ec916dbf025926d/verl/workers/rollout/llm_server.py#L150-L164), call `trace.record_verl_output(output)` immediately after the server RPC returns in `LLMServerClient.generate`, before the client adds `min_global_steps` and `max_global_steps`. The adapter reads the serving weight version from `output.extra_fields["global_steps"]`. The [resume loop](https://github.com/verl-project/verl/blob/64aef647d08113b2dc3643624ec916dbf025926d/verl/workers/rollout/llm_server.py#L290-L368) loses chunk boundaries. The adapter rejects those merged outputs. Other producers can use `record_chunk` with their observed version.
+For the [verl client](https://github.com/verl-project/verl/blob/73b8661a77711ab3b125dd40c0fb9dd413dcac18/verl/workers/rollout/llm_server.py#L182-L196), call `trace.record_verl_output(output)` immediately after the server RPC returns in `LLMServerClient.generate`, before the client adds `min_global_steps` and `max_global_steps`. The adapter reads the serving weight version from `output.extra_fields["global_steps"]`. The [resume loop](https://github.com/verl-project/verl/blob/73b8661a77711ab3b125dd40c0fb9dd413dcac18/verl/workers/rollout/llm_server.py#L306-L402) loses chunk boundaries. The adapter rejects those merged outputs. Other producers can use `record_chunk` with their observed version.
 
 ## Profile a batch on the actor
 
@@ -59,7 +59,14 @@ assert report["comparison_only"] and not report["release_gate"]
 
 ## Enable the verl V1 integration
 
-The companion patch targets the CUDA `colocate_async` trainer in verl at `64aef647d08113b2dc3643624ec916dbf025926d`. It is opt-in. Use a separate, clean checkout at that revision and make RL-Kernel with QW4-38 importable on the driver and rollout workers. This adapter uses the existing V1 TransferQueue path.
+The same opt-in patch targets two revisions of verl's CUDA `colocate_async` trainer. Use a clean checkout of either revision and make RL-Kernel with QW4-38 importable on the driver and rollout workers.
+
+| verl revision | TransferQueue behavior |
+| :--- | :--- |
+| [`73b8661a77711ab3b125dd40c0fb9dd413dcac18`](https://github.com/verl-project/verl/blob/73b8661a77711ab3b125dd40c0fb9dd413dcac18/verl/trainer/ppo/v1/tq_schema.py) | The streaming dataloader selects trajectories. Prompt and session status records share the training partition. |
+| [`64aef647d08113b2dc3643624ec916dbf025926d`](https://github.com/verl-project/verl/blob/64aef647d08113b2dc3643624ec916dbf025926d/verl/trainer/ppo/v1/agent_loop_tq.py) | The replay buffer selects trajectories. The worker writes the prompt status and response rows. |
+
+Both workers use `{uid}_{session_id}_{index}` for a trajectory. The adapter checks the captured identity against the key the worker actually writes. It rejects prompt or session markers in a scoring batch before reading tensors. Only synthetic padding rows are excluded.
 
 From the RL-Kernel root, set `VERL_DIR` to the pinned verl checkout and apply the patch there.
 
@@ -86,7 +93,7 @@ Omit the `qw4_68` settings to disable the profile. To label an off-policy compar
 3. The trainer waits for the weight update to commit at initialization and after each step. After balancing it filters synthetic padding rows, reads the remaining keys in actor order, verifies the digest and both masks, and applies QW4-38 before computing old log probabilities. The acknowledgment comes from the checkpoint manager. It does not measure the weight bytes on each GPU.
 4. The driver writes `step-00000009.json` for actor version 9 and records active tokens, stale tokens, mixed-version samples and maximum lag under `qw4_68/`. Existing files are protected against overwrite. Store the reports with the run's private artifacts because they include trajectory IDs.
 
-The extra queue read, digest calculation, refit wait and report write can affect throughput. Keep profiled runs separate from performance measurements. A live CUDA run still needs to confirm that a request interrupted across a refit records the correct transition with real weights.
+The extra queue read, digest calculation, refit wait and report write can affect throughput. Keep profiled runs separate from performance measurements. The newer revision matches the verl pin used in the [QW4-54 synchronous refit probe](https://github.com/RL-Align/RL-Kernel/pull/1119). The async run needs a separate pool. Confirm that a nonempty request pauses, the replicas install changed weights, and the request resumes. Compare each raw reply's serving version and generated length with the active tokens in the actor report.
 
 ## CPU tests
 

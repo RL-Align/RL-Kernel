@@ -192,6 +192,19 @@ def test_missing_tag_or_synthetic_only_batch_stops_before_scoring(tmp_path, queu
     assert len(queue.reads) == 1
 
 
+@pytest.mark.parametrize("key, marker", [("prompt", "is_prompt"), ("prompt_0", "is_session")])
+def test_status_marker_in_actor_batch_fails_before_queue_read(tmp_path, queued, key, marker):
+    queue, batch = queued
+    tracker = profile(tmp_path)
+    tracker.publish(Manager(), 9)
+    batch.keys.insert(1, key)
+    batch.tags.insert(1, {marker: True, "status": "finished"})
+    with pytest.raises(ContractResolveError, match="status marker"):
+        tracker.before_scoring(queue, batch, 9, {})
+    assert not queue.reads
+    assert not list(tmp_path.iterdir())
+
+
 def test_capture_rejects_relabelled_session():
     trace = ResponseTrace("prompt_0_0")
     trace.record_chunk([0], policy_version=0)

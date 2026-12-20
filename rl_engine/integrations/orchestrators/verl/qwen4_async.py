@@ -47,6 +47,11 @@ def _read_rows(tq, batch):
         raise ContractResolveError("queue keys and tags must have equal length")
     rows = []
     for key, tag in zip(batch.keys, batch.tags, strict=True):
+        # V1 can also store prompt and session status in the train partition.
+        # Only trajectory rows belong in the actor batch. Never drop a bad key
+        # silently, as that would change the alignment with the scoring rows.
+        if tag.get("is_prompt") or tag.get("is_session"):
+            raise ContractResolveError(f"{key}: queue status marker in actor batch")
         padding = tag.get("is_padding", False)
         if type(padding) is not bool:
             raise ContractResolveError("is_padding must be boolean")

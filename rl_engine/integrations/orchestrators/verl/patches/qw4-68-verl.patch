@@ -1,10 +1,7 @@
 diff --git a/verl/trainer/ppo/v1/agent_loop_tq.py b/verl/trainer/ppo/v1/agent_loop_tq.py
-index c078e6370e1b697a8d613064d4d116d875457a41..7630f587aa1828dd1991f75cbf7a02a06785f697 100644
 --- a/verl/trainer/ppo/v1/agent_loop_tq.py
 +++ b/verl/trainer/ppo/v1/agent_loop_tq.py
-@@ -152,6 +152,22 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
-                 await _settle_session_tasks(tasks)
-             await tq.async_kv_put(key=uid, partition_id=partition_id, tag={"status": "failure"})
+@@ -205,4 +205,21 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
  
 +    async def _run_agent_loop(self, sampling_params, trajectory, **kwargs):
 +        v1 = self.config.trainer.v1
@@ -15,6 +12,7 @@ index c078e6370e1b697a8d613064d4d116d875457a41..7630f587aa1828dd1991f75cbf7a02a0
 +        from rl_engine.integrations.engines.rollout.qwen4_async import ResponseTrace
 +        from verl.workers.rollout.llm_server import qw4_68_trace
 +
++        # Both pins use uid_session_index. Check it against the actual queue key before writing.
 +        key = f"{kwargs['uid']}_{kwargs['session_id']}_0"
 +        token = qw4_68_trace.set(ResponseTrace(key))
 +        try:
@@ -25,7 +23,7 @@ index c078e6370e1b697a8d613064d4d116d875457a41..7630f587aa1828dd1991f75cbf7a02a0
      async def _agent_loop_postprocess(
          self, output: AgentLoopOutput | list[AgentLoopOutput], validate, **kwargs
      ) -> None:
-@@ -162,6 +178,14 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
+@@ -213,6 +230,14 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
              logger.warning(f"Empty output for prompt {uid}_{session_id}")
              return
  
@@ -40,7 +38,7 @@ index c078e6370e1b697a8d613064d4d116d875457a41..7630f587aa1828dd1991f75cbf7a02a0
          await self._compute_score(outputs, kwargs=kwargs)
  
          final_output = outputs[-1]
-@@ -224,6 +248,11 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
+@@ -271,6 +296,11 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
                  }
              )
  
@@ -53,11 +51,9 @@ index c078e6370e1b697a8d613064d4d116d875457a41..7630f587aa1828dd1991f75cbf7a02a0
              keys=keys,
              fields=list_of_dict_to_tensordict(fields),
 diff --git a/verl/trainer/ppo/v1/trainer_colocate_async.py b/verl/trainer/ppo/v1/trainer_colocate_async.py
-index 400de9f666b3e7031f8ccda79ab314902f94c1ad..8dd6c3fb20256487e2321ee88e70aa22c5d14d72 100644
 --- a/verl/trainer/ppo/v1/trainer_colocate_async.py
 +++ b/verl/trainer/ppo/v1/trainer_colocate_async.py
-@@ -28,8 +28,33 @@ class PPOTrainerColocateAsync(PPOTrainer):
-         return self.llm_server_manager.get_client(client_cls=FullyAsyncLLMServerClient)
+@@ -29,5 +29,30 @@ class PPOTrainerColocateAsync(PPOTrainer):
  
      def on_init_end(self):
 +        self.qw4_68 = None
@@ -89,9 +85,7 @@ index 400de9f666b3e7031f8ccda79ab314902f94c1ad..8dd6c3fb20256487e2321ee88e70aa22
 +            self.qw4_68.before_scoring(tq, batch, self.global_steps - 1, metrics)
 +        return super()._compute_old_log_prob(batch, metrics)
  
-     def on_train_begin(self):
-         self._add_async_warmup_batches(self.config.trainer.v1.colocate_async.num_warmup_batches)
-@@ -37,7 +62,7 @@ class PPOTrainerColocateAsync(PPOTrainer):
+@@ -34,7 +59,7 @@ class PPOTrainerColocateAsync(PPOTrainer):
      def on_step_end(self):
          with marked_timer("update_weights", self.timing_raw, color="red"):
              # wake up all replicas to update weights
@@ -101,28 +95,23 @@ index 400de9f666b3e7031f8ccda79ab314902f94c1ad..8dd6c3fb20256487e2321ee88e70aa22
              self.checkpoint_manager.resume_generation_replicas()
  
 diff --git a/verl/workers/rollout/llm_server.py b/verl/workers/rollout/llm_server.py
-index a004ce65e00d866e59c4911738f0d0c2b376fa00..4bac00612691215b04b23b0d207d03b4eb5a3af8 100644
 --- a/verl/workers/rollout/llm_server.py
 +++ b/verl/workers/rollout/llm_server.py
-@@ -20,6 +20,7 @@ Utility classes for manage and request LLM servers:
+@@ -20,4 +20,5 @@ Utility classes for manage and request LLM servers:
+ 
  import asyncio
++import contextvars
  import logging
  import os
-+from contextvars import ContextVar
- from typing import Any, Optional
- from uuid import uuid4
- 
-@@ -39,6 +40,9 @@ from verl.workers.rollout.utils import update_prometheus_config
+@@ -47,4 +48,7 @@
  logger = logging.getLogger(__file__)
  logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
  
 +# One task per trajectory, including its retries and tool turns.
-+qw4_68_trace = ContextVar("qw4_68_trace", default=None)
++qw4_68_trace = contextvars.ContextVar("qw4_68_trace", default=None)
 +
  
- class LLMServerClient:
-     """
-@@ -158,6 +162,8 @@ class LLMServerClient:
+@@ -190,6 +194,8 @@ class LLMServerClient:
                  session_id=request_id,
                  **kwargs,
              )
