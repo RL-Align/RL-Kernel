@@ -1327,50 +1327,123 @@ def _present_backend(mapping: Any, dotted: str) -> tuple[bool, str]:
 GEMM_ROLES = frozenset({"gemm", "moe.experts", "moe.shared_expert"})
 
 
+def _collect_sequence_backends(execution: Any) -> str | None:
+    if not isinstance(execution, Mapping):
+        return None
+    sequences = execution.get("sequences")
+    if sequences is None:
+        return None
+    if not isinstance(sequences, (list, tuple)):
+        raise ValueError("provenance execution.sequences must be a list or tuple")
+    if len(sequences) == 0:
+        return None
+    found: list[str] = []
+    missing = False
+    for sequence in sequences:
+        if not isinstance(sequence, Mapping):
+            raise ValueError("provenance execution.sequences entries must be mappings")
+        operator = sequence.get("operator")
+        found_value = None
+        if isinstance(operator, Mapping) and operator.get("actual_backend") is not None:
+            raw = operator.get("actual_backend")
+            if not isinstance(raw, str) or not raw.strip():
+                raise ValueError("invalid sequence operator.actual_backend")
+            found_value = raw
+        if found_value is None:
+            missing = True
+        else:
+            found.append(found_value)
+    if not found:
+        return None
+    if missing:
+        raise ValueError(
+            "partial execution.sequences operator.actual_backend values are ambiguous"
+        )
+    if any(item != found[0] for item in found):
+        raise ValueError("conflicting execution.sequences operator.actual_backend values")
+    return found[0]
+
+
+def _validate_component_backend(value: str, path: str) -> None:
+    if placeholder_tokens_in(value) or is_reference_like(value):
+        raise ValueError(f"wrapper/component backend evidence at {path} is reference/placeholder")
+
+
 def extract_actual_backend(provenance: Mapping[str, Any], *, role: str) -> tuple[str, str]:
-    """Return (actual_backend, source_path) using the pinned role-aware precedence."""
+    """Return (actual_backend, source_path) using the pinned role-aware precedence.
+
+    Same-level actual-backend evidence must agree regardless of which higher-priority
+    field wins. ``execution.actual_backend`` is the sole wrapper-level field and may
+    differ from component evidence (for example vLLM FFN ``det_gemm_swiglu`` wrapping
+    ``det_gemm.sm90`` or packed attention wrapper vs per-sequence core), but wrapper
+    and component identities must be non-reference and non-placeholder.
+    """
     mapping = _require_mapping(provenance, "provenance")
 
+    direct: list[tuple[str, str]] = []
     present, value = _present_backend(mapping, "actual_backend")
     if present:
-        return value, "actual_backend"
-
+        direct.append(("actual_backend", value))
     present, value = _present_backend(mapping, "execution.operator.actual_backend")
     if present:
-        return value, "execution.operator.actual_backend"
-
+        direct.append(("execution.operator.actual_backend", value))
     execution = mapping.get("execution")
-    sequences = execution.get("sequences") if isinstance(execution, Mapping) else None
-    if sequences is not None:
-        if not isinstance(sequences, (list, tuple)):
-            raise ValueError("provenance execution.sequences must be a list or tuple")
-        if len(sequences) > 0:
-            found: list[str] = []
-            missing = False
-            for sequence in sequences:
-                if not isinstance(sequence, Mapping):
-                    raise ValueError("provenance execution.sequences entries must be mappings")
-                operator = sequence.get("operator")
-                found_value = None
-                if isinstance(operator, Mapping) and operator.get("actual_backend") is not None:
-                    raw = operator.get("actual_backend")
-                    if not isinstance(raw, str) or not raw.strip():
-                        raise ValueError("invalid sequence operator.actual_backend")
-                    found_value = raw
-                if found_value is None:
-                    missing = True
-                else:
-                    found.append(found_value)
-            if found:
-                if missing:
-                    raise ValueError(
-                        "partial execution.sequences operator.actual_backend values are ambiguous"
+    sequence_backend = _collect_sequence_backends(execution)
+    if sequence_backend is not None:
+        direct.append(("execution.sequences[*].operator.actual_backend", sequence_backend))
+    present, value = _present_backend(mapping, "operator.actual_backend")
+    if present:
+        direct.append(("operator.actual_backend", value))
+    present, capability_backend = _present_backend(mapping, "capability.backend_id")
+    if present:
+        direct.append(("capability.backend_id", capability_backend))
+    if len({item for _, item in direct}) > 1:
+        details = ", ".join(f"{path}={item!r}" for path, item in direct)
+        raise ValueError(f"conflicting actual backend evidence: {details}")
+
+    gemm_evidence: list[tuple[str, str]] = []
+    for path in ("execution.gemm_backend", "gemm_backend"):
+        present, value = _present_backend(mapping, path)
+        if present:
+            gemm_evidence.append((path, value))
+    if len({item for _, item in gemm_evidence}) > 1:
+        raise ValueError("conflicting gemm backend evidence")
+    present, wrapper_backend = _present_backend(mapping, "execution.actual_backend")
+    wrapper_path = "execution.actual_backend" if present else None
+
+    if direct and gemm_evidence:
+        if role in GEMM_ROLES and gemm_evidence[0][1] != direct[0][1]:
+            raise ValueError(
+                "gemm component backend disagrees with same-level actual backend evidence"
+            )
+        _validate_component_backend(gemm_evidence[0][1], gemm_evidence[0][0])
+    if wrapper_backend is not None:
+        _validate_component_backend(wrapper_backend, wrapper_path or "execution.actual_backend")
+
+    # Non-GEMM roles may expose a gemm component under a wrapper; it must still be
+    # non-reference/non-placeholder and consistent between aliases.
+    if gemm_evidence:
+        _validate_component_backend(gemm_evidence[0][1], gemm_evidence[0][0])
+
+    # Legacy compact attention provenance can carry a component backend list.
+    if isinstance(execution, Mapping):
+        operator = execution.get("operator")
+        if isinstance(operator, Mapping):
+            row_backends = operator.get("core_actual_backends")
+            if row_backends is not None:
+                if not isinstance(row_backends, (list, tuple)) or any(
+                    not isinstance(item, str) or not item.strip() for item in row_backends
+                ):
+                    raise ValueError("invalid core_actual_backends evidence")
+                if len(set(row_backends)) > 1:
+                    raise ValueError("conflicting core_actual_backends evidence")
+                if row_backends:
+                    _validate_component_backend(
+                        row_backends[0], "execution.operator.core_actual_backends"
                     )
-                if any(item != found[0] for item in found):
-                    raise ValueError(
-                        "conflicting execution.sequences operator.actual_backend values"
-                    )
-                return found[0], "execution.sequences[*].operator.actual_backend"
+
+    if direct:
+        return direct[0][1], direct[0][0]
 
     if role in GEMM_ROLES:
         ordered = (
@@ -1385,11 +1458,6 @@ def extract_actual_backend(provenance: Mapping[str, Any], *, role: str) -> tuple
             "gemm_backend",
         )
     for path in ordered:
-        present, value = _present_backend(mapping, path)
-        if present:
-            return value, path
-
-    for path in ("capability.backend_id",):
         present, value = _present_backend(mapping, path)
         if present:
             return value, path

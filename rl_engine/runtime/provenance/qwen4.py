@@ -4097,6 +4097,38 @@ def _validate_operator_entry(
                 f"{op_path}.auxiliary_evidence.{aux_key}",
                 "platform auxiliary evidence must equal topology platform",
             )
+        lowered_tail = tail.strip().lower()
+        lowered_value = aux_value.strip().lower()
+        if lowered_tail == "profile_only":
+            if lowered_value not in {"false", "0", "no", "off"}:
+                _add_issue(
+                    issues,
+                    OPERATOR_POLICY_MISMATCH,
+                    f"{op_path}.auxiliary_evidence.{aux_key}",
+                    "profile_only auxiliary evidence is not real execution evidence",
+                )
+        elif lowered_tail in {"production_ready", "reference_only"}:
+            if lowered_value not in {"true", "false"}:
+                _add_issue(
+                    issues,
+                    OPERATOR_POLICY_INVALID,
+                    f"{op_path}.auxiliary_evidence.{aux_key}",
+                    "source production/reference flag auxiliary evidence must be true/false",
+                )
+            elif lowered_tail == "production_ready" and lowered_value == "false":
+                _add_issue(
+                    issues,
+                    OPERATOR_NOT_PRODUCTION_READY,
+                    f"{op_path}.auxiliary_evidence.{aux_key}",
+                    "source provenance reports production_ready=false",
+                )
+            elif lowered_tail == "reference_only" and lowered_value == "true":
+                _add_issue(
+                    issues,
+                    OPERATOR_REFERENCE_ONLY,
+                    f"{op_path}.auxiliary_evidence.{aux_key}",
+                    "source provenance reports reference_only=true",
+                )
     platform_source = aux.get("operator_readback.platform_source")
     if platform_source is not None:
         if platform_source not in {
@@ -4832,6 +4864,72 @@ def _resolve_accumulator(value: Any, role: str) -> str | None:
     return normalized
 
 
+def _flag_false_like(value: Any) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, bool):
+        return not value
+    if isinstance(value, str):
+        text = value.strip().lower()
+        return text == "" or text in {"false", "0", "no", "off"}
+    if isinstance(value, (int, float)):
+        return value == 0
+    if isinstance(value, (list, tuple, Mapping)):
+        return len(value) == 0
+    return False
+
+
+def _contains_profile_only_evidence(value: Any) -> bool:
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            if isinstance(key, str) and key.strip().lower() == "profile_only":
+                if not _flag_false_like(item):
+                    return True
+            if _contains_profile_only_evidence(item):
+                return True
+        return False
+    if isinstance(value, (list, tuple)):
+        return any(_contains_profile_only_evidence(item) for item in value)
+    return False
+
+
+def _extract_provenance_flags(
+    provenance: Mapping[str, Any],
+) -> tuple[bool | None, bool | None]:
+    production_values: set[bool] = set()
+    reference_values: set[bool] = set()
+
+    def visit(value: Any) -> None:
+        if isinstance(value, Mapping):
+            for key, item in value.items():
+                if isinstance(key, str):
+                    normalized = key.strip().lower()
+                    if normalized in {"production_ready", "reference_only"} and not isinstance(
+                        item, Mapping
+                    ):
+                        if not isinstance(item, bool):
+                            raise ValueError(
+                                f"source provenance {normalized} must be bool, got {item!r}"
+                            )
+                        if normalized == "production_ready":
+                            production_values.add(item)
+                        else:
+                            reference_values.add(item)
+                visit(item)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                visit(item)
+
+    visit(provenance)
+    if len(production_values) > 1:
+        raise ValueError("conflicting source provenance production_ready evidence")
+    if len(reference_values) > 1:
+        raise ValueError("conflicting source provenance reference_only evidence")
+    production = next(iter(production_values)) if production_values else None
+    reference = next(iter(reference_values)) if reference_values else None
+    return production, reference
+
+
 def _resolve_flags(
     actual_backend: str,
     kernel_id: str,
@@ -4841,9 +4939,14 @@ def _resolve_flags(
     *,
     capability_kind: str | None = None,
     reference_fields: Iterable[str] = (),
+    source_flags: tuple[bool | None, bool | None] = (None, None),
 ) -> tuple[bool, bool]:
     ref_fields = [actual_backend, kernel_id, schedule_id, *reference_fields]
     ref_like = any(isinstance(field, str) and is_reference_like(field) for field in ref_fields)
+    if production_ready is not None and not isinstance(production_ready, bool):
+        raise ValueError("production_ready must be bool or None")
+    if reference_only is not None and not isinstance(reference_only, bool):
+        raise ValueError("reference_only must be bool or None")
     if capability_kind is not None:
         if capability_kind not in {"production", "reference", "deterministic"}:
             raise ValueError(f"invalid capability implementation_kind: {capability_kind!r}")
@@ -4855,22 +4958,35 @@ def _resolve_flags(
             base = (False, True)
         else:
             base = (False, True) if ref_like else (False, False)
-        if production_ready is not None and bool(production_ready) != base[0]:
+        if production_ready is not None and production_ready != base[0]:
             raise ValueError("explicit production_ready contradicts capability flags")
-        if reference_only is not None and bool(reference_only) != base[1]:
+        if reference_only is not None and reference_only != base[1]:
             raise ValueError("explicit reference_only contradicts capability flags")
-        return base
-    if ref_like:
+        result = base
+    elif ref_like:
         if production_ready is True or reference_only is False:
             raise ValueError("reference-like identity contradicts explicit production flags")
-        return (False, True)
-    if production_ready is None or reference_only is None:
-        raise ValueError(
-            "production_ready and reference_only are required without capability evidence"
-        )
-    if not isinstance(production_ready, bool) or not isinstance(reference_only, bool):
-        raise ValueError("production_ready and reference_only must be bool")
-    return (production_ready, reference_only)
+        result = (False, True)
+    else:
+        if production_ready is None or reference_only is None:
+            raise ValueError(
+                "production_ready and reference_only are required without capability evidence"
+            )
+        if not isinstance(production_ready, bool) or not isinstance(reference_only, bool):
+            raise ValueError("production_ready and reference_only must be bool")
+        result = (production_ready, reference_only)
+    source_production, source_reference = source_flags
+    if source_production is not None:
+        if production_ready is not None and production_ready != source_production:
+            raise ValueError("explicit production_ready contradicts source provenance flags")
+        if result[0] != source_production:
+            raise ValueError("source provenance production_ready contradicts entry flags")
+    if source_reference is not None:
+        if reference_only is not None and reference_only != source_reference:
+            raise ValueError("explicit reference_only contradicts source provenance flags")
+        if result[1] != source_reference:
+            raise ValueError("source provenance reference_only contradicts entry flags")
+    return result
 
 
 def _is_standard_attention_id(value: Any) -> bool:
@@ -5440,6 +5556,8 @@ def operator_backend_from_dispatch_provenance(
     operator_key: str | None = None,
 ) -> OperatorReadbackRecord:
     prov = _require_mapping(provenance, "provenance")
+    if _contains_profile_only_evidence(prov):
+        raise ValueError("profile_only provenance is not real execution evidence")
     key = _validate_adapter_scope(role, layer_scope, phase_scope, callsite_scope, operator_key)
     if not isinstance(platform, str) or platform not in PLATFORMS:
         raise ValueError(f"invalid platform: {platform!r}")
@@ -5498,6 +5616,7 @@ def operator_backend_from_dispatch_provenance(
         production_ready,
         reference_only,
         capability_kind=cap_kind,
+        source_flags=_extract_provenance_flags(prov),
     )
     nested_fb, nested_reasons = scan_fallback(prov)
     prior_rejections: list[str] = []
@@ -5656,6 +5775,8 @@ def operator_backend_from_operator_readback(
         if not isinstance(value, str) or not value.strip():
             raise ValueError(f"operator readback {attr} must be a non-empty string")
     prov = _require_mapping(readback.provenance, "readback.provenance")
+    if _contains_profile_only_evidence(prov):
+        raise ValueError("profile_only provenance is not real execution evidence")
     if not isinstance(kernel_id, str) or not kernel_id.strip():
         raise ValueError("kernel_id must be a non-empty string")
     if not isinstance(schedule_id, str) or not schedule_id.strip():
@@ -5712,6 +5833,7 @@ def operator_backend_from_operator_readback(
         production_ready,
         reference_only,
         reference_fields=(),
+        source_flags=_extract_provenance_flags(prov),
     )
     flat = flatten_provenance(
         prov, source="operator_readback", prefix="operator_readback.provenance"

@@ -3231,3 +3231,252 @@ def test_review39_p2_metadata_flag_and_plural_fallback(fixture_prov):
     )
     assert record.entry.fallback is True
     assert "backend failed" in record.entry.fallback_reasons
+
+
+def test_review39_p1_2_backend_and_flag_conflicts(fixture_catalog, fixture_prov):
+    base = fixture_prov.operators["gemm"]
+    dispatch_kwargs = dict(
+        role="gemm",
+        layer_scope="all_layers",
+        phase_scope="all",
+        platform="cuda",
+        kernel_id=base.kernel_id,
+        schedule_id=base.schedule_id,
+        accumulator_dtype="float32",
+        split_policy=_disabled_split(),
+        provenance_source="registry",
+    )
+    good_payload = {
+        "requested_backend": "auto",
+        "actual_backend": base.actual_backend,
+        "platform": "cuda",
+        "fallback": False,
+        "capability": {
+            "backend_id": base.actual_backend,
+            "implementation_kind": "production",
+        },
+        "contract": {},
+    }
+    good_record = q4.operator_backend_from_dispatch_provenance(good_payload, **dispatch_kwargs)
+    assert good_record.entry.actual_backend == base.actual_backend
+
+    # Top-level qualified backend cannot hide a conflicting nested operator backend.
+    with pytest.raises(ValueError):
+        q4.operator_backend_from_dispatch_provenance(
+            {
+                **good_payload,
+                "execution": {"operator": {"actual_backend": "torch.reference"}},
+            },
+            **dispatch_kwargs,
+        )
+    # Packed sequence consistency is checked even when a higher path exists.
+    with pytest.raises(ValueError):
+        q4.operator_backend_from_dispatch_provenance(
+            {
+                **good_payload,
+                "execution": {
+                    "sequences": [
+                        {"operator": {"actual_backend": "core.a.v1"}},
+                        {"operator": {"actual_backend": "core.b.v1"}},
+                    ]
+                },
+            },
+            **dispatch_kwargs,
+        )
+    with pytest.raises(ValueError):
+        q4.operator_backend_from_dispatch_provenance(
+            {
+                **good_payload,
+                "execution": {
+                    "sequences": [
+                        {"operator": {"actual_backend": base.actual_backend}},
+                        {"operator": {}},
+                    ]
+                },
+            },
+            **dispatch_kwargs,
+        )
+
+    # Source production/reference flags cannot be overridden by explicit arguments.
+    flagged_payload = {
+        **good_payload,
+        "execution": {
+            "operator": {
+                "actual_backend": base.actual_backend,
+                "production_ready": False,
+                "reference_only": True,
+            }
+        },
+    }
+    with pytest.raises(ValueError):
+        q4.operator_backend_from_dispatch_provenance(
+            flagged_payload,
+            **dispatch_kwargs,
+            production_ready=True,
+            reference_only=False,
+        )
+    flagged_no_cap = {k: v for k, v in flagged_payload.items() if k != "capability"}
+    with pytest.raises(ValueError):
+        q4.operator_backend_from_dispatch_provenance(
+            flagged_no_cap,
+            **dispatch_kwargs,
+            production_ready=True,
+            reference_only=False,
+        )
+    # profile_only source is never real execution evidence.
+    with pytest.raises(ValueError):
+        q4.operator_backend_from_dispatch_provenance(
+            {
+                **good_payload,
+                "execution": {"profile_only": True, "actual_backend": base.actual_backend},
+            },
+            **dispatch_kwargs,
+        )
+
+    # Wrapper and component backends may legally differ when both are qualified
+    # non-reference identities; the component is selected for the GEMM role.
+    wrapper_payload = {
+        "requested_backend": "auto",
+        "interface": "vllm.qwen3.mlp.forward",
+        "fallback": False,
+        "execution": {
+            "actual_backend": "rlkernel.cuda.det_gemm_swiglu",
+            "gemm_backend": base.actual_backend,
+            "runtime_platform": "cuda",
+        },
+    }
+    wrapper_kwargs = dict(dispatch_kwargs)
+    wrapper_kwargs["provenance_source"] = "vllm"
+    wrapper_record = q4.operator_backend_from_dispatch_provenance(
+        wrapper_payload,
+        **wrapper_kwargs,
+        production_ready=True,
+        reference_only=False,
+    )
+    assert wrapper_record.entry.actual_backend == base.actual_backend
+    assert wrapper_record.entry.auxiliary_evidence["vllm.execution.actual_backend"] == (
+        "rlkernel.cuda.det_gemm_swiglu"
+    )
+    wrapper_verdict = q4.validate_qwen4_runtime_provenance(
+        _set_entry(fixture_prov, wrapper_record.operator_key, wrapper_record.entry),
+        allow_metadata_only=True,
+    )
+    assert wrapper_verdict.passed, wrapper_verdict.issues
+
+    # OperatorReadback adapter applies the same backend/flag/profile checks.
+    def make_readback(prov):
+        return SimpleNamespace(
+            framework="vime",
+            target="training",
+            module="m",
+            case_id="c",
+            implementation="rl_kernel",
+            backend_id=base.actual_backend,
+            call_count=1,
+            execution_mode="eager",
+            provenance=prov,
+        )
+
+    readback_kwargs = dict(
+        role="gemm",
+        layer_scope="all_layers",
+        phase_scope="all",
+        platform="cuda",
+        kernel_id=base.kernel_id,
+        schedule_id=base.schedule_id,
+        accumulator_dtype="float32",
+        split_policy=_disabled_split(),
+        requested_backend=base.actual_backend,
+    )
+    with pytest.raises(ValueError):
+        q4.operator_backend_from_operator_readback(
+            make_readback(
+                {
+                    "platform": "cuda",
+                    "actual_backend": base.actual_backend,
+                    "execution": {"operator": {"actual_backend": "torch.reference"}},
+                    "fallback": False,
+                }
+            ),
+            **readback_kwargs,
+            production_ready=True,
+            reference_only=False,
+        )
+    with pytest.raises(ValueError):
+        q4.operator_backend_from_operator_readback(
+            make_readback(
+                {
+                    "platform": "cuda",
+                    "actual_backend": base.actual_backend,
+                    "execution": {
+                        "sequences": [
+                            {"operator": {"actual_backend": "a.v1"}},
+                            {"operator": {"actual_backend": "b.v1"}},
+                        ]
+                    },
+                    "fallback": False,
+                }
+            ),
+            **readback_kwargs,
+            production_ready=True,
+            reference_only=False,
+        )
+    with pytest.raises(ValueError):
+        q4.operator_backend_from_operator_readback(
+            make_readback(
+                {
+                    "platform": "cuda",
+                    "execution": {
+                        "actual_backend": base.actual_backend,
+                        "production_ready": False,
+                        "reference_only": True,
+                    },
+                    "fallback": False,
+                }
+            ),
+            **readback_kwargs,
+            production_ready=True,
+            reference_only=False,
+        )
+    with pytest.raises(ValueError):
+        q4.operator_backend_from_operator_readback(
+            make_readback(
+                {
+                    "platform": "cuda",
+                    "execution": {
+                        "profile_only": True,
+                        "actual_backend": base.actual_backend,
+                    },
+                    "fallback": False,
+                }
+            ),
+            **readback_kwargs,
+            production_ready=True,
+            reference_only=False,
+        )
+
+    # Serialized records preserve fail-closed source flag/profile evidence.
+    for aux_key, aux_value, code in (
+        (
+            "operator_readback.provenance.execution.production_ready",
+            "false",
+            q4.OPERATOR_NOT_PRODUCTION_READY,
+        ),
+        (
+            "operator_readback.provenance.execution.reference_only",
+            "true",
+            q4.OPERATOR_REFERENCE_ONLY,
+        ),
+        (
+            "dispatch.execution.profile_only",
+            "true",
+            q4.OPERATOR_POLICY_MISMATCH,
+        ),
+    ):
+        aux = dict(base.auxiliary_evidence)
+        aux[aux_key] = aux_value
+        verdict = q4.validate_qwen4_runtime_provenance(
+            _set_entry(fixture_prov, "gemm", replace(base, auxiliary_evidence=aux)),
+            allow_metadata_only=True,
+        )
+        assert code in _codes(verdict)

@@ -380,6 +380,70 @@ def test_fallback_scan_and_backend_extraction():
         rb.extract_actual_backend(conflict, role="qsa.attention.decode")
 
 
+def test_extract_actual_backend_conflicts_and_wrapper_relation():
+    top = {
+        "actual_backend": "rlkernel.cuda.core.v1",
+        "execution": {"operator": {"actual_backend": "torch.reference"}},
+    }
+    with pytest.raises(ValueError):
+        rb.extract_actual_backend(top, role="qsa.attention.decode")
+
+    sequence_conflict = {
+        "actual_backend": "rlkernel.cuda.core.v1",
+        "execution": {
+            "sequences": [
+                {"operator": {"actual_backend": "core.a.v1"}},
+                {"operator": {"actual_backend": "core.b.v1"}},
+            ]
+        },
+    }
+    with pytest.raises(ValueError):
+        rb.extract_actual_backend(sequence_conflict, role="qsa.attention.decode")
+
+    sequence_reference = {
+        "actual_backend": "rlkernel.cuda.core.v1",
+        "execution": {"sequences": [{"operator": {"actual_backend": "torch.reference"}}]},
+    }
+    with pytest.raises(ValueError):
+        rb.extract_actual_backend(sequence_reference, role="qsa.attention.decode")
+
+    capability_conflict = {
+        "actual_backend": "rlkernel.cuda.core.v1",
+        "capability": {"backend_id": "rlkernel.cuda.other.v1"},
+    }
+    with pytest.raises(ValueError):
+        rb.extract_actual_backend(capability_conflict, role="gemm")
+
+    wrapper_reference = {
+        "execution": {
+            "actual_backend": "torch.reference",
+            "operator": {"actual_backend": "rlkernel.cuda.core.v1"},
+        }
+    }
+    with pytest.raises(ValueError):
+        rb.extract_actual_backend(wrapper_reference, role="qsa.attention.decode")
+
+    consistent = {
+        "actual_backend": "rlkernel.cuda.core.v1",
+        "capability": {"backend_id": "rlkernel.cuda.core.v1"},
+        "execution": {"operator": {"actual_backend": "rlkernel.cuda.core.v1"}},
+    }
+    assert rb.extract_actual_backend(consistent, role="qsa.attention.decode") == (
+        "rlkernel.cuda.core.v1",
+        "actual_backend",
+    )
+    wrapper_ok = {
+        "execution": {
+            "actual_backend": "rlkernel.cuda.attention.wrapper.v1",
+            "operator": {"actual_backend": "rlkernel.cuda.attention.core.v1"},
+        }
+    }
+    assert rb.extract_actual_backend(wrapper_ok, role="qsa.attention.decode") == (
+        "rlkernel.cuda.attention.core.v1",
+        "execution.operator.actual_backend",
+    )
+
+
 def test_fallback_scan_plural_nested_and_merge():
     assert rb.scan_fallback({"fallback_reasons": ["backend failed"]}) == (
         True,
