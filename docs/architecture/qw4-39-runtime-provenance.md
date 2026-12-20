@@ -154,9 +154,12 @@ Default probe failure is never silently converted into a single-rank sentinel: i
 `ValueError` instead of setting `distributed_initialized=False`/`world_size=1, rank=0`.
 Strict cross-checks actual execution topology evidence in operator `auxiliary_evidence`:
 aux keys whose dotted tail is `<axis>_world_size` or `<axis>_rank` for axes
-`fsdp/ep/sp/ple/tp/cp/dp` must equal the corresponding topology axis size/rank, malformed
-integer evidence fails closed, and `dispatch.pcp_cp_world_size`/`dispatch.pcp_cp_rank` must
-equal topology `groups["cp"]` (`TOPOLOGY_MEMBERSHIP`). Requested/configured topology fields
+`fsdp/ep/sp/ple/tp/cp/dp` must equal the corresponding topology axis size/rank; common
+aliases (`tensor_parallel_size`/`context_parallel_size` etc.) and bare `world_size`/`rank`
+under row-ownership (`token_row_ownership`/`cp_row_ownership` -> CP axis) or
+`topology`/`execution`/source-top-level (-> global topology world/rank) are also checked;
+malformed integer evidence fails closed, and `dispatch.pcp_cp_world_size`/`dispatch.pcp_cp_rank`
+must equal topology `groups["cp"]` (`TOPOLOGY_MEMBERSHIP`). Requested/configured topology fields
 (path segments such as `request`, `requested`, `config`, `contract`, `sharding`, `spec`,
 `plan`, or explicit `requested_*` key names) are explicitly not compared to actual topology,
 so configuration values are distinguished from recorded live execution evidence.
@@ -614,9 +617,11 @@ every entry (QSA domain/producer/fixed attention evidence/`qsa.kv_quant.kind`,
 all phase-attestation rules (including PCP completeness/metadata) before any
 selector-dependent aux key is dropped. PCP aux keys are rejected in aggregation because
 dropping them would erase topology/phase evidence; malformed phase markers, missing
-per-entry required aux keys, or illegal fallback reasons raise `ValueError` instead of
-being filled from another entry or discarded. Consequently a strict failure present in a
-raw input entry cannot disappear through a legal aggregation.
+per-entry required aux keys, requested-backend policy aux (for example
+`requested_backend="rl_kernel"` requires `operator_readback.implementation="rl_kernel"`),
+or illegal fallback reasons raise `ValueError` instead of being filled from another entry
+or discarded. Consequently a strict failure present in a raw input entry cannot disappear
+through a legal aggregation.
 
 Entry fields: `requested_backend`, `actual_backend`, `platform`, `kernel_id`, `schedule_id`,
 `accumulator_dtype`, `quant_scale_rounding_id`, `split_policy`, `fallback`, `fallback_reasons`,
@@ -913,12 +918,17 @@ Split policy (`SplitPolicyReadback`: `split_kind`, `requested_mode`, `requested_
   cross-checked field-by-field (mode, size, count, boundaries, merge order, downcast,
   backend, source, fallback and fallback reason) against explicit `split_policy`; an
   active plan vs disabled policy conflict (or vice versa) raises `ValueError`, active
-  evidence missing required fields fails closed, multi-plan lists and plan-set evidence
+  evidence missing required fields fails closed (active plans require boundary evidence —
+  structured boundaries or flattened boundary digest — so count-only active plans cannot
+  bypass reconciliation), multi-plan lists and plan-set evidence
   (`actual_split_kv_plan_set`/`split_kv_runtime_plan_set`/`split_kv_plan_set`) raise
   `ValueError`, and a single consistent active plan backend synthesizes missing
   `split.plan_backend`. Validated single-plan list hashes are omitted from flattened aux
-  (unverified plan-list/plan-set aux keys fail strict). Serialized entries re-derive plan
-  evidence from flattened aux fields and `actual_split_boundaries_sha256`, compare against
+  (unverified plan-list/plan-set aux keys fail strict). Requested-only
+  `requested_split_kv_*` aux fields accompanying no actual plan field are treated as
+  requested configuration and ignored rather than misclassified as an incomplete actual
+  plan. Serialized entries re-derive plan evidence from flattened aux fields and
+  `actual_split_boundaries_sha256`, compare against
   the structured split policy, and emit `OPERATOR_SPLIT_KIND_MISMATCH`/
   `OPERATOR_SPLIT_MISMATCH`/`OPERATOR_SPLIT_BOUNDARIES` on any conflict; a caller-declared
   disabled policy can no longer hide actual active split execution evidence.
@@ -1147,7 +1157,7 @@ a scope outside the role's catalog scope raises. Field sourcing is explicit per 
     (`OPERATOR_NOT_PRODUCTION_READY`/`OPERATOR_REFERENCE_ONLY`), and contradictory
     flattened actual backend aux evidence (`OPERATOR_REFERENCE_ONLY`/
     `OPERATOR_POLICY_MISMATCH`/`OPERATOR_PLACEHOLDER`) while allowing a non-reference
-    `execution.actual_backend` wrapper to differ.`kernel_id`/`schedule_id` remain
+    `execution.actual_backend` wrapper to differ. `kernel_id`/`schedule_id` remain
     explicit required args; platform explicit cross-checked against top-level `platform`/
     `runtime_platform` and nested `execution.runtime_platform`; requested explicit or
     recorded provenance `requested_backend` (never overwritten). Target extraction paths
@@ -1169,9 +1179,10 @@ a scope outside the role's catalog scope raises. Field sourcing is explicit per 
     (token `reasons`) are recognized as reason keys. Values under fallback-like keys:
     boolean/string truthy (`true/1/yes/on`) or non-empty value under a
     `fallback_reason(s)` key sets fallback true and collects reason strings; nested
-    list/tuple reason entries are traversed recursively, and reasons from multiple sources
-    are merged, deduplicated, and sorted; false/0/no/off, None, empty string, and empty
-    list are ignored (empty reason lists are omitted on flatten). Any other non-empty value under a
+    list/tuple reason entries are traversed recursively (mapping elements collect nested
+    reason/message/error/detail/cause values or otherwise canonical JSON), and reasons from
+    multiple sources are merged, deduplicated, and sorted; false/0/no/off, None, empty
+    string, and empty list are ignored (empty reason lists are omitted on flatten). Any other non-empty value under a
     generic fallback-like key also sets fallback true (fail closed). A non-empty explicit
     `fallback_reason` sets fallback true and contributes its reason even when the nested scan
     found no fallback (empty/whitespace explicit reason raises `ValueError`); reasons are

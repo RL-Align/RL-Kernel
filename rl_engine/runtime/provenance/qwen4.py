@@ -3261,7 +3261,9 @@ def _validate_split_plan_mapping(mapping: Mapping[str, Any], path: str) -> dict[
                 raise ValueError(f"{path}.{source_key} must be a non-empty string")
             else:
                 plan[canonical] = raw
-    _validate_normalized_split_plan(plan, path)
+    _validate_normalized_split_plan(
+        plan, path, has_boundary_evidence="actual_split_boundaries" in mapping
+    )
     return plan
 
 
@@ -3314,8 +3316,10 @@ def _validate_normalized_split_plan(
         raise ValueError(f"{path} non-fallback split plan must have fallback_reason None")
     if plan.get("downcast_at") not in (None, "final_write"):
         raise ValueError(f"{path} split plan downcast_at must be final_write")
-    if has_boundary_evidence is False and actual_mode != "disabled" and "splits" not in plan:
-        raise ValueError(f"{path} active split plan evidence lacks boundaries and count")
+    if has_boundary_evidence is None:
+        has_boundary_evidence = boundaries is not None
+    if actual_mode != "disabled" and not has_boundary_evidence:
+        raise ValueError(f"{path} active split plan evidence requires boundaries")
 
 
 def _extract_source_split_plans(provenance: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -3430,9 +3434,7 @@ def _split_plan_conflicts(
                     )
                 )
         elif boundary_hash is not None and split_policy.boundaries is not None:
-            expected_hash = sha256_hex(
-                [[start, end] for start, end in split_policy.boundaries]
-            )
+            expected_hash = sha256_hex([[start, end] for start, end in split_policy.boundaries])
             if boundary_hash != expected_hash:
                 conflicts.append(
                     (
@@ -3446,6 +3448,19 @@ def _split_plan_conflicts(
                         "source split plan boundary digest conflicts with split_policy",
                     )
                 )
+        else:
+            conflicts.append(
+                (
+                    OPERATOR_SPLIT_BOUNDARIES,
+                    "active split plan evidence is missing boundary evidence",
+                )
+            )
+            conflicts.append(
+                (
+                    OPERATOR_SPLIT_MISMATCH,
+                    "active split plan evidence is missing boundary evidence",
+                )
+            )
         for required in (
             "merge_order",
             "downcast_at",
@@ -3536,16 +3551,30 @@ def _parse_aux_int(value: str, key: str) -> int:
     return int(value)
 
 
+_AUX_REQUESTED_SPLIT_CANONICALS = frozenset({"requested_mode", "requested_split_size"})
+
+
 def _extract_aux_split_plan_evidence(
     aux: Mapping[str, str],
 ) -> tuple[dict[str, Any] | None, str | None, list[str]]:
     problems: list[str] = []
     plan: dict[str, Any] = {}
     boundary_hashes: list[str] = []
+    has_actual_evidence = False
+    for key in aux:
+        tail = key.rsplit(".", 1)[-1]
+        if tail == "actual_split_boundaries_sha256":
+            has_actual_evidence = True
+        elif tail in _SPLIT_PLAN_FIELD_MAP:
+            canonical = _SPLIT_PLAN_FIELD_MAP[tail]
+            if canonical not in _AUX_REQUESTED_SPLIT_CANONICALS:
+                has_actual_evidence = True
     for key, value in sorted(aux.items()):
         tail = key.rsplit(".", 1)[-1]
         if tail in _SPLIT_PLAN_FIELD_MAP:
             canonical = _SPLIT_PLAN_FIELD_MAP[tail]
+            if not has_actual_evidence and canonical in _AUX_REQUESTED_SPLIT_CANONICALS:
+                continue
             try:
                 if canonical in {"requested_mode", "actual_mode"}:
                     if value not in SPLIT_MODES:
@@ -3617,18 +3646,19 @@ def _extract_aux_split_plan_evidence(
         not isinstance(boundary_hash, str) or _HEX64_RE.fullmatch(boundary_hash) is None
     ):
         problems.append("auxiliary split boundary digest must be 64 lowercase hex characters")
+    if not has_actual_evidence:
+        if problems:
+            return None, None, problems
+        return None, None, []
     if plan:
         try:
             _validate_normalized_split_plan(
                 plan,
                 "auxiliary_evidence",
-                has_boundary_evidence=boundary_hash is not None,
+                has_boundary_evidence=boundary_hash is not None or "boundaries" in plan,
             )
         except ValueError as exc:
             problems.append(str(exc))
-        if plan.get("actual_mode") != "disabled" and "boundaries" not in plan:
-            if boundary_hash is None and "splits" not in plan:
-                problems.append("active split plan evidence lacks boundaries and count")
     elif boundary_hash is not None:
         problems.append("split boundary digest present without split plan mode evidence")
     if not plan and not boundary_hash and not problems:
@@ -4613,6 +4643,15 @@ def _validate_entry_phase_rules(
 
 
 _TOPOLOGY_AUX_RE = re.compile(r"^(fsdp|ep|sp|ple|tp|cp|dp)_(world_size|rank)$")
+_TOPOLOGY_AUX_ALIASES: dict[str, tuple[str, str]] = {
+    "tensor_parallel_size": ("tp", "world_size"),
+    "context_parallel_size": ("cp", "world_size"),
+    "tensor_parallel_rank": ("tp", "rank"),
+    "context_parallel_rank": ("cp", "rank"),
+    "data_parallel_size": ("dp", "world_size"),
+    "expert_parallel_size": ("ep", "world_size"),
+    "sequence_parallel_size": ("sp", "world_size"),
+}
 _TOPOLOGY_REQUESTED_SEGMENTS = frozenset(
     {
         "request",
@@ -4640,6 +4679,27 @@ def _topology_segment_is_requested(segment: str) -> bool:
     )
 
 
+def _topology_aux_target(tail: str, segments: list[str]) -> tuple[str | None, str] | None:
+    match = _TOPOLOGY_AUX_RE.fullmatch(tail)
+    if match is not None:
+        return match.group(1), match.group(2)
+    if tail in _TOPOLOGY_AUX_ALIASES:
+        return _TOPOLOGY_AUX_ALIASES[tail]
+    if tail in {"world_size", "rank"}:
+        if any(segment in {"token_row_ownership", "cp_row_ownership"} for segment in segments):
+            return "cp", tail
+        if any(segment in {"topology", "execution"} for segment in segments):
+            return None, tail
+        if len(segments) == 1 and segments[0] in {
+            "registry",
+            "vllm",
+            "megatron",
+            "vime",
+        }:
+            return None, tail
+    return None
+
+
 def _validate_aux_topology_evidence(
     entry: Qwen4OperatorEntry,
     *,
@@ -4649,10 +4709,10 @@ def _validate_aux_topology_evidence(
 ) -> None:
     for aux_key, aux_value in sorted(entry.auxiliary_evidence.items()):
         tail = aux_key.rsplit(".", 1)[-1]
-        match = _TOPOLOGY_AUX_RE.fullmatch(tail)
-        if match is None:
-            continue
         segments = [segment.strip().lower() for segment in aux_key.split(".")[:-1]]
+        target = _topology_aux_target(tail, segments)
+        if target is None:
+            continue
         if any(_topology_segment_is_requested(segment) for segment in segments):
             continue
         path = f"{op_path}.auxiliary_evidence.{aux_key}"
@@ -4665,17 +4725,19 @@ def _validate_aux_topology_evidence(
             )
             continue
         value = int(aux_value.strip())
-        axis = match.group(1)
-        kind = match.group(2)
-        item = topology.groups[axis]
-        expected = item.size if kind == "world_size" else item.rank
+        axis, kind = target
+        if axis is None:
+            expected = topology.world_size if kind == "world_size" else topology.rank
+        else:
+            item = topology.groups[axis]
+            expected = item.size if kind == "world_size" else item.rank
         if value != expected:
             _add_issue(
                 issues,
                 TOPOLOGY_MEMBERSHIP,
                 path,
-                f"execution topology evidence {axis} {kind}={value} conflicts with "
-                f"topology axis value {expected}",
+                f"execution topology evidence {axis or 'global'} {kind}={value} "
+                f"conflicts with topology axis value {expected}",
             )
     aux = entry.auxiliary_evidence
     world_raw = aux.get("dispatch.pcp_cp_world_size")
@@ -4689,9 +4751,7 @@ def _validate_aux_topology_evidence(
         world = int(world_raw)
         rank = int(rank_raw)
         cp_axis = topology.groups["cp"]
-        if world > 0 and 0 <= rank < world and (
-            world != cp_axis.size or rank != cp_axis.rank
-        ):
+        if world > 0 and 0 <= rank < world and (world != cp_axis.size or rank != cp_axis.rank):
             _add_issue(
                 issues,
                 TOPOLOGY_MEMBERSHIP,
@@ -4710,21 +4770,40 @@ def _validate_aux_actual_backend_evidence(
     for aux_key, aux_value in sorted(entry.auxiliary_evidence.items()):
         if "semantic_instance" in aux_key:
             continue
-        tail = aux_key.rsplit(".", 1)[-1]
-        kind: str | None = None
         if aux_key == "operator_readback.backend_id":
             continue
+        segments = aux_key.split(".")
+        tail = segments[-1]
+        kind: str | None = None
         if tail == "actual_backend":
-            kind = (
-                "wrapper"
-                if aux_key.endswith("execution.actual_backend")
-                and not aux_key.endswith("operator.actual_backend")
-                else "direct"
-            )
+            if len(segments) >= 2 and segments[-2] == "execution":
+                kind = "wrapper"
+            elif len(segments) >= 2 and segments[-2] == "operator":
+                kind = "direct"
+            elif len(segments) == 2 and segments[0] in {
+                "registry",
+                "vllm",
+                "megatron",
+                "vime",
+                "operator_readback",
+            }:
+                kind = "direct"
+            elif aux_key == "operator_readback.provenance.actual_backend":
+                kind = "direct"
         elif tail == "gemm_backend":
             kind = "gemm"
         elif tail == "backend_id":
-            kind = "direct"
+            if len(segments) >= 2 and segments[-2] == "capability":
+                kind = "direct"
+            elif len(segments) == 2 and segments[0] in {
+                "registry",
+                "vllm",
+                "megatron",
+                "vime",
+            }:
+                kind = "direct"
+            elif aux_key in {"backend_id", "operator_readback.provenance.backend_id"}:
+                kind = "direct"
         if kind is None:
             continue
         path = f"{op_path}.auxiliary_evidence.{aux_key}"
@@ -6672,9 +6751,7 @@ def operator_backend_from_operator_readback(
         accumulator_dtype=acc,
         role=role,
     )
-    _extract_phase_attestation(
-        prov, phase_scope=phase_scope, require_phase_marker=False
-    )
+    _extract_phase_attestation(prov, phase_scope=phase_scope, require_phase_marker=False)
     platform_source, helper_injected = _reconcile_operator_readback_platform(prov, platform)
     provenance_target = _extract_dispatch_target(prov, None)
     if provenance_target is not None and provenance_target != readback.target:
@@ -7399,24 +7476,43 @@ def _aggregate_entry_problems(role: str, entry: Qwen4OperatorEntry) -> list[str]
     if not split.fallback and split.fallback_reasons:
         problems.append("split fallback_reasons present while split fallback is false")
     if split.fallback and (
-        not entry.fallback
-        or not set(split.fallback_reasons).issubset(set(entry.fallback_reasons))
+        not entry.fallback or not set(split.fallback_reasons).issubset(set(entry.fallback_reasons))
     ):
         problems.append("split fallback invariants are not propagated to entry fallback")
     if _aux_has_fallback(aux) and not entry.fallback:
         problems.append("auxiliary fallback evidence present while entry fallback is false")
     if any(key.startswith("dispatch.pcp_") for key in aux):
         problems.append("PCP topology/phase evidence cannot be aggregated and dropped")
+    requested = entry.requested_backend
+    if requested != entry.actual_backend:
+        low_requested = requested.strip().lower()
+        if low_requested in {"auto", "production"}:
+            if not (entry.production_ready and not entry.reference_only):
+                problems.append(
+                    "requested_backend policy requires production-ready reference-free entry"
+                )
+        elif low_requested == "rl_kernel":
+            if aux.get("operator_readback.implementation") != "rl_kernel":
+                problems.append(
+                    "requested_backend rl_kernel requires operator_readback.implementation"
+                )
+        elif (
+            not requested.strip()
+            or placeholder_tokens_in(requested)
+            or is_reference_like(requested)
+            or low_requested in {"reference", "deterministic"}
+        ):
+            problems.append("requested_backend is placeholder/reference/invalid")
+        elif not entry.fallback:
+            problems.append("requested_backend disagrees with actual_backend without fallback")
+    if platform_token_mismatch(requested, entry.platform):
+        problems.append("requested_backend contains wrong-platform token")
     phase_issues: list[RuntimeProvenanceIssue] = []
     _validate_entry_phase_rules(entry, op_path="aggregate", issues=phase_issues)
-    problems.extend(
-        f"{issue.code}@{issue.path}: {issue.message}" for issue in phase_issues
-    )
+    problems.extend(f"{issue.code}@{issue.path}: {issue.message}" for issue in phase_issues)
     split_issues: list[RuntimeProvenanceIssue] = []
     _validate_aux_split_plan_evidence(entry, op_path="aggregate", issues=split_issues)
-    problems.extend(
-        f"{issue.code}@{issue.path}: {issue.message}" for issue in split_issues
-    )
+    problems.extend(f"{issue.code}@{issue.path}: {issue.message}" for issue in split_issues)
     plan_backend = aux.get("split.plan_backend")
     if split.split_kind == "none":
         if plan_backend is not None:
@@ -7548,8 +7644,7 @@ def aggregate_role_readbacks(
         problems = _aggregate_entry_problems(role, entry)
         if problems:
             raise ValueError(
-                f"aggregate entry {key!r} violates strict entry invariants: "
-                + "; ".join(problems)
+                f"aggregate entry {key!r} violates strict entry invariants: " + "; ".join(problems)
             )
     first = parsed_entries[0][1]
     semantic_fields = (

@@ -449,9 +449,10 @@ def test_fallback_scan_plural_nested_and_merge():
         True,
         ("backend failed",),
     )
-    assert rb.scan_fallback(
-        {"fallback_reasons": [["nested a"], ["nested b", "nested a"], []]}
-    ) == (True, ("nested a", "nested b"))
+    assert rb.scan_fallback({"fallback_reasons": [["nested a"], ["nested b", "nested a"], []]}) == (
+        True,
+        ("nested a", "nested b"),
+    )
     assert rb.scan_fallback({"fallback_reasons": []}) == (False, ())
     merged = {
         "first": {"fallback_reasons": ["reason one", "shared reason"]},
@@ -467,6 +468,14 @@ def test_fallback_scan_plural_nested_and_merge():
     assert rb.scan_fallback({"fallback": False, "fallback_reasons": ["x"]}) == (
         True,
         ("x",),
+    )
+    assert rb.scan_fallback({"fallback_reasons": [{"reason": "nested mapping reason"}]}) == (
+        True,
+        ("nested mapping reason",),
+    )
+    assert rb.scan_fallback({"fallback_reasons": [{"code": "E1"}]}) == (
+        True,
+        ('{"code":"E1"}',),
     )
 
 

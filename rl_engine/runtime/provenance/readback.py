@@ -629,9 +629,7 @@ class _DefaultTopologyProbe:
         try:
             self.distributed_initialized = bool(torch.distributed.is_initialized())
         except Exception as exc:
-            raise ValueError(
-                "failed to probe torch.distributed initialization state"
-            ) from exc
+            raise ValueError("failed to probe torch.distributed initialization state") from exc
         if self.distributed_initialized and self.distributed_available:
             self.world_size = int(torch.distributed.get_world_size())
             self.rank = int(torch.distributed.get_rank())
@@ -1239,6 +1237,22 @@ def scan_fallback(provenance: Any) -> tuple[bool, tuple[str, ...]]:
         elif isinstance(element, Mapping):
             if element:
                 fallback = True
+                before = len(reasons)
+                for subkey, subvalue in element.items():
+                    if isinstance(subkey, str):
+                        sub_low = subkey.lower()
+                        sub_tokens = set(_tokens(subkey))
+                        if (
+                            "reason" in sub_tokens
+                            or "reasons" in sub_tokens
+                            or sub_low in {"message", "error", "detail", "cause"}
+                        ):
+                            collect_reason_element(subvalue)
+                if len(reasons) == before:
+                    try:
+                        reasons.add(canonical_json(element))
+                    except (TypeError, ValueError):
+                        reasons.add(str(element))
         elif isinstance(element, bool):
             if element:
                 fallback = True
@@ -1255,9 +1269,7 @@ def scan_fallback(provenance: Any) -> tuple[bool, tuple[str, ...]]:
                 if isinstance(key, str):
                     low = key.lower()
                     toks = set(_tokens(key))
-                    is_reason_key = "fallback" in toks and (
-                        "reason" in toks or "reasons" in toks
-                    )
+                    is_reason_key = "fallback" in toks and ("reason" in toks or "reasons" in toks)
                     is_fallback_key = (
                         "fallback" in toks
                         or low.endswith("_fallback")
@@ -1283,7 +1295,7 @@ def scan_fallback(provenance: Any) -> tuple[bool, tuple[str, ...]]:
                             elif item is not None:
                                 if isinstance(item, Mapping):
                                     if item:
-                                        fallback = True
+                                        collect_reason_element(item)
                                 else:
                                     fallback = True
                                     reasons.add(str(item))
@@ -1358,9 +1370,7 @@ def _collect_sequence_backends(execution: Any) -> str | None:
     if not found:
         return None
     if missing:
-        raise ValueError(
-            "partial execution.sequences operator.actual_backend values are ambiguous"
-        )
+        raise ValueError("partial execution.sequences operator.actual_backend values are ambiguous")
     if any(item != found[0] for item in found):
         raise ValueError("conflicting execution.sequences operator.actual_backend values")
     return found[0]

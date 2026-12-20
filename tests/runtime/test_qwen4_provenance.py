@@ -2562,9 +2562,7 @@ def test_gpu_guarded_live_observations_and_topology(monkeypatch):
         _resign(prov, gdn_cache=q4.GDNCacheReadback.from_layers(bad_gdn))
     )
     assert q4.CACHE_DEVICE_MISMATCH in _codes(verdict)
-    cpu_ple_conv = rb.TensorObservation.from_tensor(
-        torch.zeros((1, 2048, 3), dtype=torch.bfloat16)
-    )
+    cpu_ple_conv = rb.TensorObservation.from_tensor(torch.zeros((1, 2048, 3), dtype=torch.bfloat16))
     verdict = q4.validate_qwen4_runtime_provenance(
         _resign(
             prov,
@@ -2587,6 +2585,7 @@ def test_gpu_two_card_nccl_membership(tmp_path):
 
     init_file = tmp_path / "nccl_init"
     mp.spawn(_nccl_membership_worker, args=(2, str(init_file)), nprocs=2, join=True)
+
 
 def test_runtime_modules_import_boundary_and_mapping_input(fixture_prov):
     import ast
@@ -3348,9 +3347,7 @@ def test_review39_p2_metadata_flag_and_plural_fallback(fixture_prov):
             q4.validate_qwen4_runtime_provenance(fixture_prov, allow_metadata_only=bad_flag)
         with pytest.raises(ValueError):
             q4.assert_qwen4_runtime_provenance(fixture_prov, allow_metadata_only=bad_flag)
-    assert q4.validate_qwen4_runtime_provenance(
-        fixture_prov, allow_metadata_only=True
-    ).passed
+    assert q4.validate_qwen4_runtime_provenance(fixture_prov, allow_metadata_only=True).passed
 
     payload = {
         "requested_backend": "auto",
@@ -3783,9 +3780,7 @@ def test_review39_p1_1_split_plan_cross_check(monkeypatch, fixture_catalog, fixt
     record = q4.operator_backend_from_dispatch_provenance(
         payload, split_policy=active_split, **dispatch_kwargs
     )
-    assert record.entry.auxiliary_evidence["split.plan_backend"] == (
-        "rlkernel.qwen4.split.qsa.v1"
-    )
+    assert record.entry.auxiliary_evidence["split.plan_backend"] == ("rlkernel.qwen4.split.qsa.v1")
     verdict = q4.validate_qwen4_runtime_provenance(
         _set_entry(fixture_prov, key, record.entry), allow_metadata_only=True
     )
@@ -3909,9 +3904,10 @@ def test_review39_p1_3_operator_readback_phase_attribution(fixture_prov):
         **adapter_kwargs,
     )
     assert matching.entry.phase_scope == "phase:prefill"
-    assert matching.entry.auxiliary_evidence[
-        "operator_readback.provenance.execution.attention_phase"
-    ] == "prefill"
+    assert (
+        matching.entry.auxiliary_evidence["operator_readback.provenance.execution.attention_phase"]
+        == "prefill"
+    )
     # Generic operator readback without phase fields still uses explicit phase_scope.
     generic = q4.operator_backend_from_operator_readback(
         make_readback({}),
@@ -3952,9 +3948,7 @@ def test_review39_p1_3_operator_readback_phase_attribution(fixture_prov):
         assert q4.OPERATOR_PHASE_MISMATCH in _codes(verdict), (aux_key, aux_value, verdict)
 
 
-def test_review39_p1_4_aggregate_preserves_strict_failures(
-    fixture_catalog, fixture_prov
-):
+def test_review39_p1_4_aggregate_preserves_strict_failures(fixture_catalog, fixture_prov):
     # A. Missing required QSA auxiliary evidence cannot be filled by another layer.
     entries = {}
     for index, layer_id in enumerate(q4.QSA_LAYER_IDS):
@@ -3973,9 +3967,7 @@ def test_review39_p1_4_aggregate_preserves_strict_failures(
     raw_verdict = q4.validate_qwen4_runtime_provenance(raw, allow_metadata_only=True)
     assert q4.OPERATOR_QSA_EVIDENCE in _codes(raw_verdict)
     with pytest.raises(ValueError):
-        q4.aggregate_role_readbacks(
-            "qsa.mrope", entries, observed_phases=("decode",)
-        )
+        q4.aggregate_role_readbacks("qsa.mrope", entries, observed_phases=("decode",))
 
     # B. Illegal fallback evidence cannot be silently discarded during aggregation.
     key = "ple.gate_conv"
@@ -3993,9 +3985,7 @@ def test_review39_p1_4_aggregate_preserves_strict_failures(
     )
     assert q4.OPERATOR_FALLBACK in _codes(raw_verdict)
     with pytest.raises(ValueError):
-        q4.aggregate_role_readbacks(
-            key, {key: illegal_fallback}, observed_phases=("decode",)
-        )
+        q4.aggregate_role_readbacks(key, {key: illegal_fallback}, observed_phases=("decode",))
     missing_reason = _entry(
         "ple.gate_conv",
         phase_scope="all",
@@ -4004,9 +3994,7 @@ def test_review39_p1_4_aggregate_preserves_strict_failures(
         catalog=fixture_catalog,
     )
     with pytest.raises(ValueError):
-        q4.aggregate_role_readbacks(
-            key, {key: missing_reason}, observed_phases=("decode",)
-        )
+        q4.aggregate_role_readbacks(key, {key: missing_reason}, observed_phases=("decode",))
     split_fb = replace(
         _disabled_split(),
         fallback=True,
@@ -4019,9 +4007,7 @@ def test_review39_p1_4_aggregate_preserves_strict_failures(
         fallback_reasons=(),
     )
     with pytest.raises(ValueError):
-        q4.aggregate_role_readbacks(
-            key, {key: bad_split_fallback}, observed_phases=("decode",)
-        )
+        q4.aggregate_role_readbacks(key, {key: bad_split_fallback}, observed_phases=("decode",))
 
     # Phase-dependent evidence is validated before selector-dependent aux is dropped.
     phase_bad = _entry(
@@ -4038,9 +4024,7 @@ def test_review39_p1_4_aggregate_preserves_strict_failures(
     )
     assert q4.OPERATOR_PHASE_MISMATCH in _codes(raw_verdict)
     with pytest.raises(ValueError):
-        q4.aggregate_role_readbacks(
-            key, {key: phase_bad}, observed_phases=("decode",)
-        )
+        q4.aggregate_role_readbacks(key, {key: phase_bad}, observed_phases=("decode",))
 
     # Active non-fallback split entry missing split.plan_backend cannot be filled.
     active_split = rb.SplitPolicyReadback(
@@ -4060,9 +4044,7 @@ def test_review39_p1_4_aggregate_preserves_strict_failures(
     )
     missing_plan_backend = replace(base, split_policy=active_split)
     with pytest.raises(ValueError):
-        q4.aggregate_role_readbacks(
-            key, {key: missing_plan_backend}, observed_phases=("decode",)
-        )
+        q4.aggregate_role_readbacks(key, {key: missing_plan_backend}, observed_phases=("decode",))
 
 
 def test_review39_p1_5_topology_evidence_consistency(fixture_catalog, fixture_prov):
@@ -4289,3 +4271,207 @@ def test_complete_sp2_unequal_shard_fixture_positive(fixture_catalog):
     verdict = q4.validate_qwen4_runtime_provenance(prov, allow_metadata_only=True)
     assert verdict.passed, verdict.issues
     assert verdict.complete and verdict.fallback_free
+
+
+def test_review39_round1_counterexamples(monkeypatch, fixture_catalog, fixture_prov):
+    from rl_engine.contracts.operators.attention import (
+        DowncastPoint,
+        ReductionOrder,
+        SplitKVExecutionPlan,
+        SplitKVMode,
+    )
+
+    base = fixture_prov.operators["gemm"]
+
+    # Auxiliary component backend_id evidence from real Vime entropy provenance is
+    # not same-level actual backend evidence and must not be rejected.
+    aux = dict(base.auxiliary_evidence)
+    aux["vime.execution.entropy.backend_id"] = "rlkernel.strict-lse-metric-entropy.v1"
+    verdict = q4.validate_qwen4_runtime_provenance(
+        _set_entry(fixture_prov, "gemm", replace(base, auxiliary_evidence=aux)),
+        allow_metadata_only=True,
+    )
+    assert verdict.passed, verdict.issues
+
+    # Requested-only split fields in aux are ignored without an actual plan.
+    aux = dict(base.auxiliary_evidence)
+    aux["vllm.requested_split_kv_policy"] = "disabled"
+    verdict = q4.validate_qwen4_runtime_provenance(
+        _set_entry(fixture_prov, "gemm", replace(base, auxiliary_evidence=aux)),
+        allow_metadata_only=True,
+    )
+    assert verdict.passed, verdict.issues
+
+    # Real FlashInfer _split_kv_provenance shape through the dispatch adapter.
+    qsa_role = "qsa.attention.decode"
+    qsa_key = "qsa.attention.decode@phase=decode"
+    qsa_base = fixture_prov.operators[qsa_key]
+    disabled_plan = SplitKVExecutionPlan(
+        requested_mode=SplitKVMode.DISABLED,
+        requested_split_size=None,
+        actual_mode=SplitKVMode.DISABLED,
+        actual_split_size=None,
+        boundaries=((0, 8),),
+        merge_order=ReductionOrder.GLOBAL_BLOCK_INDEX,
+        downcast_at=DowncastPoint.FINAL_WRITE,
+        backend="reference",
+        source="contract_exact",
+        fallback=False,
+    )
+    flashinfer_payload = {
+        "requested_backend": "auto",
+        "actual_backend": qsa_base.actual_backend,
+        "platform": "cuda",
+        "fallback": False,
+        "attention_phase": "decode",
+        "capability": {
+            "backend_id": qsa_base.actual_backend,
+            "implementation_kind": "production",
+        },
+        "contract": {},
+        "split_kv_policy": "disabled",
+        "requested_split_kv_policy": "disabled",
+        "requested_split_kv_size": None,
+        "actual_split_kv_plans": [disabled_plan.to_dict()],
+        "batch_invariant_required": True,
+        "batch_invariant_claim": "strict_runtime_verified",
+    }
+    dispatch_kwargs = dict(
+        role=qsa_role,
+        layer_scope="qsa_layers",
+        phase_scope="phase:decode",
+        platform="cuda",
+        kernel_id=qsa_base.kernel_id,
+        schedule_id=qsa_base.schedule_id,
+        accumulator_dtype="float32",
+        provenance_source="registry",
+        readback_domain="qwen4_qsa",
+        source_producer="qwen4_qsa_runtime",
+        auxiliary_evidence=_qsa_aux(qsa_role, include_generated=False),
+    )
+    flash_record = q4.operator_backend_from_dispatch_provenance(
+        flashinfer_payload, split_policy=_disabled_split(), **dispatch_kwargs
+    )
+    verdict = q4.validate_qwen4_runtime_provenance(
+        _set_entry(fixture_prov, qsa_key, flash_record.entry),
+        allow_metadata_only=True,
+    )
+    assert verdict.passed, verdict.issues
+
+    # Active split plan must carry boundary evidence (no count-only bypass).
+    active_plan = SplitKVExecutionPlan(
+        requested_mode=SplitKVMode.FIXED,
+        requested_split_size=2,
+        actual_mode=SplitKVMode.FIXED,
+        actual_split_size=2,
+        boundaries=((0, 2), (2, 4)),
+        merge_order=ReductionOrder.GLOBAL_BLOCK_INDEX,
+        downcast_at=DowncastPoint.FINAL_WRITE,
+        backend="rlkernel.qwen4.split.qsa.v1",
+        source="contract_exact",
+        fallback=False,
+    )
+    active_split = rb.SplitPolicyReadback(
+        split_kind="kv_tokens",
+        requested_mode="fixed",
+        requested_split_size=2,
+        actual_mode="fixed",
+        actual_split_size=2,
+        splits=2,
+        boundaries=((0, 2), (2, 4)),
+        total_units=4,
+        merge_order="global_block_index",
+        downcast_at="final_write",
+        source="contract_exact",
+        fallback=False,
+        fallback_reasons=(),
+    )
+    active_payload = {
+        "requested_backend": "auto",
+        "actual_backend": qsa_base.actual_backend,
+        "platform": "cuda",
+        "fallback": False,
+        "attention_phase": "decode",
+        "capability": {
+            "backend_id": qsa_base.actual_backend,
+            "implementation_kind": "production",
+        },
+        "contract": {},
+    }
+    no_boundaries = active_plan.to_dict()
+    no_boundaries.pop("actual_split_boundaries")
+    with pytest.raises(ValueError):
+        q4.operator_backend_from_dispatch_provenance(
+            {**active_payload, "split_kv": no_boundaries},
+            split_policy=active_split,
+            **dispatch_kwargs,
+        )
+    active_flat = rb.flatten_provenance({"split_kv": active_plan.to_dict()}, source="registry")
+    active_flat.pop("registry.split_kv.actual_split_boundaries_sha256", None)
+    serialized_aux = {**qsa_base.auxiliary_evidence, **active_flat}
+    verdict = q4.validate_qwen4_runtime_provenance(
+        _set_entry(
+            fixture_prov,
+            qsa_key,
+            replace(qsa_base, split_policy=active_split, auxiliary_evidence=serialized_aux),
+        ),
+        allow_metadata_only=True,
+    )
+    assert q4.OPERATOR_SPLIT_MISMATCH in _codes(verdict)
+    assert not verdict.passed
+
+    # Aggregation cannot fill requested_backend=r_lkernel's implementation aux.
+    att_aux = {"operator_readback.implementation": "rl_kernel"}
+    att = _entry(
+        "hc.combine_norm",
+        layer_scope="all_layers",
+        phase_scope="phase:decode",
+        callsite_scope="callsite:attention",
+        requested_backend="rl_kernel",
+        auxiliary_evidence=att_aux,
+        catalog=fixture_catalog,
+    )
+    moe = _entry(
+        "hc.combine_norm",
+        layer_scope="all_layers",
+        phase_scope="phase:decode",
+        callsite_scope="callsite:moe",
+        requested_backend="rl_kernel",
+        auxiliary_evidence={},
+        catalog=fixture_catalog,
+    )
+    entries = {
+        "hc.combine_norm@phase=decode@callsite=attention": att,
+        "hc.combine_norm@phase=decode@callsite=moe": moe,
+    }
+    operators = dict(fixture_prov.operators)
+    operators.pop("hc.combine_norm")
+    operators.update(entries)
+    raw = _resign(fixture_prov, operators=operators)
+    raw_verdict = q4.validate_qwen4_runtime_provenance(raw, allow_metadata_only=True)
+    assert q4.OPERATOR_POLICY_MISMATCH in _codes(raw_verdict)
+    with pytest.raises(ValueError):
+        q4.aggregate_role_readbacks("hc.combine_norm", entries, observed_phases=("decode",))
+
+    # Topology aliases and bare row-ownership fields are checked against topology.
+    for aux_key, aux_value in (
+        ("vime.token_row_ownership.world_size", "4"),
+        ("vime.token_row_ownership.rank", "3"),
+        ("vime.execution.world_size", "4"),
+        ("vime.execution.tensor_parallel_size", "4"),
+        ("vime.execution.context_parallel_size", "2"),
+    ):
+        aux = dict(base.auxiliary_evidence)
+        aux[aux_key] = aux_value
+        verdict = q4.validate_qwen4_runtime_provenance(
+            _set_entry(fixture_prov, "gemm", replace(base, auxiliary_evidence=aux)),
+            allow_metadata_only=True,
+        )
+        assert q4.TOPOLOGY_MEMBERSHIP in _codes(verdict), (aux_key, verdict)
+    aux = dict(base.auxiliary_evidence)
+    aux["vime.request.tensor_parallel_size"] = "4"
+    verdict = q4.validate_qwen4_runtime_provenance(
+        _set_entry(fixture_prov, "gemm", replace(base, auxiliary_evidence=aux)),
+        allow_metadata_only=True,
+    )
+    assert verdict.passed, verdict.issues
