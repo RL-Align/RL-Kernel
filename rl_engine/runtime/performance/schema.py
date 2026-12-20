@@ -11,12 +11,11 @@ from enum import Enum
 from typing import Any, Mapping
 
 from rl_engine.runtime.semantic_registry import (
-    _fingerprint,
-    _freeze,
-    _json_value,
-    _JsonRecord,
-    _normalize_device,
-    _normalize_dtype,
+    JsonRecord,
+    canonical_fingerprint,
+    freeze_json,
+    normalize_device,
+    normalize_dtype,
 )
 
 
@@ -45,7 +44,7 @@ def _is_pos_int(value: Any) -> bool:
 
 
 @dataclass(frozen=True)
-class DeviceSoftwareIdentity(_JsonRecord):
+class DeviceSoftwareIdentity(JsonRecord):
     """Reproducible hardware and software version identity for a measurement."""
 
     device_type: str
@@ -55,7 +54,7 @@ class DeviceSoftwareIdentity(_JsonRecord):
     torch_version: str = "unknown"
 
     def __post_init__(self) -> None:
-        device_type = _normalize_device(self.device_type)
+        device_type = normalize_device(self.device_type)
         if not device_type or not self.device_model or not self.software_version:
             raise ValueError("device_type, device_model, and software_version must not be empty")
         object.__setattr__(self, "device_type", device_type)
@@ -66,7 +65,7 @@ class DeviceSoftwareIdentity(_JsonRecord):
 
 
 @dataclass(frozen=True)
-class OperatorWorkloadKey(_JsonRecord):
+class OperatorWorkloadKey(JsonRecord):
     """Lookup key binding an operator measurement to its exact configuration."""
 
     semantic_op: str
@@ -86,8 +85,8 @@ class OperatorWorkloadKey(_JsonRecord):
         dims = tuple(self.shape)
         if not dims or any(not _is_nonneg_int(d) for d in dims):
             raise ValueError("shape must be a non-empty tuple of non-negative ints")
-        device_type = _normalize_device(self.device_type)
-        dtype = _normalize_dtype(self.dtype)
+        device_type = normalize_device(self.device_type)
+        dtype = normalize_dtype(self.dtype)
         if not all(
             (
                 self.semantic_op,
@@ -107,7 +106,7 @@ class OperatorWorkloadKey(_JsonRecord):
         object.__setattr__(self, "device_type", device_type)
         object.__setattr__(self, "dtype", dtype)
         object.__setattr__(self, "shape", dims)
-        object.__setattr__(self, "topology", _freeze(_json_value(self.topology)))
+        object.__setattr__(self, "topology", freeze_json(self.topology))
         if self.expert_token_counts is not None:
             counts = tuple(self.expert_token_counts)
             if any(not _is_nonneg_int(count) for count in counts):
@@ -127,7 +126,7 @@ class OperatorWorkloadKey(_JsonRecord):
 
     @property
     def key_fingerprint(self) -> str:
-        return _fingerprint(self.to_dict())
+        return canonical_fingerprint(self.to_dict())
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> OperatorWorkloadKey:
@@ -137,7 +136,7 @@ class OperatorWorkloadKey(_JsonRecord):
 
 
 @dataclass(frozen=True)
-class OperatorPerformanceRecord(_JsonRecord):
+class OperatorPerformanceRecord(JsonRecord):
     """Warmed-up operator latency and peak workspace measurement record."""
 
     workload: OperatorWorkloadKey
@@ -160,8 +159,10 @@ class OperatorPerformanceRecord(_JsonRecord):
             raise ValueError(
                 f"unsupported operator performance record version {self.schema_version!r}"
             )
-        if not self.synchronized:
-            raise ValueError("operator measurements must be synchronized (synchronized=True)")
+        if not isinstance(self.synchronized, bool):
+            raise ValueError("synchronized must be a boolean")
+        if self.workload.device_type != "cpu" and not self.synchronized:
+            raise ValueError("accelerator measurements must be synchronized")
         if not (
             self.backend_id and self.descriptor_fingerprint and self.implementation_fingerprint
         ):
@@ -171,8 +172,13 @@ class OperatorPerformanceRecord(_JsonRecord):
             )
         if not _is_pos_int(self.warmup_iterations) or not _is_pos_int(self.measured_iterations):
             raise ValueError("warmup_iterations and measured_iterations must be ints >= 1")
-        if not math.isfinite(self.kernel_latency_ms) or self.kernel_latency_ms <= 0:
-            raise ValueError("kernel_latency_ms must be finite and > 0")
+        if (
+            not isinstance(self.kernel_latency_ms, (int, float))
+            or isinstance(self.kernel_latency_ms, bool)
+            or not math.isfinite(self.kernel_latency_ms)
+            or self.kernel_latency_ms < 0
+        ):
+            raise ValueError("kernel_latency_ms must be finite and nonnegative")
         if self.elapsed_latency_ms is not None and (
             not math.isfinite(self.elapsed_latency_ms) or self.elapsed_latency_ms <= 0
         ):
@@ -186,11 +192,14 @@ class OperatorPerformanceRecord(_JsonRecord):
 
     @property
     def total_latency_ms(self) -> float:
+        """Use wall time for ranking when the event timer cannot resolve the kernel."""
+        if self.kernel_latency_ms == 0 and self.elapsed_latency_ms is not None:
+            return self.elapsed_latency_ms
         return self.kernel_latency_ms
 
     @property
     def record_fingerprint(self) -> str:
-        return _fingerprint(self.to_dict(include_record_fingerprint=False))
+        return canonical_fingerprint(self.to_dict(include_record_fingerprint=False))
 
     def to_dict(self, *, include_record_fingerprint: bool = True) -> dict[str, Any]:
         result = super().to_dict()
@@ -212,7 +221,7 @@ class OperatorPerformanceRecord(_JsonRecord):
 
 
 @dataclass(frozen=True)
-class EndToEndPerformanceRecord(_JsonRecord):
+class EndToEndPerformanceRecord(JsonRecord):
     """End-to-end step/rollout performance record kept separate from operator data."""
 
     workload_id: str
@@ -253,11 +262,11 @@ class EndToEndPerformanceRecord(_JsonRecord):
             raise ValueError("end-to-end performance records must use MeasurementScope.END_TO_END")
         object.__setattr__(self, "phase", ExecutionPhase(self.phase))
         object.__setattr__(self, "scope", MeasurementScope.END_TO_END)
-        object.__setattr__(self, "topology", _freeze(_json_value(self.topology)))
+        object.__setattr__(self, "topology", freeze_json(self.topology))
 
     @property
     def record_fingerprint(self) -> str:
-        return _fingerprint(self.to_dict(include_record_fingerprint=False))
+        return canonical_fingerprint(self.to_dict(include_record_fingerprint=False))
 
     def to_dict(self, *, include_record_fingerprint: bool = True) -> dict[str, Any]:
         result = super().to_dict()

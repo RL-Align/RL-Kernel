@@ -15,7 +15,7 @@ from rl_engine.runtime.performance.schema import (
     OperatorPerformanceRecord,
     OperatorWorkloadKey,
 )
-from rl_engine.runtime.semantic_registry import _fingerprint
+from rl_engine.runtime.semantic_registry import canonical_fingerprint
 
 PERFORMANCE_STORE_SCHEMA_VERSION = "rlkernel.runtime.performance.store.v1"
 
@@ -56,9 +56,9 @@ class PerformanceStore:
             record.workload_id,
             record.phase.value,
             record.model_id,
-            _fingerprint(record.device.to_dict()),
+            canonical_fingerprint(record.device.to_dict()),
             record.plan_fingerprint,
-            _fingerprint(record.topology),
+            canonical_fingerprint(record.topology),
         )
 
     def add_operator_record(
