@@ -34,4 +34,5 @@ Every operator page should include:
 - [Sampling](sampling.md)
 - [Token Embedding](embedding.md)
 - [Scaled Token Embedding](scaled-token-embedding.md)
+- [Gemma RMSNorm](gemma-rmsnorm.md)
 - [Operator Doc Template](../contributing/operator-doc-template.md)
