@@ -75,14 +75,17 @@ def fused_linear_logp_ascend(
 def det_gemm_ascend_fwd(
     a: torch.Tensor,
     b: torch.Tensor,
+    bias: torch.Tensor | None = None,
 ) -> torch.Tensor: ...
 def det_gemm_ascend_fwd_rhs_transposed(
     a: torch.Tensor,
     bt: torch.Tensor,
+    bias: torch.Tensor | None = None,
 ) -> torch.Tensor: ...
 def det_gemm_ascend_fwd_fp32(
     a: torch.Tensor,
     b: torch.Tensor,
+    bias: torch.Tensor | None = None,
 ) -> torch.Tensor: ...
 def det_gemm_ascend_da(
     dc: torch.Tensor,
@@ -96,4 +99,9 @@ def det_gemm_ascend_db_transposed(
     a: torch.Tensor,
     dc: torch.Tensor,
 ) -> torch.Tensor: ...
-def det_gemm_rowwise_ascend_fwd_fp32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor: ...
+def det_gemm_rowwise_ascend_fwd_fp32(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    rhs_transposed: bool = False,
+) -> torch.Tensor: ...

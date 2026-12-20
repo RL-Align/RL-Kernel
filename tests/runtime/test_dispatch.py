@@ -201,11 +201,16 @@ def test_npu_registry_preserves_per_operator_cpu_fallbacks(monkeypatch):
 
     registry.get_op("rms_norm")
 
-    # Ascend adds a deterministic GEMM beyond the shared CPU operator set.
+    # Ascend adds separate BF16-tree and FP32-accum deterministic GEMM entries
+    # beyond the shared CPU operator set.
     assert registry._priority_map["npu"].keys() == registry._priority_map["cpu"].keys() | {
-        "det_gemm"
+        "det_gemm",
+        "det_gemm_fp32_accum",
     }
     assert registry._priority_map["npu"]["det_gemm"] == [OpBackend.ASCEND_DET_GEMM]
+    assert registry._priority_map["npu"]["det_gemm_fp32_accum"] == [
+        OpBackend.ASCEND_DET_GEMM_FP32_ACCUM
+    ]
     assert loaded[0] == OpBackend.ASCEND_RMS_NORM
     assert registry._priority_map["npu"]["batch_invariant_logp"] == [
         OpBackend.ASCEND_BATCH_INVARIANT_LOGP,
