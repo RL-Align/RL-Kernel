@@ -32,7 +32,8 @@ if _TRITON_AVAILABLE:
         w = tl.load(W + offs, mask=mask, other=0.0).to(tl.float32)
 
         ss = tl.sum(x * x, axis=0)
-        rstd = tl.rsqrt(ss / H + EPS)
+        # "/" compiles to div.full.f32 on NVIDIA, which is not correctly rounded.
+        rstd = tl.rsqrt(tl.div_rn(ss, H) + EPS)
         y = x * rstd * w
 
         tl.store(Y + row * H + offs, y, mask=mask)
@@ -81,6 +82,8 @@ def rmsnorm_triton_forward_with_rstd(x, weight, eps: float = 1e-6):
     assert x.dim() == 2 and weight.dim() == 1
     rows, hidden = x.shape
     assert weight.numel() == hidden
+    if x.numel() > 2**31 - 1:
+        raise RuntimeError("x must have at most INT_MAX elements (32-bit row offsets)")
 
     output = torch.empty_like(x)
     rstd = torch.empty((rows,), device=x.device, dtype=torch.float32)
@@ -126,7 +129,7 @@ class RMSNormTriton(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out):
         x, weight, rstd = ctx.saved_tensors
-        dx, partial_dw = rmsnorm_triton_backward_rows(grad_out, x, weight, rstd)
+        dx, partial_dw = rmsnorm_triton_backward_rows(grad_out.contiguous(), x, weight, rstd)
         dw = reduce_rows_fp32(partial_dw)
         record_backward(
             "rms_norm",

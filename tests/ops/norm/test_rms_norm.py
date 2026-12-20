@@ -336,6 +336,30 @@ def test_cuda_triton_rms_norm_deterministic_repeat(impl):
 
 
 @requires_cuda
+@pytest.mark.parametrize("impl", ["triton", "cuda"])
+@pytest.mark.parametrize("layout", ["transposed", "expanded"])
+def test_cuda_triton_rms_norm_backward_accepts_noncontiguous_grad(impl, layout):
+    if impl == "cuda" and not _HAS_CUDA_RMSNORM:
+        pytest.skip("CUDA RMSNorm extension is not available")
+
+    torch.manual_seed(0)
+    fn = rmsnorm_cuda if impl == "cuda" else rmsnorm_triton
+    x = torch.randn(8, _HIDDEN, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    weight = torch.randn(_HIDDEN, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    if layout == "transposed":
+        dy = torch.randn(_HIDDEN, 8, device="cuda", dtype=torch.bfloat16).t()
+    else:  # what y.sum().backward() passes: one element with stride (0, 0)
+        dy = torch.ones((), device="cuda", dtype=torch.bfloat16).expand(8, _HIDDEN)
+    assert not dy.is_contiguous()
+
+    def grads(grad_out):
+        return torch.autograd.grad(fn(x, weight, eps=_EPS), (x, weight), grad_out)
+
+    for actual, expected in zip(grads(dy), grads(dy.contiguous()), strict=True):
+        assert torch.equal(actual, expected)
+
+
+@requires_cuda
 def test_triton_rms_norm_long_context_dw_reduction():
     torch.manual_seed(2)
     rows, hidden = 1025, _HEAD_DIM
