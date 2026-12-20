@@ -83,9 +83,10 @@ def _dirs(tmp_path, *records, matched=True, gate="PASS"):
         dirs[record["run_id"]] = run
         (run / "arm.json").write_text(json.dumps({"name": record["arm"], "launcher": "prototype"}))
         if record["arm"] == "B1":
-            (run / "consistency.json").write_text(json.dumps({
-                "verdict": gate, "expect": "strict", "same_version_tokens": 5000.0,
-                "same_version_mismatch": 0.0, "problems": []}))  # fmt: skip
+            if gate is not None:
+                (run / "consistency.json").write_text(json.dumps({
+                    "verdict": gate, "expect": "strict", "same_version_tokens": 5000.0,
+                    "same_version_mismatch": 0.0, "problems": []}))  # fmt: skip
             for name in ("matching-preflight.json", "matching.json"):
                 (run / name).write_text(
                     json.dumps(
@@ -178,8 +179,10 @@ def test_missing_gate_mismatch_and_deviations_are_problems(view, tmp_path):
     assert "zero-mismatch gate: FAIL" in problems
     assert "matched-controls check" in problems
     assert "deviates from the protocol" in problems
+    assert pilot["arms"]["B1"]["ratio_decomposition"]["pure_policy_lag"] is False
     no_dirs = R.build_pilot_report([b0, b1], view)
     assert any("not measured" in p for p in no_dirs["problems"])
+    assert no_dirs["arms"]["B1"]["ratio_decomposition"]["strict_gate"] == "not measured"
 
 
 def test_round1_fixtures_through_capture(view, tmp_path):
@@ -210,7 +213,11 @@ def test_round1_fixtures_through_capture(view, tmp_path):
     assert pilot["arms"]["B0"]["consistency"]["same_version_mismatch_rate"] > 0.5
     ratio = {a: pilot["arms"][a]["ratio_decomposition"] for a in ("B0", "B1")}
     assert all(r["status"] == "absent" for r in ratio.values())
-    assert ratio["B0"]["regime"] == R.REGIME_NATIVE and ratio["B1"]["regime"] == R.REGIME_STRICT
+    assert ratio["B0"]["regime"] == R.REGIME_NATIVE
+    assert ratio["B1"]["regime"] == R.REGIME_STRICT_GATE_FAILED
+    assert ratio["B1"]["strict_gate"] == "FAIL"
+    assert ratio["B1"]["pure_policy_lag"] is False
+    assert "pure policy lag" not in R.render_markdown(pilot, view)
     lag0 = {a: pilot["arms"][a]["realized_staleness"]["lag0_fraction"] for a in ("B0", "B1")}
     assert 0.35 < lag0["B0"] < 0.45 and 0.35 < lag0["B1"] < 0.45
     # no evaluations in the fixtures: no target, no decision
@@ -263,28 +270,41 @@ def test_ratio_decomposition_measured_b0_vs_b1(view, tmp_path):
     for step in b1["steps"]:  # strict: same-version is 0, stale is pure policy lag
         step["same_version_ratio_abs_dev"] = 0.0
         step["stale_ratio_abs_dev"] = 0.2
-    r0, r1 = R.ratio_decomposition(b0), R.ratio_decomposition(b1)
+    gate = {"verdict": "PASS", "expect": "strict"}
+    r0, r1 = R.ratio_decomposition(b0), R.ratio_decomposition(b1, consistency=gate)
     n = len(b0["steps"])
     assert r0["status"] == r1["status"] == "measured"
-    assert r0["same_version_ratio_abs_dev"] == {"mean": pytest.approx(0.4), "steps": n}
-    assert r0["stale_ratio_abs_dev"] == {"mean": pytest.approx(0.2), "steps": n}
+    assert r0["same_version_ratio_abs_dev"] == {
+        "mean": pytest.approx(0.4),
+        "steps": n,
+        "nonfinite_steps": 0,
+    }
+    assert r0["stale_ratio_abs_dev"] == {
+        "mean": pytest.approx(0.2),
+        "steps": n,
+        "nonfinite_steps": 0,
+    }
     assert r1["same_version_ratio_abs_dev"]["mean"] == pytest.approx(0.0)
     assert r1["stale_ratio_abs_dev"]["mean"] == pytest.approx(0.2)
     assert r1["stale_ratio_abs_dev"]["steps"] == n
+    assert r1["stale_ratio_abs_dev"]["nonfinite_steps"] == 0
     assert r0["regime"] == R.REGIME_NATIVE and r1["regime"] == R.REGIME_STRICT
+    assert r1["strict_gate"] == "PASS" and r1["pure_policy_lag"] is True
 
     pilot = R.build_pilot_report([b0, b1], view, run_dirs=_dirs(tmp_path, b0, b1))
     section = R.render_markdown(pilot, view).split("## Ratio decomposition (task 13)", 1)[1]
     assert (
-        "| arm | regime | same-version ratio dev | same-version steps | stale ratio dev "
-        "| stale steps | status |" in section
+        "| arm | regime | same-version ratio dev | same-version steps | "
+        "same-version nonfinite steps | stale ratio dev | stale steps | stale nonfinite steps "
+        "| status |" in section
     )
     assert "never subtracted" in section and "disjoint token sets" in section
     assert "pure policy lag" in section
     assert "mixes policy lag with numerical mismatch" in section
+    assert "B1 strict consistency gate: PASS" in section
     # stale < same-version is rendered as-is: no stale-minus-same-version subtraction.
-    assert f"| B0 | {R.REGIME_NATIVE} | 0.400 | {n} | 0.200 | {n} | measured |" in section
-    assert f"| B1 | {R.REGIME_STRICT} | 0.000 | {n} | 0.200 | {n} | measured |" in section
+    assert f"| B0 | {R.REGIME_NATIVE} | 0.400 | {n} | 0 | 0.200 | {n} | 0 | measured |" in section
+    assert f"| B1 | {R.REGIME_STRICT} | 0.000 | {n} | 0 | 0.200 | {n} | 0 | measured |" in section
 
 
 def test_ratio_decomposition_partial_when_stale_is_absent(view):
@@ -294,16 +314,42 @@ def test_ratio_decomposition_partial_when_stale_is_absent(view):
                  lag0=1.0, mismatch_rate=0.0)  # fmt: skip
     for step in b1["steps"]:
         step["same_version_ratio_abs_dev"] = 0.0
-    ratio = R.ratio_decomposition(b1)
+    gate = {"verdict": "PASS", "expect": "strict"}
+    ratio = R.ratio_decomposition(b1, consistency=gate)
     assert ratio["status"] == "partial"
     n = len(b1["steps"])
-    assert ratio["same_version_ratio_abs_dev"] == {"mean": pytest.approx(0.0), "steps": n}
-    assert ratio["stale_ratio_abs_dev"] == {"mean": None, "steps": 0}
+    assert ratio["same_version_ratio_abs_dev"] == {
+        "mean": pytest.approx(0.0),
+        "steps": n,
+        "nonfinite_steps": 0,
+    }
+    assert ratio["stale_ratio_abs_dev"] == {
+        "mean": None,
+        "steps": 0,
+        "nonfinite_steps": 0,
+    }
     assert ratio["regime"] == R.REGIME_STRICT
 
 
 def test_ratio_regime_covers_arms():
-    assert R.ratio_decomposition({"arm": "b1", "steps": []})["regime"] == R.REGIME_STRICT
+    pass_gate = {"verdict": "PASS", "expect": "strict"}
+    fail_gate = {"verdict": "FAIL", "expect": "strict"}
+    missing = R.ratio_decomposition({"arm": "b1", "steps": []})
+    assert missing["regime"] == R.REGIME_STRICT_GATE_UNVERIFIED
+    assert missing["strict_gate"] == "not measured" and missing["pure_policy_lag"] is False
+    assert (
+        R.ratio_decomposition({"arm": "b1", "steps": []}, consistency=pass_gate)["regime"]
+        == R.REGIME_STRICT
+    )
+    assert (
+        R.ratio_decomposition({"arm": "b1", "steps": []}, consistency=fail_gate)["regime"]
+        == R.REGIME_STRICT_GATE_FAILED
+    )
+    observed = R.ratio_decomposition(
+        {"arm": "b1", "steps": []}, consistency={"verdict": "OBSERVED", "expect": "observe"}
+    )
+    assert observed["regime"] == R.REGIME_STRICT_GATE_UNVERIFIED
+    assert observed["strict_gate"] == "OBSERVED" and observed["pure_policy_lag"] is False
     assert R.ratio_decomposition({"arm": "B2", "steps": []})["regime"] == R.REGIME_RELAXED
     assert R.ratio_decomposition({"arm": "B0", "steps": []})["regime"] == R.REGIME_NATIVE
     assert (
@@ -312,6 +358,105 @@ def test_ratio_regime_covers_arms():
     assert R.ratio_decomposition({"arm": "B9", "steps": []})["regime"] == R.REGIME_UNKNOWN
     assert R.ratio_decomposition({"steps": []})["regime"] == R.REGIME_UNKNOWN
     assert R.ratio_decomposition({"steps": []})["status"] == "absent"
+
+
+def test_ratio_decomposition_preserves_nonfinite_flags(view, tmp_path):
+    """Capture's non-finite flags survive into pilot_a.json and PILOT_A.md."""
+
+    b0, b1 = _pair(view)
+    n = len(b1["steps"])
+    for step in b1["steps"][:2]:
+        step["same_version_ratio_abs_dev_nonfinite"] = True
+        step["stale_ratio_abs_dev_nonfinite"] = True
+    for step in b1["steps"][2:]:
+        step["same_version_ratio_abs_dev"] = 0.0
+        step["stale_ratio_abs_dev"] = 0.2
+    gate = {"verdict": "PASS", "expect": "strict"}
+    ratio = R.ratio_decomposition(b1, consistency=gate)
+    assert ratio["same_version_ratio_abs_dev"] == {
+        "mean": pytest.approx(0.0),
+        "steps": n - 2,
+        "nonfinite_steps": 2,
+    }
+    assert ratio["stale_ratio_abs_dev"] == {
+        "mean": pytest.approx(0.2),
+        "steps": n - 2,
+        "nonfinite_steps": 2,
+    }
+    assert ratio["status"] == "measured"
+
+    pilot = R.build_pilot_report([b0, b1], view, run_dirs=_dirs(tmp_path, b0, b1))
+    saved = pilot["arms"]["B1"]["ratio_decomposition"]
+    assert saved["same_version_ratio_abs_dev"]["nonfinite_steps"] == 2
+    assert saved["stale_ratio_abs_dev"]["nonfinite_steps"] == 2
+    section = R.render_markdown(pilot, view).split("## Ratio decomposition (task 13)", 1)[1]
+    assert (
+        f"| B1 | {R.REGIME_STRICT} | 0.000 | {n - 2} | 2 | 0.200 | {n - 2} | 2 | measured |"
+        in section
+    )
+
+    all_nonfinite = _record(
+        view,
+        "pilot_a-B1-s1",
+        "B1",
+        B1_SCORES,
+        step_s=12.7,
+        rollout_s=5.5,
+        lag0=0.38,
+        mismatch_rate=0.0,
+    )
+    for step in all_nonfinite["steps"]:
+        step["same_version_ratio_abs_dev_nonfinite"] = True
+        step["stale_ratio_abs_dev_nonfinite"] = True
+    missing = R.ratio_decomposition(all_nonfinite, consistency=gate)
+    n_all = len(all_nonfinite["steps"])
+    assert missing["status"] == "nonfinite"
+    assert missing["same_version_ratio_abs_dev"]["mean"] is None
+    assert missing["stale_ratio_abs_dev"]["mean"] is None
+    assert missing["same_version_ratio_abs_dev"]["nonfinite_steps"] == n_all
+
+
+def test_pure_policy_lag_is_conditional_on_b1_strict_gate(view, tmp_path):
+    """Only a PASS strict gate permits the pure policy-lag interpretation for B1."""
+
+    b0, b1 = _pair(view)
+    cases = {}
+    for name, gate in (("pass", "PASS"), ("fail", "FAIL"), ("missing", None)):
+        root = tmp_path / name
+        root.mkdir()
+        cases[name] = R.build_pilot_report([b0, b1], view, run_dirs=_dirs(root, b0, b1, gate=gate))
+
+    passed = cases["pass"]
+    passed_ratio = passed["arms"]["B1"]["ratio_decomposition"]
+    assert passed_ratio["regime"] == R.REGIME_STRICT
+    assert passed_ratio["strict_gate"] == "PASS"
+    assert passed_ratio["pure_policy_lag"] is True
+    passed_md = R.render_markdown(passed, view)
+    passed_section = passed_md.split("## Ratio decomposition (task 13)", 1)[1]
+    assert "pure policy lag" in passed_section
+    assert "B1 strict consistency gate: PASS" in passed_section
+
+    failed = cases["fail"]
+    failed_ratio = failed["arms"]["B1"]["ratio_decomposition"]
+    assert failed_ratio["regime"] == R.REGIME_STRICT_GATE_FAILED
+    assert failed_ratio["strict_gate"] == "FAIL"
+    assert failed_ratio["pure_policy_lag"] is False
+    failed_md = R.render_markdown(failed, view)
+    failed_section = failed_md.split("## Ratio decomposition (task 13)", 1)[1]
+    assert "pure policy lag" not in failed_section
+    assert "B1 strict consistency gate: FAIL" in failed_section
+    assert "not policy-lag-only" in failed_section
+
+    missing = cases["missing"]
+    missing_ratio = missing["arms"]["B1"]["ratio_decomposition"]
+    assert missing_ratio["regime"] == R.REGIME_STRICT_GATE_UNVERIFIED
+    assert missing_ratio["strict_gate"] == "not measured"
+    assert missing_ratio["pure_policy_lag"] is False
+    missing_md = R.render_markdown(missing, view)
+    missing_section = missing_md.split("## Ratio decomposition (task 13)", 1)[1]
+    assert "pure policy lag" not in missing_section
+    assert "B1 strict consistency gate: not measured" in missing_section
+    assert "not policy-lag-only" in missing_section
 
 
 def test_ratio_decomposition_absent_on_old_fixtures(tmp_path):
@@ -323,5 +468,13 @@ def test_ratio_decomposition_absent_on_old_fixtures(tmp_path):
         shutil.copy(SEED3 / run_name / "stats.jsonl", run / "launch" / "stats.jsonl")
         ratio = R.ratio_decomposition(capture.capture(run))
         assert ratio["status"] == "absent"
-        assert ratio["same_version_ratio_abs_dev"] == {"mean": None, "steps": 0}
-        assert ratio["stale_ratio_abs_dev"] == {"mean": None, "steps": 0}
+        assert ratio["same_version_ratio_abs_dev"] == {
+            "mean": None,
+            "steps": 0,
+            "nonfinite_steps": 0,
+        }
+        assert ratio["stale_ratio_abs_dev"] == {
+            "mean": None,
+            "steps": 0,
+            "nonfinite_steps": 0,
+        }

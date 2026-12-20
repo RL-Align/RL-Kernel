@@ -101,8 +101,13 @@ python -m rl_engine.integrations.orchestrators.areal.experiments.outcome.pilot_a
 - **Ratio decomposition (task 13)**: `same_version_ratio_abs_dev` and `stale_ratio_abs_dev`
   are wired through capture and reported side by side, never subtracted: they cover disjoint
   token sets and the stale metric can be smaller than the same-version one. Under Strict
-  (`B1`), `same_version_ratio_abs_dev` is 0 and the stale metric is pure policy lag; under
-  Native (`B0`), it mixes policy lag with numerical mismatch. The `native` launch strategy in
+  (`B1`), `same_version_ratio_abs_dev` is 0 and the stale metric is pure policy lag only when
+  B1 passes the strict consistency gate; when the gate fails or is not measured, the report
+  marks B1's stale interpretation as unverified (mixing policy lag with residual mismatch)
+  instead of claiming pure policy lag. Under Native (`B0`), it mixes policy lag with
+  numerical mismatch. Non-finite metric values are kept as `<metric>_nonfinite` flags in
+  `run_record.json` and preserved in the outcome report (`per_step.csv`, `report.json` runs,
+  and the ratio decomposition's `nonfinite_steps`). The `native` launch strategy in
   consistency mode `off` does not install RL-Kernel worker entrypoints or `sitecustomize`
   (`NativeHookInjection` leaves workers native), so it relies on upstream AReaL#3
   (`log_rollout_train_consistency_stats`); runs launched through RL-Kernel worker entrypoints

@@ -24,7 +24,8 @@ Writes ``report.json``, ``REPORT.md``, ``per_eval.csv``, ``per_step.csv`` and ``
 frozen at ``v0.1.0`` with the legacy placeholder names (``ratio_deviation_numeric``,
 ``ratio_deviation_policy_lag``), which ``report.py`` and ``pilot_a_report.py`` expose as
 ``same_version_ratio_abs_dev`` and ``stale_ratio_abs_dev`` so Native runs are not misread
-as pure policy lag.
+as pure policy lag and Strict runs are read that way only when B1 passes the strict
+consistency gate. Non-finite metric values stay as ``<metric>_nonfinite`` flags.
 """
 
 from __future__ import annotations
@@ -187,6 +188,18 @@ def max_drawdown(values: Sequence[float]) -> float | None:
     return worst
 
 
+def nonfinite_metrics(record: Mapping[str, Any]) -> dict[str, list[int]]:
+    """Per metric: updates whose captured value was non-finite (``<metric>_nonfinite``)."""
+
+    out: dict[str, list[int]] = {}
+    for step in record.get("steps", []):
+        updates = int(step["updates"])
+        for key, value in step.items():
+            if value and key.endswith("_nonfinite"):
+                out.setdefault(key[: -len("_nonfinite")], []).append(updates)
+    return dict(sorted(out.items()))
+
+
 # --------------------------------------------------------------------------- per run
 
 
@@ -209,6 +222,7 @@ class RunSummary:
     staleness: dict[str, Any]
     events: list[dict[str, Any]]
     drawdown: float | None
+    nonfinite: dict[str, list[int]]
     points: list[Point] = field(default_factory=list)
 
 
@@ -260,6 +274,7 @@ def summarize_run(
         staleness=dict(record.get("realized_staleness") or {}),
         events=stability_events(record),
         drawdown=max_drawdown(primary),
+        nonfinite=nonfinite_metrics(record),
         points=points,
     )
 
@@ -481,6 +496,12 @@ def _fmt(value: Any, digits: int = 3) -> str:
     return str(value)
 
 
+def _nonfinite_cell(nonfinite: Mapping[str, Sequence[int]]) -> str:
+    if not nonfinite:
+        return "none"
+    return ", ".join(f"{name} ({len(updates)})" for name, updates in nonfinite.items())
+
+
 def table_lines(group: Mapping[str, Any], view: ProtocolView) -> list[str]:
     header = (
         "| Mode | Quality at fixed budget | Steps-to-target | Time-to-target | "
@@ -528,7 +549,8 @@ def run_lines(runs: Sequence[RunSummary], view: ProtocolView) -> list[str]:
     header = (
         "| run | arm | phase | mode | seed | status | steps | start-up s | "
         + " | ".join(f"final {b}" for b in benches)
-        + f" | {view.primary} steps / h to target | step s | lag0 | mean lag | events |"
+        + f" | {view.primary} steps / h to target | step s | lag0 | mean lag | events | "
+        "nonfinite |"
     )
     lines = [header, "|" + "---|" * (header.count("|") - 1)]
     for r in runs:
@@ -541,7 +563,8 @@ def run_lines(runs: Sequence[RunSummary], view: ProtocolView) -> list[str]:
             + " | ".join(_fmt(r.final.get(b)) for b in benches)
             + f" | {reach} | {_fmt(r.steady_step_s, 2)} | "
             f"{_fmt(r.staleness.get('lag0_fraction'))} | "
-            f"{_fmt(r.staleness.get('mean_lag'), 2)} | {len(r.events)} |"
+            f"{_fmt(r.staleness.get('mean_lag'), 2)} | {len(r.events)} | "
+            f"{_nonfinite_cell(r.nonfinite)} |"
         )
     return lines
 
@@ -620,7 +643,7 @@ def per_eval_rows(records: Mapping[str, Mapping[str, Any]]) -> list[dict[str, An
 
 
 def per_step_rows(records: Mapping[str, Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Protocol ``reporting.per_step``."""
+    """Protocol ``reporting.per_step``, preserving capture's non-finite metric flags."""
 
     rows = []
     for run_id, record in records.items():
@@ -630,8 +653,17 @@ def per_step_rows(records: Mapping[str, Mapping[str, Any]]) -> list[dict[str, An
                 "arm": record.get("arm"),
                 "updates": step["updates"],
             }
+            mapped_flags: set[str] = set()
             for name, key in PER_STEP_FIELDS.items():
                 row[name] = step.get(key)
+                if key:
+                    flag_key = f"{key}_nonfinite"
+                    mapped_flags.add(flag_key)
+                    if step.get(flag_key) is not None:
+                        row[f"{name}_nonfinite"] = step[flag_key]
+            for key, value in step.items():
+                if key.endswith("_nonfinite") and key not in mapped_flags:
+                    row[key] = value
             row["step_time"] = step["duration_s"] - step.get("excluded_s", 0.0)
             for name, key in PER_STEP_TIMES.items():
                 row[name] = step.get("timeperf", {}).get(key)

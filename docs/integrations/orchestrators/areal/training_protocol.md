@@ -318,15 +318,20 @@ side by side, never subtracted: `same_version_ratio_abs_dev` (same-version
 training vs rollout tokens) and `stale_ratio_abs_dev` (stale tokens). The
 stale metric can be smaller than the same-version one, so their difference
 is not a decomposition. Under strict alignment the same-version deviation
-is 0 and the stale metric is pure policy lag; under the native regime it
-mixes policy lag with numerical mismatch. Policy lag is never counted as
-numerical error.
+is 0; the stale metric is pure policy lag only when B1 passes the strict
+consistency gate. If the gate fails or is not measured, the report does not
+attribute the stale deviation to policy lag alone and marks the interpretation
+as unverified. Under the native regime it mixes policy lag with numerical
+mismatch. Policy lag is never counted as numerical error. Non-finite metric
+values are kept as flags, never read as numbers.
 
 `configs/integrations/orchestrators/areal/protocol_v0.yaml` (`reporting.per_step`)
 remains frozen at `v0.1.0` with the legacy placeholder names
 (`ratio_deviation_numeric`, `ratio_deviation_policy_lag`), which `report.py` and
 `pilot_a_report.py` expose as `same_version_ratio_abs_dev` and
-`stale_ratio_abs_dev` so Native runs are not misread as pure policy lag.
+`stale_ratio_abs_dev` so Native runs are not misread as pure policy lag, and
+Strict runs are only interpreted that way when the strict consistency gate
+passes.
 
 **Failed runs.** A crashed run may be rerun once with the same seed. Both runs
 are reported.
