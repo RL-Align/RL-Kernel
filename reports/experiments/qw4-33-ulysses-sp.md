@@ -53,7 +53,7 @@ hardware-gated):
   probe (unrun locally)
 
 The three hardware-gated modules also contain CPU fixture-validity tests, which
-pass locally (included in the 100 passed above) and validate the shared world-2/4
+pass locally (included in the 110 passed above) and validate the shared world-2/4
 exchange geometry/patterns without GPUs.
 
 Forced-AVX2 bounded harness subset:
@@ -175,9 +175,14 @@ hardware tests; ROCm qualification; GPU arithmetic invariance.
   blocking/major issues. Second independent re-review (`/tmp/qw4-work/fix/review2-33.md`)
   found two remaining P1s (GDN ownership oracle false positives; single-rank nested
   tensor bypassing synchronized preflight); both fixed in `c2f61b12`, with
-  zero-context review round 1 follow-ups fixed in `c3ff24e0`. Remaining minor
-  follow-ups (not blocking): prepending repo root to child `PYTHONPATH` in
-  hardware-gated test subprocesses, strengthening the real-wrapper side of the
-  contract test with per-rank-correct fake records, and timing robustness of the
-  supervisor descendant test (pid-file wait/zombie check). Hardware NCCL execution
-  evidence remains the primary open item before CUDA acceptance.
+  zero-context review round 1 follow-ups fixed in `c3ff24e0`. Zero-context review
+  round 2 over the full fix diff returned **PASS** with no blocking findings (only
+  non-blocking nits recorded). Remaining minor follow-ups (not blocking): prepending
+  repo root to child `PYTHONPATH` in hardware-gated test subprocesses, strengthening
+  the real-wrapper side of the contract test with per-rank-correct fake records,
+  timing robustness of the supervisor descendant test (pid-file wait/zombie check),
+  fork DeprecationWarning in bounded invalid-input workers, reference-helper nested
+  input `RuntimeError` outside the preflight contract, malformed-return tuple
+  unpacking in ownership helper checks, layout convenience-property oracle coverage,
+  and rank-symmetric nested test parametrization. Hardware NCCL execution evidence
+  remains the primary open item before CUDA acceptance.

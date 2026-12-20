@@ -1534,7 +1534,7 @@ asserted in pytest tests; backward is not part of the harness report dict.
 | locally invalid topology construction (`T=0`, negative/bad shards, bad rank) | `UlyssesSPError` | local `UlyssesSPError` (caller must agree topology before call; a rank raising first can leave peers blocking — caller precondition) |
 | invalid `channel_order` at layout construction | `UlyssesSPError` | local `UlyssesSPError` (not folded; caller must agree `channel_order` before collectives) |
 | invalid role tensor/geometry/dtype/device (including nested tensors rejected via `is_nested` before any `.shape`/shape transform), wrapper shape, `expected_global_heads`; empty observations; `general_errors`/role `error` | `UlyssesSPError` | observation -> `UlyssesSPPreflightError` on every rank |
-| nested output gradient passed to public `Tensor.backward` | N/A | PyTorch autograd rejects nested gradients before entering the custom backward (`RuntimeError: NestedTensorImpl doesn't support sizes`); documented caller precondition, not synchronized preflight |
+| nested output gradient passed to public `Tensor.backward` | N/A | PyTorch autograd rejects nested gradients before entering the custom backward (strided nested: `RuntimeError: Internal error: NestedTensorImpl doesn't support sizes...`; jagged may fail earlier with a shape-mismatch `RuntimeError`); documented caller precondition, not synchronized preflight |
 | `TorchDistributedUlyssesTransport` invalid `device` syntax at construction | `UlyssesSPError` | `UlyssesSPError` |
 | transport backend/API/device/group/configured mismatch; `group`+`transport` both set; `observe_error`; malformed transport observation/attributes/inconsistent metadata | Ignored / N/A (`P=1` does not inspect transport or dist) | observation -> `UlyssesSPPreflightError` on every rank |
 | simulation split/shape/type/CPU/nested-tensor errors | `UlyssesSPError` | `UlyssesSPError` |
@@ -1546,7 +1546,7 @@ asserted in pytest tests; backward is not part of the harness report dict.
 | double backward (grad mode enabled inside exchange/anchor backward or anchor) | `UlyssesSPError` | `UlyssesSPError` |
 | gathered record malformed field contents, invalid/non-JSON `layout_meta`, cross-rank canonical mismatch (including individually valid but differing topologies or `layout_meta`), split length/sum/pairwise incompatibility, `sp_rank`/`group_rank` permutation mismatch | `UlyssesSPError` (P=1 local validation) | observation/preflight -> `UlyssesSPPreflightError` on every rank |
 | custom transport `preflight` returns non-sequence/wrong-length/non-dict structure, or `all_to_all_single` returns wrong shape/dtype/device/layout | N/A | local `UlyssesSPUnavailable` (uniform custom-transport precondition; not synchronized) |
-| unsupported harness configuration (`sp_size`/`steps`/dtypes/channel_order/shard sums), invalid reference-helper arguments, non-CPU reference inputs, QSA `document_lengths` not summing to T | `UlyssesSPError` | `UlyssesSPError` |
+| unsupported harness configuration (`sp_size`/`steps`/dtypes/channel_order/shard sums), invalid dense reference-helper arguments, non-CPU reference inputs, QSA `document_lengths` not summing to T | `UlyssesSPError` | `UlyssesSPError` (nested reference-helper inputs are outside the preflight contract and may raise PyTorch `RuntimeError`) |
 
 ## 7. Module placement and test strategy
 
@@ -2111,6 +2111,11 @@ unrun cells):
     PyTorch autograd before entering the custom backward and remain a documented
     caller precondition; CSR fixture `crow_indices` corrected to legal `[0,2,4]` with
     invariants enabled; status matrix wording narrowed to actual SP4 inverse coverage.
+    Zero-context review round 1 findings (thread/fork-safe nested test fixtures,
+    failed-check schema alignment, nested-role validation noise reduction, helper
+    nested-rejection tests, and narrower exception-containment wording) were fixed in
+    `c3ff24e0`; round 2 over the full diff returned **PASS** with no blocking
+    findings (non-blocking nits recorded in PR draft/evidence).
 - Remaining gaps/limitations (not claimed fixed):
   - **CUDA/NCCL hardware execution is still unrun** (2-rank/4-rank modules, zero-shard
     world 2/4 probe, CUDA QSA strict-reference diagnostic, CUDA device binding/peer
