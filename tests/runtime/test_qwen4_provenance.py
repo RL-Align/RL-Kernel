@@ -4420,7 +4420,7 @@ def test_review39_round1_counterexamples(monkeypatch, fixture_catalog, fixture_p
     assert q4.OPERATOR_SPLIT_MISMATCH in _codes(verdict)
     assert not verdict.passed
 
-    # Aggregation cannot fill requested_backend=r_lkernel's implementation aux.
+    # Aggregation cannot fill requested_backend=rl_kernel's implementation aux.
     att_aux = {"operator_readback.implementation": "rl_kernel"}
     att = _entry(
         "hc.combine_norm",
@@ -4472,6 +4472,297 @@ def test_review39_round1_counterexamples(monkeypatch, fixture_catalog, fixture_p
     aux["vime.request.tensor_parallel_size"] = "4"
     verdict = q4.validate_qwen4_runtime_provenance(
         _set_entry(fixture_prov, "gemm", replace(base, auxiliary_evidence=aux)),
+        allow_metadata_only=True,
+    )
+    assert verdict.passed, verdict.issues
+
+
+def test_review39_round2_counterexamples(monkeypatch, fixture_catalog, fixture_prov):
+    from rl_engine.contracts.operators.attention import (
+        DowncastPoint,
+        ReductionOrder,
+        SplitKVExecutionPlan,
+        SplitKVMode,
+    )
+
+    base = fixture_prov.operators["gemm"]
+    dispatch_kwargs = dict(
+        role="gemm",
+        layer_scope="all_layers",
+        phase_scope="phase:decode",
+        platform="cuda",
+        kernel_id=base.kernel_id,
+        schedule_id=base.schedule_id,
+        accumulator_dtype="float32",
+        split_policy=_disabled_split(),
+        provenance_source="megatron",
+        production_ready=True,
+        reference_only=False,
+    )
+
+    def packed_payload(sequence_operator, *, outer_tp=1):
+        return {
+            "requested_backend": "auto",
+            "actual_backend": base.actual_backend,
+            "platform": "cuda",
+            "fallback": False,
+            "execution": {
+                "actual_backend": base.actual_backend,
+                "attention_phase": "decode",
+                "tp_world_size": outer_tp,
+                "sequences": [{"operator": sequence_operator}],
+            },
+        }
+
+    for sequence_operator in (
+        {
+            "actual_backend": base.actual_backend,
+            "attention_phase": "prefill",
+        },
+        {
+            "actual_backend": base.actual_backend,
+            "attention_mode": "mixed",
+        },
+        {
+            "actual_backend": base.actual_backend,
+            "core_actual_backends": ["torch.reference"],
+        },
+        {
+            "actual_backend": base.actual_backend,
+            "tp_world_size": 4,
+            "tp_rank": 1,
+        },
+    ):
+        with pytest.raises(ValueError):
+            q4.operator_backend_from_dispatch_provenance(
+                packed_payload(sequence_operator),
+                **{**dispatch_kwargs, "phase_scope": "phase:decode"},
+            )
+    # Sequence-only topology evidence is lifted into aux and checked against topology.
+    sequence_topology_payload = packed_payload(
+        {
+            "actual_backend": base.actual_backend,
+            "attention_phase": "decode",
+            "tp_rank": 1,
+        }
+    )
+    record = q4.operator_backend_from_dispatch_provenance(
+        sequence_topology_payload, **dispatch_kwargs
+    )
+    assert record.entry.auxiliary_evidence["megatron.execution.sequences_operator.tp_rank"] == "1"
+    operators = dict(fixture_prov.operators)
+    operators.pop("gemm")
+    operators["gemm@phase=decode"] = record.entry
+    verdict = q4.validate_qwen4_runtime_provenance(
+        _resign(fixture_prov, operators=operators), allow_metadata_only=True
+    )
+    assert q4.TOPOLOGY_MEMBERSHIP in _codes(verdict)
+
+    # Serialized core_actual_backends and nested component backend evidence fail closed.
+    for aux_key, aux_value, expected_code in (
+        (
+            "vllm.execution.operator.core_actual_backends",
+            '["torch.reference"]',
+            q4.OPERATOR_REFERENCE_ONLY,
+        ),
+        (
+            "vllm.execution.operator.core_actual_backends",
+            '["core.a.v1","core.b.v1"]',
+            q4.OPERATOR_POLICY_MISMATCH,
+        ),
+        (
+            "vime.core.actual_backend",
+            "torch.reference",
+            q4.OPERATOR_REFERENCE_ONLY,
+        ),
+        (
+            "megatron.provider.actual_backend",
+            "torch.reference",
+            q4.OPERATOR_REFERENCE_ONLY,
+        ),
+        (
+            "result.actual_backend",
+            "torch.reference",
+            q4.OPERATOR_REFERENCE_ONLY,
+        ),
+        (
+            "operator_readback.backend_id",
+            "torch.reference",
+            q4.OPERATOR_REFERENCE_ONLY,
+        ),
+    ):
+        aux = dict(base.auxiliary_evidence)
+        aux[aux_key] = aux_value
+        verdict = q4.validate_qwen4_runtime_provenance(
+            _set_entry(fixture_prov, "gemm", replace(base, auxiliary_evidence=aux)),
+            allow_metadata_only=True,
+        )
+        assert expected_code in _codes(verdict), (aux_key, aux_value, verdict)
+
+    # OperatorReadback backend_id reference evidence is rejected at the adapter too.
+    readback = SimpleNamespace(
+        framework="vime",
+        target="training",
+        module="m",
+        case_id="c",
+        implementation="rl_kernel",
+        backend_id="torch.reference",
+        call_count=1,
+        execution_mode="eager",
+        provenance={
+            "platform": "cuda",
+            "execution": {"actual_backend": base.actual_backend},
+            "fallback": False,
+        },
+    )
+    with pytest.raises(ValueError):
+        q4.operator_backend_from_operator_readback(
+            readback,
+            role="gemm",
+            layer_scope="all_layers",
+            phase_scope="all",
+            platform="cuda",
+            kernel_id=base.kernel_id,
+            schedule_id=base.schedule_id,
+            accumulator_dtype="float32",
+            split_policy=_disabled_split(),
+            requested_backend=base.actual_backend,
+            production_ready=True,
+            reference_only=False,
+        )
+
+    # Non-phase `.mode` keys in split/config/request provenance are not phase markers.
+    aux = dict(base.auxiliary_evidence)
+    aux["vime.request.mode"] = "rollout_logprob"
+    aux["vime.contract.split_kv.mode"] = "fixed"
+    aux["operator_readback.provenance.split_kv.mode"] = "disabled"
+    verdict = q4.validate_qwen4_runtime_provenance(
+        _set_entry(fixture_prov, "gemm", replace(base, auxiliary_evidence=aux)),
+        allow_metadata_only=True,
+    )
+    assert verdict.passed, verdict.issues
+    split_spec_readback = SimpleNamespace(
+        framework="vime",
+        target="training",
+        module="m",
+        case_id="c",
+        implementation="rl_kernel",
+        backend_id=base.actual_backend,
+        call_count=1,
+        execution_mode="eager",
+        provenance={
+            "platform": "cuda",
+            "execution": {"actual_backend": base.actual_backend},
+            "split_kv": {
+                "mode": "disabled",
+                "fixed_split_size": None,
+                "strict_consistency": True,
+            },
+            "fallback": False,
+        },
+    )
+    spec_record = q4.operator_backend_from_operator_readback(
+        split_spec_readback,
+        role="gemm",
+        layer_scope="all_layers",
+        phase_scope="all",
+        platform="cuda",
+        kernel_id=base.kernel_id,
+        schedule_id=base.schedule_id,
+        accumulator_dtype="float32",
+        split_policy=_disabled_split(),
+        requested_backend=base.actual_backend,
+        production_ready=True,
+        reference_only=False,
+    )
+    verdict = q4.validate_qwen4_runtime_provenance(
+        _set_entry(fixture_prov, "gemm", spec_record.entry),
+        allow_metadata_only=True,
+    )
+    assert verdict.passed, verdict.issues
+
+    # OperatorReadback source-top-level bare topology fields are checked.
+    for aux_key, aux_value in (
+        ("operator_readback.provenance.world_size", "4"),
+        ("operator_readback.provenance.rank", "3"),
+    ):
+        aux = dict(base.auxiliary_evidence)
+        aux[aux_key] = aux_value
+        verdict = q4.validate_qwen4_runtime_provenance(
+            _set_entry(fixture_prov, "gemm", replace(base, auxiliary_evidence=aux)),
+            allow_metadata_only=True,
+        )
+        assert q4.TOPOLOGY_MEMBERSHIP in _codes(verdict), (aux_key, verdict)
+
+    # Legacy CP attention summary with a single complete nested plan is validated.
+    active_plan = SplitKVExecutionPlan(
+        requested_mode=SplitKVMode.FIXED,
+        requested_split_size=2,
+        actual_mode=SplitKVMode.FIXED,
+        actual_split_size=2,
+        boundaries=((0, 2), (2, 4)),
+        merge_order=ReductionOrder.GLOBAL_BLOCK_INDEX,
+        downcast_at=DowncastPoint.FINAL_WRITE,
+        backend="rlkernel.qwen4.split.qsa.v1",
+        source="contract_exact",
+        fallback=False,
+    )
+    active_split = rb.SplitPolicyReadback(
+        split_kind="kv_tokens",
+        requested_mode="fixed",
+        requested_split_size=2,
+        actual_mode="fixed",
+        actual_split_size=2,
+        splits=2,
+        boundaries=((0, 2), (2, 4)),
+        total_units=4,
+        merge_order="global_block_index",
+        downcast_at="final_write",
+        source="contract_exact",
+        fallback=False,
+        fallback_reasons=(),
+    )
+    monkeypatch.setattr(
+        q4,
+        "QWEN4_QUALIFIED_SPLIT_PLAN_BACKENDS",
+        {"cuda": ("rlkernel.qwen4.split.qsa.v1",), "rocm": ()},
+    )
+    qsa_role = "qsa.attention.decode"
+    qsa_key = "qsa.attention.decode@phase=decode"
+    qsa_base = fixture_prov.operators[qsa_key]
+    summary_payload = {
+        "requested_backend": "auto",
+        "actual_backend": qsa_base.actual_backend,
+        "platform": "cuda",
+        "fallback": False,
+        "attention_phase": "decode",
+        "capability": {
+            "backend_id": qsa_base.actual_backend,
+            "implementation_kind": "production",
+        },
+        "contract": {},
+        "requested_split_kv_policy": "fixed",
+        "requested_split_kv_size": 2,
+        "actual_split_kv_policy": "fixed",
+        "actual_split_kv_plans": [active_plan.to_dict()],
+    }
+    summary_record = q4.operator_backend_from_dispatch_provenance(
+        summary_payload,
+        role=qsa_role,
+        layer_scope="qsa_layers",
+        phase_scope="phase:decode",
+        platform="cuda",
+        kernel_id=qsa_base.kernel_id,
+        schedule_id=qsa_base.schedule_id,
+        accumulator_dtype="float32",
+        split_policy=active_split,
+        provenance_source="registry",
+        readback_domain="qwen4_qsa",
+        source_producer="qwen4_qsa_runtime",
+        auxiliary_evidence=_qsa_aux(qsa_role, include_generated=False),
+    )
+    verdict = q4.validate_qwen4_runtime_provenance(
+        _set_entry(fixture_prov, qsa_key, summary_record.entry),
         allow_metadata_only=True,
     )
     assert verdict.passed, verdict.issues

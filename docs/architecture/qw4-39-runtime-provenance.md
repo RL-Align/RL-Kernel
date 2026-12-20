@@ -157,7 +157,10 @@ aux keys whose dotted tail is `<axis>_world_size` or `<axis>_rank` for axes
 `fsdp/ep/sp/ple/tp/cp/dp` must equal the corresponding topology axis size/rank; common
 aliases (`tensor_parallel_size`/`context_parallel_size` etc.) and bare `world_size`/`rank`
 under row-ownership (`token_row_ownership`/`cp_row_ownership` -> CP axis) or
-`topology`/`execution`/source-top-level (-> global topology world/rank) are also checked;
+`topology`/`execution`/source-top-level/`operator_readback.provenance` top-level
+(-> global topology world/rank) are also checked; packed `execution.sequences[*].operator`
+topology fields are checked against outer/mutually-consistent values and lifted into aux
+(`<prefix>.execution.sequences_operator.<axis>_<kind>`) for strict topology comparison;
 malformed integer evidence fails closed, and `dispatch.pcp_cp_world_size`/`dispatch.pcp_cp_rank`
 must equal topology `groups["cp"]` (`TOPOLOGY_MEMBERSHIP`). Requested/configured topology fields
 (path segments such as `request`, `requested`, `config`, `contract`, `sharding`, `spec`,
@@ -923,12 +926,14 @@ Split policy (`SplitPolicyReadback`: `split_kind`, `requested_mode`, `requested_
   bypass reconciliation), multi-plan lists and plan-set evidence
   (`actual_split_kv_plan_set`/`split_kv_runtime_plan_set`/`split_kv_plan_set`) raise
   `ValueError`, and a single consistent active plan backend synthesizes missing
-  `split.plan_backend`. Validated single-plan list hashes are omitted from flattened aux
-  (unverified plan-list/plan-set aux keys fail strict). Requested-only
-  `requested_split_kv_*` aux fields accompanying no actual plan field are treated as
-  requested configuration and ignored rather than misclassified as an incomplete actual
-  plan. Serialized entries re-derive plan evidence from flattened aux fields and
-  `actual_split_boundaries_sha256`, compare against
+  `split.plan_backend`. Legacy summary mappings carrying summary-level split fields plus a
+  single complete nested `actual_split_kv_plans` entry are merged and conflict-checked
+  rather than rejected as incomplete. Validated plan fields are normalized into flattened
+  aux (`<prefix>.split_kv.*`, single-plan list hashes omitted; unverified plan-list/plan-set
+  aux keys fail strict). Requested-only `requested_split_kv_*` aux fields accompanying no
+  actual plan field are treated as requested configuration and ignored rather than
+  misclassified as an incomplete actual plan. Serialized entries re-derive plan evidence
+  from flattened aux fields and `actual_split_boundaries_sha256`, compare against
   the structured split policy, and emit `OPERATOR_SPLIT_KIND_MISMATCH`/
   `OPERATOR_SPLIT_MISMATCH`/`OPERATOR_SPLIT_BOUNDARIES` on any conflict; a caller-declared
   disabled policy can no longer hide actual active split execution evidence.
@@ -1147,7 +1152,13 @@ a scope outside the role's catalog scope raises. Field sourcing is explicit per 
     roles record component `det_gemm` (`execution.gemm_backend`) rather than the composite
     `execution.actual_backend` (`rlkernel.<platform>.det_gemm_swiglu`), while attention
     roles use nested core `execution.operator.actual_backend`; wrapper scalar `operator` IDs
-    never override an available nested execution backend. Source production/reference
+    never override an available nested execution backend. Packed
+    `execution.sequences[*].operator` mappings are also inspected for completeness,
+    reference/placeholder backend identity, `core_actual_backends` consistency/reference
+    checks, phase markers (shared phase attestation rules), and topology fields consistent
+    with outer execution evidence (lifted into aux for strict topology comparison as above);
+    non-reference nested component `actual_backend`/`backend_id` paths remain component
+    scoped while any reference/placeholder value fails closed. Source production/reference
     evidence (`production_ready`/`reference_only` bool keys found recursively in
     provenance) must agree and be bool (conflicts/non-bool raise `ValueError`); explicit
     flags and capability-derived flags may not contradict source flags (dispatch and
@@ -1157,7 +1168,11 @@ a scope outside the role's catalog scope raises. Field sourcing is explicit per 
     (`OPERATOR_NOT_PRODUCTION_READY`/`OPERATOR_REFERENCE_ONLY`), and contradictory
     flattened actual backend aux evidence (`OPERATOR_REFERENCE_ONLY`/
     `OPERATOR_POLICY_MISMATCH`/`OPERATOR_PLACEHOLDER`) while allowing a non-reference
-    `execution.actual_backend` wrapper to differ. `kernel_id`/`schedule_id` remain
+    `execution.actual_backend` wrapper to differ. Known same-level direct aux paths must
+    equal entry `actual_backend`; nested/component `actual_backend`/`backend_id` paths and
+    `operator_readback.backend_id` must be non-reference/non-placeholder (readback
+    `backend_id` reference also raises at the adapter), and flattened
+    `core_actual_backends` JSON lists must be non-conflicting and non-reference. `kernel_id`/`schedule_id` remain
     explicit required args; platform explicit cross-checked against top-level `platform`/
     `runtime_platform` and nested `execution.runtime_platform`; requested explicit or
     recorded provenance `requested_backend` (never overwritten). Target extraction paths
@@ -1311,15 +1326,17 @@ a scope outside the role's catalog scope raises. Field sourcing is explicit per 
     `dispatch.provenance_source`: phase-scoped values must match `phase_scope` (and chunked
     attestation); phase-agnostic entries may carry `dispatch.provenance_source` but none of
     the single-phase dispatch keys. It also re-checks flattened non-dispatch phase markers
-    (any aux key with dotted tail `attention_phase`/`attention_mode`/`mode`/
-    `prefill_request_count`/`decode_request_count`/`chunked_prefill_attested`/
-    `captured_attention_phases`, e.g. `operator_readback.provenance.*` or `vllm.*`): on
+    (aux keys whose path is a bare marker, or `<source>`/`operator_readback.provenance`
+    top-level, `execution.<marker>`, or `execution.operator.<marker>` for marker tails
+    `attention_phase`/`attention_mode`/`mode`/`prefill_request_count`/
+    `decode_request_count`/`chunked_prefill_attested`/`captured_attention_phases`): on
     phase-scoped entries markers must be non-mixed/known and match `phase_scope`/chunked/
     captured/count rules (`OPERATOR_PHASE_MISMATCH`); on phase-agnostic entries non-default
     single-phase markers are rejected (zero counts and `[]` captured are default no-ops).
-    Entries with no phase markers at all are accepted on explicit `phase_scope`; PCP
-    metadata is validated and `dispatch.pcp_cp_world_size`/`cp_rank` must match topology CP
-    axis. Missing/ambiguous
+    Non-phase `.mode` keys outside those paths (for example `split_kv.mode`,
+    `request.mode`, or `contract.split_kv.mode`) are not phase markers. Entries with no phase
+    markers at all are accepted on explicit `phase_scope`; PCP metadata is validated and
+    `dispatch.pcp_cp_world_size`/`cp_rank` must match topology CP axis. Missing/ambiguous
     marker, `mode/attention_phase/attention_mode="mixed"`, both
     `prefill_request_count>0` and `decode_request_count>0`, `decode` with
     `prefill_request_count>0`, `prefill`/`chunked_prefill` with `decode_request_count>0`,

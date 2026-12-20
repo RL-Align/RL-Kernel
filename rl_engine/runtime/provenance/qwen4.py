@@ -3339,6 +3339,8 @@ def _extract_source_split_plans(provenance: Mapping[str, Any]) -> list[dict[str,
                     raise ValueError(
                         f"split plan set evidence at {path}.{set_key} is unsupported in strict mode"
                     )
+            active_list_key: str | None = None
+            active_list: list[Any] | tuple[Any, ...] | None = None
             for list_key in _SPLIT_PLAN_LIST_KEYS:
                 if list_key in value and value[list_key] is not None:
                     raw_list = value[list_key]
@@ -3351,7 +3353,33 @@ def _extract_source_split_plans(provenance: Mapping[str, Any]) -> list[dict[str,
                         )
                     if any(not isinstance(item, Mapping) for item in raw_list):
                         raise ValueError(f"{path}.{list_key} entries must be mappings")
+                    active_list_key = list_key
+                    active_list = raw_list
             if any(key in value for key in _ACTUAL_SPLIT_PLAN_KEYS):
+                if (
+                    active_list_key is not None
+                    and active_list is not None
+                    and len(active_list) == 1
+                ):
+                    parent_fields = {
+                        key: item for key, item in value.items() if key in _SPLIT_PLAN_FIELD_MAP
+                    }
+                    child = active_list[0]
+                    for key, item in parent_fields.items():
+                        if key in child and child[key] != item:
+                            raise ValueError(f"conflicting split plan summary at {path}.{key}")
+                    merged = {
+                        key: item for key, item in child.items() if key in _SPLIT_PLAN_FIELD_MAP
+                    }
+                    for key, item in parent_fields.items():
+                        if key not in merged:
+                            merged[key] = item
+                    add_plan(_validate_split_plan_mapping(merged, path))
+                    for key in sorted(value):
+                        if key == active_list_key:
+                            continue
+                        visit(value[key], f"{path}.{key}")
+                    return
                 add_plan(_validate_split_plan_mapping(value, path))
             for key in sorted(value):
                 visit(value[key], f"{path}.{key}")
@@ -4381,6 +4409,31 @@ _PHASE_MARKER_TAILS = frozenset(
         "captured_attention_phases",
     }
 )
+_PHASE_SOURCE_PREFIXES = frozenset({"registry", "vllm", "megatron", "vime"})
+
+
+def _is_phase_marker_aux_key(aux_key: str) -> bool:
+    parts = aux_key.split(".")
+    tail = parts[-1]
+    if tail not in _PHASE_MARKER_TAILS:
+        return False
+    if len(parts) == 1:
+        return True
+    if aux_key in {"dispatch.attention_phase", "dispatch.chunked_prefill_attested"}:
+        return True
+
+    def marker_tail_after_prefix(rest: list[str]) -> bool:
+        if len(rest) == 1:
+            return True
+        if len(rest) == 2 and rest[0] == "execution":
+            return True
+        return len(rest) == 3 and rest[0] == "execution" and rest[1] == "operator"
+
+    if parts[0] in _PHASE_SOURCE_PREFIXES:
+        return marker_tail_after_prefix(parts[1:])
+    if parts[0] == "operator_readback" and len(parts) >= 3 and parts[1] == "provenance":
+        return marker_tail_after_prefix(parts[2:])
+    return False
 
 
 def _validate_non_dispatch_phase_aux(
@@ -4397,9 +4450,10 @@ def _validate_non_dispatch_phase_aux(
     for aux_key, aux_value in sorted(aux.items()):
         if aux_key.startswith("dispatch."):
             continue
+        if not _is_phase_marker_aux_key(aux_key):
+            continue
         tail = aux_key.rsplit(".", 1)[-1]
-        if tail in _PHASE_MARKER_TAILS:
-            markers.append((aux_key, tail, aux_value))
+        markers.append((aux_key, tail, aux_value))
     if not markers:
         return
     prefill_positive = False
@@ -4536,18 +4590,9 @@ def _validate_entry_phase_rules(
 ) -> None:
     aux = entry.auxiliary_evidence
     if entry.phase_scope == "all":
-        phase_marker_tails = {
-            "attention_phase",
-            "attention_mode",
-            "mode",
-            "prefill_request_count",
-            "decode_request_count",
-            "chunked_prefill_attested",
-            "captured_attention_phases",
-        }
         for aux_key, aux_value in aux.items():
             tail = aux_key.rsplit(".", 1)[-1]
-            if tail in phase_marker_tails or aux_key.startswith("dispatch.pcp_"):
+            if _is_phase_marker_aux_key(aux_key) or aux_key.startswith("dispatch.pcp_"):
                 if tail in ("prefill_request_count", "decode_request_count") and aux_value == "0":
                     continue
                 if tail == "captured_attention_phases" and aux_value == "[]":
@@ -4690,12 +4735,16 @@ def _topology_aux_target(tail: str, segments: list[str]) -> tuple[str | None, st
             return "cp", tail
         if any(segment in {"topology", "execution"} for segment in segments):
             return None, tail
-        if len(segments) == 1 and segments[0] in {
-            "registry",
-            "vllm",
-            "megatron",
-            "vime",
-        }:
+        if (
+            len(segments) == 1
+            and segments[0]
+            in {
+                "registry",
+                "vllm",
+                "megatron",
+                "vime",
+            }
+        ) or segments == ["operator_readback", "provenance"]:
             return None, tail
     return None
 
@@ -4760,6 +4809,137 @@ def _validate_aux_topology_evidence(
             )
 
 
+def _core_actual_backends_problems(value: Any) -> list[tuple[str, str]]:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError):
+            return [
+                (
+                    OPERATOR_POLICY_INVALID,
+                    "core_actual_backends must be a JSON list of strings",
+                )
+            ]
+    if not isinstance(value, (list, tuple)):
+        return [(OPERATOR_POLICY_INVALID, "core_actual_backends must be a list of strings")]
+    if any(not isinstance(item, str) or not item.strip() for item in value):
+        return [
+            (
+                OPERATOR_POLICY_INVALID,
+                "core_actual_backends entries must be non-empty strings",
+            )
+        ]
+    problems: list[tuple[str, str]] = []
+    if len(set(value)) > 1:
+        problems.append((OPERATOR_POLICY_MISMATCH, "conflicting core_actual_backends evidence"))
+    for item in value:
+        if is_reference_like(item):
+            problems.append(
+                (OPERATOR_REFERENCE_ONLY, "core_actual_backends contains reference identity")
+            )
+        elif placeholder_tokens_in(item):
+            problems.append(
+                (OPERATOR_PLACEHOLDER, "core_actual_backends contains placeholder token")
+            )
+    return problems
+
+
+def _mapping_topology_evidence(
+    mapping: Mapping[str, Any], path: str
+) -> dict[tuple[str | None, str], int]:
+    evidence: dict[tuple[str | None, str], int] = {}
+    for key, raw in mapping.items():
+        if not isinstance(key, str):
+            continue
+        tail = key.rsplit(".", 1)[-1]
+        segments = [segment.strip().lower() for segment in key.split(".")[:-1]]
+        target = _topology_aux_target(tail, segments)
+        if target is None:
+            continue
+        if any(_topology_segment_is_requested(segment) for segment in segments):
+            continue
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            raise ValueError(f"{path}.{key} execution topology evidence must be an integer")
+        evidence[target] = raw
+    return evidence
+
+
+def _validate_packed_sequence_evidence(
+    provenance: Mapping[str, Any],
+) -> dict[tuple[str | None, str], int]:
+    execution = provenance.get("execution")
+    if not isinstance(execution, Mapping):
+        return {}
+    sequences = execution.get("sequences")
+    if sequences is None:
+        return {}
+    if not isinstance(sequences, (list, tuple)):
+        return {}
+    if len(sequences) == 0:
+        return {}
+    outer: dict[tuple[str | None, str], int] = {}
+    candidates: list[tuple[Mapping[str, Any], str]] = [
+        (provenance, "provenance"),
+        (execution, "execution"),
+    ]
+    outer_operator = execution.get("operator")
+    if isinstance(outer_operator, Mapping):
+        candidates.append((outer_operator, "execution.operator"))
+    for mapping, label in candidates:
+        for target, value in _mapping_topology_evidence(mapping, label).items():
+            if target in outer and outer[target] != value:
+                raise ValueError("conflicting execution topology evidence in source provenance")
+            outer[target] = value
+    sequence_values: dict[tuple[str | None, str], int] = {}
+    for index, sequence in enumerate(sequences):
+        if not isinstance(sequence, Mapping):
+            raise ValueError("provenance execution.sequences entries must be mappings")
+        operator = sequence.get("operator")
+        if not isinstance(operator, Mapping):
+            continue
+        if "core_actual_backends" in operator:
+            problems = _core_actual_backends_problems(operator["core_actual_backends"])
+            if problems:
+                raise ValueError(
+                    f"execution.sequences[{index}].operator.core_actual_backends: "
+                    + "; ".join(message for _, message in problems)
+                )
+        for field in ("actual_backend", "gemm_backend", "backend_id"):
+            raw = operator.get(field)
+            if isinstance(raw, str):
+                if is_reference_like(raw):
+                    raise ValueError(
+                        f"execution.sequences[{index}].operator.{field} is reference-like"
+                    )
+                if placeholder_tokens_in(raw):
+                    raise ValueError(
+                        f"execution.sequences[{index}].operator.{field} has placeholder token"
+                    )
+        for target, value in _mapping_topology_evidence(
+            operator, f"execution.sequences[{index}].operator"
+        ).items():
+            if target in outer and outer[target] != value:
+                raise ValueError(
+                    "packed sequence topology evidence conflicts with outer execution topology"
+                )
+            if target in sequence_values and sequence_values[target] != value:
+                raise ValueError("conflicting packed sequence topology evidence")
+            sequence_values[target] = value
+    return sequence_values
+
+
+def _sequence_topology_aux(
+    prefix: str, values: Mapping[tuple[str | None, str], int]
+) -> dict[str, str]:
+    aux: dict[str, str] = {}
+    for (axis, kind), value in sorted(
+        values.items(), key=lambda item: (str(item[0][0]), item[0][1])
+    ):
+        name = f"{axis}_{kind}" if axis is not None else kind
+        aux[f"{prefix}.execution.sequences_operator.{name}"] = str(value)
+    return aux
+
+
 def _validate_aux_actual_backend_evidence(
     entry: Qwen4OperatorEntry,
     *,
@@ -4770,12 +4950,17 @@ def _validate_aux_actual_backend_evidence(
     for aux_key, aux_value in sorted(entry.auxiliary_evidence.items()):
         if "semantic_instance" in aux_key:
             continue
-        if aux_key == "operator_readback.backend_id":
-            continue
         segments = aux_key.split(".")
         tail = segments[-1]
+        if tail == "core_actual_backends":
+            path = f"{op_path}.auxiliary_evidence.{aux_key}"
+            for code, message in _core_actual_backends_problems(aux_value):
+                _add_issue(issues, code, path, message)
+            continue
         kind: str | None = None
-        if tail == "actual_backend":
+        if aux_key == "operator_readback.backend_id":
+            kind = "component"
+        elif tail == "actual_backend":
             if len(segments) >= 2 and segments[-2] == "execution":
                 kind = "wrapper"
             elif len(segments) >= 2 and segments[-2] == "operator":
@@ -4790,6 +4975,8 @@ def _validate_aux_actual_backend_evidence(
                 kind = "direct"
             elif aux_key == "operator_readback.provenance.actual_backend":
                 kind = "direct"
+            else:
+                kind = "component"
         elif tail == "gemm_backend":
             kind = "gemm"
         elif tail == "backend_id":
@@ -4804,6 +4991,8 @@ def _validate_aux_actual_backend_evidence(
                 kind = "direct"
             elif aux_key in {"backend_id", "operator_readback.provenance.backend_id"}:
                 kind = "direct"
+            else:
+                kind = "component"
         if kind is None:
             continue
         path = f"{op_path}.auxiliary_evidence.{aux_key}"
@@ -6201,6 +6390,13 @@ def _extract_phase_attestation(
         operator = execution.get("operator")
         if isinstance(operator, Mapping):
             maps.append(operator)
+        sequences = execution.get("sequences")
+        if isinstance(sequences, (list, tuple)):
+            for sequence in sequences:
+                if isinstance(sequence, Mapping):
+                    sequence_operator = sequence.get("operator")
+                    if isinstance(sequence_operator, Mapping):
+                        maps.append(sequence_operator)
 
     def collect(key: str) -> list[Any]:
         found: list[Any] = []
@@ -6513,6 +6709,7 @@ def operator_backend_from_dispatch_provenance(
     acc = _resolve_accumulator(accumulator_dtype, role)
     split = _resolve_split_policy(split_policy, role)
     source_split_plans = _extract_source_split_plans(prov)
+    sequence_topology = _validate_packed_sequence_evidence(prov)
     if provenance_source is not None:
         if provenance_source not in {"registry", "vllm", "megatron", "vime"}:
             raise ValueError(f"invalid provenance_source: {provenance_source!r}")
@@ -6587,12 +6784,17 @@ def operator_backend_from_dispatch_provenance(
     resolved_target = _extract_dispatch_target(prov, target)
     phase_aux = _extract_phase_attestation(prov, phase_scope=phase_scope)
     flat = flatten_provenance(prov, source=source, prefix=source)
-    _strip_validated_split_plan_list_flat(flat)
+    _strip_validated_split_plan_flat(flat, prefix=source, plans=source_split_plans)
+    sequence_aux = _sequence_topology_aux(source, sequence_topology)
+    for key, value in sequence_aux.items():
+        if key in flat and flat[key] != value:
+            raise ValueError(f"auxiliary evidence key collision at {key!r}")
     base_aux: dict[str, str] = {
         "dispatch.provenance_source": source,
         "dispatch.actual_backend_source": actual_source,
         **flat,
         **phase_aux,
+        **sequence_aux,
     }
     if resolved_target is not None:
         base_aux["dispatch.target"] = resolved_target
@@ -6734,9 +6936,12 @@ def operator_backend_from_operator_readback(
     recorded_requested = _extract_recorded_requested_backend(prov)
     if recorded_requested is not None and recorded_requested != requested_backend:
         raise ValueError("requested_backend must not overwrite recorded provenance value")
+    if is_reference_like(readback.backend_id) or placeholder_tokens_in(readback.backend_id):
+        raise ValueError("operator readback backend_id is reference/placeholder")
     acc = _resolve_accumulator(accumulator_dtype, role)
     split = _resolve_split_policy(split_policy, role)
     source_split_plans = _extract_source_split_plans(prov)
+    sequence_topology = _validate_packed_sequence_evidence(prov)
     try:
         actual, actual_source = extract_actual_backend(prov, role=role)
     except ValueError as exc:
@@ -6788,9 +6993,17 @@ def operator_backend_from_operator_readback(
     flat = flatten_provenance(
         prov, source="operator_readback", prefix="operator_readback.provenance"
     )
-    _strip_validated_split_plan_list_flat(flat)
+    _strip_validated_split_plan_flat(
+        flat,
+        prefix="operator_readback.provenance",
+        plans=source_split_plans,
+    )
     if helper_injected:
         flat.pop("operator_readback.provenance.runtime_platform", None)
+    sequence_aux = _sequence_topology_aux("operator_readback.provenance", sequence_topology)
+    for key, value in sequence_aux.items():
+        if key in flat and flat[key] != value:
+            raise ValueError(f"auxiliary evidence key collision at {key!r}")
     base_aux: dict[str, str] = {
         "operator_readback.actual_backend_source": actual_source,
         "operator_readback.actual_backend": actual,
@@ -6803,6 +7016,7 @@ def operator_backend_from_operator_readback(
         "operator_readback.execution_mode": readback.execution_mode,
         "operator_readback.platform_source": platform_source,
         **flat,
+        **sequence_aux,
     }
     standard = (
         _detect_standard_attention(readback.backend_id)
@@ -7013,10 +7227,49 @@ def operator_backend_from_gemm_backend(
 # --- PART6 ---
 
 
-def _strip_validated_split_plan_list_flat(flat: dict[str, str]) -> None:
+def _strip_validated_split_plan_flat(
+    flat: dict[str, str],
+    *,
+    prefix: str,
+    plans: Sequence[Mapping[str, Any]],
+) -> None:
     for key in list(flat):
-        if key.rsplit(".", 1)[-1] in _AUX_SPLIT_PLAN_LIST_TAILS:
+        tail = key.rsplit(".", 1)[-1]
+        if (
+            tail in _AUX_SPLIT_PLAN_LIST_TAILS
+            or tail in _SPLIT_PLAN_FIELD_MAP
+            or tail == "actual_split_boundaries_sha256"
+        ):
             del flat[key]
+    if not plans:
+        return
+    plan = plans[0]
+    base = f"{prefix}.split_kv"
+    field_outputs = (
+        ("requested_mode", "requested_split_kv_policy"),
+        ("requested_split_size", "requested_split_kv_size"),
+        ("actual_split_size", "actual_split_kv_size"),
+        ("splits", "actual_split_kv_count"),
+        ("merge_order", "split_kv_merge_order"),
+        ("downcast_at", "split_kv_downcast_at"),
+        ("backend", "split_kv_backend"),
+        ("source", "split_kv_plan_source"),
+    )
+    flat[f"{base}.actual_split_kv_policy"] = str(plan["actual_mode"])
+    for canonical, tail in field_outputs:
+        value = plan.get(canonical)
+        if value is not None:
+            flat[f"{base}.{tail}"] = str(value)
+    if "boundaries" in plan:
+        flat[f"{base}.actual_split_boundaries_sha256"] = sha256_hex(
+            [[start, end] for start, end in plan["boundaries"]]
+        )
+    if plan.get("acc_dtype") is not None:
+        flat[f"{base}.split_kv_accum_dtype"] = str(plan["acc_dtype"])
+    if plan.get("fallback") is not None:
+        flat[f"{base}.split_kv_fallback"] = "true" if plan["fallback"] else "false"
+    if plan.get("fallback_reason") is not None:
+        flat[f"{base}.split_kv_fallback_reason"] = str(plan["fallback_reason"])
 
 
 def _validate_adapter_split_plan_evidence(
