@@ -3150,6 +3150,518 @@ def _split_plan_backend_forbidden(value: str) -> bool:
     return False
 
 
+_SPLIT_PLAN_FIELD_MAP: dict[str, str] = {
+    "requested_split_kv_policy": "requested_mode",
+    "requested_split_kv_size": "requested_split_size",
+    "actual_split_kv_policy": "actual_mode",
+    "actual_split_kv_size": "actual_split_size",
+    "actual_split_kv_count": "splits",
+    "actual_split_boundaries": "boundaries",
+    "split_kv_merge_order": "merge_order",
+    "split_kv_accum_dtype": "acc_dtype",
+    "split_kv_downcast_at": "downcast_at",
+    "split_kv_backend": "backend",
+    "split_kv_plan_source": "source",
+    "split_kv_fallback": "fallback",
+    "split_kv_fallback_reason": "fallback_reason",
+}
+_ACTUAL_SPLIT_PLAN_KEYS = frozenset(
+    {
+        "actual_split_kv_policy",
+        "actual_split_kv_size",
+        "actual_split_kv_count",
+        "actual_split_boundaries",
+        "split_kv_merge_order",
+        "split_kv_downcast_at",
+        "split_kv_backend",
+        "split_kv_plan_source",
+        "split_kv_fallback",
+        "split_kv_fallback_reason",
+    }
+)
+_SPLIT_PLAN_LIST_KEYS = frozenset({"actual_split_kv_plans", "strict_core_row_plans"})
+_SPLIT_PLAN_SET_KEYS = frozenset(
+    {"actual_split_kv_plan_set", "split_kv_runtime_plan_set", "split_kv_plan_set"}
+)
+_AUX_SPLIT_PLAN_LIST_TAILS = frozenset(
+    {
+        "actual_split_kv_plans",
+        "actual_split_kv_plans_sha256",
+        "strict_core_row_plans",
+        "strict_core_row_plans_sha256",
+    }
+)
+
+
+def _validate_split_plan_mapping(mapping: Mapping[str, Any], path: str) -> dict[str, Any]:
+    plan: dict[str, Any] = {}
+    for source_key, canonical in _SPLIT_PLAN_FIELD_MAP.items():
+        if source_key not in mapping:
+            continue
+        raw = mapping[source_key]
+        if source_key == "actual_split_boundaries":
+            if not isinstance(raw, (list, tuple)):
+                raise ValueError(f"{path}.{source_key} must be a list of boundaries")
+            boundaries: list[tuple[int, int]] = []
+            previous_end: int | None = None
+            for interval in raw:
+                if not isinstance(interval, (list, tuple)) or len(interval) != 2:
+                    raise ValueError(f"{path}.{source_key} entries must be two-int pairs")
+                start, end = interval
+                if (
+                    isinstance(start, bool)
+                    or isinstance(end, bool)
+                    or not isinstance(start, int)
+                    or not isinstance(end, int)
+                    or start < 0
+                    or end <= start
+                ):
+                    raise ValueError(f"{path}.{source_key} requires 0 <= start < end")
+                if previous_end is not None and start != previous_end:
+                    raise ValueError(f"{path}.{source_key} must be contiguous in order")
+                previous_end = end
+                boundaries.append((start, end))
+            plan[canonical] = tuple(boundaries)
+        elif canonical in {"requested_mode", "actual_mode"}:
+            if not isinstance(raw, str) or raw not in SPLIT_MODES:
+                raise ValueError(f"{path}.{source_key} has invalid split mode {raw!r}")
+            plan[canonical] = raw
+        elif canonical in {"requested_split_size", "actual_split_size", "splits"}:
+            if raw is None:
+                if canonical == "splits":
+                    raise ValueError(f"{path}.{source_key} must be a positive int")
+                plan[canonical] = None
+            elif isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+                raise ValueError(f"{path}.{source_key} must be a positive int")
+            else:
+                plan[canonical] = raw
+        elif canonical == "acc_dtype":
+            acc = normalize_accumulator_dtype(raw)
+            if acc != "float32":
+                raise ValueError(f"{path}.{source_key} must be float32")
+            plan[canonical] = acc
+        elif canonical == "fallback":
+            if not isinstance(raw, bool):
+                raise ValueError(f"{path}.{source_key} must be bool")
+            plan[canonical] = raw
+        elif canonical == "fallback_reason":
+            if raw is None:
+                plan[canonical] = None
+            elif isinstance(raw, str) and raw.strip():
+                plan[canonical] = raw
+            else:
+                raise ValueError(f"{path}.{source_key} must be non-empty string or None")
+        else:
+            if raw is None:
+                if canonical in {"merge_order", "backend", "source"}:
+                    raise ValueError(f"{path}.{source_key} must be a non-empty string")
+                plan[canonical] = None
+            elif not isinstance(raw, str) or not raw.strip():
+                raise ValueError(f"{path}.{source_key} must be a non-empty string")
+            else:
+                plan[canonical] = raw
+    _validate_normalized_split_plan(plan, path)
+    return plan
+
+
+def _validate_normalized_split_plan(
+    plan: dict[str, Any], path: str, *, has_boundary_evidence: bool | None = None
+) -> None:
+    actual_mode = plan.get("actual_mode")
+    if actual_mode is None:
+        raise ValueError(f"{path} split plan evidence is missing actual_mode")
+    if actual_mode == "fixed":
+        if plan.get("actual_split_size") is None:
+            raise ValueError(f"{path} fixed split plan requires actual_split_size")
+    elif plan.get("actual_split_size") is not None:
+        raise ValueError(f"{path} actual_split_size requires fixed actual mode")
+    requested_mode = plan.get("requested_mode")
+    if requested_mode == "fixed":
+        if plan.get("requested_split_size") is None:
+            raise ValueError(f"{path} requested fixed split plan requires split size")
+    elif "requested_mode" in plan and plan.get("requested_split_size") is not None:
+        raise ValueError(f"{path} requested_split_size requires fixed requested mode")
+    fallback = plan.get("fallback")
+    if "requested_mode" in plan:
+        if requested_mode != actual_mode and not fallback:
+            raise ValueError(f"{path} requested/actual split modes differ without fallback")
+        if plan.get("requested_split_size") != plan.get("actual_split_size") and not fallback:
+            raise ValueError(f"{path} requested/actual split sizes differ without fallback")
+    boundaries = plan.get("boundaries")
+    if boundaries is not None:
+        if actual_mode != "disabled" and len(boundaries) == 0:
+            raise ValueError(f"{path} active split plan requires non-empty boundaries")
+        if actual_mode == "disabled" and len(boundaries) != 1:
+            raise ValueError(f"{path} disabled split plan requires exactly one boundary")
+        if actual_mode == "fixed":
+            split_size = plan.get("actual_split_size")
+            if isinstance(split_size, int):
+                for index, (start, end) in enumerate(boundaries):
+                    width = end - start
+                    if index < len(boundaries) - 1 and width != split_size:
+                        raise ValueError(f"{path} fixed split widths must match actual_split_size")
+                    if index == len(boundaries) - 1 and width > split_size:
+                        raise ValueError(
+                            f"{path} final fixed split width exceeds actual_split_size"
+                        )
+    if "splits" in plan and boundaries is not None and plan["splits"] != len(boundaries):
+        raise ValueError(f"{path} split count disagrees with boundaries")
+    if plan.get("fallback") is True:
+        if not plan.get("fallback_reason"):
+            raise ValueError(f"{path} fallback split plan requires fallback_reason")
+    elif plan.get("fallback_reason") is not None:
+        raise ValueError(f"{path} non-fallback split plan must have fallback_reason None")
+    if plan.get("downcast_at") not in (None, "final_write"):
+        raise ValueError(f"{path} split plan downcast_at must be final_write")
+    if has_boundary_evidence is False and actual_mode != "disabled" and "splits" not in plan:
+        raise ValueError(f"{path} active split plan evidence lacks boundaries and count")
+
+
+def _extract_source_split_plans(provenance: Mapping[str, Any]) -> list[dict[str, Any]]:
+    plans: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def add_plan(plan: dict[str, Any]) -> None:
+        key = canonical_json(plan)
+        if key not in seen:
+            seen.add(key)
+            plans.append(plan)
+
+    def visit(value: Any, path: str) -> None:
+        if isinstance(value, Mapping):
+            for set_key in _SPLIT_PLAN_SET_KEYS:
+                if set_key in value and value[set_key] is not None:
+                    raise ValueError(
+                        f"split plan set evidence at {path}.{set_key} is unsupported in strict mode"
+                    )
+            for list_key in _SPLIT_PLAN_LIST_KEYS:
+                if list_key in value and value[list_key] is not None:
+                    raw_list = value[list_key]
+                    if not isinstance(raw_list, (list, tuple)):
+                        raise ValueError(f"{path}.{list_key} must be a list or tuple")
+                    if len(raw_list) > 1:
+                        raise ValueError(
+                            f"multiple split execution plans at {path}.{list_key} are "
+                            "unsupported in strict mode"
+                        )
+                    if any(not isinstance(item, Mapping) for item in raw_list):
+                        raise ValueError(f"{path}.{list_key} entries must be mappings")
+            if any(key in value for key in _ACTUAL_SPLIT_PLAN_KEYS):
+                add_plan(_validate_split_plan_mapping(value, path))
+            for key in sorted(value):
+                visit(value[key], f"{path}.{key}")
+        elif isinstance(value, (list, tuple)):
+            for index, item in enumerate(value):
+                visit(item, f"{path}[{index}]")
+
+    visit(provenance, "provenance")
+    return plans
+
+
+def _split_plan_conflicts(
+    plan: Mapping[str, Any],
+    split_policy: SplitPolicyReadback,
+    *,
+    expected_backend: str | None = None,
+    boundary_hash: str | None = None,
+) -> list[tuple[str, str]]:
+    conflicts: list[tuple[str, str]] = []
+    kind = split_policy.split_kind
+    plan_active = plan.get("actual_mode") != "disabled"
+    policy_active = kind != "none"
+    if plan_active != policy_active:
+        conflicts.append(
+            (
+                OPERATOR_SPLIT_KIND_MISMATCH,
+                f"source split plan active={plan_active} "
+                f"(actual_mode={plan.get('actual_mode')!r}) conflicts with "
+                f"split_kind={kind!r}",
+            )
+        )
+        conflicts.append(
+            (
+                OPERATOR_SPLIT_MISMATCH,
+                "source split execution evidence conflicts with explicit split_policy",
+            )
+        )
+        return conflicts
+
+    def compare(field: str, expected: Any, label: str | None = None) -> None:
+        if field in plan and plan[field] != expected:
+            conflicts.append(
+                (
+                    OPERATOR_SPLIT_MISMATCH,
+                    f"source split plan {label or field}={plan[field]!r} conflicts with "
+                    f"split_policy {expected!r}",
+                )
+            )
+
+    if plan_active:
+        compare("requested_mode", split_policy.requested_mode)
+        compare("requested_split_size", split_policy.requested_split_size)
+        compare("actual_mode", split_policy.actual_mode)
+        compare("actual_split_size", split_policy.actual_split_size)
+        plan_count = plan.get("splits")
+        if plan_count is None and "boundaries" in plan:
+            plan_count = len(plan["boundaries"])
+        if plan_count is not None and plan_count != split_policy.splits:
+            conflicts.append(
+                (
+                    OPERATOR_SPLIT_MISMATCH,
+                    f"source split plan count={plan_count!r} conflicts with "
+                    f"split_policy splits={split_policy.splits!r}",
+                )
+            )
+        if "boundaries" in plan:
+            if split_policy.boundaries is None or tuple(plan["boundaries"]) != tuple(
+                split_policy.boundaries
+            ):
+                conflicts.append(
+                    (
+                        OPERATOR_SPLIT_BOUNDARIES,
+                        "source split plan boundaries conflict with split_policy boundaries",
+                    )
+                )
+                conflicts.append(
+                    (
+                        OPERATOR_SPLIT_MISMATCH,
+                        "source split plan boundaries conflict with split_policy",
+                    )
+                )
+        elif boundary_hash is not None and split_policy.boundaries is not None:
+            expected_hash = sha256_hex(
+                [[start, end] for start, end in split_policy.boundaries]
+            )
+            if boundary_hash != expected_hash:
+                conflicts.append(
+                    (
+                        OPERATOR_SPLIT_BOUNDARIES,
+                        "source split plan boundary digest conflicts with split_policy boundaries",
+                    )
+                )
+                conflicts.append(
+                    (
+                        OPERATOR_SPLIT_MISMATCH,
+                        "source split plan boundary digest conflicts with split_policy",
+                    )
+                )
+        for required in (
+            "merge_order",
+            "downcast_at",
+            "backend",
+            "source",
+            "fallback",
+        ):
+            if required not in plan:
+                conflicts.append(
+                    (
+                        OPERATOR_SPLIT_MISMATCH,
+                        f"active split plan evidence is missing required field {required!r}",
+                    )
+                )
+        compare("merge_order", split_policy.merge_order)
+        compare("downcast_at", split_policy.downcast_at)
+        compare("source", split_policy.source)
+        compare("fallback", split_policy.fallback)
+        plan_backend = plan.get("backend")
+        if plan_backend is not None:
+            if expected_backend is not None and plan_backend != expected_backend:
+                conflicts.append(
+                    (
+                        OPERATOR_SPLIT_MISMATCH,
+                        f"source split plan backend={plan_backend!r} conflicts with "
+                        f"split.plan_backend={expected_backend!r}",
+                    )
+                )
+            if not split_policy.fallback:
+                if not _split_source_valid(plan.get("source")):
+                    conflicts.append(
+                        (
+                            OPERATOR_SPLIT_MISMATCH,
+                            "source split plan source is reference/placeholder or malformed",
+                        )
+                    )
+                if _split_plan_backend_forbidden(plan_backend):
+                    conflicts.append(
+                        (
+                            OPERATOR_SPLIT_MISMATCH,
+                            "source split plan backend is forbidden/reference/not canonical",
+                        )
+                    )
+        if plan.get("fallback") and plan.get("fallback_reason"):
+            if plan["fallback_reason"] not in split_policy.fallback_reasons:
+                conflicts.append(
+                    (
+                        OPERATOR_SPLIT_MISMATCH,
+                        "source split fallback reason is missing from "
+                        "split_policy.fallback_reasons",
+                    )
+                )
+    else:
+        compare("requested_mode", split_policy.requested_mode)
+        compare("requested_split_size", split_policy.requested_split_size)
+        compare("actual_mode", split_policy.actual_mode)
+        compare("actual_split_size", split_policy.actual_split_size)
+        plan_count = plan.get("splits")
+        if plan_count is None and "boundaries" in plan:
+            plan_count = len(plan["boundaries"])
+        if plan_count is not None and plan_count != split_policy.splits:
+            conflicts.append(
+                (
+                    OPERATOR_SPLIT_MISMATCH,
+                    f"source split plan count={plan_count!r} conflicts with "
+                    f"split_policy splits={split_policy.splits!r}",
+                )
+            )
+        if "fallback" in plan:
+            compare("fallback", split_policy.fallback)
+            if plan.get("fallback") and plan.get("fallback_reason"):
+                if plan["fallback_reason"] not in split_policy.fallback_reasons:
+                    conflicts.append(
+                        (
+                            OPERATOR_SPLIT_MISMATCH,
+                            "source split fallback reason is missing from "
+                            "split_policy.fallback_reasons",
+                        )
+                    )
+    return conflicts
+
+
+def _parse_aux_int(value: str, key: str) -> int:
+    if value.strip().lower() in {"none", "null"}:
+        raise ValueError(f"auxiliary split evidence {key} must be an int")
+    if re.fullmatch(r"-?[0-9]+", value.strip()) is None:
+        raise ValueError(f"auxiliary split evidence {key} must be an int")
+    return int(value)
+
+
+def _extract_aux_split_plan_evidence(
+    aux: Mapping[str, str],
+) -> tuple[dict[str, Any] | None, str | None, list[str]]:
+    problems: list[str] = []
+    plan: dict[str, Any] = {}
+    boundary_hashes: list[str] = []
+    for key, value in sorted(aux.items()):
+        tail = key.rsplit(".", 1)[-1]
+        if tail in _SPLIT_PLAN_FIELD_MAP:
+            canonical = _SPLIT_PLAN_FIELD_MAP[tail]
+            try:
+                if canonical in {"requested_mode", "actual_mode"}:
+                    if value not in SPLIT_MODES:
+                        raise ValueError(f"invalid split mode {value!r}")
+                    parsed: Any = value
+                elif canonical in {"requested_split_size", "actual_split_size", "splits"}:
+                    parsed = _parse_aux_int(value, key)
+                elif canonical == "boundaries":
+                    payload = json.loads(value)
+                    if not isinstance(payload, list):
+                        raise ValueError("boundaries must be a JSON list")
+                    normalized_boundaries: list[tuple[int, int]] = []
+                    previous_end: int | None = None
+                    for interval in payload:
+                        if not isinstance(interval, list) or len(interval) != 2:
+                            raise ValueError("boundaries entries must be two-int pairs")
+                        start, end = interval
+                        if (
+                            isinstance(start, bool)
+                            or isinstance(end, bool)
+                            or not isinstance(start, int)
+                            or not isinstance(end, int)
+                            or start < 0
+                            or end <= start
+                        ):
+                            raise ValueError("boundaries require 0 <= start < end")
+                        if previous_end is not None and start != previous_end:
+                            raise ValueError("boundaries must be contiguous in order")
+                        previous_end = end
+                        normalized_boundaries.append((start, end))
+                    parsed = tuple(normalized_boundaries)
+                elif canonical == "acc_dtype":
+                    parsed = normalize_accumulator_dtype(value)
+                    if parsed != "float32":
+                        raise ValueError("split plan accumulator must be float32")
+                elif canonical == "fallback":
+                    if value.strip().lower() not in {"true", "false"}:
+                        raise ValueError("split plan fallback must be true/false")
+                    parsed = value.strip().lower() == "true"
+                elif canonical == "fallback_reason":
+                    parsed = value
+                else:
+                    if not value.strip():
+                        raise ValueError("split plan field must be non-empty")
+                    parsed = value
+            except ValueError as exc:
+                problems.append(f"{key}: {exc}")
+                continue
+            if canonical in plan and plan[canonical] != parsed:
+                problems.append(f"conflicting auxiliary split plan evidence at {key}")
+                continue
+            plan[canonical] = parsed
+        elif tail == "actual_split_boundaries_sha256":
+            boundary_hashes.append(value)
+        elif tail in _AUX_SPLIT_PLAN_LIST_TAILS:
+            problems.append(
+                f"auxiliary split plan list evidence at {key} is unsupported/unverified in strict"
+            )
+        elif (
+            "actual_split_kv_plan_set" in key
+            or "split_kv_plan_set" in key
+            or "split_kv_runtime_plan_set" in key
+        ):
+            problems.append(f"auxiliary split plan set evidence at {key} is unsupported in strict")
+    if len(set(boundary_hashes)) > 1:
+        problems.append("conflicting auxiliary split boundary digests")
+    boundary_hash = boundary_hashes[0] if boundary_hashes else None
+    if boundary_hash is not None and (
+        not isinstance(boundary_hash, str) or _HEX64_RE.fullmatch(boundary_hash) is None
+    ):
+        problems.append("auxiliary split boundary digest must be 64 lowercase hex characters")
+    if plan:
+        try:
+            _validate_normalized_split_plan(
+                plan,
+                "auxiliary_evidence",
+                has_boundary_evidence=boundary_hash is not None,
+            )
+        except ValueError as exc:
+            problems.append(str(exc))
+        if plan.get("actual_mode") != "disabled" and "boundaries" not in plan:
+            if boundary_hash is None and "splits" not in plan:
+                problems.append("active split plan evidence lacks boundaries and count")
+    elif boundary_hash is not None:
+        problems.append("split boundary digest present without split plan mode evidence")
+    if not plan and not boundary_hash and not problems:
+        return None, None, []
+    return (plan if plan else None), boundary_hash, problems
+
+
+def _validate_aux_split_plan_evidence(
+    entry: Qwen4OperatorEntry,
+    *,
+    op_path: str,
+    issues: list[RuntimeProvenanceIssue],
+) -> None:
+    aux = entry.auxiliary_evidence
+    plan, boundary_hash, problems = _extract_aux_split_plan_evidence(aux)
+    for message in problems:
+        _add_issue(
+            issues,
+            OPERATOR_SPLIT_MISMATCH,
+            f"{op_path}.split_policy",
+            message,
+        )
+    if plan is None:
+        return
+    expected_backend = aux.get("split.plan_backend")
+    for code, message in _split_plan_conflicts(
+        plan,
+        entry.split_policy,
+        expected_backend=expected_backend,
+        boundary_hash=boundary_hash,
+    ):
+        _add_issue(issues, code, f"{op_path}.split_policy", message)
+
+
 def _validate_split_policy(
     entry: Qwen4OperatorEntry,
     *,
@@ -3528,6 +4040,7 @@ def _validate_split_policy(
                     f"{base}.split_kind",
                     "active kv_tokens split evidence at CP>1/SP>1 is unsupported in v1",
                 )
+    _validate_aux_split_plan_evidence(entry, op_path=op_path, issues=issues)
 
 
 def _aux_has_fallback(aux: Mapping[str, str]) -> bool:
@@ -5567,6 +6080,7 @@ def operator_backend_from_dispatch_provenance(
         raise ValueError("schedule_id must be a non-empty string")
     acc = _resolve_accumulator(accumulator_dtype, role)
     split = _resolve_split_policy(split_policy, role)
+    source_split_plans = _extract_source_split_plans(prov)
     if provenance_source is not None:
         if provenance_source not in {"registry", "vllm", "megatron", "vime"}:
             raise ValueError(f"invalid provenance_source: {provenance_source!r}")
@@ -5641,6 +6155,7 @@ def operator_backend_from_dispatch_provenance(
     resolved_target = _extract_dispatch_target(prov, target)
     phase_aux = _extract_phase_attestation(prov, phase_scope=phase_scope)
     flat = flatten_provenance(prov, source=source, prefix=source)
+    _strip_validated_split_plan_list_flat(flat)
     base_aux: dict[str, str] = {
         "dispatch.provenance_source": source,
         "dispatch.actual_backend_source": actual_source,
@@ -5664,6 +6179,7 @@ def operator_backend_from_dispatch_provenance(
         standard_detected=standard,
     )
     aux = _merge_aux_parts(base_aux, _normalize_aux_optional(auxiliary_evidence))
+    _validate_adapter_split_plan_evidence(split, source_split_plans, aux)
     entry = Qwen4OperatorEntry(
         requested_backend=requested,
         actual_backend=actual,
@@ -5788,6 +6304,7 @@ def operator_backend_from_operator_readback(
         raise ValueError("requested_backend must not overwrite recorded provenance value")
     acc = _resolve_accumulator(accumulator_dtype, role)
     split = _resolve_split_policy(split_policy, role)
+    source_split_plans = _extract_source_split_plans(prov)
     try:
         actual, actual_source = extract_actual_backend(prov, role=role)
     except ValueError as exc:
@@ -5838,6 +6355,7 @@ def operator_backend_from_operator_readback(
     flat = flatten_provenance(
         prov, source="operator_readback", prefix="operator_readback.provenance"
     )
+    _strip_validated_split_plan_list_flat(flat)
     if helper_injected:
         flat.pop("operator_readback.provenance.runtime_platform", None)
     base_aux: dict[str, str] = {
@@ -5869,6 +6387,7 @@ def operator_backend_from_operator_readback(
         standard_detected=standard,
     )
     aux = _merge_aux_parts(base_aux, _normalize_aux_optional(auxiliary_evidence))
+    _validate_adapter_split_plan_evidence(split, source_split_plans, aux)
     entry = Qwen4OperatorEntry(
         requested_backend=requested_backend,
         actual_backend=actual,
@@ -6059,6 +6578,43 @@ def operator_backend_from_gemm_backend(
 
 
 # --- PART6 ---
+
+
+def _strip_validated_split_plan_list_flat(flat: dict[str, str]) -> None:
+    for key in list(flat):
+        if key.rsplit(".", 1)[-1] in _AUX_SPLIT_PLAN_LIST_TAILS:
+            del flat[key]
+
+
+def _validate_adapter_split_plan_evidence(
+    split_policy: SplitPolicyReadback,
+    plans: Sequence[Mapping[str, Any]],
+    aux: dict[str, str],
+) -> None:
+    if not plans:
+        return
+    expected_backend = aux.get("split.plan_backend")
+    messages: list[str] = []
+    for plan in plans:
+        for _, message in _split_plan_conflicts(
+            plan,
+            split_policy,
+            expected_backend=expected_backend,
+        ):
+            if message not in messages:
+                messages.append(message)
+    if messages:
+        raise ValueError(
+            "split_policy conflicts with source split plan evidence: " + "; ".join(messages)
+        )
+    if split_policy.split_kind != "none" and expected_backend is None:
+        backends = {plan.get("backend") for plan in plans if plan.get("backend") is not None}
+        if len(backends) == 1:
+            aux["split.plan_backend"] = next(iter(backends))
+        elif len(backends) > 1:
+            raise ValueError("source split plan evidence contains conflicting backends")
+        elif not split_policy.fallback:
+            raise ValueError("active source split plan evidence is missing backend")
 
 
 def _validate_split_plan_backend_adapter(platform: str, backend: str, source: str) -> None:

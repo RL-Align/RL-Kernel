@@ -3480,3 +3480,191 @@ def test_review39_p1_2_backend_and_flag_conflicts(fixture_catalog, fixture_prov)
             allow_metadata_only=True,
         )
         assert code in _codes(verdict)
+
+
+def test_review39_p1_1_split_plan_cross_check(monkeypatch, fixture_catalog, fixture_prov):
+    from rl_engine.contracts.operators.attention import (
+        DowncastPoint,
+        ReductionOrder,
+        SplitKVExecutionPlan,
+        SplitKVMode,
+    )
+
+    role = "qsa.attention.decode"
+    key = "qsa.attention.decode@phase=decode"
+    base = fixture_prov.operators[key]
+    active_plan = SplitKVExecutionPlan(
+        requested_mode=SplitKVMode.FIXED,
+        requested_split_size=2,
+        actual_mode=SplitKVMode.FIXED,
+        actual_split_size=2,
+        boundaries=((0, 2), (2, 4)),
+        merge_order=ReductionOrder.GLOBAL_BLOCK_INDEX,
+        downcast_at=DowncastPoint.FINAL_WRITE,
+        backend="rlkernel.qwen4.split.qsa.v1",
+        source="contract_exact",
+        fallback=False,
+    )
+    plan_dict = active_plan.to_dict()
+    payload = {
+        "requested_backend": "auto",
+        "actual_backend": base.actual_backend,
+        "platform": "cuda",
+        "fallback": False,
+        "attention_phase": "decode",
+        "capability": {
+            "backend_id": base.actual_backend,
+            "implementation_kind": "production",
+        },
+        "contract": {},
+        "split_kv": plan_dict,
+    }
+    dispatch_kwargs = dict(
+        role=role,
+        layer_scope="qsa_layers",
+        phase_scope="phase:decode",
+        platform="cuda",
+        kernel_id=base.kernel_id,
+        schedule_id=base.schedule_id,
+        accumulator_dtype="float32",
+        provenance_source="registry",
+        readback_domain="qwen4_qsa",
+        source_producer="qwen4_qsa_runtime",
+        auxiliary_evidence=_qsa_aux(role, include_generated=False),
+    )
+    # Actual fixed split evidence cannot be overridden by a caller-declared disabled policy.
+    with pytest.raises(ValueError):
+        q4.operator_backend_from_dispatch_provenance(
+            payload, split_policy=_disabled_split(), **dispatch_kwargs
+        )
+    # OperatorReadback adapter applies the same cross-check.
+    readback = SimpleNamespace(
+        framework="vime",
+        target="training",
+        module="m",
+        case_id="c",
+        implementation="rl_kernel",
+        backend_id=base.actual_backend,
+        call_count=1,
+        execution_mode="eager",
+        provenance={
+            "platform": "cuda",
+            "actual_backend": base.actual_backend,
+            "fallback": False,
+            "split_kv": plan_dict,
+        },
+    )
+    with pytest.raises(ValueError):
+        q4.operator_backend_from_operator_readback(
+            readback,
+            role=role,
+            layer_scope="qsa_layers",
+            phase_scope="phase:decode",
+            platform="cuda",
+            kernel_id=base.kernel_id,
+            schedule_id=base.schedule_id,
+            accumulator_dtype="float32",
+            split_policy=_disabled_split(),
+            requested_backend=base.actual_backend,
+            production_ready=True,
+            reference_only=False,
+            readback_domain="qwen4_qsa",
+            source_producer="qwen4_qsa_runtime",
+            auxiliary_evidence=_qsa_aux(role, include_generated=False),
+        )
+
+    # Serialized records also fail when auxiliary split-plan evidence contradicts
+    # the structured split policy.
+    plan_flat = rb.flatten_provenance({"split_kv": plan_dict}, source="registry")
+    serialized_aux = {**base.auxiliary_evidence, **plan_flat}
+    verdict = q4.validate_qwen4_runtime_provenance(
+        _set_entry(
+            fixture_prov,
+            key,
+            replace(base, split_policy=_disabled_split(), auxiliary_evidence=serialized_aux),
+        ),
+        allow_metadata_only=True,
+    )
+    assert q4.OPERATOR_SPLIT_MISMATCH in _codes(verdict)
+    assert not verdict.passed
+
+    # A consistent active policy matches the source plan and synthesizes plan backend.
+    monkeypatch.setattr(
+        q4,
+        "QWEN4_QUALIFIED_SPLIT_PLAN_BACKENDS",
+        {"cuda": ("rlkernel.qwen4.split.qsa.v1",), "rocm": ()},
+    )
+    active_split = rb.SplitPolicyReadback(
+        split_kind="kv_tokens",
+        requested_mode="fixed",
+        requested_split_size=2,
+        actual_mode="fixed",
+        actual_split_size=2,
+        splits=2,
+        boundaries=((0, 2), (2, 4)),
+        total_units=4,
+        merge_order="global_block_index",
+        downcast_at="final_write",
+        source="contract_exact",
+        fallback=False,
+        fallback_reasons=(),
+    )
+    record = q4.operator_backend_from_dispatch_provenance(
+        payload, split_policy=active_split, **dispatch_kwargs
+    )
+    assert record.entry.auxiliary_evidence["split.plan_backend"] == (
+        "rlkernel.qwen4.split.qsa.v1"
+    )
+    verdict = q4.validate_qwen4_runtime_provenance(
+        _set_entry(fixture_prov, key, record.entry), allow_metadata_only=True
+    )
+    assert verdict.passed, verdict.issues
+
+    # Matching mode/size/count but different boundaries is still rejected.
+    bad_boundary_plan = SplitKVExecutionPlan(
+        requested_mode=SplitKVMode.FIXED,
+        requested_split_size=2,
+        actual_mode=SplitKVMode.FIXED,
+        actual_split_size=2,
+        boundaries=((0, 2), (2, 3)),
+        merge_order=ReductionOrder.GLOBAL_BLOCK_INDEX,
+        downcast_at=DowncastPoint.FINAL_WRITE,
+        backend="rlkernel.qwen4.split.qsa.v1",
+        source="contract_exact",
+        fallback=False,
+    ).to_dict()
+    with pytest.raises(ValueError):
+        q4.operator_backend_from_dispatch_provenance(
+            {**payload, "split_kv": bad_boundary_plan},
+            split_policy=active_split,
+            **dispatch_kwargs,
+        )
+    # Multi-plan and plan-set evidence is rejected before strict entry construction.
+    with pytest.raises(ValueError):
+        q4.operator_backend_from_dispatch_provenance(
+            {**payload, "actual_split_kv_plans": [plan_dict, plan_dict]},
+            split_policy=active_split,
+            **dispatch_kwargs,
+        )
+    with pytest.raises(ValueError):
+        q4.operator_backend_from_dispatch_provenance(
+            {
+                **payload,
+                "actual_split_kv_plan_set": {"entries": [plan_dict], "batch_size": 1},
+            },
+            split_policy=active_split,
+            **dispatch_kwargs,
+        )
+    unverified_aux = {
+        **base.auxiliary_evidence,
+        "vllm.actual_split_kv_plans_sha256": "ab" * 32,
+    }
+    verdict = q4.validate_qwen4_runtime_provenance(
+        _set_entry(
+            fixture_prov,
+            key,
+            replace(base, split_policy=_disabled_split(), auxiliary_evidence=unverified_aux),
+        ),
+        allow_metadata_only=True,
+    )
+    assert q4.OPERATOR_SPLIT_MISMATCH in _codes(verdict)
