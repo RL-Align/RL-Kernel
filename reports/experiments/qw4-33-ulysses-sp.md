@@ -43,8 +43,9 @@ OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONPATH=. python3 -m pytest \
   tests/distributed/transports/test_ulysses_sp_nccl_zero_shard.py -q -rs
 ```
 
-Result: **100 passed, 3 skipped** in 102.64s (after independent review P1/P2 fixes
-and round-1 review fixes). Skipped items (all hardware-gated):
+Result: **110 passed, 3 skipped** in 139.23s (after independent review P1/P2 fixes,
+second re-review P1 fixes, and zero-context review round-1 fixes). Skipped items (all
+hardware-gated):
 
 - `test_ulysses_sp_nccl.py`: requires 2 visible CUDA GPUs + NCCL (unrun locally)
 - `test_ulysses_sp_nccl_sp4.py`: requires 4 visible CUDA GPUs + NCCL (unrun locally)
@@ -63,7 +64,7 @@ python3 -m pytest tests/validation/distributed/test_qwen4_ulysses_sp.py -q -rs \
   -k "qsa_harness or gdn_harness_reports or gdn_oracle"
 ```
 
-Result: **4 passed, 15 deselected** in 12.97s.
+Result: **4 passed, 18 deselected** in 13.08s.
 
 Forced-AVX2 pinned fixture hash check:
 
@@ -73,7 +74,7 @@ python3 -m pytest tests/validation/distributed/test_qwen4_ulysses_sp.py -q -rs \
   -k "default_fixture_sha256"
 ```
 
-Result: **1 passed, 18 deselected** in 14.01s (same pinned hashes as AVX512).
+Result: **1 passed, 21 deselected** in 13.18s (same pinned hashes as AVX512).
 
 Repository layout check:
 
@@ -81,7 +82,7 @@ Repository layout check:
 PYTHONPATH=. python3 ci/run.py layout -q
 ```
 
-Result: **40 passed, 1 skipped** in 11.82s.
+Result: **40 passed, 1 skipped** in 11.57s.
 
 Pre-commit on all changed files: trailing-whitespace, end-of-file, large-file,
 black, isort and flake8 hooks **Passed** (check-yaml no files).
@@ -104,8 +105,12 @@ hardware tests; ROCm qualification; GPU arithmetic invariance.
   cases; bounded SP1/SP2 report cases passed under forced AVX2.
 - GDN ownership expected slices now use independent fixed-geometry arithmetic
   (`_independent_gdn_rank_geometry`), not `GDNHeadSlicing`/`global_channel_range`;
-  fault-injection tests for Q/K channel swap, wrong rank, channel offset, and ignored
-  non-default channel order all fail the ownership controls as required.
+  fixture sizing also comes from independent geometry, and per-rank/per-role metadata
+  controls compare tested channel order, channel totals, global/local channel ranges
+  and canonical local conv-channel restoration against independent geometry;
+  fault-injection tests for Q/K channel swap, wrong rank, channel offset, ignored
+  non-default channel order (including equal-width `("k","q","v")` Q/K swap), broken
+  local restore, and inflated `channel_total` all fail ownership controls as required.
 - Fixture generation/oracles are isolated from global default dtype (explicit
   CPU/FP32 tensors + pinned numeric context); a test runs both harnesses and cleared
   oracle caches under `torch.set_default_dtype(torch.float64)`, comparing fixture
@@ -116,16 +121,24 @@ hardware tests; ROCm qualification; GPU arithmetic invariance.
   negative tests).
 - Real Gloo exchange/autograd (2-ranked and 4-ranked) compared raw-bit against
   independent simulation index math in both directions, including zero-token shards,
-  uneven shards, FP32/BF16/FP16, distinct asymmetric gradients, QSA SP2 and GDN SP2/SP4
-  wrapper forward/inverse backward with full per-role gradient checks, mixed
-  `requires_grad`/unused outputs, non-default subgroup with group-local ranks, and
-  QSA default SP2/dense-proxy SP4 fail-closed behavior.
+  uneven shards, FP32/BF16/FP16, distinct asymmetric gradients, QSA SP2 and GDN SP2
+  wrapper forward/inverse backward, GDN SP4 `to_head_sharded` forward/backward (SP4
+  inverse not covered), full per-role gradient checks, mixed `requires_grad`/unused
+  outputs (GDN SP2), non-default subgroup with group-local ranks, and QSA default
+  SP2/dense-proxy SP4 fail-closed behavior.
 - Real 2-rank Gloo SP1-reference closed loop passed: SP1 full reference -> token shard
   -> real Gloo all-to-all -> local per-head GDN / dense QSA reference -> real inverse
   exchange -> SP1 output/state/LSE raw-bit comparison.
 - Single-rank invalid inputs fail synchronously without hanging peers: rank-0 CSR
-  `a` (GDN wrapper) and sparse-COO output gradient (backward) both surface as
-  `UlyssesSPPreflightError` on both ranks in bounded 2-rank Gloo fork workers.
+  `a` (legal CSR fixture, GDN wrapper), sparse-COO output gradient (backward), and
+  nested-tensor GDN Q (rank 0 or rank 1), QSA Q, GDN/QSA inverse `out` all surface as
+  `UlyssesSPPreflightError` on both ranks in bounded 2-rank Gloo fork workers
+  (nested fixtures are built before fork to avoid fork/threadpool deadlocks).
+  Nested tensors are rejected via `is_nested` before any `.shape`/shape transform in
+  Qwen4 wrappers, algorithm observation/output validation, simulation/slicing helpers
+  and transport; nested output gradients passed to public `Tensor.backward` are
+  rejected by PyTorch autograd before the custom backward and are a documented caller
+  precondition.
 - Gathered record validation rejects contradictory peer records (`api_available=false`,
   `backend_supported=false`, `group_world_size` mismatch, mismatched/missing
   `observed_shape`, `shard_lengths` containing `None`, role/general error with
@@ -159,10 +172,12 @@ hardware tests; ROCm qualification; GPU arithmetic invariance.
   consumer; CLI/CI registration remains a maintainer decision.
 - Independent review (`/tmp/qw4-work/fix/codex-review-33.md`) P1/P2 findings were
   fixed in follow-up commits with two zero-context review rounds; round 2 found no
-  blocking/major issues. Remaining minor follow-ups (not blocking): preflight
-  hardening for `torch.nested` tensors (`.shape` raises before validation), prepending
-  repo root to child `PYTHONPATH` in hardware-gated test subprocesses, strengthening
-  the real-wrapper side of the contract test with per-rank-correct fake records, and
-  timing robustness of the supervisor descendant test (pid-file wait/zombie check).
-  Hardware NCCL execution evidence remains the primary open item before CUDA
-  acceptance.
+  blocking/major issues. Second independent re-review (`/tmp/qw4-work/fix/review2-33.md`)
+  found two remaining P1s (GDN ownership oracle false positives; single-rank nested
+  tensor bypassing synchronized preflight); both fixed in `c2f61b12`, with
+  zero-context review round 1 follow-ups fixed in `c3ff24e0`. Remaining minor
+  follow-ups (not blocking): prepending repo root to child `PYTHONPATH` in
+  hardware-gated test subprocesses, strengthening the real-wrapper side of the
+  contract test with per-rank-correct fake records, and timing robustness of the
+  supervisor descendant test (pid-file wait/zombie check). Hardware NCCL execution
+  evidence remains the primary open item before CUDA acceptance.
