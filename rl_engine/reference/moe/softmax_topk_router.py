@@ -66,6 +66,23 @@ with the leaf-tree gold.
 On CPU, ``torch.exp`` is not libdevice ``expf`` and may differ in the last
 place; the golden is the byte-for-byte oracle for the CUDA kernel only when it
 runs on a CUDA device. Every other step is IEEE-exact on both.
+
+Qwen4 strict-profile contract (checked against vLLM ``VLLM_TOPK_SOFTMAX_COMMIT``;
+``topkGating`` is the same for packed rows at ``90d317c0`` of #71659):
+
+* Logits are BF16 ``[T, 256]``. vLLM's gate is ``GateLinear(hidden, 256)`` with
+  BF16 weights and ``out_dtype=None``, so every FP32-output GEMM tier is off and
+  the logits are BF16 at every batch size; ``topk_softmax`` widens them per
+  element. The trainer's router GEMM must therefore emit BF16 too. FP32 logits
+  stay supported here for unit tests and the QW4-46 dtype ablation.
+* ``norm_topk_prob`` is absent from the pinned ``config.json``; the config class
+  default (``True`` in transformers 5.27) applies, so ``renormalize=True``.
+* Routing is ``RenormalizeNaive`` (softmax, top-k, renormalize), computed by
+  ``ops.topk_softmax`` when the experts are modular (SM90 CuTe-DSL, Triton) or
+  the DeepGEMM MegaMoE block runs. On SM100 the default BF16 backend is
+  FlashInfer TRT-LLM monolithic, which routes inside ``trtllm_bf16_moe`` and is
+  not covered by this golden; the strict profile pins ``VLLM_BATCH_INVARIANT=1``
+  (or ``--moe-backend triton``), which keeps ``topk_softmax``.
 """
 
 from __future__ import annotations
@@ -77,6 +94,11 @@ from torch import Tensor
 
 QWEN4_NUM_EXPERTS = 256
 QWEN4_TOP_K = 8
+QWEN4_ROUTER_LOGITS_DTYPE = torch.bfloat16
+QWEN4_NORM_TOPK_PROB = True
+QWEN4_ROUTED_SCALING_FACTOR = 1.0
+# vLLM main, the commit the arithmetic and the routing path above were read at.
+VLLM_TOPK_SOFTMAX_COMMIT = "5a7d9370292783505a50a55129d5b96f6ff933fc"
 _WARP = 32
 _LOAD_BYTES = 16
 
@@ -138,6 +160,15 @@ def _check_logits(logits: Tensor) -> None:
         raise ValueError("logits must be [T, E]")
     if logits.dtype not in (torch.float32, torch.bfloat16):
         raise TypeError("router logits must be FP32 or BF16")
+
+
+def check_qwen4_router_logits(logits: Tensor) -> None:
+    """Raise unless ``logits`` are what the Qwen4 strict profile routes: BF16 ``[T, 256]``."""
+    _check_logits(logits)
+    if logits.shape[1] != QWEN4_NUM_EXPERTS:
+        raise ValueError(f"Qwen4 router logits must have {QWEN4_NUM_EXPERTS} experts")
+    if logits.dtype != QWEN4_ROUTER_LOGITS_DTYPE:
+        raise TypeError("Qwen4 router logits must be BF16, as vLLM's gate emits them")
 
 
 def route_softmax(logits: Tensor) -> Tensor:
