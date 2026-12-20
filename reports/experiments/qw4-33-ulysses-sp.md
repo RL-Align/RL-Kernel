@@ -3,7 +3,8 @@
 This is a local CPU/Gloo validation record for branch `feat/qw4-33-ulysses-sp`.
 No CUDA or ROCm device was present (`nvidia-smi` absent,
 `torch.cuda.is_available() == False`). CUDA/ROCm hardware and GPU arithmetic
-SP1-equivalence are **not** claimed or measured here.
+SP1-equivalence are **not** claimed or measured here; all CUDA/NCCL tests are
+hardware-gated and unrun, and CUDA acceptance remains pending target-GPU execution.
 
 ## Environment
 
@@ -12,14 +13,21 @@ SP1-equivalence are **not** claimed or measured here.
   (`ATEN_CPU_CAPABILITY=avx2` exported before Python import)
 - Gloo available; no CUDA/HIP; `torch.distributed` not initialized for unit tests
 - Execution threads forced to 1 inside harness/contexts (`ambient=1` in runs)
+- Harness/oracle numeric context pins `torch.set_default_dtype(torch.float32)` and
+  disables CPU autocast; all fixture/oracle tensors specify CPU + dtype explicitly,
+  so global default dtype changes do not change fixture bytes/results
 - Measured allowlist recorded in `tests/validation/distributed/test_qwen4_ulysses_sp.py`:
   `{torch_version: 2.15.0+cpu, platform: linux, cpu_capability: AVX512|AVX2, byteorder: little}`
+- Pinned default fixture SHA-256 constants (`PINNED_FIXTURE_SHA256` in the same test module):
+  - QSA default: `caf0cd15b01b335f925c3577a1cc978e772ea2dbbc6bc5dd816c04035f33cf85`
+  - GDN default step 1: `dae166517ce46803660d47a88fdd01859cf4dc3b59dc1b917f08c133cbd2b08a`
 
 ## Commands and measured results
 
-Focused suite (includes real 2-rank and 4-rank CPU Gloo exchange/autograd tests,
-including uneven and zero-token shards; QSA/GDN harness reports; layout/slicing;
-tensor comparison; suite manifest; hardware-gated tests skipped locally):
+Focused suite (includes real 2-rank/4-rank CPU Gloo exchange/autograd tests,
+SP1-reference closed loop, invalid-input synchronized preflight tests, ownership
+fault-injection tests, QSA/GDN harness reports, layout/slicing, tensor comparison,
+suite manifest, CPU fixture tests in hardware-gated modules; hardware tests skipped):
 
 ```bash
 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONPATH=. python3 -m pytest \
@@ -35,11 +43,17 @@ OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONPATH=. python3 -m pytest \
   tests/distributed/transports/test_ulysses_sp_nccl_zero_shard.py -q -rs
 ```
 
-Result: **83 passed, 3 skipped** in 50.66s (after code-review blocking fixes). Skipped items:
+Result: **100 passed, 3 skipped** in 102.64s (after independent review P1/P2 fixes
+and round-1 review fixes). Skipped items (all hardware-gated):
 
 - `test_ulysses_sp_nccl.py`: requires 2 visible CUDA GPUs + NCCL (unrun locally)
 - `test_ulysses_sp_nccl_sp4.py`: requires 4 visible CUDA GPUs + NCCL (unrun locally)
-- `test_ulysses_sp_nccl_zero_shard.py`: opt-in supervised world 2/4 CUDA zero-shard probe (unrun locally)
+- `test_ulysses_sp_nccl_zero_shard.py`: opt-in supervised world 2/4 CUDA zero-shard
+  probe (unrun locally)
+
+The three hardware-gated modules also contain CPU fixture-validity tests, which
+pass locally (included in the 100 passed above) and validate the shared world-2/4
+exchange geometry/patterns without GPUs.
 
 Forced-AVX2 bounded harness subset:
 
@@ -49,9 +63,17 @@ python3 -m pytest tests/validation/distributed/test_qwen4_ulysses_sp.py -q -rs \
   -k "qsa_harness or gdn_harness_reports or gdn_oracle"
 ```
 
-Result: **4 passed, 8 deselected** in 12.71s. Both QSA and GDN harness reports
-passed with the AVX2 fingerprint; QSA strict-reference head-slice invariance and
-GDN per-head/batched oracle cases passed.
+Result: **4 passed, 15 deselected** in 12.97s.
+
+Forced-AVX2 pinned fixture hash check:
+
+```bash
+ATEN_CPU_CAPABILITY=avx2 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONPATH=. \
+python3 -m pytest tests/validation/distributed/test_qwen4_ulysses_sp.py -q -rs \
+  -k "default_fixture_sha256"
+```
+
+Result: **1 passed, 18 deselected** in 14.01s (same pinned hashes as AVX512).
 
 Repository layout check:
 
@@ -59,13 +81,13 @@ Repository layout check:
 PYTHONPATH=. python3 ci/run.py layout -q
 ```
 
-Result: **40 passed, 1 skipped** in 11.61s (after final implementation/test files).
+Result: **40 passed, 1 skipped** in 11.82s.
 
 Pre-commit on all changed files: trailing-whitespace, end-of-file, large-file,
 black, isort and flake8 hooks **Passed** (check-yaml no files).
 
-Not run: `mkdocs build --strict` (mkdocs not installed locally); CUDA/ROCm hardware
-tests; ROCm qualification; 4-rank GPU arithmetic invariance.
+Not run: `mkdocs build --strict` (mkdocs not installed locally); all CUDA/ROCm
+hardware tests; ROCm qualification; GPU arithmetic invariance.
 
 ## Harness claims and limits measured
 
@@ -80,35 +102,67 @@ tests; ROCm qualification; 4-rank GPU arithmetic invariance.
   equal shards, SP2 two-step carry, SP4 BF16-state/zero-shard `(0,2,0,2)` with
   per-head norm and non-default `channel_order`, and the suite-manifest SP1/SP2 FP32
   cases; bounded SP1/SP2 report cases passed under forced AVX2.
+- GDN ownership expected slices now use independent fixed-geometry arithmetic
+  (`_independent_gdn_rank_geometry`), not `GDNHeadSlicing`/`global_channel_range`;
+  fault-injection tests for Q/K channel swap, wrong rank, channel offset, and ignored
+  non-default channel order all fail the ownership controls as required.
+- Fixture generation/oracles are isolated from global default dtype (explicit
+  CPU/FP32 tensors + pinned numeric context); a test runs both harnesses and cleared
+  oracle caches under `torch.set_default_dtype(torch.float64)`, comparing fixture
+  hashes equal to the FP32-default run; pinned SHA-256 constants match on AVX512 and
+  AVX2.
+- Simulation wrappers now enforce the same fixed-shape/dtype/dense-CPU boundary
+  contract as real wrappers (including int64/sparse/wrong-head-dim/cross-rank dtype
+  negative tests).
 - Real Gloo exchange/autograd (2-ranked and 4-ranked) compared raw-bit against
-  independent simulation index math, including zero-token shards, QSA SP2 and GDN
-  SP2/SP4 wrappers, QSA default SP2 and dense-proxy SP4 fail-closed behavior.
+  independent simulation index math in both directions, including zero-token shards,
+  uneven shards, FP32/BF16/FP16, distinct asymmetric gradients, QSA SP2 and GDN SP2/SP4
+  wrapper forward/inverse backward with full per-role gradient checks, mixed
+  `requires_grad`/unused outputs, non-default subgroup with group-local ranks, and
+  QSA default SP2/dense-proxy SP4 fail-closed behavior.
+- Real 2-rank Gloo SP1-reference closed loop passed: SP1 full reference -> token shard
+  -> real Gloo all-to-all -> local per-head GDN / dense QSA reference -> real inverse
+  exchange -> SP1 output/state/LSE raw-bit comparison.
+- Single-rank invalid inputs fail synchronously without hanging peers: rank-0 CSR
+  `a` (GDN wrapper) and sparse-COO output gradient (backward) both surface as
+  `UlyssesSPPreflightError` on both ranks in bounded 2-rank Gloo fork workers.
+- Gathered record validation rejects contradictory peer records (`api_available=false`,
+  `backend_supported=false`, `group_world_size` mismatch, mismatched/missing
+  `observed_shape`, `shard_lengths` containing `None`, role/general error with
+  `validation_ok=true`, mixed-topology index overruns) as synchronized preflight errors
+  without TypeError/IndexError crashes.
+- Supervised probe kills the entire process group with bounded waits (SIGTERM grace
+  then SIGKILL group even after direct-child exit); descendant-ignores-SIGTERM
+  regression test passes; both main NCCL modules use `run_supervised_probe`.
 - Every harness report is in-process simulation (`exchange_execution:
   "in_process_simulation"`, `exchange_simulated_in_process_no_collective_ran` in
-  `notes`); the bounded 2-rank Gloo wrapper-vs-simulation cross-check is covered
-  in the transport test suite as the linked real-collective evidence.
+  `notes`); the real-Gloo tests above are the linked real-collective evidence.
 
 ## Unrun hardware / known gaps
 
 - 2-rank and 4-rank NCCL modules and the supervised zero-shard probe are
-  hardware-gated and unrun here. The zero-shard probe sidecar is the release gate
-  for any CUDA zero-token claim; `rccl` fails closed (unsupported).
+  hardware-gated and unrun here. Test code now covers both exchange directions,
+  FP32/BF16/FP16, full wrapper forward/backward gradients, subgroups, distinguishable
+  per-rank/head/token patterns, per-rank gathered diagnostic records, and
+  `num_heads=4` world-2/4 zero-shard probes with nonzero gradient routing; none of
+  these has target-GPU evidence yet. The zero-shard probe sidecar remains the release
+  gate for any CUDA zero-token claim; `rccl` fails closed (unsupported).
 - CUDA QSA strict-reference head-slice check in the exchange module is
-  diagnostic-only (sidecar `qsa_cuda_reference_head_slice`); pass-gated GPU
-  arithmetic invariance and production-kernel SP1 equality are owned by
+  diagnostic-only (sidecar per-rank `ranks` entries with aggregate status); pass-gated
+  GPU arithmetic invariance and production-kernel SP1 equality are owned by
   WS1/QW4-14..24 or an explicit maintainer waiver.
 - GDN conv/SiLU/gated-RMSNorm/QK-norm/gates and QSA sparse/indexer paths are
-  unexercised dependencies; GDN harness is a pre-conv recurrence proxy and QSA is
-  a dense causal stand-in.
+  unexercised dependencies; GDN harness is a pre-conv recurrence proxy and QSA is a
+  dense causal stand-in.
 - ROCm is unqualified and not claimed; follow-up maps to QW4-51/QW4-34 maintainer.
 - Suite manifest `ws2_suite/v1` is a new local format with no existing repo
   consumer; CLI/CI registration remains a maintainer decision.
-- The harness implementation was reviewed in one zero-context code review round
-  after commit; blocking findings were fixed, remaining non-blocking findings and
-  coverage gaps are recorded in the design §9 and PR draft. Hardware NCCL modules
-  remain unrun minimal smoke/diagnostic implementations (2-rank QSA diagnostic is
-  diagnostic-only; SP4 main module covers equal/uneven positive shards; world 2/4
-  zero-shard probe is opt-in supervised); production GPU arithmetic invariance stays
-  with WS1/QW4-14..24 or maintainer waiver. The suite manifest loader/test matrix
-  gaps, oracle fixture recipe divergence, unpinned SHA-256 constants, and edge-case
-  validation gaps from code review are recorded as follow-up, not claimed fixed.
+- Independent review (`/tmp/qw4-work/fix/codex-review-33.md`) P1/P2 findings were
+  fixed in follow-up commits with two zero-context review rounds; round 2 found no
+  blocking/major issues. Remaining minor follow-ups (not blocking): preflight
+  hardening for `torch.nested` tensors (`.shape` raises before validation), prepending
+  repo root to child `PYTHONPATH` in hardware-gated test subprocesses, strengthening
+  the real-wrapper side of the contract test with per-rank-correct fake records, and
+  timing robustness of the supervisor descendant test (pid-file wait/zombie check).
+  Hardware NCCL execution evidence remains the primary open item before CUDA
+  acceptance.
