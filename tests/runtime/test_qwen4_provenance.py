@@ -2178,7 +2178,7 @@ def test_aggregate_merge_and_plan_cp_gate(monkeypatch, fixture_catalog, fixture_
     att = _entry(
         "hc.combine_norm",
         layer_scope="all_layers",
-        phase_scope="all",
+        phase_scope="phase:decode",
         callsite_scope="callsite:attention",
         fallback=True,
         fallback_reasons=("attn fallback",),
@@ -2192,14 +2192,14 @@ def test_aggregate_merge_and_plan_cp_gate(monkeypatch, fixture_catalog, fixture_
     moe = _entry(
         "hc.combine_norm",
         layer_scope="all_layers",
-        phase_scope="all",
+        phase_scope="phase:decode",
         callsite_scope="callsite:moe",
         fallback=False,
         fallback_reasons=(),
         prior_rejections=("prior",),
         auxiliary_evidence={
             "dispatch.actual_backend_source": "execution.actual_backend",
-            "dispatch.attention_phase": "prefill",
+            "dispatch.attention_phase": "decode",
             "note": "same",
         },
         catalog=fixture_catalog,
@@ -2207,8 +2207,8 @@ def test_aggregate_merge_and_plan_cp_gate(monkeypatch, fixture_catalog, fixture_
     agg = q4.aggregate_role_readbacks(
         "hc.combine_norm",
         {
-            "hc.combine_norm@callsite=attention": att,
-            "hc.combine_norm@callsite=moe": moe,
+            "hc.combine_norm@phase=decode@callsite=attention": att,
+            "hc.combine_norm@phase=decode@callsite=moe": moe,
         },
         observed_phases=("decode",),
     )
@@ -3779,3 +3779,116 @@ def test_review39_p1_3_operator_readback_phase_attribution(fixture_prov):
         )
         verdict = q4.validate_qwen4_runtime_provenance(bad, allow_metadata_only=True)
         assert q4.OPERATOR_PHASE_MISMATCH in _codes(verdict), (aux_key, aux_value, verdict)
+
+
+def test_review39_p1_4_aggregate_preserves_strict_failures(
+    fixture_catalog, fixture_prov
+):
+    # A. Missing required QSA auxiliary evidence cannot be filled by another layer.
+    entries = {}
+    for index, layer_id in enumerate(q4.QSA_LAYER_IDS):
+        aux = _qsa_aux("qsa.mrope") if index == 0 else {}
+        entries[f"qsa.mrope@layer={layer_id}"] = _entry(
+            "qsa.mrope",
+            layer_scope=f"layer:{layer_id}",
+            phase_scope="all",
+            auxiliary_evidence=aux,
+            catalog=fixture_catalog,
+        )
+    operators = dict(fixture_prov.operators)
+    operators.pop("qsa.mrope")
+    operators.update(entries)
+    raw = _resign(fixture_prov, operators=operators)
+    raw_verdict = q4.validate_qwen4_runtime_provenance(raw, allow_metadata_only=True)
+    assert q4.OPERATOR_QSA_EVIDENCE in _codes(raw_verdict)
+    with pytest.raises(ValueError):
+        q4.aggregate_role_readbacks(
+            "qsa.mrope", entries, observed_phases=("decode",)
+        )
+
+    # B. Illegal fallback evidence cannot be silently discarded during aggregation.
+    key = "ple.gate_conv"
+    base = fixture_prov.operators[key]
+    illegal_fallback = _entry(
+        "ple.gate_conv",
+        phase_scope="all",
+        fallback=False,
+        fallback_reasons=("backend failed",),
+        catalog=fixture_catalog,
+    )
+    raw_verdict = q4.validate_qwen4_runtime_provenance(
+        _set_entry(fixture_prov, key, illegal_fallback),
+        allow_metadata_only=True,
+    )
+    assert q4.OPERATOR_FALLBACK in _codes(raw_verdict)
+    with pytest.raises(ValueError):
+        q4.aggregate_role_readbacks(
+            key, {key: illegal_fallback}, observed_phases=("decode",)
+        )
+    missing_reason = _entry(
+        "ple.gate_conv",
+        phase_scope="all",
+        fallback=True,
+        fallback_reasons=(),
+        catalog=fixture_catalog,
+    )
+    with pytest.raises(ValueError):
+        q4.aggregate_role_readbacks(
+            key, {key: missing_reason}, observed_phases=("decode",)
+        )
+    split_fb = replace(
+        _disabled_split(),
+        fallback=True,
+        fallback_reasons=("split fallback",),
+    )
+    bad_split_fallback = replace(
+        base,
+        split_policy=split_fb,
+        fallback=False,
+        fallback_reasons=(),
+    )
+    with pytest.raises(ValueError):
+        q4.aggregate_role_readbacks(
+            key, {key: bad_split_fallback}, observed_phases=("decode",)
+        )
+
+    # Phase-dependent evidence is validated before selector-dependent aux is dropped.
+    phase_bad = _entry(
+        "ple.gate_conv",
+        phase_scope="all",
+        auxiliary_evidence={
+            "dispatch.attention_phase": "decode",
+            "note": "same",
+        },
+        catalog=fixture_catalog,
+    )
+    raw_verdict = q4.validate_qwen4_runtime_provenance(
+        _set_entry(fixture_prov, key, phase_bad), allow_metadata_only=True
+    )
+    assert q4.OPERATOR_PHASE_MISMATCH in _codes(raw_verdict)
+    with pytest.raises(ValueError):
+        q4.aggregate_role_readbacks(
+            key, {key: phase_bad}, observed_phases=("decode",)
+        )
+
+    # Active non-fallback split entry missing split.plan_backend cannot be filled.
+    active_split = rb.SplitPolicyReadback(
+        split_kind="reduction_k",
+        requested_mode="fixed",
+        requested_split_size=2,
+        actual_mode="fixed",
+        actual_split_size=2,
+        splits=2,
+        boundaries=((0, 2), (2, 4)),
+        total_units=4,
+        merge_order="k_ascending",
+        downcast_at="final_write",
+        source="contract_exact",
+        fallback=False,
+        fallback_reasons=(),
+    )
+    missing_plan_backend = replace(base, split_policy=active_split)
+    with pytest.raises(ValueError):
+        q4.aggregate_role_readbacks(
+            key, {key: missing_plan_backend}, observed_phases=("decode",)
+        )

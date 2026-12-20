@@ -4497,6 +4497,120 @@ def _validate_non_dispatch_phase_aux(
         )
 
 
+def _validate_entry_phase_rules(
+    entry: Qwen4OperatorEntry,
+    *,
+    op_path: str,
+    issues: list[RuntimeProvenanceIssue],
+) -> None:
+    aux = entry.auxiliary_evidence
+    if entry.phase_scope == "all":
+        phase_marker_tails = {
+            "attention_phase",
+            "attention_mode",
+            "mode",
+            "prefill_request_count",
+            "decode_request_count",
+            "chunked_prefill_attested",
+            "captured_attention_phases",
+        }
+        for aux_key, aux_value in aux.items():
+            tail = aux_key.rsplit(".", 1)[-1]
+            if tail in phase_marker_tails or aux_key.startswith("dispatch.pcp_"):
+                if tail in ("prefill_request_count", "decode_request_count") and aux_value == "0":
+                    continue
+                if tail == "captured_attention_phases" and aux_value == "[]":
+                    continue
+                _add_issue(
+                    issues,
+                    OPERATOR_PHASE_MISMATCH,
+                    f"{op_path}.auxiliary_evidence.{aux_key}",
+                    "phase-agnostic entry must not carry single-phase attestation aux",
+                )
+    dispatch_attested = any(
+        key in aux
+        for key in (
+            "dispatch.provenance_source",
+            "dispatch.attention_phase",
+            "dispatch.chunked_prefill_attested",
+        )
+    ) or any(key.startswith("dispatch.pcp_") for key in aux)
+    if dispatch_attested:
+        if entry.phase_scope.startswith("phase:"):
+            expected_phase = entry.phase_scope[len("phase:") :]
+            if aux.get("dispatch.attention_phase") != expected_phase:
+                _add_issue(
+                    issues,
+                    OPERATOR_PHASE_MISMATCH,
+                    f"{op_path}.auxiliary_evidence.dispatch.attention_phase",
+                    "phase-scoped dispatch entry requires matching attention_phase aux",
+                )
+            if expected_phase in ("prefill", "chunked_prefill"):
+                expected_chunk = "true" if expected_phase == "chunked_prefill" else "false"
+                if aux.get("dispatch.chunked_prefill_attested") != expected_chunk:
+                    _add_issue(
+                        issues,
+                        OPERATOR_PHASE_MISMATCH,
+                        f"{op_path}.auxiliary_evidence.dispatch.chunked_prefill_attested",
+                        "prefill/chunked_prefill requires matching chunked attestation aux",
+                    )
+            else:
+                chunked_value = aux.get("dispatch.chunked_prefill_attested")
+                if chunked_value is not None and chunked_value != "false":
+                    _add_issue(
+                        issues,
+                        OPERATOR_PHASE_MISMATCH,
+                        f"{op_path}.auxiliary_evidence.dispatch.chunked_prefill_attested",
+                        "decode cannot attest chunked prefill",
+                    )
+        else:
+            if "dispatch.attention_phase" in aux or "dispatch.chunked_prefill_attested" in aux:
+                _add_issue(
+                    issues,
+                    OPERATOR_PHASE_MISMATCH,
+                    op_path,
+                    "phase-agnostic dispatch entry must not record single-phase aux",
+                )
+    _validate_non_dispatch_phase_aux(entry, op_path=op_path, issues=issues)
+    pcp_keys = (
+        "dispatch.pcp_cp_world_size",
+        "dispatch.pcp_cp_rank",
+        "dispatch.pcp_kv_storage",
+        "dispatch.pcp_attention_queries",
+        "dispatch.pcp_attention_merge",
+    )
+    if any(key.startswith("dispatch.pcp_") for key in aux):
+        if not all(key in aux for key in pcp_keys):
+            _add_issue(
+                issues,
+                OPERATOR_PHASE_MISMATCH,
+                op_path,
+                "PCP auxiliary attestation is incomplete",
+            )
+        else:
+            world_raw = aux["dispatch.pcp_cp_world_size"]
+            rank_raw = aux["dispatch.pcp_cp_rank"]
+            world_ok = re.fullmatch(r"[0-9]+", world_raw) is not None and int(world_raw) > 0
+            rank_ok = (
+                re.fullmatch(r"[0-9]+", rank_raw) is not None
+                and world_ok
+                and 0 <= int(rank_raw) < int(world_raw)
+            )
+            if (
+                not world_ok
+                or not rank_ok
+                or aux["dispatch.pcp_kv_storage"] != "token_sharded"
+                or aux["dispatch.pcp_attention_queries"] != "disjoint_cp_partitions"
+                or aux["dispatch.pcp_attention_merge"] != "rank_ordered_output_gather_no_reduction"
+            ):
+                _add_issue(
+                    issues,
+                    OPERATOR_PHASE_MISMATCH,
+                    op_path,
+                    "PCP auxiliary attestation has invalid metadata values",
+                )
+
+
 def _validate_operator_entry(
     entry: Qwen4OperatorEntry,
     key: str,
@@ -4960,111 +5074,7 @@ def _validate_operator_entry(
                 f"{op_path}.auxiliary_evidence.logp.fused_lm_head",
                 "logp entry requires logp.fused_lm_head true/false evidence",
             )
-    if entry.phase_scope == "all":
-        phase_marker_tails = {
-            "attention_phase",
-            "attention_mode",
-            "mode",
-            "prefill_request_count",
-            "decode_request_count",
-            "chunked_prefill_attested",
-            "captured_attention_phases",
-        }
-        for aux_key, aux_value in aux.items():
-            tail = aux_key.rsplit(".", 1)[-1]
-            if tail in phase_marker_tails or aux_key.startswith("dispatch.pcp_"):
-                if tail in ("prefill_request_count", "decode_request_count") and aux_value == "0":
-                    continue
-                if tail == "captured_attention_phases" and aux_value == "[]":
-                    continue
-                _add_issue(
-                    issues,
-                    OPERATOR_PHASE_MISMATCH,
-                    f"{op_path}.auxiliary_evidence.{aux_key}",
-                    "phase-agnostic entry must not carry single-phase attestation aux",
-                )
-    dispatch_attested = any(
-        key in aux
-        for key in (
-            "dispatch.provenance_source",
-            "dispatch.attention_phase",
-            "dispatch.chunked_prefill_attested",
-        )
-    ) or any(key.startswith("dispatch.pcp_") for key in aux)
-    if dispatch_attested:
-        if entry.phase_scope.startswith("phase:"):
-            expected_phase = entry.phase_scope[len("phase:") :]
-            if aux.get("dispatch.attention_phase") != expected_phase:
-                _add_issue(
-                    issues,
-                    OPERATOR_PHASE_MISMATCH,
-                    f"{op_path}.auxiliary_evidence.dispatch.attention_phase",
-                    "phase-scoped dispatch entry requires matching attention_phase aux",
-                )
-            if expected_phase in ("prefill", "chunked_prefill"):
-                expected_chunk = "true" if expected_phase == "chunked_prefill" else "false"
-                if aux.get("dispatch.chunked_prefill_attested") != expected_chunk:
-                    _add_issue(
-                        issues,
-                        OPERATOR_PHASE_MISMATCH,
-                        f"{op_path}.auxiliary_evidence.dispatch.chunked_prefill_attested",
-                        "prefill/chunked_prefill requires matching chunked attestation aux",
-                    )
-            else:
-                chunked_value = aux.get("dispatch.chunked_prefill_attested")
-                if chunked_value is not None and chunked_value != "false":
-                    _add_issue(
-                        issues,
-                        OPERATOR_PHASE_MISMATCH,
-                        f"{op_path}.auxiliary_evidence.dispatch.chunked_prefill_attested",
-                        "decode cannot attest chunked prefill",
-                    )
-        else:
-            if "dispatch.attention_phase" in aux or "dispatch.chunked_prefill_attested" in aux:
-                _add_issue(
-                    issues,
-                    OPERATOR_PHASE_MISMATCH,
-                    op_path,
-                    "phase-agnostic dispatch entry must not record single-phase aux",
-                )
-    _validate_non_dispatch_phase_aux(entry, op_path=op_path, issues=issues)
-    pcp_keys = (
-        "dispatch.pcp_cp_world_size",
-        "dispatch.pcp_cp_rank",
-        "dispatch.pcp_kv_storage",
-        "dispatch.pcp_attention_queries",
-        "dispatch.pcp_attention_merge",
-    )
-    if any(key.startswith("dispatch.pcp_") for key in aux):
-        if not all(key in aux for key in pcp_keys):
-            _add_issue(
-                issues,
-                OPERATOR_PHASE_MISMATCH,
-                op_path,
-                "PCP auxiliary attestation is incomplete",
-            )
-        else:
-            world_raw = aux["dispatch.pcp_cp_world_size"]
-            rank_raw = aux["dispatch.pcp_cp_rank"]
-            world_ok = re.fullmatch(r"[0-9]+", world_raw) is not None and int(world_raw) > 0
-            rank_ok = (
-                re.fullmatch(r"[0-9]+", rank_raw) is not None
-                and world_ok
-                and 0 <= int(rank_raw) < int(world_raw)
-            )
-            if (
-                not world_ok
-                or not rank_ok
-                or aux["dispatch.pcp_kv_storage"] != "token_sharded"
-                or aux["dispatch.pcp_attention_queries"] != "disjoint_cp_partitions"
-                or aux["dispatch.pcp_attention_merge"] != "rank_ordered_output_gather_no_reduction"
-            ):
-                _add_issue(
-                    issues,
-                    OPERATOR_PHASE_MISMATCH,
-                    op_path,
-                    "PCP auxiliary attestation has invalid metadata values",
-                )
+    _validate_entry_phase_rules(entry, op_path=op_path, issues=issues)
     _validate_quant_recipe(entry, role=role, qsa_cache=qsa_cache, op_path=op_path, issues=issues)
     _validate_split_policy(entry, role=role, topology=topology, op_path=op_path, issues=issues)
     if entry.split_policy.fallback:
@@ -7225,6 +7235,91 @@ def _aggregate_entries(role: str, entries: Any) -> list[tuple[str, Qwen4Operator
     return result
 
 
+def _aggregate_entry_problems(role: str, entry: Qwen4OperatorEntry) -> list[str]:
+    problems: list[str] = []
+    aux = entry.auxiliary_evidence
+    if not entry.fallback and entry.fallback_reasons:
+        problems.append("fallback_reasons present while fallback is false")
+    if entry.fallback and not entry.fallback_reasons:
+        problems.append("fallback entry requires non-empty fallback_reasons")
+    split = entry.split_policy
+    if split.fallback and not split.fallback_reasons:
+        problems.append("split fallback requires non-empty fallback_reasons")
+    if not split.fallback and split.fallback_reasons:
+        problems.append("split fallback_reasons present while split fallback is false")
+    if split.fallback and (
+        not entry.fallback
+        or not set(split.fallback_reasons).issubset(set(entry.fallback_reasons))
+    ):
+        problems.append("split fallback invariants are not propagated to entry fallback")
+    if _aux_has_fallback(aux) and not entry.fallback:
+        problems.append("auxiliary fallback evidence present while entry fallback is false")
+    phase_issues: list[RuntimeProvenanceIssue] = []
+    _validate_entry_phase_rules(entry, op_path="aggregate", issues=phase_issues)
+    problems.extend(
+        f"{issue.code}@{issue.path}: {issue.message}" for issue in phase_issues
+    )
+    split_issues: list[RuntimeProvenanceIssue] = []
+    _validate_aux_split_plan_evidence(entry, op_path="aggregate", issues=split_issues)
+    problems.extend(
+        f"{issue.code}@{issue.path}: {issue.message}" for issue in split_issues
+    )
+    plan_backend = aux.get("split.plan_backend")
+    if split.split_kind == "none":
+        if plan_backend is not None:
+            problems.append("kind 'none' entry must omit split.plan_backend")
+    elif not split.fallback:
+        if not isinstance(plan_backend, str) or not plan_backend:
+            problems.append("active non-fallback split entry requires split.plan_backend")
+        elif _split_plan_backend_forbidden(plan_backend):
+            problems.append("split.plan_backend is forbidden/reference/not canonical")
+    if role.startswith("qsa."):
+        if aux.get("qsa.readback_domain") != "qwen4_qsa":
+            problems.append("qsa role entry requires qsa.readback_domain=qwen4_qsa")
+        producer = aux.get("qsa.producer")
+        if (
+            not isinstance(producer, str)
+            or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", producer) is None
+            or is_placeholder_or_reference(producer)
+        ):
+            problems.append("qsa role entry requires valid non-placeholder qsa.producer")
+        if role in {"qsa.attention.prefill", "qsa.attention.decode"}:
+            fixed = {
+                "qsa.domain": "qsa_block_sparse",
+                "qsa.block_sparse": "true",
+                "qsa.output_gate": "sigmoid",
+                "qsa.indexer_required": "true",
+            }
+            for key, expected in fixed.items():
+                if aux.get(key) != expected:
+                    problems.append(f"qsa attention entry missing required evidence {key}")
+            kv_precision = aux.get("qsa.kv_precision")
+            if not isinstance(kv_precision, str) or not kv_precision:
+                problems.append("qsa attention entry missing qsa.kv_precision evidence")
+        if role == "qsa.kv_quant":
+            kind = aux.get("qsa.kv_quant.kind")
+            if kind not in {"paged_cache_write", "fused_roundtrip", "quantize_dequantize"}:
+                problems.append("qsa.kv_quant entry missing/invalid qsa.kv_quant.kind evidence")
+    if role == "logp":
+        if aux.get("logp.fused_lm_head") not in {"true", "false"}:
+            problems.append("logp entry requires logp.fused_lm_head true/false evidence")
+    catalog = QWEN4_QUALIFIED_OPERATOR_IDS
+    if isinstance(catalog, Mapping) and role in catalog:
+        identities = tuple(
+            item for item in catalog[role] if isinstance(item, QualifiedOperatorIdentity)
+        )
+        required: dict[str, set[str]] = {}
+        for identity in identities:
+            for key, expected in identity.required_aux.items():
+                required.setdefault(key, set()).add(expected)
+        for key, expected_values in sorted(required.items()):
+            if aux.get(key) not in expected_values:
+                problems.append(
+                    f"required qualified auxiliary evidence {key!r} is missing or mismatched"
+                )
+    return problems
+
+
 def aggregate_role_readbacks(
     role: str,
     entries: Any,
@@ -7296,6 +7391,13 @@ def aggregate_role_readbacks(
         parsed_entries.append((key, entry))
     if set(counts) != expected_cells or any(count != 1 for count in counts.values()):
         raise ValueError("aggregate entries must exactly partition the full role canvas")
+    for key, entry in parsed_entries:
+        problems = _aggregate_entry_problems(role, entry)
+        if problems:
+            raise ValueError(
+                f"aggregate entry {key!r} violates strict entry invariants: "
+                + "; ".join(problems)
+            )
     first = parsed_entries[0][1]
     semantic_fields = (
         "requested_backend",
