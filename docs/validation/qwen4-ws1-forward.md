@@ -169,7 +169,16 @@ python -m pytest -q tests/validation/models/test_qwen4_ws1_forward_chain.py \
     tests/validation/models/test_qwen4_veomni_trace.py
 ```
 
-The QW4-02 integration tests run when its module is available. They use
-synthetic provider state, round-trip 4- and 40-layer CPU traces, flip one
-bit at the second HC visit and check strict policy on identical invalid
-traces. Tests for unique sites and mandatory state require the newer API.
+The CPU fixture uses synthetic BF16 weights. It captures the FP32 state
+returned by the GDN sequence reference and the scale bytes used to
+dequantize NVFP4 K/V. At 11 tokens, the last query selects one of two
+complete four-token blocks plus the three-token tail. The QSA selector
+uses mean keys in place of a learned indexer. The selected tokens form
+the attention mask.
+
+With QW4-02 available, the tests round-trip 4- and 40-layer traces and
+locate a bit flip at the second HC visit. Three more tests change only
+the reported GDN state, selected block ID or KV scale after computation.
+All activation hashes must still match, and the comparator must identify
+the affected field and layer. Unique-site and mandatory-state checks
+require the newer trace API. This fixture does not exercise a live cache.

@@ -11,6 +11,11 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from rl_engine.contracts.operators.gdn import GDNContract
+from rl_engine.contracts.operators.qsa_block_select import QSABlockSelectContract
+from rl_engine.ops.attention.qsa_block_select import expand_qsa_selected_tokens, qsa_select_blocks
+from rl_engine.reference.linear_attn import gated_delta_rule_sequence
+from rl_engine.reference.quant.nvfp4_kv_quant import nvfp4_kv_dequantize, nvfp4_kv_quantize
 from rl_engine.validation.models.qwen4_veomni_trace import trace_veomni_forward
 from rl_engine.validation.models.qwen4_ws1_forward_chain import compare_forward_chains
 
@@ -20,9 +25,67 @@ class HC(nn.Module):
         return residual.unflatten(-1, (4, 2)).mean(-2), residual, None
 
 
-class QSA(nn.Module):
+class GDN(nn.Module):
+    """One request, one FP32 state slot, and a two-channel value head."""
+
+    def __init__(self):
+        super().__init__()
+        self.proj = nn.Linear(2, 8, bias=False)
+
     def forward(self, x):
-        return x, None
+        qkv, a, b = self.proj(x[0]).split((6, 1, 1), dim=-1)
+        y, bank = gated_delta_rule_sequence(
+            qkv,
+            a,
+            b,
+            torch.zeros(1),
+            torch.zeros(1),
+            torch.zeros(1, 1, 2, 2),
+            torch.tensor([0]),
+            torch.tensor([0, len(qkv)]),
+            contract=GDNContract(1, 1, 2, 2, scale=2**-0.5),
+        )
+        self.state = bank[0]
+        return y.transpose(0, 1)
+
+
+class QSA(nn.Module):
+    """A reduced budget forces a choice between two complete blocks at 11 tokens."""
+
+    def __init__(self):
+        super().__init__()
+        self.qkv = nn.Linear(2, 48, bias=False)
+        self.out = nn.Linear(16, 2, bias=False)
+
+    def forward(self, x):
+        q, k, v = self.qkv(x[0]).chunk(3, dim=-1)
+        packed, scales = nvfp4_kv_quantize(torch.stack((k, v)))
+        self.scale_bytes = scales.view(torch.uint8)
+        k, v = nvfp4_kv_dequantize(packed, scales, out_dtype=x.dtype)
+
+        # Mean keys stand in for a learned indexer. The actual selected
+        # blocks and partial tail determine which tokens attention reads.
+        contract = QSABlockSelectContract(block_topk=1, compress_ratio=4)
+        pos = torch.arange(len(q))
+        ratio = contract.compress_ratio
+        keys = k[: len(k) // ratio * ratio].reshape(-1, ratio, k.size(-1)).mean(1)
+        scores = q.float() @ keys.float().T
+        self.blocks = qsa_select_blocks(scores, pos, contract=contract, impl="golden")
+        tokens = expand_qsa_selected_tokens(self.blocks, pos, contract=contract)
+        mask = (tokens[..., None] == pos).any(dim=1)
+        y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+        return self.out(y).unsqueeze(0), None
+
+
+def provider_state(module, stage, digest):
+    if stage == "gdn_out_proj":
+        return {"gdn_state_hash": digest(module.state)}
+    if stage == "qsa_out_proj":
+        return {
+            "kv_fp4_scale_hash": digest(module.scale_bytes),
+            "qsa_selected_block_hash": digest(module.blocks),
+        }
+    return {}
 
 
 class Text(nn.Module):
@@ -48,7 +111,7 @@ class Text(nn.Module):
             layer.attn_hyper_connection = HC()
             layer.mlp_hyper_connection = HC()
             if i % 4 < 3:
-                layer.linear_attn = nn.Identity()
+                layer.linear_attn = GDN()
             else:
                 layer.self_attn = QSA()
             layer.mlp = nn.Identity()
@@ -80,8 +143,8 @@ def snapshot(**fields):
 def case(request):
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(923)
-        text = Text(getattr(request, "param", 4)).eval()
-        head = nn.Linear(2, 8, bias=False).eval()
+        text = Text(getattr(request, "param", 4)).bfloat16().eval()
+        head = nn.Linear(2, 8, bias=False).bfloat16().eval()
     api = SimpleNamespace(
         hash_tensor=lambda x: x.detach().clone(),
         OperatorTraceRecord=snapshot,
@@ -98,13 +161,15 @@ def case(request):
         api=api,
         text_model=text,
         lm_head=head,
-        token_ids=torch.tensor([2, 3, 5]),
+        token_ids=torch.tensor([2, 3, 5, 1, 7, 0, 2, 6, 3, 5, 4]),
         header=header,
-        metadata=lambda module, i, stage: {"kernel_id": type(module).__name__},
+        metadata=lambda module, i, stage: provider_state(module, stage, api.hash_tensor),
     )
 
 
-def test_residual_history_and_next_token_alignment(case):
+@pytest.mark.parametrize("tokens", [3, 11])
+def test_residual_history_and_next_token_alignment(case, tokens):
+    case["token_ids"] = case["token_ids"][:tokens]
     text, ids = case["text_model"], case["token_ids"]
     rows, selected = trace_veomni_forward(**case)
     assert len(rows) == 21
@@ -115,9 +180,25 @@ def test_residual_history_and_next_token_alignment(case):
     assert torch.equal(rows[6].ple_conv_state_hash, text.history)
     assert rows[-1].sublayer == "selected_token_logprob"
     logits = case["lm_head"](text(input_ids=ids[None], use_cache=False).last_hidden_state)
-    expected = logits.float().log_softmax(-1)[0, torch.arange(2), ids[1:]]
+    expected = logits.float().log_softmax(-1)[0, torch.arange(len(ids) - 1), ids[1:]]
     assert torch.equal(selected.view(torch.int32), expected.view(torch.int32))
     assert not selected.requires_grad
+
+
+def test_reduced_provider_state_matches_the_producing_layer(case):
+    rows, _ = trace_veomni_forward(**case)
+    layers = case["text_model"].layers
+    gdn_rows = [r for r in rows if r.sublayer == "gdn_out_proj"]
+    assert [r.layer_id for r in gdn_rows] == [0, 1, 2]
+    for row in gdn_rows:
+        assert row.gdn_state_hash.dtype == torch.float32
+        assert torch.equal(row.gdn_state_hash, layers[row.layer_id].linear_attn.state)
+    qsa = layers[3].self_attn
+    row = next(r for r in rows if r.sublayer == "qsa_out_proj")
+    assert torch.equal(row.kv_fp4_scale_hash, qsa.scale_bytes)
+    assert torch.equal(row.qsa_selected_block_hash, qsa.blocks)
+    assert qsa.blocks[-1].item() in (0, 1)
+    assert qsa.scale_bytes.shape == (2, 11, 1)
 
 
 def test_exception_removes_temporary_hooks_only(case):
@@ -178,14 +259,17 @@ def upstream_case(case):
     profile = {}
     if hasattr(api.RuntimeProvenance, "num_layers"):
         profile = dict(num_layers=depth, weight_version=7)
+    weights = [
+        p.detach().flatten() for name in ("text_model", "lm_head") for p in case[name].parameters()
+    ]
     header = api.RuntimeProvenance(
         checkpoint_revision="fixture",
-        weight_hash="a" * 64,
+        weight_hash=api.hash_tensor(torch.cat(weights)),
         requested_backend="cpu",
         actual_backend="cpu",
         kernel_schedule_id="eager",
         accumulator_dtype="float32",
-        quant_scale_rounding_id="fixture",
+        quant_scale_rounding_id="per16-e4m3fn",
         gdn_state_dtype="float32",
         qsa_indexer_dtype="bfloat16",
         ple_placement="cpu",
@@ -197,13 +281,6 @@ def upstream_case(case):
     )
 
     def metadata(module, index, stage):
-        # Synthetic provider state. Live callers must read their own state.
-        state = {}
-        if stage == "gdn_out_proj":
-            state["gdn_state_hash"] = api.hash_tensor(torch.tensor([index]))
-        elif stage == "qsa_out_proj":
-            state["kv_fp4_scale_hash"] = api.hash_tensor(torch.tensor([1.0]))
-            state["qsa_selected_block_hash"] = api.hash_tensor(torch.tensor([0, index]))
         return dict(
             kernel_id=type(module).__name__,
             requested_backend="cpu",
@@ -213,7 +290,7 @@ def upstream_case(case):
             accumulation_dtype="float32",
             weight_hash=header.weight_hash,
             fallback_used=False,
-            **state,
+            **provider_state(module, stage, api.hash_tensor),
         )
 
     case.update(api=api, header=header, metadata=metadata)
@@ -241,7 +318,7 @@ def test_qw4_02_one_bit_after_implementation_change(upstream_case):
     def flip_one_bit(module, args, output):
         value, *rest = output
         changed = value.contiguous().clone()
-        changed.view(torch.int32)[0, 1, 0].bitwise_xor_(1)
+        changed.view(torch.int16)[0, 1, 0].bitwise_xor_(1)
         return changed, *rest
 
     # Flip a bit only at the pre-MoE HC visit.
@@ -285,6 +362,36 @@ def test_qw4_02_qsa_state_is_compared_at_its_own_site(upstream_case):
     changed = replace(select, qsa_selected_block_hash="d" * 64)
     diff = compare_forward_chains(insert(select), insert(changed), depth=4)
     assert (diff.category, diff.index, diff.key) == ("state", 17, select.key)
+
+
+@pytest.mark.parametrize(
+    "layer,buffer,field",
+    [
+        (0, "state", "gdn_state_hash"),
+        (3, "blocks", "qsa_selected_block_hash"),
+        (3, "scale_bytes", "kv_fp4_scale_hash"),
+    ],
+)
+def test_qw4_02_state_drift_with_unchanged_activations(upstream_case, layer, buffer, field):
+    case, ref = upstream_case
+    block = case["text_model"].layers[layer]
+    provider = block.linear_attn if layer == 0 else block.self_attn
+
+    def corrupt_readback(module, args, output):
+        # Corrupt the completed state before the observer sees it. The
+        # operator has already computed this pass's output.
+        value = getattr(module, buffer)
+        if buffer == "blocks":
+            value[-1, 0].bitwise_xor_(1)  # Both block IDs are valid for the last query.
+        else:
+            value.view(torch.uint8).view(-1)[0].bitwise_xor_(1)
+
+    with provider.register_forward_hook(corrupt_readback):
+        other, _ = trace_veomni_forward(**case)
+    assert [r.tensor_hash for r in ref.records] == [r.tensor_hash for r in other.records]
+    diff = compare_forward_chains(ref, other, depth=4)
+    site = "gdn_out_proj" if layer == 0 else "qsa_out_proj"
+    assert (diff.category, diff.field, diff.key[0], diff.key[2]) == ("state", field, layer, site)
 
 
 def test_qw4_02_prompt_mismatch_survives_round_trip(upstream_case):
