@@ -10,7 +10,8 @@ from uuid import uuid4
 import torch
 
 from rl_engine.contracts.operators.qsa_block_select import qwen4_qsa_block_select_contract
-from rl_engine.models.qwen4.spec import OFFICIAL_FINGERPRINT
+from rl_engine.contracts.profiles.precision.qwen4 import Endpoint
+from rl_engine.models.qwen4.spec import LAYER_TYPES, OFFICIAL_FINGERPRINT
 
 _QSA = qwen4_qsa_block_select_contract(OFFICIAL_FINGERPRINT)
 
@@ -41,33 +42,45 @@ def _snapshot(indexer, selected, length):
 
 
 @contextmanager
-def observe_qsa(engine, layer: int, length: int, dtype: str):
+def observe_qsa(engine, layer: int, length: int, rollout: Endpoint):
     """Collect one layer on an otherwise idle offline engine. Remove only our hook."""
     config = engine.llm_engine.vllm_config
+    scheduler = config.scheduler_config
+    scheduled = getattr(scheduler, "max_num_scheduled_tokens", None)
     if (
         engine.get_world_size() != 1
         or not engine.llm_engine.model_config.enforce_eager
         or config.speculative_config is not None
         or engine.llm_engine.has_unfinished_requests()
-        or config.scheduler_config.max_num_batched_tokens < length
+        or scheduler.max_num_batched_tokens < length
+        or (scheduled is not None and scheduled < length)
     ):
         raise ValueError("QSA capture needs one idle eager worker, no MTP and one prefill batch")
 
     # apply_model may run in another process. Keep the handle and the snapshot
     # together on the worker until the second RPC, including on generation failure.
     owner = uuid4().hex
-    expected = "bf16" if dtype == "bfloat16" else dtype
+    expected_indexer = "bf16" if rollout.qsa_indexer_dtype == "bfloat16" else "fp8"
+    expected_main = ("nvfp4",) if rollout.kv_fp4 else ("auto", "bfloat16")
 
     def install(model):
         if hasattr(model, "_qw4_67_capture"):
             return "QSA capture already active"
         try:
-            indexer = model.language_model.model.layers[layer].self_attn.indexer
-            resolved = indexer.layer_id, indexer.indexer_kv_dtype
+            # A per-layer skip can silently override global NVFP4. Every QSA
+            # layer affects the scores even though we copy just one selection.
+            layers = model.language_model.model.layers
+            for i, kind in enumerate(LAYER_TYPES):
+                if kind != "full_attention":
+                    continue
+                attn = layers[i].self_attn
+                if attn.kv_cache_dtype not in expected_main:
+                    return f"main KV cache differs from the requested profile at layer {i}"
+                if (attn.indexer.layer_id, attn.indexer.indexer_kv_dtype) != (i, expected_indexer):
+                    return f"QSA layer or indexer KV dtype differs from the profile at layer {i}"
+            indexer = layers[layer].self_attn.indexer
         except (AttributeError, IndexError, KeyError, TypeError):
             return "expected the NVIDIA Qwen4Exp indexer on the worker"
-        if resolved != (layer, expected):
-            return "QSA layer or indexer KV dtype differs from the requested profile"
         result = []
 
         def observe(module, args, output):
@@ -92,7 +105,15 @@ def observe_qsa(engine, layer: int, length: int, dtype: str):
         del model._qw4_67_capture
         return result[0] if result else "QSA indexer did not run"
 
-    (error,) = engine.apply_model(install)
+    try:
+        (error,) = engine.apply_model(install)
+    except TypeError as exc:
+        if "type <class 'function'> is not serializable" not in str(exc):
+            raise
+        raise RuntimeError(
+            "QSA capture needs apply_model callbacks. Start a dedicated offline engine "
+            "with VLLM_ENABLE_V1_MULTIPROCESSING=0 before importing vLLM."
+        ) from exc
     if error is not None:
         raise ValueError(error)
     blocks = {}

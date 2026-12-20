@@ -108,17 +108,36 @@ This measures teacher-forced prefill. It does not exercise incremental decode.
 
 For an FP8 indexer comparison, pass `qsa_layer=3` to both calls to `record`
 to observe the first QSA layer. The default `None` leaves the worker untouched.
-Use an idle, dedicated offline vLLM engine with one NVIDIA worker,
-`enforce_eager=True`, no speculative decoding and enough batch capacity
-for the whole prompt. Use at least 2,052 identical tokens to exercise selection
-above the block budget. Set the indexer KV dtype to `bf16` on the reference
-and `fp8` on the trial. Keep the main attention KV recipe fixed.
+Use an idle offline engine with one NVIDIA worker, `enforce_eager=True` and
+no speculative decoding. Set `VLLM_ENABLE_V1_MULTIPROCESSING=0` in the
+dedicated process before importing vLLM. The pinned multiprocessing
+[serializer](https://github.com/vllm-project/vllm/blob/937ab3837e9b19af5e79681c800e3c2edd3920e5/vllm/v1/serial_utils.py#L220-L230)
+rejects Python callbacks by default. The in-process engine can run them
+directly with the default serialization protections.
+
+Run the two profiles separately on **the same BF16 weights**. This isolates
+the FP8 indexer experiment from FP8 checkpoint conversion.
+
+| Effective setting | Reference | Trial |
+| :--- | :--- | :--- |
+| `attention_config.indexer_kv_dtype` | `bf16` | `fp8` |
+| Main `kv_cache_dtype` with KV-FP4 on | `nvfp4` | `nvfp4` |
+| Prompt token IDs | Same 2,052 tokens | Same 2,052 tokens |
+| `max_num_batched_tokens` and `max_num_scheduled_tokens` if set | At least 2,052 | At least 2,052 |
+| `max_model_len` | At least 2,053 | At least 2,053 |
+
+vLLM reserves a position for the one discarded output token. For a longer
+prompt of length T, both scheduling limits must cover T and the model
+must support T + 1 positions. A per-layer skip can override the global
+cache setting. The worker checks the main cache and indexer dtype at all
+ten QSA layers before attaching the single hook. With KV-FP4 off, use
+`auto` or `bfloat16` on the BF16 model. Keep the main recipe fixed.
 
 vLLM's public prompt output omits block IDs. The adapter uses `LLM.apply_model`
 to attach a temporary forward hook to the
 [pinned indexer](https://github.com/vllm-project/vllm/blob/937ab3837e9b19af5e79681c800e3c2edd3920e5/vllm/models/qwen4_exp/nvidia/qsa_indexer.py#L215-L254).
-It checks the resolved indexer dtype and the request and position metadata
-from the private `_metadata()` method. It requires one full prefill invocation.
+It checks request and position metadata from the private `_metadata()`
+method and requires one full prefill invocation.
 It copies the selected IDs to CPU before another layer can overwrite them
 and removes the hook after generation, including on failure.
 The copy synchronizes the worker and transfers about 4 MiB for 2,052 tokens.
@@ -144,6 +163,9 @@ names the BF16 model without identifying the exact parent revision.
 Keep this pair pending until a trusted conversion record establishes the
 parent and the loaded PLE tables match. Repository revisions and index-file
 hashes cannot stand in for effective weight digests.
+Use a conversion that leaves the original BF16 PLE tables intact, then
+read them back from each loaded model. A prior BF16 load can supply an
+expected digest, but it cannot verify a fresh FP8 load.
 
 ## Isolate weight storage error on CPU
 

@@ -13,7 +13,7 @@ from rl_engine.integrations.engines.rollout.vllm.sampler import (
     VLLMSamplerConfig,
     VLLMSharedPrefixSampler,
 )
-from rl_engine.models.qwen4.spec import OFFICIAL_FINGERPRINT
+from rl_engine.models.qwen4.spec import LAYER_TYPES, OFFICIAL_FINGERPRINT
 from rl_engine.validation.models.qwen4_lowbit_rollout import compare_lowbit_rollout
 
 BASE = Endpoint(True, "e4m3-per16/v1", "float32", "bfloat16", "bfloat16", True, "bf16", "a" * 64)
@@ -24,7 +24,7 @@ IDS = [11, 7, 29, 7]
 class FakeLLM:
     def __init__(self):
         self.llm_engine = SimpleNamespace(
-            model_config=SimpleNamespace(logprobs_mode="raw_logprobs")
+            model_config=SimpleNamespace(logprobs_mode="raw_logprobs", max_model_len=len(IDS) + 1)
         )
         self.calls = []
         self.output = SimpleNamespace(
@@ -76,6 +76,7 @@ def sampler():
 
 
 def test_score_one_uncached_prompt_without_changing_sampler_defaults(sampler):
+    sampler.engine.apply_model = lambda fn: pytest.fail("unexpected QSA callback")
     capture = capture_qwen4_prompt(sampler, IDS, BF16)
     [(prompts, params)] = sampler.engine.calls
     assert prompts == [{"prompt_token_ids": IDS}]
@@ -126,6 +127,13 @@ def test_check_effective_score_mode_before_generation(sampler, mode):
     assert not sampler.engine.calls
 
 
+def test_leave_room_for_the_discarded_generation_token(sampler):
+    sampler.engine.llm_engine.model_config.max_model_len = len(IDS)
+    with pytest.raises(ValueError, match="max_model_len"):
+        capture_qwen4_prompt(sampler, IDS, BF16)
+    assert not sampler.engine.calls
+
+
 @pytest.mark.parametrize(
     ("field", "value", "error"),
     [
@@ -156,12 +164,12 @@ def test_reject_invalid_selected_score_even_if_top_ranked_alternative_is_valid(s
 
 
 class Indexer(torch.nn.Module):
-    layer_id = 3
     indexer_kv_dtype = "bf16"
     skip_topk = False
 
-    def __init__(self):
+    def __init__(self, layer_id):
         super().__init__()
+        self.layer_id = layer_id
         self.raw = SimpleNamespace(
             num_actual_tokens=4,
             logical_positions=torch.tensor([0, 1, 2, 3, -1]),
@@ -181,12 +189,15 @@ class Indexer(torch.nn.Module):
 @pytest.fixture
 def qsa(sampler):
     engine = sampler.engine
-    indexer = Indexer()
-    layer = SimpleNamespace(self_attn=SimpleNamespace(indexer=indexer))
-    model = SimpleNamespace(
-        language_model=SimpleNamespace(model=SimpleNamespace(layers={3: layer}))
-    )
+    layers = {
+        i: SimpleNamespace(self_attn=SimpleNamespace(indexer=Indexer(i), kv_cache_dtype="nvfp4"))
+        for i, kind in enumerate(LAYER_TYPES)
+        if kind == "full_attention"
+    }
+    indexer = layers[3].self_attn.indexer
+    model = SimpleNamespace(language_model=SimpleNamespace(model=SimpleNamespace(layers=layers)))
     engine.apply_model = lambda fn: [fn(model)]
+    engine.layers = layers
     engine.get_world_size = lambda: 1
     engine.llm_engine.has_unfinished_requests = lambda: False
     engine.llm_engine.model_config.enforce_eager = True
@@ -208,12 +219,74 @@ def qsa(sampler):
 
 def test_observe_one_layer_before_vllm_reuses_the_selection_buffer(sampler, qsa):
     reference = capture_qwen4_prompt(sampler, IDS, BF16, qsa_layer=3)
-    qsa.indexer_kv_dtype = "fp8"
+    for layer in sampler.engine.layers.values():
+        layer.self_attn.indexer.indexer_kv_dtype = "fp8"
     trial = replace(BF16, rollout=replace(BASE, qsa_indexer_dtype="fp8"))
     candidate = capture_qwen4_prompt(sampler, IDS, trial, qsa_layer=3)
     assert candidate.qsa_blocks[3][3, 0] == 0 and qsa.scratch[3, 0] == -1
     report = compare_lowbit_rollout(reference, candidate)
     assert report["qsa_by_layer"]["3"]["changed_set"] == 0
+
+
+@pytest.mark.parametrize("layer,dtype", [(3, "fp8"), (7, "auto"), (39, "bfloat16")])
+def test_reject_main_cache_overrides_even_outside_observed_layer(sampler, qsa, layer, dtype):
+    # vLLM can resolve a layer to auto even with global kv_cache_dtype="nvfp4".
+    sampler.engine.layers[layer].self_attn.kv_cache_dtype = dtype
+    with pytest.raises(ValueError, match=f"main KV.*layer {layer}"):
+        capture_qwen4_prompt(sampler, IDS, BF16, qsa_layer=3)
+    assert not sampler.engine.calls
+
+
+@pytest.mark.parametrize("dtype", ["auto", "bfloat16", "nvfp4", "fp8_e4m3"])
+def test_kv_fp4_off_requires_bf16_main_cache(sampler, qsa, dtype):
+    endpoint = replace(BASE, kv_fp4=False, kv_recipe_id=None)
+    precision = replace(BF16, train=endpoint, rollout=endpoint)
+    for layer in sampler.engine.layers.values():
+        layer.self_attn.kv_cache_dtype = dtype
+    if dtype in ("auto", "bfloat16"):
+        capture_qwen4_prompt(sampler, IDS, precision, qsa_layer=3)
+        assert len(sampler.engine.calls) == 1
+    else:
+        with pytest.raises(ValueError, match="main KV"):
+            capture_qwen4_prompt(sampler, IDS, precision, qsa_layer=3)
+        assert not sampler.engine.calls
+
+
+def test_check_other_indexers_even_when_only_layer_three_is_copied(sampler, qsa):
+    sampler.engine.layers[7].self_attn.indexer.indexer_kv_dtype = "fp8"
+    with pytest.raises(ValueError, match="indexer KV dtype.*layer 7"):
+        capture_qwen4_prompt(sampler, IDS, BF16, qsa_layer=3)
+    assert not sampler.engine.calls
+
+
+def test_scheduling_budget_can_be_smaller_than_batch_capacity(sampler, qsa):
+    config = sampler.engine.llm_engine.vllm_config.scheduler_config
+    config.max_num_scheduled_tokens = len(IDS) - 1
+    sampler.engine.apply_model = lambda fn: pytest.fail("unexpected worker call")
+    with pytest.raises(ValueError, match="prefill"):
+        capture_qwen4_prompt(sampler, IDS, BF16, qsa_layer=3)
+    assert not sampler.engine.calls
+
+
+def test_callback_rejection_explains_in_process_mode(sampler, qsa):
+    def rejected(fn):
+        raise TypeError("Object of type <class 'function'> is not serializable")
+
+    sampler.engine.apply_model = rejected
+    with pytest.raises(RuntimeError, match="VLLM_ENABLE_V1_MULTIPROCESSING=0") as exc:
+        capture_qwen4_prompt(sampler, IDS, BF16, qsa_layer=3)
+    assert isinstance(exc.value.__cause__, TypeError)
+    assert not sampler.engine.calls
+
+
+def test_unrelated_worker_type_error_propagates(sampler, qsa):
+    def broken(fn):
+        raise TypeError("different worker error")
+
+    sampler.engine.apply_model = broken
+    with pytest.raises(TypeError, match="different worker error"):
+        capture_qwen4_prompt(sampler, IDS, BF16, qsa_layer=3)
+    assert not sampler.engine.calls
 
 
 def test_reject_mislabeled_indexer_before_scoring(sampler, qsa):

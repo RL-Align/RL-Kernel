@@ -42,11 +42,15 @@ def capture_qwen4_prompt(
     model_config = sampler.engine.llm_engine.model_config
     if getattr(model_config, "logprobs_mode", None) != "raw_logprobs":
         raise ValueError("configure vLLM with logprobs_mode='raw_logprobs'")
+    # vLLM's generation runner reserves at least one position beyond the prompt.
+    max_len = getattr(model_config, "max_model_len", None)
+    if max_len is not None and len(ids) >= max_len:
+        raise ValueError("max_model_len must cover the prompt plus one generated token")
 
     observer = (
         nullcontext(None)
         if qsa_layer is None
-        else observe_qsa(sampler.engine, qsa_layer, len(ids), precision.rollout.qsa_indexer_dtype)
+        else observe_qsa(sampler.engine, qsa_layer, len(ids), precision.rollout)
     )
     with observer as blocks:
         result = sampler.generate(
