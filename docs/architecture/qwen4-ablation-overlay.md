@@ -288,11 +288,12 @@ The `hc_residual` boundary name denotes the updated forward output
 `residual_next` (not the input residual `R`); `hc_normalized` is `N`;
 `hc_grad_residual`/`hc_grad_pending`/`hc_grad_alpha` map to the QW4-12 local
 gradients `dR`/`du`/`dalpha`. `hc_grad_weight` maps to the call-level local
-gradient `dw = cast(LeftFold_{t in call}(grad_N_t * (x_t * rstd_t)))`, which is
-shared across the whole call and is used by `hc_fused_unfused_combine_norm`
-where both arms share the same token set. `hc_batch_composition_control`
+gradient `dw = cast(LeftFold_{t in call}(FP32(dN_t) * (x_t * rstd_t)))` (where
+`dN_t` is the normalized-output cotangent at token `t`), which is shared across
+the whole call and is used by `hc_fused_unfused_combine_norm` where both arms
+share the same token set. `hc_batch_composition_control`
 instead requires `hc_grad_weight_rows`: the target-token FP32 pre-reduction row
-contributions `grad_N_t * (x_t * rstd_t)` in logical token order, shape
+contributions `FP32(dN_t) * (x_t * rstd_t)` in logical token order, shape
 `[T_target, 4, H]`, before the call-level FP32 left-fold and weight-dtype cast.
 Call-level `dw` is not batch-composition invariant when packed neighbor tokens
 carry nonzero cotangents (their contributions legitimately change the shared
@@ -590,8 +591,9 @@ or selected-token parity is claimed.
   mismatched dtypes/shapes raise `ValueError`. Selected-block capacity
   conventions (512 blocks / 2051 tokens) and HC/PLE/router shapes are owned by
   row harnesses and RFC #923 contracts (QW4-11/#1014, QW4-13/#946).
-- Call-level HC `hc_grad_weight` (`dw`) is a call-shared reduction and is not a
-  batch-composition invariant when packed neighbors have nonzero cotangents;
+- Call-level HC `hc_grad_weight` (`dw`) is a call-shared FP32 left-fold
+  reduction of `FP32(dN_t) * (x_t * rstd_t)` and is not a batch-composition
+  invariant when packed neighbors have nonzero cotangents;
   `hc_batch_composition_control` therefore compares target-token FP32
   pre-reduction rows (`hc_grad_weight_rows`), not the call-level sum.
 - Floating-point NaN/Inf is rejected; non-finite NVFP4 cases use raw `uint8`

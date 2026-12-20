@@ -760,11 +760,15 @@ def test_all_public_apis_fail_closed_on_incompatible_base_manifest(monkeypatch):
             calls = (
                 ov.qwen4_ablation_overlay,
                 lambda: ov.qwen4_probe_metadata("kv_fp4_disabled"),
+                lambda: ov.qwen4_probe_metadata("missing_probe"),
                 lambda: ov.qwen4_probe_metadata("router_rocm_aiter_online_tune"),
                 lambda: ov.qwen4_probe_classification("kv_fp4_disabled"),
+                lambda: ov.qwen4_probe_classification("ple_placement_owner_mismatch"),
                 lambda: ov.compare_qwen4_boundaries(
                     "qsa_indexer_tie_break_changed", baseline, candidate
                 ),
+                lambda: ov.compare_qwen4_boundaries("missing_probe", {}, {}),
+                lambda: ov.compare_qwen4_boundaries("ple_placement_owner_mismatch", {}, {}),
             )
             for call in calls:
                 with pytest.raises(AttentionContractError, match=match):
@@ -1492,19 +1496,11 @@ def test_real_hc_combine_norm_batch_control_with_packed_neighbor_gradients():
             *(grad.detach() for grad in grads),
         )
 
-    def weight_rows(residual_in, pending_in, alpha_in, weight_in, grad_next_in, grad_norm_in):
-        rows = []
-        for token in range(residual_in.shape[0]):
-            *_, dw = run(
-                residual_in[token : token + 1],
-                pending_in[token : token + 1],
-                alpha_in[token : token + 1],
-                weight_in,
-                grad_next_in[token : token + 1],
-                grad_norm_in[token : token + 1],
-            )
-            rows.append(dw)
-        return torch.stack(rows)
+    def weight_rows(next_residual, grad_norm_in):
+        # QW4-12 FP32 pre-reduction row contribution: FP32(dN) * (x * rstd).
+        x = next_residual.float()
+        rstd = (x.square().mean(dim=-1, keepdim=True) + 1e-6).rsqrt()
+        return grad_norm_in.float() * (x * rstd)
 
     packed = run(residual, pending, alpha, weight, grad_next, grad_norm)
     alone = run(
@@ -1527,19 +1523,13 @@ def test_real_hc_combine_norm_batch_control_with_packed_neighbor_gradients():
     isolated = run(residual, pending, alpha, weight, isolated_next, isolated_norm)
     assert torch.equal(isolated[-1].view(torch.int32), alone_dw.view(torch.int32))
 
-    packed_rows_all = weight_rows(residual, pending, alpha, weight, grad_next, grad_norm)
+    packed_rows_all = weight_rows(packed[0], grad_norm)
     assert torch.equal(
         reduce_rows_fp32(packed_rows_all).view(torch.int32), packed_dw.view(torch.int32)
     )
+    alone_rows = weight_rows(alone[0], grad_norm[target_index])
+    assert torch.equal(reduce_rows_fp32(alone_rows).view(torch.int32), alone_dw.view(torch.int32))
     packed_target_rows = packed_rows_all[target_index]
-    alone_rows = weight_rows(
-        residual[target_index],
-        pending[target_index],
-        alpha[target_index],
-        weight,
-        grad_next[target_index],
-        grad_norm[target_index],
-    )
     assert torch.equal(packed_target_rows.view(torch.int32), alone_rows.view(torch.int32))
 
     baseline = {
@@ -1566,12 +1556,18 @@ def test_real_hc_combine_norm_batch_control_with_packed_neighbor_gradients():
         len(target_positions) * 4 * hidden
     )
 
-    # BF16 weight still folds the same FP32 pre-reduction rows before its cast.
-    def bf16_weight_rows(next_residual, grad_norm_in):
-        x = next_residual.float()
-        rstd = (x.square().mean(dim=-1, keepdim=True) + 1e-6).rsqrt()
-        return grad_norm_in.float() * (x * rstd)
+    # The old call-level dw capture, even supplied as an extra boundary, still
+    # fails the fixed control on the same real-operator mismatch.
+    old_capture_baseline = {**baseline, "hc_grad_weight": alone_dw.clone()}
+    old_capture_candidate = {**candidate, "hc_grad_weight": packed_dw.clone()}
+    old_report = ov.compare_qwen4_boundaries(
+        "hc_batch_composition_control", old_capture_baseline, old_capture_candidate
+    )
+    assert old_report["control_passed"] is False
+    assert old_report["first_drift"] == "hc_grad_weight"
+    assert old_report["mismatches"]["hc_grad_weight"] > 0
 
+    # BF16 weight still folds the same FP32 pre-reduction rows before its cast.
     bf16_weight = weight.bfloat16()
     bf16_packed = run(residual, pending, alpha, bf16_weight, grad_next, grad_norm)
     bf16_alone = run(
@@ -1582,12 +1578,13 @@ def test_real_hc_combine_norm_batch_control_with_packed_neighbor_gradients():
         grad_next[target_index],
         grad_norm[target_index],
     )
-    bf16_packed_rows = bf16_weight_rows(bf16_packed[0], grad_norm)
-    assert torch.equal(
-        reduce_rows_fp32(bf16_packed_rows).to(torch.bfloat16).view(torch.int16),
-        bf16_packed[-1].view(torch.int16),
-    )
-    bf16_alone_rows = bf16_weight_rows(bf16_alone[0], grad_norm[target_index])
+    bf16_packed_rows = weight_rows(bf16_packed[0], grad_norm)
+    bf16_alone_rows = weight_rows(bf16_alone[0], grad_norm[target_index])
+    for rows, trace in ((bf16_packed_rows, bf16_packed), (bf16_alone_rows, bf16_alone)):
+        assert torch.equal(
+            reduce_rows_fp32(rows).to(torch.bfloat16).view(torch.int16),
+            trace[-1].view(torch.int16),
+        )
     bf16_baseline = {
         "hc_residual": bf16_alone[0].clone(),
         "hc_normalized": bf16_alone[1].clone(),
