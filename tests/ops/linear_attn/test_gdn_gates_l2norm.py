@@ -276,4 +276,3 @@ def test_strided_parameter_vectors_give_the_same_bits(family):
     assert not strided[0].is_contiguous()
     got = _op(family, qkv, a, b, *strided)
     assert all(_same(x, y) for x, y in zip(want, got))
-
