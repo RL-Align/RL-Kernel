@@ -221,10 +221,13 @@ def test_reset_and_snapshot_restore_are_bitwise_identical() -> None:
         x = res.prev_sample
 
 
-def test_constant_velocity_linear_flow_recovers_exact_clean_sample() -> None:
+@pytest.mark.parametrize("predict_x0", [True, False])
+def test_constant_velocity_linear_flow_recovers_exact_clean_sample(predict_x0: bool) -> None:
     """For exact linear flow x_t = (1 - sigma) * x0 + sigma * eps with constant v = eps - x0,
-    UniPC must recover x0 accurately at sigma=0."""
-    sm = FlowUniPCStateMachine(FlowUniPCConfig(num_inference_steps=20, shift=7.0))
+    UniPC must recover x0 accurately at sigma=0 for both predict_x0=True and False."""
+    sm = FlowUniPCStateMachine(
+        FlowUniPCConfig(num_inference_steps=20, shift=7.0, predict_x0=predict_x0)
+    )
     gen = torch.Generator().manual_seed(7)
     x0 = torch.randn((1, 4, 2, 4, 4), generator=gen, dtype=torch.float32)
     eps = torch.randn((1, 4, 2, 4, 4), generator=gen, dtype=torch.float32)
@@ -235,7 +238,68 @@ def test_constant_velocity_linear_flow_recovers_exact_clean_sample() -> None:
     for _ in range(sm.num_inference_steps):
         x = sm.step(v_const, x).prev_sample
 
-    assert torch.allclose(x, x0, atol=1e-5, rtol=1e-5)
+    # predict_x0=False divides by alpha_0 = 1 - sigma_max = 1e-3, giving ~1e-3 FP32 error.
+    tol = 1e-5 if predict_x0 else 5e-3
+    assert torch.allclose(x, x0, atol=tol, rtol=tol)
+
+
+def test_load_state_rejects_inconsistent_snapshots() -> None:
+    from rl_engine.models.magi2.flow_unipc import FlowUniPCState
+
+    sm = FlowUniPCStateMachine(FlowUniPCConfig(num_inference_steps=8, solver_order=2))
+    t = torch.zeros((1, 2, 4), dtype=torch.float32)
+
+    # step_index=1 with this_order=2 (exceeds min(solver_order, step_index)=1) -> rejected.
+    with pytest.raises(ValueError, match="this_order"):
+        sm.load_state(
+            FlowUniPCState(
+                step_index=1,
+                lower_order_nums=1,
+                this_order=2,
+                last_sample=t,
+                model_outputs=(None, t),
+                timestep_list=(None, 999),
+            )
+        )
+
+    # step_index=0 with non-zero lower_order_nums -> rejected.
+    with pytest.raises(ValueError, match="lower_order_nums"):
+        sm.load_state(
+            FlowUniPCState(
+                step_index=0,
+                lower_order_nums=1,
+                this_order=None,
+                last_sample=None,
+                model_outputs=(None, None),
+                timestep_list=(None, None),
+            )
+        )
+
+    # step_index=2 missing older history slot model_outputs[0] -> rejected.
+    with pytest.raises(ValueError, match="model_outputs"):
+        sm.load_state(
+            FlowUniPCState(
+                step_index=2,
+                lower_order_nums=2,
+                this_order=2,
+                last_sample=t,
+                model_outputs=(None, t),
+                timestep_list=(None, 990),
+            )
+        )
+
+    # Mismatched tensor dtype between last_sample and model_outputs -> rejected.
+    with pytest.raises(ValueError, match="metadata does not match"):
+        sm.load_state(
+            FlowUniPCState(
+                step_index=1,
+                lower_order_nums=1,
+                this_order=1,
+                last_sample=t,
+                model_outputs=(None, t.to(torch.bfloat16)),
+                timestep_list=(None, 999),
+            )
+        )
 
 
 def test_validation_rejects_bad_config_and_inputs() -> None:

@@ -346,14 +346,24 @@ class FlowUniPCStateMachine:
         """Restore the scheduler from a validated :class:`FlowUniPCState` snapshot."""
         if not isinstance(state, FlowUniPCState):
             raise TypeError(f"expected FlowUniPCState, got {type(state).__name__}")
-        if state.step_index < 0 or state.step_index > self.num_inference_steps:
+        if (
+            isinstance(state.step_index, bool)
+            or not isinstance(state.step_index, int)
+            or state.step_index < 0
+            or state.step_index > self.num_inference_steps
+        ):
             raise ValueError(
                 f"state.step_index={state.step_index} out of range [0, {self.num_inference_steps}]"
             )
-        if state.lower_order_nums < 0 or state.lower_order_nums > self.config.solver_order:
+        expected_lower_order_nums = min(state.step_index, self.config.solver_order)
+        if (
+            isinstance(state.lower_order_nums, bool)
+            or not isinstance(state.lower_order_nums, int)
+            or state.lower_order_nums != expected_lower_order_nums
+        ):
             raise ValueError(
-                f"state.lower_order_nums={state.lower_order_nums} out of range "
-                f"[0, {self.config.solver_order}]"
+                f"state.lower_order_nums={state.lower_order_nums} inconsistent with "
+                f"step_index={state.step_index} (expected {expected_lower_order_nums})"
             )
         if len(state.model_outputs) != self.config.solver_order:
             raise ValueError(
@@ -366,13 +376,54 @@ class FlowUniPCStateMachine:
                 f"got {len(state.timestep_list)}"
             )
         if state.step_index == 0:
-            if state.last_sample is not None or any(m is not None for m in state.model_outputs):
-                raise ValueError("step_index=0 state must have empty history")
+            if (
+                state.this_order is not None
+                or state.last_sample is not None
+                or any(m is not None for m in state.model_outputs)
+                or any(t is not None for t in state.timestep_list)
+            ):
+                raise ValueError("step_index=0 state must have empty history and this_order=None")
         else:
-            if state.last_sample is None or state.model_outputs[-1] is None:
-                raise ValueError("non-zero step_index state must include last_sample and m0")
-            if state.this_order is None or state.this_order < 1:
-                raise ValueError("non-zero step_index state must include a positive this_order")
+            max_valid_order = min(self.config.solver_order, state.step_index)
+            if (
+                isinstance(state.this_order, bool)
+                or not isinstance(state.this_order, int)
+                or state.this_order < 1
+                or state.this_order > max_valid_order
+            ):
+                raise ValueError(
+                    f"state.this_order={state.this_order} out of range [1, {max_valid_order}] "
+                    f"for step_index={state.step_index}"
+                )
+            if state.last_sample is None:
+                raise ValueError("non-zero step_index state must include last_sample")
+            _validate_tensor(state.last_sample, "state.last_sample")
+            ref_shape = tuple(state.last_sample.shape)
+            ref_dtype = state.last_sample.dtype
+            ref_device = state.last_sample.device
+
+            required_history = min(state.step_index, self.config.solver_order)
+            for k in range(1, self.config.solver_order + 1):
+                slot_val = state.model_outputs[-k]
+                if k <= required_history:
+                    if slot_val is None:
+                        raise ValueError(
+                            f"state.model_outputs[{-k}] must be populated for "
+                            f"step_index={state.step_index}"
+                        )
+                    _validate_tensor(slot_val, f"state.model_outputs[{-k}]")
+                    if (
+                        tuple(slot_val.shape) != ref_shape
+                        or slot_val.dtype != ref_dtype
+                        or slot_val.device != ref_device
+                    ):
+                        raise ValueError(
+                            f"state.model_outputs[{-k}] metadata does not match state.last_sample"
+                        )
+                elif slot_val is not None:
+                    raise ValueError(
+                        f"state.model_outputs[{-k}] must be None for step_index={state.step_index}"
+                    )
 
         cloned = state.clone()
         self._step_index = cloned.step_index
@@ -399,7 +450,9 @@ class FlowUniPCStateMachine:
         if self.config.predict_x0:
             converted = sample_f32 - sigma_t * pred_f32
         else:
-            converted = sample_f32 - (1.0 - sigma_t) * pred_f32
+            # For linear flow x_t = (1 - sigma_t) * x0 + sigma_t * eps with v = eps - x0:
+            # eps = x_t + (1 - sigma_t) * v.
+            converted = sample_f32 + (1.0 - sigma_t) * pred_f32
         return converted.to(sample.dtype)
 
     def _uni_c_bh_update(
@@ -470,18 +523,17 @@ class FlowUniPCStateMachine:
         alpha_t, sigma_t = _sigma_to_alpha_sigma_f32(sigma_t_val)
         alpha_s0, sigma_s0 = _sigma_to_alpha_sigma_f32(sigma_s0_val)
 
-        # Exact terminal boundary (sigma_next == 0.0): lambda_t -> +inf, h -> +inf,
-        # expm1(-h) -> -1.0, so x_t = m0 when predict_x0=True and order==1.
+        # Exact terminal boundary (sigma_next == 0.0): lambda_t -> +inf, h -> +inf.
+        # - predict_x0=True: expm1(-h) -> -1.0, so x_t -> m0.
+        # - predict_x0=False: sigma_t * expm1(h) -> alpha_t * sigma_s0 / alpha_s0, so
+        #   x_t -> (alpha_t / alpha_s0) * sample - (alpha_t * sigma_s0 / alpha_s0) * m0.
         if sigma_t == 0.0:
-            if self.config.predict_x0 and order == 1:
-                return m0.to(sample.dtype).clone()
-            if not self.config.predict_x0 and order == 1:
-                return ((alpha_t / alpha_s0) * sample.float()).to(sample.dtype)
-            # When lower_order_final=False and order == 2 at sigma_next == 0,
-            # rk = (lambda_si - lambda_s0) / (+inf) -> 0, so fall back to order-1 exact limit.
             if self.config.predict_x0:
                 return m0.to(sample.dtype).clone()
-            return ((alpha_t / alpha_s0) * sample.float()).to(sample.dtype)
+            x_t = (alpha_t / alpha_s0) * sample.float() - (
+                alpha_t * sigma_s0 / alpha_s0
+            ) * m0.float()
+            return x_t.to(sample.dtype)
 
         lambda_t = _lambda_f32(sigma_t_val)
         lambda_s0 = _lambda_f32(sigma_s0_val)
@@ -505,7 +557,8 @@ class FlowUniPCStateMachine:
             lambda_si = _lambda_f32(float(self.sigmas[si].item()))
             rk = float(np.float32(np.float32(lambda_si) - np.float32(lambda_s0)) / np.float32(h))
             d1_prev = (mi.float() - m0_f32) / rk
-            # For order=2 UniP, rhos_p = [0.5] (exact closed form in SandAI's implementation).
+            # Pinned to SandAI 073c84f inference/pipeline/sampler.py (L886-L887) and
+            # diffusers UniPCMultistepScheduler: order=2 UniP uses fixed rhos_p = [0.5].
             pred_res = 0.5 * d1_prev
 
         if self.config.predict_x0:
@@ -552,9 +605,7 @@ class FlowUniPCStateMachine:
                     f"sample shape {tuple(sample.shape)} changed from {self._expected_shape}"
                 )
             if sample.dtype != self._expected_dtype:
-                raise ValueError(
-                    f"sample dtype {sample.dtype} changed from {self._expected_dtype}"
-                )
+                raise ValueError(f"sample dtype {sample.dtype} changed from {self._expected_dtype}")
             if sample.device != self._expected_device:
                 raise ValueError(
                     f"sample device {sample.device} changed from {self._expected_device}"
