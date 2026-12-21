@@ -12,7 +12,11 @@ from .attn_res import (
     block_attention_residual_triton,
 )
 from .expert_merge import merge_expert_rows_triton, update_block_residual_triton
-from .message_gates import blend_cross_pass_message_triton, message_gate_forward_x3
+from .message_gates import (
+    X3_MAX_TOKENS,
+    blend_cross_pass_message_triton,
+    message_gate_forward_x3,
+)
 from .norm_clip import l2_clip_triton, log_scale_triton
 from .relative_bias import project_relative_logits_triton
 from .rmsnorm_tree import rmsnorm_tree_triton
@@ -22,6 +26,7 @@ __all__ = [
     "MAX_QUERIES",
     "MAX_SOURCES",
     "block_attention_residual_multi_triton",
+    "X3_MAX_TOKENS",
     "message_gate_forward_x3",
     "rmsnorm_tree_triton",
     "attention_sink_gate_triton",

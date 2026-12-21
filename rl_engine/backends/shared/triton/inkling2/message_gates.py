@@ -61,6 +61,12 @@ _BM = 64  # rows per tile, every kernel
 _SMALL_BATCH = 512  # decode-sized batches: small row tiles (measured, see _tiles)
 
 
+# The batched kernels inline one body per gate (six for the skinny GEMM), and each keeps its
+# own shared memory. Only the small row tiles fit: with 64-row tiles the skinny GEMM needs
+# more than the hardware limit (B200: 286800 > 232448 bytes).
+X3_MAX_TOKENS = _SMALL_BATCH
+
+
 def _tiles(tokens: int) -> tuple[int, int, int]:
     """Row tiles of the (skinny GEMM, blend, output norm) launches. Every row is independent,
     so the tile changes no bit; a decode batch of 64 rows is one 64-row block, i.e. 18 programs
@@ -606,7 +612,7 @@ def message_gate_forward_x3(
     """Three normalized gates in one launch per stage; no autograd.
 
     Each output equals ``message_gate_forward(..., normalize=True)`` of its gate
-    bit for bit. Shapes as there; ``tokens`` must be positive and equal for all.
+    bit for bit. Shapes as there; ``tokens`` must be in 1..X3_MAX_TOKENS and equal for all.
     """
     require_cuda(*destinations, *messages, *downs, *gains, *forgets, *norm_weights)
     d = [x.contiguous() for x in destinations]
@@ -616,6 +622,8 @@ def message_gate_forward_x3(
     fg = [x.contiguous() for x in forgets]
     nw = [x.contiguous() for x in norm_weights]
     tokens, hidden = d[0].shape
+    if not 0 < tokens <= X3_MAX_TOKENS:
+        raise ValueError(f"batched gates take 1..{X3_MAX_TOKENS} tokens, got {tokens}")
     dev = d[0].device
     rstd = torch.empty((3, tokens, 2), device=dev, dtype=torch.float32)
     cfg = row_config(hidden)

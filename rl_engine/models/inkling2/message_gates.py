@@ -174,7 +174,8 @@ def blend_cross_pass_messages_rmsnorm_strict(
     """``blend_cross_pass_message_rmsnorm_strict`` for the attn, K and V gates of a visit.
 
     Same bits as three calls. On CUDA without gradients the three independent
-    gates share each launch; otherwise it makes the three calls.
+    gates of a small batch (``X3_MAX_TOKENS`` rows or fewer, as in decode) share each
+    launch; otherwise it makes the three calls.
     """
     groups = list(zip(destinations, messages, weights, rmsnorm_weights, strict=True))
     needs_grad = torch.is_grad_enabled() and any(
@@ -188,6 +189,10 @@ def blend_cross_pass_messages_rmsnorm_strict(
         and destinations[0].shape[0] > 0
         and all(d.shape == destinations[0].shape for d, *_ in groups)
     )
+    if batched:
+        from rl_engine.backends.shared.triton.inkling2 import X3_MAX_TOKENS
+
+        batched = destinations[0].shape[0] <= X3_MAX_TOKENS
     if not batched:
         return tuple(
             blend_cross_pass_message_rmsnorm_strict(d, m, w, n, eps=eps, out_dtype=out_dtype)

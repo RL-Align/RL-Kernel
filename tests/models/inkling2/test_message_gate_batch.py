@@ -12,15 +12,17 @@ from rl_engine.models.inkling2.message_gates import (
 
 
 def _inputs(tokens, hidden, device, dtype, shared_destination=False):
+    """``dtype=None`` is the model's mix: FP32 activations, BF16 weights."""
+    act, wdt = (torch.float32, torch.bfloat16) if dtype is None else (dtype, dtype)
     gen = torch.Generator().manual_seed(tokens * 7 + hidden + int(shared_destination))
 
-    def rand(*shape, scale=1.0):
-        return (torch.randn(*shape, generator=gen) * scale).to(device=device, dtype=dtype)
+    def rand(*shape, scale=1.0, to=wdt):
+        return (torch.randn(*shape, generator=gen) * scale).to(device=device, dtype=to)
 
-    destinations = [rand(tokens, hidden) for _ in range(3)]
+    destinations = [rand(tokens, hidden, to=act) for _ in range(3)]
     if shared_destination:  # local layers read one mix for attn, K and V
         destinations = [destinations[0]] * 3
-    messages = [rand(tokens, hidden) for _ in range(3)]
+    messages = [rand(tokens, hidden, to=act) for _ in range(3)]
     weights = [
         GateWeights(
             rand(64, 2 * hidden, scale=0.05),
@@ -52,8 +54,8 @@ def test_three_gates_fallback_on_cpu():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("tokens", [1, 17, 64, 200, 513])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("tokens", [1, 17, 64, 200, 512, 513])  # above 512: three calls
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32, None])
 @pytest.mark.parametrize("shared_destination", [False, True])
 def test_three_gates_match_single_calls(tokens, dtype, shared_destination):
     for hidden in (2304, 4096):  # 4096 is the checkpoint's hidden size
