@@ -62,6 +62,10 @@ EXPECTED_DISPATCH = {
 }
 
 
+# (query rows, key rows) of the kernel and baseline sections
+SHAPES = [(1024, 1024), (2048, 3072), (4096, 4096), (512, 6000)]
+
+
 def rand(shape, seed, scale=1.0):
     g = torch.Generator(device="cpu").manual_seed(seed)
     return (torch.randn(*shape, generator=g) * scale).to(torch.bfloat16).cuda()
@@ -253,7 +257,7 @@ def kernel_section(gate: Gate, quick: bool) -> dict[str, Any]:
         )
 
     out: dict[str, Any] = {}
-    shapes = [(1024, 1024)] if quick else [(1024, 1024), (2048, 3072), (4096, 4096), (512, 6000)]
+    shapes = [(1024, 1024)] if quick else SHAPES
     for lq, lkv in shapes:
         q, k, v = (
             rand((1, lq, H, D), lq),
@@ -303,7 +307,7 @@ def baseline_section(gate: Gate, quick: bool) -> dict[str, Any]:
     from flash_attn import flash_attn_func
 
     out: dict[str, Any] = {}
-    for lq, lkv in [(1024, 1024)] if quick else [(1024, 1024), (2048, 3072), (4096, 4096)]:
+    for lq, lkv in [(1024, 1024)] if quick else SHAPES:
         q, k, v = (
             rand((1, lq, H, D), lq),
             rand((1, lkv, H, D), lkv + 1),
@@ -312,7 +316,13 @@ def baseline_section(gate: Gate, quick: bool) -> dict[str, Any]:
         o = flash_attn_func(q, k, v, causal=False)
         e = rel(o, ref.attention_fp64(q, k, v))
         out[f"{lq}x{lkv}"] = {"flash_attn_bf16_rel_l2": e}
-        gate.flag(f"baseline.flash_attn_vs_fp64.{lq}x{lkv}", e < 0.01, kind="accuracy", rel_l2=e)
+        gate.flag(
+            f"baseline.flash_attn_vs_fp64.{lq}x{lkv}",
+            e < 0.01,
+            kind="accuracy",
+            rel_l2=e,
+            gated=False,  # the error scale of the strict arm, reported only
+        )
     return out
 
 
