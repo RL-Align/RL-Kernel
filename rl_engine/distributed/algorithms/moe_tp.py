@@ -67,7 +67,7 @@ def route_tokens(
     return route_scores(logits.sigmoid(), correction_bias.float(), top_k, scaling)
 
 
-def routed_experts_tp(
+def _routed_experts_fp32(
     x: torch.Tensor,
     ids: torch.Tensor,
     weights: torch.Tensor,
@@ -76,11 +76,9 @@ def routed_experts_tp(
     gemm: GemmFn,
     collective: Any,
 ) -> torch.Tensor:
-    """Routed expert mixture for hidden states ``x[T,H]``; returns ``[T,H]`` in ``x.dtype``."""
-
     tokens, top_k = ids.shape
     if tokens == 0:
-        return x.clone()
+        return x.float()
     flat = ids.reshape(-1)
     packed_outputs: list[torch.Tensor] = []
     packed_slots: list[torch.Tensor] = []
@@ -109,7 +107,23 @@ def routed_experts_tp(
     combined = weights[:, 0:1] * per_slot[:, 0].float()
     for slot in range(1, top_k):
         combined = combined + weights[:, slot : slot + 1] * per_slot[:, slot].float()
-    return combined.to(x.dtype)
+    return combined
+
+
+def routed_experts_tp(
+    x: torch.Tensor,
+    ids: torch.Tensor,
+    weights: torch.Tensor,
+    up_shards: Sequence[torch.Tensor],
+    down_shards: Sequence[torch.Tensor],
+    gemm: GemmFn,
+    collective: Any,
+) -> torch.Tensor:
+    """Routed expert mixture for hidden states ``x[T,H]``; returns ``[T,H]`` in ``x.dtype``."""
+
+    return _routed_experts_fp32(x, ids, weights, up_shards, down_shards, gemm, collective).to(
+        x.dtype
+    )
 
 
 def moe_layer_tp(
@@ -126,12 +140,12 @@ def moe_layer_tp(
     top_k: int = 6,
     scaling: float = 2.5,
 ) -> torch.Tensor:
-    """Routed experts plus the shared expert, added in FP32 in a fixed order."""
+    """Routed experts plus the shared expert, added in FP32 and rounded once at the end."""
 
     if x.shape[0] == 0:
         # T is replicated, so every rank skips the GEMMs and collectives together.
         return x.clone()
     ids, weights = route_tokens(x, router_weight, correction_bias, top_k, scaling)
-    routed = routed_experts_tp(x, ids, weights, up_shards, down_shards, gemm, collective)
+    routed = _routed_experts_fp32(x, ids, weights, up_shards, down_shards, gemm, collective)
     shared = _mlp_tp(x, shared_up_shard, shared_down_shard, gemm, collective)
-    return (routed.float() + shared.float()).to(x.dtype)
+    return (routed + shared.float()).to(x.dtype)

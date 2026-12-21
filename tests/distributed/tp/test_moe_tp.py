@@ -7,7 +7,13 @@ from __future__ import annotations
 import pytest
 import torch
 
-from rl_engine.distributed.algorithms.moe_tp import moe_layer_tp, route_tokens, routed_experts_tp
+from rl_engine.distributed.algorithms.moe_tp import (
+    _mlp_tp,
+    _routed_experts_fp32,
+    moe_layer_tp,
+    route_tokens,
+    routed_experts_tp,
+)
 
 _HIDDEN, _INTER, _EXPERTS, _TOP_K = 8, 4, 5, 2
 
@@ -71,3 +77,29 @@ def test_out_of_range_expert_ids_are_rejected(bad: int) -> None:
         routed_experts_tp(
             torch.randn(2, _HIDDEN), ids, torch.ones(2, 2), up, down, torch.matmul, None
         )
+
+
+def test_layer_adds_the_unrounded_routed_sum() -> None:
+    torch.manual_seed(1)
+    up = [u.half() for u in _weights(_EXPERTS, _HIDDEN, _INTER)]
+    down = [d.half() for d in _weights(_EXPERTS, _INTER, _HIDDEN)]
+    shared_up, shared_down = (
+        torch.randn(_HIDDEN, _INTER).half(),
+        torch.randn(_INTER, _HIDDEN).half(),
+    )
+    x, router, bias = (
+        torch.randn(4, _HIDDEN).half(),
+        torch.randn(_EXPERTS, _HIDDEN),
+        torch.zeros(_EXPERTS),
+    )
+
+    def gemm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        return (a.float() @ b.float()).to(a.dtype)
+
+    ids, weights = route_tokens(x, router, bias, _TOP_K, 2.5)
+    routed = _routed_experts_fp32(x, ids, weights, up, down, gemm, None)
+    assert routed.dtype == torch.float32
+    shared = _mlp_tp(x, shared_up, shared_down, gemm, None)
+    expected = (routed + shared.float()).half()
+    got = moe_layer_tp(x, router, bias, up, down, shared_up, shared_down, gemm, None, top_k=_TOP_K)
+    assert torch.equal(got, expected)
