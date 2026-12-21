@@ -105,7 +105,7 @@ def _token_ids(count: int, seed: int) -> torch.Tensor:
 def test_forward_is_a_bitwise_gather_invariant_to_layout(table, impl):
     lookup = _lookup(impl)
     ids = _token_ids(384, seed=1)
-    reference = torch.nn.functional.embedding(ids, table)
+    reference = table[ids]  # plain indexing, so the "reference" impl is checked too
     assert _bytes_equal(lookup(ids, table), reference)
 
     # batch shape and packing: one flat stream, [B, S] and a padded [B, S_max] layout.
@@ -134,11 +134,22 @@ def test_forward_is_a_bitwise_gather_invariant_to_layout(table, impl):
         assert _bytes_equal(lookup(ids[:count], table), reference[:count])
 
 
-def _reference_grad_fp64(ids, rows, keys) -> torch.Tensor:
+def _reference_grad_fp64(ids, rows, keys) -> tuple[torch.Tensor, torch.Tensor]:
+    """The exact sum on the touched rows only: ``(row ids, [touched, HIDDEN] FP64)``."""
+
     valid = keys[:, 0] >= 0
-    grad = torch.zeros(VOCAB, HIDDEN, dtype=torch.float64, device="cuda")
-    grad.index_add_(0, ids[valid].long(), rows[valid].double())
-    return grad
+    touched, slot = torch.unique(ids[valid].long(), return_inverse=True)
+    grad = torch.zeros(touched.numel(), HIDDEN, dtype=torch.float64, device="cuda")
+    grad.index_add_(0, slot, rows[valid].double())
+    return touched, grad
+
+
+def _bf16_ulp(value: torch.Tensor) -> torch.Tensor:
+    """BF16 spacing in the binade of each FP64 value (subnormal spacing around zero)."""
+
+    exponent = torch.frexp(value.abs()).exponent - 1
+    exponent = torch.where(value == 0, -126, exponent).clamp_min(-126)
+    return torch.ldexp(torch.ones_like(value), exponent - 7)
 
 
 def _canonical_grad(family, table, chunks) -> torch.Tensor:
@@ -179,6 +190,7 @@ def test_weight_gradient_is_invariant_to_row_order_chunking_and_padding_rows(tab
     perm = torch.randperm(count, generator=torch.Generator().manual_seed(4)).cuda()
     permuted = _canonical_grad(family, table, [(ids[perm], keys[perm], rows[perm].contiguous())])
     assert _bytes_equal(permuted, reference), f"{family}: physical row order"
+    del permuted  # each full-table BF16 gradient is about 2.5 GB
 
     cuts = ((0, 300), (300, 301), (301, count))
     chunked = _canonical_grad(
@@ -187,6 +199,7 @@ def test_weight_gradient_is_invariant_to_row_order_chunking_and_padding_rows(tab
         [(ids[lo:hi], keys[lo:hi], rows[lo:hi].contiguous()) for lo, hi in cuts],
     )
     assert _bytes_equal(chunked, reference), f"{family}: chunking"
+    del chunked
 
     # Padding positions carry any id and any gradient but a negative logical key.
     pad = 64
@@ -205,6 +218,7 @@ def test_weight_gradient_is_invariant_to_row_order_chunking_and_padding_rows(tab
         ],
     )
     assert _bytes_equal(with_padding, reference), f"{family}: padding rows"
+    del with_padding
 
     # Rows no token reaches, including the padded vocabulary rows, are exactly zero.
     touched = torch.zeros(VOCAB, dtype=torch.bool, device="cuda")
@@ -213,10 +227,10 @@ def test_weight_gradient_is_invariant_to_row_order_chunking_and_padding_rows(tab
     assert not bool(reference[PAD_ROWS_START : VOCAB - 2].any())
 
     # FP64 reference: the BF16 result is within one BF16 ulp of the exact sum.
-    exact = _reference_grad_fp64(ids, rows, keys)
-    got = reference.double()
-    ulp = exact.abs() * 2.0**-7 + 1e-6
-    assert bool(((got - exact).abs() <= ulp).all()), f"{family}: beyond 1 bf16 ulp of FP64"
+    row_ids, exact = _reference_grad_fp64(ids, rows, keys)
+    error = (reference[row_ids].double() - exact).abs() / _bf16_ulp(exact)
+    print(f"[embedding-dW-vs-fp64] {family} max_bf16_ulps={float(error.max()):.3f}")
+    assert float(error.max()) <= 1.0, f"{family}: beyond 1 bf16 ulp of FP64"
 
 
 @pytest.mark.skipif(
@@ -251,7 +265,7 @@ def test_sm90_embedding_canonical_gradient_matches_the_reference_lookup(table):
     reason="SM90 embedding kernel is not available",
 )
 def test_raw_sm90_backward_layout_report(table, capsys):
-    """Report (never assert) the raw SM90 op backward under a permuted row order.
+    """The raw SM90 op backward is repeatable; its permuted-order bits are only reported.
 
     The raw backward folds duplicates in physical order; the canonical session above is
     the contract for order-independent dW.
@@ -275,7 +289,5 @@ def test_raw_sm90_backward_layout_report(table, capsys):
     again = run(ids, rows)
     permuted = run(ids[perm], rows[perm].contiguous())
     with capsys.disabled():
-        print(
-            f"[embedding-raw-dW] repeatable={_bytes_equal(again, base)} "
-            f"permuted_equal={_bytes_equal(permuted, base)}"
-        )
+        print(f"[embedding-raw-dW] permuted_equal={_bytes_equal(permuted, base)}")
+    assert _bytes_equal(again, base), "raw SM90 dW is not repeatable"
