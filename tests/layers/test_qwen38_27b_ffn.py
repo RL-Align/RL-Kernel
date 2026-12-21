@@ -47,13 +47,24 @@ _CUBLASLT_ENV_READY = (
 def _skip_reason(backend: str) -> str | None:
     if not _EXT_AVAILABLE or _C is None:
         return "compiled extension unavailable"
-    for symbol in ("swiglu_forward", "swiglu_backward", "swiglu_packed_forward"):
+    for symbol in (
+        "det_gemm_fwd",
+        "det_gemm_fwd_rhs_transposed",
+        "det_gemm_db_transposed",
+        "swiglu_forward",
+        "swiglu_backward",
+        "swiglu_packed_forward",
+        "swiglu_packed_backward",
+    ):
         if not hasattr(_C, symbol):
             return f"extension lacks {symbol}"
     if backend == "sm90":
         marker = getattr(_C, "det_gemm_sm90_compiled", None)
         if not callable(marker) or not marker():
             return "extension built without KERNEL_ALIGN_DET_GEMM_SM90=1"
+        # Below sm_major 9 the kernel silently takes its scalar fallback.
+        if torch.cuda.get_device_capability()[0] < 9:
+            return "the sm90 tiled kernel needs sm_major >= 9"
     elif backend == "cublaslt_nosplitk":
         if torch.cuda.get_device_capability()[0] != 9:
             return "cublaslt_nosplitk is validated only on SM90"
@@ -173,20 +184,21 @@ def test_training_forward_and_packed_rollout_entry_give_equal_bits(backend, weig
         assert _bytes_equal(_rollout(x, weights), _forward(x, weights, fused=False))
 
 
-def test_backward_input_gradient_is_invariant_to_row_count_and_position(backend, weights):
+@pytest.mark.parametrize("fused", (False, True), ids=("separate_gate_up", "fused_gate_up"))
+def test_backward_input_gradient_is_invariant_to_row_count_and_position(backend, weights, fused):
     rows = _randn(ROWS, HIDDEN, seed=7)
     grads = _randn(ROWS, HIDDEN, seed=8)
     filler_x = _randn(ROWS, HIDDEN, seed=9)
     filler_g = _randn(ROWS, HIDDEN, seed=10)
-    _, full_dx, _ = _backward(rows, grads, weights, fused=True)
+    _, full_dx, _ = _backward(rows, grads, weights, fused=fused)
     for count in PREFIX_COUNTS:
-        _, dx, _ = _backward(rows[:count], grads[:count], weights, fused=True)
+        _, dx, _ = _backward(rows[:count], grads[:count], weights, fused=fused)
         assert _bytes_equal(dx, full_dx[:count]), f"{backend}: dX row count {count}"
-    _, single_dx, _ = _backward(rows[:1], grads[:1], weights, fused=True)
+    _, single_dx, _ = _backward(rows[:1], grads[:1], weights, fused=fused)
     for pos in POSITIONS:
         batch_x, batch_g = filler_x.clone(), filler_g.clone()
         batch_x[pos], batch_g[pos] = rows[0], grads[0]
-        _, dx, _ = _backward(batch_x, batch_g, weights, fused=True)
+        _, dx, _ = _backward(batch_x, batch_g, weights, fused=fused)
         assert _bytes_equal(dx[pos], single_dx[0]), f"{backend}: dX row position {pos}"
 
 

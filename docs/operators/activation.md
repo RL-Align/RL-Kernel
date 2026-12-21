@@ -309,7 +309,9 @@ same backend ID with no model-specific constant. `QWEN3_8B_HIDDEN_SIZE` and
 `tests/layers/test_qwen38_27b_ffn.py` (RFC #954 row 11, synthetic weights) checks forward
 bits against row count and position, fused against separate gate/up weights, the training
 forward against the packed rollout entry, and the backward: dX against row count and
-position, dW for repeatability (dW sums over tokens, so changing the token set changes it).
+position, dW for repeatability (dW sums over tokens, so changing the token set changes it). Not covered:
+dW invariance to reordering and re-chunking the same rows (RFC #954 section 4 item 17;
+the raw `dW` changes under a token permutation) and train == rollout against a real engine.
 
 ## Known Limitations
 
