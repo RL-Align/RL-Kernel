@@ -150,6 +150,52 @@ def test_projection_and_reused_logits_preserve_autograd(reuse_logits, temperatur
     assert result.provenance["execution"]["lm_head_result_reused"] == reuse_logits
 
 
+@pytest.mark.parametrize("with_entropy_grad", [False, True])
+def test_dense_replay_entropy_uses_retained_logits_and_temperature(with_entropy_grad):
+    local = _inputs().logits
+    retained = torch.tensor([[2, 0], [5, 1], [0, 6]])
+    mask = torch.zeros_like(local, dtype=torch.bool).scatter_(1, retained, True)
+    temperature = torch.tensor([0.5, 0.75, 1.25])
+    inputs = _inputs(
+        logits=torch.zeros_like(local),
+        hidden=torch.zeros(3, 4),
+        weight=torch.zeros(8, 4),
+        vocab_start_index=0,
+        local_logits=local,
+        reuse_local_logits=True,
+        local_logits_temperature=temperature,
+        keep_mask=mask,
+        with_entropy=True,
+        with_entropy_grad=with_entropy_grad,
+    )
+    result = compute_training_logp(inputs, linear_logp=_CPUScorer())
+    log_probs = (local.gather(1, retained) / temperature[:, None]).log_softmax(-1)
+    entropy = -(log_probs.exp() * log_probs).sum(-1)
+    torch.testing.assert_close(result.logp[:, 0], log_probs[:, 0])
+    torch.testing.assert_close(result.entropy, entropy)
+    assert result.entropy.requires_grad == with_entropy_grad
+    if with_entropy_grad:
+        (actual,) = torch.autograd.grad(result.entropy.sum(), local)
+        (expected,) = torch.autograd.grad(entropy.sum(), local)
+        torch.testing.assert_close(actual, expected)
+        assert torch.count_nonzero(actual[~mask]) == 0
+
+
+def test_linear_provenance_uses_inferred_tp_coordinates():
+    inputs = _inputs(
+        hidden=torch.zeros(3, 4),
+        weight=torch.zeros(8, 4),
+        tp_group=SimpleNamespace(rank=lambda: 1, size=lambda: 2),
+        vocab_start_index=8,
+        padded_vocab_size=16,
+        real_vocab_size=15,
+    )
+    result = compute_training_logp(inputs, linear_logp=_CPUScorer())
+    assert result.provenance["request"]["tp_rank"] == 1
+    assert result.provenance["request"]["tp_world_size"] == 2
+    assert result.contract_id == "linear_logp:tp=2:cp=1:vocab=16"
+
+
 def test_metric_entropy_reuses_lse_without_gradients():
     inputs = _inputs(
         hidden=torch.zeros(3, 4),
@@ -208,6 +254,24 @@ def test_metric_entropy_does_not_use_unrelated_distributed_ranks(monkeypatch, gr
         raise AssertionError("entropy must not gather over DP/CP ranks")
 
     monkeypatch.setattr(dist, "all_gather", unexpected_gather)
+    inputs = _inputs(
+        tp_group=group, tp_rank=0, tp_world_size=1, with_entropy=True, with_entropy_grad=True
+    )
+    direct = compute_training_logp(inputs)
+    reused = compute_training_logp(
+        replace(
+            inputs,
+            hidden=torch.zeros(3, 4),
+            weight=torch.zeros(8, 4),
+            vocab_start_index=0,
+            reuse_local_logits=True,
+            local_logits=inputs.logits,
+        ),
+        linear_logp=_CPUScorer(),
+    )
+    torch.testing.assert_close(reused.entropy, direct.entropy)
+    assert direct.provenance["request"]["tp_world_size"] == 1
+
     logits = torch.tensor([[0.0, 1.0], [0.5, -0.5]])
     entropy = _metric_entropy_from_strict_lse(
         logits, logits.logsumexp(-1), vocab_start_index=0, real_vocab_size=2, tp_group=group

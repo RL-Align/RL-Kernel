@@ -5,7 +5,8 @@
 interface without importing an orchestrator.
 
 The caller supplies local token rows, global target IDs, vocabulary bounds, and
-TP/CP coordinates. TP owns vocabulary shards; CP describes token ownership and
+TP/CP coordinates. A missing `tp_group` means TP=1 even when DP or CP is active.
+TP owns vocabulary shards; CP describes token ownership and
 is not a log-probability reduction axis. Results contain `[T, 1]` log-probabilities,
 optional `[T]` entropy, backend/contract IDs, and provenance.
 
@@ -41,8 +42,9 @@ start, and an initialized `LinearLogpWrapper` via `linear_logp=wrapper`.
 `temperature` applies when recomputing the projection. With
 `reuse_local_logits=True`, supply `local_logits` and set
 `local_logits_temperature` to the remaining scaling, or `None` for already
-scaled logits. Dense replay masks and sparse token IDs use the existing wrapper
-paths. `with_entropy_grad=False` keeps entropy metric-only.
+scaled logits. Dense replay computes entropy on the same masked, temperature-scaled
+logits as logp. Sparse replay returns metric-only entropy over the retained tokens;
+requesting entropy gradients raises `LinearLogpProviderUnavailable`.
 
 Vime's provider converts its request before calling the shared scorer or the
 active Megatron integration. Vime environment settings, metadata conventions,

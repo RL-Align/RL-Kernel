@@ -98,10 +98,11 @@ def test_provider_runs_locally_with_cp2_row_metadata():
     }
 
 
-def test_sparse_provider_reuses_logits_temperature_and_monitoring_entropy(monkeypatch):
+@pytest.mark.parametrize("with_entropy_grad", [False, True])
+def test_sparse_provider_only_supports_monitoring_entropy(monkeypatch, with_entropy_grad):
     monkeypatch.setattr(torch.version, "hip", "test")
     request = _structural_request(with_entropy=True)
-    request.with_entropy_grad = False
+    request.with_entropy_grad = with_entropy_grad
     request.temperature = 0.7
     support = torch.tensor([[0, 2], [1, 5], [0, 6]])
     request.metadata["top_p_sparse_token_ids"] = support
@@ -123,6 +124,11 @@ def test_sparse_provider_reuses_logits_temperature_and_monitoring_entropy(monkey
     from rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider import (
         _provider_impl,
     )
+
+    if with_entropy_grad:
+        with pytest.raises(LinearLogpProviderUnavailable, match="sparse.*entropy gradients"):
+            _provider_impl(request, linear_logp=Sparse())
+        return
 
     result = _provider_impl(request, linear_logp=Sparse())
     assert torch.equal(result.logp, torch.ones(3, 1))

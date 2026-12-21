@@ -84,7 +84,9 @@ def _as_positive_int(value: Any, name: str) -> int:
 
 
 def _tp_coordinates(tp_group: Any) -> tuple[int, int]:
-    if tp_group is not None and hasattr(tp_group, "rank") and hasattr(tp_group, "size"):
+    if tp_group is None:
+        return 0, 1
+    if hasattr(tp_group, "rank") and hasattr(tp_group, "size"):
         return int(tp_group.rank()), int(tp_group.size())
 
     import torch.distributed as dist
@@ -258,10 +260,16 @@ def compute_training_logp(
         keep_mask = inputs.keep_mask
         sparse_nucleus_ids = inputs.sparse_token_ids
         sparse_metric_entropy = None
-        if keep_mask is not None and not reuse_local_logits:
-            raise RuntimeError("strict top-p replay requires reusable materialized local logits")
+        if (keep_mask is not None or sparse_nucleus_ids is not None) and not reuse_local_logits:
+            raise LinearLogpProviderUnavailable(
+                "strict top-p replay requires reusable materialized local logits"
+            )
         with_entropy = inputs.with_entropy
         with_entropy_grad = inputs.with_entropy_grad
+        if sparse_nucleus_ids is not None and with_entropy and with_entropy_grad:
+            raise LinearLogpProviderUnavailable(
+                "sparse top-p replay does not support entropy gradients"
+            )
         local_logits_temperature = inputs.local_logits_temperature
         fast_metric_entropy = (
             reuse_local_logits
@@ -272,8 +280,8 @@ def compute_training_logp(
             and sparse_nucleus_ids is None
         )
         strict_lse = None
+        local_logits = inputs.local_logits if reuse_local_logits else inputs.logits
         if reuse_local_logits:
-            local_logits = inputs.local_logits
             if not isinstance(local_logits, torch.Tensor):
                 raise RuntimeError("strict reusable LM-head context is missing local logits")
             if keep_mask is not None:
@@ -296,10 +304,12 @@ def compute_training_logp(
                     real_vocab_size=int(inputs.real_vocab_size),
                     target="training",
                     temperature=local_logits_temperature,
-                    return_entropy=with_entropy and not with_entropy_grad,
+                    return_entropy=with_entropy,
                 )
-                if with_entropy and not with_entropy_grad:
+                if with_entropy:
                     scored, sparse_metric_entropy = scored
+                    if sparse_metric_entropy is None:
+                        raise LinearLogpProviderUnavailable("sparse replay entropy unavailable")
             else:
                 scored = from_local_logits(
                     local_logits,
@@ -356,9 +366,10 @@ def compute_training_logp(
                 "with_entropy_grad": False,
             }
         elif with_entropy:
-            if not isinstance(inputs.logits, torch.Tensor):
+            if not isinstance(local_logits, torch.Tensor):
                 raise LinearLogpProviderUnavailable("entropy requires materialized logits")
-            entropy_inputs = inputs
+            # Reuse the same masked shard as logp, including per-row temperature scaling.
+            entropy_logits = local_logits
             if local_logits_temperature is not None and not _is_identity_temperature(
                 local_logits_temperature
             ):
@@ -367,11 +378,12 @@ def compute_training_logp(
                     from rl_engine.integrations.common.linear_logp import LinearLogpWrapper
 
                     temperatures = LinearLogpWrapper._temperature_tensor(
-                        divisor, rows=inputs.logits.size(0), device=inputs.logits.device
+                        divisor, rows=local_logits.size(0), device=local_logits.device
                     )
                     assert temperatures is not None
                     divisor = temperatures.unsqueeze(1)
-                entropy_inputs = replace(inputs, logits=inputs.logits.float() / divisor)
+                entropy_logits = local_logits.float() / divisor
+            entropy_inputs = replace(inputs, logits=entropy_logits)
             entropy_contract, entropy_tiles = _contract_for_inputs(entropy_inputs)
             entropy_dispatch = kernel_registry.get_logprob_op(
                 entropy_contract, requested_backend=BACKEND_ID
@@ -407,19 +419,20 @@ def compute_training_logp(
             "lm_head_result_reused": reuse_local_logits,
             "entropy": entropy_provenance,
         }
+        tp_rank, tp_world_size = _tp_coordinates(inputs.tp_group)
         provenance["request"] = {
             "hidden_shape": list(hidden.shape),
             "hidden_dtype": str(hidden.dtype).replace("torch.", ""),
             "target_shape": list(inputs.target_ids.shape),
-            "tp_world_size": int(inputs.tp_world_size if inputs.tp_world_size is not None else 1),
-            "tp_rank": int(inputs.tp_rank if inputs.tp_rank is not None else 0),
+            "tp_world_size": tp_world_size,
+            "tp_rank": tp_rank,
             "cp_world_size": int(inputs.cp_world_size),
             "cp_rank": int(inputs.cp_rank),
         }
         backend_id = str(provenance.get("actual_backend", linear_logp.backend_id))
         contract_id = (
             "linear_logp:"
-            f"tp={inputs.tp_world_size if inputs.tp_world_size is not None else 1}:"
+            f"tp={tp_world_size}:"
             f"cp={inputs.cp_world_size}:"
             f"vocab={inputs.padded_vocab_size}"
         )
@@ -431,9 +444,9 @@ def compute_training_logp(
             provenance=provenance,
         )
 
-    if inputs.keep_mask is not None:
+    if inputs.keep_mask is not None or inputs.sparse_token_ids is not None:
         raise LinearLogpProviderUnavailable(
-            "RL-Kernel logp does not yet materialize top-p replay masks"
+            "top-p replay requires a linear_logp wrapper and reusable local logits"
         )
 
     contract, num_vocab_tiles = _contract_for_inputs(inputs)
