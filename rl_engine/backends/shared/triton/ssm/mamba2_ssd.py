@@ -120,3 +120,79 @@ def backward(tape, final, grad, dstate, dhalo):
     )
     pw.conv_weight_rows[(b * k, c // 32)](u, dp, dg, rows, t, k, h, width, **_FLAGS)
     return dz, dxbc, ddt, dinitial, prev, rows
+
+
+def step(token, weights, cache, ids, phase):
+    """Append one column to an open chunk and score just its trailing tile."""
+    z, xbc, dt = (v.contiguous() for v in token)
+    w, bias, dt_bias, a_log, d, gamma = weights
+    b, _, h = dt.shape
+    c = h * 96
+    n = phase + 1
+    history = cache.conv_state.index_select(0, ids).transpose(1, 2)
+    u = torch.cat((history, xbc), 1)
+    v = torch.empty_like(xbc)
+    pw.conv_silu[(b, c // 128)](u, w, bias, v, 1, c, 128, **_FLAGS)
+    cache.v[:, phase].index_copy_(0, ids, v[:, 0])
+    cache.dt[:, phase].index_copy_(0, ids, dt[:, 0])
+    scan.prefix[(b * h,)](
+        cache.dt, dt_bias, a_log, cache.delta, cache.a, n, 1, h, ids, num_warps=1, **_FLAGS
+    )
+    gram = z.new_empty((b, h // 8, 16, 128), dtype=torch.float32)
+    scan.gram[(b * h // 8, 1)](cache.v, gram, n, 1, h, ids, num_warps=4, **_FLAGS)
+    y = torch.empty_like(z, dtype=torch.float32)
+    scan.output[(b * h, 1)](
+        cache.v,
+        cache.delta,
+        cache.a,
+        gram,
+        cache.boundary,
+        d,
+        y,
+        n,
+        1,
+        h,
+        ids,
+        num_warps=4,
+        **_FLAGS,
+    )
+    result = torch.empty_like(z)
+    pw.gated_norm[(b * h // 8,)](
+        y, z, gamma, result, None, None, None, None, h * 64, False, **_FLAGS
+    )
+    cache.conv_state.index_copy_(0, ids, u[:, 1:].transpose(1, 2))
+    if n == 128:
+        cache.boundary.index_copy_(0, ids, open_state(cache, ids, n))
+    return result
+
+
+def open_state(cache, ids, n):
+    """Contract an open prefix on demand, or close a complete 128-token chunk."""
+    v = cache.v[:, :n].index_select(0, ids)
+    initial = cache.boundary.index_select(0, ids)
+    delta = cache.delta.index_select(0, ids)
+    a = cache.a.index_select(0, ids)
+    return _states(v, delta, a, initial)[1]
+
+
+def prefill(token, weights, cache, ids):
+    """Run complete chunks plus a possible tail starting at a chunk boundary."""
+    args = (
+        *token,
+        *weights,
+        cache.boundary.index_select(0, ids),
+        cache.conv_state.index_select(0, ids),
+    )
+    out, final, history, tape = forward(*(v.contiguous() for v in args))
+    v, delta, a, _, states, _ = tape[-6:]
+    phase = out.size(1) % 128
+    if phase:
+        cache.v[:, :phase].index_copy_(0, ids, v[:, -phase:])
+        cache.dt[:, :phase].index_copy_(0, ids, token[2][:, -phase:])
+        cache.delta.index_copy_(0, ids, delta[:, -1])
+        cache.a.index_copy_(0, ids, a[:, -1])
+        cache.boundary.index_copy_(0, ids, states[:, -1])
+    else:
+        cache.boundary.index_copy_(0, ids, final)
+    cache.conv_state.index_copy_(0, ids, history)
+    return out

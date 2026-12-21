@@ -18,7 +18,7 @@ from rl_engine.ops.autograd.canonical_backward import active_session
 _DEFAULT = Mamba2SSDContract()
 
 
-def _validate(inputs, weights, profile):
+def validate_mixer_inputs(inputs, weights, profile):
     z, xbc, dt = inputs
     if not isinstance(profile, Mamba2SSDContract):
         raise TypeError("expected a Mamba2SSDContract")
@@ -224,7 +224,7 @@ def mamba2_ssd_mixer(
         )
         return (out[0], state, halo) if return_final_states else out[0]
 
-    _validate(inputs, weights, contract)
+    validate_mixer_inputs(inputs, weights, contract)
     contract.validate_offset(sequence_offset)
     if sequence_offset and (initial_ssm_state is None or initial_conv_state is None):
         raise ValueError("resuming at an offset requires both boundary states")
@@ -273,19 +273,33 @@ class Mamba2StateCache:
         profile = spec.contract
         n = spec.slots
         self._lengths = [0] * n
-        self.ssm_state = torch.zeros(
+        self.boundary = torch.zeros(
             (n, profile.heads, 64, 128), dtype=spec.state_dtype, device=device
         )
         self.conv_state = torch.zeros(
             (n, profile.channels, 3), dtype=spec.conv_dtype, device=device
         )
-        self._base = torch.zeros_like(self.ssm_state)
-        self._history = torch.zeros_like(self.conv_state)
-        self._pending = tuple(
-            torch.empty((n, 128, width), dtype=torch.bfloat16, device=device)
-            for width in profile.split
-        )
+        self.v = torch.empty((n, 128, profile.channels), dtype=torch.bfloat16, device=device)
+        self.dt = torch.empty((n, 128, profile.heads), dtype=torch.bfloat16, device=device)
+        self.delta = torch.empty((n, profile.heads, 128), dtype=torch.float32, device=device)
+        self.a = torch.empty_like(self.delta)
         self._ids = torch.arange(n, device=device)
+
+    @property
+    def ssm_state(self):
+        """Materialize a current FP32 snapshot, including partial chunks."""
+        from rl_engine.backends.shared.triton.ssm.mamba2_ssd import open_state
+
+        result = self.boundary.clone()
+        groups: dict[int, list[int]] = {}
+        for slot, length in enumerate(self._lengths):
+            if length % 128:
+                groups.setdefault(length % 128, []).append(slot)
+        with torch.cuda.device(result.device):
+            for phase, slots in groups.items():
+                _, ids = self._select(slots)
+                result.index_copy_(0, ids, open_state(self, ids, phase))
+        return result
 
     @property
     def lengths(self):
@@ -299,18 +313,18 @@ class Mamba2StateCache:
 
     def reset(self, slots):
         slots, ids = self._select(slots)
-        for v in (self._base, self._history, self.ssm_state, self.conv_state):
+        for v in (self.boundary, self.conv_state):
             v.index_fill_(0, ids, 0)
         for slot in slots:
             self._lengths[slot] = 0
 
     def append(self, z, xbc, dt, conv_weight, conv_bias, dt_bias, a_log, d, norm_weight, *, slots):
-        """Advance one or more time steps. Discard outputs of replayed tokens."""
-        from rl_engine.backends.shared.triton.ssm.mamba2_ssd import forward
+        """Advance one or more time steps for requests at a common phase."""
+        from rl_engine.backends.shared.triton.ssm.mamba2_ssd import prefill, step
 
         weights = conv_weight, conv_bias, dt_bias, a_log, d, norm_weight
         inputs = z, xbc, dt
-        _validate(inputs, weights, self.spec.contract)
+        validate_mixer_inputs(inputs, weights, self.spec.contract)
         slots, ids = self._select(slots)
         if len(slots) != z.size(0) or z.device != ids.device:
             raise ValueError("cache slot count or device mismatch")
@@ -320,36 +334,24 @@ class Mamba2StateCache:
         if any(self._lengths[i] % 128 != phase for i in slots):
             raise ValueError("group requests by chunk phase before appending")
 
+        weights = tuple(w.contiguous() for w in weights)
         with torch.cuda.device(z.device):
-            if phase:
-                inputs = tuple(
-                    torch.cat((buf[:, :phase].index_select(0, ids), x), dim=1)
-                    for buf, x in zip(self._pending, inputs, strict=True)
-                )
-            size = phase + z.size(1)
-            cut = size - size % 128
-            base = self._base.index_select(0, ids)
-            hist = self._history.index_select(0, ids)
-            chunks = []
-            for lo, hi in ((0, cut), (cut, size)):
-                if lo == hi:
-                    continue
-                args = (*(x[:, lo:hi] for x in inputs), *weights, base, hist)
-                y, final, tail, _ = forward(*(v.contiguous() for v in args))
-                chunks.append(y[:, max(0, phase - lo) :])
-                if hi == cut:
-                    base, hist = final, tail
-            if cut:
-                self._base.index_copy_(0, ids, base)
-                self._history.index_copy_(0, ids, hist)
-            if size > cut:
-                for buf, x in zip(self._pending, inputs, strict=True):
-                    buf[:, : size - cut].index_copy_(0, ids, x[:, cut:])
-            self.ssm_state.index_copy_(0, ids, final)
-            self.conv_state.index_copy_(0, ids, tail)
+            if z.size(1) == 1:
+                out = step(inputs, weights, self, ids, phase)
+            elif not phase:
+                out = prefill(inputs, weights, self, ids)
+            else:
+                count = min(128 - phase, z.size(1))
+                parts = [
+                    step(tuple(x[:, i : i + 1] for x in inputs), weights, self, ids, phase + i)
+                    for i in range(count)
+                ]
+                if count < z.size(1):
+                    parts.append(prefill(tuple(x[:, count:] for x in inputs), weights, self, ids))
+                out = torch.cat(parts, dim=1)
             for i in slots:
                 self._lengths[i] += z.size(1)
-        return chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=1)
+        return out
 
 
 def mamba2_ssd_mixer_decode(z, xbc, dt, *weights, cache: Mamba2StateCache, slots):

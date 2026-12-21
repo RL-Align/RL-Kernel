@@ -336,3 +336,31 @@ def test_dispatch_contract():
     assert resolve(1).trace.status == "resolved"
     with pytest.raises(OperatorResolutionError):
         resolve(2)
+
+
+@hopper
+@pytest.mark.parametrize("tp", [1, 2, 4, 8])
+def test_live_state_snapshots(tp):
+    from rl_engine.ops.ssm.mamba2_ssd import Mamba2StateCache
+
+    profile = Mamba2SSDContract(tp)
+    data = _case(260, profile, b=3, seed=777)[:9]
+    cache = Mamba2StateCache(Mamba2StateCacheSpec(3, profile), device="cuda")
+    lo = 0
+    for end in (15, 16, 17, 31, 32, 33, 126, 127, 128, 129, 246, 256, 257, 260):
+        chunk = cache.append(*(v[:, lo:end] for v in data[:3]), *data[3:], slots=[2, 0, 1])
+        ref = mamba2_ssd_mixer(
+            *(v[:, :end] for v in data[:3]), *data[3:], contract=profile, return_final_states=True
+        )
+        _bits(chunk, ref[0][:, lo:end])
+        _bits(cache.ssm_state[[2, 0, 1]], ref[1])
+        _bits(cache.conv_state[[2, 0, 1]], ref[2].bfloat16())
+        lo = end
+    cache.reset([1])
+    cache.append(*(x[2:, :3] for x in data[:3]), *data[3:], slots=[1])
+    partial = mamba2_ssd_mixer(
+        *(x[2:, :3] for x in data[:3]), *data[3:], contract=profile, return_final_states=True
+    )
+    snapshot = cache.ssm_state
+    _bits(snapshot[1:2], partial[1])
+    _bits(snapshot[[2, 0]], ref[1][:2])
