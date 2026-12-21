@@ -61,12 +61,6 @@ def _bounded(value: Any, maximum: float) -> bool:
     return number is not None and 0 <= number <= maximum
 
 
-def _canonicalize_fp32_zeros(tensor: torch.Tensor) -> np.ndarray:
-    values = tensor.detach().cpu().to(dtype=torch.float32).numpy().copy()
-    values[values == 0.0] = 0.0
-    return values
-
-
 _TOLERANCE_LIMITS = (
     ("logp_abs_diff_avg", MAX_LOGP_ABS_DIFF_AVG),
     ("logp_abs_diff_max", MAX_LOGP_ABS_DIFF_MAX),
@@ -260,8 +254,13 @@ def _forward_differences(
                 raise ValueError("forward probe sampled tokens from a different rollout policy")
             prompts.append(ids[:prompt_length].tolist())
             responses.append(ids[prompt_length:length].tolist())
-            aligned_train = _canonicalize_fp32_zeros(train[prompt_length - 1 : length - 1])
-            aligned_roll = _canonicalize_fp32_zeros(rollout[prompt_length:length])
+            # Preserve raw FP32 bit patterns: +0.0 and -0.0 must mismatch here.
+            aligned_train = (
+                train[prompt_length - 1 : length - 1].detach().cpu().to(dtype=torch.float32).numpy()
+            )
+            aligned_roll = (
+                rollout[prompt_length:length].detach().cpu().to(dtype=torch.float32).numpy()
+            )
             roll_ver = version[prompt_length:length].detach().cpu().to(dtype=torch.int64).numpy()
             train_ver = np.full(roll_ver.shape, training_policy_version, dtype=np.int64)
             train_chunks.append(aligned_train)

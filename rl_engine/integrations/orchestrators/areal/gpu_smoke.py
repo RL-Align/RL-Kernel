@@ -16,7 +16,7 @@ import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from time import monotonic
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import torch
 import yaml
@@ -54,6 +54,20 @@ _METRIC = re.compile(
     r"\u2502\s*([\w./-]+)\s*\u2502\s*"
     r"([+-]?(?:\d+(?:\.\d*)?(?:e[+-]?\d+)?|nan|inf))\s*(?=\u2502)",
     re.IGNORECASE,
+)
+_STOCK_OUT_OF_SCOPE = "explicitly_out_of_scope_without_stock_ref"
+_STOCK_NOT_RUN = "not_run"
+_STOCK_MATCHED = "matched"
+_STOCK_MISMATCHED = "mismatched"
+_SCOPE_NOTE = (
+    "Zero-mismatch scope: full-strict-forward enforces exact FP32 bit equality "
+    "(including signed zero) on step 1 before any PPO update or weight sync. The "
+    "2-step strict training arms enforce only AReaL's aggregate per-step "
+    f"logp_abs_diff/avg tolerance (<= {MAX_LOGP_ABS_DIFF_AVG}); AReaL's step logs "
+    "expose aggregate scalar metrics, not per-token raw logprobs or bitwise "
+    "mismatch counts, so drift introduced after step 1 is not covered by the "
+    "zero-mismatch gate. Stock AReaL parity of the off arm is checked only when "
+    "--stock-reference is supplied."
 )
 
 
@@ -308,6 +322,127 @@ def _training_issues(steps: list[dict[str, Any]], expected_steps: int) -> list[s
     return issues
 
 
+def _finite_metric(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def _parse_stock_reference(payload: Any) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise ValueError("stock reference must be a JSON object")
+    arms = payload.get("arms")
+    if arms is not None:
+        if not isinstance(arms, dict):
+            raise ValueError("stock reference arms must be a JSON object")
+        off = arms.get("off")
+        if not isinstance(off, dict):
+            raise ValueError("stock reference must contain an off arm object")
+        mode = off.get("mode")
+        if mode is not None and mode != "off":
+            raise ValueError(f"stock reference off arm must have mode='off', got {mode!r}")
+        steps = off.get("steps")
+    else:
+        steps = payload.get("steps")
+    if not isinstance(steps, list) or not steps:
+        raise ValueError("stock reference requires a non-empty steps list")
+    parsed: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    for position, row in enumerate(steps):
+        if not isinstance(row, dict):
+            raise ValueError(f"stock reference step {position + 1} must be a JSON object")
+        step = row.get("step")
+        if type(step) is not int or step < 1:
+            raise ValueError(f"stock reference step {position + 1} has an invalid step")
+        if step in seen:
+            raise ValueError(f"stock reference has duplicate step {step}")
+        seen.add(step)
+        total_steps = row.get("total_steps")
+        if total_steps is not None and (type(total_steps) is not int or total_steps < 1):
+            raise ValueError(f"stock reference step {step} has an invalid total_steps")
+        metrics = row.get("metrics")
+        if not isinstance(metrics, dict):
+            raise ValueError(f"stock reference step {step} requires a metrics object")
+        logp_metrics: dict[str, float] = {}
+        for key, value in metrics.items():
+            if not isinstance(key, str):
+                raise ValueError(f"stock reference step {step} has a non-string metric key")
+            number = _finite_metric(value)
+            if number is None:
+                raise ValueError(
+                    f"stock reference step {step} metric {key!r} must be a finite number"
+                )
+            if _is_logp_metric(key):
+                logp_metrics[key] = number
+        if _ROLLOUT_TRAIN_DIFF not in logp_metrics:
+            raise ValueError(f"stock reference step {step} is missing {_ROLLOUT_TRAIN_DIFF}")
+        parsed.append({"step": step, "total_steps": total_steps, "metrics": logp_metrics})
+    profile = payload.get("profile")
+    if profile is not None and not isinstance(profile, str):
+        raise ValueError("stock reference profile must be a string")
+    parsed.sort(key=lambda item: item["step"])
+    return {"profile": profile, "steps": parsed}
+
+
+def _load_stock_reference(path: Path) -> dict[str, Any]:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError) as error:
+        raise ValueError(f"cannot read stock reference {path}: {error}") from error
+    return _parse_stock_reference(payload)
+
+
+def _compare_stock_reference(
+    reference: Mapping[str, Any], off_row: Mapping[str, Any] | None, profile: str
+) -> list[str]:
+    issues: list[str] = []
+    reference_profile = reference.get("profile")
+    if reference_profile is not None and reference_profile != profile:
+        issues.append(f"stock reference profile {reference_profile!r} does not match {profile!r}")
+    if not isinstance(off_row, Mapping):
+        issues.append("stock reference comparison requires an off arm result")
+        return issues
+    expected_steps = off_row.get("expected_steps")
+    reference_steps = [int(row["step"]) for row in reference["steps"]]
+    if type(expected_steps) is int:
+        expected = list(range(1, expected_steps + 1))
+        if reference_steps != expected:
+            issues.append(
+                f"stock reference steps {reference_steps} do not match expected steps 1.."
+                f"{expected_steps}"
+            )
+    off_steps = off_row.get("steps")
+    off_by_step: dict[int, Mapping[str, Any]] = {}
+    if isinstance(off_steps, list):
+        for row in off_steps:
+            if isinstance(row, Mapping) and type(row.get("step")) is int:
+                off_by_step[int(row["step"])] = row
+    for reference_step in reference["steps"]:
+        step = int(reference_step["step"])
+        off_step = off_by_step.get(step)
+        if off_step is None:
+            issues.append(f"stock reference step {step} is missing from the off arm")
+            continue
+        total_steps = reference_step.get("total_steps")
+        if total_steps is not None and off_step.get("total_steps") != total_steps:
+            issues.append(
+                f"step {step}: off arm total_steps={off_step.get('total_steps')} differs from "
+                f"stock reference {total_steps}"
+            )
+        off_metrics = off_step.get("metrics")
+        off_metrics = off_metrics if isinstance(off_metrics, Mapping) else {}
+        for key, expected_value in reference_step["metrics"].items():
+            if key not in off_metrics:
+                issues.append(f"step {step}: off arm is missing stock reference metric {key}")
+            elif _finite_metric(off_metrics[key]) != expected_value:
+                issues.append(
+                    f"step {step}: {key}={off_metrics[key]} differs from stock reference "
+                    f"{expected_value}"
+                )
+    return issues
+
+
 def _execute_arm(arm: Arm, root: Path, cwd: Path, env: dict[str, str]) -> dict[str, Any]:
     directory = root / arm.name
     directory.mkdir()
@@ -416,6 +551,14 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser.add_argument("--include-qwen3-rollout-probe", action="store_true")
     parser.add_argument("--qwen3-model-path", type=Path, default=os.getenv("QWEN3_MODEL_PATH"))
     parser.add_argument("--qwen3-padded-vocab", type=int, default=151936)
+    parser.add_argument(
+        "--stock-reference",
+        type=Path,
+        help=(
+            "Recorded stock AReaL gpu-smoke.json or baseline summary JSON to compare "
+            "against the off arm; omitted marks stock parity out of scope"
+        ),
+    )
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(list(argv))
     if args.include_qwen3_rollout_probe and args.qwen3_model_path is None:
@@ -429,6 +572,7 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
         "output_dir",
         "areal_config",
         "qwen3_model_path",
+        "stock_reference",
     ):
         path = getattr(args, field_name)
         if path is not None:
@@ -438,9 +582,12 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
 
 
 def _run(args: argparse.Namespace) -> int:
+    reference: dict[str, Any] | None = None
     if args.dry_run:
         capability = _capability() if args.profile == "auto" and torch.cuda.is_available() else None
     else:
+        if args.stock_reference is not None:
+            reference = _load_stock_reference(args.stock_reference)
         capability = _preflight(args)
         _check_model_vocab(args.model_path, args.padded_vocab)
         if args.include_qwen3_rollout_probe:
@@ -452,6 +599,10 @@ def _run(args: argparse.Namespace) -> int:
         "profile": profile,
         "compute_capability": capability,
         "areal_dir": str(args.areal_dir),
+        "scope_note": _SCOPE_NOTE,
+        "stock_reference": None if args.stock_reference is None else str(args.stock_reference),
+        "stock_comparison": _STOCK_NOT_RUN if args.dry_run else _STOCK_OUT_OF_SCOPE,
+        "stock_comparison_issues": [],
         "arms": {},
     }
     if args.dry_run:
@@ -480,6 +631,21 @@ def _run(args: argparse.Namespace) -> int:
                 f"zero_mismatch={'PASS' if row.get('zero_mismatch_passed') else 'FAIL'})"
             )
         print(status, flush=True)
+    off_row = summary["arms"].get("off")
+    if reference is None:
+        summary["stock_comparison"] = _STOCK_OUT_OF_SCOPE
+        if isinstance(off_row, dict):
+            off_row["stock_comparison"] = _STOCK_OUT_OF_SCOPE
+    else:
+        stock_issues = _compare_stock_reference(reference, off_row, profile)
+        stock_status = _STOCK_MISMATCHED if stock_issues else _STOCK_MATCHED
+        summary["stock_comparison"] = stock_status
+        summary["stock_comparison_issues"] = stock_issues
+        if isinstance(off_row, dict):
+            off_row["stock_comparison"] = stock_status
+            if stock_issues:
+                off_row["issues"].extend(stock_issues)
+                off_row["exit_code"] = off_row["exit_code"] or 1
     tolerance_arms = [
         row for row in summary["arms"].values() if row.get("kind") in ("train", "forward")
     ]
@@ -490,7 +656,10 @@ def _run(args: argparse.Namespace) -> int:
         "zero_mismatch_passed": bool(forward_arms)
         and all(bool(row.get("zero_mismatch_passed")) for row in forward_arms),
     }
-    summary["ok"] = all(row["exit_code"] == 0 for row in summary["arms"].values())
+    summary["ok"] = (
+        all(row["exit_code"] == 0 for row in summary["arms"].values())
+        and not summary["stock_comparison_issues"]
+    )
     output = args.output_dir / _SUMMARY
     output.write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     print(output)

@@ -360,3 +360,46 @@ absolute difference of at most 2.0, and an extreme fraction of at most 0.05.
 Each instrumented arm requires the exact worker count from its topology and
 positive real rollout calls for attention, FFN, and logprobs. Strict readbacks
 must show zero fallbacks. A failed arm makes the runner exit nonzero.
+
+### Zero-mismatch and stock-AReaL scope
+
+`full-strict-forward` enforces exact FP32 bit equality on step 1 before any PPO
+update or weight sync, including signed-zero differences (`-0.0` versus `+0.0`).
+The 2-step strict training arms do not extend that gate to post-update steps:
+AReaL's step logs expose aggregate scalar metrics such as
+`compute_logp/r3/rollout_train_logp_abs_diff/avg` and
+`ppo_actor/logp_abs_diff/avg`, not per-token raw logprobs or bitwise mismatch
+counts. They therefore enforce only the aggregate average tolerance at each
+step. `gpu-smoke.json` records this limitation in `scope_note` and does not
+report a step-2 zero-mismatch result.
+
+The `off` arm is also a self-run; its completion does not by itself prove
+stock-AReaL parity. Pass `--stock-reference PATH` to compare the `off` arm with a
+recorded stock AReaL run. `PATH` may be either a previous `gpu-smoke.json` (its
+`arms.off.steps` are compared) or a baseline summary JSON with the same optional
+`profile` and an explicit `steps` list:
+
+```json
+{
+  "profile": "blackwell",
+  "steps": [
+    {
+      "step": 1,
+      "total_steps": 2,
+      "metrics": {
+        "compute_logp/r3/rollout_train_logp_abs_diff/avg": 0.0,
+        "ppo_actor/logp_abs_diff/avg": 0.00125
+      }
+    }
+  ]
+}
+```
+
+Each reference step must carry
+`compute_logp/r3/rollout_train_logp_abs_diff/avg`. Every logprob metric present
+in the reference must match the `off` arm's parsed metric exactly, and the
+reference step list, profile, and recorded `total_steps` must match. A mismatch
+appends issues to the `off` arm and makes the runner exit nonzero; an unreadable
+or malformed reference fails closed before any arm runs. Without
+`--stock-reference`, `gpu-smoke.json` marks `stock_comparison` as
+`"explicitly_out_of_scope_without_stock_ref"` (or `"not_run"` with `--dry-run`).

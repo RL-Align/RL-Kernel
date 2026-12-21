@@ -91,6 +91,9 @@ def test_auto_selects_hardware_plan(invocation, monkeypatch, capsys, capability,
     assert "gpu_smoke_probe.py" in " ".join(forward["command"])
     if profile == "blackwell":
         assert plan["arms"]["strict-no-attention"]["variant"] == "strict-no-attention"
+    assert plan["stock_comparison"] == "not_run"
+    assert plan["stock_reference"] is None
+    assert "step 1 before any PPO update" in plan["scope_note"]
     assert not Path(invocation[-1]).exists()
 
 
@@ -250,6 +253,9 @@ def test_mocked_smoke_records_each_arm(invocation, cuda, monkeypatch, failure, f
     assert result["ok"] == (failure is None)
     assert result["schema_version"] == 1
     assert result["compute_capability"] == [12, 0]
+    assert result["stock_comparison"] == "explicitly_out_of_scope_without_stock_ref"
+    assert arms["off"]["stock_comparison"] == "explicitly_out_of_scope_without_stock_ref"
+    assert "step 1 before any PPO update" in result["scope_note"]
     assert arms["off"]["process_exit_code"] == (17 if failure == "nonzero" else 0)
     for name in ("observe", "strict-no-attention", "full-strict-rollout"):
         if name == failed_arm:
@@ -603,11 +609,11 @@ def test_one_ulp_diff_passes_tolerance_but_fails_zero_mismatch_and_smoke(
     assert result["arms"]["full-strict-forward"]["zero_mismatch_passed"] is False
 
 
-def test_identical_logps_with_signed_zero_and_ignored_prompt_padding_pass_both():
+def test_ignored_prompt_padding_does_not_affect_probe():
     batch = [
         {
             "input_ids": torch.tensor([[10, 11, 20, 21, 99]]),
-            "logprobs": torch.tensor([[1.0, -5.0, -0.0, -3.5, -9.0]]),
+            "logprobs": torch.tensor([[1.0, -5.0, 0.0, -3.5, -9.0]]),
             "loss_mask": torch.tensor([[0, 0, 1, 1, 0]]),
             "attention_mask": torch.tensor([[1, 1, 1, 1, 0]]),
             "versions": torch.tensor([[-1, -1, 0, 0, -1]]),
@@ -622,6 +628,31 @@ def test_identical_logps_with_signed_zero_and_ignored_prompt_padding_pass_both()
     assert probe["zero_mismatch_passed"] is True
     validate_forward_probe(probe)
     validate_forward_zero_mismatch(probe)
+
+
+def test_signed_zero_is_reported_as_zero_mismatch():
+    batch = [
+        {
+            "input_ids": torch.tensor([[10, 11, 20, 21, 99]]),
+            "logprobs": torch.tensor([[1.0, -5.0, -0.0, -3.5, -9.0]]),
+            "loss_mask": torch.tensor([[0, 0, 1, 1, 0]]),
+            "attention_mask": torch.tensor([[1, 1, 1, 1, 0]]),
+            "versions": torch.tensor([[-1, -1, 0, 0, -1]]),
+        }
+    ]
+    scores = [torch.tensor([[77.0, 0.0, -3.5, 88.0, 99.0]])]
+    probe = _forward_differences(batch, scores, training_policy_version=0, rollout_policy_version=0)
+    assert probe["unequal_logp_tokens"] == 1
+    assert probe["logp_abs_diff_avg"] == 0.0
+    assert probe["logp_abs_diff_max"] == 0.0
+    assert probe["tolerance_passed"] is True
+    assert probe["zero_mismatch_passed"] is False
+    assert probe["zero_mismatch"]["unequal_logp_tokens"] == 1
+    assert probe["zero_mismatch"]["same_version_tokens"] == 2
+    assert probe["zero_mismatch"]["mismatch_rate"] == 0.5
+    validate_forward_probe(probe)
+    with pytest.raises(ValueError, match="zero-mismatch"):
+        validate_forward_zero_mismatch(probe)
 
 
 @pytest.mark.parametrize(
@@ -688,3 +719,90 @@ def test_forward_crash_without_or_corrupt_probe_fails_tolerance_and_zero_mismatc
     assert result["checks"] == {"tolerance_passed": False, "zero_mismatch_passed": False}
     assert result["arms"]["full-strict-forward"]["tolerance_passed"] is False
     assert result["arms"]["full-strict-forward"]["zero_mismatch_passed"] is False
+
+
+def _stock_steps():
+    return [
+        {
+            "step": step,
+            "total_steps": 2,
+            "metrics": {
+                "ppo_actor/logp_abs_diff/avg": 0.00125,
+                "compute_logp/r3/rollout_train_logp_abs_diff/avg": 0.0,
+            },
+        }
+        for step in (1, 2)
+    ]
+
+
+def _mocked_run_ok(command, *, stdout, **_kwargs):
+    directory = Path(stdout.name).parent
+    name = directory.name
+    if name in ("off", "observe", "strict-no-attention"):
+        stdout.write(_STEP_LOG.format(step=1) + _STEP_LOG.format(step=2))
+    if name != "off":
+        _write_readbacks(directory / "readbacks", name)
+    if "--verify-output" in command:
+        routes = ("ffn", "logp") if name == "strict-no-attention" else gpu_smoke._ROUTES
+        verdict = gpu_smoke.check_directory(
+            directory / "readbacks",
+            expected_routes=routes,
+            expected_worker_counts={"training": 1, "rollout": 1},
+            require_strict=name != "observe",
+            require_observation=name == "observe",
+        )
+        (directory / "verify.json").write_text(json.dumps(verdict.to_dict()))
+    if name.endswith("-rollout"):
+        (directory / "probe.json").write_text(
+            json.dumps({"token_ids": [20, 21, 22, 23], "logprobs": [-2.0, -1.1, -0.1, -3.0]})
+        )
+    if name == "full-strict-forward":
+        (directory / "probe.json").write_text(json.dumps(_FORWARD_PROBE))
+    return subprocess.CompletedProcess(command, 0)
+
+
+@pytest.mark.parametrize("layout", ["baseline", "gpu-smoke"])
+def test_stock_reference_matches_off_arm(invocation, cuda, monkeypatch, tmp_path, layout):
+    payload = {"profile": "blackwell", "steps": _stock_steps()}
+    if layout == "gpu-smoke":
+        payload = {
+            "schema_version": 1,
+            "profile": "blackwell",
+            "arms": {"off": {"mode": "off", "exit_code": 0, "steps": _stock_steps()}},
+        }
+    reference = tmp_path / "stock.json"
+    reference.write_text(json.dumps(payload))
+    monkeypatch.setattr(gpu_smoke.subprocess, "run", _mocked_run_ok)
+    assert gpu_smoke.main([*invocation, "--stock-reference", str(reference)]) == 0
+    result = json.loads((Path(invocation[-1]) / "gpu-smoke.json").read_text())
+    assert result["ok"] is True
+    assert result["stock_reference"] == str(reference)
+    assert result["stock_comparison"] == "matched"
+    assert result["stock_comparison_issues"] == []
+    assert result["arms"]["off"]["stock_comparison"] == "matched"
+    assert result["arms"]["off"]["exit_code"] == 0
+
+
+def test_stock_reference_mismatch_fails_closed(invocation, cuda, monkeypatch, tmp_path):
+    steps = _stock_steps()
+    steps[1]["metrics"]["compute_logp/r3/rollout_train_logp_abs_diff/avg"] = 0.01
+    reference = tmp_path / "stock.json"
+    reference.write_text(json.dumps({"profile": "blackwell", "steps": steps}))
+    monkeypatch.setattr(gpu_smoke.subprocess, "run", _mocked_run_ok)
+    assert gpu_smoke.main([*invocation, "--stock-reference", str(reference)]) == 1
+    result = json.loads((Path(invocation[-1]) / "gpu-smoke.json").read_text())
+    assert result["ok"] is False
+    assert result["stock_comparison"] == "mismatched"
+    assert result["arms"]["off"]["stock_comparison"] == "mismatched"
+    assert result["arms"]["off"]["exit_code"] == 1
+    assert result["arms"]["off"]["tolerance_passed"] is True
+    assert any(
+        "step 2" in issue and "compute_logp/r3" in issue
+        for issue in result["arms"]["off"]["issues"]
+    )
+
+
+def test_stock_reference_missing_file_fails_closed(invocation, cuda, monkeypatch, tmp_path):
+    monkeypatch.setattr(gpu_smoke.subprocess, "run", _mocked_run_ok)
+    assert gpu_smoke.main([*invocation, "--stock-reference", str(tmp_path / "missing.json")]) == 1
+    assert not Path(invocation[-1]).exists()
