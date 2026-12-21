@@ -162,7 +162,9 @@ Assets: `docs/assets/validation/kimi-k31-tp-matrix/`.
 
 * `results-b200-1node.json` (1 node x 8), `results-b200-2node.json`
   (2 nodes x 8) and `det-gemm-probe-b200.json` (P4 on sm_100a).
-* `tp-matrix-consistency.png` and `tp-matrix-latency.png`.
+* `tp-matrix-consistency.png` and `tp-matrix-latency.png`. The latency chart shows the last run
+  of each cell. In the stored data that is the second run for strict and the only run for the
+  controls; the runner now repeats the controls too.
 
 Every strict cell is bitwise equal to strict TP1: 60 full-geometry cells on one
 node and 120 on two nodes, covering all DP replicas and 2 repeats. The IPC
