@@ -176,7 +176,9 @@ requested configuration like its mapping form. Adapters
 semantically walk nested provenance mappings and lists (including packed sequence containers)
 before flattening hashes depth>=3 mappings, lift detected topology fields into aux keys so
 strict still compares them against topology axes (malformed integers and conflicting
-outer/nested/sequence values raise `ValueError`), and skip opaque
+outer/nested/sequence values raise `ValueError`), stripping surrounding whitespace from each
+lifted aux key segment (case preserved) so legal keys such as `" TP_World_Size "` normalize
+identically to `tp_world_size` in strict instead of producing invalid aux keys, and skip opaque
 `semantic_instance`/`deterministic_projection` and requested/config subtrees.
 
 Axis `{size, rank, transport, members}` has two distinct forms:
@@ -861,7 +863,20 @@ Entry fields: `requested_backend`, `actual_backend`, `platform`, `kernel_id`, `s
   (`OPERATOR_REFERENCE_ONLY`/`OPERATOR_PLACEHOLDER`/`OPERATOR_POLICY_MISMATCH`), while
   allowing a non-reference `execution.actual_backend` wrapper to differ from component
   evidence; actual execution topology fields are checked against topology axes while
-  requested/config/contract topology fields are ignored (§2.2).
+  requested/config/contract topology fields are ignored (§2.2). The shared strict/aggregation
+  auxiliary validator (`_validate_aux_policy_evidence`) also mirrors raw source-field evidence
+  across all aux/serialized paths: auxiliary `kernel_id`/`strict_core_id`/`core_id`,
+  `schedule_id`/`strict_schedule`, `requested_backend`, accumulator dtype aliases
+  (`accumulator_dtype`/`acc_dtype`/`accum_dtype`/`split_kv_accum_dtype`), and packed-sequence
+  per-row `actual_backend` fields (`...sequences.<idx>.actual_backend`) must agree with the
+  entry fields (`OPERATOR_POLICY_MISMATCH`/`OPERATOR_ACCUMULATOR_DTYPE`); all backend-evidence
+  tails (`implementation_reference`, `concrete_implementation`, `factory_reference`,
+  `concrete_backend`, `actual_backend`, `gemm_backend`, `backend_id`) reject blank/reference/
+  placeholder values; malformed dotted suffixes over these fields fail closed. Raw-field
+  extraction of the scalar `execution.operator`/`operator` backend aliases collects all
+  normalized occurrences before selecting a value, rejecting conflicts regardless of mapping
+  key insertion order and using fixed `execution.operator` > `operator` precedence, so
+  payload key order cannot change the verdict.
 
 Split policy (`SplitPolicyReadback`: `split_kind`, `requested_mode`, `requested_split_size`,
 `actual_mode`, `actual_split_size`, `splits`, `boundaries`, `total_units`, `merge_order`,
@@ -963,7 +978,9 @@ Split policy (`SplitPolicyReadback`: `split_kind`, `requested_mode`, `requested_
   extracted and conflict-checked); incomplete sibling field fragments (for example a
   sibling `split_kv={"split_kv_accum_dtype": ...}` map beside a plan list) are parsed and
   reconciled against every extracted plan, with conflicting or unmatched fragments failing
-  closed. All nested values of split field keys,
+  closed. `split_kv_accum_dtype` values are normalized (`fp32`/`float32`, `fp16`...) before
+  sibling/plan equality comparison so equivalent dtype spellings (for example plan `fp32`
+  plus dotted `split_kv.split_kv_accum_dtype="float32"`) agree instead of conflicting. All nested values of split field keys,
   wrapper mappings, and list entries are recursively visited so a wrapped active plan or
   nested plan-set cannot hide behind a field value, list, or merged summary fields; direct
   unverified `actual_split_kv_plans_sha256`/`strict_core_row_plans_sha256` evidence is
@@ -1096,11 +1113,13 @@ a scope outside the role's catalog scope raises. Field sourcing is explicit per 
   - `framework_layout` exact `{"vllm_paged_kv","vllm_dense_qkv_prefill",
     "megatron_sbh_zigzag_cp","megatron_thd_packed_zigzag_cp"}` or starts
     `vllm_pcp_interleaved_kv`;
-  - `semantic_op == "attention"` (only when the descriptor/identity payload is NOT
-    QSA-prefixed: QSA-prefixed backend_id/semantic_op/implementation_reference/
+  - `semantic_op == "attention"` (only when its own descriptor scope is NOT QSA-prefixed:
+    QSA prefix exemption is evaluated per descriptor/mapping/list element/dotted-path scope,
+    so a QSA-prefixed sibling sequence/descriptor cannot mask a non-QSA
+    `semantic_op=="attention"`; QSA-prefixed backend_id/semantic_op/implementation_reference/
     factory_reference starts `qwen4.qsa.`/`qsa.` or semantic_op equals `qsa_attention`;
-    QSA descriptors may reuse `semantic_op=="attention"` without being flagged, while
-    standard descriptor IDs still flag) or contract mapping/`AttentionContract.to_dict()`
+    QSA descriptors may reuse `semantic_op=="attention"` within that scope without being
+    flagged, while standard descriptor IDs still flag) or contract mapping/`AttentionContract.to_dict()`
     `semantic_operator == "standard_softmax_attention"` (always standard regardless of
     descriptor prefix); `attention_backend == "flashinfer"`;
   - source is a standard `AttentionContract`;
@@ -1144,7 +1163,13 @@ a scope outside the role's catalog scope raises. Field sourcing is explicit per 
   descriptors (`qwen4.qsa.*`, `qsa.*`, e.g. `qwen4.qsa.attention`, `qsa_attention`) are
   explicitly NOT standard indicators and are not misclassified by the bare
   `semantic_op=="attention"` rule; all other standard indicators (standard_softmax_attention,
-  standard contract/schedule IDs, layouts, FlashInfer/CP-reference IDs) still apply. If any standard indicator is present, the
+  standard contract/schedule IDs, layouts, FlashInfer/CP-reference IDs, `attention_backend`)
+  still apply. Every adapter also scans merged auxiliary evidence (base flattened aux plus
+  caller `auxiliary_evidence`) with the same per-scope rule, so standard evidence supplied via
+  `auxiliary_evidence` (for example `vllm.execution.operator.attention_backend=flashinfer`)
+  follows the same domain decision as raw provenance; strict and aggregation independently
+  reject standard-attention indicators anywhere in auxiliary evidence with
+  `OPERATOR_DOMAIN_MISMATCH` for every role, including QSA. If any standard indicator is present, the
   adapter forces `attention.readback_domain="standard_softmax"` and raises `ValueError` for
   any `qsa.*` role (caller `readback_domain="qwen4_qsa"` cannot override); tests cover
   standard IDs/paths per adapter (dispatch, operator_readback, semantic, gemm, plan). For `qsa.*` roles,

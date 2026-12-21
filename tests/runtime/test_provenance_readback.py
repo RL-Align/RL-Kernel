@@ -610,3 +610,37 @@ def test_review4_normalized_field_helpers_and_aliases():
                 },
                 role="gemm",
             )
+
+
+def test_extract_actual_backend_scalar_aliases_are_order_independent():
+    backend = "rlkernel.qwen4.gemm.v1"
+    conflict_orders = (
+        {"operator": backend, "Operator": "torch.reference", "meta": {"note": 1}},
+        {"Operator": "torch.reference", "operator": backend, "meta": {"note": 1}},
+        {"meta": {"note": 1}, "Operator": "torch.reference", "operator": backend},
+    )
+    for execution in conflict_orders:
+        with pytest.raises(ValueError, match="conflicting scalar actual backend"):
+            rb.extract_actual_backend({"execution": execution}, role="gemm")
+    for execution in (
+        {"operator": backend, "Operator": backend, "meta": {"note": 1}},
+        {"Operator": backend, "meta": {"note": 1}, "operator": backend},
+    ):
+        assert rb.extract_actual_backend({"execution": execution}, role="gemm") == (
+            backend,
+            "execution.operator",
+        )
+    for payload in (
+        {"execution": {"operator": backend}, "operator": "other.v1"},
+        {"operator": "other.v1", "execution": {"operator": backend}},
+    ):
+        with pytest.raises(ValueError, match="conflicting scalar actual backend"):
+            rb.extract_actual_backend(payload, role="gemm")
+    for payload in (
+        {"execution": {"operator": backend}, "operator": backend},
+        {"operator": backend, "execution": {"operator": backend}},
+    ):
+        assert rb.extract_actual_backend(payload, role="gemm") == (
+            backend,
+            "execution.operator",
+        )

@@ -1547,7 +1547,7 @@ def _capability_backend_evidence(mapping: Mapping[str, Any]) -> list[tuple[str, 
                 visit(raw, full)
 
     visit(mapping, ())
-    return findings
+    return sorted(findings, key=lambda item: (item[0], item[1]))
 
 
 def extract_actual_backend(provenance: Mapping[str, Any], *, role: str) -> tuple[str, str]:
@@ -1668,19 +1668,33 @@ def extract_actual_backend(provenance: Mapping[str, Any], *, role: str) -> tuple
         if present:
             return value, path
 
-    for target_path, label in (
-        (("execution", "operator"), "execution.operator"),
-        (("operator",), "operator"),
-    ):
-        for entry_path, raw in iter_normalized_mapping_entries(mapping):
-            if entry_path != target_path:
-                continue
-            if isinstance(raw, str) and raw.strip():
-                return raw, label
-            if raw is not None and not isinstance(raw, str):
-                # A mapping under execution.operator is expected; ignore it here.
-                if not isinstance(raw, Mapping):
-                    raise ValueError(f"invalid scalar backend at {label}: {raw!r}")
+    scalar_labels = {
+        ("execution", "operator"): "execution.operator",
+        ("operator",): "operator",
+    }
+    scalar_evidence: dict[tuple[str, ...], list[str]] = {}
+    for entry_path, raw in iter_normalized_mapping_entries(mapping):
+        if entry_path not in scalar_labels:
+            continue
+        if raw is None:
+            continue
+        if isinstance(raw, str):
+            if raw.strip():
+                scalar_evidence.setdefault(entry_path, []).append(raw)
+            continue
+        if isinstance(raw, Mapping):
+            # A mapping under execution.operator is expected; ignore it here.
+            continue
+        raise ValueError(f"invalid scalar backend at {scalar_labels[entry_path]}: {raw!r}")
+    scalar_values = {value for values in scalar_evidence.values() for value in values}
+    if len(scalar_values) > 1:
+        details = ", ".join(sorted(scalar_values))
+        raise ValueError(f"conflicting scalar actual backend evidence: {details}")
+    if scalar_values:
+        # Fixed alias precedence independent of mapping key insertion order.
+        for target_path in (("execution", "operator"), ("operator",)):
+            if target_path in scalar_evidence:
+                return scalar_evidence[target_path][0], scalar_labels[target_path]
 
     for path in ("semantic_instance.backend_id", "backend_id", "readback.backend_id"):
         present, value = _present_backend(mapping, path)

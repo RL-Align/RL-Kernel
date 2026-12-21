@@ -8,7 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import Enum
 from functools import lru_cache
@@ -3364,9 +3364,14 @@ def _extract_source_split_plans(provenance: Mapping[str, Any]) -> list[dict[str,
             field_key = _split_plan_raw_field_key(raw_key)
             if field_key is None:
                 continue
-            if field_key in fields and fields[field_key] != raw_value:
+            value = raw_value
+            if field_key == "split_kv_accum_dtype":
+                # Compare equivalent dtype spellings (fp32/float32, bf16/...) in
+                # canonical form before checking sibling/plan consistency.
+                value = normalize_accumulator_dtype(raw_value)
+            if field_key in fields and fields[field_key] != value:
                 raise ValueError(f"conflicting split plan summary at {path}.{raw_key}")
-            fields[field_key] = raw_value
+            fields[field_key] = value
         return fields
 
     def visit(
@@ -5301,7 +5306,7 @@ def _topology_aux_from_provenance(
     for key_parts, target, value in _walk_mapping_topology_evidence(
         provenance, tuple(prefix_parts), label=""
     ):
-        aux_key = ".".join(key_parts)
+        aux_key = ".".join(part.strip() for part in key_parts)
         if target in evidence and evidence[target][0] != value:
             raise ValueError(
                 "conflicting execution topology evidence between "
@@ -5513,6 +5518,9 @@ def _validate_aux_actual_backend_evidence(
                 kind = "wrapper"
             elif len(segments) >= 2 and segments[-2] == "operator":
                 kind = "direct"
+            elif "sequences" in segments[:-1]:
+                # Packed-sequence per-row backend evidence is same-level direct evidence.
+                kind = "direct"
             elif len(segments) == 2 and segments[0] in {
                 "registry",
                 "vllm",
@@ -5541,9 +5549,21 @@ def _validate_aux_actual_backend_evidence(
                 kind = "direct"
             else:
                 kind = "component"
+        elif tail in _BACKEND_EVIDENCE_TAILS:
+            # implementation_reference / concrete_implementation / factory_reference /
+            # concrete_backend must not carry reference/placeholder identities.
+            kind = "component"
         if kind is None:
             continue
         path = f"{op_path}.auxiliary_evidence.{aux_key}"
+        if not aux_value.strip():
+            _add_issue(
+                issues,
+                OPERATOR_POLICY_INVALID,
+                path,
+                "auxiliary execution backend evidence must be non-empty",
+            )
+            continue
         if is_reference_like(aux_value):
             _add_issue(
                 issues,
@@ -5601,6 +5621,14 @@ def _has_normalized_aux_key(aux: Mapping[str, str], normalized_key: str) -> bool
     return bool(_normalized_aux_matches(aux, normalized_key))
 
 
+_AUX_KERNEL_EVIDENCE_FIELDS = frozenset({"strict_core_id", "core_id", "kernel_id"})
+_AUX_SCHEDULE_EVIDENCE_FIELDS = frozenset({"strict_schedule", "schedule_id"})
+_AUX_ACCUMULATOR_EVIDENCE_FIELDS = frozenset(
+    {"accumulator_dtype", "acc_dtype", "accum_dtype", "split_kv_accum_dtype"}
+)
+_AUX_REQUESTED_BACKEND_EVIDENCE_FIELDS = frozenset({"requested_backend"})
+
+
 def _validate_aux_policy_evidence(
     entry: Qwen4OperatorEntry,
     *,
@@ -5630,6 +5658,87 @@ def _validate_aux_policy_evidence(
         normalized_groups.setdefault(".".join(segments), []).append((aux_key, aux_value))
         tail = segments[-1]
         lowered_value = aux_value.strip().lower()
+        aux_path = f"{op_path}.auxiliary_evidence.{aux_key}"
+        if any(
+            part
+            in (
+                _AUX_KERNEL_EVIDENCE_FIELDS
+                | _AUX_SCHEDULE_EVIDENCE_FIELDS
+                | _AUX_ACCUMULATOR_EVIDENCE_FIELDS
+                | _AUX_REQUESTED_BACKEND_EVIDENCE_FIELDS
+            )
+            for part in segments[:-1]
+        ):
+            _add_issue(
+                issues,
+                OPERATOR_POLICY_INVALID,
+                aux_path,
+                "malformed kernel/schedule/accumulator/requested auxiliary path",
+            )
+        if tail in _AUX_REQUESTED_BACKEND_EVIDENCE_FIELDS:
+            if not aux_value.strip():
+                _add_issue(
+                    issues,
+                    OPERATOR_POLICY_INVALID,
+                    aux_path,
+                    "auxiliary requested_backend evidence must be a non-empty string",
+                )
+            elif aux_value != entry.requested_backend:
+                _add_issue(
+                    issues,
+                    OPERATOR_POLICY_MISMATCH,
+                    aux_path,
+                    "auxiliary requested_backend evidence conflicts with entry requested_backend",
+                )
+        if tail in _AUX_KERNEL_EVIDENCE_FIELDS:
+            if not aux_value.strip():
+                _add_issue(
+                    issues,
+                    OPERATOR_POLICY_INVALID,
+                    aux_path,
+                    "auxiliary kernel_id evidence must be a non-empty string",
+                )
+            elif aux_value != entry.kernel_id:
+                _add_issue(
+                    issues,
+                    OPERATOR_POLICY_MISMATCH,
+                    aux_path,
+                    "auxiliary kernel_id evidence conflicts with entry kernel_id",
+                )
+        if tail in _AUX_SCHEDULE_EVIDENCE_FIELDS:
+            if not aux_value.strip():
+                _add_issue(
+                    issues,
+                    OPERATOR_POLICY_INVALID,
+                    aux_path,
+                    "auxiliary schedule_id evidence must be a non-empty string",
+                )
+            elif aux_value != entry.schedule_id:
+                _add_issue(
+                    issues,
+                    OPERATOR_POLICY_MISMATCH,
+                    aux_path,
+                    "auxiliary schedule_id evidence conflicts with entry schedule_id",
+                )
+        if tail in _AUX_ACCUMULATOR_EVIDENCE_FIELDS:
+            try:
+                normalized_acc = normalize_accumulator_dtype(aux_value)
+            except ValueError:
+                normalized_acc = None
+            if normalized_acc is None:
+                _add_issue(
+                    issues,
+                    OPERATOR_ACCUMULATOR_DTYPE,
+                    aux_path,
+                    "auxiliary accumulator dtype evidence is invalid",
+                )
+            elif normalized_acc != entry.accumulator_dtype:
+                _add_issue(
+                    issues,
+                    OPERATOR_ACCUMULATOR_DTYPE,
+                    aux_path,
+                    "auxiliary accumulator dtype evidence conflicts with entry accumulator_dtype",
+                )
         if any(part in {"production_ready", "reference_only"} for part in segments[:-1]):
             _add_issue(
                 issues,
@@ -5721,6 +5830,17 @@ def _validate_aux_policy_evidence(
                 f"{op_path}.auxiliary_evidence.{group[0][0]}",
                 f"conflicting case/dotted auxiliary evidence aliases for {normalized_key!r}",
             )
+    for aux_key, _aux_value in _aux_standard_attention_evidence(aux):
+        _add_issue(
+            issues,
+            OPERATOR_DOMAIN_MISMATCH,
+            f"{op_path}.auxiliary_evidence.{aux_key}",
+            (
+                "standard-softmax attention evidence cannot be relabelled as QSA"
+                if role.startswith("qsa.")
+                else "standard-softmax attention evidence is not a QW4-39 operator role"
+            ),
+        )
     _validate_aux_fallback(aux, op_path, issues)
     _validate_aux_actual_backend_evidence(
         entry,
@@ -6793,23 +6913,146 @@ def _normalized_field_path_matches(path: tuple[str, ...], field: str) -> bool:
     return False
 
 
-def _qsa_prefixed_descriptor(mapping: Mapping[str, Any]) -> bool:
-    for path, value in iter_normalized_mapping_entries(mapping):
-        if not isinstance(value, str):
+def _descriptor_field_suffix_len(path: tuple[str, ...], field: str) -> int:
+    if not path:
+        return 0
+    if path[-1] == field:
+        return 1
+    parts = tuple(field.split("_"))
+    if len(parts) > 1 and len(path) >= len(parts) and path[-len(parts) :] == parts:
+        return len(parts)
+    return 0
+
+
+def _descriptor_field_match(path: tuple[str, ...]) -> tuple[str | None, int]:
+    best_field: str | None = None
+    best_len = 0
+    for field in sorted(_QSA_PREFIX_DESCRIPTOR_FIELDS):
+        length = _descriptor_field_suffix_len(path, field)
+        if length > best_len:
+            best_field = field
+            best_len = length
+    return best_field, best_len
+
+
+def _is_qsa_prefixed_value(value: str) -> bool:
+    low = value.lower()
+    return (
+        low.startswith("qwen4.qsa.")
+        or low.startswith("qsa.")
+        or low == "qsa_attention"
+        or low.startswith("qsa_")
+    )
+
+
+def _list_index_boundary(path: tuple[str, ...]) -> tuple[str, ...]:
+    for index in range(len(path) - 1, -1, -1):
+        if path[index].isdigit():
+            return path[: index + 1]
+    return ()
+
+
+def _path_prefix_relation(left: tuple[str, ...], right: tuple[str, ...]) -> bool:
+    return len(left) <= len(right) and right[: len(left)] == left
+
+
+def _iter_standard_attention_entries(
+    value: Any, path: tuple[str, ...] = ()
+) -> Iterator[tuple[tuple[str, ...], str]]:
+    if isinstance(value, Mapping):
+        for key, raw in value.items():
+            if not isinstance(key, str):
+                continue
+            child = (*path, *normalize_field_segments(key))
+            if isinstance(raw, str):
+                yield child, raw
+            elif isinstance(raw, Mapping):
+                yield from _iter_standard_attention_entries(raw, child)
+            elif isinstance(raw, (list, tuple)):
+                for index, item in enumerate(raw):
+                    if isinstance(item, (Mapping, list, tuple)):
+                        yield from _iter_standard_attention_entries(item, (*child, str(index)))
+    elif isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            if isinstance(item, (Mapping, list, tuple)):
+                yield from _iter_standard_attention_entries(item, (*path, str(index)))
+
+
+def _qsa_prefixed_scopes(
+    entries: Sequence[tuple[tuple[str, ...], str]],
+) -> list[tuple[tuple[str, ...], tuple[str, ...]]]:
+    scopes: list[tuple[tuple[str, ...], tuple[str, ...]]] = []
+    for path, value in entries:
+        field, _length = _descriptor_field_match(path)
+        if field is None:
             continue
-        if not any(
-            _normalized_field_path_matches(path, field) for field in _QSA_PREFIX_DESCRIPTOR_FIELDS
-        ):
+        if _is_qsa_prefixed_value(value):
+            scopes.append((path[:-1], _list_index_boundary(path)))
+    return scopes
+
+
+def _qsa_scope_exempts(
+    path: tuple[str, ...],
+    field: str,
+    qsa_scopes: Sequence[tuple[tuple[str, ...], tuple[str, ...]]],
+) -> bool:
+    if not _descriptor_field_suffix_len(path, field):
+        return False
+    scope = path[:-1]
+    boundary = _list_index_boundary(path)
+    for qsa_scope, qsa_boundary in qsa_scopes:
+        if qsa_boundary != boundary:
             continue
-        low = value.lower()
-        if (
-            low.startswith("qwen4.qsa.")
-            or low.startswith("qsa.")
-            or low == "qsa_attention"
-            or low.startswith("qsa_")
-        ):
+        if qsa_scope == scope:
+            return True
+        if qsa_scope and _path_prefix_relation(qsa_scope, scope):
+            return True
+        if scope and _path_prefix_relation(scope, qsa_scope):
             return True
     return False
+
+
+def _standard_attention_entry_hits(
+    entries: Iterable[tuple[tuple[str, ...], str]],
+) -> list[tuple[tuple[str, ...], str]]:
+    entry_list = list(entries)
+    qsa_scopes = _qsa_prefixed_scopes(entry_list)
+    hits: list[tuple[tuple[str, ...], str]] = []
+    for path, value in entry_list:
+        if _descriptor_field_suffix_len(path, "interface") and value in STANDARD_INTERFACES:
+            hits.append((path, value))
+            continue
+        if _descriptor_field_suffix_len(path, "framework_layout") and (
+            value in STANDARD_LAYOUTS or value.startswith("vllm_pcp_interleaved_kv")
+        ):
+            hits.append((path, value))
+            continue
+        if _descriptor_field_suffix_len(path, "semantic_op") and value == "attention":
+            if not _qsa_scope_exempts(path, "semantic_op", qsa_scopes):
+                hits.append((path, value))
+            continue
+        if (
+            _descriptor_field_suffix_len(path, "semantic_operator")
+            and value == "standard_softmax_attention"
+        ):
+            hits.append((path, value))
+            continue
+        if _descriptor_field_suffix_len(path, "attention_backend") and (
+            value == "flashinfer" or _is_standard_attention_id(value)
+        ):
+            hits.append((path, value))
+            continue
+        if any(
+            _descriptor_field_suffix_len(path, key) for key in _STANDARD_IDENTITY_KEYS
+        ) and _is_standard_attention_id(value):
+            hits.append((path, value))
+            continue
+    return hits
+
+
+def _qsa_prefixed_descriptor(mapping: Mapping[str, Any]) -> bool:
+    entries = list(_iter_standard_attention_entries(mapping))
+    return bool(_qsa_prefixed_scopes(entries))
 
 
 _STANDARD_IDENTITY_KEYS = frozenset(
@@ -6835,36 +7078,31 @@ _STANDARD_IDENTITY_KEYS = frozenset(
 
 
 def _detect_standard_attention(payload: Any) -> bool:
-    if isinstance(payload, Mapping):
-        qsa_prefixed = _qsa_prefixed_descriptor(payload)
-        for path, value in iter_normalized_mapping_entries(payload):
-            if not isinstance(value, str):
-                continue
-            if _normalized_field_path_matches(path, "interface"):
-                if value in STANDARD_INTERFACES:
-                    return True
-            if _normalized_field_path_matches(path, "framework_layout"):
-                if value in STANDARD_LAYOUTS or value.startswith("vllm_pcp_interleaved_kv"):
-                    return True
-            if _normalized_field_path_matches(path, "semantic_op"):
-                if value == "attention" and not qsa_prefixed:
-                    return True
-            if _normalized_field_path_matches(path, "semantic_operator"):
-                if value == "standard_softmax_attention":
-                    return True
-            if _normalized_field_path_matches(path, "attention_backend"):
-                if value == "flashinfer" or _is_standard_attention_id(value):
-                    return True
-            if any(
-                _normalized_field_path_matches(path, key) for key in _STANDARD_IDENTITY_KEYS
-            ) and _is_standard_attention_id(value):
-                return True
-        return False
-    if isinstance(payload, (list, tuple)):
-        return any(_detect_standard_attention(item) for item in payload)
     if isinstance(payload, str):
         return _is_standard_attention_id(payload)
+    if isinstance(payload, Mapping):
+        return bool(_standard_attention_entry_hits(_iter_standard_attention_entries(payload)))
+    if isinstance(payload, (list, tuple)):
+        return any(_detect_standard_attention(item) for item in payload)
     return False
+
+
+def _aux_standard_attention_evidence(
+    aux: Mapping[str, str],
+) -> list[tuple[str, str]]:
+    entries: list[tuple[tuple[str, ...], str]] = []
+    key_by_path: dict[tuple[str, ...], str] = {}
+    for key in sorted(aux):
+        if has_malformed_field_segments(key):
+            continue
+        path = normalize_field_segments(key)
+        entries.append((path, aux[key]))
+        key_by_path.setdefault(path, key)
+    return [(key_by_path[path], value) for path, value in _standard_attention_entry_hits(entries)]
+
+
+def _aux_has_standard_attention(aux: Mapping[str, str]) -> bool:
+    return bool(_aux_standard_attention_evidence(aux))
 
 
 def _apply_readback_domain(
@@ -7719,6 +7957,8 @@ def operator_backend_from_dispatch_provenance(
         or _is_standard_attention_id(schedule_id)
         or _is_standard_attention_id(requested)
     )
+    extra_aux = _normalize_aux_optional(auxiliary_evidence)
+    standard = standard or _aux_has_standard_attention({**base_aux, **extra_aux})
     _apply_readback_domain(
         base_aux,
         role=role,
@@ -7726,7 +7966,7 @@ def operator_backend_from_dispatch_provenance(
         source_producer=source_producer,
         standard_detected=standard,
     )
-    aux = _merge_aux_parts(base_aux, _normalize_aux_optional(auxiliary_evidence))
+    aux = _merge_aux_parts(base_aux, extra_aux)
     _validate_adapter_split_plan_evidence(split, source_split_plans, aux)
     entry = Qwen4OperatorEntry(
         requested_backend=requested,
@@ -7962,6 +8202,8 @@ def operator_backend_from_operator_readback(
         or _is_standard_attention_id(schedule_id)
         or _is_standard_attention_id(requested_backend)
     )
+    extra_aux = _normalize_aux_optional(auxiliary_evidence)
+    standard = standard or _aux_has_standard_attention({**base_aux, **extra_aux})
     _apply_readback_domain(
         base_aux,
         role=role,
@@ -7969,7 +8211,7 @@ def operator_backend_from_operator_readback(
         source_producer=source_producer,
         standard_detected=standard,
     )
-    aux = _merge_aux_parts(base_aux, _normalize_aux_optional(auxiliary_evidence))
+    aux = _merge_aux_parts(base_aux, extra_aux)
     _validate_adapter_split_plan_evidence(split, source_split_plans, aux)
     entry = Qwen4OperatorEntry(
         requested_backend=requested_backend,
@@ -8131,6 +8373,8 @@ def operator_backend_from_gemm_backend(
         or _is_standard_attention_id(schedule_id)
         or _is_standard_attention_id(requested_backend)
     )
+    extra_aux = _normalize_aux_optional(auxiliary_evidence)
+    standard = standard or _aux_has_standard_attention({**base_aux, **extra_aux})
     _apply_readback_domain(
         base_aux,
         role=role,
@@ -8138,7 +8382,7 @@ def operator_backend_from_gemm_backend(
         source_producer=source_producer,
         standard_detected=standard,
     )
-    aux = _merge_aux_parts(base_aux, _normalize_aux_optional(auxiliary_evidence))
+    aux = _merge_aux_parts(base_aux, extra_aux)
     entry = Qwen4OperatorEntry(
         requested_backend=requested_backend,
         actual_backend=actual,
@@ -8410,6 +8654,8 @@ def operator_backend_from_attention_plan(
         )
     )
     base_aux: dict[str, str] = dict(plan_aux)
+    extra_aux = _normalize_aux_optional(auxiliary_evidence)
+    standard = standard or _aux_has_standard_attention({**base_aux, **extra_aux})
     _apply_readback_domain(
         base_aux,
         role=role,
@@ -8417,7 +8663,7 @@ def operator_backend_from_attention_plan(
         source_producer=source_producer,
         standard_detected=standard,
     )
-    aux = _merge_aux_parts(base_aux, _normalize_aux_optional(auxiliary_evidence))
+    aux = _merge_aux_parts(base_aux, extra_aux)
     entry = Qwen4OperatorEntry(
         requested_backend=requested_backend,
         actual_backend=actual_backend,
@@ -8596,6 +8842,8 @@ def operator_backend_from_semantic_instance(
         "semantic.requested_backend": trace_requested,
         "semantic.target": resolution_target,
     }
+    extra_aux = _normalize_aux_optional(auxiliary_evidence)
+    standard = standard or _aux_has_standard_attention({**base_aux, **extra_aux})
     _apply_readback_domain(
         base_aux,
         role=role,
@@ -8603,7 +8851,7 @@ def operator_backend_from_semantic_instance(
         source_producer=source_producer,
         standard_detected=standard,
     )
-    aux = _merge_aux_parts(base_aux, _normalize_aux_optional(auxiliary_evidence))
+    aux = _merge_aux_parts(base_aux, extra_aux)
     entry = Qwen4OperatorEntry(
         requested_backend=requested_backend,
         actual_backend=instance_backend,
