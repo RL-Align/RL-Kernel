@@ -293,9 +293,12 @@ def decision_row(
     quality = candidate.get("quality", {}).get(view.primary, {})
     faster = result["time_ratio"] is not None and result["time_ratio"] <= view.faster_time_ratio
     fewer = result["steps_ratio"] is not None and result["steps_ratio"] <= view.fewer_steps_ratio
-    outcome, arms = P.classify_pilot_outcome(
-        [P.ArmPilotResult(**result)], view.faster_time_ratio, view.fewer_steps_ratio
-    )
+    outcome: str | None = decision["outcome"]
+    arms: list[str] = []
+    if outcome not in (None, report.UNINFORMATIVE):  # without a target the table does not apply
+        outcome, arms = P.classify_pilot_outcome(
+            [P.ArmPilotResult(**result)], view.faster_time_ratio, view.fewer_steps_ratio
+        )
     return {
         "arm": CANDIDATE,
         "benchmark": view.primary,
@@ -551,7 +554,7 @@ def render_markdown(pilot: Mapping[str, Any], view: ProtocolView) -> str:
             f"{_f(row['within_margin'])} | {_f(row['steps_ratio'], 2)} | "
             f"{_f(row['time_ratio'], 2)} | {_f(row['gpu_hours_ratio'], 2)} | "
             f"{_f(row['step_time_vs_native'], 2)} | {_f(row['break_even_step_saving'], 3)} | "
-            f"{row['provisional_outcome']} |",
+            f"{row['provisional_outcome'] or 'n/a (no target)'} |",
             "",
             "Thresholds: faster in time if time ratio <= "
             f"{row['thresholds']['faster_time_ratio']}, fewer steps if steps ratio <= "

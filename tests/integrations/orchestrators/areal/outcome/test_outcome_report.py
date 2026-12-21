@@ -273,3 +273,20 @@ def test_per_step_csv_ratio_fields_stay_empty_without_task13(view, tmp_path):
         assert row["same_version_ratio_abs_dev"] == ""
         assert row["stale_ratio_abs_dev"] == ""
         assert float(row["train_reward"]) == pytest.approx(0.1)
+
+
+def test_no_target_is_not_no_gain(view):
+    """Targets, rule 4: a B0 gain below the minimum asks for a protocol revision."""
+
+    n = 7
+    small_gain = [0.2] + [0.2 + view.min_gain(view.primary) / 2] * n
+    high = [0.2] + [0.6] * n
+    records = [_record(view, "b0", "B0", small_gain), _record(view, "b1", "B1", high)]
+    (group,) = report.build_report(records, view)["groups"]
+    assert group["targets"][view.primary] is None
+    assert group["pilot_decision"]["outcome"] == "uninformative"
+    assert group["pilot_decision"]["arms"] == []
+    for item in records:
+        item["evals"] = {}
+    (group,) = report.build_report(records, view)["groups"]
+    assert group["pilot_decision"]["outcome"] is None  # nothing evaluated: no decision

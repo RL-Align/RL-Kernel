@@ -456,6 +456,11 @@ def compare(
         "schema": SCHEMA,
         "reference": {"run": reference.name, "arm": arms[0]},
         "candidate": {"run": candidate.name, "arm": arms[1]},
+        # Trial names carry the launch time, so they tell a rerun from the run it replaces.
+        "trials": {
+            "reference": reference.config.get("trial_name"),
+            "candidate": candidate.config.get("trial_name"),
+        },
         "matched": not mismatched,
         "mismatched_controls": mismatched,
         "controls": controls,

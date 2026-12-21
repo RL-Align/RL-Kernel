@@ -313,7 +313,7 @@ def resolve_targets(
             notes[bench] = f"s0 {s0:.4f} + {view.gain_fraction:g} x (B0 final {final:.4f} - s0)"
         except ValueError as exc:
             targets[bench] = None
-            notes[bench] = f"uninformative: {exc}"
+            notes[bench] = f"{UNINFORMATIVE}: {exc}"
     return targets, notes
 
 
@@ -424,8 +424,22 @@ def arm_rows(
     return rows
 
 
-def pilot_decision(view: ProtocolView, runs: Sequence[RunSummary]) -> dict[str, Any] | None:
-    """The protocol's pilot decision for one group, pairing each arm with B0 by seed."""
+UNINFORMATIVE = "uninformative"  # Targets rule 4: B0's gain is below the protocol's minimum
+
+
+def pilot_decision(
+    view: ProtocolView,
+    runs: Sequence[RunSummary],
+    targets: Mapping[str, float | None] | None = None,
+    notes: Mapping[str, str] | None = None,
+) -> dict[str, Any] | None:
+    """The protocol's pilot decision for one group, pairing each arm with B0 by seed.
+
+    ``targets`` and ``notes`` are ``resolve_targets``' result. Without a primary target the
+    decision table does not apply: the outcome is ``uninformative`` when B0's gain is below the
+    minimum (the protocol is then revised before any further run), and None when B0's scores are
+    missing.
+    """
 
     b0 = {r.seed: r for r in runs if r.arm == view.baseline_arm}
     others = [r for r in runs if r.arm != view.baseline_arm and r.seed in b0]
@@ -442,6 +456,13 @@ def pilot_decision(view: ProtocolView, runs: Sequence[RunSummary]) -> dict[str, 
         steps_ratio = mine["steps"] / ref["steps"] if mine and ref and ref["steps"] else None
         time_ratio = mine["hours"] / ref["hours"] if mine and ref and ref["hours"] else None
         results.append(P.ArmPilotResult(str(run.arm), within, steps_ratio, time_ratio))
+    if targets is not None and targets.get(bench) is None:
+        uninformative = str((notes or {}).get(bench, "")).startswith(UNINFORMATIVE)
+        return {
+            "outcome": UNINFORMATIVE if uninformative else None,
+            "arms": [],
+            "results": [asdict(r) for r in results],
+        }
     outcome, arms = P.classify_pilot_outcome(
         results, view.faster_time_ratio, view.fewer_steps_ratio
     )
@@ -472,7 +493,7 @@ def build_report(records: Sequence[Mapping[str, Any]], view: ProtocolView) -> di
                 "targets": targets,
                 "target_notes": notes,
                 "rows": arm_rows(view, runs, by_id),
-                "pilot_decision": pilot_decision(view, runs),
+                "pilot_decision": pilot_decision(view, runs, targets, notes),
             }
         )
     return {
@@ -591,7 +612,7 @@ def render_markdown(report: Mapping[str, Any], view: ProtocolView) -> str:
             lines.append(f"- target {bench}: {_fmt(target)} ({group['target_notes'][bench]})")
         lines += ["", *table_lines(group, view), ""]
         decision = group["pilot_decision"]
-        if decision:
+        if decision and decision["outcome"]:
             lines += [f"Pilot decision: **{decision['outcome']}** {decision['arms']}", ""]
         flags = [r["arm"] for r in group["rows"] if r["staleness"]["confound"]]
         if flags:
