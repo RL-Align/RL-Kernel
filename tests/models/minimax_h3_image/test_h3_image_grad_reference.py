@@ -83,7 +83,10 @@ def test_one_gpu_gradients_are_within_the_bound_of_fp64_autograd(models, task, s
     inputs, lora, up = _case(task, step)
     ours = gate.train_step(strict, hp.canonical_grid(), inputs, SPEC, up, lora=lora)
     theirs = ref.reference_step(model, inputs, SPEC, up, lora=lora)
-    assert ours["grads"].keys() == theirs["grads"].keys()
+    # every gradient the spec asks for, on both sides: one missing from both would compare equal
+    wanted = gate.allowed_names(SPEC, step, base.BLOCKS)
+    assert ours["grads"].keys() == wanted
+    assert theirs["grads"].keys() == wanted
     velocity = ours["velocity"].double()
     v_ref = theirs["velocity"].to(velocity)
     assert float((velocity - v_ref).norm() / v_ref.norm()) < FAMILY_BOUND
@@ -105,6 +108,46 @@ def test_the_fp64_reference_is_its_own_central_difference(models):
     # the parameters of the reference model are back where they were
     again = ref.reference_step(model, inputs, SPEC, up, lora=lora)
     assert torch.equal(again["velocity"], theirs["velocity"])
+
+
+def test_a_family_that_is_zero_on_both_sides_is_no_error():
+    zero, one = {"a": torch.zeros(3)}, {"a": torch.ones(3)}
+    assert ref.group_errors(zero, zero, str)["a"]["error"] == 0.0
+    assert ref.group_errors(one, zero, str)["a"]["error"] == float("inf")
+    assert ref.group_errors(zero, one, str)["a"]["error"] == 1.0
+
+
+def test_the_recipe_init_agrees_with_fp64_autograd(models):
+    strict, model = models
+    spec = gate.TrainSpec(**{**SPEC.__dict__, "lora_b_zero": True})
+    inputs = base._inputs("t2i", step=2)
+    lora, up = gate.make_lora(spec, base.BLOCKS), gate.generated_upstream(inputs, 7)
+    ours = gate.train_step(strict, hp.canonical_grid(), inputs, spec, up, lora=lora)["grads"]
+    theirs = ref.reference_step(model, inputs, spec, up, lora=lora)["grads"]
+    families = ref.group_errors(ours, theirs, _family)
+    assert families["lora_A"]["reference_norm"] == families["lora_A"]["norm"] == 0.0
+    assert all(row["error"] < FAMILY_BOUND for row in families.values()), families
+
+
+def test_the_reference_leaves_the_model_as_it_was(models):
+    _, model = models
+    inputs, lora, up = _case("t2i", 2)
+    params = list(model.parameters())
+    before = [p.requires_grad for p in params]
+    head = model.get_parameter("pdd_proj_out.2.bias")  # trains in this step
+    mark = torch.ones_like(head)
+    try:
+        for i, p in enumerate(params):
+            p.requires_grad_(i % 2 == 0)
+        head.grad = mark
+        ref.reference_step(model, inputs, SPEC, up, lora=lora)
+        assert [p.requires_grad for p in params] == [i % 2 == 0 for i in range(len(params))]
+        assert head.grad is mark and torch.equal(mark, torch.ones_like(mark))
+        assert all(p.grad is None for p in params if p is not head)
+    finally:
+        head.grad = None
+        for p, flag in zip(params, before):
+            p.requires_grad_(flag)
 
 
 def test_the_bound_catches_a_wrong_vjp(models):

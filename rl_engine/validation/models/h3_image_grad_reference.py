@@ -125,11 +125,11 @@ def reference_step(
     ``model`` is the Diffusers transformer in the reference dtype (every parameter, FP64 or
     FP32). ``directions`` and ``epsilon`` move every leaf by ``epsilon * direction`` (by gate
     name) before the forward: ``directional_check`` uses them; the gradients are then not wanted.
+    ``model`` comes back as it was: every parameter's bytes, ``requires_grad`` and ``grad``.
     """
 
     param = next(model.parameters())
     dtype, device = param.dtype, param.device
-    model.requires_grad_(False)
     named = dict(model.named_parameters())
     train: dict[str, torch.Tensor] = {}  # Diffusers name -> parameter that trains
     for name in spec.trainable:
@@ -138,13 +138,15 @@ def reference_step(
     for b in sorted(spec.train_blocks):
         for source, _ in SHARD_SOURCE.values():
             train[f"transformer_blocks.{b}.{source}"] = named[f"transformer_blocks.{b}.{source}"]
-    for p in train.values():
-        p.grad = None
-        p.requires_grad_(True)
     rows = inputs.image_rows.to(device=device, dtype=dtype).clone().requires_grad_()
     embeds = inputs.prompt_embeds.to(device=device, dtype=dtype).clone().requires_grad_()
     moved: list[tuple[torch.Tensor, torch.Tensor]] = []
+    state = [(p, p.requires_grad, p.grad) for p in named.values()]
     try:
+        model.requires_grad_(False)
+        for p in train.values():
+            p.grad = None
+            p.requires_grad_(True)
         with _lora_hooks(model, lora if spec.lora else None, spec.lora_scale, dtype) as leaves:
             if directions is not None:
                 with torch.no_grad():
@@ -179,9 +181,9 @@ def reference_step(
         with torch.no_grad():
             for tensor, saved in moved:
                 tensor.copy_(saved)  # parameters of ``model`` come back to their bytes
-        for p in train.values():
-            p.requires_grad_(False)
-            p.grad = None
+        for p, requires_grad, grad in state:
+            p.requires_grad_(requires_grad)
+            p.grad = grad
 
 
 def _gate_views(spec, train, leaves, rows, embeds) -> dict[str, torch.Tensor]:
@@ -218,7 +220,11 @@ def group_errors(
     reference: Mapping[str, torch.Tensor],
     group: Callable[[str], str],
 ) -> dict[str, dict[str, float]]:
-    """Per family: the reference norm, the candidate norm and the normalized error."""
+    """Per family: the reference norm, the candidate norm and the normalized error.
+
+    A family that is zero on both sides (LoRA A under ``lora_b_zero``) has error 0; one that is
+    zero in the reference only has error ``inf``.
+    """
 
     sums: dict[str, list[float]] = {}
     for name, ref in reference.items():
@@ -233,7 +239,7 @@ def group_errors(
         k: {
             "reference_norm": a**0.5,
             "norm": b**0.5,
-            "error": (c / a) ** 0.5 if a else float("inf"),
+            "error": (c / a) ** 0.5 if a else (0.0 if b == 0 else float("inf")),
             "cosine": d / (a * b) ** 0.5 if a and b else 0.0,
         }
         for k, (a, b, c, d) in sorted(sums.items())
