@@ -665,22 +665,43 @@ def _normalize_barrier_token(
     target_version: int,
 ) -> dict[str, Any]:
     if token is None:
-        return {"worker_id": worker_id, "target_version": target_version}
+        raise WeightUpdateBarrierError(
+            f"rollout worker {worker_id!r} returned no barrier token for weight "
+            f"version {target_version}"
+        )
     if isinstance(token, Mapping):
-        return dict(token)
-    if isinstance(token, int) and not isinstance(token, bool):
-        return {"worker_id": worker_id, "target_version": target_version, "barrier_epoch": token}
-    result: dict[str, Any] = {"worker_id": worker_id, "target_version": target_version}
-    for key in (
-        "barrier_id",
-        "previous_version",
-        "barrier_epoch",
-        "cache_epoch",
-        "drained_requests",
-    ):
-        value = getattr(token, key, None)
-        if value is not None:
-            result[key] = value
+        result = dict(token)
+        reported_worker = result.get("worker_id")
+        reported_version = result.get("target_version")
+    else:
+        reported_worker = getattr(token, "worker_id", None)
+        reported_version = getattr(token, "target_version", None)
+        result = {"worker_id": reported_worker, "target_version": reported_version}
+        for key in (
+            "barrier_id",
+            "previous_version",
+            "barrier_epoch",
+            "cache_epoch",
+            "drained_requests",
+        ):
+            value = getattr(token, key, None)
+            if value is not None:
+                result[key] = value
+    if reported_worker != worker_id:
+        raise WeightUpdateBarrierError(
+            f"rollout worker barrier token identity mismatch: expected {worker_id!r}, "
+            f"got {reported_worker!r}"
+        )
+    if not _is_strict_int(reported_version):
+        raise WeightUpdateBarrierError(
+            f"rollout worker {worker_id!r} returned invalid barrier token target_version "
+            f"{reported_version!r}: expected integer {target_version}"
+        )
+    if reported_version != target_version:
+        raise WeightUpdateBarrierError(
+            f"mismatched barrier token from rollout worker {worker_id!r}: "
+            f"expected target_version {target_version}, got {reported_version}"
+        )
     return result
 
 

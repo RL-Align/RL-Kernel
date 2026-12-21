@@ -1164,3 +1164,60 @@ def test_bool_cache_epoch_rejected_in_registry_and_fence():
     for bad_epoch in (True, False):
         with pytest.raises(WeightManifestValidationError, match="cache_epoch must be an integer"):
             fence.fence_weight_update(1, cache_epoch=bad_epoch)
+
+
+@pytest.mark.parametrize(
+    ("bad_mode", "match"),
+    [
+        ("none", "no barrier token"),
+        ("wrong_worker", "identity mismatch"),
+        ("wrong_version", "mismatched barrier token"),
+        ("bool_version", "invalid barrier token target_version"),
+    ],
+)
+def test_invalid_or_missing_barrier_token_fails_closed_before_staging(bad_mode, match):
+    model = _model()
+    publisher = AscendSharedMemoryTensorBridge(source_worker="trainer", source_rank=0)
+    executors = {f"rollout-{i}": _make_executor(f"rollout-{i}") for i in range(2)}
+    coordinator = WeightUpdateCoordinator(publisher, executors)
+    try:
+        coordinator.apply_update(coordinator.publish(model, weight_version=0, metadata={"step": 0}))
+        stage_calls: list[str] = []
+        for worker_id, worker in executors.items():
+            orig_stage = worker.stage_weight_update
+
+            def _record_stage(manifest, _orig=orig_stage, _wid=worker_id):
+                stage_calls.append(_wid)
+                return _orig(manifest)
+
+            worker.stage_weight_update = _record_stage
+
+        worker_b = executors["rollout-1"]
+        orig_begin = worker_b.begin_weight_update
+
+        def _bad_begin(target_version, *, timeout=30.0):
+            token = orig_begin(target_version, timeout=timeout)
+            if bad_mode == "none":
+                return None
+            if bad_mode == "wrong_worker":
+                return replace(token, worker_id="rollout-other")
+            if bad_mode == "wrong_version":
+                return replace(token, target_version=0)
+            return {"worker_id": "rollout-1", "target_version": True}
+
+        worker_b.begin_weight_update = _bad_begin
+        _mutate_model(model, 0.5)
+        v1 = coordinator.publish(model, weight_version=1, metadata={"step": 1})
+        with pytest.raises(WeightUpdateBarrierError, match=match):
+            coordinator.apply_update(v1)
+
+        assert stage_calls == []
+        assert coordinator.active_weight_version == 0
+        assert coordinator.is_blocked is True
+        assert publisher.update_status(v1.update_id) == "released"
+        for worker in executors.values():
+            assert worker.active_weight_version == 0
+            assert worker.update_state == "idle"
+        assert coordinator.recover_from_failed_update()["status"] == "recovered"
+    finally:
+        coordinator.close()
