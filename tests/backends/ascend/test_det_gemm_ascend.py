@@ -313,11 +313,239 @@ class TestAscendDetGemmBackward:
         torch.testing.assert_close(a.grad.float(), ref.float(), atol=_ATOL, rtol=_RTOL)
 
     def test_reduction_above_max_r_raises(self):
-        # MAX_R = TREE_LEAF << TREE_DEPTH = 32 * 2^13 = 262144. One past the
-        # widened boundary must fail closed in the host dispatch (#761).
+        # MAX_REDUCTION_LEN = TREE_LEAF << TREE_DEPTH = 32 * 2^20 = 33,554,432.
+        # One past the widened boundary must fail closed in both DetGemmAscendOp
+        # and the C++ host dispatch (#761, #563) without allocating large buffers.
+        from rl_engine import _C_npu
+        from rl_engine.backends.ascend.gemm.det_gemm import (
+            ASCEND_DET_GEMM_MAX_REDUCTION_LEN,
+        )
+
         op = _get_op()
-        r = (32 << 13) + 1  # 262145
-        a = _rand(1, r, seed=23)
-        b = _rand(r, 32, seed=24)
-        with pytest.raises(RuntimeError, match=r"R must be <= 262144"):
+        r = ASCEND_DET_GEMM_MAX_REDUCTION_LEN + 1  # 33554433
+        assert r == (32 << 20) + 1
+        a = torch.empty((0, r), dtype=torch.bfloat16, device="npu")
+        b = torch.empty((r, 1), dtype=torch.bfloat16, device="npu")
+        with pytest.raises(ValueError, match=r"exceeds max supported 33554432"):
             op(a, b)
+        with pytest.raises(RuntimeError, match=r"R must be <= 33554432"):
+            _C_npu.det_gemm_ascend_fwd(a, b)
+
+
+# ---------------------------------------------------------------------------
+# Task 4 (#563): Qwen3.6 MoE shapes, empty inputs, bias, R>32768, FP32-accum
+# ---------------------------------------------------------------------------
+
+
+def _assert_same_bits(actual: torch.Tensor, expected: torch.Tensor) -> None:
+    assert actual.shape == expected.shape
+    assert actual.dtype == expected.dtype
+    view_dtype = torch.int32 if actual.dtype == torch.float32 else torch.int16
+    assert torch.equal(
+        actual.cpu().contiguous().view(view_dtype),
+        expected.cpu().contiguous().view(view_dtype),
+    )
+
+
+def _rand_dtype(*shape, seed=0, dtype=torch.bfloat16):
+    generator = torch.Generator(device="cpu").manual_seed(seed)
+    return torch.randn(*shape, generator=generator, dtype=dtype).to("npu")
+
+
+def _get_fp32_accum_op():
+    from rl_engine.backends.ascend.gemm.det_gemm import DetGemmAscendFP32AccumOp
+
+    return DetGemmAscendFP32AccumOp()
+
+
+@requires_ascend
+class TestAscendDetGemmQwen36AndEdges:
+    @pytest.mark.parametrize(
+        "shape",
+        [
+            (4, 2048, 8192),  # full_attn q_proj / GDN in_proj_qkv
+            (4, 2048, 512),  # full_attn k_proj / v_proj
+            (4, 4096, 2048),  # full_attn o_proj / GDN out_proj
+            (4, 2048, 4096),  # GDN in_proj_z
+            (4, 2048, 32),  # GDN in_proj_a / in_proj_b
+            (4, 2048, 256),  # router gate
+            (4, 2048, 1),  # shared_expert_gate
+            (1, 2048, 1024),  # expert gate_up (M=1)
+            (3, 2048, 1024),  # expert gate_up (M=3)
+            (7, 2048, 1024),  # expert gate_up (M=7)
+            (16, 2048, 1024),  # expert gate_up (M=16)
+            (3, 512, 2048),  # expert down (M=3)
+            (16, 512, 2048),  # expert down (M=16)
+        ],
+    )
+    def test_qwen36_target_shapes_batch_invariant(self, shape):
+        m, k, n = shape
+        op = _get_op()
+        weight = _rand(n, k, seed=20)
+        row = _rand(1, k, seed=21)
+        out1 = op.linear(row, weight)
+        batch = _rand(m, k, seed=22)
+        batch[0] = row[0]
+        out_m = op.linear(batch, weight)
+        _assert_same_bits(out1[0], out_m[0])
+
+    @pytest.mark.parametrize(
+        "lead_shape,k,n",
+        [
+            ((0,), 64, 32),
+            ((2, 0), 64, 32),
+            ((4,), 64, 0),
+            ((2, 3), 0, 16),
+        ],
+    )
+    def test_empty_inputs_forward_and_backward(self, lead_shape, k, n):
+        op = _get_op()
+        a = _rand(*lead_shape, k, seed=30).requires_grad_(True)
+        b = _rand(k, n, seed=31).requires_grad_(True)
+        bias = _rand(n, seed=32).requires_grad_(True)
+        out = op(a, b, bias=bias)
+        assert tuple(out.shape) == (*lead_shape, n)
+        out.backward(_rand(*lead_shape, n, seed=33))
+        assert tuple(a.grad.shape) == tuple(a.shape)
+        assert tuple(b.grad.shape) == tuple(b.shape)
+        assert tuple(bias.grad.shape) == tuple(bias.shape)
+
+    def test_repeated_tokens_bitwise_invariant(self):
+        op = _get_op()
+        row = _rand(1, 2048, seed=40)
+        repeated = row.expand(19, 2048).contiguous()
+        b = _rand(2048, 256, seed=41)
+        out1 = op(row, b)
+        out_rep = op(repeated, b)
+        for i in range(out_rep.shape[0]):
+            _assert_same_bits(out_rep[i], out1[0])
+
+    @pytest.mark.parametrize("bias_dtype", [torch.bfloat16, torch.float32])
+    def test_bias_accuracy_invariance_and_backward(self, bias_dtype):
+        from rl_engine.reference.gemm.det_gemm import DetGemmTreeReferenceOp
+
+        op = _get_op()
+        ref_op = DetGemmTreeReferenceOp()
+        a = _rand(5, 96, seed=50).requires_grad_(True)
+        w = _rand(129, 96, seed=51).requires_grad_(True)
+        bias = _rand_dtype(129, seed=52, dtype=bias_dtype).requires_grad_(True)
+        out = op.linear(a, w, bias=bias)
+        ref = ref_op.linear(a.detach(), w.detach(), bias=bias.detach())
+        torch.testing.assert_close(out.float(), ref.float(), atol=_ATOL, rtol=_RTOL)
+        _assert_same_bits(
+            op(a.detach(), w.detach().t().contiguous(), bias=bias.detach()),
+            out.detach(),
+        )
+        g = _rand(5, 129, seed=53)
+        out.backward(g)
+        exp_dbias = g.float().sum(dim=0).to(bias_dtype)
+        torch.testing.assert_close(
+            bias.grad.float(), exp_dbias.float(), atol=_ATOL, rtol=_RTOL
+        )
+
+    def test_long_reduction_above_32768(self):
+        from rl_engine.reference.gemm.det_gemm import DetGemmTreeReferenceOp
+
+        op = _get_op()
+        ref_op = DetGemmTreeReferenceOp()
+        a = _rand(1, 32769, seed=60)
+        b = _rand(32769, 32, seed=61)
+        out = op(a, b)
+        ref = ref_op(a, b)
+        assert tuple(out.shape) == (1, 32)
+        torch.testing.assert_close(out.float(), ref.float(), atol=_ATOL, rtol=_RTOL)
+
+        a_tp = _rand(1, 32768, seed=62)
+        b_tp = _rand(32768, 32, seed=63)
+        half = 16384
+        full = op(a_tp, b_tp)
+        sharded = op(a_tp[:, :half].contiguous(), b_tp[:half].contiguous()) + op(
+            a_tp[:, half:].contiguous(), b_tp[half:].contiguous()
+        )
+        _assert_same_bits(full, sharded)
+
+
+@requires_ascend
+class TestAscendDetGemmFP32Accum:
+    @pytest.mark.parametrize("out_dtype", [torch.float32, torch.bfloat16])
+    def test_forward_accuracy_linear_parity_and_tile_crossing(self, out_dtype):
+        op = _get_fp32_accum_op()
+        a = _rand(4, 4097, seed=70)
+        w = _rand(65, 4097, seed=71)
+        bias = _rand_dtype(65, seed=72, dtype=torch.float32)
+
+        out = op(a, w.t().contiguous(), bias=bias, output_dtype=out_dtype)
+        out_lin = op.linear(a, w, bias=bias, output_dtype=out_dtype)
+        _assert_same_bits(out, out_lin)
+
+        fp64_ref = (a.cpu().double() @ w.cpu().double().t()) + bias.cpu().double().unsqueeze(0)
+        tol = 1.0e-3 if out_dtype == torch.float32 else _ATOL
+        rtol = 1.0e-3 if out_dtype == torch.float32 else _RTOL
+        torch.testing.assert_close(
+            out.cpu().double(), fp64_ref.to(out_dtype).double(), atol=tol, rtol=rtol
+        )
+
+    def test_batch_padding_repeated_invariance_and_backward(self):
+        op = _get_fp32_accum_op()
+        k, n = 2048, 64
+        w = _rand(n, k, seed=80).requires_grad_(True)
+        bias = _rand_dtype(n, seed=81, dtype=torch.float32).requires_grad_(True)
+        row = _rand(1, k, seed=82)
+        out1 = op.linear(row, w.detach(), bias=bias.detach())
+
+        big = _rand(17, k, seed=83)
+        big[0] = row[0]
+        big.requires_grad_(True)
+        out_big = op.linear(big, w, bias=bias)
+        _assert_same_bits(out1[0], out_big[0])
+
+        repeated = row.expand(7, k).contiguous()
+        out_rep = op.linear(repeated, w.detach(), bias=bias.detach())
+        for i in range(out_rep.shape[0]):
+            _assert_same_bits(out_rep[i], out1[0])
+
+        g = _rand_dtype(17, n, seed=84, dtype=torch.float32)
+        out_big.backward(g)
+        exp_da = (g.cpu().double() @ w.detach().cpu().double()).to(torch.bfloat16)
+        exp_dw = (g.cpu().double().t() @ big.detach().cpu().double()).to(torch.bfloat16)
+        exp_dbias = g.cpu().double().sum(dim=0).to(torch.float32)
+        torch.testing.assert_close(big.grad.cpu().float(), exp_da.float(), atol=_ATOL, rtol=_RTOL)
+        torch.testing.assert_close(w.grad.cpu().float(), exp_dw.float(), atol=_ATOL, rtol=_RTOL)
+        torch.testing.assert_close(
+            bias.grad.cpu().float(), exp_dbias.float(), atol=1.0e-3, rtol=1.0e-3
+        )
+
+        # dA batch invariance on FP32-accumulation linear path.
+        row_g = row.clone().requires_grad_(True)
+        op.linear(row_g, w.detach(), bias=bias.detach()).backward(g[0:1])
+        _assert_same_bits(row_g.grad[0], big.grad[0])
+
+    def test_registry_instantiates_separate_entries_on_npu(self):
+        from rl_engine.backends.ascend.gemm.det_gemm import (
+            ASCEND_DET_GEMM_BF16_BACKEND_ID,
+            ASCEND_DET_GEMM_FP32_ACCUM_BACKEND_ID,
+            DetGemmAscendFP32AccumOp,
+        )
+        from rl_engine.runtime.registry import KernelRegistry
+        from rl_engine.runtime.semantic_registry import (
+            OperatorRequirements,
+            OperatorResolutionPolicy,
+        )
+
+        registry = KernelRegistry()
+        session = registry.semantic.session(policy=OperatorResolutionPolicy(strict=True))
+        bf16_res = session.resolve(
+            semantic_op="det_gemm",
+            requested_backend=ASCEND_DET_GEMM_BF16_BACKEND_ID,
+            target="training",
+            requirements=OperatorRequirements(device="npu", dtype="bfloat16"),
+        )
+        fp32_res = session.resolve(
+            semantic_op="det_gemm",
+            requested_backend=ASCEND_DET_GEMM_FP32_ACCUM_BACKEND_ID,
+            target="training",
+            requirements=OperatorRequirements(device="npu", dtype="float32"),
+        )
+        assert isinstance(DetGemmAscendOp(), DetGemmAscendOp)
+        assert isinstance(DetGemmAscendFP32AccumOp(), DetGemmAscendFP32AccumOp)
+        assert bf16_res.descriptor.backend_id != fp32_res.descriptor.backend_id
