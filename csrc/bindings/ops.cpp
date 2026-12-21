@@ -618,7 +618,8 @@ torch::Tensor reduce_rows_fp32_tile_tree(torch::Tensor rows, int64_t tile_rows)
   TORCH_CHECK(rows.scalar_type() == torch::kFloat32, "rows must be float32");
   TORCH_CHECK(tile_rows > 0, "tile_rows must be positive");
 
-  int64_t tiles = (rows.size(0) + tile_rows - 1) / tile_rows;
+  // Ceiling division without rows + tile_rows - 1, which overflows for a huge tile_rows.
+  int64_t tiles = rows.size(0) / tile_rows + (rows.size(0) % tile_rows != 0);
   auto output = torch::empty({rows.size(1)}, rows.options());
   if (rows.size(1) != 0) {
     auto partials = torch::empty({tiles, rows.size(1)}, rows.options());

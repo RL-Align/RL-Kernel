@@ -173,6 +173,8 @@ def latency(summary: dict, out: Path) -> None:
 
 
 def main() -> None:
+    if len(sys.argv) < 3:
+        raise SystemExit(f"usage: {Path(sys.argv[0]).name} SUMMARY.json [SUMMARY.json ...] OUT_DIR")
     *paths, out_dir = sys.argv[1:]
     summary = json.loads(Path(paths[0]).read_text())
     for extra in paths[1:]:

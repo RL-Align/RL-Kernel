@@ -918,12 +918,43 @@ class SPCell:
 FIXTURES_MAIN = ("k31_4layer_kda_dsa", "k31_13layer_attnres_boundary")
 
 
-def preset_cells(preset: str, fixtures: tuple[str, ...] = FIXTURES_MAIN) -> list[SPCell]:
-    """``node1``: one 8-GPU node. ``node2``: two nodes (SP shards cross the node boundary)."""
+PRESETS = ("node1", "node2", "node1x4", "node2x4")
 
+
+def preset_cells(preset: str, fixtures: tuple[str, ...] = FIXTURES_MAIN) -> list[SPCell]:
+    """Cells of one launch.
+
+    * ``node1``: one 8-GPU node; ``node2``: two 8-GPU nodes (PP stages cross the node boundary).
+    * ``node1x4`` / ``node2x4``: the same questions on 4-GPU nodes (e.g. 4 x H100). SP groups
+      must stay inside a node, so SP8 is not covered there; SP4 is the largest group and the
+      first size where the reduce-scatter association (not just operand order) matters.
+    """
+
+    if preset not in PRESETS:
+        raise ValueError(f"unknown preset {preset!r}")
     cells: list[SPCell] = []
     for fx in fixtures:
-        if preset == "node1":
+        if preset == "node1x4":
+            cells.append(SPCell("core", fx, "strict", 1, False))
+            for tp in (2, 4):
+                cells.append(SPCell("core", fx, "strict", tp, False))
+                cells.append(SPCell("core", fx, "strict", tp, True))
+            for case in SP_NEGATIVE_CONTROLS + SP_PRIOR_ART_CASES:
+                for tp in (2, 4):
+                    cells.append(SPCell("core", fx, case.name, tp, True))
+            cells.append(SPCell("core", fx, "strict", 2, True, pp=2))
+            cells.append(SPCell("ep", fx, "strict", 1, False))
+            for tp in (2, 4):
+                cells.append(SPCell("ep", fx, "strict", tp, True))
+            cells.append(SPCell("ep", fx, "strict", 2, True, pp=2))
+        elif preset == "node2x4":
+            cells.append(SPCell("core", fx, "strict", 1, False))
+            cells.append(SPCell("core", fx, "strict", 4, True))
+            cells.append(SPCell("core", fx, "strict", 4, True, pp=2))
+            cells.append(SPCell("core", fx, "strict", 2, True, pp=4))
+            cells.append(SPCell("ep", fx, "strict", 1, False))
+            cells.append(SPCell("ep", fx, "strict", 4, True, pp=2))
+        elif preset == "node1":
             cells.append(SPCell("core", fx, "strict", 1, False))
             for tp in (2, 4, 8):
                 cells.append(SPCell("core", fx, "strict", tp, False))
@@ -937,22 +968,20 @@ def preset_cells(preset: str, fixtures: tuple[str, ...] = FIXTURES_MAIN) -> list
             for tp in (2, 4, 8):
                 cells.append(SPCell("ep", fx, "strict", tp, True))
             cells.append(SPCell("ep", fx, "strict", 4, True, pp=2))
-        elif preset == "node2":
+        else:
             cells.append(SPCell("core", fx, "strict", 1, False))
             cells.append(SPCell("core", fx, "strict", 8, True))
             cells.append(SPCell("core", fx, "strict", 8, True, pp=2))
             cells.append(SPCell("core", fx, "strict", 4, True, pp=4))
             cells.append(SPCell("ep", fx, "strict", 1, False))
             cells.append(SPCell("ep", fx, "strict", 8, True, pp=2))
-        else:
-            raise ValueError(f"unknown preset {preset!r}")
-    if preset == "node1" and "k31_13layer_attnres_boundary" in fixtures:
+    if preset in ("node1", "node1x4") and "k31_13layer_attnres_boundary" in fixtures:
         cells.append(
             SPCell(
                 "core",
                 "k31_13layer_attnres_boundary",
                 "strict",
-                4,
+                4 if preset == "node1" else 2,
                 True,
                 pp=2,
                 pp_policy="block_aligned",
@@ -988,6 +1017,7 @@ __all__ = [
     "COMM_ORDER",
     "FIXTURES_MAIN",
     "PPLink",
+    "PRESETS",
     "SPCase",
     "SPCell",
     "SPChainResult",
