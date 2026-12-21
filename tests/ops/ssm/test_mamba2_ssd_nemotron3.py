@@ -460,3 +460,71 @@ def test_convolution_store_matches_pytorch_fp32_silu():
     for lo, hi in ((0, 126), (126, 127)):
         cache.append(*(x[:, lo:hi] for x in args[:3]), *args[3:], slots=[0, 1, 2])
         _bits(cache.v[:, :hi], expected[:, :hi])
+
+
+@hopper
+def test_checkpoint_bias_dtype_and_conv_layout():
+    # At bf77c31, dt_bias is BF16 but A_log and D are FP32. The checkpoint
+    # stores depthwise conv weights with the singleton input channel.
+    profile = Mamba2SSDContract()
+    args = list(_case(257, profile))
+    args[5] = args[5].bfloat16()
+    shaped = _leaf((*args[:3], args[3][:, None], *args[4:]))
+    args[5] = args[5].float()
+    flat = _leaf(args)
+    check = _forward(shaped, profile)
+    control = _forward(flat, profile)
+    grad = _gradients(control)
+    for x, y in zip(check, control, strict=True):
+        _bits(x, y)
+    for i, (x, y) in enumerate(
+        zip(
+            torch.autograd.grad(check, shaped, grad),
+            torch.autograd.grad(control, flat, grad),
+            strict=True,
+        )
+    ):
+        assert x.shape == shaped[i].shape and x.dtype == shaped[i].dtype
+        _bits(x, y.reshape_as(x).to(x.dtype))
+
+
+@hopper
+def test_short_interval_survives_large_prefix():
+    from rl_engine.ops.ssm.mamba2_ssd import Mamba2StateCache
+
+    # A large first step with no input should have no effect on a state
+    # created in step two. Step three halves it, even if 0.693 is too small
+    # to add to the earlier prefix without losing precision.
+    profile = Mamba2SSDContract(8)
+    z = torch.full((1, 3, 512), 0.015625, device="cuda", dtype=torch.bfloat16)
+    xbc = z.new_zeros(1, 3, 768)
+    xbc[0, 1, 0] = xbc[0, 1, 512] = xbc[0, 2, 640] = 1
+    dt = z.new_zeros(1, 3, 8)
+    dt[:, 0] = 2**20
+    w = z.new_zeros(768, 1, 4)
+    w[:, 0, -1] = 1
+    weights = (
+        w,
+        z.new_zeros(768),
+        z.new_zeros(8),
+        z.new_zeros(8).float(),
+        z.new_zeros(8).float(),
+        z.new_ones(512),
+    )
+    args = _leaf((z, xbc, dt, *weights))
+    out, state, _ = mamba2_ssd_mixer(*args, contract=profile, return_final_states=True)
+    refs = _leaf(args, torch.float64)
+    expected, expected_state, _ = reference_mamba2_ssd(*refs)
+    _bits(out, expected.bfloat16())
+    torch.testing.assert_close(state, expected_state.float())
+    # Both the diagonal (C at step three) and the final-state contribution
+    # must use the same compensated interval in backward.
+    actual_grad = torch.autograd.grad(out.sum() + state.sum(), (args[1], args[2]))
+    reference_grad = torch.autograd.grad(expected.sum() + expected_state.sum(), (refs[1], refs[2]))
+    for actual, gold in zip(actual_grad, reference_grad, strict=True):
+        _bits(actual, gold.bfloat16())
+    cache = Mamba2StateCache(Mamba2StateCacheSpec(1, profile), device=z.device)
+    for t in range(3):
+        y = cache.append(*(v[:, t : t + 1] for v in (z, xbc, dt)), *weights, slots=[0])
+        _bits(y, out[:, t : t + 1])
+    _bits(cache.ssm_state, state)

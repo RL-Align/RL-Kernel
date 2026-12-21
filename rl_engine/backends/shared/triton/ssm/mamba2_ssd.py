@@ -35,7 +35,8 @@ def forward(z, xbc, dt, weight, bias, dt_bias, a_log, d, gamma, initial, halo):
     v = torch.empty_like(xbc)
     pw.conv_silu[(b * t, c // 128)](u, weight, bias, v, t, c, 128, **_FLAGS)
     delta = z.new_empty((b, k, h, 128), dtype=torch.float32)
-    a = torch.empty_like(delta)
+    # Store a high and a residual FP32 prefix for each position.
+    a = delta.new_empty((b, k, h, 2, 128))
     scan.prefix[(b * k * h,)](dt, dt_bias, a_log, delta, a, t, k, h, num_warps=1, **_FLAGS)
     gram = z.new_empty((b, k, h // 8, 128, 128), dtype=torch.float32)
     scan.gram[(b * k * h // 8, 4)](v, gram, t, k, h, num_warps=4, **_FLAGS)

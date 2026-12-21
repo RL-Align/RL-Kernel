@@ -5,8 +5,9 @@
 
 import triton
 import triton.language as tl
+from triton.language.extra.cuda import libdevice
 
-from .ssd_scan import locate
+from .ssd_scan import locate, log_interval
 
 
 @triton.jit
@@ -27,9 +28,8 @@ def gram_grad(G, V, Delta, A, DCB, T, K, H: tl.constexpr):
         )
         u = x.to(tl.float32) * tl.load(Delta + s * 128 + j)[:, None]
         accum = tl.dot(g, tl.trans(u), accum, input_precision="ieee")
-    ai = tl.load(A + s * 128 + i)
-    aj = tl.load(A + s * 128 + j)
-    decay = tl.exp(tl.where(i[:, None] >= j[None, :], ai[:, None] - aj[None, :], -float("inf")))
+    span = log_interval(A, s, i[:, None], j[None, :])
+    decay = tl.exp(tl.where(i[:, None] >= j[None, :], span, -float("inf")))
     dg = accum * decay
     tl.store(DCB + s * 16384 + i[:, None] * 128 + j[None, :], dg)
 
@@ -42,9 +42,8 @@ def input_grad(G, V, Delta, A, Gram, DS, D, DX, DD, DSkip, T, K, H: tl.constexpr
     i = tl.arange(0, 128)
     j = tl.program_id(1) * 32 + tl.arange(0, 32)
     p = tl.arange(0, 64)
-    ai = tl.load(A + s * 128 + i)
-    aj = tl.load(A + s * 128 + j)
-    decay = tl.exp(tl.where(j[:, None] <= i[None, :], ai[None, :] - aj[:, None], -float("inf")))
+    span = log_interval(A, s, i[None, :], j[:, None])
+    decay = tl.exp(tl.where(j[:, None] <= i[None, :], span, -float("inf")))
     cb = tl.load(Gram + (s // 8) * 16384 + i[None, :] * 128 + j[:, None])
     g = tl.load(
         G + (start + i[:, None]) * H * 64 + h * 64 + p[None, :], mask=i[:, None] < n, other=0.0
@@ -56,7 +55,7 @@ def input_grad(G, V, Delta, A, Gram, DS, D, DX, DD, DSkip, T, K, H: tl.constexpr
         other=0.0,
     ).to(tl.float32)
     ds = tl.load(DS + s * 8192 + p[:, None] * 128 + i[None, :])
-    f = tl.exp(tl.load(A + s * 128 + n - 1) - aj)
+    f = tl.exp(log_interval(A, s, n - 1, j))
     du = du + tl.dot(b, tl.trans(ds), input_precision="ieee") * f[:, None]
     token = (start + j[:, None]) * H * 64 + h * 64 + p[None, :]
     x = tl.load(
@@ -92,8 +91,8 @@ def bc_grad(G, V, Delta, A, DCB, S, DS, DB, DC, DA, T, K, H: tl.constexpr):
         )
         dc = tl.dot(dg, b, dc, input_precision="ieee")
         db = tl.dot(dgt, c, db, input_precision="ieee")
-    a = tl.load(A + s * 128 + i)
-    f = tl.exp(tl.load(A + s * 128 + n - 1) - a)
+    a = tl.load(A + s * 256 + i)
+    f = tl.exp(log_interval(A, s, n - 1, i))
     doff = tl.full((16, 128), 0.0, tl.float32)
     dend = tl.full((16, 128), 0.0, tl.float32)
     for block in range(4):
@@ -155,7 +154,7 @@ def decay_grad(
     pos = s * 128 + i
     da = tl.load(DA + pos) + tl.where(i == n - 1, endpoint, 0.0)
     dlog = tl.cumsum(da, 0, reverse=True)
-    decay = -tl.exp(tl.load(ALog + h).to(tl.float32))
+    decay = -libdevice.exp(tl.load(ALog + h).to(tl.float32))
     ddelta = tl.load(DD + pos) + dlog * decay
     dt = tl.load(DT + (start + i) * H + h, mask=i < n, other=0.0).to(tl.float32)
     u = dt + tl.load(Bias + h).to(tl.float32)

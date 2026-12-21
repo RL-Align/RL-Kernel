@@ -34,15 +34,20 @@ def _chunked(x, b, c, delta, rate, state):
     outputs = []
     for i in range(0, x.size(1), 128):
         q, k, u, dt = (v[:, i : i + 128].transpose(1, 2) for v in (c, b, x, delta))
-        a = (dt * rate[:, None]).cumsum(-1)
+        increments = dt * rate[:, None]
+        a = increments.cumsum(-1)
         times = torch.arange(a.size(-1), device=a.device)
         mask = times[None, :] > times[:, None]
-        decay = (a[..., None] - a[..., None, :]).masked_fill(mask, -torch.inf).exp()
+        # Accumulate each interval directly from its start. Subtracting
+        # rounded prefixes can discard a short suffix after a large decay.
+        active = times[:, None] > times[None, :]
+        intervals = torch.where(active, increments[..., None], 0.0).cumsum(-2)
+        decay = intervals.masked_fill(mask, -torch.inf).exp()
         ux = dt[..., None] * u
         inner = ((q @ k.transpose(-2, -1)) * decay) @ ux
         incoming = (q @ state.transpose(-2, -1)) * a.exp()[..., None]
         outputs.append((inner + incoming).transpose(1, 2))
-        weighted = k * (a[..., -1:] - a).exp()[..., None]
+        weighted = k * decay[..., -1, :, None]
         state = state * a[..., -1, None, None].exp() + ux.transpose(-2, -1) @ weighted
     return torch.cat(outputs, dim=1), state
 

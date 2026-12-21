@@ -288,7 +288,7 @@ class Mamba2StateCache:
         self.v = torch.empty((n, 128, profile.channels), dtype=torch.bfloat16, device=device)
         self.dt = torch.empty((n, 128, profile.heads), dtype=torch.bfloat16, device=device)
         self.delta = torch.empty((n, profile.heads, 128), dtype=torch.float32, device=device)
-        self.a = torch.empty_like(self.delta)
+        self.a = self.delta.new_empty((n, profile.heads, 2, 128))
         self._ids = torch.arange(n, device=device)
 
     @property

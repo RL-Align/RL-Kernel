@@ -16,6 +16,28 @@ def locate(s, T, K, H: tl.constexpr):
 
 
 @triton.jit
+def _add_prefix(hi, lo, rh, rl):
+    # TwoSum recovers the roundoff of the high parts. Renormalize the
+    # residual after combining both low parts. All operations stay in FP32.
+    total = hi + rh
+    carry = total - hi
+    error = (hi - (total - carry)) + (rh - carry)
+    low = error + (lo + rl)
+    value = total + low
+    return value, (total - value) + low
+
+
+@triton.jit
+def log_interval(A, s, end, start):
+    # Subtract the high and low components separately. A large early decay
+    # can otherwise erase a small later step in a_last - a_j or a_i - a_j.
+    base = A + s * 256
+    high = tl.load(base + end) - tl.load(base + start)
+    low = tl.load(base + 128 + end) - tl.load(base + 128 + start)
+    return high + low
+
+
+@triton.jit
 def prefix(DT, Bias, ALog, Delta, A, T, K, H: tl.constexpr, Slots=None):
     s = tl.program_id(0).to(tl.int64)
     start, n, h = locate(s, T, K, H)
@@ -26,12 +48,13 @@ def prefix(DT, Bias, ALog, Delta, A, T, K, H: tl.constexpr, Slots=None):
     i = tl.arange(0, 128)
     dt = tl.load(DT + (start + i) * H + h, mask=i < n, other=0.0).to(tl.float32)
     u = dt + tl.load(Bias + h).to(tl.float32)
-    softplus = tl.where(u > 20.0, u, libdevice.log1p(tl.exp(tl.minimum(u, 20.0))))
+    softplus = tl.where(u > 20.0, u, libdevice.log1p(libdevice.exp(tl.minimum(u, 20.0))))
     d = tl.where(i < n, softplus, 0.0)
-    decay = -tl.exp(tl.load(ALog + h).to(tl.float32))
-    a = tl.cumsum(d * decay, 0)
+    decay = -libdevice.exp(tl.load(ALog + h).to(tl.float32))
+    a, residual = tl.associative_scan((d * decay, tl.full((128,), 0.0, tl.float32)), 0, _add_prefix)
     tl.store(Delta + s * 128 + i, d)
-    tl.store(A + s * 128 + i, a)
+    tl.store(A + s * 256 + i, a)
+    tl.store(A + s * 256 + 128 + i, residual)
 
 
 @triton.jit
@@ -76,7 +99,6 @@ def summary(
     contribution = tl.full((64, 64), 0.0, tl.float32)
     for off in range(8):
         t = off * 16 + tl.arange(0, 16)
-        a = tl.load(A + s * 128 + t)
         bc = V + (start + t[:, None]) * C + H * 64 + (h // 8) * 128 + r[None, :]
         if REVERSE:
             u = tl.load(
@@ -85,14 +107,14 @@ def summary(
                 other=0.0,
             )
             v = tl.load(bc + H * 16, mask=t[:, None] < n, other=0.0).to(tl.float32)
-            weight = tl.exp(a)
+            weight = tl.exp(tl.load(A + s * 256 + t))
         else:
             x = tl.load(
                 V + (start + t[:, None]) * C + h * 64 + p[None, :], mask=t[:, None] < n, other=0.0
             )
             u = x.to(tl.float32) * tl.load(Delta + s * 128 + t)[:, None]
             v = tl.load(bc, mask=t[:, None] < n, other=0.0).to(tl.float32)
-            weight = tl.exp(tl.load(A + s * 128 + n - 1) - a)
+            weight = tl.exp(log_interval(A, s, n - 1, t))
         contribution = tl.dot(
             tl.trans(u), v * weight[:, None], contribution, input_precision="ieee"
         )
@@ -100,7 +122,7 @@ def summary(
     if Slots is not None:
         # This tile owns its incoming and outgoing elements. Apply the same
         # multiply then add as carry, without copying a whole cache batch.
-        weight = tl.exp(tl.load(A + s * 128 + n - 1))
+        weight = tl.exp(tl.load(A + s * 256 + n - 1))
         contribution = tl.load(Boundary + dest) * weight + contribution
     tl.store(Part + dest, contribution)
 
@@ -118,7 +140,7 @@ def carry(Part, A, Initial, Final, T, K, H: tl.constexpr, REVERSE: tl.constexpr)
         k = K - 1 - j if REVERSE else j
         s = (b * K + k) * H + h
         last = tl.minimum(T - k * 128, 128) - 1
-        weight = tl.exp(tl.load(A + s * 128 + last))
+        weight = tl.exp(tl.load(A + s * 256 + last))
         addr = Part + s * 8192 + i
         update = tl.load(addr)
         tl.store(addr, state)
@@ -143,9 +165,9 @@ def output(V, Delta, A, Gram, States, D, Y, T, K, H: tl.constexpr, Slots=None):
     j = tl.arange(0, 128)
     p = tl.arange(0, 64)
     C: tl.constexpr = H * 96
-    ai = tl.load(A + src * 128 + i)
-    aj = tl.load(A + src * 128 + j)
-    decay = tl.exp(tl.where(i[:, None] >= j[None, :], ai[:, None] - aj[None, :], -float("inf")))
+    ai = tl.load(A + src * 256 + i)
+    span = log_interval(A, src, i[:, None], j[None, :])
+    decay = tl.exp(tl.where(i[:, None] >= j[None, :], span, -float("inf")))
     if Slots is not None:
         cb = tl.load(Gram + (s // 8) * 16 * 128 + (i[:, None] % 16) * 128 + j[None, :])
     else:

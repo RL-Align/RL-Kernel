@@ -50,6 +50,10 @@ groups. Slice the separate x, B and C parts before concatenating them.
 | initial_ssm_state | `[B,H,64,128]` | FP32 |
 | initial_conv_state | `[B,96H,3]` | BF16 history or decoded BF16 values in an FP32 gradient edge |
 
+At the pinned checkpoint, all 23 mixers store `dt_bias` in BF16
+and both `A_log` and `D` in FP32. Their depthwise filters have shape
+`[6144,1,4]`. Preserve these parameter dtypes when loading weights.
+
 Inputs share one device. Strided inputs are made contiguous. The default
 return value is a BF16 tensor shaped like z. `return_final_states=True`
 also returns the FP32 SSM state and three unfiltered xBC samples. The latter
@@ -69,7 +73,12 @@ clip the runtime value. The decay rate is `-exp(a_log)`.
 
 Time is partitioned from each sequence's origin into 128-token chunks.
 Let `a` be the local prefix sum of rate times timestep and `U` be
-the timestep times x. The causal diagonal multiplies `C Bᵀ` by the
+the timestep times x. A fixed 128-element scan uses TwoSum to retain
+a high component and a rounding residual, both FP32. Subtract the two
+high components and the two residuals separately before adding the
+differences. A single rounded prefix can erase a short interval following
+a large decay. The same interval computation drives the diagonal, the
+outgoing state and their adjoints. The causal diagonal multiplies `C Bᵀ` by the
 lower-triangular decay `exp(a_i - a_j)` and contracts with U. The
 incoming-state term is `exp(a_i) C_i S_startᵀ`. Add the skip `d * x`
 in FP32. The chunk summary updates the FP32 state in ascending chunk order.
@@ -88,10 +97,10 @@ chunk boundary each tile advances only its assigned slot in place. Snapshot
 reads contract the open chunks into an independent buffer. Reading a
 snapshot leaves the boundary cache unchanged.
 
-At TP1 the per-slot tensors use 3.61 MiB before slot IDs or temporary
+At TP1 the per-slot tensors use 3.64 MiB before slot IDs or temporary
 storage. This includes 2 MiB for the FP32 boundary, 36 KiB for raw BF16
-history, 1.5 MiB for transformed xBC, 16 KiB for BF16 dt and 64 KiB for
-FP32 delta and prefix sums. Benchmark peak increments exclude the live
+history, 1.5 MiB for transformed xBC, 16 KiB for BF16 dt and 96 KiB for
+FP32 delta and the two prefix components. Benchmark peak increments exclude the live
 cache.
 
 Use one cache per layer and weight version. Pass distinct, in-range host slot
@@ -126,7 +135,11 @@ python -m benchmarks.operators.ssm.benchmark_nemotron3_mamba2_ssd \
     --out reports/experiments/nemotron3/nemotron3-mamba2-ssd-hopper.json
 ```
 
-The test suite compares first derivatives, outputs and states against
+The test suite checks the checkpoint parameter layout and a large
+initial decay followed by two small steps. The independent chunked
+PyTorch reference sums each interval directly from its start. This
+avoids cancellation without sharing the GPU prefix implementation.
+The suite compares first derivatives, outputs and states against
 a TF32-disabled FP32 recurrence and an independent FP64 implementation.
 For a longer scan, `fp32_conv_store=True` in the PyTorch reference
 computes the specified FP32 convolution and SiLU independently before
