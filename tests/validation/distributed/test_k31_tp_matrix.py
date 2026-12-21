@@ -37,6 +37,25 @@ _GPU = torch.cuda.is_available() and torch.version.hip is None and _has_ext(*_KE
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    "tp_sizes,cases,world,local_world",
+    [
+        ([1, 3], ["strict"], 8, 8),  # not a qualified topology
+        ([1, 8], ["strict"], 8, 4),  # a TP group would span two nodes
+        ([1, 4], ["strict"], 12, 6),  # does not divide the ranks of a node
+        ([2, 4], ["strict"], 8, 8),  # no TP1 reference
+        ([1, 2], ["nc_nccl_reduce"], 8, 8),  # no strict reference
+    ],
+)
+def test_matrix_request_fails_closed(tp_sizes, cases, world, local_world):
+    from benchmarks.kimi_k31_tp_matrix import _check_request
+
+    _check_request([1, 2, 4], ["strict", "nc_nccl_reduce"], 16, 8)
+    with pytest.raises(tpm.TPMatrixError):
+        _check_request(tp_sizes, cases, world, local_world)
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("geometry", [tpm.K31TPGeometry(), tpm.K31TPGeometry.reduced()])
 @pytest.mark.parametrize("tp", tpm.SUPPORTED_TP_SIZES)
 def test_supported_tp_sizes_give_canonical_shards(geometry, tp):
