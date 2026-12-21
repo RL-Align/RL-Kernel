@@ -19,6 +19,8 @@ The kernel tests need ``fused_linear_logp_sm90`` in the extension
 
 from __future__ import annotations
 
+import os
+
 import pytest
 import torch
 
@@ -42,11 +44,19 @@ _HAS_KERNEL = (
     and _EXT_AVAILABLE
     and _C is not None
     and hasattr(_C, "fused_linear_logp_sm90")
+    and torch.cuda.get_device_capability()[0] >= 9
 )
 requires_kernel = pytest.mark.skipif(
     not _HAS_KERNEL,
     reason="fused_linear_logp_sm90 is not compiled (needs KERNEL_ALIGN_FORCE_SM90=1)",
 )
+
+# the backward also needs a strict det_gemm: the SM90 build or the cuBLASLt startup contract
+_HAS_DET_GEMM = _HAS_KERNEL and (
+    bool(getattr(_C, "det_gemm_sm90_compiled", lambda: False)())
+    or os.getenv("CUBLASLT_WORKSPACE_SIZE", "").strip() == "1"
+)
+requires_backward = pytest.mark.skipif(not _HAS_DET_GEMM, reason="no strict det_gemm backend")
 
 
 def _bytes_equal(actual: torch.Tensor, expected: torch.Tensor) -> bool:
@@ -173,7 +183,7 @@ def _backward(hidden, head, target, grad_logp):
     return h.grad.detach(), w.grad.detach()
 
 
-@requires_kernel
+@requires_backward
 def test_backward_input_gradient_is_invariant_to_row_count_and_position(head):
     rows, target = _hidden(ROWS, 11), _targets(ROWS, 12)
     grads = torch.randn(
@@ -199,7 +209,7 @@ def test_backward_input_gradient_is_invariant_to_row_count_and_position(head):
         assert _bytes_equal(dx[pos : pos + 1], single_dx), f"dX position {pos}"
 
 
-@requires_kernel
+@requires_backward
 def test_backward_matches_an_fp32_autograd_reference(head, capsys):
     hidden, target = _hidden(8, 20), _targets(8, 21)
     gen = torch.Generator(device="cuda").manual_seed(22)
@@ -226,7 +236,7 @@ def test_backward_matches_an_fp32_autograd_reference(head, capsys):
     assert float(dw_err) <= 2e-2, float(dw_err)
 
 
-@requires_kernel
+@requires_backward
 def test_backward_weight_gradient_is_repeatable(head):
     hidden, target = _hidden(64, 17), _targets(64, 18)
     grads = torch.randn(64, device="cuda", generator=torch.Generator(device="cuda").manual_seed(19))
@@ -303,7 +313,7 @@ def test_comparison_takes_strided_values_and_rejects_missing_provenance():
         compare_selected_logp(trainer, rollout)
 
 
-@requires_kernel
+@requires_backward
 def test_backward_accepts_a_non_contiguous_weight_view(head):
     rows = 4096
     weight = torch.cat([head[:rows], head[:rows, :1]], dim=1)[:, :HIDDEN]
@@ -333,3 +343,24 @@ def test_the_recompute_flag_is_explicit_and_boolean():
         lm_head_selected_logp(  # type: ignore[call-arg]
             torch.empty(1, 4), torch.empty(8, 4), torch.zeros(1, dtype=torch.long)
         )
+
+
+def test_comparison_rejects_offset_views_and_other_contracts():
+    provenance = {
+        "backend_id": LM_HEAD_SELECTED_LOGP_BACKEND_ID,
+        "contract_version": "v",
+        "vocab_split_count": 4,
+        "logp_kind": "raw",
+        "vocab_size": VOCAB,
+        "real_vocab_size": REAL_VOCAB,
+        "hidden_size": HIDDEN,
+    }
+    buffer = torch.arange(4, dtype=torch.float32)
+    trainer = SelectedLogp(buffer[1:4], buffer[1:4], True, provenance)
+    view = SelectedLogp(buffer[:3], buffer[:3], False, provenance)
+    with pytest.raises(ValueError, match="share storage"):
+        compare_selected_logp(trainer, view)
+    for key in ("hidden_size", "vocab_split_count"):
+        other = SelectedLogp(buffer[:3].clone(), buffer[:3], False, {**provenance, key: 1})
+        with pytest.raises(ValueError, match=key):
+            compare_selected_logp(trainer, other)

@@ -182,9 +182,18 @@ def compare_selected_logp(trainer: SelectedLogp, rollout: SelectedLogp) -> dict[
         )
     if trainer.logp.numel() == 0:
         raise ValueError("no valid tokens to compare")
-    if trainer.logp.data_ptr() == rollout.logp.data_ptr():
+    # the storage, not the tensor start: two offset views of one buffer are not independent
+    if trainer.logp.untyped_storage().data_ptr() == rollout.logp.untyped_storage().data_ptr():
         raise ValueError("trainer and rollout logp share storage; not an independent recompute")
-    for key in ("backend_id", "contract_version", "logp_kind", "vocab_size", "real_vocab_size"):
+    for key in (
+        "backend_id",
+        "contract_version",
+        "vocab_split_count",
+        "logp_kind",
+        "vocab_size",
+        "real_vocab_size",
+        "hidden_size",
+    ):
         if key not in trainer.provenance or key not in rollout.provenance:
             raise ValueError(f"trainer and rollout provenance must both record {key}")
         if trainer.provenance[key] != rollout.provenance[key]:
