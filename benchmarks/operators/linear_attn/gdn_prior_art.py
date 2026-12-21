@@ -18,6 +18,8 @@ target stack ships next to the RL-Kernel operators:
 For each: FP64 accuracy, bit agreement with RL-Kernel, batch-composition
 invariance, temporal-chunk invariance, prefill == per-token decode, and
 median latency. Candidates whose package is missing are reported as such.
+Decode-only kernels have no prefill launch: their long inputs are timed as a
+per-token loop under ``ms_token_loop_*``, never under ``ms_prefill_*``.
 
     python benchmarks/operators/linear_attn/gdn_prior_art.py --out result.json
     python benchmarks/operators/linear_attn/gdn_prior_art.py --plot result.json --figdir figs/
@@ -276,6 +278,10 @@ REC = {
 }
 
 
+# One launch per token position, so there is no prefill launch to time.
+DECODE_ONLY = ("vllm_packed_decode", "sglang_packed_decode")
+
+
 def rec_oracle(inp):
     qkv = inp["qkv"].double()
     head = torch.arange(HV, device=DEV) // (HV // H)
@@ -312,7 +318,15 @@ def rlk_conv(inp):
         return causal_conv1d_sequence(inp["x"], inp["w"], inp["bank"], inp["slots"], inp["cu"])
 
 
-def _engine_conv(fn_mod, update_mod, inp, sglang):
+def _with_null_slot(inp):
+    """Shift every slot by one: vLLM's conv kernels skip slot 0 (NULL_BLOCK_ID)."""
+    out = dict(inp)
+    out["bank"] = torch.cat([torch.zeros_like(inp["bank"][:1]), inp["bank"]])
+    out["slots"] = inp["slots"] + 1
+    return out
+
+
+def _engine_conv(fn_mod, inp, sglang):
     bank = inp["bank"].clone()
     qsl = inp["cu"].to(DEV, torch.int32)
     kwargs = dict(
@@ -392,19 +406,21 @@ def sglang_fused_proj_conv_decode(inp):
 def vllm_conv(inp):
     import vllm.model_executor.layers.mamba.ops.causal_conv1d as m
 
-    return _engine_conv(m, m, inp, sglang=False)
+    y, bank = _engine_conv(m, _with_null_slot(inp), sglang=False)
+    return y, bank[1:]
 
 
 def vllm_conv_decode(inp):
     import vllm.model_executor.layers.mamba.ops.causal_conv1d as m
 
-    return _engine_conv_decode(m, inp)
+    out, bank = _engine_conv_decode(m, _with_null_slot(inp))
+    return out, bank[1:]
 
 
 def sglang_conv(inp):
     import sglang.kernels.ops.mamba.causal_conv1d_triton as m
 
-    return _engine_conv(m, m, inp, sglang=True)
+    return _engine_conv(m, inp, sglang=True)
 
 
 def sglang_conv_decode(inp):
@@ -456,7 +472,12 @@ def _eq(x, y):
 
 
 def _mismatch(x, y):
-    return float((x != y).float().mean().item()) if x.shape == y.shape else 1.0
+    """Fraction of elements whose bits differ (same equality rule as ``_eq``)."""
+    if x.shape != y.shape or x.dtype != y.dtype:
+        return 1.0
+    as_int = {2: torch.int16, 4: torch.int32, 8: torch.int64}[x.element_size()]
+    differ = x.contiguous().view(as_int) != y.contiguous().view(as_int)
+    return float(differ.float().mean().item())
 
 
 def _time(fn, inp, reps=20):
@@ -477,8 +498,9 @@ def _guard(fn):
     try:
         return fn()
     except Exception as exc:  # noqa: BLE001 - the survey records failures per cell
+        message = (str(exc).splitlines() or [""])[0][:200]
         return {
-            "error": f"{type(exc).__name__}: {str(exc).splitlines()[0][:200]}",
+            "error": f"{type(exc).__name__}: {message}" if message else type(exc).__name__,
             "trace": traceback.format_exc(limit=3)[-600:],
         }
 
@@ -496,7 +518,7 @@ def survey_recurrence(reps):
     results = {}
     for name, run in REC.items():
 
-        def measure(run=run):
+        def measure(name=name, run=run):
             r = {}
             with torch.no_grad():
                 out, bank = run(acc_inp)
@@ -540,8 +562,9 @@ def survey_recurrence(reps):
                 r["prefill_equals_decode"] = _eq(torch.cat(outs), whole_out) and _eq(
                     bank_d, whole_bank
                 )
-                r["ms_prefill_1x4096"] = _time(run, rec_inputs([4096], seed=4), reps)
-                r["ms_prefill_16x512"] = _time(run, rec_inputs([512] * 16, seed=5), reps)
+                long = "ms_token_loop" if name in DECODE_ONLY else "ms_prefill"
+                r[f"{long}_1x4096"] = _time(run, rec_inputs([4096], seed=4), reps)
+                r[f"{long}_16x512"] = _time(run, rec_inputs([512] * 16, seed=5), reps)
                 r["ms_decode_128x1"] = _time(run, rec_inputs([1] * 128, seed=6), reps)
             return r
 
@@ -564,9 +587,11 @@ def survey_conv(reps):
                 r["max_abs_err_out"] = float((y.double() - oracle).abs().max())
                 r["eq_rlk_out"] = _eq(y, ref_y)
                 r["mismatch_frac_out_vs_rlk"] = _mismatch(y, ref_y)
-                alone, _ = prefill(subset(acc_inp, [2], "conv"))
+                alone, alone_bank = prefill(subset(acc_inp, [2], "conv"))
                 lo = acc_inp["cu"][2].item()
-                r["batch_invariant"] = _eq(y[lo:], alone)
+                # fla returns states in sequence order, the others a slot bank.
+                alone_row = 0 if prefill is fla_conv else 2
+                r["batch_invariant"] = _eq(y[lo:], alone) and _eq(bank[2], alone_bank[alone_row])
                 whole, whole_state = prefill(one)
                 first, second = split_tokens(one, 41, "conv")
                 if prefill is fla_conv:
@@ -711,10 +736,17 @@ def plot(result_path, figdir):
         plt.close(fig)
 
 
+def _positive_int(text):
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return value
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--out")
-    parser.add_argument("--reps", type=int, default=20)
+    parser.add_argument("--reps", type=_positive_int, default=20)
     parser.add_argument("--plot")
     parser.add_argument("--figdir", default=".")
     args = parser.parse_args()

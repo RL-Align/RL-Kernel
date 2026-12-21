@@ -3,6 +3,8 @@
 
 """RFC #642 Task 21: GDN projection channel layouts (CPU, exact permutations)."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -69,6 +71,10 @@ def test_qwen3_6_geometry_widths():
         }
     }
     assert GDNProjectionGeometry.from_hf_config(cfg) == QWEN3_6
+    # An unset nested section means the fields sit on the config itself.
+    flat = {**cfg["text_config"], "text_config": None}
+    assert GDNProjectionGeometry.from_hf_config(flat) == QWEN3_6
+    assert GDNProjectionGeometry.from_hf_config(SimpleNamespace(**flat)) == QWEN3_6
 
 
 @pytest.mark.parametrize("tp", [1, 2, 4, 8, 16])
@@ -98,6 +104,8 @@ def test_qwen3_next_fused_qkvz_split():
     gm = torch.cat(expected_qkv)
     assert torch.equal(qkv, reorder_qkv_channels(gm, geom, src="group_major", dst="flat", dim=0))
     assert torch.equal(z, torch.cat(expected_z))
+    empty_qkv, empty_z = split_group_major_qkvz(rows.new_zeros(0, 28), geom, dim=1)
+    assert empty_qkv.shape == (0, geom.qkv_dim) and empty_z.shape == (0, geom.value_dim)
 
 
 @pytest.mark.parametrize(

@@ -587,3 +587,27 @@ def test_fp64_oracle_gradients_stay_finite_past_the_softplus_threshold():
     ref, _, _ = _fp64_oracle_grads(contract, args, weights)
     for name, g in zip(NAMES, ref, strict=True):
         assert torch.isfinite(g).all(), name
+
+
+def test_backward_with_more_sequence_heads_than_a_cuda_grid_y_axis():
+    """2,048 sequences x 32 heads = 65,536 programs, one past CUDA's y/z grid limit."""
+    contract, args, weights = _case([1] * 2048, geom=(16, 32, 8, 8), blocks=2048)
+    got, _, _ = _kernel_grads(contract, args, weights)
+    qkv, a, b, A_log, dt_bias, state, slots, _ = args
+    last = [qkv[-1:], a[-1:], b[-1:], A_log, dt_bias, state, slots[-1:], torch.tensor([0, 1])]
+    keep = torch.zeros_like(weights[1])
+    keep[slots[-1]] = weights[1][slots[-1]]
+    alone, _, _ = _kernel_grads(contract, last, (weights[0][-1:], keep))
+    for i in range(3):
+        assert torch.equal(_bits(got[i][-1:]), _bits(alone[i])), NAMES[i]
+    assert torch.equal(_bits(got[5][slots[-1]]), _bits(alone[5][slots[-1]]))
+
+
+def test_backward_with_strided_slot_indices_equals_dense_indices():
+    contract, args, weights = _case([3, 5], geom=SMALL, blocks=4)
+    dense = torch.tensor([0, 1], device=DEV)
+    strided = torch.tensor([0, 2, 1, 2], device=DEV)[::2]  # logical [0, 1], stride 2
+    want, _, _ = _kernel_grads(contract, [*args[:6], dense, args[7]], weights)
+    got, _, _ = _kernel_grads(contract, [*args[:6], strided, args[7]], weights)
+    for name, g, w in zip(NAMES, got, want, strict=True):
+        assert torch.equal(_bits(g), _bits(w)), name

@@ -191,6 +191,33 @@ def test_backward_matches_float64_autograd(use_state_grad):
         assert torch.equal(first, second)  # run-to-run deterministic
 
 
+@pytest.mark.parametrize("silu", [False, True])
+def test_backward_accepts_the_expanded_gradient_of_a_sum(silu):
+    x, w, state, b, slots, cu = _case(
+        [7, 70], channels=150, dtype=torch.float32, w_dtype=torch.float32, bias=True
+    )
+    leaves = [t.detach().clone().requires_grad_(True) for t in (x, w, state, b)]
+    activation = "silu" if silu else None
+    y, _ = _run(*leaves, slots, cu, activation=activation)
+    from_sum = torch.autograd.grad(y.sum(), leaves, retain_graph=True)  # zero-stride grad_y
+    dense = torch.autograd.grad(y, leaves, torch.ones_like(y))
+    for got, want in zip(from_sum, dense):
+        assert torch.equal(got, want)
+
+
+def test_strided_slot_indices_equal_dense_indices():
+    x, w, state, b, _, cu = _case([3, 5], blocks=4, bias=True)
+    strided = torch.tensor([0, 2, 1, 2], device=DEV)[::2]  # logical [0, 1], stride 2
+    dense = torch.tensor([0, 1], device=DEV)
+    results = []
+    for slots in (strided, dense):
+        leaves = [t.detach().clone().requires_grad_(True) for t in (x, w, state, b)]
+        y, bank = _run(*leaves, slots, cu)
+        results.append((y, bank, *torch.autograd.grad((y * y).sum() + bank.sum(), leaves)))
+    for got, want in zip(*results):
+        assert torch.equal(_bits(got), _bits(want))
+
+
 def test_rejects_bad_inputs():
     x, w, state, b, slots, cu = _case([2, 2])
     with pytest.raises(ValueError):

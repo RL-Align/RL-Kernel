@@ -205,6 +205,27 @@ def test_slot_zero_empty_sequences_unused_slots_and_no_mutation():
     assert out.shape == (5, 32, 128)
 
 
+def test_strided_slot_indices_equal_dense_indices():
+    contract, args = _case([3, 5], geom=(2, 4, 32, 32), blocks=4)
+    strided = torch.tensor([0, 2, 1, 2], device=DEV)[::2]  # logical [0, 1], stride 2
+    dense = torch.tensor([0, 1], device=DEV)
+    got = _run(contract, [*args[:6], strided, args[7]])
+    want = _run(contract, [*args[:6], dense, args[7]])
+    for x, y in zip(got, want):
+        assert torch.equal(_bits(x), _bits(y))
+
+
+def test_more_sequence_heads_than_a_cuda_grid_y_axis():
+    """2,048 sequences x 32 heads = 65,536 programs, one past CUDA's y/z grid limit."""
+    contract, args = _case([1] * 2048, geom=(16, 32, 8, 8), blocks=2048)
+    out, bank = _run(contract, args)
+    qkv, a, b, A_log, dt_bias, state, slots, _ = args
+    last = [qkv[-1:], a[-1:], b[-1:], A_log, dt_bias, state, slots[-1:], torch.tensor([0, 1])]
+    alone_out, alone_bank = _run(contract, last)
+    assert torch.equal(_bits(out[-1:]), _bits(alone_out))
+    assert torch.equal(_bits(bank[slots[-1]]), _bits(alone_bank[slots[-1]]))
+
+
 def test_bf16_parameters_equal_widened_parameters():
     contract, args = _case([5, 2], param_dtype=torch.bfloat16)
     low = _run(contract, args)

@@ -57,9 +57,11 @@ class GDNProjectionGeometry:
     def from_hf_config(cls, config) -> GDNProjectionGeometry:
         """Read ``linear_*`` fields; VLM configs nest them under ``text_config``."""
         if isinstance(config, dict):
-            text = config.get("text_config", config)
+            text = config.get("text_config")
         else:
-            text = getattr(config, "text_config", config)
+            text = getattr(config, "text_config", None)
+        if text is None:  # absent or unset: a text-only config
+            text = config
         if isinstance(text, dict):
             get = text.__getitem__
         else:
@@ -149,8 +151,8 @@ def split_group_major_qkvz(
     moved = tensor.movedim(dim, 0)
     grouped = moved.reshape(geom.num_k_heads, group, *moved.shape[1:])
     qkv_width = 2 * geom.head_k_dim + geom.v_per_k * geom.head_v_dim
-    qkv = grouped[:, :qkv_width].reshape(-1, *moved.shape[1:])
-    z = grouped[:, qkv_width:].reshape(-1, *moved.shape[1:])
+    qkv = grouped[:, :qkv_width].reshape(geom.qkv_dim, *moved.shape[1:])
+    z = grouped[:, qkv_width:].reshape(geom.value_dim, *moved.shape[1:])
     qkv = reorder_qkv_channels(qkv, geom, src="group_major", dst="flat", dim=0)
     return qkv.movedim(0, dim).contiguous(), z.movedim(0, dim).contiguous()
 

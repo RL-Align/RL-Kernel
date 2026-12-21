@@ -85,7 +85,7 @@ def _gated_delta_rule_recurrent_kernel(
     SOFTPLUS_THRESHOLD: tl.constexpr,
     EPS: tl.constexpr,
 ):
-    i_v, i_nh = tl.program_id(0), tl.program_id(1)
+    i_nh, i_v = tl.program_id(0), tl.program_id(1)
     i_n, i_hv = i_nh // HV, i_nh % HV
     i_h = i_hv // (HV // H)
 
@@ -168,7 +168,8 @@ def launch_gated_delta_rule_recurrent(
         return out, new_state
     block_k = triton.next_power_of_2(k_dim)
     block_v = min(triton.next_power_of_2(v_dim), BLOCK_V)
-    grid = (triton.cdiv(v_dim, block_v), sequences * hv)
+    # sequences * HV can pass 65,535, CUDA's limit on every grid axis but x.
+    grid = (sequences * hv, triton.cdiv(v_dim, block_v))
     _gated_delta_rule_recurrent_kernel[grid](
         mixed_qkv,
         a,
