@@ -487,9 +487,15 @@ std::vector<torch::Tensor> gdn_gates_l2norm(
   TORCH_CHECK(mixed_qkv.is_contiguous() && a.is_contiguous() && b.is_contiguous() &&
               A_log.is_contiguous() && dt_bias.is_contiguous(), "inputs must be contiguous");
   TORCH_CHECK(heads > 0 && head_dim > 0 && head_dim % 32 == 0, "head_dim must be a positive multiple of 32");
-  TORCH_CHECK(a.size(1) % heads == 0, "HV must be a multiple of the q/k head count");
+  TORCH_CHECK(a.size(1) > 0 && a.size(1) % heads == 0,
+              "HV must be a positive multiple of the q/k head count");
   TORCH_CHECK(mixed_qkv.size(1) == 2 * heads * head_dim + a.size(1) * head_dim,
               "mixed_qkv width must be 2*H*K + HV*V with V == K");
+  for (const auto& t : {std::make_pair(mixed_qkv, "mixed_qkv"), std::make_pair(A_log, "A_log")}) {
+    TORCH_CHECK(t.first.scalar_type() == torch::kFloat32 ||
+                t.first.scalar_type() == torch::kBFloat16 || t.first.scalar_type() == torch::kHalf,
+                t.second, " must be FP32, BF16 or FP16");
+  }
   auto f32 = mixed_qkv.options().dtype(torch::kFloat32);
   auto q = torch::empty({mixed_qkv.size(0), heads, head_dim}, f32);
   auto k = torch::empty({mixed_qkv.size(0), heads, head_dim}, f32);
