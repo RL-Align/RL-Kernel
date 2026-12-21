@@ -12,7 +12,9 @@ slice bit for bit. Cells:
 
 * ``block-tp{n}``: Pro Avatar block (layer 0 dense, layer 1 MoE) at TP ``n``,
   groups of consecutive ranks; ``block-tp{n}-xnode`` uses strided groups that
-  span nodes when the world is larger than one node.
+  span nodes when the world is larger than one node (sizes 1 and the full world
+  are left out: they would repeat the plain cell). Group sizes that do not divide
+  the world size are dropped with a message.
 * ``block-tp{n}-ep``: same block, MoE expert-parallel over the TP group on the
   local token shard (row 36 inside the block).
 * ``moe-ep{r}``: MoE FFN alone, EP over ``r`` ranks (up to the world size).
@@ -157,6 +159,30 @@ def digest(t: Tensor) -> str:
     return hashlib.sha256(_bytes(t).cpu().numpy().tobytes()).hexdigest()[:16]
 
 
+def kv_rows(names: tuple[str, str], got: Any, ref: Any, heads: slice) -> list[dict]:
+    """Compare an optional ``(k, v)`` pair; one side missing is a mismatch, not a skip."""
+    if got is None and ref is None:
+        return []
+    return [
+        compare(name, None if got is None else got[i], None if ref is None else ref[i][:, heads])
+        for i, name in enumerate(names)
+    ]
+
+
+def routing_rows(tag: str, got: Any, ref: Any, pick: Any) -> list[dict]:
+    """Compare an optional routing with ``pick`` of the reference; one-sided is a mismatch."""
+    if got is None and ref is None:
+        return []
+    return [
+        compare(
+            f"{tag}_{part}",
+            getattr(got, part, None),
+            None if ref is None else pick(getattr(ref, part)),
+        )
+        for part in ("logits", "indices", "weights")
+    ]
+
+
 def block_rows(
     out: tp_block.StrictAvatarOutput, ref: tp_block.StrictAvatarOutput, tp: par.TPGroup, ep: bool
 ) -> list[dict]:
@@ -172,24 +198,17 @@ def block_rows(
     ]
     for name, a, b in zip(("raw_k", "v", "raw_ak", "av"), out.current, ref.current):
         rows.append(compare(name, a, b[:, hs]))
-    if ref.caption_kv is not None and out.caption_kv is not None:
-        rows.append(compare("caption_k", out.caption_kv[0], ref.caption_kv[0][:, hs]))
-        rows.append(compare("caption_v", out.caption_kv[1], ref.caption_kv[1][:, hs]))
+    rows += kv_rows(("caption_k", "caption_v"), out.caption_kv, ref.caption_kv, hs)
     rows.append(
         compare("refs", out.refs, None if ref.refs is None else par.split_sequence(ref.refs, tp))
     )
-    if ref.reference_kv is not None and out.reference_kv is not None:
-        rows.append(compare("ref_k", out.reference_kv[0], ref.reference_kv[0][:, hs]))
-        rows.append(compare("ref_v", out.reference_kv[1], ref.reference_kv[1][:, hs]))
+    rows += kv_rows(("ref_k", "ref_v"), out.reference_kv, ref.reference_kv, hs)
     pick = (lambda t: par.split_sequence(t, tp)) if ep else (lambda t: t)
     for tag, got_r, ref_r in (
         ("router", out.routing, ref.routing),
         ("ref_router", out.ref_routing, ref.ref_routing),
     ):
-        if ref_r is not None and got_r is not None:
-            rows.append(compare(f"{tag}_logits", got_r.logits, pick(ref_r.logits)))
-            rows.append(compare(f"{tag}_indices", got_r.indices, pick(ref_r.indices)))
-            rows.append(compare(f"{tag}_weights", got_r.weights, pick(ref_r.weights)))
+        rows += routing_rows(tag, got_r, ref_r, pick)
     return rows
 
 
@@ -248,6 +267,18 @@ def groups(world: int, size: int, strided: bool) -> list[list[int]]:
         stride = world // size
         return [[g + j * stride for j in range(size)] for g in range(stride)]
     return [list(range(g * size, (g + 1) * size)) for g in range(world // size)]
+
+
+def group_sizes(arg: str, world: int) -> tuple[list[int], list[int]]:
+    """``(kept, dropped)`` group sizes: only a divisor of the world size covers every rank."""
+    sizes = [int(x) for x in arg.split(",")]
+    return [n for n in sizes if world % n == 0], [n for n in sizes if world % n]
+
+
+def tp_layouts(world: int, nodes: int, tps: list[int]) -> list[tuple[int, bool]]:
+    """``(size, strided)`` cells; strided sizes 1 and ``world`` would repeat the plain cell."""
+    plain = [(n, False) for n in tps]
+    return plain + ([(n, True) for n in tps if 1 < n < world] if nodes > 1 else [])
 
 
 _GROUPS: dict[tuple[int, bool], tuple[int, Any]] = {}
@@ -375,40 +406,35 @@ def grad_cells(cfg, w, layer, fx, ref_w, world, rank, nodes, tps, eps, args, rec
             leaves, xg, out = {}, None, None  # drop what the failed attempt holds
         torch.cuda.empty_cache()
 
-    for strided in (False, True):
-        if strided and nodes < 2:
-            continue
-        for size in tps:
-            if strided and size == 1:
-                continue
-            tp_rank, pg = make_group(world, rank, size, strided)
-            tp = par.TPGroup(size, tp_rank, pg)
-            tw = tp_block.shard_block_weights(cfg, w, layer, tp)
-            xs, gs = par.split_sequence(x, tp), par.split_sequence(g_out, tp)
-            got, ms = timed(lambda: moe_grad.moe_tp_train(cfg, tw, xs, gs, total, tp), args.repeat)
-            counts = par.sequence_counts(total, size)
-            start = par.sequence_offsets(counts)[tp_rank]
-            cols = slice(tp_rank * eh // size, (tp_rank + 1) * eh // size)
-            hdr = slice(tp_rank * hd // size, (tp_rank + 1) * hd // size)
-            rows = grad_rows(
-                got,
-                ref,
-                slice(start, start + counts[tp_rank]),
-                fc1=(slice(None), slice(None), cols),
-                fc2=(slice(None), cols),
-                proj=hdr,
-                gate=(slice(None), hdr),
-            )
-            suffix = "-xnode" if strided else ""
-            record(
-                {
-                    "cell": f"moe-grad-tp{size}{suffix}",
-                    "layer": layer,
-                    "ms": ms,
-                    "equal": all(r["equal"] for r in rows),
-                    "rows": rows,
-                }
-            )
+    for size, strided in tp_layouts(world, nodes, tps):
+        tp_rank, pg = make_group(world, rank, size, strided)
+        tp = par.TPGroup(size, tp_rank, pg)
+        tw = tp_block.shard_block_weights(cfg, w, layer, tp)
+        xs, gs = par.split_sequence(x, tp), par.split_sequence(g_out, tp)
+        got, ms = timed(lambda: moe_grad.moe_tp_train(cfg, tw, xs, gs, total, tp), args.repeat)
+        counts = par.sequence_counts(total, size)
+        start = par.sequence_offsets(counts)[tp_rank]
+        cols = slice(tp_rank * eh // size, (tp_rank + 1) * eh // size)
+        hdr = slice(tp_rank * hd // size, (tp_rank + 1) * hd // size)
+        rows = grad_rows(
+            got,
+            ref,
+            slice(start, start + counts[tp_rank]),
+            fc1=(slice(None), slice(None), cols),
+            fc2=(slice(None), cols),
+            proj=hdr,
+            gate=(slice(None), hdr),
+        )
+        suffix = "-xnode" if strided else ""
+        record(
+            {
+                "cell": f"moe-grad-tp{size}{suffix}",
+                "layer": layer,
+                "ms": ms,
+                "equal": all(r["equal"] for r in rows),
+                "rows": rows,
+            }
+        )
     for size in eps:
         ep_rank, pg = make_group(world, rank, size, False)
         ep = tp_block.EPGroup(size, ep_rank, pg)
@@ -495,8 +521,14 @@ def main() -> int:
                 flush=True,
             )
 
-    tps = [int(x) for x in args.tp.split(",") if int(x) <= world]
-    eps = [int(x) for x in args.ep.split(",") if int(x) <= world]
+    tps, no_tp = group_sizes(args.tp, world)
+    eps, no_ep = group_sizes(args.ep, world)
+    if rank == 0 and (no_tp or no_ep):
+        print(
+            f"skip TP sizes {no_tp} and EP sizes {no_ep}: they do not divide the world size"
+            f" {world}",
+            flush=True,
+        )
 
     for layer in (int(x) for x in args.layers.split(",")):
         if real:
@@ -591,75 +623,70 @@ def main() -> int:
                 g_out = None  # drop whatever the failed attempt still holds
             torch.cuda.empty_cache()
 
-        for strided in (False, True):
-            if strided and nodes < 2:
-                continue
-            for size in tps:
-                if strided and size == 1:
-                    continue
-                tp_rank, pg = make_group(world, rank, size, strided)
-                tp = par.TPGroup(size, tp_rank, pg)
-                suffix = "-xnode" if strided else ""
-                call = run_block(cfg, w, layer, fx, tp, None)
+        for size, strided in tp_layouts(world, nodes, tps):
+            tp_rank, pg = make_group(world, rank, size, strided)
+            tp = par.TPGroup(size, tp_rank, pg)
+            suffix = "-xnode" if strided else ""
+            call = run_block(cfg, w, layer, fx, tp, None)
+            out, ms = timed(call, args.repeat)
+            rows = block_rows(out, ref, tp, False) + cached_ref_rows(call, out)
+            record(
+                {
+                    "cell": f"block-tp{size}{suffix}",
+                    "layer": layer,
+                    "ms": ms,
+                    "equal": all(r["equal"] for r in rows),
+                    "rows": rows,
+                }
+            )
+            if cfg.is_moe_layer(layer):
+                ep = tp_block.EPGroup(size, tp_rank, pg)
+                call = run_block(cfg, w, layer, fx, tp, ep)
                 out, ms = timed(call, args.repeat)
-                rows = block_rows(out, ref, tp, False) + cached_ref_rows(call, out)
+                rows = block_rows(out, ref, tp, True) + cached_ref_rows(call, out)
                 record(
                     {
-                        "cell": f"block-tp{size}{suffix}",
+                        "cell": f"block-tp{size}-ep{suffix}",
                         "layer": layer,
                         "ms": ms,
                         "equal": all(r["equal"] for r in rows),
                         "rows": rows,
                     }
                 )
-                if cfg.is_moe_layer(layer):
-                    ep = tp_block.EPGroup(size, tp_rank, pg)
-                    call = run_block(cfg, w, layer, fx, tp, ep)
-                    out, ms = timed(call, args.repeat)
-                    rows = block_rows(out, ref, tp, True) + cached_ref_rows(call, out)
-                    record(
-                        {
-                            "cell": f"block-tp{size}-ep{suffix}",
-                            "layer": layer,
-                            "ms": ms,
-                            "equal": all(r["equal"] for r in rows),
-                            "rows": rows,
-                        }
-                    )
-                    # row 35 on its own: logits over the gathered tokens
-                    x = fx["moe_in"]
-                    lw = tp_block.shard_block_weights(cfg, w, layer, tp)
-                    r_ref = tp_block.route(
-                        cfg, tp_block.shard_block_weights(cfg, w, layer, par.SINGLE), x, par.SINGLE
-                    )
-                    r_got = tp_block.route(cfg, lw, x, tp)
-                    rows = [
-                        compare("logits", r_got.logits, r_ref.logits),
-                        compare("indices", r_got.indices, r_ref.indices),
-                        compare("weights", r_got.weights, r_ref.weights),
-                    ]
-                    record(
-                        {
-                            "cell": f"router-tp{size}{suffix}",
-                            "layer": layer,
-                            "equal": all(r["equal"] for r in rows),
-                            "rows": rows,
-                        }
-                    )
-                    del lw
-                if not strided:
-                    xa = fx["streams"][1]
-                    wa = w["self_attention.a_proj.weight"]
-                    y = released_row(xa, wa, tp_rank, size, pg)
-                    y1 = F.linear(xa, wa)
-                    record(
-                        {
-                            "cell": f"released-row-tp{size}",
-                            "layer": layer,
-                            "reported_only": True,
-                            "rows": [compare("a_proj", y, y1)],
-                        }
-                    )
+                # row 35 on its own: logits over the gathered tokens
+                x = fx["moe_in"]
+                lw = tp_block.shard_block_weights(cfg, w, layer, tp)
+                r_ref = tp_block.route(
+                    cfg, tp_block.shard_block_weights(cfg, w, layer, par.SINGLE), x, par.SINGLE
+                )
+                r_got = tp_block.route(cfg, lw, x, tp)
+                rows = [
+                    compare("logits", r_got.logits, r_ref.logits),
+                    compare("indices", r_got.indices, r_ref.indices),
+                    compare("weights", r_got.weights, r_ref.weights),
+                ]
+                record(
+                    {
+                        "cell": f"router-tp{size}{suffix}",
+                        "layer": layer,
+                        "equal": all(r["equal"] for r in rows),
+                        "rows": rows,
+                    }
+                )
+                del lw
+            if not strided:
+                xa = fx["streams"][1]
+                wa = w["self_attention.a_proj.weight"]
+                y = released_row(xa, wa, tp_rank, size, pg)
+                y1 = F.linear(xa, wa)
+                record(
+                    {
+                        "cell": f"released-row-tp{size}",
+                        "layer": layer,
+                        "reported_only": True,
+                        "rows": [compare("a_proj", y, y1)],
+                    }
+                )
 
         if cfg.is_moe_layer(layer):
             x = fx["moe_in"]

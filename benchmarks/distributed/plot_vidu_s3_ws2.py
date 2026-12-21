@@ -7,7 +7,9 @@ Usage::
 
 ``--fwd`` is a ``vidu_s3_ws2_matrix.py`` run with layers 0 and 1; ``--grad``
 is a run with ``--layers 1 --golden`` (gradient cells). One file may serve
-both. Times are the slowest rank of each cell.
+both; without ``--grad`` only the TP charts are drawn. Times are the slowest
+rank of each cell. A chart that says "bitwise" is only drawn when the cells
+are equal on every rank; a missing cell is an error.
 """
 
 from __future__ import annotations
@@ -41,12 +43,21 @@ def load(path: Path) -> dict[str, Any]:
     doc = json.loads(path.read_text())
     slowest: dict[tuple[str, int], float] = defaultdict(float)
     first: dict[tuple[str, int], dict[str, Any]] = {}
+    equal: dict[tuple[str, int], bool] = {}
     for cell in doc["cells"]:
         key = (cell["cell"], cell.get("layer", -1))
         if "ms" in cell:
             slowest[key] = max(slowest[key], float(cell["ms"]))
         first.setdefault(key, cell)
-    return {"doc": doc, "ms": slowest, "cell": first}
+        equal[key] = equal.get(key, True) and cell.get("equal") is True
+    return {"doc": doc, "ms": dict(slowest), "cell": first, "equal": equal}
+
+
+def require_bitwise(run: dict[str, Any], keys: list[tuple[str, int]]) -> None:
+    """Refuse to draw a "bitwise" chart from cells that differ (or are skipped) on any rank."""
+    bad = [key for key in keys if not run["equal"][key]]
+    if bad:
+        raise ValueError(f"cells not bitwise equal on every rank: {bad}")
 
 
 def _style(ax: Any) -> None:
@@ -86,11 +97,11 @@ def _bars(ax: Any, xs: list[int], series: list[tuple[str, str, list[float]]], fm
 def accuracy_tp(fwd: dict[str, Any], out: Path) -> None:
     """Share of a_proj outputs that differ from TP1: released recipe vs strict."""
     xs = [2, 4, 8]
-    released, strict = [], []
+    require_bitwise(fwd, [(f"block-tp{n}", 1) for n in xs])
+    released, strict = [], [0.0] * len(xs)
     for n in xs:
         row = _rows(fwd["cell"][(f"released-row-tp{n}", 1)])[0]
         released.append(100.0 * row.get("mismatch", 0) / row.get("numel", 1))
-        strict.append(0.0 if fwd["cell"][(f"block-tp{n}", 1)]["equal"] else float("nan"))
     fig, ax = plt.subplots(figsize=(6.4, 3.6))
     fig.subplots_adjust(top=0.78, left=0.1, right=0.97, bottom=0.12)
     _bars(
@@ -202,6 +213,7 @@ def latency_ep(fwd: dict[str, Any], grad: dict[str, Any], out: Path) -> None:
         ("MoE forward + backward", grad, "moe-grad-tp{}", "moe-grad-ep{}"),
     )
     for ax, (name, src, tp_key, ep_key) in zip(axes, panels):
+        require_bitwise(src, [(key.format(n), 1) for key in (tp_key, ep_key) for n in SIZES])
         tp = [src["ms"][(tp_key.format(n), 1)] for n in SIZES]
         ep = [src["ms"][(ep_key.format(n), 1)] for n in SIZES]
         for label, color, values in (
@@ -246,14 +258,21 @@ def latency_ep(fwd: dict[str, Any], grad: dict[str, Any], out: Path) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fwd", type=Path, required=True)
-    parser.add_argument("--grad", type=Path, required=True)
+    parser.add_argument("--grad", type=Path, default=None)
     parser.add_argument("--out-dir", type=Path, required=True)
     args = parser.parse_args()
-    fwd, grad = load(args.fwd), load(args.grad)
+    fwd = load(args.fwd)
     args.out_dir.mkdir(parents=True, exist_ok=True)
     accuracy_tp(fwd, args.out_dir / "ws2_tp_accuracy.png")
     latency_tp(fwd, args.out_dir / "ws2_tp_latency.png")
-    grad_error(grad, args.out_dir / "ws2_grad_error.png")
+    if args.grad is None:
+        return
+    grad = load(args.grad)
+    autograd = grad["cell"][("strict-grad-vs-autograd", 1)]
+    if "skipped" in autograd:
+        print(f"no ws2_grad_error.png: that cell was skipped ({autograd['skipped']})")
+    else:
+        grad_error(grad, args.out_dir / "ws2_grad_error.png")
     latency_ep(fwd, grad, args.out_dir / "ws2_ep_latency.png")
 
 
