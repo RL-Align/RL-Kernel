@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import copy
 
+import pytest
+
 from benchmarks.vidu_s3 import row55_e2e_gate as g
 
 STEADY = {"count": 6, "p50": 0.30, "p90": 0.35}
@@ -82,3 +84,36 @@ def test_a_different_engine_call_sequence_or_nonfinite_output_fails():
         0.05,
     )
     assert "all_finite" in {c["name"] for c in rep["checks"] if not c["pass"]}
+
+
+BASE = ["--upstream", "U", "--model-root", "M", "--out", "O"]
+CLI = ["--", "avatar", "--variant", "mini"]
+
+
+def test_a_single_repeat_is_an_argument_error(capsys):
+    args, cli = g.parse_args([*BASE, *CLI])
+    assert args.repeat == 2 and cli == CLI[1:]
+    with pytest.raises(SystemExit) as err:
+        g.parse_args([*BASE, "--repeat", "1", *CLI])
+    assert err.value.code == 2 and "--repeat must be at least 2" in capsys.readouterr().err
+
+
+def test_a_looser_bound_needs_a_reason_and_the_report_carries_it(capsys):
+    with pytest.raises(SystemExit):
+        g.parse_args([*BASE, "--max-rel-l2", "0.25", *CLI])
+    assert "--max-rel-l2-reason" in capsys.readouterr().err
+    args, _ = g.parse_args([*BASE, "--max-rel-l2", "0.25", "--max-rel-l2-reason", "Sage", *CLI])
+    shadow = run_report("rlkernel", consistency=[{"role": "b", "index": 0, "max_rel_l2": 0.09}])
+    ok = {"native": True, "rlkernel": True}
+    rep = g.build_report(
+        [run_report()],
+        [run_report("rlkernel")],
+        shadow,
+        ok,
+        None,
+        args.max_rel_l2,
+        args.max_rel_l2_reason,
+    )
+    bound = rep["attention_distance_bound"]
+    assert rep["pass"] and bound["value"] == 0.25 and bound["reason"] == "Sage"
+    assert not bound["is_default"] and build()["attention_distance_bound"]["is_default"]

@@ -318,6 +318,7 @@ def worker(vt_args: list[str]) -> None:
 
         arm_mod = _load_file("_vs3_arm", HERE.parent / "native_rlkernel_arm.py")
         ops_mod = _load_file("_vs3_ops", REPO / "rl_engine" / "reference" / "vidu_s3" / "ops.py")
+        torch.backends.cuda.matmul.allow_tf32 = False  # the arm states fp32 score and softmax math
         arm_stats = arm_mod.ArmStats()
         arm_patched = arm_mod.install([_dense, _moe], ops_mod.attention, arm_stats, shadow=shadow)
     elif arm != "native":
@@ -427,6 +428,7 @@ def worker(vt_args: list[str]) -> None:
                         "cuda": torch.version.cuda,
                         "gpu": torch.cuda.get_device_name(),
                         "capability": list(cap),
+                        "tf32_matmul": bool(torch.backends.cuda.matmul.allow_tf32),
                         "attention_path": (
                             attention_path(cap)
                             if arm == "native"
