@@ -994,6 +994,92 @@ def test_canonical_cp_dispatches_to_each_wrapped_entry_point(monkeypatch, canoni
     assert data.get_batch()["packed_seq_params"]._rlk_true_lengths == (3,)
 
 
+def test_canonical_cp_wraps_repeated_owner_once(monkeypatch, canonical_checkpoint):
+    from rl_engine.distributed.algorithms import canonical_cp
+
+    core = sys.modules["megatron.core"]
+    monkeypatch.setattr(
+        core, "parallel_state", types.SimpleNamespace(get_context_parallel_world_size=lambda: 2)
+    )
+    model = canonical_checkpoint.model
+    leaf = torch.tensor(2.0, requires_grad=True)
+    batch_calls = []
+
+    def shared_loss():
+        return leaf.square(), 1, {}
+
+    def shared_batch():
+        batch_calls.append(None)
+        return {
+            "packed_seq_params": types.SimpleNamespace(),
+            "unconcat_tokens": [torch.arange(3)],
+        }
+
+    monkeypatch.setattr(model, "loss_function", shared_loss)
+    monkeypatch.setattr(model, "get_batch", shared_batch)
+    patches = []
+
+    def patch_attribute(owner, name, value):
+        patches.append((owner, name))
+        monkeypatch.setattr(owner, name, value, raising=False)
+
+    canonical_cp.install(
+        patch_attribute=patch_attribute,
+        is_active=lambda: True,
+        loss_owners=(model, model),
+        batch_owners=(model, model),
+    )
+
+    assert [pair for pair in patches if pair[0] is model] == [
+        (model, "loss_function"),
+        (model, "get_batch"),
+    ]
+    value, normalizer, metrics = model.loss_function()
+    assert (normalizer, metrics) == (1, {})
+    value.backward()
+    assert leaf.grad.item() == 2.0
+    batch = model.get_batch()
+    assert batch["packed_seq_params"]._rlk_true_lengths == (3,)
+    assert batch_calls == [None]
+
+
+@pytest.mark.parametrize("missing", ["loss_function", "get_batch"])
+def test_canonical_cp_validates_all_owner_attributes_before_patching(
+    monkeypatch, canonical_checkpoint, missing
+):
+    from rl_engine.distributed.algorithms import canonical_cp
+
+    core = sys.modules["megatron.core"]
+    monkeypatch.setattr(
+        core, "parallel_state", types.SimpleNamespace(get_context_parallel_world_size=lambda: 2)
+    )
+    model = canonical_checkpoint.model
+    if missing == "loss_function":
+        broken = types.SimpleNamespace(get_batch=lambda: None)
+        loss_owners = (model, broken)
+        batch_owners = canonical_checkpoint.batch_owners
+    else:
+        broken = types.SimpleNamespace(loss_function=lambda: None)
+        loss_owners = canonical_checkpoint.loss_owners
+        batch_owners = (model, broken)
+    patches = []
+
+    def patch_attribute(owner, name, value):
+        patches.append((owner, name))
+        monkeypatch.setattr(owner, name, value, raising=False)
+
+    with pytest.raises(AttributeError, match=missing):
+        canonical_cp.install(
+            patch_attribute=patch_attribute,
+            is_active=lambda: True,
+            loss_owners=loss_owners,
+            batch_owners=batch_owners,
+        )
+
+    assert patches == []
+    canonical_checkpoint.assert_clean()
+
+
 @pytest.mark.parametrize(
     "kwargs",
     [
@@ -1022,6 +1108,72 @@ def test_canonical_cp_install_requires_explicit_targets(kwargs):
         canonical_cp.install(patch_attribute=patch_attribute, **kwargs)
 
     assert patches == []
+
+
+def test_initialize_from_environment_falls_back_to_vime_canonical_cp_targets(monkeypatch):
+    from rl_engine.integrations.orchestrators.vime import canonical_cp as vime_canonical_cp
+
+    loss_owners = (object(), object())
+    batch_owners = (object(),)
+    calls = []
+
+    def resolve_targets():
+        calls.append("resolve")
+        return loss_owners, batch_owners
+
+    monkeypatch.setattr(vime_canonical_cp, "resolve_targets", resolve_targets)
+    monkeypatch.setenv("RL_KERNEL_CANONICAL_CP_GRAD", "0")
+
+    integration = object()
+    transaction = types.SimpleNamespace(
+        integration=integration,
+        write_initial_readback=False,
+        is_published=lambda: False,
+        patch_attribute=lambda owner, name, value: None,
+        check_owner=lambda: None,
+    )
+
+    class TransactionContext:
+        def __enter__(self):
+            return transaction
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(
+        megatron_runtime, "megatron_installation", lambda tx=None: TransactionContext()
+    )
+    monkeypatch.setattr(
+        megatron_runtime,
+        "_prepare_megatron_integration",
+        lambda plan, attention, ffn, directory, tx: integration,
+    )
+    monkeypatch.setattr(
+        megatron_runtime, "_install_torch_dist_object_compatibility", lambda **kwargs: None
+    )
+    installed = []
+
+    def install(**kwargs):
+        calls.append("install")
+        installed.append(kwargs)
+
+    monkeypatch.setattr(megatron_runtime.canonical_cp, "install", install)
+    plan = IntegrationPlan.from_case_ids(attention="P/P", ffn="P/P", logp="P/P")
+
+    megatron_runtime.initialize_from_environment(plan=plan)
+    assert calls == []
+    assert installed == []
+
+    monkeypatch.setenv("RL_KERNEL_CANONICAL_CP_GRAD", "1")
+    assert megatron_runtime.initialize_from_environment(plan=plan) is integration
+
+    assert calls == ["resolve", "install"]
+    assert transaction.write_initial_readback is True
+    assert len(installed) == 1
+    assert installed[0]["loss_owners"] is loss_owners
+    assert installed[0]["batch_owners"] is batch_owners
+    assert installed[0]["patch_attribute"] is transaction.patch_attribute
+    assert installed[0]["is_active"]() is False
 
 
 def test_miles_canonical_cp_env_fails_closed_without_vime(

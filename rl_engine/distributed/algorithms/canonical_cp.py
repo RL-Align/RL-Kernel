@@ -230,6 +230,24 @@ class CPEmbedding(torch.autograd.Function):
         return None, dw, None, None
 
 
+def _snapshot_owner_attributes(owners: Sequence[Any], attribute: str) -> list[tuple[Any, Any]]:
+    """Deduplicate owners and read required attributes before any patching."""
+    seen: set[int] = set()
+    snapshot: list[tuple[Any, Any]] = []
+    for owner in owners:
+        if id(owner) in seen:
+            continue
+        seen.add(id(owner))
+        missing = object()
+        original = getattr(owner, attribute, missing)
+        if original is missing:
+            raise AttributeError(
+                f"canonical_cp.install() owner {owner!r} is missing attribute {attribute!r}"
+            )
+        snapshot.append((owner, original))
+    return snapshot
+
+
 def install(
     *,
     patch_attribute=setattr,
@@ -249,6 +267,8 @@ def install(
 
     if getattr(GPTModel, "_rlk_cp_parameter_grads", False):
         return
+    loss_entries = _snapshot_owner_attributes(loss_owners, "loss_function")
+    batch_entries = _snapshot_owner_attributes(batch_owners, "get_batch")
     from rl_engine.ops.norm.reproducible import install as install_norm
 
     install_norm(patch_attribute=patch_attribute, is_active=is_active)
@@ -268,8 +288,7 @@ def install(
         return loss_function
 
     loss_wrappers: list[tuple[Any, Any]] = []
-    for owner in loss_owners:
-        original_loss = owner.loss_function
+    for owner, original_loss in loss_entries:
         for original, wrapper in loss_wrappers:
             if original is original_loss:
                 break
@@ -306,8 +325,7 @@ def install(
         return get_batch
 
     batch_wrappers: list[tuple[Any, Any]] = []
-    for owner in batch_owners:
-        original_batch = owner.get_batch
+    for owner, original_batch in batch_entries:
         for original, wrapper in batch_wrappers:
             if original is original_batch:
                 break
