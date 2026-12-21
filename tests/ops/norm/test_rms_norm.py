@@ -349,6 +349,21 @@ def test_cuda_rms_norm_empty_input(shape):
 
 
 @requires_cuda_rmsnorm
+def test_cuda_rms_norm_empty_input_still_checks_dtype():
+    x = torch.empty((0, _HIDDEN), device="cuda", dtype=torch.int32)
+    weight = torch.ones(_HIDDEN, device="cuda")
+    rstd = torch.empty((0,), device="cuda")
+
+    with pytest.raises(RuntimeError, match="not implemented for"):
+        _C.rmsnorm_forward(x, weight, _EPS)
+    with pytest.raises(RuntimeError, match="not implemented for"):
+        _C.rmsnorm_backward_dx(x, x, weight, rstd)
+
+
+@requires_cuda_rmsnorm
+@pytest.mark.skipif(
+    not hasattr(_C, "rmsnorm_backward_dw"), reason="the extension has no rmsnorm_backward_dw"
+)
 def test_cuda_rms_norm_dw_kernel_accepts_empty_input():
     x = torch.empty((0, _HIDDEN), device="cuda", dtype=torch.bfloat16)
     rstd = torch.empty((0,), device="cuda", dtype=torch.float32)
