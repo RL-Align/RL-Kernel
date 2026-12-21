@@ -788,3 +788,15 @@ def _module_identity(module_name: Optional[str]) -> Optional[Mapping[str, Any]]:
 def _fingerprint(value: Any) -> str:
     encoded = json.dumps(_json_value(value), sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+# Public record API shared by the registry and persisted performance data.
+JsonRecord = _JsonRecord
+canonical_fingerprint = _fingerprint
+normalize_device = _normalize_device
+normalize_dtype = _normalize_dtype
+
+
+def freeze_json(value: Any) -> Any:
+    """Freeze the canonical JSON representation so sets survive a round trip as sequences."""
+    return _freeze(_json_value(value))
