@@ -71,6 +71,8 @@ needs an open PR.
 
 Runtime checks ran on one NVIDIA H100 (driver 580.178.04), the hardware row 03 names, and on one
 NVIDIA B200 (driver 580.126.20). Both runs gave the same test counts.
+The gate's failure conditions were added after these two runs; with them it passed again on the
+B200 with the same counts, and has not been rerun on the H100.
 
 ## What rows 38, 39 and 62 should know
 
