@@ -101,7 +101,10 @@ def entry_key(e: dict[str, Any]) -> tuple:
 
 
 def compare_ledgers(a: list[dict[str, Any]], b: list[dict[str, Any]]) -> dict[str, Any]:
-    """Entry-by-entry comparison of two ledgers (lists of ``Entry`` dicts); order = ``a``."""
+    """Entry-by-entry comparison of two ledgers (lists of ``Entry`` dicts); order = ``a``.
+
+    Two empty ledgers are not equal: a run that recorded nothing must not pass.
+    """
     index_b: dict[tuple, dict[str, Any]] = {}
     for e in b:
         key = entry_key(e)
@@ -147,7 +150,7 @@ def compare_ledgers(a: list[dict[str, Any]], b: list[dict[str, Any]]) -> dict[st
         "extra_in_candidate": len(extra),
         "first_drift": first_drift,
         "by_name": {n: {"compared": c, "equal": q} for n, (c, q) in sorted(by_name.items())},
-        "bitwise_equal": first_drift is None and not extra,
+        "bitwise_equal": compared > 0 and first_drift is None and not extra,
     }
 
 
@@ -463,7 +466,7 @@ def run(args: argparse.Namespace, cli_args: list[str]) -> int:
                 "task": task,
                 "variant": _flag(cli_args, "--variant", "pro"),
                 "duration": _flag(cli_args, "--duration", None),
-                "seed": 42,
+                "seed": spawned_seed(cmd),
                 "repeat_index": rep,
                 "repeat": args.repeat,
                 "upstream_code_revision": rev,
@@ -485,14 +488,27 @@ def run(args: argparse.Namespace, cli_args: list[str]) -> int:
         report = summarize_run(sub)
         (sub / "native_report.json").write_text(json.dumps(report, indent=1) + "\n")
     if exit_code == 0 and args.repeat > 1:
-        cmp = compare_runs(run_dir / "rep0", run_dir / f"rep{args.repeat - 1}")
+        cmp = compare_repeats(run_dir, args.repeat)
         (run_dir / "repeat_compare.json").write_text(json.dumps(cmp, indent=1) + "\n")
         print("[native_baseline] repeat bitwise_equal:", cmp["bitwise_equal"], flush=True)
     return exit_code
 
 
+def spawned_seed(cmd: list[str]) -> int | None:
+    """Seed of the command the released CLI builds (that CLI fixes it; it has no seed flag)."""
+    seed = _flag(cmd, "--seed", None)
+    return None if seed is None else int(seed)
+
+
 def _flag(args: list[str], name: str, default):
-    return args[args.index(name) + 1] if name in args else default
+    """Value of ``--name value`` or ``--name=value`` (the last one wins, as in argparse)."""
+    value = default
+    for i, a in enumerate(args):
+        if a == name:
+            value = args[i + 1]
+        elif a.startswith(name + "="):
+            value = a[len(name) + 1 :]
+    return value
 
 
 def _uses_example(cli_args: list[str]) -> bool:
@@ -535,6 +551,24 @@ def compare_runs(a: Path, b: Path) -> dict[str, Any]:
         equal &= cmp["bitwise_equal"]
     result["bitwise_equal"] = equal
     return result
+
+
+def compare_repeats(run_dir: Path, repeat: int) -> dict[str, Any]:
+    """Compare every later repeat with ``rep0``.
+
+    The per-rank detail is that of the first repeat that differs, else of the last one.
+    """
+    if repeat < 2:
+        raise ValueError(f"need at least two repeats to compare, got {repeat}")
+    runs = [compare_runs(run_dir / "rep0", run_dir / f"rep{i}") for i in range(1, repeat)]
+    equal = [c["bitwise_equal"] for c in runs]
+    shown = equal.index(False) if False in equal else len(runs) - 1
+    return {
+        **runs[shown],
+        "detail_of_repeat": shown + 1,
+        "equal_to_rep0": {f"rep{i}": e for i, e in enumerate(equal, 1)},
+        "bitwise_equal": all(equal),
+    }
 
 
 def main() -> int:
