@@ -871,10 +871,18 @@ class TestInstallLifecycle:
         for name in ("vllm", "vllm.distributed"):
             monkeypatch.setitem(sys.modules, name, sys.modules.get(name) or ModuleType(name))
         monkeypatch.setitem(sys.modules, "vllm.distributed.parallel_state", ps)
-        grid = SimpleNamespace(
-            tp=4, tp_rank=tp_rank, cp=1, attention="h3_full", lora_gemm="ieee", tp_collective=None
-        )
-        monkeypatch.setattr(om, "tp_grid_from_group", lambda *a, **k: grid)
+
+        def make_grid(*args, attention="h3_full", lora_gemm="ieee", **kwargs):
+            return SimpleNamespace(
+                tp=4,
+                tp_rank=tp_rank,
+                cp=1,
+                attention=attention,
+                lora_gemm=lora_gemm,
+                tp_collective=None,
+            )
+
+        monkeypatch.setattr(om, "tp_grid_from_group", make_grid)
         monkeypatch.setattr(wk, "_preflight_checkpoint", lambda d: 1)
 
         def load(*args, **kwargs):
@@ -1084,6 +1092,7 @@ class TestInstallLifecycle:
         monkeypatch.setattr(om, "tp_grid_from_group", capture)
         assert len(ext.rlk_h3_install("ckpt", attention=attention)) == 4
         assert seen == {"attention": attention, "lora_gemm": "ieee"}
+        assert ext._rlk_h3.binding.grid.attention == attention  # and the bound model runs it
 
     @pytest.mark.parametrize("lora_gemm", ["ieee", "fast"])
     def test_the_actor_lora_gemm_reaches_the_rollout_grid(self, monkeypatch, lora_gemm):
@@ -1102,6 +1111,7 @@ class TestInstallLifecycle:
         monkeypatch.setattr(om, "tp_grid_from_group", capture)
         assert len(ext.rlk_h3_install("ckpt", lora_gemm=lora_gemm)) == 4
         assert seen == {"attention": "h3_full", "lora_gemm": lora_gemm}
+        assert ext._rlk_h3.binding.grid.lora_gemm == lora_gemm
 
     def test_an_unknown_lora_gemm_is_refused_before_anything_changes(self, monkeypatch):
         ext = self._ext(monkeypatch, [])
