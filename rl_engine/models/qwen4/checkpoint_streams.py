@@ -49,7 +49,7 @@ class CheckpointReloadMixin:
 
     The two streams share _update_weights. Label them at the loader boundary,
     before verl splits buffers and renames parameters. A failed update, an
-    absent reload or another IPC invalidates the observation.
+    absent reload or another update before readback invalidates the observation.
     """
 
     _audit = None
@@ -67,12 +67,15 @@ class CheckpointReloadMixin:
         }
         self._audit_ready = False
 
+    def _clear_checkpoint_audit(self):
+        self._audit_ready = False
+        self._audit = None
+
     def update_weights_from_ipc(self, *args, **kwargs):
         if self._audit is None:
             return super().update_weights_from_ipc(*args, **kwargs)
         if self._audit_ready:
-            self._audit_ready = False
-            self._audit = None
+            self._clear_checkpoint_audit()
             raise RuntimeError("second IPC before checkpoint readback")
         try:
             result = super().update_weights_from_ipc(*args, **kwargs)
@@ -81,7 +84,7 @@ class CheckpointReloadMixin:
             self._audit_ready = True
             return result
         except Exception:
-            self._audit = None
+            self._clear_checkpoint_audit()
             raise
 
     def _load_engram_weights_from_safetensors(self, *args, **kwargs):
@@ -93,6 +96,13 @@ class CheckpointReloadMixin:
 
     def _update_weights(self, weights, peft_config, base_sync_done):
         if self._audit is not None:
+            if self._audit_ready:
+                self._clear_checkpoint_audit()
+                raise RuntimeError("unexpected weight update before checkpoint readback")
+            # Observing an iterator would exhaust it before the receiver runs.
+            if not isinstance(weights, (list, tuple)):
+                self._clear_checkpoint_audit()
+                raise TypeError("checkpoint audit requires a list or tuple of weights")
             if peft_config is not None:
                 raise ValueError("PEFT updates are unsupported")
             role = "ple_stream" if self._reading_ple else "sync"
@@ -103,8 +113,8 @@ class CheckpointReloadMixin:
             weights, peft_config=peft_config, base_sync_done=base_sync_done
         )
 
-    def finish_checkpoint_audit(self):
-        """Call by collective RPC on both TP workers while requests remain paused."""
+    def finish_checkpoint_audit(self, *, fp32_a_log: bool = False):
+        """Call on both paused TP workers with the same post-load A_log profile."""
         if not self._audit_ready:
             raise RuntimeError("no completed checkpoint audit")
         from vllm.distributed import get_tp_group
@@ -112,13 +122,13 @@ class CheckpointReloadMixin:
         from rl_engine.models.qwen4.tp_readback import capture_rollout_tp2
 
         audit = self._audit
-        self._audit_ready = False
-        self._audit = None
+        self._clear_checkpoint_audit()
         rollout = capture_rollout_tp2(
             self.model_runner.get_model(),
             revision=audit["sync"].revision,
             moe_backend="flashinfer_cutlass",
             cpu_group=get_tp_group().cpu_group,
+            fp32_a_log=fp32_a_log,
         )
         return {**{role: capture.to_dict() for role, capture in audit.items()}, "rollout": rollout}
 

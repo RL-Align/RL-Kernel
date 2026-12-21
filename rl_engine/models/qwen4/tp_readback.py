@@ -18,7 +18,10 @@ _EXPERT_SHAPES = {"w13_weight": (256, 512, 2048), "w2_weight": (256, 2048, 256)}
 
 
 def _replica(name, left, right):
-    if not torch.equal(left.contiguous().view(torch.uint8), right.contiguous().view(torch.uint8)):
+    if not torch.equal(
+        left.contiguous().unsqueeze(-1).view(torch.uint8),
+        right.contiguous().unsqueeze(-1).view(torch.uint8),
+    ):
         raise ValueError(f"{name}: divergent TP replicas")
     return left
 
@@ -178,31 +181,38 @@ def _exchange(group, value):
 
 @torch.no_grad()
 def capture_rollout_tp2(
-    model: torch.nn.Module, *, revision: str, moe_backend: str, cpu_group
+    model: torch.nn.Module,
+    *,
+    revision: str,
+    moe_backend: str,
+    cpu_group,
+    fp32_a_log: bool = False,
 ) -> dict | None:
     """All TP ranks enter once after loading. Rank 0 returns the complete capture.
 
     Requires TP=ETP=2, DP=PP=EP=1, BF16, gated unquantized FlashInfer CUTLASS,
     no LoRA, shared-expert fusion, EPLB or quantization. Supply the actual Gloo
-    TP group in the same order as the vLLM workers. This is a blocking audit.
+    TP group in the same order as the vLLM workers. Both ranks must opt in to
+    FP32 storage for post-load GDN A_log vectors. This is a blocking audit.
     """
     if dist.get_world_size(cpu_group) != 2 or dist.get_backend(cpu_group) != "gloo":
         raise ValueError("expected a two-rank TP Gloo group")
     rank = dist.get_rank(cpu_group)
+    # Report any local failure before the next collective so peers stay in sync.
     try:
         if moe_backend != "flashinfer_cutlass":
             raise ValueError("expected flashinfer_cutlass after finish_reload")
+        capture = ck.WeightCapture("rollout", revision=revision, fp32_a_log=fp32_a_log)
         weights, tables = _inventory(model, rank)
         layout = {k: (v.shape, v.dtype) for k, v in weights.items()}
-        local = (revision, layout, tables)
-    except (AttributeError, RuntimeError, ValueError) as exc:
-        local = str(exc)
+        local = ((revision, fp32_a_log, layout), tables)
+    except Exception as exc:
+        local = f"{type(exc).__name__}: {exc}"
     first, second = _exchange(cpu_group, local)
-    if first[:2] != second[:2]:
-        raise ValueError("inconsistent TP revisions, names, shapes or dtypes")
-    capture = ck.WeightCapture("rollout", revision=revision, fp32_a_log=True)
-    for report in (first, second):
-        capture.tensors.update(report[2])
+    if first[0] != second[0]:
+        raise ValueError("inconsistent TP revisions, A_log profiles, names, shapes or dtypes")
+    for _, records in (first, second):
+        capture.tensors.update(records)
     src = dist.get_global_rank(cpu_group, 1)
     for name in sorted(weights):
         # Only the second rank sends, one parameter at a time. Use raw bytes
@@ -215,8 +225,8 @@ def capture_rollout_tp2(
             else:
                 peer = torch.empty(param.shape, dtype=param.dtype, device="cpu")
             raw = peer.unsqueeze(-1).view(torch.uint8)
-        except RuntimeError as exc:
-            error = f"{name}: {exc}"
+        except Exception as exc:
+            error = f"{name}: {type(exc).__name__}: {exc}"
         _exchange(cpu_group, error)
         dist.broadcast(raw, src=src, group=cpu_group)
         error = None
@@ -225,8 +235,8 @@ def capture_rollout_tp2(
                 for key, part in _restore(name, param.detach().cpu(), peer):
                     capture.record(key, part)
                 del part
-            except (RuntimeError, ValueError, IndexError) as exc:
-                error = f"{name}: {exc}"
+            except Exception as exc:
+                error = f"{name}: {type(exc).__name__}: {exc}"
         _exchange(cpu_group, error)
         del raw, peer
     return capture.to_dict() if rank == 0 else None

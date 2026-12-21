@@ -28,6 +28,7 @@ class _Receiver:
         self.model = {}
 
     def _update_weights(self, weights, peft_config, base_sync_done):
+        self.last_batch = weights
         for key, value in weights:
             self.model[key] = value.clone()
 
@@ -35,20 +36,22 @@ class _Receiver:
         self._update_weights([(BUFFER, torch.arange(3))], None, False)
         self._engram_weights_loaded = True
 
-    def update_weights_from_ipc(self, weights, *, reload=True, fail=False):
+    def update_weights_from_ipc(self, weights, *, reload=True, fail=False, widen=False):
         self._update_weights(weights, None, False)
         if reload:
             self._load_engram_weights_from_safetensors()
         if fail:
             raise RuntimeError("finish_reload failed")
-        self.model[NAME] = self.model[NAME].float()
+        if widen:
+            self.model[NAME] = self.model[NAME].float()
 
 
 class _Worker(streams.CheckpointReloadMixin, _Receiver):
     pass
 
 
-def test_export_ipc_and_ple_observed_separately(monkeypatch):
+@pytest.mark.parametrize("widen", [False, True])
+def test_export_ipc_and_ple_observed_separately(monkeypatch, widen):
     monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace())
     monkeypatch.setitem(
         sys.modules,
@@ -56,9 +59,10 @@ def test_export_ipc_and_ple_observed_separately(monkeypatch):
         SimpleNamespace(get_tp_group=lambda: SimpleNamespace(cpu_group="TP")),
     )
 
-    def read(model, *, revision, moe_backend, cpu_group):
+    def read(model, *, revision, moe_backend, cpu_group, fp32_a_log):
         assert cpu_group == "TP" and moe_backend == "flashinfer_cutlass"
-        capture = ck.WeightCapture("rollout", revision=revision, fp32_a_log=True)
+        assert fp32_a_log is widen
+        capture = ck.WeightCapture("rollout", revision=revision, fp32_a_log=fp32_a_log)
         for key, value in model.items():
             capture.record(key, value)
         return capture.to_dict()
@@ -71,21 +75,71 @@ def test_export_ipc_and_ple_observed_separately(monkeypatch):
     assert peft is None and not sync.tensors
     worker = _Worker()
     worker.start_checkpoint_audit(REV)
-    worker.update_weights_from_ipc(list(export))
+    worker.update_weights_from_ipc(list(export), widen=widen)
     weight.zero_()
-    worker.model[NAME].view(torch.int32)[0] ^= 1
-    report = worker.finish_checkpoint_audit()
+    if widen:
+        worker.model[NAME].view(torch.int32)[0] ^= 1
+        report = worker.finish_checkpoint_audit(fp32_a_log=True)
+    else:
+        report = worker.finish_checkpoint_audit()
     second = dict(report, rollout=None)
     result = streams.merge_rollout_workers([report, second], sync=sync.to_dict())
     assert result["ple_stream"]["tensors"].keys() == {BUFFER}
     assert sync.tensors.keys() == {NAME}
     assert sync.tensors[NAME] == ck._tensor_record(torch.arange(32).bfloat16())
-    assert result["rollout"]["tensors"][NAME] != ck._widened_record(torch.arange(32).bfloat16())
+    observed = result["rollout"]["tensors"][NAME]
+    if widen:
+        assert observed != ck._widened_record(torch.arange(32).bfloat16())
+    else:
+        assert observed == sync.tensors[NAME]
     for field, reason in (("sync", "IPC differs"), ("ple_stream", "reload differs")):
         with pytest.raises(ValueError, match=reason):
             streams.merge_rollout_workers(
                 [report, dict(second, **{field: {}})], sync=sync.to_dict()
             )
+    with pytest.raises(RuntimeError, match="no completed"):
+        worker.finish_checkpoint_audit()
+
+
+@pytest.mark.parametrize("batch_type", [list, tuple])
+def test_audit_preserves_receiver_batch(batch_type):
+    worker = _Worker()
+    worker.start_checkpoint_audit(REV)
+    batch = batch_type([(NAME, torch.ones(32).bfloat16())])
+    worker._update_weights(batch, None, False)
+    assert worker.last_batch is batch
+    assert worker._audit["sync"].tensors[NAME] == ck._tensor_record(worker.model[NAME])
+
+
+def test_audit_rejects_iterator_before_consumption():
+    worker = _Worker()
+    worker.start_checkpoint_audit(REV)
+    batch = [(NAME, torch.ones(32).bfloat16())]
+    weights = (pair for pair in batch)
+    with pytest.raises(TypeError, match="list or tuple"):
+        worker.update_weights_from_ipc(weights)
+    assert next(weights) is batch[0]
+    assert not worker.model and worker._audit is None
+    with pytest.raises(RuntimeError, match="no completed"):
+        worker.finish_checkpoint_audit()
+
+
+def test_unaudited_update_passes_iterator_through():
+    worker = _Worker()
+    weights = iter([(NAME, torch.ones(32).bfloat16())])
+    worker._update_weights(weights, None, False)
+    assert worker.last_batch is weights
+    assert NAME in worker.model
+
+
+def test_direct_update_invalidates_completed_audit():
+    worker = _Worker()
+    worker.start_checkpoint_audit(REV)
+    worker.update_weights_from_ipc([(NAME, torch.ones(32).bfloat16())])
+    with pytest.raises(RuntimeError, match="before checkpoint readback"):
+        worker._update_weights([(NAME, torch.zeros(32).bfloat16())], None, False)
+    assert worker.model[NAME].all()
+    assert worker._audit is None
     with pytest.raises(RuntimeError, match="no completed"):
         worker.finish_checkpoint_audit()
 

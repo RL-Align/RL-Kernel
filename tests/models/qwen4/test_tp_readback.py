@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Unpack TP2 parameter views independently of any model loader."""
 
+from contextlib import nullcontext
 from datetime import timedelta
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -87,6 +89,15 @@ def test_padding_and_replicas():
         dict(tp._restore(GDN + "A_log", value, value.float()))
 
 
+def test_strided_singleton_replica_compares_raw_bytes():
+    left = torch.zeros(2, dtype=torch.bfloat16)[::2]
+    right = torch.zeros(3, dtype=torch.bfloat16)[::3]
+    assert tp._replica("norm", left, right) is left
+    right[0] = -0.0
+    with pytest.raises(ValueError, match="divergent TP replicas"):
+        tp._replica("norm", left, right)
+
+
 def _register(module, name, value, *, buffer=False):
     *parts, key = name.split(".")
     for part in parts:
@@ -114,20 +125,34 @@ def _worker(rank, store):
         )
         for name in ck._BUFFERS:
             _register(model, name, torch.arange(3), buffer=True)
-        vec = torch.arange(-16, 16).float()
-        _register(model, GDN + "A_log", vec.chunk(2)[rank])
+        vec = torch.arange(-16, 16).bfloat16()
+        gdn = _register(model, GDN + "A_log", vec.chunk(2)[rank])
         _register(model, GDN + "norm.weight", torch.ones(8).bfloat16())
         _register(model, GDN + "out_proj.weight", torch.full((2, 2), rank, dtype=torch.bfloat16))
 
-        def capture(backend="flashinfer_cutlass"):
+        def capture(backend="flashinfer_cutlass", **kwargs):
             return tp.capture_rollout_tp2(
-                model, revision=REV, moe_backend=backend, cpu_group=dist.group.WORLD
+                model, revision=REV, moe_backend=backend, cpu_group=dist.group.WORLD, **kwargs
             )
 
+        # Each failure originates on one rank. Both must raise and remain in sync.
+        for failing_rank, target, method, error in (
+            (1, tp, "_inventory", TypeError("bad inventory")),
+            (1, gdn.A_log, "detach", TypeError("bad staging")),
+            (0, tp, "_restore", KeyError("bad restore")),
+        ):
+            fault = patch.object(target, method, side_effect=error)
+            with fault if rank == failing_rank else nullcontext():
+                with pytest.raises(ValueError, match=f"TP rank {failing_rank}: .*{error.args[0]}"):
+                    capture()
+        with pytest.raises(ValueError, match="inconsistent TP"):
+            capture(fp32_a_log=bool(rank))
+        with pytest.raises(ValueError, match="expected nonempty torch.float32"):
+            capture(fp32_a_log=True)
         result = capture()
         if rank == 0:
             records = result["tensors"]
-            assert records[GDN + "A_log"] == ck._widened_record(vec.bfloat16())
+            assert records[GDN + "A_log"] == ck._tensor_record(vec)
             assert records[GDN + "out_proj.weight"] == ck._tensor_record(
                 torch.tensor([[0, 0, 1, 1]] * 2).bfloat16()
             )
@@ -135,9 +160,17 @@ def _worker(rank, store):
                 assert records[key] == ck._tensor_record(shard)
         else:
             assert result is None
+        gdn.A_log = nn.Parameter(gdn.A_log.float(), requires_grad=False)
+        with pytest.raises(ValueError, match="expected nonempty torch.bfloat16"):
+            capture()
+        widened = capture(fp32_a_log=True)
+        if rank == 0:
+            assert widened["tensors"][GDN + "A_log"] == ck._widened_record(vec)
+        else:
+            assert widened is None
             model.get_parameter(GDN + "norm.weight").view(torch.int16)[0] ^= 1
         with pytest.raises(ValueError, match="divergent TP"):
-            capture()
+            capture(fp32_a_log=True)
         with pytest.raises(ValueError, match="flashinfer_cutlass"):
             capture("auto" if rank else "flashinfer_cutlass")
         if rank:

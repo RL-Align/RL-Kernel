@@ -441,3 +441,35 @@ def test_widening_never_applies_to_other_weights():
         wide.record(LAYERS + "0.linear_attn.A_log", torch.ones(16))
     with pytest.raises(ValueError, match="float32"):
         wide.record(LAYERS + "0.linear_attn.A_log", torch.ones(32).bfloat16())
+
+
+@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="requires Gloo")
+def test_dtensor_requires_explicit_actor_gather(tmp_path):
+    import torch.distributed as dist
+
+    try:
+        from torch.distributed.tensor import DeviceMesh, DTensor, Partial, Shard
+    except ImportError:
+        pytest.skip("requires the public torch.distributed.tensor API")
+
+    if dist.is_initialized():
+        pytest.skip("requires an isolated process group")
+    dist.init_process_group("gloo", init_method=(tmp_path / "store").as_uri(), rank=0, world_size=1)
+    try:
+        mesh = DeviceMesh("cpu", [0])
+        data = torch.arange(8).reshape(4, 2).bfloat16()
+        shard = DTensor.from_local(data, mesh, [Shard(0)])
+        partial = DTensor.from_local(data, mesh, [Partial()])
+        actor = ck.WeightCapture("actor", revision=REVISION)
+        sync = ck.WeightCapture("sync", revision=REVISION)
+        with pytest.raises(ValueError, match="explicit all-rank actor readback"):
+            actor.record(PROJ, shard)
+        with pytest.raises(ValueError, match="explicit all-rank actor readback"):
+            sync.record(PROJ, shard, gather_actor=True)
+        with pytest.raises(ValueError, match="cannot reduce partial weights"):
+            actor.record(PROJ, partial, gather_actor=True)
+        assert not actor.tensors and not sync.tensors
+        actor.record(PROJ, shard, gather_actor=True)
+        assert actor.tensors[PROJ] == ck._tensor_record(data)
+    finally:
+        dist.destroy_process_group()

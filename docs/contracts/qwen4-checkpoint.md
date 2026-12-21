@@ -128,12 +128,18 @@ audit. Use collective RPC on both rollout workers and wait for each RPC.
    `weights, peft = observe_veomni_export(engine, sync)`. Send this iterator once.
    After exhausting it, save `sync.to_dict()` as `sync.json`. Compare replicas.
 3. Wait for normal IPC, the [separate reload](https://github.com/verl-project/verl/blob/73b8661a77711ab3b125dd40c0fb9dd413dcac18/verl/workers/rollout/vllm/utils/vllm_utils.py#L620-L658)
-   and `finish_reload` to complete. Then call `finish_checkpoint_audit()` on both
-   workers before any other update. Allow time for hashing and Gloo communication.
+   and `finish_reload` to complete. Before any other update, call
+   `finish_checkpoint_audit()` on both workers for strict BF16. For the pinned
+   vLLM build, call `finish_checkpoint_audit(fp32_a_log=True)` on both workers
+   to capture its FP32 GDN vectors. Allow time for hashing and Gloo communication.
 4. On the coordinator, call `merge_rollout_workers(reports, sync=sync_json)`
    with the two RPC responses in TP rank order and the parsed sender capture.
    Save each returned value to `<key>.json`. The merge checks both IPC inputs
    against the actor export and requires identical PLE streams.
+
+During the audit, the receiver's `_update_weights` requires a list or tuple.
+It forwards the original batch unchanged. A single-use iterator or any further
+update between IPC completion and readback invalidates the audit.
 
 The readback hashes 64 complete PLE shards per worker and checks the actual
 vocabulary ranges. It transfers other parameters to TP rank 0 via the TP CPU
@@ -197,12 +203,16 @@ python -m rl_engine.models.qwen4.checkpoint "$SNAPSHOT" "$CAPTURES" --fp32-a-log
 python -m pytest -q -rs tests/models/qwen4/test_{checkpoint,checkpoint_streams,readback,tp_readback}.py
 ```
 
-Omit `--fp32-a-log` for strict BF16 storage. The explicit option requires FP32
+The TP1 and TP2 readers and the CLI default to strict BF16. For exact widening,
+pass `fp32_a_log=True` at capture time (including on both ranks if calling
+`capture_rollout_tp2` directly) and `--fp32-a-log` at comparison time.
+The explicit option requires FP32
 storage for exactly 30 post-load GDN vectors. The expected 32-bit word is the
 source BF16 word shifted left by 16. The checker hashes the actual FP32 bytes.
 Actor and sync stay BF16. It reports the canonical `weight_sha256` and separate
 `rollout_sha256` over the restored logical records with their observed dtypes.
-This follows the [integration owner's recommendation](https://github.com/RL-Align/RL-Kernel/issues/923#issuecomment-7806899916).
+The [integration owner](https://github.com/RL-Align/RL-Kernel/issues/923#issuecomment-7806899916)
+recommended this exception and the [maintainer accepted it for these 30 vectors](https://github.com/RL-Align/RL-Kernel/pull/1278#pullrequestreview-6431543232).
 Report the chosen profile and count of widened vectors alongside the result.
 
 The checker verifies QW4-01 metadata, the exact index and the 1,102 text
@@ -229,8 +239,8 @@ The [vLLM GDN layer](https://github.com/vllm-project/vllm/blob/5a7d9370292783505
 allocates `A_log` in FP32 by default. Its
 [fused decoder](https://github.com/vllm-project/vllm/blob/5a7d9370292783505a50a55129d5b96f6ff933fc/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py#L1294-L1317)
 checks for FP32. A post-load readback from this path will fail the strict
-BF16 contract. Casting it back to BF16 would hide low-bit errors. Keep any
-exact-widening experiment separate from the strict result.
+BF16 contract. Casting it back to BF16 would hide low-bit errors. Report the
+exact-widening result separately from the strict result.
 
 - [VeOmni checkpoint conversion](https://github.com/ByteDance-Seed/VeOmni/blob/3336c403bc86e68927bbc1259571402333e0facb/veomni/models/transformers/qwen4_exp/checkpoint_tensor_converter.py#L75-L129)
   and [expert export and frozen skip](https://github.com/ByteDance-Seed/VeOmni/blob/3336c403bc86e68927bbc1259571402333e0facb/veomni/models/checkpoint/convert.py#L410-L501)
