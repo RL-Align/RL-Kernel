@@ -108,11 +108,31 @@ def _rope_apply(x: Tensor, cos: Tensor, sin: Tensor, sin_sign: float) -> Tensor:
 
 
 def _supports_cuda_rope(device: torch.device) -> bool:
-    """CUDA RoPE kernel is a plain elementwise kernel, valid on SM90/SM100/SM120."""
+    """CUDA RoPE kernel is validated on SM90 and SM120."""
     try:
-        return torch.cuda.get_device_capability(device)[0] in (9, 10, 12)
+        return torch.cuda.get_device_capability(device)[0] in (9, 12)
     except Exception:
         return False
+
+
+def _probe_rope_kernel_runnable() -> None:
+    """One-time launch probe at construction.
+
+    The extension can expose ``rope_apply_sm90`` yet contain only another arch's
+    cubin (e.g. an ``sm_90`` build loaded on ``sm_120``). Raising here makes the
+    registry's constructor fallback select Triton/native instead of failing on the
+    first real forward (see #1083 WS0 for the shared generalization).
+    """
+    if not torch.cuda.is_available():
+        return
+    try:
+        x = torch.zeros((1, 2), dtype=torch.bfloat16, device="cuda")
+        cos = torch.zeros((1, 1), dtype=torch.float32, device="cuda")
+        sin = torch.zeros((1, 1), dtype=torch.float32, device="cuda")
+        _C.rope_apply_sm90(x, cos, sin, 1.0)
+        torch.cuda.synchronize()
+    except Exception as exc:  # e.g. cudaErrorNoKernelImageForDevice
+        raise RuntimeError(f"rope_apply_sm90 kernel is not runnable on this device: {exc}") from exc
 
 
 class RoPESM90Op:
@@ -135,6 +155,15 @@ class RoPESM90Op:
                 "Rebuild the CUDA extension for the target arch "
                 "(e.g. TORCH_CUDA_ARCH_LIST=12.0 on RTX 5090 / SM120)."
             )
+        if not torch.cuda.is_available():
+            raise RuntimeError("RoPESM90Op requires CUDA")
+        current = torch.device("cuda", torch.cuda.current_device())
+        if not _supports_cuda_rope(current):
+            raise RuntimeError(
+                "RoPESM90Op requires SM90 or SM120 CUDA; "
+                f"got compute capability {torch.cuda.get_device_capability(current)}"
+            )
+        _probe_rope_kernel_runnable()
         logger.info("Successfully linked to precompiled _C.rope_apply_sm90 kernel.")
 
     def __call__(self, x: Tensor, positions: Tensor, *, theta: float = 1_000_000.0) -> Tensor:

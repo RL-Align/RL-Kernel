@@ -295,9 +295,9 @@ class TestCandidateRoPELayouts:
         try:
             from rl_engine.backends.cuda.rope.rope import RoPESM90Op
 
-            # The CUDA rotate-half kernel is arch-agnostic (SM90/SM100/SM120); add
+            # The CUDA rotate-half kernel is arch-agnostic (SM90/SM120); add
             # the candidate whenever the active device can actually launch it.
-            if torch.cuda.get_device_capability(0)[0] in (9, 10, 12):
+            if torch.cuda.get_device_capability(0)[0] in (9, 12):
                 ops.append(("cuda-sm90", RoPESM90Op()))
         except RuntimeError:
             pass
@@ -453,3 +453,33 @@ class TestRoPEAscend:
         out = self._op()(x, positions)
         assert out.shape == x.shape
         assert out.dtype == x.dtype
+
+
+def test_rope_probe_raises_on_incompatible_image(monkeypatch):
+    """Constructor probes a real launch, so a wrong-arch / symbol-only image
+    raises at construction (registry then falls back to Triton/native) instead of
+    on the first forward."""
+    from rl_engine.backends.cuda.rope import rope as rope_mod
+
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    if not (rope_mod._EXT_AVAILABLE and hasattr(rope_mod._C, "rope_apply_sm90")):
+        pytest.skip("rope_apply_sm90 not compiled")
+
+    class _FakeC:
+        @staticmethod
+        def rope_apply_sm90(*args, **kwargs):
+            raise RuntimeError("no kernel image is available for execution on the device")
+
+    monkeypatch.setattr(rope_mod, "_C", _FakeC())
+    monkeypatch.setattr(rope_mod.torch.cuda, "synchronize", lambda *a, **k: None)
+
+    with pytest.raises(RuntimeError, match="not runnable on this device"):
+        rope_mod.RoPESM90Op()
+
+    from rl_engine.runtime.registry import KernelRegistry
+
+    op = KernelRegistry().get_op("rope", device="cuda")
+    assert (
+        "SM90" not in type(op).__name__
+    ), f"should fall back to Triton/native, got {type(op).__name__}"
