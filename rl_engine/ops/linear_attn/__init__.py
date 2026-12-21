@@ -216,9 +216,12 @@ def gated_delta_rule_decode_(
 
     It launches the recurrence's own kernel (one binary for prefill and
     decode). Validation is host-only (shapes, dtypes, devices), so the call can
-    be captured in a CUDA graph. Slot range and distinctness are the caller's
-    precondition, as in vLLM's decode; ``check_indices=True`` checks them at
-    the cost of a device sync. Forward only.
+    be captured in a CUDA graph (call it once at this ``B`` before capturing).
+    BF16 ``A_log``/``dt_bias`` are widened on every call, not cached, so weight
+    updates are seen; pass FP32 to avoid that small copy. Slot range and
+    distinctness are the caller's precondition, as in vLLM's decode;
+    ``check_indices=True`` checks them at the cost of a device sync. Forward
+    only.
     """
     if not isinstance(contract, GDNContract):
         raise ValueError("contract must be a GDNContract")

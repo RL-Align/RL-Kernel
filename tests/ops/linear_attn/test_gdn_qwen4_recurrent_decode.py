@@ -12,6 +12,7 @@ placement, and under CUDA-graph replay. Slots it does not name stay unchanged.
 import pytest
 import torch
 
+from rl_engine.backends.shared.triton.linear_attn import gated_delta_rule
 from rl_engine.contracts.operators.gdn import GDNContract
 from rl_engine.ops.linear_attn import gated_delta_rule_decode_, gated_delta_rule_recurrent
 
@@ -130,9 +131,10 @@ def test_decode_bits_do_not_depend_on_batch_or_slot(state_dtype):
 
 
 @pytest.mark.parametrize("state_dtype", STATE_DTYPES)
-def test_cuda_graph_replay_equals_eager_chain(state_dtype):
+@pytest.mark.parametrize("param_dtype", [torch.float32, torch.bfloat16])
+def test_cuda_graph_replay_equals_eager_chain(state_dtype, param_dtype):
     batch, steps = 8, 5
-    params = _params(11)
+    params = _params(11, param_dtype)
     bank = _bank(batch + 2, state_dtype, seed=12)
     slots = torch.arange(batch, device=DEV).flip(0)
     feeds = [_inputs(batch, seed=100 + s) for s in range(steps)]
@@ -156,6 +158,33 @@ def test_cuda_graph_replay_equals_eager_chain(state_dtype):
         graph.replay()
         assert _same(out[:, 0], want)
     assert _same(graph_bank, eager_bank)
+
+
+def test_cuda_graph_survives_offset_cache_growth(monkeypatch):
+    """A graph holds the offsets' raw pointer: growing the cache must not free them."""
+    monkeypatch.setattr(gated_delta_rule, "_DECODE_OFFSETS", {})
+    batch = 8
+    params, feed = _params(21), _inputs(batch, seed=22)
+    bank = _bank(batch, torch.float32, seed=23)
+    slots = torch.arange(batch, device=DEV)
+    out = torch.empty(batch, HV, V, dtype=torch.bfloat16, device=DEV)
+    want_bank = bank.clone()
+    want = _decode(*feed, params, want_bank, slots).clone()
+    live = bank.clone()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        _decode(*feed, params, live, slots, out=out)
+    old = gated_delta_rule._decode_offsets(batch, bank.device).data_ptr()
+    grown = gated_delta_rule._decode_offsets(4096, bank.device)
+    assert grown.tolist() == list(range(4097))
+    # Take any freed block of the old buffer's size; zero offsets mean no tokens.
+    reuse = [torch.zeros(1024, dtype=torch.int64, device=DEV) for _ in range(64)]
+    assert old not in {t.data_ptr() for t in reuse}
+    live.copy_(bank)
+    out.zero_()
+    graph.replay()
+    assert _same(out, want)
+    assert _same(live, want_bank)
 
 
 def _strided(slots):

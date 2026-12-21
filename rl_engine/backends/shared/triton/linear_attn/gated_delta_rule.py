@@ -205,17 +205,21 @@ def launch_gated_delta_rule_recurrent(
     return out, new_state
 
 
-_DECODE_OFFSETS: dict[torch.device, torch.Tensor] = {}
+_DECODE_OFFSETS: dict[torch.device, list[torch.Tensor]] = {}
 
 
 def _decode_offsets(sequences: int, device: torch.device) -> torch.Tensor:
-    """``arange(sequences + 1)`` int64 on ``device``, from a cache grown in powers of two."""
-    cached = _DECODE_OFFSETS.get(device)
-    if cached is None or cached.numel() <= sequences:
+    """``arange(sequences + 1)`` int64 on ``device``, from a cache grown in powers of two.
+
+    A captured CUDA graph keeps only the raw pointer, so an outgrown buffer is
+    never freed. Sizes at least double: all of them together stay below twice
+    the largest.
+    """
+    buffers = _DECODE_OFFSETS.setdefault(device, [])
+    if not buffers or buffers[-1].numel() <= sequences:
         size = triton.next_power_of_2(sequences + 1)
-        cached = torch.arange(max(size, 1024), dtype=torch.int64, device=device)
-        _DECODE_OFFSETS[device] = cached
-    return cached[: sequences + 1]
+        buffers.append(torch.arange(max(size, 1024), dtype=torch.int64, device=device))
+    return buffers[-1][: sequences + 1]
 
 
 def launch_gated_delta_rule_decode_(
