@@ -150,6 +150,9 @@ void gdn_gates_l2norm_cuda(
     if (tokens == 0) {
         return;
     }
+#if !defined(USE_ROCM)
+    const c10::cuda::CUDAGuard device_guard(mixed_qkv.device());
+#endif
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     const int warps_per_block = 8;
     const int64_t rows = tokens * heads * 2;
@@ -167,6 +170,9 @@ void gdn_gates_l2norm_cuda(
             static_cast<float>(scale),
             normalize
         );
+#if !defined(USE_ROCM)
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+#endif
         const int64_t n = a.numel();
         const unsigned gate_grid = static_cast<unsigned>((n + 255) / 256);
         AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, A_log.scalar_type(), "gdn_gates_params", [&] {
@@ -181,6 +187,9 @@ void gdn_gates_l2norm_cuda(
                 n,
                 static_cast<int>(a.size(1))
             );
+#if !defined(USE_ROCM)
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+#endif
         });
     });
 }

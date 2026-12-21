@@ -17,14 +17,11 @@ import torch
 
 from rl_engine.backends.cuda.linear_attn.gates_l2norm import gdn_gates_l2norm_cuda
 from rl_engine.backends.extension import _C, _EXT_AVAILABLE
+from rl_engine.backends.shared.triton.linear_attn.gates_l2norm import (
+    _TRITON_AVAILABLE as _HAS_TRITON,
+)
+from rl_engine.backends.shared.triton.linear_attn.gates_l2norm import gdn_gates_l2norm_triton
 from rl_engine.reference.linear_attn.gated_delta_rule import _l2_normalize, _softplus
-
-try:
-    from rl_engine.backends.shared.triton.linear_attn.gates_l2norm import gdn_gates_l2norm_triton
-
-    _HAS_TRITON = True
-except ImportError:  # pragma: no cover - Triton is optional
-    _HAS_TRITON = False
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
@@ -204,6 +201,25 @@ def test_triton_is_within_fp32_roundoff_of_the_spec():
             [(_bits(x) == _bits(y)).flatten() for x, y in zip(got, cuda, strict=True)]
         )
         print(f"[gates-triton-vs-cuda] bits_equal={equal.float().mean().item():.5f}")
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_triton_l2_norm_follows_the_declared_fold_bit_for_bit(dtype):
+    reason = _family_skip("triton")
+    if reason:
+        pytest.skip(reason)
+    args = _inputs(130, dtype)
+    got, want = _op("triton", *args), _spec(*args)
+    assert _same(got[0], want[0]) and _same(got[1], want[1])
+
+
+def test_zero_heads_and_a_host_dt_bias_are_rejected(family):
+    qkv, a, b, A, dt = _inputs(4)
+    fn = gdn_gates_l2norm_cuda if family == "cuda" else gdn_gates_l2norm_triton
+    with pytest.raises(ValueError, match="positive"):
+        fn(qkv, a, b, A, dt, num_k_heads=0, head_dim=K, scale=SCALE)
+    with pytest.raises(ValueError, match="dt_bias"):
+        _op(family, qkv, a, b, A, dt.cpu())
 
 
 def test_difference_from_the_cpu_reference_is_reported():
