@@ -3,7 +3,6 @@
 
 #include <torch/extension.h>
 #include <cuda_bf16.h>
-#include <limits>
 
 // Fused LogP Declarations
 torch::Tensor fused_logp_forward(torch::Tensor logits, torch::Tensor token_ids);
@@ -308,8 +307,6 @@ std::vector<torch::Tensor> rmsnorm_forward(
   TORCH_CHECK(x.dim() == 2, "x must be 2D [T, H]");
   TORCH_CHECK(weight.dim() == 1, "weight must be 1D [H]");
   TORCH_CHECK(x.size(1) == weight.size(0), "x.size(1) must equal weight.size(0)");
-  TORCH_CHECK(x.numel() <= std::numeric_limits<int>::max(),
-              "x must have at most INT_MAX elements (32-bit row offsets)");
 
   auto T = x.size(0);
   auto y = torch::empty_like(x);

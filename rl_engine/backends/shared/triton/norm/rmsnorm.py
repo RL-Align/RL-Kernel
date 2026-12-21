@@ -25,18 +25,20 @@ if _TRITON_AVAILABLE:
         BLOCK_H: tl.constexpr,
     ):
         row = tl.program_id(0)
+        # 64-bit: row * H passes INT_MAX at about 400k rows of hidden 5376.
+        base = row.to(tl.int64) * H
         offs = tl.arange(0, BLOCK_H)
         mask = offs < H
 
-        x = tl.load(X + row * H + offs, mask=mask, other=0.0).to(tl.float32)
+        x = tl.load(X + base + offs, mask=mask, other=0.0).to(tl.float32)
         w = tl.load(W + offs, mask=mask, other=0.0).to(tl.float32)
 
         ss = tl.sum(x * x, axis=0)
         # "/" compiles to div.full.f32 on NVIDIA, which is not correctly rounded.
-        rstd = tl.rsqrt(tl.div_rn(ss, H) + EPS)
+        rstd = tl.rsqrt(tl.div_rn(ss, float(H)) + EPS)
         y = x * rstd * w
 
-        tl.store(Y + row * H + offs, y, mask=mask)
+        tl.store(Y + base + offs, y, mask=mask)
         tl.store(RSTD + row, rstd)
 
     @triton.jit
@@ -52,11 +54,12 @@ if _TRITON_AVAILABLE:
         BLOCK_H: tl.constexpr,
     ):
         row = tl.program_id(0)
+        base = row.to(tl.int64) * H
         offs = tl.arange(0, BLOCK_H)
         mask = offs < H
 
-        dy = tl.load(DY + row * H + offs, mask=mask, other=0.0).to(tl.float32)
-        x = tl.load(X + row * H + offs, mask=mask, other=0.0).to(tl.float32)
+        dy = tl.load(DY + base + offs, mask=mask, other=0.0).to(tl.float32)
+        x = tl.load(X + base + offs, mask=mask, other=0.0).to(tl.float32)
         w = tl.load(W + offs, mask=mask, other=0.0).to(tl.float32)
         rstd = tl.load(RSTD + row).to(tl.float32)
 
@@ -66,8 +69,8 @@ if _TRITON_AVAILABLE:
 
         pdw = dy * x * rstd
 
-        tl.store(DX + row * H + offs, dx, mask=mask)
-        tl.store(PARTIAL_DW + row * H + offs, pdw, mask=mask)
+        tl.store(DX + base + offs, dx, mask=mask)
+        tl.store(PARTIAL_DW + base + offs, pdw, mask=mask)
 
 
 def _require_triton():
@@ -75,27 +78,37 @@ def _require_triton():
         raise RuntimeError("Triton is not available for RMSNorm")
 
 
-def rmsnorm_triton_forward_with_rstd(x, weight, eps: float = 1e-6):
+def _check_inputs(x, weight):
+    """Validate ``x [rows, hidden]`` and ``weight [hidden]``; return them contiguous.
+
+    The kernels index every tensor as dense row-major, so each entry point goes through here.
+    """
     _require_triton()
     assert x.device.type in ("cuda", "hip", "xpu", "musa")
     assert weight.device.type in ("cuda", "hip", "xpu", "musa")
     assert x.dim() == 2 and weight.dim() == 1
-    rows, hidden = x.shape
-    assert weight.numel() == hidden
-    if x.numel() > 2**31 - 1:
-        raise RuntimeError("x must have at most INT_MAX elements (32-bit row offsets)")
+    assert weight.numel() == x.shape[1]
+    assert triton.next_power_of_2(x.shape[1]) <= 131072, "H too large for this simple Triton kernel"
+    return x.contiguous(), weight.contiguous()
 
+
+def rmsnorm_triton_forward_with_rstd(x, weight, eps: float = 1e-6):
+    x, weight = _check_inputs(x, weight)
+    rows, hidden = x.shape
     output = torch.empty_like(x)
     rstd = torch.empty((rows,), device=x.device, dtype=torch.float32)
     block_hidden = triton.next_power_of_2(hidden)
-    assert block_hidden <= 131072, "H too large for this simple Triton kernel"
     _rmsnorm_fwd_kernel[(rows,)](x, weight, output, rstd, rows, hidden, eps, BLOCK_H=block_hidden)
     return output, rstd
 
 
 def rmsnorm_triton_backward_rows(grad_out, x, weight, rstd):
-    _require_triton()
+    x, weight = _check_inputs(x, weight)
     rows, hidden = x.shape
+    assert grad_out.shape == x.shape and rstd.shape == (rows,)
+    # Autograd may pass a strided or expanded gradient (y.sum().backward() gives stride 0).
+    grad_out = grad_out.contiguous()
+    rstd = rstd.contiguous()
     dx = torch.empty_like(x)
     partial_dw = torch.empty((rows, hidden), device=x.device, dtype=torch.float32)
     block_hidden = triton.next_power_of_2(hidden)
@@ -116,12 +129,6 @@ def rmsnorm_triton_backward_rows(grad_out, x, weight, rstd):
 class RMSNormTriton(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weight, eps: float = 1e-6):
-        assert x.device.type in ("cuda", "hip", "xpu", "musa")
-        assert weight.device.type in ("cuda", "hip", "xpu", "musa")
-        assert x.dim() == 2 and weight.dim() == 1
-        T, H = x.shape
-        assert weight.numel() == H
-
         y, rstd = rmsnorm_triton_forward_with_rstd(x, weight, eps)
         ctx.save_for_backward(x, weight, rstd)
         return y
@@ -129,7 +136,7 @@ class RMSNormTriton(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out):
         x, weight, rstd = ctx.saved_tensors
-        dx, partial_dw = rmsnorm_triton_backward_rows(grad_out.contiguous(), x, weight, rstd)
+        dx, partial_dw = rmsnorm_triton_backward_rows(grad_out, x, weight, rstd)
         dw = reduce_rows_fp32(partial_dw)
         record_backward(
             "rms_norm",

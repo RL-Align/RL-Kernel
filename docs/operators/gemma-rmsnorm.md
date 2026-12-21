@@ -112,8 +112,8 @@ differs. HF itself moves about as many between CPU and CUDA.
 `torch.pow(v, -0.5)`, which HF uses, agrees bit for bit with `torch.rsqrt(v)` on CPU and
 on CUDA.
 
-One call takes at most `INT_MAX` elements, 399,457 rows at `hidden = 5376`, because both
-GPU kernels compute row offsets in int32. A larger input is rejected before launch.
+Both GPU kernels compute row offsets in int64. In int32, `row * hidden` overflows past
+399,457 rows at `hidden = 5376`.
 
 ## Accuracy and Invariance
 

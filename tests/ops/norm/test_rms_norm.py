@@ -10,6 +10,8 @@ from rl_engine.backends.shared.triton.norm.rmsnorm import (
     _TRITON_AVAILABLE,
     RMSNormTritonOp,
     rmsnorm_triton,
+    rmsnorm_triton_backward_rows,
+    rmsnorm_triton_forward_with_rstd,
 )
 from rl_engine.platforms.device import device_ctx
 from rl_engine.reference.norm.rms_norm import NativeRMSNormOp
@@ -356,7 +358,28 @@ def test_cuda_triton_rms_norm_backward_accepts_noncontiguous_grad(impl, layout):
         return torch.autograd.grad(fn(x, weight, eps=_EPS), (x, weight), grad_out)
 
     for actual, expected in zip(grads(dy), grads(dy.contiguous()), strict=True):
-        assert torch.equal(actual, expected)
+        # Raw bytes, so a flipped sign of zero also counts.
+        assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+
+
+@requires_cuda
+def test_triton_rms_norm_helpers_accept_noncontiguous_inputs():
+    # The canonical RMSNorm path calls these helpers directly, without RMSNormTriton.
+    torch.manual_seed(0)
+    x = torch.randn(_HIDDEN, 8, device="cuda", dtype=torch.bfloat16).t()
+    weight = torch.randn(2 * _HIDDEN, device="cuda", dtype=torch.bfloat16)[::2]
+    dy = torch.ones((), device="cuda", dtype=torch.bfloat16).expand(8, _HIDDEN)
+    assert not (x.is_contiguous() or weight.is_contiguous() or dy.is_contiguous())
+
+    def run(x, weight, dy):
+        y, rstd = rmsnorm_triton_forward_with_rstd(x, weight, _EPS)
+        return (y, rstd, *rmsnorm_triton_backward_rows(dy, x, weight, rstd))
+
+    actual = run(x, weight, dy)
+    expected = run(x.contiguous(), weight.contiguous(), dy.contiguous())
+    for got, want in zip(actual, expected, strict=True):
+        assert got.is_contiguous()
+        assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
 
 
 @requires_cuda
