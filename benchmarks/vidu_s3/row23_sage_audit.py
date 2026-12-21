@@ -39,6 +39,7 @@ os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
 import argparse  # noqa: E402
+import ast  # noqa: E402
 import json  # noqa: E402
 import pathlib  # noqa: E402
 import traceback  # noqa: E402
@@ -73,6 +74,28 @@ def rel(a: torch.Tensor, exact: torch.Tensor) -> float:
 # ----------------------------------------------------------------------------- pin
 
 
+def one_sequence_per_call(source: str) -> bool:
+    """True if every attention call in ``source`` adds the batch axis itself (``q[None]``)."""
+    calls = [
+        n
+        for n in ast.walk(ast.parse(source))
+        if isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Name)
+        and n.func.id in ("sage_attention", "flash_attn_func")
+    ]
+
+    def adds_batch_axis(arg: ast.expr) -> bool:
+        return (
+            isinstance(arg, ast.Subscript)
+            and isinstance(arg.slice, ast.Constant)
+            and arg.slice.value is None
+        )
+
+    return bool(calls) and all(
+        len(c.args) == 3 and all(adds_batch_axis(a) for a in c.args) for c in calls
+    )
+
+
 def pin_section(gate: Gate, upstream: str | None) -> dict[str, Any]:
     info: dict[str, Any] = {}
     try:
@@ -83,7 +106,8 @@ def pin_section(gate: Gate, upstream: str | None) -> dict[str, Any]:
         "pin.sageattention_2_2_0", info["sageattention"] == "2.2.0", got=info["sageattention"]
     )
     if upstream:
-        text = (pathlib.Path(upstream) / "engine/transformer/modules/attention.py").read_text()
+        modules = pathlib.Path(upstream) / "engine/transformer/modules"
+        text = (modules / "attention.py").read_text()
         checks = {
             "sm90_per_thread": bool(
                 re.search(
@@ -96,7 +120,11 @@ def pin_section(gate: Gate, upstream: str | None) -> dict[str, Any]:
             "sm89_per_thread": 'granularity = "per_thread" if capability == (8, 9)' in text,
             "sm12x_per_warp": '"per_warp"' in text and "(12, 0), (12, 1)" in text,
             "sm10x_flash": "capability in ((10, 0), (10, 3))" in text and "flash_attn_func" in text,
-            "batch_one_per_call": True,
+            # backbone blocks only: the refiner passes its own batch axis (HND layout)
+            "batch_one_per_call": all(
+                one_sequence_per_call((modules / name).read_text())
+                for name in ("dense.py", "moe.py")
+            ),
         }
         for k, ok in checks.items():
             gate.flag(f"pin.dispatch.{k}", ok)

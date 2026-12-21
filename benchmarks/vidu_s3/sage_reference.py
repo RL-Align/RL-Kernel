@@ -98,9 +98,13 @@ def quant_k_per_thread(k: Tensor) -> tuple[Tensor, Tensor]:
 
 
 def quant_v_per_channel(v: Tensor) -> tuple[Tensor, Tensor]:
-    """FP8 (e4m3) V codes ``[B, L, H, D]`` and per-channel scales ``[B, H, D]``."""
+    """FP8 (e4m3) V codes ``[B, L, H, D]`` and per-channel scales ``[B, H, D]``.
+
+    An all-zero channel keeps its zero scale and gets zero codes instead of ``0 / 0``.
+    """
     scale = v.float().abs().amax(dim=1) / FP8_MAX  # [B, H, D]
-    codes = (v.float() / scale[:, None]).to(torch.float8_e4m3fn)
+    divisor = torch.where(scale == 0, torch.ones_like(scale), scale)
+    codes = (v.float() / divisor[:, None]).to(torch.float8_e4m3fn)
     return codes, scale
 
 
