@@ -1,13 +1,13 @@
-"""Charts for the Vidu S3 WS2 PRs (RFC #1015 rows 34-36), from the gate JSON.
+"""Charts for the Vidu S3 strict TP block (RFC #1015 rows 34, 35), from the gate JSON.
 
 Usage::
 
     python benchmarks/distributed/plot_vidu_s3_ws2.py \
-        --fwd ws2.json --grad ws2-grad.json --out-dir charts/
+        --fwd ws2.json --out-dir charts/
 
-``--fwd`` is a ``vidu_s3_ws2_matrix.py`` run with layers 0 and 1; ``--grad``
-is a run with ``--layers 1 --golden`` (gradient cells). One file may serve
-both. Times are the slowest rank of each cell.
+``--fwd`` is a ``vidu_s3_ws2_matrix.py`` run with layers 0 and 1. Times are the
+slowest rank of each cell. A chart that says "bitwise" is only drawn when the
+cells are equal on every rank; a missing cell is an error.
 """
 
 from __future__ import annotations
@@ -41,12 +41,21 @@ def load(path: Path) -> dict[str, Any]:
     doc = json.loads(path.read_text())
     slowest: dict[tuple[str, int], float] = defaultdict(float)
     first: dict[tuple[str, int], dict[str, Any]] = {}
+    equal: dict[tuple[str, int], bool] = {}
     for cell in doc["cells"]:
         key = (cell["cell"], cell.get("layer", -1))
         if "ms" in cell:
             slowest[key] = max(slowest[key], float(cell["ms"]))
         first.setdefault(key, cell)
-    return {"doc": doc, "ms": slowest, "cell": first}
+        equal[key] = equal.get(key, True) and cell.get("equal") is True
+    return {"doc": doc, "ms": dict(slowest), "cell": first, "equal": equal}
+
+
+def require_bitwise(run: dict[str, Any], keys: list[tuple[str, int]]) -> None:
+    """Refuse to draw a "bitwise" chart from cells that differ (or are skipped) on any rank."""
+    bad = [key for key in keys if not run["equal"][key]]
+    if bad:
+        raise ValueError(f"cells not bitwise equal on every rank: {bad}")
 
 
 def _style(ax: Any) -> None:
@@ -86,11 +95,11 @@ def _bars(ax: Any, xs: list[int], series: list[tuple[str, str, list[float]]], fm
 def accuracy_tp(fwd: dict[str, Any], out: Path) -> None:
     """Share of a_proj outputs that differ from TP1: released recipe vs strict."""
     xs = [2, 4, 8]
-    released, strict = [], []
+    require_bitwise(fwd, [(f"block-tp{n}", 1) for n in xs])
+    released, strict = [], [0.0] * len(xs)
     for n in xs:
         row = _rows(fwd["cell"][(f"released-row-tp{n}", 1)])[0]
         released.append(100.0 * row.get("mismatch", 0) / row.get("numel", 1))
-        strict.append(0.0 if fwd["cell"][(f"block-tp{n}", 1)]["equal"] else float("nan"))
     fig, ax = plt.subplots(figsize=(6.4, 3.6))
     fig.subplots_adjust(top=0.78, left=0.1, right=0.97, bottom=0.12)
     _bars(
@@ -150,111 +159,15 @@ def latency_tp(fwd: dict[str, Any], out: Path) -> None:
     plt.close(fig)
 
 
-def grad_error(grad: dict[str, Any], out: Path) -> None:
-    """Strict backward vs torch autograd of the golden MoE (relative L2)."""
-    rows = {r["name"]: r for r in _rows(grad["cell"][("strict-grad-vs-autograd", 1)])}
-    names = ["x", "fc1", "fc2", "proj", "gate"]
-    values = [rows[f"rel_{n}"]["rel"] for n in names]
-    fig, ax = plt.subplots(figsize=(6.4, 3.6))
-    fig.subplots_adjust(top=0.78, left=0.12, right=0.97, bottom=0.12)
-    ax.bar(range(len(names)), values, 0.5, color=SERIES_1, edgecolor="white", linewidth=1)
-    for x, v in enumerate(values):
-        ax.annotate(
-            f"{v:.1e}",
-            (x, v),
-            xytext=(0, 3),
-            textcoords="offset points",
-            ha="center",
-            fontsize=8,
-            color=TEXT,
-        )
-    bf16 = 2.0**-8
-    ax.axhline(bf16, color=TEXT_2, linewidth=1, linestyle=(0, (4, 3)))
-    ax.text(
-        len(names) - 0.5,
-        bf16,
-        "BF16 unit roundoff 2^-8",
-        ha="right",
-        va="bottom",
-        fontsize=8,
-        color=TEXT_2,
-        backgroundcolor="white",
-    )
-    ax.set_xticks(range(len(names)), [f"grad {n}" for n in names])
-    ax.set_ylabel("Relative L2 error", fontsize=9, color=TEXT_2)
-    ax.set_ylim(0, 4.6e-3)
-    _style(ax)
-    _title(
-        fig,
-        "Strict MoE backward vs torch autograd",
-        "Full-size MoE layer (256 experts, top-8), 198 tokens, B200. Lower is closer.",
-    )
-    fig.savefig(out, dpi=160)
-    plt.close(fig)
-
-
-def latency_ep(fwd: dict[str, Any], grad: dict[str, Any], out: Path) -> None:
-    """EP vs TP-sliced experts: block forward and MoE forward+backward."""
-    fig, axes = plt.subplots(1, 2, figsize=(8.4, 3.8))
-    fig.subplots_adjust(top=0.72, left=0.08, right=0.98, bottom=0.12, wspace=0.28)
-    panels = (
-        ("Block forward (MoE layer)", fwd, "block-tp{}", "block-tp{}-ep"),
-        ("MoE forward + backward", grad, "moe-grad-tp{}", "moe-grad-ep{}"),
-    )
-    for ax, (name, src, tp_key, ep_key) in zip(axes, panels):
-        tp = [src["ms"][(tp_key.format(n), 1)] for n in SIZES]
-        ep = [src["ms"][(ep_key.format(n), 1)] for n in SIZES]
-        for label, color, values in (
-            ("TP-sliced experts", SERIES_2, tp),
-            ("EP (whole experts)", SERIES_1, ep),
-        ):
-            ax.plot(
-                range(len(SIZES)),
-                values,
-                color=color,
-                linewidth=2,
-                marker="o",
-                markersize=6,
-                label=label,
-            )
-            ax.text(
-                len(SIZES) - 1 + 0.08,
-                values[-1],
-                f"{values[-1]:.1f}",
-                va="center",
-                fontsize=8,
-                color=TEXT,
-            )
-        ax.set_xticks(range(len(SIZES)), [str(n) for n in SIZES])
-        ax.set_xlim(-0.2, len(SIZES) - 0.55)
-        ax.set_xlabel("GPUs (TP or EP size)", fontsize=9, color=TEXT_2)
-        ax.set_ylim(0, max(tp + ep) * 1.12)
-        ax.set_title(name, fontsize=10, color=TEXT, loc="left")
-        ax.set_ylabel("ms per call", fontsize=9, color=TEXT_2)
-        _style(ax)
-    axes[0].legend(frameon=False, fontsize=9, labelcolor=TEXT, loc="lower left")
-    _title(
-        fig,
-        "EP vs TP-sliced experts: same bits, time per call",
-        "Slowest rank, 8x B200. Outputs and every gradient are bitwise equal to TP1"
-        " in both layouts.",
-    )
-    fig.savefig(out, dpi=160)
-    plt.close(fig)
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fwd", type=Path, required=True)
-    parser.add_argument("--grad", type=Path, required=True)
     parser.add_argument("--out-dir", type=Path, required=True)
     args = parser.parse_args()
-    fwd, grad = load(args.fwd), load(args.grad)
+    fwd = load(args.fwd)
     args.out_dir.mkdir(parents=True, exist_ok=True)
     accuracy_tp(fwd, args.out_dir / "ws2_tp_accuracy.png")
     latency_tp(fwd, args.out_dir / "ws2_tp_latency.png")
-    grad_error(grad, args.out_dir / "ws2_grad_error.png")
-    latency_ep(fwd, grad, args.out_dir / "ws2_ep_latency.png")
 
 
 if __name__ == "__main__":
