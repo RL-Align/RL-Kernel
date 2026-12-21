@@ -10,7 +10,6 @@ import importlib
 import json
 import math
 import os
-import struct
 from pathlib import Path
 
 import pytest
