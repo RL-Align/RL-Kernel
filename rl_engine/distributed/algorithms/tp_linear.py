@@ -19,6 +19,7 @@ levels, so ``tp`` ranks reproduce the TP1 result bitwise.
 
 from __future__ import annotations
 
+import functools
 from typing import Any, Callable
 
 import torch
@@ -30,6 +31,7 @@ GemmFn = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
 SUPPORTED_TP_SIZES = (1, 2, 4, 8)
 
 
+@functools.lru_cache(maxsize=None)
 def check_tp_aligned(size: int, tp_size: int, *, what: str = "dimension") -> int:
     """Return the shard width; raise unless every shard edge is a bisection node.
 
@@ -94,11 +96,20 @@ def copy_to_tp_region(x: torch.Tensor, collective: Any) -> torch.Tensor:
     return _ReduceBackward.apply(x, collective)
 
 
+def _check_shard(local: int, collective: Any, what: str) -> None:
+    """Fail closed when ``local`` columns per rank do not form a subtree of the TP1 tree."""
+
+    if collective is not None:
+        check_tp_aligned(local * collective.world_size, collective.world_size, what=what)
+
+
 def column_parallel_linear(
     x: torch.Tensor, weight_shard: torch.Tensor, gemm: GemmFn, collective: Any
 ) -> torch.Tensor:
     """``x[T,K] @ W[K,N/tp]`` -> local output columns; dX is all-reduced in backward."""
 
+    # dX = dY @ W^T reduces over N, so N must split on tree nodes like K does.
+    _check_shard(weight_shard.shape[1], collective, "N")
     return gemm(copy_to_tp_region(x, collective), weight_shard)
 
 
@@ -107,6 +118,7 @@ def row_parallel_linear(
 ) -> torch.Tensor:
     """``x[T,K/tp] @ W[K/tp,N]`` -> full output after the fixed-tree all-reduce."""
 
+    _check_shard(x_shard.shape[-1], collective, "K")
     return reduce_from_tp_region(gemm(x_shard, weight_shard), collective)
 
 
