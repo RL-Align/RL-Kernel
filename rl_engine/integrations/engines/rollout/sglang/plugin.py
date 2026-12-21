@@ -30,7 +30,10 @@ instead (its fused PDD heads, attached by the pipeline after the load, are check
 image loop). In ``strict`` mode, at the first image loop, it releases
 SGLang's own DiT weights (its forward no longer runs) and loads ``StrictImageTransformer`` on the
 release's ``transformer_diffusers`` tensors (``RL_KERNEL_H3_IMAGE_ROOT``, default: SGLang's model
-path) in their place.
+path) in their place. ``RL_KERNEL_SGLANG_H3_IMAGE_ATTENTION`` names that transformer's attention:
+``h3_full`` (the default: the transformer on its own) or ``fa4`` (its blocks on ``Grid(1, 1)`` with
+FlashAttention 4, ``h3_image_parallel.strict_transformer_for``; FA4 is resolved before the
+release). The worker's report says which one ran (``attention``, ``attention_readback``).
 With ``RL_KERNEL_SGLANG_H3_IMAGE_CAPTURE_DIR`` each finished request is written as
 ``request<k>.json`` (its readback) and ``request<k>.pt`` (start rows, text states, final rows and,
 with ``RL_KERNEL_SGLANG_H3_IMAGE_KEEP_STEPS=1``, every step's rows and velocity), with the
@@ -64,6 +67,8 @@ TARGET = (
 HANDLE = "rl_kernel_h3_handle"
 IMAGE = "RL_KERNEL_SGLANG_H3_IMAGE"
 IMAGE_ROOT = "RL_KERNEL_H3_IMAGE_ROOT"
+IMAGE_ATTENTION = "RL_KERNEL_SGLANG_H3_IMAGE_ATTENTION"
+IMAGE_ATTENTIONS = ("h3_full", "fa4")
 IMAGE_CAPTURE_DIR = "RL_KERNEL_SGLANG_H3_IMAGE_CAPTURE_DIR"
 IMAGE_KEEP_STEPS = "RL_KERNEL_SGLANG_H3_IMAGE_KEEP_STEPS"
 IMAGE_PROBE_STEPS = "RL_KERNEL_SGLANG_H3_IMAGE_PROBE_STEPS"
@@ -85,6 +90,16 @@ def image_mode() -> str | None:
         return None
     if value not in h3_image.MODES:
         raise ValueError(f"{IMAGE} must be one of {h3_image.MODES}, got {value!r}")
+    return value
+
+
+def image_attention() -> str:
+    """The strict image transformer's attention from ``RL_KERNEL_SGLANG_H3_IMAGE_ATTENTION``;
+    ``h3_full`` when unset."""
+
+    value = os.getenv(IMAGE_ATTENTION, "").strip().lower() or IMAGE_ATTENTIONS[0]
+    if value not in IMAGE_ATTENTIONS:
+        raise ValueError(f"{IMAGE_ATTENTION} must be one of {IMAGE_ATTENTIONS}, got {value!r}")
     return value
 
 
@@ -135,6 +150,7 @@ def install_image_in_worker(
     from rl_engine.integrations.engines.rollout.sglang import h3_image
 
     mode = mode or image_mode() or "strict"
+    attention = image_attention()
     directory = capture_dir if capture_dir is not None else os.getenv(IMAGE_CAPTURE_DIR)
     out = Path(directory) if directory else None
     if out is not None:
@@ -151,13 +167,26 @@ def install_image_in_worker(
     root = os.getenv(IMAGE_ROOT) or str(getattr(server_args, "model_path", ""))
     rank = _rank()
     handle_box: list[Any] = []
+    ran: dict[str, Any] = {}  # the attention of the strict transformer, once it is loaded
 
     def factory():
         # At the first image loop, after SGLang placed its components: free SGLang's DiT (its
         # forward no longer runs), then load the stack's transformer in its place.
+        if attention == "fa4":
+            from rl_engine.backends.cuda.model_specific.minimax_h3 import fa4_attention
+
+            fa4_attention.core()  # raises when FA4 is unavailable, before the release
         handle_box[0].released_bytes = h3_image.release_engine_dit(model)
         torch.cuda.empty_cache()
-        return h3_image.strict_denoiser(root)
+        denoiser = h3_image.strict_denoiser(root)
+        if attention == IMAGE_ATTENTIONS[0]:  # h3_full: the strict transformer, as before
+            ran["attention"] = attention
+            return denoiser
+        from rl_engine.validation.models import h3_image_parallel as hp
+
+        denoiser = hp.strict_transformer_for(denoiser, attention)
+        ran.update(hp.attention_record(denoiser))
+        return denoiser
 
     def on_request(req) -> None:
         if out is None:
@@ -170,7 +199,7 @@ def install_image_in_worker(
 
     def write() -> None:
         if out is not None and handle_box:
-            report = handle_box[0].report()
+            report = {**handle_box[0].report(), **ran}
             (out / f"image-rank{rank}.json").write_text(json.dumps(report, indent=2) + "\n")
 
     binding = h3_image.H3ImageSGLangBinding(
