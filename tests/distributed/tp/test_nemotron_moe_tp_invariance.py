@@ -63,10 +63,14 @@ def _eq(name: str, actual: torch.Tensor | None, expected: torch.Tensor | None) -
         assert actual is None and expected is None, f"{name}: one gradient is missing"
         return
     assert actual.shape == expected.shape, f"{name}: shape {actual.shape} vs {expected.shape}"
-    if not torch.equal(actual, expected):
+    # Raw bits, not torch.equal: that treats -0.0 and +0.0 as equal.
+    assert actual.dtype == expected.dtype, f"{name}: dtype {actual.dtype} vs {expected.dtype}"
+    bits = {2: torch.int16, 4: torch.int32}[actual.element_size()]
+    changed = actual.contiguous().view(bits) != expected.contiguous().view(bits)
+    if changed.any():
         diff = (actual.float() - expected.float()).abs()
         raise AssertionError(
-            f"{name}: not bitwise equal, {int((diff > 0).sum())}/{diff.numel()} differ, "
+            f"{name}: not bitwise equal, {int(changed.sum())}/{diff.numel()} differ, "
             f"max abs {float(diff.max()):.3e}"
         )
 
@@ -148,6 +152,11 @@ def _worker(rank: int, init_method: str) -> None:
     try:
         weights = _Weights(device)
         oracle = {t: _run(weights, t, 1, 0, None, device) for t in _TOKENS}
+        for t, ref in oracle.items():
+            # _eq accepts None == None for idle experts, so the oracle must have active ones.
+            for key in ("up", "down"):
+                active = sum(g is not None and bool(g.any()) for g in ref[key])
+                assert active >= _TOP_K, f"T={t}: only {active} experts have a {key} gradient"
         groups = {tp: dist.new_group(ranks=list(range(tp))) for tp in _TP_SIZES}
         for tp, group in groups.items():
             if rank >= tp:

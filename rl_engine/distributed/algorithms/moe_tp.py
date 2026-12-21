@@ -64,7 +64,7 @@ def route_tokens(
     """FP32 sigmoid router; returns ``ids [T,k]`` (ascending) and ``weights [T,k]``."""
 
     logits = x.float() @ router_weight.float().T
-    return route_scores(logits.sigmoid(), correction_bias, top_k, scaling)
+    return route_scores(logits.sigmoid(), correction_bias.float(), top_k, scaling)
 
 
 def routed_experts_tp(
@@ -98,6 +98,8 @@ def routed_experts_tp(
         )
         packed_outputs.append(out)
         packed_slots.append(slots)
+    if sum(slots.numel() for slots in packed_slots) != flat.numel():
+        raise ValueError(f"ids must lie in [0, {len(up_shards)})")
     packed = torch.cat(packed_outputs, 0)
     order = torch.cat(packed_slots, 0)
     # ``order`` is a permutation of the T*k route slots, so the inverse gather is exact.

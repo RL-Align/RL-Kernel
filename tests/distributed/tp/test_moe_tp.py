@@ -4,9 +4,10 @@
 
 from __future__ import annotations
 
+import pytest
 import torch
 
-from rl_engine.distributed.algorithms.moe_tp import moe_layer_tp, routed_experts_tp
+from rl_engine.distributed.algorithms.moe_tp import moe_layer_tp, route_tokens, routed_experts_tp
 
 _HIDDEN, _INTER, _EXPERTS, _TOP_K = 8, 4, 5, 2
 
@@ -34,8 +35,9 @@ def test_empty_batch_returns_empty_output_with_grad() -> None:
     )
     for out in (routed, layer):
         assert out.shape == (0, _HIDDEN) and out.dtype == x.dtype
-    (routed.sum() + layer.sum()).backward()
-    assert x.grad is not None and x.grad.shape == x.shape
+        x.grad = None
+        out.sum().backward()
+        assert x.grad is not None and x.grad.shape == x.shape
 
 
 def test_routed_experts_match_a_per_token_loop() -> None:
@@ -51,3 +53,21 @@ def test_routed_experts_match_a_per_token_loop() -> None:
             for s, e in enumerate(ids[t].tolist())
         )
         torch.testing.assert_close(out[t], expected)
+
+
+def test_router_accepts_a_half_precision_bias() -> None:
+    x, router = torch.randn(3, _HIDDEN), torch.randn(_EXPERTS, _HIDDEN)
+    bias = torch.randn(_EXPERTS, dtype=torch.bfloat16) * 0.01
+    ids, weights = route_tokens(x, router, bias, _TOP_K, 2.5)
+    ref_ids, ref_weights = route_tokens(x, router, bias.float(), _TOP_K, 2.5)
+    assert torch.equal(ids, ref_ids) and torch.equal(weights, ref_weights)
+
+
+@pytest.mark.parametrize("bad", (-1, _EXPERTS))
+def test_out_of_range_expert_ids_are_rejected(bad: int) -> None:
+    up, down = _weights(_EXPERTS, _HIDDEN, _INTER), _weights(_EXPERTS, _INTER, _HIDDEN)
+    ids = torch.tensor([[0, 1], [2, bad]])
+    with pytest.raises(ValueError, match="ids must lie in"):
+        routed_experts_tp(
+            torch.randn(2, _HIDDEN), ids, torch.ones(2, 2), up, down, torch.matmul, None
+        )
