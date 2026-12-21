@@ -3,6 +3,7 @@
 
 import sys
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -142,6 +143,29 @@ def test_direct_update_invalidates_completed_audit():
     assert worker._audit is None
     with pytest.raises(RuntimeError, match="no completed"):
         worker.finish_checkpoint_audit()
+
+
+@pytest.mark.parametrize("failure", ["peft", "record", "receiver"])
+def test_failed_direct_update_allows_fresh_audit(failure):
+    worker = _Worker()
+    worker.start_checkpoint_audit(REV)
+    batch = [(NAME, torch.ones(32).bfloat16())]
+    if failure == "peft":
+        with pytest.raises(ValueError, match="PEFT"):
+            worker._update_weights(batch, {}, False)
+    elif failure == "record":
+        with pytest.raises(ValueError, match="duplicate tensor"):
+            worker._update_weights(batch + batch, None, False)
+    else:
+        error = RuntimeError("receiver failed")
+        with patch.object(_Receiver, "_update_weights", side_effect=error):
+            with pytest.raises(RuntimeError, match="receiver failed"):
+                worker._update_weights(batch, None, False)
+    with pytest.raises(RuntimeError, match="no completed"):
+        worker.finish_checkpoint_audit()
+    worker.start_checkpoint_audit(REV)
+    worker.update_weights_from_ipc(batch)
+    assert worker._audit_ready
 
 
 def test_skip_reload_failure_or_repeated_ipc_cannot_pass():

@@ -95,13 +95,15 @@ class CheckpointReloadMixin:
             self._reading_ple = False
 
     def _update_weights(self, weights, peft_config, base_sync_done):
-        if self._audit is not None:
+        if self._audit is None:
+            return super()._update_weights(
+                weights, peft_config=peft_config, base_sync_done=base_sync_done
+            )
+        try:
             if self._audit_ready:
-                self._clear_checkpoint_audit()
                 raise RuntimeError("unexpected weight update before checkpoint readback")
             # Observing an iterator would exhaust it before the receiver runs.
             if not isinstance(weights, (list, tuple)):
-                self._clear_checkpoint_audit()
                 raise TypeError("checkpoint audit requires a list or tuple of weights")
             if peft_config is not None:
                 raise ValueError("PEFT updates are unsupported")
@@ -109,9 +111,12 @@ class CheckpointReloadMixin:
             # The pinned receiver passes a list. Preserve its object and lifetime.
             for name, tensor in weights:
                 self._audit[role].record(name, tensor)
-        return super()._update_weights(
-            weights, peft_config=peft_config, base_sync_done=base_sync_done
-        )
+            return super()._update_weights(
+                weights, peft_config=peft_config, base_sync_done=base_sync_done
+            )
+        except Exception:
+            self._clear_checkpoint_audit()
+            raise
 
     def finish_checkpoint_audit(self, *, fp32_a_log: bool = False):
         """Call on both paused TP workers with the same post-load A_log profile."""
