@@ -252,6 +252,9 @@ def main() -> int:
                 "finite": not record["not_finite"],
                 "nonzero": not record["zero"],
                 "base_frozen": record["base_frozen"],
+                # every gradient the spec asks for came back (none missing, none extra)
+                "all_gradients": set(run["grads"])
+                == gate.allowed_names(spec, k, strict.num_layers),
                 "head_is_step": run["head"]["head"] == k,
                 "train_equals_rollout": bool(torch.equal(served, run["velocity"])),
                 "same_plan_on_every_rank": PDD._same_on_every_rank(record["plan_sha256"], world),

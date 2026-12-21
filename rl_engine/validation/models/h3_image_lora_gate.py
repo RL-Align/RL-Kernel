@@ -314,9 +314,11 @@ def train_step(
         if name not in INPUTS:
             leaves[name] = weights[name] = weights[name].detach().clone().requires_grad_()
     bank = strict.heads
+    # a head that does not train is detached like the base weights: a live model's heads would
+    # otherwise collect a .grad the step never returns
     heads = ph.PDDHeads(
-        [leaves.get(f"pdd_proj_out.{i}.weight", w) for i, w in enumerate(bank.weights)],
-        [leaves.get(f"pdd_proj_out.{i}.bias", b) for i, b in enumerate(bank.biases)],
+        [leaves.get(f"pdd_proj_out.{i}.weight", w.detach()) for i, w in enumerate(bank.weights)],
+        [leaves.get(f"pdd_proj_out.{i}.bias", b.detach()) for i, b in enumerate(bank.biases)],
         sealed=bank.sealed,
         schedule=bank.schedule,
     )

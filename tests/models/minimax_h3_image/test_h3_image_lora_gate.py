@@ -234,6 +234,26 @@ def test_the_base_stays_frozen(strict):
     assert {n: gate.digest(t) for n, t in strict.weights.items()} == before
 
 
+def test_heads_that_do_not_train_get_no_gradient_on_a_live_model(strict):
+    """A model loaded for training has heads that require a gradient: a LoRA-only step leaves
+    them without one."""
+
+    bank = strict.heads
+    tensors = [*bank.weights, *bank.biases]
+    flags = [t.requires_grad for t in tensors]
+    try:
+        for t in tensors:
+            t.requires_grad_(True)
+        spec = gate.TrainSpec(trainable=("proj_in.weight",))
+        run = _step(strict, spec)
+        assert all(t.grad is None for t in tensors)
+        assert run["grads"].keys() == gate.allowed_names(spec, 2, base.BLOCKS)
+    finally:
+        for t, flag in zip(tensors, flags):
+            t.grad = None
+            t.requires_grad_(flag)
+
+
 def test_training_and_rollout_share_the_velocity_and_the_artifacts(strict):
     """The training forward has the rollout's bytes and artifacts (head, timesteps, layout)."""
     for task in ("t2i", "edit"):
