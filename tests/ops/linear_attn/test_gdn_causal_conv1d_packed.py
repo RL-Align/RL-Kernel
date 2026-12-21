@@ -17,16 +17,11 @@ import torch
 
 from rl_engine.backends.cuda.linear_attn.causal_conv1d import causal_conv1d_packed_cuda
 from rl_engine.backends.extension import _C, _EXT_AVAILABLE
+from rl_engine.backends.shared.triton.linear_attn.causal_conv1d import (
+    _TRITON_AVAILABLE as _HAS_TRITON,
+)
+from rl_engine.backends.shared.triton.linear_attn.causal_conv1d import causal_conv1d_packed_triton
 from rl_engine.reference.linear_attn.causal_conv1d import CausalConv1dUpdateOp
-
-try:
-    from rl_engine.backends.shared.triton.linear_attn.causal_conv1d import (
-        causal_conv1d_packed_triton,
-    )
-
-    _HAS_TRITON = True
-except ImportError:  # pragma: no cover - Triton is optional
-    _HAS_TRITON = False
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
@@ -143,6 +138,33 @@ def test_triton_matches_the_reference_within_a_bf16_ulp_and_exactly_without_silu
         else:
             err = (out.float() - want_out.float()).abs() / want_out.float().abs().clamp_min(1e-2)
             assert float(err.max()) < 2**-7
+
+
+@pytest.mark.parametrize("bias", [True, False])
+def test_triton_fp32_products_are_not_fused(bias):
+    """FP32 weights give FP32 products; without SiLU the bits are those of the reference."""
+    reason = _family_skip("triton")
+    if reason:
+        pytest.skip(reason)
+    x, weight, b, state, cu, slots = _make([5, 130], w_dtype=FP32, bias=bias)
+    x = x.float()
+    out, new_state = causal_conv1d_packed_triton(
+        x, weight, state, cu, slots, bias=b, activation=None
+    )
+    want_out, want_state = _reference(x, weight, b, state, cu, slots, None)
+    assert _same(out, want_out)
+    assert _same(new_state, want_state)
+
+
+def test_bias_stride_is_honoured_and_bias_device_is_checked(family):
+    x, weight, bias, state, cu, slots = _make([9, 4])
+    want, _ = _conv(family, x, weight, state, cu, slots, bias=bias)
+    strided = torch.stack([bias, -bias], dim=1)[:, 0]
+    assert not strided.is_contiguous()
+    got, _ = _conv(family, x, weight, state, cu, slots, bias=strided)
+    assert _same(got, want)
+    with pytest.raises(ValueError):
+        _conv(family, x, weight, state, cu, slots, bias=bias.cpu())
 
 
 def test_split_position_does_not_change_output_or_state(family):
