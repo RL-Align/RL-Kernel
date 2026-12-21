@@ -60,9 +60,24 @@ def _h3_flash(q, k, v):
     from rl_engine.backends.shared.triton.attention import h3_flash
 
     # measurement only: the kernels take H as a parameter; the constant is left at this call's
-    # head count so that the backward of the same call sees it too
+    # head count so that the backward of the same call sees it too, and ``main`` restores it after
+    # the candidate's measurement (``_keep_h3_flash_heads``)
     h3_flash.HEADS = q.shape[2]
     return h3_flash.H3FlashAttentionOp()(q, k, v)
+
+
+@contextlib.contextmanager
+def _keep_h3_flash_heads():
+    from rl_engine.backends.shared.triton.attention import h3_flash
+
+    before = h3_flash.HEADS
+    try:
+        yield
+    finally:
+        h3_flash.HEADS = before
+
+
+_h3_flash.scope = _keep_h3_flash_heads  # type: ignore[attr-defined]
 
 
 def _sdpa(backend_name, deterministic):
@@ -274,7 +289,8 @@ def main() -> None:
         try:
             fn = CANDIDATES[name]
             det = getattr(fn, "deterministic_algorithms", False)
-            with _deterministic() if det else contextlib.nullcontext():
+            scope = getattr(fn, "scope", contextlib.nullcontext)
+            with scope(), _deterministic() if det else contextlib.nullcontext():
                 r, alone = measure(name, fn, args.seq, args.heads_full, heads_local, args.repeats)
             if name == "h3_full_553":
                 reference = alone
