@@ -60,9 +60,9 @@ loop.
 
 | Part | Component | Status |
 | --- | --- | --- |
-| Rollout | The released offline CLI, unchanged, on four ranks, wrapped by the row 40 recorder (`benchmarks/vidu_s3/native_baseline.py`, lands with row 40). It records per-chunk backbone latents, refiner and decode windows, the conditioning tensors (source latent, audio, captions) as sha256 ledgers, and per-chunk latency | Row 40 |
-| Replay | `rl_engine.models.vidu_s3.streaming.replay` (row 14): windowed, grad-enabled, detached prefix, same seed and noise draws, prefix KV recomputed from committed latents | #1050 |
-| Parity | `streaming.parity_report` and the ledger comparison (`vidu_s3_trajectory`), first-drift locator | #1043 / #1050 |
+| Rollout | The released offline CLI, unchanged, on four ranks, wrapped by the row 40 recorder (`benchmarks/vidu_s3/native_baseline.py`, pending: lands with #1180). It records per-chunk backbone latents, refiner and decode windows, the conditioning tensors (source latent, audio, captions) as sha256 ledgers, and per-chunk latency | Row 40 |
+| Replay | `rl_engine.models.vidu_s3.streaming.replay` (row 14): windowed, grad-enabled, detached prefix, same seed and noise draws, prefix KV recomputed from committed latents | #1050 (pending, not merged) |
+| Parity | `streaming.parity_report` and the ledger comparison (`vidu_s3_trajectory`), first-drift locator | #1043 / #1050 (pending, not merged) |
 | Trainer | A minimal PyTorch LoRA loop around the replay (rows 29, 41, 44); no orchestrator | Later rows |
 
 Why not a framework as the baseline: none runs the causal rollout (column 1), and the released sampler has no
@@ -80,8 +80,9 @@ reference replay is strict BF16 (RFC section 4, item 2). The first recorder-vers
 *measured* mismatch (RFC items 47-48), not a pass. Two arms follow:
 
 - **A. Released default profile** (what row 40 records).
-- **B. `gemm_backend=bf16` arm**, if the CLI exposes it and attention can also run in BF16. The code accepts `bf16` [V9];
-  whether the offline CLI and attention path allow a fully BF16 run is **not verified**.
+- **B. `gemm_backend=bf16` arm**, if attention can also run in BF16. The offline CLI has no flag for it; the module it
+  launches (`engine/apps/validate_transformers.py`) takes `--backbone-gemm-backend bf16` and
+  `--refiner-gemm-backend bf16` [V9]. Whether a fully BF16 run works is **not verified**.
 
 **Framework comparators (not baselines).** Once rows 41 and 44 exist, verl-omni (DiffusionNFT, `lora_sync.py`) and
 miles_diffusion (DiffusionNFT, `--lora-ipc-weight-sync`) are the nearest places to compare LoRA sync and a
@@ -93,7 +94,7 @@ not something any source here verifies.
 
 - Whether vLLM-Omni or SGLang-diffusion can serve a chunked block-causal KV-cache rollout (neither source was read at that depth).
 - Whether verl core, vime, Miles and AReaL could host such a rollout; only their public text was grepped.
-- Whether the offline CLI exposes a BF16 GEMM and BF16 attention run, and whether this holds at the code revision row 01 pins (this survey read upstream `main` at the commit below).
+- Whether the released engine runs with BF16 GEMMs and BF16 attention end to end: the flags exist (see arm B), no run was made.
 - Vidu S3's own post-training recipe (Hybrid Forcing, Self-Replay Forcing with DMD) is described in the RFC; the
   technical report was not read for this survey, and no training code is released [V9].
 - Any performance, convergence or bitwise claim for the candidate frameworks on this model: none was run.
@@ -101,7 +102,7 @@ not something any source here verifies.
 
 ## Sources
 
-Public repositories, read at the shallow-clone commit shown (2026-12-14):
+Public repositories, read at the shallow-clone commit shown (2026-12-14; V9 re-read on 2026-12-21 at the commit row 01 pins):
 
 | Tag | Repository | Commit | Files read |
 | --- | --- | --- | --- |
@@ -113,7 +114,7 @@ Public repositories, read at the shallow-clone commit shown (2026-12-14):
 | V6 | `areal-project/AReaL` | `c799c740c3f03a3be537f034a8acca1d716bed62` | `README.md`, `ROADMAP.md` |
 | V7 | `yifan123/flow_grpo` | `879042cf5707f8b90daa98d147d7deac2317c5da` | `README.md`, `scripts/` listing |
 | V8 | `XueZeyue/DanceGRPO` | `15cc71d53cc2e6e18a68ee607d5fb6ba9a99e344` | `README.md` |
-| V9 | `shengshu-ai/Vidu-S3` | `c03189aacaf4aed85d3cb26ef35ddae150c3086f` | `README.md`, `engine/apps/offline_inference.py`, `engine/transformer/models/{dense,moe}_backbone.py`, `dense_refiner.py`, `engine/transformer/modules/attention.py`, keyword search for training code |
+| V9 | `shengshu-ai/Vidu-S3` | `8bbc0e7fa769264212d85b4ab2eb1d3572b6bf85` (the code revision row 01 pins) | `README.md`, `engine/apps/{offline_inference,validate_transformers}.py`, `engine/transformer/models/{dense,moe}_backbone.py`, `dense_refiner.py`, `engine/transformer/modules/attention.py`, keyword search for training code |
 
 Other: RL-Align/RL-Kernel RFC #1015 (sections 1, 2, 4, 5), the in-tree files named in the table above, and
-`rl_engine/models/vidu_s3/streaming.py` (row 14 rollout / replay, PR #1050).
+`rl_engine/models/vidu_s3/streaming.py` (row 14 rollout / replay, PR #1050, pending).
