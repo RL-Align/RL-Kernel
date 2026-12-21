@@ -136,6 +136,30 @@ def mock_cuda_budget(monkeypatch):
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (8, 128))
 
 
+@pytest.mark.parametrize("selection", ["dense", "indexed", "empty", "empty_strided"])
+def test_output_only_budget(mock_cuda_budget, monkeypatch, selection):
+    logits = torch.empty(6, 10, dtype=torch.bfloat16)
+    ids = torch.zeros(6, dtype=torch.long)
+    indices = None if selection == "dense" else torch.arange(2)
+    if selection.startswith("empty"):
+        indices = torch.empty(0, dtype=torch.long)
+    if selection == "empty_strided":
+        logits = logits[:, ::2]
+
+    # FP32 output spans all six rows, even for an empty selection.
+    check_online_logp_inputs(logits, ids, indices)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (7, 128))
+    with pytest.raises(
+        torch.cuda.OutOfMemoryError, match="24 additional bytes including 0 workspace"
+    ):
+        check_online_logp_inputs(logits, ids, indices)
+
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: pytest.fail("unexpected query"))
+    check_online_logp_inputs(logits, ids, indices, output=torch.empty(6))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    check_online_logp_inputs(logits, ids, indices)
+
+
 def test_empty_selection_only_charges_wrapper_copies(mock_cuda_budget, monkeypatch):
     ids = torch.zeros(6, dtype=torch.long)
     empty = torch.empty(0, dtype=torch.long)
@@ -164,7 +188,8 @@ def test_copy_budget_uses_only_incremental_allocations(mock_cuda_budget, monkeyp
     with pytest.raises(torch.cuda.OutOfMemoryError, match="32 additional"):
         check_online_logp_inputs(logits, ids)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: pytest.fail("unexpected query"))
-    check_online_logp_inputs(logits.contiguous(), ids)
+    check_online_logp_inputs(logits.contiguous(), ids, output=torch.empty(2))
+    check_online_logp_inputs(logits[:0], ids[:0])
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
     check_online_logp_inputs(logits, ids)
 

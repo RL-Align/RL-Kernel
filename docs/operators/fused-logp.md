@@ -76,8 +76,10 @@ plan.check_budget(12 << 30)  # Example whole-operation budget in bytes
 
 The estimate models the normalized operator inputs. Account separately for any retained
 source tensors, larger backing storage, allocator rounding and other model state.
-The wrapper checks extra space for conversions and copies against free plus cached
-allocator bytes outside graph capture. It avoids a device memory query for ready inputs.
+Outside graph capture the wrapper checks new output, conversion and copy allocations
+against free plus cached allocator bytes. Even with zero workspace, an allocating call
+needs four bytes per row for FP32 output. A caller-provided output with no input
+copies requires no additional allocation and skips the device memory query.
 An insufficient budget raises `torch.cuda.OutOfMemoryError`. A successful check cannot
 reserve memory or prevent fragmentation or concurrent allocations.
 

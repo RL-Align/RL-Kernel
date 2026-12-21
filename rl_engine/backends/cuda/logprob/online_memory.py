@@ -117,9 +117,15 @@ def check_online_logp_inputs(
     count = None if row_indices is None else row_indices.numel()
     ids_ready = _ready_ids(token_ids, logits.device)
     indices_ready = row_indices is None or _ready_ids(row_indices, logits.device)
-    # No copies before dispatch. Native validation runs before output allocation.
+    # Ready inputs still need a full FP32 output unless the caller supplies it.
     copy_logits = not logits.is_contiguous()
-    if not copy_logits and ids_ready and indices_ready and logits.size(-1) > 0:
+    if (
+        output is not None
+        and not copy_logits
+        and ids_ready
+        and indices_ready
+        and logits.size(-1) > 0
+    ):
         return
     if count == 0:
         # The native call skips all copies, but the wrapper still flattens
@@ -143,7 +149,8 @@ def check_online_logp_inputs(
         token_ids_contiguous=ids_ready,
         indices_contiguous=indices_ready,
     )
-    if not plan.workspace_bytes or not logits.is_cuda:
+    needed = plan.workspace_bytes + (plan.output_bytes if output is None else 0)
+    if not needed or not logits.is_cuda:
         return
     # Live inputs and caller-owned output have already been paid for. Allow
     # allocator cache reuse. Fragmentation or a racing allocation can still OOM.
@@ -152,7 +159,6 @@ def check_online_logp_inputs(
             return
         free, _ = torch.cuda.mem_get_info()
         available = free + torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
-    needed = plan.workspace_bytes + (plan.output_bytes if output is None else 0)
     if needed > available:
         raise torch.cuda.OutOfMemoryError(
             f"online LogP needs {needed} additional bytes including "
