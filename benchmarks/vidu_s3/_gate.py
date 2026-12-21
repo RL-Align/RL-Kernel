@@ -90,6 +90,9 @@ class Gate:
         gated: bool = True,
     ) -> bool:
         """Relative L2 and max-abs error vs ``exact`` (fp64); pass if ours <= max(eager, tol)."""
+        if ours.shape != exact.shape:
+            layout = f"{list(ours.shape)} vs {list(exact.shape)}"
+            return self.flag(name, False, kind="accuracy", gated=gated, layout=layout)
         e = exact.detach().double()
         norm = e.norm().item() or 1.0
         rel = (ours.detach().double() - e).norm().item() / norm
@@ -156,7 +159,7 @@ class Gate:
             "seconds": round(time.time() - self.t0, 1),
             "gated": len(gated),
             "gated_pass": sum(c["pass"] for c in gated),
-            "pass": all(c["pass"] for c in gated),
+            "pass": bool(gated) and all(c["pass"] for c in gated),
             "checks": self.checks,
             "timings_ms": self.timings,
             "digests": self.digests,
