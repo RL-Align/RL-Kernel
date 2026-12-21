@@ -214,13 +214,15 @@ def mamba2_ssd_mixer(
         with session:
             parts = [
                 mamba2_ssd_mixer(
-                    *(x.unsqueeze(0) for x in request),
+                    req_z.unsqueeze(0),
+                    req_xbc.unsqueeze(0),
+                    req_dt.unsqueeze(0),
                     *weights,
                     contract=contract,
                     return_final_states=True,
                     logical_keys=logical_keys[i : i + 1],
                 )
-                for i, request in enumerate(requests)
+                for i, (req_z, req_xbc, req_dt) in enumerate(requests)
             ]
         out, state, halo = (
             torch.cat(values, dim=axis)
