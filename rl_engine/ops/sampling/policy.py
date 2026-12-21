@@ -186,6 +186,27 @@ def _check_finite_unmasked(tensor: torch.Tensor, mask: torch.Tensor | None, msg:
         raise ValueError(msg)
 
 
+def _resolve_valid_mask(
+    logits: torch.Tensor, valid_mask: torch.Tensor | None
+) -> torch.Tensor | None:
+    if valid_mask is None:
+        return None
+    if not isinstance(valid_mask, torch.Tensor) or valid_mask.dtype != torch.bool:
+        raise TypeError("valid_mask must be a bool torch.Tensor")
+    if valid_mask.device != logits.device:
+        raise ValueError("valid_mask device must match logits device")
+    bsz, vocab = logits.shape
+    if valid_mask.ndim == 1 and valid_mask.shape[0] == vocab:
+        resolved = valid_mask.unsqueeze(0).expand(bsz, vocab)
+    elif valid_mask.shape == logits.shape:
+        resolved = valid_mask
+    else:
+        raise ValueError(f"valid_mask shape {tuple(valid_mask.shape)} mismatches logits")
+    if bsz > 0 and not bool(resolved.any(dim=-1).all().item()):
+        raise ValueError("valid_mask must keep at least one valid token per row")
+    return resolved
+
+
 def validate_sampling_logits(
     logits: torch.Tensor, *, valid_mask: torch.Tensor | None = None
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -198,20 +219,7 @@ def validate_sampling_logits(
     bsz, vocab = logits.shape
     if vocab <= 0:
         raise ValueError(f"vocab dimension must be >= 1, got {vocab}")
-    resolved: torch.Tensor | None = None
-    if valid_mask is not None:
-        if not isinstance(valid_mask, torch.Tensor) or valid_mask.dtype != torch.bool:
-            raise TypeError("valid_mask must be a bool torch.Tensor")
-        if valid_mask.device != logits.device:
-            raise ValueError("valid_mask device must match logits device")
-        if valid_mask.ndim == 1 and valid_mask.shape[0] == vocab:
-            resolved = valid_mask.unsqueeze(0).expand(bsz, vocab)
-        elif valid_mask.shape == logits.shape:
-            resolved = valid_mask
-        else:
-            raise ValueError(f"valid_mask shape {tuple(valid_mask.shape)} mismatches logits")
-        if bsz > 0 and not bool(resolved.any(dim=-1).all().item()):
-            raise ValueError("valid_mask must keep at least one valid token per row")
+    resolved = _resolve_valid_mask(logits, valid_mask)
     logits_fp32 = logits.to(dtype=torch.float32)
     if bsz > 0:
         _check_finite_unmasked(logits_fp32, resolved, "unmasked logits contain non-finite values")
@@ -267,7 +275,9 @@ def _compute_sampling_keep_mask(
     batch_size, vocab_size = values.shape
     device = values.device
     finite_mask = torch.isfinite(values)
-    if batch_size == 0 or (top_p is None and top_k is None) or bool(greedy.all().item()):
+    if batch_size == 0 or vocab_size == 0 or (top_p is None and top_k is None) or bool(
+        greedy.all().item()
+    ):
         return finite_mask
 
     sorted_values, ids = values.sort(dim=-1, descending=False, stable=True)
@@ -558,6 +568,7 @@ def sampling_keep_mask(
         raise ValueError("sampling logits must be [rows, real_vocab]")
     if min_tokens_to_keep < 1:
         raise ValueError(f"min_tokens_to_keep must be >= 1, got {min_tokens_to_keep!r}")
+    res = _resolve_valid_mask(logits, valid_mask)
     # Conversion already owns new storage for BF16/FP16 inputs. A single
     # explicit copy also keeps FP32 callers safe from the in-place masking.
     values = logits.detach().to(dtype=torch.float32, copy=True)
@@ -565,12 +576,11 @@ def sampling_keep_mask(
     greedy = temp < GREEDY_TEMPERATURE_EPS
     effective_temp = torch.where(greedy, torch.ones_like(temp), temp).reshape(-1, 1)
     values.div_(effective_temp)
-    if valid_mask is None or bool(valid_mask.all().item()):
+    if res is None or bool(res.all().item()):
         return _compute_sampling_keep_mask(
             values, greedy=greedy, top_k=top_k, top_p=top_p, min_tokens_to_keep=min_tokens_to_keep
         )
     bsz, vocab = values.shape
-    res = valid_mask.unsqueeze(0).expand(bsz, vocab) if valid_mask.ndim == 1 else valid_mask
     full = torch.zeros((bsz, vocab), dtype=torch.bool, device=values.device)
     kw = dict(top_k=top_k, top_p=top_p, min_tokens_to_keep=min_tokens_to_keep)
     ucols = _uniform_valid_cols(valid_mask, res)

@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import math
+import sys
+import types
 
 import pytest
 import torch
@@ -450,6 +452,26 @@ class TestFailClosedValidation:
         with pytest.raises(RuntimeError, match="requires NPU tensors"):
             sampler.sample(cpu_logits, seed=0)
 
+    def test_sampling_keep_mask_validates_valid_mask_before_all_fast_path(self):
+        logits = torch.randn(2, 4)
+        for bad_shape in (
+            torch.ones(5, dtype=torch.bool),
+            torch.ones(3, 4, dtype=torch.bool),
+            torch.ones(1, 4, dtype=torch.bool),
+        ):
+            with pytest.raises(ValueError, match="mismatches logits"):
+                sampling_keep_mask(logits, top_k=2, top_p=0.9, valid_mask=bad_shape)
+
+        with pytest.raises(ValueError, match="at least one valid token"):
+            sampling_keep_mask(logits, top_k=2, valid_mask=torch.zeros(4, dtype=torch.bool))
+
+        partial_empty = torch.tensor([[True, False, True, False], [False, False, False, False]])
+        with pytest.raises(ValueError, match="at least one valid token"):
+            sampling_keep_mask(logits, top_k=2, top_p=0.9, valid_mask=partial_empty)
+
+        with pytest.raises(TypeError, match="bool torch.Tensor"):
+            sampling_keep_mask(logits, valid_mask=torch.ones(4, dtype=torch.int64))
+
 
 class TestRegistryAndDispatcherRouting:
     @pytest.mark.parametrize(
@@ -531,6 +553,109 @@ class TestRegistryAndDispatcherRouting:
         assert torch.equal(out.token_ids, sout.token_ids)
         assert torch.equal(out.token_logprobs, recomp)
         assert math.isfinite(float(out.token_logprobs.sum().item()))
+
+    def test_default_device_npu_sampler_fails_closed_on_cpu_logits_without_mutation(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(device_ctx, "device_type", "npu")
+        monkeypatch.setattr(device_ctx, "is_rocm", False)
+        cpu_logits = torch.randn(2, 8)
+        for strict in (True, False):
+            sampler = SamplerBackend(strict=strict, registry=KernelRegistry())
+            orig_dispatch, orig_prov = sampler.dispatch_result, sampler.provenance
+            for fn in (
+                lambda s=sampler: s.sample(cpu_logits, seed=0),
+                lambda s=sampler: s.sample_with_logprobs(cpu_logits, seed=0),
+                lambda s=sampler: s.apply_policy(cpu_logits),
+            ):
+                with pytest.raises(RuntimeError, match="requires NPU tensors"):
+                    fn()
+            assert sampler.dispatch_result is orig_dispatch
+            assert sampler.platform == "npu"
+            assert sampler.backend == constants.BackendLib.CANN.value
+            assert sampler.provenance == orig_prov
+
+    def test_accelerator_mismatch_fails_closed_and_nonstrict_cpu_redispatch_is_stateless(
+        self, monkeypatch
+    ):
+        cpu_logits = torch.randn(2, 8)
+        cuda_sampler = SamplerBackend(device="cuda", strict=True, registry=KernelRegistry())
+        with pytest.raises(RuntimeError, match="requires CUDA tensors"):
+            cuda_sampler.sample(cpu_logits, seed=0)
+
+        reg = KernelRegistry()
+        monkeypatch.setattr(device_ctx, "device_type", "cpu")
+        monkeypatch.setattr(device_ctx, "is_rocm", False)
+        cpu_sampler = SamplerBackend(strict=False, registry=reg)
+        orig_dispatch = cpu_sampler.dispatch_result
+        monkeypatch.setattr(
+            reg, "_platform_for_device", lambda dev: "cuda" if dev is not None else "cpu"
+        )
+        out = cpu_sampler.sample_with_logprobs(cpu_logits, seed=5)
+        assert out.provenance["platform"] == "cuda"
+        assert out.provenance["actual_backend"] == "pytorch.sampling.deterministic.v1"
+        assert out.provenance["backend_lib"] == constants.BackendLib.NATIVE.value
+        assert cpu_sampler.dispatch_result is orig_dispatch
+        assert cpu_sampler.provenance["platform"] == "cpu"
+
+    def test_cuda_explicit_pytorch_backend_strict_honors_registry_and_ignores_flashinfer(
+        self, monkeypatch
+    ):
+        logits = torch.randn(3, 12, generator=torch.Generator().manual_seed(49))
+
+        # Case 1: flashinfer absent -> strict CUDA sampler with registry pytorch backend succeeds.
+        monkeypatch.setitem(sys.modules, "flashinfer", None)
+        monkeypatch.setitem(sys.modules, "flashinfer.sampling", None)
+        for req in ("pytorch.sampling.deterministic.v1", "auto"):
+            reg = KernelRegistry()
+            sampler = SamplerBackend(
+                device="cuda", requested_backend=req, strict=True, registry=reg
+            )
+            assert sampler.backend == constants.BackendLib.NATIVE.value
+            assert sampler.dispatch_result.capability.backend_id == (
+                "pytorch.sampling.deterministic.v1"
+            )
+            monkeypatch.setattr(reg, "_platform_for_device", lambda _dev: "cuda")
+            tokens = sampler.sample(logits, top_p=0.9, temperature=0.8)
+            assert tokens.shape == (3,) and tokens.dtype == torch.long
+
+        # Case 2: flashinfer present -> explicit requested_backend must not invoke FlashInfer
+        # and must still enforce validate_sampling_logits.
+        fi, fi_s = types.ModuleType("flashinfer"), types.ModuleType("flashinfer.sampling")
+        fi_s.top_k_renorm_probs = lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("flashinfer must not run")
+        )
+        fi_s.top_p_sampling_from_probs = fi_s.top_k_renorm_probs
+        fi.sampling = fi_s
+        monkeypatch.setitem(sys.modules, "flashinfer", fi)
+        monkeypatch.setitem(sys.modules, "flashinfer.sampling", fi_s)
+
+        reg2 = KernelRegistry()
+        sampler2 = SamplerBackend(
+            device="cuda",
+            requested_backend="pytorch.sampling.deterministic.v1",
+            strict=True,
+            registry=reg2,
+        )
+        monkeypatch.setattr(reg2, "_platform_for_device", lambda _dev: "cuda")
+        tokens2 = sampler2.sample(logits, top_k=4, top_p=0.9, temperature=0.8)
+        assert tokens2.shape == (3,)
+        bad = logits.clone()
+        bad[0, 0] = float("nan")
+        with pytest.raises(ValueError, match="non-finite"):
+            sampler2.sample(bad, top_p=0.9, temperature=0.8)
+
+    def test_sampling_dispatch_history_is_bounded_deque(self):
+        reg = KernelRegistry()
+        cap = reg.SAMPLING_DISPATCH_HISTORY_MAXLEN
+        assert cap == 1024
+        for i in range(cap + 50):
+            reg.get_sampling_op(platform="cpu" if i % 2 == 0 else "cuda", strict=True)
+        reg.get_sampling_op(platform="npu", strict=True)
+        hist = reg.sampling_dispatch_history
+        assert isinstance(hist, tuple) and len(hist) == cap
+        assert reg.last_sampling_provenance()["platform"] == "npu"
+        assert hist[-1]["platform"] == "npu"
 
 
 @requires_npu

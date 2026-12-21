@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib
 import os
+from collections import deque
 from enum import Enum, EnumMeta
 from typing import Any, Dict, Optional, Set, Type
 
@@ -555,6 +556,8 @@ class KernelRegistry:
     Handles dynamic routing between CUDA, ROCm, and MUSA backends at runtime.
     """
 
+    SAMPLING_DISPATCH_HISTORY_MAXLEN: int = 1024
+
     def __init__(self):
         self._instance_cache: Dict[str, Any] = {}
         self._failed_backends: Set[str] = set()
@@ -947,7 +950,9 @@ class KernelRegistry:
             platform: {b: base_sampling_caps[b] for b in cands if b in base_sampling_caps}
             for platform, cands in self._sampling_candidates.items()
         }
-        self._sampling_dispatch_history: list[dict[str, Any]] = []
+        self._sampling_dispatch_history: deque[dict[str, Any]] = deque(
+            maxlen=self.SAMPLING_DISPATCH_HISTORY_MAXLEN
+        )
 
         # WS2 dispatch owns its candidate list, seeded from the legacy
         # batch_invariant_logp priority but decoupled afterwards: neither

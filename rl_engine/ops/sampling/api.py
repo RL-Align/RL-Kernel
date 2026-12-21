@@ -46,6 +46,16 @@ _PLATFORM_TO_BACKEND_LIB = {
 }
 
 
+def _backend_lib_for_dispatch(dispatch: SamplingDispatchResult) -> str:
+    backend_id = dispatch.capability.backend_id
+    if backend_id == "ascend.sampling.deterministic.v1":
+        return constants.BackendLib.CANN.value
+    if backend_id == "pytorch.sampling.deterministic.v1":
+        return constants.BackendLib.NATIVE.value
+    platform = dispatch.provenance.get("platform", "cpu")
+    return _PLATFORM_TO_BACKEND_LIB.get(platform, constants.BackendLib.NATIVE.value)
+
+
 def dispatch_sampling_op(
     *,
     device: torch.device | str | None = None,
@@ -122,26 +132,28 @@ class SamplerBackend(nn.Module):
         self._requested_backend = requested_backend
         self._strict = strict
         self.platform = self._registry._platform_for_device(device)
-        self.backend = self._detect_backend()
-        self._init_backend_assets()
         self._dispatch_result = self._registry.get_sampling_op(
             platform=self.platform,
             requested_backend=self._requested_backend,
             strict=self._strict,
         )
+        self.backend = self._detect_backend()
+        self._init_backend_assets()
 
     def _detect_backend(self) -> str:
-        if self.platform == "npu":
+        backend_lib = _backend_lib_for_dispatch(self._dispatch_result)
+        if backend_lib == constants.BackendLib.CANN.value:
             logger.info_once("Detected Huawei Ascend NPU - Using CANN deterministic sampling")
-        elif self.platform == "rocm":
+        elif backend_lib == constants.BackendLib.AITER.value:
             logger.info_once("Detected AMD GPU (ROCm) - Using AITER / deterministic sampling")
-        elif self.platform == "cuda":
+        elif backend_lib == constants.BackendLib.FLASHINFER.value:
             logger.info_once("Detected NVIDIA GPU (CUDA) - Using FlashInfer backend")
         else:
             logger.info_once(
-                f"Detected {self.platform.upper()} platform - Using deterministic PyTorch sampling"
+                f"Detected {self.platform.upper()} platform - "
+                f"Using {self._dispatch_result.capability.backend_id}"
             )
-        return _PLATFORM_TO_BACKEND_LIB.get(self.platform, constants.BackendLib.NATIVE.value)
+        return backend_lib
 
     def _init_backend_assets(self) -> None:
         """Preload optional vendor libraries without mutating strict dispatch guarantees."""
@@ -167,6 +179,9 @@ class SamplerBackend(nn.Module):
             "backend_lib": self.backend,
         }
 
+    def _effective_strict(self) -> bool:
+        return strict_contract_enabled() if self._strict is None else self._strict
+
     def _resolve_dispatch_for_logits(
         self,
         logits: torch.Tensor,
@@ -175,18 +190,29 @@ class SamplerBackend(nn.Module):
     ) -> SamplingDispatchResult:
         if not isinstance(logits, torch.Tensor):
             raise TypeError(f"logits must be a torch.Tensor, got {type(logits).__name__}")
-        if self._device is not None or self._requested_backend != "auto":
-            return self._dispatch_result
         logits_platform = self._registry._platform_for_device(logits.device)
         if self._dispatch_result.provenance["platform"] == logits_platform:
             return self._dispatch_result
-        self._dispatch_result = self._registry.get_sampling_op(
+        if (
+            self._effective_strict()
+            or self.platform != "cpu"
+            or self._device is not None
+            or self._requested_backend != "auto"
+        ):
+            if hasattr(self._dispatch_result.op, "_validate_device"):
+                self._dispatch_result.op._validate_device(logits)
+            raise RuntimeError(
+                f"SamplerBackend resolved for platform {self.platform!r} "
+                f"(backend={self._dispatch_result.capability.backend_id!r}) requires "
+                f"{self.platform.upper()} tensors, got {logits.device} "
+                f"(platform={logits_platform!r})"
+            )
+        return self._registry.get_sampling_op(
             platform=logits_platform,
             requested_backend=self._requested_backend,
             deterministic=deterministic,
             strict=self._strict,
         )
-        return self._dispatch_result
 
     def apply_policy(self, logits: torch.Tensor, *args: Any, **kwargs: Any) -> SamplingPolicyResult:
         return self._resolve_dispatch_for_logits(logits).op.apply_policy(logits, *args, **kwargs)
@@ -234,7 +260,12 @@ class SamplerBackend(nn.Module):
             deterministic=deterministic,
         )
         return _with_provenance(
-            output, {**output.provenance, **dispatch.provenance, "backend_lib": self.backend}
+            output,
+            {
+                **output.provenance,
+                **dispatch.provenance,
+                "backend_lib": _backend_lib_for_dispatch(dispatch),
+            },
         )
 
     @torch.inference_mode()
@@ -261,10 +292,16 @@ class SamplerBackend(nn.Module):
             min_tokens_to_keep=min_tokens_to_keep,
         )
 
-        # Preserve explicit FlashInfer path on CUDA (and legacy tests that set
-        # ``sampler.backend = constants.BackendLib.FLASHINFER.value``).
+        # Preserve explicit FlashInfer path only when opted into via
+        # ``sampler.backend = constants.BackendLib.FLASHINFER.value`` (and not
+        # overridden by an explicit non-FlashInfer requested_backend).
+        explicit_non_flashinfer = (
+            self._requested_backend != "auto"
+            and self._requested_backend.lower() != constants.BackendLib.FLASHINFER.value
+        )
         use_flashinfer = (
             self.backend == constants.BackendLib.FLASHINFER.value
+            and not explicit_non_flashinfer
             and valid_mask is None
             and generator is None
             and seed is None
@@ -275,10 +312,7 @@ class SamplerBackend(nn.Module):
             try:
                 from flashinfer.sampling import top_k_renorm_probs, top_p_sampling_from_probs
             except ImportError as exc:
-                effective_strict = (
-                    strict_contract_enabled() if self._strict is None else self._strict
-                )
-                if effective_strict:
+                if self._effective_strict():
                     raise RuntimeError(
                         "FlashInfer sampling backend requested in strict mode, "
                         "but flashinfer is not installed"
