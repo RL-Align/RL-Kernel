@@ -281,6 +281,46 @@ def test_the_launcher_is_matched_not_arm_only(protocol):
     assert result["controls"]["software_revisions"]["differences"][0]["key"] == "arm.launcher"
 
 
+def _with_blocks(run: matching.RunArtefacts, actor_args: str, rollout_args: str) -> None:
+    """Both per-arm worker blocks, each with its own vLLM server arguments."""
+
+    for block, args in (("actor", actor_args), ("rollout", rollout_args)):
+        env = {"RL_KERNEL_AREAL_VLLM_SERVER_ARGS": args, "RL_KERNEL_AREAL_MODE": run.arm["name"]}
+        run.config.setdefault(block, {})["scheduling_spec"] = [
+            {"gpu": 1, "env_vars": env, "cmd": f"worker {run.arm['name']}"}
+        ]
+
+
+@pytest.mark.parametrize("block", ["actor", "rollout"])
+def test_vllm_server_args_are_compared_in_every_block(protocol, block):
+    """Each scheduling block's server arguments are a matched control of their own: a later
+    block must not hide a difference in an earlier one."""
+
+    b0, b1 = _artefacts("b0", "B0"), _artefacts("b1", "B1")
+    _with_blocks(b0, GRAPH_ARGS, GRAPH_ARGS)
+    _with_blocks(b1, GRAPH_ARGS, GRAPH_ARGS)
+    same = matching.compare(b0, b1, protocol=protocol)
+    assert same["matched"], same["mismatched_controls"]
+    assert same["controls"]["cuda_graph_mode"]["compared"] == 2
+    eager = '{"enforce_eager":true}'
+    _with_blocks(b1, *((eager, GRAPH_ARGS) if block == "actor" else (GRAPH_ARGS, eager)))
+    result = matching.compare(b0, b1, protocol=protocol)
+    assert result["mismatched_controls"] == ["cuda_graph_mode"]
+    (difference,) = result["controls"]["cuda_graph_mode"]["differences"]
+    assert difference["key"] == f"env.RL_KERNEL_AREAL_VLLM_SERVER_ARGS.{block}.scheduling_spec.0"
+    assert (difference["reference"], difference["candidate"]) == (GRAPH_ARGS, eager)
+
+
+def test_vllm_server_args_missing_from_one_block_is_a_difference(protocol):
+    b0, b1 = _artefacts("b0", "B0"), _artefacts("b1", "B1")
+    _with_blocks(b0, GRAPH_ARGS, GRAPH_ARGS)
+    _with_blocks(b1, GRAPH_ARGS, GRAPH_ARGS)
+    del b1.config["actor"]["scheduling_spec"][0]["env_vars"]["RL_KERNEL_AREAL_VLLM_SERVER_ARGS"]
+    result = matching.compare(b0, b1, protocol=protocol)
+    assert result["mismatched_controls"] == ["cuda_graph_mode"]
+    assert result["controls"]["cuda_graph_mode"]["differences"][0]["missing_in"] == "candidate"
+
+
 def test_grader_and_code_fingerprints(protocol, tmp_path):
     b0, b1 = _artefacts("b0", "B0"), _artefacts("b1", "B1")
     b1.code = {"grader": "h" * 16}

@@ -11,15 +11,16 @@ writes exact counts per update; this module totals a run's ``launch/stats.jsonl`
 
 Gate (``expect="strict"``), all must hold:
 
-- every update has the consistency counts (a run without them was not measured);
+- every update has valid consistency counts (a run without them was not measured);
 - every update measured the gate's other counters: the non-finite count, the mixed-version
   sequence population, its mismatch count whenever that population is non-empty, and the
   same-version maximum |delta logp| whenever the update has same-version tokens. A counter
-  that is absent was not measured and one that is not a finite number is invalid; neither is
-  read as zero. The prototype's stats write every count on every update, zero included, and
-  the maximum only for a non-empty population (``stats.record``), so a complete run has them
-  all. Older stats without these counters (the round-1 runs) fail strict as not measured:
-  there is no legacy pass;
+  that is absent was not measured, and one that is not a finite non-negative number (NaN,
+  inf, negative, not a number) is invalid; neither is read as zero, and a negative count
+  cannot cancel a positive one. The prototype's stats write every count on every update,
+  zero included, and the maximum only for a non-empty population (``stats.record``), so a
+  complete run has them all. Older stats without these counters (the round-1 runs) fail
+  strict as not measured: there is no legacy pass;
 - at least ``min_same_version_tokens`` same-version tokens over the run (not vacuous: in async
   runs every other update can be all lag-1);
 - zero same-version mismatching tokens, zero in mixed-version sequences, zero non-finite
@@ -102,9 +103,13 @@ DEFAULT_MIN_SAME_VERSION_TOKENS = 1
 
 
 def _number(value: Any) -> float | None:
+    """A counter's value, or None when it is not a finite non-negative number. Every counter is
+    a count or a maximum |delta logp|: a negative one is invalid, never summed (it would cancel
+    a positive mismatch count) or taken as a maximum."""
+
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return float(value) if math.isfinite(value) else None
+    return float(value) if math.isfinite(value) and value >= 0 else None
 
 
 def row_counts(stats: Mapping[str, Any]) -> dict[str, float | None]:
@@ -120,7 +125,8 @@ def missing_evidence(
     """Gate evidence a measured row lacks: name -> ``"missing"`` or ``"invalid"``.
 
     A needed counter is missing when its key is absent and invalid when its value is not a finite
-    number. A conditional counter is needed when its population count is positive, or unknown.
+    non-negative number. A conditional counter is needed when its population count is positive,
+    or unknown.
     """
 
     out: dict[str, str] = {}
@@ -293,10 +299,10 @@ def evaluate(
         if not rows:
             problems.append("no stats rows")
         if unmeasured:
-            problems.append(f"updates without consistency counts: {unmeasured[:10]}")
+            problems.append(f"updates without valid consistency counts: {unmeasured[:10]}")
         for name, by_status in incomplete.items():
             for status, steps in by_status.items():
-                what = "not measured" if status == "missing" else "not a finite number"
+                what = "not measured" if status == "missing" else "not a finite non-negative number"
                 problems.append(f"{name} {what} on {len(steps)} updates: {steps[:10]}")
         if same < min_same_version_tokens:
             problems.append(
