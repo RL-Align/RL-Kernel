@@ -23,10 +23,11 @@ from typing import Any, Callable
 
 import torch
 
+from rl_engine.backends.shared.triton.gemm.det_gemm import _BLOCK_K as _MAX_LEAF
+
 GemmFn = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
 
 SUPPORTED_TP_SIZES = (1, 2, 4, 8)
-_MAX_LEAF = 32
 
 
 def check_tp_aligned(size: int, tp_size: int, *, what: str = "dimension") -> int:
@@ -123,7 +124,8 @@ class _VocabParallelEmbedding(torch.autograd.Function):
         owned = (local >= 0) & (local < rows)
         local = torch.where(owned, local, torch.full_like(local, -1))
         out = weight_shard.index_select(0, local.clamp(min=0))
-        out = out * owned.unsqueeze(1).to(out.dtype)
+        # Overwrite, do not multiply: a non-finite row 0 would leak through ``NaN * 0``.
+        out = out.masked_fill(~owned.unsqueeze(1), 0)
         ctx.save_for_backward(local)
         ctx.weight_shape = tuple(weight_shard.shape)
         ctx.weight_dtype = weight_shard.dtype
