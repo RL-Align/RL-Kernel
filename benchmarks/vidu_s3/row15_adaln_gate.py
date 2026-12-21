@@ -112,8 +112,8 @@ def main() -> int:
         ).to(BF)
         wts[f"{stream}_adamod.modulate_proj.bias"] = (0.02 * torch.randn(4 * H, generator=g)).to(BF)
     bt = adaln.block_tables(emb, wts, fp32_silu=True, avatar=True)
-    ok = torch.equal(bt.table[bt.reference_row], bt.table[0])
-    for stream, row in (("c", bt.caption_row), ("a", bt.audio_row)):
+    ok = True
+    for stream, row in (("x", bt.reference_row), ("c", bt.caption_row), ("a", bt.audio_row)):
         ref = adaln.released_rows(
             emb[:1],
             wts[f"{stream}_adamod.modulate_proj.weight"],
@@ -166,9 +166,10 @@ def main() -> int:
     for name, o, r_, egl in zip(("d_temb", "d_weight", "d_bias"), ours, ex, eg):
         gate.accuracy(f"backward.{name}.vs_fp64", o, r_.grad, egl.grad, rel_tol=4e-3)
 
+    w_cpu, b_cpu = proj(H, seed=11)  # CPU weights: no device copy in the build time
     gate.time(
         "table.build_cpu_bf16",
-        lambda: adaln.step_table(emb, w, b, fp32_silu=True),
+        lambda: adaln.step_table(emb, w_cpu, b_cpu, fp32_silu=True),
         iters=3,
         warmup=1,
     )
