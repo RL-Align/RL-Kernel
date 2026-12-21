@@ -98,7 +98,9 @@ def sliced_config(fixture: str, release_config: Mapping[str, Any] | None = None)
     """The pinned ``config.json`` with only the layer count and ``layer_types`` cut."""
 
     count = len(layer_indices(fixture))
-    config = json.loads(json.dumps(release_config or load_release_config()))
+    config = json.loads(
+        json.dumps(load_release_config() if release_config is None else release_config)
+    )
     text = config["text_config"]
     text["num_hidden_layers"] = count
     text["layer_types"] = text["layer_types"][:count]
@@ -320,18 +322,24 @@ def materialize(
     finally:
         partial.unlink(missing_ok=True)
 
-    (target / CONFIG_FILE).write_text(
-        json.dumps(sliced_config(fixture, release_config), indent=2) + "\n", encoding="utf-8"
-    )
-    record = {
-        "schema": SCHEMA,
-        "fixture": fixture,
-        "full_model_evidence": False,
-        "note": NOT_FULL_MODEL,
-        "revision": manifest["revision"],
-        "content_sha256": manifest["fixtures"][fixture]["content_sha256"],
-    }
-    (target / RECORD_FILE).write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    try:
+        (target / CONFIG_FILE).write_text(
+            json.dumps(sliced_config(fixture, release_config), indent=2) + "\n", encoding="utf-8"
+        )
+        record = {
+            "schema": SCHEMA,
+            "fixture": fixture,
+            "full_model_evidence": False,
+            "note": NOT_FULL_MODEL,
+            "revision": manifest["revision"],
+            "content_sha256": manifest["fixtures"][fixture]["content_sha256"],
+        }
+        (target / RECORD_FILE).write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    except BaseException:
+        # a half-written fixture would be refused by the overwrite guard on the next run
+        for created in (weights, target / CONFIG_FILE, target / RECORD_FILE):
+            created.unlink(missing_ok=True)
+        raise
     return target
 
 
