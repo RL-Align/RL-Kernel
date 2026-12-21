@@ -378,8 +378,11 @@ class StrictInkling2Model:
             slots = table[layout.seg, layout.pos // block].long() * block + layout.pos % block
             ctx.slots[id(table)] = (table, block, slots)
         k_buf, v_buf = cache.kv_buffers(visit.logical)
-        k_buf[slots] = k
-        v_buf[slots] = v
+        from rl_engine.backends.shared.triton.inkling2_ws1.kv_store import kv_store
+
+        if not kv_store(k_buf, v_buf, slots, k, v):
+            k_buf[slots] = k
+            v_buf[slots] = v
         return k_buf, v_buf, table, block
 
     def _attention(self, ctx, visit: Visit, lw: LayerWeights, q_in, k_in, v_in):
