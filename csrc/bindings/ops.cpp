@@ -555,6 +555,12 @@ at::Tensor prefix_shared_attention(
 // DSv4 per-token-group FP8 activation quantization (csrc/cuda/quant/fp8_group_quant.cu)
 std::vector<torch::Tensor> fp8_group_quant_forward(torch::Tensor x, bool scale_ue8m0);
 std::vector<torch::Tensor> fp8_group_quant_tokens_forward(torch::Tensor x, bool scale_ue8m0);
+// Qwen4 QSA NVFP4 KV quantization, dequantization, and fused round-trip
+// (csrc/cuda/quant/nvfp4_kv_quant.cu)
+std::vector<torch::Tensor> nvfp4_kv_quantize_forward(torch::Tensor x);
+torch::Tensor nvfp4_kv_dequantize_forward(torch::Tensor packed, torch::Tensor scales,
+                                          int64_t out_dtype_code);
+torch::Tensor nvfp4_kv_roundtrip_forward(torch::Tensor x, int64_t out_dtype_code);
 // Qwen4 strict QSA indexer (csrc/cuda/indexer/qsa_indexer_score.cu).
 at::Tensor qsa_score_packed(at::Tensor q, at::Tensor k, at::Tensor qcu, at::Tensor kcu,
                             at::Tensor vis, int64_t width);
@@ -676,6 +682,10 @@ void dsv4_router_backward_dx(torch::Tensor logits, torch::Tensor ids, torch::Ten
 // P5-1 MXFP8 activation quantization (csrc/cuda/moe/mxfp8_act_quant.cu)
 std::vector<torch::Tensor> mxfp8_act_quant_forward_cuda(torch::Tensor x, bool check_finite);
 torch::Tensor mxfp8_act_quant_ste_backward_cuda(torch::Tensor dy);
+// QW4-20 partial rotary / interleaved mRoPE (csrc/cuda/rope/mrope_cuda.cu)
+torch::Tensor mrope_apply_cuda(torch::Tensor x, torch::Tensor cos, torch::Tensor sin,
+                               int64_t num_heads, int64_t seq_len, int64_t table_batch,
+                               bool token_major, double sin_sign);
 // DSv4 attention backward helpers (csrc/cuda/attention/dsv4_attn_bwd.cu)
 void dsv4_norm_rope_backward(torch::Tensor dy, c10::optional<torch::Tensor> src_rows,
                              c10::optional<torch::Tensor> x, c10::optional<torch::Tensor> w,
@@ -720,6 +730,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Per-token 1x128 FP8 E4M3 quantization with DeepGEMM-layout FP32 scales");
     m.def("fp8_group_quant_tokens_forward", &fp8_group_quant_tokens_forward,
           "Token-direction 128-group FP8 quantization of x.T for wgrad");
+    m.def("nvfp4_kv_quantize_forward", &nvfp4_kv_quantize_forward,
+          "Qwen4 QSA NVFP4 (E2M1 + per-16 E4M3FN) KV quantization");
+    m.def("nvfp4_kv_dequantize_forward", &nvfp4_kv_dequantize_forward,
+          "Qwen4 QSA NVFP4 (E2M1 + per-16 E4M3FN) KV dequantization");
+    m.def("nvfp4_kv_roundtrip_forward", &nvfp4_kv_roundtrip_forward,
+          "Qwen4 QSA fused single-pass NVFP4 KV fake-quant round-trip");
     m.def("qsa_score_packed", &qsa_score_packed);
     m.def("qsa_score_paged", &qsa_score_paged);
     m.def("qsa_compress_mean4", &qsa_compress_mean4);
@@ -785,6 +801,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("x"), py::arg("check_finite") = true);
     m.def("mxfp8_act_quant_ste_backward", &mxfp8_act_quant_ste_backward_cuda,
           "Straight-through estimator backward for mxfp8_act_quant (dX = dY)");
+    m.def("mrope_apply_cuda", &mrope_apply_cuda,
+          "Batch-invariant partial rotary / interleaved mRoPE apply CUDA (QW4-20)",
+          py::arg("x"), py::arg("cos"), py::arg("sin"), py::arg("num_heads"),
+          py::arg("seq_len"), py::arg("table_batch"), py::arg("token_major"),
+          py::arg("sin_sign"));
     m.def("dsv4_norm_rope_backward", &dsv4_norm_rope_backward,
           "DSv4 attention backward: (gathered) rows -> RoPE transpose -> RMSNorm backward",
           py::arg("dy"), py::arg("src_rows"), py::arg("x"), py::arg("w"), py::arg("positions"),
