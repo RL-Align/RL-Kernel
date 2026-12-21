@@ -292,5 +292,6 @@ def test_triton_runs_on_the_device_of_its_inputs():
     args = _inputs(8)
     want = _op("triton", *args)
     assert torch.cuda.current_device() == 0
-    got = _op("triton", *(t.to("cuda:1") for t in args))
+    # through the host: a GPU-to-GPU copy would open peer access and hide a wrong launch device
+    got = _op("triton", *(t.cpu().to("cuda:1") for t in args))
     assert all(_same(x.cpu(), y.cpu()) for x, y in zip(got, want, strict=True))
