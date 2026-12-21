@@ -74,7 +74,10 @@ def _record_tensor(
 
 def _encode_key_segment(key: Any) -> str:
     if isinstance(key, str):
-        return key.replace("\\", "\\\\").replace(".", "\\.")
+        escaped = key.replace("\\", "\\\\")
+        for character in (".", "[", "]", "<", ">"):
+            escaped = escaped.replace(character, f"\\{character}")
+        return escaped
     return f"<{type(key).__name__}:{key!r}>"
 
 
@@ -139,7 +142,7 @@ def _collect_call_inputs(
     for index, value in enumerate(args):
         _collect_tensor_records(
             value,
-            prefix=f"arg{index}",
+            prefix=f"args[{index}]",
             record_name_prefix=record_name_prefix,
             role="pass_input",
             layout=layout,
@@ -149,7 +152,7 @@ def _collect_call_inputs(
     for key in sorted(kwargs, key=str):
         _collect_tensor_records(
             kwargs[key],
-            prefix=str(key),
+            prefix=_encode_key_segment(key),
             record_name_prefix=record_name_prefix,
             role="pass_input",
             layout=layout,
@@ -416,7 +419,7 @@ class ReferenceCaptureHooks:
             )
             return None
         pass_index, context, inputs = self._pending.pop()
-        if output is None:
+        if output is None or isinstance(output, BaseException):
             self._events.append(HookEvent("forward_failed", context, pass_index))
             return None
         record_prefix = f"pass.{pass_index}.{context}"
@@ -502,6 +505,12 @@ class ReferenceCaptureHooks:
             _active_capture_owner(self._transformer) is None,
             "capture hooks are already installed on this transformer",
         )
+        self._events = []
+        self._passes = []
+        self._next_pass_index = 0
+        self._context_stack.clear()
+        self._pending.clear()
+        self._cleanup_error = None
         try:
             self._pre_handle = self._transformer.register_forward_pre_hook(
                 self._pre_forward,
@@ -631,23 +640,47 @@ class _StructuredSnapshot:
     fields: tuple[tuple[str, Any], ...]
 
 
+@dataclass(frozen=True)
+class _TensorSnapshot:
+    tensor: torch.Tensor
+    device: str
+
+
 def _structured_type_name(value: Any) -> str:
     value_type = type(value)
     return f"{value_type.__module__}.{value_type.__qualname__}"
 
 
-def _clone_output(value: Any, *, copy_tensors: bool = True) -> Any:
+def _clone_output(
+    value: Any,
+    *,
+    copy_tensors: bool = True,
+    to_cpu: bool = False,
+) -> Any:
     if isinstance(value, torch.Tensor):
+        if to_cpu:
+            copied = value.detach().to(device="cpu", copy=True)
+            return _TensorSnapshot(tensor=copied, device=str(value.device))
         return value.detach().clone() if copy_tensors else value
     if isinstance(value, np.ndarray):
         return value.copy() if copy_tensors else value
     if isinstance(value, Mapping):
-        return {key: _clone_output(value[key], copy_tensors=copy_tensors) for key in value}
+        return {
+            key: _clone_output(value[key], copy_tensors=copy_tensors, to_cpu=to_cpu)
+            for key in value
+        }
     if is_dataclass(value) and not isinstance(value, type):
         return _StructuredSnapshot(
             type_name=_structured_type_name(value),
             fields=tuple(
-                (field.name, _clone_output(getattr(value, field.name), copy_tensors=copy_tensors))
+                (
+                    field.name,
+                    _clone_output(
+                        getattr(value, field.name),
+                        copy_tensors=copy_tensors,
+                        to_cpu=to_cpu,
+                    ),
+                )
                 for field in fields(value)
             ),
         )
@@ -655,24 +688,38 @@ def _clone_output(value: Any, *, copy_tensors: bool = True) -> Any:
         return _StructuredSnapshot(
             type_name=_structured_type_name(value),
             fields=tuple(
-                (name, _clone_output(item, copy_tensors=copy_tensors))
+                (name, _clone_output(item, copy_tensors=copy_tensors, to_cpu=to_cpu))
                 for name, item in zip(value._fields, value, strict=True)
             ),
         )
     if isinstance(value, tuple):
-        return tuple(_clone_output(item, copy_tensors=copy_tensors) for item in value)
+        return tuple(
+            _clone_output(item, copy_tensors=copy_tensors, to_cpu=to_cpu) for item in value
+        )
     if isinstance(value, list):
-        return [_clone_output(item, copy_tensors=copy_tensors) for item in value]
+        return [_clone_output(item, copy_tensors=copy_tensors, to_cpu=to_cpu) for item in value]
     return value
 
 
-def _tensor_mismatch(expected: torch.Tensor, actual: torch.Tensor) -> str | None:
+def _tensor_parts(value: torch.Tensor | _TensorSnapshot) -> tuple[torch.Tensor, str]:
+    if isinstance(value, _TensorSnapshot):
+        return value.tensor, value.device
+    return value, str(value.device)
+
+
+def _tensor_mismatch(
+    expected: torch.Tensor,
+    actual: torch.Tensor,
+    *,
+    expected_device: str,
+    actual_device: str,
+) -> str | None:
     if expected.shape != actual.shape:
         return f"shape {tuple(expected.shape)} != {tuple(actual.shape)}"
     if expected.dtype != actual.dtype:
         return f"dtype {expected.dtype} != {actual.dtype}"
-    if expected.device != actual.device:
-        return f"device {expected.device} != {actual.device}"
+    if expected_device != actual_device:
+        return f"device {expected_device} != {actual_device}"
     expected_bytes = expected.detach().to(device="cpu").contiguous().reshape(-1).view(torch.uint8)
     actual_bytes = actual.detach().to(device="cpu").contiguous().reshape(-1).view(torch.uint8)
     if not torch.equal(expected_bytes, actual_bytes):
@@ -703,10 +750,21 @@ def _output_mismatch(expected: Any, actual: Any, *, path: str = "output") -> str
             if mismatch is not None:
                 return mismatch
         return None
-    if isinstance(expected, torch.Tensor) or isinstance(actual, torch.Tensor):
-        if not isinstance(expected, torch.Tensor) or not isinstance(actual, torch.Tensor):
+    if isinstance(expected, (torch.Tensor, _TensorSnapshot)) or isinstance(
+        actual, (torch.Tensor, _TensorSnapshot)
+    ):
+        if not isinstance(expected, (torch.Tensor, _TensorSnapshot)) or not isinstance(
+            actual, (torch.Tensor, _TensorSnapshot)
+        ):
             return f"{path}: tensor/non-tensor mismatch"
-        mismatch = _tensor_mismatch(expected, actual)
+        expected_tensor, expected_device = _tensor_parts(expected)
+        actual_tensor, actual_device = _tensor_parts(actual)
+        mismatch = _tensor_mismatch(
+            expected_tensor,
+            actual_tensor,
+            expected_device=expected_device,
+            actual_device=actual_device,
+        )
         return None if mismatch is None else f"{path}: {mismatch}"
     if isinstance(expected, Mapping) or isinstance(actual, Mapping):
         if not isinstance(expected, Mapping) or not isinstance(actual, Mapping):
@@ -822,7 +880,7 @@ def verify_reference_capture(
     _restore_rng(initial_rng, validated_generators)
     baseline_output = run()
     baseline_rng = _snapshot_rng(validated_generators)
-    baseline_frozen = _clone_output(baseline_output)
+    baseline_frozen = _clone_output(baseline_output, to_cpu=True)
     del baseline_output
 
     _restore_rng(initial_rng, validated_generators)

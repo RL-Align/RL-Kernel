@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import weakref
 from contextlib import contextmanager
@@ -25,6 +26,15 @@ from rl_engine.models.kandinsky.reference_capture import (
     ReferenceCaptureTrace,
     verify_reference_capture,
 )
+
+
+def _independent_digest(tensor: torch.Tensor, *, layout: str = "captured") -> str:
+    cpu = tensor.detach().to(device="cpu").contiguous()
+    dtype = str(cpu.dtype).replace("torch.", "")
+    shape = tuple(int(dim) for dim in cpu.shape)
+    raw = cpu.reshape(-1).view(torch.uint8).numpy().tobytes()
+    header = f"{dtype}|{shape}|{layout}|".encode("utf-8")
+    return hashlib.sha256(header + raw).hexdigest()
 
 
 class _SyntheticTransformer(torch.nn.Module):
@@ -245,15 +255,8 @@ def test_capture_records_ordered_passes_and_copies_tensors():
     pipeline = _SyntheticPipeline(transformer)
     generator = torch.Generator().manual_seed(17)
     inputs = _trace_inputs()
-    input_records = {
-        key: TensorRecord.from_tensor(
-            value.clone(),
-            name=f"capture.input.{key}",
-            role="pipeline_input",
-            layout="captured",
-        )
-        for key, value in inputs.items()
-    }
+    expected_input_digests = {key: _independent_digest(value) for key, value in inputs.items()}
+    expected_input_shapes = {key: tuple(value.shape) for key, value in inputs.items()}
     hooks = ReferenceCaptureHooks(
         pipeline,
         revision="ef7ba9b21e62e9d6febe970c1c2f59be0c8f3098",
@@ -269,11 +272,15 @@ def test_capture_records_ordered_passes_and_copies_tensors():
     trace = hooks.trace()
     assert trace.schema_version == REFERENCE_CAPTURE_SCHEMA_VERSION
     assert trace.revision == "ef7ba9b21e62e9d6febe970c1c2f59be0c8f3098"
-    assert list(trace.inputs) == sorted(input_records)
-    for key, expected in input_records.items():
-        assert trace.inputs[key].digest == expected.digest
-        assert trace.inputs[key].role == "pipeline_input"
-        assert trace.inputs[key].layout == "captured"
+    assert list(trace.inputs) == sorted(expected_input_digests)
+    for key, expected_digest in expected_input_digests.items():
+        record = trace.inputs[key]
+        assert record.name == f"capture.input.{key}"
+        assert record.digest == expected_digest
+        assert record.role == "pipeline_input"
+        assert record.device == "cpu"
+        assert record.layout == "captured"
+        assert record.shape == expected_input_shapes[key]
 
     assert [captured.index for captured in trace.passes] == [0, 1, 2, 3]
     assert [captured.context for captured in trace.passes] == [
@@ -317,51 +324,35 @@ def test_capture_records_ordered_passes_and_copies_tensors():
         transformer.expected_inputs,
         strict=True,
     ):
-        assert (
-            captured.inputs["hidden_states"].digest
-            == TensorRecord.from_tensor(
-                expected_video_in,
-                name=captured.inputs["hidden_states"].name,
-                role="pass_input",
-                layout="captured",
-                device="cpu",
-            ).digest
-        )
-        assert (
-            captured.inputs["audio_hidden_states"].digest
-            == TensorRecord.from_tensor(
-                expected_audio_in,
-                name=captured.inputs["audio_hidden_states"].name,
-                role="pass_input",
-                layout="captured",
-                device="cpu",
-            ).digest
-        )
+        prefix = f"pass.{captured.index}.{captured.context}"
+        for key, expected_tensor in (
+            ("hidden_states", expected_video_in),
+            ("audio_hidden_states", expected_audio_in),
+        ):
+            record = captured.inputs[key]
+            assert record.name == f"{prefix}.{key}"
+            assert record.role == "pass_input"
+            assert record.device == "cpu"
+            assert record.layout == "captured"
+            assert record.shape == tuple(expected_tensor.shape)
+            assert record.digest == _independent_digest(expected_tensor)
     for captured, (expected_video_out, expected_audio_out) in zip(
         trace.passes,
         transformer.expected_outputs,
         strict=True,
     ):
-        assert (
-            captured.outputs["output.0"].digest
-            == TensorRecord.from_tensor(
-                expected_video_out,
-                name=captured.outputs["output.0"].name,
-                role="pass_output",
-                layout="captured",
-                device="cpu",
-            ).digest
-        )
-        assert (
-            captured.outputs["output.1"].digest
-            == TensorRecord.from_tensor(
-                expected_audio_out,
-                name=captured.outputs["output.1"].name,
-                role="pass_output",
-                layout="captured",
-                device="cpu",
-            ).digest
-        )
+        prefix = f"pass.{captured.index}.{captured.context}"
+        for key, expected_tensor in (
+            ("output.0", expected_video_out),
+            ("output.1", expected_audio_out),
+        ):
+            record = captured.outputs[key]
+            assert record.name == f"{prefix}.{key}"
+            assert record.role == "pass_output"
+            assert record.device == "cpu"
+            assert record.layout == "captured"
+            assert record.shape == tuple(expected_tensor.shape)
+            assert record.digest == _independent_digest(expected_tensor)
     assert output["steps"] == 2
     assert torch.isfinite(output["frames"]).all()
     assert json.loads(trace.to_json()) == trace.to_dict()
@@ -861,11 +852,94 @@ def test_tensor_record_paths_do_not_collide_for_dotted_or_typed_keys():
     with hooks:
         transformer(hidden_states=torch.tensor([1.0]))
     trace = hooks.trace()
-    assert len(trace.passes[0].outputs) == 4
-    assert len(set(trace.passes[0].outputs)) == 4
+    outputs = trace.passes[0].outputs
+    assert set(outputs) == {
+        "output.a\\.b",
+        "output.a.b",
+        "output.<int:1>",
+        "output.1",
+    }
+    expected_values = {
+        "output.a\\.b": torch.tensor([1.0]),
+        "output.a.b": torch.tensor([2.0]),
+        "output.<int:1>": torch.tensor([3.0]),
+        "output.1": torch.tensor([4.0]),
+    }
+    for key, expected_tensor in expected_values.items():
+        assert outputs[key].digest == _independent_digest(expected_tensor)
+
+
+def test_tensor_record_input_paths_do_not_collide_for_positional_and_escaped_keys():
+    class _CollidingInputsTransformer(torch.nn.Module):
+        @contextmanager
+        def cache_context(self, name: str, **kwargs: Any) -> Iterator[None]:
+            yield
+
+        def forward(self, *args: Any, **kwargs: Any) -> torch.Tensor:
+            return torch.tensor([0.0])
+
+    transformer = _CollidingInputsTransformer()
+    pipeline = _TransformerOnlyPipeline(transformer)
+    hooks = ReferenceCaptureHooks(
+        pipeline,
+        revision="rev",
+        inputs={"x": torch.tensor([1.0])},
+    )
+    tensors = {
+        "args[0]": torch.tensor([1.0]),
+        "arg0": torch.tensor([2.0]),
+        "a\\.b": torch.tensor([3.0]),
+        "a.b": torch.tensor([4.0]),
+    }
+    with hooks:
+        transformer(
+            torch.tensor([1.0]),
+            arg0=torch.tensor([2.0]),
+            **{
+                "a.b": torch.tensor([3.0]),
+                "a": {"b": torch.tensor([4.0])},
+            },
+        )
+    trace = hooks.trace()
+    captured_inputs = trace.passes[0].inputs
+    assert set(captured_inputs) == set(tensors)
+    for key, expected_tensor in tensors.items():
+        assert captured_inputs[key].digest == _independent_digest(expected_tensor)
+
+
+def test_reinstall_resets_capture_session_state():
+    transformer = _SyntheticTransformer()
+    pipeline = _SyntheticPipeline(transformer)
+    hooks = ReferenceCaptureHooks(pipeline, revision="rev", inputs=_trace_inputs())
+    with hooks:
+        _make_run(pipeline, generator=torch.Generator().manual_seed(46))()
+    first_trace = hooks.trace()
+    assert len(first_trace.passes) == 4
+    with hooks:
+        _make_run(pipeline, generator=torch.Generator().manual_seed(47))()
+    second_trace = hooks.trace()
+    assert len(second_trace.passes) == 4
+    assert [captured.index for captured in second_trace.passes] == [0, 1, 2, 3]
+    assert len(second_trace.events) == 16
+
+
+def test_post_forward_treats_exception_output_as_failed_pass():
+    transformer = _SyntheticTransformer()
+    pipeline = _SyntheticPipeline(transformer)
+    hooks = ReferenceCaptureHooks(pipeline, revision="rev", inputs=_trace_inputs())
+    hooks.install()
+    try:
+        hooks._pre_forward(transformer, (), {"hidden_states": torch.tensor([1.0])})
+        hooks._post_forward(transformer, (), RuntimeError("boom"))
+        assert hooks.passes == ()
+        assert hooks.events[-1].kind == "forward_failed"
+        assert hooks._pending == []
+    finally:
+        hooks.detach()
 
 
 def test_cuda_rng_snapshot_failure_is_surfaced(monkeypatch):
+    """CUDA RNG verification is intentionally fail-closed when CUDA is available."""
     pipeline = _SyntheticPipeline(_SyntheticTransformer())
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
 
