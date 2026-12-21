@@ -87,17 +87,50 @@ def _validate_tensor(tensor: Any, name: str) -> torch.Tensor:
         tensor.layout == torch.strided,
         f"{name} must have a strided tensor layout, got {tensor.layout}",
     )
+    _require(tensor.numel() > 0, f"{name} must not be empty")
     return tensor
 
 
 def _validate_epsilon(epsilon: Any, epsilon_version: Any) -> tuple[float, str]:
     normalized_epsilon = _require_positive_number(epsilon, "epsilon")
     version = _require_label(epsilon_version, "epsilon_version")
+    if normalized_epsilon == NORMALIZED_L2_EPSILON:
+        _require(
+            version == NORMALIZED_L2_EPSILON_VERSION,
+            f"epsilon {normalized_epsilon!r} requires epsilon_version "
+            f"{NORMALIZED_L2_EPSILON_VERSION!r}",
+        )
+    else:
+        _require(
+            version != NORMALIZED_L2_EPSILON_VERSION,
+            "custom epsilon requires a new epsilon_version",
+        )
     return normalized_epsilon, version
 
 
 def _dtype_name(dtype: torch.dtype) -> str:
     return str(dtype).replace("torch.", "")
+
+
+def _normalize_dtype_operand(value: Any, name: str) -> str:
+    if isinstance(value, torch.dtype):
+        return _dtype_name(value)
+    return _require_label(value, name)
+
+
+def _validate_expected_dtype_pair(
+    expected_dtype_pair: Any,
+) -> tuple[str, str] | None:
+    if expected_dtype_pair is None:
+        return None
+    _require(
+        isinstance(expected_dtype_pair, (tuple, list)) and len(expected_dtype_pair) == 2,
+        "expected_dtype_pair must be a (candidate_dtype, reference_dtype) pair or None",
+    )
+    return (
+        _normalize_dtype_operand(expected_dtype_pair[0], "expected_dtype_pair candidate"),
+        _normalize_dtype_operand(expected_dtype_pair[1], "expected_dtype_pair reference"),
+    )
 
 
 def _finite_or_none(value: float) -> float | None:
@@ -143,11 +176,13 @@ class FirstMismatch:
     stream: str
     boundary: str
     flat_index: int
-    coordinate: tuple[int, ...]
+    coordinate: tuple[int, ...] | None
     candidate_value: float | None
     reference_value: float | None
     abs_error: float | None
     reason: str
+    candidate_shape: tuple[int, ...] | None = None
+    reference_shape: tuple[int, ...] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -155,11 +190,17 @@ class FirstMismatch:
             "stream": self.stream,
             "boundary": self.boundary,
             "flat_index": self.flat_index,
-            "coordinate": list(self.coordinate),
+            "coordinate": None if self.coordinate is None else list(self.coordinate),
             "candidate_value": self.candidate_value,
             "reference_value": self.reference_value,
             "abs_error": self.abs_error,
             "reason": self.reason,
+            "candidate_shape": (
+                None if self.candidate_shape is None else list(self.candidate_shape)
+            ),
+            "reference_shape": (
+                None if self.reference_shape is None else list(self.reference_shape)
+            ),
         }
 
 
@@ -191,7 +232,7 @@ class TensorComparison:
     limits: ComparisonLimits | None
     violated_limits: tuple[str, ...]
     failure_reason: str | None
-    passed: bool
+    passed: bool | None
 
     @property
     def relative_l2_error(self) -> float | None:
@@ -239,6 +280,7 @@ class FixtureTensorPair:
     boundary: str
     candidate: torch.Tensor
     reference: torch.Tensor
+    limits: ComparisonLimits | None = None
 
 
 @dataclass(frozen=True)
@@ -246,7 +288,7 @@ class FixtureComparisonReport:
     """Comparison report over an ordered fixture tensor list."""
 
     comparisons: tuple[TensorComparison, ...]
-    passed: bool
+    passed: bool | None
     first_mismatch: FirstMismatch | None
     schema_version: str = COMPARISON_SCHEMA_VERSION
 
@@ -314,6 +356,10 @@ class ThresholdProposal:
             normalized: dict[str, float] = {}
             for key, value in mapping.items():
                 _require_label(key, f"{field_name} key")
+                _require(
+                    key in METRIC_NAMES,
+                    f"{field_name} has unsupported metric {key!r}",
+                )
                 normalized[key] = _require_nonnegative_number(value, f"{field_name}[{key!r}]")
             object.__setattr__(self, field_name, MappingProxyType(normalized))
 
@@ -375,6 +421,7 @@ def compare_tensors(
     boundary: str,
     name: str = "tensor",
     limits: ComparisonLimits | None = None,
+    expected_dtype_pair: tuple[str | torch.dtype, str | torch.dtype] | None = None,
     epsilon: float = NORMALIZED_L2_EPSILON,
     epsilon_version: str = NORMALIZED_L2_EPSILON_VERSION,
 ) -> TensorComparison:
@@ -390,10 +437,14 @@ def compare_tensors(
             isinstance(limits, ComparisonLimits),
             "limits must be a ComparisonLimits instance",
         )
+    dtype_pair = _validate_expected_dtype_pair(expected_dtype_pair)
 
     candidate_dtype = _dtype_name(candidate.dtype)
     reference_dtype = _dtype_name(reference.dtype)
     dtype_matches = candidate.dtype == reference.dtype
+    dtype_ok = (
+        dtype_matches if dtype_pair is None else (candidate_dtype, reference_dtype) == dtype_pair
+    )
     candidate_shape = tuple(int(dim) for dim in candidate.shape)
     reference_shape = tuple(int(dim) for dim in reference.shape)
     candidate_numel = int(candidate.numel())
@@ -426,7 +477,19 @@ def compare_tensors(
             normalized_l2_denominator=None,
             epsilon=epsilon,
             epsilon_version=epsilon_version,
-            first_mismatch=None,
+            first_mismatch=FirstMismatch(
+                name=name,
+                stream=stream,
+                boundary=boundary,
+                flat_index=0,
+                coordinate=None,
+                candidate_value=None,
+                reference_value=None,
+                abs_error=None,
+                reason="shape_mismatch",
+                candidate_shape=candidate_shape,
+                reference_shape=reference_shape,
+            ),
             limits=limits,
             violated_limits=(),
             failure_reason="shape_mismatch",
@@ -532,20 +595,33 @@ def compare_tensors(
         "normalized_l2_error": normalized_l2_error,
     }
     violated_limits: tuple[str, ...] = ()
+    passed: bool | None
     if any(value is None for value in metrics.values()):
         passed = False
         failure_reason = "nonfinite_metrics"
     else:
+        has_graded_limit = False
         if limits is not None:
             limit_values = limits.to_dict()
+            has_graded_limit = any(value is not None for value in limit_values.values())
             violated_limits = tuple(
                 metric_name
                 for metric_name in METRIC_NAMES
                 if limit_values[metric_name] is not None
                 and metrics[metric_name] > limit_values[metric_name]
             )
-        passed = not violated_limits
-        failure_reason = None if passed else "limit_exceeded"
+        if not dtype_ok:
+            passed = False
+            failure_reason = "dtype_mismatch"
+        elif not has_graded_limit:
+            passed = None
+            failure_reason = "no_limits"
+        elif violated_limits:
+            passed = False
+            failure_reason = "limit_exceeded"
+        else:
+            passed = True
+            failure_reason = None
 
     return TensorComparison(
         name=name,
@@ -595,6 +671,7 @@ def compare_fixture(
             isinstance(pair, FixtureTensorPair),
             f"pairs[{index}] must be a FixtureTensorPair",
         )
+        pair_limits = pair.limits if pair.limits is not None else limits
         comparisons.append(
             compare_tensors(
                 pair.candidate,
@@ -602,7 +679,7 @@ def compare_fixture(
                 stream=pair.stream,
                 boundary=pair.boundary,
                 name=pair.name,
-                limits=limits,
+                limits=pair_limits,
                 epsilon=epsilon,
                 epsilon_version=epsilon_version,
             )
@@ -611,8 +688,14 @@ def compare_fixture(
         (comparison.first_mismatch for comparison in comparisons if comparison.first_mismatch),
         None,
     )
+    if any(comparison.passed is False for comparison in comparisons):
+        report_passed: bool | None = False
+    elif any(comparison.passed is None for comparison in comparisons):
+        report_passed = None
+    else:
+        report_passed = True
     return FixtureComparisonReport(
         comparisons=tuple(comparisons),
-        passed=all(comparison.passed for comparison in comparisons),
+        passed=report_passed,
         first_mismatch=first_mismatch,
     )

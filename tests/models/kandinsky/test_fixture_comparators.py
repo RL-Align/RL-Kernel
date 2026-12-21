@@ -65,7 +65,8 @@ def test_metrics_are_reported_separately():
     assert result.first_mismatch.abs_error == 1.0
     assert result.first_mismatch.reason == "value_mismatch"
     assert result.limits is None
-    assert result.passed is True
+    assert result.passed is None
+    assert result.failure_reason == "no_limits"
 
 
 def test_identical_tensors_pass_zero_limits():
@@ -122,12 +123,12 @@ def test_zero_and_small_denominators_use_versioned_epsilon():
         torch.tensor([1e-13]),
         stream="video",
         boundary="tiny",
-        epsilon=1e-12,
+        epsilon=1e-13,
         epsilon_version="fixture-epsilon-v2",
     )
-    assert tiny.normalized_l2_denominator == 1e-12
-    assert tiny.normalized_l2_error == pytest.approx(0.1)
-    assert tiny.epsilon == 1e-12
+    assert tiny.normalized_l2_denominator == 1e-13
+    assert tiny.normalized_l2_error == pytest.approx(1.0)
+    assert tiny.epsilon == 1e-13
     assert tiny.epsilon_version == "fixture-epsilon-v2"
 
 
@@ -171,7 +172,13 @@ def test_shape_and_axis_changes_are_detected():
     assert wrong_shape.candidate_shape == (3, 2)
     assert wrong_shape.reference_shape == (2, 3)
     assert wrong_shape.max_abs_error is None
-    assert wrong_shape.first_mismatch is None
+    assert wrong_shape.first_mismatch is not None
+    assert wrong_shape.first_mismatch.reason == "shape_mismatch"
+    assert wrong_shape.first_mismatch.stream == "video"
+    assert wrong_shape.first_mismatch.boundary == "block.input"
+    assert wrong_shape.first_mismatch.coordinate is None
+    assert wrong_shape.first_mismatch.candidate_shape == (3, 2)
+    assert wrong_shape.first_mismatch.reference_shape == (2, 3)
     assert wrong_shape.failure_reason == "shape_mismatch"
     assert wrong_shape.passed is False
 
@@ -210,6 +217,7 @@ def test_dtype_change_is_recorded_and_fails_tight_limits():
     assert result.candidate_shape == result.reference_shape == (3,)
     assert result.max_abs_error > 0.0
     assert result.passed is False
+    assert result.failure_reason == "dtype_mismatch"
     assert "max_abs_error" in result.violated_limits
     assert result.first_mismatch is not None
 
@@ -227,7 +235,33 @@ def test_dtype_change_is_recorded_and_fails_tight_limits():
     assert same_values.dtype_matches is False
     assert same_values.max_abs_error == 0.0
     assert same_values.normalized_l2_error == 0.0
-    assert same_values.passed is True
+    assert same_values.failure_reason == "dtype_mismatch"
+    assert same_values.passed is False
+
+    declared = compare_tensors(
+        reference.to(torch.float64),
+        reference,
+        stream="video",
+        boundary="latent",
+        limits=ComparisonLimits(
+            max_abs_error=0.0,
+            max_relative_error=0.0,
+            normalized_l2_error=0.0,
+        ),
+        expected_dtype_pair=("float64", "float32"),
+    )
+    assert declared.passed is True
+    assert declared.failure_reason is None
+    wrong_pair = compare_tensors(
+        reference.to(torch.float64),
+        reference,
+        stream="video",
+        boundary="latent",
+        limits=ComparisonLimits(max_abs_error=0.0),
+        expected_dtype_pair=("float32", "float64"),
+    )
+    assert wrong_pair.passed is False
+    assert wrong_pair.failure_reason == "dtype_mismatch"
 
 
 def test_compare_fixture_tracks_first_mismatch_by_stream_and_boundary():
@@ -312,30 +346,139 @@ def test_huge_integer_validation_errors_are_wrapped():
         )
 
 
-def test_empty_tensor_metrics_are_zero():
+def test_empty_tensors_are_rejected():
     empty = torch.empty((0, 3), dtype=torch.float32)
     other = torch.empty((0, 3), dtype=torch.float32)
-    result = compare_tensors(
-        empty,
-        other,
+    with pytest.raises(FixtureComparisonError, match="candidate must not be empty"):
+        compare_tensors(empty, other, stream="video", boundary="empty")
+
+
+def test_comparison_without_limits_is_not_graded():
+    tensor = torch.ones(2)
+    zero = torch.zeros(2)
+    result = compare_tensors(tensor, zero, stream="video", boundary="ungraded")
+    assert result.passed is None
+    assert result.failure_reason == "no_limits"
+    empty_limits = compare_tensors(
+        tensor,
+        zero,
         stream="video",
-        boundary="empty",
-        limits=ComparisonLimits(
-            max_abs_error=0.0,
-            max_relative_error=0.0,
-            normalized_l2_error=0.0,
-        ),
+        boundary="ungraded",
+        limits=ComparisonLimits(),
     )
-    assert result.candidate_numel == 0
-    assert result.reference_numel == 0
-    assert result.candidate_finite_count == 0
-    assert result.reference_finite_count == 0
-    assert result.all_finite is True
-    assert result.max_abs_error == 0.0
-    assert result.max_relative_error == 0.0
-    assert result.normalized_l2_error == 0.0
-    assert result.first_mismatch is None
-    assert result.passed is True
+    assert empty_limits.passed is None
+    assert empty_limits.failure_reason == "no_limits"
+    report = compare_fixture(
+        [
+            FixtureTensorPair(
+                name="pair",
+                stream="video",
+                boundary="ungraded",
+                candidate=tensor,
+                reference=zero,
+            )
+        ]
+    )
+    assert report.passed is None
+    assert report.comparisons[0].failure_reason == "no_limits"
+
+
+def test_compare_fixture_supports_per_pair_limits_and_ungraded_mix():
+    first_pair = FixtureTensorPair(
+        name="first",
+        stream="video",
+        boundary="block0",
+        candidate=torch.ones(2),
+        reference=torch.ones(2),
+        limits=ComparisonLimits(max_abs_error=0.0),
+    )
+    second_pair = FixtureTensorPair(
+        name="second",
+        stream="audio",
+        boundary="block9",
+        candidate=torch.ones(2),
+        reference=torch.zeros(2),
+    )
+    report = compare_fixture([first_pair, second_pair])
+    assert report.comparisons[0].passed is True
+    assert report.comparisons[1].passed is None
+    assert report.passed is None
+
+    failing_report = compare_fixture([first_pair], limits=ComparisonLimits(max_abs_error=10.0))
+    assert failing_report.passed is True
+    first_pair_failing = FixtureTensorPair(
+        name="first",
+        stream="video",
+        boundary="block0",
+        candidate=torch.ones(2),
+        reference=torch.zeros(2),
+        limits=ComparisonLimits(max_abs_error=0.0),
+    )
+    assert compare_fixture([first_pair_failing]).passed is False
+
+
+def test_first_mismatch_includes_shape_failure_by_stream_and_boundary():
+    pairs = [
+        FixtureTensorPair(
+            name="video_latent",
+            stream="video",
+            boundary="block0",
+            candidate=torch.zeros(2, 3),
+            reference=torch.zeros(3, 2),
+        ),
+        FixtureTensorPair(
+            name="audio_velocity",
+            stream="audio",
+            boundary="block9",
+            candidate=torch.ones(2),
+            reference=torch.zeros(2),
+        ),
+    ]
+    report = compare_fixture(pairs, limits=ComparisonLimits(max_abs_error=0.0))
+    assert report.passed is False
+    assert report.first_mismatch is not None
+    assert report.first_mismatch.stream == "video"
+    assert report.first_mismatch.boundary == "block0"
+    assert report.first_mismatch.reason == "shape_mismatch"
+    assert report.first_mismatch_by_stream["video"] is not None
+    assert report.first_mismatch_by_stream["video"].reason == "shape_mismatch"
+
+
+def test_epsilon_version_is_bound_to_epsilon_value():
+    tensor = torch.zeros(2)
+    with pytest.raises(FixtureComparisonError, match="requires epsilon_version"):
+        compare_tensors(
+            tensor,
+            tensor,
+            stream="video",
+            boundary="b",
+            epsilon=NORMALIZED_L2_EPSILON,
+            epsilon_version="fixture-epsilon-v2",
+        )
+    with pytest.raises(FixtureComparisonError, match="custom epsilon requires a new "):
+        compare_tensors(
+            tensor,
+            tensor,
+            stream="video",
+            boundary="b",
+            epsilon=1e9,
+        )
+    with pytest.raises(FixtureComparisonError, match="custom epsilon requires a new "):
+        ThresholdProposal(
+            case_id="seed17",
+            proposed_thresholds={"max_abs_error": 0.1},
+            reference_variance={"max_abs_error": 0.0},
+            epsilon=1e9,
+        )
+
+
+def test_threshold_proposal_rejects_unknown_metric_names():
+    with pytest.raises(FixtureComparisonError, match="unsupported metric"):
+        ThresholdProposal(
+            case_id="seed17",
+            proposed_thresholds={"max_abs_eror": 0.1},
+            reference_variance={"max_abs_error": 0.0},
+        )
 
 
 @pytest.mark.parametrize(
