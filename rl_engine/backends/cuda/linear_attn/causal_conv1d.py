@@ -38,8 +38,10 @@ def prepare_packed_arguments(
     if x.shape[1] != channels or state.shape[1:] != (channels, width - 1) or width < 2:
         raise ValueError("x, weight and state disagree on channels or width")
     for name, tensor in (("x", x), ("weight", weight), ("state", state)):
-        if not tensor.is_floating_point() or tensor.device != x.device:
-            raise ValueError(f"{name} must be floating point on the input device")
+        if tensor.dtype not in (torch.float32, torch.bfloat16, torch.float16):
+            raise ValueError(f"{name} must be FP32, BF16 or FP16")  # the kernel computes in FP32
+        if tensor.device != x.device:
+            raise ValueError(f"{name} must be on the input device")
         if not tensor.is_contiguous():
             raise ValueError(f"{name} must be contiguous")
     if (
