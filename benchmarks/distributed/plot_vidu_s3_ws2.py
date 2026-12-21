@@ -1,0 +1,174 @@
+"""Charts for the Vidu S3 strict TP block (RFC #1015 rows 34, 35), from the gate JSON.
+
+Usage::
+
+    python benchmarks/distributed/plot_vidu_s3_ws2.py \
+        --fwd ws2.json --out-dir charts/
+
+``--fwd`` is a ``vidu_s3_ws2_matrix.py`` run with layers 0 and 1. Times are the
+slowest rank of each cell. A chart that says "bitwise" is only drawn when the
+cells are equal on every rank; a missing cell is an error.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import json
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+
+TEXT = "#191919"
+TEXT_2 = "#666666"
+GRID = "#e6e6e6"
+SERIES_1 = "#257de0"  # strict / EP
+SERIES_2 = "#f47230"  # released / TP-sliced
+SIZES = (1, 2, 4, 8)
+
+
+def _rows(cell: dict[str, Any]) -> list[dict[str, Any]]:
+    rows = cell.get("rows", [])
+    return ast.literal_eval(rows) if isinstance(rows, str) else rows
+
+
+def load(path: Path) -> dict[str, Any]:
+    doc = json.loads(path.read_text())
+    slowest: dict[tuple[str, int], float] = defaultdict(float)
+    first: dict[tuple[str, int], dict[str, Any]] = {}
+    equal: dict[tuple[str, int], bool] = {}
+    for cell in doc["cells"]:
+        key = (cell["cell"], cell.get("layer", -1))
+        if "ms" in cell:
+            slowest[key] = max(slowest[key], float(cell["ms"]))
+        first.setdefault(key, cell)
+        equal[key] = equal.get(key, True) and cell.get("equal") is True
+    return {"doc": doc, "ms": dict(slowest), "cell": first, "equal": equal}
+
+
+def require_bitwise(run: dict[str, Any], keys: list[tuple[str, int]]) -> None:
+    """Refuse to draw a "bitwise" chart from cells that differ (or are skipped) on any rank."""
+    bad = [key for key in keys if not run["equal"][key]]
+    if bad:
+        raise ValueError(f"cells not bitwise equal on every rank: {bad}")
+
+
+def _style(ax: Any) -> None:
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    for side in ("left", "bottom"):
+        ax.spines[side].set_color(GRID)
+    ax.tick_params(colors=TEXT_2, labelsize=9, length=0)
+    ax.yaxis.grid(True, color=GRID, linewidth=0.8)
+    ax.set_axisbelow(True)
+
+
+def _title(fig: Any, title: str, subtitle: str) -> None:
+    fig.text(0.02, 0.97, title, fontsize=12, weight="bold", color=TEXT, va="top")
+    fig.text(0.02, 0.91, subtitle, fontsize=9, color=TEXT_2, va="top")
+
+
+def _bars(ax: Any, xs: list[int], series: list[tuple[str, str, list[float]]], fmt: str) -> None:
+    width = 0.36
+    for i, (label, color, values) in enumerate(series):
+        offs = [x + (i - (len(series) - 1) / 2) * (width + 0.02) for x in range(len(xs))]
+        ax.bar(offs, values, width, color=color, label=label, edgecolor="white", linewidth=1)
+        for x, v in zip(offs, values):
+            text = fmt.format(v) if v else "0 (bitwise)"
+            ax.annotate(
+                text,
+                (x, v),
+                xytext=(0, 3),
+                textcoords="offset points",
+                ha="center",
+                fontsize=8,
+                color=TEXT,
+            )
+    ax.set_xticks(range(len(xs)), [f"TP{x}" for x in xs])
+
+
+def accuracy_tp(fwd: dict[str, Any], out: Path) -> None:
+    """Share of a_proj outputs that differ from TP1: released recipe vs strict."""
+    xs = [2, 4, 8]
+    require_bitwise(fwd, [(f"block-tp{n}", 1) for n in xs])
+    released, strict = [], [0.0] * len(xs)
+    for n in xs:
+        row = _rows(fwd["cell"][(f"released-row-tp{n}", 1)])[0]
+        released.append(100.0 * row.get("mismatch", 0) / row.get("numel", 1))
+    fig, ax = plt.subplots(figsize=(6.4, 3.6))
+    fig.subplots_adjust(top=0.78, left=0.1, right=0.97, bottom=0.12)
+    _bars(
+        ax,
+        xs,
+        [
+            ("Released recipe (BF16 partial + NCCL sum)", SERIES_2, released),
+            ("Strict 8-unit tree", SERIES_1, strict),
+        ],
+        "{:.0f}%",
+    )
+    ax.set_ylabel("Outputs that differ from TP1 (%)", fontsize=9, color=TEXT_2)
+    ax.set_ylim(0, 75)
+    _style(ax)
+    ax.legend(frameon=False, fontsize=9, labelcolor=TEXT, loc="upper left")
+    _title(
+        fig,
+        "Row-parallel a_proj: outputs that change with TP size",
+        "Layer 1, 102,400 outputs, 8x B200. Strict: 0 at every TP size (bitwise).",
+    )
+    fig.savefig(out, dpi=160)
+    plt.close(fig)
+
+
+def latency_tp(fwd: dict[str, Any], out: Path) -> None:
+    """Block time vs TP size, dense layer 0 and MoE layer 1 (one panel each)."""
+    fig, axes = plt.subplots(1, 2, figsize=(8.4, 3.6))
+    fig.subplots_adjust(top=0.74, left=0.08, right=0.98, bottom=0.12, wspace=0.28)
+    for ax, layer, name in zip(
+        axes, (0, 1), ("Layer 0 (dense)", "Layer 1 (MoE, TP-sliced experts)")
+    ):
+        values = [fwd["ms"][(f"block-tp{n}", layer)] for n in SIZES]
+        ax.plot(range(len(SIZES)), values, color=SERIES_1, linewidth=2, marker="o", markersize=6)
+        for x, v in enumerate(values):
+            ax.annotate(
+                f"{v:.1f}",
+                (x, v),
+                xytext=(0, 7),
+                textcoords="offset points",
+                ha="center",
+                fontsize=8,
+                color=TEXT,
+            )
+        ax.set_xticks(range(len(SIZES)), [f"TP{n}" for n in SIZES])
+        ax.set_xlim(-0.3, len(SIZES) - 0.7)
+        ax.set_ylim(0, max(values) * 1.2)
+        ax.set_title(name, fontsize=10, color=TEXT, loc="left")
+        ax.set_ylabel("ms per block call", fontsize=9, color=TEXT_2)
+        _style(ax)
+    _title(
+        fig,
+        "Strict TP block: time per call",
+        "Slowest rank, 8x B200. Validation timings: the FP32-output GEMM runs SIMT FMA,"
+        " not tensor cores.",
+    )
+    fig.savefig(out, dpi=160)
+    plt.close(fig)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--fwd", type=Path, required=True)
+    parser.add_argument("--out-dir", type=Path, required=True)
+    args = parser.parse_args()
+    fwd = load(args.fwd)
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    accuracy_tp(fwd, args.out_dir / "ws2_tp_accuracy.png")
+    latency_tp(fwd, args.out_dir / "ws2_tp_latency.png")
+
+
+if __name__ == "__main__":
+    main()
