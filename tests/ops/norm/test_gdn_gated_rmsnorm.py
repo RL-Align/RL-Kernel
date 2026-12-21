@@ -272,5 +272,7 @@ def test_triton_runs_on_the_device_of_its_inputs():
         leaves = [t.to(device).requires_grad_(True) for t in (x, w, gate)]
         y = gated_rmsnorm_triton(*leaves)
         y.backward(torch.ones_like(y))
+        assert y.device == leaves[0].device
+        assert all(t.grad.device == t.device for t in leaves)
         results.append([y.detach().cpu()] + [t.grad.cpu() for t in leaves])
     assert all(_same(a, b) for a, b in zip(*results, strict=True))
