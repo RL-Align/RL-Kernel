@@ -265,11 +265,11 @@ for measured peak memory at representative shapes.
 
 ## Per-head Q/K RMSNorm at D256 (Qwen3.8-27B, RFC #954 row 12)
 
-`rl_engine.ops.attention.preprocess.qk_rmsnorm_per_head(q, k, q_weight, k_weight, eps=, zero_centered=True,
+`rl_engine.ops.attention.preprocess.qk_rmsnorm_per_head(q, k, q_weight, k_weight, eps=1e-6, zero_centered=...,
 backend="cuda" | "triton")` normalizes every `(token, head)` row of `q` and `k` over the head dimension with
 the strict row-local RMSNorm kernels (the CUDA kernel, or its Triton port). The same entry works on
 `[T, H, D]`, `[B, H, S, D]` and a strided query slice of the packed `q_proj` output; query and KV heads may
-differ in count (24 and 4 at D256). `H100AttentionPreprocessor` and `RocmAttentionPreprocessor` take the same
+differ in count (24 and 4 at D256). `zero_centered` is a required keyword. `H100AttentionPreprocessor` and `RocmAttentionPreprocessor` take the same
 `zero_centered` flag (default `False`, the plain `w` of Qwen3-8B) and pass it to Transformer Engine's
 `zero_centered_gamma` for the bitwise probe.
 
@@ -277,9 +277,11 @@ differ in count (24 and 4 at D256). `H100AttentionPreprocessor` and `RocmAttenti
   with the `1 + w` add in FP32 before the multiply, the form row 02 pins for Qwen3.8 RMSNorm; the stored
   weight is `w`. Row 02's text does not name the Q/K norm separately, so this applies the row 09 form to it.
 * **Forward** bits depend only on the row: invariant to token count, token and head position, the head count and
-  the layout. **dX** is row-local. **dW** is the ascending-row FP32 left fold over the flattened `(token, head)`
-  rows, so it follows the token set (RFC #954 section 4 item 17); the canonical backward session makes it
-  independent of chunking and order.
+  the layout. **dX** is row-local. **dW** of this entry is the ascending-row FP32 left fold over the flattened
+  rows, `(token, head)` for `[T, H, D]` and `(batch, head, position)` for `[B, H, S, D]`, so its bits change
+  with the layout and packing order. Trainer dW must go through the canonical backward session
+  (`canonical_cuda_rmsnorm` with logical keys), which is independent of chunking and order
+  (RFC #954 section 4 item 17); dW still follows the token set.
 * No new kernel: the row 09 kernels are used at hidden size 256, so the Triton port is row 09's.
 
 Tests: `tests/ops/attention/test_qk_rmsnorm_d256.py`.

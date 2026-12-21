@@ -422,7 +422,7 @@ def qk_rmsnorm_per_head(
     k_weight: Tensor,
     *,
     eps: float = 1.0e-6,
-    zero_centered: bool = True,
+    zero_centered: bool,
     backend: str = "cuda",
 ) -> tuple[Tensor, Tensor]:
     """Per-head Q/K RMSNorm over the last (head) dimension, strict row-local kernels.
@@ -434,9 +434,14 @@ def qk_rmsnorm_per_head(
     ``q_proj`` output). ``q`` and ``k`` may have different head counts (Qwen3.8-27B:
     24 and 4 heads of D256). ``zero_centered=True`` computes ``1 + w`` in FP32 before the
     multiply (the Qwen3.8 weight form pinned by RFC #954 row 02); ``False`` is the plain
-    ``w`` of Qwen3-8B. The weight gradient is the ascending-row FP32 left fold over the
-    flattened ``(token, head)`` rows of the input; it follows the token set (RFC #954
-    section 4 item 17) and needs the canonical backward session to be layout-invariant.
+    ``w`` of Qwen3-8B. ``zero_centered`` has no default: the two forms differ silently.
+
+    The weight gradient of this entry is the ascending-row FP32 left fold over the
+    flattened rows of the input, ``(token, head)`` for ``[T, H, D]`` and
+    ``(batch, head, position)`` for ``[B, H, S, D]``, so its bits change with the layout
+    and the packing order. Trainer dW must not be taken from here: it has to go through
+    the canonical backward session (``canonical_cuda_rmsnorm`` with logical keys), which
+    is what RFC #954 section 4 item 17 asks for.
     """
 
     if backend not in QK_NORM_BACKENDS:
@@ -448,6 +453,8 @@ def qk_rmsnorm_per_head(
             raise ValueError(f"{name}_weight must have shape ({x.shape[-1]},)")
         if not x.is_cuda or weight.device != x.device:
             raise ValueError(f"{name} and {name}_weight must be on one CUDA device")
+    if q.device != k.device or q.dtype != k.dtype:
+        raise ValueError("q and k must share one device and one dtype")
     if backend == "cuda":
         from rl_engine.backends.cuda.norm.rmsnorm import RMSNormCudaOp
 
