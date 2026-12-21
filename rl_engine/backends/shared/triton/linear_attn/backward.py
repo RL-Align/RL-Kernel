@@ -529,8 +529,8 @@ def gdn_gates_l2norm_backward_triton(
         _gates_backward_kernel[(triton.cdiv(tokens * hv, 256),)](
             a,
             b,
-            A_log,
-            dt_bias,
+            A_log.contiguous(),  # read as plain [HV] vectors
+            dt_bias.contiguous(),
             dg,
             dbeta,
             da,
