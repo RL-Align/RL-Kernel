@@ -163,6 +163,25 @@ def test_backward_close_to_fp64(wf32, mode, normalize):
         assert dw is None
 
 
+@needs_cuda
+@pytest.mark.parametrize("bad", [8, -1])
+def test_identity_ids_outside_the_table_are_refused(bad):
+    pytest.importorskip("triton")
+    from rl_engine.backends.cuda.vidu_s3.qk_norm_rope import qk_norm_rope
+
+    x, w, embed, _ = _data((4, 2, 128), seed=3)
+    phases = golden.video_rotary(((1, 2, 2),), 0, 128, "cuda", mode="exp2")
+    ids = torch.tensor([1, 2, 1, 7], device="cuda")
+    ok = qk_norm_rope(x, w, phases, weight_in_fp32=True, r_embed=embed, embed_ids=ids)
+    unchecked = qk_norm_rope(
+        x, w, phases, weight_in_fp32=True, r_embed=embed, embed_ids=ids, check_range=False
+    )
+    assert torch.equal(ok, unchecked)
+    ids[1] = bad
+    with pytest.raises(IndexError, match="out of range"):
+        qk_norm_rope(x, w, phases, weight_in_fp32=True, r_embed=embed, embed_ids=ids)
+
+
 def test_fail_closed():
     pytest.importorskip("triton")
     from rl_engine.backends.cuda.vidu_s3.qk_norm_rope import qk_norm_rope
