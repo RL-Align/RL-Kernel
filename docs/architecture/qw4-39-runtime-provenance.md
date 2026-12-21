@@ -1758,8 +1758,13 @@ one typed evidence model instead of path-specific interpretation:
   exemption. QSA-prefixed anchors remain lifted from hashed raw subtrees for post-hash
   strict checks, while raw descriptor evidence and cross-source conflicts in the normalized
   union of raw and caller auxiliary descriptor occurrences are validated pre-hash so
-  hashing cannot erase a conflict. Independent descriptor scopes (sequence indices, ancestor
-  paths, capability vs execution) remain isolated.
+  hashing cannot erase a conflict. Recognized descriptor scalar values are normalized with
+  the same scalar text rule as `flatten_provenance` (enum `.value`, bool/int/finite
+  float/str textification) before comparison on raw, auxiliary, and cross-source paths, so
+  non-string values such as plain enums and integers participate consistently with strings
+  across hash triggers; unsupported descriptor value types fail closed pre-hash.
+  Independent descriptor scopes (sequence indices, ancestor paths, capability vs execution)
+  remain isolated.
 - Auxiliary integer evidence uses bounded decimal parsing (`parse_evidence_int`,
   max 64 digits). Oversized digit strings in split counts/sizes, topology/phase/PCP fields,
   split boundary JSON, and serialized `@layer` operator keys/layer scopes fail closed
@@ -1769,8 +1774,9 @@ one typed evidence model instead of path-specific interpretation:
   without actual-plan evidence.
 - Convergence is tested parametrically across raw/aux/serialized/aggregate paths, nested
   vs dotted vs case encodings, insertion-order permutations, pre/post-hash variants, JSON
-  roundtrips, aggregation pre/post-merge checks, Python-equal alias types, independent
-  descriptor scopes, and conflicts split across raw and caller auxiliary sources.
+  roundtrips, aggregation pre/post-merge checks, Python-equal alias types, non-string
+  scalar descriptor encodings (plain enums/integers), independent descriptor scopes, and
+  conflicts split across raw and caller auxiliary sources.
 
 ### 2.9 Collective provenance (deferred from v1 PR)
 

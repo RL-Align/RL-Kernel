@@ -46,6 +46,7 @@ from rl_engine.runtime.provenance.readback import (
     collect_dotted_path_evidence,
     extract_actual_backend,
     flatten_provenance,
+    flatten_scalar_text,
     has_malformed_field_segments,
     has_reference_token,
     iter_normalized_mapping_entries,
@@ -7181,6 +7182,18 @@ def _is_qsa_prefixed_value(value: str) -> bool:
     )
 
 
+def _descriptor_scalar_text(path: tuple[str, ...], raw: Any) -> str | None:
+    """Normalize a recognized descriptor field with flatten scalar semantics."""
+    if raw is None:
+        return None
+    value = raw.value if isinstance(raw, Enum) else raw
+    if isinstance(value, (Mapping, list, tuple)):
+        raise ValueError(
+            f"unsupported descriptor value type at {'.'.join(path)}: {type(value).__name__}"
+        )
+    return flatten_scalar_text(value)
+
+
 def _iter_standard_attention_entries(
     value: Any, path: tuple[str, ...] = ()
 ) -> Iterator[tuple[tuple[str, ...], str]]:
@@ -7189,6 +7202,20 @@ def _iter_standard_attention_entries(
             if not isinstance(key, str):
                 continue
             child = (*path, *normalize_field_segments(key))
+            field, _length = _descriptor_field_match(child)
+            if field is not None:
+                if field == "operator" and isinstance(raw, Mapping):
+                    yield from _iter_standard_attention_entries(raw, child)
+                    continue
+                if isinstance(raw, (Mapping, list, tuple)):
+                    raise ValueError(
+                        f"unsupported descriptor value type at {'.'.join(child)}: "
+                        f"{type(raw).__name__}"
+                    )
+                text = _descriptor_scalar_text(child, raw)
+                if text is not None:
+                    yield child, text
+                continue
             if isinstance(raw, str):
                 yield child, raw
             elif isinstance(raw, Mapping):

@@ -6,6 +6,7 @@ from __future__ import annotations
 import itertools
 import json
 from dataclasses import replace
+from enum import Enum
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11748,3 +11749,206 @@ def test_review8_p2_requested_only_split_size_requires_positive_integer(
             ),
         ):
             _review7_assert_four_path_accept(fixture_prov, record.entry)
+
+
+def test_review9_p1_raw_non_string_descriptor_values_conflict_pre_hash(
+    fixture_catalog, fixture_prov
+):
+    class Op(Enum):
+        MATMUL = "matmul"
+        ATTENTION = "attention"
+        LINEAR = "linear"
+
+    qsa_key = "qsa.attention.decode@phase=decode"
+    qsa_base = fixture_prov.operators[qsa_key]
+    qsa_payload = {
+        "requested_backend": "auto",
+        "actual_backend": qsa_base.actual_backend,
+        "platform": "cuda",
+        "fallback": False,
+        "attention_phase": "decode",
+        "capability": {
+            "backend_id": qsa_base.actual_backend,
+            "implementation_kind": "production",
+        },
+        "contract": {},
+    }
+    required_aux = _qsa_aux("qsa.attention.decode", include_generated=False)
+    qsa_common = dict(
+        role="qsa.attention.decode",
+        layer_scope="qsa_layers",
+        phase_scope="phase:decode",
+        platform="cuda",
+        kernel_id=qsa_base.kernel_id,
+        schedule_id=qsa_base.schedule_id,
+        accumulator_dtype="float32",
+        split_policy=_disabled_split(),
+        production_ready=True,
+        reference_only=False,
+        readback_domain="qwen4_qsa",
+        source_producer="qwen4_qsa_runtime",
+    )
+    qsa_readback_base = dict(requested_backend=qsa_base.actual_backend, **qsa_common)
+
+    def make_qsa_readback(prov):
+        return SimpleNamespace(
+            framework="vime",
+            target="training",
+            module="m",
+            case_id="c",
+            implementation="rl_kernel",
+            backend_id=qsa_base.actual_backend,
+            call_count=1,
+            execution_mode="eager",
+            provenance=prov,
+        )
+
+    def qsa_payload_without_requested(payload):
+        return {k: v for k, v in payload.items() if k != "requested_backend"}
+
+    def qsa_adapters(raw_extra, caller_aux):
+        payload = {**qsa_payload, **raw_extra}
+        auxiliary_evidence = {**required_aux, **caller_aux}
+        return (
+            lambda: q4.operator_backend_from_dispatch_provenance(
+                payload,
+                **{
+                    **qsa_common,
+                    "provenance_source": "megatron",
+                    "auxiliary_evidence": auxiliary_evidence,
+                },
+            ),
+            lambda: q4.operator_backend_from_operator_readback(
+                make_qsa_readback(qsa_payload_without_requested(payload)),
+                **{**qsa_readback_base, "auxiliary_evidence": auxiliary_evidence},
+            ),
+        )
+
+    qsa_caller_aux = {
+        "megatron.execution.operator.Backend_ID": "qwen4.qsa.attention",
+        "megatron.execution.operator.semantic.op": "attention",
+    }
+    qsa_conflict_values = (
+        Op.MATMUL,
+        1,
+    )
+    for value in qsa_conflict_values:
+        for meta in (False, True):
+            meta_fields = {"meta.note": 1} if meta else {}
+            for raw_extra in (
+                {"execution": {"operator": {"semantic_op": value, **meta_fields}}},
+                {"execution": {"operator": {"semantic.op": value, **meta_fields}}},
+                {
+                    "execution.operator.semantic_op": value,
+                    **({"execution.operator.meta.note": 1} if meta else {}),
+                },
+            ):
+                for adapter in qsa_adapters(raw_extra, qsa_caller_aux):
+                    with pytest.raises(ValueError, match="conflicting semantic_op aliases"):
+                        adapter()
+
+    # Reverse split with a non-string caller auxiliary descriptor value.
+    for aux_value in (Op.MATMUL, 1):
+        for meta in (False, True):
+            raw_descriptor = {
+                "semantic_op": "attention",
+                "backend_id": "qwen4.qsa.attention",
+            }
+            if meta:
+                raw_descriptor["meta.note"] = 1
+            caller_aux = {
+                "megatron.execution.operator.Backend_ID": "qwen4.qsa.attention",
+                "megatron.execution.operator.semantic.op": aux_value,
+            }
+            for adapter in qsa_adapters({"execution": {"operator": raw_descriptor}}, caller_aux):
+                with pytest.raises(ValueError, match="conflicting semantic_op aliases"):
+                    adapter()
+
+    # Unsupported raw descriptor value types fail closed before hashing.
+    for unsupported in (object(), {"nested": 1}, [1]):
+        for meta in (False, True):
+            raw_descriptor = {"semantic_op": unsupported}
+            if meta:
+                raw_descriptor["meta.note"] = 1
+            for adapter in qsa_adapters(
+                {"execution": {"operator": raw_descriptor}}, qsa_caller_aux
+            ):
+                with pytest.raises(ValueError, match="unsupported .*value type"):
+                    adapter()
+
+    # Same-value controls match string semantics across hash, adapter, strict,
+    # and JSON roundtrip paths.
+    for semantic_op in (Op.ATTENTION, "attention"):
+        for meta in (False, True):
+            raw_descriptor = {
+                "semantic_op": semantic_op,
+                "backend_id": "qwen4.qsa.attention",
+            }
+            if meta:
+                raw_descriptor["meta.note"] = 1
+            for adapter in qsa_adapters(
+                {"execution": {"operator": raw_descriptor}}, qsa_caller_aux
+            ):
+                record = adapter()
+                verdict = _review7_strict_entry(
+                    fixture_prov, record.entry, role="qsa.attention.decode", key=qsa_key
+                )
+                assert verdict.passed, verdict.issues
+                serialized = q4.Qwen4RuntimeProvenance.from_json(
+                    _set_entry(fixture_prov, qsa_key, record.entry).to_json()
+                )
+                assert q4.validate_qwen4_runtime_provenance(
+                    serialized, allow_metadata_only=True
+                ).passed
+
+    base, base_payload, dispatch_kwargs, readback_kwargs, make_readback = _review5_gemm_bundle(
+        fixture_prov
+    )
+    readback_payload = {k: v for k, v in base_payload.items() if k != "requested_backend"}
+
+    def gemm_adapters(raw_extra, caller_aux):
+        payload = {**base_payload, **raw_extra}
+        return (
+            lambda: q4.operator_backend_from_dispatch_provenance(
+                payload, **{**dispatch_kwargs, "auxiliary_evidence": caller_aux}
+            ),
+            lambda: q4.operator_backend_from_operator_readback(
+                make_readback(
+                    {
+                        **readback_payload,
+                        **{k: v for k, v in raw_extra.items() if k != "requested_backend"},
+                    }
+                ),
+                **{**readback_kwargs, "auxiliary_evidence": caller_aux},
+            ),
+        )
+
+    gemm_caller_aux = {"megatron.execution.operator.semantic.op": "linear"}
+    for value in qsa_conflict_values:
+        for meta in (False, True):
+            meta_fields = {"meta.note": 1} if meta else {}
+            for raw_extra in (
+                {"execution": {"operator": {"semantic_op": value, **meta_fields}}},
+                {"execution": {"operator": {"semantic.op": value, **meta_fields}}},
+            ):
+                for adapter in gemm_adapters(raw_extra, gemm_caller_aux):
+                    with pytest.raises(ValueError, match="conflicting semantic_op aliases"):
+                        adapter()
+
+    # Matching enum/int descriptor values flatten like strings and remain valid
+    # across adapters, JSON roundtrip, aggregation, and post-merge metadata strict.
+    for raw_value, aux_value in (
+        (Op.LINEAR, "linear"),
+        (1, "1"),
+        ("linear", "linear"),
+    ):
+        for meta in (False, True):
+            raw_descriptor = {"semantic_op": raw_value}
+            if meta:
+                raw_descriptor["meta.note"] = 1
+            caller_aux = {
+                "megatron.execution.operator.semantic.op": aux_value,
+            }
+            for adapter in gemm_adapters({"execution": {"operator": raw_descriptor}}, caller_aux):
+                record = adapter()
+                _review7_assert_four_path_accept(fixture_prov, record.entry)

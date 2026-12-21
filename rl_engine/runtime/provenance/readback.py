@@ -1325,6 +1325,29 @@ def _flatten_path_key(key: str) -> str:
     return ".".join(part.strip() for part in key.split("."))
 
 
+def flatten_scalar_text(value: Any, *, last_segment: str = "") -> str | None:
+    """Return the deterministic scalar text emitted by ``flatten_provenance``.
+
+    ``value`` is expected to be a non-container scalar (or an already
+    Enum-unwrapped value). Returns ``None`` only for an empty string at a
+    ``fallback_reason``/``fallback_reasons`` tail, which flattening omits;
+    unsupported value types raise ``ValueError``.
+    """
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return canonical_json(value)
+    if isinstance(value, str):
+        if value == "" and last_segment in ("fallback_reason", "fallback_reasons"):
+            return None
+        if value and all(32 <= ord(ch) < 127 for ch in value):
+            return value
+        return json.dumps(value, ensure_ascii=True)
+    raise ValueError(f"unsupported provenance value type: {type(value).__name__}")
+
+
 def _flatten_into(out: dict[str, str], path: str, value: Any, depth: int) -> None:
     if value is None:
         return
@@ -1369,21 +1392,9 @@ def _flatten_into(out: dict[str, str], path: str, value: Any, depth: int) -> Non
             return
         _emit_flat(out, f"{path}_sha256", _sha256_value(value))
         return
-    if isinstance(value, bool):
-        text = "true" if value else "false"
-    elif isinstance(value, int):
-        text = str(value)
-    elif isinstance(value, float):
-        text = canonical_json(value)
-    elif isinstance(value, str):
-        if value == "" and last_segment in ("fallback_reason", "fallback_reasons"):
-            return
-        if value and all(32 <= ord(ch) < 127 for ch in value):
-            text = value
-        else:
-            text = json.dumps(value, ensure_ascii=True)
-    else:
-        raise ValueError(f"unsupported provenance value type: {type(value).__name__}")
+    text = flatten_scalar_text(value, last_segment=last_segment)
+    if text is None:
+        return
     _emit_flat(out, path, text)
 
 
@@ -1823,6 +1834,7 @@ __all__ = [
     "has_malformed_field_segments",
     "iter_normalized_mapping_entries",
     "flatten_provenance",
+    "flatten_scalar_text",
     "has_reference_token",
     "is_operator_id",
     "is_placeholder_or_reference",
