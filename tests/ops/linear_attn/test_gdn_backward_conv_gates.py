@@ -262,3 +262,25 @@ def test_backward_rejects_host_tensors_and_honours_a_strided_bias():
         gdn_gates_l2norm_backward_cuda(
             *args[:5], args[5].cpu(), *args[6:], num_k_heads=H, head_dim=K, scale=SCALE
         )
+
+
+def test_backward_bindings_reject_float64_and_wrappers_reject_host_tensors():
+    x, weight, bias, state, cu, slots, dout, dnew = _conv_inputs([5, 9], [1, 2], torch.bfloat16)
+    with pytest.raises(RuntimeError, match="FP32, BF16 or FP16"):
+        _C.gdn_conv_backward(
+            x.double(), weight.double(), None, state.double(), cu.to(DEV), slots, dout.double(),
+            None, True,
+        )  # fmt: skip
+    with pytest.raises(ValueError, match="CUDA"):
+        gdn_conv_backward_cuda(x.cpu(), weight.cpu(), state.cpu(), cu, slots.cpu(), dout.cpu())
+    qkv, a, b, A_log, dt_bias, dq, dk, dg, dbeta = _gate_inputs(4, torch.float32)
+    with pytest.raises(RuntimeError, match="FP32, BF16 or FP16"):
+        _C.gdn_gates_l2norm_backward(
+            qkv.double(), a.double(), b.double(), A_log.double(), dt_bias.double(),
+            dq, dk, dg, dbeta, H, K, SCALE, True,
+        )  # fmt: skip
+    with pytest.raises(ValueError, match="CUDA"):
+        gdn_gates_l2norm_backward_cuda(
+            *(t.cpu() for t in (qkv, a, b, A_log, dt_bias, dq, dk, dg, dbeta)),
+            num_k_heads=H, head_dim=K, scale=SCALE,
+        )  # fmt: skip
