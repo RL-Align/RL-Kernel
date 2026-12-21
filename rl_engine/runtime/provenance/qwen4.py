@@ -378,7 +378,8 @@ def _layer_scope_valid(role: str, layer_scope: str) -> bool:
     if ids is None:
         return False
     if layer_scope.startswith("layer:") and layer_scope[6:].isdigit():
-        return int(layer_scope[6:]) in ids
+        layer = parse_evidence_int(layer_scope[6:])
+        return layer is not None and layer in ids
     return False
 
 
@@ -4661,6 +4662,48 @@ _PHASE_EXTENSION_TAILS = frozenset(
         "captured_attention_phases",
     }
 )
+_PCP_AUX_HEAD_NAMES = frozenset(
+    {
+        "pcp_cp_world_size",
+        "pcp_cp_rank",
+        "pcp_kv_storage",
+        "pcp_attention_queries",
+        "pcp_attention_merge",
+    }
+)
+
+
+def _phase_mode_marker_position(ancestors: tuple[str, ...], *, in_sequence: bool = False) -> bool:
+    if in_sequence:
+        return ancestors == ("operator",)
+    return ancestors in _PHASE_MODE_ANCESTORS
+
+
+def _phase_marker_malformed_extension(path: tuple[str, ...], *, in_sequence: bool = False) -> bool:
+    if any(part in _PHASE_NON_MARKER_SEGMENTS for part in path):
+        return False
+    if len(path) < 2:
+        return False
+    for prefix_len in range(1, len(path)):
+        prefix = path[:prefix_len]
+        tail = prefix[-1]
+        if tail in _PHASE_EXTENSION_TAILS:
+            return True
+        if tail == "mode" and _phase_mode_marker_position(prefix[:-1], in_sequence=in_sequence):
+            return True
+    return False
+
+
+def _pcp_aux_key_malformed(segments: tuple[str, ...]) -> bool:
+    for candidate in (segments, _strip_aux_source_prefix(segments)):
+        if len(candidate) >= 2 and candidate[0] == "dispatch":
+            if candidate[1].startswith("pcp_") and (
+                len(candidate) != 2 or candidate[1] not in _PCP_AUX_HEAD_NAMES
+            ):
+                return True
+    return False
+
+
 _PHASE_NON_MARKER_SEGMENTS = frozenset(
     {
         "request",
@@ -5117,6 +5160,15 @@ def _is_explicit_topology_field(segment: str) -> bool:
     return _TOPOLOGY_AUX_RE.fullmatch(segment) is not None or segment in _TOPOLOGY_AUX_ALIASES
 
 
+def _topology_path_prefix_is_field(prefix: tuple[str, ...]) -> bool:
+    if not prefix:
+        return False
+    tail = prefix[-1]
+    if _is_explicit_topology_field(tail):
+        return True
+    return _topology_aux_target(tail, list(prefix[:-1])) is not None
+
+
 def _topology_aux_target(tail: str, segments: list[str]) -> tuple[str | None, str] | None:
     match = _TOPOLOGY_AUX_RE.fullmatch(tail)
     if match is not None:
@@ -5129,15 +5181,19 @@ def _topology_aux_target(tail: str, segments: list[str]) -> tuple[str | None, st
         if any(segment in {"topology", "execution"} for segment in segments):
             return None, tail
         if (
-            len(segments) == 1
-            and segments[0]
-            in {
-                "registry",
-                "vllm",
-                "megatron",
-                "vime",
-            }
-        ) or segments == ["operator_readback", "provenance"]:
+            not segments
+            or (
+                len(segments) == 1
+                and segments[0]
+                in {
+                    "registry",
+                    "vllm",
+                    "megatron",
+                    "vime",
+                }
+            )
+            or segments == ["operator_readback", "provenance"]
+        ):
             return None, tail
     return None
 
@@ -5291,7 +5347,10 @@ def _walk_mapping_topology_evidence(
                 continue
             if any(_topology_segment_is_requested(part) for part in lowered_parts[:-1]):
                 continue
-            if any(_is_explicit_topology_field(part) for part in lowered_parts[:-1]):
+            if any(
+                _topology_path_prefix_is_field(lowered_parts[:prefix_len])
+                for prefix_len in range(1, len(lowered_parts))
+            ):
                 prefix = f"{label}." if label else ""
                 raise ValueError(
                     f"{prefix}{'.'.join(child_parts)} malformed execution topology evidence"
@@ -5814,17 +5873,31 @@ def _validate_aux_policy_evidence(
         )
         tail = segments[-1]
         lowered_value = aux_value.strip().lower()
-        if any(part in _PHASE_EXTENSION_TAILS for part in segments[:-1]) and not any(
-            part in _PHASE_NON_MARKER_SEGMENTS for part in segments
-        ):
+        relative = _strip_aux_source_prefix(segments)
+        if _documented_evidence_path_malformed(relative):
+            _add_issue(
+                issues,
+                OPERATOR_POLICY_INVALID,
+                f"{op_path}.auxiliary_evidence.{aux_key}",
+                "malformed documented evidence auxiliary path",
+            )
+        if _phase_marker_malformed_extension(relative):
             _add_issue(
                 issues,
                 OPERATOR_POLICY_INVALID,
                 f"{op_path}.auxiliary_evidence.{aux_key}",
                 "malformed phase marker auxiliary path",
             )
-        if any(_is_explicit_topology_field(part) for part in segments[:-1]) and not any(
-            _topology_segment_is_requested(part) for part in segments
+        if _pcp_aux_key_malformed(segments):
+            _add_issue(
+                issues,
+                OPERATOR_POLICY_INVALID,
+                f"{op_path}.auxiliary_evidence.{aux_key}",
+                "malformed PCP phase auxiliary path",
+            )
+        if not any(_topology_segment_is_requested(part) for part in segments) and any(
+            _topology_path_prefix_is_field(tuple(segments[:prefix_len]))
+            for prefix_len in range(1, len(segments))
         ):
             _add_issue(
                 issues,
@@ -6048,7 +6121,8 @@ def _validate_operator_entry(
                 f"{op_path}.layer_scope",
                 "key @layer selector must match layer_scope=layer:<id>",
             )
-        if scope_layers is None or int(key_layer) not in scope_layers:
+        key_layer_id = parse_evidence_int(key_layer)
+        if scope_layers is None or key_layer_id is None or key_layer_id not in scope_layers:
             _add_issue(
                 issues,
                 OPERATOR_LAYER_SCOPE,
@@ -6056,9 +6130,8 @@ def _validate_operator_entry(
                 "layer selector is outside the role scope",
             )
     if entry.layer_scope.startswith("layer:"):
-        try:
-            layer_id = int(entry.layer_scope[6:])
-        except ValueError:
+        layer_id = parse_evidence_int(entry.layer_scope[6:])
+        if layer_id is None:
             layer_id = -1
         if scope_layers is None or layer_id not in scope_layers:
             _add_issue(
@@ -6460,8 +6533,8 @@ def _entry_phase_cells(
             layer_cells = set()
     else:
         if parsed["layer"] is not None:
-            layer_id = int(parsed["layer"])
-            layer_cells = {layer_id} if layer_id in scope_layers else set()
+            layer_id = parse_evidence_int(parsed["layer"])
+            layer_cells = {layer_id} if layer_id is not None and layer_id in scope_layers else set()
         elif entry.layer_scope == scope:
             layer_cells = set(scope_layers)
         else:
@@ -7137,13 +7210,107 @@ _DESCRIPTOR_MALFORMED_FIELDS = frozenset(
         "attention_backend",
         "semantic_operator",
         "identity",
+        "actual_backend",
+        "kernel_id",
+        "schedule_id",
+        "strict_core_id",
+        "core_id",
+        "requested_backend",
+        "backend_id",
+        "concrete_backend",
+        "implementation_reference",
+        "concrete_implementation",
+        "factory_reference",
+        "strict_schedule",
+    }
+)
+_OPERATOR_NAMESPACE_PATHS = frozenset({("operator",), ("execution", "operator")})
+
+
+def _is_operator_namespace_path(path: tuple[str, ...]) -> bool:
+    if path in _OPERATOR_NAMESPACE_PATHS:
+        return True
+    if len(path) >= 2 and path[-1] == "operator":
+        if path[-2] == "sequences":
+            return True
+        if len(path) >= 3 and path[-2].isdigit() and path[-3] == "sequences":
+            return True
+    return False
+
+
+_EVIDENCE_CHILD_FIELD_NAMES = frozenset(
+    _DESCRIPTOR_MALFORMED_FIELDS
+    | _QSA_PREFIX_DESCRIPTOR_FIELDS
+    | {
+        "semantic_op",
+        "accumulator_dtype",
+        "acc_dtype",
+        "accum_dtype",
+        "split_kv_accum_dtype",
+        "gemm_backend",
+        "core_actual_backends",
+    }
+)
+_DOCUMENTED_EVIDENCE_LEAF_KEYS = frozenset(
+    {
+        ("qsa", "readback_domain"),
+        ("qsa", "producer"),
+        ("qsa", "domain"),
+        ("qsa", "block_sparse"),
+        ("qsa", "output_gate"),
+        ("qsa", "indexer_required"),
+        ("qsa", "kv_precision"),
+        ("qsa", "kv_quant", "kind"),
+        ("attention", "readback_domain"),
+        ("logp", "fused_lm_head"),
+        ("operator_readback", "actual_backend"),
+        ("operator_readback", "backend_id"),
+        ("operator_readback", "implementation"),
+        ("operator_readback", "framework"),
+        ("operator_readback", "target"),
+        ("operator_readback", "module"),
+        ("operator_readback", "case_id"),
+        ("operator_readback", "execution_mode"),
+        ("operator_readback", "platform_source"),
+        ("dispatch", "provenance_source"),
+        ("dispatch", "actual_backend_source"),
+        ("dispatch", "target"),
+        ("platform",),
+        ("runtime_platform",),
+        ("execution", "platform"),
+        ("execution", "runtime_platform"),
+        ("target",),
+        ("execution", "target"),
+        ("execution", "provider_target"),
+        ("provider", "target"),
+        ("linear_logp", "target"),
+        ("semantic_instance", "target"),
+        ("execution", "semantic_instance", "target"),
+        ("semantic", "target"),
     }
 )
 
 
-def _descriptor_malformed_prefix_field(path: tuple[str, ...]) -> bool:
+def _documented_evidence_path_malformed(relative: tuple[str, ...]) -> bool:
+    if "profile_only" in relative[:-1]:
+        return True
+    for start in range(len(relative)):
+        candidate = relative[start:]
+        for leaf in _DOCUMENTED_EVIDENCE_LEAF_KEYS:
+            if len(candidate) > len(leaf) and candidate[: len(leaf)] == leaf:
+                return True
+    return False
+
+
+def _descriptor_malformed_prefix_field(
+    path: tuple[str, ...], *, next_segment: str | None = None
+) -> bool:
     field, length = _descriptor_field_match(path)
-    if field is not None and field != "operator" and length:
+    if field is not None and length:
+        if field == "operator":
+            if _is_operator_namespace_path(path):
+                return False
+            return next_segment not in _EVIDENCE_CHILD_FIELD_NAMES
         return True
     return any(_descriptor_field_suffix_len(path, name) for name in _DESCRIPTOR_MALFORMED_FIELDS)
 
@@ -7225,9 +7392,13 @@ def _validate_raw_descriptor_evidence(provenance: Mapping[str, Any]) -> None:
         joined = ".".join(path)
         if has_malformed_field_segments(joined) or len(path) < 2:
             continue
+        relative = _strip_aux_source_prefix(path)
+        if _documented_evidence_path_malformed(relative):
+            raise ValueError(f"malformed documented evidence path at {joined}")
         for prefix_len in range(1, len(path)):
             prefix = path[:prefix_len]
-            if _descriptor_malformed_prefix_field(prefix):
+            next_segment = path[prefix_len] if prefix_len < len(path) else None
+            if _descriptor_malformed_prefix_field(prefix, next_segment=next_segment):
                 raise ValueError(f"malformed dotted semantic evidence path at {joined}")
 
 
@@ -7251,7 +7422,8 @@ def _validate_aux_descriptor_evidence(
             continue
         for prefix_len in range(1, len(relative)):
             prefix = relative[:prefix_len]
-            if _descriptor_malformed_prefix_field(prefix):
+            next_segment = relative[prefix_len] if prefix_len < len(relative) else None
+            if _descriptor_malformed_prefix_field(prefix, next_segment=next_segment):
                 _add_issue(
                     issues,
                     OPERATOR_POLICY_INVALID,
@@ -8020,9 +8192,9 @@ def _extract_phase_attestation(
                 lowered_parts = tuple(part.lower() for part in key_parts)
                 if any(part in _PHASE_NON_MARKER_SEGMENTS for part in lowered_parts):
                     continue
-                if any(part in _PHASE_EXTENSION_TAILS for part in lowered_parts[:-1]):
-                    raise ValueError("malformed phase marker source path at " + ".".join(key_parts))
                 full_path = (*path_parts, *lowered_parts)
+                if _phase_marker_malformed_extension(full_path, in_sequence=in_sequence):
+                    raise ValueError("malformed phase marker source path at " + ".".join(key_parts))
                 tail = full_path[-1]
                 ancestors = full_path[:-1]
                 if tail == "sequences" and isinstance(raw, (list, tuple)):
@@ -9621,7 +9793,8 @@ def aggregate_role_readbacks(
         else:
             if entry.layer_scope != f"layer:{key_layer}":
                 raise ValueError("aggregate entry layer_scope must match key selector")
-            if scope_layers is None or int(key_layer) not in scope_layers:
+            key_layer_id = parse_evidence_int(key_layer)
+            if scope_layers is None or key_layer_id is None or key_layer_id not in scope_layers:
                 raise ValueError("aggregate entry layer selector outside role scope")
         key_phase = parsed["phase"]
         if key_phase is None:

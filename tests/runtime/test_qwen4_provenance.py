@@ -10355,7 +10355,29 @@ def test_review7_p1_1_malformed_suffix_four_path_matrix(fixture_catalog, fixture
         ("capability.implementation_kind.note", "production"),
         ("production_ready.note", "true"),
         ("execution.operator.tp_world_size.note", "1"),
+        ("execution.world_size.note", "4"),
+        ("world_size.note", "4"),
+        ("execution.rank.note", "4"),
         ("execution.operator.attention_phase.note", "decode"),
+        ("execution.operator.mode.note", "prefill"),
+        ("mode.note", "prefill"),
+        (
+            "semantic_instance.operator.note",
+            "rlkernel.attention.reference.v1",
+        ),
+        (
+            "execution.operator.operator.note",
+            "rlkernel.attention.reference.v1",
+        ),
+        ("capability.kernel_id.note", "rlkernel.attention.reference.v1"),
+        ("qsa.producer.note", "qwen4_qsa_runtime"),
+        ("logp.fused_lm_head.note", "false"),
+        ("operator_readback.implementation.note", "rl_kernel"),
+        ("operator_readback.platform_source.note", "authored_platform"),
+        ("execution.platform.note", "cuda"),
+        ("execution.target.note", "training"),
+        ("profile_only.note", "false"),
+        ("dispatch.provenance_source.note", "megatron"),
     )
     for dotted_key, value in malformed_cases:
         # Raw dotted and nested encodings fail closed on both adapters.
@@ -10461,6 +10483,85 @@ def test_review7_p1_1_malformed_suffix_four_path_matrix(fixture_catalog, fixture
         ),
     ):
         _review7_assert_four_path_accept(fixture_prov, record.entry)
+
+
+def test_review7_round1_pcp_aux_malformed_suffix_fails_closed(fixture_catalog, fixture_prov):
+    qsa_key = "qsa.attention.decode@phase=decode"
+    qsa_base = fixture_prov.operators[qsa_key]
+    pcp_aux = {
+        "dispatch.attention_phase": "decode",
+        "dispatch.chunked_prefill_attested": "false",
+        "dispatch.pcp_cp_world_size": "1",
+        "dispatch.pcp_cp_rank": "0",
+        "dispatch.pcp_kv_storage": "token_sharded",
+        "dispatch.pcp_attention_queries": "disjoint_cp_partitions",
+        "dispatch.pcp_attention_merge": ("rank_ordered_output_gather_no_reduction"),
+    }
+    good_entry = replace(qsa_base, auxiliary_evidence={**qsa_base.auxiliary_evidence, **pcp_aux})
+    good_verdict = _review7_strict_entry(
+        fixture_prov, good_entry, role="qsa.attention.decode", key=qsa_key
+    )
+    assert good_verdict.passed, good_verdict.issues
+    for bad_key in (
+        "dispatch.pcp_cp_world_size.note",
+        "dispatch.pcp_cp_rank.note",
+        "dispatch.pcp_kv_storage.note",
+        "dispatch.pcp_attention_queries.note",
+        "dispatch.pcp_attention_merge.note",
+        "dispatch.pcp_unknown",
+    ):
+        bad_entry = replace(
+            qsa_base,
+            auxiliary_evidence={
+                **qsa_base.auxiliary_evidence,
+                **pcp_aux,
+                bad_key: "99",
+            },
+        )
+        verdict = _review7_strict_entry(
+            fixture_prov, bad_entry, role="qsa.attention.decode", key=qsa_key
+        )
+        assert not verdict.passed, (bad_key, verdict.issues)
+        assert q4.OPERATOR_POLICY_INVALID in _codes(verdict), (bad_key, verdict.issues)
+        serialized = q4.Qwen4RuntimeProvenance.from_json(
+            _set_entry(fixture_prov, qsa_key, bad_entry).to_json()
+        )
+        serialized_verdict = q4.validate_qwen4_runtime_provenance(
+            serialized, allow_metadata_only=True
+        )
+        assert q4.OPERATOR_POLICY_INVALID in _codes(serialized_verdict), (
+            bad_key,
+            serialized_verdict.issues,
+        )
+    raw_payload = {
+        "requested_backend": "auto",
+        "actual_backend": qsa_base.actual_backend,
+        "platform": "cuda",
+        "fallback": False,
+        "attention_phase": "decode",
+        "capability": {
+            "backend_id": qsa_base.actual_backend,
+            "implementation_kind": "production",
+        },
+        "contract": {},
+        "execution.cp_world_size.note": 1,
+    }
+    with pytest.raises(ValueError):
+        q4.operator_backend_from_dispatch_provenance(
+            raw_payload,
+            role="qsa.attention.decode",
+            layer_scope="qsa_layers",
+            phase_scope="phase:decode",
+            platform="cuda",
+            kernel_id=qsa_base.kernel_id,
+            schedule_id=qsa_base.schedule_id,
+            accumulator_dtype="float32",
+            split_policy=_disabled_split(),
+            provenance_source="megatron",
+            readback_domain="qwen4_qsa",
+            source_producer="qwen4_qsa_runtime",
+            auxiliary_evidence=_qsa_aux("qsa.attention.decode", include_generated=False),
+        )
 
 
 def test_review7_p1_2_scalar_backend_alias_four_path_matrix(fixture_catalog, fixture_prov):
@@ -10943,6 +11044,36 @@ def test_review7_p2_oversized_integer_aux_evidence_fails_closed(fixture_catalog,
             make_readback=make_readback,
         )
 
+    # Oversized serialized @layer keys and matching layer_scope must return
+    # verdicts/errors rather than raising Python's int conversion limit.
+    huge_key = "gemm@layer=" + huge
+    try:
+        huge_layer_verdict = q4.validate_qwen4_runtime_provenance(
+            _set_entry(fixture_prov, huge_key, base), allow_metadata_only=True
+        )
+    except ValueError as exc:
+        if "Exceeds the limit" in str(exc):
+            raise AssertionError(f"serialized @layer leaked int limit: {exc}") from exc
+        raise
+    assert not huge_layer_verdict.passed
+    assert q4.OPERATOR_LAYER_SCOPE in _codes(huge_layer_verdict)
+    huge_layer_serialized = q4.Qwen4RuntimeProvenance.from_json(
+        _set_entry(fixture_prov, huge_key, base).to_json()
+    )
+    huge_layer_serialized_verdict = q4.validate_qwen4_runtime_provenance(
+        huge_layer_serialized, allow_metadata_only=True
+    )
+    assert q4.OPERATOR_LAYER_SCOPE in _codes(huge_layer_serialized_verdict)
+    huge_layer_entry = replace(base, layer_scope="layer:" + huge)
+    with pytest.raises(ValueError, match="layer selector"):
+        q4.aggregate_role_readbacks(
+            "gemm", {huge_key: huge_layer_entry}, observed_phases=("decode",)
+        )
+    with pytest.raises(ValueError, match="invalid layer_scope"):
+        q4.operator_backend_from_dispatch_provenance(
+            base_payload, **{**dispatch_kwargs, "layer_scope": "layer:" + huge}
+        )
+
 
 _SEMANTIC_EVIDENCE_CONVERGENCE_CASES = (
     (
@@ -10957,6 +11088,10 @@ _SEMANTIC_EVIDENCE_CONVERGENCE_CASES = (
             {"execution": {"operator": {"details": {"accumulator_dtype": "float16"}}}},
             {"execution.operator.details.accumulator_dtype": "float16"},
             {"deterministic_projection": {"accum_dtype": "fp16"}},
+            {
+                "execution": {"operator": {"accumulator_dtype": "float16"}},
+                "Accumulator_DType": "float16",
+            },
         ),
         (
             {"vllm.execution.operator.accumulator_dtype": "float16"},
@@ -10964,6 +11099,10 @@ _SEMANTIC_EVIDENCE_CONVERGENCE_CASES = (
             {"vllm.execution.operator.details.accumulator_dtype": "float16"},
             {"operator_readback.provenance.semantic_instance.accumulator_dtype": "float16"},
             {"vllm.deterministic_projection.accum_dtype": "fp16"},
+            {
+                "vllm.execution.operator.accumulator_dtype": "float16",
+                "VLLM.ACCUMULATOR_DTYPE": "fp16",
+            },
         ),
         "float32",
     ),
@@ -10976,6 +11115,10 @@ _SEMANTIC_EVIDENCE_CONVERGENCE_CASES = (
             {"semantic_instance": {"kernel_id": "kernel.other.v1"}},
             {"deterministic_projection": {"strict_core_id": "kernel.other.v1"}},
             {"execution": {"operator": {"details": {"core_id": "kernel.other.v1"}}}},
+            {
+                "execution": {"operator": {"kernel_id": "kernel.other.v1"}},
+                "Kernel_ID": "kernel.other.v1",
+            },
         ),
         (
             {"vllm.execution.operator.kernel_id": "kernel.other.v1"},
@@ -10984,6 +11127,10 @@ _SEMANTIC_EVIDENCE_CONVERGENCE_CASES = (
             {
                 "operator_readback.provenance.deterministic_projection."
                 "strict_core_id": "kernel.other.v1"
+            },
+            {
+                "vllm.execution.operator.kernel_id": "kernel.other.v1",
+                "VLLM.SEMANTIC_INSTANCE.KERNEL_ID": "kernel.other.v1",
             },
         ),
         None,
@@ -10996,11 +11143,19 @@ _SEMANTIC_EVIDENCE_CONVERGENCE_CASES = (
             {"semantic_instance": {"requested_backend": "rl_kernel"}},
             {"deterministic_projection": {"requested_backend": "rl_kernel"}},
             {"execution.operator.requested_backend": "rl_kernel"},
+            {
+                "execution": {"operator": {"requested_backend": "rl_kernel"}},
+                "Requested_Backend": "rl_kernel",
+            },
         ),
         (
             {"vllm.execution.operator.requested_backend": "rl_kernel"},
             {"vllm.semantic_instance.requested_backend": "rl_kernel"},
             {"vllm.deterministic_projection.requested_backend": "rl_kernel"},
+            {
+                "vllm.execution.operator.requested_backend": "rl_kernel",
+                "VLLM.REQUESTED_BACKEND": "rl_kernel",
+            },
         ),
         None,
     ),
@@ -11037,34 +11192,44 @@ def test_review7_scalar_evidence_encoding_hash_and_order_convergence(
                 )
 
     for aux_extra in aux_variants:
-        entries = [replace(base, auxiliary_evidence={**base.auxiliary_evidence, **aux_extra})]
-        for record in (
-            q4.operator_backend_from_dispatch_provenance(
-                base_payload, **{**dispatch_kwargs, "auxiliary_evidence": aux_extra}
-            ),
-            q4.operator_backend_from_operator_readback(
-                make_readback(readback_payload),
-                **{**readback_kwargs, "auxiliary_evidence": aux_extra},
-            ),
-        ):
-            entries.append(record.entry)
-        for entry in entries:
-            verdict = _review7_strict_entry(fixture_prov, entry)
-            assert not verdict.passed, (label, aux_extra)
-            assert expected_code in _codes(verdict), (label, aux_extra, verdict.issues)
-            serialized = q4.Qwen4RuntimeProvenance.from_json(
-                _set_entry(fixture_prov, "gemm", entry).to_json()
+        order_signatures = set()
+        for order in itertools.permutations(tuple(aux_extra.items())):
+            ordered_aux = dict(order)
+            entries = [replace(base, auxiliary_evidence={**base.auxiliary_evidence, **ordered_aux})]
+            for record in (
+                q4.operator_backend_from_dispatch_provenance(
+                    base_payload, **{**dispatch_kwargs, "auxiliary_evidence": ordered_aux}
+                ),
+                q4.operator_backend_from_operator_readback(
+                    make_readback(readback_payload),
+                    **{**readback_kwargs, "auxiliary_evidence": ordered_aux},
+                ),
+            ):
+                entries.append(record.entry)
+            for entry in entries:
+                verdict = _review7_strict_entry(fixture_prov, entry)
+                assert not verdict.passed, (label, ordered_aux)
+                assert expected_code in _codes(verdict), (label, ordered_aux, verdict.issues)
+                serialized = q4.Qwen4RuntimeProvenance.from_json(
+                    _set_entry(fixture_prov, "gemm", entry).to_json()
+                )
+                serialized_verdict = q4.validate_qwen4_runtime_provenance(
+                    serialized, allow_metadata_only=True
+                )
+                assert expected_code in _codes(serialized_verdict), (
+                    label,
+                    ordered_aux,
+                    serialized_verdict.issues,
+                )
+                with pytest.raises(ValueError, match=expected_code):
+                    q4.aggregate_role_readbacks(
+                        "gemm", {"gemm": entry}, observed_phases=("decode",)
+                    )
+            base_verdict = _review7_strict_entry(fixture_prov, entries[0])
+            order_signatures.add(
+                tuple(sorted((issue.code, issue.path) for issue in base_verdict.issues))
             )
-            serialized_verdict = q4.validate_qwen4_runtime_provenance(
-                serialized, allow_metadata_only=True
-            )
-            assert expected_code in _codes(serialized_verdict), (
-                label,
-                aux_extra,
-                serialized_verdict.issues,
-            )
-            with pytest.raises(ValueError, match=expected_code):
-                q4.aggregate_role_readbacks("gemm", {"gemm": entry}, observed_phases=("decode",))
+        assert len(order_signatures) == 1, (label, aux_extra, order_signatures)
 
     # Positive equivalents with every encoding remain accepted across all paths.
     good_raw_extras = []

@@ -1725,13 +1725,20 @@ one typed evidence model instead of path-specific interpretation:
   evidence field extended by additional segments (for example `kernel_id.accumulator_dtype`,
   `accumulator_dtype.kernel_id`, `requested_backend.requested_backend`,
   `backend_id.semantic_op`, `framework_layout.note`, `tp_world_size.note`,
-  `attention_phase.note`) fails closed before a leaf is collected, even when the final
-  segment is itself a valid field or when the conflicting/aliased subtree would be hashed.
-  Unrecognized metadata outside these fields remains opaque metadata and does not
-  participate in operator decisions. Raw adapters reject malformed/conflicting evidence with
-  `ValueError` before flattening/hashing; auxiliary, serialized-strict, and aggregation
-  paths report the documented issue codes (`OPERATOR_POLICY_INVALID` for malformed alias
-  paths/conflicts, accumulator/phase/topology/split codes as applicable).
+  `attention_phase.note`, `mode.note`, bare `world_size.note`/`rank.note`,
+  `semantic_instance.operator.note`, `capability.kernel_id.note`,
+  `dispatch.pcp_cp_world_size.note`, and extensions of documented aux leaf keys such as
+  `qsa.producer.note`/`logp.fused_lm_head.note`/`platform.note`/`target.note`) fails closed
+  before a leaf is collected, even when the final segment is itself a valid field or when
+  the conflicting/aliased subtree would be hashed. Recognized `operator` namespace
+  containers (`operator`, `execution.operator`, `execution.sequences[.<idx>].operator`) are
+  allowed when followed by supported evidence fields; other field-like `operator` suffixes
+  and their extensions fail closed. Unrecognized metadata outside these fields remains
+  opaque metadata and does not participate in operator decisions. Raw adapters reject
+  malformed/conflicting evidence with `ValueError` before flattening/hashing; auxiliary,
+  serialized-strict, and aggregation paths report the documented issue codes
+  (`OPERATOR_POLICY_INVALID` for malformed alias paths/conflicts,
+  accumulator/phase/topology/split codes as applicable).
 - Scalar evidence extraction/validation is shared (`_collect_raw_scalar_evidence`/
   `_collect_aux_scalar_evidence` feed `_evaluate_scalar_evidence`), including normalized
   dtype comparison and alias-conflict checks. Scalar `execution.operator`/`operator`
@@ -1750,10 +1757,11 @@ one typed evidence model instead of path-specific interpretation:
   vs execution) remain isolated.
 - Auxiliary integer evidence uses bounded decimal parsing (`parse_evidence_int`,
   max 64 digits). Oversized digit strings in split counts/sizes, topology/phase/PCP fields,
-  or split boundary JSON fail closed through the verdict/issue path instead of raising
-  Python's integer string-conversion `ValueError`. Requested-only split aux fields are
-  still syntax-validated (mode/positive integer/conflict) while remaining semantically
-  inert without actual-plan evidence.
+  split boundary JSON, and serialized `@layer` operator keys/layer scopes fail closed
+  through the verdict/issue/ValueError path instead of raising Python's integer
+  string-conversion `ValueError`. Requested-only split aux fields are still
+  syntax-validated (mode/positive integer/conflict) while remaining semantically inert
+  without actual-plan evidence.
 - Convergence is tested parametrically across raw/aux/serialized/aggregate paths, nested
   vs dotted vs case encodings, insertion-order permutations, pre/post-hash variants, JSON
   roundtrips, aggregation pre/post-merge checks, Python-equal alias types, and independent
