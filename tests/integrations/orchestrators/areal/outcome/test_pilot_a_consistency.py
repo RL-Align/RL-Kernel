@@ -151,7 +151,46 @@ def test_strict_gate_fails_on_a_non_finite_counter(key, name, value):
     result = _eval(rows)
     assert result["verdict"] == "FAIL"
     assert result["incomplete_evidence"] == {name: {"invalid": [2]}}
-    assert f"{name} not a finite number on 1 updates: [2]" in result["problems"]
+    assert f"{name} not a finite non-negative number on 1 updates: [2]" in result["problems"]
+
+
+@pytest.mark.parametrize(
+    "key, name",
+    [
+        ("mixed_seq_same_version_mismatch_tokens", "mixed_seq_same_version_mismatch"),
+        ("nonfinite_tokens", "nonfinite_tokens"),
+        ("same_version_logp_abs_diff/max", "same_version_abs_diff_max"),
+    ],
+)
+def test_negative_gate_counter_is_invalid_and_cannot_cancel_a_positive_one(key, name):
+    """A count or a maximum |delta logp| cannot be negative. Summed (or maximised) with a
+    positive one it would hide it: -1 and +1 total 0, max(-0.5, 0.25) is still positive but
+    max(-0.5, 0) reads 0."""
+
+    positive = 0.0 if name == "same_version_abs_diff_max" else 1.0
+    rows = _rows(_complete(**{key: -1.0}), _complete(**{key: positive}))
+    result = _eval(rows)
+    assert result["verdict"] == "FAIL"
+    assert result["incomplete_evidence"] == {name: {"invalid": [1]}}
+    assert f"{name} not a finite non-negative number on 1 updates: [1]" in result["problems"]
+    observed = _eval(rows, expect="observe")
+    assert observed["verdict"] == "OBSERVED" and observed["problems"] == []
+    assert observed["incomplete_evidence"] == {name: {"invalid": [1]}}
+
+
+@pytest.mark.parametrize("key", ["same_version_mismatch_tokens", "n_same_version_tokens"])
+def test_negative_required_count_leaves_the_update_unmeasured(key):
+    """A negative same-version mismatch count in one update and a positive one in another used
+    to total 0 and pass."""
+
+    rows = _rows(_complete(**{key: -1.0}), _complete(same_version_mismatch_tokens=1.0))
+    result = _eval(rows)
+    assert result["verdict"] == "FAIL"
+    assert result["unmeasured_updates"] == [1]
+    assert "updates without valid consistency counts: [1]" in result["problems"]
+    assert result["same_version_mismatch"] == 1.0  # the positive one is no longer cancelled
+    observed = _eval(rows, expect="observe")
+    assert observed["verdict"] == "OBSERVED" and observed["unmeasured_updates"] == [1]
 
 
 def test_conditional_counters_are_needed_only_for_their_population():
@@ -221,7 +260,7 @@ def test_first_rows_gates_the_start_of_a_run(tmp_path):
             _rows(_complete(n_same_version_tokens=0.0, n_mixed_seq_same_version_tokens=0.0)),
             "vacuous",
         ),
-        (_rows({"n_valid_tokens": 5.0}), "without consistency counts"),
+        (_rows({"n_valid_tokens": 5.0}), "without valid consistency counts"),
         ([], "no stats rows"),
         (
             _rows(_complete(mixed_seq_same_version_mismatch_tokens=1.0)),

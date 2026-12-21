@@ -313,9 +313,25 @@ training overlap, so realized staleness can differ even at the same
 If the lag-0 fraction of an arm differs from B0's by more than 10 points, the
 summary flags staleness as a possible confounder.
 
-**Online decomposition (task 13).** Importance-ratio deviation is split into
-a numerical part (same-version training vs rollout) and a policy-lag part.
-Policy lag is never counted as numerical error.
+**Online decomposition (task 13).** Importance-ratio deviation is reported
+side by side, never subtracted: `same_version_ratio_abs_dev` (same-version
+training vs rollout tokens) and `stale_ratio_abs_dev` (stale tokens). The
+stale metric can be smaller than the same-version one, so their difference
+is not a decomposition. Under strict alignment the same-version deviation
+is 0; the stale metric is pure policy lag only when B1 passes the strict
+consistency gate. If the gate fails or is not measured, the report does not
+attribute the stale deviation to policy lag alone and marks the interpretation
+as unverified. Under the native regime it mixes policy lag with numerical
+mismatch. Policy lag is never counted as numerical error. Non-finite metric
+values are kept as flags, never read as numbers.
+
+`configs/integrations/orchestrators/areal/protocol_v0.yaml` (`reporting.per_step`)
+remains frozen at `v0.1.0` with the legacy placeholder names
+(`ratio_deviation_numeric`, `ratio_deviation_policy_lag`), which `report.py` and
+`pilot_a_report.py` expose as `same_version_ratio_abs_dev` and
+`stale_ratio_abs_dev` so Native runs are not misread as pure policy lag, and
+Strict runs are only interpreted that way when the strict consistency gate
+passes.
 
 **Failed runs.** A crashed run may be rerun once with the same seed. Both runs
 are reported.
@@ -337,8 +353,8 @@ Stability is reported per run as event counts:
 - **Per step:**
   - training reward, entropy, gradient norm, clip fraction;
   - behavior-weight clamp fraction (B0+);
-  - same-version mismatch rate and the numerical and policy-lag ratio
-    deviation;
+  - same-version mismatch rate, plus `same_version_ratio_abs_dev` and
+    `stale_ratio_abs_dev` side by side (never subtracted; see task 13);
   - time per step and for rollout, training, recompute and weight update.
 - **Summary table.** Task 21 fills the roadmap's summary table with
   per-mode values:
