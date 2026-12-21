@@ -20,6 +20,14 @@ import torch
 from torch import Tensor
 
 from rl_engine.contracts.numerical import load_contract, resolve_tolerance
+from rl_engine.contracts.operators.latent_moe import (
+    EP_SIZES,
+    EXPERT_INTERMEDIATE_SIZE,
+    LATENT_SIZE,
+    MAX_GLOBAL_TOKEN_ID,
+    NUM_EXPERTS,
+    TOP_K,
+)
 from rl_engine.models.kimi_k31 import moe_ep
 from rl_engine.ops.moe.latent_expert_mapping import build_k31_expert_dispatch_map
 from rl_engine.ops.moe.mxfp4_grouped_expert_gemm import (
@@ -41,8 +49,11 @@ from rl_engine.ops.moe.mxfp4_weight_dequant import (
 from rl_engine.reference.moe.mxfp4_grouped_expert_gemm import situ
 from rl_engine.reference.moe.mxfp4_weight_dequant import mxfp4_dequant_fp32
 
+# Exercise widely separated owners and both sides of the EP=2 boundary.
 ACTIVE = (0, 52, 110, 168, 225, 281, 338, 398, 447, 448, 560, 612, 700, 777, 818, 895)
 BF = torch.bfloat16
+SEED = 92422
+BATCH_SIZES = (17, 64, 512, 2048)
 CHECKPOINT = "80aff651e9b2d2f5b9f70f92a0a7a77054418e16"
 Banks = tuple[K31GroupedWeight, K31GroupedWeight]
 
@@ -124,12 +135,14 @@ def check_real_weights(raw: dict[str, Tensor]) -> dict[str, Any]:
 
 
 def real_route(banks: Banks, profile: str) -> dict[str, Any]:
-    torch.manual_seed(92422)
+    torch.manual_seed(SEED)
     cfg = Config(profile=profile)
-    x = torch.randn(4096, 3584, device="cuda", dtype=BF)
-    offsets = torch.full((897,), 4096, dtype=torch.int32, device="cuda")
+    x = torch.randn(4096, LATENT_SIZE, device="cuda", dtype=BF)
+    offsets = torch.full(
+        (cfg.owner.num_local_experts + 1,), len(x), dtype=torch.int32, device="cuda"
+    )
     offsets[0] = 0
-    p = torch.rand(4096, device="cuda", requires_grad=True)
+    p = torch.rand(len(x), device="cuda", requires_grad=True)
     z = project(x, banks[0], offsets, contract=cfg)
     h = situ(z, p)["h"].bfloat16().detach().requires_grad_()
     down = project(h, banks[1], offsets, contract=cfg)
@@ -144,11 +157,12 @@ def real_route(banks: Banks, profile: str) -> dict[str, Any]:
         backend_profile="cuda_bf16",
     )
     stats: dict[str, dict[str, Any]] = {}
+    tree_bit_diff = 0
     for _ in range(16):
         grad = torch.randn_like(y)
         (dp,) = torch.autograd.grad(y, p, grad, retain_graph=True)
         (dh,) = torch.autograd.grad(down, h, grad, retain_graph=True)
-        compare(dp, situ(z, p, dh)["dp"])
+        tree_bit_diff += compare(dp, situ(z, p, dh)["dp"])
         for dtype in (torch.float32, torch.float64):
             ref = (dh.to(dtype) * situ(z, None, dtype=dtype)["h"]).sum(dim=1)
             error = (dp.to(dtype) - ref).abs()
@@ -158,15 +172,17 @@ def real_route(banks: Banks, profile: str) -> dict[str, Any]:
             stat["max_abs"] = max(stat["max_abs"], float(error.max()))
     if any(s["violations"] for s in stats.values()):
         raise AssertionError(stats)
-    return dict(tree_bit_diff=0, accuracy=stats)
+    return dict(tree_bit_diff=tree_bit_diff, accuracy=stats)
 
 
 def inputs(t: int) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    slots = torch.arange(16, device="cuda")
+    slots = torch.arange(TOP_K, device="cuda")
     selection = torch.tensor(ACTIVE, device="cuda")
-    ids = selection[(slots[None, :] + torch.arange(t, device="cuda")[:, None] * 3) % 16].int()
-    x = torch.randn(t, 3584, device="cuda", dtype=BF)
-    p = torch.rand(t, 16, device="cuda")
+    ids = selection[
+        (slots[None, :] + torch.arange(t, device="cuda")[:, None] * 3) % len(ACTIVE)
+    ].int()
+    x = torch.randn(t, LATENT_SIZE, device="cuda", dtype=BF)
+    p = torch.rand(t, TOP_K, device="cuda")
     return x, ids, p / p.sum(1, keepdim=True), torch.randn_like(x)
 
 
@@ -185,9 +201,13 @@ def run(
     ys = []
     for rank, banks in owners.items():
         cfg = replace(c, ep_rank=rank)
-        # A prefix keeps the same logical token IDs as the 2048-token batch.
+        # A prefix keeps the same logical token IDs as the largest batch.
         plan = build_k31_expert_dispatch_map(
-            ids, p, ep_size=world, ep_rank=rank, token_base=2**59 - 2048
+            ids,
+            p,
+            ep_size=world,
+            ep_rank=rank,
+            token_base=MAX_GLOBAL_TOKEN_ID + 1 - BATCH_SIZES[-1],
         )
         pos = plan.output_slot.long()
         v = plan.gather_latent(x).detach().requires_grad_()
@@ -211,7 +231,7 @@ def run(
         slots.append(pos)
     pos = torch.cat(slots)
     inv = pos.argsort()
-    if not torch.equal(pos[inv], torch.arange(len(ids) * 16, device=x.device)):
+    if not torch.equal(pos[inv], torch.arange(ids.numel(), device=x.device)):
         raise AssertionError("incomplete return")
     y_rows = torch.cat(ys)
     out = combine(y_rows, inv=inv)
@@ -245,11 +265,11 @@ def exercise_dispatcher(
         replicated={"gate": torch.ones(1, device="cuda")},
     )
     dispatcher = layer.dispatcher
-    start = 2**59 - len(ids)
+    start = MAX_GLOBAL_TOKEN_ID + 1 - len(ids)
     validate_k31_dispatcher_ranges([(start, len(ids))])
     rows, ps, ex = dispatcher.dispatch(x, ids, p, token_base=start)
     y, ctx = layer.experts.forward(rows, ex.local_ids, ps)
-    grad = dispatcher.send(g.index_select(0, ex.perm // 16), ex)
+    grad = dispatcher.send(g.index_select(0, ex.perm // TOP_K), ex)
     dx, dp = layer.experts.backward(ctx, grad)
     if int(ex.recv_keys.max()) != 2**63 - 1:
         raise AssertionError("missing maximum key")
@@ -264,11 +284,11 @@ def main() -> None:
     parser.add_argument("--expert", type=Path, required=True)
     parser.add_argument("--json", type=Path, required=True)
     args = parser.parse_args()
-    torch.manual_seed(92422)
+    torch.manual_seed(SEED)
     torch.backends.cuda.matmul.allow_tf32 = False
     raw = read_expert(args.expert)
     report: dict[str, Any] = dict(
-        seed=92422,
+        seed=SEED,
         gpu=torch.cuda.get_device_name(),
         host=socket.gethostname(),
         job=os.getenv("SLURM_JOB_ID"),
@@ -287,11 +307,16 @@ def main() -> None:
         print(name, "OK", flush=True)
 
     record("real_expert", check_real_weights(raw))
-    data = inputs(2048)
-    tiny = tuple(v[:17] for v in data)
+    data = inputs(BATCH_SIZES[-1])
+    tiny = tuple(v[: BATCH_SIZES[0]] for v in data)
     params = [
-        (torch.randn(896, *shape, device="cuda", dtype=BF) / 128).requires_grad_()
-        for shape in ((2, 3584), (6144, 2), (2, 3072), (3584, 2))
+        (torch.randn(NUM_EXPERTS, *shape, device="cuda", dtype=BF) / 128).requires_grad_()
+        for shape in (
+            (2, LATENT_SIZE),
+            (2 * EXPERT_INTERMEDIATE_SIZE, 2),
+            (2, EXPERT_INTERMEDIATE_SIZE),
+            (LATENT_SIZE, 2),
+        )
     ]
     banks = (bank(raw, Config(), "w13"), bank(raw, Config(), "w2"))
     before = digests(banks)
@@ -304,14 +329,18 @@ def main() -> None:
             record("dispatcher", exercise_dispatcher(banks, tiny, base))
         one = run({0: banks}, 1, tuple(v[:1] for v in data), profile, [])
         counts = {}
-        for t in (17, 64, 512, 2048):
-            got = base if t == 17 else run({0: banks}, 1, tuple(v[:t] for v in data), profile, [])
+        for t in BATCH_SIZES:
+            got = (
+                base
+                if t == BATCH_SIZES[0]
+                else run({0: banks}, 1, tuple(v[:t] for v in data), profile, [])
+            )
             counts[str(t)] = {k: compare(v, got[k][: len(v)]) for k, v in one.items()}
         record(profile + "/singleton", counts)
         expected[profile] = run({0: banks}, 1, tiny, profile, params)
-    for world in (2, 4, 8, 16, 32):
+    for world in EP_SIZES[1:]:
         owners = {}
-        for rank in sorted({e // (896 // world) for e in ACTIVE}):
+        for rank in sorted({e // (NUM_EXPERTS // world) for e in ACTIVE}):
             cfg = Config(ep_size=world, ep_rank=rank)
             owners[rank] = (bank(raw, cfg, "w13"), bank(raw, cfg, "w2"))
         for profile, want in expected.items():

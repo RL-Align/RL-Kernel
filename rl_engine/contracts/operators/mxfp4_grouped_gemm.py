@@ -8,13 +8,14 @@ from dataclasses import dataclass
 import torch
 from torch import Tensor
 
-from rl_engine.contracts.operators.latent_moe import K31ExpertOwnershipMap
+from rl_engine.contracts.operators.latent_moe import NUM_EXPERTS, TOP_K, K31ExpertOwnershipMap
 from rl_engine.contracts.operators.mxfp4_weight import (
     K31MXFP4WeightContract,
     MXFP4ContractError,
     ValidatedK31MXFP4Weight,
     _fp32_scalar,
 )
+from rl_engine.moe.mx_format import MX_BLOCK
 
 W4A16 = "k31-mxfp4-w4a16-grouped-v2"
 W4A8 = "k31-mxfp4-w4a8-grouped-v2"
@@ -85,11 +86,11 @@ def check_keys(q: Tensor, rows: int, device: torch.device, active: Tensor | None
 def inverse_slots(inv: Tensor, rows: int, device: torch.device) -> Tensor:
     if (
         inv.dtype not in (torch.int32, torch.int64)
-        or inv.shape not in ((rows,), (rows // 16, 16))
-        or rows % 16
+        or inv.shape not in ((rows,), (rows // TOP_K, TOP_K))
+        or rows % TOP_K
         or inv.device != device
     ):
-        raise MXFP4ContractError("inverse slot map must be integer [T,16] or [16*T]")
+        raise MXFP4ContractError(f"inverse slot map must be integer [T,{TOP_K}] or [{TOP_K}*T]")
     flat = inv.reshape(-1).long().resolve_neg()
     check(
         (flat.sort().values == torch.arange(rows, device=device)).all(),
@@ -145,7 +146,7 @@ def check_decode(weight: ValidatedK31MXFP4Weight) -> None:
     scales = weight._scales.reshape(-1)
     if not bool(scales.amax() >= 253):
         return
-    packed = weight._packed.view(-1, 16)
+    packed = weight._packed.view(-1, MX_BLOCK // 2)
     for start in range(0, scales.numel(), 1 << 20):
         s = scales[start : start + (1 << 20)]
         b = packed[start : start + s.numel()]
@@ -171,9 +172,11 @@ class K31GroupedWeight:
         if self.projection not in ("w13", "w2"):
             raise MXFP4ContractError("projection must be w13 or w2")
         count = len(self.expert_ids)
-        if not count or 896 % count or any(type(i) is not int for i in self.expert_ids):
+        if not count or NUM_EXPERTS % count or any(type(i) is not int for i in self.expert_ids):
             raise MXFP4ContractError("invalid expert bank")
-        owner = K31ExpertOwnershipMap(896 // count, self.expert_ids[0] // count, self.layer_idx)
+        owner = K31ExpertOwnershipMap(
+            NUM_EXPERTS // count, self.expert_ids[0] // count, self.layer_idx
+        )
         if self.expert_ids != owner.experts:
             raise MXFP4ContractError("global expert IDs must follow contiguous owner order")
         shape = K31MXFP4WeightContract().logical_shape(self.projection)
@@ -232,7 +235,7 @@ class K31ExpertLoRASpec:
             if (
                 torch.is_grad_enabled()
                 and (self.a.requires_grad or self.b.requires_grad)
-                and count != 896
+                and count != NUM_EXPERTS
                 and contract.shared_grad_scope != "rank_local"
             ):
                 raise MXFP4ContractError("global shared gradients require a cross-rank reducer")

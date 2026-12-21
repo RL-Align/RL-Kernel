@@ -157,6 +157,15 @@ raise a Python exception. Graph replay checks those values on the GPU. Collect
 `k31_mxfp4_grouped_gemm_provenance` outside capture with the banks, adapters
 and logical routes. Compare using `require_k31_grouped_compatibility`.
 
+The snapshot describes kernel availability at collection time. It does not
+launch a GEMM. The banks and adapters select the device, followed by the
+route IDs or, if no tensors are supplied, the current CUDA device.
+`arch` records the detected NVIDIA architecture or `None` on a CPU or
+without NVIDIA CUDA. `requested_kernel` names the required implementation.
+`actual_kernel` is the loaded extension ID and `fallback` is `False` only
+when SM90, Triton, the ID and all required symbols match. Otherwise both
+fields are `None`. Execution still raises on an unsupported configuration.
+
 ## Expert parallelism
 
 For EP sizes 1, 2, 4, 8, 16 and 32 each rank owns `L = 896 // ep_size`

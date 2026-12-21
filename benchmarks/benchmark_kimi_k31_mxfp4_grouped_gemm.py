@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import socket
 import statistics
@@ -18,6 +19,15 @@ from torch import Tensor
 
 from rl_engine.backends.cuda.moe.k31_grouped_matmul import quantized_input
 from rl_engine.backends.extension import _C
+from rl_engine.contracts.operators.latent_moe import (
+    LATENT_SIZE,
+    NUM_EXPERTS,
+    SITU_BETA,
+    SITU_LINEAR_BETA,
+    TOP_K,
+)
+from rl_engine.contracts.operators.mxfp4_weight import K31MXFP4WeightContract
+from rl_engine.moe.mx_format import MX_BLOCK
 from rl_engine.ops.activation.situ_glu import situ_glu
 from rl_engine.ops.autograd.canonical_backward import canonical_backward_session
 from rl_engine.ops.moe.latent_expert_mapping import build_k31_expert_dispatch_map
@@ -32,6 +42,12 @@ from rl_engine.ops.moe.mxfp4_grouped_expert_gemm import (
     k31_mxfp4_routed_expert_mlp,
 )
 from rl_engine.ops.moe.mxfp4_weight_dequant import validate_k31_mxfp4_weight_pair
+
+# The local benchmark routes every token to the first TOP_K experts on rank zero.
+OWNER_EP_SIZE = 32
+W13_SHAPE = K31MXFP4WeightContract().logical_shape("w13")
+W2_SHAPE = K31MXFP4WeightContract().logical_shape("w2")
+PARAMETERS_PER_EXPERT = math.prod(W13_SHAPE) + math.prod(W2_SHAPE)
 
 
 def measure(fn: Callable[[], object], warmups: int, samples: int) -> dict[str, Any]:
@@ -57,9 +73,11 @@ def measure(fn: Callable[[], object], warmups: int, samples: int) -> dict[str, A
     )
 
 
-def make_bank(name: str, n: int, k: int, experts: int = 28) -> K31GroupedWeight:
+def make_bank(
+    name: str, n: int, k: int, experts: int = NUM_EXPERTS // OWNER_EP_SIZE
+) -> K31GroupedWeight:
     codes = torch.randint(0, 256, (experts, n, k // 2), device="cuda", dtype=torch.uint8)
-    scales = torch.randint(114, 119, (experts, n, k // 32), device="cuda", dtype=torch.uint8)
+    scales = torch.randint(114, 119, (experts, n, k // MX_BLOCK), device="cuda", dtype=torch.uint8)
     pair = validate_k31_mxfp4_weight_pair(codes, scales)
     return K31GroupedWeight(pair, name, 1, tuple(range(experts)))
 
@@ -77,8 +95,18 @@ def baseline(v: Tensor, bank: K31GroupedWeight, mx: bool) -> Tensor:
     if mx:
         v = quantized_input(v)
     # Slice the already validated snapshot, exactly as in the grouped path.
-    w = _C.k31_mxfp4_dequant_bf16(bank.weight._packed[:16], bank.weight._scales[:16])
-    return torch.bmm(v.view(16, -1, v.shape[1]), w.transpose(1, 2)).view(-1, w.shape[1])
+    w = _C.k31_mxfp4_dequant_bf16(bank.weight._packed[:TOP_K], bank.weight._scales[:TOP_K])
+    return torch.bmm(v.view(TOP_K, -1, v.shape[1]), w.transpose(1, 2)).view(-1, w.shape[1])
+
+
+def _bf16_differences(actual: Tensor, expected: Tensor) -> int:
+    if (
+        actual.shape != expected.shape
+        or actual.dtype != torch.bfloat16
+        or expected.dtype != torch.bfloat16
+    ):
+        raise RuntimeError("expected matching BF16 output shapes and dtypes")
+    return int((actual.view(torch.int16) != expected.view(torch.int16)).sum())
 
 
 def case(
@@ -91,12 +119,13 @@ def case(
     backward: bool,
     graph_replay: bool,
 ) -> dict[str, Any]:
-    cfg = K31MXFP4GroupedGemmContract(ep_size=32, profile=profile)
-    x = torch.randn(t, 3584, device="cuda", dtype=torch.bfloat16).repeat(16, 1)
-    p = torch.rand(t, 16, device="cuda")
+    cfg = K31MXFP4GroupedGemmContract(ep_size=OWNER_EP_SIZE, profile=profile)
+    x = torch.randn(t, LATENT_SIZE, device="cuda", dtype=torch.bfloat16).repeat(TOP_K, 1)
+    p = torch.rand(t, TOP_K, device="cuda")
     p = p / p.sum(dim=-1, keepdim=True)
-    offsets = torch.arange(29, device="cuda", dtype=torch.int32).clamp(max=16) * t
-    inv = torch.arange(16 * t, device="cuda").view(16, t).T.contiguous()
+    experts = cfg.owner.num_local_experts
+    offsets = torch.arange(experts + 1, device="cuda", dtype=torch.int32).clamp(max=TOP_K) * t
+    inv = torch.arange(TOP_K * t, device="cuda").view(TOP_K, t).T.contiguous()
 
     p_s = p.t().contiguous().flatten()
 
@@ -106,29 +135,32 @@ def case(
 
     def expanded() -> Tensor:
         z = baseline(x, banks[0], profile == W4A8)
-        h = situ_glu(z, beta=4.0, linear_beta=25.0, routing_weights=p_s)
+        h = situ_glu(z, beta=SITU_BETA, linear_beta=SITU_LINEAR_BETA, routing_weights=p_s)
         y = baseline(h, banks[1], profile == W4A8)
         return k31_mxfp4_ep_combine(y, inv=inv)
 
+    a, b = strict(), expanded()
     # This logical traffic lower bound counts active packed bytes once. It
     # deliberately excludes rereads, scratch and any baseline expansion.
-    traffic = 16 * 33030144 * 17 // 32 + x.nbytes + p.nbytes + t * 3584 * 2
+    active_bytes = sum(
+        data[:TOP_K].nbytes for bank in banks for data in (bank.weight._packed, bank.weight._scales)
+    )
+    traffic = active_bytes + x.nbytes + p.nbytes + a.nbytes
     stats: dict[str, Any] = dict(
         tokens=t,
-        owner_rows=t * 16,
+        owner_rows=len(x),
         profile=profile,
-        counts=[t] * 16 + [0] * 12,
+        counts=[t] * TOP_K + [0] * (experts - TOP_K),
         logical_bytes=traffic,
     )
-    a, b = strict(), expanded()
     if not (torch.isfinite(a).all() and torch.isfinite(b).all()):
         raise RuntimeError("nonfinite output")
-    stats["baseline_different_bf16"] = int((a.view(torch.int16) != b.view(torch.int16)).sum())
+    stats["baseline_different_bf16"] = _bf16_differences(a, b)
     del a, b
     for key, fn in (("packed", strict), ("active_dequant_bmm", expanded)):
         metric = measure(fn, warmups, samples)
         ms = metric["median_ms"]
-        metric["useful_tflops"] = 2 * t * 16 * 33030144 / (ms * 1e9)
+        metric["useful_tflops"] = 2 * len(x) * PARAMETERS_PER_EXPERT / (ms * 1e9)
         metric["logical_gbps"] = traffic / (ms * 1e6)
         metric["fraction_copy_roof"] = metric["logical_gbps"] / roof
         stats[key] = metric
@@ -141,14 +173,17 @@ def case(
             with torch.cuda.graph(graph, stream=stream):
                 captured = strict()
             graph.replay()
-            if not torch.equal(captured.view(torch.int16), eager.view(torch.int16)):
-                raise RuntimeError("graph replay differs from eager output")
+            bit_differences = _bf16_differences(captured, eager)
+            if bit_differences:
+                raise RuntimeError(
+                    f"graph replay differs from eager in {bit_differences} BF16 values"
+                )
             replay = measure(graph.replay, warmups, samples)
             # The graph owns preallocated buffers, so report only timing.
             stats["graph_replay"] = {
                 "median_ms": replay["median_ms"],
                 "sample_ms": replay["sample_ms"],
-                "bit_differences": 0,
+                "bit_differences": bit_differences,
             }
             del graph, captured, eager
         torch.cuda.current_stream().wait_stream(stream)
@@ -188,15 +223,15 @@ def full_owner(t: int, warmups: int, samples: int) -> dict[str, Any]:
     cfg = K31MXFP4GroupedGemmContract()
     experts = cfg.owner.num_local_experts
     banks = (
-        make_bank("w13", 6144, 3584, experts),
-        make_bank("w2", 3584, 3072, experts),
+        make_bank("w13", *W13_SHAPE, experts),
+        make_bank("w2", *W2_SHAPE, experts),
     )
-    ids = torch.rand(t, experts, device="cuda").topk(16).indices
-    p = torch.rand(t, 16, device="cuda").softmax(1)
+    ids = torch.rand(t, experts, device="cuda").topk(TOP_K).indices
+    p = torch.rand(t, TOP_K, device="cuda").softmax(1)
     plan = build_k31_expert_dispatch_map(ids, p)
     counts = plan.expert_offsets.diff()
     inv = plan.output_slot.argsort()
-    latent = torch.randn(t, 3584, device="cuda", dtype=torch.bfloat16)
+    latent = torch.randn(t, LATENT_SIZE, device="cuda", dtype=torch.bfloat16)
     x = plan.gather_latent(latent).requires_grad_()
     weights = plan.route_weights.requires_grad_()
     grad = torch.randn_like(latent)
@@ -295,7 +330,7 @@ def full_owner(t: int, warmups: int, samples: int) -> dict[str, Any]:
         return stats
 
     result["base"] = training_case(None, None)
-    result["rank8"] = training_case(adapter(6144, 3584), adapter(3584, 3072))
+    result["rank8"] = training_case(adapter(*W13_SHAPE), adapter(*W2_SHAPE))
     return result
 
 
@@ -320,7 +355,7 @@ def main() -> None:
     parser.add_argument(
         "--full-owner",
         action="store_true",
-        help="also time all 896 experts and rank-8 LoRA at the largest T (large GPU required)",
+        help=f"time all {NUM_EXPERTS} experts and rank-8 LoRA at max T (large GPU required)",
     )
     parser.add_argument("--json", type=Path, required=True)
     args = parser.parse_args()
@@ -329,9 +364,11 @@ def main() -> None:
     torch.manual_seed(args.seed)
     torch.backends.cuda.matmul.allow_tf32 = False
     copy, roof = copy_roof(args.warmups, args.samples)
-    banks = (make_bank("w13", 6144, 3584), make_bank("w2", 3584, 3072))
+    banks = (make_bank("w13", *W13_SHAPE), make_bank("w2", *W2_SHAPE))
     before = hashes(banks)
     cases: list[dict[str, Any]] = []
+    bank_bytes = [b.weight._packed.nbytes + b.weight._scales.nbytes for b in banks]
+    per_expert_bytes = sum(bank_bytes) // len(banks[0].expert_ids)
     report = dict(
         seed=args.seed,
         host=socket.gethostname(),
@@ -343,16 +380,16 @@ def main() -> None:
         copy=copy,
         copy_roof_gbps=roof,
         scope="owner MLP with weighted SiTU and local unweighted combine, no transport or LoRA",
-        packed_bytes=28 * 33030144 * 17 // 32,
-        active_packed_bytes=16 * 33030144 * 17 // 32,
-        validation_clone_bytes=[w.weight._packed.nbytes + w.weight._scales.nbytes for w in banks],
-        full_layer_packed_bytes=896 * 33030144 * 17 // 32,
-        full_layer_bf16_bytes=896 * 33030144 * 2,
+        packed_bytes=sum(bank_bytes),
+        active_packed_bytes=TOP_K * per_expert_bytes,
+        validation_clone_bytes=bank_bytes,
+        full_layer_packed_bytes=NUM_EXPERTS * per_expert_bytes,
+        full_layer_bf16_bytes=NUM_EXPERTS * PARAMETERS_PER_EXPERT * torch.bfloat16.itemsize,
         hashes_before=before,
         cases=cases,
         kernels=[
             k31_mxfp4_grouped_gemm_provenance(
-                K31MXFP4GroupedGemmContract(ep_size=32, profile=p), weights=banks
+                K31MXFP4GroupedGemmContract(ep_size=OWNER_EP_SIZE, profile=p), weights=banks
             )
             for p in (W4A16, W4A8)
         ],

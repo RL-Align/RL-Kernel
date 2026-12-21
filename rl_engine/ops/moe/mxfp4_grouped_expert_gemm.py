@@ -18,7 +18,9 @@ from rl_engine.backends.cuda.moe.mxfp4_grouped_expert_gemm import (
     k31_mxfp4_ep_combine,
     k31_mxfp4_grouped_gemm,
     k31_mxfp4_routed_expert_mlp,
+    resolve_grouped_kernel,
 )
+from rl_engine.contracts.operators.latent_moe import TOP_K
 from rl_engine.contracts.operators.mxfp4_grouped_gemm import (
     DEFAULT_CONTRACT,
     W4A8,
@@ -100,15 +102,23 @@ def k31_mxfp4_grouped_gemm_provenance(
     topk_weights: Tensor | None = None,
     global_token_ids: Tensor | None = None,
 ) -> dict[str, Any]:
-    """Snapshot outside graph capture. Route hashes are invariant to home row permutations."""
+    """Snapshot kernel availability and logical inputs outside capture, without executing GEMM."""
     if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
         raise MXFP4ContractError("provenance must be collected outside capture")
+    devices = {bank.weight.device for bank in weights}
+    devices.update(spec.a.device for spec in (lora13, lora2) if spec is not None)
+    if len(devices) > 1:
+        raise MXFP4ContractError("grouped weights and adapters must share a device")
+    # Logical routes can be hashed on the host even when the banks live on CUDA.
+    default_device = topk_ids.device if topk_ids is not None else torch.device("cuda")
+    device = next(iter(devices), default_device)
+    actual_kernel, arch = resolve_grouped_kernel(device)
     owner = contract.owner
     info: dict[str, Any] = {
         "requested_kernel": KERNEL_ID,
-        "actual_kernel": KERNEL_ID,
-        "fallback": False,
-        "arch": "sm90",
+        "actual_kernel": actual_kernel,
+        "fallback": False if actual_kernel is not None else None,
+        "arch": arch,
         "cuda": torch.version.cuda,
         "torch": str(torch.__version__),
         "math": "bf16-tensor-core,fp32-accumulator,no-split-k",
@@ -123,7 +133,7 @@ def k31_mxfp4_grouped_gemm_provenance(
         "route_gradient": "256x8/128..1",
         "gemm": "e2m1-e8m0-exact-bf16,ascending-k-tiles",
         "dx": "same-decoded-weights,ascending-n-tiles",
-        "combine": "slot0,1..15,fp32,bf16",
+        "combine": f"slot0,1..{TOP_K - 1},fp32,bf16",
         "epilogue": "fp32-base+fp32-scaled-delta,bf16-rne",
         "layer": contract.layer_idx,
         "ownership": [owner.ep_size, owner.ep_rank, owner.lo, owner.hi],

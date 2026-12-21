@@ -9,10 +9,10 @@ from types import ModuleType
 import torch
 from torch import Tensor
 
-from rl_engine.backends.cuda.moe.k31_grouped_matmul import GroupedRows, grouped_dot, quantized_input
+from rl_engine.backends.cuda.moe import k31_grouped_matmul as gemm
 from rl_engine.backends.cuda.moe.latent_expert_mapping import combine_slots
 from rl_engine.backends.extension import _C
-from rl_engine.contracts.operators.latent_moe import SITU_BETA, SITU_LINEAR_BETA
+from rl_engine.contracts.operators.latent_moe import LATENT_SIZE, SITU_BETA, SITU_LINEAR_BETA, TOP_K
 from rl_engine.contracts.operators.mxfp4_grouped_gemm import (
     DEFAULT_CONTRACT,
     MAX_ROWS,
@@ -38,6 +38,7 @@ from rl_engine.ops.autograd.canonical_backward import (
 )
 
 KERNEL_ID = "k31-mxfp4-triton-sm90-v3"
+_SM90 = (9, 0)
 _SYMBOLS = (
     "k31_mxfp4_dequant_selected",
     "k31_mxfp4_lora_vjp",
@@ -51,18 +52,32 @@ _SYMBOLS = (
 )
 
 
+def _loaded_kernel_id() -> str | None:
+    kernel_id = getattr(_C, "k31_mxfp4_grouped_gemm_kernel_id", None)
+    if kernel_id != KERNEL_ID or not all(callable(getattr(_C, s, None)) for s in _SYMBOLS):
+        return None
+    return kernel_id
+
+
+def resolve_grouped_kernel(device: torch.device) -> tuple[str | None, str | None]:
+    """Return the usable kernel ID and detected architecture without launching a kernel."""
+    if device.type != "cuda" or torch.version.hip is not None or not torch.cuda.is_available():
+        return None, None
+    capability = torch.cuda.get_device_capability(device)
+    arch = f"sm{capability[0]}{capability[1]}"
+    if capability != _SM90 or gemm.triton is None:
+        return None, arch
+    return _loaded_kernel_id(), arch
+
+
 def _extension(device: torch.device) -> ModuleType:
     if (
         device.type != "cuda"
         or torch.version.hip is not None
-        or torch.cuda.get_device_capability(device) != (9, 0)
+        or torch.cuda.get_device_capability(device) != _SM90
     ):
         raise MXFP4ContractError("K31 grouped experts require NVIDIA Hopper SM90")
-    if (
-        _C is None
-        or getattr(_C, "k31_mxfp4_grouped_gemm_kernel_id", None) != KERNEL_ID
-        or not all(callable(getattr(_C, s, None)) for s in _SYMBOLS)
-    ):
+    if _loaded_kernel_id() is None:
         raise RuntimeError("rebuild rl_engine._C with K31 MXFP4 grouped experts")
     return _C
 
@@ -145,7 +160,7 @@ def _plans(
     if q is None:
         q = torch.arange(len(ids), device=ids.device)
     # stack snapshots the key values even when a caller reuses its transport buffers.
-    pair = torch.stack((q // 16, q % 16), dim=1)
+    pair = torch.stack((q // TOP_K, q % TOP_K), dim=1)
     if active is not None:
         pair.masked_fill_(~active[:, None], -1)
     plans = {}
@@ -165,7 +180,7 @@ def _plans(
                 joined = torch.cat([*previous, pair])
                 valid = joined[:, 0] >= 0
                 # All padding sorts before zero. Avoid a sentinel collision at INT64_MAX.
-                packed = (joined[:, 0] * 16 + joined[:, 1]).masked_fill(~valid, -1).sort().values
+                packed = (joined[:, 0] * TOP_K + joined[:, 1]).masked_fill(~valid, -1).sort().values
                 check(
                     ((packed[1:] < 0) | (packed[1:] != packed[:-1])).all(),
                     "duplicate active key across chunks",
@@ -182,8 +197,8 @@ class _Projection(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, codes, scales, ids, a, b, scale, mx, plan_a, plan_b, group):
         ctx.set_materialize_grads(False)
-        base_input = quantized_input(x) if mx else x
-        acc = grouped_dot(base_input, codes, scales, group, fp32=a is not None)
+        base_input = gemm.quantized_input(x) if mx else x
+        acc = gemm.grouped_dot(base_input, codes, scales, group, fp32=a is not None)
         u = None
         if a is None:
             out = acc
@@ -203,7 +218,7 @@ class _Projection(torch.autograd.Function):
         finite(g, "projection gradient")
         dx = da = db = None
         if ctx.needs_input_grad[0]:
-            dx = grouped_dot(g, codes, scales, ctx.group, dx=True, fp32=a is not None)
+            dx = gemm.grouped_dot(g, codes, scales, ctx.group, dx=True, fp32=a is not None)
         if a is not None:
             d = g.float() * ctx.scale
             du = _C.k31_mxfp4_lora_vjp(d, b, ids)
@@ -234,16 +249,16 @@ class _Combine(torch.autograd.Function):
         ctx.save_for_backward(inv)
         if inv is None:
             inv = torch.arange(len(rows), device=rows.device)
-        return combine_slots(rows, inv.view(-1, 16))
+        return combine_slots(rows, inv.view(-1, TOP_K))
 
     @staticmethod
     def backward(ctx, g):
         (inv,) = ctx.saved_tensors
         finite(g, "home gradient")
         if inv is None:
-            return g.repeat_interleave(16, dim=0), None
+            return g.repeat_interleave(TOP_K, dim=0), None
         # inv is a bijection. Each owner row receives one token gradient.
-        return g.index_select(0, inv.argsort() // 16), None
+        return g.index_select(0, inv.argsort() // TOP_K), None
 
 
 def _project(
@@ -253,7 +268,7 @@ def _project(
     spec: K31ExpertLoRASpec | None,
     contract: K31MXFP4GroupedGemmContract,
     plans: dict[tuple[str, str], _Reduction],
-    group: GroupedRows,
+    group: gemm.GroupedRows,
 ) -> Tensor:
     a = b = None
     scale = 1.0
@@ -310,7 +325,7 @@ def k31_mxfp4_grouped_gemm(
     if lora is not None:
         lora.require(weight, contract)
     plans = _plans(ids, global_slot_keys, active_mask, ((weight.projection, lora),))
-    group = GroupedRows.from_offsets(expert_offsets, len(x))
+    group = gemm.GroupedRows.from_offsets(expert_offsets, len(x))
     y = _project(x, weight, ids, lora, contract, plans, group)
     return y if active_mask is None else y.masked_fill(~active_mask[:, None], 0)
 
@@ -333,7 +348,7 @@ def k31_mxfp4_routed_expert_mlp(
         raise MXFP4ContractError("expected grouped packed weights")
     w13.require(contract, "w13", x_rows.device)
     w2.require(contract, "w2", x_rows.device)
-    x, ids = _prepare(x_rows, expert_offsets, contract, 3584, active_mask)
+    x, ids = _prepare(x_rows, expert_offsets, contract, LATENT_SIZE, active_mask)
     check_p(p_s, (len(x),), x.device, required=True)
     assert p_s is not None
     if lora13 is not None:
@@ -341,7 +356,7 @@ def k31_mxfp4_routed_expert_mlp(
     if lora2 is not None:
         lora2.require(w2, contract)
     plans = _plans(ids, global_slot_keys, active_mask, (("w13", lora13), ("w2", lora2)))
-    group = GroupedRows.from_offsets(expert_offsets, len(x))
+    group = gemm.GroupedRows.from_offsets(expert_offsets, len(x))
     z = _project(x, w13, ids, lora13, contract, plans, group)
     finite(z, "FC1 output")
     h = situ_glu(
@@ -366,15 +381,17 @@ def k31_mxfp4_ep_combine(
     check_placement(route_weight_placement)
     _extension(y_rows.device)
     if y_rows.ndim == 3:
-        if inv is not None or y_rows.shape[1:] != (16, 3584):
-            raise MXFP4ContractError("ordered pairs require [T,16,3584] and no inverse map")
-        y_rows = y_rows.reshape(-1, 3584)
+        if inv is not None or y_rows.shape[1:] != (TOP_K, LATENT_SIZE):
+            raise MXFP4ContractError(
+                f"ordered pairs require [T,{TOP_K},{LATENT_SIZE}] and no inverse map"
+            )
+        y_rows = y_rows.reshape(-1, LATENT_SIZE)
     rows = len(y_rows)
-    tensor(y_rows, torch.bfloat16, (rows, 3584), y_rows.device, "returned rows")
-    if rows % 16 or rows > MAX_ROWS:
-        raise MXFP4ContractError("expected complete sets of 16 returned rows")
+    tensor(y_rows, torch.bfloat16, (rows, LATENT_SIZE), y_rows.device, "returned rows")
+    if rows % TOP_K or rows > MAX_ROWS:
+        raise MXFP4ContractError(f"expected complete sets of {TOP_K} returned rows")
     finite(y_rows, "returned rows")
-    check_p(topk_weights, (rows // 16, 16), y_rows.device, required=False)
+    check_p(topk_weights, (rows // TOP_K, TOP_K), y_rows.device, required=False)
     if inv is not None:
         inv = inverse_slots(inv, rows, y_rows.device)
     return _Combine.apply(y_rows, inv)

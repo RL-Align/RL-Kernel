@@ -14,6 +14,7 @@ import torch
 
 from rl_engine.backends.cuda.moe import k31_grouped_matmul as grouped
 from rl_engine.backends.cuda.moe import latent_expert_mapping as dense
+from rl_engine.backends.cuda.moe import mxfp4_grouped_expert_gemm as backend
 from rl_engine.backends.cuda.moe.k31_grouped_matmul import GroupedRows, grouped_dot, quantized_input
 from rl_engine.backends.extension import _C
 from rl_engine.contracts.numerical import load_contract, resolve_tolerance
@@ -228,6 +229,7 @@ def test_logical_provenance():
         )
 
     initial = record()
+    assert initial["arch"] is initial["actual_kernel"] is initial["fallback"] is None
     require_k31_grouped_compatibility(initial, record(order=[1, 0]))
     assert initial["route_weight_placement"] == "situ_glu"
     for changed in (
@@ -240,6 +242,25 @@ def test_logical_provenance():
     p[0, 0] = -0.0
     with pytest.raises(ValueError, match="routes"):
         require_k31_grouped_compatibility(initial, record())
+
+
+def test_provenance_without_cuda(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    info = provenance(CFG)
+    assert info["requested_kernel"] == backend.KERNEL_ID
+    assert info["arch"] is info["actual_kernel"] is info["fallback"] is None
+
+
+@pytest.mark.parametrize("capability,arch", [((8, 0), "sm80"), ((9, 0), "sm90")])
+def test_provenance_without_extension(monkeypatch, capability, arch):
+    monkeypatch.setattr(backend, "_C", None)
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: capability)
+    info = provenance(CFG)
+    assert info["arch"] == arch
+    assert info["actual_kernel"] is info["fallback"] is None
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=HOPPER)])
@@ -899,12 +920,54 @@ def test_large_home_and_replay():
 
 
 @HOPPER
-def test_kernel_identity_matches_loaded_extension(monkeypatch):
-    key = "k31_mxfp4_grouped_gemm_kernel_id"
-    assert getattr(_C, key) == provenance(CFG)["actual_kernel"]
-    monkeypatch.setattr(_C, key, "k31-mxfp4-tile8x128-sm90-v1")
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("k31_mxfp4_grouped_gemm_kernel_id", "k31-mxfp4-tile8x128-sm90-v1"),
+        ("k31_mxfp4_dequant_selected", None),
+    ],
+)
+def test_kernel_identity_matches_loaded_extension(monkeypatch, key, value):
+    loaded = provenance(CFG)
+    assert loaded["arch"] == "sm90" and loaded["fallback"] is False
+    assert loaded["actual_kernel"] == _C.k31_mxfp4_grouped_gemm_kernel_id
+    monkeypatch.setattr(_C, key, value)
+    unavailable = provenance(CFG)
+    assert unavailable["arch"] == "sm90"
+    assert unavailable["actual_kernel"] is unavailable["fallback"] is None
+    with pytest.raises(ValueError, match="actual_kernel"):
+        require_k31_grouped_compatibility(loaded, unavailable)
     with pytest.raises(RuntimeError, match="rebuild"):
         combine(rand(16, 3584))
+
+
+@HOPPER
+def test_provenance_uses_bank_device_with_host_routes(banks):
+    ids = torch.arange(16).view(1, 16)
+    info = provenance(
+        CFG, weights=banks, topk_ids=ids, topk_weights=torch.ones_like(ids, dtype=torch.float32)
+    )
+    assert info["actual_kernel"] == _C.k31_mxfp4_grouped_gemm_kernel_id
+    assert info["arch"] == "sm90" and info["fallback"] is False
+    host = K31ExpertLoRASpec(
+        torch.zeros(1, 1, 3584, dtype=BF), torch.zeros(1, 6144, 1, dtype=BF), 1.0
+    )
+    assert provenance(CFG, lora13=host)["actual_kernel"] is None
+    with pytest.raises(ValueError, match="share a device"):
+        provenance(CFG, weights=banks, lora13=host)
+
+
+@HOPPER
+def test_provenance_requires_triton_and_sm90(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (8, 9))
+    info = provenance(CFG)
+    assert info["arch"] == "sm89"
+    assert info["actual_kernel"] is info["fallback"] is None
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (9, 0))
+    monkeypatch.setattr(grouped, "triton", None)
+    info = provenance(CFG)
+    assert info["arch"] == "sm90"
+    assert info["actual_kernel"] is info["fallback"] is None
 
 
 @HOPPER
