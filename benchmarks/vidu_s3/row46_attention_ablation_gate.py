@@ -23,7 +23,10 @@ Reported, not gated: the drift tables and their growth over chunks, per-chunk la
 Sparge / SLA (their libraries are not part of the engine environment) and reward impact (reward
 models stay outside RL-Kernel, row 43). Latents and frames stay in the runs' private directories.
 
-Usage: ``python row46_attention_ablation_gate.py --upstream U --model-root M --out OUT -- avatar --variant mini --duration 4``
+Usage::
+
+    python row46_attention_ablation_gate.py --upstream U --model-root M --out OUT \
+        -- avatar --variant mini --duration 4
 """
 
 from __future__ import annotations
@@ -106,6 +109,13 @@ def compare_arms(ref: dict[str, list[Any]], other: dict[str, list[Any]]) -> dict
     return res
 
 
+def saved_outputs(entry: dict[str, Any] | None) -> int:
+    """How many engine outputs one role of :func:`compare_arms` compared."""
+    if not entry or "error" in entry:
+        return 0
+    return len(entry["psnr_db"] if "psnr_db" in entry else entry["per_call"])
+
+
 def build_report(
     reports: dict[str, dict[str, Any]],
     repeats_equal: bool,
@@ -133,13 +143,17 @@ def build_report(
         worst_max_rel_l2=worst,
         bound=max_rel_l2,
     )
-    complete = all(
-        "error" not in d[role] and d[role] is not None
-        for d in drifts.values()
-        for role in ROLES
-        if role in d
+    # one saved latent / frame window per engine call of every role, and at least one of each
+    expected = {role: base.get(role, {}).get("calls", 0) for role in ROLES}
+    compared = {k: {role: saved_outputs(d.get(role)) for role in ROLES} for k, d in drifts.items()}
+    flag(
+        "drift_series_complete",
+        bool(compared)
+        and all(n > 0 for n in expected.values())
+        and all(c == expected for c in compared.values()),
+        expected=expected,
+        compared=compared,
     )
-    flag("drift_series_complete", complete and bool(drifts))
     finite = all(
         math.isfinite(r["rel_l2"])
         for d in drifts.values()
@@ -147,6 +161,7 @@ def build_report(
         for r in d[role].get("per_call", [])
     )
     flag("drift_finite", finite)
+    native_is_sage = reports["native"]["env"]["attention_path"].startswith("sageattn")
     lat = {}
     for name in ("native", "golden", "sage_ref"):
         s = reports[name]["latency"].get("backbone", {}).get("steady")
@@ -168,7 +183,11 @@ def build_report(
         "not_covered": [
             "Sparge / SLA arms (their libraries are not part of the engine environment)",
             "reward impact (reward models stay outside RL-Kernel, row 43)",
-            "the real SageAttention kernel on this GPU (sage_ref is its quantisers only)",
+            *(
+                []
+                if native_is_sage
+                else ["the real SageAttention kernel on this GPU (sage_ref is its quantisers only)"]
+            ),
         ],
     }
 

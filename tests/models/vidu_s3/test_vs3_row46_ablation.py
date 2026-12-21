@@ -70,9 +70,9 @@ def test_drift_helpers():
     assert s["late_over_early"] == 4.0 and s["max"] == 4.0
 
 
-def rep(arm_name="golden", finite=True, calls=9, cons=None):
+def rep(arm_name="golden", finite=True, calls=1, cons=None):
     r = {
-        "outputs": {"backbone": {"calls": calls}},
+        "outputs": {"backbone": {"calls": calls}, "refiner": {"calls": 1}, "decode": {"calls": 1}},
         "finite": finite,
         "env": {"torch": "2.11", "gpu": "B200", "capability": [10, 0], "attention_path": "x"},
         "latency": {"backbone": {"steady": {"count": 6, "p50": 0.3}}},
@@ -110,8 +110,33 @@ def test_a_clean_ablation_passes_and_lists_what_is_not_covered():
 def test_each_gate_fails_for_its_own_reason():
     failing = lambda o: {c["name"] for c in o["checks"] if not c["pass"]}  # noqa: E731
     assert failing(build(repeats=False)) == {"sage_ref_repeats_bitwise"}
-    assert failing(build(calls=8)) == {"same_engine_call_sequence"}
+    assert failing(build(calls=2)) == {"same_engine_call_sequence"}
     assert failing(build(cons=[{"max_rel_l2": 0.9}])) == {
         "sage_ref_attention_distance_to_native_within_bound"
     }
     assert failing(build(d=drifts(ok=False))) == {"drift_finite"}
+
+
+def test_drift_series_must_cover_every_engine_call():
+    failing = lambda o: {c["name"] for c in o["checks"] if not c["pass"]}  # noqa: E731
+    empty = {role: [] for role in g.ROLES}
+    nothing_saved = {k: g.compare_arms(empty, empty) for k in drifts()}
+    assert failing(build(d=nothing_saved)) == {"drift_series_complete"}
+    short = drifts()
+    short["native_vs_golden"] = {**short["native_vs_golden"], "decode": {"psnr_db": []}}
+    assert failing(build(d=short)) == {"drift_series_complete"}
+    unequal = drifts()
+    unequal["native_vs_golden"] = {
+        **unequal["native_vs_golden"],
+        "refiner": {"error": "8 vs 7 outputs"},
+    }
+    assert failing(build(d=unequal)) == {"drift_series_complete"}
+
+
+def test_not_covered_depends_on_the_native_kernel():
+    has_sage = lambda o: any("real SageAttention" in n for n in o["not_covered"])  # noqa: E731
+    assert has_sage(build())  # the native kernel of this synthetic report is not Sage
+    reports = {k: rep() for k in ("native", "golden", "sage_ref")}
+    reports["sage_ref_shadow"] = rep(cons=[{"max_rel_l2": 0.01}])
+    reports["native"]["env"]["attention_path"] = "sageattn_qk_int8_pv_fp8_cuda_sm90"
+    assert not has_sage(g.build_report(reports, True, drifts(), 0.25))
