@@ -137,7 +137,10 @@ python -m rl_engine.integrations.orchestrators.areal.experiments.outcome.pilot_s
 - **Uninformative task.** When B0's gain is below the protocol's minimum there is no target; the
   outcome is `uninformative` and the next step is to revise the protocol (Targets, rule 4).
 - **Matched controls** are redone against the B0 run the summary uses. The run's own
-  `matching.json` counts only if it names the same two runs; it adds the code fingerprints.
+  `matching.json` counts only if its trial names are those of the two runs; it adds the code
+  fingerprints. A file without trial names is not counted: write it again with
+  `outcome.matching`, giving each run's RL-Kernel tree and the same allowed revision keys, on a
+  machine that has the runs' data manifest.
 - **B2's exemptions** are exact keys (`B2_ARM_KEYS`, `B2_AMENDED_KEYS`): its phase and consistency
   selection, and the RL-Kernel revision, launcher, code and built `_C` that relaxed needs. The
   latter are a matched control in the protocol, so the decision text states them as a protocol

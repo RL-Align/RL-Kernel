@@ -387,24 +387,19 @@ def b2_view(result: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _names_run(recorded: Mapping[str, Any], trial: Any, run: PilotRun) -> bool:
-    if trial and run.trial:
-        return str(trial) == run.trial
-    return recorded.get("run") in (run.run_id, run.source)
-
-
 def recorded_matching_problems(
     result: Mapping[str, Any], run: PilotRun, reference: PilotRun
 ) -> list[str]:
-    """Why a recorded ``matching.json`` is not about the two runs this summary uses."""
+    """Why a recorded ``matching.json`` cannot be counted for the two runs this summary uses."""
 
     problems = []
     trials = result.get("trials") or {}
     for side, selected in (("reference", reference), ("candidate", run)):
-        recorded = result.get(side) or {}
-        if not _names_run(recorded, trials.get(side), selected):
-            named = trials.get(side) or recorded.get("run")
-            problems.append(f"its {side} is {named}, this summary uses {selected.label}")
+        # A run id is shared by reruns, so only the trial name ties the file to a run.
+        if not trials.get(side):
+            problems.append(f"it does not name its {side}'s trial (run matching again)")
+        elif str(trials[side]) != selected.trial:
+            problems.append(f"its {side} is {trials[side]}, this summary uses {selected.label}")
     flat = {
         side: matching.flatten(selected.record.get("revisions") or {})
         for side, selected in (("reference", reference), ("candidate", run))
@@ -432,11 +427,11 @@ def controls_against_b0(
 ) -> dict[str, Any] | None:
     """Matched controls of ``run`` against the B0 run this summary uses (B2 through its view).
 
-    ``matching.json`` was written when the run ended and names its reference by run id, which a
-    rerun shares. So the comparison is redone here from the two run directories, and the recorded
-    result is used only for the runs it names: it adds the code fingerprints, which the B0
-    directory does not carry. ``ok`` is True only when the redone comparison and the recorded one
-    (if any) both match; None when nothing ties the check to the selected B0.
+    ``matching.json`` was written when the run ended, possibly against another launch of B0. So
+    the comparison is redone here from the two run directories, and the recorded result is used
+    only when its trial names are those of the two runs: it adds the code fingerprints, which the
+    B0 directory does not carry. ``ok`` is True only when the redone comparison and the recorded
+    one (if any) both match; None when nothing ties the check to the selected B0.
     """
 
     if run.arm == "B0":
@@ -454,7 +449,7 @@ def controls_against_b0(
     if recorded is not None:
         stale = recorded_matching_problems(recorded, run, reference)
         if stale:
-            out["problems"] += [f"matching.json is about other runs: {text}" for text in stale]
+            out["problems"] += [f"matching.json is not counted: {text}" for text in stale]
         else:
             results["matching.json"] = recorded
     mine, base = _artefacts(run), _artefacts(reference)

@@ -141,6 +141,23 @@ def test_recorded_matching_must_be_about_the_b0_used(view, tmp_path):
     assert "its reference is pilot_a-B0-s1-20260101T000000" in reasons(stale)
 
 
+def test_recorded_matching_without_trial_names_is_not_counted(view, tmp_path):
+    """Same run id and same settings, so only a trial name could tell the two B0 launches apart."""
+
+    root = tmp_path / "runs"
+    b0 = _write_run(root, record(view, "B0", B0))
+    b1 = _write_run(root, record(view, "B1", ramp(95), step_s=12.0))
+    result = _record_matching(b0, b1, view)
+    old_style = {k: v for k, v in result.items() if k != "trials"}
+    old_style["reference"] = {"run": "pilot_a-B0-s1", "arm": "B0"}
+    old_style["candidate"] = {"run": "pilot_a-B1-s1", "arm": "B1"}
+    (b1 / "matching.json").write_text(json.dumps(old_style))
+    out = cli(tmp_path / "out", b0, b1)
+    controls = out["arms"]["B1"]["controls"]
+    assert controls["ok"] is None and controls["source"] == "redone"
+    assert "does not name its reference's trial" in reasons(out)
+
+
 def test_recorded_match_does_not_hide_a_different_b0(view, tmp_path):
     """A stale matching.json says matched; the B0 used here ran with other sampling."""
 
