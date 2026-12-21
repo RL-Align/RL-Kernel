@@ -148,7 +148,7 @@ class _CanonicalRowRMSNorm(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out):
         x, weight, rstd = ctx.saved_tensors
-        dx, rows = rmsnorm_triton_backward_rows(grad_out.contiguous(), x, weight, rstd)
+        dx, rows = rmsnorm_triton_backward_rows(grad_out, x, weight, rstd)
         dw = ctx.session.submit_rows(
             ctx.parameter_id,
             ctx.slot,

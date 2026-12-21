@@ -3,6 +3,7 @@
 
 #include <torch/extension.h>
 #include <cuda_bf16.h>
+#include <limits>
 
 // Fused LogP Declarations
 torch::Tensor fused_logp_forward(torch::Tensor logits, torch::Tensor token_ids);
@@ -296,6 +297,12 @@ static void rmsnorm_check_input(const torch::Tensor& x, const char* name) {
   TORCH_CHECK(x.is_contiguous(), name, " must be contiguous");
 }
 
+// Every RMSNorm kernel computes row * H in int32.
+static void rmsnorm_check_int32_offsets(const torch::Tensor& x) {
+  TORCH_CHECK(x.numel() <= std::numeric_limits<int>::max(),
+              "x must have at most INT_MAX elements (32-bit row offsets)");
+}
+
 std::vector<torch::Tensor> rmsnorm_forward(
   torch::Tensor x,
   torch::Tensor weight,
@@ -303,6 +310,7 @@ std::vector<torch::Tensor> rmsnorm_forward(
 {
   rmsnorm_check_input(x, "x");
   rmsnorm_check_input(weight, "weight");
+  rmsnorm_check_int32_offsets(x);
 
   TORCH_CHECK(x.dim() == 2, "x must be 2D [T, H]");
   TORCH_CHECK(weight.dim() == 1, "weight must be 1D [H]");
@@ -327,6 +335,7 @@ torch::Tensor rmsnorm_backward_dx(
   rmsnorm_check_input(x, "x");
   rmsnorm_check_input(weight, "weight");
   rmsnorm_check_input(rstd, "rstd");
+  rmsnorm_check_int32_offsets(x);
 
   TORCH_CHECK(dy.sizes() == x.sizes(), "dy and x must have same shape");
   TORCH_CHECK(x.dim() == 2, "x must be 2D [T, H]");
@@ -351,6 +360,7 @@ torch::Tensor rmsnorm_backward_dw(
   rmsnorm_check_input(x, "x");
   rmsnorm_check_input(rstd, "rstd");
   rmsnorm_check_input(mask, "mask");
+  rmsnorm_check_int32_offsets(x);
 
   TORCH_CHECK(dy.sizes() == x.sizes(), "dy and x must have same shape");
   TORCH_CHECK(x.dim() == 2, "x must be 2D [T, H]");

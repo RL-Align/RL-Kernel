@@ -13,13 +13,14 @@ from rl_engine.ops.autograd.vjp_fp32 import reduce_rows_fp32
 
 if _TRITON_AVAILABLE:
 
+    # One program per row, so the row count is not a kernel argument: as a constexpr it would
+    # compile a new kernel for every batch shape. H stays constexpr (fixed per model).
     @triton.jit
     def _rmsnorm_fwd_kernel(
         X,
         W,
         Y,
         RSTD,
-        T: tl.constexpr,
         H: tl.constexpr,
         EPS: tl.constexpr,
         BLOCK_H: tl.constexpr,
@@ -32,7 +33,8 @@ if _TRITON_AVAILABLE:
         w = tl.load(W + offs, mask=mask, other=0.0).to(tl.float32)
 
         ss = tl.sum(x * x, axis=0)
-        rstd = tl.rsqrt(ss / H + EPS)
+        # "/" compiles to div.full.f32 on NVIDIA, which is not correctly rounded.
+        rstd = tl.rsqrt(tl.div_rn(ss, float(H)) + EPS)
         y = x * rstd * w
 
         tl.store(Y + row * H + offs, y, mask=mask)
@@ -46,7 +48,6 @@ if _TRITON_AVAILABLE:
         RSTD,
         DX,
         PARTIAL_DW,
-        T: tl.constexpr,
         H: tl.constexpr,
         BLOCK_H: tl.constexpr,
     ):
@@ -74,25 +75,39 @@ def _require_triton():
         raise RuntimeError("Triton is not available for RMSNorm")
 
 
-def rmsnorm_triton_forward_with_rstd(x, weight, eps: float = 1e-6):
+def _check_inputs(x, weight):
+    """Validate ``x [rows, hidden]`` and ``weight [hidden]``; return them contiguous.
+
+    The kernels index every tensor as dense row-major, so each entry point goes through here.
+    """
     _require_triton()
     assert x.device.type in ("cuda", "hip", "xpu", "musa")
     assert weight.device.type in ("cuda", "hip", "xpu", "musa")
     assert x.dim() == 2 and weight.dim() == 1
-    rows, hidden = x.shape
-    assert weight.numel() == hidden
+    assert weight.numel() == x.shape[1]
+    assert triton.next_power_of_2(x.shape[1]) <= 131072, "H too large for this simple Triton kernel"
+    if x.numel() > 2**31 - 1:  # the kernels compute row * H in int32
+        raise RuntimeError("x must have at most INT_MAX elements (32-bit row offsets)")
+    return x.contiguous(), weight.contiguous()
 
+
+def rmsnorm_triton_forward_with_rstd(x, weight, eps: float = 1e-6):
+    x, weight = _check_inputs(x, weight)
+    rows, hidden = x.shape
     output = torch.empty_like(x)
     rstd = torch.empty((rows,), device=x.device, dtype=torch.float32)
     block_hidden = triton.next_power_of_2(hidden)
-    assert block_hidden <= 131072, "H too large for this simple Triton kernel"
-    _rmsnorm_fwd_kernel[(rows,)](x, weight, output, rstd, rows, hidden, eps, BLOCK_H=block_hidden)
+    _rmsnorm_fwd_kernel[(rows,)](x, weight, output, rstd, hidden, eps, BLOCK_H=block_hidden)
     return output, rstd
 
 
 def rmsnorm_triton_backward_rows(grad_out, x, weight, rstd):
-    _require_triton()
+    x, weight = _check_inputs(x, weight)
     rows, hidden = x.shape
+    assert grad_out.shape == x.shape and rstd.shape == (rows,)
+    # Autograd may pass a strided or expanded gradient (y.sum().backward() gives stride 0).
+    grad_out = grad_out.contiguous()
+    rstd = rstd.contiguous()
     dx = torch.empty_like(x)
     partial_dw = torch.empty((rows, hidden), device=x.device, dtype=torch.float32)
     block_hidden = triton.next_power_of_2(hidden)
@@ -103,7 +118,6 @@ def rmsnorm_triton_backward_rows(grad_out, x, weight, rstd):
         rstd,
         dx,
         partial_dw,
-        rows,
         hidden,
         BLOCK_H=block_hidden,
     )
@@ -113,12 +127,6 @@ def rmsnorm_triton_backward_rows(grad_out, x, weight, rstd):
 class RMSNormTriton(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weight, eps: float = 1e-6):
-        assert x.device.type in ("cuda", "hip", "xpu", "musa")
-        assert weight.device.type in ("cuda", "hip", "xpu", "musa")
-        assert x.dim() == 2 and weight.dim() == 1
-        T, H = x.shape
-        assert weight.numel() == H
-
         y, rstd = rmsnorm_triton_forward_with_rstd(x, weight, eps)
         ctx.save_for_backward(x, weight, rstd)
         return y

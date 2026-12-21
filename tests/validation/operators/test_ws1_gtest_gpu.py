@@ -106,3 +106,21 @@ def test_c4_cuda_rms_norm_is_bitwise_invariant():
         "--backend-profile",
         "cuda_bf16",
     )
+
+
+@pytest.mark.parametrize("judgment", ["forward", "gradient"])
+@pytest.mark.parametrize(
+    ("candidate", "profile"), [("cuda", "cuda_bf16"), ("triton", "triton_cuda_bf16")]
+)
+def test_c3_c4_rms_norm_is_invariant_at_gemma_hidden(judgment, candidate, profile):
+    _run(
+        f"tools/validation/operators/check_{judgment}_invariance.py",
+        "--op",
+        "rms_norm",
+        "--candidate",
+        candidate,
+        "--backend-profile",
+        profile,
+        "--hidden",
+        "5376",
+    )

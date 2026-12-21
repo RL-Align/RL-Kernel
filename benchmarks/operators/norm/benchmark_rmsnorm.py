@@ -23,20 +23,25 @@ except (ImportError, OSError, RuntimeError):
 
 
 def bench(fn, x, w, dy, warmup=20, iters=100):
+    """Time forward plus backward, or forward alone under no_grad when ``dy`` is None."""
     sync = torch.npu.synchronize if x.device.type == "npu" else torch.cuda.synchronize
+
+    def step():
+        if dy is None:
+            with torch.no_grad():
+                fn(x, w)
+        else:
+            x.grad = None
+            w.grad = None
+            fn(x, w).backward(dy)
+
     for _ in range(warmup):
-        x.grad = None
-        w.grad = None
-        y = fn(x, w)
-        y.backward(dy)
+        step()
     sync()
 
     start = time.time()
     for _ in range(iters):
-        x.grad = None
-        w.grad = None
-        y = fn(x, w)
-        y.backward(dy)
+        step()
     sync()
     return (time.time() - start) * 1000.0 / iters
 
@@ -46,16 +51,18 @@ def main():
     parser.add_argument("--T", type=int, default=1024)
     parser.add_argument("--H", type=int, default=4096)
     parser.add_argument("--dtype", choices=["fp16", "bf16"], default="bf16")
+    parser.add_argument("--forward-only", action="store_true")
     args = parser.parse_args()
 
     dtype = torch.float16 if args.dtype == "fp16" else torch.bfloat16
-    device = "npu" if torch.npu.is_available() else "cuda"
+    # torch.npu only exists after torch_npu is imported.
+    device = "npu" if hasattr(torch, "npu") and torch.npu.is_available() else "cuda"
     T, H = args.T, args.H
 
     torch.manual_seed(0)
     x_base = torch.randn((T, H), device=device, dtype=dtype) * 0.2
     w_base = torch.randn((H,), device=device, dtype=dtype) * 0.2
-    dy = torch.randn((T, H), device=device, dtype=dtype) * 0.2
+    dy = None if args.forward_only else torch.randn((T, H), device=device, dtype=dtype) * 0.2
 
     def make_inputs():
         return (

@@ -10,6 +10,8 @@ from rl_engine.backends.shared.triton.norm.rmsnorm import (
     _TRITON_AVAILABLE,
     RMSNormTritonOp,
     rmsnorm_triton,
+    rmsnorm_triton_backward_rows,
+    rmsnorm_triton_forward_with_rstd,
 )
 from rl_engine.platforms.device import device_ctx
 from rl_engine.reference.norm.rms_norm import NativeRMSNormOp
@@ -111,7 +113,19 @@ requires_cuda_rmsnorm = pytest.mark.skipif(
     reason="CUDA RMSNorm extension is not available",
 )
 
-requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+requires_triton_rmsnorm = pytest.mark.skipif(
+    not (torch.cuda.is_available() and _TRITON_AVAILABLE),
+    reason="Triton RMSNorm needs a GPU and Triton",
+)
+
+# Each GPU kernel, skipped on its own when it is not available.
+gpu_impls = pytest.mark.parametrize(
+    "impl",
+    [
+        pytest.param("triton", marks=requires_triton_rmsnorm),
+        pytest.param("cuda", marks=requires_cuda_rmsnorm),
+    ],
+)
 
 
 # 1. Primary correctness check vs PyTorch's own F.rms_norm. This is a *truly*
@@ -272,14 +286,10 @@ def test_registry_dispatches_rms_norm():
         assert hasattr(op, "forward") and hasattr(op, "forward_fp32")
 
 
-@requires_cuda
-@pytest.mark.parametrize("impl", ["triton", "cuda"])
+@gpu_impls
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
 @pytest.mark.parametrize("rows, hidden", [(1, 128), (8, 768), (32, 2048), (128, _HIDDEN)])
 def test_cuda_triton_rms_norm_matches_native_forward_and_backward(impl, dtype, rows, hidden):
-    if impl == "cuda" and not _HAS_CUDA_RMSNORM:
-        pytest.skip("CUDA RMSNorm extension is not available")
-
     torch.manual_seed(0)
     native = NativeRMSNormOp()
     x_cpu = torch.randn(rows, hidden, device="cpu", dtype=torch.float32)
@@ -313,12 +323,8 @@ def test_cuda_triton_rms_norm_matches_native_forward_and_backward(impl, dtype, r
     )
 
 
-@requires_cuda
-@pytest.mark.parametrize("impl", ["triton", "cuda"])
+@gpu_impls
 def test_cuda_triton_rms_norm_deterministic_repeat(impl):
-    if impl == "cuda" and not _HAS_CUDA_RMSNORM:
-        pytest.skip("CUDA RMSNorm extension is not available")
-
     torch.manual_seed(0)
     fn = rmsnorm_cuda if impl == "cuda" else rmsnorm_triton
     x = torch.randn(128, _HIDDEN, device="cuda", dtype=torch.bfloat16)
@@ -335,7 +341,48 @@ def test_cuda_triton_rms_norm_deterministic_repeat(impl):
         assert torch.equal(dw0, dw)
 
 
-@requires_cuda
+@gpu_impls
+@pytest.mark.parametrize("layout", ["transposed", "expanded"])
+def test_cuda_triton_rms_norm_backward_accepts_noncontiguous_grad(impl, layout):
+    torch.manual_seed(0)
+    fn = rmsnorm_cuda if impl == "cuda" else rmsnorm_triton
+    x = torch.randn(8, _HIDDEN, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    weight = torch.randn(_HIDDEN, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    if layout == "transposed":
+        dy = torch.randn(_HIDDEN, 8, device="cuda", dtype=torch.bfloat16).t()
+    else:  # what y.sum().backward() passes: one element with stride (0, 0)
+        dy = torch.ones((), device="cuda", dtype=torch.bfloat16).expand(8, _HIDDEN)
+    assert not dy.is_contiguous()
+
+    def grads(grad_out):
+        return torch.autograd.grad(fn(x, weight, eps=_EPS), (x, weight), grad_out)
+
+    for actual, expected in zip(grads(dy), grads(dy.contiguous()), strict=True):
+        # Raw bytes, so a flipped sign of zero also counts.
+        assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+
+
+@requires_triton_rmsnorm
+def test_triton_rms_norm_helpers_accept_noncontiguous_inputs():
+    # The canonical RMSNorm path calls these helpers directly, without RMSNormTriton.
+    torch.manual_seed(0)
+    x = torch.randn(_HIDDEN, 8, device="cuda", dtype=torch.bfloat16).t()
+    weight = torch.randn(2 * _HIDDEN, device="cuda", dtype=torch.bfloat16)[::2]
+    dy = torch.ones((), device="cuda", dtype=torch.bfloat16).expand(8, _HIDDEN)
+    assert not (x.is_contiguous() or weight.is_contiguous() or dy.is_contiguous())
+
+    def run(x, weight, dy):
+        y, rstd = rmsnorm_triton_forward_with_rstd(x, weight, _EPS)
+        return (y, rstd, *rmsnorm_triton_backward_rows(dy, x, weight, rstd))
+
+    actual = run(x, weight, dy)
+    expected = run(x.contiguous(), weight.contiguous(), dy.contiguous())
+    for got, want in zip(actual, expected, strict=True):
+        assert got.is_contiguous()
+        assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
+
+
+@requires_triton_rmsnorm
 def test_triton_rms_norm_long_context_dw_reduction():
     torch.manual_seed(2)
     rows, hidden = 1025, _HEAD_DIM
@@ -366,13 +413,9 @@ def test_triton_rms_norm_long_context_dw_reduction():
     )
 
 
-@requires_cuda
-@pytest.mark.parametrize("impl", ["triton", "cuda"])
+@gpu_impls
 @pytest.mark.parametrize("hidden", [63, 64, 65, 127, 128, 129, 255, 256, 257, _HIDDEN])
 def test_cuda_triton_rms_norm_forward_dx_layout_invariance(impl, hidden):
-    if impl == "cuda" and not _HAS_CUDA_RMSNORM:
-        pytest.skip("CUDA RMSNorm extension is not available")
-
     torch.manual_seed(1)
     fn = rmsnorm_cuda if impl == "cuda" else rmsnorm_triton
     dtype = torch.bfloat16
