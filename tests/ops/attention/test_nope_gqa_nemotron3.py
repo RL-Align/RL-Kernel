@@ -317,3 +317,51 @@ def test_row_permutation_and_suffix_gradient(backend):
             judgment="forward_accuracy" if i < 2 else "gradient_accuracy",
         )
         torch.testing.assert_close(a.double(), b, atol=tol.atol, rtol=tol.rtol)
+
+
+@hopper
+@pytest.mark.parametrize("tp", [1, 2, 4, 8])
+@pytest.mark.parametrize("page_size", [16, 32, 64, 128])
+def test_reset_hides_unwritten_pages_and_partial_tail(tp, page_size):
+    profile = NoPEGQAAttentionContract(tp, tp - 1)
+    batch, n = 3, 259
+    width = (n + page_size - 1) // page_size
+    table = [[j * batch + i for j in reversed(range(width))] for i in range(batch)]
+    cache = NoPEKVCache(
+        batch, n, device="cuda", page_size=page_size, block_table=table, contract=profile
+    )
+    data = _inputs(n, batch=batch, profile=profile)
+    reference = nope_gqa_attention(*data, contract=profile)
+    with torch.inference_mode():
+        # NaNs represent unwritten pages or stale values from a previous owner.
+        cache.append(*(torch.full_like(t, float("nan")) for t in data))
+        cache.reset()
+        for end in (1, 2, 15, 16, 17, 32, 33, 64, 65, 127, 128, 129, 256, 257, 258, n):
+            start = cache.length
+            out = cache.append(*(t[:, :, start:end] for t in data))
+            direct = end - start == 1 and page_size != 128
+            assert out.provenance["kv_cache_layout"] == (
+                "paged_direct" if direct else "paged_gather"
+            )
+            assert out.provenance["fallback"] is False
+            assert out.provenance["num_splits"] == 1
+            assert out.provenance["tp_rank"] == profile.tp_rank
+            _bits(out.out, reference.out[:, :, start:end])
+            _bits(out.lse, reference.lse[:, :, start:end])
+
+
+@hopper
+def test_missing_paged_entry_point_preserves_cursor(monkeypatch):
+    from rl_engine.backends.cuda.attention.flash_attn import StrictFlashAttentionUnavailable
+    from rl_engine.ops.attention.nope_gqa import _operator
+
+    cache = NoPEKVCache(1, 3, device="cuda", page_size=16)
+    data = _inputs(3)
+    cache.append(*(x[:, :, :2] for x in data))
+    last = tuple(x[:, :, 2:] for x in data)
+    with monkeypatch.context() as patch:
+        patch.setattr(_operator("fa4").flash, "_paged_op", None)
+        with pytest.raises(StrictFlashAttentionUnavailable, match="flash_attn_varlen_func"):
+            cache.append(*last)
+        assert cache.length == 2
+    _bits(cache.append(*last).out, nope_gqa_attention(*data).out[:, :, 2:])

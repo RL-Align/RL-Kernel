@@ -85,6 +85,7 @@ class NoPEKVCache:
         self._backend = backend
         self._length = 0
         self._slots = None
+        self._decode_pages = None
         self._layout = "contiguous"
         h = contract.kv_heads
         if page_size is None:
@@ -110,6 +111,11 @@ class NoPEKVCache:
             self._slots = slots.view(batch, -1)[:, :capacity].to(device)
             shape = (pages, page_size, h, 128)
             self._layout = "paged_gather"
+            # Direct SM90 reads are qualified for these sub-tile page sizes.
+            # With a 128-token page, unwritten V lanes can enter the TMA
+            # load and poison the result even when their probability is zero.
+            if backend == "fa4" and page_size in (16, 32, 64):
+                self._decode_pages = table.to(device=device, dtype=torch.int32)
         if torch.device(device).type != "cuda" or torch.version.hip is not None:
             raise ValueError("NoPE cache requires an NVIDIA CUDA device")
         if backend not in ("fa4", "materialized"):
@@ -125,15 +131,19 @@ class NoPEKVCache:
         """Discard every prefix. A later read can only see newly written tokens."""
         self._length = 0
 
-    def _append_and_read(self, store, x, end):
+    def _write(self, store, x, end):
         x = x.transpose(1, 2)
         if self._slots is None:
             store[:, self._length : end].copy_(x)
-            return store[:, :end].transpose(1, 2)
+            return
         flat = store.flatten(0, 1)
         write = self._slots[:, self._length : end].reshape(-1)
         flat.index_copy_(0, write, x.flatten(0, 1))
-        prefix = flat.index_select(0, self._slots[:, :end].reshape(-1))
+
+    def _read(self, store, end):
+        if self._slots is None:
+            return store[:, :end].transpose(1, 2)
+        prefix = store.flatten(0, 1).index_select(0, self._slots[:, :end].reshape(-1))
         return prefix.unflatten(0, (self.batch, end)).transpose(1, 2)
 
     def append(self, q, k, v):
@@ -147,11 +157,21 @@ class NoPEKVCache:
         if torch.is_grad_enabled() and any(x.requires_grad for x in (q, k, v)):
             raise ValueError("mutable KV cache is inference-only")
         op = _operator(self._backend)
-        keys = self._append_and_read(self._k, k, end)
-        values = self._append_and_read(self._v, v, end)
-        result = op(q, keys, values, contract=self._contract)
+        self._write(self._k, k, end)
+        self._write(self._v, v, end)
+        if self._decode_pages is not None and q.size(2) == 1:
+            result = op.paged_decode(
+                q, self._k, self._v, self._decode_pages, end, contract=self._contract
+            )
+        else:
+            result = op(
+                q, self._read(self._k, end), self._read(self._v, end), contract=self._contract
+            )
+            result = replace(
+                result, provenance={**result.provenance, "kv_cache_layout": self._layout}
+            )
         self._length = end
-        return replace(result, provenance={**result.provenance, "kv_cache_layout": self._layout})
+        return result
 
 
 def nope_gqa_attention_prefill(q, k, v, *, cache: NoPEKVCache):

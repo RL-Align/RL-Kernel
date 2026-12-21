@@ -65,11 +65,21 @@ build and device. Different arithmetic schedules are checked for accuracy.
 append to a caller-owned cache. Decode requires one new token per row.
 Group requests with the same cursor. The optional host `block_table`
 is a permutation of the physical pages covering all rows and capacity.
-Pages are exclusive. A paged call gathers the live prefix in logical order
-before running the same dense core. This costs a prefix copy and temporary
-storage. `reset()` clears the cursor for the whole batch. Cache writes
-are inference-only. Train with the complete logical sequence to retain
-the KV gradients.
+Pages are exclusive. `reset()` clears the cursor for the whole batch.
+Cache writes are inference-only. Train with the complete logical
+sequence to retain the KV gradients.
+
+Check `result.provenance["kv_cache_layout"]` for the read strategy.
+
+- `contiguous` uses the live portion of the dense cache.
+- `paged_direct` reads shuffled 16-, 32- or 64-token pages directly
+  through FA4 for a single new query per row. This requires the strict
+  CuTe paged API. A missing entry point raises an error.
+- `paged_gather` copies only the live tokens into a temporary dense
+  prefix for multi-token calls, other page sizes and the audit backend.
+  This keeps unwritten values out of the arithmetic. In particular,
+  a direct 128-token page load on SM90 can allow a stale NaN in V to
+  affect the output even when its attention weight is zero.
 
 ## Validation
 
@@ -77,11 +87,22 @@ The operator suite checks BF16 outputs, FP32 LSE and input gradients
 against independent FP64 and TF32-disabled FP32 calculations using the
 `ws1-c1-v2` attention tolerances. It also compares integer views of
 individual rows across batch composition, packing, chunk boundaries
-and 1,024 one-token decode steps. The benchmark times projected Q/K/V
-against PyTorch Flash SDPA. It excludes projection and cache maintenance.
+and 1,024 one-token decode steps. The reset tests first write NaNs into
+all logical slots and then check every new output and LSE against a
+clean request.
+
+The dense benchmark times projected Q/K/V against PyTorch Flash SDPA.
+It excludes projection and cache maintenance. The paged benchmark
+includes suffix writes and attention on shuffled 16-token pages.
+It compares the strict operator with vLLM's `reshape_and_cache_flash`
+and paged FA3. Both paths start with preallocated storage and prepared
+metadata. It verifies outputs against FP64 and checks the strict output
+and LSE against their dense counterparts before timing.
 
 ```bash
 python -m pytest -q tests/ops/attention/test_nope_gqa_nemotron3.py
 python -m benchmarks.operators.attention.benchmark_nemotron3_nope_gqa \
     --out reports/experiments/nemotron3/nemotron3-nope-gqa-hopper.json
+python -m benchmarks.operators.attention.benchmark_nemotron3_paged \
+    --out reports/experiments/nemotron3/nemotron3-nope-gqa-paged-h200.json
 ```

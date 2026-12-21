@@ -23,7 +23,9 @@ def check_outputs(data, strict, native):
     paged = strict()
     dense = nope_gqa_attention(*data)
     for x, y, dtype in ((paged.out, dense.out, torch.int16), (paged.lse, dense.lse, torch.int32)):
-        if not torch.equal(x.contiguous().view(dtype), y.contiguous().view(dtype)):
+        if not torch.isfinite(x).all() or not torch.equal(
+            x.contiguous().view(dtype), y.contiguous().view(dtype)
+        ):
             raise AssertionError("paged attention differs from its dense logical prefix")
     actual = {"strict": paged.out, "native": native()}
     tol = resolve_tolerance(
@@ -38,7 +40,15 @@ def check_outputs(data, strict, native):
             value = y[rows].double()
             torch.testing.assert_close(value, reference, atol=tol.atol, rtol=tol.rtol)
             error[name] = max(error[name], (value - reference).abs().max().item())
-    return {"matches_dense_bits": True, "max_abs_error_vs_fp64": error}
+    return {
+        "matches_dense_bits": True,
+        "max_abs_error_vs_fp64": error,
+        "layout": paged.provenance["kv_cache_layout"],
+        "backend": paged.provenance["attention_backend"],
+        "num_splits": paged.provenance["num_splits"],
+        "fa_source": paged.provenance["fa_api_source"],
+        "fa_version": paged.provenance["fa_package_version"],
+    }
 
 
 @torch.inference_mode()
@@ -153,7 +163,7 @@ def main():
         "warmup": args.warmup,
         "repeats": args.repeats,
         "scope": "BF16 projected Q/K/V, shuffled 16-token pages, suffix write and attention",
-        "strict": "NoPEKVCache paged_gather, FA4, num_splits=1, returns output and LSE",
+        "strict": "NoPEKVCache, FA4, num_splits=1, returns output and LSE",
         "native": "vLLM reshape_and_cache_flash and paged FA3, num_splits=0, output only",
         "cases": [],
     }

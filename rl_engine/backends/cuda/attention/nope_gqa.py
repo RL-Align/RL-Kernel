@@ -69,6 +69,26 @@ class NoPEGQACudaOp:
                 }
             else:
                 raise RuntimeError("selected NoPE attention backend unavailable")
+        return self._result(out, lse, details, contract)
+
+    def paged_decode(self, q, k_cache, v_cache, page_table, length, *, contract):
+        """Read a validated one-token update directly from the caller's cache."""
+        if self.flash is None:
+            raise RuntimeError("direct paged NoPE decode requires the strict FA4 core")
+        with torch.cuda.device(q.device):
+            result = self.flash.forward_paged_bshd_with_lse(
+                q.transpose(1, 2).contiguous(),
+                k_cache,
+                v_cache,
+                page_table=page_table,
+                seqused_k=torch.full((q.size(0),), length, device=q.device, dtype=torch.int32),
+                max_seqlen_k=length,
+                scale=contract.scale,
+            )
+        return self._result(result.out.transpose(1, 2), result.lse, result.provenance, contract)
+
+    @staticmethod
+    def _result(out, lse, details, contract):
         return DeterministicAttentionCoreResult(
             out=out,
             lse=lse.detach(),
@@ -76,7 +96,7 @@ class NoPEGQACudaOp:
                 **details,
                 "rope_applied": False,
                 "split_kv_mode": "disabled",
-                "kv_cache_layout": "none",
+                "kv_cache_layout": details.get("kv_layout", "none"),
                 "tp_size": contract.tp_size,
                 "tp_rank": contract.tp_rank,
                 "first_kv_head": contract.first_kv_head,
