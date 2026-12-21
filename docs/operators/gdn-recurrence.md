@@ -38,8 +38,13 @@ output and state are bitwise invariant to chunk boundaries, the prompt / respons
 packing and the state slot. The CPU reference of `reference/linear_attn` uses a different reduction tree
 (`R32`); the bits differ from it.
 
-The Triton port (`backends/shared/triton/linear_attn/recurrence.py`) implements the same contract with `tl.sum`
-and `tl.exp`; it is held to the FP32 golden and to its own invariances, not to CUDA bits.
+The Triton port (`backends/shared/triton/linear_attn/recurrence.py`) keeps the FP32 accumulator, the per-token
+state rounding and the cast points, but **deviates in reduction order** (RFC #954 §4 item 13): `R` is taken with
+`tl.sum`, whose tree is chosen by the compiler, and `exp` is `tl.exp`. It is held to the FP32 golden and to its
+own invariances, not to CUDA bits. It needs a power-of-two head dim of at least 16.
+
+Strict-versus-native latency and memory at L1 are only half reported: the strict kernel is measured, the native
+pinned-vLLM recurrence is not yet.
 
 ## Validation
 

@@ -182,6 +182,9 @@ void launch(
         slots.data_ptr<int64_t>(), out.data_ptr<o_t>(), new_state.data_ptr<s_t>(),
         ckpt.numel() ? ckpt.data_ptr<s_t>() : nullptr, interval, nchunks,
         heads, hv_heads, v_dim);
+#if !defined(USE_ROCM)
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+#endif
 }
 
 template <typename v_t, typename s_t, typename o_t>
@@ -224,6 +227,9 @@ void gdn_recurrence_token_serial_cuda(
     if (slots.size(0) == 0 || v.size(0) == 0) {
         return;
     }
+#if !defined(USE_ROCM)
+    const c10::cuda::CUDAGuard device_guard(q.device());
+#endif
     AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, v.scalar_type(), "gdn_recurrence_v", [&] {
         using v_t = scalar_t;
         AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, state.scalar_type(), "gdn_recurrence_s", [&] {
