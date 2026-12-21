@@ -474,6 +474,9 @@ std::vector<torch::Tensor> gdn_gates_l2norm(
   rmsnorm_check_input(b, "b");
   rmsnorm_check_input(A_log, "A_log");
   rmsnorm_check_input(dt_bias, "dt_bias");
+  TORCH_CHECK(a.device() == mixed_qkv.device() && b.device() == mixed_qkv.device() &&
+              A_log.device() == mixed_qkv.device() && dt_bias.device() == mixed_qkv.device(),
+              "all inputs must be on the same CUDA device");
   TORCH_CHECK(mixed_qkv.dim() == 2 && a.dim() == 2 && a.sizes() == b.sizes(),
               "mixed_qkv must be [T, W] and a / b must be [T, HV]");
   TORCH_CHECK(a.size(0) == mixed_qkv.size(0), "a and mixed_qkv must have the same T");
