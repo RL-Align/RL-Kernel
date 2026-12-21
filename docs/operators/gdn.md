@@ -152,6 +152,10 @@ one chain. Kernels: `backends/shared/triton/linear_attn/gated_delta_rule_backwar
   (about 1e-9 absolute in the tests); those geometries agree to FP32
   round-off, not bit for bit. Nothing but the inputs is held between forward
   and backward; checkpoint memory scales as `1/interval`.
+- **Input layout:** Triton specializes a kernel on pointer alignment and row
+  stride, which can move the last bit. `gated_delta_rule_recurrent` therefore
+  copies `mixed_qkv` and `state` into dense, 16-byte-aligned tensors when they
+  are not already so (padded rows, offset views).
 - **Rounding:** a BF16 state bank rounds after every token in the forward; the
   backward treats that rounding (and the output cast) as the identity.
 - **No atomics:** every output element has one writer. Sums over V tiles and

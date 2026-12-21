@@ -12,6 +12,7 @@ independence, packing independence and run-to-run bit equality.
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 from rl_engine.contracts.operators.gdn import GDNContract
 from rl_engine.ops.linear_attn import (
@@ -460,3 +461,129 @@ def test_invalid_checkpoint_interval_is_rejected():
     for bad in (0, -1, 2.5, True):
         with pytest.raises(ValueError):
             gated_delta_rule_recurrent(*args, contract=contract, checkpoint_interval=bad)
+
+
+@pytest.mark.parametrize("geom", [QWEN3_6, SMALL])
+def test_input_layout_does_not_change_a_bit(geom):
+    """Padded rows (``big[:, :width]``, odd stride) and 4-byte offset pointers.
+
+    Neither may move a bit of the outputs or gradients, nor make them depend on the
+    checkpoint interval, and no store may land outside its gradient tensor.
+    """
+    contract, args, weights = _case([11, 0, 6], geom=geom)
+
+    def check(leaves, views, interval, pick):
+        out, bank = gated_delta_rule_recurrent(
+            *views, *args[6:], contract=contract, checkpoint_interval=interval
+        )
+        loss = (out.double() * weights[0].double()).sum()
+        loss = loss + (bank.double() * weights[1].double()).sum()
+        got = [pick(i, g) for i, g in enumerate(torch.autograd.grad(loss, leaves))]
+        assert torch.equal(_bits(out), _bits(out_want))
+        assert torch.equal(_bits(bank), _bits(bank_want))
+        for name, g, w in zip(NAMES, got, want, strict=True):
+            assert torch.equal(_bits(g), _bits(w)), (name, interval)
+
+    def unpad(i, g):
+        if i >= 3:
+            return g
+        assert not g[:, want[i].shape[1] :].any()
+        return g[:, : want[i].shape[1]]
+
+    # Against the dense call at the same interval: across intervals the bits only
+    # agree at the Qwen3.6 geometry (checked by the checkpoint-interval test).
+    for interval in (4, 32):
+        want, out_want, bank_want = _kernel_grads(contract, args, weights, interval)
+        padded = [F.pad(t, (0, 9)).requires_grad_(True) for t in args[:3]]
+        rest = [t.clone().requires_grad_(True) for t in args[3:6]]
+        views = [p[:, : t.shape[1]] for p, t in zip(padded, args[:3], strict=True)]
+        check(padded + rest, views + rest, interval, unpad)
+
+        for moved in (0, 5):  # mixed_qkv, state
+            leaves = _leaves(args)
+            leaves[moved] = F.pad(args[moved].flatten(), (1, 0)).requires_grad_(True)
+            views = list(leaves)
+            views[moved] = leaves[moved][1:].view(args[moved].shape)
+            check(
+                leaves,
+                views,
+                interval,
+                lambda i, g, m=moved: g[1:].view(args[m].shape) if i == m else g,
+            )
+
+
+@pytest.mark.parametrize("step", [1, 2])
+def test_standalone_gate_gradients_of_strided_inputs(step):
+    """``base[:, :HV]`` (padded rows) and ``base[:, ::2]`` (strided heads)."""
+    g = torch.Generator().manual_seed(4)
+    tokens, hv = 133, 8
+    base = [torch.randn(tokens, 2 * hv, generator=g).to(DEV).requires_grad_(True) for _ in "ab"]
+    cols = slice(0, hv) if step == 1 else slice(0, None, step)
+    A_log = torch.empty(hv).uniform_(0, 2.7, generator=g).to(DEV)
+    dt_bias = torch.randn(hv, generator=g).to(DEV)
+    w = torch.randn(2, tokens, hv, generator=g).to(DEV)
+
+    def grads(a, b, leaves):
+        gate, beta = gdn_gates(a, b, A_log, dt_bias)
+        return torch.autograd.grad((gate * w[0]).sum() + (beta * w[1]).sum(), leaves)
+
+    got = grads(base[0][:, cols], base[1][:, cols], base)
+    dense = [t.detach()[:, cols].contiguous().requires_grad_(True) for t in base]
+    want = grads(*dense, dense)
+    for full, ref in zip(got, want, strict=True):
+        assert torch.equal(full[:, cols], ref)
+        assert full.abs().sum() == full[:, cols].abs().sum()
+
+
+def test_huge_checkpoint_interval_is_one_anchor_per_sequence():
+    contract, args, weights = _case([40, 3])
+    want, _, _ = _kernel_grads(contract, args, weights, 32)
+    for interval in (2**31, 2**63 - 1, 2**70):
+        got, _, _ = _kernel_grads(contract, args, weights, interval)
+        for name, g, w in zip(NAMES, got, want, strict=True):
+            assert torch.equal(_bits(g), _bits(w)), (name, interval)
+
+
+def test_l2norm_backward_survives_a_norm_whose_cube_overflows():
+    g = torch.Generator().manual_seed(6)
+    x = (torch.randn(5, 128, generator=g) * 1e13).to(DEV).requires_grad_(True)
+    w = (torch.randn(5, 128, generator=g) * 1e13).to(DEV)
+    (dx,) = torch.autograd.grad((gdn_qk_l2norm(x) * w).sum(), [x])
+    xr = x.detach().cpu().double().requires_grad_(True)
+    yr = xr / torch.sqrt((xr * xr).sum(-1, keepdim=True) + 1e-6)
+    (dr,) = torch.autograd.grad((yr * w.cpu().double()).sum(), [xr])
+    assert _rel(dx, dr) < 2e-5
+
+    # The same formula in the recurrence's Q/K reduction.
+    contract, args, weights = _case([9], geom=SMALL)
+    h, _, k, _ = SMALL
+    args[0][:, : 2 * h * k] *= 1e13
+    got, _, _ = _kernel_grads(contract, args, weights, 4)
+    ref, _, _ = _fp64_oracle_grads(contract, args, weights)
+    assert _rel(got[0][:, : 2 * h * k], ref[0][:, : 2 * h * k]) < 1e-4
+
+
+def test_a_loss_on_one_output_is_enough():
+    """Autograd fills the unused output's gradient with zeros before ``backward``."""
+    contract, args, weights = _case([12, 5], geom=SMALL)
+    for used in (0, 1):
+        leaves = _leaves(args)
+        outputs = gated_delta_rule_recurrent(*leaves, *args[6:], contract=contract)
+        one = torch.autograd.grad((outputs[used] * weights[used]).sum(), leaves)
+        only = [w if i == used else torch.zeros_like(w) for i, w in enumerate(weights)]
+        both, _, _ = _kernel_grads(contract, args, only)
+        for name, g, w in zip(NAMES, one, both, strict=True):
+            _agree(g, w, SMALL, name)
+
+    a, b = (args[i].clone().requires_grad_(True) for i in (1, 2))
+    gate, beta = gdn_gates(a, b, args[3], args[4])
+    (da, db) = torch.autograd.grad(gate.sum(), [a, b])
+    assert da.any() and not db.any()
+
+
+def test_fp64_oracle_gradients_stay_finite_past_the_softplus_threshold():
+    contract, args, weights = _case([3], geom=SMALL)
+    args[1] = torch.full_like(args[1], 1000.0)
+    ref, _, _ = _fp64_oracle_grads(contract, args, weights)
+    for name, g in zip(NAMES, ref, strict=True):
+        assert torch.isfinite(g).all(), name

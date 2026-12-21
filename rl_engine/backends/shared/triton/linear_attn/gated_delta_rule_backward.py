@@ -76,6 +76,10 @@ NUM_WARPS = 1
 NUM_STAGES = 2
 DEFAULT_CHECKPOINT_INTERVAL = 32
 GATE_BLOCK_T = 128
+#: Longer than any sequence, and small enough for the kernels' integer arithmetic.
+_MAX_INTERVAL = 2**30
+#: ``n**3`` overflows FP32 near ``n = 7e12``; above this the norm is never cubed.
+_CUBE_SAFE_NORM = 1e12
 
 
 def checkpoint_layout(boundaries: tuple[int, ...], interval: int) -> tuple[list[int], int]:
@@ -85,6 +89,17 @@ def checkpoint_layout(boundaries: tuple[int, ...], interval: int) -> tuple[list[
         starts.append(total)
         total += -(-(hi - lo) // interval)
     return starts, total
+
+
+@triton.jit
+def _l2norm_vjp(grad, val, n, CUBE_SAFE_NORM: tl.constexpr):
+    """Gradient through ``val / n`` with ``n = sqrt(sum(val * val) + eps)``."""
+    if n > CUBE_SAFE_NORM:
+        unit = val / n
+        out = (grad - unit * tl.sum(grad * unit)) / n
+    else:
+        out = grad / n - val * (tl.sum(grad * val) / (n * n * n))
+    return out
 
 
 @triton.jit
@@ -183,6 +198,7 @@ def launch_state_checkpoints(
     ``ckpt[ckpt_start[seq] + j]`` is sequence ``seq``'s state entering its token
     ``j * interval``. The returned bank equals the forward's new bank.
     """
+    interval = min(interval, _MAX_INTERVAL)
     starts, total = checkpoint_layout(boundaries, interval)
     _, hv, v_dim, k_dim = state.shape
     device = state.device
@@ -253,6 +269,7 @@ def _gated_delta_rule_backward_kernel(
     stride_a_tok,
     stride_b_tok,
     stride_state_block,
+    stride_dqkv_tok,
     H: tl.constexpr,
     HV: tl.constexpr,
     K: tl.constexpr,
@@ -366,7 +383,7 @@ def _gated_delta_rule_backward_kernel(
             gate = (i_v * tokens + t) * HV + i_hv
             tl.store(dg_part + gate, dg)
             tl.store(dbeta_part + gate, dbeta)
-            p_dv = dqkv + t * stride_qkv_tok + v_off
+            p_dv = dqkv + t * stride_dqkv_tok + v_off
             tl.store(p_dv, du.to(p_dv.dtype.element_ty), mask=mask_v)
         tl.debug_barrier()
 
@@ -382,6 +399,7 @@ def _qk_reduce_kernel(
     scale,
     tokens,
     stride_qkv_tok,
+    stride_dqkv_tok,
     H: tl.constexpr,
     HV: tl.constexpr,
     K: tl.constexpr,
@@ -389,6 +407,7 @@ def _qk_reduce_kernel(
     NV: tl.constexpr,
     USE_QK_L2NORM: tl.constexpr,
     EPS: tl.constexpr,
+    CUBE_SAFE_NORM: tl.constexpr,
 ):
     """Fixed-order sum of the Q/K partials, then the L2-norm (and scale) backward."""
     i_t, i_h = tl.program_id(0).to(tl.int64), tl.program_id(1)
@@ -412,10 +431,10 @@ def _qk_reduce_kernel(
         k = tl.load(row + H * K + i_h * K + o_k, mask=mask_k, other=0).to(tl.float32)
         n_q = tl.sqrt(tl.sum(q * q) + EPS)
         n_k = tl.sqrt(tl.sum(k * k) + EPS)
-        d_q = d_q / n_q - q * (tl.sum(d_q * q) / (n_q * n_q * n_q))
-        d_k = d_k / n_k - k * (tl.sum(d_k * k) / (n_k * n_k * n_k))
-    p_q = dqkv + i_t * stride_qkv_tok + i_h * K + o_k
-    p_k = dqkv + i_t * stride_qkv_tok + H * K + i_h * K + o_k
+        d_q = _l2norm_vjp(d_q, q, n_q, CUBE_SAFE_NORM)
+        d_k = _l2norm_vjp(d_k, k, n_k, CUBE_SAFE_NORM)
+    p_q = dqkv + i_t * stride_dqkv_tok + i_h * K + o_k
+    p_k = dqkv + i_t * stride_dqkv_tok + H * K + i_h * K + o_k
     tl.store(p_q, d_q.to(p_q.dtype.element_ty), mask=mask_k)
     tl.store(p_k, d_k.to(p_k.dtype.element_ty), mask=mask_k)
 
@@ -437,6 +456,8 @@ def _gates_backward_kernel(
     stride_a_head,
     stride_b_tok,
     stride_b_head,
+    stride_da_tok,
+    stride_db_tok,
     HV: tl.constexpr,
     NPART: tl.constexpr,
     BT: tl.constexpr,
@@ -476,8 +497,8 @@ def _gates_backward_kernel(
         beta_val = tl.sigmoid(b_val)
         d_x = d_g * (-exp_a) * slope
         d_b = d_beta * beta_val * (1.0 - beta_val)
-        p_da = da + o_t * stride_a_tok + i_hv * stride_a_head
-        p_db = db + o_t * stride_b_tok + i_hv * stride_b_head
+        p_da = da + o_t * stride_da_tok + i_hv
+        p_db = db + o_t * stride_db_tok + i_hv
         tl.store(p_da, d_x.to(p_da.dtype.element_ty), mask=mask)
         tl.store(p_db, d_b.to(p_db.dtype.element_ty), mask=mask)
         acc_A += tl.sum(tl.where(mask, d_g * g_val, 0.0))
@@ -495,6 +516,7 @@ def _l2norm_backward_kernel(
     D: tl.constexpr,
     BLOCK_D: tl.constexpr,
     EPS: tl.constexpr,
+    CUBE_SAFE_NORM: tl.constexpr,
 ):
     i_r = tl.program_id(0).to(tl.int64)
     o_d = tl.arange(0, BLOCK_D)
@@ -502,7 +524,7 @@ def _l2norm_backward_kernel(
     val = tl.load(x + i_r * stride_x_row + o_d, mask=mask, other=0).to(tl.float32)
     grad = tl.load(dy + i_r * D + o_d, mask=mask, other=0).to(tl.float32)
     n = tl.sqrt(tl.sum(val * val) + EPS)
-    out = grad / n - val * (tl.sum(grad * val) / (n * n * n))
+    out = _l2norm_vjp(grad, val, n, CUBE_SAFE_NORM)
     p = dx + i_r * D + o_d
     tl.store(p, out.to(p.dtype.element_ty), mask=mask)
 
@@ -522,8 +544,9 @@ def gates_backward(
     ``da``/``db`` take ``a``/``b``'s dtype; the parameter gradients are FP32.
     """
     tokens, hv = a.shape
-    da = torch.empty_like(a)
-    db = torch.empty_like(b)
+    # Dense outputs: the inputs may be views with gaps, which the gradients do not copy.
+    da = torch.empty((tokens, hv), device=a.device, dtype=a.dtype)
+    db = torch.empty((tokens, hv), device=b.device, dtype=b.dtype)
     dA_log = torch.zeros(hv, device=a.device, dtype=torch.float32)
     ddt_bias = torch.zeros_like(dA_log)
     if hv:
@@ -543,6 +566,8 @@ def gates_backward(
             a.stride(1),
             b.stride(0),
             b.stride(1),
+            da.stride(0),
+            db.stride(0),
             HV=hv,
             NPART=parts,
             BT=GATE_BLOCK_T,
@@ -569,6 +594,7 @@ def l2norm_backward(x: torch.Tensor, dy: torch.Tensor) -> torch.Tensor:
             D=width,
             BLOCK_D=triton.next_power_of_2(width),
             EPS=L2NORM_EPS,
+            CUBE_SAFE_NORM=_CUBE_SAFE_NORM,
             num_warps=1,
         )
     return dx.reshape(x.shape)
@@ -600,6 +626,7 @@ def launch_gated_delta_rule_backward(
     ``indices`` are replaced by the gradient of each sequence's initial state,
     every other slot passes through (the forward copied them unchanged).
     """
+    checkpoint_interval = min(checkpoint_interval, _MAX_INTERVAL)
     tokens, width = mixed_qkv.shape
     hv, v_dim, k_dim = dstate_new.shape[1:]
     sequences = indices.shape[0]
@@ -646,6 +673,7 @@ def launch_gated_delta_rule_backward(
             a.stride(0),
             b.stride(0),
             dstate.stride(0),
+            dqkv.stride(0),
             H=num_k_heads,
             HV=hv,
             K=k_dim,
@@ -671,6 +699,7 @@ def launch_gated_delta_rule_backward(
             float(scale),
             tokens,
             mixed_qkv.stride(0),
+            dqkv.stride(0),
             H=num_k_heads,
             HV=hv,
             K=k_dim,
@@ -678,6 +707,7 @@ def launch_gated_delta_rule_backward(
             NV=n_v,
             USE_QK_L2NORM=bool(use_qk_l2norm),
             EPS=L2NORM_EPS,
+            CUBE_SAFE_NORM=_CUBE_SAFE_NORM,
             num_warps=1,
         )
     da, db, dA_log, ddt_bias = gates_backward(a, b, A_log, dt_bias, dg_part, dbeta_part, parts=n_v)

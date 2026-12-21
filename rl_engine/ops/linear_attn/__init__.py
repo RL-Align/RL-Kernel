@@ -67,6 +67,16 @@ def _require_cuda(*tensors: torch.Tensor) -> None:
             raise ValueError("GDN device operators need every tensor on one CUDA device")
 
 
+def _dense_aligned(t: torch.Tensor) -> torch.Tensor:
+    """``t`` as a dense, 16-byte aligned tensor (itself when it already is one).
+
+    Triton specializes a kernel on the alignment of its pointers and strides, which can
+    move the last bit and part the recurrence forward from its replay.
+    """
+    t = t.contiguous()
+    return t.clone() if t.data_ptr() % 16 else t
+
+
 def _boundaries(cu_seqlens: torch.Tensor, tokens: int) -> tuple[int, ...]:
     if (
         not isinstance(cu_seqlens, torch.Tensor)
@@ -190,12 +200,12 @@ def gated_delta_rule_recurrent(
         return t if t.numel() == 0 or t.stride(-1) == 1 else t.contiguous()
 
     args = (
-        last_dim_contiguous(mixed_qkv),
+        _dense_aligned(mixed_qkv),
         last_dim_contiguous(a),
         last_dim_contiguous(b),
         A_log32.contiguous(),
         dt_bias32.contiguous(),
-        state.contiguous(),
+        _dense_aligned(state),
         indices,
         torch.tensor(boundaries, dtype=torch.int64).to(mixed_qkv.device),
     )

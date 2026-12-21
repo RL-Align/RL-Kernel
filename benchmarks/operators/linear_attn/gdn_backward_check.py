@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import platform
 import subprocess
 import sys
@@ -56,6 +57,11 @@ def sha(t: torch.Tensor) -> str:
 def rel(got: torch.Tensor, ref: torch.Tensor) -> float:
     got, ref = got.detach().double().cpu(), ref.detach().double().cpu()
     return float((got - ref).abs().max() / ref.abs().max().clamp_min(1e-30))
+
+
+def within(errors: dict[str, float], tol: float) -> bool:
+    """Every error finite and below ``tol`` (``max`` can hide a NaN)."""
+    return all(math.isfinite(e) and e < tol for e in errors.values())
 
 
 def same(x: torch.Tensor, y: torch.Tensor) -> bool:
@@ -128,7 +134,7 @@ def check_oracle(device):
             "rel_err_out": rel(out, out_ref),
             "rel_err_bank": rel(bank, bank_ref),
             "tolerance": tol,
-            "must_hold": max(errs.values()) < tol,
+            "must_hold": within(errs, tol),
         }
     res["must_hold"] = all(v["must_hold"] for v in res.values())
     return res
@@ -204,7 +210,7 @@ def check_determinism():
         and res["packing_independent_bitwise"]
         and res["split_handoff"]["forward_bitwise"]
         and res["split_handoff"]["input_and_state_grads_bitwise"]
-        and max(res["split_handoff"]["param_grads_rel_diff"].values()) < 1e-5
+        and within(res["split_handoff"]["param_grads_rel_diff"], 1e-5)
     )
     return res
 
@@ -307,7 +313,7 @@ def check_layer(weights: Path, layer: int, device):
         "weight_sha256": {n: sha(w[n]) for n in ("A_log", "dt_bias", "conv1d.weight")},
         "rel_err": errs,
         "tolerance": LAYER_TOL,
-        "must_hold": max(errs.values()) < LAYER_TOL,
+        "must_hold": within(errs, LAYER_TOL),
     }
 
 
@@ -353,7 +359,7 @@ def main() -> int:
     parser.add_argument(
         "--weights", type=Path, help="checkpoint dir with config.json, index, shards"
     )
-    parser.add_argument("--layers", type=int, nargs="*", default=[0, 1])
+    parser.add_argument("--layers", type=int, nargs="+", default=[0, 1])
     parser.add_argument("--oracle-device", default="cuda", choices=["cuda", "cpu"])
     parser.add_argument("--skip-perf", action="store_true")
     parser.add_argument("--long", action="store_true", help="also time 1x16384 and 4x4096 tokens")

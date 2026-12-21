@@ -61,7 +61,10 @@ def gated_delta_rule_fp64_autograd(
                 k = k / torch.sqrt((k * k).sum(-1, keepdim=True) + 1e-6)
             q, k = q[head] * contract.scale, k[head]
             x = a[t] + dt_bias
-            softplus = torch.where(x <= SOFTPLUS_THRESHOLD, torch.log1p(torch.exp(x)), x)
+            # The unused branch must stay finite, or its gradient is 0 * inf = NaN.
+            small = x <= SOFTPLUS_THRESHOLD
+            safe = torch.where(small, x, torch.zeros_like(x))
+            softplus = torch.where(small, torch.log1p(torch.exp(safe)), x)
             g = -torch.exp(A_log) * softplus
             beta = torch.sigmoid(b[t])
             S = S * torch.exp(g)[:, None, None]
