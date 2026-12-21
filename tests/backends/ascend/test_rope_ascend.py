@@ -71,13 +71,19 @@ class _AscendRoPEKernelStub:
         table_rows = cos.shape[0]
         assert table_rows > 0 and num_rows % table_rows == 0
         half = head_dim // 2
-        row_idx = torch.arange(num_rows, device=x.device) % table_rows
-        c = cos.index_select(0, row_idx)
-        s = sin.index_select(0, row_idx) * float(sin_sign)
-        x1, x2 = x[:, :half].float(), x[:, half:].float()
-        out1 = x1 * c - x2 * s
-        out2 = x2 * c + x1 * s
-        return torch.cat((out1, out2), dim=-1).to(dtype=x.dtype).contiguous()
+        with torch.no_grad():
+            storage_device = (
+                x.device
+                if isinstance(x.device, torch.device)
+                else x.as_subclass(torch.Tensor).device
+            )
+            row_idx = torch.arange(num_rows, device=storage_device) % table_rows
+            c = cos.index_select(0, row_idx)
+            s = sin.index_select(0, row_idx) * float(sin_sign)
+            x1, x2 = x[:, :half].float(), x[:, half:].float()
+            out1 = x1 * c - x2 * s
+            out2 = x2 * c + x1 * s
+            return torch.cat((out1, out2), dim=-1).to(dtype=x.dtype).contiguous()
 
 
 @pytest.fixture
@@ -531,6 +537,97 @@ class TestPartialRoPE:
         assert q_req.grad is not None and q_contig.grad is not None
         assert torch.equal(q_req.grad, q_contig.grad)
 
+    @pytest.mark.parametrize("head_dim,rotary_dim", [(128, 128), (256, 64)])
+    @pytest.mark.parametrize("layout", ["bhsd", "thd"])
+    def test_create_graph_higher_order_gradients_partial_and_full_rope(
+        self,
+        ascend_rope_stub,
+        head_dim: int,
+        rotary_dim: int,
+        layout: RoPELayout,
+    ):
+        """Higher-order autograd (create_graph=True) must preserve rotated-slice gradients."""
+        op, stub = ascend_rope_stub
+        shape = (2, 4, 5, head_dim) if layout == "bhsd" else (5, 4, head_dim)
+        x_base = _randn(shape, dtype=torch.float32, seed=510 + rotary_dim)
+        weights = _randn(shape, dtype=torch.float32, seed=520 + rotary_dim)
+        probe = _randn(shape, dtype=torch.float32, seed=530 + rotary_dim)
+        positions = torch.tensor([2, 7, 13, 29, 41], dtype=torch.long)
+
+        x_asc = x_base.clone().requires_grad_(True)
+        out_asc = op(x_asc, positions, theta=QWEN3_THETA, layout=layout, rotary_dim=rotary_dim)
+        loss_asc = (0.5 * (out_asc**2) * weights).sum()
+        (grad1_asc,) = torch.autograd.grad(loss_asc, x_asc, create_graph=True)
+        assert grad1_asc.requires_grad
+        # create_graph=True backward routes through differentiable apply_rope_2d_fp32, not the
+        # non-differentiable native kernel stub (only forward invoked the stub so far).
+        assert len(stub.calls) == 1
+        (grad2_asc,) = torch.autograd.grad((grad1_asc * probe).sum(), x_asc)
+        assert grad2_asc[..., :rotary_dim].abs().max().item() > 0.0
+
+        # Compare bitwise against pure-PyTorch apply_rope
+        x_ref = x_base.clone().requires_grad_(True)
+        out_ref = apply_rope(
+            x_ref, positions, theta=QWEN3_THETA, layout=layout, rotary_dim=rotary_dim
+        )
+        loss_ref = (0.5 * (out_ref**2) * weights).sum()
+        (grad1_ref,) = torch.autograd.grad(loss_ref, x_ref, create_graph=True)
+        (grad2_ref,) = torch.autograd.grad((grad1_ref * probe).sum(), x_ref)
+
+        assert torch.equal(grad1_asc, grad1_ref)
+        assert torch.equal(grad2_asc, grad2_ref)
+
+        # Independent FP64 analytical Hessian-vector product: R^T (weights * R(probe))
+        rot_probe = _fp64_rotate_half_reference(
+            probe, positions, theta=QWEN3_THETA, rotary_dim=rotary_dim, layout=layout, sin_sign=1.0
+        )
+        hvp_fp64 = _fp64_rotate_half_reference(
+            (rot_probe * weights.to(torch.float64)),
+            positions,
+            theta=QWEN3_THETA,
+            rotary_dim=rotary_dim,
+            layout=layout,
+            sin_sign=-1.0,
+        )
+        assert torch.allclose(grad2_asc.to(torch.float64), hvp_fp64, atol=1e-5, rtol=1e-5)
+
+    def test_create_graph_empty_input_preserves_graph(self, ascend_rope_stub):
+        op, stub = ascend_rope_stub
+        x = torch.empty((0, 4, 128), dtype=torch.float32, requires_grad=True)
+        pos = torch.empty((0,), dtype=torch.long)
+        out = op(x, pos, layout="thd", rotary_dim=64)
+        (grad1,) = torch.autograd.grad((out**2).sum(), x, create_graph=True)
+        assert grad1.shape == x.shape and grad1.requires_grad
+        assert len(stub.calls) == 0
+
+    def test_restore_rope_supports_precomputed_cos_sin_without_positions(self):
+        x_bhsd = _randn((2, 3, 5, 128), dtype=torch.float32, seed=540)
+        pos = torch.arange(5, dtype=torch.long)
+        cos, sin = build_rope_cos_sin(pos, 128, theta=QWEN3_THETA, rotary_dim=64)
+
+        x_rot_2d, cos_t, sin_t = ascend_rope_mod._rope_table(
+            x_bhsd, None, QWEN3_THETA, layout="bhsd", rotary_dim=64, cos=cos, sin=sin
+        )
+        assert x_rot_2d.shape == (2 * 3 * 5, 64)
+        restored = ascend_rope_mod._restore_rope(
+            x_rot_2d, x_bhsd, None, layout="bhsd", rotary_dim=64, cos=cos_t, sin=sin_t
+        )
+        assert torch.equal(restored, x_bhsd)
+
+        x_thd = _randn((5, 3, 128), dtype=torch.float32, seed=541)
+        x_thd_2d, _, _ = ascend_rope_mod._rope_table(
+            x_thd, None, QWEN3_THETA, layout="thd", rotary_dim=64, cos=cos, sin=sin
+        )
+        assert torch.equal(
+            ascend_rope_mod._restore_rope(
+                x_thd_2d, x_thd, None, layout="thd", rotary_dim=64, cos=cos, sin=sin
+            ),
+            x_thd,
+        )
+
+        with pytest.raises(ValueError, match="positions must be provided"):
+            ascend_rope_mod._restore_rope(x_rot_2d, x_bhsd, None, layout="bhsd", rotary_dim=64)
+
 
 # ---------------------------------------------------------------------------
 # 5. Long-sequence offsets, precomputed cos/sin caches, and empty tensors
@@ -744,6 +841,99 @@ class TestFailClosedValidation:
             ascend_rope_mod.apply_rope_ascend(fake_npu_x, pos)
         with pytest.raises(RuntimeError, match="rope_apply_ascend is not compiled"):
             ascend_rope_mod.apply_rope_ascend(fake_npu_empty, pos)
+
+    def test_accelerator_positions_skip_d2h_sync_unless_explicitly_validated(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Non-CPU positions must not trigger D2H sync (bool/item/any/<0) on the hot path."""
+        fake_npu_device = SimpleNamespace(type="npu")
+
+        class _NoSyncNPUTensor(torch.Tensor):
+            @property
+            def device(self):  # type: ignore[override]
+                return fake_npu_device
+
+            def __bool__(self) -> bool:
+                raise AssertionError("Unexpected D2H host sync via bool(tensor)")
+
+            def item(self):
+                raise AssertionError("Unexpected D2H host sync via tensor.item()")
+
+            def tolist(self):
+                raise AssertionError("Unexpected D2H host sync via tensor.tolist()")
+
+            def any(self, *args, **kwargs):
+                raise AssertionError("Unexpected D2H host sync via tensor.any()")
+
+            def __lt__(self, other):
+                raise AssertionError("Unexpected D2H host sync via tensor < other")
+
+        class _FakeNPUTensor(torch.Tensor):
+            @property
+            def device(self):  # type: ignore[override]
+                return fake_npu_device
+
+        pos_cpu = torch.tensor([0, 2, 5, 9], dtype=torch.long)
+        x_cpu = _randn((1, 2, 4, 16), dtype=torch.float32, seed=601)
+        cos_cpu, sin_cpu = build_rope_cos_sin(pos_cpu, 16, theta=QWEN3_THETA, rotary_dim=8)
+
+        pos_npu = _NoSyncNPUTensor._make_subclass(_NoSyncNPUTensor, pos_cpu)
+        x_npu = _NoSyncNPUTensor._make_subclass(_NoSyncNPUTensor, x_cpu)
+        cos_npu = _NoSyncNPUTensor._make_subclass(_NoSyncNPUTensor, cos_cpu)
+        sin_npu = _NoSyncNPUTensor._make_subclass(_NoSyncNPUTensor, sin_cpu)
+
+        # Layout planning, cache building, and prepare_rope_inputs must not sync on NPU tensors
+        plan = plan_rope_layout(x_npu, pos_npu, layout="bhsd", rotary_dim=8)
+        assert plan.table_rows == 4 and plan.rotary_dim == 8
+
+        cos_built, sin_built = build_rope_cos_sin(
+            pos_npu, 16, theta=QWEN3_THETA, rotary_dim=8, device="cpu"
+        )
+        assert torch.equal(cos_built, cos_cpu) and torch.equal(sin_built, sin_cpu)
+
+        _, cos_prep, sin_prep = ops_rope_mod.prepare_rope_inputs(
+            x_npu, pos_npu, layout="bhsd", rotary_dim=8, cos=cos_npu, sin=sin_npu
+        )
+        assert torch.equal(cos_prep, cos_cpu) and torch.equal(sin_prep, sin_cpu)
+
+        # End-to-end RoPEAscendOp with real _EXPECTED_DEVICE_TYPE='npu' and precomputed cos/sin
+        stub = _AscendRoPEKernelStub()
+        monkeypatch.setattr(ascend_rope_mod, "_C_npu", stub)
+        monkeypatch.setattr(ascend_rope_mod, "_NPU_EXT_AVAILABLE", True)
+        op = ascend_rope_mod.RoPEAscendOp()
+        out_npu = op(x_npu, pos_npu, layout="bhsd", rotary_dim=8, cos=cos_npu, sin=sin_npu)
+        ref_cpu = apply_rope(x_cpu, pos_cpu, theta=QWEN3_THETA, layout="bhsd", rotary_dim=8)
+        assert torch.equal(out_npu, ref_cpu)
+
+        # Metadata checks still fail closed without touching device values
+        with pytest.raises(TypeError, match="integer dtype"):
+            plan_rope_layout(
+                x_npu,
+                _NoSyncNPUTensor._make_subclass(_NoSyncNPUTensor, pos_cpu.float()),
+                layout="bhsd",
+            )
+        with pytest.raises(ValueError, match="positions must be"):
+            plan_rope_layout(
+                x_npu,
+                _NoSyncNPUTensor._make_subclass(_NoSyncNPUTensor, pos_cpu.reshape(1, 2, 2)),
+                layout="bhsd",
+            )
+
+        # Explicit opt-in validate_positions=True validates negative values on accelerator tensors
+        neg_npu = _FakeNPUTensor._make_subclass(
+            _FakeNPUTensor, torch.tensor([0, -1, 2, 3], dtype=torch.long)
+        )
+        plan_rope_layout(x_npu, neg_npu, layout="bhsd")  # default skips value sync on NPU
+        with pytest.raises(ValueError, match="non-negative"):
+            plan_rope_layout(x_npu, neg_npu, layout="bhsd", validate_positions=True)
+        with pytest.raises(ValueError, match="non-negative"):
+            build_rope_cos_sin(neg_npu, 16, device="cpu", validate_positions=True)
+
+        # Explicit opt-out validate_positions=False skips value check even on CPU
+        neg_cpu = torch.tensor([0, -1, 2, 3], dtype=torch.long)
+        plan_rope_layout(x_cpu, neg_cpu, layout="bhsd", validate_positions=False)
+        with pytest.raises(TypeError, match="validate_positions"):
+            plan_rope_layout(x_cpu, pos_cpu, layout="bhsd", validate_positions="yes")  # type: ignore[arg-type]
 
 
 # ---------------------------------------------------------------------------

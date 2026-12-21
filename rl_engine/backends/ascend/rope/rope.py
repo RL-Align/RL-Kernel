@@ -11,6 +11,7 @@ from torch import Tensor
 
 from rl_engine.ops.rope.rope import (
     RoPELayout,
+    apply_rope_2d_fp32,
     build_rope_cos_sin,
     flatten_rotary_input,
     plan_rope_layout,
@@ -88,6 +89,8 @@ def _restore_rope(
     layout: RoPELayout = "auto",
     rotary_dim: int | None = None,
     partial_rotary_factor: float | None = None,
+    cos: Tensor | None = None,
+    sin: Tensor | None = None,
 ) -> Tensor:
     """Restore ``[num_rows, rotary_dim]`` back to ``x.shape`` with any pass-through tail."""
     plan = plan_rope_layout(
@@ -96,6 +99,8 @@ def _restore_rope(
         layout=layout,
         rotary_dim=rotary_dim,
         partial_rotary_factor=partial_rotary_factor,
+        cos=cos,
+        sin=sin,
     )
     return restore_rotary_output(out_2d, x, plan)
 
@@ -112,6 +117,7 @@ class _RoPEAscendFunction(torch.autograd.Function):
         partial_rotary_factor: float | None,
         cos: Tensor | None,
         sin: Tensor | None,
+        validate_positions: bool | None,
     ) -> Tensor:
         plan, cos_t, sin_t = prepare_rope_inputs(
             x,
@@ -122,6 +128,7 @@ class _RoPEAscendFunction(torch.autograd.Function):
             partial_rotary_factor=partial_rotary_factor,
             cos=cos,
             sin=sin,
+            validate_positions=validate_positions,
         )
         ctx.plan = plan
         ctx.save_for_backward(cos_t, sin_t)
@@ -140,14 +147,23 @@ class _RoPEAscendFunction(torch.autograd.Function):
         grad_x = None
         if ctx.needs_input_grad[0]:
             if ctx.is_empty:
-                grad_x = torch.empty(
-                    ctx.plan.x_shape, dtype=grad_out.dtype, device=grad_out.device
+                grad_x = (
+                    grad_out.clone()
+                    if torch.is_grad_enabled()
+                    else torch.empty(
+                        ctx.plan.x_shape, dtype=grad_out.dtype, device=grad_out.device
+                    )
                 )
             else:
                 grad_rot_2d = flatten_rotary_input(grad_out, ctx.plan)
-                grad_x_rot_2d = _C_npu.rope_apply_ascend(grad_rot_2d, cos_t, sin_t, -1.0)
+                if torch.is_grad_enabled():
+                    # Keep higher-order autograd (create_graph=True) intact across both
+                    # rotated [:rotary_dim] and pass-through [rotary_dim:] slices.
+                    grad_x_rot_2d = apply_rope_2d_fp32(grad_rot_2d, cos_t, sin_t, sin_sign=-1.0)
+                else:
+                    grad_x_rot_2d = _C_npu.rope_apply_ascend(grad_rot_2d, cos_t, sin_t, -1.0)
                 grad_x = restore_rotary_output(grad_x_rot_2d, grad_out, ctx.plan)
-        return grad_x, None, None, None, None, None, None, None
+        return grad_x, None, None, None, None, None, None, None, None
 
 
 def apply_rope_ascend(
@@ -160,6 +176,7 @@ def apply_rope_ascend(
     partial_rotary_factor: float | None = None,
     cos: Tensor | None = None,
     sin: Tensor | None = None,
+    validate_positions: bool | None = None,
 ) -> Tensor:
     """Validate and invoke the Ascend C RoPE kernel with autograd support."""
     _check_ascend_device(x)
@@ -175,6 +192,7 @@ def apply_rope_ascend(
         partial_rotary_factor,
         cos,
         sin,
+        validate_positions,
     )
 
 
@@ -198,6 +216,7 @@ class RoPEAscendOp:
         partial_rotary_factor: float | None = None,
         cos: Tensor | None = None,
         sin: Tensor | None = None,
+        validate_positions: bool | None = None,
     ) -> Tensor:
         return self.forward(
             x,
@@ -208,6 +227,7 @@ class RoPEAscendOp:
             partial_rotary_factor=partial_rotary_factor,
             cos=cos,
             sin=sin,
+            validate_positions=validate_positions,
         )
 
     def forward(
@@ -221,6 +241,7 @@ class RoPEAscendOp:
         partial_rotary_factor: float | None = None,
         cos: Tensor | None = None,
         sin: Tensor | None = None,
+        validate_positions: bool | None = None,
     ) -> Tensor:
         return apply_rope_ascend(
             x,
@@ -231,4 +252,5 @@ class RoPEAscendOp:
             partial_rotary_factor=partial_rotary_factor,
             cos=cos,
             sin=sin,
+            validate_positions=validate_positions,
         )

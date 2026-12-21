@@ -69,14 +69,27 @@ def _validate_theta(theta: float) -> float:
     return resolved
 
 
-def _validate_positions_tensor(positions: Tensor) -> None:
+def _validate_positions_tensor(
+    positions: Tensor,
+    *,
+    validate_values: bool | None = None,
+) -> None:
+    if validate_values is not None and not isinstance(validate_values, bool):
+        raise TypeError(
+            f"validate_positions must be a bool or None, got {type(validate_values).__name__}"
+        )
     if not isinstance(positions, Tensor):
         raise TypeError(f"positions must be a Tensor, got {type(positions).__name__}")
     if positions.ndim not in (1, 2):
         raise ValueError(f"positions must be [S]/[T] or [B, S], got shape {tuple(positions.shape)}")
     if positions.dtype == torch.bool or positions.is_floating_point() or positions.is_complex():
         raise TypeError(f"positions must have an integer dtype, got {positions.dtype}")
-    if positions.device.type != "meta" and positions.numel() > 0 and bool((positions < 0).any()):
+    if positions.device.type == "meta" or positions.numel() == 0:
+        return
+    # Default to value validation on CPU only; avoid per-call D2H stream syncs
+    # (and ACL/CUDA Graph capture breaks) on accelerator hot paths unless opted in.
+    should_validate = positions.device.type == "cpu" if validate_values is None else validate_values
+    if should_validate and bool((positions < 0).any()):
         raise ValueError("positions must contain non-negative integers")
 
 
@@ -155,9 +168,10 @@ def build_rope_cos_sin(
     rotary_dim: int | None = None,
     partial_rotary_factor: float | None = None,
     device: torch.device | str | None = None,
+    validate_positions: bool | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Build canonical FP32 ``cos``/``sin`` tables of shape ``[table_rows, rotary_dim // 2]``."""
-    _validate_positions_tensor(positions)
+    _validate_positions_tensor(positions, validate_values=validate_positions)
     resolved_theta = _validate_theta(theta)
     r_dim = resolve_rotary_dim(
         head_dim, rotary_dim=rotary_dim, partial_rotary_factor=partial_rotary_factor
@@ -279,6 +293,7 @@ def plan_rope_layout(
     partial_rotary_factor: float | None = None,
     cos: Tensor | None = None,
     sin: Tensor | None = None,
+    validate_positions: bool | None = None,
 ) -> RoPELayoutPlan:
     """Validate ``x``, ``positions``, ``layout``, and rotary dimensions and build a plan."""
     if not isinstance(x, Tensor):
@@ -305,7 +320,7 @@ def plan_rope_layout(
         pos_ndim = _infer_pos_ndim_from_cache(layout, x_shape, table_rows)
         pos_shape: tuple[int, ...] | None = None
     else:
-        _validate_positions_tensor(positions)
+        _validate_positions_tensor(positions, validate_values=validate_positions)
         pos_ndim = int(positions.ndim)
         pos_shape = tuple(int(dim) for dim in positions.shape)
         table_rows = int(positions.numel())
@@ -389,6 +404,7 @@ def prepare_rope_inputs(
     partial_rotary_factor: float | None = None,
     cos: Tensor | None = None,
     sin: Tensor | None = None,
+    validate_positions: bool | None = None,
 ) -> tuple[RoPELayoutPlan, Tensor, Tensor]:
     """Validate inputs, build the layout plan, and obtain FP32 ``cos``/``sin`` tables."""
     plan = plan_rope_layout(
@@ -399,6 +415,7 @@ def prepare_rope_inputs(
         partial_rotary_factor=partial_rotary_factor,
         cos=cos,
         sin=sin,
+        validate_positions=validate_positions,
     )
     if cos is not None or sin is not None:
         cos_t, sin_t = validate_rope_cos_sin(
@@ -407,7 +424,12 @@ def prepare_rope_inputs(
     else:
         assert positions is not None
         cos_t, sin_t = build_rope_cos_sin(
-            positions, plan.head_dim, theta=theta, rotary_dim=plan.rotary_dim, device=x.device
+            positions,
+            plan.head_dim,
+            theta=theta,
+            rotary_dim=plan.rotary_dim,
+            device=x.device,
+            validate_positions=False,
         )
     return plan, cos_t, sin_t
 
@@ -457,6 +479,7 @@ def apply_rope_pytorch(
     partial_rotary_factor: float | None = None,
     cos: Tensor | None = None,
     sin: Tensor | None = None,
+    validate_positions: bool | None = None,
 ) -> Tensor:
     """Pure-PyTorch FP32-internal RoPE using the canonical layout and position rules."""
     if x.dtype not in _SUPPORTED_ROPE_DTYPES:
@@ -470,6 +493,7 @@ def apply_rope_pytorch(
         partial_rotary_factor=partial_rotary_factor,
         cos=cos,
         sin=sin,
+        validate_positions=validate_positions,
     )
     if x.numel() == 0:
         return x.clone()
@@ -487,6 +511,7 @@ def apply_rope(
     partial_rotary_factor: float | None = None,
     cos: Tensor | None = None,
     sin: Tensor | None = None,
+    validate_positions: bool | None = None,
     backend: Any | None = None,
 ) -> Tensor:
     """Canonical RoPE entry point shared across Train, Prefill, Decode, and Verify."""
@@ -498,6 +523,8 @@ def apply_rope(
         "cos": cos,
         "sin": sin,
     }
+    if validate_positions is not None:
+        kwargs["validate_positions"] = validate_positions
     if backend is not None:
         return backend(x, positions, **kwargs)
     if isinstance(x, Tensor) and x.device.type == "npu":
