@@ -78,6 +78,7 @@ from .layout import (
 )
 from .moe import get_moe_backend
 from .ops import (
+    PackedWeights,
     det_linear,
     det_linear_multi,
     gemm_kernel_id,
@@ -189,11 +190,26 @@ class StrictInkling2Model:
         follows ``RL_KERNEL_INKLING2_ARITH`` (and its per-operator overrides) at
         every forward, so the trainer and the engine switch together."""
         self.weights = weights
+        self.packed_q: PackedWeights | None = None
         self.config: StrictInkling2Config = weights.config
         self.device = weights.embed.device
         self.attention_backend = attention_backend
         self.moe_backend = moe_backend
         self._topology = read_topology(self.device, {}, platform="cuda")
+
+    def pack_query_projections(self) -> None:
+        """Hold each layer's ``[wq, wr, gate, sink]`` concatenated instead of per visit.
+
+        Only for an engine that calls :meth:`refresh_packed_weights` after every
+        weight update; the same values, so the same bits.
+        """
+        self.packed_q = PackedWeights(
+            [[lw.wq, lw.wr, lw.gate, lw.sink] for lw in self.weights.layers]
+        )
+
+    def refresh_packed_weights(self) -> None:
+        if self.packed_q is not None:
+            self.packed_q.refresh()
 
     def _backends(self) -> tuple[str, Callable[..., Any], Callable[..., Any], str, list[str]]:
         """(arith, attention backend, MoE backend, kernel id, overrides) for one forward.
@@ -395,12 +411,14 @@ class StrictInkling2Model:
 
         if ctx.v2:
             # One GEMM for the four projections of q_in (same bits per column).
+            packed = self.packed_q
             q, r, gate, sinks = ctx.call(
                 "linear.q_group",
                 j,
                 det_linear_multi,
                 q_in,
                 [lw.wq, lw.wr, lw.gate, lw.sink],
+                cat=None if packed is None else packed.buffers[visit.physical],
             )
         else:
             q = linear("wq", q_in, lw.wq)

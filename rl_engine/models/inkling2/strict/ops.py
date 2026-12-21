@@ -224,18 +224,46 @@ def det_linear(
     return _DetLinear.apply(x, weight, out_dtype)
 
 
+class PackedWeights:
+    """``torch.cat`` of weight groups, held in buffers that are refreshed in place.
+
+    For an engine that sees every weight update: it must call :meth:`refresh` after
+    each one, outside any graph capture, or the buffers keep the old values.  A
+    buffer never moves, so a captured graph that reads it sees the refreshed values.
+    """
+
+    def __init__(self, groups: list[list[torch.Tensor]]):
+        self.groups = [list(g) for g in groups]
+        with torch.inference_mode(False), torch.no_grad():  # writable in any mode
+            self.buffers = [
+                g[0].new_empty((sum(w.shape[0] for w in g), *g[0].shape[1:])) for g in self.groups
+            ]
+        self.refresh()
+
+    def refresh(self) -> None:
+        with torch.no_grad():
+            for group, buffer in zip(self.groups, self.buffers, strict=True):
+                torch.cat(group, out=buffer)
+
+
 def det_linear_multi(
-    x: torch.Tensor, weights: list[torch.Tensor], out_dtype: torch.dtype = torch.bfloat16
+    x: torch.Tensor,
+    weights: list[torch.Tensor],
+    out_dtype: torch.dtype = torch.bfloat16,
+    cat: torch.Tensor | None = None,
 ) -> list[torch.Tensor]:
     """Several linears on one input as one GEMM over the concatenated weights.
 
     Output columns are independent in every registered backend (fixed tile, K
     order per element), so each result equals ``det_linear(x, w)`` bit for bit;
     only ``dX`` is reduced in one GEMM. The weights are concatenated on every
-    call: no cache, because an engine may update a weight in place through a
-    different tensor object (``param.data.copy_``) that a cache cannot see.
+    call unless the caller passes ``cat``, their concatenation: an engine may
+    update a weight in place through a different tensor object
+    (``param.data.copy_``) that no cache here could see, so only the engine can
+    keep one current (:class:`PackedWeights`).
     """
-    cat = torch.cat(weights)
+    if cat is None or (torch.is_grad_enabled() and any(w.requires_grad for w in weights)):
+        cat = torch.cat(weights)
     out = det_linear(x, cat, out_dtype)
     widths = [w.shape[0] for w in weights]
     if out.is_cuda and not out.requires_grad:
@@ -414,6 +442,7 @@ __all__ = [
     "GEMM_KERNEL_ID",
     "det_linear",
     "det_linear_multi",
+    "PackedWeights",
     "det_matmul",
     "gemm_fp32",
     "gemm_kernel_id",
