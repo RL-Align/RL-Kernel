@@ -18,6 +18,11 @@ row fingerprint, with the first drift localized to its owning rank and node. The
 reference cell of a multi-node run is also compared with the single-node file.
 Results: ``OUT/summary.json``, ``OUT/reference/<fixture>.{pt,json}`` (single node)
 and one payload per cell replica and stage under ``OUT/cells``.
+
+SM90 round (H100 only): ``--dsa sm90_strict --experts sm90mx`` runs the #956 / #957
+DSA kernels and item 32's MXFP8 x MXFP4 experts in place of the portable DSA and the
+BF16 reference experts. ``--dsa emulated --sm90-plan`` dry-runs that layer structure
+with native ops on any GPU.
 """
 
 from __future__ import annotations
@@ -56,6 +61,20 @@ def _parse() -> argparse.Namespace:
     ap.add_argument(
         "--routed-ffn", type=int, default=0,
         help="override the routed expert FFN width (GPUs that cannot hold the FFN 3072 bank)",
+    )  # fmt: skip
+    ap.add_argument(
+        "--dsa", default="portable", choices=mm.DSA_PATHS,
+        help="DSA layer path: sm90_strict = #956 gated MLA + #957 indexer (SM90 only); "
+        "emulated = the same layer structure with native ops (plumbing dry run)",
+    )  # fmt: skip
+    ap.add_argument(
+        "--experts", default="ref", choices=mm.EXPERT_PATHS,
+        help="routed experts: ref = BF16 reference, sm90mx = item 32 MXFP8 x MXFP4 (SM90 only)",
+    )  # fmt: skip
+    ap.add_argument(
+        "--sm90-plan", action="store_true",
+        help="the plan of the SM90 round (no SP / item 35 cells); implied by a non-default "
+        "--dsa or --experts",
     )  # fmt: skip
     return ap.parse_args()
 
@@ -315,7 +334,20 @@ def main() -> None:
 
     if args.routed_ffn:
         mm.set_routed_ffn(args.routed_ffn)
-    cells = mm.default_cells(world, local_world)
+    profile = mm.set_kernel_profile(dsa=args.dsa, experts=args.experts)
+    mm.require_profile_device(env["capability"])
+    if args.reference:
+        for meta in sorted((Path(args.reference) / "reference").glob("*.json")):
+            # Reference files from before the profile existed are portable runs.
+            legacy = {"dsa": "portable", "experts": "ref"}
+            ref_profile = json.loads(meta.read_text()).get("kernel_profile", legacy)
+            if ref_profile != mm.KERNEL_PROFILE:
+                raise mm.MeshError(
+                    "reference_profile_mismatch",
+                    f"{meta.name}: reference profile {ref_profile} != {mm.KERNEL_PROFILE}",
+                )
+    sm90_plan = args.sm90_plan or profile != {"dsa": "portable", "experts": "ref"}
+    cells = mm.default_cells(world, local_world, sm90_plan=sm90_plan)
     if args.smoke:
         swap = {mm.FIXTURE_4L: "reduced_4layer_moe", mm.FIXTURE_13L: "reduced_13layer_moe"}
         cells = [dataclasses.replace(c, fixture=swap[c.fixture]) for c in cells]
@@ -340,10 +372,12 @@ def main() -> None:
         except mm.MeshError as exc:
             res = {"error": {"code": exc.code, "message": str(exc)}}
             status = "rejected"
-        except Exception as exc:  # recorded, the matrix goes on
-            res = {"error": {"code": "exception", "message": repr(exc),
-                             "traceback": traceback.format_exc()[-4000:]}}  # fmt: skip
-            status = "error"
+        except Exception:
+            # The other ranks may already wait in one of the cell's collectives, so this rank
+            # cannot join the gather below: leave the traceback and let torchrun stop the job.
+            (out / "errors").mkdir(parents=True, exist_ok=True)
+            (out / "errors" / f"{spec.cell_id}__rank{rank}.txt").write_text(traceback.format_exc())
+            raise
         gathered: list[Any] = [None] * world
         dist.all_gather_object(gathered, res)
         if rank == 0:
@@ -377,6 +411,7 @@ def _summarize(args, out: Path, cells, reports, env, world, local_world, total_s
         "nodes": nodes,
         "rejected_layouts": mm.rejected_layouts(world, local_world),
         "routed_ffn_override": args.routed_ffn or None,
+        "kernel_profile": dict(mm.KERNEL_PROFILE),
         "total_seconds": total_s,
         "cells": [],
     }
@@ -400,7 +435,10 @@ def _summarize(args, out: Path, cells, reports, env, world, local_world, total_s
                 store[fixture] = dict(in_run, source="this_run_physical_rank0")
                 torch.save(in_run, out / "reference" / f"{name}.pt")
                 (out / "reference" / f"{name}.json").write_text(
-                    mm.stable_json(mm.payload_digests(in_run) | {"environment": env})
+                    mm.stable_json(
+                        mm.payload_digests(in_run)
+                        | {"environment": env, "kernel_profile": dict(mm.KERNEL_PROFILE)}
+                    )
                 )
     traces_by_layout: dict[tuple, dict[int, list]] = {}
     for spec in cells:
@@ -487,9 +525,11 @@ def _summarize(args, out: Path, cells, reports, env, world, local_world, total_s
     if args.reference:
         summary["reference_source"] = str(Path(args.reference).name)
     (out / "summary.json").write_text(mm.stable_json(summary))
-    strict = [c for c in summary["cells"] if c["strict"] and c["status"] == "ran"]
-    ok = all(c.get("bitwise_equal_all") for c in strict)
-    print(f"[k31-37] world {world} ({nodes} nodes): strict cells {len(strict)}, all bitwise: {ok}")
+    strict = [c for c in summary["cells"] if c["strict"]]
+    ran = [c for c in strict if c["status"] == "ran"]
+    ok = len(ran) == len(strict) and all(c.get("bitwise_equal_all") for c in ran)
+    print(f"[k31-37] world {world} ({nodes} nodes): strict cells ran {len(ran)}/{len(strict)}, "
+          f"all bitwise: {ok}")  # fmt: skip
     for c in summary["cells"]:
         drift = c.get("first_drift")
         print(

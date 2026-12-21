@@ -202,8 +202,6 @@ def probe_det_gemm(tokens: int, bank: tpm.WeightBank) -> dict:
             cell["P4_tma_tree"] = _cmp(ref, combined)
             cell["P4_vs_unchunked_tp1"] = _cmp(raw_ref, combined)
             if cublas_ref is not None:
-                from rl_engine.backends.cuda.gemm.det_gemm import det_gemm_linear
-
                 cparts = [
                     det_gemm_linear(
                         x[:, r * per : (r + 1) * per].contiguous(),
