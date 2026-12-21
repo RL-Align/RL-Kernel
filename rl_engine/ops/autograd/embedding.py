@@ -43,7 +43,7 @@ def _deterministic_embedding_grad_weight(
     # `max_count`. This keeps the same accumulation order/rounding as the old
     # (num_unique, max_count, hidden) padded tensor, while using O(vocab*hidden)
     # memory instead of O(num_unique*max_count*hidden) (#1085).
-    acc = sorted_rows.index_select(0, starts).clone()  # slot 0 (every group has >=1)
+    acc = sorted_rows.index_select(0, starts)  # slot 0 (every group has >=1)
     for slot_idx in range(1, max_count):
         active = slot_idx < counts
         rows = sorted_rows.index_select(0, starts[active] + slot_idx)
