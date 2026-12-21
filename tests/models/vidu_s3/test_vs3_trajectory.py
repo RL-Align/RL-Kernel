@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import pytest
 import torch
 
 from rl_engine.validation.models.vidu_s3_trajectory import (
@@ -58,6 +59,35 @@ def test_noise_drift_detected():
     _fill(b)
     b.noise.pop()
     assert gate_report(a, b)["noise_drift"]["reason"] == "2 vs 1 draws"
+
+
+def test_noise_layout_is_part_of_the_contract():
+    x = torch.arange(6.0)
+    a, b, c = Ledger("stream"), Ledger("replay"), Ledger("replay")
+    a.record_noise(x.view(2, 3), chunk=0)
+    b.record_noise(x.view(3, 2), chunk=0)
+    c.record_noise(x.view(2, 3).view(torch.int32), chunk=0)
+    for other in (b, c):
+        r = gate_report(a, other)
+        assert not r["pass"] and "layout" in r["noise_drift"]["reason"]
+
+
+def test_empty_comparison_is_refused():
+    with pytest.raises(ValueError, match="nothing to compare"):
+        gate_report(Ledger("stream"), Ledger("replay"))
+    a, b = Ledger("stream"), Ledger("replay")
+    _fill(a)
+    _fill(b)
+    with pytest.raises(ValueError, match="nothing to compare"):
+        gate_report(a, b, keys=[])
+
+
+def test_noise_only_ledgers_are_a_valid_gate():
+    a, b = Ledger("stream"), Ledger("replay")
+    for ledger in (a, b):
+        ledger.record_noise(torch.ones(2), chunk=0)
+    r = gate_report(a, b)
+    assert r["pass"] and r["compared_entries"] == 0 and r["noise_draws"] == 1
 
 
 def test_digest_is_dtype_exact():

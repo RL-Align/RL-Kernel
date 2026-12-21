@@ -9,6 +9,7 @@ the device.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
 import os
@@ -84,6 +85,34 @@ def test_config_fails_closed():
         ViduS3Config(variant="avatar-mini", num_experts=8, top_k=2)
     with pytest.raises(ValueError):
         ViduS3Config(variant="avatar-mini", hidden_size=4096, num_attention_heads=48)
+    with pytest.raises(ValueError, match="MoE experts"):
+        dataclasses.replace(tiny("editing-pro"), num_experts=0, top_k=0)
+    for name in ("expert_hidden_size", "condition_ffn_hidden_size"):
+        with pytest.raises(ValueError, match=name):
+            dataclasses.replace(tiny("editing-pro"), **{name: 0})
+    for variant in ("avatar-pro", "avatar-mini"):
+        with pytest.raises(ValueError, match="identity row"):
+            dataclasses.replace(tiny(variant), reference_embeddings=0)
+
+
+@pytest.mark.parametrize("variant", ["avatar-pro", "avatar-mini", "editing-pro", "editing-mini"])
+def test_from_json_refuses_missing_fields(tmp_path, variant):
+    names = ["hidden_size", "num_attention_heads", "num_layers", "video_channels"]
+    names += ["text_dim", "caption_length", "ffn_hidden_size"]
+    if variant.startswith("avatar"):
+        names += ["dac_channels", "speech_channels"]
+        names += ["reference_embeddings", "rope_interpolate_factor"]
+    if variant.endswith("pro"):
+        names += ["num_experts", "expert_hidden_size", "top_k", "condition_ffn_hidden_size"]
+    expected = preset(variant)  # type: ignore[arg-type]
+    raw = {name: getattr(expected, name) for name in names}
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(raw))
+    assert ViduS3Config.from_json(path, variant) == expected  # type: ignore[arg-type]
+    for name in names:
+        path.write_text(json.dumps({k: v for k, v in raw.items() if k != name}))
+        with pytest.raises(ValueError, match=name):
+            ViduS3Config.from_json(path, variant)  # type: ignore[arg-type]
 
 
 @pytest.mark.skipif(
