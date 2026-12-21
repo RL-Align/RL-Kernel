@@ -395,6 +395,77 @@ def rmsnorm_backward_dw(
     rstd: torch.Tensor,
     mask: torch.Tensor,
 ) -> torch.Tensor: ...
+def attn_res_fwd(
+    prefix: torch.Tensor,
+    block: torch.Tensor,
+    sw: torch.Tensor,
+    eps: float,
+    out: torch.Tensor,
+    stats: torch.Tensor,
+) -> None: ...
+def attn_res_bwd(
+    prefix: torch.Tensor,
+    block: torch.Tensor,
+    sw: torch.Tensor,
+    dout: torch.Tensor,
+    stats: torch.Tensor,
+    d_prefix: torch.Tensor,
+    d_block: torch.Tensor,
+    dsw_rows: torch.Tensor | None,
+) -> None: ...
+def attn_res_reduce_rows(rows: torch.Tensor, /) -> torch.Tensor: ...
+def kda_recurrent_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    o: torch.Tensor,
+    h0: torch.Tensor | None,
+    h0_idx: torch.Tensor | None,
+    ht: torch.Tensor | None,
+    ht_idx: torch.Tensor | None,
+    ckpt: torch.Tensor | None,
+    ckpt_offsets: torch.Tensor | None,
+    gate_mode: int,
+    lower_bound: float,
+    scale: float,
+    eps: float,
+    l2norm: bool,
+    ckpt_interval: int,
+    /,
+) -> None: ...
+def kda_recurrent_bwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    dout: torch.Tensor,
+    ckpt: torch.Tensor,
+    ckpt_offsets: torch.Tensor,
+    dht: torch.Tensor | None,
+    scratch: torch.Tensor,
+    dqs: torch.Tensor,
+    dkn: torch.Tensor,
+    dgk: torch.Tensor,
+    dbeta: torch.Tensor,
+    dv: torch.Tensor,
+    dh0: torch.Tensor | None,
+    gate_mode: int,
+    lower_bound: float,
+    scale: float,
+    eps: float,
+    l2norm: bool,
+    ckpt_interval: int,
+    /,
+) -> None: ...
 def deterministic_collective_rocm_ipc_allocate(size_bytes: int) -> torch.Tensor: ...
 def deterministic_collective_rocm_ipc_meta(tensor: torch.Tensor) -> tuple[list[int], int]: ...
 def deterministic_collective_rocm_ipc_create(
@@ -793,6 +864,38 @@ def k31_fixture_synth_mxfp4(
     col_offset: int,
 ) -> list[torch.Tensor]: ...
 def k31_fixture_checksum_u64(input: torch.Tensor, seed: int) -> torch.Tensor: ...
+def k31_kda_state_scatter(
+    src_recurrent: torch.Tensor,
+    src_conv: torch.Tensor,
+    pool_recurrent: torch.Tensor,
+    pool_conv: torch.Tensor,
+    slots: torch.Tensor,
+) -> None: ...
+def k31_kda_state_gather(
+    pool_recurrent: torch.Tensor,
+    pool_conv: torch.Tensor,
+    slots: torch.Tensor,
+    out_recurrent: torch.Tensor,
+    out_conv: torch.Tensor,
+) -> None: ...
+def k31_dsa_cache_scatter(
+    src_kv: torch.Tensor,
+    src_idx_k: torch.Tensor,
+    src_idx_s: torch.Tensor,
+    paged_kv: torch.Tensor,
+    paged_idx_k: torch.Tensor,
+    paged_idx_s: torch.Tensor,
+    slots: torch.Tensor,
+) -> None: ...
+def k31_dsa_cache_gather(
+    paged_kv: torch.Tensor,
+    paged_idx_k: torch.Tensor,
+    paged_idx_s: torch.Tensor,
+    slots: torch.Tensor,
+    out_kv: torch.Tensor,
+    out_idx_k: torch.Tensor,
+    out_idx_s: torch.Tensor,
+) -> None: ...
 def k31_det_fixed_order_reduce(
     partials: torch.Tensor,
     rank_order: torch.Tensor | None = None,
