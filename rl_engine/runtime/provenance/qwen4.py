@@ -26,6 +26,7 @@ from rl_engine.models.qwen4.ple import PleHashLayout
 from rl_engine.runtime.provenance.readback import (
     DOWNCAST_POINTS,
     GEMM_ROLES,
+    MAX_EVIDENCE_INT_DIGITS,
     PLATFORMS,
     SPLIT_MODES,
     STANDARD_ATTENTION_IDS,
@@ -3198,6 +3199,9 @@ _SPLIT_PLAN_DIGEST_KEYS = frozenset(
 )
 
 
+_SPLIT_BOUNDARY_INT_LIMIT = 10**MAX_EVIDENCE_INT_DIGITS
+
+
 def _parse_split_plan_field(source_key: str, raw: Any, path: str) -> Any:
     canonical = _SPLIT_PLAN_FIELD_MAP[source_key]
     if source_key == "actual_split_boundaries":
@@ -3216,6 +3220,7 @@ def _parse_split_plan_field(source_key: str, raw: Any, path: str) -> Any:
                 or not isinstance(end, int)
                 or start < 0
                 or end <= start
+                or end >= _SPLIT_BOUNDARY_INT_LIMIT
             ):
                 raise ValueError(f"{path}.{source_key} requires 0 <= start < end")
             if previous_end is not None and start != previous_end:
@@ -3232,7 +3237,12 @@ def _parse_split_plan_field(source_key: str, raw: Any, path: str) -> Any:
             if canonical == "splits":
                 raise ValueError(f"{path}.{source_key} must be a positive int")
             return None
-        if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+        if (
+            isinstance(raw, bool)
+            or not isinstance(raw, int)
+            or raw <= 0
+            or raw >= _SPLIT_BOUNDARY_INT_LIMIT
+        ):
             raise ValueError(f"{path}.{source_key} must be a positive int")
         return raw
     if canonical == "acc_dtype":
@@ -3860,6 +3870,7 @@ def _extract_aux_split_plan_evidence(
                             or not isinstance(end, int)
                             or start < 0
                             or end <= start
+                            or end >= _SPLIT_BOUNDARY_INT_LIMIT
                         ):
                             raise ValueError("boundaries require 0 <= start < end")
                         if previous_end is not None and start != previous_end:
@@ -4676,7 +4687,14 @@ _PCP_AUX_HEAD_NAMES = frozenset(
 def _phase_mode_marker_position(ancestors: tuple[str, ...], *, in_sequence: bool = False) -> bool:
     if in_sequence:
         return ancestors == ("operator",)
-    return ancestors in _PHASE_MODE_ANCESTORS
+    if ancestors in _PHASE_MODE_ANCESTORS:
+        return True
+    if ancestors and ancestors[-1] == "operator":
+        if len(ancestors) >= 2 and ancestors[-2] == "sequences":
+            return True
+        if len(ancestors) >= 3 and ancestors[-2].isdigit() and ancestors[-3] == "sequences":
+            return True
+    return False
 
 
 def _phase_marker_malformed_extension(path: tuple[str, ...], *, in_sequence: bool = False) -> bool:
@@ -5874,7 +5892,7 @@ def _validate_aux_policy_evidence(
         tail = segments[-1]
         lowered_value = aux_value.strip().lower()
         relative = _strip_aux_source_prefix(segments)
-        if _documented_evidence_path_malformed(relative):
+        if _documented_evidence_path_malformed(segments):
             _add_issue(
                 issues,
                 OPERATOR_POLICY_INVALID,
@@ -7222,6 +7240,10 @@ _DESCRIPTOR_MALFORMED_FIELDS = frozenset(
         "concrete_implementation",
         "factory_reference",
         "strict_schedule",
+        "accumulator_dtype",
+        "acc_dtype",
+        "accum_dtype",
+        "split_kv_accum_dtype",
     }
 )
 _OPERATOR_NAMESPACE_PATHS = frozenset({("operator",), ("execution", "operator")})
@@ -7263,6 +7285,17 @@ _DOCUMENTED_EVIDENCE_LEAF_KEYS = frozenset(
         ("qsa", "kv_quant", "kind"),
         ("attention", "readback_domain"),
         ("logp", "fused_lm_head"),
+        ("operator_readback", "actual_backend_source"),
+        ("operator_readback", "provenance", "actual_backend"),
+        ("operator_readback", "provenance", "backend_id"),
+        ("operator_readback", "provenance", "implementation"),
+        ("operator_readback", "provenance", "framework"),
+        ("operator_readback", "provenance", "target"),
+        ("operator_readback", "provenance", "module"),
+        ("operator_readback", "provenance", "case_id"),
+        ("operator_readback", "provenance", "execution_mode"),
+        ("operator_readback", "provenance", "platform_source"),
+        ("operator_readback", "provenance", "actual_backend_source"),
         ("operator_readback", "actual_backend"),
         ("operator_readback", "backend_id"),
         ("operator_readback", "implementation"),
@@ -7392,8 +7425,7 @@ def _validate_raw_descriptor_evidence(provenance: Mapping[str, Any]) -> None:
         joined = ".".join(path)
         if has_malformed_field_segments(joined) or len(path) < 2:
             continue
-        relative = _strip_aux_source_prefix(path)
-        if _documented_evidence_path_malformed(relative):
+        if _documented_evidence_path_malformed(path):
             raise ValueError(f"malformed documented evidence path at {joined}")
         for prefix_len in range(1, len(path)):
             prefix = path[:prefix_len]

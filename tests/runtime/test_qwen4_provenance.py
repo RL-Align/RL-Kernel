@@ -10378,6 +10378,17 @@ def test_review7_p1_1_malformed_suffix_four_path_matrix(fixture_catalog, fixture
         ("execution.target.note", "training"),
         ("profile_only.note", "false"),
         ("dispatch.provenance_source.note", "megatron"),
+        ("execution.sequences.0.operator.mode.note", "decode"),
+        ("foo.bar.accumulator_dtype.note", "bad"),
+        ("foo.bar.accumulator_dtype.kernel_id", base.kernel_id),
+        ("foo.bar.accumulator_dtype.requested_backend", base.actual_backend),
+        ("capability.accumulator_dtype.note", "bad"),
+        ("capability.accumulator_dtype.kernel_id", base.kernel_id),
+        ("operator_readback.actual_backend_source.note", "execution.operator"),
+        ("operator_readback.provenance.case_id.note", "c"),
+        ("operator_readback.provenance.implementation.note", "rl_kernel"),
+        ("operator_readback.provenance.framework.note", "vime"),
+        ("operator_readback.provenance.platform_source.note", "authored_platform"),
     )
     for dotted_key, value in malformed_cases:
         # Raw dotted and nested encodings fail closed on both adapters.
@@ -11031,8 +11042,14 @@ def test_review7_p2_oversized_integer_aux_evidence_fails_closed(fixture_catalog,
         )
         assert expected_code in _codes(serialized_verdict), (aux_key, serialized_verdict.issues)
 
-    # Huge numeric boundary JSON also fails closed via the verdict path.
-    for malformed_boundaries in (f"[0,{huge}]", f"[[0,{huge}]]"):
+    # Huge numeric boundary JSON also fails closed via the verdict path,
+    # including values beyond the documented 64-digit bound.
+    for malformed_boundaries in (
+        f"[0,{huge}]",
+        f"[[0,{huge}]]",
+        f"[[0,{'9' * 65}]]",
+        f"[0,{'9' * 65}]",
+    ):
         _review7_assert_four_path_reject(
             fixture_prov,
             base,
