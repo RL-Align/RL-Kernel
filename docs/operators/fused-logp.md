@@ -154,6 +154,18 @@ and LSE at TP=2. The report separately records an existing chunk-invariance fail
 in the WS2 PyTorch reference provider; same-batch training/rollout agreement does
 not establish invariance under a change of chunking.
 
+## Ascend input and device checks
+
+Use integer target IDs. Both wrappers reject boolean, floating-point and
+complex IDs before masking or conversion. The wrappers accept CPU IDs and
+move them to the logits device. Direct extension calls require inputs and
+any supplied output buffer on the same NPU. Each call selects the logits
+device and restores the caller's device on return.
+
+Unsupported NPU dtypes raise in strict mode. Otherwise the wrapper records
+the native fallback and respects `chunk_rows`. Inactive rows with non-finite
+logits contribute zero to the selected log probability and its gradient.
+
 ## Tests
 
 ```bash

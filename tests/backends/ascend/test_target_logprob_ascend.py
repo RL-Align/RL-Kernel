@@ -264,6 +264,9 @@ def _bit_diff(left: torch.Tensor, right: torch.Tensor) -> dict:
         }
     return {
         "bit_mismatch_count": count,
+        "compared_elements": int(a.numel()),
+        "non_finite_count": int((~torch.isfinite(a) | ~torch.isfinite(b)).sum()),
+        "max_abs_diff": max_abs,
         "total": int(a.numel()),
         "max_abs": max_abs,
         "first_mismatch": first,
@@ -1540,3 +1543,175 @@ def test_independent_call_records(factory):
     with ThreadPoolExecutor(max_workers=1) as executor:
         assert executor.submit(worker).result()["forward_rows"] == 2
     assert op.last_run is second
+
+
+def _cpu_fallback(kind):
+    # Exercise the actual fallback without requiring a compiled NPU module.
+    from rl_engine.backends.ascend.logprob.batch_invariant_logp import (
+        BatchInvariantLogpAscendOp,
+        _LogpRunTracking,
+    )
+    from rl_engine.backends.ascend.logprob.logp import FusedLogpAscendOp
+
+    cls = BatchInvariantLogpAscendOp if kind == "bi" else FusedLogpAscendOp
+    op = object.__new__(cls)
+    _LogpRunTracking.__init__(op)
+    return op
+
+
+@pytest.mark.parametrize("kind", ["bi", "fused"])
+@pytest.mark.parametrize("dtype", [torch.bool, torch.float32, torch.complex64])
+def test_reject_non_integer_before_mask_or_cast(kind, dtype):
+    op = _cpu_fallback(kind)
+    x = torch.ones(2, 3)
+    labels = torch.zeros(2, dtype=dtype)
+    mask = torch.zeros(2, dtype=torch.bool)
+    with pytest.raises(TypeError, match="integer dtype"):
+        op(x, labels, mask=mask)
+    if kind == "bi":
+        with pytest.raises(TypeError, match="integer dtype"):
+            op.forward_with_lse(x, labels)
+        with pytest.raises(TypeError, match="integer dtype"):
+            op.backward_chunked(x, labels, torch.ones(2))
+
+
+@pytest.mark.parametrize("kind", ["bi", "fused"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("all_ignored", [False, True])
+def test_fallback_nonfinite_isolation_and_diagnostic_lse(kind, dtype, all_ignored):
+    op = _cpu_fallback(kind)
+    x = _cpu_logits((5,), 17, dtype, seed=563)
+    x[1, 0], x[2], x[3, 0] = torch.nan, -torch.inf, torch.inf
+    x.requires_grad_()
+    ids = torch.tensor([0, -100, 3, 4, 16], dtype=torch.int32)
+    mask = torch.tensor([not all_ignored, True, False, False, False])
+    dy = torch.tensor([0.5, torch.nan, torch.inf, -torch.inf, torch.nan])
+    expected = torch.zeros_like(x)
+    if not all_ignored:
+        row = x.detach()[0].double().requires_grad_()
+        expected[0] = torch.autograd.grad(row.log_softmax(0)[0] * 0.5, row)[0].to(dtype)
+    results = []
+    for chunk in (None, 1, 2, 7):
+        y = op(x, ids, mask=mask, chunk_rows=chunk)
+        assert op.last_run["forward_kernel"] == "native_fallback"
+        dx = torch.autograd.grad(y, x, dy)[0]
+        assert torch.isfinite(y).all() and torch.isfinite(dx).all()
+        assert not y[0 if all_ignored else 1 :].count_nonzero()
+        assert not dx[0 if all_ignored else 1 :].count_nonzero()
+        atol, rtol = _tol(dtype, "gradient_accuracy")
+        torch.testing.assert_close(dx, expected, atol=atol, rtol=rtol)
+        if kind == "bi":
+            logp, lse = op.forward_with_lse(x, ids, mask=mask, chunk_rows=chunk)
+            _assert_bit_equal(y, logp, "native selected logp")
+            torch.testing.assert_close(lse, torch.logsumexp(x.float(), -1), equal_nan=True)
+            _assert_bit_equal(dx, torch.autograd.grad(logp, x, dy, retain_graph=True)[0], "VJP")
+            # A finite, inactive row still owns a differentiable vocab-domain LSE.
+            dlse = torch.autograd.grad(lse[4], x)[0]
+            torch.testing.assert_close(
+                dlse[4], x[4].float().softmax(0).to(dtype), atol=atol, rtol=rtol
+            )
+            assert not dlse[:4].count_nonzero()
+            direct = op.backward_chunked(x, ids, dy, mask=mask, lse=lse.detach(), chunk_rows=chunk)
+            torch.testing.assert_close(direct, expected, atol=atol, rtol=rtol)
+        if results:
+            _assert_bit_equal(results[0], y, "fallback chunk logp")
+            _assert_bit_equal(results[1], dx, "fallback chunk dLogits")
+        else:
+            results.extend([y, dx])
+
+
+def test_fallback_centering_and_interleaved_backward():
+    op = _cpu_fallback("bi")
+    x = torch.full((3, 2), 1e8, requires_grad=True)
+    ids = torch.tensor([0, 1, -100])
+    first, lse = op.forward_with_lse(x, ids, chunk_rows=2)
+    second = op(x[:1], ids[:1])
+    torch.testing.assert_close(first[:2], -torch.full((2,), 2.0).log())
+    torch.testing.assert_close(lse, torch.full_like(lse, 1e8))
+    first.sum().backward()
+    second.sum().backward()
+    torch.testing.assert_close(x.grad, torch.tensor([[1.0, -1.0], [-0.5, 0.5], [0.0, 0.0]]))
+    empty = x.detach()[:0].requires_grad_()
+    op(empty, ids[:0], chunk_rows=1).sum().backward()
+    assert empty.grad.shape == empty.shape
+
+
+@requires_ascend
+def test_noncurrent_device_and_cross_device_rejection():
+    from rl_engine import _C_npu
+
+    if torch.npu.device_count() < 2:
+        pytest.skip("requires two visible NPUs")
+    current = torch.npu.current_device()
+    other = (current + 1) % torch.npu.device_count()
+    device = torch.device("npu", other)
+    x = torch.zeros(3, 4097, device=device)
+    ids = torch.tensor([0, 4096, -100], device=device, dtype=torch.int32)
+    dy = torch.ones(3, device=device)
+    out = torch.empty_like(x)
+    assert torch.npu.current_device() == current
+    y, lse = _C_npu.batch_invariant_logp_ascend(x, ids, -100)
+    fused, saved = _C_npu.fused_logp_ascend_with_lse(x, ids)
+    _assert_bit_equal(y, fused, "non-current device forward")
+    _assert_bit_equal(lse, saved, "non-current device LSE")
+    _C_npu.logprob_backward_ascend(x, ids, lse, dy, -100, True, out)
+    expected = torch.zeros_like(x.cpu())
+    expected[:2].fill_(-1 / 4097)
+    expected[0, 0] += 1
+    expected[1, -1] += 1
+    torch.testing.assert_close(out.cpu(), expected, atol=1e-5, rtol=0)
+    assert torch.npu.current_device() == current
+    local = torch.device("npu", current)
+    for fn in (
+        _C_npu.fused_logp_ascend,
+        lambda a, b: _C_npu.batch_invariant_logp_ascend(a, b, -100),
+    ):
+        with pytest.raises(RuntimeError, match="same NPU"):
+            fn(x, ids.to(local))
+        with pytest.raises(RuntimeError, match="integer dtype"):
+            fn(x, ids.float())
+    for index in (1, 2, 3, 6):
+        args = [x, ids, lse, dy, -100, True, out]
+        args[index] = args[index].to(local)
+        with pytest.raises(RuntimeError, match="same NPU"):
+            _C_npu.logprob_backward_ascend(*args)
+    assert torch.npu.current_device() == current
+
+
+def test_chunked_fallback_real_vocab():
+    x = _cpu_logits((7,), 151936, _FP32, seed=730).requires_grad_()
+    ids = torch.tensor([0, 4095, 4096, -100, 151935, 42, 42])
+    dy = _cpu_rand((7,), seed=731)
+    ref_y, ref_lse, ref_dx = _ref_fp64(x.detach(), ids, grad_cpu=dy)
+    y, lse = _cpu_fallback("bi").forward_with_lse(x, ids, chunk_rows=3)
+    (dx,) = torch.autograd.grad(y, x, dy)
+    for value, ref, label in [(y, ref_y, "logp"), (lse, ref_lse, "lse"), (dx, ref_dx, "dx")]:
+        _assert_contract(
+            value,
+            ref,
+            dtype=_FP32,
+            label=label,
+            judgment="gradient_accuracy" if label == "dx" else "forward_accuracy",
+        )
+
+
+@requires_ascend
+@pytest.mark.parametrize("dtype", [torch.float16, _BF16, _FP32])
+@pytest.mark.parametrize("width", [1, 7, 15, 17, 4095, 4097])
+def test_backward_tail_stays_inside_output(dtype, width):
+    from rl_engine import _C_npu
+
+    x = _cpu_logits((3,), width, dtype, seed=732)
+    t = torch.tensor([0, -100, width - 1])
+    dy = torch.tensor([1.0, 2.0, -0.5])
+    _, _, ref = _ref_fp64(x, t, grad_cpu=dy)
+    logits, ids = x.to("npu"), t.to("npu")
+    _, lse = _C_npu.fused_logp_ascend_with_lse(logits, ids)
+    storage = torch.full((x.numel() + 32,), 123, device="npu", dtype=dtype)
+    out = storage[16:-16].view_as(logits)
+    _C_npu.logprob_backward_ascend(logits, ids, lse, dy.to("npu"), -100, True, out)
+    result = storage.cpu()
+    assert (result[:16] == 123).all() and (result[-16:] == 123).all()
+    torch.testing.assert_close(
+        result[16:-16].view_as(x), ref.to(dtype), atol=1e-5, rtol=2 * torch.finfo(dtype).eps
+    )

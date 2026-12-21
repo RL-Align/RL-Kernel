@@ -171,7 +171,7 @@ reproduced by `benchmarks/operators/logprob/benchmark_batch_invariant_logp.py --
 | `logits` | `[N, V]` / `[B, T, V]` / `[*lead, V]` | fp32 / fp16 / bf16 | Differentiable input; last dimension is vocab. |
 | `target_ids` | `[N]` / `[B, T]` / `[*lead]` | int | Same leading shape as `logits`; non-ignored values in `[0, V)`. |
 | `ignore_index` | scalar int | Python int | Default `-100`. Ignored rows output zero and receive zero gradient. |
-| `mask` | `[*lead]` | `torch.bool` | Optional Ascend extension. Same shape/device as `target_ids`; broadcast masks are rejected. Inactive rows are the authority and may hold arbitrary targets; they output exact `0` and receive exact zero gradient. Active rows must not equal `ignore_index` (checked with `validate=True`; with `validate=False` any row whose target equals `ignore_index` is still treated as ignored by the kernel sentinel) and must lie in `[0, V)`. |
+| `mask` | `[*lead]` | `torch.bool` | Optional Ascend extension. Same shape as `target_ids`, on the logits device; broadcast masks are rejected. Inactive rows are the authority and may hold arbitrary targets; they output exact `0` and receive exact zero gradient. Active rows must not equal `ignore_index` (checked with `validate=True`; with `validate=False` any row whose target equals `ignore_index` is still treated as ignored by the kernel sentinel) and must lie in `[0, V)`. |
 | `chunk_rows` | scalar int or `None` | Python int | Optional Ascend extension. Splits rows into ascending chunks for forward/backward; `None` uses one full launch. Each row keeps its fixed vocab tile sequence, so full and chunked results are bitwise identical. |
 | Output | `[N]` / `[B, T]` / `[*lead]` | float32 | Selected log-probability per row. |
 
@@ -360,6 +360,19 @@ assert out[0, 0].item() == 0.0
 
 out.sum().backward()
 ```
+
+## Ascend input and device checks
+
+Use integer target IDs. Both wrappers reject boolean, floating-point and
+complex IDs before masking or conversion. The wrappers accept CPU IDs and
+move them to the logits device. Direct extension calls require inputs and
+any supplied output buffer on the same NPU. Each call selects the logits
+device and restores the caller's device on return.
+
+Unsupported NPU dtypes raise in strict mode. Otherwise the wrapper records
+the native fallback and respects `chunk_rows`. Inactive rows with non-finite
+logits contribute zero to the selected log probability and its gradient.
+The diagnostic LSE still reports the original row's normalizer.
 
 ## Tests
 

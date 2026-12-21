@@ -8,6 +8,7 @@ from typing import Any, Optional
 import torch
 
 from rl_engine.backends.ascend.logprob.batch_invariant_logp import (
+    _check_fallback,
     _chunk_count,
     _forward_run_record,
     _LogpRunTracking,
@@ -226,10 +227,15 @@ class FusedLogpAscendOp(_LogpRunTracking):
         record = self._start_run()
         rows = effective_target.numel()
         if not self._ascend_supported(logits):
-            record.update(
-                forward_kernel="native_fallback", forward_rows=rows, forward_dtype=str(logits.dtype)
-            )
-            return self._fallback(logits, effective_target, fp32)
+            _check_fallback(logits)
+            record.update(_forward_run_record(rows, chunk_rows, logits.dtype, "native_fallback"))
+            if chunk_rows is None or chunk_rows >= rows:
+                return self._fallback(logits, effective_target, fp32)
+            blocks = logits.view(rows, -1).split(chunk_rows)
+            labels = effective_target.split(chunk_rows)
+            return torch.cat(
+                [self._fallback(x, t, fp32) for x, t in zip(blocks, labels, strict=True)]
+            ).reshape(logits.shape[:-1])
 
         train = torch.is_grad_enabled() and logits.requires_grad
         kernel = "fused_logp_ascend_with_lse" if train else "fused_logp_ascend"

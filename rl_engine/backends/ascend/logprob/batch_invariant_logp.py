@@ -8,6 +8,7 @@ from typing import Any, Optional
 
 import torch
 
+from rl_engine.runtime.policy import strict_contract_enabled
 from rl_engine.utils.logger import logger
 
 _C_npu: Any = None
@@ -37,6 +38,38 @@ def _fallback_op():
     from rl_engine.reference.logprob.batch_invariant_logp import NativeBatchInvariantLogpOp
 
     return NativeBatchInvariantLogpOp()
+
+
+def _check_fallback(logits):
+    if logits.device.type == "npu" and strict_contract_enabled():
+        raise RuntimeError(f"strict Ascend logprob does not support {logits.dtype}")
+
+
+def _native_with_lse(logits, target, ignore_index, chunk_rows):
+    """Isolate inactive non-finite rows while preserving their diagnostic LSE."""
+    _check_fallback(logits)
+    op = _fallback_op()
+    x = logits.reshape(-1, logits.size(-1))
+    step = chunk_rows or max(1, len(target))
+    outputs, statistics = [], []
+    for block, labels in zip(x.split(step), target.split(step), strict=True):
+        active = labels != ignore_index
+        # Center before the native subtraction, including at offsets such as
+        # 1e8 where adding log(sum_exp) to the maximum loses all low bits.
+        offset = block.detach().amax(-1).float()
+        unsafe = ~active & ~torch.isfinite(offset)
+        center = offset.masked_fill(unsafe, 0)
+        safe = block.masked_fill(unsafe[:, None], 0).float() - center[:, None]
+        # The unchecked batch-invariant kernel uses selected=0 for a miss.
+        miss = active & ((labels < 0) | (labels >= x.size(1)))
+        logp, lse = op.forward_with_lse(
+            safe, labels.masked_fill(miss, ignore_index), ignore_index=ignore_index, validate=False
+        )
+        lse = torch.where(unsafe, offset, lse + center)
+        outputs.append(torch.where(miss, -lse, logp))
+        statistics.append(lse)
+    shape = logits.shape[:-1]
+    return torch.cat(outputs).reshape(shape), torch.cat(statistics).reshape(shape)
 
 
 def _batch_invariant_logp_backward(
@@ -178,6 +211,19 @@ def _prepare_target(
     hold ``ignore_index`` and (when ``validate=True``) must lie in ``[0, V)``.
     """
     vocab_size = logits.size(-1)
+    if target_ids.dtype not in (
+        torch.uint8,
+        torch.int8,
+        torch.int16,
+        torch.int32,
+        torch.int64,
+        torch.uint16,
+        torch.uint32,
+        torch.uint64,
+    ):
+        raise TypeError("target_ids must have an integer dtype")
+    if target_ids.device.type != "cpu" and target_ids.device != logits.device:
+        raise ValueError("target_ids must be on CPU or the logits device")
     if target_ids.device == logits.device and target_ids.dtype is torch.long:
         target_1d = target_ids.reshape(-1)
     else:
@@ -466,16 +512,13 @@ class BatchInvariantLogpAscendOp(_LogpRunTracking):
             self._start_run().update(
                 {
                     "forward_kernel": "native_fallback",
+                    "forward_chunk_rows": chunk_rows,
+                    "forward_chunks": _chunk_count(effective_target.numel(), chunk_rows),
                     "forward_rows": logits.numel() // logits.size(-1),
                     "forward_dtype": str(logits.dtype),
                 }
             )
-            return _fallback_op()(
-                logits,
-                effective_target.reshape(target_ids.shape),
-                ignore_index=ignore_index,
-                validate=False,
-            )
+            return _native_with_lse(logits, effective_target, ignore_index, chunk_rows)[0]
 
         logits = logits.contiguous()
         if not torch.is_grad_enabled() or not logits.requires_grad:
@@ -513,15 +556,12 @@ class BatchInvariantLogpAscendOp(_LogpRunTracking):
         vocab_size = logits.size(-1)
 
         if not _ascend_supported(logits):
-            logp, lse = _fallback_op().forward_with_lse(
-                logits,
-                effective_target.reshape(target_ids.shape),
-                ignore_index=ignore_index,
-                validate=False,
-            )
+            logp, lse = _native_with_lse(logits, effective_target, ignore_index, chunk_rows)
             self._start_run().update(
                 {
                     "forward_kernel": "native_fallback",
+                    "forward_chunk_rows": chunk_rows,
+                    "forward_chunks": _chunk_count(effective_target.numel(), chunk_rows),
                     "forward_rows": int(logits.numel() // vocab_size),
                     "forward_dtype": str(logits.dtype),
                 }
@@ -566,6 +606,12 @@ class BatchInvariantLogpAscendOp(_LogpRunTracking):
                 f"lse shape {tuple(lse.shape)} must match target_ids shape "
                 f"{tuple(target_ids.shape)}"
             )
+        for name, value in (("grad_logp", grad_logp), ("lse", lse)):
+            if value is not None:
+                if value.device != logits.device:
+                    raise ValueError(f"{name} must be on the logits device")
+                if not value.is_floating_point():
+                    raise TypeError(f"{name} must have a floating-point dtype")
         effective_target = _prepare_target(logits, target_ids, ignore_index, mask, validate)
         lead_shape = logits.shape[:-1]
         vocab_size = logits.size(-1)
@@ -576,6 +622,8 @@ class BatchInvariantLogpAscendOp(_LogpRunTracking):
             or (lse is not None and lse.requires_grad)
         )
 
+        if not _ascend_supported(logits):
+            _check_fallback(logits)
         if needs_grad or not _ascend_supported(logits):
             logits_2d = logits.reshape(-1, vocab_size)
             grad_flat = grad_logp.reshape(-1).to(device=logits.device, dtype=torch.float32)
@@ -586,9 +634,23 @@ class BatchInvariantLogpAscendOp(_LogpRunTracking):
                         logits_2d.contiguous(), target_flat, ignore_index, chunk_rows
                     )
             saved = None if lse is None else lse.reshape(-1).to(logits.device, torch.float32)
-            grad_logits = _torch_logp_backward(
-                logits_2d, target_flat, saved, grad_flat, int(ignore_index), False
-            )
+            step = chunk_rows or max(1, len(target_flat))
+            if step >= len(target_flat):
+                grad_logits = _torch_logp_backward(
+                    logits_2d, target_flat, saved, grad_flat, int(ignore_index), False
+                )
+            else:
+                grad_logits = torch.empty_like(logits_2d, memory_format=torch.contiguous_format)
+                for start in range(0, len(target_flat), step):
+                    rows = slice(start, start + step)
+                    grad_logits[rows] = _torch_logp_backward(
+                        logits_2d[rows],
+                        target_flat[rows],
+                        None if saved is None else saved[rows],
+                        grad_flat[rows],
+                        int(ignore_index),
+                        False,
+                    )
             self._start_run().update(
                 _backward_run_record(
                     "torch_autograd_recompute" if needs_grad else "native_fallback",
@@ -596,7 +658,6 @@ class BatchInvariantLogpAscendOp(_LogpRunTracking):
                     chunk_rows,
                     logits.dtype,
                     False,
-                    chunks=1,
                 )
             )
             return grad_logits.reshape(lead_shape + (vocab_size,))
