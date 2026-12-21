@@ -1746,14 +1746,18 @@ one typed evidence model instead of path-specific interpretation:
   `register_scalar_backend_alias`, `validate_scalar_backend_aliases`,
   `scalar_backend_alias_value`) on both raw and auxiliary/serialized paths, rejecting blank
   values and cross-alias conflicts regardless of insertion order, hashing, or source prefix.
+  Raw adapters validate the normalized union of raw and caller auxiliary scalar backend
+  aliases before flattening, so conflicts split across sources cannot be erased by a
+  hash-triggering raw subtree.
 - Descriptor evidence is modeled as typed `(scope, field, value)` occurrences
   (`_DescriptorEvidenceEntry`/`_descriptor_conflicts`). Same-scope field aliases must agree
   before QSA-prefix exemption and hashing (`Backend_ID` vs `backend_id`,
   `semantic_op` vs `semantic.op`); conflicting aliases reject on both raw adapters and
   aux/serialized/aggregate paths, and a scope with an unresolved conflict forfeits QSA
   exemption. QSA-prefixed anchors remain lifted from hashed raw subtrees for post-hash
-  strict checks, while raw descriptor evidence is validated pre-hash so hashing cannot erase
-  a conflict. Independent descriptor scopes (sequence indices, ancestor paths, capability
+  strict checks, while raw descriptor evidence and the normalized union of raw and caller
+  auxiliary descriptor occurrences are validated pre-hash so hashing cannot erase a
+  conflict. Independent descriptor scopes (sequence indices, ancestor paths, capability
   vs execution) remain isolated.
 - Auxiliary integer evidence uses bounded decimal parsing (`parse_evidence_int`,
   max 64 digits). Oversized digit strings in split counts/sizes, topology/phase/PCP fields,
@@ -1764,8 +1768,8 @@ one typed evidence model instead of path-specific interpretation:
   without actual-plan evidence.
 - Convergence is tested parametrically across raw/aux/serialized/aggregate paths, nested
   vs dotted vs case encodings, insertion-order permutations, pre/post-hash variants, JSON
-  roundtrips, aggregation pre/post-merge checks, Python-equal alias types, and independent
-  descriptor scopes.
+  roundtrips, aggregation pre/post-merge checks, Python-equal alias types, independent
+  descriptor scopes, and conflicts split across raw and caller auxiliary sources.
 
 ### 2.9 Collective provenance (deferred from v1 PR)
 

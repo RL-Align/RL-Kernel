@@ -3804,6 +3804,8 @@ def _parse_aux_int(value: str, key: str) -> int:
     parsed = parse_evidence_int(value)
     if parsed is None:
         raise ValueError(f"auxiliary split evidence {key} must be an int")
+    if parsed <= 0 or parsed >= _SPLIT_BOUNDARY_INT_LIMIT:
+        raise ValueError(f"auxiliary split evidence {key} must be a positive int")
     return parsed
 
 
@@ -7389,15 +7391,22 @@ def _aux_descriptor_entries(
     return entries
 
 
-def _descriptor_conflicts(
+def _descriptor_conflict_groups(
     entries: Sequence[_DescriptorEvidenceEntry],
-) -> tuple[list[_EvidenceProblem], set[tuple[str, ...]]]:
+) -> dict[tuple[tuple[str, ...], str], list[_DescriptorEvidenceEntry]]:
     groups: dict[tuple[tuple[str, ...], str], list[_DescriptorEvidenceEntry]] = {}
     for entry in entries:
         if entry.field == "operator" and entry.scope in {(), ("execution",)}:
             # Scalar backend aliases are validated by the shared scalar-alias rule.
             continue
         groups.setdefault((entry.scope, entry.field), []).append(entry)
+    return groups
+
+
+def _descriptor_conflicts(
+    entries: Sequence[_DescriptorEvidenceEntry],
+) -> tuple[list[_EvidenceProblem], set[tuple[str, ...]]]:
+    groups = _descriptor_conflict_groups(entries)
     problems: list[_EvidenceProblem] = []
     conflict_scopes: set[tuple[str, ...]] = set()
     for (scope, field), group in sorted(groups.items(), key=lambda item: (item[0][0], item[0][1])):
@@ -7463,6 +7472,77 @@ def _validate_aux_descriptor_evidence(
                     "malformed semantic evidence auxiliary path",
                 )
                 break
+
+
+def _validate_cross_source_evidence_conflicts(
+    provenance: Mapping[str, Any],
+    auxiliary_evidence: Mapping[str, str],
+) -> None:
+    """Reject raw/caller-aux conflicts before flattening can hash raw evidence.
+
+    Flattening replaces nested raw mappings (including mappings carrying opaque
+    metadata such as ``meta.note``) with opaque hashes. Descriptor and scalar
+    backend alias conflicts split across raw and caller auxiliary evidence must
+    be checked against their normalized union before that lossy conversion.
+    """
+    raw_descriptor_entries = _raw_descriptor_entries(provenance)
+    aux_descriptor_entries = _aux_descriptor_entries(auxiliary_evidence)
+    raw_groups = _descriptor_conflict_groups(raw_descriptor_entries)
+    aux_groups = _descriptor_conflict_groups(aux_descriptor_entries)
+    for scope_field in sorted(
+        set(raw_groups) & set(aux_groups), key=lambda item: (item[0], item[1])
+    ):
+        scope, field = scope_field
+        raw_entries = raw_groups[scope_field]
+        aux_entries = aux_groups[scope_field]
+        raw_values = {entry.value for entry in raw_entries}
+        aux_values = {entry.value for entry in aux_entries}
+        if any(raw_value != aux_value for raw_value in raw_values for aux_value in aux_values):
+            values = sorted(raw_values | aux_values)
+            raise ValueError(
+                f"conflicting {field} aliases in descriptor scope "
+                f"{'.'.join(scope) or '<root>'}: {', '.join(values)}"
+            )
+
+    raw_scalar: dict[str, list[tuple[str, str]]] = {}
+    for path, raw in iter_normalized_mapping_entries(provenance):
+        key = ".".join(path)
+        if has_malformed_field_segments(key):
+            continue
+        register_scalar_backend_alias(
+            raw_scalar,
+            segments=path,
+            raw_value=raw,
+            key_label=key,
+        )
+    aux_scalar: dict[str, list[tuple[str, str]]] = {}
+    for aux_key in sorted(auxiliary_evidence):
+        if has_malformed_field_segments(aux_key):
+            continue
+        relative = _strip_aux_source_prefix(normalize_field_segments(aux_key))
+        try:
+            register_scalar_backend_alias(
+                aux_scalar,
+                segments=relative,
+                raw_value=auxiliary_evidence[aux_key],
+                key_label=aux_key,
+            )
+        except ValueError:
+            # Invalid auxiliary alias values are reported by strict validation.
+            continue
+    raw_scalar_values = {value for occurrences in raw_scalar.values() for _, value in occurrences}
+    aux_scalar_values = {value for occurrences in aux_scalar.values() for _, value in occurrences}
+    if (
+        raw_scalar_values
+        and aux_scalar_values
+        and any(
+            raw_value != aux_value
+            for raw_value in raw_scalar_values
+            for aux_value in aux_scalar_values
+        )
+    ):
+        values = ", ".join(sorted(raw_scalar_values | aux_scalar_values))
+        raise ValueError(f"conflicting scalar actual backend evidence: {values}")
 
 
 def _qsa_prefixed_scopes(
@@ -8660,6 +8740,8 @@ def operator_backend_from_dispatch_provenance(
         raise ValueError("fallback requires at least one fallback reason")
     resolved_target = _extract_dispatch_target(prov, target)
     phase_aux = _extract_phase_attestation(prov, phase_scope=phase_scope)
+    extra_aux = _normalize_aux_optional(auxiliary_evidence)
+    _validate_cross_source_evidence_conflicts(prov, extra_aux)
     flat = flatten_provenance(prov, source=source, prefix=source)
     _strip_validated_split_plan_flat(flat, prefix=source, plans=source_split_plans)
     _merge_nested_topology_aux(flat, prov, prefix_parts=(source,))
@@ -8684,7 +8766,6 @@ def operator_backend_from_dispatch_provenance(
         or _is_standard_attention_id(schedule_id)
         or _is_standard_attention_id(requested)
     )
-    extra_aux = _normalize_aux_optional(auxiliary_evidence)
     standard = standard or _aux_has_standard_attention({**base_aux, **extra_aux})
     _apply_readback_domain(
         base_aux,
@@ -8888,6 +8969,8 @@ def operator_backend_from_operator_readback(
         reference_fields=(),
         source_flags=_extract_provenance_flags(prov),
     )
+    extra_aux = _normalize_aux_optional(auxiliary_evidence)
+    _validate_cross_source_evidence_conflicts(prov, extra_aux)
     flat = flatten_provenance(
         prov, source="operator_readback", prefix="operator_readback.provenance"
     )
@@ -8931,7 +9014,6 @@ def operator_backend_from_operator_readback(
         or _is_standard_attention_id(schedule_id)
         or _is_standard_attention_id(requested_backend)
     )
-    extra_aux = _normalize_aux_optional(auxiliary_evidence)
     standard = standard or _aux_has_standard_attention({**base_aux, **extra_aux})
     _apply_readback_domain(
         base_aux,

@@ -11427,3 +11427,313 @@ def test_review7_python_equal_alias_types_and_split_evidence_convergence(
         readback_kwargs=readback_kwargs,
         make_readback=make_readback,
     )
+
+
+def test_review8_p1_cross_source_conflicts_reject_before_hash_and_across_paths(
+    fixture_catalog, fixture_prov
+):
+    # QSA descriptor conflict split across raw provenance and caller aux must
+    # reject before hashing can erase either side.
+    qsa_key = "qsa.attention.decode@phase=decode"
+    qsa_base = fixture_prov.operators[qsa_key]
+    qsa_payload = {
+        "requested_backend": "auto",
+        "actual_backend": qsa_base.actual_backend,
+        "platform": "cuda",
+        "fallback": False,
+        "attention_phase": "decode",
+        "capability": {
+            "backend_id": qsa_base.actual_backend,
+            "implementation_kind": "production",
+        },
+        "contract": {},
+    }
+    required_aux = _qsa_aux("qsa.attention.decode", include_generated=False)
+    qsa_common = dict(
+        role="qsa.attention.decode",
+        layer_scope="qsa_layers",
+        phase_scope="phase:decode",
+        platform="cuda",
+        kernel_id=qsa_base.kernel_id,
+        schedule_id=qsa_base.schedule_id,
+        accumulator_dtype="float32",
+        split_policy=_disabled_split(),
+        production_ready=True,
+        reference_only=False,
+        readback_domain="qwen4_qsa",
+        source_producer="qwen4_qsa_runtime",
+    )
+    qsa_readback_base = dict(requested_backend=qsa_base.actual_backend, **qsa_common)
+
+    def make_qsa_readback(prov):
+        return SimpleNamespace(
+            framework="vime",
+            target="training",
+            module="m",
+            case_id="c",
+            implementation="rl_kernel",
+            backend_id=qsa_base.actual_backend,
+            call_count=1,
+            execution_mode="eager",
+            provenance=prov,
+        )
+
+    def qsa_payload_without_requested(payload):
+        return {k: v for k, v in payload.items() if k != "requested_backend"}
+
+    def qsa_adapters(raw_extra, caller_aux):
+        payload = {**qsa_payload, **raw_extra}
+        auxiliary_evidence = {**required_aux, **caller_aux}
+        return (
+            lambda: q4.operator_backend_from_dispatch_provenance(
+                payload,
+                **{
+                    **qsa_common,
+                    "provenance_source": "megatron",
+                    "auxiliary_evidence": auxiliary_evidence,
+                },
+            ),
+            lambda: q4.operator_backend_from_operator_readback(
+                make_qsa_readback(qsa_payload_without_requested(payload)),
+                **{**qsa_readback_base, "auxiliary_evidence": auxiliary_evidence},
+            ),
+        )
+
+    raw_descriptor_conflicts = (
+        {"execution": {"operator": {"backend_id": "other.v1"}}},
+        {"execution": {"operator": {"backend_id": "other.v1", "meta.note": 1}}},
+        {"Execution": {"Operator": {"Backend_ID": "other.v1", "meta.note": 1}}},
+        {"execution.operator": {"backend_id": "other.v1", "meta.note": 1}},
+    )
+    caller_descriptor_conflicts = (
+        {
+            "megatron.execution.operator.Backend_ID": "qwen4.qsa.attention",
+            "megatron.execution.operator.semantic_op": "attention",
+        },
+        {
+            "megatron.execution.operator.backend_id": "qwen4.qsa.attention",
+            "megatron.execution.operator.semantic.op": "attention",
+        },
+    )
+    for raw_extra in raw_descriptor_conflicts:
+        for caller_aux in caller_descriptor_conflicts:
+            for adapter in qsa_adapters(raw_extra, caller_aux):
+                with pytest.raises(ValueError, match="conflicting backend_id"):
+                    adapter()
+
+    # Reverse split: raw carries the QSA descriptor inside a hashed subtree and
+    # caller aux provides the conflicting value.
+    for adapter in qsa_adapters(
+        {"execution": {"operator": {"backend_id": "qwen4.qsa.attention", "meta.note": 1}}},
+        {"megatron.execution.operator.Backend_ID": "other.v1"},
+    ):
+        with pytest.raises(ValueError, match="conflicting backend_id"):
+            adapter()
+
+    # Consistent cross-source descriptor aliases remain accepted across hash
+    # boundaries, serialization, and strict validation.
+    consistent_qsa = {
+        "execution": {
+            "operator": {
+                "backend_id": "qwen4.qsa.attention",
+                "semantic_op": "attention",
+                "meta.note": 1,
+            }
+        }
+    }
+    consistent_qsa_aux = {
+        "megatron.execution.operator.Backend_ID": "qwen4.qsa.attention",
+        "megatron.execution.operator.semantic_op": "attention",
+    }
+    for adapter in qsa_adapters(consistent_qsa, consistent_qsa_aux):
+        record = adapter()
+        verdict = _review7_strict_entry(
+            fixture_prov, record.entry, role="qsa.attention.decode", key=qsa_key
+        )
+        assert verdict.passed, verdict.issues
+        serialized = q4.Qwen4RuntimeProvenance.from_json(
+            _set_entry(fixture_prov, qsa_key, record.entry).to_json()
+        )
+        assert q4.validate_qwen4_runtime_provenance(serialized, allow_metadata_only=True).passed
+
+    # Cross-source descriptor conflict in a serialized entry and aggregate entry
+    # remains a strict/aggregation failure.
+    qsa_conflict_entry = replace(
+        qsa_base,
+        auxiliary_evidence={
+            **qsa_base.auxiliary_evidence,
+            **required_aux,
+            "megatron.execution.operator.backend_id": "other.v1",
+            "megatron.execution.operator.Backend_ID": "qwen4.qsa.attention",
+            "megatron.execution.operator.semantic_op": "attention",
+        },
+    )
+    qsa_verdict = _review7_strict_entry(
+        fixture_prov, qsa_conflict_entry, role="qsa.attention.decode", key=qsa_key
+    )
+    assert not qsa_verdict.passed
+    assert q4.OPERATOR_POLICY_INVALID in _codes(qsa_verdict)
+    qsa_serialized = q4.Qwen4RuntimeProvenance.from_json(
+        _set_entry(fixture_prov, qsa_key, qsa_conflict_entry).to_json()
+    )
+    qsa_serialized_verdict = q4.validate_qwen4_runtime_provenance(
+        qsa_serialized, allow_metadata_only=True
+    )
+    assert q4.OPERATOR_POLICY_INVALID in _codes(qsa_serialized_verdict)
+
+    base, base_payload, dispatch_kwargs, readback_kwargs, make_readback = _review5_gemm_bundle(
+        fixture_prov
+    )
+    readback_payload = {k: v for k, v in base_payload.items() if k != "requested_backend"}
+
+    def gemm_adapters(raw_extra, caller_aux):
+        payload = {**base_payload, **raw_extra}
+        return (
+            lambda: q4.operator_backend_from_dispatch_provenance(
+                payload, **{**dispatch_kwargs, "auxiliary_evidence": caller_aux}
+            ),
+            lambda: q4.operator_backend_from_operator_readback(
+                make_readback(
+                    {
+                        **readback_payload,
+                        **{k: v for k, v in raw_extra.items() if k != "requested_backend"},
+                    }
+                ),
+                **{**readback_kwargs, "auxiliary_evidence": caller_aux},
+            ),
+        )
+
+    scalar_conflict_cases = (
+        (
+            {"execution": {"operator": base.actual_backend}},
+            {"megatron.operator": "torch.reference"},
+        ),
+        (
+            {"execution": {"operator": base.actual_backend, "meta.note": 1}},
+            {"megatron.operator": "torch.reference"},
+        ),
+        (
+            {"execution": {"operator": "torch.reference", "meta.note": 1}},
+            {"megatron.operator": base.actual_backend},
+        ),
+        (
+            {"execution": {"operator": base.actual_backend, "meta.note": 1}},
+            {"megatron.execution.operator": "torch.reference"},
+        ),
+        (
+            {"Execution": {"Operator": base.actual_backend, "meta.note": 1}},
+            {"vime.operator": "torch.reference"},
+        ),
+        (
+            {"operator": base.actual_backend},
+            {"megatron.execution.operator": "torch.reference"},
+        ),
+    )
+    for raw_extra, caller_aux in scalar_conflict_cases:
+        for adapter in gemm_adapters(raw_extra, caller_aux):
+            with pytest.raises(ValueError, match="conflicting scalar actual backend evidence"):
+                adapter()
+
+    # Matching scalar backend aliases across raw and caller aux stay valid;
+    # conflicting aliases reject on strict, serialized, and aggregate paths.
+    for raw_extra, caller_aux in (
+        (
+            {"execution": {"operator": base.actual_backend, "meta.note": 1}},
+            {"megatron.operator": base.actual_backend},
+        ),
+        (
+            {"operator": base.actual_backend},
+            {"megatron.execution.operator": base.actual_backend},
+        ),
+    ):
+        for adapter in gemm_adapters(raw_extra, caller_aux):
+            _review7_assert_four_path_accept(fixture_prov, adapter().entry)
+
+    scalar_conflict_entry = replace(
+        base,
+        auxiliary_evidence={
+            **base.auxiliary_evidence,
+            "megatron.execution.operator": base.actual_backend,
+            "megatron.operator": "torch.reference",
+        },
+    )
+    scalar_verdict = _review7_strict_entry(fixture_prov, scalar_conflict_entry)
+    assert not scalar_verdict.passed
+    assert q4.OPERATOR_POLICY_INVALID in _codes(scalar_verdict)
+    scalar_serialized = q4.Qwen4RuntimeProvenance.from_json(
+        _set_entry(fixture_prov, "gemm", scalar_conflict_entry).to_json()
+    )
+    scalar_serialized_verdict = q4.validate_qwen4_runtime_provenance(
+        scalar_serialized, allow_metadata_only=True
+    )
+    assert q4.OPERATOR_POLICY_INVALID in _codes(scalar_serialized_verdict)
+    with pytest.raises(ValueError, match=q4.OPERATOR_POLICY_INVALID):
+        q4.aggregate_role_readbacks(
+            "gemm", {"gemm": scalar_conflict_entry}, observed_phases=("decode",)
+        )
+
+    descriptor_conflict_entry = replace(
+        base,
+        auxiliary_evidence={
+            **base.auxiliary_evidence,
+            "megatron.execution.operator.backend_id": "other.v1",
+            "megatron.execution.operator.Backend_ID": base.actual_backend,
+        },
+    )
+    descriptor_verdict = _review7_strict_entry(fixture_prov, descriptor_conflict_entry)
+    assert not descriptor_verdict.passed
+    assert q4.OPERATOR_POLICY_INVALID in _codes(descriptor_verdict)
+    descriptor_serialized = q4.Qwen4RuntimeProvenance.from_json(
+        _set_entry(fixture_prov, "gemm", descriptor_conflict_entry).to_json()
+    )
+    descriptor_serialized_verdict = q4.validate_qwen4_runtime_provenance(
+        descriptor_serialized, allow_metadata_only=True
+    )
+    assert q4.OPERATOR_POLICY_INVALID in _codes(descriptor_serialized_verdict)
+    with pytest.raises(ValueError, match=q4.OPERATOR_POLICY_INVALID):
+        q4.aggregate_role_readbacks(
+            "gemm", {"gemm": descriptor_conflict_entry}, observed_phases=("decode",)
+        )
+
+
+def test_review8_p2_requested_only_split_size_requires_positive_integer(
+    fixture_catalog, fixture_prov
+):
+    base, base_payload, dispatch_kwargs, readback_kwargs, make_readback = _review5_gemm_bundle(
+        fixture_prov
+    )
+
+    for aux_key in (
+        "vllm.requested_split_kv_size",
+        "vllm.split_kv.requested_split_kv_size",
+        "VLLM.Split_KV.Requested_Split_KV_Size",
+    ):
+        for size in ("0", "-1"):
+            _review7_assert_four_path_reject(
+                fixture_prov,
+                base,
+                {aux_key: size},
+                q4.OPERATOR_SPLIT_MISMATCH,
+                base_payload=base_payload,
+                dispatch_kwargs=dispatch_kwargs,
+                readback_kwargs=readback_kwargs,
+                make_readback=make_readback,
+            )
+
+    for raw_key in ("requested_split_kv_size", "split_kv.requested_split_kv_size"):
+        for size in (0, -1):
+            payload = {**base_payload, raw_key: size}
+            with pytest.raises(ValueError, match="positive int"):
+                q4.operator_backend_from_dispatch_provenance(payload, **dispatch_kwargs)
+            with pytest.raises(ValueError, match="positive int"):
+                q4.operator_backend_from_operator_readback(
+                    make_readback({k: v for k, v in payload.items() if k != "requested_backend"}),
+                    **readback_kwargs,
+                )
+
+    for aux_extra in (
+        {"vllm.requested_split_kv_size": "2"},
+        {"vllm.split_kv.requested_split_kv_size": "8"},
+    ):
+        good_entry = replace(base, auxiliary_evidence={**base.auxiliary_evidence, **aux_extra})
+        _review7_assert_four_path_accept(fixture_prov, good_entry)
