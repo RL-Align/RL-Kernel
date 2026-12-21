@@ -51,6 +51,8 @@ class _SelectedLogpFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, hidden, weight, target, real_vocab_size):
         hidden_2d = hidden.reshape(-1, hidden.size(-1)).contiguous()
+        # The backward GEMMs need a contiguous weight; callers may pass a view.
+        weight = weight.contiguous()
         target_1d = target.reshape(-1).to(device=hidden.device, dtype=torch.long).contiguous()
         with torch.no_grad():
             logp, lse = sm90_deterministic_linear_logp(
@@ -183,7 +185,9 @@ def compare_selected_logp(trainer: SelectedLogp, rollout: SelectedLogp) -> dict[
     if trainer.logp.data_ptr() == rollout.logp.data_ptr():
         raise ValueError("trainer and rollout logp share storage; not an independent recompute")
     for key in ("backend_id", "contract_version", "logp_kind", "vocab_size", "real_vocab_size"):
-        if trainer.provenance.get(key) != rollout.provenance.get(key):
+        if key not in trainer.provenance or key not in rollout.provenance:
+            raise ValueError(f"trainer and rollout provenance must both record {key}")
+        if trainer.provenance[key] != rollout.provenance[key]:
             raise ValueError(f"trainer and rollout disagree on {key}")
     if trainer.logp.shape != rollout.logp.shape:
         raise ValueError(
@@ -193,9 +197,9 @@ def compare_selected_logp(trainer: SelectedLogp, rollout: SelectedLogp) -> dict[
     tokens = int(trainer.logp.numel())
     if not (bool(torch.isfinite(trainer.logp).all()) and bool(torch.isfinite(rollout.logp).all())):
         raise ValueError("non-finite selected logp")
-    mismatched = int(
-        (trainer.logp.view(torch.int32) != rollout.logp.view(torch.int32)).sum().item()
-    )
+    trainer_bits = trainer.logp.contiguous().view(torch.int32)
+    rollout_bits = rollout.logp.contiguous().view(torch.int32)
+    mismatched = int((trainer_bits != rollout_bits).sum().item())
     diff = (trainer.logp.double() - rollout.logp.double()).abs()
     return {
         "tokens": tokens,

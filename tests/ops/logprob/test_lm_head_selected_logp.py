@@ -287,6 +287,40 @@ def test_comparison_counts_bit_mismatches_and_rejects_invalid_results():
         )
 
 
+def test_comparison_takes_strided_values_and_rejects_missing_provenance():
+    values = torch.tensor([[-9.0, -1.5, -2.25], [-9.0, -0.125, -3.0]])
+    strided = values[:, 1:]
+    assert not strided.is_contiguous()
+    stats = compare_selected_logp(
+        _fake(strided, recompute=True), _fake(strided.clone(), recompute=False)
+    )
+    assert stats["tokens"] == 4 and stats["mismatched"] == 0
+
+    trainer = _fake(strided.clone(), recompute=True)
+    rollout = _fake(strided.clone(), recompute=False)
+    del trainer.provenance["backend_id"], rollout.provenance["backend_id"]
+    with pytest.raises(ValueError, match="backend_id"):
+        compare_selected_logp(trainer, rollout)
+
+
+@requires_kernel
+def test_backward_accepts_a_non_contiguous_weight_view(head):
+    rows = 4096
+    weight = torch.cat([head[:rows], head[:rows, :1]], dim=1)[:, :HIDDEN]
+    assert not weight.is_contiguous()
+    hidden, target = _hidden(16, 23), torch.arange(16, device="cuda")
+
+    def run(w):
+        h = hidden.clone().requires_grad_(True)
+        w = w.detach().requires_grad_(True)
+        out = lm_head_selected_logp(h, w, target, independent_recompute=True)
+        out.logp.sum().backward()
+        return out.logp.detach(), h.grad.detach(), w.grad.detach()
+
+    for actual, expected in zip(run(weight), run(weight.contiguous())):
+        assert _bytes_equal(actual, expected)
+
+
 def test_the_recompute_flag_is_explicit_and_boolean():
     with pytest.raises(TypeError, match="explicit bool"):
         lm_head_selected_logp(  # type: ignore[call-arg]

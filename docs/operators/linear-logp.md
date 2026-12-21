@@ -168,8 +168,12 @@ reduction; the split count is a function of the vocabulary size only). It return
 - Backward: the logits are recomputed row by row with the same kernel, `dlogits` is formed
   element-wise in FP32 and rounded once to BF16, and `dX` / `dW` are strict `det_gemm`
   products over the whole vocabulary, so `dX` rows are bitwise invariant to the row count
-  and position. `dW` sums over tokens and follows the token set. The generic
+  and position. `dW` sums over tokens in physical order, so it follows the token set and is
+  not invariant to reordering (RFC #954 section 4 item 17). The generic
   `sm90_deterministic_linear_logp` backward (FP32 cuBLAS) is unchanged for existing models.
+- Memory floor of the backward: `dlogits` is one full `[tokens, 248320]` BF16 buffer, about
+  0.5 MB per token (4 GB at 8192 tokens), on top of the weight, `dX`, `dW` and activations.
+  Only the FP32 logits are recomputed in chunks of 512 rows.
 - BF16 only; needs the strict `det_gemm` backend (a build with
   `KERNEL_ALIGN_DET_GEMM_SM90=1`, or Hopper with the cuBLASLt environment) and
   `KERNEL_ALIGN_FORCE_SM90=1`. Tests: `tests/ops/logprob/test_lm_head_selected_logp.py`.
