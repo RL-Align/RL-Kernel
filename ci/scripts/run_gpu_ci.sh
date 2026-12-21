@@ -5,13 +5,16 @@ set -uo pipefail
 PRIMARY_GPU_ID="${PRIMARY_GPU_ID:-${GPU_ID:-NVIDIA RTX A4000}}"
 PRIMARY_GPU_COUNT="${PRIMARY_GPU_COUNT:-${GPU_COUNT:-2}}"
 
-# TP=1
-FALLBACK_GPU_ID="${FALLBACK_GPU_ID:-NVIDIA A40}"
-FALLBACK_GPU_COUNT="${FALLBACK_GPU_COUNT:-1}"
-
 # Optional arch override; asserted against the pod's real cap in the remote build so a
 # cross-arch resource fallback cannot build mismatched SASS.
 TARGET_SM="${TARGET_SM:-}"
+
+# TP=1; architecture-targeted jobs supply their own same-SM fallback.
+FALLBACK_GPU_ID="${FALLBACK_GPU_ID:-}"
+FALLBACK_GPU_COUNT="${FALLBACK_GPU_COUNT:-1}"
+if [ -z "$TARGET_SM" ]; then
+  FALLBACK_GPU_ID="${FALLBACK_GPU_ID:-NVIDIA A40}"
+fi
 
 # Forwarded to the remote build; setup.py compiles the Hopper (sm90) kernels only when "1".
 KERNEL_ALIGN_FORCE_SM90="${KERNEL_ALIGN_FORCE_SM90:-}"
@@ -58,6 +61,10 @@ CREATE_OUT=$(runpodctl pod create \
 
 # Trigger fallback when the requested GPU instances are unavailable.
 if echo "$CREATE_OUT" | grep -qi "no longer any instances available"; then
+  if [ -z "$FALLBACK_GPU_ID" ]; then
+    echo "[ci] FATAL: ${GPU_COUNT}x ${GPU_ID} sold out for TARGET_SM=$TARGET_SM and no same-SM fallback configured. Please try CI again later."
+    exit 1
+  fi
   echo "[ci] WARN: ${GPU_COUNT}x ${GPU_ID} sold out! Triggering elastic Fallback..."
 
   GPU_ID=$FALLBACK_GPU_ID
@@ -74,7 +81,7 @@ if echo "$CREATE_OUT" | grep -qi "no longer any instances available"; then
     --ports "22/tcp" 2>&1)
 
   if echo "$CREATE_OUT" | grep -qi "no longer any instances available"; then
-    echo "[ci] FATAL: Alternatives (${GPU_COUNT}x ${GPU_ID}) have also been exhausted. Please try CI again later."
+    echo "[ci] FATAL: Fallback ${GPU_COUNT}x ${GPU_ID} also sold out${TARGET_SM:+ for TARGET_SM=$TARGET_SM}. Please try CI again later."
     exit 1
   fi
 fi

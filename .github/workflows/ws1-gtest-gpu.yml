@@ -78,9 +78,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Keep each fallback GPU at the same compute capability as target_sm.
         include:
-          - { gpu_id: "NVIDIA RTX A4000", target_sm: "8.6", name: "sm86-cuda-triton" }
-          - { gpu_id: "NVIDIA H100 80GB HBM3", target_sm: "9.0", force_sm90: "1", name: "sm90-c8-execute" }
+          - { gpu_id: "NVIDIA RTX A4000", fallback_gpu_id: "NVIDIA A40", target_sm: "8.6", name: "sm86-cuda-triton" }
+          - { gpu_id: "NVIDIA H100 80GB HBM3", fallback_gpu_id: "NVIDIA H100 PCIe", target_sm: "9.0", force_sm90: "1", name: "sm90-c8-execute" }
     steps:
       - name: Checkout the commit under test
         uses: actions/checkout@v4
@@ -115,6 +116,7 @@ jobs:
           PR_REPO_URL: ${{ github.event.pull_request.head.repo.clone_url || github.event.repository.clone_url }}
           PR_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           GPU_ID: ${{ matrix.gpu_id }}
+          FALLBACK_GPU_ID: ${{ matrix.fallback_gpu_id }}
           GPU_COUNT: "1"
           TARGET_SM: ${{ matrix.target_sm }}
           KERNEL_ALIGN_FORCE_SM90: ${{ matrix.force_sm90 }}
