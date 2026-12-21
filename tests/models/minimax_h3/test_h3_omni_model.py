@@ -751,8 +751,13 @@ class TestInstallLifecycle:
         for name in ("vllm", "vllm.distributed"):
             monkeypatch.setitem(sys.modules, name, sys.modules.get(name) or ModuleType(name))
         monkeypatch.setitem(sys.modules, "vllm.distributed.parallel_state", ps)
-        grid = SimpleNamespace(tp=4, tp_rank=tp_rank, cp=1, attention="h3_full", tp_collective=None)
-        monkeypatch.setattr(om, "tp_grid_from_group", lambda *a, **k: grid)
+
+        def make_grid(*args, attention="h3_full", **kwargs):
+            return SimpleNamespace(
+                tp=4, tp_rank=tp_rank, cp=1, attention=attention, tp_collective=None
+            )
+
+        monkeypatch.setattr(om, "tp_grid_from_group", make_grid)
         monkeypatch.setattr(wk, "_preflight_checkpoint", lambda d: 1)
 
         def load(*args, **kwargs):
@@ -958,6 +963,7 @@ class TestInstallLifecycle:
         monkeypatch.setattr(om, "tp_grid_from_group", capture)
         assert len(ext.rlk_h3_install("ckpt", attention=attention)) == 4
         assert seen == {"attention": attention}
+        assert ext._rlk_h3.binding.grid.attention == attention  # and the bound model runs it
 
 
 class TestRolloutReportGates:
