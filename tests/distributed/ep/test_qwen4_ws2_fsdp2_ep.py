@@ -2348,6 +2348,7 @@ def _worker_cuda_nccl_combined_fsdp2_ep(
             reduction_order="balanced_rank_tree",
             include_frozen_ple=True,
         ).to(device=device)
+        ple_before = model.ple_embedding.detach().clone()
 
         with DeterministicFSDP2Collective(
             dist.group.WORLD, device=device, reduction_order="balanced_rank_tree"
@@ -2366,6 +2367,24 @@ def _worker_cuda_nccl_combined_fsdp2_ep(
             sharder.sgd_step(fsdp_grad_shards, lr=lr)
             updated_fsdp = sharder.all_gather_parameters()
 
+            ep_grads: dict[str, torch.Tensor] = {}
+            ep_updated: dict[str, torch.Tensor] = {}
+            with torch.no_grad():
+                for pname in _EP_SHARDED_PARAMS:
+                    param = getattr(model, pname)
+                    mg = getattr(param, "main_grad", None)
+                    g = mg.detach().to(param.dtype) if mg is not None else torch.zeros_like(param)
+                    ep_grads[pname] = _gather_varlen_rows(g, dist.group.WORLD, world_size).cpu()
+                    param.copy_((param.float() - lr * g.float()).to(param.dtype))
+                    ep_updated[pname] = _gather_varlen_rows(
+                        param.detach().clone(), dist.group.WORLD, world_size
+                    ).cpu()
+
+            assert raw_tensor_equal(model.ple_embedding, ple_before)
+            assert model.ple_embedding.grad is None
+            assert getattr(model.ple_embedding, "main_grad", None) is None
+            assert getattr(model.ple_embedding, "main_grad_lo", None) is None
+
             logits_all = _gather_varlen_rows(out["logits"].detach(), dist.group.WORLD, world_size)
             dx_all = _gather_varlen_rows(x_local.grad.detach(), dist.group.WORLD, world_size)
             full_fsdp_grads = {
@@ -2380,8 +2399,11 @@ def _worker_cuda_nccl_combined_fsdp2_ep(
                     {
                         "logits": logits_all.cpu(),
                         "dx": dx_all.cpu(),
-                        "grads": full_fsdp_grads,
-                        "updated": {k: v.detach().cpu() for k, v in updated_fsdp.items()},
+                        "grads": {**full_fsdp_grads, **ep_grads},
+                        "updated": {
+                            **{k: v.detach().cpu() for k, v in updated_fsdp.items()},
+                            **ep_updated,
+                        },
                         "executed_ranks": out["plan"].executed_ranks,
                     },
                     result_path,
@@ -2422,9 +2444,19 @@ def test_cuda_nccl_fsdp2_ep_parity() -> None:
     assert got["executed_ranks"] == (0, 1)
     assert raw_tensor_equal(got["logits"], ref["logits"].cpu())
     assert raw_tensor_equal(got["dx"], ref["grad_x"].cpu())
-    for name, g in got["grads"].items():
-        assert raw_tensor_equal(g, ref["grads"][name].cpu()), f"CUDA grad mismatch on {name}"
-    for name, p in got["updated"].items():
+    for ep_name in _EP_SHARDED_PARAMS:
+        assert ep_name in got["grads"], f"CUDA EP grad missing on {ep_name}"
+        assert ep_name in got["updated"], f"CUDA EP weight missing on {ep_name}"
+    for name, ref_g in ref["grads"].items():
+        if ref_g is None:
+            assert name not in got["grads"]
+        else:
+            assert name in got["grads"], f"CUDA grad missing on {name}"
+            assert raw_tensor_equal(
+                got["grads"][name], ref_g.cpu()
+            ), f"CUDA grad mismatch on {name}"
+    for name, ref_p in ref["updated_params"].items():
+        assert name in got["updated"], f"CUDA weight missing on {name}"
         assert raw_tensor_equal(
-            p, ref["updated_params"][name].cpu()
+            got["updated"][name], ref_p.cpu()
         ), f"CUDA weight mismatch on {name}"
