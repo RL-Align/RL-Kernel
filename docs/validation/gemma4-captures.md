@@ -20,8 +20,10 @@ test different properties. Supply a real C1 pair to test batch composition.
 
 Run both conditions yourself. Capture one token in global logical order on
 each side and clone each tensor **when you capture it**, before a buffer is
-reused. The same output address on both sides is rejected. The caller
-establishes that the executions and recorded identities are genuine.
+reused. Matching fields with overlapping byte spans are rejected, including
+views at different offsets. Disjoint slices of a shared allocation are fine.
+Use separate copies for interleaved views. The caller establishes that the
+executions and recorded identities are genuine.
 
 | Control | Pair names | Required metadata |
 | --- | --- | --- |

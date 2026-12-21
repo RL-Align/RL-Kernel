@@ -26,6 +26,7 @@ from rl_engine.validation.ablation._gemma4_replay import (
     Outputs,
     Schema,
     compare,
+    overlaps,
     plan,
 )
 from rl_engine.validation.ablation.gemma4_overlay import (
@@ -310,6 +311,7 @@ def run_hybrid_kv_cache_ablation(
     """Compare a full [T,32,D] prefill tail to single-query decode through StatefulKVCache.
 
     A single [32,D] query supports the copy control and A5/A7, but cannot establish C2.
+    Capture runtime key/value into storage separate from the original K/V prefix.
     """
     probes = {_COPY, _LAYOUT, _BLOCK, _ORDER}
     full = isinstance(q, Tensor) and q.ndim == 3
@@ -377,9 +379,13 @@ def run_hybrid_kv_cache_ablation(
         report["repeat_control"] = compare(original, _attention(tail, keys, values, block_size))
     if "runtime_outputs" in selected:
         assert runtime_outputs is not None
-        report["runtime_outputs"] = compare(
-            {"positions": positions, "key": keys, "value": values, **original}, runtime_outputs
-        )
+        expected = {"positions": positions, "key": keys, "value": values, **original}
+        check = compare(expected, runtime_outputs)
+        # K/V are direct views of the original prefix. A detached view is not a snapshot.
+        for name in ("key", "value"):
+            if name in runtime_outputs and overlaps(expected[name], runtime_outputs[name]):
+                raise ValueError(f"runtime {name} needs an independent snapshot at capture time")
+        report["runtime_outputs"] = check
     if _BLOCK in selected:
         arms[_BLOCK] = compare_gemma4_boundaries(
             _BLOCK, original, _attention(tail, keys, values, 2 * block_size)

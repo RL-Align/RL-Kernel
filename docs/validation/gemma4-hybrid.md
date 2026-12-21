@@ -91,7 +91,14 @@ any failed control before attributing differences to a single intervention.
 
 The cache probe compares a runtime output with direct tail attention. Use
 `positions` (active absolute int64 positions), `key`, `value` (active ordered
-K/V rows), `lse` or `output`. Keep `layer_index` in saved records and use
+K/V rows), `lse` or `output`. Clone the original reference prefix before
+any in-place cache update. Clone the returned K/V when capturing them.
+A detached view still shares memory. The probe rejects overlapping byte
+ranges between each runtime K/V tensor and its reference, including window
+offsets. Disjoint regions of a shared allocation are accepted. For interleaved
+views, use separate copies. Cloning after a write cannot recover old values.
+
+Keep `layer_index` in saved records and use
 the same field shapes as a local comparison. Here a local C1 example
 compares the last row of a sample run alone and as part of a batch.
 

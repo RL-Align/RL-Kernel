@@ -79,6 +79,19 @@ def test_incomparable_snapshot(row, key, value):
         _saved(pairs)
 
 
+def test_saved_rows_with_different_offsets_require_disjoint_storage():
+    pairs = _inputs()
+    pair = pairs["C2"]
+    buffer = torch.zeros(1, 4)
+    pair["prefill"]["out"] = buffer[:, :2]
+    pair["decode"]["out"] = buffer[:, 1:3]
+    with pytest.raises(ValueError, match="independent snapshots"):
+        _saved(pairs)
+
+    pair["decode"]["out"] = buffer[:, 2:]
+    assert _saved(pairs)["C2"]["bitwise_equal"]
+
+
 def test_missing_fields_and_same_storage_cannot_pass():
     for value in (None, {}, {"C3": {}}, {"C1": {"alone": {}}}):
         with pytest.raises(ValueError):

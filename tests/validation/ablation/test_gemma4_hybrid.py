@@ -387,3 +387,40 @@ def test_every_prefill_query_against_dense_gqa(gemma_device, layer):
     actual = _attention(q.to(gemma_device), k.to(gemma_device), v.to(gemma_device), 3, window=5)
     torch.testing.assert_close(actual["lse"].cpu(), scores.logsumexp(-1).float())
     torch.testing.assert_close(actual["output"].cpu(), expected.float(), atol=1e-6, rtol=1e-5)
+
+
+@pytest.mark.parametrize("field", ["key", "value"])
+def test_runtime_cache_rejects_reused_input_storage(gemma_device, field):
+    q, k, v = _prefix(gemma_device, 4, 1025)
+    source = k if field == "key" else v
+    snapshot = source[1:].clone()
+    view = source.detach()[1:]
+    view[0, 0, 0] = 1
+
+    def compare(candidate):
+        report = run_hybrid_kv_cache_ablation(
+            q, k, v, layer_index=4, runtime_outputs={field: candidate}, checks=["runtime_outputs"]
+        )
+        return report["runtime_outputs"]
+
+    with pytest.raises(ValueError, match=field):
+        compare(view)
+    with pytest.raises(ValueError, match=field):
+        compare(source[:-1])
+    assert compare(view.clone())["bitwise_equal"]
+    # Independent regions of one allocation are valid, even with a shared storage base.
+    backing = torch.cat((source, source[1:]))
+    original, candidate = backing[:1025], backing[1025:]
+    other_k, other_v = (original, v) if field == "key" else (k, original)
+    separate = run_hybrid_kv_cache_ablation(
+        q,
+        other_k,
+        other_v,
+        layer_index=4,
+        runtime_outputs={field: candidate},
+        checks=["runtime_outputs"],
+    )
+    assert separate["runtime_outputs"]["bitwise_equal"]
+    detected = compare(snapshot)
+    assert detected["mismatches"] == {field: 1}
+    assert detected["first_mismatch_index"] == {field: [0, 0, 0]}
