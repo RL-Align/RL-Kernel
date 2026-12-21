@@ -278,10 +278,8 @@ def run_variant(gate, variant, layers, ckpt, quick):
     )
 
     # --- gradients (one MLP-sized and one qkv-sized target)
-    for k in [
-        dense_keys[0],
-        next(k for k in dense_keys if "linear_fc1" in k or "mlp_fc1" in k or "_qkv" in k),
-    ][:2]:
+    # dense_keys[0] is the first qkv target, so the second one must be an MLP
+    for k in [dense_keys[0], next(k for k in dense_keys if "linear_fc1" in k)]:
         x, wk = xs[k].clone().requires_grad_(True), w[k]
         a, b = adapter.tensors[k]
         a.grad = b.grad = None

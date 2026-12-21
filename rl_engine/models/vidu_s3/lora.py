@@ -307,16 +307,19 @@ class RolloutAdapter:
             raise AdapterError("adapter spec or layers differ from the rollout buffers")
         if set(adapter.tensors) != set(self.buffers):
             raise AdapterError("adapter target set differs from the rollout buffers")
+        # check every target before the first copy: a refused sync leaves the buffers as they were
+        for key, pair in adapter.tensors.items():
+            for src, dst in zip(pair, self.buffers[key]):
+                if src.shape != dst.shape or src.dtype != dst.dtype:
+                    raise AdapterError(
+                        f"{key}: {tuple(src.shape)}/{src.dtype} vs buffer "
+                        f"{tuple(dst.shape)}/{dst.dtype}"
+                    )
         before = self.pointers()
         n = size = 0
         with torch.no_grad():
-            for key, (a, b) in adapter.tensors.items():
-                for src, dst in zip((a, b), self.buffers[key]):
-                    if src.shape != dst.shape or src.dtype != dst.dtype:
-                        raise AdapterError(
-                            f"{key}: {tuple(src.shape)}/{src.dtype} vs buffer "
-                            f"{tuple(dst.shape)}/{dst.dtype}"
-                        )
+            for key, pair in adapter.tensors.items():
+                for src, dst in zip(pair, self.buffers[key]):
                     dst.copy_(src)
                     n += 1
                     size += dst.numel() * dst.element_size()
