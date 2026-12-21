@@ -129,6 +129,11 @@ def _resolve_shard_bounds(
         )
     if deterministic_reduce is not None and not callable(deterministic_reduce):
         raise TypeError("deterministic_reduce must be callable")
+    if not reduce_output and deterministic_reduce is not None:
+        raise ValueError(
+            "deterministic_reduce cannot be set when reduce_output=False; "
+            "pass reduce_output=True to apply deterministic_reduce or omit it"
+        )
     if reduce_output and deterministic_reduce is None:
         if tp_group is None:
             raise ValueError(
@@ -311,12 +316,19 @@ class _AscendEmbeddingFunction(torch.autograd.Function):
                     in_shard = (ids >= ctx.vocab_start_index) & (ids < ctx.vocab_end_index)
                     ids = ids[in_shard] - ctx.vocab_start_index
                     grad_rows = grad_rows[in_shard]
-                grad_weight = _deterministic_embedding_grad_weight(
-                    ids,
-                    grad_rows,
-                    weight_shape=ctx.weight_shape,
-                    weight_dtype=ctx.weight_dtype,
-                )
+                if ids.numel() == 0:
+                    grad_weight = torch.zeros(
+                        ctx.weight_shape,
+                        device=grad_output.device,
+                        dtype=ctx.weight_dtype,
+                    )
+                else:
+                    grad_weight = _deterministic_embedding_grad_weight(
+                        ids,
+                        grad_rows,
+                        weight_shape=ctx.weight_shape,
+                        weight_dtype=ctx.weight_dtype,
+                    )
         record_backward(
             "embedding",
             kernel_id=(

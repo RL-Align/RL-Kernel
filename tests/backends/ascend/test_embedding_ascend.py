@@ -1183,14 +1183,25 @@ class TestAscendEmbeddingCPUSharding:
         _assert_bit_equal(out[2], torch.ones(4))
 
         called.clear()
+        with pytest.raises(
+            ValueError,
+            match="deterministic_reduce cannot be set when reduce_output=False",
+        ):
+            op(
+                token_ids,
+                weight,
+                vocab_start_index=8,
+                reduce_output=False,
+                deterministic_reduce=custom_reduce,
+            )
+        assert called == []
+
         out_unreduced = op(
             token_ids,
             weight,
             vocab_start_index=8,
             reduce_output=False,
-            deterministic_reduce=custom_reduce,
         )
-        assert called == []
         _assert_bit_equal(out_unreduced[2], torch.zeros(4))
 
     @requires_gloo
@@ -1481,3 +1492,164 @@ class TestAscendEmbeddingCPUValidation:
         monkeypatch.setattr(ascend_emb, "_NPU_EXT_AVAILABLE", False)
         monkeypatch.setattr(ascend_emb, "_C_npu", full_ext)
         assert ascend_emb._should_use_platform_npu_collective(npu_dev, 2) is False
+
+    def test_rejects_deterministic_reduce_with_reduce_output_false(self, cpu_ascend_op):
+        """Passing deterministic_reduce with reduce_output=False must fail closed."""
+        op, _ = cpu_ascend_op
+        ids = torch.tensor([0, 1], dtype=torch.int64)
+        weight = torch.randn(8, 4, dtype=torch.float32)
+
+        with pytest.raises(
+            ValueError,
+            match="deterministic_reduce cannot be set when reduce_output=False",
+        ):
+            op(
+                ids,
+                weight,
+                vocab_start_index=0,
+                vocab_end_index=8,
+                reduce_output=False,
+                deterministic_reduce=lambda x: x,
+            )
+        with pytest.raises(
+            ValueError,
+            match="deterministic_reduce cannot be set when reduce_output=False",
+        ):
+            op.forward_fp32(
+                ids,
+                weight,
+                vocab_start_index=0,
+                vocab_end_index=8,
+                reduce_output=False,
+                deterministic_reduce=lambda x: x,
+            )
+
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+    @pytest.mark.parametrize("output_fp32", [False, True])
+    def test_sharded_backward_with_zero_in_shard_tokens_returns_exact_zeros(
+        self, cpu_ascend_op, monkeypatch, dtype, output_fp32
+    ):
+        """When shard filtering leaves 0 in-shard tokens, backward returns exact zeros."""
+        op, _ = cpu_ascend_op
+        weight = torch.randn(8, 16, dtype=dtype, requires_grad=True)
+        # All token IDs fall outside the local shard [8, 16) (both below and above).
+        ids = torch.tensor([[0, 1, 7], [16, 20, 31]], dtype=torch.int64)
+
+        def _forbid_grad_weight_helper(*_args, **_kwargs):
+            raise AssertionError(
+                "_deterministic_embedding_grad_weight must not be called "
+                "when post-filter ids are empty"
+            )
+
+        monkeypatch.setattr(
+            ascend_emb,
+            "_deterministic_embedding_grad_weight",
+            _forbid_grad_weight_helper,
+        )
+
+        if output_fp32:
+            out = op.forward_fp32(
+                ids,
+                weight,
+                vocab_start_index=8,
+                vocab_end_index=16,
+                reduce_output=False,
+            )
+        else:
+            out = op(
+                ids,
+                weight,
+                vocab_start_index=8,
+                vocab_end_index=16,
+                reduce_output=False,
+            )
+
+        _assert_bit_equal(out, torch.zeros_like(out))
+        out.backward(torch.randn_like(out))
+        assert weight.grad is not None
+        assert weight.grad.shape == weight.shape
+        assert weight.grad.dtype == weight.dtype
+        assert weight.grad.device == weight.device
+        _assert_bit_equal(weight.grad, torch.zeros_like(weight))
+
+    def test_collective_prefers_npu_when_transfer_to_npu_enables_cuda_is_available(
+        self, monkeypatch
+    ):
+        """Under transfer_to_npu, cuda.is_available() and _npu_available() are both True."""
+        from rl_engine.distributed.algorithms import collectives as collectives_mod
+
+        real_device = torch.device
+
+        def _fake_device(*args, **kwargs):
+            if args and isinstance(args[0], str) and args[0].startswith("npu"):
+                if ":" in args[0]:
+                    _, idx_str = args[0].split(":", 1)
+                    return SimpleNamespace(type="npu", index=int(idx_str))
+                idx = args[1] if len(args) > 1 else None
+                return SimpleNamespace(type="npu", index=idx)
+            if args and isinstance(args[0], SimpleNamespace) and args[0].type == "npu":
+                return args[0]
+            return real_device(*args, **kwargs)
+
+        def _forbid_cuda(*_args, **_kwargs):
+            raise AssertionError("CUDA path must not be selected when _npu_available() is True")
+
+        npu_hooks: list[str] = []
+
+        monkeypatch.setattr(collectives_mod, "_COLLECTIVES", {})
+        monkeypatch.setattr(collectives_mod, "_npu_available", lambda: True)
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(torch.cuda, "current_device", _forbid_cuda)
+        monkeypatch.setattr(
+            torch,
+            "npu",
+            SimpleNamespace(current_device=lambda: 1, synchronize=lambda _d: None),
+            raising=False,
+        )
+        monkeypatch.setattr(torch, "device", _fake_device)
+        monkeypatch.setattr(dist, "is_available", lambda: True)
+        monkeypatch.setattr(dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+        monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
+        monkeypatch.setattr(
+            collectives_mod.DeterministicCollective,
+            "_load_cuda_extension",
+            _forbid_cuda,
+        )
+        monkeypatch.setattr(
+            collectives_mod.DeterministicCollective,
+            "_create_cuda_state",
+            _forbid_cuda,
+        )
+        monkeypatch.setattr(
+            collectives_mod.DeterministicCollective,
+            "_load_npu_extension",
+            lambda self: npu_hooks.append("load_npu"),
+        )
+        monkeypatch.setattr(
+            collectives_mod.DeterministicCollective,
+            "_create_npu_state",
+            lambda self: npu_hooks.append("create_npu"),
+        )
+        monkeypatch.setattr(
+            collectives_mod.DeterministicCollective,
+            "_synchronize_ranks",
+            lambda self: npu_hooks.append("sync"),
+        )
+
+        group = object()
+        direct = collectives_mod.create_deterministic_collective(group=group, device=None)
+        assert direct._backend == "npu"
+        assert direct.device.type == "npu"
+        assert direct.device.index == 1
+        assert npu_hooks == ["load_npu", "create_npu", "sync"]
+
+        npu_hooks.clear()
+        cached = collectives_mod.collective_for_group(group, device=None)
+        assert cached is not None
+        assert cached._backend == "npu"
+        assert cached.device.type == "npu"
+        assert cached.device.index == 1
+        assert npu_hooks == ["load_npu", "create_npu", "sync"]
+        # Subsequent lookup with int device=1 hits the same NPU cache entry without touching CUDA.
+        assert collectives_mod.collective_for_group(group, device=1) is cached
