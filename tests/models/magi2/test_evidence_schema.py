@@ -308,6 +308,37 @@ def test_negative_corrupted_digest_chain_and_tampered_manifest_rejected() -> Non
     with pytest.raises(EvidenceError, match="invalid trajectory JSONL"):
         EvidenceTrace.from_manifest_and_jsonl(trace.to_manifest_json(), "{bad line\n")
 
+    # Swapping manifest.json from trace A with trajectory.jsonl from trace B must fail
+    # because the step chain is seeded with manifest.manifest_digest.
+    trace_b = _make_synthetic_trace(
+        num_steps=3,
+        manifest=_make_manifest(profile="magi2-other-profile-v1"),
+    )
+    with pytest.raises(EvidenceError, match="corrupted step_digest"):
+        EvidenceTrace.from_manifest_and_jsonl(
+            trace.to_manifest_json(),
+            trace_b.to_trajectory_jsonl(),
+        )
+
+
+def test_compare_traces_catches_tampered_summary_and_supports_validate_flag() -> None:
+    trace = _make_synthetic_trace(num_steps=2)
+    raw = trace.to_dict()
+    raw["steps"][0]["tensors"]["video_latent"]["summary"]["mean_val"] += 1.0
+    tampered = EvidenceTrace.from_dict(raw, validate=False)
+
+    # Even with identical sha256 on an unvalidated trace, summary tampering is caught.
+    rep = compare_traces(trace, tampered)
+    assert not rep.matched
+    assert rep.kind == "tensor_metadata_mismatch"
+    assert rep.step == 0
+    assert rep.tensor_key == "video_latent"
+    assert "summary" in rep.message
+
+    # validate=True rejects corrupted unvalidated inputs up front.
+    with pytest.raises(EvidenceError, match="corrupted step_digest"):
+        compare_traces(trace, tampered, validate=True)
+
 
 def test_missing_or_extra_tensor_key_reports_step_and_key() -> None:
     trace = _make_synthetic_trace(num_steps=2)

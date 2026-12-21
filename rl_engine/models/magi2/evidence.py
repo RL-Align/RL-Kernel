@@ -10,8 +10,9 @@ Implements RFC #1114 row 04 (``evidence_schema``):
   corrupted digests, and missing, duplicate, or out-of-order steps.
 - Strict comparison primitives (:func:`compare_traces`, :func:`assert_traces_equal`)
   detecting model/profile identity mismatches, missing/duplicate steps, changed
-  tensor hashes, and metadata drift, reporting the first mismatching step and
-  tensor key (plus optional layer/operator/modality/global_row/head attribution).
+  tensor hashes, summary drift, and metadata drift, reporting the first mismatching
+  step and tensor key (with layer/operator/modality attribution; ``global_row`` and
+  ``head`` are reserved schema fields for downstream per-row/per-head comparison rows).
 """
 
 from __future__ import annotations
@@ -605,13 +606,18 @@ class EvidenceTrace:
         }
         return _sha256_text(_canonical_json(payload))
 
+    @staticmethod
+    def _chain_seed(manifest_digest: str) -> str:
+        """Bind the step digest chain cryptographically to its manifest."""
+        return f"{TRACE_CHAIN_SEED}:{manifest_digest}"
+
     def validate(self, *, require_contiguous_steps: bool = True) -> None:
         """Validate manifest, step uniqueness/contiguity, and digest chain."""
         self.manifest.validate()
         _require(len(self.steps) > 0, "trace must contain at least one step")
 
         seen: set[int] = set()
-        previous = TRACE_CHAIN_SEED
+        previous = self._chain_seed(self.manifest.manifest_digest)
         for idx, step in enumerate(self.steps):
             if step.step in seen:
                 raise EvidenceError(f"duplicate step index detected: step={step.step}")
@@ -645,7 +651,7 @@ class EvidenceTrace:
     ) -> "EvidenceTrace":
         manifest.validate()
         sealed_steps: list[StepRecord] = []
-        previous = TRACE_CHAIN_SEED
+        previous = cls._chain_seed(manifest.manifest_digest)
         for step in steps:
             _require(isinstance(step, StepRecord), "steps must contain StepRecord instances")
             digest = step.compute_chained_digest(previous)
@@ -741,7 +747,12 @@ class EvidenceTrace:
 
 @dataclass(frozen=True)
 class MismatchReport:
-    """Structured result of strictly comparing two MAGI-2 Preview evidence traces."""
+    """Structured result of strictly comparing two MAGI-2 Preview evidence traces.
+
+    ``global_row`` and ``head`` are reserved optional attribution fields populated by
+    downstream per-row / per-head localization rows; schema-level comparison leaves them
+    as ``None``.
+    """
 
     matched: bool
     kind: str
@@ -865,8 +876,17 @@ def compare_traces(
     actual: EvidenceTrace,
     *,
     require_same_runtime: bool = False,
+    validate: bool = False,
 ) -> MismatchReport:
-    """Strictly compare two traces and report the first mismatching step and tensor key."""
+    """Strictly compare two traces and report the first mismatching step and tensor key.
+
+    Callers should normally load traces through the validating constructors
+    (``EvidenceTrace.from_json`` / ``from_manifest_and_jsonl``). Pass ``validate=True``
+    to invoke ``validate()`` on both inputs before comparison.
+    """
+    if validate:
+        expected.validate()
+        actual.validate()
     id_mismatch = _compare_identities(
         expected.manifest,
         actual.manifest,
@@ -961,6 +981,19 @@ def compare_traces(
                     expected=exp_t.sha256,
                     actual=act_t.sha256,
                 )
+            if exp_t.summary.to_dict() != act_t.summary.to_dict():
+                return MismatchReport(
+                    matched=False,
+                    kind="tensor_metadata_mismatch",
+                    step=exp_step.step,
+                    tensor_key=key,
+                    modality=exp_t.modality,
+                    layer=exp_t.layer,
+                    operator=exp_t.operator,
+                    message=f"step {exp_step.step} tensor {key!r} summary mismatch",
+                    expected=exp_t.summary.to_dict(),
+                    actual=act_t.summary.to_dict(),
+                )
 
         if _plain_json(exp_step.scheduler_state) != _plain_json(act_step.scheduler_state):
             return MismatchReport(
@@ -980,9 +1013,15 @@ def assert_traces_equal(
     actual: EvidenceTrace,
     *,
     require_same_runtime: bool = False,
+    validate: bool = False,
 ) -> None:
     """Assert two evidence traces match strictly, raising :class:`TraceMismatchError` otherwise."""
-    report = compare_traces(expected, actual, require_same_runtime=require_same_runtime)
+    report = compare_traces(
+        expected,
+        actual,
+        require_same_runtime=require_same_runtime,
+        validate=validate,
+    )
     if not report.matched:
         raise TraceMismatchError(report)
 
