@@ -13,13 +13,14 @@ from rl_engine.ops.autograd.vjp_fp32 import reduce_rows_fp32
 
 if _TRITON_AVAILABLE:
 
+    # One program per row, so the row count is not a kernel argument: as a constexpr it would
+    # compile a new kernel for every batch shape. H stays constexpr (fixed per model).
     @triton.jit
     def _rmsnorm_fwd_kernel(
         X,
         W,
         Y,
         RSTD,
-        T: tl.constexpr,
         H: tl.constexpr,
         EPS: tl.constexpr,
         BLOCK_H: tl.constexpr,
@@ -47,7 +48,6 @@ if _TRITON_AVAILABLE:
         RSTD,
         DX,
         PARTIAL_DW,
-        T: tl.constexpr,
         H: tl.constexpr,
         BLOCK_H: tl.constexpr,
     ):
@@ -97,7 +97,7 @@ def rmsnorm_triton_forward_with_rstd(x, weight, eps: float = 1e-6):
     output = torch.empty_like(x)
     rstd = torch.empty((rows,), device=x.device, dtype=torch.float32)
     block_hidden = triton.next_power_of_2(hidden)
-    _rmsnorm_fwd_kernel[(rows,)](x, weight, output, rstd, rows, hidden, eps, BLOCK_H=block_hidden)
+    _rmsnorm_fwd_kernel[(rows,)](x, weight, output, rstd, hidden, eps, BLOCK_H=block_hidden)
     return output, rstd
 
 
@@ -118,7 +118,6 @@ def rmsnorm_triton_backward_rows(grad_out, x, weight, rstd):
         rstd,
         dx,
         partial_dw,
-        rows,
         hidden,
         BLOCK_H=block_hidden,
     )
