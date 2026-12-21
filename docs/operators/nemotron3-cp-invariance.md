@@ -154,3 +154,24 @@ Memory is the maximum increase over live inputs across ranks. Named
 CUDA stream intervals include waiting for peers and can overlap across
 ranks. Their maximum medians cannot be summed into a communication total.
 The hybrid correctness fixture is outside the timed region.
+
+## Recorded runs
+
+Look under `reports/experiments/nemotron3/` for the raw measurements.
+The grid shows hosts × devices per host. Each GPU runs one process.
+The long schedule uses tied weights at the first reported length.
+
+| File | Grid | Device types | TP×CP | Cases | First length | Integration |
+| --- | --- | --- | --- | ---: | ---: | --- |
+| `nemotron3-cp-invariance-cross-node.json` | 2×1 | H100 NVL + H200 | 1×2 | 13 | 4,096 | `5bcbc825` |
+| `nemotron3-cp-invariance-local-cp2.json` | 1×2 | H100 NVL | 1×2 | 6 | 512 | `5bab0fc7` |
+
+The JSON records a temporary integration commit. To reproduce its tree,
+start with the listed attention revision, merge Mamba, then merge CP.
+The final Git tree ID and the individual file hashes in the report
+identify the inputs even when a new merge has a different timestamp.
+
+| Integration | Attention | Mamba | CP | Git tree |
+| --- | --- | --- | --- | --- |
+| `5bcbc825` | `8cff9cea` | `69b47752` | `cbf5b362` | `20cb7e8c4d39b7d408a75c366cddb92a961dd0ad` |
+| `5bab0fc7` | `e81f705f` | `61471888` | `3f14a814` | `48a243fc2e1cc02c09acfc81dea4edeb9a74437f` |
