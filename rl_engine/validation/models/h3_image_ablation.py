@@ -591,9 +591,25 @@ def cast_heads(heads: ph.PDDHeads) -> ph.PDDHeads:
     )
 
 
-def guard_refusal(ablation: ImageAblation, heads: ph.PDDHeads | None = None) -> dict[str, Any]:
-    """Run the strict contract a guard arm is expected to be refused by; return the refusal."""
+def _guard_error(ablation: ImageAblation) -> type[Exception]:
+    """The error of the strict contract a guard arm must be refused by."""
 
+    if ablation.is_("I2"):
+        return ph.HeadArtifactError
+    if ablation.is_("I22"):
+        return og.OutputGatherError
+    from rl_engine.models.minimax_h3.qwen3vl_text import PresentationError
+
+    return PresentationError
+
+
+def guard_refusal(ablation: ImageAblation, heads: ph.PDDHeads | None = None) -> dict[str, Any]:
+    """Run the strict contract a guard arm is expected to be refused by; return the refusal.
+
+    Only that contract's own error is a refusal; any other error is a defect and propagates.
+    """
+
+    expected = _guard_error(ablation)
     try:
         if ablation.is_("I2", "missing"):
             if heads is None:
@@ -623,9 +639,7 @@ def guard_refusal(ablation: ImageAblation, heads: ph.PDDHeads | None = None) -> 
             tp.present_edit(_NullTokenizer(), "a prompt", [])
         else:
             raise AblationError(f"{ablation.label} is not a guard arm")
-    except AblationError:
-        raise
-    except Exception as exc:  # the refusal is the outcome
+    except expected as exc:  # the refusal is the outcome
         return {"refused": True, "by": type(exc).__name__, "message": str(exc)[:300]}
     return {"refused": False}
 
@@ -638,6 +652,23 @@ class _NullTokenizer:
 
 
 # --- runner --------------------------------------------------------------------------------
+
+# What the strict checks behind ``AblationRun.guard`` raise.
+GUARD_ERRORS = (ValueError, rc.DrawOrderError, rc.ReferenceRowsChanged)
+
+# The run arms the chain itself may stop, and the strict refusal that stops them (error type,
+# text in its message). Any other error in an ablated run is a defect of the overlay or of the
+# machine (a wrong shape, an out-of-memory error), not a refusal, and propagates.
+RUN_REFUSALS: dict[tuple[str, str], tuple[type[Exception], str]] = {
+    ("I5", "round16"): (ValueError, "is not divisible by the 2x2 spatial patch"),
+}
+
+
+def is_run_refusal(ablation: ImageAblation, exc: Exception) -> bool:
+    """Whether ``exc`` is the strict refusal declared for this run arm."""
+
+    declared = RUN_REFUSALS.get((ablation.row, ablation.arm))
+    return declared is not None and type(exc) is declared[0] and declared[1] in str(exc)
 
 
 @dataclass
@@ -710,11 +741,14 @@ class AblationRun:
         self.checkpoints.append(Checkpoint(name, stage, digest, step, kind, shape))
 
     def guard(self, name: str, fn: Callable[[], Any]) -> None:
-        """Run one strict check; the strict run may not fail it, an ablated run records it."""
+        """Run one strict check; the strict run may not fail it, an ablated run records it.
+
+        Only the errors the strict checks raise are recorded; anything else propagates.
+        """
 
         try:
             fn()
-        except Exception as exc:
+        except GUARD_ERRORS as exc:
             if self.ablation is None:
                 raise
             if self.guards.get(name, "pass") == "pass":  # keep the first refusal
@@ -1040,7 +1074,9 @@ def run(
     prepared: Sequence[fc.PreparedReference] | None = None,
     label: str | None = None,
 ) -> AblationRun:
-    """The chain under one ablation (``None``: strict); a refusal mid-run ends the run.
+    """The chain under one ablation (``None``: strict); a declared refusal ends the run.
+
+    A refusal is one of ``RUN_REFUSALS``; every other error propagates.
 
     ``text`` is the text stage output for this run: the strict presentation, or the caller's
     variant for the arms that need one (``Arm.needs == "text"``). Guard arms do not run here
@@ -1060,10 +1096,8 @@ def run(
         denoiser = _denoiser(ctx, ablation)
         with vae_variant(ctx.vae_contract, ablation) as contract:
             _run(request, text, ctx, ablation, prepared, contract, denoiser, out)
-    except NotApplicable:
-        raise
     except Exception as exc:
-        if ablation is None:
+        if ablation is None or not is_run_refusal(ablation, exc):
             raise
         stage = out.checkpoints[-1].stage if out.checkpoints else "request"
         out.refused = {

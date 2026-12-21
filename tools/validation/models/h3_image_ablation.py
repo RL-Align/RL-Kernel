@@ -24,7 +24,10 @@
   (``h3_image_step.first_drift``: first operator, packed row and row group). ``--chain`` also
   runs ``full_chain.run_chain`` with the strict transformer and checks the overlay's strict run
   against it bit for bit (A0). Writes ``<DIR>/<fixture>/<row>_<arm>.json`` and the output PNG.
-* ``merge``: every shard's rows into ``<DIR>/summary.json`` (no paths).
+  An arm that fails for any reason other than a declared strict refusal is recorded as
+  ``error`` and fails the process; the other arms still run.
+* ``merge``: every shard's rows into ``<DIR>/summary.json`` (no paths). Fails when a shard or a
+  ``--fixtures`` fixture is missing, or the shards ran different environments or registries.
 
 Fixtures are ``h3_image_full_chain.py``'s.
 """
@@ -255,6 +258,12 @@ def _shard(arms: list[ab.ImageAblation], shard: str) -> list[ab.ImageAblation]:
     return [a for i, a in enumerate(arms) if i % n == k]
 
 
+def _write_arm(fdir: Path, ablation: ab.ImageAblation, out: dict[str, Any]) -> None:
+    (fdir / f"{ablation.row}_{ablation.arm}.json").write_text(
+        json.dumps(out, indent=1, sort_keys=True, default=str) + "\n"
+    )
+
+
 def run_phase(args: argparse.Namespace) -> int:
     fixtures = STEP_TOOL._chain_fixtures(args.root)
     names = args.fixtures.split(",")
@@ -310,6 +319,12 @@ def run_phase(args: argparse.Namespace) -> int:
         for ablation in _shard(arms, args.shard):
             key = f"{ablation.row}:{ablation.arm}"
             out: dict[str, Any] = {"ablation": ablation.artifact()}
+            try:  # an explicit --arms list may name arms of the other task
+                ablation.check_task(request.task)
+            except ab.NotApplicable as exc:
+                out["not_applicable"] = str(exc)
+                fixture_rows[key] = out
+                continue
             if ablation.arm_spec.kind == "guard":
                 out["guard"] = ab.guard_refusal(ablation, ctx.heads)
                 ok &= bool(out["guard"]["refused"])
@@ -324,6 +339,17 @@ def run_phase(args: argparse.Namespace) -> int:
                 except ab.NotApplicable as exc:
                     out["not_applicable"] = str(exc)
                     fixture_rows[key] = out
+                    continue
+                except Exception as exc:
+                    # not a declared refusal: this arm failed. Keep the other arms, fail the run.
+                    out["error"] = {"by": type(exc).__name__, "message": str(exc)[:300]}
+                    ok = False
+                if "error" in out:
+                    gc.collect()
+                    torch.cuda.empty_cache()
+                    _write_arm(fdir, ablation, out)
+                    fixture_rows[key] = out
+                    print(name, key, "FAILED", out["error"]["by"], flush=True)
                     continue
                 report = ab.compare(strict, probe)
                 report["seconds"] = round(seconds, 1)
@@ -353,9 +379,7 @@ def run_phase(args: argparse.Namespace) -> int:
                 del probe
                 gc.collect()
                 torch.cuda.empty_cache()
-            (fdir / f"{ablation.row}_{ablation.arm}.json").write_text(
-                json.dumps(out, indent=1, sort_keys=True, default=str) + "\n"
-            )
+            _write_arm(fdir, ablation, out)
             fixture_rows[key] = out
             first = out.get("first_drift") or {}
             print(name, key, first.get("checkpoint"), out.get("seconds"), flush=True)
@@ -386,16 +410,48 @@ def run_phase(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def _merge_problems(shards: list[dict[str, Any]], fixtures: list[str]) -> list[str]:
+    """Why these shards are not one complete run: a missing shard or fixture, mixed setups."""
+
+    problems = []
+    for field in ("environment", "contract_id", "registry_sha256"):
+        if any(s[field] != shards[0][field] for s in shards):
+            problems.append(f"shards differ in {field}")
+    if shards[0]["registry_sha256"] != ab.registry()["sha256"]:
+        problems.append("the shards ran another registry than this checkout's")
+    ran: dict[str, dict[int, set[int]]] = {name: {} for name in fixtures}
+    for s in shards:
+        k, n = (int(x) for x in s["shard"].split("/"))
+        for name in s["fixtures"]:
+            ran.setdefault(name, {}).setdefault(n, set()).add(k)
+    for name, parts in ran.items():
+        if not parts:
+            problems.append(f"{name}: no shard")
+        for n, have in sorted(parts.items()):
+            missing = sorted(set(range(n)) - have)
+            if missing:
+                problems.append(f"{name}: missing shards {missing} of {n}")
+    return problems
+
+
 def merge_phase(args: argparse.Namespace) -> int:
-    shards = sorted(args.out.glob("shard-*.json"))
-    summary: dict[str, Any] = {"registry": ab.registry(), "fixtures": {}, "shards": len(shards)}
-    ok = True
+    shards = [json.loads(p.read_text()) for p in sorted(args.out.glob("shard-*.json"))]
+    if not shards:
+        raise SystemExit("merge: no shard-*.json under --out")
+    problems = _merge_problems(shards, args.fixtures.split(","))
+    summary: dict[str, Any] = {
+        "registry": ab.registry(),
+        "fixtures": {},
+        "shards": len(shards),
+        "environment": shards[0]["environment"],
+        "heads_released": all(s["heads_released"] for s in shards),
+    }
+    if problems:
+        summary["problems"] = problems
+    ok = not problems and summary["heads_released"]
     strict_hashes: dict[str, set] = {}
-    for path in shards:
-        s = json.loads(path.read_text())
+    for s in shards:
         ok &= bool(s["ok"])
-        summary.setdefault("environment", s["environment"])
-        summary["heads_released"] = s["heads_released"]
         for name, row in s["fixtures"].items():
             f = summary["fixtures"].setdefault(
                 name, {k: row[k] for k in ("source", "task", "size")} | {"arms": {}}
@@ -412,6 +468,8 @@ def merge_phase(args: argparse.Namespace) -> int:
         ok &= len(hashes) == 1
     summary["ok"] = ok
     (args.out / "summary.json").write_text(json.dumps(summary, indent=1, sort_keys=True) + "\n")
+    for problem in problems:
+        print("merge:", problem)
     print("ok", ok, {n: len(f["arms"]) for n, f in summary["fixtures"].items()})
     return 0 if ok else 1
 

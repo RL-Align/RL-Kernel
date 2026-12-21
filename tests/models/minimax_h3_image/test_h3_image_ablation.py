@@ -19,7 +19,10 @@ weights; the released-weight run is ``tools/validation/models/h3_image_ablation.
 from __future__ import annotations
 
 import dataclasses
+import importlib.util
+import json
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -137,8 +140,12 @@ def test_ablated_runs_leave_no_state_behind() -> None:
     vae = ctx.vae_contract.vae
     before = (vae.use_tiling, vae.tile_sample_min_overlap_height, iv.normalize_pixels)
     text = chain_tests._text(EDIT, "cpu")
-    for arm in ("I16:untiled", "I16:overlap_half", "I17:minus1_1", "I18:round", "I15:none"):
-        ab.run(EDIT, text, ctx, ab.ImageAblation.parse(arm))
+    for arm in ("I16:untiled", "I17:minus1_1", "I18:round", "I15:none"):
+        assert ab.run(EDIT, text, ctx, ab.ImageAblation.parse(arm)).refused is None
+    # the tiny VAE's overlap (8) halves to 4, not a whole latent: the arm fails here (it runs on
+    # the released VAE), and must still restore the shared VAE
+    with pytest.raises(ValueError, match="tile geometry must be multiples of 16"):
+        ab.run(EDIT, text, ctx, ab.ImageAblation("I16", "overlap_half"))
     assert (vae.use_tiling, vae.tile_sample_min_overlap_height, iv.normalize_pixels) == before
     ctx.vae_contract.check_state()
     assert ab.compare(_strict(EDIT), ab.run(EDIT, text, ctx))["changed"] == []
@@ -195,7 +202,7 @@ def test_arm_moves_its_factor_first(name, spec) -> None:
     assert report["ran_to_end"], report["refused"]
     assert report["first_drift"]["checkpoint"] == checkpoint, report["first_drift"]
     if guard is None:
-        assert guard not in report["strict_guards_refusing"]
+        assert report["strict_guards_refusing"] == {}
     else:
         assert guard in report["strict_guards_refusing"], report["strict_guards_refusing"]
     assert probe.trajectory is None
@@ -207,7 +214,30 @@ def test_rounding_to_16_is_refused_at_the_patch_grid() -> None:
         UPSCALED, chain_tests._text(UPSCALED, "cpu"), _ctx(), ab.ImageAblation("I5", "round16")
     )
     assert probe.refused is not None and probe.guards["canvas_contract"] != "pass"
+    assert probe.refused["by"] == "ValueError"
+    assert "is not divisible by the 2x2 spatial patch" in probe.refused["message"]
     assert probe.output is None
+
+
+@pytest.mark.parametrize("spec", ["I4:x0_blend", "I5:round16"])
+@pytest.mark.parametrize("error", [RuntimeError, ValueError, TypeError, torch.OutOfMemoryError])
+def test_an_error_that_is_no_declared_refusal_propagates(spec, error, monkeypatch) -> None:
+    def broken(*args, **kwargs):
+        raise error("not a refusal")
+
+    monkeypatch.setattr(ab, "_prepare" if spec.startswith("I5") else "_update", broken)
+    request_ = EDIT if spec.startswith("I5") else T2I
+    with pytest.raises(error, match="not a refusal"):
+        ab.run(request_, chain_tests._text(request_, "cpu"), _ctx(), ab.ImageAblation.parse(spec))
+
+
+def test_a_broken_strict_check_is_not_a_refusal(monkeypatch) -> None:
+    def broken(*args, **kwargs):
+        raise TypeError("broken check")
+
+    monkeypatch.setattr(ab.pl, "validate", broken)
+    with pytest.raises(TypeError, match="broken check"):
+        ab.run(T2I, chain_tests._text(T2I, "cpu"), _ctx(), ab.ImageAblation("I8", "unscaled"))
 
 
 def test_row_identity_of_a_reference_drift() -> None:
@@ -244,7 +274,28 @@ def test_guard_arms_are_refused(spec) -> None:
         sealed=False,
     )
     result = ab.guard_refusal(ab.ImageAblation.parse(spec), heads)
-    assert result["refused"], result
+    assert result["refused"] and result["by"] == GUARD_ERRORS[spec], result
+
+
+GUARD_ERRORS = {
+    "I2:missing": "HeadArtifactError",
+    "I2:reordered": "HeadArtifactError",
+    "I22:local_indices": "OutputGatherError",
+    "I23:t2i_as_edit": "PresentationError",
+}
+
+
+def test_a_broken_guard_arm_is_not_a_refusal(monkeypatch) -> None:
+    from rl_engine.models.minimax_h3_image import text_presentation as tp
+
+    def broken(*args, **kwargs):
+        raise AttributeError("broken guard")
+
+    monkeypatch.setattr(tp, "present_edit", broken)
+    with pytest.raises(AttributeError, match="broken guard"):
+        ab.guard_refusal(ab.ImageAblation("I23", "t2i_as_edit"))
+    with pytest.raises(ab.AblationError, match="not a guard arm"):
+        ab.guard_refusal(ab.ImageAblation("I4", "x0_blend"))
 
 
 def test_heads_view_and_cast() -> None:
@@ -287,3 +338,129 @@ def test_euler_probe_forms_are_the_released_update_up_to_rounding(arm, step) -> 
     strict, probe = update(None), update(ab.ImageAblation("I4", arm))
     assert torch.equal(probe[:8], rows[:8])  # references untouched
     torch.testing.assert_close(probe, strict, rtol=0, atol=1e-5 if arm == "x0_blend" else 5e-2)
+
+
+# --- runner ------------------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def tool(monkeypatch):
+    path = Path(__file__).parents[3] / "tools/validation/models/h3_image_ablation.py"
+    spec = importlib.util.spec_from_file_location("h3_image_ablation_tool", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    ctx = _ctx()
+    heads = types.SimpleNamespace(digests=ph.released_digests())
+    fixtures = {
+        "t2i_upscaled": {"request": T2I, "source": "test"},
+        "edit_two_refs": {"request": EDIT, "source": "test"},
+    }
+    monkeypatch.setattr(module, "_Context", lambda root: types.SimpleNamespace(ab=ctx, heads=heads))
+    monkeypatch.setattr(module, "_sync", lambda: None)
+    monkeypatch.setattr(module.STEP_TOOL, "_chain_fixtures", lambda root: fixtures)
+    monkeypatch.setattr(module.STEP_TOOL, "_environment", lambda: {"gpu": "test"})
+    return module
+
+
+def _tool_main(tool, monkeypatch, *argv) -> int:
+    monkeypatch.setattr(sys, "argv", ["h3_image_ablation.py", *map(str, argv)])
+    return tool.main()
+
+
+def _texts(tool, out: Path) -> None:
+    (out / "texts").mkdir(parents=True)
+    for name, request_ in (("t2i_upscaled", T2I), ("edit_two_refs", EDIT)):
+        tool._save_text(out / "texts" / f"{name}.strict.pt", chain_tests._text(request_, "cpu"), {})
+
+
+def test_every_text_arm_has_a_text_variant(tool) -> None:
+    needs = {a.label[9:-1] for a in ab.all_arms() if a.arm_spec.needs == "text"}
+    assert set(tool.TEXT_VARIANTS) == needs
+
+
+def test_runner_arms_of_the_other_task_and_failed_arms(tool, monkeypatch, tmp_path) -> None:
+    _texts(tool, tmp_path)
+    run = ("run", "--root", tmp_path, "--out", tmp_path, "--no-trace")
+    arms = "I23:edit_as_t2i,I23:t2i_as_edit,I4:x0_blend"
+    fixtures = ("--fixtures", "t2i_upscaled")
+    assert _tool_main(tool, monkeypatch, *run, *fixtures, "--arms", arms) == 0
+    row = json.loads((tmp_path / "shard-0of1.json").read_text())["fixtures"]["t2i_upscaled"]
+    assert "applies to" in row["arms"]["I23:edit_as_t2i"]["not_applicable"]
+    assert row["arms"]["I23:t2i_as_edit"]["guard"]["refused"]
+    assert row["arms"]["I4:x0_blend"]["first_drift"]["checkpoint"] == "step.0.latent"
+
+    strict_update = ab._update
+
+    def out_of_memory(sampler, step, velocity, image_rows, r, ablation):
+        if ablation is not None and ablation.is_("I4", "x0_blend"):
+            raise torch.OutOfMemoryError("CUDA out of memory")
+        return strict_update(sampler, step, velocity, image_rows, r, ablation)
+
+    monkeypatch.setattr(ab, "_update", out_of_memory)
+    arms = "I4:x0_blend,I4:sample_dtype"
+    assert _tool_main(tool, monkeypatch, *run, *fixtures, "--arms", arms) == 1
+    shard = json.loads((tmp_path / "shard-0of1.json").read_text())
+    row = shard["fixtures"]["t2i_upscaled"]["arms"]
+    assert not shard["ok"]
+    assert row["I4:x0_blend"]["error"]["by"] == "OutOfMemoryError"
+    assert "refused" not in row["I4:x0_blend"]
+    assert row["I4:sample_dtype"]["ran_to_end"]  # the other arms still run
+    assert _tool_main(tool, monkeypatch, "merge", "--out", tmp_path, *fixtures) == 1
+
+
+def _shard(tool, k: int, n: int, name: str, **change) -> dict:
+    digest = {"final_latent_sha256": "a", "decoded_sha256": "b"}
+    fixture = {"source": "s", "task": "t2i", "size": [1, 1], "strict": digest}
+    return {
+        "contract_id": ab.CONTRACT_ID,
+        "registry_sha256": ab.registry()["sha256"],
+        "environment": {"gpu": "test"},
+        "heads_released": True,
+        "shard": f"{k}/{n}",
+        "fixtures": {name: {**fixture, "arms": {f"arm-{name}-{k}": {}}}},
+        "ok": True,
+        **change,
+    }
+
+
+def _merge(tool, monkeypatch, out: Path, shards: list[dict]) -> tuple[int, dict]:
+    for old in out.glob("*.json"):
+        old.unlink()
+    for i, shard in enumerate(shards):
+        (out / f"shard-{i}.json").write_text(json.dumps(shard))
+    code = _tool_main(tool, monkeypatch, "merge", "--out", out)
+    return code, json.loads((out / "summary.json").read_text())
+
+
+def test_merge_needs_every_shard_of_one_setup(tool, monkeypatch, tmp_path) -> None:
+    with pytest.raises(SystemExit, match="no shard"):
+        _tool_main(tool, monkeypatch, "merge", "--out", tmp_path)
+    t2i, edit = "t2i_upscaled", "edit_two_refs"
+    full = [_shard(tool, 0, 1, t2i), _shard(tool, 0, 2, edit), _shard(tool, 1, 2, edit)]
+    code, summary = _merge(tool, monkeypatch, tmp_path, full)
+    assert code == 0 and summary["ok"] and "problems" not in summary
+    assert len(summary["fixtures"][edit]["arms"]) == 2
+
+    cases = {
+        f"{edit}: missing shards [1] of 2": full[:2],
+        f"{t2i}: no shard": full[1:],
+        "shards differ in environment": [
+            *full[:2],
+            _shard(tool, 1, 2, edit, environment={"gpu": "other"}),
+        ],
+        "shards differ in registry_sha256": [
+            *full[:2],
+            _shard(tool, 1, 2, edit, registry_sha256="x"),
+        ],
+        "the shards ran another registry than this checkout's": [
+            {**s, "registry_sha256": "x"} for s in full
+        ],
+    }
+    for problem, shards in cases.items():
+        code, summary = _merge(tool, monkeypatch, tmp_path, shards)
+        assert code == 1 and not summary["ok"]
+        assert summary["problems"] == [problem]
+
+    first_unreleased = [_shard(tool, 0, 1, t2i, heads_released=False), *full[1:]]
+    code, summary = _merge(tool, monkeypatch, tmp_path, first_unreleased)
+    assert code == 1 and not summary["heads_released"]
