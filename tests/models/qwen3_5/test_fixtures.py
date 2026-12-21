@@ -194,7 +194,7 @@ def test_materialize_is_byte_exact_and_verifiable(tmp_path, synthetic):
 
 @pytest.mark.parametrize("key", ["revision", "content_sha256"])
 def test_verify_rejects_a_stale_fixture_record(tmp_path, synthetic, key):
-    checkpoint, record = synthetic
+    checkpoint, _, _, record = synthetic
     target = slices.materialize(checkpoint, tmp_path / "l4", "l4", record)
     path = target / slices.RECORD_FILE
     stale = json.loads(path.read_text(encoding="utf-8"))
