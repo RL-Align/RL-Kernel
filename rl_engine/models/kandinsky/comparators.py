@@ -41,7 +41,12 @@ def _require_positive_number(value: Any, name: str) -> float:
         isinstance(value, (int, float)) and not isinstance(value, bool),
         f"{name} must be a finite positive number, got {value!r}",
     )
-    normalized = float(value)
+    try:
+        normalized = float(value)
+    except (OverflowError, ValueError) as exc:
+        raise FixtureComparisonError(
+            f"{name} must be a finite positive number, got {value!r}"
+        ) from exc
     _require(
         math.isfinite(normalized) and normalized > 0.0,
         f"{name} must be a finite positive number, got {value!r}",
@@ -54,7 +59,12 @@ def _require_nonnegative_number(value: Any, name: str) -> float:
         isinstance(value, (int, float)) and not isinstance(value, bool),
         f"{name} must be a finite non-negative number, got {value!r}",
     )
-    normalized = float(value)
+    try:
+        normalized = float(value)
+    except (OverflowError, ValueError) as exc:
+        raise FixtureComparisonError(
+            f"{name} must be a finite non-negative number, got {value!r}"
+        ) from exc
     _require(
         math.isfinite(normalized) and normalized >= 0.0,
         f"{name} must be a finite non-negative number, got {value!r}",
@@ -220,7 +230,7 @@ class TensorComparison:
         }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class FixtureTensorPair:
     """Named candidate/reference pair with stream and boundary metadata."""
 

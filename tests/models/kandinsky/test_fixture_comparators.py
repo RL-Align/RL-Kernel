@@ -272,6 +272,46 @@ def test_compare_fixture_tracks_first_mismatch_by_stream_and_boundary():
     assert json.loads(json.dumps(payload, allow_nan=False)) == payload
 
 
+def test_fixture_tensor_pair_identity_comparison_does_not_evaluate_tensor_truth():
+    first = FixtureTensorPair(
+        name="latent",
+        stream="video",
+        boundary="step0",
+        candidate=torch.zeros(2, 2),
+        reference=torch.ones(2, 2),
+    )
+    second = FixtureTensorPair(
+        name="latent",
+        stream="video",
+        boundary="step0",
+        candidate=torch.zeros(2, 2),
+        reference=torch.ones(2, 2),
+    )
+    assert first == first
+    assert first != second
+    assert [first].index(first) == 0
+
+
+def test_huge_integer_validation_errors_are_wrapped():
+    with pytest.raises(FixtureComparisonError, match="finite non-negative"):
+        ComparisonLimits(max_abs_error=10**400)
+    tensor = torch.zeros(2)
+    with pytest.raises(FixtureComparisonError, match="finite positive"):
+        compare_tensors(
+            tensor,
+            tensor,
+            stream="video",
+            boundary="huge",
+            epsilon=10**400,
+        )
+    with pytest.raises(FixtureComparisonError, match="finite non-negative"):
+        ThresholdProposal(
+            case_id="seed17",
+            proposed_thresholds={"max_abs_error": 10**400},
+            reference_variance={"max_abs_error": 0.0},
+        )
+
+
 def test_empty_tensor_metrics_are_zero():
     empty = torch.empty((0, 3), dtype=torch.float32)
     other = torch.empty((0, 3), dtype=torch.float32)
