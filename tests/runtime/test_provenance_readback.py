@@ -563,6 +563,17 @@ def test_review4_normalized_field_helpers_and_aliases():
         ("execution", "operator"),
         ("execution", "operator", "actual_backend"),
     ]
+    assert [
+        path
+        for path, _ in rb.iter_normalized_mapping_entries(
+            {"execution": {"sequences": [{"operator": {"actual_backend": "core.v1"}}]}}
+        )
+    ] == [
+        ("execution",),
+        ("execution", "sequences"),
+        ("execution", "sequences", "0", "operator"),
+        ("execution", "sequences", "0", "operator", "actual_backend"),
+    ]
     with pytest.raises(ValueError, match="malformed"):
         rb.collect_dotted_path_evidence(
             {"operator..actual_backend": "other.v1"}, "operator.actual_backend"
@@ -622,6 +633,15 @@ def test_extract_actual_backend_scalar_aliases_are_order_independent():
     for execution in conflict_orders:
         with pytest.raises(ValueError, match="conflicting scalar actual backend"):
             rb.extract_actual_backend({"execution": execution}, role="gemm")
+    for execution in conflict_orders:
+        with pytest.raises(ValueError, match="conflicting scalar actual backend"):
+            rb.extract_actual_backend(
+                {
+                    "actual_backend": backend,
+                    "execution": {**execution, "meta.note": 1},
+                },
+                role="gemm",
+            )
     for execution in (
         {"operator": backend, "Operator": backend, "meta": {"note": 1}},
         {"Operator": backend, "meta": {"note": 1}, "operator": backend},

@@ -145,9 +145,10 @@ def iter_normalized_mapping_entries(
     """Yield ``(normalized_path_segments, raw_value)`` for nested/dotted mappings.
 
     Dotted keys are expanded to their normalized segments, mappings are traversed
-    recursively, and list/tuple containers are traversed transparently without adding
-    index segments. Shared by source-provenance field cross-checks so case/dotted/nested
-    aliases follow the same recognition rules as dotted path extraction.
+    recursively, and list/tuple entries add string index segments so raw traversal
+    and flattened dotted paths agree on container depth. Shared by source-provenance
+    field cross-checks so case/dotted/nested aliases follow the same recognition
+    rules as dotted path extraction.
     """
     if isinstance(value, Mapping):
         for key, raw in value.items():
@@ -159,9 +160,11 @@ def iter_normalized_mapping_entries(
             if isinstance(raw, (Mapping, list, tuple)):
                 yield from iter_normalized_mapping_entries(raw, prefix=path)
     elif isinstance(value, (list, tuple)):
-        for item in value:
+        for index, item in enumerate(value):
             if isinstance(item, (Mapping, list, tuple)):
-                yield from iter_normalized_mapping_entries(item, prefix=prefix)
+                yield from iter_normalized_mapping_entries(
+                    item, prefix=(*prefix, str(index))
+                )
 
 
 def collect_dotted_path_evidence(
@@ -1579,6 +1582,29 @@ def extract_actual_backend(provenance: Mapping[str, Any], *, role: str) -> tuple
         details = ", ".join(f"{path}={item!r}" for path, item in direct)
         raise ValueError(f"conflicting actual backend evidence: {details}")
 
+    scalar_labels = {
+        ("execution", "operator"): "execution.operator",
+        ("operator",): "operator",
+    }
+    scalar_evidence: dict[tuple[str, ...], list[str]] = {}
+    for entry_path, raw in iter_normalized_mapping_entries(mapping):
+        if entry_path not in scalar_labels:
+            continue
+        if raw is None:
+            continue
+        if isinstance(raw, str):
+            if raw.strip():
+                scalar_evidence.setdefault(entry_path, []).append(raw)
+            continue
+        if isinstance(raw, Mapping):
+            # A mapping under execution.operator is expected; ignore it here.
+            continue
+        raise ValueError(f"invalid scalar backend at {scalar_labels[entry_path]}: {raw!r}")
+    scalar_values = {value for values in scalar_evidence.values() for value in values}
+    if len(scalar_values) > 1:
+        details = ", ".join(sorted(scalar_values))
+        raise ValueError(f"conflicting scalar actual backend evidence: {details}")
+
     gemm_evidence: list[tuple[str, str]] = []
     for path in ("execution.gemm_backend", "gemm_backend"):
         present, value = _present_backend(mapping, path)
@@ -1668,28 +1694,6 @@ def extract_actual_backend(provenance: Mapping[str, Any], *, role: str) -> tuple
         if present:
             return value, path
 
-    scalar_labels = {
-        ("execution", "operator"): "execution.operator",
-        ("operator",): "operator",
-    }
-    scalar_evidence: dict[tuple[str, ...], list[str]] = {}
-    for entry_path, raw in iter_normalized_mapping_entries(mapping):
-        if entry_path not in scalar_labels:
-            continue
-        if raw is None:
-            continue
-        if isinstance(raw, str):
-            if raw.strip():
-                scalar_evidence.setdefault(entry_path, []).append(raw)
-            continue
-        if isinstance(raw, Mapping):
-            # A mapping under execution.operator is expected; ignore it here.
-            continue
-        raise ValueError(f"invalid scalar backend at {scalar_labels[entry_path]}: {raw!r}")
-    scalar_values = {value for values in scalar_evidence.values() for value in values}
-    if len(scalar_values) > 1:
-        details = ", ".join(sorted(scalar_values))
-        raise ValueError(f"conflicting scalar actual backend evidence: {details}")
     if scalar_values:
         # Fixed alias precedence independent of mapping key insertion order.
         for target_path in (("execution", "operator"), ("operator",)):

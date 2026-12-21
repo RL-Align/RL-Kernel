@@ -3194,73 +3194,73 @@ _SPLIT_PLAN_DIGEST_KEYS = frozenset(
 )
 
 
+def _parse_split_plan_field(source_key: str, raw: Any, path: str) -> Any:
+    canonical = _SPLIT_PLAN_FIELD_MAP[source_key]
+    if source_key == "actual_split_boundaries":
+        if not isinstance(raw, (list, tuple)):
+            raise ValueError(f"{path}.{source_key} must be a list of boundaries")
+        boundaries: list[tuple[int, int]] = []
+        previous_end: int | None = None
+        for interval in raw:
+            if not isinstance(interval, (list, tuple)) or len(interval) != 2:
+                raise ValueError(f"{path}.{source_key} entries must be two-int pairs")
+            start, end = interval
+            if (
+                isinstance(start, bool)
+                or isinstance(end, bool)
+                or not isinstance(start, int)
+                or not isinstance(end, int)
+                or start < 0
+                or end <= start
+            ):
+                raise ValueError(f"{path}.{source_key} requires 0 <= start < end")
+            if previous_end is not None and start != previous_end:
+                raise ValueError(f"{path}.{source_key} must be contiguous in order")
+            previous_end = end
+            boundaries.append((start, end))
+        return tuple(boundaries)
+    if canonical in {"requested_mode", "actual_mode"}:
+        if not isinstance(raw, str) or raw not in SPLIT_MODES:
+            raise ValueError(f"{path}.{source_key} has invalid split mode {raw!r}")
+        return raw
+    if canonical in {"requested_split_size", "actual_split_size", "splits"}:
+        if raw is None:
+            if canonical == "splits":
+                raise ValueError(f"{path}.{source_key} must be a positive int")
+            return None
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+            raise ValueError(f"{path}.{source_key} must be a positive int")
+        return raw
+    if canonical == "acc_dtype":
+        acc = normalize_accumulator_dtype(raw)
+        if acc != "float32":
+            raise ValueError(f"{path}.{source_key} must be float32")
+        return acc
+    if canonical == "fallback":
+        if not isinstance(raw, bool):
+            raise ValueError(f"{path}.{source_key} must be bool")
+        return raw
+    if canonical == "fallback_reason":
+        if raw is None:
+            return None
+        if isinstance(raw, str) and raw.strip():
+            return raw
+        raise ValueError(f"{path}.{source_key} must be non-empty string or None")
+    if raw is None:
+        if canonical in {"merge_order", "backend", "source"}:
+            raise ValueError(f"{path}.{source_key} must be a non-empty string")
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"{path}.{source_key} must be a non-empty string")
+    return raw
+
+
 def _parse_split_plan_fields(mapping: Mapping[str, Any], path: str) -> dict[str, Any]:
     plan: dict[str, Any] = {}
     for source_key, canonical in _SPLIT_PLAN_FIELD_MAP.items():
         if source_key not in mapping:
             continue
-        raw = mapping[source_key]
-        if source_key == "actual_split_boundaries":
-            if not isinstance(raw, (list, tuple)):
-                raise ValueError(f"{path}.{source_key} must be a list of boundaries")
-            boundaries: list[tuple[int, int]] = []
-            previous_end: int | None = None
-            for interval in raw:
-                if not isinstance(interval, (list, tuple)) or len(interval) != 2:
-                    raise ValueError(f"{path}.{source_key} entries must be two-int pairs")
-                start, end = interval
-                if (
-                    isinstance(start, bool)
-                    or isinstance(end, bool)
-                    or not isinstance(start, int)
-                    or not isinstance(end, int)
-                    or start < 0
-                    or end <= start
-                ):
-                    raise ValueError(f"{path}.{source_key} requires 0 <= start < end")
-                if previous_end is not None and start != previous_end:
-                    raise ValueError(f"{path}.{source_key} must be contiguous in order")
-                previous_end = end
-                boundaries.append((start, end))
-            plan[canonical] = tuple(boundaries)
-        elif canonical in {"requested_mode", "actual_mode"}:
-            if not isinstance(raw, str) or raw not in SPLIT_MODES:
-                raise ValueError(f"{path}.{source_key} has invalid split mode {raw!r}")
-            plan[canonical] = raw
-        elif canonical in {"requested_split_size", "actual_split_size", "splits"}:
-            if raw is None:
-                if canonical == "splits":
-                    raise ValueError(f"{path}.{source_key} must be a positive int")
-                plan[canonical] = None
-            elif isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
-                raise ValueError(f"{path}.{source_key} must be a positive int")
-            else:
-                plan[canonical] = raw
-        elif canonical == "acc_dtype":
-            acc = normalize_accumulator_dtype(raw)
-            if acc != "float32":
-                raise ValueError(f"{path}.{source_key} must be float32")
-            plan[canonical] = acc
-        elif canonical == "fallback":
-            if not isinstance(raw, bool):
-                raise ValueError(f"{path}.{source_key} must be bool")
-            plan[canonical] = raw
-        elif canonical == "fallback_reason":
-            if raw is None:
-                plan[canonical] = None
-            elif isinstance(raw, str) and raw.strip():
-                plan[canonical] = raw
-            else:
-                raise ValueError(f"{path}.{source_key} must be non-empty string or None")
-        else:
-            if raw is None:
-                if canonical in {"merge_order", "backend", "source"}:
-                    raise ValueError(f"{path}.{source_key} must be a non-empty string")
-                plan[canonical] = None
-            elif not isinstance(raw, str) or not raw.strip():
-                raise ValueError(f"{path}.{source_key} must be a non-empty string")
-            else:
-                plan[canonical] = raw
+        plan[canonical] = _parse_split_plan_field(source_key, mapping[source_key], path)
     return plan
 
 
@@ -3364,11 +3364,10 @@ def _extract_source_split_plans(provenance: Mapping[str, Any]) -> list[dict[str,
             field_key = _split_plan_raw_field_key(raw_key)
             if field_key is None:
                 continue
-            value = raw_value
-            if field_key == "split_kv_accum_dtype":
-                # Compare equivalent dtype spellings (fp32/float32, bf16/...) in
-                # canonical form before checking sibling/plan consistency.
-                value = normalize_accumulator_dtype(raw_value)
+            # Validate and canonicalize every occurrence before equality/conflict
+            # checks so bool/int or bool/float Python equality cannot mask invalid
+            # or conflicting alias values regardless of insertion order.
+            value = _parse_split_plan_field(field_key, raw_value, path)
             if field_key in fields and fields[field_key] != value:
                 raise ValueError(f"conflicting split plan summary at {path}.{raw_key}")
             fields[field_key] = value
@@ -5648,6 +5647,45 @@ _AUX_SCOPED_ACCUMULATOR_EVIDENCE_FIELDS = frozenset(
     {"accumulator_dtype", "acc_dtype", "accum_dtype"}
 )
 _AUX_REQUESTED_BACKEND_EVIDENCE_FIELDS = frozenset({"requested_backend"})
+_AUX_DTYPE_ALIAS_FIELDS = _AUX_SCOPED_ACCUMULATOR_EVIDENCE_FIELDS | {"split_kv_accum_dtype"}
+_AUX_SPLIT_INT_ALIAS_FIELDS = frozenset(
+    {"requested_split_kv_size", "actual_split_kv_size", "actual_split_kv_count"}
+)
+
+
+def _canonical_aux_alias_value(segments: tuple[str, ...], value: str) -> Any:
+    """Return a field-appropriate canonical value for alias conflict checks."""
+    relative = _strip_aux_source_prefix(segments)
+    tail = relative[-1] if relative else (segments[-1] if segments else "")
+    if tail in _AUX_DTYPE_ALIAS_FIELDS:
+        try:
+            return ("dtype", normalize_accumulator_dtype(value))
+        except ValueError:
+            return ("raw", value)
+    if tail in {"production_ready", "reference_only", "fused_lm_head"}:
+        return ("bool_text", value.strip().lower())
+    if tail == "split_kv_fallback":
+        lowered = value.strip().lower()
+        return ("bool_text", lowered) if lowered in {"true", "false"} else ("raw", value)
+    if tail == "profile_only":
+        lowered = value.strip().lower()
+        if lowered in {"false", "0", "no", "off"}:
+            return ("bool", False)
+        if lowered in {"true", "1", "yes", "on"}:
+            return ("bool", True)
+        return ("raw", value)
+    if tail in _AUX_SPLIT_INT_ALIAS_FIELDS:
+        stripped = value.strip()
+        if re.fullmatch(r"-?[0-9]+", stripped):
+            return ("int", int(stripped))
+        return ("raw", value)
+    if tail == "actual_split_boundaries":
+        try:
+            parsed = json.loads(value)
+        except (TypeError, ValueError):
+            return ("raw", value)
+        return ("json", canonical_json(parsed))
+    return value
 
 
 def _validate_aux_policy_evidence(
@@ -5676,7 +5714,9 @@ def _validate_aux_policy_evidence(
             )
             continue
         segments = normalize_field_segments(aux_key)
-        normalized_groups.setdefault(".".join(segments), []).append((aux_key, aux_value))
+        normalized_groups.setdefault(".".join(segments), []).append(
+            (aux_key, _canonical_aux_alias_value(segments, aux_value))
+        )
         tail = segments[-1]
         lowered_value = aux_value.strip().lower()
         aux_path = f"{op_path}.auxiliary_evidence.{aux_key}"
@@ -6991,10 +7031,14 @@ def _iter_standard_attention_entries(
                 yield from _iter_standard_attention_entries(item, (*path, str(index)))
 
 
-def _normalize_descriptor_scope(scope: tuple[str, ...]) -> tuple[str, ...]:
-    # "semantic" is a dotted-alias namespace for the semantic_op field family
-    # (e.g. semantic.op / semantic.backend_id), not a distinct descriptor.
-    return tuple(part for part in scope if part != "semantic")
+def _descriptor_scope(path: tuple[str, ...], suffix_len: int) -> tuple[str, ...]:
+    scope = path[:-suffix_len] if suffix_len else path
+    # Only the supported dotted field-suffix alias immediately adjacent to the
+    # matched field is dropped (semantic.op / semantic.backend_id); ancestor
+    # path segments remain part of the exact descriptor scope.
+    if scope and scope[-1] == "semantic":
+        scope = scope[:-1]
+    return scope
 
 
 def _qsa_prefixed_scopes(
@@ -7006,7 +7050,7 @@ def _qsa_prefixed_scopes(
         if field is None:
             continue
         if _is_qsa_prefixed_value(value):
-            scopes.append(_normalize_descriptor_scope(path[:-length]))
+            scopes.append(_descriptor_scope(path, length))
     return scopes
 
 
@@ -7018,7 +7062,7 @@ def _qsa_scope_exempts(
     length = _descriptor_field_suffix_len(path, field)
     if not length:
         return False
-    scope = _normalize_descriptor_scope(path[:-length])
+    scope = _descriptor_scope(path, length)
     return scope in qsa_scopes
 
 
@@ -7250,6 +7294,13 @@ def _source_path_is_malformed_extension(
             allowed = (*scope, field)
             if len(normalized_path) > len(allowed) and normalized_path[: len(allowed)] == allowed:
                 return True
+    # Opaque/hashed/sequence-depth scopes are recognized by position rather than
+    # an explicit scope tuple; any suffix beyond a recognized field fails closed.
+    for prefix_len in range(1, len(path)):
+        prefix = path[:prefix_len]
+        tail = prefix[-1]
+        if tail in fields and _source_path_is_recognized(prefix, tail, scopes):
+            return True
     return False
 
 
@@ -9279,7 +9330,8 @@ def aggregate_role_readbacks(
         "source",
     )
     merged_aux: dict[str, str] = {}
-    merged_normalized_aux: dict[str, tuple[str, str]] = {}
+    merged_aux_canonical: dict[str, Any] = {}
+    merged_normalized_aux: dict[str, tuple[str, Any]] = {}
     for _, entry in parsed_entries:
         for field_name in semantic_fields:
             if getattr(entry, field_name) != getattr(first, field_name):
@@ -9290,19 +9342,28 @@ def aggregate_role_readbacks(
         for key, value in entry.auxiliary_evidence.items():
             if is_selector_dependent_aux_key(key):
                 continue
-            normalized_key = key if has_malformed_field_segments(key) else normalize_field_key(key)
+            malformed_key = has_malformed_field_segments(key)
+            normalized_key = key if malformed_key else normalize_field_key(key)
+            canonical_value = (
+                ("raw", value)
+                if malformed_key
+                else _canonical_aux_alias_value(normalize_field_segments(key), value)
+            )
             if normalized_key in merged_normalized_aux:
                 prior_key, prior_value = merged_normalized_aux[normalized_key]
-                if prior_value != value:
+                if prior_value != canonical_value:
                     raise ValueError(
                         f"aggregate auxiliary evidence conflict at {key!r} "
                         f"(normalized alias of {prior_key!r})"
                     )
             else:
-                merged_normalized_aux[normalized_key] = (key, value)
-            if key in merged_aux and merged_aux[key] != value:
-                raise ValueError(f"aggregate auxiliary evidence conflict at {key!r}")
-            merged_aux[key] = value
+                merged_normalized_aux[normalized_key] = (key, canonical_value)
+            if key in merged_aux_canonical:
+                if merged_aux_canonical[key] != canonical_value:
+                    raise ValueError(f"aggregate auxiliary evidence conflict at {key!r}")
+            else:
+                merged_aux_canonical[key] = canonical_value
+                merged_aux[key] = value
     all_reasons = sorted(
         {
             reason
