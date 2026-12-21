@@ -119,21 +119,43 @@ python -m rl_engine.integrations.orchestrators.areal.experiments.outcome.pilot_a
 
 ```bash
 python -m rl_engine.integrations.orchestrators.areal.experiments.outcome.pilot_summary \
-    --runs "$RUNS/pilot_a-B0-s1" "$RUNS/pilot_a-B1-s1" ["$RUNS/pilot_b-B2-s1"] \
-    --seed 1 --out "$SUMMARY"
+    --runs "$RUNS/pilot_a-B0-s1" "$RUNS/pilot_a-B1-s1" ["$RUNS/pilot_b-B2-s1"] ["$RUNS/<B0+ run>"] \
+    --seed 1 --out "$SUMMARY" [--protocol <yaml>] [--frozen-targets-from <pilot_summary.json>]
 ```
 
 - Pilot a and pilot b are separate protocol phases, so the report above never pairs B2 with B0;
   the summary joins the runs of one seed and scores them with the same functions (targets from
-  B0, sustained time-to-target, margins, `classify_pilot_outcome`). B0+ is shown if given and
-  left out of the decision.
-- Missing, failed and censored arms stay in the table. The decision is marked provisional, with
-  its reasons, when an arm is missing, B0 does not reach the target, a run failed or deviates from
-  the protocol, controls differ, realized staleness is confounded, B1 has no passed strict gate, or
-  B2 has no verified preset adherence.
+  B0, sustained time-to-target, margins, `classify_pilot_outcome`). B2 has not run yet: until it
+  does, the summary covers B0 and B1 and says so.
+- **B0+** (native with the mismatch correction) is optional: give a run of the pilots' mode and
+  seed (phase `full_async`) and it gets a row in the tables. It takes no part in the decision,
+  which is about the RL-Kernel arms.
+- **Several runs of one arm.** A rerun keeps the run id, so runs are named by AReaL's trial name
+  (run id plus launch time). Give every run, also failed and stopped ones. The first completed
+  run by launch time is used, whatever the order or the scores; the others are listed. Any
+  choice makes the decision provisional, and more than one rerun or completed run is called out.
+- **Uninformative task.** When B0's gain is below the protocol's minimum there is no target; the
+  outcome is `uninformative` and the next step is to revise the protocol (Targets, rule 4).
+- **Matched controls** are redone against the B0 run the summary uses. The run's own
+  `matching.json` counts only if it names the same two runs; it adds the code fingerprints.
+- **B2's exemptions** are exact keys (`B2_ARM_KEYS`, `B2_AMENDED_KEYS`): its phase and consistency
+  selection, and the RL-Kernel revision, launcher, code and built `_C` that relaxed needs. The
+  latter are a matched control in the protocol, so the decision text states them as a protocol
+  amendment. `code.software.capture` (it defines the clocks), the protocol, graders, evaluation,
+  data preparation and a clean tree stay matched.
+- **`--frozen-targets-from`** scores a later seed on pilot a's targets. The file must be a summary
+  of the pilot seed under the same targets rule, with targets from its own completed B0. The
+  protocol accepts `frozen_targets` only once its status is `accepted`, so the decision stays
+  provisional, and the file's sha256 is recorded.
+- **Provisional.** The decision lists its reasons when an arm is missing or has several runs, B0
+  does not reach the target, a run failed, deviates from the protocol or ran from a dirty tree,
+  controls differ or are not verified, realized staleness is confounded, B1 has no passed strict
+  gate, B2 has no preset selection or no verified adherence, targets are frozen outside the
+  protocol, or the seed is not registered for the phase.
+- **Resolution.** The time ratio is shown with its value had the arm reached the target one
+  evaluation earlier or later. The step-time interval resamples blocks of 30 updates, because
+  update durations are autocorrelated.
 - B1 is called bitwise only with a passed strict gate (`consistency.json`); B2 (relaxed) never is.
-  B2's matched-controls check lists the differences it has by construction (phase, launcher,
-  RL-Kernel environment, revision, code and built `_C`) apart, never dropping them; the outcome
-  definitions (protocol, graders, evaluation, data preparation, baseline) must still match.
 - Writes `pilot_summary.json`, `PILOT_SUMMARY.md`, `comment-872.md` (a draft of the #872
-  summary comment, chart links as `{{ASSET:<file>}}`) and `figures/`; no paths, hosts or users.
+  summary comment, chart links as `{{ASSET:<file>}}`) and `figures/`, with the protocol file's
+  sha256 and the RL-Kernel revision that made them; no absolute paths, hosts or users.

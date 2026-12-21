@@ -13,67 +13,105 @@ with B0. This module joins them into one comparison and scores it with the task 
 - the pilot decision: ``classify_pilot_outcome`` through ``report.pilot_decision`` on the
   RL-Kernel arms (B1, B2) paired with B0 by seed; B0+ (if a run is given) is shown in the
   table and left out of the decision;
-- per arm: matched controls against B0 (task 18's ``matching``: the run's ``matching.json``,
-  else computed from both run directories; for B2 through ``b2_view``), same-version
+- per arm: matched controls against the B0 run used here (task 18's ``matching``, redone from
+  both run directories and combined with the run's ``matching.json`` when that names the same
+  runs; for B2 through ``b2_view``, whose exemptions are listed key by key), same-version
   consistency (task 18's ``consistency.json``: B1's zero-mismatch gate verdict, observed rates
   for the others), B2's preset identity and adherence (``preset_selection.json``,
   ``preset_evidence.json``), the step-time breakdown (task 18's ``pilot_a_report.step_breakdown``);
 - what to confirm next, from the protocol's ``pilot_decision.outcomes``.
 
-Missing or censored arms and negative results are reported, never dropped. The decision is
-marked provisional, with reasons, when an arm is missing, B0 does not reach its target, a run
-failed or deviates from the protocol or preset, controls do not match, or realized staleness
-is confounded.
+Missing or censored arms and negative results are reported, never dropped. When B0's gain is
+below the protocol's minimum the outcome is ``uninformative``: the protocol is revised before any
+further run (Targets, rule 4). The decision is marked provisional, with reasons, when an arm is
+missing or has several runs, B0 does not reach its target, a run failed, deviates from the protocol
+or preset or ran from a dirty tree, controls do not match or are not verified against the B0 run
+used, targets are frozen outside the protocol, or realized staleness is confounded. B2's
+exemptions from the matched controls are stated as a protocol amendment.
+
+An arm may have several runs with one run id (a rerun keeps it): give all of them. The first
+completed one by launch time is used (``choose_run``) and the others are listed.
 
     python -m rl_engine.integrations.orchestrators.areal.experiments.outcome.pilot_summary \\
-        --runs <run dir> [...] --out <dir> [--protocol <yaml>] [--seed 1] [--no-figures]
+        --runs <run dir> [...] --out <dir> [--protocol <yaml>] [--seed 1] \\
+        [--frozen-targets-from <pilot a's pilot_summary.json>] [--no-figures]
 
 Writes ``pilot_summary.json``, ``PILOT_SUMMARY.md``, ``comment-872.md`` (draft for the #872
-summary comment, chart links as ``{{ASSET:<file>}}``) and ``figures/``. No paths, hosts or
-users are written; runs are named by their run ids.
+summary comment, chart links as ``{{ASSET:<file>}}``) and ``figures/``. No absolute paths, hosts
+or users are written; runs are named by their trial names (run id plus launch time). The
+protocol file's sha256 and the RL-Kernel revision that made the summary are recorded.
 """
 
 from __future__ import annotations
 
 import argparse
 import copy
+import functools
+import hashlib
+import itertools
 import json
+import random
 import statistics
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from rl_engine.integrations.orchestrators.areal.experiments import protocol as protocol_module
 from rl_engine.integrations.orchestrators.areal.experiments.outcome import (
     matching,
     pilot_a_report,
     report,
+    revisions,
 )
 from rl_engine.integrations.orchestrators.areal.experiments.outcome.protocol_view import (
     ProtocolView,
     load_view,
 )
+from rl_engine.integrations.orchestrators.areal.experiments.outcome.spec import REPO_ROOT
 
-SCHEMA = "rlkernel.areal.outcome.pilot_summary.v1"
+SCHEMA = "rlkernel.areal.outcome.pilot_summary.v2"
+OWN_TARGETS = "this seed's B0"
 PILOT_SEED = 1  # the seed of phases pilot_a and pilot_b
 # B2's per-run files (written by the B2 launch path; read here only).
 PRESET_SELECTION_FILE = "preset_selection.json"
 PRESET_EVIDENCE_FILE = "preset_evidence.json"
-# Matched-controls differences B2 has by construction ("<source>.<key>" prefixes of
-# ``matching.compare``): it is a separate phase, its consistency selection travels in RL-Kernel's
-# own environment, and it needs RL-Kernel code (Python and kernels) newer than pilot a's tree, so a
-# fresh build with its own ``_C``. They are listed apart, never dropped.
-B2_EXPECTED = (
+# Matched-controls keys ("<source>.<key>" of ``matching.compare``) on which B2 may differ from
+# pilot a's B0, listed one by one: anything else that differs is a mismatch. In particular these
+# stay matched: ``code.software.capture`` (it defines the clocks behind time-to-target),
+# ``code.software.spec`` and ``.baseline``, the protocol, graders, evaluation and data
+# preparation, and ``revisions.rl_kernel.git.dirty``.
+B2_SELECTION_ENV = (  # the consistency selection, exported by the task 1 and task 2 interfaces
+    "RL_KERNEL_MODE", "RL_KERNEL_CONSISTENCY",
+    "RL_KERNEL_ATTENTION_CASE", "RL_KERNEL_FFN_CASE", "RL_KERNEL_LOGP_CASE",
+    "RL_KERNEL_GROUPS", "RL_KERNEL_GROUP_MODE", "RL_KERNEL_MODEL_FAMILY", "RL_KERNEL_PRESET",
+    "RL_KERNEL_GROUPS_VALIDATED",
+)  # fmt: skip
+B2_ARM_KEYS = ("spec.phase", *(f"spec.extra_env.{name}" for name in B2_SELECTION_ENV))
+# The protocol lists the software revisions as a matched control, so these are a stated amendment
+# to it: relaxed needs RL-Kernel code, a launcher and a kernel build newer than pilot a's tree.
+B2_AMENDED_KEYS = (
     "arm.launcher",
-    "spec.phase",
-    "spec.extra_env.RL_KERNEL_",
-    "revisions.rl_kernel.git",
+    "revisions.rl_kernel.git.commit",
+    "revisions.rl_kernel.git.describe",
+    "revisions.rl_kernel.git.tree",
     "revisions.rl_kernel.tree_id",
-    "revisions.rl_kernel.c_ext",
-    "code.software.",
+    "revisions.rl_kernel.c_ext.name",
+    "revisions.rl_kernel.c_ext.sha256_16",
+    "code.software.arms",
+    "code.software.backends",
+    "code.software.common",
+    "code.software.csrc",
+    "code.software.distributed",
+    "code.software.engines",
+    "code.software.launcher",
+    "code.software.prototype",
+    "code.software.run_arm",
 )
-# ... except these, which define the runs and must still match.
-B2_STILL_MATCHED = ("code.software.baseline",)
+B2_EXPECTED = frozenset(B2_ARM_KEYS + B2_AMENDED_KEYS)
+# Update durations are autocorrelated (they follow the output length, which drifts over tens of
+# updates), so the step-time interval resamples blocks of updates, not single updates.
+BLOCK_UPDATES = 30
 COMBINED_PHASE = "pilot"
 PHASE_OF_ARM = {"B0": "pilot_a", "B1": "pilot_a", "B2": "pilot_b"}
 PILOT_ARMS = ("B0", "B1", "B2")
@@ -96,6 +134,7 @@ class PilotRun:
     gate: dict[str, Any] | None = None  # consistency.json (task 18 consistency_gate)
     matching: dict[str, Any] | None = None  # matching.json (after the run)
     run_dir: Path | None = None
+    trial: str | None = None  # AReaL trial name: run id plus launch time, unique per launch
 
     @property
     def run_id(self) -> str:
@@ -104,6 +143,31 @@ class PilotRun:
     @property
     def arm(self) -> str:
         return str(self.record.get("arm"))
+
+    @property
+    def label(self) -> str:
+        """Names one launch: a rerun keeps the run id, so the id alone does not."""
+
+        return self.trial or self.source
+
+    @property
+    def created(self) -> str | None:
+        value = (self.record.get("revisions") or {}).get("created")
+        return str(value) if value else None
+
+    @property
+    def progress(self) -> str:
+        record = self.record
+        return (
+            f"{record.get('status')} at {record.get('steps_completed')}/"
+            f"{record.get('steps_planned')} updates"
+        )
+
+    @property
+    def completed(self) -> bool:
+        planned = int(self.record.get("steps_planned") or 0)
+        done = int(self.record.get("steps_completed") or 0)
+        return self.record.get("status") == "completed" and planned > 0 and done >= planned
 
 
 def load_run(path: Path) -> PilotRun:
@@ -114,6 +178,7 @@ def load_run(path: Path) -> PilotRun:
         file = run_dir / name
         return json.loads(file.read_text(encoding="utf-8")) if file.is_file() else None
 
+    trial = (optional("launch/run.json") or {}).get("trial_name")
     return PilotRun(
         record,
         run_dir.name,
@@ -122,6 +187,7 @@ def load_run(path: Path) -> PilotRun:
         gate=optional("consistency.json"),
         matching=optional("matching.json"),
         run_dir=run_dir if path.is_dir() else None,
+        trial=str(trial) if trial else None,
     )
 
 
@@ -131,13 +197,52 @@ def load_run(path: Path) -> PilotRun:
 @dataclass
 class Selection:
     runs: dict[str, PilotRun] = field(default_factory=dict)  # arm -> run used
-    reported_only: list[dict[str, Any]] = field(default_factory=list)  # reruns etc.
+    reported_only: list[dict[str, Any]] = field(default_factory=list)  # other attempts
     excluded: list[dict[str, Any]] = field(default_factory=list)
+    reasons: list[str] = field(default_factory=list)  # why the choice is provisional
 
 
-def _rank(run: PilotRun) -> tuple[int, int]:
-    record = run.record
-    return (int(record.get("status") == "completed"), int(record.get("steps_completed") or 0))
+def _launch_order(run: PilotRun) -> tuple[bool, str, str]:
+    return (run.created is None, run.created or "", run.label)
+
+
+def choose_run(arm: str, seed: int, members: Sequence[PilotRun]) -> tuple[PilotRun, list[str]]:
+    """The run that stands for ``arm``, and why the choice is provisional (empty: only one run).
+
+    The protocol's rerun policy: one rerun per failed run with the same seed, both reported. The
+    first completed run by launch time is used, whatever order the runs are given in and whatever
+    they score; without a completed run, the one with the most updates (first launched on a tie).
+    """
+
+    ordered = sorted(members, key=_launch_order)
+    completed = [run for run in ordered if run.completed]
+    used = completed[0] if completed else max(
+        ordered, key=lambda run: int(run.record.get("steps_completed") or 0)
+    )  # fmt: skip
+    if len(ordered) == 1:
+        return used, []
+    others = "; ".join(f"{run.label} ({run.progress})" for run in ordered if run is not used)
+    reasons = [
+        (
+            f"{arm} seed {seed} has {len(ordered)} runs: {used.label} ({used.progress}) is used "
+            f"(first completed by launch time), not used: {others}"
+            if completed
+            else f"{arm} seed {seed} has {len(ordered)} runs and none completed: {used.label} "
+            f"({used.progress}) is used, not used: {others}"
+        )
+    ]
+    if len(completed) > 1:
+        reasons.append(
+            f"{arm} seed {seed} has {len(completed)} completed runs; the protocol only allows a "
+            "rerun of a failed one"
+        )
+    if len(ordered) > 2:
+        reasons.append(
+            f"{arm} seed {seed} was launched {len(ordered)} times; the protocol allows one rerun"
+        )
+    if any(run.created is None for run in ordered):
+        reasons.append(f"{arm} seed {seed}: a run has no launch time, so their order is by name")
+    return used, reasons
 
 
 def select_runs(runs: Sequence[PilotRun], view: ProtocolView, seed: int) -> Selection:
@@ -146,8 +251,13 @@ def select_runs(runs: Sequence[PilotRun], view: ProtocolView, seed: int) -> Sele
     mode = str(view.phase("pilot_a")["rollout_mode"])
     selection = Selection()
     by_arm: dict[str, list[PilotRun]] = {}
+    seen: set[Path] = set()
     for run in runs:
         record = run.record
+        if run.run_dir is not None:
+            if run.run_dir.resolve() in seen:
+                continue  # the same directory given twice is one run
+            seen.add(run.run_dir.resolve())
         reason = None
         if run.arm not in PILOT_ARMS + OPTIONAL_ARMS:
             reason = f"arm {run.arm} is not a pilot arm"
@@ -158,16 +268,20 @@ def select_runs(runs: Sequence[PilotRun], view: ProtocolView, seed: int) -> Sele
         elif record.get("seed") != seed:
             reason = f"seed {record.get('seed')}, the pilot seed is {seed}"
         if reason:
-            selection.excluded.append({"run_id": run.run_id, "arm": run.arm, "reason": reason})
+            selection.excluded.append(
+                {"run_id": run.run_id, "run": run.label, "arm": run.arm, "reason": reason}
+            )
         else:
             by_arm.setdefault(run.arm, []).append(run)
     for arm, members in by_arm.items():
-        members.sort(key=_rank, reverse=True)
-        selection.runs[arm] = members[0]
-        for other in members[1:]:
+        used, reasons = choose_run(arm, seed, members)
+        selection.runs[arm] = used
+        selection.reasons += reasons
+        for other in sorted((m for m in members if m is not used), key=_launch_order):
             selection.reported_only.append(
-                {"run_id": other.run_id, "arm": arm, "status": other.record.get("status"),
-                 "reason": f"rerun of {arm}; {members[0].run_id} is used"}  # fmt: skip
+                {"run_id": other.run_id, "run": other.label, "directory": other.source,
+                 "arm": arm, "status": other.record.get("status"),
+                 "reason": f"{other.progress}; {used.label} is used for {arm}"}  # fmt: skip
             )
     return selection
 
@@ -224,20 +338,31 @@ def bitwise_status(arm: str, sv: Mapping[str, Any]) -> str:
 
 
 def b2_expected(key: str, diff: Mapping[str, Any] | None = None) -> bool:
-    """Whether a matched-controls difference is one B2 has by construction."""
+    """Whether a matched-controls difference is one B2 may have (exact keys only)."""
 
-    if any(key.startswith(prefix) for prefix in B2_STILL_MATCHED):
-        return False
     if key == "spec.extra_env" and diff is not None:
         # an empty extra_env flattens to one leaf; B2's selection export replaces it
         return all(diff.get(side) in ({}, None) for side in ("reference", "candidate"))
-    return any(key.startswith(prefix) for prefix in B2_EXPECTED)
+    if key == "revisions.rl_kernel.c_ext" and diff is not None:
+        # a tree without a built _C records null instead of the two leaves
+        return any(diff.get(side) is None for side in ("reference", "candidate"))
+    return key in B2_EXPECTED
 
 
 def b2_view(result: Mapping[str, Any]) -> dict[str, Any]:
-    """``matching.compare`` result with B2's expected differences moved out, verdict redone."""
+    """``matching.compare`` result with B2's exempted differences moved out, verdict redone.
+
+    A result that already went through a B2 view is classified again from scratch, so an older or
+    wider exemption list never survives into the summary.
+    """
 
     out = copy.deepcopy(dict(result))
+    for diff in out.pop("b2_expected_differences", None) or []:
+        source, _, rest = str(diff["key"]).partition(".")
+        control = out["controls"].setdefault(
+            matching.control_for(source, rest), {"compared": 0, "differences": []}
+        )
+        control["differences"].append(diff)
     expected: list[dict[str, Any]] = []
     for control in out["controls"].values():
         kept: list[dict[str, Any]] = []
@@ -245,61 +370,176 @@ def b2_view(result: Mapping[str, Any]) -> dict[str, Any]:
             (expected if b2_expected(str(diff["key"]), diff) else kept).append(diff)
         control["differences"] = kept
         control["matched"] = not kept
+    # Revision keys allowed by name when the run was launched face the same list.
+    allowed: list[dict[str, Any]] = []
+    for diff in out.get("allowed_revision_differences") or []:
+        (expected if b2_expected(str(diff["key"]), diff) else allowed).append(diff)
+    if allowed:
+        out["controls"].setdefault("software_revisions", {"compared": 0, "differences": []})
+        out["controls"]["software_revisions"]["differences"] += allowed
+        out["controls"]["software_revisions"]["matched"] = False
+    out["allowed_revision_differences"] = []
     mismatched = [name for name, control in out["controls"].items() if not control["matched"]]
     out["b2_expected_differences"] = expected
     out["mismatched_controls"] = mismatched
     out["matched"] = not mismatched
-    out["b2_rule"] = {"expected": list(B2_EXPECTED), "still_matched": list(B2_STILL_MATCHED)}
+    out["b2_rule"] = sorted(B2_EXPECTED)
     return out
+
+
+def _names_run(recorded: Mapping[str, Any], trial: Any, run: PilotRun) -> bool:
+    if trial and run.trial:
+        return str(trial) == run.trial
+    return recorded.get("run") in (run.run_id, run.source)
+
+
+def recorded_matching_problems(
+    result: Mapping[str, Any], run: PilotRun, reference: PilotRun
+) -> list[str]:
+    """Why a recorded ``matching.json`` is not about the two runs this summary uses."""
+
+    problems = []
+    trials = result.get("trials") or {}
+    for side, selected in (("reference", reference), ("candidate", run)):
+        recorded = result.get(side) or {}
+        if not _names_run(recorded, trials.get(side), selected):
+            named = trials.get(side) or recorded.get("run")
+            problems.append(f"its {side} is {named}, this summary uses {selected.label}")
+    flat = {
+        side: matching.flatten(selected.record.get("revisions") or {})
+        for side, selected in (("reference", reference), ("candidate", run))
+    }
+    prefix = "revisions."
+    for diff in result.get("allowed_revision_differences") or []:
+        key = str(diff["key"]).removeprefix(prefix)
+        for side in ("reference", "candidate"):
+            if flat[side] and flat[side].get(key) != diff.get(side):
+                problems.append(f"{prefix}{key} of its {side} is not the selected run's")
+    return problems
+
+
+def _artefacts(run: PilotRun) -> matching.RunArtefacts | None:
+    """The run's settings files, or None when the directory lacks one the comparison needs."""
+
+    if run.run_dir is None:
+        return None
+    artefacts = matching.RunArtefacts.from_dir(run.run_dir)
+    return artefacts if artefacts.spec and artefacts.config and artefacts.revisions else None
 
 
 def controls_against_b0(
     run: PilotRun, reference: PilotRun | None, view: ProtocolView
 ) -> dict[str, Any] | None:
-    """Task 18's matched-controls result for ``run`` against B0 (B2 through its view)."""
+    """Matched controls of ``run`` against the B0 run this summary uses (B2 through its view).
+
+    ``matching.json`` was written when the run ended and names its reference by run id, which a
+    rerun shares. So the comparison is redone here from the two run directories, and the recorded
+    result is used only for the runs it names: it adds the code fingerprints, which the B0
+    directory does not carry. ``ok`` is True only when the redone comparison and the recorded one
+    (if any) both match; None when nothing ties the check to the selected B0.
+    """
 
     if run.arm == "B0":
         return None
-    result = run.matching
-    source = "matching.json"
-    if result is None and reference is not None and reference.run_dir and run.run_dir:
-        result = matching.compare(
-            matching.RunArtefacts.from_dir(reference.run_dir),
-            matching.RunArtefacts.from_dir(run.run_dir),
-            protocol=view.data,
+    out: dict[str, Any] = {
+        "ok": None, "source": None, "reference": None if reference is None else reference.label,
+        "mismatched_controls": [], "differing_keys": [], "expected": [],
+        "allowed_revision_differences": [], "problems": [], "notes": [],
+    }  # fmt: skip
+    if reference is None:
+        out["problems"] = ["no B0 run to compare with"]
+        return out
+    recorded = run.matching
+    results = {}
+    if recorded is not None:
+        stale = recorded_matching_problems(recorded, run, reference)
+        if stale:
+            out["problems"] += [f"matching.json is about other runs: {text}" for text in stale]
+        else:
+            results["matching.json"] = recorded
+    mine, base = _artefacts(run), _artefacts(reference)
+    if mine is not None and base is not None:
+        allowed = [
+            str(diff["key"]).removeprefix("revisions.")
+            for diff in (results.get("matching.json") or {}).get("allowed_revision_differences", [])
+        ]
+        results["redone"] = matching.compare(
+            base, mine, protocol=view.data, allow_revision_keys=allowed
         )
-        source = "computed"
-    if result is None:
-        return {"ok": None, "source": None, "mismatched_controls": [], "differences": 0,
-                "expected": 0, "notes": ["run directories of B0 and this arm needed"]}  # fmt: skip
-    if run.arm == "B2" and "b2_expected_differences" not in result:
-        result = b2_view(result)
-    differences = sum(len(c["differences"]) for c in result["controls"].values())
-    return {
-        "ok": bool(result["matched"]),
-        "source": source,
-        "mismatched_controls": list(result["mismatched_controls"]),
-        "differences": differences,
-        "expected": len(result.get("b2_expected_differences") or []),
-        "allowed_revision_differences": len(result.get("allowed_revision_differences") or []),
-        "notes": list(result.get("notes") or []),
-    }
+    else:
+        out["problems"].append(
+            "not redone against the selected B0 (run_spec.json, revisions.json or "
+            "launch/config.yaml missing)"
+        )
+    if not results:
+        return out
+    if run.arm == "B2":
+        results = {name: b2_view(result) for name, result in results.items()}
+    differences: set[str] = set()
+    expected: set[str] = set()
+    allowed_keys: set[str] = set()
+    mismatched: set[str] = set()
+    for result in results.values():
+        mismatched.update(result["mismatched_controls"])
+        for control in result["controls"].values():
+            differences.update(str(diff["key"]) for diff in control["differences"])
+        expected.update(str(d["key"]) for d in result.get("b2_expected_differences") or [])
+        allowed_keys.update(str(d["key"]) for d in result["allowed_revision_differences"])
+    code_compared = any(
+        not any("code not compared" in note for note in result.get("notes") or [])
+        for result in results.values()
+    )
+    if not code_compared:
+        out["problems"].append("code fingerprints not compared")
+    out.update(
+        source=" + ".join(results),
+        mismatched_controls=sorted(mismatched),
+        differing_keys=sorted(differences),
+        expected=sorted(expected),
+        allowed_revision_differences=sorted(allowed_keys),
+        notes=sorted({n for result in results.values() for n in result.get("notes") or []}),
+    )
+    if differences or mismatched:
+        out["ok"] = False
+    elif "redone" in results and not out["problems"]:
+        out["ok"] = True
+    return out
 
 
-def preset_block(run: PilotRun) -> dict[str, Any] | None:
+def dirty_trees(run: PilotRun) -> list[str]:
+    revs = run.record.get("revisions") or {}
+    nodes = {"AReaL": revs.get("areal"), "RL-Kernel": (revs.get("rl_kernel") or {}).get("git")}
+    return [name for name, node in nodes.items() if (node or {}).get("dirty")]
+
+
+def preset_block(run: PilotRun, protocol_preset: str | None) -> dict[str, Any] | None:
     if run.arm != "B2":
         return None
-    consistency = run.selection or {}
-    preset = consistency.get("preset") or {}
+    selection = run.selection or {}
+    preset = selection.get("preset") or {}
     evidence = run.evidence or {}
+    # Without the selection file there is no preset identity, whatever the evidence says.
+    adherence = evidence.get("status", "no_evidence") if run.selection else "no_selection"
+    problems = []
+    if run.selection is None:
+        problems.append(f"{PRESET_SELECTION_FILE} missing: no preset identity or group selection")
+    else:
+        if preset.get("name") != protocol_preset:
+            problems.append(f"preset {preset.get('name')}, the protocol's B2 is {protocol_preset}")
+        if not preset.get("sha256") or not selection.get("rl_kernel_groups"):
+            problems.append(f"{PRESET_SELECTION_FILE} has no preset hash or group selection")
+        observed = (evidence.get("preset") or {}).get("sha256")
+        if observed is not None and observed != preset.get("sha256"):
+            problems.append(f"{PRESET_EVIDENCE_FILE} is about another preset")
     return {
         "name": preset.get("name"),
         "version": preset.get("version"),
         "sha256": preset.get("sha256"),
-        "rl_kernel_groups": consistency.get("rl_kernel_groups"),
-        "native_groups": consistency.get("native_groups"),
+        "rl_kernel_groups": selection.get("rl_kernel_groups"),
+        "native_groups": selection.get("native_groups"),
         "error_bounds": preset.get("error_bounds"),
-        "adherence": evidence.get("status", "no_evidence" if consistency else "no_selection"),
+        "adherence": adherence,
+        "problems": problems,
         "deviates_from_preset": evidence.get("deviates_from_preset"),
         "deviation_reasons": evidence.get("reasons", []),
         "evidence_missing": evidence.get("evidence_missing", []),
@@ -307,14 +547,76 @@ def preset_block(run: PilotRun) -> dict[str, Any] | None:
     }
 
 
+def _prefix_sums(values: Sequence[float]) -> list[float]:
+    """Running sums over the values written twice, so a circular block is one subtraction."""
+
+    return [0.0, *itertools.accumulate([*values, *values])]
+
+
+def _block_mean(prefix: Sequence[float], block: int, rng: random.Random) -> float:
+    n = (len(prefix) - 1) // 2
+    total, left = 0.0, n
+    while left > 0:
+        start, size = rng.randrange(n), min(block, left)
+        total += prefix[start + size] - prefix[start]
+        left -= size
+    return total / n
+
+
+def block_ratio_ci(
+    base: Sequence[float],
+    candidate: Sequence[float],
+    *,
+    block: int = BLOCK_UPDATES,
+    samples: int = report.BOOTSTRAP_SAMPLES,
+    seed: int = 0,
+) -> list[float] | None:
+    """95 % interval of mean(candidate)/mean(base), resampling circular blocks of updates.
+
+    None with fewer than two blocks per run: the runs are then too short to see how much their
+    autocorrelated durations vary.
+    """
+
+    if min(len(base), len(candidate)) < 2 * block:
+        return None
+    rng = random.Random(seed)
+    ours, theirs = _prefix_sums(candidate), _prefix_sums(base)
+    draws = sorted(
+        _block_mean(ours, block, rng) / _block_mean(theirs, block, rng) for _ in range(samples)
+    )
+    return [draws[int(0.025 * samples)], draws[int(0.975 * samples) - 1]]
+
+
+def time_ratio_bracket(mine: Any, base: Any, view: ProtocolView) -> dict[str, float | None]:
+    """The time-to-target ratio had the arm reached the target one evaluation earlier or later.
+
+    Evaluations come every ``evaluation.cadence_steps`` updates, so the crossing, and with it the
+    ratio, is known only to one evaluation.
+    """
+
+    hit, ref = mine.hit.get(view.primary), base.hit.get(view.primary)
+    out: dict[str, float | None] = {"earlier": None, "later": None}
+    if not hit or not ref or not ref["hours"]:
+        return out
+    clocks = {p.updates: p.clock_s for p in mine.points if p.clock_s is not None}
+    for name, updates in (("earlier", hit["steps"] - view.cadence),
+                          ("later", hit["steps"] + view.cadence)):  # fmt: skip
+        if updates > 0 and updates in clocks:
+            out[name] = clocks[updates] / 3600 / ref["hours"]
+    return out
+
+
 # --------------------------------------------------------------------------- summary
+
+
+REVISE_PROTOCOL = "revise the protocol before any further run (Targets, rule 4)"
 
 
 def _outcome_next(view: ProtocolView, outcome: str) -> str:
     for item in view.data["pilot_decision"]["outcomes"]:
         if item["id"] == outcome:
             return str(item["next"])
-    return ""
+    return REVISE_PROTOCOL if outcome == report.UNINFORMATIVE else ""
 
 
 def next_runs(view: ProtocolView, outcome: str | None, arms: Sequence[str], ran: Sequence[str],
@@ -347,32 +649,134 @@ def next_runs(view: ProtocolView, outcome: str | None, arms: Sequence[str], ran:
             note = f"seed {seed} is part of that check; read it with the other seeds. " + note
         return {"phase": "pilot check", "arms": ["B0", *[a for a in CANDIDATES if a in ran]],
                 "seeds": check_seeds, "note": note}  # fmt: skip
-    return {"phase": None, "arms": [], "seeds": [], "note": "no decision: run the missing arms"}
+    if outcome == report.UNINFORMATIVE:
+        return {"phase": "protocol revision", "arms": [], "seeds": [],
+                "note": "B0's gain is below the protocol's minimum, so the task is uninformative "
+                        "at this budget; " + REVISE_PROTOCOL}  # fmt: skip
+    return {"phase": None, "arms": [], "seeds": [],
+            "note": "no decision: run the missing arms and evaluations"}  # fmt: skip
 
 
-def with_frozen_targets(view: ProtocolView, targets: Mapping[str, float]) -> ProtocolView:
-    """``view`` with ``targets.frozen_targets`` set, without editing the protocol file.
+def _targets_rule(view: ProtocolView) -> str:
+    """sha256 of the protocol sections that define a target and its score."""
 
-    The protocol freezes the targets after pilot a and later seeds do not recompute them
-    (``targets.freeze_after``); until its file carries the numbers (which needs status
-    ``accepted``), a summary of a later seed takes them from pilot a's summary.
-    """
+    sections = {k: view.data[k] for k in ("evaluation", "targets", "score_margin",
+                                          "time_to_target", "phases")}  # fmt: skip
+    # Which seeds a phase registers does not change how a target is computed.
+    sections["phases"] = {k: v for k, v in sections["phases"]["pilot_a"].items() if k != "seeds"}
+    return hashlib.sha256(json.dumps(sections, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
+class FrozenTargets:
+    targets: dict[str, float]
+    source: str
+    file: str
+    sha256: str
+
+
+def frozen_targets_from(path: Path, view: ProtocolView) -> FrozenTargets:
+    """Pilot a's targets from its ``pilot_summary.json``; raises ValueError unless that summary
+    can serve as the protocol's freeze: this schema, protocol and targets rule, the pilot seed,
+    targets computed from its own completed B0 run, and values the protocol validator accepts."""
+
+    raw = path.read_bytes()
+    payload = json.loads(raw.decode("utf-8"))
+    b0 = (payload.get("arms") or {}).get("B0") or {}
+    steps = b0.get("steps") or [None, None]
+    targets = payload.get("targets") or {}
+    problems = []
+    if payload.get("schema") != SCHEMA:
+        problems.append(f"schema {payload.get('schema')}, expected {SCHEMA}")
+    if payload.get("protocol") != view.label:
+        problems.append(f"protocol {payload.get('protocol')}, this summary uses {view.label}")
+    if (payload.get("provenance") or {}).get("targets_rule_sha256") != _targets_rule(view):
+        problems.append("its protocol defines targets or evaluation differently")
+    if payload.get("seed") != PILOT_SEED:
+        problems.append(f"seed {payload.get('seed')}, the pilot seed is {PILOT_SEED}")
+    if payload.get("targets_source") != OWN_TARGETS:
+        problems.append(f"its targets come from: {payload.get('targets_source')}")
+    if b0.get("status") != "completed" or steps[0] != steps[1]:
+        problems.append(f"its B0 run is {b0.get('status')} at {steps[0]}/{steps[1]} updates")
+    if targets.get(view.primary) is None:
+        problems.append(f"no {view.primary} target")
+    values = {bench: value for bench, value in targets.items() if value is not None}
+    # The validator rejects frozen targets in a proposal; that status is reported as a reason for
+    # a provisional decision, and everything else it checks (names, ranges) is enforced here.
+    accepted = {**view.data, "status": "accepted",
+                "targets": {**view.data["targets"], "frozen_targets": values}}  # fmt: skip
+    problems += protocol_module.validate_protocol(accepted)
+    if view.frozen_targets:
+        problems.append("the protocol file already has frozen_targets; use those")
+    if problems:
+        raise ValueError(f"{path.name} cannot freeze the targets: " + "; ".join(problems))
+    return FrozenTargets(
+        targets={bench: float(value) for bench, value in values.items()},
+        source=f"frozen from seed {payload['seed']} B0 ({b0.get('run', b0.get('run_id'))})",
+        file=path.name,
+        sha256=hashlib.sha256(raw).hexdigest(),
+    )
+
+
+def with_frozen_targets(view: ProtocolView, frozen: FrozenTargets) -> ProtocolView:
+    """``view`` with the frozen targets set in memory; the protocol file is not changed."""
 
     data = copy.deepcopy(dict(view.data))
-    data["targets"] = {**data["targets"], "frozen_targets": dict(targets)}
+    data["targets"] = {**data["targets"], "frozen_targets": dict(frozen.targets)}
     return ProtocolView(data, source=view.source)
 
 
-def frozen_targets_from(path: Path) -> tuple[dict[str, float], str]:
-    """Targets and their origin from an earlier ``pilot_summary.json`` (pilot a, seed 1)."""
+def _public_path(path: Path) -> str:
+    """Repository-relative path, or the bare file name: absolute paths are never written."""
 
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    targets = {b: float(v) for b, v in (payload.get("targets") or {}).items() if v is not None}
-    if not targets:
-        raise ValueError(f"{path.name} has no targets to freeze")
-    b0 = (payload.get("arms") or {}).get("B0") or {}
-    source = f"frozen from seed {payload.get('seed')} B0 ({b0.get('run_id', 'n/a')})"
-    return targets, source
+    try:
+        return path.resolve().relative_to(REPO_ROOT).as_posix()
+    except ValueError:
+        return path.name
+
+
+@functools.cache
+def _generator_revision() -> dict[str, Any] | None:
+    """The RL-Kernel tree this process runs from; read once (git status is slow on shared disks)."""
+
+    return revisions.git_revision(REPO_ROOT)
+
+
+def provenance(view: ProtocolView, protocol: Path | None = None) -> dict[str, Any]:
+    """What this summary was made from: the protocol file and the RL-Kernel revision."""
+
+    path = Path(protocol) if protocol is not None else protocol_module.DEFAULT_PROTOCOL_PATH
+    return {
+        "protocol_file": _public_path(path),
+        "protocol_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        "targets_rule_sha256": _targets_rule(view),
+        "generated_by": _generator_revision(),
+    }
+
+
+def pilot_setup(run: PilotRun | None, view: ProtocolView) -> dict[str, Any]:
+    """Model and data from the protocol, hardware and layout from the run's record."""
+
+    record = {} if run is None else run.record
+    layout = record.get("layout") or {}
+    gpus = ((record.get("revisions") or {}).get("gpus") or {}).get("models") or []
+    return {
+        "model": view.model_name.rsplit("/", 1)[-1],
+        "train_data": str(view.data["data"]["train"]["name"]),
+        "n_nodes": layout.get("n_nodes"),
+        "n_gpus_per_node": layout.get("n_gpus_per_node"),
+        "gpu": " / ".join(str(name).removeprefix("NVIDIA ") for name in gpus) or None,
+        "n_gpus": record.get("n_gpus"),
+        "train_tp": layout.get("train_tp"),
+        "rollout_tp": layout.get("rollout_tp"),
+        "max_offpolicyness": layout.get("max_offpolicyness"),
+    }
+
+
+def hardware_text(setup: Mapping[str, Any]) -> str:
+    if setup["n_nodes"] is None or setup["n_gpus_per_node"] is None:
+        return "hardware not recorded"
+    return f"{setup['n_nodes']} × {setup['n_gpus_per_node']} {setup['gpu'] or 'GPUs'}"
 
 
 def build_summary(
@@ -380,8 +784,15 @@ def build_summary(
     view: ProtocolView,
     *,
     seed: int = 1,
-    targets_source: str | None = None,
+    frozen: FrozenTargets | None = None,
+    protocol: Path | None = None,
 ) -> dict[str, Any]:
+    """Score one seed. ``frozen``: pilot a's targets instead of this seed's B0 (``view`` is the
+    protocol as loaded). ``protocol``: the file ``view`` was loaded from, for the provenance."""
+
+    origin = provenance(view, protocol)
+    if frozen is not None:
+        view = with_frozen_targets(view, frozen)
     selection = select_runs(runs, view, seed)
     used = selection.runs
     joined = []
@@ -396,10 +807,29 @@ def build_summary(
     decision = None
     if group is not None:
         decision = report.pilot_decision(
-            view, [s for s in built["_summaries"] if s.arm in PILOT_ARMS]
+            view,
+            [s for s in built["_summaries"] if s.arm in PILOT_ARMS],
+            group["targets"],
+            group["target_notes"],
         )
 
-    provisional: list[str] = []
+    provisional: list[str] = list(selection.reasons)
+    phase_seeds = list(view.phase("pilot_a")["seeds"])
+    if used and seed not in phase_seeds:
+        provisional.append(
+            f"seed {seed} is not registered for pilot_a in {origin['protocol_file']} "
+            f"({phase_seeds})"
+        )
+    if frozen is not None:
+        provisional.append(
+            f"targets {frozen.source} through {frozen.file}, not through the protocol: its status "
+            f"is {view.status}, and it accepts frozen_targets only once accepted"
+        )
+        if seed != PILOT_SEED:
+            provisional.append(
+                f"the protocol fixes the targets for full-comparison seeds (Targets, rule 5) and "
+                f"does not say which targets the check seed {seed} uses"
+            )
     missing = [arm for arm in PILOT_ARMS if arm not in used]
     if missing:
         provisional.append(f"missing arm(s): {', '.join(missing)}")
@@ -408,6 +838,8 @@ def build_summary(
     if group and targets.get(primary) is None:
         provisional.append(f"no {primary} target: {group['target_notes'].get(primary)}")
     b0 = summaries.get("B0")
+    for result in decision["results"] if decision else []:
+        result["time_ratio_bracket"] = time_ratio_bracket(summaries[result["arm"]], b0, view)
     if b0 is not None and targets.get(primary) is not None and not b0.hit.get(primary):
         provisional.append(
             f"B0 did not reach the {primary} target (censored); the pilot rule then counts no arm "
@@ -421,7 +853,7 @@ def build_summary(
         s = summaries.get(arm)
         record = run.record
         if record.get("status") != "completed":
-            provisional.append(f"{arm} run {run.run_id} status {record.get('status')}")
+            provisional.append(f"{arm} run {run.label} status {record.get('status')}")
         if record.get("deviations_from_protocol"):
             provisional.append(f"{arm} run deviates from the protocol "
                                f"({sorted(record['deviations_from_protocol'])})")  # fmt: skip
@@ -430,19 +862,29 @@ def build_summary(
                 f"{arm} budget {record.get('steps_planned')} updates, protocol {planned}"
             )
         controls = controls_against_b0(run, reference, view)
-        if controls is not None and controls["ok"] is None:
-            provisional.append(f"{arm} controls not checked (run directories needed)")
-        elif controls is not None and not controls["ok"]:
-            provisional.append(f"{arm} controls differ from B0: {controls['mismatched_controls']}")
+        if controls is not None and controls["ok"] is False:
+            provisional.append(
+                f"{arm} controls differ from B0 ({', '.join(controls['mismatched_controls'])}): "
+                f"{', '.join(controls['differing_keys'])}"
+            )
+        elif controls is not None and controls["ok"] is None:
+            provisional.append(f"{arm} controls not verified against the B0 run used")
+        provisional += [f"{arm} controls: {text}" for text in (controls or {}).get("problems", [])]
+        provisional += [f"{arm} ran from a dirty {name} tree" for name in dirty_trees(run)]
         sv = same_version_mismatch(run)
         bitwise = bitwise_status(arm, sv)
         if arm == "B1" and not bitwise.startswith("bitwise:"):
             provisional.append(f"B1 {bitwise}")
-        preset = preset_block(run)
-        if preset is not None and preset["adherence"] != "as_preset":
-            provisional.append(f"B2 preset adherence: {preset['adherence']}")
+        preset = preset_block(run, view.data["arms"]["B2"].get("preset"))
+        if preset is not None:
+            provisional += [f"B2 preset: {text}" for text in preset["problems"]]
+            if preset["adherence"] != "as_preset" or preset["deviates_from_preset"]:
+                provisional.append(f"B2 preset adherence: {preset['adherence']}")
         arms_out[arm] = {
             "run_id": run.run_id,
+            "run": run.label,
+            "directory": run.source,
+            "created": run.created,
             "label": ARM_TEXT.get(arm, arm),
             "status": record.get("status"),
             "steps": [record.get("steps_completed"), record.get("steps_planned")],
@@ -456,10 +898,18 @@ def build_summary(
             "controls": controls,
             "preset": preset,
             "bitwise": bitwise,
+            "ratio_deviation": pilot_a_report.ratio_decomposition(record, consistency=run.gate),
             "revisions": _short_revisions(record.get("revisions") or {}),
         }
     rows = group["rows"] if group else []
+    durations = {arm: report.steady_durations(run.record) for arm, run in used.items()}
     for row in rows:
+        row["step_time_vs_native_ci95_iid"] = row["step_time_vs_native_ci95"]
+        row["step_time_vs_native_ci95"] = (
+            block_ratio_ci(durations["B0"], durations[row["arm"]])
+            if "B0" in durations and row["arm"] != "B0"
+            else None
+        )
         if row["staleness"]["confound"]:
             provisional.append(f"{row['arm']} realized staleness differs from B0 (lag0 > 0.10)")
     outcome = decision["outcome"] if decision else None
@@ -472,22 +922,29 @@ def build_summary(
         "budget_updates": planned,
         "primary": primary,
         "targets": targets,
-        "target_notes": (
-            {b: (targets_source if b in view.frozen_targets and targets_source else note)
-             for b, note in group["target_notes"].items()}
-            if group else {}
+        "target_notes": {
+            bench: frozen.source if frozen is not None and bench in frozen.targets else note
+            for bench, note in (group["target_notes"] if group else {}).items()
+        },
+        "targets_source": (
+            frozen.source if frozen is not None
+            else "protocol frozen_targets" if view.frozen_targets
+            else OWN_TARGETS
         ),  # fmt: skip
-        "targets_source": targets_source
-        or ("protocol frozen_targets" if view.frozen_targets else "this seed's B0"),
+        "targets_file": None if frozen is None else {"file": frozen.file, "sha256": frozen.sha256},
+        "provenance": origin,
+        "setup": pilot_setup(reference or next(iter(used.values()), None), view),
         "rows": rows,
         "decision": {
             "outcome": outcome,
             "arms": winners,
             "next": _outcome_next(view, outcome) if outcome else None,
             "results": decision["results"] if decision else [],
-            "provisional": sorted(set(provisional)),
+            "provisional": list(dict.fromkeys(provisional)),
+            "amendments": protocol_amendments(arms_out),
             "faster_time_ratio": view.faster_time_ratio,
             "fewer_steps_ratio": view.fewer_steps_ratio,
+            "cadence": view.cadence,
             "next_runs": next_runs(view, outcome, winners, list(used), seed),
         },
         "arms": arms_out,
@@ -496,6 +953,25 @@ def build_summary(
         "excluded": selection.excluded,
         "_built": built,
     }
+
+
+def protocol_amendments(arms: Mapping[str, Any]) -> list[str]:
+    """Where the comparison departs from the protocol on purpose, for the decision text."""
+
+    b2 = arms.get("B2")
+    if b2 is None:
+        return []
+    used = [key for key in (b2["controls"] or {}).get("expected", []) if key in B2_AMENDED_KEYS]
+    if not used:
+        return []
+    ours = b2["revisions"]["rl_kernel"] or "not recorded"
+    base = (arms.get("B0") or {"revisions": {}})["revisions"].get("rl_kernel") or "not recorded"
+    return [
+        f"B2 runs on RL-Kernel {ours}, pilot a's B0 on {base}. The protocol lists the RL-Kernel "
+        "revision as a matched control (Matched controls); B2 is exempted from it because relaxed "
+        "needs code, a launcher and a kernel build that pilot a's tree does not have. Differences "
+        f"under this exemption: {', '.join(used)}"
+    ]
 
 
 def _short_revisions(rev: Mapping[str, Any]) -> dict[str, Any]:
@@ -507,6 +983,7 @@ def _short_revisions(rev: Mapping[str, Any]) -> dict[str, Any]:
     gpus = rev.get("gpus") or {}
     return {
         "areal": commit(rev.get("areal")),
+        "areal_version": packages.get("areal"),
         "rl_kernel": commit((rev.get("rl_kernel") or {}).get("git")),
         "vllm": packages.get("vllm"),
         "torch": packages.get("torch"),
@@ -529,10 +1006,20 @@ def _ratio(results: Sequence[Mapping[str, Any]], arm: str, key: str) -> str:
     return "n/a"
 
 
+def _bracket(item: Mapping[str, Any]) -> str:
+    bracket = item.get("time_ratio_bracket") or {}
+    if bracket.get("earlier") is None and bracket.get("later") is None:
+        return ""
+    return f" [{_fmt(bracket.get('earlier'), 2)}, {_fmt(bracket.get('later'), 2)}]"
+
+
 def decision_lines(summary: Mapping[str, Any]) -> list[str]:
     d = summary["decision"]
     if d["outcome"] is None:
-        lines = ["**Pilot decision: none.** B0 and at least one of B1/B2 are needed."]
+        lines = [
+            "**Pilot decision: none.** It needs B0 with its step-0 and final evaluations, and at "
+            "least one of B1/B2."
+        ]
     else:
         arms = ", ".join(d["arms"]) or "none"
         lines = [f"**Pilot decision: `{d['outcome']}`** (arms: {arms}). Protocol: {d['next']}."]
@@ -541,7 +1028,8 @@ def decision_lines(summary: Mapping[str, Any]) -> list[str]:
             f"Rule (#906 `classify_pilot_outcome`): faster in time = time-to-target ratio vs B0 "
             f"≤ {d['faster_time_ratio']}; fewer steps = steps-to-target ratio ≤ "
             f"{d['fewer_steps_ratio']}; within margin = final-window {summary['primary']} not "
-            "below B0 by more than the score margin."
+            "below B0 by more than the score margin. In brackets: the time ratio had the arm "
+            f"reached the target one evaluation ({d['cadence']} updates) earlier or later."
         )
         lines.append("")
         lines.append("| arm | within margin | steps-to-target / B0 | time-to-target / B0 |")
@@ -550,13 +1038,15 @@ def decision_lines(summary: Mapping[str, Any]) -> list[str]:
             lines.append(
                 f"| {item['arm']} | {'yes' if item['within_margin'] else 'no'} | "
                 f"{_ratio(d['results'], item['arm'], 'steps_ratio')} | "
-                f"{_ratio(d['results'], item['arm'], 'time_ratio')} |"
+                f"{_ratio(d['results'], item['arm'], 'time_ratio')}{_bracket(item)} |"
             )
     nxt = d["next_runs"]
     arms_text = ", ".join(nxt["arms"]) or "—"
     seeds_text = ", ".join(str(seed) for seed in nxt["seeds"]) or "—"
     lines += ["", f"Next: {nxt['phase'] or '—'}; arms {arms_text}; seeds {seeds_text}. "
                   f"{nxt['note'][:1].upper()}{nxt['note'][1:]}."]  # fmt: skip
+    if d["amendments"]:
+        lines += ["", "Protocol amendment:"] + [f"- {text}." for text in d["amendments"]]
     if d["provisional"]:
         lines += ["", "Provisional because:"] + [f"- {reason}" for reason in d["provisional"]]
     return lines
@@ -584,13 +1074,13 @@ def arm_detail_lines(summary: Mapping[str, Any]) -> list[str]:
         controls = info["controls"]
         if controls is None:
             ctl = "reference"
-        elif controls.get("ok") is None:
-            ctl = "not checked"
+        elif controls["ok"] is None:
+            ctl = "not verified"
         else:
             differ = ", ".join(controls["mismatched_controls"])
-            ctl = "matched" if controls["ok"] else f"differ: {differ}"
-            if controls.get("expected"):
-                ctl += f"; {controls['expected']} expected for B2 (RL-Kernel code/revision)"
+            ctl = f"matched ({controls['reference']})" if controls["ok"] else f"differ: {differ}"
+        if controls is not None and controls["expected"]:
+            ctl += f"; {len(controls['expected'])} exempted for B2"
         if arm == "B2" and info["preset"]:
             p = info["preset"]
             consistency = (
@@ -605,12 +1095,63 @@ def arm_detail_lines(summary: Mapping[str, Any]) -> list[str]:
             consistency = "native"
         steps = info["steps"]
         lines.append(
-            f"| {arm} | {info['run_id']} | {info['status']} | {steps[0]}/{steps[1]} | "
+            f"| {arm} | {info['run']} | {info['status']} | {steps[0]}/{steps[1]} | "
             f"{_fmt(info['steady_step_s'], 1)} ({breakdown}) | {mismatch} | "
             f"{_fmt(st.get('lag0_fraction'), 2)} / {_fmt(st.get('mean_lag'), 2)} | {ctl} | "
             f"{consistency} |"
         )
     return lines
+
+
+def ratio_deviation_lines(summary: Mapping[str, Any]) -> list[str]:
+    """Task 13's importance-ratio deviations, side by side; nothing when no run logged them."""
+
+    arms = {arm: info["ratio_deviation"] for arm, info in summary["arms"].items()}
+    if all(entry["status"] == "absent" for entry in arms.values()):
+        return []
+    lines = [
+        "",
+        "Importance-ratio deviation (task 13; disjoint token sets, never subtracted):",
+        "",
+        "| arm | same-version | stale | regime | status |",
+        "|---|---:|---:|---|---|",
+    ]
+    for arm, entry in arms.items():
+        same, stale = (_fmt(entry[name]["mean"], 5) for name in pilot_a_report.RATIO_FIELDS)
+        lines.append(f"| {arm} | {same} | {stale} | {entry['regime']} | {entry['status']} |")
+    return lines
+
+
+def provenance_line(summary: Mapping[str, Any]) -> str:
+    origin = summary["provenance"]
+    made = origin["generated_by"] or {}
+    revision = (made.get("commit") or "not recorded")[:9]
+    if made.get("dirty"):
+        revision += " with uncommitted changes"
+    text = (
+        f"Protocol file `{origin['protocol_file']}`, sha256 `{origin['protocol_sha256'][:16]}`; "
+        f"summary generated with RL-Kernel {revision}."
+    )
+    if summary["targets_file"]:
+        text += (
+            f" Targets from `{summary['targets_file']['file']}`, "
+            f"sha256 `{summary['targets_file']['sha256'][:16]}`."
+        )
+    return text
+
+
+def interval_note() -> str:
+    return (
+        f"Step-time interval: 95 % bootstrap over blocks of {BLOCK_UPDATES} updates (update "
+        "durations are autocorrelated)."
+    )
+
+
+def _areal(rev: Mapping[str, Any]) -> str:
+    if rev.get("areal"):
+        return str(rev["areal"])
+    version = rev.get("areal_version")
+    return f"{version} (commit not recorded)" if version else "not recorded"
 
 
 def table_lines(summary: Mapping[str, Any], view: ProtocolView) -> list[str]:
@@ -647,21 +1188,28 @@ def render_markdown(summary: Mapping[str, Any], view: ProtocolView) -> str:
         "",
         *table_lines(summary, view),
         "",
-        "† run deviates from the protocol; ‡ B2 left its preset (fallback recorded).",
+        "† run deviates from the protocol; ‡ B2 left its preset (fallback recorded). "
+        + interval_note(),
         "",
         *decision_lines(summary),
         "",
         "## Per arm",
         "",
         *arm_detail_lines(summary),
+        *ratio_deviation_lines(summary),
         "",
     ]
     if summary["reported_only"] or summary["excluded"]:
-        lines += ["## Other runs given", ""]
-        for item in summary["reported_only"] + summary["excluded"]:
-            lines.append(f"- {item['run_id']} ({item['arm']}): {item['reason']}")
-        lines.append("")
+        lines += ["## Other runs given", "", *other_run_lines(summary), ""]
+    lines += ["## Provenance", "", provenance_line(summary), ""]
     return "\n".join(lines)
+
+
+def other_run_lines(summary: Mapping[str, Any]) -> list[str]:
+    return [
+        f"- {item['run']} ({item['arm']}): {item['reason']}"
+        for item in summary["reported_only"] + summary["excluded"]
+    ]
 
 
 FIGURE_FILES = ("pilot-heldout.png", "pilot-cost-to-target.png", "pilot-step-time.png")
@@ -676,18 +1224,22 @@ def render_comment(summary: Mapping[str, Any], view: ProtocolView) -> str:
         if d["outcome"] else "no decision yet"
     )  # fmt: skip
     revs = {arm: info["revisions"] for arm, info in summary["arms"].items()}
+    setup = summary["setup"]
     lines = [
         "## Pilot summary: native, strict and relaxed (tasks 18 and 19)",
         "",
-        f"Qwen3-8B-Base, DAPO-Math-17k, {summary['mode']} (max offpolicyness 1), seed "
-        f"{summary['seed']}, {summary['budget_updates']} updates per arm, Megatron TP4 + vLLM TP4 "
-        f"on 2 × 4 H100; protocol {summary['protocol']} from #906, reports from run artefacts "
-        "(#908). One seed only selects which arms to confirm; conclusions, positive or negative, "
-        "come from the multi-seed comparison (task 20).",
+        f"{setup['model']}, {setup['train_data']}, {summary['mode']} (max offpolicyness "
+        f"{setup['max_offpolicyness']}), seed {summary['seed']}, {summary['budget_updates']} "
+        f"updates per arm, Megatron TP{setup['train_tp']} + vLLM TP{setup['rollout_tp']} on "
+        f"{hardware_text(setup)}; protocol {summary['protocol']} from #906, reports from run "
+        "artefacts (#908). One seed only selects which arms to confirm; conclusions, positive or "
+        "negative, come from the multi-seed comparison (task 20).",
         "",
         f"**Outcome: {headline}.**",
         "",
         *table_lines(summary, view),
+        "",
+        interval_note(),
         "",
         *target_lines(summary),
         "",
@@ -699,14 +1251,18 @@ def render_comment(summary: Mapping[str, Any], view: ProtocolView) -> str:
         "preset</summary>",
         "",
         *arm_detail_lines(summary),
+        *ratio_deviation_lines(summary),
         "",
+        *([*other_run_lines(summary), ""] if summary["reported_only"] else []),
         "B2 is relaxed: its enabled groups use the strict operators and contract, the rest stay "
         "native, and it is never reported as bitwise-consistent. Revisions per arm: "
         + "; ".join(
-            f"{arm} AReaL {r.get('areal')}, RL-Kernel {r.get('rl_kernel')}, vLLM {r.get('vllm')}"
+            f"{arm} AReaL {_areal(r)}, RL-Kernel {r.get('rl_kernel') or 'not recorded'}, "
+            f"vLLM {r.get('vllm') or 'not recorded'}"
             for arm, r in revs.items()
         )
-        + ".",
+        + ". "
+        + provenance_line(summary),
         "",
         "</details>",
         "",
@@ -718,9 +1274,12 @@ def write_summary(summary: Mapping[str, Any], view: ProtocolView, out: Path, *,
                   figures: bool = True) -> None:  # fmt: skip
     out.mkdir(parents=True, exist_ok=True)
     payload = {k: v for k, v in summary.items() if not k.startswith("_")}
-    (out / "pilot_summary.json").write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
-    (out / "PILOT_SUMMARY.md").write_text(render_markdown(summary, view) + "\n")
-    (out / "comment-872.md").write_text(render_comment(summary, view) + "\n")
+    for name, text in (
+        ("pilot_summary.json", json.dumps(payload, indent=2, sort_keys=True)),
+        ("PILOT_SUMMARY.md", render_markdown(summary, view)),
+        ("comment-872.md", render_comment(summary, view)),
+    ):
+        (out / name).write_text(text + "\n", encoding="utf-8")
     if figures and summary["_built"].get("_summaries"):
         from rl_engine.integrations.orchestrators.areal.experiments.outcome import summary_figures
 
@@ -743,17 +1302,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--frozen-targets-from",
         type=Path,
-        help="pilot a's pilot_summary.json: use its targets (the protocol freezes them after "
-        "pilot a) instead of this seed's B0",
+        help="pilot a's pilot_summary.json (seed 1): use its targets instead of this seed's B0; "
+        "validated against this protocol, and the decision stays provisional",
     )
     args = parser.parse_args(argv)
     view = load_view(args.protocol)
-    source = None
+    frozen = None
     if args.frozen_targets_from is not None:
-        frozen, source = frozen_targets_from(args.frozen_targets_from)
-        view = with_frozen_targets(view, frozen)
+        try:
+            frozen = frozen_targets_from(args.frozen_targets_from, view)
+        except ValueError as exc:
+            parser.error(str(exc))
     summary = build_summary(
-        [load_run(p) for p in args.runs], view, seed=args.seed, targets_source=source
+        [load_run(path) for path in args.runs],
+        view,
+        seed=args.seed,
+        frozen=frozen,
+        protocol=args.protocol,
     )
     write_summary(summary, view, args.out, figures=not args.no_figures)
     print("\n".join(table_lines(summary, view)))

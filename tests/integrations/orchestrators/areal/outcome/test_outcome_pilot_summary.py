@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -185,6 +186,11 @@ def test_uninformative_target(view):
     flat = ramp(190, final=0.42)  # B0 gains 0.02 < min_b0_gain
     s = summarize(view, record(view, "B0", flat), record(view, "B1", ramp(95)))
     assert s["targets"][view.primary] is None
+    d = s["decision"]  # Targets, rule 4: revise the protocol, do not run seeds 2 and 3
+    assert d["outcome"] == "uninformative" and d["arms"] == []
+    assert "revise the protocol" in d["next"] and "revise the protocol" in d["next_runs"]["note"]
+    assert d["next_runs"]["seeds"] == [] and d["next_runs"]["arms"] == []
+    assert "`uninformative`" in pilot_summary.render_comment(s, view)
     assert any("no math500 target" in p for p in s["decision"]["provisional"])
 
 
@@ -268,21 +274,41 @@ def test_same_version_mismatch_and_breakdown(view):
 # --------------------------------------------------------------------------- run dirs, controls
 
 
-def _write_run(root: Path, rec: dict, *, spec_overrides=None, rlk="b" * 40, code=None) -> Path:
-    run_dir = root / rec["run_id"]
-    run_dir.mkdir(parents=True)
+def _write_run(
+    root: Path,
+    rec: dict,
+    *,
+    spec_overrides=None,
+    rlk="b" * 40,
+    code=None,
+    name=None,
+    launched="2026-01-01T00:00:00Z",
+    config=None,
+    git=None,
+) -> Path:
+    """A run directory; ``name`` differs from the run id for a second launch of the same run."""
+
+    run_dir = root / (name or rec["run_id"])
+    (run_dir / "launch").mkdir(parents=True)
+    trial = f"{rec['run_id']}-{launched[:19].replace('-', '').replace(':', '')}"
     spec = {"run_id": rec["run_id"], "arm": rec["arm"], "phase": rec["phase"], "seed": 1,
             "steps": STEPS, "mode": "async", "model": "/x/model", "train_tp": 4,
             "config_overrides": {"gconfig.n_samples": 8, "actor.use_decoupled_loss": False},
             "extra_env": {}, "deviations_from_protocol": {}}  # fmt: skip
     spec.update(spec_overrides or {})
-    rev = {"schema": "x", "created": rec["run_id"], "areal": {"commit": "a" * 40, "dirty": False},
-           "rl_kernel": {"git": {"commit": rlk, "dirty": False}, "c_ext": {"sha256_16": "c" * 16}},
+    rev = {"schema": "x", "created": launched, "areal": {"commit": "a" * 40, "dirty": False},
+           "rl_kernel": {"git": {"commit": rlk, "dirty": False, **(git or {})},
+                         "c_ext": {"sha256_16": "c" * 16}},
            "packages": {"vllm": "0.11.0"},
            "gpus": {"visible": 8, "models": ["NVIDIA H100 80GB HBM3"]}}  # fmt: skip
     code = code or {"grader": "g" * 16, "software.csrc": "k" * 16, "software.backends": "b" * 16}
-    rec = {**rec, "revisions": rev}
-    for name, payload in (
+    layout = {"n_nodes": 2, "n_gpus_per_node": 4, "train_tp": 4, "rollout_tp": 4,
+              "max_offpolicyness": 1}  # fmt: skip
+    rec = {**rec, "revisions": rev, "layout": layout}
+    settings = {"trial_name": trial, "seed": 1, "gconfig": {"n_samples": 8}, **(config or {})}
+    (run_dir / "launch" / "config.yaml").write_text(json.dumps(settings))  # JSON is YAML
+    for file, payload in (
+        ("launch/run.json", {"trial_name": trial}),
         ("run_spec.json", spec),
         ("revisions.json", rev),
         ("run_record.json", rec),
@@ -292,7 +318,7 @@ def _write_run(root: Path, rec: dict, *, spec_overrides=None, rlk="b" * 40, code
             {"name": rec["arm"], "launcher": "relaxed" if rec["arm"] == "B2" else "proto"},
         ),
     ):
-        (run_dir / name).write_text(json.dumps(payload))
+        (run_dir / file).write_text(json.dumps(payload))
     return run_dir
 
 
@@ -319,13 +345,13 @@ def test_run_dirs_controls_and_written_files(view, tmp_path):
     loaded = [pilot_summary.load_run(p) for p in (b0, b1, b2)]
     s = pilot_summary.build_summary(loaded, view)
     b1_controls = s["arms"]["B1"]["controls"]
-    assert not b1_controls["ok"] and b1_controls["source"] == "computed"
+    assert b1_controls["ok"] is False and b1_controls["source"] == "redone"
     assert b1_controls["mismatched_controls"] == ["algorithm_and_hyperparameters"]
     assert s["arms"]["B1"]["bitwise"] == "bitwise: 0 of 5000000 same-version tokens differ"
     b2_controls = s["arms"]["B2"]["controls"]
     # phase, preset export, RL-Kernel revision and Python code: expected for B2, not mismatches
     assert b2_controls["ok"], b2_controls
-    assert b2_controls["expected"] == 6  # + the launcher
+    assert len(b2_controls["expected"]) == 6  # + the launcher
     assert s["arms"]["B2"]["bitwise"] == "not bitwise (relaxed)"
     assert s["arms"]["B2"]["preset"]["adherence"] == "no_evidence"
     assert any("B1 controls differ" in p for p in s["decision"]["provisional"])
@@ -355,11 +381,13 @@ def test_b2_newer_kernels_are_expected_but_outcome_code_must_match(view, tmp_pat
     rev = json.loads((b2 / "revisions.json").read_text())
     rev["rl_kernel"]["c_ext"] = {"sha256_16": "e" * 16}  # fresh build: its own _C
     (b2 / "revisions.json").write_text(json.dumps(rev))
+    text = json.loads((b2 / "run_record.json").read_text())
+    (b2 / "run_record.json").write_text(json.dumps({**text, "revisions": rev}))
     s = pilot_summary.build_summary([pilot_summary.load_run(p) for p in (b0, b2)], view)
     controls = s["arms"]["B2"]["controls"]
     assert controls["ok"], controls
     # launcher, phase, git commit, Python code, kernel sources and the built _C
-    assert controls["expected"] == 6
+    assert len(controls["expected"]) == 6
     other_grader = {**newer, "grader": "q" * 16}
     b2b = _write_run(root, {**record(view, "B2", ramp(155)), "run_id": "b2-other-grader"},
                      code=other_grader, rlk="d" * 40)  # fmt: skip
@@ -396,21 +424,21 @@ def test_frozen_targets_from_pilot_a_summary(view, tmp_path):
     seed1 = summarize(view, record(view, "B0", B0), record(view, "B1", ramp(95)))
     path = tmp_path / "pilot_summary.json"
     path.write_text(json.dumps({k: v for k, v in seed1.items() if not k.startswith("_")}))
-    frozen, source = pilot_summary.frozen_targets_from(path)
-    assert frozen[view.primary] == pytest.approx(seed1["targets"][view.primary])
-    assert source == "frozen from seed 1 B0 (pilot_a-B0-s1)"
-    frozen_view = pilot_summary.with_frozen_targets(view, frozen)
-    assert view.frozen_targets == {}  # the loaded protocol is not changed
+    frozen = pilot_summary.frozen_targets_from(path, view)
+    assert frozen.targets[view.primary] == pytest.approx(seed1["targets"][view.primary])
+    assert frozen.source == "frozen from seed 1 B0 (pilot_a-B0-s1)"
+    assert frozen.sha256 == hashlib.sha256(path.read_bytes()).hexdigest()
 
     # Seed 2's own B0 rises higher, so its own target would be higher than the frozen one.
     high = ramp(190, final=0.80)
     runs2 = runs(record(view, "B0", high, seed=2), record(view, "B1", ramp(95, final=0.80), seed=2))
     own = pilot_summary.build_summary(runs2, view, seed=2)
-    held = pilot_summary.build_summary(runs2, frozen_view, seed=2, targets_source=source)
+    held = pilot_summary.build_summary(runs2, view, seed=2, frozen=frozen)
+    assert view.frozen_targets == {}  # the loaded protocol is not changed
     assert own["targets"][view.primary] > held["targets"][view.primary]
-    assert held["targets"][view.primary] == pytest.approx(frozen[view.primary])
-    assert held["target_notes"][view.primary] == source
-    assert held["targets_source"] == source and own["targets_source"] == "this seed's B0"
+    assert held["targets"][view.primary] == pytest.approx(frozen.targets[view.primary])
+    assert held["target_notes"][view.primary] == frozen.source
+    assert held["targets_source"] == frozen.source and own["targets_source"] == "this seed's B0"
     assert "frozen from seed 1" in pilot_summary.render_markdown(held, view)
 
 

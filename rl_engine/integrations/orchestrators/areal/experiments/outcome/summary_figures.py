@@ -7,8 +7,8 @@
   one line per arm, the target as a dashed line, the sustained time-to-target point ringed;
 - ``pilot-cost-to-target.png``: updates, hours and GPU-hours to the target per arm (small
   multiples, one scale each); arms that did not reach it are hatched to the end of their run;
-- ``pilot-step-time.png``: steady-state step time vs B0 with its 95 % bootstrap interval and the
-  share of updates the arm must save to break even on wall-clock.
+- ``pilot-step-time.png``: steady-state step time vs B0 with its 95 % block-bootstrap interval
+  and the share of updates the arm must save to break even on wall-clock.
 
 Colours follow the categorical order of the dataviz reference palette (light): B0 blue, B1
 orange, B2 aqua, B0+ yellow; every series is also labelled directly.
@@ -64,10 +64,18 @@ def _note(fig: Any, text: str) -> None:
     fig.text(0.01, 0.01, text, ha="left", va="bottom", fontsize=9, color=INK_2)
 
 
+def _setup(summary: Mapping[str, Any]) -> str:
+    setup = summary["setup"]
+    hardware = "hardware not recorded"
+    if setup["n_nodes"] is not None and setup["n_gpus_per_node"] is not None:
+        hardware = f"{setup['n_nodes']} x {setup['n_gpus_per_node']} {setup['gpu'] or 'GPUs'}"
+    return f"{setup['model']}, {hardware}"
+
+
 def _source(summary: Mapping[str, Any]) -> str:
     return (
         f"Protocol {summary['protocol']}; {summary['mode']}, seed {summary['seed']}, "
-        f"{summary['budget_updates']} updates per arm; Qwen3-8B-Base, 2 x 4 H100. "
+        f"{summary['budget_updates']} updates per arm; {_setup(summary)}. "
         "One seed: selects arms to confirm, concludes nothing."
     )
 
@@ -183,7 +191,7 @@ def cost_figure(summary: Mapping[str, Any], path: Path) -> None:
         ha="left",
         fontsize=12,
     )
-    _note(fig, _source(summary) + " GPU-hours = clock x 8 GPUs.")
+    _note(fig, _source(summary) + f" GPU-hours = clock x {summary['setup']['n_gpus']} GPUs.")
     fig.tight_layout(rect=(0, 0.06, 1, 0.94))
     path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(path, dpi=DPI)
@@ -218,7 +226,7 @@ def step_time_figure(summary: Mapping[str, Any], path: Path) -> None:
     ax.tick_params(axis="y", length=0)
     ax.set_xlabel("steady-state time per update / B0")
     ax.margins(x=0.45)
-    ax.set_title("Step time vs native (95 % bootstrap interval over updates)")
+    ax.set_title("Step time vs native (95 % block-bootstrap interval)")
     _note(fig, _source(summary))
     fig.tight_layout(rect=(0, 0.08, 1, 1))
     path.parent.mkdir(parents=True, exist_ok=True)
