@@ -810,6 +810,26 @@ def test_capture_records_the_sampled_rows_in_extend_and_decode(tmp_path):
     }
 
 
+def test_capture_keeps_no_rows_in_memory():
+    model = _model()
+    capture = _capture(model)
+    hidden = torch.randn(2, HIDDEN).to(torch.bfloat16)
+    ids = torch.tensor([3, 9])
+    exact = _reference_logprob(hidden, model.lm_head.weight, ids)
+    decode = SimpleNamespace(
+        forward_mode=_Mode(True), positions=torch.tensor([4, 3]), rids=["a", "b"]
+    )
+    for sglang in (exact, exact + torch.tensor([0.0, 0.25]), None):
+        capture.on_hidden(hidden)
+        capture.on_sample(decode, ids, SimpleNamespace(next_token_logprobs=sglang))
+    assert not any(isinstance(v, list) for v in vars(capture).values())
+    report = capture.report()
+    assert report["rows"] == 6 and report["forwards"] == 3
+    compared = report["vs_sglang_sampler"]
+    assert (compared["rows_compared"], compared["bitwise_equal"]) == (4, 3)
+    assert compared["max_abs_diff"] == pytest.approx(0.25, abs=1e-5)
+
+
 @pytest.mark.parametrize("replace", [False, True], ids=["in-place copy", "new parameter"])
 def test_capture_follows_a_weight_update(replace):
     model = _model()

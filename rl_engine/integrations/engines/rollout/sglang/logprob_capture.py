@@ -105,7 +105,11 @@ class TargetLogprobCapture:
         self._hidden: torch.Tensor | None = None
         self.forwards = 0
         self.rows = 0
-        self.records: list[dict[str, Any]] = []
+        # Running comparison with SGLang's sampler logprob; the rows themselves go to ``path``
+        # only, so a long-lived worker keeps no per-token state.
+        self.rows_compared = 0
+        self.bitwise_equal = 0
+        self.max_abs_diff: float | None = None
         if self.tp > 1 and logprob_fn is None:
             self._require_collective()
         if path is not None:
@@ -227,6 +231,7 @@ class TargetLogprobCapture:
         bits = float_bits(logprobs)
         values = logprobs.detach().float().cpu().tolist()
         sglang_list = None if sglang is None else sglang.detach().cpu().tolist()
+        sglang_bits = None if sglang is None else float_bits(sglang)
         mode = "decode" if forward_batch.forward_mode.is_decode() else "extend"
         new = []
         for row, token in enumerate(ids.tolist()):
@@ -245,20 +250,18 @@ class TargetLogprobCapture:
             )
         self.forwards += 1
         self.rows += len(new)
-        self.records.extend(new)
+        if sglang_list is not None and sglang_bits is not None:
+            self.rows_compared += len(new)
+            self.bitwise_equal += sum(1 for a, b in zip(sglang_bits, bits) if a == b)
+            worst = max(abs(a - b) for a, b in zip(values, sglang_list[: len(new)]))
+            if self.max_abs_diff is None or worst > self.max_abs_diff:
+                self.max_abs_diff = worst
         if self.path is not None:
             with self.path.open("a") as handle:
                 for record in new:
                     handle.write(json.dumps(record) + "\n")
 
     def report(self) -> dict[str, Any]:
-        compared = [r for r in self.records if r["sglang_logprob"] is not None]
-        equal = sum(
-            1
-            for r in compared
-            if float_bits(torch.tensor([r["sglang_logprob"]]))[0] == r["logprob_bits"]
-        )
-        max_abs = max((abs(r["logprob"] - r["sglang_logprob"]) for r in compared), default=None)
         return {
             "contract": CAPTURE_CONTRACT,
             "kernel": self.kernel,
@@ -270,8 +273,8 @@ class TargetLogprobCapture:
             "rows": self.rows,
             "records_file": None if self.path is None else self.path.name,
             "vs_sglang_sampler": {
-                "rows_compared": len(compared),
-                "bitwise_equal": equal,
-                "max_abs_diff": max_abs,
+                "rows_compared": self.rows_compared,
+                "bitwise_equal": self.bitwise_equal,
+                "max_abs_diff": self.max_abs_diff,
             },
         }
