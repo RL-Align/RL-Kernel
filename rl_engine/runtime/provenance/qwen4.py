@@ -45,7 +45,9 @@ from rl_engine.runtime.provenance.readback import (
     collect_dotted_path_evidence,
     extract_actual_backend,
     flatten_provenance,
+    has_malformed_field_segments,
     has_reference_token,
+    iter_normalized_mapping_entries,
     is_operator_id,
     is_placeholder_or_reference,
     is_reference_like,
@@ -3378,6 +3380,8 @@ def _extract_source_split_plans(provenance: Mapping[str, Any]) -> list[dict[str,
             for raw_key in list(value):
                 if not isinstance(raw_key, str):
                     continue
+                if has_malformed_field_segments(raw_key):
+                    raise ValueError(f"malformed dotted split evidence key at {path}.{raw_key}")
                 raw_parts = normalize_field_segments(raw_key)
                 if value[raw_key] is not None:
                     if any(part in _SPLIT_PLAN_SET_KEYS for part in raw_parts):
@@ -3400,7 +3404,12 @@ def _extract_source_split_plans(provenance: Mapping[str, Any]) -> list[dict[str,
                             f"split plan list evidence at {path}.{raw_key} has an "
                             "unsupported dotted suffix"
                         )
-                    if any(part == "actual_split_boundaries_sha256" for part in raw_parts):
+                    if any(part == "actual_split_boundaries_sha256" for part in raw_parts[:-1]):
+                        raise ValueError(
+                            f"split boundary digest evidence at {path}.{raw_key} has an "
+                            "unsupported dotted suffix"
+                        )
+                    if raw_parts and raw_parts[-1] == "actual_split_boundaries_sha256":
                         boundary_digests.append((f"{path}.{raw_key}", value[raw_key]))
             list_matches: list[tuple[str, list[Any] | tuple[Any, ...]]] = []
             for raw_key, raw_list in value.items():
@@ -3599,21 +3608,50 @@ def _split_plan_conflicts(
                 )
             )
 
-    if boundary_hash is not None and plan.get("boundaries") is not None:
-        plan_expected_hash = sha256_hex([[start, end] for start, end in plan["boundaries"]])
-        if boundary_hash != plan_expected_hash:
+    if boundary_hash is not None:
+        if plan.get("boundaries") is not None:
+            plan_expected_hash = sha256_hex([[start, end] for start, end in plan["boundaries"]])
+            if boundary_hash != plan_expected_hash:
+                conflicts.append(
+                    (
+                        OPERATOR_SPLIT_BOUNDARIES,
+                        "source split plan boundary digest conflicts with plan boundaries",
+                    )
+                )
+                conflicts.append(
+                    (
+                        OPERATOR_SPLIT_MISMATCH,
+                        "source split plan boundary digest conflicts with plan boundaries",
+                    )
+                )
+        elif split_policy.boundaries is None:
             conflicts.append(
                 (
                     OPERATOR_SPLIT_BOUNDARIES,
-                    "source split plan boundary digest conflicts with plan boundaries",
+                    "source split plan boundary digest cannot be verified without boundaries",
                 )
             )
             conflicts.append(
                 (
                     OPERATOR_SPLIT_MISMATCH,
-                    "source split plan boundary digest conflicts with plan boundaries",
+                    "source split plan boundary digest cannot be verified without boundaries",
                 )
             )
+        else:
+            expected_hash = sha256_hex([[start, end] for start, end in split_policy.boundaries])
+            if boundary_hash != expected_hash:
+                conflicts.append(
+                    (
+                        OPERATOR_SPLIT_BOUNDARIES,
+                        "source split plan boundary digest conflicts with split_policy boundaries",
+                    )
+                )
+                conflicts.append(
+                    (
+                        OPERATOR_SPLIT_MISMATCH,
+                        "source split plan boundary digest conflicts with split_policy",
+                    )
+                )
     if plan_active:
         compare("requested_mode", split_policy.requested_mode)
         compare("requested_split_size", split_policy.requested_split_size)
@@ -3660,41 +3698,6 @@ def _split_plan_conflicts(
                         "source split plan boundaries conflict with split_policy",
                     )
                 )
-        if boundary_hash is not None and not has_plan_boundaries:
-            # Boundary digests are checked independently of structured boundaries:
-            # a correct boundary list must not mask a conflicting digest. When the
-            # plan already carries boundaries the digest/plan check above applies.
-            if split_policy.boundaries is None:
-                conflicts.append(
-                    (
-                        OPERATOR_SPLIT_BOUNDARIES,
-                        "source split plan boundary digest cannot be verified without "
-                        "split_policy boundaries",
-                    )
-                )
-                conflicts.append(
-                    (
-                        OPERATOR_SPLIT_MISMATCH,
-                        "source split plan boundary digest cannot be verified without "
-                        "split_policy boundaries",
-                    )
-                )
-            else:
-                expected_hash = sha256_hex([[start, end] for start, end in split_policy.boundaries])
-                if boundary_hash != expected_hash:
-                    conflicts.append(
-                        (
-                            OPERATOR_SPLIT_BOUNDARIES,
-                            "source split plan boundary digest conflicts with "
-                            "split_policy boundaries",
-                        )
-                    )
-                    conflicts.append(
-                        (
-                            OPERATOR_SPLIT_MISMATCH,
-                            "source split plan boundary digest conflicts with split_policy",
-                        )
-                    )
         for required in (
             "merge_order",
             "downcast_at",
@@ -3930,7 +3933,7 @@ def _validate_aux_split_plan_evidence(
         )
     if plan is None:
         return
-    expected_backend = aux.get("split.plan_backend")
+    expected_backend = _normalized_aux_value(aux, "split.plan_backend")
     for code, message in _split_plan_conflicts(
         plan,
         entry.split_policy,
@@ -3953,7 +3956,7 @@ def _validate_split_policy(
     base = f"{op_path}.split_policy"
     kind = sp.split_kind
     disabled_ok = False
-    aux_plan = aux.get("split.plan_backend")
+    aux_plan = _normalized_aux_value(aux, "split.plan_backend")
     if kind not in _allowed_split_kinds(role):
         _add_issue(
             issues,
@@ -3976,7 +3979,10 @@ def _validate_split_policy(
             "auto split mode is rejected in strict mode",
         )
     for aux_key in sorted(aux):
-        if aux_key.startswith("split.") and aux_key != "split.plan_backend":
+        normalized_aux_key = (
+            "" if has_malformed_field_segments(aux_key) else normalize_field_key(aux_key)
+        )
+        if normalized_aux_key.startswith("split.") and normalized_aux_key != "split.plan_backend":
             _add_issue(
                 issues,
                 OPERATOR_SPLIT_MISMATCH,
@@ -4003,7 +4009,7 @@ def _validate_split_policy(
                 f"{base}.split_kind",
                 "kind 'none' requires disabled modes and disabled split fields",
             )
-        if "split.plan_backend" in aux:
+        if _has_normalized_aux_key(aux, "split.plan_backend"):
             _add_issue(
                 issues,
                 OPERATOR_SPLIT_KIND_MISMATCH,
@@ -4309,7 +4315,7 @@ def _validate_split_policy(
         if topology.groups["cp"].size > 1 or topology.groups["sp"].size > 1:
             if (
                 kind == "kv_tokens"
-                or "split.plan_backend" in aux
+                or _has_normalized_aux_key(aux, "split.plan_backend")
                 or (kind == "none" and not disabled_ok)
             ):
                 _add_issue(
@@ -4523,7 +4529,7 @@ def _validate_catalog_entry(
             platform_mismatch = True
             continue
         if any(
-            entry.auxiliary_evidence.get(key) != expected
+            _normalized_aux_value(entry.auxiliary_evidence, key) != expected
             for key, expected in identity.required_aux.items()
         ):
             aux_mismatch = True
@@ -5549,6 +5555,24 @@ def _validate_aux_actual_backend_evidence(
             )
 
 
+def _normalized_aux_matches(aux: Mapping[str, str], normalized_key: str) -> list[tuple[str, str]]:
+    target = normalize_field_segments(normalized_key)
+    return [
+        (key, aux[key])
+        for key in sorted(aux)
+        if not has_malformed_field_segments(key) and normalize_field_segments(key) == target
+    ]
+
+
+def _normalized_aux_value(aux: Mapping[str, str], normalized_key: str) -> str | None:
+    matches = _normalized_aux_matches(aux, normalized_key)
+    return matches[0][1] if matches else None
+
+
+def _has_normalized_aux_key(aux: Mapping[str, str], normalized_key: str) -> bool:
+    return bool(_normalized_aux_matches(aux, normalized_key))
+
+
 def _validate_aux_policy_evidence(
     entry: Qwen4OperatorEntry,
     *,
@@ -5564,9 +5588,19 @@ def _validate_aux_policy_evidence(
     such keys cannot disappear through aggregation.
     """
     aux = entry.auxiliary_evidence
+    normalized_groups: dict[str, list[tuple[str, str]]] = {}
     for aux_key, aux_value in sorted(aux.items()):
+        if has_malformed_field_segments(aux_key):
+            _add_issue(
+                issues,
+                OPERATOR_POLICY_INVALID,
+                f"{op_path}.auxiliary_evidence.{aux_key}",
+                "malformed auxiliary evidence key path",
+            )
+            continue
         segments = normalize_field_segments(aux_key)
-        tail = segments[-1] if segments else ""
+        normalized_groups.setdefault(".".join(segments), []).append((aux_key, aux_value))
+        tail = segments[-1]
         lowered_value = aux_value.strip().lower()
         if any(part in {"production_ready", "reference_only"} for part in segments[:-1]):
             _add_issue(
@@ -5651,6 +5685,14 @@ def _validate_aux_policy_evidence(
                         f"{op_path}.auxiliary_evidence.{aux_key}",
                         "deterministic capability conflicts with production_ready entry",
                     )
+    for normalized_key, group in sorted(normalized_groups.items()):
+        if len({value for _, value in group}) > 1:
+            _add_issue(
+                issues,
+                OPERATOR_POLICY_INVALID,
+                f"{op_path}.auxiliary_evidence.{group[0][0]}",
+                f"conflicting case/dotted auxiliary evidence aliases for {normalized_key!r}",
+            )
     _validate_aux_fallback(aux, op_path, issues)
     _validate_aux_actual_backend_evidence(
         entry,
@@ -5866,7 +5908,7 @@ def _validate_operator_entry(
                         f"{op_path}.requested_backend",
                         f"requested policy {low!r} requires production-ready reference-free entry",
                     )
-            elif aux.get("operator_readback.implementation") != "rl_kernel":
+            elif _normalized_aux_value(aux, "operator_readback.implementation") != "rl_kernel":
                 _add_issue(
                     issues,
                     OPERATOR_POLICY_MISMATCH,
@@ -5929,7 +5971,7 @@ def _validate_operator_entry(
         op_path=op_path,
         issues=issues,
     )
-    platform_source = aux.get("operator_readback.platform_source")
+    platform_source = _normalized_aux_value(aux, "operator_readback.platform_source")
     if platform_source is not None:
         if platform_source not in {
             "authored_platform",
@@ -5975,7 +6017,7 @@ def _validate_operator_entry(
     if _aux_has_fallback(aux):
         has_fallback = True
     # Domain/QSA evidence.
-    if "attention.readback_domain" in aux:
+    if _has_normalized_aux_key(aux, "attention.readback_domain"):
         _add_issue(
             issues,
             OPERATOR_DOMAIN_MISMATCH,
@@ -5983,14 +6025,14 @@ def _validate_operator_entry(
             "standard_softmax readback domain is not a QW4-39 operator role",
         )
     if role.startswith("qsa."):
-        if aux.get("qsa.readback_domain") != "qwen4_qsa":
+        if _normalized_aux_value(aux, "qsa.readback_domain") != "qwen4_qsa":
             _add_issue(
                 issues,
                 OPERATOR_QSA_EVIDENCE,
                 f"{op_path}.auxiliary_evidence.qsa.readback_domain",
                 "QSA role requires qsa.readback_domain=qwen4_qsa",
             )
-        producer = aux.get("qsa.producer")
+        producer = _normalized_aux_value(aux, "qsa.producer")
         if (
             not isinstance(producer, str)
             or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", producer) is None
@@ -6010,7 +6052,7 @@ def _validate_operator_entry(
                 "qsa.indexer_required": "true",
             }
             for aux_key, expected in fixed.items():
-                if aux.get(aux_key) != expected:
+                if _normalized_aux_value(aux, aux_key) != expected:
                     _add_issue(
                         issues,
                         OPERATOR_QSA_EVIDENCE,
@@ -6018,14 +6060,14 @@ def _validate_operator_entry(
                         "QSA attention role is missing required domain evidence",
                     )
             expected_kv = qsa_cache.kv_cache_dtype
-            if expected_kv is None or aux.get("qsa.kv_precision") != expected_kv:
+            if expected_kv is None or _normalized_aux_value(aux, "qsa.kv_precision") != expected_kv:
                 _add_issue(
                     issues,
                     OPERATOR_QSA_EVIDENCE,
                     f"{op_path}.auxiliary_evidence.qsa.kv_precision",
                     "qsa.kv_precision must equal QSA cache kv_cache_dtype",
                 )
-    elif "qsa.readback_domain" in aux:
+    elif _has_normalized_aux_key(aux, "qsa.readback_domain"):
         _add_issue(
             issues,
             OPERATOR_DOMAIN_MISMATCH,
@@ -6042,7 +6084,7 @@ def _validate_operator_entry(
                 "qsa.kv_quant is forbidden when QSA kv_fp4 is false",
             )
         else:
-            kind = aux.get("qsa.kv_quant.kind")
+            kind = _normalized_aux_value(aux, "qsa.kv_quant.kind")
             layout = qsa_cache.kv_cache_layout
             if layout == "vllm_nvfp4_paged_row":
                 kind_ok = kind == "paged_cache_write"
@@ -6072,10 +6114,8 @@ def _validate_operator_entry(
                     f"{op_path}.auxiliary_evidence.{aux_key}",
                     "route target must match execution_side for training/rollout",
                 )
-    if (
-        "operator_readback.implementation" in aux
-        and aux["operator_readback.implementation"] != "rl_kernel"
-    ):
+    readback_implementation = _normalized_aux_value(aux, "operator_readback.implementation")
+    if readback_implementation is not None and readback_implementation != "rl_kernel":
         _add_issue(
             issues,
             OPERATOR_ROUTE_MISMATCH,
@@ -6084,7 +6124,7 @@ def _validate_operator_entry(
         )
     # Phase rules.
     if role == "logp":
-        if aux.get("logp.fused_lm_head") not in {"true", "false"}:
+        if _normalized_aux_value(aux, "logp.fused_lm_head") not in {"true", "false"}:
             _add_issue(
                 issues,
                 OPERATOR_PHASE_MISMATCH,
@@ -6237,7 +6277,7 @@ def _validate_operators(
             coverage_ok = False
             continue
         key, entry = covering[0]
-        fused = entry.auxiliary_evidence.get("logp.fused_lm_head")
+        fused = _normalized_aux_value(entry.auxiliary_evidence, "logp.fused_lm_head")
         if fused == "false":
             lm_required.add(phase)
         elif fused == "true":
@@ -6814,33 +6854,25 @@ def _apply_readback_domain(
         aux["attention.readback_domain"] = "standard_softmax"
 
 
-def _collect_source_mappings(payload: Mapping[str, Any]) -> list[Mapping[str, Any]]:
-    mappings: list[Mapping[str, Any]] = [payload]
-    execution = payload.get("execution")
-    if isinstance(execution, Mapping):
-        mappings.append(execution)
-        operator = execution.get("operator")
-        if isinstance(operator, Mapping):
-            mappings.append(operator)
-        sequences = execution.get("sequences")
-        if isinstance(sequences, (list, tuple)):
-            for sequence in sequences:
-                if isinstance(sequence, Mapping):
-                    op = sequence.get("operator")
-                    if isinstance(op, Mapping):
-                        mappings.append(op)
-    contract = payload.get("contract")
-    if isinstance(contract, Mapping):
-        reduction = contract.get("reduction")
-        if isinstance(reduction, Mapping):
-            mappings.append(reduction)
-    if isinstance(execution, Mapping):
-        contract = execution.get("contract")
-        if isinstance(contract, Mapping):
-            reduction = contract.get("reduction")
-            if isinstance(reduction, Mapping):
-                mappings.append(reduction)
-    return mappings
+def _source_path_values(
+    provenance: Mapping[str, Any],
+    allowed_paths: set[tuple[str, ...]],
+    *,
+    label: str,
+) -> dict[tuple[str, ...], list[Any]]:
+    """Collect values at normalized dotted source paths, rejecting malformed suffixes."""
+    found: dict[tuple[str, ...], list[Any]] = {path: [] for path in allowed_paths}
+    for path, raw in iter_normalized_mapping_entries(provenance):
+        if has_malformed_field_segments(".".join(path)):
+            raise ValueError(f"malformed dotted {label} source path at {'.'.join(path)}")
+        if path in found:
+            if raw is not None:
+                found[path].append(raw)
+            continue
+        for allowed in allowed_paths:
+            if len(path) > len(allowed) and path[: len(allowed)] == allowed:
+                raise ValueError(f"malformed dotted {label} source path at {'.'.join(path)}")
+    return found
 
 
 def _cross_check_source_fields(
@@ -6851,29 +6883,58 @@ def _cross_check_source_fields(
     accumulator_dtype: str | None,
     role: str,
 ) -> None:
+    kernel_fields = frozenset({"strict_core_id", "core_id", "kernel_id"})
+    schedule_fields = frozenset({"strict_schedule", "schedule_id"})
+    acc_fields = frozenset({"accumulator_dtype", "acc_dtype", "accum_dtype"})
+    all_fields = kernel_fields | schedule_fields | acc_fields | {"split_kv_accum_dtype"}
+    scopes: tuple[tuple[str, ...], ...] = (
+        (),
+        ("execution",),
+        ("execution", "operator"),
+        ("execution", "sequences", "operator"),
+        ("contract", "reduction"),
+        ("execution", "contract", "reduction"),
+    )
+    allowed_paths = {
+        (*scope, field)
+        for scope in scopes
+        for field in all_fields
+        if field != "split_kv_accum_dtype"
+    }
+    values = _source_path_values(provenance, allowed_paths, label="source field")
+    # split_kv_accum_dtype is accepted wherever present (top-level, scope maps,
+    # split_kv/nested plan maps) and normalized identically.
+    split_acc_paths: dict[str, list[Any]] = {}
+    for path, raw in iter_normalized_mapping_entries(provenance):
+        if path and path[-1] == "split_kv_accum_dtype":
+            if raw is not None:
+                split_acc_paths.setdefault(".".join(path), []).append(raw)
+
     kernel_values: set[str] = set()
     schedule_values: set[str] = set()
     acc_values: set[str] = set()
-    mappings = _collect_source_mappings(provenance)
-    for mapping in mappings:
-        for key in ("strict_core_id", "core_id", "kernel_id"):
-            value = mapping.get(key)
-            if value is not None:
+    for path, path_values in values.items():
+        tail = path[-1]
+        if tail in kernel_fields:
+            for value in path_values:
                 if not isinstance(value, str) or not value.strip():
-                    raise ValueError(f"invalid source kernel field {key}: {value!r}")
+                    raise ValueError(f"invalid source kernel field {tail}: {value!r}")
                 kernel_values.add(value)
-        for key in ("strict_schedule", "schedule_id"):
-            value = mapping.get(key)
-            if value is not None:
+        elif tail in schedule_fields:
+            for value in path_values:
                 if not isinstance(value, str) or not value.strip():
-                    raise ValueError(f"invalid source schedule field {key}: {value!r}")
+                    raise ValueError(f"invalid source schedule field {tail}: {value!r}")
                 schedule_values.add(value)
-        for key in ("accumulator_dtype", "acc_dtype", "accum_dtype", "split_kv_accum_dtype"):
-            value = mapping.get(key)
-            if value is not None:
+        elif tail in acc_fields or tail == "split_kv_accum_dtype":
+            for value in path_values:
                 normalized = normalize_accumulator_dtype(value)
                 if normalized is not None:
                     acc_values.add(normalized)
+    for path_values in split_acc_paths.values():
+        for value in path_values:
+            normalized = normalize_accumulator_dtype(value)
+            if normalized is not None:
+                acc_values.add(normalized)
     if len(kernel_values) > 1:
         raise ValueError("conflicting kernel_id fields in source provenance")
     if kernel_values and kernel_id not in kernel_values:
@@ -6893,54 +6954,48 @@ def _cross_check_source_fields(
 
 
 def _dispatch_platform_check(provenance: Mapping[str, Any], platform: str) -> None:
-    paths = (
-        "platform",
-        "runtime_platform",
-        "execution.platform",
-        "execution.runtime_platform",
-    )
-    for path in paths:
-        cur: Any = provenance
-        ok = True
-        for part in path.split("."):
-            if not isinstance(cur, Mapping) or part not in cur:
-                ok = False
-                break
-            cur = cur[part]
-        if not ok or cur is None:
-            continue
-        if not isinstance(cur, str) or not cur.strip():
-            raise ValueError(f"invalid source platform value at {path}: {cur!r}")
-        if cur != platform:
-            raise ValueError(f"source platform {cur!r} at {path} does not match {platform!r}")
+    paths = {
+        ("platform",),
+        ("runtime_platform",),
+        ("execution", "platform"),
+        ("execution", "runtime_platform"),
+    }
+    found = _source_path_values(provenance, paths, label="platform")
+    for path, values in found.items():
+        path_label = ".".join(path)
+        for value in values:
+            if value is None:
+                continue
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"invalid source platform value at {path_label}: {value!r}")
+            if value != platform:
+                raise ValueError(
+                    f"source platform {value!r} at {path_label} does not match {platform!r}"
+                )
 
 
 def _extract_dispatch_target(
     provenance: Mapping[str, Any], explicit_target: str | None
 ) -> str | None:
+    paths = {
+        ("target",),
+        ("execution", "target"),
+        ("execution", "provider_target"),
+        ("provider", "target"),
+        ("linear_logp", "target"),
+        ("semantic_instance", "target"),
+        ("execution", "semantic_instance", "target"),
+    }
+    found = _source_path_values(provenance, paths, label="target")
     values: list[str] = []
-    paths = (
-        "target",
-        "execution.target",
-        "execution.provider_target",
-        "provider.target",
-        "linear_logp.target",
-        "semantic_instance.target",
-        "execution.semantic_instance.target",
-    )
-    for path in paths:
-        cur: Any = provenance
-        ok = True
-        for part in path.split("."):
-            if not isinstance(cur, Mapping) or part not in cur:
-                ok = False
-                break
-            cur = cur[part]
-        if not ok or cur is None:
-            continue
-        if not isinstance(cur, str) or not cur.strip():
-            raise ValueError(f"invalid source target at {path}: {cur!r}")
-        values.append(cur)
+    for path, path_values in found.items():
+        path_label = ".".join(path)
+        for value in path_values:
+            if value is None:
+                continue
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"invalid source target at {path_label}: {value!r}")
+            values.append(value)
     if len(set(values)) > 1:
         raise ValueError("conflicting target fields in source provenance")
     if explicit_target is not None:
@@ -6953,24 +7008,21 @@ def _extract_dispatch_target(
 
 
 def _extract_recorded_requested_backend(provenance: Mapping[str, Any]) -> str | None:
+    paths = {
+        ("requested_backend",),
+        ("execution", "requested_backend"),
+        ("execution", "operator", "requested_backend"),
+    }
+    found = _source_path_values(provenance, paths, label="requested_backend")
     values: list[tuple[str, str]] = []
-    for path in (
-        "requested_backend",
-        "execution.requested_backend",
-        "execution.operator.requested_backend",
-    ):
-        cur: Any = provenance
-        ok = True
-        for part in path.split("."):
-            if not isinstance(cur, Mapping) or part not in cur:
-                ok = False
-                break
-            cur = cur[part]
-        if not ok or cur is None:
-            continue
-        if not isinstance(cur, str) or not cur.strip():
-            raise ValueError(f"invalid source requested_backend at {path}: {cur!r}")
-        values.append((path, cur))
+    for path, path_values in found.items():
+        path_label = ".".join(path)
+        for value in path_values:
+            if value is None:
+                continue
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"invalid source requested_backend at {path_label}: {value!r}")
+            values.append((path_label, value))
     if not values:
         return None
     if len({value for _, value in values}) > 1:
@@ -7042,10 +7094,12 @@ def _validate_nested_backend_evidence(provenance: Mapping[str, Any]) -> None:
             for key, raw in value.items():
                 if not isinstance(key, str):
                     continue
+                child_path = f"{path}.{key}"
+                if has_malformed_field_segments(key):
+                    raise ValueError(f"malformed dotted provenance key at {child_path}")
                 key_parts = normalize_field_segments(key)
                 lowered_parts = (*context, *key_parts)
                 tail = lowered_parts[-1]
-                child_path = f"{path}.{key}"
                 if (
                     "implementation_kind" in lowered_parts[:-1]
                     and "capability" in lowered_parts[: lowered_parts.index("implementation_kind")]
@@ -7612,20 +7666,30 @@ def operator_backend_from_dispatch_provenance(
 def _reconcile_operator_readback_platform(
     provenance: Mapping[str, Any], platform: str
 ) -> tuple[str, bool]:
-    top_platform = provenance.get("platform")
-    execution = provenance.get("execution")
-    exec_map = execution if isinstance(execution, Mapping) else None
-    nested_platform = exec_map.get("platform") if exec_map is not None else None
-    top_rt = provenance.get("runtime_platform")
-    nested_rt = exec_map.get("runtime_platform") if exec_map is not None else None
-    for name, value in (
-        ("platform", top_platform),
-        ("execution.platform", nested_platform),
-        ("runtime_platform", top_rt),
-        ("execution.runtime_platform", nested_rt),
-    ):
-        if value is not None and (not isinstance(value, str) or not value.strip()):
-            raise ValueError(f"invalid operator_readback provenance {name}: {value!r}")
+    paths = {
+        ("platform",),
+        ("execution", "platform"),
+        ("runtime_platform",),
+        ("execution", "runtime_platform"),
+    }
+    found = _source_path_values(provenance, paths, label="platform")
+    for path, values in found.items():
+        path_label = ".".join(path)
+        for value in values:
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                raise ValueError(f"invalid operator_readback provenance {path_label}: {value!r}")
+
+    def single(name: tuple[str, ...], values: list[Any]) -> Any:
+        if not values:
+            return None
+        if len(values) > 1 and any(value != values[0] for value in values[1:]):
+            raise ValueError(f"conflicting operator_readback provenance {'.'.join(name)}")
+        return values[0]
+
+    top_platform = single(("platform",), found[("platform",)])
+    nested_platform = single(("execution", "platform"), found[("execution", "platform")])
+    top_rt = single(("runtime_platform",), found[("runtime_platform",)])
+    nested_rt = single(("execution", "runtime_platform"), found[("execution", "runtime_platform")])
     authored_present = top_platform is not None or nested_platform is not None
     for value in (top_platform, nested_platform):
         if value is not None and value != platform:
@@ -7777,7 +7841,12 @@ def operator_backend_from_operator_readback(
         plans=source_split_plans,
     )
     if helper_injected:
-        flat.pop("operator_readback.provenance.runtime_platform", None)
+        for flat_key in list(flat):
+            if (
+                not has_malformed_field_segments(flat_key)
+                and normalize_field_key(flat_key) == "operator_readback.provenance.runtime_platform"
+            ):
+                flat.pop(flat_key, None)
     _merge_nested_topology_aux(flat, prov, prefix_parts=("operator_readback", "provenance"))
     sequence_aux = _sequence_topology_aux("operator_readback.provenance", sequence_topology)
     for aux_key, value in sequence_aux.items():
@@ -8041,9 +8110,9 @@ def _strip_validated_split_plan_flat(
         if value is not None:
             flat[f"{base}.{tail}"] = str(value)
     if "boundaries" in plan:
-        flat[f"{base}.actual_split_boundaries_sha256"] = sha256_hex(
-            [[start, end] for start, end in plan["boundaries"]]
-        )
+        boundaries_payload = [[start, end] for start, end in plan["boundaries"]]
+        flat[f"{base}.actual_split_boundaries"] = canonical_json(boundaries_payload)
+        flat[f"{base}.actual_split_boundaries_sha256"] = sha256_hex(boundaries_payload)
     if plan.get("acc_dtype") is not None:
         flat[f"{base}.split_kv_accum_dtype"] = str(plan["acc_dtype"])
     if plan.get("fallback") is not None:
@@ -8059,7 +8128,10 @@ def _validate_adapter_split_plan_evidence(
 ) -> None:
     if not plans:
         return
-    expected_backend = aux.get("split.plan_backend")
+    plan_backend_matches = _normalized_aux_matches(aux, "split.plan_backend")
+    if len({value for _, value in plan_backend_matches}) > 1:
+        raise ValueError("conflicting split.plan_backend auxiliary evidence aliases")
+    expected_backend = plan_backend_matches[0][1] if plan_backend_matches else None
     messages: list[str] = []
     for plan in plans:
         for _, message in _split_plan_conflicts(
@@ -8518,7 +8590,10 @@ def _aggregate_entry_problems(role: str, entry: Qwen4OperatorEntry) -> list[str]
     if any(key.startswith("dispatch.pcp_") for key in dispatch_aux):
         problems.append("PCP topology/phase evidence cannot be aggregated and dropped")
     for aux_key in sorted(aux):
-        if aux_key.startswith("split.") and aux_key != "split.plan_backend":
+        normalized_aux_key = (
+            "" if has_malformed_field_segments(aux_key) else normalize_field_key(aux_key)
+        )
+        if normalized_aux_key.startswith("split.") and normalized_aux_key != "split.plan_backend":
             problems.append(
                 f"split auxiliary evidence {aux_key!r} is not allowed; use split_policy.source"
             )
@@ -8531,7 +8606,7 @@ def _aggregate_entry_problems(role: str, entry: Qwen4OperatorEntry) -> list[str]
                     "requested_backend policy requires production-ready reference-free entry"
                 )
         elif low_requested == "rl_kernel":
-            if aux.get("operator_readback.implementation") != "rl_kernel":
+            if _normalized_aux_value(aux, "operator_readback.implementation") != "rl_kernel":
                 problems.append(
                     "requested_backend rl_kernel requires operator_readback.implementation"
                 )
@@ -8561,7 +8636,7 @@ def _aggregate_entry_problems(role: str, entry: Qwen4OperatorEntry) -> list[str]
     split_issues: list[RuntimeProvenanceIssue] = []
     _validate_aux_split_plan_evidence(entry, op_path="aggregate", issues=split_issues)
     problems.extend(f"{issue.code}@{issue.path}: {issue.message}" for issue in split_issues)
-    plan_backend = aux.get("split.plan_backend")
+    plan_backend = _normalized_aux_value(aux, "split.plan_backend")
     if split.split_kind == "none":
         if plan_backend is not None:
             problems.append("kind 'none' entry must omit split.plan_backend")
@@ -8571,9 +8646,9 @@ def _aggregate_entry_problems(role: str, entry: Qwen4OperatorEntry) -> list[str]
         elif _split_plan_backend_forbidden(plan_backend):
             problems.append("split.plan_backend is forbidden/reference/not canonical")
     if role.startswith("qsa."):
-        if aux.get("qsa.readback_domain") != "qwen4_qsa":
+        if _normalized_aux_value(aux, "qsa.readback_domain") != "qwen4_qsa":
             problems.append("qsa role entry requires qsa.readback_domain=qwen4_qsa")
-        producer = aux.get("qsa.producer")
+        producer = _normalized_aux_value(aux, "qsa.producer")
         if (
             not isinstance(producer, str)
             or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", producer) is None
@@ -8588,17 +8663,17 @@ def _aggregate_entry_problems(role: str, entry: Qwen4OperatorEntry) -> list[str]
                 "qsa.indexer_required": "true",
             }
             for key, expected in fixed.items():
-                if aux.get(key) != expected:
+                if _normalized_aux_value(aux, key) != expected:
                     problems.append(f"qsa attention entry missing required evidence {key}")
-            kv_precision = aux.get("qsa.kv_precision")
+            kv_precision = _normalized_aux_value(aux, "qsa.kv_precision")
             if not isinstance(kv_precision, str) or not kv_precision:
                 problems.append("qsa attention entry missing qsa.kv_precision evidence")
         if role == "qsa.kv_quant":
-            kind = aux.get("qsa.kv_quant.kind")
+            kind = _normalized_aux_value(aux, "qsa.kv_quant.kind")
             if kind not in {"paged_cache_write", "fused_roundtrip", "quantize_dequantize"}:
                 problems.append("qsa.kv_quant entry missing/invalid qsa.kv_quant.kind evidence")
     if role == "logp":
-        if aux.get("logp.fused_lm_head") not in {"true", "false"}:
+        if _normalized_aux_value(aux, "logp.fused_lm_head") not in {"true", "false"}:
             problems.append("logp entry requires logp.fused_lm_head true/false evidence")
     catalog = QWEN4_QUALIFIED_OPERATOR_IDS
     if isinstance(catalog, Mapping) and role in catalog:
@@ -8621,7 +8696,8 @@ def _aggregate_entry_problems(role: str, entry: Qwen4OperatorEntry) -> list[str]
                     if entry.platform not in identity.platforms:
                         continue
                     if any(
-                        aux.get(key) != expected for key, expected in identity.required_aux.items()
+                        _normalized_aux_value(aux, key) != expected
+                        for key, expected in identity.required_aux.items()
                     ):
                         continue
                     if entry.accumulator_dtype != identity.accumulator_dtype:
@@ -8744,6 +8820,7 @@ def aggregate_role_readbacks(
         "source",
     )
     merged_aux: dict[str, str] = {}
+    merged_normalized_aux: dict[str, tuple[str, str]] = {}
     for _, entry in parsed_entries:
         for field_name in semantic_fields:
             if getattr(entry, field_name) != getattr(first, field_name):
@@ -8754,6 +8831,16 @@ def aggregate_role_readbacks(
         for key, value in entry.auxiliary_evidence.items():
             if is_selector_dependent_aux_key(key):
                 continue
+            normalized_key = key if has_malformed_field_segments(key) else normalize_field_key(key)
+            if normalized_key in merged_normalized_aux:
+                prior_key, prior_value = merged_normalized_aux[normalized_key]
+                if prior_value != value:
+                    raise ValueError(
+                        f"aggregate auxiliary evidence conflict at {key!r} "
+                        f"(normalized alias of {prior_key!r})"
+                    )
+            else:
+                merged_normalized_aux[normalized_key] = (key, value)
             if key in merged_aux and merged_aux[key] != value:
                 raise ValueError(f"aggregate auxiliary evidence conflict at {key!r}")
             merged_aux[key] = value

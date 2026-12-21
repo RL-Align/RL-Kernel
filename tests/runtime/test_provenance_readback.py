@@ -551,6 +551,22 @@ def test_review4_normalized_field_helpers_and_aliases():
     for key in ("operator_readback.execution_mode", "vime.request.mode_extra"):
         assert not rb.is_selector_dependent_aux_key(key), key
 
+    assert rb.has_malformed_field_segments("a..b")
+    assert rb.has_malformed_field_segments(".a")
+    assert not rb.has_malformed_field_segments("execution.operator.actual_backend")
+    assert [
+        path
+        for path, _ in rb.iter_normalized_mapping_entries(
+            {"Execution.Operator": {"Actual_Backend": "core.v1"}}
+        )
+    ] == [
+        ("execution", "operator"),
+        ("execution", "operator", "actual_backend"),
+    ]
+    with pytest.raises(ValueError, match="malformed"):
+        rb.collect_dotted_path_evidence(
+            {"operator..actual_backend": "other.v1"}, "operator.actual_backend"
+        )
     matches = rb.collect_dotted_path_evidence(
         {"Operator": {"Actual_Backend": "core.v1"}}, "operator.actual_backend"
     )
@@ -581,6 +597,7 @@ def test_review4_normalized_field_helpers_and_aliases():
     for sequence in (
         {"operator": {"Actual_Backend": "other.v1"}},
         {"operator.actual_backend": "other.v1"},
+        {"operator..actual_backend": "other.v1"},
         {"Actual_Backend": "other.v1"},
         {"operator": {"actual_backend": "core.v1", "Actual_Backend": "other.v1"}},
         {"operator": {"actual_backend": "core.v1"}, "operator.actual_backend": "other.v1"},

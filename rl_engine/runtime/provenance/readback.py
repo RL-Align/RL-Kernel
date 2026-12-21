@@ -8,7 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from enum import Enum
 from types import MappingProxyType
@@ -131,6 +131,39 @@ def normalize_field_key(key: str) -> str:
     return ".".join(normalize_field_segments(key))
 
 
+def has_malformed_field_segments(key: str) -> bool:
+    """Return True when a dotted key/path has empty/whitespace-only segments."""
+    if not isinstance(key, str):
+        return True
+    segments = normalize_field_segments(key)
+    return not segments or any(not segment for segment in segments)
+
+
+def iter_normalized_mapping_entries(
+    value: Any, *, prefix: tuple[str, ...] = ()
+) -> Iterator[tuple[tuple[str, ...], Any]]:
+    """Yield ``(normalized_path_segments, raw_value)`` for nested/dotted mappings.
+
+    Dotted keys are expanded to their normalized segments, mappings are traversed
+    recursively, and list/tuple containers are traversed transparently without adding
+    index segments. Shared by source-provenance field cross-checks so case/dotted/nested
+    aliases follow the same recognition rules as dotted path extraction.
+    """
+    if isinstance(value, Mapping):
+        for key, raw in value.items():
+            if not isinstance(key, str):
+                continue
+            segments = normalize_field_segments(key)
+            path = (*prefix, *segments)
+            yield path, raw
+            if isinstance(raw, (Mapping, list, tuple)):
+                yield from iter_normalized_mapping_entries(raw, prefix=path)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            if isinstance(item, (Mapping, list, tuple)):
+                yield from iter_normalized_mapping_entries(item, prefix=prefix)
+
+
 def collect_dotted_path_evidence(
     value: Any,
     path: str,
@@ -162,12 +195,12 @@ def collect_dotted_path_evidence(
         for key, raw in cur.items():
             if not isinstance(key, str):
                 continue
+            location = f"{display}.{key}" if display else key
+            if has_malformed_field_segments(key):
+                raise ValueError(f"{malformed_message} at {location}")
             key_parts = normalize_field_segments(key)
-            if not key_parts:
-                continue
             if len(key_parts) > len(parts):
                 if parts and key_parts[: len(parts)] == parts:
-                    location = f"{display}.{key}" if display else key
                     raise ValueError(f"{malformed_message} at {location}")
                 continue
             if key_parts != parts[: len(key_parts)]:
@@ -1486,9 +1519,9 @@ def _capability_backend_evidence(mapping: Mapping[str, Any]) -> list[tuple[str, 
         for key, raw in value.items():
             if not isinstance(key, str):
                 continue
+            if has_malformed_field_segments(key):
+                raise ValueError(f"malformed capability backend evidence path at {key!r}")
             key_parts = normalize_field_segments(key)
-            if not key_parts:
-                continue
             full = (*path, *key_parts)
             if "capability" in full[:-1] and "backend_id" in full[full.index("capability") + 1 :]:
                 if raw is None:
@@ -1531,7 +1564,6 @@ def extract_actual_backend(provenance: Mapping[str, Any], *, role: str) -> tuple
     present, value = _present_backend(mapping, "execution.operator.actual_backend")
     if present:
         direct.append(("execution.operator.actual_backend", value))
-    execution = mapping.get("execution")
     sequence_backend = _collect_sequence_backends(mapping)
     if sequence_backend is not None:
         direct.append(("execution.sequences[*].operator.actual_backend", sequence_backend))
@@ -1568,21 +1600,24 @@ def extract_actual_backend(provenance: Mapping[str, Any], *, role: str) -> tuple
         _validate_component_backend(gemm_evidence[0][1], gemm_evidence[0][0])
 
     # Legacy compact attention provenance can carry a component backend list.
-    if isinstance(execution, Mapping):
-        operator = execution.get("operator")
-        if isinstance(operator, Mapping):
-            row_backends = operator.get("core_actual_backends")
-            if row_backends is not None:
-                if not isinstance(row_backends, (list, tuple)) or any(
-                    not isinstance(item, str) or not item.strip() for item in row_backends
-                ):
-                    raise ValueError("invalid core_actual_backends evidence")
-                if len(set(row_backends)) > 1:
-                    raise ValueError("conflicting core_actual_backends evidence")
-                if row_backends:
-                    _validate_component_backend(
-                        row_backends[0], "execution.operator.core_actual_backends"
-                    )
+    row_matches = collect_dotted_path_evidence(
+        mapping,
+        "execution.operator.core_actual_backends",
+        malformed_message="malformed execution.operator.core_actual_backends evidence path",
+    )
+    row_values: list[str] = []
+    for _, row_backends in row_matches:
+        if not isinstance(row_backends, (list, tuple)) or any(
+            not isinstance(item, str) or not item.strip() for item in row_backends
+        ):
+            raise ValueError("invalid core_actual_backends evidence")
+        if len(set(row_backends)) > 1:
+            raise ValueError("conflicting core_actual_backends evidence")
+        row_values.extend(row_backends)
+    if len(set(row_values)) > 1:
+        raise ValueError("conflicting core_actual_backends evidence")
+    if row_values:
+        _validate_component_backend(row_values[0], "execution.operator.core_actual_backends")
 
     if direct:
         return direct[0][1], direct[0][0]
@@ -1604,21 +1639,19 @@ def extract_actual_backend(provenance: Mapping[str, Any], *, role: str) -> tuple
         if present:
             return value, path
 
-    for path in ("execution.operator", "operator"):
-        cur = mapping
-        parts = path.split(".")
-        ok = True
-        for part in parts:
-            if not isinstance(cur, Mapping) or part not in cur:
-                ok = False
-                break
-            cur = cur[part]
-        if ok and isinstance(cur, str) and cur.strip():
-            return cur, path
-        if ok and cur is not None and not isinstance(cur, str):
-            # A mapping under execution.operator is expected; ignore it here.
-            if not isinstance(cur, Mapping):
-                raise ValueError(f"invalid scalar backend at {path}: {cur!r}")
+    for target_path, label in (
+        (("execution", "operator"), "execution.operator"),
+        (("operator",), "operator"),
+    ):
+        for entry_path, raw in iter_normalized_mapping_entries(mapping):
+            if entry_path != target_path:
+                continue
+            if isinstance(raw, str) and raw.strip():
+                return raw, label
+            if raw is not None and not isinstance(raw, str):
+                # A mapping under execution.operator is expected; ignore it here.
+                if not isinstance(raw, Mapping):
+                    raise ValueError(f"invalid scalar backend at {label}: {raw!r}")
 
     for path in ("semantic_instance.backend_id", "backend_id", "readback.backend_id"):
         present, value = _present_backend(mapping, path)
@@ -1679,6 +1712,8 @@ __all__ = [
     "canonical_sp_layout_sha256",
     "collect_dotted_path_evidence",
     "extract_actual_backend",
+    "has_malformed_field_segments",
+    "iter_normalized_mapping_entries",
     "flatten_provenance",
     "has_reference_token",
     "is_operator_id",

@@ -635,9 +635,14 @@ all phase-attestation rules (including PCP completeness/metadata) before any
 selector-dependent aux key is dropped. It also runs the same shared auxiliary key-policy
 validator used by serialized strict validation (`_validate_aux_policy_evidence`, built on
 `normalize_field_segments`/`normalize_field_key` shared with raw extraction and readback),
-covering nested flag-subtree paths, malformed backend/capability paths, platform/route
-policy, `profile_only`, fallback-like keys, and auxiliary actual-backend evidence with
-identical case/dotted/nested field recognition. PCP aux keys are rejected in aggregation
+covering nested flag-subtree paths, malformed backend/capability paths, malformed empty
+dotted key segments, conflicting case/dotted auxiliary aliases, platform/route policy,
+`profile_only`, fallback-like keys, and auxiliary actual-backend evidence with identical
+case/dotted/nested field recognition. All strict/aggregation aux lookups for split plan
+backend, `logp.fused_lm_head`, QSA evidence, `operator_readback.implementation`/
+`platform_source`, and qualified catalog required aux use the same normalized-key lookup
+(`_normalized_aux_value`/`_normalized_aux_matches`) instead of exact-case/exact-dot gets;
+aggregation also detects normalized alias conflicts while merging aux entries. PCP aux keys are rejected in aggregation
 because dropping them would erase topology/phase evidence; malformed phase markers, missing
 per-entry required aux keys, requested-backend policy aux (for example
 `requested_backend="rl_kernel"` requires `operator_readback.implementation="rl_kernel"`),
@@ -974,10 +979,14 @@ Split policy (`SplitPolicyReadback`: `split_kind`, `requested_mode`, `requested_
   from flattened aux fields and `actual_split_boundaries_sha256`, compare against
   the structured split policy, and emit `OPERATOR_SPLIT_KIND_MISMATCH`/
   `OPERATOR_SPLIT_MISMATCH`/`OPERATOR_SPLIT_BOUNDARIES` on any conflict; a caller-declared
-  disabled policy can no longer hide actual active split execution evidence. Boundary
-  digests are validated independently of structured boundaries (both against the plan's own
-  boundaries when present and against policy boundaries when the plan carries only a
-  digest), so a correct boundary list cannot mask a conflicting `*_boundaries_sha256`.
+  disabled policy can no longer hide actual active split execution evidence. Flattened
+  split aux emits both structured `actual_split_boundaries` and its digest; boundary digests
+  are validated independently of structured boundaries (against the plan's own boundaries
+  when present and against policy boundaries when the plan carries only a digest), and an
+  unverifiable digest without any boundaries fails closed even for disabled plans, so a
+  correct boundary list cannot mask a conflicting `*_boundaries_sha256`. Raw split boundary
+  digest keys with malformed dotted suffixes (for example `*_boundaries_sha256.note`) fail
+  closed even when the digest value matches.
 - Strict: auto modes rejected, missing requested_mode rejected, non-none requires source,
   requested/actual mismatch without split fallback rejected, split fallback rejected,
   downcast and backend allowlist rules enforced.
@@ -1219,7 +1228,16 @@ a scope outside the role's catalog scope raises. Field sourcing is explicit per 
     path extraction are shared helpers in `readback.py` (`normalize_field_segments`,
     `normalize_field_key`, `collect_dotted_path_evidence`) reused by raw provenance
     extraction, serialized/readback validation, `OperatorReadback`, and aggregation
-    prechecks. Packed `execution.sequences[*].operator.actual_backend` extraction uses the
+    prechecks. Source kernel/schedule/accumulator cross-checks, platform/target/
+    requested-backend extraction, capability fields, and legacy scalar/`core_actual_backends`
+    backend extraction use the same normalized nested/dotted path traversal
+    (`iter_normalized_mapping_entries`), so case/dotted/nested aliases (including
+    `Accumulator_Dtype`, `execution.operator.kernel_id`, `contract.Reduction.Acc_Dtype`,
+    `Requested_Backend`, `execution.Platform`, and alias `core_actual_backends` maps) are
+    cross-checked identically and conflicts fail closed. Empty dotted path segments (for
+    example `operator..actual_backend`, `actual..backend_id`, `dispatch..attention_phase`)
+    fail closed in raw provenance, serialized strict aux, and aggregation prechecks. Packed
+    `execution.sequences[*].operator.actual_backend` extraction uses the
     same normalized dotted-path rule, so sequence-level dotted keys
     (`"operator.actual_backend"`), case aliases (`"Actual_Backend"`/`"OPERATOR"`), direct
     sequence backend aliases, and standard-plus-alias conflicts all agree/fail closed
@@ -1741,7 +1759,8 @@ Public interface names/shapes (pinned):
   `cuda_available`/`device_count`/`distributed_available`/`current_device`),
   `RuntimeProvenanceIssue`, canonical JSON helper, and shared field-name normalization /
   dotted-path evidence extraction helpers (`normalize_field_segments`,
-  `normalize_field_key`, `collect_dotted_path_evidence`).
+  `normalize_field_key`, `has_malformed_field_segments`, `collect_dotted_path_evidence`,
+  `iter_normalized_mapping_entries`).
 - `rl_engine/runtime/provenance/qwen4.py`: `Qwen4RuntimeProvenance` (top-level class with
   exact top-level fields and `to_dict`/`from_dict`/`from_json`/`fingerprint`),
   `Qwen4ModelIdentityReadback`, `GDNCacheReadback`, `QSACacheReadback`, `PLECacheReadback`,
