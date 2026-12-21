@@ -313,4 +313,5 @@ def test_host_inputs_and_zero_heads_are_rejected(family):
                 cu.to(torch.int32),
                 slots.to(torch.int64),
                 False,
+                0,
             )
