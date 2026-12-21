@@ -1207,6 +1207,7 @@ def install_megatron_integration(
     *,
     attention_classes: Iterable[type[Any]] | None = None,
     ffn_classes: Iterable[type[Any]] | None = None,
+    ascend_linear_logp_provider: bool = False,
 ) -> MegatronIntegration:
     """Install Attention, dense FFN and structural Logp routes in one actor."""
 
@@ -1244,14 +1245,18 @@ def install_megatron_integration(
     set_active_integration("megatron", integration)
     _patch_layer_alignment_diagnostics()
     npu_logp_patched = False
+    structural_npu = ascend_linear_logp_provider and _npu_available()
     if plan.implementation_for("logp", "training") is Implementation.RL_KERNEL:
         # NPU uses the Ascend LM-head / fused-logp path (MindSpeed core r0.18
         # has no LinearCrossEntropyModule). Non-NPU must install the strict
         # LinearCrossEntropyModule patch for real; do not swallow ImportError
         # and then claim the hook is installed.
         if _npu_available():
-            _patch_npu_logp()
-            npu_logp_patched = True
+            # The structural provider owns its projection and must not install
+            # a second projection through the logits-input compatibility hook.
+            if not structural_npu:
+                _patch_npu_logp()
+                npu_logp_patched = True
         else:
             _patch_strict_logp_output_layer()
     if plan.implementation_for("attention", "training") is Implementation.RL_KERNEL:
@@ -1274,7 +1279,12 @@ def install_megatron_integration(
             ",".join(f"{cls.__module__}.{cls.__name__}.forward" for cls in resolved_ffn),
         )
     if plan.implementation_for("logp", "training") is Implementation.RL_KERNEL:
-        if npu_logp_patched:
+        if structural_npu:
+            integration.record_installed_hook(
+                "logp",
+                "rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider.provider",
+            )
+        elif npu_logp_patched:
             integration.record_installed_hook(
                 "logp",
                 "megatron.core.models.gpt.gpt_model.GPTModel.output_layer,"
@@ -1296,7 +1306,12 @@ def initialize_from_environment(_args: Any = None) -> MegatronIntegration:
 
     _install_torch_dist_object_compatibility()
     plan = integration_plan_from_environment()
-    integration = install_megatron_integration(plan)
+    if _npu_available() and getattr(_args, "linear_logp_provider", None) == (
+        "rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider.provider"
+    ):
+        integration = install_megatron_integration(plan, ascend_linear_logp_provider=True)
+    else:
+        integration = install_megatron_integration(plan)
     if plan.implementation_for("attention", "training") is Implementation.RL_KERNEL:
         _precompile_strict_attention_training(_args)
     if os.getenv("RL_KERNEL_CANONICAL_CP_GRAD", "0") == "1":

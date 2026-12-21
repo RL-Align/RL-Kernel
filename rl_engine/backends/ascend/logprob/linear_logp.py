@@ -1,173 +1,405 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
+"""Ascend fused selected-token log probabilities over vocabulary shards."""
+
 from __future__ import annotations
 
-from typing import Any, Optional
+from dataclasses import dataclass
+from typing import Any
 
 import torch
+import torch.distributed as dist
 
-from rl_engine.utils.logger import logger
+from rl_engine.backends.ascend.gemm.det_gemm import _rowwise_fp32
+from rl_engine.distributed.algorithms.collectives import TorchDistributedDeterministicCollective
+from rl_engine.ops.autograd.backward_runtime import record_backward
+from rl_engine.reference.logprob.linear_logp import (
+    NativeLinearLogpOp,
+    _tensor_parallel_world_size,
+    _validate_tp_vocab_partition,
+    should_use_tensor_parallel_linear_logp,
+)
+from rl_engine.reference.logprob.vocab_parallel_logp import DEFAULT_NUM_VOCAB_TILES
+from rl_engine.runtime.policy import strict_contract_enabled
 
 _C_npu: Any = None
 try:
     from rl_engine import _C_npu
 
     _NPU_EXT_AVAILABLE = True
-except ImportError:  # pragma: no cover - Ascend extension not built
+except ImportError:  # pragma: no cover
     _NPU_EXT_AVAILABLE = False
 
-_SUPPORTED_DTYPES = {torch.float32, torch.float16, torch.bfloat16}
+_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
+_BACKWARD = "ascend_tiled_linear_logp_fp32"
+# Token slabs are part of the parameter VJP tree, independent of forward batching.
+_TOKEN_SLAB = 128
+
+
+@dataclass(frozen=True)
+class _Partition:
+    start: int
+    real: int
+    groups: list[list[tuple[int, int]]]
+    rank: int
+    collective: Any
+
+    @property
+    def local(self):
+        return self.groups[self.rank]
+
+    def gather(self, partials, counts):
+        """Transport padded slots, then restore global order even for permuted ranks."""
+        if self.collective is None:
+            return partials
+        slots = max(counts)
+        packed = partials.new_zeros((slots, *partials.shape[1:]))
+        packed[: len(partials)].copy_(partials)
+        gathered = self.collective.all_gather(packed, validate_signature=False)
+        order = sorted(range(len(counts)), key=lambda r: self.groups[r][0][0])
+        return torch.cat([gathered[r * slots : r * slots + counts[r]] for r in order])
+
+    def reduce_hidden(self, partials):
+        # Equal rank-ordered shards own complete subtrees. Send just one
+        # [rows,H] subtotal per rank in that case, including Qwen3-8B.
+        counts = list(map(len, self.groups))
+        ordered = [g[0][0] for g in self.groups]
+        if sum(counts) == 8:
+            if len(set(counts)) == 1 and ordered == sorted(ordered):
+                root = TorchDistributedDeterministicCollective._balanced_tree_sum(partials)
+                if self.collective is not None:
+                    return self.collective.all_reduce(root, validate_signature=False)
+                return root
+            return TorchDistributedDeterministicCollective._balanced_tree_sum(
+                self.gather(partials, counts)
+            )
+        contributions = self.gather(partials, counts)
+        total = contributions[0].clone()
+        for value in contributions[1:]:
+            total.add_(value)
+        return total
+
+
+def _logical_groups(size, ranges, strict):
+    # Include both floor and remainder-first partitions for ragged vocabularies.
+    # The cuts are functions of the global vocabulary only, even at TP=1.
+    cuts = {0, size}
+    for world in (2, 4, 8):
+        width, tail = divmod(size, world)
+        for i in range(1, world):
+            cuts.add(i * size // world)
+            cuts.add(i * width + min(i, tail))
+            cuts.add(min(size, i * ((size + world - 1) // world)))
+    boundaries = {edge for pair in ranges for edge in pair}
+    if strict and not boundaries <= cuts:
+        raise ValueError("strict Ascend TP requires logical vocabulary group boundaries")
+    edges = sorted(cuts | boundaries)
+    return [
+        [(a, b) for a, b in zip(edges[:-1], edges[1:], strict=True) if lo <= a < hi]
+        for lo, hi in ranges
+    ]
+
+
+def _tiles(groups, real):
+    per_group = DEFAULT_NUM_VOCAB_TILES // 8
+    for index, (lo, hi) in enumerate(groups):
+        # Subdivide each canonical group without reference to the physical TP size.
+        width = min(2048, max(1, (hi - lo + per_group - 1) // per_group))
+        for start in range(lo, min(hi, real), width):
+            yield index, start, min(start + width, hi, real)
+
+
+def _forward(x, weight, bias, ids, scale, part, chunk_rows):
+    n = len(ids)
+    maximum = x.new_empty(n, dtype=torch.float32)
+    log_sum = torch.empty_like(maximum)
+    selected = torch.empty_like(maximum)
+    counts = [sum(1 for _ in _tiles(group, part.real)) for group in part.groups]
+    for row in range(0, n, chunk_rows):
+        rows = slice(row, row + chunk_rows)
+        block = x[rows]
+        local = maximum.new_empty((counts[part.rank], len(block), 3))
+        for i, (_, lo, hi) in enumerate(_tiles(part.local, part.real)):
+            v = slice(lo - part.start, hi - part.start)
+            local[i] = _C_npu.fused_linear_logp_ascend_stats(
+                block,
+                weight[v],
+                None if bias is None else bias[v],
+                ids[rows] - lo,
+                None if scale is None else scale[rows],
+            )
+        stats = part.gather(local, counts)
+        maxima, sums, targets = stats.unbind(-1)
+        m = maxima[0]
+        for other in maxima[1:]:
+            m = torch.maximum(m, other)
+        terms = sums * (maxima - m).exp()
+        total, target = terms[0], targets[0]
+        for i in range(1, len(stats)):
+            total = total + terms[i]
+            target = target + targets[i]
+        maximum[rows], log_sum[rows], selected[rows] = m, total.log(), target
+
+    valid = (ids >= 0) & (ids < part.real)
+    logp = ((selected - maximum) - log_sum).clamp_max_(0)
+    return logp.masked_fill_(~valid, 0), maximum, log_sum
 
 
 class _FusedLinearLogpAscendFunction(torch.autograd.Function):
-    """Autograd bridge for the Ascend fused linear log-prob forward.
-
-    The backward is the shared Liger-style chunked formula from
-    ``rl_engine.reference.logprob.linear_logp.chunked_linear_logp_backward``
-    (the same formula the CUDA SM90 op falls back to), so gradients follow
-    the CUDA op's portable backward exactly.
-    """
-
     @staticmethod
-    def forward(ctx, hidden, lm_head_weight, target_ids):
-        hidden_2d = hidden.reshape(-1, hidden.size(-1)).contiguous()
-        weight = lm_head_weight.contiguous()
-        target_1d = (
-            target_ids.reshape(-1).to(device=hidden_2d.device, dtype=torch.long).contiguous()
-        )
-        output = _C_npu.fused_linear_logp_ascend(hidden_2d, weight, None, target_1d)
-        ctx.save_for_backward(hidden_2d, weight, target_1d)
-        ctx.lead_shape = hidden.shape[:-1]
-        ctx.hidden_dtype = hidden.dtype
-        ctx.weight_dtype = lm_head_weight.dtype
-        return output.reshape(hidden.shape[:-1])
+    def forward(ctx, hidden, weight, bias, ids, scale, part, chunk_rows):
+        x = hidden.reshape(-1, hidden.size(-1)).contiguous()
+        out, maximum, log_sum = _forward(x, weight, bias, ids, scale, part, chunk_rows)
+        ctx.save_for_backward(x, weight, bias, ids, scale, maximum, log_sum)
+        ctx.shape = hidden.shape
+        ctx.partition = part
+        return out.reshape(hidden.shape[:-1])
 
     @staticmethod
     def backward(ctx, grad_logp):
-        from rl_engine.reference.logprob.linear_logp import chunked_linear_logp_backward
-
-        hidden_2d, weight, target_1d = ctx.saved_tensors
-        grad_hidden, grad_weight, _ = chunked_linear_logp_backward(
-            grad_logp,
-            hidden_2d,
-            weight,
-            target_1d,
-            hidden_2d,  # bias placeholder; has_bias=False
-            has_bias=False,
-            lead_shape=ctx.lead_shape,
-            hidden_dtype=ctx.hidden_dtype,
-            weight_dtype=ctx.weight_dtype,
-            bias_dtype=None,
-        )
-        return grad_hidden, grad_weight, None
+        x, weight, bias, ids, scale, maximum, log_sum = ctx.saved_tensors
+        part = ctx.partition
+        need_h, need_w, need_b = ctx.needs_input_grad[:3]
+        dh = torch.empty_like(x) if need_h else None
+        dw = torch.zeros_like(weight) if need_w else None
+        db = torch.zeros_like(bias) if need_b else None
+        valid = (ids >= 0) & (ids < part.real)
+        upstream = grad_logp.reshape(-1).float().masked_fill(~valid, 0)
+        # Keep FP32 parameter accumulators for only one vocabulary tile.
+        partials = None
+        if need_h:
+            partials = x.new_zeros((len(part.local), *x.shape), dtype=torch.float32)
+        executed = False
+        for group, lo, hi in _tiles(part.local, part.real):
+            if not len(ids):
+                break
+            executed = True
+            v = slice(lo - part.start, hi - part.start)
+            w = weight[v].contiguous()
+            b = None if bias is None else bias[v]
+            cols = torch.arange(lo, hi, device=x.device)
+            gw = gb = None
+            for row in range(0, len(ids), _TOKEN_SLAB):
+                rows = slice(row, row + _TOKEN_SLAB)
+                z = _C_npu.lm_head_ascend(x[rows], w, b, True)
+                if scale is not None:
+                    z.mul_(scale[rows, None])
+                prob = z.sub_(maximum[rows, None]).sub_(log_sum[rows, None]).exp_()
+                dz = (ids[rows, None] == cols).float().sub_(prob).mul_(upstream[rows, None])
+                if scale is not None:
+                    dz.mul_(scale[rows, None])
+                if need_h:
+                    partials[group, rows].add_(_rowwise_fp32(dz, w))
+                if need_w:
+                    update = _rowwise_fp32(dz.t(), x[rows])
+                    gw = update if gw is None else gw.add_(update)
+                if need_b:
+                    update = _rowwise_fp32(dz.t(), dz.new_ones((len(dz), 1))).flatten()
+                    gb = update if gb is None else gb.add_(update)
+            if need_w:
+                dw[v].copy_(gw)
+            if need_b:
+                db[v].copy_(gb)
+        if need_h:
+            for row in range(0, len(ids), _TOKEN_SLAB):
+                rows = slice(row, row + _TOKEN_SLAB)
+                dh[rows].copy_(part.reduce_hidden(partials[:, rows].contiguous()))
+            dh = dh.reshape(ctx.shape)
+        kernels = ["torch.zeros_like"]
+        if executed:
+            kernels = [
+                "rl_engine._C_npu.lm_head_ascend",
+                "rl_engine._C_npu.det_gemm_rowwise_ascend_fwd_fp32",
+            ]
+        if need_h and part.collective is not None and len(ids):
+            kernels.append("torch.distributed.all_gather")
+        record_backward("linear_logp", kernel_id="+".join(kernels), impl=_BACKWARD, family="ascend")
+        return dh, dw, db, None, None, None, None
 
 
 class FusedLinearLogpAscendOp:
-    """Batch-invariant fused linear log-prob for Ascend NPU.
-
-    Computes ``log_softmax(hidden @ W^T + b)[target]`` without materializing
-    the ``[N, V]`` logits. The Ascend C forward mirrors the SM90 kernel's
-    reduction contract: ascending vocab-row scan with the online rescale
-    chain, per-row fp32 dots over a fixed D-tile order, final
-    ``min(zt - lse, 0)`` clamp; the output is fp32.
-    """
+    """Fused local statistics with deterministic global vocabulary ordering."""
 
     is_fused_logp = True
     is_batch_invariant = True
+    backward_impl = _BACKWARD
 
     def __init__(self) -> None:
-        if not _NPU_EXT_AVAILABLE or not hasattr(_C_npu, "fused_linear_logp_ascend"):
-            raise RuntimeError(
-                "fused_linear_logp_ascend is not compiled into the extension. Rebuild with "
-                "KERNEL_ALIGN_FORCE_ASCEND=1 on an Ascend NPU host: 'pip install -e .'"
-            )
+        if not _NPU_EXT_AVAILABLE or not hasattr(_C_npu, "fused_linear_logp_ascend_stats"):
+            raise RuntimeError("Rebuild the Ascend extension with KERNEL_ALIGN_FORCE_ASCEND=1")
         self.op = _C_npu.fused_linear_logp_ascend
-        logger.info("Successfully linked to precompiled _C_npu.fused_linear_logp_ascend kernel.")
-
-    def __call__(
-        self,
-        hidden: torch.Tensor,
-        lm_head_weight: torch.Tensor,
-        target_ids: torch.Tensor,
-        bias: Optional[torch.Tensor] = None,
-        *,
-        tp_group: Any = None,
-        vocab_start_index: int = 0,
-        global_vocab_size: Optional[int] = None,
-    ) -> torch.Tensor:
-        return self.apply(
-            hidden,
-            lm_head_weight,
-            target_ids,
-            bias,
-            tp_group=tp_group,
-            vocab_start_index=vocab_start_index,
-            global_vocab_size=global_vocab_size,
-        )
+        self.last_run: dict[str, Any] = {}
 
     def apply(
         self,
         hidden: torch.Tensor,
         lm_head_weight: torch.Tensor,
         target_ids: torch.Tensor,
-        bias: Optional[torch.Tensor] = None,
+        bias: torch.Tensor | None = None,
         *,
         tp_group: Any = None,
         vocab_start_index: int = 0,
-        global_vocab_size: Optional[int] = None,
+        global_vocab_size: int | None = None,
+        real_vocab_size: int | None = None,
+        strict: bool = False,
+        chunk_rows: int = _TOKEN_SLAB,
+        inverse_temperature: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        from rl_engine.reference.logprob.linear_logp import (
-            NativeLinearLogpOp,
-            should_use_tensor_parallel_linear_logp,
+        strict = strict or strict_contract_enabled()
+        weight = lm_head_weight
+        world = _tensor_parallel_world_size(tp_group)
+        start = int(vocab_start_index)
+        if world not in (1, 2, 4, 8):
+            raise ValueError("Ascend linear_logp requires TP=1, 2, 4 or 8")
+        supported = self._ascend_supported(hidden, weight)
+        valid = (
+            hidden.ndim >= 1
+            and weight.ndim == 2
+            and hidden.size(-1) == weight.size(1) > 0
+            and hidden.device == weight.device
+            and hidden.shape[:-1] == target_ids.shape
+            and target_ids.dtype in (torch.int32, torch.int64)
+            and (
+                bias is None
+                or (
+                    bias.shape == weight.shape[:1]
+                    and bias.device == hidden.device
+                    and bias.dtype in _DTYPES
+                )
+            )
+            and isinstance(chunk_rows, int)
+            and chunk_rows > 0
+            and (
+                inverse_temperature is None
+                or (
+                    inverse_temperature.shape == (target_ids.numel(),)
+                    and inverse_temperature.device == hidden.device
+                    and inverse_temperature.dtype == torch.float32
+                    and not inverse_temperature.requires_grad
+                    and bool(
+                        (torch.isfinite(inverse_temperature) & (inverse_temperature > 0)).all()
+                    )
+                )
+            )
         )
-
-        if lm_head_weight.size(-1) != hidden.size(-1):
-            raise ValueError(
-                f"hidden dim {hidden.size(-1)} must match lm_head_weight dim "
-                f"{lm_head_weight.size(-1)}"
+        rank = 0
+        collective = None
+        if world > 1:
+            rank = dist.get_rank(tp_group)
+            # Agree on launch/gradient schedules before any rank can exit or fall back.
+            meta = torch.tensor(
+                [
+                    start,
+                    weight.size(0) if weight.ndim else 0,
+                    int(valid),
+                    int(supported),
+                    target_ids.numel(),
+                    hidden.size(-1) if hidden.ndim else 0,
+                    int(hidden.requires_grad),
+                    int(torch.is_grad_enabled()),
+                    int(strict),
+                    int(real_vocab_size) if real_vocab_size is not None else -1,
+                    chunk_rows if isinstance(chunk_rows, int) else -1,
+                    int(bias is not None),
+                    _DTYPES.index(hidden.dtype) if hidden.dtype in _DTYPES else -1,
+                    int(inverse_temperature is not None),
+                    int(real_vocab_size is not None),
+                    int(weight.requires_grad),
+                    int(bias is not None and bias.requires_grad),
+                ],
+                device=hidden.device,
+                dtype=torch.long,
             )
-        if lm_head_weight.device != hidden.device:
-            raise ValueError(
-                f"lm_head_weight device {lm_head_weight.device} must match hidden "
-                f"device {hidden.device}"
+            peers = [torch.empty_like(meta) for _ in range(world)]
+            dist.all_gather(peers, meta, group=tp_group)
+            signatures = torch.stack(peers).cpu().tolist()
+            if any(s[2:] != signatures[0][2:] for s in signatures):
+                raise ValueError("inconsistent TP linear_logp inputs or gradient requirements")
+            ranges = [(s[0], s[0] + s[1]) for s in signatures]
+        if not valid:
+            raise ValueError("invalid linear_logp shape, device, target dtype, bias or chunk size")
+        local = weight.size(0)
+        if not supported:
+            if strict or real_vocab_size is not None or inverse_temperature is not None:
+                raise RuntimeError(
+                    "strict Ascend linear_logp requires matching NPU floating inputs"
+                )
+            self.last_run = dict(
+                actual_backend="native",
+                actual_kernel="NativeLinearLogpOp",
+                fallback=True,
+                fallback_reason="unsupported device or dtype",
+                tp_world_size=world,
+                vocab_start_index=start,
             )
-        if hidden.shape[:-1] != target_ids.shape:
-            raise ValueError(
-                f"hidden leading shape {tuple(hidden.shape[:-1])} must match "
-                f"target_ids shape {tuple(target_ids.shape)}"
-            )
-        # Tensor-parallel and bias paths are not covered by the Ascend forward;
-        # delegate to the native reference (same fallback as the CUDA op).
-        if (
-            should_use_tensor_parallel_linear_logp(
-                tp_group,
-                int(vocab_start_index),
-                global_vocab_size,
-                lm_head_weight.size(0),
-            )
-            or bias is not None
-        ):
             return NativeLinearLogpOp().apply(
                 hidden,
-                lm_head_weight,
+                weight,
                 target_ids,
                 bias,
                 tp_group=tp_group,
-                vocab_start_index=vocab_start_index,
+                vocab_start_index=start,
                 global_vocab_size=global_vocab_size,
             )
-        if not self._ascend_supported(hidden, lm_head_weight):
-            return NativeLinearLogpOp().apply(hidden, lm_head_weight, target_ids)
-        return _FusedLinearLogpAscendFunction.apply(hidden, lm_head_weight, target_ids)
+        ids = target_ids.reshape(-1).to(device=hidden.device, dtype=torch.long).contiguous()
+        size = local
+        if should_use_tensor_parallel_linear_logp(tp_group, start, global_vocab_size, local):
+            size = _validate_tp_vocab_partition(
+                tp_group=tp_group,
+                device=hidden.device,
+                vocab_start_index=start,
+                local_vocab_size=local,
+                global_vocab_size=global_vocab_size,
+            )
+            if ids.numel():
+                labels = [torch.empty_like(ids) for _ in range(world)]
+                dist.all_gather(labels, ids, group=tp_group)
+                if any(not torch.equal(peer, labels[0]) for peer in labels):
+                    raise ValueError("target_ids must agree across TP ranks")
+                if inverse_temperature is not None:
+                    scales = [torch.empty_like(inverse_temperature) for _ in range(world)]
+                    dist.all_gather(scales, inverse_temperature.contiguous(), group=tp_group)
+                    if any(not torch.equal(peer, scales[0]) for peer in scales):
+                        raise ValueError("temperature must agree across TP ranks")
+            collective = TorchDistributedDeterministicCollective(tp_group, hidden.device)
+        else:
+            ranges = [(0, size)]
+        real = size if real_vocab_size is None else int(real_vocab_size)
+        if not 0 < real <= size:
+            raise ValueError("real_vocab_size must be within the padded vocabulary")
+        if (strict or world > 1 or real_vocab_size is not None) and bool(
+            ((ids < 0) | (ids >= real)).any()
+        ):
+            raise ValueError("target_ids out of range for the real vocabulary")
+        groups = _logical_groups(size, ranges, strict)
+        part = _Partition(start, real, groups, rank, collective)
+        if inverse_temperature is not None:
+            inverse_temperature = inverse_temperature.contiguous()
+        result = _FusedLinearLogpAscendFunction.apply(
+            hidden, weight, bias, ids, inverse_temperature, part, chunk_rows
+        )
+        self.last_run = dict(
+            actual_backend="ascend",
+            actual_kernel="rl_engine._C_npu.fused_linear_logp_ascend_stats",
+            fallback=False,
+            tp_world_size=world,
+            tp_rank=rank,
+            vocab_start_index=start,
+            vocab_end_index=start + local,
+            global_vocab_size=size,
+            real_vocab_size=real,
+            vocab_partition=ranges,
+            logical_groups=groups,
+            logits_materialized=False,
+            transport=None if collective is None else str(dist.get_backend(tp_group)),
+        )
+        return result
+
+    __call__ = apply
 
     @staticmethod
-    def _ascend_supported(hidden: torch.Tensor, lm_head_weight: torch.Tensor) -> bool:
+    def _ascend_supported(hidden, weight):
         return (
-            hidden.device.type == "npu"
-            and lm_head_weight.device.type == "npu"
-            and hidden.is_contiguous()
-            and lm_head_weight.is_contiguous()
-            and hidden.dtype in _SUPPORTED_DTYPES
-            and lm_head_weight.dtype == hidden.dtype
+            hidden.device.type == "npu" and hidden.dtype in _DTYPES and weight.dtype == hidden.dtype
         )

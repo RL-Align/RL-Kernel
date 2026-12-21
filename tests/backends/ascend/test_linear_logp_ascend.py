@@ -117,15 +117,18 @@ class TestAscendFusedLinearLogpCorrectness:
         out = op(hidden, weight, target_ids.reshape(2, 4))
         assert out.reshape(-1)[1].item() == 0.0
 
-    def test_bias_falls_back_to_native(self, dtype):
-        from rl_engine.reference.logprob.linear_logp import NativeLinearLogpOp
-
+    def test_bias_uses_ascend(self, dtype):
         op = _get_op()
         hidden, weight, target_ids = _make_inputs((2, 3), dtype=dtype)
         bias = torch.randn(_VOCAB, device="npu", dtype=dtype)
         out = op(hidden, weight, target_ids, bias)
-        ref = NativeLinearLogpOp().apply(hidden, weight, target_ids, bias)
-        assert torch.allclose(out.float(), ref.float(), atol=1e-5, rtol=1e-5)
+        assert op.last_run["fallback"] is False
+        assert op.last_run["actual_kernel"].endswith("fused_linear_logp_ascend_stats")
+        logits = torch.nn.functional.linear(
+            hidden.cpu().double(), weight.cpu().double(), bias.cpu().double()
+        )
+        ref = logits.log_softmax(-1).gather(-1, target_ids.cpu().unsqueeze(-1)).squeeze(-1)
+        assert torch.allclose(out.cpu().double(), ref, atol=1e-5, rtol=1e-5)
 
     def test_backward_matches_fp32_reference(self, dtype):
         op = _get_op()
@@ -234,3 +237,36 @@ class TestAscendRegistryDispatch:
 
         op = kernel_registry.get_op("linear_logp", device="npu")
         assert type(op).__name__ == "FusedLinearLogpAscendOp"
+
+
+@requires_ascend
+def test_structural_megatron_training_step():
+    from types import SimpleNamespace
+
+    from rl_engine.integrations.common.linear_logp import LinearLogpWrapper
+    from rl_engine.integrations.engines.train.megatron.operators import MegatronLogpOperator
+    from rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider import (
+        _provider_impl,
+    )
+
+    x, w, ids = _make_inputs((7,), vocab=257, hidden=33, dtype=torch.bfloat16)
+    params = [x.requires_grad_(), w.requires_grad_(), torch.nn.Parameter(w.new_zeros(257))]
+    request = SimpleNamespace(
+        context=SimpleNamespace(
+            hidden=x,
+            projection=SimpleNamespace(weight=w, bias=params[2]),
+            vocab_partition=SimpleNamespace(local_start=0, padded_size=257, real_size=257),
+        ),
+        token_layout=SimpleNamespace(world_size=1, rank=0),
+        target_ids=ids,
+        temperature=1.0,
+    )
+    op = MegatronLogpOperator(_provider_impl, linear_logp=LinearLogpWrapper())
+    before = w.detach().clone()
+    optimizer = torch.optim.SGD(params, lr=0.1)
+    result = op(request)
+    assert op.provenance["actual_backend"] == "ascend"
+    assert not op.provenance["fallback"]
+    (-result.logp.mean()).backward()
+    optimizer.step()
+    assert not torch.equal(before, w)

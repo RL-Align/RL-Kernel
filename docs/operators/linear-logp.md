@@ -39,7 +39,7 @@ logp.sum().backward()  # gradients flow into hidden, lm_head_weight, bias
 | --- | --- | --- |
 | CUDA SM90 (Hopper) | `FusedLinearLogpSM90Op` | TMA-streamed, Double Buffering, tensor-core forward (`mma.sync.m16n8k16`), online softmax in smem; chunked backward. Compiles for `sm_90a`; validated fp32-accurate on H100. Falls back to Triton/native for fp32/fp16 inputs or hidden dims not divisible by 32. |
 | CUDA / ROCm (Triton) | `TritonLinearLogpOp` | Triton online-softmax forward; Liger-style chunked backward (cuBLAS matmuls, deterministic). Phase 1. |
-| Ascend NPU | `FusedLinearLogpAscendOp` | Batch-invariant Ascend C forward mirroring the SM90 reduction contract: ascending vocab-row scan with the online rescale chain, per-row fp32 dots over a fixed D-tile order, `min(zt - lse, 0)` clamp; the shared chunked backward. Output fp32. |
+| Ascend NPU | `FusedLinearLogpAscendOp` | Fused FP32 vocabulary statistics, optional bias, deterministic TP merge and tiled rowwise FP32 backward. |
 | PyTorch native | `NativeLinearLogpOp` | Naive `F.linear` + `log_softmax` + `gather` reference; CPU / Triton-less fallback. |
 
 The SM90 backend (`csrc/cuda/logprob/fused_linear_logp_sm90.cu`) streams hidden/weight
@@ -92,6 +92,36 @@ logit. Backward either recomputes local logits in chunks or uses fused/tiled
 local dlogits workspaces, then all-reduces `hidden.grad` across the TP group;
 `lm_head_weight.grad` and `bias.grad` remain local shards.
 Shard ranges must form a contiguous `[0, global_vocab_size)` partition.
+
+### Ascend training
+
+Pass `real_vocab_size` to exclude padded columns, including padding-only ranks.
+A missing TP group means TP=1 even when other process groups are initialized.
+All ranks must supply the same rows, targets, inverse temperatures and gradient
+requirements. Strict mode rejects invalid targets and unsupported inputs.
+The legacy unsharded non-strict call returns zero for out-of-range labels.
+
+Logical boundaries include equal, floor, remainder-first and ceiling splits for
+TP=2, 4 and 8. Strict mode rejects other cuts. Non-strict custom cuts are
+deterministic only within that partition. The forward merges centered tile
+statistics in vocabulary order. Equal shards reduce complete hidden-gradient
+subtrees. Ragged shards exchange partial gradients in logical order. Weight
+and bias gradients use fixed 128-token slabs, independent of `chunk_rows`.
+
+The Megatron structural provider requires hidden states, a projection and a
+vocabulary partition before logits are materialized. Configure
+`rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider.provider`
+as the linear LogP provider. The separate logits-input hook remains TP=1.
+The structural path does not implement entropy or top-p replay.
+
+Run the cross-TP comparison from the repository root with the extension built.
+
+```bash
+for n in 2 4 8; do
+  PYTHONPATH=. torchrun --standalone --nproc-per-node="$n" \
+    tests/backends/ascend/test_linear_logp_tp_ascend.py --device npu
+done
+```
 
 ## Reference Semantics
 
