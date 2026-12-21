@@ -303,7 +303,8 @@ class _MinimalQwen4Layer(nn.Module):
         )
         self.moe = _MinimalMoeBlock(cfg)
 
-        self.has_ple = layer_idx in cfg.ple_layer_ids
+        # Official Qwen4-35B-A3B config uses 1-based ple_layer_ids=[2] -> 0-based module layers.1.
+        self.has_ple = (layer_idx + 1) in cfg.ple_layer_ids
         if self.has_ple:
             self.ple = _MinimalPleModule(cfg.ple_vocab_size, cfg.hidden_size)
 
@@ -394,7 +395,7 @@ def run_minimal_bringup_smoke(
     """Run forward determinism, backward, frozen-PLE verification, and 1 optimizer step on CPU.
 
     Fails closed if no frozen PLE shard-table parameters exist (eliminating vacuous checks)
-    or if layer-2 PLE placement is missing.
+    or if 1-based layer-2 PLE placement (0-based module path ``layers.1.``) is missing.
     """
     config = ReducedQwen4Config() if cfg is None else cfg
     torch.manual_seed(seed)
@@ -411,9 +412,10 @@ def run_minimal_bringup_smoke(
         require_ple_tables=True,
         require_qsa_modules=True,
     )
-    if not any("layers.2." in name for name in prepared.frozen_ple_params):
+    if not any("layers.1." in name for name in prepared.frozen_ple_params):
         raise ValueError(
-            "Expected frozen PLE shard table on layer 2, got " f"{prepared.frozen_ple_params!r}."
+            "Expected frozen PLE shard table on 1-based layer 2 (0-based module path 'layers.1.'), "
+            f"got {prepared.frozen_ple_params!r}."
         )
 
     input_ids = torch.randint(0, config.vocab_size, (batch_size, seq_len), dtype=torch.long)

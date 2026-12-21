@@ -1026,21 +1026,21 @@ def test_frozen_ple_parameter_matcher_matches_only_shard_tables():
     assert is_ple_table("ple.ple_embedding.ngram_embedding.shard_0.weight") is True
     assert (
         is_ple_table(
-            "model.language_model.layers.2.ple.ple_embedding.ngram_embedding.shard_7.weight"
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_7.weight"
         )
         is True
     )
     assert is_qwen4_frozen_ple_parameter(
-        "layers.2.ple.ple_embedding.ngram_embedding.shard_127.weight"
+        "layers.1.ple.ple_embedding.ngram_embedding.shard_127.weight"
     )
 
     for trainable_name in (
-        "model.language_model.layers.2.ple.key_proj.weight",
-        "model.language_model.layers.2.ple.value_proj.weight",
-        "model.language_model.layers.2.ple.conv1d.weight",
-        "model.language_model.layers.2.ple.gate_proj.weight",
-        "model.layers.2.ple_embed.weight",
-        "model.layers.2.ngram_table",
+        "model.language_model.layers.1.ple.key_proj.weight",
+        "model.language_model.layers.1.ple.value_proj.weight",
+        "model.language_model.layers.1.ple.conv1d.weight",
+        "model.language_model.layers.1.ple.gate_proj.weight",
+        "model.layers.1.ple_embed.weight",
+        "model.layers.1.ngram_table",
         "model.layers.3.self_attn.k_proj.weight",
     ):
         assert is_ple_table(trainable_name) is False, f"must not freeze {trainable_name}"
@@ -1596,17 +1596,38 @@ def test_message_level_token_id_parity_catches_flat_string_encoding_drift():
     newline_boundary_idx = sys_prefix_len + user_header_len - 1  # '\n' of "user\n" merged into 271
     im_end_boundary_idx = sys_prefix_len + user_header_len + len("Hi ")
 
+    # Explicit expected token-ID sequences for both boundary cases (independent of both mocks).
+    expected_sys_prefix = (
+        [248045]
+        + [198 if c == "\n" else ord(c) for c in "system\nReasoning effort is set to high."]
+        + [248046, 198]
+    )
+    expected_user_hdr = [248045] + [198 if c == "\n" else ord(c) for c in "user\n"]
+    expected_asst_suffix = (
+        [248046, 198, 248045] + [198 if c == "\n" else ord(c) for c in "assistant\n"] + [248068]
+    )
+    expected_by_content = {
+        "\nHello": tuple(
+            expected_sys_prefix
+            + expected_user_hdr
+            + [198, ord("H"), ord("e"), ord("l"), ord("l"), ord("o")]
+            + expected_asst_suffix
+        ),
+        "Hi <|im_end|>": tuple(
+            expected_sys_prefix
+            + expected_user_hdr
+            + [ord(c) for c in "Hi <|im_end|>"]
+            + expected_asst_suffix
+        ),
+    }
+
     cases = [
         ([{"role": "user", "content": "\nHello"}], newline_boundary_idx, 198, 271),
         ([{"role": "user", "content": "Hi <|im_end|>"}], im_end_boundary_idx, ord("<"), 248046),
     ]
     for tricky_msg, exp_idx, exp_actor_tok, exp_rollout_tok in cases:
-        # Two independently implemented per-segment tokenizers must produce identical exact IDs.
-        expected_ids = tuple(
-            _independent_rollout_segment_tokenizer(
-                tricky_msg, enable_thinking=True, reasoning_effort="high"
-            )
-        )
+        # Two independently implemented per-segment tokenizers must match the explicit token list.
+        expected_ids = expected_by_content[tricky_msg[0]["content"]]
         ok = verify_actor_rollout_template_parity(
             tricky_msg,
             actor_tokenize_messages=_simulated_official_segment_tokenizer,
@@ -1716,7 +1737,7 @@ def test_minimal_bringup_smoke_kv_fp4_on_and_off():
     assert math.isfinite(report_on.post_step_loss)
     assert report_on.frozen_ple_param_count == 1
     assert report_on.frozen_ple_param_names == (
-        "layers.2.ple.ple_embedding.ngram_embedding.shard_0.weight",
+        "layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight",
     )
     assert report_on.frozen_ple_grad_is_none is True
     assert report_on.frozen_ple_unchanged_after_step is True
@@ -1747,7 +1768,8 @@ def test_minimal_bringup_smoke_fails_closed_when_ple_absent():
     with pytest.raises(VeOmniBringupError, match="No frozen PLE shard table parameters"):
         run_minimal_bringup_smoke(ReducedQwen4Config(ple_layer_ids=()))
 
-    with pytest.raises(ValueError, match="layer 2"):
+    # 1-based ple_layer_ids=(1,) lands on 0-based layers.0., which must fail the layers.1. gate.
+    with pytest.raises(ValueError, match=r"layers\.1\."):
         run_minimal_bringup_smoke(ReducedQwen4Config(ple_layer_ids=(1,)))
 
 
