@@ -255,6 +255,7 @@ void rmsnorm_forward_cuda(
 ) {
     int T = x.size(0);
     int H = x.size(1);
+    if (T == 0) return;  // zero blocks is an invalid launch; the outputs are empty
     int threads = choose_threads(H);
     size_t smem = threads * sizeof(float);
 
@@ -288,6 +289,7 @@ void rmsnorm_backward_dx_cuda(
 ) {
     int T = x.size(0);
     int H = x.size(1);
+    if (T == 0) return;  // zero blocks is an invalid launch; the outputs are empty
     int threads = choose_threads(H);
     size_t smem = threads * sizeof(float);
 
@@ -321,6 +323,7 @@ void rmsnorm_backward_partial_dw_cuda(
 ) {
     int T = x.size(0);
     int H = x.size(1);
+    if (T == 0) return;  // zero blocks is an invalid launch; the outputs are empty
 
     int chunks = (T + RMSNORM_DW_ROWS_PER_CHUNK - 1) / RMSNORM_DW_ROWS_PER_CHUNK;
     dim3 blocks(chunks, (H + RMSNORM_DW_H_TILE - 1) / RMSNORM_DW_H_TILE);

@@ -336,6 +336,30 @@ def test_cuda_triton_rms_norm_deterministic_repeat(impl):
 
 
 @requires_cuda_rmsnorm
+@pytest.mark.parametrize("shape", [(0, _HIDDEN), (2, 0, _HIDDEN)])
+def test_cuda_rms_norm_empty_input(shape):
+    """No rows: empty y and dx, zero dW, and no CUDA error left for a later call."""
+    x = torch.empty(shape, device="cuda", dtype=torch.bfloat16)
+    weight = torch.ones(_HIDDEN, device="cuda", dtype=torch.bfloat16)
+
+    y, dx, dw = _run_forward_backward(RMSNormCudaOp(), x, weight, x)
+
+    assert y.shape == dx.shape == x.shape
+    assert torch.equal(dw, torch.zeros_like(weight))
+
+
+@requires_cuda_rmsnorm
+def test_cuda_rms_norm_dw_kernel_accepts_empty_input():
+    x = torch.empty((0, _HIDDEN), device="cuda", dtype=torch.bfloat16)
+    rstd = torch.empty((0,), device="cuda", dtype=torch.float32)
+    mask = torch.empty((0,), device="cuda", dtype=torch.bool)
+
+    dw = _C.rmsnorm_backward_dw(x, x, rstd, mask)
+
+    assert torch.equal(dw, torch.zeros(_HIDDEN, device="cuda"))
+
+
+@requires_cuda_rmsnorm
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two CUDA devices")
 def test_cuda_rms_norm_launches_on_the_input_device():
     """Inputs on cuda:1 while cuda:0 is current must run on cuda:1.
