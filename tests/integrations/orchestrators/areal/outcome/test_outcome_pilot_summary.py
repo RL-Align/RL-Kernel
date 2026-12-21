@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 from pathlib import Path
 
@@ -330,11 +331,15 @@ def test_run_dirs_controls_and_written_files(view, tmp_path):
     assert any("B1 controls differ" in p for p in s["decision"]["provisional"])
 
     out = tmp_path / "summary"
-    pilot_summary.write_summary(s, view, out, figures=True)
+    has_mpl = importlib.util.find_spec("matplotlib") is not None  # figures need matplotlib
+    pilot_summary.write_summary(s, view, out, figures=has_mpl)
     for name in ("pilot_summary.json", "PILOT_SUMMARY.md", "comment-872.md"):
         assert (out / name).is_file()
-    for name in pilot_summary.FIGURE_FILES:
-        assert (out / "figures" / name).stat().st_size > 10_000
+    if has_mpl:
+        for name in pilot_summary.FIGURE_FILES:
+            assert (out / "figures" / name).stat().st_size > 10_000
+    else:
+        assert not (out / "figures").exists()
     comment = (out / "comment-872.md").read_text()
     assert "{{ASSET:pilot-heldout.png}}" in comment
     for text in (comment, (out / "PILOT_SUMMARY.md").read_text(),
