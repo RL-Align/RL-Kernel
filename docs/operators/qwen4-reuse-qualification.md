@@ -20,8 +20,8 @@ The full report lives at `reports/experiments/qwen4/qw4-08-h200.json.gz` in the 
 It records the execution revision, working tree state, declared kernel base, extension
 SHA-256, profiler event names and per-case measurements. The run used one NVIDIA H200
 (SM90, 132 SMs), driver 580.105.08, PyTorch 2.14.0+cu130 and CUDA 13.0.
-The native build combined the changed SM90a sources from `ae642c06` with unchanged
-objects from `93384d0f`.
+The benchmark ran at `e9f7c138` with a clean source tree. The native build combined
+the changed SM90a sources from `ae642c06` with unchanged objects from `93384d0f`.
 
 ## RFC §5.1 coverage
 
@@ -76,10 +76,10 @@ the `top_k=20, top_p=0.95` support over the real vocabulary.
   contributors keep their relative order. SM90 GEMM exposes discrepancies in 96 weight-gradient
   cases across all 24 projections at M=64, 128, 512, 2048. On the `cublaslt_nosplitk` backend,
   503 of 504 cases pass (`24/24` projections releasable in forward and `dX`, `23/24` releasable
-  in `dW`); the 4-stream HC `block_inject_weight` shape (`8192→4`) exhibits a CUTLASS `dW`
-  zero-grad-row gap at `M=2048` (max `0.03125`, and independent reproducers also trigger at
-  `M=512`), so `release_gate` blocks `8192→4` `dW` while allowing the remaining 23 projections to
-  release independently. For the LM head the same test changes the reduction length from 64 to 65
+  in `dW`). At `M=2048` the 4-stream HC `block_inject_weight` projection (`8192→4`) shows a
+  maximum `dW` difference of `0.03125`. The gate blocks that projection's `dW` and allows
+  the other 23 projections to release independently. For the LM head the same test
+  changes the reduction length from 64 to 65
   and gives a maximum absolute difference of `0.0009765625`. Arbitrary reversal is a separate
   informational measurement in `permutation_invariance`.
 * **Shared expert.** Multiply BF16 hidden rows by packed FC1 weights (2048→1024), split
@@ -135,6 +135,14 @@ samples use a forward tape prepared before timing. The shared-expert measurement
 rematerialization. Both GEMM ratios use the matching native PyTorch timing from the SM90
 process with default BLAS settings. Single-GPU TP simulations measure arithmetic and ownership
 only. The JSON retains full kernel event names with template arguments and helper launches.
+
+All 1,243 executed cases include `peak_extra_bytes`. For each implementation the
+benchmark synchronizes after warm-up, resets the PyTorch peak counter and subtracts
+the live allocation at that point from the peak over the three calls. This includes
+outputs and temporary PyTorch tensors. Reserved memory and allocations outside the
+PyTorch allocator are excluded. Both GEMM backends share the same native baseline.
+For case 190, four-stream RMSNorm at T=16, the strict path used an extra 544 KiB
+and the PyTorch reference used 1,792 KiB.
 
 Each case declares `gating_properties`, `informational_properties` and `pending_properties`.
 A non-canonical weight gradient can report contributor permutation results as observations.
@@ -239,33 +247,33 @@ Ratios use unrounded times. A ratio below one means lower strict latency.
 
 | Case | Operator and workload | Strict ms | Native ms | Strict/native |
 |---:|---|---:|---:|---:|
-| 6 | Embedding forward, T=128 | 0.088 | 0.026 | 3.42× |
-| 20 | Untied LM head forward, T=16 | 14.764 | 0.269 | 54.79× |
-| 21 | Untied LM head `dX`, T=16 | 37.186 | 0.283 | 131.49× |
-| 22 | Untied LM head `dW`, T=16 | 3.977 | 0.325 | 12.24× |
-| 53 | Batch-invariant selected logprob forward, T=32 | 0.158 | 0.130 | 1.21× |
-| 57 | WS2 selected logprob and LSE, T=32 | 0.648 | 0.212 | 3.06× |
-| 59 | Fused linear logprob forward, T=32 | 4.181 | 0.405 | 10.32× |
-| 109 | RMSNorm BF16 pre-folded forward, T=D=2048 | 0.049 | 0.058 | 0.85× |
-| 190 | RMSNorm 4-stream HC/PLE forward, T=16 | 0.252 | 0.117 | 2.16× |
-| 381 | TP1 Q+gate+KV, 2048→9216, M=128, SM90 | 0.155 | 0.034 | 4.58× |
-| 926 | TP1 Q+gate+KV, 2048→9216, M=128, cuBLASLt | 0.039 | 0.034 | 1.16× |
-| 402 | TP1 Q+gate+KV+indexer, 2048→9856, M=128, SM90 | 0.156 | 0.035 | 4.44× |
+| 6 | Embedding forward, T=128 | 0.088 | 0.027 | 3.26× |
+| 20 | Untied LM head forward, T=16 | 14.769 | 0.272 | 54.27× |
+| 21 | Untied LM head `dX`, T=16 | 37.175 | 0.283 | 131.18× |
+| 22 | Untied LM head `dW`, T=16 | 3.988 | 0.328 | 12.16× |
+| 53 | Batch-invariant selected logprob forward, T=32 | 0.163 | 0.130 | 1.26× |
+| 57 | WS2 selected logprob and LSE, T=32 | 0.648 | 0.212 | 3.05× |
+| 59 | Fused linear logprob forward, T=32 | 4.190 | 0.408 | 10.26× |
+| 109 | RMSNorm BF16 pre-folded forward, T=D=2048 | 0.048 | 0.062 | 0.76× |
+| 190 | RMSNorm 4-stream HC/PLE forward, T=16 | 0.253 | 0.119 | 2.13× |
+| 381 | TP1 Q+gate+KV, 2048→9216, M=128, SM90 | 0.159 | 0.033 | 4.85× |
+| 926 | TP1 Q+gate+KV, 2048→9216, M=128, cuBLASLt | 0.040 | 0.033 | 1.21× |
+| 402 | TP1 Q+gate+KV+indexer, 2048→9856, M=128, SM90 | 0.161 | 0.035 | 4.53× |
 | 947 | TP1 Q+gate+KV+indexer, 2048→9856, M=128, cuBLASLt | 0.041 | 0.035 | 1.15× |
-| 423 | TP1 PLE fused KV, 2048→10240, M=128, SM90 | 0.159 | 0.030 | 5.29× |
-| 968 | TP1 PLE fused KV, 2048→10240, M=128, cuBLASLt | 0.041 | 0.030 | 1.37× |
-| 444 | TP1 GDN fused QKVZ, 2048→12288, M=128, SM90 | 0.156 | 0.038 | 4.08× |
-| 989 | TP1 GDN fused QKVZ, 2048→12288, M=128, cuBLASLt | 0.046 | 0.038 | 1.20× |
-| 570 | TP1 HC fused down+inject+pad, 8192→272, M=128, SM90 | 0.510 | 0.036 | 14.35× |
-| 1115 | TP1 HC fused down+inject+pad, 8192→272, M=128, cuBLASLt | 0.043 | 0.036 | 1.20× |
-| 507 | 4-stream HC down, 8192→256, M=128, SM90 | 0.357 | 0.037 | 9.79× |
-| 1052 | 4-stream HC down, 8192→256, M=128, cuBLASLt | 0.040 | 0.037 | 1.11× |
-| 715 | SwiGLU forward, T=256, I=512 | 0.027 | 0.027 | 1.00× |
-| 725 | Shared-expert BF16 chain forward, T=128 | 0.210 | 0.108 | 1.93× |
-| 726 | Shared-expert composed backward, T=128 | 0.522 | 0.352 | 1.48× |
-| 733 | Six-slot combine, T=16 | 0.026 | 0.243 | 0.11× |
-| 739 | Stable top-512, 3 rows × 4096 columns | 0.039 | 0.543 | 0.07× |
-| 744 | Causal GQA D=128 control forward, B=2, S=8 | 0.047 | 0.053 | 0.90× |
+| 423 | TP1 PLE fused KV, 2048→10240, M=128, SM90 | 0.163 | 0.031 | 5.32× |
+| 968 | TP1 PLE fused KV, 2048→10240, M=128, cuBLASLt | 0.041 | 0.031 | 1.34× |
+| 444 | TP1 GDN fused QKVZ, 2048→12288, M=128, SM90 | 0.159 | 0.038 | 4.22× |
+| 989 | TP1 GDN fused QKVZ, 2048→12288, M=128, cuBLASLt | 0.045 | 0.038 | 1.18× |
+| 570 | TP1 HC fused down+inject+pad, 8192→272, M=128, SM90 | 0.512 | 0.036 | 14.36× |
+| 1115 | TP1 HC fused down+inject+pad, 8192→272, M=128, cuBLASLt | 0.042 | 0.036 | 1.16× |
+| 507 | 4-stream HC down, 8192→256, M=128, SM90 | 0.361 | 0.035 | 10.24× |
+| 1052 | 4-stream HC down, 8192→256, M=128, cuBLASLt | 0.041 | 0.035 | 1.18× |
+| 715 | SwiGLU forward, T=256, I=512 | 0.029 | 0.028 | 1.02× |
+| 725 | Shared-expert BF16 chain forward, T=128 | 0.209 | 0.107 | 1.96× |
+| 726 | Shared-expert composed backward, T=128 | 0.551 | 0.366 | 1.50× |
+| 733 | Six-slot combine, T=16 | 0.027 | 0.246 | 0.11× |
+| 739 | Stable top-512, 3 rows × 4096 columns | 0.040 | 0.546 | 0.07× |
+| 744 | Causal GQA D=128 control forward, B=2, S=8 | 0.050 | 0.054 | 0.94× |
 
 ## Reproduce on Hopper (H100/H200)
 

@@ -295,6 +295,7 @@ def test_verdict_requires_evidence(monkeypatch, hopper_report):
 def test_hopper_report_status_counts(hopper_report):
     report = hopper_report
     assert report["schema_version"] == 2
+    assert report["source_dirty"] is False
     assert len(report["source_revision"]) == len(report["kernel_base"]) == 40
     assert len(report["extension_sha256"]) == 64
     counts = Counter(case["status"] for case in report["cases"])
@@ -315,6 +316,12 @@ def test_hopper_report_status_counts(hopper_report):
     assert len(report["projection_map"]) == len(q.PROJECTION_MAP)
     for case in report["cases"]:
         q.validate_case(case)
+        peaks = case["peak_extra_bytes"]
+        if case["execution_ok"]:
+            assert peaks.keys() == {"strict", "native"}
+            assert all(type(value) is int and value >= 0 for value in peaks.values())
+        else:
+            assert peaks is None
         if case["execution_ok"] and case["shape"].get("T", 0) > 1:
             token_grads = set(case["batch_invariance"]) & {
                 "dX",
