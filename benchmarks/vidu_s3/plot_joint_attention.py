@@ -81,6 +81,19 @@ def check_passes(row: dict, key: str) -> bool | None:
     return all(val.values()) if isinstance(val, dict) else bool(val)
 
 
+def cell_text(rows: list[dict], key: str) -> tuple[bool | None, str]:
+    """``(passed, text)`` for one arm and check; a case that raised is a case not passed."""
+    errors = sum("error" in r for r in rows)
+    if rows and errors == len(rows):
+        return None, "error"
+    verdicts = [v for v in (check_passes(r, key) for r in rows) if v is not None]
+    if not verdicts:
+        return None, "n/a"
+    passed = all(verdicts) and not errors
+    text = f"{'✓' if passed else '✗'} {sum(verdicts)}/{len(verdicts) + errors}"
+    return passed, text + (f" ({errors} error)" if errors else "")
+
+
 def arm_order(rows: list[dict], case: str, hw: int) -> list[str]:
     seen = list(dict.fromkeys(r["arm"] for r in rows))
     fwd = {
@@ -102,17 +115,9 @@ def plot_matrix(rows: list[dict], arms: list[str], meta: str, path: str) -> None
     for i, arm in enumerate(arms):
         mine = [r for r in rows if r["arm"] == arm]
         for j, (key, _) in enumerate(CHECKS):
-            verdicts = [check_passes(r, key) for r in mine]
-            applicable = [v for v in verdicts if v is not None]
-            if mine and all("error" in r for r in mine):
-                fill, text, ink = NA_FILL, "error", INK_2
-            elif not applicable:
-                fill, text, ink = NA_FILL, "n/a", INK_2
-            else:
-                ok = sum(applicable)
-                passed = ok == len(applicable)
-                fill, ink = (GOOD if passed else CRITICAL), "#ffffff"
-                text = f"{'✓' if passed else '✗'} {ok}/{len(applicable)}"
+            passed, text = cell_text(mine, key)
+            fill = NA_FILL if passed is None else GOOD if passed else CRITICAL
+            ink = INK_2 if passed is None else "#ffffff"
             ax.add_patch(Rectangle((j + 0.03, i + 0.06), 0.94, 0.88, color=fill, lw=0))
             ax.text(
                 j + 0.5,
@@ -143,9 +148,7 @@ def plot_matrix(rows: list[dict], arms: list[str], meta: str, path: str) -> None
         color=INK,
         fontweight="bold",
     )
-    foot = textwrap.fill(
-        f"Cells: cases passing / cases run; error = the arm raised in every case. {meta}", 150
-    )
+    foot = textwrap.fill(f"Cells: cases passing / cases run; error = the arm raised. {meta}", 150)
     fig.text(0.01, 0.005, foot, fontsize=8, color=INK_2)
     fig.tight_layout(rect=(0, 0.05, 1, 0.97))
     fig.savefig(path, dpi=160, facecolor="white")
