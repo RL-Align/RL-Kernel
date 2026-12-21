@@ -95,6 +95,10 @@ class GatedRMSNormTriton(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weight, gate, eps=1e-6):
         _require_triton()
+        if x.device.type not in ("cuda", "hip", "xpu", "musa"):
+            raise ValueError(f"x, weight and gate must be on an accelerator, got {x.device}")
+        if x.device != weight.device or x.device != gate.device:
+            raise ValueError("x, weight and gate must be on the same device")
         if x.dim() != 2 or weight.dim() != 1 or gate.shape != x.shape:
             raise ValueError("expected x [T, H], weight [H] and gate [T, H]")
         if x.shape[1] != weight.shape[0]:

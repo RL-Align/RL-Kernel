@@ -133,11 +133,21 @@ def test_extreme_inputs_stay_finite(family):
     x[1] = 1e-30
     x[2] = 1e15
     x[3, 0] = 3.0
-    g = torch.tensor([-100.0, -30.0, 0.0, 100.0], device=DEV).view(4, 1).repeat(1, HEAD_DIM)
+    g = torch.tensor([-100.0, -30.0, 100.0, 100.0], device=DEV).view(4, 1).repeat(1, HEAD_DIM)
     w = torch.ones(HEAD_DIM, device=DEV)
     y = _norm(family, x.contiguous(), w, g.contiguous())
     assert torch.isfinite(y).all()
     assert (y[0] == 0).all() or y[0].abs().max() < 1e-30  # silu(-100) is about -0
+    # x * rstd is 1 for the large constant row, so its value is silu(100) = 100.
+    torch.testing.assert_close(y[2], torch.full_like(y[2], 100.0), rtol=1e-5, atol=0.0)
+
+
+@pytest.mark.parametrize("misplaced", (0, 1, 2), ids=("x", "weight", "gate"))
+def test_forward_rejects_tensors_off_the_common_device(family, misplaced):
+    tensors = _inputs(4)
+    tensors[misplaced] = tensors[misplaced].cpu()
+    with pytest.raises(ValueError, match="CUDA tensors|same device|accelerator"):
+        _norm(family, *tensors)
 
 
 def test_cuda_and_triton_agree_to_fp32_roundoff_and_report_bit_equality():
@@ -153,8 +163,11 @@ def test_cuda_and_triton_agree_to_fp32_roundoff_and_report_bit_equality():
 
 def test_cast_point_difference_to_the_huggingface_form_is_reported():
     """HF rounds the normalized value to the input dtype before the weight multiply."""
+    available = [name for name in FAMILIES if _family_skip(name) is None]
+    if not available:
+        pytest.skip("no gated RMSNorm family available")
     x, w, g = _inputs(8192)
-    y = _norm("cuda" if _family_skip("cuda") is None else "triton", x, w, g)
+    y = _norm(available[0], x, w, g)
     x32 = x.float()
     n = (x32 * torch.rsqrt(x32.square().mean(-1, keepdim=True) + EPS)).to(x.dtype)
     hf = ((w * n).float() * torch.nn.functional.silu(g.float())).to(x.dtype)

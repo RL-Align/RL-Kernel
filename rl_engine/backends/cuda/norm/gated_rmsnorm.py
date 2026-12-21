@@ -52,6 +52,8 @@ class GatedRMSNormCuda(torch.autograd.Function):
         _require_extension()
         if not (x.is_cuda and weight.is_cuda and gate.is_cuda):
             raise ValueError("x, weight and gate must be CUDA tensors")
+        if x.device != weight.device or x.device != gate.device:
+            raise ValueError("x, weight and gate must be on the same device")
         if x.dim() != 2 or weight.dim() != 1 or gate.shape != x.shape:
             raise ValueError("expected x [T, H], weight [H] and gate [T, H]")
         if x.shape[1] != weight.shape[0]:
