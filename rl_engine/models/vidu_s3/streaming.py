@@ -169,10 +169,17 @@ class AvatarFixture:
         return self.cfg.is_pro
 
     def trainable(self) -> AvatarFixture:
-        """Copy whose float block weights require grad (the replay's training view)."""
+        """Copy whose float block weights require grad (the replay's training view).
+
+        AdaLN weights stay frozen: the forward reads ``tables``, precomputed from them.
+        """
         blocks = tuple(
             {
-                k: (t.detach().clone().requires_grad_(True) if t.is_floating_point() else t)
+                k: (
+                    t.detach().clone().requires_grad_(True)
+                    if t.is_floating_point() and "adamod" not in k
+                    else t
+                )
                 for k, t in w.items()
             }
             for w in self.blocks
