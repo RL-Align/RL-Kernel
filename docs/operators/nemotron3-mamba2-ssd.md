@@ -60,7 +60,9 @@ initial states at offset zero are initialized to zero.
 ## Arithmetic and boundaries
 
 The depthwise convolution starts with bias and consumes taps 0 through 3.
-SiLU is computed in FP32 and stored as BF16. The timestep is
+Convolution SiLU computes `u / (1 + exp(-u))` in FP32 using a
+round-to-nearest division and then stores BF16. Multiplying by a
+separately rounded reciprocal can cross a BF16 midpoint. The timestep is
 `softplus(dt + dt_bias)` with a linear branch above 20. The checkpoint's
 runtime limit is `(0, inf)`. Its timestep initialization range does not
 clip the runtime value. The decay rate is `-exp(a_log)`.
@@ -126,7 +128,14 @@ python -m benchmarks.operators.ssm.benchmark_nemotron3_mamba2_ssd \
 
 The test suite compares first derivatives, outputs and states against
 a TF32-disabled FP32 recurrence and an independent FP64 implementation.
-It uses the repository's `ws1-c1-v2` reduction tolerances and exact
+For a longer scan, `fp32_conv_store=True` in the PyTorch reference
+computes the specified FP32 convolution and SiLU independently before
+the BF16 store. The state, scan and adjoints still use FP64. The default
+FP64 oracle also evaluates the convolution in FP64. A few different
+rounding choices at that store can accumulate in the FP32 skip gradient
+on long inputs. Compare both oracles when investigating these differences.
+
+The suite uses the repository's `ws1-c1-v2` reduction tolerances and exact
 integer views for invariance. The benchmark requires upstream
 `causal-conv1d` and `mamba-ssm`. It times projection outputs through
 the mixer, excluding cache allocation, reset and snapshot inspection.

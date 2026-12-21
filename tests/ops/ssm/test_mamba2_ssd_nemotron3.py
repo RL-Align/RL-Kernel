@@ -396,3 +396,67 @@ def test_packed_input_adjoint_preserves_signed_zero():
     assert torch.signbit(joined[0]).any()
     for a, b in zip(dx, joined, strict=True):
         _bits(a, b)
+
+
+@hopper
+def test_long_skip_gradient_at_conv_rounding_boundary():
+    # The previous SiLU multiply-by-reciprocal rounded two activations in
+    # head 13 to neighboring BF16 values and changed the skip gradient.
+    profile = Mamba2SSDContract(2)
+    inputs = _leaf(_case(2049, profile, b=2, seed=1729))
+    outputs = _forward(inputs, profile)
+    g = _gradients(outputs)
+    (actual,) = torch.autograd.grad(outputs, inputs[7], g)
+    tol = resolve_tolerance(
+        load_contract(), op_class="reduction", dtype=actual.dtype, judgment="gradient_accuracy"
+    )
+    old = torch.get_float32_matmul_precision()
+    try:
+        torch.set_float32_matmul_precision("highest")
+        for dtype in (torch.float32, torch.float64):
+            ref = _leaf(inputs, dtype)
+            expected = reference_mamba2_ssd(*ref, dtype=dtype, algorithm="chunked")
+            (dd,) = torch.autograd.grad(expected, ref[7], tuple(t.to(dtype) for t in g))
+            torch.testing.assert_close(actual.to(dtype), dd, atol=tol.atol, rtol=tol.rtol)
+    finally:
+        torch.set_float32_matmul_precision(old)
+
+
+@hopper
+def test_long_scanner_with_declared_conv_store():
+    # At BF16 midpoints an FP64 SiLU can select a different activation
+    # from the specified FP32 SiLU. Compute that handoff with PyTorch,
+    # independently of the Triton kernel, before testing the FP64 scan.
+    profile = Mamba2SSDContract()
+    inputs = _leaf(_case(4097, profile, seed=8128))
+    outputs = _forward(inputs, profile)
+    g = _gradients(outputs)
+    actual = (*outputs, *torch.autograd.grad(outputs, inputs, g))
+    ref = _leaf(inputs, torch.float64)
+    expected = reference_mamba2_ssd(*ref, algorithm="chunked", fp32_conv_store=True)
+    grads = torch.autograd.grad(expected, ref, tuple(t.double() for t in g))
+    for i, (x, y) in enumerate(zip(actual, (*expected, *grads), strict=True)):
+        tol = resolve_tolerance(
+            load_contract(),
+            op_class="reduction",
+            dtype=x.dtype,
+            judgment="forward_accuracy" if i < 3 else "gradient_accuracy",
+        )
+        torch.testing.assert_close(x.double(), y, atol=tol.atol, rtol=tol.rtol)
+
+
+@hopper
+def test_convolution_store_matches_pytorch_fp32_silu():
+    from rl_engine.ops.ssm.mamba2_ssd import Mamba2StateCache
+
+    args = _case(127, Mamba2SSDContract(), b=3)[:9]
+    _, xbc, _, weight, bias, *_ = args
+    history = torch.nn.functional.pad(xbc.float(), (0, 0, 3, 0))
+    value = bias.float()
+    for tap in range(4):
+        value = value + history[:, tap : tap + xbc.size(1)] * weight[:, tap].float()
+    expected = torch.nn.functional.silu(value).bfloat16()
+    cache = Mamba2StateCache(Mamba2StateCacheSpec(3), device="cuda")
+    for lo, hi in ((0, 126), (126, 127)):
+        cache.append(*(x[:, lo:hi] for x in args[:3]), *args[3:], slots=[0, 1, 2])
+        _bits(cache.v[:, :hi], expected[:, :hi])

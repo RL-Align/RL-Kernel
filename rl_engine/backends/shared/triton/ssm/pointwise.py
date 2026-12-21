@@ -5,6 +5,7 @@
 
 import triton
 import triton.language as tl
+from triton.language.extra.cuda import libdevice
 
 
 @triton.jit
@@ -22,7 +23,9 @@ def conv_silu(U, W, Bias, V, T, C: tl.constexpr, TILE: tl.constexpr):
     token = tl.program_id(0).to(tl.int64)
     c = tl.program_id(1) * TILE + tl.arange(0, TILE)
     u = _conv(U, W, Bias, (token + 3 * (token // T)) * C, c, C)
-    tl.store(V + token * C + c, u * tl.sigmoid(u))
+    # A rounded reciprocal times u can cross a BF16 midpoint. Match the
+    # PyTorch FP32 SiLU quotient before the scan consumes the rounded value.
+    tl.store(V + token * C + c, tl.div_rn(u, 1.0 + libdevice.exp(-u)))
 
 
 @triton.jit
@@ -70,7 +73,7 @@ def conv_adjoint(U, W, Bias, DV, DB, DC, DP, T, H: tl.constexpr):
             else:
                 grad = grad + tl.load(DC + idx)
     pre = _conv(U, W, Bias, (token + 3 * (token // T)) * C, c, C)
-    sig = tl.sigmoid(pre)
+    sig = tl.div_rn(tl.full((128,), 1.0, tl.float32), 1.0 + libdevice.exp(-pre))
     tl.store(DP + token * C + c, grad * (sig * (1.0 + pre * (1.0 - sig))))
 
 

@@ -7,10 +7,17 @@ import torch
 import torch.nn.functional as F
 
 
-def _bf16_store(value):
+def _conv_silu(padded, weight, bias, t):
+    pre = bias
+    for k in range(4):
+        pre = pre + padded[:, :, k : k + t].transpose(1, 2) * weight[:, k]
+    return F.silu(pre)
+
+
+def _bf16_store(value, rounded):
     # Respect the storage rounding in forward. Keep the mathematical adjoint
     # in the oracle dtype until the gradient reaches the original input.
-    return value + (value.bfloat16().to(value.dtype) - value).detach()
+    return value + (rounded.bfloat16().to(value.dtype) - value).detach()
 
 
 def _recurrence(x, b, c, delta, rate, state):
@@ -55,11 +62,15 @@ def reference_mamba2_ssd(
     *,
     dtype=torch.float64,
     algorithm="recurrence",
+    fp32_conv_store=False,
 ):
     """Return unrounded output, SSM state and three pre-convolution samples.
 
     For high-precision gradient audits use FP32 or FP64 leaf inputs. The two
     algorithms implement the recurrence and its block-triangular expansion.
+    By default the pre-store activation uses the oracle dtype. To isolate
+    rounding at the BF16 handoff, fp32_conv_store=True evaluates its stored
+    value independently in FP32 and keeps the adjoint in the oracle dtype.
     """
     if dtype not in (torch.float64, torch.float32):
         raise ValueError("expected an FP64 or FP32 oracle")
@@ -86,10 +97,12 @@ def reference_mamba2_ssd(
         )
         padded = torch.cat((hist, xbc.transpose(1, 2)), dim=2)
         weight = w.reshape(channels, 4)
-        pre = bias
-        for k in range(4):
-            pre = pre + padded[:, :, k : k + t].transpose(1, 2) * weight[:, k]
-        mixed = _bf16_store(F.silu(pre))
+        activated = _conv_silu(padded, weight, bias, t)
+        rounded = activated
+        if fp32_conv_store and dtype == torch.float64:
+            with torch.no_grad():
+                rounded = _conv_silu(padded.float(), weight.float(), bias.float(), t)
+        mixed = _bf16_store(activated, rounded)
         x, b, c = mixed.split([h * 64, h * 16, h * 16], dim=-1)
         x = x.reshape(batch, t, h, 64)
         b, c = [v.reshape(batch, t, h // 8, 128).repeat_interleave(8, dim=2) for v in (b, c)]
