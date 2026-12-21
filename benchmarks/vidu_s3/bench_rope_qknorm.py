@@ -101,7 +101,7 @@ def main() -> int:
             entry["golden_fwd_us"] = timed(golden_fwd, args.iters)
             if rel is not None:
                 norm = rel.dense.RMSNorm(128, dtype=BF) if wf32 else rel.moe.RMSNorm(128)
-                norm = norm.to(dev)
+                norm = norm.to(dev).requires_grad_(False)  # forward only, like the other arms
                 with torch.no_grad():
                     norm.weight.copy_(w)
                 entry["released_fwd_us"] = timed(
@@ -109,10 +109,15 @@ def main() -> int:
                 )
             xg, wg, eg = (t.detach().clone().requires_grad_(True) for t in (x, w, embed))
 
+            def clear_grads():
+                xg.grad = wg.grad = eg.grad = None  # time a backward, not an accumulation
+
             def strict_train():
+                clear_grads()
                 qk_norm_rope(xg, wg, phases, weight_in_fp32=wf32, r_embed=eg).backward(g)
 
             def golden_train():
+                clear_grads()
                 golden_fwd(xg, wg, eg).backward(g)
 
             entry["strict_fwd_bwd_us"] = timed(strict_train, max(10, args.iters // 2))
@@ -128,6 +133,7 @@ def main() -> int:
         "rows": rows,
     }
     if args.out:
+        pathlib.Path(args.out).parent.mkdir(parents=True, exist_ok=True)
         pathlib.Path(args.out).write_text(json.dumps(meta, indent=1), encoding="utf-8")
     return 0
 
