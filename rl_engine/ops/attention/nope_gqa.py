@@ -46,8 +46,11 @@ def nope_gqa_attention_packed(q, k, v, offsets, *, contract=DEFAULT, backend="fa
     ):
         raise ValueError("packed offsets must partition all tokens into nonempty sequences")
     results = []
-    for start, end in zip(offsets[:-1], offsets[1:], strict=True):
-        tensors = [x[start:end].transpose(0, 1).unsqueeze(0) for x in (q, k, v)]
+    # Concatenate disjoint gradients in backward. Independent slices would
+    # add a full packed zero buffer per request, changing signed zeros.
+    sizes = [b - a for a, b in zip(offsets[:-1], offsets[1:], strict=True)]
+    for parts in zip(*(x.split(sizes) for x in (q, k, v)), strict=True):
+        tensors = [x.transpose(0, 1).unsqueeze(0) for x in parts]
         results.append(nope_gqa_attention(*tensors, contract=contract, backend=backend))
     return DeterministicAttentionCoreResult(
         out=torch.cat([x.out[0].transpose(0, 1) for x in results]),

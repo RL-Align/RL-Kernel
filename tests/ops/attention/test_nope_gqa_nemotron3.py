@@ -189,15 +189,21 @@ def test_nope_and_batch_gradient_invariance(backend):
 
 
 @hopper
-def test_packed():
+@pytest.mark.parametrize("backend", ["fa4", "materialized"])
+@pytest.mark.parametrize("zero_grad", [False, True])
+def test_packed(backend, zero_grad):
     inputs = tuple(t.transpose(1, 2).squeeze(0).requires_grad_() for t in _inputs(145))
     offsets = [0, 19, 144, 145]
-    result = nope_gqa_attention_packed(*inputs, offsets)
+    result = nope_gqa_attention_packed(*inputs, offsets, backend=backend)
     grad = _inputs(146)[0][0, :, :145].transpose(0, 1)
+    if zero_grad:
+        grad = torch.zeros_like(grad)
     dx = torch.autograd.grad(result.out, inputs, grad)
     for lo, hi in zip(offsets[:-1], offsets[1:], strict=True):
         separate = _train(
-            [x[lo:hi].transpose(0, 1)[None] for x in inputs], grad[lo:hi].transpose(0, 1)[None]
+            [x[lo:hi].transpose(0, 1)[None] for x in inputs],
+            grad[lo:hi].transpose(0, 1)[None],
+            backend,
         )
         for a, b in zip((result.out, result.lse, *dx), separate, strict=True):
             _bits(a[lo:hi].transpose(0, 1), b[0])
