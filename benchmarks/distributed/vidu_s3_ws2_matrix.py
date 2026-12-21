@@ -42,6 +42,7 @@ import hashlib
 import json
 import math
 import os
+import pathlib
 import platform
 import re
 import time
@@ -773,6 +774,7 @@ def main() -> int:
             "summary": sorted(summary.values(), key=lambda s: (s["layer"], s["cell"])),
             "cells": flat,
         }
+        pathlib.Path(args.out).parent.mkdir(parents=True, exist_ok=True)
         with open(args.out, "w") as f:
             json.dump(report, f, indent=1)
         print(f"gated_pass={ok} -> {args.out}", flush=True)
