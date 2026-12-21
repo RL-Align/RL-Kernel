@@ -35,9 +35,12 @@ try:
 except ImportError:  # pragma: no cover - Triton is optional
     _HAS_TRITON = False
 
+# table, FP32 temporary and full-table FP32 gradients with their reduction buffers
+_MIN_FREE_BYTES = 20 * 1024**3
+
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available(),
-    reason="the 248320 x 5120 table needs a CUDA GPU",
+    not torch.cuda.is_available() or torch.cuda.mem_get_info()[0] < _MIN_FREE_BYTES,
+    reason="the 248320 x 5120 table needs a CUDA GPU with 20 GiB free",
 )
 
 VOCAB = 248320
@@ -121,6 +124,7 @@ def test_forward_is_a_bitwise_gather_invariant_to_layout(table, impl):
         mask[row, :length] = True
         start += length
     out = lookup(padded, table)
+    assert _bytes_equal(out, table[padded.long()])  # padding positions gather their row too
     assert _bytes_equal(out[mask], reference[:start])
     # Padding positions hold the padding row; changing them never changes active rows.
     mutated = padded.clone()
@@ -223,8 +227,9 @@ def test_weight_gradient_is_invariant_to_row_order_chunking_and_padding_rows(tab
     # Rows no token reaches, including the padded vocabulary rows, are exactly zero.
     touched = torch.zeros(VOCAB, dtype=torch.bool, device="cuda")
     touched[ids.long()] = True
-    assert not bool(reference[~touched].any()), f"{family}: untouched rows are not zero"
-    assert not bool(reference[PAD_ROWS_START : VOCAB - 2].any())
+    nonzero = reference.view(torch.int16).ne(0).any(dim=1)  # bits, so -0.0 counts
+    assert not bool((nonzero & ~touched).any()), f"{family}: untouched rows are not zero"
+    assert not bool(nonzero[PAD_ROWS_START : VOCAB - 2].any())
 
     # FP64 reference: the BF16 result is within one BF16 ulp of the exact sum.
     row_ids, exact = _reference_grad_fp64(ids, rows, keys)
