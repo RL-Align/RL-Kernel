@@ -105,6 +105,12 @@ Ascend vector unit's fixed hardware tree instead of CUDA's warp-shuffle tree, so
 comparison against the PyTorch reference (torch.mv) is tolerance-based per the
 reduction contract, not bitwise.
 
+The Ascend backward uses the FP32 rowwise deterministic GEMM for both matrix
+gradients. Output slabs bound weight packing and transposes without splitting
+the vocabulary or token reduction. Bias gradients fold rows in input order.
+Megatron's TP=1 NPU output layer keeps its existing BF16 GEMM forward and uses
+the same backward. External microbatch gradient accumulation remains caller-owned.
+
 For bf16 H200 training, `SM90LMHeadOp.backward` routes `dhidden` through
 `_C.det_gemm_da` and `dweight` through `_C.det_gemm_db` (`hidden.T @ dlogits`, transposed
 back to the HF `[vocab, hidden]` layout). The wrapper fails fast if those deterministic

@@ -1119,6 +1119,7 @@ def _patch_npu_logp() -> None:
     from megatron.core.models.gpt.gpt_model import GPTModel
     from megatron.core.tensor_parallel.layers import ColumnParallelLinear
 
+    from rl_engine.backends.ascend.embedding.lm_head import megatron_lm_head
     from rl_engine.backends.ascend.gemm.det_gemm import DetGemmAscendOp
     from rl_engine.backends.ascend.logprob.logp import FusedLogpAscendOp
 
@@ -1170,7 +1171,7 @@ def _patch_npu_logp() -> None:
                     f"got {tuple(input_.shape)}"
                 )
             sequence, batch, _hidden = input_.shape
-            logits = gemm.linear(input_.reshape(sequence * batch, _hidden), weight)
+            logits = megatron_lm_head(input_.reshape(sequence * batch, _hidden), weight, gemm)
             return logits.reshape(sequence, batch, -1), None
         return original_forward(
             self,
