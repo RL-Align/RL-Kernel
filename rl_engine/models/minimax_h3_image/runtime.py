@@ -159,6 +159,8 @@ def _grid_layout(
     """
 
     positions, tags = position_ids.cpu(), token_tags.cpu()
+    if positions.dtype != torch.float64:  # the table is kept, and the grid validates it as FP64
+        raise AdapterError(f"a grid needs FP64 position_ids, the call passes {positions.dtype}")
     images, text = image_indices.cpu(), text_indices.cpu()
     num_text, seq = int(text.numel()), int(positions.shape[0])
     if not torch.equal(text, torch.arange(num_text)) or not torch.equal(
@@ -185,7 +187,7 @@ def _grid_layout(
         raise AdapterError(f"the call's rows are not a released layout: {exc}") from exc
     if (
         layout.sequence_length != seq
-        or not torch.equal(layout.position_ids, positions.to(layout.position_ids.dtype))
+        or not torch.equal(layout.position_ids, positions)
         or not torch.equal(layout.token_tags, tags)
         or layout.num_reference_rows != int(num_reference_rows)
     ):

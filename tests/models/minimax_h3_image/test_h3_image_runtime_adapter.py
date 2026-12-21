@@ -158,6 +158,10 @@ def test_grid_layout_is_the_released_layout_read_back_from_the_call(references) 
         rt._grid_layout(*call, r + 1)
     with pytest.raises(rt.AdapterError, match="in order"):
         rt._grid_layout(call[0], call[1], call[2].flip(0), call[3], r)
+    # the call's table is kept, and a grid validates it as FP64: an exact FP32 copy is refused
+    assert rebuilt.position_ids.dtype == torch.float64
+    with pytest.raises(rt.AdapterError, match="FP64"):
+        rt._grid_layout(call[0].float(), *call[1:], r)
 
 
 @pytest.mark.parametrize("mode", ["off", "auto"])
