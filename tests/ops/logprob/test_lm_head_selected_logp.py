@@ -254,6 +254,8 @@ def _fake(values: torch.Tensor, *, recompute: bool, **override) -> SelectedLogp:
         "logp_kind": "raw",
         "vocab_size": VOCAB,
         "real_vocab_size": REAL_VOCAB,
+        "vocab_split_count": 4,
+        "hidden_size": HIDDEN,
         "independent_recompute": recompute,
     }
     provenance.update(override)
