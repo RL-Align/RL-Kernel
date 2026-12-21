@@ -301,13 +301,9 @@ def configure_integration_environment(
     readback_dir: str | None = None,
 ) -> None:
     """Export one plan for Megatron actors and vLLM subprocesses."""
-    # Retire a group plan's stale readback directory when returning to legacy
-    # routing. Shared exporters refreshing a legacy plan leave it untouched.
-    if (
-        readback_dir is None
-        and not plan.uses_group_routing
-        and "RL_KERNEL_GROUP_MODE" in os.environ
-    ):
+    # A previous group plan's directory must not carry over to the next plan.
+    # Legacy refreshes preserve the caller's directory.
+    if readback_dir is None and "RL_KERNEL_GROUP_MODE" in os.environ:
         readback_dir = ""
     apply_environment_updates(
         os.environ, integration_environment_updates(plan, readback_dir=readback_dir)

@@ -152,6 +152,17 @@ def test_ablation_selection_reaches_runtime(monkeypatch, groups, preset, observe
 
 
 @patch.dict(os.environ)
+def test_group_reconfiguration_clears_previous_readback_directory(tmp_path):
+    configure_integration_environment(IntegrationPlan.from_groups("G1"), readback_dir=str(tmp_path))
+    assert os.environ["RL_KERNEL_READBACK_DIR"] == str(tmp_path)
+
+    next_plan = IntegrationPlan.from_groups("G2")
+    configure_integration_environment(next_plan)
+    assert "RL_KERNEL_READBACK_DIR" not in os.environ
+    assert integration_plan_from_environment() == next_plan
+
+
+@patch.dict(os.environ)
 def test_legacy_refresh_preserves_caller_readback_directory(monkeypatch, tmp_path):
     for key in ("RL_KERNEL_GROUP_MODE", "RL_KERNEL_GROUPS"):
         monkeypatch.delenv(key, raising=False)
