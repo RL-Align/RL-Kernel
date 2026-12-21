@@ -9,7 +9,8 @@ about the 64-layer released checkpoint (RFC #954 section 4 item 6).
 | `length_set.json` | L0 / L1 (prompt, response) lengths and the SHA-256 of each case's token IDs |
 | `test_fixtures.py` | Fail-closed checks of both, plus `real_checkpoint` checks on the real weights |
 
-No weights are committed.
+No weights are committed. The directory is `qwen3_5`, the name RFC #954 row 07 gives (the
+transformers model family); the Qwen3.8 modules it imports are under `qwen3_8`.
 
 ## Slicing
 
@@ -48,7 +49,8 @@ response at different points.
 
 - L0, at most 1,024 tokens: around the conv width (4), around powers of two, and 1,024 tokens
   split at three points.
-- L1, at most 8,192 tokens (prompt at most 1,024, response at most 7,168): the #377 workload
+- L1, more than 1,024 and at most 8,192 tokens (prompt at most 1,024, response at most 7,168;
+  anything shorter is L0): the #377 workload
   `1024 + 7168` on two streams, and shorter prompts or responses to batch with it.
 
 A shorter length never certifies a longer one.

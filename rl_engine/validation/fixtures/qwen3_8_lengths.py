@@ -8,8 +8,8 @@ SHA-256 in counter mode, so they do not depend on a library's RNG. Cases that sh
 ``sequence_id`` are prefixes of one token stream, so the same tokens can be split into prompt
 and response at different positions. Positions are text-only (three equal mRoPE axes).
 
-L0 is at most 1,024 tokens. L1 is at most 8,192 tokens, prompt at most 1,024 plus response at
-most 7,168. A shorter length never certifies a longer one.
+L0 is at most 1,024 tokens. L1 is more than 1,024 and at most 8,192 tokens, prompt at most
+1,024 plus response at most 7,168. A shorter length never certifies a longer one.
 """
 
 from __future__ import annotations
@@ -82,6 +82,8 @@ def load_length_set(path: str | Path | None = None) -> list[dict[str, Any]]:
     if raw.get("schema") != SCHEMA:
         raise ValueError(f"{source.name}: schema must be {SCHEMA}")
     cases = raw["cases"]
+    if not cases:
+        raise ValueError(f"{source.name}: no cases")
     if len({case["case_id"] for case in cases}) != len(cases):
         raise ValueError(f"{source.name}: duplicate case_id")
     for case in cases:

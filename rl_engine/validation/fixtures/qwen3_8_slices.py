@@ -333,9 +333,11 @@ def materialize(
 
 
 def verify_fixture(
-    fixture_dir: str | Path, manifest: Mapping[str, Any] | None = None
+    fixture_dir: str | Path,
+    manifest: Mapping[str, Any] | None = None,
+    release_config: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Re-hash a materialized fixture against the committed manifest."""
+    """Re-hash a materialized fixture against the committed manifest and pinned config."""
 
     manifest = manifest if manifest is not None else load_slice_manifest()
     root = Path(fixture_dir)
@@ -359,6 +361,8 @@ def verify_fixture(
     config = json.loads((root / CONFIG_FILE).read_text(encoding="utf-8"))
     if config["text_config"]["layer_types"] != manifest["fixtures"][fixture]["layer_types"]:
         raise FixtureError(f"{fixture}: config.json layer_types differ from the slice manifest")
+    if config != sliced_config(fixture, release_config):
+        raise FixtureError(f"{fixture}: config.json is not the sliced pinned config")
     return {
         "ok": True,
         "fixture": fixture,

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import math
 import os
@@ -129,6 +130,13 @@ def test_length_set_rejects_lengths_outside_the_tier(tmp_path, tier, prompt, res
         lengths.load_length_set(path)
 
 
+def test_length_set_rejects_an_empty_set(tmp_path):
+    path = tmp_path / "length_set.json"
+    path.write_text(json.dumps({"schema": lengths.SCHEMA, "cases": []}))
+    with pytest.raises(ValueError, match="no cases"):
+        lengths.load_length_set(path)
+
+
 def test_token_hash_is_the_torch_long_bytes():
     ids = lengths.token_ids("l0-short", 9)
     raw = torch.tensor(ids, dtype=torch.long).numpy().tobytes()
@@ -210,6 +218,25 @@ def test_verify_rejects_a_changed_fixture_and_a_changed_manifest(tmp_path, synth
         slices.materialize(checkpoint, tmp_path / "again", "l4", record)
 
 
+@pytest.mark.parametrize(
+    "section, key, value",
+    [
+        ("text_config", "num_hidden_layers", 8),
+        ("text_config", "hidden_size", 8),
+        ("rlk_fixture", "full_model_evidence", True),
+    ],
+)
+def test_verify_rejects_a_changed_config(tmp_path, synthetic, section, key, value):
+    checkpoint, _, _, record = synthetic
+    target = slices.materialize(checkpoint, tmp_path / "l4", "l4", record)
+    path = target / slices.CONFIG_FILE
+    config = json.loads(path.read_text())
+    config[section][key] = value
+    path.write_text(json.dumps(config))
+    with pytest.raises(slices.FixtureError, match="sliced pinned config"):
+        slices.verify_fixture(target, record)
+
+
 def _real_checkpoint() -> Path:
     value = os.environ.get(CHECKPOINT_ENV)
     if not value:
@@ -217,6 +244,30 @@ def _real_checkpoint() -> Path:
             pytest.fail(f"{REQUIRE_ENV}=1 but {CHECKPOINT_ENV} is unset")
         pytest.skip(f"set {CHECKPOINT_ENV} to check the real slices")
     return Path(value)
+
+
+def _transformers_qwen3_5():
+    try:
+        return importlib.import_module("transformers.models.qwen3_5")
+    except ImportError as exc:
+        if os.environ.get(REQUIRE_ENV) == "1":
+            pytest.fail(f"{REQUIRE_ENV}=1 but transformers has no qwen3_5: {exc}")
+        pytest.skip(f"transformers has no qwen3_5: {exc}")
+
+
+@pytest.mark.parametrize(
+    "require, outcome", [("1", pytest.fail.Exception), ("0", pytest.skip.Exception)]
+)
+def test_missing_transformers_model_fails_when_the_real_check_is_required(
+    monkeypatch, require, outcome
+):
+    def missing(name):
+        raise ModuleNotFoundError(name)
+
+    monkeypatch.setenv(REQUIRE_ENV, require)
+    monkeypatch.setattr(importlib, "import_module", missing)
+    with pytest.raises(outcome):
+        _transformers_qwen3_5()
 
 
 def _checkpoint_tensors(checkpoint: Path, names):
@@ -247,7 +298,7 @@ def test_real_slice_loads_as_a_complete_text_model(fixture):
         if os.environ.get(REQUIRE_ENV) == "1":
             pytest.fail(f"{REQUIRE_ENV}=1 but no CUDA device is visible")
         pytest.skip("loading a slice needs a GPU")
-    transformers = pytest.importorskip("transformers.models.qwen3_5")
+    transformers = _transformers_qwen3_5()
     from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
 
     config = Qwen3_5TextConfig(**slices.sliced_config(fixture)["text_config"])
