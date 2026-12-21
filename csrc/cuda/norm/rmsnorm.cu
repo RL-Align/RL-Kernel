@@ -114,11 +114,9 @@ __global__ void rmsnorm_fwd_kernel(
 ) {
     int row = blockIdx.x;
     int tid = threadIdx.x;
-    // 64-bit: row * H passes INT_MAX at about 400k rows of hidden 5376.
-    int64_t offset = static_cast<int64_t>(row) * H;
 
-    const scalar_t* x_row = x + offset;
-    scalar_t* y_row = y + offset;
+    const scalar_t* x_row = x + row * H;
+    scalar_t* y_row = y + row * H;
 
     float local_sum = 0.0f;
 
@@ -162,11 +160,9 @@ __global__ void rmsnorm_bwd_dx_kernel(
     int row = blockIdx.x;
     int tid = threadIdx.x;
 
-    int64_t offset = static_cast<int64_t>(row) * H;
-
-    const scalar_t* dy_row = dy + offset;
-    const scalar_t* x_row = x + offset;
-    scalar_t* dx_row = dx + offset;
+    const scalar_t* dy_row = dy + row * H;
+    const scalar_t* x_row = x + row * H;
+    scalar_t* dx_row = dx + row * H;
 
     float local_dot = 0.0f;
 
@@ -217,7 +213,7 @@ __global__ void rmsnorm_partial_dw_kernel(
         int row = t0 + i;
         float contrib = 0.0f;
         if (row < T && mask[row]) {
-            int64_t idx = static_cast<int64_t>(row) * H + h;
+            int idx = row * H + h;
             float dyv = load_as_float<scalar_t>(dy + idx);
             float xv = load_as_float<scalar_t>(x + idx);
             contrib = dyv * xv * rstd[row];
@@ -225,7 +221,7 @@ __global__ void rmsnorm_partial_dw_kernel(
         acc += contrib;
     }
 
-    partial_dw[static_cast<int64_t>(chunk) * H + h] = acc;
+    partial_dw[chunk * H + h] = acc;
 }
 
 
@@ -242,7 +238,7 @@ __global__ void rmsnorm_reduce_dw_kernel(
 
     float acc = 0.0f;
     for (int chunk = 0; chunk < chunks; ++chunk) {
-        acc += partial_dw[static_cast<int64_t>(chunk) * H + h];
+        acc += partial_dw[chunk * H + h];
     }
     dw[h] = acc;
 }

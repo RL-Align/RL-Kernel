@@ -25,12 +25,10 @@ if _TRITON_AVAILABLE:
         BLOCK_H: tl.constexpr,
     ):
         row = tl.program_id(0)
-        # 64-bit: row * H passes INT_MAX at about 400k rows of hidden 5376.
-        base = row.to(tl.int64) * H
         offs = tl.arange(0, BLOCK_H)
         mask = offs < H
 
-        x = tl.load(X + base + offs, mask=mask, other=0.0).to(tl.float32)
+        x = tl.load(X + row * H + offs, mask=mask, other=0.0).to(tl.float32)
         w = tl.load(W + offs, mask=mask, other=0.0).to(tl.float32)
 
         ss = tl.sum(x * x, axis=0)
@@ -38,7 +36,7 @@ if _TRITON_AVAILABLE:
         rstd = tl.rsqrt(tl.div_rn(ss, float(H)) + EPS)
         y = x * rstd * w
 
-        tl.store(Y + base + offs, y, mask=mask)
+        tl.store(Y + row * H + offs, y, mask=mask)
         tl.store(RSTD + row, rstd)
 
     @triton.jit
@@ -54,12 +52,11 @@ if _TRITON_AVAILABLE:
         BLOCK_H: tl.constexpr,
     ):
         row = tl.program_id(0)
-        base = row.to(tl.int64) * H
         offs = tl.arange(0, BLOCK_H)
         mask = offs < H
 
-        dy = tl.load(DY + base + offs, mask=mask, other=0.0).to(tl.float32)
-        x = tl.load(X + base + offs, mask=mask, other=0.0).to(tl.float32)
+        dy = tl.load(DY + row * H + offs, mask=mask, other=0.0).to(tl.float32)
+        x = tl.load(X + row * H + offs, mask=mask, other=0.0).to(tl.float32)
         w = tl.load(W + offs, mask=mask, other=0.0).to(tl.float32)
         rstd = tl.load(RSTD + row).to(tl.float32)
 
@@ -69,8 +66,8 @@ if _TRITON_AVAILABLE:
 
         pdw = dy * x * rstd
 
-        tl.store(DX + base + offs, dx, mask=mask)
-        tl.store(PARTIAL_DW + base + offs, pdw, mask=mask)
+        tl.store(DX + row * H + offs, dx, mask=mask)
+        tl.store(PARTIAL_DW + row * H + offs, pdw, mask=mask)
 
 
 def _require_triton():
@@ -89,6 +86,8 @@ def _check_inputs(x, weight):
     assert x.dim() == 2 and weight.dim() == 1
     assert weight.numel() == x.shape[1]
     assert triton.next_power_of_2(x.shape[1]) <= 131072, "H too large for this simple Triton kernel"
+    if x.numel() > 2**31 - 1:  # the kernels compute row * H in int32
+        raise RuntimeError("x must have at most INT_MAX elements (32-bit row offsets)")
     return x.contiguous(), weight.contiguous()
 
 

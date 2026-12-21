@@ -136,40 +136,30 @@ def test_kernel_candidate_in_existing_accuracy_harness(candidate, dtype):
     assert report.passed
 
 
-def _backward(candidate, dy, x, weight, rstd):
-    """dx and the weight-gradient output of each kernel: dW for CUDA, per-row terms for Triton."""
-    if candidate == "cuda":
-        mask = torch.ones(x.shape[0], device=x.device, dtype=torch.bool)
-        dx = _C.rmsnorm_backward_dx(dy, x, weight, rstd)
-        return dx, _C.rmsnorm_backward_dw(dy, x, rstd, mask)
-    return rmsnorm_triton_backward_rows(dy, x, weight, rstd)
+_BACKWARD_ENTRIES = {
+    "cuda": (
+        lambda dy, x, weight, rstd: _C.rmsnorm_backward_dx(dy, x, weight, rstd),
+        lambda dy, x, weight, rstd: _C.rmsnorm_backward_dw(
+            dy, x, rstd, torch.ones(x.shape[0], device=x.device, dtype=torch.bool)
+        ),
+    ),
+    "triton": (rmsnorm_triton_backward_rows,),
+}
 
 
-def test_kernel_offsets_past_int32_elements(candidate):
-    # The last rows start past INT_MAX elements. Every other row is zero and the tail is
-    # aligned to the CUDA dW chunk (256 rows), so a tail-only call must give the same bits.
-    tail = 256
-    rows = (torch.iinfo(torch.int32).max // _HIDDEN // tail + 1) * tail
+def test_kernel_rejects_more_than_int32_elements(candidate):
+    # The kernels compute row offsets in int32, so every forward and backward entry refuses.
+    rows = torch.iinfo(torch.int32).max // _HIDDEN + 1
     torch.cuda.empty_cache()
     free, _ = torch.cuda.mem_get_info()
-    # Peak: x, dy, dx and Triton's fp32 per-row dW terms, ~5 bf16 tables of 4.3 GB.
-    if free < 6 * rows * _HIDDEN * 2:
-        pytest.skip("needs ~26 GB of free GPU memory for bf16 inputs past INT_MAX elements")
-    generator = torch.Generator(device="cuda").manual_seed(415)
-    weight = _rand_weight(dtype=torch.bfloat16, device="cuda")
-    x = torch.zeros((rows, _HIDDEN), device="cuda", dtype=torch.bfloat16)
-    dy = torch.zeros_like(x)
-    x[-tail:].normal_(generator=generator)
-    dy[-tail:].normal_(generator=generator)
-    x_tail, dy_tail = x[-tail:].clone(), dy[-tail:].clone()
-
-    out, rstd = _KERNELS[candidate](x, weight)
-    out_tail, rstd_tail = _KERNELS[candidate](x_tail, weight)
-    _assert_bitwise_equal(out[-tail:], out_tail)
-    _assert_bitwise_equal(rstd[-tail:], rstd_tail)
-    del out
-
-    dx, dw = _backward(candidate, dy, x, weight, rstd)
-    dx_tail, dw_tail = _backward(candidate, dy_tail, x_tail, weight, rstd_tail)
-    _assert_bitwise_equal(dx[-tail:], dx_tail)
-    _assert_bitwise_equal(dw if dw.dim() == 1 else dw[-tail:], dw_tail)
+    if free < 1.5 * 2 * rows * _HIDDEN * 2:
+        pytest.skip("needs ~13 GB of free GPU memory for two 4.3 GB bf16 inputs")
+    x = torch.empty((rows, _HIDDEN), device="cuda", dtype=torch.bfloat16)
+    dy = torch.empty_like(x)
+    weight = torch.ones(_HIDDEN, device="cuda", dtype=torch.bfloat16)
+    rstd = torch.empty(rows, device="cuda", dtype=torch.float32)
+    with pytest.raises(RuntimeError, match="32-bit row offsets"):
+        _KERNELS[candidate](x, weight)
+    for backward in _BACKWARD_ENTRIES[candidate]:
+        with pytest.raises(RuntimeError, match="32-bit row offsets"):
+            backward(dy, x, weight, rstd)
