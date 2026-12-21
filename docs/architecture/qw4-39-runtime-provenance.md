@@ -1703,6 +1703,62 @@ Lazy imports from `rl_engine.ops`; runtime modules import no `rl_engine.integrat
 runtime (tested). QW4-05 and attention-binding files are not modified; local recipe validator
 has syntax/valid-fixture parity tests against QW4-05 `Endpoint` (deny tokens stricter).
 
+### 2.8.1 Unified v1 operator evidence semantics (bounded refactor)
+
+The four operator-evidence paths (dispatch raw adapter, `OperatorReadback` raw adapter,
+caller/serialized `auxiliary_evidence`, and `aggregate_role_readbacks` pre/post-merge) share
+one typed evidence model instead of path-specific interpretation:
+
+- Supported scalar evidence fields are exactly the documented aliases: kernel
+  `strict_core_id`/`core_id`/`kernel_id`, schedule `strict_schedule`/`schedule_id`,
+  accumulator `accumulator_dtype`/`acc_dtype`/`accum_dtype` (plus `split_kv_accum_dtype`),
+  and `requested_backend`, at the documented scopes (`_SOURCE_FIELD_SCOPES`/
+  `_REQUESTED_BACKEND_SCOPES`), inside the documented opaque hashed subtrees
+  (`semantic_instance`/`deterministic_projection`), or in depth>=3 mappings that flattening
+  would hash. Recognized backend tails (`actual_backend`, `gemm_backend`, `backend_id`,
+  `implementation_reference`, `concrete_implementation`, `factory_reference`,
+  `concrete_backend`, `core_actual_backends`), descriptor field-suffix aliases
+  (`semantic_op`/`semantic.op`, etc.), split-plan fields/lists/sets/digests, capability
+  `implementation_kind`, phase markers, and topology axis fields are recognized as
+  documented. Field keys retain the documented strip/lowercase dotted expansion and the
+  listed aliases only; unsupported alias combinations are not inferred. Any recognized
+  evidence field extended by additional segments (for example `kernel_id.accumulator_dtype`,
+  `accumulator_dtype.kernel_id`, `requested_backend.requested_backend`,
+  `backend_id.semantic_op`, `framework_layout.note`, `tp_world_size.note`,
+  `attention_phase.note`) fails closed before a leaf is collected, even when the final
+  segment is itself a valid field or when the conflicting/aliased subtree would be hashed.
+  Unrecognized metadata outside these fields remains opaque metadata and does not
+  participate in operator decisions. Raw adapters reject malformed/conflicting evidence with
+  `ValueError` before flattening/hashing; auxiliary, serialized-strict, and aggregation
+  paths report the documented issue codes (`OPERATOR_POLICY_INVALID` for malformed alias
+  paths/conflicts, accumulator/phase/topology/split codes as applicable).
+- Scalar evidence extraction/validation is shared (`_collect_raw_scalar_evidence`/
+  `_collect_aux_scalar_evidence` feed `_evaluate_scalar_evidence`), including normalized
+  dtype comparison and alias-conflict checks. Scalar `execution.operator`/`operator`
+  backend aliases use shared `readback.py` helpers (`SCALAR_BACKEND_ALIAS_PATHS`,
+  `register_scalar_backend_alias`, `validate_scalar_backend_aliases`,
+  `scalar_backend_alias_value`) on both raw and auxiliary/serialized paths, rejecting blank
+  values and cross-alias conflicts regardless of insertion order, hashing, or source prefix.
+- Descriptor evidence is modeled as typed `(scope, field, value)` occurrences
+  (`_DescriptorEvidenceEntry`/`_descriptor_conflicts`). Same-scope field aliases must agree
+  before QSA-prefix exemption and hashing (`Backend_ID` vs `backend_id`,
+  `semantic_op` vs `semantic.op`); conflicting aliases reject on both raw adapters and
+  aux/serialized/aggregate paths, and a scope with an unresolved conflict forfeits QSA
+  exemption. QSA-prefixed anchors remain lifted from hashed raw subtrees for post-hash
+  strict checks, while raw descriptor evidence is validated pre-hash so hashing cannot erase
+  a conflict. Independent descriptor scopes (sequence indices, ancestor paths, capability
+  vs execution) remain isolated.
+- Auxiliary integer evidence uses bounded decimal parsing (`parse_evidence_int`,
+  max 64 digits). Oversized digit strings in split counts/sizes, topology/phase/PCP fields,
+  or split boundary JSON fail closed through the verdict/issue path instead of raising
+  Python's integer string-conversion `ValueError`. Requested-only split aux fields are
+  still syntax-validated (mode/positive integer/conflict) while remaining semantically
+  inert without actual-plan evidence.
+- Convergence is tested parametrically across raw/aux/serialized/aggregate paths, nested
+  vs dotted vs case encodings, insertion-order permutations, pre/post-hash variants, JSON
+  roundtrips, aggregation pre/post-merge checks, Python-equal alias types, and independent
+  descriptor scopes.
+
 ### 2.9 Collective provenance (deferred from v1 PR)
 
 Collective invocation tracking, call-site ownership hooks, and strict collective
@@ -1821,7 +1877,10 @@ Public interface names/shapes (pinned):
   `RuntimeProvenanceIssue`, canonical JSON helper, and shared field-name normalization /
   dotted-path evidence extraction helpers (`normalize_field_segments`,
   `normalize_field_key`, `has_malformed_field_segments`, `collect_dotted_path_evidence`,
-  `iter_normalized_mapping_entries`).
+  `iter_normalized_mapping_entries`), bounded integer parsing (`MAX_EVIDENCE_INT_DIGITS`,
+  `parse_evidence_int`), and shared scalar backend-alias helpers
+  (`SCALAR_BACKEND_ALIAS_PATHS`, `register_scalar_backend_alias`,
+  `validate_scalar_backend_aliases`, `scalar_backend_alias_value`).
 - `rl_engine/runtime/provenance/qwen4.py`: `Qwen4RuntimeProvenance` (top-level class with
   exact top-level fields and `to_dict`/`from_dict`/`from_json`/`fingerprint`),
   `Qwen4ModelIdentityReadback`, `GDNCacheReadback`, `QSACacheReadback`, `PLECacheReadback`,
