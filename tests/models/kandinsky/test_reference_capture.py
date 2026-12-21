@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Iterator, NamedTuple
@@ -82,6 +83,7 @@ class _SyntheticPipeline:
     transformer: _SyntheticTransformer
     steps: int = 2
     output_kind: str = "dict"
+    nan_metadata: bool = False
 
     def __call__(
         self,
@@ -139,7 +141,14 @@ class _SyntheticPipeline:
             return _SyntheticOutput(latents, audio_latents, self.steps)
         if self.output_kind == "namedtuple":
             return _SyntheticNamedTuple(latents, audio_latents, self.steps)
-        return {"frames": latents, "audio": audio_latents, "steps": self.steps}
+        result: dict[str, Any] = {
+            "frames": latents,
+            "audio": audio_latents,
+            "steps": self.steps,
+        }
+        if self.nan_metadata:
+            result["metadata_score"] = float("nan")
+        return result
 
 
 @dataclass
@@ -477,6 +486,7 @@ def test_global_rng_consuming_hook_fails_unchanged_check(monkeypatch):
     assert verification.rng_unchanged is False
     assert verification.rng_mismatch is not None
     assert "global CPU RNG" in verification.rng_mismatch
+    assert verification.passed is False
 
 
 def test_generator_consuming_hook_fails_unchanged_check(monkeypatch):
@@ -509,6 +519,7 @@ def test_generator_consuming_hook_fails_unchanged_check(monkeypatch):
     assert verification.rng_unchanged is False
     assert verification.rng_mismatch is not None
     assert "generator RNG state" in verification.rng_mismatch
+    assert verification.passed is False
 
 
 @pytest.mark.skipif(
@@ -552,6 +563,7 @@ def test_cuda_capture_records_device_and_checks_cuda_rng(monkeypatch):
     assert failed.rng_unchanged is False
     assert failed.rng_mismatch is not None
     assert "global CUDA RNG" in failed.rng_mismatch
+    assert failed.passed is False
 
 
 def test_numpy_outputs_compare_without_truth_value_error(monkeypatch):
@@ -601,6 +613,7 @@ def test_overlapping_capture_sessions_are_rejected():
             second.install()
     finally:
         first.detach()
+    assert second.installed is False
     assert len(transformer._forward_pre_hooks) == 0
     assert len(transformer._forward_hooks) == 0
     assert "cache_context" not in transformer.__dict__
@@ -608,6 +621,7 @@ def test_overlapping_capture_sessions_are_rejected():
     generator = torch.Generator().manual_seed(35)
     with second:
         _make_run(pipeline, generator=generator)()
+    assert len(second.trace().passes) == 4
     assert len(transformer._forward_pre_hooks) == 0
     assert len(transformer._forward_hooks) == 0
     assert "cache_context" not in transformer.__dict__
@@ -652,7 +666,8 @@ def test_structured_outputs_compare_without_tensor_truth_value_error(output_kind
     assert type(verification.output).__name__ in {"_SyntheticOutput", "_SyntheticNamedTuple"}
 
 
-def test_structured_output_change_is_detected(monkeypatch):
+@pytest.mark.parametrize("output_kind", ["dataclass", "namedtuple"])
+def test_structured_output_change_is_detected(monkeypatch, output_kind):
     class _MutatingOutputHooks(ReferenceCaptureHooks):
         def _post_forward(self, module: Any, args: tuple[Any, ...], output: Any) -> Any:
             super()._post_forward(module, args, output)
@@ -660,7 +675,7 @@ def test_structured_output_change_is_detected(monkeypatch):
                 return (output[0] + 1.0, output[1])
             return output
 
-    pipeline = _SyntheticPipeline(_SyntheticTransformer(), output_kind="dataclass")
+    pipeline = _SyntheticPipeline(_SyntheticTransformer(), output_kind=output_kind)
     generator = torch.Generator().manual_seed(42)
     monkeypatch.setattr(reference_capture, "ReferenceCaptureHooks", _MutatingOutputHooks)
     verification = verify_reference_capture(
@@ -732,11 +747,67 @@ def test_cleanup_error_does_not_mask_original_exception():
         for note in getattr(exc_info.value, "__notes__", [])
     )
     assert hooks.installed is False
+    assert len(transformer._forward_pre_hooks) == 0
+    assert len(transformer._forward_hooks) == 0
     hooks._restore_cache_context = original_restore
     hooks.detach()
     assert len(transformer._forward_pre_hooks) == 0
     assert len(transformer._forward_hooks) == 0
     assert "cache_context" not in transformer.__dict__
+
+
+def test_scalar_nan_metadata_matches_without_false_mismatch():
+    pipeline = _SyntheticPipeline(_SyntheticTransformer(), nan_metadata=True)
+    generator = torch.Generator().manual_seed(43)
+    verification = verify_reference_capture(
+        pipeline,
+        _make_run(pipeline, generator=generator, expand_prompts=True),
+        revision="pinned-revision",
+        inputs=_trace_inputs(),
+        generators=generator,
+    )
+    assert verification.passed is True
+    assert verification.output_unchanged is True
+    assert verification.output_mismatch is None
+
+
+def test_owner_registry_stores_weak_reference_and_clears_on_detach():
+    transformer = _SyntheticTransformer()
+    pipeline = _SyntheticPipeline(transformer)
+    hooks = ReferenceCaptureHooks(pipeline, revision="rev", inputs=_trace_inputs())
+    hooks.install()
+    try:
+        owner_ref = reference_capture._ACTIVE_CAPTURE_OWNERS[transformer]
+        assert isinstance(owner_ref, weakref.ReferenceType)
+        assert owner_ref() is hooks
+    finally:
+        hooks.detach()
+    assert transformer not in reference_capture._ACTIVE_CAPTURE_OWNERS
+
+
+def test_cache_context_wrapper_preserves_yielded_value():
+    class _YieldingTransformer(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.token = object()
+
+        @contextmanager
+        def cache_context(self, name: str, **kwargs: Any) -> Iterator[Any]:
+            yield self.token
+
+        def forward(self, hidden_states: torch.Tensor | None = None) -> torch.Tensor | None:
+            return hidden_states
+
+    transformer = _YieldingTransformer()
+    pipeline = _TransformerOnlyPipeline(transformer)
+    hooks = ReferenceCaptureHooks(
+        pipeline,
+        revision="rev",
+        inputs={"x": torch.tensor([1.0])},
+    )
+    with hooks:
+        with transformer.cache_context("scope") as value:
+            assert value is transformer.token
 
 
 def test_cuda_rng_snapshot_failure_is_surfaced(monkeypatch):

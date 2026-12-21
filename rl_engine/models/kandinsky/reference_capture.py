@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import math
 import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass, fields, is_dataclass
@@ -19,7 +20,9 @@ from rl_engine.models.kandinsky.evidence import TensorRecord
 
 REFERENCE_CAPTURE_SCHEMA_VERSION = "kandinsky6-reference-capture-v1"
 _MISSING = object()
-_ACTIVE_CAPTURE_OWNERS: weakref.WeakKeyDictionary[Any, Any] = weakref.WeakKeyDictionary()
+_ACTIVE_CAPTURE_OWNERS: weakref.WeakKeyDictionary[Any, weakref.ReferenceType[Any]] = (
+    weakref.WeakKeyDictionary()
+)
 
 
 class ReferenceCaptureError(ValueError):
@@ -34,6 +37,11 @@ def _require(condition: bool, message: str) -> None:
 def _require_label(value: Any, name: str) -> str:
     _require(isinstance(value, str) and bool(value), f"{name} must be a non-empty string")
     return value
+
+
+def _active_capture_owner(transformer: Any) -> Any | None:
+    owner_ref = _ACTIVE_CAPTURE_OWNERS.get(transformer)
+    return None if owner_ref is None else owner_ref()
 
 
 def _add_cleanup_note(exc: BaseException, cleanup_error: Exception) -> None:
@@ -449,12 +457,12 @@ class ReferenceCaptureHooks:
             validated_name = _require_label(name, "cache context name")
 
             @contextmanager
-            def manager() -> Iterator[None]:
-                with original(validated_name, *args, **kwargs):
+            def manager() -> Iterator[Any]:
+                with original(validated_name, *args, **kwargs) as value:
                     self._context_stack.append(validated_name)
                     self._events.append(HookEvent("context_enter", validated_name, None))
                     try:
-                        yield
+                        yield value
                     finally:
                         self._events.append(HookEvent("context_exit", validated_name, None))
                         self._context_stack.pop()
@@ -484,7 +492,7 @@ class ReferenceCaptureHooks:
     def install(self) -> "ReferenceCaptureHooks":
         _require(not self._installed, "capture hooks are already installed")
         _require(
-            _ACTIVE_CAPTURE_OWNERS.get(self._transformer) is None,
+            _active_capture_owner(self._transformer) is None,
             "capture hooks are already installed on this transformer",
         )
         try:
@@ -496,7 +504,7 @@ class ReferenceCaptureHooks:
                 self._post_forward,
                 always_call=True,
             )
-            _ACTIVE_CAPTURE_OWNERS[self._transformer] = self
+            _ACTIVE_CAPTURE_OWNERS[self._transformer] = weakref.ref(self)
             self._patch_cache_context()
         except BaseException as exc:
             try:
@@ -524,7 +532,8 @@ class ReferenceCaptureHooks:
             self._restore_cache_context()
         except Exception as exc:  # pragma: no cover - defensive cleanup path
             errors.append(exc)
-        if _ACTIVE_CAPTURE_OWNERS.get(self._transformer) is self:
+        owner_ref = _ACTIVE_CAPTURE_OWNERS.get(self._transformer)
+        if owner_ref is not None and owner_ref() is self:
             del _ACTIVE_CAPTURE_OWNERS[self._transformer]
         self._pending.clear()
         self._installed = False
@@ -731,6 +740,9 @@ def _output_mismatch(expected: Any, actual: Any, *, path: str = "output") -> str
         elif np.ascontiguousarray(expected).tobytes() != np.ascontiguousarray(actual).tobytes():
             return f"{path}: array bytes differ"
         return None
+    if isinstance(expected, (float, np.floating)) and isinstance(actual, (float, np.floating)):
+        if math.isnan(float(expected)) and math.isnan(float(actual)):
+            return None
     try:
         comparison = expected == actual
         if isinstance(comparison, torch.Tensor):
