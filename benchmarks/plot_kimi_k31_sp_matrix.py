@@ -196,7 +196,7 @@ def latency_memory(cells: list[dict], out: Path) -> None:
     mem: dict[tuple, list] = defaultdict(list)
     for c in core:
         key = (c["fixture"], c["tp"], c["sp"])
-        if c["repeat"] > 0 or c["tp"] == 1:
+        if c["repeat"] > 0:
             warm[key].append(c["seconds"])
         mem[key].append(c["peak_gib_max_rank"])
     fixtures = list(dict.fromkeys(c["fixture"] for c in core))
