@@ -131,6 +131,51 @@ class IntegrationPlan:
             "cases": {module: case.to_dict() for module, case in self.cases.items()},
         }
 
+    def create_execution_binder(
+        self,
+        selector: Any,
+        *,
+        cache: Any = None,
+        strict_buckets: bool | None = None,
+        enforce_integration_plan: bool = False,
+    ) -> Any:
+        """Create an ExecutionPlanBinder linked to this IntegrationPlan."""
+        from rl_engine.runtime.selector.binding import ExecutionPlanBinder
+        from rl_engine.runtime.selector.cache import SelectionCache
+
+        if strict_buckets is not None and not isinstance(strict_buckets, bool):
+            raise ValueError("strict_buckets must be a boolean or None")
+        if cache is not None:
+            if not isinstance(cache, SelectionCache):
+                raise TypeError("cache must be a SelectionCache or None")
+            if strict_buckets is True and not cache.strict_buckets:
+                raise ValueError(
+                    "strict_buckets=True conflicts with the supplied non-strict cache"
+                )
+            if strict_buckets is False and cache.strict_buckets:
+                raise ValueError(
+                    "strict_buckets=False conflicts with the supplied strict cache"
+                )
+            resolved_cache = cache
+        else:
+            resolved_cache = SelectionCache(strict_buckets=bool(strict_buckets))
+        return ExecutionPlanBinder(
+            selector=selector,
+            cache=resolved_cache,
+            integration_plan=self,
+            enforce_integration_plan=enforce_integration_plan,
+        )
+
+    def to_bound_dict(self, binder: Any) -> dict[str, Any]:
+        """Serialize this IntegrationPlan alongside bound selector/cache plan metadata."""
+        binder_plan = getattr(binder, "integration_plan", None)
+        if binder_plan is not None and binder_plan != self:
+            raise ValueError("binder is linked to a different IntegrationPlan")
+        return {
+            **self.to_dict(),
+            "execution_plan": binder.to_dict(),
+        }
+
 
 def integration_plan_from_environment() -> IntegrationPlan:
     """Materialize the one plan inherited by framework worker processes."""

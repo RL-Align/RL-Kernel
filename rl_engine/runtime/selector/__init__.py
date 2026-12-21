@@ -1,8 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""Operator selection and deterministic bucket-validated selection caching."""
+"""Operator selection, caching, and fail-closed execution plan binding."""
 
+from rl_engine.runtime.selector.binding import (
+    BINDING_EXECUTION_RECORD_SCHEMA_VERSION,
+    EXECUTION_PLAN_SUMMARY_SCHEMA_VERSION,
+    BindingExecutionRecord,
+    BoundExecutionResult,
+    BoundOperatorCall,
+    ExecutionObservation,
+    ExecutionPlanBinder,
+    PlanBindingError,
+    PlanBindingMismatchError,
+)
 from rl_engine.runtime.selector.cache import (
     CACHE_AUDIT_RECORD_SCHEMA_VERSION,
     CACHE_LOOKUP_RESULT_SCHEMA_VERSION,
@@ -37,14 +48,23 @@ from rl_engine.runtime.selector.policy import (
 )
 
 __all__ = [
+    "BINDING_EXECUTION_RECORD_SCHEMA_VERSION",
+    "BindingExecutionRecord",
+    "BoundExecutionResult",
+    "BoundOperatorCall",
     "CACHE_AUDIT_RECORD_SCHEMA_VERSION",
     "CACHE_LOOKUP_RESULT_SCHEMA_VERSION",
     "CacheAuditRecord",
     "CacheLookupResult",
     "CandidateRejection",
+    "EXECUTION_PLAN_SUMMARY_SCHEMA_VERSION",
     "ExecutionDirection",
+    "ExecutionObservation",
+    "ExecutionPlanBinder",
     "OperatorSelectionError",
     "OperatorSelector",
+    "PlanBindingError",
+    "PlanBindingMismatchError",
     "SELECTION_CACHE_KEY_SCHEMA_VERSION",
     "SELECTION_DECISION_SCHEMA_VERSION",
     "SHAPE_BUCKET_SCHEMA_VERSION",
