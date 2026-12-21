@@ -15,7 +15,10 @@ columns of ``B`` add exact zeros, so the padding changes no byte. Each row depen
 on its own input, so the forward is batch-invariant
 (``tests/models/test_dsv4_lora.py``). Off SM90 the same two FP32-accumulate projections use
 the batch-invariant deterministic Triton GEMM instead of DeepGEMM (same math, different
-low-bit rounding order).
+low-bit rounding order). With ``RLK_LORA_FUSED_EPILOGUE=1`` on SM12x the dense forward uses the
+opt-in ``dsv4-lora-v2`` profile: the same formula computed by the fused epilogue with separately
+rounded FP32 multiply/add (deterministic and row/batch-invariant, but not byte-identical to
+``dsv4-lora-v1``).
 
 Backward (``g = dL/dy``; the base weight is frozen), in FP32::
 
@@ -50,7 +53,10 @@ from dataclasses import dataclass
 import torch
 from torch import Tensor
 
+from rl_engine.utils.logger import logger
+
 PROFILE = "dsv4-lora-v1"
+FUSED_PROFILE = "dsv4-lora-v2"
 TARGETS = ("wq_a", "wkv", "wq_b", "wo_b")
 _RANK_ALIGN = 64
 
@@ -166,31 +172,39 @@ _MAX_GRID_ELEMS = 65535 * 64
 
 
 def _det_gemm_fp32(a: Tensor, b: Tensor) -> Tensor:
-    """Fixed-order FP32-output Triton GEMM (no split-K, so row/batch-invariant)."""
+    """Fixed-order FP32-output Triton GEMM (no split-K, so row/batch-invariant).
+
+    Runs without autograd, matching the DeepGEMM path: ``lora_apply`` is the inference forward and
+    adapter gradients are computed explicitly by :func:`lora_backward`.
+    """
     global _DET_GEMM_OP
     m, n = a.shape[0], b.shape[1]
-    if m > _MAX_GRID_ELEMS:
-        return torch.cat(
-            [_det_gemm_fp32(a[s : s + _MAX_GRID_ELEMS], b) for s in range(0, m, _MAX_GRID_ELEMS)],
-            dim=0,
-        )
-    if n > _MAX_GRID_ELEMS:
-        return torch.cat(
-            [
-                _det_gemm_fp32(a, b[:, s : s + _MAX_GRID_ELEMS])
-                for s in range(0, n, _MAX_GRID_ELEMS)
-            ],
-            dim=1,
-        )
-    if m == 0 or n == 0:
-        return torch.empty((m, n), dtype=torch.float32, device=a.device)
-    from rl_engine.backends.shared.triton.gemm.det_gemm import TritonDetGemmOp
+    with torch.no_grad():
+        if m > _MAX_GRID_ELEMS:
+            return torch.cat(
+                [
+                    _det_gemm_fp32(a[s : s + _MAX_GRID_ELEMS], b)
+                    for s in range(0, m, _MAX_GRID_ELEMS)
+                ],
+                dim=0,
+            )
+        if n > _MAX_GRID_ELEMS:
+            return torch.cat(
+                [
+                    _det_gemm_fp32(a, b[:, s : s + _MAX_GRID_ELEMS])
+                    for s in range(0, n, _MAX_GRID_ELEMS)
+                ],
+                dim=1,
+            )
+        if m == 0 or n == 0:
+            return torch.empty((m, n), dtype=torch.float32, device=a.device)
+        from rl_engine.backends.shared.triton.gemm.det_gemm import TritonDetGemmOp
 
-    if _DET_GEMM_OP is None:
-        _DET_GEMM_OP = TritonDetGemmOp()
-    # Triton launches on the current device's stream; match the operand device.
-    with torch.cuda.device(a.device):
-        return _DET_GEMM_OP.forward_fp32(a, b)
+        if _DET_GEMM_OP is None:
+            _DET_GEMM_OP = TritonDetGemmOp()
+        # Triton launches on the current device's stream; match the operand device.
+        with torch.cuda.device(a.device):
+            return _DET_GEMM_OP.forward_fp32(a, b)
 
 
 def _mm_strict_fp32(a: Tensor, b: Tensor) -> Tensor:
@@ -247,9 +261,11 @@ def lora_apply(y_base: Tensor, x: Tensor, ad: LoraAdapter) -> Tensor:
         h = _a_projection(x, a)
         fused = fused_lora_apply(y_base, h, b, ad.scale)
         if fused is not None:
+            logger.info_once("DSv4 LoRA numeric profile: %s", FUSED_PROFILE)
             return fused
     if h is None:
         h = _a_projection(x, a)
+    logger.info_once("DSv4 LoRA numeric profile: %s", PROFILE)
     return (y_base.float() + _delta_fp32(h, b) * ad.scale).to(torch.bfloat16)
 
 

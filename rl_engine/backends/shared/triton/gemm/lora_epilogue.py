@@ -12,7 +12,9 @@ the compute-bound cuBLAS ``dh @ A``; hence forward-only.
 Determinism: each output element depends only on its own row and a fixed ascending ``R``-order
 FP32 sum, so results are row/batch-invariant and run-to-run deterministic. Operands are upcast to
 FP32 and use ``input_precision="ieee"`` (the SM12x-validated deterministic dot), so the
-accumulation is true FP32, not TF32.
+accumulation is true FP32, not TF32. The final epilogue uses separate round-to-nearest FP32
+multiply and add (``mul.rn`` / ``add.rn`` via inline PTX) so it cannot contract into an FMA and
+matches the documented two FP32 rounding steps.
 
 This is CUDA-only Triton, and only on SM12x (the arch the FP32-``ieee`` dot is validated on).
 Eligibility rejects HIP/CPU, non-SM12x devices, oversized grids, and non-importable Triton, so
@@ -35,6 +37,30 @@ _MAX_RANK = 256
 
 
 if _TRITON_AVAILABLE:
+
+    @triton.jit
+    def _mul_rn_f32(a, b):
+        # Explicit PTX rounding: LLVM may otherwise contract ``base + scale * acc`` into an FMA,
+        # while this profile (like ``dsv4-lora-v1``) requires separately rounded FP32 mul then add.
+        return tl.inline_asm_elementwise(
+            "mul.rn.f32 $0, $1, $2;",
+            "=f,f,f",
+            [a, b],
+            dtype=tl.float32,
+            is_pure=True,
+            pack=1,
+        )
+
+    @triton.jit
+    def _add_rn_f32(a, b):
+        return tl.inline_asm_elementwise(
+            "add.rn.f32 $0, $1, $2;",
+            "=f,f,f",
+            [a, b],
+            dtype=tl.float32,
+            is_pure=True,
+            pack=1,
+        )
 
     @triton.jit
     def _lora_apply_kernel(
@@ -85,7 +111,8 @@ if _TRITON_AVAILABLE:
             mask=mask_m[:, None] & mask_n[None, :],
             other=0.0,
         ).to(tl.float32)
-        out = base + acc * scale
+        prod = _mul_rn_f32(acc, scale)
+        out = _add_rn_f32(base, prod)
         tl.store(
             Y_ptr + offs_m[:, None] * N + offs_n[None, :],
             out.to(Y_ptr.dtype.element_ty),

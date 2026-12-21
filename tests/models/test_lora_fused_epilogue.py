@@ -173,6 +173,34 @@ def test_lora_apply_integration_invariant_accurate(monkeypatch, rank, flag, expe
 
 @pytest.mark.cuda_only
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.skipif(_CAP_MAJOR != 12, reason="fused epilogue validated on SM12x only")
+def test_epilogue_rounds_mul_and_add_separately():
+    base = torch.tensor([[0.216796875]], device="cuda", dtype=torch.bfloat16)
+    h = torch.tensor([[1.0]], device="cuda", dtype=torch.bfloat16)
+    b = torch.tensor([[-0.5859375]], device="cuda", dtype=torch.bfloat16)
+    y = epi.fused_lora_apply(base, h, b, 0.37)
+    # With FMA contraction this would be -2.79e-9; separate FP32 mul/add rounds to 0.
+    ref = (base.float() + (h.float() @ b.float().t()) * 0.37).to(torch.bfloat16)
+    assert ref.item() == 0.0
+    assert torch.equal(y.view(torch.int16), ref.view(torch.int16))
+
+
+@pytest.mark.cuda_only
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.skipif(_CAP_MAJOR != 12, reason="fused epilogue validated on SM12x only")
+def test_lora_apply_fallback_has_no_projection_autograd(monkeypatch):
+    from rl_engine.models.deepseek_v4.lora import LoraAdapter, lora_apply
+
+    monkeypatch.setenv("RLK_LORA_FUSED_EPILOGUE", "0")
+    g = torch.Generator(device="cuda").manual_seed(8)
+    ad = LoraAdapter.init(64, 128, 16, alpha=32, device="cuda", seed=3, zero_b=False)
+    x = torch.randn(8, 64, generator=g, device="cuda", dtype=torch.bfloat16).requires_grad_(True)
+    base = torch.randn(8, 128, generator=g, device="cuda", dtype=torch.bfloat16)
+    assert not lora_apply(base, x, ad).requires_grad
+
+
+@pytest.mark.cuda_only
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_det_gemm_fp32_chunks_oversized_grid(monkeypatch):
     from rl_engine.models.deepseek_v4 import lora as lora_mod
 
