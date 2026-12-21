@@ -79,30 +79,30 @@ Measured on one NVIDIA H200 (SM90), PyTorch 2.14.0+cu130 and CUDA 13.0. Each pac
 
 | T | B | BF16 CUDA | BF16 eager | FP8 CUDA | FP8 eager |
 |---:|---:|---:|---:|---:|---:|
-| 1 | 64 | 1.92 | 354.75 | 1.92 | 340.64 |
-| 1 | 512 | 2.10 | 377.73 | 2.06 | 358.53 |
-| 1 | 2048 | 2.25 | 371.04 | 2.29 | 369.18 |
-| 1 | 8192 | 3.30 | 365.54 | 3.48 | 367.39 |
-| 16 | 64 | 5.66 | 369.22 | 5.72 | 363.46 |
-| 16 | 512 | 5.87 | 378.56 | 5.95 | 374.85 |
-| 16 | 2048 | 7.50 | 383.46 | 7.52 | 376.06 |
-| 16 | 8192 | 19.02 | 759.74 | 19.46 | 750.62 |
-| 128 | 64 | 5.83 | 374.82 | 5.90 | 365.73 |
-| 128 | 512 | 11.28 | 441.95 | 11.34 | 438.75 |
-| 128 | 2048 | 34.73 | 1371.30 | 35.65 | 1381.41 |
-| 128 | 8192 | 126.56 | 5094.82 | 130.18 | 5097.09 |
-| 1024 | 64 | 11.24 | 445.70 | 11.45 | 445.92 |
-| 1024 | 512 | 65.31 | 2612.29 | 67.19 | 2625.54 |
-| 1024 | 2048 | 249.18 | 10105.57 | 256.21 | 10130.78 |
-| 1024 | 8192 | 984.48 | 39910.72 | 1013.76 | 39996.89 |
-| 4096 | 64 | 34.64 | 1373.12 | 35.55 | 1377.98 |
-| 4096 | 512 | 248.98 | 10121.63 | 256.20 | 10100.67 |
-| 4096 | 2048 | 984.51 | 39991.87 | 1012.90 | 40166.50 |
-| 4096 | 8192 | 3925.75 | 159609.18 | 4039.12 | 159894.74 |
+| 1 | 64 | 1.94 | 385.63 | 1.97 | 358.11 |
+| 1 | 512 | 2.12 | 407.10 | 2.11 | 379.23 |
+| 1 | 2048 | 2.31 | 392.77 | 2.33 | 386.56 |
+| 1 | 8192 | 3.46 | 383.74 | 3.65 | 402.78 |
+| 16 | 64 | 5.79 | 395.94 | 5.84 | 386.75 |
+| 16 | 512 | 5.95 | 397.41 | 6.04 | 385.76 |
+| 16 | 2048 | 7.61 | 402.78 | 7.63 | 388.13 |
+| 16 | 8192 | 19.30 | 749.73 | 19.91 | 759.33 |
+| 128 | 64 | 5.95 | 384.96 | 6.04 | 384.35 |
+| 128 | 512 | 11.42 | 444.26 | 11.69 | 441.66 |
+| 128 | 2048 | 35.36 | 1361.02 | 36.34 | 1377.60 |
+| 128 | 8192 | 129.06 | 5069.66 | 132.62 | 5053.98 |
+| 1024 | 64 | 11.49 | 447.42 | 11.61 | 448.48 |
+| 1024 | 512 | 66.64 | 2602.66 | 68.40 | 2608.61 |
+| 1024 | 2048 | 254.03 | 9978.82 | 261.10 | 10054.59 |
+| 1024 | 8192 | 1005.13 | 39579.07 | 1033.56 | 39633.31 |
+| 4096 | 64 | 35.44 | 1380.80 | 36.29 | 1374.94 |
+| 4096 | 512 | 254.21 | 10016.03 | 261.24 | 9981.09 |
+| 4096 | 2048 | 1005.30 | 39715.81 | 1033.49 | 39558.69 |
+| 4096 | 8192 | 4005.42 | 158214.34 | 4119.67 | 158079.33 |
 
-## Selection diagnostics on H100 NVL
+## Selection diagnostics on H200
 
-These measurements used PyTorch 2.14.0+cu130, CUDA 13.0 and Triton 3.8.0. A CUDA generator seeded with 22 produced Q then K as FP32 standard normals, scaled by 1.5 before casting. Each of the 64 queries saw all 2,048 candidates. The same CUDA stable top-512 selector processed each backend's scores.
+The comparison used the same H200 with PyTorch 2.14.0+cu130, CUDA 13.0 and Triton 3.8.0. A CUDA generator seeded with 22 produced Q then K as FP32 standard normals, scaled by 1.5 before casting. Each of the 64 queries saw all 2,048 candidates. The same CUDA stable top-512 selector processed each backend's scores.
 
 | Strict reference | Comparison | Max visible absolute error | Membership changed | Ordered IDs changed |
 |---|---|---:|---:|---:|
@@ -122,17 +122,19 @@ The vLLM rows ran the unchanged `_prefill_logits` launcher and Triton kernel ext
 Run from the checkout in a CUDA PyTorch environment. The DSv4 selector regression requires the repository's pinned `dsv4` extra. A full build uses the following command in that environment.
 
 ```bash
-export TMPDIR="${TMPDIR:-/tmp}/qwen4_qw4_22_tmp"
-export TRITON_CACHE_DIR="${TMPDIR}/triton"
-mkdir -p "$TMPDIR" "$TRITON_CACHE_DIR"
+work_dir=$(mktemp -d)
+export TRITON_CACHE_DIR="$work_dir/triton"
 
 KERNEL_ALIGN_FORCE_SM90=1 KERNEL_ALIGN_DET_GEMM_SM90=1 \
-  python setup.py build_ext --inplace --build-temp "${TMPDIR}/build"
+  python setup.py build_ext --inplace --build-temp "$work_dir/build"
 
-python -m pytest -v -rs --basetemp="${TMPDIR}/pytest" tests/ops/indexer/
+python -m pytest -v -rs --basetemp="$work_dir/pytest" tests/ops/indexer/
+python -m pytest -q -ra tests/ops/topk/test_stable_topk{,_cuda}.py
+python -m pytest -q -ra tests/contracts/operators/test_qsa_block_select_contract.py \
+  tests/ops/attention/test_qsa_block_select_cuda.py
 python -m benchmarks.benchmark_qsa_indexer_score
 # In an environment with vLLM at the pinned revision:
 # python -m benchmarks.benchmark_qsa_indexer_score --vllm
 ```
 
-The H100 NVL and H200 verification runs compiled the bindings and QSA source with the full-build C++20 flags for SM90a and linked against the `93384d0f` base objects. The scorer uses explicit `__fmul_rn` and `__fadd_rn` at every arithmetic edge and rejects fast math.
+The H200 run used the scorer at `df779388` on top of `ae642c06`. The incremental build compiled the bindings, the QSA source and the other changed CUDA sources for SM90a with C++20 and reused unchanged objects from `93384d0f`. The scorer uses explicit `__fmul_rn` and `__fadd_rn` at each arithmetic edge and rejects fast math.
