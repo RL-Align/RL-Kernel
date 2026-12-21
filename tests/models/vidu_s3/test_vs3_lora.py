@@ -109,6 +109,13 @@ def test_sync_is_in_place_and_refuses_spec_change():
         roll.sync(L.init_adapter(cfg, [0], L.LoRASpec(rank=2, alpha=8.0), seed=1))
     with pytest.raises(L.AdapterError):
         roll.sync(L.init_adapter(cfg, [0, 1], SPEC, seed=1))
+    # a bad last target is refused before any earlier buffer is written
+    bad = L.init_adapter(cfg, [0], SPEC, seed=3, b_zero=False)
+    last = list(bad.tensors)[-1]
+    bad.tensors[last] = (bad.tensors[last][0], bad.tensors[last][1][:1])
+    with pytest.raises(L.AdapterError):
+        roll.sync(bad)
+    assert roll.digest() == rec2.digest and roll.version == 5
 
 
 def test_merged_weight_differs_from_unmerged_in_bf16():
