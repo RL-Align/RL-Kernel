@@ -110,10 +110,18 @@ class GatedRMSNormTriton(torch.autograd.Function):
         rows, hidden = x.shape
         y = torch.empty_like(x)
         rstd = torch.empty((rows,), device=x.device, dtype=torch.float32)
-        if rows:
-            _gated_rmsnorm_fwd_kernel[(rows,)](
-                x, weight, gate, y, rstd, hidden, float(eps), BLOCK_H=triton.next_power_of_2(hidden)
-            )
+        with torch.get_device_module(x.device).device(x.device):  # not the caller's GPU
+            if rows:
+                _gated_rmsnorm_fwd_kernel[(rows,)](
+                    x,
+                    weight,
+                    gate,
+                    y,
+                    rstd,
+                    hidden,
+                    float(eps),
+                    BLOCK_H=triton.next_power_of_2(hidden),
+                )
         ctx.save_for_backward(x, weight, gate, rstd)
         return y
 
@@ -125,19 +133,20 @@ class GatedRMSNormTriton(torch.autograd.Function):
         dx = torch.empty_like(x)
         dgate = torch.empty_like(x)
         dw_rows = torch.empty((rows, hidden), device=x.device, dtype=torch.float32)
-        if rows:
-            _gated_rmsnorm_bwd_kernel[(rows,)](
-                dy,
-                x,
-                weight,
-                gate,
-                rstd,
-                dx,
-                dgate,
-                dw_rows,
-                hidden,
-                BLOCK_H=triton.next_power_of_2(hidden),
-            )
+        with torch.get_device_module(x.device).device(x.device):  # not the caller's GPU
+            if rows:
+                _gated_rmsnorm_bwd_kernel[(rows,)](
+                    dy,
+                    x,
+                    weight,
+                    gate,
+                    rstd,
+                    dx,
+                    dgate,
+                    dw_rows,
+                    hidden,
+                    BLOCK_H=triton.next_power_of_2(hidden),
+                )
         dw = reduce_rows_fp32(dw_rows).to(weight.dtype)
         record_backward(
             "rms_norm_gated",

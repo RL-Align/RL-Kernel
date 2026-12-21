@@ -256,3 +256,21 @@ def test_norm_then_out_proj_is_row_count_invariant_at_model_size(family):
     assert full.shape == (tokens, HIDDEN) and torch.isfinite(full.float()).all()
     for lo, hi in ((0, 1), (64, 65), (tokens - 1, tokens), (3, 40)):
         assert _same(block(lo, hi), full[lo:hi]), (lo, hi)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
+def test_triton_runs_on_the_device_of_its_inputs():
+    reason = _family_skip("triton")
+    if reason:
+        pytest.skip(reason)
+    g = torch.Generator().manual_seed(0)
+    x, gate = (torch.randn(5, HEAD_DIM, generator=g).to(torch.bfloat16) for _ in range(2))
+    w = torch.randn(HEAD_DIM, generator=g).to(torch.bfloat16)
+    results = []
+    assert torch.cuda.current_device() == 0
+    for device in ("cuda:0", "cuda:1"):
+        leaves = [t.to(device).requires_grad_(True) for t in (x, w, gate)]
+        y = gated_rmsnorm_triton(*leaves)
+        y.backward(torch.ones_like(y))
+        results.append([y.detach().cpu()] + [t.grad.cpu() for t in leaves])
+    assert all(_same(a, b) for a, b in zip(*results, strict=True))
