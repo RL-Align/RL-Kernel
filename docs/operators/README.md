@@ -26,6 +26,7 @@ Every operator page should include:
 - [Fused Linear LogP TP Test Runbook](linear-logp-tp-test.md)
 - [GRPO Loss](grpo-loss.md)
 - [Nemotron Nano Router and Dispatch](nemotron-router.md)
+- [Nemotron-3 Mamba-2 SSD](nemotron3-mamba2-ssd.md)
 - [RoPE](rope.md)
 - [LM Head](lm_head.md)
 - [Policy Ratio + KL Penalty](ratio-kl.md)
