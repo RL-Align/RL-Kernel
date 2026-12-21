@@ -1068,7 +1068,9 @@ def test_gate_passes_one_attention_and_counts_topology_arms():
     assert report["attention"]["records"]["h3_full"] == ["vllm_omni_tp4/t2i/P/R/r0"]
 
 
-@pytest.mark.parametrize("what", ["arm", "legacy_arm", "replay", "legacy_replay", "undeclared"])
+@pytest.mark.parametrize(
+    "what", ["arm", "legacy_arm", "replay", "legacy_replay", "undeclared", "unknown"]
+)
 def test_gate_fails_a_run_of_mixed_attention(what):
     arms, bundles, replays = _declared_run("fa4")
     arm = next(a for a in arms if _key_of(a) == ("sglang", "edit", "R/R", 1))
@@ -1082,6 +1084,8 @@ def test_gate_fails_a_run_of_mixed_attention(what):
         del replays["sglang/edit/P/R"]["attention"]
     if what == "undeclared":
         arm["attention"] = None
+    if what == "unknown":  # a name outside ATTENTIONS counts as none, even if all agreed
+        arm["attention"] = "sdpa"
     report = e2e.gate(arms, bundles, fixtures=["t2i", "edit"], replays=replays)
     entry = report["attention"]
     assert not report["ok"] and not entry["ok"] and entry["attention"] is None
@@ -1089,7 +1093,7 @@ def test_gate_fails_a_run_of_mixed_attention(what):
     assert all(f["ok"] for f in report["fixtures"].values())
     assert all(c["ok"] for c in report["arms"].values())
     where = "replay sglang/edit/P/R" if "replay" in what else "sglang/edit/R/R/r1"
-    if what == "undeclared":
+    if what in ("undeclared", "unknown"):
         assert entry["undeclared"] == [where] and list(entry["records"]) == ["fa4"]
     else:
         assert entry["records"]["h3_full"] == [where] and len(entry["records"]["fa4"]) == 31
@@ -1289,3 +1293,9 @@ def test_diffusers_process_holds_the_vae_release_flags():
         assert cudnn.allow_tf32 and not matmul.allow_tf32
     finally:
         cudnn.deterministic, cudnn.benchmark, cudnn.allow_tf32, matmul.allow_tf32 = saved
+
+
+def test_gate_refuses_a_run_that_agrees_on_an_unknown_attention():
+    arms, bundles, replays = _declared_run("sdpa")
+    entry = e2e.gate(arms, bundles, fixtures=["t2i", "edit"], replays=replays)["attention"]
+    assert not entry["ok"] and entry["records"] == {} and len(entry["undeclared"]) == 32

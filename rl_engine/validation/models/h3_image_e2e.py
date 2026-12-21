@@ -864,11 +864,12 @@ def record_attention(rec: Mapping[str, Any]) -> str | None:
     """The attention a strict arm or a replay declares.
 
     A record without the field predates it and ran :data:`DEFAULT_ATTENTION`; a field that names
-    no attention is ``None``.
+    no attention of :data:`ATTENTIONS` (empty, ``None``, an unknown name) is ``None``, which
+    :func:`attention_gate` reports as undeclared.
     """
 
     value = rec.get("attention", DEFAULT_ATTENTION)
-    return value if isinstance(value, str) and value else None
+    return value if value in ATTENTIONS else None
 
 
 def attention_gate(
