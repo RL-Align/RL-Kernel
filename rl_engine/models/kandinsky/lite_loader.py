@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import Any, Mapping
@@ -16,6 +18,7 @@ from rl_engine.models.kandinsky.checkpoint import (
     CheckpointManifest,
     CheckpointProfile,
     PinnedComponent,
+    PinnedFile,
     verify_checkpoint,
 )
 
@@ -138,6 +141,36 @@ def _device_string(device: str | torch.device) -> str:
     return f"{resolved.type}:{resolved.index}"
 
 
+def _verified_fd_sha256(fd: int, *, expected: PinnedFile, relative_path: str) -> None:
+    size = os.fstat(fd).st_size
+    if size != expected.size_bytes:
+        raise WeightLoaderError(
+            f"{relative_path}: size changed before load, expected {expected.size_bytes}, got {size}"
+        )
+    digest = hashlib.sha256()
+    offset = 0
+    while True:
+        chunk = os.pread(fd, 1 << 20, offset)
+        if not chunk:
+            break
+        digest.update(chunk)
+        offset += len(chunk)
+    actual = digest.hexdigest()
+    if actual != expected.sha256:
+        raise WeightLoaderError(
+            f"{relative_path}: sha256 changed before load, expected {expected.sha256}, got {actual}"
+        )
+
+
+def _fd_safe_open_path(fd: int, relative_path: str) -> str:
+    proc_path = f"/proc/self/fd/{fd}"
+    if not os.path.exists("/proc/self/fd"):
+        raise WeightLoaderError(
+            f"{relative_path}: verified file-descriptor loading requires /proc/self/fd"
+        )
+    return proc_path
+
+
 def load_lite_component(
     root: str | Path,
     component_name: str,
@@ -172,8 +205,17 @@ def load_lite_component(
     loaded: dict[str, torch.Tensor] = {}
     for relative_path in sorted(grouped):
         file_path = root_path.joinpath(*PurePosixPath(relative_path).parts)
+        pinned_file = component.files[relative_path]
         try:
-            with safe_open(str(file_path), framework="pt", device=device_str) as handle:
+            fd = os.open(file_path, os.O_RDONLY)
+        except OSError as exc:
+            raise WeightLoaderError(
+                f"{component_name}: failed to open safetensors file {relative_path}: {exc}"
+            ) from exc
+        try:
+            _verified_fd_sha256(fd, expected=pinned_file, relative_path=relative_path)
+            handle_path = _fd_safe_open_path(fd, relative_path)
+            with safe_open(handle_path, framework="pt", device=device_str) as handle:
                 for source_key in grouped[relative_path]:
                     _, expected_dtype, expected_shape = inventory[source_key]
                     try:
@@ -197,7 +239,9 @@ def load_lite_component(
             raise
         except Exception as exc:
             raise WeightLoaderError(
-                f"{component_name}: failed to open safetensors file {relative_path}: {exc}"
+                f"{component_name}: failed to load safetensors file {relative_path}: {exc}"
             ) from exc
+        finally:
+            os.close(fd)
 
     return {target_key: loaded[target_key] for target_key in sorted(loaded)}

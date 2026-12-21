@@ -198,6 +198,35 @@ def test_corrupted_checkpoint_is_rejected_before_loading(
         )
 
 
+def test_file_replacement_between_verify_and_load_is_rejected(tmp_path, monkeypatch):
+    manifest = _write_synthetic_checkpoint(
+        tmp_path,
+        {"transformer": {TRANSFORMER_PATH: _base_tensors()}},
+    )
+    original_verify = lite_loader.verify_checkpoint
+
+    def verify_then_replace(root: Path, manifest_arg: Any = None, **kwargs: Any) -> Any:
+        result = original_verify(root, manifest_arg, **kwargs)
+        save_file(
+            {
+                "weight": torch.full((2, 3), 99.0, dtype=torch.float32),
+                "bias": torch.tensor([7.0, 8.0, 9.0], dtype=torch.bfloat16),
+            },
+            str(tmp_path / TRANSFORMER_PATH),
+        )
+        return result
+
+    monkeypatch.setattr(lite_loader, "verify_checkpoint", verify_then_replace)
+    with pytest.raises(WeightLoaderError, match="sha256 changed before load"):
+        load_lite_component(
+            tmp_path,
+            "transformer",
+            {"weight": "model.weight", "bias": "model.bias"},
+            manifest=manifest,
+            profile=SYNTHETIC_PROFILE,
+        )
+
+
 def test_key_map_missing_extra_and_duplicate_targets_are_rejected(tmp_path):
     manifest = _write_synthetic_checkpoint(
         tmp_path,
