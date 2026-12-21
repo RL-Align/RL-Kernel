@@ -253,6 +253,21 @@ def _validate_tensors(
     return target_ids
 
 
+def _validate_transport_device(
+    policy_local_logits: torch.Tensor,
+    axes: list[tuple[str, Any]],
+) -> None:
+    if not axes or policy_local_logits.is_cuda:
+        return
+    dist = _require_distributed_initialized()
+    for axis, group in axes:
+        if dist.get_backend(group) == "nccl":
+            raise LossContractError(
+                f"NCCL {axis} collective requires CUDA policy_local_logits, "
+                f"got {policy_local_logits.device}"
+            )
+
+
 def _is_cartesian_mesh(rows: list[tuple[int, tuple[tuple[int, ...], ...]]]) -> bool:
     """Check every gathered rank's actual process groups against the replica grid.
 
@@ -339,11 +354,19 @@ def _preflight_cross_rank_agreement(
     dist = _require_distributed_initialized()
     validate_mode = bool(validate)
     ref_flag = bool(has_ref)
+    safe_tiles = None if local_error is not None else int(num_vocab_tiles)
     if validate_mode:
-        safe_tiles = None if local_error is not None else int(num_vocab_tiles)
         payload: Any = (contract.cross_rank_fingerprint(), BACKEND_ID, safe_tiles)
     else:
-        payload = (contract.sharding.group_boundaries, contract.objective)
+        payload = (
+            contract.sharding.group_boundaries,
+            contract.objective,
+            contract.sharding.sequence_shard_bounds,
+            contract.sharding.token_shard_bounds,
+            contract.reduction,
+            contract.logprob.sharding.vocab_shard_bounds,
+            safe_tiles,
+        )
     err_msg: str | None = (
         None if local_error is None else f"{type(local_error).__name__}: {local_error}"
     )
@@ -385,7 +408,10 @@ def _preflight_cross_rank_agreement(
             for rank, (_, _, other_payload, _, _, _) in enumerate(gathered):
                 if other_payload != payload:
                     if not validate_mode:
-                        err_msg = f"unequal reward grouping or objective on the {axis} axis"
+                        err_msg = (
+                            f"cross-rank preflight failed on the {axis} axis: unequal shard "
+                            "geometry, reward grouping, objective, or reduction"
+                        )
                         break
                     err_msg = (
                         f"cross-rank preflight failed on the {axis} axis: this rank has {payload} "
@@ -640,6 +666,7 @@ class DistributedGRPOLossOp:
                     num_vocab_tiles,
                     validate=validate,
                 )
+                _validate_transport_device(policy_local_logits, mesh_axes)
                 old_logps = old_logps.float()
                 rewards = rewards.float().contiguous()
                 if sharding.cp_world_size > 1 or contract.logprob.sharding.tp_world_size > 1:

@@ -171,7 +171,9 @@ loss, policy_loss, kl = result   # unpacks like the single-GPU op
 Preflight checks the ordered membership of each DP, CP, and TP subgroup
 against the Cartesian grid of one replica. Independent replicas can run
 separately. CP and TP peers must agree on the FP32 rewards for their DP
-slice. These checks also run with `validate=False`. Dense CPU action IDs
+slice. With `validate=False`, preflight still verifies shard geometry,
+reduction, reward grouping, objective, and NCCL CUDA device compatibility
+across active subgroups. Dense CPU action IDs
 are moved to the logits device before the nested logprob collective.
 Sparse or quantized inputs are rejected during collective validation.
 

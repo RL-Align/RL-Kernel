@@ -256,6 +256,8 @@ def _sp_prepare_and_gather(
     local_err: Exception | None = None
 
     try:
+        if sp_group is None and token_shard_bounds is not None:
+            raise ValueError("token_shard_bounds requires a non-None sp_group")
         if world_size > 1 and dist.get_backend(sp_group) == "nccl" and not values.is_cuda:
             raise ValueError(f"NCCL SP reduction requires CUDA values, got {values.device}")
         dim = _normalize_seq_dim(values.ndim, seq_dim)
@@ -263,7 +265,7 @@ def _sp_prepare_and_gather(
         local_len = masked.size(dim)
         non_seq_shape = tuple(size for idx, size in enumerate(masked.shape) if idx != dim)
         if token_shard_bounds is not None:
-            parsed_bounds = _parse_token_shard_bounds(token_shard_bounds, max(world_size, 1))
+            parsed_bounds = _parse_token_shard_bounds(token_shard_bounds, world_size)
     except Exception as exc:
         local_err = exc
 

@@ -25,18 +25,24 @@ from rl_engine.contracts.operators.logprob import (
 from rl_engine.contracts.operators.loss import (
     GRPOLossContract,
     KLEstimator,
+    LossContractError,
     LossReductionSpec,
     LossShardingSpec,
     ObjectiveSpec,
     TokenNormalizer,
 )
 from rl_engine.reference.definitions import (
+    _parse_token_shard_bounds,
     masked_mean,
     masked_sum,
     sp_masked_mean,
     sp_masked_sum,
 )
-from rl_engine.reference.loss.distributed_grpo_loss import DistributedGRPOLossOp, _is_cartesian_mesh
+from rl_engine.reference.loss.distributed_grpo_loss import (
+    DistributedGRPOLossOp,
+    _is_cartesian_mesh,
+    _validate_transport_device,
+)
 from rl_engine.reference.loss.grpo_loss import NativeGRPOLossOp
 
 NUM_SEQUENCES = 6
@@ -226,18 +232,21 @@ class TestSPHelpersFallback:
 
     def test_sp_helpers_and_ops_reject_bounds_without_sp_group(self):
         x = torch.randn(2, 6)
-        with pytest.raises(ValueError, match="token_shard_bounds"):
-            sp_masked_mean(x, token_shard_bounds=((0, 3), (3, 6)), seq_dim=1)
-        with pytest.raises(ValueError, match="token_shard_bounds"):
-            NativeGRPOLossOp().apply(
-                torch.randn(2, 6, 8),
-                torch.randn(2, 6, 8),
-                torch.zeros(2, 6, dtype=torch.long),
-                torch.zeros(2, 6),
-                torch.zeros(2),
-                torch.ones(2, 6, dtype=torch.bool),
-                token_shard_bounds=((0, 3), (3, 6)),
-            )
+        for bounds in (((0, 3), (3, 6)), ((0, 6),)):
+            with pytest.raises(ValueError, match="requires a non-None sp_group"):
+                sp_masked_mean(x, token_shard_bounds=bounds, seq_dim=1)
+            with pytest.raises(ValueError, match="requires a non-None sp_group"):
+                sp_masked_sum(x, token_shard_bounds=bounds, seq_dim=1)
+            with pytest.raises(ValueError, match="requires a non-None sp_group"):
+                NativeGRPOLossOp().apply(
+                    torch.randn(2, 6, 8),
+                    torch.randn(2, 6, 8),
+                    torch.zeros(2, 6, dtype=torch.long),
+                    torch.zeros(2, 6),
+                    torch.zeros(2),
+                    torch.ones(2, 6, dtype=torch.bool),
+                    token_shard_bounds=bounds,
+                )
 
     @pytest.mark.parametrize(
         "bad_bounds",
@@ -251,6 +260,25 @@ class TestSPHelpersFallback:
         x = torch.randn(2, 6)
         with pytest.raises(ValueError, match="token_shard_bounds"):
             sp_masked_mean(x, token_shard_bounds=bad_bounds, seq_dim=1)
+        with pytest.raises(ValueError, match="token_shard_bounds"):
+            _parse_token_shard_bounds(bad_bounds, 1)
+
+    def test_transport_device_guard_allows_gloo_and_rejects_nccl_cpu(self, monkeypatch):
+        cpu_logits = torch.zeros(2, 4)
+        _validate_transport_device(cpu_logits, [])
+
+        import torch.distributed as dist
+
+        monkeypatch.setattr(dist, "is_available", lambda: True)
+        monkeypatch.setattr(dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(dist, "get_backend", lambda _group=None: "gloo")
+        _validate_transport_device(cpu_logits, [("CP", object())])
+
+        monkeypatch.setattr(dist, "get_backend", lambda _group=None: "nccl")
+        with pytest.raises(
+            LossContractError, match="NCCL CP collective requires CUDA policy_local_logits"
+        ):
+            _validate_transport_device(cpu_logits, [("CP", object())])
 
     @pytest.mark.parametrize("mask_shape", [(4, 1), (1, 12)])
     def test_sp_helpers_support_broadcastable_masks(self, mask_shape):
@@ -315,7 +343,16 @@ def _run_two_rank_worker(rank, world_size, init_method, result_queue, fn_name, c
             if mode == "preflight" and rank == 1:
                 objective = ObjectiveSpec(beta=BETA * 2.0, kl_estimator=kl_estimator)
             cp_ws = 1 if (mode == "cp_degree_mismatch" and rank == 0) else 2
-            rank_bounds = ((0, PADDED_SEQ_LEN),) if cp_ws == 1 else token_bounds
+            rank_bounds = (
+                ((0, 7), (7, 24))
+                if (mode == "validate_false_token_bounds_mismatch" and rank == 1)
+                else (((0, PADDED_SEQ_LEN),) if cp_ws == 1 else token_bounds)
+            )
+            effective_normalizer = (
+                TokenNormalizer.PER_SEQUENCE_THEN_MEAN
+                if (mode == "validate_false_reduction_mismatch" and rank == 1)
+                else normalizer
+            )
             contract = _build_cp_contract(
                 cp_rank=0 if cp_ws == 1 else rank,
                 cp_world_size=cp_ws,
@@ -323,9 +360,9 @@ def _run_two_rank_worker(rank, world_size, init_method, result_queue, fn_name, c
                 active_mask_2d=data["mask"],
                 objective=objective,
                 reduction=LossReductionSpec(
-                    token_normalizer=normalizer,
+                    token_normalizer=effective_normalizer,
                     fixed_normalizer_constant=(
-                        128 if normalizer is TokenNormalizer.FIXED_CONSTANT else None
+                        128 if effective_normalizer is TokenNormalizer.FIXED_CONSTANT else None
                     ),
                 ),
             )
@@ -348,6 +385,13 @@ def _run_two_rank_worker(rank, world_size, init_method, result_queue, fn_name, c
             if mode == "cpu_old_logps" and rank == 1:
                 local_old = local_old.cpu()
             rewards = data["rewards"].clone()
+            if rank == 1 and mode in ("all_cpu_nccl", "validate_false_all_cpu_nccl"):
+                local_policy = local_policy.detach().cpu().requires_grad_(True)
+                if local_ref is not None:
+                    local_ref = local_ref.cpu()
+                local_actions = local_actions.cpu()
+                local_old = local_old.cpu()
+                rewards = rewards.cpu()
             if rank == 1:
                 if mode == "validate_false_sparse_actions":
                     local_actions = local_actions.to_sparse()
@@ -393,6 +437,66 @@ def _run_two_rank_worker(rank, world_size, init_method, result_queue, fn_name, c
                     ),
                 }
             )
+        elif fn_name == "distributed_grpo_dp_bounds_mismatch":
+            data = _global_sp_problem(device=device, dtype=torch.bfloat16)
+            seq_bounds = ((0, 3), (3, NUM_SEQUENCES)) if rank == 0 else ((0, 2), (2, NUM_SEQUENCES))
+            seq_start, seq_end = seq_bounds[rank]
+            local_mask = tuple(
+                bool(x) for x in data["mask"][seq_start:seq_end].reshape(-1).tolist()
+            )
+            logprob = LogprobContract(
+                role=LogprobRole.TRAIN,
+                dtype=LogprobDType.BF16,
+                mask=MaskSpec(num_tokens=len(local_mask), active_mask=local_mask),
+                sharding=ShardingSpec(
+                    tp_rank=0,
+                    tp_world_size=1,
+                    cp_rank=0,
+                    cp_world_size=1,
+                    vocab_shard_bounds=((0, PADDED_VOCAB),),
+                    real_vocab_size=REAL_VOCAB,
+                    padded_vocab_size=PADDED_VOCAB,
+                ),
+                reduction=ReductionSpec(),
+            )
+            sharding = LossShardingSpec(
+                dp_rank=rank,
+                dp_world_size=2,
+                cp_rank=0,
+                cp_world_size=1,
+                num_sequences=NUM_SEQUENCES,
+                padded_seq_len=PADDED_SEQ_LEN,
+                sequence_shard_bounds=seq_bounds,
+                group_boundaries=GROUP_BOUNDARIES,
+            )
+            contract = GRPOLossContract(
+                logprob=logprob,
+                sharding=sharding,
+                objective=ObjectiveSpec(beta=BETA),
+                reduction=LossReductionSpec(),
+            )
+            local_policy = (
+                data["policy"][seq_start:seq_end]
+                .reshape(-1, PADDED_VOCAB)
+                .clone()
+                .requires_grad_(True)
+            )
+            local_ref = data["ref"][seq_start:seq_end].reshape(-1, PADDED_VOCAB).clone()
+            local_actions = data["action_ids"][seq_start:seq_end].reshape(-1).clone()
+            local_old = data["old_logps"][seq_start:seq_end].reshape(-1).clone()
+            local_rewards = data["rewards"][seq_start:seq_end].clone()
+            DistributedGRPOLossOp().apply(
+                local_policy,
+                local_actions,
+                local_old,
+                local_rewards,
+                contract=contract,
+                ref_local_logits=local_ref,
+                dp_group=cp_group,
+                num_vocab_tiles=NUM_VOCAB_TILES,
+                validate=False,
+            )
+            payload["ok"] = True
         elif fn_name == "sp_masked_ops":
             token_bounds, pass_bounds, mask_mode = case_args
             gen = torch.Generator(device="cpu").manual_seed(91)
@@ -777,6 +881,10 @@ class TestDistributedGRPOLossCPBitwise:
             ("validate_false_bad_dtype", "does not match the contract dtype"),
             ("bad_num_vocab_tiles", "num_vocab_tiles"),
             ("validate_mode_mismatch", "validate mode"),
+            ("validate_false_token_bounds_mismatch", "unequal shard geometry"),
+            ("validate_false_reduction_mismatch", "unequal shard geometry"),
+            ("all_cpu_nccl", "NCCL CP collective requires CUDA policy_local_logits"),
+            ("validate_false_all_cpu_nccl", "NCCL CP collective requires CUDA policy_local_logits"),
         ],
     )
     def test_cp_rejects_collective_contract_and_input_mismatches_without_hanging(
@@ -793,6 +901,11 @@ class TestDistributedGRPOLossCPBitwise:
         )
         assert all(not item.get("ok") for item in rank_results)
         assert all(expected_substr in item.get("error", "") for item in rank_results)
+
+    def test_dp_validate_false_rejects_sequence_bounds_mismatch(self):
+        rank_results = _run_two_ranks("distributed_grpo_dp_bounds_mismatch", ())
+        assert all(not item.get("ok") for item in rank_results)
+        assert all("unequal shard geometry" in item.get("error", "") for item in rank_results)
 
     @pytest.mark.parametrize("mode", ["validate_false_ok", "cpu_action_ids_ok"])
     def test_cp2_positive_compat_modes_match_cp1_bitwise(self, mode):
