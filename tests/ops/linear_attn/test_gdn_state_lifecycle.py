@@ -170,9 +170,7 @@ def _response_pass(ops, inp, conv_bank, ssm_bank, lo, slot):
     weight = torch.randn(n - PROMPT, HV, VD, generator=torch.Generator().manual_seed(8)).to(DEV)
     dout = torch.zeros_like(out)
     dout[PROMPT - lo :] = weight
-    dq, dk, dv, dg, dbeta, _ = ops.rec_bwd(
-        q, k, v, g, beta, ssm_bank, cu, slots, ckpt, dout, interval=INTERVAL
-    )
+    dq, dk, dv, dg, dbeta, _ = ops.rec_bwd(q, k, v, g, beta, ssm_bank, cu, slots, ckpt, dout)
     dqkv, da, db, _, _ = ops.gates_bwd(
         y, a[lo:], b[lo:], A_log, dt_bias, dq, dk, dg, dbeta,
         num_k_heads=H, head_dim=KD, scale=KD**-0.5,
