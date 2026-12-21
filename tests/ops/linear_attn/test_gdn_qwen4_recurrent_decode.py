@@ -208,6 +208,43 @@ def test_more_sequence_heads_than_a_cuda_grid_y_axis(state_dtype):
     assert _same(live, want_bank)
 
 
+def _offset(t):
+    """Same values, one element past an aligned pointer."""
+    buffer = torch.zeros(t.numel() + 1, device=t.device, dtype=t.dtype)
+    buffer[1:] = t.reshape(-1)
+    return buffer[1:].view(t.shape)
+
+
+def _padded_rows(t):
+    """Same values, three unused elements after every row."""
+    width = t[0].numel()
+    buffer = torch.zeros(t.shape[0], width + 3, device=t.device, dtype=t.dtype)
+    buffer[:, :width] = t.reshape(t.shape[0], width)
+    return buffer.as_strided(t.shape, (width + 3, *t.contiguous().stride()[1:]))
+
+
+@pytest.mark.parametrize("state_dtype", STATE_DTYPES)
+@pytest.mark.parametrize("batch", [1, 16])
+def test_memory_layout_does_not_change_bits(state_dtype, batch):
+    inputs = _inputs(batch, seed=batch)
+    params = _params(1)
+    bank = _bank(batch, state_dtype, seed=2)
+    slots = torch.arange(batch, device=DEV)
+    want_out, want_bank = _recurrent(*inputs, params, bank, slots, torch.arange(batch + 1))
+    for position in range(3):  # mixed_qkv, a, b
+        for view in (_offset, _padded_rows):
+            moved = list(inputs)
+            moved[position] = view(inputs[position])
+            live = bank.clone()
+            assert _same(_decode(*moved, params, live, slots), want_out)
+            assert _same(live, want_bank)
+    for view in (_offset, _padded_rows):  # in place: rejected, never silently different
+        live = view(bank)
+        with pytest.raises(ValueError, match="state"):
+            _decode(*inputs, params, live, slots)
+        assert _same(live, bank)
+
+
 def _strided(slots):
     """The slots as a column of a scheduler-style ``[B, 2]`` table (stride 2)."""
     table = torch.zeros(slots.shape[0], 2, dtype=slots.dtype, device=slots.device)
