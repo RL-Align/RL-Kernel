@@ -512,7 +512,9 @@ def gates(report):
         "tensors": report["tensors_ok"],
     }
     vt = report["vllm_tp_bytes"]
-    g["vllm_tp_bytes"] = vt.get("all_byte_equal", "skipped")
+    # Only an explicit --skip-vllm may skip this gate; a missing vLLM fails it.
+    explicit_skip = vt.get("skipped") == "--skip-vllm"
+    g["vllm_tp_bytes"] = "skipped" if explicit_skip else vt.get("all_byte_equal", False)
     c = report.get("conv")
     if c:
         g["golden_preactivation_and_state"] = all(

@@ -10,6 +10,9 @@ that vLLM and SGLang build from those tensors; the CUDA tests run
 ``causal_conv1d_sequence`` at Qwen4's full and per-rank widths.
 """
 
+import importlib.util
+from pathlib import Path
+
 import pytest
 import torch
 
@@ -55,6 +58,26 @@ def test_qwen4_geometry_widths():
         assert local.qkv_dim == 8192 // tp and local.num_v_heads == 32 // tp
     with pytest.raises(ValueError):
         QWEN4.local(32)
+
+
+@pytest.mark.parametrize(
+    "vllm_report, passes",
+    [
+        ({"all_byte_equal": True}, True),
+        ({"all_byte_equal": False}, False),
+        ({"skipped": "--skip-vllm"}, True),
+        ({"skipped": "vLLM not importable: ImportError: x"}, False),
+    ],
+)
+def test_check_tool_fails_when_vllm_is_missing(vllm_report, passes):
+    path = Path(__file__).parents[3] / (
+        "tools/validation/models/qwen4/qwen4_gdn_projection_conv_check.py"
+    )
+    spec = importlib.util.spec_from_file_location("qwen4_gdn_projection_conv_check", path)
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    report = {"checkpoint": {"ok": True}, "tensors_ok": True, "vllm_tp_bytes": vllm_report}
+    assert tool.gates(report)["all"] is passes
 
 
 def _merged_column_rows(output_sizes, rank, tp):
@@ -173,9 +196,12 @@ def test_qwen4_width_batched_decode_equals_per_sequence_prefill():
         y_dec, bank = _run(tok, w, bank, slots, torch.arange(len(prompt) + 1))
         for i in range(len(prompt)):
             got[i].append(y_dec[i : i + 1])
+    want_bank = state.clone()
     for i, (y_ref, s_ref) in enumerate(ref):
         assert torch.equal(_bits(torch.cat(got[i])), _bits(y_ref))
-        assert torch.equal(_bits(bank[slots[i]]), _bits(s_ref[slots[i]]))
+        want_bank[slots[i]] = s_ref[slots[i]]
+    assert len(slots) < len(state)  # the whole bank is compared, unused slot included
+    assert torch.equal(_bits(bank), _bits(want_bank))
 
 
 @cuda
