@@ -16,7 +16,7 @@ from rl_engine.contracts.operators.qsa_block_select import QSABlockSelectContrac
 from rl_engine.ops.attention.qsa_block_select import expand_qsa_selected_tokens, qsa_select_blocks
 from rl_engine.reference.linear_attn import gated_delta_rule_sequence
 from rl_engine.reference.quant.nvfp4_kv_quant import nvfp4_kv_dequantize, nvfp4_kv_quantize
-from rl_engine.validation.models.qwen4_veomni_trace import trace_veomni_forward
+from rl_engine.validation.models.qwen4_veomni_trace import _veomni_blocks, trace_veomni_forward
 from rl_engine.validation.models.qwen4_ws1_forward_chain import compare_forward_chains
 
 
@@ -468,3 +468,118 @@ def test_qw4_02_matching_site_keys_require_matching_coordinates(aligned_case, ch
     mixed = replace(ref, records=(*ref.records[:-1], other.records[-1]))
     diff = compare_forward_chains(mixed, mixed, depth=4)
     assert (diff.category, diff.index) == ("interface", len(ref.records) - 1)
+
+
+@pytest.fixture
+def short_selection():
+    # Two complete blocks fit this prompt. Even the earliest queries have
+    # two block slots, followed by a partial block and then unused capacity.
+    rows = torch.full((1, 11, 2051), -1, dtype=torch.int32)
+    rows[0, 3:7, :4] = torch.arange(4)
+    rows[0, 7:, :8] = torch.tensor([4, 5, 6, 7, 0, 1, 2, 3])
+    for end in range(1, 12):
+        start = end // 4 * 4
+        rows[0, end - 1, 8 : 8 + end - start] = torch.arange(start, end)
+    return rows
+
+
+def test_veomni_selection_preserves_order_and_excludes_tail(short_selection):
+    blocks = _veomni_blocks(short_selection, 11, QSABlockSelectContract(512, 4))
+    assert blocks.shape == (11, 512) and blocks.dtype == torch.int32
+    assert blocks[:, :2].tolist() == [[-1, -1]] * 3 + [[0, -1]] * 4 + [[1, 0]] * 4
+    assert (blocks[:, 2:] == -1).all()
+    # With a single slot only the higher-ranked block survives at the end.
+    limited = short_selection[:, :, [0, 1, 2, 3, 8, 9, 10]]
+    small = _veomni_blocks(limited, 11, QSABlockSelectContract(1, 4))
+    assert torch.equal(small, blocks[:, :1])
+
+
+@pytest.mark.parametrize(
+    "row,col,value,reason",
+    [
+        (3, 0, 4, "non-causal"),
+        (7, 4, 4, "duplicate"),
+        (7, 2, 5, "malformed"),
+        (0, 8, -1, "partial"),
+        (8, 11, 8, "after QSA tail"),
+    ],
+)
+def test_reject_malformed_veomni_selection(short_selection, row, col, value, reason):
+    short_selection[0, row, col] = value
+    with pytest.raises(ValueError, match=reason):
+        _veomni_blocks(short_selection, 11, QSABlockSelectContract(512, 4))
+
+
+@pytest.fixture
+def hooked_case(case, short_selection):
+    # Isolate the producer protocol without requiring the separate QW4-07 PR.
+    attention = case["text_model"].layers[3].self_attn
+    attention.indexer = nn.Identity()
+    attention.indexer.block_topk = 512
+    attention.indexer.compress_ratio = 4
+    info = SimpleNamespace(
+        backend="qw4_21_pytorch",
+        stage="post_qk_norm_post_rope",
+        kv_fp4_enabled=True,
+        kv_recipe_id="e4m3-per16/test",
+        k_shape=(1, 1, 11, 16),
+        v_shape=(1, 1, 11, 16),
+        kv_fp4_scale_hash="e" * 64,
+    )
+    quant = SimpleNamespace(call_count=7, last_provenance=info)
+    attention.kv_fp4_fake_quant = quant
+    case["header"].quant_scale_rounding_id = info.kv_recipe_id
+    case["metadata"] = lambda *args: {}
+    case["qsa_kv_backend"] = info.backend
+
+    def select(module, args):
+        module.indexer(short_selection)
+
+    def update(module, args, output):
+        quant.call_count += 1
+
+    with attention.register_forward_pre_hook(select), attention.register_forward_hook(update) as h:
+        yield case, attention, h
+
+
+def test_capture_qw4_07_observes_this_pass_only(hooked_case):
+    case, attention, update = hooked_case
+    for digest in ("e" * 64, "f" * 64):
+        attention.kv_fp4_fake_quant.last_provenance.kv_fp4_scale_hash = digest
+        rows, _ = trace_veomni_forward(**case)
+        row = next(r for r in rows if r.sublayer == "qsa_out_proj")
+        assert row.kv_fp4_scale_hash == digest
+        assert row.qsa_selected_block_hash[-1, :2].tolist() == [1, 0]
+        assert not attention.indexer._forward_hooks
+    update.remove()
+    with pytest.raises(ValueError, match="fresh QSA"):
+        trace_veomni_forward(**case)
+    assert not attention.indexer._forward_hooks
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("backend", "standalone_pytorch"),
+        ("stage", "pre_rope"),
+        ("kv_recipe_id", "another"),
+        ("kv_fp4_enabled", False),
+        ("kv_fp4_scale_hash", None),
+        ("v_shape", (1, 1, 10, 16)),
+    ],
+)
+def test_capture_qw4_07_rejects_invalid_provenance(hooked_case, field, value):
+    case, attention, _ = hooked_case
+    setattr(attention.kv_fp4_fake_quant.last_provenance, field, value)
+    with pytest.raises(ValueError, match="QW4-07"):
+        trace_veomni_forward(**case)
+    assert not attention.indexer._forward_hooks
+
+
+def test_capture_qw4_07_rejects_duplicate_state(hooked_case):
+    case, _, _ = hooked_case
+    case["metadata"] = lambda m, i, s: (
+        {"kv_fp4_scale_hash": "0" * 64} if s == "qsa_out_proj" else {}
+    )
+    with pytest.raises(ValueError, match="duplicate provider state"):
+        trace_veomni_forward(**case)

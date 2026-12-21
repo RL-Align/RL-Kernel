@@ -10,6 +10,7 @@ from functools import partial
 
 import torch
 
+from rl_engine.contracts.operators.qsa_block_select import QSABlockSelectContract
 from rl_engine.models.qwen4.spec import LAYER_TYPES, OFFICIAL_FINGERPRINT
 from rl_engine.reference.logprob.logp import NativeLogpOp
 from rl_engine.validation.models.qwen4_ws1_forward_chain import (
@@ -20,14 +21,95 @@ from rl_engine.validation.models.qwen4_ws1_forward_chain import (
 )
 
 
+def _veomni_blocks(selection, tokens, contract):
+    """Recover ordered QSA block IDs from one unpadded VeOmni indexer output."""
+    if (
+        not isinstance(selection, torch.Tensor)
+        or selection.dtype != torch.int32
+        or selection.shape != (1, tokens, contract.selection_width)
+    ):
+        raise ValueError("expected int32 VeOmni QSA selection [1, T, selection_width]")
+    ratio, budget = contract.compress_ratio, contract.block_topk
+    # VeOmni puts the tail after the topk columns allocated for the *whole*
+    # sequence. Its offset is neither the per-query count nor always the budget.
+    slots = min(tokens // ratio, budget)
+    split = slots * ratio
+    rows = selection[0]
+    groups = rows[:, :split].reshape(tokens, slots, ratio)
+    ids = groups[:, :, 0] // ratio
+    lengths = torch.arange(1, tokens + 1, device=rows.device, dtype=rows.dtype)
+    complete = lengths[:, None] // ratio
+    used = torch.arange(slots, device=rows.device) < complete
+    valid = (ids >= 0) & (ids < complete)
+    if not torch.equal(valid, used):
+        raise ValueError("missing or non-causal QSA block")
+    # Sort a copy only for the uniqueness check. Ranking is part of the hash.
+    ordered = ids.sort(dim=1).values
+    if ((ordered[:, 1:] == ordered[:, :-1]) & (ordered[:, 1:] >= 0)).any():
+        raise ValueError("duplicate QSA block")
+    offsets = torch.arange(ratio, device=rows.device, dtype=rows.dtype)
+    expanded = ids.unsqueeze(-1) * ratio + offsets
+    if not torch.equal(groups, expanded.masked_fill_(~used.unsqueeze(-1), -1)):
+        raise ValueError("malformed QSA block tokens or padding")
+    tail = complete * ratio + offsets[:-1]
+    tail.masked_fill_(tail >= lengths[:, None], -1)
+    if not torch.equal(rows[:, split : split + ratio - 1], tail):
+        raise ValueError("invalid partial QSA block")
+    if (rows[:, split + ratio - 1 :] != -1).any():
+        raise ValueError("unexpected tokens after QSA tail")
+    return torch.nn.functional.pad(ids, (0, budget - slots), value=-1)
+
+
+def _watch_qsa(hooks, attention, tokens, api, header, backend):
+    """Read a fresh QW4-07 scale digest and its preceding VeOmni selection."""
+    indexer = getattr(attention, "indexer", None)
+    quant = getattr(attention, "kv_fp4_fake_quant", None)
+    if indexer is None or quant is None:
+        raise ValueError("expected VeOmni QSA indexer and QW4-07 K/V hook")
+    contract = QSABlockSelectContract(indexer.block_topk, indexer.compress_ratio)
+    initial_calls = quant.call_count
+    block_hash = None
+
+    def save_blocks(module, args, output):
+        nonlocal block_hash
+        if block_hash is not None or quant.call_count != initial_calls:
+            raise ValueError("expected one QSA selection before K/V quantization")
+        block_hash = api.hash_tensor(_veomni_blocks(output, tokens, contract))
+
+    hooks.callback(indexer.register_forward_hook(save_blocks).remove)
+
+    def read_state():
+        info = quant.last_provenance
+        if block_hash is None or quant.call_count != initial_calls + 1 or info is None:
+            raise ValueError("expected fresh QSA selection and one QW4-07 K/V call")
+        shape = info.k_shape
+        if len(shape) != 4 or shape[0] != 1 or shape[2] != tokens or shape != info.v_shape:
+            raise ValueError("expected QW4-07 K/V shapes [1, heads, T, head_dim]")
+        if (
+            not info.kv_fp4_enabled
+            or info.stage != "post_qk_norm_post_rope"
+            or info.backend != backend
+            or info.kv_recipe_id != header.quant_scale_rounding_id
+            or not info.kv_fp4_scale_hash
+        ):
+            raise ValueError("QW4-07 K/V backend, stage, recipe or scale digest mismatch")
+        return dict(qsa_selected_block_hash=block_hash, kv_fp4_scale_hash=info.kv_fp4_scale_hash)
+
+    return read_state
+
+
 @torch.no_grad()
-def trace_veomni_forward(api, text_model, lm_head, token_ids, *, header, metadata):
+def trace_veomni_forward(
+    api, text_model, lm_head, token_ids, *, header, metadata, qsa_kv_backend=None
+):
     """Return a QW4-02 trace and T-1 FP32 next-token logprobs on CPU.
 
     Supply a loaded text decoder and its untied head in eval mode, plus an
     unpadded [T] long tensor. The model owns attention, routing and positions.
     metadata(module, zero_based_index, sublayer) supplies actual QW4-02 kernel,
     backend, precision, scheduling, weight and available state fields per call.
+    Set qsa_kv_backend to the expected QW4-07 backend to read QSA state
+    from the indexer and quantizer instead of supplying it in metadata.
     No VeOmni import, global hook or persistent activation cache is required.
     """
     if token_ids.ndim != 1 or token_ids.numel() < 2 or token_ids.dtype != torch.long:
@@ -52,11 +134,17 @@ def trace_veomni_forward(api, text_model, lm_head, token_ids, *, header, metadat
     tokens, hidden = token_ids.numel(), config.hidden_size
     records = []
     history = {}
+    qsa_state = {}
     # QW4-02 now checks tensor roles and disallows duplicate sites. Keep
     # the original role names when replaying traces with the older API.
     roles = getattr(api, "TensorRole", None)
 
     def emit(module, i, kind, stage, value, *, role="output", **state):
+        if stage == "qsa_out_proj" and qsa_kv_backend is not None:
+            state = qsa_state[i]()
+        supplied = metadata(module, i, stage)
+        if state.keys() & supplied.keys():
+            raise ValueError(f"duplicate provider state at layer {i} {stage}")
         records.append(
             record_activation(
                 api,
@@ -66,7 +154,7 @@ def trace_veomni_forward(api, text_model, lm_head, token_ids, *, header, metadat
                 sublayer=stage,
                 hc_stream=None,
                 tensor_role=role,
-                **metadata(module, i, stage),
+                **supplied,
                 **state,
             )
         )
@@ -134,6 +222,10 @@ def trace_veomni_forward(api, text_model, lm_head, token_ids, *, header, metadat
 
             linear = LAYER_TYPES[i] == "linear_attention"
             kind = "gdn" if linear else "qsa"
+            if not linear and qsa_kv_backend is not None:
+                qsa_state[i] = _watch_qsa(
+                    hooks, layer.self_attn, tokens, api, header, qsa_kv_backend
+                )
             watch(layer.attn_hyper_connection, i, kind, "hc_combine")
             watch(layer.linear_attn if linear else layer.self_attn, i, kind, f"{kind}_out_proj")
             # Both calls combine all streams at the same token position.

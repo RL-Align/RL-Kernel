@@ -182,3 +182,46 @@ the reported GDN state, selected block ID or KV scale after computation.
 All activation hashes must still match, and the comparator must identify
 the affected field and layer. Unique-site and mandatory-state checks
 require the newer trace API. This fixture does not exercise a live cache.
+
+## Capture QSA state from VeOmni and QW4-07
+
+For an eager, unpadded pass with [QW4-07](https://github.com/RL-Align/RL-Kernel/pull/1246)
+already attached, set `qsa_kv_backend` to the backend the run must use.
+Keep supplying execution metadata and GDN state. Omit both QSA state
+fields from `read_provider` because the adapter now reads them at the source.
+
+```python
+trace, logp = trace_veomni_forward(
+    api, text_model, lm_head, tokens,
+    header=run_header, metadata=read_provider, qsa_kv_backend="qw4_21_pytorch",
+)
+```
+
+The example requires QW4-21's CPU reference. For CUDA, configure the
+QW4-07 hook to require CUDA and request `qw4_21_cuda` here. Set
+`run_header.quant_scale_rounding_id` to the agreed K/V recipe ID
+(`e4m3-per16/vllm-90d317c0` at QW4-07 revision `b9f5c51e`).
+The adapter checks the observed backend, recipe, post-RoPE stage and
+sequence shape. Each layer must run its indexer and then call its K/V
+hook once during this pass. An earlier call's provenance cannot satisfy
+a later pass.
+
+For comparable traces, both providers must use the same state encoding.
+
+- **Selection.** Hash ordered int32 block IDs of shape `[T, block_topk]`
+  with QW4-02. Pad unused slots with `-1`. Keep the indexer's order,
+  including ties. VeOmni returns token positions with a different layout.
+  For 11 tokens, ratio 4 and budget 512 blocks, it reserves eight token
+  columns for two complete blocks on every row. The partial block begins
+  at column eight even on the first row. The adapter verifies complete
+  blocks, causality, uniqueness, tail and padding before hashing block IDs.
+- **K/V scales.** Use the current QW4-07 `kv_fp4_scale_hash`. A direct
+  reference must call `hash_e4m3_scales` separately on K and V in
+  `[1, kv_heads, T, head_dim // 16]` layout and then call
+  `combine_kv_scale_hashes(k_hash, v_hash)`. QW4-02's hash of a stacked
+  tensor encodes different metadata and will disagree even for identical
+  scale bytes. Investigate encoding before interpreting a scale difference
+  as numerical drift.
+
+Omitting `qsa_kv_backend` keeps the original provider-supplied interface.
+The adapter installs no quantizer and never changes the attention inputs.
