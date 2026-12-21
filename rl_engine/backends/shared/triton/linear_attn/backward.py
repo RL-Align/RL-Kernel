@@ -23,9 +23,16 @@ try:
 except ImportError:  # pragma: no cover - Triton is optional
     _TRITON_AVAILABLE = False
 
-from rl_engine.backends.cuda.linear_attn.causal_conv1d import prepare_packed_arguments
+from rl_engine.backends.cuda.linear_attn.causal_conv1d import (
+    prepare_packed_arguments,
+    validate_conv_bias,
+)
 from rl_engine.backends.cuda.linear_attn.gates_l2norm import validate_gates_l2norm_arguments
-from rl_engine.backends.cuda.linear_attn.recurrence import validate_recurrence_arguments
+from rl_engine.backends.cuda.linear_attn.recurrence import (
+    GdnCheckpoints,
+    validate_checkpoints,
+    validate_recurrence_arguments,
+)
 
 BACKWARD_BACKEND_ID = "rlkernel.gdn_backward.triton.v1"
 
@@ -70,16 +77,16 @@ if _TRITON_AVAILABLE:
         pos = t - start
         acc = tl.zeros([BLOCK], dtype=tl.float32)
         if HAS_BIAS:
-            acc = acc + tl.load(BIAS + offs, mask=mask, other=0.0).to(tl.float32)
+            acc = libdevice.add_rn(acc, tl.load(BIAS + offs, mask=mask, other=0.0).to(tl.float32))
         for k in tl.static_range(WIDTH):
             win = _window(X, STATE, slot, start, pos, offs, mask, k, WIDTH, DIM)
             wk = tl.load(W + offs * WIDTH + k, mask=mask, other=0.0).to(tl.float32)
-            prod = win * wk
+            prod = libdevice.mul_rn(win, wk)
             if PRODUCT == 1:
                 prod = prod.to(tl.bfloat16).to(tl.float32)
             elif PRODUCT == 2:
                 prod = prod.to(tl.float16).to(tl.float32)
-            acc = acc + prod
+            acc = libdevice.add_rn(acc, prod)
         d = tl.load(DOUT + t * DIM + offs, mask=mask, other=0.0).to(tl.float32)
         if SILU:
             s = tl.math.div_rn(1.0, 1.0 + tl.exp(-acc))
@@ -399,9 +406,19 @@ def gdn_conv_backward_triton(
     if activation not in (None, "silu", "swish"):
         raise ValueError(f"activation must be None, 'silu' or 'swish', got {activation!r}")
     cu32, slots64 = prepare_packed_arguments(x, weight, state, cu_seqlens, slots)
-    if dout.shape != x.shape or dout.dtype != x.dtype or not dout.is_contiguous():
+    validate_conv_bias(bias, weight, x)
+    if bias is not None:
+        bias = bias.contiguous()
+    if (
+        dout.shape != x.shape
+        or dout.dtype != x.dtype
+        or dout.device != x.device
+        or not dout.is_contiguous()
+    ):
         raise ValueError("dout must be contiguous and match x")
-    if dnew_state is not None and dnew_state.shape != state.shape:
+    if dnew_state is not None and (
+        dnew_state.shape != state.shape or dnew_state.device != state.device
+    ):
         raise ValueError("dnew_state must match the state bank")
     tokens, dim = x.shape
     width = weight.shape[1]
@@ -482,8 +499,13 @@ def gdn_gates_l2norm_backward_triton(
         ("dg", dg, (tokens, hv)),
         ("dbeta", dbeta, (tokens, hv)),
     ):
-        if tensor.shape != shape or tensor.dtype != torch.float32 or not tensor.is_contiguous():
-            raise ValueError(f"{name} must be contiguous FP32 {shape}")
+        if (
+            tensor.shape != shape
+            or tensor.dtype != torch.float32
+            or tensor.device != mixed_qkv.device
+            or not tensor.is_contiguous()
+        ):
+            raise ValueError(f"{name} must be contiguous FP32 {shape} on the input device")
     dqkv = torch.zeros_like(mixed_qkv)
     da = torch.empty_like(a)
     db = torch.empty_like(b)
@@ -519,8 +541,9 @@ def gdn_gates_l2norm_backward_triton(
             hv,
             BLOCK=256,
         )
-        _fold_tokens_kernel[(1,)](dA_rows, dA_log, tokens, hv, BLOCK=64)
-        _fold_tokens_kernel[(1,)](ddt_rows, ddt_bias, tokens, hv, BLOCK=64)
+        heads_grid = (triton.cdiv(hv, 64),)  # one program per 64 value heads
+        _fold_tokens_kernel[heads_grid](dA_rows, dA_log, tokens, hv, BLOCK=64)
+        _fold_tokens_kernel[heads_grid](ddt_rows, ddt_bias, tokens, hv, BLOCK=64)
     return dqkv, da, db, dA_log.to(A_log.dtype), ddt_bias.to(dt_bias.dtype)
 
 
@@ -533,10 +556,9 @@ def gdn_recurrence_backward_triton(
     state: torch.Tensor,
     cu_seqlens: torch.Tensor,
     slots: torch.Tensor,
-    ckpt: torch.Tensor,
+    ckpt: GdnCheckpoints,
     dout: torch.Tensor,
     *,
-    interval: int,
     dnew_state: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, ...]:
     """Return ``(dq, dk, dv, dg, dbeta, dstate)`` of ``gdn_recurrence_with_checkpoints_triton``."""
@@ -544,14 +566,17 @@ def gdn_recurrence_backward_triton(
     cu32, slots64 = validate_recurrence_arguments(q, k, v, g, beta, state, cu_seqlens, slots)
     if dout.shape != v.shape or dout.device != v.device:
         raise ValueError("dout must match the output shape [T, HV, V]")
-    if dnew_state is not None and dnew_state.shape != state.shape:
+    if dnew_state is not None and (
+        dnew_state.shape != state.shape or dnew_state.device != state.device
+    ):
         raise ValueError("dnew_state must match the state bank")
     tokens, heads, dim = q.shape
     hv = v.shape[1]
-    if dim & (dim - 1):
-        raise ValueError("the Triton port needs a power-of-two head dim")
-    if ckpt.dim() != 5 or ckpt.shape[0] != slots64.numel():
-        raise ValueError("ckpt does not match the sequences")
+    if dim & (dim - 1) or dim < 16:
+        raise ValueError("the Triton port needs a power-of-two head dim of at least 16")
+    validate_checkpoints(ckpt, state, cu32)
+    interval = ckpt.interval
+    dout = dout.contiguous()
     dnew = (
         torch.zeros(state.shape, dtype=torch.float32, device=state.device)
         if dnew_state is None
@@ -576,7 +601,7 @@ def gdn_recurrence_backward_triton(
             g,
             beta,
             dout,
-            ckpt,
+            ckpt.states,
             dnew,
             cu32,
             slots64,
@@ -589,8 +614,8 @@ def gdn_recurrence_backward_triton(
             db_part,
             dstate,
             tokens,
-            ckpt.shape[1],
-            INTERVAL=int(interval),
+            ckpt.states.shape[1],
+            INTERVAL=interval,
             NV=nv,
             HEADS=heads,
             HV=hv,

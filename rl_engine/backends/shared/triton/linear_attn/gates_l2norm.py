@@ -5,9 +5,10 @@
 
 Same contract as ``rl_engine.backends.cuda.linear_attn.gates_l2norm`` (FP32 everywhere,
 ``softplus20`` with ``log1p(exp(x))``, ``beta = 1 / (1 + exp(-b))``, L2 with ``+ 1e-6`` inside
-the square root and a division). ``tl.sum`` has its own reduction tree and ``tl.exp`` /
-``libdevice.log1p`` may differ from CUDA in the last bit, so the bits are not equal to the CUDA
-path; the port is held to the FP32 golden and to its own row invariance.
+the square root and a division). The L2 norm folds in the declared order with explicit
+round-to-nearest operations, so ``q`` / ``k`` follow the specification bit for bit; ``tl.exp`` /
+``libdevice.log1p`` may differ from CUDA in the last bit, so ``g`` / ``beta`` are held to the FP32
+golden and to their own row invariance. ``head_dim`` must be a power of two here.
 """
 
 from __future__ import annotations
@@ -49,7 +50,20 @@ if _TRITON_AVAILABLE:
         base = t * ROW_STRIDE + tl.where(is_k, HEADS * HEAD_DIM, 0) + h * HEAD_DIM
         x = tl.load(QKV + base + offs).to(tl.float32)
         if NORMALIZE:
-            x = tl.math.div_rn(x, tl.sqrt_rn(tl.sum(x * x, axis=0) + 1e-6))
+            # lane j left-folds x[j]^2, x[j + 32]^2, ...; the xor butterfly 16, 8, 4, 2, 1 then
+            # adds the halves of the 32 partial sums (every 2-element sum is one addition)
+            lanes = tl.arange(0, 32)
+            part = tl.load(QKV + base + lanes).to(tl.float32)
+            acc = libdevice.mul_rn(part, part)
+            for j in tl.static_range(1, HEAD_DIM // 32):
+                part = tl.load(QKV + base + 32 * j + lanes).to(tl.float32)
+                acc = libdevice.add_rn(acc, libdevice.mul_rn(part, part))
+            s16 = tl.sum(tl.reshape(acc, [2, 16]), axis=0)
+            s8 = tl.sum(tl.reshape(s16, [2, 8]), axis=0)
+            s4 = tl.sum(tl.reshape(s8, [2, 4]), axis=0)
+            s2 = tl.sum(tl.reshape(s4, [2, 2]), axis=0)
+            total = tl.sum(s2, axis=0)
+            x = tl.math.div_rn(x, tl.sqrt_rn(libdevice.add_rn(total, 1e-6)))
         out = (t * HEADS + h) * HEAD_DIM + offs
         if is_k:
             tl.store(K_OUT + out, x)
@@ -86,6 +100,8 @@ def gdn_gates_l2norm_triton(
     """Return FP32 ``(q [T, H, K], k [T, H, K], g [T, HV], beta [T, HV])``."""
     if not _TRITON_AVAILABLE:
         raise RuntimeError("Triton is not available")
+    if not mixed_qkv.is_cuda:
+        raise ValueError("mixed_qkv must be a CUDA tensor")
     validate_gates_l2norm_arguments(mixed_qkv, a, b, A_log, dt_bias, num_k_heads, head_dim)
     if head_dim & (head_dim - 1):
         raise ValueError("the Triton port needs a power-of-two head_dim")

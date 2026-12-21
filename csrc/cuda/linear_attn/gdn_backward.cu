@@ -357,6 +357,9 @@ void gdn_conv_backward_cuda(
     if (tokens == 0) {
         return;
     }
+#if !defined(USE_ROCM)
+    const c10::cuda::CUDAGuard device_guard(x.device());
+#endif
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     dim3 block(kThreads);
     dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>((dim + kThreads - 1) / kThreads));
@@ -373,6 +376,9 @@ void gdn_conv_backward_cuda(
                         x.data_ptr<x_t>(), weight.data_ptr<w_t>(), has_bias ? bias->data_ptr<w_t>() : nullptr,
                         state.data_ptr<s_t>(), cu_seqlens.data_ptr<int>(), slots.data_ptr<int64_t>(),
                         dout.data_ptr<x_t>(), dacc.data_ptr<float>(), n_seq, dim, width, has_bias, silu);
+#if !defined(USE_ROCM)
+                    C10_CUDA_KERNEL_LAUNCH_CHECK();
+#endif
                 };
                 if (product_round == kProductBf16) {
                     run_dacc(std::integral_constant<int, kProductBf16>{});
@@ -385,14 +391,23 @@ void gdn_conv_backward_cuda(
                     weight.data_ptr<w_t>(), cu_seqlens.data_ptr<int>(), nullptr, dacc.data_ptr<float>(),
                     slots.data_ptr<int64_t>(), dnew_state_f32.data_ptr<float>(), dx.data_ptr<x_t>(),
                     n_seq, dim, width, state.size(0));
+#if !defined(USE_ROCM)
+                C10_CUDA_KERNEL_LAUNCH_CHECK();
+#endif
                 conv_dstate_kernel<s_t, w_t><<<grid_seq, block, 0, stream>>>(
                     weight.data_ptr<w_t>(), cu_seqlens.data_ptr<int>(), slots.data_ptr<int64_t>(),
                     dacc.data_ptr<float>(), dnew_state_f32.data_ptr<float>(), dstate.data_ptr<s_t>(),
                     dim, width);
+#if !defined(USE_ROCM)
+                C10_CUDA_KERNEL_LAUNCH_CHECK();
+#endif
                 conv_dweight_kernel<x_t, s_t, w_t><<<static_cast<unsigned>((dim + kThreads - 1) / kThreads), block, 0, stream>>>(
                     x.data_ptr<x_t>(), state.data_ptr<s_t>(), cu_seqlens.data_ptr<int>(),
                     slots.data_ptr<int64_t>(), dacc.data_ptr<float>(), dweight_f32.data_ptr<float>(),
                     dbias_f32.data_ptr<float>(), n_seq, tokens, dim, width);
+#if !defined(USE_ROCM)
+                C10_CUDA_KERNEL_LAUNCH_CHECK();
+#endif
             });
         });
     });
@@ -408,6 +423,9 @@ void gdn_gates_l2norm_backward_cuda(
     if (tokens == 0) {
         return;
     }
+#if !defined(USE_ROCM)
+    const c10::cuda::CUDAGuard device_guard(mixed_qkv.device());
+#endif
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     const int warps_per_block = 8;
     const int64_t rows = tokens * heads * 2;
@@ -418,6 +436,9 @@ void gdn_gates_l2norm_backward_cuda(
             mixed_qkv.data_ptr<x_t>(), dq.data_ptr<float>(), dk.data_ptr<float>(), dqkv.data_ptr<x_t>(),
             tokens, static_cast<int>(heads), static_cast<int>(head_dim), mixed_qkv.size(1),
             static_cast<float>(scale), normalize);
+#if !defined(USE_ROCM)
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+#endif
         const int64_t n = a.numel();
         AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, A_log.scalar_type(), "gdn_gates_bwd_p", [&] {
             using p_t = scalar_t;
@@ -425,6 +446,9 @@ void gdn_gates_l2norm_backward_cuda(
                 a.data_ptr<x_t>(), b.data_ptr<x_t>(), A_log.data_ptr<p_t>(), dt_bias.data_ptr<p_t>(),
                 dg.data_ptr<float>(), dbeta.data_ptr<float>(), da.data_ptr<x_t>(), db.data_ptr<x_t>(),
                 dA_rows.data_ptr<float>(), ddt_rows.data_ptr<float>(), n, static_cast<int>(a.size(1)));
+#if !defined(USE_ROCM)
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+#endif
         });
     });
 }

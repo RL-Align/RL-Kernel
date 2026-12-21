@@ -18,13 +18,8 @@ import torch
 
 from rl_engine.backends.cuda.linear_attn.recurrence import gdn_recurrence_cuda
 from rl_engine.backends.extension import _C, _EXT_AVAILABLE
-
-try:
-    from rl_engine.backends.shared.triton.linear_attn.recurrence import gdn_recurrence_triton
-
-    _HAS_TRITON = True
-except ImportError:  # pragma: no cover - Triton is optional
-    _HAS_TRITON = False
+from rl_engine.backends.shared.triton.linear_attn.recurrence import _TRITON_AVAILABLE as _HAS_TRITON
+from rl_engine.backends.shared.triton.linear_attn.recurrence import gdn_recurrence_triton
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
@@ -257,6 +252,22 @@ def test_invalid_calls_are_rejected(family):
         _rec(family, q, k, v, g.bfloat16(), beta, state, cu, slots)
     with pytest.raises(ValueError):
         _rec(family, q, k, v, g, beta, state.half(), cu, slots)
+
+
+def test_zero_heads_are_rejected_before_the_modulo(family):
+    q, k, v, g, beta, state, cu, slots = _make([4], slots=[1])
+    with pytest.raises(ValueError, match="positive"):
+        _rec(family, q[:, :0], k[:, :0], v, g, beta, state, cu, slots)
+
+
+def test_triton_rejects_a_head_dim_below_its_row_block():
+    reason = _family_skip("triton")
+    if reason:
+        pytest.skip(reason)
+    q, k, v, g, beta, state, cu, slots = _make([4], slots=[1])
+    q8, k8, v8 = (t[..., :8].contiguous() for t in (q, k, v))
+    with pytest.raises(ValueError, match="at least 16"):
+        gdn_recurrence_triton(q8, k8, v8, g, beta, state[..., :8, :8].contiguous(), cu, slots)
 
 
 def test_l1_size_runs_split_invariant_and_reports_time_and_memory(family):

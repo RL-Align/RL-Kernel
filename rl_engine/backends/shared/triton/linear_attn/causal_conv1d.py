@@ -17,12 +17,16 @@ import torch
 try:
     import triton
     import triton.language as tl
+    from triton.language.extra import libdevice
 
     _TRITON_AVAILABLE = True
 except ImportError:  # pragma: no cover - Triton is optional
     _TRITON_AVAILABLE = False
 
-from rl_engine.backends.cuda.linear_attn.causal_conv1d import prepare_packed_arguments
+from rl_engine.backends.cuda.linear_attn.causal_conv1d import (
+    prepare_packed_arguments,
+    validate_conv_bias,
+)
 
 CAUSAL_CONV1D_BACKEND_ID = "rlkernel.gdn_causal_conv1d.triton.v1"
 
@@ -54,7 +58,7 @@ if _TRITON_AVAILABLE:
         cache_dtype = STATE.dtype.element_ty
         acc = tl.zeros([BLOCK], dtype=tl.float32)
         if HAS_BIAS:
-            acc = acc + tl.load(BIAS + offs, mask=mask, other=0.0).to(tl.float32)
+            acc = libdevice.add_rn(acc, tl.load(BIAS + offs, mask=mask, other=0.0).to(tl.float32))
         for k in tl.static_range(WIDTH):
             v = pos + k
             from_state = v < tail
@@ -68,12 +72,13 @@ if _TRITON_AVAILABLE:
             ).to(cache_dtype)
             win = tl.where(from_state, cached, token).to(tl.float32)
             wk = tl.load(W + offs * WIDTH + k, mask=mask, other=0.0).to(tl.float32)
-            prod = win * wk
+            # explicit rounding: Triton would otherwise fuse the FP32 product into an FMA
+            prod = libdevice.mul_rn(win, wk)
             if PRODUCT == 1:
                 prod = prod.to(tl.bfloat16).to(tl.float32)
             elif PRODUCT == 2:
                 prod = prod.to(tl.float16).to(tl.float32)
-            acc = acc + prod
+            acc = libdevice.add_rn(acc, prod)
         if SILU:
             acc = tl.math.div_rn(acc, 1.0 + tl.exp(-acc))
         tl.store(OUT + t * DIM + offs, acc.to(OUT.dtype.element_ty), mask=mask)
@@ -129,8 +134,9 @@ def causal_conv1d_packed_triton(
     if activation not in (None, "silu", "swish"):
         raise ValueError(f"activation must be None, 'silu' or 'swish', got {activation!r}")
     cu32, slots64 = prepare_packed_arguments(x, weight, state, cu_seqlens, slots)
-    if bias is not None and (bias.shape != (weight.shape[0],) or bias.dtype != weight.dtype):
-        raise ValueError("bias must be [C] with the weight dtype")
+    validate_conv_bias(bias, weight, x)
+    if bias is not None:
+        bias = bias.contiguous()  # the kernel reads it as a plain [C] vector
     tokens, dim = x.shape
     width = weight.shape[1]
     lengths = cu32[1:] - cu32[:-1]

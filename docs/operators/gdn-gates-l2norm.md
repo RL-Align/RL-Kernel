@@ -29,8 +29,14 @@ math), and one warp owns one row, so a row's bits do not depend on the batch or 
 
 The reduction tree differs from the CPU reference (`R32`, 32-wide chunks summed by PyTorch), so the
 bits differ from it; the test reports how often. The Triton port
-(`backends/shared/triton/linear_attn/gates_l2norm.py`) implements the same contract, uses `tl.sum`
-and libdevice functions, and is held to the FP32 golden and its own invariances, not to CUDA bits.
+(`backends/shared/triton/linear_attn/gates_l2norm.py`) implements the same contract. Its L2 norm uses the
+declared fold with explicit round-to-nearest operations, so `q` and `k` equal the specification bit for
+bit; `exp` and `log1p` of the gates may differ in the last bit, so `g` and `beta` are held to the FP32
+golden and their own invariances, not to CUDA bits. The Triton port needs a power-of-two `head_dim`;
+the CUDA kernel takes any multiple of 32.
+
+The difference from the native pinned-vLLM gate and L2 providers is not measured yet; the comparison above
+is against the CPU reference.
 
 ## Validation
 

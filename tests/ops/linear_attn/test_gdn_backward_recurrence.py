@@ -77,7 +77,7 @@ def _grads(args, interval):
         q, k, v, g, beta, state, cu, slots, interval=interval, out_fp32=True
     )
     return gdn_recurrence_backward_cuda(
-        q, k, v, g, beta, state, cu, slots, ckpt, dout, interval=interval, dnew_state=dnew
+        q, k, v, g, beta, state, cu, slots, ckpt, dout, dnew_state=dnew
     )
 
 
@@ -197,10 +197,39 @@ def test_l1_size_backward_runs_and_reports_time_and_memory():
     before = torch.cuda.memory_allocated()
     t0 = time.perf_counter()
     grads = gdn_recurrence_backward_cuda(
-        q, k, v, g, beta, state, cu, slots, ckpt, dout, interval=16, dnew_state=dnew
+        q, k, v, g, beta, state, cu, slots, ckpt, dout, dnew_state=dnew
     )
     torch.cuda.synchronize()
     ms = (time.perf_counter() - t0) * 1e3
     extra = (torch.cuda.max_memory_allocated() - before) / 2**20
     print(f"[rec-bwd-l1] {ms:.0f} ms for {n} tokens x 48 heads, extra memory {extra:.0f} MiB")
     assert all(torch.isfinite(x.float()).all() for x in grads)
+
+
+def test_backward_fails_closed_on_checkpoints_of_another_call():
+    args = _make([40, 7], slots=[1, 2], state_dtype=torch.bfloat16)
+    q, k, v, g, beta, state, cu, slots, dout, dnew = args
+    _, _, ckpt = gdn_recurrence_with_checkpoints_cuda(
+        q, k, v, g, beta, state, cu, slots, interval=16
+    )
+
+    def backward(bad):
+        return gdn_recurrence_backward_cuda(
+            q, k, v, g, beta, state, cu, slots, bad, dout, dnew_state=dnew
+        )
+
+    for bad in (
+        ckpt._replace(interval=8),  # needs more chunks than were saved
+        ckpt._replace(states=ckpt.states[:, :-1].contiguous()),
+        ckpt._replace(states=ckpt.states.float()),
+        ckpt._replace(states=ckpt.states[:1].contiguous()),
+        ckpt.states,  # a bare tensor carries no interval
+    ):
+        with pytest.raises(ValueError, match="ckpt"):
+            backward(bad)
+    # the binding checks the shape on its own
+    with pytest.raises(RuntimeError, match="ckpt"):
+        _C.gdn_recurrence_backward(
+            q, k, v.float(), g, beta, dout.float(), ckpt.states, dnew,
+            _cu(40, 7).to(DEV), slots, 8,
+        )  # fmt: skip

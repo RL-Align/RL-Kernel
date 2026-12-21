@@ -22,7 +22,10 @@ try:
 except ImportError:  # pragma: no cover - Triton is optional
     _TRITON_AVAILABLE = False
 
-from rl_engine.backends.cuda.linear_attn.recurrence import validate_recurrence_arguments
+from rl_engine.backends.cuda.linear_attn.recurrence import (
+    GdnCheckpoints,
+    validate_recurrence_arguments,
+)
 
 RECURRENCE_BACKEND_ID = "rlkernel.gdn_recurrence_token_serial.triton.v1"
 
@@ -90,8 +93,8 @@ def _forward(q, k, v, g, beta, state, cu_seqlens, slots, out_fp32, interval):
     cu32, slots64 = validate_recurrence_arguments(q, k, v, g, beta, state, cu_seqlens, slots)
     tokens, heads, dim = q.shape
     hv = v.shape[1]
-    if dim & (dim - 1):
-        raise ValueError("the Triton port needs a power-of-two head dim")
+    if dim & (dim - 1) or dim < 16:  # the kernel tiles the value rows in unmasked blocks of 16
+        raise ValueError("the Triton port needs a power-of-two head dim of at least 16")
     out = torch.empty(v.shape, dtype=torch.float32 if out_fp32 else v.dtype, device=v.device)
     new_state = state.clone()
     nchunks = 0
@@ -157,11 +160,11 @@ def gdn_recurrence_with_checkpoints_triton(
     *,
     interval: int,
     out_fp32: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Like ``gdn_recurrence_triton``; also return ``ckpt [N, ceil(max_len / interval), HV, V, K]``.
-
-    ``ckpt[n, j]`` is the state of sequence ``n`` before its token ``j * interval``.
-    """
+) -> tuple[torch.Tensor, torch.Tensor, GdnCheckpoints]:
+    """Like ``gdn_recurrence_triton``; also return the ``GdnCheckpoints`` for the backward."""
     if interval <= 0:
         raise ValueError("interval must be positive")
-    return _forward(q, k, v, g, beta, state, cu_seqlens, slots, out_fp32, int(interval))
+    out, new_state, states = _forward(
+        q, k, v, g, beta, state, cu_seqlens, slots, out_fp32, int(interval)
+    )
+    return out, new_state, GdnCheckpoints(states, int(interval))

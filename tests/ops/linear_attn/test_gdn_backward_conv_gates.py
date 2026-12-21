@@ -240,3 +240,25 @@ def test_gates_backward_is_reproducible_and_row_invariant():
         )  # fmt: skip
         # per-token gradients are row-invariant; dA_log / ddt_bias fold over the tokens of the call
         assert all(_same(p, f[lo:hi]) for p, f in zip(part[:3], full[:3])), (lo, hi)
+
+
+def test_backward_rejects_host_tensors_and_honours_a_strided_bias():
+    x, weight, bias, state, cu, slots, dout, dnew = _conv_inputs([5, 9], [1, 2], torch.bfloat16)
+    conv = lambda **kw: gdn_conv_backward_cuda(  # noqa: E731
+        x, weight, state, cu, slots, kw.pop("dout", dout), **{"bias": bias, **kw}
+    )
+    want = conv()
+    got = conv(bias=torch.stack([bias, -bias], dim=1)[:, 0])
+    assert all(_same(a, b) for a, b in zip(got, want, strict=True))
+    for kwargs in ({"bias": bias.cpu()}, {"dout": dout.cpu()}, {"dnew_state": dnew.cpu()}):
+        with pytest.raises(ValueError):
+            conv(**kwargs)
+    with pytest.raises(RuntimeError, match="expected x"):  # the binding checks shapes itself
+        _C.gdn_conv_backward(
+            x, weight[:-1].contiguous(), None, state, cu.to(DEV), slots, dout, None, True
+        )
+    args = _gate_inputs(4, torch.bfloat16)
+    with pytest.raises(ValueError, match="dq"):
+        gdn_gates_l2norm_backward_cuda(
+            *args[:5], args[5].cpu(), *args[6:], num_k_heads=H, head_dim=K, scale=SCALE
+        )

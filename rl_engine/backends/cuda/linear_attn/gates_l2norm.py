@@ -37,6 +37,8 @@ def validate_gates_l2norm_arguments(
     if mixed_qkv.ndim != 2 or a.ndim != 2 or a.shape != b.shape or a.shape[0] != mixed_qkv.shape[0]:
         raise ValueError("expected mixed_qkv [T, W] and a / b [T, HV]")
     hv = a.shape[1]
+    if num_k_heads <= 0 or hv <= 0 or head_dim <= 0:
+        raise ValueError("num_k_heads, HV and head_dim must be positive")
     if hv % num_k_heads or head_dim % 32:
         raise ValueError("HV must be a multiple of the q/k heads and head_dim a multiple of 32")
     if mixed_qkv.shape[1] != 2 * num_k_heads * head_dim + hv * head_dim:
@@ -54,6 +56,8 @@ def validate_gates_l2norm_arguments(
             raise ValueError(f"{name} must be [HV] FP32, BF16 or FP16")
     if A_log.dtype != dt_bias.dtype:
         raise ValueError("A_log and dt_bias must have one dtype")
+    if dt_bias.device != A_log.device:
+        raise ValueError("dt_bias must be on the device of A_log")
     for name, tensor in (("mixed_qkv", mixed_qkv), ("a", a), ("b", b)):
         if tensor.device != A_log.device or not tensor.is_contiguous():
             raise ValueError(f"{name} must be contiguous on the device of A_log")

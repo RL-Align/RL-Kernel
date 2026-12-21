@@ -68,6 +68,14 @@ def prepare_packed_arguments(
     )
 
 
+def validate_conv_bias(bias: torch.Tensor | None, weight: torch.Tensor, x: torch.Tensor) -> None:
+    """A given ``bias`` must be ``[C]`` in the weight dtype on ``x.device``."""
+    if bias is None:
+        return
+    if bias.shape != (weight.shape[0],) or bias.dtype != weight.dtype or bias.device != x.device:
+        raise ValueError("bias must be [C] with the weight dtype on the input device")
+
+
 def causal_conv1d_packed_cuda(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -86,8 +94,7 @@ def causal_conv1d_packed_cuda(
     if not x.is_cuda:
         raise ValueError("x must be a CUDA tensor")
     cu32, slots64 = prepare_packed_arguments(x, weight, state, cu_seqlens, slots)
-    if bias is not None and (bias.shape != (weight.shape[0],) or bias.dtype != weight.dtype):
-        raise ValueError("bias must be [C] with the weight dtype")
+    validate_conv_bias(bias, weight, x)
     out, new_state = _C.causal_conv1d_packed_forward(
         x,
         weight,
