@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-from collections import Counter
 import copy
+import gzip
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
+from collections import Counter
+from pathlib import Path
 
 import pytest
 import torch
@@ -79,41 +80,37 @@ def test_folding_rounds_before_multiply():
     assert (scale * 1.5).bfloat16().item() != (q.folded_weight(offset) * 1.5).item()
 
 
-def _make_valid_exec_case(
-    family, op, shape, direction, profile, *, status="passed", pending=None, gap=None
-):
-    case = q.Audit(family).case(op, shape, direction, profile)
-    gating = [
-        "execution_ok",
-        "accuracy_vs_fp64",
-        "repeatability",
-        "batch_invariance",
-        "model_semantics_match",
-    ]
-    if pending:
-        gating.remove("model_semantics_match")
-    expected_dtypes = q.EXPECTED_OUTPUT_DTYPES.get(
-        (family, op, profile, direction), {"out": "torch.bfloat16"}
-    )
-    case.update(
-        status=status,
-        accuracy_vs_fp64={
-            k: {"within_tolerance": True, "relative_l2": 0.0, "output_dtype": dt}
-            for k, dt in expected_dtypes.items()
-        },
-        repeatability=True,
-        batch_invariance={k: status == "passed" for k in expected_dtypes},
-        model_semantics_match=None if pending else True,
-        gating_properties=gating,
-        pending_properties=pending or {},
-        actual_kernel_launch=["dummy_kernel"],
-        latency={"strict_ms": 1.0, "native_ms": 1.0, "ratio": 1.0},
-        gap_details=gap,
-    )
-    return case
+REPORT = Path(__file__).resolve().parents[3] / "reports/experiments/qwen4/qw4-08-h200.json.gz"
 
 
-def test_verdict_requires_evidence(monkeypatch):
+@pytest.fixture(scope="module")
+def hopper_report():
+    with gzip.open(REPORT, "rt") as f:
+        return json.load(f)
+
+
+def test_documented_timings_match_report(hopper_report):
+    guide = REPORT.parents[3] / "docs/operators/qwen4-reuse-qualification.md"
+    table = guide.read_text().split("### Representative H200 timings", 1)[1]
+    table = table.split("## Reproduce on Hopper", 1)[0]
+    cases = hopper_report["cases"]
+    seen = set()
+    for line in table.splitlines():
+        if not line.startswith("| ") or not line[2].isdigit():
+            continue
+        index, _, strict, native, ratio = (v.strip() for v in line.strip("|").split("|"))
+        i = int(index)
+        assert i not in seen
+        seen.add(i)
+        timing = cases[i]["latency"]
+        assert strict == f"{timing['strict_ms']:.3f}"
+        assert native == f"{timing['native_ms']:.3f}"
+        assert ratio == f"{timing['ratio']:.2f}×"
+    assert len(seen) == 27
+    assert {cases[i]["family"] for i in seen} == {case["family"] for case in cases}
+
+
+def test_verdict_requires_evidence(monkeypatch, hopper_report):
     case = q.Audit("attention").case("control", {"D": 128}, "forward", "BF16")
     with pytest.raises(AssertionError):
         q.validate_case(case)
@@ -135,59 +132,25 @@ def test_verdict_requires_evidence(monkeypatch):
     assert empty_gate["missing_case_count"] == len(q.expected_case_keys()) == 1250
     assert empty_gate["releasable_entry_count"] == 0
 
-    passed_case = _make_valid_exec_case(
-        "gemm",
-        "rlkernel.det_gemm.cublaslt_nosplitk.v1",
-        {"M": 512, "N": 64, "K": 2048},
-        "dW",
-        "BF16 linear",
+    # Exercise independent projection verdicts and a missing binding with its direct control.
+    subset = [
+        c
+        for c in hopper_report["cases"]
+        if (
+            c["operator"] == "rlkernel.det_gemm.cublaslt_nosplitk.v1"
+            and c["direction"] == "dW"
+            and (c["shape"]["K"], c["shape"]["N"]) in {(2048, 64), (8192, 4)}
+        )
+        or (
+            c["family"] == "gemm"
+            and c["operator"]
+            in {"DetGemmOp", "rl_engine.ops.gemm.canonical_linear:canonical_linear_fp32"}
+        )
+        or c["profile"] == "QSA blocks"
+    ]
+    gate = q.evaluate_release_gate(
+        list(reversed(subset)), expected_keys={q.case_key(c) for c in subset}
     )
-    gap_case = _make_valid_exec_case(
-        "gemm",
-        "rlkernel.det_gemm.cublaslt_nosplitk.v1",
-        {"M": 512, "N": 4, "K": 8192},
-        "dW",
-        "BF16 linear",
-        status="qualified_with_gap",
-        gap={
-            "property": "batch_invariance",
-            "expected": "raw_bytes_equal",
-            "observed": {"out": 0.00390625},
-            "reproducer": "append zero-grad row",
-        },
-    )
-    missing_case = q.Audit("gemm").case(
-        "rl_engine.ops.gemm.canonical_linear:canonical_linear_fp32",
-        {"M": 16, "N": 9216, "K": 2048},
-        "forward",
-        "logical-key CUDA session",
-    )
-    missing_case.update(
-        status="missing_binding",
-        execution_ok=False,
-        model_semantics_match=False,
-        gating_properties=["binding_present", "passing_control"],
-        rejection={
-            "exception_type": "AttributeError",
-            "message": "missing",
-            "passing_control": {"M": 16, "N": 9216, "K": 2048},
-        },
-    )
-    pending_case = _make_valid_exec_case(
-        "stable_topk",
-        "StableTopkCudaOp",
-        {"T": 3, "cols": 4096, "top_k": 512},
-        "forward",
-        "QSA blocks",
-        pending={"model_semantics_match": "QW4-23"},
-    )
-    pending_case["isolated_row"] = {
-        "index": 1,
-        "byte_equal": True,
-        "outputs": {"out": {"elements": 512, "differing": 0, "byte_equal": True}},
-    }
-    subset = [passed_case, gap_case, missing_case, pending_case]
-    gate = q.evaluate_release_gate(subset, expected_keys={q.case_key(c) for c in subset})
     assert gate["collection_complete"] is True
     assert gate["all_entries_releasable"] is False
     assert gate["missing_binding_blocks_release"] is True
@@ -199,25 +162,14 @@ def test_verdict_requires_evidence(monkeypatch):
             "direction": "forward",
         }
     ]
-    assert gate["pending_semantics_entries"] == [
-        {
-            "family": "stable_topk",
-            "operator": "StableTopkCudaOp",
-            "profile": "QSA blocks",
-            "direction": "forward",
-            "pending_properties": {"model_semantics_match": "QW4-23"},
-        }
-    ]
+    assert gate["pending_semantics_entries"] == []
     by_key = {(e["operator"], e["profile"], e["direction"]): e for e in gate["entries"]}
     lt_dw = by_key["rlkernel.det_gemm.cublaslt_nosplitk.v1", "BF16 linear", "dW"]
     assert lt_dw["releasable"] is False
     assert lt_dw["blocking_reasons"] == ["qualified_with_gap"]
     assert lt_dw["releasable_shapes"] == ["2048->64"]
     assert lt_dw["blocked_shapes"] == {"8192->4": ["qualified_with_gap"]}
-    assert by_key["StableTopkCudaOp", "QSA blocks", "forward"]["releasable"] is False
-    assert by_key["StableTopkCudaOp", "QSA blocks", "forward"]["blocking_reasons"] == [
-        "pending_model_semantics"
-    ]
+    assert by_key["StableTopkCudaOp", "QSA blocks", "forward"]["releasable"] is True
 
     # Measurable failures in Audit.measure must record qualified_with_gap instead of aborting.
     monkeypatch.setattr(q, "_launches", lambda fn: ["mock_kernel"])
@@ -226,15 +178,15 @@ def test_verdict_requires_evidence(monkeypatch):
 
     audit_acc = q.Audit("gemm")
     acc_case = audit_acc.measure(
-        "mock_op",
+        "DetGemmOp",
         {"M": 1, "N": 4, "K": 4},
         "forward",
-        "BF16 linear",
+        "BF16 linear passing control",
         lambda: one,
         lambda: one,
         torch.full((1, 4), 2.0, dtype=torch.float64),
         lambda: one,
-        tolerance=0.01,
+        tolerance=0.012,
     )
     assert len(audit_acc.cases) == 1 and acc_case["status"] == "qualified_with_gap"
     assert acc_case["gap_details"]["property"] == "accuracy_vs_fp64"
@@ -248,10 +200,10 @@ def test_verdict_requires_evidence(monkeypatch):
 
     audit_rep = q.Audit("gemm")
     rep_case = audit_rep.measure(
-        "mock_op",
+        "DetGemmOp",
         {"M": 1, "N": 4, "K": 4},
         "forward",
-        "BF16 linear",
+        "BF16 linear passing control",
         drifting,
         lambda: one,
         one.double(),
@@ -264,10 +216,10 @@ def test_verdict_requires_evidence(monkeypatch):
 
     audit_bi = q.Audit("gemm")
     bi_case = audit_bi.measure(
-        "mock_op",
+        "DetGemmOp",
         {"M": 1, "N": 4, "K": 4},
         "forward",
-        "BF16 linear",
+        "BF16 linear passing control",
         lambda: one,
         lambda: one,
         one.double(),
@@ -316,12 +268,12 @@ def test_verdict_requires_evidence(monkeypatch):
     assert ok_fp64["within_tolerance"] is True
 
     # Singleton batch dtype drift (same numeric value, BF16 vs FP32) must fail bitwise check.
-    audit_dt = q.Audit("logprob")
+    audit_dt = q.Audit("lm_head")
     dt_case = audit_dt.measure(
-        "mock_op",
+        "SM90LMHeadOp",
         {"T": 1, "V": 4, "H": 4},
         "dX",
-        "selected labels",
+        "untied BF16",
         lambda: one,
         lambda: one,
         one.double(),
@@ -339,11 +291,11 @@ def test_verdict_requires_evidence(monkeypatch):
     q.validate_case(dt_case)
 
 
-def test_hopper_report_status_counts():
-    artifact = Path(__file__).resolve().parents[3] / (
-        "docs/validation/qwen4-qw4-08-reuse-qualification-hopper.json"
-    )
-    report = json.loads(artifact.read_text())
+def test_hopper_report_status_counts(hopper_report):
+    report = hopper_report
+    assert report["schema_version"] == 2
+    assert len(report["source_revision"]) == len(report["kernel_base"]) == 40
+    assert len(report["extension_sha256"]) == 64
     counts = Counter(case["status"] for case in report["cases"])
     assert report["status_counts"] == counts
     assert set(counts) == set(q.STATUSES)
@@ -358,9 +310,7 @@ def test_hopper_report_status_counts():
         ("rl_engine.ops.gemm.canonical_linear:canonical_linear_fp32", "forward"),
         ("rl_engine.ops.embedding.canonical_lm_head:canonical_cuda_lm_head_fp32", "backward"),
     }
-    assert {
-        (e["operator"], e["profile"], e["direction"]) for e in gate["pending_semantics_entries"]
-    } == {("StableTopkCudaOp", "QSA blocks", "forward")}
+    assert gate["pending_semantics_entries"] == []
     assert len(report["projection_map"]) == len(q.PROJECTION_MAP)
     for case in report["cases"]:
         q.validate_case(case)
@@ -429,11 +379,11 @@ def test_hopper_report_status_counts():
         "invalid_case_evidence",
     }
 
-    # Adversarial gate check 3: clearing QSA pending_properties with model_semantics_match=None.
+    # Adversarial gate check 3: missing QSA producer confirmation must block.
     tampered_qsa = copy.deepcopy(report["cases"])
     for c in tampered_qsa:
         if c["family"] == "stable_topk" and c["profile"] == "QSA blocks":
-            c["pending_properties"] = {}
+            c["model_semantics_match"] = None
     qsa_gate = q.evaluate_release_gate(tampered_qsa)
     assert qsa_gate["collection_complete"] is False
     assert qsa_gate["invalid_case_count"] == 6
@@ -545,7 +495,10 @@ def test_hopper_report_status_counts():
     emb_fwd["accuracy_vs_fp64"]["out"]["output_dtype"] = "torch.float32"
     emb_gate = q.evaluate_release_gate(tampered_emb)
     assert emb_gate["collection_complete"] is False
-    assert emb_gate["invalid_case_count"] == 1
+    # The invalid-ID rejection also loses its only valid positive control.
+    assert emb_gate["invalid_case_count"] == 2
+    rejected = next(e for e in emb_gate["entries"] if e["profile"] == "invalid token ID")
+    assert "missing_passing_control" in rejected["blocking_reasons"]
     emb_entry = next(
         e
         for e in emb_gate["entries"]
@@ -574,6 +527,174 @@ def test_hopper_report_status_counts():
     )
     assert se_entry["releasable"] is False
     assert "inconsistent_status" in se_entry["blocking_reasons"]
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        lambda c: c["accuracy_vs_fp64"]["out"].update(relative_l2=1.0),
+        lambda c: c["accuracy_vs_fp64"]["out"].update(relative_l2_limit=2.0, relative_l2=1.0),
+        lambda c: c["accuracy_vs_fp64"]["out"].update(relative_l2=float("nan")),
+        lambda c: c["accuracy_vs_fp64"]["out"].pop("relative_l2"),
+        lambda c: c["isolated_row"]["outputs"]["out"].pop("byte_equal"),
+        lambda c: c["isolated_row"]["outputs"]["out"].update(actual_dtype="torch.float32"),
+        lambda c: c.pop("reported_backend_id"),
+        lambda c: c.update(reported_backend_id="unrelated"),
+        lambda c: c.update(actual_kernel_launch=[]),
+        lambda c: c["gating_properties"].remove("accuracy_vs_fp64"),
+        lambda c: c["gating_properties"].append("unknown_gate"),
+        lambda c: c["latency"].update(ratio=float("inf")),
+    ],
+    ids=[
+        "above-limit",
+        "rewritten-limit",
+        "nan",
+        "missing-error",
+        "missing-byte-flag",
+        "dtype",
+        "missing-backend",
+        "wrong-backend",
+        "no-launch",
+        "removed-gate",
+        "extra-gate",
+        "ratio",
+    ],
+)
+def test_release_gate_rechecks_passed_measurements(hopper_report, edit):
+    original = next(
+        c
+        for c in hopper_report["cases"]
+        if c["family"] == "gemm" and c["profile"] == "BF16 linear" and c["direction"] == "forward"
+    )
+    case = copy.deepcopy(original)
+    keys = {q.case_key(case)}
+    assert q.evaluate_release_gate([case], expected_keys=keys)["all_entries_releasable"]
+    edit(case)
+    result = q.evaluate_release_gate([case], expected_keys=keys)
+    assert result["invalid_case_count"] == 1
+    assert not result["collection_complete"]
+    assert not result["entries"][0]["releasable"]
+    assert not result["entries"][0]["releasable_shapes"]
+
+
+@pytest.mark.parametrize(
+    "field, edit",
+    [
+        ("grouped_semantics_controls", lambda c: c["grouped_semantics_controls"].clear()),
+        (
+            "grouped_semantics_controls",
+            lambda c: c["grouped_semantics_controls"]["per_stream_vs_model_ref"].update(
+                byte_equal=False
+            ),
+        ),
+        (
+            "grouped_semantics_controls",
+            lambda c: c["grouped_semantics_controls"].pop("flat_8192_norm_error"),
+        ),
+        ("duplicate_id_permutation", lambda c: c["duplicate_id_permutation"].clear()),
+        ("singleton_batches", lambda c: c["singleton_batches"]["seeded"].update({"16": None})),
+        ("unfused_p5_diff", lambda c: c["unfused_p5_diff"].update(differing=1)),
+        ("qsa_producer", lambda c: c["qsa_producer"]["ordered_ids"].reverse()),
+    ],
+)
+def test_missing_or_contradictory_controls(hopper_report, field, edit):
+    case = copy.deepcopy(
+        next(c for c in hopper_report["cases"] if field in c and c["status"] == "passed")
+    )
+    edit(case)
+    result = q.evaluate_release_gate([case], expected_keys={q.case_key(case)})
+    assert not result["collection_complete"] and not result["entries"][0]["releasable"]
+
+
+def test_rejection_cannot_approve_unsupported_geometry(hopper_report):
+    cases = hopper_report["cases"]
+    for c in cases:
+        if c["execution_ok"]:
+            continue
+        changed = copy.deepcopy(c)
+        if c["status"] == "passed":
+            changed["rejection"]["passing_control"] = {"T": 100000}
+        else:
+            changed.update(status="passed", model_semantics_match=True)
+        with pytest.raises(AssertionError):
+            q.validate_case(changed)
+    index = next(
+        i
+        for i, c in enumerate(cases)
+        if c["operator"] == "build_plan_cuda" and c["shape"]["top_k"] == 8
+    )
+    rows = list(cases)
+    rows[index] = dict(rows[index], status="passed", model_semantics_match=True)
+    result = q.evaluate_release_gate(rows)
+    assert not result["collection_complete"]
+    assert (
+        result["releasable_entry_count"] == hopper_report["release_gate"]["releasable_entry_count"]
+    )
+    assert not next(e for e in result["entries"] if e["profile"] == "Qwen4")["releasable"]
+
+
+def test_gate_checks_gap_evidence_and_control_identity(hopper_report):
+    cases = hopper_report["cases"]
+    gap = copy.deepcopy(
+        next(c for c in cases if c["family"] == "gemm" and c["status"] == "qualified_with_gap")
+    )
+    gap["accuracy_vs_fp64"]["out"].pop("output_dtype")
+    assert (
+        q.evaluate_release_gate([gap], expected_keys={q.case_key(gap)})["invalid_case_count"] == 1
+    )
+    rejection = copy.deepcopy(next(c for c in cases if c["status"] == "missing_binding"))
+    rejection["rejection"]["message"] = "unrelated binding"
+    with pytest.raises(AssertionError):
+        q.validate_case(rejection)
+    invalid_id = next(c for c in cases if c["profile"] == "invalid token ID")
+    alone = q.evaluate_release_gate([invalid_id], expected_keys={q.case_key(invalid_id)})
+    assert alone["entries"][0]["blocking_reasons"] == ["missing_passing_control"]
+
+
+def test_router_tie_order_and_pending_semantics(hopper_report):
+    cases = hopper_report["cases"]
+    router = copy.deepcopy(next(c for c in cases if c["profile"] == "MoE router"))
+    assert router["moe_tie_ids"] == list(range(255, 247, -1))
+    router.update(status="passed", model_semantics_match=True, gap_details=None)
+    unexpected = q.evaluate_release_gate([router], expected_keys={q.case_key(router)})
+    assert unexpected["invalid_cases"] == [{"index": 0, "reason": "MoE tie order"}]
+    assert not unexpected["entries"][0]["releasable"]
+
+    qsa = copy.deepcopy(next(c for c in cases if c["profile"] == "QSA blocks"))
+    qsa["pending_properties"] = {"ordered_replay": "follow-up"}
+    pending = q.evaluate_release_gate([qsa], expected_keys={q.case_key(qsa)})
+    assert pending["collection_complete"] and not pending["all_entries_releasable"]
+    assert pending["entries"][0]["blocking_reasons"] == ["pending_model_semantics"]
+
+
+def test_bad_report_shape_fails_closed(hopper_report):
+    case = hopper_report["cases"][0]
+    for malformed in (None, [], dict(case, shape={"T": []}), dict(case, status={})):
+        result = q.evaluate_release_gate([malformed], expected_keys={q.case_key(case)})
+        assert not result["collection_complete"] and not result["all_entries_releasable"]
+        assert result["invalid_cases"][0]["index"] == 0
+
+
+def test_source_provenance_and_compressed_output(tmp_path, monkeypatch):
+    from benchmarks.models.qwen4 import benchmark_reuse_qualification as bench
+
+    monkeypatch.setattr(
+        bench, "_git", lambda *args: "b" * 40 if args[0] == "rev-parse" else " M code"
+    )
+    assert bench._source_info()["kernel_base"] is None
+    out = tmp_path / "results" / "report.json.gz"
+    monkeypatch.setattr(bench, "report", lambda: {"release_gate": {"collection_complete": True}})
+    monkeypatch.setattr(sys, "argv", ["bench", "--out", str(out), "--kernel-base", "a" * 40])
+    bench.main()
+    first = out.read_bytes()
+    data = json.loads(gzip.decompress(first))
+    assert data["source_revision"] == "b" * 40 and data["source_dirty"] is True
+    assert data["kernel_base"] == "a" * 40
+    bench.main()
+    assert first == out.read_bytes()
+    monkeypatch.setattr(bench, "_git", lambda *args: None)
+    assert bench._source_info()["source_revision"] is None
+    assert bench._source_info()["source_dirty"] is None
 
 
 def test_benchmark_cli_exit_code(tmp_path, monkeypatch):
@@ -826,10 +947,13 @@ def test_hopper_family(family, monkeypatch):
         assert len(qsa_cases) == 6
         assert all(
             c["status"] == "passed"
-            and c["model_semantics_match"] is None
-            and c["pending_properties"] == {"model_semantics_match": "QW4-23"}
+            and c["model_semantics_match"] is True
+            and not c["pending_properties"]
+            and c["qsa_producer"]["matches_stable_topk"] is True
             for c in qsa_cases
         )
+        cutoff = next(c for c in qsa_cases if c["shape"]["cols"] == 513)
+        assert cutoff["qsa_producer"]["ordered_ids"] == list(range(512, 0, -1))
     if family == "route_plan":
         assert [c["shape"]["top_k"] for c in cases if not c["execution_ok"]] == [8]
     if family == "attention":

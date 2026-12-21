@@ -1,25 +1,27 @@
 # Qwen4-35B-A3B reuse qualification on Hopper
 
-QW4-08 exercises ten existing CUDA operator families on one NVIDIA H100 NVL (SM90, 132 SMs).
-The run used kernel base `93384d0f`, driver 580.105.08, PyTorch 2.14.0+cu130 and CUDA 13.0.
-The geometry follows model revision `849378c8db0d4537b7c6731738147378729d8920`, Transformers
-`qwen4_exp` (`modeling_qwen4_exp.py`), and TP1 QSA/PLE projection layout
-`90d317c06a31765c1ab8326ac1afe60533be01a4`. The artifact contains the extension SHA-256,
-exact profiler event names, errors, `gating_properties`, `release_gate`, and timings for each case.
-[Hopper qualification JSON](../validation/qwen4-qw4-08-reuse-qualification-hopper.json)
+QW4-08 checks ten existing CUDA operator families against the geometry of
+[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/849378c8db0d4537b7c6731738147378729d8920/config.json).
+The projection set includes the TP1 fused layouts from vLLM revision
+`90d317c06a31765c1ab8326ac1afe60533be01a4`.
 
-Across 1,250 operator/profile/shape/direction checks against the unmodified upstream `93384d0f`
-operators, **1,106 passed, 138 qualified with a gap, 4 failed closed as unsupported and 2 had
-a missing binding**. The passes include the embedding bounds check and all 12 4-stream HC/PLE
-grouped RMSNorm cases (`T ∈ {1, 16, 256, 2048}`). The four `fail_closed_unsupported` cases
-reject MoE `top_k=8`, dense attention `D=72` and `D=256`, and fused linear logprob label `−100`.
-Both `missing_binding` cases require the unbound `det_gemm_rowwise_fwd_fp32` symbol. The JSON
-reports all four counts in `status_counts` and separates report collection
-(`release_gate.collection_complete = true`) from per-entry release approval (`45` releasable
-entries, `19` blocked entries across `64` `(family, operator, profile, direction)` entries,
-blocking `missing_binding` canonical entries, `fail_closed_unsupported` / `qualified_with_gap`
-scopes, and `pending_model_semantics` for QSA top-k awaiting `QW4-23`, while reporting
-independent per-projection `releasable_shapes` / `blocked_shapes` on dense GEMM).
+**The run collected 1,250 cases. The gate approves 46 of 64 entries and blocks 18.**
+An entry groups one family, operator, profile and direction. The JSON also gives
+independent verdicts for each dense GEMM projection.
+
+| Outcome | Cases | Interpretation |
+| --- | ---: | --- |
+| `passed` | 1,106 | Includes the expected rejection of an out-of-range embedding ID and six QW4-23 producer-order checks. |
+| `qualified_with_gap` | 138 | At least one numerical or model requirement failed after execution. |
+| `fail_closed_unsupported` | 4 | Eight-way routing, attention head dimensions 72 and 256, and the fused linear logprob label −100 were rejected. |
+| `missing_binding` | 2 | The canonical linear forward and LM-head backward require the missing `det_gemm_rowwise_fwd_fp32` symbol. |
+
+The full report lives at `reports/experiments/qwen4/qw4-08-h200.json.gz` in the repository.
+It records the execution revision, working tree state, declared kernel base, extension
+SHA-256, profiler event names and per-case measurements. The run used one NVIDIA H200
+(SM90, 132 SMs), driver 580.105.08, PyTorch 2.14.0+cu130 and CUDA 13.0.
+The native build combined the changed SM90a sources from `ae642c06` with unchanged
+objects from `93384d0f`.
 
 ## RFC §5.1 coverage
 
@@ -59,7 +61,7 @@ the `top_k=20, top_p=0.95` support over the real vocabulary.
 | 6 | `passed` | `silu_forward_kernel`, `silu_backward_kernel`, `swiglu_forward_kernel` and `swiglu_backward_kernel` pass at widths 256 and 512. |
 | 7 | `qualified_with_gap` | BF16 P5 `fused_shared_expert_sm90` matches the unfused epilogue byte-for-byte. Full forward and both terms of `dX` pass. Appending a masked contributor changes the composed parameter VJPs at T=128 and 1024. |
 | 8 | `fail_closed_unsupported` at top-k 8 | The six-slot control launches `count_kernel`, `scan_kernel`, `scatter_kernel` and `slot_sum_kernel`. Dispatch gathers, combine and backward fan-in pass with E=256 and H=2048. |
-| 9 | `passed` for baseline ordering, `qualified_with_gap` for MoE ties | `stable_topk_per_row_kernel` matches the PyTorch golden across row ranges, NaN/Inf and short-row padding. The router requires ascending expert IDs on ties. QW4-23 owns confirmation of QSA tie semantics. |
+| 9 | QSA passes, MoE ties qualify with a gap | The [QW4-23 producer](../contracts/qsa_block_select.md) matches the stable selector at all six widths, including 513 ties. MoE requires ascending expert IDs on ties. |
 | 11 | `fail_closed_unsupported` at D=72 and 256 | The causal 16-query/2-KV-head D=128 control passes forward and `dQ/dK/dV`, with `qk_kernel`, `masked_softmax_lse_kernel`, `pv_kernel` and the deterministic backward kernels. |
 
 ### Reproducing numerical and semantic gaps
@@ -95,17 +97,18 @@ the `top_k=20, top_p=0.95` support over the real vocabulary.
   VJP, and also run row 1 alone as a singleton. The fast backward trace contains
   `fused_linear_logp_backward_dlogits_bf16_row_kernel` and library GEMM launches, including
   split-K reductions whose kernel heuristic varies across Hopper SKUs (e.g., H100 NVL vs. H200).
-  On H100 NVL, isolated row 1 differs at `T=8` (`1/2048`, max `2.38e-7`), `T=32` (`3/2048`,
-  max `9.54e-7`; H200 observed `20/2048`, max `1.22e-4`), and `T=128` (`1/2048`, max `2.44e-4`,
-  plus row-reversal diff `2.44e-4`). For `T=1`, repeating the `target_id=0, dLP=1` singleton to
-  batches of 16, 32 and 128 changes `2/2048` fused `dX` elements (max `4.77e-7`) at all three
-  batch sizes, while `sm90_deterministic_linear_logp` changes `2/2048` elements at batch 128
-  (max `1.22e-4`). Cross-device tests assert bitwise non-equality (`dx_bi = False`,
-  `differing > 0`) without hardcoding single-SKU mismatch counts. Filter padding labels before
-  calling the fused linear entry.
+  On H200, running row 1 alone changed 2, 20 and 6 of the 2,048 fused `dX` elements at
+  T=8, 32 and 128 respectively. For `T=1`, repeating the `target_id=0, dLP=1` singleton
+  at batch sizes 16, 32 and 128 changed 8, 18 and 8 elements. The corresponding
+  `sm90_deterministic_linear_logp` checks changed two elements at batch size 128.
+  Counts can vary by device. The tests compare raw bytes on the fixed fixtures.
+  Filter padding labels before calling the fused linear entry.
+
 * **Router.** With 513 equal scores, choosing 512 returns `[512,511,…,1]`. The golden ranks by
   descending `ordered_bits(score)` and descending local index. With 256 tied experts and
-  top-k 8 it returns `[255,254,…,248]`. The maintainer contract requires `[0,1,…,7]`.
+  top-k 8 it returns `[255,254,…,248]`. The router requires `[0,1,…,7]`.
+  The report retains the actual IDs in `moe_tie_ids` and `qsa_producer.ordered_ids`.
+  QW4-23 verifies the local producer order. Cross-engine export and replay remain separate work.
 
 | Rejected input | Exact exception | Passing control |
 |---|---|---|
@@ -133,14 +136,16 @@ rematerialization. Both GEMM ratios use the matching native PyTorch timing from 
 process with default BLAS settings. Single-GPU TP simulations measure arithmetic and ownership
 only. The JSON retains full kernel event names with template arguments and helper launches.
 
-Each case explicitly records `gating_properties`, `informational_properties` (e.g., arbitrary
-contributor `permutation_invariance` on non-canonical `dW` profiles), and `pending_properties`
-(e.g., `model_semantics_match` awaiting `QW4-23` on QSA top-k), so downstream consumers can
-distinguish gating verdicts from observational or pending fields. Top-level `release_gate` separates completed collection (`collection_complete: true`) from
-formal per-entry release approval: an entry (or GEMM `(K, N)` projection) is `releasable: true`
-iff all required cases have `status == "passed"`, every gating property holds, and
-`pending_properties` is empty (`releasable: false` for `missing_binding`,
-`fail_closed_unsupported`, `qualified_with_gap`, and `pending_model_semantics`).
+Each case declares `gating_properties`, `informational_properties` and `pending_properties`.
+A non-canonical weight gradient can report contributor permutation results as observations.
+A pending property prevents release. The gate independently checks the expected output types,
+finite error metrics, per-profile thresholds, byte comparisons, required controls and backend
+information. Every rejection needs the expected error and a unique, successful control with
+the prescribed shape. Invalid entries are listed in `release_gate.invalid_cases` by case index.
+
+A successful benchmark exit means collection is complete. Before using a particular entry,
+check `releasable` and, for multi-shape GEMM, `releasable_shapes` and `blocked_shapes`.
+Use `all_entries_releasable` only when every profile must pass.
 
 ### Canonical CUDA entries
 
@@ -157,7 +162,7 @@ canonical RMSNorm uses the FP32 effective weight.
 | `canonical_cuda_lm_head_fp32`, backward | Same untied LM head | Missing rowwise GEMM binding. The direct `SM90LMHeadOp` `dX` is the passing control. |
 | `canonical_linear_fp32(..., family="cuda")`, forward | M=16, 2048→9216 QSA projection | Missing rowwise GEMM binding. The control calls `DetGemmOp.linear` at the same shape. Forward rejection prevents a backward measurement. |
 
-On `93384d0f`, `csrc/cuda/embedding/embedding_lm_head_sm90.cu:317` defines
+The source file `csrc/cuda/embedding/embedding_lm_head_sm90.cu` defines
 `det_gemm_rowwise_fwd_fp32`. The Python bindings in `csrc/bindings/ops.cpp` omit it.
 The two affected calls raise `AttributeError: module 'rl_engine._C' has no attribute 'det_gemm_rowwise_fwd_fp32'`.
 The harness requires that exact diagnostic and a measured passing control for each
@@ -195,9 +200,10 @@ weights), the `[T, 4, 2048]` fixtures across `T ∈ {1, 16, 256, 2048}` with dis
 input scales and distinct per-stream weights call `RMSNormCudaOp` per stream. All 12 forward,
 `dX`, and per-stream `dW` checks pass against the independent FP64 reference (max rel L2
 `0.00171`) with raw-bytes batch invariance. At `T=16` against the BF16 model reference (`131,072`
-elements), per-stream calls have `0` differing elements, whereas sharing stream-0 weights
-corrupts `98,206 / 131,072` (74.93%, max `3.96875`) and normalizing across flat width `8192`
-corrupts all `131,072 / 131,072` (100%, max `5.4375`).
+elements), per-stream calls match exactly. Sharing stream-0 weights changes
+`98,224 / 131,072` outputs (74.94%, maximum `3.765625`).
+Normalizing all 8,192 channels together changes `131,072 / 131,072`
+outputs (maximum `5.1875`).
 
 ### GEMM projection map and dispatch
 
@@ -225,52 +231,60 @@ respectively. Across 504 cuBLASLt cases, 503 passed with no split-K launch (`24/
 releasable in forward and `dX`, `23/24` in `dW`), and HC `8192→4` `dW` at `M=2048` qualified with
 a batch-invariance gap.
 
-### Representative H100 NVL timings
+### Representative H200 timings
 
-| Operator and workload | Strict ms | Native ms | Strict/native |
-|---|---:|---:|---:|
-| Embedding forward, T=128 | 0.133 | 0.046 | 2.92× |
-| Untied LM head forward, T=16 | 17.824 | 0.328 | 54.38× |
-| Untied LM head `dX`, T=16 | 46.887 | 0.349 | 134.42× |
-| Untied LM head `dW`, T=16 | 4.505 | 0.373 | 12.09× |
-| Batch-invariant selected logprob forward, T=32 | 0.198 | 0.147 | 1.35× |
-| WS2 selected logprob and LSE, T=32 | 0.814 | 0.253 | 3.21× |
-| Fused linear logprob forward, T=32 | 4.675 | 0.478 | 9.79× |
-| RMSNorm BF16 pre-folded forward, T=D=2048 | 0.082 | 0.090 | 0.91× |
-| RMSNorm 4-stream HC/PLE forward, T=16 | 0.060 | 0.184 | 0.32× |
-| TP1 Q+gate+KV, 2048→9216, M=128, SM90 | 0.188 | 0.061 | 3.08× |
-| TP1 Q+gate+KV, 2048→9216, M=128, cuBLASLt | 0.061 | 0.061 | 1.01× |
-| TP1 Q+gate+KV+indexer, 2048→9856, M=128, SM90 | 0.193 | 0.060 | 3.20× |
-| TP1 Q+gate+KV+indexer, 2048→9856, M=128, cuBLASLt | 0.064 | 0.060 | 1.05× |
-| TP1 PLE fused KV, 2048→10240, M=128, SM90 | 0.191 | 0.062 | 3.08× |
-| TP1 PLE fused KV, 2048→10240, M=128, cuBLASLt | 0.065 | 0.062 | 1.06× |
-| TP1 GDN fused QKVZ, 2048→12288, M=128, SM90 | 0.191 | 0.059 | 3.25× |
-| TP1 GDN fused QKVZ, 2048→12288, M=128, cuBLASLt | 0.067 | 0.059 | 1.13× |
-| TP1 HC fused down+inject+pad, 8192→272, M=128, SM90 | 0.561 | 0.062 | 9.07× |
-| TP1 HC fused down+inject+pad, 8192→272, M=128, cuBLASLt | 0.069 | 0.062 | 1.12× |
-| 4-stream HC down, 8192→256, M=128, SM90 | 0.418 | 0.059 | 7.07× |
-| 4-stream HC down, 8192→256, M=128, cuBLASLt | 0.078 | 0.059 | 1.33× |
-| SwiGLU forward, T=256, I=512 | 0.048 | 0.041 | 1.16× |
-| Shared-expert BF16 chain forward, T=128 | 0.236 | 0.195 | 1.21× |
-| Shared-expert composed backward, T=128 | 0.826 | 0.553 | 1.49× |
-| Six-slot combine, T=16 | 0.044 | 0.327 | 0.13× |
-| Stable top-512, 3 rows × 4096 columns | 0.050 | 0.788 | 0.06× |
-| Causal GQA D=128 control forward, B=2, S=8 | 0.067 | 0.080 | 0.84× |
+Case numbers index the zero-based `cases` array in the compressed report.
+Timings are medians in milliseconds from three calls after one warm-up.
+Ratios use unrounded times. A ratio below one means lower strict latency.
+
+| Case | Operator and workload | Strict ms | Native ms | Strict/native |
+|---:|---|---:|---:|---:|
+| 6 | Embedding forward, T=128 | 0.088 | 0.026 | 3.42× |
+| 20 | Untied LM head forward, T=16 | 14.764 | 0.269 | 54.79× |
+| 21 | Untied LM head `dX`, T=16 | 37.186 | 0.283 | 131.49× |
+| 22 | Untied LM head `dW`, T=16 | 3.977 | 0.325 | 12.24× |
+| 53 | Batch-invariant selected logprob forward, T=32 | 0.158 | 0.130 | 1.21× |
+| 57 | WS2 selected logprob and LSE, T=32 | 0.648 | 0.212 | 3.06× |
+| 59 | Fused linear logprob forward, T=32 | 4.181 | 0.405 | 10.32× |
+| 109 | RMSNorm BF16 pre-folded forward, T=D=2048 | 0.049 | 0.058 | 0.85× |
+| 190 | RMSNorm 4-stream HC/PLE forward, T=16 | 0.252 | 0.117 | 2.16× |
+| 381 | TP1 Q+gate+KV, 2048→9216, M=128, SM90 | 0.155 | 0.034 | 4.58× |
+| 926 | TP1 Q+gate+KV, 2048→9216, M=128, cuBLASLt | 0.039 | 0.034 | 1.16× |
+| 402 | TP1 Q+gate+KV+indexer, 2048→9856, M=128, SM90 | 0.156 | 0.035 | 4.44× |
+| 947 | TP1 Q+gate+KV+indexer, 2048→9856, M=128, cuBLASLt | 0.041 | 0.035 | 1.15× |
+| 423 | TP1 PLE fused KV, 2048→10240, M=128, SM90 | 0.159 | 0.030 | 5.29× |
+| 968 | TP1 PLE fused KV, 2048→10240, M=128, cuBLASLt | 0.041 | 0.030 | 1.37× |
+| 444 | TP1 GDN fused QKVZ, 2048→12288, M=128, SM90 | 0.156 | 0.038 | 4.08× |
+| 989 | TP1 GDN fused QKVZ, 2048→12288, M=128, cuBLASLt | 0.046 | 0.038 | 1.20× |
+| 570 | TP1 HC fused down+inject+pad, 8192→272, M=128, SM90 | 0.510 | 0.036 | 14.35× |
+| 1115 | TP1 HC fused down+inject+pad, 8192→272, M=128, cuBLASLt | 0.043 | 0.036 | 1.20× |
+| 507 | 4-stream HC down, 8192→256, M=128, SM90 | 0.357 | 0.037 | 9.79× |
+| 1052 | 4-stream HC down, 8192→256, M=128, cuBLASLt | 0.040 | 0.037 | 1.11× |
+| 715 | SwiGLU forward, T=256, I=512 | 0.027 | 0.027 | 1.00× |
+| 725 | Shared-expert BF16 chain forward, T=128 | 0.210 | 0.108 | 1.93× |
+| 726 | Shared-expert composed backward, T=128 | 0.522 | 0.352 | 1.48× |
+| 733 | Six-slot combine, T=16 | 0.026 | 0.243 | 0.11× |
+| 739 | Stable top-512, 3 rows × 4096 columns | 0.039 | 0.543 | 0.07× |
+| 744 | Causal GQA D=128 control forward, B=2, S=8 | 0.047 | 0.053 | 0.90× |
 
 ## Reproduce on Hopper (H100/H200)
 
-Run from the repository root on one CUDA Hopper (SM90) GPU with the compiled `rl_engine._C` extension:
+Start in the repository root with the SM90 extension installed. The following commands
+write a new report to a temporary directory and leave the checked-in data intact.
 
 ```bash
-export TMPDIR="${TMPDIR:-/tmp}/qwen4_qw4_08_tmp"
-export TRITON_CACHE_DIR="${TMPDIR}/triton"
-mkdir -p "$TMPDIR" "$TRITON_CACHE_DIR"
-
-python -m pytest -v -rs --basetemp="${TMPDIR}/pytest" \
+work_dir=$(mktemp -d)
+export TRITON_CACHE_DIR="$work_dir/triton"
+python -m pytest -q -ra --basetemp="$work_dir/pytest" \
   tests/models/qwen4/test_reuse_shape_qualification.py
-
-python -m benchmarks.models.qwen4.benchmark_reuse_qualification --out docs/validation/qwen4-qw4-08-reuse-qualification-hopper.json
+python -m benchmarks.models.qwen4.benchmark_reuse_qualification \
+  --out "$work_dir/qw4-08.json.gz"
 ```
+
+The `.gz` suffix selects gzip. Use `.json` for plain JSON. Supply `--kernel-base` with
+the full 40-character Git SHA recorded when building the extension, if known.
+When omitted, `kernel_base` is null. The benchmark records `source_revision` and
+`source_dirty` separately, leaving both null when Git metadata is unavailable.
 
 The benchmark starts a fresh process per GEMM backend. The cuBLASLt worker sets
 `RL_KERNEL_DET_GEMM_BACKEND=cublaslt_nosplitk`, `CUBLAS_WORKSPACE_CONFIG=:16:8` and

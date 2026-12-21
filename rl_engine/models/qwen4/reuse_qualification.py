@@ -14,6 +14,10 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
+from . import reuse_evidence
+from .reuse_evidence import EXPECTED_OUTPUT_DTYPES, Case, CaseKey, case_key, validate_case
+
+STATUSES = reuse_evidence.STATUSES
 SEED = 92308
 H, V, INTERMEDIATE = 2048, 248320, 512
 BF16 = torch.bfloat16
@@ -305,8 +309,6 @@ COVERAGE: list[dict[str, Any]] = [
     },
 ]
 COVERAGE.sort(key=lambda row: row["row"])
-STATUSES = ("passed", "qualified_with_gap", "fail_closed_unsupported", "missing_binding")
-Case = dict[str, Any]
 
 
 def rand(*shape: int, scale: float = 1.0, dtype: torch.dtype = BF16) -> Tensor:
@@ -332,7 +334,8 @@ def _launches(op: Callable[[], Any]) -> list[str]:
             and not e.name.startswith(("[CUDA", "Memcpy", "Memset"))
         }
     )
-    assert names, "torch.profiler collected no CUDA kernel events"
+    if not names:
+        raise RuntimeError("torch.profiler collected no CUDA kernel events")
     return names
 
 
@@ -365,7 +368,8 @@ def bitwise_equal(a: Tensor, b: Tensor) -> bool:
 
 
 def _difference(actual: Tensor, expected: Tensor) -> Case:
-    assert actual.shape == expected.shape
+    if actual.shape != expected.shape:
+        raise ValueError(f"Comparison shapes differ: {actual.shape} and {expected.shape}")
     same_dtype = actual.dtype == expected.dtype
     byte_eq = bitwise_equal(actual, expected)
     diff = (actual.float() - expected.float()).abs()
@@ -441,157 +445,6 @@ def _check_singleton_batches(case, originals, batched, fixture, allow_gap):
     case.setdefault("singleton_batches", {})[fixture] = checks
 
 
-EXPECTED_OUTPUT_DTYPES: dict[tuple[str, str, str, str], dict[str, str]] = {
-    ("activation", "SiLUCudaOp", "BF16", "backward"): {"dX": "torch.bfloat16"},
-    ("activation", "SiLUCudaOp", "BF16", "forward"): {"out": "torch.bfloat16"},
-    ("activation", "SwiGLUCudaOp", "BF16", "backward"): {
-        "dGate": "torch.bfloat16",
-        "dUp": "torch.bfloat16",
-    },
-    ("activation", "SwiGLUCudaOp", "BF16", "forward"): {"out": "torch.bfloat16"},
-    (
-        "attention",
-        "rlkernel.cuda.deterministic_attention",
-        "causal GQA control",
-        "backward",
-    ): {"dK": "torch.bfloat16", "dQ": "torch.bfloat16", "dV": "torch.bfloat16"},
-    (
-        "attention",
-        "rlkernel.cuda.deterministic_attention",
-        "causal GQA control",
-        "forward",
-    ): {"out": "torch.bfloat16"},
-    ("embedding", "SM90EmbeddingOp", "BF16 lookup", "dW"): {"dW": "torch.bfloat16"},
-    ("embedding", "SM90EmbeddingOp", "BF16 lookup", "forward"): {"out": "torch.bfloat16"},
-    ("embedding", "SM90EmbeddingOp", "three duplicate token IDs", "dW"): {"dW": "torch.bfloat16"},
-    (
-        "embedding",
-        "rl_engine.ops.embedding.canonical_embedding:canonical_embedding",
-        "logical-key CUDA session",
-        "dW",
-    ): {"dW": "torch.bfloat16"},
-    (
-        "embedding",
-        "rl_engine.ops.embedding.canonical_embedding:canonical_embedding",
-        "logical-key CUDA session",
-        "forward",
-    ): {"out": "torch.bfloat16"},
-    ("gemm", "DetGemmOp", "BF16 linear passing control", "forward"): {"out": "torch.bfloat16"},
-    ("gemm", "rlkernel.det_gemm.cublaslt_nosplitk.v1", "BF16 linear", "dW"): {
-        "out": "torch.bfloat16"
-    },
-    ("gemm", "rlkernel.det_gemm.cublaslt_nosplitk.v1", "BF16 linear", "dX"): {
-        "out": "torch.bfloat16"
-    },
-    ("gemm", "rlkernel.det_gemm.cublaslt_nosplitk.v1", "BF16 linear", "forward"): {
-        "out": "torch.bfloat16"
-    },
-    ("gemm", "rlkernel.det_gemm.sm90.v1", "BF16 linear", "dW"): {"out": "torch.bfloat16"},
-    ("gemm", "rlkernel.det_gemm.sm90.v1", "BF16 linear", "dX"): {"out": "torch.bfloat16"},
-    ("gemm", "rlkernel.det_gemm.sm90.v1", "BF16 linear", "forward"): {"out": "torch.bfloat16"},
-    ("lm_head", "SM90LMHeadOp", "untied BF16", "dW"): {"dW": "torch.bfloat16"},
-    ("lm_head", "SM90LMHeadOp", "untied BF16", "dX"): {"dX": "torch.bfloat16"},
-    ("lm_head", "SM90LMHeadOp", "untied BF16", "forward"): {"out": "torch.bfloat16"},
-    (
-        "lm_head",
-        "rl_engine.ops.embedding.canonical_lm_head:canonical_cuda_lm_head_fp32",
-        "logical-key CUDA session",
-        "forward",
-    ): {"out": "torch.float32"},
-    ("logprob", "BatchInvariantLogpSM90Op", "torch.bfloat16", "dlogits"): {
-        "dlogits": "torch.bfloat16"
-    },
-    ("logprob", "BatchInvariantLogpSM90Op", "torch.bfloat16", "forward"): {"out": "torch.float32"},
-    ("logprob", "DeterministicLogpCUDAOp", "torch.float32", "dlogits"): {
-        "dlogits": "torch.float32"
-    },
-    ("logprob", "DeterministicLogpCUDAOp", "torch.float32", "forward"): {"out": "torch.float32"},
-    ("logprob", "FusedLinearLogpSM90Op", "selected labels", "dW"): {"dW": "torch.bfloat16"},
-    ("logprob", "FusedLinearLogpSM90Op", "selected labels", "dX"): {"dX": "torch.bfloat16"},
-    ("logprob", "FusedLinearLogpSM90Op", "selected labels", "forward"): {"out": "torch.float32"},
-    ("logprob", "cuda-vocab-parallel-logp-ws2", "BF16 / TP1", "forward"): {
-        "lp": "torch.float32",
-        "lse": "torch.float32",
-    },
-    ("logprob", "cuda-vocab-parallel-logp-ws2", "dLP=1, dLSE=0.5", "dlogits"): {
-        "dlogits": "torch.bfloat16"
-    },
-    ("logprob", "sm90_deterministic_linear_logp", "selected labels", "dW"): {
-        "dW": "torch.bfloat16"
-    },
-    ("logprob", "sm90_deterministic_linear_logp", "selected labels", "dX"): {
-        "dX": "torch.bfloat16"
-    },
-    ("logprob", "sm90_deterministic_linear_logp", "selected labels", "forward"): {
-        "out": "torch.float32"
-    },
-    ("rmsnorm", "RMSNormCudaOp", "4-stream HC/PLE grouped FP32 1+w", "dW"): {
-        "dW": "torch.bfloat16"
-    },
-    ("rmsnorm", "RMSNormCudaOp", "4-stream HC/PLE grouped FP32 1+w", "dX"): {
-        "dX": "torch.bfloat16"
-    },
-    ("rmsnorm", "RMSNormCudaOp", "4-stream HC/PLE grouped FP32 1+w", "forward"): {
-        "out": "torch.bfloat16"
-    },
-    ("rmsnorm", "RMSNormCudaOp", "BF16 pre-folded 1+w", "dW"): {"dW": "torch.bfloat16"},
-    ("rmsnorm", "RMSNormCudaOp", "BF16 pre-folded 1+w", "dX"): {"dX": "torch.bfloat16"},
-    ("rmsnorm", "RMSNormCudaOp", "BF16 pre-folded 1+w", "forward"): {"out": "torch.bfloat16"},
-    ("rmsnorm", "RMSNormCudaOp", "FP32 effective 1+w", "dW"): {"dW": "torch.float32"},
-    ("rmsnorm", "RMSNormCudaOp", "FP32 effective 1+w", "dX"): {"dX": "torch.bfloat16"},
-    ("rmsnorm", "RMSNormCudaOp", "FP32 effective 1+w", "forward"): {"out": "torch.bfloat16"},
-    ("rmsnorm", "RMSNormCudaOp", "standard weight", "dW"): {"dW": "torch.bfloat16"},
-    ("rmsnorm", "RMSNormCudaOp", "standard weight", "dX"): {"dX": "torch.bfloat16"},
-    ("rmsnorm", "RMSNormCudaOp", "standard weight", "forward"): {"out": "torch.bfloat16"},
-    (
-        "rmsnorm",
-        "rl_engine.ops.norm.canonical_rmsnorm:canonical_cuda_rmsnorm",
-        "logical-key CUDA session",
-        "backward",
-    ): {"dW": "torch.float32", "dX": "torch.bfloat16"},
-    (
-        "rmsnorm",
-        "rl_engine.ops.norm.canonical_rmsnorm:canonical_cuda_rmsnorm",
-        "logical-key CUDA session",
-        "forward",
-    ): {"out": "torch.bfloat16"},
-    ("route_plan", "build_plan_cuda", "control", "forward"): {
-        "expert_offsets": "torch.int32",
-        "inv": "torch.int64",
-        "perm": "torch.int64",
-    },
-    ("route_plan", "combine_cuda", "top_k=6 control", "forward"): {"out": "torch.bfloat16"},
-    ("route_plan", "dispatch", "top_k=6 exact gather", "forward"): {
-        "rows": "torch.bfloat16",
-        "slots": "torch.int32",
-        "weights": "torch.float32",
-    },
-    ("route_plan", "dispatch_backward_cuda", "top_k=6 control", "backward"): {
-        "out": "torch.float32"
-    },
-    ("route_plan", "slot_sum_cuda", "top_k=6 control", "forward"): {"out": "torch.bfloat16"},
-    (
-        "shared_expert",
-        "fused_shared_expert_fc1_swiglu",
-        "BF16 P5 + FC2 + independent sigmoid gate",
-        "composed backward",
-    ): {
-        "dW_fc1": "torch.bfloat16",
-        "dW_fc2": "torch.bfloat16",
-        "dW_gate": "torch.bfloat16",
-        "dX": "torch.bfloat16",
-        "dX_gate": "torch.bfloat16",
-        "dX_mlp": "torch.bfloat16",
-    },
-    (
-        "shared_expert",
-        "fused_shared_expert_fc1_swiglu",
-        "BF16 P5 + FC2 + independent sigmoid gate",
-        "forward",
-    ): {"out": "torch.bfloat16"},
-    ("stable_topk", "StableTopkCudaOp", "MoE router", "forward"): {"out": "torch.int32"},
-    ("stable_topk", "StableTopkCudaOp", "QSA blocks", "forward"): {"out": "torch.int32"},
-}
 _DTYPE_BY_NAME: dict[str, torch.dtype] = {
     "torch.bfloat16": torch.bfloat16,
     "torch.float32": torch.float32,
@@ -610,7 +463,8 @@ def accuracy(
     expected_dtype: torch.dtype | None = None,
 ) -> Case:
     """Relative L2 and absolute peak error over every element, enforcing expected output dtype."""
-    assert got.shape == expected.shape, (got.shape, expected.shape)
+    if got.shape != expected.shape:
+        raise ValueError(f"Reference shape {expected.shape} differs from {got.shape}")
     delta2 = energy = peak = 0.0
     for a, b in zip(
         got.detach().reshape(-1).split(1 << 22),
@@ -623,7 +477,8 @@ def accuracy(
         peak = max(peak, diff.abs().max().item())
     denom = max(energy, 1e-60)
     rel_l2 = math.sqrt(delta2 / denom)
-    assert math.isfinite(energy) and math.isfinite(rel_l2), reference
+    if not math.isfinite(energy) or not math.isfinite(rel_l2):
+        raise ValueError(f"Non-finite reference or relative error for {reference}")
     dtype_ok = expected_dtype is None or got.dtype == expected_dtype
     if not dtype_ok:
         within = False
@@ -652,6 +507,8 @@ def accuracy(
         within_tolerance=within,
         max_abs=peak,
     )
+    if tolerance == 0:
+        result["exact_match"] = within
     if expected_dtype is not None:
         result["expected_output_dtype"] = str(expected_dtype)
     return result
@@ -704,6 +561,7 @@ class Audit:
         required_kernel=None,
         isolated_row=None,
         singleton_batch=None,
+        check_permutation=False,
         layout="Prepend the first row and reverse the original rows; restore output order.",
     ):
         case = self.case(op, shape, direction, profile)
@@ -756,6 +614,9 @@ class Audit:
         del repeated
         other = _tuple(variant())
         bi = {name: bitwise_equal(a, b) for name, a, b in zip(outputs, got, other, strict=True)}
+        if check_permutation:
+            case["permutation_invariance"] = all(bi.values())
+            case["gating_properties"].append("permutation_invariance")
         failures: Case = {
             n: (
                 (a.float() - b.float()).abs().max().item()
@@ -803,15 +664,12 @@ class Audit:
             )
         del got, other
         names = _launches(strict)
-        if required_kernel:
-            assert any(required_kernel in name for name in names), (required_kernel, names)
-        if op == "rlkernel.det_gemm.cublaslt_nosplitk.v1":
-            assert not any("splitk" in name.lower() for name in names), (
-                op,
-                shape,
-                direction,
-                names,
-            )
+        if required_kernel and not any(required_kernel in name for name in names):
+            raise RuntimeError(f"Missing {required_kernel} launch in {names}")
+        if op == "rlkernel.det_gemm.cublaslt_nosplitk.v1" and any(
+            "splitk" in name.lower() for name in names
+        ):
+            raise RuntimeError(f"Unexpected split-K launch for {shape} {direction}: {names}")
         case["actual_kernel_launch"] = names
         strict_ms, native_ms = _latency(strict), _latency(native)
         case["latency"] = dict(
@@ -842,7 +700,8 @@ class Audit:
             call()
             torch.cuda.synchronize()
         except exception as exc:
-            assert substring in str(exc), str(exc)
+            if substring not in str(exc):
+                raise RuntimeError(f"Unexpected rejection from {op}") from exc
             detail = dict(
                 exception_type=type(exc).__name__, message=str(exc), passing_control=control
             )
@@ -876,7 +735,6 @@ def _gemm(audit):
         det_gemm_linear_input_gradient,
         det_gemm_linear_weight_gradient,
     )
-
     from rl_engine.ops.gemm.canonical_linear import canonical_linear_fp32
 
     backend = det_gemm_backend_id()
@@ -1127,8 +985,8 @@ def _canonical(audit, entry, shape, x, w, dy, native, golden, *, missing_rowwise
         rejection = case["rejection"]
         assert rejection["message"] == message
         rejection["cause"] = (
-            "On 93384d0f det_gemm_rowwise_fwd_fp32 is defined in "
-            "csrc/cuda/embedding/embedding_lm_head_sm90.cu:317 "
+            "det_gemm_rowwise_fwd_fp32 is defined in "
+            "csrc/cuda/embedding/embedding_lm_head_sm90.cu "
             "and has no Python binding in csrc/bindings/ops.cpp."
         )
 
@@ -1252,7 +1110,9 @@ def _embedding(audit):
     case["baseline_accuracy"] = case["accuracy_vs_fp64"]
     fp64 = torch.zeros_like(w, dtype=torch.float64)
     fp64[0] = dy.double().sum(0)
-    measured = accuracy(backward()[0], fp64, "FP64 sum of three contributions", 0)
+    measured = accuracy(
+        backward()[0], fp64, "FP64 sum of three contributions", 0, expected_dtype=BF16
+    )
     assert measured["max_abs"] == 1 and not measured["within_tolerance"]
     case["accuracy_vs_fp64"] = {"dW": measured}
     reordered = _vjp(op, (ids, w), [1], dy[[0, 2, 1]])()[0]
@@ -1620,11 +1480,11 @@ def _vocab_parallel(audit, z, ids):
 
 def _logprob(audit):
     from rl_engine.backends.cuda.logprob.batch_invariant_logp import BatchInvariantLogpSM90Op
-    from rl_engine.backends.cuda.logprob.logp import DeterministicLogpCUDAOp
     from rl_engine.backends.cuda.logprob.linear_logp import (
         FusedLinearLogpSM90Op,
         sm90_deterministic_linear_logp,
     )
+    from rl_engine.backends.cuda.logprob.logp import DeterministicLogpCUDAOp
 
     w = rand(V, H, scale=H**-0.5)
     fused = FusedLinearLogpSM90Op()
@@ -1727,13 +1587,11 @@ def _logprob(audit):
 
 
 def _shared_expert(audit):
-    from rl_engine.backends.extension import _C
     from rl_engine.backends.cuda.activation.swiglu import SwiGLUCudaOp
-    from rl_engine.backends.cuda.gemm.det_gemm import (
-        det_gemm_linear as linear,
-        det_gemm_linear_input_gradient as dx,
-        det_gemm_linear_weight_gradient as dw,
-    )
+    from rl_engine.backends.cuda.gemm.det_gemm import det_gemm_linear as linear
+    from rl_engine.backends.cuda.gemm.det_gemm import det_gemm_linear_input_gradient as dx
+    from rl_engine.backends.cuda.gemm.det_gemm import det_gemm_linear_weight_gradient as dw
+    from rl_engine.backends.extension import _C
 
     w1, w2, wg = (
         rand(2 * INTERMEDIATE, H, scale=H**-0.5),
@@ -1953,7 +1811,7 @@ def _route_plan(audit):
             return fn(rows, p, s, r)
 
         expected = summed + (0 if s is None else s.double()) + (0 if r is None else r.double())
-        case = audit.measure(
+        audit.measure(
             name,
             shape,
             "backward" if name == "dispatch_backward_cuda" else "forward",
@@ -1973,15 +1831,16 @@ def _route_plan(audit):
                     None if r is None else r[1:2],
                 ),
             ),
+            check_permutation=True,
             tolerance=0.002 if dtype == BF16 else 1e-6,
         )
-        case["permutation_invariance"] = True
-        case["gating_properties"].append("permutation_invariance")
 
 
 def _stable_topk(audit):
+    from rl_engine.contracts.operators.qsa_block_select import QSABlockSelectContract
     from rl_engine.kernels.ops.cuda.topk.stable_topk import StableTopkCudaOp
     from rl_engine.kernels.ops.pytorch.topk.stable_topk import stable_topk_per_row
+    from rl_engine.ops.attention.qsa_block_select import qsa_select_blocks
 
     op = StableTopkCudaOp()
     for width, k in [(w, 512) for w in (128, 512, 513, 1024, 4096, 8192)] + [(256, 8)]:
@@ -2001,31 +1860,49 @@ def _stable_topk(audit):
             stable_topk_per_row(*args, k),
             lambda: op(*map(_expand, args), k)[1:].flip((0,)),
             isolated_row=(1, lambda: op(*(a[1:2] for a in args), k)),
+            check_permutation=True,
             reference="stable_topk_per_row ordered_bits(score) desc, local_index desc",
             tolerance=0,
         )
         actual = op(*args, k)
-        assert actual[0, : min(k, width)].tolist() == list(
-            range(width - 1, max(-1, width - k - 1), -1)
-        )
-        assert (actual[0, width:] == -1).all() and (actual[2] == -1).all()
-        case["permutation_invariance"] = True
-        case["gating_properties"].append("permutation_invariance")
+        ids = actual[0].tolist()
+        expected = list(range(width - 1, max(-1, width - k - 1), -1)) + [-1] * max(0, k - width)
+        if ids != expected or not (actual[2] == -1).all():
+            raise RuntimeError(f"Invalid stable top-{k} order or padding at width {width}")
         if k == 8:
-            case.update(
-                status="qualified_with_gap",
-                model_semantics_match=False,
-                gap_details=dict(
-                    property="smaller expert ID first",
-                    expected=list(range(8)),
-                    observed=actual[0].tolist(),
-                    reproducer="256 equal FP32 router scores, k=8",
-                ),
-            )
+            case["moe_tie_ids"] = ids
+            case["model_semantics_match"] = ids == list(range(k))
+            if not case["model_semantics_match"]:
+                _record_gap(
+                    case,
+                    "smaller expert ID first",
+                    list(range(k)),
+                    ids,
+                    f"{width} equal FP32 router scores, k={k}",
+                )
         else:
-            case["model_semantics_match"] = None  # QSA tie contract awaits QW4-23.
-            case["gating_properties"].remove("model_semantics_match")
-            case["pending_properties"] = {"model_semantics_match": "QW4-23"}
+            # The first row ties at every column. Exercise the actual QW4-23 producer
+            # at a position where all blocks are complete, including the 513-way cutoff.
+            contract = QSABlockSelectContract(
+                block_topk=k, compress_ratio=GEOMETRY["indexer_compress_ratio"]
+            )
+            position = width * contract.compress_ratio - 1
+            selected = qsa_select_blocks(
+                logits[:1], starts.new_tensor([position]), contract=contract
+            )
+            ids = selected[0].tolist()
+            matches = bitwise_equal(selected, actual[:1])
+            case["qsa_producer"] = {"ordered_ids": ids, "matches_stable_topk": matches}
+            case["gating_properties"].append("qsa_producer")
+            case["model_semantics_match"] = matches and ids == expected
+            if not case["model_semantics_match"]:
+                _record_gap(
+                    case,
+                    "qsa_producer",
+                    expected,
+                    case["qsa_producer"],
+                    f"Select {k} from {width} equal scores at position {position}.",
+                )
 
 
 def _attention(audit):
@@ -2116,86 +1993,6 @@ RUNNERS = dict(
     stable_topk=_stable_topk,
     attention=_attention,
 )
-
-
-def _all_true(value: Any) -> bool:
-    if isinstance(value, dict):
-        return all(bool(v) for v in value.values())
-    return bool(value)
-
-
-def validate_case(case: Case) -> None:
-    assert case["status"] in STATUSES
-    gating = case["gating_properties"]
-    informational = case["informational_properties"]
-    pending = case["pending_properties"]
-    assert isinstance(gating, list) and gating and all(isinstance(k, str) for k in gating)
-    assert isinstance(informational, list) and all(isinstance(k, str) for k in informational)
-    assert isinstance(pending, dict) and all(
-        isinstance(k, str) and isinstance(v, str) and v for k, v in pending.items()
-    )
-    assert not (set(gating) & set(informational))
-    assert not (set(gating) & set(pending))
-    assert not (set(informational) & set(pending))
-    if case["execution_ok"]:
-        assert case["actual_kernel_launch"] and case["latency"]["ratio"] > 0
-        assert (
-            case["accuracy_vs_fp64"]
-            and isinstance(case["repeatability"], bool)
-            and case["batch_invariance"]
-        )
-        assert set(case["accuracy_vs_fp64"]) == set(case["batch_invariance"])
-        if case["gap_details"]:
-            assert {"property", "expected", "observed", "reproducer"} <= case["gap_details"].keys()
-        assert case["status"] in {"passed", "qualified_with_gap"}
-        assert bool(case["gap_details"]) == (case["status"] == "qualified_with_gap")
-        if case["status"] == "passed":
-            assert case["repeatability"] is True
-            assert all(case["batch_invariance"].values())
-            assert all(m["within_tolerance"] for m in case["accuracy_vs_fp64"].values())
-            if "isolated_row" in case and case["isolated_row"] is not None:
-                assert case["isolated_row"]["byte_equal"] is True
-                assert all(
-                    m.get("byte_equal", m["differing"] == 0)
-                    for m in case["isolated_row"]["outputs"].values()
-                )
-            if "singleton_batches" in case:
-                for fixture_probes in case["singleton_batches"].values():
-                    for probe in fixture_probes.values():
-                        assert all(m.get("byte_equal", m["differing"] == 0) for m in probe.values())
-            if "model_semantics_match" in gating:
-                assert case["model_semantics_match"] is True
-            if "model_semantics_match" in pending:
-                assert case["model_semantics_match"] is None
-            if "permutation_invariance" in gating:
-                assert _all_true(case["permutation_invariance"])
-            if case["permutation_invariance"] is not None and not _all_true(
-                case["permutation_invariance"]
-            ):
-                assert "permutation_invariance" in informational
-    else:
-        assert case["actual_kernel_launch"] is None and case["latency"] is None
-        assert case["rejection"]["passing_control"] and case["rejection"]["message"]
-        if case["rejection"]["exception_type"] == "AttributeError":
-            assert case["status"] == "missing_binding" and not case["model_semantics_match"]
-        else:
-            assert case["rejection"]["exception_type"] in {"ValueError", "RuntimeError"}
-            assert case["status"] == (
-                "passed" if case["model_semantics_match"] else "fail_closed_unsupported"
-            )
-
-
-CaseKey = tuple[str, str, str, str, tuple[tuple[str, Any], ...]]
-
-
-def case_key(case: Case) -> CaseKey:
-    return (
-        case["family"],
-        case["operator"],
-        case["profile"],
-        case["direction"],
-        tuple(sorted(case["shape"].items())),
-    )
 
 
 def expected_case_keys() -> set[CaseKey]:
@@ -2360,319 +2157,13 @@ def expected_case_keys() -> set[CaseKey]:
     return keys
 
 
-def _required_evidence_fields(case: Case) -> list[str]:
-    """Per-profile and per-shape required auxiliary evidence fields on executable cases."""
-    if not case.get("execution_ok"):
-        return []
-    family = case["family"]
-    op = case["operator"]
-    profile = case["profile"]
-    direction = case["direction"]
-    shape = case["shape"]
-    req: list[str] = []
-    if family == "gemm" and op.startswith("rlkernel.det_gemm."):
-        if direction in {"forward", "dX"}:
-            req.append("isolated_row")
-        if direction == "dX" and shape.get("M") == 1:
-            req.append("singleton_batches")
-    elif family == "rmsnorm":
-        if profile == "BF16 pre-folded 1+w":
-            req.append("fp32_1_plus_w")
-        if (
-            profile == "4-stream HC/PLE grouped FP32 1+w"
-            and direction == "forward"
-            and shape.get("T") == 16
-        ):
-            req.append("grouped_semantics_controls")
-        if op.startswith("rl_engine.ops.") or direction in {"forward", "dX"}:
-            if shape.get("T", 0) > 1:
-                req.append("isolated_row")
-            elif direction == "dX" and shape.get("T") == 1:
-                req.append("singleton_batches")
-    elif family == "logprob":
-        if op == "cuda-vocab-parallel-logp-ws2" and direction == "forward":
-            req.append("single_device_tp_simulation")
-        if direction in {"forward", "dlogits", "dX"} and shape.get("T", 0) > 1:
-            req.append("isolated_row")
-        if (
-            op != "cuda-vocab-parallel-logp-ws2"
-            and direction in {"dlogits", "dX"}
-            and shape.get("T") == 1
-        ):
-            req.append("singleton_batches")
-    elif family in {"embedding", "lm_head", "activation", "shared_expert"}:
-        if (
-            direction in {"forward", "dX", "backward", "composed backward"}
-            and shape.get("T", 0) > 1
-        ):
-            req.append("isolated_row")
-        if (
-            not op.startswith("rl_engine.ops.")
-            and direction in {"dX", "backward", "composed backward"}
-            and shape.get("T") == 1
-        ):
-            req.append("singleton_batches")
-        if family == "shared_expert" and direction == "forward":
-            req.append("unfused_p5_byte_equal")
-        if family == "embedding" and op.startswith("rl_engine.ops.") and direction == "dW":
-            req.append("duplicate_id_permutation")
-    elif family == "route_plan":
-        if op in {"slot_sum_cuda", "combine_cuda", "dispatch_backward_cuda"}:
-            req.append("isolated_row")
-    elif family == "stable_topk":
-        req.append("isolated_row")
-    return req
-
-
-def _required_singleton_fixtures(case: Case) -> set[str]:
-    if "singleton_batches" not in _required_evidence_fields(case):
-        return set()
-    if (
-        case["family"] == "logprob"
-        and case["operator"] in {"FusedLinearLogpSM90Op", "sm90_deterministic_linear_logp"}
-        and case["direction"] == "dX"
-        and case["shape"].get("T") == 1
-    ):
-        return {"seeded", "target_id=0, dLP=1"}
-    return {"seeded"}
-
-
-def _required_token_outputs(case: Case) -> set[str]:
-    if case["family"] == "shared_expert" and case["direction"] == "composed backward":
-        return {"dX", "dX_mlp", "dX_gate"}
-    if case["family"] == "rmsnorm" and case["operator"].startswith("rl_engine.ops."):
-        if case["direction"] == "backward":
-            return {"dX"}
-    expected_dtypes = EXPECTED_OUTPUT_DTYPES.get(
-        (case["family"], case["operator"], case["profile"], case["direction"])
-    )
-    if expected_dtypes is not None:
-        return set(expected_dtypes)
-    return set((case.get("batch_invariance") or {}).keys())
-
-
-def _gating_failures(case: Case) -> list[str]:
-    """Independently verify evidence and gating properties without trusting case['status']."""
-    reasons: list[str] = []
-    try:
-        validate_case(case)
-    except (AssertionError, KeyError, TypeError):
-        reasons.append("invalid_case_evidence")
-    status = case.get("status")
-    if status in {"missing_binding", "fail_closed_unsupported", "qualified_with_gap"}:
-        reasons.append(status)
-    pending = case.get("pending_properties") or {}
-    if pending:
-        reasons.append("pending_model_semantics")
-    gating = case.get("gating_properties") or []
-    if case.get("execution_ok"):
-        req_fields = _required_evidence_fields(case)
-        for field in req_fields:
-            if case.get(field) is None:
-                reasons.append("missing_required_evidence")
-        req_outputs = _required_token_outputs(case)
-        if "isolated_row" in req_fields and case.get("isolated_row") is not None:
-            iso_outputs = (case["isolated_row"].get("outputs") or {}).keys()
-            if set(iso_outputs) != req_outputs:
-                reasons.append("missing_required_evidence")
-        req_fixtures = _required_singleton_fixtures(case)
-        if req_fixtures:
-            sb = case.get("singleton_batches") or {}
-            if not req_fixtures <= set(sb):
-                reasons.append("missing_required_evidence")
-            for fixture in req_fixtures:
-                probes = sb.get(fixture)
-                if not isinstance(probes, dict) or set(probes) != {"16", "32", "128"}:
-                    reasons.append("missing_required_evidence")
-                    continue
-                for probe in probes.values():
-                    if not isinstance(probe, dict) or set(probe) != req_outputs:
-                        reasons.append("missing_required_evidence")
-        if case.get("model_semantics_match") is None:
-            if not pending:
-                reasons.append("unconfirmed_model_semantics")
-        elif case.get("model_semantics_match") is not True and status == "passed":
-            reasons.append("inconsistent_status")
-        failed_gating = False
-        if "accuracy_vs_fp64" in gating:
-            acc = case.get("accuracy_vs_fp64") or {}
-            if not acc or not all(m.get("within_tolerance") is True for m in acc.values()):
-                failed_gating = True
-            expected_dtypes = EXPECTED_OUTPUT_DTYPES.get(
-                (case["family"], case["operator"], case["profile"], case["direction"])
-            )
-            if expected_dtypes is not None:
-                if set(acc) != set(expected_dtypes) or any(
-                    acc[k].get("output_dtype") != dt for k, dt in expected_dtypes.items()
-                ):
-                    failed_gating = True
-        if "repeatability" in gating and case.get("repeatability") is not True:
-            failed_gating = True
-        if "batch_invariance" in gating:
-            bi = case.get("batch_invariance") or {}
-            if not bi or not all(v is True for v in bi.values()):
-                failed_gating = True
-            iso = case.get("isolated_row")
-            if iso is not None and (
-                iso.get("byte_equal") is not True
-                or not all(
-                    m.get("byte_equal", m.get("differing") == 0)
-                    for m in (iso.get("outputs") or {}).values()
-                )
-            ):
-                failed_gating = True
-            for fixture_probes in (case.get("singleton_batches") or {}).values():
-                for probe in fixture_probes.values():
-                    if not all(
-                        m.get("byte_equal", m.get("differing") == 0) for m in probe.values()
-                    ):
-                        failed_gating = True
-        if "single_device_tp_simulation" in gating or case.get("single_device_tp_simulation"):
-            tp_sim = case.get("single_device_tp_simulation") or {}
-            if set(tp_sim) != {"2", "4", "8"} or not all(
-                v.get("lse_equal") is True and v.get("lp_equal") is True for v in tp_sim.values()
-            ):
-                failed_gating = True
-        if (
-            "unfused_p5_byte_equal" in gating or case.get("unfused_p5_byte_equal") is not None
-        ) and case.get("unfused_p5_byte_equal") is not True:
-            failed_gating = True
-        if "model_semantics_match" in gating and case.get("model_semantics_match") is not True:
-            failed_gating = True
-        if "permutation_invariance" in gating and not _all_true(case.get("permutation_invariance")):
-            failed_gating = True
-        if failed_gating and status == "passed":
-            reasons.append("inconsistent_status")
-    return list(dict.fromkeys(reasons))
-
-
 def evaluate_release_gate(
     cases: list[Case], *, expected_keys: set[CaseKey] | None = None
 ) -> dict[str, Any]:
-    """Formal release gate: checks required case completeness, duplicates, and gating evidence."""
-    expected = expected_case_keys() if expected_keys is None else set(expected_keys)
-    entry_map: dict[tuple[str, str, str, str], dict[str, Any]] = {}
-    shape_buckets: dict[tuple[str, str, str, str], dict[str, list[str]]] = {}
-
-    def ensure_entry(key: tuple[str, str, str, str]) -> dict[str, Any]:
-        return entry_map.setdefault(
-            key,
-            {
-                "family": key[0],
-                "operator": key[1],
-                "profile": key[2],
-                "direction": key[3],
-                "status_counts": {},
-                "pending_properties": {},
-                "releasable": True,
-                "blocking_reasons": [],
-            },
-        )
-
-    def block(key: tuple[str, str, str, str], shape: dict[str, Any], reasons: list[str]) -> None:
-        entry = ensure_entry(key)
-        if reasons:
-            entry["releasable"] = False
-            for reason in reasons:
-                if reason not in entry["blocking_reasons"]:
-                    entry["blocking_reasons"].append(reason)
-        if key[0] == "gemm" and "K" in shape and "N" in shape:
-            proj = f"{shape['K']}->{shape['N']}"
-            proj_reasons = shape_buckets.setdefault(key, {}).setdefault(proj, [])
-            for reason in reasons:
-                if reason not in proj_reasons:
-                    proj_reasons.append(reason)
-
-    seen_counts: dict[CaseKey, int] = {}
-    invalid_case_count = 0
-    for case in cases:
-        ckey = case_key(case)
-        seen_counts[ckey] = seen_counts.get(ckey, 0) + 1
-        ekey = ckey[:4]
-        entry = ensure_entry(ekey)
-        status = case.get("status", "unknown")
-        entry["status_counts"][status] = entry["status_counts"].get(status, 0) + 1
-        if case.get("pending_properties"):
-            entry["pending_properties"].update(case["pending_properties"])
-        reasons = _gating_failures(case)
-        if {
-            "invalid_case_evidence",
-            "inconsistent_status",
-            "missing_required_evidence",
-            "unconfirmed_model_semantics",
-        } & set(reasons):
-            invalid_case_count += 1
-        block(ekey, case["shape"], reasons)
-
-    seen_keys = set(seen_counts)
-    missing_keys = sorted(expected - seen_keys)
-    duplicate_keys = sorted(k for k, count in seen_counts.items() if count > 1)
-    unexpected_keys = sorted(seen_keys - expected)
-
-    for ckey in missing_keys:
-        block(ckey[:4], dict(ckey[4]), ["missing_required_case"])
-    for ckey in duplicate_keys:
-        block(ckey[:4], dict(ckey[4]), ["duplicate_case"])
-    for ckey in unexpected_keys:
-        block(ckey[:4], dict(ckey[4]), ["unexpected_case"])
-
-    entries = []
-    for key, entry in entry_map.items():
-        if key in shape_buckets:
-            projs = shape_buckets[key]
-            entry["releasable_shapes"] = sorted(p for p, reasons in projs.items() if not reasons)
-            entry["blocked_shapes"] = {
-                p: sorted(reasons) for p, reasons in sorted(projs.items()) if reasons
-            }
-        entries.append(entry)
-
-    missing_binding_entries = [e for e in entries if "missing_binding" in e["blocking_reasons"]]
-    pending_semantics_entries = [
-        e for e in entries if "pending_model_semantics" in e["blocking_reasons"]
-    ]
-    blocked_entries = [e for e in entries if not e["releasable"]]
-    collection_complete = (
-        bool(cases)
-        and bool(expected)
-        and not missing_keys
-        and not duplicate_keys
-        and not unexpected_keys
-        and invalid_case_count == 0
+    """Check every expected key, including the control rows referenced by rejected cases."""
+    return reuse_evidence.evaluate_release_gate(
+        cases, expected_case_keys() if expected_keys is None else expected_keys
     )
-    return {
-        "collection_complete": collection_complete,
-        "all_entries_releasable": collection_complete and len(blocked_entries) == 0,
-        "expected_case_count": len(expected),
-        "observed_case_count": len(cases),
-        "missing_case_count": len(missing_keys),
-        "duplicate_case_count": len(duplicate_keys),
-        "unexpected_case_count": len(unexpected_keys),
-        "invalid_case_count": invalid_case_count,
-        "missing_binding_blocks_release": len(missing_binding_entries) > 0,
-        "missing_binding_entries": [
-            {
-                "family": e["family"],
-                "operator": e["operator"],
-                "profile": e["profile"],
-                "direction": e["direction"],
-            }
-            for e in missing_binding_entries
-        ],
-        "pending_semantics_entries": [
-            {
-                "family": e["family"],
-                "operator": e["operator"],
-                "profile": e["profile"],
-                "direction": e["direction"],
-                "pending_properties": e["pending_properties"],
-            }
-            for e in pending_semantics_entries
-        ],
-        "blocked_entry_count": len(blocked_entries),
-        "releasable_entry_count": len(entries) - len(blocked_entries),
-        "total_entry_count": len(entries),
-        "entries": entries,
-    }
 
 
 def qualify(family: str) -> list[Case]:
@@ -2697,17 +2188,11 @@ def qualify(family: str) -> list[Case]:
         stable_topk=7,
         attention=4,
     )
-    assert len(audit.cases) == expected_counts[family], (family, "incomplete matrix")
+    if len(audit.cases) != expected_counts[family]:
+        raise RuntimeError(f"{family}: incomplete matrix")
     for case in audit.cases:
         validate_case(case)
-        if not case["execution_ok"]:
-            rejection = case["rejection"]
-            assert any(
-                control["operator"] == rejection.get("control_operator", case["operator"])
-                and control["shape"] == rejection["passing_control"]
-                and control["direction"] == rejection.get("control_direction", "forward")
-                and control["execution_ok"]
-                and control["status"] == "passed"
-                for control in audit.cases
-            ), (case, "missing passing control")
+    keys = {case_key(case) for case in audit.cases}
+    if not evaluate_release_gate(audit.cases, expected_keys=keys)["collection_complete"]:
+        raise RuntimeError(f"{family}: invalid qualification evidence or missing passing control")
     return audit.cases
