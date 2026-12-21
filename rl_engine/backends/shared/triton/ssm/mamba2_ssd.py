@@ -18,8 +18,8 @@ def _states(v, delta, a, initial, g=None):
     k = triton.cdiv(t, 128)
     states = initial.new_empty((batch, k, h, 64, 128))
     final = torch.empty_like(initial)
-    scan.summary[(batch * k * h, 8)](
-        v, delta, a, g, states, t, k, h, g is not None, num_warps=4, **_FLAGS
+    scan.summary[(batch * k * h, 2)](
+        v, delta, a, g, states, t, k, h, g is not None, num_warps=8, num_stages=2, **_FLAGS
     )
     scan.carry[(batch * h, 32)](
         states, a, initial, final, t, k, h, g is not None, num_warps=4, **_FLAGS
@@ -41,7 +41,7 @@ def forward(z, xbc, dt, weight, bias, dt_bias, a_log, d, gamma, initial, halo):
     scan.gram[(b * k * h // 8, 4)](v, gram, t, k, h, num_warps=4, **_FLAGS)
     states, final = _states(v, delta, a, initial)
     y = torch.empty_like(z, dtype=torch.float32)
-    scan.output[(b * k * h, 4)](v, delta, a, gram, states, d, y, t, k, h, num_warps=4, **_FLAGS)
+    scan.output[(b * k * h, 4)](v, delta, a, gram, states, d, y, t, k, h, num_warps=8, **_FLAGS)
     out = torch.empty_like(z)
     pw.gated_norm[(b * t * h // 8,)](
         y, z, gamma, out, None, None, None, None, h * 64, False, **_FLAGS
@@ -82,7 +82,7 @@ def backward(tape, final, grad, dstate, dhalo):
     )
     ds, dinitial = _states(v, delta, a, dstate.contiguous(), dy)
     dcb = y.new_empty((count, 128, 128))
-    rev.gram_grad[(count, 4)](dy, v, delta, a, dcb, t, k, h, **_FLAGS)
+    rev.gram_grad[(count, 2)](dy, v, delta, a, dcb, t, k, h, num_warps=8, num_stages=1, **_FLAGS)
     dx = torch.empty_like(y)
     dd = torch.empty_like(a)
     dskip = torch.empty_like(a)
@@ -90,7 +90,9 @@ def backward(tape, final, grad, dstate, dhalo):
     rev.input_grad[(count, 4)](dy, v, delta, a, gram, ds, d, dx, dd, dskip, t, k, h, **_FLAGS)
     db = y.new_empty((b, t, h, 128))
     dc = torch.empty_like(db)
-    rev.bc_grad[(count, 8)](dy, v, delta, a, dcb, states, ds, db, dc, da, t, k, h, **_FLAGS)
+    rev.bc_grad[(count, 8)](
+        dy, v, delta, a, dcb, states, ds, db, dc, da, t, k, h, num_stages=1, **_FLAGS
+    )
     ddt = torch.empty_like(dt)
     rev.decay_grad[(count,)](
         dt,

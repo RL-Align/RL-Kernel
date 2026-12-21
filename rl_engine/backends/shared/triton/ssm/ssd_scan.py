@@ -61,26 +61,33 @@ def summary(V, Delta, A, G, Part, T, K, H: tl.constexpr, REVERSE: tl.constexpr):
     # Suffix-weighted U^T B in forward, g^T (exp(a) C) in reverse.
     s = tl.program_id(0).to(tl.int64)
     start, n, h = locate(s, T, K, H)
-    p = (tl.program_id(1) // 4) * 32 + tl.arange(0, 32)
-    r = (tl.program_id(1) % 4) * 32 + tl.arange(0, 32)
-    t = tl.arange(0, 128)
+    # Stream 16 contraction lanes per step to bound register use.
+    p = tl.arange(0, 64)
+    r = tl.program_id(1) * 64 + tl.arange(0, 64)
     C: tl.constexpr = H * 96
-    a = tl.load(A + s * 128 + t)
-    bc = V + (start + t[:, None]) * C + H * 64 + (h // 8) * 128 + r[None, :]
-    if REVERSE:
-        u = tl.load(
-            G + (start + t[:, None]) * H * 64 + h * 64 + p[None, :], mask=t[:, None] < n, other=0.0
+    contribution = tl.full((64, 64), 0.0, tl.float32)
+    for off in range(8):
+        t = off * 16 + tl.arange(0, 16)
+        a = tl.load(A + s * 128 + t)
+        bc = V + (start + t[:, None]) * C + H * 64 + (h // 8) * 128 + r[None, :]
+        if REVERSE:
+            u = tl.load(
+                G + (start + t[:, None]) * H * 64 + h * 64 + p[None, :],
+                mask=t[:, None] < n,
+                other=0.0,
+            )
+            v = tl.load(bc + H * 16, mask=t[:, None] < n, other=0.0).to(tl.float32)
+            weight = tl.exp(a)
+        else:
+            x = tl.load(
+                V + (start + t[:, None]) * C + h * 64 + p[None, :], mask=t[:, None] < n, other=0.0
+            )
+            u = x.to(tl.float32) * tl.load(Delta + s * 128 + t)[:, None]
+            v = tl.load(bc, mask=t[:, None] < n, other=0.0).to(tl.float32)
+            weight = tl.exp(tl.load(A + s * 128 + n - 1) - a)
+        contribution = tl.dot(
+            tl.trans(u), v * weight[:, None], contribution, input_precision="ieee"
         )
-        v = tl.load(bc + H * 16, mask=t[:, None] < n, other=0.0).to(tl.float32)
-        weight = tl.exp(a)
-    else:
-        x = tl.load(
-            V + (start + t[:, None]) * C + h * 64 + p[None, :], mask=t[:, None] < n, other=0.0
-        )
-        u = x.to(tl.float32) * tl.load(Delta + s * 128 + t)[:, None]
-        v = tl.load(bc, mask=t[:, None] < n, other=0.0).to(tl.float32)
-        weight = tl.exp(tl.load(A + s * 128 + n - 1) - a)
-    contribution = tl.dot(tl.trans(u), v * weight[:, None], input_precision="ieee")
     tl.store(Part + s * 64 * 128 + p[:, None] * 128 + r[None, :], contribution)
 
 
