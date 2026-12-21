@@ -513,7 +513,7 @@ def _tensor_sha256(tensor: torch.Tensor) -> str:
     try:
         return hashlib.sha256(memoryview(raw.numpy())).hexdigest()
     except RuntimeError:
-        return hashlib.sha256(bytes(snap.untyped_storage()[start : start + nbytes])).hexdigest()
+        return hashlib.sha256(bytes(raw.tolist())).hexdigest()
 
 
 def _group_slots_by_storage(slots: list[_TensorSlot]) -> list[list[_TensorSlot]]:
@@ -533,6 +533,32 @@ def _group_slots_by_storage(slots: list[_TensorSlot]) -> list[list[_TensorSlot]]
     return groups
 
 
+def _matches_device(actual: torch.device, expected: DeviceSpec) -> bool:
+    if actual.type != expected.type:
+        return False
+    return expected.index is None or actual.index == expected.index
+
+
+def _is_grad_slot_key(key: str) -> bool:
+    return key.startswith(("grad:", "opt_grad:"))
+
+
+def _expected_slot_device(
+    slot: _TensorSlot,
+    dest: DeviceSpec,
+    *,
+    fingerprint: Optional[_TensorFingerprint],
+    tensor: Optional[torch.Tensor] = None,
+) -> DeviceSpec:
+    if slot.preserve_cpu_origin and dest.type != "cpu":
+        if fingerprint is not None:
+            if fingerprint.origin_device_type == "cpu" and fingerprint.shape == ():
+                return DeviceSpec("cpu")
+        elif tensor is not None and tensor.ndim == 0 and tensor.device.type == "cpu":
+            return DeviceSpec("cpu")
+    return dest
+
+
 def _transfer_shared_storage_group(
     group: list[_TensorSlot],
     transfer_fn: Callable[..., torch.Tensor],
@@ -546,6 +572,25 @@ def _transfer_shared_storage_group(
     nbytes = int(st.nbytes())
     raw = torch.empty(0, dtype=torch.uint8, device=ref.device).set_(st, 0, (nbytes,), (1,))
     moved = transfer_fn(raw, target_device, pin_memory=pin_memory)
+    if (
+        not isinstance(moved, torch.Tensor)
+        or moved.dtype is not torch.uint8
+        or not moved.is_contiguous()
+        or int(moved.numel()) != nbytes
+        or int(moved.storage_offset()) != 0
+        or int(moved.untyped_storage().nbytes()) < nbytes
+    ):
+        detail = (
+            f"dtype={moved.dtype}, contiguous={moved.is_contiguous()}, "
+            f"numel={int(moved.numel())}, storage_offset={int(moved.storage_offset())}, "
+            f"storage_nbytes={int(moved.untyped_storage().nbytes())}"
+            if isinstance(moved, torch.Tensor)
+            else type(moved).__name__
+        )
+        raise OffloadIntegrityError(
+            "transfer_tensor returned invalid backing-storage layout: expected contiguous uint8 "
+            f"tensor with numel={nbytes} and storage_offset=0, got ({detail})"
+        )
     new_st = moved.untyped_storage()
     views = {
         k: torch.empty(0, dtype=t.dtype, device=moved.device).set_(
@@ -568,8 +613,17 @@ def _fingerprint_tensor(tensor: torch.Tensor, *, include_checksum: bool) -> _Ten
 
 
 def _verify_fingerprint(
-    label: str, tensor: torch.Tensor, expected: _TensorFingerprint, *, verify_checksum: bool
+    label: str,
+    tensor: torch.Tensor,
+    expected: _TensorFingerprint,
+    *,
+    verify_checksum: bool,
+    expected_device: Optional[DeviceSpec] = None,
 ) -> None:
+    if expected_device is not None and not _matches_device(tensor.device, expected_device):
+        raise OffloadIntegrityError(
+            f"restored {label!r} device mismatch: expected {expected_device}, got {tensor.device}"
+        )
     if tuple(int(d) for d in tensor.shape) != expected.shape:
         raise OffloadIntegrityError(
             f"restored {label!r} shape mismatch: expected {expected.shape}, "
@@ -663,7 +717,11 @@ class TrainStateOffloadController:
             "optimizer": {},
         }
         self._tracked_opt_params: list[tuple[str, torch.Tensor]] = []
-        self._param_alias_groups: list[tuple[_AliasMember, ...]] = []
+        self._alias_groups: dict[str, list[tuple[_AliasMember, ...]]] = {
+            "parameters": [],
+            "optimizer": [],
+        }
+        self._persistent_param_alias_groups: list[tuple[_AliasMember, ...]] = []
         self._quarantine_reason: Optional[str] = None
         self._accounting_history: list[OffloadAccountingRecord] = []
         self._step_counter = 0
@@ -763,8 +821,8 @@ class TrainStateOffloadController:
             _add(key, key.replace("opt_param:", "opt_grad:", 1), param, False)
         return slots, tracked
 
-    def _inspect_parameter_layout(
-        self, slots: list[_TensorSlot], *, has_engine_hook: bool
+    def _inspect_slot_layout(
+        self, target: str, slots: list[_TensorSlot], *, has_engine_hook: bool
     ) -> list[tuple[_AliasMember, ...]]:
         alias_groups: list[tuple[_AliasMember, ...]] = []
         for group in _group_slots_by_storage(slots):
@@ -785,8 +843,8 @@ class TrainStateOffloadController:
             ):
                 keys = ", ".join(k for k, _ in tensors)
                 raise OffloadStateError(
-                    f"refusing to offload slice/view parameter(s) [{keys}] into unowned backing "
-                    f"storage ({st_nbytes}B) under strategy={self.config.strategy.value!r} "
+                    f"refusing to offload slice/view {target} tensor(s) [{keys}] into unowned "
+                    f"backing storage ({st_nbytes}B) under strategy={self.config.strategy.value!r} "
                     "without paired engine hooks or a tracked full-buffer owner"
                 )
             if len(group) > 1:
@@ -804,12 +862,13 @@ class TrainStateOffloadController:
                 )
         return alias_groups
 
-    def _verify_parameter_aliases(self, slots: Optional[list[_TensorSlot]] = None) -> None:
-        if not self._param_alias_groups:
+    def _verify_aliases(
+        self, alias_groups: list[tuple[_AliasMember, ...]], slots: list[_TensorSlot]
+    ) -> None:
+        if not alias_groups:
             return
-        resolved = self._collect_parameter_slots()[0] if slots is None else slots
-        slot_map = {s.key: s for s in resolved}
-        for group in self._param_alias_groups:
+        slot_map = {s.key: s for s in slots}
+        for group in alias_groups:
             ptrs: set[int] = set()
             for m in group:
                 slot = slot_map.get(m.key)
@@ -957,6 +1016,7 @@ class TrainStateOffloadController:
                         keep_cpu = all(
                             s.preserve_cpu_origin
                             and expected[s.key].origin_device_type == "cpu"
+                            and expected[s.key].shape == ()
                             and dest.type != "cpu"
                             and not self.runtime.virtual_device_emulation
                             for s in group
@@ -980,14 +1040,19 @@ class TrainStateOffloadController:
             # Synchronize device stream AFTER restore before verification/compute.
             self._sync_if_required(dest)
             for slot in slots:
+                expected_dev = (
+                    None
+                    if self.runtime.virtual_device_emulation
+                    else _expected_slot_device(slot, dest, fingerprint=expected[slot.key])
+                )
                 _verify_fingerprint(
                     slot.key,
                     slot.get_tensor(),
                     expected[slot.key],
                     verify_checksum=self.config.verify_checksum_on_restore,
+                    expected_device=expected_dev,
                 )
-            if target == "parameters":
-                self._verify_parameter_aliases(slots)
+            self._verify_aliases(self._alias_groups[target], slots)
         except Exception as exc:
             if mutated_count > 0 or isinstance(exc, OffloadIntegrityError):
                 self._quarantine(target, f"restore failed: {exc}")
@@ -1025,9 +1090,17 @@ class TrainStateOffloadController:
         fn = self._engine_offload_parameters_hook
         hook = (lambda: fn(self.model)) if fn is not None else None
         slots, tracked_opt_params = self._collect_parameter_slots(discover_opt_aliases=True)
-        alias_groups = self._inspect_parameter_layout(slots, has_engine_hook=hook is not None)
+        alias_groups = self._inspect_slot_layout(
+            "parameters", slots, has_engine_hook=hook is not None
+        )
         result = self._offload_target("parameters", slots, hook)
-        self._tracked_opt_params, self._param_alias_groups = tracked_opt_params, alias_groups
+        self._tracked_opt_params = tracked_opt_params
+        self._alias_groups["parameters"] = alias_groups
+        self._persistent_param_alias_groups = [
+            data_group
+            for group in alias_groups
+            if len(data_group := tuple(m for m in group if not _is_grad_slot_key(m.key))) > 1
+        ]
         return result
 
     def restore_parameters(
@@ -1053,7 +1126,13 @@ class TrainStateOffloadController:
         self._require_state("optimizer", StateResidency.RESIDENT_DEVICE, "offload")
         opt, fn = self.optimizer, self._engine_offload_optimizer_hook
         hook = (lambda: fn(opt)) if fn is not None else None
-        return self._offload_target("optimizer", self._optimizer_slots(), hook)
+        slots = self._optimizer_slots()
+        alias_groups = self._inspect_slot_layout(
+            "optimizer", slots, has_engine_hook=hook is not None
+        )
+        result = self._offload_target("optimizer", slots, hook)
+        self._alias_groups["optimizer"] = alias_groups
+        return result
 
     def restore_optimizer(
         self, device: Optional[DeviceSpec | torch.device | str] = None
@@ -1100,24 +1179,46 @@ class TrainStateOffloadController:
                 f"training/optimizer step rejected: optimizer state is in state "
                 f"{self.optimizer_state.value!r}, expected 'resident_device'"
             )
+        opt_slots = self._optimizer_slots() if self.optimizer is not None else []
         if not self.runtime.virtual_device_emulation:
-            expected_type = self.config.device_spec.type
+            expected_dev = self.config.device_spec
             for name, param in self.model.named_parameters(remove_duplicate=True):
-                if param.device.type != expected_type:
+                if not _matches_device(param.device, expected_dev):
                     raise OffloadStateError(
-                        f"parameter {name!r} resides on {param.device}, expected {expected_type}"
+                        f"parameter {name!r} resides on {param.device}, expected {expected_dev}"
                     )
-                if param.grad is not None and param.grad.device.type != expected_type:
+                if param.grad is not None and not _matches_device(param.grad.device, expected_dev):
                     raise OffloadStateError(
                         f"gradient for {name!r} resides on {param.grad.device}, "
-                        f"expected {expected_type}"
+                        f"expected {expected_dev}"
                     )
             for key, param in self._tracked_opt_params:
-                if param.device.type != expected_type:
+                if not _matches_device(param.device, expected_dev):
                     raise OffloadStateError(
-                        f"parameter {key!r} resides on {param.device}, expected {expected_type}"
+                        f"parameter {key!r} resides on {param.device}, expected {expected_dev}"
                     )
-        self._verify_parameter_aliases()
+                if param.grad is not None and not _matches_device(param.grad.device, expected_dev):
+                    raise OffloadStateError(
+                        f"gradient for {key!r} resides on {param.grad.device}, "
+                        f"expected {expected_dev}"
+                    )
+            opt_fps = self._fingerprints["optimizer"]
+            for slot in opt_slots:
+                tensor = slot.get_tensor()
+                slot_expected = _expected_slot_device(
+                    slot, expected_dev, fingerprint=opt_fps.get(slot.key), tensor=tensor
+                )
+                if not _matches_device(tensor.device, slot_expected):
+                    raise OffloadStateError(
+                        f"optimizer state {slot.key!r} resides on {tensor.device}, "
+                        f"expected {slot_expected}"
+                    )
+        if self._persistent_param_alias_groups:
+            self._verify_aliases(
+                self._persistent_param_alias_groups, self._collect_parameter_slots()[0]
+            )
+        if opt_slots and self._alias_groups["optimizer"]:
+            self._verify_aliases(self._alias_groups["optimizer"], opt_slots)
 
     def guarded_step(self, step_fn: Optional[Callable[[], _T]] = None) -> _T:
         """Execute a training or optimizer step only when all required states are resident."""

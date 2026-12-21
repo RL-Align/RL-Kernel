@@ -12,9 +12,11 @@ import torch
 
 from rl_engine.integrations.common.runtime import FrameworkOperatorIntegration
 from rl_engine.integrations.engines.train.offload import (
+    DeviceSpec,
     EngineShardingStrategy,
     OffloadConfigError,
     OffloadScope,
+    OffloadStateError,
     ShardingOffloadConfig,
     TrainStateOffloadController,
 )
@@ -59,6 +61,12 @@ class MegatronIntegration(FrameworkOperatorIntegration):
         return self.execute("logp", native, *args, **kwargs)
 
 
+def _require_pos_int(raw: Any, name: str) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        raise OffloadConfigError(f"{name} must be a positive int, got {raw!r}")
+    return raw
+
+
 def sharding_offload_config_from_megatron(
     megatron_config: Any,
     *,
@@ -76,14 +84,32 @@ def sharding_offload_config_from_megatron(
             "megatron_config.use_distributed_optimizer must be a bool, "
             f"got {type(use_dist_opt).__name__}"
         )
-    tp_size = getattr(megatron_config, "tensor_model_parallel_size", 1)
+    ws = _require_pos_int(world_size, "world_size")
+    tp_size = _require_pos_int(
+        getattr(megatron_config, "tensor_model_parallel_size", 1), "tensor_model_parallel_size"
+    )
+    pp_size = _require_pos_int(
+        getattr(megatron_config, "pipeline_model_parallel_size", 1), "pipeline_model_parallel_size"
+    )
+    cp_size = _require_pos_int(
+        getattr(megatron_config, "context_parallel_size", 1), "context_parallel_size"
+    )
+    model_parallel = tp_size * pp_size * cp_size
     dp_size = getattr(megatron_config, "data_parallel_size", None)
     if dp_size is None:
-        if isinstance(tp_size, bool) or not isinstance(tp_size, int) or tp_size < 1:
+        if ws % model_parallel != 0:
             raise OffloadConfigError(
-                f"tensor_model_parallel_size must be a positive int, got {tp_size!r}"
+                "world_size must be divisible by tp*pp*cp when data_parallel_size is omitted "
+                f"(world_size={ws}, tp={tp_size}, pp={pp_size}, cp={cp_size})"
             )
-        dp_size = max(1, world_size // tp_size) if world_size >= tp_size else 1
+        dp_size = ws // model_parallel
+    else:
+        dp_size = _require_pos_int(dp_size, "data_parallel_size")
+        if dp_size * model_parallel > ws or ws % (dp_size * model_parallel) != 0:
+            raise OffloadConfigError(
+                "dp*tp*pp*cp must divide world_size "
+                f"(dp={dp_size}, tp={tp_size}, pp={pp_size}, cp={cp_size}, world_size={ws})"
+            )
     strategy = (
         EngineShardingStrategy.MEGATRON_DISTRIBUTED_OPTIMIZER
         if use_dist_opt
@@ -139,8 +165,24 @@ def create_megatron_offload_controller(
             for oa, ra in pairs:
                 ofn, rfn = getattr(owner, oa, None), getattr(owner, ra, None)
                 if callable(ofn) and callable(rfn):
+                    expected_dev = resolved_config.device_spec
+
+                    def _restore_wired(
+                        _x: Any,
+                        dest: DeviceSpec,
+                        _f: Callable[[], None] = rfn,
+                        _expected: DeviceSpec = expected_dev,
+                        _method: str = ra,
+                    ) -> None:
+                        if dest != _expected:
+                            raise OffloadStateError(
+                                f"Megatron native {_method}() only restores to configured device "
+                                f"{_expected}, cannot restore to {dest}"
+                            )
+                        _f()
+
                     controller_kwargs[off_key] = lambda _x, _f=ofn: _f()
-                    controller_kwargs[res_key] = lambda _x, _d, _f=rfn: _f()
+                    controller_kwargs[res_key] = _restore_wired
                     return
 
     _wire(
