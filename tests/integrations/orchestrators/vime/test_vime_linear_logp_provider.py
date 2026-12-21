@@ -98,10 +98,11 @@ def test_provider_runs_locally_with_cp2_row_metadata():
     }
 
 
-def test_sparse_provider_reuses_logits_temperature_and_monitoring_entropy(monkeypatch):
+@pytest.mark.parametrize("with_entropy_grad", [False, True])
+def test_sparse_provider_only_supports_monitoring_entropy(monkeypatch, with_entropy_grad):
     monkeypatch.setattr(torch.version, "hip", "test")
     request = _structural_request(with_entropy=True)
-    request.with_entropy_grad = False
+    request.with_entropy_grad = with_entropy_grad
     request.temperature = 0.7
     support = torch.tensor([[0, 2], [1, 5], [0, 6]])
     request.metadata["top_p_sparse_token_ids"] = support
@@ -123,6 +124,11 @@ def test_sparse_provider_reuses_logits_temperature_and_monitoring_entropy(monkey
     from rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider import (
         _provider_impl,
     )
+
+    if with_entropy_grad:
+        with pytest.raises(LinearLogpProviderUnavailable, match="sparse.*entropy gradients"):
+            _provider_impl(request, linear_logp=Sparse())
+        return
 
     result = _provider_impl(request, linear_logp=Sparse())
     assert torch.equal(result.logp, torch.ones(3, 1))
@@ -380,3 +386,109 @@ def test_production_route_rejects_rlkernel_provider_configuration(monkeypatch):
         clear_active_integration("megatron")
 
     assert "logp" not in integration.readback()["operators"]
+
+
+@pytest.mark.parametrize("npu_available", [False, True])
+def test_installed_megatron_route_receives_shared_inputs(monkeypatch, npu_available):
+    from rl_engine.integrations.common.training_logp import (
+        TrainingLogpInputs,
+        compute_training_logp,
+    )
+    from rl_engine.integrations.engines.train.megatron import runtime
+
+    monkeypatch.setenv("VIME_RL_KERNEL_STRICT", "1")
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(framework_operators, "_require_nvidia_cuda", lambda *_args: None)
+    observed = []
+
+    class Scorer:
+        backend_id = "test.cpu"
+        provenance = {"actual_backend": backend_id}
+
+        def __call__(self, hidden, weight, targets, bias, **kwargs):
+            values = torch.nn.functional.linear(hidden, weight, bias)[:, :7]
+            return values.log_softmax(-1)[torch.arange(len(targets)), targets]
+
+    scorer = Scorer()
+
+    def score(inputs, *, linear_logp=None):
+        assert isinstance(inputs, TrainingLogpInputs)
+        observed.append(inputs)
+        return compute_training_logp(inputs, linear_logp=linear_logp)
+
+    monkeypatch.setattr(runtime, "compute_training_logp", score)
+    monkeypatch.setattr(runtime, "LinearLogpWrapper", lambda: scorer)
+    monkeypatch.setattr(runtime, "_patch_layer_alignment_diagnostics", lambda: None)
+    patches = []
+    monkeypatch.setattr(runtime, "_npu_available", lambda: npu_available)
+    monkeypatch.setattr(runtime, "_patch_npu_logp", lambda: patches.append("npu"))
+    monkeypatch.setattr(runtime, "_patch_strict_logp_output_layer", lambda: patches.append("gpu"))
+    clear_active_integration("megatron")
+    try:
+        integration = runtime.install_megatron_integration(
+            IntegrationPlan.from_case_ids(logp="R/R"), attention_classes=(), ffn_classes=()
+        )
+        assert patches == ["npu" if npu_available else "gpu"]
+        expected_hook = (
+            "megatron.core.models.gpt.gpt_model.GPTModel.output_layer,"
+            "megatron.core.tensor_parallel.vocab_parallel_cross_entropy"
+            if npu_available
+            else "rl_engine.integrations.common.training_logp.compute_training_logp,"
+            "megatron.core.transformer.linear_cross_entropy.LinearCrossEntropyModule.forward"
+        )
+        assert integration.readback()["installed_hooks"]["logp"] == expected_hook
+        request = _structural_request()
+        result = provider(request)
+        assert observed[0].hidden is request.context.hidden
+        assert observed[0].weight is request.context.projection.weight
+        assert observed[0].target_ids is request.target_ids
+        result.logp.sum().backward()
+        assert request.context.hidden.grad is not None
+        assert result.provenance["execution"]["role"] == "vime_training_linear_logp"
+    finally:
+        clear_active_integration("megatron")
+
+
+def test_legacy_provider_exports_shared_result_and_exception():
+    from rl_engine.integrations.common import training_logp
+    from rl_engine.integrations.vime import linear_logp_provider as legacy
+
+    assert legacy.LinearLogpResult is training_logp.LinearLogpResult
+    assert legacy.LinearLogpProviderUnavailable is training_logp.LinearLogpProviderUnavailable
+    assert legacy.provider is provider
+
+
+@pytest.mark.parametrize("reuse_logits", [False, True])
+def test_strict_provider_rejects_missing_vocab_start_on_nonzero_tp_rank(monkeypatch, reuse_logits):
+    from rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider import (
+        _provider_impl,
+    )
+
+    monkeypatch.setenv("VIME_RL_KERNEL_STRICT", "1")
+    request = _structural_request()
+    request.metadata.update(tp_rank=1, tp_world_size=2, padded_vocab_size=16, real_vocab_size=15)
+    request.tensor_parallel_group = SimpleNamespace(rank=lambda: 1, size=lambda: 2)
+    request.context.vocab_partition.local_start = None
+    request.context.vocab_partition.padded_size = 16
+    request.context.vocab_partition.real_size = 15
+    request.context.reuse_local_logits = reuse_logits
+    request.context.local_logits = request.logits
+
+    class MustNotScore:
+        def __call__(self, *args, **kwargs):
+            raise AssertionError("invalid partition reached the scorer")
+
+        def from_local_logits(self, *args, **kwargs):
+            raise AssertionError("invalid partition reached the scorer")
+
+    with pytest.raises(RuntimeError, match="vocabulary shard start"):
+        _provider_impl(request, linear_logp=MustNotScore())
+
+
+def test_vime_preserves_tile_environment_override(monkeypatch):
+    monkeypatch.setenv("RL_KERNEL_LOGPROB_NUM_VOCAB_TILES", "2")
+    request = _request()
+    del request.metadata["num_vocab_tiles"]
+    assert provider(request).provenance["num_vocab_tiles"] == 2
+    request.metadata["num_vocab_tiles"] = 4
+    assert provider(request).provenance["num_vocab_tiles"] == 4
