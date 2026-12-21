@@ -162,9 +162,7 @@ def iter_normalized_mapping_entries(
     elif isinstance(value, (list, tuple)):
         for index, item in enumerate(value):
             if isinstance(item, (Mapping, list, tuple)):
-                yield from iter_normalized_mapping_entries(
-                    item, prefix=(*prefix, str(index))
-                )
+                yield from iter_normalized_mapping_entries(item, prefix=(*prefix, str(index)))
 
 
 def collect_dotted_path_evidence(
@@ -1200,6 +1198,80 @@ def normalize_accumulator_dtype(value: Any) -> str | None:
     return normalized
 
 
+# Decimal evidence fields (split counts/sizes, topology ranks, phase counts) are
+# small integers. Parsing is bounded so oversized digit strings fail closed
+# through the normal evidence/issue path instead of hitting Python's integer
+# string conversion limit.
+MAX_EVIDENCE_INT_DIGITS = 64
+
+
+def parse_evidence_int(value: Any) -> int | None:
+    """Parse a strict decimal integer string, returning None when invalid."""
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    if re.fullmatch(r"-?[0-9]+", stripped) is None:
+        return None
+    if len(stripped.lstrip("-")) > MAX_EVIDENCE_INT_DIGITS:
+        return None
+    try:
+        return int(stripped)
+    except (ValueError, OverflowError):
+        return None
+
+
+SCALAR_BACKEND_ALIAS_PATHS: dict[tuple[str, ...], str] = {
+    ("execution", "operator"): "execution.operator",
+    ("operator",): "operator",
+}
+
+
+def register_scalar_backend_alias(
+    evidence: dict[str, list[tuple[str, str]]],
+    *,
+    segments: tuple[str, ...],
+    raw_value: Any,
+    key_label: str,
+) -> None:
+    """Collect a scalar ``execution.operator``/``operator`` backend alias.
+
+    Shared by raw provenance extraction and auxiliary-evidence validation so both
+    paths reject blank values and cross-alias conflicts identically. Mapping
+    values are namespaces (for example ``execution.operator.{backend_id,...}``)
+    and are ignored here.
+    """
+    label = SCALAR_BACKEND_ALIAS_PATHS.get(tuple(segments))
+    if label is None or raw_value is None:
+        return
+    if isinstance(raw_value, Mapping):
+        return
+    if isinstance(raw_value, str):
+        if not raw_value.strip():
+            raise ValueError(f"invalid scalar backend at {label}: {raw_value!r}")
+        evidence.setdefault(label, []).append((key_label, raw_value))
+        return
+    raise ValueError(f"invalid scalar backend at {label}: {raw_value!r}")
+
+
+def validate_scalar_backend_aliases(evidence: Mapping[str, list[tuple[str, str]]]) -> None:
+    values = {value for occurrences in evidence.values() for _, value in occurrences}
+    if len(values) > 1:
+        details = ", ".join(sorted(values))
+        raise ValueError(f"conflicting scalar actual backend evidence: {details}")
+
+
+def scalar_backend_alias_value(
+    evidence: Mapping[str, list[tuple[str, str]]],
+) -> tuple[str | None, str | None]:
+    """Return the fixed-precedence scalar alias value and label."""
+    validate_scalar_backend_aliases(evidence)
+    for label in ("execution.operator", "operator"):
+        occurrences = evidence.get(label)
+        if occurrences:
+            return occurrences[0][1], label
+    return None, None
+
+
 SELECTOR_DEPENDENT_TAILS = frozenset(
     {
         "attention_phase",
@@ -1582,31 +1654,15 @@ def extract_actual_backend(provenance: Mapping[str, Any], *, role: str) -> tuple
         details = ", ".join(f"{path}={item!r}" for path, item in direct)
         raise ValueError(f"conflicting actual backend evidence: {details}")
 
-    scalar_labels = {
-        ("execution", "operator"): "execution.operator",
-        ("operator",): "operator",
-    }
-    scalar_evidence: dict[tuple[str, ...], list[str]] = {}
+    scalar_evidence: dict[str, list[tuple[str, str]]] = {}
     for entry_path, raw in iter_normalized_mapping_entries(mapping):
-        if entry_path not in scalar_labels:
-            continue
-        if raw is None:
-            continue
-        if isinstance(raw, str):
-            if not raw.strip():
-                raise ValueError(
-                    f"invalid scalar backend at {scalar_labels[entry_path]}: {raw!r}"
-                )
-            scalar_evidence.setdefault(entry_path, []).append(raw)
-            continue
-        if isinstance(raw, Mapping):
-            # A mapping under execution.operator is expected; ignore it here.
-            continue
-        raise ValueError(f"invalid scalar backend at {scalar_labels[entry_path]}: {raw!r}")
-    scalar_values = {value for values in scalar_evidence.values() for value in values}
-    if len(scalar_values) > 1:
-        details = ", ".join(sorted(scalar_values))
-        raise ValueError(f"conflicting scalar actual backend evidence: {details}")
+        register_scalar_backend_alias(
+            scalar_evidence,
+            segments=entry_path,
+            raw_value=raw,
+            key_label=".".join(entry_path),
+        )
+    validate_scalar_backend_aliases(scalar_evidence)
 
     gemm_evidence: list[tuple[str, str]] = []
     for path in ("execution.gemm_backend", "gemm_backend"):
@@ -1697,11 +1753,11 @@ def extract_actual_backend(provenance: Mapping[str, Any], *, role: str) -> tuple
         if present:
             return value, path
 
-    if scalar_values:
+    if scalar_evidence:
         # Fixed alias precedence independent of mapping key insertion order.
-        for target_path in (("execution", "operator"), ("operator",)):
-            if target_path in scalar_evidence:
-                return scalar_evidence[target_path][0], scalar_labels[target_path]
+        scalar_value, scalar_label = scalar_backend_alias_value(scalar_evidence)
+        if scalar_value is not None and scalar_label is not None:
+            return scalar_value, scalar_label
 
     for path in ("semantic_instance.backend_id", "backend_id", "readback.backend_id"):
         present, value = _present_backend(mapping, path)

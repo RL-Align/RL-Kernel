@@ -56,9 +56,12 @@ from rl_engine.runtime.provenance.readback import (
     normalize_accumulator_dtype,
     normalize_field_key,
     normalize_field_segments,
+    parse_evidence_int,
     placeholder_tokens_in,
     platform_token_mismatch,
+    register_scalar_backend_alias,
     scan_fallback,
+    validate_scalar_backend_aliases,
     sha256_hex,
     validate_kv_recipe_id,
 )
@@ -3787,9 +3790,10 @@ def _split_plan_conflicts(
 def _parse_aux_int(value: str, key: str) -> int:
     if value.strip().lower() in {"none", "null"}:
         raise ValueError(f"auxiliary split evidence {key} must be an int")
-    if re.fullmatch(r"-?[0-9]+", value.strip()) is None:
+    parsed = parse_evidence_int(value)
+    if parsed is None:
         raise ValueError(f"auxiliary split evidence {key} must be an int")
-    return int(value)
+    return parsed
 
 
 _AUX_REQUESTED_SPLIT_CANONICALS = frozenset({"requested_mode", "requested_split_size"})
@@ -3800,6 +3804,7 @@ def _extract_aux_split_plan_evidence(
 ) -> tuple[dict[str, Any] | None, str | None, list[str]]:
     problems: list[str] = []
     plan: dict[str, Any] = {}
+    requested_only_plan: dict[str, Any] = {}
     boundary_hashes: list[str] = []
     has_actual_evidence = False
     for key in aux:
@@ -3827,8 +3832,9 @@ def _extract_aux_split_plan_evidence(
             continue
         if tail in _SPLIT_PLAN_FIELD_MAP:
             canonical = _SPLIT_PLAN_FIELD_MAP[tail]
-            if not has_actual_evidence and canonical in _AUX_REQUESTED_SPLIT_CANONICALS:
-                continue
+            requested_only = (
+                not has_actual_evidence and canonical in _AUX_REQUESTED_SPLIT_CANONICALS
+            )
             try:
                 if canonical in {"requested_mode", "actual_mode"}:
                     if value not in SPLIT_MODES:
@@ -3876,6 +3882,12 @@ def _extract_aux_split_plan_evidence(
                     parsed = value
             except ValueError as exc:
                 problems.append(f"{key}: {exc}")
+                continue
+            if requested_only:
+                if canonical in requested_only_plan and requested_only_plan[canonical] != parsed:
+                    problems.append(f"conflicting auxiliary requested split evidence at {key}")
+                else:
+                    requested_only_plan[canonical] = parsed
                 continue
             if canonical in plan and plan[canonical] != parsed:
                 problems.append(f"conflicting auxiliary split plan evidence at {key}")
@@ -4639,6 +4651,16 @@ _PHASE_MARKER_TAILS = frozenset(
     }
 )
 _PHASE_SOURCE_PREFIXES = frozenset({"registry", "vllm", "megatron", "vime"})
+_PHASE_EXTENSION_TAILS = frozenset(
+    {
+        "attention_phase",
+        "attention_mode",
+        "prefill_request_count",
+        "decode_request_count",
+        "chunked_prefill_attested",
+        "captured_attention_phases",
+    }
+)
 _PHASE_NON_MARKER_SEGMENTS = frozenset(
     {
         "request",
@@ -4742,7 +4764,8 @@ def _validate_non_dispatch_phase_aux(
                         "phase marker conflicts with phase_scope",
                     )
         elif tail in {"prefill_request_count", "decode_request_count"}:
-            if re.fullmatch(r"[0-9]+", lowered) is None:
+            count = parse_evidence_int(lowered)
+            if count is None or re.fullmatch(r"[0-9]+", lowered) is None:
                 _add_issue(
                     issues,
                     OPERATOR_PHASE_MISMATCH,
@@ -4750,7 +4773,6 @@ def _validate_non_dispatch_phase_aux(
                     "request count phase marker must be a nonnegative int",
                 )
                 continue
-            count = int(lowered)
             if count <= 0:
                 continue
             if tail == "prefill_request_count":
@@ -5007,11 +5029,22 @@ def _validate_entry_phase_rules(
         else:
             world_raw = dispatch_aux["dispatch.pcp_cp_world_size"]
             rank_raw = dispatch_aux["dispatch.pcp_cp_rank"]
-            world_ok = re.fullmatch(r"[0-9]+", world_raw) is not None and int(world_raw) > 0
+            world_value = (
+                parse_evidence_int(world_raw)
+                if re.fullmatch(r"[0-9]+", world_raw) is not None
+                else None
+            )
+            rank_value = (
+                parse_evidence_int(rank_raw)
+                if re.fullmatch(r"[0-9]+", rank_raw) is not None
+                else None
+            )
+            world_ok = world_value is not None and world_value > 0
             rank_ok = (
-                re.fullmatch(r"[0-9]+", rank_raw) is not None
+                rank_value is not None
                 and world_ok
-                and 0 <= int(rank_raw) < int(world_raw)
+                and world_value is not None
+                and 0 <= rank_value < world_value
             )
             if (
                 not world_ok
@@ -5080,6 +5113,10 @@ def _topology_segment_is_requested(segment: str) -> bool:
     )
 
 
+def _is_explicit_topology_field(segment: str) -> bool:
+    return _TOPOLOGY_AUX_RE.fullmatch(segment) is not None or segment in _TOPOLOGY_AUX_ALIASES
+
+
 def _topology_aux_target(tail: str, segments: list[str]) -> tuple[str | None, str] | None:
     match = _TOPOLOGY_AUX_RE.fullmatch(tail)
     if match is not None:
@@ -5130,7 +5167,15 @@ def _validate_aux_topology_evidence(
                 "execution topology evidence must be an integer",
             )
             continue
-        value = int(aux_value.strip())
+        value = parse_evidence_int(aux_value)
+        if value is None:
+            _add_issue(
+                issues,
+                TOPOLOGY_MEMBERSHIP,
+                path,
+                "execution topology evidence must be an integer",
+            )
+            continue
         axis, kind = target
         if axis is None:
             expected = topology.world_size if kind == "world_size" else topology.rank
@@ -5155,10 +5200,16 @@ def _validate_aux_topology_evidence(
         and re.fullmatch(r"[0-9]+", world_raw) is not None
         and re.fullmatch(r"[0-9]+", rank_raw) is not None
     ):
-        world = int(world_raw)
-        rank = int(rank_raw)
+        world = parse_evidence_int(world_raw)
+        rank = parse_evidence_int(rank_raw)
         cp_axis = topology.groups["cp"]
-        if world > 0 and 0 <= rank < world and (world != cp_axis.size or rank != cp_axis.rank):
+        if (
+            world is not None
+            and rank is not None
+            and world > 0
+            and 0 <= rank < world
+            and (world != cp_axis.size or rank != cp_axis.rank)
+        ):
             _add_issue(
                 issues,
                 TOPOLOGY_MEMBERSHIP,
@@ -5240,6 +5291,11 @@ def _walk_mapping_topology_evidence(
                 continue
             if any(_topology_segment_is_requested(part) for part in lowered_parts[:-1]):
                 continue
+            if any(_is_explicit_topology_field(part) for part in lowered_parts[:-1]):
+                prefix = f"{label}." if label else ""
+                raise ValueError(
+                    f"{prefix}{'.'.join(child_parts)} malformed execution topology evidence"
+                )
             tail = lowered_parts[-1]
             target = _topology_aux_target(tail, list(lowered_parts[:-1]))
             if target is not None:
@@ -5487,6 +5543,45 @@ def _aux_sequence_backend_direct(segments: tuple[str, ...]) -> bool:
     return rest in (["actual_backend"], ["operator", "actual_backend"])
 
 
+def _validate_aux_scalar_backend_aliases(
+    aux: Mapping[str, str],
+    *,
+    op_path: str,
+    issues: list[RuntimeProvenanceIssue],
+) -> None:
+    """Apply the raw scalar backend alias consistency rule to aux evidence."""
+    evidence: dict[str, list[tuple[str, str]]] = {}
+    for aux_key in sorted(aux):
+        if has_malformed_field_segments(aux_key):
+            continue
+        relative = _strip_aux_source_prefix(normalize_field_segments(aux_key))
+        try:
+            register_scalar_backend_alias(
+                evidence,
+                segments=relative,
+                raw_value=aux[aux_key],
+                key_label=aux_key,
+            )
+        except ValueError as exc:
+            _add_issue(
+                issues,
+                OPERATOR_POLICY_INVALID,
+                f"{op_path}.auxiliary_evidence.{aux_key}",
+                str(exc),
+            )
+    try:
+        validate_scalar_backend_aliases(evidence)
+    except ValueError as exc:
+        keys = sorted(key for occurrences in evidence.values() for key, _ in occurrences)
+        path_key = keys[0] if keys else "operator"
+        _add_issue(
+            issues,
+            OPERATOR_POLICY_INVALID,
+            f"{op_path}.auxiliary_evidence.{path_key}",
+            str(exc),
+        )
+
+
 def _validate_aux_actual_backend_evidence(
     entry: Qwen4OperatorEntry,
     *,
@@ -5675,9 +5770,9 @@ def _canonical_aux_alias_value(segments: tuple[str, ...], value: str) -> Any:
             return ("bool", True)
         return ("raw", value)
     if tail in _AUX_SPLIT_INT_ALIAS_FIELDS:
-        stripped = value.strip()
-        if re.fullmatch(r"-?[0-9]+", stripped):
-            return ("int", int(stripped))
+        parsed_int = parse_evidence_int(value)
+        if parsed_int is not None:
+            return ("int", parsed_int)
         return ("raw", value)
     if tail == "actual_split_boundaries":
         try:
@@ -5719,101 +5814,24 @@ def _validate_aux_policy_evidence(
         )
         tail = segments[-1]
         lowered_value = aux_value.strip().lower()
-        aux_path = f"{op_path}.auxiliary_evidence.{aux_key}"
-        kernel_path = _aux_source_field_recognized(
-            segments, _AUX_KERNEL_EVIDENCE_FIELDS, _SOURCE_FIELD_SCOPES
-        )
-        schedule_path = _aux_source_field_recognized(
-            segments, _AUX_SCHEDULE_EVIDENCE_FIELDS, _SOURCE_FIELD_SCOPES
-        )
-        acc_path = _aux_source_field_recognized(
-            segments, _AUX_SCOPED_ACCUMULATOR_EVIDENCE_FIELDS, _SOURCE_FIELD_SCOPES
-        )
-        split_acc_path = tail == "split_kv_accum_dtype"
-        requested_path = _aux_source_field_recognized(
-            segments, _AUX_REQUESTED_BACKEND_EVIDENCE_FIELDS, _REQUESTED_BACKEND_SCOPES
-        )
-        if _aux_source_field_malformed(
-            segments,
-            _AUX_KERNEL_EVIDENCE_FIELDS
-            | _AUX_SCHEDULE_EVIDENCE_FIELDS
-            | _AUX_SCOPED_ACCUMULATOR_EVIDENCE_FIELDS,
-            _SOURCE_FIELD_SCOPES,
-        ) or _aux_source_field_malformed(
-            segments,
-            _AUX_REQUESTED_BACKEND_EVIDENCE_FIELDS,
-            _REQUESTED_BACKEND_SCOPES,
+        if any(part in _PHASE_EXTENSION_TAILS for part in segments[:-1]) and not any(
+            part in _PHASE_NON_MARKER_SEGMENTS for part in segments
         ):
             _add_issue(
                 issues,
                 OPERATOR_POLICY_INVALID,
-                aux_path,
-                "malformed kernel/schedule/accumulator/requested auxiliary path",
+                f"{op_path}.auxiliary_evidence.{aux_key}",
+                "malformed phase marker auxiliary path",
             )
-        if requested_path:
-            if not aux_value.strip():
-                _add_issue(
-                    issues,
-                    OPERATOR_POLICY_INVALID,
-                    aux_path,
-                    "auxiliary requested_backend evidence must be a non-empty string",
-                )
-            elif aux_value != entry.requested_backend:
-                _add_issue(
-                    issues,
-                    OPERATOR_POLICY_MISMATCH,
-                    aux_path,
-                    "auxiliary requested_backend evidence conflicts with entry requested_backend",
-                )
-        if kernel_path:
-            if not aux_value.strip():
-                _add_issue(
-                    issues,
-                    OPERATOR_POLICY_INVALID,
-                    aux_path,
-                    "auxiliary kernel_id evidence must be a non-empty string",
-                )
-            elif aux_value != entry.kernel_id:
-                _add_issue(
-                    issues,
-                    OPERATOR_POLICY_MISMATCH,
-                    aux_path,
-                    "auxiliary kernel_id evidence conflicts with entry kernel_id",
-                )
-        if schedule_path:
-            if not aux_value.strip():
-                _add_issue(
-                    issues,
-                    OPERATOR_POLICY_INVALID,
-                    aux_path,
-                    "auxiliary schedule_id evidence must be a non-empty string",
-                )
-            elif aux_value != entry.schedule_id:
-                _add_issue(
-                    issues,
-                    OPERATOR_POLICY_MISMATCH,
-                    aux_path,
-                    "auxiliary schedule_id evidence conflicts with entry schedule_id",
-                )
-        if acc_path or split_acc_path:
-            try:
-                normalized_acc = normalize_accumulator_dtype(aux_value)
-            except ValueError:
-                normalized_acc = None
-            if normalized_acc is None:
-                _add_issue(
-                    issues,
-                    OPERATOR_ACCUMULATOR_DTYPE,
-                    aux_path,
-                    "auxiliary accumulator dtype evidence is invalid",
-                )
-            elif normalized_acc != entry.accumulator_dtype:
-                _add_issue(
-                    issues,
-                    OPERATOR_ACCUMULATOR_DTYPE,
-                    aux_path,
-                    "auxiliary accumulator dtype evidence conflicts with entry accumulator_dtype",
-                )
+        if any(_is_explicit_topology_field(part) for part in segments[:-1]) and not any(
+            _topology_segment_is_requested(part) for part in segments
+        ):
+            _add_issue(
+                issues,
+                OPERATOR_POLICY_INVALID,
+                f"{op_path}.auxiliary_evidence.{aux_key}",
+                "malformed execution topology evidence path",
+            )
         if any(part in {"production_ready", "reference_only"} for part in segments[:-1]):
             _add_issue(
                 issues,
@@ -5897,6 +5915,65 @@ def _validate_aux_policy_evidence(
                         f"{op_path}.auxiliary_evidence.{aux_key}",
                         "deterministic capability conflicts with production_ready entry",
                     )
+    scalar_occurrences, scalar_problems = _collect_aux_scalar_evidence(aux)
+    for problem in scalar_problems:
+        _add_issue(
+            issues,
+            problem.code,
+            f"{op_path}.auxiliary_evidence.{problem.key}",
+            problem.message,
+        )
+    scalar_result = _evaluate_scalar_evidence(
+        scalar_occurrences,
+        _ScalarEvidenceFacts(
+            kernel_id=entry.kernel_id,
+            schedule_id=entry.schedule_id,
+            accumulator_dtype=entry.accumulator_dtype,
+            requested_backend=entry.requested_backend,
+            role=role,
+        ),
+    )
+    for occurrence, problem in scalar_result["invalid"]:
+        message = (
+            "auxiliary accumulator dtype evidence is invalid"
+            if occurrence.group == "accumulator_dtype"
+            else f"auxiliary {occurrence.group} evidence must be a non-empty string"
+        )
+        _add_issue(
+            issues,
+            problem.code,
+            f"{op_path}.auxiliary_evidence.{occurrence.key}",
+            message,
+        )
+    for group, _values in sorted(scalar_result["conflicts"].items()):
+        occurrences = scalar_result["parsed"][group]
+        first_key = min(occurrence.key for occurrence, _ in occurrences)
+        message = (
+            "conflicting accumulator dtype evidence aliases in auxiliary evidence"
+            if group == "accumulator_dtype"
+            else f"conflicting {group} evidence aliases in auxiliary evidence"
+        )
+        _add_issue(
+            issues,
+            OPERATOR_POLICY_INVALID,
+            f"{op_path}.auxiliary_evidence.{first_key}",
+            message,
+        )
+    for occurrence, _value, group in scalar_result["mismatches"]:
+        if group == "accumulator_dtype":
+            _add_issue(
+                issues,
+                OPERATOR_ACCUMULATOR_DTYPE,
+                f"{op_path}.auxiliary_evidence.{occurrence.key}",
+                "auxiliary accumulator dtype evidence conflicts with entry accumulator_dtype",
+            )
+        else:
+            _add_issue(
+                issues,
+                OPERATOR_POLICY_MISMATCH,
+                f"{op_path}.auxiliary_evidence.{occurrence.key}",
+                f"auxiliary {group} evidence conflicts with entry {group}",
+            )
     for normalized_key, group in sorted(normalized_groups.items()):
         if len({value for _, value in group}) > 1:
             _add_issue(
@@ -5905,6 +5982,8 @@ def _validate_aux_policy_evidence(
                 f"{op_path}.auxiliary_evidence.{group[0][0]}",
                 f"conflicting case/dotted auxiliary evidence aliases for {normalized_key!r}",
             )
+    _validate_aux_descriptor_evidence(aux, op_path=op_path, issues=issues)
+    _validate_aux_scalar_backend_aliases(aux, op_path=op_path, issues=issues)
     for aux_key, _aux_value in _aux_standard_attention_evidence(aux):
         _add_issue(
             issues,
@@ -7041,16 +7120,162 @@ def _descriptor_scope(path: tuple[str, ...], suffix_len: int) -> tuple[str, ...]
     return scope
 
 
+@dataclass(frozen=True)
+class _DescriptorEvidenceEntry:
+    path: tuple[str, ...]
+    field: str
+    suffix_len: int
+    scope: tuple[str, ...]
+    value: str
+    key: str
+
+
+_DESCRIPTOR_MALFORMED_FIELDS = frozenset(
+    {
+        "interface",
+        "framework_layout",
+        "attention_backend",
+        "semantic_operator",
+        "identity",
+    }
+)
+
+
+def _descriptor_malformed_prefix_field(path: tuple[str, ...]) -> bool:
+    field, length = _descriptor_field_match(path)
+    if field is not None and field != "operator" and length:
+        return True
+    return any(_descriptor_field_suffix_len(path, name) for name in _DESCRIPTOR_MALFORMED_FIELDS)
+
+
+def _make_descriptor_entry(
+    path: tuple[str, ...], value: str, key: str
+) -> _DescriptorEvidenceEntry | None:
+    field, length = _descriptor_field_match(path)
+    if field is None:
+        return None
+    return _DescriptorEvidenceEntry(
+        path=tuple(path),
+        field=field,
+        suffix_len=length,
+        scope=_descriptor_scope(path, length),
+        value=value,
+        key=key,
+    )
+
+
+def _raw_descriptor_entries(
+    provenance: Mapping[str, Any],
+) -> list[_DescriptorEvidenceEntry]:
+    entries: list[_DescriptorEvidenceEntry] = []
+    for path, value in _iter_standard_attention_entries(provenance):
+        entry = _make_descriptor_entry(path, value, ".".join(path))
+        if entry is not None:
+            entries.append(entry)
+    return entries
+
+
+def _aux_descriptor_entries(
+    aux: Mapping[str, str],
+) -> list[_DescriptorEvidenceEntry]:
+    entries: list[_DescriptorEvidenceEntry] = []
+    for key in sorted(aux):
+        if has_malformed_field_segments(key):
+            continue
+        relative = _strip_aux_source_prefix(normalize_field_segments(key))
+        entry = _make_descriptor_entry(relative, aux[key], key)
+        if entry is not None:
+            entries.append(entry)
+    return entries
+
+
+def _descriptor_conflicts(
+    entries: Sequence[_DescriptorEvidenceEntry],
+) -> tuple[list[_EvidenceProblem], set[tuple[str, ...]]]:
+    groups: dict[tuple[tuple[str, ...], str], list[_DescriptorEvidenceEntry]] = {}
+    for entry in entries:
+        if entry.field == "operator" and entry.scope in {(), ("execution",)}:
+            # Scalar backend aliases are validated by the shared scalar-alias rule.
+            continue
+        groups.setdefault((entry.scope, entry.field), []).append(entry)
+    problems: list[_EvidenceProblem] = []
+    conflict_scopes: set[tuple[str, ...]] = set()
+    for (scope, field), group in sorted(groups.items(), key=lambda item: (item[0][0], item[0][1])):
+        values = sorted({entry.value for entry in group})
+        if len(values) > 1:
+            first_key = min(entry.key for entry in group)
+            problems.append(
+                _EvidenceProblem(
+                    OPERATOR_POLICY_INVALID,
+                    first_key,
+                    f"conflicting {field} aliases in descriptor scope "
+                    f"{'.'.join(scope) or '<root>'}: {', '.join(values)}",
+                )
+            )
+            conflict_scopes.add(scope)
+    return problems, conflict_scopes
+
+
+def _validate_raw_descriptor_evidence(provenance: Mapping[str, Any]) -> None:
+    entries = _raw_descriptor_entries(provenance)
+    problems, _ = _descriptor_conflicts(entries)
+    if problems:
+        raise ValueError(problems[0].message)
+    for path, _raw in iter_normalized_mapping_entries(provenance):
+        joined = ".".join(path)
+        if has_malformed_field_segments(joined) or len(path) < 2:
+            continue
+        for prefix_len in range(1, len(path)):
+            prefix = path[:prefix_len]
+            if _descriptor_malformed_prefix_field(prefix):
+                raise ValueError(f"malformed dotted semantic evidence path at {joined}")
+
+
+def _validate_aux_descriptor_evidence(
+    aux: Mapping[str, str], *, op_path: str, issues: list[RuntimeProvenanceIssue]
+) -> None:
+    entries = _aux_descriptor_entries(aux)
+    problems, _ = _descriptor_conflicts(entries)
+    for problem in problems:
+        _add_issue(
+            issues,
+            problem.code,
+            f"{op_path}.auxiliary_evidence.{problem.key}",
+            problem.message,
+        )
+    for key in sorted(aux):
+        if has_malformed_field_segments(key):
+            continue
+        relative = _strip_aux_source_prefix(normalize_field_segments(key))
+        if len(relative) < 2:
+            continue
+        for prefix_len in range(1, len(relative)):
+            prefix = relative[:prefix_len]
+            if _descriptor_malformed_prefix_field(prefix):
+                _add_issue(
+                    issues,
+                    OPERATOR_POLICY_INVALID,
+                    f"{op_path}.auxiliary_evidence.{key}",
+                    "malformed semantic evidence auxiliary path",
+                )
+                break
+
+
 def _qsa_prefixed_scopes(
     entries: Sequence[tuple[tuple[str, ...], str]],
+    *,
+    conflict_scopes: set[tuple[str, ...]] | frozenset[tuple[str, ...]] = frozenset(),
 ) -> list[tuple[str, ...]]:
     scopes: list[tuple[str, ...]] = []
     for path, value in entries:
         field, length = _descriptor_field_match(path)
         if field is None:
             continue
+        scope = _descriptor_scope(path, length)
+        if scope in conflict_scopes:
+            continue
         if _is_qsa_prefixed_value(value):
-            scopes.append(_descriptor_scope(path, length))
+            scopes.append(scope)
     return scopes
 
 
@@ -7070,7 +7295,13 @@ def _standard_attention_entry_hits(
     entries: Iterable[tuple[tuple[str, ...], str]],
 ) -> list[tuple[tuple[str, ...], str]]:
     entry_list = list(entries)
-    qsa_scopes = _qsa_prefixed_scopes(entry_list)
+    descriptor_entries = [
+        entry
+        for path, value in entry_list
+        if (entry := _make_descriptor_entry(path, value, ".")) is not None
+    ]
+    _problems, conflict_scopes = _descriptor_conflicts(descriptor_entries)
+    qsa_scopes = _qsa_prefixed_scopes(entry_list, conflict_scopes=conflict_scopes)
     hits: list[tuple[tuple[str, ...], str]] = []
     for path, value in entry_list:
         if _descriptor_field_suffix_len(path, "interface") and value in STANDARD_INTERFACES:
@@ -7285,23 +7516,193 @@ def _source_path_is_recognized(
     return len(path) > 3
 
 
-def _source_path_is_malformed_extension(
-    path: tuple[str, ...], fields: frozenset[str], scopes: Sequence[tuple[str, ...]]
-) -> bool:
-    normalized_path = _normalize_sequence_indices(path)
-    for scope in scopes:
-        for field in fields:
-            allowed = (*scope, field)
-            if len(normalized_path) > len(allowed) and normalized_path[: len(allowed)] == allowed:
-                return True
-    # Opaque/hashed/sequence-depth scopes are recognized by position rather than
-    # an explicit scope tuple; any suffix beyond a recognized field fails closed.
-    for prefix_len in range(1, len(path)):
-        prefix = path[:prefix_len]
+@dataclass(frozen=True)
+class _EvidenceProblem:
+    code: str
+    key: str
+    message: str
+
+
+@dataclass(frozen=True)
+class _ScalarEvidenceOccurrence:
+    group: str
+    field: str
+    key: str
+    segments: tuple[str, ...]
+    value: Any
+
+
+@dataclass(frozen=True)
+class _ScalarEvidenceFacts:
+    kernel_id: str | None
+    schedule_id: str | None
+    accumulator_dtype: str | None
+    requested_backend: str | None
+    role: str | None = None
+    check_requested: bool = True
+
+
+_SOURCE_SCALAR_FIELD_SPECS: tuple[tuple[str, frozenset[str], tuple[tuple[str, ...], ...]], ...] = (
+    ("kernel_id", _AUX_KERNEL_EVIDENCE_FIELDS, _SOURCE_FIELD_SCOPES),
+    ("schedule_id", _AUX_SCHEDULE_EVIDENCE_FIELDS, _SOURCE_FIELD_SCOPES),
+    ("accumulator_dtype", _AUX_SCOPED_ACCUMULATOR_EVIDENCE_FIELDS, _SOURCE_FIELD_SCOPES),
+    ("requested_backend", _AUX_REQUESTED_BACKEND_EVIDENCE_FIELDS, _REQUESTED_BACKEND_SCOPES),
+)
+
+
+def _scalar_evidence_path_malformed(relative: tuple[str, ...]) -> str | None:
+    """Fail closed when a recognized scalar evidence leaf is extended by extra segments.
+
+    Evaluated before any leaf field is collected, so a path such as
+    ``kernel_id.accumulator_dtype`` cannot be accepted merely because its final
+    segment is itself a valid scalar field.
+    """
+    if len(relative) < 2:
+        return None
+    joined = ".".join(relative)
+    for prefix_len in range(1, len(relative)):
+        prefix = relative[:prefix_len]
         tail = prefix[-1]
-        if tail in fields and _source_path_is_recognized(prefix, tail, scopes):
-            return True
-    return False
+        for group, fields, scopes in _SOURCE_SCALAR_FIELD_SPECS:
+            if tail in fields and _source_path_is_recognized(prefix, tail, scopes):
+                return f"malformed dotted {group} source path at {joined}"
+        if tail == "split_kv_accum_dtype":
+            return f"malformed split plan evidence path at {joined}"
+    return None
+
+
+def _classify_scalar_evidence_path(relative: tuple[str, ...]) -> tuple[str, str] | None:
+    if not relative:
+        return None
+    tail = relative[-1]
+    for group, fields, scopes in _SOURCE_SCALAR_FIELD_SPECS:
+        if tail in fields and _source_path_is_recognized(relative, tail, scopes):
+            return group, tail
+    if tail == "split_kv_accum_dtype":
+        return "accumulator_dtype", tail
+    return None
+
+
+def _collect_raw_scalar_evidence(
+    provenance: Mapping[str, Any],
+) -> tuple[list[_ScalarEvidenceOccurrence], list[_EvidenceProblem]]:
+    occurrences: list[_ScalarEvidenceOccurrence] = []
+    problems: list[_EvidenceProblem] = []
+    for path, raw in iter_normalized_mapping_entries(provenance):
+        joined = ".".join(path)
+        if has_malformed_field_segments(joined):
+            problems.append(
+                _EvidenceProblem(
+                    OPERATOR_POLICY_INVALID,
+                    joined,
+                    f"malformed dotted source path at {joined}",
+                )
+            )
+            continue
+        malformed = _scalar_evidence_path_malformed(path)
+        if malformed is not None:
+            problems.append(_EvidenceProblem(OPERATOR_POLICY_INVALID, joined, malformed))
+            continue
+        classified = _classify_scalar_evidence_path(path)
+        if classified is None or raw is None:
+            continue
+        group, field = classified
+        occurrences.append(_ScalarEvidenceOccurrence(group, field, joined, path, raw))
+    return occurrences, problems
+
+
+def _collect_aux_scalar_evidence(
+    aux: Mapping[str, str],
+) -> tuple[list[_ScalarEvidenceOccurrence], list[_EvidenceProblem]]:
+    occurrences: list[_ScalarEvidenceOccurrence] = []
+    problems: list[_EvidenceProblem] = []
+    for aux_key in sorted(aux):
+        if has_malformed_field_segments(aux_key):
+            # Malformed aux keys are reported once by the outer aux-key scan.
+            continue
+        segments = normalize_field_segments(aux_key)
+        relative = _strip_aux_source_prefix(segments)
+        malformed = _scalar_evidence_path_malformed(relative)
+        if malformed is not None:
+            problems.append(
+                _EvidenceProblem(
+                    OPERATOR_POLICY_INVALID,
+                    aux_key,
+                    "malformed kernel/schedule/accumulator/requested auxiliary path",
+                )
+            )
+            continue
+        classified = _classify_scalar_evidence_path(relative)
+        if classified is None:
+            continue
+        group, field = classified
+        occurrences.append(_ScalarEvidenceOccurrence(group, field, aux_key, relative, aux[aux_key]))
+    return occurrences, problems
+
+
+def _parse_scalar_evidence_occurrence(
+    occurrence: _ScalarEvidenceOccurrence,
+) -> tuple[Any | None, _EvidenceProblem | None]:
+    if occurrence.group in {"kernel_id", "schedule_id", "requested_backend"}:
+        if not isinstance(occurrence.value, str) or not occurrence.value.strip():
+            return None, _EvidenceProblem(
+                OPERATOR_POLICY_INVALID,
+                occurrence.key,
+                f"auxiliary {occurrence.group} evidence must be a non-empty string",
+            )
+        return occurrence.value, None
+    if occurrence.group == "accumulator_dtype":
+        try:
+            normalized = normalize_accumulator_dtype(occurrence.value)
+        except ValueError:
+            normalized = None
+        if normalized is None:
+            return None, _EvidenceProblem(
+                OPERATOR_ACCUMULATOR_DTYPE,
+                occurrence.key,
+                "auxiliary accumulator dtype evidence is invalid",
+            )
+        return normalized, None
+    raise AssertionError(f"unknown scalar evidence group {occurrence.group!r}")
+
+
+def _evaluate_scalar_evidence(
+    occurrences: Sequence[_ScalarEvidenceOccurrence],
+    facts: _ScalarEvidenceFacts,
+) -> dict[str, Any]:
+    """Shared typed validation for scalar evidence fields on every path."""
+    parsed: dict[str, list[tuple[_ScalarEvidenceOccurrence, Any]]] = {}
+    invalid: list[tuple[_ScalarEvidenceOccurrence, _EvidenceProblem]] = []
+    for occurrence in occurrences:
+        canonical, problem = _parse_scalar_evidence_occurrence(occurrence)
+        if problem is not None:
+            invalid.append((occurrence, problem))
+            continue
+        parsed.setdefault(occurrence.group, []).append((occurrence, canonical))
+    conflicts: dict[str, list[Any]] = {}
+    mismatches: list[tuple[_ScalarEvidenceOccurrence, Any, str]] = []
+    fact_by_group = {
+        "kernel_id": facts.kernel_id,
+        "schedule_id": facts.schedule_id,
+        "accumulator_dtype": facts.accumulator_dtype,
+        "requested_backend": facts.requested_backend,
+    }
+    for group, entries in sorted(parsed.items()):
+        values = {value for _, value in entries}
+        if len(values) > 1:
+            conflicts[group] = sorted(values, key=lambda item: (type(item).__name__, str(item)))
+        if group == "requested_backend" and not facts.check_requested:
+            continue
+        expected = fact_by_group[group]
+        for occurrence, value in entries:
+            if expected is None or value != expected:
+                mismatches.append((occurrence, value, group))
+    return {
+        "parsed": parsed,
+        "invalid": invalid,
+        "conflicts": conflicts,
+        "mismatches": mismatches,
+    }
 
 
 def _strip_aux_source_prefix(segments: tuple[str, ...]) -> tuple[str, ...]:
@@ -7312,51 +7713,6 @@ def _strip_aux_source_prefix(segments: tuple[str, ...]) -> tuple[str, ...]:
     return segments
 
 
-def _aux_relative_source_segments(segments: tuple[str, ...]) -> tuple[str, ...]:
-    return _strip_aux_source_prefix(segments)
-
-
-def _aux_source_field_recognized(
-    segments: tuple[str, ...],
-    fields: frozenset[str],
-    scopes: Sequence[tuple[str, ...]],
-) -> bool:
-    relative = _aux_relative_source_segments(segments)
-    if not relative or relative[-1] not in fields:
-        return False
-    return _source_path_is_recognized(relative, relative[-1], scopes)
-
-
-def _aux_source_field_malformed(
-    segments: tuple[str, ...],
-    fields: frozenset[str],
-    scopes: Sequence[tuple[str, ...]],
-) -> bool:
-    relative = _aux_relative_source_segments(segments)
-    return _source_path_is_malformed_extension(relative, fields, scopes)
-
-
-def _collect_scoped_source_values(
-    provenance: Mapping[str, Any],
-    fields: frozenset[str],
-    scopes: Sequence[tuple[str, ...]],
-    *,
-    label: str,
-) -> dict[tuple[str, ...], list[Any]]:
-    found: dict[tuple[str, ...], list[Any]] = {}
-    for path, raw in iter_normalized_mapping_entries(provenance):
-        if has_malformed_field_segments(".".join(path)):
-            raise ValueError(f"malformed dotted {label} source path at {'.'.join(path)}")
-        tail = path[-1] if path else ""
-        if tail in fields and _source_path_is_recognized(path, tail, scopes):
-            if raw is not None:
-                found.setdefault(path, []).append(raw)
-            continue
-        if _source_path_is_malformed_extension(path, fields, scopes):
-            raise ValueError(f"malformed dotted {label} source path at {'.'.join(path)}")
-    return found
-
-
 def _cross_check_source_fields(
     provenance: Mapping[str, Any],
     *,
@@ -7365,61 +7721,46 @@ def _cross_check_source_fields(
     accumulator_dtype: str | None,
     role: str,
 ) -> None:
-    kernel_fields = frozenset({"strict_core_id", "core_id", "kernel_id"})
-    schedule_fields = frozenset({"strict_schedule", "schedule_id"})
-    acc_fields = frozenset({"accumulator_dtype", "acc_dtype", "accum_dtype"})
-    all_fields = kernel_fields | schedule_fields | acc_fields
-    values = _collect_scoped_source_values(
-        provenance, all_fields, _SOURCE_FIELD_SCOPES, label="source field"
+    occurrences, problems = _collect_raw_scalar_evidence(provenance)
+    if problems:
+        raise ValueError(problems[0].message)
+    facts = _ScalarEvidenceFacts(
+        kernel_id=kernel_id,
+        schedule_id=schedule_id,
+        accumulator_dtype=normalize_accumulator_dtype(accumulator_dtype),
+        requested_backend=None,
+        role=role,
+        check_requested=False,
     )
-    # split_kv_accum_dtype is accepted wherever present (top-level, scope maps,
-    # split_kv/nested plan maps) and normalized identically.
-    split_acc_paths: dict[str, list[Any]] = {}
-    for path, raw in iter_normalized_mapping_entries(provenance):
-        if path and path[-1] == "split_kv_accum_dtype":
-            if raw is not None:
-                split_acc_paths.setdefault(".".join(path), []).append(raw)
-
-    kernel_values: set[str] = set()
-    schedule_values: set[str] = set()
-    acc_values: set[str] = set()
-    for path, path_values in values.items():
-        tail = path[-1]
-        if tail in kernel_fields:
-            for value in path_values:
-                if not isinstance(value, str) or not value.strip():
-                    raise ValueError(f"invalid source kernel field {tail}: {value!r}")
-                kernel_values.add(value)
-        elif tail in schedule_fields:
-            for value in path_values:
-                if not isinstance(value, str) or not value.strip():
-                    raise ValueError(f"invalid source schedule field {tail}: {value!r}")
-                schedule_values.add(value)
-        elif tail in acc_fields or tail == "split_kv_accum_dtype":
-            for value in path_values:
-                normalized = normalize_accumulator_dtype(value)
-                if normalized is not None:
-                    acc_values.add(normalized)
-    for path_values in split_acc_paths.values():
-        for value in path_values:
-            normalized = normalize_accumulator_dtype(value)
-            if normalized is not None:
-                acc_values.add(normalized)
-    if len(kernel_values) > 1:
-        raise ValueError("conflicting kernel_id fields in source provenance")
-    if kernel_values and kernel_id not in kernel_values:
-        raise ValueError("explicit kernel_id disagrees with source provenance")
-    if len(schedule_values) > 1:
-        raise ValueError("conflicting schedule_id fields in source provenance")
-    if schedule_values and schedule_id not in schedule_values:
-        raise ValueError("explicit schedule_id disagrees with source provenance")
-    if len(acc_values) > 1:
-        raise ValueError("conflicting accumulator dtype fields in source provenance")
+    result = _evaluate_scalar_evidence(occurrences, facts)
+    for occurrence, _problem in result["invalid"]:
+        if occurrence.group in {"kernel_id", "schedule_id"}:
+            raise ValueError(
+                f"invalid source {occurrence.group} field {occurrence.field}: {occurrence.value!r}"
+            )
+        if occurrence.group == "requested_backend":
+            raise ValueError(
+                f"invalid source requested_backend at {occurrence.key}: {occurrence.value!r}"
+            )
+        raise ValueError(
+            f"invalid source accumulator dtype field {occurrence.field}: {occurrence.value!r}"
+        )
+    for group in ("kernel_id", "schedule_id", "accumulator_dtype"):
+        if group in result["conflicts"]:
+            if group == "accumulator_dtype":
+                raise ValueError("conflicting accumulator dtype fields in source provenance")
+            raise ValueError(f"conflicting {group} fields in source provenance")
+    for preferred_group in ("kernel_id", "schedule_id", "accumulator_dtype"):
+        if any(group == preferred_group for _, _, group in result["mismatches"]):
+            if preferred_group == "accumulator_dtype":
+                raise ValueError("explicit accumulator_dtype disagrees with source provenance")
+            raise ValueError(f"explicit {preferred_group} disagrees with source provenance")
     explicit_acc = normalize_accumulator_dtype(accumulator_dtype)
-    if acc_values:
-        if explicit_acc is None or any(value != explicit_acc for value in acc_values):
-            raise ValueError("explicit accumulator_dtype disagrees with source provenance")
-    elif role in NULL_ACCUMULATOR_ROLES and explicit_acc is not None:
+    if (
+        not result["parsed"].get("accumulator_dtype")
+        and role in NULL_ACCUMULATOR_ROLES
+        and explicit_acc is not None
+    ):
         raise ValueError("no-accumulation role cannot carry source accumulator evidence")
 
 
@@ -7478,26 +7819,32 @@ def _extract_dispatch_target(
 
 
 def _extract_recorded_requested_backend(provenance: Mapping[str, Any]) -> str | None:
-    found = _collect_scoped_source_values(
-        provenance,
-        frozenset({"requested_backend"}),
-        _REQUESTED_BACKEND_SCOPES,
-        label="requested_backend",
+    occurrences, problems = _collect_raw_scalar_evidence(provenance)
+    if problems:
+        raise ValueError(problems[0].message)
+    requested = [
+        occurrence for occurrence in occurrences if occurrence.group == "requested_backend"
+    ]
+    result = _evaluate_scalar_evidence(
+        requested,
+        _ScalarEvidenceFacts(
+            kernel_id=None,
+            schedule_id=None,
+            accumulator_dtype=None,
+            requested_backend=None,
+            check_requested=False,
+        ),
     )
-    values: list[tuple[str, str]] = []
-    for path in sorted(found):
-        path_label = ".".join(path)
-        for value in found[path]:
-            if value is None:
-                continue
-            if not isinstance(value, str) or not value.strip():
-                raise ValueError(f"invalid source requested_backend at {path_label}: {value!r}")
-            values.append((path_label, value))
-    if not values:
-        return None
-    if len({value for _, value in values}) > 1:
+    for occurrence, _problem in result["invalid"]:
+        raise ValueError(
+            f"invalid source requested_backend at {occurrence.key}: {occurrence.value!r}"
+        )
+    if "requested_backend" in result["conflicts"]:
         raise ValueError("conflicting requested_backend fields in source provenance")
-    return values[0][1]
+    entries = result["parsed"].get("requested_backend", [])
+    if not entries:
+        return None
+    return entries[0][1]
 
 
 def _extract_capability_evidence(
@@ -7673,6 +8020,8 @@ def _extract_phase_attestation(
                 lowered_parts = tuple(part.lower() for part in key_parts)
                 if any(part in _PHASE_NON_MARKER_SEGMENTS for part in lowered_parts):
                     continue
+                if any(part in _PHASE_EXTENSION_TAILS for part in lowered_parts[:-1]):
+                    raise ValueError("malformed phase marker source path at " + ".".join(key_parts))
                 full_path = (*path_parts, *lowered_parts)
                 tail = full_path[-1]
                 ancestors = full_path[:-1]
@@ -8035,6 +8384,7 @@ def operator_backend_from_dispatch_provenance(
     if _contains_profile_only_evidence(prov):
         raise ValueError("profile_only provenance is not real execution evidence")
     _validate_nested_backend_evidence(prov)
+    _validate_raw_descriptor_evidence(prov)
     key = _validate_adapter_scope(role, layer_scope, phase_scope, callsite_scope, operator_key)
     if not isinstance(platform, str) or platform not in PLATFORMS:
         raise ValueError(f"invalid platform: {platform!r}")
@@ -8266,6 +8616,7 @@ def operator_backend_from_operator_readback(
     if _contains_profile_only_evidence(prov):
         raise ValueError("profile_only provenance is not real execution evidence")
     _validate_nested_backend_evidence(prov)
+    _validate_raw_descriptor_evidence(prov)
     if not isinstance(kernel_id, str) or not kernel_id.strip():
         raise ValueError("kernel_id must be a non-empty string")
     if not isinstance(schedule_id, str) or not schedule_id.strip():
@@ -9381,7 +9732,7 @@ def aggregate_role_readbacks(
         fallback=split_fallback,
         fallback_reasons=tuple(all_reasons) if split_fallback else (),
     )
-    return Qwen4OperatorEntry(
+    result = Qwen4OperatorEntry(
         requested_backend=first.requested_backend,
         actual_backend=first.actual_backend,
         platform=first.platform,
@@ -9400,6 +9751,24 @@ def aggregate_role_readbacks(
         callsite_scope="all",
         auxiliary_evidence=merged_aux,
     )
+    # Merging entries must not hide or introduce strict evidence failures:
+    # descriptor/scalar aliases and split-plan evidence are re-validated on the
+    # combined auxiliary mapping with the same shared semantic validators.
+    merged_issues: list[RuntimeProvenanceIssue] = []
+    _validate_aux_policy_evidence(
+        result,
+        role=role,
+        expected_platform=result.platform,
+        op_path="aggregate",
+        issues=merged_issues,
+    )
+    _validate_aux_split_plan_evidence(result, op_path="aggregate", issues=merged_issues)
+    if merged_issues:
+        raise ValueError(
+            "aggregate entry violates strict entry invariants: "
+            + "; ".join(f"{issue.code}@{issue.path}: {issue.message}" for issue in merged_issues)
+        )
+    return result
 
 
 __all__ = [
