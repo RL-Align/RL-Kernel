@@ -5,15 +5,24 @@
 Implements RFC #1114 row 08 (``flow_unipc_state``): a self-contained single-modality
 Flow UniPC scheduler (default ``order=2``, ``solver_type="bh2"``, ``shift=7.0``,
 ``num_inference_steps=100``, ``num_train_timesteps=1000``, ``predict_x0=True``,
-``lower_order_final=True``) matching SandAI's pinned MAGI-2 Preview
-``FlowUniPCMultistepScheduler`` (revision ``073c84f2102ec3c9287623113a103c14402770ad``)
-without importing DiT, CFG, ``diffusers``, or trace schema code.
+``lower_order_final=True``) that is **algorithmically equivalent** to SandAI's pinned
+MAGI-2 Preview ``FlowUniPCMultistepScheduler``
+(revision ``073c84f2102ec3c9287623113a103c14402770ad``) without importing DiT, CFG,
+``diffusers``, or trace schema code.
 
-Key determinism guarantees:
+Key determinism & precision notes:
 - Schedule generation uses the exact pinned FP64 linspace + shift formula and casts
   sigmas to FP32 and timesteps to INT64.
 - Small linear solves for UniC/UniP coefficients (``order <= 2``) are evaluated in
-  closed-form FP32 scalars on CPU, eliminating backend-specific LAPACK/cuSOLVER drift.
+  closed-form FP32 scalars on CPU (and ``_lambda_f32`` computes ``math.log`` in FP64
+  before casting to FP32), eliminating backend-specific LAPACK/cuSOLVER drift; this is
+  algorithmically equivalent to SandAI's ``torch.log`` / ``torch.linalg.solve`` path
+  and may differ by ~1 ULP, not bit-exact.
+- Model-output conversion and predictor/corrector arithmetic upcast to FP32 internally
+  and cast back to ``sample.dtype`` (identical to SandAI for FP32 latents; higher
+  internal precision than latent-dtype arithmetic if BF16 latents are passed).
+- Only the released MAGI-2 configuration (``predict_x0=True``) is supported;
+  ``predict_x0=False`` fails closed at config construction.
 - Explicit :class:`FlowUniPCState` snapshots allow byte-exact save, restore, and
   reset across rollout and training replay.
 """
@@ -90,6 +99,10 @@ class FlowUniPCConfig:
             )
         if not isinstance(self.predict_x0, bool):
             raise ValueError("predict_x0 must be a bool")
+        if not self.predict_x0:
+            raise ValueError(
+                "predict_x0=False is unsupported; MAGI-2 Preview FlowUniPC requires predict_x0=True"
+            )
         if not isinstance(self.lower_order_final, bool):
             raise ValueError("lower_order_final must be a bool")
         if self.final_sigmas_type not in _SUPPORTED_FINAL_SIGMAS_TYPES:
@@ -229,12 +242,11 @@ def _solve_2x2_f32(r1: float, b0: float, b1: float) -> tuple[float, float]:
 def _compute_bh_coeffs(
     h: float,
     *,
-    predict_x0: bool,
     solver_type: str,
     order: int,
 ) -> tuple[float, float, list[float]]:
-    """Return ``(h_phi_1, B_h, b[0:order])`` in FP32."""
-    hh = float(np.float32(-h if predict_x0 else h))
+    """Return ``(h_phi_1, B_h, b[0:order])`` in FP32 for ``predict_x0=True``."""
+    hh = float(np.float32(-h))
     h_phi_1 = float(np.float32(math.expm1(hh)))
     h_phi_k = float(np.float32(np.float32(h_phi_1) / np.float32(hh)) - np.float32(1.0))
 
@@ -444,15 +456,9 @@ class FlowUniPCStateMachine:
     def _convert_model_output(
         self, model_output: Tensor, sample: Tensor, step_index: int
     ) -> Tensor:
+        """Convert velocity prediction to ``x0`` in FP32 and cast back to ``sample.dtype``."""
         sigma_t = float(self.sigmas[step_index].item())
-        sample_f32 = sample.float()
-        pred_f32 = model_output.float()
-        if self.config.predict_x0:
-            converted = sample_f32 - sigma_t * pred_f32
-        else:
-            # For linear flow x_t = (1 - sigma_t) * x0 + sigma_t * eps with v = eps - x0:
-            # eps = x_t + (1 - sigma_t) * v.
-            converted = sample_f32 + (1.0 - sigma_t) * pred_f32
+        converted = sample.float() - sigma_t * model_output.float()
         return converted.to(sample.dtype)
 
     def _uni_c_bh_update(
@@ -469,7 +475,7 @@ class FlowUniPCStateMachine:
         sigma_t_val = float(self.sigmas[step_index].item())
         sigma_s0_val = float(self.sigmas[step_index - 1].item())
         alpha_t, sigma_t = _sigma_to_alpha_sigma_f32(sigma_t_val)
-        alpha_s0, sigma_s0 = _sigma_to_alpha_sigma_f32(sigma_s0_val)
+        _, sigma_s0 = _sigma_to_alpha_sigma_f32(sigma_s0_val)
 
         lambda_t = _lambda_f32(sigma_t_val)
         lambda_s0 = _lambda_f32(sigma_s0_val)
@@ -477,7 +483,6 @@ class FlowUniPCStateMachine:
 
         h_phi_1, b_h, b_vals = _compute_bh_coeffs(
             h,
-            predict_x0=self.config.predict_x0,
             solver_type=self.config.solver_type,
             order=order,
         )
@@ -500,13 +505,8 @@ class FlowUniPCStateMachine:
             rho0, rho_last = _solve_2x2_f32(rk, b_vals[0], b_vals[1])
             corr_res = rho0 * d1_prev
 
-        if self.config.predict_x0:
-            x_t_ = (sigma_t / sigma_s0) * x_f32 - (alpha_t * h_phi_1) * m0_f32
-            x_t = x_t_ - (alpha_t * b_h) * (corr_res + rho_last * d1_t)
-        else:
-            x_t_ = (alpha_t / alpha_s0) * x_f32 - (sigma_t * h_phi_1) * m0_f32
-            x_t = x_t_ - (sigma_t * b_h) * (corr_res + rho_last * d1_t)
-
+        x_t_ = (sigma_t / sigma_s0) * x_f32 - (alpha_t * h_phi_1) * m0_f32
+        x_t = x_t_ - (alpha_t * b_h) * (corr_res + rho_last * d1_t)
         return x_t.to(this_sample.dtype)
 
     def _uni_p_bh_update(
@@ -521,26 +521,18 @@ class FlowUniPCStateMachine:
         sigma_t_val = float(self.sigmas[step_index + 1].item())
         sigma_s0_val = float(self.sigmas[step_index].item())
         alpha_t, sigma_t = _sigma_to_alpha_sigma_f32(sigma_t_val)
-        alpha_s0, sigma_s0 = _sigma_to_alpha_sigma_f32(sigma_s0_val)
+        _, sigma_s0 = _sigma_to_alpha_sigma_f32(sigma_s0_val)
 
-        # Exact terminal boundary (sigma_next == 0.0): lambda_t -> +inf, h -> +inf.
-        # - predict_x0=True: expm1(-h) -> -1.0, so x_t -> m0.
-        # - predict_x0=False: sigma_t * expm1(h) -> alpha_t * sigma_s0 / alpha_s0, so
-        #   x_t -> (alpha_t / alpha_s0) * sample - (alpha_t * sigma_s0 / alpha_s0) * m0.
+        # Exact terminal boundary (sigma_next == 0.0): lambda_t -> +inf, h -> +inf,
+        # expm1(-h) -> -1.0, so x_t -> m0.
         if sigma_t == 0.0:
-            if self.config.predict_x0:
-                return m0.to(sample.dtype).clone()
-            x_t = (alpha_t / alpha_s0) * sample.float() - (
-                alpha_t * sigma_s0 / alpha_s0
-            ) * m0.float()
-            return x_t.to(sample.dtype)
+            return m0.to(sample.dtype).clone()
 
         lambda_t = _lambda_f32(sigma_t_val)
         lambda_s0 = _lambda_f32(sigma_s0_val)
         h = float(np.float32(lambda_t) - np.float32(lambda_s0))
         h_phi_1, b_h, _ = _compute_bh_coeffs(
             h,
-            predict_x0=self.config.predict_x0,
             solver_type=self.config.solver_type,
             order=order,
         )
@@ -561,13 +553,8 @@ class FlowUniPCStateMachine:
             # diffusers UniPCMultistepScheduler: order=2 UniP uses fixed rhos_p = [0.5].
             pred_res = 0.5 * d1_prev
 
-        if self.config.predict_x0:
-            x_t_ = (sigma_t / sigma_s0) * x_f32 - (alpha_t * h_phi_1) * m0_f32
-            x_t = x_t_ - (alpha_t * b_h) * pred_res
-        else:
-            x_t_ = (alpha_t / alpha_s0) * x_f32 - (sigma_t * h_phi_1) * m0_f32
-            x_t = x_t_ - (sigma_t * b_h) * pred_res
-
+        x_t_ = (sigma_t / sigma_s0) * x_f32 - (alpha_t * h_phi_1) * m0_f32
+        x_t = x_t_ - (alpha_t * b_h) * pred_res
         return x_t.to(sample.dtype)
 
     def step(

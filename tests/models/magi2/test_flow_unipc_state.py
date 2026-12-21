@@ -221,13 +221,149 @@ def test_reset_and_snapshot_restore_are_bitwise_identical() -> None:
         x = res.prev_sample
 
 
-@pytest.mark.parametrize("predict_x0", [True, False])
-def test_constant_velocity_linear_flow_recovers_exact_clean_sample(predict_x0: bool) -> None:
-    """For exact linear flow x_t = (1 - sigma) * x0 + sigma * eps with constant v = eps - x0,
-    UniPC must recover x0 accurately at sigma=0 for both predict_x0=True and False."""
-    sm = FlowUniPCStateMachine(
-        FlowUniPCConfig(num_inference_steps=20, shift=7.0, predict_x0=predict_x0)
+def _fp64_reference_step_oracle(
+    sigmas: torch.Tensor,
+    *,
+    solver_type: str,
+    steps_inputs: list[torch.Tensor],
+    x_init: torch.Tensor,
+) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    """Independent FP64 transcription of SandAI's pinned UniP/UniC bh update (predict_x0=True).
+
+    Uses ``torch.linalg.solve`` for the order-2 UniC 2x2 system to verify the closed-form
+    FP32 state machine independently on non-trivial trajectories where ``D1 != 0``.
+    """
+
+    def _lam(s: float) -> float:
+        return math.log(1.0 - s) - math.log(s)
+
+    def _bh(h: float, order: int) -> tuple[float, float, list[float]]:
+        hh = -h
+        h_phi_1 = math.expm1(hh)
+        h_phi_k = h_phi_1 / hh - 1.0
+        b_h = hh if solver_type == "bh1" else h_phi_1
+        b_vals: list[float] = []
+        fact = 1.0
+        for i in range(1, order + 1):
+            b_vals.append(h_phi_k * fact / b_h)
+            fact *= i + 1
+            h_phi_k = h_phi_k / hh - 1.0 / fact
+        return h_phi_1, b_h, b_vals
+
+    x = x_init.double()
+    last_sample: torch.Tensor | None = None
+    history: list[torch.Tensor | None] = [None, None]
+    lower_order_nums = 0
+    this_order: int | None = None
+    num_steps = len(steps_inputs)
+    outputs: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+    for idx, model_out in enumerate(steps_inputs):
+        sigma_t = float(sigmas[idx].item())
+        m_curr = x - sigma_t * model_out.double()
+
+        corrected = x
+        if idx > 0 and last_sample is not None and this_order is not None:
+            m0 = history[-1]
+            assert m0 is not None
+            s_t = float(sigmas[idx].item())
+            s_0 = float(sigmas[idx - 1].item())
+            a_t = 1.0 - s_t
+            h = _lam(s_t) - _lam(s_0)
+            h_phi_1, b_h, b_vals = _bh(h, this_order)
+            d1_t = m_curr - m0
+            if this_order == 1:
+                corr_res = 0.0
+                rho_last = 0.5
+            else:
+                m1 = history[-2]
+                assert m1 is not None
+                s_1 = float(sigmas[idx - 2].item())
+                rk = (_lam(s_1) - _lam(s_0)) / h
+                d1_prev = (m1 - m0) / rk
+                mat = torch.tensor([[1.0, 1.0], [rk, 1.0]], dtype=torch.float64)
+                rhs = torch.tensor([b_vals[0], b_vals[1]], dtype=torch.float64)
+                rhos = torch.linalg.solve(mat, rhs)
+                corr_res = float(rhos[0].item()) * d1_prev
+                rho_last = float(rhos[1].item())
+            x_t_ = (s_t / s_0) * last_sample - (a_t * h_phi_1) * m0
+            corrected = x_t_ - (a_t * b_h) * (corr_res + rho_last * d1_t)
+
+        history[0] = history[1]
+        history[1] = m_curr
+        this_order = min(min(2, num_steps - idx), lower_order_nums + 1)
+        last_sample = corrected
+
+        s_next = float(sigmas[idx + 1].item())
+        if s_next == 0.0:
+            prev_sample = m_curr.clone()
+        else:
+            s_0 = float(sigmas[idx].item())
+            a_next = 1.0 - s_next
+            h = _lam(s_next) - _lam(s_0)
+            h_phi_1, b_h, _ = _bh(h, this_order)
+            if this_order == 1:
+                pred_res: torch.Tensor | float = 0.0
+            else:
+                m1 = history[-2]
+                assert m1 is not None
+                s_1 = float(sigmas[idx - 1].item())
+                rk = (_lam(s_1) - _lam(s_0)) / h
+                d1_prev = (m1 - m_curr) / rk
+                pred_res = 0.5 * d1_prev
+            x_t_ = (s_next / s_0) * corrected - (a_next * h_phi_1) * m_curr
+            prev_sample = x_t_ - (a_next * b_h) * pred_res
+
+        if lower_order_nums < 2:
+            lower_order_nums += 1
+        outputs.append((corrected, prev_sample))
+        x = prev_sample
+
+    return outputs
+
+
+@pytest.mark.parametrize("solver_type", ["bh1", "bh2"])
+def test_order2_unip_and_unic_values_match_fp64_reference_oracle(solver_type: str) -> None:
+    """Verify non-trivial order-2 UniP and UniC values (D1 != 0) against FP64 reference."""
+    cfg = FlowUniPCConfig(num_inference_steps=6, solver_order=2, solver_type=solver_type, shift=7.0)
+    sm = FlowUniPCStateMachine(cfg)
+    gen = torch.Generator().manual_seed(314)
+    x_init = torch.randn((1, 4, 2, 4, 4), generator=gen, dtype=torch.float32)
+    # Distinct per-step model outputs guarantee D1 != 0 across every order-2 step.
+    step_outputs = [
+        torch.randn((1, 4, 2, 4, 4), generator=gen, dtype=torch.float32)
+        for _ in range(cfg.num_inference_steps)
+    ]
+
+    oracle = _fp64_reference_step_oracle(
+        sm.sigmas,
+        solver_type=solver_type,
+        steps_inputs=step_outputs,
+        x_init=x_init,
     )
+
+    x = x_init.clone()
+    saw_order2_unic = False
+    for idx, v in enumerate(step_outputs):
+        prev_order = sm.this_order
+        res = sm.step(v, x, timestep=int(sm.timesteps[idx].item()))
+        exp_corr, exp_prev = oracle[idx]
+        if res.used_corrector and prev_order == 2:
+            saw_order2_unic = True
+        assert torch.allclose(res.corrected_sample.double(), exp_corr, atol=1e-5, rtol=1e-5), (
+            f"corrected_sample mismatch at step {idx} ({solver_type})"
+        )
+        assert torch.allclose(res.prev_sample.double(), exp_prev, atol=1e-5, rtol=1e-5), (
+            f"prev_sample mismatch at step {idx} ({solver_type})"
+        )
+        x = res.prev_sample
+    assert saw_order2_unic
+
+
+def test_constant_velocity_linear_flow_recovers_exact_clean_sample() -> None:
+    """For exact linear flow x_t = (1 - sigma) * x0 + sigma * eps with constant v = eps - x0,
+    UniPC must recover x0 accurately at sigma=0."""
+    sm = FlowUniPCStateMachine(FlowUniPCConfig(num_inference_steps=20, shift=7.0, predict_x0=True))
     gen = torch.Generator().manual_seed(7)
     x0 = torch.randn((1, 4, 2, 4, 4), generator=gen, dtype=torch.float32)
     eps = torch.randn((1, 4, 2, 4, 4), generator=gen, dtype=torch.float32)
@@ -238,9 +374,7 @@ def test_constant_velocity_linear_flow_recovers_exact_clean_sample(predict_x0: b
     for _ in range(sm.num_inference_steps):
         x = sm.step(v_const, x).prev_sample
 
-    # predict_x0=False divides by alpha_0 = 1 - sigma_max = 1e-3, giving ~1e-3 FP32 error.
-    tol = 1e-5 if predict_x0 else 5e-3
-    assert torch.allclose(x, x0, atol=tol, rtol=tol)
+    assert torch.allclose(x, x0, atol=1e-5, rtol=1e-5)
 
 
 def test_load_state_rejects_inconsistent_snapshots() -> None:
@@ -311,6 +445,8 @@ def test_validation_rejects_bad_config_and_inputs() -> None:
         FlowUniPCConfig(shift=0.0)
     with pytest.raises(ValueError, match="num_inference_steps"):
         FlowUniPCConfig(num_inference_steps=0)
+    with pytest.raises(ValueError, match="predict_x0=False is unsupported"):
+        FlowUniPCConfig(predict_x0=False)
 
     sm = FlowUniPCStateMachine(FlowUniPCConfig(num_inference_steps=4))
     x = torch.zeros((1, 2, 4), dtype=torch.float32)
