@@ -750,7 +750,7 @@ def _reference_logprob(hidden, weight, ids):
 
 def _capture(model, path=None):
     return lc.TargetLogprobCapture(
-        lm_head_weight=model.lm_head.weight,
+        lm_head=model.lm_head,
         vocab_size=VOCAB,
         path=path,
         logprob_fn=_reference_logprob,
@@ -810,6 +810,23 @@ def test_capture_records_the_sampled_rows_in_extend_and_decode(tmp_path):
     }
 
 
+@pytest.mark.parametrize("replace", [False, True], ids=["in-place copy", "new parameter"])
+def test_capture_follows_a_weight_update(replace):
+    model = _model()
+    capture = _capture(model)
+    hidden = torch.randn(2, HIDDEN).to(torch.bfloat16)
+    ids = torch.tensor([3, 9])
+    before = capture.logprobs(hidden, ids)
+    updated = torch.randn_like(model.lm_head.weight)
+    if replace:
+        model.lm_head.weight = torch.nn.Parameter(updated, requires_grad=False)
+    else:
+        model.lm_head.weight.data.copy_(updated)
+    after = capture.logprobs(hidden, ids)
+    assert lc.float_bits(after) == lc.float_bits(_reference_logprob(hidden, updated, ids))
+    assert lc.float_bits(after) != lc.float_bits(before)
+
+
 def test_capture_refuses_a_sample_without_a_forward():
     capture = _capture(_model())
     with pytest.raises(RuntimeError, match="without a backbone forward"):
@@ -827,12 +844,18 @@ def test_tp_capture_refuses_at_construction_without_the_collective(monkeypatch):
     monkeypatch.setattr(collectives, "collective_for_group", unavailable)
     with pytest.raises(RuntimeError, match="needs RL-Kernel's deterministic collective"):
         lc.TargetLogprobCapture(
-            lm_head_weight=torch.zeros(4, 2), vocab_size=8, tp=2, tp_group=object()
+            lm_head=SimpleNamespace(weight=torch.zeros(4, 2)),
+            vocab_size=8,
+            tp=2,
+            tp_group=object(),
         )
     monkeypatch.setattr(collectives, "collective_for_group", lambda group, **kwargs: None)
     with pytest.raises(RuntimeError, match="over SGLang's TP group"):
         lc.TargetLogprobCapture(
-            lm_head_weight=torch.zeros(4, 2), vocab_size=8, tp=2, tp_group=object()
+            lm_head=SimpleNamespace(weight=torch.zeros(4, 2)),
+            vocab_size=8,
+            tp=2,
+            tp_group=object(),
         )
 
 
@@ -846,7 +869,7 @@ def test_capture_kernel_matches_a_float64_reference_and_is_batch_invariant():
     weight = (torch.randn(1000, 256) / 16).to(torch.bfloat16).cuda()
     hidden = torch.randn(9, 256).to(torch.bfloat16).cuda()
     ids = torch.randint(0, 1000, (9,)).cuda()
-    capture = lc.TargetLogprobCapture(lm_head_weight=weight, vocab_size=1000)
+    capture = lc.TargetLogprobCapture(lm_head=SimpleNamespace(weight=weight), vocab_size=1000)
     full = capture.logprobs(hidden, ids)
     one = capture.logprobs(hidden[4:5], ids[4:5])
     assert lc.float_bits(full[4:5]) == lc.float_bits(one)

@@ -256,7 +256,7 @@ def _capture(model: Any, tp: int, directory: Path | None) -> TargetLogprobCaptur
         start = int(lm_head.shard_indices.org_vocab_start_index)
     path = None if directory is None else directory / f"rank{_rank()}-target-logprobs.jsonl"
     return TargetLogprobCapture(
-        lm_head_weight=lm_head.weight,
+        lm_head=lm_head,
         vocab_size=vocab,
         tp=tp,
         tp_group=group,

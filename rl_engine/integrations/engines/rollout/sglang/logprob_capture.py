@@ -67,7 +67,11 @@ def sampled_rows(forward_batch: Any, num_rows: int) -> torch.Tensor:
 
 
 def sampled_positions(forward_batch: Any) -> list[int]:
-    """The positions SGLang passes its sampler (``ModelRunner.sample``)."""
+    """The positions SGLang passes its sampler (``ModelRunner.sample``).
+
+    One value per row: SGLang keeps the ``[3, T]`` M-RoPE positions in a field of their own
+    (``ForwardBatch.mrope_positions``), which only the model's forward reads.
+    """
 
     if forward_batch.forward_mode.is_decode():
         positions = forward_batch.positions
@@ -82,7 +86,7 @@ class TargetLogprobCapture:
     def __init__(
         self,
         *,
-        lm_head_weight: torch.Tensor,
+        lm_head: Any,
         vocab_size: int,
         tp: int = 1,
         tp_group: Any = None,
@@ -90,7 +94,7 @@ class TargetLogprobCapture:
         path: Path | None = None,
         logprob_fn: Callable[..., Any] | None = None,
     ) -> None:
-        self.weight = lm_head_weight
+        self._lm_head = lm_head
         self.vocab_size = int(vocab_size)
         self.tp = int(tp)
         self.tp_group = tp_group
@@ -107,6 +111,17 @@ class TargetLogprobCapture:
         if path is not None:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("")
+
+    @property
+    def weight(self) -> torch.Tensor:
+        """SGLang's live lm_head weight, read at every use.
+
+        SGLang's weight updates copy into the existing parameter, but a path that assigns a new
+        one (``set_embed_and_head``, a custom weight loader) must not leave the capture on the
+        previous step's weights.
+        """
+
+        return self._lm_head.weight
 
     def _require_collective(self) -> None:
         """The TP merge's fixed-order all-gather, created now so a missing one refuses install.
