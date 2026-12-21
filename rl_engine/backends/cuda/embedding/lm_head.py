@@ -16,7 +16,14 @@ _SUPPORTED_DTYPES = {torch.float32, torch.float16, torch.bfloat16}
 
 def _is_sm90_or_newer(device: torch.device) -> bool:
     try:
-        return torch.cuda.get_device_capability(device)[0] in (9, 10, 12)
+        return torch.cuda.get_device_capability(device)[0] in (9, 12)
+    except Exception:
+        return False
+
+
+def _is_hopper(device: torch.device) -> bool:
+    try:
+        return torch.cuda.get_device_capability(device)[0] == 9
     except Exception:
         return False
 
@@ -32,13 +39,16 @@ def _probe_lm_head_kernel_runnable() -> None:
     """
     if not torch.cuda.is_available():
         return
+    device = torch.device("cuda", torch.cuda.current_device())
     try:
-        hidden = torch.zeros((1, 1), dtype=torch.bfloat16, device="cuda")
-        weight = torch.zeros((1, 1), dtype=torch.bfloat16, device="cuda")
+        hidden = torch.zeros((1, 1), dtype=torch.bfloat16, device=device)
+        weight = torch.zeros((1, 1), dtype=torch.bfloat16, device=device)
         _C.lm_head_sm90_forward(hidden, weight, None)
-        torch.cuda.synchronize()
-    except Exception as exc:  # e.g. cudaErrorNoKernelImageForDevice
-        raise RuntimeError(f"lm_head_sm90 kernel is not runnable on this device: {exc}") from exc
+    except RuntimeError as exc:
+        message = str(exc).lower()
+        if "no kernel image" in message or "invalid device function" in message:
+            raise RuntimeError(f"lm_head_sm90 kernel is not runnable on {device}: {exc}") from exc
+        raise
 
 
 class _SM90LMHeadFunction(torch.autograd.Function):
@@ -105,6 +115,13 @@ class SM90LMHeadOp:
     reduction in that CTA. There is no Split-K and no cuBLAS algorithm selection
     in the forward path, so a row's logits do not depend on batch layout.
     Backward uses the declared CUDA deterministic GEMM (no torch.matmul).
+
+    On Blackwell (SM120), the deterministic backward path is BF16-only: it casts
+    operands to BF16 before the deterministic GEMM, which would overflow FP16
+    values near the FP16 maximum. FP16/FP32 inputs therefore delegate to the
+    native LM-head reference on Blackwell, preserving the pre-existing default
+    behaviour there. Rank-1 ``[H]`` inputs are supported by reshaping through a
+    temporary batch of one on all supported devices.
     """
 
     op_class = "reduction"
@@ -120,6 +137,37 @@ class SM90LMHeadOp:
             )
         _probe_lm_head_kernel_runnable()
         logger.info("Successfully linked to precompiled _C.lm_head_sm90_forward kernel.")
+
+    @staticmethod
+    def _native_non_hopper(
+        hidden: torch.Tensor,
+        weight: torch.Tensor,
+        bias: Optional[torch.Tensor],
+        output_fp32: bool,
+    ) -> torch.Tensor:
+        from rl_engine.reference.embedding.lm_head import NativeLMHeadOp
+
+        native = NativeLMHeadOp()
+        if output_fp32:
+            return native.forward_fp32(hidden, weight, bias=bias)
+        return native.forward(hidden, weight, bias=bias)
+
+    def _apply(
+        self,
+        hidden: torch.Tensor,
+        weight: torch.Tensor,
+        bias: Optional[torch.Tensor],
+        output_fp32: bool,
+    ) -> torch.Tensor:
+        rank1 = hidden.dim() == 1
+        hidden_2d = hidden.unsqueeze(0) if rank1 else hidden
+        if not self._can_use_sm90(hidden_2d, weight, bias):
+            raise RuntimeError(
+                "SM90LMHeadOp requires SM90/SM120 CUDA bf16/fp16/fp32 inputs; "
+                "Native/Triton fallback is forbidden"
+            )
+        out = _SM90LMHeadFunction.apply(hidden_2d, weight, bias, output_fp32)
+        return out.squeeze(0) if rank1 else out
 
     def __call__(
         self,
@@ -137,12 +185,9 @@ class SM90LMHeadOp:
         *,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        if not self._can_use_sm90(hidden, weight, bias):
-            raise RuntimeError(
-                "SM90LMHeadOp requires SM90/SM100/SM120 CUDA bf16/fp16/fp32 inputs; "
-                "Native/Triton fallback is forbidden"
-            )
-        return _SM90LMHeadFunction.apply(hidden, weight, bias, False)
+        if hidden.is_cuda and not _is_hopper(hidden.device) and hidden.dtype != torch.bfloat16:
+            return self._native_non_hopper(hidden, weight, bias, False)
+        return self._apply(hidden, weight, bias, False)
 
     def forward_fp32(
         self,
@@ -151,12 +196,9 @@ class SM90LMHeadOp:
         *,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        if not self._can_use_sm90(hidden, weight, bias):
-            raise RuntimeError(
-                "SM90LMHeadOp requires SM90/SM100/SM120 CUDA bf16/fp16/fp32 inputs; "
-                "Native/Triton fallback is forbidden"
-            )
-        return _SM90LMHeadFunction.apply(hidden, weight, bias, True)
+        if hidden.is_cuda and not _is_hopper(hidden.device) and hidden.dtype != torch.bfloat16:
+            return self._native_non_hopper(hidden, weight, bias, True)
+        return self._apply(hidden, weight, bias, True)
 
     def parameter_vjp_contributions_fp32(self, *, hidden, weight, grad_output, bias=None):
         del weight, bias

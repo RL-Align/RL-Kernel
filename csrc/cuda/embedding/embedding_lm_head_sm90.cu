@@ -153,8 +153,8 @@ void check_sm90_device() {
             C10_CUDA_CHECK(cudaDeviceGetAttribute(&cached_minor[device],
                                                   cudaDevAttrComputeCapabilityMinor, device));
         });
-        TORCH_CHECK(cached_major[device] >= 9,
-                    "embedding/lm_head kernels require SM90 or newer (Hopper/Blackwell), got sm_",
+        TORCH_CHECK(cached_major[device] == 9 || cached_major[device] == 12,
+                    "embedding/lm_head kernels require SM90 or SM120, got sm_",
                     cached_major[device], cached_minor[device]);
         return;
     }
@@ -163,8 +163,8 @@ void check_sm90_device() {
     int minor = 0;
     C10_CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
     C10_CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device));
-    TORCH_CHECK(major >= 9,
-                "embedding/lm_head kernels require SM90 or newer (Hopper/Blackwell), got sm_",
+    TORCH_CHECK(major == 9 || major == 12,
+                "embedding/lm_head kernels require SM90 or SM120, got sm_",
                 major, minor);
 }
 

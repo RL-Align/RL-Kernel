@@ -14,9 +14,9 @@ _SUPPORTED_DTYPES = {torch.float32, torch.float16, torch.bfloat16}
 
 
 def _is_sm90_or_newer(device: torch.device) -> bool:
-    """Plain gather kernel is valid on SM90/SM100/SM120 (Hopper + Blackwell)."""
+    """Plain gather kernel is validated on SM90 and SM120."""
     try:
-        return torch.cuda.get_device_capability(device)[0] in (9, 10, 12)
+        return torch.cuda.get_device_capability(device)[0] in (9, 12)
     except Exception:
         return False
 
@@ -32,13 +32,16 @@ def _probe_embedding_kernel_runnable() -> None:
     """
     if not torch.cuda.is_available():
         return
+    device = torch.device("cuda", torch.cuda.current_device())
     try:
-        ids = torch.zeros(1, dtype=torch.long, device="cuda")
-        weight = torch.zeros((1, 1), dtype=torch.bfloat16, device="cuda")
+        ids = torch.zeros(1, dtype=torch.long, device=device)
+        weight = torch.zeros((1, 1), dtype=torch.bfloat16, device=device)
         _C.embedding_sm90_forward(ids, weight)
-        torch.cuda.synchronize()
-    except Exception as exc:  # e.g. cudaErrorNoKernelImageForDevice
-        raise RuntimeError(f"embedding_sm90 kernel is not runnable on this device: {exc}") from exc
+    except RuntimeError as exc:
+        message = str(exc).lower()
+        if "no kernel image" in message or "invalid device function" in message:
+            raise RuntimeError(f"embedding_sm90 kernel is not runnable on {device}: {exc}") from exc
+        raise
 
 
 class _SM90EmbeddingFunction(torch.autograd.Function):
@@ -98,7 +101,7 @@ class SM90EmbeddingOp(torch.nn.Module):
     def forward(self, token_ids: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         if not self._can_use_sm90(token_ids, weight):
             raise RuntimeError(
-                "SM90EmbeddingOp requires SM90/SM100/SM120 CUDA bf16/fp16/fp32 inputs; "
+                "SM90EmbeddingOp requires SM90/SM120 CUDA bf16/fp16/fp32 inputs; "
                 "Native/Triton fallback is forbidden"
             )
         return _SM90EmbeddingFunction.apply(token_ids, weight, False)
@@ -106,7 +109,7 @@ class SM90EmbeddingOp(torch.nn.Module):
     def forward_fp32(self, token_ids: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         if not self._can_use_sm90(token_ids, weight):
             raise RuntimeError(
-                "SM90EmbeddingOp requires SM90/SM100/SM120 CUDA bf16/fp16/fp32 inputs; "
+                "SM90EmbeddingOp requires SM90/SM120 CUDA bf16/fp16/fp32 inputs; "
                 "Native/Triton fallback is forbidden"
             )
         return _SM90EmbeddingFunction.apply(token_ids, weight, True)

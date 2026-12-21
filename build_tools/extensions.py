@@ -144,6 +144,25 @@ _ROCM_NVCC_FLAGS_WITH_SEPARATE_VALUE = {
 }
 
 
+def _target_cuda_arch_majors(cc_major: int) -> set[int]:
+    """Architecture majors selected by TORCH_CUDA_ARCH_LIST, else the build host."""
+    arch_list = os.environ.get("TORCH_CUDA_ARCH_LIST", "").strip()
+    if not arch_list:
+        return {cc_major}
+    majors: set[int] = set()
+    for entry in arch_list.replace(";", " ").split():
+        base = entry.split("+")[0].strip().rstrip("aA")
+        if "." in base:
+            try:
+                majors.add(int(base.split(".")[0]))
+            except ValueError:
+                continue
+        elif base.isdigit():
+            value = int(base)
+            majors.add(value // 10 if value >= 10 else value)
+    return majors or {cc_major}
+
+
 def _filter_rocm_incompatible_nvcc_flags(flags: list[str]) -> list[str]:
     """Remove CUDA-only device compiler flags before BuildExtension calls hipcc."""
     filtered_flags = []
@@ -438,12 +457,13 @@ def get_extensions():
             # embedding/lm_head reference kernels are plain CUDA (gather + a fixed
             # row-wise reduction, no WGMMA/TMA), so they build for any arch. The
             # SM90 build above already adds the source via sm90_srcs; compile it
-            # for SM90/SM100/SM120 too so the CUDA embedding/lm_head backends are
+            # for SM90/SM120 too so the CUDA embedding/lm_head backends are
             # selectable on Blackwell instead of falling back to the generic op.
             # Its pybind is registered under KERNEL_ALIGN_WITH_EMBEDDING in
             # csrc/bindings/ops.cpp only when the source is actually compiled.
             emb_src = "csrc/cuda/embedding/embedding_lm_head_sm90.cu"
-            if os.path.exists(emb_src) and cc_major in (9, 10, 12) and emb_src not in cuda_sources:
+            target_majors = _target_cuda_arch_majors(cc_major)
+            if os.path.exists(emb_src) and target_majors & {9, 12} and emb_src not in cuda_sources:
                 cuda_sources.append(emb_src)
             if emb_src in cuda_sources and "-DKERNEL_ALIGN_WITH_EMBEDDING" not in cxx_flags:
                 cxx_flags.append("-DKERNEL_ALIGN_WITH_EMBEDDING")
