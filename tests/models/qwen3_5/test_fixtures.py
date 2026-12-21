@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import json
 import math
@@ -140,7 +141,7 @@ def test_length_set_rejects_an_empty_set(tmp_path):
 def test_token_hash_is_the_torch_long_bytes():
     ids = lengths.token_ids("l0-short", 9)
     raw = torch.tensor(ids, dtype=torch.long).numpy().tobytes()
-    assert raw == struct.pack("<9q", *ids)
+    assert lengths.token_sha256(ids) == hashlib.sha256(raw).hexdigest()
 
 
 def _write_shard(path: Path, tensors: dict[str, torch.Tensor]) -> None:
@@ -205,6 +206,21 @@ def test_verify_rejects_a_stale_fixture_record(tmp_path, synthetic, key):
     (target / slices.WEIGHTS_FILE).unlink()
     with pytest.raises(slices.FixtureError, match="refusing to overwrite"):
         slices.materialize(checkpoint, target, "l4", record)
+
+
+def test_materialize_leaves_nothing_behind_when_a_write_fails(tmp_path, synthetic, monkeypatch):
+    checkpoint, _, _, record = synthetic
+
+    def fail(*args, **kwargs):
+        raise OSError("disk full")
+
+    target = tmp_path / "l4"
+    with monkeypatch.context() as patch:
+        patch.setattr(slices, "sliced_config", fail)
+        with pytest.raises(OSError, match="disk full"):
+            slices.materialize(checkpoint, target, "l4", record)
+    assert not list(target.iterdir())
+    slices.materialize(checkpoint, target, "l4", record)
 
 
 def test_materialize_rejects_changed_source_bytes(tmp_path, synthetic):
