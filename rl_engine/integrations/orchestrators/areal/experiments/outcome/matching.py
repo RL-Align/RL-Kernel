@@ -132,7 +132,8 @@ RUN_LOCAL = {
 RUN_LOCAL_ENV = (
     "RL_KERNEL_AREAL_STATS_JSONL", "RL_KERNEL_READBACK_DIR", "RL_KERNEL_AREAL_PROFILE_DIR",
 )  # fmt: skip
-# Worker environment that is a matched control even though it sits in the per-arm block.
+# Worker environment that is a matched control even though it sits in the per-arm blocks;
+# compared in each block that sets it.
 MATCHED_ENV = ("RL_KERNEL_AREAL_VLLM_SERVER_ARGS",)
 ARM_KEYS_SPEC = ("arm",)
 SCHEDULING_BLOCKS = ("actor.scheduling_spec", "rollout.scheduling_spec")
@@ -325,7 +326,12 @@ def arm_override_keys(protocol: Mapping[str, Any] | None, arms: Sequence[str]) -
 
 
 def _scheduling_split(flat: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
-    """(matched, arm-only) parts of the per-arm worker blocks of a flattened config."""
+    """(matched, arm-only) parts of the per-arm worker blocks of a flattened config.
+
+    A matched environment variable is keyed per block (``env.<name>.<block>``, e.g.
+    ``env.RL_KERNEL_AREAL_VLLM_SERVER_ARGS.actor.scheduling_spec.0``): every block that sets it
+    is compared, and one block cannot overwrite another's value.
+    """
 
     matched: dict[str, Any] = {}
     arm_only: dict[str, Any] = {}
@@ -334,9 +340,10 @@ def _scheduling_split(flat: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str
             continue
         parts = key.split(".")
         if "env_vars" in parts:
-            name = parts[parts.index("env_vars") + 1] if parts[-1] != "env_vars" else ""
+            at = parts.index("env_vars")
+            name = parts[at + 1] if parts[-1] != "env_vars" else ""
             if name in MATCHED_ENV:
-                matched[f"env.{name}"] = value
+                matched[f"env.{name}.{'.'.join(parts[:at])}"] = value
             elif name not in RUN_LOCAL_ENV:
                 arm_only[f"config.{key}"] = value
         elif parts[-1] == "cmd":
