@@ -181,6 +181,8 @@ def validate_manifest(manifest: dict[str, Any]) -> None:
         raise IdentityError(f"manifest source revisions {sources} != pinned {expected}")
     seen: set[tuple[str, str]] = set()
     for f in manifest.get("files", []):
+        if not isinstance(f, dict) or not {"repo", "path", "size"} <= f.keys():
+            raise IdentityError(f"manifest entry without repo, path and size: {f!r}")
         key = (f["repo"], f["path"])
         if key in seen:
             raise IdentityError(f"duplicate manifest entry {key}")

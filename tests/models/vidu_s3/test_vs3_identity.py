@@ -173,3 +173,11 @@ def test_gate_cli_verify_exit_codes(tmp_path: pathlib.Path) -> None:
     assert json.loads(rep.read_text())["ok"] is True
     assert gate.main([*argv, "--hashes"]) == 1  # same size, wrong content
     assert gate.main(["verify", "--root", str(root), "--prefix", "nope/"]) == 2
+
+
+@pytest.mark.parametrize("missing", ["repo", "path", "size"])
+def test_manifest_entry_without_a_field_is_an_identity_error(missing: str) -> None:
+    manifest = ci.load_manifest()
+    del manifest["files"][0][missing]
+    with pytest.raises(ci.IdentityError, match="without repo, path and size"):
+        ci.validate_manifest(manifest)
