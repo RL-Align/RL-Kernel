@@ -27,6 +27,8 @@ def mask_aligned(ids, mask):
         and mask.logprobs is not None
         and len(mask.token_ids) == len(mask.logprobs) == len(ids)
         and all(len(a) == len(b) for a, b in zip(mask.token_ids, mask.logprobs))
+        # the sampled token is always part of the support it was sampled from
+        and all(token in row for token, row in zip(ids, mask.token_ids))
     )
 
 

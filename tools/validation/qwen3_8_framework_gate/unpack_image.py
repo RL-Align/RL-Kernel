@@ -86,6 +86,8 @@ def apply_layer(root, blob):
                 for entry in os.listdir(directory):
                     remove(os.path.join(directory, entry))
         elif base.startswith(".wh."):
+            if base[4:] in ("", ".", ".."):  # would remove a whole directory
+                raise RuntimeError(f"malformed whiteout entry: {name!r}")
             remove(os.path.join(root, parent, base[4:]))
         else:
             target = os.path.join(root, name)

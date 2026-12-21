@@ -47,7 +47,7 @@ def test_missing_vllm_arch_fails_the_import_check(monkeypatch, capsys, registere
 
 
 def _rows(logprobs=(-1.0, -2.0), ids=(5, 6), mask=True):
-    mask = SimpleNamespace(token_ids=[[5]] * len(ids), logprobs=[[-1.0]] * len(ids))
+    mask = SimpleNamespace(token_ids=[[i] for i in ids], logprobs=[[-1.0]] * len(ids))
     return [(list(ids), list(logprobs), mask)]
 
 
@@ -137,3 +137,21 @@ def test_tiny_checkpoint_does_not_copy_a_weight_index_or_directories(tmp_path):
         (meta / name).write_text("{}")
     tiny.copy_metadata(meta, out)
     assert [path.name for path in out.iterdir()] == ["tokenizer.json"]
+
+
+def test_a_mask_without_the_sampled_token_fails_the_rollout():
+    smoke = _load("rollout_smoke")
+    ids, logprobs, mask = _rows()[0]
+    wrong = SimpleNamespace(token_ids=[[ids[0] + 1000]] * len(ids), logprobs=mask.logprobs)
+    bad = [(ids, logprobs, wrong)]
+    assert smoke.failures(bad, _rows(logprobs=(-3.0, -4.0)), bad)
+
+
+@pytest.mark.parametrize("name", [".wh.", ".wh..", "d/.wh..."])
+def test_a_whiteout_without_a_target_stops_the_unpack(tmp_path, image, name):
+    unpack, root, _ = image
+    (Path(root) / "d").mkdir()
+    (Path(root) / "keep").write_bytes(b"x")
+    with pytest.raises(RuntimeError, match="malformed whiteout"):
+        unpack.apply_layer(root, _layer(tmp_path / "bad.tar", [(name, None, b"")]))
+    assert (Path(root) / "keep").exists()

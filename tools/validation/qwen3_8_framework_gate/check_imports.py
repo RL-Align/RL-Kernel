@@ -33,8 +33,12 @@ def main():
             print(f"FAIL {module} {name or ''}: {type(exc).__name__}: {exc}")
             traceback.print_exc(limit=3)
 
-    registry = importlib.import_module("vllm.model_executor.models.registry").ModelRegistry
-    archs = registry.get_supported_archs()
+    try:
+        registry = importlib.import_module("vllm.model_executor.models.registry").ModelRegistry
+        archs = registry.get_supported_archs()
+    except Exception as exc:
+        print(f"FAIL vllm registry: {type(exc).__name__}: {exc}")
+        return 1
     for arch in ["Qwen3_5ForConditionalGeneration", "Qwen3_5MTP"]:
         if arch in archs:
             print("vllm registry", arch, True)
