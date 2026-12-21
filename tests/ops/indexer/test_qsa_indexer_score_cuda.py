@@ -5,6 +5,7 @@
 import pytest
 import torch
 
+from rl_engine.contracts.operators.qsa_block_select import QSABlockSelectContract
 from rl_engine.kernels.ops.cuda.indexer import (
     QsaIndexerScoreCudaOp,
     qsa_compress_keys_mean4_cuda,
@@ -22,8 +23,9 @@ from rl_engine.kernels.ops.pytorch.indexer import (
     qsa_visible_blocks,
 )
 from rl_engine.kernels.ops.pytorch.topk import stable_topk_per_row
+from rl_engine.ops.attention.qsa_block_select import qsa_select_blocks
 
-from .test_qsa_indexer_score import CHUNK_STEPS, check_chunks, empty_state, ints
+from .test_qsa_indexer_score import CHUNK_STEPS, check_chunks, check_lazy_offsets, empty_state, ints
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None,
@@ -286,6 +288,12 @@ def test_packed_neg_operands(profile, dtype, stride):
         assert_fp32_bits_equal(actual, expected)
 
 
+@pytest.mark.parametrize("inference", [False, True])
+def test_cuda_compression_lazy_offsets(inference):
+    with torch.inference_mode(inference):
+        check_lazy_offsets("cuda", qsa_compress_keys_mean4_cuda, qsa_compress_keys_mean4_step_cuda)
+
+
 def test_compress_contiguous_neg_operands():
     raw = torch.ones((4, 1, 128), device="cuda", dtype=torch.bfloat16)
     pos = torch.arange(4, device="cuda")
@@ -382,6 +390,27 @@ def test_top512_smoke(profile, dtype):
     assert ids[0].tolist() == [-1] * 512
     assert ids[1].tolist() == [2, 1, 0] + [-1] * 509
     assert ids[2].tolist() == list(range(512, 0, -1))
+
+
+@pytest.mark.parametrize("profile,dtype", PROFILES)
+@pytest.mark.parametrize("width", [2, 4])
+def test_qw4_23_request_local_scores(profile, dtype, width):
+    # Even with extra padding, the second request starts at column zero.
+    contract = QSABlockSelectContract(block_topk=512, compress_ratio=4)
+    q = torch.ones(2, 4, 128, device="cuda").to(dtype)
+    keys = meta([1, 2, 3, 1])[:, None].expand(4, 128).contiguous().to(dtype)
+    pos = meta([7, 7])
+    vis = qsa_visible_blocks(pos)
+    opts = dict(profile=profile, logits_width=width)
+    packed = qsa_indexer_score_packed_cuda(q, keys, meta([0, 1, 2]), meta([0, 2, 4]), vis, **opts)
+    paged = qsa_indexer_score_paged_cuda(
+        q, keys.reshape(2, 2, 1, 128), meta([[0], [1]]), meta([2, 2]), meta([0, 1]), vis, **opts
+    )
+    assert_fp32_bits_equal(packed, paged)
+    selected = qsa_select_blocks(packed, pos, contract=contract, max_position=7)
+    assert selected[:, :2].tolist() == [[1, 0], [0, 1]]
+    assert (selected[:, 2:] == -1).all()
+    assert torch.equal(selected, qsa_select_blocks(paged, pos, contract=contract, impl="golden"))
 
 
 def test_selection_diagnostics():

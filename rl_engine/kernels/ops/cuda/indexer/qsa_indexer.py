@@ -43,8 +43,8 @@ def _extension():
     except ImportError as exc:
         raise RuntimeError("Build the QSA CUDA extension first") from exc
     for symbol in ("qsa_score_packed", "qsa_score_paged", "qsa_compress_mean4"):
-        if not hasattr(ext, symbol):
-            raise RuntimeError(f"rl_engine._C lacks {symbol}; rebuild the CUDA extension")
+        if not callable(getattr(ext, symbol, None)):
+            raise RuntimeError(f"rl_engine._C lacks callable {symbol}. Rebuild the CUDA extension")
     return ext
 
 
@@ -57,7 +57,7 @@ def _compress_cuda(
     raw: Tensor, cu: Tensor, positions: Tensor | None, state: QsaCompressState | None
 ):
     _require_cuda(raw)
-    positions, offsets, tails = _prepare_compression(raw, cu, positions, state)
+    cu, positions, offsets, tails = _prepare_compression(raw, cu, positions, state)
     n = len(tails)
     if state is None:
         state = QsaCompressState(

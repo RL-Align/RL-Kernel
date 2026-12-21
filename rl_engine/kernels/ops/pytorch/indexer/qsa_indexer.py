@@ -24,11 +24,18 @@ _DTYPES = {"bf16": torch.bfloat16, "fp8": torch.float8_e4m3fn}
 def qsa_indexer_score_provenance(
     backend: Literal["pytorch", "cuda"], profile: QSAIndexerProfile
 ) -> dict[str, object]:
+    """Describe an available strict backend. A profiler trace establishes actual launches."""
     if backend not in ("cuda", "pytorch") or profile not in _DTYPES:
         raise ValueError("unknown QSA backend or profile")
+    if backend == "cuda":
+        # Keep the golden importable on machines without the NVIDIA extension.
+        from rl_engine.kernels.ops.cuda.indexer.qsa_indexer import _extension
+
+        _extension()
     return dict(
         requested_backend=backend,
         actual_backend=backend,
+        evidence_kind="backend_capability",
         kernel_id=f"qwen4_qsa_indexer_score_{backend}_{profile}",
         profile=profile,
         accumulator_dtype="float32",
@@ -93,7 +100,7 @@ def _prepare_compression(
     cu: Tensor,
     positions: Tensor | None,
     state: QsaCompressState | None,
-) -> tuple[Tensor, list[int], list[int]]:
+) -> tuple[Tensor, Tensor, list[int], list[int]]:
     if raw.ndim != 3 or raw.shape[1:] != (1, 128) or raw.dtype != torch.bfloat16:
         raise ValueError("raw_keys must be BF16 [tokens, 1, 128]")
     if cu.ndim != 1 or cu.numel() < 1:
@@ -101,6 +108,8 @@ def _prepare_compression(
     n = cu.numel() - 1
     dev = raw.device
     _tensor(cu, "token_cu_seqlens", (n + 1,), torch.int32, dev)
+    # new_tensor() cannot inherit a lazy Negative dispatch key for output offsets.
+    cu = cu.resolve_neg()
     _offsets(cu, len(raw), "token_cu_seqlens")
     offsets = cu.tolist()
     if positions is None:
@@ -121,13 +130,13 @@ def _prepare_compression(
         if any(v < 0 or v > 3 for v in lengths):
             raise ValueError("tail_len must be in [0, 3]")
 
-    return positions, offsets, lengths
+    return cu, positions, offsets, lengths
 
 
 def _compress(
     raw: Tensor, cu: Tensor, positions: Tensor | None, state: QsaCompressState | None
 ) -> tuple[Tensor, Tensor, Tensor, QsaCompressState]:
-    positions, offsets, lengths = _prepare_compression(raw, cu, positions, state)
+    cu, positions, offsets, lengths = _prepare_compression(raw, cu, positions, state)
     next_keys = raw.new_zeros((len(lengths), 3, 1, 128))
     next_pos = positions.new_zeros((len(lengths), *positions.shape[1:]))
     groups, first_positions = [], []

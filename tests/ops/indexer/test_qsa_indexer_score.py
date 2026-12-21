@@ -97,6 +97,29 @@ def test_chunk_state(axes, steps):
     check_chunks("cpu", steps, axes, qsa_compress_keys_mean4, qsa_compress_keys_mean4_step)
 
 
+def check_lazy_offsets(device, full, step):
+    raw = torch.arange(9, device=device).bfloat16()[:, None, None].expand(-1, 1, 128)
+    pos = torch.arange(9, device=device)
+    cu = torch._neg_view(ints([0, -4, -9], device))
+    expected = qsa_compress_keys_mean4(raw, cu.resolve_neg())
+    actual = full(raw, cu)
+    for got, ref in zip(actual, expected, strict=True):
+        assert torch.equal(got, ref)
+    chunk, blocks, first, state = step(raw, cu, pos, empty_state(raw, pos, 2))
+    assert torch.equal(chunk, expected[0])
+    assert blocks.tolist() == [0, 1, 2]
+    assert first.tolist() == [0, 4]
+    assert state.tail_len.tolist() == [0, 1]
+    assert state.tail_first_pos[1].item() == 8
+    assert torch.equal(state.tail_keys[1, 0], raw[8])
+
+
+@pytest.mark.parametrize("inference", [False, True])
+def test_compression_lazy_offsets(inference):
+    with torch.inference_mode(inference):
+        check_lazy_offsets("cpu", qsa_compress_keys_mean4, qsa_compress_keys_mean4_step)
+
+
 def test_default_positions_and_empty_requests():
     raw = torch.ones(16, 1, 128, dtype=torch.bfloat16)
     pooled, cu, first = qsa_compress_keys_mean4(raw, ints([0, 8, 8, 15, 16]))
@@ -153,6 +176,23 @@ def test_construction_fails_closed(monkeypatch, backend):
     monkeypatch.setattr(cuda.importlib, "import_module", lambda name: SimpleNamespace())
     with pytest.raises(RuntimeError):
         cuda.QsaIndexerScoreCudaOp()
+    with pytest.raises(RuntimeError):
+        cuda.qsa_indexer_score_provenance("cuda", "bf16")
+
+
+@pytest.mark.parametrize(
+    "unavailable", ["qsa_score_packed", "qsa_score_paged", "qsa_compress_mean4"]
+)
+def test_noncallable_cuda_binding(monkeypatch, unavailable):
+    monkeypatch.setattr(cuda.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(cuda, "torch_hip", None)
+    ext = SimpleNamespace(qsa_score_packed=int, qsa_score_paged=int, qsa_compress_mean4=int)
+    setattr(ext, unavailable, None)
+    monkeypatch.setattr(cuda.importlib, "import_module", lambda name: ext)
+    with pytest.raises(RuntimeError, match=unavailable):
+        cuda.QsaIndexerScoreCudaOp()
+    with pytest.raises(RuntimeError, match=unavailable):
+        cuda.qsa_indexer_score_provenance("cuda", "fp8")
 
 
 @pytest.mark.parametrize("profile,dtype", [("fp8", torch.float8_e4m3fn), ("bf16", torch.bfloat16)])
@@ -176,6 +216,7 @@ def test_cpu_golden(profile, dtype):
     assert_fp32_bits_equal(paged, exp)
     p = QsaIndexerScoreOp().provenance(profile)
     assert p["profile"] == profile and p["fallback"] is False
+    assert p["evidence_kind"] == "backend_capability"
 
 
 def test_cpu_fp8_neg_operands():

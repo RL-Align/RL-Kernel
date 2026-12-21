@@ -23,7 +23,9 @@ The sole bit-exact authority is the PyTorch seven-stage adjacent-pair tree. Each
 
 CUDA decodes E4M3FN through half to FP32. Each warp computes four products per lane using round-to-nearest intrinsics, reduces them locally, then shuffles at offsets 1, 2, 4, 8, and 16. The prefill kernel shares a 16-key tile among four query warps. Decode distributes independent keys across warps. The tree and head order apply to both layouts and profiles. The native op's `provenance(profile)` reports the kernel ID, backend, profile, FP32 accumulator, tree, and fallback status.
 
-Pass the visible counts to the downstream selector so short rows receive the required −1 padding. For 513 tied candidates it returns local IDs 512 through 1 in descending order.
+Both scoring layouts produce **request-local columns**. In each row, column zero is the first block of that row's request, including for packed prefill and padded widths. Use [QW4-23](../contracts/qsa_block_select.md) `qsa_select_blocks(logits, query_positions, contract=contract)` with request-local logical positions. For graph capture, pass a validated host `max_position` bound. The separate `qsa_select_blocks_packed` API requires a score matrix with all requests' block columns concatenated. Padding local scores to the combined width can silently change the selected IDs for later requests.
+
+The lower-level selector takes the visible counts directly so short rows receive the required −1 padding. For 513 tied candidates it returns local IDs 512 through 1 in descending order.
 
 ```python
 import torch
@@ -36,6 +38,8 @@ ends = visible.resolve_neg()
 logits = qsa_indexer_score_packed_cuda(q, k, query_cu, block_cu, ends, profile="bf16")
 ids = stable_topk_per_row_cuda(logits, torch.zeros_like(ends), ends, top_k=512)
 ```
+
+Whole-request and incremental compression resolve lazy negative cumulative offsets before allocating block offsets and tail lengths. The CUDA backend requires callable packed, paged and compression bindings. `qsa_indexer_score_provenance` checks the requested backend and describes its capability (`evidence_kind="backend_capability"`). Record a profiler trace when verifying which kernels a workload actually launched.
 
 ## CUDA Graph replay
 
