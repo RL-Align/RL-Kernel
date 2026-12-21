@@ -14,9 +14,14 @@ Sharding, with ``I`` the expert intermediate width:
 * Shared expert: the same column-then-row chain, added after the routed sum.
 
 Only the reduction over the TP axis changes with ``tp``; the dispatch, gather, combine
-and routing run on replicated data and are identical on every rank. Routing and combine
-here are plain torch references: the ``moe_router_dispatch`` and ``moe_experts_combine``
-rows of #434 are separate work. Replace these with the strict kernels when they land.
+and routing run on replicated data and are identical on every rank.
+
+Routing, dispatch and combine here are plain torch references (the router GEMM is cuBLAS).
+They are TP-invariant but not batch-invariant. The ``moe_router_dispatch`` and
+``moe_experts_combine`` rows of #434 own the strict kernels; swap them in when they land.
+
+Performance is not addressed: every active expert issues one all-reduce in forward and one
+in backward, plus a host sync in ``nonzero``.
 """
 
 from __future__ import annotations
@@ -74,6 +79,8 @@ def routed_experts_tp(
     """Routed expert mixture for hidden states ``x[T,H]``; returns ``[T,H]`` in ``x.dtype``."""
 
     tokens, top_k = ids.shape
+    if tokens == 0:
+        return x.clone()
     flat = ids.reshape(-1)
     packed_outputs: list[torch.Tensor] = []
     packed_slots: list[torch.Tensor] = []
@@ -119,6 +126,9 @@ def moe_layer_tp(
 ) -> torch.Tensor:
     """Routed experts plus the shared expert, added in FP32 in a fixed order."""
 
+    if x.shape[0] == 0:
+        # T is replicated, so every rank skips the GEMMs and collectives together.
+        return x.clone()
     ids, weights = route_tokens(x, router_weight, correction_bias, top_k, scaling)
     routed = routed_experts_tp(x, ids, weights, up_shards, down_shards, gemm, collective)
     shared = _mlp_tp(x, shared_up_shard, shared_down_shard, gemm, collective)

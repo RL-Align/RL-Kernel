@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+"""CPU checks for the MoE TP layer: the empty batch and the packed expert dispatch."""
+
+from __future__ import annotations
+
+import torch
+
+from rl_engine.distributed.algorithms.moe_tp import moe_layer_tp, routed_experts_tp
+
+_HIDDEN, _INTER, _EXPERTS, _TOP_K = 8, 4, 5, 2
+
+
+def _weights(count: int, *shape: int) -> list[torch.Tensor]:
+    return [torch.randn(*shape) for _ in range(count)]
+
+
+def test_empty_batch_returns_empty_output_with_grad() -> None:
+    up, down = _weights(_EXPERTS, _HIDDEN, _INTER), _weights(_EXPERTS, _INTER, _HIDDEN)
+    x = torch.empty(0, _HIDDEN, requires_grad=True)
+    ids = torch.empty(0, _TOP_K, dtype=torch.long)
+    routed = routed_experts_tp(x, ids, torch.empty(0, _TOP_K), up, down, torch.matmul, None)
+    layer = moe_layer_tp(
+        x,
+        torch.randn(_EXPERTS, _HIDDEN),
+        torch.zeros(_EXPERTS),
+        up,
+        down,
+        up[0],
+        down[0],
+        torch.matmul,
+        None,
+        top_k=_TOP_K,
+    )
+    for out in (routed, layer):
+        assert out.shape == (0, _HIDDEN) and out.dtype == x.dtype
+    (routed.sum() + layer.sum()).backward()
+    assert x.grad is not None and x.grad.shape == x.shape
+
+
+def test_routed_experts_match_a_per_token_loop() -> None:
+    torch.manual_seed(0)
+    up, down = _weights(_EXPERTS, _HIDDEN, _INTER), _weights(_EXPERTS, _INTER, _HIDDEN)
+    x = torch.randn(6, _HIDDEN)
+    ids = torch.stack([torch.randperm(_EXPERTS)[:_TOP_K].sort().values for _ in range(6)])
+    weights = torch.rand(6, _TOP_K)
+    out = routed_experts_tp(x, ids, weights, up, down, torch.matmul, None)
+    for t in range(6):
+        expected = sum(
+            weights[t, s] * (torch.relu(x[t] @ up[e]) ** 2 @ down[e])
+            for s, e in enumerate(ids[t].tolist())
+        )
+        torch.testing.assert_close(out[t], expected)
