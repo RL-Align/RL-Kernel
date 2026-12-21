@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""Opt-in lifecycle tests against an installed SGLang v0.5.23 CUDA worker."""
+"""Opt-in lifecycle tests against an installed SGLang v0.5.22 CUDA worker."""
 
 import json
 import os
@@ -42,7 +42,7 @@ def _request(port, path, payload=None, *, timeout=180):
 
 @contextmanager
 def _server(root, *, radix):
-    assert version("sglang") == "0.5.23"
+    assert version("sglang") == "0.5.22"
     plugins = {ep.name for ep in entry_points(group="sglang.srt.plugins")}
     assert "rlk_gdn_test_fixture" in plugins
     assert "rl_kernel_gdn_state" not in plugins, "Reinstall RL-Kernel to refresh entry points"
@@ -81,7 +81,16 @@ def _server(root, *, radix):
         "--skip-server-warmup",
     ]
     if not radix:
-        command.append("--disable-radix-cache")
+        # Recheck admission while the cancelled row still counts against the
+        # microbatch limit. Keep the physical pool at one slot to force reuse.
+        command.extend(
+            [
+                "--disable-radix-cache",
+                "--enable-priority-scheduling",
+                "--pp-max-micro-batch-size",
+                "2",
+            ]
+        )
     env = dict(
         os.environ,
         RLK_GDN_TEST_CONTROL=str(root),
@@ -255,7 +264,8 @@ def test_overlap_cancel_finishes_old_write_before_reset_and_slot_reuse(tmp_path)
     ]
     (old_result,) = [event for event in _events(trace, "result") if event["tick"] == late["tick"]]
     assert terminal["tick"] == int(ready.read_text()) and terminal["tick"] in abort["pending"]
-    assert late["tick"] in binding["pending"] and not release["binding"]["holds_state"]
+    assert late["tick"] in binding["pending_at_start"]
+    assert not release["binding"]["holds_state"]
     assert abort["order"] < release["order"] < binding["order"] < old_result["order"]
     assert late["slots"] == new[0]["slots"] == new[0]["clear"]["slots"]
     old_req, new_req = late["bindings"][0], new[0]["bindings"][0]

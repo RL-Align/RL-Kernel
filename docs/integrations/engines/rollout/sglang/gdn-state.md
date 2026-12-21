@@ -7,7 +7,9 @@ stack and uses the existing stream ordering and completion checks.
 
 ## Configure consumers
 
-Install RL-Kernel in the SGLang environment. The adapter has no plugin entry
+Use the SGLang 0.5.22 PyPI wheel pinned in the
+[Miles H100 manifest](https://github.com/RL-Align/RL-Kernel/blob/bb9c1fecbe77acfcba271243fd405a3bfae9df45/configs/hardware/qwen3_6_miles_h100.json#L30-L40).
+Install RL-Kernel in that environment. The adapter has no plugin entry
 point of its own. Call `install_gdn_state_adapter` from the consuming plugin's
 `sglang.srt.plugins` registration function in each process that needs it.
 If you use the `SGLANG_PLUGINS` allowlist, include the consuming plugin.
@@ -24,7 +26,7 @@ def register():
 ```
 
 SGLang applies registered hooks once after loading the plugins. Install during
-registration, before model initialization. The adapter checks SGLang v0.5.23's
+registration, before model initialization. The adapter checks SGLang's
 active plugin context and raises `RuntimeError` on a first installation outside
 registration. The adapter resolves dependencies first. If registration fails,
 it restores the previous hook lists for the affected targets. SGLang logs
@@ -53,7 +55,10 @@ if the consumer or the backend reads the cache again. The payload contains
 tensors. Reset and copy-on-write staged for the prefill have run before the
 layer reads the cache.
 
-State delivery requires the ordinary logical prefill or decode mode, outside
+The hook on `HybridReqToTokenPool.mamba2_layer_cache` also covers
+`UnifiedHybridReqToTokenPool`, which inherits that method in 0.5.22.
+
+State delivery requires ordinary prefill or decode (`ForwardBatch.forward_mode`), outside
 graph capture, with no active multi-item scoring (MIS) metadata.
 ReplaySSM decode skips State delivery because the recurrent state also depends
 on buffered updates outside the temporal tensor. Processed Length still
@@ -71,8 +76,9 @@ reuse. Returning from the callback ends the Python borrow while queued CUDA
 work follows the stream's ordering.
 
 For ordinary eager, row `i` addresses the same physical slot in both state
-tensors via `cache_indices[i]`. Slot `0` is reserved for padding. A live row
-has a positive slot, and its input occupies the half-open interval from
+tensors via `cache_indices[i]`. Only positive slots belong to live requests.
+Skip slots `<= 0` even for nonempty ranges. Eager padding uses `0` and CUDA
+Graph replay can use `-1`. A live row's input occupies the half-open interval from
 `query_start_loc[i]` to `query_start_loc[i + 1]`. Only a nonempty interval on
 a live row has input to consume. For example, slots `[5, 0]` with offsets
 `[0, 1, 2]` have one live row with one token. The second interval belongs to
@@ -106,11 +112,12 @@ or no longer matches the original request rows, the adapter skips the whole
 batch. It logs the first occurrence of each reason with the forward iteration
 when available. Unsupported batches are skipped silently.
 
-Each callback's ordinary Python exception is logged by location and exception
-type. Later callbacks still run and native results are preserved. Callback
-return values are ignored. Native exceptions propagate normally, and the
-adapter clears its call context on exit. Length delivery requires a successful
-native result handler.
+An ordinary Python exception during observation is logged with its stage and
+exception type. Failed state delivery skips that layer. A failed request
+snapshot or batch validation skips lengths for that batch. Once validated,
+a row construction or callback error skips only that row. The adapter never
+retries native execution. Native exceptions propagate, and lengths are
+delivered only after the native result handler succeeds.
 
 ## Scope and verification
 
@@ -118,14 +125,12 @@ This contract covers ordinary eager GDN prefill and decode. The suite runs
 with Overlap enabled and both CUDA Graph paths disabled. Numerical routing is
 Task 46. CUDA Graph replay and graph batch buckets are Task 55.
 
-The reference environment is one NVIDIA GeForce RTX 5060 with Qwen3.5-0.8B
-and `lmsysorg/sglang:v0.5.23`, built from SGLang
-`297e54fd105e974cdf401e5b4d20253a22c16f90`. All five CUDA cases passed in this
-configuration with Overlap enabled.
+The reference environment uses one NVIDIA GeForce RTX 5060, Qwen3.5-0.8B
+in BF16, SGLang 0.5.22, sglang-kernel 0.4.9 and PyTorch 2.14.1+cu130.
 
 | Case | Observed result on the RTX 5060 |
 | --- | --- |
-| Cancel and reuse | Slot 1 changed owner with an old Decode still in flight. Native Reset ran after the old write and cleared both states. The replacement matched the cold control at all GDN layers and completed lengths 8, 9 and 10. |
+| Cancel and reuse | Allocation of slot 1 began during the old Decode write. Native Reset ran after that write and cleared both states. The replacement matched the cold control at all GDN layers and completed lengths 8, 9 and 10. |
 | Padding | Native Prefill padded 8 tokens to 16. A padded Decode row used slot 0 and contributed no completion record. The live row matched its shape-matched control. |
 | Shared prefix | Two requests cloned a common 512-token snapshot into distinct slots. Both matched controls with independent snapshots, and their updates preserved the shared snapshot. |
 | Cold retraction | The retired Decode reported `retracted` with a null length. Recompute resumed at length 14 and matched direct replay. |
@@ -133,9 +138,12 @@ configuration with Overlap enabled.
 
 Hopper, MUSA, multi-GPU, and multi-node runs remain unqualified. The padding
 case supplies a test-only MLP-sync width to trigger native eager padding on
-one rank. The cancellation and retraction cases use controlled CUDA timing and
-the native retraction test switch. Real memory-pressure endurance is a
-separate check.
+one rank. Cancellation uses priority scheduling and a microbatch limit of two
+with one physical slot. This lets SGLang admit the replacement while the old
+result is queued. The test checks that the old write is in flight when allocation
+starts, since mapping the slot can synchronize the host in 0.5.22. It also
+checks that allocation finishes before the old result is handled. Cancellation
+and retraction use controlled CUDA timing. Retraction uses SGLang's test switch.
 
 The CPU CI job runs the adapter's unit tests.
 
@@ -143,8 +151,9 @@ The CPU CI job runs the adapter's unit tests.
 python -m pytest -q -m unit tests/integrations/engines/rollout/sglang/
 ```
 
-To run the optional CUDA suite, use a local Qwen3.5-0.8B model directory and
-the image above. Build the two wheels in a Python environment with setuptools
+To run the optional CUDA suite, set `SGLANG_IMAGE` to a local CUDA image
+with the pinned SGLang wheel and pytest installed. Use a local Qwen3.5-0.8B
+model directory. Build the two wheels in a Python environment with setuptools
 and wheel installed. For the adapter-only run, use a build environment without
 PyTorch so the RL-Kernel wheel uses its existing pure-Python build path.
 
@@ -162,7 +171,7 @@ docker run --rm --pull=never --gpus all --shm-size=1g \
   --mount "type=bind,source=$model_dir,target=/model,readonly" \
   --mount "type=bind,source=$wheel_dir,target=/wheels,readonly" \
   --mount "type=bind,source=$artifact_dir,target=/artifacts" \
-  --entrypoint bash lmsysorg/sglang:v0.5.23 -lc '
+  --entrypoint bash "${SGLANG_IMAGE:?Set SGLANG_IMAGE to the 0.5.22 test image}" -lc '
     set -e
     python3 -m pip install --no-index --no-deps /wheels/*.whl
     python3 -m pytest -q -p no:cacheprovider --basetemp=/artifacts/eager \

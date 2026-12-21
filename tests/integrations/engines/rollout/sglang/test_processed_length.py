@@ -235,26 +235,50 @@ def test_delivery_requires_native_success(process, consumed):
     assert consumed == [(2, 0, "request", 9, "completed")]
 
 
-def test_length_consumer_error_does_not_interrupt_later_rows(process, caplog, monkeypatch):
+@pytest.mark.parametrize("stage", ["snapshot", "batch"])
+def test_observation_error_preserves_native_result(process, consumed, caplog, stage):
+    req = _Req("first")
+    batch = _batch([req], [8])
+    if stage == "snapshot":
+        del req.beam_group
+    else:
+        del batch.seq_lens_cpu
+    marker = object()
+
+    def native(_scheduler, _batch, _result):
+        req.output_ids.append(198)
+        return marker
+
+    assert process(batch, native) is marker
+    assert req.output_ids == [198]
+    assert consumed == []
+    assert f"length {stage} failed (AttributeError)" in caplog.text
+
+
+@pytest.mark.parametrize("failure", ["status", "consumer"])
+def test_length_error_does_not_interrupt_later_rows(process, caplog, monkeypatch, failure):
     batch = _batch([_Req("first"), _Req("second")], [8, 11])
     records = []
     output = object()
 
     def consume(record):
-        if record.request_id == "first":
+        if failure == "consumer" and record.request_id == "first":
             raise ValueError("test length consumer failed")
         records.append(record)
 
     def native(_scheduler, batch, _result):
         for req in batch.reqs:
             req.output_ids.append(198)
+        if failure == "status":
+            del batch.reqs[0].finished_reason
         return output
 
     monkeypatch.setattr(processed_length, "_processed_length_consumer", consume)
     assert process(batch, native, overlap=True) is output
 
     assert records == [(1, 1, "second", 11, "completed")]
-    assert "SGLang GDN length consumer failed at forward 1 row 0 (ValueError)" in caplog.text
+    error = "AttributeError" if failure == "status" else "ValueError"
+    assert f"SGLang GDN length delivery failed at forward 1 row 0 ({error})" in caplog.text
     assert caplog.records[0].exc_info is None
 
 

@@ -331,11 +331,14 @@ def _release(native, pool, req, *args, **kwargs):
 
 
 def _allocate(native, pool, reqs, *args, **kwargs):
+    # The 0.5.22 slot mapping can synchronize the host during allocation.
+    scheduler = SCHEDULER.get()
+    pending = _pending(scheduler) if scheduler is not None else None
     value = native(pool, reqs, *args, **kwargs)
-    if value is not None and (scheduler := SCHEDULER.get()) is not None:
+    if value is not None and pending is not None:
         for req in reqs:
             if _is_test_request(req.rid):
-                _emit("bind", binding=_binding(req, pool), pending=_pending(scheduler))
+                _emit("bind", binding=_binding(req, pool), pending_at_start=pending)
     return value
 
 

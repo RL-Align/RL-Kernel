@@ -35,7 +35,7 @@ class GDNForwardState(NamedTuple):
 
     Row i uses slot cache_indices[i] and input range
     [query_start_loc[i], query_start_loc[i + 1]).
-    Slot 0 is padding, even for a nonempty input range.
+    Only positive slots belong to live requests, even for nonempty ranges.
 
     Use the current forward stream and do not retain tensors or views.
     """
@@ -89,16 +89,19 @@ def _with_gdn_forward(
     **kwargs,
 ) -> Tensor | tuple[Tensor, Tensor]:
     context = None
-    if (
-        _state_consumer is not None
-        and forward_batch.logical_forward_mode == mode
-        and backend.mis_metadata is None
-        and not in_capture()
-        and backend.forward_metadata.replayssm_write_pos is None
-    ):
-        context = _ForwardContext(
-            backend.req_to_token_pool, layer.layer_id, backend.forward_metadata
-        )
+    try:
+        if (
+            _state_consumer is not None
+            and forward_batch.forward_mode == mode
+            and backend.mis_metadata is None
+            and not in_capture()
+            and backend.forward_metadata.replayssm_write_pos is None
+        ):
+            context = _ForwardContext(
+                backend.req_to_token_pool, layer.layer_id, backend.forward_metadata
+            )
+    except Exception as exc:
+        _LOGGER.error("SGLang GDN state setup failed (%s)", type(exc).__name__)
 
     # Unobserved nested forwards must also hide the outer context.
     previous = getattr(_FORWARD_SCOPE, "current", None)
@@ -124,17 +127,17 @@ def _after_layer_cache(
 
     # Prevent duplicate delivery on reentrant cache lookups.
     _FORWARD_SCOPE.current = None
-    state = GDNForwardState(
-        layer_id=layer_id,
-        conv_states=layer_cache.conv[0],
-        ssm_states=layer_cache.temporal,
-        cache_indices=context.metadata.mamba_cache_indices,
-        query_start_loc=context.metadata.query_start_loc,
-    )
     try:
+        state = GDNForwardState(
+            layer_id=layer_id,
+            conv_states=layer_cache.conv[0],
+            ssm_states=layer_cache.temporal,
+            cache_indices=context.metadata.mamba_cache_indices,
+            query_start_loc=context.metadata.query_start_loc,
+        )
         consumer(state)
     except Exception as exc:
         # Avoid retaining borrowed tensors through tracebacks.
         _LOGGER.error(
-            "SGLang GDN state consumer failed at layer %d (%s)", layer_id, type(exc).__name__
+            "SGLang GDN state delivery failed at layer %d (%s)", layer_id, type(exc).__name__
         )

@@ -61,7 +61,7 @@ def _forward(backend, native=_compute, *, mode="decode", captured=False, output=
         native,
         backend,
         _LAYER,
-        SimpleNamespace(logical_forward_mode=mode),
+        SimpleNamespace(forward_mode=mode),
         output=output,
     )
 
@@ -187,7 +187,7 @@ def test_registered_forward_only_delivers_ordinary_matching_mode(native_hooks, m
     backend = _backend(pool, [2], [0, 1])
     if case == "mis":
         backend.mis_metadata = object()
-    batch = SimpleNamespace(logical_forward_mode="mixed" if case == "mode_mismatch" else mode)
+    batch = SimpleNamespace(forward_mode="mixed" if case == "mode_mismatch" else mode)
     output = object()
 
     def native(backend, layer, batch):
@@ -242,6 +242,28 @@ def test_matching_cache_reentry_and_reread_do_not_redeliver_state(raises):
     assert seen == [(2, 0, 1, 2, 12)]
 
 
+def test_failed_state_construction_consumes_the_match_once(caplog):
+    pool = _Pool()
+    backend = _backend(pool, [2], [0, 1])
+    seen = []
+    install_gdn_state_adapter(on_state=lambda state: seen.append(state.layer_id))
+
+    def native(backend, layer, batch, output):
+        conv = pool.cache.conv
+        pool.cache.conv = []
+        _compute(backend, layer, batch)
+        pool.cache.conv = conv
+        return _compute(backend, layer, batch, output)
+
+    marker = object()
+    assert _forward(backend, native, output=marker) is marker
+    assert pool.lookups == 2
+    assert seen == []
+    assert "state delivery failed at layer 4 (IndexError)" in caplog.text
+    _forward(backend)
+    assert seen == [4]
+
+
 def test_state_consumer_error_preserves_native_result_and_next_delivery(caplog):
     pool = _Pool()
     calls = []
@@ -258,7 +280,7 @@ def test_state_consumer_error_preserves_native_result_and_next_delivery(caplog):
 
     assert calls == [(2, 0, 1, 2, 12), (7, 0, 1, 7, 17)]
     assert pool.lookups == 2
-    assert "SGLang GDN state consumer failed at layer 4 (ValueError)" in caplog.text
+    assert "SGLang GDN state delivery failed at layer 4 (ValueError)" in caplog.text
     assert caplog.records[0].exc_info is None
 
 
@@ -353,7 +375,7 @@ def test_forward_releases_context_on_exit(raises, lookup):
     assert rows[-1] == (7, 0, 1, 7, 17)
 
 
-def test_nested_forward_shadows_and_restores_context():
+def test_nested_forward_shadows_and_restores_context(caplog):
     pool = _Pool()
     inner = _backend(pool, [7], [0, 1])
     outer = _backend(pool, [2], [0, 1])
@@ -373,10 +395,15 @@ def test_nested_forward_shadows_and_restores_context():
         with pytest.raises(RuntimeError, match="nested forward failed"):
             _forward(inner, failing_forward)
         _forward(inner, captured=True)
+        del inner.forward_metadata
+        marker = object()
+        assert _forward(inner, output=marker) is marker
+        assert slots == [7, 7]
         _compute(backend, layer, batch, output)
 
     _forward(outer, native)
     assert slots == [7, 7, 2]
+    assert "state setup failed (AttributeError)" in caplog.text
 
 
 def test_only_current_pool_layer_and_thread_are_observed():

@@ -62,38 +62,65 @@ def _processed_length_hook() -> tuple[str, Callable, HookType]:
 
     warned: set[str] = set()
 
+    def snapshot_rows(
+        scheduler: Scheduler, batch: ScheduleBatch, result: GenerationBatchResult
+    ) -> list[_RowBeforeResult] | None:
+        if (
+            batch.forward_mode not in (ForwardMode.EXTEND, ForwardMode.DECODE)
+            or not batch.spec_algorithm.is_none()
+            or not scheduler.is_generation
+            or scheduler.disaggregation_mode != DisaggregationMode.NULL
+            or result.can_run_cuda_graph
+        ):
+            return None
+
+        backend = scheduler.tp_worker.model_runner.attn_backend
+        gdn = getattr(backend, "linear_attn_backend", backend)
+        prefill = batch.forward_mode == ForwardMode.EXTEND
+        if not isinstance(gdn, GDNAttnBackend) or (prefill and gdn.enable_mis):
+            return None
+
+        rows = []
+        for req in batch.reqs:
+            if req.beam_group is not None:
+                return None
+            rows.append(
+                _RowBeforeResult(
+                    req.rid,
+                    req.finished(),
+                    req.is_retracted,
+                    len(req.output_ids),
+                    req.inflight_middle_chunks if prefill else None,
+                )
+            )
+        return rows
+
     def process_batch_result(
         native_result_handler: Callable,
         self: Scheduler,
         batch: ScheduleBatch,
         result: GenerationBatchResult,
     ):
-        # Step 1. Check batch eligibility.
         consumer = _processed_length_consumer
-        if (
-            consumer is None
-            or batch.forward_mode not in (ForwardMode.EXTEND, ForwardMode.DECODE)
-            or not batch.spec_algorithm.is_none()
-            or not self.is_generation
-            or self.disaggregation_mode != DisaggregationMode.NULL
-            or result.can_run_cuda_graph
-        ):
+        if consumer is None:
             return native_result_handler(self, batch, result)
 
-        backend = self.tp_worker.model_runner.attn_backend
-        gdn = getattr(backend, "linear_attn_backend", backend)
-        prefill = batch.forward_mode == ForwardMode.EXTEND
-        if not isinstance(gdn, GDNAttnBackend) or (prefill and gdn.enable_mis):
-            return native_result_handler(self, batch, result)
+        try:
+            rows_before = snapshot_rows(self, batch, result)
+        except Exception as exc:
+            _LOGGER.error("SGLang GDN length snapshot failed (%s)", type(exc).__name__)
+            rows_before = None
 
-        # Step 2. Snapshot requests before mutation.
-        rows_before = _snapshot_rows(batch.reqs, prefill)
+        # Keep native execution outside both observation steps.
         native_return = native_result_handler(self, batch, result)
-
-        # Step 3. Deliver completion records.
         if rows_before is None:
             return native_return
-        reason = _deliver_lengths(batch, rows_before, consumer, FINISH_ABORT)
+
+        try:
+            reason = _deliver_lengths(batch, rows_before, consumer, FINISH_ABORT)
+        except Exception as exc:
+            _LOGGER.error("SGLang GDN length batch failed (%s)", type(exc).__name__)
+            return native_return
         if reason and reason not in warned:
             warned.add(reason)
             _LOGGER.warning(
@@ -106,30 +133,13 @@ def _processed_length_hook() -> tuple[str, Callable, HookType]:
     return _RESULT_HANDLER, process_batch_result, HookType.AROUND
 
 
-def _snapshot_rows(reqs: list[Req], prefill: bool) -> list[_RowBeforeResult] | None:
-    rows = []
-    for req in reqs:
-        if req.beam_group is not None:
-            return None
-        rows.append(
-            _RowBeforeResult(
-                req.rid,
-                req.finished(),
-                req.is_retracted,
-                len(req.output_ids),
-                req.inflight_middle_chunks if prefill else None,
-            )
-        )
-    return rows
-
-
 def _deliver_lengths(
     batch: ScheduleBatch,
     rows_before: list[_RowBeforeResult],
     consumer: Callable[[GDNProcessedLength], None],
     abort_reason: type[FINISH_ABORT],
 ) -> str | None:
-    """Deliver the whole batch or return the reason it was skipped."""
+    """Validate the batch before delivering any rows."""
     forward_iter = batch.forward_iter
     if forward_iter is None:
         return "missing forward_iter"
@@ -153,21 +163,20 @@ def _deliver_lengths(
 
     req_pool_indices = req_pool_indices_cpu.tolist()
     for batch_row, seq_len in enumerate(seq_lens_cpu.tolist()):
-        if batch_row >= row_count or req_pool_indices[batch_row] <= 0:
-            record = GDNProcessedLength(forward_iter, batch_row, None, None, "padding")
-        else:
-            before = rows_before[batch_row]
-            status = _row_status(reqs[batch_row], before, abort_reason)
-            processed = seq_len if status in ("completed", "finished") else None
-            record = GDNProcessedLength(
-                forward_iter, batch_row, before.request_id, processed, status
-            )
-
         try:
+            if batch_row >= row_count or req_pool_indices[batch_row] <= 0:
+                record = GDNProcessedLength(forward_iter, batch_row, None, None, "padding")
+            else:
+                before = rows_before[batch_row]
+                status = _row_status(reqs[batch_row], before, abort_reason)
+                processed = seq_len if status in ("completed", "finished") else None
+                record = GDNProcessedLength(
+                    forward_iter, batch_row, before.request_id, processed, status
+                )
             consumer(record)
         except Exception as exc:
             _LOGGER.error(
-                "SGLang GDN length consumer failed at forward %d row %d (%s)",
+                "SGLang GDN length delivery failed at forward %d row %d (%s)",
                 forward_iter,
                 batch_row,
                 type(exc).__name__,

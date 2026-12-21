@@ -33,7 +33,7 @@ def install_gdn_state_adapter(
             return
         raise RuntimeError("GDN state adapter already installed with different consumers")
 
-    # SGLang v0.5.23 sets this only while running each plugin's registration
+    # SGLang v0.5.22 sets this only while running each plugin's registration
     # callback. Hooks registered later miss the single apply_hooks() pass.
     from sglang.srt.plugins.hook_registry import HookRegistry, _current_plugin_source
 
@@ -45,7 +45,7 @@ def install_gdn_state_adapter(
     if on_processed_length is not None:
         hooks.append(processed_length._processed_length_hook())
 
-    # SGLang v0.5.23 registers serially and has no unregister operation.
+    # SGLang v0.5.22 registers serially and has no unregister operation.
     pending = HookRegistry._hooks
     previous = {
         target: list(pending[target]) if target in pending else None for target, _, _ in hooks
