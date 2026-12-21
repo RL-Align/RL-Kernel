@@ -12,6 +12,7 @@ Validates the same two orthogonal properties as the CUDA deterministic op:
 """
 
 import math
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -64,6 +65,12 @@ requires_ascend = pytest.mark.skipif(
 )
 
 
+def _assert_same_bits(actual, expected):
+    assert actual.dtype == expected.dtype
+    bits = torch.int32 if actual.dtype == torch.float32 else torch.int16
+    assert torch.equal(actual.cpu().contiguous().view(bits), expected.cpu().contiguous().view(bits))
+
+
 def _get_op():
     from rl_engine.backends.ascend.attention.deterministic_attn import (
         DeterministicAttentionAscendOp,
@@ -79,16 +86,16 @@ def _gold(q, k, v, causal=True, scale=None, key_padding_mask=None):
     )
 
 
-def _make_qkv(batch, hq, hkv, sq, skv, dtype, seed=0):
+def _make_qkv(batch, hq, hkv, sq, skv, dtype, seed=0, dim=_D):
     # Independent generator per tensor: batch size must not shift the k/v
     # content (a shared generator would make k[0] differ between batch sizes,
     # breaking the batch-invariance comparisons below).
     gq = torch.Generator(device="cpu").manual_seed(seed)
     gk = torch.Generator(device="cpu").manual_seed(seed + 1)
     gv = torch.Generator(device="cpu").manual_seed(seed + 2)
-    q = torch.randn(batch, hq, sq, _D, dtype=dtype, generator=gq).to("npu")
-    k = torch.randn(batch, hkv, skv, _D, dtype=dtype, generator=gk).to("npu")
-    v = torch.randn(batch, hkv, skv, _D, dtype=dtype, generator=gv).to("npu")
+    q = torch.randn(batch, hq, sq, dim, dtype=dtype, generator=gq).to("npu")
+    k = torch.randn(batch, hkv, skv, dim, dtype=dtype, generator=gk).to("npu")
+    v = torch.randn(batch, hkv, skv, dim, dtype=dtype, generator=gv).to("npu")
     return q, k, v
 
 
@@ -100,6 +107,50 @@ def _make_qkv(batch, hq, hkv, sq, skv, dtype, seed=0):
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @requires_ascend
 class TestAscendAttentionCorrectness:
+    @pytest.mark.parametrize("batch,sq,skv", [(0, 2, 3), (1, 0, 3), (1, 2, 0)])
+    def test_empty_attention(self, dtype, batch, sq, skv):
+        inputs = tuple(t.requires_grad_() for t in _make_qkv(batch, 2, 1, sq, skv, dtype))
+        mask = torch.ones(batch, skv, dtype=torch.bool, device="npu")
+        out, lse = _get_op().forward_with_lse(*inputs, key_padding_mask=mask)
+        _assert_same_bits(out, torch.zeros_like(inputs[0]))
+        assert lse.shape == (batch, 2, sq) and lse.dtype == torch.float32
+        assert lse.cpu().isneginf().all()
+        for grad, tensor in zip(torch.autograd.grad(out.sum(), inputs), inputs, strict=True):
+            _assert_same_bits(grad, torch.zeros_like(tensor))
+
+    @pytest.mark.parametrize("causal", [True, False])
+    def test_256_gqa_masked_output_lse_and_gradients(self, dtype, causal):
+        op = _get_op()
+        qkv = _make_qkv(2, 16, 2, 4, 131, dtype, dim=256)
+        mask = torch.arange(131)[None, :] >= torch.tensor([[3], [131]])
+        mask[0, 8::9] = False
+        q, k, v = (t.requires_grad_() for t in qkv)
+        out, lse = op.forward_with_lse(q, k, v, causal=causal, key_padding_mask=mask.to("npu"))
+        grad = torch.randn_like(out.cpu())
+        grads = torch.autograd.grad(out, qkv, grad.to("npu"))
+
+        refs = tuple(t.detach().cpu().float().requires_grad_() for t in qkv)
+        qr, kr, vr = refs
+        scores = qr @ kr.repeat_interleave(8, dim=1).transpose(-1, -2) / 16
+        keep = mask[:, None, None]
+        if causal:
+            keep = keep & (torch.arange(131) <= torch.arange(127, 131)[:, None])
+        scores = scores.masked_fill(~keep, float("-inf"))
+        ref_lse = scores.logsumexp(-1)
+        probs = scores.masked_fill(~mask.any(-1)[:, None, None, None], 0).softmax(-1)
+        probs = probs.masked_fill(~mask.any(-1)[:, None, None, None], 0)
+        expected = probs @ vr.repeat_interleave(8, dim=1)
+        ref_grads = torch.autograd.grad(expected, refs, grad.float())
+
+        torch.testing.assert_close(
+            out.cpu().float(), expected, atol=_ATOL[dtype], rtol=_RTOL[dtype]
+        )
+        torch.testing.assert_close(lse.cpu(), ref_lse, atol=1e-3, rtol=1e-3)
+        assert not lse.requires_grad
+        atol, rtol = _grad_tol(dtype)
+        for actual, ref in zip(grads, ref_grads, strict=True):
+            torch.testing.assert_close(actual.cpu().float(), ref, atol=atol, rtol=rtol)
+
     def test_prefill_causal(self, dtype):
         op = _get_op()
         q, k, v = _make_qkv(2, 8, 2, 128, 128, dtype)
@@ -138,6 +189,41 @@ class TestAscendAttentionCorrectness:
         gold = _gold(q, k, v, causal=True, key_padding_mask=mask)
         assert torch.allclose(out.float(), gold, atol=_ATOL[dtype], rtol=_RTOL[dtype])
 
+    @pytest.mark.parametrize("dim", [128, 256])
+    def test_mixed_length_suffix_queries_with_right_padded_kv(self, dtype, dim):
+        op = _get_op()
+        qkv = tuple(t.requires_grad_() for t in _make_qkv(3, 4, 2, 3, 131, dtype, dim=dim))
+        lengths = (66, 131, 131)
+        mask = torch.arange(131, device="npu") < torch.tensor(lengths, device="npu")[:, None]
+        mask[:, 8] = False
+        starts = [length - qkv[0].size(2) for length in lengths]
+        out, lse = op.forward_with_lse(*qkv, key_padding_mask=mask, query_start=starts)
+        # This seed exercises negative zero in the FP16 D=256 dK.
+        dout = torch.randn(out.shape, dtype=dtype, generator=torch.Generator().manual_seed(0))
+        dout = dout.to(out.device)
+        dq, dk, dv = torch.autograd.grad(out, qkv, dout)
+
+        for i, length in enumerate(lengths):
+            batch = slice(i, i + 1)
+            qi, ki, vi = (
+                t[batch, :, :n].detach().requires_grad_()
+                for t, n in zip(qkv, (qkv[0].size(2), length, length), strict=True)
+            )
+            expected, expected_lse = op.forward_with_lse(
+                qi, ki, vi, key_padding_mask=mask[batch, :length]
+            )
+            expected_grads = torch.autograd.grad(expected, (qi, ki, vi), dout[batch])
+            actual = (
+                out[batch],
+                lse[batch],
+                dq[batch],
+                dk[batch, :, :length],
+                dv[batch, :, :length],
+            )
+            for a, b in zip(actual, (expected, expected_lse, *expected_grads), strict=True):
+                _assert_same_bits(a, b)
+        assert dk[0, :, lengths[0] :].count_nonzero() == dv[0, :, lengths[0] :].count_nonzero() == 0
+
     def test_fully_masked_row_is_zero(self, dtype):
         op = _get_op()
         q, k, v = _make_qkv(2, 4, 4, 2, 32, dtype)
@@ -171,6 +257,26 @@ class TestAscendAttentionCorrectness:
         assert lse.dtype == torch.float32
         assert lse.shape == (1, 4, 64)
         assert torch.allclose(lse, ref_lse, atol=1e-3, rtol=1e-3)
+
+    def test_rounds_output_ties_to_even(self, dtype):
+        from rl_engine.ops.attention.paged import paged_attention_with_lse
+
+        op = _get_op()
+        q = torch.zeros(1, 1, 1, _D, dtype=dtype, device="npu")
+        k = torch.zeros(1, 1, 2, _D, dtype=dtype, device=q.device)
+        v = torch.zeros_like(k)
+        eps = torch.finfo(dtype).eps
+        values = torch.tensor([[1, 1 + eps], [1 + eps, 1 + 2 * eps]])
+        v[0, 0, :, :4] = torch.cat((values, -values), dim=1).to(q.device, dtype)
+        expected = torch.tensor([1, 1 + 2 * eps, -1, -1 - 2 * eps], dtype=dtype)
+
+        cache = (k[0].transpose(0, 1).unsqueeze(1), v[0].transpose(0, 1).unsqueeze(1))
+        pages = torch.arange(2, device=q.device)
+        split, _ = paged_attention_with_lse(
+            op.forward_with_lse, q, *cache, pages, 2, pages_per_chunk=1
+        )
+        for out in (op(q, k, v), op.forward_fp32(q, k, v).to(dtype), split):
+            assert torch.equal(out[0, 0, 0, :4].cpu(), expected)
 
     def test_backward_grads(self, dtype):
         op = _get_op()
@@ -214,6 +320,14 @@ class TestAscendAttentionRejects:
         with pytest.raises(ValueError, match="only FP16/BF16"):
             op(q, k, v)
 
+    @pytest.mark.parametrize(
+        "starts, causal", [((), True), ((-1,), True), ((4,), True), ((1,), False)]
+    )
+    def test_rejects_invalid_query_start(self, starts, causal):
+        qkv = _make_qkv(1, 4, 2, 2, 5, torch.float16)
+        with pytest.raises(ValueError, match="query_start"):
+            _get_op()(*qkv, causal=causal, query_start=starts)
+
     def test_rejects_bad_head_dim(self):
         op = _get_op()
         q = torch.randn(1, 4, 32, 64, device="npu", dtype=torch.float16)
@@ -223,13 +337,182 @@ class TestAscendAttentionRejects:
             op(q, k, v)
 
 
+@requires_ascend
+@pytest.mark.parametrize("dim,hq,hkv", [(128, 32, 8), (256, 16, 2)])
+def test_paged_rollout_matches_dense_prefill_and_decode(dim, hq, hkv):
+    from rl_engine.integrations.engines.rollout.vllm.ascend_attention import AscendPagedAttention
+    from rl_engine.ops.attention.paged import paged_attention_with_lse
+
+    op = _get_op()
+    page_size, length, sq = 128, 1031, 10
+    q, k, v = _make_qkv(1, hq, hkv, sq, 1152, torch.bfloat16, dim=dim)
+    dense, dense_lse = op.forward_with_lse(q, k[:, :, :length], v[:, :, :length])
+    order = torch.tensor([6, 1, 4, 7, 3, 5, 8, 2, 0])
+    kv_cache = tuple(
+        t.squeeze(0).transpose(0, 1).reshape(-1, page_size, hkv, dim)[order].contiguous()
+        for t in (k, v)
+    )
+    pages = torch.cat((order.argsort(), torch.tensor([-1]))).to("npu")
+    paged, paged_lse = paged_attention_with_lse(op.forward_with_lse, q, *kv_cache, pages, length)
+    assert torch.equal(paged.cpu(), dense.cpu())
+    assert torch.equal(paged_lse.cpu(), dense_lse.cpu())
+
+    chunked, chunked_lse = paged_attention_with_lse(
+        op.forward_with_lse, q, *kv_cache, pages, length, pages_per_chunk=2
+    )
+    torch.testing.assert_close(chunked.cpu(), dense.cpu(), atol=2e-3, rtol=2e-2)
+    torch.testing.assert_close(chunked_lse.cpu(), dense_lse.cpu(), atol=1e-3, rtol=1e-3)
+
+    # One packed prefill continuation plus a one-token decode on another
+    # request sharing the prefix. The adapter uses each request's KV length.
+    query = q[0].transpose(0, 1)
+    packed = torch.cat((query, query[-1:]))
+    metadata = SimpleNamespace(
+        causal=True,
+        block_tables=pages.repeat(2, 1),
+        seq_lens_list=[length, length],
+        actual_seq_lengths_q=[sq, sq + 1],
+        num_actual_tokens=sq + 1,
+    )
+    expected = torch.cat((dense[0].transpose(0, 1), dense[0, :, -1:].transpose(0, 1)))
+    out = AscendPagedAttention()(packed, kv_cache, metadata)
+    assert torch.equal(out.cpu(), expected.cpu())
+
+    with pytest.raises(ValueError, match="page IDs"):
+        paged_attention_with_lse(op.forward_with_lse, q, *kv_cache, pages[1:], length)
+
+
 # ---------------------------------------------------------------------------
 # Batch invariance
 # ---------------------------------------------------------------------------
 
 
 @requires_ascend
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_paged_kv_gradients(dtype):
+    from rl_engine.ops.attention.paged import paged_attention_with_lse
+
+    q, k, v = _make_qkv(1, 4, 2, 3, 32, dtype)
+    q.requires_grad_()
+    caches = [t[0].transpose(0, 1).reshape(2, 16, 2, _D).flip(0).requires_grad_() for t in (k, v)]
+    ids = torch.tensor([1, 0], device=q.device)
+    op = _get_op()
+    out, lse = paged_attention_with_lse(op.forward_with_lse, q, *caches, ids, 19)
+    dense_kv = [t[:, :, :19].requires_grad_() for t in (k, v)]
+    expected, expected_lse = op.forward_with_lse(q, *dense_kv)
+    grad = torch.randn_like(out)
+    dq, dk, dv = torch.autograd.grad(out, (q, *caches), grad)
+    ref_dq, ref_dk, ref_dv = torch.autograd.grad(expected, (q, *dense_kv), grad)
+    for a, b in ((out, expected), (lse, expected_lse), (dq, ref_dq)):
+        _assert_same_bits(a, b)
+    for actual, ref in ((dk, ref_dk), (dv, ref_dv)):
+        logical = actual.flip(0).flatten(0, 1)
+        _assert_same_bits(logical[:19].transpose(0, 1).unsqueeze(0), ref)
+        assert logical[19:].count_nonzero() == 0
+
+
+@requires_ascend
+@pytest.mark.parametrize("page_table", [(0, 1), (0, 1, 1)])
+def test_paged_kv_gradient_preserves_negative_zero(page_table):
+    from rl_engine.ops.attention.paged import paged_attention_with_lse
+
+    op = _get_op()
+    q = torch.full((1, 1, 1, _D), 2**-14, dtype=torch.float16, device="npu")
+    k = torch.zeros(2, 1, 1, _D, dtype=q.dtype, device=q.device).requires_grad_()
+    v = torch.zeros_like(k)
+    v[1, :, :, 0] = 1
+    v.requires_grad_()
+    dout = torch.zeros_like(q)
+    dout[..., 0] = 2**-8
+
+    pages = torch.tensor(page_table, device=q.device)
+    logical = tuple(
+        t.detach().index_select(0, pages).permute(1, 2, 0, 3).requires_grad_() for t in (k, v)
+    )
+    expected_k, expected_v = torch.autograd.grad(op(q, *logical), logical, dout)
+    assert (expected_k[0, 0, 0].cpu().view(torch.int16) == -32768).all()
+    out, _ = paged_attention_with_lse(op.forward_with_lse, q, k, v, pages, len(page_table))
+    actual_k, actual_v = torch.autograd.grad(out, (k, v), dout)
+    _assert_same_bits(actual_k[0, 0, 0], expected_k[0, 0, 0])
+    _assert_same_bits(actual_v[1, 0, 0], expected_v[0, 0, 1:].cpu().float().sum(0).to(q.dtype))
+
+
+@requires_ascend
+@pytest.mark.parametrize("share_partial_page", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_paged_shared_cache_batch_gradients(share_partial_page, reverse):
+    from rl_engine.ops.attention.paged import (
+        paged_attention_batch_with_lse,
+        paged_attention_with_lse,
+    )
+
+    attend = _get_op().forward_with_lse
+    q = torch.full((1, 1, 1, _D), 2**-14, dtype=torch.float16, device="npu")
+    dout = torch.zeros_like(q)
+    dout[..., 0] = 2**-8
+    k = torch.zeros(4, 2, 1, _D, dtype=q.dtype, device=q.device).requires_grad_()
+    v = torch.zeros_like(k)
+    v[1::2, :, :, 0] = 1
+    v.requires_grad_()
+
+    first = (q, torch.tensor([0, 1], device=q.device), 3)
+    second = (
+        (q, torch.tensor([0], device=q.device), 1)
+        if share_partial_page
+        else (q, torch.tensor([2, 3], device=q.device), 3)
+    )
+    requests = (second, first) if reverse else (first, second)
+    expected = [
+        paged_attention_with_lse(attend, qi, k, v, ids, length) for qi, ids, length in requests
+    ]
+    grads = [torch.autograd.grad(out, (k, v), dout) for out, _ in expected]
+    actual = paged_attention_batch_with_lse(attend, requests, k, v)
+    for (out, lse), (ref, ref_lse) in zip(actual, expected, strict=True):
+        _assert_same_bits(out, ref)
+        _assert_same_bits(lse, ref_lse)
+    # An unused request can still reference a page needed by the loss.
+    first_idx = int(reverse)
+    grads_one = torch.autograd.grad(actual[first_idx][0], (k, v), dout, retain_graph=True)
+    for grad, ref in zip(grads_one, grads[first_idx], strict=True):
+        _assert_same_bits(grad, ref)
+    dk, dv = torch.autograd.grad(tuple(out for out, _ in actual), (k, v), (dout, dout))
+    first_dk = grads[first_idx][0]
+    assert (first_dk[0, 1].cpu().view(torch.int16) == -32768).all()
+    if share_partial_page:
+        _assert_same_bits(dk[0, 1], first_dk[0, 1])
+    else:
+        _assert_same_bits(dk[:2], first_dk[:2])
+    expected_dv = (grads[0][1].cpu().float() + grads[1][1].cpu().float()).to(q.dtype)
+    _assert_same_bits(dv, expected_dv)
+
+
+@requires_ascend
 class TestAscendAttentionBatchInvariance:
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+    @pytest.mark.parametrize("dim,hq,hkv", [(128, 32, 8), (256, 16, 2)])
+    def test_backward_is_independent_of_other_requests(self, dtype, dim, hq, hkv):
+        op = _get_op()
+        length = 79
+        qkv = _make_qkv(2, hq, hkv, length, length, dtype, seed=563, dim=dim)
+        mask = (torch.arange(length)[None, :] >= torch.tensor([[7], [19]])).to("npu")
+        grad = qkv[0].masked_fill(~mask[:, None, :, None], 0)
+
+        def backward(inputs, keep, dout):
+            inputs = tuple(t.detach().requires_grad_() for t in inputs)
+            out = op(*inputs, key_padding_mask=keep)
+            return torch.autograd.grad(out, inputs, dout)
+
+        solo = backward(tuple(t[:1] for t in qkv), mask[:1], grad[:1])
+        together = backward(qkv, mask, grad)
+        # This row precedes the other request's first valid key. A nonzero
+        # upstream gradient here used to switch the VJP for the entire batch.
+        grad[1, :, 18] = 1
+        swapped = backward(tuple(t.flip(0) for t in qkv), mask.flip(0), grad.flip(0))
+        for a, b, c in zip(solo, together, swapped, strict=True):
+            bits = a[0].cpu().contiguous().view(torch.int16)
+            assert torch.equal(b[0].cpu().contiguous().view(torch.int16), bits)
+            assert torch.equal(c[1].cpu().contiguous().view(torch.int16), bits)
+
     def _run_row(self, batch, hq, hkv, sq, skv, dtype, pos, seed=7):
         """One fixed query row embedded at position `pos` of a random batch."""
         op = _get_op()

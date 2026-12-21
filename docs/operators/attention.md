@@ -70,6 +70,11 @@ The op exposes the WS1 dual-path contract:
 expression is correct for both prefill (`Sq == Skv`) and decode (`Sq < Skv`, one query sees
 the whole cache).
 
+On Ascend, set `query_start` to the KV index of each request's first query if it differs
+from the default physical offset. For suffix queries and right-padded KV, pass
+`[length - Sq for length in kv_lengths]` as host metadata. A key padding mask alone
+only controls which keys are valid.
+
 Pure function — no randomness, no in-place mutation; device follows the inputs. `forward(...)`
 preserves the input dtype, while `forward_fp32(...)` always returns fp32. Masks are built on
 the inputs' device.
@@ -85,7 +90,7 @@ the inputs' device.
 On `npu` the priority is:
 
 1. `ASCEND_DETERMINISTIC_ATTENTION` — `DeterministicAttentionAscendOp` (batch-invariant,
-   fixed-order Ascend C forward; bf16/fp16 inputs, head dim 128).
+   fixed-order Ascend C forward and backward for bf16/fp16, head dim 128 or 256).
 2. `PYTORCH_NATIVE_ATTENTION` — `NativeAttentionOp` (fallback).
 
 The Ascend kernel implements the same algorithm as the Triton reference and the CUDA op:
@@ -93,12 +98,28 @@ every `(b, q_head, row)` is processed end-to-end by exactly one AI-core block, s
 keys in a fixed 64-key tile order with a two-pass (max, then sum-exp + P·V) reduction. There
 is **no split-K** and no second-pass merge of per-split `(m, l, u)` summaries, so the
 reduction tree for a row depends only on `Skv`, `D` and the masks — never on batch size or
-block assignment. The backward recomputes the native reference forward under autograd
-(Triton is unavailable on NPU), matching the Triton op's portable backward.
+block assignment. The Ascend C backward recomputes the attention probabilities and
+accumulates gradients in a fixed order.
+Empty batches and query sequences return empty outputs. With no KV tokens, the
+output is zero and LSE is `-inf`. All three cases return zero gradients.
 
-Calling it (`__call__` -> `forward(...)`) computes in the input dtype; `forward_fp32(...)` is
-the explicit fp32 golden path (NativeAttentionOp only). The production `"attn"` op_type
-(SDPA-based `PYTORCH_ATTN`, FlashAttention, etc.) is a separate dispatch chain and is unaffected.
+Calling it (`__call__` -> `forward(...)`) returns the input dtype. On Ascend,
+`forward_fp32(...)` emits the FP32 result before the round-to-nearest-even downcast.
+The production `"attn"` op_type (SDPA-based `PYTORCH_ATTN`, FlashAttention, etc.)
+is a separate dispatch chain and is unaffected.
+
+For an Ascend rollout-only check, set `RL_KERNEL_VLLM_INTEGRATION=1` and
+`RL_KERNEL_ATTENTION_CASE=P/R`. Leave FFN and Logp on their production routes and
+start vLLM-Ascend with `--enforce-eager` on one NPU. The standard Dense decoder
+backend writes the KV cache and calls RL-Kernel for attention with Split-KV
+disabled. The strict route rejects other backends selected by vLLM-Ascend.
+The lower-level paged operator's optional Split-KV mode has a separate numerical
+tolerance because the FP32 reduction order changes.
+
+Use `paged_attention_batch_with_lse` when differentiating multiple requests
+against the same KV cache. It gathers their pages together so that gradients
+for tokens used once are copied bitwise, and overlapping tokens are accumulated
+in logical request and page order.
 
 ### WS2 CP-aware dispatch
 
