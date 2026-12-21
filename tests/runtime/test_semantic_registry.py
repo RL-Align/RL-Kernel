@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
+from contextlib import ContextDecorator
+
 import pytest
 
 from rl_engine.runtime import semantic_registry as registry
@@ -26,6 +28,23 @@ def test_same_module_fingerprint_payload_is_unchanged(declaration):
         }
     )
     assert registry.operator_implementation_fingerprint(LocalOp, op) == expected
+
+
+def test_fingerprint_includes_inherited_entrypoint_module():
+    class InheritedOp(ContextDecorator):
+        pass
+
+    op = InheritedOp()
+    module = ContextDecorator.__module__
+    expected = registry._fingerprint(
+        {
+            "factory": registry._implementation_identity(InheritedOp),
+            "concrete_type": registry._implementation_identity(InheritedOp),
+            "runtime_entrypoints": {"__call__": registry._callable_identity(op.__call__)},
+            "entrypoint_modules": {module: registry._module_identity(module)},
+        }
+    )
+    assert registry.operator_implementation_fingerprint(InheritedOp, op) == expected
 
 
 @pytest.mark.parametrize("declaration", [HELPER, [HELPER]], ids=["string", "list"])

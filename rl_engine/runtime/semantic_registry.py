@@ -510,8 +510,8 @@ def implementation_fingerprint(
             )
         ):
             raise TypeError(
-                "_implementation_source_modules must be a non-empty absolute module name "
-                "or a sequence of non-empty absolute module names"
+                "_implementation_source_modules must be an absolute module name "
+                "or a sequence of absolute module names"
             )
         entrypoint_modules.update(declared_modules)
         for declared_module in sorted(entrypoint_modules):

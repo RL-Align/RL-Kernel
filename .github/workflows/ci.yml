@@ -110,6 +110,7 @@ jobs:
             tests/runtime/test_stateless_executor.py \
             tests/contracts/test_tolerance_contract.py \
             tests/runtime/test_kernel_registry.py \
+            tests/runtime/test_semantic_registry.py \
             tests/runtime/test_performance_store.py \
             tests/runtime/test_performance_selector.py
 
@@ -141,6 +142,7 @@ jobs:
         run: |
           python -m pytest \
             tests/contracts/operators/test_logprob_contract.py \
+            tests/ops/logprob/test_fused_logp_ownership.py \
             tests/backends/rocm/test_rocm_lm_head_weight_cache.py \
             -v
 
