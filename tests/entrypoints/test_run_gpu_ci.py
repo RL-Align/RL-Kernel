@@ -4,7 +4,11 @@
 import subprocess
 from pathlib import Path
 
-SCRIPT = Path(__file__).resolve().parents[2] / "ci/scripts/run_gpu_ci.sh"
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "ci/scripts/run_gpu_ci.sh"
 A100_PCIE = "NVIDIA A100 80GB PCIe"
 A100_SXM = "NVIDIA A100-SXM4-80GB"
 
@@ -87,3 +91,30 @@ def test_untargeted_run_keeps_default_fallback(tmp_path):
 
     assert creates == ["2 x NVIDIA A100 80GB PCIe", "1 x NVIDIA A40"], result.stdout
     assert result.returncode == 0, result.stdout
+
+
+def test_primary_success_keeps_tp2_and_skips_fallback(tmp_path):
+    result, creates = run_gpu_ci(tmp_path, FALLBACK_GPU_ID=A100_SXM, AVAILABLE_GPU=A100_PCIE)
+
+    assert creates == ["2 x NVIDIA A100 80GB PCIe"], result.stdout
+    assert result.returncode == 0, result.stdout
+    assert "torch.distributed.run --nproc_per_node=2" in (tmp_path / "remote-command").read_text()
+
+
+@pytest.mark.parametrize(
+    ("workflow", "job_name"),
+    [("gpu-ci.yml", "gpu-tests"), ("ws1-gtest-gpu.yml", "ws1-gtest")],
+)
+def test_workflow_passes_same_sm_fallbacks_to_runpod_script(workflow, job_name):
+    path = ROOT / ".github/workflows" / workflow
+    # GitHub Actions uses "on" as a key. BaseLoader keeps it and the SM values as strings.
+    job = yaml.load(path.read_text(), Loader=yaml.BaseLoader)["jobs"][job_name]
+    rows = job["strategy"]["matrix"]["include"]
+    expected = {"8.6": "NVIDIA A40", "9.0": "NVIDIA H100 PCIe"}
+    assert {row["target_sm"] for row in rows} == expected.keys()
+    for row in rows:
+        assert row.get("fallback_gpu_id") == expected[row["target_sm"]], row
+
+    (step,) = (step for step in job["steps"] if step.get("run") == "bash ci/scripts/run_gpu_ci.sh")
+    assert step["env"]["TARGET_SM"] == "${{ matrix.target_sm }}"
+    assert step["env"]["FALLBACK_GPU_ID"] == "${{ matrix.fallback_gpu_id }}"
