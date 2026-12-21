@@ -27,15 +27,19 @@ transformer byte for byte: the H3 parallel block computes O and FFN-down as the 
 balanced tree of ``h3-parallel-v2`` (so that TP 1/2/4/8 add the same numbers), where the WS1 block
 runs each row's single K sweep. The runner reports that distance next to the grid checks.
 
-Scope: one request per call (the parallel block takes batch 1), forward only (the six-step
-rollout). Gradients under TP/CP through the PDD head belong to ``h3_image_lora_gradient_gate``;
-every request first goes through ``h3_image_geometry.plan``
-(``ws2_image_arbitrary_geometry``), which accepts it with every rank's rows or refuses it, with
-every broken rule, before any collective (e.g. SP needs every CP rank's rows divisible by ``tp``).
+Scope: one request per call (the parallel block takes batch 1). The rollout forward is above;
+``forward(..., training=GridTraining(...))`` is the differentiable forward of
+``h3_image_lora_gradient_gate`` (LoRA, block projection shards, the PDD head, the boundary and
+the inputs, every gradient equal to ``Grid(1, 1)``; see ``h3_image_lora_gate``). Every request
+first goes through ``h3_image_geometry.plan`` (``ws2_image_arbitrary_geometry``), which accepts
+it with every rank's rows or refuses it, with every broken rule, before any collective (e.g. SP
+needs every CP rank's rows divisible by ``tp``).
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from typing import Any
 
 import torch
@@ -59,6 +63,55 @@ class TopologyError(ValueError):
 
 HIDDEN = 5376
 DEFAULT_COLLECTIVE_BYTES = 256 << 20  # h3_tp.make_grid's default
+
+
+@dataclass
+class GridTraining:
+    """What a training forward on the grid carries (``h3_image_lora_gradient_gate``).
+
+    ``lora[i]`` is block ``i``'s LoRA as this TP rank holds it, ``{"tensors": {target: {part:
+    tensor}}, "scale": float}`` (``h3_lora.shard_block_lora``), or ``None`` for no LoRA on that
+    block. The blocks in ``train_blocks`` also train their seven projection shards (Q, K, V, O,
+    FFN hidden / gate / down). Every gradient of a block leaf is handed to
+    ``grad_sink(block, name, grad)`` once it is accumulated (names as ``h3_tp.run_tp_block_rows``
+    records them: ``attn.to_q.weight``, ``ff.hidden``, ``lora.attn.to_q.A``, ...) and not kept
+    on the leaf. ``checkpoint_blocks`` recomputes each block in the backward.
+    """
+
+    lora: list[dict[str, Any] | None] | None = None
+    train_blocks: frozenset[int] = field(default_factory=frozenset)
+    grad_sink: Callable[[int, str, torch.Tensor], None] | None = None
+    checkpoint_blocks: bool = False
+
+
+class _BlockLeaves(dict):
+    """The leaves ``run_tp_block_rows`` registers, with the frozen ones taken out of autograd.
+
+    The block makes every projection shard and LoRA tensor a gradient leaf. A shard of a block
+    outside ``train_blocks`` is frozen: it stops requiring a gradient as it is registered, so
+    autograd keeps no gradient for it (the H3 backward still computes its product).
+    """
+
+    def __init__(self, train_base: bool) -> None:
+        super().__init__()
+        self.train_base = train_base
+
+    def __setitem__(self, name: str, tensor: torch.Tensor) -> None:
+        if not self.train_base and not name.startswith("lora."):
+            tensor.requires_grad_(False)
+        super().__setitem__(name, tensor)
+
+
+def _sink_on_grad(sink: Callable[[int, str, torch.Tensor], None], block: int, name: str, leaf):
+    """Hand ``leaf``'s gradient to ``sink`` once accumulated, then free it on the leaf."""
+
+    def hook(param: torch.Tensor) -> None:
+        grad = param.grad
+        assert grad is not None
+        param.grad = None
+        sink(block, name, grad)
+
+    leaf.register_post_accumulate_grad_hook(hook)
 
 
 def canonical_grid(attention: str = "h3_full") -> h3_tp.Grid:
@@ -153,9 +206,34 @@ class ParallelImageTransformer:
         info["geometry"] = geo.CONTRACT
         return info
 
-    def forward(self, inputs: hs.StepInputs, *, trace: hs.StepTrace | None = None) -> torch.Tensor:
-        """Velocity ``(1, N_image, 96)`` of the image rows, FP32, the same on every rank."""
+    def forward(
+        self,
+        inputs: hs.StepInputs,
+        *,
+        trace: hs.StepTrace | None = None,
+        training: GridTraining | None = None,
+    ) -> torch.Tensor:
+        """Velocity ``(1, N_image, 96)`` of the image rows, FP32, the same on every rank.
 
+        With ``training`` the forward carries a LoRA and is differentiable on the grid
+        (``h3_image_lora_gradient_gate``); under ``torch.no_grad`` it is the rollout of the same
+        LoRA (the sink is not needed then):
+
+        * the rows are cut from the packed stream with ``h3_parallel_model._RowsSlice``, whose
+          backward all-gathers every rank's row gradients, so the replicated boundary
+          (``proj_in``, text projection and refiner, the inputs) gets the whole sequence's
+          gradient on every rank;
+        * the blocks carry ``training.lora`` and train the projection shards of
+          ``training.train_blocks`` (``h3-parallel-lora-v2`` / ``h3-parallel-v2``: every
+          gradient that crosses ranks is the canonical tree);
+        * after the last block the rows are gathered (``_RowsGather``) and ``norm_out`` and the
+          PDD head run on all of them, as on one GPU. Both are per-row, so the velocity has the
+          same bytes as on the held rows, and the head's weight gradient sums every row in one
+          call on every rank instead of a rank's share.
+        """
+
+        if training is not None:
+            return self._train_forward(inputs, training, trace)
         grid, sp, strict = self.grid, self.sp, self.strict
         # every rule, from the layout and the grid alone: every rank refuses alike (no collective)
         plan = geo.plan(inputs.layout, geo.Topology.of(grid, sp=sp), batch=inputs.batch)
@@ -194,6 +272,78 @@ class ParallelImageTransformer:
         if trace is not None:
             trace.add("pdd_proj_out", _assemble(out, held))
         velocity = og.gather(out, s.selection(), held)
+        if trace is not None:
+            trace.add("velocity", velocity)
+            trace.bindings = self.bindings
+            trace.head = bound.artifact()
+        self.calls += 1
+        return velocity
+
+    def _train_forward(
+        self, inputs: hs.StepInputs, training: GridTraining, trace: hs.StepTrace | None
+    ) -> torch.Tensor:
+        grid, sp, strict = self.grid, self.sp, self.strict
+        if training.lora is not None and len(training.lora) != strict.num_layers:
+            raise ValueError(
+                f"{len(training.lora)} block LoRAs for {strict.num_layers} blocks (None for none)"
+            )
+        has_lora = training.lora is not None and any(b is not None for b in training.lora)
+        needs_sink = torch.is_grad_enabled() and (training.train_blocks or has_lora)
+        if needs_sink and training.grad_sink is None:
+            raise ValueError("block shards and LoRA tensors hand their gradients to a grad_sink")
+        plan = geo.plan(inputs.layout, geo.Topology.of(grid, sp=sp), batch=inputs.batch)
+        plan.raise_if_refused(TopologyError)
+        self.plan = plan
+        s = strict.stream(inputs, trace)
+        length = s.sequence_length
+        spans = plan.spans()
+        rank = _rank(grid)
+        shard = grid.seq_shard(length)
+        par.require_rows_on_every_rank(shard)
+        lo, hi = spans[rank]
+        cos, sin = par.coshard(shard, s.rope[0], s.rope[1], dim=0)
+        idx = par.coshard(shard, s.adaln, dim=0)[0][lo - shard.lo : hi - shard.lo].contiguous()
+        hidden = pm._RowsSlice.apply(s.hidden, spans, rank)
+
+        def block(index: int, h: torch.Tensor) -> torch.Tensor:
+            lora = training.lora[index] if training.lora is not None else None
+            leaves = _BlockLeaves(index in training.train_blocks)
+            out = h3_tp.run_tp_block_rows(
+                strict._block_weights[index],
+                h,
+                idx,
+                cos,
+                sin,
+                s.temb,
+                strict.ops,
+                grid,
+                sp=sp,
+                shard=shard,
+                leaves=leaves,
+                lora=None if lora is None else lora["tensors"],
+                lora_scale=2.0 if lora is None else float(lora["scale"]),
+            )
+            if training.grad_sink is not None:
+                # a recomputation under checkpointing registers its own leaves too; the sink
+                # refuses a second gradient of one tensor
+                for name, leaf in leaves.items():
+                    if leaf.requires_grad:
+                        _sink_on_grad(training.grad_sink, index, name, leaf)
+            return out
+
+        for index in range(strict.num_layers):
+            if training.checkpoint_blocks:
+                from torch.utils.checkpoint import checkpoint
+
+                hidden = checkpoint(block, index, hidden, use_reentrant=False)
+            else:
+                hidden = block(index, hidden)
+
+        full = pm._RowsGather.apply(hidden, spans, rank, length)
+        single = og.RowOwnership.single(length)
+        out, bound = strict.head_rows(full, s.temb, s.timestep_indices, inputs.step, single)
+        ph.check_ranks(bound.selection)  # every rank of the grid runs the same head
+        velocity = og.gather(out, s.selection(), single)
         if trace is not None:
             trace.add("velocity", velocity)
             trace.bindings = self.bindings
