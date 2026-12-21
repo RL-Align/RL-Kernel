@@ -139,6 +139,8 @@ def main() -> None:
     ap.add_argument("--gpus", type=int, default=None, help="cards to spread the blocks over")
     ap.add_argument("--chunks", type=int, default=9)
     args = ap.parse_args()
+    if args.chunks < 9:  # WINDOWS and the prompt / reference changes reach body chunk 9
+        ap.error(f"--chunks must be at least 9, got {args.chunks}")
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     arms = args.arms.split(",")
