@@ -276,3 +276,66 @@ def test_runtime_only_skips_split_gemms(monkeypatch):
         x, x, x, x, runtime_outputs={"v_proj": x, "k_proj": x}, checks=["runtime_outputs"]
     )
     assert len(calls) == 1 and result["runtime_outputs"]["bitwise_equal"]
+
+
+def test_fp32_replay_isolates_tf32_through_backward(monkeypatch):
+    if not torch.cuda.is_available() or torch.version.hip is not None:
+        pytest.skip("requires an NVIDIA GPU")
+    x, w = torch.ones(2, 4, device="cuda"), torch.ones(2, 4, device="cuda")
+    ids, grad = torch.arange(2, device="cuda"), torch.eye(2, device="cuda")
+    original = torch.autograd.grad
+    states = []
+
+    def observe(*args, **kwargs):
+        states.append(torch.backends.cuda.matmul.allow_tf32)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(torch.autograd, "grad", observe)
+    previous = torch.get_float32_matmul_precision()
+    try:
+        torch.set_float32_matmul_precision("high")
+        run_global_k_eq_v_ablation(x, w, grad, grad)
+        assert torch.get_float32_matmul_precision() == "high"
+        run_tied_weight_ablation(ids, w, x, x, grad)
+        assert torch.get_float32_matmul_precision() == "high"
+        assert states and not any(states)
+        with pytest.raises(ValueError, match="subset"):
+            run_global_k_eq_v_ablation(x, w, grad, grad, runtime_outputs={"bad": grad})
+        assert torch.get_float32_matmul_precision() == "high"
+    finally:
+        torch.set_float32_matmul_precision(previous)
+
+
+@pytest.mark.parametrize("missing", ["scaled_token_embedding", "lm_head"])
+def test_tied_rejects_wrong_registry_operator(monkeypatch, missing):
+    from rl_engine.runtime.registry import kernel_registry
+
+    monkeypatch.delitem(kernel_registry._priority_map["cpu"], missing)
+    x = torch.eye(2)
+    with pytest.raises(RuntimeError, match=missing):
+        run_tied_weight_ablation(torch.arange(2), x, x, x, x, use_registry=True)
+
+
+def test_tied_runtime_uses_independent_native_operators(monkeypatch):
+    from rl_engine.runtime.registry import kernel_registry
+
+    head = kernel_registry.get_op("lm_head", device="cpu")
+    forward = head.forward
+    monkeypatch.setattr(head, "forward", lambda h, w, **kw: forward(h, w, **kw) + 1)
+    x, w = torch.eye(2), torch.ones(2, 2)
+    args = (torch.arange(2), w, x, x, w)
+    actual = {"lm_head": head(x, w)}
+    mixed = run_tied_weight_ablation(*args, use_registry=True, runtime_outputs=actual)
+    assert mixed["repeat_control"]["bitwise_equal"]
+    check = mixed["runtime_outputs"]
+    assert check["mismatches"] == {"lm_head": 4}
+    assert check["reference_operators"] == ["NativeScaledTokenEmbeddingOp", "NativeLMHeadOp"]
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("a runtime-only comparison should not dispatch the selected backend")
+
+    monkeypatch.setattr(kernel_registry, "get_op", unexpected)
+    only = run_tied_weight_ablation(
+        *args, runtime_outputs=actual, checks=["runtime_outputs"], use_registry=True
+    )
+    assert only["runtime_outputs"] == check

@@ -6,7 +6,8 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from typing import Any
 
 import torch
@@ -59,6 +60,21 @@ def _check_projection(hidden: Tensor, weight: Tensor, grad: Tensor) -> None:
     _matrix("hidden", hidden, hidden, hidden.shape)
     _matrix("weight", weight, hidden, (weight.size(0), hidden.size(1)))
     _matrix("projection gradient", grad, hidden, (hidden.size(0), weight.size(0)))
+
+
+@contextmanager
+def _replay_math(device: torch.device) -> Iterator[None]:
+    """Keep the same FP32 policy through forward and weight backward."""
+    previous = torch.get_float32_matmul_precision()
+    change = device.type == "cuda" and previous != "highest"
+    if change:
+        torch.set_float32_matmul_precision("highest")
+    try:
+        with torch.autocast(device_type=device.type, enabled=False):
+            yield
+    finally:
+        if change:
+            torch.set_float32_matmul_precision(previous)
 
 
 def _replay(x: Tensor) -> Tensor:
@@ -138,7 +154,7 @@ def run_global_k_eq_v_ablation(
         (grad,) = torch.autograd.grad((kv, kv), shared, gradients)
         return {"k_proj": kv, "v_proj": kv, "shared_grad": grad}
 
-    with torch.autocast(device_type=hidden.device.type, enabled=False):
+    with _replay_math(hidden.device):
         base = reference(report, selected, tied, runtime_outputs)
         if not selected & {_SPLIT, _RETIED}:
             return report
@@ -176,12 +192,17 @@ def run_global_k_eq_v_ablation(
 
 def _operators(weight: Tensor, use_triton: bool, use_registry: bool) -> tuple[Any, Any]:
     if use_registry:
+        from rl_engine.runtime.provenance.identity import stable_operator_path
         from rl_engine.runtime.registry import kernel_registry
+        from rl_engine.validation.operators.operator_specs import OP_SPECS
 
-        return (
-            kernel_registry.get_op("scaled_token_embedding", device=weight.device),
-            kernel_registry.get_op("lm_head", device=weight.device),
-        )
+        def checked(name: str) -> Any:
+            op = kernel_registry.get_op(name, device=weight.device)
+            if stable_operator_path(op) not in OP_SPECS[name].candidate_paths.values():
+                raise RuntimeError(f"Unexpected backend for {name}: {type(op).__name__}")
+            return op
+
+        return checked("scaled_token_embedding"), checked("lm_head")
     if not use_triton:
         return NativeScaledTokenEmbeddingOp(), NativeLMHeadOp()
     if weight.device.type != "cuda" or weight.dtype != torch.bfloat16:
@@ -213,6 +234,7 @@ def run_tied_weight_ablation(
 
     Supply embedding, lm_head or shared_grad in runtime_outputs. The latter
     is autograd's parameter gradient before adding an optional prior_grad.
+    Runtime captures always use native references, even with a different local backend.
     """
     if (
         type(use_registry) is not bool
@@ -250,20 +272,36 @@ def run_tied_weight_ablation(
     if prior_grad is not None:
         _matrix("prior_grad", prior_grad, weight, weight.shape, dtype=torch.float32)
 
-    embedding, head = _operators(weight, use_triton, use_registry)
+    experiments = selected - {"runtime_outputs"}
+    if experiments:
+        embedding, head = _operators(weight, use_triton, use_registry)
+    else:
+        embedding, head = NativeScaledTokenEmbeddingOp(), NativeLMHeadOp()
     report["operators"] = [type(embedding).__name__, type(head).__name__]
     scale = math.sqrt(weight.size(1))
     ids, inputs = _replay(token_ids), _replay(hidden)
     shared = _replay(weight).requires_grad_()
     gradients = (_replay(grad_embedding), _replay(grad_logits))
 
-    def tied() -> dict[str, Tensor]:
-        rows, logits = embedding(ids, shared, scale), head(inputs, shared)
+    def tied(embed: Any = embedding, project: Any = head) -> dict[str, Tensor]:
+        rows, logits = embed(ids, shared, scale), project(inputs, shared)
         (grad,) = torch.autograd.grad((rows, logits), shared, gradients)
         return {"embedding": rows, "lm_head": logits, "shared_grad": grad}
 
-    with torch.autocast(device_type=weight.device.type, enabled=False):
+    with _replay_math(weight.device):
+        # A selected backend may be the very implementation that produced the capture.
+        if "runtime_outputs" in selected and experiments and (use_triton or use_registry):
+            assert runtime_outputs is not None
+            report["runtime_outputs"] = compare(
+                tied(NativeScaledTokenEmbeddingOp(), NativeLMHeadOp()), runtime_outputs
+            )
+            selected = experiments
         base = reference(report, selected, tied, runtime_outputs)
+        if report["runtime_outputs"] is not None:
+            report["runtime_outputs"]["reference_operators"] = [
+                NativeScaledTokenEmbeddingOp.__name__,
+                NativeLMHeadOp.__name__,
+            ]
         if not selected & {_UNTIED, _ORDER}:
             return report
         table = shared.detach().requires_grad_()

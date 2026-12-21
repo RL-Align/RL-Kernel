@@ -3,6 +3,8 @@
 These [RFC #415](https://github.com/RL-Align/RL-Kernel/issues/415) diagnostics
 use the [Gemma 4 overlay](gemma4-ablation.md) with fixed inputs and upstream
 gradients. Local autograd leaves the caller's parameters and `.grad` untouched.
+Both probes disable CUDA TF32 and autocast for the forward and backward
+computations and restore the caller's settings on exit.
 See [comparing captures](gemma4-captures.md) for the common call options.
 
 ## Global K=V projection
@@ -64,11 +66,18 @@ assert orders["head_first"]["bitwise_equal"]
   Equality on a fixture cannot establish autograd's internal scheduling.
 
 Use the native operators by default. Set `use_registry=True` for registry
-dispatch or `use_triton=True` for the explicit BF16 GPU pair. Inspect
-`operators` for the actual classes. Original top-level probe fields and
-`gradient_order` remain available when those probes run.
+dispatch or `use_triton=True` for the explicit BF16 GPU pair. These options
+are mutually exclusive. The registry path checks that each selected class
+belongs to the requested operator. Inspect `operators` for the local classes.
+Original top-level probe fields and `gradient_order` remain available when
+those probes run.
 
 ## Comparing external results
+
+For the tied probe, `runtime_outputs` always uses fresh native operators,
+even if the local experiments use Triton or registry dispatch. Inspect
+`runtime_outputs["reference_operators"]` for those names. With
+`checks=["runtime_outputs"]` the selected backend is never dispatched.
 
 Use a subset of `k_proj`, `v_proj`, `shared_grad` for K=V, or `embedding`,
 `lm_head`, `shared_grad` for the tied probe. For `control_pairs`, capture
