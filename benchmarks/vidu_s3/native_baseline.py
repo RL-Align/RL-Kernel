@@ -52,6 +52,8 @@ HERE = Path(__file__).resolve()
 REPO = HERE.parents[2]
 WARMUP_CALLS = 2
 WORLD = 4  # the released offline CLI hard-requires exactly four ranks
+# video per backbone chunk at the released 24 fps: 12 frames (Avatar), 4 frames (Editing)
+CHUNK_SECONDS = {"avatar": 12 / 24, "editing": 4 / 24}
 
 
 # ---------------------------------------------------------------------------------------------
@@ -177,7 +179,8 @@ def summarize_run(run: Path) -> dict[str, Any]:
         series[role] = [[c["seconds"] for c in r["calls"] if c["role"] == role] for r in ranks]
     lat: dict[str, Any] = {}
     for role, rank_series in series.items():
-        if not rank_series[0]:
+        # a role that only some ranks recorded fails in per_chunk_max_over_ranks
+        if not any(rank_series):
             continue
         step = per_chunk_max_over_ranks(rank_series)
         lat[role] = {
@@ -190,7 +193,7 @@ def summarize_run(run: Path) -> dict[str, Any]:
             "per_rank_total_seconds": [sum(s) for s in rank_series],
         }
     out["latency"] = lat
-    chunk_seconds = 0.5
+    chunk_seconds = CHUNK_SECONDS[meta["config"]["task"]]
     if "backbone" in lat and lat["backbone"]["steady"].get("count"):
         p50 = lat["backbone"]["steady"]["p50"]
         out["realtime"] = {
@@ -424,6 +427,9 @@ def upstream_revision(upstream: Path) -> str:
 
 
 def run(args: argparse.Namespace, cli_args: list[str]) -> int:
+    if args.repeat < 1:
+        print(f"--repeat must be at least 1, got {args.repeat}", file=sys.stderr)
+        return 2
     upstream = Path(args.upstream).resolve()
     rev = upstream_revision(upstream)
     if rev != UPSTREAM_CODE_REVISION:
@@ -470,8 +476,10 @@ def run(args: argparse.Namespace, cli_args: list[str]) -> int:
                 "repeat_index": rep,
                 "repeat": args.repeat,
                 "upstream_code_revision": rev,
-                "weights_revision": UPSTREAM_WEIGHTS_REVISION,
-                "released_cli_args": [a for a in cli_args if not a.startswith("/")],
+                # the pin this recorder was written for; model_root is not hashed here
+                # (the engine's source_header_sha256 per checkpoint is in the report)
+                "pinned_weights_revision": UPSTREAM_WEIGHTS_REVISION,
+                "released_cli_args": redact_args(cli_args),
                 "inputs": "official bundled example" if _uses_example(cli_args) else "custom",
             }
         }
@@ -491,6 +499,8 @@ def run(args: argparse.Namespace, cli_args: list[str]) -> int:
         cmp = compare_repeats(run_dir, args.repeat)
         (run_dir / "repeat_compare.json").write_text(json.dumps(cmp, indent=1) + "\n")
         print("[native_baseline] repeat bitwise_equal:", cmp["bitwise_equal"], flush=True)
+        if not cmp["bitwise_equal"]:
+            exit_code = 1
     return exit_code
 
 
@@ -504,11 +514,23 @@ def _flag(args: list[str], name: str, default):
     """Value of ``--name value`` or ``--name=value`` (the last one wins, as in argparse)."""
     value = default
     for i, a in enumerate(args):
-        if a == name:
+        if a == name and i + 1 < len(args):
             value = args[i + 1]
         elif a.startswith(name + "="):
             value = a[len(name) + 1 :]
     return value
+
+
+def redact_args(cli_args: list[str]) -> list[str]:
+    """The CLI arguments with every path value replaced, flags kept."""
+    out = []
+    for a in cli_args:
+        flag, eq, value = a.partition("=")
+        if a.startswith("--") and eq:
+            out.append(f"{flag}=<path>" if "/" in value else a)
+        else:
+            out.append("<path>" if "/" in a else a)
+    return out
 
 
 def _uses_example(cli_args: list[str]) -> bool:

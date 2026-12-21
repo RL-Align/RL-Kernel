@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import argparse
 import importlib.util
 import json
 import pathlib
@@ -151,6 +152,20 @@ def test_summarize_run_has_no_digest_or_path(tmp_path):
     assert rep["latency"]["backbone"]["steady"]["count"] == 3
     assert rep["realtime"]["backbone_keeps_up"] is True
     assert rep["finite"] is True and rep["env"]["attention_path"].startswith("sageattn")
+    assert rep["realtime"]["chunk_seconds_of_video"] == 0.5
+
+    (run / "private" / "run_meta.json").write_text(
+        json.dumps({"config": {"task": "editing", "variant": "mini"}})
+    )
+    edit = nb.summarize_run(run)["realtime"]
+    assert edit["chunk_seconds_of_video"] == pytest.approx(1 / 6)
+    assert edit["backbone_keeps_up"] is False  # 0.4 s per 1/6 s of video
+
+    log = json.loads((run / "chunk_log-rank0.json").read_text())
+    log["calls"] = [c for c in log["calls"] if c["role"] != "refiner"]
+    (run / "chunk_log-rank0.json").write_text(json.dumps(log))
+    with pytest.raises(ValueError, match="different number of calls"):
+        nb.summarize_run(run)
 
 
 def test_two_empty_ledgers_are_not_a_pass():
@@ -191,3 +206,20 @@ def test_flag_reads_both_spellings():
     assert nb._flag(["avatar", "--seed", "7"], "--seed", 42) == "7"
     assert nb._flag(["avatar", "--seed=7"], "--seed", 42) == "7"
     assert nb._flag(["avatar"], "--seed", 42) == 42
+    assert nb._flag(["avatar", "--duration"], "--duration", None) is None
+
+
+def test_recorded_cli_args_keep_flags_and_drop_paths():
+    args = ["avatar", "--image", "/data/a.png", "--audio=/data/b.wav", "--duration", "4"]
+    assert nb.redact_args(args) == [
+        "avatar",
+        "--image",
+        "<path>",
+        "--audio=<path>",
+        "--duration",
+        "4",
+    ]
+
+
+def test_fewer_than_one_repeat_is_refused():
+    assert nb.run(argparse.Namespace(repeat=0), ["avatar"]) == 2
