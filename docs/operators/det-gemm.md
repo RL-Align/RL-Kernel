@@ -65,6 +65,9 @@ the CUDA tree-depth budget.
 
 ### Tensor-core path (opt-in, SM90 / SM100 / SM120)
 
+Hardware validation for this path is on SM120 (RTX 5090); SM90/SM100 are build-
+supported but not run on hardware in this PR.
+
 `csrc/cuda/gemm/det_gemm_kernel.cu` also carries a tensor-core path: TMA
 (`cp.async.bulk.tensor`) + warp-level `mma.sync.m16n8k16` (BF16 in, FP32
 accum), the same mid-split K tree, no split-K. It builds for SM90, SM100 and
@@ -84,14 +87,18 @@ path from the naive kernel:
 - **Prefill (large M)** is ~12–13× faster than the naive kernel on RTX 5090.
   **Decode (M=1/8)** is slower than naive because M is padded to 128 — opt in
   only for prefill-heavy workloads.
+- Only the forward GEMM uses the tensor-core kernel. The backward helpers
+  (`da`, `db`, `db_transposed`) stay on the naive deterministic path, so the
+  autograd worker does not depend on TMA descriptor encoding.
 - Numerical: both paths are batch-invariant and deterministic but **not bitwise
   equal** (the intra-leaf accumulation order differs; the BF16 tree rounds every
   node, so under cancellation a one-ULP leaf flip can grow). The det_gemm contract
   is **per-path bitwise batch-invariance**, not cross-path equality. When the
-  tensor-core path is built, the generic reference-equality accuracy tests skip
-  the CUDA backend; the path is covered by the bitwise batch-invariance suite
-  plus a non-negative (no-cancellation) accuracy check against the fp32-leaf
-  reference. The default naive build keeps the reference-equality tests exact.
+  tensor-core path is built, the generic forward reference-equality tests skip
+  the CUDA backend; the forward path is covered by the bitwise batch-invariance
+  suite plus a non-negative (no-cancellation) accuracy check against the
+  fp32-leaf reference, and the backward paths keep reference-equality coverage.
+  The default naive build keeps every reference-equality test exact.
 
 ## Usage
 

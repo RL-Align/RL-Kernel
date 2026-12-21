@@ -18,6 +18,7 @@
 
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <cuda_bf16.h>
 #include <cstdint>
 
@@ -501,7 +502,9 @@ void check_in(const torch::Tensor& t, const char* n) {
 torch::Tensor gemm_dispatch(const torch::Tensor& a, const torch::Tensor& rhs,
                             RhsLayout rhs_layout = RhsLayout::kKN,
                             OutputLayout output_layout = OutputLayout::kMN,
-                            bool output_fp32 = false) {
+                            bool output_fp32 = false,
+                            bool allow_tc = true) {
+  const c10::cuda::OptionalCUDAGuard device_guard(device_of(a));
   const int M = a.size(0), K = a.size(1);
   const int N = rhs_layout == RhsLayout::kKN ? rhs.size(1) : rhs.size(0);
   const bool transpose_output = output_layout == OutputLayout::kNM;
@@ -520,7 +523,7 @@ torch::Tensor gemm_dispatch(const torch::Tensor& a, const torch::Tensor& rhs,
   // BM so that EVERY M (including M=1 and non-aligned M) takes the SAME kernel.
   // Selecting a different kernel based on M would itself break batch-invariance
   // because M is the batch dimension.
-  if (sm_major() >= 9 && K % BK == 0 && N % BN == 0) {
+  if (allow_tc && sm_major() >= 9 && K % BK == 0 && N % BN == 0) {
     const int Mp = cdiv(M, BM) * BM;
     torch::Tensor a_use = a;
     if (Mp != M) {
@@ -622,8 +625,11 @@ torch::Tensor det_gemm_da(torch::Tensor dc, torch::Tensor b) {
               "det_gemm_da: expect dC[M,N] and B[K,N]");
   TORCH_CHECK(b.size(1) == dc.size(1), "det_gemm_da: N mismatch");
   // dA = dC @ B^T.  B already is the physical [K,N] transpose of that
-  // logical RHS, which is exactly the SM90 TMA layout.
-  return gemm_dispatch(dc, b, RhsLayout::kNK);
+  // logical RHS, which is exactly the SM90 TMA layout. Keep the backward on
+  // the naive deterministic path: the TMA descriptor cannot be encoded from
+  // the autograd worker thread, and the forward-only TC path is the opt-in
+  // acceleration.
+  return gemm_dispatch(dc, b, RhsLayout::kNK, OutputLayout::kMN, false, false);
 }
 
 torch::Tensor det_gemm_db(torch::Tensor a, torch::Tensor dc) {
@@ -633,7 +639,7 @@ torch::Tensor det_gemm_db(torch::Tensor a, torch::Tensor dc) {
               "det_gemm_db: expect A[M,K] and dC[M,N]");
   auto at = a.t().contiguous();
   TORCH_CHECK(dc.size(0) == at.size(1), "det_gemm_db: M mismatch");
-  return gemm_dispatch(at, dc);
+  return gemm_dispatch(at, dc, RhsLayout::kKN, OutputLayout::kMN, false, false);
 }
 
 torch::Tensor det_gemm_db_transposed(torch::Tensor a, torch::Tensor dc) {
@@ -663,5 +669,5 @@ torch::Tensor det_gemm_db_transposed(torch::Tensor a, torch::Tensor dc) {
   auto at = a.t().contiguous();
   // Preserve the exact A^T @ dC MMA/tree evaluation and change only the final
   // address mapping so the canonical [N,K] weight-gradient is born contiguous.
-  return gemm_dispatch(at, dc, RhsLayout::kKN, OutputLayout::kNM);
+  return gemm_dispatch(at, dc, RhsLayout::kKN, OutputLayout::kNM, false, false);
 }

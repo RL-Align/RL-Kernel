@@ -532,7 +532,6 @@ def test_backward_batch_invariance(name, gemm):
 
 @pytest.mark.parametrize("name,gemm", _BACKENDS)
 def test_backward_correctness(name, gemm):
-    _skip_reference_equality_for_tensor_core(name)
     torch.manual_seed(5)
     M, K, N = 64, 1024, 1024
     a = _rand(M, K).requires_grad_(True)
