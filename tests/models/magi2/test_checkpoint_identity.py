@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import struct
 from pathlib import Path
@@ -175,7 +176,8 @@ def test_rejects_missing_shards_missing_keys_and_path_traversal() -> None:
     config = _make_valid_preview_config()
     index, shards = _make_valid_preview_index()
 
-    # Missing two shards from available_shards.
+    # Missing two shards from available_shards: verify count and both missing shard names.
+    removed = shards[-2:]
     with pytest.raises(CheckpointIdentityError) as exc_shard:
         validate_checkpoint_metadata(
             code_revision=SANDAI_CODE_REVISION,
@@ -185,7 +187,12 @@ def test_rejects_missing_shards_missing_keys_and_path_traversal() -> None:
             available_shards=shards[:-2],
             code_license_spdx="Apache-2.0",
         )
-    assert any(i.code == "missing_shard" for i in exc_shard.value.issues)
+    assert any(
+        i.code == "missing_shard"
+        and "missing 2" in i.message
+        and all(name in i.message for name in removed)
+        for i in exc_shard.value.issues
+    )
 
     # Missing required weight key.
     index_missing_key = copy.deepcopy(index)
@@ -204,29 +211,38 @@ def test_rejects_missing_shards_missing_keys_and_path_traversal() -> None:
         for i in exc_key.value.issues
     )
 
-    # Path traversal shard name in weight_map rejected.
-    index_traversal = copy.deepcopy(index)
-    index_traversal["weight_map"]["pre_adapter.rope.bands"] = "../evil.safetensors"
-    with pytest.raises(CheckpointIdentityError) as exc_trav:
-        validate_checkpoint_metadata(
-            code_revision=SANDAI_CODE_REVISION,
-            weights_revision=SANDAI_WEIGHTS_REVISION,
-            preview_config=config,
-            preview_index=index_traversal,
-            available_shards=shards,
-            code_license_spdx="Apache-2.0",
+    # Path traversal, NUL byte, and non-canonical shard names are all rejected with attribution.
+    for bad_name in ("../evil.safetensors", "model\x00.safetensors", "shard_0.safetensors"):
+        index_bad = copy.deepcopy(index)
+        index_bad["weight_map"]["pre_adapter.rope.bands"] = bad_name
+        with pytest.raises(CheckpointIdentityError) as exc_bad:
+            validate_checkpoint_metadata(
+                code_revision=SANDAI_CODE_REVISION,
+                weights_revision=SANDAI_WEIGHTS_REVISION,
+                preview_config=config,
+                preview_index=index_bad,
+                available_shards=shards,
+                code_license_spdx="Apache-2.0",
+            )
+        assert any(
+            i.code == "invalid_shard_name"
+            and "pre_adapter.rope.bands" in i.field
+            and repr(bad_name) in i.message
+            for i in exc_bad.value.issues
         )
-    assert any(i.code == "invalid_shard_name" for i in exc_trav.value.issues)
 
 
 def test_rejects_incompatible_layer_expert_mhc_and_time_token_metadata() -> None:
     index, shards = _make_valid_preview_index()
     bad_cfg = _make_valid_preview_config()
     bad_cfg["arch_config"]["num_layers"] = 30
+    bad_cfg["arch_config"]["video_in_channels"] = 16
     bad_cfg["arch_config"]["moe_config"]["num_heads"] = 16
     bad_cfg["arch_config"]["moe_config"]["top_k"] = 8
     bad_cfg["arch_config"]["moe_config"]["route_scale"] = 2.5
     bad_cfg["arch_config"]["mhc_config"]["num_stream"] = 2
+    bad_cfg["evaluation_config"]["video_txt_guidance_scale"] = 3.0
+    bad_cfg["evaluation_config"]["audio_txt_guidance_scale"] = 4.0
     bad_cfg["evaluation_config"]["data_proxy_config"]["add_time_token"] = True
 
     with pytest.raises(CheckpointIdentityError) as exc_info:
@@ -240,11 +256,40 @@ def test_rejects_incompatible_layer_expert_mhc_and_time_token_metadata() -> None
         )
     fields = {issue.field for issue in exc_info.value.issues}
     assert "config.arch_config.num_layers" in fields
+    assert "config.arch_config.video_in_channels" in fields
     assert "config.arch_config.moe_config.num_heads" in fields
     assert "config.arch_config.moe_config.top_k" in fields
     assert "config.arch_config.moe_config.route_scale" in fields
     assert "config.arch_config.mhc_config" in fields
+    assert "config.evaluation_config.video_txt_guidance_scale" in fields
+    assert "config.evaluation_config.audio_txt_guidance_scale" in fields
     assert "config.evaluation_config.data_proxy_config.add_time_token" in fields
+
+    # Missing evaluation_config or non-mapping top-level config/index must fail cleanly.
+    cfg_no_eval = _make_valid_preview_config()
+    del cfg_no_eval["evaluation_config"]
+    with pytest.raises(CheckpointIdentityError) as exc_eval:
+        validate_checkpoint_metadata(
+            code_revision=SANDAI_CODE_REVISION,
+            weights_revision=SANDAI_WEIGHTS_REVISION,
+            preview_config=cfg_no_eval,
+            preview_index=index,
+            available_shards=shards,
+            code_license_spdx="Apache-2.0",
+        )
+    assert any(i.code == "missing_evaluation_config" for i in exc_eval.value.issues)
+
+    with pytest.raises(CheckpointIdentityError) as exc_list:
+        validate_checkpoint_metadata(
+            code_revision=SANDAI_CODE_REVISION,
+            weights_revision=SANDAI_WEIGHTS_REVISION,
+            preview_config=[1, 2],  # type: ignore[arg-type]
+            preview_index=[3, 4],  # type: ignore[arg-type]
+            code_license_spdx="Apache-2.0",
+        )
+    codes_list = {i.code for i in exc_list.value.issues}
+    assert "invalid_config_json" in codes_list
+    assert "invalid_weight_index" in codes_list
 
 
 def test_rejects_hash_mismatch_and_license_mismatch() -> None:
@@ -284,11 +329,15 @@ def test_local_directory_validation_with_header_only_safetensors_check(tmp_path:
     code_dir = tmp_path / "code"
     weights_dir = tmp_path / "weights"
     (code_dir / "configs").mkdir(parents=True)
+    (code_dir / "inference/model").mkdir(parents=True)
     (weights_dir / "preview").mkdir(parents=True)
 
     cfg = _make_valid_preview_config()
     cfg_path = code_dir / "configs/magi2_preview.json"
     cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+    comp_path = code_dir / "inference/model/magi2_preview.py"
+    comp_path.write_text("# synthetic pinned code component\n", encoding="utf-8")
 
     (code_dir / "LICENSE").write_text(
         "Apache License\nVersion 2.0, January 2004\n", encoding="utf-8"
@@ -307,10 +356,16 @@ def test_local_directory_validation_with_header_only_safetensors_check(tmp_path:
     for shard, keys in shard_keys.items():
         _write_minimal_safetensors(weights_dir / "preview" / shard, keys)
 
+    # Compute expected digests independently of sha256_file to avoid self-comparison.
+    expected_cfg_sha = hashlib.sha256(cfg_path.read_bytes()).hexdigest()
+    expected_idx_sha = hashlib.sha256(index_path.read_bytes()).hexdigest()
+    expected_comp_sha = hashlib.sha256(comp_path.read_bytes()).hexdigest()
+    assert sha256_file(cfg_path) == expected_cfg_sha
+
     spec = CheckpointIdentitySpec(
-        published_config_hashes={"configs/magi2_preview.json": sha256_file(cfg_path)},
-        published_index_hashes={"preview/model.safetensors.index.json": sha256_file(index_path)},
-        published_code_component_hashes={},
+        published_config_hashes={"configs/magi2_preview.json": expected_cfg_sha},
+        published_index_hashes={"preview/model.safetensors.index.json": expected_idx_sha},
+        published_code_component_hashes={"inference/model/magi2_preview.py": expected_comp_sha},
         expected_num_shards=2,
         expected_total_size_bytes=PREVIEW_TOTAL_SIZE_BYTES,
     )
@@ -328,9 +383,40 @@ def test_local_directory_validation_with_header_only_safetensors_check(tmp_path:
     assert report.checked_weight_keys == PREVIEW_NUM_WEIGHT_KEYS
     assert report.license_check.code_license_spdx == "Apache-2.0"
     assert report.license_check.weights_license_spdx == "Apache-2.0"
-    assert report.locally_verified_hashes["configs/magi2_preview.json"] == sha256_file(cfg_path)
+    assert report.locally_verified_hashes["configs/magi2_preview.json"] == expected_cfg_sha
+    assert report.locally_verified_hashes["inference/model/magi2_preview.py"] == expected_comp_sha
 
-    # Removing one key from shard 1 header is caught by zero-copy header validation.
+    # Removing a pinned code component must fail local validation with missing_published_artifact.
+    comp_path.unlink()
+    with pytest.raises(CheckpointIdentityError) as exc_miss_comp:
+        validate_local_checkpoint(
+            code_dir=code_dir,
+            weights_dir=weights_dir,
+            code_revision=SANDAI_CODE_REVISION,
+            weights_revision=SANDAI_WEIGHTS_REVISION,
+            inspect_shard_headers=True,
+            spec=spec,
+        )
+    assert any(
+        i.code == "missing_published_artifact" and i.field == "inference/model/magi2_preview.py"
+        for i in exc_miss_comp.value.issues
+    )
+
+    # Mutating a pinned code component triggers local hash_mismatch.
+    comp_path.write_text("# tampered component\n", encoding="utf-8")
+    with pytest.raises(CheckpointIdentityError) as exc_hash:
+        validate_local_checkpoint(
+            code_dir=code_dir,
+            weights_dir=weights_dir,
+            code_revision=SANDAI_CODE_REVISION,
+            weights_revision=SANDAI_WEIGHTS_REVISION,
+            inspect_shard_headers=True,
+            spec=spec,
+        )
+    assert any(i.code == "hash_mismatch" for i in exc_hash.value.issues)
+    comp_path.write_text("# synthetic pinned code component\n", encoding="utf-8")
+
+    # Removing one key from shard 0 header is caught by zero-copy header validation.
     _write_minimal_safetensors(weights_dir / "preview" / shards[0], shard_keys[shards[0]][1:])
     with pytest.raises(CheckpointIdentityError) as exc_hdr:
         validate_local_checkpoint(
@@ -359,6 +445,35 @@ def test_local_directory_validation_with_header_only_safetensors_check(tmp_path:
         )
     assert any(i.code == "license_mismatch" for i in exc_lic.value.issues)
 
+    # Symmetric case: valid weights README + unrecognized code LICENSE -> must also fail.
+    (weights_dir / "README.md").write_text(
+        "---\nlicense: apache-2.0\n---\n# MAGI-2\n", encoding="utf-8"
+    )
+    (code_dir / "LICENSE").write_text("Proprietary license\n", encoding="utf-8")
+    with pytest.raises(CheckpointIdentityError) as exc_code_lic:
+        validate_local_checkpoint(
+            code_dir=code_dir,
+            weights_dir=weights_dir,
+            code_revision=SANDAI_CODE_REVISION,
+            weights_revision=SANDAI_WEIGHTS_REVISION,
+            inspect_shard_headers=True,
+            spec=spec,
+        )
+    assert any(i.code == "license_mismatch" for i in exc_code_lic.value.issues)
+
+    # Invalid UTF-8 or non-object JSON in config file yields structured CheckpointIdentityError.
+    cfg_path.write_bytes(b"\xff\xfe\xfd")
+    with pytest.raises(CheckpointIdentityError) as exc_utf8:
+        validate_local_checkpoint(
+            code_dir=code_dir,
+            weights_dir=weights_dir,
+            code_revision=SANDAI_CODE_REVISION,
+            weights_revision=SANDAI_WEIGHTS_REVISION,
+            inspect_shard_headers=True,
+            spec=spec,
+        )
+    assert any(i.code == "invalid_config_json" for i in exc_utf8.value.issues)
+
 
 def test_safetensors_header_reader_and_license_detector_edge_cases(tmp_path: Path) -> None:
     # Truncated file rejected.
@@ -372,6 +487,12 @@ def test_safetensors_header_reader_and_license_detector_edge_cases(tmp_path: Pat
     huge_hdr.write_bytes(struct.pack("<Q", 1024 * 1024 * 1024) + b"{}")
     with pytest.raises(ValueError, match="invalid header length"):
         read_safetensors_header(huge_hdr)
+
+    # Header length within cap but exceeding file size rejected cleanly.
+    short_hdr = tmp_path / "short.safetensors"
+    short_hdr.write_bytes(struct.pack("<Q", 1000) + b"{}")
+    with pytest.raises(ValueError, match="exceeds"):
+        read_safetensors_header(short_hdr)
 
     # License detection handles HF frontmatter, Apache LICENSE text, and unknown text.
     assert detect_license_spdx_from_text("---\nlicense: apache-2.0\n---\n") == "Apache-2.0"

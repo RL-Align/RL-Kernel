@@ -296,6 +296,9 @@ class CheckpointIdentitySpec:
     hidden_size: int = PREVIEW_HIDDEN_SIZE
     head_dim: int = PREVIEW_HEAD_DIM
     num_query_groups: int = PREVIEW_NUM_QUERY_GROUPS
+    video_in_channels: int = PREVIEW_VIDEO_IN_CHANNELS
+    audio_in_channels: int = PREVIEW_AUDIO_IN_CHANNELS
+    text_in_channels: int = PREVIEW_TEXT_IN_CHANNELS
     params_dtype: str = PREVIEW_PARAMS_DTYPE
     activation_type: str = PREVIEW_ACTIVATION_TYPE
     mm_layers: tuple[int, ...] = PREVIEW_MM_LAYERS
@@ -460,7 +463,13 @@ def detect_license_spdx_from_text(text: str) -> str | None:
 
 
 def _is_safe_relative_shard_name(name: str) -> bool:
-    if not isinstance(name, str) or not name or "/" in name or "\\" in name:
+    if (
+        not isinstance(name, str)
+        or not name
+        or "/" in name
+        or "\\" in name
+        or any(ord(ch) < 32 for ch in name)
+    ):
         return False
     p = Path(name)
     return not p.is_absolute() and p.name == name and name not in {".", ".."}
@@ -525,6 +534,15 @@ def _validate_preview_config(
     spec: CheckpointIdentitySpec,
     issues: list[ValidationIssue],
 ) -> None:
+    if not isinstance(config, Mapping):
+        issues.append(
+            ValidationIssue(
+                code="invalid_config_json",
+                field="config",
+                message=f"preview config must be a JSON object, got {type(config).__name__}",
+            )
+        )
+        return
     arch = config.get("arch_config")
     if not isinstance(arch, Mapping):
         issues.append(
@@ -541,6 +559,9 @@ def _validate_preview_config(
         ("hidden_size", spec.hidden_size),
         ("head_dim", spec.head_dim),
         ("num_query_groups", spec.num_query_groups),
+        ("video_in_channels", spec.video_in_channels),
+        ("audio_in_channels", spec.audio_in_channels),
+        ("text_in_channels", spec.text_in_channels),
         ("params_dtype", spec.params_dtype),
         ("activation_type", spec.activation_type),
     )
@@ -652,39 +673,65 @@ def _validate_preview_config(
                 )
 
     eval_cfg = config.get("evaluation_config")
-    if isinstance(eval_cfg, Mapping):
-        if eval_cfg.get("num_inference_steps") != spec.num_inference_steps:
+    if not isinstance(eval_cfg, Mapping):
+        issues.append(
+            ValidationIssue(
+                code="missing_evaluation_config",
+                field="config.evaluation_config",
+                message="configs/magi2_preview.json missing required 'evaluation_config' object",
+            )
+        )
+        return
+
+    if eval_cfg.get("num_inference_steps") != spec.num_inference_steps:
+        issues.append(
+            ValidationIssue(
+                code="incompatible_scheduler_metadata",
+                field="config.evaluation_config.num_inference_steps",
+                message=(
+                    f"expected {spec.num_inference_steps}, "
+                    f"got {eval_cfg.get('num_inference_steps')!r}"
+                ),
+            )
+        )
+    for field_name, expected_val in (
+        ("shift", spec.shift),
+        ("video_txt_guidance_scale", spec.video_cfg_scale),
+        ("audio_txt_guidance_scale", spec.audio_cfg_scale),
+    ):
+        actual_val = eval_cfg.get(field_name)
+        if (
+            not isinstance(actual_val, (int, float))
+            or isinstance(actual_val, bool)
+            or abs(float(actual_val) - expected_val) > 1e-6
+        ):
             issues.append(
                 ValidationIssue(
                     code="incompatible_scheduler_metadata",
-                    field="config.evaluation_config.num_inference_steps",
-                    message=(
-                        f"expected {spec.num_inference_steps}, "
-                        f"got {eval_cfg.get('num_inference_steps')!r}"
-                    ),
+                    field=f"config.evaluation_config.{field_name}",
+                    message=f"expected {expected_val}, got {actual_val!r}",
                 )
             )
-        shift = eval_cfg.get("shift")
-        if not isinstance(shift, (int, float)) or abs(float(shift) - spec.shift) > 1e-6:
-            issues.append(
-                ValidationIssue(
-                    code="incompatible_scheduler_metadata",
-                    field="config.evaluation_config.shift",
-                    message=f"expected {spec.shift}, got {shift!r}",
-                )
+    data_proxy = eval_cfg.get("data_proxy_config")
+    if not isinstance(data_proxy, Mapping):
+        issues.append(
+            ValidationIssue(
+                code="incompatible_layer_metadata",
+                field="config.evaluation_config.data_proxy_config",
+                message="missing required 'data_proxy_config' object",
             )
-        data_proxy = eval_cfg.get("data_proxy_config")
-        if isinstance(data_proxy, Mapping) and data_proxy.get("add_time_token") is not False:
-            issues.append(
-                ValidationIssue(
-                    code="incompatible_layer_metadata",
-                    field="config.evaluation_config.data_proxy_config.add_time_token",
-                    message=(
-                        "released Preview requires add_time_token=False "
-                        f"(got {data_proxy.get('add_time_token')!r})"
-                    ),
-                )
+        )
+    elif data_proxy.get("add_time_token") is not False:
+        issues.append(
+            ValidationIssue(
+                code="incompatible_layer_metadata",
+                field="config.evaluation_config.data_proxy_config.add_time_token",
+                message=(
+                    "released Preview requires add_time_token=False "
+                    f"(got {data_proxy.get('add_time_token')!r})"
+                ),
             )
+        )
 
 
 def _validate_weight_index(
@@ -696,6 +743,18 @@ def _validate_weight_index(
     inspect_shard_headers: bool,
     issues: list[ValidationIssue],
 ) -> tuple[int, int]:
+    if not isinstance(index_data, Mapping):
+        issues.append(
+            ValidationIssue(
+                code="invalid_weight_index",
+                field="index",
+                message=(
+                    "preview weight index must be a JSON object, "
+                    f"got {type(index_data).__name__}"
+                ),
+            )
+        )
+        return 0, 0
     weight_map = index_data.get("weight_map")
     if not isinstance(weight_map, Mapping) or not weight_map:
         issues.append(
@@ -764,12 +823,31 @@ def _validate_weight_index(
 
     shard_to_keys: dict[str, set[str]] = {}
     for key, shard in weight_map.items():
-        if not isinstance(shard, str) or not _is_safe_relative_shard_name(shard):
+        shard_match = (
+            _SHARD_NAME_RE.match(shard)
+            if isinstance(shard, str) and _is_safe_relative_shard_name(shard)
+            else None
+        )
+        if shard_match is None:
             issues.append(
                 ValidationIssue(
                     code="invalid_shard_name",
                     field=f"index.weight_map[{key!r}]",
-                    message=f"unsafe or malformed shard filename {shard!r}",
+                    message=f"unsafe or non-canonical shard filename {shard!r}",
+                )
+            )
+            continue
+        shard_idx = int(shard_match.group(1))
+        shard_total = int(shard_match.group(2))
+        if shard_total != spec.expected_num_shards or not (1 <= shard_idx <= shard_total):
+            issues.append(
+                ValidationIssue(
+                    code="invalid_shard_name",
+                    field=f"index.weight_map[{key!r}]",
+                    message=(
+                        f"shard filename {shard!r} does not match expected "
+                        f"1..{spec.expected_num_shards:05d}-of-{spec.expected_num_shards:05d}"
+                    ),
                 )
             )
             continue
@@ -1042,7 +1120,7 @@ def validate_local_checkpoint(
     index_path = weights_root / "preview/model.safetensors.index.json"
     issues: list[ValidationIssue] = []
 
-    preview_config: Mapping[str, Any] = {}
+    preview_config: Any = {}
     if not config_path.is_file():
         issues.append(
             ValidationIssue(
@@ -1053,17 +1131,28 @@ def validate_local_checkpoint(
         )
     else:
         try:
-            preview_config = json.loads(config_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError as exc:
+            parsed_cfg = json.loads(config_path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
             issues.append(
                 ValidationIssue(
                     code="invalid_config_json",
                     field="configs/magi2_preview.json",
-                    message=f"malformed JSON: {exc}",
+                    message=f"failed to read/parse JSON: {exc}",
                 )
             )
+        else:
+            if not isinstance(parsed_cfg, Mapping):
+                issues.append(
+                    ValidationIssue(
+                        code="invalid_config_json",
+                        field="configs/magi2_preview.json",
+                        message=f"expected JSON object, got {type(parsed_cfg).__name__}",
+                    )
+                )
+            else:
+                preview_config = parsed_cfg
 
-    preview_index: Mapping[str, Any] = {}
+    preview_index: Any = {}
     if not index_path.is_file():
         issues.append(
             ValidationIssue(
@@ -1074,30 +1163,67 @@ def validate_local_checkpoint(
         )
     else:
         try:
-            preview_index = json.loads(index_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError as exc:
+            parsed_idx = json.loads(index_path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
             issues.append(
                 ValidationIssue(
                     code="invalid_index_json",
                     field="preview/model.safetensors.index.json",
-                    message=f"malformed JSON: {exc}",
+                    message=f"failed to read/parse JSON: {exc}",
                 )
             )
+        else:
+            if not isinstance(parsed_idx, Mapping):
+                issues.append(
+                    ValidationIssue(
+                        code="invalid_index_json",
+                        field="preview/model.safetensors.index.json",
+                        message=f"expected JSON object, got {type(parsed_idx).__name__}",
+                    )
+                )
+            else:
+                preview_index = parsed_idx
 
-    # Compute local SHA-256 digests ONLY for files physically present on disk.
+    # Compute local SHA-256 digests ONLY for files physically present on disk, and
+    # record missing-file issues for any pinned artifact absent from the local checkout.
     local_hashes: dict[str, str] = {}
+    already_reported_missing = {i.field for i in issues}
     for rel in active_spec.published_code_component_hashes:
         p = code_root / rel
         if p.is_file():
             local_hashes[rel] = sha256_file(p)
+        elif rel not in already_reported_missing:
+            issues.append(
+                ValidationIssue(
+                    code="missing_published_artifact",
+                    field=rel,
+                    message=f"pinned code component not found at {p}",
+                )
+            )
     for rel in active_spec.published_config_hashes:
         p = (code_root / rel) if rel.startswith("configs/") else (weights_root / rel)
         if p.is_file():
             local_hashes[rel] = sha256_file(p)
+        elif rel not in already_reported_missing:
+            issues.append(
+                ValidationIssue(
+                    code="missing_published_artifact",
+                    field=rel,
+                    message=f"pinned config artifact not found at {p}",
+                )
+            )
     for rel in active_spec.published_index_hashes:
         p = weights_root / rel
         if p.is_file():
             local_hashes[rel] = sha256_file(p)
+        elif rel not in already_reported_missing:
+            issues.append(
+                ValidationIssue(
+                    code="missing_published_artifact",
+                    field=rel,
+                    message=f"pinned index artifact not found at {p}",
+                )
+            )
 
     # Check LICENSE in code checkout and README.md YAML frontmatter in weights dir.
     code_license_spdx: str | None = None
