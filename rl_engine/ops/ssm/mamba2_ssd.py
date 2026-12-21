@@ -207,16 +207,20 @@ def mamba2_ssd_mixer(
         if logical_keys.shape != (count, 2):
             raise ValueError("packed logical_keys require one pair per request")
         session = canonical_backward_session() if active_session() is None else nullcontext()
+        # A single split per input concatenates disjoint VJPs. Independent
+        # slices add zero-filled gradients and erase the sign of negative zero.
+        lengths = [hi - lo for lo, hi in zip(cuts[:-1], cuts[1:], strict=True)]
+        requests = zip(*(x.split(lengths) for x in inputs), strict=True)
         with session:
             parts = [
                 mamba2_ssd_mixer(
-                    *(x[lo:hi].unsqueeze(0) for x in inputs),
+                    *(x.unsqueeze(0) for x in request),
                     *weights,
                     contract=contract,
                     return_final_states=True,
                     logical_keys=logical_keys[i : i + 1],
                 )
-                for i, (lo, hi) in enumerate(zip(cuts[:-1], cuts[1:], strict=True))
+                for i, request in enumerate(requests)
             ]
         out, state, halo = (
             torch.cat(values, dim=axis)

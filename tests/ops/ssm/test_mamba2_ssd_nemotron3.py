@@ -364,3 +364,23 @@ def test_live_state_snapshots(tp):
     snapshot = cache.ssm_state
     _bits(snapshot[1:2], partial[1])
     _bits(snapshot[[2, 0]], ref[1][:2])
+
+
+@hopper
+def test_packed_input_adjoint_preserves_signed_zero():
+    """Separate requests keep their own zero sign when their VJPs are joined."""
+    profile = Mamba2SSDContract(tp_size=8)
+    data = _case(7, profile)
+    x = _leaf(t[0] for t in data[:3])
+    weights = data[3:9]
+    packed = mamba2_ssd_mixer(*x, *weights, contract=profile, cu_seqlens=(0, 3, 7))
+    dx = torch.autograd.grad(packed, x, torch.zeros_like(packed))
+    expected = []
+    for lo, hi in ((0, 3), (3, 7)):
+        part = _leaf(t[None, lo:hi] for t in x)
+        y = mamba2_ssd_mixer(*part, *weights, contract=profile)
+        expected.append(torch.autograd.grad(y, part, torch.zeros_like(y)))
+    joined = tuple(torch.cat(rows, dim=1)[0] for rows in zip(*expected, strict=True))
+    assert torch.signbit(joined[0]).any()
+    for a, b in zip(dx, joined, strict=True):
+        _bits(a, b)
