@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 
 import torch
@@ -78,6 +79,8 @@ class _CanonicalEmbeddingFunction(torch.autograd.Function):
             raise ValueError("canonical embedding logical keys must end in width 2 or 3")
         if logical_keys.device != token_ids.device:
             raise ValueError("canonical embedding token ids and logical keys must share a device")
+        if not math.isfinite(scale):
+            raise ValueError(f"canonical embedding scale must be finite, got {scale!r}")
 
         ids = token_ids.reshape(-1).to(dtype=torch.long).contiguous()
         keys = logical_keys.reshape(-1, logical_keys.shape[-1])
@@ -92,7 +95,7 @@ class _CanonicalEmbeddingFunction(torch.autograd.Function):
         ctx.weight_shape = (int(weight.shape[0]), int(weight.shape[1]))
         ctx.weight_dtype = weight.dtype
         ctx.family = normalized_family
-        ctx.scale = float(scale)
+        ctx.scale = scale
         with torch.no_grad():
             return forward_op(token_ids, weight)
 
@@ -162,7 +165,7 @@ def canonical_embedding(
         parameter_id,
         forward_op,
         family,
-        scale,
+        float(scale),
     )
 
 

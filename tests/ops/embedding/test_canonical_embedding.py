@@ -176,6 +176,59 @@ def test_canonical_embedding_scales_each_use_by_its_own_scale() -> None:
     assert weight.grad[2, 0].item() == 5.0
 
 
+def test_canonical_embedding_triton_matches_the_fused_scale_reducer() -> None:
+    # The canonical path scales the rows in fp32 and reduces with scale 1.0; the op's own
+    # backward passes the scale to the reducer. Both must give the same bits.
+    if not torch.cuda.is_available():
+        pytest.skip("A CUDA or ROCm GPU is required")
+    from rl_engine.backends.shared.triton.embedding.scaled_embedding import (
+        TritonScaledTokenEmbeddingOp,
+    )
+
+    op = TritonScaledTokenEmbeddingOp()
+    vocab, hidden, tokens = 97, 5376, 64
+    embed_scale = hidden**0.5
+    generator = torch.Generator(device="cuda").manual_seed(415)
+    ids = torch.randint(0, 8, (tokens,), device="cuda", generator=generator)  # many repeats
+    table = torch.randn((vocab, hidden), device="cuda", generator=generator).bfloat16()
+    grads = torch.randn((tokens, hidden), device="cuda", generator=generator).bfloat16()
+    keys = torch.stack([torch.zeros_like(ids), torch.arange(tokens, device="cuda")], dim=1)
+
+    fused = table.clone().requires_grad_(True)
+    op(ids, fused, embed_scale).backward(grads)
+
+    prescaled = table.clone().requires_grad_(True)
+    with canonical_backward_session() as session:
+        output = canonical_embedding(
+            ids,
+            prescaled,
+            keys,
+            forward_op=lambda token_ids, weight: op(token_ids, weight, embed_scale),
+            family="triton",
+            scale=embedding_scale_for_dtype(embed_scale, prescaled.dtype),
+        )
+        output.backward(grads)
+        session.validate_complete()
+
+    assert torch.equal(prescaled.grad.view(torch.int16), fused.grad.view(torch.int16))
+
+
+@pytest.mark.parametrize("scale", [float("nan"), float("inf"), float("-inf")])
+def test_canonical_embedding_rejects_a_non_finite_scale(scale: float) -> None:
+    weight = torch.zeros((2, 1), dtype=torch.float32, requires_grad=True)
+
+    with canonical_backward_session():
+        with pytest.raises(ValueError, match="scale must be finite"):
+            canonical_embedding(
+                torch.tensor([1], dtype=torch.long),
+                weight,
+                torch.tensor([[0, 0]], dtype=torch.long),
+                forward_op=lambda token_ids, table: table[token_ids] * scale,
+                family="pytorch",
+                scale=scale,
+            )
+
+
 def test_canonical_embedding_rejects_unknown_backward_family() -> None:
     ids = torch.tensor([1], dtype=torch.long)
     keys = torch.tensor([[0, 0]], dtype=torch.long)

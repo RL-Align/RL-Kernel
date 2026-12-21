@@ -7,6 +7,11 @@ is no ``lm_head.weight``. Each site keeps its own deterministic backward, and th
 gradient is the two site gradients added once in the weight dtype over the whole table:
 ``grad(W) = G_head + G_embed``. With two operands the sum does not depend on which site
 finishes first.
+
+That holds within one backward pass, where autograd sums a leaf's incoming gradients before
+accumulating them, so a ``.grad`` left from an earlier microbatch is one more operand:
+``prior + (G_head + G_embed)``. Running the two sites in separate backward passes onto the
+same ``.grad`` would make the grouping depend on their order.
 """
 
 from __future__ import annotations

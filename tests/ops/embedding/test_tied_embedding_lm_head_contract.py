@@ -263,6 +263,18 @@ def test_embedding_rows_are_reduced_before_merging():
     assert folded.item() == 1.0
 
 
+def test_existing_grad_is_added_after_the_site_gradients():
+    # A .grad from an earlier microbatch is a third operand, added to the site sum:
+    # 1 + (2^-8 + 2^-8) = 1 + 2^-7 in bf16, while folding it in first rounds back to 1.
+    weight = torch.zeros(1, 1, dtype=torch.bfloat16, requires_grad=True)
+    weight.grad = torch.ones(1, 1, dtype=torch.bfloat16)
+    rows = NativeScaledTokenEmbeddingOp()(torch.tensor([0]), weight, 1.0)
+    site = torch.full((1, 1), 2.0**-8, dtype=torch.bfloat16)
+
+    torch.autograd.backward([rows, weight.clone()], [site, site])
+    assert weight.grad.item() == 1 + 2.0**-7
+
+
 @pytest.mark.parametrize("make_sites,dtype", _BACKENDS)
 def test_tied_gradient_is_invariant_to_batch_layout(make_sites, dtype):
     sites = make_sites()
