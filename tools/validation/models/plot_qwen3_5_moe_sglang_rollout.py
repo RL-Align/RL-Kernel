@@ -36,6 +36,12 @@ def coverage(run: dict[str, Any]) -> dict[str, str]:
     refused = report.get("refused")
     if refused:
         listed = set(re.findall(r"(\w+) \(Task", refused))
+        if not listed <= set(FAMILIES):
+            raise ValueError(f"refusal names an unknown operator family: {refused!r}")
+        if not listed:
+            # Refused before any family was considered (an untested SGLang source, a bad
+            # configuration): nothing of RL-Kernel ran.
+            listed = set(FAMILIES)
         out = {}
         for name in FAMILIES:
             if name == "tp_reduction" and run.get("tp", 1) == 1:
