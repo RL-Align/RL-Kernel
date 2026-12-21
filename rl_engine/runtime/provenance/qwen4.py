@@ -5478,6 +5478,16 @@ def _sequence_topology_aux(
     return aux
 
 
+def _aux_sequence_backend_direct(segments: tuple[str, ...]) -> bool:
+    relative = _strip_aux_source_prefix(segments)
+    if len(relative) < 3 or relative[:2] != ("execution", "sequences"):
+        return False
+    rest = list(relative[2:])
+    while rest and rest[0].isdigit():
+        rest.pop(0)
+    return rest in (["actual_backend"], ["operator", "actual_backend"])
+
+
 def _validate_aux_actual_backend_evidence(
     entry: Qwen4OperatorEntry,
     *,
@@ -5514,11 +5524,17 @@ def _validate_aux_actual_backend_evidence(
         if normalized_key == "operator_readback.backend_id":
             kind = "component"
         elif tail == "actual_backend":
-            if len(segments) >= 2 and segments[-2] == "execution":
-                kind = "wrapper"
-            elif len(segments) >= 2 and segments[-2] == "operator":
+            relative = _strip_aux_source_prefix(segments)
+            if relative == ("actual_backend",):
                 kind = "direct"
-            elif "sequences" in segments[:-1]:
+            elif relative == ("execution", "actual_backend"):
+                kind = "wrapper"
+            elif relative in {
+                ("operator", "actual_backend"),
+                ("execution", "operator", "actual_backend"),
+            }:
+                kind = "direct"
+            elif _aux_sequence_backend_direct(segments):
                 # Packed-sequence per-row backend evidence is same-level direct evidence.
                 kind = "direct"
             elif len(segments) == 2 and segments[0] in {
@@ -5534,7 +5550,12 @@ def _validate_aux_actual_backend_evidence(
             else:
                 kind = "component"
         elif tail == "gemm_backend":
-            kind = "gemm"
+            relative = _strip_aux_source_prefix(segments)
+            kind = (
+                "gemm"
+                if relative in {("gemm_backend",), ("execution", "gemm_backend")}
+                else "component"
+            )
         elif tail == "backend_id":
             if "capability" in segments[:-1]:
                 kind = "direct"
@@ -5626,9 +5647,6 @@ _AUX_SCHEDULE_EVIDENCE_FIELDS = frozenset({"strict_schedule", "schedule_id"})
 _AUX_SCOPED_ACCUMULATOR_EVIDENCE_FIELDS = frozenset(
     {"accumulator_dtype", "acc_dtype", "accum_dtype"}
 )
-_AUX_ACCUMULATOR_EVIDENCE_FIELDS = _AUX_SCOPED_ACCUMULATOR_EVIDENCE_FIELDS | {
-    "split_kv_accum_dtype"
-}
 _AUX_REQUESTED_BACKEND_EVIDENCE_FIELDS = frozenset({"requested_backend"})
 
 
@@ -7082,7 +7100,7 @@ def _aux_standard_attention_evidence(
     for key in sorted(aux):
         if has_malformed_field_segments(key):
             continue
-        path = normalize_field_segments(key)
+        path = _strip_aux_source_prefix(normalize_field_segments(key))
         entries.append((path, aux[key]))
         key_by_path.setdefault(path, key)
     return [(key_by_path[path], value) for path, value in _standard_attention_entry_hits(entries)]
@@ -7090,6 +7108,29 @@ def _aux_standard_attention_evidence(
 
 def _aux_has_standard_attention(aux: Mapping[str, str]) -> bool:
     return bool(_aux_standard_attention_evidence(aux))
+
+
+def _merge_qsa_descriptor_aux(
+    flat: dict[str, str],
+    provenance: Mapping[str, Any],
+    *,
+    prefix_parts: tuple[str, ...],
+) -> None:
+    """Preserve QSA-prefixed descriptor anchors hidden in hashed raw subtrees.
+
+    Flattening hashes mappings such as ``semantic_instance`` (and depth >= 3
+    maps), while dotted sibling keys remain visible. Lifting only QSA-prefixed
+    descriptor fields keeps the normalized scope available for strict/serialized
+    standard-vs-QSA verification without exposing non-QSA descriptor contents.
+    """
+    for path, value in _iter_standard_attention_entries(provenance):
+        field, _length = _descriptor_field_match(path)
+        if field is None or not _is_qsa_prefixed_value(value):
+            continue
+        aux_key = ".".join((*prefix_parts, *path))
+        if aux_key in flat and flat[aux_key] != value:
+            raise ValueError(f"auxiliary evidence key collision at {aux_key!r}")
+        flat[aux_key] = value
 
 
 def _apply_readback_domain(
@@ -7176,10 +7217,22 @@ _REQUESTED_BACKEND_SCOPES: tuple[tuple[str, ...], ...] = (
 _AUX_SOURCE_SINGLE_PREFIXES = frozenset({"registry", "vllm", "megatron", "vime"})
 
 
+def _normalize_sequence_indices(path: tuple[str, ...]) -> tuple[str, ...]:
+    normalized: list[str] = []
+    previous: str | None = None
+    for part in path:
+        if previous == "sequences" and part.isdigit():
+            continue
+        normalized.append(part)
+        previous = part
+    return tuple(normalized)
+
+
 def _source_path_is_recognized(
     path: tuple[str, ...], tail: str, scopes: Sequence[tuple[str, ...]]
 ) -> bool:
-    if any(path == (*scope, tail) for scope in scopes):
+    normalized_path = _normalize_sequence_indices(path)
+    if any(normalized_path == (*scope, tail) for scope in scopes):
         return True
     if any(part in _OPAQUE_PROVENANCE_SEGMENTS for part in path[:-1]):
         return True
@@ -7191,22 +7244,25 @@ def _source_path_is_recognized(
 def _source_path_is_malformed_extension(
     path: tuple[str, ...], fields: frozenset[str], scopes: Sequence[tuple[str, ...]]
 ) -> bool:
+    normalized_path = _normalize_sequence_indices(path)
     for scope in scopes:
         for field in fields:
             allowed = (*scope, field)
-            if len(path) > len(allowed) and path[: len(allowed)] == allowed:
+            if len(normalized_path) > len(allowed) and normalized_path[: len(allowed)] == allowed:
                 return True
     return False
 
 
-def _aux_relative_source_segments(segments: tuple[str, ...]) -> tuple[str, ...]:
+def _strip_aux_source_prefix(segments: tuple[str, ...]) -> tuple[str, ...]:
     if len(segments) >= 2 and segments[:2] == ("operator_readback", "provenance"):
-        relative = segments[2:]
-    elif segments and segments[0] in _AUX_SOURCE_SINGLE_PREFIXES:
-        relative = segments[1:]
-    else:
-        relative = segments
-    return tuple(part for part in relative if not part.isdigit())
+        return segments[2:]
+    if segments and segments[0] in _AUX_SOURCE_SINGLE_PREFIXES:
+        return segments[1:]
+    return segments
+
+
+def _aux_relative_source_segments(segments: tuple[str, ...]) -> tuple[str, ...]:
+    return _strip_aux_source_prefix(segments)
 
 
 def _aux_source_field_recognized(
@@ -8002,6 +8058,7 @@ def operator_backend_from_dispatch_provenance(
     flat = flatten_provenance(prov, source=source, prefix=source)
     _strip_validated_split_plan_flat(flat, prefix=source, plans=source_split_plans)
     _merge_nested_topology_aux(flat, prov, prefix_parts=(source,))
+    _merge_qsa_descriptor_aux(flat, prov, prefix_parts=(source,))
     sequence_aux = _sequence_topology_aux(source, sequence_topology)
     for aux_key, value in sequence_aux.items():
         if aux_key in flat and flat[aux_key] != value:
@@ -8241,6 +8298,7 @@ def operator_backend_from_operator_readback(
             ):
                 flat.pop(flat_key, None)
     _merge_nested_topology_aux(flat, prov, prefix_parts=("operator_readback", "provenance"))
+    _merge_qsa_descriptor_aux(flat, prov, prefix_parts=("operator_readback", "provenance"))
     sequence_aux = _sequence_topology_aux("operator_readback.provenance", sequence_topology)
     for aux_key, value in sequence_aux.items():
         if aux_key in flat and flat[aux_key] != value:

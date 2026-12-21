@@ -876,7 +876,18 @@ Entry fields: `requested_backend`, `actual_backend`, `platform`, `kernel_id`, `s
   field recognition share the same documented scopes and additionally inspect opaque/hashed
   nested subtrees (`semantic_instance`/`deterministic_projection` and depth>=3 mappings that
   flattening would hash), while nested scopes outside them (for example `provider.requested_backend`
-  under `provider`) are ignored consistently on every path. Raw-field
+  under `provider`) are ignored consistently on every path. Path normalization strips only
+  recognized aux source prefixes (`registry`/`vllm`/`megatron`/`vime` or
+  `operator_readback.provenance`) and never strips arbitrary numeric segments; only list
+  indices immediately following `sequences` are treated as packed-sequence indices (so raw
+  dotted `provider.details.0.kernel_id` and its flattened aux key agree, and
+  `execution.0.kernel_id` is ignored consistently on both paths). Only exact
+  `execution.sequences[.<idx>].actual_backend` / `.operator.actual_backend` positions are
+  same-level direct backend evidence; nested component paths (`...operator.core.actual_backend`,
+  `provider.sequences.actual_backend`, `command.sequences.actual_backend`) remain
+  component-scoped reference/placeholder-only evidence, and `gemm_backend` comparison to
+  `actual_backend` applies only at top-level `gemm_backend` / `execution.gemm_backend`.
+  Raw-field
   extraction of the scalar `execution.operator`/`operator` backend aliases collects all
   normalized occurrences before selecting a value, rejecting conflicts regardless of mapping
   key insertion order and using fixed `execution.operator` > `operator` precedence, so
@@ -1171,11 +1182,16 @@ a scope outside the role's catalog scope raises. Field sourcing is explicit per 
   `semantic_op=="attention"` rule; all other standard indicators (standard_softmax_attention,
   standard contract/schedule IDs, layouts, FlashInfer/CP-reference IDs, `attention_backend`)
   still apply. Every adapter also scans merged auxiliary evidence (base flattened aux plus
-  caller `auxiliary_evidence`) with the same per-scope rule, so standard evidence supplied via
-  `auxiliary_evidence` (for example `vllm.execution.operator.attention_backend=flashinfer`)
-  follows the same domain decision as raw provenance; strict and aggregation independently
-  reject standard-attention indicators anywhere in auxiliary evidence with
-  `OPERATOR_DOMAIN_MISMATCH` for every role, including QSA. If any standard indicator is present, the
+  caller `auxiliary_evidence`) with the same per-scope rule; aux source prefixes
+  (`registry`/`vllm`/`megatron`/`vime`/`operator_readback.provenance`) are stripped before
+  scope comparison, and QSA-prefixed descriptor anchors hidden inside hashed/opaque raw
+  subtrees (`semantic_instance`/`deterministic_projection`/depth>=3 mappings) are lifted
+  into aux keys so mixed nested/dotted encodings of one descriptor keep the raw exemption
+  after flattening. Standard evidence supplied via `auxiliary_evidence` (for example
+  `vllm.execution.operator.attention_backend=flashinfer`) follows the same domain decision as
+  raw provenance; strict and aggregation independently reject standard-attention indicators
+  anywhere in auxiliary evidence with `OPERATOR_DOMAIN_MISMATCH` for every role, including
+  QSA. If any standard indicator is present, the
   adapter forces `attention.readback_domain="standard_softmax"` and raises `ValueError` for
   any `qsa.*` role (caller `readback_domain="qwen4_qsa"` cannot override); tests cover
   standard IDs/paths per adapter (dispatch, operator_readback, semantic, gemm, plan). For `qsa.*` roles,

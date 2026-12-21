@@ -9057,3 +9057,269 @@ def test_review5_round1_scope_hashed_and_provider_parity(fixture_catalog, fixtur
         q4.aggregate_role_readbacks(
             "qsa.qk_norm", {"qsa.qk_norm": qnorm_bypass}, observed_phases=("decode",)
         )
+
+
+def test_review5_round2_aux_anchor_numeric_and_sequence_scope(fixture_catalog, fixture_prov):
+    base, base_payload, dispatch_kwargs, readback_kwargs, make_readback = _review5_gemm_bundle(
+        fixture_prov
+    )
+
+    def strict_for(entry):
+        return q4.validate_qwen4_runtime_provenance(
+            _set_entry(fixture_prov, "gemm", entry), allow_metadata_only=True
+        )
+
+    def both_gemm(payload, *, dk=None, rk=None):
+        return (
+            q4.operator_backend_from_dispatch_provenance(
+                payload, **{**dispatch_kwargs, **(dk or {})}
+            ),
+            q4.operator_backend_from_operator_readback(
+                make_readback({k: v for k, v in payload.items() if k != "requested_backend"}),
+                **{**readback_kwargs, **(rk or {})},
+            ),
+        )
+
+    qsa_key = "qsa.attention.decode@phase=decode"
+    qsa_base = fixture_prov.operators[qsa_key]
+    qsa_payload = {
+        "requested_backend": "auto",
+        "actual_backend": qsa_base.actual_backend,
+        "platform": "cuda",
+        "fallback": False,
+        "attention_phase": "decode",
+        "capability": {
+            "backend_id": qsa_base.actual_backend,
+            "implementation_kind": "production",
+        },
+        "contract": {},
+    }
+    required_aux = _qsa_aux("qsa.attention.decode", include_generated=False)
+    qsa_common = dict(
+        role="qsa.attention.decode",
+        layer_scope="qsa_layers",
+        phase_scope="phase:decode",
+        platform="cuda",
+        kernel_id=qsa_base.kernel_id,
+        schedule_id=qsa_base.schedule_id,
+        accumulator_dtype="float32",
+        split_policy=_disabled_split(),
+        production_ready=True,
+        reference_only=False,
+        readback_domain="qwen4_qsa",
+        source_producer="qwen4_qsa_runtime",
+    )
+    qsa_dispatch = dict(provenance_source="megatron", auxiliary_evidence=required_aux, **qsa_common)
+    qsa_readback = dict(
+        requested_backend=qsa_base.actual_backend, auxiliary_evidence=required_aux, **qsa_common
+    )
+
+    def make_qsa_readback(prov):
+        return SimpleNamespace(
+            framework="vime",
+            target="training",
+            module="m",
+            case_id="c",
+            implementation="rl_kernel",
+            backend_id=qsa_base.actual_backend,
+            call_count=1,
+            execution_mode="eager",
+            provenance=prov,
+        )
+
+    # Mixed nested/dotted QSA descriptor encodings agree with raw detection and
+    # survive flattening/aux/serialization/aggregation unchanged.
+    mixed_descriptors = (
+        {
+            "semantic_instance": {"backend_id": "qwen4.qsa.attention"},
+            "semantic_instance.semantic_op": "attention",
+        },
+        {
+            "semantic_instance": {"semantic_op": "attention"},
+            "semantic_instance.backend_id": "qwen4.qsa.attention",
+        },
+        {
+            "semantic_instance.backend_id": "qwen4.qsa.attention",
+            "semantic_instance.semantic_op": "attention",
+        },
+        {
+            "semantic_instance": {
+                "backend_id": "qwen4.qsa.attention",
+                "semantic_op": "attention",
+            }
+        },
+    )
+    for extra in mixed_descriptors:
+        payload = {**qsa_payload, **extra}
+        assert not q4._detect_standard_attention(payload), extra
+        for record in (
+            q4.operator_backend_from_dispatch_provenance(payload, **qsa_dispatch),
+            q4.operator_backend_from_operator_readback(
+                make_qsa_readback({k: v for k, v in payload.items() if k != "requested_backend"}),
+                **qsa_readback,
+            ),
+        ):
+            verdict = q4.validate_qwen4_runtime_provenance(
+                _set_entry(fixture_prov, qsa_key, record.entry), allow_metadata_only=True
+            )
+            assert verdict.passed, (extra, verdict.issues)
+            serialized = q4.Qwen4RuntimeProvenance.from_json(
+                _set_entry(fixture_prov, qsa_key, record.entry).to_json()
+            )
+            serialized_verdict = q4.validate_qwen4_runtime_provenance(
+                serialized, allow_metadata_only=True
+            )
+            assert serialized_verdict.passed, serialized_verdict.issues
+
+    # Depth>=3 hashed descriptor field mixed with visible dotted sibling keeps
+    # the same QSA exemption across adapters and strict/aggregate validation.
+    deep_qsa_descriptor = {
+        "execution": {"operator": {"details": {"backend_id": "qwen4.qsa.attention"}}},
+        "execution.operator.details.semantic_op": "attention",
+    }
+    deep_payload = {**base_payload, **deep_qsa_descriptor}
+    assert not q4._detect_standard_attention(deep_payload)
+    for record in both_gemm(deep_payload):
+        verdict = strict_for(record.entry)
+        assert verdict.passed, verdict.issues
+        aggregate = q4.aggregate_role_readbacks(
+            "gemm", {"gemm": record.entry}, observed_phases=("decode",)
+        )
+        aggregate_verdict = strict_for(aggregate)
+        assert aggregate_verdict.passed, aggregate_verdict.issues
+
+    # Dotted numeric segments are never stripped during aux recognition: raw and
+    # aux paths compare the same relative normalized paths.
+    numeric_conflicts = (
+        ("provider.details.0.kernel_id", "kernel.other.v1", q4.OPERATOR_POLICY_MISMATCH),
+        (
+            "provider.details.0.requested_backend",
+            "rl_kernel",
+            q4.OPERATOR_POLICY_MISMATCH,
+        ),
+    )
+    for dotted_key, value, expected_code in numeric_conflicts:
+        payload = {**base_payload, dotted_key: value}
+        with pytest.raises(ValueError):
+            q4.operator_backend_from_dispatch_provenance(payload, **dispatch_kwargs)
+        with pytest.raises(ValueError):
+            q4.operator_backend_from_operator_readback(
+                make_readback({k: v for k, v in payload.items() if k != "requested_backend"}),
+                **readback_kwargs,
+            )
+        flat = rb.flatten_provenance({dotted_key: value}, source="megatron")
+        assert len(flat) == 1
+        aux_key, aux_value = next(iter(flat.items()))
+        bad_entry = replace(
+            base, auxiliary_evidence={**base.auxiliary_evidence, aux_key: aux_value}
+        )
+        verdict = strict_for(bad_entry)
+        assert expected_code in _codes(verdict), (aux_key, verdict.issues)
+        serialized = q4.Qwen4RuntimeProvenance.from_json(
+            _set_entry(fixture_prov, "gemm", bad_entry).to_json()
+        )
+        assert expected_code in _codes(
+            q4.validate_qwen4_runtime_provenance(serialized, allow_metadata_only=True)
+        )
+        with pytest.raises(ValueError, match=expected_code):
+            q4.aggregate_role_readbacks("gemm", {"gemm": bad_entry}, observed_phases=("decode",))
+
+    zero_index_payload = {
+        **base_payload,
+        "execution": {"0": {"kernel_id": "kernel.other.v1"}},
+    }
+    for record in both_gemm(zero_index_payload):
+        verdict = strict_for(record.entry)
+        assert verdict.passed, verdict.issues
+    zero_flat = rb.flatten_provenance(
+        {"execution": {"0": {"kernel_id": "kernel.other.v1"}}}, source="megatron"
+    )
+    zero_key, zero_value = next(iter(zero_flat.items()))
+    zero_entry = replace(base, auxiliary_evidence={**base.auxiliary_evidence, zero_key: zero_value})
+    assert strict_for(zero_entry).passed
+
+    # Only exact packed-sequence positions classify as direct actual_backend;
+    # nested component and unrelated provider sequences stay component scoped.
+    nested_sequence_payload = {
+        **base_payload,
+        "execution": {
+            "sequences": [
+                {
+                    "operator": {
+                        "actual_backend": base.actual_backend,
+                        "core": {"actual_backend": "rlkernel.other.v1"},
+                    }
+                }
+            ]
+        },
+    }
+    for record in both_gemm(nested_sequence_payload):
+        verdict = strict_for(record.entry)
+        assert verdict.passed, verdict.issues
+    nested_aux = replace(
+        base,
+        auxiliary_evidence={
+            **base.auxiliary_evidence,
+            "vllm.execution.sequences.0.operator.core.actual_backend": "rlkernel.other.v1",
+        },
+    )
+    assert strict_for(nested_aux).passed
+    provider_sequences_payload = {
+        **base_payload,
+        "provider": {"sequences": {"actual_backend": "rlkernel.other.v1"}},
+    }
+    for record in both_gemm(provider_sequences_payload):
+        verdict = strict_for(record.entry)
+        assert verdict.passed, verdict.issues
+    command_aux = replace(
+        base,
+        auxiliary_evidence={
+            **base.auxiliary_evidence,
+            "vllm.command.sequences.actual_backend": "rlkernel.other.v1",
+        },
+    )
+    assert strict_for(command_aux).passed
+    for bad_aux_key in (
+        "vllm.execution.sequences.0.actual_backend",
+        "vllm.execution.sequences.0.operator.actual_backend",
+    ):
+        bad = replace(
+            base,
+            auxiliary_evidence={**base.auxiliary_evidence, bad_aux_key: "rlkernel.other.v1"},
+        )
+        verdict = strict_for(bad)
+        assert q4.OPERATOR_POLICY_MISMATCH in _codes(verdict), (bad_aux_key, verdict.issues)
+
+    # Source prefixes do not affect QSA descriptor scope matching when raw base
+    # aux and caller auxiliary_evidence split the same descriptor.
+    split_prefix_payload = {
+        **qsa_payload,
+        "semantic_instance.backend_id": "qwen4.qsa.attention",
+    }
+    assert not q4._detect_standard_attention(split_prefix_payload)
+    for extra_aux in (
+        {"semantic_instance.semantic_op": "attention"},
+        {"megatron.semantic_instance.semantic_op": "attention"},
+    ):
+        for record in (
+            q4.operator_backend_from_dispatch_provenance(
+                split_prefix_payload,
+                **{
+                    **qsa_dispatch,
+                    "auxiliary_evidence": {**required_aux, **extra_aux},
+                },
+            ),
+            q4.operator_backend_from_operator_readback(
+                make_qsa_readback(
+                    {k: v for k, v in split_prefix_payload.items() if k != "requested_backend"}
+                ),
+                **{
+                    **qsa_readback,
+                    "auxiliary_evidence": {**required_aux, **extra_aux},
+                },
+            ),
+        ):
+            verdict = q4.validate_qwen4_runtime_provenance(
+                _set_entry(fixture_prov, qsa_key, record.entry), allow_metadata_only=True
+            )
+            assert verdict.passed, (extra_aux, verdict.issues)
