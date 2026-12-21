@@ -287,6 +287,8 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/moe/moe_swiglu_quant.cu")
             # P5-1 MXFP8 activation quantization (was JIT-only).
             cuda_sources.append("csrc/cuda/moe/mxfp8_act_quant.cu")
+            cuda_sources.append("csrc/cuda/moe/k31_mxfp4_dequant.cu")
+            cuda_sources.append("csrc/cuda/moe/k31_mxfp4_grouped_expert_gemm.cu")
             # Kimi-K3.1 unmerged all-linear & grouped routed-expert LoRA (RFC #924 item 25).
             cuda_sources.append("csrc/cuda/lora/k31_unmerged_lora.cu")
             # Kimi-K3.1 deterministic fixture synthesis & shard checksum (RFC #924 item 07).
@@ -310,8 +312,9 @@ def get_extensions():
                     "KERNEL_ALIGN_MOE_SM90=1 requires an SM90 (Hopper) build target, "
                     f"got compute capability {cc_major}.{cc_minor}"
                 )
-            if not enable_sm90 and not enable_moe_sm90:
-                # SM90 build emits 90a below; mixing plain compute_90 breaks TMA ptxas.
+            if not enable_sm90 and not enable_moe_sm90 and not os.getenv("TORCH_CUDA_ARCH_LIST"):
+                # Let BuildExtension honor an explicit TORCH_CUDA_ARCH_LIST.
+                # TMA builds set their architecture flags below.
                 nvcc_flags.append(
                     f"-gencode=arch=compute_{cc_major}{cc_minor},code=sm_{cc_major}{cc_minor}"
                 )
