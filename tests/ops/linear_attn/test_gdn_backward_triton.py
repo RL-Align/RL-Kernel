@@ -272,3 +272,27 @@ def test_gates_backward_reads_strided_parameter_vectors():
     assert not args[3].is_contiguous()
     got = gdn_gates_l2norm_backward_triton(*args, **kw)
     assert all(_csame(x, y) for x, y in zip(want, got))
+
+
+def test_backward_binding_rejects_a_repeated_slot():
+    x, weight, bias, state, cu, slots, dout, dnew = _conv_inputs([3, 2], [1, 4], torch.bfloat16)
+    repeated = slots.to(torch.int64).clone().fill_(1)
+    with pytest.raises(RuntimeError, match="unique"):
+        _C.gdn_conv_backward(
+            x, weight, bias, state, cu.to(DEV, torch.int32), repeated.to(DEV), dout, dnew, True
+        )
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
+def test_triton_backward_runs_on_the_device_of_its_inputs():
+    def run(args):
+        x, weight, bias, state, cu, slots, dout, dnew = args
+        return gdn_conv_backward_triton(
+            x, weight, state, cu, slots, dout, bias=bias, dnew_state=dnew
+        )
+
+    args = _conv_inputs([3, 2], [1, 4], torch.bfloat16)
+    want = run(args)
+    assert torch.cuda.current_device() == 0
+    got = run(tuple(t.to("cuda:1") for t in args))
+    assert all(_csame(a.cpu(), b.cpu()) for a, b in zip(got, want, strict=True))

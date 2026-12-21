@@ -253,7 +253,8 @@ if _TRITON_AVAILABLE:
             DT_BIAS + h, mask=mask, other=0.0
         ).to(tl.float32)
         big = x > 20.0
-        sp = tl.where(big, x, libdevice.log1p(tl.exp(tl.minimum(x, 20.0))))
+        # not tl.minimum: it would turn a NaN into 20 and hide it
+        sp = tl.where(big, x, libdevice.log1p(tl.exp(tl.where(big, 0.0, x))))
         sig = tl.math.div_rn(1.0, 1.0 + tl.exp(-x))
         neg_decay = -tl.exp(tl.load(A_LOG + h, mask=mask, other=0.0).to(tl.float32))
         dg = tl.load(DG + offs, mask=mask, other=0.0)
@@ -435,34 +436,35 @@ def gdn_conv_backward_triton(
     product = {torch.bfloat16: 1, torch.float16: 2}.get(promoted, 0)
     block = 256
     grid_c = triton.cdiv(dim, block)
-    if tokens:
-        start, length, slot = _token_maps(cu32, slots64, tokens)
-        dacc = torch.empty(tokens, dim, dtype=torch.float32, device=x.device)
-        _conv_dacc_kernel[(tokens, grid_c)](
-            x,
-            weight,
-            bias if bias is not None else weight,
-            state,
-            dout,
-            dacc,
-            start,
-            slot,
-            dim,
-            WIDTH=width,
-            HAS_BIAS=bias is not None,
-            SILU=activation is not None,
-            PRODUCT=product,
-            BLOCK=block,
-        )
-        _conv_dx_kernel[(tokens, grid_c)](
-            weight, dacc, dnew, dx, start, length, slot, dim, WIDTH=width, BLOCK=block
-        )
-        _conv_dstate_kernel[(slots64.numel(), grid_c)](
-            weight, dacc, dnew, dstate, cu32, slots64, dim, WIDTH=width, BLOCK=block
-        )
-        _conv_dweight_kernel[(grid_c,)](
-            x, state, dacc, dweight, dbias, start, slot, tokens, dim, WIDTH=width, BLOCK=block
-        )
+    with torch.get_device_module(x.device).device(x.device):  # not the caller's GPU
+        if tokens:
+            start, length, slot = _token_maps(cu32, slots64, tokens)
+            dacc = torch.empty(tokens, dim, dtype=torch.float32, device=x.device)
+            _conv_dacc_kernel[(tokens, grid_c)](
+                x,
+                weight,
+                bias if bias is not None else weight,
+                state,
+                dout,
+                dacc,
+                start,
+                slot,
+                dim,
+                WIDTH=width,
+                HAS_BIAS=bias is not None,
+                SILU=activation is not None,
+                PRODUCT=product,
+                BLOCK=block,
+            )
+            _conv_dx_kernel[(tokens, grid_c)](
+                weight, dacc, dnew, dx, start, length, slot, dim, WIDTH=width, BLOCK=block
+            )
+            _conv_dstate_kernel[(slots64.numel(), grid_c)](
+                weight, dacc, dnew, dstate, cu32, slots64, dim, WIDTH=width, BLOCK=block
+            )
+            _conv_dweight_kernel[(grid_c,)](
+                x, state, dacc, dweight, dbias, start, slot, tokens, dim, WIDTH=width, BLOCK=block
+            )
     return (
         dx,
         dweight.to(weight.dtype),
@@ -514,36 +516,37 @@ def gdn_gates_l2norm_backward_triton(
     ddt_rows = torch.empty(tokens, hv, **f32)
     dA_log = torch.zeros(hv, **f32)
     ddt_bias = torch.zeros(hv, **f32)
-    if tokens:
-        _l2_backward_kernel[(tokens * 2 * num_k_heads,)](
-            mixed_qkv,
-            dq,
-            dk,
-            dqkv,
-            num_k_heads,
-            head_dim,
-            mixed_qkv.shape[1],
-            float(scale),
-            use_qk_l2norm,
-        )
-        _gates_backward_kernel[(triton.cdiv(tokens * hv, 256),)](
-            a,
-            b,
-            A_log.contiguous(),  # read as plain [HV] vectors
-            dt_bias.contiguous(),
-            dg,
-            dbeta,
-            da,
-            db,
-            dA_rows,
-            ddt_rows,
-            tokens * hv,
-            hv,
-            BLOCK=256,
-        )
-        heads_grid = (triton.cdiv(hv, 64),)  # one program per 64 value heads
-        _fold_tokens_kernel[heads_grid](dA_rows, dA_log, tokens, hv, BLOCK=64)
-        _fold_tokens_kernel[heads_grid](ddt_rows, ddt_bias, tokens, hv, BLOCK=64)
+    with torch.get_device_module(mixed_qkv.device).device(mixed_qkv.device):  # not the caller's GPU
+        if tokens:
+            _l2_backward_kernel[(tokens * 2 * num_k_heads,)](
+                mixed_qkv,
+                dq,
+                dk,
+                dqkv,
+                num_k_heads,
+                head_dim,
+                mixed_qkv.shape[1],
+                float(scale),
+                use_qk_l2norm,
+            )
+            _gates_backward_kernel[(triton.cdiv(tokens * hv, 256),)](
+                a,
+                b,
+                A_log.contiguous(),  # read as plain [HV] vectors
+                dt_bias.contiguous(),
+                dg,
+                dbeta,
+                da,
+                db,
+                dA_rows,
+                ddt_rows,
+                tokens * hv,
+                hv,
+                BLOCK=256,
+            )
+            heads_grid = (triton.cdiv(hv, 64),)  # one program per 64 value heads
+            _fold_tokens_kernel[heads_grid](dA_rows, dA_log, tokens, hv, BLOCK=64)
+            _fold_tokens_kernel[heads_grid](ddt_rows, ddt_bias, tokens, hv, BLOCK=64)
     return dqkv, da, db, dA_log.to(A_log.dtype), ddt_bias.to(dt_bias.dtype)
 
 
@@ -591,37 +594,38 @@ def gdn_recurrence_backward_triton(
     dk_part = torch.empty(nv, tokens, hv, dim, **f32)
     dg_part = torch.empty(nv, tokens, hv, **f32)
     db_part = torch.empty(nv, tokens, hv, **f32)
-    if tokens and slots64.numel():
-        scr_s = torch.empty(slots64.numel() * hv * nv * interval * block * dim, **f32)
-        scr_a = torch.empty(slots64.numel() * hv * nv * interval * block, **f32)
-        _recurrence_bwd_kernel[(nv, hv, slots64.numel())](
-            q,
-            k,
-            v,
-            g,
-            beta,
-            dout,
-            ckpt.states,
-            dnew,
-            cu32,
-            slots64,
-            scr_s,
-            scr_a,
-            dq_part,
-            dk_part,
-            dv,
-            dg_part,
-            db_part,
-            dstate,
-            tokens,
-            ckpt.states.shape[1],
-            INTERVAL=interval,
-            NV=nv,
-            HEADS=heads,
-            HV=hv,
-            DIM=dim,
-            BV=block,
-        )
+    with torch.get_device_module(q.device).device(q.device):  # not the caller's GPU
+        if tokens and slots64.numel():
+            scr_s = torch.empty(slots64.numel() * hv * nv * interval * block * dim, **f32)
+            scr_a = torch.empty(slots64.numel() * hv * nv * interval * block, **f32)
+            _recurrence_bwd_kernel[(nv, hv, slots64.numel())](
+                q,
+                k,
+                v,
+                g,
+                beta,
+                dout,
+                ckpt.states,
+                dnew,
+                cu32,
+                slots64,
+                scr_s,
+                scr_a,
+                dq_part,
+                dk_part,
+                dv,
+                dg_part,
+                db_part,
+                dstate,
+                tokens,
+                ckpt.states.shape[1],
+                INTERVAL=interval,
+                NV=nv,
+                HEADS=heads,
+                HV=hv,
+                DIM=dim,
+                BV=block,
+            )
 
     def fold_blocks(x: torch.Tensor) -> torch.Tensor:
         total = x[0]

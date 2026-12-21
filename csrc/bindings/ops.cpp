@@ -513,6 +513,9 @@ static int64_t gdn_check_packing(const torch::Tensor& cu_seqlens, const torch::T
   if (slots.size(0) > 0) {
     TORCH_CHECK(slots.min().item<int64_t>() >= 0 && slots.max().item<int64_t>() < bank,
                 "slots must be inside the state bank");
+    // two sequences on one slot would race on its new state
+    const auto unique = std::get<0>(at::_unique(slots, /*sorted=*/false));
+    TORCH_CHECK(unique.size(0) == slots.size(0), "slots must be unique");
   }
   return max_len;
 }
