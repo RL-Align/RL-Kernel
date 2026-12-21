@@ -33,6 +33,7 @@ compared against SM90, never against SM100).
 from __future__ import annotations
 
 import os
+import pathlib
 import sys
 
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
@@ -720,6 +721,7 @@ def main() -> int:
     import json
 
     if a.out:
+        pathlib.Path(a.out).parent.mkdir(parents=True, exist_ok=True)
         with open(a.out, "w", encoding="utf-8") as f:
             json.dump(report, f, indent=2)
     print(f"{gate.name}: gated {report['gated_pass']}/{report['gated']} pass={report['pass']}")
