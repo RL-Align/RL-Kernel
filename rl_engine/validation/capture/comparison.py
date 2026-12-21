@@ -133,6 +133,22 @@ def _model_identity_errors(rollout: CaptureManifest, train: CaptureManifest) -> 
     return errors
 
 
+def _static_coordinate_errors(
+    rollout_spec: TensorSpec,
+    train_spec: TensorSpec,
+) -> list[str]:
+    errors = []
+    for field_name in ("layer", "token", "expert", "slot"):
+        rollout_value = getattr(rollout_spec, field_name)
+        train_value = getattr(train_spec, field_name)
+        if rollout_value != train_value:
+            errors.append(
+                f"{field_name} mismatch for tensor {rollout_spec.name!r}: "
+                f"rollout={rollout_value!r}, train={train_value!r}"
+            )
+    return errors
+
+
 def _workload_identity_errors(rollout: CaptureManifest, train: CaptureManifest) -> list[str]:
     errors = []
     if rollout.workload.workload_id != train.workload.workload_id:
@@ -225,11 +241,17 @@ def _tensor_summary(tensor_spec: TensorSpec) -> dict[str, Any]:
     }
 
 
-def _token_key(workload: WorkloadIdentity, token: int) -> list[int]:
-    if 0 <= token < workload.active_token_count:
+def _token_key(workload: WorkloadIdentity, token: int | None) -> list[int]:
+    if token is not None and 0 <= token < workload.active_token_count:
         sample_id, position = workload.active_token_keys[token]
         return [sample_id, position]
     return [-1, -1]
+
+
+def _coordinate_sort_key(value: int | None) -> tuple[int, int]:
+    if value is None:
+        return (1, 0)
+    return (0, value)
 
 
 def _make_locator(
@@ -239,10 +261,10 @@ def _make_locator(
     flat_index: int,
 ) -> tuple[tuple[Any, ...], dict[str, Any]]:
     axis_coord = coord[0]
-    layer = rollout_spec.layer if rollout_spec.layer is not None else -1
-    token = rollout_spec.token if rollout_spec.token is not None else -1
-    expert = rollout_spec.expert if rollout_spec.expert is not None else -1
-    slot = rollout_spec.slot if rollout_spec.slot is not None else -1
+    layer = rollout_spec.layer
+    token = rollout_spec.token
+    expert = rollout_spec.expert
+    slot = rollout_spec.slot
     if rollout_spec.axis is Axis.LAYER:
         layer = axis_coord
     elif rollout_spec.axis is Axis.TOKEN:
@@ -266,10 +288,10 @@ def _make_locator(
         "flat_index": flat_index,
     }
     key = (
-        layer,
-        token,
-        expert,
-        slot,
+        _coordinate_sort_key(layer),
+        _coordinate_sort_key(token),
+        _coordinate_sort_key(expert),
+        _coordinate_sort_key(slot),
         rank_rollout,
         rank_train,
         rollout_spec.name,
@@ -288,39 +310,34 @@ def _first_mismatch_for_tensor(
     rollout_operators: Mapping[str, OperatorProvenance],
     train_operators: Mapping[str, OperatorProvenance],
 ) -> tuple[int, tuple[Any, ...] | None, dict[str, Any] | None]:
-    mask = raw_bit_mismatch_mask(rollout_tensor, train_tensor)
-    mismatch_count = int(mask.sum().item())
+    rollout_bits = raw_bit_view(rollout_tensor)
+    train_bits = raw_bit_view(train_tensor)
+    flat_mask = rollout_bits != train_bits
+    mismatch_count = int(flat_mask.sum().item())
     if mismatch_count == 0:
         return 0, None, None
-    flat_mask = mask.reshape(-1)
-    flat_indices = torch.nonzero(flat_mask, as_tuple=False).reshape(-1).tolist()
-    rollout_bits = raw_bit_view(rollout_tensor).reshape(-1)
-    train_bits = raw_bit_view(train_tensor).reshape(-1)
-    best_key: tuple[Any, ...] | None = None
-    best_candidate: dict[str, Any] | None = None
-    for raw_index in flat_indices:
-        flat_index = int(raw_index)
-        coord = _unravel_index(flat_index, rollout_spec.shape)
-        key, locator = _make_locator(rollout_spec, train_spec, coord, flat_index)
-        if best_key is not None and key >= best_key:
-            continue
-        rollout_raw = int(rollout_bits[flat_index].item())
-        train_raw = int(train_bits[flat_index].item())
-        best_key = key
-        best_candidate = {
-            "locator": locator,
-            "token_key": _token_key(rollout_workload, locator["token"]),
-            "logical_index": flat_index,
-            "lhs_bits": _format_bits(train_raw, train_tensor.dtype),
-            "rhs_bits": _format_bits(rollout_raw, rollout_tensor.dtype),
-            "lhs_dtype": train_spec.dtype,
-            "rhs_dtype": rollout_spec.dtype,
-            "rollout_provenance": _resolved_operator_provenance(
-                rollout_operators[rollout_spec.operator]
-            ),
-            "train_provenance": _resolved_operator_provenance(train_operators[train_spec.operator]),
-        }
-    return mismatch_count, best_key, best_candidate
+    # Within one tensor, static coordinates are fixed, coord[0] advances
+    # monotonically with flat_index, and owner ranks are fixed per coord[0]
+    # (constant for replicated tensors), so the first flat mismatch is optimal.
+    flat_index = int(flat_mask.view(torch.uint8).argmax().item())
+    coord = _unravel_index(flat_index, rollout_spec.shape)
+    key, locator = _make_locator(rollout_spec, train_spec, coord, flat_index)
+    rollout_raw = int(rollout_bits[flat_index].item())
+    train_raw = int(train_bits[flat_index].item())
+    candidate = {
+        "locator": locator,
+        "token_key": _token_key(rollout_workload, locator["token"]),
+        "logical_index": flat_index,
+        "lhs_bits": _format_bits(train_raw, train_tensor.dtype),
+        "rhs_bits": _format_bits(rollout_raw, rollout_tensor.dtype),
+        "lhs_dtype": train_spec.dtype,
+        "rhs_dtype": rollout_spec.dtype,
+        "rollout_provenance": _resolved_operator_provenance(
+            rollout_operators[rollout_spec.operator]
+        ),
+        "train_provenance": _resolved_operator_provenance(train_operators[train_spec.operator]),
+    }
+    return mismatch_count, key, candidate
 
 
 def compare_captures(rollout_dir: str | Path, train_dir: str | Path) -> dict[str, Any]:
@@ -428,6 +445,10 @@ def compare_captures(rollout_dir: str | Path, train_dir: str | Path) -> dict[str
                 f"axis mismatch for tensor {name!r}: "
                 f"rollout={rollout_spec.axis.value!r}, train={train_spec.axis.value!r}"
             )
+            continue
+        coordinate_errors = _static_coordinate_errors(rollout_spec, train_spec)
+        if coordinate_errors:
+            artifact_errors.extend(coordinate_errors)
             continue
         if rollout_spec.state_kind is not train_spec.state_kind:
             artifact_errors.append(

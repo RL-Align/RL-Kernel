@@ -15,7 +15,9 @@ import torch
 from rl_engine.runtime.plan import Implementation
 from rl_engine.runtime.semantic_registry import OperatorInstanceProvenance
 from rl_engine.validation.capture import (
+    CAPTURE_COMPARE_SCHEMA_VERSION,
     CAPTURE_MANIFEST_SCHEMA_VERSION,
+    CAPTURE_VALIDATE_SCHEMA_VERSION,
     SYNTHETIC_DISCLAIMER,
     Axis,
     CaptureManifest,
@@ -141,6 +143,7 @@ def test_validate_cli_valid_and_invalid(tmp_path: Path) -> None:
     result = _run("validate", str(rollout_dir))
     assert result.returncode == 0
     payload = _parse_strict_stdout(result.stdout)
+    assert payload["schema_version"] == CAPTURE_VALIDATE_SCHEMA_VERSION
     assert payload["status"] == "valid"
     assert payload["valid"] is True
     assert payload["capture_id"] == "rollout-cli"
@@ -303,6 +306,7 @@ def test_compare_cli_argparse_and_pre_report_errors_are_strict_json(tmp_path: Pa
     result = _run("compare", "--rollout", str(valid_rollout))
     assert result.returncode == 2
     payload = _parse_strict_stdout(result.stdout)
+    assert payload["schema_version"] == CAPTURE_COMPARE_SCHEMA_VERSION
     assert payload["status"] == "invalid"
     assert payload["error_type"]
     assert payload["error"]
@@ -344,3 +348,15 @@ def test_compare_cli_argparse_and_pre_report_errors_are_strict_json(tmp_path: Pa
     assert payload["status"] == "invalid"
     assert "FileNotFoundError" in payload["error_type"]
     assert payload["disclaimer"] == SYNTHETIC_DISCLAIMER
+
+
+def test_validate_cli_argparse_error_uses_validate_schema_version() -> None:
+    result = _run("validate")
+    assert result.returncode == 2
+    payload = _parse_strict_stdout(result.stdout)
+    assert payload["schema_version"] == CAPTURE_VALIDATE_SCHEMA_VERSION
+    assert payload["status"] == "invalid"
+    assert payload["error_type"]
+    assert payload["error"]
+    assert payload["disclaimer"] == SYNTHETIC_DISCLAIMER
+    assert result.stderr.strip()

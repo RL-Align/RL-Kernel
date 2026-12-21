@@ -72,19 +72,19 @@ def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in pairs:
         if key in result:
-            raise ValueError(f"duplicate JSON key {key!r}")
+            raise CaptureArtifactError(f"duplicate JSON key {key!r}")
         result[key] = value
     return result
 
 
 def _reject_json_constant(value: str) -> Any:
-    raise ValueError(f"non-finite JSON constant {value!r} is forbidden")
+    raise CaptureArtifactError(f"non-finite JSON constant {value!r} is forbidden")
 
 
 def _parse_finite_float(value: str) -> float:
     result = float(value)
     if not math.isfinite(result):
-        raise ValueError(f"non-finite JSON number {value!r} is forbidden")
+        raise CaptureArtifactError(f"non-finite JSON number {value!r} is forbidden")
     return result
 
 

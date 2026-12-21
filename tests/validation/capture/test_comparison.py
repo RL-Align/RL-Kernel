@@ -351,6 +351,39 @@ def test_high_level_negative_zero_mismatch(tmp_path: Path) -> None:
     assert report["disclaimer"] == SYNTHETIC_DISCLAIMER
 
 
+@pytest.mark.parametrize(
+    ("dtype_name", "torch_dtype"),
+    [
+        ("bfloat16", torch.bfloat16),
+        ("float16", torch.float16),
+    ],
+)
+def test_high_level_bf16_fp16_one_ulp_negative_bits(
+    tmp_path: Path,
+    dtype_name: str,
+    torch_dtype: torch.dtype,
+) -> None:
+    rollout_tensor = torch.ones((2, 2), dtype=torch_dtype)
+    train_tensor = rollout_tensor.clone()
+    rollout_tensor.view(torch.int16)[0, 0] = -32767  # 0x8001
+    train_tensor.view(torch.int16)[0, 0] = -32768  # 0x8000 (-0.0)
+    report = _pair(
+        tmp_path,
+        _manifest(dtype=dtype_name),
+        _train_manifest(dtype=dtype_name),
+        {"t0": rollout_tensor},
+        {"t0": train_tensor},
+    )
+    assert report["status"] == "mismatch"
+    assert report["passed"] is False
+    assert report["mismatch_count"] == 1
+    assert report["locator"]["flat_index"] == 0
+    assert report["lhs_bits"] == "0x8000"
+    assert report["rhs_bits"] == "0x8001"
+    assert report["lhs_dtype"] == dtype_name
+    assert report["rhs_dtype"] == dtype_name
+
+
 def test_high_level_rejects_nan_and_inf_including_equal_nan_bits(tmp_path: Path) -> None:
     nan_tensor = torch.tensor([[0x7FC00001, 1.0], [2.0, 3.0]], dtype=torch.int32).view(
         torch.float32
@@ -408,7 +441,7 @@ def test_high_level_rejects_shape_axis_and_state_kind_mismatches(tmp_path: Path)
     report = _pair(
         tmp_path / "axis",
         _manifest(shape=(2, 2), axis=Axis.TOKEN),
-        _train_manifest(shape=(2, 2), axis=Axis.LAYER),
+        _train_manifest(shape=(2, 2), axis=Axis.LAYER, layer=None),
         {"t0": torch.ones((2, 2), dtype=torch.float32)},
         {"t0": torch.ones((2, 2), dtype=torch.float32)},
     )
@@ -424,6 +457,43 @@ def test_high_level_rejects_shape_axis_and_state_kind_mismatches(tmp_path: Path)
     )
     assert report["status"] == "invalid"
     assert any("state_kind mismatch" in error for error in report["artifact_errors"])
+
+
+@pytest.mark.parametrize(
+    ("field_name", "rollout_kwargs", "train_kwargs"),
+    [
+        ("layer", {"layer": 0}, {"layer": 1}),
+        (
+            "token",
+            {"axis": Axis.LAYER, "layer": None, "token": 0},
+            {"axis": Axis.LAYER, "layer": None, "token": 1},
+        ),
+        ("expert", {"expert": 0}, {"expert": 1}),
+        ("slot", {"slot": 0}, {"slot": 1}),
+    ],
+)
+def test_high_level_rejects_cross_side_static_coordinate_mismatch(
+    tmp_path: Path,
+    field_name: str,
+    rollout_kwargs: dict[str, object],
+    train_kwargs: dict[str, object],
+) -> None:
+    tensor = torch.ones((2, 2), dtype=torch.float32)
+    report = _pair(
+        tmp_path,
+        _manifest(**rollout_kwargs),
+        _train_manifest(**train_kwargs),
+        {"t0": tensor},
+        {"t0": tensor.clone()},
+    )
+    assert report["status"] == "invalid"
+    assert report["passed"] is False
+    expected_error = (
+        f"{field_name} mismatch for tensor 't0': "
+        f"rollout={rollout_kwargs[field_name]!r}, train={train_kwargs[field_name]!r}"
+    )
+    assert expected_error in report["artifact_errors"]
+    assert report["locator"] is None
 
 
 def test_high_level_rejects_unsupported_float8_payload(tmp_path: Path) -> None:
@@ -444,8 +514,22 @@ def test_high_level_rejects_unsupported_float8_payload(tmp_path: Path) -> None:
 def test_first_mismatch_tie_break_across_named_axes(tmp_path: Path) -> None:
     active_keys = ((10, 3), (20, 5))
     for axis in (Axis.LAYER, Axis.TOKEN, Axis.EXPERT, Axis.SLOT):
-        z_spec = _spec(f"z_{axis.value}", shape=(2, 1), axis=axis, slot=1)
-        a_spec = _spec(f"a_{axis.value}", shape=(2, 1), axis=axis, slot=1)
+        static_layer = None if axis is Axis.LAYER else 0
+        static_slot = None if axis is Axis.SLOT else 1
+        z_spec = _spec(
+            f"z_{axis.value}",
+            shape=(2, 1),
+            axis=axis,
+            layer=static_layer,
+            slot=static_slot,
+        )
+        a_spec = _spec(
+            f"a_{axis.value}",
+            shape=(2, 1),
+            axis=axis,
+            layer=static_layer,
+            slot=static_slot,
+        )
         rollout_z = torch.ones((2, 1), dtype=torch.float32)
         train_z = rollout_z.clone()
         train_z[0, 0] = 2.0
@@ -534,6 +618,67 @@ def test_first_mismatch_tie_break_remaining_coords_and_flat_index(tmp_path: Path
     assert report["locator"]["remaining_axis_coords"] == [0]
     assert report["locator"]["flat_index"] == 0
     assert report["mismatch_count"] == 2
+
+
+@pytest.mark.parametrize(
+    ("post_backbone_name", "state_kind"),
+    [
+        ("logits", StateKind.LOGITS),
+        ("policy_logprob", StateKind.POLICY_LOGPROB),
+    ],
+)
+def test_first_mismatch_concrete_layer_sorts_before_missing_layer(
+    tmp_path: Path,
+    post_backbone_name: str,
+    state_kind: StateKind,
+) -> None:
+    layer0_spec = _spec(
+        "layer0_activation",
+        shape=(2, 2),
+        axis=Axis.TOKEN,
+        layer=0,
+        slot=None,
+    )
+    post_backbone_spec = _spec(
+        post_backbone_name,
+        shape=(2, 2),
+        axis=Axis.TOKEN,
+        state_kind=state_kind,
+        layer=None,
+        slot=None,
+    )
+    rollout_layer0 = torch.ones((2, 2), dtype=torch.float32)
+    train_layer0 = rollout_layer0.clone()
+    train_layer0[1, 1] = 2.0
+    rollout_post = torch.ones((2, 2), dtype=torch.float32)
+    train_post = rollout_post.clone()
+    train_post[0, 0] = 3.0
+    report = _pair(
+        tmp_path / "both",
+        _manifest(tensors=(layer0_spec, post_backbone_spec)),
+        _train_manifest(tensors=(layer0_spec, post_backbone_spec)),
+        {"layer0_activation": rollout_layer0, post_backbone_name: rollout_post},
+        {"layer0_activation": train_layer0, post_backbone_name: train_post},
+    )
+    assert report["status"] == "mismatch"
+    assert report["mismatch_count"] == 2
+    assert report["locator"]["tensor_name"] == "layer0_activation"
+    assert report["locator"]["layer"] == 0
+    assert report["locator"]["slot"] is None
+
+    report = _pair(
+        tmp_path / "post-only",
+        _manifest(tensors=(layer0_spec, post_backbone_spec)),
+        _train_manifest(tensors=(layer0_spec, post_backbone_spec)),
+        {"layer0_activation": rollout_layer0, post_backbone_name: rollout_post},
+        {"layer0_activation": rollout_layer0.clone(), post_backbone_name: train_post},
+    )
+    assert report["status"] == "mismatch"
+    assert report["locator"]["tensor_name"] == post_backbone_name
+    assert report["locator"]["layer"] is None
+    assert report["locator"]["token"] == 0
+    assert report["locator"]["expert"] is None
+    assert report["locator"]["slot"] is None
 
 
 def test_declared_fallback_visible_and_comparison_roles_populated(tmp_path: Path) -> None:

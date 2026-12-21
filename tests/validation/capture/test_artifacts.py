@@ -223,9 +223,13 @@ def test_strict_json_rejects_nan_and_duplicate_keys(tmp_path: Path) -> None:
         strict_json_dumps({"value": float("nan")})
     with pytest.raises(ValueError):
         strict_json_dumps({"value": float("inf")})
-    with pytest.raises(ValueError):
+    with pytest.raises(CaptureArtifactError):
         strict_json_loads('{"a": NaN}')
-    with pytest.raises(ValueError):
+    with pytest.raises(CaptureArtifactError):
+        strict_json_loads('{"a": Infinity}')
+    with pytest.raises(CaptureArtifactError):
+        strict_json_loads('{"a": 1e999}')
+    with pytest.raises(CaptureArtifactError):
         strict_json_loads('{"a": 1, "a": 2}')
     path = tmp_path / "strict.json"
     write_strict_json(path, {"b": 1, "a": 2})
@@ -584,15 +588,38 @@ def test_unpadded_active_token_key_enforcement() -> None:
             shape=(2, 3),
             axis=Axis.LAYER,
             active_token_keys=((0, 0), (0, 1)),
+            layer=None,
             token=2,
         )
     valid = _manifest(
         shape=(2, 3),
         axis=Axis.LAYER,
         active_token_keys=((0, 0), (0, 1)),
+        layer=None,
         token=1,
     )
     assert valid.tensors[0].token == 1
+
+
+@pytest.mark.parametrize(
+    ("axis", "field_name"),
+    [
+        (Axis.LAYER, "layer"),
+        (Axis.TOKEN, "token"),
+        (Axis.EXPERT, "expert"),
+        (Axis.SLOT, "slot"),
+    ],
+)
+def test_static_coordinate_for_active_axis_rejected(axis: Axis, field_name: str) -> None:
+    coordinates: dict[str, int | None] = {
+        "layer": None,
+        "token": None,
+        "expert": None,
+        "slot": None,
+    }
+    coordinates[field_name] = 0
+    with pytest.raises(CaptureSchemaError, match=rf"tensor\.{field_name} must be null"):
+        _manifest(axis=axis, **coordinates)
 
 
 def test_anti_copy_guard_rejects_shared_identity_and_paths(tmp_path: Path) -> None:

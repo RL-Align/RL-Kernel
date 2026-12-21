@@ -540,6 +540,11 @@ class TensorSpec(CaptureModel):
                     getattr(self, field_name), f"tensor.{field_name}"
                 ),
             )
+        if getattr(self, self.axis.value) is not None:
+            raise CaptureSchemaError(
+                f"tensor.{self.axis.value} must be null because tensor.axis is "
+                f"{self.axis.value!r}"
+            )
         raw_shards = _parse_sequence(self.shards, "tensor.shards")
         if not raw_shards:
             raise CaptureSchemaError("tensor.shards must not be empty")
@@ -740,7 +745,7 @@ class CaptureManifest(CaptureModel):
                     raise CaptureSchemaError(
                         f"tensor {tensor.name!r} token axis must match unpadded active token keys"
                     )
-            elif tensor.token is not None and tensor.token >= token_key_count:
+            if tensor.token is not None and tensor.token >= token_key_count:
                 raise CaptureSchemaError(
                     f"tensor {tensor.name!r} token coordinate is outside active token keys"
                 )

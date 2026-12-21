@@ -10,7 +10,11 @@ import sys
 from pathlib import Path
 from typing import Any, NoReturn, Sequence
 
-from rl_engine.validation.capture.artifacts import strict_json_dumps, validate_capture_dir
+from rl_engine.validation.capture.artifacts import (
+    strict_json_dumps,
+    validate_capture_dir,
+    write_strict_json,
+)
 from rl_engine.validation.capture.comparison import compare_captures
 from rl_engine.validation.capture.schema import (
     CAPTURE_COMPARE_SCHEMA_VERSION,
@@ -61,13 +65,11 @@ def _error_payload(schema_version: str, exc: BaseException) -> dict[str, Any]:
 
 
 def _emit(payload: dict[str, Any], output: Path | None) -> None:
-    text = strict_json_dumps(payload) + "\n"
     if output is None:
-        sys.stdout.write(text)
+        sys.stdout.write(strict_json_dumps(payload) + "\n")
         sys.stdout.flush()
         return
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(text, encoding="utf-8")
+    write_strict_json(output, payload)
 
 
 def _validate_command(args: argparse.Namespace) -> int:
@@ -158,10 +160,16 @@ def _compare_command(args: argparse.Namespace) -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
     try:
-        args = build_parser().parse_args(argv)
+        args = build_parser().parse_args(raw_argv)
     except _CaptureArgumentError as exc:
-        payload = _error_payload(CAPTURE_COMPARE_SCHEMA_VERSION, exc)
+        schema_version = (
+            CAPTURE_VALIDATE_SCHEMA_VERSION
+            if raw_argv[:1] == ["validate"]
+            else CAPTURE_COMPARE_SCHEMA_VERSION
+        )
+        payload = _error_payload(schema_version, exc)
         try:
             _emit(payload, None)
         except Exception:  # pragma: no cover - stdout is normally writable
