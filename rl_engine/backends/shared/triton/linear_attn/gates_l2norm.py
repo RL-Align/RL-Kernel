@@ -123,7 +123,8 @@ def gdn_gates_l2norm_triton(
             float(scale),
             use_qk_l2norm,
         )
+        # the kernel reads A_log / dt_bias as plain [HV] vectors
         _gates_kernel[(triton.cdiv(tokens * hv, 256),)](
-            a, b, A_log, dt_bias, g, beta, tokens * hv, hv, BLOCK=256
+            a, b, A_log.contiguous(), dt_bias.contiguous(), g, beta, tokens * hv, hv, BLOCK=256
         )
     return q, k, g, beta
