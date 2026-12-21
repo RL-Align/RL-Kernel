@@ -1593,8 +1593,11 @@ def extract_actual_backend(provenance: Mapping[str, Any], *, role: str) -> tuple
         if raw is None:
             continue
         if isinstance(raw, str):
-            if raw.strip():
-                scalar_evidence.setdefault(entry_path, []).append(raw)
+            if not raw.strip():
+                raise ValueError(
+                    f"invalid scalar backend at {scalar_labels[entry_path]}: {raw!r}"
+                )
+            scalar_evidence.setdefault(entry_path, []).append(raw)
             continue
         if isinstance(raw, Mapping):
             # A mapping under execution.operator is expected; ignore it here.

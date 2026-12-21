@@ -5682,9 +5682,9 @@ def _canonical_aux_alias_value(segments: tuple[str, ...], value: str) -> Any:
     if tail == "actual_split_boundaries":
         try:
             parsed = json.loads(value)
+            return ("json", canonical_json(parsed))
         except (TypeError, ValueError):
             return ("raw", value)
-        return ("json", canonical_json(parsed))
     return value
 
 

@@ -9519,6 +9519,30 @@ def test_review6_p1_2_high_priority_backend_masks_scalar_alias_conflict(fixture_
             with pytest.raises(ValueError, match="conflicting scalar actual backend"):
                 rb.extract_actual_backend(payload, role="gemm")
 
+    # Blank/whitespace scalar alias evidence is rejected consistently regardless
+    # of higher-priority direct backend or dotted-key hashing.
+    for blank in ("", "   "):
+        for meta_key in ("meta", "meta.note"):
+            meta_value = {"note": 1} if meta_key == "meta" else 1
+            payload = {
+                **base_payload,
+                "actual_backend": base.actual_backend,
+                "execution": {
+                    "operator": blank,
+                    "Operator": base.actual_backend,
+                    meta_key: meta_value,
+                },
+            }
+            with pytest.raises(ValueError, match="invalid scalar backend"):
+                q4.operator_backend_from_dispatch_provenance(payload, **dispatch_kwargs)
+            with pytest.raises(ValueError, match="invalid scalar backend"):
+                q4.operator_backend_from_operator_readback(
+                    make_readback({k: v for k, v in payload.items() if k != "requested_backend"}),
+                    **readback_kwargs,
+                )
+            with pytest.raises(ValueError, match="invalid scalar backend"):
+                rb.extract_actual_backend(payload, role="gemm")
+
     # Matching scalar aliases remain accepted before/after flattening hashes the
     # execution mapping, and JSON roundtrip keeps the same positive verdict.
     for meta_key, meta_value in (
@@ -9984,6 +10008,46 @@ def test_review6_p2_equivalent_dtype_aliases_across_paths(fixture_catalog, fixtu
                 "gemm", {"gemm": conflict_entry}, observed_phases=("decode",)
             )
 
+    # Non-finite JSON in split boundary auxiliary evidence fails closed through
+    # the verdict/issue path instead of raising during alias canonicalization.
+    for malformed_boundaries in (
+        "[NaN, 8]",
+        "[Infinity, 8]",
+        "[-Infinity, 8]",
+        "[[0, 1e400]]",
+    ):
+        for aux_key in (
+            "vllm.split_kv.actual_split_boundaries",
+            "foo.actual_split_boundaries",
+        ):
+            malformed_entry = replace(
+                records[0].entry,
+                auxiliary_evidence={
+                    **records[0].entry.auxiliary_evidence,
+                    aux_key: malformed_boundaries,
+                },
+            )
+            verdict = q4.validate_qwen4_runtime_provenance(
+                _set_entry(fixture_prov, "gemm", malformed_entry), allow_metadata_only=True
+            )
+            assert not verdict.passed
+            assert q4.OPERATOR_SPLIT_MISMATCH in _codes(verdict), (
+                aux_key,
+                malformed_boundaries,
+                verdict.issues,
+            )
+            serialized = q4.Qwen4RuntimeProvenance.from_json(
+                _set_entry(fixture_prov, "gemm", malformed_entry).to_json()
+            )
+            serialized_verdict = q4.validate_qwen4_runtime_provenance(
+                serialized, allow_metadata_only=True
+            )
+            assert q4.OPERATOR_SPLIT_MISMATCH in _codes(serialized_verdict)
+            with pytest.raises(ValueError, match="OPERATOR_SPLIT_MISMATCH"):
+                q4.aggregate_role_readbacks(
+                    "gemm", {"gemm": malformed_entry}, observed_phases=("decode",)
+                )
+
     # Serialized disabled plan carrying only vllm-prefixed split evidence with
     # case aliases and equivalent dtype spellings validates on all paths.
     vllm_split_aux = {
@@ -10019,6 +10083,41 @@ def test_review6_p2_equivalent_dtype_aliases_across_paths(fixture_catalog, fixtu
     assert q4.validate_qwen4_runtime_provenance(
         _set_entry(fixture_prov, "gemm", aggregated), allow_metadata_only=True
     ).passed
+
+    # Multi-entry aggregation merges normalized aliases using canonical dtype
+    # values instead of raw strings.
+    callsite_entries = {
+        "hc.combine_norm@phase=decode@callsite=attention": _entry(
+            "hc.combine_norm",
+            layer_scope="all_layers",
+            phase_scope="phase:decode",
+            callsite_scope="callsite:attention",
+            auxiliary_evidence={
+                **_qsa_aux("hc.combine_norm", include_generated=False),
+                "vllm.accumulator_dtype": "float32",
+            },
+            catalog=fixture_catalog,
+        ),
+        "hc.combine_norm@phase=decode@callsite=moe": _entry(
+            "hc.combine_norm",
+            layer_scope="all_layers",
+            phase_scope="phase:decode",
+            callsite_scope="callsite:moe",
+            auxiliary_evidence={
+                **_qsa_aux("hc.combine_norm", include_generated=False),
+                "VLLM.ACCUMULATOR_DTYPE": "fp32",
+            },
+            catalog=fixture_catalog,
+        ),
+    }
+    merged_callsites = q4.aggregate_role_readbacks(
+        "hc.combine_norm", callsite_entries, observed_phases=("decode",)
+    )
+    merged_verdict = q4.validate_qwen4_runtime_provenance(
+        _set_entry(fixture_prov, "hc.combine_norm", merged_callsites),
+        allow_metadata_only=True,
+    )
+    assert merged_verdict.passed, merged_verdict.issues
 
     # Raw sibling aliases with equivalent dtype spellings remain accepted and
     # produce strict/JSON/aggregate-valid entries from both adapters.
