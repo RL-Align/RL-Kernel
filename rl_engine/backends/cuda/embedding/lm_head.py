@@ -38,9 +38,7 @@ def _probe_lm_head_kernel_runnable() -> None:
         _C.lm_head_sm90_forward(hidden, weight, None)
         torch.cuda.synchronize()
     except Exception as exc:  # e.g. cudaErrorNoKernelImageForDevice
-        raise RuntimeError(
-            f"lm_head_sm90 kernel is not runnable on this device: {exc}"
-        ) from exc
+        raise RuntimeError(f"lm_head_sm90 kernel is not runnable on this device: {exc}") from exc
 
 
 class _SM90LMHeadFunction(torch.autograd.Function):
@@ -117,7 +115,8 @@ class SM90LMHeadOp:
         if not _EXT_AVAILABLE or not hasattr(_C, "lm_head_sm90_forward"):
             raise RuntimeError(
                 "lm_head_sm90_forward is not compiled into the extension. "
-                "Rebuild the CUDA extension for the target arch (e.g. TORCH_CUDA_ARCH_LIST=12.0 on SM120)."
+                "Rebuild the CUDA extension for the target arch "
+                "(e.g. TORCH_CUDA_ARCH_LIST=12.0 on SM120)."
             )
         _probe_lm_head_kernel_runnable()
         logger.info("Successfully linked to precompiled _C.lm_head_sm90_forward kernel.")

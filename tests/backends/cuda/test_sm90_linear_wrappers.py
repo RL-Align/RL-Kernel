@@ -23,9 +23,7 @@ def _sm90_linear_available() -> bool:
 
 requires_sm90_linear = pytest.mark.skipif(
     not _sm90_linear_available(),
-    reason=(
-        "SM90/SM100/SM120 embedding/lm_head kernels require a Hopper/Blackwell-class GPU."
-    ),
+    reason=("SM90/SM100/SM120 embedding/lm_head kernels require a Hopper/Blackwell-class GPU."),
 )
 
 

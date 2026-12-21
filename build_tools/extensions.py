@@ -443,11 +443,7 @@ def get_extensions():
             # Its pybind is registered under KERNEL_ALIGN_WITH_EMBEDDING in
             # csrc/bindings/ops.cpp only when the source is actually compiled.
             emb_src = "csrc/cuda/embedding/embedding_lm_head_sm90.cu"
-            if (
-                os.path.exists(emb_src)
-                and cc_major in (9, 10, 12)
-                and emb_src not in cuda_sources
-            ):
+            if os.path.exists(emb_src) and cc_major in (9, 10, 12) and emb_src not in cuda_sources:
                 cuda_sources.append(emb_src)
             if emb_src in cuda_sources and "-DKERNEL_ALIGN_WITH_EMBEDDING" not in cxx_flags:
                 cxx_flags.append("-DKERNEL_ALIGN_WITH_EMBEDDING")

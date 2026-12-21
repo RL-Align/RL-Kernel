@@ -38,9 +38,7 @@ def _probe_embedding_kernel_runnable() -> None:
         _C.embedding_sm90_forward(ids, weight)
         torch.cuda.synchronize()
     except Exception as exc:  # e.g. cudaErrorNoKernelImageForDevice
-        raise RuntimeError(
-            f"embedding_sm90 kernel is not runnable on this device: {exc}"
-        ) from exc
+        raise RuntimeError(f"embedding_sm90 kernel is not runnable on this device: {exc}") from exc
 
 
 class _SM90EmbeddingFunction(torch.autograd.Function):
@@ -91,7 +89,8 @@ class SM90EmbeddingOp(torch.nn.Module):
         if not _EXT_AVAILABLE or not hasattr(_C, "embedding_sm90_forward"):
             raise RuntimeError(
                 "embedding_sm90_forward is not compiled into the extension. "
-                "Rebuild the CUDA extension for the target arch (e.g. TORCH_CUDA_ARCH_LIST=12.0 on SM120)."
+                "Rebuild the CUDA extension for the target arch "
+                "(e.g. TORCH_CUDA_ARCH_LIST=12.0 on SM120)."
             )
         _probe_embedding_kernel_runnable()
         logger.info("Successfully linked to precompiled _C.embedding_sm90_forward kernel.")
