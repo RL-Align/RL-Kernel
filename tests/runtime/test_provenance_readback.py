@@ -527,3 +527,69 @@ def test_default_topology_probe_distributed_failure_is_explicit(monkeypatch):
     monkeypatch.setattr(torch.distributed, "is_initialized", fail_probe)
     with pytest.raises(ValueError):
         rb._DefaultTopologyProbe()
+
+
+def test_review4_normalized_field_helpers_and_aliases():
+    assert rb.normalize_field_segments(" Dispatch.Attention_Phase ") == (
+        "dispatch",
+        "attention_phase",
+    )
+    assert rb.normalize_field_key("Vime.Execution.Mode") == "vime.execution.mode"
+    for key in (
+        "dispatch.attention_phase",
+        "Dispatch.Attention_Phase",
+        "DISPATCH.ATTENTION_PHASE",
+        "dispatch.pcp_cp_rank",
+        "Dispatch.PCP_CP_RANK",
+        "dispatch.actual_backend_source",
+        "Dispatch.Actual_Backend_Source",
+        "vime.request.ATTENTION_PHASE",
+        "vime.framework_layout",
+        "vime.Execution.MODE",
+    ):
+        assert rb.is_selector_dependent_aux_key(key), key
+    for key in ("operator_readback.execution_mode", "vime.request.mode_extra"):
+        assert not rb.is_selector_dependent_aux_key(key), key
+
+    matches = rb.collect_dotted_path_evidence(
+        {"Operator": {"Actual_Backend": "core.v1"}}, "operator.actual_backend"
+    )
+    assert matches == [("Operator.Actual_Backend", "core.v1")]
+    matches = rb.collect_dotted_path_evidence(
+        {"operator.actual_backend": "core.v1"}, "operator.actual_backend"
+    )
+    assert matches == [("operator.actual_backend", "core.v1")]
+    with pytest.raises(ValueError, match="malformed"):
+        rb.collect_dotted_path_evidence(
+            {"operator.actual_backend.note": "core.v1"}, "operator.actual_backend"
+        )
+
+    base = {
+        "actual_backend": "core.v1",
+        "execution": {
+            "sequences": [
+                {"operator": {"Actual_Backend": "core.v1"}},
+                {"operator.actual_backend": "core.v1"},
+                {"Actual_Backend": "core.v1"},
+            ]
+        },
+    }
+    assert rb.extract_actual_backend(base, role="gemm") == (
+        "core.v1",
+        "actual_backend",
+    )
+    for sequence in (
+        {"operator": {"Actual_Backend": "other.v1"}},
+        {"operator.actual_backend": "other.v1"},
+        {"Actual_Backend": "other.v1"},
+        {"operator": {"actual_backend": "core.v1", "Actual_Backend": "other.v1"}},
+        {"operator": {"actual_backend": "core.v1"}, "operator.actual_backend": "other.v1"},
+    ):
+        with pytest.raises(ValueError, match="backend|conflict"):
+            rb.extract_actual_backend(
+                {
+                    "actual_backend": "core.v1",
+                    "execution": {"sequences": [sequence]},
+                },
+                role="gemm",
+            )

@@ -5950,9 +5950,7 @@ def test_review39_review3_counterexamples(monkeypatch, fixture_catalog, fixture_
     def check_both_adapters_raise(payload, message, **overrides):
         dispatch_values = {**dispatch_kwargs, **overrides}
         readback_values = {**readback_kwargs, **overrides}
-        readback_prov = {
-            key: value for key, value in payload.items() if key != "requested_backend"
-        }
+        readback_prov = {key: value for key, value in payload.items() if key != "requested_backend"}
         with pytest.raises(ValueError, match=message):
             q4.operator_backend_from_dispatch_provenance(payload, **dispatch_values)
         with pytest.raises(ValueError, match=message):
@@ -6189,12 +6187,9 @@ def test_review39_review3_counterexamples(monkeypatch, fixture_catalog, fixture_
         {**base_payload, "topology": [{"world_size": 4, "rank": 3}]},
         {**base_payload, "execution": {"topology": [{"world_size": 4, "rank": 3}]}},
     ):
-        record = q4.operator_backend_from_dispatch_provenance(
-            topology_payload, **dispatch_kwargs
-        )
+        record = q4.operator_backend_from_dispatch_provenance(topology_payload, **dispatch_kwargs)
         assert any(
-            key.endswith(".topology.0.world_size")
-            for key in record.entry.auxiliary_evidence
+            key.endswith(".topology.0.world_size") for key in record.entry.auxiliary_evidence
         )
         verdict = q4.validate_qwen4_runtime_provenance(
             _set_entry(fixture_prov, record.operator_key, record.entry),
@@ -6203,9 +6198,7 @@ def test_review39_review3_counterexamples(monkeypatch, fixture_catalog, fixture_
         assert q4.TOPOLOGY_MEMBERSHIP in _codes(verdict)
         assert not verdict.passed
         readback_record = q4.operator_backend_from_operator_readback(
-            make_readback(
-                {k: v for k, v in topology_payload.items() if k != "requested_backend"}
-            ),
+            make_readback({k: v for k, v in topology_payload.items() if k != "requested_backend"}),
             **readback_kwargs,
         )
         verdict = q4.validate_qwen4_runtime_provenance(
@@ -6305,9 +6298,7 @@ def test_review39_review3_round1_counterexamples(monkeypatch, fixture_catalog, f
         )
 
     def both_raise(payload, message, **overrides):
-        readback_prov = {
-            key: value for key, value in payload.items() if key != "requested_backend"
-        }
+        readback_prov = {key: value for key, value in payload.items() if key != "requested_backend"}
         with pytest.raises(ValueError, match=message):
             q4.operator_backend_from_dispatch_provenance(
                 payload, **{**dispatch_kwargs, **overrides}
@@ -6394,9 +6385,7 @@ def test_review39_review3_round1_counterexamples(monkeypatch, fixture_catalog, f
         {key.upper(): value for key, value in active_plan.to_dict().items()},
     ):
         both_raise({**base_payload, **hidden_value}, "split")
-    uppercase_disabled = {
-        key.upper(): value for key, value in disabled_plan.to_dict().items()
-    }
+    uppercase_disabled = {key.upper(): value for key, value in disabled_plan.to_dict().items()}
     uppercase_record = q4.operator_backend_from_dispatch_provenance(
         {**base_payload, **uppercase_disabled}, **dispatch_kwargs
     )
@@ -6426,9 +6415,7 @@ def test_review39_review3_round1_counterexamples(monkeypatch, fixture_catalog, f
         "megatron.reference_only.value": "true",
     }
     verdict = q4.validate_qwen4_runtime_provenance(
-        _set_entry(
-            fixture_prov, "gemm", replace(base, auxiliary_evidence=nested_flag_aux)
-        ),
+        _set_entry(fixture_prov, "gemm", replace(base, auxiliary_evidence=nested_flag_aux)),
         allow_metadata_only=True,
     )
     assert q4.OPERATOR_POLICY_INVALID in _codes(verdict)
@@ -6589,9 +6576,7 @@ def test_review39_review3_round2_counterexamples(fixture_prov):
         )
 
     def both_raise(payload, message, **overrides):
-        readback_prov = {
-            key: value for key, value in payload.items() if key != "requested_backend"
-        }
+        readback_prov = {key: value for key, value in payload.items() if key != "requested_backend"}
         with pytest.raises(ValueError, match=message):
             q4.operator_backend_from_dispatch_provenance(
                 payload, **{**dispatch_kwargs, **overrides}
@@ -6710,9 +6695,7 @@ def test_review39_review3_round2_counterexamples(fixture_prov):
         "megatron.capability.implementation_kind.note": "reference",
     }
     verdict = q4.validate_qwen4_runtime_provenance(
-        _set_entry(
-            fixture_prov, "gemm", replace(base, auxiliary_evidence=malformed_kind_aux)
-        ),
+        _set_entry(fixture_prov, "gemm", replace(base, auxiliary_evidence=malformed_kind_aux)),
         allow_metadata_only=True,
     )
     assert q4.OPERATOR_POLICY_INVALID in _codes(verdict)
@@ -6794,3 +6777,616 @@ def test_review39_review3_round2_counterexamples(fixture_prov):
             allow_metadata_only=True,
         )
         assert q4.OPERATOR_SPLIT_MISMATCH in _codes(verdict), aux_key
+
+
+def test_review4_p1_1_split_numeric_evidence_and_boundary_digest(
+    monkeypatch, fixture_catalog, fixture_prov
+):
+    from rl_engine.contracts.operators.attention import (
+        DowncastPoint,
+        ReductionOrder,
+        SplitKVExecutionPlan,
+        SplitKVMode,
+    )
+
+    role = "qsa.attention.decode"
+    key = "qsa.attention.decode@phase=decode"
+    base = fixture_prov.operators[key]
+    active_plan = SplitKVExecutionPlan(
+        requested_mode=SplitKVMode.FIXED,
+        requested_split_size=2,
+        actual_mode=SplitKVMode.FIXED,
+        actual_split_size=2,
+        boundaries=((0, 2), (2, 4)),
+        merge_order=ReductionOrder.GLOBAL_BLOCK_INDEX,
+        downcast_at=DowncastPoint.FINAL_WRITE,
+        backend="rlkernel.qwen4.split.qsa.v1",
+        source="contract_exact",
+        fallback=False,
+    )
+    active_split = rb.SplitPolicyReadback(
+        split_kind="kv_tokens",
+        requested_mode="fixed",
+        requested_split_size=2,
+        actual_mode="fixed",
+        actual_split_size=2,
+        splits=2,
+        boundaries=((0, 2), (2, 4)),
+        total_units=4,
+        merge_order="global_block_index",
+        downcast_at="final_write",
+        source="contract_exact",
+        fallback=False,
+        fallback_reasons=(),
+    )
+    monkeypatch.setattr(
+        q4,
+        "QWEN4_QUALIFIED_SPLIT_PLAN_BACKENDS",
+        {"cuda": ("rlkernel.qwen4.split.qsa.v1",), "rocm": ()},
+    )
+    dispatch_kwargs = dict(
+        role=role,
+        layer_scope="qsa_layers",
+        phase_scope="phase:decode",
+        platform="cuda",
+        kernel_id=base.kernel_id,
+        schedule_id=base.schedule_id,
+        accumulator_dtype="float32",
+        split_policy=active_split,
+        provenance_source="registry",
+        readback_domain="qwen4_qsa",
+        source_producer="qwen4_qsa_runtime",
+        auxiliary_evidence=_qsa_aux(role, include_generated=False),
+    )
+    readback_kwargs = dict(
+        role=role,
+        layer_scope="qsa_layers",
+        phase_scope="phase:decode",
+        platform="cuda",
+        kernel_id=base.kernel_id,
+        schedule_id=base.schedule_id,
+        accumulator_dtype="float32",
+        split_policy=active_split,
+        requested_backend=base.actual_backend,
+        production_ready=True,
+        reference_only=False,
+        readback_domain="qwen4_qsa",
+        source_producer="qwen4_qsa_runtime",
+        auxiliary_evidence=_qsa_aux(role, include_generated=False),
+    )
+
+    def make_readback(prov):
+        return SimpleNamespace(
+            framework="vime",
+            target="training",
+            module="m",
+            case_id="c",
+            implementation="rl_kernel",
+            backend_id=base.actual_backend,
+            call_count=1,
+            execution_mode="eager",
+            provenance=prov,
+        )
+
+    base_payload = {
+        "requested_backend": "auto",
+        "actual_backend": base.actual_backend,
+        "platform": "cuda",
+        "fallback": False,
+        "attention_phase": "decode",
+        "capability": {
+            "backend_id": base.actual_backend,
+            "implementation_kind": "production",
+        },
+        "contract": {},
+        "actual_split_kv_plans": [active_plan.to_dict()],
+    }
+    readback_base = {k: v for k, v in base_payload.items() if k != "requested_backend"}
+
+    # Sibling accumulator-dtype evidence (including case/dotted/nested aliases)
+    # must participate in split-plan conflict detection instead of being stripped.
+    for extra in (
+        {"split_kv": {"split_kv_accum_dtype": "float16"}},
+        {"split_kv": {"Split_KV_Accum_Dtype": "FP16"}},
+        {"Split_KV": {"split_kv_accum_dtype": "FLOAT16"}},
+        {"split_kv.split_kv_accum_dtype": "float16"},
+        {"meta": {"split_kv": {"SPLIT_KV_ACCUM_DTYPE": "float16"}}},
+        {
+            "actual_split_kv_plans": [active_plan.to_dict()],
+            "split.kv": {"split_kv_accum_dtype": "float16"},
+        },
+    ):
+        payload = {**base_payload, **extra}
+        with pytest.raises(ValueError, match="split|float32|accum"):
+            q4.operator_backend_from_dispatch_provenance(payload, **dispatch_kwargs)
+        with pytest.raises(ValueError, match="split|float32|accum"):
+            q4.operator_backend_from_operator_readback(
+                make_readback({k: v for k, v in payload.items() if k != "requested_backend"}),
+                **readback_kwargs,
+            )
+
+    # Consistent float32 sibling evidence remains accepted by both adapters and strict.
+    for extra in (
+        {"split_kv": {"split_kv_accum_dtype": "float32"}},
+        {"split_kv": {"Split_KV_Accum_Dtype": "FLOAT32"}},
+    ):
+        dispatch_record = q4.operator_backend_from_dispatch_provenance(
+            {**base_payload, **extra}, **dispatch_kwargs
+        )
+        verdict = q4.validate_qwen4_runtime_provenance(
+            _set_entry(fixture_prov, key, dispatch_record.entry),
+            allow_metadata_only=True,
+        )
+        assert verdict.passed, verdict.issues
+        readback_record = q4.operator_backend_from_operator_readback(
+            make_readback({**readback_base, **extra}), **readback_kwargs
+        )
+        verdict = q4.validate_qwen4_runtime_provenance(
+            _set_entry(fixture_prov, key, readback_record.entry),
+            allow_metadata_only=True,
+        )
+        assert verdict.passed, verdict.issues
+
+    # Serialized plans with both structured boundaries and a boundary digest must
+    # validate the digest independently instead of masking it with an elif branch.
+    split_fields = {
+        "registry.split_kv.actual_split_kv_policy": "fixed",
+        "registry.split_kv.actual_split_kv_size": "2",
+        "registry.split_kv.actual_split_kv_count": "2",
+        "registry.split_kv.actual_split_boundaries": "[[0,2],[2,4]]",
+        "registry.split_kv.split_kv_merge_order": "global_block_index",
+        "registry.split_kv.split_kv_downcast_at": "final_write",
+        "registry.split_kv.split_kv_backend": "rlkernel.qwen4.split.qsa.v1",
+        "registry.split_kv.split_kv_plan_source": "contract_exact",
+        "registry.split_kv.split_kv_fallback": "false",
+        "registry.split_kv.split_kv_accum_dtype": "float32",
+        "split.plan_backend": "rlkernel.qwen4.split.qsa.v1",
+    }
+    good_boundary_hash = rb.sha256_hex([[0, 2], [2, 4]])
+
+    def serialized_verdict(extra_fields):
+        aux = {
+            **base.auxiliary_evidence,
+            **split_fields,
+            **extra_fields,
+        }
+        return q4.validate_qwen4_runtime_provenance(
+            _set_entry(
+                fixture_prov,
+                key,
+                replace(base, split_policy=active_split, auxiliary_evidence=aux),
+            ),
+            allow_metadata_only=True,
+        )
+
+    wrong_digest = serialized_verdict(
+        {
+            "registry.split_kv.actual_split_boundaries_sha256": "ab" * 32,
+        }
+    )
+    assert not wrong_digest.passed
+    assert q4.OPERATOR_SPLIT_BOUNDARIES in _codes(wrong_digest)
+    assert q4.OPERATOR_SPLIT_MISMATCH in _codes(wrong_digest)
+    case_alias_wrong = serialized_verdict(
+        {
+            "Registry.Split_KV.Actual_Split_Boundaries_SHA256": "cd" * 32,
+        }
+    )
+    assert not case_alias_wrong.passed
+    assert q4.OPERATOR_SPLIT_BOUNDARIES in _codes(case_alias_wrong)
+    correct = serialized_verdict(
+        {
+            "registry.split_kv.actual_split_boundaries_sha256": good_boundary_hash,
+        }
+    )
+    assert correct.passed, correct.issues
+
+    # Disabled serialized plans also validate a supplied digest against their own
+    # structured boundaries (no policy boundary list is present for kind none).
+    disabled_plan = SplitKVExecutionPlan(
+        requested_mode=SplitKVMode.DISABLED,
+        requested_split_size=None,
+        actual_mode=SplitKVMode.DISABLED,
+        actual_split_size=None,
+        boundaries=((0, 8),),
+        merge_order=ReductionOrder.GLOBAL_BLOCK_INDEX,
+        downcast_at=DowncastPoint.FINAL_WRITE,
+        backend="reference",
+        source="contract_exact",
+        fallback=False,
+    )
+    disabled_aux = {
+        **base.auxiliary_evidence,
+        **rb.flatten_provenance(
+            {"split_kv": disabled_plan.to_dict()},
+            source="registry",
+        ),
+        "registry.split_kv.actual_split_boundaries": "[[0,8]]",
+        "registry.split_kv.actual_split_boundaries_sha256": "ab" * 32,
+    }
+    disabled_verdict = q4.validate_qwen4_runtime_provenance(
+        _set_entry(
+            fixture_prov,
+            key,
+            replace(base, split_policy=_disabled_split(), auxiliary_evidence=disabled_aux),
+        ),
+        allow_metadata_only=True,
+    )
+    assert q4.OPERATOR_SPLIT_BOUNDARIES in _codes(disabled_verdict)
+
+
+def test_review4_p1_2_packed_sequence_backend_alias_matrix(fixture_catalog, fixture_prov):
+    base = fixture_prov.operators["gemm"]
+    base_payload = {
+        "requested_backend": "auto",
+        "actual_backend": base.actual_backend,
+        "platform": "cuda",
+        "fallback": False,
+        "capability": {
+            "backend_id": base.actual_backend,
+            "implementation_kind": "production",
+        },
+        "contract": {},
+    }
+    dispatch_kwargs = dict(
+        role="gemm",
+        layer_scope="all_layers",
+        phase_scope="all",
+        platform="cuda",
+        kernel_id=base.kernel_id,
+        schedule_id=base.schedule_id,
+        accumulator_dtype="float32",
+        split_policy=_disabled_split(),
+        provenance_source="megatron",
+        production_ready=True,
+        reference_only=False,
+    )
+    readback_kwargs = dict(
+        role="gemm",
+        layer_scope="all_layers",
+        phase_scope="all",
+        platform="cuda",
+        kernel_id=base.kernel_id,
+        schedule_id=base.schedule_id,
+        accumulator_dtype="float32",
+        split_policy=_disabled_split(),
+        requested_backend=base.actual_backend,
+        production_ready=True,
+        reference_only=False,
+    )
+
+    def make_readback(prov):
+        return SimpleNamespace(
+            framework="vime",
+            target="training",
+            module="m",
+            case_id="c",
+            implementation="rl_kernel",
+            backend_id=base.actual_backend,
+            call_count=1,
+            execution_mode="eager",
+            provenance=prov,
+        )
+
+    conflict = "rlkernel.other.v1"
+
+    def check_both_raise(payload, match="backend|conflict|malformed"):
+        with pytest.raises(ValueError, match=match):
+            q4.operator_backend_from_dispatch_provenance(payload, **dispatch_kwargs)
+        with pytest.raises(ValueError, match=match):
+            q4.operator_backend_from_operator_readback(
+                make_readback({k: v for k, v in payload.items() if k != "requested_backend"}),
+                **readback_kwargs,
+            )
+
+    sequence_shapes = (
+        {"operator": {"actual_backend": conflict}},
+        {"operator": {"Actual_Backend": conflict}},
+        {"operator": {"ACTUAL_BACKEND": conflict}},
+        {"Operator": {"Actual_Backend": conflict}},
+        {"operator.actual_backend": conflict},
+        {"Operator.Actual_Backend": conflict},
+        {"Actual_Backend": conflict},
+        {
+            "operator": {
+                "actual_backend": base.actual_backend,
+                "Actual_Backend": conflict,
+            }
+        },
+        {
+            "operator": {"actual_backend": base.actual_backend},
+            "operator.actual_backend": conflict,
+        },
+        {
+            "operator": {"actual_backend": base.actual_backend},
+            "Actual_Backend": conflict,
+        },
+    )
+    for sequence in sequence_shapes:
+        payload = {
+            **base_payload,
+            "execution": {
+                "actual_backend": base.actual_backend,
+                "sequences": [sequence],
+            },
+        }
+        check_both_raise(payload)
+
+    # Alias conflict across multiple packed sequences is rejected too.
+    multi_sequence = {
+        **base_payload,
+        "execution": {
+            "actual_backend": base.actual_backend,
+            "sequences": [
+                {"operator": {"actual_backend": conflict}},
+                {"operator.actual_backend": conflict},
+            ],
+        },
+    }
+    check_both_raise(multi_sequence)
+
+    # Malformed dotted suffixes fail closed.
+    malformed = {
+        **base_payload,
+        "execution": {
+            "actual_backend": base.actual_backend,
+            "sequences": [{"operator.actual_backend.note": conflict}],
+        },
+    }
+    check_both_raise(malformed, match="malformed|backend")
+
+    # Consistent case/dotted aliases and matching direct aliases remain accepted.
+    for sequence in (
+        {
+            "operator": {
+                "actual_backend": base.actual_backend,
+                "Actual_Backend": base.actual_backend,
+            }
+        },
+        {"operator.actual_backend": base.actual_backend},
+        {"Operator.Actual_Backend": base.actual_backend},
+        {
+            "operator": {"actual_backend": base.actual_backend},
+            "Actually_Unrelated": "x",
+        },
+    ):
+        payload = {
+            **base_payload,
+            "execution": {
+                "actual_backend": base.actual_backend,
+                "sequences": [sequence],
+            },
+        }
+        dispatch_record = q4.operator_backend_from_dispatch_provenance(payload, **dispatch_kwargs)
+        verdict = q4.validate_qwen4_runtime_provenance(
+            _set_entry(fixture_prov, "gemm", dispatch_record.entry),
+            allow_metadata_only=True,
+        )
+        assert verdict.passed, verdict.issues
+        readback_record = q4.operator_backend_from_operator_readback(
+            make_readback({k: v for k, v in payload.items() if k != "requested_backend"}),
+            **readback_kwargs,
+        )
+        verdict = q4.validate_qwen4_runtime_provenance(
+            _set_entry(fixture_prov, "gemm", readback_record.entry),
+            allow_metadata_only=True,
+        )
+        assert verdict.passed, verdict.issues
+
+
+def test_review4_p1_4_aggregate_preserves_aux_policy_failures(fixture_catalog, fixture_prov):
+    def aggregate_entries(att_aux):
+        att = _entry(
+            "hc.combine_norm",
+            layer_scope="all_layers",
+            phase_scope="phase:decode",
+            callsite_scope="callsite:attention",
+            auxiliary_evidence=att_aux,
+            catalog=fixture_catalog,
+        )
+        moe = _entry(
+            "hc.combine_norm",
+            layer_scope="all_layers",
+            phase_scope="phase:decode",
+            callsite_scope="callsite:moe",
+            catalog=fixture_catalog,
+        )
+        return {
+            "hc.combine_norm@phase=decode@callsite=attention": att,
+            "hc.combine_norm@phase=decode@callsite=moe": moe,
+        }
+
+    failure_cases = (
+        ("vllm.reference_only.mode", "true", q4.OPERATOR_POLICY_INVALID),
+        ("VLLM.Reference_Only.Mode", "true", q4.OPERATOR_POLICY_INVALID),
+        ("vllm.reference_only.phase", "decode", q4.OPERATOR_POLICY_INVALID),
+        ("actual_backend.mode", "x", q4.OPERATOR_POLICY_INVALID),
+        ("Actual_Backend.Phase", "x", q4.OPERATOR_POLICY_INVALID),
+        ("capability.implementation_kind.mode", "x", q4.OPERATOR_POLICY_INVALID),
+        (
+            "Capability.Implementation_Kind.Phase",
+            "x",
+            q4.OPERATOR_POLICY_INVALID,
+        ),
+        ("profile_only.mode", "true", q4.OPERATOR_POLICY_MISMATCH),
+    )
+    for aux_key, aux_value, expected_code in failure_cases:
+        entries = aggregate_entries({aux_key: aux_value})
+        operators = dict(fixture_prov.operators)
+        operators.pop("hc.combine_norm")
+        operators.update(entries)
+        raw_verdict = q4.validate_qwen4_runtime_provenance(
+            _resign(fixture_prov, operators=operators), allow_metadata_only=True
+        )
+        assert expected_code in _codes(raw_verdict), (aux_key, raw_verdict.issues)
+        with pytest.raises(ValueError, match="strict entry invariants"):
+            q4.aggregate_role_readbacks("hc.combine_norm", entries, observed_phases=("decode",))
+
+    # Case-normalized selector-dependent metadata remains aggregatable/droppable.
+    att = _entry(
+        "hc.combine_norm",
+        layer_scope="all_layers",
+        phase_scope="phase:decode",
+        callsite_scope="callsite:attention",
+        auxiliary_evidence={
+            "vime.request.Mode": "rollout_a",
+            "vime.contract.split_kv.mode": "split_a",
+        },
+        catalog=fixture_catalog,
+    )
+    moe = _entry(
+        "hc.combine_norm",
+        layer_scope="all_layers",
+        phase_scope="phase:decode",
+        callsite_scope="callsite:moe",
+        auxiliary_evidence={
+            "Vime.Request.Mode": "rollout_b",
+            "vime.contract.split_kv.mode": "split_b",
+        },
+        catalog=fixture_catalog,
+    )
+    entries = {
+        "hc.combine_norm@phase=decode@callsite=attention": att,
+        "hc.combine_norm@phase=decode@callsite=moe": moe,
+    }
+    operators = dict(fixture_prov.operators)
+    operators.pop("hc.combine_norm")
+    operators.update(entries)
+    raw_verdict = q4.validate_qwen4_runtime_provenance(
+        _resign(fixture_prov, operators=operators), allow_metadata_only=True
+    )
+    assert raw_verdict.passed, raw_verdict.issues
+    aggregate = q4.aggregate_role_readbacks("hc.combine_norm", entries, observed_phases=("decode",))
+    assert all(
+        not rb.is_selector_dependent_aux_key(key) or key not in aggregate.auxiliary_evidence
+        for key in (
+            "vime.request.Mode",
+            "Vime.Request.Mode",
+            "vime.contract.split_kv.mode",
+        )
+    )
+
+
+def test_review4_p2_case_insensitive_phase_selector_and_aggregation(fixture_catalog, fixture_prov):
+    base = fixture_prov.operators["gemm"]
+    dispatch_kwargs = dict(
+        role="gemm",
+        layer_scope="all_layers",
+        phase_scope="phase:decode",
+        platform="cuda",
+        kernel_id=base.kernel_id,
+        schedule_id=base.schedule_id,
+        accumulator_dtype="float32",
+        split_policy=_disabled_split(),
+        provenance_source="megatron",
+        production_ready=True,
+        reference_only=False,
+    )
+    base_payload = {
+        "requested_backend": "auto",
+        "actual_backend": base.actual_backend,
+        "platform": "cuda",
+        "fallback": False,
+        "capability": {
+            "backend_id": base.actual_backend,
+            "implementation_kind": "production",
+        },
+        "contract": {},
+    }
+    marker_shapes = (
+        {"attention_phase": "decode"},
+        {"Attention_Phase": "decode"},
+        {"ATTENTION_PHASE": "decode"},
+        {"execution": {"Attention_Phase": "decode"}},
+        {"dispatch.Attention_Phase": "decode"},
+        {
+            "Attention_Phase": "decode",
+            "execution": {
+                "sequences": [
+                    {
+                        "operator": {
+                            "actual_backend": base.actual_backend,
+                            "Attention_Phase": "decode",
+                        }
+                    }
+                ]
+            },
+        },
+    )
+    for marker in marker_shapes:
+        payload = {**base_payload, **marker}
+        record = q4.operator_backend_from_dispatch_provenance(payload, **dispatch_kwargs)
+        assert record.operator_key == "gemm@phase=decode"
+        raw_record_operators = dict(fixture_prov.operators)
+        raw_record_operators.pop("gemm")
+        raw_record_operators[record.operator_key] = record.entry
+        raw_verdict = q4.validate_qwen4_runtime_provenance(
+            _resign(fixture_prov, operators=raw_record_operators),
+            allow_metadata_only=True,
+        )
+        assert raw_verdict.passed, (marker, raw_verdict.issues)
+        aggregate = q4.aggregate_role_readbacks(
+            "gemm", {record.operator_key: record.entry}, observed_phases=("decode",)
+        )
+        assert not any(
+            rb.is_selector_dependent_aux_key(key) for key in aggregate.auxiliary_evidence
+        )
+        aggregate_operators = dict(fixture_prov.operators)
+        aggregate_operators["gemm"] = aggregate
+        aggregate_verdict = q4.validate_qwen4_runtime_provenance(
+            _resign(fixture_prov, operators=aggregate_operators),
+            allow_metadata_only=True,
+        )
+        assert aggregate_verdict.passed, (marker, aggregate_verdict.issues)
+
+    # OperatorReadback case-alias phase markers follow the same raw/aggregate rule.
+    readback_phase = SimpleNamespace(
+        framework="vime",
+        target="training",
+        module="m",
+        case_id="c",
+        implementation="rl_kernel",
+        backend_id=base.actual_backend,
+        call_count=1,
+        execution_mode="eager",
+        provenance={
+            "platform": "cuda",
+            "actual_backend": base.actual_backend,
+            "fallback": False,
+            "Attention_Phase": "decode",
+        },
+    )
+    readback_record = q4.operator_backend_from_operator_readback(
+        readback_phase,
+        role="gemm",
+        layer_scope="all_layers",
+        phase_scope="phase:decode",
+        platform="cuda",
+        kernel_id=base.kernel_id,
+        schedule_id=base.schedule_id,
+        accumulator_dtype="float32",
+        split_policy=_disabled_split(),
+        requested_backend=base.actual_backend,
+        production_ready=True,
+        reference_only=False,
+    )
+    raw_operators = dict(fixture_prov.operators)
+    raw_operators.pop("gemm")
+    raw_operators[readback_record.operator_key] = readback_record.entry
+    assert q4.validate_qwen4_runtime_provenance(
+        _resign(fixture_prov, operators=raw_operators), allow_metadata_only=True
+    ).passed
+    readback_aggregate = q4.aggregate_role_readbacks(
+        "gemm",
+        {readback_record.operator_key: readback_record.entry},
+        observed_phases=("decode",),
+    )
+    assert not any(
+        rb.is_selector_dependent_aux_key(key) for key in readback_aggregate.auxiliary_evidence
+    )
+    aggregate_operators = dict(fixture_prov.operators)
+    aggregate_operators["gemm"] = readback_aggregate
+    assert q4.validate_qwen4_runtime_provenance(
+        _resign(fixture_prov, operators=aggregate_operators),
+        allow_metadata_only=True,
+    ).passed

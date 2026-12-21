@@ -603,13 +603,15 @@ selector-partitioned input entries exactly partition the base role's full canvas
 scope layers × observed allowed phases × callsite catalog cells, no gaps/overlaps);
 partial-subset aggregates raise `ValueError`. It compares operator semantics excluding
 selector fields `layer_scope`/`phase_scope`/`callsite_scope`, fallback evidence, and
-selector-dependent phase-attestation aux keys. `is_selector_dependent_aux_key` uses an
-exact dotted-tail set (never substring/suffix matching):
+selector-dependent phase-attestation aux keys. `is_selector_dependent_aux_key` applies the
+shared strip/lowercase dotted-segment normalization (`normalize_field_segments`) and then
+matches an exact normalized dotted-tail set (never substring/suffix matching):
 `{"attention_phase","attention_mode","phase","mode","framework_layout",
 "captured_attention_phases","prefill_request_count","decode_request_count",
-"chunked_prefill_attested"}`, plus exact `dispatch.actual_backend_source` and
-`dispatch.pcp_*` keys. `operator_readback.execution_mode` is route metadata and is
-explicitly NOT selector-dependent (its tail is `execution_mode`), so differing
+"chunked_prefill_attested"}`, plus normalized exact `dispatch.actual_backend_source` and
+`dispatch.pcp_*` keys (so mixed-case aliases such as `Attention_Phase` are dropped
+consistently with strict phase validation). `operator_readback.execution_mode` is route
+metadata and is explicitly NOT selector-dependent (its tail is `execution_mode`), so differing
 execution modes are semantic divergence, not silently merged:
 `requested/actual/platform/kernel/schedule/accumulator/quant/split(non-fallback fields)/
 production_ready/reference_only` must match; entry `fallback`, `fallback_reasons`,
@@ -630,13 +632,20 @@ every entry (QSA domain/producer/fixed attention evidence/`qsa.kv_quant.kind`,
 `logp.fused_lm_head`, and qualified catalog `required_aux` keys/values), active split
 `split.plan_backend` presence/absence and flattened split-plan evidence consistency, and
 all phase-attestation rules (including PCP completeness/metadata) before any
-selector-dependent aux key is dropped. PCP aux keys are rejected in aggregation because
-dropping them would erase topology/phase evidence; malformed phase markers, missing
+selector-dependent aux key is dropped. It also runs the same shared auxiliary key-policy
+validator used by serialized strict validation (`_validate_aux_policy_evidence`, built on
+`normalize_field_segments`/`normalize_field_key` shared with raw extraction and readback),
+covering nested flag-subtree paths, malformed backend/capability paths, platform/route
+policy, `profile_only`, fallback-like keys, and auxiliary actual-backend evidence with
+identical case/dotted/nested field recognition. PCP aux keys are rejected in aggregation
+because dropping them would erase topology/phase evidence; malformed phase markers, missing
 per-entry required aux keys, requested-backend policy aux (for example
 `requested_backend="rl_kernel"` requires `operator_readback.implementation="rl_kernel"`),
 or illegal fallback reasons raise `ValueError` instead of being filled from another entry
 or discarded. Consequently a strict failure present in a raw input entry cannot disappear
-through a legal aggregation.
+through a legal aggregation, including failures attached to selector-dependent keys such as
+`vllm.reference_only.mode=true`, `actual_backend.mode`, or
+`capability.implementation_kind.mode` that are filtered from the aggregate aux map.
 
 Entry fields: `requested_backend`, `actual_backend`, `platform`, `kernel_id`, `schedule_id`,
 `accumulator_dtype`, `quant_scale_rounding_id`, `split_policy`, `fallback`, `fallback_reasons`,
@@ -944,7 +953,12 @@ Split policy (`SplitPolicyReadback`: `split_kind`, `requested_mode`, `requested_
   requested evidence dropped (for example FlashInfer `_split_kv_provenance` shape with
   parent `requested_split_kv_policy=fixed` and a disabled plan fails closed without
   fallback); sibling requested-only summary mappings are also applied to actual plans and
-  conflicting requested evidence fails closed. All nested values of split field keys,
+  conflicting requested evidence fails closed. The actual-plan key set is derived from the
+  single split field map (so every modelled field, including `split_kv_accum_dtype`, is
+  extracted and conflict-checked); incomplete sibling field fragments (for example a
+  sibling `split_kv={"split_kv_accum_dtype": ...}` map beside a plan list) are parsed and
+  reconciled against every extracted plan, with conflicting or unmatched fragments failing
+  closed. All nested values of split field keys,
   wrapper mappings, and list entries are recursively visited so a wrapped active plan or
   nested plan-set cannot hide behind a field value, list, or merged summary fields; direct
   unverified `actual_split_kv_plans_sha256`/`strict_core_row_plans_sha256` evidence is
@@ -960,7 +974,10 @@ Split policy (`SplitPolicyReadback`: `split_kind`, `requested_mode`, `requested_
   from flattened aux fields and `actual_split_boundaries_sha256`, compare against
   the structured split policy, and emit `OPERATOR_SPLIT_KIND_MISMATCH`/
   `OPERATOR_SPLIT_MISMATCH`/`OPERATOR_SPLIT_BOUNDARIES` on any conflict; a caller-declared
-  disabled policy can no longer hide actual active split execution evidence.
+  disabled policy can no longer hide actual active split execution evidence. Boundary
+  digests are validated independently of structured boundaries (both against the plan's own
+  boundaries when present and against policy boundaries when the plan carries only a
+  digest), so a correct boundary list cannot mask a conflicting `*_boundaries_sha256`.
 - Strict: auto modes rejected, missing requested_mode rejected, non-none requires source,
   requested/actual mismatch without split fallback rejected, split fallback rejected,
   downcast and backend allowlist rules enforced.
@@ -1198,7 +1215,15 @@ a scope outside the role's catalog scope raises. Field sourcing is explicit per 
     normalized in the actual-backend extractor as well, so a conflicting normalized
     `Backend_ID` (including nested/dotted capability paths and list containers) cannot
     bypass same-level direct backend agreement, and direct aux backend/flag/capability-tail
-    matching is strip/lowercase normalized in strict. Backend/capability evidence and source
+    matching is strip/lowercase normalized in strict. Field-name normalization and dotted
+    path extraction are shared helpers in `readback.py` (`normalize_field_segments`,
+    `normalize_field_key`, `collect_dotted_path_evidence`) reused by raw provenance
+    extraction, serialized/readback validation, `OperatorReadback`, and aggregation
+    prechecks. Packed `execution.sequences[*].operator.actual_backend` extraction uses the
+    same normalized dotted-path rule, so sequence-level dotted keys
+    (`"operator.actual_backend"`), case aliases (`"Actual_Backend"`/`"OPERATOR"`), direct
+    sequence backend aliases, and standard-plus-alias conflicts all agree/fail closed
+    across the dispatch and `OperatorReadback` adapters. Backend/capability evidence and source
     flags inside list containers are traversed (dotted path segments included), malformed
     dotted-suffix semantic paths (for example `backend_id.note`,
     `operator.actual_backend.note`, `capability.implementation_kind.note`, or
@@ -1714,7 +1739,9 @@ Public interface names/shapes (pinned):
   and `torch.distributed`, injected probe exposes the full RuntimeTopologyProbe protocol
   from §2.2 including `architecture`/`device_type`/`device_name`/`hip_version`/
   `cuda_available`/`device_count`/`distributed_available`/`current_device`),
-  `RuntimeProvenanceIssue`, canonical JSON helper.
+  `RuntimeProvenanceIssue`, canonical JSON helper, and shared field-name normalization /
+  dotted-path evidence extraction helpers (`normalize_field_segments`,
+  `normalize_field_key`, `collect_dotted_path_evidence`).
 - `rl_engine/runtime/provenance/qwen4.py`: `Qwen4RuntimeProvenance` (top-level class with
   exact top-level fields and `to_dict`/`from_dict`/`from_json`/`fingerprint`),
   `Qwen4ModelIdentityReadback`, `GDNCacheReadback`, `QSACacheReadback`, `PLECacheReadback`,

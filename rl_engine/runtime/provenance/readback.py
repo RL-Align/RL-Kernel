@@ -115,6 +115,75 @@ def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def normalize_field_segments(key: str) -> tuple[str, ...]:
+    """Return a field key/path as stripped lowercase dotted segments.
+
+    This is the single normalization rule shared by raw provenance extraction,
+    serialized auxiliary-evidence validation, and role aggregation field matching.
+    """
+    if not isinstance(key, str):
+        raise ValueError(f"field key must be a string, got {type(key).__name__}")
+    return tuple(part.strip().lower() for part in key.split("."))
+
+
+def normalize_field_key(key: str) -> str:
+    """Return the canonical lowercase dotted form of a field key/path."""
+    return ".".join(normalize_field_segments(key))
+
+
+def collect_dotted_path_evidence(
+    value: Any,
+    path: str,
+    *,
+    malformed_message: str = "malformed dotted evidence path",
+) -> list[tuple[str, Any]]:
+    """Collect non-null values matching a normalized dotted path.
+
+    Both nested mappings and dotted keys are supported in any case/whitespace form,
+    list containers are traversed transparently, and keys extending a matched path
+    prefix (for example ``actual_backend.note``) fail closed as malformed dotted
+    suffixes. This is the shared field-recognition/extraction rule for source
+    provenance and auxiliary evidence.
+    """
+    remaining = normalize_field_segments(path)
+    matches: list[tuple[str, Any]] = []
+
+    def collect(cur: Any, parts: tuple[str, ...], display: str) -> None:
+        if not parts:
+            return
+        if isinstance(cur, (list, tuple)):
+            for index, item in enumerate(cur):
+                if isinstance(item, (Mapping, list, tuple)):
+                    child = f"{display}[{index}]" if display else f"[{index}]"
+                    collect(item, parts, child)
+            return
+        if not isinstance(cur, Mapping):
+            return
+        for key, raw in cur.items():
+            if not isinstance(key, str):
+                continue
+            key_parts = normalize_field_segments(key)
+            if not key_parts:
+                continue
+            if len(key_parts) > len(parts):
+                if parts and key_parts[: len(parts)] == parts:
+                    location = f"{display}.{key}" if display else key
+                    raise ValueError(f"{malformed_message} at {location}")
+                continue
+            if key_parts != parts[: len(key_parts)]:
+                continue
+            rest = parts[len(key_parts) :]
+            child_display = f"{display}.{key}" if display else key
+            if not rest:
+                if raw is not None:
+                    matches.append((child_display, raw))
+            elif isinstance(raw, (Mapping, list, tuple)):
+                collect(raw, rest, child_display)
+
+    collect(value, remaining, "")
+    return matches
+
+
 def canonical_json(value: Any) -> str:
     """Return canonical compact JSON shared by fingerprints and digests."""
     return json.dumps(
@@ -1111,9 +1180,15 @@ SELECTOR_DEPENDENT_TAILS = frozenset(
 
 
 def is_selector_dependent_aux_key(key: str) -> bool:
-    if key in {"dispatch.actual_backend_source"} or key.startswith("dispatch.pcp_"):
+    if not isinstance(key, str):
+        return False
+    segments = normalize_field_segments(key)
+    if not segments:
+        return False
+    normalized = ".".join(segments)
+    if normalized == "dispatch.actual_backend_source" or normalized.startswith("dispatch.pcp_"):
         return True
-    return key.rsplit(".", 1)[-1] in SELECTOR_DEPENDENT_TAILS
+    return segments[-1] in SELECTOR_DEPENDENT_TAILS
 
 
 def _is_scalar(value: Any) -> bool:
@@ -1326,46 +1401,15 @@ def scan_fallback(provenance: Any) -> tuple[bool, tuple[str, ...]]:
 def _present_backend(mapping: Any, dotted: str) -> tuple[bool, str]:
     if not isinstance(mapping, Mapping):
         return False, ""
-    remaining = tuple(part.strip().lower() for part in dotted.split("."))
-    matches: list[Any] = []
-
-    def collect(cur: Any, parts: tuple[str, ...]) -> None:
-        if not parts:
-            return
-        if isinstance(cur, (list, tuple)):
-            for item in cur:
-                if isinstance(item, (Mapping, list, tuple)):
-                    collect(item, parts)
-            return
-        if not isinstance(cur, Mapping):
-            return
-        for key, raw in cur.items():
-            if not isinstance(key, str):
-                continue
-            key_parts = tuple(part.strip().lower() for part in key.split("."))
-            if not key_parts:
-                continue
-            if len(key_parts) > len(parts):
-                if key_parts[: len(parts)] == parts:
-                    raise ValueError(
-                        "malformed dotted backend evidence path at "
-                        + ".".join(key_parts)
-                    )
-                continue
-            if key_parts != parts[: len(key_parts)]:
-                continue
-            rest = parts[len(key_parts) :]
-            if not rest:
-                if raw is not None:
-                    matches.append(raw)
-            elif isinstance(raw, (Mapping, list, tuple)):
-                collect(raw, rest)
-
-    collect(mapping, remaining)
+    matches = collect_dotted_path_evidence(
+        mapping,
+        dotted,
+        malformed_message="malformed dotted backend evidence path",
+    )
     if not matches:
         return False, ""
     values: list[str] = []
-    for raw in matches:
+    for _, raw in matches:
         if not isinstance(raw, str) or not raw.strip():
             raise ValueError(f"invalid actual backend value at {dotted}: {raw!r}")
         values.append(raw)
@@ -1378,10 +1422,20 @@ def _present_backend(mapping: Any, dotted: str) -> tuple[bool, str]:
 GEMM_ROLES = frozenset({"gemm", "moe.experts", "moe.shared_expert"})
 
 
-def _collect_sequence_backends(execution: Any) -> str | None:
-    if not isinstance(execution, Mapping):
+def _collect_sequence_backends(provenance: Any) -> str | None:
+    if not isinstance(provenance, Mapping):
         return None
-    sequences = execution.get("sequences")
+    sequence_matches = collect_dotted_path_evidence(
+        provenance,
+        "execution.sequences",
+        malformed_message="malformed execution.sequences evidence path",
+    )
+    if not sequence_matches:
+        return None
+    sequence_lists = [raw for _, raw in sequence_matches]
+    if len(sequence_lists) > 1 and any(raw != sequence_lists[0] for raw in sequence_lists[1:]):
+        raise ValueError("conflicting execution.sequences fields in provenance")
+    sequences = sequence_lists[0]
     if sequences is None:
         return None
     if not isinstance(sequences, (list, tuple)):
@@ -1393,17 +1447,16 @@ def _collect_sequence_backends(execution: Any) -> str | None:
     for sequence in sequences:
         if not isinstance(sequence, Mapping):
             raise ValueError("provenance execution.sequences entries must be mappings")
-        operator = sequence.get("operator")
-        found_value = None
-        if isinstance(operator, Mapping) and operator.get("actual_backend") is not None:
-            raw = operator.get("actual_backend")
-            if not isinstance(raw, str) or not raw.strip():
-                raise ValueError("invalid sequence operator.actual_backend")
-            found_value = raw
-        if found_value is None:
-            missing = True
+        operator_present, operator_value = _present_backend(sequence, "operator.actual_backend")
+        direct_present, direct_value = _present_backend(sequence, "actual_backend")
+        if operator_present and direct_present and operator_value != direct_value:
+            raise ValueError("conflicting execution.sequences actual_backend values across aliases")
+        if operator_present:
+            found.append(operator_value)
+        elif direct_present:
+            found.append(direct_value)
         else:
-            found.append(found_value)
+            missing = True
     if not found:
         return None
     if missing:
@@ -1433,7 +1486,7 @@ def _capability_backend_evidence(mapping: Mapping[str, Any]) -> list[tuple[str, 
         for key, raw in value.items():
             if not isinstance(key, str):
                 continue
-            key_parts = tuple(part.strip().lower() for part in key.split("."))
+            key_parts = normalize_field_segments(key)
             if not key_parts:
                 continue
             full = (*path, *key_parts)
@@ -1445,9 +1498,7 @@ def _capability_backend_evidence(mapping: Mapping[str, Any]) -> list[tuple[str, 
                         "malformed capability backend_id evidence at " + ".".join(full)
                     )
                 if not isinstance(raw, str) or not raw.strip():
-                    raise ValueError(
-                        f"invalid actual backend value at {'.'.join(full)}: {raw!r}"
-                    )
+                    raise ValueError(f"invalid actual backend value at {'.'.join(full)}: {raw!r}")
                 label = (
                     "capability.backend_id"
                     if full == ("capability", "backend_id")
@@ -1481,7 +1532,7 @@ def extract_actual_backend(provenance: Mapping[str, Any], *, role: str) -> tuple
     if present:
         direct.append(("execution.operator.actual_backend", value))
     execution = mapping.get("execution")
-    sequence_backend = _collect_sequence_backends(execution)
+    sequence_backend = _collect_sequence_backends(mapping)
     if sequence_backend is not None:
         direct.append(("execution.sequences[*].operator.actual_backend", sequence_backend))
     present, value = _present_backend(mapping, "operator.actual_backend")
@@ -1626,6 +1677,7 @@ __all__ = [
     "TopologyAxisReadback",
     "canonical_json",
     "canonical_sp_layout_sha256",
+    "collect_dotted_path_evidence",
     "extract_actual_backend",
     "flatten_provenance",
     "has_reference_token",
@@ -1636,6 +1688,8 @@ __all__ = [
     "is_selector_dependent_aux_key",
     "is_valid_namespaced_recipe_id",
     "normalize_accumulator_dtype",
+    "normalize_field_key",
+    "normalize_field_segments",
     "placeholder_tokens_in",
     "platform_token_mismatch",
     "platform_tokens",
