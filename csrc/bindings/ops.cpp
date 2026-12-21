@@ -488,6 +488,35 @@ torch::Tensor reduce_rows_fp32_left_fold(torch::Tensor rows)
 }
 #endif
 
+// The backward kernels read raw pointers: every tensor must be a contiguous CUDA tensor on the
+// device of the first input.
+static void gdn_check_on(const torch::Tensor& x, const torch::Device& device, const char* name) {
+  rmsnorm_check_input(x, name);
+  TORCH_CHECK(x.device() == device, name, " must be on the device of the first input");
+}
+
+// cu_seqlens int32 [N + 1] spanning [0, T], slots int64 [N] inside a bank of `bank` slots. Returns
+// the longest sequence.
+static int64_t gdn_check_packing(const torch::Tensor& cu_seqlens, const torch::Tensor& slots,
+                                 int64_t tokens, int64_t bank) {
+  TORCH_CHECK(cu_seqlens.scalar_type() == torch::kInt32 && cu_seqlens.dim() == 1 &&
+              slots.scalar_type() == torch::kInt64 && slots.dim() == 1 &&
+              slots.size(0) + 1 == cu_seqlens.size(0), "cu_seqlens int32 [N + 1], slots int64 [N]");
+  const auto bounds = cu_seqlens.cpu();
+  const int* b = bounds.data_ptr<int>();
+  TORCH_CHECK(b[0] == 0 && b[slots.size(0)] == tokens, "cu_seqlens must span [0, T]");
+  int64_t max_len = 0;
+  for (int64_t i = 0; i < slots.size(0); ++i) {
+    TORCH_CHECK(b[i + 1] >= b[i], "cu_seqlens must be nondecreasing");
+    max_len = std::max<int64_t>(max_len, b[i + 1] - b[i]);
+  }
+  if (slots.size(0) > 0) {
+    TORCH_CHECK(slots.min().item<int64_t>() >= 0 && slots.max().item<int64_t>() < bank,
+                "slots must be inside the state bank");
+  }
+  return max_len;
+}
+
 // Deterministic backward of the token-serial recurrence (RFC #954 row 21). Needs the checkpoints of
 // gdn_recurrence_token_serial(..., ckpt_interval). v and dout are widened to FP32 by the caller.
 // Returns {dq_hv, dk_hv [T, HV, K] (per value head), dv [T, HV, V], dg, dbeta [T, HV], dstate
@@ -504,19 +533,39 @@ std::vector<torch::Tensor> gdn_recurrence_backward(
     rmsnorm_check_input(t.first, t.second);
     TORCH_CHECK(t.first.is_contiguous(), t.second, " must be contiguous");
   }
+  for (const auto& t : {k, v, g, beta, dout, ckpt, cu_seqlens, slots}) {
+    TORCH_CHECK(t.device() == q.device(), "all inputs must be on the device of q");
+  }
+  TORCH_CHECK(q.dim() == 3 && q.sizes() == k.sizes() && v.dim() == 3 && v.size(0) == q.size(0) &&
+              v.size(2) == q.size(2) && v.size(1) % q.size(1) == 0,
+              "q and k must be [T, H, K], v must be [T, HV, K] with HV a multiple of H");
+  TORCH_CHECK(g.dim() == 2 && g.sizes() == beta.sizes() && g.size(0) == v.size(0) &&
+              g.size(1) == v.size(1), "g and beta must be [T, HV]");
+  TORCH_CHECK(q.scalar_type() == torch::kFloat32 && k.scalar_type() == torch::kFloat32 &&
+              g.scalar_type() == torch::kFloat32 && beta.scalar_type() == torch::kFloat32,
+              "q, k, g and beta must be FP32");
   TORCH_CHECK(q.size(2) == 128 && v.size(2) == 128, "the recurrence backward supports K = V = 128");
   TORCH_CHECK(v.scalar_type() == torch::kFloat32 && dout.scalar_type() == torch::kFloat32 &&
               dout.sizes() == v.sizes(), "v and dout must be FP32 [T, HV, V]");
-  TORCH_CHECK(interval > 0 && ckpt.dim() == 5 && ckpt.size(0) == slots.size(0), "invalid checkpoints");
-  const int64_t nchunks = ckpt.size(1);
-  auto f32 = q.options().dtype(torch::kFloat32);
+  TORCH_CHECK(dnew_state.has_value(), "dnew_state is required; pass zeros for a final-state gradient of 0");
   const int64_t tokens = v.size(0), hv = v.size(1);
+  TORCH_CHECK(dnew_state->is_cuda() && dnew_state->device() == q.device() && dnew_state->dim() == 4 &&
+              dnew_state->size(1) == hv && dnew_state->size(2) == v.size(2) &&
+              dnew_state->size(3) == q.size(2), "dnew_state must be [slots, HV, V, K] on the device of q");
+  TORCH_CHECK(interval > 0, "interval must be positive");
+  const int64_t max_len = gdn_check_packing(cu_seqlens, slots, tokens, dnew_state->size(0));
+  const int64_t nchunks = (max_len + interval - 1) / interval;
+  TORCH_CHECK(ckpt.dim() == 5 && ckpt.size(0) == slots.size(0) && ckpt.size(1) == nchunks &&
+              ckpt.size(2) == hv && ckpt.size(3) == v.size(2) && ckpt.size(4) == q.size(2),
+              "ckpt must be [N, ceil(max_len / interval), HV, V, K]");
+  TORCH_CHECK(ckpt.scalar_type() == torch::kFloat32 || ckpt.scalar_type() == torch::kBFloat16,
+              "ckpt must be FP32 or BF16");
+  auto f32 = q.options().dtype(torch::kFloat32);
   auto dq_hv = torch::empty({tokens, hv, q.size(2)}, f32);
   auto dk_hv = torch::empty({tokens, hv, q.size(2)}, f32);
   auto dv = torch::empty(v.sizes(), f32);
   auto dg = torch::empty({tokens, hv}, f32);
   auto dbeta = torch::empty({tokens, hv}, f32);
-  TORCH_CHECK(dnew_state.has_value(), "dnew_state is required; pass zeros for a final-state gradient of 0");
   c10::optional<torch::Tensor> dnew = dnew_state->to(torch::kFloat32).contiguous();
   torch::Tensor dstate = dnew->clone(at::MemoryFormat::Contiguous);
   auto scratch_s = torch::empty({slots.size(0) * hv, interval, v.size(2), q.size(2)}, f32);
@@ -535,9 +584,24 @@ std::vector<torch::Tensor> gdn_conv_backward(
   c10::optional<torch::Tensor> dnew_state, bool silu)
 {
   rmsnorm_check_input(x, "x");
-  rmsnorm_check_input(dout, "dout");
-  TORCH_CHECK(dout.sizes() == x.sizes() && dout.scalar_type() == x.scalar_type() && dout.is_contiguous(),
-              "dout must match x");
+  gdn_check_on(weight, x.device(), "weight");
+  gdn_check_on(state, x.device(), "state");
+  gdn_check_on(cu_seqlens, x.device(), "cu_seqlens");
+  gdn_check_on(slots, x.device(), "slots");
+  gdn_check_on(dout, x.device(), "dout");
+  TORCH_CHECK(x.dim() == 2 && weight.dim() == 2 && state.dim() == 3 && weight.size(0) == x.size(1) &&
+              state.size(1) == x.size(1) && state.size(2) == weight.size(1) - 1,
+              "expected x [T, C], weight [C, W] and state [slots, C, W - 1]");
+  TORCH_CHECK(dout.sizes() == x.sizes() && dout.scalar_type() == x.scalar_type(), "dout must match x");
+  if (bias.has_value()) {
+    gdn_check_on(*bias, x.device(), "bias");
+    TORCH_CHECK(bias->dim() == 1 && bias->size(0) == x.size(1) &&
+                bias->scalar_type() == weight.scalar_type(), "bias must be [C] with the weight dtype");
+  }
+  TORCH_CHECK(!dnew_state.has_value() ||
+              (dnew_state->device() == x.device() && dnew_state->sizes() == state.sizes()),
+              "dnew_state must match the state bank");
+  gdn_check_packing(cu_seqlens, slots, x.size(0), state.size(0));
   const auto promoted = at::promote_types(state.scalar_type(), weight.scalar_type());
   int64_t product_round = 0;
   if (promoted == torch::kBFloat16) product_round = 1;
@@ -545,7 +609,6 @@ std::vector<torch::Tensor> gdn_conv_backward(
   auto f32 = x.options().dtype(torch::kFloat32);
   torch::Tensor dnew_f32 = dnew_state.has_value() ? dnew_state->to(torch::kFloat32).contiguous()
                                                   : torch::zeros(state.sizes(), f32);
-  TORCH_CHECK(dnew_f32.sizes() == state.sizes(), "dnew_state must match the state bank");
   torch::Tensor dstate = dnew_state.has_value() ? dnew_state->to(state.scalar_type()).clone(at::MemoryFormat::Contiguous)
                                                 : torch::zeros_like(state);
   auto dacc = torch::empty(x.sizes(), f32);
@@ -566,10 +629,29 @@ std::vector<torch::Tensor> gdn_gates_l2norm_backward(
   int64_t heads, int64_t head_dim, double scale, bool normalize)
 {
   rmsnorm_check_input(mixed_qkv, "mixed_qkv");
+  const auto device = mixed_qkv.device();
+  gdn_check_on(a, device, "a");
+  gdn_check_on(b, device, "b");
+  gdn_check_on(A_log, device, "A_log");
+  gdn_check_on(dt_bias, device, "dt_bias");
+  gdn_check_on(dq, device, "dq");
+  gdn_check_on(dk, device, "dk");
+  gdn_check_on(dg, device, "dg");
+  gdn_check_on(dbeta, device, "dbeta");
+  TORCH_CHECK(mixed_qkv.dim() == 2 && a.dim() == 2 && a.sizes() == b.sizes() &&
+              a.size(0) == mixed_qkv.size(0), "mixed_qkv must be [T, W] and a / b must be [T, HV]");
+  TORCH_CHECK(A_log.dim() == 1 && A_log.size(0) == a.size(1) && dt_bias.sizes() == A_log.sizes() &&
+              A_log.scalar_type() == dt_bias.scalar_type(), "A_log and dt_bias must be [HV] of one dtype");
+  TORCH_CHECK(a.scalar_type() == mixed_qkv.scalar_type() && b.scalar_type() == mixed_qkv.scalar_type(),
+              "a and b must have the dtype of mixed_qkv");
+  TORCH_CHECK(heads > 0 && head_dim > 0 && mixed_qkv.size(1) == (2 * heads + a.size(1)) * head_dim,
+              "mixed_qkv width must be 2*H*K + HV*K");
+  TORCH_CHECK(dq.dim() == 3 && dq.size(0) == a.size(0) && dq.size(1) == heads && dq.size(2) == head_dim &&
+              dk.sizes() == dq.sizes() && dg.sizes() == a.sizes() && dbeta.sizes() == a.sizes(),
+              "dq / dk must be [T, H, K] and dg / dbeta [T, HV]");
   TORCH_CHECK(dq.scalar_type() == torch::kFloat32 && dk.scalar_type() == torch::kFloat32 &&
-              dg.scalar_type() == torch::kFloat32 && dbeta.scalar_type() == torch::kFloat32 &&
-              dq.is_contiguous() && dk.is_contiguous() && dg.is_contiguous() && dbeta.is_contiguous(),
-              "gradients must be contiguous FP32");
+              dg.scalar_type() == torch::kFloat32 && dbeta.scalar_type() == torch::kFloat32,
+              "gradients must be FP32");
   auto f32 = mixed_qkv.options().dtype(torch::kFloat32);
   auto dqkv = torch::zeros_like(mixed_qkv);
   auto da = torch::empty_like(a);

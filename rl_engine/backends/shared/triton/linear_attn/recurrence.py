@@ -22,7 +22,10 @@ try:
 except ImportError:  # pragma: no cover - Triton is optional
     _TRITON_AVAILABLE = False
 
-from rl_engine.backends.cuda.linear_attn.recurrence import validate_recurrence_arguments
+from rl_engine.backends.cuda.linear_attn.recurrence import (
+    GdnCheckpoints,
+    validate_recurrence_arguments,
+)
 
 RECURRENCE_BACKEND_ID = "rlkernel.gdn_recurrence_token_serial.triton.v1"
 
@@ -157,11 +160,11 @@ def gdn_recurrence_with_checkpoints_triton(
     *,
     interval: int,
     out_fp32: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Like ``gdn_recurrence_triton``; also return ``ckpt [N, ceil(max_len / interval), HV, V, K]``.
-
-    ``ckpt[n, j]`` is the state of sequence ``n`` before its token ``j * interval``.
-    """
+) -> tuple[torch.Tensor, torch.Tensor, GdnCheckpoints]:
+    """Like ``gdn_recurrence_triton``; also return the ``GdnCheckpoints`` for the backward."""
     if interval <= 0:
         raise ValueError("interval must be positive")
-    return _forward(q, k, v, g, beta, state, cu_seqlens, slots, out_fp32, int(interval))
+    out, new_state, states = _forward(
+        q, k, v, g, beta, state, cu_seqlens, slots, out_fp32, int(interval)
+    )
+    return out, new_state, GdnCheckpoints(states, int(interval))

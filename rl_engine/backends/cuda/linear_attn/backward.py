@@ -14,8 +14,16 @@ from __future__ import annotations
 
 import torch
 
-from rl_engine.backends.cuda.linear_attn.causal_conv1d import prepare_packed_arguments
+from rl_engine.backends.cuda.linear_attn.causal_conv1d import (
+    prepare_packed_arguments,
+    validate_conv_bias,
+)
 from rl_engine.backends.cuda.linear_attn.gates_l2norm import validate_gates_l2norm_arguments
+from rl_engine.backends.cuda.linear_attn.recurrence import (
+    GdnCheckpoints,
+    validate_checkpoints,
+    validate_recurrence_arguments,
+)
 from rl_engine.backends.extension import _C, _EXT_AVAILABLE
 
 BACKWARD_BACKEND_ID = "rlkernel.gdn_backward.cuda.v1"
@@ -50,13 +58,21 @@ def gdn_conv_backward_cuda(
     ``dnew_state`` is the gradient of the returned state bank (None means zero); ``dstate`` is the
     gradient of the input bank (pass-through for slots the call did not touch).
     """
-    _require("gdn_conv_backward", "reduce_rows_fp32_left_fold")
+    _require("gdn_conv_backward")
     if activation not in (None, "silu", "swish"):
         raise ValueError(f"activation must be None, 'silu' or 'swish', got {activation!r}")
     cu32, slots64 = prepare_packed_arguments(x, weight, state, cu_seqlens, slots)
-    if dout.shape != x.shape or dout.dtype != x.dtype or not dout.is_contiguous():
+    validate_conv_bias(bias, weight, x)
+    if (
+        dout.shape != x.shape
+        or dout.dtype != x.dtype
+        or dout.device != x.device
+        or not dout.is_contiguous()
+    ):
         raise ValueError("dout must be contiguous and match x")
-    if dnew_state is not None and dnew_state.shape != state.shape:
+    if dnew_state is not None and (
+        dnew_state.shape != state.shape or dnew_state.device != state.device
+    ):
         raise ValueError("dnew_state must match the state bank")
     dx, dstate, dweight, dbias = _C.gdn_conv_backward(
         x,
@@ -103,8 +119,13 @@ def gdn_gates_l2norm_backward_cuda(
         ("dg", dg, (tokens, hv)),
         ("dbeta", dbeta, (tokens, hv)),
     ):
-        if tensor.shape != shape or tensor.dtype != torch.float32 or not tensor.is_contiguous():
-            raise ValueError(f"{name} must be contiguous FP32 {shape}")
+        if (
+            tensor.shape != shape
+            or tensor.dtype != torch.float32
+            or tensor.device != mixed_qkv.device
+            or not tensor.is_contiguous()
+        ):
+            raise ValueError(f"{name} must be contiguous FP32 {shape} on the input device")
     dqkv, da, db, dA_rows, ddt_rows = _C.gdn_gates_l2norm_backward(
         mixed_qkv,
         a,
@@ -138,26 +159,26 @@ def gdn_recurrence_backward_cuda(
     state: torch.Tensor,
     cu_seqlens: torch.Tensor,
     slots: torch.Tensor,
-    ckpt: torch.Tensor,
+    ckpt: GdnCheckpoints,
     dout: torch.Tensor,
     *,
-    interval: int,
     dnew_state: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, ...]:
     """Return ``(dq, dk, dv, dg, dbeta, dstate)`` of ``gdn_recurrence_with_checkpoints_cuda``.
 
-    ``ckpt`` and ``interval`` come from the forward. ``dnew_state`` is the gradient of the returned
-    state bank (None means zero); ``dstate`` is the gradient of the input bank (pass-through for
-    slots the call did not touch). The result does not depend on ``interval``.
+    ``ckpt`` comes from that forward and carries its interval. ``dnew_state`` is the gradient of the
+    returned state bank (None means zero); ``dstate`` is the gradient of the input bank
+    (pass-through for slots the call did not touch). The result does not depend on the interval.
     """
-    from rl_engine.backends.cuda.linear_attn.recurrence import validate_recurrence_arguments
-
     _require("gdn_recurrence_backward")
     cu32, slots64 = validate_recurrence_arguments(q, k, v, g, beta, state, cu_seqlens, slots)
     if dout.shape != v.shape or dout.device != v.device:
         raise ValueError("dout must match the output shape [T, HV, V]")
-    if dnew_state is not None and dnew_state.shape != state.shape:
+    if dnew_state is not None and (
+        dnew_state.shape != state.shape or dnew_state.device != state.device
+    ):
         raise ValueError("dnew_state must match the state bank")
+    validate_checkpoints(ckpt, state, cu32)
     if dnew_state is None:
         dnew_state = torch.zeros(state.shape, dtype=torch.float32, device=state.device)
     heads, hv = q.shape[1], v.shape[1]
@@ -168,11 +189,11 @@ def gdn_recurrence_backward_cuda(
         g,
         beta,
         dout.float().contiguous(),
-        ckpt,
+        ckpt.states,
         dnew_state,
         cu32,
         slots64,
-        int(interval),
+        ckpt.interval,
     )
 
     def group_sum(x: torch.Tensor) -> torch.Tensor:

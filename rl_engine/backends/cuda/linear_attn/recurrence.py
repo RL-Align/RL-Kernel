@@ -17,11 +17,37 @@ Qwen3.8-27B: 16 q/k heads, 48 value heads, K = V = 128, state ``[slots, 48, 128,
 
 from __future__ import annotations
 
+from typing import NamedTuple
+
 import torch
 
 from rl_engine.backends.extension import _C, _EXT_AVAILABLE
 
 RECURRENCE_BACKEND_ID = "rlkernel.gdn_recurrence_token_serial.cuda.v1"
+
+
+class GdnCheckpoints(NamedTuple):
+    """States saved by a checkpointing forward, together with the interval they were taken at.
+
+    ``states[n, j]`` is the state of sequence ``n`` before its token ``j * interval``.
+    """
+
+    states: torch.Tensor  # [N, ceil(max_len / interval), HV, V, K] in the state dtype
+    interval: int
+
+
+def validate_checkpoints(ckpt: GdnCheckpoints, state: torch.Tensor, cu32: torch.Tensor) -> None:
+    """Fail closed unless ``ckpt`` has the shape, dtype and device of this packed call."""
+    if not isinstance(ckpt, GdnCheckpoints) or ckpt.interval <= 0:
+        raise ValueError("ckpt must be the GdnCheckpoints returned by the forward")
+    lengths = (cu32[1:] - cu32[:-1]).tolist()
+    nchunks = (max(lengths, default=0) + ckpt.interval - 1) // ckpt.interval
+    shape = (len(lengths), nchunks, *state.shape[1:])
+    states = ckpt.states
+    if states.shape != shape:
+        raise ValueError(f"ckpt.states must be {shape}, got {tuple(states.shape)}")
+    if states.dtype != state.dtype or states.device != state.device or not states.is_contiguous():
+        raise ValueError("ckpt.states must be contiguous in the dtype and on the device of state")
 
 
 def validate_recurrence_arguments(
@@ -111,17 +137,18 @@ def gdn_recurrence_with_checkpoints_cuda(
     *,
     interval: int,
     out_fp32: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Like ``gdn_recurrence_cuda``; also return ``ckpt [N, ceil(max_len / interval), HV, V, K]``.
+) -> tuple[torch.Tensor, torch.Tensor, GdnCheckpoints]:
+    """Like ``gdn_recurrence_cuda``; also return the ``GdnCheckpoints`` for the backward.
 
-    ``ckpt[n, j]`` is the state of sequence ``n`` before its token ``j * interval``. Its bits are
-    those of the forward state, so the backward replay does not depend on ``interval``.
+    The saved bits are those of the forward state, so the backward replay does not depend on
+    ``interval``.
     """
     if not (_EXT_AVAILABLE and hasattr(_C, "gdn_recurrence_token_serial")):
         raise RuntimeError("gdn recurrence CUDA extension is unavailable; rebuild rl_engine._C")
     if interval <= 0:
         raise ValueError("interval must be positive")
     cu32, slots64 = validate_recurrence_arguments(q, k, v, g, beta, state, cu_seqlens, slots)
-    return _C.gdn_recurrence_token_serial(
+    out, new_state, states = _C.gdn_recurrence_token_serial(
         q, k, v, g, beta, state, cu32, slots64, out_fp32, int(interval)
     )
+    return out, new_state, GdnCheckpoints(states, int(interval))

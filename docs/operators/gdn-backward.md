@@ -16,6 +16,15 @@ input bank; slots a call did not touch pass the new-state gradient through.
 
 ## Recurrence backward and the checkpoint interval
 
+```python
+out, new_state, ckpt = gdn_recurrence_with_checkpoints_cuda(q, k, v, g, beta, state, cu, slots, interval=16)
+dq, dk, dv, dg, dbeta, dstate = gdn_recurrence_backward_cuda(q, k, v, g, beta, state, cu, slots, ckpt, dout)
+```
+
+`ckpt` is a `GdnCheckpoints(states, interval)`, so the backward cannot be given another interval than the
+forward's. The call fails unless `states` is `[N, ceil(max_len / interval), HV, V, K]` in the dtype and on the
+device of `state`.
+
 The forward saves the state before every `interval`-th token of each sequence. The backward walks the chunks from
 the last to the first: a replay kernel re-runs the forward arithmetic (same lane-strided fold, xor butterfly,
 explicit IEEE operations and per-token state rounding) from the checkpoint, so the replayed states are bit-identical to
@@ -37,6 +46,9 @@ independent of `interval`; the interval only trades scratch memory against repla
 and follow the token order of the call (as every raw dW of this roadmap). `dx`, `dstate`, `da`, `db`, `dq`, `dk`, `dv`,
 `dg` and `dbeta` of one sequence do not depend on the other sequences of the call or on the slot.
 
+This does **not** yet meet RFC #954 §4 item 17 (bitwise dW under reordering the same contributions): that needs
+the per-token rows and a keyed reduction, which this operator does not expose yet.
+
 ## Triton ports
 
 `rl_engine/backends/shared/triton/linear_attn/backward.py` (`gdn_conv_backward_triton`, `gdn_gates_l2norm_backward_triton`,
@@ -46,7 +58,9 @@ not equal to the CUDA path: the ports are held to the FP64 autograd golden with 
 reproducibility and to the same per-sequence invariances, and the CUDA-vs-Triton distance is measured
 (`[triton-vs-cuda ...]`, about 1e-7 in FP32). The recurrence port splits the 128 value rows into 8 blocks of 16;
 the block partials of `dq`, `dk`, `dg` and `dbeta` are written to separate slots and summed in ascending block order
-(no atomics).
+(no atomics). Its replay scratch is `slots * HV * 8 * interval * 16 * 128` FP32 values (about 6 MiB per sequence
+and value head at `interval=64`, i.e. `4 * interval * HV * 128 * 128` bytes per sequence), so lower `interval`
+for large batches. It needs a power-of-two head dim of at least 16.
 
 ## Validation
 

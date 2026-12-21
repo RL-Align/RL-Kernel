@@ -256,13 +256,23 @@ void gdn_recurrence_backward_cuda(
     if (slots.size(0) == 0 || q.size(0) == 0) {
         return;
     }
+#if !defined(USE_ROCM)
+    const c10::cuda::CUDAGuard device_guard(q.device());
+#endif
     const size_t smem = (2 * kRows * kPad + 2 * kRows) * sizeof(float);
     dim3 grid(static_cast<unsigned>(slots.size(0)), static_cast<unsigned>(v.size(1)));
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, ckpt.scalar_type(), "gdn_recurrence_bwd", [&] {
         using s_t = scalar_t;
+        // about 130 KB per block: fails closed on a GPU without that much opt-in shared memory
+#if !defined(USE_ROCM)
+        C10_CUDA_CHECK(cudaFuncSetAttribute(
+            gdn_recurrence_bwd_kernel<s_t>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(smem)));
+#else
         cudaFuncSetAttribute(gdn_recurrence_bwd_kernel<s_t>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                              static_cast<int>(smem));
+#endif
         gdn_recurrence_bwd_kernel<s_t><<<grid, kRows, smem, stream>>>(
             q.data_ptr<float>(), k.data_ptr<float>(), v.data_ptr<float>(), g.data_ptr<float>(),
             beta.data_ptr<float>(), dout.data_ptr<float>(), ckpt.data_ptr<s_t>(),
@@ -271,5 +281,8 @@ void gdn_recurrence_backward_cuda(
             dq_hv.data_ptr<float>(), dk_hv.data_ptr<float>(), dv.data_ptr<float>(), dg.data_ptr<float>(),
             dbeta.data_ptr<float>(), dstate.data_ptr<float>(), static_cast<int>(q.size(1)),
             static_cast<int>(v.size(1)), static_cast<int>(interval), static_cast<int>(nchunks));
+#if !defined(USE_ROCM)
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+#endif
     });
 }

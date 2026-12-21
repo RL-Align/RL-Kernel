@@ -129,7 +129,7 @@ def _rec_grads(args, interval):
         q, k, v, g, beta, state, cu, slots, interval=interval, out_fp32=True
     )
     return gdn_recurrence_backward_triton(
-        q, k, v, g, beta, state, cu, slots, ckpt, dout, interval=interval, dnew_state=dnew
+        q, k, v, g, beta, state, cu, slots, ckpt, dout, dnew_state=dnew
     )
 
 
@@ -146,7 +146,7 @@ def test_recurrence_backward_matches_fp64_autograd_and_cuda(state_dtype, bound):
         q, k, v, g, beta, state, cu, slots, interval=16, out_fp32=True
     )
     cuda = gdn_recurrence_backward_cuda(
-        q, k, v, g, beta, state, cu, slots, ckpt, dout, interval=16, dnew_state=dnew
+        q, k, v, g, beta, state, cu, slots, ckpt, dout, dnew_state=dnew
     )
     gap = {n: _crel(a.float(), b.float()) for n, a, b in zip(NAMES, got, cuda, strict=True)}
     _line("triton-vs-cuda rec", gap, f"{state_dtype} ")
@@ -208,14 +208,14 @@ def test_l1_size_backward_runs_and_reports_time_and_memory():
         q, k, v, g, beta, state, cu, slots, interval=16, out_fp32=True
     )
     gdn_recurrence_backward_triton(  # compile outside the timed call
-        q, k, v, g, beta, state, cu, slots, ckpt, dout, interval=16, dnew_state=dnew
+        q, k, v, g, beta, state, cu, slots, ckpt, dout, dnew_state=dnew
     )
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()
     before = torch.cuda.memory_allocated()
     t0 = time.perf_counter()
     grads = gdn_recurrence_backward_triton(
-        q, k, v, g, beta, state, cu, slots, ckpt, dout, interval=16, dnew_state=dnew
+        q, k, v, g, beta, state, cu, slots, ckpt, dout, dnew_state=dnew
     )
     torch.cuda.synchronize()
     ms = (time.perf_counter() - t0) * 1e3
@@ -224,3 +224,38 @@ def test_l1_size_backward_runs_and_reports_time_and_memory():
         f"[triton-rec-bwd-l1] {ms:.0f} ms for {n} tokens x 48 heads, extra memory {extra:.0f} MiB"
     )
     assert all(torch.isfinite(x.float()).all() for x in grads)
+
+
+def test_gates_backward_folds_every_value_head_beyond_64():
+    hv, tokens = 96, 33
+    g = torch.Generator().manual_seed(3)
+    qkv = torch.randn(tokens, (2 * H + hv) * K, generator=g)
+    a, b = torch.randn(tokens, hv, generator=g), torch.randn(tokens, hv, generator=g)
+    A_log, dt = torch.randn(hv, generator=g) * 0.5, torch.randn(hv, generator=g)
+    dq, dk = torch.randn(tokens, H, K, generator=g), torch.randn(tokens, H, K, generator=g)
+    dg, dbeta = torch.randn(tokens, hv, generator=g), torch.randn(tokens, hv, generator=g)
+    args = [t.to(DEV) for t in (qkv, a, b, A_log, dt, dq, dk, dg, dbeta)]
+    kw = {"num_k_heads": H, "head_dim": K, "scale": SCALE}
+    got = gdn_gates_l2norm_backward_triton(*args, **kw)
+    want = gdn_gates_l2norm_backward_cuda(*args, **kw)
+    for i in (3, 4):  # dA_log, ddt_bias
+        assert bool((got[i][64:] != 0).all())
+        assert _crel(got[i], want[i]) < 1e-5
+
+
+def test_recurrence_backward_triton_fails_closed_on_checkpoints_of_another_call():
+    args = _make([40, 7], slots=[1, 2], state_dtype=torch.bfloat16)
+    q, k, v, g, beta, state, cu, slots, dout, dnew = args
+    _, _, ckpt = gdn_recurrence_with_checkpoints_triton(
+        q, k, v, g, beta, state, cu, slots, interval=16
+    )
+    for bad in (
+        ckpt._replace(interval=8),
+        ckpt._replace(states=ckpt.states[:, :-1].contiguous()),
+        ckpt._replace(states=ckpt.states.float()),
+        ckpt.states,
+    ):
+        with pytest.raises(ValueError, match="ckpt"):
+            gdn_recurrence_backward_triton(
+                q, k, v, g, beta, state, cu, slots, bad, dout, dnew_state=dnew
+            )
