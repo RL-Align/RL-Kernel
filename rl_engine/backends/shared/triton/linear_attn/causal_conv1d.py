@@ -133,6 +133,8 @@ def causal_conv1d_packed_triton(
         raise RuntimeError("Triton is not available")
     if activation not in (None, "silu", "swish"):
         raise ValueError(f"activation must be None, 'silu' or 'swish', got {activation!r}")
+    if not x.is_cuda:
+        raise ValueError("x must be a CUDA tensor")
     cu32, slots64 = prepare_packed_arguments(x, weight, state, cu_seqlens, slots)
     validate_conv_bias(bias, weight, x)
     if bias is not None:

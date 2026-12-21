@@ -167,7 +167,8 @@ def test_training_and_rollout_entries_give_equal_bits(family):
     with torch.no_grad():
         rollout = _op(family, qkv, a, b, A, dt)
     with torch.enable_grad():
-        train = _op(family, qkv, a, b, A.clone().requires_grad_(True).detach(), dt)
+        leaves = (t.clone().requires_grad_(True) for t in (qkv, a, b, A))
+        train = _op(family, *leaves, dt)
     # one-token decode calls (the rollout shape) against the packed training call
     decode = [
         _op(
@@ -266,3 +267,13 @@ def test_l1_size_runs_and_reports_time(family):
     torch.cuda.synchronize()
     print(f"[gates-l1] {family} {(time.perf_counter() - t0) / 5 * 1e3:.2f} ms for 8192 tokens")
     assert all(torch.isfinite(t).all() for t in out)
+
+
+def test_strided_parameter_vectors_give_the_same_bits(family):
+    qkv, a, b, A, dt = _inputs(5)
+    want = _op(family, qkv, a, b, A, dt)
+    strided = tuple(torch.stack([t, -t], dim=1)[:, 0] for t in (A, dt))
+    assert not strided[0].is_contiguous()
+    got = _op(family, qkv, a, b, *strided)
+    assert all(_same(x, y) for x, y in zip(want, got))
+

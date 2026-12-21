@@ -27,6 +27,9 @@ from test_gdn_backward_recurrence import NAMES, _cu, _fp64, _make
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
 pytest.importorskip("triton")
+_C = pytest.importorskip("rl_engine._C")
+if not hasattr(_C, "gdn_recurrence_backward"):  # the tests compare with the CUDA operators
+    pytest.skip("extension built without the GDN backward kernels", allow_module_level=True)
 from rl_engine.backends.cuda.linear_attn.backward import (  # noqa: E402
     gdn_conv_backward_cuda,
     gdn_gates_l2norm_backward_cuda,

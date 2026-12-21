@@ -680,8 +680,9 @@ std::vector<torch::Tensor> gdn_recurrence_token_serial(
                         std::make_pair(slots, "slots")}) {
     rmsnorm_check_input(t.first, t.second);
     TORCH_CHECK(t.first.is_contiguous(), t.second, " must be contiguous");
+    TORCH_CHECK(t.first.device() == q.device(), t.second, " must be on the device of q");
   }
-  TORCH_CHECK(q.dim() == 3 && q.sizes() == k.sizes() && q.scalar_type() == torch::kFloat32 &&
+  TORCH_CHECK(q.dim() == 3 && q.size(1) > 0 && q.sizes() == k.sizes() && q.scalar_type() == torch::kFloat32 &&
               k.scalar_type() == torch::kFloat32, "q and k must be FP32 [T, H, K]");
   TORCH_CHECK(v.dim() == 3 && v.size(0) == q.size(0) && v.size(1) % q.size(1) == 0 &&
               v.size(2) == q.size(2), "v must be [T, HV, V] with V == K and HV a multiple of H");
@@ -745,9 +746,15 @@ std::vector<torch::Tensor> gdn_gates_l2norm(
   TORCH_CHECK(mixed_qkv.is_contiguous() && a.is_contiguous() && b.is_contiguous() &&
               A_log.is_contiguous() && dt_bias.is_contiguous(), "inputs must be contiguous");
   TORCH_CHECK(heads > 0 && head_dim > 0 && head_dim % 32 == 0, "head_dim must be a positive multiple of 32");
-  TORCH_CHECK(a.size(1) % heads == 0, "HV must be a multiple of the q/k head count");
+  TORCH_CHECK(a.size(1) > 0 && a.size(1) % heads == 0,
+              "HV must be a positive multiple of the q/k head count");
   TORCH_CHECK(mixed_qkv.size(1) == 2 * heads * head_dim + a.size(1) * head_dim,
               "mixed_qkv width must be 2*H*K + HV*V with V == K");
+  for (const auto& t : {std::make_pair(mixed_qkv, "mixed_qkv"), std::make_pair(A_log, "A_log")}) {
+    TORCH_CHECK(t.first.scalar_type() == torch::kFloat32 ||
+                t.first.scalar_type() == torch::kBFloat16 || t.first.scalar_type() == torch::kHalf,
+                t.second, " must be FP32, BF16 or FP16");
+  }
   auto f32 = mixed_qkv.options().dtype(torch::kFloat32);
   auto q = torch::empty({mixed_qkv.size(0), heads, head_dim}, f32);
   auto k = torch::empty({mixed_qkv.size(0), heads, head_dim}, f32);
@@ -774,6 +781,16 @@ std::vector<torch::Tensor> causal_conv1d_packed_forward(
   rmsnorm_check_input(state, "state");
   rmsnorm_check_input(cu_seqlens, "cu_seqlens");
   rmsnorm_check_input(slots, "slots");
+  for (const auto& t : {std::make_pair(x, "x"), std::make_pair(weight, "weight"),
+                        std::make_pair(state, "state")}) {
+    TORCH_CHECK(t.first.scalar_type() == torch::kFloat32 ||
+                t.first.scalar_type() == torch::kBFloat16 || t.first.scalar_type() == torch::kHalf,
+                t.second, " must be FP32, BF16 or FP16");
+  }
+  for (const auto& t : {std::make_pair(weight, "weight"), std::make_pair(state, "state"),
+                        std::make_pair(cu_seqlens, "cu_seqlens"), std::make_pair(slots, "slots")}) {
+    TORCH_CHECK(t.first.device() == x.device(), t.second, " must be on the device of x");
+  }
   TORCH_CHECK(x.dim() == 2, "x must be 2D [T, C]");
   TORCH_CHECK(weight.dim() == 2 && weight.size(0) == x.size(1), "weight must be [C, W]");
   TORCH_CHECK(state.dim() == 3 && state.size(1) == x.size(1) && state.size(2) == weight.size(1) - 1,

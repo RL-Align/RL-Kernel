@@ -249,3 +249,15 @@ def test_l1_size_runs_and_is_split_invariant(family):
     a, mid = _conv(family, x[:1024].contiguous(), weight, state, _cu(1024), slot, bias=bias)
     b, end = _conv(family, x[1024:].contiguous(), weight, mid, _cu(n - 1024), slot, bias=bias)
     assert _same(torch.cat([a, b]), full) and _same(end, full_state)
+
+
+@pytest.mark.parametrize("family", ["cuda", "triton"])
+def test_float64_and_host_inputs_are_rejected(family):
+    reason = _family_skip(family)
+    if reason:
+        pytest.skip(reason)
+    x, weight, bias, state, cu, slots = _make([5, 4])
+    with pytest.raises(ValueError, match="FP32, BF16 or FP16"):
+        _conv(family, x.double(), weight.double(), state.double(), cu, slots)
+    with pytest.raises(ValueError, match="CUDA"):
+        _conv(family, x.cpu(), weight.cpu(), state.cpu(), cu.cpu(), slots.cpu())
