@@ -468,6 +468,16 @@ std::vector<torch::Tensor> causal_conv1d_packed_forward(
   rmsnorm_check_input(state, "state");
   rmsnorm_check_input(cu_seqlens, "cu_seqlens");
   rmsnorm_check_input(slots, "slots");
+  for (const auto& t : {std::make_pair(x, "x"), std::make_pair(weight, "weight"),
+                        std::make_pair(state, "state")}) {
+    TORCH_CHECK(t.first.scalar_type() == torch::kFloat32 ||
+                t.first.scalar_type() == torch::kBFloat16 || t.first.scalar_type() == torch::kHalf,
+                t.second, " must be FP32, BF16 or FP16");
+  }
+  for (const auto& t : {std::make_pair(weight, "weight"), std::make_pair(state, "state"),
+                        std::make_pair(cu_seqlens, "cu_seqlens"), std::make_pair(slots, "slots")}) {
+    TORCH_CHECK(t.first.device() == x.device(), t.second, " must be on the device of x");
+  }
   TORCH_CHECK(x.dim() == 2, "x must be 2D [T, C]");
   TORCH_CHECK(weight.dim() == 2 && weight.size(0) == x.size(1), "weight must be [C, W]");
   TORCH_CHECK(state.dim() == 3 && state.size(1) == x.size(1) && state.size(2) == weight.size(1) - 1,
