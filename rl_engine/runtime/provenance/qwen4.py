@@ -5623,9 +5623,12 @@ def _has_normalized_aux_key(aux: Mapping[str, str], normalized_key: str) -> bool
 
 _AUX_KERNEL_EVIDENCE_FIELDS = frozenset({"strict_core_id", "core_id", "kernel_id"})
 _AUX_SCHEDULE_EVIDENCE_FIELDS = frozenset({"strict_schedule", "schedule_id"})
-_AUX_ACCUMULATOR_EVIDENCE_FIELDS = frozenset(
-    {"accumulator_dtype", "acc_dtype", "accum_dtype", "split_kv_accum_dtype"}
+_AUX_SCOPED_ACCUMULATOR_EVIDENCE_FIELDS = frozenset(
+    {"accumulator_dtype", "acc_dtype", "accum_dtype"}
 )
+_AUX_ACCUMULATOR_EVIDENCE_FIELDS = _AUX_SCOPED_ACCUMULATOR_EVIDENCE_FIELDS | {
+    "split_kv_accum_dtype"
+}
 _AUX_REQUESTED_BACKEND_EVIDENCE_FIELDS = frozenset({"requested_backend"})
 
 
@@ -5659,15 +5662,29 @@ def _validate_aux_policy_evidence(
         tail = segments[-1]
         lowered_value = aux_value.strip().lower()
         aux_path = f"{op_path}.auxiliary_evidence.{aux_key}"
-        if any(
-            part
-            in (
-                _AUX_KERNEL_EVIDENCE_FIELDS
-                | _AUX_SCHEDULE_EVIDENCE_FIELDS
-                | _AUX_ACCUMULATOR_EVIDENCE_FIELDS
-                | _AUX_REQUESTED_BACKEND_EVIDENCE_FIELDS
-            )
-            for part in segments[:-1]
+        kernel_path = _aux_source_field_recognized(
+            segments, _AUX_KERNEL_EVIDENCE_FIELDS, _SOURCE_FIELD_SCOPES
+        )
+        schedule_path = _aux_source_field_recognized(
+            segments, _AUX_SCHEDULE_EVIDENCE_FIELDS, _SOURCE_FIELD_SCOPES
+        )
+        acc_path = _aux_source_field_recognized(
+            segments, _AUX_SCOPED_ACCUMULATOR_EVIDENCE_FIELDS, _SOURCE_FIELD_SCOPES
+        )
+        split_acc_path = tail == "split_kv_accum_dtype"
+        requested_path = _aux_source_field_recognized(
+            segments, _AUX_REQUESTED_BACKEND_EVIDENCE_FIELDS, _REQUESTED_BACKEND_SCOPES
+        )
+        if _aux_source_field_malformed(
+            segments,
+            _AUX_KERNEL_EVIDENCE_FIELDS
+            | _AUX_SCHEDULE_EVIDENCE_FIELDS
+            | _AUX_SCOPED_ACCUMULATOR_EVIDENCE_FIELDS,
+            _SOURCE_FIELD_SCOPES,
+        ) or _aux_source_field_malformed(
+            segments,
+            _AUX_REQUESTED_BACKEND_EVIDENCE_FIELDS,
+            _REQUESTED_BACKEND_SCOPES,
         ):
             _add_issue(
                 issues,
@@ -5675,7 +5692,7 @@ def _validate_aux_policy_evidence(
                 aux_path,
                 "malformed kernel/schedule/accumulator/requested auxiliary path",
             )
-        if tail in _AUX_REQUESTED_BACKEND_EVIDENCE_FIELDS:
+        if requested_path:
             if not aux_value.strip():
                 _add_issue(
                     issues,
@@ -5690,7 +5707,7 @@ def _validate_aux_policy_evidence(
                     aux_path,
                     "auxiliary requested_backend evidence conflicts with entry requested_backend",
                 )
-        if tail in _AUX_KERNEL_EVIDENCE_FIELDS:
+        if kernel_path:
             if not aux_value.strip():
                 _add_issue(
                     issues,
@@ -5705,7 +5722,7 @@ def _validate_aux_policy_evidence(
                     aux_path,
                     "auxiliary kernel_id evidence conflicts with entry kernel_id",
                 )
-        if tail in _AUX_SCHEDULE_EVIDENCE_FIELDS:
+        if schedule_path:
             if not aux_value.strip():
                 _add_issue(
                     issues,
@@ -5720,7 +5737,7 @@ def _validate_aux_policy_evidence(
                     aux_path,
                     "auxiliary schedule_id evidence conflicts with entry schedule_id",
                 )
-        if tail in _AUX_ACCUMULATOR_EVIDENCE_FIELDS:
+        if acc_path or split_acc_path:
             try:
                 normalized_acc = normalize_accumulator_dtype(aux_value)
             except ValueError:
@@ -6902,17 +6919,6 @@ _QSA_PREFIX_DESCRIPTOR_FIELDS = frozenset(
 )
 
 
-def _normalized_field_path_matches(path: tuple[str, ...], field: str) -> bool:
-    if not path:
-        return False
-    if path[-1] == field:
-        return True
-    parts = tuple(field.split("_"))
-    if len(parts) > 1 and len(path) >= len(parts) and path[-len(parts) :] == parts:
-        return True
-    return False
-
-
 def _descriptor_field_suffix_len(path: tuple[str, ...], field: str) -> int:
     if not path:
         return 0
@@ -6945,17 +6951,6 @@ def _is_qsa_prefixed_value(value: str) -> bool:
     )
 
 
-def _list_index_boundary(path: tuple[str, ...]) -> tuple[str, ...]:
-    for index in range(len(path) - 1, -1, -1):
-        if path[index].isdigit():
-            return path[: index + 1]
-    return ()
-
-
-def _path_prefix_relation(left: tuple[str, ...], right: tuple[str, ...]) -> bool:
-    return len(left) <= len(right) and right[: len(left)] == left
-
-
 def _iter_standard_attention_entries(
     value: Any, path: tuple[str, ...] = ()
 ) -> Iterator[tuple[tuple[str, ...], str]]:
@@ -6978,38 +6973,35 @@ def _iter_standard_attention_entries(
                 yield from _iter_standard_attention_entries(item, (*path, str(index)))
 
 
+def _normalize_descriptor_scope(scope: tuple[str, ...]) -> tuple[str, ...]:
+    # "semantic" is a dotted-alias namespace for the semantic_op field family
+    # (e.g. semantic.op / semantic.backend_id), not a distinct descriptor.
+    return tuple(part for part in scope if part != "semantic")
+
+
 def _qsa_prefixed_scopes(
     entries: Sequence[tuple[tuple[str, ...], str]],
-) -> list[tuple[tuple[str, ...], tuple[str, ...]]]:
-    scopes: list[tuple[tuple[str, ...], tuple[str, ...]]] = []
+) -> list[tuple[str, ...]]:
+    scopes: list[tuple[str, ...]] = []
     for path, value in entries:
-        field, _length = _descriptor_field_match(path)
+        field, length = _descriptor_field_match(path)
         if field is None:
             continue
         if _is_qsa_prefixed_value(value):
-            scopes.append((path[:-1], _list_index_boundary(path)))
+            scopes.append(_normalize_descriptor_scope(path[:-length]))
     return scopes
 
 
 def _qsa_scope_exempts(
     path: tuple[str, ...],
     field: str,
-    qsa_scopes: Sequence[tuple[tuple[str, ...], tuple[str, ...]]],
+    qsa_scopes: Sequence[tuple[str, ...]],
 ) -> bool:
-    if not _descriptor_field_suffix_len(path, field):
+    length = _descriptor_field_suffix_len(path, field)
+    if not length:
         return False
-    scope = path[:-1]
-    boundary = _list_index_boundary(path)
-    for qsa_scope, qsa_boundary in qsa_scopes:
-        if qsa_boundary != boundary:
-            continue
-        if qsa_scope == scope:
-            return True
-        if qsa_scope and _path_prefix_relation(qsa_scope, scope):
-            return True
-        if scope and _path_prefix_relation(scope, qsa_scope):
-            return True
-    return False
+    scope = _normalize_descriptor_scope(path[:-length])
+    return scope in qsa_scopes
 
 
 def _standard_attention_entry_hits(
@@ -7048,11 +7040,6 @@ def _standard_attention_entry_hits(
             hits.append((path, value))
             continue
     return hits
-
-
-def _qsa_prefixed_descriptor(mapping: Mapping[str, Any]) -> bool:
-    entries = list(_iter_standard_attention_entries(mapping))
-    return bool(_qsa_prefixed_scopes(entries))
 
 
 _STANDARD_IDENTITY_KEYS = frozenset(
@@ -7173,6 +7160,96 @@ def _source_single_value(
     return values[0]
 
 
+_SOURCE_FIELD_SCOPES: tuple[tuple[str, ...], ...] = (
+    (),
+    ("execution",),
+    ("execution", "operator"),
+    ("execution", "sequences", "operator"),
+    ("contract", "reduction"),
+    ("execution", "contract", "reduction"),
+)
+_REQUESTED_BACKEND_SCOPES: tuple[tuple[str, ...], ...] = (
+    (),
+    ("execution",),
+    ("execution", "operator"),
+)
+_AUX_SOURCE_SINGLE_PREFIXES = frozenset({"registry", "vllm", "megatron", "vime"})
+
+
+def _source_path_is_recognized(
+    path: tuple[str, ...], tail: str, scopes: Sequence[tuple[str, ...]]
+) -> bool:
+    if any(path == (*scope, tail) for scope in scopes):
+        return True
+    if any(part in _OPAQUE_PROVENANCE_SEGMENTS for part in path[:-1]):
+        return True
+    # depth >= 3 mappings are hashed during flattening; adapters must still
+    # cross-check them before hashing.
+    return len(path) > 3
+
+
+def _source_path_is_malformed_extension(
+    path: tuple[str, ...], fields: frozenset[str], scopes: Sequence[tuple[str, ...]]
+) -> bool:
+    for scope in scopes:
+        for field in fields:
+            allowed = (*scope, field)
+            if len(path) > len(allowed) and path[: len(allowed)] == allowed:
+                return True
+    return False
+
+
+def _aux_relative_source_segments(segments: tuple[str, ...]) -> tuple[str, ...]:
+    if len(segments) >= 2 and segments[:2] == ("operator_readback", "provenance"):
+        relative = segments[2:]
+    elif segments and segments[0] in _AUX_SOURCE_SINGLE_PREFIXES:
+        relative = segments[1:]
+    else:
+        relative = segments
+    return tuple(part for part in relative if not part.isdigit())
+
+
+def _aux_source_field_recognized(
+    segments: tuple[str, ...],
+    fields: frozenset[str],
+    scopes: Sequence[tuple[str, ...]],
+) -> bool:
+    relative = _aux_relative_source_segments(segments)
+    if not relative or relative[-1] not in fields:
+        return False
+    return _source_path_is_recognized(relative, relative[-1], scopes)
+
+
+def _aux_source_field_malformed(
+    segments: tuple[str, ...],
+    fields: frozenset[str],
+    scopes: Sequence[tuple[str, ...]],
+) -> bool:
+    relative = _aux_relative_source_segments(segments)
+    return _source_path_is_malformed_extension(relative, fields, scopes)
+
+
+def _collect_scoped_source_values(
+    provenance: Mapping[str, Any],
+    fields: frozenset[str],
+    scopes: Sequence[tuple[str, ...]],
+    *,
+    label: str,
+) -> dict[tuple[str, ...], list[Any]]:
+    found: dict[tuple[str, ...], list[Any]] = {}
+    for path, raw in iter_normalized_mapping_entries(provenance):
+        if has_malformed_field_segments(".".join(path)):
+            raise ValueError(f"malformed dotted {label} source path at {'.'.join(path)}")
+        tail = path[-1] if path else ""
+        if tail in fields and _source_path_is_recognized(path, tail, scopes):
+            if raw is not None:
+                found.setdefault(path, []).append(raw)
+            continue
+        if _source_path_is_malformed_extension(path, fields, scopes):
+            raise ValueError(f"malformed dotted {label} source path at {'.'.join(path)}")
+    return found
+
+
 def _cross_check_source_fields(
     provenance: Mapping[str, Any],
     *,
@@ -7184,22 +7261,10 @@ def _cross_check_source_fields(
     kernel_fields = frozenset({"strict_core_id", "core_id", "kernel_id"})
     schedule_fields = frozenset({"strict_schedule", "schedule_id"})
     acc_fields = frozenset({"accumulator_dtype", "acc_dtype", "accum_dtype"})
-    all_fields = kernel_fields | schedule_fields | acc_fields | {"split_kv_accum_dtype"}
-    scopes: tuple[tuple[str, ...], ...] = (
-        (),
-        ("execution",),
-        ("execution", "operator"),
-        ("execution", "sequences", "operator"),
-        ("contract", "reduction"),
-        ("execution", "contract", "reduction"),
+    all_fields = kernel_fields | schedule_fields | acc_fields
+    values = _collect_scoped_source_values(
+        provenance, all_fields, _SOURCE_FIELD_SCOPES, label="source field"
     )
-    allowed_paths = {
-        (*scope, field)
-        for scope in scopes
-        for field in all_fields
-        if field != "split_kv_accum_dtype"
-    }
-    values = _source_path_values(provenance, allowed_paths, label="source field")
     # split_kv_accum_dtype is accepted wherever present (top-level, scope maps,
     # split_kv/nested plan maps) and normalized identically.
     split_acc_paths: dict[str, list[Any]] = {}
@@ -7306,16 +7371,16 @@ def _extract_dispatch_target(
 
 
 def _extract_recorded_requested_backend(provenance: Mapping[str, Any]) -> str | None:
-    paths = {
-        ("requested_backend",),
-        ("execution", "requested_backend"),
-        ("execution", "operator", "requested_backend"),
-    }
-    found = _source_path_values(provenance, paths, label="requested_backend")
+    found = _collect_scoped_source_values(
+        provenance,
+        frozenset({"requested_backend"}),
+        _REQUESTED_BACKEND_SCOPES,
+        label="requested_backend",
+    )
     values: list[tuple[str, str]] = []
-    for path, path_values in found.items():
+    for path in sorted(found):
         path_label = ".".join(path)
-        for value in path_values:
+        for value in found[path]:
             if value is None:
                 continue
             if not isinstance(value, str) or not value.strip():

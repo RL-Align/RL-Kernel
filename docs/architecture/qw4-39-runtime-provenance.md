@@ -872,7 +872,11 @@ Entry fields: `requested_backend`, `actual_backend`, `platform`, `kernel_id`, `s
   entry fields (`OPERATOR_POLICY_MISMATCH`/`OPERATOR_ACCUMULATOR_DTYPE`); all backend-evidence
   tails (`implementation_reference`, `concrete_implementation`, `factory_reference`,
   `concrete_backend`, `actual_backend`, `gemm_backend`, `backend_id`) reject blank/reference/
-  placeholder values; malformed dotted suffixes over these fields fail closed. Raw-field
+  placeholder values; malformed dotted suffixes over these fields fail closed. Raw and aux
+  field recognition share the same documented scopes and additionally inspect opaque/hashed
+  nested subtrees (`semantic_instance`/`deterministic_projection` and depth>=3 mappings that
+  flattening would hash), while nested scopes outside them (for example `provider.requested_backend`
+  under `provider`) are ignored consistently on every path. Raw-field
   extraction of the scalar `execution.operator`/`operator` backend aliases collects all
   normalized occurrences before selecting a value, rejecting conflicts regardless of mapping
   key insertion order and using fixed `execution.operator` > `operator` precedence, so
@@ -1114,9 +1118,11 @@ a scope outside the role's catalog scope raises. Field sourcing is explicit per 
     "megatron_sbh_zigzag_cp","megatron_thd_packed_zigzag_cp"}` or starts
     `vllm_pcp_interleaved_kv`;
   - `semantic_op == "attention"` (only when its own descriptor scope is NOT QSA-prefixed:
-    QSA prefix exemption is evaluated per descriptor/mapping/list element/dotted-path scope,
-    so a QSA-prefixed sibling sequence/descriptor cannot mask a non-QSA
-    `semantic_op=="attention"`; QSA-prefixed backend_id/semantic_op/implementation_reference/
+    QSA prefix exemption is evaluated per exact descriptor scope with the full matched field
+    suffix stripped (so dotted underscore aliases such as `semantic.op` and `semantic.backend_id`
+    resolve to the same scope, while a QSA-prefixed sibling sequence/list element or nested
+    `semantic_instance` mapping cannot mask a separate non-QSA `semantic_op=="attention"`;
+    ancestor/descendant scope merging is not used); QSA-prefixed backend_id/semantic_op/implementation_reference/
     factory_reference starts `qwen4.qsa.`/`qsa.` or semantic_op equals `qsa_attention`;
     QSA descriptors may reuse `semantic_op=="attention"` within that scope without being
     flagged, while standard descriptor IDs still flag) or contract mapping/`AttentionContract.to_dict()`
@@ -1146,8 +1152,8 @@ a scope outside the role's catalog scope raises. Field sourcing is explicit per 
     `aiter.rocm.`, `flashinfer_batch_`.
   One shared detector is called by **every** adapter over its source payload; indicator
   field names (and QSA-prefix descriptor fields) are matched through the shared normalized
-  dotted-path rule (`_normalized_field_path_matches` over `iter_normalized_mapping_entries`),
-  so case, dotted-key, and nested-mapping aliases (for example `Attention_Backend`,
+  dotted-path/suffix rule (`_iter_standard_attention_entries` plus
+  `_descriptor_field_suffix_len`), so case, dotted-key, and nested-mapping aliases (for example `Attention_Backend`,
   `Framework_Layout`, `Semantic_Op`, `Semantic.Op`, or nested `execution.Framework_Layout`)
   are classified identically and cannot bypass the standard-vs-QSA domain check:
   dispatch scans top-level fields, `execution`, `execution.operator`,
