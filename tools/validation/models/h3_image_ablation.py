@@ -253,8 +253,20 @@ def _trace_step(report: dict[str, Any]) -> int | None:
     return 0
 
 
+def _parse_shard(shard: str) -> tuple[int, int]:
+    """``"K/N"`` with ``0 <= K < N``."""
+
+    try:
+        k, n = (int(v) for v in shard.split("/"))
+    except ValueError:
+        raise SystemExit(f"--shard is K/N, got {shard!r}") from None
+    if not 0 <= k < n:
+        raise SystemExit(f"--shard K/N needs 0 <= K < N, got {shard!r}")
+    return k, n
+
+
 def _shard(arms: list[ab.ImageAblation], shard: str) -> list[ab.ImageAblation]:
-    k, n = (int(v) for v in shard.split("/"))
+    k, n = _parse_shard(shard)
     return [a for i, a in enumerate(arms) if i % n == k]
 
 
@@ -265,6 +277,7 @@ def _write_arm(fdir: Path, ablation: ab.ImageAblation, out: dict[str, Any]) -> N
 
 
 def run_phase(args: argparse.Namespace) -> int:
+    _parse_shard(args.shard)
     fixtures = STEP_TOOL._chain_fixtures(args.root)
     names = args.fixtures.split(",")
     texts_dir = args.out / "texts"
@@ -319,45 +332,41 @@ def run_phase(args: argparse.Namespace) -> int:
         for ablation in _shard(arms, args.shard):
             key = f"{ablation.row}:{ablation.arm}"
             out: dict[str, Any] = {"ablation": ablation.artifact()}
-            try:  # an explicit --arms list may name arms of the other task
+            probe: ab.AblationRun | None = None
+            try:
+                # an explicit --arms list may name arms of the other task
                 ablation.check_task(request.task)
-            except ab.NotApplicable as exc:
-                out["not_applicable"] = str(exc)
-                fixture_rows[key] = out
-                continue
-            if ablation.arm_spec.kind == "guard":
-                out["guard"] = ab.guard_refusal(ablation, ctx.heads)
-                ok &= bool(out["guard"]["refused"])
-            else:
-                text = texts["strict"]
-                if ablation.arm_spec.needs == "text":
-                    text = texts[TEXT_VARIANTS[key]]
-                try:
+                if ablation.arm_spec.kind == "guard":
+                    out["guard"] = ab.guard_refusal(ablation, ctx.heads)
+                    ok &= bool(out["guard"]["refused"])
+                else:
+                    variant = TEXT_VARIANTS[key] if ablation.arm_spec.needs == "text" else "strict"
+                    if variant not in texts:
+                        raise FileNotFoundError(f"texts/{name}.{variant}.pt: run the text phase")
+                    text = texts[variant]
                     probe, seconds = _timed(
                         lambda: ab.run(request, text, ctx.ab, ablation, prepared=prepared)
                     )
-                except ab.NotApplicable as exc:
-                    out["not_applicable"] = str(exc)
-                    fixture_rows[key] = out
-                    continue
-                except Exception as exc:
-                    # not a declared refusal: this arm failed. Keep the other arms, fail the run.
-                    out["error"] = {"by": type(exc).__name__, "message": str(exc)[:300]}
-                    ok = False
-                if "error" in out:
-                    gc.collect()
-                    torch.cuda.empty_cache()
-                    _write_arm(fdir, ablation, out)
-                    fixture_rows[key] = out
-                    print(name, key, "FAILED", out["error"]["by"], flush=True)
-                    continue
+            except ab.NotApplicable as exc:
+                out["not_applicable"] = str(exc)
+            except Exception as exc:
+                # not a declared refusal: this arm failed. Keep the other arms, fail the run.
+                out["error"] = {"by": type(exc).__name__, "message": str(exc)[:300]}
+                ok = False
+                gc.collect()
+                torch.cuda.empty_cache()
+                print(name, key, "FAILED", out["error"]["by"], flush=True)
+            if probe is not None:
                 report = ab.compare(strict, probe)
                 report["seconds"] = round(seconds, 1)
                 step = _trace_step(report) if not args.no_trace else None
                 if step is not None and probe.refused is None:
                     try:
                         if step not in base_traces:
-                            base_traces = {step: ab.trace_step(ctx.ab, strict, step)}
+                            base_traces.clear()  # one strict trace at a time: free it first
+                            gc.collect()
+                            torch.cuda.empty_cache()
+                            base_traces[step] = ab.trace_step(ctx.ab, strict, step)
                         b = ab.trace_step(ctx.ab, probe, step)
                         drift = hs.first_drift(base_traces[step], b, probe.layout)
                         if drift is not None and drift.get("node"):

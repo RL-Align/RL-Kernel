@@ -71,8 +71,11 @@ def test_registry_covers_the_rfc_matrix() -> None:
         assert row.arms or row.not_runnable or row.covered_by, name
         for arm in row.arms.values():
             assert arm.kind in ("run", "guard") and arm.needs in ("", "strict", "text")
-    body = ab.registry()
-    assert body["sha256"] == ab.registry()["sha256"]
+    # the registry the published B200 and H100 evidence ran; change it on purpose only
+    assert ab.registry()["sha256"] == REGISTRY_SHA256
+
+
+REGISTRY_SHA256 = "1f52e6487f2cc3ad99bf7b75701abce758383bc96f03559c09dbb7f28c1721d4"
 
 
 @pytest.mark.parametrize("spec", [None, "", "  "])
@@ -166,6 +169,7 @@ EXPECTED = {
     ("upscaled", "I6:no_min_area"): ("media_preprocess", "canvas_contract"),
     ("t2i", "I7:channel_last"): ("reference_conditioning.image_rows", None),
     ("t2i", "I8:unscaled"): ("packed_layout.position_ids", None),
+    ("upscaled", "I8:torch_grid"): ("packed_layout.position_ids", None),
     ("t2i", "I15:scalar"): ("decode.canvas_uint8", None),
     ("t2i", "I15:none"): ("decode.canvas_uint8", None),
     ("t2i", "I16:untiled"): ("decode.canvas_uint8", None),
@@ -189,6 +193,22 @@ EXPECTED = {
     ("edit", "I20:flip_vision_row"): ("packed_layout.token_tags", None),
     ("edit", "I21:shared"): ("step.0.timestep_table", None),
 }
+
+
+# run arms without an EXPECTED entry: where they are tested instead
+ELSEWHERE = {
+    "I5:round16": "test_rounding_to_16_is_refused_at_the_patch_grid",
+    "I16:overlap_half": "test_ablated_runs_leave_no_state_behind",
+    "I23:edit_as_t2i": "test_text_variant_arms",
+    "I24:rewrite": "test_text_variant_arms",
+}
+
+
+def test_every_cpu_run_arm_has_a_first_drift_test() -> None:
+    covered = {spec for _, spec in EXPECTED} | set(ELSEWHERE)
+    # "strict" arms need the released kernels, the I19 texts the released text encoder (GPU runs)
+    cpu = {a.label[9:-1] for a in ab.all_arms(kind="run") if a.arm_spec.needs != "strict"}
+    assert cpu - {"I19:truncate64", "I19:no_labels"} <= covered, sorted(cpu - covered)
 
 
 @pytest.mark.parametrize("name, spec", list(EXPECTED), ids=[f"{n}-{s}" for n, s in EXPECTED])
@@ -263,6 +283,10 @@ def test_text_variant_arms() -> None:
     assert ab.compare(_strict(EDIT), probe)["first_drift"]["checkpoint"] == "text.token_ids"
     with pytest.raises(ValueError, match="another prompt"):
         ab.run(EDIT, rewritten, _ctx(), ab.ImageAblation("I19", "no_labels"))
+
+
+def test_the_guard_arms() -> None:
+    assert {a.label[9:-1] for a in ab.all_arms(kind="guard")} == set(GUARD_ERRORS)
 
 
 @pytest.mark.parametrize("spec", [a.label[9:-1] for a in ab.all_arms(kind="guard")])
@@ -386,6 +410,7 @@ def test_runner_arms_of_the_other_task_and_failed_arms(tool, monkeypatch, tmp_pa
     assert _tool_main(tool, monkeypatch, *run, *fixtures, "--arms", arms) == 0
     row = json.loads((tmp_path / "shard-0of1.json").read_text())["fixtures"]["t2i_upscaled"]
     assert "applies to" in row["arms"]["I23:edit_as_t2i"]["not_applicable"]
+    assert (tmp_path / "t2i_upscaled" / "I23_edit_as_t2i.json").exists()
     assert row["arms"]["I23:t2i_as_edit"]["guard"]["refused"]
     assert row["arms"]["I4:x0_blend"]["first_drift"]["checkpoint"] == "step.0.latent"
 
@@ -406,6 +431,25 @@ def test_runner_arms_of_the_other_task_and_failed_arms(tool, monkeypatch, tmp_pa
     assert "refused" not in row["I4:x0_blend"]
     assert row["I4:sample_dtype"]["ran_to_end"]  # the other arms still run
     assert _tool_main(tool, monkeypatch, "merge", "--out", tmp_path, *fixtures) == 1
+
+    def broken_guard(ablation, heads=None):
+        raise TypeError("broken guard")
+
+    monkeypatch.setattr(ab, "guard_refusal", broken_guard)
+    arms = "I23:t2i_as_edit,I24:rewrite,I8:unscaled"  # no I24 text was saved
+    assert _tool_main(tool, monkeypatch, *run, *fixtures, "--arms", arms) == 1
+    row = json.loads((tmp_path / "shard-0of1.json").read_text())["fixtures"]["t2i_upscaled"]
+    assert row["arms"]["I23:t2i_as_edit"]["error"]["by"] == "TypeError"
+    assert row["arms"]["I24:rewrite"]["error"]["by"] == "FileNotFoundError"
+    assert row["arms"]["I8:unscaled"]["ran_to_end"]
+
+
+@pytest.mark.parametrize("shard", ["0/0", "2/2", "3/2", "1", "a/b"])
+def test_runner_refuses_a_bad_shard(tool, monkeypatch, tmp_path, shard) -> None:
+    with pytest.raises(SystemExit, match="--shard"):
+        _tool_main(
+            tool, monkeypatch, "run", "--root", tmp_path, "--out", tmp_path, "--shard", shard
+        )
 
 
 def _shard(tool, k: int, n: int, name: str, **change) -> dict:
