@@ -47,7 +47,7 @@ def _probe_lm_head_kernel_runnable() -> None:
     except RuntimeError as exc:
         message = str(exc).lower()
         if "no kernel image" in message or "invalid device function" in message:
-            raise RuntimeError(f"lm_head_sm90 kernel is not runnable on {device}: {exc}") from exc
+            raise RuntimeError(f"lm_head_sm90 kernel is not runnable on this device ({device}): {exc}") from exc
         raise
 
 
