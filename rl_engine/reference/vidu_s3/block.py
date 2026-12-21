@@ -1,0 +1,618 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+"""Golden Vidu S3 Avatar blocks (RFC #1015, Phase A/B fixtures).
+
+Single-device forward of one released Avatar block, written against the
+checkpoint key names so that random fixtures and real layer slices load the
+same way. The released code is the semantic source (``shengshu-ai/Vidu-S3``
+at :data:`~rl_engine.models.vidu_s3.config.UPSTREAM_CODE_REVISION`); this file
+is an independent re-implementation, not a copy.
+
+Weights are a flat ``dict`` keyed relative to ``vidu_blocks.<i>.``, e.g.
+``self_attention.x_qkv.weight``. QKV projections are laid out
+``[heads, 3, head_dim]`` along the output axis (Q/K/V interleaved per head).
+
+The strict operators under development plug in through :class:`Kernels`;
+with the defaults every op is the eager golden from :mod:`.ops`/:mod:`.rope`.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import NamedTuple
+
+import torch
+import torch.nn.functional as F
+from torch import Tensor
+
+from rl_engine.models.vidu_s3.config import ViduS3Config
+from rl_engine.reference.vidu_s3 import ops
+from rl_engine.reference.vidu_s3.rope import (
+    RotaryPhases,
+    apply_rotary,
+    temporal_rotary,
+    video_rotary,
+)
+
+Weights = Mapping[str, Tensor]
+
+
+@dataclass(frozen=True)
+class Kernels:
+    """Injection points for strict kernels; defaults are the eager golden."""
+
+    attention: Callable[[Tensor, Tensor, Tensor], Tensor] = ops.attention
+    rotary: Callable[..., Tensor] = apply_rotary
+
+
+GOLDEN = Kernels()
+
+
+# ----------------------------------------------------------------------------- positions
+
+
+class AvatarPositions(NamedTuple):
+    video: RotaryPhases
+    audio: RotaryPhases
+    history_video: RotaryPhases
+    history_audio: RotaryPhases
+    references: RotaryPhases | None
+    reference_ids: Tensor
+    reference_sizes: tuple[int, ...]
+
+
+def avatar_positions(
+    cfg: ViduS3Config,
+    *,
+    frames: int,
+    grid: tuple[int, int],
+    past_frames: int,
+    past_audio: int,
+    audio_tokens: int,
+    reference_grids: Sequence[tuple[int, int, int]] = (),
+    device: torch.device | str = "cpu",
+) -> AvatarPositions:
+    """Compacted positions: history at ``0..past-1``, the current chunk right after it."""
+    mode, d = cfg.numerics.rope_mode, cfg.head_dim
+    h, w = grid
+    interp = cfg.rope_interpolate_factor
+    refs = (
+        video_rotary(reference_grids, 0, d, device, mode=mode, pinned=True)
+        if reference_grids
+        else None
+    )
+    ids = torch.tensor(
+        [i for i, shape in enumerate(reference_grids, 1) for _ in range(math.prod(shape))],
+        dtype=torch.long,
+        device=device,
+    )
+    return AvatarPositions(
+        video_rotary(((frames, h, w),), past_frames, d, device, mode=mode),
+        temporal_rotary(
+            past_audio, audio_tokens, cfg.audio_rope_width, device, mode=mode, interpolation=interp
+        ),
+        video_rotary(((past_frames, h, w),), 0, d, device, mode=mode),
+        temporal_rotary(
+            0, past_audio, cfg.audio_rope_width, device, mode=mode, interpolation=interp
+        ),
+        refs,
+        ids,
+        tuple(math.prod(s) for s in reference_grids),
+    )
+
+
+# ----------------------------------------------------------------------------- helpers
+
+
+def _norm(cfg: ViduS3Config, x: Tensor, weight: Tensor | None = None) -> Tensor:
+    return ops.rms_norm(
+        x, weight, eps=cfg.rms_norm_eps, weight_in_fp32=cfg.numerics.rmsnorm_weight_in_fp32
+    )
+
+
+def _qkv(cfg: ViduS3Config, x: Tensor, weight: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+    q, k, v = (
+        F.linear(x, weight).unflatten(-1, (cfg.num_attention_heads, 3, cfg.head_dim)).unbind(-2)
+    )
+    return q.contiguous(), k.contiguous(), v.contiguous()
+
+
+def _cat(parts: Sequence[Tensor]) -> Tensor:
+    return torch.cat(list(parts)) if len(parts) > 1 else parts[0]
+
+
+def modulation_tables(
+    cfg: ViduS3Config, w: Weights, embeddings: tuple[Tensor, ...], *, last: bool
+) -> dict[str, Tensor]:
+    """``x_modulation`` ``[steps, 4, H]`` plus t=0 rows for caption/audio (``[4, H]``)."""
+    f = cfg.numerics.fp32_silu
+    tables = {
+        "x": ops.adaln_table(
+            embeddings,
+            w["x_adamod.modulate_proj.weight"],
+            w["x_adamod.modulate_proj.bias"],
+            fp32_silu=f,
+        ),
+        "c": ops.adaln_table(
+            embeddings[:1],
+            w["c_adamod.modulate_proj.weight"],
+            w["c_adamod.modulate_proj.bias"],
+            fp32_silu=f,
+        )[0],
+    }
+    if cfg.is_avatar:
+        tables["a"] = ops.adaln_table(
+            embeddings[:1],
+            w["a_adamod.modulate_proj.weight"],
+            w["a_adamod.modulate_proj.bias"],
+            fp32_silu=f,
+        )[0]
+    del last
+    return tables
+
+
+# ----------------------------------------------------------------------------- Pro (MoE) Avatar
+
+
+class ProAvatarOutput(NamedTuple):
+    video: Tensor
+    audio: Tensor
+    refs: Tensor
+    caption: Tensor | None
+    current: tuple[Tensor, Tensor, Tensor, Tensor]  # raw_k, v, raw_ak, av
+    caption_kv: tuple[Tensor, Tensor] | None  # (ck normed, cv) when computed this call
+    reference_kv: tuple[Tensor, Tensor] | None
+    routing: dict[str, ops.Routing]
+
+
+def _pro_ffn(
+    cfg: ViduS3Config, w: Weights, layer: int, x: Tensor, tag: str, routing: dict
+) -> Tensor:
+    if cfg.is_moe_layer(layer):
+        out, r = ops.moe(
+            x,
+            w["x_mlp.router.proj.weight"],
+            w["x_mlp.router.gate.weight"],
+            w["x_mlp.router.expert_bias"],
+            w["x_mlp.experts.linear_fc1.weight"],
+            w["x_mlp.experts.linear_fc2.weight"],
+            cfg.top_k,
+        )
+        routing[tag] = r
+        return out
+    return ops.gelu_mlp(x, w["x_mlp.linear_fc1.weight"], w["x_mlp.linear_fc2.weight"])
+
+
+def pro_avatar_block(
+    cfg: ViduS3Config,
+    w: Weights,
+    layer: int,
+    tables: Mapping[str, Tensor],
+    video: Tensor,
+    audio: Tensor,
+    refs: Tensor,
+    caption: Tensor | None,
+    step: int,
+    pos: AvatarPositions,
+    history: Sequence[tuple[Tensor, Tensor, Tensor, Tensor]],
+    *,
+    caption_kv: tuple[Tensor, Tensor] | None = None,
+    reference_kv: tuple[Tensor, Tensor] | None = None,
+    kernels: Kernels = GOLDEN,
+) -> ProAvatarOutput:
+    """One Pro Avatar block, ``moe.py::MoEBlock.avatar`` semantics without TP."""
+    if not (cfg.is_pro and cfg.is_avatar):
+        raise ValueError("pro_avatar_block needs an Avatar-Pro config")
+    last = layer == cfg.num_layers - 1
+    rot, attn = kernels.rotary, kernels.attention
+    xs, xg, xms, xmg = tables["x"][step].unbind(0)
+    aas, ag, ams, amg = tables["a"].unbind(0)
+    cs, cg, cms, cmg = tables["c"].unbind(0)
+    routing: dict[str, ops.Routing] = {}
+    has_refs = pos.references is not None and reference_kv is None
+
+    # ---- attention inputs
+    v_in = _norm(cfg, video) * xs
+    a_in = _norm(cfg, audio) * aas
+    if caption_kv is None and caption is None:
+        raise ValueError("caption tokens are required when caption_kv is not cached")
+    rs, rg, rms, rmg = tables["x"][0].unbind(0)
+    r_in = _norm(cfg, refs) * rs if has_refs else None
+
+    q, raw_k, v = _qkv(cfg, v_in, w["self_attention.x_qkv.weight"])
+    aq, raw_ak, av = _qkv(cfg, a_in, w["self_attention.a_qkv.weight"])
+    new_caption_kv = None
+    if caption_kv is None:
+        assert caption is not None
+        cq, ck, cv = _qkv(cfg, _norm(cfg, caption) * cs, w["self_attention.c_qkv.weight"])
+        cq = _norm(cfg, cq, w["self_attention.c_q_layernorm.weight"])
+        ck = _norm(cfg, ck, w["self_attention.c_k_layernorm.weight"])
+        new_caption_kv = (ck, cv)
+    else:
+        ck, cv = caption_kv
+    identity = w["self_attention.r_embed.weight"][0].to(q.dtype)
+    qn, kn = w["self_attention.q_layernorm.weight"], w["self_attention.k_layernorm.weight"]
+    aqn, akn = w["self_attention.a_q_layernorm.weight"], w["self_attention.a_k_layernorm.weight"]
+    q = rot(_norm(cfg, q, qn), pos.video) + identity
+    k = rot(_norm(cfg, raw_k, kn), pos.video) + identity
+    aq = rot(_norm(cfg, aq, aqn), pos.audio)
+    ak = rot(_norm(cfg, raw_ak, akn), pos.audio)
+
+    video_keys: list[Tensor] = []
+    video_values: list[Tensor] = []
+    audio_keys: list[Tensor] = []
+    audio_values: list[Tensor] = []
+    if history:
+        hk, hv, hak, hav = (torch.cat(parts) for parts in zip(*history))
+        video_keys.append(rot(_norm(cfg, hk, kn), pos.history_video) + identity)
+        video_values.append(hv)
+        hak = rot(_norm(cfg, hak, akn), pos.history_audio)
+        video_keys.append(hak)
+        video_values.append(hav)
+        audio_keys.append(hak)
+        audio_values.append(hav)
+
+    ref_out = None
+    new_reference_kv = None
+    if reference_kv is not None:
+        video_keys.append(reference_kv[0])
+        video_values.append(reference_kv[1])
+    elif has_refs:
+        assert r_in is not None and pos.references is not None
+        rq, rk, rv = _qkv(cfg, r_in, w["self_attention.x_qkv.weight"])
+        rid = w["self_attention.r_embed.weight"][pos.reference_ids].to(rk.dtype).unsqueeze(1)
+        rk = rot(_norm(cfg, rk, kn), pos.references) + rid
+        new_reference_kv = (rk, rv)
+        video_keys.append(rk)
+        video_values.append(rv)
+        if not last:
+            rq = rot(_norm(cfg, rq, qn), pos.references) + rid
+            outs = [attn(qq, rk, rv) for qq in rq.split(pos.reference_sizes)]
+            ref_out = F.linear(torch.cat(outs).flatten(1), w["self_attention.x_proj.weight"])
+
+    video_keys += [k, ak, ck]
+    video_values += [v, av, cv]
+    audio_keys += [ak, ck]
+    audio_values += [av, cv]
+    vx = F.linear(
+        attn(q, _cat(video_keys), _cat(video_values)).flatten(1), w["self_attention.x_proj.weight"]
+    )
+    ax = F.linear(
+        attn(aq, _cat(audio_keys), _cat(audio_values)).flatten(1), w["self_attention.a_proj.weight"]
+    )
+    cx = None
+    if not last and caption_kv is None:
+        cx = F.linear(attn(cq, ck, cv).flatten(1), w["self_attention.c_proj.weight"])
+
+    # ---- residuals and FFNs
+    if ref_out is not None:
+        refs = refs + _norm(cfg, ref_out) * rg
+        refs = (
+            refs
+            + _norm(cfg, _pro_ffn(cfg, w, layer, _norm(cfg, refs) * rms, "refs", routing)) * rmg
+        )
+    video = video + _norm(cfg, vx) * xg
+    video = (
+        video + _norm(cfg, _pro_ffn(cfg, w, layer, _norm(cfg, video) * xms, "video", routing)) * xmg
+    )
+    audio = audio + _norm(cfg, ax) * ag
+    audio = (
+        audio
+        + _norm(
+            cfg,
+            ops.gelu_mlp(
+                _norm(cfg, audio) * ams, w["a_mlp.linear_fc1.weight"], w["a_mlp.linear_fc2.weight"]
+            ),
+        )
+        * amg
+    )
+    if not last and caption_kv is None:
+        assert caption is not None and cx is not None
+        caption = caption + _norm(cfg, cx) * cg
+        caption = (
+            caption
+            + _norm(
+                cfg,
+                ops.gelu_mlp(
+                    _norm(cfg, caption) * cms,
+                    w["c_mlp.linear_fc1.weight"],
+                    w["c_mlp.linear_fc2.weight"],
+                ),
+            )
+            * cmg
+        )
+    return ProAvatarOutput(
+        video,
+        audio,
+        refs,
+        caption,
+        (raw_k, v, raw_ak, av),
+        new_caption_kv,
+        new_reference_kv,
+        routing,
+    )
+
+
+# ----------------------------------------------------------------------------- Mini (dense) Avatar
+
+
+class MiniConditions(NamedTuple):
+    reference: tuple[Tensor, Tensor] | None  # roped + identity K, V
+    audio: tuple[Tensor, Tensor]  # roped K, V
+    caption: tuple[Tensor, Tensor]  # normed K, V
+
+
+class MiniConditionOutput(NamedTuple):
+    caption: Tensor
+    audio: Tensor
+    refs: Tensor | None
+    conditions: MiniConditions
+    raw_audio: tuple[Tensor, Tensor]  # normed, un-roped audio K + V (history entry)
+
+
+def mini_avatar_conditions(
+    cfg: ViduS3Config,
+    w: Weights,
+    layer: int,
+    tables: Mapping[str, Tensor],
+    caption: Tensor,
+    audio: Tensor,
+    refs: Tensor | None,
+    audio_history: Sequence[tuple[Tensor, Tensor]],
+    pos: AvatarPositions,
+    *,
+    kernels: Kernels = GOLDEN,
+) -> MiniConditionOutput:
+    """``DenseBlock.prepare_conditions``: caption/audio/reference streams at t=0, once per chunk."""
+    last = layer == cfg.num_layers - 1
+    rot, attn = kernels.rotary, kernels.attention
+    cs, cg, cms, cmg = tables["c"].unbind(0)
+    aas, ag, ams, amg = tables["a"].unbind(0)
+    rs, rg, rms, rmg = tables["x"][0].unbind(0)
+    p = "self_attention."
+
+    cq, ck, cv = _qkv(cfg, _norm(cfg, caption) * cs, w[p + "c_qkv.weight"])
+    cq, ck = _norm(cfg, cq, w[p + "c_q_layernorm.weight"]), _norm(
+        cfg, ck, w[p + "c_k_layernorm.weight"]
+    )
+    cx = F.linear(attn(cq, ck, cv).flatten(1), w[p + "c_proj.weight"]) if not last else None
+
+    aq, ak, av = _qkv(cfg, _norm(cfg, audio) * aas, w[p + "a_qkv.weight"])
+    aq, ak = _norm(cfg, aq, w[p + "a_q_layernorm.weight"]), _norm(
+        cfg, ak, w[p + "a_k_layernorm.weight"]
+    )
+    raw_audio = (ak, av)
+    aq, ak = rot(aq, pos.audio), rot(ak, pos.audio)
+    keys, values = [ak, ck], [av, cv]
+    if audio_history:
+        hk, hv = (torch.cat(parts) for parts in zip(*audio_history))
+        keys.insert(0, rot(hk, pos.history_audio))
+        values.insert(0, hv)
+    ax = F.linear(attn(aq, _cat(keys), _cat(values)).flatten(1), w[p + "a_proj.weight"])
+
+    rx, ref_kv = None, None
+    if refs is not None:
+        assert pos.references is not None
+        rq, rk, rv = _qkv(cfg, _norm(cfg, refs) * rs, w[p + "x_qkv.weight"])
+        rq = rot(_norm(cfg, rq, w[p + "q_layernorm.weight"]), pos.references)
+        rk = rot(_norm(cfg, rk, w[p + "k_layernorm.weight"]), pos.references)
+        if p + "r_embed.weight" in w:
+            ident = w[p + "r_embed.weight"][pos.reference_ids].unsqueeze(1)
+            rq, rk = rq + ident, rk + ident
+        ref_kv = (rk, rv)
+        rx = F.linear(attn(rq, rk, rv).flatten(1), w[p + "x_proj.weight"])
+
+    if not last:
+        assert cx is not None
+        caption = caption + _norm(cfg, cx) * cg
+        caption = (
+            caption
+            + _norm(
+                cfg,
+                ops.swiglu_mlp(
+                    _norm(cfg, caption) * cms,
+                    w["c_mlp.linear_fc1.weight"],
+                    w["c_mlp.linear_fc2.weight"],
+                ),
+            )
+            * cmg
+        )
+    audio = audio + _norm(cfg, ax) * ag
+    audio = (
+        audio
+        + _norm(
+            cfg,
+            ops.swiglu_mlp(
+                _norm(cfg, audio) * ams, w["a_mlp.linear_fc1.weight"], w["a_mlp.linear_fc2.weight"]
+            ),
+        )
+        * amg
+    )
+    if refs is not None:
+        assert rx is not None
+        refs = refs + _norm(cfg, rx) * rg
+        refs = (
+            refs
+            + _norm(
+                cfg,
+                ops.swiglu_mlp(
+                    _norm(cfg, refs) * rms,
+                    w["x_mlp.linear_fc1.weight"],
+                    w["x_mlp.linear_fc2.weight"],
+                ),
+            )
+            * rmg
+        )
+    return MiniConditionOutput(
+        caption, audio, refs, MiniConditions(ref_kv, (ak, av), (ck, cv)), raw_audio
+    )
+
+
+def mini_avatar_block(
+    cfg: ViduS3Config,
+    w: Weights,
+    tables: Mapping[str, Tensor],
+    video: Tensor,
+    step: int,
+    conditions: MiniConditions,
+    history: Sequence[tuple[Tensor, Tensor]],
+    pos: AvatarPositions,
+    *,
+    kernels: Kernels = GOLDEN,
+) -> tuple[Tensor, tuple[Tensor, Tensor]]:
+    """``DenseBlock.forward`` for the video stream; returns the normed, un-roped (K, V)."""
+    rot, attn = kernels.rotary, kernels.attention
+    p = "self_attention."
+    s, g, ms, mg = tables["x"][step].unbind(0)
+    q, k, v = _qkv(cfg, _norm(cfg, video) * s, w[p + "x_qkv.weight"])
+    q, k = _norm(cfg, q, w[p + "q_layernorm.weight"]), _norm(cfg, k, w[p + "k_layernorm.weight"])
+    current = (k, v)
+    q, k = rot(q, pos.video), rot(k, pos.video)
+    identity = w[p + "r_embed.weight"][0] if p + "r_embed.weight" in w else None
+    if identity is not None:
+        q, k = q + identity, k + identity
+    keys: list[Tensor] = []
+    values: list[Tensor] = []
+    if conditions.reference is not None:
+        keys.append(conditions.reference[0])
+        values.append(conditions.reference[1])
+    if history:
+        hk, hv = (torch.cat(parts) for parts in zip(*history))
+        hk = rot(hk, pos.history_video)
+        if identity is not None:
+            hk = hk + identity
+        keys.append(hk)
+        values.append(hv)
+    keys += [k, conditions.audio[0], conditions.caption[0]]
+    values += [v, conditions.audio[1], conditions.caption[1]]
+    attended = F.linear(attn(q, _cat(keys), _cat(values)).flatten(1), w[p + "x_proj.weight"])
+    video = video + _norm(cfg, attended) * g
+    video = (
+        video
+        + _norm(
+            cfg,
+            ops.swiglu_mlp(
+                _norm(cfg, video) * ms, w["x_mlp.linear_fc1.weight"], w["x_mlp.linear_fc2.weight"]
+            ),
+        )
+        * mg
+    )
+    return video, current
+
+
+# ----------------------------------------------------------------------------- embeds / final
+
+
+def patch_embed(
+    cfg: ViduS3Config, w: Weights, tokens: Tensor, prefix: str = "patch_embed"
+) -> Tensor:
+    """``Linear(+bias)`` then affine RMSNorm (variant cast order)."""
+    x = F.linear(tokens, w[f"{prefix}.0.weight"], w[f"{prefix}.0.bias"])
+    return _norm(cfg, x, w[f"{prefix}.1.weight"])
+
+
+def final_layer(cfg: ViduS3Config, w: Weights, scale_table: Tensor, x: Tensor, step: int) -> Tensor:
+    """``linear(norm(x) * (1 + adaLN)[step])`` -> 48-channel velocity (bf16)."""
+    return F.linear(
+        _norm(cfg, x) * scale_table[step],
+        w["final_layer.linear.weight"],
+        w["final_layer.linear.bias"],
+    )
+
+
+def timestep_embeddings(
+    cfg: ViduS3Config, w: Weights, timesteps: Sequence[float]
+) -> tuple[Tensor, ...]:
+    """Per-step embeddings, computed on CPU in bf16 like ``precompute_adaln``."""
+    out = []
+    for t in timesteps:
+        time = torch.tensor([t], dtype=torch.bfloat16, device="cpu")
+        out.append(
+            ops.timestep_embedding(
+                time,
+                w["timestep_embed.linear1.weight"].cpu(),
+                w["timestep_embed.linear1.bias"].cpu(),
+                w["timestep_embed.linear2.weight"].cpu(),
+                w["timestep_embed.linear2.bias"].cpu(),
+                fp32_silu=cfg.numerics.fp32_silu,
+            )
+        )
+    return tuple(out)
+
+
+# ----------------------------------------------------------------------------- fixtures
+
+
+def block_weight_shapes(
+    cfg: ViduS3Config, layer: int
+) -> dict[str, tuple[tuple[int, ...], torch.dtype]]:
+    """Checkpoint key -> (shape, dtype) for one Avatar block (BF16 backbone)."""
+    hd, d, bf = cfg.hidden_size, cfg.head_dim, torch.bfloat16
+    last = layer == cfg.num_layers - 1
+    p = "self_attention."
+    s: dict[str, tuple[tuple[int, ...], torch.dtype]] = {}
+    for stream in ("x", "a", "c"):
+        s[f"{p}{stream}_qkv.weight"] = ((3 * hd, hd), bf)
+        s[f"{stream}_adamod.modulate_proj.weight"] = ((4 * hd, hd), bf)
+        s[f"{stream}_adamod.modulate_proj.bias"] = ((4 * hd,), bf)
+    s[f"{p}x_proj.weight"] = ((hd, hd), bf)
+    s[f"{p}a_proj.weight"] = ((hd, hd), bf)
+    if not last:
+        s[f"{p}c_proj.weight"] = ((hd, hd), bf)
+    for n in ("q", "k", "a_q", "a_k", "c_q", "c_k"):
+        s[f"{p}{n}_layernorm.weight"] = ((d,), bf)
+    if cfg.reference_embeddings:
+        s[f"{p}r_embed.weight"] = ((cfg.reference_embeddings, d), bf)
+    if cfg.is_pro:
+        cf = cfg.condition_ffn_hidden_size
+        if cfg.is_moe_layer(layer):
+            e, eh = cfg.num_experts, cfg.expert_hidden_size
+            s["x_mlp.router.proj.weight"] = ((hd, hd), bf)
+            s["x_mlp.router.gate.weight"] = ((e, hd), bf)
+            s["x_mlp.router.expert_bias"] = ((e,), torch.float32)
+            s["x_mlp.experts.linear_fc1.weight"] = ((e, hd, eh), bf)
+            s["x_mlp.experts.linear_fc2.weight"] = ((e, eh, hd), bf)
+        else:
+            s["x_mlp.linear_fc1.weight"] = ((cfg.ffn_hidden_size, hd), bf)
+            s["x_mlp.linear_fc2.weight"] = ((hd, cfg.ffn_hidden_size), bf)
+        cond_streams: tuple[str, ...] = ("a", "c") if not last else ("a",)
+        for stream in cond_streams:
+            s[f"{stream}_mlp.linear_fc1.weight"] = ((cf, hd), bf)
+            s[f"{stream}_mlp.linear_fc2.weight"] = ((hd, cf), bf)
+    else:
+        f = cfg.ffn_hidden_size
+        mlp_streams: tuple[str, ...] = ("x", "a", "c") if not last else ("x", "a")
+        for stream in mlp_streams:
+            s[f"{stream}_mlp.linear_fc1.weight"] = ((2 * f, hd), bf)
+            s[f"{stream}_mlp.linear_fc2.weight"] = ((hd, f), bf)
+    return s
+
+
+def random_block_weights(
+    cfg: ViduS3Config, layer: int, *, seed: int, device: torch.device | str = "cpu"
+) -> dict[str, Tensor]:
+    """Deterministic synthetic weights with the released key names and shapes.
+
+    Linear weights ~ N(0, 1/fan_in), norms ~ 1 + N(0, 0.02), AdaLN projections
+    scaled down so the step tables stay near ``(1, 0, 1, 0)``. The values carry
+    no information from the released checkpoint.
+    """
+    g = torch.Generator(device="cpu").manual_seed(seed * 1000 + layer)
+    out: dict[str, Tensor] = {}
+    for name, (shape, dtype) in block_weight_shapes(cfg, layer).items():
+        if name.endswith("layernorm.weight"):
+            t = 1 + 0.02 * torch.randn(shape, generator=g)
+        elif name.endswith("expert_bias"):
+            t = 0.01 * torch.randn(shape, generator=g)
+        elif "adamod" in name:
+            t = 0.02 * torch.randn(shape, generator=g)
+        elif name.endswith("r_embed.weight"):
+            t = 0.1 * torch.randn(shape, generator=g)
+        elif "experts" in name:
+            t = torch.randn(shape, generator=g) / math.sqrt(shape[1])
+        else:
+            t = torch.randn(shape, generator=g) / math.sqrt(shape[-1])
+        out[name] = t.to(dtype).to(device)
+    return out
