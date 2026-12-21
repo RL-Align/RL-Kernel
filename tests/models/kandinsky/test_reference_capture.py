@@ -84,6 +84,7 @@ class _SyntheticPipeline:
     steps: int = 2
     output_kind: str = "dict"
     nan_metadata: bool = False
+    reseed_global_rng: bool = False
 
     def __call__(
         self,
@@ -99,7 +100,7 @@ class _SyntheticPipeline:
         expand_prompts: bool = False,
     ) -> dict[str, Any]:
         if expand_prompts:
-            if generator is not None:
+            if self.reseed_global_rng and generator is not None:
                 torch.manual_seed(generator.initial_seed())
             _ = torch.rand(4)
         for step in range(self.steps):
@@ -742,10 +743,10 @@ def test_cleanup_error_does_not_mask_original_exception():
     with pytest.raises(ValueError, match="pipeline failed") as exc_info:
         with hooks:
             raise ValueError("pipeline failed")
-    assert any(
-        "ReferenceCaptureHooks cleanup failed" in note
-        for note in getattr(exc_info.value, "__notes__", [])
-    )
+    if hasattr(exc_info.value, "add_note"):
+        assert any(
+            "ReferenceCaptureHooks cleanup failed" in note for note in exc_info.value.__notes__
+        )
     assert hooks.installed is False
     assert len(transformer._forward_pre_hooks) == 0
     assert len(transformer._forward_hooks) == 0
@@ -808,6 +809,60 @@ def test_cache_context_wrapper_preserves_yielded_value():
     with hooks:
         with transformer.cache_context("scope") as value:
             assert value is transformer.token
+
+
+def test_verify_reference_capture_restores_global_rng_without_reseeding():
+    pipeline = _SyntheticPipeline(_SyntheticTransformer(), reseed_global_rng=False)
+    generator = torch.Generator().manual_seed(44)
+    verification = verify_reference_capture(
+        pipeline,
+        _make_run(pipeline, generator=generator, expand_prompts=True),
+        revision="pinned-revision",
+        inputs=_trace_inputs(),
+        generators=generator,
+    )
+    assert verification.passed is True
+
+
+def test_verify_reference_capture_with_prompt_expansion_reseed():
+    pipeline = _SyntheticPipeline(_SyntheticTransformer(), reseed_global_rng=True)
+    generator = torch.Generator().manual_seed(45)
+    verification = verify_reference_capture(
+        pipeline,
+        _make_run(pipeline, generator=generator, expand_prompts=True),
+        revision="pinned-revision",
+        inputs=_trace_inputs(),
+        generators=generator,
+    )
+    assert verification.passed is True
+
+
+def test_tensor_record_paths_do_not_collide_for_dotted_or_typed_keys():
+    class _CollidingKeysTransformer(torch.nn.Module):
+        @contextmanager
+        def cache_context(self, name: str, **kwargs: Any) -> Iterator[None]:
+            yield
+
+        def forward(self, hidden_states: torch.Tensor) -> dict[Any, Any]:
+            return {
+                "a.b": hidden_states,
+                "a": {"b": hidden_states * 2.0},
+                1: hidden_states * 3.0,
+                "1": hidden_states * 4.0,
+            }
+
+    transformer = _CollidingKeysTransformer()
+    pipeline = _TransformerOnlyPipeline(transformer)
+    hooks = ReferenceCaptureHooks(
+        pipeline,
+        revision="rev",
+        inputs={"x": torch.tensor([1.0])},
+    )
+    with hooks:
+        transformer(hidden_states=torch.tensor([1.0]))
+    trace = hooks.trace()
+    assert len(trace.passes[0].outputs) == 4
+    assert len(set(trace.passes[0].outputs)) == 4
 
 
 def test_cuda_rng_snapshot_failure_is_surfaced(monkeypatch):

@@ -72,6 +72,12 @@ def _record_tensor(
     )
 
 
+def _encode_key_segment(key: Any) -> str:
+    if isinstance(key, str):
+        return key.replace("\\", "\\\\").replace(".", "\\.")
+    return f"<{type(key).__name__}:{key!r}>"
+
+
 def _collect_tensor_records(
     value: Any,
     *,
@@ -95,7 +101,8 @@ def _collect_tensor_records(
         return
     if isinstance(value, Mapping):
         for key in sorted(value, key=str):
-            child_prefix = f"{prefix}.{key}" if prefix else str(key)
+            encoded_key = _encode_key_segment(key)
+            child_prefix = f"{prefix}.{encoded_key}" if prefix else encoded_key
             _collect_tensor_records(
                 value[key],
                 prefix=child_prefix,
@@ -629,31 +636,33 @@ def _structured_type_name(value: Any) -> str:
     return f"{value_type.__module__}.{value_type.__qualname__}"
 
 
-def _clone_output(value: Any) -> Any:
+def _clone_output(value: Any, *, copy_tensors: bool = True) -> Any:
     if isinstance(value, torch.Tensor):
-        return value.detach().clone()
+        return value.detach().clone() if copy_tensors else value
     if isinstance(value, np.ndarray):
-        return value.copy()
+        return value.copy() if copy_tensors else value
     if isinstance(value, Mapping):
-        return {key: _clone_output(value[key]) for key in value}
+        return {key: _clone_output(value[key], copy_tensors=copy_tensors) for key in value}
     if is_dataclass(value) and not isinstance(value, type):
         return _StructuredSnapshot(
             type_name=_structured_type_name(value),
             fields=tuple(
-                (field.name, _clone_output(getattr(value, field.name))) for field in fields(value)
+                (field.name, _clone_output(getattr(value, field.name), copy_tensors=copy_tensors))
+                for field in fields(value)
             ),
         )
     if isinstance(value, tuple) and hasattr(value, "_fields"):
         return _StructuredSnapshot(
             type_name=_structured_type_name(value),
             fields=tuple(
-                (name, _clone_output(item)) for name, item in zip(value._fields, value, strict=True)
+                (name, _clone_output(item, copy_tensors=copy_tensors))
+                for name, item in zip(value._fields, value, strict=True)
             ),
         )
     if isinstance(value, tuple):
-        return tuple(_clone_output(item) for item in value)
+        return tuple(_clone_output(item, copy_tensors=copy_tensors) for item in value)
     if isinstance(value, list):
-        return [_clone_output(item) for item in value]
+        return [_clone_output(item, copy_tensors=copy_tensors) for item in value]
     return value
 
 
@@ -814,6 +823,7 @@ def verify_reference_capture(
     baseline_output = run()
     baseline_rng = _snapshot_rng(validated_generators)
     baseline_frozen = _clone_output(baseline_output)
+    del baseline_output
 
     _restore_rng(initial_rng, validated_generators)
     with hooks:
@@ -823,7 +833,7 @@ def verify_reference_capture(
 
     output_mismatch = _output_mismatch(
         baseline_frozen,
-        _clone_output(hooked_output),
+        _clone_output(hooked_output, copy_tensors=False),
     )
     rng_mismatch = _rng_mismatch(baseline_rng, hooked_rng)
     return CaptureVerification(
