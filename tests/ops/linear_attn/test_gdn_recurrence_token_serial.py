@@ -337,5 +337,6 @@ def test_triton_runs_on_the_device_of_its_inputs():
     args = _make([3, 2])
     want = gdn_recurrence_triton(*args)
     assert torch.cuda.current_device() == 0
-    got = gdn_recurrence_triton(*(t.to("cuda:1") for t in args))
+    # through the host: a GPU-to-GPU copy would open peer access and hide a wrong launch device
+    got = gdn_recurrence_triton(*(t.cpu().to("cuda:1") for t in args))
     assert all(_same(a.cpu(), b.cpu()) for a, b in zip(got, want, strict=True))
