@@ -500,6 +500,159 @@ def message_gate_forward(
     return y, h, rstd, r_out
 
 
+# Three gates of one visit (attn, k, v) read different inputs and weights and do not
+# depend on each other. These kernels add a gate axis to the grid and run the unchanged
+# single-gate kernel or body for that gate, so the arithmetic is the same and three
+# launches become one. Intermediates are stacked: [3, ...].
+
+
+@triton.jit
+def _rstd3_kernel(
+    D0, D1, D2, M0, M1, M2, RSTD, T, H, INV_H, BR: tl.constexpr, MM: tl.constexpr, TL: tl.constexpr
+):  # fmt: skip
+    g = tl.program_id(1)
+    out = RSTD + g * T * 2
+    if g == 0:
+        _rstd_kernel(D0, M0, out, T, H, INV_H, BR, MM, TL)
+    elif g == 1:
+        _rstd_kernel(D1, M1, out, T, H, INV_H, BR, MM, TL)
+    else:
+        _rstd_kernel(D2, M2, out, T, H, INV_H, BR, MM, TL)
+
+
+@triton.jit
+def _skinny3_gate(
+    D, M, W, RSTD, P, T, H, CHUNK, HALF: tl.constexpr, S_HALF: tl.constexpr,
+    R: tl.constexpr, BM: tl.constexpr, BK: tl.constexpr,
+):  # fmt: skip
+    # down is [64, 2H]; its transpose element (k, r) sits at r * 2H + k.
+    if HALF == 0:
+        _skinny_partial_body(D, W, RSTD, P, T, H, H, CHUNK, 1, 2 * H, 0, True, S_HALF, R, BM, BK)
+    else:
+        _skinny_partial_body(
+            M, W + H, RSTD, P, T, H, H, CHUNK, 1, 2 * H, 1, True, S_HALF, R, BM, BK
+        )
+
+
+@triton.jit
+def _skinny3_kernel(
+    D0, D1, D2, M0, M1, M2, W0, W1, W2, RSTD, P, T, H, CHUNK,
+    S_HALF: tl.constexpr, R: tl.constexpr, BM: tl.constexpr, BK: tl.constexpr,
+):  # fmt: skip
+    """program_id(2) is 2 * gate + half."""
+    j = tl.program_id(2)
+    g = j // 2
+    rstd = RSTD + g * T * 2
+    part = P + g.to(tl.int64) * (2 * S_HALF) * T * R
+    if j == 0:
+        _skinny3_gate(D0, M0, W0, rstd, part, T, H, CHUNK, 0, S_HALF, R, BM, BK)
+    elif j == 1:
+        _skinny3_gate(D0, M0, W0, rstd, part, T, H, CHUNK, 1, S_HALF, R, BM, BK)
+    elif j == 2:
+        _skinny3_gate(D1, M1, W1, rstd, part, T, H, CHUNK, 0, S_HALF, R, BM, BK)
+    elif j == 3:
+        _skinny3_gate(D1, M1, W1, rstd, part, T, H, CHUNK, 1, S_HALF, R, BM, BK)
+    elif j == 4:
+        _skinny3_gate(D2, M2, W2, rstd, part, T, H, CHUNK, 0, S_HALF, R, BM, BK)
+    else:
+        _skinny3_gate(D2, M2, W2, rstd, part, T, H, CHUNK, 1, S_HALF, R, BM, BK)
+
+
+@triton.jit
+def _fold3_kernel(P, OUT, T, S: tl.constexpr, R: tl.constexpr, BM: tl.constexpr):
+    g = tl.program_id(1).to(tl.int64)
+    _fold_kernel(P + g * S * T * R, OUT + g * T * R, T, S, R, BM)
+
+
+@triton.jit
+def _blend3_kernel(
+    D0, D1, D2, M0, M1, M2, G0, G1, G2, F0, F1, F2, HIN, OUT, SSP, T, H, NBP,
+    R: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
+):  # fmt: skip
+    g = tl.program_id(2).to(tl.int64)
+    h = HIN + g * T * R
+    out = OUT + g * T * H
+    ssp = SSP + g * T * NBP
+    if g == 0:
+        _blend_kernel(D0, M0, G0, F0, h, out, ssp, T, H, NBP, R, BM, BN, True)
+    elif g == 1:
+        _blend_kernel(D1, M1, G1, F1, h, out, ssp, T, H, NBP, R, BM, BN, True)
+    else:
+        _blend_kernel(D2, M2, G2, F2, h, out, ssp, T, H, NBP, R, BM, BN, True)
+
+
+@triton.jit
+def _out_norm3_kernel(
+    OUT, SSP, W0, W1, W2, Y, RO, T, H, NBP, INV_H, EPS,
+    BM: tl.constexpr, BN: tl.constexpr, NBPC: tl.constexpr,
+):  # fmt: skip
+    g = tl.program_id(2).to(tl.int64)
+    out = OUT + g * T * H
+    ssp = SSP + g * T * NBP
+    y = Y + g * T * H
+    ro = RO + g * T
+    if g == 0:
+        _out_norm_kernel(out, ssp, W0, y, ro, T, H, NBP, INV_H, EPS, True, BM, BN, NBPC)
+    elif g == 1:
+        _out_norm_kernel(out, ssp, W1, y, ro, T, H, NBP, INV_H, EPS, True, BM, BN, NBPC)
+    else:
+        _out_norm_kernel(out, ssp, W2, y, ro, T, H, NBP, INV_H, EPS, True, BM, BN, NBPC)
+
+
+def message_gate_forward_x3(
+    destinations, messages, downs, gains, forgets, norm_weights, *,
+    norm_eps: float = 1e-6, out_dtype: torch.dtype = torch.bfloat16,
+) -> tuple[torch.Tensor, ...]:  # fmt: skip
+    """Three normalized gates in one launch per stage; no autograd.
+
+    Each output equals ``message_gate_forward(..., normalize=True)`` of its gate
+    bit for bit. Shapes as there; ``tokens`` must be positive and equal for all.
+    """
+    require_cuda(*destinations, *messages, *downs, *gains, *forgets, *norm_weights)
+    d = [x.contiguous() for x in destinations]
+    m = [x.contiguous() for x in messages]
+    w = [x.contiguous() for x in downs]
+    gn = [x.contiguous() for x in gains]
+    fg = [x.contiguous() for x in forgets]
+    nw = [x.contiguous() for x in norm_weights]
+    tokens, hidden = d[0].shape
+    dev = d[0].device
+    rstd = torch.empty((3, tokens, 2), device=dev, dtype=torch.float32)
+    cfg = row_config(hidden)
+    _rstd3_kernel[(triton.cdiv(tokens, cfg["BR"]), 3)](
+        *d, *m, rstd, tokens, hidden, inv_hidden(hidden),
+        BR=cfg["BR"], MM=cfg["M"], TL=cfg["TL"], num_warps=cfg["num_warps"], **LAUNCH_OPTS,
+    )  # fmt: skip
+    splits = 2 * _K_SPLITS_PER_HALF
+    chunk = triton.cdiv(triton.cdiv(hidden, _K_SPLITS_PER_HALF), _BK) * _BK
+    partial = torch.empty((3, splits, tokens, RANK), device=dev, dtype=torch.float32)
+    bm_skinny, bm_blend, bm_norm = _tiles(tokens)
+    _skinny3_kernel[(triton.cdiv(tokens, bm_skinny), _K_SPLITS_PER_HALF, 6)](
+        *d, *m, *w, rstd, partial, tokens, hidden, chunk,
+        S_HALF=_K_SPLITS_PER_HALF, R=RANK, BM=bm_skinny, BK=_BK,
+        num_warps=4, num_stages=3, **LAUNCH_OPTS,
+    )  # fmt: skip
+    h = torch.empty((3, tokens, RANK), device=dev, dtype=torch.bfloat16)
+    _fold3_kernel[(triton.cdiv(tokens, 32), 3)](
+        partial, h, tokens, S=splits, R=RANK, BM=32, num_warps=4, **LAUNCH_OPTS
+    )
+    nb = triton.cdiv(hidden, _BN)
+    nbp = triton.next_power_of_2(nb)
+    out = torch.empty((3, tokens, hidden), device=dev, dtype=torch.float32)
+    ssp = torch.zeros((3, tokens, nbp), device=dev, dtype=torch.float32)
+    _blend3_kernel[(triton.cdiv(tokens, bm_blend), triton.cdiv(hidden, _BN), 3)](
+        *d, *m, *gn, *fg, h, out, ssp, tokens, hidden, nbp,
+        R=RANK, BM=bm_blend, BN=_BN, num_warps=4, **LAUNCH_OPTS,
+    )  # fmt: skip
+    y = torch.empty((3, tokens, hidden), device=dev, dtype=out_dtype)
+    r_out = torch.empty((3, tokens), device=dev, dtype=torch.float32)
+    _out_norm3_kernel[(triton.cdiv(tokens, bm_norm), nb, 3)](
+        out, ssp, *nw, y, r_out, tokens, hidden, nbp, inv_hidden(hidden), float(norm_eps),
+        BM=bm_norm, BN=_BN, NBPC=nbp, num_warps=4, **LAUNCH_OPTS,
+    )  # fmt: skip
+    return y.unbind(0)
+
+
 class _MessageGateFunction(torch.autograd.Function):
     @staticmethod
     def forward(  # type: ignore[override]

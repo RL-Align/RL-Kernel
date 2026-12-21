@@ -58,6 +58,9 @@ from rl_engine.models.inkling2.message_gates import GateWeights
 from rl_engine.models.inkling2.message_gates import (
     blend_cross_pass_message_rmsnorm_strict as blend_rmsnorm,
 )
+from rl_engine.models.inkling2.message_gates import (
+    blend_cross_pass_messages_rmsnorm_strict as blend_rmsnorms,
+)
 from rl_engine.models.inkling2.norm_clip import inkling_rmsnorm_tree_strict as rmsnorm_tree
 from rl_engine.models.inkling2.sink_gate import (
     apply_attention_sink_gate_strict as apply_attention_sink_gate,
@@ -751,19 +754,29 @@ class StrictInkling2Model:
                     partial,
                     [lw.attn_query[0], lw.attn_query[1], lw.attn_query[2]],
                 )
-            q_in, k_in, v_in = (
-                ctx.call(
-                    f"message_controller.{name}",
-                    j,
-                    blend_rmsnorm,
-                    stream,
-                    msgs[name],
-                    gate(name),
-                    norm_w,
+            names = ("attn", "k", "v")
+            if ctx.mutation is None:  # the three gates are independent: one launch per stage
+                q_in, k_in, v_in = blend_rmsnorms(
+                    streams,
+                    [msgs[name] for name in names],
+                    [gate(name) for name in names],
+                    norms,
                     eps=eps,
                 )
-                for name, stream, norm_w in zip(("attn", "k", "v"), streams, norms, strict=True)
-            )
+            else:
+                q_in, k_in, v_in = (
+                    ctx.call(
+                        f"message_controller.{name}",
+                        j,
+                        blend_rmsnorm,
+                        stream,
+                        msgs[name],
+                        gate(name),
+                        norm_w,
+                        eps=eps,
+                    )
+                    for name, stream, norm_w in zip(names, streams, norms, strict=True)
+                )
         attention = self._attention(ctx, visit, lw, q_in, k_in, v_in)
 
         boundary = lw.layer % cfg.block_size == 0
