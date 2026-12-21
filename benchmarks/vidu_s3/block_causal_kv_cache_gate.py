@@ -143,6 +143,7 @@ def commit_and_history(device: str, strict: bool) -> dict:
             report["pass"]
             and out[variant]["commit_steps"] == out[variant]["expected_commit_steps"]
             and ro.evicted == [2, 3, 4]
+            and s.cache.evicted == ro.evicted
         )
     return out
 
