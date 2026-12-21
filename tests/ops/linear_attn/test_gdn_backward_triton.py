@@ -262,3 +262,13 @@ def test_recurrence_backward_triton_fails_closed_on_checkpoints_of_another_call(
             gdn_recurrence_backward_triton(
                 q, k, v, g, beta, state, cu, slots, bad, dout, dnew_state=dnew
             )
+
+
+def test_gates_backward_reads_strided_parameter_vectors():
+    args = list(_gate_inputs(5, torch.bfloat16))
+    kw = {"num_k_heads": H, "head_dim": K, "scale": SCALE}
+    want = gdn_gates_l2norm_backward_triton(*args, **kw)
+    args[3], args[4] = (torch.stack([t, -t], dim=1)[:, 0] for t in (args[3], args[4]))
+    assert not args[3].is_contiguous()
+    got = gdn_gates_l2norm_backward_triton(*args, **kw)
+    assert all(_csame(x, y) for x, y in zip(want, got))
