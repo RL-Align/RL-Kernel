@@ -4,8 +4,9 @@
 
 from __future__ import annotations
 
+import ast
+import inspect
 import json
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -13,6 +14,7 @@ import pytest
 import torch
 from torch import nn
 
+import rl_engine.models.magi2.reference_capture as capture_mod
 from rl_engine.models.magi2.reference_capture import (
     TAP_AUDIO_SCHEDULER_STEP,
     TAP_INITIAL_NOISE,
@@ -161,7 +163,20 @@ class _MockSandAIRuntime:
 
 
 def test_imports_without_sandai_and_opt_in_disabled_is_noop(tmp_path: Path) -> None:
-    assert "inference" not in sys.modules
+    # Inspect AST imports directly so the isolation check is deterministic and independent
+    # of global sys.modules state.
+    tree = ast.parse(inspect.getsource(capture_mod))
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module)
+    forbidden_prefixes = ("inference", "sandai", "rl_engine.models.magi2")
+    assert not any(
+        name == p or name.startswith(p + ".") for name in imported for p in forbidden_prefixes
+    )
+
     runtime = _MockSandAIRuntime()
 
     cfg = CaptureConfig(output_dir=tmp_path / "disabled", enabled=False)
@@ -235,9 +250,14 @@ def test_mock_runtime_captures_text_noise_block_and_scheduler_preserving_returns
     sched_payload = torch.load(sched_art, weights_only=True)
     assert torch.equal(sched_payload["tensors"]["return.prev_sample"], out[0])
 
-    # After exiting context manager, hooks are cleanly detached (subsequent calls capture nothing).
+    # After exiting context manager, hooks are cleanly detached across all 6 tap types:
+    # neither internal call counters nor on-disk .pt files grow on subsequent runs.
+    pt_files_before = sorted(out_dir.rglob("*.pt"))
     rt.evaluate("after detach")
-    assert len(report.captured_taps[TAP_TEXT_POSITIVE]) == 1
+    pt_files_after = sorted(out_dir.rglob("*.pt"))
+    assert pt_files_after == pt_files_before
+    for tap_name in expected_taps:
+        assert len(harness._captured_calls[tap_name]) == 1
     # Disk-backed capture defaults retain_in_memory=False to avoid hoarding RAM on 100-step runs.
     assert harness.get_captured_payloads(TAP_TEXT_POSITIVE) == []
 
@@ -254,20 +274,23 @@ def test_pre_call_snapshot_isolated_from_in_place_mutation(tmp_path: Path) -> No
     assert torch.equal(noise_payload["tensors"]["arg0.latent"], rt.last_init_vid)
     assert torch.equal(noise_payload["tensors"]["arg0.audio_latent"], rt.last_init_aud)
 
-    # In-place mutating nn.Module must also capture pre-mutation input via forward pre-hook.
-    class _InPlaceBlock(nn.Module):
-        def forward(self, x: torch.Tensor) -> torch.Tensor:
+    # In-place mutating nn.Module with keyword tensor argument captures pre-mutation input
+    # AND kwargs via with_kwargs=True forward pre-hook.
+    class _InPlaceKwargsBlock(nn.Module):
+        def forward(self, x: torch.Tensor, *, mask: torch.Tensor) -> torch.Tensor:
             x.add_(7.0)
-            return x * 2.0
+            return x * mask
 
-    blk = _InPlaceBlock()
+    blk = _InPlaceKwargsBlock()
     x_in = torch.ones((1, 4), dtype=torch.float32)
+    mask_in = torch.full((1, 4), 2.0, dtype=torch.float32)
     x_orig = x_in.clone()
     with ReferenceCaptureHarness(CaptureConfig(enabled=True, save_artifacts=False)) as h2:
         h2.register_module_tap("inplace.block", blk)
-        y = blk(x_in)
+        y = blk(x_in, mask=mask_in)
     p = h2.get_captured_payloads("inplace.block")[0]
     assert torch.equal(p["tensors"]["input.0"], x_orig)
+    assert torch.equal(p["tensors"]["kwargs.mask"], mask_in)
     assert torch.equal(p["tensors"]["output"], y)
 
 
@@ -279,7 +302,7 @@ def test_requested_but_missing_taps_are_reported_and_raise_in_strict_mode(tmp_pa
     out_dir = tmp_path / "missing_non_strict"
     cfg = CaptureConfig(output_dir=out_dir, enabled=True, strict=False)
     with ReferenceCaptureHarness(cfg) as harness:
-        harness.attach_sandai_runtime(rt, block_indices=(0, 99))
+        harness.attach_sandai_runtime(rt, block_indices=(0, 99, -1))
         harness.register_module_tap("unused.submodule", unused_module)
         harness.register_method_tap("nonexistent.method", rt, "does_not_exist")
         rt.evaluate("missing tap check")
@@ -290,9 +313,31 @@ def test_requested_but_missing_taps_are_reported_and_raise_in_strict_mode(tmp_pa
     assert report.has_missing_taps is True
     assert block_boundary_tap_name(99) in report.missing_taps
     assert "not found" in report.missing_taps[block_boundary_tap_name(99)]
+    assert block_boundary_tap_name(-1) in report.missing_taps
+    assert "invalid" in report.missing_taps[block_boundary_tap_name(-1)]
     assert "unused.submodule" in report.missing_taps
     assert "never triggered" in report.missing_taps["unused.submodule"]
     assert "nonexistent.method" in report.missing_taps
+
+    # Standalone finalize() without entering context manager still creates output_dir cleanly.
+    standalone_dir = tmp_path / "standalone_no_enter"
+    standalone = ReferenceCaptureHarness(CaptureConfig(output_dir=standalone_dir, enabled=True))
+    standalone.record_missing_tap("missing.standalone", "target absent")
+    standalone_report = standalone.finalize()
+    assert standalone_report.status == "incomplete_missing_taps"
+    assert (standalone_dir / "capture_index.json").is_file()
+
+    # Exception inside context still detaches and persists partial capture_index.json without
+    # masking the original exception.
+    exc_dir = tmp_path / "exception_exit"
+    with pytest.raises(RuntimeError, match="boom"):
+        with ReferenceCaptureHarness(
+            CaptureConfig(output_dir=exc_dir, enabled=True, strict=True)
+        ) as exc_harness:
+            exc_harness.attach_sandai_runtime(rt, block_indices=(0, 99))
+            raise RuntimeError("boom")
+    assert exc_harness.report is not None
+    assert (exc_dir / "capture_index.json").is_file()
 
     # Strict mode raises MissingTapError with exact missing tap mapping.
     cfg_strict = CaptureConfig(output_dir=tmp_path / "missing_strict", enabled=True, strict=True)
@@ -307,6 +352,10 @@ def test_max_calls_cap_and_duplicate_tap_rejection(tmp_path: Path) -> None:
     rt = _MockSandAIRuntime()
     cfg = CaptureConfig(output_dir=tmp_path / "cap", enabled=True, save_artifacts=False)
     with ReferenceCaptureHarness(cfg) as harness:
+        with pytest.raises(ValueError, match="max_calls"):
+            harness.register_method_tap("bad.cap", rt.video_scheduler, "step", max_calls=0)
+        with pytest.raises(ValueError, match="max_calls"):
+            harness.register_module_tap("bad.mod.cap", rt.model.block.layers[0], max_calls=-1)
         harness.register_method_tap("sched.step", rt.video_scheduler, "step", max_calls=1)
         with pytest.raises(ValueError, match="duplicate capture tap"):
             harness.register_method_tap("sched.step", rt.video_scheduler, "step")

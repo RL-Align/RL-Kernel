@@ -264,6 +264,19 @@ class ReferenceCaptureHarness:
         self.detach()
         if exc_type is None:
             self.finalize()
+        else:
+            # Persist partial capture_index.json without masking the original exception.
+            try:
+                self.finalize(raise_on_missing=False)
+            except Exception:
+                pass
+
+    @staticmethod
+    def _validate_max_calls(max_calls: int | None) -> None:
+        if max_calls is not None and (
+            not isinstance(max_calls, int) or isinstance(max_calls, bool) or max_calls < 1
+        ):
+            raise ValueError(f"max_calls must be an integer >= 1, got {max_calls!r}")
 
     def _register_request(self, tap_name: str) -> None:
         if not tap_name or not isinstance(tap_name, str):
@@ -279,6 +292,7 @@ class ReferenceCaptureHarness:
         self._requested_taps.append(tap_name)
 
     def _tap_cap_reached(self, tap_name: str, max_calls: int | None) -> bool:
+        self._validate_max_calls(max_calls)
         limit = max_calls if max_calls is not None else self.config.max_calls_per_tap
         if limit is None:
             return False
@@ -344,6 +358,7 @@ class ReferenceCaptureHarness:
         max_calls: int | None = None,
     ) -> None:
         """Attach non-mutating PyTorch forward pre/post hooks to an ``nn.Module``."""
+        self._validate_max_calls(max_calls)
         if not self.config.enabled:
             return
         if not isinstance(module, nn.Module):
@@ -352,7 +367,7 @@ class ReferenceCaptureHarness:
 
         pending_inputs: list[tuple[dict[str, torch.Tensor], dict[str, Any], dict[str, str]]] = []
 
-        def _pre_hook(_mod: nn.Module, inputs: tuple[Any, ...]) -> None:
+        def _pre_hook(_mod: nn.Module, inputs: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
             if not capture_inputs or self._tap_cap_reached(tap_name, max_calls):
                 return None
             in_tensors: dict[str, torch.Tensor] = {}
@@ -362,10 +377,17 @@ class ReferenceCaptureHarness:
             _extract_tensors_and_scalars(
                 inputs, prefix="input", tensors_out=in_tensors, scalars_out=in_scalars
             )
+            if kwargs:
+                _collect_devices(kwargs, "kwargs", in_devices)
+                _extract_tensors_and_scalars(
+                    kwargs, prefix="kwargs", tensors_out=in_tensors, scalars_out=in_scalars
+                )
             pending_inputs.append((in_tensors, in_scalars, in_devices))
             return None
 
-        def _post_hook(_mod: nn.Module, _inputs: tuple[Any, ...], output: Any) -> None:
+        def _post_hook(
+            _mod: nn.Module, _inputs: tuple[Any, ...], _kwargs: dict[str, Any], output: Any
+        ) -> None:
             if self._tap_cap_reached(tap_name, max_calls):
                 if pending_inputs:
                     pending_inputs.pop()
@@ -389,8 +411,8 @@ class ReferenceCaptureHarness:
             # Explicitly return None so PyTorch preserves the exact original output object.
             return None
 
-        pre_handle = module.register_forward_pre_hook(_pre_hook)
-        post_handle = module.register_forward_hook(_post_hook)
+        pre_handle = module.register_forward_pre_hook(_pre_hook, with_kwargs=True)
+        post_handle = module.register_forward_hook(_post_hook, with_kwargs=True)
 
         def _cleanup() -> None:
             pre_handle.remove()
@@ -412,6 +434,7 @@ class ReferenceCaptureHarness:
         max_calls: int | None = None,
     ) -> None:
         """Wrap an attribute callable on ``target_obj`` while preserving its exact return value."""
+        self._validate_max_calls(max_calls)
         if not self.config.enabled:
             return
         if not hasattr(target_obj, attr_name):
@@ -551,6 +574,9 @@ class ReferenceCaptureHarness:
         layers = getattr(block, "layers", None) if block is not None else None
         for idx in block_indices:
             tap_name = block_boundary_tap_name(idx)
+            if not isinstance(idx, int) or isinstance(idx, bool) or idx < 0:
+                self.record_missing_tap(tap_name, f"invalid negative or non-int block index {idx}")
+                continue
             if layers is None:
                 self.record_missing_tap(tap_name, "engine.model.block.layers not found")
                 continue
@@ -601,7 +627,7 @@ class ReferenceCaptureHarness:
             cb = self._detach_callbacks.pop()
             cb()
 
-    def finalize(self) -> CaptureReport:
+    def finalize(self, *, raise_on_missing: bool | None = None) -> CaptureReport:
         """Build ``CaptureReport``, persist ``capture_index.json``, and enforce ``strict``."""
         if self._finalized and self._report is not None:
             return self._report
@@ -636,14 +662,17 @@ class ReferenceCaptureHarness:
             captured_taps={k: list(v) for k, v in self._captured_calls.items()},
             missing_taps=missing,
         )
-        self._report = report
-        self._finalized = True
 
         if self.config.save_artifacts and self.config.output_dir is not None:
+            self.config.output_dir.mkdir(parents=True, exist_ok=True)
             index_path = self.config.output_dir / "capture_index.json"
             index_path.write_text(report.to_json() + "\n", encoding="utf-8")
 
-        if self.config.strict and missing:
+        self._report = report
+        self._finalized = True
+
+        enforce_strict = self.config.strict if raise_on_missing is None else raise_on_missing
+        if enforce_strict and missing:
             raise MissingTapError(missing)
         return report
 
