@@ -122,6 +122,7 @@ def sharding_offload_config_from_megatron(
         world_size=world_size,
         data_parallel_size=dp_size,
         tensor_parallel_size=tp_size,
+        pipeline_model_parallel_size=pp_size,
         device=device,
         pin_memory=pin_memory,
         verify_checksum_on_restore=verify_checksum_on_restore,

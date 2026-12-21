@@ -123,8 +123,10 @@ def _make_mock_npu_runtime(
         {"tensor_parallel_size": False}, {"rank": -1}, {"rank": 2, "world_size": 2},
         {"world_size": 3, "data_parallel_size": 2, "tensor_parallel_size": 1},
         {"strategy": "custom_rl_kernel_zero"}, {"strategy": 3}, {"scope": "activations_only"},
-        {"device": "meta"}, {"device": ""}, {"host_device": "npu:0"}, {"host_device": "cuda:0"},
-        {"host_device": "cpu:0"}, {"pin_memory": 1}, {"verify_checksum_on_restore": "yes"},
+        {"device": "meta"}, {"device": ""}, {"device": "cpu:0"}, {"host_device": "npu:0"},
+        {"host_device": "cuda:0"}, {"host_device": "cpu:0"}, {"pipeline_model_parallel_size": True},
+        {"pipeline_model_parallel_size": 0}, {"pin_memory": 1},
+        {"verify_checksum_on_restore": "yes"},
         {"device": "cpu", "scope": OffloadScope.OPTIMIZER_ONLY, "pin_memory": True},
         {"device": "npu:0", "scope": OffloadScope.NONE, "pin_memory": True},
     ],
@@ -551,8 +553,13 @@ def test_shared_flat_buffer_offload_preserves_aliasing_and_step_parity() -> None
     assert multi.w1.untyped_storage().data_ptr() == ptr and multi.w1.storage_offset() == 0
     assert multi.w2.untyped_storage().data_ptr() == ptr and multi.w2.storage_offset() == 4
     assert multi.w2.stride() == (1, 2)
+    before_big = big.detach().clone()
     big.grad = torch.ones_like(big)
     m_ctrl.guarded_step()
+    expected_big = before_big - 0.1
+    assert torch.allclose(big, expected_big)
+    assert torch.allclose(multi.w1, expected_big[0:4].view(2, 2))
+    assert torch.allclose(multi.w2, expected_big[4:8].view(2, 2).t())
     assert torch.equal(multi.w1, big[0:4].view(2, 2)) and torch.equal(
         multi.w2, big[4:8].view(2, 2).t()
     )
@@ -735,12 +742,17 @@ def test_shared_grad_bucket_offload_restore_then_zero_grad_and_step() -> None:
     mod.w1.grad = mod.w2.grad = None
     ctrl.assert_ready_for_step()
 
+    before_flat = flat_p.detach().clone()
+
     def _step() -> bool:
         flat_p.grad = torch.ones_like(flat_p)
         opt.step()
         return True
 
-    assert ctrl.guarded_step(_step) is True and torch.equal(mod.w1, flat_p[0:4].view(2, 2))
+    assert ctrl.guarded_step(_step) is True
+    expected_flat = before_flat - 0.1
+    assert torch.allclose(mod.w1, expected_flat[0:4].view(2, 2))
+    assert torch.equal(mod.w1, flat_p[0:4].view(2, 2))
 
     # Grad alias breakage during restore itself still fails closed and quarantines.
     gb2 = torch.ones(8, dtype=torch.float32)
@@ -855,7 +867,22 @@ def test_megatron_parallel_dims_wire_device_guard_and_nonumpy_checksum(
     cfg_pp = sharding_offload_config_from_megatron(
         SimpleNamespace(tensor_model_parallel_size=2, pipeline_model_parallel_size=2), world_size=8
     )
-    assert (cfg_pp.tensor_parallel_size, cfg_pp.data_parallel_size) == (2, 2)
+    assert (
+        cfg_pp.tensor_parallel_size, cfg_pp.pipeline_model_parallel_size, cfg_pp.data_parallel_size
+    ) == (2, 2, 2)
+    assert cfg_pp.provenance["pipeline_model_parallel_size"] == 2
+    assert cfg_pp.to_dict()["pipeline_model_parallel_size"] == 2
+    # pp > 1 requires an explicit full-weight gather hook (no silent single-stage export).
+    pp_only_cfg = sharding_offload_config_from_megatron(
+        SimpleNamespace(tensor_model_parallel_size=1, pipeline_model_parallel_size=2), world_size=2
+    )
+    pp_model = _TinyMLP(4)
+    with pytest.raises(OffloadStateError, match="gather_full_parameters_hook"):
+        TrainStateOffloadController(pp_model, pp_only_cfg).export_full_weight_snapshot()
+    pp_ctrl = TrainStateOffloadController(
+        pp_model, pp_only_cfg, gather_full_parameters_hook=lambda m: dict(m.named_parameters())
+    )
+    assert set(pp_ctrl.export_full_weight_snapshot()) == {n for n, _ in pp_model.named_parameters()}
     cfg_cp = sharding_offload_config_from_megatron(
         SimpleNamespace(
             tensor_model_parallel_size=2, pipeline_model_parallel_size=2, context_parallel_size=2

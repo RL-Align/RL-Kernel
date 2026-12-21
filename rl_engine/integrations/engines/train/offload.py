@@ -162,6 +162,14 @@ def _coerce_enum(value: Any, enum_cls: type[Enum], name: str) -> Any:
 
 def _parse_device_spec(raw: Any, name: str) -> DeviceSpec:
     if isinstance(raw, DeviceSpec):
+        if raw.type not in _SUPPORTED_DEVICE_TYPES:
+            raise OffloadConfigError(
+                f"unsupported {name} {raw!r}; supported: {sorted(_SUPPORTED_DEVICE_TYPES)}"
+            )
+        if raw.type == "cpu" and raw.index is not None:
+            raise OffloadConfigError(
+                f"invalid {name} {raw!r}: CPU device must not specify an index"
+            )
         return raw
     if isinstance(raw, torch.device):
         raw = str(raw)
@@ -179,6 +187,8 @@ def _parse_device_spec(raw: Any, name: str) -> DeviceSpec:
         raise OffloadConfigError(
             f"unsupported {name} {raw!r}; supported: {sorted(_SUPPORTED_DEVICE_TYPES)}"
         )
+    if dev_type == "cpu" and index is not None:
+        raise OffloadConfigError(f"invalid {name} {raw!r}: CPU device must not specify an index")
     return DeviceSpec(type=dev_type, index=index)
 
 
@@ -192,6 +202,7 @@ class ShardingOffloadConfig:
     world_size: int = 1
     data_parallel_size: int = 1
     tensor_parallel_size: int = 1
+    pipeline_model_parallel_size: int = 1
     device: str = "cpu"
     host_device: str = "cpu"
     pin_memory: bool = False
@@ -211,11 +222,16 @@ class ShardingOffloadConfig:
         tp_size = _require_strict_int(
             self.tensor_parallel_size, "tensor_parallel_size", min_value=1
         )
+        pp_size = _require_strict_int(
+            self.pipeline_model_parallel_size, "pipeline_model_parallel_size", min_value=1
+        )
         if rank >= world_size:
             raise OffloadConfigError(f"rank ({rank}) must be < world_size ({world_size})")
-        if dp_size * tp_size > world_size or world_size % (dp_size * tp_size) != 0:
+        prod = dp_size * tp_size * pp_size
+        if prod > world_size or world_size % prod != 0:
             raise OffloadConfigError(
-                f"dp*tp must divide world_size (dp={dp_size}, tp={tp_size}, world={world_size})"
+                "dp*tp*pp must divide world_size "
+                f"(dp={dp_size}, tp={tp_size}, pp={pp_size}, world={world_size})"
             )
         pin_memory = _require_strict_bool(self.pin_memory, "pin_memory")
         _require_strict_bool(self.verify_checksum_on_restore, "verify_checksum_on_restore")
@@ -281,7 +297,7 @@ class ShardingOffloadConfig:
         fields = (
             "engine_family", "engine_mechanism", "shards_parameters", "shards_optimizer",
             "rank", "world_size", "data_parallel_size", "tensor_parallel_size",
-            "device", "host_device", "pin_memory",
+            "pipeline_model_parallel_size", "device", "host_device", "pin_memory",
         )
         return {
             "delegated_to_engine": True,
@@ -293,9 +309,10 @@ class ShardingOffloadConfig:
 
     def to_dict(self) -> dict[str, Any]:
         keys = (
-            "rank", "world_size", "data_parallel_size", "tensor_parallel_size", "device",
-            "host_device", "pin_memory", "verify_checksum_on_restore",
-            "release_device_cache_on_offload", "require_stream_sync", "engine_mechanism",
+            "rank", "world_size", "data_parallel_size", "tensor_parallel_size",
+            "pipeline_model_parallel_size", "device", "host_device", "pin_memory",
+            "verify_checksum_on_restore", "release_device_cache_on_offload",
+            "require_stream_sync", "engine_mechanism",
         )
         return {
             **{k: getattr(self, k) for k in keys},
@@ -1290,12 +1307,15 @@ class TrainStateOffloadController:
             raise OffloadStateError("cannot export weights during an active state transition")
         dest = None if target_device is None else _parse_device_spec(target_device, "target_device")
         needs_gather = (
-            self.config.shards_parameters and self.config.world_size > 1
-        ) or self.config.tensor_parallel_size > 1
+            (self.config.shards_parameters and self.config.world_size > 1)
+            or self.config.tensor_parallel_size > 1
+            or self.config.pipeline_model_parallel_size > 1
+        )
         if needs_gather and self._gather_full_parameters_hook is None:
             raise OffloadStateError(
                 f"strategy={self.config.strategy.value!r} (world_size={self.config.world_size}, "
-                f"tp={self.config.tensor_parallel_size}) requires an engine-supplied "
+                f"tp={self.config.tensor_parallel_size}, "
+                f"pp={self.config.pipeline_model_parallel_size}) requires an engine-supplied "
                 "gather_full_parameters_hook to export a full-weight snapshot"
             )
         was_offloaded = self.parameter_state is StateResidency.OFFLOADED_HOST
