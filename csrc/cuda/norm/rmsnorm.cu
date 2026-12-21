@@ -505,7 +505,9 @@ void rmsnorm_gated_forward_cuda(
     if (T == 0) {
         return;
     }
+#if !defined(USE_ROCM)
     const c10::cuda::CUDAGuard device_guard(x.device());
+#endif
     int threads = choose_threads(static_cast<int>(H));
     size_t smem = threads * sizeof(float);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
@@ -525,7 +527,9 @@ void rmsnorm_gated_forward_cuda(
             );
         });
     });
+#if !defined(USE_ROCM)
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+#endif
 }
 
 void rmsnorm_gated_backward_cuda(
@@ -543,7 +547,9 @@ void rmsnorm_gated_backward_cuda(
     if (T == 0) {
         return;
     }
+#if !defined(USE_ROCM)
     const c10::cuda::CUDAGuard device_guard(x.device());
+#endif
     int threads = choose_threads(static_cast<int>(H));
     size_t smem = threads * sizeof(float);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
@@ -565,5 +571,7 @@ void rmsnorm_gated_backward_cuda(
             );
         });
     });
+#if !defined(USE_ROCM)
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+#endif
 }
