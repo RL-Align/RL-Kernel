@@ -40,10 +40,18 @@ def test_indexed_copies_and_full_output():
     assert plan.output_bytes == 64
     assert plan.total_bytes == 2 * inputs + 64
     assert estimate_online_logp_memory(0, 17, torch.float64).total_bytes == 0
+
+
+def test_dense_vs_empty_indexed_workspace():
+    dense = estimate_online_logp_memory(
+        32, 17, torch.float32, indexed_rows=None, logits_contiguous=False
+    )
     empty = estimate_online_logp_memory(
         32, 17, torch.float32, indexed_rows=0, logits_contiguous=False
     )
-    assert empty.workspace_bytes == 0 and empty.output_bytes == 128
+    assert dense.workspace_bytes == 32 * 17 * 4
+    assert empty.workspace_bytes == 0
+    assert dense.output_bytes == empty.output_bytes == 128
 
 
 @pytest.mark.parametrize("rows,vocab", [(-1, 1), (1, 0), (2**31, 1), (1, 2**31)])
@@ -117,7 +125,8 @@ def test_online_wrapper_layout(indexed, preallocated):
         assert actual.data_ptr() == out.data_ptr()
 
 
-def test_copy_budget_uses_only_incremental_allocations(monkeypatch):
+@pytest.fixture
+def mock_cuda_budget(monkeypatch):
     # Simulate CUDA allocator counters without requiring hardware.
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
     monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
@@ -125,6 +134,29 @@ def test_copy_budget_uses_only_incremental_allocations(monkeypatch):
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda: 80)
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda: 64)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (8, 128))
+
+
+def test_empty_selection_only_charges_wrapper_copies(mock_cuda_budget, monkeypatch):
+    ids = torch.zeros(6, dtype=torch.long)
+    empty = torch.empty(0, dtype=torch.long)
+    # Both inputs are [2, 3, 5] and strided. Only the first can flatten as a view.
+    sliced = torch.empty(2, 3, 10)[:, :, ::2]
+    transposed = torch.empty(3, 2, 5).transpose(0, 1)
+    assert sliced.view(-1, 5).data_ptr() == sliced.data_ptr()
+    # 24 bytes cover the FP32 output. Empty selections skip the native copy.
+    check_online_logp_inputs(sliced, ids, empty)
+    with pytest.raises(torch.cuda.OutOfMemoryError, match="144 additional"):
+        check_online_logp_inputs(transposed, ids, empty)
+    with pytest.raises(torch.cuda.OutOfMemoryError, match="144 additional"):
+        check_online_logp_inputs(sliced, ids)
+    # Converting labels still needs 48 bytes even when the logits alias storage.
+    with pytest.raises(torch.cuda.OutOfMemoryError, match="72 additional"):
+        check_online_logp_inputs(sliced, ids.int(), empty)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (56, 128))
+    check_online_logp_inputs(sliced, ids.int(), empty)
+
+
+def test_copy_budget_uses_only_incremental_allocations(mock_cuda_budget, monkeypatch):
     logits = torch.empty(3, 2).T
     ids = torch.zeros(2, dtype=torch.long)
     # 24 bytes available, exactly enough for the copy with a supplied output.

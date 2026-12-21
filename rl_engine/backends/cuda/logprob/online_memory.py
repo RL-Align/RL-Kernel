@@ -118,17 +118,28 @@ def check_online_logp_inputs(
     ids_ready = _ready_ids(token_ids, logits.device)
     indices_ready = row_indices is None or _ready_ids(row_indices, logits.device)
     # No copies before dispatch. Native validation runs before output allocation.
-    if logits.is_contiguous() and ids_ready and indices_ready and logits.size(-1) > 0:
+    copy_logits = not logits.is_contiguous()
+    if not copy_logits and ids_ready and indices_ready and logits.size(-1) > 0:
         return
+    if count == 0:
+        # The native call skips all copies, but the wrapper still flattens
+        # logits and converts IDs. Probe reshape compatibility without allocating.
+        try:
+            logits.view(-1, logits.size(-1))
+        except RuntimeError:
+            copy_logits = True
+        else:
+            copy_logits = False
+        if copy_logits or not ids_ready:
+            # Use the dense accounting for just the copies made by the wrapper.
+            count = None
     plan = estimate_online_logp_memory(
         rows,
         logits.size(-1),
         logits.dtype,
-        # A higher-rank reshape or label conversion can still allocate before
-        # dispatch even when the native empty-selection path skips all copies.
-        indexed_rows=None if count == 0 and (logits.ndim > 2 or not ids_ready) else count,
+        indexed_rows=count,
         output_dtype=torch.float32 if output is None else output.dtype,
-        logits_contiguous=logits.is_contiguous(),
+        logits_contiguous=not copy_logits,
         token_ids_contiguous=ids_ready,
         indices_contiguous=indices_ready,
     )
