@@ -296,10 +296,12 @@ Unlike `gated_delta_rule_recurrent`, it does not copy the bank. It does no
 host sync, so it can be captured in a CUDA graph; run it once at that `B`
 outside the capture first, which fills the per-device offset cache. It allocates
 nothing after that if `out` is given, `A_log`/`dt_bias` are FP32 and the inputs
-are contiguous. BF16 `A_log`/`dt_bias` are widened on every call, so an in-place
-weight update is seen on the next call or replay. Slot range and distinctness
-are the caller's precondition, as in vLLM's decode; `check_indices=True` checks
-them at the cost of a device sync.
+are dense and 16-byte aligned. `mixed_qkv` in another layout is copied, as in the
+recurrence; such a `state` raises, because it is updated in place. BF16
+`A_log`/`dt_bias` are widened on every call, so an in-place weight update is seen
+on the next call or replay. Slot range and distinctness are the caller's
+precondition, as in vLLM's decode; `check_indices=True` checks them at the cost
+of a device sync.
 
 Decode launches the canonical recurrence kernel itself, with `cu_seqlens =
 arange(B + 1)` and FP32 `A_log`/`dt_bias`, so prefill and decode run one

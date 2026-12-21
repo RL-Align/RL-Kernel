@@ -206,9 +206,9 @@ def gated_delta_rule_decode_(
     """One decode token per sequence; updates ``state`` in place, returns ``[B, HV, V]``.
 
     ``mixed_qkv`` is ``[B, 2*H*K + HV*V]`` (row ``i`` is sequence ``i``'s next
-    token), ``a``/``b`` ``[B, HV]``, ``state`` a contiguous ``[blocks, HV, V,
-    K]`` FP32 or BF16 bank and ``indices`` ``[B]`` its distinct slots, on the
-    device. The output and the new slot contents are bitwise equal to
+    token), ``a``/``b`` ``[B, HV]``, ``state`` a dense, 16-byte-aligned
+    ``[blocks, HV, V, K]`` FP32 or BF16 bank and ``indices`` ``[B]`` its
+    distinct slots, on the device. The output and the new slot contents are bitwise equal to
     :func:`gated_delta_rule_recurrent` with ``cu_seqlens = arange(B + 1)``
     (same kernel and per-token expression order, ``vllm_decode_v1``); other
     slots are not touched. ``out`` may be a preallocated contiguous ``[B, HV,
@@ -245,6 +245,9 @@ def gated_delta_rule_decode_(
         or not state.is_contiguous()
     ):
         raise ValueError("state must be a contiguous FP32/BF16 [blocks, HV, V, K] bank")
+    # Updated in place, so not copied to a layout that keeps the bits (see _dense_aligned).
+    if state.numel() and (state.data_ptr() % 16 or state.stride(0) != hv * vd * kd):
+        raise ValueError("state must be dense and 16-byte aligned: other layouts move the last bit")
     if indices.shape != (sequences,) or indices.dtype not in (torch.int32, torch.int64):
         raise ValueError("indices must be int32/int64 [B] on the input device")
     if check_indices:
@@ -262,15 +265,13 @@ def gated_delta_rule_decode_(
         t.requires_grad for t in (mixed_qkv, a, b, A_log, dt_bias, state)
     ):
         raise NotImplementedError("gated_delta_rule_decode_ is forward only")
-    if mixed_qkv.stride(-1) != 1:
-        mixed_qkv = mixed_qkv.contiguous()
     from rl_engine.backends.shared.triton.linear_attn.gated_delta_rule import (
         launch_gated_delta_rule_decode_,
     )
 
     # FP32 parameters, as the recurrence passes them: the same kernel specialization.
     launch_gated_delta_rule_decode_(
-        mixed_qkv,
+        _dense_aligned(mixed_qkv),
         a,
         b,
         A_log.float(),
