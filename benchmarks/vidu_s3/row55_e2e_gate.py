@@ -158,6 +158,7 @@ def build_report(
         "not_covered": [
             "reward curves (reward models stay outside RL-Kernel, row 43)",
             "BF16 GEMM / MoE / norm / RoPE kernels inside the engine (attention only)",
+            "the refiner's attention (engine modules/refiner.py): native in both arms",
         ],
     }
 
