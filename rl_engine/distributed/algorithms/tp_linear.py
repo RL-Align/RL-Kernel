@@ -39,6 +39,8 @@ def check_tp_aligned(size: int, tp_size: int, *, what: str = "dimension") -> int
 
     if tp_size not in SUPPORTED_TP_SIZES:
         raise ValueError(f"tp_size must be one of {SUPPORTED_TP_SIZES}, got {tp_size}")
+    if size <= 0:
+        raise ValueError(f"{what} must be positive, got {size}")
     if size % tp_size != 0:
         raise ValueError(f"{what}={size} is not divisible by tp_size={tp_size}")
     edges = [(0, size)]
@@ -111,10 +113,11 @@ def row_parallel_linear(
 class _VocabParallelEmbedding(torch.autograd.Function):
     """Row-sharded embedding: masked local lookup, then fixed-tree all-reduce.
 
-    Exactly one rank owns each token row; the others contribute exact zeros, so the
-    forward sum is order independent. The weight gradient folds the tokens of each
-    owned row in stable token order, which depends only on that row's own tokens and
-    therefore matches the unsharded fold row for row.
+    Exactly one rank owns each token row; the others contribute ``-0.0``, the additive
+    identity, so the forward sum is order independent and keeps the owned bits, including
+    an owned ``-0.0`` (``+0.0`` would flip it). NaN payloads are not preserved. The weight
+    gradient folds the tokens of each owned row in stable token order, which depends only
+    on that row's own tokens and therefore matches the unsharded fold row for row.
     """
 
     @staticmethod
@@ -125,7 +128,7 @@ class _VocabParallelEmbedding(torch.autograd.Function):
         local = torch.where(owned, local, torch.full_like(local, -1))
         out = weight_shard.index_select(0, local.clamp(min=0))
         # Overwrite, do not multiply: a non-finite row 0 would leak through ``NaN * 0``.
-        out = out.masked_fill(~owned.unsqueeze(1), 0)
+        out = out.masked_fill(~owned.unsqueeze(1), -0.0)
         ctx.save_for_backward(local)
         ctx.weight_shape = tuple(weight_shard.shape)
         ctx.weight_dtype = weight_shard.dtype

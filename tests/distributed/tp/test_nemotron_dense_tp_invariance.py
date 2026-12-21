@@ -90,10 +90,14 @@ def _randn(shape, seed: int, device, scale: float = 1.0) -> torch.Tensor:
 
 def _eq(name: str, actual: torch.Tensor, expected: torch.Tensor) -> None:
     assert actual.shape == expected.shape, f"{name}: shape {actual.shape} vs {expected.shape}"
-    if not torch.equal(actual, expected):
+    # Raw bits, not torch.equal: that treats -0.0 and +0.0 as equal.
+    assert actual.dtype == expected.dtype, f"{name}: dtype {actual.dtype} vs {expected.dtype}"
+    bits = {2: torch.int16, 4: torch.int32}[actual.element_size()]
+    changed = actual.contiguous().view(bits) != expected.contiguous().view(bits)
+    if changed.any():
         diff = (actual.float() - expected.float()).abs()
         raise AssertionError(
-            f"{name}: not bitwise equal, {int((diff > 0).sum())}/{diff.numel()} differ, "
+            f"{name}: not bitwise equal, {int(changed.sum())}/{diff.numel()} differ, "
             f"max abs {float(diff.max()):.3e}"
         )
 
@@ -186,6 +190,7 @@ def _embedding_case(t, tp, rank, collective, device):
         ids[4:8] = ids[0]
     ids = ids.to(device)
     weight = _randn((_VOCAB, _HIDDEN), 32, device, 0.05)
+    weight[[0, _VOCAB - 1], ::3] = -0.0  # the sign must survive the all-reduce
     dy = _randn((t, _HIDDEN), 33 + t, device)
 
     ref = weight.index_select(0, ids)
