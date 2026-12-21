@@ -54,7 +54,10 @@ requires_kernel = pytest.mark.skipif(
 # the backward also needs a strict det_gemm: the SM90 build or the cuBLASLt startup contract
 _HAS_DET_GEMM = _HAS_KERNEL and (
     bool(getattr(_C, "det_gemm_sm90_compiled", lambda: False)())
-    or os.getenv("CUBLASLT_WORKSPACE_SIZE", "").strip() == "1"
+    or (
+        os.getenv("CUBLAS_WORKSPACE_CONFIG", "").strip() == ":16:8"
+        and os.getenv("CUBLASLT_WORKSPACE_SIZE", "").strip() == "1"
+    )
 )
 requires_backward = pytest.mark.skipif(not _HAS_DET_GEMM, reason="no strict det_gemm backend")
 
