@@ -19,8 +19,9 @@ BF16 gap of `2^-7` (`1/128`) at the cutoff, so the drift positions illustrate
 sensitivity rather than measuring real-data drift frequency. `index_scores`
 scores compressed keys with four 128-wide query heads summing positive dot
 products (omitting the real Qwen4 indexer's per-head weights and softmax
-scale), and `"E4M3"` is a unit-scale E4M3 cast rather than vLLM's scaled FP8
-indexer cache. Attention uses the same BF16 Q/K/V in every run, widened to FP32
+scale). The JSON key `recomputed.e4m3_unit_scale_indexer_k` identifies the
+unit-scale E4M3 cast. This probe omits vLLM's FP8 indexer cache scaling.
+Attention uses the same BF16 Q/K/V in every run, widened to FP32
 for grouped SDPA (16/2 heads, D256). The maximum spans all four rows, isolating
 selection before output gating with no model weights or engine replay transport.
 
@@ -30,7 +31,8 @@ python -m rl_engine.validation.ablation.qwen4_qsa --device cuda
 ```
 
 CUDA requires the RL-Kernel extension with stable top-k. Use `--device cpu`
-for the PyTorch golden. The CUDA selector matched the golden exactly.
+for the PyTorch golden. The CUDA selector matched the golden exactly for the
+larger-ID runs. The smaller-ID probe uses PyTorch stable `argsort` on both devices.
 With [QW4-23](https://github.com/RL-Align/RL-Kernel/pull/948) at `ec36e51c`,
 an additional local comparison matched its request-local IDs for all three
 larger-ID runs and token expansion for all runs, including partial blocks.

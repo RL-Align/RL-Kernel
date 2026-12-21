@@ -44,7 +44,7 @@ def test_key_rounding_changes_cutoff_and_budget_controls_membership():
 
 def test_ordered_replay_restores_attention_after_indexer_drift():
     result = run("cpu")
-    drift = result["recomputed"]["fp8_indexer_k"]
+    drift = result["recomputed"]["e4m3_unit_scale_indexer_k"]
     assert drift["removed"] == [511] and drift["added"] == [512]
     assert drift["attention_max_abs"] > 0
     assert result["replay_mismatches"] == 0

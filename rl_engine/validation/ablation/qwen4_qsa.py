@@ -28,7 +28,7 @@ def select(scores: Tensor, positions: Tensor, budget: int, *, smaller_id=False) 
     if budget <= 0 or (ends > scores.shape[1]).any():
         raise ValueError("expected a positive budget and scores for all complete blocks")
     if smaller_id:
-        # Stable descending sort preserves the original ascending ID order on ties.
+        # Stable argsort keeps smaller IDs first on ties, so skip the larger-ID CUDA cross-check.
         columns = torch.arange(scores.shape[1], device=scores.device)
         keys = ordered_bits(scores).masked_fill(columns >= ends[:, None], -1)
         ids = keys.argsort(dim=1, descending=True, stable=True)[:, :budget]
@@ -113,7 +113,7 @@ def run(device: str) -> dict:
     ik[BUDGET - 1 : BUDGET + 1, 0] = 0
     ik[BUDGET - 1, 1], ik[BUDGET, 1] = 1 + 2**-7, 1
     scores = index_scores(iq, ik)
-    fp8 = index_scores(iq, ik.to(torch.float8_e4m3fn))
+    e4m3_scores = index_scores(iq, ik.to(torch.float8_e4m3fn))
     baseline = select(scores, positions, BUDGET)
     recorded = baseline.to("cpu", copy=True)
     q = sample(rows, SPEC["num_attention_heads"], SPEC["head_dim"])
@@ -125,7 +125,7 @@ def run(device: str) -> dict:
 
     reference = attend(baseline)
     variants = {
-        "fp8_indexer_k": select(fp8, positions, BUDGET),
+        "e4m3_unit_scale_indexer_k": select(e4m3_scores, positions, BUDGET),
         "smaller_id": select(scores, positions, BUDGET, smaller_id=True),
         "budget_minus_one": select(scores, positions, BUDGET - 1),
     }
@@ -137,13 +137,14 @@ def run(device: str) -> dict:
         report[name] = {**selection_drift(baseline, ids), "attention_max_abs": delta.max().item()}
 
     # These two planted cutoffs distinguish a key rounding change from a tie-policy change.
-    if report["fp8_indexer_k"]["first_set_row"] != 2 or report["smaller_id"]["first_set_row"] != 1:
+    e4m3_drift = report["e4m3_unit_scale_indexer_k"]
+    if e4m3_drift["first_set_row"] != 2 or report["smaller_id"]["first_set_row"] != 1:
         raise AssertionError("QSA drift did not start at the planted cutoff")
     # Replay in reverse query order, keeping the recorded order within each row.
     replay_tokens = selected_tokens(recorded.flip(0).to(device), positions.flip(0))
     replay = _attention(q.flip(0), k, v, replay_tokens).flip(0)
-    if not report["fp8_indexer_k"]["attention_max_abs"]:
-        raise AssertionError("FP8 recomputation did not perturb attention")
+    if not e4m3_drift["attention_max_abs"]:
+        raise AssertionError("Unit-scale E4M3 recomputation did not perturb attention")
     replay_mismatches = int((reference.view(torch.int32) != replay.view(torch.int32)).sum())
     if replay_mismatches:
         raise AssertionError("ordered replay changed the fixed-QKV attention output")
