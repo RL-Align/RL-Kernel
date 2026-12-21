@@ -21,6 +21,34 @@ returned as a new tensor in which only the indexed slots change. The gate,
 norm and layout helpers take no packing metadata. No operator modifies its
 inputs.
 
+```python
+import torch
+
+from rl_engine.contracts.operators.gdn import GDNContract
+from rl_engine.ops.linear_attn import causal_conv1d_sequence, gated_delta_rule_recurrent
+
+contract = GDNContract(2, 4, 32, 32, scale=32**-0.5)  # key heads, value heads, K, V
+channels, tokens = 2 * 2 * 32 + 4 * 32, 5
+x = torch.randn(tokens, channels, device="cuda")
+weight = torch.randn(channels, 4, device="cuda")
+conv_state = torch.zeros(2, channels, 3, device="cuda")  # two slots
+state = torch.zeros(2, 4, 32, 32, device="cuda")
+a, b = torch.randn(2, tokens, 4, device="cuda")
+A_log, dt_bias = torch.zeros(2, 4, device="cuda")
+cu_seqlens = torch.tensor([0, 3, 5])  # on the CPU: sequences of 3 and 2 tokens
+slots = torch.tensor([1, 0], device="cuda")
+
+mixed_qkv, conv_state = causal_conv1d_sequence(x, weight, conv_state, slots, cu_seqlens)
+out, state = gated_delta_rule_recurrent(
+    mixed_qkv, a, b, A_log, dt_bias, state, slots, cu_seqlens, contract=contract
+)  # out: [5, 4, 32]
+```
+
+There is no CPU fallback. The conv, recurrence, gates and norm raise
+`ValueError` for tensors that are not on a CUDA device; on the CPU, call the
+Task 20 references in `rl_engine.reference.linear_attn` directly. The layout
+helpers work on any device.
+
 ## Projection layout (Task 21)
 
 The shared operators read `mixed_qkv` as flat `[Q_all | K_all | V_all]`. In
@@ -121,6 +149,11 @@ does not depend on batch composition, the other sequences' lengths, the state
 slot, chunk boundaries, or whether the sequence arrives as prefill or one
 token at a time. The tests assert each of these bitwise.
 
+Triton specializes a kernel on pointer alignment and strides, which can move
+the last bit. The operator therefore copies `mixed_qkv` and `state` into dense,
+16-byte-aligned tensors when they are not already so (padded rows, offset
+views), and the result does not depend on their memory layout either.
+
 Backward (Task 25, below) is the vector-Jacobian product of this recurrence.
 Chunked prefill (Task 24) must be qualified against it.
 
@@ -154,10 +187,6 @@ one chain. Kernels: `backends/shared/triton/linear_attn/gated_delta_rule_backwar
   (about 1e-9 absolute in the tests); those geometries agree to FP32
   round-off, not bit for bit. Nothing but the inputs is held between forward
   and backward; checkpoint memory scales as `1/interval`.
-- **Input layout:** Triton specializes a kernel on pointer alignment and row
-  stride, which can move the last bit. `gated_delta_rule_recurrent` therefore
-  copies `mixed_qkv` and `state` into dense, 16-byte-aligned tensors when they
-  are not already so (padded rows, offset views).
 - **Rounding:** a BF16 state bank rounds after every token in the forward; the
   backward treats that rounding (and the output cast) as the identity.
 - **No atomics:** every output element has one writer. Sums over V tiles and
@@ -207,7 +236,7 @@ backward (Task 10 / the GEMM tasks), a chunked-scan backward matched to Task
 ## Results (B200, development; Hopper results reported separately)
 
 The tests cover the following (`tests/ops/linear_attn`, plus the Task 20
-reference tests: 246 passed):
+reference tests: 250 passed):
 
 - **Accuracy:** agreement with an FP64 oracle and the Task 20 CPU reference
   at the Qwen3.6 geometry and two small geometries, with Q/K norm on and off.
@@ -227,16 +256,16 @@ Prior-art survey at the Qwen3.6 geometry
 (`benchmarks/operators/linear_attn/gdn_prior_art.py`; torch 2.13, Triton
 3.7.1, vLLM 0.30.0, SGLang 0.5.21, fla 0.5.2). Columns: bits equal to
 RL-Kernel / batch-invariant / chunk-invariant / prefill equals decode. The
-packed-decode kernels have no prefill launch, so their prefill cell is n/a.
+packed-decode kernels have no prefill launch, so their prefill cells are n/a.
 
 | Recurrence | = RLK | batch | chunk | prefill = decode | max err vs FP64 | 1x4096 prefill | 128x1 decode |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | **RL-Kernel canonical** | yes | yes | yes | yes | 2.2e-4 | 8.5 ms | 0.34 ms |
-| vLLM packed decode, per token | yes | yes | yes | yes | 2.2e-4 | n/a (4096 launches: 423 ms) | 0.32 ms |
+| vLLM packed decode, per token | yes | yes | yes | n/a | 2.2e-4 | n/a (4096 launches: 423 ms) | 0.32 ms |
 | vLLM fused_recurrent + decode gates (#744) | yes | yes | yes | yes | 2.2e-4 | 9.6 ms | 0.34 ms |
 | fla fused_recurrent, miles gates | no (30%) | yes | yes | yes | 3.4e-4 | 6.6 ms | 0.74 ms |
 | fla chunk, miles gates (miles training) | no (63%) | yes | **no** | **no** | 4.6e-4 | 1.1 ms | 1.8 ms |
-| SGLang packed decode, per token (rollout) | no (30%) | yes | yes | yes | 3.4e-4 | n/a (4096 launches: 430 ms) | 0.34 ms |
+| SGLang packed decode, per token (rollout) | no (30%) | yes | yes | n/a | 3.4e-4 | n/a (4096 launches: 430 ms) | 0.34 ms |
 
 | Conv | = RLK | batch | chunk | prefill = decode | max err vs FP64 | 1x4096 prefill | 128x1 decode |
 | --- | --- | --- | --- | --- | --- | --- | --- |

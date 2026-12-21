@@ -215,6 +215,35 @@ def test_strided_slot_indices_equal_dense_indices():
         assert torch.equal(_bits(x), _bits(y))
 
 
+def _offset(t):
+    """Same values, one element past an aligned pointer."""
+    buffer = torch.zeros(t.numel() + 1, device=t.device, dtype=t.dtype)
+    buffer[1:] = t.reshape(-1)
+    return buffer[1:].view(t.shape)
+
+
+def _padded_rows(t):
+    """Same values, three unused elements after every row."""
+    width = t[0].numel()
+    buffer = torch.zeros(t.shape[0], width + 3, device=t.device, dtype=t.dtype)
+    buffer[:, :width] = t.reshape(t.shape[0], width)
+    return buffer.as_strided(t.shape, (width + 3, *t.contiguous().stride()[1:]))
+
+
+@pytest.mark.parametrize("lengths", [[33, 8], [1]])  # [1]: contiguous() keeps a padded stride
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_memory_layout_does_not_change_bits(lengths, dtype):
+    contract, args = _case(lengths, dtype=dtype, blocks=len(lengths))
+    want = _run(contract, args)
+    for position in (0, 5):  # mixed_qkv, state
+        for view in (_offset, _padded_rows):
+            moved = list(args)
+            moved[position] = view(args[position])
+            assert torch.equal(moved[position], args[position])
+            for x, y in zip(_run(contract, moved), want):
+                assert torch.equal(_bits(x), _bits(y))
+
+
 def test_more_sequence_heads_than_a_cuda_grid_y_axis():
     """2,048 sequences x 32 heads = 65,536 programs, one past CUDA's y/z grid limit."""
     contract, args = _case([1] * 2048, geom=(16, 32, 8, 8), blocks=2048)

@@ -73,11 +73,11 @@ def _require_cuda(*tensors: torch.Tensor) -> None:
 def _dense_aligned(t: torch.Tensor) -> torch.Tensor:
     """``t`` as a dense, 16-byte aligned tensor (itself when it already is one).
 
-    Triton specializes a kernel on the alignment of its pointers and strides, which can
-    move the last bit and part the recurrence forward from its replay.
+    Triton specializes a kernel on the alignment of its pointers and strides,
+    which moves the last bit of the recurrence. ``contiguous()`` alone is not
+    enough: it keeps the padded stride of a tensor with one row.
     """
     t = t.contiguous()
-    # A one-row tensor is "contiguous" with any first stride, so check that stride too.
     if t.numel() and (t.data_ptr() % 16 or t.stride(0) != t[0].numel()):
         t = t.clone(memory_format=torch.contiguous_format)
     return t
