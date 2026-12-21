@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Iterator
 
+import numpy as np
 import pytest
 import torch
 
@@ -67,6 +68,7 @@ class _SyntheticTransformer(torch.nn.Module):
 class _SyntheticPipeline:
     transformer: _SyntheticTransformer
     steps: int = 2
+    output_numpy: bool = False
 
     def __call__(
         self,
@@ -114,6 +116,12 @@ class _SyntheticPipeline:
             audio_pred = uncond[1] + 2.0 * (cond[1] - uncond[1])
             latents.mul_(0.5).add_(video_pred * 0.1)
             audio_latents.mul_(0.5).add_(audio_pred * 0.1)
+        if self.output_numpy:
+            return {
+                "frames": latents.detach().cpu().numpy(),
+                "audio": audio_latents.detach().cpu().numpy(),
+                "steps": self.steps,
+            }
         return {"frames": latents, "audio": audio_latents, "steps": self.steps}
 
 
@@ -503,6 +511,89 @@ def test_cuda_capture_records_device_and_checks_cuda_rng(monkeypatch):
     assert failed.rng_unchanged is False
     assert failed.rng_mismatch is not None
     assert "global CUDA RNG" in failed.rng_mismatch
+
+
+def test_numpy_outputs_compare_without_truth_value_error(monkeypatch):
+    pipeline = _SyntheticPipeline(_SyntheticTransformer(), output_numpy=True)
+    generator = torch.Generator().manual_seed(33)
+    verification = verify_reference_capture(
+        pipeline,
+        _make_run(pipeline, generator=generator, expand_prompts=True),
+        revision="pinned-revision",
+        inputs=_trace_inputs(),
+        generators=generator,
+    )
+    assert verification.passed is True
+    assert isinstance(verification.output["frames"], np.ndarray)
+    assert isinstance(verification.output["audio"], np.ndarray)
+
+    class _MutatingOutputHooks(ReferenceCaptureHooks):
+        def _post_forward(self, module: Any, args: tuple[Any, ...], output: Any) -> Any:
+            super()._post_forward(module, args, output)
+            if isinstance(output, tuple):
+                return (output[0] + 1.0, output[1])
+            return output
+
+    monkeypatch.setattr(reference_capture, "ReferenceCaptureHooks", _MutatingOutputHooks)
+    mismatched_generator = torch.Generator().manual_seed(34)
+    mismatched = verify_reference_capture(
+        pipeline,
+        _make_run(pipeline, generator=mismatched_generator, expand_prompts=True),
+        revision="pinned-revision",
+        inputs=_trace_inputs(),
+        generators=mismatched_generator,
+    )
+    assert mismatched.output_unchanged is False
+    assert mismatched.output_mismatch is not None
+    assert mismatched.passed is False
+
+
+def test_overlapping_capture_sessions_are_rejected():
+    transformer = _SyntheticTransformer()
+    pipeline = _SyntheticPipeline(transformer)
+    inputs = _trace_inputs()
+    first = ReferenceCaptureHooks(pipeline, revision="rev", inputs=inputs)
+    second = ReferenceCaptureHooks(pipeline, revision="rev", inputs=inputs)
+    first.install()
+    try:
+        with pytest.raises(ReferenceCaptureError, match="already installed on this transformer"):
+            second.install()
+    finally:
+        first.detach()
+    assert len(transformer._forward_pre_hooks) == 0
+    assert len(transformer._forward_hooks) == 0
+    assert "cache_context" not in transformer.__dict__
+
+    generator = torch.Generator().manual_seed(35)
+    with second:
+        _make_run(pipeline, generator=generator)()
+    assert len(transformer._forward_pre_hooks) == 0
+    assert len(transformer._forward_hooks) == 0
+    assert "cache_context" not in transformer.__dict__
+
+
+def test_failed_forward_clears_pending_for_later_passes():
+    transformer = _SyntheticTransformer(fail_forward=True)
+    pipeline = _SyntheticPipeline(transformer)
+    hooks = ReferenceCaptureHooks(pipeline, revision="rev", inputs=_trace_inputs())
+    with hooks:
+        with pytest.raises(RuntimeError, match="synthetic transformer failure"):
+            _make_run(
+                pipeline,
+                generator=torch.Generator().manual_seed(36),
+            )()
+        transformer.fail_forward = False
+        output = _make_run(
+            pipeline,
+            generator=torch.Generator().manual_seed(37),
+        )()
+        trace = hooks.trace()
+    assert output["steps"] == 2
+    assert len(trace.passes) == 4
+    assert any(event.kind == "forward_failed" for event in trace.events)
+    assert hooks.installed is False
+    assert len(transformer._forward_pre_hooks) == 0
+    assert len(transformer._forward_hooks) == 0
 
 
 def test_invalid_capture_inputs_are_rejected():

@@ -6,17 +6,20 @@
 from __future__ import annotations
 
 import json
+import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
+import numpy as np
 import torch
 
 from rl_engine.models.kandinsky.evidence import TensorRecord
 
 REFERENCE_CAPTURE_SCHEMA_VERSION = "kandinsky6-reference-capture-v1"
 _MISSING = object()
+_ACTIVE_CAPTURE_OWNERS: weakref.WeakKeyDictionary[Any, Any] = weakref.WeakKeyDictionary()
 
 
 class ReferenceCaptureError(ValueError):
@@ -348,6 +351,9 @@ class ReferenceCaptureHooks:
             "post-forward hook observed without a matching pre-forward hook",
         )
         pass_index, context, inputs = self._pending.pop()
+        if output is None:
+            self._events.append(HookEvent("forward_failed", context, pass_index))
+            return None
         record_prefix = f"pass.{pass_index}.{context}"
         outputs = _collect_call_outputs(
             output,
@@ -417,12 +423,20 @@ class ReferenceCaptureHooks:
 
     def install(self) -> "ReferenceCaptureHooks":
         _require(not self._installed, "capture hooks are already installed")
+        _require(
+            _ACTIVE_CAPTURE_OWNERS.get(self._transformer) is None,
+            "capture hooks are already installed on this transformer",
+        )
         try:
             self._pre_handle = self._transformer.register_forward_pre_hook(
                 self._pre_forward,
                 with_kwargs=True,
             )
-            self._post_handle = self._transformer.register_forward_hook(self._post_forward)
+            self._post_handle = self._transformer.register_forward_hook(
+                self._post_forward,
+                always_call=True,
+            )
+            _ACTIVE_CAPTURE_OWNERS[self._transformer] = self
             self._patch_cache_context()
         except BaseException:
             self.detach()
@@ -446,6 +460,8 @@ class ReferenceCaptureHooks:
             self._restore_cache_context()
         except Exception as exc:  # pragma: no cover - defensive cleanup path
             errors.append(exc)
+        if _ACTIVE_CAPTURE_OWNERS.get(self._transformer) is self:
+            del _ACTIVE_CAPTURE_OWNERS[self._transformer]
         self._pending.clear()
         self._installed = False
         if errors:
@@ -525,6 +541,8 @@ def _rng_mismatch(
 def _clone_output(value: Any) -> Any:
     if isinstance(value, torch.Tensor):
         return value.detach().clone()
+    if isinstance(value, np.ndarray):
+        return value.copy()
     if isinstance(value, Mapping):
         return {key: _clone_output(value[key]) for key in value}
     if isinstance(value, tuple):
@@ -581,6 +599,19 @@ def _output_mismatch(expected: Any, actual: Any, *, path: str = "output") -> str
             )
             if mismatch is not None:
                 return mismatch
+        return None
+    if isinstance(expected, np.ndarray) or isinstance(actual, np.ndarray):
+        if not isinstance(expected, np.ndarray) or not isinstance(actual, np.ndarray):
+            return f"{path}: ndarray/non-ndarray mismatch"
+        if expected.shape != actual.shape:
+            return f"{path}: shape {expected.shape} != {actual.shape}"
+        if expected.dtype != actual.dtype:
+            return f"{path}: dtype {expected.dtype} != {actual.dtype}"
+        if expected.dtype == object:
+            if not np.array_equal(expected, actual):
+                return f"{path}: array values differ"
+        elif np.ascontiguousarray(expected).tobytes() != np.ascontiguousarray(actual).tobytes():
+            return f"{path}: array bytes differ"
         return None
     if expected != actual:
         return f"{path}: values differ"
