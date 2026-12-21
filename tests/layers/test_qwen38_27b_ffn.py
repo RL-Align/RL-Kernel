@@ -171,6 +171,18 @@ def test_forward_is_invariant_to_row_count_and_position(backend, weights, fused)
     _check_rows(lambda x: _forward(x, weights, fused=fused), rows, filler, f"{backend}/forward")
 
 
+def test_forward_matches_an_fp32_reference(backend, weights):
+    """The invariance tests compare the kernel with itself; this anchors the values."""
+    x = _randn(33, HIDDEN, seed=21)
+    gate = x.float() @ weights["gate"].float().T
+    up = x.float() @ weights["up"].float().T
+    want = (torch.nn.functional.silu(gate) * up) @ weights["down"].float().T
+    got = _forward(x, weights, fused=True).float()
+    error = float((got - want).norm() / want.norm())
+    print(f"[ffn-vs-fp32] {backend} relative_l2={error:.3e}")
+    assert error < 1e-2
+
+
 def test_fused_and_separate_gate_up_give_the_same_forward_bits(backend, weights):
     x = _randn(65, HIDDEN, seed=5)
     assert _bytes_equal(_forward(x, weights, fused=True), _forward(x, weights, fused=False))
