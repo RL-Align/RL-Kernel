@@ -187,6 +187,27 @@ def test_cuda_graph_survives_offset_cache_growth(monkeypatch):
     assert _same(live, want_bank)
 
 
+@pytest.mark.parametrize("state_dtype", STATE_DTYPES)
+def test_more_sequence_heads_than_a_cuda_grid_y_axis(state_dtype):
+    """2,048 sequences x 32 heads = 65,536 programs, one past CUDA's y/z grid limit."""
+    batch, k, v = 2048, 8, 8
+    contract = GDNContract(H, HV, k, v, scale=k**-0.5, use_qk_l2norm=True)
+    g = torch.Generator().manual_seed(31)
+    qkv = torch.randn(batch, 2 * H * k + HV * v, generator=g).bfloat16().to(DEV)
+    a, b = (torch.randn(batch, HV, generator=g).bfloat16().to(DEV) for _ in range(2))
+    params = _params(32)
+    bank = (torch.randn(batch + 1, HV, v, k, generator=g) * 0.1).to(state_dtype).to(DEV)
+    slots = torch.randperm(batch + 1, generator=g)[:batch].to(DEV)
+    live = bank.clone()
+    with torch.no_grad():
+        want_out, want_bank = gated_delta_rule_recurrent(
+            qkv, a, b, *params, bank, slots, torch.arange(batch + 1), contract=contract
+        )
+        out = gated_delta_rule_decode_(qkv, a, b, *params, live, slots, contract=contract)
+    assert _same(out, want_out)
+    assert _same(live, want_bank)
+
+
 def _strided(slots):
     """The slots as a column of a scheduler-style ``[B, 2]`` table (stride 2)."""
     table = torch.zeros(slots.shape[0], 2, dtype=slots.dtype, device=slots.device)
