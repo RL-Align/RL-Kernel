@@ -5,8 +5,6 @@
 
 from __future__ import annotations
 
-import hashlib
-
 import pytest
 import torch
 
@@ -21,12 +19,127 @@ from rl_engine.models.kandinsky.schedule import (
     StreamStepCounter,
 )
 
-PINNED_50_STEP_TIMESTEPS_DIGEST = "1c43f5c8ac46b13b2e1b3128bfb0af4bc63e589bedd78bc9fea9fe81020d572f"
-PINNED_50_STEP_SIGMAS_DIGEST = "07658277635529d12c3b83f46b0118bcc9516b6c5263f9b6282bcca04f859546"
+# Captured from FlowMatchEulerDiscreteScheduler at Diffusers commit
+# ef7ba9b21e62e9d6febe970c1c2f59be0c8f3098 with num_train_timesteps=1000,
+# shift=5.0 and set_timesteps(50). The pinned scheduler applies the static shift
+# once in __init__ to derive sigma_min/sigma_max and again in set_timesteps.
+PINNED_DIFFUSERS_COMMIT = "ef7ba9b21e62e9d6febe970c1c2f59be0c8f3098"
+PINNED_DIFFUSERS_VERSION = "0.42.0"
+PINNED_50_STEP_TIMESTEPS = (
+    1000.0,
+    995.87158203125,
+    991.6046142578125,
+    987.1918334960938,
+    982.6257934570312,
+    977.8982543945312,
+    973.00048828125,
+    967.9232177734375,
+    962.6563110351562,
+    957.18896484375,
+    951.509521484375,
+    945.60546875,
+    939.4630737304688,
+    933.0677490234375,
+    926.4033813476562,
+    919.4527587890625,
+    912.1970825195312,
+    904.6156005859375,
+    896.6860961914062,
+    888.3837890625,
+    879.6820678710938,
+    870.5511474609375,
+    860.9585571289062,
+    850.868408203125,
+    840.240966796875,
+    829.0320434570312,
+    817.1926879882812,
+    804.6680297851562,
+    791.39697265625,
+    777.3106079101562,
+    762.3314819335938,
+    746.3719482421875,
+    729.3324584960938,
+    711.099609375,
+    691.54345703125,
+    670.5145263671875,
+    647.8399047851562,
+    623.3185424804688,
+    596.7152709960938,
+    567.753173828125,
+    536.10400390625,
+    501.3756103515625,
+    463.0956726074219,
+    420.68994140625,
+    373.45343017578125,
+    320.5108947753906,
+    260.7618713378906,
+    192.80360412597656,
+    114.81946563720703,
+    24.414066314697266,
+)
+PINNED_50_STEP_SIGMAS = (
+    1.0,
+    0.9958716034889221,
+    0.9916046261787415,
+    0.9871918559074402,
+    0.9826257824897766,
+    0.9778982400894165,
+    0.9730004668235779,
+    0.9679232239723206,
+    0.9626563191413879,
+    0.9571889638900757,
+    0.9515095353126526,
+    0.945605456829071,
+    0.9394630789756775,
+    0.9330677390098572,
+    0.9264034032821655,
+    0.9194527864456177,
+    0.9121970534324646,
+    0.904615581035614,
+    0.8966860771179199,
+    0.8883838057518005,
+    0.8796820640563965,
+    0.8705511689186096,
+    0.8609585762023926,
+    0.8508684039115906,
+    0.8402409553527832,
+    0.8290320634841919,
+    0.8171926736831665,
+    0.8046680092811584,
+    0.791396975517273,
+    0.7773106098175049,
+    0.762331485748291,
+    0.7463719248771667,
+    0.729332447052002,
+    0.7110996246337891,
+    0.691543459892273,
+    0.6705145239830017,
+    0.6478399038314819,
+    0.6233185529708862,
+    0.5967152714729309,
+    0.5677531957626343,
+    0.5361040234565735,
+    0.5013756155967712,
+    0.46309566497802734,
+    0.4206899404525757,
+    0.37345343828201294,
+    0.3205108940601349,
+    0.2607618570327759,
+    0.19280360639095306,
+    0.1148194670677185,
+    0.0244140662252903,
+    0.0,
+)
 
 
-def _tensor_digest(tensor: torch.Tensor) -> str:
-    return hashlib.sha256(tensor.contiguous().numpy().tobytes()).hexdigest()
+def _require_pinned_diffusers():
+    diffusers = pytest.importorskip("diffusers")
+    if diffusers.__version__ != PINNED_DIFFUSERS_VERSION:
+        pytest.skip(
+            f"pinned Diffusers reference requires version {PINNED_DIFFUSERS_VERSION}, "
+            f"got {diffusers.__version__}"
+        )
+    return diffusers
 
 
 def _video_inputs() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -52,24 +165,21 @@ def test_lite_config_matches_pinned_profile():
     assert config.stochastic_sampling is False
 
 
-def test_50_step_grid_matches_pinned_snapshot():
+def test_50_step_grid_matches_pinned_reference_vectors():
     schedule = StaticShiftEulerSchedule.build(KANDINSKY_LITE_EULER_CONFIG, 50)
     timesteps = schedule.timesteps
     sigmas = schedule.sigmas
+    reference_timesteps = torch.tensor(PINNED_50_STEP_TIMESTEPS, dtype=torch.float32)
+    reference_sigmas = torch.tensor(PINNED_50_STEP_SIGMAS, dtype=torch.float32)
 
+    assert len(PINNED_50_STEP_TIMESTEPS) == 50
+    assert len(PINNED_50_STEP_SIGMAS) == 51
     assert timesteps.shape == (50,)
     assert sigmas.shape == (51,)
     assert timesteps.dtype == torch.float32
     assert sigmas.dtype == torch.float32
-    assert _tensor_digest(timesteps) == PINNED_50_STEP_TIMESTEPS_DIGEST
-    assert _tensor_digest(sigmas) == PINNED_50_STEP_SIGMAS_DIGEST
-    assert timesteps[:5].tolist() == [
-        1000.0,
-        995.87158203125,
-        991.6046142578125,
-        987.1918334960938,
-        982.6257934570312,
-    ]
+    assert torch.equal(timesteps, reference_timesteps)
+    assert torch.equal(sigmas, reference_sigmas)
     assert timesteps[-2:].tolist() == [114.81946563720703, 24.414066314697266]
     assert sigmas[-2].item() == 0.0244140662252903
     assert sigmas[0].item() == 1.0
@@ -79,7 +189,7 @@ def test_50_step_grid_matches_pinned_snapshot():
 
 
 def test_50_step_grid_matches_pinned_diffusers_when_available():
-    diffusers = pytest.importorskip("diffusers")
+    diffusers = _require_pinned_diffusers()
     pinned = diffusers.FlowMatchEulerDiscreteScheduler(
         num_train_timesteps=1000,
         shift=5.0,
@@ -133,7 +243,7 @@ def test_two_synthetic_updates_match_pinned_snapshot():
 
 
 def test_two_synthetic_updates_match_pinned_diffusers_when_available():
-    diffusers = pytest.importorskip("diffusers")
+    diffusers = _require_pinned_diffusers()
     schedule = StaticShiftEulerSchedule.build(KANDINSKY_LITE_EULER_CONFIG, 50)
     dual = DualStreamEulerScheduler(schedule)
     pinned_video = diffusers.FlowMatchEulerDiscreteScheduler(
