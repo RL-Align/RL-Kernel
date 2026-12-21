@@ -180,7 +180,7 @@ def test_forward_matches_an_fp32_reference(backend, weights):
     got = _forward(x, weights, fused=True).float()
     error = float((got - want).norm() / want.norm())
     print(f"[ffn-vs-fp32] {backend} relative_l2={error:.3e}")
-    assert error < 1e-2
+    assert error < 2e-2  # BF16 intermediates alone give about 1e-2
 
 
 def test_fused_and_separate_gate_up_give_the_same_forward_bits(backend, weights):
