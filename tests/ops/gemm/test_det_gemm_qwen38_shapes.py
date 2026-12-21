@@ -32,12 +32,9 @@ import torch
 
 from rl_engine.backends.extension import _C, _EXT_AVAILABLE
 
-try:
-    from rl_engine.backends.shared.triton.gemm import deterministic_gemm_triton
-
-    _HAS_TRITON = True
-except ImportError:  # pragma: no cover - Triton is optional
-    _HAS_TRITON = False
+# det_gemm.py catches the Triton ImportError itself, so the import succeeds without Triton.
+from rl_engine.backends.shared.triton.gemm import deterministic_gemm_triton
+from rl_engine.backends.shared.triton.gemm.det_gemm import _TRITON_AVAILABLE as _HAS_TRITON
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(),
@@ -80,8 +77,23 @@ _CUBLASLT_ENV_READY = (
 )
 
 
+# Output widths measured as not row-invariant under cublaslt_nosplitk on SM90 (5120 -> 48).
+_CUBLASLT_NOT_INVARIANT = ("gdn_in_proj_b", "gdn_in_proj_a")
+
+
 def _is_sm90() -> bool:
     return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9
+
+
+def _xfail_cublaslt_narrow_output(request, impl_name: str, shape_name: str) -> None:
+    if impl_name == "cublaslt_nosplitk" and shape_name in _CUBLASLT_NOT_INVARIANT:
+        request.applymarker(
+            pytest.mark.xfail(
+                strict=True,
+                raises=AssertionError,
+                reason="cublaslt_nosplitk 5120 -> 48 is not row-invariant; use sm90",
+            )
+        )
 
 
 def _backend_skip_reason(name: str) -> str | None:
@@ -93,6 +105,9 @@ def _backend_skip_reason(name: str) -> str | None:
         marker = getattr(_C, "det_gemm_sm90_compiled", None)
         if not callable(marker) or not marker():
             return "extension built without KERNEL_ALIGN_DET_GEMM_SM90=1"
+        # Below sm_major 9 the kernel silently takes its scalar fallback.
+        if torch.cuda.get_device_capability()[0] < 9:
+            return "the sm90 tiled kernel needs sm_major >= 9"
         return None
     if name == "cublaslt_nosplitk":
         if not _is_sm90():
@@ -181,7 +196,8 @@ def _check_row_invariance(fn, rows: torch.Tensor, filler: torch.Tensor, label: s
 
 
 @pytest.mark.parametrize("shape_name", list(SHAPES))
-def test_forward_is_invariant_to_row_count_and_position(impl, shape_name):
+def test_forward_is_invariant_to_row_count_and_position(impl, shape_name, request):
+    _xfail_cublaslt_narrow_output(request, impl.name, shape_name)
     k, n = SHAPES[shape_name]
     w = _randn(n, k, seed=1, scale=0.02)
     rows = _randn(ROWS, k, seed=2)
@@ -199,7 +215,8 @@ def test_input_gradient_is_invariant_to_row_count_and_position(impl, shape_name)
 
 
 @pytest.mark.parametrize("shape_name", list(SHAPES))
-def test_weight_gradient_is_repeatable_and_independent_of_output_slicing(impl, shape_name):
+def test_weight_gradient_is_repeatable_and_independent_of_output_slicing(impl, shape_name, request):
+    _xfail_cublaslt_narrow_output(request, impl.name, shape_name)
     k, n = SHAPES[shape_name]
     tokens = 96
     x = _randn(tokens, k, seed=7)

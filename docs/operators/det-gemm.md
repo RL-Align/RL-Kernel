@@ -85,12 +85,20 @@ model's shapes (`tests/ops/gemm/test_det_gemm_qwen38_shapes.py`, no checkpoint):
 | FFN gate or up / fused gate-up / down | 17408 x 5120, 34816 x 5120, 5120 x 17408 |
 
 For each shape the forward `Y = X W^T` and the input gradient `dX = dY W` are
-bitwise invariant to the row count of the batch and to a row's position in it.
+bitwise invariant to the row count of the batch and to a row's position in it, with the
+one exception below.
 The weight gradient `dW = dY^T X` reduces over tokens, so it is checked for
 repeatability, for independence of which output rows are computed together, and (through
 `canonical_linear_fp32` and the canonical backward session) for invariance to the
 physical order and chunking of the same logical rows. Adding real tokens changes
 `dW` by definition and is not covered.
+
+**Exception: `cublaslt_nosplitk` at `N = 48` (GDN `in_proj_b` / `in_proj_a`) is not
+invariant.** On H100 the last row of a 130-row forward differs from the same row computed
+alone, and a `dW` row changes with which output rows are computed together. The tests mark
+these cases `xfail(strict=True)`. Use `sm90` for 5120 -> 48: set
+`RL_KERNEL_DET_GEMM_BACKEND=sm90`, because with the cuBLASLt environment exported the
+automatic choice is `cublaslt_nosplitk`. The strict entry points do not reject this shape yet.
 
 ## Scope
 
