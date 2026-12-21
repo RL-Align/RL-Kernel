@@ -28,9 +28,15 @@ logp = batch_invariant_logp(
     target_ids,   # [B, T] or [N], int
     ignore_index=-100,
     validate=False,  # Triton fast path; use True to debug-check target range
+    mask=None,    # optional explicit bool active-token mask, same shape as logits[:-1]
+    chunk_rows=None,  # optional row-chunk size for forward/backward (None = full)
 )                # -> [B, T] or [N], float32
 
 logp.sum().backward()  # gradients flow into logits only
+
+# Ascend diagnostics / direct chunked backward:
+logp, lse = batch_invariant_logp.forward_with_lse(logits, target_ids, mask=mask, chunk_rows=chunk_rows)
+dlogits = batch_invariant_logp.backward_chunked(logits, target_ids, grad_logp, mask=mask, chunk_rows=chunk_rows)
 ```
 
 ## Backends
@@ -39,6 +45,7 @@ logp.sum().backward()  # gradients flow into logits only
 | --- | --- | --- |
 | CUDA (SM90 TMA) | `BatchInvariantLogpSM90Op` | Hopper TMA online-softmax forward. |
 | CUDA / ROCm (Triton) | `TritonBatchInvariantLogpOp` | Triton online-softmax forward and tile-wise backward. Requires a GPU tensor. |
+| Ascend NPU | `BatchInvariantLogpAscendOp` | Ascend C two-pass forward (fixed ascending `TILE_LENGTH=4096` fp32 vocab tiles) + deterministic fused Ascend C backward (`_C_npu.logprob_backward_ascend`), optional row chunks and explicit mask; BF16/FP32 (FP16 falls back to native). Output and LSE are FP32. |
 | PyTorch native | `NativeBatchInvariantLogpOp` | FP32 reference path; CPU fallback and Triton-less fallback. |
 
 Current dispatch:
@@ -46,6 +53,7 @@ Current dispatch:
 ```text
 CUDA (Hopper, SM90 kernel compiled): CUDA (SM90 TMA) -> Triton -> PyTorch
 CUDA / ROCm (otherwise):             Triton -> PyTorch
+Ascend NPU:                          Ascend C kernel -> PyTorch native
 CPU:                                 PyTorch
 ```
 
@@ -163,10 +171,107 @@ reproduced by `benchmarks/operators/logprob/benchmark_batch_invariant_logp.py --
 | `logits` | `[N, V]` / `[B, T, V]` / `[*lead, V]` | fp32 / fp16 / bf16 | Differentiable input; last dimension is vocab. |
 | `target_ids` | `[N]` / `[B, T]` / `[*lead]` | int | Same leading shape as `logits`; non-ignored values in `[0, V)`. |
 | `ignore_index` | scalar int | Python int | Default `-100`. Ignored rows output zero and receive zero gradient. |
+| `mask` | `[*lead]` | `torch.bool` | Optional Ascend extension. Same shape/device as `target_ids`; broadcast masks are rejected. Inactive rows are the authority and may hold arbitrary targets; they output exact `0` and receive exact zero gradient. Active rows must not equal `ignore_index` (checked with `validate=True`; with `validate=False` any row whose target equals `ignore_index` is still treated as ignored by the kernel sentinel) and must lie in `[0, V)`. |
+| `chunk_rows` | scalar int or `None` | Python int | Optional Ascend extension. Splits rows into ascending chunks for forward/backward; `None` uses one full launch. Each row keeps its fixed vocab tile sequence, so full and chunked results are bitwise identical. |
 | Output | `[N]` / `[B, T]` / `[*lead]` | float32 | Selected log-probability per row. |
 
 `target_ids` is integer and non-differentiable. Gradients flow only into
 `logits`.
+
+### Target-logprob chunked/fused backward
+
+The previous Ascend backward (`_batch_invariant_logp_backward`) allocated a
+full-size `[T, V]` FP32 workspace (`torch.empty_like(logits_2d, dtype=torch.float32)`)
+and evaluated `exp(logits - lse)` across the whole tensor. The Ascend NPU path
+now calls `_C_npu.logprob_backward_ascend` instead:
+
+```text
+dlogits[n, v] = valid(n) * grad_out[n] * (onehot(v == target[n]) - exp(logits[n, v] - lse[n]))
+```
+
+- **Fixed vocabulary rule**: forward accumulates row max
+  and `sum(exp(x - max))` in FP32 over fixed ascending vocab tiles of
+  `TILE_LENGTH = 4096` elements, with the tile-local hardware reduction tree
+  fixed per tile and `lse = max + log(sum)`. Backward consumes the saved FP32
+  per-row `lse`; each element is evaluated in FP32 in the same fixed ascending
+  tile order and cast once with round-to-nearest-even to the logits dtype.
+  Forward computes `(selected - max) - log(sum)` before rounding the absolute
+  LSE. When `abs(lse) >= 16`, FP32 spacing reaches 2^-19. Backward then repeats
+  the two fixed-order scans in UB to recover the centered normalizer. If the
+  recomputed absolute LSE matches the saved value, it uses
+  `exp((x - max) - log(sum))`. A different supplied LSE overrides the statistic.
+  The ordinary path for smaller LSE values requires only one backward scan.
+  A vocab-chunked / TP implementation
+  must merge `(max, sumexp)` partials in fixed ascending global tile/shard
+  order (`M = max(m); S = sum(s * exp(m - M)); LSE = M + log(S)`), never average
+  per-shard LSE; padding/ignored columns contribute `-inf`/`0`, and the active
+  mask is per token, never per vocabulary column.
+- **Memory**: each row is processed end-to-end by one AI-core block inside UB
+  (static UB per block: 49,280 B for BF16, 65,664 B for FP32) and the output
+  dLogits is written directly in the logits dtype. GM workspace is 0 bytes
+  beyond the required output gradient; no persistent full `[T, V]` FP32 logits
+  workspace exists. `chunk_rows` additionally feeds row slices into the same
+  kernel with an `out=` slice, so chunked mode adds no chunk output buffer.
+  The binding rejects output overlap with logits, target, LSE or upstream grad.
+  The backward UB budget includes 16,384 bytes of reduction scratch and
+  a 32-byte scalar buffer even when the centered path is inactive.
+- **Direct backward** works under `torch.no_grad()` on the native fallback.
+  A detached LSE supplies the value while the gradient through the row
+  normalizer is recomputed. A differentiable LSE keeps its own graph.
+- **Ignored/masked rows**: zero-filled without reading logits, `lse`, or the
+  upstream gradient, so non-finite logits with NaN/Inf upstream on ignored rows
+  cannot contaminate dLogits. This is stronger than the legacy PyTorch formula,
+  where `0 * NaN` could leak. Active rows with non-finite logits yield non-finite
+  LSE and must be rejected by the caller (`ws1.json`
+  `chain_logprob_aggregates.nan_inf_policy = hard_fail`).
+- **Higher-order autograd**: ordinary first-order backward (grad disabled) runs
+  `logprob_backward_ascend` on the saved per-row LSE. The autograd wrapper saves
+  the original input tensors; when backward runs with grad enabled
+  (`create_graph=True`), it recomputes a differentiable softmax from the
+  original logits (`torch.softmax` over active rows) and evaluates
+  `grad_out * (onehot - softmax(logits))` in FP32 with PyTorch ops, preserving
+  graph edges to both `logits` and `grad_out` for second-order derivatives.
+  `backward_chunked` takes the same differentiable path when grad is enabled
+  and any of `logits`, `grad_logp` or an explicit `lse` requires grad; otherwise
+  the plain direct/kernel fast path is used. Provenance records
+  `backward_kernel = "torch_autograd_recompute"` for this path.
+- **Provenance**: `last_run` refers to the latest call on the current thread.
+  Each backward updates only its own forward record, even if a later call
+  has replaced `last_run`. Forward records `forward_kernel`, `forward_rows`,
+  `forward_chunk_rows`, `forward_chunks`, `forward_dtype` (also from
+  `forward_with_lse`, which clears stale backward fields); backward records
+  `backward_kernel`, `backward_rows`, `backward_chunk_rows`, `backward_chunks`,
+  `backward_dtype`, `backward_require_target_range`. Fallback paths record
+  `native_fallback` and never retain another path's fields.
+- **Determinism**: every row is independent and processed with a fixed tile
+  sequence; rows are strided over `MAX_BLOCKS = 128` blocks with per-pipe
+  `SetFlag`/`WaitFlag` (no `SyncAll`, no atomics). Repeated runs, batch
+  position/size (including >128 rows), padding/permutation (restored by logical
+  token), and `chunk_rows` settings produce raw-bit `bit_mismatch_count = 0`
+  for selected logp, LSE, and dLogits (see the Ascend regression tests).
+- **Semantics and loss denominator**: the op returns per-token logp and accepts
+  per-token `grad_logp`; it defines no loss reduction denominator. Repository
+  callers divide by the active-token count with a zero-count guard
+  (`rl_engine/models/qwen3/reference.py::_masked_loss` uses
+  `mask.sum().clamp_min(1)`; `rl_engine/reference/definitions.py::masked_mean`
+  uses `active_token_count.clamp_min(1e-8)`), while
+  `ws1.json chain_logprob_aggregates.empty_active_token_set = hard_fail` for
+  chain-level aggregate metrics. All-ignored input is valid for the op:
+  selected logp and dLogits are exact `0`, LSE is still computed for finite
+  logits, and the valid-token count is `0`. The caller supplies per-token upstream gradients
+  and must guard against zero active tokens when averaging the loss.
+- **Validation**: shape/dtype/device checks raise explicit `ValueError`; mask
+  broadcast is unsupported and rejected; `validate=True` rejects active targets
+  outside `[0, V)` and active `target == ignore_index` (inactive targets are
+  never validated). `ignore_index` colliding with the real vocabulary is
+  rejected by the WS2 `LogprobContract`; the WS1 op uses the value only as the
+  ignore sentinel. `chunk_rows` must be a positive integer or `None`. Zero-width
+  vocab (`[*lead, 0]`) is rejected with `ValueError` in Python and
+  `TORCH_CHECK` in the C++ backward (zero rows with `V > 0` remain legal).
+  `backward_chunked` validates an explicit `lse` shape before selecting the NPU
+  or fallback path, and the native fallback applies the same
+  `grad * (onehot - exp(logits - lse))` formula with the supplied `lse`.
+
 
 ## Reference Semantics
 
@@ -260,7 +365,15 @@ out.sum().backward()
 
 ```bash
 python -m pytest tests/ops/logprob/test_batch_invariant_logp.py -q -rs
+python -m pytest tests/backends/ascend/test_target_logprob_ascend.py -q
 ```
+
+The Ascend suite compares output/LSE/dLogits with an independent CPU
+FP64 oracle over the same input bits, covers mixed/all-ignored and explicit-mask
+semantics, target edge/duplicate/out-of-range cases, non-finite ignored rows,
+explicit validation errors, repeated-run/batch/permutation/chunk raw-bit
+invariance, full-vs-chunked bitwise equality, new-vs-legacy full-workspace
+contract accuracy, and real-vocab `V=248320` `T=1/7/128` coverage.
 
 All backends (Native, Triton) are tested in a single file. Coverage includes:
 correctness, leading-shape preservation, batch-invariance (bitwise), validation,
@@ -283,3 +396,9 @@ WSL/Linux with CUDA.
 - `rl_engine/reference/logprob/vocab_parallel_logp.py`
 - `rl_engine/contracts/operators/logprob.py`
 - `tests/distributed/tp/test_vocab_parallel_logp.py`
+- `rl_engine/backends/ascend/logprob/batch_invariant_logp.py` — Ascend wrapper, mask/chunk API
+- `csrc/ascend/batch_invariant_logp_ascend.asc` — Ascend C forward + deterministic fused backward
+- `csrc/ascend/fused_logp_ascend.asc` — Ascend C fused logp forward with optional LSE
+- `csrc/ascend/npu_module.cpp` — shared pybind entry for `rl_engine._C_npu`
+- `rl_engine/_C_npu.pyi` — extension type stubs
+- `tests/backends/ascend/test_target_logprob_ascend.py` — Ascend regression suite
