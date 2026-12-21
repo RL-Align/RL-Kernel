@@ -539,9 +539,10 @@ std::vector<torch::Tensor> gdn_recurrence_backward(
   for (const auto& t : {k, v, g, beta, dout, ckpt, cu_seqlens, slots}) {
     TORCH_CHECK(t.device() == q.device(), "all inputs must be on the device of q");
   }
-  TORCH_CHECK(q.dim() == 3 && q.sizes() == k.sizes() && v.dim() == 3 && v.size(0) == q.size(0) &&
-              v.size(2) == q.size(2) && v.size(1) % q.size(1) == 0,
-              "q and k must be [T, H, K], v must be [T, HV, K] with HV a multiple of H");
+  TORCH_CHECK(q.dim() == 3 && q.size(1) > 0 && q.sizes() == k.sizes() && v.dim() == 3 &&
+              v.size(0) == q.size(0) && v.size(1) > 0 && v.size(2) == q.size(2) &&
+              v.size(1) % q.size(1) == 0,
+              "q and k must be [T, H, K], v must be [T, HV, K] with HV a positive multiple of H");
   TORCH_CHECK(g.dim() == 2 && g.sizes() == beta.sizes() && g.size(0) == v.size(0) &&
               g.size(1) == v.size(1), "g and beta must be [T, HV]");
   TORCH_CHECK(q.scalar_type() == torch::kFloat32 && k.scalar_type() == torch::kFloat32 &&
@@ -592,6 +593,12 @@ std::vector<torch::Tensor> gdn_conv_backward(
   gdn_check_on(cu_seqlens, x.device(), "cu_seqlens");
   gdn_check_on(slots, x.device(), "slots");
   gdn_check_on(dout, x.device(), "dout");
+  for (const auto& t : {std::make_pair(x, "x"), std::make_pair(weight, "weight"),
+                        std::make_pair(state, "state")}) {
+    TORCH_CHECK(t.first.scalar_type() == torch::kFloat32 ||
+                t.first.scalar_type() == torch::kBFloat16 || t.first.scalar_type() == torch::kHalf,
+                t.second, " must be FP32, BF16 or FP16");
+  }
   TORCH_CHECK(x.dim() == 2 && weight.dim() == 2 && state.dim() == 3 && weight.size(0) == x.size(1) &&
               state.size(1) == x.size(1) && state.size(2) == weight.size(1) - 1,
               "expected x [T, C], weight [C, W] and state [slots, C, W - 1]");
@@ -647,6 +654,11 @@ std::vector<torch::Tensor> gdn_gates_l2norm_backward(
               A_log.scalar_type() == dt_bias.scalar_type(), "A_log and dt_bias must be [HV] of one dtype");
   TORCH_CHECK(a.scalar_type() == mixed_qkv.scalar_type() && b.scalar_type() == mixed_qkv.scalar_type(),
               "a and b must have the dtype of mixed_qkv");
+  for (const auto& t : {std::make_pair(mixed_qkv, "mixed_qkv"), std::make_pair(A_log, "A_log")}) {
+    TORCH_CHECK(t.first.scalar_type() == torch::kFloat32 ||
+                t.first.scalar_type() == torch::kBFloat16 || t.first.scalar_type() == torch::kHalf,
+                t.second, " must be FP32, BF16 or FP16");
+  }
   TORCH_CHECK(heads > 0 && head_dim > 0 && mixed_qkv.size(1) == (2 * heads + a.size(1)) * head_dim,
               "mixed_qkv width must be 2*H*K + HV*K");
   TORCH_CHECK(dq.dim() == 3 && dq.size(0) == a.size(0) && dq.size(1) == heads && dq.size(2) == head_dim &&

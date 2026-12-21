@@ -233,3 +233,18 @@ def test_backward_fails_closed_on_checkpoints_of_another_call():
             q, k, v.float(), g, beta, dout.float(), ckpt.states, dnew,
             _cu(40, 7).to(DEV), slots, 8,
         )  # fmt: skip
+
+
+def test_backward_rejects_host_tensors_and_zero_heads():
+    q, k, v, g, beta, state, cu, slots, dout, dnew = _make([5, 3], slots=[1, 2])
+    _, _, ckpt = gdn_recurrence_with_checkpoints_cuda(
+        q, k, v, g, beta, state, cu, slots, interval=16
+    )
+    host = [t.cpu() for t in (q, k, v, g, beta, state, cu, slots)]
+    with pytest.raises(ValueError, match="CUDA"):
+        gdn_recurrence_backward_cuda(*host, ckpt, dout.cpu())
+    with pytest.raises(RuntimeError, match="positive multiple"):
+        _C.gdn_recurrence_backward(  # the binding divides by the head count
+            q[:, :0].contiguous(), k[:, :0].contiguous(), v, g, beta, dout, ckpt.states, dnew,
+            cu.to(DEV), slots, ckpt.interval,
+        )  # fmt: skip

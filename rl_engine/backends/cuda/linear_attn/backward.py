@@ -59,6 +59,8 @@ def gdn_conv_backward_cuda(
     gradient of the input bank (pass-through for slots the call did not touch).
     """
     _require("gdn_conv_backward")
+    if not x.is_cuda:
+        raise ValueError("x must be a CUDA tensor")
     if activation not in (None, "silu", "swish"):
         raise ValueError(f"activation must be None, 'silu' or 'swish', got {activation!r}")
     cu32, slots64 = prepare_packed_arguments(x, weight, state, cu_seqlens, slots)
@@ -111,6 +113,8 @@ def gdn_gates_l2norm_backward_cuda(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Return ``(dqkv, da, db, dA_log, ddt_bias)``; the v segment of ``dqkv`` stays zero."""
     _require("gdn_gates_l2norm_backward", "reduce_rows_fp32_left_fold")
+    if not mixed_qkv.is_cuda:
+        raise ValueError("mixed_qkv must be a CUDA tensor")
     validate_gates_l2norm_arguments(mixed_qkv, a, b, A_log, dt_bias, num_k_heads, head_dim)
     tokens, hv = a.shape
     for name, tensor, shape in (
@@ -171,6 +175,8 @@ def gdn_recurrence_backward_cuda(
     (pass-through for slots the call did not touch). The result does not depend on the interval.
     """
     _require("gdn_recurrence_backward")
+    if not q.is_cuda:
+        raise ValueError("q must be a CUDA tensor")
     cu32, slots64 = validate_recurrence_arguments(q, k, v, g, beta, state, cu_seqlens, slots)
     if dout.shape != v.shape or dout.device != v.device:
         raise ValueError("dout must match the output shape [T, HV, V]")
