@@ -18,8 +18,8 @@ target stack ships next to the RL-Kernel operators:
 For each: FP64 accuracy, bit agreement with RL-Kernel, batch-composition
 invariance, temporal-chunk invariance, prefill == per-token decode, and
 median latency. Candidates whose package is missing are reported as such.
-Decode-only kernels have no prefill launch: their long inputs are timed as a
-per-token loop under ``ms_token_loop_*``, never under ``ms_prefill_*``.
+Decode-only kernels have no prefill launch: prefill == decode is n/a, and their
+long inputs are timed as a per-token loop under ``ms_token_loop_*``.
 
     python benchmarks/operators/linear_attn/gdn_prior_art.py --out result.json
     python benchmarks/operators/linear_attn/gdn_prior_art.py --plot result.json --figdir figs/
@@ -548,7 +548,7 @@ def survey_recurrence(reps):
                     bank2, whole_bank
                 )
                 outs, bank_d = [], one["bank"]
-                for t in range(64):
+                for t in range(0 if name in DECODE_ONLY else 64):
                     step = dict(one)
                     step.update(
                         qkv=one["qkv"][t : t + 1],
@@ -559,8 +559,9 @@ def survey_recurrence(reps):
                     )
                     o, bank_d = run(step)
                     outs.append(o)
-                r["prefill_equals_decode"] = _eq(torch.cat(outs), whole_out) and _eq(
-                    bank_d, whole_bank
+                # A decode-only kernel would be compared with itself: n/a.
+                r["prefill_equals_decode"] = (
+                    _eq(torch.cat(outs), whole_out) and _eq(bank_d, whole_bank) if outs else None
                 )
                 long = "ms_token_loop" if name in DECODE_ONLY else "ms_prefill"
                 r[f"{long}_1x4096"] = _time(run, rec_inputs([4096], seed=4), reps)
