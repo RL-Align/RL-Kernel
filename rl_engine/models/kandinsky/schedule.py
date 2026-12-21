@@ -83,6 +83,34 @@ KANDINSKY_LITE_EULER_CONFIG = StaticShiftEulerConfig(
 )
 
 
+def _compute_static_shift_grid(
+    config: StaticShiftEulerConfig,
+    num_inference_steps: int,
+    *,
+    device: str | torch.device = "cpu",
+) -> tuple[torch.Tensor, torch.Tensor]:
+    train = config.num_train_timesteps
+    shift = config.shift
+    base_timesteps = torch.from_numpy(
+        np.linspace(1, train, train, dtype=np.float32)[::-1].copy()
+    ).to(dtype=torch.float32)
+    base_sigmas = base_timesteps / train
+    base_sigmas = shift * base_sigmas / (1 + (shift - 1) * base_sigmas)
+    sigma_min = base_sigmas[-1].item()
+    sigma_max = base_sigmas[0].item()
+    sigmas_np = np.linspace(
+        sigma_max * train,
+        sigma_min * train,
+        num_inference_steps,
+    )
+    sigmas_np = sigmas_np / train
+    sigmas_np = shift * sigmas_np / (1 + (shift - 1) * sigmas_np)
+    sigmas = torch.from_numpy(sigmas_np).to(dtype=torch.float32, device=device)
+    timesteps = sigmas * train
+    sigmas = torch.cat([sigmas, torch.zeros(1, dtype=torch.float32, device=sigmas.device)])
+    return timesteps, sigmas
+
+
 @dataclass(frozen=True)
 class StaticShiftEulerSchedule:
     """Pinned flow-matching timesteps and sigmas, including the terminal zero sigma."""
@@ -147,6 +175,16 @@ class StaticShiftEulerSchedule:
             ),
             "schedule timesteps must equal non-terminal sigmas times num_train_timesteps",
         )
+        expected_timesteps, expected_sigmas = _compute_static_shift_grid(
+            self.config,
+            self.num_inference_steps,
+            device=self._timesteps.device,
+        )
+        _require(
+            torch.equal(self._timesteps, expected_timesteps)
+            and torch.equal(self._sigmas, expected_sigmas),
+            "schedule timesteps and sigmas do not match the configured static-shift grid",
+        )
 
     @classmethod
     def build(
@@ -161,32 +199,11 @@ class StaticShiftEulerSchedule:
             "schedule config must be a StaticShiftEulerConfig",
         )
         _validate_positive_int(num_inference_steps, "num_inference_steps")
-        train = config.num_train_timesteps
-        shift = config.shift
-        base_timesteps = torch.from_numpy(
-            np.linspace(1, train, train, dtype=np.float32)[::-1].copy()
-        ).to(dtype=torch.float32)
-        base_sigmas = base_timesteps / train
-        shifted_sigmas = shift * base_sigmas / (1 + (shift - 1) * base_sigmas)
-        if not bool(torch.isfinite(shifted_sigmas).all().item()) or shifted_sigmas[0].item() != 1.0:
-            # Keep the pinned float32 path for normal shifts while avoiding
-            # cancellation in (shift - 1) when shift is very small.
-            wide_sigmas = base_sigmas.to(torch.float64)
-            wide_sigmas = shift * wide_sigmas / (1 + (shift - 1) * wide_sigmas)
-            shifted_sigmas = wide_sigmas.to(torch.float32)
-        base_sigmas = shifted_sigmas
-        sigma_min = base_sigmas[-1].item()
-        sigma_max = base_sigmas[0].item()
-        sigmas_np = np.linspace(
-            sigma_max * train,
-            sigma_min * train,
+        timesteps, sigmas = _compute_static_shift_grid(
+            config,
             num_inference_steps,
+            device=device,
         )
-        sigmas_np = sigmas_np / train
-        sigmas_np = shift * sigmas_np / (1 + (shift - 1) * sigmas_np)
-        sigmas = torch.from_numpy(sigmas_np).to(dtype=torch.float32, device=device)
-        timesteps = sigmas * train
-        sigmas = torch.cat([sigmas, torch.zeros(1, dtype=torch.float32, device=sigmas.device)])
         return cls(
             config=config,
             num_inference_steps=num_inference_steps,
@@ -232,7 +249,7 @@ class StreamStepCounter:
         )
         self._claimed = True
 
-    def advance(self) -> int:
+    def _advance(self) -> int:
         cursor = self._cursor
         self._cursor += 1
         return cursor
@@ -352,7 +369,7 @@ class StaticShiftEulerScheduler:
         dt = sigma_next - sigma
         sample_fp32 = sample.to(torch.float32)
         prev_sample = (sample_fp32 + dt * model_output).to(model_output.dtype)
-        self._counter.advance()
+        self._counter._advance()
         return prev_sample
 
     def reset(self) -> None:

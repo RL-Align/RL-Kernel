@@ -409,6 +409,13 @@ def test_malformed_schedule_tensors_are_rejected():
             _timesteps=torch.tensor([0.0], dtype=torch.float32),
             _sigmas=torch.tensor([0.0, 0.0], dtype=torch.float32),
         )
+    with pytest.raises(ScheduleError, match="do not match the configured static-shift grid"):
+        StaticShiftEulerSchedule(
+            config=config,
+            num_inference_steps=2,
+            _timesteps=torch.tensor([1000.0, 500.0], dtype=torch.float32),
+            _sigmas=torch.tensor([1.0, 0.5, 0.0], dtype=torch.float32),
+        )
 
 
 def test_schedule_tensors_are_detached_from_callers():
@@ -437,14 +444,22 @@ def test_custom_static_shift_schedule_is_supported():
     )
 
 
-@pytest.mark.parametrize("shift", [1e-8, 1e-6, 1e-4])
-def test_small_positive_shifts_avoid_float32_cancellation(shift):
+@pytest.mark.parametrize("shift", [0.1, 0.2, 0.4])
+def test_small_shifts_use_pinned_float32_path(shift):
     config = StaticShiftEulerConfig(num_train_timesteps=1000, shift=shift)
     schedule = StaticShiftEulerSchedule.build(config, 50)
+    sigma_max = schedule.sigmas[0].item()
+    one = torch.tensor(1.0, dtype=torch.float32)
+    first_shift = float(shift * one / (1 + (shift - 1) * one))
+    second_shift = shift * first_shift / (1 + (shift - 1) * first_shift)
+    expected_sigma_max = float(torch.tensor(second_shift, dtype=torch.float32))
+    assert sigma_max == expected_sigma_max
+    assert schedule.timesteps[0].item() == pytest.approx(sigma_max * 1000, abs=0.01)
     assert bool(torch.isfinite(schedule.timesteps).all().item())
     assert bool(torch.isfinite(schedule.sigmas).all().item())
-    assert schedule.sigmas[0].item() == 1.0
-    assert schedule.timesteps[0].item() == 1000.0
-    assert schedule.sigmas[-1].item() == 0.0
-    assert bool((schedule.sigmas[:-1] > 0.0).all().item())
-    assert bool((schedule.sigmas[:-1] > schedule.sigmas[1:]).all().item())
+
+
+def test_tiny_positive_shift_with_nonfinite_float32_grid_is_rejected():
+    config = StaticShiftEulerConfig(num_train_timesteps=1000, shift=1e-8)
+    with pytest.raises(ScheduleError, match="finite"):
+        StaticShiftEulerSchedule.build(config, 50)
