@@ -10,7 +10,6 @@ from rl_engine.ops.autograd.canonical_backward import canonical_backward_session
 from rl_engine.ops.embedding.canonical_embedding import canonical_embedding
 from rl_engine.reference.embedding.scaled_embedding import (
     NativeScaledTokenEmbeddingOp,
-    embedding_scale_for_dtype,
 )
 
 
@@ -121,7 +120,7 @@ def test_canonical_embedding_keeps_scaled_products_in_fp32() -> None:
             keys,
             forward_op=lambda token_ids, table: op(token_ids, table, embed_scale),
             family="pytorch",
-            scale=embedding_scale_for_dtype(embed_scale, weight.dtype),
+            embed_scale=embed_scale,
         )
         output.backward(grads)
         session.validate_complete()
@@ -144,7 +143,7 @@ def test_canonical_embedding_scales_before_reduction() -> None:
             keys,
             forward_op=lambda token_ids, table: table[token_ids] * 73.5,
             family="pytorch",
-            scale=73.5,
+            embed_scale=73.5,
         )
         output.backward(grads)
         session.validate_complete()
@@ -155,6 +154,7 @@ def test_canonical_embedding_scales_before_reduction() -> None:
 
 def test_canonical_embedding_scales_each_use_by_its_own_scale() -> None:
     weight = torch.zeros((4, 1), dtype=torch.float32, requires_grad=True)
+    grads = [torch.ones(1, 1), torch.ones(1, 1)]
 
     outputs = []
     with canonical_backward_session() as session:
@@ -166,14 +166,16 @@ def test_canonical_embedding_scales_each_use_by_its_own_scale() -> None:
                     torch.tensor([[sample, 0]], dtype=torch.long),
                     forward_op=lambda token_ids, table, scale=scale: table[token_ids] * scale,
                     family="pytorch",
-                    scale=scale,
+                    embed_scale=scale,
                 )
             )
-        torch.autograd.backward(outputs, [torch.ones(1, 1), torch.ones(1, 1)])
+        torch.autograd.backward(outputs, grads)
         session.validate_complete()
 
     assert weight.grad is not None
     assert weight.grad[2, 0].item() == 5.0
+    # In fp32 the scaling must not write into the incoming gradients.
+    assert all(torch.equal(grad, torch.ones(1, 1)) for grad in grads)
 
 
 def test_canonical_embedding_triton_matches_the_fused_scale_reducer() -> None:
@@ -205,7 +207,7 @@ def test_canonical_embedding_triton_matches_the_fused_scale_reducer() -> None:
             keys,
             forward_op=lambda token_ids, weight: op(token_ids, weight, embed_scale),
             family="triton",
-            scale=embedding_scale_for_dtype(embed_scale, prescaled.dtype),
+            embed_scale=embed_scale,
         )
         output.backward(grads)
         session.validate_complete()
@@ -225,7 +227,7 @@ def test_canonical_embedding_rejects_a_non_finite_scale(scale: float) -> None:
                 torch.tensor([[0, 0]], dtype=torch.long),
                 forward_op=lambda token_ids, table: table[token_ids] * scale,
                 family="pytorch",
-                scale=scale,
+                embed_scale=scale,
             )
 
 

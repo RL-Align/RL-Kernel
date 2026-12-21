@@ -20,7 +20,6 @@ from rl_engine.ops.embedding.canonical_lm_head import canonical_row_lm_head
 from rl_engine.reference.embedding.lm_head import NativeLMHeadOp
 from rl_engine.reference.embedding.scaled_embedding import (
     NativeScaledTokenEmbeddingOp,
-    embedding_scale_for_dtype,
 )
 
 _VOCAB = 97
@@ -169,7 +168,7 @@ def _run_layout(sites, case, layout, embed_weight, head_weight):
                 keys,
                 forward_op=lambda token_ids, table: sites.embed(token_ids, table, embed_scale),
                 family=sites.family,
-                scale=embedding_scale_for_dtype(embed_scale, dtype),
+                embed_scale=embed_scale,
             )
             outputs.append(
                 canonical_row_lm_head(
