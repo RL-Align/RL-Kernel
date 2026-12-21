@@ -3,6 +3,7 @@
 
 #include <torch/extension.h>
 #include <cuda_bf16.h>
+#include <limits>
 
 // Fused LogP Declarations
 torch::Tensor fused_logp_forward(torch::Tensor logits, torch::Tensor token_ids);
@@ -315,7 +316,7 @@ void rmsnorm_forward_cuda(
   torch::Tensor y,
   torch::Tensor rstd,
   double eps,
-  bool zero_centered);
+  double weight_offset);
 
 void rmsnorm_backward_dx_cuda(
   torch::Tensor dy,
@@ -323,7 +324,7 @@ void rmsnorm_backward_dx_cuda(
   torch::Tensor weight,
   torch::Tensor rstd,
   torch::Tensor dx,
-  bool zero_centered);
+  double weight_offset);
 
 void rmsnorm_forward_vec_cuda(
   torch::Tensor x,
@@ -331,7 +332,7 @@ void rmsnorm_forward_vec_cuda(
   torch::Tensor y,
   torch::Tensor rstd,
   double eps,
-  bool zero_centered);
+  double weight_offset);
 
 void rmsnorm_backward_dx_vec_cuda(
   torch::Tensor dy,
@@ -339,7 +340,7 @@ void rmsnorm_backward_dx_vec_cuda(
   torch::Tensor weight,
   torch::Tensor rstd,
   torch::Tensor dx,
-  bool zero_centered);
+  double weight_offset);
 
 void rmsnorm_backward_partial_dw_cuda(
   torch::Tensor dy,
@@ -372,29 +373,43 @@ static void rmsnorm_check_input(const torch::Tensor& x, const char* name) {
   TORCH_CHECK(x.is_contiguous(), name, " must be contiguous");
 }
 
+static void rmsnorm_check_weight(const torch::Tensor& x, const torch::Tensor& weight) {
+  TORCH_CHECK(x.dim() == 2 && x.size(1) > 0, "x must be 2D with positive hidden size");
+  // The scalar kernels address rows as int row * H.
+  TORCH_CHECK(x.numel() <= std::numeric_limits<int>::max(),
+              "x must have at most INT_MAX elements (32-bit row offsets)");
+  TORCH_CHECK(x.scalar_type() == torch::kFloat32 || x.scalar_type() == torch::kFloat16 ||
+              x.scalar_type() == torch::kBFloat16, "x must be float32, float16 or bfloat16");
+  TORCH_CHECK(weight.dim() == 1 && weight.size(0) == x.size(1), "weight must be [H]");
+  TORCH_CHECK(weight.device() == x.device(), "weight must be on the same device as x");
+  TORCH_CHECK(weight.scalar_type() == x.scalar_type() || weight.scalar_type() == torch::kFloat32,
+              "weight must have x dtype or float32");
+}
+
+static void rmsnorm_check_backward(const torch::Tensor& dy,
+                                   const torch::Tensor& x,
+                                   const torch::Tensor& rstd) {
+  TORCH_CHECK(dy.device() == x.device() && rstd.device() == x.device(),
+              "dy and rstd must be on the same device as x");
+  TORCH_CHECK(dy.scalar_type() == x.scalar_type(), "dy must have the same dtype as x");
+  TORCH_CHECK(rstd.scalar_type() == torch::kFloat32, "rstd must be float32");
+}
+
 std::vector<torch::Tensor> rmsnorm_forward(
   torch::Tensor x,
   torch::Tensor weight,
   double eps,
-  bool zero_centered,
-  bool vectorized)
+  double weight_offset)
 {
   rmsnorm_check_input(x, "x");
   rmsnorm_check_input(weight, "weight");
-
-  TORCH_CHECK(x.dim() == 2, "x must be 2D [T, H]");
-  TORCH_CHECK(weight.dim() == 1, "weight must be 1D [H]");
-  TORCH_CHECK(x.size(1) == weight.size(0), "x.size(1) must equal weight.size(0)");
+  rmsnorm_check_weight(x, weight);
 
   auto T = x.size(0);
   auto y = torch::empty_like(x);
   auto rstd = torch::empty({T}, x.options().dtype(torch::kFloat32));
 
-  if (vectorized) {
-    rmsnorm_forward_vec_cuda(x, weight, y, rstd, eps, zero_centered);
-  } else {
-    rmsnorm_forward_cuda(x, weight, y, rstd, eps, zero_centered);
-  }
+  rmsnorm_forward_cuda(x, weight, y, rstd, eps, weight_offset);
 
   return {y, rstd};
 }
@@ -404,27 +419,68 @@ torch::Tensor rmsnorm_backward_dx(
   torch::Tensor x,
   torch::Tensor weight,
   torch::Tensor rstd,
-  bool zero_centered,
-  bool vectorized)
+  double weight_offset)
 {
   rmsnorm_check_input(dy, "dy");
   rmsnorm_check_input(x, "x");
   rmsnorm_check_input(weight, "weight");
+  rmsnorm_check_weight(x, weight);
   rmsnorm_check_input(rstd, "rstd");
+  rmsnorm_check_backward(dy, x, rstd);
 
   TORCH_CHECK(dy.sizes() == x.sizes(), "dy and x must have same shape");
-  TORCH_CHECK(x.dim() == 2, "x must be 2D [T, H]");
-  TORCH_CHECK(weight.dim() == 1, "weight must be 1D [H]");
   TORCH_CHECK(rstd.dim() == 1, "rstd must be 1D [T]");
   TORCH_CHECK(rstd.size(0) == x.size(0), "rstd.size(0) must equal x.size(0)");
 
   auto dx = torch::empty_like(x);
 
-  if (vectorized) {
-    rmsnorm_backward_dx_vec_cuda(dy, x, weight, rstd, dx, zero_centered);
-  } else {
-    rmsnorm_backward_dx_cuda(dy, x, weight, rstd, dx, zero_centered);
-  }
+  rmsnorm_backward_dx_cuda(dy, x, weight, rstd, dx, weight_offset);
+
+  return dx;
+}
+
+// Explicit opt-in staged 128-bit path: bitwise identical to the scalar kernels
+// above, and fail-closed on unsupported alignment / H / shared-memory demand.
+std::vector<torch::Tensor> rmsnorm_forward_staged(
+  torch::Tensor x,
+  torch::Tensor weight,
+  double eps,
+  double weight_offset)
+{
+  rmsnorm_check_input(x, "x");
+  rmsnorm_check_input(weight, "weight");
+  rmsnorm_check_weight(x, weight);
+
+  auto T = x.size(0);
+  auto y = torch::empty_like(x);
+  auto rstd = torch::empty({T}, x.options().dtype(torch::kFloat32));
+
+  rmsnorm_forward_vec_cuda(x, weight, y, rstd, eps, weight_offset);
+
+  return {y, rstd};
+}
+
+torch::Tensor rmsnorm_backward_dx_staged(
+  torch::Tensor dy,
+  torch::Tensor x,
+  torch::Tensor weight,
+  torch::Tensor rstd,
+  double weight_offset)
+{
+  rmsnorm_check_input(dy, "dy");
+  rmsnorm_check_input(x, "x");
+  rmsnorm_check_input(weight, "weight");
+  rmsnorm_check_weight(x, weight);
+  rmsnorm_check_input(rstd, "rstd");
+  rmsnorm_check_backward(dy, x, rstd);
+
+  TORCH_CHECK(dy.sizes() == x.sizes(), "dy and x must have same shape");
+  TORCH_CHECK(rstd.dim() == 1, "rstd must be 1D [T]");
+  TORCH_CHECK(rstd.size(0) == x.size(0), "rstd.size(0) must equal x.size(0)");
+
+  auto dx = torch::empty_like(x);
+
+  rmsnorm_backward_dx_vec_cuda(dy, x, weight, rstd, dx, weight_offset);
 
   return dx;
 }
@@ -438,6 +494,7 @@ torch::Tensor rmsnorm_backward_dw(
   rmsnorm_check_input(dy, "dy");
   rmsnorm_check_input(x, "x");
   rmsnorm_check_input(rstd, "rstd");
+  rmsnorm_check_backward(dy, x, rstd);
   rmsnorm_check_input(mask, "mask");
 
   TORCH_CHECK(dy.sizes() == x.sizes(), "dy and x must have same shape");
@@ -445,6 +502,7 @@ torch::Tensor rmsnorm_backward_dw(
   TORCH_CHECK(rstd.dim() == 1, "rstd must be 1D [T]");
   TORCH_CHECK(mask.dim() == 1, "mask must be 1D [T]");
   TORCH_CHECK(mask.scalar_type() == torch::kBool, "mask must be bool");
+  TORCH_CHECK(mask.device() == x.device(), "mask must be on the same device as x");
   TORCH_CHECK(rstd.size(0) == x.size(0), "rstd.size(0) must equal x.size(0)");
   TORCH_CHECK(mask.size(0) == x.size(0), "mask.size(0) must equal x.size(0)");
 
@@ -484,19 +542,15 @@ torch::Tensor rmsnorm_backward_dw_fused(
   rmsnorm_check_input(dy, "dy");
   rmsnorm_check_input(x, "x");
   rmsnorm_check_input(rstd, "rstd");
+  rmsnorm_check_backward(dy, x, rstd);
   rmsnorm_check_input(mask, "mask");
 
   TORCH_CHECK(dy.sizes() == x.sizes(), "dy and x must have same shape");
-  TORCH_CHECK(
-    dy.scalar_type() == x.scalar_type(),
-    "dy and x must have the same dtype");
-  TORCH_CHECK(
-    rstd.scalar_type() == torch::kFloat32,
-    "rstd must be float32");
   TORCH_CHECK(x.dim() == 2, "x must be 2D [T, H]");
   TORCH_CHECK(rstd.dim() == 1, "rstd must be 1D [T]");
   TORCH_CHECK(mask.dim() == 1, "mask must be 1D [T]");
   TORCH_CHECK(mask.scalar_type() == torch::kBool, "mask must be bool");
+  TORCH_CHECK(mask.device() == x.device(), "mask must be on the same device as x");
   TORCH_CHECK(rstd.size(0) == x.size(0), "rstd.size(0) must equal x.size(0)");
   TORCH_CHECK(mask.size(0) == x.size(0), "mask.size(0) must equal x.size(0)");
 
@@ -1093,21 +1147,26 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "det_gemm_db_transposed",
         &det_gemm_db_transposed,
         "Batch-invariant deterministic GEMM backward in canonical [N,K] layout");
-    // registry RMSNorm
-    m.def(
-        "rmsnorm_forward",
-        &rmsnorm_forward,
-        "Batch-invariant RMSNorm forward CUDA (zero_centered computes 1 + w in FP32; "
-        "vectorized uses the 128-bit fast path)",
-        py::arg("x"), py::arg("weight"), py::arg("eps"),
-        py::arg("zero_centered") = false, py::arg("vectorized") = false);
-    m.def(
-        "rmsnorm_backward_dx",
-        &rmsnorm_backward_dx,
-        "Batch-invariant RMSNorm backward dx CUDA (zero_centered computes 1 + w in FP32; "
-        "vectorized uses the 128-bit fast path)",
-        py::arg("dy"), py::arg("x"), py::arg("weight"), py::arg("rstd"),
-        py::arg("zero_centered") = false, py::arg("vectorized") = false);
+    // registry RMSNorm: API version 2 includes weight_offset in both entry
+    // points (same signature as test-qwennext #467; weight_offset=1.0 is the
+    // zero-centered gamma variant). The staged 128-bit path is an explicit,
+    // bitwise-identical opt-in with its own binding names.
+    m.attr("rmsnorm_api_version") = 2;
+    m.def("rmsnorm_forward", &rmsnorm_forward, "Batch-invariant RMSNorm forward CUDA",
+          py::arg("x"), py::arg("weight"), py::arg("eps"),
+          py::arg("weight_offset") = 0.0);
+    m.def("rmsnorm_backward_dx", &rmsnorm_backward_dx,
+          "Batch-invariant RMSNorm backward dx CUDA",
+          py::arg("dy"), py::arg("x"), py::arg("weight"), py::arg("rstd"),
+          py::arg("weight_offset") = 0.0);
+    m.def("rmsnorm_forward_staged", &rmsnorm_forward_staged,
+          "Bitwise-identical staged 128-bit RMSNorm forward CUDA (fail-closed opt-in)",
+          py::arg("x"), py::arg("weight"), py::arg("eps"),
+          py::arg("weight_offset") = 0.0);
+    m.def("rmsnorm_backward_dx_staged", &rmsnorm_backward_dx_staged,
+          "Bitwise-identical staged 128-bit RMSNorm backward dx CUDA (fail-closed opt-in)",
+          py::arg("dy"), py::arg("x"), py::arg("weight"), py::arg("rstd"),
+          py::arg("weight_offset") = 0.0);
     m.def("rmsnorm_backward_dw", &rmsnorm_backward_dw, "Deterministic RMSNorm backward dweight CUDA");
 #if !defined(USE_ROCM)
     m.def(

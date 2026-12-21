@@ -11,6 +11,13 @@
 #include <cstdint>
 #include <assert.h>
 
+#if !defined(USE_ROCM)
+#define RMSNORM_DEVICE_GUARD(tensor) \
+    const c10::cuda::CUDAGuard device_guard((tensor).device())
+#else
+#define RMSNORM_DEVICE_GUARD(tensor) ((void)(tensor))
+#endif
+
 template <typename scalar_t>
 __device__ __forceinline__ float load_as_float(const scalar_t* ptr) {
     return static_cast<float>(*ptr);
@@ -47,8 +54,7 @@ __device__ __forceinline__ void store_from_float<at::BFloat16>(at::BFloat16* ptr
 }
 
 
-__device__ __forceinline__ float block_reduce_sum(float v) {
-    extern __shared__ float smem[];
+__device__ __forceinline__ float block_reduce_sum(float v, float* smem) {
     int tid = threadIdx.x;
     assert((blockDim.x & (blockDim.x - 1)) == 0);
 
@@ -112,8 +118,9 @@ __global__ void rmsnorm_fwd_kernel(
     int T,
     int H,
     float eps,
-    bool zero_centered
+    float weight_offset
 ) {
+    extern __shared__ float smem[];
     int row = blockIdx.x;
     int tid = threadIdx.x;
 
@@ -129,7 +136,7 @@ __global__ void rmsnorm_fwd_kernel(
     }
 
     // Reduce within the block in a fixed order.
-    float sum = block_reduce_sum(local_sum);
+    float sum = block_reduce_sum(local_sum, smem);
 
     float row_rstd = rsqrtf(sum / static_cast<float>(H) + eps);
 
@@ -139,13 +146,16 @@ __global__ void rmsnorm_fwd_kernel(
 
     __syncthreads();
 
-    // Write y = x * rstd * w_eff, where w_eff = w (plain) or 1 + w (zero
-    // centered). The zero-centered variant widens w to FP32 and adds 1.0f in
-    // FP32, freezing the cast point of (1 + w) before the multiply.
+    // Write y = x * rstd * w_eff, where w_eff = w (weight_offset == 0) or
+    // w + weight_offset (weight_offset == 1 for zero-centered gamma). The
+    // offset is added to the FP32-widened weight, freezing the cast point of
+    // (1 + w) before the multiply.
     for (int col = tid; col < H; col += blockDim.x) {
         float xv = load_as_float<scalar_t>(x_row + col);
-        float wv = load_as_float<weight_t>(weight + col);
-        float w_eff = zero_centered ? (1.0f + wv) : wv;
+        float w_eff = load_as_float<weight_t>(weight + col);
+        if (weight_offset != 0.0f) {
+            w_eff += weight_offset;
+        }
         float out = xv * row_rstd * w_eff;
         store_from_float<scalar_t>(y_row + col, out);
     }
@@ -161,8 +171,9 @@ __global__ void rmsnorm_bwd_dx_kernel(
     scalar_t* __restrict__ dx,
     int T,
     int H,
-    bool zero_centered
+    float weight_offset
 ) {
+    extern __shared__ float smem[];
     int row = blockIdx.x;
     int tid = threadIdx.x;
 
@@ -175,12 +186,14 @@ __global__ void rmsnorm_bwd_dx_kernel(
     for (int col = tid; col < H; col += blockDim.x) {
         float dyv = load_as_float<scalar_t>(dy_row + col);
         float xv = load_as_float<scalar_t>(x_row + col);
-        float wv = load_as_float<weight_t>(weight + col);
-        float w_eff = zero_centered ? (1.0f + wv) : wv;
+        float w_eff = load_as_float<weight_t>(weight + col);
+        if (weight_offset != 0.0f) {
+            w_eff += weight_offset;
+        }
         local_dot += dyv * w_eff * xv;
     }
 
-    float dot = block_reduce_sum(local_dot);
+    float dot = block_reduce_sum(local_dot, smem);
 
     float r = rstd[row];
     float coeff = dot * r * r * r / static_cast<float>(H);
@@ -188,8 +201,10 @@ __global__ void rmsnorm_bwd_dx_kernel(
     for (int col = tid; col < H; col += blockDim.x) {
         float dyv = load_as_float<scalar_t>(dy_row + col);
         float xv = load_as_float<scalar_t>(x_row + col);
-        float wv = load_as_float<weight_t>(weight + col);
-        float w_eff = zero_centered ? (1.0f + wv) : wv;
+        float w_eff = load_as_float<weight_t>(weight + col);
+        if (weight_offset != 0.0f) {
+            w_eff += weight_offset;
+        }
 
         float out = r * dyv * w_eff - xv * coeff;
         store_from_float<scalar_t>(dx_row + col, out);
@@ -258,7 +273,7 @@ void rmsnorm_forward_cuda(
     torch::Tensor y,
     torch::Tensor rstd,
     double eps,
-    bool zero_centered
+    double weight_offset
 ) {
     int T = x.size(0);
     int H = x.size(1);
@@ -268,6 +283,7 @@ void rmsnorm_forward_cuda(
     int threads = choose_threads(H);
     size_t smem = threads * sizeof(float);
 
+    RMSNORM_DEVICE_GUARD(x);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
     AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, x.scalar_type(), "rmsnorm_forward_cuda", [&] {
@@ -282,7 +298,7 @@ void rmsnorm_forward_cuda(
                 T,
                 H,
                 static_cast<float>(eps),
-                zero_centered
+                static_cast<float>(weight_offset)
             );
         });
     });
@@ -298,7 +314,7 @@ void rmsnorm_backward_dx_cuda(
     torch::Tensor weight,
     torch::Tensor rstd,
     torch::Tensor dx,
-    bool zero_centered
+    double weight_offset
 ) {
     int T = x.size(0);
     int H = x.size(1);
@@ -308,6 +324,7 @@ void rmsnorm_backward_dx_cuda(
     int threads = choose_threads(H);
     size_t smem = threads * sizeof(float);
 
+    RMSNORM_DEVICE_GUARD(x);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
     AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, x.scalar_type(), "rmsnorm_backward_dx_cuda", [&] {
@@ -322,7 +339,7 @@ void rmsnorm_backward_dx_cuda(
                 dx.data_ptr<x_t>(),
                 T,
                 H,
-                zero_centered
+                static_cast<float>(weight_offset)
             );
         });
     });
@@ -333,14 +350,13 @@ void rmsnorm_backward_dx_cuda(
 
 
 // ---------------------------------------------------------------------------
-// Vectorized (128-bit) fast path, opt-in. The scalar kernels above are the
-// strict contract and are unchanged. This path uses one 128-bit transaction
-// per VEC elements (VEC = 16 / sizeof(scalar_t)); the scale loop re-reads x
-// (and dy for dx) from L2 rather than stashing it in shared memory. The block
-// reduction uses a warp-shuffle tree plus a small shared cross-warp scratch.
-// Reduction order is chunk-major (each thread sums its VEC-wide chunks in
-// ascending order, then a tree reduction across threads), so rstd bits differ
-// from the scalar path. H must be divisible by VEC.
+// Vectorized (128-bit) fast path, opt-in, bitwise equal to the scalar kernel.
+// Each row is staged into shared memory with 128-bit transactions and then
+// reduced in the scalar column order (col = tid; col += blockDim) with the
+// scalar block_reduce_sum tree and scalar dX association, so rstd / y / dx are
+// bitwise identical to the scalar path. Requires 16-byte aligned pointers,
+// H divisible by VEC (VEC = 16 / sizeof(scalar_t)), and shared memory within
+// the default 48 KiB limit.
 // ---------------------------------------------------------------------------
 
 template <typename scalar_t>
@@ -423,42 +439,6 @@ __device__ __forceinline__ void rmsnorm_vec_store(scalar_t* ptr, const float* in
     *reinterpret_cast<float4*>(ptr) = v;
 }
 
-static int choose_vec_threads(int Hv) {
-    int threads = 512;
-    while (threads > Hv && threads > 32) {
-        threads >>= 1;
-    }
-    return threads;
-}
-
-__device__ __forceinline__ float rmsnorm_warp_reduce_sum(float v) {
-    #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        v += __shfl_down_sync(0xffffffffu, v, offset);
-    }
-    return v;
-}
-
-// Full-block sum via warp shuffle + one cross-warp shared reduction.
-// Requires blockDim to be a multiple of 32 (choose_vec_threads guarantees it).
-__device__ __forceinline__ float rmsnorm_block_reduce_sum(float v, float* red) {
-    v = rmsnorm_warp_reduce_sum(v);
-    int lane = threadIdx.x & 31;
-    if (lane == 0) {
-        red[threadIdx.x >> 5] = v;
-    }
-    __syncthreads();
-    int nwarps = blockDim.x >> 5;
-    v = (threadIdx.x < nwarps) ? red[threadIdx.x] : 0.0f;
-    if (threadIdx.x < 32) {
-        v = rmsnorm_warp_reduce_sum(v);
-        if (threadIdx.x == 0) {
-            red[0] = v;
-        }
-    }
-    __syncthreads();
-    return red[0];
-}
 
 template <typename scalar_t, typename weight_t>
 __global__ void rmsnorm_fwd_vec_kernel(
@@ -469,40 +449,48 @@ __global__ void rmsnorm_fwd_vec_kernel(
     int T,
     int H,
     float eps,
-    bool zero_centered
+    float weight_offset
 ) {
     constexpr int VEC = 16 / static_cast<int>(sizeof(scalar_t));
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
     const int Hv = H / VEC;
 
-    extern __shared__ float red[];
+    // Dynamic shared memory: [blockDim.x floats for block_reduce_sum][raw x row].
+    extern __shared__ float4 smem_vec[];
+    float* red = reinterpret_cast<float*>(smem_vec);
+    scalar_t* stash = reinterpret_cast<scalar_t*>(red + blockDim.x);
 
-    const scalar_t* x_row = x + row * H;
-    scalar_t* y_row = y + row * H;
+    const int64_t row_off = static_cast<int64_t>(row) * H;
+    const scalar_t* x_row = x + row_off;
+    scalar_t* y_row = y + row_off;
+
+    for (int c = tid; c < Hv; c += blockDim.x) {
+        *reinterpret_cast<uint4*>(stash + c * VEC) =
+            *reinterpret_cast<const uint4*>(x_row + c * VEC);
+    }
+    __syncthreads();
 
     float local_sum = 0.0f;
-    for (int c = tid; c < Hv; c += blockDim.x) {
-        float buf[VEC];
-        rmsnorm_vec_load<scalar_t>(x_row + c * VEC, buf);
-        #pragma unroll
-        for (int i = 0; i < VEC; ++i) {
-            local_sum += buf[i] * buf[i];
-        }
+    for (int col = tid; col < H; col += blockDim.x) {
+        float xv = load_as_float<scalar_t>(stash + col);
+        local_sum += xv * xv;
     }
-    float row_rstd = rsqrtf(
-        rmsnorm_block_reduce_sum(local_sum, red) / static_cast<float>(H) + eps);
+    float sum = block_reduce_sum(local_sum, red);
+    float row_rstd = rsqrtf(sum / static_cast<float>(H) + eps);
     if (tid == 0) {
         rstd[row] = row_rstd;
     }
 
     for (int c = tid; c < Hv; c += blockDim.x) {
         float buf[VEC];
-        rmsnorm_vec_load<scalar_t>(x_row + c * VEC, buf);
+        rmsnorm_vec_load<scalar_t>(stash + c * VEC, buf);
         #pragma unroll
         for (int i = 0; i < VEC; ++i) {
-            float wv = load_as_float<weight_t>(weight + c * VEC + i);
-            float w_eff = zero_centered ? (1.0f + wv) : wv;
+            float w_eff = load_as_float<weight_t>(weight + c * VEC + i);
+            if (weight_offset != 0.0f) {
+                w_eff += weight_offset;
+            }
             buf[i] = buf[i] * row_rstd * w_eff;
         }
         rmsnorm_vec_store<scalar_t>(y_row + c * VEC, buf);
@@ -518,46 +506,60 @@ __global__ void rmsnorm_bwd_dx_vec_kernel(
     scalar_t* __restrict__ dx,
     int T,
     int H,
-    bool zero_centered
+    float weight_offset
 ) {
     constexpr int VEC = 16 / static_cast<int>(sizeof(scalar_t));
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
     const int Hv = H / VEC;
 
-    extern __shared__ float red[];
+    // Dynamic shared memory: [blockDim.x floats reduce][raw dy row][raw x row].
+    extern __shared__ float4 smem_vec[];
+    float* red = reinterpret_cast<float*>(smem_vec);
+    scalar_t* dy_stash = reinterpret_cast<scalar_t*>(red + blockDim.x);
+    scalar_t* x_stash = dy_stash + H;
 
-    const scalar_t* dy_row = dy + row * H;
-    const scalar_t* x_row = x + row * H;
-    scalar_t* dx_row = dx + row * H;
+    const int64_t row_off = static_cast<int64_t>(row) * H;
+    const scalar_t* dy_row = dy + row_off;
+    const scalar_t* x_row = x + row_off;
+    scalar_t* dx_row = dx + row_off;
+
+    for (int c = tid; c < Hv; c += blockDim.x) {
+        *reinterpret_cast<uint4*>(dy_stash + c * VEC) =
+            *reinterpret_cast<const uint4*>(dy_row + c * VEC);
+        *reinterpret_cast<uint4*>(x_stash + c * VEC) =
+            *reinterpret_cast<const uint4*>(x_row + c * VEC);
+    }
+    __syncthreads();
 
     float local_dot = 0.0f;
-    for (int c = tid; c < Hv; c += blockDim.x) {
-        float d[VEC];
-        float xv[VEC];
-        rmsnorm_vec_load<scalar_t>(dy_row + c * VEC, d);
-        rmsnorm_vec_load<scalar_t>(x_row + c * VEC, xv);
-        #pragma unroll
-        for (int i = 0; i < VEC; ++i) {
-            float wv = load_as_float<weight_t>(weight + c * VEC + i);
-            float w_eff = zero_centered ? (1.0f + wv) : wv;
-            local_dot += (d[i] * w_eff) * xv[i];
+    for (int col = tid; col < H; col += blockDim.x) {
+        float dyv = load_as_float<scalar_t>(dy_stash + col);
+        float xv = load_as_float<scalar_t>(x_stash + col);
+        float w_eff = load_as_float<weight_t>(weight + col);
+        if (weight_offset != 0.0f) {
+            w_eff += weight_offset;
         }
+        local_dot += dyv * w_eff * xv;
     }
+    float dot = block_reduce_sum(local_dot, red);
+
     float r = rstd[row];
-    float coeff = rmsnorm_block_reduce_sum(local_dot, red) * r * r * r / static_cast<float>(H);
+    float coeff = dot * r * r * r / static_cast<float>(H);
 
     for (int c = tid; c < Hv; c += blockDim.x) {
         float d[VEC];
         float xv[VEC];
         float buf[VEC];
-        rmsnorm_vec_load<scalar_t>(dy_row + c * VEC, d);
-        rmsnorm_vec_load<scalar_t>(x_row + c * VEC, xv);
+        rmsnorm_vec_load<scalar_t>(dy_stash + c * VEC, d);
+        rmsnorm_vec_load<scalar_t>(x_stash + c * VEC, xv);
         #pragma unroll
         for (int i = 0; i < VEC; ++i) {
-            float wv = load_as_float<weight_t>(weight + c * VEC + i);
-            float w_eff = zero_centered ? (1.0f + wv) : wv;
-            buf[i] = r * (d[i] * w_eff) - xv[i] * coeff;
+            float w_eff = load_as_float<weight_t>(weight + c * VEC + i);
+            if (weight_offset != 0.0f) {
+                w_eff += weight_offset;
+            }
+            buf[i] = r * d[i] * w_eff - xv[i] * coeff;
         }
         rmsnorm_vec_store<scalar_t>(dx_row + c * VEC, buf);
     }
@@ -569,7 +571,7 @@ void rmsnorm_forward_vec_cuda(
     torch::Tensor y,
     torch::Tensor rstd,
     double eps,
-    bool zero_centered
+    double weight_offset
 ) {
     int T = x.size(0);
     int H = x.size(1);
@@ -585,10 +587,16 @@ void rmsnorm_forward_vec_cuda(
             reinterpret_cast<uintptr_t>(y.data_ptr()) % 16 == 0,
         "vectorized RMSNorm requires 16-byte aligned x and y");
 
-    int Hv = H / vec;
-    int threads = choose_vec_threads(Hv);
-    size_t smem = static_cast<size_t>(threads / 32) * sizeof(float);
+    // Same block shape as the scalar kernel so the reduction tree (and hence
+    // rstd) matches bitwise; the shared-memory stage holds the reduction
+    // scratch (threads floats) plus the raw row (H elements).
+    int threads = choose_threads(H);
+    size_t smem = static_cast<size_t>(threads) * sizeof(float) +
+                  static_cast<size_t>(H) * static_cast<size_t>(elem);
+    TORCH_CHECK(smem <= 48 * 1024,
+                "vectorized RMSNorm requires shared memory within 48 KiB (H too large)");
 
+    RMSNORM_DEVICE_GUARD(x);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
     auto launch_x = [&](auto x_tag) {
@@ -603,7 +611,7 @@ void rmsnorm_forward_vec_cuda(
                 T,
                 H,
                 static_cast<float>(eps),
-                zero_centered
+                static_cast<float>(weight_offset)
             );
         });
     };
@@ -625,7 +633,7 @@ void rmsnorm_backward_dx_vec_cuda(
     torch::Tensor weight,
     torch::Tensor rstd,
     torch::Tensor dx,
-    bool zero_centered
+    double weight_offset
 ) {
     int T = x.size(0);
     int H = x.size(1);
@@ -642,10 +650,13 @@ void rmsnorm_backward_dx_vec_cuda(
             reinterpret_cast<uintptr_t>(dx.data_ptr()) % 16 == 0,
         "vectorized RMSNorm requires 16-byte aligned dy, x and dx");
 
-    int Hv = H / vec;
-    int threads = choose_vec_threads(Hv);
-    size_t smem = static_cast<size_t>(threads / 32) * sizeof(float);
+    int threads = choose_threads(H);
+    size_t smem = static_cast<size_t>(threads) * sizeof(float) +
+                  2 * static_cast<size_t>(H) * static_cast<size_t>(elem);
+    TORCH_CHECK(smem <= 48 * 1024,
+                "vectorized RMSNorm requires shared memory within 48 KiB (H too large)");
 
+    RMSNORM_DEVICE_GUARD(x);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
     auto launch_x = [&](auto x_tag) {
@@ -660,7 +671,7 @@ void rmsnorm_backward_dx_vec_cuda(
                 dx.data_ptr<x_t>(),
                 T,
                 H,
-                zero_centered
+                static_cast<float>(weight_offset)
             );
         });
     };
@@ -690,6 +701,7 @@ void rmsnorm_backward_partial_dw_cuda(
     dim3 blocks(chunks, (H + RMSNORM_DW_H_TILE - 1) / RMSNORM_DW_H_TILE);
     dim3 threads(RMSNORM_DW_H_TILE);
 
+    RMSNORM_DEVICE_GUARD(x);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
     AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, x.scalar_type(), "rmsnorm_partial_dw_cuda", [&] {
@@ -1036,6 +1048,7 @@ void rmsnorm_backward_dw_fused_cuda(
 ) {
     int64_t T = x.size(0);
     int64_t H = x.size(1);
+    RMSNORM_DEVICE_GUARD(x);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
     const int elem = static_cast<int>(x.element_size());

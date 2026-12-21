@@ -378,20 +378,32 @@ def swiglu_backward(
     gate: torch.Tensor,
     up: torch.Tensor,
 ) -> list[torch.Tensor]: ...
+rmsnorm_api_version: int
 def rmsnorm_forward(
     x: torch.Tensor,
     weight: torch.Tensor,
     eps: float,
-    zero_centered: bool = False,
-    vectorized: bool = False,
+    weight_offset: float = 0.0,
 ) -> list[torch.Tensor]: ...
 def rmsnorm_backward_dx(
     dy: torch.Tensor,
     x: torch.Tensor,
     weight: torch.Tensor,
     rstd: torch.Tensor,
-    zero_centered: bool = False,
-    vectorized: bool = False,
+    weight_offset: float = 0.0,
+) -> torch.Tensor: ...
+def rmsnorm_forward_staged(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    weight_offset: float = 0.0,
+) -> list[torch.Tensor]: ...
+def rmsnorm_backward_dx_staged(
+    dy: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    rstd: torch.Tensor,
+    weight_offset: float = 0.0,
 ) -> torch.Tensor: ...
 def rmsnorm_backward_dw(
     dy: torch.Tensor,
