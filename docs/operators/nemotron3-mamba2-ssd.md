@@ -7,6 +7,16 @@ SM90. Both directions use the in-tree Triton kernels. Missing dependencies
 or unsupported geometry raise an error. Vendor packages are benchmark
 dependencies only.
 
+| Backend | Implementation | Scope |
+| --- | --- | --- |
+| CUDA | `rl_engine.backends.shared.triton.ssm` | BF16 training and rollout on SM90 |
+| PyTorch | `reference_mamba2_ssd` | Independent accuracy checks only |
+| ROCm | None | Unsupported by this binding |
+
+The registry binds the CUDA mixer at engine construction for CP1 and
+local TP1/2/4/8 layouts. The caller handles any cross-rank state exchange.
+The registry never substitutes the reference or vendor implementation.
+
 ## Calling the operator
 
 ```python
@@ -130,9 +140,10 @@ This hook and the local canonical session are mutually exclusive.
 ## Reproduction and limits
 
 ```bash
+python -m pytest -q tests/reference/test_nemotron3_mamba2_ssd.py
 python -m pytest -q tests/ops/ssm/test_mamba2_ssd_nemotron3.py
 python -m benchmarks.operators.ssm.benchmark_nemotron3_mamba2_ssd \
-    --out reports/experiments/nemotron3/nemotron3-mamba2-ssd-hopper.json
+    --out artifacts/nemotron3/mamba2-ssd.json
 ```
 
 The test suite checks the checkpoint parameter layout and a large
@@ -152,7 +163,12 @@ The suite uses the repository's `ws1-c1-v2` reduction tolerances and exact
 integer views for invariance. The benchmark requires upstream
 `causal-conv1d` and `mamba-ssm`. It times projection outputs through
 the mixer, excluding cache allocation, reset and snapshot inspection.
-A decode sample spans an entire 128-step cycle. This qualification
-covers synthetic operator inputs. Checkpoint loading, FP8, prefix sharing,
-higher-order derivatives, non-Hopper devices and engine integration are
-outside its scope.
+A decode sample spans an entire 128-step cycle at batch 1, 8, 32, 64
+or 128. Single-request prefill covers 128, 512, 2,048 and 4,096 tokens.
+Training includes backward at 2,048, 4,096 and 8,192 tokens. The H100 NVL
+and H200 reports under `reports/experiments/nemotron3/` use two warmups,
+seven repetitions, `causal-conv1d` 1.7.0 and `mamba-ssm` 2.3.2.post1.
+
+The benchmark uses synthetic inputs and FP32 `dt_bias` on both paths.
+Checkpoint loading, FP8, prefix sharing, higher-order derivatives,
+non-Hopper devices and engine integration are outside its scope.
