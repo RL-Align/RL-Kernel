@@ -56,7 +56,9 @@ class BoundaryTransport:
         self.device = torch.device(device)
         self.world = plan.topology.cp_size
         self.heads = 64 // plan.topology.tp_size
-        self.events = [] if measure else None
+        self.events: list[tuple[str, torch.cuda.Event, torch.cuda.Event]] | None = (
+            [] if measure else None
+        )
         if torch.version.hip is not None or self.device.type != "cuda":
             raise ValueError("Nemotron CP requires NVIDIA CUDA")
         self.rank = 0
@@ -97,7 +99,7 @@ class BoundaryTransport:
 
     def timings(self):
         """Read measured stream intervals after the caller synchronizes the step."""
-        totals = {}
+        totals: dict[str, float] = {}
         for name, begin, end in self.events or ():
             totals[name] = totals.get(name, 0.0) + begin.elapsed_time(end)
         return totals
