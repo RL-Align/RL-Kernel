@@ -116,7 +116,10 @@ rejects Python callbacks by default. The in-process engine can run them
 directly with the default serialization protections.
 
 Run the two profiles separately on **the same BF16 weights**. This isolates
-the FP8 indexer experiment from FP8 checkpoint conversion.
+the FP8 indexer experiment from FP8 checkpoint conversion. The pinned
+[NVIDIA indexer](https://github.com/vllm-project/vllm/blob/937ab3837e9b19af5e79681c800e3c2edd3920e5/vllm/models/qwen4_exp/nvidia/qsa_indexer.py#L166-L178)
+uses E4M3 without scales after RMS normalization of Q and compressed K.
+The main NVFP4 cache keeps its own scaling recipe.
 
 | Effective setting | Reference | Trial |
 | :--- | :--- | :--- |
@@ -247,7 +250,9 @@ The script never provisions or releases a host. If using a rental, save
 the reports and terminate the instance through the provider to end billing.
 
 Run the CPU checks from the repository root. Set `RL_KERNEL_TEST_QW4_SM90=1`
-to include the optional device test on a configured host.
+to require the device test. Once enabled, it fails if CUDA is unavailable,
+the PyTorch build uses HIP, the device is not SM90, or the compiled
+provider is missing. The default CPU run skips this device test.
 
 ```bash
 python -m pytest -q \

@@ -7,11 +7,12 @@ import os
 import pytest
 import torch
 
-from rl_engine.moe.backends.sm90_fused_mlp import PROFILE, Sm90FusedMoeMlp
+from rl_engine.moe.backends.sm90_fused_mlp import PROFILE
 from rl_engine.moe.contract import ORACLE_PROFILE
 from rl_engine.moe.mx_format import mx_quantize
 from rl_engine.moe.oracle import routed_expert_forward
 from rl_engine.validation.models.qwen4_lowbit_expert import (
+    _output_drift,
     _prepare_expert,
     compare_expert_weights,
     compare_sm90_expert,
@@ -79,13 +80,31 @@ def test_p5_unit_route_clamps_and_requantizes():
     assert torch.equal(result, batch.x * 96)
 
 
-def test_p5_packs_transposed_activations_for_sm90():
-    x, gate_up, down = _inputs()
-    transposed = x.T.contiguous().T
-    assert not transposed.is_contiguous()
-    batch = _prepare_expert(transposed, gate_up, down)
+def test_p5_packs_transposed_activations_and_weights_for_sm90():
+    x, gate_up, down = _inputs(ffn=256)
+    rng = torch.Generator().manual_seed(923)
+    gate_up.normal_(generator=rng)
+    down.normal_(generator=rng)
+    transposed = [t.T.contiguous().T for t in (x, gate_up, down)]
+    assert all(not t.is_contiguous() for t in transposed)
+    batch = _prepare_expert(*transposed)
     assert torch.equal(batch.x, x)
     assert mx_quantize(batch.x, "e4m3").codes.is_contiguous()
+    for packed, source in ((batch.w1, gate_up), (batch.w2, down)):
+        expected = mx_quantize(source.unsqueeze(0), "e2m1")
+        assert packed.codes.is_contiguous() and packed.scales.is_contiguous()
+        assert torch.equal(packed.codes, expected.codes)
+        assert torch.equal(packed.scales, expected.scales)
+
+
+def test_strided_output_drift_counts_signed_zero_as_one_word_change():
+    reference = torch.tensor([[1.0, 0.0], [2.0, 3.0]], dtype=torch.bfloat16).T
+    actual = reference.clone()
+    actual[1, 0] = -0.0
+    assert not actual.is_contiguous() and not reference.is_contiguous()
+    drift = _output_drift(actual, reference)
+    assert drift["changed_bf16_words"] == 1
+    assert drift["max_abs_error"] == drift["rmse"] == 0
 
 
 def test_reject_invalid_expert_inputs():
@@ -103,22 +122,21 @@ def test_reject_invalid_expert_inputs():
         _prepare_expert(x, gate_up, down)
 
 
-@pytest.mark.parametrize("available", [False, True])
-def test_no_cpu_or_other_gpu_fallback(monkeypatch, available):
+@pytest.mark.parametrize(
+    "available,capability,hip",
+    [(False, (9, 0), None), (True, (8, 0), None), (True, (9, 0), "6.0")],
+    ids=["no-cuda", "non-sm90", "hip-gfx90a"],
+)
+def test_no_cpu_or_other_gpu_fallback(monkeypatch, available, capability, hip):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: available)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (8, 0))
-    with pytest.raises(RuntimeError, match="SM90"):
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: capability)
+    monkeypatch.setattr(torch.version, "hip", hip)
+    with pytest.raises(RuntimeError, match="SM90 CUDA device"):
         compare_sm90_expert(*_inputs())
 
 
 @pytest.mark.skipif(os.getenv("RL_KERNEL_TEST_QW4_SM90") != "1", reason="opt-in SM90 test")
 def test_sm90_against_p5_oracle():
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
-        pytest.skip("requires SM90")
-    try:
-        Sm90FusedMoeMlp()
-    except NotImplementedError as exc:
-        pytest.skip(str(exc))
     report = compare_sm90_expert(*_inputs())
     json.dumps(report, allow_nan=False)
     assert report["comparison_only"] is True

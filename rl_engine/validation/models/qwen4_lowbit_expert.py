@@ -37,7 +37,7 @@ def _output_drift(actual: Tensor, reference: Tensor) -> dict:
     delta = actual.double() - reference.double()
     if not torch.isfinite(delta).all():
         raise ValueError("non-finite expert output")
-    changed = actual.view(torch.int16) != reference.view(torch.int16)
+    changed = actual.contiguous().view(torch.int16) != reference.contiguous().view(torch.int16)
     return {
         "changed_bf16_words": changed.sum().item(),
         "max_abs_error": delta.abs().max().item(),
@@ -95,8 +95,8 @@ def _prepare_expert(x: Tensor, gate_up: Tensor, down: Tensor) -> ExpertBatch:
         x=x.contiguous(),
         expert_offsets=torch.tensor([0, rows], dtype=torch.int32, device=x.device),
         p_s=torch.ones(rows, dtype=torch.float32, device=x.device),
-        w1=mx_quantize(gate_up.unsqueeze(0), "e2m1"),
-        w2=mx_quantize(down.unsqueeze(0), "e2m1"),
+        w1=mx_quantize(gate_up.contiguous().unsqueeze(0), "e2m1"),
+        w2=mx_quantize(down.contiguous().unsqueeze(0), "e2m1"),
         lora=None,
         output_slot=torch.arange(rows, dtype=torch.int32, device=x.device),
     )
@@ -112,7 +112,11 @@ def compare_sm90_expert(x: Tensor, gate_up: Tensor, down: Tensor) -> dict:
     """
     from rl_engine.moe.backends.sm90_fused_mlp import Sm90FusedMoeMlp
 
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
+    if (
+        not torch.cuda.is_available()
+        or torch.version.hip is not None
+        or torch.cuda.get_device_capability() != (9, 0)
+    ):
         raise RuntimeError("an SM90 CUDA device is required")
     backend = Sm90FusedMoeMlp()
     batch = _prepare_expert(x, gate_up, down)
