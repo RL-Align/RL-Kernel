@@ -361,9 +361,21 @@ def test_live_state_snapshots(tp):
     partial = mamba2_ssd_mixer(
         *(x[2:, :3] for x in data[:3]), *data[3:], contract=profile, return_final_states=True
     )
+    prior = cache.boundary.clone()
     snapshot = cache.ssm_state
+    _bits(cache.boundary, prior)
     _bits(snapshot[1:2], partial[1])
     _bits(snapshot[[2, 0]], ref[1][:2])
+    # Advance just the middle physical slot through a boundary, leaving
+    # the other requests and the previously returned snapshot untouched.
+    for lo, hi in ((3, 127), (127, 128)):
+        cache.append(*(v[2:, lo:hi] for v in data[:3]), *data[3:], slots=[1])
+    complete = mamba2_ssd_mixer(
+        *(x[2:, :128] for x in data[:3]), *data[3:], contract=profile, return_final_states=True
+    )
+    _bits(cache.boundary[1:2], complete[1])
+    _bits(cache.boundary[[2, 0]], prior[[2, 0]])
+    _bits(snapshot[1:2], partial[1])
 
 
 @hopper

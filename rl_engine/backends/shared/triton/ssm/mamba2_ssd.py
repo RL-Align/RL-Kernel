@@ -164,17 +164,29 @@ def step(token, weights, cache, ids, phase):
     )
     cache.conv_state.index_copy_(0, ids, u[:, 1:].transpose(1, 2))
     if n == 128:
-        cache.boundary.index_copy_(0, ids, open_state(cache, ids, n))
+        open_state(cache, ids, n, cache.boundary)
     return result
 
 
-def open_state(cache, ids, n):
-    """Contract an open prefix on demand, or close a complete 128-token chunk."""
-    v = cache.v[:, :n].index_select(0, ids)
-    initial = cache.boundary.index_select(0, ids)
-    delta = cache.delta.index_select(0, ids)
-    a = cache.a.index_select(0, ids)
-    return _states(v, delta, a, initial)[1]
+def open_state(cache, ids, n, dest):
+    """Write selected slots to a snapshot, or advance the boundary in place."""
+    h = cache.boundary.size(1)
+    scan.summary[(ids.numel() * h, 2)](
+        cache.v,
+        cache.delta,
+        cache.a,
+        None,
+        dest,
+        n,
+        1,
+        h,
+        False,
+        ids,
+        cache.boundary,
+        num_warps=8,
+        num_stages=2,
+        **_FLAGS,
+    )
 
 
 def prefill(token, weights, cache, ids):

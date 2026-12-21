@@ -302,7 +302,7 @@ class Mamba2StateCache:
         with torch.cuda.device(result.device):
             for phase, slots in groups.items():
                 _, ids = self._select(slots)
-                result.index_copy_(0, ids, open_state(self, ids, phase))
+                open_state(self, ids, phase, result)
         return result
 
     @property

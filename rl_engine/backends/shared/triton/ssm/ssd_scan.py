@@ -57,10 +57,18 @@ def gram(V, Gram, T, K, H: tl.constexpr, Slots=None):
 
 
 @triton.jit
-def summary(V, Delta, A, G, Part, T, K, H: tl.constexpr, REVERSE: tl.constexpr):
+def summary(
+    V, Delta, A, G, Part, T, K, H: tl.constexpr, REVERSE: tl.constexpr, Slots=None, Boundary=None
+):
     # Suffix-weighted U^T B in forward, g^T (exp(a) C) in reverse.
     s = tl.program_id(0).to(tl.int64)
     start, n, h = locate(s, T, K, H)
+    if Slots is not None:
+        # The open prefix occupies one cache row with a fixed 128-token pitch.
+        tl.static_assert(not REVERSE)
+        slot = tl.load(Slots + s // H)
+        start = slot * 128
+        s = slot * H + h
     # Stream 16 contraction lanes per step to bound register use.
     p = tl.arange(0, 64)
     r = tl.program_id(1) * 64 + tl.arange(0, 64)
@@ -88,7 +96,13 @@ def summary(V, Delta, A, G, Part, T, K, H: tl.constexpr, REVERSE: tl.constexpr):
         contribution = tl.dot(
             tl.trans(u), v * weight[:, None], contribution, input_precision="ieee"
         )
-    tl.store(Part + s * 64 * 128 + p[:, None] * 128 + r[None, :], contribution)
+    dest = s * 64 * 128 + p[:, None] * 128 + r[None, :]
+    if Slots is not None:
+        # This tile owns its incoming and outgoing elements. Apply the same
+        # multiply then add as carry, without copying a whole cache batch.
+        weight = tl.exp(tl.load(A + s * 128 + n - 1))
+        contribution = tl.load(Boundary + dest) * weight + contribution
+    tl.store(Part + dest, contribution)
 
 
 @triton.jit
