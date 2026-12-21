@@ -44,6 +44,18 @@ def _source_info(kernel_base=None):
     }
 
 
+def _device_info():
+    """Read all GPU-specific fields from the same logical device as the workload."""
+    import torch
+
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    return {
+        "device": props.name,
+        "compute_capability": [props.major, props.minor],
+        "num_sms": props.multi_processor_count,
+    }
+
+
 def worker(backend):
     import torch
 
@@ -63,9 +75,7 @@ def worker(backend):
     for family in FAMILIES if backend == "sm90" else ("gemm",):
         cases.extend(qualify(family))
     return {
-        "device": torch.cuda.get_device_name(),
-        "compute_capability": list(torch.cuda.get_device_capability()),
-        "num_sms": torch.cuda.get_device_properties(0).multi_processor_count,
+        **_device_info(),
         "torch": str(torch.__version__),
         "cuda": torch.version.cuda,
         "driver": subprocess.check_output(
@@ -115,7 +125,16 @@ def report():
             )
             runs.append(json.loads(output.read_text()))
     result, lt = runs
-    if any(lt[key] != result[key] for key in ("device", "extension_sha256", "torch", "cuda")):
+    common = (
+        "device",
+        "compute_capability",
+        "num_sms",
+        "driver",
+        "extension_sha256",
+        "torch",
+        "cuda",
+    )
+    if any(lt[key] != result[key] for key in common):
         raise RuntimeError("GEMM workers used different devices, extensions or runtimes")
 
     # The LT backend configures process-global PyTorch BLAS preferences. Use the

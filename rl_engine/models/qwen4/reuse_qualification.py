@@ -15,9 +15,13 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from . import reuse_evidence
-from .reuse_evidence import EXPECTED_OUTPUT_DTYPES, Case, CaseKey, case_key, validate_case
+from .reuse_evidence import EXPECTED_OUTPUT_DTYPES, Case, CaseKey
 
 STATUSES = reuse_evidence.STATUSES
+case_key = reuse_evidence.case_key
+validate_case = reuse_evidence.validate_case
+_SM90_GEMM = "rlkernel.det_gemm.sm90.v1"
+_LT_GEMM = "rlkernel.det_gemm.cublaslt_nosplitk.v1"
 SEED = 92308
 H, V, INTERMEDIATE = 2048, 248320, 512
 BF16 = torch.bfloat16
@@ -671,9 +675,7 @@ class Audit:
         names = _launches(strict)
         if required_kernel and not any(required_kernel in name for name in names):
             raise RuntimeError(f"Missing {required_kernel} launch in {names}")
-        if op == "rlkernel.det_gemm.cublaslt_nosplitk.v1" and any(
-            "splitk" in name.lower() for name in names
-        ):
+        if op == _LT_GEMM and any("splitk" in name.lower() for name in names):
             raise RuntimeError(f"Unexpected split-K launch for {shape} {direction}: {names}")
         case["actual_kernel_launch"] = names
         strict_ms, strict_peak = _latency_and_peak(strict)
@@ -2092,7 +2094,7 @@ def expected_case_keys() -> set[CaseKey]:
             )
 
     # 5. gemm (506 sm90 + 504 cublaslt_nosplitk = 1010)
-    for op in ("rlkernel.det_gemm.sm90.v1", "rlkernel.det_gemm.cublaslt_nosplitk.v1"):
+    for op in (_SM90_GEMM, _LT_GEMM):
         for k, n in PROJECTIONS:
             for m in GEMM_ROWS:
                 for way in ("forward", "dX", "dW"):
@@ -2173,6 +2175,23 @@ def evaluate_release_gate(
     )
 
 
+def _expected_family_keys(family: str) -> set[CaseKey]:
+    """Select the worker's contract independently of the observations it returns."""
+    keys = {key for key in expected_case_keys() if key[0] == family}
+    if family != "gemm":
+        return keys
+
+    from rl_engine.backends.cuda.gemm.det_gemm import det_gemm_backend_id
+
+    backend = det_gemm_backend_id()
+    if backend == _LT_GEMM:
+        return {key for key in keys if key[1] == _LT_GEMM}
+    if backend == _SM90_GEMM:
+        # The SM90 worker also runs the direct linear control and the canonical probe.
+        return {key for key in keys if key[1] != _LT_GEMM}
+    raise RuntimeError(f"Unknown qualification backend: {backend}")
+
+
 def qualify(family: str) -> list[Case]:
     if (
         torch.version.hip is not None
@@ -2182,24 +2201,14 @@ def qualify(family: str) -> list[Case]:
         raise RuntimeError("QW4-08 requires a CUDA SM90 device")
     torch.manual_seed(SEED)
     audit = Audit(family)
+    expected = _expected_family_keys(family)
     RUNNERS[family](audit)
-    expected_counts = dict(
-        embedding=14,
-        lm_head=14,
-        logprob=49,
-        rmsnorm=122,
-        gemm=506 if audit.cases[0]["operator"] == "rlkernel.det_gemm.sm90.v1" else 504,
-        activation=16,
-        shared_expert=8,
-        route_plan=6,
-        stable_topk=7,
-        attention=4,
-    )
-    if len(audit.cases) != expected_counts[family]:
-        raise RuntimeError(f"{family}: incomplete matrix")
-    for case in audit.cases:
-        validate_case(case)
-    keys = {case_key(case) for case in audit.cases}
-    if not evaluate_release_gate(audit.cases, expected_keys=keys)["collection_complete"]:
-        raise RuntimeError(f"{family}: invalid qualification evidence or missing passing control")
+    gate = evaluate_release_gate(audit.cases, expected_keys=expected)
+    if not gate["collection_complete"]:
+        raise RuntimeError(
+            f"{family}: incomplete matrix or invalid evidence "
+            f"(missing={gate['missing_case_count']}, duplicate={gate['duplicate_case_count']}, "
+            f"unexpected={gate['unexpected_case_count']}, invalid={gate['invalid_case_count']}, "
+            f"first error={gate['invalid_cases'][:1]})"
+        )
     return audit.cases

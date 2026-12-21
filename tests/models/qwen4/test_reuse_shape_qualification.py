@@ -7,11 +7,13 @@ import subprocess
 import sys
 from collections import Counter
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
 
 from rl_engine.models.qwen4 import reuse_qualification as q
+from rl_engine.models.qwen4.spec import OFFICIAL_FINGERPRINT, VISION_PROFILE
 
 hopper = pytest.mark.skipif(
     torch.version.hip is not None
@@ -23,6 +25,16 @@ hopper = pytest.mark.skipif(
 
 def test_shape_catalog():
     g = q.GEOMETRY
+    for key in g.keys() & OFFICIAL_FINGERPRINT.keys():
+        assert g[key] == OFFICIAL_FINGERPRINT[key], key
+    for key in (
+        "hidden_size",
+        "num_heads",
+        "intermediate_size",
+        "out_hidden_size",
+        "spatial_merge_size",
+    ):
+        assert g["vision_" + key] == VISION_PROFILE[key], key
     assert g["qsa_q_gate_out_dim"] == 16 * 256 * 2 == 8192
     assert g["qsa_q_gate_kv_out_dim"] == (2 * 16 + 2 * 2) * 256 == 9216
     assert g["qsa_q_gate_kv_idx_out_dim"] == 9216 + (4 + 1) * 128 == 9856
@@ -33,7 +45,11 @@ def test_shape_catalog():
     assert g["hc_down_inject_pad_size"] == (-(256 + 4)) % 16 == 12
     assert g["hc_down_inject_padded_out_dim"] == 256 + 4 + 12 == 272
     assert g["ple_kv_out_dim"] == g["hc_hidden_size"] + g["hidden_size"] == 10240
-    assert g["vision_merged_hidden_size"] == g["vision_hidden_size"] * 4 == 4608
+    assert (
+        g["vision_merged_hidden_size"]
+        == g["vision_hidden_size"] * g["vision_spatial_merge_size"] ** 2
+        == 4608
+    )
     assert len(set(q.PROJECTIONS)) == 24
     assert (256, 2048) not in set(q.PROJECTIONS)
     assert {
@@ -681,6 +697,35 @@ def test_bad_report_shape_fails_closed(hopper_report):
         result = q.evaluate_release_gate([malformed], expected_keys={q.case_key(case)})
         assert not result["collection_complete"] and not result["all_entries_releasable"]
         assert result["invalid_cases"][0]["index"] == 0
+
+
+def test_benchmark_describes_current_device(monkeypatch):
+    from benchmarks.models.qwen4 import benchmark_reuse_qualification as bench
+
+    def properties(index):
+        assert index == 3
+        return SimpleNamespace(name="test device", major=9, minor=0, multi_processor_count=114)
+
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 3)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", properties)
+    assert bench._device_info() == {
+        "device": "test device",
+        "compute_capability": [9, 0],
+        "num_sms": 114,
+    }
+
+
+def test_qualification_rejects_same_count_shape_substitution(monkeypatch, hopper_report):
+    cases = [copy.deepcopy(c) for c in hopper_report["cases"] if c["family"] == "activation"]
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (9, 0))
+    monkeypatch.setattr(torch, "manual_seed", lambda seed: None)
+    monkeypatch.setitem(q.RUNNERS, "activation", lambda audit: audit.cases.extend(cases))
+    assert q.qualify("activation") == cases
+    cases[0]["shape"]["D"] += 1
+    with pytest.raises(RuntimeError, match="activation: incomplete matrix"):
+        q.qualify("activation")
 
 
 def test_source_provenance_and_compressed_output(tmp_path, monkeypatch):

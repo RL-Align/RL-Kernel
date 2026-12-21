@@ -151,6 +151,10 @@ finite error metrics, per-profile thresholds, byte comparisons, required control
 information. Every rejection needs the expected error and a unique, successful control with
 the prescribed shape. Invalid entries are listed in `release_gate.invalid_cases` by case index.
 
+Each family checks its observations against the expected operator, profile, direction
+and shape for that worker. A different shape cannot replace a missing case even when the
+total count matches. The SM90 worker also runs the direct and canonical GEMM controls.
+
 A successful benchmark exit means collection is complete. Before using a particular entry,
 check `releasable` and, for multi-shape GEMM, `releasable_shapes` and `blocked_shapes`.
 Use `all_entries_releasable` only when every profile must pass.
@@ -294,6 +298,9 @@ the full 40-character Git SHA recorded when building the extension, if known.
 When omitted, `kernel_base` is null. The benchmark records `source_revision` and
 `source_dirty` separately, leaving both null when Git metadata is unavailable.
 
-The benchmark starts a fresh process per GEMM backend. The cuBLASLt worker sets
+The benchmark starts a fresh process per GEMM backend. Each worker reads the name,
+compute capability and SM count from its current CUDA device. The parent checks that
+both workers used matching device properties, driver, runtime and extension.
+The cuBLASLt worker sets
 `RL_KERNEL_DET_GEMM_BACKEND=cublaslt_nosplitk`, `CUBLAS_WORKSPACE_CONFIG=:16:8` and
 `CUBLASLT_WORKSPACE_SIZE=1` before importing PyTorch.
