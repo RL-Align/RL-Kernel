@@ -32,11 +32,13 @@ from __future__ import annotations
 import argparse
 import json
 import platform
+import statistics
 import time
 from pathlib import Path
 
 import torch
 import torch.nn.functional as F
+from torch.nn.attention import SDPBackend
 
 from rl_engine.ops.attention.k31_dsa_sparse_fwd import (
     dsa_sparse_attention_fwd,
@@ -112,22 +114,40 @@ def permuted_ids(idx, seed: int):
     return torch.gather(idx, 1, perm)
 
 
-def native(q, k, v, idx):
-    """Eager gather + BF16 SDPA with a padding mask (no strict ordering)."""
+def sdpa_inputs(q, k, v, idx):
+    """Eagerly gathered SDPA inputs ``(query, key, value, padding mask)``."""
     heads = q.shape[1]
     safe = idx.clamp(min=0).long()
     gk = k[safe].expand(-1, -1, heads, -1) if k.shape[1] == 1 else k[safe]  # [T, K, H, D]
     gv = v[safe].expand(-1, -1, heads, -1) if v.shape[1] == 1 else v[safe]
     mask = (idx >= 0)[:, None, None, :]  # [T, 1, 1, K]
-    o = F.scaled_dot_product_attention(
-        q.unsqueeze(2), gk.transpose(1, 2), gv.transpose(1, 2), attn_mask=mask, scale=SCALE
-    )
+    return q.unsqueeze(2), gk.transpose(1, 2), gv.transpose(1, 2), mask
+
+
+def native(q, k, v, idx):
+    """Eager gather + BF16 SDPA with a padding mask (no strict ordering)."""
+    qs, gk, gv, mask = sdpa_inputs(q, k, v, idx)
+    o = F.scaled_dot_product_attention(qs, gk, gv, attn_mask=mask, scale=SCALE)
     return o.squeeze(2).float(), None
+
+
+def native_backend(q, k, v, idx) -> str:
+    """Name of the SDPA backend PyTorch dispatches these inputs to."""
+    qs, gk, gv, mask = sdpa_inputs(q, k, v, idx)
+    choice = int(torch._fused_sdp_choice(qs, gk, gv, attn_mask=mask, scale=SCALE))
+    return next(n for n, b in SDPBackend.__members__.items() if int(b) == choice)
+
+
+def bits_equal(x, y) -> bool:
+    """Raw FP32 bits, so ``-0.0`` and ``+0.0`` differ."""
+    return x.shape == y.shape and torch.equal(
+        x.contiguous().view(torch.int32), y.contiguous().view(torch.int32)
+    )
 
 
 def same(a, b) -> bool:
     return all(
-        (x is None and y is None) or (x is not None and y is not None and torch.equal(x, y))
+        (x is None and y is None) or (x is not None and y is not None and bits_equal(x, y))
         for x, y in zip(a, b)
     )
 
@@ -173,15 +193,23 @@ def max_err(out, ref) -> float:
     return float((out[0].double() - ref[0]).abs().max())
 
 
-def timeit(fn, *args, iters=20) -> float:
+def timeit(fn, *args, iters=20) -> list[float]:
+    """Wall time in ms of each of ``iters`` synchronized calls after three warm-up calls."""
     for _ in range(3):
         fn(*args)
-    torch.cuda.synchronize()
-    t0 = time.perf_counter()
+    samples = []
     for _ in range(iters):
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
         fn(*args)
-    torch.cuda.synchronize()
-    return (time.perf_counter() - t0) / iters * 1e3
+        torch.cuda.synchronize()
+        samples.append((time.perf_counter() - t0) * 1e3)
+    return samples
+
+
+def timing(name: str, fn, *args) -> dict:
+    samples = timeit(fn, *args)
+    return {f"{name}_ms": statistics.median(samples), f"{name}_samples_ms": samples}
 
 
 def part_a(layout: str, history: int) -> dict:
@@ -210,7 +238,8 @@ def part_a(layout: str, history: int) -> dict:
             **invariance(native, q, k, v, idx),
             "decode_equals_prefill": decode_equals_prefill(native, q, k, v, idx),
             "max_abs_err_vs_fp64": max_err(nat, fp64),
-            "bitwise_vs_strict": torch.equal(nat[0], out[0]),
+            "bitwise_vs_strict": bits_equal(nat[0], out[0]),
+            "sdpa_backend": native_backend(q, k, v, idx),
         },
     }
 
@@ -222,8 +251,9 @@ def part_b(layout: str, history: int, tokens) -> list[dict]:
         res.append(
             {
                 "tokens": t_len,
-                "strict_ms": timeit(strict, q, k, v, idx),
-                "native_ms": timeit(native, q, k, v, idx),
+                **timing("strict", strict, q, k, v, idx),
+                **timing("native", native, q, k, v, idx),
+                "native_backend": native_backend(q, k, v, idx),
             }
         )
     return res
@@ -243,11 +273,12 @@ def part_c(layout: str, history: int, tokens, lengths) -> list[dict]:
             row = {
                 "tokens": t_len,
                 "valid": n,
-                "strict_ms": timeit(strict, q, k, v, short),
-                "native_ms": timeit(native, q, k, v, short),
+                **timing("strict", strict, q, k, v, short),
+                **timing("native", native, q, k, v, short),
+                "native_backend": native_backend(q, k, v, short),
             }
             if cache is not None:
-                row["strict_paged_ms"] = timeit(strict_paged, q, cache, bt, short)
+                row.update(timing("strict_paged", strict_paged, q, cache, bt, short))
                 row["paged_bitwise"] = same(
                     strict(q, k, v, short), strict_paged(q, cache, bt, short)
                 )
@@ -301,11 +332,18 @@ def main() -> None:
             for name, val in checks.items():
                 shown = f"{val:.3e}" if isinstance(val, float) else str(val)
                 lines.append(f"| {layout} | {stack} | {name} | {shown} |")
-    lines += ["", "| layout | tokens | strict ms | native ms |", "| --- | --- | --- | --- |"]
+    lines += [
+        "",
+        "Median of 20 calls; ``results.json`` has every sample.",
+        "",
+        "| layout | tokens | strict ms | native ms | native backend |",
+        "| --- | --- | --- | --- | --- |",
+    ]
     for layout, rows_ in result["perf"].items():
         for r in rows_:
             lines.append(
-                f"| {layout} | {r['tokens']} | {r['strict_ms']:.3f} | {r['native_ms']:.3f} |"
+                f"| {layout} | {r['tokens']} | {r['strict_ms']:.3f} | {r['native_ms']:.3f} | "
+                f"{r['native_backend']} |"
             )
     lines += [
         "",

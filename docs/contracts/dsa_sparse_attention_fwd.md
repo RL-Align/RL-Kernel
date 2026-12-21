@@ -143,7 +143,7 @@ and the ids are changed in place, including a change in the number of valid ids 
 | `paged_latent_view(kv_cache)` | Flat zero-copy view of a paged cache, and its block size |
 | `sparse_attention_workspace(tokens, heads, kv_heads, topk, dv, device)` | Preallocated workspace (CUDA graphs) |
 | `rl_engine.reference.attention.dsa_sparse_attention.dsa_sparse_attention_golden` | Gather-form PyTorch golden |
-| `dsa_sparse_attention_masked_reference` | Dense scores, a key mask and one-hot slot moves; never indexes with the ids; bitwise equal to the golden |
+| `dsa_sparse_attention_masked_reference` | Dense scores, a key mask and one-hot slot moves; never indexes with the ids; bitwise equal to the golden when no id repeats within a row |
 | `dsa_sparse_attention_dense_fp64` | Textbook FP64 masked softmax over the whole key table (tolerance only) |
 | `rl_engine._C.k31_dsa_sparse_fwd(q, k, v, idx_int32, scale, block_table, token_req, block_size, workspace, out_o, out_lse)` | CUDA entry point (also built standalone by JIT) |
 | `rl_engine._C.k31_dsa_sparse_fwd_workspace_bytes(T, H, Hkv, K, Dv)` | Workspace size on the current device |

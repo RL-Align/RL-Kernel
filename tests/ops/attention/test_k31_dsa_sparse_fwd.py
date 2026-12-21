@@ -2,7 +2,7 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 """Kimi-K3.1 strict DSA sparse attention forward (RFC #924 item 17).
 
-Two orthogonal properties, both asserted bit for bit (``torch.equal`` on FP32 outputs):
+Two orthogonal properties, both asserted bit for bit (raw bits of the FP32 outputs):
 
 * correctness: the gather golden equals the explicit one-hot masked reference (which never
   indexes with the top-k ids), and the CUDA kernel equals the golden evaluated on the GPU;
@@ -85,7 +85,11 @@ def _stable_topk_ids(scores: torch.Tensor, ends: torch.Tensor, k_sel: int) -> to
 
 
 def _bits_equal(a: torch.Tensor, b: torch.Tensor) -> bool:
-    return a.dtype == b.dtype and a.shape == b.shape and torch.equal(a.view(-1), b.view(-1))
+    """Raw-bit comparison: unlike ``torch.equal`` alone, ``-0.0`` and ``+0.0`` differ."""
+    if a.dtype != b.dtype or a.shape != b.shape:
+        return False
+    raw = {2: torch.int16, 4: torch.int32, 8: torch.int64}[a.element_size()]
+    return torch.equal(a.contiguous().view(raw), b.contiguous().view(raw))
 
 
 def _assert_same(a, b):
@@ -116,6 +120,19 @@ class TestGoldenVsMaskedReference:
         idx = _random_ids(t_len, s_kv, k_sel, 3, n_valid=[48, 30, 1, 47, 17, 0])
         out = _golden(q, k, v, idx)
         _assert_same(out, dsa_sparse_attention_masked_reference(q, k, v, idx, scale=SCALE))
+
+    @pytest.mark.parametrize("hkv,dq,dv", LAYOUTS)
+    def test_zero_slots_give_the_empty_row(self, hkv, dq, dv):
+        q = _queries(3, 4, dq, torch.bfloat16, 1)
+        k, v = _tables(16, hkv, dq, dv, torch.bfloat16, 2)
+        idx = torch.empty((3, 0), dtype=torch.int32)
+        out = _golden(q, k, v, idx)
+        assert out[0].shape == (3, 4, dv) and not out[0].any()
+        assert out[1].shape == (3, 4) and torch.isneginf(out[1]).all()
+        _assert_same(out, dsa_sparse_attention_masked_reference(q, k, v, idx, scale=SCALE))
+
+    def test_bit_comparison_separates_signed_zeros(self):
+        assert not _bits_equal(torch.tensor([0.0]), torch.tensor([-0.0]))
 
     @pytest.mark.parametrize("hkv,dq,dv", LAYOUTS)
     def test_close_to_fp64_dense_masked_softmax(self, hkv, dq, dv):

@@ -207,6 +207,10 @@ def _expand_heads(x: Tensor, heads: int) -> Tensor:
 
 def _softmax_tail(s: Tensor, gv: Tensor, valid: Tensor, width: Tensor) -> tuple[Tensor, Tensor]:
     """Steps 2-5 on canonical-slot scores ``s [T, K, H]`` and values ``gv [T, K, H, Dv]``."""
+    if s.shape[1] == 0:  # no slot at all: every row is the empty row
+        return gv.new_zeros((s.shape[0], *gv.shape[2:])), s.new_full(
+            (s.shape[0], s.shape[2]), -math.inf
+        )
     vh = valid.unsqueeze(-1)  # [T, K, 1]
     s = s.masked_fill(~vh, -math.inf)
     m = s.amax(1)  # [T, H]
@@ -258,11 +262,24 @@ def dsa_sparse_attention_golden(
     """Gather-form golden: ``(o FP32 [T, H, Dv], lse FP32 [T, H])``.
 
     Canonicalizes ``idx`` (step 0), then runs :func:`dsa_sparse_attention_golden_canonical`.
-    Ids outside ``[0, S)`` are padding.
+    Ids outside ``[0, S)`` are padding. Valid ids must be distinct within a row, as the
+    operator requires: a repeated id is counted once per slot here, but once per key in
+    :func:`dsa_sparse_attention_masked_reference`.
     """
     _check(q, k, v, idx)
     canon, _ = canonicalize_ids(idx, k.shape[0])
     return dsa_sparse_attention_golden_canonical(q, k, v, canon, scale=scale, chunk=chunk)
+
+
+def _one_hot_move(equation: str, onehot: Tensor, x: Tensor) -> Tensor:
+    """Exact one-hot contraction of FP32 ``x``: at most one nonzero term per output.
+
+    The exact zeros of the other terms would turn a ``-0.0`` into ``+0.0``, so magnitude and
+    sign bit move separately.
+    """
+    magnitude = torch.einsum(equation, onehot, x.abs().double())
+    negative = torch.einsum(equation, onehot, torch.signbit(x).double()) > 0
+    return torch.where(negative, -magnitude, magnitude).float()
 
 
 def dsa_sparse_attention_masked_reference(
@@ -291,8 +308,8 @@ def dsa_sparse_attention_masked_reference(
     # One-hot FP64 contractions: every output is 1 * x plus exact zeros, so it equals x
     # exactly in any summation order (FP64 also keeps TF32 out of the matmul).
     onehot = sel.double()
-    s = torch.einsum("tks,tsh->tkh", onehot, s_full.double()).float()  # [T, K, H]
-    gv = torch.einsum("tks,shd->tkhd", onehot, vf.double()).float()  # [T, K, H, Dv]
+    s = _one_hot_move("tks,tsh->tkh", onehot, s_full)  # [T, K, H]
+    gv = _one_hot_move("tks,shd->tkhd", onehot, vf)  # [T, K, H, Dv]
     valid = sel.any(-1)
     return _softmax_tail(s, gv, valid, slot_tree_width(keep.sum(-1)))
 
