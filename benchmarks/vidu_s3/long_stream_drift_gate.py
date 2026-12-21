@@ -13,7 +13,8 @@ compared with the rollout:
   chunk whose bytes differ (strict expectation: none);
 * ``strict`` arm: FA4 joint attention in the rollout, FA4 Self-Replay in the
   replay; ``golden`` arm: the eager golden in both. Both must be bitwise equal;
-* report-only arms (must *differ*, to show the metric is sensitive): replay
+* sensitivity arms (must *differ*, or the metric could not see a drift; the gate
+  fails if one is equal, see ``report_only_all_differ``): replay
   with another fp32 summation order, with a cache window one chunk shorter, and
   (strict only) replay on the eager golden attention instead of FA4;
 * cache rebuild checks (Pro: caption / reference lookups per chunk; both
@@ -34,6 +35,7 @@ os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 import argparse  # noqa: E402
 import hashlib  # noqa: E402
 import json  # noqa: E402
+import pathlib  # noqa: E402
 import platform  # noqa: E402
 import time  # noqa: E402
 from dataclasses import replace  # noqa: E402
@@ -299,13 +301,14 @@ def main() -> None:
             if cuda:
                 torch.cuda.empty_cache()
     report["seconds"] = round(time.time() - t0, 1)
-    report["pass"] = all(f["pass"] for f in report["fixtures"])
     report["report_only_all_differ"] = all(
         a["report_only_all_differ"] for f in report["fixtures"] for a in f["arms"].values()
     )
+    report["pass"] = report["report_only_all_differ"] and all(f["pass"] for f in report["fixtures"])
     report["digest"] = hashlib.sha256(
         "".join(f["digest"] for f in report["fixtures"]).encode()
     ).hexdigest()
+    pathlib.Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(report, f, indent=2, sort_keys=True)
     print(
