@@ -1,0 +1,6 @@
+{
+  "arm": "rlkernel",
+  "elapsed_seconds": 696.008380651474,
+  "returncode": 0,
+  "source": "handoff/h100-areal-rerun-results-20261129 runs/Y2-async-rlk-round1/run/rlkernel (trimmed: timing, token and consistency keys only)"
+}

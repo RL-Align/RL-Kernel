@@ -11,6 +11,7 @@ the Attention and FFN hooks.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from threading import Lock
 from typing import Literal
 
@@ -25,6 +26,8 @@ _LOCK = Lock()
 def set_active_integration(
     framework: FrameworkName,
     integration: FrameworkOperatorIntegration,
+    *,
+    before_publish: Callable[[], None] | None = None,
 ) -> None:
     if integration.framework != framework:
         raise ValueError(
@@ -34,6 +37,8 @@ def set_active_integration(
         existing = _ACTIVE.get(framework)
         if existing is not None and existing is not integration:
             raise RuntimeError(f"{framework} integration is already installed in this process")
+        if before_publish is not None:
+            before_publish()
         _ACTIVE[framework] = integration
 
 

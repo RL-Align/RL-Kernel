@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: Apache-2.0
+# Layout and engine settings of the RFC #872 training-outcome runs (task 17), the same for
+# every arm. Training settings (steps, sampling, batch, optimizer, staleness, eval cadence)
+# come from the task 16 protocol, configs/integrations/orchestrators/areal/protocol_v0.yaml,
+# through run_arm. Fields map onto RunSpec in
+# rl_engine/integrations/orchestrators/areal/experiments/outcome/spec.py.
+schema_version: 1
+baseline_id: areal-baseline-v0
+layout:
+  # 2 x 4 H100: Megatron TP4 on node-a, vLLM TP4 on node-b (round-1 re-run layout).
+  n_nodes: 2
+  n_gpus_per_node: 4
+  train_tp: 4
+  train_cp: 1
+  rollout_tp: 4
+  rollout_dp: 1
+  scheduler: ray
+rollout:
+  # FULL_DECODE_ONLY CUDA graphs at every batch size up to max_num_seqs, no torch.compile:
+  # the round-1 "fused native" setting (protocol hardware.cuda_graph_mode), every arm.
+  vllm_execution: graph
+  max_num_seqs: 128
+batch:
+  max_tokens_per_mb: 16384
+  lm_head_chunk_size: 4096
+config_overrides: {}
