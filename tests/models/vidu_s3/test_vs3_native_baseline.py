@@ -151,3 +151,43 @@ def test_summarize_run_has_no_digest_or_path(tmp_path):
     assert rep["latency"]["backbone"]["steady"]["count"] == 3
     assert rep["realtime"]["backbone_keeps_up"] is True
     assert rep["finite"] is True and rep["env"]["attention_path"].startswith("sageattn")
+
+
+def test_two_empty_ledgers_are_not_a_pass():
+    cmp = nb.compare_ledgers([], [])
+    assert cmp["compared"] == 0 and cmp["bitwise_equal"] is False
+
+
+def _write_rep(run, rep, entries):
+    private = run / f"rep{rep}" / "private"
+    private.mkdir(parents=True)
+    for r in range(nb.WORLD):
+        (private / f"ledger-rank{r}.json").write_text(json.dumps({"entries": entries}))
+
+
+def test_every_repeat_is_compared_with_the_first(tmp_path):
+    good, bad = _ledger(), _ledger(tweak=(1, "backbone_latent"))
+    for i, entries in enumerate((good, bad, good)):  # only the middle repeat drifts
+        _write_rep(tmp_path, i, entries)
+    cmp = nb.compare_repeats(tmp_path, 3)
+    assert cmp["bitwise_equal"] is False
+    assert cmp["equal_to_rep0"] == {"rep1": False, "rep2": True}
+    assert cmp["detail_of_repeat"] == 1 and cmp["per_rank"][0]["first_drift"]["chunk"] == 1
+    _write_rep(tmp_path / "ok", 0, good)
+    _write_rep(tmp_path / "ok", 1, good)
+    assert nb.compare_repeats(tmp_path / "ok", 2)["bitwise_equal"] is True
+    with pytest.raises(ValueError):
+        nb.compare_repeats(tmp_path, 1)
+
+
+def test_seed_is_read_from_the_spawned_command():
+    cmd = ["python", "-m", "torch.distributed.run", "--task", "avatar", "--seed", "42"]
+    assert nb.spawned_seed(cmd) == 42
+    assert nb.spawned_seed([*cmd[:-1], "7"]) == 7
+    assert nb.spawned_seed(cmd[:-2]) is None  # unknown is recorded as unknown, not as 42
+
+
+def test_flag_reads_both_spellings():
+    assert nb._flag(["avatar", "--seed", "7"], "--seed", 42) == "7"
+    assert nb._flag(["avatar", "--seed=7"], "--seed", 42) == "7"
+    assert nb._flag(["avatar"], "--seed", 42) == 42

@@ -13,10 +13,11 @@ writes one public report:
 
 Gated: both arms repeat bitwise; every rank issued RL-Kernel attention calls; the two arms ran
 the same sequence of engine calls; all values finite; the largest attention distance to the
-native kernel stays under ``--max-rel-l2``. Reported, not gated: per-chunk latency, throughput
-(seconds of video per second of backbone time), the first ledger entry at which the arms differ,
-and the per-engine-call distance series. Reward curves are not produced: reward models stay
-outside RL-Kernel (row 43).
+native kernel stays under ``--max-rel-l2`` (0.05 fits a BF16 native kernel; a looser bound needs
+``--max-rel-l2-reason``, and the report carries both). Reported, not gated: per-chunk latency,
+throughput (seconds of video per second of backbone time), the first ledger entry at which the
+arms differ, and the per-engine-call distance series. Reward curves are not produced: reward
+models stay outside RL-Kernel (row 43).
 
 Usage (stdlib only; run it with any Python, the recorder picks the engine's interpreter)::
 
@@ -35,6 +36,7 @@ from typing import Any
 
 HERE = Path(__file__).resolve()
 RECORDER = HERE.parent / "native_baseline.py"
+DEFAULT_MAX_REL_L2 = 0.05
 
 
 def run_recorder(
@@ -93,6 +95,7 @@ def build_report(
     repeats: dict[str, bool],
     first_divergence: dict[str, Any] | None,
     max_rel_l2: float,
+    bound_reason: str | None = None,
 ) -> dict[str, Any]:
     n, r = native[0], rlk[0]
     checks: list[dict[str, Any]] = []
@@ -138,7 +141,15 @@ def build_report(
         "env": {k: n["env"][k] for k in ("torch", "gpu", "capability", "attention_path")},
         "rlkernel_arm": {
             "patched": r["arm"]["patched"],
-            "attention": "rl_engine golden, fp32 math",
+            "attention": "rl_engine golden, fp32 math, eager (a reference, not a speed arm)",
+            "tf32_matmul": r["env"].get("tf32_matmul"),
+        },
+        "attention_distance_bound": {
+            "value": max_rel_l2,
+            "default": DEFAULT_MAX_REL_L2,
+            "is_default": max_rel_l2 == DEFAULT_MAX_REL_L2,
+            "reason": bound_reason,
+            "native_attention_path": n["env"]["attention_path"],
         },
         "latency_steady_seconds": lat,
         "throughput": {"native": throughput(n), "rlkernel": throughput(r)},
@@ -151,17 +162,20 @@ def build_report(
     }
 
 
-def main() -> int:
+def parse_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     ap.add_argument("--upstream", required=True)
     ap.add_argument("--model-root", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--repeat", type=int, default=2)
-    ap.add_argument("--max-rel-l2", type=float, default=0.05)
+    ap.add_argument("--repeat", type=int, default=2, help="runs per arm, at least 2")
+    ap.add_argument("--max-rel-l2", type=float, default=DEFAULT_MAX_REL_L2)
+    ap.add_argument(
+        "--max-rel-l2-reason",
+        help="why the bound is looser than the default, e.g. the native kernel is SageAttention",
+    )
     ap.add_argument("--reuse", action="store_true", help="skip runs whose reports already exist")
-    argv = sys.argv[1:]
     cli: list[str] = []
     if "--" in argv:
         i = argv.index("--")
@@ -169,6 +183,15 @@ def main() -> int:
     args = ap.parse_args(argv)
     if not cli:
         ap.error("pass the released CLI arguments after --")
+    if args.repeat < 2:
+        ap.error("--repeat must be at least 2: the gate checks that both arms repeat bitwise")
+    if args.max_rel_l2 > DEFAULT_MAX_REL_L2 and not args.max_rel_l2_reason:
+        ap.error(f"a bound looser than {DEFAULT_MAX_REL_L2} needs --max-rel-l2-reason")
+    return args, cli
+
+
+def main() -> int:
+    args, cli = parse_args(sys.argv[1:])
     nat = run_recorder(args, "native", [], cli, args.repeat)
     rlk = run_recorder(args, "rlkernel", ["--arm", "rlkernel"], cli, args.repeat)
     shd = run_recorder(args, "rlkernel-shadow", ["--arm", "rlkernel", "--shadow"], cli, 1)
@@ -203,6 +226,7 @@ def main() -> int:
         repeats,
         first,
         args.max_rel_l2,
+        args.max_rel_l2_reason,
     )
     (Path(args.out) / "e2e_report.json").write_text(json.dumps(report, indent=1) + "\n")
     for c in report["checks"]:
