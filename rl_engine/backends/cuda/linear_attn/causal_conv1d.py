@@ -35,7 +35,12 @@ def prepare_packed_arguments(
     if x.ndim != 2 or weight.ndim != 2 or state.ndim != 3:
         raise ValueError("expected x [T, C], weight [C, W] and state [slots, C, W-1]")
     channels, width = weight.shape
-    if x.shape[1] != channels or state.shape[1:] != (channels, width - 1) or width < 2:
+    if (
+        x.shape[1] != channels
+        or state.shape[1:] != (channels, width - 1)
+        or width < 2
+        or not channels
+    ):
         raise ValueError("x, weight and state disagree on channels or width")
     for name, tensor in (("x", x), ("weight", weight), ("state", state)):
         if tensor.dtype not in (torch.float32, torch.bfloat16, torch.float16):

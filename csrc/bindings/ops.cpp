@@ -513,6 +513,9 @@ static int64_t gdn_check_packing(const torch::Tensor& cu_seqlens, const torch::T
   if (slots.size(0) > 0) {
     TORCH_CHECK(slots.min().item<int64_t>() >= 0 && slots.max().item<int64_t>() < bank,
                 "slots must be inside the state bank");
+    // two sequences on one slot would race on its new state
+    const auto unique = std::get<0>(at::_unique(slots, /*sorted=*/false));
+    TORCH_CHECK(unique.size(0) == slots.size(0), "slots must be unique");
   }
   return max_len;
 }
@@ -684,7 +687,7 @@ std::vector<torch::Tensor> gdn_recurrence_token_serial(
   }
   TORCH_CHECK(q.dim() == 3 && q.size(1) > 0 && q.sizes() == k.sizes() && q.scalar_type() == torch::kFloat32 &&
               k.scalar_type() == torch::kFloat32, "q and k must be FP32 [T, H, K]");
-  TORCH_CHECK(v.dim() == 3 && v.size(0) == q.size(0) && v.size(1) % q.size(1) == 0 &&
+  TORCH_CHECK(v.dim() == 3 && v.size(0) == q.size(0) && v.size(1) > 0 && v.size(1) % q.size(1) == 0 &&
               v.size(2) == q.size(2), "v must be [T, HV, V] with V == K and HV a multiple of H");
   TORCH_CHECK(g.sizes() == beta.sizes() && g.dim() == 2 && g.size(0) == v.size(0) &&
               g.size(1) == v.size(1) && g.scalar_type() == torch::kFloat32 &&
@@ -696,6 +699,7 @@ std::vector<torch::Tensor> gdn_recurrence_token_serial(
   TORCH_CHECK(cu_seqlens.scalar_type() == torch::kInt32 && cu_seqlens.dim() == 1 &&
               slots.scalar_type() == torch::kInt64 && slots.dim() == 1 &&
               slots.size(0) + 1 == cu_seqlens.size(0), "cu_seqlens int32 [N + 1], slots int64 [N]");
+  TORCH_CHECK(q.size(0) == 0 || slots.size(0) > 0, "tokens need at least one sequence");
   auto out = torch::empty(v.sizes(), v.options().dtype(out_fp32 ? torch::kFloat32 : v.scalar_type()));
   auto new_state = state.clone();
   torch::Tensor ckpt = torch::empty({0}, state.options());
@@ -791,7 +795,7 @@ std::vector<torch::Tensor> causal_conv1d_packed_forward(
                         std::make_pair(cu_seqlens, "cu_seqlens"), std::make_pair(slots, "slots")}) {
     TORCH_CHECK(t.first.device() == x.device(), t.second, " must be on the device of x");
   }
-  TORCH_CHECK(x.dim() == 2, "x must be 2D [T, C]");
+  TORCH_CHECK(x.dim() == 2 && x.size(1) > 0, "x must be 2D [T, C] with C > 0");
   TORCH_CHECK(weight.dim() == 2 && weight.size(0) == x.size(1), "weight must be [C, W]");
   TORCH_CHECK(state.dim() == 3 && state.size(1) == x.size(1) && state.size(2) == weight.size(1) - 1,
               "state must be [slots, C, W-1]");
@@ -800,6 +804,7 @@ std::vector<torch::Tensor> causal_conv1d_packed_forward(
   TORCH_CHECK(slots.dim() == 1 && slots.scalar_type() == torch::kInt64 &&
               slots.size(0) + 1 == cu_seqlens.size(0),
               "slots must be a 1D int64 CUDA tensor with one entry per sequence");
+  TORCH_CHECK(x.size(0) == 0 || slots.size(0) > 0, "tokens need at least one sequence");
   TORCH_CHECK(x.is_contiguous() && weight.is_contiguous() && state.is_contiguous(),
               "x, weight and state must be contiguous");
   if (bias.has_value()) {
@@ -807,6 +812,7 @@ std::vector<torch::Tensor> causal_conv1d_packed_forward(
     TORCH_CHECK(bias->is_contiguous() && bias->dim() == 1 && bias->size(0) == x.size(1) &&
                 bias->scalar_type() == weight.scalar_type(),
                 "bias must be [C] with the weight dtype");
+    TORCH_CHECK(bias->device() == x.device(), "bias must be on the device of x");
   }
   const auto promoted = at::promote_types(state.scalar_type(), weight.scalar_type());
   int64_t product_round = 0;

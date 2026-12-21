@@ -120,14 +120,13 @@ def test_cuda_bits_equal_the_executable_spec(dtype, param_dtype):
         assert x.dtype == torch.float32 and _same(x, y), name
 
 
-def test_unnormalized_path_scales_q_only():
-    reason = _family_skip("cuda")
-    if reason:
-        pytest.skip(reason)
+def test_unnormalized_path_scales_q_only(family):
     args = _inputs(33)
-    got = _op("cuda", *args, use_qk_l2norm=False)
+    got = _op(family, *args, use_qk_l2norm=False)
     want = _spec(*args, normalize=False)
-    assert all(_same(x, y) for x, y in zip(got, want, strict=True))
+    # q and k are products only, bit for bit in both ports; Triton's exp differs in g and beta
+    compared = 4 if family == "cuda" else 2
+    assert all(_same(x, y) for x, y in zip(got[:compared], want[:compared], strict=True))
 
 
 def test_extreme_gate_inputs_follow_the_pinned_softplus_branch():
@@ -234,7 +233,7 @@ def test_difference_from_the_cpu_reference_is_reported():
     err = ((k - ref_k).abs() / ref_k.abs().clamp_min(1e-30)).max().item()
     print(f"[gates-l2-vs-cpu-reference] k elements_differing={differ:.4f} max_rel={err:.2e}")
     xs = a.float() + dt.float()
-    ref_g = (-torch.exp(A)) * _softplus(xs.cpu()).to(DEV)
+    ref_g = ((-torch.exp(A.cpu())) * _softplus(xs.cpu())).to(DEV)
     differ_g = (_bits(g) != _bits(ref_g)).float().mean().item()
     print(f"[gates-g-vs-cpu-reference] elements_differing={differ_g:.4f}")
     x = torch.tensor([-20.0], device=DEV)
@@ -276,3 +275,22 @@ def test_strided_parameter_vectors_give_the_same_bits(family):
     assert not strided[0].is_contiguous()
     got = _op(family, qkv, a, b, *strided)
     assert all(_same(x, y) for x, y in zip(want, got))
+
+
+def test_a_nan_gate_input_stays_nan(family):
+    qkv, a, b, A, dt = _inputs(4)
+    a[1] = float("nan")
+    g = _op(family, qkv, a, b, A, dt)[2]
+    assert torch.isnan(g[1]).all() and torch.isfinite(g[0]).all()
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
+def test_triton_runs_on_the_device_of_its_inputs():
+    reason = _family_skip("triton")
+    if reason:
+        pytest.skip(reason)
+    args = _inputs(8)
+    want = _op("triton", *args)
+    assert torch.cuda.current_device() == 0
+    got = _op("triton", *(t.to("cuda:1") for t in args))
+    assert all(_same(x.cpu(), y.cpu()) for x, y in zip(got, want, strict=True))

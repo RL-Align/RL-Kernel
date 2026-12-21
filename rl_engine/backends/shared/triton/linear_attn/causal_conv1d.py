@@ -150,24 +150,25 @@ def causal_conv1d_packed_triton(
     new_state = state.clone()
     block = 256
     grid_c = triton.cdiv(dim, block)
-    if tokens:
-        _conv_fwd_kernel[(tokens, grid_c)](
-            x,
-            weight,
-            bias if bias is not None else weight,
-            state,
-            out,
-            token_start,
-            token_slot,
-            dim,
-            WIDTH=width,
-            HAS_BIAS=bias is not None,
-            SILU=activation is not None,
-            PRODUCT=product,
-            BLOCK=block,
-        )
-    if slots64.numel():
-        _conv_state_kernel[(slots64.numel(), grid_c)](
-            x, state, new_state, cu32, slots64, dim, WIDTH=width, BLOCK=block
-        )
+    with torch.get_device_module(x.device).device(x.device):  # not the caller's GPU
+        if tokens:
+            _conv_fwd_kernel[(tokens, grid_c)](
+                x,
+                weight,
+                bias if bias is not None else weight,
+                state,
+                out,
+                token_start,
+                token_slot,
+                dim,
+                WIDTH=width,
+                HAS_BIAS=bias is not None,
+                SILU=activation is not None,
+                PRODUCT=product,
+                BLOCK=block,
+            )
+        if slots64.numel():
+            _conv_state_kernel[(slots64.numel(), grid_c)](
+                x, state, new_state, cu32, slots64, dim, WIDTH=width, BLOCK=block
+            )
     return out, new_state

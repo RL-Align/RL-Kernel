@@ -315,3 +315,28 @@ def test_host_inputs_and_zero_heads_are_rejected(family):
                 False,
                 0,
             )
+
+
+def test_zero_value_heads_and_tokens_without_a_sequence_are_rejected(family):
+    q, k, v, g, beta, state, cu, slots = _make([3, 2])
+    empty = (v[:, :0].contiguous(), g[:, :0].contiguous(), beta[:, :0].contiguous())
+    with pytest.raises(ValueError, match="HV must be positive"):
+        _rec(family, q, k, *empty, state[:, :0].contiguous(), cu, slots)
+    if family == "cuda":
+        bounds = torch.zeros(1, dtype=torch.int32, device=DEV)
+        with pytest.raises(RuntimeError, match="at least one sequence"):
+            _C.gdn_recurrence_token_serial(
+                q, k, v, g, beta, state, bounds, slots[:0].to(torch.int64), False
+            )
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
+def test_triton_runs_on_the_device_of_its_inputs():
+    reason = _family_skip("triton")
+    if reason:
+        pytest.skip(reason)
+    args = _make([3, 2])
+    want = gdn_recurrence_triton(*args)
+    assert torch.cuda.current_device() == 0
+    got = gdn_recurrence_triton(*(t.to("cuda:1") for t in args))
+    assert all(_same(a.cpu(), b.cpu()) for a, b in zip(got, want, strict=True))

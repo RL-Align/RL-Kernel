@@ -108,28 +108,29 @@ def _forward(q, k, v, g, beta, state, cu_seqlens, slots, out_fp32, interval):
         )
     else:
         ckpt = torch.empty(0, dtype=state.dtype, device=state.device)
-    if tokens and slots64.numel():
-        block = 16
-        _recurrence_kernel[(triton.cdiv(dim, block), hv, slots64.numel())](
-            q,
-            k,
-            v,
-            g,
-            beta,
-            state,
-            cu32,
-            slots64,
-            out,
-            new_state,
-            ckpt,
-            max(interval, 1),
-            nchunks,
-            HAS_CKPT=bool(interval),
-            HEADS=heads,
-            HV=hv,
-            DIM=dim,
-            BV=block,
-        )
+    with torch.get_device_module(q.device).device(q.device):  # not the caller's GPU
+        if tokens and slots64.numel():
+            block = 16
+            _recurrence_kernel[(triton.cdiv(dim, block), hv, slots64.numel())](
+                q,
+                k,
+                v,
+                g,
+                beta,
+                state,
+                cu32,
+                slots64,
+                out,
+                new_state,
+                ckpt,
+                max(interval, 1),
+                nchunks,
+                HAS_CKPT=bool(interval),
+                HEADS=heads,
+                HV=hv,
+                DIM=dim,
+                BV=block,
+            )
     return out, new_state, ckpt
 
 
