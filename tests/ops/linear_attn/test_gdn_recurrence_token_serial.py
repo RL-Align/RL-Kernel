@@ -294,3 +294,23 @@ def test_l1_size_runs_split_invariant_and_reports_time_and_memory(family):
         g[1024:].contiguous(), beta[1024:].contiguous(), mid, _cu(n - 1024), slot,
     )  # fmt: skip
     assert _same(torch.cat([a, b]), full) and _same(end, full_state)
+
+
+def test_host_inputs_and_zero_heads_are_rejected(family):
+    q, k, v, g, beta, state, cu, slots = _make([3, 2])
+    host = tuple(t.cpu() for t in (q, k, v, g, beta, state, cu, slots))
+    with pytest.raises(ValueError, match="CUDA"):
+        _rec(family, *host)
+    if family == "cuda":  # the binding itself must not divide by a zero head count
+        with pytest.raises(RuntimeError):
+            _C.gdn_recurrence_token_serial(
+                q[:, :0].contiguous(),
+                k[:, :0].contiguous(),
+                v,
+                g,
+                beta,
+                state,
+                cu.to(torch.int32),
+                slots.to(torch.int64),
+                False,
+            )
