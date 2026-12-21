@@ -71,6 +71,7 @@ def test_50_step_grid_matches_pinned_snapshot():
         982.6257934570312,
     ]
     assert timesteps[-2:].tolist() == [114.81946563720703, 24.414066314697266]
+    assert sigmas[-2].item() == 0.0244140662252903
     assert sigmas[0].item() == 1.0
     assert sigmas[-1].item() == 0.0
     assert torch.equal(timesteps, sigmas[:-1] * SCHEDULER_NUM_TRAIN_TIMESTEPS)
