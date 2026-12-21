@@ -30,6 +30,7 @@ import argparse
 import contextlib
 import json
 import math
+import pathlib
 import platform
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -308,6 +309,7 @@ def main() -> None:
             )
     report["seconds"] = round(time.time() - t0, 1)
     report["pass"] = all(c["pass"] for c in report["checks"])
+    pathlib.Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(report, f, indent=2, sort_keys=True)
     print(json.dumps({"pass": report["pass"], "checks": len(report["checks"])}))
