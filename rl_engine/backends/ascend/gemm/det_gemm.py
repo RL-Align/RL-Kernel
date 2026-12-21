@@ -53,8 +53,7 @@ _DIRECT_DW_MAX_COPY_ELEMS = 64 * 1024 * 1024
 
 def _use_direct_weight_grad(weight: torch.Tensor, tokens: int) -> bool:
     return (
-        weight.shape[0] >= weight.shape[1]
-        and weight.shape[0] * tokens <= _DIRECT_DW_MAX_COPY_ELEMS
+        weight.shape[0] >= weight.shape[1] and weight.shape[0] * tokens <= _DIRECT_DW_MAX_COPY_ELEMS
     )
 
 

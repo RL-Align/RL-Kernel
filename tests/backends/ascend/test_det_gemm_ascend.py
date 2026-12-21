@@ -173,6 +173,8 @@ class TestAscendDetGemmCorrectness:
             (2, 32, 129),  # N=129 partial last tile
             (2, 32, 257),  # N=257 three tiles, partial last tile
             (1, 32768, 32),  # R=32768 previous contract boundary
+            (1, 65536, 32),  # R>32768: deeper mid-split stack
+            (1, 151936, 32),  # R=vocab (Qwen3-8B LM-head backward, issue #761)
             (2, 40960, 32),  # R > 32768 (verifies lifted TREE_DEPTH=20 cap)
             (128, 4096, 12288),  # Qwen3-8B FFN gate/up
             (128, 12288, 4096),  # Qwen3-8B FFN down
@@ -390,14 +392,9 @@ class TestAscendDetGemmBackward:
             (128, 4096, 12288, False),  # N < K keeps db_transposed
         ],
     )
-    def test_linear_backward_weight_grad_matches_db_transposed(
-        self, tokens, n, k, expect_direct
-    ):
+    def test_linear_backward_weight_grad_matches_db_transposed(self, tokens, n, k, expect_direct):
         # dW must be bitwise identical whichever layout the dispatch picks.
-        from rl_engine.backends.ascend.gemm.det_gemm import (
-            _C_npu,
-            _use_direct_weight_grad,
-        )
+        from rl_engine.backends.ascend.gemm.det_gemm import _C_npu, _use_direct_weight_grad
         from rl_engine.ops.autograd.backward_runtime import (
             reset_backward_runtime,
             snapshot_backward_runtime,
@@ -419,10 +416,14 @@ class TestAscendDetGemmBackward:
 
         assert _use_direct_weight_grad(w, tokens) is expect_direct
         fwd = "rl_engine._C_npu.det_gemm_ascend_fwd"
-        expected_kernels = [fwd, fwd] if expect_direct else [
-            fwd,
-            "rl_engine._C_npu.det_gemm_ascend_db_transposed",
-        ]
+        expected_kernels = (
+            [fwd, fwd]
+            if expect_direct
+            else [
+                fwd,
+                "rl_engine._C_npu.det_gemm_ascend_db_transposed",
+            ]
+        )
         assert snapshot_backward_runtime()["det_gemm"]["kernel_ids"] == expected_kernels
 
     @pytest.mark.parametrize(
@@ -526,4 +527,27 @@ class TestAscendDetGemmBackward:
         da_1 = _C_npu.det_gemm_ascend_da(dc[:1].contiguous(), w_kn)
         assert torch.equal(da_nk[0], da_1[0])
 
+    def test_linear_backward_large_vocab_reduction_matches_reference(self):
+        # #761: DetGemmAscendOp.linear backward computes dA = grad @ weight,
+        # i.e. a reduction over the vocab-sized N (=151936). Small M/K keep the
+        # tree reference cheap. weight has no grad, so only dA is produced.
+        op = _get_op()
+        m, k, n = 2, 64, 151936
+        a = _rand(m, k, seed=20).requires_grad_(True)
+        weight = _rand(n, k, seed=21)  # physical [N, K]
+        g = _rand(m, n, seed=22)
+        op.linear(a, weight).backward(g)
+        ref, max_leaf, num_leaves = _k_tree_gemm_with_bound(g, weight)
+        assert tuple(a.grad.shape) == (m, k)
+        _assert_tree_close(a.grad, ref, max_leaf, num_leaves)
 
+    def test_reduction_above_max_r_raises(self):
+        # TREE_DEPTH = 20 supports R <= 32 * 2^20 = 33,554,432. One past the
+        # boundary must fail closed in the host dispatch (#761). Use N=1 to keep
+        # the allocated operands small.
+        op = _get_op()
+        r = (32 << 20) + 1
+        a = _rand(1, r, seed=23)
+        b = _rand(r, 1, seed=24)
+        with pytest.raises(RuntimeError, match=r"TREE_DEPTH=20 capacity"):
+            op(a, b)
