@@ -180,7 +180,8 @@ def test_rms_norm_stays_native_without_full_cuda_extension(monkeypatch, availabl
 def test_rms_norm_rocm_priority_unchanged_when_cuda_symbols_exist(monkeypatch):
     from rl_engine.backends import extension as base_module
 
-    monkeypatch.setattr(registry_module.device_ctx, "device_type", "cuda")
+    # DeviceContext sets device_type "rocm" whenever is_rocm is true.
+    monkeypatch.setattr(registry_module.device_ctx, "device_type", "rocm")
     monkeypatch.setattr(registry_module.device_ctx, "is_rocm", True)
     monkeypatch.setattr(registry_module.torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(registry_module.torch.cuda, "get_device_capability", lambda: (9, 4))
@@ -191,6 +192,7 @@ def test_rms_norm_rocm_priority_unchanged_when_cuda_symbols_exist(monkeypatch):
 
     assert registry._priority_map["rocm"]["rms_norm"] == [OpBackend.PYTORCH_NATIVE_RMS_NORM]
     assert registry._platform() == "rocm"
+    assert OpBackend.CUDA_RMS_NORM not in registry._priority_map["cuda"]["rms_norm"]
 
 
 def test_hardware_priority_skips_unavailable_cuda(monkeypatch):
