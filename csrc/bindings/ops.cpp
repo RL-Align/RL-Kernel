@@ -684,7 +684,7 @@ std::vector<torch::Tensor> gdn_recurrence_token_serial(
   }
   TORCH_CHECK(q.dim() == 3 && q.size(1) > 0 && q.sizes() == k.sizes() && q.scalar_type() == torch::kFloat32 &&
               k.scalar_type() == torch::kFloat32, "q and k must be FP32 [T, H, K]");
-  TORCH_CHECK(v.dim() == 3 && v.size(0) == q.size(0) && v.size(1) % q.size(1) == 0 &&
+  TORCH_CHECK(v.dim() == 3 && v.size(0) == q.size(0) && v.size(1) > 0 && v.size(1) % q.size(1) == 0 &&
               v.size(2) == q.size(2), "v must be [T, HV, V] with V == K and HV a multiple of H");
   TORCH_CHECK(g.sizes() == beta.sizes() && g.dim() == 2 && g.size(0) == v.size(0) &&
               g.size(1) == v.size(1) && g.scalar_type() == torch::kFloat32 &&
@@ -696,6 +696,7 @@ std::vector<torch::Tensor> gdn_recurrence_token_serial(
   TORCH_CHECK(cu_seqlens.scalar_type() == torch::kInt32 && cu_seqlens.dim() == 1 &&
               slots.scalar_type() == torch::kInt64 && slots.dim() == 1 &&
               slots.size(0) + 1 == cu_seqlens.size(0), "cu_seqlens int32 [N + 1], slots int64 [N]");
+  TORCH_CHECK(q.size(0) == 0 || slots.size(0) > 0, "tokens need at least one sequence");
   auto out = torch::empty(v.sizes(), v.options().dtype(out_fp32 ? torch::kFloat32 : v.scalar_type()));
   auto new_state = state.clone();
   torch::Tensor ckpt = torch::empty({0}, state.options());
