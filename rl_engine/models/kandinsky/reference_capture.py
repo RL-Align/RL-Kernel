@@ -1,10 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""Opt-in reference capture hooks for the pinned Kandinsky 6.0 Diffusers pipeline."""
+"""Opt-in reference capture hooks for the pinned Kandinsky 6.0 Diffusers pipeline.
+
+RNG invariance covers PyTorch global CPU/CUDA state and passed torch.Generator
+instances. NumPy and Python ``random`` global states are not tracked.
+"""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import weakref
@@ -16,9 +21,11 @@ from typing import Any, Callable, Iterator, Mapping, Sequence
 import numpy as np
 import torch
 
-from rl_engine.models.kandinsky.evidence import TensorRecord
+from rl_engine.models.kandinsky.evidence import BranchTrace, TensorRecord
 
 REFERENCE_CAPTURE_SCHEMA_VERSION = "kandinsky6-reference-capture-v1"
+_ZERO_DIGEST = "0" * 64
+_HEX_DIGITS = frozenset("0123456789abcdef")
 _MISSING = object()
 _ACTIVE_CAPTURE_OWNERS: weakref.WeakKeyDictionary[Any, weakref.ReferenceType[Any]] = (
     weakref.WeakKeyDictionary()
@@ -81,6 +88,58 @@ def _encode_key_segment(key: Any) -> str:
     return f"<{type(key).__name__}:{key!r}>"
 
 
+_INPUT_ROLE_LAYOUTS = {
+    "hidden_states": ("video_latent", "BTHWC"),
+    "audio_hidden_states": ("audio_latent", "BLC"),
+    "encoder_hidden_states": ("encoder_hidden_states", "BLD"),
+    "pooled_projections": ("pooled_projections", "BD"),
+    "timestep": ("timestep", "B"),
+    "encoder_attention_mask": ("encoder_attention_mask", "BL"),
+    "visual_token_type_ids": ("visual_token_type_ids", "BT"),
+    "visual_rope_pos": ("visual_rope_pos", "positions"),
+}
+_OUTPUT_ROLE_LAYOUTS = {
+    "output[0]": ("video_velocity", "BTHWC"),
+    "output[1]": ("audio_velocity", "BLC"),
+    "output": ("video_velocity", "BTHWC"),
+    "output.sample": ("video_velocity", "BTHWC"),
+    "output.audio_sample": ("audio_velocity", "BLC"),
+    "output.frames": ("video_velocity", "BTHWC"),
+    "output.audio": ("audio_velocity", "BLC"),
+}
+_PIPELINE_INPUT_LAYOUTS = {
+    "latents": "BCTHW",
+    "audio_latents": "BCL",
+    "clean_tail": "BCTHW",
+    "prompt_embeds": "BLD",
+    "negative_prompt_embeds": "BLD",
+    "pooled_projections": "BD",
+    "negative_pooled_projections": "BD",
+}
+_SCALAR_LEAF_TYPES = (bool, int, float, str, bytes, type(None))
+
+
+def _input_role_layout(path: str, default_layout: str) -> tuple[str, str]:
+    top = path.split(".", 1)[0]
+    return _INPUT_ROLE_LAYOUTS.get(top, ("pass_input", default_layout))
+
+
+def _output_role_layout(path: str, default_layout: str) -> tuple[str, str]:
+    return _OUTPUT_ROLE_LAYOUTS.get(path, ("pass_output", default_layout))
+
+
+def _is_sha256(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(character in _HEX_DIGITS for character in value)
+    )
+
+
+def _canonical_json(payload: Mapping[str, Any]) -> str:
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
 def _collect_tensor_records(
     value: Any,
     *,
@@ -90,14 +149,19 @@ def _collect_tensor_records(
     layout: str,
     output: dict[str, TensorRecord],
     failures: list[str],
+    metadata_resolver: Callable[[str], tuple[str, str]] | None = None,
+    reject_unsupported: bool = False,
 ) -> None:
     if isinstance(value, torch.Tensor):
+        resolved_role, resolved_layout = (
+            metadata_resolver(prefix) if metadata_resolver is not None else (role, layout)
+        )
         try:
             output[prefix] = _record_tensor(
                 value,
                 name=f"{record_name_prefix}.{prefix}",
-                role=role,
-                layout=layout,
+                role=resolved_role,
+                layout=resolved_layout,
             )
         except Exception as exc:
             failures.append(f"{prefix}: {type(exc).__name__}: {exc}")
@@ -114,11 +178,13 @@ def _collect_tensor_records(
                 layout=layout,
                 output=output,
                 failures=failures,
+                metadata_resolver=metadata_resolver,
+                reject_unsupported=reject_unsupported,
             )
         return
     if isinstance(value, (list, tuple)):
         for index, item in enumerate(value):
-            child_prefix = f"{prefix}.{index}" if prefix else str(index)
+            child_prefix = f"{prefix}[{index}]" if prefix else f"[{index}]"
             _collect_tensor_records(
                 item,
                 prefix=child_prefix,
@@ -127,7 +193,31 @@ def _collect_tensor_records(
                 layout=layout,
                 output=output,
                 failures=failures,
+                metadata_resolver=metadata_resolver,
+                reject_unsupported=reject_unsupported,
             )
+        return
+    if is_dataclass(value) and not isinstance(value, type):
+        for field_info in fields(value):
+            child_prefix = (
+                f"{prefix}.{_encode_key_segment(field_info.name)}"
+                if prefix
+                else _encode_key_segment(field_info.name)
+            )
+            _collect_tensor_records(
+                getattr(value, field_info.name),
+                prefix=child_prefix,
+                record_name_prefix=record_name_prefix,
+                role=role,
+                layout=layout,
+                output=output,
+                failures=failures,
+                metadata_resolver=metadata_resolver,
+                reject_unsupported=reject_unsupported,
+            )
+        return
+    if reject_unsupported and not isinstance(value, _SCALAR_LEAF_TYPES):
+        failures.append(f"{prefix}: unsupported output type {type(value).__name__}")
 
 
 def _collect_call_inputs(
@@ -148,6 +238,7 @@ def _collect_call_inputs(
             layout=layout,
             output=records,
             failures=failures,
+            metadata_resolver=lambda path, fallback=layout: _input_role_layout(path, fallback),
         )
     for key in sorted(kwargs, key=str):
         _collect_tensor_records(
@@ -158,6 +249,7 @@ def _collect_call_inputs(
             layout=layout,
             output=records,
             failures=failures,
+            metadata_resolver=lambda path, fallback=layout: _input_role_layout(path, fallback),
         )
     return MappingProxyType(records)
 
@@ -178,6 +270,8 @@ def _collect_call_outputs(
         layout=layout,
         output=records,
         failures=failures,
+        metadata_resolver=lambda path, fallback=layout: _output_role_layout(path, fallback),
+        reject_unsupported=True,
     )
     return MappingProxyType(records)
 
@@ -198,6 +292,21 @@ class HookEvent:
             "pass_index": self.pass_index,
             "detail": self.detail,
         }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any], *, context: str) -> "HookEvent":
+        _require(isinstance(data, Mapping), f"{context} must be a mapping")
+        allowed = {"kind", "context", "pass_index", "detail"}
+        missing = sorted(allowed - set(data))
+        _require(not missing, f"{context} missing field(s): {', '.join(missing)}")
+        extra = sorted(set(data) - allowed)
+        _require(not extra, f"{context} has unknown field(s): {', '.join(extra)}")
+        return cls(
+            kind=data["kind"],
+            context=data["context"],
+            pass_index=data["pass_index"],
+            detail=data["detail"],
+        )
 
 
 @dataclass(frozen=True)
@@ -229,6 +338,21 @@ class CapturedPass:
                 )
             object.__setattr__(self, field_name, MappingProxyType(dict(mapping)))
 
+    @property
+    def branch(self) -> str | None:
+        return {"cond": "positive", "uncond": "negative"}.get(self.context)
+
+    def to_branch_trace(self) -> BranchTrace:
+        branch = self.branch
+        _require(branch is not None, f"pass context {self.context!r} cannot map to a CFG branch")
+        video = next((r for r in self.outputs.values() if r.role == "video_velocity"), None)
+        audio = next((r for r in self.outputs.values() if r.role == "audio_velocity"), None)
+        _require(
+            video is not None and audio is not None,
+            f"pass {self.index} is missing video_velocity/audio_velocity outputs",
+        )
+        return BranchTrace(name=branch, video_velocity=video, audio_velocity=audio)
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "index": self.index,
@@ -236,6 +360,32 @@ class CapturedPass:
             "inputs": {key: self.inputs[key].to_dict() for key in sorted(self.inputs)},
             "outputs": {key: self.outputs[key].to_dict() for key in sorted(self.outputs)},
         }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any], *, context: str) -> "CapturedPass":
+        _require(isinstance(data, Mapping), f"{context} must be a mapping")
+        allowed = {"index", "context", "inputs", "outputs"}
+        missing = sorted(allowed - set(data))
+        _require(not missing, f"{context} missing field(s): {', '.join(missing)}")
+        extra = sorted(set(data) - allowed)
+        _require(not extra, f"{context} has unknown field(s): {', '.join(extra)}")
+        for field_name in ("inputs", "outputs"):
+            _require(
+                isinstance(data[field_name], Mapping),
+                f"{context}.{field_name} must be a mapping",
+            )
+        return cls(
+            index=data["index"],
+            context=data["context"],
+            inputs={
+                key: TensorRecord.from_dict(record, context=f"{context}.inputs[{key!r}]")
+                for key, record in data["inputs"].items()
+            },
+            outputs={
+                key: TensorRecord.from_dict(record, context=f"{context}.outputs[{key!r}]")
+                for key, record in data["outputs"].items()
+            },
+        )
 
 
 @dataclass(frozen=True)
@@ -247,6 +397,7 @@ class ReferenceCaptureTrace:
     passes: tuple[CapturedPass, ...]
     events: tuple[HookEvent, ...]
     schema_version: str = REFERENCE_CAPTURE_SCHEMA_VERSION
+    digest: str = _ZERO_DIGEST
 
     def __post_init__(self) -> None:
         _require(
@@ -264,7 +415,7 @@ class ReferenceCaptureTrace:
                 isinstance(record, TensorRecord),
                 f"trace inputs[{key!r}] must be a TensorRecord",
             )
-        object.__setattr__(self, "inputs", MappingProxyType(dict(self.inputs)))
+        object.__setattr__(self, "inputs", MappingProxyType(dict(sorted(self.inputs.items()))))
         _require(
             isinstance(self.passes, tuple) and bool(self.passes),
             "trace passes must be a non-empty tuple of CapturedPass",
@@ -274,14 +425,26 @@ class ReferenceCaptureTrace:
                 isinstance(captured, CapturedPass),
                 "trace passes entries must be CapturedPass",
             )
+        indices = tuple(captured.index for captured in self.passes)
+        expected = tuple(range(len(self.passes)))
+        _require(
+            indices == expected,
+            f"trace passes must be ordered with contiguous indices {expected}, got {indices}",
+        )
         _require(
             isinstance(self.events, tuple),
             "trace events must be a tuple of HookEvent",
         )
         for event in self.events:
             _require(isinstance(event, HookEvent), "trace events entries must be HookEvent")
+        _require(
+            _is_sha256(self.digest),
+            "trace digest must be a 64-character lowercase sha256",
+        )
+        if self.digest == _ZERO_DIGEST:
+            object.__setattr__(self, "digest", self._compute_digest())
 
-    def to_dict(self) -> dict[str, Any]:
+    def _payload_dict(self) -> dict[str, Any]:
         return {
             "schema_version": self.schema_version,
             "revision": self.revision,
@@ -290,8 +453,95 @@ class ReferenceCaptureTrace:
             "events": [event.to_dict() for event in self.events],
         }
 
+    def _compute_digest(self) -> str:
+        return hashlib.sha256(_canonical_json(self._payload_dict()).encode("utf-8")).hexdigest()
+
+    def validate(self) -> None:
+        expected = self._compute_digest()
+        if self.digest != expected:
+            raise ReferenceCaptureError(
+                f"corrupted trace digest: expected {expected}, got {self.digest}"
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = self._payload_dict()
+        payload["digest"] = self.digest
+        return payload
+
     def to_json(self, *, indent: int | None = None) -> str:
         return json.dumps(self.to_dict(), indent=indent, sort_keys=True)
+
+    def branch_traces(self) -> tuple[BranchTrace, ...]:
+        return tuple(captured.to_branch_trace() for captured in self.passes)
+
+    @classmethod
+    def create(
+        cls,
+        *,
+        revision: str,
+        inputs: Mapping[str, TensorRecord],
+        passes: Sequence[CapturedPass],
+        events: Sequence[HookEvent],
+    ) -> "ReferenceCaptureTrace":
+        trace = cls(
+            revision=revision,
+            inputs=inputs,
+            passes=tuple(passes),
+            events=tuple(events),
+            digest=_ZERO_DIGEST,
+        )
+        trace.validate()
+        return trace
+
+    @classmethod
+    def from_dict(
+        cls,
+        data: Mapping[str, Any],
+        *,
+        validate: bool = True,
+    ) -> "ReferenceCaptureTrace":
+        _require(isinstance(data, Mapping), "trace must be a mapping")
+        allowed = {"schema_version", "revision", "inputs", "passes", "events", "digest"}
+        missing = sorted(allowed - set(data))
+        _require(not missing, f"trace missing field(s): {', '.join(missing)}")
+        extra = sorted(set(data) - allowed)
+        _require(not extra, f"trace has unknown field(s): {', '.join(extra)}")
+        _require(isinstance(data["inputs"], Mapping), "trace.inputs must be a mapping")
+        _require(isinstance(data["passes"], list), "trace.passes must be a list")
+        _require(isinstance(data["events"], list), "trace.events must be a list")
+        trace = cls(
+            schema_version=data["schema_version"],
+            revision=data["revision"],
+            inputs={
+                key: TensorRecord.from_dict(record, context=f"trace.inputs[{key!r}]")
+                for key, record in data["inputs"].items()
+            },
+            passes=tuple(
+                CapturedPass.from_dict(pass_data, context=f"trace.passes[{index}]")
+                for index, pass_data in enumerate(data["passes"])
+            ),
+            events=tuple(
+                HookEvent.from_dict(event_data, context=f"trace.events[{index}]")
+                for index, event_data in enumerate(data["events"])
+            ),
+            digest=data["digest"],
+        )
+        if validate:
+            trace.validate()
+        return trace
+
+    @classmethod
+    def from_json_text(
+        cls,
+        text: str,
+        *,
+        validate: bool = True,
+    ) -> "ReferenceCaptureTrace":
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ReferenceCaptureError(f"invalid trace JSON: {exc}") from exc
+        return cls.from_dict(data, validate=validate)
 
 
 class ReferenceCaptureHooks:
@@ -326,7 +576,7 @@ class ReferenceCaptureHooks:
                     value,
                     name=f"capture.input.{key}",
                     role="pipeline_input",
-                    layout=layout,
+                    layout=_PIPELINE_INPUT_LAYOUTS.get(key, layout),
                 )
             else:
                 raise ReferenceCaptureError(
@@ -383,7 +633,6 @@ class ReferenceCaptureHooks:
     def _pre_forward(self, module: Any, args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> None:
         context = self._context_stack[-1] if self._context_stack else "default"
         pass_index = self._next_pass_index
-        self._next_pass_index += 1
         self._events.append(HookEvent("pre_forward", context, pass_index))
         record_prefix = f"pass.{pass_index}.{context}"
         failures: list[str] = []
@@ -443,6 +692,7 @@ class ReferenceCaptureHooks:
                     outputs=outputs,
                 )
             )
+            self._next_pass_index += 1
         except Exception as exc:
             failures.append(f"pass capture failed: {type(exc).__name__}: {exc}")
         self._events.append(HookEvent("post_forward", context, pass_index))
@@ -575,7 +825,7 @@ class ReferenceCaptureHooks:
             not self._pending,
             "cannot emit trace while a transformer forward pass is still pending",
         )
-        return ReferenceCaptureTrace(
+        return ReferenceCaptureTrace.create(
             revision=self._revision,
             inputs=self._inputs,
             passes=tuple(self._passes),
@@ -839,10 +1089,12 @@ class CaptureVerification:
     rng_unchanged: bool
     output_mismatch: str | None = None
     rng_mismatch: str | None = None
+    capture_complete: bool = True
+    capture_issues: tuple[str, ...] = ()
 
     @property
     def passed(self) -> bool:
-        return self.output_unchanged and self.rng_unchanged
+        return self.output_unchanged and self.rng_unchanged and self.capture_complete
 
 
 def verify_reference_capture(
@@ -894,6 +1146,22 @@ def verify_reference_capture(
         _clone_output(hooked_output, copy_tensors=False),
     )
     rng_mismatch = _rng_mismatch(baseline_rng, hooked_rng)
+    capture_issues: list[str] = []
+    for event in trace.events:
+        if event.kind in {"capture_error", "forward_failed"}:
+            detail = f": {event.detail}" if event.detail else ""
+            capture_issues.append(
+                f"{event.kind} on pass {event.pass_index} ({event.context}){detail}"
+            )
+    for captured in trace.passes:
+        if not captured.inputs:
+            capture_issues.append(
+                f"pass {captured.index} ({captured.context}) has no captured tensor inputs"
+            )
+        if not captured.outputs:
+            capture_issues.append(
+                f"pass {captured.index} ({captured.context}) has no captured tensor outputs"
+            )
     return CaptureVerification(
         trace=trace,
         output=hooked_output,
@@ -901,4 +1169,6 @@ def verify_reference_capture(
         rng_unchanged=rng_mismatch is None,
         output_mismatch=output_mismatch,
         rng_mismatch=rng_mismatch,
+        capture_complete=not capture_issues,
+        capture_issues=tuple(capture_issues),
     )

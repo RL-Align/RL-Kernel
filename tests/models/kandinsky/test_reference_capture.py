@@ -27,6 +27,16 @@ from rl_engine.models.kandinsky.reference_capture import (
     verify_reference_capture,
 )
 
+_EXPECTED_INPUT_LAYOUTS = {
+    "latents": "BCTHW",
+    "audio_latents": "BCL",
+    "clean_tail": "BCTHW",
+    "prompt_embeds": "BLD",
+    "negative_prompt_embeds": "BLD",
+    "pooled_projections": "BD",
+    "negative_pooled_projections": "BD",
+}
+
 
 def _independent_digest(tensor: torch.Tensor, *, layout: str = "captured") -> str:
     cpu = tensor.detach().to(device="cpu").contiguous()
@@ -255,7 +265,10 @@ def test_capture_records_ordered_passes_and_copies_tensors():
     pipeline = _SyntheticPipeline(transformer)
     generator = torch.Generator().manual_seed(17)
     inputs = _trace_inputs()
-    expected_input_digests = {key: _independent_digest(value) for key, value in inputs.items()}
+    expected_input_digests = {
+        key: _independent_digest(value, layout=_EXPECTED_INPUT_LAYOUTS[key])
+        for key, value in inputs.items()
+    }
     expected_input_shapes = {key: tuple(value.shape) for key, value in inputs.items()}
     hooks = ReferenceCaptureHooks(
         pipeline,
@@ -279,7 +292,7 @@ def test_capture_records_ordered_passes_and_copies_tensors():
         assert record.digest == expected_digest
         assert record.role == "pipeline_input"
         assert record.device == "cpu"
-        assert record.layout == "captured"
+        assert record.layout == _EXPECTED_INPUT_LAYOUTS[key]
         assert record.shape == expected_input_shapes[key]
 
     assert [captured.index for captured in trace.passes] == [0, 1, 2, 3]
@@ -317,7 +330,7 @@ def test_capture_records_ordered_passes_and_copies_tensors():
         "pooled_projections",
         "timestep",
     }
-    assert set(trace.passes[0].outputs) == {"output.0", "output.1"}
+    assert set(trace.passes[0].outputs) == {"output[0]", "output[1]"}
 
     for captured, (expected_video_in, expected_audio_in) in zip(
         trace.passes,
@@ -325,34 +338,34 @@ def test_capture_records_ordered_passes_and_copies_tensors():
         strict=True,
     ):
         prefix = f"pass.{captured.index}.{captured.context}"
-        for key, expected_tensor in (
-            ("hidden_states", expected_video_in),
-            ("audio_hidden_states", expected_audio_in),
+        for key, expected_tensor, role, layout in (
+            ("hidden_states", expected_video_in, "video_latent", "BTHWC"),
+            ("audio_hidden_states", expected_audio_in, "audio_latent", "BLC"),
         ):
             record = captured.inputs[key]
             assert record.name == f"{prefix}.{key}"
-            assert record.role == "pass_input"
+            assert record.role == role
             assert record.device == "cpu"
-            assert record.layout == "captured"
+            assert record.layout == layout
             assert record.shape == tuple(expected_tensor.shape)
-            assert record.digest == _independent_digest(expected_tensor)
+            assert record.digest == _independent_digest(expected_tensor, layout=layout)
     for captured, (expected_video_out, expected_audio_out) in zip(
         trace.passes,
         transformer.expected_outputs,
         strict=True,
     ):
         prefix = f"pass.{captured.index}.{captured.context}"
-        for key, expected_tensor in (
-            ("output.0", expected_video_out),
-            ("output.1", expected_audio_out),
+        for key, expected_tensor, role, layout in (
+            ("output[0]", expected_video_out, "video_velocity", "BTHWC"),
+            ("output[1]", expected_audio_out, "audio_velocity", "BLC"),
         ):
             record = captured.outputs[key]
             assert record.name == f"{prefix}.{key}"
-            assert record.role == "pass_output"
+            assert record.role == role
             assert record.device == "cpu"
-            assert record.layout == "captured"
+            assert record.layout == layout
             assert record.shape == tuple(expected_tensor.shape)
-            assert record.digest == _independent_digest(expected_tensor)
+            assert record.digest == _independent_digest(expected_tensor, layout=layout)
     assert output["steps"] == 2
     assert torch.isfinite(output["frames"]).all()
     assert json.loads(trace.to_json()) == trace.to_dict()
@@ -953,6 +966,112 @@ def test_cuda_rng_snapshot_failure_is_surfaced(monkeypatch):
             lambda: None,
             revision="rev",
             inputs=_trace_inputs(),
+        )
+
+
+def test_verification_fails_on_incomplete_nonfinite_capture():
+    transformer = _IdentityTransformer()
+    pipeline = _TransformerOnlyPipeline(transformer)
+    nan_input = torch.tensor([float("nan")])
+    verification = verify_reference_capture(
+        pipeline,
+        lambda: pipeline.transformer(hidden_states=nan_input),
+        revision="rev",
+        inputs={"x": torch.tensor([1.0])},
+    )
+    assert verification.output_unchanged is True
+    assert verification.rng_unchanged is True
+    assert verification.capture_complete is False
+    assert verification.capture_issues
+    assert verification.passed is False
+
+
+def test_verification_fails_on_unsupported_output_type():
+    class _UnsupportedOutputTransformer(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.output = object()
+
+        @contextmanager
+        def cache_context(self, name: str, **kwargs: Any) -> Iterator[None]:
+            yield
+
+        def forward(self, hidden_states: torch.Tensor) -> object:
+            return self.output
+
+    transformer = _UnsupportedOutputTransformer()
+    pipeline = _TransformerOnlyPipeline(transformer)
+    verification = verify_reference_capture(
+        pipeline,
+        lambda: pipeline.transformer(hidden_states=torch.tensor([1.0])),
+        revision="rev",
+        inputs={"x": torch.tensor([1.0])},
+    )
+    assert verification.output_unchanged is True
+    assert verification.capture_complete is False
+    assert any("unsupported output type" in issue for issue in verification.capture_issues)
+    assert verification.passed is False
+
+
+def test_reference_capture_trace_round_trip_digest_and_branch_conversion():
+    transformer = _SyntheticTransformer()
+    pipeline = _SyntheticPipeline(transformer)
+    hooks = ReferenceCaptureHooks(pipeline, revision="rev", inputs=_trace_inputs())
+    with hooks:
+        _make_run(pipeline, generator=torch.Generator().manual_seed(48))()
+    trace = hooks.trace()
+    trace.validate()
+    assert trace.digest != "0" * 64
+    assert len(trace.passes) == 4
+    assert [captured.branch for captured in trace.passes] == [
+        "positive",
+        "negative",
+        "positive",
+        "negative",
+    ]
+    branches = trace.branch_traces()
+    assert [branch.name for branch in branches] == [
+        "positive",
+        "negative",
+        "positive",
+        "negative",
+    ]
+    assert all(branch.video_velocity.role == "video_velocity" for branch in branches)
+    assert all(branch.audio_velocity.role == "audio_velocity" for branch in branches)
+
+    loaded = ReferenceCaptureTrace.from_json_text(trace.to_json())
+    assert loaded.digest == trace.digest
+    assert loaded.to_dict() == trace.to_dict()
+    loaded.validate()
+
+    tampered = trace.to_dict()
+    tampered["revision"] = "changed"
+    with pytest.raises(ReferenceCaptureError, match="corrupted trace digest"):
+        ReferenceCaptureTrace.from_dict(tampered)
+
+
+def test_reference_capture_trace_rejects_reordered_or_duplicate_passes():
+    transformer = _SyntheticTransformer()
+    pipeline = _SyntheticPipeline(transformer)
+    hooks = ReferenceCaptureHooks(pipeline, revision="rev", inputs=_trace_inputs())
+    with hooks:
+        _make_run(pipeline, generator=torch.Generator().manual_seed(49))()
+    trace = hooks.trace()
+    reordered = (trace.passes[3], trace.passes[0], trace.passes[1], trace.passes[2])
+    with pytest.raises(ReferenceCaptureError, match="ordered with contiguous indices"):
+        ReferenceCaptureTrace.create(
+            revision=trace.revision,
+            inputs=trace.inputs,
+            passes=reordered,
+            events=trace.events,
+        )
+    duplicated = (trace.passes[0], trace.passes[0], trace.passes[1], trace.passes[2])
+    with pytest.raises(ReferenceCaptureError, match="ordered with contiguous indices"):
+        ReferenceCaptureTrace.create(
+            revision=trace.revision,
+            inputs=trace.inputs,
+            passes=duplicated,
+            events=trace.events,
         )
 
 
