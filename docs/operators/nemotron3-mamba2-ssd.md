@@ -82,8 +82,15 @@ same `Mamba2StateCache`. Each slot retains its chunk-start state, three
 raw convolution samples, transformed inputs and timestep data. Decode
 scores the trailing query tile with the same contraction order. The current
 FP32 SSM snapshot is materialized on access to `cache.ssm_state`. At a
-chunk boundary the state advances automatically. Snapshot reads cost an
-additional contraction for open chunks.
+chunk boundary each tile advances only its assigned slot in place. Snapshot
+reads contract the open chunks into an independent buffer. Reading a
+snapshot leaves the boundary cache unchanged.
+
+At TP1 the per-slot tensors use 3.61 MiB before slot IDs or temporary
+storage. This includes 2 MiB for the FP32 boundary, 36 KiB for raw BF16
+history, 1.5 MiB for transformed xBC, 16 KiB for BF16 dt and 64 KiB for
+FP32 delta and prefix sums. Benchmark peak increments exclude the live
+cache.
 
 Use one cache per layer and weight version. Pass distinct, in-range host slot
 IDs at the same phase modulo 128. Reset each slot before reuse. The cache
