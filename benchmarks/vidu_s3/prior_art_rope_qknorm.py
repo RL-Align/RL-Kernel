@@ -111,12 +111,14 @@ def make_vllm():
 
     def run(x, w, phases, embed, wf32):
         c = constants.update(w, phases)
-        t, h, d = x.shape
+        # The op handles Q and K in one call: give each half of the heads.
+        t, heads, d = x.shape
+        h = heads // 2
         xp = x[..., c.perm]
-        qkv = torch.cat((xp, xp, torch.zeros_like(xp)), 1).reshape(t, 3 * h * d).contiguous()
+        qkv = torch.cat((xp, torch.zeros_like(xp[:, :h])), 1).reshape(t, 3 * h * d).contiguous()
         vops.fused_qk_norm_rope(qkv, h, h, h, d, EPS, c.wp, c.wp, c.cache, True, c.pos)
-        q = qkv.reshape(t, 3, h, d)[:, 0]
-        return q[..., c.inv] + embed[0]
+        qk = qkv.reshape(t, 3 * h, d)[:, :heads]
+        return qk[..., c.inv] + embed[0]
 
     def norm(x, w, wf32):
         out = torch.empty_like(x)
@@ -135,11 +137,11 @@ def make_flashinfer():
         c = constants.update(w, phases)
         t, h, d = x.shape
         n = flashinfer.norm.rmsnorm(x.reshape(-1, d), w, EPS).reshape(t, h, d)
-        np_ = n[..., c.perm].reshape(t, h * d).contiguous()
-        q, _ = flashinfer.rope.apply_rope_with_cos_sin_cache(
-            c.pos, np_, np_.clone(), d, c.cache, True
-        )
-        return q.reshape(t, h, d)[..., c.inv] + embed[0]
+        np_ = n[..., c.perm]
+        q, k = (part.reshape(t, h // 2 * d).contiguous() for part in np_.split(h // 2, 1))
+        q, k = flashinfer.rope.apply_rope_with_cos_sin_cache(c.pos, q, k, d, c.cache, True)
+        qk = torch.cat((q.reshape(t, h // 2, d), k.reshape(t, h // 2, d)), 1)
+        return qk[..., c.inv] + embed[0]
 
     def norm(x, w, wf32):
         t, h, d = x.shape
