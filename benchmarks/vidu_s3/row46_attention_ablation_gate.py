@@ -60,7 +60,7 @@ def drift(ref: Any, x: Any) -> dict[str, float]:
 def psnr(ref: Any, x: Any) -> float:
     a, b = ref.double(), x.double()
     mse = float(((a - b) ** 2).mean())
-    span = float(a.max() - a.min())
+    span = float(a.max() - a.min()) or 1.0  # a constant reference has no range
     return math.inf if mse == 0 else 10 * math.log10(span * span / mse)
 
 
@@ -183,6 +183,7 @@ def build_report(
         "not_covered": [
             "Sparge / SLA arms (their libraries are not part of the engine environment)",
             "reward impact (reward models stay outside RL-Kernel, row 43)",
+            "the refiner's attention: every arm runs the native kernel there",
             *(
                 []
                 if native_is_sage

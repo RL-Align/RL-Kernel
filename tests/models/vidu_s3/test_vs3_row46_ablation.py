@@ -66,6 +66,7 @@ def test_drift_helpers():
     d = g.drift(ref, ref + 0.1)
     assert d["max_abs"] == pytest.approx(0.1, abs=1e-6) and 0 < d["rel_l2"] < 1
     assert math.isinf(g.psnr(ref, ref)) and g.psnr(ref, ref + 0.1) > 20
+    assert g.psnr(ref * 0, ref * 0 + 0.1) == pytest.approx(20.0, abs=1e-3)
     s = g.series_stats([1.0, 1.0, 2.0, 2.0, 4.0, 4.0])
     assert s["late_over_early"] == 4.0 and s["max"] == 4.0
 
