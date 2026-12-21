@@ -1,5 +1,7 @@
 #include <ATen/ATen.h>
+#include <ATen/MemoryOverlap.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/core/DeviceGuard.h>
 #include <c10/cuda/CUDAException.h>
 #if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
 #include <c10/cuda/CUDAGuard.h>
@@ -412,24 +414,18 @@ void launch_fused_logp_online_variant(
         static_cast<int>(vocab_size));
 }
 
-void check_fused_logp_inputs(
+void check_fused_logp_operands(
     const torch::Tensor& logits,
-    const torch::Tensor& token_ids,
-    const torch::Tensor& output) {
+    const torch::Tensor& token_ids) {
     TORCH_CHECK(logits.is_cuda(), "logits must be a CUDA tensor");
     TORCH_CHECK(token_ids.is_cuda(), "token_ids must be a CUDA tensor");
-    TORCH_CHECK(output.is_cuda(), "output must be a CUDA tensor");
     TORCH_CHECK(logits.device() == token_ids.device(), "logits and token_ids must be on the same CUDA device");
-    TORCH_CHECK(logits.device() == output.device(), "logits and output must be on the same CUDA device");
     TORCH_CHECK(logits.dim() == 2, "logits must be a 2D tensor");
     TORCH_CHECK(token_ids.dim() == 1, "token_ids must be a 1D tensor");
-    TORCH_CHECK(output.dim() == 1, "output must be a 1D tensor");
     TORCH_CHECK(token_ids.scalar_type() == at::ScalarType::Long, "token_ids must be int64");
     TORCH_CHECK(
         token_ids.numel() == logits.size(0),
         "token_ids length must match logits rows");
-    TORCH_CHECK(output.numel() == logits.size(0), "output length must match logits rows");
-    TORCH_CHECK(output.is_contiguous(), "output must be contiguous");
     TORCH_CHECK(logits.size(1) > 0, "logits vocab dimension must be non-empty");
     TORCH_CHECK(
         logits.size(0) <= std::numeric_limits<int>::max(),
@@ -437,6 +433,18 @@ void check_fused_logp_inputs(
     TORCH_CHECK(
         logits.size(1) <= std::numeric_limits<int>::max(),
         "logits vocab dimension exceeds int32 kernel limit");
+}
+
+void check_fused_logp_inputs(
+    const torch::Tensor& logits,
+    const torch::Tensor& token_ids,
+    const torch::Tensor& output) {
+    check_fused_logp_operands(logits, token_ids);
+    TORCH_CHECK(output.is_cuda(), "output must be a CUDA tensor");
+    TORCH_CHECK(logits.device() == output.device(), "logits and output must be on the same CUDA device");
+    TORCH_CHECK(output.dim() == 1, "output must be a 1D tensor");
+    TORCH_CHECK(output.numel() == logits.size(0), "output length must match logits rows");
+    TORCH_CHECK(output.is_contiguous(), "output must be contiguous");
     TORCH_CHECK(
         output.scalar_type() == at::ScalarType::Float ||
             output.scalar_type() == at::ScalarType::Double ||
@@ -617,27 +625,67 @@ torch::Tensor fused_logp_forward_indexed_out(
     return output;
 }
 
+namespace {
+
+// Check sizes before creating the FP32 output or copying strided inputs.
+// A view can have a small backing storage but a very large logical numel.
+torch::Tensor online_forward(
+    const torch::Tensor& logits,
+    const torch::Tensor& token_ids,
+    const torch::Tensor* indices,
+    torch::Tensor output = {}) {
+    if (output.defined()) {
+        check_fused_logp_inputs(logits, token_ids, output);
+        at::assert_no_overlap(output, logits);
+        at::assert_no_overlap(output, token_ids);
+    } else {
+        check_fused_logp_operands(logits, token_ids);
+    }
+    if (indices) {
+        check_fused_logp_indices(logits, *indices);
+        if (output.defined()) {
+            at::assert_no_overlap(output, *indices);
+        }
+    }
+    TORCH_CHECK(
+        logits.scalar_type() == at::ScalarType::Float ||
+            logits.scalar_type() == at::ScalarType::Double ||
+            logits.scalar_type() == at::ScalarType::Half ||
+            logits.scalar_type() == at::ScalarType::BFloat16,
+        "online LogP logits must be float64, float32, float16, or bfloat16");
+    TORCH_CHECK(
+        logits.numel() <= std::numeric_limits<int64_t>::max() / logits.element_size(),
+        "online LogP logits byte count exceeds int64");
+
+    const c10::DeviceGuard guard(logits.device());
+    const int64_t rows = logits.size(0);
+    const int64_t launch_rows = indices ? indices->numel() : rows;
+    if (!output.defined()) {
+        auto options = logits.options().dtype(at::ScalarType::Float);
+        output = indices ? torch::zeros({rows}, options) : torch::empty({rows}, options);
+    }
+    if (launch_rows == 0 || rows == 0) {
+        return output;
+    }
+    auto contiguous_indices = indices ? indices->contiguous() : torch::Tensor{};
+    launch_fused_logp_online_kernel(
+        logits.contiguous(),
+        token_ids.contiguous(),
+        output,
+        indices ? contiguous_indices.data_ptr<int64_t>() : nullptr,
+        launch_rows,
+        rows,
+        logits.size(1));
+    return output;
+}
+
+} // namespace
+
 torch::Tensor fused_logp_forward_online_out(
     torch::Tensor logits,
     torch::Tensor token_ids,
     torch::Tensor output) {
-    check_fused_logp_inputs(logits, token_ids, output);
-
-    auto logits_contig = logits.contiguous();
-    auto token_ids_contig = token_ids.contiguous();
-
-    int64_t total_tokens = logits_contig.size(0);
-    int64_t vocab_size = logits_contig.size(1);
-    launch_fused_logp_online_kernel(
-        logits_contig,
-        token_ids_contig,
-        output,
-        nullptr,
-        total_tokens,
-        total_tokens,
-        vocab_size);
-
-    return output;
+    return online_forward(logits, token_ids, nullptr, output);
 }
 
 torch::Tensor fused_logp_forward_online_indexed_out(
@@ -645,27 +693,7 @@ torch::Tensor fused_logp_forward_online_indexed_out(
     torch::Tensor token_ids,
     torch::Tensor row_indices,
     torch::Tensor output) {
-    check_fused_logp_inputs(logits, token_ids, output);
-    check_fused_logp_indices(logits, row_indices);
-
-    auto logits_contig = logits.contiguous();
-    auto token_ids_contig = token_ids.contiguous();
-    auto row_indices_contig = row_indices.contiguous();
-
-    int64_t total_tokens = logits_contig.size(0);
-    int64_t vocab_size = logits_contig.size(1);
-    int64_t valid_tokens = row_indices_contig.numel();
-
-    launch_fused_logp_online_kernel(
-        logits_contig,
-        token_ids_contig,
-        output,
-        row_indices_contig.data_ptr<int64_t>(),
-        valid_tokens,
-        total_tokens,
-        vocab_size);
-
-    return output;
+    return online_forward(logits, token_ids, &row_indices, output);
 }
 
 torch::Tensor fused_logp_forward(torch::Tensor logits, torch::Tensor token_ids) {
@@ -690,18 +718,14 @@ torch::Tensor fused_logp_forward_indexed_fp32(
 }
 
 torch::Tensor fused_logp_forward_online_fp32(torch::Tensor logits, torch::Tensor token_ids) {
-    TORCH_CHECK(logits.dim() == 2, "logits must be a 2D tensor");
-    auto output = torch::empty({logits.size(0)}, logits.options().dtype(at::ScalarType::Float));
-    return fused_logp_forward_online_out(logits, token_ids, output);
+    return online_forward(logits, token_ids, nullptr);
 }
 
 torch::Tensor fused_logp_forward_online_indexed_fp32(
     torch::Tensor logits,
     torch::Tensor token_ids,
     torch::Tensor row_indices) {
-    TORCH_CHECK(logits.dim() == 2, "logits must be a 2D tensor");
-    auto output = torch::zeros({logits.size(0)}, logits.options().dtype(at::ScalarType::Float));
-    return fused_logp_forward_online_indexed_out(logits, token_ids, row_indices, output);
+    return online_forward(logits, token_ids, &row_indices);
 }
 
 #if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)

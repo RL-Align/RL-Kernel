@@ -50,6 +50,57 @@ ref = torch.log_softmax(logits.float(), dim=-1)
 ref = torch.gather(ref, dim=-1, index=token_ids.unsqueeze(-1).long()).squeeze(-1)
 ```
 
+## Long-sequence online forward
+
+Plan the generic online path before materializing logits. For example, one BF16 sequence
+with 32,768 rows and a vocabulary of 131,072 needs 8 GiB just for the logits.
+
+```python
+import torch
+from rl_engine.backends.cuda.logprob.online_memory import estimate_online_logp_memory
+
+plan = estimate_online_logp_memory(
+    32768, 131072, torch.bfloat16, indexed_rows=8192, headroom_bytes=256 << 20
+)
+print(plan.workspace_bytes, plan.total_bytes)
+plan.check_budget(12 << 30)  # Example whole-operation budget in bytes
+```
+
+* **Workspace** counts temporary global-memory copies. Contiguous logits and contiguous
+  device int64 IDs need zero scratch tensors. A transposed logits matrix can need an
+  additional 8 GiB in this example. Set `logits_contiguous=False` to plan for that copy.
+* **Total** includes the logical logits, int64 token IDs, optional int64 row indices,
+  full-length output, workspace and explicit headroom. The default output is FP32.
+  For an `_out` call, pass the buffer's dtype as `output_dtype`. The caller owns that
+  buffer and it still counts towards the total. Indexed calls also retain all logits.
+
+The estimate models the normalized operator inputs. Account separately for any retained
+source tensors, larger backing storage, allocator rounding and other model state.
+The wrapper checks extra space for conversions and copies against free plus cached
+allocator bytes outside graph capture. It avoids a device memory query for ready inputs.
+An insufficient budget raises `torch.cuda.OutOfMemoryError`. A successful check cannot
+reserve memory or prevent fragmentation or concurrent allocations.
+
+### Reproduce the 8K, 16K and 32K sweep
+
+```bash
+python -m benchmarks.operators.logprob.benchmark_online_logp --plan-only
+python -m benchmarks.operators.logprob.benchmark_online_logp --output artifacts/online.jsonl
+python -m benchmarks.operators.logprob.benchmark_online_logp --strided --output artifacts/strided.jsonl
+```
+
+The first command works on CPU. Measurements require a rebuilt CUDA extension. The
+runner checks the full budget before creating logits, uses 256 MiB of configurable
+headroom and records insufficient-memory cases as `oom` before returning a nonzero exit
+code. Use `--budget-mib 5000 --plan-only` to exercise rejection of the 32K cases.
+
+Each length runs dense FP32 output and indexed FP32 output (every fourth row), with
+seed 0, three warmups and ten timed repetitions. `median_ms` uses CUDA events.
+`candidate_peak_delta_bytes` measures one call above its live inputs, including the
+output and allocator rounding. A separate row-chunked FP32 reference checks all rows
+with absolute and relative tolerances of 1e-4 and requires exact zeros on skipped rows.
+Reference allocations and timing repetitions are outside the peak measurement.
+
 ## Generic backward
 
 The CUDA autograd path uses `_C.fused_logp_backward` when available. It computes
