@@ -13,11 +13,13 @@ GPU. Entry points live in `rl_engine.ops.linear_attn`; kernels live in
 | `gdn_gates`, `gdn_qk_l2norm` | 22 | decay/beta gates and Q/K L2 norm (`vllm_decode_v1` formulas) |
 | `gated_delta_rule_recurrent` | 23 | canonical fixed-order recurrence; same signature as `gated_delta_rule_sequence` |
 
-All entry points take packed variable-length sequences: `cu_seqlens` is a CPU
-int vector, as in the Task 20 contract. Each sequence names its own state slot
-through `indices`: zero-based, unique and nonnegative, with no null sentinel.
-The operators never modify their inputs. A state bank is returned as a new
-tensor in which only the indexed slots change.
+`causal_conv1d_sequence` and `gated_delta_rule_recurrent` take packed
+variable-length sequences: `cu_seqlens` is a CPU int vector, as in the Task 20
+contract. Each sequence names its own state slot through `indices`:
+zero-based, unique and nonnegative, with no null sentinel. The state bank is
+returned as a new tensor in which only the indexed slots change. The gate,
+norm and layout helpers take no packing metadata. No operator modifies its
+inputs.
 
 ## Projection layout (Task 21)
 
@@ -49,7 +51,7 @@ channels. Value head `j` reads Q/K head `j // (HV/H)` in every layout.
 ## Causal convolution (Task 21)
 
 `causal_conv1d_sequence(x[T, C], weight[C, W], conv_state[blocks, C, W-1],
-indices, cu_seqlens, bias=None, activation="silu")` computes each output in
+indices, cu_seqlens, *, bias=None, activation="silu")` computes each output in
 FP32:
 
 ```text

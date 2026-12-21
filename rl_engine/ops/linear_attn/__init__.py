@@ -3,9 +3,7 @@
 
 """Gated DeltaNet device operators (RFC #642 Tasks 21-23).
 
-Entry points, all taking packed variable-length sequences (``cu_seqlens`` on
-the CPU, as in the Task 20 contract) and an explicit state bank addressed by
-``indices``:
+Entry points:
 
 * :func:`causal_conv1d_sequence`: width-W depthwise causal conv with boundary
   state in and out, forward and backward (Task 21);
@@ -15,6 +13,11 @@ the CPU, as in the Task 20 contract) and an explicit state bank addressed by
   (Task 23), same signature and semantics as
   :func:`rl_engine.reference.linear_attn.gated_delta_rule_sequence`;
 * :mod:`.layout`: flat / group-major projection channel permutations (Task 21).
+
+``causal_conv1d_sequence`` and ``gated_delta_rule_recurrent`` take packed
+variable-length sequences (``cu_seqlens`` on the CPU, as in the Task 20
+contract) and an explicit state bank addressed by ``indices``; the gate, norm
+and layout helpers take neither.
 
 The implementations are Triton kernels under
 ``rl_engine/backends/shared/triton/linear_attn``. They are CUDA-qualified only;
@@ -154,7 +157,7 @@ def gated_delta_rule_recurrent(
         A_log32.contiguous(),
         dt_bias32.contiguous(),
         state,
-        indices,
+        indices.contiguous(),  # the kernel reads slot i at ``indices + i``
         torch.tensor(boundaries, dtype=torch.int64).to(mixed_qkv.device),
         num_k_heads=contract.num_k_heads,
         scale=contract.scale,
@@ -208,7 +211,9 @@ def causal_conv1d_sequence(
         weight.contiguous(),
         None if bias is None else bias.contiguous(),
         conv_state.contiguous(),
-        indices,
+        # The kernels read slot ``i`` at ``indices + i``: a strided view (for
+        # example a column of a scheduler's slot table) would name wrong slots.
+        indices.contiguous(),
         torch.tensor(boundaries, dtype=torch.int64).to(x.device),
         build_tiles(boundaries, x.device),
         activation is not None,
