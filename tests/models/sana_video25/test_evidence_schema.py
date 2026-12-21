@@ -1,0 +1,682 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+"""Tests for the SANA-Video 2.5 versioned evidence schema (RFC #1177 row 02)."""
+
+from __future__ import annotations
+
+import json
+import shutil
+from dataclasses import replace
+from typing import Any, Callable
+
+import pytest
+import torch
+
+from rl_engine.models.sana_video25.evidence import (
+    STREAMS,
+    AdapterProvenance,
+    ArtifactRef,
+    Comparison,
+    ComparisonMetrics,
+    EvidenceError,
+    EvidenceManifest,
+    EvidenceReport,
+    NoiseDraw,
+    Schedule,
+    SourceRevision,
+    StepGuidance,
+    StepLedger,
+    StepRecord,
+    StreamGuidance,
+    StreamPair,
+    TensorRecord,
+    TensorStore,
+    ThresholdRef,
+    canonical_bytes,
+    load_evidence,
+    parse_evidence,
+    tensor_digest,
+    verify_tensors,
+)
+from rl_engine.reference.sana_video25 import base_schedule_rng
+
+pytestmark = pytest.mark.unit
+
+NUM_STEPS = base_schedule_rng.STEPS
+VIDEO_SHAPE = (1, 4, 2, 3, 5)
+AUDIO_SHAPE = (1, 6, 4)
+CFG_SCALES = {"video": 3.0, "audio": 7.0}
+CPU_PROFILE = {
+    "profile_id": "synthetic-cpu-v1",
+    "profile_digest": "sha256:" + "0" * 64,
+    "device": {"kind": "cpu", "name": "synthetic", "count": 1},
+    "software": {"torch": "synthetic", "rl_kernel_revision": "synthetic"},
+}
+BASE_WEIGHTS = ArtifactRef(
+    id="synthetic-stub-denoiser",
+    revision="none",
+    size=0,
+    sha256="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+)
+
+# Frozen rlk.tensor.v1 vectors: change them only together with a new schema version.
+GOLDEN_SHA256 = {
+    "arange_f32_2x3": "281e8ddc07ed826c2c73799f90ecbf2e562a07b4739ee6cef2ca87a19334e6b2",
+    "arange_bf16_3x2": "55128bf9149574ca820189a309cf19f145d6d31abe8e7754ae4657e27d45ccb7",
+    "signed_zeros_f32": "87cf4cf421061e9fe3a615817023aa6a153863926a89af2bab9b975430a8eb72",
+    "bool_mask": "1677f55c9905e7bdb74d4bf5888aca1bdfa273d81150444476056923f2bbfdf7",
+    "int64_ids": "14604d0b691f8d3f9f2155f68ef38f07492cd2a829911a35f329a004d69c31b9",
+    "complex128_rope": "fb96a7f071343db3a9f00204068aa8481d4239586a0cf136872b41c9889511a3",
+    "empty_bf16": "28c8c4625bc65b0103d128ed725b7031d764c447761341810235e731ed718515",
+    "scalar_f64": "d78e023d5611066b6d0d146bb3728888f2d9a6e4183da162695938c9dab5515c",
+}
+
+
+def _golden_tensors() -> dict[str, torch.Tensor]:
+    return {
+        "arange_f32_2x3": torch.arange(6, dtype=torch.float32).reshape(2, 3),
+        "arange_bf16_3x2": torch.arange(6, dtype=torch.float32).reshape(3, 2).to(torch.bfloat16),
+        "signed_zeros_f32": torch.tensor([0.0, -0.0], dtype=torch.float32),
+        "bool_mask": torch.tensor([[True, False, True]]),
+        "int64_ids": torch.tensor([1, -2, 3], dtype=torch.int64),
+        "complex128_rope": torch.polar(
+            torch.ones(3, dtype=torch.float64), torch.tensor([0.0, 0.5, 1.0], dtype=torch.float64)
+        ),
+        "empty_bf16": torch.empty(0, 4, dtype=torch.bfloat16),
+        "scalar_f64": torch.tensor(1.5, dtype=torch.float64),
+    }
+
+
+def _make_schedule() -> Schedule:
+    clock = torch.linspace(1, 0, NUM_STEPS + 1, dtype=torch.float32)
+    video = base_schedule_rng.shift_sigma(clock, base_schedule_rng.VIDEO_SHIFT).tolist()
+    audio = base_schedule_rng.shift_sigma(clock, base_schedule_rng.AUDIO_SHIFT).tolist()
+    return Schedule(
+        num_steps=NUM_STEPS,
+        video_sigmas=tuple(video),
+        audio_sigmas=tuple(audio),
+        guidance=tuple(
+            StreamGuidance(video=0.5 <= video[i] <= 1.0, audio=0.3 <= audio[i] <= 1.0)
+            for i in range(NUM_STEPS)
+        ),
+    )
+
+
+def _make_manifest(
+    store: TensorStore, latents: dict[str, torch.Tensor], text: torch.Tensor, seed: int
+) -> EvidenceManifest:
+    return EvidenceManifest.create(
+        case_id=f"synthetic-seed{seed}",
+        split="synthetic",
+        profile=CPU_PROFILE,
+        reference=SourceRevision("NVlabs/Sana", "21146e6d9b154bb9e5821d8c8f4f22afec7746d6"),
+        candidate=SourceRevision("RL-Align/RL-Kernel", "synthetic"),
+        artifacts={"base_weights": BASE_WEIGHTS},
+        adapter=AdapterProvenance.base("base_weights"),
+        inputs={
+            "video_latent_init": store.put(latents["video"]),
+            "audio_latent_init": store.put(latents["audio"]),
+            "text_features": store.put(text),
+            "text_mask": store.put(torch.tensor([[True, True, False]])),
+        },
+        schedule=_make_schedule(),
+        fps=24,
+        prompt_id="synthetic-prompt",
+        tool="tests/models/sana_video25",
+        tool_version="1",
+    )
+
+
+def _make_step(
+    store: TensorStore,
+    schedule: Schedule,
+    step: int,
+    latents: dict[str, torch.Tensor],
+    noise_gen: torch.Generator,
+) -> tuple[StepRecord, dict[str, torch.Tensor]]:
+    """One stub-denoiser update: CFG on active streams, Euler step, video-then-audio re-noise."""
+    flags = schedule.guidance[step]
+    active = flags.video or flags.audio
+    sigmas = {"video": schedule.video_sigmas, "audio": schedule.audio_sigmas}
+    cond = {k: (0.5 * v.float()).to(torch.bfloat16) for k, v in latents.items()}
+    null = {k: (0.25 * v.float()).to(torch.bfloat16) for k, v in latents.items()}
+    guided, after, draws = {}, {}, []
+    for stream in STREAMS:
+        velocity = cond[stream].float()
+        if getattr(flags, stream):
+            velocity = null[stream].float() + CFG_SCALES[stream] * (velocity - null[stream].float())
+        guided[stream] = velocity.to(torch.bfloat16)
+        dt = sigmas[stream][step + 1] - sigmas[stream][step]
+        latent = latents[stream].float() + dt * guided[stream].float()
+        if step < NUM_STEPS - 1:
+            noise = torch.randn(latents[stream].shape, generator=noise_gen).to(torch.bfloat16)
+            draws.append(NoiseDraw(stream=stream, noise=store.put(noise)))
+            latent = latent + 0.01 * noise.float()
+        after[stream] = latent.to(torch.bfloat16)
+
+    def pair(tensors: dict[str, torch.Tensor]) -> StreamPair:
+        return StreamPair(video=store.put(tensors["video"]), audio=store.put(tensors["audio"]))
+
+    record = StepRecord(
+        step=step,
+        sigma_video=sigmas["video"][step : step + 2],
+        sigma_audio=sigmas["audio"][step : step + 2],
+        guidance=StepGuidance(
+            video_active=flags.video, audio_active=flags.audio, null_call_executed=active
+        ),
+        cond_velocity=pair(cond),
+        null_velocity=pair(null) if active else None,
+        guided_velocity=pair(guided),
+        latent_before=pair(latents),
+        latent_after=pair(after),
+        renoise_draws=tuple(draws),
+    )
+    return record, after
+
+
+def _replay_comparison(record: StepRecord, stream: str) -> Comparison:
+    latent = getattr(record.latent_after, stream)
+    return Comparison(
+        boundary="next_latent",
+        stream=stream,
+        tensor=f"latent_after.{stream}",
+        step=record.step,
+        lhs_role="native_replay",
+        rhs_role="native_free_run",
+        lhs=latent,
+        rhs=latent,
+        metrics=ComparisonMetrics.identical(latent.numel),
+        verdict="pass",
+    )
+
+
+def _make_synthetic_report(store: TensorStore, seed: int = 0) -> EvidenceReport:
+    """A passing trajectory_replay report over a stub denoiser; tensors land in ``store``."""
+    gen = torch.Generator().manual_seed(seed)
+    noise_gen = torch.Generator().manual_seed(seed + 7919)
+    latents = {
+        "video": torch.randn(VIDEO_SHAPE, generator=gen).to(torch.bfloat16),
+        "audio": torch.randn(AUDIO_SHAPE, generator=gen).to(torch.bfloat16),
+    }
+    text = torch.randn(1, 3, 8, generator=gen).to(torch.bfloat16)
+    manifest = _make_manifest(store, latents, text, seed)
+    steps = []
+    for step in range(NUM_STEPS):
+        record, latents = _make_step(store, manifest.schedule, step, latents, noise_gen)
+        steps.append(record)
+    return EvidenceReport.create(
+        report_kind="trajectory_replay",
+        manifest=manifest,
+        ledger=StepLedger.create(manifest=manifest, steps=steps),
+        comparisons=[_replay_comparison(record, s) for record in steps for s in STREAMS],
+        notes="synthetic stub-denoiser case; not model evidence",
+    )
+
+
+@pytest.fixture(scope="module")
+def _synthetic(tmp_path_factory) -> tuple[Any, EvidenceReport]:
+    root = tmp_path_factory.mktemp("sana_evidence") / "tensors"
+    return root, _make_synthetic_report(TensorStore(root))
+
+
+@pytest.fixture
+def report(_synthetic) -> EvidenceReport:
+    return _synthetic[1]
+
+
+@pytest.fixture
+def store(_synthetic, tmp_path) -> TensorStore:
+    """A private copy of the tensor store, safe to corrupt."""
+    shutil.copytree(_synthetic[0], tmp_path / "tensors")
+    return TensorStore(tmp_path / "tensors")
+
+
+def _assert_rejected(report: EvidenceReport, edit: Callable[[dict], Any], match: str) -> None:
+    """Apply ``edit`` to a JSON copy of ``report`` and expect ``parse_evidence`` to reject it."""
+    raw = json.loads(report.to_json())
+    edit(raw)
+    with pytest.raises(EvidenceError, match=match):
+        parse_evidence(raw)
+
+
+def _swap(items: list, i: int, j: int) -> None:
+    items[i], items[j] = items[j], items[i]
+
+
+def _manifest(raw: dict) -> dict:
+    return raw["manifest"]
+
+
+def _profile(raw: dict) -> dict:
+    return raw["manifest"]["profile"]
+
+
+def _inputs(raw: dict) -> dict:
+    return raw["manifest"]["inputs"]
+
+
+def _steps(raw: dict) -> list:
+    return raw["ledger"]["steps"]
+
+
+def _comparisons(raw: dict) -> list:
+    return raw["comparisons"]
+
+
+def _reseal_manifest(raw: dict) -> None:
+    """Recompute the manifest digest, as a producer that edited the manifest would."""
+    manifest = EvidenceManifest.from_dict(_manifest(raw), validate=False)
+    _manifest(raw)["manifest_digest"] = manifest.compute_digest()
+
+
+def _reseal_ledger(raw: dict) -> None:
+    """Recompute the step digest chain, so only the semantic check can fire."""
+    ledger = StepLedger.from_dict(raw["ledger"], validate=False)
+    previous = ledger.chain_seed()
+    for record, entry in zip(ledger.steps, _steps(raw)):
+        previous = entry["step_digest"] = record.compute_chained_digest(previous)
+
+
+def test_golden_digest_vectors_are_stable() -> None:
+    actual = {name: tensor_digest(t) for name, t in _golden_tensors().items()}
+    assert actual == GOLDEN_SHA256
+
+
+def test_digest_binds_dtype_shape_and_exact_bits() -> None:
+    values = torch.arange(1008, dtype=torch.float32)
+    a, b = values.reshape(16, 63), values.reshape(63, 16)
+    assert canonical_bytes(a) == canonical_bytes(b)
+    assert tensor_digest(a) != tensor_digest(b)
+    assert tensor_digest(values) != tensor_digest(values.view(torch.int32))
+    assert tensor_digest(torch.tensor([0.0])) != tensor_digest(torch.tensor([-0.0]))
+    nan_a = torch.tensor([0x7FC00000], dtype=torch.int32).view(torch.float32)
+    nan_b = torch.tensor([0x7FC00001], dtype=torch.int32).view(torch.float32)
+    assert tensor_digest(nan_a) != tensor_digest(nan_b)
+
+    # Memory layout does not matter; the logical tensor does.
+    view = torch.randn(4, 6, generator=torch.Generator().manual_seed(1)).t()[1:5:2]
+    assert not view.is_contiguous()
+    assert tensor_digest(view) == tensor_digest(view.contiguous())
+
+    special = torch.tensor([1.0, float("nan"), float("inf"), -float("inf")])
+    record = TensorRecord.from_tensor(special)
+    assert (record.nan_count, record.posinf_count, record.neginf_count) == (1, 1, 1)
+    assert TensorRecord.from_dict(record.to_dict()) == record
+    with pytest.raises(EvidenceError, match="not admitted"):
+        tensor_digest(torch.zeros(2, dtype=torch.uint16))
+
+
+def test_tensor_store_round_trips_and_detects_corruption(tmp_path) -> None:
+    store = TensorStore(tmp_path)
+    for tensor in _golden_tensors().values():
+        loaded = store.load(store.put(tensor))
+        assert loaded.dtype == tensor.dtype and loaded.shape == tensor.shape
+        assert canonical_bytes(loaded) == canonical_bytes(tensor)
+
+    record = store.put(torch.arange(8, dtype=torch.float32))
+    path = store.path_for(record.sha256)
+    payload = bytearray(path.read_bytes())
+    payload[5] ^= 0x01
+    path.write_bytes(bytes(payload))
+    assert store.verify(record).startswith("recomputed sha256")
+    path.write_bytes(bytes(payload[:-4]))
+    assert store.verify(record).startswith("size")
+    path.unlink()
+    assert store.verify(record) == "missing"
+    with pytest.raises(EvidenceError, match="no stored bytes"):
+        store.load(record)
+
+
+def test_lora_adapter_provenance(report) -> None:
+    manifest = report.manifest
+    artifacts = {**manifest.artifacts, "lora": replace(BASE_WEIGHTS, id="lora-r32")}
+    for mode in ("unmerged", "merged"):
+        adapter = AdapterProvenance.lora(
+            base_artifact="base_weights",
+            adapter_artifact="lora",
+            rank=32,
+            alpha=32.0,
+            merge_mode=mode,
+        )
+        lora = replace(manifest, artifacts=artifacts, adapter=adapter)
+        lora = replace(lora, manifest_digest=lora.compute_digest())
+        assert parse_evidence(json.loads(lora.to_json())).adapter == adapter
+
+    with pytest.raises(EvidenceError, match="rank must be an integer >= 1"):
+        replace(adapter, rank=0)
+    with pytest.raises(EvidenceError, match="a LoRA run is 'unmerged' or 'merged'"):
+        replace(adapter, merge_mode="none")
+    with pytest.raises(EvidenceError, match=r"adapter\.adapter_artifact 'lora' is not an entry"):
+        replace(manifest, adapter=adapter)
+
+
+def test_negative_missing_profile_fields_rejected(report) -> None:
+    _assert_rejected(
+        report,
+        lambda raw: _profile(raw).pop("profile_digest"),
+        r"profile\.profile_digest is missing",
+    )
+    _assert_rejected(
+        report,
+        lambda raw: _profile(raw)["software"].update(torch=""),
+        r"profile\.software\.torch is missing",
+    )
+    # A CUDA profile must also name the device capability.
+    _assert_rejected(
+        report,
+        lambda raw: _profile(raw)["device"].update(kind="cuda"),
+        r"profile\.device\.capability is missing",
+    )
+
+
+def test_negative_manifest_identity_rejected(report) -> None:
+    _assert_rejected(
+        report,
+        lambda raw: _manifest(raw).update(prompt_id="other"),
+        r"manifest\.manifest_digest: corrupted",
+    )
+    # A resealed manifest no longer matches the ledger that names it.
+    _assert_rejected(
+        report,
+        lambda raw: (_manifest(raw).update(prompt_id="other"), _reseal_manifest(raw)),
+        r"ledger\.manifest_digest: ledger names",
+    )
+    _assert_rejected(
+        report, lambda raw: _inputs(raw).pop("text_mask"), r"inputs\.text_mask is missing"
+    )
+    _assert_rejected(
+        report,
+        lambda raw: _swap(_manifest(raw)["schedule"]["video_sigmas"], 5, 6),
+        r"manifest\.schedule: video_sigmas must be non-increasing",
+    )
+    _assert_rejected(
+        report,
+        lambda raw: _manifest(raw).update(text_msak=1),
+        r"manifest has unknown field\(s\): text_msak",
+    )
+    _assert_rejected(
+        report,
+        lambda raw: _manifest(raw)["adapter"].update(merge_mode="merged"),
+        r"manifest\.adapter: a base run has merge_mode 'none'",
+    )
+
+
+def test_negative_ledger_sampler_order_rejected(report) -> None:
+    _assert_rejected(
+        report,
+        lambda raw: _steps(raw)[0]["renoise_draws"].reverse(),
+        r"ledger\.steps\[0\]: renoise_draws: draw order \['audio', 'video'\]",
+    )
+    _assert_rejected(
+        report,
+        lambda raw: _steps(raw)[0].update(renoise_draws=[]),
+        r"ledger\.steps\[0\]\.renoise_draws: a nonterminal update needs 2 draws, found 0",
+    )
+    _assert_rejected(
+        report,
+        lambda raw: _steps(raw)[-1].update(renoise_draws=_steps(raw)[-2]["renoise_draws"]),
+        r"ledger\.steps\[29\]\.renoise_draws: the last update must not draw noise",
+    )
+    _assert_rejected(
+        report,
+        lambda raw: _steps(raw)[-1]["guidance"].update(null_call_executed=True),
+        r"null_call_executed is True but guidance active=False",
+    )
+
+    # Swapping two tensor roles keeps every record valid but breaks the digest chain.
+    def swap_velocities(raw: dict) -> None:
+        record = _steps(raw)[3]
+        record["cond_velocity"], record["guided_velocity"] = (
+            record["guided_velocity"],
+            record["cond_velocity"],
+        )
+
+    _assert_rejected(report, swap_velocities, r"ledger\.steps\[3\]\.step_digest: corrupted")
+
+
+def test_negative_missing_steps_rejected(report) -> None:
+    _assert_rejected(
+        report, lambda raw: _steps(raw).pop(17), r"ledger\.steps: missing step\(s\) \[17\] of 30"
+    )
+    # A huge declared count lists only the first missing steps.
+    _assert_rejected(
+        report,
+        lambda raw: raw["ledger"].update(num_steps=10**8),
+        r"missing step\(s\) \[30, 31, 32, 33, 34, 35\]\.\.\. of 100000000",
+    )
+    _assert_rejected(
+        report,
+        lambda raw: _swap(_steps(raw), 4, 5),
+        r"ledger\.steps\[5\]\.step: step 4 follows step 5",
+    )
+
+
+def test_negative_ledger_disagrees_with_manifest(report) -> None:
+    _assert_rejected(
+        report,
+        lambda raw: raw["ledger"].update(case_id="other"),
+        r"ledger\.case_id: 'other' != manifest 'synthetic-seed0'",
+    )
+    # A resealed ledger still has to follow the manifest sigma table.
+    _assert_rejected(
+        report,
+        lambda raw: (_steps(raw)[3]["sigma_video"].__setitem__(1, 0.0), _reseal_ledger(raw)),
+        r"ledger\.steps\[3\]\.sigma_video: does not match the manifest sigma table",
+    )
+
+
+def test_negative_report_verdicts_rejected(report) -> None:
+    _assert_rejected(
+        report,
+        lambda raw: _comparisons(raw)[41].update(verdict="fail"),
+        r"report\.verdict: pass while comparison\(s\) \[41\] did not pass",
+    )
+    _assert_rejected(
+        report,
+        lambda raw: raw.update(first_failure=0),
+        r"report\.first_failure: expected None, got 0",
+    )
+    _assert_rejected(
+        report,
+        lambda raw: _comparisons(raw)[0].update(lhs_role="bf16_candidate"),
+        r"comparisons\[0\]: \(bf16_candidate, native_free_run\) not allowed",
+    )
+    _assert_rejected(
+        report,
+        lambda raw: _comparisons(raw)[2]["metrics"].update(bitwise_equal=False),
+        r"comparisons\[2\]: metrics\.bitwise_equal claims different bytes",
+    )
+    _assert_rejected(
+        report,
+        lambda raw: _comparisons(raw)[0]["metrics"].update(numel=1, finite_lhs=1, finite_rhs=1),
+        r"comparisons\[0\]: metrics\.numel 1 != lhs numel 120",
+    )
+    _assert_rejected(
+        report,
+        lambda raw: _comparisons(raw)[0]["lhs"].update(nan_count=1),
+        r"comparisons\[0\]: lhs: records non-finite values",
+    )
+
+
+def test_accuracy_pass_needs_threshold_ref(report) -> None:
+    raw = json.loads(report.to_json())
+    raw["report_kind"] = "forward_accuracy"
+    for entry in raw["comparisons"]:
+        entry.update(
+            lhs_role="bf16_candidate",
+            rhs_role="fp32_reference",
+            threshold={"threshold_id": "sana25.next_latent", "registry_version": 1},
+        )
+    assert parse_evidence(raw).report_kind == "forward_accuracy"
+
+    raw["comparisons"][3]["threshold"] = None
+    with pytest.raises(
+        EvidenceError, match=r"comparisons\[3\]\.threshold: forward_accuracy needs a threshold"
+    ):
+        parse_evidence(raw)
+
+
+def test_negative_replay_must_follow_ledger(report) -> None:
+    def rhs_from_other_step(raw: dict) -> None:
+        other = _steps(raw)[1]["latent_after"]["video"]
+        _comparisons(raw)[0].update(lhs=other, rhs=other)
+
+    _assert_rejected(
+        report,
+        rhs_from_other_step,
+        r"comparisons\[0\]\.rhs: is not the ledger latent_after of step 0 stream video",
+    )
+    _assert_rejected(
+        report,
+        lambda raw: raw.update(ledger=None),
+        r"ledger: trajectory_replay needs the step ledger",
+    )
+    _assert_rejected(
+        report,
+        lambda raw: _comparisons(raw).pop(7),
+        r"comparisons: no comparison for \(step, stream\) \[\(3, 'audio'\)\]",
+    )
+
+
+def test_operator_scope_report_without_ledger(tmp_path) -> None:
+    store = TensorStore(tmp_path)
+    reference = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+    lhs, rhs = store.put(reference + 1e-3), store.put(reference)
+    manifest = EvidenceManifest.create(
+        case_id="operator-linear-attention",
+        split="calibration",
+        profile=CPU_PROFILE,
+        reference=SourceRevision("NVlabs/Sana", "21146e6d9b154bb9e5821d8c8f4f22afec7746d6"),
+        candidate=SourceRevision("RL-Align/RL-Kernel", "synthetic"),
+        artifacts={"base_weights": BASE_WEIGHTS},
+        adapter=AdapterProvenance.base("base_weights"),
+        inputs={"x": rhs},
+        tool="tests/models/sana_video25",
+        tool_version="1",
+        evidence_scope="operator",
+    )
+    comparison = Comparison(
+        boundary="linear_attention.out",
+        stream="shared",
+        tensor="out",
+        step=None,
+        lhs_role="bf16_candidate",
+        rhs_role="fp32_reference",
+        lhs=lhs,
+        rhs=rhs,
+        metrics=ComparisonMetrics(
+            numel=6,
+            max_abs=1e-3,
+            rel_l2=1e-4,
+            cosine=1.0,
+            finite_lhs=6,
+            finite_rhs=6,
+            bitwise_equal=False,
+            violations=0,
+        ),
+        verdict="pass",
+        threshold=ThresholdRef("sana25.linear_attention.out", 1),
+    )
+    report = EvidenceReport.create(
+        report_kind="forward_accuracy", manifest=manifest, comparisons=[comparison]
+    )
+    assert (report.verdict, report.first_failure) == ("pass", None)
+    assert parse_evidence(json.loads(report.to_json())).to_json() == report.to_json()
+    verify_tensors(report, store)
+
+
+def test_negative_unknown_schema_versions_rejected(tmp_path, report) -> None:
+    _assert_rejected(
+        report,
+        lambda raw: raw.update(schema_version="sana_video25.evidence.v99"),
+        r"^schema_version: unsupported schema version 'sana_video25\.evidence\.v99'",
+    )
+    _assert_rejected(
+        report,
+        lambda raw: raw["manifest"].update(schema_version="sana_video25.evidence.v0"),
+        r"^manifest\.schema_version: unsupported schema version",
+    )
+    _assert_rejected(
+        report,
+        lambda raw: raw["ledger"].update(schema_version="sana_video25.evidence.v0"),
+        r"^ledger\.schema_version: unsupported schema version",
+    )
+    path = tmp_path / "doc.json"
+    path.write_text('{"schema_version": "sana_video25.evidence.v99", "kind": "report"}')
+    with pytest.raises(EvidenceError, match="unsupported schema version"):
+        load_evidence(path)
+
+
+def test_negative_malformed_json_files_rejected(tmp_path) -> None:
+    cases = {
+        '{"schema_version": "sana_video25.evidence.v1", "kind": "manifest", "split": NaN}': (
+            "invalid evidence JSON"
+        ),
+        '{"schema_version": "sana_video25.evidence.v1", "kind": "manifest", "kind": "x"}': (
+            "invalid evidence JSON"
+        ),
+        '{"schema_version": "sana_video25.evidence.v1", "kind": "trace"}': "kind must be one of",
+    }
+    path = tmp_path / "doc.json"
+    for text, match in cases.items():
+        path.write_text(text)
+        with pytest.raises(EvidenceError, match=match):
+            load_evidence(path)
+    path.write_bytes(b'{"kind": "\xff"}')
+    with pytest.raises(EvidenceError, match="not UTF-8 text"):
+        load_evidence(path)
+
+
+def test_synthetic_report_round_trips_and_validates(tmp_path, report, store) -> None:
+    verify_tensors(report, store)
+    path = tmp_path / "report.json"
+    path.write_text(report.to_json(), encoding="utf-8")
+    loaded = load_evidence(path)
+    assert isinstance(loaded, EvidenceReport)
+    assert loaded.to_json() == report.to_json()
+
+    # The manifest and the ledger are also standalone documents.
+    for document in (report.manifest, report.ledger):
+        assert parse_evidence(json.loads(document.to_json())).to_json() == document.to_json()
+
+    # The same seed rebuilds byte-identical evidence.
+    again = _make_synthetic_report(TensorStore(tmp_path / "again"))
+    assert again.to_json() == report.to_json()
+
+    ledger = report.ledger
+    assert ledger.manifest_digest == report.manifest.compute_digest()
+    draws = [draw.stream for record in ledger.steps for draw in record.renoise_draws]
+    assert len(ledger.steps) == NUM_STEPS and len(draws) == 2 * (NUM_STEPS - 1)
+    assert draws[:2] == ["video", "audio"] and ledger.steps[-1].renoise_draws == ()
+    assert len(report.comparisons) == 2 * NUM_STEPS
+
+
+def test_negative_corrupt_tensors_rejected(report, store) -> None:
+    # One flipped bit in a stored tensor.
+    audio = report.ledger.steps[7].latent_after.audio
+    path = store.path_for(audio.sha256)
+    payload = path.read_bytes()
+    path.write_bytes(bytes([payload[0] ^ 0x80]) + payload[1:])
+    with pytest.raises(EvidenceError, match=r"recorded [0-9a-f]{64}, recomputed sha256"):
+        verify_tensors(report, store)
+    path.write_bytes(payload)
+
+    # The digest does not cover the non-finite counts; the store check recomputes them.
+    inputs = dict(report.manifest.inputs)
+    video = inputs["video_latent_init"]
+    forged = replace(
+        report.manifest, inputs={**inputs, "video_latent_init": replace(video, nan_count=1)}
+    )
+    with pytest.raises(EvidenceError, match=r"video_latent_init\.nan_count: records 1, stored"):
+        verify_tensors(forged, store)
+
+    # Same sha256 and byte count under another shape must not reuse a cached result.
+    forged = replace(
+        report.manifest, inputs={**inputs, "zz_same_sha": replace(video, shape=(4, 2, 3, 5, 1))}
+    )
+    with pytest.raises(EvidenceError, match=r"zz_same_sha: recorded [0-9a-f]{64}, recomputed"):
+        verify_tensors(forged, store)
+
+    store.path_for(inputs["text_mask"].sha256).unlink()
+    with pytest.raises(EvidenceError, match=r"manifest\.inputs\.text_mask: no stored bytes"):
+        verify_tensors(report, store)
