@@ -557,6 +557,7 @@ def test_backward_correctness(name, gemm):
     )
 
 
+@pytest.mark.cuda_only
 def test_tensor_core_accuracy_without_cancellation():
     """Accuracy sanity for the opt-in tensor-core path on non-negative operands.
 
@@ -577,6 +578,22 @@ def test_tensor_core_accuracy_without_cancellation():
         out = deterministic_gemm(a, b).float()
         ref = _k_tree_gemm(a, b).float()
         torch.testing.assert_close(out, ref, atol=thresholds["atol"], rtol=thresholds["rtol"])
+
+        # Backward paths (dA, dB, db_transposed) share the tensor-core kernel;
+        # exercise them on non-negative operands so cancellation cannot hide a
+        # shared backward arithmetic error.
+        aa = a.detach().requires_grad_(True)
+        bb = b.detach().requires_grad_(True)
+        grad_out = _rand(M, N).abs()
+        deterministic_gemm(aa, bb).backward(grad_out)
+        expected_da = _k_tree_gemm(grad_out, bb.detach().t().contiguous())
+        expected_db = _k_tree_gemm(aa.detach().t().contiguous(), grad_out)
+        torch.testing.assert_close(
+            aa.grad.float(), expected_da.float(), atol=thresholds["atol"], rtol=thresholds["rtol"]
+        )
+        torch.testing.assert_close(
+            bb.grad.float(), expected_db.float(), atol=thresholds["atol"], rtol=thresholds["rtol"]
+        )
 
 
 @pytest.mark.parametrize("name,gemm", _BACKENDS)

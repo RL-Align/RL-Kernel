@@ -98,6 +98,7 @@ def test_det_gemm_tc_does_not_bind_sm90_moe(monkeypatch) -> None:
     cxx = extension["extra_compile_args"]["cxx"]
     assert "-DRL_KERNEL_ENABLE_DET_GEMM_TC" in nvcc
     assert "-DRL_KERNEL_ENABLE_DET_GEMM_TC" in cxx
+    assert "-gencode=arch=compute_90,code=sm_90" not in nvcc
     # The SM90-wide macro must stay off, or the SM90 MoE code paths would compile.
     assert "-DRL_KERNEL_ENABLE_SM90" not in nvcc
     assert "-DRL_KERNEL_ENABLE_SM90" not in cxx

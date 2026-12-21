@@ -295,12 +295,16 @@ def get_extensions():
             cc_major, cc_minor = torch.cuda.get_device_capability()
             enable_sm90 = os.environ.get("KERNEL_ALIGN_FORCE_SM90") == "1"
             enable_moe_sm90 = os.environ.get("KERNEL_ALIGN_MOE_SM90") == "1"
+            enable_det_gemm_tc = (
+                os.environ.get("KERNEL_ALIGN_DET_GEMM_TC") == "1"
+                or os.environ.get("KERNEL_ALIGN_DET_GEMM_SM90") == "1"
+            )
             if enable_moe_sm90 and cc_major != 9:
                 raise RuntimeError(
                     "KERNEL_ALIGN_MOE_SM90=1 requires an SM90 (Hopper) build target, "
                     f"got compute capability {cc_major}.{cc_minor}"
                 )
-            if not enable_sm90 and not enable_moe_sm90:
+            if not enable_sm90 and not enable_moe_sm90 and not enable_det_gemm_tc:
                 # SM90 build emits 90a below; mixing plain compute_90 breaks TMA ptxas.
                 nvcc_flags.append(
                     f"-gencode=arch=compute_{cc_major}{cc_minor},code=sm_{cc_major}{cc_minor}"
@@ -410,10 +414,6 @@ def get_extensions():
             # the MoE sources. Independent of the fused_logp SM90 bundle (which
             # currently fails ptxas on CUDA 12.4 due to shared::cta in
             # tma_utils.cuh); det_gemm has its own gemm/det_gemm_tma.cuh.
-            enable_det_gemm_tc = (
-                os.environ.get("KERNEL_ALIGN_DET_GEMM_TC") == "1"
-                or os.environ.get("KERNEL_ALIGN_DET_GEMM_SM90") == "1"
-            )
             if enable_det_gemm_tc:
                 if cc_major < 9:
                     raise RuntimeError(
