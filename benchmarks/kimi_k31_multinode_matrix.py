@@ -340,10 +340,12 @@ def main() -> None:
         except mm.MeshError as exc:
             res = {"error": {"code": exc.code, "message": str(exc)}}
             status = "rejected"
-        except Exception as exc:  # recorded, the matrix goes on
-            res = {"error": {"code": "exception", "message": repr(exc),
-                             "traceback": traceback.format_exc()[-4000:]}}  # fmt: skip
-            status = "error"
+        except Exception:
+            # The other ranks may already wait in one of the cell's collectives, so this rank
+            # cannot join the gather below: leave the traceback and let torchrun stop the job.
+            (out / "errors").mkdir(parents=True, exist_ok=True)
+            (out / "errors" / f"{spec.cell_id}__rank{rank}.txt").write_text(traceback.format_exc())
+            raise
         gathered: list[Any] = [None] * world
         dist.all_gather_object(gathered, res)
         if rank == 0:
@@ -487,9 +489,11 @@ def _summarize(args, out: Path, cells, reports, env, world, local_world, total_s
     if args.reference:
         summary["reference_source"] = str(Path(args.reference).name)
     (out / "summary.json").write_text(mm.stable_json(summary))
-    strict = [c for c in summary["cells"] if c["strict"] and c["status"] == "ran"]
-    ok = all(c.get("bitwise_equal_all") for c in strict)
-    print(f"[k31-37] world {world} ({nodes} nodes): strict cells {len(strict)}, all bitwise: {ok}")
+    strict = [c for c in summary["cells"] if c["strict"]]
+    ran = [c for c in strict if c["status"] == "ran"]
+    ok = len(ran) == len(strict) and all(c.get("bitwise_equal_all") for c in ran)
+    print(f"[k31-37] world {world} ({nodes} nodes): strict cells ran {len(ran)}/{len(strict)}, "
+          f"all bitwise: {ok}")  # fmt: skip
     for c in summary["cells"]:
         drift = c.get("first_drift")
         print(

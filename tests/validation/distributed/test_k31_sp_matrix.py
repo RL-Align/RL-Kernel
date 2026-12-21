@@ -7,6 +7,7 @@ from __future__ import annotations
 import os
 import socket
 from datetime import timedelta
+from typing import Any
 
 import pytest
 import torch
@@ -122,14 +123,34 @@ def test_cases_cells_and_manifest():
     assert not any(c.strict for c in spm.SP_NEGATIVE_CONTROLS + spm.SP_PRIOR_ART_CASES)
     with pytest.raises(spm.SPLayoutError):
         spm.SPCase(reduce_scatter="ring_bf16")
-    for preset in ("node1", "node2"):
+    node_gpus = {"node1": 8, "node2": 8, "node1x4": 4, "node2x4": 4}
+    for preset in spm.PRESETS:
         cells = spm.preset_cells(preset)
         keys = [c.key for c in cells]
         assert len(keys) == len(set(keys))
+        world = node_gpus[preset] * (2 if preset.startswith("node2") else 1)
         for cell in cells:
             assert cell.reference().key in keys, cell
             assert cell.case in spm.ALL_SP_CASES
-            assert cell.group_size <= (8 if preset == "node1" else 16)
+            assert world % cell.group_size == 0, (preset, cell)
+            spec = tpm.FIXTURES[cell.fixture]
+            spm.validate_sp_layout(
+                tpm.K31TPGeometry(),
+                tokens=sum(spec["seqlens"]),
+                num_layers=spec["num_layers"],
+                tp=cell.tp,
+                sp=cell.sp,
+                pp=cell.pp,
+                local_world=node_gpus[preset],
+            )
+    # The 8-GPU presets do not fit 4-GPU nodes: TP8/SP8 must fail closed there.
+    with pytest.raises(spm.SPLayoutError) as err:
+        spm.validate_sp_layout(
+            tpm.K31TPGeometry(), tokens=3072, num_layers=13, tp=8, sp=True, local_world=4
+        )
+    assert err.value.code == "tp_group_crosses_node"
+    with pytest.raises(ValueError):
+        spm.preset_cells("node3")
     manifest = spm.manifest()
     assert manifest["reduction_order"]["reduce_scatter"].startswith("fixed_tree_fp32_rank_asc")
     assert manifest["placement"]["tp_region.exit"].startswith("reduce_scatter")
@@ -208,7 +229,7 @@ def _worker(rank: int, world: int, port: int, fixture: str, queue) -> None:
         timeout=timedelta(minutes=10),
     )
     try:
-        results = {}
+        results: dict[Any, Any] = {}
         ref_ctx = spm.SPContext(tp_size=1, tp_rank=0, group=None, case=tpm.STRICT_CASE)
         results[(1, False, 1, "strict")] = _payload(spm.run_sp_chain(fixture, ref_ctx))
         cases = [spm.STRICT_SP_CASE] + [
@@ -262,7 +283,7 @@ def _worker(rank: int, world: int, port: int, fixture: str, queue) -> None:
                 }
             else:
                 part = None
-            parts = [None] * world
+            parts: list[Any] = [None] * world
             dist.all_gather_object(parts, part)
             if rank == world - 1:
                 lead = sorted(
