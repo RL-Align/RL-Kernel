@@ -61,6 +61,17 @@ backward and materializes FP32 intermediates. It needs quadratic memory.
 A missing backend raises an error. Compare exact bytes within one backend,
 build and device. Different arithmetic schedules are checked for accuracy.
 
+| Selection | Implementation | Scope |
+| --- | --- | --- |
+| `fa4` | `StrictFlashAttention4Core` through the CuTe interface | Default for BF16 training and rollout on SM90 |
+| `materialized` | `_C.deterministic_attention_forward` and `_C.deterministic_attention_backward` | Explicit CUDA audit path |
+| PyTorch | `reference_nope_gqa` | Independent accuracy checks only |
+| ROCm | None | Unsupported by this binding |
+
+The registry exposes only the FA4 binding for CP1 with the TP layouts
+above. Choose the audit backend explicitly at the operator or cache
+entry point. Keep the same backend for the lifetime of a request.
+
 `nope_gqa_attention_prefill` and `nope_gqa_attention_decode` both
 append to a caller-owned cache. Decode requires one new token per row.
 Group requests with the same cursor. The optional host `block_table`
@@ -99,10 +110,18 @@ and paged FA3. Both paths start with preallocated storage and prepared
 metadata. It verifies outputs against FP64 and checks the strict output
 and LSE against their dense counterparts before timing.
 
+Both benchmarks use decode batches 1, 8, 32, 64 and 128 with KV lengths
+512, 2,048 and 8,192. Single-request prefill covers 128, 512, 2,048 and
+4,096 tokens. The dense run adds training at 1,024, 2,048 and 4,096
+tokens. The paged run adds a 129-token suffix after a 421-token prefix.
+The recorded H100 NVL and H200 runs used vLLM 0.33.0, three warmups and
+15 repetitions. See `reports/experiments/nemotron3/` for the raw samples.
+
 ```bash
+python -m pytest -q tests/reference/test_nemotron3_nope_gqa.py
 python -m pytest -q tests/ops/attention/test_nope_gqa_nemotron3.py
 python -m benchmarks.operators.attention.benchmark_nemotron3_nope_gqa \
-    --out reports/experiments/nemotron3/nemotron3-nope-gqa-hopper.json
+    --out artifacts/nemotron3/nope-gqa-dense.json
 python -m benchmarks.operators.attention.benchmark_nemotron3_paged \
-    --out reports/experiments/nemotron3/nemotron3-nope-gqa-paged-h200.json
+    --out artifacts/nemotron3/nope-gqa-paged.json
 ```
