@@ -75,6 +75,8 @@ and the check; `rl_engine/models/qwen3_8/operator_sites.py` lists what must appe
 `n` layers, for train (forward, backward) and rollout (prefill, decode; chunked prefill is
 checked when recorded). With `RL_KERNEL_MODE=strict` a missing operator or field raises; `audit`
 reports; `auto` and `off` skip.
+The `operator_sites` command below always checks: it raises under strict, otherwise audits, and
+exits 1 on any problem.
 
 ```bash
 python -m rl_engine.models.qwen3_8.operator_sites --num-layers 4 train.json rollout.json

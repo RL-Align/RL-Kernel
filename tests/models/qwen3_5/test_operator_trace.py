@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 import pytest
 import torch
@@ -213,6 +213,28 @@ def test_trace_files_round_trip_and_keep_missing_fields_missing(tmp_path, sites)
     path.write_text(json.dumps(payload))
     with pytest.raises(trace.OperatorTraceError, match="unknown record fields"):
         trace.load_records([path])
+
+
+@pytest.mark.parametrize("env", ["off", "auto", "audit"])
+def test_check_command_fails_on_problems_outside_strict(tmp_path, sites, monkeypatch, env):
+    monkeypatch.setenv("RL_KERNEL_MODE", env)
+    path = tmp_path / "trace.json"
+    records = [asdict(record) for record in _complete(sites)]
+    for rows, expected in ((records, 0), (records[1:], 1)):
+        path.write_text(json.dumps({"schema": trace.SCHEMA, "records": rows}))
+        assert qwen.main([str(path), "--num-layers", "4"]) == expected
+
+
+@pytest.mark.parametrize("env", [None, "strict"])
+def test_check_command_raises_under_strict(tmp_path, monkeypatch, env):
+    if env is None:
+        monkeypatch.delenv("RL_KERNEL_MODE", raising=False)
+    else:
+        monkeypatch.setenv("RL_KERNEL_MODE", env)
+    path = tmp_path / "trace.json"
+    path.write_text(json.dumps({"schema": trace.SCHEMA, "records": []}))
+    with pytest.raises(trace.OperatorTraceError, match="problem"):
+        qwen.main([str(path), "--num-layers", "4"])
 
 
 def _tiny_reference_model():

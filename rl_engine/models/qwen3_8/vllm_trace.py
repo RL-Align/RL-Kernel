@@ -41,6 +41,8 @@ def write_vllm_model_dir(fixture_dir: str | Path, work_dir: str | Path) -> Path:
     """A text-only ``Qwen3_5ForCausalLM`` view of a fixture: new config, same weight file."""
 
     fixture_dir, work_dir = Path(fixture_dir).resolve(), Path(work_dir).resolve()
+    if work_dir == fixture_dir:
+        raise ValueError("work_dir must differ from fixture_dir: its config.json is rewritten")
     config = json.loads((fixture_dir / "config.json").read_text(encoding="utf-8"))
     text = dict(config["text_config"])
     text.update(
@@ -52,8 +54,9 @@ def write_vllm_model_dir(fixture_dir: str | Path, work_dir: str | Path) -> Path:
     work_dir.mkdir(parents=True, exist_ok=True)
     (work_dir / "config.json").write_text(json.dumps(text, indent=1) + "\n", encoding="utf-8")
     weights = work_dir / "model.safetensors"
-    if not weights.exists():
-        weights.symlink_to(fixture_dir / "model.safetensors")
+    if weights.is_symlink():  # from an earlier call, maybe for another fixture
+        weights.unlink()
+    weights.symlink_to(fixture_dir / "model.safetensors")
     return work_dir
 
 

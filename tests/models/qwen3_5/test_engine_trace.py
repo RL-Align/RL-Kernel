@@ -123,6 +123,24 @@ def test_vllm_model_dir_is_a_text_only_view_of_the_fixture(tmp_path):
     assert (work / "model.safetensors").read_bytes() == b"weights"
 
 
+def test_vllm_model_dir_follows_the_fixture_it_was_last_built_from(tmp_path):
+    fixtures = []
+    for name in ("l4", "l8"):
+        fixture = tmp_path / name
+        fixture.mkdir()
+        (fixture / "model.safetensors").write_bytes(name.encode())
+        (fixture / "config.json").write_text(json.dumps({"text_config": {}}))
+        fixtures.append(fixture)
+
+    for fixture in fixtures:
+        work = vllm_trace.write_vllm_model_dir(fixture, tmp_path / "work")
+    assert (work / "model.safetensors").read_bytes() == b"l8"
+
+    with pytest.raises(ValueError, match="must differ"):
+        vllm_trace.write_vllm_model_dir(fixtures[0], fixtures[0])
+    assert (fixtures[0] / "model.safetensors").read_bytes() == b"l4"
+
+
 def test_recipe_flags_name_the_native_gdn_and_the_fixture(tmp_path):
     argv = megatron_trace.recipe_argv(tmp_path, 8)
     assert argv[argv.index("--qwen-gdn-implementation") + 1] == "megatron"

@@ -8,6 +8,9 @@ layer schedule comes from the row 02 fingerprint, so a slice of ``n`` layers lis
 sites of the checkpoint's first ``n`` layers.
 
     python -m rl_engine.models.qwen3_8.operator_sites --num-layers 4 train.json rollout.json
+
+The command always checks: it raises under strict (``--mode``, else RL_KERNEL_MODE, which
+defaults to strict), otherwise it audits and exits 1 on any problem.
 """
 
 from __future__ import annotations
@@ -16,6 +19,7 @@ import argparse
 from collections.abc import Iterable
 
 from rl_engine.models.qwen3_8.arch_fingerprint import load_arch_fingerprint
+from rl_engine.runtime.policy import rl_kernel_mode_policy
 from rl_engine.runtime.provenance.operator_trace import (
     OPTIONAL_PHASES,
     SIDE_PHASES,
@@ -118,20 +122,27 @@ def main(argv: Iterable[str] | None = None) -> int:
     parser.add_argument("--num-layers", type=int, required=True)
     parser.add_argument("--side", action="append", choices=sorted(SIDE_PHASES))
     parser.add_argument("--world-size", type=int, default=1)
-    parser.add_argument("--mode", default=None, help="strict or audit; default RL_KERNEL_MODE")
+    parser.add_argument(
+        "--mode",
+        choices=("strict", "audit"),
+        help="default: strict if RL_KERNEL_MODE is strict or unset, else audit",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     sides = tuple(args.side) if args.side else tuple(SIDE_PHASES)
+    # The library check is skipped under auto and off; a check command must not report that
+    # as a clean trace.
+    strict = rl_kernel_mode_policy(args.mode).require_complete_trace
     problems = check_operator_trace(
         load_records(args.traces),
         operator_sites(args.num_layers, sides),
         world_size=args.world_size,
-        mode=args.mode,
+        mode="strict" if strict else "audit",
     )
     for problem in problems:
         print(problem)
     print(f"{len(problems)} problem(s)")
-    return 0
+    return 1 if problems else 0
 
 
 if __name__ == "__main__":
