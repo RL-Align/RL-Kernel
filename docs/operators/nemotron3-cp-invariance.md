@@ -163,7 +163,7 @@ The long schedule uses tied weights at the first reported length.
 
 | File | Grid | Device types | TP×CP | Cases | First length | Integration |
 | --- | --- | --- | --- | ---: | ---: | --- |
-| `nemotron3-cp-invariance-cross-node.json` | 2×1 | H100 NVL + H200 | 1×2 | 13 | 4,096 | `5bcbc825` |
+| `nemotron3-cp-invariance-cross-node.json` | 2×1 | H100 NVL + H200 | 1×2 | 13 | 4,096 | `5bab0fc7` |
 | `nemotron3-cp-invariance-local-cp2.json` | 1×2 | H100 NVL | 1×2 | 6 | 512 | `5bab0fc7` |
 
 The JSON records a temporary integration commit. To reproduce its tree,
@@ -173,5 +173,4 @@ identify the inputs even when a new merge has a different timestamp.
 
 | Integration | Attention | Mamba | CP | Git tree |
 | --- | --- | --- | --- | --- |
-| `5bcbc825` | `8cff9cea` | `69b47752` | `cbf5b362` | `20cb7e8c4d39b7d408a75c366cddb92a961dd0ad` |
 | `5bab0fc7` | `e81f705f` | `61471888` | `3f14a814` | `48a243fc2e1cc02c09acfc81dea4edeb9a74437f` |
