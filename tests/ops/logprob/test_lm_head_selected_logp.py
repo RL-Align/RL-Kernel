@@ -344,7 +344,7 @@ def test_the_recompute_flag_is_explicit_and_boolean():
             torch.zeros(1, dtype=torch.long),
             independent_recompute=1,
         )
-    with pytest.raises(TypeError):
+    with pytest.raises(TypeError, match="independent_recompute"):
         lm_head_selected_logp(  # type: ignore[call-arg]
             torch.empty(1, 4), torch.empty(8, 4), torch.zeros(1, dtype=torch.long)
         )
