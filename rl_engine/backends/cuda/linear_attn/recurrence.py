@@ -38,6 +38,8 @@ def validate_recurrence_arguments(
     if q.ndim != 3 or q.shape != k.shape or q.dtype != torch.float32 or k.dtype != torch.float32:
         raise ValueError("q and k must be FP32 [T, H, K]")
     tokens, heads, dim = q.shape
+    if heads <= 0 or dim <= 0:
+        raise ValueError("H and K must be positive")
     if v.ndim != 3 or v.shape[0] != tokens or v.shape[2] != dim or v.shape[1] % heads:
         raise ValueError("v must be [T, HV, V] with V == K and HV a multiple of H")
     hv = v.shape[1]

@@ -91,8 +91,8 @@ def gdn_recurrence_triton(
     cu32, slots64 = validate_recurrence_arguments(q, k, v, g, beta, state, cu_seqlens, slots)
     tokens, heads, dim = q.shape
     hv = v.shape[1]
-    if dim & (dim - 1):
-        raise ValueError("the Triton port needs a power-of-two head dim")
+    if dim & (dim - 1) or dim < 16:  # the kernel tiles the value rows in unmasked blocks of 16
+        raise ValueError("the Triton port needs a power-of-two head dim of at least 16")
     out = torch.empty(v.shape, dtype=torch.float32 if out_fp32 else v.dtype, device=v.device)
     new_state = state.clone()
     if tokens and slots64.numel():
