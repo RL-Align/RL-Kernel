@@ -63,8 +63,23 @@ FAST_GEMM_KERNEL_ID = (
 # (``torch._grouped_mm`` reduces in one pass, other bits once M > 1024).
 
 
+# ``offs`` of a one-group ``_grouped_mm`` is the row count.  Filling it cost one
+# launch per GEMM; a view of a table ``0, 1, 2, ...`` costs none.  The table is
+# built once per device and never inside a graph capture (its fill would then be
+# recorded in that graph instead of being run).
+_GROUP_TABLE_ROWS = 1 << 18
+_GROUP_TABLES: dict[torch.device, torch.Tensor] = {}
+
+
 def _one_group(m: int, device: torch.device) -> torch.Tensor:
-    return torch.full((1,), m, dtype=torch.int32, device=device)
+    table = _GROUP_TABLES.get(device)
+    if table is None and not torch.cuda.is_current_stream_capturing():
+        table = _GROUP_TABLES[device] = torch.arange(
+            _GROUP_TABLE_ROWS, dtype=torch.int32, device=device
+        )
+    if table is None or m >= _GROUP_TABLE_ROWS:
+        return torch.full((1,), m, dtype=torch.int32, device=device)
+    return table[m : m + 1]
 
 
 def _grouped_mm_supports(a: torch.Tensor, b: torch.Tensor, out_dtype: torch.dtype) -> bool:

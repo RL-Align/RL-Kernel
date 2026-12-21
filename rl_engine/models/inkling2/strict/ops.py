@@ -237,7 +237,14 @@ def det_linear_multi(
     """
     cat = torch.cat(weights)
     out = det_linear(x, cat, out_dtype)
-    return [part.contiguous() for part in out.split([w.shape[0] for w in weights], dim=1)]
+    widths = [w.shape[0] for w in weights]
+    if out.is_cuda and not out.requires_grad:
+        from rl_engine.backends.shared.triton.inkling2_ws1.column_split import column_split
+
+        parts = column_split(out, widths)  # the four copies below in one launch
+        if parts is not None:
+            return parts
+    return [part.contiguous() for part in out.split(widths, dim=1)]
 
 
 def fold_last(values: torch.Tensor) -> torch.Tensor:
