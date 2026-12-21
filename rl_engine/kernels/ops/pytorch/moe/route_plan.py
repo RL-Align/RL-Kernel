@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""DSv4 MoE route plan (golden): dispatch order, combine and the backward fan-in.
+"""MoE route plan (golden): dispatch order, combine and the backward fan-in.
 
-From the router's ``ids`` / ``weights`` ``[T, 6]`` (slot order), the plan sorts
-the ``T * 6`` (token, slot) pairs by ``(expert, token, slot)``; ``token`` is the
-global token id, so with expert parallelism the rows an expert receives keep the
+From the router's ``ids`` / ``weights`` ``[T, K]`` (slot order; K = 6 for DSv4, 8 for
+Vidu S3), the plan sorts the ``T * K`` (token, slot) pairs by ``(expert, token, slot)``;
+``token`` is the global token id, so with expert parallelism the rows an expert receives keep the
 same order whichever rank they come from. Row ``r`` of the dispatched batch is
-flat pair ``perm[r] = token * 6 + slot``; ``inv[token, slot]`` is its row. All
-plan arithmetic is integer, so it is exact.
+flat pair ``perm[r] = token * K + slot``; ``inv[token, slot]`` is its row. All
+plan arithmetic is integer, so it is exact. An expert with no pair has equal
+adjacent ``expert_offsets``.
 
 The routed-expert kernel (P5) multiplies each row by its route weight ``p_s``
 once (``already-weighted-per-slot-rows``, P6 policy), and a row's bytes depend
@@ -39,27 +40,28 @@ TOP_K = 6
 
 @dataclass
 class RoutePlan:
-    perm: Tensor  # int64 [P], flat (token * 6 + slot) of each dispatched row
-    inv: Tensor  # int64 [T, 6], dispatched row of each (token, slot)
+    perm: Tensor  # int64 [P], flat (token * K + slot) of each dispatched row
+    inv: Tensor  # int64 [T, K], dispatched row of each (token, slot)
     expert_offsets: Tensor  # int32 [E + 1]
     num_tokens: int
     num_experts: int
-    token_ids: Tensor | None = None  # int64 [P], perm // 6 when a builder provides it
+    token_ids: Tensor | None = None  # int64 [P], perm // K when a builder provides it
+    top_k: int = TOP_K
 
     @property
     def token(self) -> Tensor:
         """Source token of each dispatched row, int64 [P]."""
-        return self.token_ids if self.token_ids is not None else self.perm // TOP_K
+        return self.token_ids if self.token_ids is not None else self.perm // self.top_k
 
     @property
     def rows(self) -> int:
-        return self.num_tokens * TOP_K
+        return self.num_tokens * self.top_k
 
 
-def build_plan(ids: Tensor, num_experts: int) -> RoutePlan:
-    """Plan for ``ids`` int ``[T, 6]`` in ``[0, num_experts)`` (no host sync)."""
-    if ids.dim() != 2 or ids.shape[1] != TOP_K:
-        raise ValueError("ids must be [T, 6]")
+def build_plan(ids: Tensor, num_experts: int, top_k: int = TOP_K) -> RoutePlan:
+    """Plan for ``ids`` int ``[T, top_k]`` in ``[0, num_experts)`` (no host sync)."""
+    if ids.dim() != 2 or ids.shape[1] != top_k:
+        raise ValueError(f"ids must be [T, {top_k}]")
     t = ids.shape[0]
     flat = ids.reshape(-1).to(torch.int64)
     # Stable sort by expert keeps (token, slot) ascending within an expert.
@@ -68,7 +70,7 @@ def build_plan(ids: Tensor, num_experts: int) -> RoutePlan:
     offsets = torch.searchsorted(sorted_ids, bounds).to(torch.int32)
     inv = torch.empty_like(perm)
     inv[perm] = torch.arange(perm.numel(), device=ids.device)
-    return RoutePlan(perm, inv.view(t, TOP_K), offsets, t, num_experts)
+    return RoutePlan(perm, inv.view(t, top_k), offsets, t, num_experts, top_k=top_k)
 
 
 def dispatch(x: Tensor, weights: Tensor, plan: RoutePlan) -> tuple[Tensor, Tensor, Tensor]:
@@ -87,7 +89,7 @@ def slot_sum(
 ) -> Tensor:
     """``((sum_s rows[inv[t, s]]) + shared[t]) + residual[t]`` in FP32, slot order."""
     acc = rows.index_select(0, plan.inv[:, 0]).float()
-    for s in range(1, TOP_K):
+    for s in range(1, plan.inv.shape[1]):
         acc = acc + rows.index_select(0, plan.inv[:, s]).float()
     if shared is not None:
         acc = acc + shared.float()
@@ -114,5 +116,5 @@ def dispatch_backward(dx_rows: Tensor, plan: RoutePlan, dx_shared: Tensor | None
 
 
 def weights_backward(dp_s: Tensor, plan: RoutePlan) -> Tensor:
-    """``dL/dweights`` FP32 ``[T, 6]`` from ``dL/dp_s`` ``[P]``."""
+    """``dL/dweights`` FP32 ``[T, K]`` from ``dL/dp_s`` ``[P]``."""
     return dp_s.to(torch.float32)[plan.inv]
