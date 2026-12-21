@@ -16,7 +16,7 @@ def _bits(tensor):
     return tensor.reshape(-1).clone(memory_format=torch.contiguous_format).view(torch.uint8)
 
 
-@pytest.fixture(params=list(ReductionOrdering))
+@pytest.fixture(params=list(ReductionOrdering), ids=lambda order: order.name)
 def order(request):
     """Supply one registered ordering member per test case.
 
