@@ -15,6 +15,7 @@ import torch
 
 from rl_engine.backends.extension import _C
 from rl_engine.backends.shared.triton.norm.rmsnorm import (
+    _TRITON_AVAILABLE,
     rmsnorm_triton_backward_rows,
     rmsnorm_triton_forward_with_rstd,
 )
@@ -96,6 +97,8 @@ def candidate(request):
         pytest.skip("A CUDA or ROCm GPU is required")
     if request.param == "cuda" and not hasattr(_C, "rmsnorm_forward"):
         pytest.skip("CUDA RMSNorm extension is not built")
+    if request.param == "triton" and not _TRITON_AVAILABLE:
+        pytest.skip("Triton is not installed")
     return request.param
 
 
