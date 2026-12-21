@@ -40,7 +40,11 @@ With one row, the default call raises `ValueError`. Select a non-C1 check below.
 Provide one or both FP32 outputs on the same device in the original row order.
 `capped_logits` matches the shape of `logits`. `logprob` requires and matches
 `target_ids`. The example uses reference operators as stand-ins for your code.
-When testing a registered kernel, keep the default PyTorch reference independent.
+Captured outputs always use native PyTorch references. In a mixed call,
+`use_registry=True` selects the operators for the local experiments only.
+Check `runtime_outputs["reference_implementations"]` for the comparison and
+`provenance["actual_backend"]` for the replay. A runtime-only check skips
+registry dispatch entirely.
 
 ```python
 from rl_engine.reference.activation.final_logit_softcap import NativeFinalLogitSoftcapOp
@@ -67,15 +71,16 @@ assert list(single["runtime_outputs"]["mismatches"]) == ["selected_score"]
 
 Local C1 can split the input batch. C0 and C2 need separate executions by
 the caller. Save **one matching token** on each side. Clone outputs when you
-capture them, before buffers are reused. Two views of the same output row
-are rejected. Each pair is checked independently of the local batch. The
-caller must verify execution paths and logical ownership.
+capture them, before buffers are reused. Matching fields with overlapping
+byte spans are rejected, including views with different start offsets.
+Use separate copies for interleaved views. Each pair is checked independently
+of the local batch. The caller verifies execution paths and logical ownership.
 
 | ID | Pair keys | What must change |
 | --- | --- | --- |
 | C0 | `baseline`, `repartitioned` | Use distinct `partition_id` strings after trimming whitespace, with the same `ownership_id`. Gather the full vocabulary in global order and use global scores. |
 | C1 | `alone`, `batch` | Capture the token alone and in a batch. Integer `batch_size` is 1 then greater than 1. |
-| C2 | `prefill`, `decode` | Compare the last query of prefill with single-query decode at the same history and position. Integer `query_count` is greater than 1 then 1. |
+| C2 | `prefill`, `decode` | Compare the last query of prefill with single-query decode at the same history and position. At zero-based position `p`, require `2 <= query_count <= p + 1` for prefill and `query_count == 1` for decode. |
 
 Match `replay_id` (checkpoint, history, masks, cache semantics and pre-update
 state), `sample_id` and `position` within each pair. Use nonempty string IDs
@@ -142,13 +147,17 @@ one_probe = run(logits, target_ids, active_mask=mask, use_registry=True,
   must be finite and target IDs within the vocabulary.
 - `use_registry=True` selects local operators
   through the registry. See `provenance` for preferred and actual classes and
-  `fallback`. The default is PyTorch. The BF16 probe always uses PyTorch
+  `fallback`. The registry's `get_preferred_backend` reads the first configured
+  choice without loading it. Missing entries and implementations outside
+  the requested operator's validation spec raise an error.
+  The default is PyTorch. The BF16 probe always uses PyTorch
   for both softcaps and the selected logprob operator for both scores.
 
 Read `first_drift` and `mismatches` in the fixed order of available boundaries, from
 `raw_logits` through `pre_lse_logits` (capped logits) to `selected_score`.
-`None` means all compared bits matched, including signed zero. A matching
-score alone cannot exclude earlier drift. Check each boundary's
+`None` means all compared bits matched. At a differing boundary,
+`signed_zero_only=True` means the only changes were between +0 and -0.
+These still count as bit mismatches. A matching score alone cannot exclude earlier drift. Check each boundary's
 `first_mismatch_index` for the original row and optional vocabulary column.
 Scores also report p95 and p99 absolute drift. Unrequested checks give no
 verdict. A6 measures sensitivity. These checks cannot certify train/rollout parity.

@@ -83,12 +83,22 @@ def _operators(
         needed["softcap"] = "final_logit_softcap"
     if need_logprob:
         needed["logprob"] = "batch_invariant_logp"
+    ops: dict[str, Any] = {}
+    preferred: dict[str, str] = {}
     if use_registry and needed:
+        from rl_engine.runtime.provenance.identity import stable_operator_path
         from rl_engine.runtime.registry import kernel_registry
+        from rl_engine.validation.operators.operator_specs import OP_SPECS
 
-        priority = kernel_registry._priority_map[kernel_registry._platform_for_device(device)]
-        ops = {k: kernel_registry.get_op(v, device=device) for k, v in needed.items()}
-        preferred = {k: priority[v][0].value.rsplit(".", 1)[-1] for k, v in needed.items()}
+        for role, name in needed.items():
+            first = kernel_registry.get_preferred_backend(name, device=device)
+            if first is None:
+                raise RuntimeError(f"No registered backend for {name} on {device}")
+            op = kernel_registry.get_op(name, device=device)
+            if stable_operator_path(op) not in OP_SPECS[name].candidate_paths.values():
+                raise RuntimeError(f"Unexpected backend for {name}: {type(op).__name__}")
+            ops[role] = op
+            preferred[role] = first.value.rsplit(".", 1)[-1]
     else:
         native = {"softcap": NativeFinalLogitSoftcapOp, "logprob": NativeBatchInvariantLogpOp}
         ops = {k: native[k]() for k in needed}
@@ -167,7 +177,12 @@ def _compare(
             }
         if not all(math.isfinite(value) for value in stats.values()):
             raise ValueError(f"non-finite {name} or FP32 difference in an active position")
-        report[name] = dict(stats, bitwise_mismatch_count=counts[name], first_mismatch_index=first)
+        report[name] = dict(
+            stats,
+            bitwise_mismatch_count=counts[name],
+            first_mismatch_index=first,
+            signed_zero_only=bool(counts[name]) and torch.equal(ref, got),
+        )
     return report
 
 
@@ -236,7 +251,19 @@ def _pair_context(row: str, left: _Capture, right: _Capture) -> dict[str, Any]:
         single, multi = (a, b) if row == "C1" else (b, a)
         if type(single) is not int or type(multi) is not int or single != 1 or multi <= 1:
             raise ValueError(f"{row} requires single and multi {axis} captures")
+        if row == "C2" and multi > left["position"] + 1:
+            raise ValueError("C2 prefill query_count exceeds the prefix at this position")
     return {**{k: left[k] for k in sorted(shared)}, axis: [a, b]}
+
+
+def _overlap(a: Tensor, b: Tensor) -> bool:
+    # Nonempty strided tensors. Disjoint slices of a single allocation are fine.
+    # Treat intersecting byte spans conservatively, including interleaved views.
+    def end(t: Tensor) -> int:
+        last = sum((size - 1) * stride for size, stride in zip(t.shape, t.stride()))
+        return t.data_ptr() + (last + 1) * t.element_size()
+
+    return a.data_ptr() < end(b) and b.data_ptr() < end(a)
 
 
 def _compare_pair(row: str, pair: _Pair) -> dict[str, Any]:
@@ -267,8 +294,7 @@ def _compare_pair(row: str, pair: _Pair) -> dict[str, Any]:
         dtypes = _INPUT_DTYPES if key == "raw_logits" else (torch.float32,)
         if not _aligned(x, shape, device, dtypes) or not _aligned(y, shape, device, (x.dtype,)):
             raise ValueError(f"incomparable {row} boundary {key}")
-        # A row saved twice as a view of the same buffer cannot show a change.
-        if x.data_ptr() == y.data_ptr():
+        if _overlap(x, y):
             raise ValueError(f"{row} {key} requires independent snapshots. Clone at capture time.")
         ref[name], got[name] = x, y
     if not ref:
@@ -310,24 +336,50 @@ def _local_replay(
     external = {}
     if "runtime_outputs" in selected and runtime_outputs is not None:
         external = _runtime_boundaries(runtime_outputs, logits, targets, mask)
-    if selected == {"runtime_outputs"} and "selected_score" not in external:
+    experiments = selected - {"runtime_outputs"}
+    if not experiments and "selected_score" not in external:
         targets = None
+    # Pure capture checks never need to re-dispatch the operator under test.
+    dispatch = use_registry and bool(experiments)
     device = logits.device
     softcap, logprob, route = _operators(
-        device, use_registry, need_softcap=selected != {_BF16}, need_logprob=targets is not None
+        device,
+        dispatch,
+        need_softcap=bool(experiments - {_BF16}) or (bool(external) and not dispatch),
+        need_logprob=targets is not None,
     )
 
-    def capture(pre_lse: Tensor) -> dict[str, Tensor]:
-        return {k: v[mask] for k, v in _capture(pre_lse, targets, logprob).items()}
+    def capture(
+        pre_lse: Tensor, ids: Tensor | None = targets, scorer: Any = logprob
+    ) -> dict[str, Tensor]:
+        return {k: v[mask] for k, v in _capture(pre_lse, ids, scorer).items()}
 
+    # A registered kernel may reproduce its own bug. Compute a separate native
+    # reference in mixed calls and reuse the native baseline in all other calls.
+    ref = {}
+    if external and dispatch:
+        ref = capture(
+            _run_fp32(NativeFinalLogitSoftcapOp(), logits),
+            targets if "selected_score" in external else None,
+            NativeBatchInvariantLogpOp(),
+        )
     baseline = capture(_run_fp32(softcap, logits)) if softcap is not None else {}
-    # A non-target -inf can disappear in logsumexp in a score-only comparison.
-    if (
-        external.keys() == {"selected_score"}
-        and not torch.isfinite(baseline["pre_lse_logits"]).all()
-    ):
-        raise ValueError("non-finite pre_lse_logits before scoring")
-    check = _compare(baseline, external, mask) if external else None
+    check = None
+    if external:
+        ref = ref or baseline
+        # A non-target -inf can disappear in logsumexp in a score-only comparison.
+        if (
+            external.keys() == {"selected_score"}
+            and not torch.isfinite(ref["pre_lse_logits"]).all()
+        ):
+            raise ValueError("non-finite pre_lse_logits before scoring")
+        check = _compare(ref, external, mask)
+        references = {"softcap": NativeFinalLogitSoftcapOp.__name__}
+        if "selected_score" in external:
+            references["logprob"] = NativeBatchInvariantLogpOp.__name__
+        check["reference_implementations"] = references
+        del ref
+
     repeat = None
     if "repeat_control" in selected:
         repeat = _compare(baseline, capture(_run_fp32(softcap, logits)), mask)
@@ -441,7 +493,8 @@ def run_logit_softcap_ablation(
 
     With logits, run a repeat, local C1 (at least two active rows) and applicable A6
     probes. Add target_ids for scores, runtime_outputs for reference comparisons and
-    control_pairs for captured C0/C1/C2. Use checks to request a subset explicitly.
+    control_pairs for captured C0/C1/C2. The registry only selects local experiments.
+    Runtime comparisons always use native operators. Use checks to select a subset.
     See docs/validation/gemma4-softcap.md for examples and capture fields.
     """
     if not isinstance(use_registry, bool):

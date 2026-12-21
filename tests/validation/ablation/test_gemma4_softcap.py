@@ -158,6 +158,7 @@ def test_no_drift_is_not_forced_and_bitwise_zero_is_distinguished(device):
     assert runtime_outputs["mismatches"] == {"pre_lse_logits": 1}
     assert runtime_outputs["pre_lse_logits"]["first_mismatch_index"] == [0, 0]
     assert runtime_outputs["pre_lse_logits"]["max_abs"] == 0
+    assert runtime_outputs["pre_lse_logits"]["signed_zero_only"] is True
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
@@ -327,6 +328,55 @@ def test_registry_fallback_compares_actual_and_preferred(monkeypatch):
     assert route["fallback"] is True
 
 
+@pytest.mark.parametrize("bad_op", ["final_logit_softcap", "batch_invariant_logp"])
+def test_runtime_reference_is_independent_of_selected_backend(monkeypatch, bad_op):
+    from rl_engine.runtime.registry import kernel_registry
+
+    x, ids = torch.tensor([[45.0, 1.0], [-35.0, 2.0]]), torch.tensor([0, 1])
+    cap, score = NativeFinalLogitSoftcapOp(), NativeBatchInvariantLogpOp()
+    if bad_op == "final_logit_softcap":
+        monkeypatch.setattr(cap, "forward", lambda logits: logits.clone())
+    else:
+        apply = score.apply
+        monkeypatch.setattr(score, "apply", lambda *a, **kw: apply(*a, **kw) + 1)
+    candidates = {"final_logit_softcap": cap, "batch_invariant_logp": score}
+    monkeypatch.setattr(kernel_registry, "get_op", lambda name, device: candidates[name])
+    z = cap(x)
+    actual = {"capped_logits": z, "logprob": score(z, ids)}
+    report = run(x, ids, runtime_outputs=actual, use_registry=True)
+    assert report["repeat_control"]["first_drift"] is None
+    assert report["arms"]["softcap_batch_composition"]["control_passed"]
+    observed = report["runtime_outputs"]
+    assert observed["first_drift"] == (
+        "pre_lse_logits" if bad_op == "final_logit_softcap" else "selected_score"
+    )
+    assert observed["reference_implementations"] == {
+        "softcap": "NativeFinalLogitSoftcapOp",
+        "logprob": "NativeBatchInvariantLogpOp",
+    }
+    assert (
+        observed
+        == run(x, ids, runtime_outputs=actual, checks=["runtime_outputs"])["runtime_outputs"]
+    )
+
+
+@pytest.mark.parametrize("name", ["final_logit_softcap", "batch_invariant_logp"])
+def test_missing_registry_entry_fails_before_scoring(monkeypatch, name):
+    from rl_engine.runtime.registry import kernel_registry
+
+    monkeypatch.delitem(kernel_registry._priority_map["cpu"], name)
+    with pytest.raises(RuntimeError, match=name):
+        run(torch.ones(2, 2), torch.arange(2), use_registry=True)
+
+
+def test_registry_rejects_unrelated_implementation(monkeypatch):
+    from rl_engine.runtime.registry import kernel_registry
+
+    monkeypatch.setattr(kernel_registry, "get_op", lambda *a, **kw: NativeBatchInvariantLogpOp())
+    with pytest.raises(RuntimeError, match="final_logit_softcap"):
+        run(torch.ones(2, 2), use_registry=True, checks=["repeat_control"])
+
+
 def test_invalid_inputs_are_rejected():
     logits = torch.ones((2, 3))
     targets = torch.tensor([0, 1])
@@ -365,11 +415,10 @@ def test_only_runs_requested_paths(monkeypatch):
     report = run(
         x, ids, use_registry=True, runtime_outputs={"capped_logits": x}, checks=["runtime_outputs"]
     )
-    assert calls == ["final_logit_softcap"]
+    assert calls == []  # Comparing a capture alone must not dispatch the candidate again.
     assert report["runtime_outputs"]["first_drift"] == "pre_lse_logits"
     assert report["arms"] == {} and report["repeat_control"] is None
     assert "logprob" not in report["provenance"]["actual_backend"]
-    calls.clear()
     report = run(x, use_registry=True, checks=["softcap_bf16_arithmetic"])
     assert calls == []  # The arithmetic pair always uses PyTorch softcap.
     assert list(report["arms"]) == ["softcap_bf16_arithmetic"]
@@ -418,6 +467,18 @@ def _pairs(capture):
         "C1": {"alone": dict(capture, batch_size=1), "batch": dict(second, batch_size=3)},
         "C2": {"prefill": dict(capture, query_count=8), "decode": dict(second, query_count=1)},
     }
+
+
+def test_saved_rows_must_be_independent_even_at_different_offsets(device):
+    buffer = torch.zeros(1, 6, device=device)
+    pairs = _pairs(dict(replay_id="seq", sample_id=0, position=7, raw_logits=buffer[:, :3]))
+    pair = pairs["C2"]
+    pair["decode"]["raw_logits"] = buffer[:, 1:4]
+    with pytest.raises(ValueError, match="independent snapshots"):
+        run(control_pairs={"C2": pair})
+
+    pair["decode"]["raw_logits"] = buffer[:, 3:]
+    assert run(control_pairs={"C2": pair})["control_pairs"]["C2"]["first_drift"] is None
 
 
 def _tail(device="cpu"):
@@ -534,6 +595,7 @@ def test_pair_only_checks_partial_coverage_without_running_operators(monkeypatch
         ("C0", "baseline", "ownership_id", "other-heads", "ownership_id"),
         ("C1", "batch", "batch_size", 1, "batch_size"),
         ("C2", "prefill", "query_count", 1, "query_count"),
+        ("C2", "prefill", "query_count", 9, "query_count"),
         ("C2", "decode", "query_count", 2, "query_count"),
         ("C2", "decode", "replay_id", "other-state", "replay_id"),
         ("C2", "decode", "sample_id", 5, "sample_id"),
@@ -620,6 +682,8 @@ def test_capture_order_and_signed_zero_survive_bf16_raw_inputs():
     assert result["first_drift"] == "raw_logits"
     assert result["raw_logits"]["first_mismatch_index"] == [0, 2]
     assert result["raw_logits"]["max_abs"] == 0
+    assert result["raw_logits"]["signed_zero_only"] is True
+    assert result["selected_score"]["signed_zero_only"] is False
     assert result["mismatches"] == {"raw_logits": 1, "pre_lse_logits": 0, "selected_score": 1}
 
 
