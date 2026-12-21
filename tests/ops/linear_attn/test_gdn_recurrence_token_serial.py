@@ -326,7 +326,7 @@ def test_zero_value_heads_and_tokens_without_a_sequence_are_rejected(family):
         bounds = torch.zeros(1, dtype=torch.int32, device=DEV)
         with pytest.raises(RuntimeError, match="at least one sequence"):
             _C.gdn_recurrence_token_serial(
-                q, k, v, g, beta, state, bounds, slots[:0].to(torch.int64), False
+                q, k, v, g, beta, state, bounds, slots[:0].to(torch.int64), False, 0
             )
 
 
