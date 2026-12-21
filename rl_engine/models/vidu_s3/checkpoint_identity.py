@@ -17,8 +17,9 @@ released files. This module pins that set and checks a local copy against it:
 
 The manifest (``data/checkpoint_identity.json``) holds public repository metadata
 only: names, sizes and hashes of files anyone can list. It holds no weights and no
-weight-derived value. All checks are fail closed: a missing, extra, resized or
-rehashed file is an error, never a warning.
+weight-derived value. All checks are fail closed: a missing, resized or rehashed
+pinned file is an error, never a warning. Files that are not in the manifest are not
+reported: callers verify a subset of a larger tree.
 """
 
 from __future__ import annotations
@@ -54,6 +55,28 @@ EXCLUDED_TERRITORIES = {
 EU_MEMBER_STATES = frozenset(
     "AT BE BG HR CY CZ DK EE FI FR DE GR HU IE IT LV LT LU MT NL PL PT RO SK SI ES SE".split()
 )
+# The licence names the United States and the European Union without defining their
+# territories. These places have ISO codes of their own but belong to one of the two, so
+# the gate refuses them as well. This is our conservative reading, not the licence's text.
+US_TERRITORIES = frozenset("AS GU MP PR UM VI".split())
+EU_TERRITORIES = frozenset("AX GF GP MF MQ RE YT".split())
+
+# Codes people type for a country whose ISO 3166-1 code is a different one.
+TERRITORY_ALIASES = {"UK": "GB", "EL": "GR"}
+# Assigned ISO 3166-1 alpha-2 codes; "EU" is accepted next to them (see above).
+ISO_3166_1_ALPHA_2 = frozenset(
+    """
+    AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN BO
+    BQ BR BS BT BV BW BY BZ CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ DE DJ
+    DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR GA GB GD GE GF GG GH GI GL GM GN GP
+    GQ GR GS GT GU GW GY HK HM HN HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM JO JP KE KG
+    KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML
+    MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE
+    PF PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW SA SB SC SD SE SG SH SI SJ SK SL
+    SM SN SO SR SS ST SV SX SY SZ TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM
+    US UY UZ VA VC VE VG VI VN VU WF WS YE YT ZA ZM ZW
+    """.split()
+)
 
 _CHUNK = 1 << 22
 
@@ -74,9 +97,25 @@ class Territory:
     authorised: bool = False
 
     @property
+    def iso_code(self) -> str:
+        """Normalised code; raises :class:`LicenseError` for anything unassigned."""
+        code = self.code.strip().upper()
+        code = TERRITORY_ALIASES.get(code, code)
+        if code != "EU" and code not in ISO_3166_1_ALPHA_2:
+            raise LicenseError(
+                f"territory must be an assigned ISO 3166-1 alpha-2 code, got {self.code!r}"
+            )
+        return code
+
+    @property
     def excluded(self) -> bool:
-        code = self.code.upper()
-        return code in EXCLUDED_TERRITORIES or code in EU_MEMBER_STATES
+        code = self.iso_code
+        return (
+            code in EXCLUDED_TERRITORIES
+            or code in EU_MEMBER_STATES
+            or code in US_TERRITORIES
+            or code in EU_TERRITORIES
+        )
 
 
 def license_gate(territory: Territory) -> dict[str, Any]:
@@ -84,17 +123,16 @@ def license_gate(territory: Territory) -> dict[str, Any]:
 
     A territory outside the excluded list passes. An excluded territory passes only
     with explicit separate written authorisation (licence Section II.3), and the
-    record says so: the gate never infers authorisation.
+    record says so: the gate never infers authorisation. ``UK`` and ``EL`` are read as
+    ``GB`` and ``GR``; a code ISO 3166-1 does not assign is refused.
     """
-    code = territory.code.strip().upper()
-    if len(code) != 2 or not code.isalpha():
-        raise LicenseError(f"territory must be an ISO 3166-1 alpha-2 code, got {territory.code!r}")
-    excluded = Territory(code, territory.authorised).excluded
+    code = territory.iso_code
+    excluded = territory.excluded
     if excluded and not territory.authorised:
         raise LicenseError(
             f"territory {code} is an Excluded Territory of the Vidu S3 licence; "
             "a run there needs separate written authorisation from the licensor "
-            "(pass authorised=True only if it exists)"
+            "(pass authorised=True, or --authorised on the command line, only if it exists)"
         )
     return {
         "territory": code,

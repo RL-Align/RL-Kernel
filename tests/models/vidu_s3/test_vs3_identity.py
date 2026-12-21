@@ -107,8 +107,10 @@ def test_verify_tree_detects_every_kind_of_drift(tmp_path: pathlib.Path) -> None
     assert any(p.startswith("missing ") for p in missing["problems"])
 
     # extra files are fine: a subset of a bigger tree is verified
+    (tmp_path / "a/big.safetensors").write_bytes(b"x" * 1000)
     (tmp_path / "a/other.bin").write_bytes(b"z")
-    assert ci.verify_tree(tmp_path, entries[:1][:0], hashes=True)["ok"]
+    subset = ci.verify_tree(tmp_path, entries[:1], hashes=True)
+    assert subset["ok"] and not subset["problems"]
 
 
 def test_dest_mapping_for_a_relocated_layout(tmp_path: pathlib.Path) -> None:
@@ -122,14 +124,28 @@ def test_dest_mapping_for_a_relocated_layout(tmp_path: pathlib.Path) -> None:
 def test_license_gate() -> None:
     rec = ci.license_gate(ci.Territory("sg"))
     assert rec["territory"] == "SG" and rec["excluded_territory"] is False
-    for code in ("US", "gb", "KR", "EU", "DE", "FR"):
+    refused = ("US", "gb", "KR", "EU", "DE", "FR", "UK", "uk", " uk ", "EL", "PR", "GU", "RE", "AX")
+    for code in refused:
         with pytest.raises(ci.LicenseError):
             ci.license_gate(ci.Territory(code))
         rec = ci.license_gate(ci.Territory(code, authorised=True))
         assert rec["excluded_territory"] and rec["separate_written_authorisation"] is True
-    for bad in ("", "USA", "1A", " "):
-        with pytest.raises(ci.LicenseError):
-            ci.license_gate(ci.Territory(bad))
+    for bad in ("", "USA", "1A", " ", "XX", "ZZ", "EN"):
+        for authorised in (False, True):  # an unknown code is refused either way
+            with pytest.raises(ci.LicenseError):
+                ci.license_gate(ci.Territory(bad, authorised=authorised))
+
+
+def test_territory_aliases_and_lists() -> None:
+    assert ci.license_gate(ci.Territory("UK", authorised=True))["territory"] == "GB"
+    assert ci.license_gate(ci.Territory("el", authorised=True))["territory"] == "GR"
+    assert ci.Territory("uk").excluded and not ci.Territory("ch").excluded
+    assert len(ci.ISO_3166_1_ALPHA_2) == 249
+    for codes in (ci.EU_MEMBER_STATES, ci.US_TERRITORIES, ci.EU_TERRITORIES):
+        assert codes <= ci.ISO_3166_1_ALPHA_2
+    assert not set(ci.TERRITORY_ALIASES) & ci.ISO_3166_1_ALPHA_2
+    with pytest.raises(ci.LicenseError, match="--authorised"):
+        ci.license_gate(ci.Territory("UK"))
 
 
 def test_require_revisions() -> None:
