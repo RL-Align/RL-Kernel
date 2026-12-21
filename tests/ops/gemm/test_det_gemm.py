@@ -175,6 +175,23 @@ def _balanced_tree_sum(parts: list[torch.Tensor]) -> torch.Tensor:
     return level[0]
 
 
+@pytest.mark.skipif(IS_ROCM, reason="CUDA scalar midpoint reduction")
+@pytest.mark.parametrize("k", [33, 550, 131072, 131073])
+def test_scalar_tree_handles_vocabulary_width_and_uneven_splits(k):
+    # The Nano head's dX contracts the entire 131072-token vocabulary.
+    # Integer products make every 32-term FP32 leaf exact in the independent
+    # reference. BF16 rounding at internal nodes still depends on the tree.
+    gen = torch.Generator().manual_seed(434)
+    a = torch.randint(-20, 21, (3, k), generator=gen).to(DEV, torch.bfloat16)
+    b = torch.randint(-20, 21, (k, 64), generator=gen).to(DEV, torch.bfloat16)
+    expected = _k_tree_gemm(a, b)
+    actual = _C.det_gemm_fwd(a, b)
+    _assert_same_raw_bytes(actual, expected)
+    _assert_same_raw_bytes(_C.det_gemm_fwd(a[1:2], b), expected[1:2])
+    weight_grad = _C.det_gemm_db_transposed(a.t().contiguous(), b)
+    _assert_same_raw_bytes(weight_grad, expected.t().contiguous())
+
+
 @pytest.mark.skipif(not _HAS_TRITON, reason="Triton is unavailable")
 @pytest.mark.parametrize(
     ("shape", "transpose_output", "preserve_a_strides", "expected"),
