@@ -3383,6 +3383,21 @@ def _extract_source_split_plans(provenance: Mapping[str, Any]) -> list[dict[str,
                 if has_malformed_field_segments(raw_key):
                     raise ValueError(f"malformed dotted split evidence key at {path}.{raw_key}")
                 raw_parts = normalize_field_segments(raw_key)
+                for key_set, label in (
+                    (_SPLIT_PLAN_FIELD_MAP, "split plan field evidence"),
+                    (_SPLIT_PLAN_LIST_KEYS, "split plan list evidence"),
+                    (_SPLIT_PLAN_SET_KEYS, "split plan set evidence"),
+                    (_SPLIT_PLAN_DIGEST_KEYS, "split plan digest evidence"),
+                ):
+                    if any(part in key_set for part in raw_parts[:-1]):
+                        raise ValueError(
+                            f"{label} at {path}.{raw_key} has an unsupported dotted suffix"
+                        )
+                if any(part == "actual_split_boundaries_sha256" for part in raw_parts[:-1]):
+                    raise ValueError(
+                        f"split boundary digest evidence at {path}.{raw_key} has an "
+                        "unsupported dotted suffix"
+                    )
                 if value[raw_key] is not None:
                     if any(part in _SPLIT_PLAN_SET_KEYS for part in raw_parts):
                         raise ValueError(
@@ -3393,21 +3408,6 @@ def _extract_source_split_plans(provenance: Mapping[str, Any]) -> list[dict[str,
                         raise ValueError(
                             f"unverified split plan digest evidence at {path}.{raw_key} "
                             "is unsupported in strict mode"
-                        )
-                    if any(part in _SPLIT_PLAN_FIELD_MAP for part in raw_parts[:-1]):
-                        raise ValueError(
-                            f"split plan field evidence at {path}.{raw_key} has an "
-                            "unsupported dotted suffix"
-                        )
-                    if any(part in _SPLIT_PLAN_LIST_KEYS for part in raw_parts[:-1]):
-                        raise ValueError(
-                            f"split plan list evidence at {path}.{raw_key} has an "
-                            "unsupported dotted suffix"
-                        )
-                    if any(part == "actual_split_boundaries_sha256" for part in raw_parts[:-1]):
-                        raise ValueError(
-                            f"split boundary digest evidence at {path}.{raw_key} has an "
-                            "unsupported dotted suffix"
                         )
                     if raw_parts and raw_parts[-1] == "actual_split_boundaries_sha256":
                         boundary_digests.append((f"{path}.{raw_key}", value[raw_key]))
@@ -5163,6 +5163,19 @@ def _validate_aux_topology_evidence(
             )
 
 
+def _core_actual_backends_entries(value: Any) -> tuple[str, ...]:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError):
+            return ()
+    if not isinstance(value, (list, tuple)):
+        return ()
+    if any(not isinstance(item, str) or not item.strip() for item in value):
+        return ()
+    return tuple(value)
+
+
 def _core_actual_backends_problems(value: Any) -> list[tuple[str, str]]:
     if isinstance(value, str):
         try:
@@ -5467,11 +5480,15 @@ def _validate_aux_actual_backend_evidence(
     op_path: str,
     issues: list[RuntimeProvenanceIssue],
 ) -> None:
+    core_entries_seen: list[tuple[str, str]] = []
     for aux_key, aux_value in sorted(entry.auxiliary_evidence.items()):
         segments = normalize_field_segments(aux_key)
         normalized_key = ".".join(segments)
         tail = segments[-1] if segments else ""
-        if any(part in {"actual_backend", "gemm_backend", "backend_id"} for part in segments[:-1]):
+        if any(
+            part in _BACKEND_EVIDENCE_TAILS or part == "core_actual_backends"
+            for part in segments[:-1]
+        ):
             _add_issue(
                 issues,
                 OPERATOR_POLICY_INVALID,
@@ -5481,8 +5498,12 @@ def _validate_aux_actual_backend_evidence(
             continue
         if tail == "core_actual_backends":
             path = f"{op_path}.auxiliary_evidence.{aux_key}"
-            for code, message in _core_actual_backends_problems(aux_value):
+            problems = _core_actual_backends_problems(aux_value)
+            for code, message in problems:
                 _add_issue(issues, code, path, message)
+            if not problems:
+                for entry_value in _core_actual_backends_entries(aux_value):
+                    core_entries_seen.append((entry_value, path))
             continue
         kind: str | None = None
         if normalized_key == "operator_readback.backend_id":
@@ -5553,6 +5574,13 @@ def _validate_aux_actual_backend_evidence(
                 path,
                 "auxiliary gemm backend evidence conflicts with entry actual_backend",
             )
+    if len({entry_value for entry_value, _ in core_entries_seen}) > 1:
+        _add_issue(
+            issues,
+            OPERATOR_POLICY_MISMATCH,
+            f"{op_path}.auxiliary_evidence",
+            "conflicting core_actual_backends evidence across auxiliary paths",
+        )
 
 
 def _normalized_aux_matches(aux: Mapping[str, str], normalized_key: str) -> list[tuple[str, str]]:
@@ -6739,8 +6767,8 @@ def _is_standard_attention_id(value: Any) -> bool:
     )
 
 
-def _qsa_prefixed_descriptor(mapping: Mapping[str, Any]) -> bool:
-    for key in (
+_QSA_PREFIX_DESCRIPTOR_FIELDS = frozenset(
+    {
         "backend_id",
         "semantic_op",
         "implementation_reference",
@@ -6750,17 +6778,37 @@ def _qsa_prefixed_descriptor(mapping: Mapping[str, Any]) -> bool:
         "operator",
         "actual_backend",
         "semantic_operator",
-    ):
-        value = mapping.get(key)
-        if isinstance(value, str):
-            low = value.lower()
-            if (
-                low.startswith("qwen4.qsa.")
-                or low.startswith("qsa.")
-                or low == "qsa_attention"
-                or low.startswith("qsa_")
-            ):
-                return True
+    }
+)
+
+
+def _normalized_field_path_matches(path: tuple[str, ...], field: str) -> bool:
+    if not path:
+        return False
+    if path[-1] == field:
+        return True
+    parts = tuple(field.split("_"))
+    if len(parts) > 1 and len(path) >= len(parts) and path[-len(parts) :] == parts:
+        return True
+    return False
+
+
+def _qsa_prefixed_descriptor(mapping: Mapping[str, Any]) -> bool:
+    for path, value in iter_normalized_mapping_entries(mapping):
+        if not isinstance(value, str):
+            continue
+        if not any(
+            _normalized_field_path_matches(path, field) for field in _QSA_PREFIX_DESCRIPTOR_FIELDS
+        ):
+            continue
+        low = value.lower()
+        if (
+            low.startswith("qwen4.qsa.")
+            or low.startswith("qsa.")
+            or low == "qsa_attention"
+            or low.startswith("qsa_")
+        ):
+            return True
     return False
 
 
@@ -6789,31 +6837,28 @@ _STANDARD_IDENTITY_KEYS = frozenset(
 def _detect_standard_attention(payload: Any) -> bool:
     if isinstance(payload, Mapping):
         qsa_prefixed = _qsa_prefixed_descriptor(payload)
-        for key, value in payload.items():
-            if not isinstance(key, str):
+        for path, value in iter_normalized_mapping_entries(payload):
+            if not isinstance(value, str):
                 continue
-            if key == "interface" and isinstance(value, str) and value in STANDARD_INTERFACES:
-                return True
-            if (
-                key == "framework_layout"
-                and isinstance(value, str)
-                and (value in STANDARD_LAYOUTS or value.startswith("vllm_pcp_interleaved_kv"))
-            ):
-                return True
-            if key == "semantic_op" and isinstance(value, str):
+            if _normalized_field_path_matches(path, "interface"):
+                if value in STANDARD_INTERFACES:
+                    return True
+            if _normalized_field_path_matches(path, "framework_layout"):
+                if value in STANDARD_LAYOUTS or value.startswith("vllm_pcp_interleaved_kv"):
+                    return True
+            if _normalized_field_path_matches(path, "semantic_op"):
                 if value == "attention" and not qsa_prefixed:
                     return True
-            if key == "semantic_operator" and value == "standard_softmax_attention":
-                return True
-            if key == "attention_backend" and isinstance(value, str):
+            if _normalized_field_path_matches(path, "semantic_operator"):
+                if value == "standard_softmax_attention":
+                    return True
+            if _normalized_field_path_matches(path, "attention_backend"):
                 if value == "flashinfer" or _is_standard_attention_id(value):
                     return True
-            if key in _STANDARD_IDENTITY_KEYS and isinstance(value, str):
-                if _is_standard_attention_id(value):
-                    return True
-            if isinstance(value, (Mapping, list, tuple)):
-                if _detect_standard_attention(value):
-                    return True
+            if any(
+                _normalized_field_path_matches(path, key) for key in _STANDARD_IDENTITY_KEYS
+            ) and _is_standard_attention_id(value):
+                return True
         return False
     if isinstance(payload, (list, tuple)):
         return any(_detect_standard_attention(item) for item in payload)
@@ -6873,6 +6918,21 @@ def _source_path_values(
             if len(path) > len(allowed) and path[: len(allowed)] == allowed:
                 raise ValueError(f"malformed dotted {label} source path at {'.'.join(path)}")
     return found
+
+
+def _source_single_value(
+    provenance: Mapping[str, Any],
+    paths: set[tuple[str, ...]],
+    *,
+    label: str,
+) -> Any:
+    found = _source_path_values(provenance, paths, label=label)
+    values = [value for path_values in found.values() for value in path_values]
+    if not values:
+        return None
+    if len(values) > 1 and any(value != values[0] for value in values[1:]):
+        raise ValueError(f"conflicting {label} fields in source provenance")
+    return values[0]
 
 
 def _cross_check_source_fields(
@@ -7089,6 +7149,8 @@ _CAPABILITY_KINDS = frozenset({"production", "reference", "deterministic"})
 
 
 def _validate_nested_backend_evidence(provenance: Mapping[str, Any]) -> None:
+    core_entries_seen: list[tuple[str, str]] = []
+
     def visit(value: Any, path: str, context: tuple[str, ...]) -> None:
         if isinstance(value, Mapping):
             for key, raw in value.items():
@@ -7107,6 +7169,11 @@ def _validate_nested_backend_evidence(provenance: Mapping[str, Any]) -> None:
                     raise ValueError(
                         f"malformed capability implementation_kind evidence at {child_path}"
                     )
+                if any(
+                    part in _BACKEND_EVIDENCE_TAILS or part == "core_actual_backends"
+                    for part in lowered_parts[:-1]
+                ):
+                    raise ValueError(f"malformed dotted backend evidence path at {child_path}")
                 if tail == "capability":
                     if raw is None:
                         continue
@@ -7139,6 +7206,8 @@ def _validate_nested_backend_evidence(provenance: Mapping[str, Any]) -> None:
                         raise ValueError(
                             f"{child_path}: " + "; ".join(message for _, message in problems)
                         )
+                    for entry_value in _core_actual_backends_entries(raw):
+                        core_entries_seen.append((entry_value, child_path))
                     continue
                 if tail in _BACKEND_EVIDENCE_TAILS:
                     if raw is None:
@@ -7158,6 +7227,8 @@ def _validate_nested_backend_evidence(provenance: Mapping[str, Any]) -> None:
                 visit(item, f"{path}[{index}]", context)
 
     visit(provenance, "provenance", ())
+    if len({entry_value for entry_value, _ in core_entries_seen}) > 1:
+        raise ValueError("conflicting core_actual_backends evidence across provenance")
 
 
 _PHASE_MODE_ANCESTORS = frozenset({(), ("execution",), ("execution", "operator")})
@@ -7182,7 +7253,6 @@ def _extract_phase_attestation(
     require_phase_marker: bool = True,
 ) -> dict[str, str]:
     observations: dict[str, list[tuple[str, Any]]] = {}
-    execution = provenance.get("execution")
 
     def walk(value: Any, path_parts: tuple[str, ...], *, in_sequence: bool) -> None:
         if isinstance(value, Mapping):
@@ -7386,10 +7456,10 @@ def _extract_phase_attestation(
             raise ValueError("PCP non-decode phase has decode_request_count")
         if prefill_count and inner == "decode":
             raise ValueError("PCP decode has prefill_request_count")
-        if not isinstance(execution, Mapping):
-            raise ValueError("PCP provenance requires execution metadata")
-        cp_world = execution.get("cp_world_size")
-        cp_rank = execution.get("cp_rank")
+        cp_world = _source_single_value(
+            provenance, {("execution", "cp_world_size")}, label="cp_world_size"
+        )
+        cp_rank = _source_single_value(provenance, {("execution", "cp_rank")}, label="cp_rank")
         if (
             isinstance(cp_world, bool)
             or not isinstance(cp_world, int)
@@ -7399,11 +7469,28 @@ def _extract_phase_attestation(
             or not (0 <= cp_rank < cp_world)
         ):
             raise ValueError("PCP provenance requires valid cp_world_size/cp_rank")
-        if execution.get("kv_storage") != "token_sharded":
+        if (
+            _source_single_value(provenance, {("execution", "kv_storage")}, label="kv_storage")
+            != "token_sharded"
+        ):
             raise ValueError("PCP provenance requires kv_storage=token_sharded")
-        if execution.get("attention_queries") != "disjoint_cp_partitions":
+        if (
+            _source_single_value(
+                provenance,
+                {("execution", "attention_queries")},
+                label="attention_queries",
+            )
+            != "disjoint_cp_partitions"
+        ):
             raise ValueError("PCP provenance requires attention_queries=disjoint_cp_partitions")
-        if execution.get("attention_merge") != "rank_ordered_output_gather_no_reduction":
+        if (
+            _source_single_value(
+                provenance,
+                {("execution", "attention_merge")},
+                label="attention_merge",
+            )
+            != "rank_ordered_output_gather_no_reduction"
+        ):
             raise ValueError("PCP provenance requires deterministic rank-ordered merge metadata")
         aux = {
             "dispatch.attention_phase": inner,
@@ -7465,39 +7552,40 @@ def _extract_phase_attestation(
 
 def _infer_dispatch_source(provenance: Mapping[str, Any]) -> str:
     matches: list[str] = []
-    capability = provenance.get("capability")
-    contract = provenance.get("contract")
-    actual = provenance.get("actual_backend")
-    interface = provenance.get("interface")
-    if isinstance(capability, Mapping) and isinstance(contract, Mapping) and actual is not None:
+    entries = list(iter_normalized_mapping_entries(provenance))
+    capability_present = any(path and path[0] == "capability" for path, _ in entries)
+    contract_present = any(path and path[0] == "contract" for path, _ in entries)
+    actual_present = any(path == ("actual_backend",) and raw is not None for path, raw in entries)
+    interface_values = [
+        raw for path, raw in entries if path == ("interface",) and isinstance(raw, str)
+    ]
+    if capability_present and contract_present and actual_present:
         matches.append("registry")
-    if isinstance(interface, str):
+    for interface in interface_values:
         if interface.startswith("vllm."):
             matches.append("vllm")
         if interface.startswith("megatron."):
             matches.append("megatron")
         if interface == "vime.selected_logprob_provider":
             matches.append("vime")
-    provider = provenance.get("provider")
-    if isinstance(provider, Mapping) and ("linear_logp" in provider or "provider" in provider):
+    provider_markers = any(
+        path in {("provider", "linear_logp"), ("provider", "provider")} for path, _ in entries
+    )
+    if provider_markers:
         if "vime" not in matches:
             matches.append("vime")
     provider_result_markers = any(
-        key in provenance
-        for key in (
-            "request",
-            "execution",
-            "cp_row_ownership",
-            "token_row_ownership",
-            "num_vocab_tiles",
-        )
+        path
+        in {
+            ("request",),
+            ("execution",),
+            ("cp_row_ownership",),
+            ("token_row_ownership",),
+            ("num_vocab_tiles",),
+        }
+        for path, _ in entries
     )
-    if (
-        isinstance(capability, Mapping)
-        and isinstance(contract, Mapping)
-        and actual is not None
-        and provider_result_markers
-    ):
+    if capability_present and contract_present and actual_present and provider_result_markers:
         if "vime" not in matches:
             matches.append("vime")
     if len(matches) != 1:

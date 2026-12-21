@@ -1246,6 +1246,10 @@ def _emit_flat(out: dict[str, str], key: str, value: str) -> None:
     out[key] = value
 
 
+def _flatten_path_key(key: str) -> str:
+    return ".".join(part.strip() for part in key.split("."))
+
+
 def _flatten_into(out: dict[str, str], path: str, value: Any, depth: int) -> None:
     if value is None:
         return
@@ -1263,7 +1267,7 @@ def _flatten_into(out: dict[str, str], path: str, value: Any, depth: int) -> Non
             isinstance(key, str) and re.fullmatch(r"[A-Za-z0-9_]+", key) for key in value
         ):
             for key in sorted(value):
-                _flatten_into(out, f"{path}.{key}", value[key], depth + 1)
+                _flatten_into(out, f"{path}.{_flatten_path_key(key)}", value[key], depth + 1)
             return
         _emit_flat(out, f"{path}_sha256", _sha256_value(value))
         return
@@ -1320,7 +1324,7 @@ def flatten_provenance(
         if source == "registry" and key in ("capability", "contract"):
             _emit_flat(out, f"{prefix}.{key}_sha256", _sha256_value(value))
             continue
-        _flatten_into(out, f"{prefix}.{key}", value, 1)
+        _flatten_into(out, f"{prefix}.{_flatten_path_key(key)}", value, 1)
     return out
 
 
@@ -1599,14 +1603,39 @@ def extract_actual_backend(provenance: Mapping[str, Any], *, role: str) -> tuple
     if gemm_evidence:
         _validate_component_backend(gemm_evidence[0][1], gemm_evidence[0][0])
 
-    # Legacy compact attention provenance can carry a component backend list.
-    row_matches = collect_dotted_path_evidence(
-        mapping,
-        "execution.operator.core_actual_backends",
-        malformed_message="malformed execution.operator.core_actual_backends evidence path",
+    # Legacy/compact attention provenance can carry component backend lists in
+    # outer, nested, sequence, or dotted alias positions; all occurrences must agree.
+    backend_evidence_tails = frozenset(
+        {
+            "actual_backend",
+            "gemm_backend",
+            "backend_id",
+            "implementation_reference",
+            "concrete_implementation",
+            "factory_reference",
+            "concrete_backend",
+        }
     )
     row_values: list[str] = []
-    for _, row_backends in row_matches:
+    for entry_path, entry_raw in iter_normalized_mapping_entries(mapping):
+        joined_path = ".".join(entry_path)
+        if has_malformed_field_segments(joined_path):
+            raise ValueError(f"malformed dotted provenance key at {joined_path}")
+        if any(
+            part in backend_evidence_tails or part == "core_actual_backends"
+            for part in entry_path[:-1]
+        ):
+            raise ValueError(f"malformed dotted backend evidence path at {joined_path}")
+        if not entry_path or entry_path[-1] != "core_actual_backends":
+            continue
+        if entry_raw is None:
+            continue
+        row_backends = entry_raw
+        if isinstance(row_backends, str):
+            try:
+                row_backends = json.loads(row_backends)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("invalid core_actual_backends evidence") from exc
         if not isinstance(row_backends, (list, tuple)) or any(
             not isinstance(item, str) or not item.strip() for item in row_backends
         ):
@@ -1617,7 +1646,7 @@ def extract_actual_backend(provenance: Mapping[str, Any], *, role: str) -> tuple
     if len(set(row_values)) > 1:
         raise ValueError("conflicting core_actual_backends evidence")
     if row_values:
-        _validate_component_backend(row_values[0], "execution.operator.core_actual_backends")
+        _validate_component_backend(row_values[0], "core_actual_backends")
 
     if direct:
         return direct[0][1], direct[0][0]

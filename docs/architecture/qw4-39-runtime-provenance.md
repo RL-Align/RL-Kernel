@@ -986,7 +986,10 @@ Split policy (`SplitPolicyReadback`: `split_kind`, `requested_mode`, `requested_
   unverifiable digest without any boundaries fails closed even for disabled plans, so a
   correct boundary list cannot mask a conflicting `*_boundaries_sha256`. Raw split boundary
   digest keys with malformed dotted suffixes (for example `*_boundaries_sha256.note`) fail
-  closed even when the digest value matches.
+  closed even when the digest value matches, and malformed split field/list/set/digest
+  suffix keys fail closed even when their value is `null`/`None`. Leading/trailing
+  whitespace around flattened source key segments is stripped consistently so normalized
+  aliases do not produce invalid auxiliary keys or depth-dependent acceptance.
 - Strict: auto modes rejected, missing requested_mode rejected, non-none requires source,
   requested/actual mismatch without split fallback rejected, split fallback rejected,
   downcast and backend allowlist rules enforced.
@@ -1122,7 +1125,12 @@ a scope outside the role's catalog scope raises. Field sourcing is explicit per 
     `rlkernel.triton.deterministic_attention`), plus prefixes `rlkernel.cuda.attention.`,
     `rlkernel.rocm.attention.`, `pytorch-native-attention`, `flash_attention_4.`,
     `aiter.rocm.`, `flashinfer_batch_`.
-  One shared detector is called by **every** adapter over its source payload:
+  One shared detector is called by **every** adapter over its source payload; indicator
+  field names (and QSA-prefix descriptor fields) are matched through the shared normalized
+  dotted-path rule (`_normalized_field_path_matches` over `iter_normalized_mapping_entries`),
+  so case, dotted-key, and nested-mapping aliases (for example `Attention_Backend`,
+  `Framework_Layout`, `Semantic_Op`, `Semantic.Op`, or nested `execution.Framework_Layout`)
+  are classified identically and cannot bypass the standard-vs-QSA domain check:
   dispatch scans top-level fields, `execution`, `execution.operator`,
   `execution.sequences[*].operator`, `semantic_instance`, `capability.backend_id`, and
   flattened equivalents; `operator_readback` scans `readback.backend_id` and all nested
@@ -1234,14 +1242,20 @@ a scope outside the role's catalog scope raises. Field sourcing is explicit per 
     (`iter_normalized_mapping_entries`), so case/dotted/nested aliases (including
     `Accumulator_Dtype`, `execution.operator.kernel_id`, `contract.Reduction.Acc_Dtype`,
     `Requested_Backend`, `execution.Platform`, and alias `core_actual_backends` maps) are
-    cross-checked identically and conflicts fail closed. Empty dotted path segments (for
+    cross-checked identically and conflicts fail closed; PCP execution metadata extraction
+    and dispatch-source inference likewise accept normalized case/dotted aliases. Empty dotted path segments (for
     example `operator..actual_backend`, `actual..backend_id`, `dispatch..attention_phase`)
     fail closed in raw provenance, serialized strict aux, and aggregation prechecks. Packed
     `execution.sequences[*].operator.actual_backend` extraction uses the
     same normalized dotted-path rule, so sequence-level dotted keys
     (`"operator.actual_backend"`), case aliases (`"Actual_Backend"`/`"OPERATOR"`), direct
     sequence backend aliases, and standard-plus-alias conflicts all agree/fail closed
-    across the dispatch and `OperatorReadback` adapters. Backend/capability evidence and source
+    across the dispatch and `OperatorReadback` adapters. Malformed dotted-suffix backend/
+    semantic evidence paths (for example `backend_id.note`, `operator.actual_backend.note`,
+    `implementation_reference.note`, `core_actual_backends.note`) fail closed in both raw
+    adapters and strict auxiliary validation, and all `core_actual_backends` occurrences
+    (outer, sequence, nested hashed maps, and serialized aux) must agree across occurrences
+    or fail closed as conflicting evidence. Backend/capability evidence and source
     flags inside list containers are traversed (dotted path segments included), malformed
     dotted-suffix semantic paths (for example `backend_id.note`,
     `operator.actual_backend.note`, `capability.implementation_kind.note`, or

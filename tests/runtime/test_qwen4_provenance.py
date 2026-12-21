@@ -7698,3 +7698,301 @@ def test_review4_round1_aggregate_malformed_and_alias_preservation(fixture_catal
         assert "vime.request.mode" not in aggregate.auxiliary_evidence
         assert "Vime.Request.Mode" not in aggregate.auxiliary_evidence
         assert "vime.request.Mode" not in aggregate.auxiliary_evidence
+
+
+def test_review4_round2_backend_domain_core_whitespace_and_pcp_aliases(
+    fixture_catalog, fixture_prov
+):
+    base = fixture_prov.operators["gemm"]
+    base_payload = {
+        "requested_backend": "auto",
+        "actual_backend": base.actual_backend,
+        "platform": "cuda",
+        "fallback": False,
+        "capability": {
+            "backend_id": base.actual_backend,
+            "implementation_kind": "production",
+        },
+        "contract": {},
+    }
+    dispatch_kwargs = dict(
+        role="gemm",
+        layer_scope="all_layers",
+        phase_scope="all",
+        platform="cuda",
+        kernel_id=base.kernel_id,
+        schedule_id=base.schedule_id,
+        accumulator_dtype="float32",
+        split_policy=_disabled_split(),
+        provenance_source="megatron",
+        production_ready=True,
+        reference_only=False,
+    )
+    readback_kwargs = dict(
+        role="gemm",
+        layer_scope="all_layers",
+        phase_scope="all",
+        platform="cuda",
+        kernel_id=base.kernel_id,
+        schedule_id=base.schedule_id,
+        accumulator_dtype="float32",
+        split_policy=_disabled_split(),
+        requested_backend=base.actual_backend,
+        production_ready=True,
+        reference_only=False,
+    )
+
+    def make_readback(prov, backend_id=None):
+        return SimpleNamespace(
+            framework="vime",
+            target="training",
+            module="m",
+            case_id="c",
+            implementation="rl_kernel",
+            backend_id=base.actual_backend if backend_id is None else backend_id,
+            call_count=1,
+            execution_mode="eager",
+            provenance=prov,
+        )
+
+    def both_raise(payload, match, *, dk=None, rk=None):
+        with pytest.raises(ValueError, match=match):
+            q4.operator_backend_from_dispatch_provenance(
+                payload, **{**dispatch_kwargs, **(dk or {})}
+            )
+        with pytest.raises(ValueError, match=match):
+            q4.operator_backend_from_operator_readback(
+                make_readback({k: v for k, v in payload.items() if k != "requested_backend"}),
+                **{**readback_kwargs, **(rk or {})},
+            )
+
+    # Malformed dotted-suffix backend evidence paths fail closed in adapters/strict.
+    for extra in (
+        {"execution": {"operator": {"backend_id.note": "torch.reference"}}},
+        {"meta": {"operator.actual_backend.note": "torch.reference"}},
+        {"execution": {"operator": {"implementation_reference.note": "torch.reference"}}},
+        {"execution": {"operator": {"concrete_implementation.note": "torch.reference"}}},
+    ):
+        both_raise({**base_payload, **extra}, "malformed|backend")
+    for aux_key in (
+        "vllm.execution.operator.backend_id.note",
+        "vllm.execution.operator.implementation_reference.note",
+        "vllm.core_actual_backends.note",
+    ):
+        aux = {**base.auxiliary_evidence, aux_key: "torch.reference"}
+        verdict = q4.validate_qwen4_runtime_provenance(
+            _set_entry(fixture_prov, "gemm", replace(base, auxiliary_evidence=aux)),
+            allow_metadata_only=True,
+        )
+        assert q4.OPERATOR_POLICY_INVALID in _codes(verdict), (aux_key, verdict.issues)
+
+    # Case/dotted/nested standard-attention indicators cannot be relabelled as QSA.
+    qsa_key = "qsa.attention.decode@phase=decode"
+    qsa_base = fixture_prov.operators[qsa_key]
+    qsa_payload = {
+        "requested_backend": "auto",
+        "actual_backend": qsa_base.actual_backend,
+        "platform": "cuda",
+        "fallback": False,
+        "attention_phase": "decode",
+        "capability": {
+            "backend_id": qsa_base.actual_backend,
+            "implementation_kind": "production",
+        },
+        "contract": {},
+    }
+    qsa_dk = dict(
+        role="qsa.attention.decode",
+        layer_scope="qsa_layers",
+        phase_scope="phase:decode",
+        platform="cuda",
+        kernel_id=qsa_base.kernel_id,
+        schedule_id=qsa_base.schedule_id,
+        accumulator_dtype="float32",
+        split_policy=_disabled_split(),
+        provenance_source="megatron",
+        production_ready=True,
+        reference_only=False,
+        readback_domain="qwen4_qsa",
+        source_producer="qwen4_qsa_runtime",
+    )
+    qsa_rk = dict(
+        role="qsa.attention.decode",
+        layer_scope="qsa_layers",
+        phase_scope="phase:decode",
+        platform="cuda",
+        kernel_id=qsa_base.kernel_id,
+        schedule_id=qsa_base.schedule_id,
+        accumulator_dtype="float32",
+        split_policy=_disabled_split(),
+        requested_backend=qsa_base.actual_backend,
+        production_ready=True,
+        reference_only=False,
+        readback_domain="qwen4_qsa",
+        source_producer="qwen4_qsa_runtime",
+    )
+    for extra in (
+        {"Attention_Backend": "flashinfer"},
+        {"Framework_Layout": "vllm_paged_kv"},
+        {"Semantic_Op": "attention"},
+        {"Semantic.Op": "attention"},
+        {"execution": {"Framework_Layout": "vllm_paged_kv"}},
+        {"semantic": {"operator": "standard_softmax_attention"}},
+    ):
+        both_raise(
+            {**qsa_payload, **extra},
+            "standard-softmax",
+            dk=qsa_dk,
+            rk=qsa_rk,
+        )
+
+    # core_actual_backends conflicts across sequence/outer/nested occurrences fail closed.
+    for extra in (
+        {
+            "execution": {
+                "actual_backend": base.actual_backend,
+                "sequences": [
+                    {
+                        "operator": {
+                            "actual_backend": base.actual_backend,
+                            "core_actual_backends": [base.actual_backend],
+                        }
+                    },
+                    {
+                        "operator": {
+                            "actual_backend": base.actual_backend,
+                            "core_actual_backends": ["rlkernel.other.v1"],
+                        }
+                    },
+                ],
+            }
+        },
+        {
+            "execution": {
+                "actual_backend": base.actual_backend,
+                "operator": {"core_actual_backends": [base.actual_backend]},
+                "sequences": [
+                    {
+                        "operator": {
+                            "actual_backend": base.actual_backend,
+                            "core_actual_backends": ["rlkernel.other.v1"],
+                        }
+                    }
+                ],
+            }
+        },
+        {
+            "operator": {"core_actual_backends": [base.actual_backend]},
+            "execution": {
+                "actual_backend": base.actual_backend,
+                "operator": {"core_actual_backends": ["rlkernel.other.v1"]},
+            },
+        },
+        {
+            "meta": {"deep": {"core_actual_backends": [base.actual_backend]}},
+            "execution": {
+                "actual_backend": base.actual_backend,
+                "operator": {"core_actual_backends": ["rlkernel.other.v1"]},
+            },
+        },
+    ):
+        both_raise({**base_payload, **extra}, "core_actual_backends")
+
+    aux = {
+        **base.auxiliary_evidence,
+        "vllm.execution.operator.core_actual_backends": f'["{base.actual_backend}"]',
+        "vime.execution.sequences.core_actual_backends": '["rlkernel.other.v1"]',
+    }
+    verdict = q4.validate_qwen4_runtime_provenance(
+        _set_entry(fixture_prov, "gemm", replace(base, auxiliary_evidence=aux)),
+        allow_metadata_only=True,
+    )
+    assert q4.OPERATOR_POLICY_MISMATCH in _codes(verdict)
+
+    # Leading/trailing whitespace keys are normalized consistently instead of
+    # producing invalid flattened auxiliary keys.
+    spaced_payload = {
+        " requested_backend ": "auto",
+        " actual_backend ": base.actual_backend,
+        " platform ": "cuda",
+        "fallback": False,
+        " capability ": {
+            " backend_id ": base.actual_backend,
+            " implementation_kind ": "production",
+        },
+        " contract ": {},
+    }
+    dispatch_record = q4.operator_backend_from_dispatch_provenance(
+        spaced_payload, **dispatch_kwargs
+    )
+    verdict = q4.validate_qwen4_runtime_provenance(
+        _set_entry(fixture_prov, "gemm", dispatch_record.entry),
+        allow_metadata_only=True,
+    )
+    assert verdict.passed, verdict.issues
+    readback_record = q4.operator_backend_from_operator_readback(
+        make_readback(
+            {k: v for k, v in spaced_payload.items() if k.strip() != "requested_backend"}
+        ),
+        **readback_kwargs,
+    )
+    verdict = q4.validate_qwen4_runtime_provenance(
+        _set_entry(fixture_prov, "gemm", readback_record.entry),
+        allow_metadata_only=True,
+    )
+    assert verdict.passed, verdict.issues
+
+    # Malformed split suffix keys fail closed even when their values are None.
+    for extra in (
+        {"actual_split_boundaries_sha256.note": None},
+        {"split_kv_accum_dtype.note": None},
+        {"meta": {"actual_split_kv_plans_sha256.note": None}},
+    ):
+        both_raise({**base_payload, **extra}, "split|digest")
+
+    # PCP metadata extraction accepts case/dotted aliases.
+    pcp_payload = {
+        "Attention_Phase": "decode",
+        "Framework_Layout": "vllm_pcp_interleaved_kv",
+        "Execution": {
+            "CP_World_Size": 2,
+            "CP_Rank": 1,
+            "KV_Storage": "token_sharded",
+            "Attention_Queries": "disjoint_cp_partitions",
+            "Attention_Merge": "rank_ordered_output_gather_no_reduction",
+        },
+    }
+    pcp_aux = q4._extract_phase_attestation(pcp_payload, phase_scope="phase:decode")
+    assert pcp_aux["dispatch.pcp_cp_world_size"] == "2"
+    assert pcp_aux["dispatch.pcp_cp_rank"] == "1"
+    dotted_pcp = {
+        "Attention_Phase": "decode",
+        "Framework_Layout": "vllm_pcp_interleaved_kv",
+        "Execution.CP_World_Size": 2,
+        "Execution.CP_Rank": 1,
+        "Execution.KV_Storage": "token_sharded",
+        "Execution.Attention_Queries": "disjoint_cp_partitions",
+        "Execution.Attention_Merge": "rank_ordered_output_gather_no_reduction",
+    }
+    assert (
+        q4._extract_phase_attestation(dotted_pcp, phase_scope="phase:decode")[
+            "dispatch.pcp_cp_rank"
+        ]
+        == "1"
+    )
+
+    # Source inference accepts normalized case aliases.
+    infer_payload = {
+        "Capability": {
+            "backend_id": base.actual_backend,
+            "implementation_kind": "production",
+        },
+        "Contract": {},
+        "Actual_Backend": base.actual_backend,
+        "Requested_Backend": "auto",
+        "Platform": "cuda",
+        "fallback": False,
+    }
+    infer_kwargs = {k: v for k, v in dispatch_kwargs.items() if k != "provenance_source"}
+    infer_record = q4.operator_backend_from_dispatch_provenance(infer_payload, **infer_kwargs)
+    assert infer_record.entry.actual_backend == base.actual_backend
