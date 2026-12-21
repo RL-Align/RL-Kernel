@@ -5,12 +5,14 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 
 import torch
 
 from rl_engine.ops.autograd.backward_runtime import record_backward
 from rl_engine.ops.autograd.canonical_backward import active_session
+from rl_engine.reference.embedding.scaled_embedding import embedding_scale_for_dtype
 
 
 def _canonical_embedding_family(family: str) -> str:
@@ -67,6 +69,7 @@ class _CanonicalEmbeddingFunction(torch.autograd.Function):
         parameter_id: str,
         forward_op: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
         family: str,
+        embed_scale: float,
     ) -> torch.Tensor:
         session = active_session()
         if session is None:
@@ -77,6 +80,8 @@ class _CanonicalEmbeddingFunction(torch.autograd.Function):
             raise ValueError("canonical embedding logical keys must end in width 2 or 3")
         if logical_keys.device != token_ids.device:
             raise ValueError("canonical embedding token ids and logical keys must share a device")
+        if not math.isfinite(embed_scale):
+            raise ValueError(f"canonical embedding scale must be finite, got {embed_scale!r}")
 
         ids = token_ids.reshape(-1).to(dtype=torch.long).contiguous()
         keys = logical_keys.reshape(-1, logical_keys.shape[-1])
@@ -91,6 +96,8 @@ class _CanonicalEmbeddingFunction(torch.autograd.Function):
         ctx.weight_shape = (int(weight.shape[0]), int(weight.shape[1]))
         ctx.weight_dtype = weight.dtype
         ctx.family = normalized_family
+        # Rounded to the weight dtype first, as the scaled embedding ops do in forward.
+        ctx.scale = embedding_scale_for_dtype(embed_scale, weight.dtype)
         with torch.no_grad():
             return forward_op(token_ids, weight)
 
@@ -103,6 +110,11 @@ class _CanonicalEmbeddingFunction(torch.autograd.Function):
                 raise RuntimeError("canonical embedding gradient was not registered")
             hidden = ctx.weight_shape[1]
             grad_rows = grad_output.reshape(-1, hidden).contiguous()
+            if ctx.scale != 1.0:
+                # Scale here, not in the reducer: the session runs one reducer over the
+                # rows of every use, and each use has its own scale.
+                # Always a copy: in fp32, .float() would alias the incoming gradient.
+                grad_rows = grad_rows.to(torch.float32, copy=True).mul_(ctx.scale)
 
             def reducer(ordered_ids: torch.Tensor, ordered_grads: torch.Tensor) -> torch.Tensor:
                 return _reduce_embedding_grad_weight(
@@ -133,7 +145,7 @@ class _CanonicalEmbeddingFunction(torch.autograd.Function):
                 impl=f"{ctx.family}_embedding_canonical_rowfold",
                 family=ctx.family,
             )
-        return None, grad_weight, None, None, None, None
+        return None, grad_weight, None, None, None, None, None
 
 
 def canonical_embedding(
@@ -144,7 +156,12 @@ def canonical_embedding(
     forward_op: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
     family: str,
     parameter_id: str = "embed_tokens.weight",
+    embed_scale: float = 1.0,
 ) -> torch.Tensor:
+    """``embed_scale`` is the raw factor ``forward_op`` scales each row by, as the scaled
+    embedding ops take it. It is rounded to the weight dtype here, and the row gradients
+    are multiplied by it in fp32 before they are summed.
+    """
     return _CanonicalEmbeddingFunction.apply(
         token_ids,
         weight,
@@ -152,6 +169,7 @@ def canonical_embedding(
         parameter_id,
         forward_op,
         family,
+        float(embed_scale),
     )
 
 
