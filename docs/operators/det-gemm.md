@@ -27,7 +27,7 @@ rows around it.
 |---|---|---|
 | CUDA (`DetGemmOp`) | yes | Hand-written kernel. First milestone is a naive FP32 implementation (correctness first); a tensor-core (`mma.sync`) pass matching `prefix_shared_attention.cu` follows. NVIDIA SM80+. |
 | Triton (`TritonDetGemmOp`) | yes | Autotune/split-K disabled. CUDA fuses canonical leaf groups; SM12x uses an FP32 IEEE dot leaf, other CUDA keeps the established schedule. ROCm keeps the swept gfx942 leaf table. |
-| Ascend (`DetGemmAscendOp`) | yes | Ascend C (CANN) Cube + Vector forward and backward. Mirrors the CUDA kernel's mid-split K tree: 32-element leaves are accumulated in FP32 on the Cube unit and rounded once to BF16, then merged by BF16 adds in fixed ascending leaf order; every output row-tile is reduced end-to-end by one AI-core block with a capped strided launch, so no split-K merge exists. Reductions up to `32 × 2^20 = 33,554,432` elements. |
+| Ascend (`DetGemmAscendOp`) | yes | Ascend C (CANN) Cube + Vector forward and backward. Mirrors the CUDA kernel's mid-split K tree: 32-element leaves are accumulated in FP32 on the Cube unit and rounded once to BF16, then merged by BF16 adds in fixed ascending leaf order; every output (row, 128-column tile) is produced by the Cube 64x128x32 leaf passes and merged by one Vector block in fixed mid-split order, so no split-K merge exists. Reductions up to `32 × 2^20 = 33,554,432` elements. |
 | PyTorch (`NativeGemmOp`) | **no** | Plain `torch.matmul`. Reference & benchmark target ONLY — cuBLAS is not batch-invariant. Excluded from registry dispatch. |
 
 Registry dispatch for `det_gemm` includes only the deterministic backends
@@ -54,18 +54,18 @@ explicitly.
   33,554,432`, lifting the previous 32,768 cap. This covers long-context
   weight gradients (`R = tokens`) and the vocab-sized LM-head input gradient
   (`R = 151936`, issue #761) without a split path.
-- **Batch-invariance**: each `(row, 128-column tile)` is processed end-to-end
-  by one AI-core block in fixed leaf order; tiles are strided across at most
-  a fixed number of blocks, so per-element numerics depend only on `R`, never
-  on `M` or block assignment.
+- **Batch-invariance**: each `(row, 128-column tile)` goes through the same
+  Cube leaf passes and one Vector mid-split merge in fixed leaf order; row
+  chunks are strided across a fixed number of blocks, so per-element numerics
+  depend only on `R`, never on `M` or block assignment.
 - **Weight gradient**: `DetGemmAscendOp.linear` computes `dA = dC @ W` and
   `dW = dCᵀ @ A`. The direct `fwd(dCᵀ, A)` layout is used when `N >= K` and
   the transposed `dC` copy fits a 128 MiB budget (1.03-1.81x on 910B3);
   otherwise it uses the canonical `db_transposed` layout. The two are
   bitwise identical.
-- The Ascend vector unit's fixed 32-lane MAC order inside a leaf differs from
-  CUDA's sequential leaf accumulation, so cross-platform bitwise parity with
-  the CUDA kernel is not claimed — the guarantee is batch-invariant
+- The Cube unit's FP32 leaf accumulation order differs from CUDA's sequential
+  leaf accumulation, so cross-platform bitwise parity with the CUDA kernel is
+  not claimed — the guarantee is batch-invariant
   determinism and the contiguous-half-K TP property (the same platform-level
   contract every other Ascend kernel in this repo provides). Within Ascend,
   the Cube leaf order and torch_npu's FP32 matmul can round one 32-product
