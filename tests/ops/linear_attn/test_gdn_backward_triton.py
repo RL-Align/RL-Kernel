@@ -294,5 +294,6 @@ def test_triton_backward_runs_on_the_device_of_its_inputs():
     args = _conv_inputs([3, 2], [1, 4], torch.bfloat16)
     want = run(args)
     assert torch.cuda.current_device() == 0
-    got = run(tuple(t.to("cuda:1") for t in args))
+    # through the host: a GPU-to-GPU copy would open peer access and hide a wrong launch device
+    got = run(tuple(t.cpu().to("cuda:1") for t in args))
     assert all(_csame(a.cpu(), b.cpu()) for a, b in zip(got, want, strict=True))

@@ -284,7 +284,8 @@ def test_triton_runs_on_the_device_of_its_inputs():
         pytest.skip(reason)
     x, weight, bias, state, cu, slots = _make([5, 4])
     want = _conv("triton", x, weight, state, cu, slots, bias=bias)
-    moved = [t.to("cuda:1") for t in (x, weight, state, cu, slots, bias)]
+    # through the host: a GPU-to-GPU copy would open peer access and hide a wrong launch device
+    moved = [t.cpu().to("cuda:1") for t in (x, weight, state, cu, slots, bias)]
     assert torch.cuda.current_device() == 0
     got = _conv("triton", *moved[:5], bias=moved[5])
     assert all(_same(a.cpu(), b.cpu()) for a, b in zip(got, want, strict=True))
