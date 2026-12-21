@@ -478,7 +478,7 @@ std::vector<torch::Tensor> causal_conv1d_packed_forward(
                         std::make_pair(cu_seqlens, "cu_seqlens"), std::make_pair(slots, "slots")}) {
     TORCH_CHECK(t.first.device() == x.device(), t.second, " must be on the device of x");
   }
-  TORCH_CHECK(x.dim() == 2, "x must be 2D [T, C]");
+  TORCH_CHECK(x.dim() == 2 && x.size(1) > 0, "x must be 2D [T, C] with C > 0");
   TORCH_CHECK(weight.dim() == 2 && weight.size(0) == x.size(1), "weight must be [C, W]");
   TORCH_CHECK(state.dim() == 3 && state.size(1) == x.size(1) && state.size(2) == weight.size(1) - 1,
               "state must be [slots, C, W-1]");
@@ -487,6 +487,7 @@ std::vector<torch::Tensor> causal_conv1d_packed_forward(
   TORCH_CHECK(slots.dim() == 1 && slots.scalar_type() == torch::kInt64 &&
               slots.size(0) + 1 == cu_seqlens.size(0),
               "slots must be a 1D int64 CUDA tensor with one entry per sequence");
+  TORCH_CHECK(x.size(0) == 0 || slots.size(0) > 0, "tokens need at least one sequence");
   TORCH_CHECK(x.is_contiguous() && weight.is_contiguous() && state.is_contiguous(),
               "x, weight and state must be contiguous");
   if (bias.has_value()) {
@@ -494,6 +495,7 @@ std::vector<torch::Tensor> causal_conv1d_packed_forward(
     TORCH_CHECK(bias->is_contiguous() && bias->dim() == 1 && bias->size(0) == x.size(1) &&
                 bias->scalar_type() == weight.scalar_type(),
                 "bias must be [C] with the weight dtype");
+    TORCH_CHECK(bias->device() == x.device(), "bias must be on the device of x");
   }
   const auto promoted = at::promote_types(state.scalar_type(), weight.scalar_type());
   int64_t product_round = 0;

@@ -261,3 +261,30 @@ def test_float64_and_host_inputs_are_rejected(family):
         _conv(family, x.double(), weight.double(), state.double(), cu, slots)
     with pytest.raises(ValueError, match="CUDA"):
         _conv(family, x.cpu(), weight.cpu(), state.cpu(), cu.cpu(), slots.cpu())
+
+
+def test_binding_rejects_tokens_without_a_sequence_and_zero_channels():
+    reason = _family_skip("cuda")
+    if reason:
+        pytest.skip(reason)
+    x, weight, _, state, _, slots = _make([5, 4])
+    no_slots = slots[:0].to(torch.int64)
+    bounds = torch.zeros(1, dtype=torch.int32, device=DEV)
+    with pytest.raises(RuntimeError, match="at least one sequence"):
+        _C.causal_conv1d_packed_forward(x, weight, None, state, bounds, no_slots, True)
+    empty = (x[:, :0].contiguous(), weight[:0], state[:, :0].contiguous())
+    with pytest.raises(ValueError, match="channels"):
+        _conv("cuda", *empty, _cu(5, 4), slots)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
+def test_triton_runs_on_the_device_of_its_inputs():
+    reason = _family_skip("triton")
+    if reason:
+        pytest.skip(reason)
+    x, weight, bias, state, cu, slots = _make([5, 4])
+    want = _conv("triton", x, weight, state, cu, slots, bias=bias)
+    moved = [t.to("cuda:1") for t in (x, weight, state, cu, slots, bias)]
+    assert torch.cuda.current_device() == 0
+    got = _conv("triton", *moved[:5], bias=moved[5])
+    assert all(_same(a.cpu(), b.cpu()) for a, b in zip(got, want, strict=True))
