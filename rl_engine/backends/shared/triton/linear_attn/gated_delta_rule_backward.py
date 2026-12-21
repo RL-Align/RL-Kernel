@@ -139,7 +139,8 @@ def _state_checkpoint_kernel(
     is a separate kernel so that the forward kernel itself is untouched: a training
     forward and an inference forward are the same compiled code.
     """
-    i_v, i_nh = tl.program_id(0), tl.program_id(1)
+    # (sequence, head) on grid x: CUDA caps y at 65,535 (2,048 sequences x 32 heads).
+    i_nh, i_v = tl.program_id(0), tl.program_id(1)
     i_n, i_hv = i_nh // HV, i_nh % HV
     o_k = tl.arange(0, BK)
     o_v = i_v * BV + tl.arange(0, BV)
@@ -209,7 +210,7 @@ def launch_state_checkpoints(
     sequences = indices.shape[0]
     if sequences and hv and total:
         block_v = min(triton.next_power_of_2(v_dim), BLOCK_V)
-        _state_checkpoint_kernel[(triton.cdiv(v_dim, block_v), sequences * hv)](
+        _state_checkpoint_kernel[(sequences * hv, triton.cdiv(v_dim, block_v))](
             mixed_qkv,
             a,
             b,
@@ -285,7 +286,8 @@ def _gated_delta_rule_backward_kernel(
     SOFTPLUS_THRESHOLD: tl.constexpr,
     EPS: tl.constexpr,
 ):
-    i_v, i_nh = tl.program_id(0), tl.program_id(1)
+    # (sequence, head) on grid x: CUDA caps y at 65,535 (2,048 sequences x 32 heads).
+    i_nh, i_v = tl.program_id(0), tl.program_id(1)
     i_n, i_hv = i_nh // HV, i_nh % HV
     i_h = i_hv // (HV // H)
     prog = i_nh * NV + i_v
@@ -648,7 +650,7 @@ def launch_gated_delta_rule_backward(
             dtype=torch.float32,
         )
         dstate_c = dstate_new.contiguous()
-        _gated_delta_rule_backward_kernel[(n_v, sequences * hv)](
+        _gated_delta_rule_backward_kernel[(sequences * hv, n_v)](
             mixed_qkv,
             a,
             b,
