@@ -54,7 +54,9 @@ Pass post-RoPE `rope_q` or `rope_k` with the original shape and dtype.
 The pinned `default` and `proportional` policies support absent or unit
 `factor`. Unsupported policies or scaling parameters raise `ValueError`.
 A bit mismatch can be **only the sign of zero**, even when both tensors
-compare equal numerically. See `signed_zero_only` for captured values.
+compare equal numerically. Check `signed_zero_only` on the A1 arm or
+on the capture comparison. Each changed field has its own flag. These
+differences still count as bit mismatches.
 
 ```python
 # At position zero, this positive input is unchanged by RoPE.
@@ -82,7 +84,9 @@ result = run_attention_window_mask_ablation(
 assert result["runtime_outputs"]["first_mismatch_index"] == {"allowed": [1, 2]}
 ```
 
-`active_mask` selects token or query rows, leaving the key prefix intact.
+`active_mask` selects rows to score **after** rotation or attention.
+The reference and each intervention keep all query rows and the full key
+prefix during computation. Slicing first can change FP32 LSE rounding.
 Keep the original rows in `runtime_outputs`. Indices refer to the original
 input. The unpadded inputs must still be valid. To run one intervention,
 set `checks` to a list containing `sliding_vs_proportional_rope` (A1),

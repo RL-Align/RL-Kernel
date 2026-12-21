@@ -141,9 +141,9 @@ def _rows(
     report: dict[str, Any],
     selected: set[str],
     runtime: Outputs | None,
-) -> tuple[Tensor | slice, Outputs | None]:
+) -> tuple[Tensor | None, Outputs | None]:
     if mask is None:
-        return slice(None), runtime
+        return None, runtime
     if (
         not isinstance(mask, Tensor)
         or mask.layout != torch.strided
@@ -165,6 +165,11 @@ def _rows(
             raise ValueError("runtime_outputs must match the original input rows")
         runtime = {name: t[mask] for name, t in runtime.items()}
     return mask, runtime
+
+
+def _score_rows(outputs: dict[str, Tensor], mask: Tensor | None) -> dict[str, Tensor]:
+    # Selecting inputs before the reduction can change the FP32 LSE of an active row.
+    return outputs if mask is None else {name: x[mask] for name, x in outputs.items()}
 
 
 def _original_indices(report: dict[str, Any]) -> None:
@@ -217,16 +222,21 @@ def run_rope_family_ablation(
     pos = _indices("positions", positions, q, q.size(0), spec.max_position_embeddings)
 
     rows, runtime = _rows(active_mask, q, report, selected, runtime_outputs)
-    q, k, pos = q[rows], k[rows], pos[rows]
     report.update(layer_index=layer_index, layer_type=layer)
-    base = reference(
-        report, selected, lambda: _rotate(q, k, pos, spec.rope_parameters[layer]), runtime
-    )
+
+    def rotate(family: str) -> dict[str, Tensor]:
+        return _score_rows(_rotate(q, k, pos, spec.rope_parameters[family]), rows)
+
+    base = reference(report, selected, lambda: rotate(layer), runtime)
     if _ROPE in selected:
         other = FULL_ATTENTION if sliding else SLIDING_ATTENTION
-        arm = compare_gemma4_boundaries(
-            _ROPE, base, _rotate(q, k, pos, spec.rope_parameters[other])
-        )
+        swapped = rotate(other)
+        arm = compare_gemma4_boundaries(_ROPE, base, swapped)
+        arm["signed_zero_only"] = {
+            name: torch.equal(base[name], swapped[name])
+            for name, count in arm["mismatches"].items()
+            if count
+        }
         report["arms"][_ROPE] = arm
         report.update(arm, injected_family=other)
     _original_indices(report)
@@ -278,7 +288,6 @@ def run_attention_window_mask_ablation(
         raise ValueError("key prefix exceeds Gemma 4 context length")
     pos = _indices("query_positions", query_positions, scores, rows, keys)
     selected_rows, runtime = _rows(active_mask, scores, report, selected, runtime_outputs)
-    scores, pos = scores[selected_rows], pos[selected_rows]
     types = None
     if mm_token_type_ids is not None:
         types = _indices("mm_token_type_ids", mm_token_type_ids, scores, keys, 3)
@@ -294,7 +303,7 @@ def run_attention_window_mask_ablation(
             allowed |= vision[pos, None] & vision & (group[pos, None] == group)
         if use_window:
             allowed &= key > pos[:, None] - spec.sliding_window
-        return _capture_mask(scores, allowed)
+        return _score_rows(_capture_mask(scores, allowed), selected_rows)
 
     report.update(layer_index=layer_index, layer_type=layer)
     baseline = reference(report, selected, lambda: capture(sliding, sliding), runtime)

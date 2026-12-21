@@ -44,6 +44,16 @@ def dimension(capture: Capture, name: str, axis: int) -> int | None:
 
 
 @torch.no_grad()
+def overlaps(a: Tensor, b: Tensor) -> bool:
+    # Nonempty strided tensors. Disjoint slices of a single allocation are fine.
+    # Treat intersecting byte spans conservatively, including interleaved views.
+    def end(t: Tensor) -> int:
+        last = sum((size - 1) * stride for size, stride in zip(t.shape, t.stride()))
+        return t.data_ptr() + (last + 1) * t.element_size()
+
+    return a.data_ptr() < end(b) and b.data_ptr() < end(a)
+
+
 def compare(reference: Outputs, candidate: Outputs) -> Report:
     """Score only supplied boundaries in reference order. No intervention is implied."""
     if not isinstance(candidate, Mapping) or not candidate or candidate.keys() - reference.keys():
@@ -142,7 +152,7 @@ def _pair(
             or any(n is not None and n != s for n, s in zip(shape, x.shape))
         ):
             raise ValueError(f"{row} invalid shape or device for {name}")
-        if x.device == y.device and x.data_ptr() == y.data_ptr():
+        if x.device == y.device and overlaps(x, y):
             raise ValueError(f"{row} {name} needs independent snapshots. Clone at capture time.")
         ref[name], got[name] = x, y
     return dict(compare(ref, got), labels=[left, right], context=context)

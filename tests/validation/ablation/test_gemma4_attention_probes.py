@@ -40,6 +40,7 @@ def test_swap_rope_at_fixed_geometry(gemma_device, layer, dim, heads, dtype):
     assert report["injected_family"] != report["layer_type"]
     assert report["first_drift"] == "rope_k"
     assert report["mismatches"] == {"rope_q": 0, "rope_k": 2 * heads}
+    assert report["arms"]["sliding_vs_proportional_rope"]["signed_zero_only"] == {"rope_k": False}
     assert json.loads(json.dumps(report)) == report
     zero = run_rope_family_ablation(q, k, pos * 0, layer_index=layer)
     assert zero["first_drift"] is None
@@ -58,6 +59,10 @@ def test_long_position_preserves_signed_zero_evidence(gemma_device):
     report = run_rope_family_ablation(q, k, pos, layer_index=0)
     assert report["first_drift"] == "rope_q"
     assert report["mismatches"]["rope_q"] == changed_signs
+    assert report["arms"]["sliding_vs_proportional_rope"]["signed_zero_only"] == {
+        "rope_q": True,
+        "rope_k": True,
+    }
 
 
 def test_proportional_rope_pairing_and_denominator(gemma_device):
@@ -306,3 +311,48 @@ def test_capture_from_native_rope_and_one_ulp(gemma_device):
     assert observed["mismatches"] == {"rope_k": 1}
     assert observed["first_mismatch_index"] == {"rope_k": [2, 3, 4]}
     assert observed["signed_zero_only"] == {"rope_k": False}
+
+
+@pytest.mark.parametrize("layer,seed", [(4, 0), (5, 26)])
+def test_active_mask_keeps_full_reduction_shape(gemma_device, layer, seed, monkeypatch):
+    from rl_engine.validation.ablation import gemma4_attention_probes as probes
+
+    scores = torch.randn(3, 1025, generator=torch.Generator().manual_seed(seed)).to(gemma_device)
+    pos = torch.tensor([1022, 1023, 1024], device=gemma_device)
+    last = pos == 1024
+    keys = torch.arange(1025, device=gemma_device)
+    visible = keys <= pos[:, None]
+    if layer == 4:
+        visible &= keys > pos[:, None] - 1024
+    lse = scores.masked_fill(~visible, -torch.inf).logsumexp(-1)
+    lse[0] += 1  # The inactive row is still computed, but must not be scored.
+    original = probes._capture_mask
+
+    def inspect(x, allowed):
+        assert x.shape == allowed.shape == (3, 1025)
+        return original(x, allowed)
+
+    monkeypatch.setattr(probes, "_capture_mask", inspect)
+    report = run_attention_window_mask_ablation(
+        scores, pos, layer_index=layer, active_mask=last, runtime_outputs={"lse": lse}
+    )
+    assert report["runtime_outputs"]["bitwise_equal"]
+    assert report["arms"]["sliding_window_boundary"]["mismatches"]["allowed"] == 1
+
+
+def test_active_mask_scores_rope_after_rotation(monkeypatch):
+    from rl_engine.validation.ablation import gemma4_attention_probes as probes
+
+    def inspect(q, k, pos, params):
+        assert len(q) == len(k) == len(pos) == 3
+        return _rotate(q, k, pos, params)
+
+    monkeypatch.setattr(probes, "_rotate", inspect)
+    q = torch.zeros(3, 32, 256)
+    k = q[:, :16].clone()
+    k[:, :, 32] = 1
+    active = torch.tensor([False, False, True])
+    report = run_rope_family_ablation(
+        q, k, torch.ones(3, dtype=torch.long), layer_index=4, active_mask=active
+    )
+    assert report["mismatches"]["rope_k"] == 32
