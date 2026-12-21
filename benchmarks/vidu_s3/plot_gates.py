@@ -8,6 +8,9 @@ usage: python benchmarks/vidu_s3/plot_gates.py <dir with row*.json> --out <dir>
   eager PyTorch (bf16), one panel per gate (log scale; lower is better).
 * ``performance.png``: every timing of every gate, one panel per gate; bars are
   colored by implementation (ours / ours ieee GEMM / eager PyTorch).
+
+Only ``_gate.Gate`` reports are drawn; other ``row*.json`` files in the directory
+are named and skipped. A chart with nothing to show is not written.
 """
 
 from __future__ import annotations
@@ -53,7 +56,16 @@ def _short(gate: str) -> str:
     return gate.replace("vidu_s3.", "")
 
 
-def accuracy(reports: list[dict], out: str) -> None:
+def is_gate_report(rep: dict) -> bool:
+    """True for a ``_gate.Gate`` report; other gate scripts write other schemas."""
+    return (
+        isinstance(rep, dict)
+        and {"gate", "checks", "timings_ms"} <= rep.keys()
+        and all({"kind", "gated"} <= c.keys() for c in rep["checks"])
+    )
+
+
+def accuracy(reports: list[dict], out: str) -> bool:
     panels = []
     for rep in reports:
         rows = [
@@ -63,6 +75,8 @@ def accuracy(reports: list[dict], out: str) -> None:
         ]
         if rows:
             panels.append((_short(rep["gate"]), rows))
+    if not panels:
+        return False
     heights = [max(1.2, 0.22 * len(rows) + 0.6) for _, rows in panels]
     fig, axes = plt.subplots(
         len(panels), 1, figsize=(8, sum(heights)), gridspec_kw={"height_ratios": heights}
@@ -88,10 +102,13 @@ def accuracy(reports: list[dict], out: str) -> None:
     fig.tight_layout()
     fig.savefig(out, dpi=150)
     plt.close(fig)
+    return True
 
 
-def performance(reports: list[dict], out: str) -> None:
+def performance(reports: list[dict], out: str) -> bool:
     panels = [(_short(r["gate"]), r["timings_ms"]) for r in reports if r["timings_ms"]]
+    if not panels:
+        return False
     heights = [max(1.0, 0.2 * len(t) + 0.6) for _, t in panels]
     fig, axes = plt.subplots(
         len(panels), 1, figsize=(8, sum(heights)), gridspec_kw={"height_ratios": heights}
@@ -122,6 +139,7 @@ def performance(reports: list[dict], out: str) -> None:
     fig.tight_layout()
     fig.savefig(out, dpi=150)
     plt.close(fig)
+    return True
 
 
 def main() -> int:
@@ -132,13 +150,17 @@ def main() -> int:
     reports = []
     for path in sorted(glob.glob(os.path.join(a.results, "row*.json"))):
         with open(path, encoding="utf-8") as f:
-            reports.append(json.load(f))
+            rep = json.load(f)
+        if is_gate_report(rep):
+            reports.append(rep)
+        else:
+            print(f"skipped {path}: not a Gate report")
     if not reports:
-        raise SystemExit(f"no row*.json in {a.results}")
+        raise SystemExit(f"no Gate report among row*.json in {a.results}")
     os.makedirs(a.out, exist_ok=True)
-    accuracy(reports, os.path.join(a.out, "accuracy.png"))
-    performance(reports, os.path.join(a.out, "performance.png"))
-    print("wrote", os.path.join(a.out, "accuracy.png"), os.path.join(a.out, "performance.png"))
+    for draw in (accuracy, performance):
+        path = os.path.join(a.out, f"{draw.__name__}.png")
+        print(f"wrote {path}" if draw(reports, path) else f"no {draw.__name__} data, no {path}")
     return 0
 
 
