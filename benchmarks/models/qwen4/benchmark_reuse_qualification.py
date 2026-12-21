@@ -125,13 +125,13 @@ def report():
         return shape["M"], shape["N"], shape["K"], case["direction"]
 
     native = {
-        key(c): c["latency"]["native_ms"]
+        key(c): (c["latency"]["native_ms"], c["peak_extra_bytes"]["native"])
         for c in result["cases"]
         if c["reported_backend_id"] == "rlkernel.det_gemm.sm90.v1"
     }
     for case in lt["cases"]:
         timing = case["latency"]
-        timing["native_ms"] = native[key(case)]
+        timing["native_ms"], case["peak_extra_bytes"]["native"] = native[key(case)]
         timing["ratio"] = timing["strict_ms"] / timing["native_ms"]
     from rl_engine.models.qwen4.reuse_qualification import evaluate_release_gate
 

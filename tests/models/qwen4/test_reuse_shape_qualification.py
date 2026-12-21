@@ -173,7 +173,7 @@ def test_verdict_requires_evidence(monkeypatch, hopper_report):
 
     # Measurable failures in Audit.measure must record qualified_with_gap instead of aborting.
     monkeypatch.setattr(q, "_launches", lambda fn: ["mock_kernel"])
-    monkeypatch.setattr(q, "_latency", lambda fn: 0.1)
+    monkeypatch.setattr(q, "_latency_and_peak", lambda fn: (0.1, 512))
     one = torch.ones((1, 4), dtype=torch.bfloat16)
 
     audit_acc = q.Audit("gemm")
@@ -189,6 +189,7 @@ def test_verdict_requires_evidence(monkeypatch, hopper_report):
         tolerance=0.012,
     )
     assert len(audit_acc.cases) == 1 and acc_case["status"] == "qualified_with_gap"
+    assert acc_case["peak_extra_bytes"] == {"strict": 512, "native": 512}
     assert acc_case["gap_details"]["property"] == "accuracy_vs_fp64"
     q.validate_case(acc_case)
 

@@ -339,8 +339,12 @@ def _launches(op: Callable[[], Any]) -> list[str]:
     return names
 
 
-def _latency(op: Callable[[], Any]) -> float:
+def _latency_and_peak(op: Callable[[], Any]) -> tuple[float, int]:
+    """Measure median event time and peak live PyTorch bytes above the warmed baseline."""
     op()
+    torch.cuda.synchronize()
+    baseline = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
     samples = []
     for _ in range(3):
         start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
@@ -349,7 +353,7 @@ def _latency(op: Callable[[], Any]) -> float:
         end.record()
         end.synchronize()
         samples.append(start.elapsed_time(end))
-    return statistics.median(samples)
+    return statistics.median(samples), torch.cuda.max_memory_allocated() - baseline
 
 
 def _tuple(x):
@@ -540,6 +544,7 @@ class Audit:
             reported_backend_id=op,
             actual_kernel_launch=None,
             latency=None,
+            peak_extra_bytes=None,
             gap_details=None,
         )
 
@@ -671,7 +676,9 @@ class Audit:
         ):
             raise RuntimeError(f"Unexpected split-K launch for {shape} {direction}: {names}")
         case["actual_kernel_launch"] = names
-        strict_ms, native_ms = _latency(strict), _latency(native)
+        strict_ms, strict_peak = _latency_and_peak(strict)
+        native_ms, native_peak = _latency_and_peak(native)
+        case["peak_extra_bytes"] = dict(strict=strict_peak, native=native_peak)
         case["latency"] = dict(
             strict_ms=strict_ms,
             native_ms=native_ms,
