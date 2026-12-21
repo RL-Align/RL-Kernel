@@ -54,11 +54,12 @@ def install_sort_contract():
     dispatcher = topk_topp_sampler.apply_top_k_top_p
     if getattr(dispatcher, _SORT_MARKER, False):
         return True
+    if not hasattr(topk_topp_sampler, "apply_top_k_top_p_pytorch"):
+        # vLLM 0.16 and older have no Triton dispatcher: the function is the sort,
+        # also under a support capture.
+        return False
     if getattr(dispatcher, _MARKER, False):
         raise RuntimeError("install the sort top-k/top-p contract before the support capture")
-    if not hasattr(topk_topp_sampler, "apply_top_k_top_p_pytorch"):
-        # vLLM 0.16 and older have no Triton dispatcher: the function is the sort.
-        return False
 
     @wraps(dispatcher)
     def sort_top_k_top_p(logits, k, p):

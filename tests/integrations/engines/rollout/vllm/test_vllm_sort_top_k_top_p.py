@@ -90,6 +90,17 @@ def test_sort_contract_is_a_no_op_without_the_pytorch_variant(fake_vllm, monkeyp
     assert ops.apply_top_k_top_p is fake_vllm.dispatcher
 
 
+def test_sort_contract_is_a_no_op_under_a_capture_without_the_pytorch_variant(
+    fake_vllm, monkeypatch
+):
+    monkeypatch.delattr(ops, "apply_top_k_top_p_pytorch")
+    sampling_support.install_capture()
+    captured = ops.apply_top_k_top_p
+    assert captured.__wrapped__ is fake_vllm.dispatcher
+    assert sampling_support.install_sort_contract() is False
+    assert ops.apply_top_k_top_p is captured
+
+
 def test_capture_wraps_the_sort_and_reinstalls_cleanly(fake_vllm):
     sampling_support.install_capture()
     captured = ops.apply_top_k_top_p
