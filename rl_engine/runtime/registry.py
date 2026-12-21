@@ -1245,7 +1245,10 @@ class KernelRegistry:
             capability = self._attention_capabilities.get(backend)
             if capability is None:
                 rejected.append(f"{backend.name}: no AttentionBackendCapability declared")
-                capability_rejections += 1
+                # A legacy entry cannot match an explicit WS2 id or kind.
+                # Keep the diagnostic and preserve auto selection's fallback flag.
+                if requested_backend == "auto":
+                    capability_rejections += 1
                 continue
             policy_mismatch = self._attention_policy_mismatch(requested_backend, capability)
             incompatibilities = list(capability.incompatibilities(contract))
