@@ -259,6 +259,18 @@ def test_check_other_indexers_even_when_only_layer_three_is_copied(sampler, qsa)
     assert not sampler.engine.calls
 
 
+@pytest.mark.parametrize("limits", [{}, {"max_num_batched_tokens": None}])
+def test_unset_batch_limit_still_checks_scheduled_tokens(sampler, qsa, limits):
+    scheduler = SimpleNamespace(**limits, max_num_scheduled_tokens=len(IDS))
+    sampler.engine.llm_engine.vllm_config.scheduler_config = scheduler
+    captured = capture_qwen4_prompt(sampler, IDS, BF16, qsa_layer=3)
+    assert captured.qsa_blocks[3][3, 0] == 0
+    scheduler.max_num_scheduled_tokens -= 1
+    with pytest.raises(ValueError, match="prefill"):
+        capture_qwen4_prompt(sampler, IDS, BF16, qsa_layer=3)
+    assert len(sampler.engine.calls) == 1
+
+
 def test_scheduling_budget_can_be_smaller_than_batch_capacity(sampler, qsa):
     config = sampler.engine.llm_engine.vllm_config.scheduler_config
     config.max_num_scheduled_tokens = len(IDS) - 1

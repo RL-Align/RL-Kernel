@@ -7,28 +7,29 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
+import logging
 import shutil
 import subprocess
 import sys
+from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
 
 import torch
 
 ROOT = Path(__file__).resolve().parents[3]
-if __name__ == "__main__":
-    os.environ["RL_KERNEL_LOG_STREAM"] = "stderr"
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from rl_engine.models.qwen4.spec import OFFICIAL_FINGERPRINT  # noqa: E402
-from rl_engine.moe.contract import tensor_sha256  # noqa: E402
-from rl_engine.moe.oracle import routed_expert_forward  # noqa: E402
-from rl_engine.validation.models.qwen4_lowbit_expert import (  # noqa: E402
-    _prepare_expert,
-    compare_expert_weights,
-    compare_sm90_expert,
-)
+# Import-time diagnostics must also stay out of the JSON stream.
+with redirect_stdout(sys.stderr):
+    from rl_engine.models.qwen4.spec import OFFICIAL_FINGERPRINT
+    from rl_engine.moe.contract import tensor_sha256
+    from rl_engine.moe.oracle import routed_expert_forward
+    from rl_engine.validation.models.qwen4_lowbit_expert import (
+        _prepare_expert,
+        compare_expert_weights,
+        compare_sm90_expert,
+    )
 
 
 def _fixtures():
@@ -128,6 +129,19 @@ def _revision():
     return revision.read_text(encoding="utf-8").strip() if revision.is_file() else None
 
 
+def _run_isolated(report):
+    with ExitStack() as stack:
+        # An existing engine handler keeps the stream it was initialized with.
+        for handler in logging.getLogger("RL-Kernel").handlers:
+            if isinstance(handler, logging.StreamHandler) and handler.stream is sys.stdout:
+                stack.callback(handler.setStream, sys.stdout)
+                handler.setStream(sys.stderr)
+        stack.enter_context(redirect_stdout(sys.stderr))
+        stack.callback(torch.set_num_threads, torch.get_num_threads())
+        torch.set_num_threads(1)
+        _run(report)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -138,7 +152,7 @@ def main(argv=None):
     )
     parser.add_argument("--output", type=Path, help="Also write the JSON report to this file")
     args = parser.parse_args(argv)
-    report = {
+    metadata = {
         "mode": args.mode,
         "comparison_only": True,
         "release_gate": False,
@@ -147,19 +161,35 @@ def main(argv=None):
         "cuda_build": torch.version.cuda,
         "seed": 923,
     }
+    report = metadata.copy()
     try:
         report["revision"] = _revision()
-        _run(report)
+        _run_isolated(report)
         report["status"] = "completed"
-    except (RuntimeError, ValueError, ImportError, OSError, subprocess.CalledProcessError) as exc:
+    except (
+        RuntimeError,
+        TypeError,
+        ValueError,
+        ImportError,
+        OSError,
+        subprocess.CalledProcessError,
+    ) as exc:
         report.update(status="failed", error=str(exc))
-    encoded = json.dumps(report, allow_nan=False, indent=2)
-    print(encoded)
+    try:
+        encoded = json.dumps(report, allow_nan=False, indent=2)
+    except (TypeError, ValueError) as exc:
+        # Drop invalid measurements rather than serializing NaN or stringifying tensors.
+        report = dict(metadata, status="failed", error=f"Cannot encode report: {exc}")
+        encoded = json.dumps(report, allow_nan=False, indent=2)
     if args.output:
-        args.output.write_text(encoded + "\n", encoding="utf-8")
+        try:
+            args.output.write_text(encoded + "\n", encoding="utf-8")
+        except OSError as exc:
+            report.update(status="failed", error=f"Cannot write report: {exc}")
+            encoded = json.dumps(report, allow_nan=False, indent=2)
+    print(encoded)
     return int(report["status"] == "failed")
 
 
 if __name__ == "__main__":
-    torch.set_num_threads(1)
     raise SystemExit(main())

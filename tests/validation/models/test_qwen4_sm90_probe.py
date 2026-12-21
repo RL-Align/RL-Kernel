@@ -3,6 +3,8 @@
 """Exercise the standalone CLI without any CUDA calls or hardware skips."""
 
 import json
+import logging
+import sys
 
 import pytest
 import torch
@@ -25,6 +27,50 @@ def test_default_runs_cpu_oracle_and_storage_probe(monkeypatch, tmp_path, capsys
     assert wide["weight_storage"]["output_elements"] == 16384
     assert len(wide["reference_sha256"]) == 64
     assert set(wide["input_sha256"]) == {"x", "gate_up", "down"}
+
+
+def test_output_error_fails_before_printing_success(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(probe, "_run", lambda report: None)
+    assert probe.main(["--output", str(tmp_path / "missing" / "probe.json")]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "failed" and "probe.json" in report["error"]
+
+
+@pytest.mark.parametrize("invalid", [float("nan"), object()], ids=["nan", "nonserializable"])
+def test_invalid_result_emits_valid_failure_json(monkeypatch, tmp_path, capsys, invalid):
+    monkeypatch.setattr(probe, "_run", lambda report: report.update(provider=invalid))
+    path = tmp_path / "probe.json"
+    assert probe.main(["--output", str(path)]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report == json.loads(path.read_text(encoding="utf-8"))
+    assert report["status"] == "failed" and report["error"]
+    assert report["comparison_only"] and not report["release_gate"]
+    assert "provider" not in report
+
+
+def test_in_process_probe_isolates_stdout_and_restores_threads(monkeypatch, capsys):
+    logger = logging.getLogger("RL-Kernel")
+    handler = logging.StreamHandler(sys.stdout)
+    monkeypatch.setattr(logger, "handlers", [handler])
+
+    def run(report):
+        logger.warning("provider diagnostic")
+        report["threads"] = torch.get_num_threads()
+        raise RuntimeError("probe failed")
+
+    monkeypatch.setattr(probe, "_run", run)
+    threads = torch.get_num_threads()
+    try:
+        torch.set_num_threads(2)
+        assert probe.main([]) == 1
+        assert torch.get_num_threads() == 2
+    finally:
+        torch.set_num_threads(threads)
+    assert handler.stream is sys.stdout
+    outputs = capsys.readouterr()
+    report = json.loads(outputs.out)
+    assert report["threads"] == 1 and report["status"] == "failed"
+    assert "provider diagnostic" in outputs.err
 
 
 @pytest.fixture

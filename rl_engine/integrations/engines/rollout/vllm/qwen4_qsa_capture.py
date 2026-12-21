@@ -46,13 +46,14 @@ def observe_qsa(engine, layer: int, length: int, rollout: Endpoint):
     """Collect one layer on an otherwise idle offline engine. Remove only our hook."""
     config = engine.llm_engine.vllm_config
     scheduler = config.scheduler_config
+    batched = getattr(scheduler, "max_num_batched_tokens", None)
     scheduled = getattr(scheduler, "max_num_scheduled_tokens", None)
     if (
         engine.get_world_size() != 1
         or not engine.llm_engine.model_config.enforce_eager
         or config.speculative_config is not None
         or engine.llm_engine.has_unfinished_requests()
-        or scheduler.max_num_batched_tokens < length
+        or (batched is not None and batched < length)
         or (scheduled is not None and scheduled < length)
     ):
         raise ValueError("QSA capture needs one idle eager worker, no MTP and one prefill batch")
