@@ -253,6 +253,8 @@ def _fixture_names(manifest: Mapping[str, Any], fixture: str) -> list[str]:
         or ((match := _LAYER_RE.match(name)) is not None and int(match.group(1)) in layers)
     )
     record = manifest["fixtures"][fixture]
+    if not names:
+        raise FixtureError(f"{fixture}: the slice has no tensor")
     if len(names) != record["tensor_count"] or content_hash(tensors, names) != (
         record["content_sha256"]
     ):
@@ -275,8 +277,9 @@ def materialize(
     source = Path(checkpoint_dir)
     target = Path(out_dir)
     weights = target / WEIGHTS_FILE
-    if weights.exists():
-        raise FixtureError(f"refusing to overwrite {weights}")
+    for existing in (weights, target / CONFIG_FILE, target / RECORD_FILE):
+        if existing.exists():
+            raise FixtureError(f"refusing to overwrite {existing}")
     target.mkdir(parents=True, exist_ok=True)
 
     header: dict[str, Any] = {}
@@ -344,6 +347,9 @@ def verify_fixture(
     record = json.loads((root / RECORD_FILE).read_text(encoding="utf-8"))
     fixture = record["fixture"]
     names = _fixture_names(manifest, fixture)
+    pinned = (manifest["revision"], manifest["fixtures"][fixture]["content_sha256"])
+    if (record.get("revision"), record.get("content_sha256")) != pinned:
+        raise FixtureError(f"{fixture}: {RECORD_FILE} disagrees with the slice manifest")
     path = root / WEIGHTS_FILE
     header, data_start = _read_header(path)
     if sorted(header) != names:

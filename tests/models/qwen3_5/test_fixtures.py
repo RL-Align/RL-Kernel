@@ -192,6 +192,21 @@ def test_materialize_is_byte_exact_and_verifiable(tmp_path, synthetic):
         slices.materialize(checkpoint, target, "l4", record)
 
 
+@pytest.mark.parametrize("key", ["revision", "content_sha256"])
+def test_verify_rejects_a_stale_fixture_record(tmp_path, synthetic, key):
+    checkpoint, record = synthetic
+    target = slices.materialize(checkpoint, tmp_path / "l4", "l4", record)
+    path = target / slices.RECORD_FILE
+    stale = json.loads(path.read_text(encoding="utf-8"))
+    stale[key] = "0" * 40
+    path.write_text(json.dumps(stale), encoding="utf-8")
+    with pytest.raises(slices.FixtureError, match="disagrees"):
+        slices.verify_fixture(target, record)
+    (target / slices.WEIGHTS_FILE).unlink()
+    with pytest.raises(slices.FixtureError, match="refusing to overwrite"):
+        slices.materialize(checkpoint, target, "l4", record)
+
+
 def test_materialize_rejects_changed_source_bytes(tmp_path, synthetic):
     checkpoint, tensors, weight_map, record = synthetic
     name = slices.slice_tensor_names("l4")[0]
