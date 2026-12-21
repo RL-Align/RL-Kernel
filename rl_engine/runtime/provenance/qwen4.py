@@ -7148,6 +7148,29 @@ _QSA_PREFIX_DESCRIPTOR_FIELDS = frozenset(
         "semantic_operator",
     }
 )
+_STANDARD_IDENTITY_KEYS = frozenset(
+    {
+        "identity",
+        "operator",
+        "actual_backend",
+        "kernel_id",
+        "schedule_id",
+        "strict_core_id",
+        "core_id",
+        "requested_backend",
+        "backend_id",
+        "concrete_backend",
+        "implementation_reference",
+        "concrete_implementation",
+        "factory_reference",
+        "strict_schedule",
+        "attention_backend",
+        "semantic_operator",
+    }
+)
+_STANDARD_ATTENTION_INDICATOR_FIELDS = _STANDARD_IDENTITY_KEYS | frozenset(
+    {"semantic_op", "interface", "framework_layout"}
+)
 
 
 def _descriptor_field_suffix_len(path: tuple[str, ...], field: str) -> int:
@@ -7194,6 +7217,12 @@ def _descriptor_scalar_text(path: tuple[str, ...], raw: Any) -> str | None:
     return flatten_scalar_text(value)
 
 
+def _is_standard_attention_indicator_field(path: tuple[str, ...]) -> bool:
+    return any(
+        _descriptor_field_suffix_len(path, field) for field in _STANDARD_ATTENTION_INDICATOR_FIELDS
+    )
+
+
 def _iter_standard_attention_entries(
     value: Any, path: tuple[str, ...] = ()
 ) -> Iterator[tuple[tuple[str, ...], str]]:
@@ -7212,6 +7241,13 @@ def _iter_standard_attention_entries(
                         f"unsupported descriptor value type at {'.'.join(child)}: "
                         f"{type(raw).__name__}"
                     )
+                text = _descriptor_scalar_text(child, raw)
+                if text is not None:
+                    yield child, text
+                continue
+            if _is_standard_attention_indicator_field(child) and not isinstance(
+                raw, (Mapping, list, tuple)
+            ):
                 text = _descriptor_scalar_text(child, raw)
                 if text is not None:
                     yield child, text
@@ -7644,28 +7680,6 @@ def _standard_attention_entry_hits(
             hits.append((path, value))
             continue
     return hits
-
-
-_STANDARD_IDENTITY_KEYS = frozenset(
-    {
-        "identity",
-        "operator",
-        "actual_backend",
-        "kernel_id",
-        "schedule_id",
-        "strict_core_id",
-        "core_id",
-        "requested_backend",
-        "backend_id",
-        "concrete_backend",
-        "implementation_reference",
-        "concrete_implementation",
-        "factory_reference",
-        "strict_schedule",
-        "attention_backend",
-        "semantic_operator",
-    }
-)
 
 
 def _detect_standard_attention(payload: Any) -> bool:

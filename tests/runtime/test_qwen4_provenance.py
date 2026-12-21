@@ -11876,6 +11876,50 @@ def test_review9_p1_raw_non_string_descriptor_values_conflict_pre_hash(
                 with pytest.raises(ValueError, match="unsupported .*value type"):
                     adapter()
 
+    # Non-string scalar values at other recognized standard-attention
+    # indicator fields also normalize before hashing instead of being dropped.
+    class StandardAttentionValue(Enum):
+        INTERFACE = "vllm.attention.forward"
+        LAYOUT = "vllm_paged_kv"
+        BACKEND = "flashinfer"
+        IDENTITY = "rlkernel.attention.reference.v1"
+
+    standard_indicator_extras = (
+        {"execution": {"operator": {"interface": StandardAttentionValue.INTERFACE}}},
+        {
+            "execution": {
+                "operator": {
+                    "interface": StandardAttentionValue.INTERFACE,
+                    "meta.note": 1,
+                }
+            }
+        },
+        {"semantic_instance": {"interface": StandardAttentionValue.INTERFACE}},
+        {
+            "execution": {
+                "operator": {
+                    "framework.layout": StandardAttentionValue.LAYOUT,
+                    "meta.note": 1,
+                }
+            }
+        },
+        {"execution": {"operator": {"attention.backend": StandardAttentionValue.BACKEND}}},
+        {
+            "execution": {
+                "operator": {
+                    "identity": StandardAttentionValue.IDENTITY,
+                    "meta.note": 1,
+                }
+            }
+        },
+        {"execution": {"operator": {"interface": "vllm.attention.forward", "meta.note": 1}}},
+        {"semantic_instance": {"interface": "vllm.attention.forward"}},
+    )
+    for raw_extra in standard_indicator_extras:
+        for adapter in qsa_adapters(raw_extra, qsa_caller_aux):
+            with pytest.raises(ValueError, match="standard-softmax"):
+                adapter()
+
     # Same-value controls match string semantics across hash, adapter, strict,
     # and JSON roundtrip paths.
     for semantic_op in (Op.ATTENTION, "attention"):

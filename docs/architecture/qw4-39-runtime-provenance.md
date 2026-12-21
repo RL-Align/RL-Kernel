@@ -1758,13 +1758,17 @@ one typed evidence model instead of path-specific interpretation:
   exemption. QSA-prefixed anchors remain lifted from hashed raw subtrees for post-hash
   strict checks, while raw descriptor evidence and cross-source conflicts in the normalized
   union of raw and caller auxiliary descriptor occurrences are validated pre-hash so
-  hashing cannot erase a conflict. Recognized descriptor scalar values are normalized with
+  hashing cannot erase a conflict. Recognized descriptor scalar values are extracted with
   the same scalar text rule as `flatten_provenance` (enum `.value`, bool/int/finite
-  float/str textification) before comparison on raw, auxiliary, and cross-source paths, so
-  non-string values such as plain enums and integers participate consistently with strings
-  across hash triggers; unsupported descriptor value types fail closed pre-hash.
-  Independent descriptor scopes (sequence indices, ancestor paths, capability vs execution)
-  remain isolated.
+  float/str textification) before raw and cross-source comparison; auxiliary evidence
+  follows its existing scalar grammar (bool/int/enum textified to printable ASCII strings,
+  floats rejected). Non-string raw values such as plain enums and integers therefore
+  participate consistently with flattened strings whether or not hashing is triggered, and
+  unsupported descriptor value types fail closed pre-hash. Recognized standard-attention
+  indicator fields (`interface`, `framework_layout`, `attention_backend`, and the standard
+  identity keys) use the same pre-hash scalar normalization so non-string indicators cannot
+  be erased by hashing. Independent descriptor scopes (sequence indices, ancestor paths,
+  capability vs execution) remain isolated.
 - Auxiliary integer evidence uses bounded decimal parsing (`parse_evidence_int`,
   max 64 digits). Oversized digit strings in split counts/sizes, topology/phase/PCP fields,
   split boundary JSON, and serialized `@layer` operator keys/layer scopes fail closed
@@ -2480,7 +2484,11 @@ evidence/serialization/wrong-device negatives, and includes a separate two-GPU
 
 Not run locally: no GPU (`torch 2.15.0+cpu`), GPU test skipped; ROCm/multi-rank/real engines/
 real hashes/full PLE table not validated; SM100 swizzled NVFP4 and FP8 indexer/PLE marked
-unsupported v1 (readback recorded, strict fails).
+unsupported v1 (readback recorded, strict fails). Runtime test skips comprise one missing
+optional dependency (`transformers` in `test_stateless_hf_integration.py`) and three
+hardware-guarded tests (ROCm/aiter attention, CUDA/ROCm Qwen4 live evidence, and two-GPU
+NCCL membership). QSA attention roles are phase-suffixed and not aggregatable in v1;
+aggregation assertions are covered by GEMM entries.
 
 Commands:
 ```bash
