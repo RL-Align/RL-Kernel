@@ -11702,6 +11702,7 @@ def test_review8_p2_requested_only_split_size_requires_positive_integer(
     base, base_payload, dispatch_kwargs, readback_kwargs, make_readback = _review5_gemm_bundle(
         fixture_prov
     )
+    readback_payload = {k: v for k, v in base_payload.items() if k != "requested_backend"}
 
     for aux_key in (
         "vllm.requested_split_kv_size",
@@ -11737,3 +11738,13 @@ def test_review8_p2_requested_only_split_size_requires_positive_integer(
     ):
         good_entry = replace(base, auxiliary_evidence={**base.auxiliary_evidence, **aux_extra})
         _review7_assert_four_path_accept(fixture_prov, good_entry)
+        for record in (
+            q4.operator_backend_from_dispatch_provenance(
+                base_payload, **{**dispatch_kwargs, "auxiliary_evidence": aux_extra}
+            ),
+            q4.operator_backend_from_operator_readback(
+                make_readback(readback_payload),
+                **{**readback_kwargs, "auxiliary_evidence": aux_extra},
+            ),
+        ):
+            _review7_assert_four_path_accept(fixture_prov, record.entry)

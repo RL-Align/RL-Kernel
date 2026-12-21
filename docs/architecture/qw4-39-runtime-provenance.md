@@ -1746,19 +1746,20 @@ one typed evidence model instead of path-specific interpretation:
   `register_scalar_backend_alias`, `validate_scalar_backend_aliases`,
   `scalar_backend_alias_value`) on both raw and auxiliary/serialized paths, rejecting blank
   values and cross-alias conflicts regardless of insertion order, hashing, or source prefix.
-  Raw adapters validate the normalized union of raw and caller auxiliary scalar backend
-  aliases before flattening, so conflicts split across sources cannot be erased by a
-  hash-triggering raw subtree.
+  Raw adapters validate cross-source conflicts in the normalized union of raw and caller
+  auxiliary scalar backend aliases before flattening, so conflicts split across sources
+  cannot be erased by a hash-triggering raw subtree. Auxiliary-only conflicts remain on
+  the strict issue-code path.
 - Descriptor evidence is modeled as typed `(scope, field, value)` occurrences
   (`_DescriptorEvidenceEntry`/`_descriptor_conflicts`). Same-scope field aliases must agree
   before QSA-prefix exemption and hashing (`Backend_ID` vs `backend_id`,
   `semantic_op` vs `semantic.op`); conflicting aliases reject on both raw adapters and
   aux/serialized/aggregate paths, and a scope with an unresolved conflict forfeits QSA
   exemption. QSA-prefixed anchors remain lifted from hashed raw subtrees for post-hash
-  strict checks, while raw descriptor evidence and the normalized union of raw and caller
-  auxiliary descriptor occurrences are validated pre-hash so hashing cannot erase a
-  conflict. Independent descriptor scopes (sequence indices, ancestor paths, capability
-  vs execution) remain isolated.
+  strict checks, while raw descriptor evidence and cross-source conflicts in the normalized
+  union of raw and caller auxiliary descriptor occurrences are validated pre-hash so
+  hashing cannot erase a conflict. Independent descriptor scopes (sequence indices, ancestor
+  paths, capability vs execution) remain isolated.
 - Auxiliary integer evidence uses bounded decimal parsing (`parse_evidence_int`,
   max 64 digits). Oversized digit strings in split counts/sizes, topology/phase/PCP fields,
   split boundary JSON, and serialized `@layer` operator keys/layer scopes fail closed
