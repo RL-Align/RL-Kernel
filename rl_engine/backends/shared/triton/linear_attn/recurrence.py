@@ -97,22 +97,23 @@ def gdn_recurrence_triton(
         raise ValueError("the Triton port needs a power-of-two head dim of at least 16")
     out = torch.empty(v.shape, dtype=torch.float32 if out_fp32 else v.dtype, device=v.device)
     new_state = state.clone()
-    if tokens and slots64.numel():
-        block = 16
-        _recurrence_kernel[(triton.cdiv(dim, block), hv, slots64.numel())](
-            q,
-            k,
-            v,
-            g,
-            beta,
-            state,
-            cu32,
-            slots64,
-            out,
-            new_state,
-            HEADS=heads,
-            HV=hv,
-            DIM=dim,
-            BV=block,
-        )
+    with torch.get_device_module(q.device).device(q.device):  # not the caller's GPU
+        if tokens and slots64.numel():
+            block = 16
+            _recurrence_kernel[(triton.cdiv(dim, block), hv, slots64.numel())](
+                q,
+                k,
+                v,
+                g,
+                beta,
+                state,
+                cu32,
+                slots64,
+                out,
+                new_state,
+                HEADS=heads,
+                HV=hv,
+                DIM=dim,
+                BV=block,
+            )
     return out, new_state
