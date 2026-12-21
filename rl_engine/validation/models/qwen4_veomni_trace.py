@@ -98,9 +98,61 @@ def _watch_qsa(hooks, attention, tokens, api, header, backend):
     return read_state
 
 
+def _watch_eager_gdn(hooks, layer, api):
+    """Expose the FP32 state the eager chunk kernel otherwise discards."""
+    name = "veomni_chunk_gated_delta_rule"
+    # VeomniOp handles may be shared across layers. Replace only this
+    # instance's reference and always put the original handle back.
+    op = vars(layer).get(name)
+    if (
+        not callable(op)
+        or getattr(op, "op", None) != "chunk_gated_delta_rule"
+        or getattr(op, "variant", None) != "standard"
+        or getattr(op, "impl", None) != "eager"
+    ):
+        raise ValueError("expected the standard eager VeOmni GDN handle")
+    digest = None
+
+    def observe(*args, output_final_state, **kwargs):
+        nonlocal digest
+        if digest is not None or output_final_state is not False:
+            raise ValueError("expected one uncached GDN scan per layer")
+        output, state = op(*args, output_final_state=True, **kwargs)
+        expected = (1, layer.num_v_heads, layer.head_k_dim, layer.head_v_dim)
+        if (
+            not isinstance(state, torch.Tensor)
+            or state.shape != expected
+            or state.dtype != torch.float32
+            or not torch.isfinite(state).all()
+        ):
+            raise ValueError("expected finite FP32 GDN state [1, HV, K, V]")
+        # Match the request-local V-major layout of gated_delta_rule_sequence.
+        digest = api.hash_tensor(state[0].transpose(-1, -2).contiguous())
+        return output, None
+
+    def read_state():
+        if digest is None:
+            raise ValueError("missing eager GDN scan")
+        return digest
+
+    observe.impl = op.impl
+    setattr(layer, name, observe)
+    hooks.callback(setattr, layer, name, op)
+    return read_state
+
+
 @torch.no_grad()
 def trace_veomni_forward(
-    api, text_model, lm_head, token_ids, *, header, metadata, qsa_kv_backend=None
+    api,
+    text_model,
+    lm_head,
+    token_ids,
+    *,
+    header,
+    metadata,
+    qsa_kv_backend=None,
+    route_digest=None,
+    capture_eager_gdn=False,
 ):
     """Return a QW4-02 trace and T-1 FP32 next-token logprobs on CPU.
 
@@ -110,6 +162,10 @@ def trace_veomni_forward(
     backend, precision, scheduling, weight and available state fields per call.
     Set qsa_kv_backend to the expected QW4-07 backend to read QSA state
     from the indexer and quantizer instead of supplying it in metadata.
+    Pass route_digest(layer_index, ids) to trace the int32 expert IDs and
+    weights consumed after replay. The callback supplies the route record hash.
+    On an exclusive model instance, capture_eager_gdn requests the final
+    state of the standard eager chunk operator for the duration of this pass.
     No VeOmni import, global hook or persistent activation cache is required.
     """
     if token_ids.ndim != 1 or token_ids.numel() < 2 or token_ids.dtype != torch.long:
@@ -131,15 +187,31 @@ def trace_veomni_forward(
         raise ValueError("decoder depth or layer types differ from the Qwen4 text schedule")
     if config.hc_count != OFFICIAL_FINGERPRINT["hc_count"]:
         raise ValueError("expected four HC streams")
+    if capture_eager_gdn and getattr(header, "gdn_state_dtype", None) != "float32":
+        raise ValueError("eager GDN capture requires an FP32 state profile")
+    if route_digest is not None:
+        count = getattr(config, "num_experts", None)
+        width = getattr(config, "num_experts_per_tok", None)
+        if (
+            not callable(route_digest)
+            or type(count) is not int
+            or type(width) is not int
+            or not 1 <= width <= count <= torch.iinfo(torch.int32).max
+        ):
+            raise ValueError("expected route digest callback and valid expert counts")
     tokens, hidden = token_ids.numel(), config.hidden_size
     records = []
     history = {}
     qsa_state = {}
+    gdn_state = {}
+    routes = {}
     # QW4-02 now checks tensor roles and disallows duplicate sites. Keep
     # the original role names when replaying traces with the older API.
     roles = getattr(api, "TensorRole", None)
 
     def emit(module, i, kind, stage, value, *, role="output", **state):
+        if stage == "gdn_out_proj" and capture_eager_gdn:
+            state = {"gdn_state_hash": gdn_state[i]()}
         if stage == "qsa_out_proj" and qsa_kv_backend is not None:
             state = qsa_state[i]()
         supplied = metadata(module, i, stage)
@@ -169,7 +241,49 @@ def trace_veomni_forward(
             raise ValueError(f"layer {i} {stage} expected [1, T, H]")
         if stage == "token_embedding":
             emit(module, i, kind, stage, args[0][0], role=roles.INPUT if roles else "input_ids")
+        if stage == "moe_combine" and route_digest is not None and i not in routes:
+            raise ValueError(f"missing expert dispatch at layer {i}")
         emit(module, i, kind, stage, output[0], role=role)
+
+    def save_route(i, kind, experts, args):
+        # VeOmni can replace the gate's IDs and recompute the weights before
+        # calling experts. Observe the actual arguments before buffer reuse.
+        if i in routes or len(args) != 3:
+            raise ValueError(f"expected one positional expert dispatch at layer {i}")
+        x, ids, weights = args
+        shape = (tokens, config.num_experts_per_tok)
+        if (
+            not all(isinstance(t, torch.Tensor) for t in args)
+            or x.shape != (tokens, hidden)
+            or ids.shape != shape
+            or weights.shape != shape
+            or ids.dtype not in (torch.int32, torch.int64)
+            or not weights.is_floating_point()
+            or ids.device != x.device
+            or weights.device != x.device
+        ):
+            raise ValueError(f"invalid expert dispatch layout at layer {i}")
+        if ((ids < 0) | (ids >= config.num_experts)).any():
+            raise ValueError(f"expert ID outside configured range at layer {i}")
+        ordered = ids.sort(dim=-1).values
+        if (ordered[:, 1:] == ordered[:, :-1]).any():
+            raise ValueError(f"duplicate expert ID at layer {i}")
+        if not torch.isfinite(weights).all() or (weights < 0).any():
+            raise ValueError(f"invalid routing weights at layer {i}")
+        ids = ids.to(torch.int32)
+        digest = route_digest(i, ids.clone())
+        if not isinstance(digest, str) or not digest.strip():
+            raise ValueError(f"missing route digest at layer {i}")
+        routes[i] = digest
+        # QW4-27 hashes the expert set. Preserve slot order and the actual
+        # weight dtype separately, even if the shared expert hides a difference.
+        for role, value in (("routed", ids), ("weights", weights)):
+            emit(experts, i, kind, "moe_router", value, role=role, route_replay_hash=digest)
+
+    def save_experts(i, kind, experts, args, output):
+        if not isinstance(output, torch.Tensor) or output.shape != (tokens, hidden):
+            raise ValueError(f"invalid routed expert output at layer {i}")
+        emit(experts, i, kind, "moe_routed_experts", output, route_replay_hash=routes[i])
 
     def save_history(i, conv, args):
         # A dilated, left-padded depthwise conv sees [1, 4H, reach + T].
@@ -222,6 +336,8 @@ def trace_veomni_forward(
 
             linear = LAYER_TYPES[i] == "linear_attention"
             kind = "gdn" if linear else "qsa"
+            if linear and capture_eager_gdn:
+                gdn_state[i] = _watch_eager_gdn(hooks, layer.linear_attn, api)
             if not linear and qsa_kv_backend is not None:
                 qsa_state[i] = _watch_qsa(
                     hooks, layer.self_attn, tokens, api, header, qsa_kv_backend
@@ -232,6 +348,14 @@ def trace_veomni_forward(
             # The second produces the hidden input to the MoE.
             moe_role = roles.HC_HIDDEN if roles else "output"
             watch(layer.mlp_hyper_connection, i, kind, "hc_combine", role=moe_role)
+            if route_digest is not None:
+                experts = getattr(layer.mlp, "experts", None)
+                if experts is None:
+                    raise ValueError(f"missing VeOmni experts at layer {i}")
+                before = partial(save_route, i, kind)
+                after = partial(save_experts, i, kind)
+                hooks.callback(experts.register_forward_pre_hook(before).remove)
+                hooks.callback(experts.register_forward_hook(after).remove)
             watch(layer.mlp, i, kind, "moe_combine")
 
         result = text_model(input_ids=token_ids.unsqueeze(0), use_cache=False)

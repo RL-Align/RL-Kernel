@@ -583,3 +583,228 @@ def test_capture_qw4_07_rejects_duplicate_state(hooked_case):
     )
     with pytest.raises(ValueError, match="duplicate provider state"):
         trace_veomni_forward(**case)
+
+
+class ChunkHandle:
+    op = "chunk_gated_delta_rule"
+    variant = "standard"
+    impl = "eager"
+
+    def __init__(self):
+        self.requests = []
+        self.state = torch.arange(6, dtype=torch.float32).reshape(1, 1, 2, 3)
+
+    def __call__(self, x, *, output_final_state):
+        self.requests.append(output_final_state)
+        return x, self.state if output_final_state else None
+
+
+class ChunkLayer(nn.Module):
+    num_v_heads, head_k_dim, head_v_dim = 1, 2, 3
+    calls = 1
+
+    def __init__(self, handle):
+        super().__init__()
+        self.veomni_chunk_gated_delta_rule = handle
+
+    def forward(self, x):
+        op = self.veomni_chunk_gated_delta_rule
+        assert op.impl == "eager"
+        for _ in range(self.calls):
+            x, state = op(x, output_final_state=False)
+            assert state is None
+        return x
+
+
+def install_chunk(case):
+    handle = ChunkHandle()
+    layers = case["text_model"].layers[:3]
+    for layer in layers:
+        layer.linear_attn = ChunkLayer(handle).eval()
+    provider = case["metadata"]
+
+    def metadata(module, i, stage):
+        # Supply execution metadata only at GDN sites.
+        return provider(module, i, "kernel" if stage == "gdn_out_proj" else stage)
+
+    case["metadata"] = metadata
+    return handle, [layer.linear_attn for layer in layers]
+
+
+def test_eager_gdn_capture_is_local_and_v_major(case):
+    case["header"].gdn_state_dtype = "float32"
+    handle, layers = install_chunk(case)
+    _, before = trace_veomni_forward(**case)
+    rows, after = trace_veomni_forward(**case, capture_eager_gdn=True)
+    assert torch.equal(before, after)
+    assert handle.requests == [False] * 3 + [True] * 3
+    assert all(m.veomni_chunk_gated_delta_rule is handle for m in layers)
+    states = [r.gdn_state_hash for r in rows if r.sublayer == "gdn_out_proj"]
+    assert len(states) == 3
+    assert all(torch.equal(s, handle.state[0].transpose(-1, -2)) for s in states)
+
+
+@pytest.mark.parametrize(
+    "fault,reason",
+    [
+        ("dtype", "finite FP32"),
+        ("shape", "finite FP32"),
+        ("nan", "finite FP32"),
+        ("missing", "missing eager"),
+        ("repeat", "one uncached"),
+        ("fused", "standard eager"),
+        ("profile", "state profile"),
+    ],
+)
+def test_eager_gdn_failure_restores_shared_handle(case, fault, reason):
+    case["header"].gdn_state_dtype = "bfloat16" if fault == "profile" else "float32"
+    handle, layers = install_chunk(case)
+    if fault == "dtype":
+        handle.state = handle.state.half()
+    elif fault == "shape":
+        handle.state = handle.state.transpose(-1, -2)
+    elif fault == "nan":
+        handle.state.fill_(float("nan"))
+    elif fault == "fused":
+        handle.impl = "fused"
+    elif fault in ("missing", "repeat"):
+        layers[1].calls = 0 if fault == "missing" else 2
+    with pytest.raises(ValueError, match=reason):
+        trace_veomni_forward(**case, capture_eager_gdn=True)
+    assert all(m.veomni_chunk_gated_delta_rule is handle for m in layers)
+    assert all(
+        not m._forward_hooks and not m._forward_pre_hooks for m in case["text_model"].modules()
+    )
+
+
+def test_eager_gdn_state_only_difference(upstream_case):
+    case, _ = upstream_case
+    api = case["api"]
+    handle, _ = install_chunk(case)
+
+    def capture():
+        trace, scores = trace_veomni_forward(**case, capture_eager_gdn=True)
+        return api.OperatorTrace.from_json(trace.to_json()), scores
+
+    ref, before = capture()
+    handle.state[0, 0, 1, 0] += 1
+    actual, after = capture()
+    assert torch.equal(before, after)
+    diff = compare_forward_chains(ref, actual, depth=4, api=api)
+    assert (diff.key[0], diff.field) == (0, "gdn_state_hash")
+
+
+class Experts(nn.Module):
+    def forward(self, x, ids, weights):
+        # Equal expert outputs isolate routing changes from activation changes.
+        return x
+
+
+class ReplayMoE(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.experts = Experts()
+        self.replay = None
+        self.calls = 1
+
+    def forward(self, x):
+        flat = x.flatten(0, 1)
+        ids = torch.tensor([0, 1]).repeat(len(flat), 1)
+        weights = x.new_full(ids.shape, 0.5)
+        if self.replay is not None:
+            self.replay(ids, weights)
+        for _ in range(self.calls):
+            flat = self.experts(flat, ids, weights)
+        return flat.view_as(x)
+
+
+@pytest.fixture
+def routed(case):
+    model = case["text_model"]
+    model.config.num_experts = 4
+    model.config.num_experts_per_tok = 2
+    for layer in model.layers:
+        layer.mlp = ReplayMoE().eval()
+    return model.layers[-1].mlp
+
+
+def test_post_replay_capture_and_cleanup(case, routed):
+    calls = []
+
+    def digest(layer, ids):
+        calls.append(layer)
+        assert ids.dtype == torch.int32
+        ids.zero_()  # The callback must never alias the model or the observed IDs.
+        return "a" * 64
+
+    routed.replay = lambda ids, w: ids[0].copy_(torch.tensor([2, 0]))
+    original, scores = trace_veomni_forward(**case)
+    rows, actual = trace_veomni_forward(**case, route_digest=digest)
+    assert len(rows) == len(original) + 12 and calls == [0, 1, 2, 3]
+    assert torch.equal(scores, actual)
+    ids, weights, output = rows[-6:-3]
+    assert ids.tensor_hash[0].tolist() == [2, 0]
+    assert weights.tensor_hash.dtype == torch.bfloat16
+    assert output.sublayer == "moe_routed_experts"
+    assert output.route_replay_hash == "a" * 64
+    assert not routed.experts._forward_pre_hooks and not routed.experts._forward_hooks
+
+
+@pytest.mark.parametrize(
+    "mutation,reason",
+    [
+        (lambda ids, w: ids[0].fill_(1), "duplicate"),
+        (lambda ids, w: ids[0, 0].fill_(2**32), "range"),
+        (lambda ids, w: w[0, 0].fill_(float("nan")), "weights"),
+        (lambda ids, w: w[0, 0].fill_(-0.5), "weights"),
+    ],
+)
+def test_reject_invalid_dispatch_before_narrowing(case, routed, mutation, reason):
+    routed.replay = mutation
+    with pytest.raises(ValueError, match=reason):
+        trace_veomni_forward(**case, route_digest=lambda i, ids: "a" * 64)
+    assert all(
+        not m._forward_hooks and not m._forward_pre_hooks for m in case["text_model"].modules()
+    )
+
+
+@pytest.mark.parametrize("calls", [0, 2])
+def test_require_one_dispatch_per_layer(case, routed, calls):
+    routed.calls = calls
+    with pytest.raises(ValueError, match="expert dispatch at layer 3"):
+        trace_veomni_forward(**case, route_digest=lambda i, ids: "a" * 64)
+
+
+@pytest.mark.parametrize(
+    "mutation,category,field,role",
+    [
+        (lambda ids, w: ids[0, 0].fill_(2), "state", "route_replay_hash", "routed"),
+        (lambda ids, w: ids[0].copy_(torch.tensor([1, 0])), "tensor", "tensor_hash", "routed"),
+        (lambda ids, w: w[0].copy_(w.new_tensor([0.25, 0.75])), "tensor", "tensor_hash", "weights"),
+    ],
+)
+def test_effective_route_difference_with_equal_outputs(
+    routed, upstream_case, mutation, category, field, role
+):
+    case, _ = upstream_case
+    api = case["api"]
+
+    def capture():
+        # Model the slot-insensitive expert set digest used by QW4-27.
+        def digest(layer, ids):
+            return api.hash_tensor(ids.sort(dim=1).values)
+
+        trace, scores = trace_veomni_forward(**case, route_digest=digest)
+        return api.OperatorTrace.from_json(trace.to_json()), scores
+
+    ref, before = capture()
+    routed.replay = mutation
+    actual, after = capture()
+    assert torch.equal(before, after)
+    assert ref.records[-2].tensor_hash == actual.records[-2].tensor_hash
+    diff = compare_forward_chains(ref, actual, depth=4, api=api)
+    assert (diff.category, diff.field, diff.key) == (
+        category,
+        field,
+        (3, "qsa", "moe_router", None, role),
+    )

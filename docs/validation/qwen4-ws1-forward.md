@@ -225,3 +225,75 @@ For comparable traces, both providers must use the same state encoding.
 
 Omitting `qsa_kv_backend` keeps the original provider-supplied interface.
 The adapter installs no quantizer and never changes the attention inputs.
+
+## Capture the eager GDN state
+
+Set `capture_eager_gdn=True` and omit `gdn_state_hash` from the provider
+when using VeOmni's standard eager chunk operator with FP32 state.
+The [pinned operator](https://github.com/ByteDance-Seed/VeOmni/blob/3336c403bc86e68927bbc1259571402333e0facb/veomni/ops/kernels/gated_delta_rule/chunk_gated_delta_rule/standard/eager.py)
+computes the final state even when an uncached forward discards it. The
+adapter requests that state from the same invocation, hashes it, and
+returns the original output and `None` to the decoder. It never runs a
+second scan. For comparison with the sequence reference, hash the
+request's contiguous FP32 state in `[value_heads, V, K]` order. VeOmni
+returns `[1, value_heads, K, V]`.
+
+Use an exclusive, uncompiled model instance for this option. The adapter
+temporarily replaces each layer's reference to the operator and restores
+it on exit, including exceptions. It leaves the shared handle intact.
+For a fused backend, supply the observed state through `read_provider`.
+Chunked and recurrent updates can round differently even when the BF16
+outputs agree. Record which algorithm produced the state.
+
+## Trace expert dispatch after replay
+
+Use `route_digest` on both runs to observe what the routed experts consume.
+VeOmni can replace the gate's choices and recompute weights before calling
+`mlp.experts`. For a single unpadded request starting at position zero,
+the following example uses QW4-27's route record format at `c0434fd6`.
+Use the same logical sequence ID on both sides.
+
+```python
+import torch
+
+from rl_engine.contracts.operators.moe_routing import MoERoutingContract
+from rl_engine.ops.moe.route_replay import record_routes, route_hash
+
+contract = MoERoutingContract(text_model.config.num_experts, text_model.config.num_experts_per_tok)
+
+
+def digest(layer_index, ids):
+    length = ids.size(0)
+    record = record_routes(
+        ids[None],
+        torch.ones((1, length), dtype=torch.bool, device=ids.device),
+        torch.tensor([sequence_id], dtype=torch.int64, device=ids.device),
+        layer_index,
+        contract,
+        token_positions=torch.arange(length, device=ids.device)[None],
+    )
+    return route_hash(record, contract)
+
+
+trace, logp = trace_veomni_forward(
+    api, text_model, lm_head, tokens, header=run_header, metadata=read_provider,
+    capture_eager_gdn=True, qsa_kv_backend="qw4_21_pytorch", route_digest=digest,
+)
+```
+
+The callback receives a private int32 copy of the ordered `[T, top_k]` IDs.
+It records no replay policy itself. Install any replay controller separately.
+Supply execution metadata for the three additional visits per layer, omitting
+`route_replay_hash` at those sites. The adapter supplies that field from
+the callback. The trace now has 33 records at four layers or 285 at forty.
+
+| Site | Tensor role | What the first difference means |
+| --- | --- | --- |
+| `moe_router` | `routed` | The route digest covers expert sets and logical coordinates. The tensor hash also preserves slot order. |
+| `moe_router` | `weights` | The actual dispatch weights differ despite matching IDs. Preserve their original dtype. |
+| `moe_routed_experts` | `output` | The routed output differs before adding the shared expert. |
+
+For tied logits, compare free selection first, then replay the same IDs to
+isolate weight and expert arithmetic. Check weights separately because
+VeOmni recomputes them from logits when a replay controller supplies IDs.
+Matching replayed decisions alone cannot establish independent router parity.
