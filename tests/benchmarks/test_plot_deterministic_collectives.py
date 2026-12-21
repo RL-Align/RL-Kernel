@@ -93,9 +93,9 @@ def test_mismatched_reports_fail_before_plotting(
         plotter.main()
 
 
-@pytest.mark.parametrize("field", ["torch", "cuda", "dtype"])
+@pytest.mark.parametrize("field", ["torch", "cuda", "dtype", "warmup", "iterations"])
 def test_environment_must_match_across_world_sizes(tmp_path, monkeypatch, field):
-    """Reject a multi-panel figure whose reports record different environments."""
+    """Reject a multi-panel figure whose reports record different environments or settings."""
     paths = {name: tmp_path / f"{name}.json" for name in ("b2", "a2", "b4", "a4")}
     for name, world_size in (("b2", 2), ("a2", 2), ("b4", 4), ("a4", 4)):
         _write_report(paths[name], world_size, [1024, 2048], 10 if name[0] == "b" else 5)

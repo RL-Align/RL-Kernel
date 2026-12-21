@@ -75,7 +75,8 @@ def main() -> None:
                 f"{args.operation}: {before_sizes} != {after_sizes}"
             )
         if reports:
-            for field in ("dtype", "torch", "cuda"):
+            # ``gpu`` may differ between panels: each panel's title names its own.
+            for field in ("dtype", "torch", "cuda", "warmup", "iterations"):
                 if after_report[field] != reports[0][1][field]:
                     raise SystemExit(
                         f"{after_path} and {args.after[0]} have different {field} values: "
