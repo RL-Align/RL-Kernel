@@ -127,7 +127,7 @@ must be qualified against it.
 ## Results (B200, development; Hopper results reported separately)
 
 The tests cover the following (`tests/ops/linear_attn`, plus the Task 20
-reference tests: 241 passed):
+reference tests: 246 passed):
 
 - **Accuracy:** agreement with an FP64 oracle and the Task 20 CPU reference
   at the Qwen3.6 geometry and two small geometries, with Q/K norm on and off.
@@ -146,24 +146,25 @@ reference tests: 241 passed):
 Prior-art survey at the Qwen3.6 geometry
 (`benchmarks/operators/linear_attn/gdn_prior_art.py`; torch 2.13, Triton
 3.7.1, vLLM 0.30.0, SGLang 0.5.21, fla 0.5.2). Columns: bits equal to
-RL-Kernel / batch-invariant / chunk-invariant / prefill equals decode.
+RL-Kernel / batch-invariant / chunk-invariant / prefill equals decode. The
+packed-decode kernels have no prefill launch, so their prefill cell is n/a.
 
 | Recurrence | = RLK | batch | chunk | prefill = decode | max err vs FP64 | 1x4096 prefill | 128x1 decode |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| **RL-Kernel canonical** | yes | yes | yes | yes | 2.2e-4 | 8.9 ms | 0.36 ms |
-| vLLM packed decode, per token | yes | yes | yes | yes | 2.2e-4 | 415 ms | 0.33 ms |
+| **RL-Kernel canonical** | yes | yes | yes | yes | 2.2e-4 | 8.5 ms | 0.34 ms |
+| vLLM packed decode, per token | yes | yes | yes | yes | 2.2e-4 | n/a (4096 launches: 423 ms) | 0.32 ms |
 | vLLM fused_recurrent + decode gates (#744) | yes | yes | yes | yes | 2.2e-4 | 9.6 ms | 0.34 ms |
-| fla fused_recurrent, miles gates | no (30%) | yes | yes | yes | 3.4e-4 | 6.6 ms | 0.75 ms |
-| fla chunk, miles gates (miles training) | no (63%) | yes | **no** | **no** | 4.6e-4 | 1.2 ms | 1.7 ms |
-| SGLang packed decode, per token (rollout) | no (30%) | yes | yes | yes | 3.4e-4 | 421 ms | 0.32 ms |
+| fla fused_recurrent, miles gates | no (30%) | yes | yes | yes | 3.4e-4 | 6.6 ms | 0.74 ms |
+| fla chunk, miles gates (miles training) | no (63%) | yes | **no** | **no** | 4.6e-4 | 1.1 ms | 1.8 ms |
+| SGLang packed decode, per token (rollout) | no (30%) | yes | yes | yes | 3.4e-4 | n/a (4096 launches: 430 ms) | 0.34 ms |
 
 | Conv | = RLK | batch | chunk | prefill = decode | max err vs FP64 | 1x4096 prefill | 128x1 decode |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| **RL-Kernel** | yes | yes | yes | yes | 3.4e-2 | 0.55 ms | 0.75 ms |
+| **RL-Kernel** | yes | yes | yes | yes | 3.4e-2 | 0.43 ms | 0.74 ms |
 | fla causal_conv1d (miles training) | no (35%) | yes | yes | n/a | 1.9e-2 | 0.41 ms | - |
-| vLLM causal_conv1d_fn + update | no (27%) | yes | **no** | **no** | 3.4e-2 | 0.22 ms | 0.15 ms |
-| SGLang causal_conv1d_fn + update | **yes** | yes | yes | yes | 3.4e-2 | 0.13 ms | 0.15 ms |
-| SGLang fn + fused proj/conv decode (default) | **yes** | yes | yes | yes | 3.4e-2 | 0.12 ms | 0.17 ms |
+| vLLM causal_conv1d_fn + update | **yes** | yes | yes | yes | 3.4e-2 | 0.30 ms | 0.18 ms |
+| SGLang causal_conv1d_fn + update | **yes** | yes | yes | yes | 3.4e-2 | 0.12 ms | 0.15 ms |
+| SGLang fn + fused proj/conv decode (default) | **yes** | yes | yes | yes | 3.4e-2 | 0.13 ms | 0.18 ms |
 
 Reuse decision:
 
@@ -172,6 +173,8 @@ Reuse decision:
   therefore keep SGLang's own conv.
   - The RL-Kernel kernel exists for training: it reproduces those bits and
     adds the backward pass SGLang lacks.
+  - vLLM's conv also gives the same bits. It reserves slot 0 as a null block,
+    so a caller must not put a real sequence there.
   - fla's conv, used by miles training, rounds differently.
 - **Recurrence.** Every recurrent kernel surveyed is batch-invariant. fla's
   chunk kernel, the one miles trains with, is neither chunk- nor
