@@ -94,3 +94,14 @@ def test_digest_is_dtype_exact():
     x = torch.tensor([1.0, 2.0])
     assert tensor_digest(x) != tensor_digest(x.to(torch.bfloat16))
     assert tensor_digest(x) == tensor_digest(x.clone())
+
+
+def test_an_entry_only_the_candidate_has_is_a_drift():
+    a, b = Ledger("stream"), Ledger("replay")
+    _fill(a)
+    _fill(b)
+    b.record(torch.ones(2), chunk=2, name="extra")
+    r = gate_report(a, b)
+    assert not r["pass"]
+    assert (r["first_drift"]["chunk"], r["first_drift"]["reason"]) == (2, "missing in reference")
+    assert gate_report(a, b, keys=[e.key for e in a.entries])["pass"]

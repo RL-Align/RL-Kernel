@@ -23,6 +23,7 @@ from rl_engine.models.vidu_s3.config import NUMERICS, ViduS3Config, preset
 from rl_engine.models.vidu_s3.loader import unshard
 from rl_engine.reference.vidu_s3 import ops
 from rl_engine.reference.vidu_s3.block import (
+    GOLDEN,
     avatar_positions,
     block_weight_shapes,
     mini_avatar_block,
@@ -211,6 +212,12 @@ def test_rms_norm_cast_orders():
 def test_timestep_scale_rounds_in_bf16():
     t = torch.tensor([0.953125, 0.75, 1.0], dtype=BF)
     assert (t * 1000).float().tolist() == [952.0, 752.0, 1000.0]
+    eye, zero = torch.eye(256), torch.zeros(256)
+    frequency = torch.exp(-math.log(10000) * torch.arange(128, dtype=torch.float32) / 128)
+    for time, scaled in zip(t, (952.0, 752.0, 1000.0)):
+        got = ops.timestep_embedding(time[None], eye, zero, eye, zero, fp32_silu=True)
+        phase = scaled * frequency
+        assert torch.equal(got[0], F.silu(torch.cat((phase.cos(), phase.sin()))))
 
 
 def test_adaln_chunk_order_and_forms():
@@ -314,7 +321,8 @@ def test_pro_avatar_block_runs_dense_and_moe(layer):
     out = pro_avatar_block(cfg, w, layer, tables, video, audio, refs, caption, 2, pos, ())
     assert out.video.shape == video.shape and out.video.dtype == BF
     assert torch.isfinite(out.video.float()).all()
-    assert (out.caption is None) == (layer == cfg.num_layers - 1) or out.caption is not None
+    # The last layer has no caption FFN: it hands the caption through.
+    assert (out.caption is caption) == (layer == cfg.num_layers - 1)
     assert ("video" in out.routing) == (layer == 1)
     if layer == 1:
         assert out.routing["video"].indices.shape == (video.shape[0], cfg.top_k)
@@ -347,17 +355,37 @@ def test_pro_caption_and_reference_cache_are_exact():
     assert torch.equal(first.audio, cached.audio)
 
 
+def _recording_kernels():
+    """Golden kernels that also keep the key tensor of every attention call."""
+    keys: list[torch.Tensor] = []
+
+    def attention(q, k, v):
+        keys.append(k)
+        return GOLDEN.attention(q, k, v)
+
+    return keys, dataclasses.replace(GOLDEN, attention=attention)
+
+
 def test_pro_history_is_renormed_and_reroped():
     """Raw history K, re-normed and roped at compacted positions, reproduces the roped key."""
     cfg = tiny("avatar-pro")
     w = random_block_weights(cfg, 0, seed=2)
     tables = _tables(cfg, w)
     video, audio, refs, caption, pos0 = _pro_inputs(cfg, frames=1, refs=False)
-    c0 = pro_avatar_block(cfg, w, 0, tables, video, audio, refs, caption, 0, pos0, ())
+    keys0, kernels0 = _recording_kernels()
+    c0 = pro_avatar_block(
+        cfg, w, 0, tables, video, audio, refs, caption, 0, pos0, (), kernels=kernels0
+    )
     _, _, _, _, pos1 = _pro_inputs(cfg, frames=3, refs=False, past=(1, 4))
     v1, a1, _, _, _ = _pro_inputs(cfg, frames=3, refs=False)
-    out = pro_avatar_block(cfg, w, 0, tables, v1, a1, refs, caption, 2, pos1, (c0.current,))
+    keys1, kernels1 = _recording_kernels()
+    out = pro_avatar_block(
+        cfg, w, 0, tables, v1, a1, refs, caption, 2, pos1, (c0.current,), kernels=kernels1
+    )
     assert torch.isfinite(out.video.float()).all()
+    # The first call is the video query; its keys start with the video, then the audio segment.
+    past = video.shape[0] + audio.shape[0]
+    assert torch.equal(keys1[0][:past], keys0[0][:past])
     # History positions are compacted: the history table starts at frame 0.
     assert torch.equal(pos1.history_video.cos, pos0.video.cos)
 
@@ -368,12 +396,18 @@ def test_mini_avatar_conditions_then_block():
     tables = _tables(cfg, w)
     video, audio, refs, caption, pos = _pro_inputs(cfg)
     cond = mini_avatar_conditions(cfg, w, 0, tables, caption, audio, refs, (), pos)
-    out, current = mini_avatar_block(cfg, w, tables, video, 1, cond.conditions, (), pos)
+    keys, kernels = _recording_kernels()
+    out, current = mini_avatar_block(
+        cfg, w, tables, video, 1, cond.conditions, (), pos, kernels=kernels
+    )
     assert out.shape == video.shape and current[0].shape == (video.shape[0], 2, 128)
-    # Mini stores the normed, un-roped K: re-norming it is a fixed point up to bf16 rounding.
+    # Mini stores the normed, un-roped K: unit RMS before the affine weight, and roping it
+    # gives the key that attention saw (after the reference segment).
     k = current[0]
-    renorm = ops.rms_norm(k, w["self_attention.k_layernorm.weight"], weight_in_fp32=True)
-    assert renorm.shape == k.shape
+    unit = k.float() / w["self_attention.k_layernorm.weight"].float()
+    torch.testing.assert_close(unit.square().mean(-1), torch.ones(k.shape[:2]), atol=2e-2, rtol=0.0)
+    roped = GOLDEN.rotary(k, pos.video) + w["self_attention.r_embed.weight"][0]
+    assert torch.equal(keys[0][refs.shape[0] : refs.shape[0] + k.shape[0]], roped)
 
 
 # ----------------------------------------------------------------------------- loader

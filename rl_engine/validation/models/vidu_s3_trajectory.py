@@ -111,12 +111,12 @@ def first_drift(
     """First entry (in ``reference`` order) that differs; ``None`` means no difference found.
 
     ``keys`` restricts the comparison (e.g. replay covers only window chunks);
-    by default every reference entry must exist in ``candidate``. An empty
-    comparison also returns ``None``; :func:`gate_report` raises on it.
+    by default both ledgers must hold the same entries. An empty comparison also
+    returns ``None``; :func:`gate_report` raises on it.
     """
     ref = _index(reference.entries)
     cand = _index(candidate.entries)
-    order = list(keys) if keys is not None else [e.key for e in reference.entries]
+    order = list(keys) if keys is not None else list(ref) + [k for k in cand if k not in ref]
     for key in order:
         a, b = ref.get(key), cand.get(key)
         if a is None or b is None:
