@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import weakref
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass
 from types import MappingProxyType
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
@@ -34,6 +34,12 @@ def _require(condition: bool, message: str) -> None:
 def _require_label(value: Any, name: str) -> str:
     _require(isinstance(value, str) and bool(value), f"{name} must be a non-empty string")
     return value
+
+
+def _add_cleanup_note(exc: BaseException, cleanup_error: Exception) -> None:
+    add_note = getattr(exc, "add_note", None)
+    if callable(add_note):
+        add_note(f"ReferenceCaptureHooks cleanup failed: {cleanup_error}")
 
 
 def _copy_tensor(tensor: torch.Tensor) -> torch.Tensor:
@@ -66,14 +72,18 @@ def _collect_tensor_records(
     role: str,
     layout: str,
     output: dict[str, TensorRecord],
+    failures: list[str],
 ) -> None:
     if isinstance(value, torch.Tensor):
-        output[prefix] = _record_tensor(
-            value,
-            name=f"{record_name_prefix}.{prefix}",
-            role=role,
-            layout=layout,
-        )
+        try:
+            output[prefix] = _record_tensor(
+                value,
+                name=f"{record_name_prefix}.{prefix}",
+                role=role,
+                layout=layout,
+            )
+        except Exception as exc:
+            failures.append(f"{prefix}: {type(exc).__name__}: {exc}")
         return
     if isinstance(value, Mapping):
         for key in sorted(value, key=str):
@@ -85,6 +95,7 @@ def _collect_tensor_records(
                 role=role,
                 layout=layout,
                 output=output,
+                failures=failures,
             )
         return
     if isinstance(value, (list, tuple)):
@@ -97,6 +108,7 @@ def _collect_tensor_records(
                 role=role,
                 layout=layout,
                 output=output,
+                failures=failures,
             )
 
 
@@ -106,6 +118,7 @@ def _collect_call_inputs(
     *,
     record_name_prefix: str,
     layout: str,
+    failures: list[str],
 ) -> Mapping[str, TensorRecord]:
     records: dict[str, TensorRecord] = {}
     for index, value in enumerate(args):
@@ -116,6 +129,7 @@ def _collect_call_inputs(
             role="pass_input",
             layout=layout,
             output=records,
+            failures=failures,
         )
     for key in sorted(kwargs, key=str):
         _collect_tensor_records(
@@ -125,6 +139,7 @@ def _collect_call_inputs(
             role="pass_input",
             layout=layout,
             output=records,
+            failures=failures,
         )
     return MappingProxyType(records)
 
@@ -134,6 +149,7 @@ def _collect_call_outputs(
     *,
     record_name_prefix: str,
     layout: str,
+    failures: list[str],
 ) -> Mapping[str, TensorRecord]:
     records: dict[str, TensorRecord] = {}
     _collect_tensor_records(
@@ -143,6 +159,7 @@ def _collect_call_outputs(
         role="pass_output",
         layout=layout,
         output=records,
+        failures=failures,
     )
     return MappingProxyType(records)
 
@@ -154,12 +171,14 @@ class HookEvent:
     kind: str
     context: str
     pass_index: int | None
+    detail: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "kind": self.kind,
             "context": self.context,
             "pass_index": self.pass_index,
+            "detail": self.detail,
         }
 
 
@@ -181,8 +200,8 @@ class CapturedPass:
         for field_name in ("inputs", "outputs"):
             mapping = getattr(self, field_name)
             _require(
-                isinstance(mapping, Mapping) and bool(mapping),
-                f"pass {field_name} must be a non-empty mapping",
+                isinstance(mapping, Mapping),
+                f"pass {field_name} must be a mapping",
             )
             for key, record in mapping.items():
                 _require_label(key, f"pass {field_name} key")
@@ -312,6 +331,7 @@ class ReferenceCaptureHooks:
         self._events: list[HookEvent] = []
         self._next_pass_index = 0
         self._installed = False
+        self._cleanup_error: Exception | None = None
 
     @property
     def installed(self) -> bool:
@@ -325,19 +345,43 @@ class ReferenceCaptureHooks:
     def events(self) -> tuple[HookEvent, ...]:
         return tuple(self._events)
 
+    def _record_capture_failures(
+        self,
+        failures: list[str],
+        *,
+        context: str,
+        pass_index: int | None,
+    ) -> None:
+        for failure in failures:
+            self._events.append(
+                HookEvent(
+                    "capture_error",
+                    context,
+                    pass_index,
+                    detail=failure,
+                )
+            )
+
     def _pre_forward(self, module: Any, args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> None:
         context = self._context_stack[-1] if self._context_stack else "default"
         pass_index = self._next_pass_index
         self._next_pass_index += 1
-        record_prefix = f"pass.{pass_index}.{context}"
-        inputs = _collect_call_inputs(
-            args,
-            kwargs,
-            record_name_prefix=record_prefix,
-            layout=self._layout,
-        )
-        self._pending.append((pass_index, context, inputs))
         self._events.append(HookEvent("pre_forward", context, pass_index))
+        record_prefix = f"pass.{pass_index}.{context}"
+        failures: list[str] = []
+        try:
+            inputs = _collect_call_inputs(
+                args,
+                kwargs,
+                record_name_prefix=record_prefix,
+                layout=self._layout,
+                failures=failures,
+            )
+        except Exception as exc:
+            inputs = MappingProxyType({})
+            failures.append(f"input collection failed: {type(exc).__name__}: {exc}")
+        self._pending.append((pass_index, context, inputs))
+        self._record_capture_failures(failures, context=context, pass_index=pass_index)
         return None
 
     def _post_forward(
@@ -346,29 +390,45 @@ class ReferenceCaptureHooks:
         args: tuple[Any, ...],
         output: Any,
     ) -> None:
-        _require(
-            bool(self._pending),
-            "post-forward hook observed without a matching pre-forward hook",
-        )
+        if not self._pending:
+            self._events.append(
+                HookEvent(
+                    "capture_error",
+                    "unknown",
+                    None,
+                    detail="post-forward hook observed without a matching pre-forward hook",
+                )
+            )
+            return None
         pass_index, context, inputs = self._pending.pop()
         if output is None:
             self._events.append(HookEvent("forward_failed", context, pass_index))
             return None
         record_prefix = f"pass.{pass_index}.{context}"
-        outputs = _collect_call_outputs(
-            output,
-            record_name_prefix=record_prefix,
-            layout=self._layout,
-        )
-        self._passes.append(
-            CapturedPass(
-                index=pass_index,
-                context=context,
-                inputs=inputs,
-                outputs=outputs,
+        failures: list[str] = []
+        try:
+            outputs = _collect_call_outputs(
+                output,
+                record_name_prefix=record_prefix,
+                layout=self._layout,
+                failures=failures,
             )
-        )
+        except Exception as exc:
+            outputs = MappingProxyType({})
+            failures.append(f"output collection failed: {type(exc).__name__}: {exc}")
+        try:
+            self._passes.append(
+                CapturedPass(
+                    index=pass_index,
+                    context=context,
+                    inputs=inputs,
+                    outputs=outputs,
+                )
+            )
+        except Exception as exc:
+            failures.append(f"pass capture failed: {type(exc).__name__}: {exc}")
         self._events.append(HookEvent("post_forward", context, pass_index))
+        self._record_capture_failures(failures, context=context, pass_index=pass_index)
         return None
 
     def _patch_cache_context(self) -> None:
@@ -438,8 +498,12 @@ class ReferenceCaptureHooks:
             )
             _ACTIVE_CAPTURE_OWNERS[self._transformer] = self
             self._patch_cache_context()
-        except BaseException:
-            self.detach()
+        except BaseException as exc:
+            try:
+                self.detach()
+            except Exception as cleanup_error:
+                self._cleanup_error = cleanup_error
+                _add_cleanup_note(exc, cleanup_error)
             raise
         self._installed = True
         return self
@@ -471,7 +535,14 @@ class ReferenceCaptureHooks:
         return self.install()
 
     def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> bool:
-        self.detach()
+        if exc is None:
+            self.detach()
+        else:
+            try:
+                self.detach()
+            except Exception as cleanup_error:
+                self._cleanup_error = cleanup_error
+                _add_cleanup_note(exc, cleanup_error)
         return False
 
     def trace(self) -> ReferenceCaptureTrace:
@@ -499,8 +570,8 @@ def _snapshot_rng(generators: Sequence[torch.Generator]) -> _RngStateSnapshot:
     if torch.cuda.is_available():
         try:
             cuda_states = tuple(state.clone() for state in torch.cuda.get_rng_state_all())
-        except RuntimeError:
-            cuda_states = ()
+        except Exception as exc:
+            raise ReferenceCaptureError(f"failed to snapshot CUDA RNG state: {exc}") from exc
     generator_states = tuple(generator.get_state().clone() for generator in generators)
     return _RngStateSnapshot(
         cpu=torch.get_rng_state().clone(),
@@ -538,6 +609,17 @@ def _rng_mismatch(
     return None
 
 
+@dataclass(frozen=True)
+class _StructuredSnapshot:
+    type_name: str
+    fields: tuple[tuple[str, Any], ...]
+
+
+def _structured_type_name(value: Any) -> str:
+    value_type = type(value)
+    return f"{value_type.__module__}.{value_type.__qualname__}"
+
+
 def _clone_output(value: Any) -> Any:
     if isinstance(value, torch.Tensor):
         return value.detach().clone()
@@ -545,6 +627,20 @@ def _clone_output(value: Any) -> Any:
         return value.copy()
     if isinstance(value, Mapping):
         return {key: _clone_output(value[key]) for key in value}
+    if is_dataclass(value) and not isinstance(value, type):
+        return _StructuredSnapshot(
+            type_name=_structured_type_name(value),
+            fields=tuple(
+                (field.name, _clone_output(getattr(value, field.name))) for field in fields(value)
+            ),
+        )
+    if isinstance(value, tuple) and hasattr(value, "_fields"):
+        return _StructuredSnapshot(
+            type_name=_structured_type_name(value),
+            fields=tuple(
+                (name, _clone_output(item)) for name, item in zip(value._fields, value, strict=True)
+            ),
+        )
     if isinstance(value, tuple):
         return tuple(_clone_output(item) for item in value)
     if isinstance(value, list):
@@ -567,6 +663,28 @@ def _tensor_mismatch(expected: torch.Tensor, actual: torch.Tensor) -> str | None
 
 
 def _output_mismatch(expected: Any, actual: Any, *, path: str = "output") -> str | None:
+    if isinstance(expected, _StructuredSnapshot) or isinstance(actual, _StructuredSnapshot):
+        if not isinstance(expected, _StructuredSnapshot) or not isinstance(
+            actual, _StructuredSnapshot
+        ):
+            return f"{path}: structured/non-structured mismatch"
+        if expected.type_name != actual.type_name:
+            return f"{path}: structured type {expected.type_name} != {actual.type_name}"
+        expected_field_names = [name for name, _ in expected.fields]
+        actual_field_names = [name for name, _ in actual.fields]
+        if expected_field_names != actual_field_names:
+            return f"{path}: structured field names differ"
+        for (name, expected_value), (_, actual_value) in zip(
+            expected.fields, actual.fields, strict=True
+        ):
+            mismatch = _output_mismatch(
+                expected_value,
+                actual_value,
+                path=f"{path}.{name}",
+            )
+            if mismatch is not None:
+                return mismatch
+        return None
     if isinstance(expected, torch.Tensor) or isinstance(actual, torch.Tensor):
         if not isinstance(expected, torch.Tensor) or not isinstance(actual, torch.Tensor):
             return f"{path}: tensor/non-tensor mismatch"
@@ -613,7 +731,21 @@ def _output_mismatch(expected: Any, actual: Any, *, path: str = "output") -> str
         elif np.ascontiguousarray(expected).tobytes() != np.ascontiguousarray(actual).tobytes():
             return f"{path}: array bytes differ"
         return None
-    if expected != actual:
+    try:
+        comparison = expected == actual
+        if isinstance(comparison, torch.Tensor):
+            if comparison.numel() != 1:
+                return f"{path}: tensor-valued equality mismatch"
+            equal = bool(comparison.item())
+        elif isinstance(comparison, np.ndarray):
+            if comparison.ndim != 0:
+                return f"{path}: ndarray-valued equality mismatch"
+            equal = bool(comparison.item())
+        else:
+            equal = bool(comparison)
+    except (RuntimeError, ValueError, TypeError):
+        return f"{path}: values are not safely comparable"
+    if not equal:
         return f"{path}: values differ"
     return None
 

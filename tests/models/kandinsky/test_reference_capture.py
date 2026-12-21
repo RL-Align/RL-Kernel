@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Iterator
+from typing import Any, Iterator, NamedTuple
 
 import numpy as np
 import pytest
@@ -64,11 +64,24 @@ class _SyntheticTransformer(torch.nn.Module):
         return video_out, audio_out
 
 
+@dataclass(frozen=True)
+class _SyntheticOutput:
+    frames: torch.Tensor
+    audio: torch.Tensor
+    steps: int
+
+
+class _SyntheticNamedTuple(NamedTuple):
+    frames: torch.Tensor
+    audio: torch.Tensor
+    steps: int
+
+
 @dataclass
 class _SyntheticPipeline:
     transformer: _SyntheticTransformer
     steps: int = 2
-    output_numpy: bool = False
+    output_kind: str = "dict"
 
     def __call__(
         self,
@@ -116,13 +129,41 @@ class _SyntheticPipeline:
             audio_pred = uncond[1] + 2.0 * (cond[1] - uncond[1])
             latents.mul_(0.5).add_(video_pred * 0.1)
             audio_latents.mul_(0.5).add_(audio_pred * 0.1)
-        if self.output_numpy:
+        if self.output_kind == "numpy":
             return {
                 "frames": latents.detach().cpu().numpy(),
                 "audio": audio_latents.detach().cpu().numpy(),
                 "steps": self.steps,
             }
+        if self.output_kind == "dataclass":
+            return _SyntheticOutput(latents, audio_latents, self.steps)
+        if self.output_kind == "namedtuple":
+            return _SyntheticNamedTuple(latents, audio_latents, self.steps)
         return {"frames": latents, "audio": audio_latents, "steps": self.steps}
+
+
+@dataclass
+class _TransformerOnlyPipeline:
+    transformer: Any
+
+
+class _IdentityTransformer(torch.nn.Module):
+    @contextmanager
+    def cache_context(self, name: str, **kwargs: Any) -> Iterator[None]:
+        yield
+
+    def forward(self, hidden_states: torch.Tensor | None = None) -> torch.Tensor:
+        assert hidden_states is not None
+        return hidden_states * 2.0
+
+
+class _MetadataTransformer(torch.nn.Module):
+    @contextmanager
+    def cache_context(self, name: str, **kwargs: Any) -> Iterator[None]:
+        yield
+
+    def forward(self, metadata: Any = None) -> dict[str, Any]:
+        return {"metadata": metadata}
 
 
 def _initial_latents(
@@ -514,7 +555,7 @@ def test_cuda_capture_records_device_and_checks_cuda_rng(monkeypatch):
 
 
 def test_numpy_outputs_compare_without_truth_value_error(monkeypatch):
-    pipeline = _SyntheticPipeline(_SyntheticTransformer(), output_numpy=True)
+    pipeline = _SyntheticPipeline(_SyntheticTransformer(), output_kind="numpy")
     generator = torch.Generator().manual_seed(33)
     verification = verify_reference_capture(
         pipeline,
@@ -594,6 +635,125 @@ def test_failed_forward_clears_pending_for_later_passes():
     assert hooks.installed is False
     assert len(transformer._forward_pre_hooks) == 0
     assert len(transformer._forward_hooks) == 0
+
+
+@pytest.mark.parametrize("output_kind", ["dataclass", "namedtuple"])
+def test_structured_outputs_compare_without_tensor_truth_value_error(output_kind):
+    pipeline = _SyntheticPipeline(_SyntheticTransformer(), output_kind=output_kind)
+    generator = torch.Generator().manual_seed(41)
+    verification = verify_reference_capture(
+        pipeline,
+        _make_run(pipeline, generator=generator, expand_prompts=True),
+        revision="pinned-revision",
+        inputs=_trace_inputs(),
+        generators=generator,
+    )
+    assert verification.passed is True
+    assert type(verification.output).__name__ in {"_SyntheticOutput", "_SyntheticNamedTuple"}
+
+
+def test_structured_output_change_is_detected(monkeypatch):
+    class _MutatingOutputHooks(ReferenceCaptureHooks):
+        def _post_forward(self, module: Any, args: tuple[Any, ...], output: Any) -> Any:
+            super()._post_forward(module, args, output)
+            if isinstance(output, tuple):
+                return (output[0] + 1.0, output[1])
+            return output
+
+    pipeline = _SyntheticPipeline(_SyntheticTransformer(), output_kind="dataclass")
+    generator = torch.Generator().manual_seed(42)
+    monkeypatch.setattr(reference_capture, "ReferenceCaptureHooks", _MutatingOutputHooks)
+    verification = verify_reference_capture(
+        pipeline,
+        _make_run(pipeline, generator=generator, expand_prompts=True),
+        revision="pinned-revision",
+        inputs=_trace_inputs(),
+        generators=generator,
+    )
+    assert verification.output_unchanged is False
+    assert verification.output_mismatch is not None
+    assert verification.passed is False
+
+
+def test_nonfinite_tensor_capture_is_passive_and_records_errors():
+    transformer = _IdentityTransformer()
+    pipeline = _TransformerOnlyPipeline(transformer)
+    hooks = ReferenceCaptureHooks(
+        pipeline,
+        revision="rev",
+        inputs={"x": torch.tensor([1.0])},
+    )
+    with hooks:
+        finite_output = pipeline.transformer(hidden_states=torch.tensor([1.0]))
+        nonfinite_output = pipeline.transformer(hidden_states=torch.tensor([float("nan")]))
+    trace = hooks.trace()
+    assert torch.equal(finite_output, torch.tensor([2.0]))
+    assert torch.isnan(nonfinite_output).all()
+    assert len(trace.passes) == 2
+    assert "hidden_states" in trace.passes[0].inputs
+    assert trace.passes[1].inputs == {}
+    assert trace.passes[1].outputs == {}
+    assert sum(event.kind == "capture_error" for event in trace.events) >= 2
+
+
+def test_metadata_only_forward_records_empty_pass_without_crashing():
+    transformer = _MetadataTransformer()
+    pipeline = _TransformerOnlyPipeline(transformer)
+    hooks = ReferenceCaptureHooks(
+        pipeline,
+        revision="rev",
+        inputs={"x": torch.tensor([1.0])},
+    )
+    with hooks:
+        output = pipeline.transformer(metadata="no tensors")
+    trace = hooks.trace()
+    assert output == {"metadata": "no tensors"}
+    assert len(trace.passes) == 1
+    assert trace.passes[0].inputs == {}
+    assert trace.passes[0].outputs == {}
+    assert [event.kind for event in trace.events] == ["pre_forward", "post_forward"]
+
+
+def test_cleanup_error_does_not_mask_original_exception():
+    transformer = _SyntheticTransformer()
+    pipeline = _SyntheticPipeline(transformer)
+    hooks = ReferenceCaptureHooks(pipeline, revision="rev", inputs=_trace_inputs())
+    original_restore = hooks._restore_cache_context
+
+    def fail_restore() -> None:
+        raise RuntimeError("restore failed")
+
+    hooks._restore_cache_context = fail_restore
+    with pytest.raises(ValueError, match="pipeline failed") as exc_info:
+        with hooks:
+            raise ValueError("pipeline failed")
+    assert any(
+        "ReferenceCaptureHooks cleanup failed" in note
+        for note in getattr(exc_info.value, "__notes__", [])
+    )
+    assert hooks.installed is False
+    hooks._restore_cache_context = original_restore
+    hooks.detach()
+    assert len(transformer._forward_pre_hooks) == 0
+    assert len(transformer._forward_hooks) == 0
+    assert "cache_context" not in transformer.__dict__
+
+
+def test_cuda_rng_snapshot_failure_is_surfaced(monkeypatch):
+    pipeline = _SyntheticPipeline(_SyntheticTransformer())
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+
+    def fail_cuda_state() -> list[torch.Tensor]:
+        raise RuntimeError("cuda state unavailable")
+
+    monkeypatch.setattr(torch.cuda, "get_rng_state_all", fail_cuda_state)
+    with pytest.raises(ReferenceCaptureError, match="CUDA RNG state"):
+        verify_reference_capture(
+            pipeline,
+            lambda: None,
+            revision="rev",
+            inputs=_trace_inputs(),
+        )
 
 
 def test_invalid_capture_inputs_are_rejected():
