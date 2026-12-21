@@ -164,12 +164,13 @@ def _filter_rocm_incompatible_nvcc_flags(flags: list[str]) -> list[str]:
 def _cxx_standard_flag(torch) -> str:
     """The host C++ standard for the CUDA/ROCm ``_C`` build.
 
-    torch 2.14's headers need C++20; older torch keeps the C++17 build every existing
-    environment was validated with. ``nvcc`` gets torch's own default (no ``-std`` here).
+    torch 2.14's headers need C++20, its nightly and pre-release builds included (``.dev0``
+    sorts below all of them); older torch keeps the C++17 build every existing environment was
+    validated with. ``nvcc`` gets torch's own default (no ``-std`` here).
     """
     from torch.torch_version import TorchVersion
 
-    return "-std=c++20" if TorchVersion(torch.__version__) >= (2, 14) else "-std=c++17"
+    return "-std=c++20" if TorchVersion(torch.__version__) >= "2.14.dev0" else "-std=c++17"
 
 
 def get_extensions():
