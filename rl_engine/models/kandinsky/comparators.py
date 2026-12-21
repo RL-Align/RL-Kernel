@@ -70,6 +70,10 @@ def _validate_tensor(tensor: Any, name: str) -> torch.Tensor:
     )
     _require(not tensor.is_complex(), f"{name} must be a real-valued tensor")
     _require(
+        tensor.is_floating_point(),
+        f"{name} must be a floating-point tensor, got {tensor.dtype}",
+    )
+    _require(
         tensor.layout == torch.strided,
         f"{name} must have a strided tensor layout, got {tensor.layout}",
     )
@@ -84,6 +88,10 @@ def _validate_epsilon(epsilon: Any, epsilon_version: Any) -> tuple[float, str]:
 
 def _dtype_name(dtype: torch.dtype) -> str:
     return str(dtype).replace("torch.", "")
+
+
+def _finite_or_none(value: float) -> float | None:
+    return value if math.isfinite(value) else None
 
 
 def _coordinate(flat_index: int, shape: tuple[int, ...]) -> tuple[int, ...]:
@@ -130,11 +138,6 @@ class FirstMismatch:
     reference_value: float | None
     abs_error: float | None
     reason: str
-
-    @property
-    def relative_l2_error(self) -> float | None:
-        """The section-3 relative L2 metric with max(||reference||_2, epsilon) denominator."""
-        return self.normalized_l2_error
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -322,28 +325,25 @@ def _first_mismatch(
     stream: str,
     boundary: str,
     name: str,
-    all_finite: bool,
 ) -> FirstMismatch | None:
-    if all_finite:
-        different = candidate_fp64 != reference_fp64
-        if not bool(different.any().item()):
-            return None
-        flat_index = int(torch.nonzero(different.reshape(-1), as_tuple=False)[0].item())
-        reason = "value_mismatch"
-        candidate_value = float(candidate_fp64.reshape(-1)[flat_index].item())
-        reference_value = float(reference_fp64.reshape(-1)[flat_index].item())
-        abs_error = abs(candidate_value - reference_value)
-    else:
-        bad = ~(torch.isfinite(candidate_fp64) & torch.isfinite(reference_fp64))
-        if not bool(bad.any().item()):
-            return None
-        flat_index = int(torch.nonzero(bad.reshape(-1), as_tuple=False)[0].item())
-        raw_candidate = float(candidate_fp64.reshape(-1)[flat_index].item())
-        raw_reference = float(reference_fp64.reshape(-1)[flat_index].item())
+    nonfinite = ~(torch.isfinite(candidate_fp64) & torch.isfinite(reference_fp64))
+    different = (candidate_fp64 != reference_fp64) | nonfinite
+    if not bool(different.any().item()):
+        return None
+    flat_index = int(torch.nonzero(different.reshape(-1), as_tuple=False)[0].item())
+    raw_candidate = float(candidate_fp64.reshape(-1)[flat_index].item())
+    raw_reference = float(reference_fp64.reshape(-1)[flat_index].item())
+    if bool(nonfinite.reshape(-1)[flat_index].item()):
         reason = "nonfinite"
         candidate_value = raw_candidate if math.isfinite(raw_candidate) else None
         reference_value = raw_reference if math.isfinite(raw_reference) else None
         abs_error = None
+    else:
+        reason = "value_mismatch"
+        candidate_value = raw_candidate
+        reference_value = raw_reference
+        difference = raw_candidate - raw_reference
+        abs_error = abs(difference) if math.isfinite(difference) else None
     return FirstMismatch(
         name=name,
         stream=stream,
@@ -432,7 +432,6 @@ def compare_tensors(
         stream=stream,
         boundary=boundary,
         name=name,
-        all_finite=all_finite,
     )
 
     if not all_finite:
@@ -464,37 +463,80 @@ def compare_tensors(
             passed=False,
         )
 
+    normalized_l2_denominator: float | None
     if candidate_numel == 0:
-        max_abs_error = 0.0
-        max_relative_error = 0.0
-        error_l2 = 0.0
-        reference_l2 = 0.0
+        max_abs_raw = 0.0
+        max_relative_raw = 0.0
+        normalized_l2_raw = 0.0
+        normalized_l2_denominator = epsilon
     else:
         difference = candidate_fp64 - reference_fp64
-        abs_difference = difference.abs()
-        max_abs_error = float(abs_difference.max().item())
-        max_relative_denominator = torch.clamp(reference_fp64.abs(), min=epsilon)
-        max_relative_error = float((abs_difference / max_relative_denominator).max().item())
-        error_l2 = float(torch.linalg.vector_norm(difference).item())
-        reference_l2 = float(torch.linalg.vector_norm(reference_fp64).item())
-    normalized_l2_denominator = max(reference_l2, epsilon)
-    normalized_l2_error = error_l2 / normalized_l2_denominator
+        if not bool(torch.isfinite(difference).all().item()):
+            max_abs_raw = float("inf")
+            max_relative_raw = float("inf")
+            normalized_l2_raw = float("inf")
+            normalized_l2_denominator = None
+        else:
+            abs_difference = difference.abs()
+            max_abs_raw = float(abs_difference.max().item())
+            max_relative_denominator = torch.clamp(reference_fp64.abs(), min=epsilon)
+            max_relative_raw = float((abs_difference / max_relative_denominator).max().item())
+            reference_scale = float(reference_fp64.abs().max().item())
+            error_scale = float(abs_difference.max().item())
+            if reference_scale == 0.0:
+                reference_scaled_norm = 0.0
+            else:
+                reference_scaled_norm = float(
+                    torch.linalg.vector_norm(reference_fp64.abs() / reference_scale).item()
+                )
+            if error_scale == 0.0:
+                error_scaled_norm = 0.0
+            else:
+                error_scaled_norm = float(
+                    torch.linalg.vector_norm(abs_difference / error_scale).item()
+                )
+            if reference_scale == 0.0:
+                normalized_l2_denominator = epsilon
+                normalized_l2_raw = (error_scale * error_scaled_norm) / epsilon
+            else:
+                reference_norm = reference_scale * reference_scaled_norm
+                if math.isfinite(reference_norm) and reference_norm > epsilon:
+                    normalized_l2_denominator = reference_norm
+                    normalized_l2_raw = (error_scale / reference_scale) * (
+                        error_scaled_norm / reference_scaled_norm
+                    )
+                elif math.isfinite(reference_norm):
+                    normalized_l2_denominator = epsilon
+                    normalized_l2_raw = (error_scale * error_scaled_norm) / epsilon
+                else:
+                    normalized_l2_denominator = None
+                    normalized_l2_raw = (error_scale / reference_scale) * (
+                        error_scaled_norm / reference_scaled_norm
+                    )
+    max_abs_error = _finite_or_none(max_abs_raw)
+    max_relative_error = _finite_or_none(max_relative_raw)
+    normalized_l2_error = _finite_or_none(normalized_l2_raw)
     metrics = {
         "max_abs_error": max_abs_error,
         "max_relative_error": max_relative_error,
         "normalized_l2_error": normalized_l2_error,
     }
     violated_limits: tuple[str, ...] = ()
-    if limits is not None:
-        limit_values = limits.to_dict()
-        violated_limits = tuple(
-            metric_name
-            for metric_name in METRIC_NAMES
-            if limit_values[metric_name] is not None
-            and metrics[metric_name] > limit_values[metric_name]
-        )
-    passed = not violated_limits
-    failure_reason = None if passed else "limit_exceeded"
+    if any(value is None for value in metrics.values()):
+        passed = False
+        failure_reason = "nonfinite_metrics"
+    else:
+        if limits is not None:
+            limit_values = limits.to_dict()
+            violated_limits = tuple(
+                metric_name
+                for metric_name in METRIC_NAMES
+                if limit_values[metric_name] is not None
+                and metrics[metric_name] > limit_values[metric_name]
+            )
+        passed = not violated_limits
+        failure_reason = None if passed else "limit_exceeded"
+
     return TensorComparison(
         name=name,
         stream=stream,

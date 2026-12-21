@@ -313,6 +313,80 @@ def test_invalid_limits_are_rejected(kwargs):
         ComparisonLimits(**kwargs)
 
 
+def test_first_mismatch_prefers_earlier_finite_difference_before_later_nonfinite():
+    candidate = torch.tensor([2.0, float("nan")], dtype=torch.float32)
+    reference = torch.tensor([1.0, 1.0], dtype=torch.float32)
+    result = compare_tensors(
+        candidate,
+        reference,
+        stream="video",
+        boundary="block.output",
+    )
+    assert result.all_finite is False
+    assert result.failure_reason == "nonfinite_values"
+    assert result.passed is False
+    assert result.first_mismatch is not None
+    assert result.first_mismatch.flat_index == 0
+    assert result.first_mismatch.reason == "value_mismatch"
+    assert result.first_mismatch.candidate_value == 2.0
+    assert result.first_mismatch.reference_value == 1.0
+    assert result.first_mismatch.abs_error == 1.0
+
+
+def test_rejects_integer_tensors_to_avoid_lossy_conversion():
+    candidate = torch.tensor([2**53 + 1], dtype=torch.int64)
+    reference = torch.tensor([2**53], dtype=torch.int64)
+    with pytest.raises(FixtureComparisonError, match="floating-point"):
+        compare_tensors(
+            candidate,
+            reference,
+            stream="video",
+            boundary="integer",
+        )
+
+
+def test_large_finite_reference_norm_ratio_is_scaled_without_overflow():
+    candidate = torch.zeros(4, dtype=torch.float64)
+    reference = torch.full((4,), 1e308, dtype=torch.float64)
+    result = compare_tensors(
+        candidate,
+        reference,
+        stream="video",
+        boundary="large",
+        limits=ComparisonLimits(normalized_l2_error=0.0),
+    )
+    assert result.all_finite is True
+    assert result.max_abs_error == pytest.approx(1e308)
+    assert result.max_relative_error == pytest.approx(1.0)
+    assert result.normalized_l2_error == pytest.approx(1.0)
+    assert result.normalized_l2_denominator is None
+    assert result.violated_limits == ("normalized_l2_error",)
+    assert result.failure_reason == "limit_exceeded"
+    assert result.passed is False
+    assert json.loads(json.dumps(result.to_dict(), allow_nan=False)) == result.to_dict()
+
+
+def test_nonfinite_derived_metrics_fail_closed_and_stay_json_safe():
+    candidate = torch.full((4,), 1e308, dtype=torch.float64)
+    reference = torch.zeros(4, dtype=torch.float64)
+    result = compare_tensors(
+        candidate,
+        reference,
+        stream="audio",
+        boundary="overflow",
+        limits=ComparisonLimits(normalized_l2_error=0.0),
+    )
+    assert result.all_finite is True
+    assert result.max_abs_error == pytest.approx(1e308)
+    assert result.max_relative_error is None
+    assert result.normalized_l2_error is None
+    assert result.passed is False
+    assert result.failure_reason == "nonfinite_metrics"
+    assert result.violated_limits == ()
+    payload = result.to_dict()
+    assert json.loads(json.dumps(payload, allow_nan=False)) == payload
+
+
 def test_invalid_comparison_inputs_are_rejected():
     tensor = torch.zeros(2)
     with pytest.raises(FixtureComparisonError, match="stream"):
