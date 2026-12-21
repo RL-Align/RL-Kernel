@@ -35,19 +35,27 @@ def test_benchmark_replays_on_supplied_stream(monkeypatch):
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None, reason="Needs NVIDIA CUDA"
 )
-def test_benchmark_normalizes_per_call_and_associates_events(monkeypatch):
+@pytest.mark.parametrize("rotation", [("AB", "BA"), ("ABC", "BCA", "CAB")])
+def test_benchmark_normalizes_per_call_and_associates_events(monkeypatch, rotation):
     from benchmarks.operators.mhc import benchmark_qwen4_hc as bench
 
     stream = torch.cuda.Stream()
-    variant_ms = {"fast": 0.8, "slow": 2.4}
+    variant_ms = {name: 0.8 * i for i, name in enumerate(rotation[0], 1)}
     graph_owner = {}
     replay_log = []
     replays = []
     clock = [0.0]
-    starts = []
+    last_sync = None
+    event_points = []
 
     orig_graph = torch.cuda.graph
     orig_replay = torch.cuda.CUDAGraph.replay
+    orig_sync = stream.synchronize
+
+    def synchronize():
+        nonlocal last_sync
+        orig_sync()
+        last_sync = len(replays)
 
     def make_run(name):
         def run():
@@ -78,7 +86,7 @@ def test_benchmark_normalizes_per_call_and_associates_events(monkeypatch):
             self.ts = None
 
         def record(self):
-            starts.append(len(replays))
+            event_points.append((last_sync, len(replays)))
             self.ts = clock[0]
 
         def elapsed_time(self, end):
@@ -94,12 +102,15 @@ def test_benchmark_normalizes_per_call_and_associates_events(monkeypatch):
     monkeypatch.setattr(torch.cuda, "graph", _RecordingGraphContext)
     monkeypatch.setattr(torch.cuda.CUDAGraph, "replay", replay)
     monkeypatch.setattr(torch.cuda, "Event", _FakeEvent)
+    monkeypatch.setattr(stream, "synchronize", synchronize)
 
     result = bench._median_us({name: make_run(name) for name in variant_ms}, stream)
     assert bench.WARMUP_REPLAYS > 0
     warmup = list(variant_ms) * bench.WARMUP_REPLAYS
-    assert starts[0] == len(warmup)
-    assert replays == warmup + ["fast", "slow", "slow", "fast"] * (bench.TRIALS // 2)
+    assert event_points[0] == (len(warmup), len(warmup))
+    assert bench.TRIALS % len(rotation) == 0
+    cycle = list("".join(rotation))
+    assert replays == warmup + cycle * (bench.TRIALS // len(rotation))
     assert result == {
         name: round(ms * 1000 / bench.CALLS_PER_REPLAY, 3) for name, ms in variant_ms.items()
     }

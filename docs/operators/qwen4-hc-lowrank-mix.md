@@ -53,7 +53,7 @@ and [vLLM](https://github.com/vllm-project/vllm/blob/937ab3837e9b19af5e79681c800
 ## Verification
 
 ```bash
-python -m pytest -q tests/ops/mhc/test_qwen4_hc_lowrank_mix.py
+python -m pytest -q tests/ops/mhc/test_qwen4_hc_lowrank_mix.py tests/benchmarks/test_benchmark_qwen4_hc.py
 python -m benchmarks.operators.mhc.benchmark_qwen4_hc
 ```
 
@@ -62,20 +62,29 @@ They also check exact batch-split and CUDA Graph PDL equality on NVIDIA.
 
 ## CUDA Graph latency
 
-On an RTX 5080 (SM120, WSL, PyTorch 2.9.1+cu128, Triton 3.5.1), each graph
-runs five untimed replays before stream synchronization. The timed loop rotates
-the starting variant over 30 trials so each variant runs first equally often.
-Values are median microseconds per call, with eight calls per replay. The
-desktop GPU was shared. These measurements cover the operators only.
+The split and fused paths share the same fixed-order CUDA projections and
+the same Triton kernel for SiLU and injection extraction. Only the gate mix
+differs. The split path uses PyTorch operations and the fused path uses a
+Triton kernel. F/B measures the full mix forward and backward in microseconds
+per call. Backward reuses a prepared autograd graph. Write-back measures
+forward only, with the same precomputed FP32 alpha on both paths.
+
+Each run warms up every graph with five untimed replays and synchronizes the
+stream before timing. The starting variant rotates over 30 trials so each
+variant occupies each position equally often. Each replay makes eight calls.
+The table reports the median of five runs, each using the median per-call
+latency across its trials, on a shared RTX 5080 (SM120, WSL2, PyTorch
+2.9.1+cu128, Triton 3.5.1).
 
 | Tokens | PyTorch mix F/B | Split gate F/B | Fused gate F/B | Write-back PyTorch / fused |
 | ---: | ---: | ---: | ---: | ---: |
-| 1 | 36.8 / 54.0 | 50.4 / 66.0 | 25.3 / 32.8 | 5.6 / 2.2 |
-| 8 | 41.6 / 60.6 | 54.0 / 69.3 | 25.6 / 34.8 | 5.9 / 1.5 |
-| 32 | 41.6 / 64.6 | 55.1 / 72.6 | 26.1 / 36.5 | 6.9 / 1.5 |
-| 256 | 88.9 / 143.9 | 88.8 / 144.5 | 38.4 / 72.5 | 21.9 / 3.5 |
-| 1024 | 281.9 / 564.8 | 273.1 / 504.9 | 127.5 / 291.2 | 151.1 / 13.3 |
+| 1 | 36.9 / 54.2 | 47.6 / 59.1 | 25.3 / 32.7 | 5.8 / 3.3 |
+| 8 | 41.7 / 60.7 | 50.6 / 61.6 | 25.6 / 34.8 | 6.0 / 1.5 |
+| 32 | 41.7 / 64.6 | 51.6 / 64.8 | 26.1 / 36.5 | 7.0 / 1.6 |
+| 256 | 89.1 / 143.9 | 84.9 / 132.2 | 38.6 / 72.6 | 22.1 / 3.4 |
+| 1024 | 308.0 / 566.4 | 291.8 / 539.7 | 127.7 / 314.7 | 151.2 / 13.6 |
 
-F/B denotes forward and backward. Split and fused gates use the same fixed-order
-CUDA projections. Backward reuses a prepared autograd graph. Both write-back
-forward paths receive the same precomputed FP32 alpha, excluding gain evaluation.
+On these synthetic inputs (seed 26), the two CUDA paths produced bitwise
+identical injection logits. The largest absolute difference in the BF16
+mixed output was about 0.00195 across the five token counts. The timing
+comparison covers the full mix with each gate implementation.

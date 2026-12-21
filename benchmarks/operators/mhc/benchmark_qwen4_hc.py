@@ -11,7 +11,7 @@ from statistics import median
 import torch
 import triton
 
-from rl_engine.backends.cuda.mhc.qwen4_hc import linear_cuda
+from rl_engine.backends.cuda.mhc.qwen4_hc import down_silu_cuda, linear_cuda
 from rl_engine.ops.mhc.qwen4_hc import qwen4_hc_lowrank_mix, qwen4_hc_write_back
 from rl_engine.reference.mhc.qwen4_hc import (
     HIDDEN,
@@ -105,7 +105,9 @@ def main():
             alpha = injection_alpha(_rand((tokens, STREAMS)))
             mix = {
                 "torch": partial(lowrank_mix, *inputs),
-                "split_gate": partial(lowrank_mix, *inputs, linear=linear_cuda),
+                "split_gate": partial(
+                    lowrank_mix, *inputs, linear=linear_cuda, down_silu=down_silu_cuda
+                ),
                 "fused_gate": partial(qwen4_hc_lowrank_mix, *inputs),
             }
             write = {

@@ -316,6 +316,26 @@ def test_qw4_12_combine_write_back_bits(device):
 
 
 @CUDA
+@pytest.mark.parametrize("grad_x,grad_logits", [(True, False), (False, True), (True, True)])
+def test_gate_mix_cuda_requested_gradients(grad_x, grad_logits):
+    from rl_engine.backends.cuda.mhc.qwen4_hc import gate_mix_cuda
+
+    rng = torch.Generator(device="cuda").manual_seed(26)
+
+    def rand(width):
+        return torch.randn(5, width, generator=rng, device="cuda").bfloat16()
+
+    x = rand(WIDTH).requires_grad_(grad_x)
+    logits = rand(WIDTH).requires_grad_(grad_logits)
+    inputs = tuple(t for t in (x, logits) if t.requires_grad)
+    grad = rand(HIDDEN)
+    actual = torch.autograd.grad(gate_mix_cuda(x, logits), inputs, grad)
+    mixed = (x.float() * logits.float().sigmoid()).view(5, STREAMS, HIDDEN).mean(dim=1)
+    expected = torch.autograd.grad(mixed.bfloat16(), inputs, grad)
+    torch.testing.assert_close(actual, expected, rtol=2e-2, atol=5e-3)
+
+
+@CUDA
 def test_cuda_lowrank_mix_partial_output_gradients():
     inputs = _inputs(5, "cuda", inject=True)
     mixed, injection = qwen4_hc_lowrank_mix(*inputs)
