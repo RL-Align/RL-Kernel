@@ -74,12 +74,13 @@ def remove(path):
 def apply_layer(root, blob):
     with tarfile.open(blob, "r:*") as tar:
         members = [(m.name.lstrip("/").removeprefix("./"), m.isdir()) for m in tar]
-    skip = []
     for name, is_dir in members:
         parent, base = os.path.split(name)
+        # Fail closed. A link made by this same layer is not on disk yet; GNU tar delays
+        # absolute and ".." links, so a later member under one makes tar fail below.
         if not inside(root, name):
-            skip.append(name)
-        elif base == ".wh..wh..opq":
+            raise RuntimeError(f"layer entry resolves outside the root: {name!r}")
+        if base == ".wh..wh..opq":
             directory = os.path.join(root, parent)
             if os.path.isdir(directory) and not os.path.islink(directory):
                 for entry in os.listdir(directory):
@@ -93,13 +94,10 @@ def apply_layer(root, blob):
                 os.unlink(target)
             elif not is_dir and os.path.isdir(target) and not os.path.islink(target):
                 shutil.rmtree(target)
-    if skip:
-        print(f"skipped {len(skip)} entries that resolve outside the root: {skip[:5]}")
     command = ["tar", "-xf", blob, "-C", root, "--no-same-owner"]
     command += ["--delay-directory-restore", "--exclude=.wh.*"]
     # Anchored: only the top-level /dev, not directories that happen to be named dev.
     command += ["--anchored", "--exclude=dev/*", "--exclude=./dev/*", "--no-anchored"]
-    command += [f"--exclude={name}" for name in skip[:200]]
     subprocess.run(command, check=True)
     subprocess.run(["chmod", "-R", "u+rwX", root], check=False)
 

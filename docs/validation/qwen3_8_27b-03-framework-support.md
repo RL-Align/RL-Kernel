@@ -98,6 +98,10 @@ mksquashfs "$WORK/img/rootfs" "$WORK/vime.sqsh" -all-root -comp zstd
 bash tools/validation/qwen3_8_framework_gate/run_gate.sh "$META" "$OUT"
 ```
 
+`run_gate.sh` exits non-zero when a step fails, an import or vLLM architecture is missing, or the
+rollout check fails: every logprob finite and <= 0, sampling mask aligned with the tokens, and a disk
+weight reload that changes the output and then restores it bit for bit.
+
 `$META` holds the non-`.safetensors` files of `Qwen/Qwen3.8-27B` at revision
 `37561816e66b5b9153b1b64c10968c18c1e6f4a0` (the revision row 01 pins). No weights are needed:
 the rollout check builds a 4-layer (3 GDN + 1 attention) random-weight model. It is a smoke

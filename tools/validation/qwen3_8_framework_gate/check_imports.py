@@ -3,6 +3,7 @@
 """Import-level checks of the modules each capability goes through. CPU only."""
 
 import importlib
+import sys
 import traceback
 
 CHECKS = [
@@ -20,6 +21,7 @@ CHECKS = [
 
 
 def main():
+    failed = False
     for module, name in CHECKS:
         try:
             obj = importlib.import_module(module)
@@ -27,14 +29,20 @@ def main():
                 getattr(obj, name)
             print(f"OK   {module} {name or ''}")
         except Exception as exc:
+            failed = True
             print(f"FAIL {module} {name or ''}: {type(exc).__name__}: {exc}")
             traceback.print_exc(limit=3)
 
     registry = importlib.import_module("vllm.model_executor.models.registry").ModelRegistry
     archs = registry.get_supported_archs()
     for arch in ["Qwen3_5ForConditionalGeneration", "Qwen3_5MTP"]:
-        print("vllm registry", arch, arch in archs)
+        if arch in archs:
+            print("vllm registry", arch, True)
+        else:
+            failed = True
+            print(f"FAIL vllm registry {arch}: not registered")
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
