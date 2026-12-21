@@ -30,13 +30,14 @@ def _make_manifest(
     *,
     model_id: str = DEFAULT_MODEL_ID,
     profile: str = "magi2-cuda-strict-v1",
+    code_revision: str = "073c84f2102ec3c9287623113a103c14402770ad",
     adapter_version: str = "base-v0",
     runtime_device: str = "NVIDIA H20",
 ) -> EvidenceManifest:
     return EvidenceManifest.create(
         model_id=model_id,
         profile=profile,
-        code_revision="073c84f2102ec3c9287623113a103c14402770ad",
+        code_revision=code_revision,
         weights_revision="2dea51b64db47ee5b4402d36fd90829a0c58913b",
         adapter_version=adapter_version,
         runtime={
@@ -198,6 +199,15 @@ def test_negative_wrong_model_and_profile_identity_detected() -> None:
     assert rep_adapter.kind == "identity_mismatch"
     assert "adapter_version" in rep_adapter.message
 
+    wrong_code = _make_synthetic_trace(
+        num_steps=3,
+        manifest=_make_manifest(code_revision="deadbeef" * 5),
+    )
+    rep_code = compare_traces(expected, wrong_code)
+    assert not rep_code.matched
+    assert rep_code.kind == "identity_mismatch"
+    assert "code_revision" in rep_code.message
+
 
 def test_negative_missing_and_duplicate_steps_detected() -> None:
     trace = _make_synthetic_trace(num_steps=4)
@@ -322,6 +332,50 @@ def test_missing_or_extra_tensor_key_reports_step_and_key() -> None:
     assert rep_rev.kind == "extra_tensor_key"
     assert rep_rev.step == 1
     assert rep_rev.tensor_key == "audio_latent"
+
+
+def test_attribution_drift_non_contiguous_roundtrip_overflow_and_complex_rejection() -> None:
+    trace = _make_synthetic_trace(num_steps=3)
+
+    # Layer/operator attribution drift is caught as tensor_metadata_mismatch.
+    t_step1 = dict(trace.steps[1].tensors)
+    t_step1["video_latent"] = replace(t_step1["video_latent"], layer=7)
+    drifted = EvidenceTrace.create(
+        manifest=trace.manifest,
+        steps=(trace.steps[0], replace(trace.steps[1], tensors=t_step1), trace.steps[2]),
+    )
+    rep = compare_traces(trace, drifted)
+    assert not rep.matched
+    assert rep.kind == "tensor_metadata_mismatch"
+    assert rep.step == 1
+    assert rep.tensor_key == "video_latent"
+    assert "layer" in rep.message
+
+    # Non-contiguous trace round-trips symmetrically when require_contiguous_steps=False.
+    sparse_steps = (trace.steps[0], replace(trace.steps[2], step=2))
+    sparse = EvidenceTrace.create(
+        manifest=trace.manifest,
+        steps=sparse_steps,
+        require_contiguous_steps=False,
+    )
+    reloaded = EvidenceTrace.from_json(sparse.to_json(), require_contiguous_steps=False)
+    assert reloaded == sparse
+    reloaded_jsonl = EvidenceTrace.from_manifest_and_jsonl(
+        sparse.to_manifest_json(),
+        sparse.to_trajectory_jsonl(),
+        require_contiguous_steps=False,
+    )
+    assert reloaded_jsonl == sparse
+
+    # Huge 400-digit integer JSON literal raises EvidenceError (not OverflowError).
+    raw = trace.to_dict()
+    raw["steps"][0]["tensors"]["video_latent"]["summary"]["max_val"] = int("9" * 400)
+    with pytest.raises(EvidenceError, match="must be finite"):
+        EvidenceTrace.from_dict(raw)
+
+    # Complex tensor is rejected by TensorSummary.from_tensor (consistent with SUPPORTED_DTYPES).
+    with pytest.raises(EvidenceError, match="unsupported tensor dtype"):
+        TensorSummary.from_tensor(torch.complex(torch.ones(4), torch.ones(4)))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

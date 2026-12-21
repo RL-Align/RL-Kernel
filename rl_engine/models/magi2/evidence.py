@@ -92,7 +92,10 @@ def _require_finite_float(value: Any, name: str) -> float:
         isinstance(value, (int, float)) and not isinstance(value, bool),
         f"{name} must be a finite number",
     )
-    val = float(value)
+    try:
+        val = float(value)
+    except OverflowError as exc:
+        raise EvidenceError(f"{name} must be finite, got {value!r}") from exc
     _require(math.isfinite(val), f"{name} must be finite, got {value!r}")
     return val
 
@@ -164,9 +167,10 @@ def tensor_digest(tensor: torch.Tensor, *, layout: str = "contiguous") -> str:
     dtype_name = str(cpu.dtype).replace("torch.", "")
     _require(dtype_name in SUPPORTED_DTYPES, f"unsupported tensor dtype {dtype_name!r}")
     shape = tuple(int(dim) for dim in cpu.shape)
-    raw = cpu.reshape(-1).view(torch.uint8).numpy().tobytes()
     header = f"{dtype_name}|{shape}|{layout}|".encode("utf-8")
-    return hashlib.sha256(header + raw).hexdigest()
+    hasher = hashlib.sha256(header)
+    hasher.update(cpu.reshape(-1).view(torch.uint8).numpy())
+    return hasher.hexdigest()
 
 
 @dataclass(frozen=True)
@@ -203,9 +207,11 @@ class TensorSummary:
     def from_tensor(cls, tensor: torch.Tensor) -> "TensorSummary":
         _require(isinstance(tensor, torch.Tensor), "TensorSummary.from_tensor expects torch.Tensor")
         cpu = tensor.detach().to("cpu").contiguous()
+        dtype_name = str(cpu.dtype).replace("torch.", "")
+        _require(dtype_name in SUPPORTED_DTYPES, f"unsupported tensor dtype {dtype_name!r}")
         if cpu.numel() == 0:
             return cls(min_val=0.0, max_val=0.0, mean_val=0.0, l2_norm=0.0, nonfinite_count=0)
-        if cpu.is_floating_point() or cpu.is_complex():
+        if cpu.is_floating_point():
             nonfinite_count = int((~torch.isfinite(cpu)).sum().item())
             _require(
                 nonfinite_count == 0,
@@ -668,7 +674,13 @@ class EvidenceTrace:
         return "\n".join(_canonical_json(step.to_dict()) for step in self.steps) + "\n"
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any], *, validate: bool = True) -> "EvidenceTrace":
+    def from_dict(
+        cls,
+        data: Mapping[str, Any],
+        *,
+        validate: bool = True,
+        require_contiguous_steps: bool = True,
+    ) -> "EvidenceTrace":
         _check_fields(data, fields=("manifest", "steps", "trace_digest"), context="trace")
         _require(isinstance(data["manifest"], Mapping), "trace.manifest must be a mapping")
         _require(isinstance(data["steps"], list), "trace.steps must be a list")
@@ -679,16 +691,26 @@ class EvidenceTrace:
         )
         trace = cls(manifest=manifest, steps=steps, trace_digest=data["trace_digest"])
         if validate:
-            trace.validate()
+            trace.validate(require_contiguous_steps=require_contiguous_steps)
         return trace
 
     @classmethod
-    def from_json(cls, text: str, *, validate: bool = True) -> "EvidenceTrace":
+    def from_json(
+        cls,
+        text: str,
+        *,
+        validate: bool = True,
+        require_contiguous_steps: bool = True,
+    ) -> "EvidenceTrace":
         try:
             data = json.loads(text)
         except json.JSONDecodeError as exc:
             raise EvidenceError(f"invalid trace JSON: {exc}") from exc
-        return cls.from_dict(data, validate=validate)
+        return cls.from_dict(
+            data,
+            validate=validate,
+            require_contiguous_steps=require_contiguous_steps,
+        )
 
     @classmethod
     def from_manifest_and_jsonl(
@@ -697,6 +719,7 @@ class EvidenceTrace:
         trajectory_jsonl: str,
         *,
         validate: bool = True,
+        require_contiguous_steps: bool = True,
     ) -> "EvidenceTrace":
         manifest = EvidenceManifest.from_json(manifest_text, validate=validate)
         steps: list[StepRecord] = []
@@ -712,7 +735,7 @@ class EvidenceTrace:
         trace = cls(manifest=manifest, steps=tuple(steps), trace_digest=_ZERO_DIGEST)
         trace = replace(trace, trace_digest=trace.compute_trace_digest())
         if validate:
-            trace.validate()
+            trace.validate(require_contiguous_steps=require_contiguous_steps)
         return trace
 
 
@@ -754,6 +777,7 @@ def _compare_identities(
     identity_fields = (
         ("model_id", expected.model_id, actual.model_id),
         ("profile", expected.profile, actual.profile),
+        ("code_revision", expected.code_revision, actual.code_revision),
         ("weights_revision", expected.weights_revision, actual.weights_revision),
         ("adapter_version", expected.adapter_version, actual.adapter_version),
     )
@@ -762,9 +786,7 @@ def _compare_identities(
             return MismatchReport(
                 matched=False,
                 kind="identity_mismatch",
-                message=(
-                    f"manifest.{field_name} mismatch: expected {exp_val!r}, got {act_val!r}"
-                ),
+                message=f"manifest.{field_name} mismatch: expected {exp_val!r}, got {act_val!r}",
                 expected=exp_val,
                 actual=act_val,
             )
@@ -904,7 +926,7 @@ def compare_traces(
 
             exp_t = exp_step.tensors[key]
             act_t = act_step.tensors[key]
-            for meta_field in ("modality", "dtype", "shape", "layout"):
+            for meta_field in ("modality", "dtype", "shape", "layout", "layer", "operator"):
                 ev = getattr(exp_t, meta_field)
                 av = getattr(act_t, meta_field)
                 if ev != av:
