@@ -4,9 +4,10 @@
 """Deterministic Pareto cost-quality report derived from an ablation matrix report.
 
 The Pareto report is a pure function of the sealed ``AblationReport``: every
-matrix row is kept in matrix order, rows without usable cost or quality evidence
-carry an honest ``excluded_reason`` instead of being dropped, and both artifacts
-(JSON and markdown) are byte-deterministic with no timestamps or hostnames.
+matrix row is kept in matrix order, rows without usable cost/quality evidence or
+with invalid/unverified provenance carry an honest ``excluded_reason`` instead of
+being dropped, and both artifacts (JSON and markdown) are byte-deterministic with
+no timestamps or hostnames.
 """
 
 from __future__ import annotations
@@ -17,7 +18,11 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-from rl_engine.validation.ablation.report import AblationReport
+from rl_engine.validation.ablation.report import (
+    VALID_COMPARISON_STATUSES,
+    AblationReport,
+    CaseReportRow,
+)
 from rl_engine.validation.cross_config.schema import SerializableModel
 
 __all__ = [
@@ -44,6 +49,13 @@ DEFAULT_COST_METRIC = "total_ms"
 QUALITY_METRICS = ("mismatch_rate", "logp_abs_p99", "clip_rate", "tis_trunc_rate")
 
 EXCLUDED_ROW_MISSING = "row_missing"
+EXCLUDED_INVALID_METRICS = "invalid_metrics"
+EXCLUDED_FAILED_STATUS = "failed_status"
+EXCLUDED_FAILURE_REASON = "failure_reason"
+EXCLUDED_SELECTION_MISMATCH = "selection_mismatch"
+EXCLUDED_READBACK_INVALID = "readback_invalid"
+EXCLUDED_UNVERIFIED_STRICT = "unverified_strict"
+EXCLUDED_FALLBACK_DETECTED = "fallback_detected"
 EXCLUDED_COST_MISSING = "cost_missing"
 EXCLUDED_QUALITY_MISSING = "quality_missing"
 
@@ -61,7 +73,11 @@ _PARETO_COLUMNS = (
     "tis_trunc_rate",
     "cost_vs_native",
     "quality_vs_native",
+    "pareto_eligible",
     "pareto_optimal",
+    "status",
+    "flags",
+    "failure_reason",
     "excluded_reason",
 )
 
@@ -80,8 +96,16 @@ class ParetoRow(SerializableModel):
     quality_value: Optional[float]
     cost_vs_native: Optional[float] = None
     quality_vs_native: Optional[float] = None
+    pareto_eligible: bool = True
     pareto_optimal: Optional[bool] = None
     excluded_reason: Optional[str] = None
+    invalid_metrics: bool = False
+    selection_match: Optional[bool] = None
+    readback_valid: Optional[bool] = None
+    unverified_strict: bool = False
+    fallback_detected: bool = False
+    failure_reason: Optional[str] = None
+    status: str = ""
     mismatch_rate: Optional[float] = None
     logp_abs_p99: Optional[float] = None
     clip_rate: Optional[float] = None
@@ -90,6 +114,10 @@ class ParetoRow(SerializableModel):
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "present", bool(self.present))
+        object.__setattr__(self, "pareto_eligible", bool(self.pareto_eligible))
+        object.__setattr__(self, "invalid_metrics", bool(self.invalid_metrics))
+        object.__setattr__(self, "unverified_strict", bool(self.unverified_strict))
+        object.__setattr__(self, "fallback_detected", bool(self.fallback_detected))
 
 
 @dataclass(frozen=True)
@@ -135,14 +163,7 @@ def build_pareto_report(
     for matrix_row in report.rows:
         rollout_ms, training_ms, total_ms = _extract_cost(matrix_row.cost)
         quality_value = _clean_non_negative_number(getattr(matrix_row, quality_metric, None))
-        if not matrix_row.present:
-            excluded_reason: Optional[str] = EXCLUDED_ROW_MISSING
-        elif total_ms is None:
-            excluded_reason = EXCLUDED_COST_MISSING
-        elif quality_value is None:
-            excluded_reason = EXCLUDED_QUALITY_MISSING
-        else:
-            excluded_reason = None
+        exclusion_reasons = _exclusion_reasons(matrix_row, total_ms, quality_value)
         rows.append(
             ParetoRow(
                 case_id=matrix_row.case_id,
@@ -155,7 +176,15 @@ def build_pareto_report(
                 quality_value=quality_value,
                 cost_vs_native=_ratio(total_ms, native_cost_total),
                 quality_vs_native=_ratio(quality_value, native_quality),
-                excluded_reason=excluded_reason,
+                pareto_eligible=not exclusion_reasons,
+                excluded_reason=",".join(exclusion_reasons) if exclusion_reasons else None,
+                invalid_metrics=bool(matrix_row.invalid_metrics),
+                selection_match=matrix_row.selection_match,
+                readback_valid=matrix_row.readback_valid,
+                unverified_strict=bool(matrix_row.unverified_strict),
+                fallback_detected=bool(matrix_row.fallback_detected),
+                failure_reason=matrix_row.failure_reason,
+                status=str(matrix_row.status),
                 mismatch_rate=_clean_non_negative_number(matrix_row.mismatch_rate),
                 logp_abs_p99=_clean_non_negative_number(matrix_row.logp_abs_p99),
                 clip_rate=_clean_non_negative_number(matrix_row.clip_rate),
@@ -165,7 +194,7 @@ def build_pareto_report(
 
     participants: dict[int, tuple[float, float]] = {}
     for index, row in enumerate(rows):
-        if row.present and row.cost_total_ms is not None and row.quality_value is not None:
+        if row.pareto_eligible and row.cost_total_ms is not None and row.quality_value is not None:
             participants[index] = (row.cost_total_ms, row.quality_value)
     optimal = {
         index
@@ -218,6 +247,36 @@ def write_pareto_report(report: ParetoReport, output_dir: str | Path) -> dict[st
     return {"json": json_path, "markdown": markdown_path}
 
 
+def _exclusion_reasons(
+    matrix_row: CaseReportRow,
+    total_ms: Optional[float],
+    quality_value: Optional[float],
+) -> tuple[str, ...]:
+    """Return deterministic reasons why a matrix row may not enter the frontier."""
+    if not matrix_row.present:
+        return (EXCLUDED_ROW_MISSING,)
+    reasons: list[str] = []
+    if matrix_row.invalid_metrics:
+        reasons.append(EXCLUDED_INVALID_METRICS)
+    if matrix_row.status not in VALID_COMPARISON_STATUSES:
+        reasons.append(EXCLUDED_FAILED_STATUS)
+    if matrix_row.failure_reason:
+        reasons.append(EXCLUDED_FAILURE_REASON)
+    if matrix_row.selection_match is False:
+        reasons.append(EXCLUDED_SELECTION_MISMATCH)
+    if matrix_row.readback_valid is False:
+        reasons.append(EXCLUDED_READBACK_INVALID)
+    if matrix_row.unverified_strict:
+        reasons.append(EXCLUDED_UNVERIFIED_STRICT)
+    if matrix_row.fallback_detected:
+        reasons.append(EXCLUDED_FALLBACK_DETECTED)
+    if total_ms is None:
+        reasons.append(EXCLUDED_COST_MISSING)
+    elif quality_value is None:
+        reasons.append(EXCLUDED_QUALITY_MISSING)
+    return tuple(reasons)
+
+
 def _is_dominated(
     index: int,
     cost: float,
@@ -252,9 +311,34 @@ def _pareto_row_line(row: ParetoRow) -> str:
         f" | {_format_float(row.tis_trunc_rate)}"
         f" | {_format_float(row.cost_vs_native)}"
         f" | {_format_float(row.quality_vs_native)}"
+        f" | {_format_bool(row.pareto_eligible)}"
         f" | {_format_optional_bool(row.pareto_optimal)}"
+        f" | {_format_optional_text(row.status or None)}"
+        f" | {_format_validity_flags(row)}"
+        f" | {_format_optional_text(row.failure_reason)}"
         f" | {_format_optional_text(row.excluded_reason)} |"
     )
+
+
+def _format_validity_flags(row: ParetoRow) -> str:
+    if not row.present:
+        return "[MISSING]"
+    tags: list[str] = []
+    if row.invalid_metrics:
+        tags.append("[INVALID-METRICS]")
+    if row.unverified_strict:
+        tags.append("[UNVERIFIED-STRICT]")
+    if row.readback_valid is False:
+        tags.append("[READBACK-INVALID]")
+    if row.selection_match is False:
+        tags.append("[SELECTION-MISMATCH]")
+    if row.fallback_detected:
+        tags.append("[FALLBACK]")
+    if row.status not in VALID_COMPARISON_STATUSES:
+        tags.append("[FAILED-STATUS]")
+    if row.failure_reason:
+        tags.append("[FAILURE]")
+    return " ".join(tags) if tags else "-"
 
 
 def _format_bool(value: bool) -> str:

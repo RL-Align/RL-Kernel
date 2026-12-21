@@ -476,9 +476,16 @@ cost-quality view from the sealed `AblationReport` (no timestamps, hostnames, or
 model re-execution), writing `pareto_report.json` and `pareto_report.md`
 (schema `ablation.pareto.v1`):
 
-- Every matrix row is kept in matrix order; rows lacking usable evidence keep an
-  honest `excluded_reason` (`row_missing`, `cost_missing`, or
-  `quality_missing`) with `pareto_optimal=None` instead of being dropped.
+- Every matrix row is kept in matrix order; rows lacking usable evidence or
+  failing validity/provenance checks keep an honest `excluded_reason` and
+  `pareto_eligible=False` with `pareto_optimal=None` instead of being dropped.
+  Exclusion reasons are `row_missing`, `invalid_metrics`, `failed_status`,
+  `failure_reason`, `selection_mismatch`, `readback_invalid`,
+  `unverified_strict`, `fallback_detected`, `cost_missing`, and
+  `quality_missing` (comma-joined when several apply). `ParetoRow` carries the
+  corresponding `CaseReportRow` fields (`invalid_metrics`, `selection_match`,
+  `readback_valid`, `unverified_strict`, `fallback_detected`, `failure_reason`,
+  `status`) for auditability.
 - Cost is `total_ms = rollout_ms + training_ms` (requiring both finite
   non-negative numbers). Quality values must be finite and non-negative; a
   negative quality value is treated as missing (`quality_missing`, excluded
@@ -486,11 +493,13 @@ model re-execution), writing `pareto_report.json` and `pareto_report.md`
   `--quality-metric` from `QUALITY_METRICS = ("mismatch_rate", "logp_abs_p99",
   "clip_rate", "tis_trunc_rate")`, defaulting to
   `DEFAULT_QUALITY_METRIC = "mismatch_rate"`.
-- A participating row (present with cost and finite non-negative quality) is
-  Pareto-optimal when no other participant weakly beats it on both minimized
-  axes with at least one strict improvement; exact ties are both optimal.
-  `cost_vs_native` and `quality_vs_native` are ratios to the `native` row when
-  that reference exists and is positive, otherwise `None`.
+- A participating row (present, valid/verified provenance, with cost and finite
+  non-negative quality) is Pareto-optimal when no other participant weakly
+  beats it on both minimized axes with at least one strict improvement; exact
+  ties are both optimal. Invalid/unverified rows are excluded before dominance
+  and cannot dominate valid rows. `cost_vs_native` and `quality_vs_native` are
+  ratios to the `native` row when that reference exists and is positive,
+  otherwise `None`.
 - `build_pareto_report`, `render_pareto_markdown`, and `write_pareto_report`
   are re-exported from `rl_engine.validation.ablation`.
 
@@ -549,8 +558,8 @@ Notes on CLI behavior:
   `pareto_report.json` + `pareto_report.md` when `--output-dir` is supplied.
   `--quality-metric` accepts `QUALITY_METRICS` (`mismatch_rate`,
   `logp_abs_p99`, `clip_rate`, `tis_trunc_rate`; default `mismatch_rate`). It
-  exits `1` when zero rows participate (no row with a present attempt, sealed
-  cost, and finite quality), and `0` otherwise.
+  exits `1` when zero rows participate (no row with a present attempt,
+  valid/verified provenance, sealed cost, and finite quality), and `0` otherwise.
 - `--no-g5` with `--granularity unit` is rejected; `--score-dtype` accepts only
   `float32`, `bfloat16`, and `float16`.
 - `reproducibility`, `pareto`, and `smoke` exit non-zero on failure so they can

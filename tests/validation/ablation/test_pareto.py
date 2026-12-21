@@ -32,6 +32,7 @@ def _row(
     category: str,
     *,
     present: bool = True,
+    status: Optional[str] = None,
     cost: Optional[Mapping[str, Any]] = None,
     **metrics: Any,
 ) -> CaseReportRow:
@@ -40,7 +41,7 @@ def _row(
         category=category,
         units={},
         present=present,
-        status="pass" if present else "missing",
+        status=status if status is not None else ("pass" if present else "missing"),
         attempt_id="attempt-1" if present else "",
         active_token_count=4 if present else 0,
         mismatch_count=0,
@@ -375,6 +376,113 @@ def test_excluded_rows_are_kept_and_marked_honestly():
     assert by_id["native"].pareto_optimal is True
 
 
+@pytest.mark.parametrize(
+    ("row_kwargs", "field_name", "field_value", "expected_reason"),
+    [
+        ({"invalid_metrics": True}, "invalid_metrics", True, "invalid_metrics"),
+        ({"selection_match": False}, "selection_match", False, "selection_mismatch"),
+        ({"readback_valid": False}, "readback_valid", False, "readback_invalid"),
+        ({"unverified_strict": True}, "unverified_strict", True, "unverified_strict"),
+        ({"fallback_detected": True}, "fallback_detected", True, "fallback_detected"),
+        ({"status": "invalid_identity"}, "status", "invalid_identity", "failed_status"),
+        (
+            {"failure_reason": "zero active tokens"},
+            "failure_reason",
+            "zero active tokens",
+            "failure_reason",
+        ),
+    ],
+)
+def test_invalid_or_unverified_rows_are_excluded_and_cannot_dominate(
+    row_kwargs, field_name, field_value, expected_reason
+):
+    rows = (
+        _row(
+            "valid-slow",
+            "single-group",
+            cost={"rollout_ms": 10.0, "training_ms": 10.0},
+            mismatch_rate=0.2,
+        ),
+        _row(
+            "invalid-cheap",
+            "single-group",
+            cost={"rollout_ms": 1.0, "training_ms": 1.0},
+            mismatch_rate=0.0,
+            **row_kwargs,
+        ),
+    )
+    pareto = build_pareto_report(_source(rows))
+    by_id = _by_id(pareto)
+
+    invalid = by_id["invalid-cheap"]
+    assert invalid.pareto_eligible is False
+    assert invalid.pareto_optimal is None
+    assert invalid.excluded_reason == expected_reason
+    assert getattr(invalid, field_name) == field_value
+    # The invalid row keeps its artificially attractive metrics in the table,
+    # but it is excluded from dominance so the valid row stays on the frontier.
+    assert invalid.cost_total_ms == pytest.approx(2.0)
+    assert invalid.quality_value == pytest.approx(0.0)
+
+    valid = by_id["valid-slow"]
+    assert valid.pareto_eligible is True
+    assert valid.pareto_optimal is True
+    assert valid.excluded_reason is None
+
+
+def test_multiple_exclusion_reasons_are_recorded_deterministically():
+    rows = (
+        _row(
+            "multi-invalid",
+            "single-group",
+            cost={"rollout_ms": 1.0, "training_ms": 1.0},
+            mismatch_rate=0.0,
+            invalid_metrics=True,
+            selection_match=False,
+            readback_valid=False,
+            unverified_strict=True,
+            fallback_detected=True,
+            failure_reason="zero active tokens",
+        ),
+        _row(
+            "valid-slow",
+            "single-group",
+            cost={"rollout_ms": 10.0, "training_ms": 10.0},
+            mismatch_rate=0.2,
+        ),
+    )
+    pareto = build_pareto_report(_source(rows))
+    invalid, valid = pareto.rows
+
+    assert invalid.pareto_eligible is False
+    assert invalid.pareto_optimal is None
+    assert invalid.excluded_reason == (
+        "invalid_metrics,failure_reason,selection_mismatch,"
+        "readback_invalid,unverified_strict,fallback_detected"
+    )
+    assert valid.pareto_eligible is True
+    assert valid.pareto_optimal is True
+    assert valid.excluded_reason is None
+
+
+def test_failed_comparison_status_remains_a_valid_measurement():
+    rows = (
+        _row(
+            "mismatched",
+            "single-group",
+            status="fail",
+            cost={"rollout_ms": 10.0, "training_ms": 10.0},
+            mismatch_rate=0.5,
+        ),
+    )
+    row = build_pareto_report(_source(rows)).rows[0]
+
+    assert row.status == "fail"
+    assert row.pareto_eligible is True
+    assert row.pareto_optimal is True
+    assert row.excluded_reason is None
+
+
 @pytest.mark.parametrize("quality_metric", QUALITY_METRICS)
 def test_all_quality_metrics_select_the_matching_column(quality_metric):
     rows = (
@@ -442,7 +550,10 @@ def test_render_markdown_is_byte_deterministic():
     assert f"Schema: `{PARETO_REPORT_SCHEMA_VERSION}`" in first
     assert "`mismatch_rate`" in first
     assert "`total_ms`" in first
+    assert "| pareto_eligible |" in first
     assert "| pareto_optimal |" in first
+    assert "| status |" in first
+    assert "| flags |" in first
     assert " - " in first
     assert first.endswith("\n")
     assert "\r" not in first
@@ -464,12 +575,18 @@ def test_markdown_escapes_cells_and_marks_missing_values():
     assert "pipe|case" not in markdown
     assert "bad id" in markdown
     assert "bad\nid" not in markdown
+    header = next(line for line in markdown.splitlines() if line.startswith("| case_id |"))
+    columns = [cell.strip() for cell in header.strip("|").split("|")]
     absent_line = next(line for line in markdown.splitlines() if line.startswith("| bad id |"))
-    cells = [cell.strip() for cell in absent_line.split("|")]
-    assert cells[1] == "bad id"
-    assert cells[3] == "no"
-    assert cells.count("-") == 11
-    assert cells[-2] == "row_missing"
+    cells = dict(zip(columns, [cell.strip() for cell in absent_line.strip("|").split("|")]))
+    assert cells["case_id"] == "bad id"
+    assert cells["present"] == "no"
+    assert cells["pareto_eligible"] == "no"
+    assert cells["pareto_optimal"] == "-"
+    assert cells["status"] == "missing"
+    assert cells["flags"] == "[MISSING]"
+    assert cells["failure_reason"] == "-"
+    assert cells["excluded_reason"] == "row_missing"
 
 
 def test_write_pareto_report_outputs_json_and_markdown(tmp_path):
@@ -494,11 +611,88 @@ def test_write_pareto_report_outputs_json_and_markdown(tmp_path):
         "absent",
     ]
     assert payload["rows"][0]["cost_total_ms"] == pytest.approx(10.0)
+    assert payload["rows"][0]["pareto_eligible"] is True
+    assert payload["rows"][0]["invalid_metrics"] is False
+    assert payload["rows"][0]["selection_match"] is None
+    assert payload["rows"][0]["readback_valid"] is None
+    assert payload["rows"][0]["unverified_strict"] is False
+    assert payload["rows"][0]["fallback_detected"] is False
+    assert payload["rows"][0]["failure_reason"] is None
+    assert payload["rows"][0]["status"] == "pass"
     assert payload["rows"][2]["pareto_optimal"] is True
     assert payload["rows"][4]["pareto_optimal"] is False
+    assert payload["rows"][5]["pareto_eligible"] is False
     assert payload["rows"][5]["pareto_optimal"] is None
     assert payload["rows"][5]["excluded_reason"] == "row_missing"
 
     repeat = write_pareto_report(pareto, tmp_path / "out-again")
     assert repeat["json"].read_bytes() == paths["json"].read_bytes()
     assert repeat["markdown"].read_bytes() == paths["markdown"].read_bytes()
+
+
+def test_invalid_rows_are_rendered_and_serialized_with_flags(tmp_path):
+    rows = (
+        _row(
+            "valid-slow",
+            "single-group",
+            cost={"rollout_ms": 10.0, "training_ms": 10.0},
+            mismatch_rate=0.2,
+        ),
+        _row(
+            "invalid-cheap",
+            "single-group",
+            cost={"rollout_ms": 1.0, "training_ms": 1.0},
+            mismatch_rate=0.0,
+            invalid_metrics=True,
+            selection_match=False,
+            readback_valid=False,
+            unverified_strict=True,
+            fallback_detected=True,
+            failure_reason="zero active tokens",
+        ),
+    )
+    pareto = build_pareto_report(_source(rows))
+    paths = write_pareto_report(pareto, tmp_path / "out")
+    payload = json.loads(paths["json"].read_text(encoding="utf-8"))
+    invalid_payload = payload["rows"][1]
+
+    assert invalid_payload["case_id"] == "invalid-cheap"
+    assert invalid_payload["pareto_eligible"] is False
+    assert invalid_payload["pareto_optimal"] is None
+    assert invalid_payload["excluded_reason"] == (
+        "invalid_metrics,failure_reason,selection_mismatch,"
+        "readback_invalid,unverified_strict,fallback_detected"
+    )
+    assert invalid_payload["invalid_metrics"] is True
+    assert invalid_payload["selection_match"] is False
+    assert invalid_payload["readback_valid"] is False
+    assert invalid_payload["unverified_strict"] is True
+    assert invalid_payload["fallback_detected"] is True
+    assert invalid_payload["failure_reason"] == "zero active tokens"
+    assert invalid_payload["status"] == "pass"
+    assert payload["rows"][0]["pareto_optimal"] is True
+
+    markdown = paths["markdown"].read_text(encoding="utf-8")
+    header = next(line for line in markdown.splitlines() if line.startswith("| case_id |"))
+    columns = [cell.strip() for cell in header.strip("|").split("|")]
+    invalid_line = next(
+        line for line in markdown.splitlines() if line.startswith("| invalid-cheap |")
+    )
+    cells = dict(zip(columns, [cell.strip() for cell in invalid_line.strip("|").split("|")]))
+    assert cells["pareto_eligible"] == "no"
+    assert cells["pareto_optimal"] == "-"
+    assert cells["status"] == "pass"
+    assert cells["failure_reason"] == "zero active tokens"
+    assert cells["excluded_reason"] == (
+        "invalid_metrics,failure_reason,selection_mismatch,"
+        "readback_invalid,unverified_strict,fallback_detected"
+    )
+    for tag in (
+        "[INVALID-METRICS]",
+        "[UNVERIFIED-STRICT]",
+        "[READBACK-INVALID]",
+        "[SELECTION-MISMATCH]",
+        "[FALLBACK]",
+        "[FAILURE]",
+    ):
+        assert tag in cells["flags"]

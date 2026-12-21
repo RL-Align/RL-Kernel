@@ -1076,7 +1076,15 @@ def test_cli_all_six_subcommands(tmp_path, monkeypatch, capsys):
     assert pareto_payload["quality_metric"] == DEFAULT_QUALITY_METRIC
     pareto_rows = pareto_payload["rows"]
     assert [row["case_id"] for row in pareto_rows] == ["native", "strict"]
-    assert all(row["excluded_reason"] is None for row in pareto_rows)
+    assert pareto_rows[0]["excluded_reason"] is None
+    assert pareto_rows[0]["pareto_eligible"] is True
+    assert pareto_rows[0]["pareto_optimal"] is True
+    # The reference engine emits no strict readback evidence, so the strict row
+    # is unverified and must be excluded from the frontier while staying visible.
+    assert pareto_rows[1]["unverified_strict"] is True
+    assert pareto_rows[1]["pareto_eligible"] is False
+    assert pareto_rows[1]["pareto_optimal"] is None
+    assert pareto_rows[1]["excluded_reason"] == "unverified_strict"
     assert any(row["pareto_optimal"] is True for row in pareto_rows)
     assert "| case_id | category | present |" in pareto_markdown_path.read_text(encoding="utf-8")
 
@@ -1225,8 +1233,17 @@ def test_cli_all_six_subcommands(tmp_path, monkeypatch, capsys):
     assert matrix_pareto_json["schema_version"] == PARETO_REPORT_SCHEMA_VERSION
     assert matrix_pareto_json["experiment_id"] == "cli-matrix-exp"
     assert len(matrix_pareto_json["rows"]) == 10
-    assert all(row["excluded_reason"] is None for row in matrix_pareto_json["rows"])
-    assert any(row["pareto_optimal"] is True for row in matrix_pareto_json["rows"])
+    matrix_pareto_rows = matrix_pareto_json["rows"]
+    assert matrix_pareto_rows[0]["case_id"] == "native"
+    assert matrix_pareto_rows[0]["pareto_eligible"] is True
+    assert matrix_pareto_rows[0]["excluded_reason"] is None
+    assert matrix_pareto_rows[0]["pareto_optimal"] is True
+    for row in matrix_pareto_rows[1:]:
+        assert row["unverified_strict"] is True
+        assert row["pareto_eligible"] is False
+        assert row["pareto_optimal"] is None
+        assert row["excluded_reason"] == "unverified_strict"
+    assert any(row["pareto_optimal"] is True for row in matrix_pareto_rows)
     assert (matrix_pareto_out_dir / PARETO_REPORT_MARKDOWN_FILENAME).is_file()
 
     for extra_flags in (
