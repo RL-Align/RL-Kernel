@@ -214,6 +214,8 @@ def qualify_packed(cp, weights):
 
 
 def evaluate(args):
+    from rl_engine import _C
+
     rank = dist.get_rank()
     world = dist.get_world_size()
     torch.manual_seed(434)
@@ -237,11 +239,13 @@ def evaluate(args):
         "local_world_size": int(os.environ["LOCAL_WORLD_SIZE"]),
         "seed": 434,
         "input_dtype": "bfloat16",
+        "extension_sha256": hashlib.sha256(Path(_C.__file__).read_bytes()).hexdigest(),
         "source_sha256": {
             str(p): hashlib.sha256(p.read_bytes()).hexdigest()
             for p in [
                 Path(f)
                 for f in (
+                    "csrc/cuda/gemm/det_gemm_kernel.cu",
                     "rl_engine/contracts/operators/mamba2.py",
                     "rl_engine/contracts/operators/mamba2_cp.py",
                     "rl_engine/contracts/operators/nope_gqa.py",
