@@ -51,6 +51,8 @@ class Report:
         return equal
 
     def close(self, name: str, ours: torch.Tensor, ref: torch.Tensor, tol: float, **extra) -> bool:
+        if ours.shape != ref.shape:
+            return self.flag(name, False, shapes=[list(ours.shape), list(ref.shape)], **extra)
         err = float(
             (ours.double() - ref.double()).abs().max() / ref.double().abs().max().clamp_min(1e-30)
         )
@@ -69,7 +71,7 @@ class Report:
         return ok
 
     def write(self, path: str | None, **meta) -> bool:
-        passed = all(c["pass"] for c in self.checks)
+        passed = bool(self.checks) and all(c["pass"] for c in self.checks)
         dev = torch.cuda.get_device_properties(0)
         out = {
             "row": self.row,
