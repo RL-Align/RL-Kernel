@@ -73,4 +73,4 @@ def gated_delta_rule_fp64_autograd(
             outs.append((S * q[:, None, :]).sum(-1))
         bank[slots[seq]] = S
     out = torch.stack(outs) if outs else qkv.new_zeros((0, hv, vd))
-    return out, torch.stack(bank)
+    return out, torch.stack(bank) if bank else state

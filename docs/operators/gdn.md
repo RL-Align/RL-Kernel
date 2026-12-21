@@ -200,9 +200,10 @@ one chain. Kernels: `backends/shared/triton/linear_attn/gated_delta_rule_backwar
   whole call, so splitting a call re-associates them (equal to FP32 round-off,
   not bit for bit).
 - **Cost:** during the backward, about `2 * (V/32) * T * HV * K * 4` bytes of
-  Q/K partials, plus the checkpoints and a strip of `min(checkpoint_interval,
-  longest sequence)` states per program; the extra state-only pass costs about
-  one forward. It is a correctness baseline: the backward walks every token of
+  Q/K partials, plus the checkpoints and the replay strips (`min(checkpoint_interval,
+  longest sequence)` states per program, held for as many sequences at a time as
+  fit in 2 GiB; larger batches run in groups of sequences that reuse the buffer
+  and give the same bits); the extra state-only pass costs about one forward. It is a correctness baseline: the backward walks every token of
   a sequence serially, like the forward.
 
 Reference: a per-token FP64 PyTorch recurrence differentiated by autograd

@@ -656,3 +656,61 @@ def test_layout_of_the_incoming_gradients_does_not_change_a_bit():
         got = torch.autograd.grad(outputs, leaves, grad_outputs=views, retain_graph=True)
         for name, g, w in zip(NAMES, got, want, strict=True):
             assert torch.equal(_bits(g), _bits(w)), (moved, name)
+
+
+def test_replay_scratch_is_bounded_and_the_grouping_does_not_change_a_bit(monkeypatch):
+    from rl_engine.backends.shared.triton.linear_attn import gated_delta_rule_backward as bwd
+
+    # 2,048 sequences of 32+ tokens at the Qwen3.6 geometry: 128 GiB if held at once.
+    group = bwd.replay_sequences_per_launch(2048, 32, 4, 32, 32, 128)
+    assert 1 <= group < 2048
+    assert group * 4 * 32 * 32 * 32 * 128 * 4 <= bwd.REPLAY_BUDGET_BYTES
+
+    contract, args, weights = _case([40, 3, 17, 1, 33])
+    want, _, _ = _kernel_grads(contract, args, weights, 8)
+    for budget in (1, 2 << 20):  # one sequence per launch, then two or three
+        monkeypatch.setattr(bwd, "REPLAY_BUDGET_BYTES", budget)
+        got, _, _ = _kernel_grads(contract, args, weights, 8)
+        for name, g, w in zip(NAMES, got, want, strict=True):
+            assert torch.equal(_bits(g), _bits(w)), (budget, name)
+
+
+@pytest.mark.parametrize("kind", ["offset", "padded"])
+@pytest.mark.parametrize("moved", [1, 2, 3, 4], ids=["a", "b", "A_log", "dt_bias"])
+def test_gate_operand_layout_does_not_change_a_bit(moved, kind):
+    contract, args, weights = _case([11, 0, 6])
+    if kind == "padded" and args[moved].ndim != 2:
+        pytest.skip("a vector has no row stride")
+    want, out_want, bank_want = _kernel_grads(contract, args, weights, 4)
+    leaves = _leaves(args)
+    if kind == "offset":
+        base = F.pad(args[moved].flatten(), (1, 0)).requires_grad_(True)
+        view = base[1:].view(args[moved].shape)
+        back = lambda g: g[1:].view(args[moved].shape)  # noqa: E731
+    else:
+        base = F.pad(args[moved], (0, 9)).requires_grad_(True)
+        view = base[:, : args[moved].shape[1]]
+        back = lambda g: g[:, : args[moved].shape[1]]  # noqa: E731
+    leaves[moved], views = base, list(leaves)
+    views[moved] = view
+    out, bank = gated_delta_rule_recurrent(
+        *views, *args[6:], contract=contract, checkpoint_interval=4
+    )
+    loss = (out.double() * weights[0].double()).sum()
+    loss = loss + (bank.double() * weights[1].double()).sum()
+    got = [back(g) if i == moved else g for i, g in enumerate(torch.autograd.grad(loss, leaves))]
+    assert torch.equal(_bits(out), _bits(out_want))
+    assert torch.equal(_bits(bank), _bits(bank_want))
+    for name, g, w in zip(NAMES, got, want, strict=True):
+        assert torch.equal(_bits(g), _bits(w)), name
+
+
+def test_fp64_oracle_accepts_an_empty_state_bank():
+    contract, args, _ = _case([3], geom=SMALL)
+    empty = args[5][:0]
+    slots = torch.zeros(0, dtype=torch.int64)
+    out, bank = gated_delta_rule_fp64_autograd(
+        args[0][:0], args[1][:0], args[2][:0], args[3], args[4], empty, slots,
+        torch.tensor([0]), contract=contract,
+    )  # fmt: skip
+    assert out.shape == (0, SMALL[1], SMALL[3]) and bank.shape == empty.shape

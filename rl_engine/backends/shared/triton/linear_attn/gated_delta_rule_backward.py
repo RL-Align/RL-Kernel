@@ -54,8 +54,11 @@ sequences are packed or where the call is split. The parameter gradients
 call re-associates them (equal to FP32 round-off, not bit for bit).
 
 Scratch memory (during the backward only): ``2 * (V/32) * T * HV * K * 4`` bytes of Q/K
-partials, plus one FP32 state per ``C`` tokens per ``(sequence, head)``, plus a strip of
-``C`` states per program. Between forward and backward only the inputs are held.
+partials, plus one FP32 state per ``C`` tokens per ``(sequence, head)``, plus the replay
+strips: ``C`` states per program, for as many sequences at a time as fit in
+``REPLAY_BUDGET_BYTES`` (the programs of a sequence never read another's strip, so the
+sequences are launched in groups that reuse one buffer; the bits do not depend on the
+grouping). Between forward and backward only the inputs are held.
 """
 
 from __future__ import annotations
@@ -76,10 +79,20 @@ NUM_WARPS = 1
 NUM_STAGES = 2
 DEFAULT_CHECKPOINT_INTERVAL = 32
 GATE_BLOCK_T = 128
+#: Upper bound on the replay strips; more sequences than fit are launched in groups.
+REPLAY_BUDGET_BYTES = 2 << 30
 #: Longer than any sequence, and small enough for the kernels' integer arithmetic.
 _MAX_INTERVAL = 2**30
 #: ``n**3`` overflows FP32 near ``n = 7e12``; above this the norm is never cubed.
 _CUBE_SAFE_NORM = 1e12
+
+
+def replay_sequences_per_launch(
+    sequences: int, hv: int, n_v: int, strip_len: int, block_v: int, block_k: int
+) -> int:
+    """Sequences whose replay strips (``n_v * hv`` programs each) fit the budget; at least 1."""
+    per_sequence = n_v * hv * strip_len * block_v * block_k * 4
+    return max(1, min(sequences, REPLAY_BUDGET_BYTES // max(1, per_sequence)))
 
 
 def checkpoint_layout(boundaries: tuple[int, ...], interval: int) -> tuple[list[int], int]:
@@ -265,6 +278,7 @@ def _gated_delta_rule_backward_kernel(
     dbeta_part,
     dstate_in,
     scale,
+    seq0,
     tokens,
     stride_qkv_tok,
     stride_a_tok,
@@ -288,9 +302,9 @@ def _gated_delta_rule_backward_kernel(
 ):
     # (sequence, head) on grid x: CUDA caps y at 65,535 (2,048 sequences x 32 heads).
     i_nh, i_v = tl.program_id(0), tl.program_id(1)
-    i_n, i_hv = i_nh // HV, i_nh % HV
+    i_n, i_hv = seq0 + i_nh // HV, i_nh % HV  # ``seq0``: first sequence of this launch
     i_h = i_hv // (HV // H)
-    prog = i_nh * NV + i_v
+    prog = i_nh * NV + i_v  # the strip index is local to the launch
 
     o_k = tl.arange(0, BK)
     o_v = i_v * BV + tl.arange(0, BV)
@@ -644,55 +658,58 @@ def launch_gated_delta_rule_backward(
         dq_part = torch.empty((n_v, tokens, hv, k_dim), device=device, dtype=torch.float32)
         dk_part = torch.empty_like(dq_part)
         strip_len = max(1, min(checkpoint_interval, max_seq_len))
+        group = replay_sequences_per_launch(sequences, hv, n_v, strip_len, block_v, block_k)
         replay = torch.empty(
-            (n_v * sequences * hv, strip_len, block_v, block_k),
+            (n_v * group * hv, strip_len, block_v, block_k),
             device=device,
             dtype=torch.float32,
         )
         dstate_c = dstate_new.contiguous()
-        _gated_delta_rule_backward_kernel[(sequences * hv, n_v)](
-            mixed_qkv,
-            a,
-            b,
-            A_log,
-            dt_bias,
-            dout,
-            dstate_c,
-            ckpt,
-            replay,
-            cu_seqlens_device,
-            indices,
-            ckpt_start,
-            dqkv,
-            dq_part,
-            dk_part,
-            dg_part,
-            dbeta_part,
-            dstate,
-            float(scale),
-            tokens,
-            mixed_qkv.stride(0),
-            a.stride(0),
-            b.stride(0),
-            dstate.stride(0),
-            dqkv.stride(0),
-            H=num_k_heads,
-            HV=hv,
-            K=k_dim,
-            V=v_dim,
-            BK=block_k,
-            BV=block_v,
-            NV=n_v,
-            C=checkpoint_interval,
-            SL=strip_len,
-            USE_QK_L2NORM=bool(use_qk_l2norm),
-            ROUND_STATE=state_dtype != torch.float32,
-            ROUND_DTYPE=_TL_DTYPES[state_dtype],
-            SOFTPLUS_THRESHOLD=SOFTPLUS_THRESHOLD,
-            EPS=L2NORM_EPS,
-            num_warps=NUM_WARPS,
-            num_stages=NUM_STAGES,
-        )
+        for seq0 in range(0, sequences, group):
+            _gated_delta_rule_backward_kernel[(min(group, sequences - seq0) * hv, n_v)](
+                mixed_qkv,
+                a,
+                b,
+                A_log,
+                dt_bias,
+                dout,
+                dstate_c,
+                ckpt,
+                replay,
+                cu_seqlens_device,
+                indices,
+                ckpt_start,
+                dqkv,
+                dq_part,
+                dk_part,
+                dg_part,
+                dbeta_part,
+                dstate,
+                float(scale),
+                seq0,
+                tokens,
+                mixed_qkv.stride(0),
+                a.stride(0),
+                b.stride(0),
+                dstate.stride(0),
+                dqkv.stride(0),
+                H=num_k_heads,
+                HV=hv,
+                K=k_dim,
+                V=v_dim,
+                BK=block_k,
+                BV=block_v,
+                NV=n_v,
+                C=checkpoint_interval,
+                SL=strip_len,
+                USE_QK_L2NORM=bool(use_qk_l2norm),
+                ROUND_STATE=state_dtype != torch.float32,
+                ROUND_DTYPE=_TL_DTYPES[state_dtype],
+                SOFTPLUS_THRESHOLD=SOFTPLUS_THRESHOLD,
+                EPS=L2NORM_EPS,
+                num_warps=NUM_WARPS,
+                num_stages=NUM_STAGES,
+            )
         _qk_reduce_kernel[(tokens, num_k_heads)](
             mixed_qkv,
             dq_part,
