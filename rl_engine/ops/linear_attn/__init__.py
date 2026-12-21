@@ -77,7 +77,10 @@ def _dense_aligned(t: torch.Tensor) -> torch.Tensor:
     move the last bit and part the recurrence forward from its replay.
     """
     t = t.contiguous()
-    return t.clone() if t.data_ptr() % 16 else t
+    # A one-row tensor is "contiguous" with any first stride, so check that stride too.
+    if t.numel() and (t.data_ptr() % 16 or t.stride(0) != t[0].numel()):
+        t = t.clone(memory_format=torch.contiguous_format)
+    return t
 
 
 def _boundaries(cu_seqlens: torch.Tensor, tokens: int) -> tuple[int, ...]:

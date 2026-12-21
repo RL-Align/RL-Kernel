@@ -611,3 +611,48 @@ def test_backward_with_strided_slot_indices_equals_dense_indices():
     got, _, _ = _kernel_grads(contract, [*args[:6], strided, args[7]], weights)
     for name, g, w in zip(NAMES, got, want, strict=True):
         assert torch.equal(_bits(g), _bits(w)), name
+
+
+def _offset(t):
+    """The same values behind a pointer 4 bytes off 16-byte alignment."""
+    return F.pad(t.flatten(), (1, 0))[1:].view(t.shape)
+
+
+def _padded_row(t):
+    """A one-row tensor whose first stride is not its row size (still ``is_contiguous``)."""
+    row = t[0].numel()
+    base = F.pad(t.flatten(), (0, 9))
+    return torch.as_strided(base, t.shape, (row + 9, *t.stride()[1:]))
+
+
+def test_one_row_padded_views_do_not_change_a_bit():
+    """One token, one slot: ``contiguous()`` keeps such a stride, the kernels must not see it."""
+    contract, args, weights = _case([1], blocks=1)
+    want, out_want, bank_want = _kernel_grads(contract, args, weights)
+    for moved in (0, 5):  # mixed_qkv, state
+        leaves = _leaves(args)
+        views = list(leaves)
+        views[moved] = _padded_row(leaves[moved])
+        assert views[moved].stride(0) != views[moved][0].numel()
+        out, bank = gated_delta_rule_recurrent(*views, *args[6:], contract=contract)
+        loss = (out.double() * weights[0].double()).sum()
+        loss = loss + (bank.double() * weights[1].double()).sum()
+        got = torch.autograd.grad(loss, leaves)
+        assert torch.equal(_bits(out), _bits(out_want)), moved
+        assert torch.equal(_bits(bank), _bits(bank_want)), moved
+        for name, g, w in zip(NAMES, got, want, strict=True):
+            assert torch.equal(_bits(g.contiguous()), _bits(w)), (moved, name)
+
+
+def test_layout_of_the_incoming_gradients_does_not_change_a_bit():
+    contract, args, weights = _case([11, 0, 6])
+    leaves = _leaves(args)
+    outputs = gated_delta_rule_recurrent(*leaves, *args[6:], contract=contract)
+    grads = [w.to(o.dtype) for w, o in zip(weights, outputs, strict=True)]
+    want = torch.autograd.grad(outputs, leaves, grad_outputs=grads, retain_graph=True)
+    for moved in (0, 1):  # dout, dstate
+        views = list(grads)
+        views[moved] = _offset(grads[moved])
+        got = torch.autograd.grad(outputs, leaves, grad_outputs=views, retain_graph=True)
+        for name, g, w in zip(NAMES, got, want, strict=True):
+            assert torch.equal(_bits(g), _bits(w)), (moved, name)
