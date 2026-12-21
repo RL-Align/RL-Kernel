@@ -116,14 +116,24 @@ request so no prefix can include another request.
 
 ## Reproduction
 
-Build the SM90 extension including the deterministic GEMM, router,
-RMSNorm and logprob kernels. Use the deterministic FA4 implementation
-and an environment with the in-tree Triton SSD kernels. Run from the
-integrated repository root.
+Rebuild `rl_engine._C` for SM90a after integrating the three changes.
+Enable `KERNEL_ALIGN_FORCE_SM90=1` and `KERNEL_ALIGN_DET_GEMM_SM90=1`
+for the build. Use deterministic FA4, the Triton SSD and router kernels,
+CUDA RMSNorm and SM90 selected-token logprob. Run from the integrated
+repository root with one GPU per process.
+
+In the output head, the input gradient contracts over the full vocabulary
+(`K=131072`). This exceeds the tiled GEMM tree's capacity. The CUDA scalar
+kernel now walks the midpoint tree iteratively, preserving FP32 leaves of
+up to 32 terms and BF16 rounding at every addition between children.
+An older binary can overflow the device call stack here. The error may
+surface in a later kernel or at synchronization. Check the installed
+extension in a fresh process before launching NCCL.
 
 ```bash
-python -m pytest -q tests/distributed/test_nemotron3_cp_invariance.py
 export RL_KERNEL_DET_GEMM_BACKEND=sm90
+python -m pytest -q tests/ops/gemm/test_det_gemm.py::test_scalar_tree_handles_vocabulary_width_and_uneven_splits
+python -m pytest -q tests/distributed/test_nemotron3_cp_invariance.py
 torchrun --standalone --nproc-per-node=4 -m pytest -q -s \
   tests/distributed/test_nemotron3_cp_invariance.py::test_multi_rank_nemotron
 torchrun --standalone --nproc-per-node=4 \
