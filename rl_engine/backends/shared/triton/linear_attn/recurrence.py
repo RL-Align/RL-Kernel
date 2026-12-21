@@ -88,6 +88,8 @@ def gdn_recurrence_triton(
     """Return ``(out [T, HV, V], new_state)``; ``out`` is FP32 or the dtype of ``v``."""
     if not _TRITON_AVAILABLE:
         raise RuntimeError("Triton is not available")
+    if not q.is_cuda:
+        raise ValueError("q must be a CUDA tensor")
     cu32, slots64 = validate_recurrence_arguments(q, k, v, g, beta, state, cu_seqlens, slots)
     tokens, heads, dim = q.shape
     hv = v.shape[1]

@@ -458,8 +458,9 @@ std::vector<torch::Tensor> gdn_recurrence_token_serial(
                         std::make_pair(slots, "slots")}) {
     rmsnorm_check_input(t.first, t.second);
     TORCH_CHECK(t.first.is_contiguous(), t.second, " must be contiguous");
+    TORCH_CHECK(t.first.device() == q.device(), t.second, " must be on the device of q");
   }
-  TORCH_CHECK(q.dim() == 3 && q.sizes() == k.sizes() && q.scalar_type() == torch::kFloat32 &&
+  TORCH_CHECK(q.dim() == 3 && q.size(1) > 0 && q.sizes() == k.sizes() && q.scalar_type() == torch::kFloat32 &&
               k.scalar_type() == torch::kFloat32, "q and k must be FP32 [T, H, K]");
   TORCH_CHECK(v.dim() == 3 && v.size(0) == q.size(0) && v.size(1) % q.size(1) == 0 &&
               v.size(2) == q.size(2), "v must be [T, HV, V] with V == K and HV a multiple of H");
