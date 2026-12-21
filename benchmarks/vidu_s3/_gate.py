@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import pathlib
 import platform
 import sys
 import time
@@ -73,7 +74,9 @@ class Gate:
 
     def deterministic(self, name: str, fn: Callable[[], Any]) -> bool:
         a, b = _flat(fn()), _flat(fn())
-        eq = len(a) == len(b) and all(torch.equal(x, y) for x, y in zip(a, b))
+        # A missing output (say, a gradient that is None in both runs) is not a match.
+        present = bool(a) and all(t is not None for t in (*a, *b))
+        eq = present and len(a) == len(b) and all(torch.equal(x, y) for x, y in zip(a, b))
         return self._add({"name": name, "kind": "deterministic", "pass": eq, "gated": True})
 
     def accuracy(
@@ -163,6 +166,7 @@ class Gate:
     def finish(self, out: str | None) -> int:
         rep = self.report()
         if out:
+            pathlib.Path(out).parent.mkdir(parents=True, exist_ok=True)
             with open(out, "w", encoding="utf-8") as f:
                 json.dump(rep, f, indent=2)
         print(
@@ -171,13 +175,12 @@ class Gate:
         return 0 if rep["pass"] else 1
 
 
-def _flat(x) -> list[torch.Tensor]:
-    if isinstance(x, torch.Tensor):
+def _flat(x) -> list[torch.Tensor | None]:
+    if x is None or isinstance(x, torch.Tensor):
         return [x]
-    out: list[torch.Tensor] = []
+    out: list[torch.Tensor | None] = []
     for item in x:
-        if item is not None:
-            out.extend(_flat(item))
+        out.extend(_flat(item))
     return out
 
 
