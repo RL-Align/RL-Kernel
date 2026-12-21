@@ -7,12 +7,13 @@ Implements RFC #1114 row 04 (``evidence_schema``):
 - Versioned ``manifest.json`` + ``trajectory.jsonl`` (and single-JSON) round-trip
   serialization with strict digest chaining.
 - Strict trace validation rejecting malformed schemas, non-finite summaries,
-  corrupted digests, and missing, duplicate, or out-of-order steps.
+  corrupted digests, truncated trajectories, and missing, duplicate, or out-of-order steps.
 - Strict comparison primitives (:func:`compare_traces`, :func:`assert_traces_equal`)
-  detecting model/profile identity mismatches, missing/duplicate steps, changed
-  tensor hashes, summary drift, and metadata drift, reporting the first mismatching
-  step and tensor key (with layer/operator/modality attribution; ``global_row`` and
-  ``head`` are reserved schema fields for downstream per-row/per-head comparison rows).
+  validating both traces by default, detecting model/profile identity mismatches,
+  missing/duplicate steps, changed tensor hashes, and metadata drift, and reporting
+  the first mismatching step and tensor key in execution order (with
+  layer/operator/modality attribution; ``global_row`` and ``head`` are reserved schema
+  fields for downstream per-row/per-head comparison rows).
 """
 
 from __future__ import annotations
@@ -392,6 +393,7 @@ class EvidenceManifest:
     adapter_version: str
     runtime: Mapping[str, Any]
     scheduler_config: Mapping[str, Any]
+    expected_steps: int | None = None
     manifest_digest: str = _ZERO_DIGEST
 
     def __post_init__(self) -> None:
@@ -410,6 +412,8 @@ class EvidenceManifest:
             "scheduler_config",
             _freeze_mapping(self.scheduler_config, "manifest.scheduler_config"),
         )
+        if self.expected_steps is not None:
+            _require_int(self.expected_steps, "manifest.expected_steps", minimum=1)
         _require_sha256(self.manifest_digest, "manifest.manifest_digest")
 
     def _payload_dict(self) -> dict[str, Any]:
@@ -422,6 +426,7 @@ class EvidenceManifest:
             "adapter_version": self.adapter_version,
             "runtime": _plain_json(self.runtime),
             "scheduler_config": _plain_json(self.scheduler_config),
+            "expected_steps": self.expected_steps,
         }
 
     def compute_digest(self) -> str:
@@ -445,6 +450,7 @@ class EvidenceManifest:
         adapter_version: str,
         runtime: Mapping[str, Any],
         scheduler_config: Mapping[str, Any],
+        expected_steps: int | None = None,
     ) -> "EvidenceManifest":
         manifest = cls(
             schema_version=SCHEMA_VERSION,
@@ -455,6 +461,7 @@ class EvidenceManifest:
             adapter_version=adapter_version,
             runtime=runtime,
             scheduler_config=scheduler_config,
+            expected_steps=expected_steps,
             manifest_digest=_ZERO_DIGEST,
         )
         return replace(manifest, manifest_digest=manifest.compute_digest())
@@ -480,6 +487,7 @@ class EvidenceManifest:
                 "adapter_version",
                 "runtime",
                 "scheduler_config",
+                "expected_steps",
                 "manifest_digest",
             ),
             context="manifest",
@@ -493,6 +501,7 @@ class EvidenceManifest:
             adapter_version=data["adapter_version"],
             runtime=data["runtime"],
             scheduler_config=data["scheduler_config"],
+            expected_steps=data["expected_steps"],
             manifest_digest=data["manifest_digest"],
         )
         if validate:
@@ -510,33 +519,55 @@ class EvidenceManifest:
 
 @dataclass(frozen=True)
 class StepRecord:
-    """One line of ``trajectory.jsonl`` recording per-step tensor and scheduler digests."""
+    """One line of ``trajectory.jsonl`` recording per-step tensor and scheduler digests.
+
+    ``tensors`` preserves tensor execution/insertion order. Serialized JSON stores
+    ``tensors`` as an ordered list so execution order survives JSON round-trips
+    even under canonical ``sort_keys=True`` hashing.
+    """
 
     step: int
     timestep: int
-    tensors: Mapping[str, TensorRecord]
+    tensors: Mapping[str, TensorRecord] | Sequence[TensorRecord]
     scheduler_state: Mapping[str, Any] = MappingProxyType({})
     step_digest: str = _ZERO_DIGEST
 
     def __post_init__(self) -> None:
         _require_int(self.step, "step", minimum=0)
         _require_int(self.timestep, "timestep", minimum=0)
-        _require(
-            isinstance(self.tensors, Mapping) and bool(self.tensors),
-            f"step {self.step} tensors must be a non-empty mapping",
-        )
         normalized: dict[str, TensorRecord] = {}
-        for key, record in self.tensors.items():
-            _require(isinstance(key, str) and bool(key), f"step {self.step} tensor key invalid")
-            _require(
-                isinstance(record, TensorRecord),
-                f"step {self.step} tensor {key!r} must be a TensorRecord",
+        if isinstance(self.tensors, Mapping):
+            _require(bool(self.tensors), f"step {self.step} tensors must be non-empty")
+            for key, record in self.tensors.items():
+                _require(
+                    isinstance(key, str) and bool(key),
+                    f"step {self.step} tensor key invalid",
+                )
+                _require(
+                    isinstance(record, TensorRecord),
+                    f"step {self.step} tensor {key!r} must be a TensorRecord",
+                )
+                _require(
+                    record.key == key,
+                    f"step {self.step} tensor key {key!r} does not match record.key {record.key!r}",
+                )
+                normalized[key] = record
+        elif isinstance(self.tensors, Sequence) and not isinstance(self.tensors, (str, bytes)):
+            _require(bool(self.tensors), f"step {self.step} tensors must be non-empty")
+            for idx, record in enumerate(self.tensors):
+                _require(
+                    isinstance(record, TensorRecord),
+                    f"step {self.step} tensors[{idx}] must be a TensorRecord",
+                )
+                _require(
+                    record.key not in normalized,
+                    f"step {self.step} has duplicate tensor key {record.key!r}",
+                )
+                normalized[record.key] = record
+        else:
+            raise EvidenceError(
+                f"step {self.step} tensors must be a non-empty mapping or sequence of TensorRecord"
             )
-            _require(
-                record.key == key,
-                f"step {self.step} tensor key {key!r} does not match record.key {record.key!r}",
-            )
-            normalized[key] = record
         object.__setattr__(self, "tensors", MappingProxyType(normalized))
         object.__setattr__(
             self,
@@ -549,7 +580,7 @@ class StepRecord:
         return {
             "step": self.step,
             "timestep": self.timestep,
-            "tensors": {k: self.tensors[k].to_dict() for k in sorted(self.tensors)},
+            "tensors": [record.to_dict() for record in self.tensors.values()],
             "scheduler_state": _plain_json(self.scheduler_state),
         }
 
@@ -569,15 +600,18 @@ class StepRecord:
             context=context,
         )
         tensors_raw = data["tensors"]
-        _require(isinstance(tensors_raw, Mapping), f"{context}.tensors must be a mapping")
-        tensors = {
-            str(key): TensorRecord.from_dict(val, context=f"{context}.tensors[{key!r}]")
-            for key, val in tensors_raw.items()
-        }
+        _require(
+            isinstance(tensors_raw, list),
+            f"{context}.tensors must be an ordered list of tensor records",
+        )
+        records = [
+            TensorRecord.from_dict(val, context=f"{context}.tensors[{i}]")
+            for i, val in enumerate(tensors_raw)
+        ]
         return cls(
             step=data["step"],
             timestep=data["timestep"],
-            tensors=tensors,
+            tensors=records,
             scheduler_state=data["scheduler_state"],
             step_digest=data["step_digest"],
         )
@@ -612,9 +646,18 @@ class EvidenceTrace:
         return f"{TRACE_CHAIN_SEED}:{manifest_digest}"
 
     def validate(self, *, require_contiguous_steps: bool = True) -> None:
-        """Validate manifest, step uniqueness/contiguity, and digest chain."""
+        """Validate manifest, step count, step uniqueness/contiguity, and digest chain."""
         self.manifest.validate()
         _require(len(self.steps) > 0, "trace must contain at least one step")
+        _require(
+            self.manifest.expected_steps is not None,
+            "manifest.expected_steps must be set on a sealed trace",
+        )
+        if len(self.steps) != self.manifest.expected_steps:
+            raise EvidenceError(
+                f"incomplete or truncated trace: manifest expects "
+                f"{self.manifest.expected_steps} step(s), got {len(self.steps)}"
+            )
 
         seen: set[int] = set()
         previous = self._chain_seed(self.manifest.manifest_digest)
@@ -650,6 +693,15 @@ class EvidenceTrace:
         require_contiguous_steps: bool = True,
     ) -> "EvidenceTrace":
         manifest.validate()
+        _require(len(steps) > 0, "trace must contain at least one step")
+        if manifest.expected_steps is None:
+            sealed_manifest = replace(manifest, expected_steps=len(steps))
+            manifest = replace(sealed_manifest, manifest_digest=sealed_manifest.compute_digest())
+        elif manifest.expected_steps != len(steps):
+            raise EvidenceError(
+                f"manifest.expected_steps ({manifest.expected_steps}) does not match "
+                f"provided step count ({len(steps)})"
+            )
         sealed_steps: list[StepRecord] = []
         previous = cls._chain_seed(manifest.manifest_digest)
         for step in steps:
@@ -876,17 +928,22 @@ def compare_traces(
     actual: EvidenceTrace,
     *,
     require_same_runtime: bool = False,
-    validate: bool = False,
+    validate: bool = True,
+    require_contiguous_steps: bool = True,
 ) -> MismatchReport:
     """Strictly compare two traces and report the first mismatching step and tensor key.
 
-    Callers should normally load traces through the validating constructors
-    (``EvidenceTrace.from_json`` / ``from_manifest_and_jsonl``). Pass ``validate=True``
-    to invoke ``validate()`` on both inputs before comparison.
+    By default ``validate=True`` validates both traces (manifest digest, expected step
+    count, step digest chain, and trace digest) before comparison so tampered summaries
+    or truncated/unsealed traces are rejected up front. Pass ``validate=False`` to opt
+    out for structural-only inspection. Tensor equality is decided by ``sha256`` and
+    structural metadata (excluding ``summary``, since CPU ``mean_val`` reduction order
+    can vary across thread counts for byte-identical tensors), and tensor keys within a
+    step are checked in recorded execution order.
     """
     if validate:
-        expected.validate()
-        actual.validate()
+        expected.validate(require_contiguous_steps=require_contiguous_steps)
+        actual.validate(require_contiguous_steps=require_contiguous_steps)
     id_mismatch = _compare_identities(
         expected.manifest,
         actual.manifest,
@@ -913,8 +970,8 @@ def compare_traces(
                 actual=act_step.timestep,
             )
 
-        all_keys = sorted(set(exp_step.tensors) | set(act_step.tensors))
-        for key in all_keys:
+        ordered_keys = list(dict.fromkeys((*exp_step.tensors.keys(), *act_step.tensors.keys())))
+        for key in ordered_keys:
             if key not in act_step.tensors:
                 rec = exp_step.tensors[key]
                 return MismatchReport(
@@ -981,19 +1038,6 @@ def compare_traces(
                     expected=exp_t.sha256,
                     actual=act_t.sha256,
                 )
-            if exp_t.summary.to_dict() != act_t.summary.to_dict():
-                return MismatchReport(
-                    matched=False,
-                    kind="tensor_metadata_mismatch",
-                    step=exp_step.step,
-                    tensor_key=key,
-                    modality=exp_t.modality,
-                    layer=exp_t.layer,
-                    operator=exp_t.operator,
-                    message=f"step {exp_step.step} tensor {key!r} summary mismatch",
-                    expected=exp_t.summary.to_dict(),
-                    actual=act_t.summary.to_dict(),
-                )
 
         if _plain_json(exp_step.scheduler_state) != _plain_json(act_step.scheduler_state):
             return MismatchReport(
@@ -1013,7 +1057,8 @@ def assert_traces_equal(
     actual: EvidenceTrace,
     *,
     require_same_runtime: bool = False,
-    validate: bool = False,
+    validate: bool = True,
+    require_contiguous_steps: bool = True,
 ) -> None:
     """Assert two evidence traces match strictly, raising :class:`TraceMismatchError` otherwise."""
     report = compare_traces(
@@ -1021,6 +1066,7 @@ def assert_traces_equal(
         actual,
         require_same_runtime=require_same_runtime,
         validate=validate,
+        require_contiguous_steps=require_contiguous_steps,
     )
     if not report.matched:
         raise TraceMismatchError(report)

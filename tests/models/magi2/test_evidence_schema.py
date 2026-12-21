@@ -219,12 +219,12 @@ def test_negative_missing_and_duplicate_steps_detected() -> None:
         raw_missing["steps"][1],
         raw_missing["steps"][3],
     ]
-    with pytest.raises(EvidenceError, match="missing or out-of-order step"):
+    with pytest.raises(EvidenceError, match="incomplete or truncated trace"):
         EvidenceTrace.from_dict(raw_missing, validate=True)
 
-    # Even if loaded unvalidated, compare_traces detects missing step and reports step=2.
+    # Even if loaded unvalidated, validate=False structural comparison reports step=2.
     unvalidated_missing = EvidenceTrace.from_dict(raw_missing, validate=False)
-    rep_missing = compare_traces(trace, unvalidated_missing)
+    rep_missing = compare_traces(trace, unvalidated_missing, validate=False)
     assert not rep_missing.matched
     assert rep_missing.kind == "step_sequence_mismatch"
     assert rep_missing.step == 2
@@ -240,19 +240,31 @@ def test_negative_missing_and_duplicate_steps_detected() -> None:
     with pytest.raises(EvidenceError, match="duplicate step index"):
         EvidenceTrace.from_dict(raw_dup, validate=True)
 
-    # Even if loaded unvalidated, compare_traces catches duplicate step=1.
+    # Even if loaded unvalidated, validate=False comparison catches duplicate step=1.
     unvalidated_dup = EvidenceTrace.from_dict(raw_dup, validate=False)
-    rep_dup = compare_traces(trace, unvalidated_dup)
+    rep_dup = compare_traces(trace, unvalidated_dup, validate=False)
     assert not rep_dup.matched
     assert rep_dup.kind == "step_sequence_mismatch"
     assert rep_dup.step == 1
 
-    # Truncated trace (missing trailing step 3) reports step=3.
-    truncated = EvidenceTrace.create(manifest=trace.manifest, steps=trace.steps[:3])
-    rep_trunc = compare_traces(trace, truncated)
+    # Shorter sealed trace (3 steps vs 4 steps) reports step=3.
+    shorter = EvidenceTrace.create(manifest=_make_manifest(), steps=trace.steps[:3])
+    rep_trunc = compare_traces(trace, shorter)
     assert not rep_trunc.matched
     assert rep_trunc.kind == "step_sequence_mismatch"
     assert rep_trunc.step == 3
+
+    # Truncating trailing lines of trajectory.jsonl is rejected by manifest.expected_steps.
+    manifest_text = trace.to_manifest_json()
+    truncated_jsonl = "\n".join(trace.to_trajectory_jsonl().splitlines()[:2]) + "\n"
+    with pytest.raises(EvidenceError, match="incomplete or truncated trace"):
+        EvidenceTrace.from_manifest_and_jsonl(manifest_text, truncated_jsonl, validate=True)
+
+    # Even two identically truncated split traces fail default comparison validation.
+    unval_a = EvidenceTrace.from_manifest_and_jsonl(manifest_text, truncated_jsonl, validate=False)
+    unval_b = EvidenceTrace.from_manifest_and_jsonl(manifest_text, truncated_jsonl, validate=False)
+    with pytest.raises(EvidenceError, match="incomplete or truncated trace"):
+        compare_traces(unval_a, unval_b)
 
 
 def test_negative_nonfinite_summaries_and_tensors_rejected() -> None:
@@ -276,7 +288,7 @@ def test_negative_nonfinite_summaries_and_tensors_rejected() -> None:
     # Tampered JSON summary with nonfinite_count=2 rejected during deserialization.
     trace = _make_synthetic_trace(num_steps=2)
     raw = trace.to_dict()
-    raw["steps"][1]["tensors"]["video_latent"]["summary"]["nonfinite_count"] = 2
+    raw["steps"][1]["tensors"][0]["summary"]["nonfinite_count"] = 2
     with pytest.raises(EvidenceError, match="non-finite summary"):
         EvidenceTrace.from_dict(raw)
 
@@ -286,7 +298,7 @@ def test_negative_corrupted_digest_chain_and_tampered_manifest_rejected() -> Non
 
     # Tampering with a single tensor hash without resealing breaks step_digest chain.
     raw = trace.to_dict()
-    raw["steps"][1]["tensors"]["video_latent"]["sha256"] = "a" * 64
+    raw["steps"][1]["tensors"][0]["sha256"] = "a" * 64
     with pytest.raises(EvidenceError, match="corrupted step_digest"):
         EvidenceTrace.from_dict(raw)
 
@@ -321,23 +333,97 @@ def test_negative_corrupted_digest_chain_and_tampered_manifest_rejected() -> Non
         )
 
 
-def test_compare_traces_catches_tampered_summary_and_supports_validate_flag() -> None:
+def test_default_validation_rejects_tampered_zeroed_and_empty_traces() -> None:
     trace = _make_synthetic_trace(num_steps=2)
+
+    # Tampered summary on an unvalidated trace is rejected by default (validate=True).
     raw = trace.to_dict()
-    raw["steps"][0]["tensors"]["video_latent"]["summary"]["mean_val"] += 1.0
+    raw["steps"][0]["tensors"][0]["summary"]["mean_val"] += 1.0
     tampered = EvidenceTrace.from_dict(raw, validate=False)
-
-    # Even with identical sha256 on an unvalidated trace, summary tampering is caught.
-    rep = compare_traces(trace, tampered)
-    assert not rep.matched
-    assert rep.kind == "tensor_metadata_mismatch"
-    assert rep.step == 0
-    assert rep.tensor_key == "video_latent"
-    assert "summary" in rep.message
-
-    # validate=True rejects corrupted unvalidated inputs up front.
     with pytest.raises(EvidenceError, match="corrupted step_digest"):
-        compare_traces(trace, tampered, validate=True)
+        assert_traces_equal(trace, tampered)
+
+    # Zeroed digests on actual trace are rejected by default.
+    zero_digest = "0" * 64
+    zeroed_steps = tuple(replace(s, step_digest=zero_digest) for s in trace.steps)
+    zeroed = EvidenceTrace(manifest=trace.manifest, steps=zeroed_steps, trace_digest=zero_digest)
+    with pytest.raises(EvidenceError, match="corrupted step_digest"):
+        assert_traces_equal(trace, zeroed)
+
+    # Two empty traces are rejected by default instead of comparing as matched.
+    empty = EvidenceTrace(manifest=trace.manifest, steps=(), trace_digest=zero_digest)
+    with pytest.raises(EvidenceError, match="at least one step"):
+        compare_traces(empty, empty)
+
+
+def test_byte_identical_tensors_ignore_summary_mean_thread_drift() -> None:
+    # Reproduce CPU thread-count mean_val sensitivity (same bytes/sha256, slightly
+    # different float reduction order) and verify compare_traces reports a match.
+    x = torch.randn(4096, 1024, generator=torch.Generator().manual_seed(0))
+    orig_threads = torch.get_num_threads()
+    try:
+        torch.set_num_threads(1)
+        rec_a = TensorRecord.from_tensor(x, key="x", modality="video", layer=0, operator="block")
+        torch.set_num_threads(4)
+        rec_b = TensorRecord.from_tensor(x, key="x", modality="video", layer=0, operator="block")
+    finally:
+        torch.set_num_threads(orig_threads)
+
+    assert rec_a.sha256 == rec_b.sha256
+    # Also force a guaranteed 1-ULP mean_val difference so the test exercises summary
+    # immunity even on single-core CI runners where set_num_threads(4) is capped at 1.
+    rec_b_diff_mean = replace(
+        rec_b,
+        summary=replace(rec_b.summary, mean_val=rec_a.summary.mean_val + 1e-15),
+    )
+    trace_a = EvidenceTrace.create(
+        manifest=_make_manifest(),
+        steps=[StepRecord(step=0, timestep=999, tensors=[rec_a])],
+    )
+    trace_b = EvidenceTrace.create(
+        manifest=_make_manifest(),
+        steps=[StepRecord(step=0, timestep=999, tensors=[rec_b_diff_mean])],
+    )
+    assert_traces_equal(trace_a, trace_b)
+
+
+def test_first_mismatch_follows_execution_order_not_alphabetical() -> None:
+    # block.2.out executes before block.10.out; alphabetically "block.10.out" < "block.2.out".
+    t2 = torch.ones((2, 4), dtype=torch.float32)
+    t10 = torch.full((2, 4), 2.0, dtype=torch.float32)
+
+    exp_step = StepRecord(
+        step=0,
+        timestep=999,
+        tensors=[
+            TensorRecord.from_tensor(t2, key="block.2.out", modality="video", layer=2),
+            TensorRecord.from_tensor(t10, key="block.10.out", modality="video", layer=10),
+        ],
+    )
+    act_step = StepRecord(
+        step=0,
+        timestep=999,
+        tensors=[
+            TensorRecord.from_tensor(t2 + 1.0, key="block.2.out", modality="video", layer=2),
+            TensorRecord.from_tensor(t10 + 1.0, key="block.10.out", modality="video", layer=10),
+        ],
+    )
+    exp_trace = EvidenceTrace.create(manifest=_make_manifest(), steps=[exp_step])
+    act_trace = EvidenceTrace.create(manifest=_make_manifest(), steps=[act_step])
+
+    # Execution order must survive both single-JSON and split manifest+JSONL round-trips.
+    exp_reloaded = EvidenceTrace.from_manifest_and_jsonl(
+        exp_trace.to_manifest_json(), exp_trace.to_trajectory_jsonl()
+    )
+    act_reloaded = EvidenceTrace.from_json(act_trace.to_json())
+    assert list(exp_reloaded.steps[0].tensors.keys()) == ["block.2.out", "block.10.out"]
+
+    rep = compare_traces(exp_reloaded, act_reloaded)
+    assert not rep.matched
+    assert rep.kind == "tensor_digest_mismatch"
+    assert rep.step == 0
+    assert rep.tensor_key == "block.2.out"
+    assert rep.layer == 2
 
 
 def test_missing_or_extra_tensor_key_reports_step_and_key() -> None:
@@ -385,7 +471,7 @@ def test_attribution_drift_non_contiguous_roundtrip_overflow_and_complex_rejecti
     # Non-contiguous trace round-trips symmetrically when require_contiguous_steps=False.
     sparse_steps = (trace.steps[0], replace(trace.steps[2], step=2))
     sparse = EvidenceTrace.create(
-        manifest=trace.manifest,
+        manifest=_make_manifest(),
         steps=sparse_steps,
         require_contiguous_steps=False,
     )
@@ -397,10 +483,11 @@ def test_attribution_drift_non_contiguous_roundtrip_overflow_and_complex_rejecti
         require_contiguous_steps=False,
     )
     assert reloaded_jsonl == sparse
+    assert_traces_equal(sparse, reloaded_jsonl, require_contiguous_steps=False)
 
     # Huge 400-digit integer JSON literal raises EvidenceError (not OverflowError).
     raw = trace.to_dict()
-    raw["steps"][0]["tensors"]["video_latent"]["summary"]["max_val"] = int("9" * 400)
+    raw["steps"][0]["tensors"][0]["summary"]["max_val"] = int("9" * 400)
     with pytest.raises(EvidenceError, match="must be finite"):
         EvidenceTrace.from_dict(raw)
 
