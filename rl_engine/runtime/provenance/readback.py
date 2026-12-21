@@ -1343,7 +1343,14 @@ def _present_backend(mapping: Any, dotted: str) -> tuple[bool, str]:
             if not isinstance(key, str):
                 continue
             key_parts = tuple(part.strip().lower() for part in key.split("."))
-            if not key_parts or len(key_parts) > len(parts):
+            if not key_parts:
+                continue
+            if len(key_parts) > len(parts):
+                if key_parts[: len(parts)] == parts:
+                    raise ValueError(
+                        "malformed dotted backend evidence path at "
+                        + ".".join(key_parts)
+                    )
                 continue
             if key_parts != parts[: len(key_parts)]:
                 continue
@@ -1430,9 +1437,13 @@ def _capability_backend_evidence(mapping: Mapping[str, Any]) -> list[tuple[str, 
             if not key_parts:
                 continue
             full = (*path, *key_parts)
-            if full[-1] == "backend_id" and "capability" in full[:-1]:
+            if "capability" in full[:-1] and "backend_id" in full[full.index("capability") + 1 :]:
                 if raw is None:
                     continue
+                if full[-1] != "backend_id":
+                    raise ValueError(
+                        "malformed capability backend_id evidence at " + ".".join(full)
+                    )
                 if not isinstance(raw, str) or not raw.strip():
                     raise ValueError(
                         f"invalid actual backend value at {'.'.join(full)}: {raw!r}"

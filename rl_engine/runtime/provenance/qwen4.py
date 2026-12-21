@@ -3375,18 +3375,30 @@ def _extract_source_split_plans(provenance: Mapping[str, Any]) -> list[dict[str,
             for raw_key in list(value):
                 if not isinstance(raw_key, str):
                     continue
-                tail = _split_plan_key_tail(raw_key)
-                if tail in _SPLIT_PLAN_SET_KEYS and value[raw_key] is not None:
-                    raise ValueError(
-                        f"split plan set evidence at {path}.{raw_key} is unsupported in strict mode"
-                    )
-                if tail in _SPLIT_PLAN_DIGEST_KEYS and value[raw_key] is not None:
-                    raise ValueError(
-                        f"unverified split plan digest evidence at {path}.{raw_key} "
-                        "is unsupported in strict mode"
-                    )
-                if tail == "actual_split_boundaries_sha256" and value[raw_key] is not None:
-                    boundary_digests.append((f"{path}.{raw_key}", value[raw_key]))
+                raw_parts = tuple(part.strip().lower() for part in raw_key.split("."))
+                if value[raw_key] is not None:
+                    if any(part in _SPLIT_PLAN_SET_KEYS for part in raw_parts):
+                        raise ValueError(
+                            f"split plan set evidence at {path}.{raw_key} is unsupported "
+                            "in strict mode"
+                        )
+                    if any(part in _SPLIT_PLAN_DIGEST_KEYS for part in raw_parts):
+                        raise ValueError(
+                            f"unverified split plan digest evidence at {path}.{raw_key} "
+                            "is unsupported in strict mode"
+                        )
+                    if any(part in _SPLIT_PLAN_FIELD_MAP for part in raw_parts[:-1]):
+                        raise ValueError(
+                            f"split plan field evidence at {path}.{raw_key} has an "
+                            "unsupported dotted suffix"
+                        )
+                    if any(part in _SPLIT_PLAN_LIST_KEYS for part in raw_parts[:-1]):
+                        raise ValueError(
+                            f"split plan list evidence at {path}.{raw_key} has an "
+                            "unsupported dotted suffix"
+                        )
+                    if any(part == "actual_split_boundaries_sha256" for part in raw_parts):
+                        boundary_digests.append((f"{path}.{raw_key}", value[raw_key]))
             list_matches: list[tuple[str, list[Any] | tuple[Any, ...]]] = []
             for raw_key, raw_list in value.items():
                 if not isinstance(raw_key, str) or raw_list is None:
@@ -3713,7 +3725,19 @@ def _extract_aux_split_plan_evidence(
             if canonical not in _AUX_REQUESTED_SPLIT_CANONICALS:
                 has_actual_evidence = True
     for key, value in sorted(aux.items()):
-        tail = key.rsplit(".", 1)[-1].strip().lower()
+        key_parts = tuple(part.strip().lower() for part in key.split("."))
+        tail = key_parts[-1]
+        if (
+            any(part in _SPLIT_PLAN_DIGEST_KEYS for part in key_parts[:-1])
+            or any(part in _SPLIT_PLAN_LIST_KEYS for part in key_parts[:-1])
+            or any(part in _SPLIT_PLAN_FIELD_MAP for part in key_parts[:-1])
+            or any(part == "actual_split_boundaries_sha256" for part in key_parts[:-1])
+            or any(part in _SPLIT_PLAN_SET_KEYS for part in key_parts[:-1])
+        ):
+            problems.append(
+                f"auxiliary split evidence path at {key} has an unsupported dotted suffix"
+            )
+            continue
         if tail in _SPLIT_PLAN_FIELD_MAP:
             canonical = _SPLIT_PLAN_FIELD_MAP[tail]
             if not has_actual_evidence and canonical in _AUX_REQUESTED_SPLIT_CANONICALS:
@@ -4587,7 +4611,8 @@ def _validate_non_dispatch_phase_aux(
     aux = entry.auxiliary_evidence
     markers: list[tuple[str, str, str]] = []
     for aux_key, aux_value in sorted(aux.items()):
-        if aux_key.startswith("dispatch."):
+        lowered_key = ".".join(part.strip().lower() for part in aux_key.split("."))
+        if lowered_key.startswith("dispatch."):
             continue
         if not _is_phase_marker_aux_key(aux_key):
             continue
@@ -4599,7 +4624,8 @@ def _validate_non_dispatch_phase_aux(
     decode_positive = False
     explicit_phase_markers: list[str] = []
     captured_phase_sources: list[tuple[str, set[str]]] = []
-    dispatch_phase_marker = aux.get("dispatch.attention_phase")
+    dispatch_aux, _ = _normalized_dispatch_aux(aux)
+    dispatch_phase_marker = dispatch_aux.get("dispatch.attention_phase")
     if isinstance(dispatch_phase_marker, str) and dispatch_phase_marker in OFFICIAL_PHASES:
         explicit_phase_markers.append(dispatch_phase_marker)
     for aux_key, tail, aux_value in markers:
@@ -4715,7 +4741,7 @@ def _validate_non_dispatch_phase_aux(
                 )
                 continue
             if pcp_captured and not any(
-                key.startswith("dispatch.pcp_") for key in aux
+                key.startswith("dispatch.pcp_") for key in dispatch_aux
             ):
                 _add_issue(
                     issues,
@@ -4774,6 +4800,24 @@ def _validate_non_dispatch_phase_aux(
                 )
 
 
+def _normalized_dispatch_aux(
+    aux: Mapping[str, str],
+) -> tuple[dict[str, str], list[str]]:
+    normalized: dict[str, str] = {}
+    conflicts: list[str] = []
+    for aux_key, aux_value in aux.items():
+        parts = [part.strip().lower() for part in aux_key.split(".")]
+        norm_key = ".".join(parts)
+        if not norm_key.startswith("dispatch."):
+            continue
+        if norm_key in normalized:
+            if normalized[norm_key] != aux_value and norm_key not in conflicts:
+                conflicts.append(norm_key)
+            continue
+        normalized[norm_key] = aux_value
+    return normalized, conflicts
+
+
 def _validate_entry_phase_rules(
     entry: Qwen4OperatorEntry,
     *,
@@ -4781,10 +4825,20 @@ def _validate_entry_phase_rules(
     issues: list[RuntimeProvenanceIssue],
 ) -> None:
     aux = entry.auxiliary_evidence
+    dispatch_aux, dispatch_conflicts = _normalized_dispatch_aux(aux)
+    for conflict_key in dispatch_conflicts:
+        _add_issue(
+            issues,
+            OPERATOR_PHASE_MISMATCH,
+            f"{op_path}.auxiliary_evidence.{conflict_key}",
+            "conflicting dispatch auxiliary evidence",
+        )
     if entry.phase_scope == "all":
         for aux_key, aux_value in aux.items():
-            tail = aux_key.rsplit(".", 1)[-1]
-            if _is_phase_marker_aux_key(aux_key) or aux_key.startswith("dispatch.pcp_"):
+            lowered_parts = [part.strip().lower() for part in aux_key.split(".")]
+            tail = lowered_parts[-1]
+            lowered_key = ".".join(lowered_parts)
+            if _is_phase_marker_aux_key(aux_key) or lowered_key.startswith("dispatch.pcp_"):
                 if tail in ("prefill_request_count", "decode_request_count") and aux_value == "0":
                     continue
                 if tail == "captured_attention_phases" and aux_value == "[]":
@@ -4796,17 +4850,17 @@ def _validate_entry_phase_rules(
                     "phase-agnostic entry must not carry single-phase attestation aux",
                 )
     dispatch_attested = any(
-        key in aux
+        key in dispatch_aux
         for key in (
             "dispatch.provenance_source",
             "dispatch.attention_phase",
             "dispatch.chunked_prefill_attested",
         )
-    ) or any(key.startswith("dispatch.pcp_") for key in aux)
+    ) or any(key.startswith("dispatch.pcp_") for key in dispatch_aux)
     if dispatch_attested:
         if entry.phase_scope.startswith("phase:"):
             expected_phase = entry.phase_scope[len("phase:") :]
-            if aux.get("dispatch.attention_phase") != expected_phase:
+            if dispatch_aux.get("dispatch.attention_phase") != expected_phase:
                 _add_issue(
                     issues,
                     OPERATOR_PHASE_MISMATCH,
@@ -4815,7 +4869,7 @@ def _validate_entry_phase_rules(
                 )
             if expected_phase in ("prefill", "chunked_prefill"):
                 expected_chunk = "true" if expected_phase == "chunked_prefill" else "false"
-                if aux.get("dispatch.chunked_prefill_attested") != expected_chunk:
+                if dispatch_aux.get("dispatch.chunked_prefill_attested") != expected_chunk:
                     _add_issue(
                         issues,
                         OPERATOR_PHASE_MISMATCH,
@@ -4823,7 +4877,7 @@ def _validate_entry_phase_rules(
                         "prefill/chunked_prefill requires matching chunked attestation aux",
                     )
             else:
-                chunked_value = aux.get("dispatch.chunked_prefill_attested")
+                chunked_value = dispatch_aux.get("dispatch.chunked_prefill_attested")
                 if chunked_value is not None and chunked_value != "false":
                     _add_issue(
                         issues,
@@ -4832,7 +4886,10 @@ def _validate_entry_phase_rules(
                         "decode cannot attest chunked prefill",
                     )
         else:
-            if "dispatch.attention_phase" in aux or "dispatch.chunked_prefill_attested" in aux:
+            if (
+                "dispatch.attention_phase" in dispatch_aux
+                or "dispatch.chunked_prefill_attested" in dispatch_aux
+            ):
                 _add_issue(
                     issues,
                     OPERATOR_PHASE_MISMATCH,
@@ -4847,8 +4904,8 @@ def _validate_entry_phase_rules(
         "dispatch.pcp_attention_queries",
         "dispatch.pcp_attention_merge",
     )
-    if any(key.startswith("dispatch.pcp_") for key in aux):
-        if not all(key in aux for key in pcp_keys):
+    if any(key.startswith("dispatch.pcp_") for key in dispatch_aux):
+        if not all(key in dispatch_aux for key in pcp_keys):
             _add_issue(
                 issues,
                 OPERATOR_PHASE_MISMATCH,
@@ -4856,8 +4913,8 @@ def _validate_entry_phase_rules(
                 "PCP auxiliary attestation is incomplete",
             )
         else:
-            world_raw = aux["dispatch.pcp_cp_world_size"]
-            rank_raw = aux["dispatch.pcp_cp_rank"]
+            world_raw = dispatch_aux["dispatch.pcp_cp_world_size"]
+            rank_raw = dispatch_aux["dispatch.pcp_cp_rank"]
             world_ok = re.fullmatch(r"[0-9]+", world_raw) is not None and int(world_raw) > 0
             rank_ok = (
                 re.fullmatch(r"[0-9]+", rank_raw) is not None
@@ -4867,9 +4924,10 @@ def _validate_entry_phase_rules(
             if (
                 not world_ok
                 or not rank_ok
-                or aux["dispatch.pcp_kv_storage"] != "token_sharded"
-                or aux["dispatch.pcp_attention_queries"] != "disjoint_cp_partitions"
-                or aux["dispatch.pcp_attention_merge"] != "rank_ordered_output_gather_no_reduction"
+                or dispatch_aux["dispatch.pcp_kv_storage"] != "token_sharded"
+                or dispatch_aux["dispatch.pcp_attention_queries"] != "disjoint_cp_partitions"
+                or dispatch_aux["dispatch.pcp_attention_merge"]
+                != "rank_ordered_output_gather_no_reduction"
             ):
                 _add_issue(
                     issues,
@@ -4994,8 +5052,9 @@ def _validate_aux_topology_evidence(
                 f"conflicts with topology axis value {expected}",
             )
     aux = entry.auxiliary_evidence
-    world_raw = aux.get("dispatch.pcp_cp_world_size")
-    rank_raw = aux.get("dispatch.pcp_cp_rank")
+    dispatch_aux, _ = _normalized_dispatch_aux(aux)
+    world_raw = dispatch_aux.get("dispatch.pcp_cp_world_size")
+    rank_raw = dispatch_aux.get("dispatch.pcp_cp_rank")
     if (
         isinstance(world_raw, str)
         and isinstance(rank_raw, str)
@@ -5255,6 +5314,17 @@ def _validate_aux_actual_backend_evidence(
         segments = [part.strip().lower() for part in aux_key.split(".")]
         normalized_key = ".".join(segments)
         tail = segments[-1]
+        if any(
+            part in {"actual_backend", "gemm_backend", "backend_id"}
+            for part in segments[:-1]
+        ):
+            _add_issue(
+                issues,
+                OPERATOR_POLICY_INVALID,
+                f"{op_path}.auxiliary_evidence.{aux_key}",
+                "malformed backend evidence auxiliary path",
+            )
+            continue
         if tail == "core_actual_backends":
             path = f"{op_path}.auxiliary_evidence.{aux_key}"
             for code, message in _core_actual_backends_problems(aux_value):
@@ -5614,6 +5684,18 @@ def _validate_operator_entry(
             )
         lowered_tail = tail.strip().lower()
         lowered_value = aux_value.strip().lower()
+        capability_kind_positions = [
+            index
+            for index, part in enumerate(lowered_parts)
+            if part == "implementation_kind" and "capability" in lowered_parts[:index]
+        ]
+        if capability_kind_positions and lowered_tail != "implementation_kind":
+            _add_issue(
+                issues,
+                OPERATOR_POLICY_INVALID,
+                f"{op_path}.auxiliary_evidence.{aux_key}",
+                "malformed capability implementation_kind auxiliary path",
+            )
         if lowered_tail == "profile_only":
             if lowered_value not in {"false", "0", "no", "off"}:
                 _add_issue(
@@ -6343,9 +6425,14 @@ def _extract_provenance_flags(
         if isinstance(value, Mapping):
             for key, item in value.items():
                 if isinstance(key, str):
-                    normalized = tuple(
-                        part.strip().lower() for part in key.split(".")
-                    )[-1]
+                    key_parts = tuple(part.strip().lower() for part in key.split("."))
+                    for flag_part in key_parts[:-1]:
+                        if flag_part in {"production_ready", "reference_only"}:
+                            raise ValueError(
+                                "malformed source provenance flag path at "
+                                f"{key!r}"
+                            )
+                    normalized = key_parts[-1]
                     if normalized in {"production_ready", "reference_only"}:
                         if not isinstance(item, bool):
                             raise ValueError(
@@ -6785,6 +6872,13 @@ def _validate_nested_backend_evidence(provenance: Mapping[str, Any]) -> None:
                 lowered_parts = tuple(part.strip().lower() for part in (*context, *key_parts))
                 tail = lowered_parts[-1]
                 child_path = f"{path}.{key}"
+                if (
+                    "implementation_kind" in lowered_parts[:-1]
+                    and "capability" in lowered_parts[: lowered_parts.index("implementation_kind")]
+                ):
+                    raise ValueError(
+                        f"malformed capability implementation_kind evidence at {child_path}"
+                    )
                 if tail == "capability":
                     if raw is None:
                         continue
@@ -8246,7 +8340,8 @@ def _aggregate_entry_problems(role: str, entry: Qwen4OperatorEntry) -> list[str]
         problems.append("split fallback invariants are not propagated to entry fallback")
     if _aux_has_fallback(aux) and not entry.fallback:
         problems.append("auxiliary fallback evidence present while entry fallback is false")
-    if any(key.startswith("dispatch.pcp_") for key in aux):
+    dispatch_aux, _ = _normalized_dispatch_aux(aux)
+    if any(key.startswith("dispatch.pcp_") for key in dispatch_aux):
         problems.append("PCP topology/phase evidence cannot be aggregated and dropped")
     for aux_key in sorted(aux):
         if aux_key.startswith("split.") and aux_key != "split.plan_backend":

@@ -950,8 +950,9 @@ Split policy (`SplitPolicyReadback`: `split_kind`, `requested_mode`, `requested_
   unverified `actual_split_kv_plans_sha256`/`strict_core_row_plans_sha256` evidence is
   rejected rather than stripped (boundary digests must match a validated plan), and
   source/aux split field, list, set, and digest keys are matched case-insensitively after
-  strip/lowercase (dotted tails and conflicting aliases fail closed) instead of being
-  stripped as unknown keys. Validated plan fields are normalized into flattened
+  strip/lowercase (dotted tails, malformed dotted-suffix paths such as
+  `actual_split_kv_plans_sha256.note`, and conflicting aliases fail closed) instead of
+  being stripped as unknown keys. Validated plan fields are normalized into flattened
   aux (`<prefix>.split_kv.*`, single-plan list hashes omitted; unverified plan-list/plan-set
   aux keys fail strict). Requested-only `requested_split_kv_*` aux fields accompanying no
   actual plan field are treated as requested configuration and ignored rather than
@@ -1198,7 +1199,10 @@ a scope outside the role's catalog scope raises. Field sourcing is explicit per 
     `Backend_ID` (including nested/dotted capability paths and list containers) cannot
     bypass same-level direct backend agreement, and direct aux backend/flag/capability-tail
     matching is strip/lowercase normalized in strict. Backend/capability evidence and source
-    flags inside list containers are traversed (dotted path segments included), and
+    flags inside list containers are traversed (dotted path segments included), malformed
+    dotted-suffix semantic paths (for example `backend_id.note`,
+    `operator.actual_backend.note`, `capability.implementation_kind.note`, or
+    `production_ready.note`) fail closed in adapters and strict aux, and
     mapping-valued `production_ready`/`reference_only` source flags fail closed as non-bool
     (strict also rejects nested flag-subtree aux). Source production/reference
     evidence (`production_ready`/`reference_only` bool keys found recursively in
@@ -1397,8 +1401,11 @@ a scope outside the role's catalog scope raises. Field sourcing is explicit per 
     strict phase validation (for example a sequence-local explicit marker hidden behind
     `sequences_sha256` is rejected by readback, while dispatch's canonical
     `dispatch.attention_phase` attestation satisfies the same captured multi-phase rule);
-    strict normalized dispatch marker tails are case-insensitive and `pcp` entries in
-    `captured_attention_phases` require PCP auxiliary attestation. Entries with no
+    strict normalized dispatch marker/phase/PCP paths are case-insensitive
+    (`dispatch.Attention_Phase`/`dispatch.PCP_*` are validated like canonical lowercase
+    keys), `pcp` entries in `captured_attention_phases` require PCP auxiliary attestation,
+    and uppercase default no-op markers (`CAPTURED_ATTENTION_PHASES=[]`,
+    `PREFILL_REQUEST_COUNT=0`) remain accepted on phase-agnostic entries. Entries with no
     phase markers at all are accepted on explicit `phase_scope`; PCP metadata is validated and
     `dispatch.pcp_cp_world_size`/`cp_rank` must match topology CP axis. Missing/ambiguous
     marker, `mode/attention_phase/attention_mode="mixed"`, both

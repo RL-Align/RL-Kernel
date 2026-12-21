@@ -6526,3 +6526,271 @@ def test_review39_review3_round1_counterexamples(monkeypatch, fixture_catalog, f
         ],
     }
     both_raise(sibling_requested, "split")
+
+
+def test_review39_review3_round2_counterexamples(fixture_prov):
+    from rl_engine.contracts.operators.attention import (
+        DowncastPoint,
+        ReductionOrder,
+        SplitKVExecutionPlan,
+        SplitKVMode,
+    )
+
+    base = fixture_prov.operators["gemm"]
+    base_payload = {
+        "requested_backend": "auto",
+        "actual_backend": base.actual_backend,
+        "platform": "cuda",
+        "fallback": False,
+        "capability": {
+            "backend_id": base.actual_backend,
+            "implementation_kind": "production",
+        },
+        "contract": {},
+    }
+    dispatch_kwargs = dict(
+        role="gemm",
+        layer_scope="all_layers",
+        phase_scope="all",
+        platform="cuda",
+        kernel_id=base.kernel_id,
+        schedule_id=base.schedule_id,
+        accumulator_dtype="float32",
+        split_policy=_disabled_split(),
+        provenance_source="megatron",
+        production_ready=True,
+        reference_only=False,
+    )
+    readback_kwargs = dict(
+        role="gemm",
+        layer_scope="all_layers",
+        phase_scope="all",
+        platform="cuda",
+        kernel_id=base.kernel_id,
+        schedule_id=base.schedule_id,
+        accumulator_dtype="float32",
+        split_policy=_disabled_split(),
+        requested_backend=base.actual_backend,
+        production_ready=True,
+        reference_only=False,
+    )
+
+    def make_readback(prov):
+        return SimpleNamespace(
+            framework="vime",
+            target="training",
+            module="m",
+            case_id="c",
+            implementation="rl_kernel",
+            backend_id=base.actual_backend,
+            call_count=1,
+            execution_mode="eager",
+            provenance=prov,
+        )
+
+    def both_raise(payload, message, **overrides):
+        readback_prov = {
+            key: value for key, value in payload.items() if key != "requested_backend"
+        }
+        with pytest.raises(ValueError, match=message):
+            q4.operator_backend_from_dispatch_provenance(
+                payload, **{**dispatch_kwargs, **overrides}
+            )
+        with pytest.raises(ValueError, match=message):
+            q4.operator_backend_from_operator_readback(
+                make_readback(readback_prov), **{**readback_kwargs, **overrides}
+            )
+
+    # F1: mixed-case dispatch tails are normalized and validated by strict.
+    operators = dict(fixture_prov.operators)
+    operators.pop("gemm")
+    phase_base_aux = {
+        **base.auxiliary_evidence,
+        "dispatch.attention_phase": "decode",
+    }
+    for mixed_dispatch in (
+        {"dispatch.Attention_Phase": "prefill"},
+        {"dispatch.ATTENTION_PHASE": "prefill"},
+        {"dispatch.Chunked_Prefill_Attested": "true"},
+    ):
+        entry = replace(
+            base,
+            phase_scope="phase:decode",
+            auxiliary_evidence={**phase_base_aux, **mixed_dispatch},
+        )
+        ops = dict(operators)
+        ops["gemm@phase=decode"] = entry
+        verdict = q4.validate_qwen4_runtime_provenance(
+            _resign(fixture_prov, operators=ops), allow_metadata_only=True
+        )
+        assert q4.OPERATOR_PHASE_MISMATCH in _codes(verdict), mixed_dispatch
+    pcp_entry = replace(
+        base,
+        phase_scope="all",
+        auxiliary_evidence={
+            **base.auxiliary_evidence,
+            "dispatch.PCP_CP_WORLD_SIZE": "99",
+            "dispatch.PCP_CP_RANK": "0",
+            "dispatch.PCP_KV_STORAGE": "junk",
+            "dispatch.PCP_ATTENTION_QUERIES": "junk",
+            "dispatch.PCP_ATTENTION_MERGE": "junk",
+        },
+    )
+    verdict = q4.validate_qwen4_runtime_provenance(
+        _set_entry(fixture_prov, "gemm", pcp_entry), allow_metadata_only=True
+    )
+    assert q4.OPERATOR_PHASE_MISMATCH in _codes(verdict)
+    with pytest.raises(ValueError, match="phase"):
+        q4.operator_backend_from_dispatch_provenance(
+            {
+                **base_payload,
+                "attention_phase": "decode",
+                "execution": {
+                    "attention_phase": "decode",
+                    "operator": {"actual_backend": base.actual_backend},
+                },
+            },
+            **{
+                **dispatch_kwargs,
+                "phase_scope": "phase:decode",
+                "auxiliary_evidence": {"dispatch.Chunked_Prefill_Attested": "true"},
+            },
+        )
+    with pytest.raises(ValueError, match="phase"):
+        q4.operator_backend_from_operator_readback(
+            make_readback(
+                {
+                    "platform": "cuda",
+                    "fallback": False,
+                    "actual_backend": base.actual_backend,
+                    "attention_phase": "decode",
+                }
+            ),
+            **{
+                **readback_kwargs,
+                "phase_scope": "phase:decode",
+                "auxiliary_evidence": {"dispatch.Attention_Phase": "prefill"},
+            },
+        )
+
+    # F2: dotted suffix escapes on capability/backend semantic paths fail closed.
+    for suffix_payload in (
+        {
+            **base_payload,
+            "capability": {
+                "backend_id.note": "rlkernel.other.v1",
+                "implementation_kind": "production",
+            },
+        },
+        {
+            **base_payload,
+            "capability": {
+                "a.backend_id.note": "rlkernel.other.v1",
+                "implementation_kind": "production",
+            },
+        },
+        {
+            **base_payload,
+            "execution": {"operator.actual_backend.note": "rlkernel.other.v1"},
+        },
+        {**base_payload, "capability.implementation_kind.note": "reference"},
+    ):
+        both_raise(suffix_payload, "malformed|backend|capability")
+    malformed_aux = {
+        **base.auxiliary_evidence,
+        "megatron.capability.backend_id.note": "rlkernel.other.v1",
+    }
+    verdict = q4.validate_qwen4_runtime_provenance(
+        _set_entry(fixture_prov, "gemm", replace(base, auxiliary_evidence=malformed_aux)),
+        allow_metadata_only=True,
+    )
+    assert q4.OPERATOR_POLICY_INVALID in _codes(verdict)
+    malformed_kind_aux = {
+        **base.auxiliary_evidence,
+        "megatron.capability.implementation_kind.note": "reference",
+    }
+    verdict = q4.validate_qwen4_runtime_provenance(
+        _set_entry(
+            fixture_prov, "gemm", replace(base, auxiliary_evidence=malformed_kind_aux)
+        ),
+        allow_metadata_only=True,
+    )
+    assert q4.OPERATOR_POLICY_INVALID in _codes(verdict)
+
+    # F3: dotted flag subtrees fail closed instead of being hashed away.
+    for flag_payload in (
+        {**base_payload, "production_ready.note": True},
+        {**base_payload, "execution": {"production_ready.note": True}},
+        {**base_payload, "execution": {"reference_only.note": True}},
+        {
+            **base_payload,
+            "capability": {
+                "reference_only.note": True,
+                "backend_id": base.actual_backend,
+                "implementation_kind": "production",
+            },
+        },
+    ):
+        both_raise(flag_payload, "malformed|flag")
+
+    # F4: uppercase default no-op markers remain accepted on phase_scope=all.
+    for noop_provenance in (
+        {"execution": {"CAPTURED_ATTENTION_PHASES": []}},
+        {"execution": {"PREFILL_REQUEST_COUNT": 0}},
+    ):
+        payload = {**base_payload, **noop_provenance}
+        record = q4.operator_backend_from_dispatch_provenance(payload, **dispatch_kwargs)
+        verdict = q4.validate_qwen4_runtime_provenance(
+            _set_entry(fixture_prov, record.operator_key, record.entry),
+            allow_metadata_only=True,
+        )
+        assert verdict.passed, verdict.issues
+        readback_record = q4.operator_backend_from_operator_readback(
+            make_readback({k: v for k, v in payload.items() if k != "requested_backend"}),
+            **readback_kwargs,
+        )
+        verdict = q4.validate_qwen4_runtime_provenance(
+            _set_entry(fixture_prov, readback_record.operator_key, readback_record.entry),
+            allow_metadata_only=True,
+        )
+        assert verdict.passed, verdict.issues
+    noop_aux = {
+        **base.auxiliary_evidence,
+        "megatron.CAPTURED_ATTENTION_PHASES": "[]",
+        "megatron.PREFILL_REQUEST_COUNT": "0",
+    }
+    verdict = q4.validate_qwen4_runtime_provenance(
+        _set_entry(fixture_prov, "gemm", replace(base, auxiliary_evidence=noop_aux)),
+        allow_metadata_only=True,
+    )
+    assert verdict.passed, verdict.issues
+
+    # F5: split digest/set/boundary-digest dotted suffixes fail closed.
+    disabled_plan = SplitKVExecutionPlan(
+        requested_mode=SplitKVMode.DISABLED,
+        requested_split_size=None,
+        actual_mode=SplitKVMode.DISABLED,
+        actual_split_size=None,
+        boundaries=((0, 8),),
+        merge_order=ReductionOrder.GLOBAL_BLOCK_INDEX,
+        downcast_at=DowncastPoint.FINAL_WRITE,
+        backend="reference",
+        source="contract_exact",
+        fallback=False,
+    )
+    for split_suffix in (
+        {"actual_split_kv_plans_sha256.note": "ab" * 32},
+        {"actual_split_boundaries_sha256.note": "cd" * 32},
+        {"actual_split_kv_plan_set.note": {"entries": [disabled_plan.to_dict()]}},
+    ):
+        both_raise({**base_payload, **split_suffix}, "split|digest")
+    for aux_key in (
+        "megatron.actual_split_kv_plans_sha256.note",
+        "megatron.actual_split_boundaries_sha256.note",
+    ):
+        aux = {**base.auxiliary_evidence, aux_key: "ab" * 32}
+        verdict = q4.validate_qwen4_runtime_provenance(
+            _set_entry(fixture_prov, "gemm", replace(base, auxiliary_evidence=aux)),
+            allow_metadata_only=True,
+        )
+        assert q4.OPERATOR_SPLIT_MISMATCH in _codes(verdict), aux_key
