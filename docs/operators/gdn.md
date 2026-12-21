@@ -293,8 +293,11 @@ Results on B200 (torch 2.14, Triton 3.8, vLLM 0.33), GDN layers 0, 1, 2, 4,
 contract, out=None, check_indices=False)` takes one token per sequence (`[B,
 ...]`) and updates the `[blocks, HV, V, K]` bank in place at the named slots.
 Unlike `gated_delta_rule_recurrent`, it does not copy the bank. It does no
-host sync, and once its per-device offset cache covers `B` it allocates
-nothing, so it can be captured in a CUDA graph. Slot range and distinctness
+host sync, so it can be captured in a CUDA graph; run it once at that `B`
+outside the capture first, which fills the per-device offset cache. It allocates
+nothing after that if `out` is given, `A_log`/`dt_bias` are FP32 and the inputs
+are contiguous. BF16 `A_log`/`dt_bias` are widened on every call, so an in-place
+weight update is seen on the next call or replay. Slot range and distinctness
 are the caller's precondition, as in vLLM's decode; `check_indices=True` checks
 them at the cost of a device sync.
 
