@@ -128,7 +128,7 @@ torchrun --standalone --nproc-per-node=4 -m pytest -q -s \
   tests/distributed/test_nemotron3_cp_invariance.py::test_multi_rank_nemotron
 torchrun --standalone --nproc-per-node=4 \
   -m benchmarks.distributed.benchmark_nemotron3_cp \
-  --tied-schedule --out cp-hopper.json
+  --tied-schedule --out artifacts/nemotron3/cp-hopper.json
 ```
 
 Two processes exercise CP2. Four exercise CP2 with two independent
