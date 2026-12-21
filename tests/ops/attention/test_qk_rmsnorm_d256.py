@@ -348,17 +348,18 @@ def test_canonical_session_dw_is_invariant_to_chunking_and_order(backend):
 def test_cast_point_of_one_plus_w_is_fp32(backend):
     _skip_unavailable(backend)
     # w = 2**-9 is exact in BF16; a BF16 (1 + w) would round it away.
-    x = torch.ones(1, HEAD_DIM, device="cuda", dtype=torch.float32)
-    w = torch.zeros(HEAD_DIM, device="cuda", dtype=torch.bfloat16)
-    w[0] = 2.0**-9
+    gen = torch.Generator(device="cuda").manual_seed(31)
+    x = torch.randn(1, HEAD_DIM, generator=gen, device="cuda").to(torch.bfloat16)
+    w = torch.full((HEAD_DIM,), 2.0**-9, device="cuda", dtype=torch.bfloat16)
     if backend == "cuda":
         y, rstd = _C.rmsnorm_forward(x, w, EPS, 1.0)
     else:
         y, rstd = rmsnorm_triton_forward_with_rstd(x, w, EPS, zero_centered=True)
-    fp32_add = (x * rstd) * (1.0 + w.float())
-    bf16_add = (x * rstd) * (1.0 + w.float()).to(w.dtype).float()
-    assert not torch.allclose(fp32_add, bf16_add, atol=1e-4, rtol=1e-4)
-    torch.testing.assert_close(y, fp32_add, atol=1e-6, rtol=1e-6)
+    normed = x.float() * rstd[:, None]
+    fp32_add = (normed * (1.0 + w.float())).to(torch.bfloat16)
+    bf16_add = (normed * (1.0 + w.float()).to(torch.bfloat16).float()).to(torch.bfloat16)
+    assert not _equal(fp32_add, bf16_add)
+    assert _equal(y, fp32_add)
 
 
 # ---- helpers and plumbing that need no GPU ----------------------------------------
