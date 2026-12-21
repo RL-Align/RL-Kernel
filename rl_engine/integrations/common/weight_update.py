@@ -309,7 +309,11 @@ class VersionedCacheRegistry:
         cache_epoch: int,
     ) -> _CacheEntry:
         with self._lock:
-            if int(cache_epoch) != self._cache_epoch:
+            if not _is_strict_int(cache_epoch):
+                raise StaleCacheError(
+                    f"cannot store {scope}:{key} with non-integer cache epoch {cache_epoch!r}"
+                )
+            if cache_epoch != self._cache_epoch:
                 raise StaleCacheError(
                     f"cannot store {scope}:{key} in stale cache epoch {cache_epoch}; "
                     f"active cache epoch is {self._cache_epoch}"
@@ -328,7 +332,7 @@ class VersionedCacheRegistry:
                 key=str(key),
                 value=value,
                 weight_version=weight_version,
-                cache_epoch=int(cache_epoch),
+                cache_epoch=cache_epoch,
                 created_at=time.perf_counter(),
             )
             self._entries[(str(scope), str(key))] = entry
@@ -343,7 +347,11 @@ class VersionedCacheRegistry:
         cache_epoch: int,
     ) -> Any:
         with self._lock:
-            if int(cache_epoch) != self._cache_epoch:
+            if not _is_strict_int(cache_epoch):
+                raise StaleCacheError(
+                    f"cache lookup {scope}:{key} has non-integer cache epoch {cache_epoch!r}"
+                )
+            if cache_epoch != self._cache_epoch:
                 raise StaleCacheError(
                     f"cache lookup {scope}:{key} used stale cache epoch {cache_epoch}; "
                     f"active cache epoch is {self._cache_epoch}"
@@ -363,7 +371,7 @@ class VersionedCacheRegistry:
                     f"cache entry {scope}:{key} belongs to weight version "
                     f"{entry.weight_version}, request expects {weight_version}"
                 )
-            if entry.cache_epoch != int(cache_epoch):
+            if entry.cache_epoch != cache_epoch:
                 raise StaleCacheError(
                     f"cache entry {scope}:{key} belongs to cache epoch "
                     f"{entry.cache_epoch}, active epoch is {cache_epoch}"
@@ -440,6 +448,7 @@ class VLLMWeightUpdateCacheFence:
 
     def fence_weight_update(self, target_version: int, *, cache_epoch: int) -> dict[str, Any]:
         version = _expect_version_int(target_version, "target_version")
+        epoch = _expect_version_int(cache_epoch, "cache_epoch")
         resolved: dict[str, tuple[Optional[Callable[..., Any]], Optional[str]]] = {
             "reset_prefix_cache": _resolve_engine_hook(
                 self.engine,
@@ -486,7 +495,7 @@ class VLLMWeightUpdateCacheFence:
             ) from exc
         record = {
             "target_version": version,
-            "cache_epoch": int(cache_epoch),
+            "cache_epoch": epoch,
             "calls": calls,
             "missing_hooks": missing,
             "fenced_at": time.perf_counter(),
@@ -715,6 +724,7 @@ class WeightUpdateCoordinator:
         self.update_epoch = 0
         self._pending_manifest: Optional[WeightUpdateManifest] = None
         self._pending_changed_tensors: list[str] = []
+        self._pending_require_parameter_change: Optional[bool] = None
         self._blocked_reason: Optional[str] = None
         self._hard_blocked_reason: Optional[str] = None
         self._force_fenced_workers: dict[str, str] = {}
@@ -732,16 +742,6 @@ class WeightUpdateCoordinator:
     @property
     def is_blocked(self) -> bool:
         return self._blocked_reason is not None
-
-    def _snapshot_model_descriptors(self, model: torch.nn.Module) -> dict[str, TensorDescriptor]:
-        descriptors: dict[str, TensorDescriptor] = {}
-        for name, tensor in model.state_dict().items():
-            if not isinstance(tensor, torch.Tensor):
-                continue
-            descriptors[name] = TensorDescriptor.from_tensor(name, tensor)
-        if not descriptors:
-            raise WeightManifestValidationError("model state_dict produced no tensors")
-        return descriptors
 
     def _validate_training_result(
         self,
@@ -817,15 +817,10 @@ class WeightUpdateCoordinator:
             if require_parameter_change is None
             else bool(require_parameter_change)
         )
-        current_descriptors = self._snapshot_model_descriptors(model)
-        changed = sorted(current_descriptors)
-        if self.active_manifest is not None:
-            changed = _changed_descriptors(self.active_manifest.tensors, current_descriptors)
-            if check_change and not changed:
-                raise WeightUnchangedError(
-                    f"weight version {version} has identical full-state parameter checksums to "
-                    f"active version {self.active_weight_version}; refusing a stale update"
-                )
+        missing_sentinel = object()
+        prev_publisher_version = getattr(
+            self.publisher, "_latest_published_weight_version", missing_sentinel
+        )
         manifest = self.publisher.publish(
             model,
             weight_version=version,
@@ -834,17 +829,14 @@ class WeightUpdateCoordinator:
         try:
             _validate_manifest_full_state(manifest)
             if self.active_manifest is not None:
-                manifest_changed = _manifest_changed_tensors(self.active_manifest, manifest)
-                if check_change and not manifest_changed:
+                changed = _manifest_changed_tensors(self.active_manifest, manifest)
+                if check_change and not changed:
                     raise WeightUnchangedError(
-                        f"published weight version {version} has identical manifest checksums "
-                        f"to active version {self.active_weight_version}"
+                        f"weight version {version} has identical full-state parameter checksums "
+                        f"to active version {self.active_weight_version}; refusing a stale update"
                     )
-                if set(manifest_changed) != set(changed) and check_change:
-                    raise WeightManifestValidationError(
-                        "published manifest changed-tensor set does not match model snapshot"
-                    )
-                changed = manifest_changed
+            else:
+                changed = sorted(manifest.tensors)
         except Exception:
             try:
                 self.publisher.release(manifest.update_id)
@@ -852,9 +844,23 @@ class WeightUpdateCoordinator:
                 logger.exception(
                     "Failed to release invalid published update %s", manifest.update_id
                 )
+            if (
+                prev_publisher_version is not missing_sentinel
+                and getattr(
+                    self.publisher, "_latest_published_weight_version", missing_sentinel
+                )
+                == version
+            ):
+                try:
+                    self.publisher._latest_published_weight_version = (  # noqa: SLF001
+                        prev_publisher_version
+                    )
+                except Exception:
+                    pass
             raise
         self._pending_manifest = manifest
         self._pending_changed_tensors = changed
+        self._pending_require_parameter_change = check_change
         return manifest
 
     def apply_update(
@@ -862,6 +868,7 @@ class WeightUpdateCoordinator:
         manifest: Optional[WeightUpdateManifest] = None,
         *,
         timeout: float = 30.0,
+        require_parameter_change: Optional[bool] = None,
     ) -> dict[str, Any]:
         if self.is_blocked:
             raise WeightUpdateBarrierError(
@@ -879,25 +886,40 @@ class WeightUpdateCoordinator:
                 "manifest does not match the pending published update "
                 f"{self._pending_manifest.update_id}"
             )
-        _validate_manifest_full_state(pending)
-        _expect_version_int(pending.weight_version, "manifest.weight_version")
-        if self.active_weight_version is not None and (
-            pending.weight_version <= self.active_weight_version
-        ):
-            raise WeightUpdateRejectedError(
-                "weight update version must increase above the active version "
-                f"(got {pending.weight_version}, active {self.active_weight_version})"
-            )
-        changed_tensors = list(self._pending_changed_tensors)
-        if self.active_manifest is not None:
-            changed_tensors = _manifest_changed_tensors(self.active_manifest, pending)
-            if self.require_parameter_change and not changed_tensors:
-                raise WeightUnchangedError(
-                    f"weight update version {pending.weight_version} has identical checksums to "
-                    f"active version {self.active_weight_version}"
+        is_pending = (
+            self._pending_manifest is not None
+            and pending.update_id == self._pending_manifest.update_id
+        )
+        if require_parameter_change is not None:
+            check_change = bool(require_parameter_change)
+        elif is_pending and self._pending_require_parameter_change is not None:
+            check_change = self._pending_require_parameter_change
+        else:
+            check_change = self.require_parameter_change
+        try:
+            _validate_manifest_full_state(pending)
+            _expect_version_int(pending.weight_version, "manifest.weight_version")
+            if self.active_weight_version is not None and (
+                pending.weight_version <= self.active_weight_version
+            ):
+                raise WeightUpdateRejectedError(
+                    "weight update version must increase above the active version "
+                    f"(got {pending.weight_version}, active {self.active_weight_version})"
                 )
-        elif not changed_tensors:
-            changed_tensors = sorted(pending.tensors)
+            changed_tensors = list(self._pending_changed_tensors)
+            if self.active_manifest is not None:
+                changed_tensors = _manifest_changed_tensors(self.active_manifest, pending)
+                if check_change and not changed_tensors:
+                    raise WeightUnchangedError(
+                        f"weight update version {pending.weight_version} has identical checksums "
+                        f"to active version {self.active_weight_version}"
+                    )
+            elif not changed_tensors:
+                changed_tensors = sorted(pending.tensors)
+        except Exception:
+            if is_pending:
+                self.release_pending_update()
+            raise
 
         worker_ids = sorted(self._workers)
         tokens: dict[str, dict[str, Any]] = {}
@@ -1059,6 +1081,7 @@ class WeightUpdateCoordinator:
                 )
             self._pending_manifest = None
             self._pending_changed_tensors = []
+            self._pending_require_parameter_change = None
             if isinstance(exc, WeightBridgeError):
                 raise
             raise WeightUpdateBarrierError(f"{reason}; generation is blocked") from exc
@@ -1076,6 +1099,7 @@ class WeightUpdateCoordinator:
         self.active_manifest = pending
         self._pending_manifest = None
         self._pending_changed_tensors = []
+        self._pending_require_parameter_change = None
         self.update_epoch += 1
         record = {
             "status": "ok",
@@ -1119,7 +1143,19 @@ class WeightUpdateCoordinator:
             training_result=training_result,
             require_parameter_change=require_parameter_change,
         )
-        record = self.apply_update(manifest, timeout=timeout)
+        try:
+            record = self.apply_update(
+                manifest,
+                timeout=timeout,
+                require_parameter_change=require_parameter_change,
+            )
+        except Exception:
+            if (
+                self._pending_manifest is not None
+                and self._pending_manifest.update_id == manifest.update_id
+            ):
+                self.release_pending_update()
+            raise
         return manifest, record
 
     def release_pending_update(self) -> None:
@@ -1131,6 +1167,7 @@ class WeightUpdateCoordinator:
         finally:
             self._pending_manifest = None
             self._pending_changed_tensors = []
+            self._pending_require_parameter_change = None
 
     def assert_generation_allowed(
         self,
@@ -1238,9 +1275,21 @@ class WeightUpdateCoordinator:
                     mismatches[worker_id] = {"recover_error": str(exc)}
                     continue
                 remaining_quarantine = getattr(worker, "quarantine_reason", None)
+                post_state = getattr(worker, "update_state", None)
+                post_version = getattr(worker, "active_weight_version", None)
                 if remaining_quarantine:
                     mismatches[worker_id] = {
                         "quarantine_reason": str(remaining_quarantine)
+                    }
+                elif post_state not in (None, "idle"):
+                    mismatches[worker_id] = {
+                        "worker_state": post_state,
+                        "expected_state": "idle",
+                    }
+                elif post_version != self.active_weight_version:
+                    mismatches[worker_id] = {
+                        "worker_version": post_version,
+                        "expected_version": self.active_weight_version,
                     }
         if mismatches:
             raise WeightUpdateBarrierError(

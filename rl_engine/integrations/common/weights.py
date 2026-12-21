@@ -409,16 +409,16 @@ class VLLMInProcessWeightReloadAdapter:
 
     def _synchronize_device(self) -> None:
         npu = getattr(torch, "npu", None)
+        npu_is_available = getattr(npu, "is_available", None)
         npu_sync = getattr(npu, "synchronize", None)
-        if self.synchronize_npu and callable(npu_sync):
-            try:
-                npu_sync()
-                return
-            except Exception:
-                # Let the platform error surface only if the runtime claimed
-                # NPU availability; otherwise fall through to CPU/no-op.
-                if getattr(npu, "is_available", lambda: False)():
-                    raise
+        if (
+            self.synchronize_npu
+            and callable(npu_is_available)
+            and npu_is_available()
+            and callable(npu_sync)
+        ):
+            npu_sync()
+            return
         if self.synchronize_cuda and torch.cuda.is_available():
             torch.cuda.synchronize()
 
@@ -513,14 +513,16 @@ class VLLMCheckpointWeightReloadAdapter:
 
     def _synchronize_device(self) -> None:
         npu = getattr(torch, "npu", None)
+        npu_is_available = getattr(npu, "is_available", None)
         npu_sync = getattr(npu, "synchronize", None)
-        if self.synchronize_npu and callable(npu_sync):
-            try:
-                npu_sync()
-                return
-            except Exception:
-                if getattr(npu, "is_available", lambda: False)():
-                    raise
+        if (
+            self.synchronize_npu
+            and callable(npu_is_available)
+            and npu_is_available()
+            and callable(npu_sync)
+        ):
+            npu_sync()
+            return
         if self.synchronize_cuda and torch.cuda.is_available():
             torch.cuda.synchronize()
 
@@ -823,7 +825,18 @@ def _tensor_sha256(tensor: torch.Tensor) -> str:
         snapshot = snapshot.cpu()
     if not snapshot.is_contiguous():
         snapshot = snapshot.contiguous()
-    return hashlib.sha256(bytes(snapshot.untyped_storage())).hexdigest()
+    nbytes = snapshot.numel() * snapshot.element_size()
+    if nbytes == 0:
+        return hashlib.sha256(b"").hexdigest()
+    offset = snapshot.storage_offset() * snapshot.element_size()
+    storage = snapshot.untyped_storage()
+    raw = torch.empty(0, dtype=torch.uint8).set_(storage, offset, (nbytes,))
+    try:
+        return hashlib.sha256(memoryview(raw.numpy())).hexdigest()
+    except (ImportError, RuntimeError):
+        if offset != 0 or storage.nbytes() != nbytes:
+            raw = raw.clone()
+        return hashlib.sha256(bytes(raw.untyped_storage())).hexdigest()
 
 
 def _resolve_cuda_device_uuid(device_index: int) -> str:

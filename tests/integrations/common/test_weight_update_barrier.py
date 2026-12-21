@@ -13,6 +13,7 @@ import torch
 from rl_engine.integrations.common import weight_update as weight_update_module
 from rl_engine.integrations.common.weight_update import (
     RolloutRequestLease,
+    StaleCacheError,
     StaleWeightVersionError,
     VersionedCacheRegistry,
     VLLMWeightUpdateCacheFence,
@@ -32,9 +33,11 @@ from rl_engine.integrations.common.weights import (
     AscendLocalTensorCopyBridge,
     AscendSharedMemoryTensorBridge,
     SharedMemoryTensorBridge,
+    TensorDescriptor,
     VLLMCheckpointWeightReloadAdapter,
     VLLMInProcessWeightReloadAdapter,
     WeightBridgeUnavailableError,
+    WeightManifestValidationError,
     WeightUpdateRejectedError,
     make_ascend_weight_bridge,
     make_ascend_weight_install_adapter,
@@ -197,6 +200,13 @@ class _FakeRolloutBarrierWorker:
         return {"status": "quarantined", "reason": reason}
 
     force_fence_weight_update = quarantine_weight_update
+
+    def recover_from_failed_update(self):
+        if self.quarantine_reason:
+            raise WeightUpdateBarrierError(f"quarantined: {self.quarantine_reason}")
+        self.failed_update_reason = None
+        self.update_state = "idle"
+        return {"status": "recovered", "active_weight_version": self.active_weight_version}
 
     def begin_request(self, *, expected_weight_version=None, request_id=None):
         if self.quarantine_reason:
@@ -955,3 +965,202 @@ def test_bool_weight_version_rejected_for_generation_and_request_checks():
             )
     finally:
         coordinator.close()
+
+
+def test_flat_buffer_shared_storage_partial_mutation_and_single_pass_publish():
+    class FlatBufferModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self._flat = torch.arange(24, dtype=torch.float32)
+            self.w0 = torch.nn.Parameter(self._flat[:12].view(3, 4))
+            self.w1 = torch.nn.Parameter(self._flat[12:24].view(3, 4))
+            self.state_dict_calls = 0
+
+        def state_dict(self, *args, **kwargs):
+            self.state_dict_calls += 1
+            return super().state_dict(*args, **kwargs)
+
+    # Verify logical-byte hashing on BF16 slices, strided views, and empty slices.
+    bf16_flat = torch.arange(16, dtype=torch.bfloat16)
+    s0, s1 = bf16_flat[:8].view(2, 4), bf16_flat[8:16].view(2, 4)
+    d1_before = TensorDescriptor.from_tensor("s1", s1)
+    assert d1_before.sha256 == TensorDescriptor.from_tensor("s1", s1.clone()).sha256
+    with torch.no_grad():
+        s0.add_(1)
+    assert TensorDescriptor.from_tensor("s1", s1).sha256 == d1_before.sha256
+    assert (
+        TensorDescriptor.from_tensor("t", s1.t()).sha256
+        == TensorDescriptor.from_tensor("t", s1.t().contiguous()).sha256
+    )
+    assert (
+        TensorDescriptor.from_tensor("empty", bf16_flat[4:4]).sha256
+        == TensorDescriptor.from_tensor("empty", torch.empty(0, dtype=torch.bfloat16)).sha256
+    )
+
+    model = FlatBufferModel()
+    publisher = AscendSharedMemoryTensorBridge(source_worker="trainer", source_rank=0)
+    engine = RecordingEngine()
+    executor = _make_executor("rollout-flat", engine=engine)
+    coordinator = WeightUpdateCoordinator(publisher, {"rollout-flat": executor})
+    try:
+        v0 = coordinator.publish(model, weight_version=0, metadata={"step": 0})
+        assert model.state_dict_calls == 1
+        coordinator.apply_update(v0)
+
+        with torch.no_grad():
+            model.w0.add_(2.0)
+        v1 = coordinator.publish(model, weight_version=1, metadata={"step": 1})
+        assert model.state_dict_calls == 2
+        assert v1.tensors["w0"].sha256 == TensorDescriptor.from_tensor("w0", model.w0).sha256
+        assert v1.tensors["w1"].sha256 == TensorDescriptor.from_tensor("w1", model.w1).sha256
+        record = coordinator.apply_update(v1)
+        assert record["changed_tensors"] == ["w0"]
+        assert torch.equal(engine.loaded["w0"], model.w0.detach())
+        assert torch.equal(engine.loaded["w1"], model.w1.detach())
+    finally:
+        coordinator.close()
+
+
+def test_per_call_require_parameter_change_false_and_preflight_release():
+    model = _model()
+    publisher = AscendSharedMemoryTensorBridge(source_worker="trainer", source_rank=0)
+    executor = _make_executor("rollout-0", engine=RecordingEngine())
+    coordinator = WeightUpdateCoordinator(publisher, {"rollout-0": executor})
+    try:
+        v0, _ = coordinator.publish_and_apply(model, weight_version=0, metadata={"step": 0})
+        assert v0.weight_version == 0
+
+        v1, rec1 = coordinator.publish_and_apply(
+            model,
+            weight_version=1,
+            metadata={"step": 1},
+            require_parameter_change=False,
+        )
+        assert coordinator.active_weight_version == 1
+        assert rec1["changed_tensors"] == []
+        assert publisher.update_status(v0.update_id) == "released"
+
+        v2 = coordinator.publish(
+            model,
+            weight_version=2,
+            metadata={"step": 2},
+            require_parameter_change=False,
+        )
+        rec2 = coordinator.apply_update(v2)
+        assert coordinator.active_weight_version == 2
+        assert rec2["changed_tensors"] == []
+        assert publisher.update_status(v1.update_id) == "released"
+
+        v3 = coordinator.publish(
+            model,
+            weight_version=3,
+            metadata={"step": 3},
+            require_parameter_change=False,
+        )
+        with pytest.raises(WeightUnchangedError, match="identical checksums"):
+            coordinator.apply_update(v3, require_parameter_change=True)
+        assert publisher.update_status(v3.update_id) == "released"
+        assert coordinator._pending_manifest is None  # noqa: SLF001
+
+        _mutate_model(model, 0.5)
+        v4, rec4 = coordinator.publish_and_apply(model, weight_version=4, metadata={"step": 4})
+        assert coordinator.active_weight_version == 4
+        assert set(rec4["changed_tensors"]) == set(model.state_dict())
+        assert publisher.update_status(v2.update_id) == "released"
+        assert publisher.update_status(v4.update_id) == "published"
+    finally:
+        coordinator.close()
+
+
+def test_vllm_reload_adapters_gate_npu_sync_on_is_available(monkeypatch):
+    calls: list[str] = []
+    npu_state = {"available": False}
+    fake_npu = SimpleNamespace(
+        is_available=lambda: npu_state["available"],
+        synchronize=lambda: calls.append("npu"),
+    )
+    monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: calls.append("cuda"))
+
+    engine = RecordingEngine()
+    in_proc = VLLMInProcessWeightReloadAdapter(engine)
+    ckpt = VLLMCheckpointWeightReloadAdapter(engine, weights_path="/tmp/ckpt")
+
+    in_proc._synchronize_device()  # noqa: SLF001
+    ckpt._synchronize_device()  # noqa: SLF001
+    assert calls == ["cuda", "cuda"]
+
+    calls.clear()
+    npu_state["available"] = True
+    in_proc._synchronize_device()  # noqa: SLF001
+    ckpt._synchronize_device()  # noqa: SLF001
+    assert calls == ["npu", "npu"]
+
+
+def test_ray_handle_forwards_recover_and_rechecks_post_recovery_state():
+    class FakeActorHandle:
+        def __init__(self, worker):
+            self.worker = worker
+
+        def __getattr__(self, name):
+            fn = getattr(self.worker, name)
+            return SimpleNamespace(remote=lambda *a, **kw: SimpleNamespace(value=fn(*a, **kw)))
+
+    model = _model()
+    publisher = AscendSharedMemoryTensorBridge(source_worker="trainer", source_rank=0)
+    executor = _make_executor("rollout-ray-rec", engine=RecordingEngine())
+    handle = RayRolloutWorkerHandle(
+        FakeActorHandle(_RayWorkerActor(executor)),
+        SimpleNamespace(get=lambda ref: ref.value),
+    )
+    coordinator = WeightUpdateCoordinator(publisher, {"rollout-ray-rec": handle})
+    try:
+        coordinator.apply_update(coordinator.publish(model, weight_version=0, metadata={"step": 0}))
+        coordinator._blocked_reason = "injected non-quarantined failure"  # noqa: SLF001
+        executor.update_state = "failed"
+        executor.quarantine_reason = None
+
+        orig_recover = executor.recover_from_failed_update
+        executor.recover_from_failed_update = lambda: {"status": "noop"}
+        with pytest.raises(WeightUpdateBarrierError, match="expected_state"):
+            coordinator.recover_from_failed_update()
+        assert coordinator.is_blocked is True
+
+        def bad_version_recover():
+            executor.update_state = "idle"
+            executor.active_weight_version = 99
+            return {"status": "recovered"}
+
+        executor.recover_from_failed_update = bad_version_recover
+        with pytest.raises(WeightUpdateBarrierError, match="expected_version"):
+            coordinator.recover_from_failed_update()
+        assert coordinator.is_blocked is True
+
+        executor.active_weight_version, executor.update_state = 0, "failed"
+        executor.recover_from_failed_update = orig_recover
+        assert coordinator.recover_from_failed_update()["status"] == "recovered"
+        assert not coordinator.is_blocked
+        assert handle.update_state == "idle"
+    finally:
+        coordinator.close()
+
+
+def test_bool_cache_epoch_rejected_in_registry_and_fence():
+    registry = VersionedCacheRegistry()
+    with pytest.raises(StaleCacheError, match="non-integer cache epoch"):
+        registry.store("kv", "k", "v", weight_version=0, cache_epoch=False)
+    registry.store("kv", "k", "v", weight_version=0, cache_epoch=0)
+    with pytest.raises(StaleCacheError, match="non-integer cache epoch"):
+        registry.lookup("kv", "k", weight_version=0, cache_epoch=False)
+    registry.advance_epoch("update", target_version=1)
+    with pytest.raises(StaleCacheError, match="non-integer cache epoch"):
+        registry.store("kv", "k1", "v1", weight_version=1, cache_epoch=True)
+    registry.store("kv", "k1", "v1", weight_version=1, cache_epoch=1)
+    with pytest.raises(StaleCacheError, match="non-integer cache epoch"):
+        registry.lookup("kv", "k1", weight_version=1, cache_epoch=True)
+
+    fence = VLLMWeightUpdateCacheFence(RecordingEngine())
+    for bad_epoch in (True, False):
+        with pytest.raises(WeightManifestValidationError, match="cache_epoch must be an integer"):
+            fence.fence_weight_update(1, cache_epoch=bad_epoch)

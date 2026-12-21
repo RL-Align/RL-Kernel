@@ -202,6 +202,9 @@ class RayRolloutWorkerHandle:
     def force_fence_weight_update(self, reason: str) -> Any:
         return self._ray.get(self.actor.force_fence_weight_update.remote(reason))
 
+    def recover_from_failed_update(self) -> Any:
+        return self._ray.get(self.actor.recover_from_failed_update.remote())
+
     def begin_request(
         self,
         *,
@@ -312,6 +315,9 @@ class _RayWorkerActor:
 
     def force_fence_weight_update(self, reason: str) -> Any:
         return self.worker.force_fence_weight_update(reason)
+
+    def recover_from_failed_update(self) -> Any:
+        return self.worker.recover_from_failed_update()
 
     def begin_request(
         self,
