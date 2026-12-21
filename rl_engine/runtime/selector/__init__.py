@@ -1,8 +1,29 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""Operator selection within numerical and memory constraints."""
+"""Operator selection and deterministic bucket-validated selection caching."""
 
+from rl_engine.runtime.selector.cache import (
+    CACHE_AUDIT_RECORD_SCHEMA_VERSION,
+    CACHE_LOOKUP_RESULT_SCHEMA_VERSION,
+    SELECTION_CACHE_KEY_SCHEMA_VERSION,
+    SHAPE_BUCKET_SCHEMA_VERSION,
+    CacheAuditRecord,
+    CacheLookupResult,
+    ExecutionDirection,
+    SelectionCache,
+    SelectionCacheError,
+    SelectionCacheKey,
+    ShapeBucketSpec,
+    TopologyKey,
+    UnsupportedBucketError,
+    compute_candidate_backends_fingerprint,
+    compute_implementation_fingerprint,
+    compute_policy_fingerprint,
+    compute_requirements_fingerprint,
+    extract_capabilities_digest,
+    validate_bucket,
+)
 from rl_engine.runtime.selector.policy import (
     SELECTION_DECISION_SCHEMA_VERSION,
     CandidateRejection,
@@ -15,12 +36,31 @@ from rl_engine.runtime.selector.policy import (
 )
 
 __all__ = [
+    "CACHE_AUDIT_RECORD_SCHEMA_VERSION",
+    "CACHE_LOOKUP_RESULT_SCHEMA_VERSION",
+    "CacheAuditRecord",
+    "CacheLookupResult",
     "CandidateRejection",
+    "ExecutionDirection",
     "OperatorSelectionError",
     "OperatorSelector",
+    "SELECTION_CACHE_KEY_SCHEMA_VERSION",
     "SELECTION_DECISION_SCHEMA_VERSION",
+    "SHAPE_BUCKET_SCHEMA_VERSION",
+    "SelectionCache",
+    "SelectionCacheError",
+    "SelectionCacheKey",
     "SelectionDecision",
     "SelectionObjective",
     "SelectionPolicy",
     "SelectionStatus",
+    "ShapeBucketSpec",
+    "TopologyKey",
+    "UnsupportedBucketError",
+    "compute_candidate_backends_fingerprint",
+    "compute_implementation_fingerprint",
+    "compute_policy_fingerprint",
+    "compute_requirements_fingerprint",
+    "extract_capabilities_digest",
+    "validate_bucket",
 ]
