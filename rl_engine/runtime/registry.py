@@ -1068,6 +1068,17 @@ class KernelRegistry:
         except Exception as exc:
             logger.warning(f"Failed to probe device capability: {exc}")
 
+    def get_preferred_backend(
+        self, op_type: str, device: torch.device | str | None = None
+    ) -> OpBackend | None:
+        """Return the first configured backend without loading it, or None if unregistered.
+
+        This reflects the current device priority even if get_op selects a fallback.
+        """
+        platform = self._platform_for_device(device)
+        candidates = self._priority_map.get(platform, {}).get(op_type)
+        return candidates[0] if candidates else None
+
     def get_op(self, op_type: str, device: torch.device | str | None = None) -> Any:
         """Select the best legacy operator for the requested device."""
 
