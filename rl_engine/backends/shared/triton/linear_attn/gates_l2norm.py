@@ -78,7 +78,8 @@ if _TRITON_AVAILABLE:
         x = tl.load(A + offs, mask=mask, other=0.0).to(tl.float32) + tl.load(
             DT_BIAS + h, mask=mask, other=0.0
         ).to(tl.float32)
-        softplus = tl.where(x > 20.0, x, libdevice.log1p(tl.exp(tl.minimum(x, 20.0))))
+        # not tl.minimum: it would turn a NaN into 20 and hide it
+        softplus = tl.where(x > 20.0, x, libdevice.log1p(tl.exp(tl.where(x > 20.0, 0.0, x))))
         neg_decay = -tl.exp(tl.load(A_LOG + h, mask=mask, other=0.0).to(tl.float32))
         tl.store(G + offs, neg_decay * softplus, mask=mask)
         bv = tl.load(B + offs, mask=mask, other=0.0).to(tl.float32)
@@ -112,19 +113,20 @@ def gdn_gates_l2norm_triton(
     k = torch.empty(tokens, num_k_heads, head_dim, **f32)
     g = torch.empty(tokens, hv, **f32)
     beta = torch.empty(tokens, hv, **f32)
-    if tokens:
-        _l2norm_kernel[(tokens * 2 * num_k_heads,)](
-            mixed_qkv,
-            q,
-            k,
-            num_k_heads,
-            head_dim,
-            mixed_qkv.shape[1],
-            float(scale),
-            use_qk_l2norm,
-        )
-        # the kernel reads A_log / dt_bias as plain [HV] vectors
-        _gates_kernel[(triton.cdiv(tokens * hv, 256),)](
-            a, b, A_log.contiguous(), dt_bias.contiguous(), g, beta, tokens * hv, hv, BLOCK=256
-        )
+    with torch.get_device_module(mixed_qkv.device).device(mixed_qkv.device):  # not the caller's GPU
+        if tokens:
+            _l2norm_kernel[(tokens * 2 * num_k_heads,)](
+                mixed_qkv,
+                q,
+                k,
+                num_k_heads,
+                head_dim,
+                mixed_qkv.shape[1],
+                float(scale),
+                use_qk_l2norm,
+            )
+            # the kernel reads A_log / dt_bias as plain [HV] vectors
+            _gates_kernel[(triton.cdiv(tokens * hv, 256),)](
+                a, b, A_log.contiguous(), dt_bias.contiguous(), g, beta, tokens * hv, hv, BLOCK=256
+            )
     return q, k, g, beta
