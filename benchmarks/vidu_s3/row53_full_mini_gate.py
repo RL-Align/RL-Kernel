@@ -138,6 +138,9 @@ def main() -> None:
     ap.add_argument("--layers", type=int, default=None, help="smoke: first N blocks only")
     ap.add_argument("--chunks", type=int, default=None, help="default: 9 Avatar, 10 Editing")
     args = ap.parse_args()
+    floor = 10 if args.variant == "editing-mini" else 9
+    if args.chunks is not None and args.chunks < floor:
+        ap.error(f"--chunks must be at least {floor}, got {args.chunks}")
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     arms = args.arms.split(",")
