@@ -36,6 +36,19 @@ def resolve_observed_backend(
     return candidates.pop() if len(candidates) == 1 else None
 
 
+def resolve_observed_phase(target: str | None, *records: object) -> str | None:
+    """Use the same phase labels for live executions and legacy readbacks."""
+    if target == "training":
+        return "train"
+    for record in records:
+        if not isinstance(record, Mapping):
+            continue
+        phase = record.get("phase") or record.get("attention_mode")
+        if phase in ("train", "prefill", "decode"):
+            return phase
+    return None
+
+
 def fallback_reasons(provenance: object) -> tuple[str | None, ...]:
     """Return deduplicated reasons, with None for an unexplained fallback."""
     observed = False

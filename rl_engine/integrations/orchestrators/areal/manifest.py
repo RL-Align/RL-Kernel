@@ -11,7 +11,11 @@ from tempfile import NamedTemporaryFile
 from typing import Any
 
 from rl_engine.runtime.plan import Implementation
-from rl_engine.runtime.provenance.dispatch import fallback_reasons, resolve_observed_backend
+from rl_engine.runtime.provenance.dispatch import (
+    fallback_reasons,
+    resolve_observed_backend,
+    resolve_observed_phase,
+)
 
 
 def _requested_operators(cases: Mapping[str, Any], target: str | None) -> set[str]:
@@ -20,20 +24,6 @@ def _requested_operators(cases: Mapping[str, Any], target: str | None) -> set[st
         for name, case in cases.items()
         if case.get(f"{target}_implementation") == Implementation.RL_KERNEL.value
     }
-
-
-def _observed_phase(
-    execution: Mapping[str, Any], provenance: object, target: str | None
-) -> str | None:
-    if target == "training":
-        return "train"
-    for record in (execution, provenance):
-        if not isinstance(record, Mapping):
-            continue
-        phase = record.get("phase") or record.get("attention_mode")
-        if phase in ("train", "prefill", "decode"):
-            return phase
-    return None
 
 
 def _worker_dispatch(
@@ -68,12 +58,13 @@ def _worker_dispatch(
         provenance = record.get("provenance")
         execution = dict(record)
         recorded_backend = execution.pop("observed_backend", record.get("backend_id"))
-        backend = resolve_observed_backend(provenance, recorded_backend, framework, name)
-        execution["observed_backends"] = (
-            [{"backend": backend, "phase": _observed_phase(execution, provenance, target)}]
-            if backend
-            else []
-        )
+        if "observed_backends" not in execution:
+            # Legacy workers only recorded their latest execution.
+            backend = resolve_observed_backend(provenance, recorded_backend, framework, name)
+            phase = resolve_observed_phase(target, execution, provenance)
+            execution["observed_backends"] = (
+                [{"backend": backend, "phase": phase}] if backend else []
+            )
         execution["requested_implementation"] = cases.get(name, {}).get(f"{target}_implementation")
         executed[name] = execution
         if "observed_fallbacks" not in readback:

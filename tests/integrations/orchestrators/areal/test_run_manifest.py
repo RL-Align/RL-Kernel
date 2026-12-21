@@ -6,6 +6,7 @@ import json
 import pytest
 
 from rl_engine.integrations.common.runtime import FrameworkOperatorIntegration
+from rl_engine.integrations.engines.rollout.vllm.operators import VllmAttentionOperator
 from rl_engine.integrations.orchestrators.areal.manifest import (
     build_run_manifest,
     main,
@@ -279,6 +280,46 @@ def test_manifest_preserves_specific_reasons_for_strict_fallback(make_manifest):
     ]
 
 
+@pytest.mark.parametrize("decode_backend", ["native.paged", "native.flash"])
+def test_manifest_accumulates_backend_phase_pairs_on_disk(
+    make_manifest, tmp_path, monkeypatch, decode_backend
+):
+    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(tmp_path))
+    integration = make_integration()
+    prefill = {"actual_backend": "native.flash", "attention_mode": "prefill"}
+    decode = {"actual_backend": decode_backend, "phase": "decode"}
+    for provenance in (prefill, prefill, decode):
+        integration.record_execution("attention", operator, execution_provenance=provenance)
+
+    # Read before shutdown: a phase change alone must publish the new evidence.
+    (path,) = tmp_path.glob("*.json")
+    snapshot = read_json(path)
+    latest = snapshot["operators"]["attention"]
+    assert latest["observed_backend"] == decode_backend
+    assert latest["provenance"] == decode
+    worker = make_manifest({path.name: snapshot}, plan=integration.plan)["dispatch"]["workers"][0]
+    assert observed_backends(worker) == [
+        {"backend": "native.flash", "phase": "prefill"},
+        {"backend": decode_backend, "phase": "decode"},
+    ]
+
+
+def test_vllm_attention_records_new_prefill_backend_after_decode(make_manifest):
+    integration = make_integration(IntegrationPlan.from_case_ids(attention="R/R"))
+    attention = VllmAttentionOperator()
+    integration.install_operator("attention", attention)
+    for phase, backend in (("prefill", "a"), ("decode", "b"), ("prefill", "c"), ("decode", "b")):
+        attention._record_phase_provenance(phase, {"operator": {"actual_backend": backend}})
+        integration.record_execution("attention", attention)
+
+    dispatch = make_manifest({"vllm": integration.readback()}, plan=integration.plan)["dispatch"]
+    assert observed_backends(dispatch["workers"][0]) == [
+        {"backend": "a", "phase": "prefill"},
+        {"backend": "b", "phase": "decode"},
+        {"backend": "c", "phase": "prefill"},
+    ]
+
+
 def test_manifest_keeps_native_fallback_after_successful_calls(
     make_manifest, tmp_path, monkeypatch
 ):
@@ -302,7 +343,10 @@ def test_manifest_keeps_native_fallback_after_successful_calls(
     path = next(tmp_path.glob("*.json"))
     dispatch = make_manifest({path.name: read_json(path)}, plan=integration.plan)["dispatch"]
     entry = dispatch["workers"][0]
-    assert observed_backends(entry) == [{"backend": "native.fast", "phase": None}]
+    assert observed_backends(entry) == [
+        {"backend": "native.reference", "phase": None},
+        {"backend": "native.fast", "phase": None},
+    ]
     assert entry["fallbacks"] == [
         {"module": "attention", "reason": "unsupported shape"},
         {"module": "attention", "reason": "split-KV unavailable"},

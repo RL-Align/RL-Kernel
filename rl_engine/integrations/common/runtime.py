@@ -8,7 +8,7 @@ from __future__ import annotations
 import atexit
 import json
 import os
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -23,7 +23,11 @@ import torch
 from rl_engine.integrations.common.layout import recorded_layout
 from rl_engine.integrations.common.readiness import deterministic_projection_verified
 from rl_engine.runtime.plan import Implementation, IntegrationPlan
-from rl_engine.runtime.provenance.dispatch import fallback_reasons, resolve_observed_backend
+from rl_engine.runtime.provenance.dispatch import (
+    fallback_reasons,
+    resolve_observed_backend,
+    resolve_observed_phase,
+)
 
 
 @dataclass(frozen=True)
@@ -64,6 +68,7 @@ class FrameworkOperatorIntegration:
         self._counts: Counter[str] = Counter()
         self._profile_counts: Counter[str] = Counter()
         self._readbacks: dict[str, OperatorReadback] = {}
+        self._observed_backends: dict[str, dict[tuple[str, str | None], None]] = defaultdict(dict)
         self._installed_hooks: dict[str, str] = {}
         self._fallbacks: list[dict[str, str]] = []
         self._observed_fallbacks: dict[tuple[str, str | None], None] = {}
@@ -251,6 +256,7 @@ class FrameworkOperatorIntegration:
         observed_backend = resolve_observed_backend(
             provenance, backend_id, self.framework, normalized
         )
+        phase = resolve_observed_phase(self.target, provenance)
         reasons = fallback_reasons(provenance)
         should_report = False
         route_changed = False
@@ -258,6 +264,7 @@ class FrameworkOperatorIntegration:
             implementation.value,
             backend_id,
             observed_backend,
+            phase,
             reasons,
             _runtime_platform(provenance),
             deterministic_projection_verified(provenance),
@@ -277,6 +284,8 @@ class FrameworkOperatorIntegration:
                 provenance=provenance,
                 observed_backend=observed_backend,
             )
+            if observed_backend:
+                self._observed_backends[normalized][observed_backend, phase] = None
             for reason in reasons:
                 self._observed_fallbacks.setdefault((normalized, reason), None)
             if normalized not in self._reported_routes:
@@ -327,6 +336,10 @@ class FrameworkOperatorIntegration:
 
     def _live_operator_readback(self, module: str, readback: OperatorReadback) -> dict[str, Any]:
         payload = readback.to_dict()
+        payload["observed_backends"] = [
+            {"backend": backend, "phase": phase}
+            for backend, phase in self._observed_backends[module]
+        ]
         operator = self._rl_kernel_operators.get(module)
         refresh = getattr(operator, "live_provenance", None)
         if callable(refresh) and isinstance(payload.get("provenance"), Mapping):
