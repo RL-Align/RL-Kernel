@@ -206,6 +206,9 @@ void launch_fwd(
         has_bias,
         silu
     );
+#if !defined(USE_ROCM)
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+#endif
 }
 
 }  // namespace
@@ -223,6 +226,9 @@ void causal_conv1d_packed_forward_cuda(
     int64_t product_round
 ) {
     TORCH_CHECK(weight.size(1) <= kMaxWidth, "conv width must be <= ", kMaxWidth);
+#if !defined(USE_ROCM)
+    const c10::cuda::CUDAGuard device_guard(x.device());
+#endif
     const int64_t dim = x.size(1);
     const int n_seq = static_cast<int>(slots.size(0));
     if (x.size(0) > 0) {
@@ -260,6 +266,9 @@ void causal_conv1d_packed_forward_cuda(
                     dim,
                     static_cast<int>(weight.size(1))
                 );
+#if !defined(USE_ROCM)
+                C10_CUDA_KERNEL_LAUNCH_CHECK();
+#endif
             });
         });
     }
