@@ -137,7 +137,7 @@ def verify_ple_lookup(table: PLEParallelTable, indices: Tensor, rollout_rows: Te
     ):
         summary = [-1, -1, -1, -1]
     else:
-        expected = rollout_rows.detach().to(table.device)
+        expected = rollout_rows.detach().contiguous().to(table.device)
         mismatched = actor.view(torch.int16) != expected.view(torch.int16)
         summary = [indices.numel(), -1, -1, -1]
         if mismatched.any():

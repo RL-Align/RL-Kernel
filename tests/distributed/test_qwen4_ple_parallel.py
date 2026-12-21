@@ -90,11 +90,16 @@ def _exercise(rank, world, device, group):
     # A rank without requests must still see its peer's first bit mismatch.
     sample = ids[:rank].to(device)
     rollout = host[ids[:rank]].flatten(1)
+    if rank == 1:
+        # An interleaved capture stays strided even when the rank has just one token.
+        backing = torch.stack((torch.zeros_like(rollout), rollout), dim=-1)
+        rollout = backing[..., 1]
+        assert not rollout.is_contiguous()
     assert verify_ple_lookup(table, sample, rollout) == 16 * world * (world - 1) // 2
     with pytest.raises(ValueError, match="rank 1: expected"):
         verify_ple_lookup(table, sample, None if rank == 1 else rollout)
     if rank == 1:
-        rollout.view(torch.int16)[0, 2 * 8 + 3] ^= 1
+        backing.view(torch.int16)[0, 2 * 8 + 3, 1] ^= 1
     with pytest.raises(ValueError, match="rank 1, token 0, head 2, channel 3"):
         verify_ple_lookup(table, sample, rollout)
 
