@@ -114,7 +114,9 @@ class TestAscendDetGemmCorrectness:
             (2, 96, 128),  # R=96 three full leaves
             (2, 32, 129),  # N=129 partial last tile
             (2, 32, 257),  # N=257 three tiles, partial last tile
-            (1, 32768, 32),  # R=32768 max contract depth
+            (1, 32768, 32),  # R=32768 old cap boundary
+            (1, 65536, 32),  # R>32768: deeper mid-split stack
+            (1, 151936, 32),  # R=vocab (Qwen3-8B LM-head backward, issue #761)
         ],
     )
     def test_forward_matches_tree_reference(self, shape):
@@ -294,6 +296,40 @@ class TestAscendDetGemmBackward:
         actual = _C_npu.det_gemm_ascend_da(dc, b)
 
         assert torch.equal(actual, expected)
+
+    def test_linear_backward_large_vocab_reduction_matches_reference(self):
+        # #761: DetGemmAscendOp.linear backward computes dA = grad @ weight,
+        # i.e. a reduction over the vocab-sized N (=151936) that the old
+        # TREE_DEPTH=10 cap rejected. Small M/K keep the tree reference cheap.
+        # weight has no grad, so only dA is produced.
+        op = _get_op()
+        m, k, n = 2, 64, 151936
+        a = _rand(m, k, seed=20).requires_grad_(True)
+        weight = _rand(n, k, seed=21)  # physical [N, K]
+        g = _rand(m, n, seed=22)
+        op.linear(a, weight).backward(g)
+        ref = _k_tree_gemm(g, weight)  # dA = grad[M,N] @ weight[N,K], R=N=151936
+        assert tuple(a.grad.shape) == (m, k)
+        torch.testing.assert_close(a.grad.float(), ref.float(), atol=_ATOL, rtol=_RTOL)
+
+    def test_reduction_above_max_r_raises(self):
+        # MAX_REDUCTION_LEN = TREE_LEAF << TREE_DEPTH = 32 * 2^20 = 33,554,432.
+        # One past the widened boundary must fail closed in both DetGemmAscendOp
+        # and the C++ host dispatch (#761, #563) without allocating large buffers.
+        from rl_engine import _C_npu
+        from rl_engine.backends.ascend.gemm.det_gemm import (
+            ASCEND_DET_GEMM_MAX_REDUCTION_LEN,
+        )
+
+        op = _get_op()
+        r = ASCEND_DET_GEMM_MAX_REDUCTION_LEN + 1  # 33554433
+        assert r == (32 << 20) + 1
+        a = torch.empty((0, r), dtype=torch.bfloat16, device="npu")
+        b = torch.empty((r, 1), dtype=torch.bfloat16, device="npu")
+        with pytest.raises(ValueError, match=r"exceeds max supported 33554432"):
+            op(a, b)
+        with pytest.raises(RuntimeError, match=r"R must be <= 33554432"):
+            _C_npu.det_gemm_ascend_fwd(a, b)
 
 
 # ---------------------------------------------------------------------------
@@ -513,4 +549,3 @@ class TestAscendDetGemmFP32Accum:
         assert isinstance(DetGemmAscendOp(), DetGemmAscendOp)
         assert isinstance(DetGemmAscendFP32AccumOp(), DetGemmAscendFP32AccumOp)
         assert bf16_res.descriptor.backend_id != fp32_res.descriptor.backend_id
-
