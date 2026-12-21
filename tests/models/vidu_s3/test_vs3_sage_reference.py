@@ -7,6 +7,7 @@ from __future__ import annotations
 import pytest
 import torch
 
+from benchmarks.vidu_s3 import row23_sage_audit as audit
 from benchmarks.vidu_s3 import sage_reference as ref
 
 H, D = 3, 16
@@ -93,3 +94,24 @@ def test_fp8_value_quantiser_roundtrip():
     back = codes.float() * scale[:, None]
     assert ((back - v.float()).norm() / v.float().norm()).item() < 0.08
     assert codes.dtype == torch.float8_e4m3fn and scale.shape == (1, H, D)
+
+
+def test_fp8_value_quantiser_handles_an_all_zero_channel():
+    v = _x(40, 3)
+    want_codes, want_scale = ref.quant_v_per_channel(v)
+    v0 = v.clone()
+    v0[:, :, 1, 5] = 0
+    codes, scale = ref.quant_v_per_channel(v0)
+    assert scale[0, 1, 5] == 0 and torch.all(codes.float()[:, :, 1, 5] == 0)
+    assert torch.isfinite(codes.float()).all()
+    keep = torch.ones(H, D, dtype=torch.bool)
+    keep[1, 5] = False  # every other channel keeps its bits
+    assert torch.equal(codes.float()[:, :, keep], want_codes.float()[:, :, keep])
+    assert torch.equal(scale[:, keep], want_scale[:, keep])
+
+
+def test_one_sequence_per_call_reads_the_call_sites():
+    good = "out = sage_attention(q[None], torch.cat(k)[None], v[None])[0]\n"
+    assert audit.one_sequence_per_call(good)
+    assert not audit.one_sequence_per_call(good + "o = flash_attn_func(q, k[None], v[None])\n")
+    assert not audit.one_sequence_per_call("x = 1\n")  # no call found is not a pass
