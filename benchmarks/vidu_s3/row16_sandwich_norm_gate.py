@@ -228,9 +228,12 @@ def main() -> int:
             f"fwd.modulate.eager.{order}.T{big}",
             lambda: ops.modulate(x, tbl[2, 0], weight_in_fp32=w32),
         )
+        # Same work as the eager arm: one table row broadcast over the stream.
         gate.time(
             f"fwd+bwd.gated_residual.strict.{order}.T{big}",
-            lambda: grads(f_g, cot, x, y, t32),
+            lambda: grads(
+                lambda x_, y_, t_: sn.gated_residual(x_, y_, t_, 2, 1, order=order), cot, x, y, t32
+            ),
             iters=5,
         )
         gate.time(

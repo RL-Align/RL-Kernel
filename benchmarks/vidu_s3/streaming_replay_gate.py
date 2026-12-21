@@ -51,11 +51,17 @@ from rl_engine.models.vidu_s3.joint_attention import (  # noqa: E402
 from rl_engine.reference.vidu_s3.block import GOLDEN, Kernels  # noqa: E402
 from rl_engine.validation.models.vidu_s3_trajectory import tensor_digest  # noqa: E402
 
+# Weights whose gradient must exist and repeat. AdaLN is not among them: the replay
+# reads precomputed tables, and the row 15 gate covers that gradient.
 GRAD_NAMES = (
     "self_attention.x_qkv.weight",
     "self_attention.x_proj.weight",
-    "x_adamod.modulate_proj.weight",
 )
+
+
+def grads_match(grads: dict, reference: dict) -> bool:
+    """Equal digests for every name; a missing gradient is a failure, not a match."""
+    return bool(grads) and None not in grads.values() and grads == reference
 
 
 def kernels_for(arm: str, cfg: ViduS3Config, *, replay: bool, placement=None) -> Kernels:
@@ -143,7 +149,7 @@ def run_fixture(name: str, fx: S.AvatarFixture, sessions: dict, windows: dict, a
                             )
                             S.probe_loss(rp2.velocities).backward()
                             grads_ref = S.grad_digests(tfx2, GRAD_NAMES)
-                        entry["grads_equal_to_unplaced_replay"] = grads == grads_ref
+                        entry["grads_equal_to_unplaced_replay"] = grads_match(grads, grads_ref)
                         entry["pass"] = entry["pass"] and entry["grads_equal_to_unplaced_replay"]
                     out.append(entry)
                     status = (
@@ -230,6 +236,7 @@ def main() -> None:
             if not r["pass"]
         ][:10],
     }
+    pathlib.Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(report, f, indent=2, sort_keys=True)
     print(
