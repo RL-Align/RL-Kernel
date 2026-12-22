@@ -391,9 +391,14 @@ def block_schedule(expert_offsets: torch.Tensor, num_rows: int) -> torch.Tensor:
     return sched
 
 
-def _block_n(n_size: int, split: bool) -> int:
-    """Output tile width: a property of N and of the split path, never of the rows."""
-    block_n = SPLIT_BLOCK_N if split else BLOCK_N
+def _block_n(n_size: int, split: bool, fp32_out: bool = False) -> int:
+    """Output tile width: a property of N, the dtype and the split, never of the rows.
+
+    An FP32 store of a width that is not a multiple of 16 goes through shared memory,
+    which a 256-wide tile does not leave free. The width does not change the bytes.
+    """
+    narrow = split or (fp32_out and n_size % 16 != 0)
+    block_n = SPLIT_BLOCK_N if narrow else BLOCK_N
     return max(MIN_BLOCK_N, min(block_n, triton.next_power_of_2(n_size)))
 
 
@@ -546,7 +551,7 @@ def grouped_gemm(
         raise ValueError("the hi/mid/lo split path takes plain rows (no gather, LoRA or GELU)")
     if gelu and out_dtype != torch.bfloat16:
         raise ValueError("the GELU epilogue is defined on BF16 outputs")
-    block_n = _block_n(n_size, split)
+    block_n = _block_n(n_size, split, out_dtype == torch.float32)
     w_block = [1, block_n, BLOCK_K] if weight_layout == "nk" else [1, BLOCK_K, block_n]
     device = x.device
     out = torch.empty((num_rows, n_size), device=device, dtype=out_dtype)

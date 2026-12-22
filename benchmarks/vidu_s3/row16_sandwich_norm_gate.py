@@ -124,6 +124,30 @@ def main() -> int:
                 failing=len(bad),
                 first=bad[:6],
             )
+        if order == "pro":
+            # The fp32 statistic itself: bf16 outputs hide most of its one-ulp changes.
+            def eager_rstd(v):
+                return torch.rsqrt(v.float().square().mean(-1, keepdim=True) + 1e-6)
+
+            slices = [(i, m) for m in [*range(1, 65), 300] for i in (0, 5, big - m)]
+            for tag, fn, gated in (
+                ("strict", lambda v: sn.pro_norm(v)[1], True),
+                ("eager_prior_art", eager_rstd, False),
+            ):
+                whole = fn(x)
+                bad = [
+                    (i, m) for i, m in slices if not torch.equal(fn(x[i : i + m]), whole[i : i + m])
+                ]
+                gate.flag(
+                    f"{tag}.statistic_row_invariance.pro",
+                    not bad,
+                    kind="invariant",
+                    gated=gated,
+                    cases=len(slices),
+                    failing=len(bad),
+                    first=bad[:6],
+                )
+            gate.bitwise("pro.statistic_vs_eager", sn.pro_norm(x)[1], eager_rstd(x))
         full = sn.rms_norm(x, order=order)
         ok = all(
             torch.equal(sn.rms_norm(x[i : i + 1], order=order), full[i : i + 1])
