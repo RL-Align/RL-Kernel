@@ -1,5 +1,8 @@
 # Full H3 qualification (in progress)
 
+The end-to-end RL recipe (MiniMax-H3 FlowGRPO LoRA in verl-omni, RL-Kernel R/R against the stock
+baseline, image and layouts) is in `scripts/h3_verl_omni/README.md`.
+
 The existing block-0 evidence remains a single-block result. This extension has
 not yet qualified the complete model or generation quality.
 

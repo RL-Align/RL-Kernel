@@ -39,7 +39,8 @@ and an engine LoRA (the LoRA lives on the actor's model: ``h3_lora``).
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
@@ -47,6 +48,7 @@ from typing import Any
 import torch
 
 CONTRACT = "h3-omni-rollout-v1"
+ROLLOUT_ATTENTIONS = ("h3_full", "fa4")  # the grid attentions an actor can run (h3_tp.ATTENTIONS)
 
 # vLLM-Omni 6039984e ``MiniMaxH3DiTModel.forward``'s keyword contract.
 KNOWN_KWARGS = frozenset(
@@ -336,6 +338,50 @@ def tensor_digest(t: torch.Tensor) -> str:
     return h.hexdigest()
 
 
+_DIGEST_THREADS = 8
+_digest_pool: ThreadPoolExecutor | None = None
+
+
+def tensor_digests(tensors: Sequence[torch.Tensor]) -> list[str]:
+    """``tensor_digest`` of every tensor, for many tensors at once (a LoRA is 650 of them).
+
+    The tensors of one accelerator and dtype cross to the host as one buffer (one transfer, not
+    one per tensor), and the hashes run on a few threads (SHA-256 releases the GIL). The digests
+    are ``tensor_digest``'s: the same header and the same bytes.
+    """
+
+    global _digest_pool
+    held = [t.detach() for t in tensors]
+    views: list[Any] = [None] * len(held)
+    groups: dict[tuple[torch.device, torch.dtype], list[int]] = {}
+    for i, t in enumerate(held):
+        if t.numel() == 0:
+            views[i] = b""
+        elif t.device.type == "cpu":
+            views[i] = memoryview(t.contiguous().reshape(-1).view(torch.uint8).numpy()).cast("B")
+        else:
+            groups.setdefault((t.device, t.dtype), []).append(i)
+    for indices in groups.values():
+        flat = torch.cat([held[i].reshape(-1) for i in indices]).cpu()
+        whole = memoryview(flat.view(torch.uint8).numpy()).cast("B")
+        offset = 0
+        for i in indices:
+            size = held[i].numel() * held[i].element_size()
+            views[i] = whole[offset : offset + size]
+            offset += size
+
+    def one(i: int) -> str:
+        h = hashlib.sha256(f"{held[i].dtype}|{tuple(held[i].shape)}|".encode())
+        h.update(views[i])
+        return h.hexdigest()
+
+    if len(held) < 2:
+        return [one(i) for i in range(len(held))]
+    if _digest_pool is None:
+        _digest_pool = ThreadPoolExecutor(_DIGEST_THREADS, thread_name_prefix="rlk-h3-digest")
+    return list(_digest_pool.map(one, range(len(held))))
+
+
 def inputs_digest(inputs: Mapping[str, Any]) -> str:
     """One SHA-256 over every tensor input (by name) of a model call."""
 
@@ -358,7 +404,8 @@ class H3OmniModelBinding:
     ``model`` is the Diffusers-layout H3 (``h3_sharded_load.load_sharded_model`` for ``grid``'s
     ``(tp, tp_rank)``), ``grid`` an ``h3_tp.Grid`` with ``cp == 1``. ``record(kwargs, inputs,
     outputs)`` (optional) sees each request's DiT kwargs, Diffusers inputs and outputs; the G3
-    report uses it to replay a step on the canonical model.
+    report uses it to replay a step on the canonical model. ``ops`` (``h3_block.CandidateOps``)
+    is resolved on the first call and kept.
     """
 
     model: torch.nn.Module
@@ -376,8 +423,11 @@ class H3OmniModelBinding:
     def __post_init__(self) -> None:
         if self.grid.cp != 1:
             raise ValueError("the rollout grid is TP only (cp == 1)")
-        if self.grid.attention != "h3_full":
-            raise ValueError("the rollout runs the actor's attention: Grid(attention='h3_full')")
+        if self.grid.attention not in ROLLOUT_ATTENTIONS:
+            raise ValueError(
+                f"the rollout runs the actor's attention, one of {ROLLOUT_ATTENTIONS}: "
+                f"got Grid(attention={self.grid.attention!r})"
+            )
 
     def forward(self, *, pdd_step: Any = None, **kwargs: Any) -> tuple[torch.Tensor, torch.Tensor]:
         from rl_engine.validation.models import h3_lora
@@ -386,6 +436,10 @@ class H3OmniModelBinding:
 
         check_call(kwargs, pdd_step)
         h3_lora.require_refiner_lora_supported(self.model, strict_boundaries=self.strict_boundaries)
+        if self.ops is None:  # resolved once per binding, as the actor does (h3_grid_actor.ops)
+            from rl_engine.validation.models import h3_block as hb
+
+            self.ops = hb.CandidateOps()
         requests = split_requests(kwargs)
         videos, audios = [], []
         with (
@@ -394,10 +448,13 @@ class H3OmniModelBinding:
             pm.parallel_model_execution(
                 self.model,
                 self.grid,
-                sp=False,
+                # sequence parallelism for a request whose rows split evenly over the TP ranks
+                # (the reduce-scatter instead of the all-reduce; same bytes by h3-parallel-v2)
+                sp="auto",
                 trace=FullModelTrace(),
                 ops=self.ops,
                 strict_boundaries=self.strict_boundaries,
+                rows_through=True,
             ),
         ):
             for request in requests:
@@ -503,6 +560,7 @@ class H3OmniModelHandle:
     transformer: torch.nn.Module
     binding: H3OmniModelBinding
     released: int = 0
+    pool_bytes_returned: int = 0
     _previous: Any = _ABSENT
 
     def remove(self) -> None:
@@ -528,10 +586,12 @@ class H3OmniModelHandle:
             "tp": grid.tp,
             "tp_rank": grid.tp_rank,
             "attention": grid.attention,
+            "lora_gemm": grid.lora_gemm,
             "strict_boundaries": self.binding.strict_boundaries,
             "sdpa_backends_outside_the_call": sdpa_backends_enabled(),
             "tp_collective": type(grid.tp_collective).__name__ if grid.tp_collective else None,
             "engine_parameter_bytes_released": self.released,
+            "sleep_pool_bytes_returned": self.pool_bytes_returned,
             "calls": self.binding.calls,
             "lora": bool(getattr(self.binding.model.transformer_blocks[0], pm.LORA_ATTR, None)),
             "record_errors": list(self.binding.record_errors),
@@ -558,6 +618,43 @@ def release_engine_weights(transformer: torch.nn.Module) -> int:
                     else empty
                 )
     return freed
+
+
+SLEEP_POOL_WEIGHTS_TAG = "weights"  # vLLM's CuMemAllocator tag for the engine's weights
+
+
+def return_released_pool_memory() -> int:
+    """Give the device the memory of released engine weights that vLLM's sleep mode still maps.
+
+    With sleep mode on, vLLM-Omni allocates the pipeline's weights in ``CuMemAllocator``'s
+    ``"weights"`` pool. A tensor freed there goes back to that pool, and
+    ``torch.cuda.empty_cache()`` does not return a pluggable allocator's segments
+    (pytorch/pytorch#145168, noted in ``vllm/device_allocator/cumem.py``), so after
+    ``release_engine_weights`` the engine's DiT (one TP shard, ~16 GiB per rank for H3 at TP 4)
+    stays mapped next to the bound model, and every later ``sleep`` backs it up as well. vLLM
+    returns a pool's free segments with ``CuMemAllocator._trim`` once it stops allocating from that
+    pool; the weights pool is not allocated from after loading, so the same call is applied here.
+
+    Returns the bytes returned (0 without sleep mode, i.e. when vLLM made no allocator in this
+    process, or when vLLM's allocator has no ``_trim``).
+    """
+
+    import gc
+    import sys
+
+    cumem = sys.modules.get("vllm.device_allocator.cumem")
+    allocator = getattr(getattr(cumem, "CuMemAllocator", None), "instance", None)
+    trim = getattr(allocator, "_trim", None)
+    pools = getattr(allocator, "allocator_and_pools", {}).get(SLEEP_POOL_WEIGHTS_TAG, [])
+    if allocator is None or trim is None or not pools:
+        return 0
+    gc.collect()  # the released tensors must be freed back to the pool first
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+    before = allocator.get_current_usage()
+    for pool, _ in pools:
+        trim(pool)
+    return before - allocator.get_current_usage()
 
 
 def disable_engine_dit(transformer: torch.nn.Module, reason: str) -> None:
@@ -589,11 +686,9 @@ def install_h3_omni_model(
     )
     if release_weights:
         handle.released = release_engine_weights(transformer)
+        handle.pool_bytes_returned = return_released_pool_memory()
     transformer.forward = binding.forward
     return handle
-
-
-GRID_COLLECTIVE_BYTES = 256 << 20  # capacity of the rollout grid's DeterministicCollective
 
 
 def grid_collective_staging_bytes(tp: int) -> int:
@@ -604,17 +699,38 @@ def grid_collective_staging_bytes(tp: int) -> int:
     this much once in a gathered phase first.
     """
 
+    from rl_engine.backends.cuda.model_specific.minimax_h3 import parallel as par
     from rl_engine.distributed.algorithms import collectives as col
 
     if tp == 1:
         return 0
     return col._COLLECTIVE_STAGING_FRAMES * (
-        GRID_COLLECTIVE_BYTES + col._COLLECTIVE_FRAME_METADATA_BYTES
+        par.GRID_COLLECTIVE_BYTES + col._COLLECTIVE_FRAME_METADATA_BYTES
     )
 
 
-def tp_grid_from_group(group: Any, tp_rank: int, tp: int, device: Any = None):
-    """``h3_tp.Grid(tp, 1)`` on an existing TP process group (vLLM's), with #701's collective."""
+def tp_grid_from_group(
+    group: Any,
+    tp_rank: int,
+    tp: int,
+    device: Any = None,
+    attention: str = "h3_full",
+    lora_gemm: str = "ieee",
+):
+    """``h3_tp.Grid(tp, 1)`` on an existing TP process group (vLLM's), with #701's collective.
+
+    ``attention`` (``h3_full``, #553, or ``fa4``) and ``lora_gemm`` (``parallel_lora.GEMMS``) are
+    the actor's: the rollout's DiT calls equal the training forward only if both run the same.
+    """
+
+    if attention not in ROLLOUT_ATTENTIONS:
+        raise ValueError(
+            f"rollout attention must be one of {ROLLOUT_ATTENTIONS}, got {attention!r}"
+        )
+    from rl_engine.backends.cuda.model_specific.minimax_h3 import parallel as par
+    from rl_engine.backends.cuda.model_specific.minimax_h3 import parallel_lora as pl
+
+    pl.check_gemm(lora_gemm)
 
     from rl_engine.distributed.algorithms.collectives import DeterministicCollective
     from rl_engine.validation.models import h3_tp
@@ -622,5 +738,8 @@ def tp_grid_from_group(group: Any, tp_rank: int, tp: int, device: Any = None):
     collective = None
     if tp > 1:
         device = torch.cuda.current_device() if device is None else device
-        collective = DeterministicCollective(group, device, max_size_bytes=GRID_COLLECTIVE_BYTES)
-    return h3_tp.Grid(tp, 1, tp_rank, 0, collective, None, "h3_full", "ring")
+        collective = DeterministicCollective(
+            group, device, max_size_bytes=par.GRID_COLLECTIVE_BYTES
+        )
+    cp_mode = "ring" if attention == "h3_full" else "ulysses"  # cp == 1: no CP exchange either way
+    return h3_tp.Grid(tp, 1, tp_rank, 0, collective, None, attention, cp_mode, lora_gemm=lora_gemm)

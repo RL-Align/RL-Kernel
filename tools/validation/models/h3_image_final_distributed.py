@@ -418,7 +418,7 @@ def run(args: argparse.Namespace) -> int:
             local_size=args.local_size if args.tp > args.local_size else None,
             attention="h3_full",
             cp_mode=args.cp_mode,
-            max_size_bytes=hp.collective_bytes(args.cp, lengths),
+            collective_bytes=hp.collective_bytes(args.cp, lengths),
         )
         if world > 1
         else hp.canonical_grid()
