@@ -29,6 +29,11 @@ other rows (batch-, position- and packing-invariant):
   GPUs are not guaranteed; in the row 17 gate the forward digests did match between
   B200 and H100 (3 of 3 shapes). Products with an fp32 operand (the LoRA ``z`` /
   ``dz`` terms) use ``"ieee"``.
+* ``"tma"``: the row 20 grouped GEMM (``grouped_gelu_gemm``) as one dense group:
+  bf16 tensor cores, 128 x 256 x 64 tiles fed by TMA, fp32 accumulate, K in order, no
+  split-K. Same invariances as ``"tc"`` and faster; SM90 and later. Products with one
+  fp32 operand split it into hi + mid + lo bf16 pieces, whose products are exact in
+  fp32, instead of leaving the tensor cores. Bytes differ from ``"tc"`` (other tiles).
 * ``"ieee"``: operands widened to fp32, ``fma`` in k order (no tensor cores).
   Deterministic and invariant on a given GPU, but not portable: in the row 17 gate
   every ``ieee`` digest (and every LoRA ``dA`` digest, which goes through this path)
@@ -67,16 +72,24 @@ import triton
 from torch import Tensor
 
 from rl_engine.backends.shared.triton.gemm import det_gemm as _det_gemm
+from rl_engine.backends.shared.triton.moe import grouped_gelu_gemm as gg
 from rl_engine.ops.autograd.backward_runtime import record_backward
 
-Gemm = Literal["tc", "ieee", "torch"]
+Gemm = Literal["tma", "tc", "ieee", "torch"]
 Kind = Literal["gelu", "swiglu"]
 F32 = torch.float32
 BF = torch.bfloat16
 GEMM_CONTRACT = {
+    "tma": f"rlkernel.{gg.ARITHMETIC_CONTRACT}",
     "tc": "rlkernel.det_gemm.triton_fp32acc.64x64x32.bf16-tensorcore",
     "ieee": "rlkernel.det_gemm.triton_fp32acc.64x64x32.ieee",
     "torch": "torch.nn.functional.linear(cuBLAS)",
+}
+
+
+KERNEL_ID = {
+    "tma": "rl_engine.backends.shared.triton.moe.grouped_gelu_gemm._grouped_gemm_kernel",
+    "tc": "rl_engine.backends.shared.triton.gemm.det_gemm._det_gemm_fp32_kernel",
 }
 
 
@@ -125,8 +138,51 @@ def mm(a: Tensor, b: Tensor, gemm: Gemm) -> Tensor:
     return c
 
 
+def _tma_ready(x: Tensor) -> Tensor:
+    """Row-major copy whose rows start on 16 bytes (TMA); no copy when ``x`` already is."""
+    if gg._tma_rows(x):
+        return x
+    align = 16 // x.element_size()
+    out = x.new_zeros((x.shape[0], -(-x.shape[1] // align) * align))
+    out[:, : x.shape[1]] = x
+    return out[:, : x.shape[1]]
+
+
+def _group(weight: Tensor) -> Tensor:
+    """``[1, N, K]`` weight of one dense group, with rows padded by zeros to 16 bytes."""
+    align = 16 // weight.element_size()
+    pad = -weight.shape[1] % align
+    return (F.pad(weight, (0, pad)) if pad else weight.contiguous())[None]
+
+
+def _tma_mm(x: Tensor, weight: Tensor, *, transpose: bool, dtype: torch.dtype) -> Tensor:
+    """``x W^T`` (``transpose``) or ``x W`` for a bf16 ``[N, K]`` weight; bf16 or fp32 ``x``."""
+    w = _group(weight)
+    x = _tma_ready(x)
+    if transpose and w.shape[2] != x.shape[1]:  # zero columns only
+        x = _tma_ready(F.pad(x, (0, w.shape[2] - x.shape[1])))
+    layout = "nk" if transpose else "kn"
+    y = gg.grouped_gemm(x, w, None, x.shape[0], weight_layout=layout, out_dtype=dtype)
+    return y if transpose else y[:, : weight.shape[1]]
+
+
+def _tma_outer(a: Tensor, b: Tensor, dtype: torch.dtype) -> Tensor:
+    """``a^T b`` summed over the rows in a fixed order; ``a`` bf16 or fp32, ``b`` bf16."""
+    return gg.grouped_wgrad(_tma_ready(a), _tma_ready(b), None, out_dtype=dtype)[0]
+
+
 def _linear32(x: Tensor, weight: Tensor, lora: LoRA | None, gemm: Gemm) -> tuple[Tensor, Tensor]:
-    """``x W^T (+ s (x A^T) B^T)`` in fp32; returns ``(y32, z)`` (``z`` empty without LoRA)."""
+    """``x W^T (+ s (x A^T) B^T)`` in fp32; returns ``(y32, z)`` (``z`` empty without LoRA).
+
+    Without LoRA the ``"tma"`` product comes back in bf16, rounded once by the kernel.
+    """
+    if gemm == "tma":
+        if lora is None:
+            y = _tma_mm(x, weight, transpose=True, dtype=BF)
+            return y, y.new_empty(0)
+        y = _tma_mm(x, weight, transpose=True, dtype=F32)
+        z = _tma_mm(x, lora.a, transpose=True, dtype=F32)
+        return y + lora.scale * _tma_mm(z, lora.b, transpose=True, dtype=F32), z
     y = mm(x, weight.t(), gemm)
     if lora is None:
         return y, y.new_empty(0)
@@ -166,8 +222,28 @@ def _act_bwd(kind: Kind, d: Tensor, h: Tensor) -> Tensor:
 # ----------------------------------------------------------------------------- autograd
 
 
+def _dx(dy: Tensor, weight: Tensor, gemm: Gemm, *, lora: bool) -> Tensor:
+    """``dy W``; bf16 from the ``"tma"`` kernel when nothing is added to it, else fp32."""
+    if gemm == "tma":
+        return _tma_mm(dy, weight, transpose=False, dtype=F32 if lora else BF)
+    return mm(dy, weight, gemm)
+
+
+def _dw(dy: Tensor, x: Tensor, gemm: Gemm, dtype: torch.dtype) -> Tensor:
+    """``dy^T x``, tokens in ascending order."""
+    if gemm == "tma":
+        return _tma_outer(dy, x, dtype)
+    return mm(dy.t(), x, gemm).to(dtype)
+
+
 def _lora_backward(dy, x, z, lora: LoRA, gemm: Gemm, need_a: bool, need_b: bool, need_x: bool):
     """Returns ``(dx_low32, dA, dB)`` of one LoRA linear for ``dy [T, N]`` and ``x [T, K]``."""
+    if gemm == "tma":
+        dz = lora.scale * _tma_mm(dy, lora.b, transpose=False, dtype=F32)
+        dx_low = _tma_mm(dz, lora.a, transpose=False, dtype=F32) if need_x else None
+        d_a = _tma_outer(dz, x, F32).to(lora.a.dtype) if need_a else None
+        d_b = (lora.scale * _tma_outer(z, dy, F32).t()).to(lora.b.dtype) if need_b else None
+        return dx_low, d_a, d_b
     dz = lora.scale * mm(dy, lora.b, gemm)  # [T, r]
     dx_low = mm(dz, lora.a, "ieee") if need_x else None
     d_a = mm(dz.t(), x, "ieee").to(lora.a.dtype) if need_a else None
@@ -196,22 +272,23 @@ class _DenseMLPFn(torch.autograd.Function):
         kind, gemm, s1, s2, x_shape = ctx.meta
         nx, nw1, nw2, na1, nb1, na2, nb2 = ctx.needs_input_grad[:7]
         dy = grad.contiguous().view(-1, w2.shape[0])
-        if gemm == "tc" and dy.dtype != BF:
+        if gemm in ("tc", "tma") and dy.dtype != BF:
             dy = dy.to(BF)
         # fc2
-        d_act = mm(dy, w2, gemm)
-        d_w2 = mm(dy.t(), act, gemm).to(w2.dtype) if nw2 else None
+        # The activation VJP reads fp32, so fc2's dx is never rounded to bf16 here.
+        d_act = _dx(dy, w2, gemm, lora=True)
+        d_w2 = _dw(dy, act, gemm, w2.dtype) if nw2 else None
         d_a2 = d_b2 = None
         if a2 is not None:
             low, d_a2, d_b2 = _lora_backward(dy, act, z2, LoRA(a2, b2, s2), gemm, na2, nb2, True)
             d_act = d_act + low
         # activation
         d_h = _act_bwd(kind, d_act, h)
-        if gemm == "tc":
+        if gemm in ("tc", "tma"):
             d_h = d_h.to(BF)
         # fc1
-        d_x = mm(d_h, w1, gemm) if nx else None
-        d_w1 = mm(d_h.t(), x2, gemm).to(w1.dtype) if nw1 else None
+        d_x = _dx(d_h, w1, gemm, lora=a1 is not None) if nx else None
+        d_w1 = _dw(d_h, x2, gemm, w1.dtype) if nw1 else None
         d_a1 = d_b1 = None
         if a1 is not None:
             low, d_a1, d_b1 = _lora_backward(d_h, x2, z1, LoRA(a1, b1, s1), gemm, na1, nb1, nx)
@@ -222,7 +299,7 @@ class _DenseMLPFn(torch.autograd.Function):
         record_backward(
             "vidu_s3_dense_mlp",
             kernel_id=(
-                "rl_engine.backends.shared.triton.gemm.det_gemm._det_gemm_fp32_kernel"
+                f"{KERNEL_ID['tma' if gemm == 'tma' else 'tc']}"
                 f"+torch.ops.aten.{'gelu' if kind == 'gelu' else 'silu'}_backward"
             ),
             impl=f"det_gemm_fp32acc_{gemm}_fp32_activation_vjp_unmerged_lora",
@@ -247,12 +324,16 @@ def _check(x: Tensor, w1: Tensor, w2: Tensor, kind: Kind, lora1, lora2, gemm: Ge
         raise ValueError("SwiGLU fc1 must have an even output width (gate, up)")
     if w2.dim() != 2 or w2.shape[1] != inner:
         raise ValueError(f"fc2 must be [N, {inner}], got {tuple(w2.shape)}")
+    if gemm == "tma" and torch.cuda.get_device_capability(x.device) < (9, 0):
+        raise ValueError("gemm='tma' needs SM90 or later; use gemm='tc'")
     for lora, (n_out, k_in) in ((lora1, w1.shape), (lora2, w2.shape)):
         if lora is None:
             continue
         if gemm == "torch":
             raise ValueError("gemm='torch' is the released reference path; it takes no LoRA")
         r = lora.a.shape[0]
+        if gemm == "tma" and (lora.a.dtype != BF or lora.b.dtype != BF):
+            raise TypeError("gemm='tma' takes bf16 LoRA factors")
         if lora.a.shape != (r, k_in) or lora.b.shape != (n_out, r):
             raise ValueError(
                 f"LoRA must be A [r, {k_in}] and B [{n_out}, r], got "
@@ -299,6 +380,49 @@ def gelu_mlp(x: Tensor, fc1: Tensor, fc2: Tensor, **kw) -> Tensor:
 def swiglu_mlp(x: Tensor, fc1: Tensor, fc2: Tensor, **kw) -> Tensor:
     """Mini ``GatedMLP``: gate-first chunk, fp32 SiLU product, bf16 hidden."""
     return dense_mlp(x, fc1, fc2, kind="swiglu", **kw)
+
+
+class _LinearFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, weight, bias):
+        x2 = x.contiguous().view(-1, x.shape[-1])
+        ctx.save_for_backward(x2, weight)
+        ctx.x_shape = x.shape
+        y = _tma_mm(x2, weight, transpose=True, dtype=BF if bias is None else F32)
+        if bias is not None:
+            y = (y + bias.float()).to(BF)
+        return y.view(*x.shape[:-1], weight.shape[0])
+
+    @staticmethod
+    def backward(ctx, grad):
+        x2, weight = ctx.saved_tensors
+        dy = grad.contiguous().view(-1, weight.shape[0])
+        d_x = d_w = d_b = None
+        if ctx.needs_input_grad[0]:
+            d_x = _dx(dy, weight, "tma", lora=False).view(ctx.x_shape)
+        if ctx.needs_input_grad[1]:
+            d_w = _dw(dy, x2, "tma", weight.dtype)
+        if ctx.needs_input_grad[2]:
+            d_b = dy.float().sum(0).to(BF)
+        record_backward(
+            "vidu_s3_strict_linear",
+            kernel_id=KERNEL_ID["tma"],
+            impl="grouped_gemm_dense_fp32acc",
+            family="triton",
+        )
+        return d_x, d_w, d_b
+
+
+def strict_linear(x: Tensor, weight: Tensor, bias: Tensor | None = None) -> Tensor:
+    """``F.linear`` on the ``"tma"`` GEMM: a row's bytes do not depend on the other rows."""
+    for name, t in (("x", x), ("weight", weight), ("bias", bias)):
+        if t is not None and (not t.is_cuda or t.dtype != BF):
+            raise TypeError(f"{name} must be a bf16 CUDA tensor")
+    if weight.dim() != 2 or weight.shape[1] != x.shape[-1]:
+        raise ValueError(f"weight {tuple(weight.shape)} does not match x {tuple(x.shape)}")
+    if bias is not None and bias.shape != (weight.shape[0],):
+        raise ValueError(f"bias must be [{weight.shape[0]}], got {tuple(bias.shape)}")
+    return _LinearFn.apply(x, weight, bias)
 
 
 def contract(gemm: Gemm) -> dict[str, str]:

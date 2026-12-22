@@ -75,6 +75,7 @@ class MoEProvenance:
     margin: Tensor | None  # fp32 [T]: key_K - key_{K+1}; None for replay
     expert_offsets: Tensor  # int32 [E + 1]
     impl: dict[str, str] = field(default_factory=dict)
+    logits: Tensor | None = None  # fp32 [T, E], detached
 
     def digest(self) -> dict[str, str]:
         def sha(t: Tensor) -> str:
@@ -222,7 +223,7 @@ def moe_strict(
     """Strict MoE FFN ``[T, H]`` -> ``[T, H]`` and its routing provenance."""
     if x.dim() != 2 or x.dtype != torch.bfloat16:
         raise ValueError("moe_strict expects BF16 [T, H] tokens")
-    weights, ids, _logits, margin = _RouterFn.apply(
+    weights, ids, logits, margin = _RouterFn.apply(
         x, w.proj, w.gate, w.expert_bias, w.top_k, replay_ids
     )
     plan = build_plan_cuda(ids, w.gate.shape[0], w.top_k)
@@ -241,5 +242,6 @@ def moe_strict(
             "experts": GEMM_IMPL_ID,
             "combine": vm.COMBINE_IMPL_ID,
         },
+        logits=logits.detach(),
     )
     return out, prov

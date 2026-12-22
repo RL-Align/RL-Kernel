@@ -9,11 +9,11 @@ usage: python benchmarks/vidu_s3/row17_dense_mlp_gate.py --out row17.json [--qui
 * ``gemm="torch"`` (cuBLAS + the same activations) bitwise vs the golden MLPs at the
   released geometry: Pro 4096 -> 24576 (block 0) and 4096 -> 16320 (conditions),
   Mini 4096 -> 2 x 10880;
-* ``gemm="tc"`` and ``"ieee"``: row/batch invariance (1 row, a slice, the batch),
+* ``gemm="tma"``, ``"tc"`` and ``"ieee"``: row/batch invariance (1 row, a slice, the batch),
   determinism, accuracy vs fp64 (sampled rows) against cuBLAS bf16's error;
 * LoRA r = 64 on fc1 and fc2: zero-B equals the base, backward determinism and
   token invariance, gradient accuracy vs fp64 autograd;
-* forward and forward+backward time: tc / ieee / eager cuBLAS.
+* forward and forward+backward time: tma / tc / ieee / eager cuBLAS.
 
 Arch notes: digests are compared only within one GPU type. Measured between B200
 and H100: the ``tc`` forward digests matched (3 of 3), while every ``ieee`` digest
@@ -99,7 +99,7 @@ def main() -> int:
                 dm.dense_mlp(x, w1, w2, kind=kind, gemm="torch"),
                 gold,
             )
-        for gemm in ("tc", "ieee"):
+        for gemm in ("tma", "tc", "ieee"):
             out = dm.dense_mlp(x, w1, w2, kind=kind, gemm=gemm)
             ok = torch.equal(dm.dense_mlp(x, w1, w2, kind=kind, gemm=gemm), out)
             gate.flag(f"{name}.{gemm}.forward_deterministic", ok, kind="deterministic")
@@ -125,17 +125,20 @@ def main() -> int:
         r = 64
         l1 = dm.LoRA(weight(r, K, 10), weight(width, r, 11), 0.5)
         l2 = dm.LoRA(weight(r, ff, 12), weight(K, r, 13), 0.5)
-        zero = dm.dense_mlp(
-            x,
-            w1,
-            w2,
-            kind=kind,
-            lora1=dm.LoRA(l1.a, torch.zeros_like(l1.b), 0.5),
-            lora2=dm.LoRA(l2.a, torch.zeros_like(l2.b), 0.5),
-        )
-        gate.bitwise(f"{name}.lora.zero_B_is_base", zero, dm.dense_mlp(x, w1, w2, kind=kind))
+        for gemm in ("tma", "tc"):
+            zero = dm.dense_mlp(
+                x,
+                w1,
+                w2,
+                kind=kind,
+                gemm=gemm,
+                lora1=dm.LoRA(l1.a, torch.zeros_like(l1.b), 0.5),
+                lora2=dm.LoRA(l2.a, torch.zeros_like(l2.b), 0.5),
+            )
+            base = dm.dense_mlp(x, w1, w2, kind=kind, gemm=gemm)
+            gate.bitwise(f"{name}.{gemm}.lora.zero_B_is_base", zero, base)
         cot = rand(T, K, seed=14)
-        for gemm in ("tc", "ieee") if T <= 1024 or not a.quick else ("tc",):
+        for gemm in ("tma", "tc", "ieee") if T <= 1024 or not a.quick else ("tma", "tc"):
 
             def run(xs=x, cs=cot, gemm=gemm):
                 leaves = [
