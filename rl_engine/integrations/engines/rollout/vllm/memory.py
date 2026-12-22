@@ -6,6 +6,13 @@ import textwrap
 from functools import wraps
 
 
+def _uses_dsv4_tp_exact(config) -> bool:
+    """Only DeepSeek-V4(.1) rollouts run the exact TP gathers in ``tp_exact``."""
+    hf_config = getattr(getattr(config, "model_config", None), "hf_config", None)
+    architectures = getattr(hf_config, "architectures", None) or ()
+    return any("DeepseekV4" in str(arch) for arch in architectures)
+
+
 def prepare_worker_ipc(worker):
     """Create resident IPC arenas before entering vLLM's offloadable pool."""
     import os
@@ -17,14 +24,15 @@ def prepare_worker_ipc(worker):
 
     config = worker.vllm_config
     tp = get_tp_group()
-    if tp.world_size > 1:
+    if tp.world_size > 1 and _uses_dsv4_tp_exact(config):
         # Capacity for the largest exact TP all-gather (see tp_exact.gather_last_dim).
         from .tp_exact import capacity_bytes
 
-        collective_for_group(
-            tp.device_group,
-            min_size_bytes=capacity_bytes(config.scheduler_config.max_num_batched_tokens, tp.world_size),
-        )
+        tokens = config.scheduler_config.max_num_batched_tokens
+        collective_for_group(tp.device_group, min_size_bytes=capacity_bytes(tokens, tp.world_size))
+    elif tp.world_size > 1:
+        # Other models keep the default arena; they do not use the DSV4 exact gathers.
+        collective_for_group(tp.device_group)
     cp = int(getattr(config.parallel_config, "prefill_context_parallel_size", 1))
     if cp > 1:
         from vllm.distributed import get_pcp_group
