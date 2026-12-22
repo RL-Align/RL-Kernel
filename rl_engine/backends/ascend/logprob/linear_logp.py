@@ -101,11 +101,15 @@ def _logical_groups(size, ranges, strict):
     ]
 
 
-def _tiles(groups, real):
+def _tiles(groups, real, *, backward=False):
     per_group = DEFAULT_NUM_VOCAB_TILES // 8
     for index, (lo, hi) in enumerate(groups):
         # Subdivide each canonical group without reference to the physical TP size.
         width = min(2048, max(1, (hi - lo + per_group - 1) // per_group))
+        # Backward only needs to respect the canonical hidden-gradient
+        # subtrees. Recompute wider slabs without crossing their boundaries.
+        if backward:
+            width = 2048
         for start in range(lo, min(hi, real), width):
             yield index, start, min(start + width, hi, real)
 
@@ -116,29 +120,41 @@ def _forward(x, weight, bias, ids, scale, part, chunk_rows):
     log_sum = torch.empty_like(maximum)
     selected = torch.empty_like(maximum)
     counts = [sum(1 for _ in _tiles(group, part.real)) for group in part.groups]
+    tiles = list(_tiles(part.local, part.real))
+    bounds = None
+    if len(tiles) > 1 and n:
+        bounds = torch.tensor(
+            [(lo - part.start, hi - part.start) for _, lo, hi in tiles],
+            dtype=torch.int64,
+            device=x.device,
+        )
+    local_ids = ids - part.start if part.start else ids
     for row in range(0, n, chunk_rows):
         rows = slice(row, row + chunk_rows)
         block = x[rows]
-        local = maximum.new_empty((counts[part.rank], len(block), 3))
-        for i, (_, lo, hi) in enumerate(_tiles(part.local, part.real)):
-            v = slice(lo - part.start, hi - part.start)
-            local[i] = _C_npu.fused_linear_logp_ascend_stats(
-                block,
-                weight[v],
-                None if bias is None else bias[v],
-                ids[rows] - lo,
-                None if scale is None else scale[rows],
+        inv = None if scale is None else scale[rows]
+        if bounds is not None:
+            # One grid over (vocabulary tile, token), with no dense logits.
+            local = _C_npu.fused_linear_logp_ascend_tiles(
+                block, weight, bias, local_ids[rows], inv, bounds
             )
+        elif tiles:
+            _, lo, hi = tiles[0]
+            v = slice(lo - part.start, hi - part.start)
+            local = _C_npu.fused_linear_logp_ascend_stats(
+                block, weight[v], None if bias is None else bias[v], ids[rows] - lo, inv
+            ).unsqueeze(0)
+        else:
+            local = maximum.new_empty((0, len(block), 3))
         stats = part.gather(local, counts)
         maxima, sums, targets = stats.unbind(-1)
-        m = maxima[0]
-        for other in maxima[1:]:
-            m = torch.maximum(m, other)
+        m = maxima.amax(0)
         terms = sums * (maxima - m).exp()
-        total, target = terms[0], targets[0]
-        for i in range(1, len(stats)):
-            total = total + terms[i]
-            target = target + targets[i]
+        # Only one tile owns each target. Keep the sum-exp fold in global order.
+        target = targets.sum(0)
+        total = terms[0]
+        for term in terms[1:]:
+            total = total + term
         maximum[rows], log_sum[rows], selected[rows] = m, total.log(), target
 
     valid = (ids >= 0) & (ids < part.real)
@@ -171,7 +187,7 @@ class _FusedLinearLogpAscendFunction(torch.autograd.Function):
         if need_h:
             partials = x.new_zeros((len(part.local), *x.shape), dtype=torch.float32)
         executed = False
-        for group, lo, hi in _tiles(part.local, part.real):
+        for group, lo, hi in _tiles(part.local, part.real, backward=True):
             if not len(ids):
                 break
             executed = True
@@ -226,7 +242,7 @@ class FusedLinearLogpAscendOp:
     backward_impl = _BACKWARD
 
     def __init__(self) -> None:
-        if not _NPU_EXT_AVAILABLE or not hasattr(_C_npu, "fused_linear_logp_ascend_stats"):
+        if not _NPU_EXT_AVAILABLE or not hasattr(_C_npu, "fused_linear_logp_ascend_tiles"):
             raise RuntimeError("Rebuild the Ascend extension with KERNEL_ALIGN_FORCE_ASCEND=1")
         self.op = _C_npu.fused_linear_logp_ascend
         self.last_run: dict[str, Any] = {}
@@ -381,7 +397,11 @@ class FusedLinearLogpAscendOp:
         )
         self.last_run = dict(
             actual_backend="ascend",
-            actual_kernel="rl_engine._C_npu.fused_linear_logp_ascend_stats",
+            actual_kernel=(
+                "rl_engine._C_npu.fused_linear_logp_ascend_tiles"
+                if len(list(_tiles(part.local, real))) > 1
+                else "rl_engine._C_npu.fused_linear_logp_ascend_stats"
+            ),
             fallback=False,
             tp_world_size=world,
             tp_rank=rank,

@@ -66,6 +66,14 @@ def lm_head_ascend(
     bias: torch.Tensor | None,
     output_fp32: bool,
 ) -> torch.Tensor: ...
+def fused_linear_logp_ascend_tiles(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    target: torch.Tensor,
+    inverse_temperature: torch.Tensor | None,
+    ranges: torch.Tensor,
+) -> torch.Tensor: ...
 def fused_linear_logp_ascend_stats(
     hidden: torch.Tensor,
     weight: torch.Tensor,

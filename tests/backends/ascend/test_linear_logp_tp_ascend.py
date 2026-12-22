@@ -28,6 +28,17 @@ class _CpuKernels:
         ).float()
 
     @classmethod
+    def fused_linear_logp_ascend_tiles(cls, x, w, b, ids, scale, bounds):
+        return torch.stack(
+            [
+                cls.fused_linear_logp_ascend_stats(
+                    x, w[lo:hi], None if b is None else b[lo:hi], ids - lo, scale
+                )
+                for lo, hi in bounds.tolist()
+            ]
+        )
+
+    @classmethod
     def fused_linear_logp_ascend_stats(cls, x, w, b, ids, scale):
         logits = cls.lm_head_ascend(x, w, b, True)
         if scale is not None:
@@ -53,7 +64,7 @@ def _bits(a, b, name, device):
         non_finite_count=int((~torch.isfinite(a) | ~torch.isfinite(b)).sum()),
         actual_backend="ascend" if device == "npu" else "cpu_simulation",
         actual_kernel=(
-            "fused_linear_logp_ascend_stats+rowwise" if device == "npu" else "_CpuKernels"
+            "fused_linear_logp_ascend_tiles+rowwise" if device == "npu" else "_CpuKernels"
         ),
     )
     print(json.dumps(record), flush=True)

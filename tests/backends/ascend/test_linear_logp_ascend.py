@@ -123,7 +123,7 @@ class TestAscendFusedLinearLogpCorrectness:
         bias = torch.randn(_VOCAB, device="npu", dtype=dtype)
         out = op(hidden, weight, target_ids, bias)
         assert op.last_run["fallback"] is False
-        assert op.last_run["actual_kernel"].endswith("fused_linear_logp_ascend_stats")
+        assert op.last_run["actual_kernel"] == "rl_engine._C_npu.fused_linear_logp_ascend_tiles"
         logits = torch.nn.functional.linear(
             hidden.cpu().double(), weight.cpu().double(), bias.cpu().double()
         )
@@ -270,3 +270,24 @@ def test_structural_megatron_training_step():
     (-result.logp.mean()).backward()
     optimizer.step()
     assert not torch.equal(before, w)
+
+
+@requires_ascend
+def test_ragged_grid_matches_individual_tile_statistics():
+    from rl_engine import _C_npu
+
+    x, w, ids = _make_inputs((7,), vocab=263, hidden=67)
+    bias = torch.randn(263, device=x.device)
+    scale = torch.linspace(0.5, 1.25, len(x), device=x.device)
+    tiles = [(0, 1), (1, 43), (43, 128), (128, 257)]
+    w[257:] = float("nan")
+    actual = _C_npu.fused_linear_logp_ascend_tiles(
+        x, w, bias, ids, scale, torch.tensor(tiles, device=x.device)
+    )
+    expected = torch.stack(
+        [
+            _C_npu.fused_linear_logp_ascend_stats(x, w[a:b], bias[a:b], ids - a, scale)
+            for a, b in tiles
+        ]
+    )
+    assert torch.equal(actual.cpu().view(torch.int32), expected.cpu().view(torch.int32))
