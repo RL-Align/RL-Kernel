@@ -1,0 +1,131 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+"""Versioned AI2V evidence. Tensor payloads stay outside the JSON manifest."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from dataclasses import dataclass
+
+import torch
+
+from rl_engine.validation.cross_config._execution import canonical_fingerprint
+from rl_engine.validation.cross_config._json import strict_json_loads
+from rl_engine.validation.cross_config.schema import SerializableModel
+
+SCHEMA = "longcat-video-avatar-1.6.ai2v.v1"
+PHASES = ("dmd",) * 4 + ("opsd",) * 4
+
+
+@dataclass(frozen=True)
+class CaptureProfile(SerializableModel):
+    """The checkpoint digest binds the component manifest, including both adapters."""
+
+    checkpoint_sha256: str
+    code_revision: str
+    device: str
+    driver: str
+    torch_version: str
+    dtype: str
+    attention_route: str
+    deterministic: bool
+    tf32: bool
+    scheduler_sha256: str
+
+    def __post_init__(self) -> None:
+        _check_digest(self.checkpoint_sha256)
+        _check_digest(self.scheduler_sha256)
+
+    @property
+    def identity(self) -> str:
+        return canonical_fingerprint(self.to_dict())
+
+
+def _check_digest(value: str) -> None:
+    if not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise ValueError("expected a SHA-256 digest")
+
+
+@dataclass(frozen=True)
+class TensorRecord(SerializableModel):
+    layout: str
+    dtype: str
+    shape: tuple[int, ...]
+    sha256: str
+
+    def __post_init__(self) -> None:
+        _check_digest(self.sha256)
+        if len(self.layout) != len(self.shape) or not self.dtype:
+            raise ValueError("expected a dtype and one layout axis per dimension")
+
+    @classmethod
+    def capture(cls, tensor: torch.Tensor, layout: str) -> TensorRecord:
+        """Hash dtype, axis order, shape and logical values without serializing tensor data."""
+        dtype, shape = str(tensor.dtype), tuple(tensor.shape)
+        digest = hashlib.sha256(json.dumps([layout, dtype, shape]).encode())
+        values = tensor.detach().contiguous().flatten().view(torch.uint8).cpu()
+        digest.update(memoryview(values.numpy()))
+        return cls(layout, dtype, shape, digest.hexdigest())
+
+
+@dataclass(frozen=True)
+class TraceStep(SerializableModel):
+    index: int
+    adapter: str
+    profile_id: str
+    prediction: TensorRecord
+    next_latents: TensorRecord
+
+
+@dataclass(frozen=True)
+class AvatarTrace(SerializableModel):
+    profile: CaptureProfile
+    initial_rng_state: TensorRecord
+    initial_latents: TensorRecord
+    image_mask: TensorRecord
+    audio_windows: TensorRecord
+    steps: tuple[TraceStep, ...]
+
+    def __post_init__(self) -> None:
+        if len(self.steps) != len(PHASES):
+            raise ValueError("expected eight AI2V steps")
+        profile_id = self.profile.identity
+        for i, step in enumerate(self.steps):
+            if type(step.index) is not int or step.index != i or step.adapter != PHASES[i]:
+                raise ValueError(f"expected step {i} with {PHASES[i]}")
+            if step.profile_id != profile_id:
+                raise ValueError(f"profile mismatch at step {i}")
+
+    def to_json(self, *, indent: int | None = None) -> str:
+        payload = {"schema": SCHEMA, **self.to_dict()}
+        payload["sha256"] = canonical_fingerprint(payload)
+        return json.dumps(payload, sort_keys=True, indent=indent)
+
+    @classmethod
+    def from_json(cls, text: str) -> AvatarTrace:
+        payload = strict_json_loads(text)
+        digest = payload.pop("sha256")
+        actual_digest = canonical_fingerprint(payload)
+        if payload.pop("schema") != SCHEMA:
+            raise ValueError("unsupported AI2V trace schema")
+        for name in ("initial_rng_state", "initial_latents", "image_mask", "audio_windows"):
+            payload[name] = _record(payload[name])
+        steps = tuple(_step(item) for item in payload.pop("steps"))
+        trace = cls(profile=CaptureProfile(**payload.pop("profile")), steps=steps, **payload)
+        if digest != actual_digest:
+            raise ValueError("AI2V trace digest mismatch")
+        return trace
+
+
+def _record(item: dict) -> TensorRecord:
+    return TensorRecord(shape=tuple(item.pop("shape")), **item)
+
+
+def _step(item: dict) -> TraceStep:
+    return TraceStep(
+        prediction=_record(item.pop("prediction")),
+        next_latents=_record(item.pop("next_latents")),
+        **item,
+    )
