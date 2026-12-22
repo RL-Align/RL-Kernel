@@ -339,3 +339,16 @@ def test_backward_layout_and_slab_bits(monkeypatch, dtype):
     for other in (run(*inputs), run(*(t.contiguous() for t in inputs))):
         for a, c in zip(baseline, other, strict=True):
             assert torch.equal(a.contiguous().view(torch.uint8), c.contiguous().view(torch.uint8))
+
+
+@requires_ascend
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("width", [1, 7, 32, 63, 64, 65, 128, 192, 256])
+def test_projection_panel_bits(dtype, width):
+    # A zero bias forces the original one-dot path with identical arithmetic.
+    op = _get_op()
+    x, w, _ = _make_inputs((35,), 131, width, dtype)
+    bias = torch.zeros(len(w), dtype=torch.float32, device=x.device)
+    actual = op(x, w)
+    reference = op(x, w, bias=bias)
+    assert torch.equal(actual.cpu().view(torch.uint8), reference.cpu().view(torch.uint8))
