@@ -5,15 +5,15 @@
 import argparse
 import hashlib
 import os
-from pathlib import Path
 import tempfile
 import urllib.request
+from pathlib import Path
 
 COMMIT = "326cffa38c9eda16bef19375ba55334e4d3acd59"
 SHA256 = "56db3b46c58f8fb30912d4564189b214e2c9a37fa2138a155b45a4ce51b5c844"
-SOURCE = f"https://raw.githubusercontent.com/ROCm/aiter/{COMMIT}/aiter/ops/triton/_triton_kernels/attention/sparse_mla_dsv4_train.py"
+SOURCE = f"https://raw.githubusercontent.com/ROCm/aiter/{COMMIT}/aiter/ops/triton/_triton_kernels/attention/sparse_mla_dsv4_train.py"  # noqa: E501
 WRAPPER_SHA256 = "ede08814720b9c783c7375cab9f95ee38bf6212ca77ba23149e33309b72842ff"
-WRAPPER_SOURCE = f"https://raw.githubusercontent.com/ROCm/aiter/{COMMIT}/aiter/ops/triton/attention/sparse_mla_dsv4_train.py"
+WRAPPER_SOURCE = f"https://raw.githubusercontent.com/ROCm/aiter/{COMMIT}/aiter/ops/triton/attention/sparse_mla_dsv4_train.py"  # noqa: E501
 
 
 def provision(output, source, expected_hash, environment_name):

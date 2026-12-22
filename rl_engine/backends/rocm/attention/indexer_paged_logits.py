@@ -78,7 +78,9 @@ def _fp8_dtype():
     return _sparse_module().FP8_DTYPE
 
 
-def paged_c4_logits(q_fp8, weights, cache_u8, block_table, ctx_lens, max_len, out, *, n_splits=N_SPLITS):
+def paged_c4_logits(
+    q_fp8, weights, cache_u8, block_table, ctx_lens, max_len, out, *, n_splits=N_SPLITS
+):
     """Logits [R, max_len] into ``out``; columns >= ctx are -inf.
 
     q_fp8 [R,H,D] fp8, weights [R,H] fp32, cache_u8 [P,64,132] uint8 block-flat
@@ -263,7 +265,14 @@ def paged_c4_logits_contiguous(
         table = seg_table[seg_id.to(device)]
     rel = torch.empty((rows, max_ctx), dtype=torch.float32, device=device)
     paged_c4_logits(
-        q_fp8, weights, cache, table, ctx_cpu.to(torch.int32).to(device), max_ctx, rel, n_splits=n_splits
+        q_fp8,
+        weights,
+        cache,
+        table,
+        ctx_cpu.to(torch.int32).to(device),
+        max_ctx,
+        rel,
+        n_splits=n_splits,
     )
     if not absolute_columns:
         return rel

@@ -253,6 +253,7 @@ class RLKNativeMegatronEngine(MegatronEngineWithLMHead):
 
     def forward_step(self, batch_iter, model, logits_processor_func, postprocess_micro_batch_func):
         from verl.utils import tensordict_utils as tu
+
         from rl_engine.ops.autograd.canonical_backward import (
             active_session,
             canonical_backward_session,

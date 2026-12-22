@@ -4,10 +4,10 @@ Run from the repository root with `python -m benchmarks.benchmark_joint_backward
 """
 
 import argparse
-from functools import partial
 import json
-from pathlib import Path
 import sys
+from functools import partial
+from pathlib import Path
 
 import torch
 
@@ -16,9 +16,14 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from benchmarks.benchmark_joint_attention import measure  # noqa: E402
-from rl_engine.backends.rocm.attention.joint_attention import AiterJointAttentionBackend  # noqa: E402
+from rl_engine.backends.rocm.attention.joint_attention import (  # noqa: E402
+    AiterJointAttentionBackend,
+)
 from rl_engine.contracts.operators.joint_attention import JointAttentionContract  # noqa: E402
-from rl_engine.models.deepseek_v4.joint_attention import JointAttentionPlan, JointMetadata  # noqa: E402
+from rl_engine.models.deepseek_v4.joint_attention import (  # noqa: E402
+    JointAttentionPlan,
+    JointMetadata,
+)
 from rl_engine.models.deepseek_v4.joint_autograd import JointAttentionAutograd  # noqa: E402
 from rl_engine.models.deepseek_v4.joint_backward import JointBackwardPlan  # noqa: E402
 from rl_engine.ops.autograd.canonical_backward import canonical_backward_session  # noqa: E402

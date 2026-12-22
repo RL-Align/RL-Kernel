@@ -8,6 +8,7 @@ from rl_engine.contracts.operators.joint_attention import (
     JointAttentionError,
 )
 from rl_engine.models.deepseek_v4.joint_attention import JointAttentionPlan, JointMetadata
+
 from .joint_attention_helpers import (
     ReferenceBackend,
     case,
@@ -227,11 +228,11 @@ def test_failed_workspace_is_not_reused(monkeypatch):
 
 def test_source_hash_guard_and_framework_same_boundary(tmp_path):
     from rl_engine.backends.rocm.attention.joint_attention import load_pinned_kernel
-    from rl_engine.integrations.engines.train.megatron.joint_attention import (
-        JointAttentionPlan as Train,
-    )
     from rl_engine.integrations.engines.rollout.vllm.joint_attention import (
         JointAttentionPlan as Rollout,
+    )
+    from rl_engine.integrations.engines.train.megatron.joint_attention import (
+        JointAttentionPlan as Train,
     )
 
     assert Train is Rollout

@@ -13,9 +13,7 @@ from rl_engine.integrations.engines.train.megatron.native_indexer import (
 
 
 def test_positive_native_auxiliary_coefficient_is_not_silently_changed():
-    core = SimpleNamespace(
-        indexer=object(), config=SimpleNamespace(dsa_indexer_loss_coeff=0.1)
-    )
+    core = SimpleNamespace(indexer=object(), config=SimpleNamespace(dsa_indexer_loss_coeff=0.1))
     with pytest.raises(ValueError, match="auxiliary coefficient zero"):
         bind_native_fp8_indexer(core, object())
 

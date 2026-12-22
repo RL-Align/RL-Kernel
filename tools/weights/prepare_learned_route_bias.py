@@ -4,8 +4,8 @@
 import argparse
 import hashlib
 import json
-from pathlib import Path
 import struct
+from pathlib import Path
 from urllib.request import Request, urlopen
 
 import torch

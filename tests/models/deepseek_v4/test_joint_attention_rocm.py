@@ -1,6 +1,6 @@
 import os
-from pathlib import Path
 import sys
+from pathlib import Path
 
 import pytest
 import torch
@@ -18,6 +18,7 @@ from rl_engine.models.deepseek_v4.joint_attention import (
     JointMetadata,
     gather_packed_joint_kv,
 )
+
 from .joint_attention_helpers import case, case_reference, record, reference_from_keys, same_bytes
 
 pytestmark = pytest.mark.skipif(

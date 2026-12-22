@@ -2,8 +2,8 @@
 """Indexer stable Top-512 (item 17) microbenchmarks against torch.topk."""
 
 import argparse
-from functools import partial
 import json
+from functools import partial
 from pathlib import Path
 
 import torch

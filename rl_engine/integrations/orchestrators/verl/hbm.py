@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Phase marks and a per-node HBM sampler, so every memory sample carries the phase it was taken in."""
+"""Phase marks and a per-node HBM sampler, so every memory sample carries the phase it was taken in."""  # noqa: E501
 
 import json
 import os
@@ -55,7 +55,7 @@ def sample_once(handles, node_ip):
 
 
 def start_sampler(node_ip, period=SAMPLE_SECONDS):
-    """Append one line per period for every GPU of this node to hbm-<node_ip>.jsonl (daemon thread)."""
+    """Append one line per period for every GPU of this node to hbm-<node_ip>.jsonl (daemon thread)."""  # noqa: E501
     path = _root() / f"hbm-{node_ip}.jsonl"
     stop = threading.Event()
 

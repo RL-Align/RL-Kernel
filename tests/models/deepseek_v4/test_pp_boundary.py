@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """DSV4 PP2 contract and stage handoff with a CPU test transport."""
 
-from pathlib import Path
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 import torch
@@ -106,9 +106,9 @@ def _rocm_pp2_worker(rank: int, rendezvous: str, scenario: str):
     try:
         config = ModelParallelConfig(
             pipeline_model_parallel_size=2,
-            pipeline_dtype=torch.bfloat16
-            if scenario == "bad_config" and rank == 0
-            else torch.float32,
+            pipeline_dtype=(
+                torch.bfloat16 if scenario == "bad_config" and rank == 0 else torch.float32
+            ),
         )
         if scenario == "bad_config":
             message = "matching dtype" if rank == 0 else "invalid PP plan"

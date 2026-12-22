@@ -19,10 +19,7 @@ def cuda_gate_reference(hidden, weight, *, entry):
     if entry == "cute":
         if hidden.shape[0] > 16:
             raise ValueError("mLite CuTe gate reference requires M <= 16")
-        from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
-            is_available,
-            ll_bf16_gemm,
-        )
+        from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import is_available, ll_bf16_gemm
 
         if not is_available():
             raise RuntimeError("the mLite CuTe gate reference is unavailable")

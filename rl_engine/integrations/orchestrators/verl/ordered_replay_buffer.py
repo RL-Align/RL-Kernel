@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-"""verl replay buffer whose batch order is a function of the data only (imported by verl via pkg://)."""
+"""verl replay buffer whose batch order is a function of the data only (imported by verl via pkg://)."""  # noqa: E501
 
 import transfer_queue as tq
 from transfer_queue import KVBatchMeta
+from verl.trainer.ppo.v1.replay_buffer import ReplayBuffer
 
 from rl_engine.integrations.orchestrators.verl.batch_order import (
     canonical_key_order,
     split_sample_key,
 )
-from verl.trainer.ppo.v1.replay_buffer import ReplayBuffer
 
 
 class OrderedReplayBuffer(ReplayBuffer):
@@ -17,11 +17,13 @@ class OrderedReplayBuffer(ReplayBuffer):
     The stock buffer lists keys in the order the samples finished, which changes the data-parallel balancing
     and the micro-batch order from run to run. verl does not pass the DAPO/refill settings to a custom
     sampler; the Plugin recipes do not use them (filter_groups off), so the defaults of the constructor apply.
-    """
+    """  # noqa: E501
 
     def _materialize_batch(self, partition_id, selected_prompt_uids, partition_snapshot):
         batch = super()._materialize_batch(partition_id, selected_prompt_uids, partition_snapshot)
-        fetched = tq.kv_batch_get(keys=batch.keys, partition_id=partition_id, select_fields=["index"])
+        fetched = tq.kv_batch_get(
+            keys=batch.keys, partition_id=partition_id, select_fields=["index"]
+        )
         dataset_index = {}
         column = fetched["index"]
         values = column.tolist() if hasattr(column, "tolist") else list(column)

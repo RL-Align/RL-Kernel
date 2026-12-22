@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Explicit sparse Indexer auxiliary/VJP profile; no inferred model geometry."""
 
-from dataclasses import asdict, dataclass
 import hashlib
 import json
 import math
+from dataclasses import asdict, dataclass
 
 from rl_engine.contracts.operators.attention import AttentionContractError
 

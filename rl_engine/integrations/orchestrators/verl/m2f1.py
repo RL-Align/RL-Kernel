@@ -16,7 +16,7 @@ def reconcile_visible_devices(environ=None):
     verl's vLLMHttpServer sets CUDA_VISIBLE_DEVICES to its replica's Ray GPU ids but leaves the container's
     HIP_VISIBLE_DEVICES, and the HIP runtime aborts when the two differ. The container lists GPUs 0-7 in order, so
     Ray's GPU ids are the HIP device ids and the CUDA value is the one to keep. Returns the value set, or None.
-    """
+    """  # noqa: E501
     environ = os.environ if environ is None else environ
     cuda, hip = environ.get("CUDA_VISIBLE_DEVICES"), environ.get("HIP_VISIBLE_DEVICES")
     if enabled() and cuda and hip and cuda != hip:
@@ -31,7 +31,7 @@ def deterministic_order():
 
 
 def recording():
-    """Debug recording of raw data (RLK_PLUGIN_RECORD=1); off, the Plugin writes only its own receipts."""
+    """Debug recording of raw data (RLK_PLUGIN_RECORD=1); off, the Plugin writes only its own receipts."""  # noqa: E501
     return enabled() and os.environ.get("RLK_PLUGIN_RECORD") == "1"
 
 
@@ -60,7 +60,9 @@ def write_receipt(name, record):
 
 def _same_runtime(a, b):
     """Equal runtime identities, ignoring the host kernel release, which is still recorded."""
-    return {k: v for k, v in a.items() if k != "kernel"} == {k: v for k, v in b.items() if k != "kernel"}
+    return {k: v for k, v in a.items() if k != "kernel"} == {
+        k: v for k, v in b.items() if k != "kernel"
+    }
 
 
 def validate_actor_placement(records, node_ips, profile=None):
@@ -69,7 +71,7 @@ def validate_actor_placement(records, node_ips, profile=None):
     Megatron orders ranks tp-cp-ep-dp-pp with TP=CP=1: the rank is pp * dense_dp + dp, the EP rank is
     dp % EP and the expert DP rank is dp // EP. Dense DP and EP groups lie inside one stage; an expert DP
     group holds the ranks of one stage with the same EP rank.
-    """
+    """  # noqa: E501
     actor = (profile or recipe_profile())["actor"]
     stages, dense_dp, ep_size = actor["pp"], actor["dense_dp"], actor["ep"]
     world = stages * dense_dp
@@ -174,14 +176,16 @@ def rollout_identity(worker):
         or get_pp_group().world_size != 1
     ):
         raise ValueError("Rollout engine count or TP size differs from the Recipe")
-    # Official verl gives replica r the Actor workers r * TP .. (r + 1) * TP - 1 and passes their Ray GPU ids
-    # as the server's device list; the mp workers inherit it, so the native local_rank is the TP rank and
+    # Official verl gives replica r the Actor workers r * TP .. (r + 1) * TP - 1 and passes their Ray GPU ids  # noqa: E501
+    # as the server's device list; the mp workers inherit it, so the native local_rank is the TP rank and  # noqa: E501
     # indexes that list. The Recipe's engine_rank_map names the (node, GPU) of each TP rank.
     planned = [tuple(pair) for pair in rollout["engine_rank_map"][replica]]
     visible = [int(i) for i in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")]
     hip = os.environ.get("HIP_VISIBLE_DEVICES")
     if hip is not None and [int(i) for i in hip.split(",")] != visible:
-        raise ValueError("HIP_VISIBLE_DEVICES and CUDA_VISIBLE_DEVICES differ in the Rollout worker")
+        raise ValueError(
+            "HIP_VISIBLE_DEVICES and CUDA_VISIBLE_DEVICES differ in the Rollout worker"
+        )
     if (
         visible != [gpu for _, gpu in planned]
         or len({node for node, _ in planned}) != 1

@@ -34,7 +34,7 @@ def logical_cases(input_ids):
     return list(cases.values())
 
 
-# The Plugin is imported through model.external_lib in every verl process; in a vLLM server it runs after
+# The Plugin is imported through model.external_lib in every verl process; in a vLLM server it runs after  # noqa: E501
 # verl set CUDA_VISIBLE_DEVICES and before the model registry inspection starts a subprocess.
 reconcile_visible_devices()
 
@@ -128,10 +128,12 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
         if recording():
             from .hbm import mark_phase
 
-            mark_phase(self._rlk_placement["node_ip"], f"actor-rank{self._rlk_placement['rank']}", name)
+            mark_phase(
+                self._rlk_placement["node_ip"], f"actor-rank{self._rlk_placement['rank']}", name
+            )
 
     def _rlk_timed(self, name, call, **fields):
-        """Run ``call`` and keep its host wall seconds and its device time between two GPU events."""
+        """Run ``call`` and keep its host wall seconds and its device time between two GPU events."""  # noqa: E501
         start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
         began = time.perf_counter()
         start.record()
@@ -140,7 +142,12 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
         finally:
             end.record()
             self._rlk_timers.append(
-                dict(name=name, wall_seconds=time.perf_counter() - began, events=(start, end), **fields)
+                dict(
+                    name=name,
+                    wall_seconds=time.perf_counter() - began,
+                    events=(start, end),
+                    **fields,
+                )
             )
 
     def initialize(self):
@@ -181,7 +188,9 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
             clear_qnorm_activations(models)
             release_cached_weight_transposes(p for m in models for p in m.parameters())
             self._rlk_residency = move_model_buffers(models, "cpu")
-        result = super().to(device, model=model and self.is_param_offload_enabled, optimizer=optimizer, grad=grad)
+        result = super().to(
+            device, model=model and self.is_param_offload_enabled, optimizer=optimizer, grad=grad
+        )
         if model and device != "cpu" and models:
             self._rlk_residency = move_model_buffers(models, torch.device(device))
         if recording:
@@ -276,7 +285,9 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
         try:
             return self._rlk_timed(
                 "forward_backward",
-                lambda: super(DSV4ROCmEngine, self).forward_backward_batch(data, checked_loss, False),
+                lambda: super(DSV4ROCmEngine, self).forward_backward_batch(
+                    data, checked_loss, False
+                ),
                 forward_only=False,
             )
         finally:
@@ -284,7 +295,7 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
 
     @staticmethod
     def _rlk_ordered(data):
-        """Rows in token order, so the micro-batch order does not depend on how the driver ordered the batch."""
+        """Rows in token order, so the micro-batch order does not depend on how the driver ordered the batch."""  # noqa: E501
         from .batch_order import canonical_batch
 
         return canonical_batch(data)
@@ -325,7 +336,9 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
                 advantages=advantages.detach().cpu(),
                 response_mask=fields["response_mask"].detach().cpu(),
                 weight_version=self.rlk_weight_version,
-                input_token_rows=[row.detach().cpu().tolist() for row in data["input_ids"].unbind()],
+                input_token_rows=[
+                    row.detach().cpu().tolist() for row in data["input_ids"].unbind()
+                ],
                 rank=rank,
                 dp_rank=mpu.get_data_parallel_rank(),
             ),
@@ -409,7 +422,7 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
         return result
 
     def _rlk_record_gradients(self, parameters):
-        """sha256 and L2 norm of the accumulated, not yet clipped gradient of every trainable parameter."""
+        """sha256 and L2 norm of the accumulated, not yet clipped gradient of every trainable parameter."""  # noqa: E501
         import torch.distributed as dist
 
         from .weight_protocol import digest
@@ -429,7 +442,10 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
                 )
             )
         version = self.rlk_weight_version + 1
-        write_path = Path(os.environ["RLK_PLUGIN_OUTPUT"]) / f"actor-gradients-rank{dist.get_rank()}-v{version}.json"
+        write_path = (
+            Path(os.environ["RLK_PLUGIN_OUTPUT"])
+            / f"actor-gradients-rank{dist.get_rank()}-v{version}.json"
+        )
         write_path.write_text(json.dumps(record))
         self._rlk_order_calls = []
 

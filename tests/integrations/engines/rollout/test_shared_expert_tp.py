@@ -61,8 +61,6 @@ def test_actor_linear_n_slice_invariance(tp, m, name):
         parts = []
         for r in range(tp):
             r0, r1, c0, c1 = shared_expert_partition(I, H, tp, r)[name]
-            parts.append(
-                CheckpointFP8Linear(w[r0:r1].contiguous(), s[c0:c1].contiguous())(x)[0]
-            )
+            parts.append(CheckpointFP8Linear(w[r0:r1].contiguous(), s[c0:c1].contiguous())(x)[0])
     assert all(p.shape == (m, n // tp) for p in parts)
     assert torch.equal(_bits(torch.cat(parts, dim=-1)), _bits(full))

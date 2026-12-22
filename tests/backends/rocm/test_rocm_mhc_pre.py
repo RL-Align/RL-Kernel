@@ -391,9 +391,7 @@ def test_task2_sinkhorn_extreme_logits_grad(res_logits):
         torch.zeros(m, _C, device="cuda", dtype=torch.bfloat16),
     ]
     _, grad = _pre_forward_backward(_OP, residual, fn, scale, base, grads)
-    _, ref_grad = _pre_forward_backward(
-        _reference_pre, residual, fn, scale, base, grads
-    )
+    _, ref_grad = _pre_forward_backward(_reference_pre, residual, fn, scale, base, grads)
     assert torch.isfinite(grad).all()
     assert ref_grad.any()
     assert_matches_fp32_reference(
@@ -493,9 +491,7 @@ def test_pre_matches_reference_forward_and_grad():
         torch.randn(64, _C, device="cuda").to(torch.bfloat16),
     ]
     outputs, grad = _pre_forward_backward(_OP, residual, fn, scale, base, grads)
-    ref_outputs, ref_grad = _pre_forward_backward(
-        _reference_pre, residual, fn, scale, base, grads
-    )
+    ref_outputs, ref_grad = _pre_forward_backward(_reference_pre, residual, fn, scale, base, grads)
     # post_mix and comb_mix are fp32 and computed in fp32 (fp32 projection with the
     # fp32 fn, as DeepSeek-V4): torch's fp32 tolerance, atol 1e-5 and rtol 1.3e-6
     # (values are at most 2). layer_input is bf16: the contract.

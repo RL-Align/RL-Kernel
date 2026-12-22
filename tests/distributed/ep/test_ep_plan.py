@@ -40,8 +40,7 @@ def all_to_all(sends, send_counts):
     p = len(sends)
     offsets = [torch.cat((c.new_zeros(1), c.cumsum(0))) for c in send_counts]
     return [
-        torch.cat([sends[s][offsets[s][d] : offsets[s][d + 1]] for s in range(p)])
-        for d in range(p)
+        torch.cat([sends[s][offsets[s][d] : offsets[s][d + 1]] for s in range(p)]) for d in range(p)
     ]
 
 
@@ -344,7 +343,7 @@ def test_recv_rejects_wrong_shape_and_dtype(received):
     with pytest.raises(EpPlanError, match="metadata must be"):
         build_recv_plan(meta.to(torch.int32), counts, placement, IDENTITY, 0, K)
     with pytest.raises(EpPlanError, match="metadata must be"):
-        build_recv_plan(meta[:, :WIRE_COLUMNS - 1], counts, placement, IDENTITY, 0, K)
+        build_recv_plan(meta[:, : WIRE_COLUMNS - 1], counts, placement, IDENTITY, 0, K)
 
 
 @pytest.fixture

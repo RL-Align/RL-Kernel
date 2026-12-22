@@ -47,14 +47,14 @@ def measure(call):
 
 
 def launch_error(exc):
-    """"cannot launch: <reason>" on one line, safe in a markdown table cell."""
+    """ "cannot launch: <reason>" on one line, safe in a markdown table cell."""
     lines = str(exc).strip().splitlines()
     reason = f"{type(exc).__name__}: {lines[0]}" if lines else type(exc).__name__
     return f"cannot launch: {reason}"[:200].replace("|", "/")
 
 
 def time_cell(result):
-    """"median (min-max)" in ms, or the reason the call could not run."""
+    """ "median (min-max)" in ms, or the reason the call could not run."""
     if isinstance(result, str):
         return result
     median, low, high = result

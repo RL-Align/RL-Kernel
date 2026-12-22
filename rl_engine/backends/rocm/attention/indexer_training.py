@@ -211,9 +211,7 @@ class AiterIndexerAuxBackend(AiterIndexerTrainingMath):
             AiterIndexerQBackend,
             AiterPartialRoPEBackend,
         )
-        from rl_engine.contracts.operators.indexer_q_preprocess import (
-            IndexerQPreprocessContract,
-        )
+        from rl_engine.contracts.operators.indexer_q_preprocess import IndexerQPreprocessContract
         from rl_engine.contracts.operators.indexer_score import IndexerScoreContract
         from rl_engine.contracts.operators.partial_rope import PartialRoPEContract
         from rl_engine.models.deepseek_v4.indexer_q_preprocess import IndexerQPreprocess

@@ -3,19 +3,21 @@
 
 import argparse
 import json
-from pathlib import Path
 import statistics
 import sys
 import time
+from pathlib import Path
 
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from rl_engine.backends.rocm.attention.indexer_compressor_c4 import AiterIndexerC4Backend
-from rl_engine.contracts.operators.indexer_compressor_c4 import IndexerC4Contract
-from rl_engine.models.deepseek_v4.indexer_compressor_c4 import IndexerC4Compressor
-from tests.models.deepseek_v4.indexer_c4_helpers import fixture
+from rl_engine.backends.rocm.attention.indexer_compressor_c4 import (  # noqa: E402
+    AiterIndexerC4Backend,
+)
+from rl_engine.contracts.operators.indexer_compressor_c4 import IndexerC4Contract  # noqa: E402
+from rl_engine.models.deepseek_v4.indexer_compressor_c4 import IndexerC4Compressor  # noqa: E402
+from tests.models.deepseek_v4.indexer_c4_helpers import fixture  # noqa: E402
 
 
 def time_us(fn, repeats):

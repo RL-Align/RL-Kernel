@@ -8,7 +8,7 @@ from pathlib import Path
 
 
 def sample_key(index, session_id):
-    """Names one sample: the prompt's dataset ``index`` field (a UUID string for DAPO) and its replicate number."""
+    """Names one sample: the prompt's dataset ``index`` field (a UUID string for DAPO) and its replicate number."""  # noqa: E501
     return f"{index}-{int(session_id)}"
 
 
@@ -16,8 +16,12 @@ def request_seed(index, session_id):
     """Per-request seed: the first 62 bits of sha256 of the sample key.
 
     It depends only on the prompt's dataset index and the replicate number, so it is the same in every
-    rollout layout. Dataset ``index`` is not an integer (DAPO: UUID string), so it is hashed, not multiplied."""
-    return int.from_bytes(hashlib.sha256(sample_key(index, session_id).encode()).digest()[:8], "big") >> 2
+    rollout layout. Dataset ``index`` is not an integer (DAPO: UUID string), so it is hashed, not multiplied.
+    """  # noqa: E501
+    return (
+        int.from_bytes(hashlib.sha256(sample_key(index, session_id).encode()).digest()[:8], "big")
+        >> 2
+    )
 
 
 def write_json(path, value):
@@ -32,13 +36,14 @@ def assemble_generated_batches(run_directory, engines):
 
     Step ``s`` (verl global step, from 1) generates with the weights of version ``s - 1``: the policy is
     synchronised to the rollout before each step's generation and updated after it.
-    """
+    """  # noqa: E501
     root = Path(run_directory)
     written = []
     for directory in sorted((root / "generated-samples").glob("step*")):
         step = int(directory.name.removeprefix("step"))
         samples = sorted(
-            (json.loads(p.read_text()) for p in directory.glob("sample-*.json")), key=lambda s: (s["step"], s["sample_index"], s["rollout_n"])
+            (json.loads(p.read_text()) for p in directory.glob("sample-*.json")),
+            key=lambda s: (s["step"], s["sample_index"], s["rollout_n"]),
         )
         target = root / f"v{step - 1}-generate" / "generated-batch.json"
         write_json(

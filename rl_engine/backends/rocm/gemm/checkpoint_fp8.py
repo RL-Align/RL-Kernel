@@ -63,8 +63,7 @@ def original_block_fp8_gemm(q, activation_scale, codes, scales):
         or codes.shape[1] != k
         or codes.dtype != torch.uint8
         or scales.dtype != torch.uint8
-        or tuple(scales.shape)
-        != (triton.cdiv(codes.shape[0], 128), triton.cdiv(k, 128))
+        or tuple(scales.shape) != (triton.cdiv(codes.shape[0], 128), triton.cdiv(k, 128))
         or activation_scale.shape != (m, k // 128)
         or activation_scale.dtype != torch.float32
         or k % 128
@@ -105,10 +104,7 @@ class _Projection(torch.autograd.Function):
             q, activation_scale = activation_codes, activation_scales
             if q.shape != x.shape or q.dtype != dtype:
                 raise ValueError("invalid prequantized QNorm codes")
-            if (
-                activation_scale.shape != (m, k // 128)
-                or activation_scale.dtype != torch.float32
-            ):
+            if activation_scale.shape != (m, k // 128) or activation_scale.dtype != torch.float32:
                 raise ValueError("invalid prequantized QNorm scales")
         y = original_block_fp8_gemm(q, activation_scale, codes, scales)
         ctx.save_for_backward(codes, scales)
@@ -125,9 +121,7 @@ class _Projection(torch.autograd.Function):
             _vjp[(triton.cdiv(dy.shape[0], 16), triton.cdiv(k, 32))](
                 dy, w, s, dx, dy.shape[0], n, k, enable_fp_fusion=False
             )
-        return (dx.reshape(ctx.input_shape), None, None) + (None,) * (
-            len(ctx.needs_input_grad) - 3
-        )
+        return (dx.reshape(ctx.input_shape), None, None) + (None,) * (len(ctx.needs_input_grad) - 3)
 
 
 class CheckpointFP8Linear(torch.nn.Module):

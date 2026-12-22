@@ -12,7 +12,7 @@ import torch
 
 from rl_engine.backends.rocm.attention.indexer_icv import AiterIndexerICVBackend
 from rl_engine.contracts.operators.indexer_icv import IndexerICVContract, IndexerICVError
-from rl_engine.integrations.common.indexer_icv import bind_icv_queries, bind_global_icv_keys
+from rl_engine.integrations.common.indexer_icv import bind_global_icv_keys, bind_icv_queries
 from rl_engine.models.deepseek_v4.indexer_icv import IndexerICV
 from tests.models.deepseek_v4.icv_helpers import byte_equal, decode, ids, payload
 

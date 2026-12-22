@@ -2,11 +2,11 @@
 """Check multi-node ROCm collectives and P2P; this is not DSV4 acceptance."""
 
 import argparse
-from datetime import timedelta
 import json
 import os
-from pathlib import Path
 import socket
+from datetime import timedelta
+from pathlib import Path
 
 
 def main():
@@ -29,9 +29,12 @@ def main():
     try:
         rank, world = dist.get_rank(), dist.get_world_size()
         identity = dict(
-            rank=rank, local_rank=local_rank, hostname=socket.gethostname(),
+            rank=rank,
+            local_rank=local_rank,
+            hostname=socket.gethostname(),
             node_id=os.environ["RLK_NODE_ID"],
-            device=torch.cuda.get_device_name(local_rank), hip=torch.version.hip,
+            device=torch.cuda.get_device_name(local_rank),
+            hip=torch.version.hip,
         )
         identities = [None] * world
         dist.all_gather_object(identities, identity)
@@ -66,8 +69,11 @@ def main():
         dist.barrier()
         args.output.mkdir(parents=True, exist_ok=True)
         record = dict(
-            status="PASS", scope="communication smoke only; no model acceptance",
-            rank=rank, world_size=world, identities=identities,
+            status="PASS",
+            scope="communication smoke only; no model acceptance",
+            rank=rank,
+            world_size=world,
+            identities=identities,
             checks=["integer_all_reduce", "forward_p2p", "backward_p2p"],
         )
         with (args.output / f"comm-rank-{rank}.json").open("x") as output:

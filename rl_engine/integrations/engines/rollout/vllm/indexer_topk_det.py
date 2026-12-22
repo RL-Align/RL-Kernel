@@ -23,7 +23,14 @@ _STATE = {"bound": False, "prefill": False, "decode": False}
 def _mark(kind, logits, topk):
     if not _STATE[kind]:
         _STATE[kind] = True
-        print("RLK_ROLLOUT_DETERMINISTIC_INDEXER_TOPK_EXECUTED", kind, tuple(logits.shape), topk, PROFILE, flush=True)
+        print(
+            "RLK_ROLLOUT_DETERMINISTIC_INDEXER_TOPK_EXECUTED",
+            kind,
+            tuple(logits.shape),
+            topk,
+            PROFILE,
+            flush=True,
+        )
 
 
 def _prefill(logits, row_starts, row_ends, indices, topk_tokens):
@@ -48,7 +55,9 @@ def bind_rollout_deterministic_indexer_topk():
 
     original_supported = rocm_aiter_ops.is_indexer_top_k_supported
 
-    def supported(*, is_prefill, compress_ratio, num_rows, max_valid_seq_len=None, topk_tokens=None):
+    def supported(
+        *, is_prefill, compress_ratio, num_rows, max_valid_seq_len=None, topk_tokens=None
+    ):
         if compress_ratio >= 1:
             return True
         return original_supported(

@@ -96,6 +96,7 @@ def test_tp8_padded_vocabulary_reads_only_actual_original_rows_and_detects_corru
     import ast
     from dataclasses import dataclass
     from pathlib import Path
+
     import vllm
 
     root = Path(vllm.__file__).parent

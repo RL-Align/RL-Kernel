@@ -10,8 +10,8 @@ import argparse
 import hashlib
 import json
 import math
-from pathlib import Path
 import struct
+from pathlib import Path
 
 
 def compare_fp32_bytes(left, right, expected_tokens):

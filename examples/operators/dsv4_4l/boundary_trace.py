@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Observe real native-MCore/vLLM module boundaries without replacing arithmetic."""
 
-import json
 import dataclasses
+import json
 import os
 from pathlib import Path
 

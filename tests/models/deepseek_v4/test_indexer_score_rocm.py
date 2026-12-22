@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Real-kernel Indexer score acceptance: byte-level BI and accuracy are checked separately."""
 
-from dataclasses import replace
 import json
 import os
 import subprocess
 import sys
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest

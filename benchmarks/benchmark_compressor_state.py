@@ -3,19 +3,21 @@
 
 import argparse
 import json
-from pathlib import Path
 import statistics
 import sys
 import time
+from pathlib import Path
 
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from rl_engine.backends.rocm.attention.compressor_state import AiterCompressorStateBackend
-from rl_engine.contracts.operators.compressor_state import CompressorStateContract
-from rl_engine.models.deepseek_v4.compressor_state import CompressorStateCache
-from tests.models.deepseek_v4.compressor_state_helpers import tensors
+from rl_engine.backends.rocm.attention.compressor_state import (  # noqa: E402
+    AiterCompressorStateBackend,
+)
+from rl_engine.contracts.operators.compressor_state import CompressorStateContract  # noqa: E402
+from rl_engine.models.deepseek_v4.compressor_state import CompressorStateCache  # noqa: E402
+from tests.models.deepseek_v4.compressor_state_helpers import tensors  # noqa: E402
 
 
 def case(backend, ratio, graph, rows, repeats):

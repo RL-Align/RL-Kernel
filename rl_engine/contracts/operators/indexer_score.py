@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Items 10/14: global Indexer scales, then ReLU, weights and head sum."""
 
-from dataclasses import asdict, dataclass
 import hashlib
 import json
+from dataclasses import asdict, dataclass
 
 from rl_engine.contracts.operators.attention import AttentionContractError
 

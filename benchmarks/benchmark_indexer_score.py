@@ -2,12 +2,12 @@
 """Indexer score (items 10/14) microbenchmarks. Inputs are raw FP32 ICV and head weights."""
 
 import argparse
-from dataclasses import asdict
-from functools import partial
 import json
-from pathlib import Path
 import statistics
 import time
+from dataclasses import asdict
+from functools import partial
+from pathlib import Path
 
 import torch
 

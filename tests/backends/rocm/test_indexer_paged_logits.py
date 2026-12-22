@@ -49,7 +49,9 @@ def test_build_paged_cache_layout(seed):
     k = torch.randint(0, 256, (n, 128), dtype=torch.uint8)
     scale = torch.rand(n, dtype=torch.float32) + 0.5
     seg_start, seg_end = torch.tensor([0, 100]), torch.tensor([70, 300])
-    cache, table = mod.build_paged_cache(k, scale, seg_start, seg_end, placement_seed=seed, device="cpu")
+    cache, table = mod.build_paged_cache(
+        k, scale, seg_start, seg_end, placement_seed=seed, device="cpu"
+    )
     assert cache.shape == (2 + 4, 64, 132) and table.shape == (2, 4)
     assert sorted(table[0, :2].tolist() + table[1, :4].tolist()) == list(range(6))
     flat = cache.view(cache.shape[0], -1)
@@ -85,7 +87,9 @@ def _operands(n, rows, heads=64, dim=128, seed=0):
 
 
 def _causal(rows):
-    ends = torch.div(torch.arange(1, rows + 1, device="cuda", dtype=torch.int32), 4, rounding_mode="floor")
+    ends = torch.div(
+        torch.arange(1, rows + 1, device="cuda", dtype=torch.int32), 4, rounding_mode="floor"
+    )
     return torch.zeros_like(ends), ends
 
 
@@ -144,9 +148,14 @@ def test_invariance_batch_placement_splits():
                 q[lo:hi], weights[lo:hi], k, scale, starts[lo:hi], ends[lo:hi]
             )
             bits(part, full[lo:hi, : part.shape[1]])
-    bits(mod.paged_c4_logits_contiguous(q, weights, k, scale, starts, ends, placement_seed=11), full)
+    bits(
+        mod.paged_c4_logits_contiguous(q, weights, k, scale, starts, ends, placement_seed=11), full
+    )
     for splits in (1, 3, 32):
-        bits(mod.paged_c4_logits_contiguous(q, weights, k, scale, starts, ends, n_splits=splits), full)
+        bits(
+            mod.paged_c4_logits_contiguous(q, weights, k, scale, starts, ends, n_splits=splits),
+            full,
+        )
 
 
 @gpu

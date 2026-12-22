@@ -7,11 +7,7 @@ from pathlib import Path
 
 import torch
 
-from rl_engine.contracts.operators.indexer_topk import (
-    MAX_KEYS,
-    IndexerTopKContract,
-    require,
-)
+from rl_engine.contracts.operators.indexer_topk import MAX_KEYS, IndexerTopKContract, require
 
 
 class IndexerTopK:

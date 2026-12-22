@@ -3,12 +3,13 @@ import torch
 
 from rl_engine.backends.rocm.attention.joint_attention import AiterJointAttentionBackend
 from rl_engine.contracts.operators.joint_attention import (
-    JointAttentionError,
     JointAttentionContract,
+    JointAttentionError,
 )
-from rl_engine.models.deepseek_v4.joint_attention import JointMetadata, JointAttentionPlan
+from rl_engine.models.deepseek_v4.joint_attention import JointAttentionPlan, JointMetadata
 from rl_engine.models.deepseek_v4.joint_autograd import JointAttentionAutograd
 from rl_engine.ops.autograd.canonical_backward import canonical_backward_session
+
 from .joint_attention_helpers import case, record, same_bytes
 from .test_joint_backward_rocm import oracle
 

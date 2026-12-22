@@ -43,7 +43,10 @@ FakeSource_ = FakeSource()
 
 def test_slice_bounds_partition_and_errors():
     assert [slice_bounds(2048, 4, r) for r in range(4)] == [
-        (0, 512), (512, 1024), (1024, 1536), (1536, 2048)
+        (0, 512),
+        (512, 1024),
+        (1024, 1536),
+        (1536, 2048),
     ]
     with pytest.raises(ValueError):
         slice_bounds(2048, 3, 0)

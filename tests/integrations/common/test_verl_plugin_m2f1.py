@@ -7,11 +7,11 @@ import json
 import pytest
 import torch
 
+from rl_engine.integrations.orchestrators.verl.generated_batches import request_seed
 from rl_engine.integrations.orchestrators.verl.m2f1 import (
     strict_response_parity,
     validate_actor_placement,
 )
-from rl_engine.integrations.orchestrators.verl.generated_batches import request_seed
 from rl_engine.integrations.orchestrators.verl.m2f1_report import verify_run
 from rl_engine.integrations.orchestrators.verl.plugin_launch import (
     launch_plan,
@@ -22,7 +22,7 @@ from rl_engine.integrations.orchestrators.verl.plugin_launch import (
 
 
 def placement(name="M2F-1"):
-    """Records as Megatron orders ranks (tp-cp-ep-dp-pp, TP=CP=1): EP rank = dp % EP, expert DP = dp // EP."""
+    """Records as Megatron orders ranks (tp-cp-ep-dp-pp, TP=CP=1): EP rank = dp % EP, expert DP = dp // EP."""  # noqa: E501
     actor = load_profile(name)["actor"]
     dense, ep, stages = actor["dense_dp"], actor["ep"], actor["pp"]
     records = []
@@ -161,7 +161,9 @@ def write_raw_records(root, profile, version, world):
     )
     for rank in range(world):
         (root / f"actor-gradients-rank{rank}-v{version}.json").write_text(
-            json.dumps({"weight": dict(sha256="a" * 64, l2_norm=1.0, dtype="torch.float32", shape=[2])})
+            json.dumps(
+                {"weight": dict(sha256="a" * 64, l2_norm=1.0, dtype="torch.float32", shape=[2])}
+            )
         )
         (root / f"micro-batch-order-rank{rank}-v{version}.json").write_text(
             json.dumps([dict(sample_keys=None, fields_present=[], rows=16)])
@@ -170,7 +172,9 @@ def write_raw_records(root, profile, version, world):
         (root / f"native-loss-rank{rank}-v{version}.json").write_text(
             json.dumps([dict(value=0.5, finite=True)])
         )
-        torch.save(dict(current=torch.zeros(1)), root / f"update-forward-rank{rank}-v{version}-micro0.pt")
+        torch.save(
+            dict(current=torch.zeros(1)), root / f"update-forward-rank{rank}-v{version}-micro0.pt"
+        )
 
 
 def build_receipts(tmp_path, name, with_recording=True):
@@ -240,7 +244,9 @@ def build_receipts(tmp_path, name, with_recording=True):
                     **(
                         dict(
                             grad_norm_before_clipping=1.5,
-                            timers=[dict(name="optimizer_step", wall_seconds=0.1, device_seconds=0.1)],
+                            timers=[
+                                dict(name="optimizer_step", wall_seconds=0.1, device_seconds=0.1)
+                            ],
                         )
                         if with_recording
                         else {}
@@ -361,7 +367,10 @@ def test_recording_worker_seeds_each_request_and_writes_the_raw_sample(tmp_path,
     async def fake_run(self, sampling_params, trajectory, *, agent_name, trace=True, **kwargs):
         seen.update(sampling_params=sampling_params, trajectory=trajectory)
         recording._SERVED.get().append(
-            ("10.0.0.1:8000", types.SimpleNamespace(__ray_call__=types.SimpleNamespace(remote=engine_of)))
+            (
+                "10.0.0.1:8000",
+                types.SimpleNamespace(__ray_call__=types.SimpleNamespace(remote=engine_of)),
+            )
         )
         final = types.SimpleNamespace(
             prompt_ids=[1, 2],
@@ -369,7 +378,9 @@ def test_recording_worker_seeds_each_request_and_writes_the_raw_sample(tmp_path,
             response_mask=[1, 1],
             response_logprobs=[-0.5, -0.25],
             reward_score=1.0,
-            extra_fields=dict(reward_extra_info=dict(acc=True), min_global_steps=0, max_global_steps=0),
+            extra_fields=dict(
+                reward_extra_info=dict(acc=True), min_global_steps=0, max_global_steps=0
+            ),
             metrics=types.SimpleNamespace(model_dump=lambda: dict(generate_sequences=0.5)),
         )
         await self._agent_loop_postprocess(final, False, **kwargs)
@@ -399,13 +410,29 @@ def test_recording_worker_seeds_each_request_and_writes_the_raw_sample(tmp_path,
         )
     )
     seed = request_seed("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", 5)
-    assert seen["sampling_params"] == dict(temperature=1.0, seed=seed) and seen["trajectory"]["seed"] == seed
-    record = json.loads((tmp_path / "generated-samples" / "step1" / "sample-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa-5.json").read_text())
+    assert (
+        seen["sampling_params"] == dict(temperature=1.0, seed=seed)
+        and seen["trajectory"]["seed"] == seed
+    )
+    record = json.loads(
+        (
+            tmp_path
+            / "generated-samples"
+            / "step1"
+            / "sample-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa-5.json"
+        ).read_text()
+    )
     assert (record["engine_index"], record["server_address"]) == ([2], ["10.0.0.1:8000"])
     assert record["prompt_ids"] == [1, 2] and record["response_ids"] == [3, 4]
     assert record["rollout_logprobs"] == [-0.5, -0.25] and record["raw_reward"] == 1.0
-    assert record["seed"] == seed and record["sample_key"] == "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa-5"
-    assert (record["sample_index"], record["rollout_n"], record["group_id"]) == ("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", 5, "u3")
+    assert (
+        record["seed"] == seed and record["sample_key"] == "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa-5"
+    )
+    assert (record["sample_index"], record["rollout_n"], record["group_id"]) == (
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        5,
+        "u3",
+    )
 
 
 def test_checkpoint_identity_is_read_from_the_two_lock_files(tmp_path):
@@ -498,7 +525,10 @@ def test_an_hbm_sample_file_that_cannot_be_read_is_invalid(tmp_path, monkeypatch
     monkeypatch.setattr(type(root), "read_text", refuse)
     report = verify_run(root)
     assert report["status"] == "RECEIPTS_VERIFIED"
-    assert report["hbm_samples"]["status"] == "INVALID" and "PermissionError" in report["hbm_samples"]["reason"]
+    assert (
+        report["hbm_samples"]["status"] == "INVALID"
+        and "PermissionError" in report["hbm_samples"]["reason"]
+    )
 
 
 def test_missing_and_invalid_hbm_samples_do_not_hide_each_other(tmp_path):
@@ -521,15 +551,19 @@ def test_decay_style_and_data_order_are_chosen_by_the_run_not_by_the_config():
         weight_decay=0.0,
     )
     default = m2f1_arguments(plan, **kwargs)
-    assert not any(a.startswith(("data.shuffle", "actor_rollout_ref.actor.optim.lr_decay_style")) for a in default)
+    assert not any(
+        a.startswith(("data.shuffle", "actor_rollout_ref.actor.optim.lr_decay_style"))
+        for a in default
+    )
     chosen = m2f1_arguments(plan, lr_decay_style="linear", fixed_data_order=True, **kwargs)
-    assert 'actor_rollout_ref.actor.optim.lr_decay_style="linear"' in chosen and "data.shuffle=false" in chosen
+    assert (
+        'actor_rollout_ref.actor.optim.lr_decay_style="linear"' in chosen
+        and "data.shuffle=false" in chosen
+    )
 
 
 def test_recording_flag_selects_manager_and_environment():
-    plan = launch_plan(
-        load_profile("M2F-2"), checkpoint="/c", train="/t", validation="/v"
-    )
+    plan = launch_plan(load_profile("M2F-2"), checkpoint="/c", train="/t", validation="/v")
     kwargs = dict(
         rl_kernel_commit="a" * 40,
         node_ips=["a", "b"],
@@ -571,8 +605,18 @@ def test_seed_off_leaves_sampling_params_untouched(monkeypatch):
     worker = object.__new__(recording.SeededAgentLoopWorker)
     worker.rollout_config = types.SimpleNamespace(n=16)
     params, trajectory = dict(temperature=1.0), dict(validate=False)
-    asyncio.run(worker._run_agent_loop(params, trajectory, agent_name="a", index="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", session_id=5))
-    assert seen["sampling_params"] == dict(temperature=1.0) and seen["trajectory"] == dict(validate=False)
+    asyncio.run(
+        worker._run_agent_loop(
+            params,
+            trajectory,
+            agent_name="a",
+            index="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            session_id=5,
+        )
+    )
+    assert seen["sampling_params"] == dict(temperature=1.0) and seen["trajectory"] == dict(
+        validate=False
+    )
 
 
 def test_seeded_worker_adds_only_the_seed(tmp_path, monkeypatch):
@@ -595,10 +639,16 @@ def test_seeded_worker_adds_only_the_seed(tmp_path, monkeypatch):
     worker.rollout_config = types.SimpleNamespace(n=16)
     asyncio.run(
         worker._run_agent_loop(
-            dict(temperature=1.0), dict(validate=False), agent_name="a", index="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", session_id=5
+            dict(temperature=1.0),
+            dict(validate=False),
+            agent_name="a",
+            index="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            session_id=5,
         )
     )
-    assert seen["sampling_params"] == dict(temperature=1.0, seed=request_seed("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", 5))
+    assert seen["sampling_params"] == dict(
+        temperature=1.0, seed=request_seed("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", 5)
+    )
     assert list(tmp_path.iterdir()) == []
 
 
@@ -629,7 +679,10 @@ def test_hbm_samples_without_phase_names_are_reported_not_fatal(tmp_path):
     (root / "hbm-node1.jsonl").write_text(json.dumps(dict(t_epoch=1.0, phases={}, gpus=[])) + "\n")
     report = verify_run(root)
     assert report["status"] == "RECEIPTS_VERIFIED"
-    assert report["hbm_samples"]["status"] == "INVALID" and "phase names" in report["hbm_samples"]["reason"]
+    assert (
+        report["hbm_samples"]["status"] == "INVALID"
+        and "phase names" in report["hbm_samples"]["reason"]
+    )
 
 
 def test_seed_is_a_function_of_dataset_index_and_replicate_only(tmp_path):
@@ -649,7 +702,14 @@ def test_seed_is_a_function_of_dataset_index_and_replicate_only(tmp_path):
         for index, n in rows:
             write_json(
                 tmp_path / "generated-samples" / f"step{step}" / f"sample-{index}-{n}.json",
-                dict(step=step, sample_index=index, rollout_n=n, sample_key=f"{index}-{n}", seed=None, response_ids=[1, 2]),
+                dict(
+                    step=step,
+                    sample_index=index,
+                    rollout_n=n,
+                    sample_key=f"{index}-{n}",
+                    seed=None,
+                    response_ids=[1, 2],
+                ),
             )
     written = assemble_generated_batches(tmp_path, engines=4)
     assert [p.parent.name for p in written] == ["v0-generate", "v1-generate"]
@@ -711,15 +771,22 @@ def test_order_switch_selects_the_replay_buffer_and_environment():
     plan = launch_plan(load_profile("M2F-1"), checkpoint="/c", train="/t", validation="/v")
     kwargs = dict(
         rl_kernel_commit="a" * 40,
-        node_ips=["a", "b"], ray_address="x:1", output=__import__("pathlib").Path("/o"),
-        steps=3, learning_rate=1e-4, weight_decay=0.0,
+        node_ips=["a", "b"],
+        ray_address="x:1",
+        output=__import__("pathlib").Path("/o"),
+        steps=3,
+        learning_rate=1e-4,
+        weight_decay=0.0,
     )
     on = m2f1_arguments(plan, **kwargs)
     off = m2f1_arguments(plan, deterministic_batch_order=False, **kwargs)
     name = "RLK_PLUGIN_DETERMINISTIC_ORDER"
     assert f'ray_kwargs.ray_init.runtime_env.env_vars.{name}="1"' in on
     assert f'ray_kwargs.ray_init.runtime_env.env_vars.{name}="0"' in off
-    assert 'trainer.v1.sampler.custom_sampler.path="pkg://rl_engine.integrations.orchestrators.verl.ordered_replay_buffer"' in on
+    assert (
+        'trainer.v1.sampler.custom_sampler.path="pkg://rl_engine.integrations.orchestrators.verl.ordered_replay_buffer"'  # noqa: E501
+        in on
+    )
     assert 'trainer.v1.sampler.custom_sampler.name="OrderedReplayBuffer"' in on
     assert not any("custom_sampler" in a for a in off)
 
@@ -731,7 +798,7 @@ def test_worker_class_of_each_manager_constructs_as_a_ray_actor(manager_name):
     The base constructor then fails on the missing config, which proves the super() chain
     (worker -> AgentLoopWorkerTQ -> AgentLoopWorker) ran inside a real Ray actor process. This does not
     construct a working worker (no tokenizer, model config or servers) and uses no GPU.
-    """
+    """  # noqa: E501
     pytest.importorskip("verl")
     pytest.importorskip("transfer_queue")
     ray = pytest.importorskip("ray")

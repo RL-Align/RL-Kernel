@@ -54,7 +54,9 @@ def digest(path):
 
 def safe_env():
     # Credentials are not forwarded to training, builds, or offline reporting.
-    return {k: v for k, v in os.environ.items() if not k.startswith("WANDB_")} | {"PYTHONDONTWRITEBYTECODE": "1"}
+    return {k: v for k, v in os.environ.items() if not k.startswith("WANDB_")} | {
+        "PYTHONDONTWRITEBYTECODE": "1"
+    }
 
 
 def run(*args, **kwargs):
@@ -98,10 +100,16 @@ def prepare_recipes(work):
         git(repo, "remote", "add", "origin", "https://github.com/RL-Align/recipes.git")
         git(repo, "fetch", "--depth=1", "origin", RECIPES_SHA)
         git(repo, "checkout", "--detach", "FETCH_HEAD")
-    require(not git(repo, "status", "--porcelain"), "Recipes checkout is dirty; retain and inspect it")
+    require(
+        not git(repo, "status", "--porcelain"), "Recipes checkout is dirty; retain and inspect it"
+    )
     git(repo, "cat-file", "-e", RECIPES_SHA + "^{commit}")
-    require(not git(repo, "diff", "--name-only", RECIPES_SHA, "HEAD", "--", ".", f":(exclude){lock_path}"),
-            "Recipes executor differs from pinned source")
+    require(
+        not git(
+            repo, "diff", "--name-only", RECIPES_SHA, "HEAD", "--", ".", f":(exclude){lock_path}"
+        ),
+        "Recipes executor differs from pinned source",
+    )
     pins = json.loads(git(repo, "show", f"{RECIPES_SHA}:{lock_path}"))
     pins["kernel"].update(commit=RLK_SHA, tree=RLK_TREE)
     pins["verl"].update(commit=VERL_SHA, tree=VERL_TREE)
@@ -109,8 +117,16 @@ def prepare_recipes(work):
         require(git(repo, "rev-parse", "HEAD") == RECIPES_SHA, "Unexpected existing source lock")
         write(repo / lock_path, pins)
         git(repo, "add", lock_path)
-        git(repo, "-c", "user.name=RL-Align launcher", "-c", "user.email=launcher@rlalign.ai",
-            "commit", "-m", "Pin DSV4 N1-N5 runtime sources")
+        git(
+            repo,
+            "-c",
+            "user.name=RL-Align launcher",
+            "-c",
+            "user.email=launcher@rlalign.ai",
+            "commit",
+            "-m",
+            "Pin DSV4 N1-N5 runtime sources",
+        )
     return repo, pins
 
 
@@ -118,20 +134,43 @@ def prepare_assets(work, repo, pins):
     model = work / "models/DeepSeek-V4-Flash-7L"
     if os.environ.get("MODEL_PATH"):
         src = Path(os.environ["MODEL_PATH"]).resolve()
-        for name in ("checkpoint.lock.json", "config.json", "model.safetensors",
-                     "tokenizer.json", "tokenizer_config.json", "original-config.json"):
+        for name in (
+            "checkpoint.lock.json",
+            "config.json",
+            "model.safetensors",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "original-config.json",
+        ):
             stage_file(src / name, model / name)
     elif not (model / "checkpoint.lock.json").is_file():
-        require(os.environ.get("MODEL_CACHE"), "Set MODEL_PATH to a prepared 7L model or MODEL_CACHE to opt in to original shard downloads")
+        require(
+            os.environ.get("MODEL_CACHE"),
+            "Set MODEL_PATH to a prepared 7L model or MODEL_CACHE to opt in to original shard downloads",  # noqa: E501
+        )
         model.parent.mkdir(parents=True, exist_ok=True)
-        run(sys.executable, repo / "scripts/seven_layer/prepare_checkpoint.py",
-            "--reuse-cache", Path(os.environ["MODEL_CACHE"]).resolve(), "--output", model)
+        run(
+            sys.executable,
+            repo / "scripts/seven_layer/prepare_checkpoint.py",
+            "--reuse-cache",
+            Path(os.environ["MODEL_CACHE"]).resolve(),
+            "--output",
+            model,
+        )
     lock = load(model / "checkpoint.lock.json")
     cfg = load(model / "config.json")
-    require(lock["source_revision"] == MODEL_REV and lock["original_layers"] == list(range(7))
-            and lock["safetensors_sha256"] == MODEL_SHA, "Checkpoint does not match the original seven-layer lock")
-    require(cfg["num_hidden_layers"] == 7 and cfg["num_nextn_predict_layers"] == 0
-            and cfg["compress_ratios"] == [0, 0, 4, 128, 4, 128, 4], "Unexpected model geometry")
+    require(
+        lock["source_revision"] == MODEL_REV
+        and lock["original_layers"] == list(range(7))
+        and lock["safetensors_sha256"] == MODEL_SHA,
+        "Checkpoint does not match the original seven-layer lock",
+    )
+    require(
+        cfg["num_hidden_layers"] == 7
+        and cfg["num_nextn_predict_layers"] == 0
+        and cfg["compress_ratios"] == [0, 0, 4, 128, 4, 128, 4],
+        "Unexpected model geometry",
+    )
     require(digest(model / "model.safetensors") == MODEL_SHA, "Checkpoint SHA256 mismatch")
     require(digest(model / "config.json") == lock["config_sha256"], "Model config SHA256 mismatch")
     for name in ("tokenizer.json", "tokenizer_config.json"):
@@ -145,20 +184,28 @@ def prepare_assets(work, repo, pins):
         require(os.environ.get("DOWNLOAD_DAPO") == "1", "Set DATA_PATH or DOWNLOAD_DAPO=1")
         data.parent.mkdir(parents=True, exist_ok=True)
         partial = data.with_suffix(".partial")
-        url = f"https://huggingface.co/datasets/BytedTsinghua-SIA/DAPO-Math-17k/resolve/{DAPO_REV}/data/{data.name}"
+        url = f"https://huggingface.co/datasets/BytedTsinghua-SIA/DAPO-Math-17k/resolve/{DAPO_REV}/data/{data.name}"  # noqa: E501
         with urllib.request.urlopen(url, timeout=120) as src, partial.open("xb") as dst:
             shutil.copyfileobj(src, dst, 8 * 1024 * 1024)
         require(digest(partial) == DAPO_SHA, "Downloaded DAPO SHA256 mismatch")
         partial.rename(data)
     require(digest(data) == DAPO_SHA, "DAPO parquet differs from the pinned original dataset")
-    data_lock = dict(repo=pins["datasets"]["dapo"]["repo"], revision=DAPO_REV, file=data.name,
-                     bytes=data.stat().st_size, sha256=DAPO_SHA, lfs_sha256=DAPO_SHA,
-                     scope="Original verified DAPO parquet; not GPU acceptance")
+    data_lock = dict(
+        repo=pins["datasets"]["dapo"]["repo"],
+        revision=DAPO_REV,
+        file=data.name,
+        bytes=data.stat().st_size,
+        sha256=DAPO_SHA,
+        lfs_sha256=DAPO_SHA,
+        scope="Original verified DAPO parquet; not GPU acceptance",
+    )
     path = work / "evidence/data.lock.json"
     if path.exists():
         previous = load(path)
-        require(all(previous[k] == data_lock[k] for k in ("repo", "revision", "sha256")),
-                "Existing data lock differs")
+        require(
+            all(previous[k] == data_lock[k] for k in ("repo", "revision", "sha256")),
+            "Existing data lock differs",
+        )
     else:
         write(path, data_lock)
     return model
@@ -180,8 +227,10 @@ def gpu_arch(repo, gpus):
         if gpu and value:
             architectures[gpu] = {90402: "gfx942", 90500: "gfx950"}.get(value, str(value))
     targets = {architectures.get(row["kfd_gpu_id"]) for row in rows}
-    require(len(targets) == 1 and targets <= {"gfx942", "gfx950"},
-            f"Expected homogeneous gfx942/gfx950 GPU pool, found {targets}")
+    require(
+        len(targets) == 1 and targets <= {"gfx942", "gfx950"},
+        f"Expected homogeneous gfx942/gfx950 GPU pool, found {targets}",
+    )
     arch = targets.pop()
     require(os.environ.get("GPU_ARCH", arch) == arch, "GPU_ARCH disagrees with selected hardware")
     return arch
@@ -194,22 +243,38 @@ def prepare_runtime(work, repo, pins, arch):
     final = runtime / f"runtime-{commit[:12]}-{arch}.lock.json"
     if final.exists():
         info = load(final)
-        require(info["recipe_commit"] == commit and info["sources"] == pins and info["gpu_arch"] == arch,
-                "Existing architecture runtime lock differs")
-        require(output("docker", "image", "inspect", "--format={{.Id}}", info["image_id"]) == info["image_id"],
-                "Locked runtime image not present")
+        require(
+            info["recipe_commit"] == commit
+            and info["sources"] == pins
+            and info["gpu_arch"] == arch,
+            "Existing architecture runtime lock differs",
+        )
+        require(
+            output("docker", "image", "inspect", "--format={{.Id}}", info["image_id"])
+            == info["image_id"],
+            "Locked runtime image not present",
+        )
         return final
     if not original.exists():
         base = pins["base_image"]["reference"]
-        present = subprocess.run(["docker", "image", "inspect", base], env=safe_env(),
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        present = subprocess.run(
+            ["docker", "image", "inspect", base],
+            env=safe_env(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
         if present.returncode:
             run("docker", "pull", base)
         run(sys.executable, repo / "scripts/seven_layer/build.py", "--work", work)
     info = load(original)
-    require(info["recipe_commit"] == commit and info["sources"] == pins, "Base runtime lock differs")
-    require(output("docker", "image", "inspect", "--format={{.Id}}", info["image"]) == info["image_id"],
-            "Base runtime tag changed; refuse a different image")
+    require(
+        info["recipe_commit"] == commit and info["sources"] == pins, "Base runtime lock differs"
+    )
+    require(
+        output("docker", "image", "inspect", "--format={{.Id}}", info["image"]) == info["image_id"],
+        "Base runtime tag changed; refuse a different image",
+    )
     if arch == "gfx950":
         tag = f"rl-align/dsv4-seven-layer:gfx950-{commit[:12]}"
         dockerfile = (
@@ -218,11 +283,24 @@ def prepare_runtime(work, repo, pins, arch):
             "RUN bash /tmp/rebuild_gfx950.sh\n"
             "RUN python /opt/recipes/scripts/binary_manifest.py > /opt/recipe-build/binaries.json\n"
         )
-        command = ["docker", "build", "--pull=false", "--file", "-", "--tag", tag,
-                   "--build-arg", "BASE_IMAGE=" + info["image"], str(repo)]
+        command = [
+            "docker",
+            "build",
+            "--pull=false",
+            "--file",
+            "-",
+            "--tag",
+            tag,
+            "--build-arg",
+            "BASE_IMAGE=" + info["image"],
+            str(repo),
+        ]
         run(*command, input=dockerfile, text=True)
-        info["gfx950_build"] = dict(base_image_id=info["image_id"], command=command,
-                                   rebuild_script_sha256=digest(repo / "scripts/rebuild_gfx950.sh"))
+        info["gfx950_build"] = dict(
+            base_image_id=info["image_id"],
+            command=command,
+            rebuild_script_sha256=digest(repo / "scripts/rebuild_gfx950.sh"),
+        )
         info["image"] = tag
         info["image_id"] = output("docker", "image", "inspect", "--format={{.Id}}", tag)
     info["gpu_arch"] = arch
@@ -231,10 +309,26 @@ def prepare_runtime(work, repo, pins, arch):
 
 
 def cpu_container(work, image, *args):
-    run("docker", "run", "--rm", "--network=none", "--user", f"{os.getuid()}:{os.getgid()}",
-        "--mount", f"type=bind,source={work},target={work}",
-        "-e", "HOME=/tmp", "-e", "HIP_VISIBLE_DEVICES=", "-e", "CUDA_VISIBLE_DEVICES=",
-        "--entrypoint", "/opt/dsv4-venv/bin/python", image, *args)
+    run(
+        "docker",
+        "run",
+        "--rm",
+        "--network=none",
+        "--user",
+        f"{os.getuid()}:{os.getgid()}",
+        "--mount",
+        f"type=bind,source={work},target={work}",
+        "-e",
+        "HOME=/tmp",
+        "-e",
+        "HIP_VISIBLE_DEVICES=",
+        "-e",
+        "CUDA_VISIBLE_DEVICES=",
+        "--entrypoint",
+        "/opt/dsv4-venv/bin/python",
+        image,
+        *args,
+    )
 
 
 def prepare_requests(work, repo, runtime, model):
@@ -243,7 +337,9 @@ def prepare_requests(work, repo, runtime, model):
     suite = work / "evidence/fixed-input-suite.json"
     if not profiles.exists() and not suite.exists():
         run(sys.executable, repo / "scripts/seven_layer/matrix.py", "prepare", "--work", work)
-    require(profiles.is_dir() and suite.is_file(), "Incomplete existing profile/fixed audit preparation")
+    require(
+        profiles.is_dir() and suite.is_file(), "Incomplete existing profile/fixed audit preparation"
+    )
     # Reconstruct the expected fixed suite from the committed generator in a
     # scratch location, never overwrite the retained work/evidence files.
     import tempfile
@@ -253,22 +349,37 @@ def prepare_requests(work, repo, runtime, model):
         (scratch / "models").mkdir()
         (scratch / "models/DeepSeek-V4-Flash-7L").symlink_to(model, target_is_directory=True)
         run(sys.executable, repo / "scripts/seven_layer/matrix.py", "prepare", "--work", scratch)
-        require(load(suite) == load(scratch / "evidence/fixed-input-suite.json"), "Fixed audit suite differs")
+        require(
+            load(suite) == load(scratch / "evidence/fixed-input-suite.json"),
+            "Fixed audit suite differs",
+        )
         for group in ("N1", "N2", "N3", "N4", "N5"):
-            require(load(profiles / f"{group}.json") == load(scratch / "profiles" / f"{group}.json"),
-                    f"Profile differs: {group}")
+            require(
+                load(profiles / f"{group}.json") == load(scratch / "profiles" / f"{group}.json"),
+                f"Profile differs: {group}",
+            )
     requests = work / "data/requests-N"
     if requests.exists():
         lock = load(requests / "requests.lock.json")
-        require(lock["model_sha256"] == MODEL_SHA and lock["tokenizer_sha256"] == digest(model / "tokenizer.json"),
-                "Existing requests do not match the checkpoint/tokenizer")
+        require(
+            lock["model_sha256"] == MODEL_SHA
+            and lock["tokenizer_sha256"] == digest(model / "tokenizer.json"),
+            "Existing requests do not match the checkpoint/tokenizer",
+        )
         for name, checksum in lock["files"].items():
-            require(Path(name).name == name and digest(requests / name) == checksum, f"Request hash mismatch: {name}")
+            require(
+                Path(name).name == name and digest(requests / name) == checksum,
+                f"Request hash mismatch: {name}",
+            )
         # Request builder identity must match the actual runtime, even on reuse.
-        cpu_container(work, image, "-c",
-                      "import hashlib,inspect,json,sys; from verl.utils.tokenizer.deepseek import DeepSeekV4ContinuousTokenBuilder as B; "
-                      "p=json.load(open(sys.argv[1])); assert hashlib.sha256(open(inspect.getfile(B),'rb').read()).hexdigest()==p['builder_source_sha256']",
-                      requests / "requests.lock.json")
+        cpu_container(
+            work,
+            image,
+            "-c",
+            "import hashlib,inspect,json,sys; from verl.utils.tokenizer.deepseek import DeepSeekV4ContinuousTokenBuilder as B; "  # noqa: E501
+            "p=json.load(open(sys.argv[1])); assert hashlib.sha256(open(inspect.getfile(B),'rb').read()).hexdigest()==p['builder_source_sha256']",  # noqa: E501
+            requests / "requests.lock.json",
+        )
         return
     copy_rows = work / "data/copy-rows.json"
     copy_parquet = work / "data/copy-train.parquet"
@@ -278,16 +389,33 @@ def prepare_requests(work, repo, runtime, model):
     else:
         write(copy_rows, rows)
     if not copy_parquet.exists():
-        cpu_container(work, image, "-c",
-                      "import json,sys,pyarrow as pa,pyarrow.parquet as pq; "
-                      "pq.write_table(pa.Table.from_pylist(json.load(open(sys.argv[1]))),sys.argv[2])",
-                      copy_rows, copy_parquet)
-    cpu_container(work, image, "-c",
-                  "import json,sys,pyarrow.parquet as pq; "
-                  "assert pq.read_table(sys.argv[2]).to_pylist()==json.load(open(sys.argv[1]))",
-                  copy_rows, copy_parquet)
-    cpu_container(work, image, "/opt/recipes/scripts/seven_layer/prepare_requests.py",
-                  "--work", work, "--copy-parquet", copy_parquet)
+        cpu_container(
+            work,
+            image,
+            "-c",
+            "import json,sys,pyarrow as pa,pyarrow.parquet as pq; "
+            "pq.write_table(pa.Table.from_pylist(json.load(open(sys.argv[1]))),sys.argv[2])",
+            copy_rows,
+            copy_parquet,
+        )
+    cpu_container(
+        work,
+        image,
+        "-c",
+        "import json,sys,pyarrow.parquet as pq; "
+        "assert pq.read_table(sys.argv[2]).to_pylist()==json.load(open(sys.argv[1]))",
+        copy_rows,
+        copy_parquet,
+    )
+    cpu_container(
+        work,
+        image,
+        "/opt/recipes/scripts/seven_layer/prepare_requests.py",
+        "--work",
+        work,
+        "--copy-parquet",
+        copy_parquet,
+    )
 
 
 def prepare_report_python(work):
@@ -295,8 +423,13 @@ def prepare_report_python(work):
     python = root / "bin/python"
     if not python.exists():
         run(sys.executable, "-m", "venv", root)
-    check = subprocess.run([str(python), "-c", "import matplotlib,wandb"], env=safe_env(),
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    check = subprocess.run(
+        [str(python), "-c", "import matplotlib,wandb"],
+        env=safe_env(),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
     if check.returncode:
         run(python, "-m", "pip", "install", *REPORT_REQUIREMENTS)
     run(python, "-c", "import matplotlib,wandb")
@@ -307,8 +440,16 @@ def report(work, repo, runtime, run_root, report_python):
     result = work / "results-N" / run_root.name
     result.mkdir(parents=True, exist_ok=False)
     scripts = repo / "scripts/seven_layer"
-    run(sys.executable, scripts / "aggregate_matrix.py", "--run", run_root, "--output", result / "matrix",
-        "--runtime-lock", runtime)
+    run(
+        sys.executable,
+        scripts / "aggregate_matrix.py",
+        "--run",
+        run_root,
+        "--output",
+        result / "matrix",
+        "--runtime-lock",
+        runtime,
+    )
     mode = os.environ.get("WANDB_MODE", "offline")
     require(mode in {"offline", "online"}, "WANDB_MODE must be offline or online")
     entity = os.environ.get("WANDB_ENTITY", "RL-Kernel")
@@ -316,8 +457,17 @@ def report(work, repo, runtime, run_root, report_python):
     base = os.environ.get("WANDB_BASE_URL", "https://api.wandb.ai")
     # The existing report tooling has stable IDs. Namespace every W&B run by
     # the immutable run directory so independent launches cannot overwrite it.
-    run(report_python, HERE / "package_dsv4_rocm_report.py", scripts, run_root, runtime, result,
-        entity, project, base)
+    run(
+        report_python,
+        HERE / "package_dsv4_rocm_report.py",
+        scripts,
+        run_root,
+        runtime,
+        result,
+        entity,
+        project,
+        base,
+    )
     print(f"Report: {result}", flush=True)
     if mode == "online":
         require(os.environ.get("WANDB_API_KEY"), "WANDB_MODE=online requires WANDB_API_KEY")
@@ -326,10 +476,16 @@ def report(work, repo, runtime, run_root, report_python):
         env = {**safe_env(), "WANDB_API_KEY": os.environ["WANDB_API_KEY"], "WANDB_BASE_URL": base}
         links = []
         for directory in dirs:
-            subprocess.run([str(report_python.parent / "wandb"), "sync", str(directory)], env=env, check=True)
+            subprocess.run(
+                [str(report_python.parent / "wandb"), "sync", str(directory)], env=env, check=True
+            )
             rid = directory.name.rsplit("-", 1)[-1]
             # Actual run IDs use underscores (no hyphens).
-            ui = "https://wandb.ai" if base == "https://api.wandb.ai" else "https://forge.coreweave.com/wandb"
+            ui = (
+                "https://wandb.ai"
+                if base == "https://api.wandb.ai"
+                else "https://forge.coreweave.com/wandb"
+            )
             links.append(f"{ui}/{entity}/{project}/runs/{rid}")
         write(result / "wandb-links.json", links)
         print("\n".join(links), flush=True)
@@ -345,8 +501,11 @@ def main(groups):
         require(shutil.which(tool), f"Missing host tool: {tool}")
     require(Path("/dev/kfd").exists(), "ROCm /dev/kfd is unavailable")
     require(os.environ.get("WANDB_MODE", "offline") in {"offline", "online"}, "Invalid WANDB_MODE")
-    require(os.environ.get("WANDB_BASE_URL", "https://api.wandb.ai") in
-            {"https://api.wandb.ai", "https://api.forge.coreweave.com"}, "Unsupported W&B server")
+    require(
+        os.environ.get("WANDB_BASE_URL", "https://api.wandb.ai")
+        in {"https://api.wandb.ai", "https://api.forge.coreweave.com"},
+        "Unsupported W&B server",
+    )
     if os.environ.get("WANDB_MODE") == "online":
         require(os.environ.get("WANDB_API_KEY"), "WANDB_MODE=online requires WANDB_API_KEY")
     gpus = list(map(int, os.environ.get("GPUS", "0 1 2 3 4 5 6 7").split()))
@@ -363,41 +522,87 @@ def main(groups):
             require(load(policy) == {"shared_contexts": []}, "Unexpected resource policy")
         else:
             write(policy, {"shared_contexts": []})
-        qualification = output(sys.executable, repo / "scripts/seven_layer/qualify.py",
-                               "--work", work, "--runtime-lock", runtime, "--resource-policy", policy,
-                               "--gpus", *gpus).splitlines()[-1]
+        qualification = output(
+            sys.executable,
+            repo / "scripts/seven_layer/qualify.py",
+            "--work",
+            work,
+            "--runtime-lock",
+            runtime,
+            "--resource-policy",
+            policy,
+            "--gpus",
+            *gpus,
+        ).splitlines()[-1]
         receipt = Path(qualification)
         require(receipt.is_file() and load(receipt)["status"] == "PASS", "GPU qualification failed")
         launch = work / "launches" / uuid4().hex
         launch.mkdir(parents=True)
         run_receipt = launch / "run-root.txt"
-        env = {**safe_env(), "RLK_PREPARED": "1", "RECIPES_DIR": str(repo), "WORK": str(work),
-               "RUNTIME_LOCK": str(runtime), "RESOURCE_POLICY": str(policy), "HEALTH_RECEIPT": str(receipt),
-               "EXPECTED_RLK_SHA": RLK_SHA, "RUN_RECEIPT": str(run_receipt)}
+        env = {
+            **safe_env(),
+            "RLK_PREPARED": "1",
+            "RECIPES_DIR": str(repo),
+            "WORK": str(work),
+            "RUNTIME_LOCK": str(runtime),
+            "RESOURCE_POLICY": str(policy),
+            "HEALTH_RECEIPT": str(receipt),
+            "EXPECTED_RLK_SHA": RLK_SHA,
+            "RUN_RECEIPT": str(run_receipt),
+        }
         command = ["bash", str(HERE / "run_deepseek_v4_flash_rocm_n1_n5.sh"), *groups]
         with (launch / "driver.log").open("w") as log:
-            with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as proc:
+            with subprocess.Popen(
+                command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+            ) as proc:
                 for line in proc.stdout:
                     print(line, end="", flush=True)
                     log.write(line)
                     log.flush()
                 code = proc.wait()
-        write(launch / "status.json", dict(executor_exit_code=code, runtime=str(runtime),
-                                           health_receipt=str(receipt), report_status="PENDING"))
+        write(
+            launch / "status.json",
+            dict(
+                executor_exit_code=code,
+                runtime=str(runtime),
+                health_receipt=str(receipt),
+                report_status="PENDING",
+            ),
+        )
         if run_receipt.exists():
             root = Path(run_receipt.read_text().strip()).resolve()
             require(root.parent == work / "runs-N", "Invalid run receipt path")
             try:
                 result = report(work, repo, runtime, root, report_python)
             except Exception as error:
-                write(launch / "status.json", dict(executor_exit_code=code, run_root=str(root),
-                                                   report_status="FAIL", report_error=str(error)))
+                write(
+                    launch / "status.json",
+                    dict(
+                        executor_exit_code=code,
+                        run_root=str(root),
+                        report_status="FAIL",
+                        report_error=str(error),
+                    ),
+                )
                 raise
-            write(launch / "status.json", dict(executor_exit_code=code, run_root=str(root),
-                                               report_status="PASS", report=str(result)))
+            write(
+                launch / "status.json",
+                dict(
+                    executor_exit_code=code,
+                    run_root=str(root),
+                    report_status="PASS",
+                    report=str(result),
+                ),
+            )
         else:
-            write(launch / "status.json", dict(executor_exit_code=code, report_status="NOT_RUN",
-                                               reason="No completed executor run receipt; retain driver log and raw phase artifacts"))
+            write(
+                launch / "status.json",
+                dict(
+                    executor_exit_code=code,
+                    report_status="NOT_RUN",
+                    reason="No completed executor run receipt; retain driver log and raw phase artifacts",  # noqa: E501
+                ),
+            )
             require(False, f"Execution stopped before reportable summary; see {launch}")
         return code
 

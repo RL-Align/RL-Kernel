@@ -61,9 +61,7 @@ def test_namespaced_runs():
     assert a["id"] != b["id"]
     assert a["name"] == b["name"] == "N1"
     assert "-" not in a["id"]
-    sync = report.sync_instructions(
-        [a["id"]], "RL-Kernel", "dsv4-rocm", "https://api.wandb.ai"
-    )
+    sync = report.sync_instructions([a["id"]], "RL-Kernel", "dsv4-rocm", "https://api.wandb.ai")
     assert a["id"] in sync
     assert "https://wandb.ai/RL-Kernel/dsv4-rocm" in sync
 

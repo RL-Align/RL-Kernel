@@ -1,19 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """DSV4 contiguous CP ownership, KV gather and fixed-tree dKV tests."""
 
-from pathlib import Path
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from rl_engine.models.deepseek_v4.cp_ownership import (
-    CpOwnershipError,
-    Dsv4CpKvExchange,
-    Dsv4CpPlan,
-)
+from rl_engine.models.deepseek_v4.cp_ownership import CpOwnershipError, Dsv4CpKvExchange, Dsv4CpPlan
 
 
 def _plan():

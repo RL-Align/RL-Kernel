@@ -5,10 +5,7 @@ from dataclasses import dataclass
 
 import torch
 
-from rl_engine.contracts.operators.indexer_q_preprocess import (
-    IndexerQPreprocessContract,
-    require,
-)
+from rl_engine.contracts.operators.indexer_q_preprocess import IndexerQPreprocessContract, require
 from rl_engine.models.deepseek_v4.partial_rope import check_backend, select_angles
 
 

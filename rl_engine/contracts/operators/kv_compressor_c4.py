@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Item 19: overlap-window C4 main-KV compressor contract."""
 
-from dataclasses import asdict, dataclass
 import hashlib
 import json
 import math
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import ClassVar
 

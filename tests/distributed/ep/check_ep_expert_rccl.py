@@ -18,12 +18,7 @@ import time
 import torch
 import torch.distributed as dist
 
-from rl_engine.distributed.ep import (
-    EpExchange,
-    EpExchangeError,
-    EpIdentity,
-    EpPlacement,
-)
+from rl_engine.distributed.ep import EpExchange, EpExchangeError, EpIdentity, EpPlacement
 from rl_engine.moe.contract import ExpertBatch
 from rl_engine.moe.ep_expert import receive_expert_input, routed_expert_forward_ep
 from rl_engine.moe.mx_format import MXTensor, mx_quantize
@@ -85,8 +80,10 @@ def reference(provider, x, p_s, ids, hidden, ffn):
     rows = x.cuda()[tokens]
     weights = p_s.reshape(-1).cuda()[order]
     offsets = torch.cat(
-        (torch.zeros(1, dtype=torch.int32, device="cuda"),
-         torch.bincount(flat, minlength=E).cumsum(0).to(torch.int32))
+        (
+            torch.zeros(1, dtype=torch.int32, device="cuda"),
+            torch.bincount(flat, minlength=E).cumsum(0).to(torch.int32),
+        )
     )
     batch = ExpertBatch(
         x=rows,
@@ -142,8 +139,10 @@ def main():
     if not torch.equal(got.p_s.cpu(), p_all[tokens, recv.slots[order].cpu()]):
         fail(rank, "p_s changed in transit")
     quantized = mx_quantize(want.cuda(), "e4m3")
-    if not (torch.equal(got.x_q.codes, quantized.codes)
-            and torch.equal(got.x_q.scales, quantized.scales)):
+    if not (
+        torch.equal(got.x_q.codes, quantized.codes)
+        and torch.equal(got.x_q.scales, quantized.scales)
+    ):
         fail(rank, "receiver quantization differs from quantizing the source row")
 
     # Tasks 37 and 38: the whole layer against a reference with no exchange.
@@ -153,9 +152,11 @@ def main():
     torch.cuda.synchronize()
     if digest(x) != before:
         fail(rank, "the raw input was modified")
-    if not (torch.equal(out.token_indices.cpu(), torch.arange(count).repeat_interleave(K))
-            and torch.equal(out.slot_indices.cpu(), torch.arange(K).repeat(count))
-            and torch.equal(out.expert_indices.cpu(), ids_all[begin : begin + count].reshape(-1))):
+    if not (
+        torch.equal(out.token_indices.cpu(), torch.arange(count).repeat_interleave(K))
+        and torch.equal(out.slot_indices.cpu(), torch.arange(K).repeat(count))
+        and torch.equal(out.expert_indices.cpu(), ids_all[begin : begin + count].reshape(-1))
+    ):
         fail(rank, "slot identity is wrong")
 
     gathered = [None] * world

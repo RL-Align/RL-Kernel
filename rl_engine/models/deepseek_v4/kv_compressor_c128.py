@@ -1,17 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Complete-group admission and autograd wiring for existing C128 providers."""
 
-from dataclasses import dataclass, field
 import hashlib
 import json
+from dataclasses import dataclass, field
 
 import torch
 
-from rl_engine.contracts.operators.kv_compressor_c128 import (
-    C128Contract,
-    require,
-    source_hash,
-)
+from rl_engine.contracts.operators.kv_compressor_c128 import C128Contract, require, source_hash
 from rl_engine.ops.autograd.canonical_backward import active_session
 
 

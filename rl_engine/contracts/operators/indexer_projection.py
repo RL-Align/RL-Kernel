@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Typed DSV4 item-13 boundary: two projections, not Indexer scoring or RoPE."""
 
-from dataclasses import asdict, dataclass
 import hashlib
 import json
+from dataclasses import asdict, dataclass
 
 from rl_engine.contracts.operators.attention import AttentionContractError
 

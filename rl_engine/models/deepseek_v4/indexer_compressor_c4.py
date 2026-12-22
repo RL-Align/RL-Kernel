@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Small Indexer-specific layer over the shared C4 admission/autograd machinery."""
 
-from dataclasses import dataclass
 import hashlib
 import json
+from dataclasses import dataclass
 
 import torch
 

@@ -2,8 +2,8 @@
 """Real-kernel ICV acceptance; quantized-byte BI and numerical accuracy are separate."""
 
 import ast
-from dataclasses import replace
 import os
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -344,9 +344,9 @@ def test_against_pinned_aiter_float_scoring_reference(backend):
 def test_no_host_readback_in_compute_and_reuses_actual_library_functions(
     backend, monkeypatch, precision
 ):
-    from aiter.ops.triton.moe.quant_moe import upcast_from_mxfp
-    from aiter.ops.triton.gemm.basic.gemm_a16w16 import gemm_a16w16
     from aiter.ops.triton.gemm.basic.gemm_a8w8_per_token_scale import gemm_a8w8_per_token_scale
+    from aiter.ops.triton.gemm.basic.gemm_a16w16 import gemm_a16w16
+    from aiter.ops.triton.moe.quant_moe import upcast_from_mxfp
 
     assert backend.upcast is upcast_from_mxfp
     assert backend.gemm16 is gemm_a16w16

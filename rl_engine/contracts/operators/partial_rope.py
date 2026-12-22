@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Item 11: GPT-J interleaved RoPE on the trailing ``rope_dim`` of each head."""
 
-from dataclasses import asdict, dataclass
 import hashlib
 import json
+from dataclasses import asdict, dataclass
 
 from rl_engine.contracts.operators.attention import AttentionContractError
 

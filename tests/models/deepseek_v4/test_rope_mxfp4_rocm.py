@@ -20,8 +20,8 @@ from rl_engine.models.deepseek_v4.cp_ownership import Dsv4CpPlan
 from rl_engine.models.deepseek_v4.indexer_q_preprocess import IndexerQPreprocess
 from rl_engine.models.deepseek_v4.indexer_training import IndexerAuxiliary
 from rl_engine.models.deepseek_v4.partial_rope import PartialRoPE
-from tests.models.deepseek_v4.indexer_c4_helpers import hadamard64
 from tests.models.deepseek_v4.icv_helpers import decode_fp4
+from tests.models.deepseek_v4.indexer_c4_helpers import hadamard64
 from tests.models.deepseek_v4.rope_mxfp4_helpers import (
     angles,
     byte_equal,

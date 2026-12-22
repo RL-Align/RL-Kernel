@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Normal route training, immutable result records and diagnostic fixed-ID replay."""
 
-from dataclasses import dataclass
 import json
 import math
+from dataclasses import dataclass
 from pathlib import Path
 
 import torch
@@ -596,9 +596,9 @@ def compare_vjp_records(actual, expected, *, require_normal=True):
             ):
                 if actual_bits != expected_bits:
                     return {
-                        "status": "gradient_mismatch"
-                        if field == "dlogits_bits"
-                        else "upstream_mismatch",
+                        "status": (
+                            "gradient_mismatch" if field == "dlogits_bits" else "upstream_mismatch"
+                        ),
                         "field": field,
                         "acceptance": False,
                         "first_difference": {

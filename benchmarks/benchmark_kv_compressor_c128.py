@@ -3,18 +3,18 @@
 
 import argparse
 import json
-from pathlib import Path
 import sys
 import time
+from pathlib import Path
 
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from rl_engine.backends.rocm.attention.kv_compressor_c128 import AiterC128Backend
-from rl_engine.contracts.operators.kv_compressor_c128 import C128Contract
-from rl_engine.models.deepseek_v4.kv_compressor_c128 import C128Compressor
-from tests.models.deepseek_v4.c128_helpers import fixture
+from rl_engine.backends.rocm.attention.kv_compressor_c128 import AiterC128Backend  # noqa: E402
+from rl_engine.contracts.operators.kv_compressor_c128 import C128Contract  # noqa: E402
+from rl_engine.models.deepseek_v4.kv_compressor_c128 import C128Compressor  # noqa: E402
+from tests.models.deepseek_v4.c128_helpers import fixture  # noqa: E402
 
 
 def timed(fn, repeats):

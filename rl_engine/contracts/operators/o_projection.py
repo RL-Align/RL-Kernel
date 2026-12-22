@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Item 23: inverse RoPE -> eight-head groups -> wo_a -> concat -> wo_b."""
 
-from dataclasses import asdict, dataclass
 import hashlib
 import json
+from dataclasses import asdict, dataclass
 
 from rl_engine.contracts.operators.indexer_projection import IndexerProjectionError
 

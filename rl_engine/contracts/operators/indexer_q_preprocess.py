@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Item 15: Indexer Q RoPE -> Hadamard -> MXFP4, with an identity-STE VJP."""
 
-from dataclasses import asdict, dataclass
 import hashlib
 import json
+from dataclasses import asdict, dataclass
 
 from rl_engine.contracts.operators.partial_rope import PartialRoPEContract, require
 

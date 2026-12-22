@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Complete-group C4 admission, fixed overlap state and canonical VJP wiring."""
 
-from dataclasses import dataclass, field
 import hashlib
 import json
+from dataclasses import dataclass, field
 
 import torch
 

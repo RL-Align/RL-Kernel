@@ -404,7 +404,7 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
             lifecycle=OperatorLifecycle.REQUEST,
             implementation_class_or_factory="rl_engine.ops.moe.learned_route.LearnedRouteOp",
             fallback_policy=OperatorFallbackPolicy.ERROR,
-            version_or_build_fingerprint="rlkernel.learned_route.fp32.bias_selection.capacity_mask.v1",
+            version_or_build_fingerprint="rlkernel.learned_route.fp32.bias_selection.capacity_mask.v1",  # noqa: E501
         ),
         OperatorBackendDescriptor(
             semantic_op="hash_route",

@@ -71,6 +71,7 @@ def test_wrong_hash_contract_rejected(monkeypatch):
 
 def test_wrong_hash_source_rejected(monkeypatch, tmp_path):
     from types import SimpleNamespace
+
     from rl_engine.contracts.operators.hash_route import AITER_CONTRACT_ID
 
     path = tmp_path / "wrong.py"

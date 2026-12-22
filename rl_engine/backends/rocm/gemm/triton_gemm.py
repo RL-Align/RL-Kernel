@@ -296,7 +296,9 @@ def check_linear_inputs(x, weight, bias, out_dtype):
         )
     devices = {t.device for t in (x, weight, bias) if t is not None}
     if len(devices) != 1:
-        raise ValueError(f"x, weight and bias must be on one device, got {sorted(map(str, devices))}")
+        raise ValueError(
+            f"x, weight and bias must be on one device, got {sorted(map(str, devices))}"
+        )
 
 
 class _LinearFn(torch.autograd.Function):

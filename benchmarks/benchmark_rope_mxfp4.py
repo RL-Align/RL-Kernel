@@ -2,12 +2,12 @@
 """Items 11/15 microbenchmarks: partial RoPE alone and the staged Indexer Q path."""
 
 import argparse
-from dataclasses import asdict
-from functools import partial
 import json
-from pathlib import Path
 import statistics
 import time
+from dataclasses import asdict
+from functools import partial
+from pathlib import Path
 
 import torch
 

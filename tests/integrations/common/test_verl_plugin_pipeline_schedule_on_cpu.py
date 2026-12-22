@@ -18,7 +18,9 @@ from megatron.core.pipeline_parallel import schedules
 from megatron.core.process_groups_config import ProcessGroupCollection
 
 from rl_engine.integrations.orchestrators.verl import pipeline_schedule
-from rl_engine.integrations.orchestrators.verl.pipeline_schedule import forward_backward_one_microbatch_in_flight
+from rl_engine.integrations.orchestrators.verl.pipeline_schedule import (
+    forward_backward_one_microbatch_in_flight,
+)
 
 HIDDEN = 8
 TIMEOUT = 60
@@ -194,7 +196,8 @@ def _microbatches(num_microbatches):
 def _weights():
     generator = torch.Generator().manual_seed(11)
     return [
-        (torch.randn(HIDDEN, HIDDEN, generator=generator), torch.randn(HIDDEN, generator=generator)) for _ in (0, 1)
+        (torch.randn(HIDDEN, HIDDEN, generator=generator), torch.randn(HIDDEN, generator=generator))
+        for _ in (0, 1)
     ]
 
 
@@ -254,13 +257,17 @@ def test_gradients_losses_and_finalize_match_megatron_1f1b(num_microbatches):
             assert torch.equal(_bits(actual.main_grads[name]), _bits(gradient)), (stage, name)
         assert any(bool(torch.count_nonzero(g)) for g in actual.main_grads.values())
         assert [e for e in actual.events if isinstance(e, tuple)] == [("finalize", None, False)]
-    assert [_bits(r["loss"]).tolist() for r in ours_out[1]] == [_bits(r["loss"]).tolist() for r in reference_out[1]]
+    assert [_bits(r["loss"]).tolist() for r in ours_out[1]] == [
+        _bits(r["loss"]).tolist() for r in reference_out[1]
+    ]
     assert len(ours_out[1]) == num_microbatches and ours_out[0] == reference_out[0] == []
 
 
 @pytest.mark.parametrize("num_microbatches", [1, 2, 5])
 def test_every_stage_holds_one_microbatch_where_1f1b_stage_zero_holds_two(num_microbatches):
-    reference, _ = _run_pipeline(schedules.forward_backward_pipelining_without_interleaving, num_microbatches)
+    reference, _ = _run_pipeline(
+        schedules.forward_backward_pipelining_without_interleaving, num_microbatches
+    )
     ours, _ = _run_pipeline(forward_backward_one_microbatch_in_flight, num_microbatches)
     assert reference[0][0].max_in_flight == min(2, num_microbatches)
     assert reference[1][0].max_in_flight == 1
@@ -270,7 +277,9 @@ def test_every_stage_holds_one_microbatch_where_1f1b_stage_zero_holds_two(num_mi
         order = [e for e in model.events if isinstance(e, str) and e[0] in "FB"]
         assert order == [f"{kind}{i}" for i in range(num_microbatches) for kind in "FB"]
         # Megatron's backward (accumulation) order is 0 .. N-1 on every stage as well.
-        reference_backward = [e for e in reference[stage][0].events if isinstance(e, str) and e[0] == "B"]
+        reference_backward = [
+            e for e in reference[stage][0].events if isinstance(e, str) and e[0] == "B"
+        ]
         assert [e for e in order if e[0] == "B"] == reference_backward
 
 
@@ -319,7 +328,7 @@ def test_refuses_forward_only_and_unsupported_megatron_features():
 
 
 def _fake_verl_megatron_engine(monkeypatch, getter):
-    """verl.workers.engine.megatron.transformer_impl with the module-level schedule getter the hook wraps."""
+    """verl.workers.engine.megatron.transformer_impl with the module-level schedule getter the hook wraps."""  # noqa: E501
     import sys
     import types
 
@@ -347,7 +356,9 @@ def test_the_hook_selects_the_schedule_only_inside_the_dsv4_actor_scope(monkeypa
 
     impl = _fake_verl_megatron_engine(monkeypatch, lambda: megatron_schedule)
     monkeypatch.setattr(
-        pipeline_schedule, "forward_backward_one_microbatch_in_flight", lambda *args, **kwargs: "one microbatch"
+        pipeline_schedule,
+        "forward_backward_one_microbatch_in_flight",
+        lambda *args, **kwargs: "one microbatch",
     )
     pp2 = SimpleNamespace(pipeline_model_parallel_size=2, virtual_pipeline_model_parallel_size=None)
     assert schedule_hook.install_one_microbatch_in_flight(pp2)
@@ -364,7 +375,10 @@ def test_the_hook_selects_the_schedule_only_inside_the_dsv4_actor_scope(monkeypa
         assert seen == [megatron_schedule]
     assert impl.get_forward_backward_func() is megatron_schedule
     wrapped = impl.get_forward_backward_func
-    assert schedule_hook.install_one_microbatch_in_flight(pp2) and impl.get_forward_backward_func is wrapped
+    assert (
+        schedule_hook.install_one_microbatch_in_flight(pp2)
+        and impl.get_forward_backward_func is wrapped
+    )
 
 
 @pytest.mark.parametrize("pipeline, virtual", [(1, None), (2, 2), (4, 3)])
@@ -375,6 +389,8 @@ def test_the_hook_leaves_the_layouts_it_does_not_cover_alone(monkeypatch, pipeli
         return None
 
     impl = _fake_verl_megatron_engine(monkeypatch, getter)
-    layout = SimpleNamespace(pipeline_model_parallel_size=pipeline, virtual_pipeline_model_parallel_size=virtual)
+    layout = SimpleNamespace(
+        pipeline_model_parallel_size=pipeline, virtual_pipeline_model_parallel_size=virtual
+    )
     assert not schedule_hook.install_one_microbatch_in_flight(layout)
     assert impl.get_forward_backward_func is getter

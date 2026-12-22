@@ -129,7 +129,10 @@ def test_warmup_without_metadata_cpu(monkeypatch, batch):
     # vLLM warm-up/profile runs pass attn_metadata=None; the original loop only touched
     # block_table for real top-k rows, so no-top-k batches must build without it.
     monkeypatch.setattr(native_decode, "_dequant", _fake_dequant)
-    for kwargs, _ in (_metadata(batch, 101, "cpu", swa_only=True), _metadata(batch, 102, "cpu", empty=True)):
+    for kwargs, _ in (
+        _metadata(batch, 101, "cpu", swa_only=True),
+        _metadata(batch, 102, "cpu", empty=True),
+    ):
         _compare(kwargs, None, "cpu", batch, False)
     kwargs, _ = _metadata(batch, 103, "cpu")
     with pytest.raises(ValueError, match="block table"):

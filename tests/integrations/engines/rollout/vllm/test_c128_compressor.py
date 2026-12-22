@@ -6,9 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from rl_engine.integrations.engines.rollout.vllm.c128_compressor import (
-    bind_single_pass_c128,
-)
+from rl_engine.integrations.engines.rollout.vllm.c128_compressor import bind_single_pass_c128
 
 
 def compress_norm_rope_store_triton(*args, **kwargs):

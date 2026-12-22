@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 """Real MI300X FP32 history, native compression/Hadamard/MXFP4 and cache writes."""
 
-from concurrent.futures import ThreadPoolExecutor
 import gc
 import json
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import torch
 
 from rl_engine.backends.rocm.attention.indexer_state import AiterIndexerStateBackend
-from rl_engine.contracts.operators.indexer_compressor_c4 import IndexerC4Contract
 from rl_engine.contracts.operators.compressor_state import CompressorStateError
+from rl_engine.contracts.operators.indexer_compressor_c4 import IndexerC4Contract
 from rl_engine.models.deepseek_v4.indexer_compressor_c4 import IndexerC4Compressor
-from tests.models.deepseek_v4.indexer_state_helpers import make
 from tests.models.deepseek_v4.compressor_state_helpers import byte_equal
+from tests.models.deepseek_v4.indexer_state_helpers import make
 
 pytestmark = [
     pytest.mark.ws1,

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-from dataclasses import replace
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 
 import pytest
 import torch
@@ -11,10 +11,10 @@ from rl_engine.contracts.operators.compressor_state import (
 )
 from rl_engine.models.deepseek_v4.compressor_state import CompressorStateCache
 from tests.models.deepseek_v4.compressor_state_helpers import (
-    make_cache,
-    tensors,
     ReferenceStateBackend,
     byte_equal,
+    make_cache,
+    tensors,
 )
 
 pytestmark = pytest.mark.unit

@@ -18,12 +18,7 @@ import time
 import torch
 import torch.distributed as dist
 
-from rl_engine.distributed.ep import (
-    EpExchange,
-    EpExchangeError,
-    EpIdentity,
-    EpPlacement,
-)
+from rl_engine.distributed.ep import EpExchange, EpExchangeError, EpIdentity, EpPlacement
 
 E = 256
 K = 6

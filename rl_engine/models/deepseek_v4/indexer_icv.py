@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Independent, request-local quantized ICV with caller-owned global K materialization."""
 
-from dataclasses import dataclass, field
 import hashlib
 import json
+from dataclasses import dataclass, field
 from types import MappingProxyType
 
 import torch

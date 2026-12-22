@@ -2,10 +2,10 @@
 """Replay task-28 gate rows across batches and record raw bits and GPU timings."""
 
 import argparse
-from datetime import datetime, timezone
 import json
-from pathlib import Path
 import statistics
+from datetime import datetime, timezone
+from pathlib import Path
 
 import torch
 

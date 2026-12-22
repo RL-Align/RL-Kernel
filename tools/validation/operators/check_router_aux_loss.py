@@ -2,11 +2,11 @@
 """Task-34 real-bias normal-route loss/VJP and canonical microbatch acceptance."""
 
 import argparse
-from functools import partial
 import json
-from pathlib import Path
 import statistics
 import time
+from functools import partial
+from pathlib import Path
 
 import torch
 

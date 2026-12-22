@@ -1,11 +1,11 @@
 """Separate the upstream forward, captured core, and checked record overhead."""
 
 import argparse
-from functools import partial
 import json
-from pathlib import Path
 import sys
 import time
+from functools import partial
+from pathlib import Path
 
 import torch
 
@@ -13,9 +13,14 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from rl_engine.backends.rocm.attention.joint_attention import AiterJointAttentionBackend  # noqa: E402
+from rl_engine.backends.rocm.attention.joint_attention import (  # noqa: E402
+    AiterJointAttentionBackend,
+)
 from rl_engine.contracts.operators.joint_attention import JointAttentionContract  # noqa: E402
-from rl_engine.models.deepseek_v4.joint_attention import JointAttentionPlan, JointMetadata  # noqa: E402
+from rl_engine.models.deepseek_v4.joint_attention import (  # noqa: E402
+    JointAttentionPlan,
+    JointMetadata,
+)
 
 
 def measure(fn, repeats):

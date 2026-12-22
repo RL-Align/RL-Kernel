@@ -14,9 +14,10 @@ from verl.trainer.ppo.v1.agent_loop_tq import AgentLoopManagerTQ, AgentLoopWorke
 
 from .generated_batches import request_seed, sample_key, write_json
 
-# AgentLoopWorkerTQ is already a Ray actor class; its undecorated class is the first base of Ray's wrapper.
+# AgentLoopWorkerTQ is already a Ray actor class; its undecorated class is the first base of Ray's wrapper.  # noqa: E501
 _WORKER_BASE = AgentLoopWorkerTQ.__ray_metadata__.modified_class.__mro__[1]
 assert _WORKER_BASE.__name__ == "AgentLoopWorkerTQ"
+
 
 def per_request_seed_enabled():
     """RLK_PLUGIN_PER_REQUEST_SEED=0 leaves sampling_params exactly as official verl builds them."""
@@ -27,19 +28,23 @@ _SERVED = contextvars.ContextVar("rlk_served_servers", default=None)
 
 
 class SeededAgentLoopWorker(_WORKER_BASE):
-    """Only adds the per-request seed to the sampling parameters; nothing is recorded or synchronised."""
+    """Only adds the per-request seed to the sampling parameters; nothing is recorded or synchronised."""  # noqa: E501
 
     def __init__(self, *args, **kwargs):
         # Ray pickles the wrappers it puts around an actor class's methods by value. The inherited
-        # AgentLoopWorkerTQ.__init__ cannot be looked up by import (the module name is the Ray actor class), so
-        # it would be copied together with its own class cell and its zero-argument super() would no longer
+        # AgentLoopWorkerTQ.__init__ cannot be looked up by import (the module name is the Ray actor class), so  # noqa: E501
+        # it would be copied together with its own class cell and its zero-argument super() would no longer  # noqa: E501
         # match the worker's class. A method defined here is pickled by reference.
         super().__init__(*args, **kwargs)
 
-    async def _run_agent_loop(self, sampling_params, trajectory, *, agent_name, trace=True, **kwargs):
+    async def _run_agent_loop(
+        self, sampling_params, trajectory, *, agent_name, trace=True, **kwargs
+    ):
         if not trajectory["validate"] and per_request_seed_enabled():
             seed = request_seed(kwargs["index"], kwargs["session_id"])
-            sampling_params, trajectory = dict(sampling_params, seed=seed), dict(trajectory, seed=seed)
+            sampling_params, trajectory = dict(sampling_params, seed=seed), dict(
+                trajectory, seed=seed
+            )
         return await super()._run_agent_loop(
             sampling_params, trajectory, agent_name=agent_name, trace=trace, **kwargs
         )
@@ -66,7 +71,9 @@ class RecordingAgentLoopWorker(SeededAgentLoopWorker):
 
         mark_phase(ray.util.get_node_ip_address(), f"agent-loop-worker-{os.getpid()}", name)
 
-    async def _run_agent_loop(self, sampling_params, trajectory, *, agent_name, trace=True, **kwargs):
+    async def _run_agent_loop(
+        self, sampling_params, trajectory, *, agent_name, trace=True, **kwargs
+    ):
         if trajectory["validate"]:
             return await super()._run_agent_loop(
                 sampling_params, trajectory, agent_name=agent_name, trace=trace, **kwargs
@@ -119,7 +126,9 @@ class RecordingAgentLoopWorker(SeededAgentLoopWorker):
             prompt_ids=list(final.prompt_ids),
             response_ids=list(final.response_ids),
             response_mask=list(final.response_mask),
-            rollout_logprobs=None if final.response_logprobs is None else list(final.response_logprobs),
+            rollout_logprobs=(
+                None if final.response_logprobs is None else list(final.response_logprobs)
+            ),
             raw_reward=None if final.reward_score is None else float(final.reward_score),
             reward_evidence=final.extra_fields.get("reward_extra_info"),
             min_global_steps=final.extra_fields.get("min_global_steps"),

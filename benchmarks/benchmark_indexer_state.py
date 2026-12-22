@@ -3,17 +3,17 @@
 
 import argparse
 import json
-from pathlib import Path
 import statistics
 import sys
 import time
+from pathlib import Path
 
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from rl_engine.backends.rocm.attention.indexer_state import AiterIndexerStateBackend
-from tests.models.deepseek_v4.indexer_state_helpers import make
+from rl_engine.backends.rocm.attention.indexer_state import AiterIndexerStateBackend  # noqa: E402
+from tests.models.deepseek_v4.indexer_state_helpers import make  # noqa: E402
 
 
 def case(backend, graph, rows, repeats):

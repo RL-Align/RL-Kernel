@@ -107,7 +107,7 @@ def hbm_samples_status(root, node_ips):
     MISSING: a file is absent or has no records. INVALID: a file cannot be read, a record is not a JSON object,
     a record carries an error, or no record names a phase. INVALID wins over MISSING. This never raises: the sampler
     is a debug aid and its files must not decide whether a finished run gets its report.
-    """
+    """  # noqa: E501
     missing, invalid = [], []
     for ip in node_ips:
         path = root / f"hbm-{ip}.jsonl"
@@ -195,7 +195,12 @@ def verify_run(directory, *, warmup=0, measured=3):
             ):
                 raise ValueError("missing gradient norm or timers in an Actor receipt")
             validate_raw_records(
-                root, profile, version, range(last_stage, world), launch.get("per_request_seed", True), range(world),
+                root,
+                profile,
+                version,
+                range(last_stage, world),
+                launch.get("per_request_seed", True),
+                range(world),
             )
         parity = [p for a in actors[last_stage:] for p in a["parity"]]
         if (

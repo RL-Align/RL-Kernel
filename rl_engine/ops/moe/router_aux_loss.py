@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Optional normal-routing auxiliary loss with canonical P4 transport/reduction."""
 
-from dataclasses import dataclass
 import math
+from dataclasses import dataclass
 
 import torch
 from torch.autograd.function import once_differentiable
@@ -17,8 +17,8 @@ from rl_engine.contracts.operators.router_aux_loss import (
 from rl_engine.distributed.transports.rccl import RCCLDeterministicCollective
 from rl_engine.ops.moe.learned_route import (
     LearnedRoutePlan,
-    _LearnedRouteFn,
     _digest,
+    _LearnedRouteFn,
     _logical_ids,
     _plan_record,
     _verify_domain,
@@ -390,9 +390,9 @@ def router_aux_loss(
             "backward_world_multiplier": 1,
             "acceptance_sample": n > 0,
             "kernel_launched": True,
-            "collective_backend": None
-            if context.collective is None
-            else context.collective.backend_id,
+            "collective_backend": (
+                None if context.collective is None else context.collective.backend_id
+            ),
             "transport_only_gather": context.collective is not None,
         }
     )

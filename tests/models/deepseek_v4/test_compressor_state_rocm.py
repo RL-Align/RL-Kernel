@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Native aiter/vLLM lifecycle, partial-state, single-commit and Graph tests."""
 
-from concurrent.futures import ThreadPoolExecutor
 import gc
 import json
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import torch
@@ -15,9 +15,9 @@ from rl_engine.contracts.operators.compressor_state import (
 )
 from rl_engine.models.deepseek_v4.compressor_state import CompressorStateCache
 from tests.models.deepseek_v4.compressor_state_helpers import (
-    tensors,
-    byte_equal,
     ReferenceStateBackend,
+    byte_equal,
+    tensors,
 )
 
 pytestmark = [

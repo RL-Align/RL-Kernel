@@ -1,10 +1,10 @@
 """MI300X task-23 timing. Writes only to the caller's explicit output path."""
 
 import argparse
-from functools import partial
 import json
-from pathlib import Path
 import time
+from functools import partial
+from pathlib import Path
 
 import torch
 

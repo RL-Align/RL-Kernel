@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Long-context copy reward: exact token edit distance, bounded, and no length/repetition exploit."""
+"""Long-context copy reward: exact token edit distance, bounded, and no length/repetition exploit."""  # noqa: E501
 
 import itertools
 import random
@@ -50,7 +50,9 @@ def test_bit_parallel_matches_dp_random_and_edge_cases():
 def test_exact_copy_is_one_with_and_without_eos():
     for response in (TARGET, TARGET + [EOS]):
         result = score(response)
-        assert result["score"] == 1.0 and result["exact_match"] == 1.0 and result["edit_distance"] == 0
+        assert (
+            result["score"] == 1.0 and result["exact_match"] == 1.0 and result["edit_distance"] == 0
+        )
     assert score(TARGET + [EOS])["eos_terminated"] and not score(TARGET)["eos_terminated"]
 
 

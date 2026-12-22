@@ -8,13 +8,14 @@ from rl_engine.contracts.operators.indexer_projection import IndexerProjectionEr
 from rl_engine.contracts.operators.o_projection import OProjectionContract
 from rl_engine.models.deepseek_v4.o_projection import OProjection, merge_tp_partials
 from rl_engine.ops.autograd.canonical_backward import canonical_backward_session
+
 from .o_projection_helpers import (
     make_case,
     oracle_backward,
     oracle_forward,
+    rotation,
     same_bytes,
     select_rows,
-    rotation,
 )
 
 pytestmark = pytest.mark.skipif(

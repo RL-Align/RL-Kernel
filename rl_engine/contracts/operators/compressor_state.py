@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Versioned C4/C128 state contract; distinct from the eight-wave HCA profile."""
 
-from dataclasses import asdict, dataclass
 import hashlib
 import json
+from dataclasses import asdict, dataclass
 from typing import ClassVar
 
 from rl_engine.contracts.operators.kv_compressor_c4 import C4Error, require

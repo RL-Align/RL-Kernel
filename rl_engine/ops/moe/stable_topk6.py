@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Stable Top-6 selection: score descending, tied score global expert ID ascending."""
 
-from dataclasses import dataclass
 import hashlib
+from dataclasses import dataclass
 
 import torch
 from torch.autograd.function import once_differentiable

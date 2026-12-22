@@ -2,13 +2,13 @@
 """Item-13 library microbenchmarks, not end-to-end DSV4 throughput."""
 
 import argparse
-from dataclasses import asdict, replace
-from functools import partial
 import hashlib
 import json
-from pathlib import Path
 import statistics
 import time
+from dataclasses import asdict, replace
+from functools import partial
+from pathlib import Path
 
 import torch
 

@@ -11,7 +11,6 @@ from verl.workers.config import RolloutConfig
 from verl.workers.rollout.replica import RolloutMode
 from verl.workers.rollout.vllm_rollout.vllm_async_server import vLLMHttpServer
 
-
 # Any pipeline size with TP1, or PP1 with TP-invariant rollout at TP 1/2/4/8.
 _PP1_TP = (1, 2, 4, 8)
 
@@ -131,6 +130,7 @@ class RLKPipelineVLLMHttpServer(vLLMHttpServer):
             raise ValueError("vLLM pipeline size must match the selected real pipeline topology")
         if getattr(self, "nnodes", 1) > 1:
             import inspect
+
             from vllm.engine.arg_utils import AsyncEngineArgs
 
             if not {"nnodes", "node_rank", "master_addr", "master_port"}.issubset(

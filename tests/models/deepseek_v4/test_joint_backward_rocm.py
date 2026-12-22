@@ -13,6 +13,7 @@ from rl_engine.backends.rocm.attention.joint_backward import (
 )
 from rl_engine.contracts.operators.joint_attention import JointAttentionError
 from rl_engine.models.deepseek_v4.joint_backward import JointBackwardPlan
+
 from .joint_attention_helpers import case, record, same_bytes
 
 pytestmark = pytest.mark.skipif(
@@ -37,6 +38,7 @@ def test_hash_pinned_upstream_csr_helper_executes():
 
 def test_delta_source_hash_rejects_unpinned_package(provider, tmp_path, monkeypatch):
     from types import SimpleNamespace
+
     from rl_engine.backends.rocm.attention import joint_backward
 
     source = tmp_path / "changed_delta.py"

@@ -23,8 +23,13 @@ def test_row_and_scale_slices_tile_the_original(tp):
 
 @pytest.mark.parametrize(
     "hidden,columns,tp,rank",
-    [(4096, 8192, 3, 0), (512, 8192, 8, 0), (4096, 8000, 2, 0), (4096, 8192, 2, 2),
-     (4096, 8192 - 128, 2, 0)],
+    [
+        (4096, 8192, 3, 0),
+        (512, 8192, 8, 0),
+        (4096, 8000, 2, 0),
+        (4096, 8192, 2, 2),
+        (4096, 8192 - 128, 2, 0),
+    ],
 )
 def test_misaligned_fails_closed(hidden, columns, tp, rank):
     with pytest.raises(ValueError):

@@ -8,7 +8,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import torch
 
-from rl_engine.backends.rocm.attention.qkv_preprocess import DSV4QKVPreprocess, _QKV
+from rl_engine.backends.rocm.attention.qkv_preprocess import _QKV, DSV4QKVPreprocess
 
 
 def test_cpu_cached_rope_does_not_query_gpu_properties(monkeypatch):

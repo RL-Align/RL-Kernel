@@ -3,28 +3,29 @@
 import pytest
 import torch
 
-from rl_engine.contracts.operators.indexer_training import IndexerAuxContract
-from rl_engine.contracts.operators.indexer_projection import IndexerProjectionContract
 from rl_engine.contracts.operators.indexer_compressor_c4 import IndexerC4Contract
+from rl_engine.contracts.operators.indexer_projection import IndexerProjectionContract
+from rl_engine.contracts.operators.indexer_training import IndexerAuxContract
+from rl_engine.contracts.operators.joint_attention import JointAttentionContract
 from rl_engine.contracts.operators.kv_compressor_c4 import C4Contract
 from rl_engine.contracts.operators.kv_compressor_c128 import C128Contract
-from rl_engine.contracts.operators.joint_attention import JointAttentionContract
+from rl_engine.models.deepseek_v4.indexer_compressor_c4 import IndexerC4Compressor
+from rl_engine.models.deepseek_v4.indexer_projection import IndexerLogicalRows, IndexerProjection
 from rl_engine.models.deepseek_v4.indexer_training import (
     IndexerAuxiliary,
     IndexerAuxMetadata,
     canonical_indexer_auxiliary_loss,
 )
-from rl_engine.models.deepseek_v4.indexer_projection import IndexerProjection, IndexerLogicalRows
-from rl_engine.models.deepseek_v4.indexer_compressor_c4 import IndexerC4Compressor
-from rl_engine.models.deepseek_v4.kv_compressor_c4 import C4Compressor
-from rl_engine.models.deepseek_v4.kv_compressor_c128 import C128Compressor
 from rl_engine.models.deepseek_v4.joint_attention import JointAttentionPlan, JointMetadata
 from rl_engine.models.deepseek_v4.joint_autograd import JointAttentionAutograd
+from rl_engine.models.deepseek_v4.kv_compressor_c4 import C4Compressor
+from rl_engine.models.deepseek_v4.kv_compressor_c128 import C128Compressor
 from rl_engine.ops.autograd.canonical_backward import canonical_backward_session
-from .indexer_c4_helpers import fixture as index_fixture
-from .indexer_c4_helpers import hadamard64
+
 from .c4_helpers import fixture as c4_fixture
 from .c128_helpers import fixture as c128_fixture
+from .indexer_c4_helpers import fixture as index_fixture
+from .indexer_c4_helpers import hadamard64
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is None,

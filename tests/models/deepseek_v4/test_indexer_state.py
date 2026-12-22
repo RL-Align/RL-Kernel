@@ -11,8 +11,8 @@ from rl_engine.contracts.operators.compressor_state import (
 from rl_engine.contracts.operators.indexer_state import IndexerStateContract
 from rl_engine.models.deepseek_v4.compressor_state import CompressorStateCache
 from rl_engine.models.deepseek_v4.indexer_state import IndexerStateCache
-from tests.models.deepseek_v4.indexer_state_helpers import make, LayoutOnlyBackend
 from tests.models.deepseek_v4.compressor_state_helpers import byte_equal
+from tests.models.deepseek_v4.indexer_state_helpers import LayoutOnlyBackend, make
 
 pytestmark = pytest.mark.unit
 

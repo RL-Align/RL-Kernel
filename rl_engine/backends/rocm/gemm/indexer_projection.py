@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Freeze upstream dispatch metadata; do not implement numerical kernels."""
 
-from functools import lru_cache
 import hashlib
 import importlib
+from functools import lru_cache
 from pathlib import Path
 
 import torch

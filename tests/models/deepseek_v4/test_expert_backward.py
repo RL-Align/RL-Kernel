@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Saved-plan expert dy/dX round trip with empty-rank and stale-plan cases."""
 
-from pathlib import Path
-from dataclasses import replace
 from copy import deepcopy
+from dataclasses import replace
+from pathlib import Path
 
 import pytest
 import torch

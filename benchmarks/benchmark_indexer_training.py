@@ -1,8 +1,8 @@
 """Checked auxiliary/VJP timing, with quantization and collection costs visible."""
 
 import argparse
-from functools import partial
 import json
+from functools import partial
 from pathlib import Path
 
 import torch

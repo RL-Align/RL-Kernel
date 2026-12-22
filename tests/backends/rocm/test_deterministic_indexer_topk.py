@@ -137,7 +137,9 @@ def test_decode_next_n_expands_request_lengths():
     out = torch.full((6, 4), -7, dtype=torch.int32)
     det.deterministic_topk_decode(logits, next_n, i32(10, 25), out, 4)
     row_ends = i32(8, 9, 10, 23, 24, 25)  # len - next_n + n + 1
-    assert torch.equal(out, reference_prefill(logits, torch.zeros(6, dtype=torch.int32), row_ends, 4))
+    assert torch.equal(
+        out, reference_prefill(logits, torch.zeros(6, dtype=torch.int32), row_ends, 4)
+    )
 
 
 def test_decode_bad_lens_shape_raises():
@@ -170,8 +172,14 @@ def _prefill_case(case):
     if case == 0:
         # Actor shape: rows 2180, 545 columns, starts 0, ends=(i+1)//4.
         rows = 2180
-        ends = torch.div(torch.arange(1, rows + 1, device=dev, dtype=torch.int32), 4, rounding_mode="floor")
-        return torch.randn(rows, 545, device=dev, generator=g), torch.zeros(rows, dtype=torch.int32, device=dev), ends
+        ends = torch.div(
+            torch.arange(1, rows + 1, device=dev, dtype=torch.int32), 4, rounding_mode="floor"
+        )
+        return (
+            torch.randn(rows, 545, device=dev, generator=g),
+            torch.zeros(rows, dtype=torch.int32, device=dev),
+            ends,
+        )
     # Multi-sequence chunk: nonzero starts, some rows with > 512 candidates.
     klens, nrows = [300, 700, 650], 200
     starts, ends, off = [], [], 0
@@ -239,7 +247,9 @@ def test_decode_set_matches_production_kernels():
         checked += 1
     try:
         c = torch.full((rows, 512), -1, dtype=torch.int32, device="cuda")
-        torch.ops._C.top_k_per_row_decode(logits, 1, seq_lens, c, rows, logits.stride(0), logits.stride(1), 512)
+        torch.ops._C.top_k_per_row_decode(
+            logits, 1, seq_lens, c, rows, logits.stride(0), logits.stride(1), 512
+        )
     except Exception as exc:
         print("_C decode unavailable:", repr(exc))
     else:
@@ -255,7 +265,9 @@ def test_decode_next_n_matches_c_kernel_length_convention():
     g = torch.Generator(device="cuda").manual_seed(2)
     batch, next_n, cols = 16, 2, 1500
     logits = torch.randn(batch * next_n, cols, device="cuda", generator=g)
-    seq_lens = torch.randint(next_n, cols + 1, (batch,), dtype=torch.int32, device="cuda", generator=g)
+    seq_lens = torch.randint(
+        next_n, cols + 1, (batch,), dtype=torch.int32, device="cuda", generator=g
+    )
     mine = torch.full((batch * next_n, 512), -7, dtype=torch.int32, device="cuda")
     det.deterministic_topk_decode(logits, next_n, seq_lens, mine, 512)
     c = torch.full((batch * next_n, 512), -1, dtype=torch.int32, device="cuda")

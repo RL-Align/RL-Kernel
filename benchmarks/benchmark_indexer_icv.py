@@ -2,18 +2,18 @@
 """Raw ICV-only microbenchmarks. Fused MQA logits are NOT equivalent outputs."""
 
 import argparse
-from dataclasses import asdict
-from functools import partial
 import json
-from pathlib import Path
 import statistics
 import time
+from dataclasses import asdict
+from functools import partial
+from pathlib import Path
 
 import torch
 
 from rl_engine.backends.rocm.attention.indexer_icv import AiterIndexerICVBackend
 from rl_engine.contracts.operators.indexer_icv import IndexerICVContract
-from rl_engine.integrations.common.indexer_icv import bind_icv_queries, bind_global_icv_keys
+from rl_engine.integrations.common.indexer_icv import bind_global_icv_keys, bind_icv_queries
 from rl_engine.models.deepseek_v4.indexer_icv import IndexerICV
 
 

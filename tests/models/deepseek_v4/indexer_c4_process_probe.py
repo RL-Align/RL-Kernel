@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 import hashlib
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-from rl_engine.contracts.operators.indexer_compressor_c4 import IndexerC4Contract
-from rl_engine.models.deepseek_v4.indexer_compressor_c4 import IndexerC4Compressor
-from rl_engine.ops.autograd.canonical_backward import canonical_backward_session
-from tests.models.deepseek_v4.indexer_c4_helpers import fixture
+from rl_engine.contracts.operators.indexer_compressor_c4 import IndexerC4Contract  # noqa: E402
+from rl_engine.models.deepseek_v4.indexer_compressor_c4 import IndexerC4Compressor  # noqa: E402
+from rl_engine.ops.autograd.canonical_backward import canonical_backward_session  # noqa: E402
+from tests.models.deepseek_v4.indexer_c4_helpers import fixture  # noqa: E402
 
 
 def digest(t):

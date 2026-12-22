@@ -43,18 +43,21 @@ def make_learned(x, ids, bias, capacity=2, gids=None):
     plan = prepare_learned_route_plan(
         x, ids, bias, domain, bias_version="b1", plan_version="p1", global_expert_ids=gids
     )
-    return normal_learned_route(
-        x,
-        ids,
-        bias,
+    return (
+        normal_learned_route(
+            x,
+            ids,
+            bias,
+            plan,
+            record_version="r1",
+            absolute_layer=3,
+            model_version="m1",
+            bias_version="b1",
+            domain_version="d1",
+            plan_version="p1",
+        ),
         plan,
-        record_version="r1",
-        absolute_layer=3,
-        model_version="m1",
-        bias_version="b1",
-        domain_version="d1",
-        plan_version="p1",
-    ), plan
+    )
 
 
 def replay(x, ids, record, **kwargs):
@@ -463,9 +466,10 @@ def test_hash_model_adapter_and_frozen_parameter_barriers():
 
 @gpu
 def test_replay_versions_invalid_gradients_empty_and_graph_fail_closed():
-    from rl_engine.ops.moe.router_training import load_vjp_record, save_vjp_record
     import tempfile
     from pathlib import Path
+
+    from rl_engine.ops.moe.router_training import load_vjp_record, save_vjp_record
 
     x = torch.zeros(2, 256, device="cuda", requires_grad=True)
     ids = torch.tensor([10, 20])

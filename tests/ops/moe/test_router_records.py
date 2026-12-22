@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU adversarial record loading and discrete-before-numeric comparison."""
 
-from dataclasses import replace
 import json
+from dataclasses import replace
 
 import pytest
 import torch

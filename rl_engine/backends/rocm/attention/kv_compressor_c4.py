@@ -9,11 +9,11 @@ import os
 import torch
 
 from rl_engine.contracts.operators.kv_compressor_c4 import (
-    AITer_C4_SHA256,
-    AITer_C4_LEGACY_SHA256,
     C4_BACKEND_ID,
-    C4Error,
     MLITE_BACKWARD_SHA256,
+    AITer_C4_LEGACY_SHA256,
+    AITer_C4_SHA256,
+    C4Error,
     require,
     source_hash,
 )

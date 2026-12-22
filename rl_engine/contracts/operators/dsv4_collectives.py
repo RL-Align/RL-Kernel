@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Sealed rank/order contract for DSV4 TP, SP and DP collectives."""
 
-from dataclasses import dataclass
 import hashlib
 import json
+from dataclasses import dataclass
 
 import torch
 

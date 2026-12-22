@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Absolute-layer Hash lookup with fixed table identity and preserved slot order."""
 
-from dataclasses import dataclass
 import hashlib
 import math
+from dataclasses import dataclass
 
 import torch
 from torch.autograd.function import once_differentiable

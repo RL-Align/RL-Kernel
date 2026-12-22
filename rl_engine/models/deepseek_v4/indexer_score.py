@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Indexer score from raw ICV: scale, ReLU, head weights and head sum (items 10/14)."""
 
-from dataclasses import dataclass, field
 import hashlib
 import json
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import torch

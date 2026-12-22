@@ -72,11 +72,14 @@ class AiterIndexerICVBackend:
         """Map the *quantized* values to the admitted execution representation."""
         if contract.precision == "mxfp4":
             if data.numel() == 0:
-                return torch.empty(
-                    (*data.shape[:-1], contract.head_dim),
-                    dtype=torch.bfloat16,
-                    device=data.device,
-                ), None
+                return (
+                    torch.empty(
+                        (*data.shape[:-1], contract.head_dim),
+                        dtype=torch.bfloat16,
+                        device=data.device,
+                    ),
+                    None,
+                )
             # E2M1 times the admitted powers of two is exactly representable in
             # BF16: this is explicit MXFP4 emulation, not re-quantized BF16 data.
             decoded = self.upcast(data, scales, dtype=torch.bfloat16, axis=-1)

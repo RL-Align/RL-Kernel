@@ -210,7 +210,9 @@ class DSV4ROCmWorkerExtension(vLLMColocateWorkerExtension):
             if recording() and identity["tp_rank"] == 0:
                 from rl_engine.integrations.orchestrators.verl.hbm import mark_phase
 
-                mark_phase(identity["node_ip"], f"rollout-engine{identity['engine']}", "rollout_idle")
+                mark_phase(
+                    identity["node_ip"], f"rollout-engine{identity['engine']}", "rollout_idle"
+                )
         return self._rlk_last_readback
 
     def rlk_weight_readback(self):

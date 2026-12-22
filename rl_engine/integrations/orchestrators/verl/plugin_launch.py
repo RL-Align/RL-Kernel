@@ -70,7 +70,7 @@ def blockers(profile):
         return []
     actor = profile["actor"]
     reasons = [
-        "Only M2F-1, M2F-2 and M2F-3 have a Plugin runtime placement/residency and regression admission path.",
+        "Only M2F-1, M2F-2 and M2F-3 have a Plugin runtime placement/residency and regression admission path.",  # noqa: E501
         "This topology needs independent AMD GPU qualification; no fallback is permitted.",
     ]
     if actor["pp"] != 2 or actor["dense_dp"] != actor["ep"] * actor["expert_dp"]:
@@ -130,7 +130,15 @@ def launch_plan(profile, *, checkpoint, train, validation):
 
 
 def m2f1_arguments(
-    plan, *, node_ips, ray_address, output, steps, learning_rate, weight_decay, record_raw_data=False,
+    plan,
+    *,
+    node_ips,
+    ray_address,
+    output,
+    steps,
+    learning_rate,
+    weight_decay,
+    record_raw_data=False,
     per_request_seed=True,
     deterministic_batch_order=True,
     rl_kernel_commit=None,
@@ -142,15 +150,17 @@ def m2f1_arguments(
     ``rl_kernel_commit`` defaults to the environment variable RL_KERNEL_COMMIT that the Recipe's run_plugin.sh requires.
     Both it and the metrics file are passed to Ray as resolved values: the verl pin does not resolve interpolations
     inside ``runtime_env.env_vars``, and a Ray cluster started elsewhere does not inherit this process's environment.
-    """
-    commit = reviewed_commit(os.environ.get("RL_KERNEL_COMMIT", "") if rl_kernel_commit is None else rl_kernel_commit)
+    """  # noqa: E501
+    commit = reviewed_commit(
+        os.environ.get("RL_KERNEL_COMMIT", "") if rl_kernel_commit is None else rl_kernel_commit
+    )
     if len(node_ips) != 2 or len(set(node_ips)) != 2 or not all(node_ips):
         raise ValueError("supply two ordered Ray node IPs")
     if node_ips != sorted(node_ips):
         raise ValueError("node IP order must match official verl's lexicographic placement order")
     if steps < 3 or not math.isfinite(learning_rate) or learning_rate <= 0:
         raise ValueError(
-            "the Plugin regression requires at least three updates and a positive finite learning rate"
+            "the Plugin regression requires at least three updates and a positive finite learning rate"  # noqa: E501
         )
     if not math.isfinite(weight_decay) or weight_decay < 0:
         raise ValueError("weight decay must be finite and nonnegative")
@@ -167,9 +177,13 @@ def m2f1_arguments(
         "ray_kwargs.ray_init.runtime_env.env_vars.RLK_PLUGIN_DETERMINISTIC_ORDER": (
             "1" if deterministic_batch_order else "0"
         ),
-        "ray_kwargs.ray_init.runtime_env.env_vars.RLK_PLUGIN_RECORD": "1" if record_raw_data else "0",
+        "ray_kwargs.ray_init.runtime_env.env_vars.RLK_PLUGIN_RECORD": (
+            "1" if record_raw_data else "0"
+        ),
         "ray_kwargs.ray_init.runtime_env.env_vars.RL_KERNEL_COMMIT": commit,
-        "ray_kwargs.ray_init.runtime_env.env_vars.VERL_FILE_LOGGER_PATH": str(output / "metrics.jsonl"),
+        "ray_kwargs.ray_init.runtime_env.env_vars.VERL_FILE_LOGGER_PATH": str(
+            output / "metrics.jsonl"
+        ),
         "trainer.default_local_dir": str(output / "trainer"),
         "trainer.total_training_steps": steps,
         "actor_rollout_ref.actor.optim.lr": learning_rate,
@@ -180,7 +194,7 @@ def m2f1_arguments(
     if fixed_data_order:
         values["data.shuffle"] = False
     if deterministic_batch_order:
-        # verl imports the sampler module in the driver with importlib (pkg:// form); it orders the batch by data.
+        # verl imports the sampler module in the driver with importlib (pkg:// form); it orders the batch by data.  # noqa: E501
         values["trainer.v1.sampler.custom_sampler.path"] = (
             "pkg://rl_engine.integrations.orchestrators.verl.ordered_replay_buffer"
         )
@@ -200,7 +214,7 @@ def checkpoint_identity(checkpoint, sources_lock, checkpoint_lock):
     The revision is read from the recipe's sources lock (key model.revision). The checkpoint lock is
     recorded in full per shard with the sha256 of the lock file itself. Nothing here compares
     the local shards with the Hugging Face listing; the record only states what the two lock files say.
-    """
+    """  # noqa: E501
     sources_path, lock_path = Path(sources_lock), Path(checkpoint_lock)
     sources = json.loads(sources_path.read_text())["model"]
     lock = json.loads(lock_path.read_text())
@@ -266,7 +280,7 @@ def runtime_preflight(checkpoint, train, validation, node_ips, ray_address):
     gpu_nodes = {ip for ip, node in live.items() if node["Resources"].get("GPU", 0) > 0}
     if gpu_nodes != set(node_ips):
         raise ValueError(
-            "the Plugin regression requires a dedicated Ray cluster with exactly the selected GPU nodes"
+            "the Plugin regression requires a dedicated Ray cluster with exactly the selected GPU nodes"  # noqa: E501
         )
     if any(ip not in live or live[ip]["Resources"].get("GPU", 0) != 8 for ip in node_ips):
         raise ValueError("each selected live Ray node must expose exactly eight allocated GPUs")
@@ -288,14 +302,14 @@ def main():
     parser.add_argument("--validation", required=True)
     parser.add_argument(
         "--sources-lock",
-        help="recipe sources.lock.json (model.revision); with --checkpoint-lock the run record carries the "
+        help="recipe sources.lock.json (model.revision); with --checkpoint-lock the run record carries the "  # noqa: E501
         "checkpoint identity, and the lock must describe --checkpoint",
     )
     parser.add_argument("--checkpoint-lock", help="checkpoint.lock.json of the local checkpoint")
     parser.add_argument(
         "--record-raw-data",
         action="store_true",
-        help="debug run: write raw samples, micro-batch tensors and losses, grad norm, timers and HBM "
+        help="debug run: write raw samples, micro-batch tensors and losses, grad norm, timers and HBM "  # noqa: E501
         "samples; its step time is not a performance result",
     )
     parser.add_argument(
@@ -307,20 +321,20 @@ def main():
     parser.add_argument(
         "--no-deterministic-batch-order",
         action="store_true",
-        help="keep verl's batch order (sample completion order); the default orders the batch by dataset "
+        help="keep verl's batch order (sample completion order); the default orders the batch by dataset "  # noqa: E501
         "index in the replay buffer and the micro-batches of each rank by token rows",
     )
     parser.add_argument(
         "--lr-decay-style",
         choices=("constant", "linear"),
-        help="learning-rate decay of the actor optimizer; the config's own value (constant) applies when absent. "
-        "The Recipe fixes learning rate and weight decay but not the decay, so a run that must match another "
+        help="learning-rate decay of the actor optimizer; the config's own value (constant) applies when absent. "  # noqa: E501
+        "The Recipe fixes learning rate and weight decay but not the decay, so a run that must match another "  # noqa: E501
         "optimizer states it here",
     )
     parser.add_argument(
         "--fixed-data-order",
         action="store_true",
-        help="data.shuffle=false: the dataloader yields the parquet rows in file order; the default keeps verl's "
+        help="data.shuffle=false: the dataloader yields the parquet rows in file order; the default keeps verl's "  # noqa: E501
         "shuffle. A run that must see the same prompts as another run states it here",
     )
     parser.add_argument("--dry-run", action="store_true")

@@ -18,12 +18,11 @@ pytestmark = pytest.mark.skipif(
 
 
 def test_original_c128_double_sample_cache_bits_and_gradients():
-    if not os.getenv("RLK_DSV4_LONG_C128_TRACES") or not os.getenv(
-        "RLK_DSV4_CHECKPOINT"
-    ):
+    if not os.getenv("RLK_DSV4_LONG_C128_TRACES") or not os.getenv("RLK_DSV4_CHECKPOINT"):
         pytest.skip("set the original full 8x16 failure traces and checkpoint")
-    from examples.operators.dsv4_4l.trace_store import load_capture
     from vllm.transformers_utils.config import get_config
+
+    from examples.operators.dsv4_4l.trace_store import load_capture
 
     root = Path(os.environ["RLK_DSV4_LONG_C128_TRACES"])
 
@@ -46,9 +45,7 @@ def test_original_c128_double_sample_cache_bits_and_gradients():
         return tensor(load_capture(folder / entry["file"]))
 
     checkpoint = Path(os.environ["RLK_DSV4_CHECKPOINT"])
-    with safe_open(
-        str(next(checkpoint.glob("*.safetensors"))), framework="pt", device="cuda"
-    ) as f:
+    with safe_open(str(next(checkpoint.glob("*.safetensors"))), framework="pt", device="cuda") as f:
         ape = f.get_tensor("layers.3.attn.compressor.ape").requires_grad_()
         weight = f.get_tensor("layers.3.attn.compressor.norm.weight").requires_grad_()
     cache = DSV4QKVPreprocess(

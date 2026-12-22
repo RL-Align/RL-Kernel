@@ -94,6 +94,7 @@ class TritonFusedMoeMlp:
 
     def __init__(self) -> None:
         from rl_engine.kernels.ops.triton.moe import fused_mlp as tf
+
         self._tf = tf
 
     # ------------------------------------------------------------ metadata

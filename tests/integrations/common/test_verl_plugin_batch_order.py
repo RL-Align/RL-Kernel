@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The batch order is a function of the data: completion order and random prompt uids must not matter."""
+"""The batch order is a function of the data: completion order and random prompt uids must not matter."""  # noqa: E501
 
 import importlib.util
 import random
@@ -40,7 +40,9 @@ def test_two_completion_orders_give_the_same_batch_order_and_rank_assignment():
         samples, keys, index, lengths = make_run(seed)
         order = canonical_key_order(keys, index)
         ordered = [(samples[i], lengths[i]) for i in order]
-        partitions = get_seqlen_balanced_partitions([x[1] for x in ordered], k_partitions=8, equal_size=True)
+        partitions = get_seqlen_balanced_partitions(
+            [x[1] for x in ordered], k_partitions=8, equal_size=True
+        )
         results.append(
             (
                 [x[0] for x in ordered],
@@ -48,7 +50,9 @@ def test_two_completion_orders_give_the_same_batch_order_and_rank_assignment():
             )
         )
     assert results[0][0] == results[1][0]  # same batch order
-    assert results[0][1] == results[1][1]  # same samples on every rank, in the same micro-batch order
+    assert (
+        results[0][1] == results[1][1]
+    )  # same samples on every rank, in the same micro-batch order
     # and the stock order really differs between the two runs
     assert make_run(1)[0] != make_run(2)[0]
 
@@ -61,10 +65,16 @@ def test_two_prompts_with_one_dataset_index_are_refused():
 
 def test_sample_key_split_and_session_order():
     assert split_sample_key("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa_12_0") == (
-        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", 12, 0,
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        12,
+        0,
     )
     keys = [f"u_{s}_0" for s in (10, 2, 1)]
-    assert [keys[i] for i in canonical_key_order(keys, {"u": "row"})] == ["u_1_0", "u_2_0", "u_10_0"]
+    assert [keys[i] for i in canonical_key_order(keys, {"u": "row"})] == [
+        "u_1_0",
+        "u_2_0",
+        "u_10_0",
+    ]
 
 
 def test_row_order_is_by_tokens_and_stable():
@@ -97,12 +107,11 @@ def test_replay_buffer_orders_the_batch_by_dataset_index(monkeypatch):
     pytest.importorskip("transfer_queue")
     import transfer_queue as tq
     from transfer_queue import KVBatchMeta
-
     from verl.trainer.ppo.v1.replay_buffer import ReplayBuffer
 
-    path = Path(sys.modules["rl_engine.integrations.orchestrators.verl.batch_order"].__file__).with_name(
-        "ordered_replay_buffer.py"
-    )
+    path = Path(
+        sys.modules["rl_engine.integrations.orchestrators.verl.batch_order"].__file__
+    ).with_name("ordered_replay_buffer.py")
     spec = importlib.util.spec_from_file_location("ordered_replay_buffer_under_test", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -112,7 +121,9 @@ def test_replay_buffer_orders_the_batch_by_dataset_index(monkeypatch):
         samples, keys, index, _ = make_run(seed)
         tags = [{"status": "finished"} for _ in keys]
         monkeypatch.setattr(
-            ReplayBuffer, "_materialize_batch", lambda self, *a, keys=keys, tags=tags: KVBatchMeta(
+            ReplayBuffer,
+            "_materialize_batch",
+            lambda self, *a, keys=keys, tags=tags: KVBatchMeta(
                 partition_id="train", keys=keys, tags=tags
             ),
         )
@@ -131,12 +142,17 @@ def test_replay_buffer_orders_the_batch_by_dataset_index(monkeypatch):
 
 
 @pytest.mark.parametrize("session_as_tensor", [True, False])
-def test_rows_with_equal_tokens_are_ordered_by_sample_identity_whatever_the_incoming_order(session_as_tensor):
+def test_rows_with_equal_tokens_are_ordered_by_sample_identity_whatever_the_incoming_order(
+    session_as_tensor,
+):
     from itertools import permutations
 
     from tensordict import NonTensorData, NonTensorStack, TensorDict
 
-    from rl_engine.integrations.orchestrators.verl.batch_order import canonical_batch, sample_identities
+    from rl_engine.integrations.orchestrators.verl.batch_order import (
+        canonical_batch,
+        sample_identities,
+    )
 
     samples = [
         ([5, 6, 7], ("uuid-b", 1)),
@@ -150,11 +166,15 @@ def test_rows_with_equal_tokens_are_ordered_by_sample_identity_whatever_the_inco
         sessions = [identity[1] for _, identity in order]
         return TensorDict(
             dict(
-                input_ids=torch.nested.as_nested_tensor([torch.tensor(row) for row, _ in order], layout=torch.jagged),
+                input_ids=torch.nested.as_nested_tensor(
+                    [torch.tensor(row) for row, _ in order], layout=torch.jagged
+                ),
                 index=NonTensorStack(*[NonTensorData(identity[0]) for _, identity in order]),
-                session_id=torch.tensor(sessions)
-                if session_as_tensor
-                else NonTensorStack(*[NonTensorData(s) for s in sessions]),
+                session_id=(
+                    torch.tensor(sessions)
+                    if session_as_tensor
+                    else NonTensorStack(*[NonTensorData(s) for s in sessions])
+                ),
                 advantages=torch.tensor([payload[identity] for _, identity in order]),
             ),
             batch_size=[len(order)],
@@ -171,4 +191,8 @@ def test_rows_with_equal_tokens_are_ordered_by_sample_identity_whatever_the_inco
 
 def test_equal_rows_without_sample_columns_keep_their_incoming_order():
     assert canonical_row_order([[3], [3], [1]]) == [2, 0, 1]
-    assert canonical_row_order([[3], [3], [1]], tie_keys=[("b", 0), ("a", 0), ("c", 0)]) == [2, 1, 0]
+    assert canonical_row_order([[3], [3], [1]], tie_keys=[("b", 0), ("a", 0), ("c", 0)]) == [
+        2,
+        1,
+        0,
+    ]

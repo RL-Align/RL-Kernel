@@ -12,7 +12,7 @@ same order and only changes how forwards and backwards interleave on the stages 
 The getter is a module attribute, so it is wrapped once per process. The wrapper returns the one-microbatch
 schedule only while `one_microbatch_in_flight()` is active in the calling context, which the DSV4 actor's
 forward_backward_batch opens; every other Megatron engine in the process gets Megatron's own schedule.
-"""
+"""  # noqa: E501
 
 import contextlib
 import contextvars
@@ -21,7 +21,7 @@ _SELECTED = contextvars.ContextVar("rlk_one_microbatch_in_flight", default=False
 
 
 def install_one_microbatch_in_flight(engine_config):
-    """Prepare verl's getter for a PP>=2 non-interleaved layout and return whether this layout uses the schedule."""
+    """Prepare verl's getter for a PP>=2 non-interleaved layout and return whether this layout uses the schedule."""  # noqa: E501
     pipeline = getattr(engine_config, "pipeline_model_parallel_size", 1)
     virtual = getattr(engine_config, "virtual_pipeline_model_parallel_size", None)
     if pipeline < 2 or virtual not in (None, 1):
@@ -53,7 +53,7 @@ def install_one_microbatch_in_flight(engine_config):
 
 @contextlib.contextmanager
 def one_microbatch_in_flight(selected=True):
-    """Within this context (and no other) verl's getter returns the one-microbatch schedule for training passes."""
+    """Within this context (and no other) verl's getter returns the one-microbatch schedule for training passes."""  # noqa: E501
     token = _SELECTED.set(selected)
     try:
         yield

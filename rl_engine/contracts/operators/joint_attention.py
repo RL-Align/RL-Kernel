@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """One arithmetic profile for joint compressed/window/sink attention."""
 
-from dataclasses import asdict, dataclass
 import hashlib
 import json
 import math
+from dataclasses import asdict, dataclass
 
 from rl_engine.contracts.operators.attention import AttentionContractError
 

@@ -2,22 +2,22 @@
 """MI300X benchmark for the fixed aiter C4 overlap forward boundary."""
 
 import argparse
-from datetime import datetime
 import hashlib
 import json
-from pathlib import Path
 import sys
 import time
+from datetime import datetime
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from rl_engine.backends.rocm.attention.kv_compressor_c4 import AiterC4Backend
-from rl_engine.contracts.operators.kv_compressor_c4 import C4Contract
-from rl_engine.models.deepseek_v4.kv_compressor_c4 import C4Compressor
-from tests.models.deepseek_v4.c4_helpers import fixture
+from rl_engine.backends.rocm.attention.kv_compressor_c4 import AiterC4Backend  # noqa: E402
+from rl_engine.contracts.operators.kv_compressor_c4 import C4Contract  # noqa: E402
+from rl_engine.models.deepseek_v4.kv_compressor_c4 import C4Compressor  # noqa: E402
+from tests.models.deepseek_v4.c4_helpers import fixture  # noqa: E402
 
 
 def timed(fn, repeats):

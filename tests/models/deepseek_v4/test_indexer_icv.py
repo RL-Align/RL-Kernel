@@ -7,7 +7,7 @@ import torch
 from rl_engine.contracts.operators.indexer_icv import IndexerICVContract, IndexerICVError
 from rl_engine.integrations.common.indexer_icv import bind_global_icv_keys, bind_icv_queries
 from rl_engine.models.deepseek_v4.indexer_icv import IndexerICV, QuantizedICVRows
-from tests.models.deepseek_v4.icv_helpers import ReferenceICVBackend, ids, payload, byte_equal
+from tests.models.deepseek_v4.icv_helpers import ReferenceICVBackend, byte_equal, ids, payload
 
 pytestmark = pytest.mark.unit
 

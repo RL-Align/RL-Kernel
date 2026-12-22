@@ -55,7 +55,12 @@ def _make_wrapper(original):
         )
         if not _STATE["executed"]:
             _STATE["executed"] = True
-            print("RLK_ROLLOUT_PAGED_INDEXER_LOGITS_EXECUTED", tuple(q.shape), tuple(logits.shape), flush=True)
+            print(
+                "RLK_ROLLOUT_PAGED_INDEXER_LOGITS_EXECUTED",
+                tuple(q.shape),
+                tuple(logits.shape),
+                flush=True,
+            )
         return logits
 
     rocm_fp8_mqa_logits._rlk_paged = True

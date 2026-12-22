@@ -6,15 +6,15 @@ import torch
 
 from rl_engine.contracts.operators.indexer_compressor_c4 import IndexerC4Contract
 from rl_engine.contracts.operators.kv_compressor_c4 import C4Contract, C4Error
-from rl_engine.models.deepseek_v4.kv_compressor_c4 import C4Compressor, C4Groups
 from rl_engine.models.deepseek_v4.indexer_compressor_c4 import IndexerC4Compressor
+from rl_engine.models.deepseek_v4.kv_compressor_c4 import C4Compressor, C4Groups
 from rl_engine.ops.autograd.canonical_backward import canonical_backward_session
 from tests.models.deepseek_v4.c4_helpers import ReferenceC4Backend, byte_equal
 from tests.models.deepseek_v4.indexer_c4_helpers import (
-    fixture,
     ReferenceIndexerC4Backend,
-    rotate_oracle,
+    fixture,
     pre_rotation_reference,
+    rotate_oracle,
 )
 
 pytestmark = pytest.mark.unit

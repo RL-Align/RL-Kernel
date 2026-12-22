@@ -67,7 +67,6 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
-
 from torch.autograd.function import once_differentiable
 
 from rl_engine.contracts.operators.mhc import PROFILE
@@ -765,7 +764,16 @@ def _mhc_pre_backward_mix_kernel(
 
     # --- 1) Pre rows ---
     dpre = _stream_dots(
-        grad_li_ptr, x_ptr, rm, row_ok, stride_gm, stride_xm, C, n, BLOCK_M, DOT_BLOCK,
+        grad_li_ptr,
+        x_ptr,
+        rm,
+        row_ok,
+        stride_gm,
+        stride_xm,
+        C,
+        n,
+        BLOCK_M,
+        DOT_BLOCK,
         LOG2_DOT_BLOCK,
     )
     s_pre = tl.load(act_ptr + save_pre, mask=vec_ok, other=0.0)
@@ -833,10 +841,10 @@ def _mhc_head_backward_mix_kernel(
 ):
     """mHC head backward up to d acc; the head logits are acc * r * scale + base.
 
-      d w_i    = sum_c g[c] * x_i[c]                          (_stream_dots)
-      d h      = d w * (s * (1 - s));  d acc = d h * (r * scale)
-      t        = pairwise sum of d h * acc;  d scale = r * t;  d r = scale * t
-      rms_coef = -(d r * ((r * r) * r)) / K
+    d w_i    = sum_c g[c] * x_i[c]                          (_stream_dots)
+    d h      = d w * (s * (1 - s));  d acc = d h * (r * scale)
+    t        = pairwise sum of d h * acc;  d scale = r * t;  d r = scale * t
+    rms_coef = -(d r * ((r * r) * r)) / K
     """
     pid = tl.program_id(0)
     rm = (pid * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
@@ -848,7 +856,16 @@ def _mhc_head_backward_mix_kernel(
     save = rm[:, None] * stride_save_m + rn[None, :]
 
     dw = _stream_dots(
-        grad_ptr, x_ptr, rm, row_ok, stride_gm, stride_xm, C, n, BLOCK_M, DOT_BLOCK,
+        grad_ptr,
+        x_ptr,
+        rm,
+        row_ok,
+        stride_gm,
+        stride_xm,
+        C,
+        n,
+        BLOCK_M,
+        DOT_BLOCK,
         LOG2_DOT_BLOCK,
     )
     s = tl.load(act_ptr + save, mask=vec_ok, other=0.0)
@@ -887,9 +904,9 @@ def _mhc_backward_dx_kernel(
 ):
     """dResidual of mHC pre and mHC head, element-wise; one (M tile, C tile) per program.
 
-      dx_i[c] = w_i * g[c]                                    w_i = s_i + pre_eps
-      then fma(fn[j, i*C + c], d acc_j, dx_i[c]) for j = 0 .. N_ROWS - 1 in order
-      then fma(rms_coef, x_i[c], dx_i[c]), rounded to x.dtype once.
+    dx_i[c] = w_i * g[c]                                    w_i = s_i + pre_eps
+    then fma(fn[j, i*C + c], d acc_j, dx_i[c]) for j = 0 .. N_ROWS - 1 in order
+    then fma(rms_coef, x_i[c], dx_i[c]), rounded to x.dtype once.
     """
     pid_m = tl.program_id(0)
     pid_c = tl.program_id(1)
@@ -908,7 +925,9 @@ def _mhc_backward_dx_kernel(
             dacc = tl.load(dproj_ptr + rm * stride_dproj_m + j, mask=row_ok, other=0.0)
             fn_j = tl.load(fn_ptr + j * stride_fn_n + i * C + rc, mask=c_ok, other=0.0)
             dx = tl.fma(dacc[:, None], fn_j[None, :], dx)
-        x_i = tl.load(x_ptr + rm[:, None] * stride_xm + i * C + rc[None, :], mask=tile_ok, other=0.0)
+        x_i = tl.load(
+            x_ptr + rm[:, None] * stride_xm + i * C + rc[None, :], mask=tile_ok, other=0.0
+        )
         dx = tl.fma(rms_coef[:, None], x_i.to(tl.float32), dx)
         tl.store(
             dx_ptr + rm[:, None] * stride_dxm + i * C + rc[None, :],
@@ -961,7 +980,11 @@ def _mhc_post_backward_dx_kernel(
             dy = post_j[:, None] * g_j
         else:
             dy = tl.fma(post_j[:, None], g_j, dy)
-    tl.store(dy_ptr + rm[:, None] * stride_dym + rc[None, :], dy.to(dy_ptr.dtype.element_ty), mask=tile_ok)
+    tl.store(
+        dy_ptr + rm[:, None] * stride_dym + rc[None, :],
+        dy.to(dy_ptr.dtype.element_ty),
+        mask=tile_ok,
+    )
     for h in tl.static_range(n):
         dr = tl.zeros([BLOCK_M, BLOCK_C], dtype=tl.float32)
         for j in tl.static_range(n):
@@ -1613,7 +1636,9 @@ def _parameter_gradients(canonical, x, dproj, dscale, dlogit):
         )
     for name, rows in (("scale", dscale), ("base", dlogit)):
         if name in slots:
-            grads[name] = session.submit_rows(f"{parameter_id}.{name}", slots[name], rows, _fold_rows)
+            grads[name] = session.submit_rows(
+                f"{parameter_id}.{name}", slots[name], rows, _fold_rows
+            )
     return grads["fn"], grads["scale"], grads["base"]
 
 
@@ -1930,9 +1955,7 @@ def _require_rocm():
         raise RuntimeError("The Triton mHC ops require a ROCm GPU.")
     arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.split(":")[0]
     if arch not in VALIDATED_ARCHS:
-        raise RuntimeError(
-            f"The Triton mHC ops require gfx942/gfx950; this GPU is {arch}."
-        )
+        raise RuntimeError(f"The Triton mHC ops require gfx942/gfx950; this GPU is {arch}.")
 
 
 class TritonMHCPreOp:

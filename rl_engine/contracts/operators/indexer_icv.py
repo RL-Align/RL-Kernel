@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Item-16 storage/arithmetic contract, distinct from fused Indexer scores."""
 
-from dataclasses import asdict, dataclass
 import hashlib
 import json
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from rl_engine.contracts.operators.attention import AttentionContractError

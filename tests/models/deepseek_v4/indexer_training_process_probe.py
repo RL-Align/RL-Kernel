@@ -2,16 +2,18 @@
 
 import hashlib
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-from rl_engine.models.deepseek_v4.indexer_training import canonical_indexer_auxiliary_loss
-from rl_engine.ops.autograd.canonical_backward import canonical_backward_session
-from tests.models.deepseek_v4.test_indexer_auxiliary_rocm import make_case
+from rl_engine.models.deepseek_v4.indexer_training import (  # noqa: E402
+    canonical_indexer_auxiliary_loss,
+)
+from rl_engine.ops.autograd.canonical_backward import canonical_backward_session  # noqa: E402
+from tests.models.deepseek_v4.test_indexer_auxiliary_rocm import make_case  # noqa: E402
 
 
 def digest(tensor):

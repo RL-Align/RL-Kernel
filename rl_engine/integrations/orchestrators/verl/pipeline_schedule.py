@@ -45,7 +45,9 @@ def _require_supported(config):
         )
         is not None,
         moe_paged_stash=bool(getattr(config, "moe_paged_stash", False)),
-        fine_grained_activation_offloading=bool(getattr(config, "fine_grained_activation_offloading", False)),
+        fine_grained_activation_offloading=bool(
+            getattr(config, "fine_grained_activation_offloading", False)
+        ),
         cuda_graph_impl_local=getattr(config, "cuda_graph_impl", None) == "local",
     )
     enabled = sorted(name for name, value in unsupported.items() if value)
@@ -85,7 +87,9 @@ def forward_backward_one_microbatch_in_flight(
         raise ValueError("provide both p2p_communicator and pg_collection, or neither")
     if p2p_communicator is None:
         # Megatron's default single-module path (schedules.py, non-interleaved entry).
-        p2p_communicator = P2PCommunicator(pp_group=parallel_state.get_pipeline_model_parallel_group(), config=config)
+        p2p_communicator = P2PCommunicator(
+            pp_group=parallel_state.get_pipeline_model_parallel_group(), config=config
+        )
         pg_collection = schedules._build_default_pg_collection()
     tp_group, cp_group = pg_collection.tp, pg_collection.cp
     cp_size = cp_group.size()
@@ -98,7 +102,9 @@ def forward_backward_one_microbatch_in_flight(
     if config.timers is not None:
         config.timers("forward-backward", log_level=1).start(barrier=config.barrier_with_L1_time)
 
-    no_sync_func = config.no_sync_func if config.no_sync_func is not None else contextlib.nullcontext
+    no_sync_func = (
+        config.no_sync_func if config.no_sync_func is not None else contextlib.nullcontext
+    )
     no_sync_context = no_sync_func()
     no_sync_context.__enter__()
 
@@ -125,7 +131,9 @@ def forward_backward_one_microbatch_in_flight(
             cp_group_size=cp_size,
             collect_non_loss_data=collect_non_loss_data,
             checkpoint_activations_microbatch=None,
-            is_first_microbatch=schedules.check_first_val_step(first_val_step, False, microbatch == 0),
+            is_first_microbatch=schedules.check_first_val_step(
+                first_val_step, False, microbatch == 0
+            ),
             current_microbatch=microbatch,
             is_last_stage=last_stage,
         )
@@ -137,7 +145,9 @@ def forward_backward_one_microbatch_in_flight(
             # Megatron enables grad sync before the last backward of the step.
             no_sync_context.__exit__(None, None, None)
             no_sync_context = None
-        input_tensor_grad = schedules.backward_step(input_tensor, output_tensor, output_tensor_grad, config)
+        input_tensor_grad = schedules.backward_step(
+            input_tensor, output_tensor, output_tensor_grad, config
+        )
         p2p_communicator.send_backward(input_tensor_grad, first_stage)
     if no_sync_context is not None:  # num_microbatches == 0
         no_sync_context.__exit__(None, None, None)

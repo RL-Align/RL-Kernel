@@ -90,7 +90,7 @@ def test_unimplemented_parallel_axes_still_fail_closed(key):
 
 def test_pinned_bridge_builds_the_actual_uneven_native_pipeline_layout():
     pytest.importorskip("megatron.core")
-    # find_spec does not import it: install_native_import_adapters below must run before megatron.bridge is imported
+    # find_spec does not import it: install_native_import_adapters below must run before megatron.bridge is imported  # noqa: E501
     if importlib.util.find_spec("megatron.bridge") is None:
         pytest.skip("megatron.bridge is not installed")
     from rl_engine.integrations.orchestrators.verl.native_imports import (
@@ -212,7 +212,7 @@ def test_seven_layer_pp2_rejects_wrong_layout_and_partial_pairs(numbers, pre, po
 
 def test_pinned_bridge_builds_the_seven_layer_four_three_layout():
     pytest.importorskip("megatron.core")
-    # find_spec does not import it: install_native_import_adapters below must run before megatron.bridge is imported
+    # find_spec does not import it: install_native_import_adapters below must run before megatron.bridge is imported  # noqa: E501
     if importlib.util.find_spec("megatron.bridge") is None:
         pytest.skip("megatron.bridge is not installed")
     from rl_engine.integrations.orchestrators.verl.native_imports import (
@@ -220,10 +220,11 @@ def test_pinned_bridge_builds_the_seven_layer_four_three_layout():
     )
 
     install_native_import_adapters()
+    from megatron.core.models.hybrid.hybrid_model import _validate_hash_moe_pipeline_placement
+
     from rl_engine.integrations.engines.train.megatron.native_pipeline import (
         configure_native_pipeline,
     )
-    from megatron.core.models.hybrid.hybrid_model import _validate_hash_moe_pipeline_placement
 
     provider = NS(
         pipeline_model_parallel_size=2,

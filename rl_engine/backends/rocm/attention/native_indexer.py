@@ -13,13 +13,9 @@ def _keys(kv, score, ape, weight, cache, epsilon):
     from vllm.models.deepseek_v4.common.ops.fused_compress_quant_cache import (
         compress_norm_rope_store_triton,
     )
-    from vllm.models.deepseek_v4.common.ops.save_partial_states import (
-        _SAVE_PARTIAL_STATES_KERNEL,
-    )
+    from vllm.models.deepseek_v4.common.ops.save_partial_states import _SAVE_PARTIAL_STATES_KERNEL
     from vllm.models.deepseek_v4.compressor import CompressorMetadata
-    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
-        cp_gather_indexer_k_quant_cache_triton,
-    )
+    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import cp_gather_indexer_k_quant_cache_triton
 
     t, width = kv.shape
     if (
@@ -40,9 +36,7 @@ def _keys(kv, score, ape, weight, cache, epsilon):
     # not 132; the writer uses packed.stride(0) for the complete page stride.
     packed = torch.zeros((kpages, block, 132), device=kv.device, dtype=torch.uint8)
     ktable = torch.arange(kpages, device=kv.device, dtype=torch.int32)[None]
-    metadata = CompressorMetadata(
-        block_table=ktable, slot_mapping=positions // 4, block_size=block
-    )
+    metadata = CompressorMetadata(block_table=ktable, slot_mapping=positions // 4, block_size=block)
     _SAVE_PARTIAL_STATES_KERNEL(
         kv=kv,
         score=score,
@@ -100,9 +94,7 @@ def _keys(kv, score, ape, weight, cache, epsilon):
 def native_fp8_indexer(q, weights, kv, score, ape, norm_weight, cache, epsilon):
     """Full-prefix ordinary [T,B] input; causal selection per real query row."""
     from vllm._aiter_ops import rocm_aiter_ops
-    from vllm.models.deepseek_v4.common.ops.fused_indexer_q import (
-        fused_indexer_q_rope_quant,
-    )
+    from vllm.models.deepseek_v4.common.ops.fused_indexer_q import fused_indexer_q_rope_quant
     from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
         _launch_aiter_top_k_per_row_prefill,
         rocm_fp8_mqa_logits,
@@ -111,19 +103,11 @@ def native_fp8_indexer(q, weights, kv, score, ape, norm_weight, cache, epsilon):
     t, batch, width = q.shape
     if width != 8192 or weights.shape != (t, batch, 64) or kv.shape != (t, batch, 256):
         raise ValueError("native FP8 indexer supports original H64/D128/C4 geometry")
-    if (
-        q.dtype != torch.bfloat16
-        or weights.dtype != q.dtype
-        or cache.dtype != torch.float32
-    ):
-        raise ValueError(
-            "native FP8 indexer requires original BF16 Q/weights and FP32 RoPE"
-        )
+    if q.dtype != torch.bfloat16 or weights.dtype != q.dtype or cache.dtype != torch.float32:
+        raise ValueError("native FP8 indexer requires original BF16 Q/weights and FP32 RoPE")
     n = t // 4
     if n <= 512:
-        raise ValueError(
-            "native FP8 scoring is only needed beyond the all-candidates shortcut"
-        )
+        raise ValueError("native FP8 scoring is only needed beyond the all-candidates shortcut")
     positions = torch.arange(t, device=q.device, dtype=torch.int64)
     starts = torch.zeros(t, device=q.device, dtype=torch.int32)
     ends = ((positions + 1) // 4).to(torch.int32).clamp_max(n)

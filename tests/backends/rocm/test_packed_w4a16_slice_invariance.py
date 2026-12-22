@@ -50,8 +50,9 @@ def test_n_slices_equal_full(size):
 
 @pytest.mark.parametrize("size", [2, 4, 8])
 def test_i_slices_gate_up_activation_equal_full(size):
-    from rl_engine.backends.rocm.moe.packed_w4a16 import packed_w4a16
     from vllm.model_executor.layers.fused_moe.utils import swiglu_limit_func
+
+    from rl_engine.backends.rocm.moe.packed_w4a16 import packed_w4a16
 
     gen = torch.Generator().manual_seed(2)
     rows = 53

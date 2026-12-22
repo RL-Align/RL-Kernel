@@ -6,11 +6,11 @@ import types
 import pytest
 import torch
 
+from rl_engine.backends.rocm.attention.joint_backward import AiterJointBackwardBackend
 from rl_engine.backends.rocm.attention.native_sparse import (
     NativeSparseAttention,
     sparse_workspace_budget,
 )
-from rl_engine.backends.rocm.attention.joint_backward import AiterJointBackwardBackend
 from rl_engine.contracts.operators.joint_attention import (
     JointAttentionContract,
     JointAttentionError,

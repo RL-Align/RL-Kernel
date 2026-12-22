@@ -133,6 +133,7 @@ def verify(root, inventory):
         strict_response_parity,
         validate_stage_acks,
     )
+
     from examples.operators.dsv4_4l.optimizer_evidence import verify_optimizer_transition
 
     if not __debug__:
@@ -351,9 +352,7 @@ def verify(root, inventory):
                 for b in range(actor_stages - 1)
                 for pair in (("forward_send", "forward_recv"), ("backward_recv", "backward_send"))
             ]:
-                left = [
-                    r for r in ranks[boundary]["pipeline_transfers"] if r["direction"] == send
-                ]
+                left = [r for r in ranks[boundary]["pipeline_transfers"] if r["direction"] == send]
                 right = [
                     r for r in ranks[boundary + 1]["pipeline_transfers"] if r["direction"] == recv
                 ]
@@ -411,9 +410,7 @@ def verify(root, inventory):
     result = dict(
         status="PASS",
         placement=placement,
-        scope=(
-            ("Explicit multi-node " if placement else "Single-node ") + scope_text(total_steps)
-        ),
+        scope=(("Explicit multi-node " if placement else "Single-node ") + scope_text(total_steps)),
         versions=versions,
         dp_gradient_reduction=False,
         full_quantized_base_training=False,

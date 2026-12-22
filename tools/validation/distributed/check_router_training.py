@@ -2,10 +2,10 @@
 """Two-MI300X/RCCL complete-domain capacity admission, including empty ranks."""
 
 import argparse
-from datetime import timedelta
 import json
-from pathlib import Path
 import tempfile
+from datetime import timedelta
+from pathlib import Path
 
 import torch
 import torch.distributed as dist
@@ -17,13 +17,13 @@ from rl_engine.ops.moe.learned_route import (
     prepare_learned_route_plan,
     tensor_sha256,
 )
-from rl_engine.reference.moe.learned_route import learned_route_reference, vjp_fp64
 from rl_engine.ops.moe.router_training import (
+    compare_vjp_records,
+    diagnostic_fixed_route,
     normal_learned_route,
     record_route_vjp,
-    diagnostic_fixed_route,
-    compare_vjp_records,
 )
+from rl_engine.reference.moe.learned_route import learned_route_reference, vjp_fp64
 
 
 def worker(rank, devices, rendezvous, output_dir):

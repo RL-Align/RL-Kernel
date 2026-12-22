@@ -3,20 +3,17 @@
 
 import pytest
 import torch
+
 from rl_engine.backends.rocm.attention.native_sparse import NativeSparseAttention
 from rl_engine.contracts.operators.joint_attention import JointAttentionError
 
 
-@pytest.mark.skipif(
-    not torch.version.hip or not torch.cuda.is_available(), reason="ROCm required"
-)
+@pytest.mark.skipif(not torch.version.hip or not torch.cuda.is_available(), reason="ROCm required")
 def test_explicit_budget_is_shared_by_forward_and_backward(monkeypatch):
     monkeypatch.setenv("RLK_NATIVE_SPARSE_MAX_WORKSPACE_BYTES", "34359738368")
     op = NativeSparseAttention()
     assert op.max_workspace_bytes == 32 << 30
-    q = torch.randn(
-        (3, 32, 512), device="cuda", dtype=torch.bfloat16, requires_grad=True
-    )
+    q = torch.randn((3, 32, 512), device="cuda", dtype=torch.bfloat16, requires_grad=True)
     kv = torch.randn((4, 512), device="cuda", dtype=torch.bfloat16, requires_grad=True)
     sink = torch.zeros(32, device="cuda", requires_grad=True)
     indices = torch.full((3, 640), -1, device="cuda", dtype=torch.int32)
@@ -26,9 +23,7 @@ def test_explicit_budget_is_shared_by_forward_and_backward(monkeypatch):
         op(q, kv, sink, indices, 512**-0.5)
     op.max_workspace_bytes = 32 << 30
     output = op(q, kv, sink, indices, 512**-0.5)
-    reference = NativeSparseAttention(max_workspace_bytes=1 << 30)(
-        q, kv, sink, indices, 512**-0.5
-    )
+    reference = NativeSparseAttention(max_workspace_bytes=1 << 30)(q, kv, sink, indices, 512**-0.5)
     assert torch.equal(output.view(torch.int16), reference.view(torch.int16))
     op.max_workspace_bytes = 1
     with pytest.raises(JointAttentionError, match="backward workspace budget exceeded"):

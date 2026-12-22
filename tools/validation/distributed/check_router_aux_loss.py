@@ -2,10 +2,10 @@
 """Two-MI300X P4/RCCL global auxiliary loss and local backward acceptance."""
 
 import argparse
-from datetime import timedelta
 import json
-from pathlib import Path
 import tempfile
+from datetime import timedelta
+from pathlib import Path
 
 import torch
 import torch.distributed as dist

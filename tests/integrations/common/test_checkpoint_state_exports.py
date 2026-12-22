@@ -90,6 +90,7 @@ def test_original_i64_routing_survives_native_i32_destination_and_readback(param
 
 def test_native_rollout_router_keeps_the_registered_i64_parameter_reference():
     from types import SimpleNamespace
+
     from rl_engine.integrations.engines.rollout.vllm.hash_table import preserve_original_hash_dtype
 
     gate = torch.nn.Module()

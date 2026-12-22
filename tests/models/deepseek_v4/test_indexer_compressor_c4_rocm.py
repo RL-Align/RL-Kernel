@@ -3,9 +3,9 @@
 
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 import torch
@@ -17,7 +17,7 @@ from rl_engine.contracts.operators.kv_compressor_c4 import C4Error
 from rl_engine.models.deepseek_v4.indexer_compressor_c4 import IndexerC4Compressor
 from rl_engine.ops.autograd.canonical_backward import canonical_backward_session
 from tests.models.deepseek_v4.c4_helpers import byte_equal
-from tests.models.deepseek_v4.indexer_c4_helpers import fixture, pre_rotation_reference, hadamard64
+from tests.models.deepseek_v4.indexer_c4_helpers import fixture, hadamard64, pre_rotation_reference
 
 pytestmark = [
     pytest.mark.ws1,

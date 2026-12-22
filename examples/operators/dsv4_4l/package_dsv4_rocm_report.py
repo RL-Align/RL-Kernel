@@ -25,10 +25,20 @@ class NamespacedWandb:
 
 
 def sync_instructions(ids, entity, project, base):
-    ui = "https://wandb.ai" if base == "https://api.wandb.ai" else "https://forge.coreweave.com/wandb"
-    lines = ["# Sync the offline runs", "", "Authenticate separately; this archive contains no credentials.",
-             "", "```bash", "export WANDB_BASE_URL=" + shlex.quote(base),
-             "wandb login --host " + shlex.quote(base)]
+    ui = (
+        "https://wandb.ai"
+        if base == "https://api.wandb.ai"
+        else "https://forge.coreweave.com/wandb"
+    )
+    lines = [
+        "# Sync the offline runs",
+        "",
+        "Authenticate separately; this archive contains no credentials.",
+        "",
+        "```bash",
+        "export WANDB_BASE_URL=" + shlex.quote(base),
+        "wandb login --host " + shlex.quote(base),
+    ]
     for rid in ids:
         lines.append(f"wandb sync wandb/wandb/offline-run-*-{rid}")
     lines.extend(["```", "", f"Project: {ui}/{entity}/{project}", ""])
@@ -51,8 +61,14 @@ def main():
     package_report.wr.upload = upload
     package_report.sync_md = sync_instructions
     info = package_report.build(
-        [run], result / "dsv4-7l-report.zip", runtime_lock=runtime, entity=entity,
-        project=project, base_url=base, wandb=wandb, matrix_dir=result / "matrix",
+        [run],
+        result / "dsv4-7l-report.zip",
+        runtime_lock=runtime,
+        entity=entity,
+        project=project,
+        base_url=base,
+        wandb=wandb,
+        matrix_dir=result / "matrix",
         wandb_dir=result / "wandb",
     )
     if not info["runs"]:

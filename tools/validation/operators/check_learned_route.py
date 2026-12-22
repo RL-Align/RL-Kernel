@@ -2,11 +2,11 @@
 """Task-32 normal-route replay with fixed checkpoint bias and synthetic gate logits."""
 
 import argparse
-from functools import partial
 import json
-from pathlib import Path
 import statistics
 import time
+from functools import partial
+from pathlib import Path
 
 import torch
 

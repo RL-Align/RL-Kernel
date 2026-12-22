@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Normal learned routing with immutable complete-domain capacity admission."""
 
-from dataclasses import dataclass
 import hashlib
 import json
 import math
+from dataclasses import dataclass
 
 import torch
 from torch.autograd.function import once_differentiable

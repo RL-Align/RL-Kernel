@@ -11,10 +11,7 @@ from pathlib import Path
 
 from safetensors import safe_open
 
-from rl_engine.backends.rocm.gemm.checkpoint_fp8 import (
-    CheckpointFP8Linear,
-    original_block_fp8_gemm,
-)
+from rl_engine.backends.rocm.gemm.checkpoint_fp8 import CheckpointFP8Linear, original_block_fp8_gemm
 
 
 def bind_original_q_projection(attention, checkpoint, layer):
@@ -39,13 +36,9 @@ def bind_original_q_projection(attention, checkpoint, layer):
 
         def project(self, qr, qr_scale=None):
             if qr_scale is None:
-                raise ValueError(
-                    "original Q GEMM requires actual native QNorm FP8 codes/scales"
-                )
+                raise ValueError("original Q GEMM requires actual native QNorm FP8 codes/scales")
             original = self._rlk_original_q
-            result = original_block_fp8_gemm(
-                qr, qr_scale, original.codes, original.scales
-            )
+            result = original_block_fp8_gemm(qr, qr_scale, original.codes, original.scales)
             if not getattr(self, "_rlk_q_executed", False):
                 print(
                     "RLK_ROLLOUT_ORIGINAL_Q_EXECUTED",

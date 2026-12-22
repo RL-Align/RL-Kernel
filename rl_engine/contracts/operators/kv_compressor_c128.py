@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Item 18: complete C128 groups, separate from projection and cache lifecycle."""
 
-from dataclasses import asdict, dataclass
 import hashlib
 import json
 import math
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from rl_engine.contracts.operators.attention import AttentionContractError

@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """DSV4 PP2 stage/version boundary around Megatron's P2P communicator."""
 
-from dataclasses import dataclass
 import hashlib
 import json
+from dataclasses import dataclass
 
 import torch
 import torch.distributed as dist

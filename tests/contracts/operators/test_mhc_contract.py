@@ -70,9 +70,7 @@ def test_defaults_match_the_reference_and_the_rocm_backend():
     # The ROCm ops also take logical_keys and parameter_id (default None), used only
     # to train fn, scale and base; they are not arithmetic.
     def arithmetic_defaults(fn):
-        return {
-            k: v for k, v in _defaults(fn).items() if k not in ("logical_keys", "parameter_id")
-        }
+        return {k: v for k, v in _defaults(fn).items() if k not in ("logical_keys", "parameter_id")}
 
     pre = {
         "rms_eps": contract.RMS_EPS,

@@ -15,8 +15,8 @@ from rl_engine.contracts.operators.dsv4_collectives import (
     Dsv4CollectiveContract,
     Dsv4CollectiveError,
 )
-from rl_engine.models.deepseek_v4.parallel_collectives import Dsv4ParallelCollectives
 from rl_engine.distributed.transports.rccl import RCCLDeterministicCollective
+from rl_engine.models.deepseek_v4.parallel_collectives import Dsv4ParallelCollectives
 
 
 def _contract():

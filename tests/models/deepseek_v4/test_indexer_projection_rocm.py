@@ -2,8 +2,8 @@
 """Real-library BI acceptance, separate from ordinary numerical tolerances."""
 
 import ast
-from dataclasses import replace
 import os
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -338,8 +338,8 @@ def test_fp8_version_source_mutation_and_scale_validation(backend):
 
 
 def test_hot_forward_has_no_tensor_readback_and_reuses_upstream_symbols(backend, monkeypatch):
-    from aiter.ops.triton.gemm.basic.gemm_a16w16 import gemm_a16w16
     from aiter.ops.triton.gemm.basic.gemm_a8w8_blockscale import gemm_a8w8_blockscale
+    from aiter.ops.triton.gemm.basic.gemm_a16w16 import gemm_a16w16
     from vllm.model_executor.layers.quantization.utils.fp8_utils import per_token_group_quant_fp8
 
     assert backend._gemm16 is gemm_a16w16

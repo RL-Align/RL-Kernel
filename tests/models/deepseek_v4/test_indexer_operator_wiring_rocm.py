@@ -10,8 +10,9 @@ from rl_engine.models.deepseek_v4.indexer_score import IndexerScore
 from rl_engine.models.deepseek_v4.indexer_training import canonical_indexer_auxiliary_loss
 from rl_engine.models.deepseek_v4.partial_rope import PartialRoPE
 from rl_engine.ops.autograd.canonical_backward import canonical_backward_session
-from tests.models.deepseek_v4.rope_mxfp4_helpers import angles, selected
+from tests.models.deepseek_v4.rope_mxfp4_helpers import angles
 from tests.models.deepseek_v4.rope_mxfp4_helpers import byte_equal as same
+from tests.models.deepseek_v4.rope_mxfp4_helpers import selected
 from tests.models.deepseek_v4.test_indexer_auxiliary_rocm import make_case
 
 pytestmark = pytest.mark.skipif(

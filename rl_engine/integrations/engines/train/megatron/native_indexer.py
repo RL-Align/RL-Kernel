@@ -25,8 +25,8 @@ def packed_indexer_keys(kv, score, ape, norm, cache, epsilon):
         compress_norm_rope_store_triton,
     )
     from vllm.models.deepseek_v4.common.ops.save_partial_states import _SAVE_PARTIAL_STATES_KERNEL
-    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import FP8_DTYPE
     from vllm.utils.deep_gemm import mqa_logits_use_mx_scales
+    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import FP8_DTYPE
 
     t, batch, width = kv.shape
     if (
@@ -98,10 +98,11 @@ def packed_indexer_keys(kv, score, ape, norm, cache, epsilon):
 
 
 def production_indexer_select(q_raw, kv, score, ape, norm, raw_head_weights, cache, epsilon):
+    from vllm.models.deepseek_v4.common.ops.fused_indexer_q import fused_indexer_q_rope_quant
+
     from rl_engine.backends.rocm.attention.deterministic_indexer_topk import (
         deterministic_topk_prefill,
     )
-    from vllm.models.deepseek_v4.common.ops.fused_indexer_q import fused_indexer_q_rope_quant
     from rl_engine.backends.rocm.attention.indexer_paged_logits import paged_c4_logits_contiguous
 
     t, batch, heads, dim = q_raw.shape

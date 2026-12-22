@@ -3,8 +3,8 @@
 
 import hashlib
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 
 import torch
 import torch.distributed as dist
@@ -12,10 +12,10 @@ import torch.multiprocessing as mp
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-from rl_engine.contracts.operators.kv_compressor_c128 import C128Contract
-from rl_engine.models.deepseek_v4.kv_compressor_c128 import C128Compressor
-from rl_engine.ops.autograd.canonical_backward import canonical_backward_session
-from tests.models.deepseek_v4.c128_helpers import fixture
+from rl_engine.contracts.operators.kv_compressor_c128 import C128Contract  # noqa: E402
+from rl_engine.models.deepseek_v4.kv_compressor_c128 import C128Compressor  # noqa: E402
+from rl_engine.ops.autograd.canonical_backward import canonical_backward_session  # noqa: E402
+from tests.models.deepseek_v4.c128_helpers import fixture  # noqa: E402
 
 
 def digest(tensor):

@@ -16,13 +16,8 @@ from contextvars import ContextVar
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
-from rl_engine.contracts.operators.fixed_output_combine import (
-    prepare_fixed_output_combine,
-)
-from rl_engine.contracts.operators.moe import (
-    MoEOutputCombineInputs,
-    MoEOutputCombinePlan,
-)
+from rl_engine.contracts.operators.fixed_output_combine import prepare_fixed_output_combine
+from rl_engine.contracts.operators.moe import MoEOutputCombineInputs, MoEOutputCombinePlan
 from rl_engine.ops.moe.output_combine import output_combine
 
 
@@ -59,9 +54,7 @@ class _FixedReduce(TorchDispatchMode):
             .reshape(-1)[order]
         )
         if not torch.equal(tokens, expected_tokens):
-            raise ValueError(
-                "native expert-major rows do not match actual Top6 routing"
-            )
+            raise ValueError("native expert-major rows do not match actual Top6 routing")
         experts = self.ids.reshape(-1)[order].long()
         tokens = tokens.long()
         active = ((self.ids >= 0) & (self.ids < 256)).all(-1)
@@ -144,9 +137,7 @@ def _scoped_reduction(function, current_mode):
                     and previous.value.func.value.id == "torch"
                     and previous.value.func.attr == "zeros"
                 ):
-                    raise ValueError(
-                        "fixed combine requires a freshly zeroed native accumulator"
-                    )
+                    raise ValueError("fixed combine requires a freshly zeroed native accumulator")
 
     class Boundary(ast.NodeTransformer):
         calls = 0
@@ -192,9 +183,7 @@ def bind_fixed_combine(ffn):
         or function.__globals__.get("triton_kernels_version") != "3.8"
         or "index_add_" not in function.__code__.co_names
     ):
-        raise ValueError(
-            "fixed combine requires pinned unfused triton-kernels 3.8 W4A16"
-        )
+        raise ValueError("fixed combine requires pinned unfused triton-kernels 3.8 W4A16")
     signature = inspect.signature(original)
     current_mode = ContextVar("rlk_fixed_combine_mode")
     scoped = _scoped_reduction(function, current_mode)
@@ -212,9 +201,7 @@ def bind_fixed_combine(ffn):
         finally:
             current_mode.reset(token)
         if mode.calls != 1:
-            raise RuntimeError(
-                "native expert apply did not execute exactly one fixed combine"
-            )
+            raise RuntimeError("native expert apply did not execute exactly one fixed combine")
         return result
 
     backend.apply = types.MethodType(apply, backend)

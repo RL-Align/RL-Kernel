@@ -4,10 +4,7 @@
 import torch
 import torch.distributed as dist
 
-from rl_engine.contracts.operators.dsv4_collectives import (
-    Dsv4CollectiveContract,
-    require,
-)
+from rl_engine.contracts.operators.dsv4_collectives import Dsv4CollectiveContract, require
 from rl_engine.distributed.transports.rccl import (
     RCCLDeterministicCollective,
     TorchDistributedDeterministicCollective,

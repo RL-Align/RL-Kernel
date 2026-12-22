@@ -11,14 +11,15 @@ from rl_engine.models.deepseek_v4.o_projection import (
     merge_tp_partials,
 )
 from rl_engine.ops.autograd.canonical_backward import canonical_backward_session
+
 from .o_projection_helpers import (
     ReferenceBackend,
     make_case,
     oracle_backward,
     oracle_forward,
     rotation,
-    select_rows,
     same_bytes,
+    select_rows,
 )
 
 
@@ -230,11 +231,11 @@ def test_inverse_rotation_finite_difference_and_adjoint():
 
 
 def test_framework_hooks_share_exact_provider():
-    from rl_engine.integrations.engines.train.megatron.o_projection import (
-        bind_output_projection as train,
-    )
     from rl_engine.integrations.engines.rollout.vllm.o_projection import (
         bind_output_projection as rollout,
+    )
+    from rl_engine.integrations.engines.train.megatron.o_projection import (
+        bind_output_projection as train,
     )
 
     op, x, w, rows = make_case()

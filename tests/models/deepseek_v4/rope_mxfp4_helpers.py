@@ -5,6 +5,7 @@ import torch
 
 from rl_engine.contracts.operators.indexer_q_preprocess import INDEXER_Q_BACKEND
 from rl_engine.contracts.operators.partial_rope import PARTIAL_ROPE_BACKEND
+
 from .indexer_c4_helpers import hadamard64
 from .o_projection_helpers import rotation
 

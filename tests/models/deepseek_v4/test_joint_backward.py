@@ -50,6 +50,7 @@ def test_workspace_formula():
 
 def test_backward_graph_capture_rejects_cpu():
     from types import SimpleNamespace
+
     from rl_engine.models.deepseek_v4.joint_backward import JointBackwardPlan
 
     plan = object.__new__(JointBackwardPlan)
@@ -74,8 +75,8 @@ def test_engine_exports_shared_vjp_classes():
 def test_explicit_provider_provisioning(tmp_path, monkeypatch, mode):
     import hashlib
     import io
-    from pathlib import Path
     import runpy
+    from pathlib import Path
 
     provision = runpy.run_path(
         str(Path(__file__).resolve().parents[3] / "scripts/prepare_dsv4_sparse_provider.py")
@@ -105,8 +106,8 @@ def test_provider_provisioning_cleans_interrupted_atomic_write(tmp_path, monkeyp
     import hashlib
     import io
     import os
-    from pathlib import Path
     import runpy
+    from pathlib import Path
 
     provision = runpy.run_path(
         str(Path(__file__).resolve().parents[3] / "scripts/prepare_dsv4_sparse_provider.py")

@@ -48,7 +48,11 @@ def _make_dispatch(original):
         # Two-stage kernel handles all tokens; decode tokens are not sent to single-pass.
         kwargs["num_decode_tokens"] = 0
         scratch = kwargs.get("compress_scratch")
-        if scratch is None or scratch.shape[0] < kwargs["num_actual"] or scratch.shape[1] < kwargs["head_dim"]:
+        if (
+            scratch is None
+            or scratch.shape[0] < kwargs["num_actual"]
+            or scratch.shape[1] < kwargs["head_dim"]
+        ):
             raise RuntimeError("compress_scratch smaller than [num_actual, head_dim]")
         result = original(**kwargs)
         if not _STATE["executed"]:
@@ -73,7 +77,9 @@ def pin_c128_compressor_schedule():
         if not hasattr(m, name):
             raise RuntimeError(f"unsupported vLLM: {name} not found in {_MODULE}")
     # The launcher must look the picker up as a module global at call time.
-    if "_pick_compress_num_splits(" not in inspect.getsource(m._launch_two_stage_sparse_attn_compressor):
+    if "_pick_compress_num_splits(" not in inspect.getsource(
+        m._launch_two_stage_sparse_attn_compressor
+    ):
         raise RuntimeError("unsupported vLLM: launcher does not call _pick_compress_num_splits")
     original_pick = m._pick_compress_num_splits
     original_dispatch = m.compress_norm_rope_store_two_stage_triton

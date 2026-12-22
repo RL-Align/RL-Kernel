@@ -130,8 +130,8 @@ def test_empty_and_single_owner_default():
 
 
 def test_megatron_exports_same_training_boundary():
+    from rl_engine.integrations.engines.train.megatron.indexer_training import IndexerAuxiliary
     from rl_engine.integrations.engines.train.megatron.indexer_training import (
-        IndexerAuxiliary,
         IndexerAuxMetadata as EngineMetadata,
     )
     from rl_engine.models.deepseek_v4.indexer_training import IndexerAuxiliary as Shared

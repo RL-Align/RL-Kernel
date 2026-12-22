@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Contract-bound output projection; numerical kernels are upstream library calls."""
 
-from dataclasses import dataclass, field
 import hashlib
 import json
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -205,10 +205,12 @@ class _GroupedLinear(torch.autograd.Function):
         dw = None
         if ctx.needs_input_grad[1]:
             parts = [
-                torch.zeros_like(weight[g])
-                if slot is None
-                else ctx.session.submit_linear(
-                    f"{ctx.prefix}.{g}", slot, x[g], grad[g], ctx.backend.weight_gradient
+                (
+                    torch.zeros_like(weight[g])
+                    if slot is None
+                    else ctx.session.submit_linear(
+                        f"{ctx.prefix}.{g}", slot, x[g], grad[g], ctx.backend.weight_gradient
+                    )
                 )
                 for g, slot in enumerate(ctx.slots)
             ]

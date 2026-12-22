@@ -7,7 +7,8 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import torch
 
-from rl_engine.backends.rocm.attention import compressor_schedule, native_compressor as codec
+from rl_engine.backends.rocm.attention import compressor_schedule
+from rl_engine.backends.rocm.attention import native_compressor as codec
 
 
 @pytest.mark.parametrize("profile", [codec.C128_PROFILE, codec.PINNED_C128_PROFILE])

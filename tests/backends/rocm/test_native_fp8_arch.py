@@ -41,6 +41,7 @@ requires_gpu = pytest.mark.skipif(
 @requires_gpu
 def test_qnorm_native_codes_batch_invariance_and_vjp():
     from aiter.ops.fused_qk_rmsnorm_group_quant import fused_qk_rmsnorm_group_quant
+
     from rl_engine.backends.rocm.norm.qnorm_fp8 import FusedQNorm, fused_kv_norm
 
     torch.manual_seed(42)
