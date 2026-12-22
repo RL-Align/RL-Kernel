@@ -119,3 +119,33 @@ def test_sm90_linear_ops_do_not_prioritize_cuda_on_non_hopper(monkeypatch):
 
     assert OpBackend.CUDA_SM90_EMBEDDING not in registry._priority_map["cuda"]["embedding"]
     assert OpBackend.CUDA_SM90_LM_HEAD not in registry._priority_map["cuda"]["lm_head"]
+
+
+def test_preferred_backend_reports_configured_order_without_loading(monkeypatch):
+    registry = KernelRegistry()
+    cpu = registry._priority_map["cpu"]
+    name = "final_logit_softcap"
+    first = OpBackend.TRITON_FINAL_LOGIT_SOFTCAP
+    fallback = OpBackend.PYTORCH_NATIVE_FINAL_LOGIT_SOFTCAP
+    monkeypatch.setitem(cpu, name, [first, fallback])
+    monkeypatch.setattr(registry, "_platform", lambda: "cpu")
+    attempts = []
+
+    def load(backend):
+        attempts.append(backend)
+        return None if backend == first else "native"
+
+    monkeypatch.setattr(registry, "_get_or_create_backend", load)
+    assert registry.get_preferred_backend(name) is first
+    assert registry.get_preferred_backend(name, device="cpu") is first
+    assert attempts == []
+    assert registry.get_op(name, device="cpu") == "native"
+    assert registry.get_preferred_backend(name) is first
+    assert attempts == [first, fallback]
+
+
+def test_preferred_backend_has_no_implicit_default(monkeypatch):
+    registry = KernelRegistry()
+    monkeypatch.setitem(registry._priority_map["cpu"], "empty", [])
+    assert registry.get_preferred_backend("does_not_exist", "cpu") is None
+    assert registry.get_preferred_backend("empty", "cpu") is None
