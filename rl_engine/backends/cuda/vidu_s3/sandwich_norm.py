@@ -86,9 +86,7 @@ _ROWS = 16
 
 
 @triton.jit
-def _pro_norm_kernel(
-    X, OUT, RSTD, T, H, eps, inv_h, ROWS: tl.constexpr, STRIP: tl.constexpr
-):  # fmt: skip
+def _pro_norm_kernel(X, OUT, RSTD, T, H, eps, inv_h, ROWS: tl.constexpr, STRIP: tl.constexpr):
     """``rstd = rsqrt(mean(x32^2) + eps)`` and ``bf16(x32 * rstd)`` for ``ROWS`` rows."""
     rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
     m = (rows < T)[:, None]
@@ -158,8 +156,8 @@ def _pro_dx_kernel(G, X, RSTD, DX, H, BLOCK: tl.constexpr):
 class _ProNormFn(torch.autograd.Function):
     """Pro norm: row-local forward and backward.
 
-    The forward is :func:`pro_norm` (eager on the CPU). Eager autograd of ``x32 * rsqrt(x32.square().mean(-1) + eps)`` is not
-    batch-invariant: its ``dx`` changes with the number of rows (the row 16 gate
+    The forward is :func:`pro_norm` (eager on the CPU). Eager autograd of
+    ``x32 * rsqrt(x32.square().mean(-1) + eps)`` is not batch-invariant: its ``dx`` changes with the number of rows (the row 16 gate
     measures it). The backward here is one program per row with a compile-time
     reduction shape (fixed ``BLOCK`` and warp count), so a row's ``dx`` depends on that
     row only.

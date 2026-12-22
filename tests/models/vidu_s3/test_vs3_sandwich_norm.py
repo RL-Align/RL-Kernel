@@ -259,10 +259,11 @@ def test_rejects_bad_inputs():
         sn.modulate(_rand(4, H), _table(2), 0, 4, order="pro")
 
 
+@cuda
 @pytest.mark.parametrize("hidden", [128, 256, 2048, 4096])
 def test_pro_statistics_do_not_depend_on_the_row_count(hidden):
     """Compare the fp32 statistic: bf16 rounding hides most one-ulp changes of it."""
-    sn = _mod()
+    sn = _sn()
     x = _rand(300, hidden, seed=1)
     out, rstd = sn.pro_norm(x)
     for rows in (1, 2, 3, 5, 8, 15, 16, 17, 25, 77):
@@ -277,8 +278,9 @@ def test_pro_statistics_do_not_depend_on_the_row_count(hidden):
     assert torch.equal(out, (x32 * eager).to(x.dtype))
 
 
+@cuda
 def test_pro_norm_refuses_other_widths():
-    sn = _mod()
+    sn = _sn()
     for hidden in (64, 384):
         with pytest.raises(ValueError, match="power-of-two"):
             sn.pro_norm(_rand(4, hidden))
