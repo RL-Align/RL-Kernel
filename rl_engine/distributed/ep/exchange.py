@@ -180,7 +180,8 @@ class EpExchange:
         identity: EpIdentity,
         valid: torch.Tensor | None = None,
     ) -> EpRoute:
-        send, error = None, None
+        send = None
+        error: Exception | None = None
         try:
             send = build_send_plan(
                 topk_experts, self.placement, identity, self.transport.rank, valid=valid
@@ -189,10 +190,17 @@ class EpExchange:
             error = exc
         tag = 0 if send is None else send.run_tag
         self._agree(_OP_ROUTE, run_tag=tag, error=error)
+        # From here on send, metadata and recv are set: _agree raises if any rank failed.
 
-        recv_counts = torch.empty_like(send.counts)
-        self._move(recv_counts, send.counts, [1] * send.num_ranks, [1] * send.num_ranks)
-        send_list, recv_list = send.counts.tolist(), recv_counts.tolist()
+        recv_counts = torch.empty_like(send.counts)  # type: ignore[union-attr]
+        self._move(
+            recv_counts,
+            send.counts,  # type: ignore[union-attr]
+            [1] * send.num_ranks,  # type: ignore[union-attr]
+            [1] * send.num_ranks,  # type: ignore[union-attr]
+        )
+        send_list = send.counts.tolist()  # type: ignore[union-attr]
+        recv_list = recv_counts.tolist()
 
         # Allocation can fail on one rank, so it happens before peers enter the collective.
         metadata = None
@@ -201,17 +209,27 @@ class EpExchange:
         except RuntimeError as exc:
             error = exc
         self._agree(_OP_ROUTE, run_tag=tag, error=error)
-        self._move(metadata, send.wire_metadata(), recv_list, send_list)
+        self._move(
+            metadata,
+            send.wire_metadata(),  # type: ignore[union-attr]
+            recv_list,
+            send_list,
+        )
 
         recv = None
         try:
             recv = build_recv_plan(
-                metadata, recv_counts, self.placement, identity, self.transport.rank, send.top_k
+                metadata,
+                recv_counts,
+                self.placement,
+                identity,
+                self.transport.rank,
+                send.top_k,  # type: ignore[union-attr]
             )
         except (EpPlanError, RuntimeError) as exc:
             error = exc
         self._agree(_OP_ROUTE_DONE, run_tag=tag, error=error)
-        return EpRoute(self, send, recv, send_list, recv_list)
+        return EpRoute(self, send, recv, send_list, recv_list)  # type: ignore[arg-type]
 
     def _dispatch(self, route: EpRoute, rows, output, signature, error) -> torch.Tensor:
         self._agree(_OP_DISPATCH, **signature, error=error)
@@ -257,7 +275,9 @@ class EpExchange:
 
         if self.strict:
             echoed = torch.empty(
-                (route.send.num_rows, WIRE_COLUMNS), dtype=torch.int64, device=home.device
+                (route.send.num_rows, WIRE_COLUMNS),
+                dtype=torch.int64,
+                device=home.device,  # type: ignore[union-attr]
             )
             metadata = _arrival_metadata(route.recv)
             self._move(echoed, metadata, route.send_counts, route.recv_counts)

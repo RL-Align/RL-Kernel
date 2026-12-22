@@ -22,7 +22,7 @@ class DeepSeekV4Gate(torch.nn.Module):
             raise ValueError("DeepSeekV4Gate requires a synchronized model_version")
         self.weight = weight
         self.model_version = model_version
-        self.last_execution = None
+        self.last_execution: object | None = None
 
     def forward(self, hidden: torch.Tensor) -> torch.Tensor:
         result = router_gate_projection(hidden, self.weight, model_version=self.model_version)

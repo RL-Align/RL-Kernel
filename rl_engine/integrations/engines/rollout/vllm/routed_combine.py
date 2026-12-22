@@ -40,7 +40,7 @@ def routing_row_metadata(topk_ids):
 
 _VALIDATE_EVERY = 256
 _NUM_EXPERTS = 256
-_FAST = {"count": {}, "plan": {}}
+_FAST: dict[str, dict] = {"count": {}, "plan": {}}
 
 
 def _fast_prepared(y, tokens, experts, num_tokens, run_id):

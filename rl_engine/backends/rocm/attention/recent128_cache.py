@@ -43,7 +43,7 @@ class VllmRecent128Backend:
         for function in (self._write, self._gather):
             if "use_fnuz" not in inspect.signature(function).parameters:
                 raise Recent128ContractError("vLLM writer/gather must expose explicit use_fnuz")
-        source = Path(module.__file__)
+        source = Path(module.__file__)  # type: ignore[arg-type]
         source_sha256 = hashlib.sha256(source.read_bytes()).hexdigest()
         self._index_kernel = None
         if "out" not in inspect.signature(self._indices).parameters:

@@ -44,8 +44,8 @@ class AttentionRuntime:
         require(autograd is None or autograd.plan is plan, "autograd must share the forward plan")
         self.plan, self.autograd, self.version = plan, autograd, version
         self._lock = RLock()
-        self._positions = {}
-        self._training = {}
+        self._positions: dict = {}
+        self._training: dict = {}
 
     def capture(self):
         with self._lock:

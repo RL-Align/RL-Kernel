@@ -27,7 +27,7 @@ def per_request_seed_enabled():
 _SERVED = contextvars.ContextVar("rlk_served_servers", default=None)
 
 
-class SeededAgentLoopWorker(_WORKER_BASE):
+class SeededAgentLoopWorker(_WORKER_BASE):  # type: ignore[misc,valid-type]  # base found at runtime
     """Only adds the per-request seed to the sampling parameters; nothing is recorded or synchronised."""  # noqa: E501
 
     def __init__(self, *args, **kwargs):

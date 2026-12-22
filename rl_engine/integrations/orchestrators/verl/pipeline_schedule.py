@@ -117,7 +117,7 @@ def forward_backward_one_microbatch_in_flight(
         cp_group=cp_group,
     )
     total_num_tokens = torch.zeros([], dtype=torch.int, device="cuda")
-    forward_data_store = []
+    forward_data_store: list = []
     for microbatch in range(num_microbatches):
         input_tensor = p2p_communicator.recv_forward(tensor_shapes, first_stage)
         output_tensor, num_tokens = schedules.forward_step(

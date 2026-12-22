@@ -49,7 +49,7 @@ _LAUNCHER_LINES = (
     "num_warps=4,",
     "num_stages=2,",
 )
-_CHECKED = {}
+_CHECKED: dict = {}
 
 
 def _sparse_module():

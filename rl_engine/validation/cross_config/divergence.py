@@ -222,6 +222,7 @@ def first_divergence(
         torch.isfinite(expected_cpu.reshape(-1)[flat_index])
         and torch.isfinite(actual_cpu.reshape(-1)[flat_index])
     )
+    absolute: float | None
     if expected_cpu.dtype == torch.bool:
         absolute = None
     elif _uses_exact_comparison(expected_cpu):
@@ -258,7 +259,10 @@ def first_divergence(
             expected_value=expected_value,
             actual_value=actual_value,
             absolute_diff=absolute,
-            relative_diff=(absolute / denominator if absolute is not None else None),
+            # denominator is set exactly when absolute is.
+            relative_diff=(
+                absolute / denominator if absolute is not None else None  # type: ignore[operator]
+            ),
             expected_shape=tuple(expected.shape),
             actual_shape=tuple(actual.shape),
             expected_dtype=str(expected.dtype).replace("torch.", ""),

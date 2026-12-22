@@ -304,7 +304,7 @@ class ExpertBackwardRoundTrip:
             _require(dist.get_rank() in receipt.global_ranks, "rank outside saved route")
         except Exception as exc:
             local_error = exc
-        peers = [None] * dist.get_world_size(group)
+        peers: list = [None] * dist.get_world_size(group)
         dist.all_gather_object(
             peers, (receipt if local_error is None else None, local_error is None), group=group
         )

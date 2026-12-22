@@ -197,7 +197,7 @@ def combine_local_input_gradients(
         dtype=torch.float32,
         device=expert_input_gradient.device,
     )
-    for slot in plan.merge_order:
+    for slot in plan.merge_order:  # type: ignore[union-attr]  # validated non-None above
         expert_slot = expert_major[:, slot, :].to(torch.float32)
         if routing_weights is not None:
             expert_slot = expert_slot * routing_weights[:, slot].to(torch.float32).unsqueeze(-1)
@@ -282,7 +282,7 @@ def local_input_gradient_provenance(
             "num_tokens": num_tokens,
             "mapping_run_id_verified": expected_mapping_run_id is not None,
             "expected_mapping_run_id": expected_mapping_run_id,
-            "merge_order": list(plan.merge_order),
+            "merge_order": list(plan.merge_order),  # type: ignore[arg-type]
             "branches": {
                 "expert": {"present": True, "dtype": _dtype_name(expert_input_gradient.dtype)},
                 "shared_expert": {

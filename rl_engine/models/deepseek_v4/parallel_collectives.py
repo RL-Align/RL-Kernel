@@ -94,7 +94,7 @@ class Dsv4ParallelCollectives:
         self._next = 0
 
     def _agree(self, signature: tuple, valid: bool = True) -> None:
-        peers = [None] * dist.get_world_size(self.world_group)
+        peers: list = [None] * dist.get_world_size(self.world_group)
         dist.all_gather_object(peers, (signature, valid), group=self.world_group)
         require(
             all(peer[0] == signature for peer in peers),
@@ -150,17 +150,20 @@ class Dsv4ParallelCollectives:
             if value.numel() == 0:
                 # The world-wide phase handshake already established an empty input
                 # on every rank, so no backend transport is necessary.
-                group_size = self._collectives[phase.group].world_size
+                # _agree above raised unless phase is not None (valid requires it).
+                group_size = self._collectives[phase.group].world_size  # type: ignore[union-attr]
                 rows = value.size(0)
-                if phase.operation == "all_gather":
+                if phase.operation == "all_gather":  # type: ignore[union-attr]
                     rows *= group_size
-                elif phase.operation == "reduce_scatter":
+                elif phase.operation == "reduce_scatter":  # type: ignore[union-attr]
                     rows //= group_size
                 result = value.new_empty((rows, *value.shape[1:]))
             else:
-                result = getattr(self._collectives[phase.group], phase.operation)(value)
-            if phase.denominator is not None:
-                result = result / phase.denominator
+                result = getattr(
+                    self._collectives[phase.group], phase.operation  # type: ignore[union-attr]
+                )(value)
+            if phase.denominator is not None:  # type: ignore[union-attr]
+                result = result / phase.denominator  # type: ignore[union-attr]
         except Exception:
             self._poisoned = True
             raise

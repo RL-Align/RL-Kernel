@@ -20,7 +20,7 @@ PROFILE = "rlk-deterministic-indexer-topk-stable-sort-lower-index-ascending-rela
 # Rows per sort chunk are capped so values + int64 indices stay bounded.
 _CHUNK_ELEMENTS = 1 << 24
 _PAD = torch.iinfo(torch.int64).max
-_ARANGES = {}
+_ARANGES: dict = {}
 
 
 def _aranges(cols, k, device):

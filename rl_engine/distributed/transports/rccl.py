@@ -544,7 +544,7 @@ class TorchDistributedDeterministicCollective:
             if local_error is not None:
                 raise local_error
             return
-        states = [None] * self.world_size
+        states: list[Any] = [None] * self.world_size
         dist.all_gather_object(states, (self.max_size_bytes, local_error is None), group=self.group)
         if local_error is not None:
             raise local_error
@@ -724,7 +724,8 @@ class RCCLDeterministicCollective(TorchDistributedDeterministicCollective):
     def _initialize_ipc_transport(self) -> None:
         if self.world_size == 1:
             return
-        native = None
+        # Any: the native module is only used after every rank reported it available.
+        native: Any = None
         try:
             from rl_engine import _C
         except ImportError:
@@ -764,7 +765,7 @@ class RCCLDeterministicCollective(TorchDistributedDeterministicCollective):
             local_metadata = (socket.gethostname(), handle, int(offset))
         except Exception as exc:
             local_error = exc
-        gathered_metadata = [None] * self.world_size
+        gathered_metadata: list[Any] = [None] * self.world_size
         dist.all_gather_object(gathered_metadata, local_metadata, group=self.group)
         if any(metadata is None for metadata in gathered_metadata):
             error = RuntimeError("failed to allocate or exchange ROCm IPC metadata on a rank")
