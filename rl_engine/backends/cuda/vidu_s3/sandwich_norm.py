@@ -157,10 +157,10 @@ class _ProNormFn(torch.autograd.Function):
     """Pro norm: row-local forward and backward.
 
     The forward is :func:`pro_norm` (eager on the CPU). Eager autograd of
-    ``x32 * rsqrt(x32.square().mean(-1) + eps)`` is not batch-invariant: its ``dx`` changes with the number of rows (the row 16 gate
-    measures it). The backward here is one program per row with a compile-time
-    reduction shape (fixed ``BLOCK`` and warp count), so a row's ``dx`` depends on that
-    row only.
+    ``x32 * rsqrt(x32.square().mean(-1) + eps)`` is not batch-invariant: its ``dx``
+    changes with the number of rows (the row 16 gate measures it). The backward here is
+    one program per row with a compile-time reduction shape (fixed ``BLOCK`` and warp
+    count), so a row's ``dx`` depends on that row only.
     """
 
     @staticmethod
