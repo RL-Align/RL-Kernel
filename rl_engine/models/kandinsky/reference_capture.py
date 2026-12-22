@@ -388,6 +388,23 @@ class CapturedPass:
         )
 
 
+def _trace_payload_dict(
+    *,
+    schema_version: str,
+    revision: str,
+    inputs: Mapping[str, TensorRecord],
+    passes: Sequence["CapturedPass"],
+    events: Sequence["HookEvent"],
+) -> dict[str, Any]:
+    return {
+        "schema_version": schema_version,
+        "revision": revision,
+        "inputs": {key: inputs[key].to_dict() for key in sorted(inputs)},
+        "passes": [captured.to_dict() for captured in passes],
+        "events": [event.to_dict() for event in events],
+    }
+
+
 @dataclass(frozen=True)
 class ReferenceCaptureTrace:
     """Versioned revision, input and per-pass tensor identity trace."""
@@ -441,17 +458,19 @@ class ReferenceCaptureTrace:
             _is_sha256(self.digest),
             "trace digest must be a 64-character lowercase sha256",
         )
-        if self.digest == _ZERO_DIGEST:
-            object.__setattr__(self, "digest", self._compute_digest())
+        _require(
+            self.digest != _ZERO_DIGEST,
+            "trace digest must not be all zeros",
+        )
 
     def _payload_dict(self) -> dict[str, Any]:
-        return {
-            "schema_version": self.schema_version,
-            "revision": self.revision,
-            "inputs": {key: self.inputs[key].to_dict() for key in sorted(self.inputs)},
-            "passes": [captured.to_dict() for captured in self.passes],
-            "events": [event.to_dict() for event in self.events],
-        }
+        return _trace_payload_dict(
+            schema_version=self.schema_version,
+            revision=self.revision,
+            inputs=self.inputs,
+            passes=self.passes,
+            events=self.events,
+        )
 
     def _compute_digest(self) -> str:
         return hashlib.sha256(_canonical_json(self._payload_dict()).encode("utf-8")).hexdigest()
@@ -483,12 +502,27 @@ class ReferenceCaptureTrace:
         passes: Sequence[CapturedPass],
         events: Sequence[HookEvent],
     ) -> "ReferenceCaptureTrace":
+        try:
+            payload = _trace_payload_dict(
+                schema_version=REFERENCE_CAPTURE_SCHEMA_VERSION,
+                revision=revision,
+                inputs=inputs,
+                passes=passes,
+                events=events,
+            )
+        except ReferenceCaptureError:
+            raise
+        except Exception as exc:
+            raise ReferenceCaptureError(
+                f"invalid reference capture trace fields: {type(exc).__name__}: {exc}"
+            ) from exc
+        digest = hashlib.sha256(_canonical_json(payload).encode("utf-8")).hexdigest()
         trace = cls(
             revision=revision,
             inputs=inputs,
             passes=tuple(passes),
             events=tuple(events),
-            digest=_ZERO_DIGEST,
+            digest=digest,
         )
         trace.validate()
         return trace
@@ -1162,6 +1196,16 @@ def verify_reference_capture(
             capture_issues.append(
                 f"pass {captured.index} ({captured.context}) has no captured tensor outputs"
             )
+        if captured.context in {"cond", "uncond"}:
+            roles = {record.role for record in captured.outputs.values()}
+            missing_roles = [
+                role for role in ("video_velocity", "audio_velocity") if role not in roles
+            ]
+            if missing_roles:
+                capture_issues.append(
+                    f"pass {captured.index} ({captured.context}) is missing required "
+                    f"output role(s): {', '.join(missing_roles)}"
+                )
     return CaptureVerification(
         trace=trace,
         output=hooked_output,

@@ -1050,6 +1050,68 @@ def test_reference_capture_trace_round_trip_digest_and_branch_conversion():
         ReferenceCaptureTrace.from_dict(tampered)
 
 
+def test_reference_capture_trace_rejects_zero_digest_on_load_and_construction():
+    transformer = _SyntheticTransformer()
+    pipeline = _SyntheticPipeline(transformer)
+    hooks = ReferenceCaptureHooks(pipeline, revision="rev", inputs=_trace_inputs())
+    with hooks:
+        _make_run(pipeline, generator=torch.Generator().manual_seed(50))()
+    trace = hooks.trace()
+
+    zero_revision = trace.to_dict()
+    zero_revision["revision"] = "changed"
+    zero_revision["digest"] = "0" * 64
+    with pytest.raises(ReferenceCaptureError, match="all zeros"):
+        ReferenceCaptureTrace.from_dict(zero_revision)
+
+    zero_missing_pass = trace.to_dict()
+    zero_missing_pass["passes"] = zero_missing_pass["passes"][:-1]
+    zero_missing_pass["digest"] = "0" * 64
+    with pytest.raises(ReferenceCaptureError, match="all zeros"):
+        ReferenceCaptureTrace.from_dict(zero_missing_pass)
+
+    with pytest.raises(ReferenceCaptureError, match="all zeros"):
+        ReferenceCaptureTrace(
+            revision=trace.revision,
+            inputs=trace.inputs,
+            passes=trace.passes,
+            events=trace.events,
+            digest="0" * 64,
+        )
+
+
+def test_verification_fails_when_cfg_pass_is_missing_audio_velocity():
+    class _VideoOnlyTransformer(torch.nn.Module):
+        @contextmanager
+        def cache_context(self, name: str, **kwargs: Any) -> Iterator[None]:
+            yield
+
+        def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+            return hidden_states * 2.0
+
+    transformer = _VideoOnlyTransformer()
+    pipeline = _TransformerOnlyPipeline(transformer)
+
+    def run() -> tuple[torch.Tensor, torch.Tensor]:
+        with transformer.cache_context("cond"):
+            cond = transformer(hidden_states=torch.tensor([1.0]))
+        with transformer.cache_context("uncond"):
+            uncond = transformer(hidden_states=torch.tensor([2.0]))
+        return cond, uncond
+
+    verification = verify_reference_capture(
+        pipeline,
+        run,
+        revision="rev",
+        inputs={"x": torch.tensor([1.0])},
+    )
+    assert verification.output_unchanged is True
+    assert verification.rng_unchanged is True
+    assert verification.capture_complete is False
+    assert any("audio_velocity" in issue for issue in verification.capture_issues)
+    assert verification.passed is False
+
+
 def test_reference_capture_trace_rejects_reordered_or_duplicate_passes():
     transformer = _SyntheticTransformer()
     pipeline = _SyntheticPipeline(transformer)
