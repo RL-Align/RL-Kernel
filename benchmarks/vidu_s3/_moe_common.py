@@ -101,12 +101,20 @@ def diff_stats(got: torch.Tensor, ref: torch.Tensor) -> dict:
     }
 
 
+def within(bound: float, *stats: dict) -> bool:
+    """True when every ``diff_stats`` result has ``rel_l2`` below ``bound`` (NaN fails)."""
+    return all(s["rel_l2"] < bound for s in stats)
+
+
 def checkpoint_root(arg: str | None) -> pathlib.Path | None:
+    """``None`` when no checkpoint was asked for; a missing path is an error, not a skip."""
     root = arg or os.environ.get("VIDU_S3_CHECKPOINT")
     if not root:
         return None
     path = pathlib.Path(root) / "avatar-pro/backbone/bf16"
-    return path if path.exists() else None
+    if not path.exists():
+        raise FileNotFoundError(f"checkpoint given, but {path} does not exist")
+    return path
 
 
 def real_moe_inputs(

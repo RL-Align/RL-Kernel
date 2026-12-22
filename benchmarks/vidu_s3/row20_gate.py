@@ -15,9 +15,10 @@ Gates (``pass`` must all be true):
 * ``backward``: run-to-run identical dX / dW / LoRA grads; dX rows invariant to token order;
   ``dW[e]`` unchanged when only other experts' rows change; empty experts get zero dW.
 * ``lora_zero_b``: adapters with ``B = 0`` reproduce the base output.
-* ``accuracy`` (reported, thresholds loose): forward vs the golden (``torch.matmul`` FP32
-  per expert), backward vs an FP32 autograd reference.
-* ``real`` (with ``--checkpoint``): real block-1 experts on real block-1 inputs vs golden.
+* ``accuracy``: forward vs the golden (``torch.matmul`` FP32 per expert), relative L2
+  below ``ACCURACY_REL_L2``; backward vs an FP32 autograd reference is reported only.
+* ``real`` (with ``--checkpoint``): real block-1 experts on real block-1 inputs vs golden,
+  same bound, plus invariance to the token order.
 * ``timing``: forward / backward / LoRA overhead, TFLOP/s.
 
 Architecture: Triton grouped GEMM. SM100 uses TMA gather + warp specialisation (not for
@@ -39,11 +40,13 @@ from _moe_common import (
     env_info,
     real_moe_inputs,
     time_cuda,
+    within,
     write_json,
 )
 
 E, K, H, FF, RANK = 256, 8, 4096, 1920, 16
 BF = torch.bfloat16
+ACCURACY_REL_L2 = 5e-3  # same bound as tests/models/vidu_s3/test_vs3_grouped_gelu_gemm.py
 
 
 def _ids(t: int, seed: int, experts: int = E) -> torch.Tensor:
@@ -129,7 +132,8 @@ def forward_gates(out: dict, fc1, fc2) -> bool:
             yl[pl.inv],
             ops.expert_mlp(x, fc1, fc2, ops.Routing(torch.ones(t, K, device="cuda"), ids, ids), lo),
         )
-    return all(inv.values()) and out["lora_zero_b"]
+    close = within(ACCURACY_REL_L2, out["accuracy_random"], out["accuracy_lora"])
+    return all(inv.values()) and out["lora_zero_b"] and close
 
 
 def backward_gates(out: dict, fc1, fc2) -> bool:
@@ -283,7 +287,9 @@ def main() -> int:
     ckpt = checkpoint_root(a.checkpoint)
     if ckpt is not None:
         real_gate(out, ckpt)
-        ok &= out["real_block1"]["token_order_invariant"]
+        real = out["real_block1"]
+        ok &= real["token_order_invariant"]
+        ok &= within(ACCURACY_REL_L2, real["experts_vs_golden"], real["moe_out_vs_golden"])
     else:
         out["real_block1"] = "skipped: no checkpoint"
     out["pass"] = bool(ok)
