@@ -5,8 +5,7 @@
 
 Mirrors the training step of ``train_video_scripts/train_sana_video25.py`` at
 NVlabs/Sana@21146e6d9b154bb9e5821d8c8f4f22afec7746d6 (git blob 78c13e73) after the encoders.
-Every random value is an input. Latents, noise, clock and predictions are float32, as upstream,
-where only the denoiser call between the two functions runs in bfloat16.
+Every random value is an input. Latents, noise, clock and predictions are float32, as upstream.
 """
 
 import torch
@@ -38,7 +37,7 @@ def denoiser_inputs(
 
 
 def flow_loss(pred_v, pred_a, video, audio, noise_v, noise_a):
-    """Video MSE, audio MSE and their sum. Each stream's target is ``noise - clean``."""
+    """Video MSE, audio MSE and their sum."""
     loss_v = F.mse_loss(pred_v, noise_v - video)
     loss_a = F.mse_loss(pred_a, noise_a - audio)
     return loss_v, loss_a, loss_v + loss_a
