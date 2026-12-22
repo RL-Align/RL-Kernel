@@ -16,6 +16,7 @@ import torch
 import torch.distributed as dist
 
 _SUPPORTED_WORLD_SIZES = (1, 2, 4, 8)
+_TORCH_DEVICE_TYPE = torch.device
 _DEFAULT_MAX_SIZE_BYTES = 64 * 1024 * 1024
 _COLLECTIVE_STAGING_FRAMES = 3
 _COLLECTIVE_FRAME_METADATA_BYTES = 4 * 8
@@ -610,9 +611,10 @@ class DeterministicCollective:
                     continue
                 self._extension.deterministic_collective_stage(self._handle, inp)
                 self._synchronize_ranks()
-                staged = self._staged_view(inp)
-                flat_slices = list(out.view(self.world_size, inp.numel()).unbind(0))
-                dist.all_gather(flat_slices, staged, group=self.group)
+                staged = self._staged_view(inp).view(inp.shape)
+                shard = inp.size(0)
+                slices = [out[index : index + shard] for index in range(0, out.size(0), shard)]
+                dist.all_gather(slices, staged, group=self.group)
                 self._synchronize_ranks()
         return tuple(outputs)
 
@@ -1023,11 +1025,14 @@ class DeterministicCollective:
 
 def _explicit_device_type(device: torch.device | str | int | None) -> str | None:
     """Return explicit device type when specified, or None for None/int."""
-    if isinstance(device, torch.device):
+    if isinstance(device, _TORCH_DEVICE_TYPE):
         return device.type
     if isinstance(device, str):
         prefix = device.strip().split(":", 1)[0].lower()
         return prefix or None
+    dev_type = getattr(device, "type", None)
+    if isinstance(dev_type, str):
+        return dev_type.lower() or None
     return None
 
 
@@ -1095,7 +1100,7 @@ def _normalize_group_device(
     elif isinstance(device, int) and not isinstance(device, bool):
         device_type = default_type
         device_index = device
-    elif isinstance(device, torch.device):
+    elif isinstance(device, _TORCH_DEVICE_TYPE):
         device_type = device.type
         device_index = device.index
     elif isinstance(device, str):
@@ -1107,6 +1112,9 @@ def _normalize_group_device(
         else:
             device_type = raw.lower()
             device_index = None
+    elif isinstance(getattr(device, "type", None), str):
+        device_type = device.type.lower()
+        device_index = getattr(device, "index", None)
     else:
         normalized = torch.device(device)
         device_type = normalized.type

@@ -1638,18 +1638,45 @@ class TestAscendEmbeddingCPUValidation:
         )
 
         group = object()
-        direct = collectives_mod.create_deterministic_collective(group=group, device=None)
+        direct = collectives_mod.DeterministicCollective(group=group, device=None)
         assert direct._backend == "npu"
         assert direct.device.type == "npu"
         assert direct.device.index == 1
         assert npu_hooks == ["load_npu", "create_npu", "sync"]
 
-        npu_hooks.clear()
+        ascend_calls: list[dict[str, object]] = []
+
+        def _fake_ascend_collective(**kwargs):
+            ascend_calls.append(kwargs)
+            dev = kwargs.get("device")
+            if dev is None:
+                dev = _fake_device("npu", torch.npu.current_device())
+            return SimpleNamespace(
+                _backend="npu",
+                device=dev,
+                max_size_bytes=kwargs["max_size_bytes"],
+                max_workspace_bytes=kwargs.get("max_workspace_bytes"),
+            )
+
+        monkeypatch.setattr(
+            collectives_mod,
+            "AscendDeterministicCollective",
+            _fake_ascend_collective,
+            raising=False,
+        )
+
+        factory_direct = collectives_mod.create_deterministic_collective(group=group, device=None)
+        assert factory_direct._backend == "npu"
+        assert factory_direct.device.type == "npu"
+        assert factory_direct.device.index == 1
+        assert len(ascend_calls) == 1
+
         cached = collectives_mod.collective_for_group(group, device=None)
         assert cached is not None
         assert cached._backend == "npu"
         assert cached.device.type == "npu"
         assert cached.device.index == 1
-        assert npu_hooks == ["load_npu", "create_npu", "sync"]
+        assert len(ascend_calls) == 2
         # Subsequent lookup with int device=1 hits the same NPU cache entry without touching CUDA.
         assert collectives_mod.collective_for_group(group, device=1) is cached
+        assert len(ascend_calls) == 2

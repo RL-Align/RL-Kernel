@@ -3211,3 +3211,60 @@ def test_cuda_validate_output_does_not_import_hccl_or_change_semantics() -> None
         f"CUDA output validation check failed (rc={result.returncode}):\n"
         f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
     )
+
+
+def test_transfer_to_npu_prefers_ascend_while_preserving_explicit_cuda_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR #1290 + #1130: transfer_to_npu routes default/NPU to Ascend and explicit CUDA to CUDA."""
+    cuda_calls: list[dict[str, Any]] = []
+    ascend_calls: list[dict[str, Any]] = []
+
+    def fake_cuda(**kwargs: Any) -> Any:
+        cuda_calls.append(kwargs)
+        return SimpleNamespace(kind="cuda", max_size_bytes=kwargs["max_size_bytes"])
+
+    def fake_ascend(**kwargs: Any) -> Any:
+        ascend_calls.append(kwargs)
+        return SimpleNamespace(kind="ascend", max_size_bytes=kwargs["max_size_bytes"])
+
+    def forbid_cuda_current_device() -> int:
+        raise AssertionError("CUDA current_device must not be called for NPU/default lookup")
+
+    fake_dist = SimpleNamespace(get_rank=lambda group=None: 0, get_world_size=lambda group=None: 2)
+    fake_npu = SimpleNamespace(current_device=lambda: 2)
+
+    monkeypatch.setattr(collectives_mod, "_COLLECTIVES", {})
+    monkeypatch.setattr(collectives_mod.torch.version, "hip", None, raising=False)
+    monkeypatch.setattr(collectives_mod.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        collectives_mod.torch.cuda, "current_device", forbid_cuda_current_device
+    )
+    monkeypatch.setattr(collectives_mod, "_npu_available", lambda: True)
+    monkeypatch.setattr(collectives_mod, "DeterministicCollective", fake_cuda)
+    monkeypatch.setattr(collectives_mod, "AscendDeterministicCollective", fake_ascend)
+    monkeypatch.setattr(collectives_mod, "dist", fake_dist)
+    monkeypatch.setattr(collectives_mod.torch, "npu", fake_npu, raising=False)
+
+    group = object()
+    default_coll = collectives_mod.create_deterministic_collective(group=group, device=None)
+    assert default_coll.kind == "ascend"
+    assert len(ascend_calls) == 1
+    assert cuda_calls == []
+
+    explicit_cuda = collectives_mod.create_deterministic_collective(
+        group=group, device="cuda:1", max_size_bytes=2048
+    )
+    assert explicit_cuda.kind == "cuda"
+    assert len(cuda_calls) == 1
+    assert cuda_calls[0]["device"] == "cuda:1"
+
+    cached_npu = collectives_mod.collective_for_group(group, device=None)
+    assert cached_npu.kind == "ascend"
+    assert collectives_mod.collective_for_group(group, device=2) is cached_npu
+    assert len(ascend_calls) == 2
+
+    cached_cuda = collectives_mod.collective_for_group(group, device="cuda:1")
+    assert cached_cuda.kind == "cuda"
+    assert cached_cuda is not cached_npu
+    assert len(cuda_calls) == 2
