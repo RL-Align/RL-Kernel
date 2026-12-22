@@ -37,6 +37,11 @@ class CaptureProfile(SerializableModel):
     def __post_init__(self) -> None:
         _check_digest(self.checkpoint_sha256)
         _check_digest(self.scheduler_sha256)
+        runtime = self.device, self.driver, self.torch_version, self.dtype, self.attention_route
+        if not all(isinstance(s, str) and s.strip() for s in (self.code_revision, *runtime)):
+            raise ValueError("incomplete capture profile")
+        if type(self.deterministic) is not bool or type(self.tf32) is not bool:
+            raise ValueError("profile flags must be boolean")
 
     @property
     def identity(self) -> str:
@@ -44,7 +49,7 @@ class CaptureProfile(SerializableModel):
 
 
 def _check_digest(value: str) -> None:
-    if not re.fullmatch(r"[0-9a-f]{64}", value):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
         raise ValueError("expected a SHA-256 digest")
 
 
@@ -59,13 +64,20 @@ class TensorRecord(SerializableModel):
         _check_digest(self.sha256)
         if len(self.layout) != len(self.shape) or not self.dtype:
             raise ValueError("expected a dtype and one layout axis per dimension")
+        if any(type(n) is not int or n < 1 for n in self.shape):
+            raise ValueError("expected positive tensor dimensions")
+
+    @property
+    def spec(self) -> tuple[str, str, tuple[int, ...]]:
+        return self.layout, self.dtype, self.shape
 
     @classmethod
     def capture(cls, tensor: torch.Tensor, layout: str) -> TensorRecord:
         """Hash dtype, axis order, shape and logical values without serializing tensor data."""
         dtype, shape = str(tensor.dtype), tuple(tensor.shape)
         digest = hashlib.sha256(json.dumps([layout, dtype, shape]).encode())
-        values = tensor.detach().contiguous().flatten().view(torch.uint8).cpu()
+        # A contiguous singleton slice can still have a non-unit last stride.
+        values = tensor.detach().contiguous().unsqueeze(-1).view(torch.uint8).cpu()
         digest.update(memoryview(values.numpy()))
         return cls(layout, dtype, shape, digest.hexdigest())
 
@@ -81,6 +93,8 @@ class TraceStep(SerializableModel):
 
 @dataclass(frozen=True)
 class AvatarTrace(SerializableModel):
+    """Store full latents after each Euler update, including the fixed first frame."""
+
     profile: CaptureProfile
     initial_rng_state: TensorRecord
     initial_latents: TensorRecord
@@ -91,12 +105,25 @@ class AvatarTrace(SerializableModel):
     def __post_init__(self) -> None:
         if len(self.steps) != len(PHASES):
             raise ValueError("expected eight AI2V steps")
+        if self.initial_rng_state.spec[:2] != ("N", "torch.uint8"):
+            raise ValueError("expected a byte vector for initial_rng_state")
+        video = self.initial_latents
+        if video.layout != "BCTHW" or video.dtype not in ("torch.float32", "torch.bfloat16"):
+            raise ValueError("expected BCTHW video latents")
+        batch, _, frames, _, _ = video.shape
+        if self.image_mask.spec != ("BT", "torch.bool", (batch, frames)):
+            raise ValueError("image_mask must match video batch and time")
+        # The first latent covers one frame, each subsequent latent covers four.
+        if self.audio_windows.spec != ("TW", "torch.int64", (1 + 4 * (frames - 1), 5)):
+            raise ValueError("expected five audio indices per video frame")
         profile_id = self.profile.identity
         for i, step in enumerate(self.steps):
             if type(step.index) is not int or step.index != i or step.adapter != PHASES[i]:
                 raise ValueError(f"expected step {i} with {PHASES[i]}")
             if step.profile_id != profile_id:
                 raise ValueError(f"profile mismatch at step {i}")
+            if step.prediction.spec != video.spec or step.next_latents.spec != video.spec:
+                raise ValueError(f"video tensor mismatch at step {i}")
 
     def to_json(self, *, indent: int | None = None) -> str:
         payload = {"schema": SCHEMA, **self.to_dict()}
@@ -105,7 +132,13 @@ class AvatarTrace(SerializableModel):
 
     @classmethod
     def from_json(cls, text: str) -> AvatarTrace:
-        payload = strict_json_loads(text)
+        try:
+            return cls._decode(strict_json_loads(text))
+        except (KeyError, TypeError, AttributeError) as exc:
+            raise ValueError(f"invalid AI2V trace structure: {exc}") from exc
+
+    @classmethod
+    def _decode(cls, payload: dict) -> AvatarTrace:
         digest = payload.pop("sha256")
         actual_digest = canonical_fingerprint(payload)
         if payload.pop("schema") != SCHEMA:
