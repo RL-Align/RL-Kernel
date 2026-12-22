@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import functools
 import threading
+from typing import NamedTuple
 
 import torch
 
@@ -582,6 +583,15 @@ def _gemm_stages(block_n: int, sm100: bool = True, fp32_out: bool = False) -> in
     return 8
 
 
+class GemmTile(NamedTuple):
+    """Tile of a dense SM100 GEMM; there it changes speed, not bits."""
+
+    rows: int
+    cols: int
+    k: int
+    stages: int
+
+
 def _schedule_blocks(schedule: torch.Tensor) -> int:
     return (schedule.numel() - 1) // 3
 
@@ -595,6 +605,7 @@ def grouped_gemm(
     weight_layout: str = "nk",
     row_index: torch.Tensor | None = None,
     out_dtype: torch.dtype | None = None,
+    tile: GemmTile | None = None,
     _trusted: bool = False,
 ) -> torch.Tensor:
     """Grouped GEMM over expert row blocks.
@@ -606,6 +617,7 @@ def grouped_gemm(
     ``src(r) = row_index[r]`` when given (fused gather), else ``r``.
     ``schedule=None`` means one dense group (expert 0) over all rows.
     A float32 ``x`` against BF16/FP16 weights uses the hi/mid/lo split.
+    ``tile`` replaces the pinned tile of a dense SM100 GEMM (same bits there).
     """
     _require_triton()
     if not _trusted and (weight.ndim != 3 or not weight.is_contiguous() or not _tma_rows(x)):
@@ -619,7 +631,12 @@ def grouped_gemm(
     else:
         raise ValueError(f"unknown weight_layout {weight_layout!r}")
     block_n = _block_n(n_size, split or out_dtype == torch.float32)
-    w_block = [1, block_n, BLOCK_K] if weight_layout == "nk" else [1, BLOCK_K, block_n]
+    block_m, block_k = BLOCK_M, BLOCK_K
+    if tile is not None:
+        if schedule is not None or split or not _is_sm100(x.device):
+            raise ValueError("a custom tile needs a dense SM100 GEMM without the split")
+        block_m, block_n, block_k = tile.rows, tile.cols, tile.k
+    w_block = [1, block_n, block_k] if weight_layout == "nk" else [1, block_k, block_n]
     if x.shape[1] != k_size:
         raise ValueError("x width does not match the weight reduction dimension")
     if not split and x.dtype != weight.dtype:
@@ -640,7 +657,7 @@ def grouped_gemm(
     if row_index is not None:
         x_descs = [TensorDescriptor.from_tensor(x, [1, BLOCK_K])]
     else:
-        x_descs = [TensorDescriptor.from_tensor(p, [BLOCK_M, BLOCK_K]) for p in pieces]
+        x_descs = [TensorDescriptor.from_tensor(p, [block_m, block_k]) for p in pieces]
     x_descs += [x_descs[0]] * (3 - len(x_descs))
     w_desc = TensorDescriptor.from_tensor(weight, w_block)
     _grouped_gemm_kernel[(num_sms,)](
@@ -660,13 +677,19 @@ def grouped_gemm(
         SPLIT_A=split,
         WARP_SPEC=sm100,
         NUM_SMS=num_sms,
-        BLOCK_M=BLOCK_M,
+        BLOCK_M=block_m,
         BLOCK_N=block_n,
-        BLOCK_K=BLOCK_K,
+        BLOCK_K=block_k,
         GROUP_M=GROUP_M,
         num_warps=warps,
         num_stages=(
-            SPLIT_NUM_STAGES if split else _gemm_stages(block_n, sm100, out_dtype == torch.float32)
+            tile.stages
+            if tile is not None
+            else (
+                SPLIT_NUM_STAGES
+                if split
+                else _gemm_stages(block_n, sm100, out_dtype == torch.float32)
+            )
         ),
     )
     return out

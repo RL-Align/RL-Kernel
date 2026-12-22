@@ -162,6 +162,12 @@ class Inkling2LoopForConditionalGeneration(_NativeInkling2Loop):
             if env.decode_graph() and os.environ.get(CHECK_SLOTS) == "1":
                 raise RuntimeError(f"{CHECK_SLOTS}=1 syncs the host: not with decode graphs")
             env.pin_arith()
+            # the packed projections are refreshed in load_weights, which a direct
+            # update skips: SGLang rejects such updates for a model that says so
+            self._direct_weight_update_error = (
+                "RL-Kernel strict Inkling2 does not support load_format=direct: its packed "
+                "projection weights are refreshed only through load_weights"
+            )
             logger.info("strict Inkling2 ptxas (Blackwell): %s", env.pin_ptxas())
             install_sampler_hook()
             _restrict_cuda_graphs(keep_decode=env.decode_graph())
@@ -190,12 +196,14 @@ class Inkling2LoopForConditionalGeneration(_NativeInkling2Loop):
         views = getattr(self, "rlk_views", None)
         if views is not None and views.current():
             views.mark_updated()  # the in-place update must invalidate weight-derived caches
+            self.rlk_strict.refresh_packed_weights()
             return
         views = self.rlk_views = SGLangWeightViews(self)
         strict_weights = strict_weights_from(self.rlk_config, lambda n: views.get("model.llm." + n))
         # the strict model follows RL_KERNEL_INKLING2_ARITH (and its per-op overrides) at
         # every forward, exactly as the trainer does; nothing is pinned here
         self.rlk_strict = StrictInkling2Model(strict_weights)
+        self.rlk_strict.pack_query_projections()
         logger.info("strict Inkling2 arithmetic: %s", json.dumps(env.backend_names()))
         self.rlk_builds = getattr(self, "rlk_builds", 0) + 1
         logger.info(
@@ -221,7 +229,13 @@ class Inkling2LoopForConditionalGeneration(_NativeInkling2Loop):
         from .logprob import StrictHead
 
         strict = self.rlk_strict
-        return StrictHead(strict.logits, strict.selected_logprob, strict.weights.unembed.shape[0])
+        return StrictHead(
+            strict.logits,
+            strict.selected_logprob,
+            *strict.weights.unembed.shape,
+            strict.sampling_logits,
+            strict.sampled_logprob,
+        )
 
     # ------------------------------------------------------------------ forward
     def forward(self, input_ids, positions, forward_batch, input_embeds=None, **kwargs):

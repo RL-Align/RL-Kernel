@@ -178,6 +178,7 @@ def test_cache_segments_tables_and_conv(monkeypatch):
     state = ext.conv_state(0, "attn")  # rows of slots 5 and 2
     assert state.shape == (2, 3, 6)
     assert bool((state[0] == 0).all()) and bool((state[1] == 9).all())  # request 0 is new
+    assert ext.conv_state_ref(0, "attn") is None  # CPU pool: the gather/scatter pair serves
     ext.set_conv_state(2, "k", torch.ones(2, 3, 6))
     assert bool((conv[(2, 0)][5] == 1).all()) and bool((conv[(2, 0)][2] == 1).all())
     assert bool((conv[(2, 0)][0] == 9).all())
@@ -308,6 +309,32 @@ def test_pin_ptxas_keeps_an_explicit_choice(monkeypatch):
     assert env.pin_ptxas(empty) is None and env.PTXAS_BLACKWELL not in empty
 
 
+_LOGPROB = "rl_engine.integrations.engines.rollout.sglang.inkling2_strict.logprob"
+
+
+def _import_logprob(monkeypatch, sampler, pool, processor=object, metadata=object, batch=object):
+    """The strict logprob module on a stubbed SGLang; drop it from sys.modules afterwards."""
+    stubs = {
+        "sglang": {},
+        "sglang.srt": {},
+        "sglang.srt.layers": {},
+        "sglang.srt.layers.logits_processor": {"LogitsMetadata": metadata},
+        "sglang.srt.layers.sampler": {"Sampler": sampler},
+        "sglang.srt.model_executor": {},
+        "sglang.srt.model_executor.forward_batch_info": {"ForwardBatch": batch},
+        "sglang.srt.models": {},
+        "sglang.srt.models.inkling2": {"Inkling2LogitsProcessor": processor},
+        "sglang.srt.sampling": {},
+        "sglang.srt.sampling.sampler_params": {"SamplerParamsPool": pool},
+    }
+    for name, members in stubs.items():
+        module = ModuleType(name)
+        module.__dict__.update(members)
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.delitem(sys.modules, _LOGPROB, raising=False)
+    return importlib.import_module(_LOGPROB)
+
+
 def test_temperature_is_checked_at_admission_without_a_device_read(monkeypatch):
     class Pool:
         def write(self, reqs):
@@ -317,26 +344,7 @@ def test_temperature_is_checked_at_admission_without_a_device_read(monkeypatch):
         def forward(self, *args, **kwargs):
             return None
 
-    stubs = {
-        "sglang": {},
-        "sglang.srt": {},
-        "sglang.srt.layers": {},
-        "sglang.srt.layers.logits_processor": {"LogitsMetadata": object},
-        "sglang.srt.layers.sampler": {"Sampler": Sampler},
-        "sglang.srt.model_executor": {},
-        "sglang.srt.model_executor.forward_batch_info": {"ForwardBatch": object},
-        "sglang.srt.models": {},
-        "sglang.srt.models.inkling2": {"Inkling2LogitsProcessor": object},
-        "sglang.srt.sampling": {},
-        "sglang.srt.sampling.sampler_params": {"SamplerParamsPool": Pool},
-    }
-    for name, members in stubs.items():
-        module = ModuleType(name)
-        module.__dict__.update(members)
-        monkeypatch.setitem(sys.modules, name, module)
-    name = "rl_engine.integrations.engines.rollout.sglang.inkling2_strict.logprob"
-    monkeypatch.delitem(sys.modules, name, raising=False)
-    logprob = importlib.import_module(name)
+    logprob = _import_logprob(monkeypatch, Sampler, Pool)
     logprob.install_sampler_hook()
 
     def req(temperature, top_k):
@@ -348,4 +356,78 @@ def test_temperature_is_checked_at_admission_without_a_device_read(monkeypatch):
     assert Pool().write([req(1.0, 100), req(0.7, 1)]) == 2
     with pytest.raises(RuntimeError, match="temperature-1"):
         Pool().write([req(1.0, 100), req(0.7, 100)])
-    sys.modules.pop(name, None)
+    sys.modules.pop(_LOGPROB, None)
+
+
+@pytest.mark.parametrize("fused", [True, False])
+def test_sampled_logprob_uses_the_lse_that_came_with_the_logits(monkeypatch, fused):
+    """The processor sends lse along with the hidden rows; the sampler hook uses it for the
+    live rows of a replayed batch, and falls back to selected_logprob without it."""
+    vocab, valid, width = 12, 10, 16
+
+    class Batch:
+        forward_mode = SimpleNamespace(is_decode=lambda: True, is_extend=lambda: False)
+        extend_return_logprob = False
+
+    class Metadata:
+        from_forward_batch = staticmethod(lambda batch: batch)
+
+    class Processor:
+        def forward(self, input_ids, hidden, lm_head, *args):
+            logits = self._compute_lm_head(hidden, lm_head)
+            again = self._compute_lm_head(hidden, lm_head)  # never the buffer handed out before
+            assert again is not logits and torch.equal(again, logits)
+            return SimpleNamespace(
+                next_token_logits=logits, hidden_states=None, input_token_logprobs=None
+            )
+
+    class Sampler:
+        def forward(self, output, *args, **kwargs):
+            output.next_token_logits.zero_()  # SGLang may edit the logits in place
+            return torch.tensor([3, 7])
+
+    logprob = _import_logprob(
+        monkeypatch,
+        Sampler,
+        type("Pool", (), {"write": lambda self, reqs: None}),
+        Processor,
+        Metadata,
+        Batch,
+    )
+    weight = torch.randn(vocab, width, generator=torch.Generator().manual_seed(0)).bfloat16()
+
+    def valid_logits(hidden):
+        return hidden.float() @ weight[:valid].float().T
+
+    def selected(hidden, ids):
+        return torch.log_softmax(valid_logits(hidden), -1).gather(1, ids[:, None])[:, 0]
+
+    used = []
+
+    def sampling_logits(hidden):
+        logits = valid_logits(hidden)
+        return head.pad(logits), torch.logsumexp(logits, -1)
+
+    def sampled(hidden, ids, lse):
+        used.append(lse)
+        assert hidden.shape[1] == width
+        return valid_logits(hidden).gather(1, ids[:, None])[:, 0] - lse
+
+    extra = (sampling_logits, sampled) if fused else ()
+    head = logprob.StrictHead(valid_logits, selected, vocab, width, *extra)
+    monkeypatch.setitem(logprob._STRICT, "head", head)
+    monkeypatch.setitem(logprob._STRICT, "replay_emit", None)
+    logprob.install_sampler_hook()
+    processor = Processor.__new__(logprob.StrictLogitsProcessor)
+    processor.rlk_head = head
+    hidden = torch.randn(5, width, generator=torch.Generator().manual_seed(1)).bfloat16()
+    output = processor.forward(None, hidden, None, Batch())
+    assert torch.isinf(output.next_token_logits[:, valid:]).all()
+    assert output.hidden_states.shape == (5, width + (8 if fused else 0))
+    assert torch.equal(output.hidden_states[:, :width], hidden)
+    ids = Sampler().forward(output, None, True, None, None, None)  # two live rows of five
+    torch.testing.assert_close(output.next_token_logprobs, selected(hidden[:2], ids))
+    if fused:
+        assert torch.equal(used[0], torch.logsumexp(valid_logits(hidden), -1)[:2])
+    assert len(used) == int(fused)
+    sys.modules.pop(_LOGPROB, None)

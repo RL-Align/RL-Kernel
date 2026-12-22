@@ -37,6 +37,10 @@ from typing import Literal
 
 import torch
 
+from rl_engine.backends.shared.triton.inkling2_ws1.route_plan import (
+    MAX_ROUTES as MAX_SMALL_ROUTES,
+)
+from rl_engine.backends.shared.triton.inkling2_ws1.route_plan import plan_routes_small
 from rl_engine.backends.shared.triton.moe import inkling2_moe as _k
 from rl_engine.models.inkling2.router import RoutingResult, route_topk_sigmoid
 
@@ -112,6 +116,15 @@ def plan_routes(expert_indices: torch.Tensor, num_experts: int) -> RoutePlan:
     if expert_indices.dtype not in (torch.int32, torch.int64):
         raise TypeError("expert_indices must be int32 or int64")
     tokens, top_k = expert_indices.shape
+    if expert_indices.is_cuda and 0 < tokens * top_k <= MAX_SMALL_ROUTES:
+        # A decode batch: the layout is a closed form of integer counts, one launch.
+        row_token, source_to_routed, expert_offsets = plan_routes_small(expert_indices, num_experts)
+        return RoutePlan(
+            row_token=row_token,
+            source_to_routed=source_to_routed,
+            expert_offsets=expert_offsets,
+            schedule=_offsets_schedule(expert_offsets, tokens * top_k),
+        )
     flat = expert_indices.reshape(-1).to(torch.int64)
     sorted_experts, order = torch.sort(flat, stable=True)
     rows = flat.numel()
