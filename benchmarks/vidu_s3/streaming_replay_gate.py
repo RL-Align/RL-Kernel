@@ -197,7 +197,7 @@ def main() -> None:
         for layers in layer_counts:
             cfg = S.tiny_config(variant, layers)
             if "full" in arms and cfg.is_moe:
-                cfg = replace(cfg, num_experts=32)  # the strict router's minimum
+                cfg = S.strict_moe_geometry(cfg)
             fixtures.append(
                 (f"{variant}-{layers}L", S.random_fixture(cfg, seed=layers, device=dev))
             )

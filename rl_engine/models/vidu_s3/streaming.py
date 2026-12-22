@@ -49,7 +49,7 @@ from __future__ import annotations
 import contextlib
 import math
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import torch
@@ -107,6 +107,11 @@ def tiny_config(variant: str, layers: int = 2) -> ViduS3Config:
     else:
         kw.update(ffn_hidden_size=320)
     return ViduS3Config(**kw)
+
+
+def strict_moe_geometry(cfg: ViduS3Config) -> ViduS3Config:
+    """``cfg`` at the smallest size the strict MoE kernels take (32 experts, width 2048)."""
+    return replace(cfg, hidden_size=2048, num_attention_heads=16, num_experts=32)
 
 
 def global_weight_shapes(cfg: ViduS3Config) -> dict[str, tuple[int, ...]]:

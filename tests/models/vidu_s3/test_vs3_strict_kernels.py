@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import dataclasses
 import math
 
 import pytest
@@ -95,8 +94,7 @@ def test_tma_mlp_lora_gradients_match_fp64(kind, rank):
 
 def _config(variant):
     cfg = S.tiny_config(variant)
-    # The strict router takes 32 experts or more.
-    return dataclasses.replace(cfg, num_experts=32) if cfg.is_moe else cfg
+    return S.strict_moe_geometry(cfg) if cfg.is_moe else cfg
 
 
 @pytest.mark.skipif(not fa4_available(), reason="needs FA4 on CUDA")

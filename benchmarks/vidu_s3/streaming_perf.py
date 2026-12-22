@@ -14,6 +14,9 @@ Arms:
 * ``native``: cuBLAS linears, FA4 on its default schedule and, with ``--upstream`` (a local
   clone of the released code), the released norm, RoPE and BF16 MoE. Without the clone the
   strict RoPE and MoE stand in, and the report says so. It is not batch-invariant.
+* ``native_tuned``: the fastest BF16 set that is not strict: cuBLAS linears, the released
+  MoE, and the strict attention and Q/K kernels, which outrun their native counterparts.
+  Its gap to ``strict`` is the price of the fixed-order GEMMs, less the history reuse.
 * ``golden``: the eager reference.
 * ``attention_only``: golden with the strict FA4 attention (the row 14 strict arm).
 * ``strict_tc``: every strict kernel, dense MLPs on the ``det_gemm`` tiles.
@@ -59,7 +62,15 @@ from rl_engine.reference.vidu_s3 import ops  # noqa: E402
 
 DEV = "cuda"
 BF = torch.bfloat16
-ARMS = ("native", "golden", "attention_only", "strict_tc", "strict_rebuild", "strict")
+ARMS = (
+    "native",
+    "native_tuned",
+    "golden",
+    "attention_only",
+    "strict_tc",
+    "strict_rebuild",
+    "strict",
+)
 
 
 class NullLedger(S.Ledger):
@@ -160,8 +171,14 @@ def native_kernels(cfg, released) -> B.Kernels:
 
 
 def kernels_for(arm: str, cfg, released, *, replay: bool = False) -> B.Kernels:
-    if arm == "native":
-        return native_kernels(cfg, released)
+    if arm.startswith("native"):
+        native = native_kernels(cfg, released)
+        if arm == "native":
+            return native
+        tuned = strict_kernels(cfg)
+        return dataclasses.replace(
+            native, joint_attention=tuned.joint_attention, qk_norm_rope=tuned.qk_norm_rope
+        )
     if arm == "golden":
         attention = JointAttention.for_numerics(cfg.numerics, backend="golden", self_replay=replay)
         return B.Kernels(joint_attention=attention)
@@ -346,7 +363,7 @@ def main() -> int:
                 run_arm(fx, inputs, arm, released, first, 1)
         for arm in a.arms:
             entry = {"variant": variant, **run_arm(fx, inputs, arm, released, first, a.chunks)}
-            if not a.no_replay and arm != "native":
+            if not a.no_replay and not arm.startswith("native"):
                 try:
                     entry.update(run_replay(fx, inputs, arm, released, first))
                 except torch.cuda.OutOfMemoryError:
