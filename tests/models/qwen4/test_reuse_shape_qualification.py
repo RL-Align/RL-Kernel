@@ -790,8 +790,80 @@ def test_benchmark_cli_exit_code(tmp_path, monkeypatch):
     )
 
 
+@pytest.mark.parametrize("observed", [None, [987, 987], [0], [0, 0], [0, False], [0, float("nan")]])
+def test_duplicate_id_gap_requires_measurements(hopper_report, observed):
+    original = next(
+        c for c in hopper_report["cases"] if c["profile"] == "three duplicate token IDs"
+    )
+    case = copy.deepcopy(original)
+    case["gap_details"]["observed"] = observed
+    with pytest.raises(AssertionError, match="duplicate ID"):
+        q.validate_case(case)
+
+
+@pytest.mark.parametrize("values", [(0, 1), (1, 1), (1, 0), (0, 0)])
+def test_direct_duplicate_order_uses_actual_gradients(hopper_report, values):
+    original = next(
+        c for c in hopper_report["cases"] if c["profile"] == "three duplicate token IDs"
+    )
+    case = copy.deepcopy(original)
+    case["gating_properties"].remove("permutation_invariance")
+    case.update(status="passed", gap_details=None)
+    dy = torch.tensor([[256], [1], [-256]], dtype=torch.bfloat16)
+    first, second = (torch.tensor([[v]], dtype=torch.bfloat16) for v in values)
+    case["accuracy_vs_fp64"]["dW"] = q.accuracy(
+        first, dy.double().sum(0, keepdim=True), "FP64 sum", 0, expected_dtype=q.BF16
+    )
+    if values[0] != 1:
+        q._record_gap(
+            case, "accuracy_vs_fp64", "exact", {"dW": case["accuracy_vs_fp64"]["dW"]}, "fixture"
+        )
+    q._record_duplicate_gradients(case, first, second, dy)
+    q.validate_case(case)
+    assert case["duplicate_id_permutation"]["observed"] == list(values)
+    stale = copy.deepcopy(case)
+    stale["duplicate_id_permutation"]["observed"][1] += 7
+    with pytest.raises(AssertionError, match="duplicate ID"):
+        q.validate_case(stale)
+    assert case["permutation_invariance"] is (values[0] == values[1])
+    assert case["model_semantics_match"] is (values == (1, 1))
+    assert (case["status"] == "passed") is (values == (1, 1))
+    if values[0] != values[1]:
+        gap = case["gap_details"]
+        item = next(
+            g
+            for g in [gap, *gap.get("additional_gaps", [])]
+            if g["property"] == "permutation_invariance"
+        )
+        assert item["observed"] == list(values)
+
+
 def test_local_smoke():
-    assert len(q.local_smoke()) == 4
+    smoke = q.local_smoke()
+    assert len(smoke) == 4
+    assert smoke["NativeRatioKLOp"] == {"ratio": 1, "KL": 0}
+
+
+def test_bad_smoke_kl_rejected_under_optimization():
+    code = """
+from rl_engine.models.qwen4 import reuse_qualification as q
+from rl_engine.reference.loss.ratio_kl import NativeRatioKLOp
+original = NativeRatioKLOp.forward
+
+def changed(*args, **kwargs):
+    ratio, kl = original(*args, **kwargs)
+    kl[-1, -1] = 5
+    return ratio, kl
+
+NativeRatioKLOp.forward = changed
+try:
+    q.local_smoke()
+except AssertionError:
+    pass
+else:
+    raise RuntimeError("invalid KL accepted under python -O")
+"""
+    subprocess.run([sys.executable, "-O", "-c", code], check=True, cwd=REPORT.parents[3])
 
 
 def test_cuda_guard(monkeypatch):
@@ -889,9 +961,17 @@ def test_hopper_family(family, monkeypatch):
         }
         assert shapes == matrix
     if family == "embedding":
-        assert [(c["operator"], c["gap_details"]["observed"]) for c in gaps] == [
-            ("SM90EmbeddingOp", [0, 1])
-        ]
+        (duplicate,) = (c for c in cases if c["profile"] == "three duplicate token IDs")
+        assert duplicate["operator"] == "SM90EmbeddingOp"
+        assert duplicate["permutation_invariance"] is False
+        assert duplicate["duplicate_id_permutation"]["observed"] == [0, 1]
+        gap = duplicate["gap_details"]
+        order = next(
+            g
+            for g in [gap, *gap.get("additional_gaps", [])]
+            if g["property"] == "permutation_invariance"
+        )
+        assert order["observed"] == duplicate["duplicate_id_permutation"]["observed"]
         assert any(c.get("rejection", {}).get("exception_type") == "RuntimeError" for c in cases)
     if family == "logprob":
         batched = {

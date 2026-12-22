@@ -1061,6 +1061,32 @@ def _canonical(audit, entry, shape, x, w, dy, native, golden, *, missing_rowwise
         )
 
 
+def _record_duplicate_gradients(
+    case: Case, original: Tensor, reordered: Tensor, upstream: Tensor
+) -> None:
+    """Record both measured orders. The arrival-order BF16 fold is only a diagnostic."""
+    baseline = torch.zeros_like(original)
+    for contribution in upstream:
+        baseline[0].add_(contribution)
+    case["baseline_accuracy"] = {
+        "dW": accuracy(original, baseline, "BF16 arrival-order left fold", 0, expected_dtype=BF16)
+    }
+    same = bitwise_equal(original, reordered)
+    observed = [original[0, 0].item(), reordered[0, 0].item()]
+    case["duplicate_id_permutation"] = dict(upstream=upstream[:, 0].tolist(), observed=observed)
+    case["permutation_invariance"] = same
+    case["gating_properties"].append("permutation_invariance")
+    case["model_semantics_match"] = same and case["accuracy_vs_fp64"]["dW"]["within_tolerance"]
+    if not same:
+        _record_gap(
+            case,
+            "permutation_invariance",
+            upstream[:, 0].double().sum().item(),
+            observed.copy(),
+            "Repeat ID 0 and swap the last two upstream gradients.",
+        )
+
+
 def _embedding(audit):
     from rl_engine.backends.cuda.embedding.embedding import SM90EmbeddingOp
     from rl_engine.ops.embedding.canonical_embedding import canonical_embedding
@@ -1096,12 +1122,13 @@ def _embedding(audit):
         status="passed",
     )
     ids = torch.zeros(3, device="cuda", dtype=torch.long)
-    dy = w.new_tensor([256, 1, -256])[:, None].expand(3, H).contiguous()
+    dy = w.new_tensor(reuse_evidence.DUPLICATE_UPSTREAM)[:, None].expand(3, H).contiguous()
     backward = _vjp(op, (ids, w), [1], dy)
     padded = _vjp(
         op, (torch.cat((ids, ids[:1])), w), [1], torch.cat((dy, torch.zeros_like(dy[:1])))
     )
-    expected = torch.zeros_like(w)
+    expected = torch.zeros_like(w, dtype=torch.float64)
+    expected[0] = dy.double().sum(0)
     case = audit.measure(
         name,
         dict(T=3, V=V, H=H),
@@ -1113,31 +1140,13 @@ def _embedding(audit):
         padded,
         outputs=("dW",),
         layout="Append the same ID with zero upstream gradient.",
-        reference="BF16 arrival-order left fold",
+        reference="FP64 sum of three contributions",
         tolerance=0,
     )
-    case["baseline_accuracy"] = case["accuracy_vs_fp64"]
-    fp64 = torch.zeros_like(w, dtype=torch.float64)
-    fp64[0] = dy.double().sum(0)
-    measured = accuracy(
-        backward()[0], fp64, "FP64 sum of three contributions", 0, expected_dtype=BF16
-    )
-    assert measured["max_abs"] == 1 and not measured["within_tolerance"]
-    case["accuracy_vs_fp64"] = {"dW": measured}
+    del expected
     reordered = _vjp(op, (ids, w), [1], dy[[0, 2, 1]])()[0]
-    assert bitwise_equal(reordered[0], torch.ones_like(w[0]))
-    case.update(
-        status="qualified_with_gap",
-        permutation_invariance=False,
-        model_semantics_match=False,
-        gating_properties=[*case["gating_properties"], "permutation_invariance"],
-        gap_details=dict(
-            property="permutation_invariance",
-            expected=1,
-            observed=[0, 1],
-            reproducer="ID 0 repeated; BF16 gradients [256,1,-256] vs [256,-256,1].",
-        ),
-    )
+    _record_duplicate_gradients(case, backward()[0], reordered, dy)
+    del reordered
     _canonical(
         audit,
         canonical_embedding,
@@ -1962,29 +1971,36 @@ def local_smoke() -> Case:
     mask = torch.tensor([[True, True], [True, False]])
     pack = NativePackOp()
     packed, cu = pack(ids, mask)
-    assert cu.tolist() == [0, 2, 3] and torch.equal(pack.unpack(packed, mask), ids)
+    if cu.tolist() != [0, 2, 3] or not torch.equal(pack.unpack(packed, mask), ids):
+        raise RuntimeError("Invalid packed offsets or round trip")
     logits = torch.randn(2, 2, V)
     old = logits.log_softmax(-1).gather(-1, ids[:, :, None]).squeeze(-1)
     ratio, kl = NativeRatioKLOp()(logits, logits, ids, mask, old)
-    torch.testing.assert_close(ratio, torch.ones_like(ratio))
-    assert torch.equal(kl, torch.zeros_like(kl))
+    # The two logits tensors are identical. Keep these checks active under python -O.
+    torch.testing.assert_close(ratio, torch.ones_like(old), atol=0, rtol=0)
+    torch.testing.assert_close(kl, torch.zeros_like(old), atol=0, rtol=0)
     loss, policy, penalty = NativeGRPOLossOp()(
         logits, logits, ids, old, torch.tensor([1.0, -1.0]), mask, samples_per_prompt=2, beta=0.1
     )
     torch.testing.assert_close(loss, loss.new_tensor(-1 / 3))
-    assert torch.equal(loss, policy) and penalty.item() == 0
+    if not torch.equal(loss, policy) or penalty.item() != 0:
+        raise RuntimeError("GRPO loss differs from the policy loss with zero KL")
     values = logits.view(-1, V)
-    keep = sampling_keep_mask(values, top_k=20, top_p=0.95)
-    assert ((keep.sum(-1) > 0) & (keep.sum(-1) <= 20)).all()
+    top_k, top_p = 20, 0.95
+    keep = sampling_keep_mask(values, top_k=top_k, top_p=top_p)
+    counts = keep.sum(-1)
+    if not ((counts > 0) & (counts <= top_k)).all():
+        raise RuntimeError("Invalid number of retained sampling candidates")
     sample = torch.multinomial(values.masked_fill(~keep, -torch.inf).softmax(-1), 1)
-    assert keep.gather(1, sample).all()
+    if not keep.gather(1, sample).all():
+        raise RuntimeError("Sampled a token outside the keep mask")
     return {
         "NativePackOp": cu.tolist(),
-        "NativeRatioKLOp": {"ratio": 1, "KL": 0},
+        "NativeRatioKLOp": {"ratio": ratio[0, 0].item(), "KL": kl[0, 0].item()},
         "NativeGRPOLossOp": loss.item(),
         "sampling_keep_mask + multinomial": {
-            "top_k": 20,
-            "top_p": 0.95,
+            "top_k": top_k,
+            "top_p": top_p,
             "sample": sample.flatten().tolist(),
         },
     }

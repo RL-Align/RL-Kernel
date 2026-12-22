@@ -8,6 +8,7 @@ from typing import Any
 
 STATUSES = ("passed", "qualified_with_gap", "fail_closed_unsupported", "missing_binding")
 Case = dict[str, Any]
+DUPLICATE_UPSTREAM = (256, 1, -256)
 
 
 CaseKey = tuple[str, str, str, str, tuple[tuple[str, Any], ...]]
@@ -402,8 +403,51 @@ def _check_rows(case: Case, required: list[str], dtypes: dict[str, str]) -> bool
     return passed
 
 
+def _check_duplicate_gradients(case: Case) -> bool:
+    """Cross-check the direct embedding fixture, including the original Hopper reports."""
+    same = case["permutation_invariance"]
+    metric = case["accuracy_vs_fp64"]["dW"]
+    matched = same and metric["within_tolerance"]
+    _require(case["model_semantics_match"] is matched, "duplicate ID semantics")
+    target = math.fsum(DUPLICATE_UPSTREAM)
+    details = case["gap_details"] or {}
+    gaps = [details, *details.get("additional_gaps", [])]
+    mismatch = [g for g in gaps if g.get("property") == "permutation_invariance"]
+    _require(len(mismatch) == int(not same), "duplicate ID gap count")
+
+    if "duplicate_id_permutation" in case:
+        probe = case["duplicate_id_permutation"]
+        _require(probe["upstream"] == list(DUPLICATE_UPSTREAM), "duplicate contributions")
+        observed = probe["observed"]
+    else:
+        # Earlier reports only kept the pair in the gap. They cannot substantiate a pass.
+        _require(bool(mismatch), "missing duplicate ID measurements")
+        observed = mismatch[0]["observed"]
+        _require(
+            isinstance(observed, list) and len(observed) == 2 and observed[1] == target,
+            "duplicate ID reordered control",
+        )
+    _require(
+        isinstance(observed, list)
+        and len(observed) == 2
+        and all(type(v) in (int, float) and math.isfinite(v) for v in observed)
+        and abs(observed[0] - target) <= metric["max_abs"],
+        "duplicate ID measurements",
+    )
+    if same:
+        _require(float(observed[0]).hex() == float(observed[1]).hex(), "duplicate ID order")
+    else:
+        _require(
+            mismatch[0]["expected"] == target and mismatch[0]["observed"] == observed,
+            "duplicate ID gap details",
+        )
+    return matched
+
+
 def _check_controls(case: Case, required: list[str]) -> bool:
     passed = True
+    if case["family"] == "embedding" and case["profile"] == "three duplicate token IDs":
+        passed &= _check_duplicate_gradients(case)
     if "single_device_tp_simulation" in required:
         shards = case["single_device_tp_simulation"]
         _require(shards.keys() == {"2", "4", "8"}, "TP sizes")
@@ -444,7 +488,8 @@ def _check_controls(case: Case, required: list[str]) -> bool:
             "logical keys",
         )
         _require(
-            control["upstream"] == [256, 1, -256] and control["observed"] == [1, 1],
+            control["upstream"] == list(DUPLICATE_UPSTREAM)
+            and control["observed"] == [math.fsum(DUPLICATE_UPSTREAM)] * 2,
             "duplicate ID control",
         )
     if "moe_tie_ids" in required:
