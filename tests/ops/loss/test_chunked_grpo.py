@@ -198,3 +198,74 @@ def test_tp():
     finally:
         if world > 1:
             dist.destroy_process_group()
+
+
+@pytest.mark.skipif(DEVICE != "npu", reason="Ascend reduction schedule")
+def test_npu_logp_chunk_tail_bits():
+    torch.manual_seed(17)
+    x, w, b = [torch.randn(*s, device=DEVICE) for s in [(2, 3, 4), (19, 4), (19,)]]
+    z = torch.nn.functional.linear(x, w, b).requires_grad_()
+    ids = torch.tensor([[0, 2, -100], [7, 3, 16]], device=DEVICE)
+    keep = torch.ones_like(z, dtype=torch.bool)
+    keep[..., 1] = False
+    old = torch.full((2, 3), -3.0, device=DEVICE)
+    op = kernel_registry.get_op("chunked_grpo", DEVICE)
+
+    def run(chunk):
+        result = op(
+            z,
+            ids,
+            old,
+            z.new_ones(2),
+            ids >= 0,
+            ref_logp=old,
+            real_vocab=17,
+            vocab_mask=keep,
+            temperature=1.3,
+            chunk_rows=chunk,
+        )
+        return result.logp.detach().cpu().contiguous().view(torch.int32)
+
+    expected = run(1)
+    for chunk in (2, 4, 6):
+        assert torch.equal(expected, run(chunk))
+
+
+@pytest.mark.skipif(DEVICE != "npu", reason="Ascend C sampled statistics")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_sampled_stats_tail_and_mask(dtype):
+    torch.manual_seed(31)
+    op = kernel_registry.get_op("chunked_grpo", DEVICE)
+    x = torch.randn(2, 3, 4097, device=DEVICE, dtype=dtype)
+    x[0, 1] = torch.nan
+    x[..., -2] = -torch.inf
+    x.requires_grad_()
+    ids = torch.tensor([[0, -100, 4096], [3, 7, 4096]], device=DEVICE)
+    mask = ids >= 0
+    old = torch.full((2, 3), -8.0, device=DEVICE)
+    adv = torch.tensor([-0.4, 0.6], device=DEVICE)
+    ref = torch.randn_like(x)
+
+    def run(chunk):
+        out = op(
+            x,
+            ids,
+            old,
+            adv,
+            mask,
+            ref_logits=ref,
+            beta=0.02,
+            entropy_coef=0.1,
+            chunk_rows=chunk,
+        )
+        assert out.backend == "ascend.grpo_stats_ascend"
+        grad = torch.autograd.grad(out.loss, x)[0]
+        assert torch.isfinite(grad).all() and not grad[0, 1].count_nonzero()
+        return out.logp, out.entropy.reshape(1), grad
+
+    first = run(1)
+    for chunk in (4, 6):
+        for left, right in zip(first, run(chunk), strict=True):
+            assert torch.equal(
+                left.detach().cpu().view(torch.uint8), right.detach().cpu().view(torch.uint8)
+            )

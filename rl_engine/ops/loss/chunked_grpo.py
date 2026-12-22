@@ -26,6 +26,8 @@ class ChunkedGRPO:
     device_type = "cpu"
     backend = "pytorch.chunked_grpo"
 
+    _sampled_stats = None
+
     def from_statistics(
         self,
         logp,
@@ -166,12 +168,41 @@ class ChunkedGRPO:
         def region(name):
             return profiler.region(name) if profiler is not None else nullcontext()
 
+        if (
+            self._sampled_stats is not None
+            and kl_kind == "sampled"
+            and vocab_mask is None
+            and v == logits.size(-1)
+            and temperature == 1.0
+        ):
+            with region("sampled_stats"):
+                stats = self._sampled_stats(logits, safe, mask, ref_logits, ref_logp, chunk_rows)
+            if stats is not None:
+                logp, h, stat = stats
+                with region("loss"):
+                    result = self.from_statistics(
+                        logp,
+                        h if entropy_grad else h.detach(),
+                        stat,
+                        old,
+                        advantages,
+                        mask,
+                        kl_kind=kl_kind,
+                        **loss_options,
+                    )
+                return result._replace(backend="ascend.grpo_stats_ascend")
+
         def block(x, target, active, ref, support):
             def normalize(z):
                 z = z[:, :v].float() / temperature
                 if support is not None:
                     z = z.masked_fill(~support[:, :v], -torch.inf)
-                return z.masked_fill(~active[:, None], 0).log_softmax(-1)
+                z = z.masked_fill(~active[:, None], 0)
+                # NPU log_softmax changes its reduction order with the row count.
+                # Keep the reduction shape fixed even for a short final chunk.
+                if z.device.type == "npu" and z.size(0) > 1:
+                    return torch.cat([row.log_softmax(-1) for row in z.split(1)])
+                return z.log_softmax(-1)
 
             with region("logp"):
                 lp = normalize(x)
