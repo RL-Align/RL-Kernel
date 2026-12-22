@@ -452,18 +452,10 @@ def add_lora(module: nn.Module, slices: list[tuple[str, int, int]]) -> None:
         from rl_engine.models.deepseek_v4.lora import lora_apply
 
         y = out[0] if isinstance(out, tuple) else out
-        parts, last = [], 0
-        for target, lo, hi in slices:
-            ad = module.rlk_adapters.get(target)
-            if ad is None:
-                continue
-            parts += [y[:, last:lo], lora_apply(y[:, lo:hi], x, ad)]
-            last = hi
-        if last == 0:
+        result = lora_apply(y, x, module.rlk_adapters, slices=slices)
+        if result is y:
             return out
-        parts.append(y[:, last:])
-        y = torch.cat([p for p in parts if p.shape[1]], dim=1)
-        return (y, *out[1:]) if isinstance(out, tuple) else y
+        return (result, *out[1:]) if isinstance(out, tuple) else result
 
     module.forward = forward
 
