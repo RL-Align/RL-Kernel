@@ -107,6 +107,27 @@ def h3_bits_equal(a, b):
     return torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
 
 
+def h3_require_bit_parity(actual, golden, label):
+    """Raise unless output/dQ/dK/dV match strict-native raw bits; unlike assert, survives -O."""
+    if len(actual) != len(golden):
+        raise RuntimeError(f"{label}: {len(actual)} tensors, strict native has {len(golden)}")
+    names = ("output", "dQ", "dK", "dV")
+    mismatched = [n for n, a, g in zip(names, actual, golden) if not h3_bits_equal(a, g)]
+    if mismatched:
+        raise RuntimeError(f"{label}: raw bits differ from strict native in {mismatched}")
+
+
+def h3_check_free_memory(batch, seq):
+    """Refuse a case whose quadratic FP32 native baseline may not fit in free memory."""
+    # Release blocks cached by earlier cases: the allocator would reuse them, but
+    # cudaMemGetInfo counts them as used, which made the guard order-dependent.
+    torch.cuda.empty_cache()
+    free, _ = torch.cuda.mem_get_info()
+    estimate = batch * 56 * seq * seq * 4 * 3 + batch * seq * 56 * 128 * 2 * 20
+    if estimate > free * 0.75:
+        raise RuntimeError(f"{batch}x{seq}: insufficient free memory for safe paired baseline")
+
+
 class H3StrictNative(torch.autograd.Function):
     """Unoptimized native baseline, compiled with the same strict arithmetic flags."""
 
@@ -200,10 +221,7 @@ def h3_main(argv=None):
     save()
     for batch, seq in shapes:
         # The native baseline materializes quadratic FP32 intermediates.
-        free, _ = torch.cuda.mem_get_info()
-        estimate = batch * 56 * seq * seq * 4 * 3 + batch * seq * 56 * 128 * 2 * 20
-        if estimate > free * 0.75:
-            raise RuntimeError(f"{batch}x{seq}: insufficient free memory for safe paired baseline")
+        h3_check_free_memory(batch, seq)
         torch.manual_seed(42)
         xs = [
             torch.randn(batch, seq, 56, 128, device="cuda", dtype=torch.bfloat16).requires_grad_()
@@ -213,7 +231,7 @@ def h3_main(argv=None):
         golden = h3_value_grad(ops["strict_native"], xs, dy)
         for name, op in ops.items():
             actual = h3_value_grad(op, xs, dy)
-            assert all(h3_bits_equal(a, g) for a, g in zip(actual, golden)), (batch, seq, name)
+            h3_require_bit_parity(actual, golden, f"{batch}x{seq} {name}")
             del actual
         del golden
         for op in ops.values():
