@@ -103,7 +103,7 @@ def _gdn_l2norm_kernel(
 
 
 def check_gate_inputs(a, b, A_log, dt_bias):
-    """Validate gate operands; shared with the recurrent entry point."""
+    """Validate the ``gdn_gates`` operands (the recurrence validates via ``GDNContract``)."""
     if a.ndim != 2 or b.shape != a.shape:
         raise ValueError("a and b must both be [T, HV]")
     if a.dtype not in _LOGIT_DTYPES or b.dtype != a.dtype:
