@@ -14,6 +14,30 @@ from rl_engine.models.longcat_video_avatar.checkpoint_identity import (
 )
 
 
+def test_release_inventory():
+    assert CHECKPOINT["avatar"]["files"].keys() == {
+        *(f"base_model/diffusion_pytorch_model-{i:05}-of-00006.safetensors" for i in range(1, 7)),
+        "base_model/diffusion_pytorch_model.safetensors.index.json",
+        "base_model/config.json",
+        *ADAPTER_PATHS.values(),
+        "scheduler/scheduler_config.json",
+        "whisper-large-v3/config.json",
+        "whisper-large-v3/model.safetensors",
+        "whisper-large-v3/preprocessor_config.json",
+    }
+    assert CHECKPOINT["video"]["files"].keys() == {
+        *(f"text_encoder/model-{i:05}-of-00005.safetensors" for i in range(1, 6)),
+        "text_encoder/model.safetensors.index.json",
+        "text_encoder/config.json",
+        "tokenizer/special_tokens_map.json",
+        "tokenizer/spiece.model",
+        "tokenizer/tokenizer.json",
+        "tokenizer/tokenizer_config.json",
+        "vae/config.json",
+        "vae/diffusion_pytorch_model.safetensors",
+    }
+
+
 def test_release_binds_distinct_adapters_with_the_same_tensor_layout():
     files = CHECKPOINT["avatar"]["files"]
     dmd = files[ADAPTER_PATHS["dmd"]]
