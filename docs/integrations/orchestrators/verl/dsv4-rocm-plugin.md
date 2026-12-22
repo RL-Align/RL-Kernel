@@ -83,7 +83,7 @@ instrumentation, so a performance baseline must use comparable instrumentation.
 
 ## Runtime and launch
 
-Use the immutable sources in [sources.lock.json](../../../../examples/dsv4_rocm/sources.lock.json):
+Use the immutable sources in [sources.lock.json](https://github.com/RL-Align/RL-Kernel/blob/main/examples/dsv4_rocm/sources.lock.json):
 
 | Component | Candidate source/build |
 | --- | --- |

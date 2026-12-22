@@ -13,7 +13,7 @@ CPU contract coverage only; AMD multi-node GPU acceptance is still pending.
 | Actor and rollout PP2 each spanning two hosts | Implemented via native Megatron PP and the pinned vLLM multi-node `mp`/headless path; GPU validation pending |
 | Full model, EP/DP/TP/CP expansion | Not enabled by this change; four layers, PP2/DP1, TP1/EP1/CP1 remain mandatory |
 
-The [measured report](../../examples/operators/dsv4_4l/results/native_grpo_pp2_dp1_20261117/README.md)
+The [measured report](https://github.com/RL-Align/RL-Kernel/blob/main/examples/operators/dsv4_4l/results/native_grpo_pp2_dp1_20261117/README.md)
 is the authority for results and remaining failures. It used one node and four
 MI300X GPUs: actor physical GPUs 4–5 and rollout 6–7, each PP2/DP1 with
 TP1/EP1/CP1. Original layer ownership is 0–2 / 3; execution is eager,
@@ -43,8 +43,8 @@ include the multi-node changes; the historical pin still rejects those layouts.
 The measured RLK execution pin is `478caf1a787f6c9d9d3747a45ad79756b6c2c616`.
 Keep measured results associated with that pin, even when testing a newer branch.
 Record actual imported source paths/SHAs inside every container, not just host checkouts.
-Use [sources.lock](../../examples/operators/dsv4_4l/results/native_grpo_pp2_dp1_20261117/sources.lock)
-and [image.json](../../examples/operators/dsv4_4l/results/native_grpo_pp2_dp1_20261117/image.json)
+Use [sources.lock](https://github.com/RL-Align/RL-Kernel/blob/main/examples/operators/dsv4_4l/results/native_grpo_pp2_dp1_20261117/sources.lock)
+and [image.json](https://github.com/RL-Align/RL-Kernel/blob/main/examples/operators/dsv4_4l/results/native_grpo_pp2_dp1_20261117/image.json)
 for the measured dependency versions and image identity.
 
 The tag `rlk/dsv4-4l-rocm:grpo-stress` is a local measured image, **not a published
@@ -67,7 +67,7 @@ Record GPUs, hostnames, NIC/RDMA devices, container digest and allocated device 
 ## 2. Reproduce the measured single-node baseline
 
 On the original machine, use the recorded
-[reproduce.sh](../../examples/operators/dsv4_4l/results/native_grpo_pp2_dp1_20261117/reproduce.sh).
+[reproduce.sh](https://github.com/RL-Align/RL-Kernel/blob/main/examples/operators/dsv4_4l/results/native_grpo_pp2_dp1_20261117/reproduce.sh).
 It contains machine-specific paths and exact image/device guards.
 
 On another MI300X node with the transferred artifacts, the equivalent launcher is:
