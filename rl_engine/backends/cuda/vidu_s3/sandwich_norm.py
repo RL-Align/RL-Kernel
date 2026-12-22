@@ -57,7 +57,6 @@ from triton.language.extra.cuda import libdevice
 
 from rl_engine.backends.cuda.vidu_s3._segment_fold import KERNEL_ID as FOLD_KERNEL_ID
 from rl_engine.backends.cuda.vidu_s3._segment_fold import segment_sum
-from rl_engine.backends.cuda.vidu_s3.qk_norm_rope import _fold_half
 from rl_engine.ops.autograd.backward_runtime import record_backward
 from rl_engine.reference.vidu_s3 import ops as golden
 
@@ -83,6 +82,13 @@ def order_for(rmsnorm_weight_in_fp32: bool) -> NormOrder:
 
 _STRIP = 128  # 32 threads x 4 lanes: what eager's reduction loads per step
 _ROWS = 16
+
+
+@triton.jit
+def _fold_half(s, ROWS: tl.constexpr, WIDTH: tl.constexpr):
+    """``s[:, j] + s[:, j + WIDTH/2]``: one level of the halving tree."""
+    low, high = tl.split(tl.permute(tl.reshape(s, (ROWS, 2, WIDTH // 2)), (0, 2, 1)))
+    return low + high
 
 
 @triton.jit
