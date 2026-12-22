@@ -36,17 +36,23 @@ def trace():
             index=i,
             adapter="dmd" if i < 4 else "opsd",
             profile_id=profile.identity,
-            prediction=TensorRecord.capture(video - i, "BCTHW"),
-            next_latents=TensorRecord.capture(video + update * (i + 1), "BCTHW"),
+            prediction=TensorRecord.capture(video - i, "BCTHW", role="prediction"),
+            next_latents=TensorRecord.capture(
+                video + update * (i + 1), "BCTHW", role="next_latents"
+            ),
         )
         for i in range(8)
     )
     return AvatarTrace(
         profile=profile,
-        initial_rng_state=TensorRecord.capture(torch.Generator().manual_seed(17).get_state(), "N"),
-        initial_latents=TensorRecord.capture(video, "BCTHW"),
-        image_mask=TensorRecord.capture(torch.tensor([[True, False]]), "BT"),
-        audio_windows=TensorRecord.capture(torch.arange(25).reshape(5, 5), "TW"),
+        initial_rng_state=TensorRecord.capture(
+            torch.Generator().manual_seed(17).get_state(), "N", role="initial_rng_state"
+        ),
+        initial_latents=TensorRecord.capture(video, "BCTHW", role="initial_latents"),
+        image_mask=TensorRecord.capture(torch.tensor([[True, False]]), "BT", role="image_mask"),
+        audio_windows=TensorRecord.capture(
+            torch.arange(25).reshape(5, 5), "TW", role="audio_windows"
+        ),
         steps=steps,
     )
 
@@ -55,8 +61,8 @@ def test_round_trip_preserves_tensor_identity(trace):
     restored = AvatarTrace.from_json(trace.to_json())
     assert restored == trace
     samples = torch.arange(25).reshape(5, 5)
-    assert restored.audio_windows == TensorRecord.capture(samples, "TW")
-    reshaped = TensorRecord.capture(samples.reshape(1, 25), "TW")
+    assert restored.audio_windows == TensorRecord.capture(samples, "TW", role="audio_windows")
+    reshaped = TensorRecord.capture(samples.reshape(1, 25), "TW", role="audio_windows")
     assert restored.audio_windows.sha256 != reshaped.sha256
 
 
@@ -94,7 +100,9 @@ def test_corrupt_tensor_digest(trace):
 def test_strided_singleton_has_the_same_digest_as_dense():
     sample = torch.arange(1, 5, dtype=torch.bfloat16)[::4]
     dense = torch.ones(1, dtype=torch.bfloat16)
-    assert TensorRecord.capture(sample, "N") == TensorRecord.capture(dense, "N")
+    assert TensorRecord.capture(sample, "N", role="sample") == TensorRecord.capture(
+        dense, "N", role="sample"
+    )
 
 
 @pytest.mark.parametrize("field, value", [("code_revision", " "), ("tf32", None)])
@@ -105,15 +113,44 @@ def test_incomplete_profile(trace, field, value):
 
 def test_trace_tensor_roles(trace):
     with pytest.raises(ValueError, match="image_mask"):
-        replace(trace, image_mask=TensorRecord.capture(torch.ones(1, 3, dtype=torch.bool), "BT"))
+        replace(
+            trace,
+            image_mask=TensorRecord.capture(
+                torch.ones(1, 3, dtype=torch.bool), "BT", role="image_mask"
+            ),
+        )
     with pytest.raises(ValueError, match="audio indices"):
-        replace(trace, audio_windows=TensorRecord.capture(torch.arange(10).reshape(2, 5), "TW"))
-    wrong = replace(trace.steps[0], next_latents=trace.image_mask)
-    with pytest.raises(ValueError, match="step 0"):
-        replace(trace, steps=(wrong, *trace.steps[1:]))
+        replace(
+            trace,
+            audio_windows=TensorRecord.capture(
+                torch.arange(10).reshape(2, 5), "TW", role="audio_windows"
+            ),
+        )
+
+
+def test_reject_prediction_in_latent_slot_even_with_matching_shape(trace):
+    step = trace.steps[0]
+    with pytest.raises(ValueError, match="wrong tensor role at step 0"):
+        replace(step, next_latents=step.prediction)
 
 
 def test_prediction_must_cover_the_full_clip(trace):
-    short = TensorRecord.capture(torch.zeros(1, 2, 1, 1, 3), "BCTHW")
+    short = TensorRecord.capture(torch.zeros(1, 2, 1, 1, 3), "BCTHW", role="prediction")
     with pytest.raises(ValueError, match="step 0"):
         replace(trace, steps=(replace(trace.steps[0], prediction=short), *trace.steps[1:]))
+
+
+def test_reject_reordered_steps_within_one_phase(trace):
+    steps = trace.steps
+    with pytest.raises(ValueError, match="expected step 0"):
+        replace(trace, steps=(steps[1], steps[0], *steps[2:]))
+
+
+def test_reject_nonfinite_before_hashing():
+    with pytest.raises(ValueError, match="nonfinite values in prediction"):
+        TensorRecord.capture(torch.tensor([0.0, float("nan")]), "N", role="prediction")
+
+
+def test_first_segment_requires_fp32_latents(trace):
+    with pytest.raises(ValueError, match="FP32 BCTHW"):
+        replace(trace, initial_latents=replace(trace.initial_latents, dtype="torch.bfloat16"))

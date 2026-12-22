@@ -17,6 +17,7 @@ from rl_engine.validation.cross_config.schema import SerializableModel
 
 SCHEMA = "longcat-video-avatar-1.6.ai2v.v1"
 PHASES = ("dmd",) * 4 + ("opsd",) * 4
+INPUTS = ("initial_rng_state", "initial_latents", "image_mask", "audio_windows")
 
 
 @dataclass(frozen=True)
@@ -55,6 +56,7 @@ def _check_digest(value: str) -> None:
 
 @dataclass(frozen=True)
 class TensorRecord(SerializableModel):
+    role: str
     layout: str
     dtype: str
     shape: tuple[int, ...]
@@ -62,6 +64,8 @@ class TensorRecord(SerializableModel):
 
     def __post_init__(self) -> None:
         _check_digest(self.sha256)
+        if not isinstance(self.role, str) or not self.role.strip():
+            raise ValueError("expected a tensor role")
         if len(self.layout) != len(self.shape) or not self.dtype:
             raise ValueError("expected a dtype and one layout axis per dimension")
         if any(type(n) is not int or n < 1 for n in self.shape):
@@ -72,14 +76,17 @@ class TensorRecord(SerializableModel):
         return self.layout, self.dtype, self.shape
 
     @classmethod
-    def capture(cls, tensor: torch.Tensor, layout: str) -> TensorRecord:
+    def capture(cls, tensor: torch.Tensor, layout: str, *, role: str) -> TensorRecord:
         """Hash dtype, axis order, shape and logical values without serializing tensor data."""
+        tensor = tensor.detach().contiguous().cpu()
+        if not torch.isfinite(tensor).all():
+            raise ValueError(f"nonfinite values in {role}")
         dtype, shape = str(tensor.dtype), tuple(tensor.shape)
         digest = hashlib.sha256(json.dumps([layout, dtype, shape]).encode())
         # A contiguous singleton slice can still have a non-unit last stride.
-        values = tensor.detach().contiguous().unsqueeze(-1).view(torch.uint8).cpu()
+        values = tensor.unsqueeze(-1).view(torch.uint8)
         digest.update(memoryview(values.numpy()))
-        return cls(layout, dtype, shape, digest.hexdigest())
+        return cls(role, layout, dtype, shape, digest.hexdigest())
 
 
 @dataclass(frozen=True)
@@ -89,6 +96,10 @@ class TraceStep(SerializableModel):
     profile_id: str
     prediction: TensorRecord
     next_latents: TensorRecord
+
+    def __post_init__(self) -> None:
+        if self.prediction.role != "prediction" or self.next_latents.role != "next_latents":
+            raise ValueError(f"wrong tensor role at step {self.index}")
 
 
 @dataclass(frozen=True)
@@ -105,11 +116,14 @@ class AvatarTrace(SerializableModel):
     def __post_init__(self) -> None:
         if len(self.steps) != len(PHASES):
             raise ValueError("expected eight AI2V steps")
+        for name in INPUTS:
+            if getattr(self, name).role != name:
+                raise ValueError(f"wrong tensor role for {name}")
         if self.initial_rng_state.spec[:2] != ("N", "torch.uint8"):
             raise ValueError("expected a byte vector for initial_rng_state")
         video = self.initial_latents
-        if video.layout != "BCTHW" or video.dtype not in ("torch.float32", "torch.bfloat16"):
-            raise ValueError("expected BCTHW video latents")
+        if video.layout != "BCTHW" or video.dtype != "torch.float32":
+            raise ValueError("expected FP32 BCTHW latents for the first segment")
         batch, _, frames, _, _ = video.shape
         if self.image_mask.spec != ("BT", "torch.bool", (batch, frames)):
             raise ValueError("image_mask must match video batch and time")
@@ -143,7 +157,7 @@ class AvatarTrace(SerializableModel):
         actual_digest = canonical_fingerprint(payload)
         if payload.pop("schema") != SCHEMA:
             raise ValueError("unsupported AI2V trace schema")
-        for name in ("initial_rng_state", "initial_latents", "image_mask", "audio_windows"):
+        for name in INPUTS:
             payload[name] = _record(payload[name])
         steps = tuple(_step(item) for item in payload.pop("steps"))
         trace = cls(profile=CaptureProfile(**payload.pop("profile")), steps=steps, **payload)
