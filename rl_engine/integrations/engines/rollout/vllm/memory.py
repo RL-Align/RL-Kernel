@@ -7,10 +7,18 @@ from functools import wraps
 
 
 def _uses_dsv4_tp_exact(config) -> bool:
-    """Only DeepSeek-V4(.1) rollouts run the exact TP gathers in ``tp_exact``."""
+    """Only DeepSeek-V4(.1) rollouts run the exact TP gathers in ``tp_exact``.
+
+    Matches either the checkpoint architecture (``DeepseekV4ForCausalLM``,
+    ``DeepseekV41ForCausalLM``) or the model type (``deepseek_v4*``), so a DSV4
+    checkpoint keeps the arena that dsv4-rocm validated even if one field is absent.
+    """
     hf_config = getattr(getattr(config, "model_config", None), "hf_config", None)
     architectures = getattr(hf_config, "architectures", None) or ()
-    return any("DeepseekV4" in str(arch) for arch in architectures)
+    model_type = str(getattr(hf_config, "model_type", "") or "")
+    return model_type.startswith("deepseek_v4") or any(
+        "DeepseekV4" in str(arch) for arch in architectures
+    )
 
 
 def prepare_worker_ipc(worker):
