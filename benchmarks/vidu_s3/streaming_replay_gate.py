@@ -196,6 +196,8 @@ def main() -> None:
     for variant in ("avatar-pro", "avatar-mini"):
         for layers in layer_counts:
             cfg = S.tiny_config(variant, layers)
+            if "full" in arms and cfg.is_moe:
+                cfg = replace(cfg, num_experts=32)  # the strict router's minimum
             fixtures.append(
                 (f"{variant}-{layers}L", S.random_fixture(cfg, seed=layers, device=dev))
             )

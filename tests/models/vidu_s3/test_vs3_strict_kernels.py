@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import math
 
 import pytest
@@ -92,6 +93,12 @@ def test_tma_mlp_lora_gradients_match_fp64(kind, rank):
     assert torch.equal(zero, dm.dense_mlp(x, w1, w2, kind=kind, gemm="tma"))
 
 
+def _config(variant):
+    cfg = S.tiny_config(variant)
+    # The strict router takes 32 experts or more.
+    return dataclasses.replace(cfg, num_experts=32) if cfg.is_moe else cfg
+
+
 @pytest.mark.skipif(not fa4_available(), reason="needs FA4 on CUDA")
 @needs_sm90
 @pytest.mark.parametrize("variant", ["avatar-pro", "avatar-mini"])
@@ -99,7 +106,7 @@ def test_full_strict_streaming_equals_replay_and_ignores_packing(variant):
     from rl_engine.models.vidu_s3.joint_attention import BatchPlacement
     from rl_engine.models.vidu_s3.strict_kernels import packed_kernels, strict_kernels
 
-    cfg = S.tiny_config(variant)
+    cfg = _config(variant)
     fx = S.random_fixture(cfg, seed=1, device="cuda")
     inputs = S.random_inputs(
         cfg, chunks=8, seed=2, prompt_changes=(4,), reference_changes=(6,), device="cuda"
@@ -130,7 +137,7 @@ def test_full_strict_streaming_equals_replay_and_ignores_packing(variant):
 def test_full_strict_set_stays_close_to_the_golden(variant):
     from rl_engine.models.vidu_s3.strict_kernels import strict_kernels
 
-    cfg = S.tiny_config(variant)
+    cfg = _config(variant)
     fx = S.random_fixture(cfg, seed=1, device="cuda")
     inputs = S.random_inputs(cfg, chunks=2, seed=2, device="cuda")
     golden = S.rollout(fx, inputs).latents[-1]

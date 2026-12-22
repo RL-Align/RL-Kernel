@@ -224,13 +224,16 @@ class OperatorTimer:
 
     def summary(self, chunks: int) -> dict:
         torch.cuda.synchronize()
-        total: dict[str, float] = collections.defaultdict(float)
-        calls: collections.Counter = collections.Counter()
+        times: dict[str, list[float]] = collections.defaultdict(list)
         for name, start, end in self.events:
-            total[name] += start.elapsed_time(end)
-            calls[name] += 1
-        order = sorted(total, key=lambda n: -total[n])
-        return {n: {"ms": total[n] / chunks, "calls": calls[n] / chunks} for n in order}
+            times[name].append(start.elapsed_time(end))
+        # Trimmed: the slowest tenth of the calls holds one-off host stalls.
+        out = {}
+        for name, ts in times.items():
+            kept = sorted(ts)[: max(1, len(ts) - len(ts) // 10)]
+            calls = len(ts) / chunks
+            out[name] = {"ms": statistics.mean(kept) * calls, "calls": calls, "max_ms": max(ts)}
+        return dict(sorted(out.items(), key=lambda kv: -kv[1]["ms"]))
 
 
 def session(fx, inputs, kernels, arm: str, *, detach: bool = False) -> S._Session:
@@ -337,6 +340,10 @@ def main() -> int:
             caption_tokens=77,
             device=DEV,
         )
+        # Unrecorded pass: compiles every kernel and settles the clocks before the first arm.
+        for arm in a.arms:
+            if arm != "golden":
+                run_arm(fx, inputs, arm, released, first, 1)
         for arm in a.arms:
             entry = {"variant": variant, **run_arm(fx, inputs, arm, released, first, a.chunks)}
             if not a.no_replay and arm != "native":
