@@ -33,6 +33,7 @@ from rl_engine.models.sana_video25.evidence import (
     TensorStore,
     ThresholdRef,
     canonical_bytes,
+    compute_profile_digest,
     load_evidence,
     parse_evidence,
     tensor_digest,
@@ -48,10 +49,10 @@ AUDIO_SHAPE = (1, 6, 4)
 CFG_SCALES = {"video": 3.0, "audio": 7.0}
 CPU_PROFILE = {
     "profile_id": "synthetic-cpu-v1",
-    "profile_digest": "sha256:" + "0" * 64,
     "device": {"kind": "cpu", "name": "synthetic", "count": 1},
     "software": {"torch": "synthetic", "rl_kernel_revision": "synthetic"},
 }
+CPU_PROFILE["profile_digest"] = compute_profile_digest(CPU_PROFILE)
 BASE_WEIGHTS = ArtifactRef(
     id="synthetic-stub-denoiser",
     revision="none",
@@ -367,6 +368,14 @@ def test_negative_missing_profile_fields_rejected(report) -> None:
         lambda raw: _profile(raw)["device"].update(kind="cuda"),
         r"profile\.device\.capability is missing",
     )
+    # Per-run records do not change the profile identity; an edited profile does.
+    runtime = {"runtime": {"device_uuid": "GPU-0", "signable": True}}
+    assert compute_profile_digest({**CPU_PROFILE, **runtime}) == CPU_PROFILE["profile_digest"]
+    _assert_rejected(
+        report,
+        lambda raw: _profile(raw)["software"].update(torch="2.9.0"),
+        r"profile\.profile_digest: corrupted",
+    )
 
 
 def test_negative_manifest_identity_rejected(report) -> None:
@@ -465,6 +474,105 @@ def test_negative_ledger_disagrees_with_manifest(report) -> None:
     )
 
 
+def test_negative_ledger_tensor_flow_rejected(report) -> None:
+    # Each edit is resealed, so only the tensor-flow check can fire.
+    _assert_rejected(
+        report,
+        lambda raw: (
+            _steps(raw)[10].update(latent_before=_steps(raw)[8]["latent_after"]),
+            _reseal_ledger(raw),
+        ),
+        r"ledger\.steps\[10\]\.latent_before\.video: is not latent_after of step 9",
+    )
+    _assert_rejected(
+        report,
+        lambda raw: (
+            _steps(raw)[0].update(latent_before=_steps(raw)[0]["latent_after"]),
+            _reseal_ledger(raw),
+        ),
+        r"ledger\.steps\[0\]\.latent_before\.video: is not manifest inputs\.video_latent_init",
+    )
+    _assert_rejected(
+        report,
+        lambda raw: (
+            _steps(raw)[3]["cond_velocity"].update(
+                video=_steps(raw)[3]["cond_velocity"]["audio"],
+                audio=_steps(raw)[3]["cond_velocity"]["video"],
+            ),
+            _reseal_ledger(raw),
+        ),
+        r"ledger\.steps\[3\]\.cond_velocity\.video: shape \[1, 6, 4\] != video latent shape",
+    )
+
+    def swap_noise(raw: dict) -> None:
+        draws = _steps(raw)[3]["renoise_draws"]
+        draws[0]["noise"], draws[1]["noise"] = draws[1]["noise"], draws[0]["noise"]
+        _reseal_ledger(raw)
+
+    _assert_rejected(
+        report,
+        swap_noise,
+        r"ledger\.steps\[3\]\.renoise_draws\[0\]\.noise: shape \[1, 6, 4\] != video latent",
+    )
+    for name in ("video_latent_init", "audio_latent_init", "text_features"):
+        _assert_rejected(
+            report, lambda raw, name=name: _inputs(raw).pop(name), rf"inputs\.{name} is missing"
+        )
+    _assert_rejected(
+        report,
+        lambda raw: _inputs(raw)["text_mask"].update(shape=[1, 4]),
+        r"inputs\.text_mask: shape \[1, 4\] != text_features shape without its last dim \[1, 3\]",
+    )
+    _assert_rejected(
+        report,
+        lambda raw: _inputs(raw)["text_features"].update(dtype="int64"),
+        r"inputs\.text_features must be floating, got 'int64'",
+    )
+
+
+def _record(shape: tuple[int, ...], dtype: torch.dtype) -> dict:
+    return TensorRecord.from_tensor(torch.zeros(shape, dtype=dtype)).to_dict()
+
+
+def test_ledger_tensor_kinds_keep_one_dtype(report) -> None:
+    # An FP32 velocity next to BF16 latents is valid when every step records it so.
+    raw = json.loads(report.to_json())
+    for entry in _steps(raw):
+        entry["guided_velocity"] = {
+            "video": _record(VIDEO_SHAPE, torch.float32),
+            "audio": _record(AUDIO_SHAPE, torch.float32),
+        }
+    _reseal_ledger(raw)
+    assert parse_evidence(raw).verdict == "pass"
+
+    _assert_rejected(
+        report,
+        lambda raw: (
+            _steps(raw)[7]["guided_velocity"].update(video=_record(VIDEO_SHAPE, torch.float32)),
+            _reseal_ledger(raw),
+        ),
+        r"ledger\.steps\[7\]\.guided_velocity\.video: dtype float32 != bfloat16 of "
+        r"ledger\.steps\[0\]\.guided_velocity\.video",
+    )
+    _assert_rejected(
+        report,
+        lambda raw: (
+            _steps(raw)[29]["latent_after"].update(audio=_record(AUDIO_SHAPE, torch.float32)),
+            _reseal_ledger(raw),
+        ),
+        r"ledger\.steps\[29\]\.latent_after\.audio: dtype float32 != bfloat16 of "
+        r"ledger\.steps\[0\]\.latent_before\.video",
+    )
+    _assert_rejected(
+        report,
+        lambda raw: (
+            _steps(raw)[3]["renoise_draws"][1].update(noise=_record(AUDIO_SHAPE, torch.int32)),
+            _reseal_ledger(raw),
+        ),
+        r"ledger\.steps\[3\]\.renoise_draws\[1\]\.noise: dtype int32 is not floating",
+    )
+
+
 def test_negative_report_verdicts_rejected(report) -> None:
     _assert_rejected(
         report,
@@ -515,6 +623,31 @@ def test_accuracy_pass_needs_threshold_ref(report) -> None:
     ):
         parse_evidence(raw)
 
+    # A threshold reference alone is not a measurement.
+    raw["comparisons"][3]["threshold"] = raw["comparisons"][2]["threshold"]
+    raw["comparisons"][3]["metrics"].update(max_abs=None, rel_l2=None, cosine=None, violations=None)
+    with pytest.raises(
+        EvidenceError,
+        match=r"comparisons\[3\]\.metrics: forward_accuracy needs measured "
+        r"max_abs, rel_l2, cosine, violations to pass",
+    ):
+        parse_evidence(raw)
+    raw["comparisons"][3]["metrics"].update(max_abs=0.0, rel_l2=0.0, cosine=1.0, violations=2)
+    with pytest.raises(EvidenceError, match=r"comparisons\[3\]: verdict: 2 element\(s\) violate"):
+        parse_evidence(raw)
+
+
+def test_negative_empty_comparison_rejected(report) -> None:
+    empty = TensorRecord.from_tensor(torch.empty(0, dtype=torch.bfloat16)).to_dict()
+
+    def compare_empty(raw: dict) -> None:
+        _comparisons(raw)[0].update(lhs=empty, rhs=empty)
+        _comparisons(raw)[0]["metrics"].update(numel=0, finite_lhs=0, finite_rhs=0)
+
+    _assert_rejected(
+        report, compare_empty, r"comparisons\[0\]\.metrics: numel must be an integer >= 1"
+    )
+
 
 def test_negative_replay_must_follow_ledger(report) -> None:
     def rhs_from_other_step(raw: dict) -> None:
@@ -524,7 +657,7 @@ def test_negative_replay_must_follow_ledger(report) -> None:
     _assert_rejected(
         report,
         rhs_from_other_step,
-        r"comparisons\[0\]\.rhs: is not the ledger latent_after of step 0 stream video",
+        r"comparisons\[0\]\.rhs: is not the ledger latent_after\.video of step 0",
     )
     _assert_rejected(
         report,
@@ -534,7 +667,75 @@ def test_negative_replay_must_follow_ledger(report) -> None:
     _assert_rejected(
         report,
         lambda raw: _comparisons(raw).pop(7),
-        r"comparisons: no comparison for \(step, stream\) \[\(3, 'audio'\)\]",
+        r"comparisons: no latent_after comparison for \(step, stream\) \[\(3, 'audio'\)\]",
+    )
+    # A NaN anywhere in the ledger step fails the replay at that step.
+    _assert_rejected(
+        report,
+        lambda raw: (
+            _steps(raw)[5]["guided_velocity"]["video"].update(nan_count=1),
+            _reseal_ledger(raw),
+        ),
+        r"comparisons\[10\]\.verdict: ledger\.steps\[5\]\.guided_velocity\.video records "
+        r"non-finite values",
+    )
+
+
+def _velocity_comparison(raw: dict, step: int, field: str, stream: str) -> dict:
+    entry = json.loads(json.dumps(_comparisons(raw)[2 * step]))
+    tensor = _steps(raw)[step][field][stream]
+    entry.update(stream=stream, tensor=f"{field}.{stream}", lhs=tensor, rhs=tensor)
+    numel = 1
+    for dim in tensor["shape"]:
+        numel *= dim
+    entry["metrics"].update(numel=numel, finite_lhs=numel, finite_rhs=numel)
+    return entry
+
+
+def test_replay_compares_named_ledger_fields(report) -> None:
+    raw = json.loads(report.to_json())
+    extra = [
+        _velocity_comparison(raw, 0, field, stream)
+        for field in ("cond_velocity", "null_velocity", "guided_velocity")
+        for stream in STREAMS
+    ]
+    _comparisons(raw)[2:2] = extra
+    assert parse_evidence(raw).verdict == "pass"
+
+    _assert_rejected(
+        report,
+        lambda raw: _comparisons(raw)[0].update(tensor="cond_velocity.video"),
+        r"comparisons\[0\]\.rhs: is not the ledger cond_velocity\.video of step 0",
+    )
+    _assert_rejected(
+        report,
+        lambda raw: _comparisons(raw)[0].update(tensor="next_latent"),
+        r"comparisons\[0\]\.tensor: 'next_latent' is not '<field>\.video'",
+    )
+    _assert_rejected(
+        report,
+        lambda raw: _comparisons(raw)[0].update(tensor="latent_after.audio"),
+        r"comparisons\[0\]\.tensor: 'latent_after\.audio' is not '<field>\.video'",
+    )
+    # The last update runs no null call, so it has no null velocity to compare.
+    _assert_rejected(
+        report,
+        lambda raw: _comparisons(raw)[-1].update(tensor="null_velocity.audio"),
+        r"comparisons\[59\]\.tensor: step 29 has no null_velocity",
+    )
+
+
+def test_negative_unordered_comparisons_rejected(report) -> None:
+    def fail_steps_reversed(raw: dict) -> None:
+        for index in (2 * 3, 2 * 20):
+            _comparisons(raw)[index].update(verdict="fail")
+        _comparisons(raw).reverse()
+        raw.update(verdict="fail", first_failure=2 * (29 - 20) + 1)
+
+    _assert_rejected(
+        report,
+        fail_steps_reversed,
+        r"comparisons\[2\]\.step: step 28 follows step 29; comparisons must be ordered by step",
     )
 
 

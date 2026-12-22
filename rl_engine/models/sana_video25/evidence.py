@@ -25,6 +25,11 @@ EVIDENCE_SCOPES = ("trajectory", "operator")
 DEVICE_KINDS = ("cpu", "cuda", "rocm")
 SUPPORTED_MERGE_MODES = ("none", "unmerged", "merged")
 TEXT_MASK_INPUT = "text_mask"
+TEXT_FEATURES_INPUT = "text_features"
+INITIAL_LATENT_INPUTS = {stream: f"{stream}_latent_init" for stream in STREAMS}
+TRAJECTORY_INPUTS = (*INITIAL_LATENT_INPUTS.values(), TEXT_FEATURES_INPUT, TEXT_MASK_INPUT)
+# Ledger fields a trajectory_replay comparison may name, as ``<field>.<stream>``.
+REPLAY_TENSOR_FIELDS = ("cond_velocity", "null_velocity", "guided_velocity", "latent_after")
 
 DTYPE_NAMES: dict[torch.dtype, str] = {
     torch.float64: "float64",
@@ -55,6 +60,9 @@ REQUIRED_PROFILE_FIELDS: dict[str, tuple[str, ...]] = {
 }
 REQUIRED_CUDA_DEVICE_FIELDS = ("capability", "sm_count", "driver", "total_memory_mib")
 REQUIRED_CUDA_SOFTWARE_FIELDS = ("cuda_runtime",)
+# ``runtime`` holds per-run records (traces, device UUIDs), so runs with the same device
+# model, software and settings share a profile digest.
+PROFILE_DIGEST_EXCLUDED_KEYS = ("profile_digest", "runtime")
 
 WS1_ROLES = (
     "bf16_candidate",
@@ -658,6 +666,12 @@ def _is_blank(value: Any) -> bool:
     return value is None or (isinstance(value, (str, tuple, Mapping)) and len(value) == 0)
 
 
+def compute_profile_digest(profile: Mapping[str, Any]) -> str:
+    """``sha256:`` digest of the canonical JSON of ``profile`` without digest/runtime keys."""
+    body = {k: v for k, v in profile.items() if k not in PROFILE_DIGEST_EXCLUDED_KEYS}
+    return "sha256:" + _sha256_text(_canonical_json(body))
+
+
 def _check_profile(profile: Mapping[str, Any]) -> None:
     for section, keys in REQUIRED_PROFILE_FIELDS.items():
         node = profile.get(section) if section else profile
@@ -683,6 +697,11 @@ def _check_profile(profile: Mapping[str, Any]) -> None:
             _require(
                 not _is_blank(profile["software"].get(key)), f"profile.software.{key} is missing"
             )
+    expected = compute_profile_digest(profile)
+    _require(
+        digest == expected,
+        f"profile.profile_digest: corrupted, expected {expected}, got {digest}",
+    )
 
 
 @dataclass(frozen=True)
@@ -735,10 +754,21 @@ class EvidenceManifest:
             )
         object.__setattr__(self, "inputs", _freeze_records(self.inputs, TensorRecord, "inputs"))
         if self.evidence_scope == "trajectory":
-            mask = self.inputs.get(TEXT_MASK_INPUT)
-            _require(mask is not None, f"inputs.{TEXT_MASK_INPUT} is missing")
+            for name in TRAJECTORY_INPUTS:
+                _require(name in self.inputs, f"inputs.{name} is missing")
+            mask = self.inputs[TEXT_MASK_INPUT]
             _require(
                 mask.dtype == "bool", f"inputs.{TEXT_MASK_INPUT} must be bool, got {mask.dtype!r}"
+            )
+            features = self.inputs[TEXT_FEATURES_INPUT]
+            _require(
+                features.dtype in FLOATING_DTYPES,
+                f"inputs.{TEXT_FEATURES_INPUT} must be floating, got {features.dtype!r}",
+            )
+            _require(
+                len(features.shape) >= 1 and mask.shape == features.shape[:-1],
+                f"inputs.{TEXT_MASK_INPUT}: shape {list(mask.shape)} != "
+                f"{TEXT_FEATURES_INPUT} shape without its last dim {list(features.shape[:-1])}",
             )
             _require(self.fps is not None, "fps is missing")
             _require_nonempty_str(self.prompt_id, "prompt_id")
@@ -1132,10 +1162,13 @@ class StepLedger:
         return f"{SCHEMA_VERSION}:{self.manifest_digest}"
 
     def validate(self, manifest: EvidenceManifest | None = None) -> None:
-        """Check step order, completeness, draw placement and the digest chain.
+        """Check step order, completeness, draw placement, the digest chain and tensor flow.
 
-        With ``manifest``, also check that the ledger was sealed for it and follows its
-        schedule.
+        Each ``latent_before`` must be the previous ``latent_after``, and velocities and
+        noise must have the shape of their stream's latent. Latents, each velocity and noise
+        keep one floating dtype over all steps and streams. With ``manifest``, also check
+        that the ledger was sealed for it, follows its schedule and starts from its
+        initial latents.
         """
         previous_step = None
         for index, record in enumerate(self.steps):
@@ -1179,8 +1212,56 @@ class StepLedger:
                 f"got {record.step_digest}",
             )
             previous = record.step_digest
+        self._validate_tensor_flow()
         if manifest is not None:
             self._validate_against(manifest)
+
+    def _validate_tensor_flow(self) -> None:
+        # Each kind keeps one floating dtype over all steps and streams; kinds may differ
+        # (upstream feeds a BF16 denoiser velocity into an FP32 latent update).
+        dtypes: dict[str, tuple[str, str]] = {}
+
+        def check_dtype(kind: str, where: str, tensor: TensorRecord) -> None:
+            _require(
+                tensor.dtype in FLOATING_DTYPES, f"{where}: dtype {tensor.dtype} is not floating"
+            )
+            dtype, first = dtypes.setdefault(kind, (tensor.dtype, where))
+            _require(tensor.dtype == dtype, f"{where}: dtype {tensor.dtype} != {dtype} of {first}")
+
+        previous: StepRecord | None = None
+        for record in self.steps:
+            path = f"ledger.steps[{record.step}]"
+            for stream in STREAMS:
+                latent = getattr(record.latent_before, stream)
+                check_dtype("latent", f"{path}.latent_before.{stream}", latent)
+                if previous is not None:
+                    after = getattr(previous.latent_after, stream)
+                    _require(
+                        latent.same_tensor(after),
+                        f"{path}.latent_before.{stream}: is not latent_after of step "
+                        f"{previous.step} ({after.sha256})",
+                    )
+                for name in ("cond_velocity", "null_velocity", "guided_velocity", "latent_after"):
+                    pair = getattr(record, name)
+                    if pair is None:
+                        continue
+                    tensor = getattr(pair, stream)
+                    _require(
+                        tensor.shape == latent.shape,
+                        f"{path}.{name}.{stream}: shape {list(tensor.shape)} != {stream} latent "
+                        f"shape {list(latent.shape)}",
+                    )
+                    kind = "latent" if name == "latent_after" else name
+                    check_dtype(kind, f"{path}.{name}.{stream}", tensor)
+            for index, draw in enumerate(record.renoise_draws):
+                shape = getattr(record.latent_before, draw.stream).shape
+                _require(
+                    draw.noise.shape == shape,
+                    f"{path}.renoise_draws[{index}].noise: shape {list(draw.noise.shape)} != "
+                    f"{draw.stream} latent shape {list(shape)}",
+                )
+                check_dtype("noise", f"{path}.renoise_draws[{index}].noise", draw.noise)
+            previous = record
 
     def _validate_against(self, manifest: EvidenceManifest) -> None:
         _require(
@@ -1198,6 +1279,13 @@ class StepLedger:
             self.num_steps == schedule.num_steps,
             f"ledger.num_steps: {self.num_steps} != manifest {schedule.num_steps}",
         )
+        for stream, name in INITIAL_LATENT_INPUTS.items():
+            initial = manifest.inputs[name]
+            _require(
+                getattr(self.steps[0].latent_before, stream).same_tensor(initial),
+                f"ledger.steps[0].latent_before.{stream}: is not manifest inputs.{name} "
+                f"({initial.sha256})",
+            )
         for record in self.steps:
             path = f"ledger.steps[{record.step}]"
             for stream in STREAMS:
@@ -1289,7 +1377,7 @@ class ComparisonMetrics:
     rel_l2_eps_version: str = REL_L2_EPS_VERSION
 
     def __post_init__(self) -> None:
-        _require_int(self.numel, "numel")
+        _require_int(self.numel, "numel", minimum=1)
         for name in ("max_abs", "rel_l2", "cosine"):
             object.__setattr__(self, name, _optional_float(getattr(self, name), name))
         for name in ("finite_lhs", "finite_rhs"):
@@ -1316,6 +1404,7 @@ class ComparisonMetrics:
             finite_lhs=numel,
             finite_rhs=numel,
             bitwise_equal=True,
+            violations=0,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -1486,7 +1575,11 @@ _COMPARISON_FIELDS = (
 
 @dataclass(frozen=True)
 class EvidenceReport:
-    """Comparisons and verdicts over one manifest and, for trajectories, its step ledger."""
+    """Comparisons and verdicts over one manifest and, for trajectories, its step ledger.
+
+    Comparisons that name a step are ordered by step, so ``first_failure`` (the index of
+    the first failing comparison) is also the earliest failing step.
+    """
 
     schema_version: str
     report_kind: str
@@ -1531,8 +1624,16 @@ class EvidenceReport:
             self.ledger.validate(self.manifest)
         schedule = self.manifest.schedule
         allowed = REPORT_KIND_ROLES[self.report_kind]
+        previous_step = None
         for index, entry in enumerate(self.comparisons):
             path = f"comparisons[{index}]"
+            if entry.step is not None:
+                _require(
+                    previous_step is None or entry.step >= previous_step,
+                    f"{path}.step: step {entry.step} follows step {previous_step}; "
+                    "comparisons must be ordered by step",
+                )
+                previous_step = entry.step
             _require(
                 (entry.lhs_role, entry.rhs_role) in allowed,
                 f"{path}: ({entry.lhs_role}, {entry.rhs_role}) not allowed for "
@@ -1554,6 +1655,17 @@ class EvidenceReport:
                 _require(
                     entry.threshold is not None,
                     f"{path}.threshold: {self.report_kind} needs a threshold reference to pass",
+                )
+                metrics = entry.metrics
+                unmeasured = [
+                    name
+                    for name in ("max_abs", "rel_l2", "cosine", "violations")
+                    if getattr(metrics, name) is None
+                ]
+                _require(
+                    not unmeasured,
+                    f"{path}.metrics: {self.report_kind} needs measured "
+                    f"{', '.join(unmeasured)} to pass",
                 )
         failing = [i for i, entry in enumerate(self.comparisons) if entry.verdict != "pass"]
         if self.verdict == "pass":
@@ -1585,13 +1697,30 @@ class EvidenceReport:
                 entry.step is not None and entry.stream in STREAMS,
                 f"{path}: a trajectory_replay comparison names its step and video/audio stream",
             )
-            expected = getattr(steps[entry.step].latent_after, entry.stream)
+            field, _, stream = entry.tensor.partition(".")
+            _require(
+                field in REPLAY_TENSOR_FIELDS and stream == entry.stream,
+                f"{path}.tensor: {entry.tensor!r} is not '<field>.{entry.stream}' with field "
+                f"in {REPLAY_TENSOR_FIELDS}",
+            )
+            record = steps[entry.step]
+            pair = getattr(record, field)
+            _require(pair is not None, f"{path}.tensor: step {entry.step} has no {field}")
+            expected = getattr(pair, stream)
             _require(
                 entry.rhs.same_tensor(expected),
-                f"{path}.rhs: is not the ledger latent_after of step {entry.step} stream "
-                f"{entry.stream} ({expected.sha256})",
+                f"{path}.rhs: is not the ledger {entry.tensor} of step {entry.step} "
+                f"({expected.sha256})",
             )
-            covered.add((entry.step, entry.stream))
+            if entry.verdict == "pass":
+                for name, tensor in record.tensor_records(f"ledger.steps[{entry.step}]"):
+                    _require(
+                        tensor.finite,
+                        f"{path}.verdict: {name} records non-finite values; "
+                        f"a comparison at step {entry.step} cannot pass",
+                    )
+            if field == "latent_after":
+                covered.add((entry.step, entry.stream))
         gaps = [
             (step, stream)
             for step in range(self.ledger.num_steps)
@@ -1600,7 +1729,7 @@ class EvidenceReport:
         ]
         _require(
             not gaps,
-            f"comparisons: no comparison for (step, stream) "
+            f"comparisons: no latent_after comparison for (step, stream) "
             f"{_listed(gaps[:_MAX_LISTED], len(gaps))}",
         )
 
