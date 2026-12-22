@@ -206,8 +206,8 @@ def test_bf16_grouped_mm_reuse_matches_triton_kernel(name, k, n, out, rows):
 
 @pytest.mark.parametrize("major", [9, 10])
 def test_bf16_forward_and_dx_dispatch_by_arch(monkeypatch, major):
-    """SM100 runs BF16 forward and dX on torch._grouped_mm; SM90 keeps the Triton
-    kernel (faster there, same bits).  FP32 outputs use the Triton kernel on both."""
+    """SM100 runs BF16 forward (above SMALL_ROWS) and dX on torch._grouped_mm; SM90 keeps
+    the Triton kernel (faster there, same bits).  FP32 outputs use it on both."""
     from rl_engine.backends.shared.triton.moe import inkling2_moe as k
 
     monkeypatch.setattr(k, "_arch_major", lambda index: major)
@@ -215,10 +215,40 @@ def test_bf16_forward_and_dx_dispatch_by_arch(monkeypatch, major):
     monkeypatch.setattr(dl, "_grouped_mm_input_grad", lambda g, w: "reuse")
     monkeypatch.setattr(dl, "_triton_forward", lambda x, w, o: "triton")
     monkeypatch.setattr(dl, "_triton_input_grad", lambda g, w, o: "triton")
-    x, w = _make(2304, 3072, 64)
+    x, w = _make(2304, 3072, dl.SMALL_ROWS + 1)
     grad = torch.randn(64, 3072, device=DEV).bfloat16()
     want = "reuse" if major >= 10 else "triton"
     assert dl._forward(x, w, BF16) == want
     assert dl._input_grad(grad, w, BF16) == want
     assert dl._forward(x, w, F32) == "triton"
     assert dl._input_grad(grad.float(), w, F32) == "triton"
+
+
+@pytest.mark.parametrize("name,k,n,out", [*SHAPES, ("q_group", 2304, 6552, BF16)])
+@pytest.mark.parametrize("rows", [1, 17, 64, 200, 512, 513])
+def test_small_tile_gives_the_pinned_bits(name, k, n, out, rows):
+    """A decode-sized forward takes small tiles on SM100 and keeps every bit."""
+    x, w = _make(k, n, rows, seed=31)
+    small = dl._small_tile(x, w)
+    sm100 = torch.cuda.get_device_capability()[0] >= 10
+    assert (small is not None) == (sm100 and rows <= dl.SMALL_ROWS and k % 128 == 0)
+    pinned = dl._triton_forward(x, w, out)
+    got = dl._forward(x, w, out)
+    assert got.dtype == pinned.dtype and torch.equal(got, pinned)
+    # the same rows inside a batch above the limit, and one row alone
+    big = torch.cat([x, _make(k, n, dl.SMALL_ROWS, seed=32)[0]])
+    assert torch.equal(dl._forward(big, w, out)[:rows], got)
+    assert torch.equal(dl._forward(x[rows - 1 :], w, out), got[rows - 1 :])
+
+
+def test_small_tile_in_a_cuda_graph():
+    x, w = _make(2304, 1024, 64, seed=33)
+    x2, _ = _make(2304, 1024, 64, seed=34)
+    want = dl._triton_forward(x2, w, BF16)
+    dl._forward(x, w, BF16)  # compile outside the capture
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = dl._forward(x, w, BF16)
+    x.copy_(x2)
+    graph.replay()
+    assert torch.equal(out, want)

@@ -14,9 +14,12 @@ moe.inkling2_moe``, dense mode).  Backward: ``dX = dY @ W`` is row independent
 ``HiMidLoLinear``); ``dW = dY^T @ X`` reduces rows in fixed chunks summed in
 chunk order, with no atomics.  Graph capturable (no host synchronisation).
 
-Reuse: on SM100, BF16-output forward and input-gradient GEMMs run on
-``torch._grouped_mm`` with one group, which gives the Triton kernel's bits.
-On SM90 they stay on the Triton kernel, which is faster there (same bits).
+Reuse: on SM100, BF16-output forward GEMMs of more than ``SMALL_ROWS`` rows and
+input-gradient GEMMs run on ``torch._grouped_mm`` with one group, which gives
+the Triton kernel's bits.  On SM90 they stay on the Triton kernel, which is
+faster there (same bits).  A smaller batch (decode) runs the Triton kernel with
+small tiles: on SM100 the tile shape does not change bits, and the large tiles
+leave most of the GPU idle there.
 The Triton kernel also stays for FP32 outputs (no FP32 output in
 ``torch._grouped_mm``) and for the weight gradient (its chunk fold is part of
 the strict gradient contract).
@@ -42,6 +45,7 @@ FAST_LINEAR_KERNEL_ID = (
     "rl_engine.triton.inkling2_rowwise_tc_gemm"
     "[bf16-mma,fp32-acc,bm128-bk64,no-split-k;dw=row-chunks-in-order;cast-in-epilogue]"
     "+bf16-fwd-dx[sm100]=torch._grouped_mm[cutlass,no-split-k]"
+    "+fwd-rows<=512[sm100]=bm64-bk128"
 )
 FAST_GEMM_KERNEL_ID = (
     "rl_engine.triton.inkling2_rowwise_tc_gemm"
@@ -80,6 +84,28 @@ def _one_group(m: int, device: torch.device) -> torch.Tensor:
     if table is None or m >= _GROUP_TABLE_ROWS:
         return torch.full((1,), m, dtype=torch.int32, device=device)
     return table[m : m + 1]
+
+
+# Forward GEMMs of a decode-sized batch.  Measured on B200 (64 rows, 128 to 6552 outputs):
+# 6-8 us instead of 10-21 us, every tested tile bitwise equal to the pinned one.
+SMALL_ROWS = 512
+_SMALL_MAX_N = 8192  # wider outputs (the LM head) already have enough tiles
+
+
+def _small_tile(x: torch.Tensor, weight: torch.Tensor) -> _k.GemmTile | None:
+    """The decode tile of ``x @ weight.T``, or None to keep the regular path."""
+    n, k = weight.shape
+    if (
+        not 0 < x.shape[0] <= SMALL_ROWS
+        or n > _SMALL_MAX_N
+        or k % 128
+        or x.dtype != torch.bfloat16
+        or weight.dtype != torch.bfloat16
+        or not weight.is_contiguous()
+        or not _k._is_sm100(x.device)
+    ):
+        return None
+    return _k.GemmTile(rows=64, cols=32 if n <= 256 else 64, k=128, stages=4)
 
 
 def _grouped_mm_supports(a: torch.Tensor, b: torch.Tensor, out_dtype: torch.dtype) -> bool:
@@ -136,6 +162,17 @@ def _tma_ready(t: torch.Tensor) -> torch.Tensor:
 
 
 def _forward(x: torch.Tensor, weight: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
+    tile = _small_tile(x, weight)
+    if tile is not None:
+        return _k.grouped_gemm(
+            _tma_ready(x),
+            weight.unsqueeze(0),
+            None,
+            x.shape[0],
+            out_dtype=out_dtype,
+            tile=tile,
+            _trusted=True,
+        )
     if _use_grouped_mm(x, weight, out_dtype):
         return _grouped_mm_forward(x, weight)
     return _triton_forward(x, weight, out_dtype)

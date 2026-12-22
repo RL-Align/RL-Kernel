@@ -58,7 +58,7 @@ def test_three_gates_fallback_on_cpu():
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32, None])
 @pytest.mark.parametrize("shared_destination", [False, True])
 def test_three_gates_match_single_calls(tokens, dtype, shared_destination):
-    for hidden in (2304, 4096):  # 4096 is the checkpoint's hidden size
+    for hidden in (2304, 4096):  # 2304 is the checkpoint's hidden size
         _check(*_inputs(tokens, hidden, "cuda", dtype, shared_destination))
 
 
