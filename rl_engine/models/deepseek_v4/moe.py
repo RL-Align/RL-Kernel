@@ -95,6 +95,7 @@ class _Exchange:
     recv_splits: list[int] | None
     slot: Tensor | None = None  # static: send-buffer row of each plan row, int64 [rows]
     capacity: int = 0  # static: rows per (source, destination) pair
+    u1_local: Tensor | None = None  # optional routed FC1 hidden rows
 
 
 def _all_to_all(src: Tensor, out_rows: int, out_splits, in_splits, group) -> Tensor:
@@ -118,8 +119,110 @@ def _static_all_to_all(t: Tensor, slot: Tensor, rows: int, group) -> Tensor:
     return out
 
 
+def _wire_fields(rows, u1):
+    fields = (rows.codes, rows.scales, rows.p_s)
+    return fields if u1 is None else (*fields, u1)
+
+
+def _fc1_rank(adapter):
+    return adapter.fc1.rank if adapter is not None and adapter.fc1 is not None else None
+
+
+def validate_packed_adapters(blocks, adapters):
+    """Packed peer packet widths are fixed at EP setup, even without graph reservation."""
+    if not any(block.ep_packed for block in blocks):
+        return
+    if len(blocks) != len(adapters):
+        raise ValueError("packed EP adapter layer count changed")
+    for block, (_, adapter) in zip(blocks, adapters, strict=True):
+        if block.ep_packed and _fc1_rank(adapter) != block.ep_fc1_rank:
+            raise ValueError("packed EP requires the original FC1 presence and rank")
+
+
+def configure_static_ep(blocks, *, packed: bool, limit: int, top_k: int) -> None:
+    """Agree once at load time, including ranks that requested the legacy protocol."""
+    if not blocks or blocks[0].ep_group is None:
+        return
+    import hashlib
+
+    group = blocks[0].ep_group
+    layout = []
+    for block in blocks:
+        layout.append((block.num_experts, block.w1.shape[-1], _fc1_rank(block.lora)))
+    # Fixed-size wire format even when the number of local layers differs.
+    descriptor = repr((packed, limit, top_k, layout)).encode()
+    digest = hashlib.sha256(descriptor).digest()
+    signature = torch.tensor(list(digest), dtype=torch.uint8, device=blocks[0].w1.codes.device)
+    signatures = torch.empty(
+        dist.get_world_size(group), len(digest), dtype=torch.uint8, device=signature.device
+    )
+    dist.all_gather_into_tensor(signatures.flatten(), signature, group=group)
+    if not torch.equal(signatures, signature.expand_as(signatures)):
+        raise ValueError("DSv4 static EP protocol, capacity or layout differs across ranks")
+    for block in blocks:
+        block.ep_fc1_rank = _fc1_rank(block.lora)
+        block.ep_packed = packed
+
+
+def _exchange_packed(rows, counts, slot, capacity, world, group, u1, token):
+    """One fixed byte packet per peer. Keep the counts first, then the row payloads."""
+    local = counts.numel() // world
+    header = 4 * local
+    fields = _wire_fields(rows, u1)
+    sizes = [t.element_size() * (t.shape[1] if t.ndim == 2 else 1) for t in fields]
+    width = sum(sizes)
+    size = (header + capacity * width + 15) // 16 * 16
+    send = rows.codes.new_zeros(world, size)
+    send[:, :header].view(torch.int32).copy_(counts.view(world, local))
+    if rows.codes.is_cuda:
+        from rl_engine.backends.shared.triton.packed_ep import transfer
+
+        transfer(fields, slot, send, capacity, header, pack=True, token=token)
+    elif capacity:
+        if token is not None:
+            fields = _wire_fields(rows, u1.index_select(0, token))
+        parts = [
+            t.contiguous().view(torch.uint8).view(slot.numel(), size)
+            for t, size in zip(fields, sizes, strict=True)
+        ]
+        payload = send[:, header : header + capacity * width].view(world, capacity, width)
+        payload[slot // capacity, slot % capacity] = torch.cat(parts, dim=1)
+    recv = torch.empty_like(send)
+    dist.all_to_all_single(recv, send, group=group)
+    return recv, recv[:, :header].view(torch.int32)
+
+
+def _unpack(packet, perm, capacity, local, rows, u1):
+    fields = _wire_fields(rows, u1)
+    sizes = [t.element_size() * (t.shape[1] if t.ndim == 2 else 1) for t in fields]
+    width = sum(sizes)
+    header = 4 * local
+    if packet.is_cuda:
+        from rl_engine.backends.shared.triton.packed_ep import transfer
+
+        dst = [t.new_empty((perm.numel(), *t.shape[1:])) for t in fields]
+        transfer(dst, perm, packet, capacity, header, pack=False)
+        return dst
+    payload = packet[:, header : header + capacity * width].view(packet.shape[0], capacity, width)
+    ordered = payload[perm // max(1, capacity), perm % max(1, capacity)]
+    result = []
+    for t, part in zip(fields, ordered.split(sizes, dim=1), strict=True):
+        # Copy into aligned storage even for a single row at an odd field offset.
+        dst = t.new_empty((perm.numel(), *t.shape[1:]))
+        dst.view(torch.uint8).view(perm.numel(), part.shape[1]).copy_(part)
+        result.append(dst)
+    return result
+
+
 def ep_dispatch_static(
-    rows: _Rows, plan: RoutePlan, group, capacity: int
+    rows: _Rows,
+    plan: RoutePlan,
+    group,
+    capacity: int,
+    *,
+    packed: bool = False,
+    u1: Tensor | None = None,
+    token: Tensor | None = None,
 ) -> tuple[_Rows, _Exchange]:
     """:func:`ep_dispatch` without a host sync: ``capacity`` rows per (source, destination)
     pair, every rank the same. Returns ``world x capacity`` rows in expert order, the valid
@@ -133,36 +236,77 @@ def ep_dispatch_static(
     if q > capacity:
         raise ValueError(f"{q} rows exceed the static exchange's {capacity} per rank")
     dev = rows.codes.device
-    offs = rows.offsets.long()
-    i = torch.arange(q, device=dev)
-    expert = torch.searchsorted(offs[1:], i, right=True)
-    dest = torch.div(expert, local, rounding_mode="floor")
-    first = offs[torch.arange(world, device=dev) * local]  # first row for each destination
-    slot = dest * capacity + (i - first[dest])
+    decode = (
+        packed
+        and rows.codes.is_cuda
+        and world == 8
+        and local == 32
+        and capacity in (6, 12, 24, 48, 192, 384)
+        and rows.offsets.is_contiguous()
+    )
+    # At 64 tokens per rank (384 slots), keep the tensor send plan for steadier
+    # EP8 tail latency. The receive permutation still uses the integer fast path.
+    if decode and capacity != 384:
+        from rl_engine.backends.shared.triton.packed_ep import decode_slots
+
+        slot = decode_slots(rows.offsets, q, capacity)
+    else:
+        offs = rows.offsets.long()
+        i = torch.arange(q, device=dev)
+        expert = torch.searchsorted(offs[1:], i, right=True)
+        dest = torch.div(expert, local, rounding_mode="floor")
+        first = offs[torch.arange(world, device=dev) * local]  # first row for each destination
+        slot = dest * capacity + (i - first[dest])
     total = world * capacity
     send_counts = (rows.offsets[1:] - rows.offsets[:-1]).contiguous()  # int32 [E]
-    recv_counts = torch.empty_like(send_counts)  # [R * E_local]: source-major
-    dist.all_to_all_single(recv_counts, send_counts, group=group)
-    codes = _static_all_to_all(rows.codes, slot, total, group)
-    scales = _static_all_to_all(rows.scales, slot, total, group)
-    p_s = _static_all_to_all(rows.p_s, slot, total, group)
+    if token is not None and (
+        u1 is None
+        or token.shape != (q,)
+        or token.device != dev
+        or not token.is_contiguous()
+        or token.dtype not in (torch.int32, torch.int64)
+    ):
+        raise ValueError("invalid static EP token mapping")
+    if u1 is not None and not packed:
+        raise ValueError("inline FC1 rows require packed dispatch")
+    if packed:
+        packet, recv_counts = _exchange_packed(
+            rows, send_counts, slot, capacity, world, group, u1, token
+        )
+    else:
+        recv_counts = torch.empty_like(send_counts)  # [R * E_local]: source-major
+        dist.all_to_all_single(recv_counts, send_counts, group=group)
+        codes = _static_all_to_all(rows.codes, slot, total, group)
+        scales = _static_all_to_all(rows.scales, slot, total, group)
+        p_s = _static_all_to_all(rows.p_s, slot, total, group)
 
-    # Arrival row (s, j): source s's j-th row, of local expert e (its rows are expert-sorted).
-    rc = recv_counts.view(world, local).long()
-    upto = rc.cumsum(1)
-    j = torch.arange(capacity, device=dev).expand(world, capacity).contiguous()
-    e = torch.searchsorted(upto, j, right=True)
-    valid = (e < local).flatten()
-    e = e.clamp(max=local - 1)
-    offsets = torch.zeros(local + 1, dtype=torch.int64, device=dev)
-    offsets[1:] = rc.sum(0).cumsum(0)
-    # Expert e's rows, source-major: offsets[e] + rows of e from lower sources + rank in s.
-    base = offsets[:-1].unsqueeze(0) + (rc.cumsum(0) - rc)
-    at = base.gather(1, e) + (j - (upto - rc).gather(1, e))
-    pad = offsets[-1] + (~valid).long().cumsum(0) - 1
-    target = torch.where(valid, at.flatten(), pad)
-    local_perm = torch.empty(total, dtype=torch.int64, device=dev)
-    local_perm.index_copy_(0, target, torch.arange(total, device=dev))
+    if decode:
+        from rl_engine.backends.shared.triton.packed_ep import decode_permutation
+
+        offsets, local_perm = decode_permutation(recv_counts, capacity)
+    else:
+        # Arrival row (s, j): source s's j-th row, of local expert e (its rows are expert-sorted).
+        rc = recv_counts.view(world, local).long()
+        upto = rc.cumsum(1)
+        j = torch.arange(capacity, device=dev).expand(world, capacity).contiguous()
+        e = torch.searchsorted(upto, j, right=True)
+        valid = (e < local).flatten()
+        e = e.clamp(max=local - 1)
+        offsets = torch.zeros(local + 1, dtype=torch.int64, device=dev)
+        offsets[1:] = rc.sum(0).cumsum(0)
+        # Expert e's rows, source-major: offsets[e] + rows of e from lower sources + rank in s.
+        base = offsets[:-1].unsqueeze(0) + (rc.cumsum(0) - rc)
+        at = base.gather(1, e) + (j - (upto - rc).gather(1, e))
+        pad = offsets[-1] + (~valid).long().cumsum(0) - 1
+        target = torch.where(valid, at.flatten(), pad)
+        local_perm = torch.empty(total, dtype=torch.int64, device=dev)
+        local_perm.index_copy_(0, target, torch.arange(total, device=dev))
+    if packed:
+        fields = _unpack(packet, local_perm, capacity, local, rows, u1)
+        out = _Rows(fields[0], fields[1], fields[2], offsets.to(torch.int32))
+        ex = _Exchange(local_perm, None, None, slot, capacity)
+        ex.u1_local = fields[3] if u1 is not None else None
+        return out, ex
     out = _Rows(codes[local_perm], scales[local_perm], p_s[local_perm], offsets.to(torch.int32))
     return out, _Exchange(local_perm, None, None, slot, capacity)
 
@@ -244,6 +388,8 @@ class Dsv4MoE:
     # Forward-only static EP exchange (module docstring): the most tokens any rank of the
     # EP group has in this forward, the same on every rank; None = the dynamic exchange.
     ep_static_tokens: int | None = None
+    ep_packed: bool = False
+    ep_fc1_rank: int | None = None
     _routed: Any = field(default=None, init=False, repr=False)
     _shared: Any = field(default=None, init=False, repr=False)
     _shared_w: Any = field(default=None, init=False, repr=False)
@@ -351,7 +497,9 @@ class Dsv4MoE:
     def _dispatch(self, rows: _Rows, plan: RoutePlan, top_k: int) -> tuple[_Rows, _Exchange]:
         if self.ep_static_tokens is None:
             return ep_dispatch(rows, plan, self.ep_group)
-        return ep_dispatch_static(rows, plan, self.ep_group, self.ep_static_tokens * top_k)
+        return ep_dispatch_static(
+            rows, plan, self.ep_group, self.ep_static_tokens * top_k, packed=self.ep_packed
+        )
 
     def routed_backward(
         self, dy_rows: Tensor, state: tuple[_Rows, _Exchange | None]
@@ -423,11 +571,26 @@ class Dsv4MoE:
         # EP: u1 = BF16(x A1^T) travels with the row; the expert's rank applies B1.
         u1 = None
         if lo.fc1 is not None:
-            u1 = lora_hidden(x, lo.fc1).index_select(0, plan.token)
-        local, ex = self._dispatch(rows, plan, top_k)
+            u1 = lora_hidden(x, lo.fc1)
+        if self.ep_packed and self.ep_static_tokens is not None:
+            local, ex = ep_dispatch_static(
+                rows,
+                plan,
+                self.ep_group,
+                self.ep_static_tokens * top_k,
+                packed=True,
+                u1=u1,
+                token=plan.token if u1 is not None else None,
+            )
+        else:
+            if u1 is not None:
+                u1 = u1.index_select(0, plan.token)
+            local, ex = self._dispatch(rows, plan, top_k)
         z_add = token = None
         if u1 is not None:
-            state["u1_local"] = ep_send(u1, ex, self.ep_group)
+            state["u1_local"] = (
+                ex.u1_local if ex.u1_local is not None else ep_send(u1, ex, self.ep_group)
+            )
             z_add = lora_up(state["u1_local"], lo.fc1)
             token = torch.arange(z_add.shape[0], device=z_add.device)
         y_local, h = self._routed_lora_rows(local, hidden, z_add, token)
