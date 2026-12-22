@@ -44,17 +44,18 @@ def store_delta(base, delta, scale, out):
         return
     m, n = base.shape
     block = 256
-    _store[(m, triton.cdiv(n, block))](
-        base,
-        delta,
-        out,
-        float(scale),
-        base.stride(0),
-        out.stride(0),
-        n,
-        block,
-        enable_fp_fusion=False,
-    )
+    with torch.cuda.device(base.device):
+        _store[(m, triton.cdiv(n, block))](
+            base,
+            delta,
+            out,
+            float(scale),
+            base.stride(0),
+            out.stride(0),
+            n,
+            block,
+            enable_fp_fusion=False,
+        )
 
 
 @triton.jit
@@ -88,17 +89,18 @@ def store_pair(base, d0, scale0, d1, scale1, out):
     if not base.numel():
         return
     block = 256
-    _pair[(base.shape[0], triton.cdiv(n0, block) + triton.cdiv(n1, block))](
-        base,
-        d0,
-        d1,
-        out,
-        float(scale0),
-        float(scale1),
-        base.stride(0),
-        out.stride(0),
-        n0,
-        n1,
-        block,
-        enable_fp_fusion=False,
-    )
+    with torch.cuda.device(base.device):
+        _pair[(base.shape[0], triton.cdiv(n0, block) + triton.cdiv(n1, block))](
+            base,
+            d0,
+            d1,
+            out,
+            float(scale0),
+            float(scale1),
+            base.stride(0),
+            out.stride(0),
+            n0,
+            n1,
+            block,
+            enable_fp_fusion=False,
+        )

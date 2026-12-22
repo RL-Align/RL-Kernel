@@ -42,12 +42,13 @@ def test_paired_writeback(m, n0, n1):
 
 @pytest.mark.parametrize("tokens,rank", [(1, 16), (8, 64), (64, 16), (129, 65)])
 @pytest.mark.parametrize("pair", [True, False])
+@torch.no_grad()
 def test_rollout_projection_bytes(monkeypatch, tokens, rank, pair):
     """Check the input and output of both GEMMs, including the BF16 conversion."""
     from rl_engine.kernels.ops.cuda.matmul.deepgemm import deepgemm_available
     from rl_engine.models.deepseek_v4 import lora
 
-    if not deepgemm_available():
+    if torch.cuda.get_device_capability() != (9, 0) or not deepgemm_available():
         pytest.skip("pinned DeepGEMM required")
     x = torch.randn(tokens, 4096, device="cuda", dtype=torch.bfloat16)
     base = torch.randn(tokens, 1536, device="cuda", dtype=torch.bfloat16)
@@ -67,6 +68,7 @@ def test_rollout_projection_bytes(monkeypatch, tokens, rank, pair):
         return result
 
     monkeypatch.setattr(lora, "_gemm_nt", capture)
+    monkeypatch.delenv("RLK_LORA_FUSED_EPILOGUE", raising=False)
     expected = base.clone()
     for key, lo, hi in slices:
         if key in weights:
@@ -74,7 +76,14 @@ def test_rollout_projection_bytes(monkeypatch, tokens, rank, pair):
     reference = seen.copy()
     seen.clear()
     monkeypatch.setenv("RLK_LORA_FUSED_EPILOGUE", "1")
-    actual = lora.lora_apply(base, x, prepared, slices=slices)
+    from unittest.mock import patch
+
+    from rl_engine.backends.shared.triton.gemm import dsv4_lora_store as stores
+
+    name = "store_pair" if pair else "store_delta"
+    with patch.object(stores, name, wraps=getattr(stores, name)) as write:
+        actual = lora.lora_apply(base, x, prepared, slices=slices)
+    write.assert_called_once()
     assert len(reference) == 4 * len(weights)
     for a, b in zip([*reference, expected], [*seen, actual], strict=True):
         assert a.dtype == b.dtype and a.shape == b.shape
@@ -113,3 +122,32 @@ def test_writeback_large_strided_base_and_destination(paired):
     assert torch.equal(base.contiguous().view(torch.uint8), base_before.view(torch.uint8))
     assert torch.all(backing[:, width] == 17)
     assert torch.all(backing[:, 2 * width + 1 :] == 19)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two GPUs")
+def test_store_uses_operand_device(monkeypatch):
+    from rl_engine.backends.shared.triton.gemm import dsv4_lora_store as stores
+
+    current = torch.cuda.current_device()
+    other = 1 if current == 0 else 0
+    base = torch.ones(3, 12, dtype=torch.bfloat16, device=f"cuda:{other}")
+    delta = torch.ones_like(base, dtype=torch.float32)
+    out = torch.empty_like(base)
+
+    class CheckedLaunch:
+        def __init__(self, kernel):
+            self.kernel = kernel
+
+        def __getitem__(self, grid):
+            assert torch.cuda.current_device() == other
+            return self.kernel[grid]
+
+    for name in ("_store", "_pair"):
+        monkeypatch.setattr(stores, name, CheckedLaunch(getattr(stores, name)))
+    stores.store_delta(base, delta, 2.0, out)
+    assert torch.cuda.current_device() == current
+    assert torch.all(out == 3)
+    d = delta[:, :6].contiguous()
+    stores.store_pair(base, d, 1.0, d, -1.0, out)
+    assert torch.cuda.current_device() == current
+    assert torch.all(out[:, :6] == 2) and torch.all(out[:, 6:] == 0)

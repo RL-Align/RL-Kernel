@@ -130,3 +130,33 @@ def test_dispatch_rejects_mismatched_adapter_forms():
         lora.lora_apply(x, x, {"q": ad})
     with pytest.raises(TypeError, match="mapping"):
         lora.lora_apply(x, x, ad, slices=[("q", 0, 4)])
+
+
+@pytest.mark.cuda_only
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
+def test_portable_projection_large_output_offsets():
+    from rl_engine.backends.shared.triton.gemm.det_gemm import _det_gemm_fp32_kernel
+
+    # Touch only three rows while exercising a store beyond INT32_MAX.
+    if torch.cuda.mem_get_info()[0] < 10 * 2**30:
+        pytest.skip("requires 10 GiB free for the strided FP32 output")
+    a = torch.ones(3, 65, dtype=torch.bfloat16, device="cuda")
+    b = torch.ones(65, 7, dtype=torch.bfloat16, device="cuda")
+    out = torch.empty_strided((3, 7), (2**30 + 32, 1), dtype=torch.float32, device="cuda")
+    out.fill_(-1)
+    _det_gemm_fp32_kernel[(1, 1)](
+        a,
+        b,
+        out,
+        3,
+        7,
+        65,
+        *a.stride(),
+        *b.stride(),
+        *out.stride(),
+        BLOCK_M=64,
+        BLOCK_N=64,
+        BLOCK_K=32,
+        PROMOTE_INPUTS=True,
+    )
+    assert torch.all(out == 65)
