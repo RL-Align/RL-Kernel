@@ -20,10 +20,10 @@ def _provenance_records(value: object) -> Iterator[Mapping[object, object]]:
             yield from _provenance_records(child)
 
 
-def resolve_observed_backend(
+def resolve_backend_evidence(
     provenance: object, backend_id: str | None, framework: str | None, module: str
-) -> str | None:
-    """Resolve an unambiguous backend, excluding generated route labels."""
+) -> tuple[str | None, bool]:
+    """Return the observed backend and whether the provenance conflicts."""
     ignored = {"", f"{framework}.production.{module}", f"rlkernel.{module}.unidentified"}
     candidates = set()
     for record in _provenance_records(provenance):
@@ -32,8 +32,10 @@ def resolve_observed_backend(
             candidates.add(backend.strip())
     candidates -= ignored
     if not candidates:
-        return None if backend_id in ignored else backend_id
-    return candidates.pop() if len(candidates) == 1 else None
+        return (None if backend_id in ignored else backend_id), False
+    if len(candidates) > 1:
+        return None, True
+    return candidates.pop(), False
 
 
 def resolve_observed_phase(target: str | None, *records: object) -> str | None:

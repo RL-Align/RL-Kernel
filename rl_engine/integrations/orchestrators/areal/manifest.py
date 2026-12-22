@@ -10,10 +10,11 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
 
+from rl_engine.integrations.common.layout import CANONICAL_TP_ENV, CANONICAL_VOCAB_ENV
 from rl_engine.runtime.plan import Implementation
 from rl_engine.runtime.provenance.dispatch import (
     fallback_reasons,
-    resolve_observed_backend,
+    resolve_backend_evidence,
     resolve_observed_phase,
 )
 
@@ -26,9 +27,26 @@ def _requested_operators(cases: Mapping[str, Any], target: str | None) -> set[st
     }
 
 
+def _plan_cases(plan: Any) -> Mapping[str, Any]:
+    cases = plan.get("cases") if isinstance(plan, Mapping) else None
+    if (
+        not isinstance(cases, Mapping)
+        or not cases
+        or not all(isinstance(case, Mapping) for case in cases.values())
+    ):
+        raise ValueError("expected a non-empty plan.cases mapping of operator records")
+    return cases
+
+
 def _worker_dispatch(
-    source: str, readback: Mapping[str, Any], cases: Mapping[str, Any]
+    source: str, readback: Mapping[str, Any], plan: Mapping[str, Any]
 ) -> dict[str, Any]:
+    cases = plan["cases"]
+    canonical_layout = readback.get("canonical_layout")
+    if canonical_layout is not None and not isinstance(canonical_layout, Mapping):
+        raise ValueError(f"{source}: invalid canonical_layout")
+    worker_plan = readback.get("plan")
+    worker_cases = _plan_cases(worker_plan) if worker_plan is not None else {}
     target = readback.get("target")
     framework = readback.get("framework")
     operators = readback.get("operators", {})
@@ -45,7 +63,12 @@ def _worker_dispatch(
         if readback.get("first_call") is True:
             operators["rope"] = {"backend_id": readback.get("backend_id"), "call_count": 1}
 
+    if target not in ("training", "rollout"):
+        raise ValueError(f"{source}: missing or invalid worker target")
+    if not isinstance(operators, Mapping) or not isinstance(hooks, Mapping):
+        raise ValueError(f"{source}: expected operator and hook mappings")
     expected = set() if rope_readback else _requested_operators(cases, target)
+    expected.update(_requested_operators(worker_cases, target))
     fallbacks = dict.fromkeys(
         (entry["module"], entry.get("reason"))
         for key in ("fallbacks", "observed_fallbacks")
@@ -53,19 +76,29 @@ def _worker_dispatch(
     )
     executed = {}
     for name, record in sorted(operators.items()):
-        if record.get("call_count", 0) <= 0:
+        count = record.get("call_count", 0) if isinstance(record, Mapping) else None
+        if type(count) is not int or count < 0:
+            raise ValueError(f"{source}: invalid call_count for {name}")
+        if count == 0:
             continue
         provenance = record.get("provenance")
         execution = dict(record)
         recorded_backend = execution.pop("observed_backend", record.get("backend_id"))
+        # Older snapshots may contain only the latest execution, or a history
+        # without an explicit marker for conflicting backend evidence.
+        backend, ambiguous = resolve_backend_evidence(provenance, recorded_backend, framework, name)
+        execution["has_ambiguous_execution"] = ambiguous or execution.get(
+            "has_ambiguous_execution", False
+        )
         if "observed_backends" not in execution:
-            # Legacy workers only recorded their latest execution.
-            backend = resolve_observed_backend(provenance, recorded_backend, framework, name)
             phase = resolve_observed_phase(target, execution, provenance)
             execution["observed_backends"] = (
                 [{"backend": backend, "phase": phase}] if backend else []
             )
         execution["requested_implementation"] = cases.get(name, {}).get(f"{target}_implementation")
+        execution["worker_requested_implementation"] = worker_cases.get(name, {}).get(
+            f"{target}_implementation"
+        )
         executed[name] = execution
         if "observed_fallbacks" not in readback:
             for reason in fallback_reasons(provenance):
@@ -76,7 +109,9 @@ def _worker_dispatch(
         "source": source,
         "framework": framework,
         "target": target,
-        "worker_plan": readback.get("plan"),
+        "worker_plan": worker_plan,
+        "plan_matches_metadata": worker_plan == plan if worker_plan is not None else None,
+        "canonical_layout": canonical_layout,
         "installed_hooks": dict(hooks),
         "operators": executed,
         "missing_hooks": sorted(expected - hooks.keys()),
@@ -87,6 +122,26 @@ def _worker_dispatch(
             if reason or module not in named_fallbacks
         ],
     }
+
+
+def _canonical_layout_matches(
+    workers: Sequence[Mapping[str, Any]], layout: Mapping[str, Any]
+) -> bool | None:
+    """Compare reduction trees, independently of each target's physical TP."""
+    recorded = [w["canonical_layout"] for w in workers if w["framework"] != "cuda-rope"]
+    if not recorded:
+        return None
+    if any(value != recorded[0] for value in recorded):
+        return False
+    actual = recorded[0]
+    if layout.get("canonical_layout") is not None:
+        return actual == layout["canonical_layout"]
+    fields = ((CANONICAL_TP_ENV, "canonical_tp"), (CANONICAL_VOCAB_ENV, "canonical_vocab_size"))
+    for env, field in fields:
+        expected = layout.get(env, layout.get(field))
+        if expected is not None and (not actual or actual.get(env) != str(expected)):
+            return False
+    return True if actual else None
 
 
 def build_run_manifest(
@@ -100,18 +155,20 @@ def build_run_manifest(
     configuration = dict(configuration)
     if configuration.get("overrides"):
         configuration["validated"] = False
-    cases = configuration["integration_plan"].get("cases", {})
+    plan = configuration["integration_plan"]
+    cases = _plan_cases(plan)
     workers = [
-        _worker_dispatch(source, record, cases) for source, record in sorted(readbacks.items())
+        _worker_dispatch(source, record, plan) for source, record in sorted(readbacks.items())
     ]
     observed: dict[str, set[str]] = {"training": set(), "rollout": set()}
+    requested = {target: _requested_operators(cases, target) for target in observed}
     for worker in workers:
         target = worker["target"]
-        if target in observed:
-            observed[target].update(worker["operators"])
+        observed[target].update(worker["operators"])
+        if worker["worker_plan"] is not None:
+            requested[target].update(_requested_operators(worker["worker_plan"]["cases"], target))
     missing_execution_by_target = {
-        target: sorted(_requested_operators(cases, target) - operators)
-        for target, operators in observed.items()
+        target: sorted(requested[target] - operators) for target, operators in observed.items()
     }
     return {
         "schema_version": 1,
@@ -120,6 +177,7 @@ def build_run_manifest(
         "layout": dict(layout),
         "dispatch": {
             "workers": workers,
+            "canonical_layout_consistent": _canonical_layout_matches(workers, layout),
             "missing_targets": sorted(
                 target for target, operators in observed.items() if not operators
             ),
@@ -157,7 +215,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Write an AReaL run manifest from worker readbacks."
     )
-    parser.add_argument("run_dir", type=Path, help="run directory containing readback/*.json")
+    parser.add_argument(
+        "run_dir", type=Path, help="run directory with readback/ or launch/readback/"
+    )
     parser.add_argument(
         "--metadata",
         type=Path,
@@ -172,10 +232,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         for key in ("configuration", "versions", "layout"):
             if not isinstance(metadata.get(key), dict):
                 raise ValueError(f"{args.metadata}: expected an object for {key!r}")
-        readbacks = {
-            path.name: _read_json_object(path)
-            for path in (args.run_dir / "readback").glob("*.json")
-        }
+        direct = sorted((args.run_dir / "readback").glob("*.json"))
+        outcome = sorted((args.run_dir / "launch" / "readback").glob("*.json"))
+        if direct and outcome:
+            raise ValueError("found readbacks in both readback/ and launch/readback/")
+        if not direct and not outcome:
+            raise ValueError("no readbacks found in readback/ or launch/readback/")
+        readbacks = {path.name: _read_json_object(path) for path in direct or outcome}
         manifest = build_run_manifest(
             configuration=metadata["configuration"],
             versions=metadata["versions"],

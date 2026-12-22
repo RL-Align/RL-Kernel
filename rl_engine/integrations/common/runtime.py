@@ -25,7 +25,7 @@ from rl_engine.integrations.common.readiness import deterministic_projection_ver
 from rl_engine.runtime.plan import Implementation, IntegrationPlan
 from rl_engine.runtime.provenance.dispatch import (
     fallback_reasons,
-    resolve_observed_backend,
+    resolve_backend_evidence,
     resolve_observed_phase,
 )
 
@@ -69,6 +69,7 @@ class FrameworkOperatorIntegration:
         self._profile_counts: Counter[str] = Counter()
         self._readbacks: dict[str, OperatorReadback] = {}
         self._observed_backends: dict[str, dict[tuple[str, str | None], None]] = defaultdict(dict)
+        self._ambiguous_modules: set[str] = set()
         self._installed_hooks: dict[str, str] = {}
         self._fallbacks: list[dict[str, str]] = []
         self._observed_fallbacks: dict[tuple[str, str | None], None] = {}
@@ -156,8 +157,16 @@ class FrameworkOperatorIntegration:
         if normalized not in self.plan.cases:
             raise ValueError(f"unknown integration module {module!r}")
         with self._lock:
-            self._fallbacks.append({"module": normalized, "reason": str(reason)})
-        self._persist_readback()
+            added = self._add_fallback(normalized, str(reason))
+        if added:
+            self._persist_readback()
+
+    def _add_fallback(self, module: str, reason: str) -> bool:
+        entry = {"module": module, "reason": reason}
+        if entry in self._fallbacks:
+            return False
+        self._fallbacks.append(entry)
+        return True
 
     def execute(
         self,
@@ -253,22 +262,24 @@ class FrameworkOperatorIntegration:
             provenance = dict(raw_provenance) if isinstance(raw_provenance, Mapping) else {}
         else:
             provenance = dict(execution_provenance)
-        observed_backend = resolve_observed_backend(
+        observed_backend, ambiguous = resolve_backend_evidence(
             provenance, backend_id, self.framework, normalized
         )
         phase = resolve_observed_phase(self.target, provenance)
         reasons = fallback_reasons(provenance)
+        actual_backend = observed_backend or backend_id
+        strict = implementation is Implementation.RL_KERNEL
         should_report = False
-        route_changed = False
-        route_fingerprint = (
-            implementation.value,
-            backend_id,
-            observed_backend,
-            phase,
-            reasons,
-            _runtime_platform(provenance),
-            deterministic_projection_verified(provenance),
-        )
+        # Repeated phase switches add no evidence, but a change in strict
+        # readiness must still reach disk even on an already observed route.
+        route_fingerprint: tuple[Any, ...] = ()
+        if strict:
+            route_fingerprint = (
+                backend_id,
+                _runtime_platform(provenance),
+                deterministic_projection_verified(provenance),
+                _contains_triton(provenance),
+            )
         with self._lock:
             self._counts[normalized] += call_count
             case = self.plan.cases[normalized]
@@ -284,19 +295,28 @@ class FrameworkOperatorIntegration:
                 provenance=provenance,
                 observed_backend=observed_backend,
             )
-            if observed_backend:
-                self._observed_backends[normalized][observed_backend, phase] = None
+            route_changed = self._persisted_route_fingerprints.get(normalized) != route_fingerprint
+            self._persisted_route_fingerprints[normalized] = route_fingerprint
+            history = self._observed_backends[normalized]
+            if observed_backend and (observed_backend, phase) not in history:
+                history[observed_backend, phase] = None
+                route_changed = True
+            if ambiguous and normalized not in self._ambiguous_modules:
+                self._ambiguous_modules.add(normalized)
+                route_changed = True
             for reason in reasons:
-                self._observed_fallbacks.setdefault((normalized, reason), None)
+                if (normalized, reason) not in self._observed_fallbacks:
+                    self._observed_fallbacks[normalized, reason] = None
+                    route_changed = True
+            if strict and reasons:
+                # Publish the strict failure in the same snapshot as its evidence.
+                reason = f"operator provenance selected {actual_backend}"
+                route_changed |= self._add_fallback(normalized, reason)
             if normalized not in self._reported_routes:
                 self._reported_routes.add(normalized)
                 should_report = _route_report_enabled()
-            if self._persisted_route_fingerprints.get(normalized) != route_fingerprint:
-                self._persisted_route_fingerprints[normalized] = route_fingerprint
-                route_changed = True
         if route_changed:
             self._persist_readback()
-        actual_backend = observed_backend or backend_id
         if should_report:
             print(
                 "[RL-Kernel][route] "
@@ -305,8 +325,7 @@ class FrameworkOperatorIntegration:
                 f"fallback={str(bool(reasons)).lower()}",
                 flush=True,
             )
-        if implementation is Implementation.RL_KERNEL and reasons:
-            self.record_fallback(normalized, f"operator provenance selected {actual_backend}")
+        if strict and reasons:
             raise RuntimeError(
                 f"{self.framework} {normalized} strict RL-Kernel route reported fallback"
             )
@@ -336,6 +355,7 @@ class FrameworkOperatorIntegration:
 
     def _live_operator_readback(self, module: str, readback: OperatorReadback) -> dict[str, Any]:
         payload = readback.to_dict()
+        payload["has_ambiguous_execution"] = module in self._ambiguous_modules
         payload["observed_backends"] = [
             {"backend": backend, "phase": phase}
             for backend, phase in self._observed_backends[module]
