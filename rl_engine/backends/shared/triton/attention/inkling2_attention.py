@@ -26,6 +26,9 @@ heads of one KV head share a tile: row r holds position ``block_start + r // 4``
 head ``r % 4`` (group 3 padded to 4), a runtime row mapping in the same compiled kernel.
 The row's slot and neighbours change, its inputs, key tiles and operations do not; MMA
 rows are independent, and the tests check packed == unpacked == training bitwise.
+A decode step on SM100 also uses 16-row tiles instead of 64 (``DECODE_ROW_TILE``): the key
+tiles still come from the 64-aligned position block and the keys are summed in the order of
+the 64-row tile, so the bits stay the same; the tests check that too.
 Which code path a (block, key tile) pair takes is also a function of the block start
 only: on local layers the tiles strictly inside every row's window and before the
 diagonal run without masks (bias still added), on full layers the tiles whose keys are
@@ -69,7 +72,7 @@ BWD_BLOCK_N = 64
 # are measured on H100 (Miles image, Triton 3.8): the forward keeps (4, 2); dq and dk/dv
 # are fastest with 4 warps / 2 stages (dq -29 %, dk/dv -14 % against the SM100 values).
 LAUNCH_CONFIGS = {
-    10: {"fwd": (4, 2), "dq": (8, 3), "dkv": (4, 1)},
+    10: {"fwd": (4, 2), "fwd_small": (4, 3), "dq": (8, 3), "dkv": (4, 1)},
     9: {"fwd": (4, 2), "dq": (4, 2), "dkv": (4, 2)},
 }
 _DEFAULT_ARCH = 10
@@ -77,6 +80,15 @@ _DEFAULT_ARCH = 10
 # auto GQA packing when sequences average at most this many query tokens (decode, verify)
 PACK_GQA_MAX_TOKENS_PER_SEQ = 16
 _LOG2E = 1.4426950408889634
+
+# A decode step has one query position per sequence: 3 used rows in a 64-row tile. On SM100
+# the packed paged forward then takes 16-row tiles (B200, 64 sequences: 146 -> 84 us on local
+# layers, 389 -> 205 us on full layers). Its key sum repeats the order of the 64-row tile,
+# read from the kernel Triton 3.8 compiles; another release may order that sum differently,
+# so any other one keeps the 64-row tile. (16 rows with 2 warps do not give the same bits.)
+DECODE_ROW_TILE = 16
+DECODE_MAX_TOKENS = 512
+DECODE_TILE_TRITON = "3.8."
 
 
 @triton.jit
@@ -168,6 +180,30 @@ def _scores(
     s = tl.where(has_bias, s + bias, s)
     s2 = tl.where(keep, s * 1.4426950408889634, float("-inf"))
     return s2, keep, has_bias, dist
+
+
+@triton.jit
+def _pair_tree(x, M: tl.constexpr, N: tl.constexpr):
+    """Adjacent-pair tree over axis 1 of [M, N], N a power of two; every step adds two values."""
+    LOG: tl.constexpr = N.bit_length() - 1
+    y = x
+    for i in tl.static_range(LOG):
+        y = tl.sum(tl.reshape(y, [M, N >> (i + 1), 2]), axis=2)
+    return tl.reshape(y, [M])
+
+
+@triton.jit
+def _sum_keys(p, ROWS: tl.constexpr):
+    """``tl.sum(p, 1)`` of a [ROWS, 64] tile in the order of the [64, 64] tile.
+
+    ``tl.sum`` follows the register layout, and that depends on the tile. In the compiled
+    [64, 64] tile a thread holds 32 consecutive keys: the even and the odd keys are each
+    summed by an adjacent-pair tree, then even + odd, then the two halves of the tile.
+    That order belongs to the Triton release, see ``DECODE_TILE_TRITON``.
+    """
+    x = tl.permute(tl.reshape(p, [ROWS, 2, 16, 2]), (0, 1, 3, 2))
+    x = _pair_tree(tl.reshape(x, [ROWS * 4, 16]), ROWS * 4, 16)  # [row, half, parity]
+    return _pair_tree(tl.reshape(x, [ROWS, 4]), ROWS, 4)
 
 
 @triton.jit
@@ -288,7 +324,12 @@ def _fwd_tile(
     m_use = tl.where(m_new == float("-inf"), 0.0, m_new)
     alpha = tl.where(m_new == m_i, 1.0, tl.math.exp2(m_i - m_use))
     p = tl.math.exp2(s2 - m_use[:, None])
-    l_i = l_i * alpha + tl.sum(p, 1)
+    ROWS: tl.constexpr = q.shape[0]
+    if ROWS == 64:
+        mass = tl.sum(p, 1)
+    else:
+        mass = _sum_keys(p, ROWS)
+    l_i = l_i * alpha + mass
     acc = acc * alpha[:, None]
     acc = tl.dot(p.to(v.dtype), v, acc)
     return acc, l_i, m_new, pg_next
@@ -361,6 +402,7 @@ def _ink2_attn_fwd_kernel(
     USE_TMA: tl.constexpr,
     FUSED_REL: tl.constexpr,
     NCH: tl.constexpr,
+    ROWS: tl.constexpr,
 ):
     # heaviest blocks first: later query blocks see more key tiles (full layers)
     bid = tl.num_programs(0) - 1 - tl.program_id(0)
@@ -378,12 +420,14 @@ def _ink2_attn_fwd_kernel(
     # head.  GQA-packed: row_group = next_pow2(GROUP), heads_per_prog = GROUP, so the query
     # heads of one KV head share the K/V tiles.  Both are runtime values (one compiled
     # kernel), and the key tiles of a row still come from its 64-aligned position block.
-    tok_per_blk = BLOCK_M // row_group
+    # The tile holds ROWS rows (BLOCK_M, or fewer for decode); the key tiles below always
+    # come from the BLOCK_M-aligned position block, whatever ROWS is.
+    tok_per_blk = ROWS // row_group
     blk_start = (q_pos // tok_per_blk + (bid - tl.load(CU_BLK + seq))) * tok_per_blk
     if blk_start >= kv_len:
         return
     m_start = (blk_start // BLOCK_M) * BLOCK_M
-    r = tl.arange(0, BLOCK_M)
+    r = tl.arange(0, ROWS)
     g = r % row_group
     offs_m = blk_start + r // row_group
     h = hb * heads_per_prog + tl.minimum(g, heads_per_prog - 1)
@@ -399,9 +443,9 @@ def _ink2_attn_fwd_kernel(
         other=0.0,
     )
 
-    m_i = tl.full([BLOCK_M], float("-inf"), tl.float32)
-    l_i = tl.zeros([BLOCK_M], tl.float32)
-    acc = tl.zeros([BLOCK_M, HEAD_DIM], tl.float32)
+    m_i = tl.full([ROWS], float("-inf"), tl.float32)
+    l_i = tl.zeros([ROWS], tl.float32)
+    acc = tl.zeros([ROWS, HEAD_DIM], tl.float32)
 
     # Key tiles in ascending order.  When the bias extent can end inside the visible
     # range (full layers), tiles whose keys are all visible and all at distance >= extent
@@ -1381,6 +1425,7 @@ class AttentionMeta:
     row_group: int
     heads_per_prog: int
     cu_seqlens: Optional[torch.Tensor] = None  # varlen only (backward)
+    row_tile: int = BLOCK_M  # rows per program tile
 
 
 def _build_meta(
@@ -1394,6 +1439,7 @@ def _build_meta(
     page_size: int,
     pack_gqa: Optional[bool],
     cu_seqlens: Optional[torch.Tensor] = None,
+    row_tile: Optional[int] = BLOCK_M,
 ) -> AttentionMeta:
     dev = q_lens.device
     q_locs, q_starts, q_lens, kv_locs = (
@@ -1406,9 +1452,21 @@ def _build_meta(
         pack_gqa = group > 1 and num_tokens <= PACK_GQA_MAX_TOKENS_PER_SEQ * num_seqs
     row_group = _next_power_of_2(group) if pack_gqa else 1
     heads_per_prog = group if pack_gqa else 1
-    if BLOCK_M % row_group:
+    if row_tile is None:
+        # at most one small tile of positions per sequence on average (shape-only, no sync)
+        small = (
+            pack_gqa
+            and DECODE_ROW_TILE % row_group == 0
+            and num_tokens <= min(DECODE_MAX_TOKENS, DECODE_ROW_TILE // row_group * num_seqs)
+            and triton.__version__.startswith(DECODE_TILE_TRITON)
+            and _cc_major(dev) == 10
+        )
+        row_tile = DECODE_ROW_TILE if small else BLOCK_M
+    if row_tile not in (DECODE_ROW_TILE, BLOCK_M):
+        raise ValueError(f"row_tile must be {DECODE_ROW_TILE} or {BLOCK_M}")
+    if row_tile % row_group:
         raise ValueError("GQA group too large to pack into one tile")
-    blk_seq, cu_blk, grid = _block_table(q_starts, q_lens, num_tokens, BLOCK_M // row_group)
+    blk_seq, cu_blk, grid = _block_table(q_starts, q_lens, num_tokens, row_tile // row_group)
     if page_table is None:
         # contiguous K/V: the page table is not read (PAGED=False)
         pt: Optional[torch.Tensor] = None
@@ -1434,6 +1492,7 @@ def _build_meta(
         row_group=row_group,
         heads_per_prog=heads_per_prog,
         cu_seqlens=cu_seqlens,
+        row_tile=row_tile,
     )
 
 
@@ -1479,8 +1538,9 @@ def paged_attention_meta(
     num_tokens: int,
     group: int = 3,
     pack_gqa: Optional[bool] = None,
+    row_tile: Optional[int] = None,
 ) -> AttentionMeta:
-    """Metadata for :func:`inkling2_attention_paged`."""
+    """Metadata for :func:`inkling2_attention_paged`; ``row_tile=None`` picks the rows per tile."""
     cu = cu_q.to(dtype=torch.int32)
     return _build_meta(
         num_tokens,
@@ -1492,6 +1552,7 @@ def paged_attention_meta(
         page_table,
         page_size,
         pack_gqa,
+        row_tile=row_tile,
     )
 
 
@@ -1625,7 +1686,8 @@ def _launch_fwd(
         USE_TMA=use_tma,
         FUSED_REL=fused,
         NCH=REL_DIM,
-        **_launch_opts(q.device, "fwd"),
+        ROWS=meta.row_tile,
+        **_launch_opts(q.device, "fwd" if meta.row_tile == BLOCK_M else "fwd_small"),
     )
     return ctx_out, lse, y
 

@@ -336,6 +336,58 @@ def test_gqa_packing_other_group_sizes(q_heads, kv_heads):
             assert torch.equal(out[0], ref[0]) and torch.equal(out[1], ref[1])
 
 
+@pytest.mark.parametrize("qk_scale", [0.8, 2.0])
+@pytest.mark.parametrize("window", [1023, None, 100, 1500])
+def test_decode_row_tile_gives_the_training_bits(window, qk_scale):
+    """16-row decode tiles against the 64-row tile and the training call, over every position
+    of the documents in batches of 64 queries, for the FP32 context and the LSE."""
+    from rl_engine.backends.shared.triton.attention import inkling2_attention as kern
+
+    if torch.cuda.get_device_capability()[0] != 10 or not kern.triton.__version__.startswith(
+        kern.DECODE_TILE_TRITON
+    ):
+        pytest.skip("the decode tile is used on SM100 with the Triton release it was read from")
+    lengths = [2300, 900, 65, 1]
+    q, k, v, rel, cu = _inputs(lengths, seed=51, qk_scale=qk_scale)
+    meta = kern.varlen_attention_meta(cu, q.shape[0], GROUP)
+    kw = dict(window=window, scale=D**-0.5, out_dtype=torch.float32)
+    ref, ref_lse = kern.inkling2_attention_varlen(q, k, v, rel, None, meta=meta, **kw)
+    k_cache, v_cache, table = _paged_cache(k, v, cu, 128, seed=52)
+    seq = torch.repeat_interleave(torch.arange(len(lengths)), torch.tensor(lengths)).cuda()
+    pos = torch.cat([torch.arange(n) for n in lengths]).int().cuda()
+    order = torch.randperm(q.shape[0], generator=torch.Generator().manual_seed(53)).cuda()
+    for start in range(0, len(order), 64):
+        rows = order[start : start + 64]
+        cu_q = torch.arange(len(rows) + 1, dtype=torch.int32, device="cuda")
+        for tile in (None, 64):
+            pmeta = kern.paged_attention_meta(
+                cu_q, pos[rows], table[seq[rows]], 128, len(rows), GROUP, row_tile=tile
+            )
+            assert pmeta.row_tile == (tile or kern.DECODE_ROW_TILE)
+            out, lse = kern.inkling2_attention_paged(
+                q[rows], k_cache, v_cache, rel[rows], None, None, None,
+                page_size=128, meta=pmeta, **kw,
+            )  # fmt: skip
+            assert torch.equal(out, ref[rows]) and torch.equal(lse, ref_lse[rows]), (start, tile)
+
+
+def test_decode_row_tile_is_only_for_decode_batches():
+    from rl_engine.backends.shared.triton.attention import inkling2_attention as kern
+
+    dev = dict(dtype=torch.int32, device="cuda")
+
+    def tile(tokens_per_seq, seqs, pack=None):
+        cu = torch.arange(seqs + 1, **dev) * tokens_per_seq
+        table = torch.zeros((seqs, 8), **dev)
+        start = torch.zeros(seqs, **dev)
+        n = tokens_per_seq * seqs
+        return kern.paged_attention_meta(cu, start, table, 128, n, GROUP, pack).row_tile
+
+    assert tile(1, 64, pack=False) == 64  # unpacked
+    assert tile(5, 64) == 64  # more than one small tile of positions per sequence
+    assert tile(1, 513) == 64  # above DECODE_MAX_TOKENS
+
+
 def test_cuda_graph_capture_and_replay():
     """Paged decode (packed / unpacked), chunked prefill and training forward + backward are
     capturable in a CUDA graph (no host sync) and replay bitwise like eager calls."""
