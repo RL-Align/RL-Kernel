@@ -39,6 +39,23 @@ def _fallback_op():
     return NativeBatchInvariantLogpOp()
 
 
+def _sanitize_fallback_logits(
+    logits: torch.Tensor,
+    target_ids: torch.Tensor,
+    ignore_index: int,
+) -> torch.Tensor:
+    """Zero ignored rows before the native fallback's row-wise reductions.
+
+    The native reference evaluates logsumexp for every row; non-finite logits
+    on ignored rows would contaminate that row's reduced statistic and can leak
+    NaN values (including NaN gradients) despite the ignored-row mask. Mirror
+    the Ascend kernel and ``FusedLogpAscendOp._fallback`` by sanitizing ignored
+    rows before calling into the portable op.
+    """
+    valid = (target_ids != ignore_index).unsqueeze(-1)
+    return torch.where(valid, logits, torch.zeros_like(logits))
+
+
 def _batch_invariant_logp_backward(
     logits_2d: torch.Tensor,
     target_1d: torch.Tensor,
@@ -176,7 +193,14 @@ def _prepare_target(
     authority, inactive rows may carry any target value (including invalid ids)
     and are rewritten to ``ignore_index`` for the kernel, active rows must not
     hold ``ignore_index`` and (when ``validate=True``) must lie in ``[0, V)``.
+    Validation before coercion matches the C++ kernels' isIntegralType checks.
     """
+    if (
+        target_ids.dtype == torch.bool
+        or target_ids.dtype.is_floating_point
+        or target_ids.dtype.is_complex
+    ):
+        raise TypeError(f"target_ids must have an integer dtype, got {target_ids.dtype}")
     vocab_size = logits.size(-1)
     if target_ids.device == logits.device and target_ids.dtype is torch.long:
         target_1d = target_ids.reshape(-1)
@@ -470,8 +494,11 @@ class BatchInvariantLogpAscendOp(_LogpRunTracking):
                     "forward_dtype": str(logits.dtype),
                 }
             )
+            safe_logits = _sanitize_fallback_logits(
+                logits, effective_target.reshape(target_ids.shape), ignore_index
+            )
             return _fallback_op()(
-                logits,
+                safe_logits,
                 effective_target.reshape(target_ids.shape),
                 ignore_index=ignore_index,
                 validate=False,
@@ -513,8 +540,11 @@ class BatchInvariantLogpAscendOp(_LogpRunTracking):
         vocab_size = logits.size(-1)
 
         if not _ascend_supported(logits):
+            safe_logits = _sanitize_fallback_logits(
+                logits, effective_target.reshape(target_ids.shape), ignore_index
+            )
             logp, lse = _fallback_op().forward_with_lse(
-                logits,
+                safe_logits,
                 effective_target.reshape(target_ids.shape),
                 ignore_index=ignore_index,
                 validate=False,

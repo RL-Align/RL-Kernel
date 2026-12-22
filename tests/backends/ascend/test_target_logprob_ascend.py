@@ -1000,6 +1000,34 @@ class TestValidation:
         with pytest.raises(ValueError, match="vocab size must be positive"):
             op(torch.empty(0, 0, dtype=_BF16, device="npu"), empty_target)
 
+    def test_non_integer_targets_rejected_before_cast(self):
+        logits = _cpu_logits((2,), 17, _FP32, seed=11)
+        op = _get_bi_op()
+        fused = _get_fused_op()
+        for bad_dtype in (torch.float32, torch.bfloat16, torch.bool):
+            bad = torch.zeros(2, dtype=bad_dtype)
+            with pytest.raises(TypeError, match="integer dtype"):
+                op(logits, bad)
+            with pytest.raises(TypeError, match="integer dtype"):
+                fused(logits, bad)
+
+    def test_fallback_sanitizes_nonfinite_ignored_rows(self):
+        logits = _cpu_logits((4,), 19, _FP32, seed=13)
+        logits[1] = torch.nan
+        logits[2] = float("inf")
+        target = torch.tensor([0, 1, 2, 18], dtype=torch.long)
+        mask = torch.tensor([True, False, False, True], dtype=torch.bool)
+        op = _get_bi_op()
+        leaf = logits.clone().requires_grad_(True)
+        out = op(leaf, target, mask=mask)
+        assert bool(torch.isfinite(out).all())
+        assert torch.equal(out.detach()[1:3], torch.zeros(2))
+        (dlogits,) = torch.autograd.grad(out.sum(), leaf)
+        assert bool(torch.isfinite(dlogits).all())
+        assert torch.equal(dlogits[1:3], torch.zeros(2, 19))
+        logp, lse = op.forward_with_lse(logits, target, mask=mask)
+        assert bool(torch.isfinite(logp).all()) and bool(torch.isfinite(lse).all())
+
 
 # ---------------------------------------------------------------------------
 # Determinism / invariance / full-vs-chunked

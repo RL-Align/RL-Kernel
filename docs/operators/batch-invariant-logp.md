@@ -175,8 +175,15 @@ reproduced by `benchmarks/operators/logprob/benchmark_batch_invariant_logp.py --
 | `chunk_rows` | scalar int or `None` | Python int | Optional Ascend extension. Splits rows into ascending chunks for forward/backward; `None` uses one full launch. Each row keeps its fixed vocab tile sequence, so full and chunked results are bitwise identical. |
 | Output | `[N]` / `[B, T]` / `[*lead]` | float32 | Selected log-probability per row. |
 
-`target_ids` is integer and non-differentiable. Gradients flow only into
-`logits`.
+`target_ids` is integer and non-differentiable. Non-integer dtypes (bool,
+floating-point, or complex) are rejected before coercion, matching the C++
+`isIntegralType` checks. Gradients flow only into `logits`.
+
+The Ascend C entry points pin `c10::DeviceGuard` to `logits.device()` and reject
+a `target` tensor on another device before allocating outputs or resolving the
+current NPU stream. The native fallback zeros ignored row logits before its
+row-wise reductions so non-finite values on ignored rows cannot contaminate
+`logsumexp` outputs or leak NaN gradients.
 
 ### Target-logprob chunked/fused backward
 
