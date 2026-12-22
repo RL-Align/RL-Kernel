@@ -11,7 +11,6 @@ import pathlib
 import re
 import sys
 from collections.abc import Callable, Iterable
-from contextlib import ExitStack
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import wraps
@@ -35,6 +34,7 @@ from rl_engine.integrations.common.linear_logp import (
 )
 from rl_engine.integrations.common.operators import _strict_attention_projection_op
 from rl_engine.integrations.common.patching import (
+    current_patch_transaction,
     patch_transaction,
     set_patch_attribute,
     set_patch_item,
@@ -1290,10 +1290,10 @@ def _patch_graph_replay(
         existing_state = getattr(graph_type.replay, _GRAPH_REPLAY_STATE_MARKER, None)
         if isinstance(existing_state, dict):
             if existing_state.get("integration") is not integration:
-                existing_state["integration"] = integration
-                existing_state["ffn_selected"] = ffn_selected
+                set_patch_item(existing_state, "integration", integration)
+                set_patch_item(existing_state, "ffn_selected", ffn_selected)
             elif ffn_selected is not None:
-                existing_state["ffn_selected"] = ffn_selected
+                set_patch_item(existing_state, "ffn_selected", ffn_selected)
         return
     state: dict[str, Any] = {
         "integration": integration,
@@ -1375,6 +1375,13 @@ def _patch_rollout_compile_factors(plan: IntegrationPlan) -> None:
         return
     routes = tuple(plan.cases[module].case_id for module in ("attention", "ffn", "logp"))
 
+    group_plan = plan.group_plan
+    group_route = (
+        (group_plan.mode.value, tuple(sorted(group.value for group in group_plan.enabled_groups)))
+        if group_plan is not None
+        else None
+    )
+
     @wraps(original)
     def compile_factors() -> dict[str, Any]:
         # vLLM uses these factors in both its AOT and Inductor cache keys.
@@ -1387,6 +1394,7 @@ def _patch_rollout_compile_factors(plan: IntegrationPlan) -> None:
                 os.getenv("RL_KERNEL_STRICT_CANONICAL_VOCAB_SIZE"),
                 os.getenv("RL_KERNEL_DET_GEMM_BACKEND"),
                 os.getenv("RL_KERNEL_VLLM_STRICT_MOE"),
+                group_route,
             ),
         }
 
@@ -1401,9 +1409,12 @@ def _patch_qwen_ffn(integration: VllmIntegration) -> None:
     grouped = plan.uses_group_routing
     deterministic_collectives = plan.group_enabled(G5) if grouped else True
     if plan.uses_rl_kernel(G2, module="ffn", target="rollout"):
-        operator = VllmFFNOperator(
-            deterministic_collectives=deterministic_collectives,
-            integration=integration if grouped else None,
+        operator = (
+            VllmFFNOperator(
+                deterministic_collectives=deterministic_collectives, integration=integration
+            )
+            if grouped
+            else VllmFFNOperator()
         )
         integration.install_operator("ffn", operator)
     elif grouped:
@@ -1412,7 +1423,7 @@ def _patch_qwen_ffn(integration: VllmIntegration) -> None:
         raise RuntimeError("vLLM Qwen2MLP is already RL-Kernel patched")
     original = Qwen2MLP.forward
     selected = operator if operator is not None else original
-    _patch_graph_replay(integration, selected)
+    _patch_graph_replay(integration, None if grouped else selected)
 
     if operator is not None:
         if hasattr(Qwen2MLP, _STRICT_FFN_INIT_MARKER):
@@ -1434,6 +1445,15 @@ def _patch_qwen_ffn(integration: VllmIntegration) -> None:
         set_patch_attribute(Qwen2MLP, "__init__", wrapped_init)
 
     def wrapped(instance: Any, hidden_states: torch.Tensor) -> torch.Tensor:
+        if grouped:
+            # Group routing owns the preflight, fallback and compiled execution evidence.
+            return integration.execute(
+                "ffn",
+                original,
+                instance,
+                hidden_states,
+                profile_only=not torch._dynamo.is_compiling() and _is_strict_profile_forward(),
+            )
         if torch._dynamo.is_compiling():
             output = selected(instance, hidden_states)
             _compiled_ffn_capture_marker(output)
@@ -1533,7 +1553,7 @@ def _patch_qwen3_strict_model(
             linear_method_cls = UnquantizedLinearMethod
         if row_parallel_cls is None:
             row_parallel_cls = RowParallelLinear
-    active_integration = get_active_integration("vllm")
+    active_integration = integration or get_active_integration("vllm")
     if isinstance(active_integration, VllmIntegration):
         _patch_graph_replay(active_integration)
     attention_classes = _normalize_attention_classes(
@@ -2094,17 +2114,21 @@ def _patch_qwen3_strict_model(
     ):
         rotary_init = rotary_cls.__init__
         rotary_forward = rotary_cls.forward_cuda
+        original_rotary = getattr(rotary_cls, _STRICT_ROCM_ROPE_PATCH_MARKER, None)
 
         def routed_rotary(instance: Any, *args: Any, **kwargs: Any):
             assert integration is not None
 
             def native():
-                return rotary_forward(instance, *args, **kwargs)
+                forward = original_rotary if original_rotary is not None else rotary_forward
+                return forward(instance, *args, **kwargs)
 
             def aligned():
                 if not getattr(instance, "is_neox_style", True):
                     raise UnsupportedGroupPath("aligned RoPE requires the NeoX rotary layout")
-                return native()
+                if original_rotary is None:
+                    raise UnsupportedGroupPath("CUDA RoPE uses the native vLLM implementation")
+                return rotary_forward(instance, *args, **kwargs)
 
             return integration.execute_group(
                 G1, "rope", aligned, native, backend="rlkernel.rope.aligned.v1"
@@ -2127,7 +2151,9 @@ def _patch_qwen3_strict_model(
     if use_strict_projections and not hasattr(
         linear_method_cls, _STRICT_ATTENTION_LINEAR_APPLY_PATCH_MARKER
     ):
-        set_patch_attribute(linear_method_cls, _STRICT_ATTENTION_LINEAR_APPLY_PATCH_MARKER, unquantized_apply)
+        set_patch_attribute(
+            linear_method_cls, _STRICT_ATTENTION_LINEAR_APPLY_PATCH_MARKER, unquantized_apply
+        )
         set_patch_attribute(linear_method_cls, "apply", routed_linear_apply)
         if integration is not None:
             integration.record_group_hook(G2, "qkv_proj", "vllm.UnquantizedLinearMethod.apply")
@@ -2185,8 +2211,12 @@ def _patch_qwen3_strict_model(
                 k_norm.variance_epsilon,
             )
             if integration is not None:
-                integration.record_group_execution(G1, "rmsnorm", "rlkernel.rms_norm.strict.v1", dependency=query)
-                integration.record_group_execution(G1, "rope", "rlkernel.rope.aligned.v1", dependency=key)
+                integration.record_group_execution(
+                    G1, "rmsnorm", "rlkernel.rms_norm.strict.v1", dependency=query
+                )
+                integration.record_group_execution(
+                    G1, "rope", "rlkernel.rope.aligned.v1", dependency=key
+                )
             output, _ = instance.o_proj(
                 instance.attn(query.reshape(q.shape), key.reshape(k.shape), v)
             )
@@ -2221,7 +2251,12 @@ def _patch_qwen3_strict_model(
 
         set_patch_attribute(target_cls, _STRICT_MODEL_PATCH_MARKER, attention_init)
         set_patch_attribute(target_cls, "__init__", attention_init_wrapped)
-        if use_strict_norm and torch.version.hip is not None and production_classes and attention_forward is not None:
+        if (
+            use_strict_norm
+            and torch.version.hip is not None
+            and production_classes
+            and attention_forward is not None
+        ):
             set_patch_attribute(target_cls, "forward", strict_attention_forward)
 
     for target_cls in attention_classes:
@@ -2335,7 +2370,7 @@ def _patch_worker_sampler(
             setattr(batch, _WORKER_SAMPLER_PROFILE_BATCH, True)
             return batch
 
-        batch_class.make_dummy = classmethod(make_profile_batch)
+        set_patch_attribute(batch_class, "make_dummy", classmethod(make_profile_batch))
     original = Sampler.__call__
     grouped = integration.plan.uses_group_routing
     operator = VllmLogpOperator(
@@ -2430,9 +2465,7 @@ def _patch_tokens_api_top_logprobs() -> None:
     set_patch_attribute(ServingTokens, "_create_tokens_logprobs", wrapped)
 
 
-def _register_attention_backend(
-    integration: VllmIntegration, rollback: ExitStack | None = None
-) -> None:
+def _register_attention_backend(integration: VllmIntegration) -> None:
     plan = integration.plan
     attention_enabled = plan.uses_rl_kernel(G3, module="attention", target="rollout")
     if plan.uses_group_routing and not attention_enabled:
@@ -2640,6 +2673,7 @@ def _register_attention_backend(
         set_patch_item(globals(), name, value)
     # Override the platform-selected enum so vLLM keeps its native metadata and
     # cache update path while RL-Kernel owns the attention arithmetic call.
+    rollback = current_patch_transaction()
     if rollback is not None:
         if selected_backend.is_overridden():
             rollback.callback(register_backend, selected_backend, selected_backend.get_path())
@@ -2708,18 +2742,16 @@ def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
         _STRICT_PROJECTION_STATS.reset()
         integration = VllmIntegration(plan, rl_kernel_operators={}, defer_persist=True)
         rollback.callback(integration.disarm)
-        _install_vllm_patches(integration, rollback)
+        _install_vllm_patches(integration)
         _allow_vllm_parameters_on_eager_fast_path()
         set_active_integration("vllm", integration)
         rollback.callback(clear_active_integration, "vllm", expected=integration)
-        integration.activate_persistence()
         return integration
 
 
-def _install_vllm_patches(integration: VllmIntegration, rollback: ExitStack) -> None:
+def _install_vllm_patches(integration: VllmIntegration) -> None:
     plan = integration.plan
     _patch_rollout_compile_factors(plan)
-    _allow_vllm_parameters_on_eager_fast_path()
     # vLLM imports this legacy rotary path even when every operator is routed
     # to production. FA4-only installations need the bundled compatibility
     # namespace before any attention backend is imported.
@@ -2779,7 +2811,7 @@ def _install_vllm_patches(integration: VllmIntegration, rollback: ExitStack) -> 
 
     # Patch every boundary so P/R cases also produce production readback. The
     # integration object chooses native versus RL-Kernel per module.
-    _register_attention_backend(integration, rollback)
+    _register_attention_backend(integration)
     _patch_qwen_ffn(integration)
     if strict_linear_logp or not grouped:
         if torch.version.hip is not None:

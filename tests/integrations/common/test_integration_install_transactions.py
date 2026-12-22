@@ -3,6 +3,7 @@
 
 """Check installer rollback and the readback left by normal process exit."""
 
+import importlib.util
 import json
 import os
 import subprocess
@@ -16,6 +17,44 @@ import torch
 from rl_engine.integrations.common.runtime import FrameworkOperatorIntegration
 from rl_engine.integrations.common.state import get_active_integration
 from rl_engine.runtime.plan import IntegrationPlan
+
+
+def test_vllm_install_rollback_before_worker_activation(monkeypatch, tmp_path):
+    from rl_engine.integrations.common import state
+    from rl_engine.integrations.engines.rollout.vllm import runtime
+
+    monkeypatch.setattr(state, "_ACTIVE", {})
+    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(tmp_path))
+    monkeypatch.setattr(runtime, "_allow_vllm_parameters_on_eager_fast_path", lambda: False)
+    target = SimpleNamespace(forward=object())
+    original = target.forward
+    attempts = []
+
+    def install(integration):
+        assert get_active_integration("vllm") is None
+        runtime.set_patch_attribute(target, "forward", integration)
+        integration.record_installed_hook("ffn", "test.forward")
+        attempts.append(integration)
+        if len(attempts) == 1:
+            raise RuntimeError("injected patch failure")
+
+    monkeypatch.setattr(runtime, "_install_vllm_patches", install)
+    plan = IntegrationPlan.from_groups("G2")
+    with pytest.raises(RuntimeError, match="injected patch failure"):
+        runtime.install_vllm_integration(plan)
+    assert target.forward is original
+    assert get_active_integration("vllm") is None
+    assert not list(tmp_path.iterdir())
+
+    active = runtime.install_vllm_integration(plan)
+    try:
+        assert target.forward is active is get_active_integration("vllm")
+        assert not list(tmp_path.iterdir())
+        active.activate_persistence()
+        (path,) = tmp_path.glob("vllm-rollout-*.json")
+        assert json.loads(path.read_text())["installed_hooks"]["ffn"] == "test.forward"
+    finally:
+        active.disarm()
 
 
 def _retry_megatron():
@@ -67,7 +106,7 @@ def _retry_vllm(group):
         assert not list(Path(os.environ["RL_KERNEL_READBACK_DIR"]).iterdir())
 
     os.environ["RL_KERNEL_VLLM_REAL_VOCAB_SIZE"] = "256"
-    os.environ["RL_KERNEL_VLLM_PADDED_VOCAB_SIZE"] = "256"
+    os.environ["RL_KERNEL_VLLM_PADDED_VOCAB_SIZE"] = "128"
     with pytest.raises(RuntimeError, match="invalid strict rollout vocab contract"):
         runtime.install_vllm_integration(IntegrationPlan.from_groups("G4"))
     assert_rolled_back()
@@ -97,6 +136,9 @@ def _retry_vllm(group):
     backend.clear_override()
 
     integration = runtime.install_vllm_integration(IntegrationPlan.from_groups(group))
+    # Only the worker that loads a model publishes rollout evidence.
+    assert not list(Path(os.environ["RL_KERNEL_READBACK_DIR"]).iterdir())
+    integration.activate_persistence()
     if group == "G4":
         assert ParallelLMHead.__init__ is not original_head
         assert getattr(ParallelLMHead, runtime._PATCH_MARKER) is original_head
@@ -110,6 +152,8 @@ def _retry_vllm(group):
     ("framework", "group"), [("megatron", "G1"), ("vllm", "G1"), ("vllm", "G4")]
 )
 def test_readback_on_exit_after_install_rollback(tmp_path, framework, group):
+    if importlib.util.find_spec(framework) is None:
+        pytest.skip(f"real installer subprocess requires {framework}")
     child = subprocess.run(
         [sys.executable, "-m", __name__, framework, group],
         env={

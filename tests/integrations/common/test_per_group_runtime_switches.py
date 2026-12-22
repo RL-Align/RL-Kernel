@@ -2,7 +2,10 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 
 import importlib
+import importlib.util
+import sys
 from dataclasses import dataclass
+from types import ModuleType
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
@@ -25,6 +28,45 @@ from rl_engine.runtime.plan import IntegrationPlan
 G1, G2, G3, G4, G5, _, _ = OperatorGroup
 
 
+def _provide_vllm_stubs(monkeypatch):
+    """CPU CI has no vLLM installation. Only supply the boundaries these tests replace."""
+    if importlib.util.find_spec("vllm") is not None:
+        return
+
+    def module(name, **attrs):
+        result = ModuleType(name)
+        vars(result).update(attrs)
+        monkeypatch.setitem(sys.modules, name, result)
+        return result
+
+    parallel = module("vllm.distributed.parallel_state", get_tp_group=lambda: None)
+    distributed = module(
+        "vllm.distributed",
+        parallel_state=parallel,
+        get_tp_group=parallel.get_tp_group,
+        tensor_model_parallel_all_reduce=None,
+    )
+    module("vllm", distributed=distributed)
+    qwen2 = module("vllm.model_executor.models.qwen2", Qwen2MLP=None)
+    module("vllm.model_executor.models", qwen2=qwen2)
+    module(
+        "vllm.model_executor.layers.linear",
+        UnquantizedLinearMethod=type("UnquantizedLinearMethod", (), {}),
+    )
+
+
+@pytest.fixture
+def vllm_modules(monkeypatch):
+    _provide_vllm_stubs(monkeypatch)
+
+
+def _tp_worker(rank, target, rendezvous, framework, compiled):
+    with pytest.MonkeyPatch.context() as patch:
+        if framework == "vllm":
+            _provide_vllm_stubs(patch)
+        target(rank, rendezvous, framework, compiled)
+
+
 def _integration(framework, plan, **operators):
     return FrameworkOperatorIntegration(
         framework=framework,
@@ -32,6 +74,20 @@ def _integration(framework, plan, **operators):
         plan=plan,
         rl_kernel_operators=operators,
     )
+
+
+def test_vllm_compile_cache_separates_groups_with_identical_legacy_cases(monkeypatch):
+    def factors(groups):
+        plan = IntegrationPlan.from_groups(groups)
+        envs = NS(compile_factors=lambda: {"original": "kept"})
+        monkeypatch.setitem(sys.modules, "vllm.envs", envs)
+        vrun._patch_rollout_compile_factors(plan)
+        return envs.compile_factors()["rl_kernel_rollout"]
+
+    routes = [factors(groups) for groups in ("G2", "G1,G2", "G2,G5")]
+    assert len({route[1] for route in routes}) == 1
+    assert len(set(routes)) == 3
+    assert factors("G5,G2") == factors("G2,G5")
 
 
 def test_vllm_environment_uses_group_plan(monkeypatch):
@@ -66,7 +122,7 @@ def test_vllm_environment_uses_group_plan(monkeypatch):
 
 
 @pytest.mark.parametrize("selected", ["G1", "G2", "G3", "G4", "G2,G5", "G1,G2,G3,G4"])
-def test_vllm_install_switches_and_worker_ipc(monkeypatch, selected):
+def test_vllm_install_switches_and_worker_ipc(monkeypatch, vllm_modules, selected):
     import vllm.distributed
 
     from rl_engine.distributed.algorithms import collectives
@@ -95,6 +151,8 @@ def test_vllm_install_switches_and_worker_ipc(monkeypatch, selected):
     )
     for name in (
         "_allow_vllm_parameters_on_eager_fast_path",
+        "_patch_worker_readback",
+        "_patch_rollout_compile_factors",
         "_install_flash_attn_ops_compatibility",
         "_patch_rocm_weight_cache_refresh",
         "_patch_qwen3_layer_alignment_diagnostics",
@@ -143,6 +201,9 @@ def test_megatron_install_switches(monkeypatch, selected):
     from rl_engine.integrations.common import state
 
     monkeypatch.setattr(state, "_ACTIVE", {})
+    monkeypatch.setitem(
+        sys.modules, "megatron.core.transformer.attention", NS(SelfAttention=object)
+    )
     for name in (
         "_patch_layer_alignment_diagnostics",
         "_patch_strict_rocm_rope",
@@ -247,7 +308,7 @@ def test_megatron_tp2_projection(monkeypatch, deterministic):
 
 
 @pytest.mark.parametrize("deterministic", [False, True])
-def test_vllm_tp2_packed_ffn_skip_binding(monkeypatch, deterministic):
+def test_vllm_tp2_packed_ffn_skip_binding(monkeypatch, vllm_modules, deterministic):
     import vllm.distributed
 
     group = object()
@@ -503,7 +564,7 @@ def test_sampler_fallback_never_resamples(monkeypatch, strict, stage):
 
 
 @pytest.mark.parametrize("deterministic", [False, True])
-def test_vllm_tp2_projection_routes_native_or_staged(monkeypatch, deterministic):
+def test_vllm_tp2_projection_routes_native_or_staged(monkeypatch, vllm_modules, deterministic):
     from vllm.distributed import parallel_state
 
     plan = IntegrationPlan.from_groups("G2,G5" if deterministic else "G2")
@@ -621,7 +682,8 @@ def test_megatron_tp2_ffn_forward_backward(monkeypatch, deterministic):
 
 
 @pytest.mark.parametrize("selected", ["G1", "G2"])
-def test_megatron_fused_norm_and_projection_are_independent(monkeypatch, selected):
+@pytest.mark.parametrize("bias_kind", ["none", "empty", "add", "return"])
+def test_megatron_fused_norm_and_projection_are_independent(monkeypatch, selected, bias_kind):
     integration = _integration("megatron", IntegrationPlan.from_groups(selected))
     native_rms = torch.nn.functional.rms_norm
     native_linear = torch.nn.functional.linear
@@ -640,11 +702,12 @@ def test_megatron_fused_norm_and_projection_are_independent(monkeypatch, selecte
     monkeypatch.setattr(mrun, "_module_tp_group", lambda _: None)
 
     class Fused:
-        layer_norm_weight = torch.ones(4)
+        layer_norm_weight = torch.ones(4, dtype=torch.bfloat16)
         normalization = "RMSNorm"
         eps = 1e-5
-        weight = torch.eye(4)
-        bias = None
+        weight = torch.eye(4, dtype=torch.bfloat16)
+        bias = {"none": None, "empty": torch.empty(0)}.get(bias_kind, torch.arange(4.0))
+        te_return_bias = bias_kind == "return"
 
         def forward(self, *_):
             raise AssertionError("fused norm and projection were not decoupled")
@@ -673,7 +736,16 @@ def test_megatron_fused_norm_and_projection_are_independent(monkeypatch, selecte
             use_strict_norm=False,
             deterministic_collectives=False,
         )
-    assert Attention().linear_qkv.forward(torch.ones(2, 4))[0].shape == (2, 4)
+    x = torch.ones(2, 4, dtype=torch.bfloat16)
+    output, bias = Attention().linear_qkv.forward(x)
+    expected = native_rms(x, (4,), Fused.layer_norm_weight, Fused.eps)
+    if bias_kind == "add":
+        expected = (expected + Fused.bias).to(x.dtype)
+    torch.testing.assert_close(output, expected)
+    if bias_kind == "return":
+        torch.testing.assert_close(bias, Fused.bias.to(x.dtype))
+    else:
+        assert bias is None
     assert trace == [
         "fused norm",
         "native linear" if selected == "G1" else "deterministic linear",
@@ -785,7 +857,7 @@ def test_affine_less_rmsnorm_rejection_preserves_reason(compiled, strict):
 
 
 @pytest.mark.parametrize("tp_world", [1, 2])
-def test_compiled_vllm_row_projection_records_collective(monkeypatch, tp_world):
+def test_compiled_vllm_row_projection_records_collective(monkeypatch, vllm_modules, tp_world):
     from vllm.distributed import parallel_state
 
     integration = _integration("vllm", IntegrationPlan.from_groups("G2,G5"))
@@ -1141,8 +1213,8 @@ def test_tp2_projection_gloo_agrees_before_native_or_staged_collective(
     tmp_path, framework, compiled
 ):
     torch.multiprocessing.spawn(
-        _gloo_projection_preflight,
-        args=((tmp_path / "gloo").as_uri(), framework, compiled),
+        _tp_worker,
+        args=(_gloo_projection_preflight, (tmp_path / "gloo").as_uri(), framework, compiled),
         nprocs=2,
         join=True,
     )
@@ -1393,8 +1465,8 @@ def _gloo_ffn_preflight(rank, rendezvous, framework, compiled):
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="requires the Gloo process-group backend")
 def test_tp2_ffn_gloo_agrees_before_native_or_packed_collective(tmp_path, framework, compiled):
     torch.multiprocessing.spawn(
-        _gloo_ffn_preflight,
-        args=((tmp_path / "gloo").as_uri(), framework, compiled),
+        _tp_worker,
+        args=(_gloo_ffn_preflight, (tmp_path / "gloo").as_uri(), framework, compiled),
         nprocs=2,
         join=True,
     )
@@ -1402,8 +1474,6 @@ def test_tp2_ffn_gloo_agrees_before_native_or_packed_collective(tmp_path, framew
 
 @pytest.mark.parametrize("strict", [False, True])
 def test_megatron_cuda_rope_rejects_fusion(monkeypatch, strict):
-    import sys
-
     native = Mock(side_effect=lambda tensor, *_a, **_k: tensor + 1)
     attention = NS(__name__="attention", apply_rotary_pos_emb=native)
     monkeypatch.setitem(sys.modules, "megatron.core.transformer.attention", attention)
@@ -1425,9 +1495,70 @@ def test_megatron_cuda_rope_rejects_fusion(monkeypatch, strict):
     assert report["deviated_from_preset"] == (not strict)
 
 
-def test_megatron_install_failure_leaves_no_active_integration(monkeypatch):
-    import sys
+@pytest.mark.parametrize("framework", ["megatron", "vllm"])
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("compiled", [False, True])
+def test_native_cuda_rope_never_reports_aligned(monkeypatch, framework, strict, compiled):
+    monkeypatch.setattr(torch.version, "hip", None)
+    plan = IntegrationPlan.from_mode("strict") if strict else IntegrationPlan.from_groups("G1")
+    integration = _integration(framework, plan)
 
+    # The input mutation makes it possible to count native executions in a full graph.
+    def native(x, *args, **kwargs):
+        return x.add_(1)
+
+    if framework == "megatron":
+        attention = NS(__name__="attention", apply_rotary_pos_emb=native)
+        monkeypatch.setitem(sys.modules, "megatron.core.transformer.attention", attention)
+        mrun._patch_strict_rocm_rope(integration)
+        config = NS(apply_rope_fusion=False)
+
+        def forward(x):
+            return attention.apply_rotary_pos_emb(x, x, config) + 2
+
+    else:
+
+        class Rotary:
+            is_neox_style = True
+
+            def forward_cuda(self, positions, query, key):
+                return native(query), key
+
+        vrun._patch_qwen3_strict_model(
+            rms_norm_cls=type("Norm", (), {"forward_native": None}),
+            rotary_cls=Rotary,
+            linear_method_cls=NS(apply=None),
+            attention_cls=type("Attention", (), {}),
+            integration=integration,
+            use_strict_projections=False,
+            deterministic_collectives=False,
+        )
+        rotary = Rotary()
+
+        def forward(x):
+            query, _ = rotary.forward_cuda(None, x, x)
+            return query + 2
+
+    run = torch.compile(forward, fullgraph=True, backend="eager") if compiled else forward
+    x = torch.zeros(4)
+    if strict:
+        with pytest.raises(RuntimeError, match="G1.rope strict route: CUDA RoPE"):
+            run(x)
+        with pytest.raises(RuntimeError, match="G1.rope"):
+            integration.assert_groups_ready()
+    else:
+        torch.testing.assert_close(run(x), torch.full_like(x, 3))
+        integration.assert_groups_ready({G1: ["rope"]})
+    torch.testing.assert_close(x, torch.full_like(x, int(not strict)))
+    payload = integration.readback()
+    rope = payload["groups"]["G1"]["subpaths"]["rope"]
+    assert rope["actual_backend"] == ("unobserved" if strict else f"{framework}.production.rope")
+    assert rope["call_count"] == int(not strict)
+    assert rope["fallback"] and "CUDA RoPE" in rope["fallback_reason"]
+    assert payload["deviated_from_preset"] == (not strict)
+
+
+def test_megatron_install_failure_leaves_no_active_integration(monkeypatch):
     from rl_engine.integrations.common import state
 
     monkeypatch.setattr(state, "_ACTIVE", {})
@@ -1443,8 +1574,6 @@ def test_megatron_install_failure_leaves_no_active_integration(monkeypatch):
 
 
 def test_megatron_install_rolls_back_earlier_hooks_and_can_retry(monkeypatch):
-    import sys
-
     from rl_engine.integrations.common import state
 
     class SelfAttention:
@@ -1489,7 +1618,7 @@ def test_megatron_install_rolls_back_earlier_hooks_and_can_retry(monkeypatch):
 
 
 @pytest.mark.parametrize("rocm", [False, True])
-def test_vllm_o_proj_falls_back_to_whole_row_forward(monkeypatch, rocm):
+def test_vllm_o_proj_falls_back_to_whole_row_forward(monkeypatch, vllm_modules, rocm):
     from vllm.distributed import parallel_state
 
     integration = _integration("vllm", IntegrationPlan.from_groups("G2,G5"))

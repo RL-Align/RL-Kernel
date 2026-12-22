@@ -115,6 +115,15 @@ jobs:
         run: |
           python -m pytest tests/ops/attention/test_attention.py -v -k "not large and not gpu"
 
+      - name: Run per-group switches, readback and installer tests (CPU-safe)
+        run: |
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q \
+            tests/runtime/test_group_switches.py \
+            tests/validation/ablation/test_selection.py \
+            tests/integrations/common/test_group_readback.py \
+            tests/integrations/common/test_per_group_runtime_switches.py \
+            tests/integrations/common/test_integration_install_transactions.py
+
       - name: Run WS2 Attention Cross-Configuration Tests (CPU-safe)
         run: |
           PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q \

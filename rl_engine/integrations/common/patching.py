@@ -22,6 +22,11 @@ def patch_transaction() -> Iterator[ExitStack]:
             _ROLLBACK.reset(token)
 
 
+def current_patch_transaction() -> ExitStack | None:
+    """Return the active rollback stack for registrations outside Python attributes."""
+    return _ROLLBACK.get()
+
+
 def set_patch_attribute(owner: Any, name: str, value: Any) -> None:
     rollback = _ROLLBACK.get()
     if rollback is None:

@@ -100,9 +100,8 @@ def test_environment_plan_transitions(monkeypatch, tmp_path, plan, readback_dir)
     assert os.environ["RL_KERNEL_READBACK_DIR"] == str(tmp_path)
     assert integration_plan_from_environment() == plan
     assert os.environ.get("RL_KERNEL_PRESET") == plan.group_plan.preset
-    assert plan.group_plan.validated == (
-        plan.group_plan.mode != "relaxed" or bool(plan.group_plan.preset)
-    )
+    assert plan.group_plan.validated == (plan.group_plan.mode != "relaxed")
+    assert os.environ["RL_KERNEL_GROUPS_VALIDATED"] == str(plan.group_plan.validated).lower()
     assert plan.group_plan.bitwise_consistent_eligible == (plan.group_plan.mode == "strict")
     legacy = IntegrationPlan.from_case_ids(attention="P/R", ffn="R/P")
     configure_integration_environment(legacy, readback_dir=readback_dir)
@@ -151,15 +150,29 @@ def test_ablation_selection_reaches_runtime(monkeypatch, groups, preset, observe
     assert {group.value for group in plan.group_plan.enabled_groups} == set(groups)
 
 
+@pytest.mark.parametrize(
+    "previous", [IntegrationPlan.from_groups("G1"), IntegrationPlan.from_case_ids()]
+)
 @patch.dict(os.environ)
-def test_group_reconfiguration_clears_previous_readback_directory(tmp_path):
-    configure_integration_environment(IntegrationPlan.from_groups("G1"), readback_dir=str(tmp_path))
+def test_group_reconfiguration_clears_previous_readback_directory(tmp_path, previous):
+    configure_integration_environment(previous, readback_dir=str(tmp_path))
     assert os.environ["RL_KERNEL_READBACK_DIR"] == str(tmp_path)
 
     next_plan = IntegrationPlan.from_groups("G2")
     configure_integration_environment(next_plan)
     assert "RL_KERNEL_READBACK_DIR" not in os.environ
     assert integration_plan_from_environment() == next_plan
+
+
+@patch.dict(os.environ)
+def test_named_relaxed_preset_rejects_unbounded_validation():
+    plan = IntegrationPlan.from_mode("relaxed", preset="dense-no-g5")
+    configure_integration_environment(plan)
+    assert not plan.group_plan.to_dict()["validated"]
+    assert os.environ["RL_KERNEL_GROUPS_VALIDATED"] == "false"
+    os.environ["RL_KERNEL_GROUPS_VALIDATED"] = "true"
+    with pytest.raises(ValueError, match="RL_KERNEL_GROUPS_VALIDATED"):
+        integration_plan_from_environment()
 
 
 @patch.dict(os.environ)

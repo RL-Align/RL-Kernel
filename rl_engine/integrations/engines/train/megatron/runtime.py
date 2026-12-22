@@ -544,7 +544,7 @@ def _apply_strict_rocm_rope(
 
 
 def _patch_strict_rocm_rope(integration: MegatronIntegration | None = None) -> None:
-    """Use one deterministic RoPE implementation for Megatron and vLLM."""
+    """Use shared ROCm RoPE, with explicit handling of native CUDA RoPE."""
 
     if torch.version.hip is None and integration is None:
         return
@@ -578,8 +578,7 @@ def _patch_strict_rocm_rope(integration: MegatronIntegration | None = None) -> N
             if operator is None:
                 if getattr(config, "apply_rope_fusion", False):
                     raise UnsupportedGroupPath("aligned CUDA RoPE requires apply_rope_fusion=False")
-                # Preserve the CUDA arithmetic of Megatron's unfused NeoX layout.
-                return native()
+                raise UnsupportedGroupPath("CUDA RoPE uses the native Megatron implementation")
             if freqs.ndim < 1 or int(freqs.shape[-1]) != int(tensor.shape[-1]):
                 raise UnsupportedGroupPath("strict ROCm RoPE requires full-dimension frequencies")
             positions = _strict_rocm_rope_positions(tensor, freqs, cu_seqlens, cp_group)
@@ -1053,7 +1052,7 @@ def _patch_strict_attention_projections(
         """Use the configured canonical TP tree for row-parallel projection."""
 
         if not deterministic_collectives:
-            return deterministic_projection(input_value, weight, bias)
+            return deterministic_projection(input_value, weight, None)
         tp_world = _tp_world_size(_module_tp_group(module))
         canonical_tp = int(os.getenv("RL_KERNEL_STRICT_CANONICAL_TP", str(tp_world)))
         if canonical_tp < tp_world or canonical_tp % tp_world:
@@ -1309,14 +1308,17 @@ def _patch_strict_attention_projections(
                 )
 
             def te_qkv_forward(module: Any, input_value: torch.Tensor) -> Any:
-                normalized = _route_fused_rms_norm(
-                    module,
-                    input_value,
-                    "linear_qkv",
-                    use_strict_norm=use_strict_norm,
-                    deterministic_collectives=deterministic_collectives,
-                    integration=integration,
-                )
+                if integration is None:
+                    normalized = _fused_rms_norm_input(module, input_value, "linear_qkv")
+                else:
+                    normalized = _route_fused_rms_norm(
+                        module,
+                        input_value,
+                        "linear_qkv",
+                        use_strict_norm=use_strict_norm,
+                        deterministic_collectives=deterministic_collectives,
+                        integration=integration,
+                    )
                 return local_qkv_forward(module, normalized)
 
         elif integration is None and isinstance(qkv, column_linear_cls):
@@ -1325,6 +1327,7 @@ def _patch_strict_attention_projections(
         te_projection = hasattr(projection, "te_return_bias") or any(
             cls.__module__.split(".")[0] == "transformer_engine" for cls in type(projection).__mro__
         )
+
         def validate_row(module: Any, input_value: torch.Tensor) -> str | None:
             return row_rejection(module, input_value, fused=fused_qkv or te_projection)
 
@@ -1370,10 +1373,10 @@ def _patch_strict_attention_projections(
 
             module.forward = selected
 
-        bind(qkv, "qkv_proj", qkv_forward, validate_qkv)
         def o_proj_forward(module: Any, input_value: torch.Tensor):
             return projection_forward(module, input_value, fused=fused_qkv or te_projection)
 
+        bind(qkv, "qkv_proj", qkv_forward, validate_qkv)
         bind(projection, "o_proj", o_proj_forward, validate_row)
 
     def column_forward_impl_wrapped(
@@ -1458,12 +1461,17 @@ def _patch_fused_norm_with_native_linear(
                 copy = _native_tp_mapping(
                     "copy_to_tensor_model_parallel_region", normalized, _module_tp_group(projection)
                 )
-                bias = getattr(projection, "bias", None)
-                return_bias = getattr(projection, "return_bias", False)
-                output = torch.nn.functional.linear(
-                    copy, projection.weight, None if return_bias else bias
-                )
-                return output, bias if return_bias else None
+                bias = _normalize_optional_bias(getattr(projection, "bias", None))
+                return_bias = _module_skips_bias_add(projection)
+                if bias is not None and not return_bias and bias.dtype != copy.dtype:
+                    output = _add_optional_bias(
+                        torch.nn.functional.linear(copy, projection.weight), bias
+                    )
+                else:
+                    output = torch.nn.functional.linear(
+                        copy, projection.weight, None if return_bias else bias
+                    )
+                return output, _returned_projection_bias(output, bias, return_bias)
 
             return integration.execute_group(
                 G1,

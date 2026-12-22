@@ -1049,7 +1049,6 @@ class VllmAttentionOperator:
         if attn_metadata is None:
             if output is None:
                 raise RuntimeError("vLLM profiling Attention requires an output buffer")
-            self._last_provenance = {"profile_only": True}
             return output.zero_()
         if query.ndim != 3:
             raise UnsupportedGroupPath("vLLM query must use [tokens, heads, head_dim]")

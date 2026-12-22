@@ -208,7 +208,7 @@ def test_from_groups_and_preset_validation():
 
     preset_sel = GroupSelection.from_groups(["G1", "G2", "G3", "G4"], preset="dense-no-g5")
     assert preset_sel.preset == "dense-no-g5"
-    assert preset_sel.validated
+    assert not preset_sel.validated
     assert preset_sel.mode_name() == "relaxed"
     assert GROUP_PRESETS["dense-no-g5"] == frozenset({"G1", "G2", "G3", "G4"})
 
@@ -308,7 +308,7 @@ def test_case_env_and_runtime_env_across_granularities():
 
     preset_group = GroupSelection.from_groups(["G1", "G2", "G3", "G4"], preset="dense-no-g5")
     assert selection_runtime_env(preset_group)[GROUP_ENV_VARS["preset"]] == "dense-no-g5"
-    assert selection_runtime_env(preset_group)[GROUP_ENV_VARS["validated"]] == "true"
+    assert selection_runtime_env(preset_group)[GROUP_ENV_VARS["validated"]] == "false"
 
 
 def test_runtime_env_plan_overrides_stale_host_preset(monkeypatch):
@@ -410,7 +410,7 @@ def test_group_default_matrix_with_and_without_g5():
     assert full_map["native"].selection.is_native()
     assert full_map["strict"].selection.is_strict()
     assert full_map["strict-no-G5"].selection.preset == "dense-no-g5"
-    assert full_map["strict-no-G5"].selection.validated
+    assert not full_map["strict-no-G5"].selection.validated
     for group in ("G1", "G3", "G4"):
         single = set(full_map[f"only-{group}"].selection.enabled_groups())
         without = set(full_map[f"strict-no-{group}"].selection.enabled_groups())

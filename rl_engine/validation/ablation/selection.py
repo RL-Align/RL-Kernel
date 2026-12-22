@@ -650,7 +650,8 @@ class GroupSelection(SerializableModel):
 
     @property
     def validated(self) -> bool:
-        return self.is_strict() or self.is_native() or self.preset is not None
+        # A named selection alone carries no numerical error bounds.
+        return self.is_strict() or self.is_native()
 
     def enabled_groups(self) -> tuple[str, ...]:
         return tuple(

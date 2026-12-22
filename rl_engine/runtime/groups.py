@@ -144,7 +144,8 @@ class GroupSwitchPlan:
 
     @property
     def validated(self) -> bool:
-        return self.mode is not RLKernelMode.RELAXED or self.preset is not None
+        # None of the relaxed group presets declare Task 1 error bounds.
+        return self.mode is not RLKernelMode.RELAXED
 
     @property
     def bitwise_consistent_eligible(self) -> bool:

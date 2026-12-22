@@ -17,36 +17,37 @@ import pytest
 import torch
 import torch.distributed as dist
 
-BASE = "63235765"
+PARITY_CASES = ((4, 872), (16, 872), (16, 873))
 ROWS, HIDDEN, VOCAB = 4, 128, 256
 
 
-def _fixed_inputs():
-    generator = torch.Generator().manual_seed(872)
+def _fixed_inputs(rows=ROWS, seed=872):
+    generator = torch.Generator().manual_seed(seed)
 
     def rand(*shape):
         return (torch.randn(shape, generator=generator) * 0.125).to("cuda", torch.bfloat16)
 
-    return rand(ROWS, HIDDEN), rand(VOCAB, HIDDEN), rand
+    return rand(rows, HIDDEN), rand(VOCAB, HIDDEN), rand
 
 
 def _sampling_metadata(*, greedy=True, seed=0, tokens=None):
     from vllm.v1.sample.logits_processor import LogitsProcessors
     from vllm.v1.sample.metadata import SamplingMetadata
 
+    rows = ROWS if tokens is None else tokens.numel()
     generators = (
         {}
         if greedy
         else {
-            index: torch.Generator(device="cuda").manual_seed(seed + index) for index in range(ROWS)
+            index: torch.Generator(device="cuda").manual_seed(seed + index) for index in range(rows)
         }
     )
     allowed_mask = None
     if tokens is not None:
-        allowed_mask = torch.ones(ROWS, VOCAB, device=tokens.device, dtype=torch.bool)
+        allowed_mask = torch.ones(rows, VOCAB, device=tokens.device, dtype=torch.bool)
         allowed_mask.scatter_(1, tokens[:, None], False)
     return SamplingMetadata(
-        temperature=None if greedy else torch.ones(ROWS, device="cuda"),
+        temperature=None if greedy else torch.ones(rows, device="cuda"),
         all_greedy=greedy,
         all_random=not greedy,
         top_p=None,
@@ -58,7 +59,7 @@ def _sampling_metadata(*, greedy=True, seed=0, tokens=None):
         frequency_penalties=torch.empty(0, device="cuda"),
         presence_penalties=torch.empty(0, device="cuda"),
         repetition_penalties=torch.empty(0, device="cuda"),
-        output_token_ids=[[] for _ in range(ROWS)],
+        output_token_ids=[[] for _ in range(rows)],
         allowed_token_ids_mask=allowed_mask,
         bad_words_token_ids={},
         logitsprocs=LogitsProcessors(),
@@ -136,19 +137,25 @@ def _baseline_main(worktree, output, rendezvous):
         with torch.no_grad():
             plan = IntegrationPlan.from_case_ids(attention="R/R", ffn="R/R", logp="R/R")
             results = {}
-            for framework, adapter in (
-                ("megatron", MegatronIntegration),
-                ("vllm", VllmIntegration),
-            ):
-                with pytest.MonkeyPatch.context() as patch:
-                    integration = adapter(plan, rl_kernel_operators={})
-                    hidden, weight, rand = _fixed_inputs()
-                    qkv, finish = _decoder_block(
-                        framework, {"G1", "G2", "G3", "G5"}, integration, hidden, rand, patch
-                    )
-                    _, results[framework] = _exercise_logp(
-                        framework, integration, finish(*qkv), weight, patch, tokens=_fixed_tokens()
-                    )
+            for rows, seed in PARITY_CASES:
+                for framework, adapter in (
+                    ("megatron", MegatronIntegration),
+                    ("vllm", VllmIntegration),
+                ):
+                    with pytest.MonkeyPatch.context() as patch:
+                        integration = adapter(plan, rl_kernel_operators={})
+                        hidden, weight, rand = _fixed_inputs(rows, seed)
+                        qkv, finish = _decoder_block(
+                            framework, {"G1", "G2", "G3", "G5"}, integration, hidden, rand, patch
+                        )
+                        _, results[framework, rows, seed] = _exercise_logp(
+                            framework,
+                            integration,
+                            finish(*qkv),
+                            weight,
+                            patch,
+                            tokens=_fixed_tokens(rows),
+                        )
             torch.save(results, output)
     finally:
         dist.destroy_process_group()
@@ -162,12 +169,17 @@ def _bits(values):
 def h200(tmp_path_factory):
     from rl_engine.backends.extension import _C
 
-    assert torch.cuda.is_available() and torch.cuda.device_count() == 1
-    assert "H200" in torch.cuda.get_device_name()
-    assert torch.cuda.get_device_capability() == (9, 0)
-    assert _C is not None and hasattr(_C, "linear_logp_local_bf16_forward")
+    if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
+        pytest.skip("requires one visible NVIDIA H200")
+    if "H200" not in torch.cuda.get_device_name() or torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip("requires NVIDIA H200 (SM90)")
+    if _C is None or not hasattr(_C, "linear_logp_local_bf16_forward"):
+        pytest.skip("requires the SM90 RL-Kernel extension")
+    if not dist.is_nccl_available():
+        pytest.skip("requires NCCL")
+    pytest.importorskip("vllm")
+    pytest.importorskip("megatron.core")
     run_dir = tmp_path_factory.mktemp("issue872-h200")
-    assert run_dir.is_relative_to("/tmp")
     dist.init_process_group("nccl", init_method=f"file://{run_dir / 'nccl'}", rank=0, world_size=1)
     try:
         yield run_dir
@@ -186,11 +198,18 @@ def independent_baseline(h200):
     def git(*args, cwd=repo):
         return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
 
-    git("worktree", "add", "--detach", str(worktree), BASE)
+    target = os.getenv("RL_KERNEL_GROUP_BASELINE", "upstream/areal-dev")
+    try:
+        base = git("merge-base", "HEAD", target)
+    except subprocess.CalledProcessError:
+        pytest.skip("fetch areal-dev or set RL_KERNEL_GROUP_BASELINE to its local revision")
+    assert base != git("rev-parse", "HEAD"), "parity requires an independent base revision"
+    assert not git("diff", "--name-only", base, "HEAD", "--", "csrc", "build_tools")
+    git("worktree", "add", "--detach", str(worktree), base)
     extension = worktree / "rl_engine" / Path(_C.__file__).name
     try:
         extension.symlink_to(Path(_C.__file__).resolve())
-        assert git("rev-parse", "HEAD", cwd=worktree).startswith(BASE)
+        assert git("rev-parse", "HEAD", cwd=worktree) == base
         assert git("status", "--porcelain", cwd=worktree) == ""
         env = dict(os.environ, PYTHONPATH=str(worktree), PYTHONDONTWRITEBYTECODE="1")
         env["RL_KERNEL_MODE"] = "strict"
@@ -333,11 +352,12 @@ def _decoder_block(framework, selected, integration, hidden, rand, monkeypatch):
         qkv_project = lambda x: LinearMethod().apply(model.qkv_proj, x)  # noqa: E731
         o_project = lambda x: model.o_proj.forward(x)[0]  # noqa: E731
 
+    rows = hidden.size(0)
     normalized = norm(hidden) if "G1" in selected else hidden
     qkv = qkv_project(normalized)
-    query, key, value = (x.contiguous().reshape(ROWS, 1, HIDDEN) for x in qkv.chunk(3, dim=-1))
+    query, key, value = (x.contiguous().reshape(rows, 1, HIDDEN) for x in qkv.chunk(3, dim=-1))
     if "G1" in selected:
-        positions = torch.arange(ROWS, device="cuda")
+        positions = torch.arange(rows, device="cuda")
         base = 10000.0
         if train:
             rotary_dim = torch.arange(0, HIDDEN, 2, device="cuda", dtype=torch.float32)
@@ -355,7 +375,7 @@ def _decoder_block(framework, selected, integration, hidden, rand, monkeypatch):
             )
         else:
             with set_current_vllm_config(VllmConfig()):
-                rope = Rotary(HIDDEN, HIDDEN, ROWS, base, True, torch.bfloat16).cuda()
+                rope = Rotary(HIDDEN, HIDDEN, rows, base, True, torch.bfloat16).cuda()
             query, key = rope.forward_cuda(positions, query, key)
 
     def native(*_):
@@ -405,14 +425,14 @@ def _decoder_block(framework, selected, integration, hidden, rand, monkeypatch):
                 args = (NS(), q.unsqueeze(1), k.unsqueeze(1), v.unsqueeze(1), None)
             else:
                 cache = torch.zeros((2, 1, 16, 1, HIDDEN), device=v.device, dtype=v.dtype)
-                cache[0, 0, :ROWS] = k
-                cache[1, 0, :ROWS] = v
+                cache[0, 0, :rows] = k
+                cache[1, 0, :rows] = v
                 metadata = NS(
                     block_table=torch.tensor([[0]], device="cuda", dtype=torch.int32),
-                    query_start_loc=torch.tensor([0, ROWS], device="cuda", dtype=torch.int32),
-                    seq_lens=torch.tensor([ROWS], device="cuda", dtype=torch.int32),
-                    num_actual_tokens=ROWS,
-                    max_seq_len=ROWS,
+                    query_start_loc=torch.tensor([0, rows], device="cuda", dtype=torch.int32),
+                    seq_lens=torch.tensor([rows], device="cuda", dtype=torch.int32),
+                    num_actual_tokens=rows,
+                    max_seq_len=rows,
                 )
                 impl = NS(head_size=HIDDEN, num_heads=1, num_kv_heads=1, scale=HIDDEN**-0.5)
                 args = (impl, object(), q, k, v, cache, metadata)
@@ -430,8 +450,8 @@ def _decoder_block(framework, selected, integration, hidden, rand, monkeypatch):
     return (query, key, value), finish
 
 
-def _fixed_tokens():
-    return torch.tensor([8, 72, 87, 200], device="cuda")
+def _fixed_tokens(rows):
+    return torch.tensor([8, 72, 87, 200], device="cuda").repeat((rows + 3) // 4)[:rows]
 
 
 def _unexpected_native(*_):
@@ -513,11 +533,71 @@ def test_independent_gpu_groups(h200, monkeypatch, group, framework):
         _exercise_logp(framework, integration, hidden, weight, monkeypatch)
     integration.assert_groups_ready()
     payload = integration.readback()
-    assert not payload["deviated_from_preset"]
+    assert payload["deviated_from_preset"] == (group == "G1")
+    if group == "G1":
+        _assert_native_rope(payload, framework)
     assert all(
         group == name or item["actual_backend"] == "unobserved"
         for name, item in payload["groups"].items()
     )
+
+
+def _assert_native_rope(payload, framework):
+    rope = payload["groups"]["G1"]["subpaths"]["rope"]
+    assert rope["actual_backend"] == f"{framework}.production.rope"
+    assert rope["fallback"] and "CUDA RoPE" in rope["fallback_reason"]
+    assert rope["call_count"] == (2 if framework == "megatron" else 1)
+    assert payload["deviated_from_preset"]
+
+
+@pytest.mark.parametrize("framework", ["megatron", "vllm"])
+@torch.no_grad()
+def test_cuda_strict_rejects_native_rope(h200, monkeypatch, framework):
+    from rl_engine.integrations.common.runtime import FrameworkOperatorIntegration
+    from rl_engine.runtime.plan import IntegrationPlan
+
+    integration = FrameworkOperatorIntegration(
+        framework=framework,
+        target="training" if framework == "megatron" else "rollout",
+        plan=IntegrationPlan.from_mode("strict"),
+        rl_kernel_operators={},
+    )
+    hidden, _, rand = _fixed_inputs()
+    with pytest.raises(RuntimeError, match="G1.rope strict route: CUDA RoPE"):
+        _decoder_block(framework, {"G1", "G2", "G3", "G5"}, integration, hidden, rand, monkeypatch)
+    rope = integration.readback()["groups"]["G1"]["subpaths"]["rope"]
+    assert rope["fallback"] and rope["call_count"] == 0
+    assert rope["actual_backend"] == "unobserved"
+    with pytest.raises(RuntimeError, match="G1.rope"):
+        integration.assert_groups_ready()
+
+
+@pytest.mark.parametrize("framework", ["megatron", "vllm"])
+@torch.no_grad()
+def test_single_rank_g5_noop(h200, monkeypatch, framework):
+    from rl_engine.integrations.common.runtime import FrameworkOperatorIntegration
+    from rl_engine.runtime.plan import IntegrationPlan
+
+    integration = FrameworkOperatorIntegration(
+        framework=framework,
+        target="training" if framework == "megatron" else "rollout",
+        plan=IntegrationPlan.from_groups("G2,G3,G4,G5"),
+        rl_kernel_operators={},
+    )
+    hidden, weight, rand = _fixed_inputs()
+    qkv, finish = _decoder_block(
+        framework, {"G2", "G3", "G5"}, integration, hidden, rand, monkeypatch
+    )
+    _exercise_logp(framework, integration, finish(*qkv), weight, monkeypatch)
+    integration.assert_groups_ready()
+    g5 = integration.readback()["groups"]["G5"]
+    assert (g5["actual_backend"], g5["call_count"], g5["tp_world"], g5["cp_world"]) == (
+        "none",
+        0,
+        1,
+        1,
+    )
+    assert not integration.readback()["deviated_from_preset"]
 
 
 def _assert_bitwise(actual, expected):
@@ -525,8 +605,11 @@ def _assert_bitwise(actual, expected):
     assert mismatches == 0, f"{mismatches} selected logp bit-pattern mismatches"
 
 
+@pytest.mark.parametrize(("rows", "seed"), PARITY_CASES)
 @torch.no_grad()
-def test_chained_decoder_block_bitwise_parity(h200, independent_baseline, monkeypatch):
+def test_chained_decoder_block_bitwise_parity(
+    h200, independent_baseline, monkeypatch, rows, seed, record_property
+):
     from rl_engine.integrations.common.runtime import FrameworkOperatorIntegration
     from rl_engine.runtime.plan import IntegrationPlan
 
@@ -536,12 +619,12 @@ def test_chained_decoder_block_bitwise_parity(h200, independent_baseline, monkey
             integration = FrameworkOperatorIntegration(
                 framework=framework,
                 target="training" if framework == "megatron" else "rollout",
-                plan=IntegrationPlan.from_mode("strict"),
+                plan=IntegrationPlan.from_mode("relaxed", preset="dense-no-g5"),
                 rl_kernel_operators={},
             )
-            hidden, weight, rand = _fixed_inputs()
+            hidden, weight, rand = _fixed_inputs(rows, seed)
             qkv, finish = _decoder_block(
-                framework, {"G1", "G2", "G3", "G5"}, integration, hidden, rand, patch
+                framework, {"G1", "G2", "G3"}, integration, hidden, rand, patch
             )
             score = partial(
                 _exercise_logp,
@@ -549,22 +632,17 @@ def test_chained_decoder_block_bitwise_parity(h200, independent_baseline, monkey
                 integration,
                 weight=weight,
                 monkeypatch=patch,
-                tokens=_fixed_tokens(),
+                tokens=_fixed_tokens(rows),
             )
 
             _, logp = score(finish(*qkv))
-            _assert_bitwise(logp, independent_baseline[framework])
+            _assert_bitwise(logp, independent_baseline[framework, rows, seed])
             integration.assert_groups_ready()
-            g5 = integration.readback()["groups"]["G5"]
-            assert (g5["actual_backend"], g5["call_count"], g5["tp_world"], g5["cp_world"]) == (
-                "none",
-                0,
-                1,
-                1,
-            )
+            _assert_native_rope(integration.readback(), framework)
             if framework == "megatron":
                 megatron_qkv, megatron_logp = qkv, logp
             else:
+                record_property("native_rope_mismatches", int((logp != megatron_logp).sum()))
                 meg_q, meg_k, meg_v = megatron_qkv
                 # V comes from the same QKV weights and is never rotated.
                 assert torch.equal(qkv[2], meg_v)
@@ -732,6 +810,7 @@ def test_fullgraph_installed_vllm_rmsnorm_records_success(h200, monkeypatch):
         assert evidence["call_count"] == count
         assert evidence["actual_backend"] == "rlkernel.rms_norm.strict.v1"
     rope.forward_cuda(torch.arange(ROWS, device="cuda"), hidden.clone(), hidden.clone())
+    _assert_native_rope(integration.readback(), "vllm")
     integration.assert_groups_ready()
 
 

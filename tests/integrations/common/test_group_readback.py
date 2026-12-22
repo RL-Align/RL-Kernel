@@ -18,6 +18,33 @@ def _integration(plan):
     )
 
 
+@pytest.mark.parametrize("unsupported", [False, True])
+def test_profile_does_not_satisfy_group_readiness_or_taint_next_call(unsupported):
+    integration = _integration(IntegrationPlan.from_groups("G3"))
+    integration.record_installed_hook("attention", "attention.forward")
+
+    def attention(profile):
+        if profile and unsupported:
+            raise UnsupportedGroupPath("profile metadata")
+        return "profile" if profile else "real"
+
+    attention.backend_id = "rlkernel.attention"
+    integration.install_operator("attention", attention)
+    native = Mock(return_value="native")
+    result = integration.execute("attention", native, True, profile_only=True)
+    assert result == ("native" if unsupported else "profile")
+    first = integration.readback()
+    assert first["profile_calls"] == {"attention": 1}
+    assert not first["deviated_from_preset"]
+    with pytest.raises(RuntimeError, match="G3.attention_core unobserved"):
+        integration.assert_groups_ready()
+
+    assert integration.execute("attention", native, False) == "real"
+    integration.assert_groups_ready()
+    assert integration.readback()["groups"]["G3"]["call_count"] == 1
+    assert native.call_count == int(unsupported)
+
+
 def test_only_enabled_groups_require_an_installed_operator():
     integration = _integration(IntegrationPlan.from_groups("G4"))
     native = Mock(return_value="native")

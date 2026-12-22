@@ -373,6 +373,7 @@ class FrameworkOperatorIntegration:
         backend: str,
         coupled_collective: str | None = None,
         provenance_source: Callable[..., Any] | None = None,
+        profile_only: bool = False,
     ) -> Any:
         if not self.plan.group_enabled(group):
             if native is None:
@@ -383,6 +384,8 @@ class FrameworkOperatorIntegration:
         try:
             result = operator()
         except UnsupportedGroupPath as exc:
+            if profile_only and not self.fail_on_fallback and native is not None:
+                return native()
             return self._fallback_group(group, subpath, native, str(exc), coupled_collective)
         compiling = torch._dynamo.is_compiling()
         provenance = _execution_provenance(
@@ -392,7 +395,7 @@ class FrameworkOperatorIntegration:
             result=result,
             infer_platform=not compiling,
         )
-        if _contains_profile_only(provenance):
+        if profile_only or _contains_profile_only(provenance):
             return result
         if _contains_fallback(provenance):
             reason = f"operator reported fallback to {_actual_backend(provenance) or 'native'}"
@@ -600,7 +603,7 @@ class FrameworkOperatorIntegration:
                     )
                 return operator(*args, **kwargs)
 
-            return self.execute_group(
+            result = self.execute_group(
                 group,
                 subpath,
                 run_operator,
@@ -608,7 +611,11 @@ class FrameworkOperatorIntegration:
                 backend=getattr(operator, "backend_id", f"rlkernel.{subpath}"),
                 coupled_collective="ffn_collective" if normalized == "ffn" else None,
                 provenance_source=operator,
+                profile_only=profile_only,
             )
+            if profile_only and not torch._dynamo.is_compiling():
+                self.record_profile_call(normalized)
+            return result
         if not callable(native):
             raise TypeError("native operator must be callable")
         implementation = self.plan.implementation_for(normalized, self.target)
