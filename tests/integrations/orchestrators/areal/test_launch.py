@@ -65,6 +65,7 @@ actor:
       env_vars: {}
 ref:
   backend: ${actor.backend}
+  scheduling_strategy: {type: colocation, target: actor, fork: false}
   scheduling_spec: ${actor.scheduling_spec}
 rollout:
   backend: vllm:d4p1t1
@@ -548,7 +549,11 @@ def test_a_strict_run_with_two_context_parallelisms_is_refused(tmp_path: Path) -
 
 
 def _write_readbacks(
-    directory: Path, *, calls: int = 1, modules: tuple[str, ...] = ("attention", "ffn", "logp")
+    directory: Path,
+    *,
+    calls: int = 1,
+    modules: tuple[str, ...] = ("attention", "ffn", "logp"),
+    workers: int = 4,
 ) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     for target, framework in (("training", "megatron"), ("rollout", "vllm")):
@@ -589,9 +594,10 @@ def _write_readbacks(
                 for module in cases
             },
         }
-        (directory / f"{framework}-{target}-1.json").write_text(
-            json.dumps(payload), encoding="utf-8"
-        )
+        for worker in range(workers):
+            (directory / f"{framework}-{target}-{worker}.json").write_text(
+                json.dumps(payload), encoding="utf-8"
+            )
 
 
 def _run_launch(
@@ -699,14 +705,14 @@ def test_a_failing_launcher_is_not_relabelled(areal_config: Path, tmp_path: Path
     )
 
 
-def test_a_non_strict_run_is_not_judged(areal_config: Path, tmp_path: Path) -> None:
+def test_observe_requires_native_operator_calls(areal_config: Path, tmp_path: Path) -> None:
     readback = tmp_path / "readbacks"
 
     def run(command, environment):
         _write_readbacks(readback, calls=0)
         return 0
 
-    assert _run_launch(tmp_path, areal_config, mode="observe", readback=readback, run=run) == 0
+    assert _run_launch(tmp_path, areal_config, mode="observe", readback=readback, run=run) == 1
 
 
 def test_a_strict_run_without_readbacks_warns_instead_of_claiming_readiness(
@@ -976,10 +982,13 @@ def test_real_vocab_size_cli_and_canonical_vocab_flow_to_channels(
     assert rollout_env[PADDED_VOCAB_ENV] == "151936"
 
 
-def test_local_config_json_resolves_real_vocab_size_in_strict_mode(tmp_path: Path) -> None:
+@pytest.mark.parametrize("real", [151643, 151936])
+def test_local_config_json_resolves_real_vocab_size_in_strict_mode(
+    tmp_path: Path, real: int
+) -> None:
     model_dir = tmp_path / "local-model"
     model_dir.mkdir()
-    (model_dir / "config.json").write_text(json.dumps({"vocab_size": 151643}), encoding="utf-8")
+    (model_dir / "config.json").write_text(json.dumps({"vocab_size": real}), encoding="utf-8")
     cfg = tmp_path / "local-model.yaml"
     cfg.write_text(
         f"model_dir: {model_dir}\n" + AREAL_CONFIG.replace("Qwen/Qwen3-8B", "${model_dir}"),
@@ -988,12 +997,12 @@ def test_local_config_json_resolves_real_vocab_size_in_strict_mode(tmp_path: Pat
 
     plan = _prepare(cfg, tmp_path, mode="strict", real_vocab_size=None)
 
-    assert plan.real_vocab_size == 151643
+    assert plan.real_vocab_size == real
     payload = json.loads(plan.config_path.read_text(encoding="utf-8"))
-    assert payload[REAL_VOCAB_FIELD] == 151643
-    assert plan.environment[REAL_VOCAB_ENV] == "151643"
+    assert payload[REAL_VOCAB_FIELD] == real
+    assert plan.environment[REAL_VOCAB_ENV] == str(real)
     assert plan.environment[PADDED_VOCAB_ENV] == "151936"
-    assert "real vocab=151643" in plan.describe()
+    assert f"real vocab={real}" in plan.describe()
 
 
 def test_local_config_json_real_vocab_without_canonical_vocab_is_refused(
@@ -1065,8 +1074,13 @@ def test_real_vocab_size_conflicts_are_refused(
         )
 
     monkeypatch.delenv(REAL_VOCAB_ENV, raising=False)
-    for bad_real, bad_padded in ((151936, 151936), (151643, 151937)):
-        with pytest.raises(SystemExit, match="must be smaller than an even"):
+    for bad_real, bad_padded, match in (
+        (0, 151936, "must be a positive integer"),
+        (-1, 151936, "must be a positive integer"),
+        (151938, 151936, "positive and at most the even"),
+        (151643, 151937, "positive and at most the even"),
+    ):
+        with pytest.raises(SystemExit, match=match):
             _prepare(
                 areal_config,
                 tmp_path,
@@ -1128,6 +1142,128 @@ def test_observe_clears_stale_rollout_strict_values(tmp_path):
     assert "RL_KERNEL_STRICT_CANONICAL_TP" not in env
     assert "VIME_RL_KERNEL_STALE" not in env
     assert env["USER"] == "keep"
+
+
+def test_native_strict_variant_and_cli_overrides(tmp_path, areal_config):
+    model = tmp_path / "model with spaces"
+    model.mkdir()
+    (model / "config.json").write_text(json.dumps({"vocab_size": REAL_VOCAB}))
+    original = areal_config.read_bytes()
+    overrides = [f"actor.path={json.dumps(str(model))}", "+total_train_steps=2"]
+    work = tmp_path / "generated"
+    readbacks = tmp_path / "readbacks"
+    verify_json = tmp_path / "verify.json"
+
+    def run(command, environment):
+        assert command == [
+            "/opt/python",
+            "train.py",
+            "--config",
+            str(work / launch.CONFIG_YAML_NAME),
+            *overrides,
+        ]
+        assert environment["RL_KERNEL_ATTENTION_CASE"] == "P/P"
+        assert environment["RL_KERNEL_FFN_CASE"] == environment["RL_KERNEL_LOGP_CASE"] == "R/R"
+        assert environment[REAL_VOCAB_ENV] == str(REAL_VOCAB)
+        _write_readbacks(readbacks, modules=("ffn", "logp"))
+        return 0
+
+    assert (
+        launch.main(
+            [
+                "--areal-config",
+                str(areal_config),
+                "--mode",
+                "strict",
+                "--variant",
+                "strict-no-attention",
+                "--injection",
+                "native",
+                "--script",
+                "train.py",
+                "--python",
+                "/opt/python",
+                "--canonical-vocab-size",
+                str(CANONICAL_VOCAB),
+                "--readback-dir",
+                str(readbacks),
+                "--work-dir",
+                str(work),
+                "--verify-output",
+                str(verify_json),
+                "--areal-override",
+                overrides[0],
+                "--areal-override",
+                overrides[1],
+            ],
+            run=run,
+        )
+        == 0
+    )
+    rewritten = yaml.safe_load((work / launch.CONFIG_YAML_NAME).read_text())
+    worker_config = rewritten["actor"]["megatron"]["numerics_options"]
+    assert ArealConfig.from_mapping(worker_config).plan.cases["attention"].case_id == "P/P"
+    assert areal_config.read_bytes() == original
+    assert json.loads(verify_json.read_text())["ok"] is True
+
+
+def test_strict_launch_rejects_missing_sibling_workers(areal_config, tmp_path, capsys):
+    def run(_command, environment):
+        _write_readbacks(Path(environment["RL_KERNEL_READBACK_DIR"]), workers=3)
+        return 0
+
+    assert (
+        _run_launch(tmp_path, areal_config, mode="strict", readback=tmp_path / "readbacks", run=run)
+        == 1
+    )
+    assert "training: expected 4 worker readbacks, found 3" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("override", "training"),
+    [
+        ((), 4),
+        (("ref.scheduling_strategy={type: colocation, target: actor}",), 8),
+        (("ref.scheduling_strategy.fork=true",), 8),
+        (("ref.scheduling_strategy.type=separation",), 8),
+        (("ref.scheduling_strategy.type=separation", "actor.kl_ctl=0"), 4),
+    ],
+)
+def test_observe_counts_resolved_local_processes(areal_config, tmp_path, override, training):
+    plan = launch.prepare(
+        areal_config=areal_config,
+        mode="observe",
+        readback_dir=str(tmp_path / "readbacks"),
+        script="examples/math/gsm8k_rl.py",
+        areal_overrides=(*override, "rollout.backend=vllm:d2p2t3"),
+    )
+    assert plan.expected_worker_counts == {"training": training, "rollout": 12}
+
+
+@pytest.mark.parametrize(
+    ("configured_real", "padded", "message"),
+    [
+        (130, 130, "multiple of 64"),
+        (192, 192, "real vocabulary 192 does not match model vocab_size 130"),
+    ],
+)
+def test_local_tied_qwen_vocab_is_checked_before_launch(tmp_path, configured_real, padded, message):
+    model = tmp_path / "local-model"
+    model.mkdir()
+    (model / "config.json").write_text(
+        json.dumps({"model_type": "qwen2", "vocab_size": 130, "tie_word_embeddings": True})
+    )
+    config = tmp_path / "local-model.yaml"
+    config.write_text(AREAL_CONFIG.replace("Qwen/Qwen3-8B", str(model)))
+    with pytest.raises(SystemExit, match=message):
+        launch.prepare(
+            areal_config=config,
+            mode="strict",
+            real_vocab_size=configured_real,
+            canonical_vocab_size=padded,
+            work_dir=tmp_path / "work",
+        )
+    assert not (tmp_path / "work").exists()
 
 
 @pytest.mark.parametrize("strategy", ["cmd", "env", "native"])
@@ -1259,6 +1395,45 @@ def test_launch_preserves_unrelated_environment_interpolations(tmp_path, monkeyp
 
 
 @pytest.mark.parametrize("strategy", ["cmd", "env", "native"])
+@pytest.mark.parametrize("role", ["actor", "ref"])
+@pytest.mark.parametrize("has_backend", [False, True])
+def test_planning_override_restores_backend_on_aliased_role(
+    areal_config, tmp_path, strategy, role, has_backend
+):
+    """A role alias is a YAML template, and its add/replace override targets the emitted role."""
+    document = yaml.safe_load(AREAL_CONFIG)
+    alias = f"backend_{role}"
+    section = document[role]
+    section["scheduling_spec"] = document["actor"]["scheduling_spec"]
+    stock_backend = "megatron:d2p1t1"
+    if has_backend:
+        section["backend"] = stock_backend
+    else:
+        section.pop("backend", None)
+    document[alias] = section
+    document[role] = f"${{{alias}}}"
+    areal_config.write_text(yaml.safe_dump(document))
+    override = f"{'' if has_backend else '+'}{role}.backend=megatron:d4p1t1"
+
+    plan = _prepare(areal_config, tmp_path, injection=strategy, areal_overrides=[override])
+
+    assert plan.command[-1] == override
+    result = yaml.safe_load(plan.yaml_path.read_text())
+    assert alias not in result
+    if has_backend:
+        assert result[role]["backend"] == stock_backend
+    else:
+        assert "backend" not in result[role]
+    if strategy == "native":
+        assert result[role]["megatron"]["numerics_backend"] == "rl_kernel"
+    elif strategy == "cmd":
+        assert injection.WORKER_ENTRY_MODULE in result[role]["scheduling_spec"][0]["cmd"]
+    else:
+        env = result["actor"]["scheduling_spec"][0]["env_vars"]
+        assert env["RLK_AREAL_CONFIG"] == str(plan.config_path)
+
+
+@pytest.mark.parametrize("strategy", ["cmd", "env", "native"])
 @pytest.mark.parametrize("mode", ["strict", "off"])
 @pytest.mark.parametrize("kl_ctl", [None, 0])
 def test_worker_only_paths_remain_lazy(areal_config, tmp_path, monkeypatch, strategy, mode, kl_ctl):
@@ -1291,6 +1466,146 @@ def test_local_vocab_inspection_reports_unavailable_worker_path(
 
     with pytest.raises(SystemExit, match=r"actor\.path:.*RLK_TEST_UNUSED"):
         _prepare(areal_config, tmp_path, real_vocab_size=None)
+
+
+@pytest.mark.parametrize("strategy", ["cmd", "env", "native"])
+@pytest.mark.parametrize("disabled", [False, True])
+def test_target_alias_overrides_feed_planning_and_runtime(
+    areal_config, tmp_path, strategy, disabled
+):
+    document = yaml.safe_load(AREAL_CONFIG)
+    actor = document.pop("actor")
+    actor.pop("kl_ctl")
+    ref = document.pop("ref")
+    ref["backend"] = "megatron:d1p1t2"
+    ref.pop("scheduling_strategy")
+    document["backend_actor"] = actor
+    document["tokenizer_path"] = "${backend_actor.path}"
+    document["actor_alias"] = "${backend_actor}"
+    document["actor"] = "${actor_alias}"
+    document["backend_ref"] = ref
+    document["ref"] = "${backend_ref}"
+    areal_config.write_text(yaml.safe_dump(document))
+    overrides = [
+        "+backend_actor.kl_ctl=0",
+        "backend_ref.backend=megatron:d2p1t1",
+    ]
+    if not disabled:
+        overrides.append("++backend_actor.kl_ctl=0.1")
+
+    plan = _prepare(
+        areal_config,
+        tmp_path,
+        injection=strategy,
+        areal_overrides=overrides,
+        readback_dir=str(tmp_path / "readback"),
+    )
+
+    assert plan.expected_worker_counts["training"] == (4 if disabled else 6)
+    expected_overrides = ["+actor.kl_ctl=0", "ref.backend=megatron:d2p1t1"]
+    if not disabled:
+        expected_overrides.append("actor.kl_ctl=0.1")
+    assert plan.command[-len(expected_overrides) :] == expected_overrides
+    emitted = yaml.safe_load(plan.yaml_path.read_text())
+    assert not {"backend_actor", "backend_ref", "actor_alias"} & emitted.keys()
+    assert emitted["tokenizer_path"] == actor["path"]
+    assert "kl_ctl" not in emitted["actor"]
+    if strategy == "native":
+        assert emitted["actor"]["megatron"]["numerics_backend"] == "rl_kernel"
+    elif strategy == "cmd":
+        assert injection.WORKER_ENTRY_MODULE in emitted["actor"]["scheduling_spec"][0]["cmd"]
+    else:
+        assert emitted["actor"]["scheduling_spec"][0]["env_vars"]["RLK_AREAL_CONFIG"] == str(
+            plan.config_path
+        )
+
+    assert emitted["ref"]["backend"] == "megatron:d1p1t2"
+    if disabled:
+        assert "ref" not in plan.rewritten_roles
+
+
+def test_role_and_target_overrides_keep_cli_order(areal_config, tmp_path):
+    document = yaml.safe_load(AREAL_CONFIG)
+    document["ref"].pop("scheduling_strategy")
+    document["backend_actor"] = document["actor"]
+    document["actor"] = "${backend_actor}"
+    areal_config.write_text(yaml.safe_dump(document))
+    overrides = ["actor.backend=megatron:d2p1t1", "backend_actor.backend=megatron:d3p1t1"]
+
+    plan = _prepare(
+        areal_config,
+        tmp_path,
+        areal_overrides=overrides,
+        readback_dir=str(tmp_path / "readback"),
+    )
+
+    assert plan.expected_worker_counts["training"] == 6
+    assert plan.command[-2:] == [overrides[0], "actor.backend=megatron:d3p1t1"]
+    emitted = yaml.safe_load(plan.yaml_path.read_text())
+    assert emitted["actor"]["backend"] == document["backend_actor"]["backend"]
+
+
+@pytest.mark.parametrize(
+    ("override", "message"),
+    [
+        ("+actor.kl_ctl=0.2", r"actor\.kl_ctl already exists"),
+        ("total_train_steps=2", "total_train_steps is missing"),
+    ],
+)
+def test_launch_rejects_invalid_override_operators(areal_config, tmp_path, override, message):
+    with pytest.raises(ValueError, match=message):
+        _prepare(areal_config, tmp_path, areal_overrides=[override])
+
+
+def test_launch_forwards_upsert_for_present_and_missing_fields(areal_config, tmp_path):
+    overrides = ["++actor.kl_ctl=0", "++total_train_steps=2"]
+    plan = _prepare(areal_config, tmp_path, areal_overrides=overrides, injection="native")
+    assert plan.command[-2:] == overrides
+    generated = yaml.safe_load(plan.yaml_path.read_text())
+    assert generated["actor"]["kl_ctl"] == 0.1
+    assert "total_train_steps" not in generated
+    assert "ref" not in plan.rewritten_roles
+
+
+def test_launch_counts_and_injects_reference_with_default_kl_ctl(areal_config, tmp_path):
+    document = yaml.safe_load(AREAL_CONFIG)
+    document["actor"].pop("kl_ctl")
+    document["actor"]["backend"] = "megatron:d1p1t1"
+    document["ref"]["backend"] = "megatron:d2p1t1"
+    document["ref"].pop("scheduling_strategy")
+    areal_config.write_text(yaml.safe_dump(document))
+
+    plan = _prepare(
+        areal_config, tmp_path, injection="native", readback_dir=str(tmp_path / "readbacks")
+    )
+
+    assert plan.expected_worker_counts["training"] == 3
+    assert "ref" in plan.rewritten_roles
+    emitted = yaml.safe_load(plan.yaml_path.read_text())
+    assert "kl_ctl" not in emitted["actor"]
+    assert emitted["ref"]["megatron"]["numerics_backend"] == "rl_kernel"
+
+
+@pytest.mark.parametrize(("raw", "training"), [("1e-2", 3), ("1E-2", 3), ("1e2", 3), ("0", 1)])
+def test_kl_ctl_overrides_drive_reference_worker_planning(areal_config, tmp_path, raw, training):
+    document = yaml.safe_load(AREAL_CONFIG)
+    document["actor"]["backend"] = "megatron:d1p1t1"
+    document["ref"]["backend"] = "megatron:d2p1t1"
+    document["ref"].pop("scheduling_strategy")
+    areal_config.write_text(yaml.safe_dump(document))
+    override = f"++actor.kl_ctl={raw}"
+
+    plan = _prepare(
+        areal_config,
+        tmp_path,
+        injection="native",
+        readback_dir=str(tmp_path / "readbacks"),
+        areal_overrides=[override],
+    )
+
+    assert plan.expected_worker_counts["training"] == training
+    assert ("ref" in plan.rewritten_roles) == (training > 1)
+    assert plan.command[-1] == override
 
 
 @pytest.fixture
@@ -1425,21 +1740,25 @@ def symlinked_areal_config(areal_config, tmp_path):
 
 @pytest.mark.parametrize("entrypoint", ["prepare", "launch", "dry-run"])
 @pytest.mark.parametrize("sidecar_directory", ["link", "target"])
+@pytest.mark.parametrize("option", ["--output", "--verify-output"])
 def test_symlink_input_protects_shared_sidecars(
-    tmp_path, symlinked_areal_config, entrypoint, sidecar_directory
+    tmp_path, symlinked_areal_config, entrypoint, sidecar_directory, option
 ):
     source = symlinked_areal_config
     directory = source.parent if sidecar_directory == "link" else source.resolve().parent
     sidecar = directory / launch.CONFIG_FILE_NAME
     sidecar.write_text("{}\n", encoding="utf-8")
     output = tmp_path / "new" / "run.yaml"
+    options = {"output": output}
+    options[option[2:].replace("-", "_")] = sidecar
 
-    with pytest.raises(SystemExit, match=r"--output .* must differ from --areal-config"):
+    with pytest.raises(SystemExit, match=rf"{option} .* must differ from --areal-config"):
         if entrypoint == "prepare":
-            launch.prepare(areal_config=source, mode="off", script="train.py", output=sidecar)
+            launch.prepare(areal_config=source, mode="off", script="train.py", **options)
         else:
             args = ["--areal-config", str(source), "--mode", "off", "--script", "train.py"]
-            args.extend(["--output", str(sidecar)])
+            for label, path in options.items():
+                args.extend([f"--{label.replace('_', '-')}", str(path)])
             if entrypoint == "dry-run":
                 args.append("--dry-run")
             launch.main(args, run=lambda *_: pytest.fail("the trainer must not start"))
@@ -1540,3 +1859,112 @@ def test_prepare_refuses_file_in_explicit_directory_path(tmp_path, areal_config,
     ):
         launch.prepare(areal_config=areal_config, mode="off", script="train.py", **{option: path})
     assert set(tmp_path.rglob("*")) == directories
+
+
+@pytest.mark.parametrize("entry", ["prepare", "launch", "dry-run"])
+@pytest.mark.parametrize("alias", ["direct", "relative", "symlink", "hardlink"])
+@pytest.mark.parametrize(
+    ("name", "label"),
+    [
+        ("input", "--areal-config"),
+        ("run.yaml", "--output"),
+        ("run.yaml.rlk-areal-config.json", "runtime JSON"),
+        ("run.yaml.rlk-areal-config.lock", "runtime lock"),
+        ("sitecustomize.py", "sitecustomize"),
+    ],
+)
+def test_verify_output_cannot_alias_input_or_generated_artifacts(
+    tmp_path, monkeypatch, areal_config, entry, alias, name, label
+):
+    monkeypatch.chdir(tmp_path)
+    work = tmp_path / "generated"
+    target = areal_config if name == "input" else work / name
+    verdict = target
+    if alias == "relative":
+        verdict = target.relative_to(tmp_path)
+    elif alias in ("symlink", "hardlink"):
+        verdict = tmp_path / "verdict.json"
+        if alias == "symlink":
+            verdict.symlink_to(target)
+        else:
+            if target != areal_config:
+                work.mkdir()
+                target.write_text("existing artifact", encoding="utf-8")
+            verdict.hardlink_to(target)
+    before = {
+        path: (path.lstat().st_ino, path.read_bytes() if path.is_file() else None)
+        for path in tmp_path.rglob("*")
+    }
+    with pytest.raises(SystemExit, match=rf"--verify-output .* must differ from {label}"):
+        if entry == "prepare":
+            launch.prepare(
+                areal_config=areal_config,
+                output=work / "run.yaml",
+                verify_output=verdict,
+                readback_dir=str(tmp_path / "reads"),
+                mode="observe",
+                script="train.py",
+                injection="env",
+            )
+        else:
+            args = [
+                "--areal-config",
+                str(areal_config),
+                "--mode",
+                "observe",
+                "--script",
+                "train.py",
+                "--injection",
+                "env",
+                "--output",
+                str(work / "run.yaml"),
+                "--verify-output",
+                str(verdict),
+                "--readback-dir",
+                str(tmp_path / "reads"),
+            ]
+            if entry == "dry-run":
+                args.append("--dry-run")
+            launch.main(args, run=lambda *_: pytest.fail("the trainer must not start"))
+    assert {
+        path: (path.lstat().st_ino, path.read_bytes() if path.is_file() else None)
+        for path in tmp_path.rglob("*")
+    } == before
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_readback_directory_cannot_alias_verify_output(tmp_path, areal_config, dry_run):
+    readback = tmp_path / "reads"
+    output = tmp_path / "verdict.json"
+    output.symlink_to(readback)
+    args = [
+        "--areal-config",
+        str(areal_config),
+        "--mode",
+        "observe",
+        "--readback-dir",
+        str(readback),
+        "--verify-output",
+        str(output),
+        "--script",
+        "train.py",
+    ]
+    if dry_run:
+        args.append("--dry-run")
+    with pytest.raises(SystemExit, match=r"--readback-dir .* must differ from --verify-output"):
+        launch.main(args, run=lambda *_: pytest.fail("the trainer must not start"))
+    assert not readback.exists()
+    assert not (tmp_path / "reads-generated").exists()
+
+
+def test_verify_output_cannot_replace_default_runtime_json(tmp_path, areal_config):
+    work = tmp_path / "generated"
+    with pytest.raises(SystemExit, match=r"--verify-output .* must differ from runtime JSON"):
+        launch.prepare(
+            areal_config=areal_config,
+            work_dir=work,
+            verify_output=work / launch.CONFIG_FILE_NAME,
+            mode="off",
+            script="train.py",
+        )
+    assert not work.exists()
