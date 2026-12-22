@@ -173,6 +173,7 @@ The long schedule uses tied weights at the first reported length.
 
 | File | Grid | Device types | TP×CP | Cases | First length | Integration |
 | --- | --- | --- | --- | ---: | ---: | --- |
+| `nemotron3-cp-invariance-cp2-rebuilt.json` | 1×2 | H200 | 1×2 | 6 | 512 | `4990b9e4` |
 | `nemotron3-cp-invariance-cross-node.json` | 2×1 | H100 NVL + H200 | 1×2 | 13 | 4,096 | `d35880d5` |
 | `nemotron3-cp-invariance-local-cp2.json` | 1×2 | H100 NVL | 1×2 | 6 | 512 | `d35880d5` |
 
@@ -183,4 +184,10 @@ identify the inputs even when a new merge has a different timestamp.
 
 | Integration | Attention | Mamba | CP | Git tree |
 | --- | --- | --- | --- | --- |
+| `4990b9e4` | `25c4eab3` | `eb9a3cc5` | `105a9f4b` | `42033445175ab2d9678ceadb1f27379f0ac191dd` |
 | `d35880d5` | `85f1c6ec` | `d747c43b` | `e2011a4e` | `0d5f220a40bc250f010b010edbe68bfbdaac8531` |
+
+The `d35880d5` results use the original extension. The `4990b9e4`
+measurements use the iterative scalar GEMM and record the CUDA
+extension digest and kernel source hash. Timings across different
+runs include network and host load variation.
