@@ -372,14 +372,14 @@ class _Session:
 
     def _ref_tokens(self, refs: References) -> Tensor:
         lat = torch.cat([x.to(self.fx.device) for x in refs.latents]).to(BF)
-        return patch_embed(self.fx.cfg, self.fx.globals, lat)
+        return patch_embed(self.fx.cfg, self.fx.globals, lat, kernels=self.kernels)
 
     # .................................................................. Pro
     def pro_forward(self, video: Tensor, chunk: int, step: int) -> tuple[Tensor, list]:
         """One Pro evaluation; returns (fp32 velocity, per-layer current KV)."""
         fx, cfg, inputs = self.fx, self.fx.cfg, self.inputs
         frames = self.cache.frames_of(chunk)
-        x = patch_embed(cfg, fx.globals, video.to(BF))
+        x = patch_embed(cfg, fx.globals, video.to(BF), kernels=self.kernels)
         prompt_key, prompt = inputs.prompt_at(chunk)
         caption_kv = self.cond.caption_kv(prompt_key)
         refs_obj = inputs.references[chunk]
@@ -395,7 +395,7 @@ class _Session:
         refs = self._ref_tokens(computed_refs) if computed_refs is not None else x[:0]
         caption: Tensor | None = prompt if caption_kv is None else None
         audio = inputs.audio[chunk]
-        pos = avatar_positions(
+        pos = (self.kernels.positions or avatar_positions)(
             cfg,
             frames=frames,
             grid=inputs.grid,
@@ -444,7 +444,9 @@ class _Session:
             self.cond.store_references(
                 computed_refs, [(k.detach(), v.detach()) for k, v in new_refs]
             )
-        velocity = final_layer(cfg, fx.globals, fx.final_scale, x, step).float()
+        velocity = final_layer(
+            cfg, fx.globals, fx.final_scale, x, step, kernels=self.kernels
+        ).float()
         return velocity, currents
 
     # .................................................................. Mini
@@ -455,7 +457,7 @@ class _Session:
         audio = inputs.audio[chunk]
         refs_obj = inputs.references[chunk]
         refs = self._ref_tokens(refs_obj) if refs_obj is not None else None
-        pos = avatar_positions(
+        pos = (self.kernels.positions or avatar_positions)(
             cfg,
             frames=self.cache.frames_of(chunk),
             grid=inputs.grid,
@@ -492,7 +494,7 @@ class _Session:
 
     def mini_forward(self, video_bf16: Tensor, chunk: int, step: int) -> tuple[Tensor, list]:
         fx, cfg = self.fx, self.fx.cfg
-        x = patch_embed(cfg, fx.globals, video_bf16)
+        x = patch_embed(cfg, fx.globals, video_bf16, kernels=self.kernels)
         currents = []
         for i, (w, tables) in enumerate(zip(fx.blocks, fx.tables)):
             x, kv = mini_avatar_block(
@@ -509,7 +511,7 @@ class _Session:
             currents.append((*kv, *self.mini_audio[i]))
             if self.record_layers:
                 self._record(x, chunk=chunk, step=step, layer=i, stream="video", name="hidden")
-        velocity = final_layer(cfg, fx.globals, fx.final_scale, x, step)
+        velocity = final_layer(cfg, fx.globals, fx.final_scale, x, step, kernels=self.kernels)
         return velocity, currents
 
     # .................................................................. commit
