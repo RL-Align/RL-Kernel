@@ -21,12 +21,17 @@ from rl_engine.models.kandinsky.strict_cuda_profile import (
     StrictCudaProfile,
     StrictCudaProfileError,
     StrictCudaProfileRegistry,
+    StrictCudaRuntime,
+    StrictCudaSettings,
     collect_cuda_runtime,
     ensure_deterministic_cublas_workspace,
     qualified_cuda_profile_for_device,
     resolve_attention_route,
     run_strict_cuda_probe,
     strict_cuda_environment,
+    transformer_attention_backend,
+    validate_strict_cuda_runtime,
+    validate_transformer_attention_route,
 )
 
 
@@ -52,6 +57,55 @@ def _restore_ambient_flags(
     torch.set_float32_matmul_precision(flags[6])
 
 
+def _read_sdpa_flags() -> tuple[bool, bool, bool, bool]:
+    return (
+        bool(torch.backends.cuda.flash_sdp_enabled()),
+        bool(torch.backends.cuda.mem_efficient_sdp_enabled()),
+        bool(torch.backends.cuda.math_sdp_enabled()),
+        bool(torch.backends.cuda.cudnn_sdp_enabled()),
+    )
+
+
+def _set_sdpa_flags(flags: tuple[bool, bool, bool, bool]) -> None:
+    torch.backends.cuda.enable_flash_sdp(flags[0])
+    torch.backends.cuda.enable_mem_efficient_sdp(flags[1])
+    torch.backends.cuda.enable_math_sdp(flags[2])
+    torch.backends.cuda.enable_cudnn_sdp(flags[3])
+
+
+def _runtime(
+    *,
+    profile: StrictCudaProfile = LITE_STRICT_CUDA_PROFILE,
+    **overrides,
+) -> StrictCudaRuntime:
+    settings = StrictCudaSettings(
+        tf32_matmul_enabled=False,
+        tf32_cudnn_enabled=False,
+        deterministic_algorithms_enabled=True,
+        deterministic_warn_only=False,
+        cudnn_deterministic=True,
+        cudnn_benchmark=False,
+    )
+    values = {
+        "device_index": 0,
+        "device_count": 1,
+        "device_name": profile.qualified_sku,
+        "compute_capability": "12.0",
+        "total_memory_bytes": 1,
+        "driver_version": "580.126.20",
+        "torch_version": "2.11.0",
+        "cuda_version": "12.8",
+        "python_version": "3.12.16",
+        "attention_route": "native",
+        "attention_kernel": profile.attention_kernel,
+        "dtype": "bfloat16",
+        "cublas_workspace_config": DETERMINISTIC_CUBLAS_WORKSPACE_CONFIG,
+        "settings": settings,
+    }
+    values.update(overrides)
+    return StrictCudaRuntime(**values)
+
+
 def test_strict_profile_rejects_unapproved_route_dtype_and_sku():
     profile = LITE_STRICT_CUDA_PROFILE
     assert profile.validate_attention_route("native") == "native"
@@ -65,10 +119,21 @@ def test_strict_profile_rejects_unapproved_route_dtype_and_sku():
         profile.validate_dtype("float32")
     with pytest.raises(StrictCudaProfileError, match="unapproved CUDA SKU"):
         profile.validate_sku("Other GPU")
-    with pytest.raises(StrictCudaProfileError, match="unapproved attention route"):
+    with pytest.raises(StrictCudaProfileError, match="disagrees with environment"):
         run_strict_cuda_probe(profile=profile, attention_route="flash")
     with pytest.raises(StrictCudaProfileError, match="unapproved dtype"):
         run_strict_cuda_probe(profile=profile, dtype="float32")
+    assert profile.attention_kernel == "flash"
+    with pytest.raises(StrictCudaProfileError, match="attention_kernel"):
+        StrictCudaProfile(profile_id="p", qualified_sku="GPU", attention_kernel="unknown")
+    assert (
+        StrictCudaProfile(
+            profile_id="p",
+            qualified_sku="GPU",
+            attention_kernel="memory_efficient",
+        ).attention_kernel
+        == "mem_efficient"
+    )
 
     assert resolve_attention_route({}) == "native"
     assert resolve_attention_route({"DIFFUSERS_ATTN_BACKEND": "flash"}) == "flash"
@@ -135,6 +200,183 @@ def test_qualified_cuda_profile_registry_supports_multiple_exact_skus():
         )
     with pytest.raises(StrictCudaProfileError, match="profiles"):
         StrictCudaProfileRegistry(profiles=())
+
+
+def test_attention_route_must_match_environment_and_transformer_processors(monkeypatch):
+    profile = StrictCudaProfile(
+        profile_id="p",
+        qualified_sku="GPU",
+        approved_attention_routes=("native", "flash"),
+        attention_kernel="flash",
+    )
+    monkeypatch.setenv("DIFFUSERS_ATTN_BACKEND", "flash")
+    with pytest.raises(StrictCudaProfileError, match="disagrees with environment"):
+        validate_transformer_attention_route(
+            torch.nn.Module(),
+            profile=profile,
+            attention_route="native",
+        )
+    assert (
+        validate_transformer_attention_route(
+            torch.nn.Module(),
+            profile=profile,
+            attention_route="flash",
+        )
+        == "flash"
+    )
+    monkeypatch.delenv("DIFFUSERS_ATTN_BACKEND", raising=False)
+
+    class _Processor:
+        def __init__(self, backend):
+            self._attention_backend = backend
+
+    class _Attention(torch.nn.Module):
+        def __init__(self, backend):
+            super().__init__()
+            self.processor = _Processor(backend)
+
+    class _Transformer(torch.nn.Module):
+        def __init__(self, *backends):
+            super().__init__()
+            self.layers = torch.nn.ModuleList([_Attention(backend) for backend in backends])
+
+    default_profile = LITE_STRICT_CUDA_PROFILE
+    assert transformer_attention_backend(torch.nn.Module()) is None
+    assert (
+        validate_transformer_attention_route(
+            _Transformer(None),
+            profile=default_profile,
+        )
+        == "native"
+    )
+    assert (
+        validate_transformer_attention_route(
+            _Transformer("native"),
+            profile=default_profile,
+        )
+        == "native"
+    )
+    assert (
+        validate_transformer_attention_route(
+            _Transformer("_native_flash"),
+            profile=default_profile,
+        )
+        == "native"
+    )
+    for backend in ("flash", "_native_math"):
+        with pytest.raises(StrictCudaProfileError, match="disagrees"):
+            validate_transformer_attention_route(
+                _Transformer(backend),
+                profile=default_profile,
+            )
+    with pytest.raises(StrictCudaProfileError, match="mixed backends"):
+        validate_transformer_attention_route(
+            _Transformer("native", "_native_flash"),
+            profile=default_profile,
+        )
+
+
+def test_strict_cuda_environment_restricts_sdpa_kernel():
+    previous = _read_sdpa_flags()
+    try:
+        _set_sdpa_flags((True, True, True, True))
+        expected = _read_sdpa_flags()
+        with strict_cuda_environment():
+            assert _read_sdpa_flags() == (True, False, False, False)
+        assert _read_sdpa_flags() == expected
+        math_profile = StrictCudaProfile(
+            profile_id="p",
+            qualified_sku="GPU",
+            attention_kernel="math",
+        )
+        with strict_cuda_environment(math_profile):
+            assert _read_sdpa_flags() == (False, False, True, False)
+        assert _read_sdpa_flags() == expected
+    finally:
+        _set_sdpa_flags(previous)
+
+
+def test_validate_strict_cuda_runtime_rejects_profile_mismatches():
+    validate_strict_cuda_runtime(_runtime())
+    validate_strict_cuda_runtime(_runtime(cublas_workspace_config=":16:8"))
+    bad_cases = [
+        (_runtime(device_name="Other GPU"), "SKU"),
+        (_runtime(attention_route="flash"), "attention route"),
+        (_runtime(attention_kernel="math"), "attention_kernel"),
+        (_runtime(dtype="float32"), "dtype"),
+        (
+            _runtime(
+                settings=StrictCudaSettings(
+                    tf32_matmul_enabled=True,
+                    tf32_cudnn_enabled=False,
+                    deterministic_algorithms_enabled=True,
+                    deterministic_warn_only=False,
+                    cudnn_deterministic=True,
+                    cudnn_benchmark=False,
+                )
+            ),
+            "TF32",
+        ),
+        (
+            _runtime(
+                settings=StrictCudaSettings(
+                    tf32_matmul_enabled=False,
+                    tf32_cudnn_enabled=False,
+                    deterministic_algorithms_enabled=False,
+                    deterministic_warn_only=False,
+                    cudnn_deterministic=True,
+                    cudnn_benchmark=False,
+                )
+            ),
+            "deterministic",
+        ),
+        (
+            _runtime(
+                settings=StrictCudaSettings(
+                    tf32_matmul_enabled=False,
+                    tf32_cudnn_enabled=False,
+                    deterministic_algorithms_enabled=True,
+                    deterministic_warn_only=True,
+                    cudnn_deterministic=True,
+                    cudnn_benchmark=False,
+                )
+            ),
+            "warn-only",
+        ),
+        (
+            _runtime(
+                settings=StrictCudaSettings(
+                    tf32_matmul_enabled=False,
+                    tf32_cudnn_enabled=False,
+                    deterministic_algorithms_enabled=True,
+                    deterministic_warn_only=False,
+                    cudnn_deterministic=False,
+                    cudnn_benchmark=False,
+                )
+            ),
+            "cuDNN deterministic",
+        ),
+        (
+            _runtime(
+                settings=StrictCudaSettings(
+                    tf32_matmul_enabled=False,
+                    tf32_cudnn_enabled=False,
+                    deterministic_algorithms_enabled=True,
+                    deterministic_warn_only=False,
+                    cudnn_deterministic=True,
+                    cudnn_benchmark=True,
+                )
+            ),
+            "cuDNN benchmark",
+        ),
+        (_runtime(cublas_workspace_config="garbage"), "CUBLAS_WORKSPACE_CONFIG"),
+        (_runtime(cublas_workspace_config=None), "CUBLAS_WORKSPACE_CONFIG"),
+        (_runtime(driver_version=None), "driver"),
+        (_runtime(cuda_version=None), "CUDA runtime"),
+    ]
+    for runtime, match in bad_cases:
+        with pytest.raises(StrictCudaProfileError, match=match):
+            validate_strict_cuda_runtime(runtime)
 
 
 def test_strict_cuda_environment_sets_and_restores_flags():
@@ -211,6 +453,7 @@ def test_collect_cuda_runtime_does_not_set_cublas_workspace(monkeypatch):
     runtime = collect_cuda_runtime()
     assert "CUBLAS_WORKSPACE_CONFIG" not in os.environ
     assert runtime.cublas_workspace_config is None
+    assert runtime.attention_kernel == "flash"
 
 
 def test_invalid_profile_and_probe_arguments_are_rejected():
@@ -255,6 +498,7 @@ def test_strict_cuda_probe_reports_sku_memory_and_repeatable_digest():
     assert report.runtime.torch_version == torch.__version__
     assert report.runtime.cuda_version == torch.version.cuda
     assert report.runtime.attention_route == "native"
+    assert report.runtime.attention_kernel == "flash"
     assert report.runtime.dtype == "bfloat16"
     assert report.runtime.cublas_workspace_config
     assert report.runtime.settings.tf32_matmul_enabled is False
@@ -272,6 +516,32 @@ def test_strict_cuda_probe_reports_sku_memory_and_repeatable_digest():
     assert report.peak_reserved_mib > 0.0
     assert json.loads(json.dumps(report.to_dict(), allow_nan=False)) == report.to_dict()
     assert _read_ambient_flags() == previous
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for the row 07 probe")
+def test_strict_cuda_probe_rejects_invalid_cublas_workspace(monkeypatch):
+    if torch.cuda.get_device_name(0) != FIRST_QUALIFIED_CUDA_SKU:
+        pytest.skip(f"row 07 first qualified SKU is {FIRST_QUALIFIED_CUDA_SKU!r}")
+    monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", "garbage")
+    report = run_strict_cuda_probe(probe_seed=17, repeats=2)
+    assert report.passed is False
+    assert any("CUBLAS_WORKSPACE_CONFIG" in error for error in report.errors)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for SDPA probe")
+def test_flash_kernel_rejects_attention_mask():
+    if torch.cuda.get_device_name(0) != FIRST_QUALIFIED_CUDA_SKU:
+        pytest.skip(f"row 07 first qualified SKU is {FIRST_QUALIFIED_CUDA_SKU!r}")
+    query = torch.randn(1, 4, 16, 64, device="cuda", dtype=torch.bfloat16)
+    mask = torch.zeros(16, 16, device="cuda", dtype=torch.bool)
+    with strict_cuda_environment():
+        with pytest.raises(RuntimeError, match="No available kernel"):
+            torch.nn.functional.scaled_dot_product_attention(
+                query,
+                query,
+                query,
+                attn_mask=mask,
+            )
 
 
 def _read_ambient_flags_dict_expected(

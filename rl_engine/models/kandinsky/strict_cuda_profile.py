@@ -15,13 +15,40 @@ from dataclasses import dataclass
 from typing import Any, Iterator, Mapping
 
 import torch
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 STRICT_CUDA_PROFILE_SCHEMA_VERSION = "kandinsky6-strict-cuda-profile-v1"
 STRICT_CUDA_PROBE_SCHEMA_VERSION = "kandinsky6-strict-cuda-probe-v1"
 FIRST_QUALIFIED_CUDA_SKU = "NVIDIA RTX 6000D"
 LITE_STRICT_CUDA_PROFILE_ID = "kandinsky6-lite-cuda-bf16-strict-rtx-6000d-v1"
 DEFAULT_ATTENTION_ROUTE = "native"
+DEFAULT_ATTENTION_KERNEL = "flash"
+ATTENTION_KERNELS = ("flash", "mem_efficient", "math", "cudnn")
 DETERMINISTIC_CUBLAS_WORKSPACE_CONFIG = ":4096:8"
+DETERMINISTIC_CUBLAS_WORKSPACE_CONFIGS = (
+    DETERMINISTIC_CUBLAS_WORKSPACE_CONFIG,
+    ":16:8",
+)
+_ATTENTION_KERNEL_ALIASES = {
+    "flash": "flash",
+    "mem_efficient": "mem_efficient",
+    "memory_efficient": "mem_efficient",
+    "efficient": "mem_efficient",
+    "math": "math",
+    "cudnn": "cudnn",
+}
+_SDPA_BACKEND_BY_KERNEL = {
+    "flash": SDPBackend.FLASH_ATTENTION,
+    "mem_efficient": SDPBackend.EFFICIENT_ATTENTION,
+    "math": SDPBackend.MATH,
+    "cudnn": SDPBackend.CUDNN_ATTENTION,
+}
+_DIFFUSERS_NATIVE_BACKEND_BY_KERNEL = {
+    "flash": "_native_flash",
+    "mem_efficient": "_native_efficient",
+    "math": "_native_math",
+    "cudnn": "_native_cudnn",
+}
 
 
 class StrictCudaProfileError(ValueError):
@@ -46,6 +73,16 @@ def _normalize_dtype_name(dtype: str | torch.dtype) -> str:
     return aliases.get(dtype, dtype)
 
 
+def _normalize_attention_kernel(kernel: str) -> str:
+    _require_label(kernel, "attention_kernel")
+    normalized = _ATTENTION_KERNEL_ALIASES.get(kernel.strip().lower())
+    _require(
+        normalized is not None,
+        f"unapproved attention_kernel {kernel!r}; approved: {ATTENTION_KERNELS}",
+    )
+    return normalized
+
+
 @dataclass(frozen=True)
 class StrictCudaProfile:
     """Approved CUDA route, dtype and deterministic settings for one qualified SKU."""
@@ -58,6 +95,7 @@ class StrictCudaProfile:
     require_deterministic_algorithms: bool = True
     require_cudnn_deterministic: bool = True
     require_cudnn_benchmark_disabled: bool = True
+    attention_kernel: str = DEFAULT_ATTENTION_KERNEL
 
     def __post_init__(self) -> None:
         _require_label(self.profile_id, "profile_id")
@@ -80,6 +118,11 @@ class StrictCudaProfile:
                 isinstance(getattr(self, field_name), bool),
                 f"{field_name} must be a boolean",
             )
+        object.__setattr__(
+            self,
+            "attention_kernel",
+            _normalize_attention_kernel(self.attention_kernel),
+        )
 
     def validate_attention_route(self, route: str) -> str:
         _require_label(route, "attention_route")
@@ -88,6 +131,14 @@ class StrictCudaProfile:
             f"unapproved attention route {route!r}; approved: {self.approved_attention_routes}",
         )
         return route
+
+    def validate_attention_kernel(self, kernel: str) -> str:
+        kernel_name = _normalize_attention_kernel(kernel)
+        _require(
+            kernel_name == self.attention_kernel,
+            f"attention_kernel {kernel_name!r} != approved {self.attention_kernel!r}",
+        )
+        return kernel_name
 
     def validate_dtype(self, dtype: str | torch.dtype) -> str:
         dtype_name = _normalize_dtype_name(dtype)
@@ -183,6 +234,69 @@ def resolve_attention_route(environ: Mapping[str, str] | None = None) -> str:
     return route or DEFAULT_ATTENTION_ROUTE
 
 
+def _resolve_attention_route(
+    profile: StrictCudaProfile,
+    attention_route: str | None,
+) -> str:
+    _require(
+        isinstance(profile, StrictCudaProfile),
+        "profile must be a StrictCudaProfile",
+    )
+    env_route = resolve_attention_route()
+    if attention_route is not None:
+        _require_label(attention_route, "attention_route")
+        _require(
+            attention_route == env_route,
+            f"attention_route {attention_route!r} disagrees with environment "
+            f"attention route {env_route!r}",
+        )
+        return profile.validate_attention_route(attention_route)
+    return profile.validate_attention_route(env_route)
+
+
+def transformer_attention_backend(transformer: Any) -> str | None:
+    """Read the explicit Diffusers attention backend configured on processors."""
+    modules = getattr(transformer, "modules", None)
+    _require(callable(modules), "transformer must expose nn.Module.modules()")
+    backends: set[str] = set()
+    for module in modules():
+        processor = getattr(module, "processor", None)
+        candidates = [module] if processor is None else [module, processor]
+        for candidate in candidates:
+            backend = getattr(candidate, "_attention_backend", None)
+            if backend is None:
+                continue
+            value = getattr(backend, "value", backend)
+            _require_label(value, "transformer attention backend")
+            backends.add(str(value))
+    _require(
+        len(backends) <= 1,
+        f"transformer attention processors use mixed backends: {sorted(backends)}",
+    )
+    return next(iter(backends)) if backends else None
+
+
+def validate_transformer_attention_route(
+    transformer: Any,
+    *,
+    profile: StrictCudaProfile = LITE_STRICT_CUDA_PROFILE,
+    attention_route: str | None = None,
+) -> str:
+    """Validate a transformer's processor backend against the profile route/kernel."""
+    route = _resolve_attention_route(profile, attention_route)
+    backend = transformer_attention_backend(transformer)
+    if backend is not None:
+        allowed = {route}
+        if route == DEFAULT_ATTENTION_ROUTE:
+            allowed.add(_DIFFUSERS_NATIVE_BACKEND_BY_KERNEL[profile.attention_kernel])
+        _require(
+            backend in allowed,
+            f"transformer attention backend {backend!r} disagrees with approved "
+            f"route {route!r} and kernel {profile.attention_kernel!r}",
+        )
+    return route
+
+
 @dataclass(frozen=True)
 class StrictCudaSettings:
     """Runtime determinism switches captured for profile evidence."""
@@ -217,17 +331,25 @@ def _read_settings() -> StrictCudaSettings:
 
 
 @contextmanager
-def strict_cuda_environment() -> Iterator[StrictCudaSettings]:
-    """Apply strict determinism/TF32 settings and restore the prior process state."""
+def strict_cuda_environment(
+    profile: StrictCudaProfile = LITE_STRICT_CUDA_PROFILE,
+) -> Iterator[StrictCudaSettings]:
+    """Apply strict determinism, TF32 and SDPA-kernel settings and restore prior state."""
+    _require(
+        isinstance(profile, StrictCudaProfile),
+        "profile must be a StrictCudaProfile",
+    )
+    backend = _SDPA_BACKEND_BY_KERNEL[profile.attention_kernel]
     previous = _read_settings()
     previous_matmul_precision = torch.get_float32_matmul_precision()
-    torch.set_float32_matmul_precision("highest")
-    torch.backends.cudnn.allow_tf32 = False
-    torch.backends.cudnn.deterministic = True
-    torch.backends.cudnn.benchmark = False
-    torch.use_deterministic_algorithms(True, warn_only=False)
     try:
-        yield _read_settings()
+        torch.set_float32_matmul_precision("highest")
+        torch.backends.cudnn.allow_tf32 = False
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+        torch.use_deterministic_algorithms(True, warn_only=False)
+        with sdpa_kernel([backend]):
+            yield _read_settings()
     finally:
         torch.backends.cudnn.allow_tf32 = previous.tf32_cudnn_enabled
         torch.backends.cudnn.deterministic = previous.cudnn_deterministic
@@ -279,6 +401,7 @@ class StrictCudaRuntime:
     cuda_version: str | None
     python_version: str
     attention_route: str
+    attention_kernel: str
     dtype: str
     cublas_workspace_config: str | None
     settings: StrictCudaSettings
@@ -295,6 +418,7 @@ class StrictCudaRuntime:
             "cuda_version": self.cuda_version,
             "python_version": self.python_version,
             "attention_route": self.attention_route,
+            "attention_kernel": self.attention_kernel,
             "dtype": self.dtype,
             "cublas_workspace_config": self.cublas_workspace_config,
             "settings": self.settings.to_dict(),
@@ -321,8 +445,7 @@ def _validate_device_and_profile(
         isinstance(device_index, int) and not isinstance(device_index, bool) and device_index >= 0,
         f"device_index must be a non-negative integer, got {device_index!r}",
     )
-    route = resolve_attention_route() if attention_route is None else attention_route
-    route = profile.validate_attention_route(route)
+    route = _resolve_attention_route(profile, attention_route)
     dtype_value = profile.approved_dtypes[0] if dtype is None else dtype
     dtype_name = profile.validate_dtype(dtype_value)
     _require(
@@ -337,6 +460,73 @@ def _validate_device_and_profile(
     device_name = str(torch.cuda.get_device_name(device_index))
     profile.validate_sku(device_name)
     return device_index, route, dtype_name, device_name
+
+
+def strict_cuda_runtime_issues(
+    runtime: StrictCudaRuntime,
+    profile: StrictCudaProfile = LITE_STRICT_CUDA_PROFILE,
+) -> tuple[str, ...]:
+    """Return all reasons a recorded runtime does not satisfy its strict profile."""
+    _require(
+        isinstance(runtime, StrictCudaRuntime),
+        "runtime must be a StrictCudaRuntime",
+    )
+    _require(
+        isinstance(profile, StrictCudaProfile),
+        "profile must be a StrictCudaProfile",
+    )
+    issues: list[str] = []
+    if runtime.device_name != profile.qualified_sku:
+        issues.append(
+            f"unapproved CUDA SKU {runtime.device_name!r}; "
+            f"qualified SKU: {profile.qualified_sku!r}"
+        )
+    try:
+        profile.validate_attention_route(runtime.attention_route)
+    except StrictCudaProfileError as exc:
+        issues.append(str(exc))
+    try:
+        profile.validate_attention_kernel(runtime.attention_kernel)
+    except StrictCudaProfileError as exc:
+        issues.append(str(exc))
+    try:
+        profile.validate_dtype(runtime.dtype)
+    except StrictCudaProfileError as exc:
+        issues.append(str(exc))
+    settings = runtime.settings
+    if profile.require_tf32_disabled and (
+        settings.tf32_matmul_enabled or settings.tf32_cudnn_enabled
+    ):
+        issues.append("TF32 is still enabled under the strict profile")
+    if profile.require_deterministic_algorithms and (
+        not settings.deterministic_algorithms_enabled or settings.deterministic_warn_only
+    ):
+        issues.append("torch deterministic algorithms are disabled or warn-only")
+    if profile.require_cudnn_deterministic and not settings.cudnn_deterministic:
+        issues.append("cuDNN deterministic mode is disabled")
+    if profile.require_cudnn_benchmark_disabled and settings.cudnn_benchmark:
+        issues.append("cuDNN benchmark mode is enabled")
+    if runtime.cublas_workspace_config not in DETERMINISTIC_CUBLAS_WORKSPACE_CONFIGS:
+        issues.append(
+            "CUBLAS_WORKSPACE_CONFIG must be one of "
+            f"{DETERMINISTIC_CUBLAS_WORKSPACE_CONFIGS}, "
+            f"got {runtime.cublas_workspace_config!r}"
+        )
+    if not runtime.driver_version:
+        issues.append("CUDA driver version is unavailable")
+    if not runtime.cuda_version:
+        issues.append("CUDA runtime version is unavailable")
+    return tuple(issues)
+
+
+def validate_strict_cuda_runtime(
+    runtime: StrictCudaRuntime,
+    profile: StrictCudaProfile = LITE_STRICT_CUDA_PROFILE,
+) -> None:
+    """Raise StrictCudaProfileError if a recorded runtime violates its profile."""
+    issues = strict_cuda_runtime_issues(runtime, profile)
+    if issues:
+        raise StrictCudaProfileError("; ".join(issues))
 
 
 def _tensors_sha256(*tensors: torch.Tensor) -> str:
@@ -424,6 +614,7 @@ def collect_cuda_runtime(
         cuda_version=getattr(torch.version, "cuda", None),
         python_version=platform.python_version(),
         attention_route=route,
+        attention_kernel=profile.attention_kernel,
         dtype=dtype_name,
         cublas_workspace_config=os.environ.get("CUBLAS_WORKSPACE_CONFIG"),
         settings=_read_settings(),
@@ -465,7 +656,7 @@ def run_strict_cuda_probe(
     digests: list[str] = []
     peak_allocated_bytes = 0
     peak_reserved_bytes = 0
-    with strict_cuda_environment() as settings:
+    with strict_cuda_environment(profile) as settings:
         properties = torch.cuda.get_device_properties(device_index)
         runtime = StrictCudaRuntime(
             device_index=device_index,
@@ -478,27 +669,15 @@ def run_strict_cuda_probe(
             cuda_version=getattr(torch.version, "cuda", None),
             python_version=platform.python_version(),
             attention_route=route,
+            attention_kernel=profile.attention_kernel,
             dtype=dtype_name,
             cublas_workspace_config=os.environ.get("CUBLAS_WORKSPACE_CONFIG"),
             settings=settings,
         )
-        if profile.require_tf32_disabled and (
-            settings.tf32_matmul_enabled or settings.tf32_cudnn_enabled
-        ):
-            errors.append("TF32 is still enabled under the strict profile")
-        if (
-            profile.require_deterministic_algorithms
-            and not settings.deterministic_algorithms_enabled
-        ):
-            errors.append("torch deterministic algorithms are disabled")
-        if profile.require_cudnn_deterministic and not settings.cudnn_deterministic:
-            errors.append("cuDNN deterministic mode is disabled")
-        if profile.require_cudnn_benchmark_disabled and settings.cudnn_benchmark:
-            errors.append("cuDNN benchmark mode is enabled")
-        if runtime.driver_version is None:
-            errors.append("CUDA driver version is unavailable")
-        if runtime.cuda_version is None:
-            errors.append("CUDA runtime version is unavailable")
+        try:
+            validate_strict_cuda_runtime(runtime, profile)
+        except StrictCudaProfileError as exc:
+            errors.append(str(exc))
 
         try:
             with torch.cuda.device(device):
