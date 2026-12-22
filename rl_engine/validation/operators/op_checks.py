@@ -4,8 +4,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass
-from typing import Any
+from dataclasses import asdict, dataclass, field, replace
+from typing import Any, Optional
 
 import torch
 
@@ -31,6 +31,15 @@ class OperatorCase:
     grad_input_names: tuple[str, ...] = ()
     gold_input_dtype: torch.dtype | None = None
     candidate_output_dtype: torch.dtype | None = None
+    # Bitwise-strict operators (WS1 frozen-contract tree ops): the pass
+    # criterion is finite results with exact logical-element bit patterns. Forward legs
+    # compare against the gold cast ONCE to the candidate's output dtype;
+    # the gradient leg differentiates ``gold_backward_fn`` -- the gold OP
+    # itself, whose autograd.Function.backward IS the frozen chain -- with
+    # the same upstream bits as the candidate. Tolerances are never
+    # consulted for ``passed``; error statistics stay diagnostics.
+    bitwise_strict: bool = False
+    gold_backward_fn: Optional[Callable[..., Any]] = None
 
 
 @dataclass(frozen=True)
@@ -42,6 +51,7 @@ class CandidateSpec:
     backend: str = "unknown"
     arch_key: str | None = None
     provenance: BackendProvenance | None = None
+    reference_baseline: bool = False
 
 
 @dataclass(frozen=True)
@@ -100,6 +110,9 @@ class OperatorCheckReport:
     pass_rate: float
     passed: bool
     candidates: list[CandidateReport]
+    reference_baselines: list[CandidateReport] = field(default_factory=list)
+    reference_baselines_passed: bool = False
+    validation_scope: str = "candidate_accuracy"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -122,7 +135,7 @@ def run_operator_suite(
     # cases : test object
     # camdidate : test instance
     # loaded_contract : tolerance table
-    candidate_reports = [
+    reports = [
         _run_candidate(
             candidate,
             cases,
@@ -133,6 +146,16 @@ def run_operator_suite(
         )
         for candidate in candidates
     ]
+    candidate_reports = [
+        report
+        for candidate, report in zip(candidates, reports, strict=True)
+        if not candidate.reference_baseline
+    ]
+    reference_reports = [
+        report
+        for candidate, report in zip(candidates, reports, strict=True)
+        if candidate.reference_baseline
+    ]
     passed_candidates = sum(1 for report in candidate_reports if report.passed)
     total_candidates = len(candidate_reports)
     pass_rate = float(passed_candidates / total_candidates) if total_candidates else 0.0
@@ -141,8 +164,17 @@ def run_operator_suite(
         total_candidates=total_candidates,
         passed_candidates=passed_candidates,
         pass_rate=pass_rate,
-        passed=passed_candidates == total_candidates,
+        # Qualification requires an actual candidate; baseline plumbing is separate.
+        passed=bool(candidate_reports) and all(report.passed for report in reports),
         candidates=candidate_reports,
+        reference_baselines=reference_reports,
+        reference_baselines_passed=bool(reference_reports)
+        and all(report.passed for report in reference_reports),
+        validation_scope=(
+            "candidate_accuracy"
+            if candidate_reports
+            else "reference_baseline" if reference_reports else "empty"
+        ),
     )
 
 
@@ -192,7 +224,7 @@ def _run_candidate(
         total_outputs=total_outputs,
         passed_outputs=passed_outputs,
         pass_rate=pass_rate,
-        passed=passed_outputs == total_outputs,
+        passed=total_outputs > 0 and all(case.passed for case in case_checks),
         cases=case_checks,
         backend_provenance=candidate.provenance,
     )
@@ -224,7 +256,19 @@ def _run_case_backward(
         case.inputs, case.grad_input_names, dtype=case.gold_input_dtype
     )
     candidate_outputs = _flatten_tensors(_call_candidate(candidate.fn, candidate_inputs))
-    gold_outputs = _flatten_tensors(case.gold_fn(**gold_inputs))
+    # Frozen-backward gold: differentiate the gold OP itself (its
+    # autograd.Function.backward is the frozen chain) instead of the plain
+    # gold_fn graph, so the gradient gold shares the contract's rounding
+    # positions and bitwise equality is meaningful. The FORWARD comparison
+    # still uses the fp32 gold_fn view (identical bits after the single
+    # output cast), keeping provenance dtype checks unchanged.
+    gold_forward = case.gold_backward_fn if case.gold_backward_fn is not None else case.gold_fn
+    gold_graph_outputs = _flatten_tensors(gold_forward(**gold_inputs))
+    gold_outputs = (
+        _flatten_tensors(case.gold_fn(**gold_inputs))
+        if case.gold_backward_fn is not None
+        else gold_graph_outputs
+    )
     # Candidate and gold must use the same upstream gradients; otherwise we
     # would compare different vector-Jacobian products.
     # grad_mode="ones" is the old output.sum().backward() smoke path.
@@ -234,25 +278,38 @@ def _run_case_backward(
         grad.to(device=output.device, dtype=output.dtype)
         for grad, output in zip(grad_outputs, candidate_outputs, strict=True)
     ]
-    candidate_grads = _backward_grads(
-        candidate_outputs,
-        candidate_inputs,
-        case.grad_input_names,
-        grad_outputs=shared_upstreams,
-    )
-    gold_grads = _backward_grads(
-        gold_outputs,
-        gold_inputs,
-        case.grad_input_names,
-        grad_outputs=_match_grad_outputs(shared_upstreams, gold_outputs),
-    )
-    output_checks = _compare_case_outputs(
+
+    def candidate_backward() -> list[torch.Tensor]:
+        return _backward_grads(
+            candidate_outputs,
+            candidate_inputs,
+            case.grad_input_names,
+            grad_outputs=shared_upstreams,
+        )
+
+    def reference_backward() -> list[torch.Tensor]:
+        return _backward_grads(
+            gold_graph_outputs,
+            gold_inputs,
+            case.grad_input_names,
+            grad_outputs=_match_grad_outputs(shared_upstreams, gold_graph_outputs),
+        )
+
+    if case.gold_backward_fn is not None and case.bitwise_strict:
+        # The frozen reference records the same operator kind. Keep the candidate event last.
+        gold_grads = reference_backward()
+        candidate_grads = candidate_backward()
+    else:
+        candidate_grads = candidate_backward()
+        gold_grads = reference_backward()
+    forward_check = _compare_case_outputs(
         candidate,
         case,
         contract,
         candidate_outputs,
         gold_outputs,
-    ).outputs
+    )
+    output_checks = forward_check.outputs
     # Gradient thresholds come from the independent gradient_accuracy judgment
     # (#267); they must not silently inherit forward_accuracy rows.
     if "judgments" in contract:
@@ -299,6 +356,18 @@ def _run_case_backward(
             zip(case.grad_input_names, candidate_grads, gold_grads, strict=True)
         )
     ]
+    if case.bitwise_strict:
+        grad_checks = [
+            _bitwise_verdict(check, candidate_grad, gold_grad)
+            for check, candidate_grad, gold_grad in zip(
+                grad_checks, candidate_grads, gold_grads, strict=True
+            )
+        ]
+    trace = forward_check.backend_trace
+    if case.bitwise_strict and trace is not None and len(candidate_outputs) == 1:
+        metadata = getattr(candidate_outputs[0].grad_fn, "metadata", None)
+        if isinstance(metadata, dict) and "backward_backend" in metadata:
+            trace["backward_backend"] = metadata["backward_backend"]
     checks = [*output_checks, *grad_checks]
     return CaseCheck(
         case_name=case.name,
@@ -306,7 +375,7 @@ def _run_case_backward(
         op_class=case.op_class,
         passed=all(output.passed for output in checks),
         outputs=checks,
-        backend_trace=dict(candidate.fn.trace) if hasattr(candidate.fn, "trace") else None,
+        backend_trace=trace,
     )
 
 
@@ -382,13 +451,25 @@ def _compare_case_outputs(
             zip(candidate_outputs, gold_outputs, strict=True)
         )
     ]
+    if case.bitwise_strict:
+        output_checks = [
+            _bitwise_verdict(
+                check, candidate_output, gold_output, expected_dtype=case.candidate_output_dtype
+            )
+            for check, candidate_output, gold_output in zip(
+                output_checks, candidate_outputs, gold_outputs, strict=True
+            )
+        ]
+    trace = getattr(candidate.fn, "trace", None)
+    if callable(trace):
+        trace = trace()
     return CaseCheck(
         case_name=case.name,
         dtype=str(case.dtype),
         op_class=case.op_class,
-        passed=all(output.passed for output in output_checks),
+        passed=bool(output_checks) and all(output.passed for output in output_checks),
         outputs=output_checks,
-        backend_trace=dict(candidate.fn.trace) if hasattr(candidate.fn, "trace") else None,
+        backend_trace=dict(trace) if trace is not None else None,
     )
 
 
@@ -549,6 +630,59 @@ def _resolve_tolerance(
 
     values = contract["accuracy"]["default"][op_class][dtype_name]
     return float(values["atol"]), float(values.get("rtol", 0.0))
+
+
+_BITWISE_VIEWS = {torch.bfloat16: torch.int16, torch.float32: torch.int32}
+
+
+def _bitwise_verdict(
+    check: OutputCheck,
+    candidate_output: torch.Tensor,
+    gold_output: torch.Tensor,
+    *,
+    expected_dtype: torch.dtype | None = None,
+) -> OutputCheck:
+    """Override a tolerance verdict with the exact bit-pattern bar.
+
+    Expected bits are the gold's logical elements after ONE cast to the
+    candidate's output dtype (the frozen contract's single RNE output cast);
+    both final tensors must be finite. The integer views distinguish signed
+    zeros and preserve subnormal bits. Error statistics remain diagnostic.
+    """
+    if expected_dtype is not None and candidate_output.dtype != expected_dtype:
+        # _compare_output already recorded the dtype contract failure.
+        return check
+    if candidate_output.shape != gold_output.shape:
+        passed = False
+        note = "bitwise: shape mismatch"
+    elif candidate_output.dtype not in _BITWISE_VIEWS:
+        passed = False
+        note = f"bitwise: unsupported dtype {candidate_output.dtype}"
+    else:
+        expected = (
+            gold_output
+            if gold_output.dtype == candidate_output.dtype
+            else gold_output.to(candidate_output.dtype)
+        )
+        nonfinite = [
+            side
+            for side, tensor in (("candidate", candidate_output), ("reference", expected))
+            if not torch.isfinite(tensor).all().item()
+        ]
+        if nonfinite:
+            passed = False
+            note = "bitwise: non-finite " + " and ".join(nonfinite)
+        else:
+            int_dtype = _BITWISE_VIEWS[candidate_output.dtype]
+            expected_bits = expected.contiguous().view(int_dtype)
+            candidate_bits = candidate_output.contiguous().view(int_dtype)
+            if candidate_bits.device != expected_bits.device:
+                candidate_bits = candidate_bits.cpu()
+                expected_bits = expected_bits.cpu()
+            passed = torch.equal(expected_bits, candidate_bits)
+            note = "bitwise" if passed else "bitwise: bit-pattern mismatch"
+    message = f"{check.message} [{note}]" if check.message else note
+    return replace(check, passed=passed, message=message)
 
 
 def _compare_output(

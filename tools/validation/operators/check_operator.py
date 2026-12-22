@@ -17,6 +17,10 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from rl_engine.validation.operators import run_operator_suite  # noqa: E402
+from rl_engine.validation.operators.operator_inputs import (  # noqa: E402
+    DEFAULT_ATTN_OUT_DIM,
+    DEFAULT_HIDDEN,
+)
 from rl_engine.validation.operators.operator_specs import (  # noqa: E402
     make_candidate,
     make_operator_case,
@@ -71,10 +75,17 @@ def _select_device(value: str) -> torch.device:
 
 
 def _summarize(report: Any) -> None:
-    print(f"suite={report.suite_name} passed={report.passed} pass_rate={report.pass_rate:.4f}")
-    for candidate in report.candidates:
+    print(
+        f"suite={report.suite_name} passed={report.passed} pass_rate={report.pass_rate:.4f} "
+        f"validation_scope={report.validation_scope} "
+        f"reference_baselines_passed={report.reference_baselines_passed}"
+    )
+    for candidate, role in [
+        *((candidate, "candidate") for candidate in report.candidates),
+        *((baseline, "reference_baseline") for baseline in report.reference_baselines),
+    ]:
         print(
-            f"candidate={candidate.candidate_name} requested_backend={candidate.backend} "
+            f"{role}={candidate.candidate_name} requested_backend={candidate.backend} "
             f"passed={candidate.passed} pass_rate={candidate.pass_rate:.4f}"
         )
         for case in candidate.cases:
@@ -111,6 +122,14 @@ def parse_args() -> argparse.Namespace:
         default="pytorch",
         help="Candidate backend to validate, for example pytorch, cuda, cuda-sm90, triton, ascend.",
     )
+    parser.add_argument(
+        "--reference-only",
+        action="store_true",
+        help=(
+            "Run only a registered reference baseline; "
+            "exit success is plumbing, not qualification."
+        ),
+    )
     parser.add_argument("--dtype", choices=("fp32", "bf16", "fp16"), default="fp32")
     parser.add_argument("--device", default="auto")
     parser.add_argument("--batch", type=int, default=2)
@@ -119,7 +138,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--input-mode", choices=("random", "constant"), default="random")
     parser.add_argument("--constant-value", type=float, default=0.25)
     parser.add_argument("--token-value", type=int, default=0)
-    parser.add_argument("--normalized-dim", type=int, default=4096)
+    parser.add_argument("--normalized-dim", type=int)
     parser.add_argument("--n-heads", type=int, default=32)
     parser.add_argument("--head-dim", type=int, default=128)
     parser.add_argument("--k-dim", type=int, default=4096)
@@ -146,7 +165,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--json", action="store_true", help="Print the full structured report as JSON."
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.op in ("latent_normalize", "latent_denormalize") and args.dtype == "fp16":
+        parser.error(f"{args.op} supports only --dtype fp32 or bf16")
+    if args.normalized_dim is None:
+        args.normalized_dim = (
+            DEFAULT_ATTN_OUT_DIM if args.op == "attn_out_bias_gemm" else DEFAULT_HIDDEN
+        )
+    return args
 
 
 def main() -> None:
@@ -154,6 +180,8 @@ def main() -> None:
     dtype = _parse_dtype(args.dtype)
     device = _select_device(args.device)
     candidate = make_candidate(args, observe_backend=True)
+    if args.reference_only and not candidate.reference_baseline:
+        raise SystemExit("--reference-only requires a registered reference baseline")
     case = make_operator_case(args, dtype, device)
     report = run_operator_suite(
         args.op,
@@ -169,7 +197,8 @@ def main() -> None:
     else:
         _summarize(report)
 
-    if not report.passed:
+    passed = report.reference_baselines_passed if args.reference_only else report.passed
+    if not passed:
         raise SystemExit(1)
 
 

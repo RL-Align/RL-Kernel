@@ -19,6 +19,7 @@ Every operator page should include:
 ## Current Pages
 
 - [SiLU / SwiGLU Activation](activation.md)
+- [Qwen-Image Latent Normalization](latent-normalize.md)
 - [Standard Attention](attention.md)
 - [Qwen-Image Joint-Attention Softmax](joint-attn-softmax.md)
 - [Fused LogP](fused-logp.md)
@@ -28,10 +29,13 @@ Every operator page should include:
 - [GRPO Loss](grpo-loss.md)
 - [MLP Down Bias GEMM](mlp-down-gemm.md)
 - [RoPE](rope.md)
+- [Qwen-Image Multi-Axis RoPE](multi-axis-rope.md)
 - [LM Head](lm_head.md)
 - [Policy Ratio + KL Penalty](ratio-kl.md)
 - [Pack and Pad](pack-and-pad.md)
 - [Matmul](matmul.md)
+- [Attn-Out Bias GEMM](attn-out-bias-gemm.md)
+- [txt_in RMSNorm → Linear](txt-in-rmsnorm-linear.md)
 - [Sampling](sampling.md)
 - [Token Embedding](embedding.md)
 - [Qwen-Image AdaLN Modulation Projection](qwenimage-adaln-mod-projection.md)

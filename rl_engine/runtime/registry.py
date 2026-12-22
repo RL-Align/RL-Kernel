@@ -68,6 +68,14 @@ class _KernelEnumMeta(EnumMeta):
 
 
 class OpBackend(Enum, metaclass=_KernelEnumMeta):
+    CUDA_LATENT_NORMALIZE = "rl_engine.backends.cuda.norm.latent_normalize.LatentNormalizeCudaOp"
+    CUDA_LATENT_DENORMALIZE = (
+        "rl_engine.backends.cuda.norm.latent_normalize.LatentDenormalizeCudaOp"
+    )
+    PYTORCH_LATENT_NORMALIZE = "rl_engine.reference.norm.latent_normalize.NativeLatentNormalizeOp"
+    PYTORCH_LATENT_DENORMALIZE = (
+        "rl_engine.reference.norm.latent_normalize.NativeLatentDenormalizeOp"
+    )
     # NVIDIA optimized stack
     FLASH_ATTN = "rl_engine.kernels.ops.cuda.attention.flash_attn.FlashAttentionOp"
     FLASHINFER = "rl_engine.kernels.ops.cuda.flashinfer.FlashInferOp"
@@ -152,6 +160,30 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
         "rl_engine.backends.shared.triton.model_specific.qwenimage."
         "latent_pack_unpack.TritonLatentUnpackOp"
     )
+    CUDA_QWENIMAGE_TP_QKV_BIAS_GEMM = (
+        "rl_engine.backends.cuda.model_specific.qwenimage."
+        "tp_qkv_bias_gemm.QwenImageTPQKVBiasGemmCudaOp"
+    )
+    CUDA_QWENIMAGE_TP_ATTN_OUT_BIAS_GEMM = (
+        "rl_engine.backends.cuda.model_specific.qwenimage."
+        "tp_attn_out_bias_gemm.QwenImageTPAttnOutBiasGemmCudaOp"
+    )
+    CUDA_QWENIMAGE_TP_MLP_GEMM_GELU = (
+        "rl_engine.backends.cuda.model_specific.qwenimage."
+        "tp_mlp_gemm_gelu.QwenImageTPMlpGemmGeluCudaOp"
+    )
+    PYTORCH_QWENIMAGE_TP_MLP_GEMM_GELU = (
+        "rl_engine.reference.model_specific.qwenimage."
+        "tp_mlp_gemm_gelu.QwenImageTPMlpGemmGeluReference"
+    )
+    PYTORCH_QWENIMAGE_TP_ATTN_OUT_BIAS_GEMM = (
+        "rl_engine.reference.model_specific.qwenimage."
+        "tp_attn_out_bias_gemm.QwenImageTPAttnOutBiasGemmReference"
+    )
+    PYTORCH_QWENIMAGE_TP_QKV_BIAS_GEMM = (
+        "rl_engine.reference.model_specific.qwenimage."
+        "tp_qkv_bias_gemm.QwenImageTPQKVBiasGemmReference"
+    )
     # Batch-invariant deterministic GEMM (WS1 #146)
     CUDA_DET_GEMM = "rl_engine.kernels.ops.cuda.matmul.det_gemm.DetGemmOp"
     TRITON_DET_GEMM = "rl_engine.kernels.ops.triton.matmul.det_gemm.TritonDetGemmOp"
@@ -213,9 +245,34 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
     TRITON_LOGP = "rl_engine.kernels.ops.triton.loss.logp.TritonLogpOp"
     PYTORCH_NATIVE = "rl_engine.kernels.ops.pytorch.loss.logp.NativeLogpOp"
     PYTORCH_NATIVE_MATMUL = "rl_engine.kernels.ops.pytorch.linear.matmul.NativeMatmulOp"
+    # Qwen-Image attn-out bias GEMM (frozen tree contract, issue #386)
+    PYTORCH_ATTN_OUT_BIAS_GEMM = (
+        "rl_engine.reference.gemm.attn_out_bias_gemm.NativeAttnOutBiasGemmOp"
+    )
+    TRITON_ATTN_OUT_BIAS_GEMM = (
+        "rl_engine.backends.shared.triton.gemm.attn_out_bias_gemm.TritonAttnOutBiasGemmOp"
+    )
+    CUDA_ATTN_OUT_BIAS_GEMM = (
+        "rl_engine.backends.cuda.gemm.attn_out_bias_gemm.CudaAttnOutBiasGemmOp"
+    )
+    # Qwen-Image txt_in RMSNorm->Linear (frozen contract txt-in-rmsnorm-linear-v1)
+    PYTORCH_TXT_IN_RMSNORM_LINEAR = (
+        "rl_engine.reference.norm.txt_in_rmsnorm_linear.NativeTxtInRMSNormLinearOp"
+    )
+    TRITON_TXT_IN_RMSNORM_LINEAR = (
+        "rl_engine.backends.shared.triton.norm.txt_in_rmsnorm_linear.TritonTxtInRMSNormLinearOp"
+    )
+    CUDA_TXT_IN_RMSNORM_LINEAR = (
+        "rl_engine.backends.cuda.norm.txt_in_rmsnorm_linear.CudaTxtInRMSNormLinearOp"
+    )
     PYTORCH_NATIVE_ROPE = "rl_engine.kernels.ops.pytorch.rotary_embedding.rope.NativeRoPEOp"
     TRITON_ROPE = "rl_engine.kernels.ops.triton.rotary_embedding.rope.TritonRoPEOp"
     CUDA_ROPE_SM90 = "rl_engine.kernels.ops.cuda.rotary_embedding.rope.RoPESM90Op"
+    CUDA_MULTI_AXIS_ROPE = "rl_engine.backends.cuda.rope.multi_axis_rope.MultiAxisRoPECudaOp"
+    TRITON_MULTI_AXIS_ROPE = (
+        "rl_engine.backends.shared.triton.rope.multi_axis_rope.MultiAxisRoPETritonOp"
+    )
+    PYTORCH_MULTI_AXIS_ROPE = "rl_engine.reference.rope.multi_axis_rope.NativeMultiAxisRoPEOp"
     ASCEND_ROPE = "rl_engine.kernels.ops.ascend.rotary_embedding.rope.RoPEAscendOp"
     PYTORCH_NATIVE_SILU = "rl_engine.kernels.ops.pytorch.activation.swiglu.NativeSiLUOp"
     PYTORCH_NATIVE_SWIGLU = "rl_engine.kernels.ops.pytorch.activation.swiglu.NativeSwiGLUOp"
@@ -257,6 +314,12 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
     PYTORCH_NATIVE_EMBEDDING = "rl_engine.kernels.ops.pytorch.linear.embedding.NativeEmbeddingOp"
     CUDA_SM90_LM_HEAD = "rl_engine.kernels.ops.cuda.linear.lm_head.SM90LMHeadOp"
     CUDA_SM90_EMBEDDING = "rl_engine.kernels.ops.cuda.linear.embedding.SM90EmbeddingOp"
+
+
+_CUDA_OP_CPU_REFERENCES = {
+    "attn_out_bias_gemm": OpBackend.PYTORCH_ATTN_OUT_BIAS_GEMM,
+    "txt_in_rmsnorm_linear": OpBackend.PYTORCH_TXT_IN_RMSNORM_LINEAR,
+}
 
 
 def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
@@ -648,6 +711,18 @@ class KernelRegistry:
                 "ratio_kl": [OpBackend.TRITON_RATIO_KL, OpBackend.PYTORCH_RATIO_KL],
                 "pack": [OpBackend.PYTORCH_PACK],
                 "det_gemm": [OpBackend.CUDA_DET_GEMM, OpBackend.TRITON_DET_GEMM],
+                "latent_normalize": [OpBackend.CUDA_LATENT_NORMALIZE],
+                "latent_denormalize": [OpBackend.CUDA_LATENT_DENORMALIZE],
+                "attn_out_bias_gemm": [
+                    OpBackend.TRITON_ATTN_OUT_BIAS_GEMM,
+                    OpBackend.CUDA_ATTN_OUT_BIAS_GEMM,
+                    OpBackend.PYTORCH_ATTN_OUT_BIAS_GEMM,
+                ],
+                "txt_in_rmsnorm_linear": [
+                    OpBackend.TRITON_TXT_IN_RMSNORM_LINEAR,
+                    OpBackend.CUDA_TXT_IN_RMSNORM_LINEAR,
+                    OpBackend.PYTORCH_TXT_IN_RMSNORM_LINEAR,
+                ],
                 # Triton first: on Hopper it lowers the same pinned schedule to
                 # wgmma, which is measured byte-identical to the hand-written
                 # kernel and ~2.5x its forward throughput; the native kernel is
@@ -795,6 +870,8 @@ class KernelRegistry:
                 "adaln_modulation": [OpBackend.PYTORCH_ADALN_MODULATION],
             },
             "cpu": {
+                "latent_normalize": [OpBackend.PYTORCH_LATENT_NORMALIZE],
+                "latent_denormalize": [OpBackend.PYTORCH_LATENT_DENORMALIZE],
                 "logp": [OpBackend.PYTORCH_NATIVE],
                 "logp_deterministic": [OpBackend.PYTORCH_NATIVE],
                 "logp_deterministic_indexed": [OpBackend.PYTORCH_NATIVE],
@@ -832,6 +909,15 @@ class KernelRegistry:
             # an explicitly empty list (fail closed) instead of falling back.
             "npu": {},
         }
+        # CUDA qualification for the new interleaved Qwen-Image contract.
+        # Other platforms retain an explicit diagnostic reference, not logp.
+        for candidates in self._priority_map.values():
+            candidates["multi_axis_rope"] = [OpBackend.PYTORCH_MULTI_AXIS_ROPE]
+        self._priority_map["cuda"]["multi_axis_rope"] = [
+            OpBackend.CUDA_MULTI_AXIS_ROPE,
+            OpBackend.TRITON_MULTI_AXIS_ROPE,
+            OpBackend.PYTORCH_MULTI_AXIS_ROPE,
+        ]
         # Preserve the former CPU fallback behavior for every operator on NPU,
         # then override only the operators with an Ascend-specific backend.
         self._priority_map["npu"] = {
@@ -909,6 +995,30 @@ class KernelRegistry:
                 if platform == "cuda":
                     backends.insert(0, OpBackend[f"CUDA_LATENT_{direction}"])
                 ops[f"latent_{direction.lower()}"] = backends
+        for platform in ("rocm", "npu", "musa"):
+            self._priority_map[platform]["qwenimage_tp_qkv_bias_gemm"] = []
+        self._priority_map["cuda"]["qwenimage_tp_qkv_bias_gemm"] = [
+            OpBackend.CUDA_QWENIMAGE_TP_QKV_BIAS_GEMM
+        ]
+        self._priority_map["cpu"]["qwenimage_tp_qkv_bias_gemm"] = [
+            OpBackend.PYTORCH_QWENIMAGE_TP_QKV_BIAS_GEMM
+        ]
+        for platform in ("rocm", "npu", "musa"):
+            self._priority_map[platform]["qwenimage_tp_attn_out_bias_gemm"] = []
+        self._priority_map["cuda"]["qwenimage_tp_attn_out_bias_gemm"] = [
+            OpBackend.CUDA_QWENIMAGE_TP_ATTN_OUT_BIAS_GEMM
+        ]
+        self._priority_map["cpu"]["qwenimage_tp_attn_out_bias_gemm"] = [
+            OpBackend.PYTORCH_QWENIMAGE_TP_ATTN_OUT_BIAS_GEMM
+        ]
+        for platform in ("rocm", "npu", "musa"):
+            self._priority_map[platform]["qwenimage_tp_mlp_gemm_gelu"] = []
+        self._priority_map["cuda"]["qwenimage_tp_mlp_gemm_gelu"] = [
+            OpBackend.CUDA_QWENIMAGE_TP_MLP_GEMM_GELU
+        ]
+        self._priority_map["cpu"]["qwenimage_tp_mlp_gemm_gelu"] = [
+            OpBackend.PYTORCH_QWENIMAGE_TP_MLP_GEMM_GELU
+        ]
         logger.info(f"KernelRegistry initialized for {device_ctx.device_type}")
         self._adjust_priority_for_hardware()
         self._adjust_priority_from_env()
@@ -1207,6 +1317,9 @@ class KernelRegistry:
     def get_op(self, op_type: str, device: torch.device | str | None = None) -> Any:
         """Select the best legacy operator for the requested device."""
 
+        if op_type in ("latent_normalize", "latent_denormalize") and device is not None:
+            if torch.device(device).type not in ("cpu", "cuda"):
+                raise RuntimeError(f"{op_type} is unsupported on {device}; no implicit fallback")
         platform = self._platform_for_device(device)
         if op_type == "mlp_down_gemm":
             pin = self._mlp_down_gemm_pin()
@@ -1235,13 +1348,34 @@ class KernelRegistry:
                             "the extension for sm_80+ or unset the selector to use Triton."
                         )
                     return op_instance
-        candidates = self._priority_map.get(platform, {}).get(op_type, [OpBackend.PYTORCH_NATIVE])
+        if op_type in ("latent_normalize", "latent_denormalize") and platform not in (
+            "cpu",
+            "cuda",
+        ):
+            raise RuntimeError(f"{op_type} is unsupported on {platform}; no implicit fallback")
+        platform_ops = self._priority_map.get(platform, {})
+        cpu_reference = _CUDA_OP_CPU_REFERENCES.get(op_type)
+        if cpu_reference is not None:
+            requested = torch.device(device).type if device is not None else platform
+            if platform == "cpu" and requested == "cpu":
+                # The CPU gold is callable directly without exporting it to NPU's inherited map.
+                candidates = [cpu_reference]
+            elif platform == "cuda":
+                candidates = platform_ops.get(op_type, [])
+            else:
+                raise RuntimeError(
+                    f"{op_type} requires NVIDIA CUDA or a CPU reference: "
+                    f"{requested} ({platform})"
+                )
+        else:
+            candidates = platform_ops.get(op_type, [OpBackend.PYTORCH_NATIVE])
+        trace_selection = cpu_reference is not None or op_type == "joint_attn_softmax"
         rejected: list[str] = []
 
         for backend in candidates:
             op_instance = self._get_or_create_backend(backend)
             if op_instance is not None:
-                if op_type == "joint_attn_softmax":
+                if trace_selection:
                     # The backend is cached; keep this dispatch trace local to
                     # the selection without changing its class-level metadata.
                     selected = copy(op_instance)
@@ -1255,7 +1389,7 @@ class KernelRegistry:
                     }
                     return selected
                 return op_instance
-            if op_type == "joint_attn_softmax":
+            if trace_selection:
                 rejected.append(f"{backend.name}: backend could not be loaded or instantiated")
 
         raise RuntimeError(f"No functional backend found for {op_type} on {platform}")

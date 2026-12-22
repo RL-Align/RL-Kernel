@@ -3,13 +3,31 @@
 
 #include <torch/extension.h>
 #include <cuda_bf16.h>
+#include <optional>
+
+#if defined(KERNEL_ALIGN_WITH_LATENT_NORMALIZE)
+torch::Tensor latent_normalize_forward_cuda(torch::Tensor x, torch::Tensor mean,
+    torch::Tensor std_inv, bool inverse, int64_t block_size);
+torch::Tensor latent_normalize_backward_cuda(torch::Tensor grad,
+    torch::Tensor std_inv, bool inverse, int64_t block_size);
+#endif
 
 
 #ifdef KERNEL_ALIGN_WITH_CUDA
 bool qwenimage_strict_math_compiled();
+std::vector<torch::Tensor> mlp_up_gemm_gelu_cuda_forward(torch::Tensor, torch::Tensor, std::optional<torch::Tensor>, bool);
+torch::Tensor mlp_up_gemm_gelu_cuda_tree_fp32(torch::Tensor, torch::Tensor);
+torch::Tensor mlp_up_gemm_gelu_cuda_gate(torch::Tensor, torch::Tensor);
+torch::Tensor mlp_up_gemm_gelu_cuda_dx(torch::Tensor, torch::Tensor);
+torch::Tensor mlp_up_gemm_gelu_cuda_dw(torch::Tensor, torch::Tensor);
+torch::Tensor mlp_up_gemm_gelu_cuda_db(torch::Tensor);
+torch::Tensor qwenimage_attn_out_tree_gemm(torch::Tensor, torch::Tensor);
+torch::Tensor qwenimage_attn_out_weight_grad(torch::Tensor, torch::Tensor);
 torch::Tensor qwenimage_det_linear_backward_bias(torch::Tensor, c10::ScalarType);
 std::vector<torch::Tensor> qwenimage_det_linear_forward(torch::Tensor, torch::Tensor, c10::optional<torch::Tensor>, int64_t, bool);
 torch::Tensor qwenimage_det_linear_backward_input(torch::Tensor, torch::Tensor, c10::ScalarType);
+torch::Tensor qwenimage_det_linear_input_partials(torch::Tensor, torch::Tensor);
+torch::Tensor qwenimage_det_linear_fold_input_partials(torch::Tensor, c10::ScalarType);
 std::vector<torch::Tensor> qwenimage_det_linear_backward_weight(torch::Tensor, torch::Tensor, c10::ScalarType, bool);
 torch::Tensor qwenimage_token_sum(torch::Tensor);
 torch::Tensor latent_pack_unpack_cuda(torch::Tensor x, int64_t B, int64_t C, int64_t H, int64_t W, bool unpack);
@@ -272,6 +290,20 @@ torch::Tensor mlp_down_gemm_cuda_dw_sm90(torch::Tensor g, torch::Tensor x);
 // Batch-Invariant Deterministic GEMM Declarations
 bool det_gemm_sm90_compiled();
 torch::Tensor det_gemm_fwd(torch::Tensor a, torch::Tensor b);
+// Qwen-Image attn-out bias GEMM (frozen tree contract)
+#ifdef KERNEL_ALIGN_WITH_ATTN_OUT_BIAS_GEMM
+torch::Tensor attn_out_bias_gemm_cuda_forward(
+    torch::Tensor x, torch::Tensor weight, c10::optional<torch::Tensor> bias, bool bf16_out);
+torch::Tensor attn_out_tree_gemm_cuda(torch::Tensor a, torch::Tensor b);
+torch::Tensor attn_out_dw_left_fold_cuda(torch::Tensor grad, torch::Tensor x);
+// Qwen-Image txt_in RMSNorm->Linear (frozen contract)
+torch::Tensor txt_in_row_tree_reduce_cuda(torch::Tensor a, torch::Tensor b);
+std::vector<torch::Tensor> txt_in_norm_stats_cuda(torch::Tensor x, torch::Tensor gamma);
+torch::Tensor txt_in_dx_cuda(
+    torch::Tensor dz, torch::Tensor gamma, torch::Tensor xhat, torch::Tensor rstd);
+torch::Tensor txt_in_dgamma_fold_cuda(torch::Tensor du, torch::Tensor xhat);
+#endif
+
 torch::Tensor det_gemm_fwd_rhs_transposed(torch::Tensor a, torch::Tensor bt);
 torch::Tensor det_gemm_da(torch::Tensor dc, torch::Tensor b);
 torch::Tensor det_gemm_db(torch::Tensor a, torch::Tensor dc);
@@ -581,8 +613,18 @@ at::Tensor prefix_shared_attention(
 // PyBind11 Module Registration
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #ifdef KERNEL_ALIGN_WITH_CUDA
+  m.def("mlp_up_gemm_gelu_cuda_forward", &mlp_up_gemm_gelu_cuda_forward);
+  m.def("mlp_up_gemm_gelu_cuda_tree_fp32", &mlp_up_gemm_gelu_cuda_tree_fp32);
+  m.def("mlp_up_gemm_gelu_cuda_gate", &mlp_up_gemm_gelu_cuda_gate);
+  m.def("mlp_up_gemm_gelu_cuda_dx", &mlp_up_gemm_gelu_cuda_dx);
+  m.def("mlp_up_gemm_gelu_cuda_dw", &mlp_up_gemm_gelu_cuda_dw);
+  m.def("mlp_up_gemm_gelu_cuda_db", &mlp_up_gemm_gelu_cuda_db);
+  m.def("qwenimage_attn_out_tree_gemm", &qwenimage_attn_out_tree_gemm);
+  m.def("qwenimage_attn_out_weight_grad", &qwenimage_attn_out_weight_grad);
   m.def("qwenimage_det_linear_forward", &qwenimage_det_linear_forward);
   m.def("qwenimage_det_linear_backward_input", &qwenimage_det_linear_backward_input);
+  m.def("qwenimage_det_linear_input_partials", &qwenimage_det_linear_input_partials);
+  m.def("qwenimage_det_linear_fold_input_partials", &qwenimage_det_linear_fold_input_partials);
   m.def("qwenimage_det_linear_backward_weight", &qwenimage_det_linear_backward_weight);
   m.def("qwenimage_token_sum", &qwenimage_token_sum);
   m.def("qwenimage_strict_math_compiled", &qwenimage_strict_math_compiled);
@@ -591,6 +633,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #endif
 
     m.doc() = "RL-Kernel High-Performance Operator Extension Library";
+
+#if defined(KERNEL_ALIGN_WITH_LATENT_NORMALIZE)
+    m.def("latent_normalize_forward", &latent_normalize_forward_cuda,
+          "Strict latent normalization/inverse forward",
+          pybind11::arg("x"), pybind11::arg("mean"), pybind11::arg("std_inv"),
+          pybind11::arg("inverse") = false, pybind11::arg("block_size") = 256);
+    m.def("latent_normalize_backward", &latent_normalize_backward_cuda,
+          "Strict latent normalization/inverse input gradient",
+          pybind11::arg("grad"), pybind11::arg("std_inv"),
+          pybind11::arg("inverse") = false, pybind11::arg("block_size") = 256);
+#endif
 
     m.def("fused_logp", &fused_logp_forward, "Fused logp forward fallback");
 #if !defined(USE_ROCM) && !defined(KERNEL_ALIGN_WITH_ROCM)
@@ -821,6 +874,22 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     // registry Batch-Invariant Deterministic GEMM
     m.def("det_gemm_sm90_compiled", &det_gemm_sm90_compiled,
           "Whether the extension contains the SM90 deterministic GEMM implementation");
+#ifdef KERNEL_ALIGN_WITH_ATTN_OUT_BIAS_GEMM
+    m.def("attn_out_bias_gemm_cuda_forward", &attn_out_bias_gemm_cuda_forward,
+          "Qwen-Image attn-out bias GEMM forward (frozen tree contract, FMA chain)");
+    m.def("attn_out_tree_gemm_cuda", &attn_out_tree_gemm_cuda,
+          "attn-out contract tree GEMM (fp32 in/out), used for dx");
+    m.def("attn_out_dw_left_fold_cuda", &attn_out_dw_left_fold_cuda,
+          "attn-out dW ascending-row left fold (fp32 in/out)");
+    m.def("txt_in_row_tree_reduce_cuda", &txt_in_row_tree_reduce_cuda,
+          "txt_in per-row H-dim tree of FMA(a,b) (sumsq when a==b, fp32 in/out)");
+    m.def("txt_in_norm_stats_cuda", &txt_in_norm_stats_cuda,
+          "txt_in frozen norm stats: returns (xhat, z, rstd), all fp32");
+    m.def("txt_in_dx_cuda", &txt_in_dx_cuda,
+          "txt_in frozen dx chain from dz (dot tree, isolated t2/t3 ops)");
+    m.def("txt_in_dgamma_fold_cuda", &txt_in_dgamma_fold_cuda,
+          "txt_in dgamma ascending-row left fold (fp32 in/out)");
+#endif
     m.def("det_gemm_fwd", &det_gemm_fwd, "Batch-invariant deterministic GEMM forward (C=A@B)");
     m.def(
         "det_gemm_fwd_rhs_transposed",
