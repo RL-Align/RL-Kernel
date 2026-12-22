@@ -216,6 +216,8 @@ def _fused_backward_ready(
         and rstd.device == x_2d.device
         and rstd.dim() == 1
         and rstd.numel() == x_2d.size(0)
+        # Empty batches exit in the extension before the hidden-dependent fold
+        # plan and UB budget validation, so any hidden width is safe at N=0.
         and (x_2d.size(0) == 0 or _fold_ub_fits(x_2d.size(-1), elem_bytes))
     )
 

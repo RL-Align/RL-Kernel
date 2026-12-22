@@ -658,10 +658,17 @@ def test_zero_row_wide_hidden_stays_on_fused_path():
     weight = torch.zeros(hidden, device="npu", dtype=torch.bfloat16)
     dy = torch.empty_like(x)
     rstd = _fixed_rstd(x.float(), _EPS)
+    # Hidden-wide fold plan would exceed the UB budget for non-empty rows, but
+    # the extension's explicit zero-row early exit accepts it without a launch.
+    assert not ascend_rms._fold_ub_fits(hidden, 2)
     assert ascend_rms._fused_backward_ready(x, weight, rstd, dy)
     dx, dw = _rms_norm_backward(x, weight, rstd, dy)
     assert dx.shape == (0, hidden)
     assert torch.equal(dw, torch.zeros_like(dw))
+    ext = ascend_rms._npu_ext()
+    dx_ext, dw_ext = ext.rmsnorm_ascend_backward_fused(x, weight, rstd, dy)
+    assert dx_ext.shape == (0, hidden)
+    assert torch.equal(dw_ext, torch.zeros_like(dw_ext))
 
 
 def test_extension_accepts_keyword_arguments():
