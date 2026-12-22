@@ -57,6 +57,9 @@ from rl_engine.integrations.orchestrators.areal.config import (
     ArealConfig,
     check_vocab_layout,
 )
+from rl_engine.integrations.orchestrators.areal.consistency_stats import (
+    install_consistency_stats_fallback,
+)
 from rl_engine.runtime.consistency import CONSISTENCY_ENV
 from rl_engine.runtime.plan import apply_environment_updates, integration_environment_updates
 
@@ -159,6 +162,10 @@ def install_from_config(
     ``lm_head_logprobs_fn``): every other selected route is asserted here, and
     the logp route is left to that hook.
     """
+    try:
+        install_consistency_stats_fallback()
+    except Exception as error:
+        logger.warning("AReaL consistency stats fallback install failed: %s", error)
     expected_modules = None if assert_logp_hook else ("attention", "ffn")
     with megatron_install_transaction() as transaction:
         if not config.enabled:

@@ -5,9 +5,9 @@
 
 The strict contract (RFC #872, section 2): tokens whose generation version equals the actor
 version at recomputation compare two log-probabilities from identical weights, so in strict
-mode every one of them must agree bitwise. The prototype's actor stats
-(``rl_engine/integrations/orchestrators/areal/stats.py``) export exact counts per update under
-``compute_logp/consistency/``; this module sums them over a run's ``launch/stats.jsonl``.
+mode every one of them must agree bitwise. AReaL#3's ``log_rollout_train_consistency_stats``
+writes exact counts per update; this module totals a run's ``launch/stats.jsonl`` (RL-Kernel's
+``rl_engine/integrations/orchestrators/areal/consistency_stats.py`` is the compatibility fallback).
 
 Gate (``expect="strict"``), all must hold:
 

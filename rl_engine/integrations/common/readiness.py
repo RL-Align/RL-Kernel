@@ -73,6 +73,40 @@ def _runtime_platform(value: Any) -> str | None:
     return None
 
 
+def _find_deterministic_projection(value: Any) -> Mapping[str, Any] | None:
+    if not isinstance(value, Mapping):
+        return None
+    direct = value.get("deterministic_projection")
+    if isinstance(direct, Mapping):
+        return direct
+    for item in value.values():
+        nested = _find_deterministic_projection(item)
+        if nested is not None:
+            return nested
+    return None
+
+
+def _valid_projection_counts(counts: Any) -> bool:
+    if not isinstance(counts, Mapping):
+        return False
+    for role in ("qkv", "o_proj"):
+        value = counts.get(role)
+        if type(value) is not int or value <= 0:
+            return False
+    return True
+
+
+def deterministic_projection_verified(provenance: Any) -> bool | None:
+    """Return whether ``deterministic_projection`` counters exist and are positive."""
+
+    det_proj = _find_deterministic_projection(provenance)
+    if det_proj is None:
+        return None
+    return _valid_projection_counts(det_proj.get("bound_projections")) and _valid_projection_counts(
+        det_proj.get("executed_projections")
+    )
+
+
 def strict_readiness_issues(payload: Mapping[str, Any]) -> list[str]:
     """Return every reason this readback is not strict-ready; empty means ready.
 
@@ -137,6 +171,10 @@ def strict_readiness_issues(payload: Mapping[str, Any]) -> list[str]:
         platform = _runtime_platform(operator.get("provenance"))
         if platform not in _ACCEPTED_PLATFORMS:
             wrong_backends.append(f"{module}=non-cuda/rocm")
+            continue
+        if target == "rollout" and module == "attention":
+            if deterministic_projection_verified(operator.get("provenance")) is False:
+                wrong_backends.append(f"{module}=unverified-projection")
 
     if missing_hooks:
         issues.append("missing hooks: " + ", ".join(missing_hooks))
@@ -149,4 +187,9 @@ def strict_readiness_issues(payload: Mapping[str, Any]) -> list[str]:
     return issues
 
 
-__all__ = ["STRICT_BACKEND_PREFIXES", "selected_modules", "strict_readiness_issues"]
+__all__ = [
+    "STRICT_BACKEND_PREFIXES",
+    "deterministic_projection_verified",
+    "selected_modules",
+    "strict_readiness_issues",
+]

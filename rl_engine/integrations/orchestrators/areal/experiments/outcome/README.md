@@ -22,7 +22,8 @@ functions (`experiments/protocol.py`: `arm_overrides`, `target_from_b0`,
 | `matching.py` | two runs differ only in their arm: run spec, AReaL config, revisions, data manifest and code fingerprints compared key by key, grouped by the protocol's `controls.matched` |
 | `consistency_gate.py` | same-version consistency of a run; the strict arm's zero-mismatch gate |
 | `pilot_a.py` | one pilot-a arm (task 18): matched-controls preflight against B0, `run_arm`, then the gate and the matched check of the launched run |
-| `pilot_a_report.py` | pilot-a report: B0 vs B1 curves, time-to-target, step-time breakdown, realized staleness, consistency, ratio-decomposition fields (task 13), the partial pilot-decision row |
+| `pilot_a_report.py` | pilot-a report: B0 vs B1 curves, time-to-target, step-time breakdown, realized staleness, consistency, task 13's `same_version_ratio_abs_dev` / `stale_ratio_abs_dev` side by side (never subtracted), the partial pilot-decision row |
+| `pilot_summary.py`, `summary_figures.py` | pilot summary (task 19): B0, B1 (pilot a) and B2 (pilot b) of one seed joined into one comparison; the #872 summary table, the protocol's pilot decision and what to confirm next; per-arm matched controls, same-version consistency, B2 preset identity and adherence, step-time breakdown; a draft summary comment and charts |
 
 `run_arm` needs the prototype launcher (`launch`, `run_trainer`, `worker` under
 `rl_engine/integrations/orchestrators/areal/`, hihaluemen/RL-Kernel#1) on the import path
@@ -97,4 +98,67 @@ python -m rl_engine.integrations.orchestrators.areal.experiments.outcome.pilot_a
   Published results carry no `launch/readback/`; `--readback-summary consistency.json`
   re-checks with the summary recorded where the run ran.
 - **Decision row**: B1's row only, marked provisional; the decision table needs pilot b's B2
-  (task 19). The ratio-decomposition fields stay empty until task 13 adds them to the stats.
+  (task 19).
+- **Ratio decomposition (task 13)**: `same_version_ratio_abs_dev` and `stale_ratio_abs_dev`
+  are wired through capture and reported side by side, never subtracted: they cover disjoint
+  token sets and the stale metric can be smaller than the same-version one. Under Strict
+  (`B1`), `same_version_ratio_abs_dev` is 0 and the stale metric is pure policy lag only when
+  B1 passes the strict consistency gate; when the gate fails or is not measured, the report
+  marks B1's stale interpretation as unverified (mixing policy lag with residual mismatch)
+  instead of claiming pure policy lag. Under Native (`B0`), it mixes policy lag with
+  numerical mismatch. Non-finite metric values are kept as `<metric>_nonfinite` flags in
+  `run_record.json` and preserved in the outcome report (`per_step.csv`, `report.json` runs,
+  and the ratio decomposition's `nonfinite_steps`). The `native` launch strategy in
+  consistency mode `off` does not install RL-Kernel worker entrypoints or `sitecustomize`
+  (`NativeHookInjection` leaves workers native), so it relies on upstream AReaL#3
+  (`log_rollout_train_consistency_stats`); runs launched through RL-Kernel worker entrypoints
+  (`install_from_config`, across `off`, `observe` and `strict`) attach the compatibility
+  fallback automatically.
+
+## Pilot summary (task 19)
+
+```bash
+python -m rl_engine.integrations.orchestrators.areal.experiments.outcome.pilot_summary \
+    --runs "$RUNS/pilot_a-B0-s1" "$RUNS/pilot_a-B1-s1" ["$RUNS/pilot_b-B2-s1"] ["$RUNS/<B0+ run>"] \
+    --seed 1 --out "$SUMMARY" [--protocol <yaml>] [--frozen-targets-from <pilot_summary.json>]
+```
+
+- Pilot a and pilot b are separate protocol phases, so the report above never pairs B2 with B0;
+  the summary joins the runs of one seed and scores them with the same functions (targets from
+  B0, sustained time-to-target, margins, `classify_pilot_outcome`). B2 has not run yet: until it
+  does, the summary covers B0 and B1 and says so.
+- **B0+** (native with the mismatch correction) is optional: give a run of the pilots' mode and
+  seed (phase `full_async`) and it gets a row in the tables. It takes no part in the decision,
+  which is about the RL-Kernel arms.
+- **Several runs of one arm.** A rerun keeps the run id, so runs are named by AReaL's trial name
+  (run id plus launch time). Give every run, also failed and stopped ones. The first completed
+  run by launch time is used, whatever the order or the scores; the others are listed. Any
+  choice makes the decision provisional, and more than one rerun or completed run is called out.
+- **Uninformative task.** When B0's gain is below the protocol's minimum there is no target; the
+  outcome is `uninformative` and the next step is to revise the protocol (Targets, rule 4).
+- **Matched controls** are redone against the B0 run the summary uses. The run's own
+  `matching.json` counts only if its trial names are those of the two runs; it adds the code
+  fingerprints. A file without trial names is not counted: write it again with
+  `outcome.matching`, giving each run's RL-Kernel tree and the same allowed revision keys, on a
+  machine that has the runs' data manifest.
+- **B2's exemptions** are exact keys (`B2_ARM_KEYS`, `B2_AMENDED_KEYS`): its phase and consistency
+  selection, and the RL-Kernel revision, launcher, code and built `_C` that relaxed needs. The
+  latter are a matched control in the protocol, so the decision text states them as a protocol
+  amendment. `code.software.capture` (it defines the clocks), the protocol, graders, evaluation,
+  data preparation and a clean tree stay matched.
+- **`--frozen-targets-from`** scores a later seed on pilot a's targets. The file must be a summary
+  of the pilot seed under the same targets rule, with targets from its own completed B0. The
+  protocol accepts `frozen_targets` only once its status is `accepted`, so the decision stays
+  provisional, and the file's sha256 is recorded.
+- **Provisional.** The decision lists its reasons when an arm is missing or has several runs, B0
+  does not reach the target, a run failed, deviates from the protocol or ran from a dirty tree,
+  controls differ or are not verified, realized staleness is confounded, B1 has no passed strict
+  gate, B2 has no preset selection or no verified adherence, targets are frozen outside the
+  protocol, or the seed is not registered for the phase.
+- **Resolution.** The time ratio is shown with its value had the arm reached the target one
+  evaluation earlier or later. The step-time interval resamples blocks of 30 updates, because
+  update durations are autocorrelated.
+- B1 is called bitwise only with a passed strict gate (`consistency.json`); B2 (relaxed) never is.
+- Writes `pilot_summary.json`, `PILOT_SUMMARY.md`, `comment-872.md` (a draft of the #872
+  summary comment, chart links as `{{ASSET:<file>}}`) and `figures/`, with the protocol file's
+  sha256 and the RL-Kernel revision that made them; no absolute paths, hosts or users.

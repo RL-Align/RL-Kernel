@@ -184,3 +184,63 @@ def test_null_sections_fail_closed(field) -> None:
     payload = _payload()
     payload[field] = None
     assert strict_readiness_issues(payload)
+
+
+def _rollout_payload(*, det_proj: object):
+    payload = _payload()
+    payload["framework"] = "vllm"
+    payload["target"] = "rollout"
+    payload["operators"]["attention"]["framework"] = "vllm"
+    payload["operators"]["attention"]["target"] = "rollout"
+    payload["operators"]["attention"]["provenance"] = {
+        "runtime_platform": "cuda",
+        "execution": {
+            "runtime_platform": "cuda",
+            "deterministic_projection": det_proj,
+        },
+    }
+    return payload
+
+
+def test_rollout_verified_strict_attention_projections_pass_readiness() -> None:
+    payload = _rollout_payload(
+        det_proj={
+            "backend_id": "rlkernel.cuda.gemm.cublaslt_nosplitk.v1",
+            "bound_projections": {"qkv": 28, "o_proj": 28},
+            "executed_projections": {"qkv": 56, "o_proj": 56},
+        }
+    )
+    assert strict_readiness_issues(payload) == []
+
+
+@pytest.mark.parametrize(
+    "det_proj",
+    [
+        {"backend_id": "rlkernel.cuda.gemm.cublaslt_nosplitk.v1"},
+        {
+            "bound_projections": {"qkv": 0, "o_proj": 1},
+            "executed_projections": {"qkv": 1, "o_proj": 1},
+        },
+        {
+            "bound_projections": {"qkv": 1, "o_proj": 0},
+            "executed_projections": {"qkv": 1, "o_proj": 1},
+        },
+        {
+            "bound_projections": {"qkv": 1, "o_proj": 1},
+            "executed_projections": {"qkv": 0, "o_proj": 1},
+        },
+        {
+            "bound_projections": {"qkv": 1, "o_proj": 1},
+            "executed_projections": {"qkv": 1, "o_proj": 0},
+        },
+        {
+            "bound_projections": {"qkv": True, "o_proj": 1},
+            "executed_projections": {"qkv": 1, "o_proj": 1},
+        },
+    ],
+)
+def test_rollout_unverified_or_zero_attention_projections_fail_closed(det_proj) -> None:
+    payload = _rollout_payload(det_proj=det_proj)
+    assert strict_readiness_issues(payload) == [
+        "unexpected backends: attention=unverified-projection"
+    ]

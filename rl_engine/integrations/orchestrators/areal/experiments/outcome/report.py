@@ -19,6 +19,13 @@ Decision rules come from the task 16 protocol and its functions
         --runs <run dir or run_record.json> [...] --out <report dir> [--protocol <yaml>]
 
 Writes ``report.json``, ``REPORT.md``, ``per_eval.csv``, ``per_step.csv`` and ``figures/``.
+
+``configs/integrations/orchestrators/areal/protocol_v0.yaml`` (``reporting.per_step``) stays
+frozen at ``v0.1.0`` with the legacy placeholder names (``ratio_deviation_numeric``,
+``ratio_deviation_policy_lag``), which ``report.py`` and ``pilot_a_report.py`` expose as
+``same_version_ratio_abs_dev`` and ``stale_ratio_abs_dev`` so Native runs are not misread
+as pure policy lag and Strict runs are read that way only when B1 passes the strict
+consistency gate. Non-finite metric values stay as ``<metric>_nonfinite`` flags.
 """
 
 from __future__ import annotations
@@ -47,7 +54,7 @@ ARM_ORDER = ("B0", "B0+", "B2", "B1")
 STEADY_SKIP = 1  # the first update carries one-off costs
 BOOTSTRAP_SAMPLES = 2000
 STALENESS_CONFOUND = 0.10  # protocol controls.realized_staleness.confound_flag_lag0_fraction_diff
-# protocol reporting.per_step -> run_record step field (None: not measured yet)
+# protocol reporting.per_step -> run_record step field (missing keys stay empty)
 PER_STEP_FIELDS = {
     "train_reward": "reward",
     "entropy": "entropy",
@@ -55,8 +62,8 @@ PER_STEP_FIELDS = {
     "clip_fraction": "clip_ratio",
     "behavior_weight_clamp_fraction": "behave_filtered_ratio",
     "same_version_mismatch_rate": "same_version_mismatch_rate",
-    "ratio_deviation_numeric": None,  # task 13
-    "ratio_deviation_policy_lag": None,  # task 13
+    "same_version_ratio_abs_dev": "same_version_ratio_abs_dev",
+    "stale_ratio_abs_dev": "stale_ratio_abs_dev",
 }
 PER_STEP_TIMES = {
     "rollout_time": "rollout",
@@ -181,6 +188,18 @@ def max_drawdown(values: Sequence[float]) -> float | None:
     return worst
 
 
+def nonfinite_metrics(record: Mapping[str, Any]) -> dict[str, list[int]]:
+    """Per metric: updates whose captured value was non-finite (``<metric>_nonfinite``)."""
+
+    out: dict[str, list[int]] = {}
+    for step in record.get("steps", []):
+        updates = int(step["updates"])
+        for key, value in step.items():
+            if value and key.endswith("_nonfinite"):
+                out.setdefault(key[: -len("_nonfinite")], []).append(updates)
+    return dict(sorted(out.items()))
+
+
 # --------------------------------------------------------------------------- per run
 
 
@@ -203,6 +222,7 @@ class RunSummary:
     staleness: dict[str, Any]
     events: list[dict[str, Any]]
     drawdown: float | None
+    nonfinite: dict[str, list[int]]
     points: list[Point] = field(default_factory=list)
 
 
@@ -254,6 +274,7 @@ def summarize_run(
         staleness=dict(record.get("realized_staleness") or {}),
         events=stability_events(record),
         drawdown=max_drawdown(primary),
+        nonfinite=nonfinite_metrics(record),
         points=points,
     )
 
@@ -292,7 +313,7 @@ def resolve_targets(
             notes[bench] = f"s0 {s0:.4f} + {view.gain_fraction:g} x (B0 final {final:.4f} - s0)"
         except ValueError as exc:
             targets[bench] = None
-            notes[bench] = f"uninformative: {exc}"
+            notes[bench] = f"{UNINFORMATIVE}: {exc}"
     return targets, notes
 
 
@@ -403,8 +424,22 @@ def arm_rows(
     return rows
 
 
-def pilot_decision(view: ProtocolView, runs: Sequence[RunSummary]) -> dict[str, Any] | None:
-    """The protocol's pilot decision for one group, pairing each arm with B0 by seed."""
+UNINFORMATIVE = "uninformative"  # Targets rule 4: B0's gain is below the protocol's minimum
+
+
+def pilot_decision(
+    view: ProtocolView,
+    runs: Sequence[RunSummary],
+    targets: Mapping[str, float | None] | None = None,
+    notes: Mapping[str, str] | None = None,
+) -> dict[str, Any] | None:
+    """The protocol's pilot decision for one group, pairing each arm with B0 by seed.
+
+    ``targets`` and ``notes`` are ``resolve_targets``' result. Without a primary target the
+    decision table does not apply: the outcome is ``uninformative`` when B0's gain is below the
+    minimum (the protocol is then revised before any further run), and None when B0's scores are
+    missing.
+    """
 
     b0 = {r.seed: r for r in runs if r.arm == view.baseline_arm}
     others = [r for r in runs if r.arm != view.baseline_arm and r.seed in b0]
@@ -421,6 +456,13 @@ def pilot_decision(view: ProtocolView, runs: Sequence[RunSummary]) -> dict[str, 
         steps_ratio = mine["steps"] / ref["steps"] if mine and ref and ref["steps"] else None
         time_ratio = mine["hours"] / ref["hours"] if mine and ref and ref["hours"] else None
         results.append(P.ArmPilotResult(str(run.arm), within, steps_ratio, time_ratio))
+    if targets is not None and targets.get(bench) is None:
+        uninformative = str((notes or {}).get(bench, "")).startswith(UNINFORMATIVE)
+        return {
+            "outcome": UNINFORMATIVE if uninformative else None,
+            "arms": [],
+            "results": [asdict(r) for r in results],
+        }
     outcome, arms = P.classify_pilot_outcome(
         results, view.faster_time_ratio, view.fewer_steps_ratio
     )
@@ -451,7 +493,7 @@ def build_report(records: Sequence[Mapping[str, Any]], view: ProtocolView) -> di
                 "targets": targets,
                 "target_notes": notes,
                 "rows": arm_rows(view, runs, by_id),
-                "pilot_decision": pilot_decision(view, runs),
+                "pilot_decision": pilot_decision(view, runs, targets, notes),
             }
         )
     return {
@@ -473,6 +515,12 @@ def _fmt(value: Any, digits: int = 3) -> str:
     if isinstance(value, float):
         return f"{value:.{digits}f}"
     return str(value)
+
+
+def _nonfinite_cell(nonfinite: Mapping[str, Sequence[int]]) -> str:
+    if not nonfinite:
+        return "none"
+    return ", ".join(f"{name} ({len(updates)})" for name, updates in nonfinite.items())
 
 
 def table_lines(group: Mapping[str, Any], view: ProtocolView) -> list[str]:
@@ -522,7 +570,8 @@ def run_lines(runs: Sequence[RunSummary], view: ProtocolView) -> list[str]:
     header = (
         "| run | arm | phase | mode | seed | status | steps | start-up s | "
         + " | ".join(f"final {b}" for b in benches)
-        + f" | {view.primary} steps / h to target | step s | lag0 | mean lag | events |"
+        + f" | {view.primary} steps / h to target | step s | lag0 | mean lag | events | "
+        "nonfinite |"
     )
     lines = [header, "|" + "---|" * (header.count("|") - 1)]
     for r in runs:
@@ -535,7 +584,8 @@ def run_lines(runs: Sequence[RunSummary], view: ProtocolView) -> list[str]:
             + " | ".join(_fmt(r.final.get(b)) for b in benches)
             + f" | {reach} | {_fmt(r.steady_step_s, 2)} | "
             f"{_fmt(r.staleness.get('lag0_fraction'))} | "
-            f"{_fmt(r.staleness.get('mean_lag'), 2)} | {len(r.events)} |"
+            f"{_fmt(r.staleness.get('mean_lag'), 2)} | {len(r.events)} | "
+            f"{_nonfinite_cell(r.nonfinite)} |"
         )
     return lines
 
@@ -562,7 +612,7 @@ def render_markdown(report: Mapping[str, Any], view: ProtocolView) -> str:
             lines.append(f"- target {bench}: {_fmt(target)} ({group['target_notes'][bench]})")
         lines += ["", *table_lines(group, view), ""]
         decision = group["pilot_decision"]
-        if decision:
+        if decision and decision["outcome"]:
             lines += [f"Pilot decision: **{decision['outcome']}** {decision['arms']}", ""]
         flags = [r["arm"] for r in group["rows"] if r["staleness"]["confound"]]
         if flags:
@@ -614,7 +664,7 @@ def per_eval_rows(records: Mapping[str, Mapping[str, Any]]) -> list[dict[str, An
 
 
 def per_step_rows(records: Mapping[str, Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Protocol ``reporting.per_step`` (task 13 fields stay empty until it lands)."""
+    """Protocol ``reporting.per_step``, preserving capture's non-finite metric flags."""
 
     rows = []
     for run_id, record in records.items():
@@ -624,8 +674,17 @@ def per_step_rows(records: Mapping[str, Mapping[str, Any]]) -> list[dict[str, An
                 "arm": record.get("arm"),
                 "updates": step["updates"],
             }
+            mapped_flags: set[str] = set()
             for name, key in PER_STEP_FIELDS.items():
-                row[name] = step.get(key) if key else None
+                row[name] = step.get(key)
+                if key:
+                    flag_key = f"{key}_nonfinite"
+                    mapped_flags.add(flag_key)
+                    if step.get(flag_key) is not None:
+                        row[f"{name}_nonfinite"] = step[flag_key]
+            for key, value in step.items():
+                if key.endswith("_nonfinite") and key not in mapped_flags:
+                    row[key] = value
             row["step_time"] = step["duration_s"] - step.get("excluded_s", 0.0)
             for name, key in PER_STEP_TIMES.items():
                 row[name] = step.get("timeperf", {}).get(key)

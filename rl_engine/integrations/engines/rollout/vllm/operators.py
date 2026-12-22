@@ -217,11 +217,13 @@ class VllmAttentionOperator:
         handle: SemanticOperatorHandle | None = None,
         *,
         projection_collective_backend: Callable[[], str | None] | None = None,
+        projection_stats: Callable[[], Mapping[str, Any]] | None = None,
     ) -> None:
         self._handle = handle or SemanticOperatorHandle(
             target="rollout", semantic_op="attention", backend_id=self.backend_id
         )
         self._projection_collective_backend = projection_collective_backend
+        self._projection_stats = projection_stats
         self._last_provenance: dict[str, Any] = {}
         self._tp_coordinates: tuple[int, int, Any] | None = None
         self._metadata_cache_key: tuple[Any, ...] | None = None
@@ -350,16 +352,54 @@ class VllmAttentionOperator:
         torch.cuda.synchronize(device)
         self._rocm_decode_warmup_key = key
 
+    def _deterministic_projection_provenance(self, runtime_platform: str) -> dict[str, Any]:
+        # Standalone instances created without vllm/runtime wiring omit projection counters
+        # and therefore report zeroes so strict readiness fails closed if checked directly.
+        stats = (
+            dict(self._projection_stats())
+            if self._projection_stats is not None
+            else {
+                "bound_projections": {"qkv": 0, "o_proj": 0},
+                "executed_projections": {"qkv": 0, "o_proj": 0},
+            }
+        )
+        return {
+            **_strict_attention_projection_provenance(runtime_platform),
+            **stats,
+        }
+
+    def live_provenance(self, provenance: Mapping[str, Any]) -> dict[str, Any]:
+        """Refresh ``deterministic_projection`` counters from live projection execution."""
+
+        updated = dict(provenance)
+        execution = updated.get("execution")
+        if self._projection_stats is not None and isinstance(execution, Mapping):
+            det_proj = execution.get("deterministic_projection")
+            if isinstance(det_proj, Mapping):
+                updated_execution = dict(execution)
+                updated_execution["deterministic_projection"] = {
+                    **dict(det_proj),
+                    **dict(self._projection_stats()),
+                }
+                updated["execution"] = updated_execution
+        return updated
+
     @property
     def provenance(self) -> Mapping[str, Any]:
-        execution = self._phase_provenance.get("decode", self._last_provenance)
+        execution = dict(self._phase_provenance.get("decode", self._last_provenance))
+        det_proj = execution.get("deterministic_projection")
+        if self._projection_stats is not None and isinstance(det_proj, Mapping):
+            execution["deterministic_projection"] = {
+                **dict(det_proj),
+                **dict(self._projection_stats()),
+            }
         return {
             "interface": "vllm.attention.forward",
             "operator": self.backend_id,
             "fallback": False,
             "semantic_instance": self._handle.provenance,
             "execution": {
-                **dict(execution),
+                **execution,
                 "captured_attention_phases": sorted(self._phase_provenance),
             },
         }
@@ -528,7 +568,7 @@ class VllmAttentionOperator:
                 "prefill_request_count": num_prefills,
                 "prefill_token_count": num_actual,
                 "core_launch_count": num_prefills,
-                "deterministic_projection": _strict_attention_projection_provenance("rocm"),
+                "deterministic_projection": self._deterministic_projection_provenance("rocm"),
                 "deterministic_all_reduce_backend": "unbound" if tp_world > 1 else "none",
                 "direct_output_buffer": True,
             },
@@ -834,7 +874,7 @@ class VllmAttentionOperator:
                 "launch_group_count": 1,
                 "metadata_source": "vllm_gpu_sequence_level",
                 "metadata_reused_across_layers": reused,
-                "deterministic_projection": _strict_attention_projection_provenance("rocm"),
+                "deterministic_projection": self._deterministic_projection_provenance("rocm"),
                 "deterministic_all_reduce_backend": projection_collective_backend,
                 "direct_output_buffer": True,
                 "operator": operator_provenance,
@@ -1048,6 +1088,9 @@ class VllmAttentionOperator:
                     "cp_rank": self._pcp.rank,
                     "tp_world_size": tp_world,
                     "runtime_platform": runtime_platform,
+                    "deterministic_projection": self._deterministic_projection_provenance(
+                        runtime_platform
+                    ),
                     "kv_storage": "token_sharded",
                     "attention_queries": "disjoint_cp_partitions",
                     "attention_merge": "rank_ordered_output_gather_no_reduction",
@@ -1178,7 +1221,7 @@ class VllmAttentionOperator:
                 "tp_group_bound": tp_group is not None,
                 "runtime_platform": runtime_platform,
                 "triton_used": runtime_platform == "rocm",
-                "deterministic_projection": _strict_attention_projection_provenance(
+                "deterministic_projection": self._deterministic_projection_provenance(
                     runtime_platform
                 ),
                 "deterministic_all_reduce_backend": projection_collective_backend,

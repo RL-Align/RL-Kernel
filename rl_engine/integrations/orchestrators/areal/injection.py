@@ -161,10 +161,13 @@ def _prepare_document(document: Mapping[str, Any], *, off: bool = False) -> dict
     result = copy.deepcopy(dict(document))
     for name, value in document.items():
         if name == "ref" and (off or not reference_enabled(root)):
-            if isinstance(value, Mapping):
+            _, raw_section = resolve_reference_chain(document, value, allow_unresolved=True)
+            if isinstance(raw_section, dict):
+                section = copy.deepcopy(raw_section)
                 for key in ("scheduling_spec", "megatron"):
-                    if key in value:
-                        result[name][key] = protect(value[key], f"ref.{key}")
+                    if key in section:
+                        section[key] = protect(section[key], f"ref.{key}")
+                result[name] = section
             continue
         if name in (*TRAINING_ROLES, "rollout"):
             value = _select(root, name)

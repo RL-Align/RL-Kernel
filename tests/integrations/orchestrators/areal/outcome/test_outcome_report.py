@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import copy
+import csv
 import importlib.util
 import json
 
@@ -205,3 +206,87 @@ def test_write_report_outputs(view, tmp_path):
     if has_mpl:
         assert (tmp_path / "figures" / f"heldout_{view.primary}.png").stat().st_size > 0
         assert (tmp_path / "figures" / "training.png").is_file()
+
+
+def test_per_step_csv_carries_task13_ratio_fields(view, tmp_path):
+    """per_step.csv reports same-version and stale ratio deviations from the steps."""
+
+    record = _record(view, "b0", "B0", [0.2] + [0.6] * 6)
+    n = len(record["steps"])
+    for i, step in enumerate(record["steps"]):
+        step["same_version_ratio_abs_dev"] = 0.05 * (i + 1)
+        step["stale_ratio_abs_dev"] = 0.30 - 0.01 * i
+    built = report.build_report([record], view)
+    report.write_report(built, view, tmp_path, figures=False)
+    with (tmp_path / "per_step.csv").open(newline="", encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+    assert len(rows) == n
+    for i, row in enumerate(rows):
+        assert float(row["same_version_ratio_abs_dev"]) == pytest.approx(0.05 * (i + 1))
+        assert float(row["stale_ratio_abs_dev"]) == pytest.approx(0.30 - 0.01 * i)
+
+
+def test_per_step_csv_preserves_nonfinite_metric_flags(view, tmp_path):
+    """NaN/inf flags captured in run_record.json survive into the outcome report."""
+
+    record = _record(view, "b0", "B0", [0.2] + [0.6] * 6)
+    steps = record["steps"]
+    steps[0]["same_version_ratio_abs_dev_nonfinite"] = True
+    steps[0]["stale_ratio_abs_dev_nonfinite"] = True
+    steps[1]["grad_norm_nonfinite"] = True
+    del steps[1]["grad_norm"]
+    steps[1]["actor_loss_nonfinite"] = True
+    steps[2]["same_version_ratio_abs_dev_max_nonfinite"] = True
+    built = report.build_report([record], view)
+    report.write_report(built, view, tmp_path, figures=False)
+    with (tmp_path / "per_step.csv").open(newline="", encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+    assert rows[0]["same_version_ratio_abs_dev"] == ""
+    assert rows[0]["same_version_ratio_abs_dev_nonfinite"] == "True"
+    assert rows[0]["stale_ratio_abs_dev"] == ""
+    assert rows[0]["stale_ratio_abs_dev_nonfinite"] == "True"
+    assert rows[1]["grad_norm"] == ""
+    assert rows[1]["grad_norm_nonfinite"] == "True"
+    assert rows[1]["actor_loss_nonfinite"] == "True"
+    assert rows[2]["same_version_ratio_abs_dev_max_nonfinite"] == "True"
+    payload = json.loads((tmp_path / "report.json").read_text())
+    nonfinite = payload["runs"][0]["nonfinite"]
+    assert nonfinite["same_version_ratio_abs_dev"] == [1]
+    assert nonfinite["stale_ratio_abs_dev"] == [1]
+    assert nonfinite["grad_norm"] == [2]
+    assert nonfinite["actor_loss"] == [2]
+    assert nonfinite["same_version_ratio_abs_dev_max"] == [3]
+    markdown = (tmp_path / "REPORT.md").read_text()
+    assert "nonfinite" in markdown and "grad_norm (1)" in markdown
+
+
+def test_per_step_csv_ratio_fields_stay_empty_without_task13(view, tmp_path):
+    """Backward compatibility: steps without the ratio keys get empty cells, not errors."""
+
+    record = _record(view, "b0", "B0", [0.2] + [0.6] * 6)
+    built = report.build_report([record], view)
+    report.write_report(built, view, tmp_path, figures=False)
+    with (tmp_path / "per_step.csv").open(newline="", encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+    assert rows
+    for row in rows:
+        assert row["same_version_ratio_abs_dev"] == ""
+        assert row["stale_ratio_abs_dev"] == ""
+        assert float(row["train_reward"]) == pytest.approx(0.1)
+
+
+def test_no_target_is_not_no_gain(view):
+    """Targets, rule 4: a B0 gain below the minimum asks for a protocol revision."""
+
+    n = 7
+    small_gain = [0.2] + [0.2 + view.min_gain(view.primary) / 2] * n
+    high = [0.2] + [0.6] * n
+    records = [_record(view, "b0", "B0", small_gain), _record(view, "b1", "B1", high)]
+    (group,) = report.build_report(records, view)["groups"]
+    assert group["targets"][view.primary] is None
+    assert group["pilot_decision"]["outcome"] == "uninformative"
+    assert group["pilot_decision"]["arms"] == []
+    for item in records:
+        item["evals"] = {}
+    (group,) = report.build_report(records, view)["groups"]
+    assert group["pilot_decision"]["outcome"] is None  # nothing evaluated: no decision

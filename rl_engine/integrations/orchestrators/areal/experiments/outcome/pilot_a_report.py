@@ -14,8 +14,10 @@ margins, summary-table rows, curves) and adds what task 18 delivers for both arm
 - realized staleness (``controls.realized_staleness``) and the confound flag;
 - same-version consistency per arm and B1's zero-mismatch gate (``consistency_gate``), and
   the matched-controls check (``matching``) the launch wrote;
-- the ratio-decomposition fields (``ratio_deviation_numeric`` / ``_policy_lag``), empty until
-  task 13 provides them;
+- task 13's ratio decomposition: ``same_version_ratio_abs_dev`` and ``stale_ratio_abs_dev``
+  aggregated side by side per arm (never subtracted), with non-finite flags preserved, the
+  consistency regime, and a measured / partial / nonfinite / absent status; B1 is read as
+  pure policy lag only when its strict consistency gate passed;
 - the **partial** pilot-decision row for B1. The decision table itself needs pilot b's B2
   (task 19); this row is marked provisional.
 
@@ -42,7 +44,7 @@ from rl_engine.integrations.orchestrators.areal.experiments.outcome.protocol_vie
     load_view,
 )
 
-SCHEMA = "rlkernel.areal.outcome.pilot_a.v1"
+SCHEMA = "rlkernel.areal.outcome.pilot_a.v2"
 PHASE = "pilot_a"
 BASELINE, CANDIDATE = "B0", "B1"
 # AReaL timeperf phases of one update, in pipeline order (save/eval/recovery are excluded).
@@ -50,7 +52,7 @@ PHASES = (
     "rollout", "recompute_logp", "compute_advantage", "train_step", "update_weights",
     "clear_batches",
 )  # fmt: skip
-RATIO_FIELDS = ("ratio_deviation_numeric", "ratio_deviation_policy_lag")
+RATIO_FIELDS = ("same_version_ratio_abs_dev", "stale_ratio_abs_dev")
 STALENESS_FIELDS = ("lag0_fraction", "lag1_fraction", "lag2plus_fraction", "mean_lag", "max_lag")
 
 
@@ -83,16 +85,94 @@ def step_breakdown(
     return out
 
 
-def ratio_decomposition(record: Mapping[str, Any]) -> dict[str, Any]:
-    """Run means of task 13's per-step fields; ``pending`` until a run carries them."""
+REGIME_STRICT = "Strict (stale = policy lag)"
+REGIME_STRICT_GATE_FAILED = "Strict (gate FAIL: stale mixes lag + mismatch)"
+REGIME_STRICT_GATE_UNVERIFIED = "Strict (gate not passed: stale interpretation unverified)"
+REGIME_RELAXED = "Relaxed (mixed)"
+REGIME_NATIVE = "Native (mixed lag + numeric)"
+REGIME_NATIVE_CORRECTION = "Native + correction (mixed lag + numeric)"
+REGIME_UNKNOWN = "Unknown"
+_REGIME_BY_ARM = {
+    "b2": REGIME_RELAXED,
+    "b0": REGIME_NATIVE,
+    "b0+": REGIME_NATIVE_CORRECTION,
+}
 
+
+def _arm_key(record: Mapping[str, Any]) -> str:
+    return str(record.get("arm") or "").strip().lower()
+
+
+def _gate_state(consistency: Mapping[str, Any] | None) -> str:
+    if not consistency:
+        return "not measured"
+    verdict = consistency.get("verdict")
+    return str(verdict) if verdict else "not measured"
+
+
+def _strict_gate_passed(consistency: Mapping[str, Any] | None) -> bool:
+    return (
+        consistency is not None
+        and _gate_state(consistency) == "PASS"
+        and consistency.get("expect") in (None, "strict")
+    )
+
+
+def _ratio_regime(record: Mapping[str, Any], consistency: Mapping[str, Any] | None = None) -> str:
+    """What the stale ratio metric means for this arm's consistency regime.
+
+    B1 is read as pure policy lag only when its strict consistency gate passed; otherwise
+    the regime records the gate state without claiming policy-lag-only.
+    """
+
+    arm = _arm_key(record)
+    if arm == "b1":
+        if _strict_gate_passed(consistency):
+            return REGIME_STRICT
+        if _gate_state(consistency) == "FAIL":
+            return REGIME_STRICT_GATE_FAILED
+        return REGIME_STRICT_GATE_UNVERIFIED
+    return _REGIME_BY_ARM.get(arm, REGIME_UNKNOWN)
+
+
+def ratio_decomposition(
+    record: Mapping[str, Any], consistency: Mapping[str, Any] | None = None
+) -> dict[str, Any]:
+    """Task 13's ratio deviations per arm, each field aggregated independently.
+
+    The two metrics live on disjoint token sets and are never subtracted. ``status`` is
+    ``measured`` when both fields cover finite steps, ``partial`` when exactly one does,
+    ``nonfinite`` when at least one field was captured only as a non-finite flag, and
+    ``absent`` when neither was captured (runs that predate task 13). ``nonfinite_steps``
+    preserves capture's ``<metric>_nonfinite`` flags. B1's regime and ``pure_policy_lag``
+    are conditional on its strict consistency gate.
+    """
+
+    steps = list(record.get("steps", []))
     out: dict[str, Any] = {}
-    present = False
     for name in RATIO_FIELDS:
-        values = [float(s[name]) for s in record.get("steps", []) if s.get(name) is not None]
-        present = present or bool(values)
-        out[name] = _mean(values)
-    out["status"] = "measured" if present else "pending task 13"
+        values = [float(s[name]) for s in steps if s.get(name) is not None]
+        nonfinite = sum(1 for s in steps if s.get(f"{name}_nonfinite"))
+        out[name] = {
+            "mean": _mean(values),
+            "steps": len(values),
+            "nonfinite_steps": nonfinite,
+        }
+    arm = _arm_key(record)
+    out["regime"] = _ratio_regime(record, consistency)
+    finite_steps = [out[name]["steps"] for name in RATIO_FIELDS]
+    nonfinite_steps = [out[name]["nonfinite_steps"] for name in RATIO_FIELDS]
+    if all(finite_steps):
+        out["status"] = "measured"
+    elif any(finite_steps):
+        out["status"] = "partial"
+    elif any(nonfinite_steps):
+        out["status"] = "nonfinite"
+    else:
+        out["status"] = "absent"
+    if arm == "b1":
+        out["strict_gate"] = _gate_state(consistency)
+        out["pure_policy_lag"] = _strict_gate_passed(consistency)
     return out
 
 
@@ -213,9 +293,12 @@ def decision_row(
     quality = candidate.get("quality", {}).get(view.primary, {})
     faster = result["time_ratio"] is not None and result["time_ratio"] <= view.faster_time_ratio
     fewer = result["steps_ratio"] is not None and result["steps_ratio"] <= view.fewer_steps_ratio
-    outcome, arms = P.classify_pilot_outcome(
-        [P.ArmPilotResult(**result)], view.faster_time_ratio, view.fewer_steps_ratio
-    )
+    outcome: str | None = decision["outcome"]
+    arms: list[str] = []
+    if outcome not in (None, report.UNINFORMATIVE):  # without a target the table does not apply
+        outcome, arms = P.classify_pilot_outcome(
+            [P.ArmPilotResult(**result)], view.faster_time_ratio, view.fewer_steps_ratio
+        )
     return {
         "arm": CANDIDATE,
         "benchmark": view.primary,
@@ -285,7 +368,7 @@ def build_pilot_report(
                 )
             },  # fmt: skip
             "matching": run_matching(run_dirs.get(run_id)),
-            "ratio_decomposition": ratio_decomposition(record),
+            "ratio_decomposition": ratio_decomposition(record, consistency=consistency),
         }
     breakdown_ratio: dict[str, float | None] = {}
     if BASELINE in arms and CANDIDATE in arms:
@@ -333,6 +416,9 @@ def _f(value: Any, digits: int = 3) -> str:
 def render_markdown(pilot: Mapping[str, Any], view: ProtocolView) -> str:
     arms = pilot["arms"]
     order = [a for a in (BASELINE, CANDIDATE) if a in arms]
+    gate = arms.get(CANDIDATE, {}).get("consistency")
+    gate_state = _gate_state(gate)
+    gate_passed = _strict_gate_passed(gate)
     lines = [
         "# Pilot a: B0 native vs B1 strict (RFC #872 task 18)",
         "",
@@ -416,14 +502,45 @@ def render_markdown(pilot: Mapping[str, Any], view: ProtocolView) -> str:
                 f"against {entry['reference']}; allowed revision differences: "
                 f"{entry['allowed_revision_differences'] or 'none'}"
             )
-    lines += ["", "## Ratio decomposition (task 13)", "",
-              "| arm | numeric | policy lag | status |", "|---|---:|---:|---|"]  # fmt: skip
+    lines += [
+        "",
+        "## Ratio decomposition (task 13)",
+        "",
+        "`same_version_ratio_abs_dev` and `stale_ratio_abs_dev` live on disjoint token sets "
+        "and are reported side by side, never subtracted: the stale deviation can be smaller "
+        "than the same-version one. Under Strict (`B1`), same-version tokens compare identical "
+        "weights (deviation 0); whether the stale metric is policy-lag-only depends on B1 "
+        "passing the strict consistency gate. Under Relaxed (`B2`) it mixes policy lag with "
+        "residual mismatch; under Native (`B0`) and Native + correction (`B0+`) it mixes "
+        "policy lag with numerical mismatch.",
+        "",
+        "| arm | regime | same-version ratio dev | same-version steps | "
+        "same-version nonfinite steps | stale ratio dev | stale steps | stale nonfinite steps "
+        "| status |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---|",
+    ]
     for arm in order:
         r = arms[arm]["ratio_decomposition"]
+        same = r["same_version_ratio_abs_dev"]
+        stale = r["stale_ratio_abs_dev"]
         lines.append(
-            f"| {arm} | {_f(r['ratio_deviation_numeric'])} | "
-            f"{_f(r['ratio_deviation_policy_lag'])} | {r['status']} |"
+            f"| {arm} | {r['regime']} | {_f(same['mean'])} | {_f(same['steps'])} | "
+            f"{_f(same['nonfinite_steps'])} | {_f(stale['mean'])} | {_f(stale['steps'])} | "
+            f"{_f(stale['nonfinite_steps'])} | {r['status']} |"
         )
+    if CANDIDATE in arms:
+        if gate_passed:
+            lines += [
+                "",
+                "B1 strict consistency gate: PASS; its stale ratio deviation is interpreted as "
+                "pure policy lag.",
+            ]
+        else:
+            lines += [
+                "",
+                f"B1 strict consistency gate: {gate_state}; its stale ratio deviation is not "
+                "policy-lag-only and may mix policy lag with residual same-version mismatch.",
+            ]
     row = pilot["decision_row"]
     lines += ["", "## Pilot decision row (partial: B1 only)", ""]
     if row is None:
@@ -437,7 +554,7 @@ def render_markdown(pilot: Mapping[str, Any], view: ProtocolView) -> str:
             f"{_f(row['within_margin'])} | {_f(row['steps_ratio'], 2)} | "
             f"{_f(row['time_ratio'], 2)} | {_f(row['gpu_hours_ratio'], 2)} | "
             f"{_f(row['step_time_vs_native'], 2)} | {_f(row['break_even_step_saving'], 3)} | "
-            f"{row['provisional_outcome']} |",
+            f"{row['provisional_outcome'] or 'n/a (no target)'} |",
             "",
             "Thresholds: faster in time if time ratio <= "
             f"{row['thresholds']['faster_time_ratio']}, fewer steps if steps ratio <= "
