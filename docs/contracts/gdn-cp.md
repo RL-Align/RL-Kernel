@@ -2,8 +2,8 @@
 
 [Task 41](https://github.com/RL-Align/RL-Kernel/issues/642) extends the
 [GDN state contract](https://github.com/RL-Align/RL-Kernel/pull/660) across sequence partitions. The algorithm in
-[run_gdn_cp](../../rl_engine/distributed/algorithms/gdn_cp.py) schedules local
-work. The [transport](../../rl_engine/distributed/transports/gdn_state.py)
+[run_gdn_cp](https://github.com/Jungle430/RL-Kernel/blob/96553d56e9da28618bb5c79dbcbbc5874af45314/rl_engine/distributed/algorithms/gdn_cp.py) schedules local
+work. The [transport](https://github.com/Jungle430/RL-Kernel/blob/96553d56e9da28618bb5c79dbcbbc5874af45314/rl_engine/distributed/transports/gdn_state.py)
 moves one sequence's history and recurrent memory between adjacent owners.
 It performs no floating-point arithmetic.
 
@@ -34,7 +34,7 @@ result = run_gdn_cp(
   local rows and a one-slot state. Use `chunk.rows` to slice local gates.
   Return a `GDNChunkResult` with values `[rows, HV, V]` in the QKV dtype and
   both updated slots. Preserve the incoming state and its storage precision.
-  The [CPU test](../../tests/distributed/cp/test_gdn_cp.py) shows the adapter
+  The [CPU test](https://github.com/Jungle430/RL-Kernel/blob/96553d56e9da28618bb5c79dbcbbc5874af45314/tests/distributed/cp/test_gdn_cp.py) shows the adapter
   for the legacy convolution's reserved slot zero.
 - Output follows the padded local layout, with zero padding. Only the owner
   of the last valid token receives `final_states[sequence]`. An empty
@@ -104,7 +104,7 @@ device kernels, a model integration or a particular hardware topology.
 
 ## Full attention on the same packed batch
 
-The separate [attention entry point](../../rl_engine/distributed/algorithms/packed_cp_attention.py)
+The separate [attention entry point](https://github.com/Jungle430/RL-Kernel/blob/96553d56e9da28618bb5c79dbcbbc5874af45314/rl_engine/distributed/algorithms/packed_cp_attention.py)
 accepts Q, K and V with shape `[local_rows, heads, dim]`. Use
 `run_packed_cp_attention(q, k, v, sequence_lengths=lengths, cp_group=group)`
 with zigzag placement. Each rank gathers QKV, reconstructs the unpadded
