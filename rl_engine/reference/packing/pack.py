@@ -38,32 +38,23 @@ def _validate(x: torch.Tensor, mask: torch.Tensor) -> None:
         )
 
 
+def pack_indices(mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Row-major unique indices and per-example boundaries, including empty rows."""
+    active = mask.bool()
+    cu = torch.zeros(mask.size(0) + 1, dtype=torch.int64, device=mask.device)
+    torch.cumsum(active.to(torch.int64).sum(dim=1), dim=0, out=cu[1:])
+    return active.flatten().nonzero(as_tuple=False).squeeze(-1), cu
+
+
 class _PackFunction(torch.autograd.Function):
-    """forward: gather active rows; backward: scatter grads to active rows."""
+    """Gather unique rows and restore gradients without a scatter reduction."""
 
     @staticmethod
-    def forward(ctx, x: torch.Tensor, mask: torch.Tensor):
-        _validate(x, mask)
-        lead = mask.dim()
-        tail_shape = x.shape[lead:]
-
-        flat_mask = mask.reshape(-1).to(torch.bool)
-        flat_x = x.reshape(-1, *tail_shape)
-
-        # cu_seqlens: prefix-sum of per-row active counts, for varlen consumers.
-        # Count from the bool mask so a non-bool mask (e.g. {0, 2}) matches the
-        # number of rows actually packed above (nonzero == active).
-        bool_mask = flat_mask.reshape(mask.shape[0], -1)
-        per_row_active = bool_mask.to(torch.int64).sum(dim=1)
-        cu_seqlens = torch.zeros(mask.shape[0] + 1, dtype=torch.int64, device=x.device)
-        torch.cumsum(per_row_active, dim=0, out=cu_seqlens[1:])
-
-        # The packed allocation is data-dependent, so nonzero() is an
-        # intentional synchronization point. Reuse its output shape to select
-        # the all-active/none-active fast paths without a second .item() sync.
-        index = flat_mask.nonzero(as_tuple=False).squeeze(-1)
+    def forward(ctx, x: torch.Tensor, index: torch.Tensor):
+        tail_shape = x.shape[2:]
+        flat_x = x.flatten(0, 1)
         active_rows = index.shape[0]
-        ctx.all_active = active_rows == flat_mask.numel()
+        ctx.all_active = active_rows == flat_x.shape[0]
         ctx.none_active = active_rows == 0
         if ctx.all_active:
             # Preserve the normal pack contract: callers may mutate the packed
@@ -81,10 +72,10 @@ class _PackFunction(torch.autograd.Function):
         ctx.tail_shape = tail_shape
         ctx.x_shape = tuple(x.shape)
         ctx.x_dtype = x.dtype
-        return packed, cu_seqlens
+        return packed
 
     @staticmethod
-    def backward(ctx, grad_packed: torch.Tensor, grad_cu_seqlens):
+    def backward(ctx, grad_packed: torch.Tensor):
         tail_shape = ctx.tail_shape
 
         if ctx.all_active:
@@ -109,7 +100,9 @@ class NativePackOp:
     """
 
     def __call__(self, x: torch.Tensor, mask: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        return _PackFunction.apply(x, mask)
+        _validate(x, mask)
+        index, cu = pack_indices(mask)
+        return _PackFunction.apply(x, index), cu
 
     @staticmethod
     def unpack(
