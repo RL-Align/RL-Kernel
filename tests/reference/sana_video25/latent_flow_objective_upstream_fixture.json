@@ -1,0 +1,50 @@
+{
+ "upstream": {
+  "commit": "21146e6d9b154bb9e5821d8c8f4f22afec7746d6",
+  "blobs": {
+   "train_video_scripts/train_sana_video25.py": "78c13e730bc864a76ec46d8a1dbcd7513baf6f40",
+   "diffusion/scheduler/sana_video25_sampler.py": "d8b981ac57a916b1eecc02da24763198e025b018",
+   "configs/sana_video25/SanaVideo25_768p.yaml": "24b281b386cad8fa6b9c71fbc916512d2ed81836"
+  }
+ },
+ "cases": [
+  {
+   "denoiser_inputs": [
+    "torch.float32 [1, 2, 2, 2, 4] abee7e20a8f90cf44c429d1435cacf0366190ad574763112b70e69b8970d79c2",
+    "torch.float32 [1, 4, 4] 3429063f9d131dda38333d686a158e959965fb0f3a4eadd36abac5afae04a165",
+    "torch.float32 [1] 788515dc204d67dcfe611bcc5f1ab403e2c262c096d3f66764d23c1eebf27be7",
+    "torch.float32 [1] 413c12fb8f727efbc9762c06fbb30b38e7747e6dafdc69bdf85c6ea375a6a060",
+    "torch.bfloat16 [1, 3, 4] 9ef59377128e9fdcc4d249dac55f08bbd51096a548e22f22ad990c44bf91a6df",
+    "torch.bool [1, 3] 9f44ac6acb8a37b00b615dc89259d306035be82dee7db2b472e4c48326195440"
+   ],
+   "losses": [
+    "torch.float32 [] bf291b162cae75b063d3f5e3ea345789b5d66dbe4e1f0cd06e08bca8fd466446",
+    "torch.float32 [] ed7e2720020871d050165d86f89632af03a3619775bb34e6419bed27aa9ea752",
+    "torch.float32 [] 8c4de3b5f5739f1d997940765e1e8f5184f12853d87039cd4fe47e0414b5e4a4"
+   ],
+   "gradients": [
+    "torch.float32 [1, 2, 2, 2, 4] 7d66325ed2d923f03790ed82f35ecf8f416c2600929ff245e01e1ae80fdd6944",
+    "torch.float32 [1, 4, 4] 044dd77e732f132e3ebd8cb8a8e927fe8034300bc31e08fbc584ecf090041012"
+   ]
+  },
+  {
+   "denoiser_inputs": [
+    "torch.float32 [2, 2, 2, 2, 4] c5480f445134e48b10441f6a55b5a4668d6ad86418220cc82071421d235e1460",
+    "torch.float32 [2, 4, 4] a9861a7cbd77f2fc0b8819d59ad6f872729cd001992a20fa403dcdc3b794c003",
+    "torch.float32 [2] 711e2d46bee9e27b8939d7e98f8ed6308dbe74f6dd7b8b07f47df26bc7c52a89",
+    "torch.float32 [2] f677db2adfc2057e8d7fd664d541af8eea16c727b37a44772cb206f8941f15bb",
+    "torch.bfloat16 [2, 3, 4] f563c6a66220ed86a89cdf9a3c29a288fdb03777f91ee74cba64f60032c73306",
+    "torch.bool [2, 3] fe310435df62f225d542169c20abedc3416dcfddc5951b8a9fb6df284051b8a9"
+   ],
+   "losses": [
+    "torch.float32 [] 6a8359cc11510961096b9910e2b04941248c8edb66b9576472f7e84c79098218",
+    "torch.float32 [] 5b23c5a9ecabd44575487b67d69cab9727e43254e4365f20ad2a7da68c252fa7",
+    "torch.float32 [] f6f966e4b07a2875561d5be3bc8f79e1c0efb14624a28dfe882fe6f36344cfcc"
+   ],
+   "gradients": [
+    "torch.float32 [2, 2, 2, 2, 4] ec970dffef5126d96396f77302425d29a5e0d903dd2228b3fe770011f9f2f86f",
+    "torch.float32 [2, 4, 4] 7a9a7c5d55707154ff8f1fda3f54c39790522361686038a86540c8e0ee3d426a"
+   ]
+  }
+ ]
+}
