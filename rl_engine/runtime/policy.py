@@ -56,11 +56,12 @@ def rl_kernel_mode_policy(
 
 
 def strict_contract_enabled() -> bool:
-    configured = os.getenv("RL_KERNEL_MODE")
-    if configured is not None:
-        return rl_kernel_mode(configured) in {RLKernelMode.STRICT, RLKernelMode.AUDIT}
-    legacy = os.getenv("VIME_RL_KERNEL_STRICT", "").strip().lower()
-    return legacy in {"1", "true", "yes", "on"}
+    # Delegate to the single committed-env resolver every linear_logp entry
+    # point uses. The import stays local: linear_logp_provider imports this
+    # module's RLKernelMode at module level.
+    from rl_engine.integrations.common.linear_logp_provider import linear_logp_strict_enabled
+
+    return bool(linear_logp_strict_enabled())
 
 
 def route_report_enabled() -> bool:

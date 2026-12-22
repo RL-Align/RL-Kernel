@@ -23,6 +23,7 @@ from rl_engine.contracts.operators.attention import (
     AttentionRole,
 )
 from rl_engine.integrations.common.linear_logp import LinearLogpWrapper
+from rl_engine.integrations.common.linear_logp_provider import linear_logp_strict_enabled
 from rl_engine.integrations.common.operators import (
     ATTENTION_BACKEND_ID,
     FFN_BACKEND_ID,
@@ -40,7 +41,6 @@ from rl_engine.integrations.common.operators import (
 from rl_engine.ops.gemm.det_gemm import det_gemm_backend_id
 from rl_engine.reference.attention.ablation import AttentionAblationConfig
 from rl_engine.reference.logprob.vocab_parallel_logp import BACKEND_ID as LOGP_BACKEND_ID
-from rl_engine.runtime.policy import strict_contract_enabled
 
 _MEGATRON_TP_QKV_DGRAD_COLLECTIVE_ATTR = "__rl_kernel_tp_qkv_dgrad_collective_backend__"
 
@@ -599,7 +599,7 @@ class MegatronFFNOperator:
 
 
 class MegatronLogpOperator:
-    """Route structural Vime logp requests through the strict GPU backend."""
+    """Route structural training logp requests through the strict GPU backend."""
 
     def __init__(
         self,
@@ -621,20 +621,25 @@ class MegatronLogpOperator:
     def provenance(self) -> Mapping[str, Any]:
         return dict(self._last_provenance)
 
-    def __call__(self, request: Any) -> Any:
+    def __call__(self, request: Any, **provider_options: Any) -> Any:
         logits = getattr(request, "logits", None)
         context = getattr(request, "context", None)
         hidden = getattr(request, "hidden", None)
         if not isinstance(hidden, torch.Tensor):
             hidden = getattr(context, "hidden", None)
-        strict = strict_contract_enabled()
+        options = dict(provider_options)
+        strict = options.pop("strict", None)
+        if strict is None:
+            strict = linear_logp_strict_enabled()
         if isinstance(hidden, torch.Tensor):
             if self._linear_logp is None:
                 raise RuntimeError("Megatron linear_logp route is not installed")
             _require_nvidia_cuda(hidden, "linear_logp")
-            result = self._provider(request, linear_logp=self._linear_logp)
+            result = self._provider(
+                request, linear_logp=self._linear_logp, strict=strict, **options
+            )
             self._last_provenance = {
-                "interface": "vime.selected_logprob_provider",
+                "interface": "megatron.selected_logprob_provider",
                 "operator": self.backend_id,
                 "actual_backend": self.backend_id,
                 "fallback": False,
@@ -642,7 +647,11 @@ class MegatronLogpOperator:
                 "triton_used": torch.version.hip is not None,
                 "provider": dict(getattr(result, "provenance", {})),
                 "linear_logp": dict(self._linear_logp.provenance),
-                "logits_materialized": False,
+                "logits_materialized": bool(
+                    dict(getattr(result, "provenance", {}))
+                    .get("execution", {})
+                    .get("logits_materialized", False)
+                ),
             }
             return result
         if strict:
@@ -652,9 +661,9 @@ class MegatronLogpOperator:
         if not isinstance(logits, torch.Tensor):
             raise RuntimeError("Megatron Logp request must expose logits or hidden")
         _require_nvidia_cuda(logits, "Logp")
-        result = self._provider(request)
+        result = self._provider(request, strict=strict, **options)
         self._last_provenance = {
-            "interface": "vime.selected_logprob_provider",
+            "interface": "megatron.selected_logprob_provider",
             "operator": self.backend_id,
             "actual_backend": self.backend_id,
             "fallback": False,

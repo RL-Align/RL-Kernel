@@ -25,7 +25,7 @@ import torch
 
 from rl_engine.runtime.plan import Implementation, IntegrationPlan
 
-_RL_KERNEL_BACKEND_PREFIXES = ("rlkernel.", "pytorch-vocab-parallel-logp")
+OPERATOR_EXECUTION_MODES = frozenset({"eager", "compiled_cuda_graph", "compiled_hip_graph"})
 
 
 @dataclass(frozen=True)
@@ -106,11 +106,11 @@ def _serialize_readback(readback: dict[str, Any]) -> str:
 def _resolve_readback_dir(value: str | None) -> str | None:
     if value is not None:
         return value.strip() or None
-    return os.getenv("RL_KERNEL_READBACK_DIR", "").strip() or None
+    from rl_engine.integrations.common.state import get_committed_env
 
-
-def _readback_disabled(value: str | None) -> bool:
-    return value is not None and not value.strip()
+    # Read through the active transaction so a pending publication cannot leak
+    # its uncommitted directory into readers on other threads.
+    return get_committed_env("RL_KERNEL_READBACK_DIR", "").strip() or None
 
 
 _PROCESS_IDS: dict[int, str] = {}
@@ -179,8 +179,7 @@ class FrameworkOperatorIntegration:
         self.framework = framework
         self.target = target
         self.plan = plan
-        self._readback_disabled = _readback_disabled(readback_dir)
-        self._readback_dir = _resolve_readback_dir(readback_dir)
+        self._readback_dir = None if readback_dir is None else readback_dir.strip()
         self._rl_kernel_operators = dict(rl_kernel_operators)
         self._counts: Counter[str] = Counter()
         self._profile_counts: Counter[str] = Counter()
@@ -188,20 +187,21 @@ class FrameworkOperatorIntegration:
         self._installed_hooks: dict[str, str] = {}
         self._fallbacks: list[dict[str, str]] = []
         self._reported_routes: set[str] = set()
-        self._persisted_route_fingerprints: dict[str, tuple[Any, ...]] = {}
+        self._persisted_route_fingerprints: dict[tuple[str, str], tuple[Any, ...]] = {}
         self._lock = RLock()
         self._atexit_registered = False
         self._readback_released = False
         self._staged_readback: tuple[Path, Path] | None = None
         self._register_readback_at_publish = False
         self._readback_pending = defer_readback
-        if not defer_readback and self._readback_dir:
+        if not defer_readback and self._effective_readback_dir():
             atexit.register(self._persist_readback)
             self._atexit_registered = True
 
         _INTEGRATIONS.add(self)
 
     def _reset_after_fork(self) -> None:
+        # Framework patches survive fork, but execution evidence belongs to the parent.
         self._lock = RLock()
         self._counts.clear()
         self._profile_counts.clear()
@@ -292,9 +292,7 @@ class FrameworkOperatorIntegration:
             raise ValueError(f"unknown integration module {module!r}")
         with self._lock:
             self._profile_counts[normalized] += 1
-            first_call = self._profile_counts[normalized] == 1
-        if first_call:
-            self._persist_readback()
+            self._persist_route_change((normalized, "profile"))
 
     def record_execution(
         self,
@@ -315,7 +313,7 @@ class FrameworkOperatorIntegration:
                 f"{self.framework} {normalized} execution evidence did not use "
                 "the installed RL-Kernel operator"
             )
-        if execution_mode not in {"eager", "compiled_cuda_graph", "compiled_hip_graph"}:
+        if execution_mode not in OPERATOR_EXECUTION_MODES:
             raise ValueError(f"unknown execution mode {execution_mode!r}")
         backend_id = getattr(selected, "backend_id", None)
         if not isinstance(backend_id, str) or not backend_id.strip():
@@ -348,14 +346,7 @@ class FrameworkOperatorIntegration:
             if normalized not in self._reported_routes:
                 self._reported_routes.add(normalized)
                 should_report = _route_report_enabled()
-            directory = self._effective_readback_dir()
-            if directory and not (self._readback_released or self._readback_pending):
-                route = record._persistence_key()
-                fingerprint = None if route is None else (directory, *route)
-                persisted = self._persisted_route_fingerprints.get(normalized)
-                if fingerprint is None or fingerprint != persisted:
-                    if self._persist_readback(directory=directory) and fingerprint is not None:
-                        self._persisted_route_fingerprints[normalized] = fingerprint
+            self._persist_route_change((normalized, "execution"), record)
         actual_backend = _actual_backend(provenance) or backend_id
         fallback = _contains_fallback(provenance)
         if should_report:
@@ -401,19 +392,14 @@ class FrameworkOperatorIntegration:
             if module not in payload["installed_hooks"]:
                 missing_hooks.append(module)
             operator = payload["operators"].get(module)
-            if operator is None or int(operator["call_count"]) <= 0:
+            if operator is None:
                 missing_calls.append(module)
-            elif not str(operator["backend_id"]).startswith(_RL_KERNEL_BACKEND_PREFIXES):
-                wrong_backends.append(f"{module}={operator['backend_id']}")
-            elif _contains_triton(operator):
-                wrong_backends.append(f"{module}=triton")
-            elif _runtime_platform(operator.get("provenance")) not in {"cuda", "rocm"}:
-                wrong_backends.append(f"{module}=non-cuda/rocm")
-            if operator is not None:
-                wrong_backends.extend(
-                    f"{module}: {problem}"
-                    for problem in _strict_execution_evidence_problems(operator)
-                )
+                continue
+            for problem in strict_route_problems(module, operator):
+                if problem.check in _CALL_COUNT_CHECKS:
+                    missing_calls.append(module)
+                else:
+                    wrong_backends.append(problem.label)
         failures: list[str] = []
         if missing_hooks:
             failures.append("missing hooks: " + ", ".join(missing_hooks))
@@ -430,29 +416,18 @@ class FrameworkOperatorIntegration:
             )
 
     def matches_readback(self, readback_dir: str | None) -> bool:
-        """Whether this integration persists to the directory ``readback_dir`` requests."""
+        """Whether the caller requests the same dynamic, pinned, or disabled setting."""
 
-        from rl_engine.integrations.common.state import (
-            MegatronInstallTransaction,
-            get_committed_env,
-            read_committed,
-        )
+        from rl_engine.integrations.common.state import MegatronInstallTransaction, read_committed
 
-        def matches(directory: str | None) -> bool:
-            dynamic = get_committed_env("RL_KERNEL_READBACK_DIR", "").strip() or None
-            effective = None if self._readback_disabled else directory or dynamic
-            requested = dynamic if readback_dir is None else readback_dir.strip() or None
-            return (effective, self._readback_disabled) == (
-                requested,
-                _readback_disabled(readback_dir),
-            )
+        requested = None if readback_dir is None else readback_dir.strip()
 
         def matches_before_commit(tx: MegatronInstallTransaction) -> bool:
             if tx.readback_backfill is not None and tx.readback_backfill[0] is self:
-                return matches(tx.previous_readback_dir)
-            return matches(self._readback_dir)
+                return tx.previous_readback_dir == requested
+            return self._readback_dir == requested
 
-        return read_committed(lambda: matches(self._readback_dir), matches_before_commit)
+        return read_committed(lambda: self._readback_dir == requested, matches_before_commit)
 
     def stage_readback_installation(
         self,
@@ -461,7 +436,7 @@ class FrameworkOperatorIntegration:
         add_undo: Callable[[Callable[[], None]], None],
         directory: str | None,
     ) -> None:
-        directory = directory or self._effective_readback_dir()
+        directory = directory.strip() if directory is not None else self._effective_readback_dir()
         if not directory:
             return
         target = Path(directory).absolute()
@@ -522,18 +497,27 @@ class FrameworkOperatorIntegration:
                 self._atexit_registered = False
 
     def _effective_readback_dir(self) -> str | None:
-        if self._readback_disabled:
-            return None
-        if self._readback_dir is not None:
-            return self._readback_dir
-        return os.getenv("RL_KERNEL_READBACK_DIR", "").strip() or None
+        return _resolve_readback_dir(self._readback_dir)
+
+    def _persist_route_change(
+        self, key: tuple[str, str], record: OperatorReadback | None = None
+    ) -> None:
+        if self._readback_released or self._readback_pending:
+            return
+        directory = self._effective_readback_dir()
+        if directory:
+            route = () if record is None else record._persistence_key()
+            fingerprint = None if route is None else (directory, _process_id(os.getpid()), *route)
+            if fingerprint is None or self._persisted_route_fingerprints.get(key) != fingerprint:
+                if self._persist_readback(directory=directory) and fingerprint is not None:
+                    self._persisted_route_fingerprints[key] = fingerprint
 
     def _persist_readback(
         self,
         *,
         directory: str | None = None,
     ) -> bool:
-        """Persist the readback file; return ``False`` when no directory is configured."""
+        """Persist the readback file while a destination is active."""
 
         # The lock is reentrant so ``readback`` can take it here.  Holding it
         # across the whole write serializes this method with
@@ -600,6 +584,93 @@ class FrameworkOperatorIntegration:
             opener=lambda path, flags: os.open(path, flags, 0o600),
         ) as handle:
             handle.write(payload)
+
+
+_RL_KERNEL_BACKEND_PREFIXES = ("rlkernel.", "pytorch-vocab-parallel-logp")
+_SUPPORTED_PLATFORMS = {"cuda", "rocm"}
+_CALL_COUNT_CHECKS = frozenset({"call_count", "call_count_type"})
+_STRICT_PROBLEM_LABELS = {"triton": "triton", "platform": "non-cuda/rocm"}
+_STRICT_PROBLEM_SENTENCES = {
+    "implementation": "executed as {value!r}, not 'rl_kernel'",
+    "backend": "backend {value!r} is not an RL-Kernel backend",
+    "call_count_type": "call_count must be an integer, got {value!r}",
+    "call_count": "execution record has non-positive call_count {value}",
+    "triton": "execution used a Triton fallback",
+    "platform": "execution platform {value!r} is not cuda/rocm",
+    "execution_evidence": "{value}",
+}
+
+
+@dataclass(frozen=True)
+class StrictRouteProblem:
+    """One reason an execution record is not evidence of a strict RL-Kernel call.
+
+    ``check`` names the failed check and ``value`` is the offending evidence.
+    ``label`` is the terse form ``assert_strict_ready`` reports and ``description``
+    the sentence the cross-process readback audit reports.
+    """
+
+    module: str
+    check: str
+    value: Any
+
+    @property
+    def label(self) -> str:
+        return f"{self.module}={_STRICT_PROBLEM_LABELS.get(self.check, self.value)}"
+
+    @property
+    def description(self) -> str:
+        sentence = _STRICT_PROBLEM_SENTENCES[self.check].format(value=self.value)
+        return f"{self.module}: {sentence}"
+
+
+def strict_route_problems(module: str, record: Any) -> list[StrictRouteProblem]:
+    """Return every reason ``record`` is not evidence of one strict RL-Kernel execution."""
+
+    problems: list[StrictRouteProblem] = []
+    implementation = str(record.get("implementation", ""))
+    if implementation != "rl_kernel":
+        problems.append(StrictRouteProblem(module, "implementation", implementation))
+    backend_id = str(record.get("backend_id", ""))
+    if not backend_id.startswith(_RL_KERNEL_BACKEND_PREFIXES):
+        problems.append(StrictRouteProblem(module, "backend", backend_id))
+    call_count = record.get("call_count")
+    if isinstance(call_count, bool) or not isinstance(call_count, int):
+        problems.append(StrictRouteProblem(module, "call_count_type", call_count))
+    elif call_count <= 0:
+        problems.append(StrictRouteProblem(module, "call_count", call_count))
+    platform = _runtime_platform(record.get("provenance"))
+    if _contains_triton(_execution_evidence(record)):
+        problems.append(StrictRouteProblem(module, "triton", None))
+    elif platform not in _SUPPORTED_PLATFORMS:
+        problems.append(StrictRouteProblem(module, "platform", platform))
+    problems.extend(
+        StrictRouteProblem(module, "execution_evidence", problem)
+        for problem in _strict_execution_evidence_problems(record)
+    )
+    return problems
+
+
+def _execution_evidence(value: Any) -> Any:
+    """Drop rejected-candidate diagnostics, which name Triton without using it.
+
+    The runtime records the same rejection list under both ``provenance.provider``
+    and ``provenance.result``, and a reject list is a history of what was *not*
+    selected. Scrub it at every depth so a rejected Triton candidate can never be
+    mistaken for Triton execution evidence.
+    """
+
+    if isinstance(value, dict):
+        return {
+            key: _execution_evidence(item)
+            for key, item in value.items()
+            if key != "prior_rejections"
+        }
+    if isinstance(value, list):
+        return [_execution_evidence(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_execution_evidence(item) for item in value)
+    return value
 
 
 def _contains_triton(value: Any) -> bool:
@@ -804,4 +875,9 @@ def _infer_runtime_platform(value: Any) -> str | None:
     return None
 
 
-__all__ = ["FrameworkOperatorIntegration", "OperatorReadback"]
+__all__ = [
+    "FrameworkOperatorIntegration",
+    "OperatorReadback",
+    "StrictRouteProblem",
+    "strict_route_problems",
+]
