@@ -10,10 +10,15 @@ import inspect
 import pytest
 import torch
 
-from rl_engine.backends.rocm.mhc import triton_mhc
 from rl_engine.contracts.operators import mhc as contract
 from rl_engine.ops.mhc import training
 from rl_engine.runtime.registry import _default_semantic_descriptors
+
+
+def _triton_mhc():
+    # The ROCm backend imports Triton at module level; CPU CI installs torch without Triton,
+    # so only the checks against the backend skip there and the contract checks still run.
+    return pytest.importorskip("rl_engine.backends.rocm.mhc.triton_mhc", reason="needs triton")
 
 
 def _defaults(fn):
@@ -57,6 +62,7 @@ def test_describe_rejects_unknown_ops():
 
 
 def test_arithmetic_constants_match_the_rocm_backend():
+    triton_mhc = _triton_mhc()
     assert contract.ARITHMETIC_CONSTANTS == {
         "NUM_KSPLIT": triton_mhc.NUM_KSPLIT,
         "BLOCK_K": triton_mhc.BLOCK_K,
@@ -81,12 +87,14 @@ def test_defaults_match_the_reference_and_the_rocm_backend():
     }
     head = {"rms_eps": contract.RMS_EPS, "hc_pre_eps": contract.HC_PRE_EPS}
 
-    assert arithmetic_defaults(triton_mhc.TritonMHCPreOp.__call__) == pre
-    assert arithmetic_defaults(triton_mhc.TritonMHCHeadOp.__call__) == head
     # The reference fixes eps, the post multiplier and n; its default round count is 20.
     assert (training.EPS, training.N) == (contract.RMS_EPS, contract.HC_MULT)
     assert contract.RMS_EPS == contract.HC_PRE_EPS == contract.HC_SINKHORN_EPS
     assert _defaults(training.mhc_pre)["sinkhorn_repeat"] == contract.SINKHORN_REPEAT
+
+    triton_mhc = _triton_mhc()
+    assert arithmetic_defaults(triton_mhc.TritonMHCPreOp.__call__) == pre
+    assert arithmetic_defaults(triton_mhc.TritonMHCHeadOp.__call__) == head
 
 
 def test_pre_fn_rows_matches_the_reference_shape_check():
