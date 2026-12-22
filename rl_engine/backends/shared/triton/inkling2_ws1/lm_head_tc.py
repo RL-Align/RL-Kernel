@@ -318,8 +318,8 @@ def _mm(a, b, c, *, accumulate: bool) -> None:
 # layout, so the row statistics add the exponentials explicitly in the order of the
 # [128, 128] tile of ``_lm_head_stats_kernel``, read from the kernel Triton 3.8 compiles.
 SPLIT_HEAD_TRITON = "3.8."
-LSE_BLOCK_M = 32
-LSE_NUM_WARPS = 8
+LSE_BLOCK_M = 4  # no GEMM here, and the sum order is explicit: any tile gives the same bits
+LSE_NUM_WARPS = 4
 
 
 @triton.jit
