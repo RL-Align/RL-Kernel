@@ -19,21 +19,20 @@ compiled against, about 1.4% of bf16 outputs differ for ``|x / sqrt 2| >= 1.003`
 
 GEMMs (``gemm=``)
 -----------------
-Every product is main's fixed-config, no-split-K Triton GEMM
-(``det_gemm._det_gemm_fp32_kernel``: 64x64x32 tiles, one program per output tile,
-K walked in order, fp32 accumulate), so each output row is independent of the
-other rows (batch-, position- and packing-invariant):
+Every product is a fixed-config Triton GEMM with no split-K, K walked in order and an
+fp32 accumulator, so each output row is independent of the other rows (batch-,
+position- and packing-invariant):
 
-* ``"tc"`` (default): bf16 operands on tensor cores. Deterministic and invariant on a
-  given GPU. The in-MMA addition order is the architecture's, so equal bytes across
-  GPUs are not guaranteed; in the row 17 gate the forward digests did match between
-  B200 and H100 (3 of 3 shapes). Products with an fp32 operand (the LoRA ``z`` /
-  ``dz`` terms) use ``"ieee"``.
-* ``"tma"``: the row 20 grouped GEMM (``grouped_gelu_gemm``) as one dense group:
-  bf16 tensor cores, 128 x 256 x 64 tiles fed by TMA, fp32 accumulate, K in order, no
-  split-K. Same invariances as ``"tc"`` and faster; SM90 and later. Products with one
-  fp32 operand split it into hi + mid + lo bf16 pieces, whose products are exact in
-  fp32, instead of leaving the tensor cores. Bytes differ from ``"tc"`` (other tiles).
+* ``"tma"`` (default, SM90 and later): the row 20 grouped GEMM (``grouped_gelu_gemm``)
+  as one dense group, bf16 tensor cores on 128 x 256 x 64 tiles fed by TMA. Products
+  with one fp32 operand (the LoRA ``z`` / ``dz`` terms) split it into hi + mid + lo bf16
+  pieces, whose products are exact in fp32.
+* ``"tc"``: main's ``det_gemm._det_gemm_fp32_kernel`` (64 x 64 x 32 tiles, one program per
+  output tile), bf16 operands on tensor cores; fp32 operands use ``"ieee"``. Slower.
+  Deterministic and invariant on a given GPU. The in-MMA addition order is the
+  architecture's, so equal bytes across GPUs are not guaranteed; in the row 17 gate the
+  forward digests did match between B200 and H100 (3 of 3 shapes). On B200 the forward
+  digests of ``"tma"`` equal these; its LoRA gradients differ (other fp32 products).
 * ``"ieee"``: operands widened to fp32, ``fma`` in k order (no tensor cores).
   Deterministic and invariant on a given GPU, but not portable: in the row 17 gate
   every ``ieee`` digest (and every LoRA ``dA`` digest, which goes through this path)
@@ -349,7 +348,7 @@ def dense_mlp(
     kind: Kind,
     lora1: LoRA | None = None,
     lora2: LoRA | None = None,
-    gemm: Gemm = "tc",
+    gemm: Gemm = "tma",
 ) -> Tensor:
     """Pro GELU FFN (``kind="gelu"``) or Mini SwiGLU ``GatedMLP`` (``kind="swiglu"``)."""
     _check(x, fc1, fc2, kind, lora1, lora2, gemm)

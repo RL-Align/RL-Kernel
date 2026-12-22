@@ -110,8 +110,8 @@ def tiny_config(variant: str, layers: int = 2) -> ViduS3Config:
 
 
 def strict_moe_geometry(cfg: ViduS3Config) -> ViduS3Config:
-    """``cfg`` at the smallest size the strict MoE kernels take (32 experts, width 2048)."""
-    return replace(cfg, hidden_size=2048, num_attention_heads=16, num_experts=32)
+    """``cfg`` at the smallest size the strict MoE takes: 32 experts, top-8, width 2048."""
+    return replace(cfg, hidden_size=2048, num_attention_heads=16, num_experts=32, top_k=8)
 
 
 def global_weight_shapes(cfg: ViduS3Config) -> dict[str, tuple[int, ...]]:
