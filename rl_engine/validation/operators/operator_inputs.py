@@ -8,6 +8,8 @@ from typing import Any
 
 import torch
 
+from rl_engine.validation.operators.rope_inputs import qwen_image_grid_prefix
+
 DEFAULT_HIDDEN = 4096
 DEFAULT_N_HEADS = 32
 DEFAULT_N_KV_HEADS = 8
@@ -16,6 +18,9 @@ DEFAULT_INTERMEDIATE = 12288
 DEFAULT_VOCAB = 151936
 DEFAULT_ROPE_THETA = 1.0e6
 DEFAULT_RMS_EPS = 1.0e-6
+DEFAULT_ATTN_OUT_DIM = 3072  # Qwen-Image MMDiT inner dim (24 heads x 128)
+DEFAULT_TXT_IN_HIDDEN = 3584  # Qwen-Image text-patch hidden (contract-frozen)
+DEFAULT_TXT_IN_OUT = 3072  # Qwen-Image text-patch out (contract-frozen)
 
 
 def make_operator_inputs(
@@ -25,9 +30,12 @@ def make_operator_inputs(
     device: torch.device,
 ) -> dict[str, Any]:
     builders = {
+        "latent_normalize": _make_latent_normalize_inputs,
+        "latent_denormalize": _make_latent_normalize_inputs,
         "adaln_modulation": _make_adaln_modulation_inputs,
         "qwenimage_adaln_mod_projection": _make_qwenimage_projection_inputs,
         "qwenimage_final_adaln_out": _make_qwenimage_final_inputs,
+        "timestep_embed_mlp": _make_timestep_embed_mlp_inputs,
         "rms_norm": _make_rms_norm_inputs,
         "qk_norm": _make_qk_norm_inputs,
         "pack": _make_pack_inputs,
@@ -41,11 +49,14 @@ def make_operator_inputs(
         "linear_logp": _make_linear_logp_inputs,
         "batch_invariant_logp": _make_batch_invariant_logp_inputs,
         "rope": _make_rope_inputs,
+        "multi_axis_rope": _make_multi_axis_rope_inputs,
         "silu": _make_silu_inputs,
         "swiglu": _make_swiglu_inputs,
         "embedding": _make_embedding_inputs,
         "lm_head": _make_lm_head_inputs,
         "mlp_up_gemm_gelu": _make_mlp_up_gemm_gelu_inputs,
+        "attn_out_bias_gemm": _make_attn_out_bias_gemm_inputs,
+        "txt_in_rmsnorm_linear": _make_txt_in_rmsnorm_linear_inputs,
         "kv_cache_attention": _make_kv_cache_attention_inputs,
     }
     try:
@@ -58,9 +69,12 @@ def operator_shape_name(op_name: str, args: argparse.Namespace) -> str:
     batch, seq = _batch_seq(args)
     vocab = _arg_int(args, "vocab", DEFAULT_VOCAB)
     names = {
+        "latent_normalize": f"{batch}x16x1x{seq}",
+        "latent_denormalize": f"{batch}x16x1x{seq}",
         "adaln_modulation": f"{batch}x{seq}x{_normalized_dim(args)}",
         "qwenimage_adaln_mod_projection": f"{batch}x3072x18432",
         "qwenimage_final_adaln_out": f"{batch}x{seq}x3072",
+        "timestep_embed_mlp": f"{batch * seq}x256x3072",
         "rms_norm": f"{batch}x{seq}x{_normalized_dim(args)}",
         "qk_norm": f"{batch}x{seq}x{_arg_int(args, 'n_heads', DEFAULT_N_HEADS)}x"
         f"{_arg_int(args, 'head_dim', DEFAULT_HEAD_DIM)}",
@@ -77,10 +91,13 @@ def operator_shape_name(op_name: str, args: argparse.Namespace) -> str:
         "linear_logp": f"{batch}x{seq}x{_normalized_dim(args)}x{vocab}",
         "batch_invariant_logp": f"{batch}x{seq}x{vocab}",
         "rope": f"{batch}x{DEFAULT_N_HEADS}x{seq}x{DEFAULT_HEAD_DIM}",
+        "multi_axis_rope": f"{batch}x{seq}x{_arg_int(args, 'n_heads', 24)}x128",
         "silu": f"{batch}x{seq}x{DEFAULT_INTERMEDIATE}",
         "swiglu": f"{batch}x{seq}x{DEFAULT_INTERMEDIATE}",
         "embedding": f"{batch}x{seq}x{vocab}x{_normalized_dim(args)}",
         "lm_head": f"{batch}x{seq}x{_normalized_dim(args)}x{vocab}",
+        "attn_out_bias_gemm": f"{batch}x{seq}x{_attn_out_dim(args)}",
+        "txt_in_rmsnorm_linear": f"{batch}x{seq}x{DEFAULT_TXT_IN_HIDDEN}x{DEFAULT_TXT_IN_OUT}",
         "kv_cache_attention": f"{batch}x{DEFAULT_N_HEADS}x1x{seq + 1}x{DEFAULT_HEAD_DIM}",
     }
     try:
@@ -98,6 +115,17 @@ def _make_adaln_modulation_inputs(
         "x": _floating_tensor((batch, seq, hidden), args, dtype, device, offset=0),
         "modulation": _floating_tensor((batch, 3 * hidden), args, dtype, device, offset=1),
         "eps": _arg_float(args, "eps", DEFAULT_RMS_EPS),
+    }
+
+
+def _make_latent_normalize_inputs(args, dtype, device):
+    if dtype not in (torch.float32, torch.bfloat16):
+        raise ValueError("latent_normalize/latent_denormalize support only float32 and bfloat16")
+    batch, seq = _batch_seq(args)
+    return {
+        "x": _floating_tensor((batch, 16, 1, seq), args, dtype, device, offset=0),
+        "mean": _floating_tensor((16,), args, torch.float32, device, offset=1),
+        "std_inv": (_floating_tensor((16,), args, torch.float32, device, offset=2).abs() + 0.5),
     }
 
 
@@ -297,6 +325,22 @@ def _make_batch_invariant_logp_inputs(
     }
 
 
+def _make_multi_axis_rope_inputs(args, dtype, device):
+    from rl_engine.ops.rope.multi_axis_rope import build_multi_axis_cos_sin
+
+    batch, seq = _batch_seq(args)
+    if _arg_int(args, "head_dim", 128) != 128:
+        raise ValueError("multi_axis_rope requires head_dim=128")
+    heads = _arg_int(args, "n_heads", 24)
+    positions = qwen_image_grid_prefix(seq)
+    cos, sin = build_multi_axis_cos_sin(positions, device=device)
+    return {
+        "x": _floating_tensor((batch, seq, heads, 128), args, dtype, device, offset=0),
+        "cos": cos,
+        "sin": sin,
+    }
+
+
 def _make_rope_inputs(
     args: argparse.Namespace, dtype: torch.dtype, device: torch.device
 ) -> dict[str, Any]:
@@ -352,6 +396,23 @@ def _make_lm_head_inputs(
         "weight": _floating_tensor((vocab, hidden_dim), args, dtype, device, 1),
         "bias": None,
     }
+
+
+def _make_attn_out_bias_gemm_inputs(
+    args: argparse.Namespace, dtype: torch.dtype, device: torch.device
+) -> dict[str, Any]:
+    """Qwen-Image attention output projection: [S, 3072] bias GEMM with bias."""
+    batch, seq = _batch_seq(args)
+    dim = _attn_out_dim(args)
+    return {
+        "x": _floating_tensor((batch, seq, dim), args, dtype, device, offset=0),
+        "weight": _floating_tensor((dim, dim), args, dtype, device, offset=1),
+        "bias": _floating_tensor((dim,), args, dtype, device, offset=2),
+    }
+
+
+def _attn_out_dim(args: argparse.Namespace) -> int:
+    return _arg_int(args, "normalized_dim", DEFAULT_ATTN_OUT_DIM)
 
 
 def _make_kv_cache_attention_inputs(
@@ -463,3 +524,34 @@ def _make_qwenimage_final_inputs(args, dtype, device):
     batch, seq = _batch_seq(args)
     inputs["x"] = _floating_tensor((batch, seq, 3072), args, dtype, device, offset=3)
     return inputs
+
+
+def _make_txt_in_rmsnorm_linear_inputs(
+    args: argparse.Namespace, dtype: torch.dtype, device: torch.device
+) -> dict[str, Any]:
+    """Qwen-Image text-patch RMSNorm(3584)->Linear(3584->3072)+bias.
+
+    Hidden/out dims are contract-frozen; only the leading batch/seq shape
+    varies. Keys match the op signature (x, norm_weight, weight, bias).
+    """
+    batch, seq = _batch_seq(args)
+    return {
+        "x": _floating_tensor((batch, seq, DEFAULT_TXT_IN_HIDDEN), args, dtype, device, offset=0),
+        "norm_weight": _floating_tensor((DEFAULT_TXT_IN_HIDDEN,), args, dtype, device, offset=1),
+        "weight": _floating_tensor(
+            (DEFAULT_TXT_IN_OUT, DEFAULT_TXT_IN_HIDDEN), args, dtype, device, offset=2
+        ),
+        "bias": _floating_tensor((DEFAULT_TXT_IN_OUT,), args, dtype, device, offset=3),
+    }
+
+
+def _make_timestep_embed_mlp_inputs(args, dtype, device):
+    """Production Qwen-Image dimensions; FP32 module-boundary timesteps."""
+    batch, seq = _batch_seq(args)
+    return {
+        "timestep": _floating_tensor((batch * seq,), args, torch.float32, device, 0),
+        "weight1": _floating_tensor((3072, 256), args, dtype, device, 1) / 16,
+        "bias1": _floating_tensor((3072,), args, dtype, device, 2) / 16,
+        "weight2": _floating_tensor((3072, 3072), args, dtype, device, 3) / (3072**0.5),
+        "bias2": _floating_tensor((3072,), args, dtype, device, 4) / (3072**0.5),
+    }

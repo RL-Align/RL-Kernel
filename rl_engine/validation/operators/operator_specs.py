@@ -24,6 +24,12 @@ class OperatorSpec:
     grad_input_names: tuple[str, ...] = ()
     gold_input_dtype: torch.dtype | None = None
     output_matches_input_dtype: bool = False
+    # Strict acceptance requires finite outputs and gradients with identical
+    # logical-element bit patterns (see OperatorCase). The
+    # gradient gold is the op's OWN frozen backward, not autograd through
+    # the fp32 forward view.
+    bitwise_strict: bool = False
+    reference_candidates: tuple[str, ...] = ()
 
 
 def _load_object(path: str) -> Any:
@@ -34,6 +40,30 @@ def _load_object(path: str) -> Any:
 
 
 OP_SPECS = {
+    "latent_normalize": OperatorSpec(
+        name="latent_normalize",
+        op_class="elementwise",
+        gold_path="rl_engine.reference.norm.latent_normalize.NativeLatentNormalizeOp",
+        gold_method="forward_fp32",
+        output_matches_input_dtype=True,
+        candidate_paths={
+            "pytorch": "rl_engine.reference.norm.latent_normalize.NativeLatentNormalizeOp",
+            "cuda": "rl_engine.backends.cuda.norm.latent_normalize.LatentNormalizeCudaOp",
+        },
+        grad_input_names=("x",),
+    ),
+    "latent_denormalize": OperatorSpec(
+        name="latent_denormalize",
+        op_class="elementwise",
+        gold_path="rl_engine.reference.norm.latent_normalize.NativeLatentDenormalizeOp",
+        gold_method="forward_fp32",
+        output_matches_input_dtype=True,
+        candidate_paths={
+            "pytorch": "rl_engine.reference.norm.latent_normalize.NativeLatentDenormalizeOp",
+            "cuda": "rl_engine.backends.cuda.norm.latent_normalize.LatentDenormalizeCudaOp",
+        },
+        grad_input_names=("x",),
+    ),
     "adaln_modulation": OperatorSpec(
         name="adaln_modulation",
         op_class="reduction",
@@ -81,6 +111,22 @@ OP_SPECS = {
             )
         },
         grad_input_names=("x", "temb", "weight", "bias"),
+    ),
+    "timestep_embed_mlp": OperatorSpec(
+        name="timestep_embed_mlp",
+        op_class="reduction",
+        gold_path="rl_engine.reference.embedding.timestep_embed_mlp.NativeTimestepEmbedMLPOp",
+        gold_method="forward_fp32",
+        candidate_paths={
+            "pytorch": "rl_engine.reference.embedding.timestep_embed_mlp.NativeTimestepEmbedMLPOp",
+            "cuda": "rl_engine.backends.cuda.embedding.timestep_embed_mlp.CudaTimestepEmbedMLPOp",
+            "triton": (
+                "rl_engine.backends.cuda.embedding."
+                "timestep_embed_mlp_triton.TritonTimestepEmbedMLPOp"
+            ),
+        },
+        grad_input_names=("timestep", "weight1", "bias1", "weight2", "bias2"),
+        reference_candidates=("pytorch",),
     ),
     "rms_norm": OperatorSpec(
         name="rms_norm",
@@ -261,6 +307,45 @@ OP_SPECS = {
         },
         grad_input_names=("hidden", "weight"),
     ),
+    "attn_out_bias_gemm": OperatorSpec(
+        name="attn_out_bias_gemm",
+        op_class="reduction",
+        # The reference splits the reduction into leaves of up to 32 elements
+        # and combines them in the frozen mid-split order.
+        gold_path="rl_engine.reference.gemm.attn_out_bias_gemm." "NativeAttnOutBiasGemmOp",
+        gold_method="forward_fp32",
+        candidate_paths={
+            "pytorch": "rl_engine.reference.gemm.attn_out_bias_gemm." "NativeAttnOutBiasGemmOp",
+            "triton": "rl_engine.backends.shared.triton.gemm.attn_out_bias_gemm."
+            "TritonAttnOutBiasGemmOp",
+            "cuda": "rl_engine.backends.cuda.gemm.attn_out_bias_gemm." "CudaAttnOutBiasGemmOp",
+        },
+        grad_input_names=("x", "weight", "bias"),
+        output_matches_input_dtype=True,
+        bitwise_strict=True,
+    ),
+    "txt_in_rmsnorm_linear": OperatorSpec(
+        name="txt_in_rmsnorm_linear",
+        op_class="reduction",
+        # Same-discipline gold: the reference evaluates the frozen norm
+        # statistics (sumsq tree + three-step rstd) and the frozen 112-leaf
+        # tree GEMM with explicit elementwise ops (no matmul, no fused
+        # rsqrt), so the bitwise bar from issue #386 is reached against THIS
+        # gold.
+        gold_path="rl_engine.reference.norm.txt_in_rmsnorm_linear." "NativeTxtInRMSNormLinearOp",
+        gold_method="forward_fp32",
+        candidate_paths={
+            "pytorch": "rl_engine.reference.norm.txt_in_rmsnorm_linear."
+            "NativeTxtInRMSNormLinearOp",
+            "triton": "rl_engine.backends.shared.triton.norm.txt_in_rmsnorm_linear."
+            "TritonTxtInRMSNormLinearOp",
+            "cuda": "rl_engine.backends.cuda.norm.txt_in_rmsnorm_linear."
+            "CudaTxtInRMSNormLinearOp",
+        },
+        grad_input_names=("x", "norm_weight", "weight", "bias"),
+        output_matches_input_dtype=True,
+        bitwise_strict=True,
+    ),
     "det_gemm": OperatorSpec(
         name="det_gemm",
         op_class="reduction",
@@ -277,6 +362,20 @@ OP_SPECS = {
             "ascend": "rl_engine.kernels.ops.ascend.matmul.det_gemm.DetGemmAscendOp",
         },
         grad_input_names=("a", "b"),
+    ),
+    "multi_axis_rope": OperatorSpec(
+        name="multi_axis_rope",
+        op_class="elementwise",
+        gold_path="rl_engine.reference.rope.multi_axis_rope.NativeMultiAxisRoPEOp",
+        gold_method="forward_fp32",
+        candidate_paths={
+            "pytorch": "rl_engine.reference.rope.multi_axis_rope.NativeMultiAxisRoPEOp",
+            "cuda": "rl_engine.backends.cuda.rope.multi_axis_rope.MultiAxisRoPECudaOp",
+            "triton": (
+                "rl_engine.backends.shared.triton.rope.multi_axis_rope.MultiAxisRoPETritonOp"
+            ),
+        },
+        grad_input_names=("x",),
     ),
     "rope": OperatorSpec(
         name="rope",
@@ -501,6 +600,8 @@ def make_operator_case(
         grad_input_names=spec.grad_input_names,
         gold_input_dtype=spec.gold_input_dtype,
         candidate_output_dtype=dtype if spec.output_matches_input_dtype else None,
+        bitwise_strict=spec.bitwise_strict,
+        gold_backward_fn=gold_op if spec.bitwise_strict else None,
     )
 
 
@@ -530,6 +631,7 @@ def make_candidate(args: argparse.Namespace, *, observe_backend: bool = False) -
             backend=candidate_name,
             arch_key=args.arch_key,
             fn=candidate_op,
+            reference_baseline=candidate_name in spec.reference_candidates,
         )
 
     supported = sorted([*spec.candidate_paths, "native"])
