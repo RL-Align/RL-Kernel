@@ -93,6 +93,8 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
 
     # GRPO loss (group reward normalization + clipped surrogate + KL)
     TRITON_GRPO_LOSS = "rl_engine.kernels.ops.triton.loss.grpo_loss.TritonGRPOLossOp"
+    CHUNKED_GRPO = "rl_engine.ops.loss.chunked_grpo.ChunkedGRPO"
+    ASCEND_CHUNKED_GRPO = "rl_engine.backends.ascend.loss.chunked_grpo.AscendChunkedGRPO"
     PYTORCH_GRPO_LOSS = "rl_engine.kernels.ops.pytorch.loss.grpo_loss.NativeGRPOLossOp"
 
     # Fused linear log-prob (hidden @ W^T -> selected-token logp, no [N, V] logits)
@@ -112,9 +114,7 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
     MUSA_DET_GEMM = "rl_engine.backends.musa.gemm.det_gemm.MusaDetGemmOp"
     TRITON_DET_GEMM = "rl_engine.kernels.ops.triton.matmul.det_gemm.TritonDetGemmOp"
     ASCEND_DET_GEMM = "rl_engine.kernels.ops.ascend.matmul.det_gemm.DetGemmAscendOp"
-    ASCEND_DET_GEMM_FP32_ACCUM = (
-        "rl_engine.backends.ascend.gemm.det_gemm.DetGemmAscendFP32AccumOp"
-    )
+    ASCEND_DET_GEMM_FP32_ACCUM = "rl_engine.backends.ascend.gemm.det_gemm.DetGemmAscendFP32AccumOp"
     # NON-deterministic reference (torch.matmul); reference/benchmark ONLY,
     # intentionally excluded from det_gemm dispatch (cuBLAS breaks invariance).
     PYTORCH_GEMM = "rl_engine.kernels.ops.pytorch.matmul.det_gemm.NativeGemmOp"
@@ -811,11 +811,13 @@ class KernelRegistry:
                 ],
             },
         }
+        self._priority_map["cpu"]["chunked_grpo"] = [OpBackend.CHUNKED_GRPO]
         # Preserve the former CPU fallback behavior for every operator on NPU,
         # then override only the operators with an Ascend-specific backend.
         self._priority_map["npu"] = {
             op_type: candidates.copy() for op_type, candidates in self._priority_map["cpu"].items()
         }
+        self._priority_map["npu"]["chunked_grpo"] = [OpBackend.ASCEND_CHUNKED_GRPO]
         self._priority_map["npu"]["batch_invariant_logp"] = [
             OpBackend.ASCEND_BATCH_INVARIANT_LOGP,
             OpBackend.PYTORCH_BATCH_INVARIANT_LOGP,
