@@ -82,17 +82,27 @@ def test_overflow(monkeypatch):
         )
 
 
-def test_inline_gather(monkeypatch):
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+        ),
+    ],
+)
+def test_inline_gather(monkeypatch, device):
     monkeypatch.setattr(moe.dist, "get_world_size", lambda group: 1)
     monkeypatch.setattr(moe.dist, "all_to_all_single", lambda dst, src, group: dst.copy_(src))
-    plan = build_plan(torch.tensor([[7, 6, 5, 4, 3, 2], [1, 0, 5, 4, 6, 3]]), 8)
+    ids = torch.tensor([[7, 6, 5, 4, 3, 2], [1, 0, 5, 4, 6, 3]], device=device)
+    plan = build_plan(ids, 8)
     rows = moe._Rows(
-        torch.zeros(12, 32, dtype=torch.uint8),
-        torch.zeros(12, 1, dtype=torch.uint8),
-        torch.ones(12),
+        torch.zeros(12, 32, dtype=torch.uint8, device=device),
+        torch.zeros(12, 1, dtype=torch.uint8, device=device),
+        torch.ones(12, device=device),
         plan.expert_offsets,
     )
-    h = torch.arange(6, dtype=torch.bfloat16).view(2, 3)
+    h = torch.arange(6, dtype=torch.bfloat16, device=device).view(2, 3)
     _, ex = moe.ep_dispatch_static(rows, plan, None, 14, packed=True, u1=h, token=plan.token)
     assert torch.equal(ex.u1_local[:12], h.index_select(0, plan.token))
     assert not ex.u1_local[12:].count_nonzero()
