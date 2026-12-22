@@ -9,6 +9,7 @@ import triton.language as tl
 from torch import Tensor
 from typing_extensions import override
 
+from rl_engine.backends.shared.triton.reduction import ordered
 from rl_engine.ops.moe.fixed_slot_combine import TOP_K, FixedSlotCombineOp
 
 _SUPPORTED_DEVICE_TYPES = ("cuda", "musa")
@@ -16,28 +17,6 @@ _SUPPORTED_DEVICE_TYPES = ("cuda", "musa")
 
 _MAX_BLOCK_H = 256
 """Maximum number of hidden columns owned by one program."""
-
-
-@triton.jit
-def _weighted_pair(
-    expert_outputs,
-    gates,
-    rows,
-    stride_row,
-    offsets,
-    valid,
-    first: tl.constexpr,
-):
-    """Read two adjacent router slots, which may be far apart in arrival order."""
-    left_row = tl.load(rows + first)
-    right_row = tl.load(rows + first + 1)
-    left_gate = tl.load(gates + first)
-    right_gate = tl.load(gates + first + 1)
-    left = tl.load(expert_outputs + left_row * stride_row + offsets, mask=valid, other=0.0)
-    right = tl.load(expert_outputs + right_row * stride_row + offsets, mask=valid, other=0.0)
-    weighted_left = left.to(tl.float32) * left_gate
-    weighted_right = right.to(tl.float32) * right_gate
-    return weighted_left + weighted_right
 
 
 @triton.jit
@@ -59,15 +38,19 @@ def _fixed_slot_combine_fwd(
     tile = program % tiles_per_token
     columns = tile * block_h + tl.arange(0, block_h)
     valid = columns < hidden
-    offsets = columns * stride_hidden
-    gates = gate_weights + token * top_k
-    rows = slot_to_row + token * top_k
 
-    pair01 = _weighted_pair(expert_outputs, gates, rows, stride_row, offsets, valid, 0)
-    pair23 = _weighted_pair(expert_outputs, gates, rows, stride_row, offsets, valid, 2)
-    pair45 = _weighted_pair(expert_outputs, gates, rows, stride_row, offsets, valid, 4)
-    pair67 = _weighted_pair(expert_outputs, gates, rows, stride_row, offsets, valid, 6)
-    combined = (pair01 + pair23) + (pair45 + pair67)
+    # Look up physical rows in logical slot order, keeping each gate with its slot.
+    slots = token * top_k + tl.arange(0, top_k)
+    rows = tl.load(slot_to_row + slots)
+    gates = tl.load(gate_weights + slots)
+    offsets = rows[:, None] * stride_row + columns[None, :] * stride_hidden
+    values = tl.load(expert_outputs + offsets, mask=valid[None, :], other=0.0)
+
+    # One [slots, block_h] tile per token and column block. Only hidden columns
+    # can be masked. All eight slots participate in the same FP32 tree.
+    weighted = values.to(tl.float32) * gates[:, None]
+    order: tl.constexpr = ordered.ReductionOrdering.INNER_TREE
+    combined = ordered.sum(weighted, axis=0, reduction_ordering=order)
     tl.store(output + token * hidden + columns, combined.to(output.dtype.element_ty), mask=valid)
 
 

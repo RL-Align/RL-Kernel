@@ -56,6 +56,14 @@ right = (C[4] + C[5]) + (C[6] + C[7])
 out   = cast_to_expert_dtype(left + right)
 ```
 
+Both implementations explicitly select `ReductionOrdering.INNER_TREE` in the
+[shared ordered sum](ordered-reduction.md). The eight slots already form a
+power-of-two reduction width. PyTorch reduces axis 1 of `[T, 8, H]`. Each
+Triton program owns one token and reduces axis 0 of `[8, BLOCK_H]`. A partial
+last tile masks only hidden columns, so every valid column still has eight
+products in router order. The outer launch sets `enable_fp_fusion=False` to
+preserve the FP32 rounding between gate multiplication and the first addition.
+
 The acceptance check compares output bytes for the same logical inputs under
 different return orders and batch compositions. The separate accuracy check
 compares against the FP32 sum before the final cast. Upstream routing, expert
@@ -70,10 +78,10 @@ rejected when grad mode is enabled. Use `torch.no_grad()` for inference.
 The registry selects `PyTorchFixedSlotCombineOp` on CPU and MUSA. On CUDA and
 ROCm it prefers `TritonFixedSlotCombineOp` and falls back to PyTorch if the
 implementation cannot be loaded. The Triton kernel directly reads the eight
-physical rows for an output tile. It disables multiply-add fusion and avoids
-materializing a full reordered expert buffer. PyTorch uses the `cuda` device
-type for both CUDA and ROCm. The GPU tests and benchmark select Triton
-explicitly. Hardware qualification is pending.
+physical rows for an output tile without materializing a full reordered
+expert buffer. PyTorch uses the `cuda` device type for both CUDA and ROCm.
+The GPU tests and benchmark select Triton explicitly. Hardware qualification
+is pending.
 
 ## Verification
 

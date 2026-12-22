@@ -13,6 +13,7 @@ from rl_engine.ops.moe.fixed_slot_combine import (
     FixedSlotCombineOp,
     _validate_and_prepare_rows,
 )
+from rl_engine.reference.reduction import ordered
 
 
 class PyTorchFixedSlotCombineOp(FixedSlotCombineOp):
@@ -36,11 +37,8 @@ class PyTorchFixedSlotCombineOp(FixedSlotCombineOp):
         slots = rows.view(tokens, TOP_K, hidden)
         weighted = slots.float() * gate_weights.unsqueeze(-1)
 
-        # Keep the three levels explicit. A generic sum may pick a different
-        # tree when the batch size, device or layout changes.
-        pair01 = weighted[:, 0] + weighted[:, 1]
-        pair23 = weighted[:, 2] + weighted[:, 3]
-        pair45 = weighted[:, 4] + weighted[:, 5]
-        pair67 = weighted[:, 6] + weighted[:, 7]
-        combined = (pair01 + pair23) + (pair45 + pair67)
+        # Reduce the slot axis of [tokens, slots, hidden] independently for each column.
+        combined = ordered.sum(
+            weighted, axis=1, reduction_ordering=ordered.ReductionOrdering.INNER_TREE
+        )
         return combined.to(expert_outputs.dtype)

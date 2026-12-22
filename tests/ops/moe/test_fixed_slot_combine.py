@@ -95,6 +95,24 @@ def test_fixed_tree_and_signed_zero(implementation):
     _assert_bits(op(outputs, gates, rows), torch.tensor([[0.0, -0.0]]))
 
 
+def test_shuffled_tree_on_last_hidden_column(implementation):
+    """The last column isolates the second and third levels of the slot tree."""
+    op, device = implementation
+    logical = torch.full((8, 257), -0.0, device=device)
+    # The pair sums before the common 1/8 scale are 2**26, 1, -2**26 and 9.
+    # Pairing those sums gives 1.0 after scaling. A left fold gives 1.125,
+    # and pairing in the physical return order below gives 1.25.
+    logical[:, -1] = torch.tensor([2**26, 0, 1, 0, -(2**26), 0, 9, 0], device=device)
+    arrival = torch.tensor([0, 4, 2, 6, 1, 3, 5, 7], device=device)
+    outputs = logical[arrival]
+    gates = torch.full((1, 8), 0.125, device=device)
+    slot_to_row = arrival.argsort().view(1, 8)
+
+    expected = torch.full((1, 257), -0.0)
+    expected[0, -1] = 1.0
+    _assert_bits(op(outputs, gates, slot_to_row), expected)
+
+
 def test_fp32_product_rounds_before_addition(implementation):
     """(1+d)*(1-d) rounds to 1 in FP32. Fusing with -1 would retain -d*d."""
     op, device = implementation
