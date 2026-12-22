@@ -58,7 +58,7 @@ class TopologyError(ValueError):
 
 
 HIDDEN = 5376
-DEFAULT_COLLECTIVE_BYTES = 256 << 20  # h3_tp.make_grid's default
+DEFAULT_COLLECTIVE_BYTES = par.GRID_COLLECTIVE_BYTES  # h3_tp.make_grid's default
 
 
 def canonical_grid(attention: str = "h3_full") -> h3_tp.Grid:
@@ -74,7 +74,7 @@ def reduction_bytes(cp: int, length: int) -> int:
 
 
 def collective_bytes(cp: int, lengths: list[int]) -> int:
-    """``max_size_bytes`` for ``h3_tp.make_grid`` that holds every length in ``lengths``.
+    """``collective_bytes`` for ``h3_tp.make_grid`` that holds every length in ``lengths``.
 
     At least the default (256 MiB), rounded up to whole MiB. Pure TP on a released edit request
     (17,203 rows) needs 353 MiB per reduction, more than the default.

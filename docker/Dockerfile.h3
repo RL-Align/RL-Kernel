@@ -1,0 +1,45 @@
+# docker/Dockerfile.h3
+# The MiniMax-H3 x verl-omni recipe image (scripts/h3_verl_omni/README.md): CUDA 13.0 toolkit, the
+# Python env of every published H3 run (scripts/h3_verl_omni/h3-env.lock.txt) at /opt/h3-venv and
+# verl-omni at the recipe's commit at /opt/verl-omni. Model weights are not in the image
+# (`setup.sh data` fetches them into the workspace), and RL-Kernel's CUDA extension is built by
+# `run.sh` at job start on the GPU it runs on (the build targets the visible GPU's architecture).
+#
+# Build (from the repository root; ~25 GB):
+#   docker build -f docker/Dockerfile.h3 -t rl-kernel:h3-verl-omni .
+# For Slurm clusters with enroot or Apptainer:
+#   enroot import -o h3-verl-omni.sqsh dockerd://rl-kernel:h3-verl-omni
+#   apptainer build h3-verl-omni.sif docker-daemon://rl-kernel:h3-verl-omni
+# Without Docker, the README (section 1) builds the same image with enroot from the base image.
+
+ARG BASE_IMAGE=nvidia/cuda:13.0.3-devel-ubuntu24.04
+FROM ${BASE_IMAGE}
+
+ARG RL_KERNEL_USER=rlkernel
+ARG RL_KERNEL_UID=10001
+ARG RL_KERNEL_GID=10001
+
+ENV H3_IN_CONTAINER=1 \
+    H3_VENV=/opt/h3-venv \
+    VERL_OMNI_DIR=/opt/verl-omni \
+    CUDA_HOME=/usr/local/cuda \
+    MAX_JOBS=32
+
+# Only the files the image steps read; the full source is copied at the end (it changes most often).
+COPY scripts/h3_verl_omni/env.sh scripts/h3_verl_omni/container.sh scripts/h3_verl_omni/setup.sh \
+     scripts/h3_verl_omni/h3-env.lock.txt \
+     /tmp/h3-setup/scripts/h3_verl_omni/
+RUN bash /tmp/h3-setup/scripts/h3_verl_omni/setup.sh system \
+ && H3_E2E_ROOT=/tmp/h3-setup/ws bash /tmp/h3-setup/scripts/h3_verl_omni/setup.sh env \
+ && rm -rf /tmp/h3-setup /root/.cache \
+ && (userdel -r ubuntu 2> /dev/null || true) \
+ && groupadd --gid "${RL_KERNEL_GID}" "${RL_KERNEL_USER}" \
+ && useradd --uid "${RL_KERNEL_UID}" --gid "${RL_KERNEL_GID}" --create-home --shell /bin/bash "${RL_KERNEL_USER}" \
+ && install -d --owner "${RL_KERNEL_USER}" --group "${RL_KERNEL_USER}" /workspace/RL-Kernel
+
+COPY --chown=${RL_KERNEL_UID}:${RL_KERNEL_GID} . /workspace/RL-Kernel
+
+ENV HOME=/home/${RL_KERNEL_USER} \
+    PATH=/opt/h3-venv/bin:/usr/local/cuda/bin:${PATH}
+WORKDIR /workspace/RL-Kernel
+USER ${RL_KERNEL_USER}
