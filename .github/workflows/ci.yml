@@ -74,6 +74,9 @@ jobs:
       - name: Run Miles CPU Integration Tests
         run: python ci/run.py miles-unit -v
 
+      - name: Run SGLang Rollout Adapter Tests (CPU-safe; GPU cases skip)
+        run: python ci/run.py sglang-unit -q -rs
+
       - name: Run Mocked Hardware Discovery Tests
         run: |
           python -m pytest tests/runtime/test_dispatch.py -v

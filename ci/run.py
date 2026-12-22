@@ -29,6 +29,13 @@ SUITES = {
         "tests/integrations/orchestrators/vime/test_vime_linear_logp_provider.py",
         "tests/integrations/orchestrators/vime/test_vime_tp4_example.py",
     ],
+    "sglang-unit": [
+        sys.executable,
+        "-m",
+        "pytest",
+        "tests/integrations/engines/rollout/sglang",
+        "tests/validation/models/test_qwen3_5_moe_fixture.py",
+    ],
     "miles-contract": [
         sys.executable,
         "-m",
