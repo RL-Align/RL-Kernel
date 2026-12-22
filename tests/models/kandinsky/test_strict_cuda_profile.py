@@ -1,0 +1,287 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
+"""CPU and CUDA tests for the Kandinsky strict CUDA profile and probe."""
+
+from __future__ import annotations
+
+import json
+import os
+
+import pytest
+import torch
+
+from rl_engine.models.kandinsky import strict_cuda_profile
+from rl_engine.models.kandinsky.strict_cuda_profile import (
+    DETERMINISTIC_CUBLAS_WORKSPACE_CONFIG,
+    FIRST_QUALIFIED_CUDA_SKU,
+    LITE_STRICT_CUDA_PROFILE,
+    LITE_STRICT_CUDA_PROFILE_ID,
+    QUALIFIED_CUDA_PROFILES,
+    StrictCudaProfile,
+    StrictCudaProfileError,
+    StrictCudaProfileRegistry,
+    collect_cuda_runtime,
+    ensure_deterministic_cublas_workspace,
+    qualified_cuda_profile_for_device,
+    resolve_attention_route,
+    run_strict_cuda_probe,
+    strict_cuda_environment,
+)
+
+
+def _read_ambient_flags() -> tuple[bool, bool, bool, bool, bool, bool, str]:
+    return (
+        bool(torch.backends.cuda.matmul.allow_tf32),
+        bool(torch.backends.cudnn.allow_tf32),
+        bool(torch.are_deterministic_algorithms_enabled()),
+        bool(torch.is_deterministic_algorithms_warn_only_enabled()),
+        bool(torch.backends.cudnn.deterministic),
+        bool(torch.backends.cudnn.benchmark),
+        torch.get_float32_matmul_precision(),
+    )
+
+
+def _restore_ambient_flags(
+    flags: tuple[bool, bool, bool, bool, bool, bool, str],
+) -> None:
+    torch.backends.cudnn.allow_tf32 = flags[1]
+    torch.use_deterministic_algorithms(flags[2], warn_only=flags[3])
+    torch.backends.cudnn.deterministic = flags[4]
+    torch.backends.cudnn.benchmark = flags[5]
+    torch.set_float32_matmul_precision(flags[6])
+
+
+def test_strict_profile_rejects_unapproved_route_dtype_and_sku():
+    profile = LITE_STRICT_CUDA_PROFILE
+    assert profile.validate_attention_route("native") == "native"
+    assert profile.validate_dtype("bfloat16") == "bfloat16"
+    assert profile.validate_dtype(torch.bfloat16) == "bfloat16"
+    assert profile.validate_sku(FIRST_QUALIFIED_CUDA_SKU) == FIRST_QUALIFIED_CUDA_SKU
+    for route in ("flash", "sage", "xformers", ""):
+        with pytest.raises(StrictCudaProfileError):
+            profile.validate_attention_route(route)
+    with pytest.raises(StrictCudaProfileError, match="unapproved dtype"):
+        profile.validate_dtype("float32")
+    with pytest.raises(StrictCudaProfileError, match="unapproved CUDA SKU"):
+        profile.validate_sku("Other GPU")
+    with pytest.raises(StrictCudaProfileError, match="unapproved attention route"):
+        run_strict_cuda_probe(profile=profile, attention_route="flash")
+    with pytest.raises(StrictCudaProfileError, match="unapproved dtype"):
+        run_strict_cuda_probe(profile=profile, dtype="float32")
+
+    assert resolve_attention_route({}) == "native"
+    assert resolve_attention_route({"DIFFUSERS_ATTN_BACKEND": "flash"}) == "flash"
+    with pytest.raises(StrictCudaProfileError, match="unapproved attention route"):
+        profile.validate_attention_route(
+            resolve_attention_route({"DIFFUSERS_ATTN_BACKEND": "flash"})
+        )
+
+
+def test_qualified_cuda_profile_registry_supports_multiple_exact_skus():
+    assert LITE_STRICT_CUDA_PROFILE_ID == LITE_STRICT_CUDA_PROFILE.profile_id
+    assert "rtx-6000d" in LITE_STRICT_CUDA_PROFILE_ID
+    assert QUALIFIED_CUDA_PROFILES.for_sku(FIRST_QUALIFIED_CUDA_SKU) == LITE_STRICT_CUDA_PROFILE
+    assert qualified_cuda_profile_for_device(FIRST_QUALIFIED_CUDA_SKU) == LITE_STRICT_CUDA_PROFILE
+
+    h100_pcie = StrictCudaProfile(
+        profile_id="kandinsky6-lite-cuda-bf16-strict-h100-pcie-v1",
+        qualified_sku="NVIDIA H100 PCIe",
+    )
+    h100_sxm = StrictCudaProfile(
+        profile_id="kandinsky6-lite-cuda-bf16-strict-h100-sxm-v1",
+        qualified_sku="NVIDIA H100 SXM5 80GB",
+    )
+    registry = StrictCudaProfileRegistry(
+        profiles=(LITE_STRICT_CUDA_PROFILE, h100_pcie, h100_sxm),
+    )
+    assert registry.profile_ids == (
+        "kandinsky6-lite-cuda-bf16-strict-h100-pcie-v1",
+        "kandinsky6-lite-cuda-bf16-strict-h100-sxm-v1",
+        LITE_STRICT_CUDA_PROFILE_ID,
+    )
+    assert registry.by_id(h100_pcie.profile_id) == h100_pcie
+    assert registry.for_sku("NVIDIA H100 SXM5 80GB") == h100_sxm
+    assert (
+        qualified_cuda_profile_for_device(
+            "NVIDIA H100 PCIe",
+            registry=registry,
+        )
+        == h100_pcie
+    )
+    with pytest.raises(StrictCudaProfileError, match="no qualified CUDA profile"):
+        registry.for_sku("NVIDIA H100")
+    with pytest.raises(StrictCudaProfileError, match="unknown CUDA profile_id"):
+        registry.by_id("missing")
+    with pytest.raises(StrictCudaProfileError, match="duplicate CUDA profile_id"):
+        StrictCudaProfileRegistry(
+            profiles=(
+                LITE_STRICT_CUDA_PROFILE,
+                StrictCudaProfile(
+                    profile_id=LITE_STRICT_CUDA_PROFILE.profile_id,
+                    qualified_sku="Other GPU",
+                ),
+            )
+        )
+    with pytest.raises(StrictCudaProfileError, match="duplicate qualified_sku"):
+        StrictCudaProfileRegistry(
+            profiles=(
+                LITE_STRICT_CUDA_PROFILE,
+                StrictCudaProfile(
+                    profile_id="kandinsky6-lite-cuda-bf16-strict-other-v1",
+                    qualified_sku=FIRST_QUALIFIED_CUDA_SKU,
+                ),
+            )
+        )
+    with pytest.raises(StrictCudaProfileError, match="profiles"):
+        StrictCudaProfileRegistry(profiles=())
+
+
+def test_strict_cuda_environment_sets_and_restores_flags():
+    previous = _read_ambient_flags()
+    restored = None
+    try:
+        with strict_cuda_environment() as settings:
+            assert settings.tf32_matmul_enabled is False
+            assert settings.tf32_cudnn_enabled is False
+            assert settings.deterministic_algorithms_enabled is True
+            assert settings.deterministic_warn_only is False
+            assert settings.cudnn_deterministic is True
+            assert settings.cudnn_benchmark is False
+            assert _read_ambient_flags() == (
+                False,
+                False,
+                True,
+                False,
+                True,
+                False,
+                "highest",
+            )
+        restored = _read_ambient_flags()
+    finally:
+        if _read_ambient_flags() != previous:
+            _restore_ambient_flags(previous)
+    assert restored == previous
+
+
+def test_strict_cuda_environment_restores_matmul_precision():
+    previous = _read_ambient_flags()
+    try:
+        torch.set_float32_matmul_precision("medium")
+        with strict_cuda_environment() as settings:
+            assert settings.tf32_matmul_enabled is False
+            assert torch.get_float32_matmul_precision() == "highest"
+        assert torch.get_float32_matmul_precision() == "medium"
+        assert bool(torch.backends.cuda.matmul.allow_tf32) is True
+    finally:
+        _restore_ambient_flags(previous)
+
+
+def test_strict_cuda_environment_restores_warn_only_mode():
+    previous = _read_ambient_flags()
+    try:
+        torch.use_deterministic_algorithms(True, warn_only=True)
+        with strict_cuda_environment() as settings:
+            assert settings.deterministic_algorithms_enabled is True
+            assert settings.deterministic_warn_only is False
+        assert torch.are_deterministic_algorithms_enabled() is True
+        assert torch.is_deterministic_algorithms_warn_only_enabled() is True
+    finally:
+        _restore_ambient_flags(previous)
+
+
+def test_ensure_cublas_workspace_config_sets_default(monkeypatch):
+    monkeypatch.delenv("CUBLAS_WORKSPACE_CONFIG", raising=False)
+    assert ensure_deterministic_cublas_workspace() == DETERMINISTIC_CUBLAS_WORKSPACE_CONFIG
+    assert os.environ["CUBLAS_WORKSPACE_CONFIG"] == DETERMINISTIC_CUBLAS_WORKSPACE_CONFIG
+
+
+def test_collect_cuda_runtime_does_not_set_cublas_workspace(monkeypatch):
+    monkeypatch.delenv("CUBLAS_WORKSPACE_CONFIG", raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda index: FIRST_QUALIFIED_CUDA_SKU)
+    properties = type(
+        "Properties",
+        (),
+        {"major": 12, "minor": 0, "total_memory": 1},
+    )()
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda index: properties)
+    monkeypatch.setattr(strict_cuda_profile, "_query_driver_version", lambda index: "driver")
+    runtime = collect_cuda_runtime()
+    assert "CUBLAS_WORKSPACE_CONFIG" not in os.environ
+    assert runtime.cublas_workspace_config is None
+
+
+def test_invalid_profile_and_probe_arguments_are_rejected():
+    with pytest.raises(StrictCudaProfileError, match="profile_id"):
+        StrictCudaProfile(profile_id="", qualified_sku="GPU")
+    with pytest.raises(StrictCudaProfileError, match="approved_attention_routes"):
+        StrictCudaProfile(profile_id="p", qualified_sku="GPU", approved_attention_routes=())
+    with pytest.raises(StrictCudaProfileError, match="approved_dtypes"):
+        StrictCudaProfile(profile_id="p", qualified_sku="GPU", approved_dtypes=())
+    with pytest.raises(StrictCudaProfileError, match="repeats"):
+        run_strict_cuda_probe(repeats=0)
+    with pytest.raises(StrictCudaProfileError, match="repeats"):
+        run_strict_cuda_probe(repeats=1)
+    with pytest.raises(StrictCudaProfileError, match="probe_seed"):
+        run_strict_cuda_probe(probe_seed=-1)
+    with pytest.raises(StrictCudaProfileError, match="device_index"):
+        run_strict_cuda_probe(device_index=-1)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for the row 07 probe")
+def test_strict_cuda_probe_reports_sku_memory_and_repeatable_digest():
+    if torch.cuda.get_device_name(0) != FIRST_QUALIFIED_CUDA_SKU:
+        pytest.skip(f"row 07 first qualified SKU is {FIRST_QUALIFIED_CUDA_SKU!r}")
+    previous = _read_ambient_flags()
+    runtime = collect_cuda_runtime()
+    assert runtime.device_name == FIRST_QUALIFIED_CUDA_SKU
+    assert runtime.settings.to_dict() == _read_ambient_flags_dict_expected(previous)
+    assert _read_ambient_flags() == previous
+
+    current_device = torch.cuda.current_device()
+    report = run_strict_cuda_probe(probe_seed=17, repeats=2)
+    assert torch.cuda.current_device() == current_device
+    assert report.passed is True
+    assert report.errors == ()
+    assert report.profile_id == LITE_STRICT_CUDA_PROFILE.profile_id
+    assert report.qualified_sku == FIRST_QUALIFIED_CUDA_SKU
+    assert report.runtime.device_name == FIRST_QUALIFIED_CUDA_SKU
+    assert report.runtime.device_count == torch.cuda.device_count()
+    assert report.runtime.compute_capability
+    assert report.runtime.total_memory_bytes > 0
+    assert report.runtime.driver_version
+    assert report.runtime.torch_version == torch.__version__
+    assert report.runtime.cuda_version == torch.version.cuda
+    assert report.runtime.attention_route == "native"
+    assert report.runtime.dtype == "bfloat16"
+    assert report.runtime.cublas_workspace_config
+    assert report.runtime.settings.tf32_matmul_enabled is False
+    assert report.runtime.settings.tf32_cudnn_enabled is False
+    assert report.runtime.settings.deterministic_algorithms_enabled is True
+    assert report.runtime.settings.deterministic_warn_only is False
+    assert report.runtime.settings.cudnn_deterministic is True
+    assert report.runtime.settings.cudnn_benchmark is False
+    assert report.repeatable is True
+    assert len(report.probe_output_sha256) == 2
+    assert len(set(report.probe_output_sha256)) == 1
+    assert report.peak_allocated_bytes > 0
+    assert report.peak_reserved_bytes > 0
+    assert report.peak_allocated_mib > 0.0
+    assert report.peak_reserved_mib > 0.0
+    assert json.loads(json.dumps(report.to_dict(), allow_nan=False)) == report.to_dict()
+    assert _read_ambient_flags() == previous
+
+
+def _read_ambient_flags_dict_expected(
+    flags: tuple[bool, bool, bool, bool, bool, bool],
+) -> dict[str, bool]:
+    return {
+        "tf32_matmul_enabled": flags[0],
+        "tf32_cudnn_enabled": flags[1],
+        "deterministic_algorithms_enabled": flags[2],
+        "deterministic_warn_only": flags[3],
+        "cudnn_deterministic": flags[4],
+        "cudnn_benchmark": flags[5],
+    }
