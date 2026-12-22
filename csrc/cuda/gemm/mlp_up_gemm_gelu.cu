@@ -76,6 +76,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <climits>
 #include <optional>
 #include <vector>
 
@@ -389,7 +390,9 @@ __global__ void __launch_bounds__(THREADS) mlp_up_gemm_gelu_tree_kernel(
                 if (APPLY_GELU) {
                     v = mlp_up_math::gelu_tanh_fp32(v);
                 }
-                out[row * N + col] = __float2bfloat16(v);
+                if (out != nullptr) {
+                    out[row * N + col] = __float2bfloat16(v);
+                }
             }
         }
     }
@@ -647,7 +650,7 @@ constexpr int DB_THREADS = 256;
 __global__ void __launch_bounds__(DB_THREADS, 2)
 mlp_up_gemm_gelu_db_fold_wide_kernel(const nv_bf16* __restrict__ grad, float* __restrict__ db,
                                      int rows, int cols) {
-    extern __shared__ nv_bf16 db_tile[];
+    extern __shared__ __align__(16) nv_bf16 db_tile[];
     const int n0 = blockIdx.x * DB_CT;
     const int tid = threadIdx.x;
     const int ncols = (cols - n0 < DB_CT) ? (cols - n0) : DB_CT;
@@ -773,6 +776,30 @@ std::vector<torch::Tensor> mlp_up_gemm_gelu_cuda_forward(
             at::cuda::getCurrentCUDAStream());
     }
     return {out, pre};
+}
+
+// TP consumers combine FP32 subtree roots before the final output cast.
+torch::Tensor mlp_up_gemm_gelu_cuda_tree_fp32(torch::Tensor a, torch::Tensor b) {
+    TORCH_CHECK(a.is_cuda() && b.is_cuda() && a.device() == b.device(),
+                "tree operands must be CUDA tensors on the same device");
+    TORCH_CHECK(a.scalar_type() == at::kBFloat16 && b.scalar_type() == at::kBFloat16,
+                "tree operands must be bfloat16");
+    TORCH_CHECK(a.dim() == 2 && b.dim() == 2 && a.size(1) == b.size(1),
+                "tree operands must be [M,K] and [N,K]");
+    TORCH_CHECK(a.size(0) > 0 && b.size(0) > 0 && a.size(1) > 0 &&
+                a.size(0) <= 65535LL * TILE_M && b.size(0) <= INT_MAX &&
+                a.size(1) <= MAX_LEAVES * kLeafWidth,
+                "tree operands exceed the supported dimensions");
+    const c10::cuda::CUDAGuard guard(a.device());
+    TORCH_CHECK(mlp_up_gemm_gelu_tree_device_ok(), kMlpUpGemmGeluTreeNeedsSm80);
+    auto af = a.to(at::kFloat).contiguous();
+    auto bf = b.to(at::kFloat).contiguous();
+    auto result = torch::empty({a.size(0), b.size(0)}, a.options().dtype(at::kFloat));
+    launch_up_tree_dispatch</*APPLY_GELU=*/false, /*EMIT_PRE=*/true>(
+        af.data_ptr<float>(), bf.data_ptr<float>(), nullptr, nullptr, result.data_ptr<float>(),
+        static_cast<int>(a.size(0)), static_cast<int>(b.size(0)), a.size(1), a.size(1),
+        a.size(1), /*b_out_contig=*/0, at::cuda::getCurrentCUDAStream());
+    return result;
 }
 
 // The backward's activation boundary: gate = bf16_rne(f32(grad) * gelu'(pre)).
