@@ -92,6 +92,8 @@ def test_overflow(monkeypatch):
     ],
 )
 def test_inline_gather(monkeypatch, device):
+    if device == "cuda":
+        pytest.importorskip("triton")
     monkeypatch.setattr(moe.dist, "get_world_size", lambda group: 1)
     monkeypatch.setattr(moe.dist, "all_to_all_single", lambda dst, src, group: dst.copy_(src))
     ids = torch.tensor([[7, 6, 5, 4, 3, 2], [1, 0, 5, 4, 6, 3]], device=device)
@@ -111,6 +113,7 @@ def test_inline_gather(monkeypatch, device):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("capacity", [6, 12, 24, 48, 96, 192, 384])
 def test_decode_metadata(capacity):
+    pytest.importorskip("triton")
     from rl_engine.backends.shared.triton.packed_ep import decode_permutation, decode_slots
 
     gen = torch.Generator().manual_seed(1106)
