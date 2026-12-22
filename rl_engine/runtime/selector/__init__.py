@@ -21,6 +21,7 @@ from rl_engine.runtime.selector.cache import (
     compute_implementation_fingerprint,
     compute_policy_fingerprint,
     compute_requirements_fingerprint,
+    compute_store_fingerprint,
     extract_capabilities_digest,
     validate_bucket,
 )
@@ -61,6 +62,7 @@ __all__ = [
     "compute_implementation_fingerprint",
     "compute_policy_fingerprint",
     "compute_requirements_fingerprint",
+    "compute_store_fingerprint",
     "extract_capabilities_digest",
     "validate_bucket",
 ]

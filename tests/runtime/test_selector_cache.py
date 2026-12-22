@@ -15,6 +15,7 @@ import pytest
 
 from rl_engine.runtime.performance import (
     ExecutionPhase,
+    OperatorPerformanceRecord,
     OperatorWorkloadKey,
     PerformanceStore,
 )
@@ -27,6 +28,7 @@ from rl_engine.runtime.selector import (
     SelectionCacheKey,
     SelectionObjective,
     SelectionPolicy,
+    SelectionStatus,
     ShapeBucketSpec,
     TopologyKey,
     UnsupportedBucketError,
@@ -34,6 +36,7 @@ from rl_engine.runtime.selector import (
     compute_implementation_fingerprint,
     compute_policy_fingerprint,
     compute_requirements_fingerprint,
+    compute_store_fingerprint,
     extract_capabilities_digest,
     validate_bucket,
 )
@@ -116,6 +119,27 @@ def _reqs(
         topology=topology or {"tp_size": 2, "cp_size": 1},
         alignment_properties={"deterministic": True, "numerical_contract_id": contract},
     )
+
+
+def _perf(
+    wl: OperatorWorkloadKey, desc: OperatorBackendDescriptor, ms: float, ws: int = 1024
+) -> OperatorPerformanceRecord:
+    return OperatorPerformanceRecord(
+        workload=wl,
+        backend_id=desc.backend_id,
+        descriptor_fingerprint=desc.descriptor_fingerprint,
+        implementation_fingerprint="impl_v1",
+        warmup_iterations=3,
+        measured_iterations=10,
+        synchronized=True,
+        kernel_latency_ms=ms,
+        peak_workspace_bytes=ws,
+        peak_allocated_bytes=ws * 2,
+    )
+
+
+def _b(bucket_id: str = "b128", shape: tuple[int, ...] = (128, 4096)) -> ShapeBucketSpec:
+    return ShapeBucketSpec(bucket_id, shape, validated=True, operator="det_gemm")
 
 
 def _key(policy: SelectionPolicy | None = None, **kw: Any) -> SelectionCacheKey:
@@ -213,6 +237,7 @@ def test_cache_key_canonical_stability_roundtrip_and_strict_validation():
         {"expert_token_counts": (4, -1)}, {"expert_token_counts": (False, 4)},
         {"draft_length": -1}, {"draft_length": True}, {"schema_version": "bad.v0"},
         {"requirements_fingerprint": " "}, {"candidate_backends_fingerprint": ""},
+        {"store_fingerprint": " "},
     ):
         with pytest.raises(ValueError):
             _key(pol, **bad_kw)
@@ -230,7 +255,16 @@ def test_single_dimension_invalidation_matrix():
     base_pol = SelectionPolicy(ExecutionPhase.PREFILL, SelectionObjective.MIN_LATENCY)
     alt_pol = SelectionPolicy(ExecutionPhase.PREFILL, SelectionObjective.MIN_WORKSPACE)
     train_pol = SelectionPolicy(ExecutionPhase.TRAIN, SelectionObjective.MIN_LATENCY)
-    base_wl = _wl(shape=(128, 4096), expert_token_counts=(4, 4), speculative_draft_len=2)
+    base_topo_dict = {
+        "world_size": 8, "tp_size": 2, "cp_size": 1, "ep_size": 1, "dp_size": 4, "pp_size": 1,
+    }
+    base_wl = _wl(
+        device_model="Ascend910B3",
+        shape=(128, 4096),
+        topology=base_topo_dict,
+        expert_token_counts=(4, 4),
+        speculative_draft_len=2,
+    )
     desc = _desc(
         "ascend_det",
         extra_dims={"expert_token_counts": ((4, 4), (8, 0)), "speculative_draft_len": (2, 4)},
@@ -244,29 +278,34 @@ def test_single_dimension_invalidation_matrix():
         },
     )
     catalog = SemanticOperatorCatalog([desc, alt_desc])
-    topo = TopologyKey(world_size=8, tp_size=2, cp_size=1, ep_size=1, dp_size=4, pp_size=1)
+    topo = TopologyKey(**base_topo_dict)
     base_key = _kf(
         base_wl,
         "b128",
         base_pol,
         "impl_v1",
-        chip="Ascend910B3",
-        software_versions={"cann": "8.0", "torch_npu": "2.4.1"},
-        topology=topo,
+        software_versions={"runtime": "CANN-8.0", "cann": "8.0", "torch_npu": "2.4.1"},
     )
+    buckets = (_b("b128", (128, 4096)), _b("b128_alt", (128, 4096)), _b("b64", (64, 4096)))
 
     class _Cap:
         def cache_key(self) -> dict[str, str]:
             return {"soc": "910b3_cube"}
 
-    sw2 = {"cann": "8.1", "torch_npu": "2.4.1"}
+    sw2 = {"runtime": "CANN-8.1", "cann": "8.1", "torch_npu": "2.4.1"}
     v2 = "contract.gemm.strict.v2"
     alt_fp = compute_policy_fingerprint(alt_pol)
     c80 = {"expert_token_counts": (8, 0)}
     matrix: list[tuple[str, dict[str, Any], dict[str, Any], dict[str, Any], Any]] = [
-        ("chip", {"chip": "Ascend910C"}, {}, {}, None),
+        ("chip", {"chip": "npu:Ascend910C"}, {"device_model": "Ascend910C"}, {}, None),
         ("capabilities_digest", {"capabilities": _Cap()}, {}, {}, None),
-        ("software_versions", {"software_versions": sw2}, {}, {}, None),
+        (
+            "software_versions",
+            {"software_versions": sw2},
+            {"software_version": "CANN-8.1"},
+            {},
+            None,
+        ),
         ("implementation_fingerprint", {"implementation_fingerprint": "impl_v2"}, {}, {}, None),
         (
             "numerical_rules",
@@ -277,11 +316,17 @@ def test_single_dimension_invalidation_matrix():
         ),
         ("dtype", {"dtype": "float16"}, {"dtype": "float16"}, {"dtype": "float16"}, None),
         ("layout", {"layout": "col_major"}, {"layout": "col_major"}, {}, None),
-        ("shape", {"shape": (64, 4096)}, {"shape": (64, 4096)}, {}, None),
+        ("shape", {"shape": (64, 4096), "bucket_id": "b64"}, {"shape": (64, 4096)}, {}, None),
         ("bucket_id", {"bucket_id": "b128_alt"}, {}, {}, None),
         ("direction", {"direction": ExecutionDirection.BACKWARD}, {}, {}, None),
         *[
-            (f"topology.{f}", {"topology": replace(topo, **{f: v})}, {}, {}, None)
+            (
+                f"topology.{f}",
+                {"topology": replace(topo, **{f: v})},
+                {"topology": {**base_topo_dict, f: v}},
+                {"topology": {**base_topo_dict, f: v}},
+                None,
+            )
             for f, v in (
                 ("world_size", 16), ("tp_size", 4), ("cp_size", 2),
                 ("ep_size", 4), ("dp_size", 2), ("pp_size", 2),
@@ -293,34 +338,50 @@ def test_single_dimension_invalidation_matrix():
     ]
 
     for dim, key_upd, wl_upd, req_upd, pol_ovr in matrix:
-        selector, cache = _CountingSelector(catalog), SelectionCache()
-        first = _select(cache, base_key, selector, base_wl, base_pol)
+        selector = _CountingSelector(catalog)
+        cache = SelectionCache(validated_buckets=buckets)
+        first = _select(
+            cache, base_key, selector, base_wl, base_pol, reqs=_reqs(topology=base_topo_dict)
+        )
         assert not first.hit and first.reason == "cache_miss" and selector.calls == 1
-        repeat = _select(cache, base_key, selector, base_wl, base_pol)
+        repeat = _select(
+            cache, base_key, selector, base_wl, base_pol, reqs=_reqs(topology=base_topo_dict)
+        )
         assert repeat.hit and repeat.reason == "cache_hit" and selector.calls == 1
+        eff_req = _reqs(**{"topology": base_topo_dict, **req_upd})
         second = _select(
             cache,
             replace(base_key, **key_upd),
             selector,
             replace(base_wl, **wl_upd),
             pol_ovr or base_pol,
-            reqs=_reqs(**req_upd),
+            reqs=eff_req,
         )
-        expected_dims = (dim, "requirements") if req_upd else (dim,)
+        expected_dims = (
+            ("shape", "bucket_id")
+            if dim == "shape"
+            else ((dim, "requirements") if req_upd else (dim,))
+        )
         assert not second.hit and selector.calls == 2
         assert second.invalidated_fields == expected_dims
         assert second.reason == f"invalidated:{','.join(expected_dims)}"
         assert second.previous_digest == first.cache_digest
 
-    selector, cache = _CountingSelector(catalog), SelectionCache()
-    _select(cache, base_key, selector, base_wl, base_pol)
+    selector = _CountingSelector(catalog)
+    cache = SelectionCache(validated_buckets=buckets)
+    _select(cache, base_key, selector, base_wl, base_pol, reqs=_reqs(topology=base_topo_dict))
     train_key = replace(
         base_key,
         phase=ExecutionPhase.TRAIN,
         policy_fingerprint=compute_policy_fingerprint(train_pol),
     )
     res = _select(
-        cache, train_key, selector, replace(base_wl, phase=ExecutionPhase.TRAIN), train_pol
+        cache,
+        train_key,
+        selector,
+        replace(base_wl, phase=ExecutionPhase.TRAIN),
+        train_pol,
+        reqs=_reqs(topology=base_topo_dict),
     )
     assert not res.hit and res.invalidated_fields == ("phase", "policy_fingerprint")
     assert res.reason == "invalidated:phase,policy_fingerprint"
@@ -362,12 +423,23 @@ def test_duck_typed_capabilities_cache_key_and_fingerprint():
 
     pol, wl = SelectionPolicy(ExecutionPhase.PREFILL), _wl()
     selector = _CountingSelector(SemanticOperatorCatalog([_desc("ascend_ok")]))
-    cache = SelectionCache()
+    cache = SelectionCache(validated_buckets=(_b(),))
     k1 = _kf(wl, "b128", pol, capabilities=CapKey("r1"))
     k2 = _kf(wl, "b128", pol, capabilities=CapKey("r2"))
-    r1 = _select(cache, k1, selector, wl, pol, "s")
-    r2 = _select(cache, k2, selector, wl, pol, "s")
+    r1 = cache.get_or_select(
+        k1, selector, workload=wl, requirements=_reqs(), policy=pol,
+        site_id="s", capabilities=CapKey("r1"),
+    )
+    r2 = cache.get_or_select(
+        k2, selector, workload=wl, requirements=_reqs(), policy=pol,
+        site_id="s", capabilities=CapKey("r2"),
+    )
     assert not r1.hit and not r2.hit and r2.invalidated_fields == ("capabilities_digest",)
+    with pytest.raises(SelectionCacheError, match="capabilities_digest"):
+        cache.get_or_select(
+            k1, selector, workload=wl, requirements=_reqs(), policy=pol,
+            site_id="s", capabilities=CapKey("r2"),
+        )
 
 
 def test_per_bucket_shape_validation_and_coexistence():
@@ -395,10 +467,22 @@ def test_per_bucket_shape_validation_and_coexistence():
 
     pol = SelectionPolicy(ExecutionPhase.PREFILL)
     selector = _CountingSelector(SemanticOperatorCatalog([_desc("ascend_fast")]))
-    cache = SelectionCache(validated_buckets=buckets, strict_buckets=True)
+
+    # Default SelectionCache() is strict_buckets=True and fails closed on unregistered buckets.
+    default_cache = SelectionCache()
+    assert default_cache.strict_buckets is True
     wl64, wl128, wl96 = _wl(shape=(64, 4096)), _wl(shape=(128, 4096)), _wl(shape=(96, 4096))
     k64, k128, k96 = _kf(wl64, "b64", pol), _kf(wl128, "b128", pol), _kf(wl96, "b96", pol)
+    with pytest.raises(UnsupportedBucketError, match="not registered"):
+        _select(default_cache, k64, selector, wl64, pol, "gemm0")
+    assert selector.calls == 0
 
+    opt_out_cache = SelectionCache(strict_buckets=False)
+    assert opt_out_cache.strict_buckets is False
+    assert not _select(opt_out_cache, k64, selector, wl64, pol, "gemm0").hit
+    selector.calls = 0
+
+    cache = SelectionCache(validated_buckets=buckets)
     r64 = _select(cache, k64, selector, wl64, pol, "gemm0")
     r128 = _select(cache, k128, selector, wl128, pol, "gemm0")
     assert not r64.hit and not r128.hit and r128.invalidated_fields == ("shape", "bucket_id")
@@ -406,9 +490,8 @@ def test_per_bucket_shape_validation_and_coexistence():
     assert _select(cache, k128, selector, wl128, pol, "gemm0").hit
     assert selector.calls == 2
 
-    r64_sw = _select(
-        cache, replace(k64, software_versions={"runtime": "CANN-8.1"}), selector, wl64, pol, "gemm0"
-    )
+    wl64_sw = replace(wl64, software_version="CANN-8.1")
+    r64_sw = _select(cache, _kf(wl64_sw, "b64", pol), selector, wl64_sw, pol, "gemm0")
     assert not r64_sw.hit and r64_sw.invalidated_fields == ("software_versions",)
     with pytest.raises(UnsupportedBucketError):
         _select(cache, k96, selector, wl96, pol, "gemm0")
@@ -429,8 +512,9 @@ def test_cache_request_drift_requirements_and_candidates():
     desc_a = _desc("backend_a", **kw, extra_props={"align_mode": "strict"})
     desc_b = _desc("backend_b", **kw, extra_props={"align_mode": "relaxed"})
     catalog = SemanticOperatorCatalog([desc_a, desc_b])
-    selector, cache = _CountingSelector(catalog), SelectionCache()
-    base_key = _kf(wl, "b8", pol, "candidate-set-v1", chip="cpu")
+    selector = _CountingSelector(catalog)
+    cache = SelectionCache(validated_buckets=(_b("b8", (8, 8)),))
+    base_key = _kf(wl, "b8", pol, "candidate-set-v1")
 
     def _req(**align: Any) -> OperatorRequirements:
         return OperatorRequirements(
@@ -487,8 +571,10 @@ def test_cache_request_drift_requirements_and_candidates():
 def test_lru_eviction_manual_invalidation_and_multithreaded_cache_safety():
     pol = SelectionPolicy(ExecutionPhase.PREFILL)
     shapes = tuple((16 * (i + 1), 4096) for i in range(12))
+    buckets = tuple(_b(f"b{i}", shapes[i]) for i in range(len(shapes)))
     catalog = SemanticOperatorCatalog([_desc("ascend_ok", shapes=shapes)])
-    selector, cache = _CountingSelector(catalog), SelectionCache(max_entries=2)
+    selector = _CountingSelector(catalog)
+    cache = SelectionCache(max_entries=2, validated_buckets=buckets)
     wls = [_wl(shape=s) for s in shapes[:3]]
     keys = [_kf(wls[i], f"b{i}", pol) for i in range(3)]
 
@@ -496,7 +582,13 @@ def test_lru_eviction_manual_invalidation_and_multithreaded_cache_safety():
     r1 = _select(cache, keys[1], selector, wls[1], pol, "s1")
     assert cache.lookup(keys[0], site_id="s0") is None
     assert cache.lookup(r0.cache_key, site_id="s0") is not None
-    assert cache.lookup(keys[0], site_id="s0", requirements=_reqs(), selector=selector) is not None
+    assert (
+        cache.lookup(
+            keys[0], site_id="s0", workload=wls[0], policy=pol,
+            requirements=_reqs(), selector=selector,
+        )
+        is not None
+    )
     _select(cache, keys[2], selector, wls[2], pol, "s2")
     assert len(cache) == 2 and cache.stats()["evictions"] == 1
     assert cache.lookup(r1.cache_key, site_id="s1") is None
@@ -511,7 +603,7 @@ def test_lru_eviction_manual_invalidation_and_multithreaded_cache_safety():
     _select(cache, keys[0], selector, wls[0], pol, "s0")
     assert cache.clear() == 1 and len(cache) == 0
 
-    conc_cache = SelectionCache(max_entries=6)
+    conc_cache = SelectionCache(max_entries=6, validated_buckets=buckets)
     conc_selector = OperatorSelector(catalog)
     barrier = threading.Barrier(8)
 
@@ -532,8 +624,10 @@ def test_lru_eviction_manual_invalidation_and_multithreaded_cache_safety():
     with ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(_worker, range(8)))
     assert all(all(bid == "ascend_ok" for bid in ids) for ids in results)
-    assert len(conc_cache) <= 6
+    assert len(conc_cache) == 6
     stats = conc_cache.stats()
+    assert stats["entries"] == 6
+    assert stats["evictions"] > 0
     assert stats["hits"] + stats["misses"] == 8 * 25
 
 
@@ -542,18 +636,152 @@ def test_bounded_site_history_and_post_eviction_invalidation():
     wl, pol = _wl(), SelectionPolicy(ExecutionPhase.PREFILL)
     key, reqs = _kf(wl, "b128", pol), _reqs()
     sel = OperatorSelector(SemanticOperatorCatalog([_desc("selected_backend")]))
-    bounded = SelectionCache(max_entries=1, max_audit_records=2)
+    bounded = SelectionCache(max_entries=1, max_audit_records=2, validated_buckets=(_b(),))
+    last_res = None
     for i in range(50):
-        bounded.get_or_select(key, sel, workload=wl, requirements=reqs, policy=pol, site_id=f"s{i}")
+        last_res = bounded.get_or_select(
+            key, sel, workload=wl, requirements=reqs, policy=pol, site_id=f"s{i}"
+        )
+    assert last_res is not None
     assert len(bounded) == 1
-    assert len(bounded._last_by_site) <= 1 and len(bounded._last_by_site_bucket) <= 1
+    assert len(bounded._last_by_site) == 1
+    assert len(bounded._last_by_site_bucket) == 1
+    assert list(bounded._last_by_site.keys()) == ["s49"]
+    assert list(bounded._last_by_site_bucket.keys()) == [("s49", "b128")]
+    assert bounded._last_by_site["s49"] == last_res.cache_key
+    assert bounded._last_by_site_bucket[("s49", "b128")] == last_res.cache_key
 
-    ev_cache = SelectionCache(max_entries=2)
-    for sid, k in (("s0", key), ("s1", key), ("s1", replace(key, chip="other"))):
-        ev_cache.get_or_select(k, sel, workload=wl, requirements=reqs, policy=pol, site_id=sid)
+    wl_other = replace(wl, device_model="Ascend910C")
+    key_other = _kf(wl_other, "b128", pol)
+    ev_cache = SelectionCache(max_entries=2, validated_buckets=(_b(),))
+    for sid, k, w in (("s0", key, wl), ("s1", key, wl), ("s1", key_other, wl_other)):
+        ev_cache.get_or_select(k, sel, workload=w, requirements=reqs, policy=pol, site_id=sid)
     assert "s0" in ev_cache._last_by_site and ev_cache.invalidate(site_id="s0") == 0
     assert "s0" not in ev_cache._last_by_site
     assert all(s != "s0" for s, _ in ev_cache._last_by_site_bucket)
+
+
+def test_store_mutation_invalidates_cached_decision():
+    """New or updated PerformanceStore measurements must invalidate cached untuned/tuned entries."""
+    wl = _wl()
+    reqs = _reqs()
+    d_slow = _desc("ascend_slow", ws=1024)
+    d_fast = _desc("ascend_fast", ws=2048)
+    catalog = SemanticOperatorCatalog([d_slow, d_fast])
+    store = PerformanceStore()
+    selector = _CountingSelector(catalog, store)
+    pol = SelectionPolicy(
+        ExecutionPhase.PREFILL,
+        SelectionObjective.MIN_LATENCY,
+        default_backend_id="ascend_slow",
+        implementation_fingerprints={"ascend_slow": "impl_v1", "ascend_fast": "impl_v1"},
+    )
+    cache = SelectionCache(validated_buckets=(_b(),))
+    key = _kf(wl, "b128", pol, "impl_v1")
+
+    r_untuned = _select(cache, key, selector, wl, pol, "gemm", reqs)
+    assert not r_untuned.hit and r_untuned.decision.status is SelectionStatus.UNTUNED
+    assert r_untuned.decision.selected_backend_id == "ascend_slow"
+    assert _select(cache, key, selector, wl, pol, "gemm", reqs).hit
+    assert selector.calls == 1
+
+    # Add warmed-up measurements favoring ascend_fast -> cached untuned decision must invalidate.
+    store.add_operator_record(_perf(wl, d_slow, 3.5, 1024))
+    store.add_operator_record(_perf(wl, d_fast, 0.9, 2048))
+    assert cache.lookup(
+        key, site_id="gemm", workload=wl, policy=pol, requirements=reqs, selector=selector
+    ) is None
+    with pytest.raises(SelectionCacheError, match="store_fingerprint"):
+        cache.lookup(r_untuned.cache_key, site_id="gemm", selector=selector)
+
+    r_tuned = _select(cache, key, selector, wl, pol, "gemm", reqs)
+    assert not r_tuned.hit and selector.calls == 2
+    assert r_tuned.decision.status is SelectionStatus.TUNED
+    assert r_tuned.decision.selected_backend_id == "ascend_fast"
+    assert r_tuned.invalidated_fields == ("performance_store",)
+    assert r_tuned.reason == "invalidated:performance_store"
+    assert _select(cache, key, selector, wl, pol, "gemm", reqs).hit
+
+    # Updating an existing record in place must also invalidate and switch winner.
+    store.add_operator_record(_perf(wl, d_slow, 0.4, 1024), replace=True)
+    r_updated = _select(cache, key, selector, wl, pol, "gemm", reqs)
+    assert not r_updated.hit and selector.calls == 3
+    assert r_updated.decision.selected_backend_id == "ascend_slow"
+    assert r_updated.invalidated_fields == ("performance_store",)
+
+
+def test_key_workload_consistency_and_lookup_canonicalization():
+    """Mismatched key/workload fields and conflicting lookup fingerprints must fail closed."""
+    pol = SelectionPolicy(ExecutionPhase.PREFILL)
+    alt_pol = SelectionPolicy(ExecutionPhase.PREFILL, SelectionObjective.MIN_WORKSPACE)
+    wl = _wl(numerical_contract_id="contract.v1")
+    reqs = _reqs(contract="contract.v1")
+    sel = _CountingSelector(SemanticOperatorCatalog([_desc("ascend_v1", contract="contract.v1")]))
+    cache = SelectionCache(validated_buckets=(_b(),))
+
+    # from_workload rejects contradictory chip, software_versions, topology, and numerical_rules.
+    for bad_kw, match in (
+        ({"chip": "npu:Ascend910C"}, "chip"),
+        ({"software_versions": {"runtime": "CANN-8.1"}}, "software_versions"),
+        ({"software_versions": {"cann": "8.0"}}, "software_versions"),
+        ({"topology": {"tp_size": 4, "cp_size": 1}}, "topology"),
+        ({"numerical_rules": "contract.v2"}, "numerical_rules"),
+    ):
+        with pytest.raises(SelectionCacheError, match=match):
+            SelectionCacheKey.from_workload(
+                wl, bucket_id="b128", implementation_fingerprint="v1", policy=pol, **bad_kw
+            )
+
+    # Complete canonical key built via from_workload hits directly in lookup().
+    complete_key = SelectionCacheKey.from_workload(
+        wl,
+        bucket_id="b128",
+        implementation_fingerprint="v1",
+        policy=pol,
+        requirements=reqs,
+        selector=sel,
+    )
+    res = _select(cache, complete_key, sel, wl, pol, "s", reqs)
+    assert not res.hit and res.cache_key == complete_key
+    assert cache.lookup(complete_key, site_id="s") is not None
+    assert (
+        cache.lookup(
+            complete_key, site_id="s", workload=wl, policy=pol, requirements=reqs, selector=sel
+        )
+        is not None
+    )
+
+    # Mismatched chip, software_versions, topology, and contract fail closed in get_or_select.
+    base_key = _kf(wl, "b128", pol)
+    for bad_key, match in (
+        (replace(base_key, chip="npu:Ascend910C"), "chip"),
+        (replace(base_key, software_versions={"runtime": "CANN-8.1"}), "software_versions"),
+        (replace(base_key, topology=TopologyKey(tp_size=4, cp_size=1)), "topology"),
+        (replace(base_key, numerical_rules="contract.v10"), "numerical_rules"),
+    ):
+        with pytest.raises(SelectionCacheError, match=match):
+            _select(cache, bad_key, sel, wl, pol, "s", reqs)
+        with pytest.raises(SelectionCacheError, match=match):
+            cache.lookup(bad_key, site_id="s", workload=wl)
+
+    # lookup() fails closed on conflicting requirements, candidate_backends, store, and policy fps.
+    other_reqs = _reqs(contract="contract.v1", dtype="float16")
+    with pytest.raises(SelectionCacheError, match="requirements_fingerprint"):
+        cache.lookup(complete_key, site_id="s", requirements=other_reqs)
+    with pytest.raises(SelectionCacheError, match="candidate_backends_fingerprint"):
+        cache.lookup(complete_key, site_id="s", selector=sel, candidate_backends=("ascend_v1",))
+    with pytest.raises(SelectionCacheError, match="policy_fingerprint"):
+        cache.lookup(complete_key, site_id="s", policy=alt_pol)
+    alt_store = PerformanceStore(
+        operator_records=[_perf(wl, _desc("ascend_v1", contract="contract.v1"), 1.0)]
+    )
+    wrong_store_key = replace(
+        complete_key,
+        store_fingerprint=compute_store_fingerprint(alt_store, workload=wl),
+    )
+    with pytest.raises(SelectionCacheError, match="store_fingerprint"):
+        cache.lookup(wrong_store_key, site_id="s", selector=sel)
+    assert sel.calls == 1
 
 
 def test_ocr_cache_regressions_topology_contract_and_hit_history():
@@ -572,24 +800,26 @@ def test_ocr_cache_regressions_topology_contract_and_hit_history():
 
     # OCR-3 (High): contract ID matching is exact; "contract.v1" must never match "contract.v10".
     sel = _CountingSelector(SemanticOperatorCatalog([_desc("ascend_v1", contract="contract.v1")]))
-    cache = SelectionCache()
+    cache = SelectionCache(validated_buckets=(_b(),))
     key_v10 = replace(key, numerical_rules="contract.v10")
     with pytest.raises(SelectionCacheError, match="numerical_rules"):
         cache.get_or_select(key_v10, sel, workload=wl, requirements=reqs, policy=pol, site_id="c")
     assert sel.calls == 0 and len(cache) == 0
 
     # OCR-5 (Low): cache hit refreshes _last_by_site and _last_by_site_bucket (within max_entries).
-    hist_cache = SelectionCache(max_entries=2)
+    hist_cache = SelectionCache(max_entries=2, validated_buckets=(_b(),))
+    wl_b = replace(wl, device_model="Ascend910C")
+    wl_c = replace(wl, software_version="CANN-8.1")
     k_a = key
-    k_b = replace(key, chip="Ascend910C")
-    k_c = replace(key, software_versions={"runtime": "CANN-8.1"})
+    k_b = _kf(wl_b, "b128", pol)
+    k_c = _kf(wl_c, "b128", pol)
     r_a = _select(hist_cache, k_a, sel, wl, pol, "h", reqs)
-    r_b = _select(hist_cache, k_b, sel, wl, pol, "h", reqs)
+    r_b = _select(hist_cache, k_b, sel, wl_b, pol, "h", reqs)
     assert not r_a.hit and not r_b.hit and r_b.invalidated_fields == ("chip",)
     r_hit_a = _select(hist_cache, k_a, sel, wl, pol, "h", reqs)
     assert r_hit_a.hit
-    r_c = _select(hist_cache, k_c, sel, wl, pol, "h", reqs)
+    r_c = _select(hist_cache, k_c, sel, wl_c, pol, "h", reqs)
     assert not r_c.hit
     assert r_c.invalidated_fields == ("software_versions",)
     assert r_c.previous_digest == r_a.cache_digest
-    assert len(hist_cache._last_by_site) <= 2 and len(hist_cache._last_by_site_bucket) <= 2
+    assert len(hist_cache._last_by_site) == 1 and len(hist_cache._last_by_site_bucket) == 1

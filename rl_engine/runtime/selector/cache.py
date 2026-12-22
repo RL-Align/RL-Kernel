@@ -21,6 +21,7 @@ from rl_engine.runtime.performance.schema import (
     _is_nonneg_int,
     _is_pos_int,
 )
+from rl_engine.runtime.performance.store import PerformanceStore
 from rl_engine.runtime.selector.policy import OperatorSelector, SelectionDecision, SelectionPolicy
 from rl_engine.runtime.semantic_registry import (
     JsonRecord,
@@ -177,6 +178,57 @@ def compute_candidate_backends_fingerprint(
         for bid in ids
     ]
     return canonical_fingerprint({"explicit": True, "candidates": resolved})
+
+
+def _workload_slice(source: OperatorWorkloadKey | SelectionCacheKey) -> tuple[Any, ...]:
+    if isinstance(source, OperatorWorkloadKey):
+        return (
+            source.semantic_op, f"{source.device_type}:{source.device_model}",
+            source.phase, source.dtype, source.layout, source.shape,
+            source.numerical_contract_id, source.expert_token_counts,
+            source.speculative_draft_len,
+        )
+    return (
+        source.operator, source.chip, source.phase, source.dtype, source.layout,
+        source.shape, source.numerical_rules, source.expert_token_counts, source.draft_length,
+    )
+
+
+def compute_store_fingerprint(
+    source: OperatorSelector | PerformanceStore,
+    *,
+    workload: OperatorWorkloadKey | None = None,
+    key: SelectionCacheKey | None = None,
+) -> str:
+    """Compute a deterministic fingerprint over relevant PerformanceStore records."""
+    store = source.store if isinstance(source, OperatorSelector) else source
+    if not isinstance(store, PerformanceStore):
+        raise TypeError("source must be an OperatorSelector or PerformanceStore")
+    if workload is not None and key is not None:
+        raise ValueError("provide at most one of workload or key")
+    target: tuple[Any, ...] | None = None
+    if workload is not None:
+        if not isinstance(workload, OperatorWorkloadKey):
+            raise TypeError("workload must be an OperatorWorkloadKey")
+        target = _workload_slice(workload)
+    elif key is not None:
+        if not isinstance(key, SelectionCacheKey):
+            raise TypeError("key must be a SelectionCacheKey")
+        target = _workload_slice(key)
+    records = [
+        r
+        for r in store.operator_records()
+        if target is None or _workload_slice(r.workload) == target
+    ]
+    return canonical_fingerprint(
+        [
+            (
+                r.workload.key_fingerprint, r.backend_id, r.descriptor_fingerprint,
+                r.implementation_fingerprint, r.factory_options_fingerprint, r.record_fingerprint,
+            )
+            for r in records
+        ]
+    )
 
 
 def compute_implementation_fingerprint(
@@ -393,6 +445,7 @@ class SelectionCacheKey(JsonRecord):
     capabilities_digest: str | None = None
     requirements_fingerprint: str | None = None
     candidate_backends_fingerprint: str | None = None
+    store_fingerprint: str | None = None
     schema_version: str = SELECTION_CACHE_KEY_SCHEMA_VERSION
     capabilities: InitVar[Any] = None
 
@@ -401,15 +454,19 @@ class SelectionCacheKey(JsonRecord):
             raise ValueError(f"unsupported cache key schema version {self.schema_version!r}")
         if self.draft_length is not None and not _is_nonneg_int(self.draft_length):
             raise ValueError("draft_length must be a non-negative int (bool rejected) or None")
-        cap = (
-            extract_capabilities_digest(capabilities)
-            if capabilities is not None
-            else (
-                _require_nonempty_str(self.capabilities_digest, "capabilities_digest")
-                if self.capabilities_digest is not None
-                else None
-            )
-        )
+        cap: str | None
+        if capabilities is not None:
+            cap = extract_capabilities_digest(capabilities)
+            if self.capabilities_digest is not None:
+                existing_cap = _require_nonempty_str(
+                    self.capabilities_digest, "capabilities_digest"
+                )
+                if existing_cap != cap:
+                    raise ValueError("capabilities_digest disagrees with provided capabilities")
+        elif self.capabilities_digest is not None:
+            cap = _require_nonempty_str(self.capabilities_digest, "capabilities_digest")
+        else:
+            cap = None
         opt = lambda v, n: _require_nonempty_str(v, n) if v is not None else None  # noqa: E731
         _set(
             self,
@@ -434,6 +491,7 @@ class SelectionCacheKey(JsonRecord):
             candidate_backends_fingerprint=opt(
                 self.candidate_backends_fingerprint, "candidate_backends_fingerprint"
             ),
+            store_fingerprint=opt(self.store_fingerprint, "store_fingerprint"),
         )
         encoded = json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"))
         _set(self, _cjson=encoded, _digest=hashlib.sha256(encoded.encode("utf-8")).hexdigest())
@@ -471,6 +529,8 @@ class SelectionCacheKey(JsonRecord):
             changed.append("requirements")
         if self.candidate_backends_fingerprint != other.candidate_backends_fingerprint:
             changed.append("candidate_backends")
+        if self.store_fingerprint != other.store_fingerprint:
+            changed.append("performance_store")
         return tuple(changed)
 
     def to_dict(self) -> dict[str, Any]:
@@ -481,6 +541,7 @@ class SelectionCacheKey(JsonRecord):
             "capabilities_digest",
             "requirements_fingerprint",
             "candidate_backends_fingerprint",
+            "store_fingerprint",
         ):
             if payload[opt] is None:
                 del payload[opt]
@@ -510,16 +571,27 @@ class SelectionCacheKey(JsonRecord):
         topology: TopologyKey | Mapping[str, Any] | None = None,
         numerical_rules: str | None = None,
         capabilities: Any = None,
+        capabilities_digest: str | None = None,
         requirements: OperatorRequirements | None = None,
         requirements_fingerprint: str | None = None,
+        selector: OperatorSelector | None = None,
+        candidate_backends: Sequence[str] | None = None,
         candidate_backends_fingerprint: str | None = None,
+        store_fingerprint: str | None = None,
         validated_buckets: Iterable[ShapeBucketSpec] | None = None,
     ) -> SelectionCacheKey:
-        """Build a canonical SelectionCacheKey from a Task 32 OperatorWorkloadKey."""
+        """Build a canonical SelectionCacheKey validated against a Task 32 OperatorWorkloadKey."""
         if not isinstance(workload, OperatorWorkloadKey):
             raise TypeError("workload must be an OperatorWorkloadKey")
+        if candidate_backends is not None and selector is None:
+            raise ValueError("selector is required when candidate_backends is passed")
         resolved_fp = policy_fingerprint
         if policy is not None:
+            if workload.phase is not policy.phase:
+                raise SelectionCacheError(
+                    f"policy phase {policy.phase!r} disagrees with workload phase "
+                    f"{workload.phase!r}"
+                )
             computed = compute_policy_fingerprint(policy)
             if resolved_fp is not None and resolved_fp != computed:
                 raise ValueError("policy_fingerprint disagrees with provided policy")
@@ -532,38 +604,85 @@ class SelectionCacheKey(JsonRecord):
             if resolved_req_fp is not None and resolved_req_fp != computed_req:
                 raise ValueError("requirements_fingerprint disagrees with provided requirements")
             resolved_req_fp = computed_req
+        resolved_cand_fp = candidate_backends_fingerprint
+        resolved_store_fp = store_fingerprint
+        if selector is not None:
+            if not isinstance(selector, OperatorSelector):
+                raise TypeError("selector must be an OperatorSelector")
+            computed_cand = compute_candidate_backends_fingerprint(
+                selector, semantic_op=workload.semantic_op, candidate_backends=candidate_backends
+            )
+            if resolved_cand_fp is not None and resolved_cand_fp != computed_cand:
+                raise ValueError(
+                    "candidate_backends_fingerprint disagrees with provided selector/candidates"
+                )
+            resolved_cand_fp = computed_cand
+            computed_store = compute_store_fingerprint(selector, workload=workload)
+            if resolved_store_fp is not None and resolved_store_fp != computed_store:
+                raise ValueError("store_fingerprint disagrees with selector.store")
+            resolved_store_fp = computed_store
         if validated_buckets is not None:
             validate_bucket(
                 workload.shape, validated_buckets, bucket_id=bucket_id,
                 operator=workload.semantic_op, phase=workload.phase,
                 dtype=workload.dtype, layout=workload.layout,
             )
-        topo = TopologyKey.from_mapping(
-            topology if topology is not None else workload.topology,
-            strict=True,
+        expected_chip = f"{workload.device_type}:{workload.device_model}"
+        if chip is not None and _require_nonempty_str(chip, "chip") != expected_chip:
+            raise SelectionCacheError(
+                f"chip {chip!r} disagrees with workload device identity {expected_chip!r}"
+            )
+        if software_versions is not None:
+            norm_sw = _normalize_software_versions(software_versions)
+            if norm_sw.get("runtime") != workload.software_version:
+                raise SelectionCacheError(
+                    f"software_versions['runtime'] ({norm_sw.get('runtime')!r}) disagrees with "
+                    f"workload software_version {workload.software_version!r}"
+                )
+        else:
+            norm_sw = {"runtime": workload.software_version}
+        expected_topo = TopologyKey.from_mapping(workload.topology, strict=True)
+        if topology is not None:
+            resolved_topo = TopologyKey.from_mapping(topology, strict=True)
+            if resolved_topo != expected_topo:
+                raise SelectionCacheError(
+                    f"topology {resolved_topo!r} disagrees with workload topology "
+                    f"{expected_topo!r}"
+                )
+        else:
+            resolved_topo = expected_topo
+        if (
+            numerical_rules is not None
+            and _require_nonempty_str(numerical_rules, "numerical_rules")
+            != workload.numerical_contract_id
+        ):
+            raise SelectionCacheError(
+                f"numerical_rules {numerical_rules!r} disagrees with workload contract "
+                f"{workload.numerical_contract_id!r}"
+            )
+        resolved_cap = _resolve_expected_capabilities_digest(
+            workload, capabilities, selector, explicit_digest=capabilities_digest
         )
         return cls(
             operator=workload.semantic_op,
-            chip=chip if chip is not None else f"{workload.device_type}:{workload.device_model}",
-            software_versions=(
-                software_versions if software_versions is not None
-                else {"runtime": workload.software_version}
-            ),
+            chip=expected_chip,
+            software_versions=norm_sw,
             implementation_fingerprint=implementation_fingerprint,
-            numerical_rules=numerical_rules or workload.numerical_contract_id,
+            numerical_rules=workload.numerical_contract_id,
             dtype=workload.dtype,
             layout=workload.layout,
             shape=workload.shape,
             bucket_id=bucket_id,
             phase=workload.phase,
             direction=ExecutionDirection(direction),
-            topology=topo,
+            topology=resolved_topo,
             policy_fingerprint=resolved_fp,
             expert_token_counts=workload.expert_token_counts,
             draft_length=workload.speculative_draft_len,
-            capabilities=capabilities,
+            capabilities_digest=resolved_cap,
             requirements_fingerprint=resolved_req_fp,
-            candidate_backends_fingerprint=candidate_backends_fingerprint,
+            candidate_backends_fingerprint=resolved_cand_fp,
+            store_fingerprint=resolved_store_fp,
         )
 
 
@@ -615,17 +734,94 @@ class _CacheEntry:
     key: SelectionCacheKey
     decision: SelectionDecision
     site_id: str | None
-    request_fps: tuple[str, str, str, str]
+    request_fps: tuple[str, str, str, str, str]
 
 
 def _with_request_fps(
-    key: SelectionCacheKey, req_fp: str | None, cand_fp: str | None
+    key: SelectionCacheKey,
+    req_fp: str | None,
+    cand_fp: str | None,
+    store_fp: str | None,
 ) -> SelectionCacheKey:
-    if key.requirements_fingerprint == req_fp and key.candidate_backends_fingerprint == cand_fp:
+    if (
+        key.requirements_fingerprint == req_fp
+        and key.candidate_backends_fingerprint == cand_fp
+        and key.store_fingerprint == store_fp
+    ):
         return key
     return replace(
-        key, requirements_fingerprint=req_fp, candidate_backends_fingerprint=cand_fp
+        key,
+        requirements_fingerprint=req_fp,
+        candidate_backends_fingerprint=cand_fp,
+        store_fingerprint=store_fp,
     )
+
+
+def _resolve_expected_capabilities_digest(
+    workload: OperatorWorkloadKey | None,
+    capabilities: Any,
+    selector: OperatorSelector | None = None,
+    *,
+    explicit_digest: str | None = None,
+) -> str | None:
+    digests: set[str] = set()
+    if explicit_digest is not None:
+        digests.add(_require_nonempty_str(explicit_digest, "capabilities_digest"))
+    for cap_obj in (
+        capabilities,
+        getattr(workload, "capabilities", None) if workload is not None else None,
+        getattr(selector, "capabilities", None) if selector is not None else None,
+    ):
+        if cap_obj is not None and (d := extract_capabilities_digest(cap_obj)) is not None:
+            digests.add(d)
+    if workload is not None and (wd := getattr(workload, "capabilities_digest", None)) is not None:
+        digests.add(_require_nonempty_str(wd, "workload.capabilities_digest"))
+    if len(digests) > 1:
+        raise SelectionCacheError("conflicting capabilities across request inputs")
+    return next(iter(digests), None)
+
+
+def _check_fp_match(key_fp: str | None, expected_fp: str, field_name: str, source: str) -> None:
+    if key_fp is not None and key_fp != expected_fp:
+        raise SelectionCacheError(f"cache key {field_name} disagrees with {source}")
+
+
+def _verify_key_workload_consistency(
+    key: SelectionCacheKey,
+    workload: OperatorWorkloadKey,
+    *,
+    capabilities: Any = None,
+    selector: OperatorSelector | None = None,
+) -> None:
+    expected_chip = f"{workload.device_type}:{workload.device_model}"
+    try:
+        expected_topo = TopologyKey.from_mapping(workload.topology, strict=True)
+    except (TypeError, ValueError) as exc:
+        raise SelectionCacheError(f"invalid workload topology: {exc}") from exc
+    for name, key_val, wl_val in (
+        ("operator", key.operator, workload.semantic_op),
+        ("chip", key.chip, expected_chip),
+        (
+            "software_versions['runtime']",
+            key.software_versions.get("runtime"),
+            workload.software_version,
+        ),
+        ("topology", key.topology, expected_topo),
+        ("phase", key.phase, workload.phase),
+        ("dtype", key.dtype, workload.dtype),
+        ("layout", key.layout, workload.layout),
+        ("shape", key.shape, workload.shape),
+        ("expert_token_counts", key.expert_token_counts, workload.expert_token_counts),
+        ("draft_length", key.draft_length, workload.speculative_draft_len),
+        ("numerical_rules", key.numerical_rules, workload.numerical_contract_id),
+    ):
+        if key_val != wl_val:
+            raise SelectionCacheError(f"cache key {name} {key_val!r} != workload {name} {wl_val!r}")
+    expected_cap = _resolve_expected_capabilities_digest(workload, capabilities, selector)
+    if expected_cap is not None and key.capabilities_digest != expected_cap:
+        raise SelectionCacheError(
+            "cache key capabilities_digest disagrees with workload/capabilities"
+        )
 
 
 def _verify_key_request_consistency(
@@ -635,36 +831,23 @@ def _verify_key_request_consistency(
     *,
     req_fp: str,
     cand_fp: str,
+    store_fp: str,
+    capabilities: Any = None,
+    selector: OperatorSelector | None = None,
 ) -> None:
-    for name, key_val, wl_val in (
-        ("operator", key.operator, workload.semantic_op),
-        ("phase", key.phase, workload.phase),
-        ("dtype", key.dtype, workload.dtype),
-        ("layout", key.layout, workload.layout),
-        ("shape", key.shape, workload.shape),
-        ("expert_token_counts", key.expert_token_counts, workload.expert_token_counts),
-        ("draft_length", key.draft_length, workload.speculative_draft_len),
-    ):
-        if key_val != wl_val:
-            raise SelectionCacheError(f"cache key {name} {key_val!r} != workload {name} {wl_val!r}")
-    if workload.numerical_contract_id != key.numerical_rules:
-        raise SelectionCacheError(
-            f"cache key numerical_rules {key.numerical_rules!r} != "
-            f"workload contract {workload.numerical_contract_id!r}"
-        )
+    _verify_key_workload_consistency(key, workload, capabilities=capabilities, selector=selector)
     if key.policy_fingerprint != compute_policy_fingerprint(policy):
         raise SelectionCacheError("cache key policy_fingerprint disagrees with SelectionPolicy")
-    if key.requirements_fingerprint is not None and key.requirements_fingerprint != req_fp:
-        raise SelectionCacheError(
-            "cache key requirements_fingerprint disagrees with OperatorRequirements"
-        )
-    if (
-        key.candidate_backends_fingerprint is not None
-        and key.candidate_backends_fingerprint != cand_fp
-    ):
-        raise SelectionCacheError(
-            "cache key candidate_backends_fingerprint disagrees with candidate_backends"
-        )
+    _check_fp_match(
+        key.requirements_fingerprint, req_fp, "requirements_fingerprint", "OperatorRequirements"
+    )
+    _check_fp_match(
+        key.candidate_backends_fingerprint,
+        cand_fp,
+        "candidate_backends_fingerprint",
+        "candidate_backends",
+    )
+    _check_fp_match(key.store_fingerprint, store_fp, "store_fingerprint", "PerformanceStore")
 
 
 class SelectionCache:
@@ -675,7 +858,7 @@ class SelectionCache:
         *,
         max_entries: int = 1024,
         validated_buckets: Iterable[ShapeBucketSpec] = (),
-        strict_buckets: bool = False,
+        strict_buckets: bool = True,
         max_audit_records: int = 2048,
     ) -> None:
         if not _is_pos_int(max_entries) or not _is_pos_int(max_audit_records):
@@ -772,8 +955,8 @@ class SelectionCache:
         key: SelectionCacheKey,
         site_id: str | None,
         digest: str,
-        expected_fps: tuple[str | None, str | None, str | None, str | None] = (
-            None, None, None, None,
+        expected_fps: tuple[str | None, str | None, str | None, str | None, str | None] = (
+            None, None, None, None, None,
         ),
     ) -> CacheLookupResult | None:
         entry = self._entries.get(entry_key)
@@ -799,7 +982,7 @@ class SelectionCache:
         decision: SelectionDecision,
         site_id: str | None,
         logical_site: str,
-        request_fps: tuple[str, str, str, str],
+        request_fps: tuple[str, str, str, str, str],
     ) -> None:
         self._entries[entry_key] = _CacheEntry(key, decision, site_id, request_fps)
         self._entries.move_to_end(entry_key)
@@ -819,32 +1002,95 @@ class SelectionCache:
         *,
         site_id: str | None = None,
         validated_buckets: Sequence[ShapeBucketSpec] | None = None,
+        workload: OperatorWorkloadKey | None = None,
+        policy: SelectionPolicy | None = None,
         requirements: OperatorRequirements | None = None,
         selector: OperatorSelector | None = None,
         candidate_backends: Sequence[str] | None = None,
+        capabilities: Any = None,
     ) -> CacheLookupResult | None:
-        """Look up a cached decision by canonical key; returns None on miss."""
+        """Look up a cached decision by canonical key; returns None on miss.
+
+        Callers must pass either a complete canonical key (from ``CacheLookupResult.cache_key``
+        or ``SelectionCacheKey.from_workload(..., requirements=..., selector=...)``), or supply
+        ``requirements`` and ``selector`` so missing request fingerprints can be resolved.
+        Any conflict between key fingerprints and supplied request inputs fails closed with
+        ``SelectionCacheError``.
+        """
         if not isinstance(key, SelectionCacheKey):
             raise TypeError("key must be a SelectionCacheKey")
         if candidate_backends is not None and selector is None:
             raise ValueError("selector is required when candidate_backends is passed to lookup")
-        req_fp = (
-            compute_requirements_fingerprint(requirements)
-            if requirements is not None else key.requirements_fingerprint
-        )
-        cand_fp = (
-            compute_candidate_backends_fingerprint(
+        wl_fp: str | None = None
+        if workload is not None:
+            if not isinstance(workload, OperatorWorkloadKey):
+                raise TypeError("workload must be an OperatorWorkloadKey")
+            _verify_key_workload_consistency(
+                key, workload, capabilities=capabilities, selector=selector
+            )
+            wl_fp = workload.key_fingerprint
+        else:
+            expected_cap = _resolve_expected_capabilities_digest(None, capabilities, selector)
+            if expected_cap is not None and key.capabilities_digest != expected_cap:
+                raise SelectionCacheError(
+                    "cache key capabilities_digest disagrees with capabilities"
+                )
+        pol_fp: str | None = None
+        if policy is not None:
+            if workload is not None and workload.phase is not policy.phase:
+                raise SelectionCacheError(
+                    f"policy phase {policy.phase!r} disagrees with workload phase "
+                    f"{workload.phase!r}"
+                )
+            pol_fp = compute_policy_fingerprint(policy)
+            if key.policy_fingerprint != pol_fp:
+                raise SelectionCacheError(
+                    "cache key policy_fingerprint disagrees with SelectionPolicy"
+                )
+        if requirements is not None:
+            req_fp: str | None = compute_requirements_fingerprint(requirements)
+            _check_fp_match(
+                key.requirements_fingerprint,
+                req_fp,
+                "requirements_fingerprint",
+                "OperatorRequirements",
+            )
+        else:
+            req_fp = key.requirements_fingerprint
+        if selector is not None:
+            if not isinstance(selector, OperatorSelector):
+                raise TypeError("selector must be an OperatorSelector")
+            cand_fp: str | None = compute_candidate_backends_fingerprint(
                 selector, semantic_op=key.operator, candidate_backends=candidate_backends
             )
-            if selector is not None else key.candidate_backends_fingerprint
-        )
-        eff = _with_request_fps(key, req_fp, cand_fp)
+            _check_fp_match(
+                key.candidate_backends_fingerprint,
+                cand_fp,
+                "candidate_backends_fingerprint",
+                "candidate_backends",
+            )
+            store_fp: str | None = (
+                compute_store_fingerprint(selector, workload=workload)
+                if workload is not None
+                else compute_store_fingerprint(selector, key=key)
+            )
+            _check_fp_match(
+                key.store_fingerprint, store_fp, "store_fingerprint", "PerformanceStore"
+            )
+        else:
+            cand_fp = key.candidate_backends_fingerprint
+            store_fp = key.store_fingerprint
+        eff = _with_request_fps(key, req_fp, cand_fp, store_fp)
         norm_site = _require_nonempty_str(site_id, "site_id") if site_id is not None else None
         digest = eff.digest()
         with self._lock:
             self._check_bucket(eff, norm_site, validated_buckets)
             return self._hit_locked(
-                (norm_site, digest), eff, norm_site, digest, (None, req_fp, None, cand_fp)
+                (norm_site, digest),
+                eff,
+                norm_site,
+                digest,
+                (wl_fp, req_fp, pol_fp, cand_fp, store_fp),
             )
 
     def get_or_select(
@@ -858,7 +1104,7 @@ class SelectionCache:
         candidate_backends: Sequence[str] | None = None,
         site_id: str | None = None,
         validated_buckets: Sequence[ShapeBucketSpec] | None = None,
-        verify_key_consistency: bool = True,
+        capabilities: Any = None,
     ) -> CacheLookupResult:
         """Return a cached decision on hit or invoke selector and cache on miss."""
         if not isinstance(key, SelectionCacheKey):
@@ -871,12 +1117,20 @@ class SelectionCache:
         cand_fp = compute_candidate_backends_fingerprint(
             selector, semantic_op=workload.semantic_op, candidate_backends=candidate_backends
         )
-        request_fps = (
-            workload.key_fingerprint, req_fp, compute_policy_fingerprint(policy), cand_fp
+        store_fp = compute_store_fingerprint(selector, workload=workload)
+        pol_fp = compute_policy_fingerprint(policy)
+        request_fps = (workload.key_fingerprint, req_fp, pol_fp, cand_fp, store_fp)
+        _verify_key_request_consistency(
+            key,
+            workload,
+            policy,
+            req_fp=req_fp,
+            cand_fp=cand_fp,
+            store_fp=store_fp,
+            capabilities=capabilities,
+            selector=selector,
         )
-        if verify_key_consistency:
-            _verify_key_request_consistency(key, workload, policy, req_fp=req_fp, cand_fp=cand_fp)
-        effective_key = _with_request_fps(key, req_fp, cand_fp)
+        effective_key = _with_request_fps(key, req_fp, cand_fp, store_fp)
         norm_site = _require_nonempty_str(site_id, "site_id") if site_id is not None else None
         logical_site = self._logical_site(effective_key, norm_site)
         digest = effective_key.digest()
@@ -1012,6 +1266,7 @@ __all__ = [
     "compute_implementation_fingerprint",
     "compute_policy_fingerprint",
     "compute_requirements_fingerprint",
+    "compute_store_fingerprint",
     "extract_capabilities_digest",
     "validate_bucket",
 ]
