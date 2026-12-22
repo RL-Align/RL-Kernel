@@ -95,16 +95,63 @@ class LoraAdapter:
         return cls(a, b, alpha)
 
 
-def _padded(ad: LoraAdapter) -> tuple[Tensor, Tensor]:
+class _RolloutAdapter(LoraAdapter):
+    """Logical A/B views into the captured GEMM weights. Only for reserved rollout slots."""
+
+    def __init__(self, ad: LoraAdapter):
+        self.storage = _padded(ad)
+        a, b = self.storage
+        super().__init__(a[: ad.rank], b[:, : ad.rank], ad.alpha)
+
+
+def reserve_padded(ad: LoraAdapter) -> LoraAdapter:
+    """Allocate once. Updates through a/b change the very storage replay reads."""
+    if isinstance(ad, _RolloutAdapter) or ad.rank % _RANK_ALIGN == 0:
+        return ad
+    return _RolloutAdapter(ad)
+
+
+def _padded_a(ad: LoraAdapter) -> Tensor:
+    """Prepare only the down projection. Training always reads the current weights."""
+    if isinstance(ad, _RolloutAdapter):
+        return ad.storage[0]
     r = ad.rank
     rp = -(-r // _RANK_ALIGN) * _RANK_ALIGN
     if rp == r:
-        return ad.a.detach().contiguous(), ad.b.detach().contiguous()
-    a = torch.zeros(rp, ad.in_features, dtype=torch.bfloat16, device=ad.a.device)
-    b = torch.zeros(ad.out_features, rp, dtype=torch.bfloat16, device=ad.b.device)
+        return ad.a.detach().contiguous()
+    a = ad.a.new_zeros((rp, ad.in_features))
     a[:r] = ad.a.detach()
+    return a
+
+
+def _padded_b(ad: LoraAdapter) -> Tensor:
+    """Prepare only the up projection, without retaining a copy across updates."""
+    if isinstance(ad, _RolloutAdapter):
+        return ad.storage[1]
+    r = ad.rank
+    rp = -(-r // _RANK_ALIGN) * _RANK_ALIGN
+    if rp == r:
+        return ad.b.detach().contiguous()
+    b = ad.b.new_zeros((ad.out_features, rp))
     b[:, :r] = ad.b.detach()
-    return a, b
+    return b
+
+
+def _padded(ad: LoraAdapter) -> tuple[Tensor, Tensor]:
+    if isinstance(ad, _RolloutAdapter):
+        return ad.storage
+    return _padded_a(ad), _padded_b(ad)
+
+
+def prepare_rollout_adapters(adapters) -> None:
+    """Replace only rollout-owned slots before capture, including the test adapter path."""
+    for attention, moe in adapters:
+        for name, ad in attention.items():
+            if ad is not None:
+                attention[name] = reserve_padded(ad)
+        if moe is not None:
+            for name, ad in moe.adapters():
+                setattr(moe, name, reserve_padded(ad))
 
 
 def _gemm_nt(x: Tensor, w: Tensor) -> Tensor:
@@ -119,7 +166,7 @@ def _gemm_nt(x: Tensor, w: Tensor) -> Tensor:
 
 def lora_hidden(x: Tensor, ad: LoraAdapter) -> Tensor:
     """``h = BF16(x @ A^T)`` ``[T, r]`` (the unpadded rank)."""
-    a, _ = _padded(ad)
+    a = _padded_a(ad)
     return _gemm_nt(x, a)[:, : ad.rank].to(torch.bfloat16)
 
 
@@ -135,7 +182,7 @@ def lora_delta(x: Tensor, ad: LoraAdapter) -> Tensor:
 def lora_up(h: Tensor, ad: LoraAdapter) -> Tensor:
     """``scale * (h B^T)`` FP32 for ``h = lora_hidden(x)`` (BF16 ``[n, r]``): the second half
     of :func:`lora_delta`, byte-equal to it row for row."""
-    _, b = _padded(ad)
+    b = _padded_b(ad)
     rp = b.shape[1]
     if h.shape[1] != rp:
         hp = torch.zeros(h.shape[0], rp, dtype=torch.bfloat16, device=h.device)
