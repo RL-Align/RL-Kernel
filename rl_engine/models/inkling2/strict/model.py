@@ -994,6 +994,31 @@ class StrictInkling2Model:
         ]
         return torch.cat(rows)
 
+    def sampling_logits(self, hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """``(logits [N, vocab], lse [N])`` for an engine that samples, or None if unsupported.
+
+        The logits are those of :meth:`logits`, padded with ``-inf`` to the table's rows. With
+        ``lse``, :meth:`sampled_logprob` gives :meth:`selected_logprob` of the sampled ids
+        without computing the vocabulary again.
+        """
+        from rl_engine.models.inkling2 import lm_head_logprob as head
+
+        if arith_version() != "v3" or hidden.shape[0] > _LOGIT_ROWS:
+            return None
+        if not head.split_head_supported(hidden.device):
+            return None
+        return head.lm_head_logits_lse_tc(
+            hidden, self.weights.unembed, valid_vocab_size=self.config.valid_vocab
+        )
+
+    def sampled_logprob(
+        self, hidden: torch.Tensor, targets: torch.Tensor, lse: torch.Tensor
+    ) -> torch.Tensor:
+        """:meth:`selected_logprob` from the ``lse`` of :meth:`sampling_logits`, same bits."""
+        from rl_engine.models.inkling2.lm_head_logprob import lm_head_logprob_from_lse_tc
+
+        return lm_head_logprob_from_lse_tc(hidden, self.weights.unembed, targets, lse)
+
     def selected_logprob(
         self, hidden: torch.Tensor, targets: torch.Tensor, *, mutation: Any = None
     ) -> torch.Tensor:

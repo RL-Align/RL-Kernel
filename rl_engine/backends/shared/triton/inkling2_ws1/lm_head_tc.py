@@ -38,6 +38,7 @@ import torch
 import triton
 import triton.language as tl
 
+from rl_engine.backends.shared.triton.inkling2._common import tree_sum_rows
 from rl_engine.backends.shared.triton.moe import inkling2_moe as _moe
 
 from ._common import require_cuda
@@ -309,6 +310,140 @@ def _mm(a, b, c, *, accumulate: bool) -> None:
         num_warps=NUM_WARPS,
         num_stages=NUM_STAGES,
     )
+
+
+# The kernels below split ``lm_head_forward`` for an engine that needs the full logits to
+# sample from anyway: ``lse`` comes from those logits before the target is known, and the
+# target's logit from a second, tiny GEMM after sampling. ``tl.sum`` follows the register
+# layout, so the row statistics add the exponentials explicitly in the order of the
+# [128, 128] tile of ``_lm_head_stats_kernel``, read from the kernel Triton 3.8 compiles.
+SPLIT_HEAD_TRITON = "3.8."
+LSE_BLOCK_M = 32
+LSE_NUM_WARPS = 8
+
+
+@triton.jit
+def _sum_columns(x, BM: tl.constexpr):
+    """``tl.sum(x, 1)`` of a [BM, 128] tile in the order of the compiled [128, 128] tile.
+
+    A thread there holds 64 consecutive columns: adjacent-pair trees over the even and over
+    the odd columns, then even + odd, then the two halves of the tile.
+    """
+    y = tl.permute(tl.reshape(x, [BM, 2, 32, 2]), (0, 1, 3, 2))
+    y = tree_sum_rows(tl.reshape(y, [BM * 4, 32]), BM * 4, 32)  # [row, half, parity]
+    return tree_sum_rows(tl.reshape(y, [BM, 4]), BM, 4)
+
+
+@triton.jit(do_not_specialize=["T"])
+def _lm_head_row_stats_kernel(
+    RAW, CAPPED, MAX, SUM, T, real_vocab, vocab, tile_width, stride_raw, stride_out, cap, inv_cap,
+    NT: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
+):  # fmt: skip
+    """Softcap the raw FP32 logits into ``CAPPED`` (``-inf`` past the valid vocabulary) and
+    keep the per-tile ``(max, sumexp)`` of ``_lm_head_stats_kernel``."""
+    tile = tl.program_id(1)
+    rows = tl.program_id(0) * BM + tl.arange(0, BM)
+    row_mask = rows < T
+    r64 = rows.to(tl.int64)[:, None]
+    col_begin = tile * tile_width
+    tile_end = tl.minimum(col_begin + tile_width, vocab)
+    col_end = tl.minimum(tile_end, real_vocab)
+    m = tl.full((BM,), float("-inf"), dtype=tl.float32)
+    s = tl.zeros((BM,), dtype=tl.float32)
+    for n0 in range(col_begin, tile_end, BN):
+        cols = n0 + tl.arange(0, BN)
+        col_mask = cols < col_end
+        raw = tl.load(
+            RAW + r64 * stride_raw + cols[None, :],
+            mask=row_mask[:, None] & col_mask[None, :],
+            other=0.0,
+        )
+        capped = tl.where(col_mask[None, :], _softcap(raw, cap, inv_cap), float("-inf"))
+        tl.store(
+            CAPPED + r64 * stride_out + cols[None, :],
+            capped,
+            mask=row_mask[:, None] & (cols < tile_end)[None, :],
+        )
+        if n0 < col_end:  # the sub-tiles _lm_head_stats_kernel visits
+            new_m = tl.maximum(m, tl.max(capped, axis=1))
+            safe_m = tl.where(new_m == float("-inf"), 0.0, new_m)
+            s = s * tl.exp(m - safe_m) + _sum_columns(tl.exp(capped - safe_m[:, None]), BM)
+            m = new_m
+    out = rows.to(tl.int64) * NT + tile
+    tl.store(MAX + out, m, mask=row_mask)
+    tl.store(SUM + out, s, mask=row_mask)
+
+
+@triton.jit(do_not_specialize=["T"])
+def _lm_head_lse_kernel(MAX, SUM, LSE, T, NT: tl.constexpr, BR: tl.constexpr):
+    """The ``lse`` of ``_lm_head_merge_kernel``: the same fold over the tiles, in tile order."""
+    rows = tl.program_id(0) * BR + tl.arange(0, BR)
+    row_mask = rows < T
+    base = rows.to(tl.int64) * NT
+    big = tl.full((BR,), float("-inf"), dtype=tl.float32)
+    for j in tl.static_range(NT):
+        big = tl.maximum(big, tl.load(MAX + base + j, mask=row_mask, other=float("-inf")))
+    safe = tl.where(big == float("-inf"), 0.0, big)
+    total = tl.zeros((BR,), dtype=tl.float32)
+    for j in tl.static_range(NT):
+        mj = tl.load(MAX + base + j, mask=row_mask, other=float("-inf"))
+        sj = tl.load(SUM + base + j, mask=row_mask, other=0.0)
+        total = total + sj * tl.exp(mj - safe)
+    tl.store(LSE + rows, big + tl.log(total), mask=row_mask)
+
+
+@triton.jit(do_not_specialize=["T"])
+def _lm_head_target_kernel(
+    RAW, LSE, TGT, OUT, T, stride_raw, cap, inv_cap, ignore_index: tl.constexpr, BR: tl.constexpr
+):  # fmt: skip
+    """``softcap(RAW[t, t]) - LSE[t]``, 0 for an ignored target."""
+    rows = tl.program_id(0) * BR + tl.arange(0, BR)
+    row_mask = rows < T
+    raw = tl.load(RAW + rows.to(tl.int64) * (stride_raw + 1), mask=row_mask, other=0.0)
+    lse = tl.load(LSE + rows, mask=row_mask, other=0.0)
+    target = tl.load(TGT + rows, mask=row_mask, other=ignore_index)
+    logp = _softcap(raw, cap, inv_cap) - lse
+    tl.store(OUT + rows, tl.where(target == ignore_index, 0.0, logp), mask=row_mask)
+
+
+def lm_head_logits_lse(
+    raw: torch.Tensor, vocab: int, real_vocab: int, cap: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``(softcapped logits [T, vocab], lse [T])`` of raw FP32 logits ``[T, real_vocab]``.
+
+    Columns at or past ``real_vocab`` are ``-inf``. ``lse`` has the bits of
+    :func:`lm_head_forward` for the same hidden rows and a ``[vocab, H]`` table.
+    """
+    require_cuda(raw)
+    tokens = raw.shape[0]
+    logits = torch.empty((tokens, vocab), device=raw.device, dtype=torch.float32)
+    lse = torch.empty(tokens, device=raw.device, dtype=torch.float32)
+    if tokens == 0:
+        return logits, lse
+    stats = torch.empty((2, tokens, NUM_TILES), device=raw.device, dtype=torch.float32)
+    _lm_head_row_stats_kernel[(triton.cdiv(tokens, LSE_BLOCK_M), NUM_TILES)](
+        raw, logits, stats[0], stats[1], tokens, real_vocab, vocab, tile_width(vocab),
+        raw.stride(0), logits.stride(0), cap, _inv(cap),
+        NT=NUM_TILES, BM=LSE_BLOCK_M, BN=BLOCK_N, num_warps=LSE_NUM_WARPS,
+    )  # fmt: skip
+    _lm_head_lse_kernel[(triton.cdiv(tokens, 32),)](
+        stats[0], stats[1], lse, tokens, NT=NUM_TILES, BR=32, num_warps=4
+    )
+    return logits, lse
+
+
+def lm_head_target_logprob(
+    raw: torch.Tensor, lse: torch.Tensor, targets: torch.Tensor, cap: float, ignore_index: int
+) -> torch.Tensor:
+    """``logp [T]`` from ``lse`` and the square ``raw[i, j] = hidden[i] @ W[targets[j]]``."""
+    require_cuda(raw, lse, targets)
+    out = torch.empty_like(lse)
+    if out.numel():
+        _lm_head_target_kernel[(triton.cdiv(out.numel(), 64),)](
+            raw, lse, targets, out, out.numel(), raw.stride(0), cap, _inv(cap),
+            ignore_index=ignore_index, BR=64, num_warps=4,
+        )  # fmt: skip
+    return out
 
 
 def tile_width(vocab_rows: int) -> int:

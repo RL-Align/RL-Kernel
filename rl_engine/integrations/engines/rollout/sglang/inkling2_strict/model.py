@@ -229,7 +229,13 @@ class Inkling2LoopForConditionalGeneration(_NativeInkling2Loop):
         from .logprob import StrictHead
 
         strict = self.rlk_strict
-        return StrictHead(strict.logits, strict.selected_logprob, strict.weights.unembed.shape[0])
+        return StrictHead(
+            strict.logits,
+            strict.selected_logprob,
+            *strict.weights.unembed.shape,
+            strict.sampling_logits,
+            strict.sampled_logprob,
+        )
 
     # ------------------------------------------------------------------ forward
     def forward(self, input_ids, positions, forward_batch, input_embeds=None, **kwargs):

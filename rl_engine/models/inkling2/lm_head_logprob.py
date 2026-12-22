@@ -292,3 +292,58 @@ def lm_head_logprob_tc(
     if return_entropy:
         out.append(entropy)
     return tuple(out)
+
+
+def split_head_supported(device: torch.device) -> bool:
+    """Whether :func:`lm_head_logits_lse_tc` gives the bits of :func:`lm_head_logprob_tc`.
+
+    SM100, where the GEMM tile does not change bits, and the Triton release whose sum order
+    the kernel repeats.
+    """
+    if device.type != "cuda" or torch.version.hip is not None:
+        return False
+    import triton
+
+    from rl_engine.backends.shared.triton.inkling2_ws1.lm_head_tc import SPLIT_HEAD_TRITON
+
+    sm100 = torch.cuda.get_device_capability(device)[0] == 10
+    return sm100 and triton.__version__.startswith(SPLIT_HEAD_TRITON)
+
+
+@torch.no_grad()
+def lm_head_logits_lse_tc(
+    hidden: torch.Tensor, weight: torch.Tensor, *, valid_vocab_size: int = VALID_VOCAB_SIZE
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Sampling logits ``[T, V]`` and the ``lse [T]`` of :func:`lm_head_logprob_tc`, one GEMM.
+
+    For an engine: it samples from the logits, then :func:`lm_head_logprob_from_lse_tc`
+    gives the selected logprob without a second pass over the vocabulary. The logits are
+    softcapped FP32, ``-inf`` at or past ``valid_vocab_size``. No gradient.
+    """
+    from rl_engine.backends.shared.triton.inkling2_ws1.lm_head_tc import lm_head_logits_lse
+    from rl_engine.models.inkling2.dense_linear import fast_linear
+
+    if not split_head_supported(hidden.device):
+        raise RuntimeError("the split LM head needs SM100 and its Triton release")
+    raw = fast_linear(hidden, weight[:valid_vocab_size], torch.float32)
+    return lm_head_logits_lse(raw, weight.shape[0], valid_vocab_size, LOGIT_SOFTCAP)
+
+
+@torch.no_grad()
+def lm_head_logprob_from_lse_tc(
+    hidden: torch.Tensor, weight: torch.Tensor, targets: torch.Tensor, lse: torch.Tensor
+) -> torch.Tensor:
+    """:func:`lm_head_logprob_tc` of ``targets`` given its ``lse``, bit for bit (no gradient).
+
+    Only the targets' rows of ``weight`` are read. Targets must be valid ids or -100.
+    """
+    from rl_engine.backends.shared.triton.inkling2_ws1.lm_head_tc import lm_head_target_logprob
+    from rl_engine.models.inkling2.dense_linear import fast_linear
+
+    if targets.shape != hidden.shape[:1] or lse.shape != targets.shape:
+        raise ValueError("one target and one lse per hidden row")
+    if not targets.numel():
+        return lse.clone()
+    rows = weight.index_select(0, targets.clamp(min=0))
+    raw = fast_linear(hidden, rows, torch.float32)
+    return lm_head_target_logprob(raw, lse, targets, LOGIT_SOFTCAP, IGNORE_INDEX)
