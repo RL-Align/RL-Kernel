@@ -158,7 +158,9 @@ class IntegrationPlan:
                 )
             resolved_cache = cache
         else:
-            resolved_cache = SelectionCache(strict_buckets=bool(strict_buckets))
+            resolved_cache = SelectionCache(
+                strict_buckets=True if strict_buckets is None else strict_buckets
+            )
         return ExecutionPlanBinder(
             selector=selector,
             cache=resolved_cache,

@@ -148,6 +148,18 @@ def _kf(
     )
 
 
+def _b(
+    bucket_id: str = "b128",
+    shape: tuple[int, ...] = (128, 4096),
+    op: str | None = "det_gemm",
+) -> ShapeBucketSpec:
+    return ShapeBucketSpec(bucket_id, shape, validated=True, operator=op)
+
+
+def _strict_cache(*buckets: ShapeBucketSpec, max_entries: int = 1024) -> SelectionCache:
+    return SelectionCache(max_entries=max_entries, validated_buckets=buckets or (_b(),))
+
+
 def test_end_to_end_selector_modes_budget_and_integration_plan():
     wl = _wl(phase=ExecutionPhase.TRAIN)
     d_base, d_fast, d_oom = (
@@ -223,7 +235,9 @@ def test_end_to_end_selector_modes_budget_and_integration_plan():
 
     native_desc = _desc("native_prod", extra_props={"implementation_family": "production"})
     strict_binder = plan.create_execution_binder(
-        OperatorSelector(SemanticOperatorCatalog([native_desc])), enforce_integration_plan=True
+        OperatorSelector(SemanticOperatorCatalog([native_desc])),
+        cache=_strict_cache(),
+        enforce_integration_plan=True,
     )
     with pytest.raises(PlanBindingError, match="requires 'rl_kernel'"):
         _bind(
@@ -234,7 +248,10 @@ def test_end_to_end_selector_modes_budget_and_integration_plan():
 
 def test_bound_execution_fail_closed_mismatch_and_catalog_instantiation():
     wl, pol = _wl(), SelectionPolicy(ExecutionPhase.PREFILL)
-    binder = ExecutionPlanBinder(OperatorSelector(SemanticOperatorCatalog([_desc("ascend_fast")])))
+    binder = ExecutionPlanBinder(
+        OperatorSelector(SemanticOperatorCatalog([_desc("ascend_fast")])),
+        cache=_strict_cache(),
+    )
     key = _kf(wl, "b128", pol)
 
     fallback = binder.bind_site(
@@ -291,7 +308,10 @@ def test_bound_execution_fail_closed_mismatch_and_catalog_instantiation():
     logp_pol = SelectionPolicy(ExecutionPhase.PREFILL)
     logp_key = _kf(logp_wl, "b2x3", logp_pol, "logp_v1")
     logp_reqs = _reqs("cpu", "float32", {"world_size": 1}, "contract.logp.v1")
-    logp_binder = ExecutionPlanBinder(OperatorSelector(SemanticOperatorCatalog([logp_desc])))
+    logp_binder = ExecutionPlanBinder(
+        OperatorSelector(SemanticOperatorCatalog([logp_desc])),
+        cache=_strict_cache(_b("b2x3", tuple(logits.shape), op="selected_logprob")),
+    )
 
     unobserved_logp = logp_binder.bind_site(
         site_id="head.logprob.unobserved", cache_key=logp_key,
@@ -346,7 +366,9 @@ def test_bound_execution_fail_closed_mismatch_and_catalog_instantiation():
         ("default.static_class_attr", _StaticAttrWrapper, 1),
     ):
         w_cat = SemanticOperatorCatalog([_desc("selected_backend", factory=wrapper_cls)])
-        bound_w = ExecutionPlanBinder(OperatorSelector(w_cat)).bind_site(
+        bound_w = ExecutionPlanBinder(
+            OperatorSelector(w_cat), cache=_strict_cache()
+        ).bind_site(
             site_id=site_name, cache_key=key, workload=wl, requirements=_reqs(), policy=pol
         )
         if expect_calls == 2:
@@ -373,6 +395,10 @@ def test_dense_moe_speculative_and_bucketed_plan_binding():
     ])
     binder = ExecutionPlanBinder(
         OperatorSelector(SemanticOperatorCatalog(descs)),
+        cache=_strict_cache(
+            ShapeBucketSpec("b128", (128, 4096), validated=True),
+            ShapeBucketSpec("draft4", (8, 4, 4096), validated=True, operator="speculative_verify"),
+        ),
         integration_plan=IntegrationPlan.from_case_ids(attention="R/R", ffn="R/R", logp="R/R"),
     )
 
@@ -442,8 +468,9 @@ def test_dense_moe_speculative_and_bucketed_plan_binding():
 def test_multithreaded_binder_safety():
     pol = SelectionPolicy(ExecutionPhase.PREFILL)
     shapes = tuple((16 * (i + 1), 4096) for i in range(12))
+    buckets = tuple(_b(f"b{i}", shapes[i]) for i in range(len(shapes)))
     catalog = SemanticOperatorCatalog([_desc("ascend_ok", shapes=shapes)])
-    conc_cache = SelectionCache(max_entries=6)
+    conc_cache = SelectionCache(max_entries=6, validated_buckets=buckets)
     conc_binder = ExecutionPlanBinder(OperatorSelector(catalog), cache=conc_cache)
     barrier = threading.Barrier(8)
 
@@ -468,8 +495,10 @@ def test_multithreaded_binder_safety():
     with ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(_worker, range(8)))
     assert all(all(flags) for flags in results)
-    assert len(conc_cache) <= 6
+    assert len(conc_cache) == 6
     stats = conc_cache.stats()
+    assert stats["entries"] == 6
+    assert stats["evictions"] > 0
     assert stats["hits"] + stats["misses"] == 8 * 25
     assert len(conc_binder.execution_records()) == 8 * 25
 
@@ -481,7 +510,7 @@ def test_r2_freshness_conflicts_and_atomic_buckets():
 
     def _bind_fac(cls: Any, sid: str = "s"):
         cat = SemanticOperatorCatalog([_desc("selected_backend", factory=cls)])
-        return ExecutionPlanBinder(OperatorSelector(cat)).bind_site(
+        return ExecutionPlanBinder(OperatorSelector(cat), cache=_strict_cache()).bind_site(
             site_id=sid, cache_key=key, workload=wl, requirements=reqs, policy=pol
         )
 
@@ -575,7 +604,9 @@ def test_r2_freshness_conflicts_and_atomic_buckets():
 
     # R2-4: failed bind_buckets preserves existing live bindings atomically.
     cat = SemanticOperatorCatalog([_desc("selected_backend"), _desc("old_backend")])
-    abinder = ExecutionPlanBinder(OperatorSelector(cat))
+    abinder = ExecutionPlanBinder(
+        OperatorSelector(cat), cache=_strict_cache(_b("a-good", (128, 4096)))
+    )
     old = abinder.bind_site(
         site_id="site", cache_key=_kf(wl, "a-good", pol), workload=wl, requirements=reqs,
         policy=pol, candidate_backends=("old_backend",),
@@ -618,7 +649,7 @@ def test_r3_r4_shared_instance_lock_dual_result_custom_executor_and_verifier():
 
     singleton = _Singleton()
     s_cat = SemanticOperatorCatalog([_desc("selected_backend", factory=lambda: singleton)])
-    sbinder = ExecutionPlanBinder(OperatorSelector(s_cat))
+    sbinder = ExecutionPlanBinder(OperatorSelector(s_cat), cache=_strict_cache())
     ba, bb = _bind(sbinder, "sa"), _bind(sbinder, "sb")
     assert ba.executor._instance is bb.executor._instance and ba.executor._lock is bb.executor._lock
     b2 = threading.Barrier(2)
@@ -645,7 +676,7 @@ def test_r3_r4_shared_instance_lock_dual_result_custom_executor_and_verifier():
             self.output, self.executed_implementation = "val", attr_impl
 
     sel = OperatorSelector(SemanticOperatorCatalog([_desc("selected_backend")]))
-    dbinder = ExecutionPlanBinder(sel)
+    dbinder = ExecutionPlanBinder(sel, cache=_strict_cache())
     ok_res = _bind(
         dbinder, "dual.ok", executor=lambda _: _DualResult("selected_backend", "selected_backend")
     ).execute("x")
@@ -695,7 +726,7 @@ def test_r3_r4_shared_instance_lock_dual_result_custom_executor_and_verifier():
         def reset_execution_observation(self) -> None:
             raise RuntimeError("reset failed")
 
-    cbinder = ExecutionPlanBinder(sel)
+    cbinder = ExecutionPlanBinder(sel, cache=_strict_cache())
     for use_fac in (False, True):
         kw = {"executor_factory": lambda _: _FreshExec()} if use_fac else {"executor": _FreshExec()}
         fb = _bind(cbinder, f"cm.fresh.{use_fac}", **kw)
@@ -749,7 +780,9 @@ def test_r3_r4_shared_instance_lock_dual_result_custom_executor_and_verifier():
                 kw["executor"] = _i
             elif _p == "executor_factory":
                 kw["executor_factory"] = lambda _: _i
-            return _bind(ExecutionPlanBinder(OperatorSelector(cat)), sid, **kw)
+            return _bind(
+                ExecutionPlanBinder(OperatorSelector(cat), cache=_strict_cache()), sid, **kw
+            )
 
         def _vrun(item: tuple[Any, str], _b: threading.Barrier = b3) -> None:
             handle, mode = item
@@ -793,6 +826,7 @@ def test_ocr_binding_regressions_integration_provenance_and_strict_cache():
         desc = _desc("cand_op", contract="contract.v1", extra_props=extra_props)
         binder = plan.create_execution_binder(
             OperatorSelector(SemanticOperatorCatalog([desc])),
+            cache=_strict_cache(),
             enforce_integration_plan=True,
         )
         with pytest.raises(PlanBindingError, match=err_match):
@@ -809,6 +843,7 @@ def test_ocr_binding_regressions_integration_provenance_and_strict_cache():
         desc = _desc("cand_ok", contract="contract.v1", extra_props=extra_props)
         binder = plan.create_execution_binder(
             OperatorSelector(SemanticOperatorCatalog([desc])),
+            cache=_strict_cache(),
             enforce_integration_plan=True,
         )
         bound = binder.bind_site(
@@ -817,16 +852,25 @@ def test_ocr_binding_regressions_integration_provenance_and_strict_cache():
         )
         assert bound.integration_implementation == exp_impl
 
-    # OCR-4 (Medium): create_execution_binder rejects conflicting strict_buckets vs supplied cache.
+    # Default ExecutionPlanBinder and create_execution_binder enforce strict_buckets=True.
     sel = OperatorSelector(SemanticOperatorCatalog([_desc("ascend_v1", contract="contract.v1")]))
-    with pytest.raises(ValueError, match="strict_buckets=True conflicts"):
-        rl_plan.create_execution_binder(
-            sel, cache=SelectionCache(strict_buckets=False), strict_buckets=True
-        )
-    with pytest.raises(ValueError, match="strict_buckets=False conflicts"):
-        rl_plan.create_execution_binder(
-            sel, cache=SelectionCache(strict_buckets=True), strict_buckets=False
-        )
+    default_binder = ExecutionPlanBinder(sel)
+    default_plan_binder = rl_plan.create_execution_binder(sel)
+    assert default_binder.cache.strict_buckets is True
+    assert default_plan_binder.cache.strict_buckets is True
+    for b in (default_binder, default_plan_binder):
+        with pytest.raises(UnsupportedBucketError, match="not registered"):
+            b.bind_site(
+                site_id="unreg", cache_key=key, workload=wl, requirements=reqs, policy=pol,
+                executor=lambda x: ExecutionObservation(x, "ascend_v1"),
+            )
+
+    # OCR-4 (Medium): create_execution_binder & ExecutionPlanBinder reject strict_buckets conflicts.
+    for make in (rl_plan.create_execution_binder, ExecutionPlanBinder):
+        with pytest.raises(ValueError, match="strict_buckets=True conflicts"):
+            make(sel, cache=SelectionCache(strict_buckets=False), strict_buckets=True)
+        with pytest.raises(ValueError, match="strict_buckets=False conflicts"):
+            make(sel, cache=SelectionCache(strict_buckets=True), strict_buckets=False)
     strict_supplied = SelectionCache(strict_buckets=True)
     assert rl_plan.create_execution_binder(sel, cache=strict_supplied).cache is strict_supplied
     assert (

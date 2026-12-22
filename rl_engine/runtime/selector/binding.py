@@ -642,18 +642,35 @@ class ExecutionPlanBinder:
         selector: OperatorSelector,
         *,
         cache: SelectionCache | None = None,
+        strict_buckets: bool | None = None,
         integration_plan: IntegrationPlan | None = None,
         enforce_integration_plan: bool = False,
         max_execution_records: int = 2048,
     ) -> None:
         if not isinstance(selector, OperatorSelector):
             raise TypeError("selector must be an OperatorSelector")
-        if cache is not None and not isinstance(cache, SelectionCache):
-            raise TypeError("cache must be a SelectionCache or None")
+        if strict_buckets is not None and not isinstance(strict_buckets, bool):
+            raise ValueError("strict_buckets must be a boolean or None")
+        if cache is not None:
+            if not isinstance(cache, SelectionCache):
+                raise TypeError("cache must be a SelectionCache or None")
+            if strict_buckets is True and not cache.strict_buckets:
+                raise ValueError(
+                    "strict_buckets=True conflicts with the supplied non-strict cache"
+                )
+            if strict_buckets is False and cache.strict_buckets:
+                raise ValueError(
+                    "strict_buckets=False conflicts with the supplied strict cache"
+                )
+            resolved_cache = cache
+        else:
+            resolved_cache = SelectionCache(
+                strict_buckets=True if strict_buckets is None else strict_buckets
+            )
         if integration_plan is not None and not isinstance(integration_plan, IntegrationPlan):
             raise TypeError("integration_plan must be an IntegrationPlan or None")
         self.selector = selector
-        self.cache = cache if cache is not None else SelectionCache()
+        self.cache = resolved_cache
         self.integration_plan = integration_plan
         self.enforce_integration_plan = enforce_integration_plan
         self._lock = threading.RLock()
@@ -695,7 +712,7 @@ class ExecutionPlanBinder:
         factory_kwargs: Mapping[str, Any] | None = None,
         validated_buckets: Sequence[ShapeBucketSpec] | None = None,
         integration_module: str | None = None,
-        verify_key_consistency: bool = True,
+        capabilities: Any = None,
     ) -> BoundOperatorCall:
         norm_site = _require_nonempty_str(site_id, "site_id")
         if executor is not None and executor_factory is not None:
@@ -710,7 +727,7 @@ class ExecutionPlanBinder:
             candidate_backends=candidate_backends,
             site_id=norm_site,
             validated_buckets=validated_buckets,
-            verify_key_consistency=verify_key_consistency,
+            capabilities=capabilities,
         )
         decision = lookup.decision
         resolved_module, resolved_impl = _resolve_integration_route(
@@ -760,7 +777,7 @@ class ExecutionPlanBinder:
         factory_kwargs: Mapping[str, Any] | None = None,
         validated_buckets: Sequence[ShapeBucketSpec] | None = None,
         integration_module: str | None = None,
-        verify_key_consistency: bool = True,
+        capabilities: Any = None,
     ) -> BoundOperatorCall:
         """Resolve, cache, and bind one operator call site to an immutable BoundOperatorCall."""
         bound = self._build_bound_call(
@@ -776,7 +793,7 @@ class ExecutionPlanBinder:
             factory_kwargs=factory_kwargs,
             validated_buckets=validated_buckets,
             integration_module=integration_module,
-            verify_key_consistency=verify_key_consistency,
+            capabilities=capabilities,
         )
         with self._lock:
             self._bindings[(bound.site_id, bound.cache_key.bucket_id)] = bound
@@ -798,6 +815,7 @@ class ExecutionPlanBinder:
         verifier: Callable[[Any], str | None] | None = None,
         factory_kwargs: Mapping[str, Any] | None = None,
         integration_module: str | None = None,
+        capabilities: Any = None,
     ) -> dict[str, BoundOperatorCall]:
         """Validate every declared bucket shape individually and atomically bind the site."""
         norm_site = _require_nonempty_str(site_id, "site_id")
@@ -834,6 +852,7 @@ class ExecutionPlanBinder:
                 factory_kwargs=factory_kwargs,
                 validated_buckets=bucket_list,
                 integration_module=integration_module,
+                capabilities=capabilities,
             )
         with self._lock:
             for bid, bound in staged.items():
