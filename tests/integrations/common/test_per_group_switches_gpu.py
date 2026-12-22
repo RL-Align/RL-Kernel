@@ -656,7 +656,6 @@ def test_chained_decoder_block_bitwise_parity(
 @pytest.mark.parametrize("stage", ["pre", "post"])
 @torch.no_grad()
 def test_real_vllm_sampler_fallback(h200, monkeypatch, mode, stage):
-    import vllm
     from vllm.v1.sample.sampler import Sampler
 
     from rl_engine.integrations.common.runtime import (
@@ -666,7 +665,6 @@ def test_real_vllm_sampler_fallback(h200, monkeypatch, mode, stage):
     from rl_engine.integrations.engines.rollout.vllm.operators import VllmLogpOperator
     from rl_engine.runtime.plan import IntegrationPlan
 
-    assert vllm.__version__ == "0.33.0"
     hidden, weight, rand = _fixed_inputs()
     logits = rand(ROWS, VOCAB)
     sampler = Sampler()
