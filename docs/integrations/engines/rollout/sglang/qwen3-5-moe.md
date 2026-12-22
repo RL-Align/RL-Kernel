@@ -164,7 +164,14 @@ the operators are importable.
    lm_head shards.
 
 SGLang's own sampler logprob is recorded next to it for comparison only. The capture never
-changes what SGLang samples.
+changes what SGLang samples or returns: the engine's caller still receives SGLang's logprob. The
+report therefore lists `target_logprob` as `bound` but `"served": false`.
+
+The rows go to the readback directory only, so without one the capture is off (`strict` refuses
+to start). If the capture fails in an `observe` run at TP 1, it stops, the report's
+`capture_error` says why, and SGLang keeps serving; the evidence tool does not pass such a run. In
+the other modes, and at TP > 1 where the capture merges over the TP group, the error stops the
+worker.
 
 ## Modes
 
@@ -220,15 +227,15 @@ Each rank writes `<readback dir>/sglang/rank<r>.json` with the following fields:
 - `families`, `sites`, `readback`;
 - `engine_config`: the attention, GDN and MoE backend classes SGLang selected;
 - `sglang`: version, source root, per-file SHA-256 and digest;
-- `target_logprob`.
+- `target_logprob`, and `capture_error` when an observed run's capture stopped.
 
 The captured rows go to `rank<r>-target-logprobs.jsonl`.
 
 ## Interface with Task 44 (miles orchestrator)
 
-Task 44 (#698 merged; #714/#715 open) installs the plan through miles' `custom_megatron_init_path`
-for Megatron. It does not reach SGLang engine processes and defines no `sglang` framework name;
-its PR bodies leave that to Task 46. The SGLang side is therefore defined here:
+Task 44 (#698 and #715, merged) installs the plan through miles' `custom_megatron_init_path` for
+Megatron. It does not reach SGLang engine processes and leaves that to Task 46. The SGLang side
+is therefore defined here:
 
 - **Configuration.** `SGLangRolloutConfig(mode, readback_dir, capture_logprobs, shadow,
   allow_untested, modules)` is passed as environment variables (`to_environment()` /
@@ -245,17 +252,25 @@ its PR bodies leave that to Task 46. The SGLang side is therefore defined here:
   | --- | --- | --- |
   | integration disabled | none (`None`) | nothing; no hook, no files |
   | every module production (`P/P`, `R/P`) | `observe` | the target-logprob capture only |
-  | some modules RL-Kernel (`P/R`, `R/R`) | `partial` | those modules' families |
-  | every module RL-Kernel | `partial`, or `strict` with `strict=True` | every family |
+  | some modules RL-Kernel (`P/R`, `R/R`) | `partial` | those modules' families that have an operator |
+  | every module RL-Kernel | `partial`, or `strict` with `strict=True` | the same, for every module |
+  | an RL-Kernel module without any operator | **refused** | – |
+
+  The last row keeps a run from being labelled `P/R` while SGLang's numerics serve it, as the
+  Megatron side refuses a selection it has no class for. Today only `attention` can be selected
+  (RoPE, and GDN where its operators are importable). `ffn` waits on its operator tasks and `logp`
+  on Task 17: the target-logprob capture alone does not count, because it is not what the engine
+  returns. `from_miles_config` raises before any engine starts, and each engine checks its own
+  bindings again at install.
 
   The modules' families (`MODULE_FAMILIES`) are `attention` → RoPE, QK norm, full attention,
   attention gate and the GDN families; `ffn` → router, experts, shared expert and MoE combine;
-  `logp` → lm_head and the target logprob. A family of an unselected module stays SGLang's and is
+  `logp` → lm_head and the target logprob. Families of an unselected module stay SGLang's and are
   reported `native by plan`. Embedding, residual norm, projection and the TP reduction belong to
   no module and are bound only when every module is. `strict` with any module left production is
-  refused. The capture changes no numerics, so it runs in every mode. The readback directory
-  follows the miles config, including an explicit disable. Task 44's `FrameworkName` still has
-  no `"sglang"`; nothing in miles sets these variables on the engine actors yet.
+  refused. The readback directory follows the miles config, including an explicit disable. The
+  shared `FrameworkName` still has no `"sglang"`, and nothing in miles sets these variables on the
+  engine actors yet.
 - **Readback location.** Readbacks go to the `sglang/` subdirectory so they do not collide with
   Task 44's `<framework>-<target>-<pid>.json` audit records.
 

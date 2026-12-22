@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import atexit
 import json
+import logging
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -39,6 +40,8 @@ import torch
 
 from rl_engine.integrations.engines.rollout.sglang import qwen3_5_moe as adapter
 from rl_engine.integrations.engines.rollout.sglang.logprob_capture import TargetLogprobCapture
+
+logger = logging.getLogger(__name__)
 
 PLUGIN_NAME = "rl_kernel_qwen3_5_moe"
 MODE_ENV = "RL_KERNEL_SGLANG_ROLLOUT"
@@ -148,10 +151,13 @@ class SGLangRolloutConfig:
         * every module production on the rollout side (``P/P``, ``R/P``): ``observe``, the
           independent target-logprob capture only, SGLang's numerics unchanged;
         * some modules RL-Kernel on the rollout side (``P/R``, ``R/R``): ``partial`` with only
-          those modules bound;
+          those modules' families bound;
         * every module RL-Kernel on the rollout side: ``partial``, or ``strict`` when ``strict``.
 
-        ``strict`` with a plan that keeps any module production on the rollout side is refused.
+        A module RL-Kernel on the rollout side is refused here, before any engine starts, while
+        the adapter has no operator that would change what SGLang serves for it
+        (``adapter.unserved_modules``): today ``ffn`` and ``logp``. ``strict`` with a plan that
+        keeps any module production on the rollout side is refused too.
         The readback directory follows the miles config, so an explicitly disabled readback stays
         disabled here.
         """
@@ -165,19 +171,19 @@ class SGLangRolloutConfig:
             for module in adapter.MODULE_FAMILIES
         }
         selected = tuple(m for m, impl in rollout.items() if impl is Implementation.RL_KERNEL)
-        everything = len(selected) == len(adapter.MODULE_FAMILIES)
-        if strict and not everything:
+        if strict and len(selected) < len(adapter.MODULE_FAMILIES):
             native = sorted(set(adapter.MODULE_FAMILIES) - set(selected))
             raise ValueError(
                 f"strict rollout needs every module RL-Kernel on the rollout side; production: "
                 f"{native}"
             )
-        if not selected:
-            mode, modules = "observe", None
-        elif everything:
-            mode, modules = ("strict" if strict else "partial"), None
-        else:
-            mode, modules = "partial", selected
+        unserved = adapter.unserved_modules(selected, adapter.BOUND_FAMILIES)
+        if unserved:
+            raise ValueError(
+                f"miles plan, rollout side: {adapter.unserved_message(unserved)}; keep the "
+                "module(s) production on the rollout side (P/P or R/P)"
+            )
+        mode = "observe" if not selected else "strict" if strict else "partial"
         readback = None if config.readback_disabled else config.readback_dir
         return cls(
             mode=mode,
@@ -185,7 +191,7 @@ class SGLangRolloutConfig:
             capture_logprobs=capture_logprobs,
             shadow=shadow,
             allow_untested=allow_untested,
-            modules=modules,
+            modules=selected or None,
         )
 
 
@@ -266,7 +272,14 @@ def _capture(model: Any, tp: int, directory: Path | None) -> TargetLogprobCaptur
 
 
 def install_in_model_runner(model_runner: Any, config: SGLangRolloutConfig | None = None):
-    """Install the adapter on one TP worker's model; refusals stop the worker."""
+    """Install the adapter on one TP worker's model; refusals stop the worker.
+
+    The capture needs a readback directory: its rows go nowhere else. After a successful install
+    an ``observe`` run never stops SGLang for a report that cannot be written, nor, at TP 1, for a
+    capture error; the capture is dropped and the error reported. At TP > 1 a capture error still
+    stops the worker, because the capture merges over the TP group and a rank that dropped out
+    would hang the others.
+    """
 
     config = config or SGLangRolloutConfig.from_environment()
     if config is None:
@@ -278,8 +291,16 @@ def install_in_model_runner(model_runner: Any, config: SGLangRolloutConfig | Non
     if directory is not None:
         directory.mkdir(parents=True, exist_ok=True)
     engine = _engine_config(model_runner)
+    observing = config.mode == "observe"
     try:
-        capture = _capture(model, tp, directory) if config.capture_logprobs else None
+        capture = None
+        if config.capture_logprobs and directory is not None:
+            capture = _capture(model, tp, directory)
+        elif config.capture_logprobs and config.mode == "strict":
+            raise RuntimeError(
+                "Qwen3.6 SGLang rollout: strict needs a readback directory for the target-logprob "
+                f"capture ({READBACK_ENV})"
+            )
         handle = adapter.install_qwen3_5_moe_sglang(
             model,
             mode=config.mode,
@@ -312,17 +333,36 @@ def install_in_model_runner(model_runner: Any, config: SGLangRolloutConfig | Non
         if report_path is not None:
             report_path.write_text(json.dumps(handle.report(), indent=2) + "\n")
 
+    def write_or_warn() -> None:
+        try:
+            write()
+        except OSError as error:
+            logger.warning("Qwen3.6 SGLang rollout: report not written: %s", error)
+
     def on_forward() -> None:
         if handle.forwards <= 256 or handle.forwards % 64 == 0:
-            write()
+            (write_or_warn if observing else write)()
 
+    def capturing(hook, *args) -> None:
+        if handle.capture_error is not None:
+            return
+        try:
+            hook(*args)
+        except Exception as error:
+            if not observing or tp > 1:
+                raise
+            handle.capture_error = f"{type(error).__name__}: {error}"
+            logger.warning("target-logprob capture stopped: %s", handle.capture_error)
+
+    if config.capture_logprobs and capture is None:
+        handle.overrides.append("target-logprob capture: off (no readback directory for its rows)")
     if capture is not None:
         backbone = model.model
         backbone_forward = backbone.forward
 
         def captured_backbone(*args, **kwargs):
             out = backbone_forward(*args, **kwargs)
-            capture.on_hidden(out)
+            capturing(capture.on_hidden, out)
             return out
 
         handle._set(backbone, "forward", captured_backbone)
@@ -330,7 +370,7 @@ def install_in_model_runner(model_runner: Any, config: SGLangRolloutConfig | Non
 
         def captured_sample(logits_output, forward_batch, *args, **kwargs):
             next_ids = sample(logits_output, forward_batch, *args, **kwargs)
-            capture.on_sample(forward_batch, next_ids, logits_output)
+            capturing(capture.on_sample, forward_batch, next_ids, logits_output)
             return next_ids
 
         handle._set(model_runner, "sample", captured_sample)
@@ -338,5 +378,5 @@ def install_in_model_runner(model_runner: Any, config: SGLangRolloutConfig | Non
     adapter.guard_model_forward(handle, model, on_forward=on_forward)
     handle._set(model_runner, HANDLE, handle)
     write()
-    atexit.register(write)
+    atexit.register(write_or_warn)
     return handle

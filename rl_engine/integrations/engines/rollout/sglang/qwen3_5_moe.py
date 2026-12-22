@@ -166,6 +166,9 @@ MODULE_FAMILIES: dict[str, tuple[str, ...]] = {
     "ffn": ("router", "experts", "shared_expert", "moe_combine"),
     "logp": ("lm_head", "target_logprob"),
 }
+# Families whose RL-Kernel operator runs beside SGLang's path instead of replacing it: SGLang
+# still samples from, and returns, its own logprobs. They never make a module RL-Kernel.
+CAPTURE_FAMILIES = ("target_logprob",)
 
 
 def _gdn_ops() -> Any:
@@ -490,6 +493,30 @@ def unbound_families(sites: Iterable[Site], *, tp: int, bind: Iterable[str]) -> 
     return out
 
 
+def unserved_modules(modules: Iterable[str], bind: Iterable[str]) -> dict[str, str]:
+    """Selected modules that would still serve SGLang's numerics, with the tasks they wait on.
+
+    An RL-Kernel selection must change what the engine serves, or the run would be labelled
+    ``P/R`` while it is ``P/P``. A module counts as served once one of its families is bound; its
+    other families are listed as native fallbacks.
+    """
+
+    served = set(bind) - set(CAPTURE_FAMILIES)
+    out = {}
+    for module in modules:
+        families = [name for name in MODULE_FAMILIES[module] if name not in CAPTURE_FAMILIES]
+        if not served & set(families):
+            tasks = sorted({task for name in families for task in FAMILIES[name].tasks})
+            out[module] = f"{', '.join(families)}: Task {', '.join(map(str, tasks))}"
+    return out
+
+
+def unserved_message(unserved: Mapping[str, str]) -> str:
+    return "no RL-Kernel operator would run for the selected module(s) " + "; ".join(
+        f"{module} ({why})" for module, why in unserved.items()
+    )
+
+
 # -- RoPE binding -----------------------------------------------------------------------------
 
 
@@ -534,7 +561,7 @@ def text_positions(positions: torch.Tensor) -> torch.Tensor:
 
 
 class _RopeTables:
-    """The FP32 tables, built once per device and grown when a position exceeds them."""
+    """The FP32 tables, built once per device for ``positions`` rows (``bind_rope`` checks)."""
 
     def __init__(self, theta: float, positions: int) -> None:
         self.theta = float(theta)
@@ -741,6 +768,7 @@ class Qwen35MoeSGLangHandle:
     overrides: list[str] = field(default_factory=list)
     shadow: dict[str, dict[str, Any]] = field(default_factory=dict)
     capture: Any = None
+    capture_error: str | None = None  # why an observed engine's capture stopped
     modules: tuple[str, ...] | None = None
     _restore: list[tuple[Any, str, Any]] = field(default_factory=list)
 
@@ -786,6 +814,7 @@ class Qwen35MoeSGLangHandle:
             families[name] = {
                 "tasks": list(family.tasks),
                 "status": "bound" if name not in self.unbound else "unbound",
+                "served": name not in self.unbound and name not in CAPTURE_FAMILIES,
                 "rl_kernel": (
                     None
                     if name in self.unbound
@@ -818,6 +847,7 @@ class Qwen35MoeSGLangHandle:
             "overrides": list(self.overrides),
             "shadow": dict(self.shadow),
             "target_logprob": None if self.capture is None else self.capture.report(),
+            "capture_error": self.capture_error,
         }
 
 
@@ -852,7 +882,8 @@ def install_qwen3_5_moe_sglang(
     ``capture`` is a :class:`~.logprob_capture.TargetLogprobCapture` (or ``None``); the caller
     (``srt_plugin``) wires its sampler hook. ``modules`` limits binding to the families of those
     :data:`MODULE_FAMILIES` modules (``None``: every family); the rest stay native by plan, and
-    ``strict`` refuses a limited selection. The capture changes no numerics and is kept either way.
+    ``strict`` refuses a limited selection. A selected module for which nothing would be bound is
+    refused (:func:`unserved_modules`). The capture changes no numerics and is kept either way.
     """
 
     if mode not in MODES:
@@ -887,9 +918,13 @@ def install_qwen3_5_moe_sglang(
         allowed = {name for module in selected for name in MODULE_FAMILIES[module]}
         for module in sorted(set(MODULE_FAMILIES) - selected):
             for name in MODULE_FAMILIES[module]:
-                if name in bind and name != "target_logprob":
+                if name not in CAPTURE_FAMILIES:
                     planned_native[name] = f"native by plan ({module} rollout = production)"
-        bind &= allowed | {"target_logprob"}
+        bind &= allowed | set(CAPTURE_FAMILIES)
+    if selected is not None:
+        unserved = unserved_modules(sorted(selected), bind)
+        if unserved:
+            refusals.append(unserved_message(unserved))
     if set(GDN_FAMILIES) & bind and linear_backend is None:
         refusals.append("GDN binding needs SGLang's linear-attention backend (its state pool)")
     if server_args is not None:

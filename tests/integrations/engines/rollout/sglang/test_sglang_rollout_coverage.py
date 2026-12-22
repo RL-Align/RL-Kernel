@@ -5,10 +5,13 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from rl_engine.integrations.engines.rollout.sglang.qwen3_5_moe import FAMILIES
 from tools.validation.models import plot_qwen3_5_moe_sglang_rollout as plot
+from tools.validation.models import qwen3_5_moe_sglang_rollout as tool
 
 
 def _refused(text: str, tp: int = 1) -> dict:
@@ -34,3 +37,14 @@ def test_a_refusal_before_any_family_marks_every_family_refused():
 def test_a_refusal_naming_an_unknown_family_is_an_error():
     with pytest.raises(ValueError, match="unknown operator family"):
         plot.coverage(_refused("needs: warp_drive (Task 99)"))
+
+
+@pytest.mark.parametrize(("error", "passes"), [(None, True), ("OSError: disk full", False)])
+def test_a_run_whose_capture_stopped_does_not_pass(error, passes):
+    """An observed engine outlives a capture error, so the run has to report it."""
+
+    rows = [{"rid": "x", "position": 1, "token": 2, "logprob": -1.0, "logprob_bits": 7}]
+    rank = {"readback": [], "forwards": 3, "sites": [], "capture_error": error}
+    args = SimpleNamespace(tp=1, mode="observe", expect_refusal=None)
+    checks = tool._checks({"ranks": {"rank0": rank}}, {"rank0": rows}, args)
+    assert checks["pass"] is passes

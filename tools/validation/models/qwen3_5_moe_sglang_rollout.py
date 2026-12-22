@@ -231,6 +231,7 @@ def _checks(result: dict[str, Any], records: dict[str, list], args) -> dict[str,
     checks["engine_started"] = "engine_start_error" not in result
     checks["ranks_reported"] = len(ranks) == args.tp
     checks["readback_clean"] = {name: not r.get("readback") for name, r in ranks.items()}
+    checks["capture_errors"] = {name: r.get("capture_error") for name, r in ranks.items()}
     checks["forwards"] = {name: r.get("forwards") for name, r in ranks.items()}
     impl = {}
     for name, report in ranks.items():
@@ -283,6 +284,7 @@ def _checks(result: dict[str, Any], records: dict[str, list], args) -> dict[str,
         checks["engine_started"]
         and checks["ranks_reported"]
         and all(checks["readback_clean"].values())
+        and not any(checks["capture_errors"].values())
         and checks["capture_rows"] > 0
     )
     return checks

@@ -954,6 +954,91 @@ def test_plugin_installs_captures_and_writes_reports(tmp_path, monkeypatch):
     assert "sample" not in runner.__dict__ and "forward" not in model.__dict__
 
 
+def _failing_capture(monkeypatch, message="No space left on device"):
+    def on_sample(*_args):
+        raise OSError(message)
+
+    def build(model, tp, directory):
+        capture = _capture(model, directory / "rank0-target-logprobs.jsonl")
+        capture.on_sample = on_sample
+        return capture
+
+    monkeypatch.setattr(plugin, "_capture", build)
+
+
+def _step(runner, model):
+    ids, pos = _inputs(2)
+    model(ids, pos)
+    batch = SimpleNamespace(forward_mode=_Mode(True), positions=pos, rids=["x", "y"])
+    return runner.sample(SimpleNamespace(next_token_logprobs=None), batch)
+
+
+def test_a_capture_error_does_not_stop_an_observed_engine(tmp_path, monkeypatch):
+    _failing_capture(monkeypatch)
+    model = _model()
+    runner = _Runner(model)
+    config = plugin.SGLangRolloutConfig(mode="observe", readback_dir=str(tmp_path))
+    handle = plugin.install_in_model_runner(runner, config)
+    for _ in range(3):
+        assert _step(runner, model).tolist() == [1, 2]
+    report = json.loads((tmp_path / "sglang" / "rank0.json").read_text())
+    assert report["forwards"] == 3
+    assert report["capture_error"] == "OSError: No space left on device"
+    handle.remove()
+
+
+@pytest.mark.parametrize(("mode", "tp"), [("partial", 1), ("observe", 2)])
+def test_a_capture_error_stops_a_bound_or_tp_engine(tmp_path, monkeypatch, mode, tp):
+    """At TP > 1 the capture is a collective: a rank that dropped out would hang the others."""
+
+    _failing_capture(monkeypatch)
+    monkeypatch.setattr(adapter, "discover", _discover_any_tp)
+    monkeypatch.setattr(adapter, "BOUND_FAMILIES", {"target_logprob": "capture"})
+    model = _model()
+    runner = _Runner(model, tp_size=tp)
+    config = plugin.SGLangRolloutConfig(mode=mode, readback_dir=str(tmp_path))
+    handle = plugin.install_in_model_runner(runner, config)
+    with pytest.raises(OSError, match="No space left"):
+        _step(runner, model)
+    handle.remove()
+
+
+_DISCOVER = adapter.discover
+
+
+def _discover_any_tp(model, *, tp=1, bind=()):
+    return _DISCOVER(model, tp=1, bind=bind)  # the stand-ins are unsharded
+
+
+def test_a_report_that_cannot_be_written_does_not_stop_an_observed_engine(tmp_path):
+    model = _model()
+    runner = _Runner(model)
+    config = plugin.SGLangRolloutConfig(
+        mode="observe", readback_dir=str(tmp_path), capture_logprobs=False
+    )
+    handle = plugin.install_in_model_runner(runner, config)
+    report = tmp_path / "sglang" / "rank0.json"
+    report.unlink()
+    report.mkdir()  # every later write raises
+    assert _step(runner, model).tolist() == [1, 2]
+    assert handle.forwards == 1
+    handle.remove()
+
+
+def test_no_readback_directory_means_no_capture(monkeypatch):
+    """The rows have nowhere to go, so the per-token lm_head pass is not run either."""
+
+    monkeypatch.setattr(plugin, "_capture", lambda *_: pytest.fail("capture was built"))
+    runner = _Runner(_model())
+    handle = plugin.install_in_model_runner(runner, plugin.SGLangRolloutConfig(mode="observe"))
+    assert handle.capture is None and "sample" not in runner.__dict__
+    assert "target_logprob" in handle.unbound
+    assert any("no readback directory" in line for line in handle.overrides)
+    handle.remove()
+    with pytest.raises(RuntimeError, match="strict needs a readback directory"):
+        plugin.install_in_model_runner(runner, plugin.SGLangRolloutConfig(mode="strict"))
+
+
 def test_plugin_writes_the_refusal_and_stops_the_worker(tmp_path):
     runner = _Runner(_model(), disable_cuda_graph=False)
     config = plugin.SGLangRolloutConfig(
@@ -1096,11 +1181,23 @@ def test_module_families_are_known_and_disjoint():
     assert set(adapter.GDN_FAMILIES) <= set(adapter.MODULE_FAMILIES["attention"])
 
 
-def test_partial_with_modules_binds_only_the_selected_modules():
+def _serve(monkeypatch, *families):
+    """Pretend ``families`` have an RL-Kernel operator (none of ffn / logp has one yet)."""
+
+    extra = {name: f"op:{name}" for name in families}
+    monkeypatch.setattr(adapter, "BOUND_FAMILIES", {**adapter.BOUND_FAMILIES, **extra})
+
+
+def test_partial_with_modules_binds_only_the_selected_modules(monkeypatch):
     site = "model.layers.3.forward_prepare_cuda_fused"
+    _serve(monkeypatch, "lm_head")
     handle = _install(_model(), mode="partial", modules=["logp"])
     assert handle.implementations[site] != adapter.BOUND_FAMILIES["rope"]
-    assert handle.unbound["rope"] == "native by plan (attention rollout = production)"
+    # Every family of an unselected module says so, whether or not it has an operator.
+    for name in ("rope", "full_attention"):
+        assert handle.unbound[name] == "native by plan (attention rollout = production)"
+    assert handle.unbound["router"] == "native by plan (ffn rollout = production)"
+    assert handle.unbound["projection"].startswith("Task 12;")  # belongs to no module
     assert handle.report()["modules"] == ["logp"]
     handle.remove()
     handle = _install(_model(), mode="partial", modules=["attention"])
@@ -1112,12 +1209,35 @@ def test_partial_with_modules_binds_only_the_selected_modules():
     handle.remove()
 
 
-def test_modules_without_attention_never_bind_gdn():
+def test_modules_without_attention_never_bind_gdn(monkeypatch):
     # No linear-attention backend or radix-cache setting: GDN stays native, so neither is needed.
+    _serve(monkeypatch, "experts")
     handle = _install(_model(), mode="partial", gdn_ops=_FakeGDNOps(), modules=["ffn"])
     assert handle.unbound["gdn_recurrence"] == "native by plan (attention rollout = production)"
     assert globals()["_gdn_decode_fused_proj_conv"] is True
     handle.remove()
+
+
+@pytest.mark.parametrize("modules", [["ffn"], ["logp"], ["attention", "ffn", "logp"]])
+def test_a_selected_module_that_would_stay_native_is_refused(modules):
+    """The capture runs beside SGLang's sampler, so it does not make ``logp`` RL-Kernel."""
+
+    model = _model()
+    with pytest.raises(RuntimeError, match="no RL-Kernel operator would run") as error:
+        _install(model, mode="partial", modules=modules, capture=_capture(model))
+    for module in set(modules) - {"attention"}:
+        assert f"{module} (" in str(error.value)
+    assert "attention (" not in str(error.value)
+    assert "forward" not in model.model.layers[0].mlp.gate.__dict__
+
+
+def test_report_tells_the_capture_from_a_served_operator():
+    model = _model()
+    families = _install(model, mode="partial", capture=_capture(model)).report()["families"]
+    assert families["rope"]["status"] == "bound" and families["rope"]["served"] is True
+    assert families["target_logprob"]["status"] == "bound"
+    assert families["target_logprob"]["served"] is False
+    assert families["router"]["served"] is False
 
 
 def test_module_selection_is_checked_before_any_change():
@@ -1150,9 +1270,8 @@ def test_plugin_config_modules_round_trip_and_checks():
     [
         ({}, "observe", None),
         ({"attention": "R/P", "ffn": "R/P", "logp": "R/P"}, "observe", None),
-        ({"logp": "P/R"}, "partial", ("logp",)),
-        ({"attention": "R/R", "logp": "P/R"}, "partial", ("attention", "logp")),
-        ({"attention": "R/R", "ffn": "P/R", "logp": "R/R"}, "partial", None),
+        ({"attention": "P/R"}, "partial", ("attention",)),
+        ({"attention": "R/R", "ffn": "R/P", "logp": "R/P"}, "partial", ("attention",)),
     ],
 )
 def test_miles_plan_maps_the_rollout_side(cases, mode, modules):
@@ -1161,11 +1280,31 @@ def test_miles_plan_maps_the_rollout_side(cases, mode, modules):
     assert plugin.SGLangRolloutConfig.from_environment(config.to_environment()) == config
 
 
+@pytest.mark.parametrize("strict", [False, True])
+def test_miles_plan_with_a_module_nothing_serves_is_refused(strict):
+    every = _miles(attention="R/R", ffn="R/R", logp="R/R")
+    with pytest.raises(ValueError, match=r"no RL-Kernel operator would run.*ffn \(.*logp \("):
+        plugin.SGLangRolloutConfig.from_miles_config(every, strict=strict)
+
+
+@pytest.mark.parametrize("module", ["ffn", "logp"])
+def test_miles_plan_with_one_unserved_module_is_refused(module):
+    with pytest.raises(ValueError, match=rf"no RL-Kernel operator would run.*{module} \("):
+        plugin.SGLangRolloutConfig.from_miles_config(_miles(**{module: "P/R"}))
+
+
+def test_miles_plan_with_every_module_served_maps_to_partial_or_strict(monkeypatch):
+    _serve(monkeypatch, "experts", "lm_head")
+    every = _miles(attention="R/R", ffn="R/R", logp="R/R")
+    config = plugin.SGLangRolloutConfig.from_miles_config(every)
+    # The modules stay named, so an engine that cannot serve one of them refuses too.
+    assert (config.mode, config.modules) == ("partial", ("attention", "ffn", "logp"))
+    assert plugin.SGLangRolloutConfig.from_miles_config(every, strict=True).mode == "strict"
+
+
 def test_miles_plan_disabled_strict_and_readback():
     assert plugin.SGLangRolloutConfig.from_miles_config(_miles(enabled=False)) is None
-    every = _miles(attention="R/R", ffn="R/R", logp="R/R")
-    assert plugin.SGLangRolloutConfig.from_miles_config(every, strict=True).mode == "strict"
-    with pytest.raises(ValueError, match=r"production: \['attention', 'ffn'\]"):
-        plugin.SGLangRolloutConfig.from_miles_config(_miles(logp="P/R"), strict=True)
-    off = _miles(readback_dir=None, readback_disabled=True, logp="P/R")
+    with pytest.raises(ValueError, match=r"production: \['ffn', 'logp'\]"):
+        plugin.SGLangRolloutConfig.from_miles_config(_miles(attention="P/R"), strict=True)
+    off = _miles(readback_dir=None, readback_disabled=True, attention="P/R")
     assert plugin.SGLangRolloutConfig.from_miles_config(off).readback_dir is None
