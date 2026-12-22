@@ -1076,7 +1076,7 @@ class TestPathAndFallback:
         x = x_cpu.to("npu").requires_grad_(True)
         up = up_cpu.to("npu").requires_grad_(True)
         out_s = NativeSiLUOp()(x)
-        out_g = NativeSwiGLUOp()(x, up)
+        out_g = NativeSwiGLUOp()(gate=x, up=up)
         assert out_s.dtype is _BF16 and out_g.dtype is _BF16
         _assert_close("native npu silu", out_s, _ref_silu_fp32(x_cpu), _BF16, "forward_accuracy")
         _assert_close(
@@ -1098,7 +1098,7 @@ class TestPathAndFallback:
         empty = torch.empty((0, _WIDTH), dtype=_BF16, device="npu", requires_grad=True)
         empty_up = torch.empty_like(empty, requires_grad=True)
         empty_s = NativeSiLUOp()(empty)
-        empty_g = NativeSwiGLUOp()(empty, empty_up)
+        empty_g = NativeSwiGLUOp()(gate=empty, up=empty_up)
         assert empty_s.shape == empty.shape and empty_g.shape == empty.shape
         d_empty_s = torch.autograd.grad(empty_s, (empty,), torch.empty_like(empty_s))[0]
         d_empty_g, d_empty_u = torch.autograd.grad(

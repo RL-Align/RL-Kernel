@@ -182,6 +182,13 @@ first-order backward. When grad mode is enabled during backward
 saved inputs and `grad_outputs`, so higher-order gradients keep their
 dependence on inputs and upstream gradients.
 
+The C++ autograd wrappers save both the original operands (for differentiable
+`create_graph=True` backward) and the contiguous copies already materialized for
+the forward kernel, so first-order backward reuses those copies instead of
+copying non-contiguous views such as `packed.chunk(2, dim=-1)` a second time.
+Backward skips building gradients for inputs that do not require them and
+returns an undefined gradient when an upstream `grad_outputs` entry is absent.
+
 The tests cover dtype accuracy, both input gradients, tails, multiple tiles,
 noncontiguous views, input validation, batch-position invariance, stream ordering
 and multiple devices. CPU runs check Python integration and skip hardware tests;
