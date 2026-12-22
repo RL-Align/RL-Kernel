@@ -257,3 +257,30 @@ def test_rejects_bad_inputs():
         sn.modulate(_rand(4, H), _table(2), torch.tensor([0, 1, 2, 0]).cuda(), 0, order="pro")
     with pytest.raises(ValueError):
         sn.modulate(_rand(4, H), _table(2), 0, 4, order="pro")
+
+
+@cuda
+@pytest.mark.parametrize("hidden", [128, 256, 2048, 4096])
+def test_pro_statistics_do_not_depend_on_the_row_count(hidden):
+    """Compare the fp32 statistic: bf16 rounding hides most one-ulp changes of it."""
+    sn = _sn()
+    x = _rand(300, hidden, seed=1)
+    out, rstd = sn.pro_norm(x)
+    for rows in (1, 2, 3, 5, 8, 15, 16, 17, 25, 77):
+        for start in (0, 7, 300 - rows):
+            part, part_rstd = sn.pro_norm(x[start : start + rows])
+            assert torch.equal(part_rstd, rstd[start : start + rows])
+            assert torch.equal(part, out[start : start + rows])
+    # The order is the one eager uses for 16 rows or more.
+    x32 = x.float()
+    eager = torch.rsqrt(x32.square().mean(dim=-1, keepdim=True) + 1e-6)
+    assert torch.equal(rstd, eager)
+    assert torch.equal(out, (x32 * eager).to(x.dtype))
+
+
+@cuda
+def test_pro_norm_refuses_other_widths():
+    sn = _sn()
+    for hidden in (64, 384):
+        with pytest.raises(ValueError, match="power-of-two"):
+            sn.pro_norm(_rand(4, hidden))

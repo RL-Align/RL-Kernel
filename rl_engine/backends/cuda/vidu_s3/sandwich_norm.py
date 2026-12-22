@@ -16,10 +16,16 @@ AdaLN table (bf16, or fp32 holding bf16 values so that its gradient stays fp32) 
 
 Reuse (RFC #420 rule: reuse what is batch-invariant)
 ----------------------------------------------------
-The forward is the released PyTorch expressions themselves (the norm, the bf16
-products and the residual add), so it is bitwise the release by construction; its
-eager kernels are batch-, position- and packing-invariant at Vidu geometry (measured
-by the row 16 gate, which keeps checking it).
+The bf16 products, the residual add and the ``"mini"`` norm (``F.rms_norm``) are the
+released PyTorch expressions themselves; their eager kernels are batch-, position- and
+packing-invariant.
+
+The ``"pro"`` statistics are not reused. Eager ``x32.square().mean(-1)`` picks its
+summation order from the number of rows: 16 rows or more always add in one order (32
+threads of four lanes, then a halving tree), fewer rows in others. The fp32 mean then
+moves by an ulp, which bf16 rounding usually hides but not always. The kernel here
+(:func:`_pro_norm_kernel`) spells the order of 16 rows or more out for every row, so it
+is bitwise the release there and does not depend on the other rows anywhere.
 
 Backward, by order:
 
@@ -47,6 +53,7 @@ import torch
 import triton
 import triton.language as tl
 from torch import Tensor
+from triton.language.extra.cuda import libdevice
 
 from rl_engine.backends.cuda.vidu_s3._segment_fold import KERNEL_ID as FOLD_KERNEL_ID
 from rl_engine.backends.cuda.vidu_s3._segment_fold import segment_sum
@@ -57,19 +64,85 @@ NormOrder = Literal["pro", "mini"]
 EPS = 1e-6
 BF = torch.bfloat16
 STATS_CONTRACT = {
-    "pro": "torch.eager: x32.square().mean(-1) (generic reduce)",
+    "pro": "triton row-local x32.square().mean(-1), eager's order for 16 rows or more",
     "mini": "torch.eager: F.rms_norm(x32) (fused layer-norm kernel)",
 }
 BACKWARD_IMPL = {
     "pro": "rowlocal_triton_dx_fp32_products_segment_leftfold_dtable",
     "mini": "eager_dx_fp32_products_segment_leftfold_dtable",
 }
+PRO_NORM_KERNEL_ID = "rl_engine.backends.cuda.vidu_s3.sandwich_norm._pro_norm_kernel"
 PRO_DX_KERNEL_ID = "rl_engine.backends.cuda.vidu_s3.sandwich_norm._pro_dx_kernel"
 
 
 def order_for(rmsnorm_weight_in_fp32: bool) -> NormOrder:
     """Mini backbones use ``F.rms_norm`` (fused order), Pro the manual ``square().mean()``."""
     return "mini" if rmsnorm_weight_in_fp32 else "pro"
+
+
+_STRIP = 128  # 32 threads x 4 lanes: what eager's reduction loads per step
+_ROWS = 16
+
+
+@triton.jit
+def _fold_half(s, ROWS: tl.constexpr, WIDTH: tl.constexpr):
+    """``s[:, j] + s[:, j + WIDTH/2]``: one level of the halving tree."""
+    low, high = tl.split(tl.permute(tl.reshape(s, (ROWS, 2, WIDTH // 2)), (0, 2, 1)))
+    return low + high
+
+
+@triton.jit
+def _pro_norm_kernel(X, OUT, RSTD, T, H, eps, inv_h, ROWS: tl.constexpr, STRIP: tl.constexpr):
+    """``rstd = rsqrt(mean(x32^2) + eps)`` and ``bf16(x32 * rstd)`` for ``ROWS`` rows."""
+    rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
+    m = (rows < T)[:, None]
+    cols = tl.arange(0, STRIP)[None, :]
+    base = X + rows[:, None] * H + cols
+    acc = tl.zeros((ROWS, STRIP), dtype=tl.float32)
+    for h0 in range(0, H, STRIP):
+        x = tl.load(base + h0, mask=m, other=0.0).to(tl.float32)
+        acc = acc + x * x
+    # Lane l of the strip holds columns 4t + l: add the lanes, then halve the threads.
+    even, odd = tl.split(tl.reshape(acc, (ROWS, STRIP // 4, 2, 2)))
+    v0, v2 = tl.split(even)
+    v1, v3 = tl.split(odd)
+    s = ((v0 + v1) + v2) + v3
+    s = _fold_half(s, ROWS, 32)
+    s = _fold_half(s, ROWS, 16)
+    s = _fold_half(s, ROWS, 8)
+    s = _fold_half(s, ROWS, 4)
+    s = _fold_half(s, ROWS, 2)
+    rstd = libdevice.rsqrt(tl.reshape(s, (ROWS,)) * inv_h + eps)
+    tl.store(RSTD + rows, rstd, mask=rows < T)
+    out = OUT + rows[:, None] * H + cols
+    for h0 in range(0, H, STRIP):
+        x = tl.load(base + h0, mask=m, other=0.0).to(tl.float32)
+        tl.store(out + h0, (x * rstd[:, None]).to(OUT.dtype.element_ty), mask=m)
+
+
+def pro_norm(x: Tensor) -> tuple[Tensor, Tensor]:
+    """``(bf16(x32 * rstd), rstd [rows, 1])`` of the Pro norm; every row on its own."""
+    hidden = x.shape[-1]
+    if hidden % _STRIP or hidden & (hidden - 1):
+        raise ValueError(f"the strict Pro norm takes a power-of-two width >= 128, got {hidden}")
+    x2 = x.contiguous().view(-1, hidden)
+    out = torch.empty_like(x2)
+    rstd = torch.empty((x2.shape[0], 1), device=x.device, dtype=torch.float32)
+    if x2.shape[0]:
+        _pro_norm_kernel[(triton.cdiv(x2.shape[0], _ROWS),)](
+            x2,
+            out,
+            rstd,
+            x2.shape[0],
+            hidden,
+            EPS,
+            1.0 / hidden,
+            ROWS=_ROWS,
+            STRIP=_STRIP,
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
+    return out.view(x.shape), rstd.view(*x.shape[:-1], 1)
 
 
 @triton.jit
@@ -87,21 +160,25 @@ def _pro_dx_kernel(G, X, RSTD, DX, H, BLOCK: tl.constexpr):
 
 
 class _ProNormFn(torch.autograd.Function):
-    """Pro norm: the released eager forward, a row-local backward.
+    """Pro norm: row-local forward and backward.
 
-    Eager autograd of ``x32 * rsqrt(x32.square().mean(-1) + eps)`` is not
-    batch-invariant: its ``dx`` changes with the number of rows (the row 16 gate
-    measures it). The backward here is one program per row with a compile-time
-    reduction shape (fixed ``BLOCK`` and warp count), so a row's ``dx`` depends on that
-    row only.
+    The forward is :func:`pro_norm` (eager on the CPU). Eager autograd of
+    ``x32 * rsqrt(x32.square().mean(-1) + eps)`` is not batch-invariant: its ``dx``
+    changes with the number of rows (the row 16 gate measures it). The backward here is
+    one program per row with a compile-time reduction shape (fixed ``BLOCK`` and warp
+    count), so a row's ``dx`` depends on that row only.
     """
 
     @staticmethod
     def forward(ctx, x):
-        x32 = x.float()
-        rstd = torch.rsqrt(x32.square().mean(dim=-1, keepdim=True) + EPS)  # released order
+        if x.is_cuda:
+            out, rstd = pro_norm(x)
+        else:
+            x32 = x.float()
+            rstd = torch.rsqrt(x32.square().mean(dim=-1, keepdim=True) + EPS)
+            out = (x32 * rstd).to(x.dtype)
         ctx.save_for_backward(x, rstd)
-        return (x32 * rstd).to(x.dtype)
+        return out
 
     @staticmethod
     def backward(ctx, grad):
@@ -260,7 +337,11 @@ def gated_residual(
 def contract(order: NormOrder) -> dict[str, str]:
     """Provenance of the strict sandwich norm for evidence JSON."""
     return {
-        "forward": "torch.eager (released expressions)",
+        "forward": (
+            f"torch.eager (released expressions) on {PRO_NORM_KERNEL_ID}"
+            if order == "pro"
+            else "torch.eager (released expressions)"
+        ),
         "statistics": STATS_CONTRACT[order],
         "backward": BACKWARD_IMPL[order],
     }
