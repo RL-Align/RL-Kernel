@@ -300,9 +300,7 @@ def resolve_targets(
             targets[bench] = float(view.frozen_targets[bench])
             notes[bench] = "frozen"
             continue
-        s0 = _mean([r.step0[bench] for r in b0])
-        if s0 is None:
-            s0 = _mean([r.step0[bench] for r in runs])
+        s0 = _mean([r.step0[bench] for r in b0])  # targets come from B0 only (Targets, rule 1)
         final = _mean([r.final[bench] for r in b0])
         if s0 is None or final is None:
             targets[bench] = None

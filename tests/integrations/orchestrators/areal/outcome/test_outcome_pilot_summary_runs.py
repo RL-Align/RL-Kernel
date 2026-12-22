@@ -114,11 +114,12 @@ def test_more_than_one_rerun_breaks_the_policy(view, tmp_path):
 # --------------------------------------------------------------------------- matched controls
 
 
-def _record_matching(reference, candidate, view, **changes):
+def _record_matching(reference, candidate, view, allow=(), **changes):
     result = matching.compare(
         matching.RunArtefacts.from_dir(reference),
         matching.RunArtefacts.from_dir(candidate),
         protocol=view.data,
+        allow_revision_keys=allow,
     )
     (candidate / "matching.json").write_text(json.dumps({**result, **changes}))
     return result
@@ -139,6 +140,28 @@ def test_recorded_matching_must_be_about_the_b0_used(view, tmp_path):
     stale = cli(tmp_path / "stale", old, new, b1)
     assert stale["arms"]["B1"]["controls"]["ok"] is not True
     assert "its reference is pilot_a-B0-s1-20260101T000000" in reasons(stale)
+
+
+def test_b1_revision_names_allowed_at_launch_are_stated(view, tmp_path):
+    """B1 ran on another fork commit than B0: the summary says so, as it does for B2."""
+
+    root = tmp_path / "runs"
+    b0 = _write_run(root, record(view, "B0", B0))
+    b1 = _write_run(root, record(view, "B1", ramp(95), step_s=12.0), rlk="d" * 40)
+    _record_matching(b0, b1, view, allow=["rl_kernel.git.commit"])
+    out = cli(tmp_path / "out", b0, b1)
+    controls = out["arms"]["B1"]["controls"]
+    assert controls["ok"] is True
+    assert controls["allowed_revision_differences"] == ["revisions.rl_kernel.git.commit"]
+    (text,) = out["decision"]["amendments"]
+    assert text.startswith("B1 runs on RL-Kernel ddddddddd, pilot a's B0 on bbbbbbbbb")
+    assert "revisions.rl_kernel.git.commit" in text
+    markdown = (tmp_path / "out" / "PILOT_SUMMARY.md").read_text(encoding="utf-8")
+    assert "1 revision names allowed" in markdown and "Protocol amendment:" in markdown
+
+    same = _write_run(root, record(view, "B1", ramp(95), step_s=12.0), name="same", launched=LATE)
+    _record_matching(b0, same, view)
+    assert cli(tmp_path / "same", b0, same)["decision"]["amendments"] == []
 
 
 def test_recorded_matching_without_trial_names_is_not_counted(view, tmp_path):
@@ -392,13 +415,37 @@ def test_time_ratio_bracket_is_one_evaluation_wide(view):
     assert b1["time_ratio_bracket"]["later"] == pytest.approx((170 * 12 + startup) / target)
 
 
-def test_block_interval_is_wider_on_autocorrelated_durations():
+def _drifting(rng, drift, factor=1.0):
+    return [factor * d + rng.uniform(-0.5, 0.5) for d in drift]
+
+
+def test_block_interval_pairs_the_arms_on_shared_drift():
+    """Both arms follow the same slow drift (same prompts): it cancels in the ratio."""
+
     rng = random.Random(0)
     drift = [10 + 4 * (i // 50 % 2) for i in range(300)]
-    base = [d + rng.uniform(-0.5, 0.5) for d in drift]
-    candidate = [1.2 * d + rng.uniform(-0.5, 0.5) for d in drift]
+    base, candidate = _drifting(rng, drift), _drifting(rng, drift, 1.2)
+    _, low, high = report.ratio_with_ci(base, candidate)
+    block_low, block_high = pilot_summary.block_ratio_ci(base, candidate)
+    assert block_low < 1.2 < block_high
+    assert block_high - block_low < (high - low) / 3
+
+
+def test_block_interval_is_wide_when_the_drift_is_not_shared():
+    rng = random.Random(0)
+    drift = [10 + 4 * (i // 50 % 2) for i in range(300)]
+    other = [10 + 4 * ((i + 50) // 50 % 2) for i in range(300)]
+    base, candidate = _drifting(rng, drift), _drifting(rng, other, 1.2)
     _, low, high = report.ratio_with_ci(base, candidate)
     block_low, block_high = pilot_summary.block_ratio_ci(base, candidate)
     assert block_low < 1.2 < block_high
     assert block_high - block_low > 2 * (high - low)
-    assert pilot_summary.block_ratio_ci(base[:40], candidate) is None  # under two blocks
+
+
+def test_block_interval_needs_runs_that_pair():
+    rng = random.Random(0)
+    base = _drifting(rng, [10.0] * 300)
+    candidate = _drifting(rng, [12.0] * 300)
+    assert pilot_summary.block_ratio_ci(base, candidate) is not None
+    assert pilot_summary.block_ratio_ci(base[:40], candidate[:40]) is None  # under two blocks
+    assert pilot_summary.block_ratio_ci(base, candidate[:299]) is None  # updates do not pair
