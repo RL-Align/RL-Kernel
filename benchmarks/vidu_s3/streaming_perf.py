@@ -17,7 +17,10 @@ Arms:
 * ``golden``: the eager reference.
 * ``attention_only``: golden with the strict FA4 attention (the row 14 strict arm).
 * ``strict_tc``: every strict kernel, dense MLPs on the ``det_gemm`` tiles.
-* ``strict``: every strict kernel.
+* ``strict_rebuild``: every strict kernel, history and phase tables rebuilt per evaluation.
+* ``strict``: every strict kernel, history and phase tables built once per chunk.
+
+Only ``strict`` reuses them; the released code, too, rebuilds the history per evaluation.
 
 Two numbers per arm: ``chunk_ms`` (wall time of one body chunk between two device syncs)
 and ``operators`` (CUDA-event time per operator in a second pass; its events add overhead,
@@ -56,7 +59,7 @@ from rl_engine.reference.vidu_s3 import ops  # noqa: E402
 
 DEV = "cuda"
 BF = torch.bfloat16
-ARMS = ("native", "golden", "attention_only", "strict_tc", "strict")
+ARMS = ("native", "golden", "attention_only", "strict_tc", "strict_rebuild", "strict")
 
 
 class NullLedger(S.Ledger):
@@ -230,9 +233,15 @@ class OperatorTimer:
         return {n: {"ms": total[n] / chunks, "calls": calls[n] / chunks} for n in order}
 
 
-def session(fx, inputs, kernels, *, detach: bool = False) -> S._Session:
+def session(fx, inputs, kernels, arm: str, *, detach: bool = False) -> S._Session:
     return S._Session(
-        fx, inputs, kernels, NullLedger("perf"), record_layers=False, detach_commits=detach
+        fx,
+        inputs,
+        kernels,
+        NullLedger("perf"),
+        record_layers=False,
+        detach_commits=detach,
+        cache_history=arm == "strict",
     )
 
 
@@ -243,7 +252,7 @@ def run_arm(fx, inputs, arm: str, released, first: int, timed_chunks: int) -> di
     torch.cuda.reset_peak_memory_stats()
     with torch.no_grad():
         for timer in (None, OperatorTimer()):
-            s = session(fx, inputs, kernels)
+            s = session(fx, inputs, kernels, arm)
             s.run_head()
             times = []
             for chunk in range(1, first + timed_chunks):
@@ -278,7 +287,7 @@ def run_replay(fx, inputs, arm: str, released, first: int, repeats: int = 3) -> 
     times = []
     torch.cuda.reset_peak_memory_stats()
     for _ in range(repeats + 1):
-        s = session(tfx, inputs, kernels, detach=True)
+        s = session(tfx, inputs, kernels, arm, detach=True)
         with torch.no_grad():
             for tr in ro.trace:
                 s.recompute_prefix_chunk(tr)

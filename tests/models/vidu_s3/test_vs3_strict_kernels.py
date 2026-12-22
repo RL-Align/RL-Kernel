@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import dataclasses
 import math
 
 import pytest
@@ -12,8 +11,6 @@ import torch
 import torch.nn.functional as F
 
 from rl_engine.models.vidu_s3 import streaming as S
-from rl_engine.reference.vidu_s3 import ops
-from rl_engine.reference.vidu_s3.rope import RotaryPhases
 
 from .conftest import fa4_available
 
@@ -95,49 +92,12 @@ def test_tma_mlp_lora_gradients_match_fp64(kind, rank):
     assert torch.equal(zero, dm.dense_mlp(x, w1, w2, kind=kind, gemm="tma"))
 
 
-def _packed(k, before: int, after: int):
-    """The same kernels with every call's rows placed between decoy rows."""
-
-    def pad(x, seed=0):
-        g = torch.Generator(device=x.device).manual_seed(seed)
-        rows = [
-            torch.randn((n, *x.shape[1:]), generator=g, device=x.device).to(x.dtype)
-            for n in (before, after)
-        ]
-        return torch.cat([rows[0], x, rows[1]])
-
-    def cut(y):
-        return y[before : len(y) - after]
-
-    def qk(cfg, x, norm, phases, identity):
-        cos, sin = (pad(t) if len(t) == len(x) else t for t in (phases.cos, phases.sin))
-        if identity is not None and identity.ndim == 3:
-            identity = pad(identity)
-        return cut(
-            k.qk_norm_rope(cfg, pad(x), norm, RotaryPhases(cos, sin, phases.widths), identity)
-        )
-
-    def moe(x, *rest):
-        y, r = k.moe(pad(x), *rest)
-        return cut(y), ops.Routing(*(None if t is None else cut(t) for t in r))
-
-    return dataclasses.replace(
-        k,
-        linear=lambda x, w, b=None: cut(k.linear(pad(x), w, b)),
-        norm=lambda cfg, x, w: cut(k.norm(cfg, pad(x), w)),
-        qk_norm_rope=qk,
-        gelu_mlp=lambda x, a, b: cut(k.gelu_mlp(pad(x), a, b)),
-        swiglu_mlp=lambda x, a, b: cut(k.swiglu_mlp(pad(x), a, b)),
-        moe=moe,
-    )
-
-
 @pytest.mark.skipif(not fa4_available(), reason="needs FA4 on CUDA")
 @needs_sm90
 @pytest.mark.parametrize("variant", ["avatar-pro", "avatar-mini"])
 def test_full_strict_streaming_equals_replay_and_ignores_packing(variant):
     from rl_engine.models.vidu_s3.joint_attention import BatchPlacement
-    from rl_engine.models.vidu_s3.strict_kernels import strict_kernels
+    from rl_engine.models.vidu_s3.strict_kernels import packed_kernels, strict_kernels
 
     cfg = S.tiny_config(variant)
     fx = S.random_fixture(cfg, seed=1, device="cuda")
@@ -150,7 +110,9 @@ def test_full_strict_streaming_equals_replay_and_ignores_packing(variant):
     for kernels in (
         strict_kernels(cfg, replay=True),
         strict_kernels(cfg, replay=True),
-        _packed(strict_kernels(cfg, replay=True, placement=BatchPlacement(3, 1, seed=3)), 37, 200),
+        packed_kernels(
+            strict_kernels(cfg, replay=True, placement=BatchPlacement(3, 1, seed=3)), 37, 200
+        ),
     ):
         tfx = fx.trainable()
         rp = S.replay(tfx, inputs, ro.trace, (5, 6), kernels=kernels, keep=True)

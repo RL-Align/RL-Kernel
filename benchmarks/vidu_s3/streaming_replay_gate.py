@@ -15,12 +15,15 @@ Mini 2- and 4-block, all from ``random_block_weights`` at small grids; with
 ``--weights`` also a real-weight Avatar Mini 2-layer slice (layers 0-1 loaded
 via ``loader.load_block``; evidence only, no tensor leaves the process).
 
-Arms: ``golden`` (eager attention) and ``strict`` (FA4 joint attention, replay
-in Self-Replay mode). Variations: window boundaries, more chunks than the cache
+Arms: ``golden`` (eager attention), ``strict`` (FA4 joint attention, replay
+in Self-Replay mode, other operators golden) and ``full`` (every strict kernel, see
+``strict_kernels``; its batch-placed replays also pack the rows of every other
+operator between decoy rows). Variations: window boundaries, more chunks than the cache
 holds (eviction), batch placement of every attention launch (strict arm),
 prompt and reference changes (cache rebuild), reference caching off. The strict
 arm also checks that two replays (and a batch-placed replay) give the same
-weight-gradient bytes.
+weight-gradient bytes; the full arm checks two plain replays, and only reports the
+packed one, because a weight gradient sums over the packed rows in other chunks.
 
 Usage: ``python benchmarks/vidu_s3/streaming_replay_gate.py --out report.json
 [--weights <Vidu-S3 snapshot>]``
@@ -48,6 +51,7 @@ from rl_engine.models.vidu_s3.joint_attention import (  # noqa: E402
     JointAttention,
     readback,
 )
+from rl_engine.models.vidu_s3.strict_kernels import packed_kernels, strict_kernels  # noqa: E402
 from rl_engine.reference.vidu_s3.block import GOLDEN, Kernels  # noqa: E402
 from rl_engine.validation.models.vidu_s3_trajectory import tensor_digest  # noqa: E402
 
@@ -73,6 +77,9 @@ def kernels_for(arm: str, cfg: ViduS3Config, *, replay: bool, placement=None) ->
                 cfg.numerics, backend="golden", self_replay=True
             )
         )
+    if arm == "full":
+        full = strict_kernels(cfg, replay=replay, placement=placement)
+        return full if placement is None else packed_kernels(full, 37 * placement.slot, 200)
     return Kernels(
         joint_attention=JointAttention.for_numerics(
             cfg.numerics, backend="fa4", self_replay=replay, placement=placement
@@ -115,7 +122,7 @@ def run_fixture(name: str, fx: S.AvatarFixture, sessions: dict, windows: dict, a
             grads_ref = None
             for window in windows[sname]:
                 placements: list = [None]
-                if arm == "strict" and window == windows[sname][-1]:
+                if arm != "golden" and window == windows[sname][-1]:
                     placements += [BatchPlacement(3, 1, seed=3), BatchPlacement(4, 3, seed=4)]
                 for placement in placements:
                     t1 = time.time()
@@ -136,7 +143,7 @@ def run_fixture(name: str, fx: S.AvatarFixture, sessions: dict, windows: dict, a
                         "grads_present": sum(v is not None for v in grads.values()),
                         "replay_seconds": round(time.time() - t1, 2),
                     }
-                    if arm == "strict" and window == windows[sname][-1]:
+                    if arm != "golden" and window == windows[sname][-1]:
                         if grads_ref is None:
                             # second unplaced replay: gradient bytes must repeat
                             tfx2 = fx.trainable()
@@ -150,7 +157,8 @@ def run_fixture(name: str, fx: S.AvatarFixture, sessions: dict, windows: dict, a
                             S.probe_loss(rp2.velocities).backward()
                             grads_ref = S.grad_digests(tfx2, GRAD_NAMES)
                         entry["grads_equal_to_unplaced_replay"] = grads_match(grads, grads_ref)
-                        entry["pass"] = entry["pass"] and entry["grads_equal_to_unplaced_replay"]
+                        if arm == "strict" or placement is None:
+                            entry["pass"] &= entry["grads_equal_to_unplaced_replay"]
                     out.append(entry)
                     status = (
                         "PASS"
@@ -179,7 +187,7 @@ def main() -> None:
         "torch": torch.__version__,
         "python": platform.python_version(),
         "deterministic_algorithms": True,
-        "strict": readback() if "strict" in arms else None,
+        "strict": readback() if arms != ["golden"] else None,
         "runs": [],
     }
     t0 = time.time()

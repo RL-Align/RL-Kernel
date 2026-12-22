@@ -119,7 +119,7 @@ def main() -> None:
         "torch": torch.__version__,
         "python": platform.python_version(),
         "deterministic_algorithms": True,
-        "strict": readback() if "strict" in arms else None,
+        "strict": readback() if arms != ["golden"] else None,
         "variant": VARIANT,
         "layers_loaded": len(fx.layer_ids),
         "layers_total": fx.cfg.num_layers,

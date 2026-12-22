@@ -22,8 +22,11 @@ rollout is compared with a strict replay, never with a golden one.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from functools import partial
+from typing import Any
 
+import torch
 from torch import Tensor
 
 from rl_engine.models.vidu_s3.config import ViduS3Config
@@ -92,4 +95,55 @@ def strict_kernels(
         swiglu_mlp=partial(dm.swiglu_mlp, gemm="tma"),
         moe=_moe,
         positions=avatar_phase_tables,
+    )
+
+
+def packed_kernels(k: Kernels, before: int, after: int) -> Kernels:
+    """``k`` with every call's rows placed between random decoy rows, for invariance gates.
+
+    The outputs and input gradients must not change. Attention mixes its rows' KV, so it
+    is varied by :class:`~.joint_attention.BatchPlacement` instead. A weight gradient sums
+    over the rows, and its chunking follows their number, so it may change in the last bits.
+    """
+    if None in (k.linear, k.norm, k.qk_norm_rope, k.gelu_mlp, k.swiglu_mlp, k.moe):
+        raise ValueError("packed_kernels needs a set with every row-wise hook filled")
+
+    linear: Any = k.linear
+    norm: Any = k.norm
+    qk_norm_rope: Any = k.qk_norm_rope
+    gelu_mlp: Any = k.gelu_mlp
+    swiglu_mlp: Any = k.swiglu_mlp
+    inner_moe: Any = k.moe
+
+    def pad(x: Tensor) -> Tensor:
+        g = torch.Generator(device=x.device).manual_seed(0)
+        rows = [
+            torch.randn((n, *x.shape[1:]), generator=g, device=x.device).to(x.dtype)
+            for n in (before, after)
+        ]
+        return torch.cat([rows[0], x, rows[1]])
+
+    def cut(y: Tensor) -> Tensor:
+        return y[before : len(y) - after]
+
+    def qk(cfg, x, weight, phases, identity):
+        cos, sin = (pad(t) if len(t) == len(x) else t for t in (phases.cos, phases.sin))
+        if identity is not None and identity.ndim == 3:
+            identity = pad(identity)
+        return cut(
+            qk_norm_rope(cfg, pad(x), weight, RotaryPhases(cos, sin, phases.widths), identity)
+        )
+
+    def moe(x, *rest):
+        y, r = inner_moe(pad(x), *rest)
+        return cut(y), ops.Routing(*(None if t is None else cut(t) for t in r))
+
+    return replace(
+        k,
+        linear=lambda x, w, b=None: cut(linear(pad(x), w, b)),
+        norm=lambda cfg, x, w: cut(norm(cfg, pad(x), w)),
+        qk_norm_rope=qk,
+        gelu_mlp=lambda x, a, b: cut(gelu_mlp(pad(x), a, b)),
+        swiglu_mlp=lambda x, a, b: cut(swiglu_mlp(pad(x), a, b)),
+        moe=moe,
     )
