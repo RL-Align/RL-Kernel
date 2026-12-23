@@ -701,6 +701,7 @@ def test_another_model_or_reducer_is_found_at_its_first_tensor():
         (dict(seed=18), "manifest", "'seed' differs"),
         (dict(run_id="rollout"), "manifest.run_id", "is the ledger's own"),
         (dict(entry_point="rollout"), "manifest.entry_point", "'rollout'"),
+        (dict(entry_point="operator"), "manifest.entry_point", "'operator'"),
         (dict(state_source="reference"), "manifest.state_source", "'reference'"),
     ],
 )
@@ -886,6 +887,7 @@ def test_input_file_must_hold_the_recorded_tensors(tmp_path):
 @pytest.mark.parametrize(
     "path, value, reseal, reported, reason",
     [
+        ("manifest.inputs[1].nonzero_count", 1, True, "manifest.inputs[1]", "do not match"),
         ("steps[2].sigma", ONE_STAGE_SIGMAS[1], True, "steps[2].sigma", "expected 0.98"),
         ("steps[2].profiles.adapter", "older-lora", True, "steps[2].profiles.adapter", "older"),
         ("steps[2].passes[1].pass_id", "ptb", True, "steps[2].passes[1].pass_id", "'uncond'"),
@@ -894,9 +896,7 @@ def test_input_file_must_hold_the_recorded_tensors(tmp_path):
         ("steps[2].next_latent.audio.sha256", OTHER_SHA, False, "steps[2]", "its digest is not"),
     ],
 )
-def test_reader_rejects_a_step_that_contradicts_the_ledger(
-    path, value, reseal, reported, reason, tmp_path
-):
+def test_reader_rejects_an_edited_ledger(path, value, reseal, reported, reason, tmp_path):
     directory, case = _saved(tmp_path)
     document = _document(case)
     _set(document, path, value)

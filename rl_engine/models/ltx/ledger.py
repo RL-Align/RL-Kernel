@@ -353,8 +353,9 @@ def replay(
     callbacks only: the ledger's steps are read just to compare their digests.
 
     An ``EvidenceError`` names the first tensor that differs, at the end of its step. A callback
-    that raises, or returns a wrong shape or dtype, ends the replay with that error instead. The
-    callbacks must not change the tensors that they get.
+    that raises, or returns something that the replay cannot go on with, such as a velocity of
+    another shape, ends it with that error instead. The callbacks must not change the tensors
+    that they get.
     """
     _check_manifests(ledger.manifest, manifest)
     _require(not ledger.captures, "captures[0]", "was not recomputed")
