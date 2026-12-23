@@ -54,7 +54,9 @@ def test_rollout_projection_bytes(monkeypatch, tokens, rank, pair):
     base = torch.randn(tokens, 1536, device="cuda", dtype=torch.bfloat16)
     slices = [("wq_a", 0, 1024), ("wkv", 1024, 1536)]
     weights = {
-        name: lora.LoraAdapter.init(4096, hi - lo, rank, 19.75, seed=lo, zero_b=False)
+        name: lora.LoraAdapter.init(
+            4096, hi - lo, rank, 19.75 if name == "wq_a" else 7.5, seed=lo, zero_b=False
+        )
         for name, lo, hi in slices
         if pair or lo != 0
     }
@@ -84,6 +86,15 @@ def test_rollout_projection_bytes(monkeypatch, tokens, rank, pair):
     with patch.object(stores, name, wraps=getattr(stores, name)) as write:
         actual = lora.lora_apply(base, x, prepared, slices=slices)
     write.assert_called_once()
+    args = write.call_args.args
+    start = 0 if pair else slices[1][1]
+    assert args[0].is_set_to(base[:, start:])
+    assert args[-1].is_set_to(actual[:, start:])
+    if pair:
+        assert args[2] == weights["wq_a"].scale
+        assert args[4] == weights["wkv"].scale
+    else:
+        assert args[2] == weights["wkv"].scale
     assert len(reference) == 4 * len(weights)
     for a, b in zip([*reference, expected], [*seen, actual], strict=True):
         assert a.dtype == b.dtype and a.shape == b.shape
