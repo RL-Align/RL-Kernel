@@ -262,7 +262,24 @@ def test_wrong_variants_fail(diffusers_wan, monkeypatch):
     ref_bf16, _ = diffusers_rotated_qk(diffusers_wan, monkeypatch, x, x, ref_cos, ref_sin, heads)
     q = x.view(1, seq, heads, 128)
     positions = wan_rope_positions(*grid)
+    _assert_wrong_variants_fail(op, q, positions, ref_fp32, ref_bf16)
 
+
+def test_wrong_variants_fail_without_diffusers():
+    # Check negative-control sensitivity even when the upstream live oracle is absent.
+    # This does not replace the independent rotation-parity test above.
+    op = get_multi_axis_rope_op("reference")
+    grid, heads = (3, 22, 40), 2
+    positions = wan_rope_positions(*grid)
+    cos, sin = build_wan_rope_cos_sin(positions)
+    assert table_sha256(cos, sin) == DIFFUSERS_TABLE_SHA256[grid]
+    q = bf16_values(1, math.prod(grid), heads, 128, seed=1356)
+    ref_fp32 = op(q.float(), cos, sin)
+    ref_bf16 = op(q, cos, sin)
+    _assert_wrong_variants_fail(op, q, positions, ref_fp32, ref_bf16)
+
+
+def _assert_wrong_variants_fail(op, q, positions, ref_fp32, ref_bf16):
     cos, sin = build_wan_rope_cos_sin(positions[:, [0, 2, 1]])
     assert not within(op(q.float(), cos, sin), ref_fp32, torch.float32)
     assert not same_bits(op(q, cos, sin), ref_bf16)
