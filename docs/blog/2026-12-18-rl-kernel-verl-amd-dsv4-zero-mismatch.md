@@ -2,9 +2,7 @@
 
 By RL-Kernel Team and AMD Team
 
-## TL;DR
-
-**Train–rollout consistency for DeepSeek-V4-Flash across three two-node parallel configurations on AMD ROCm.** In collaboration with AMD, we evaluated train–rollout log-probability consistency using 16 AMD Instinct GPUs in three parallel configurations: M2F-1 (Actor EP8 / Rollout TP8), M2F-2 (Actor EP8 / Rollout TP4) and M2F-3 (Actor EP4 / Rollout TP8), all with Actor TP1/PP2 and Rollout PP1/EP1. All three reported a mean absolute log-probability difference of zero.
+**Train–rollout consistency for DeepSeek-V4-Flash across three two-node parallel configurations on AMD ROCm.** In collaboration with AMD, we evaluated train–rollout log-probability consistency using 16 AMD Instinct MI308X GPUs in three parallel configurations: M2F-1 (Actor EP8 / Rollout TP8), M2F-2 (Actor EP8 / Rollout TP4) and M2F-3 (Actor EP4 / Rollout TP8), all with Actor TP1/PP2 and Rollout PP1/EP1. All three reported a mean absolute log-probability difference of zero.
 
 ![Train–rollout mismatch, mean absolute log-probability difference and training reward for M2F-1, M2F-2 and M2F-3](../assets/blog/dsv4-rocm-zero-mismatch/m2f-mismatch.png)
 
@@ -45,7 +43,7 @@ DeepSeek-V4 uses sliding-window attention and compressed KV attention. The numer
 #### CSA / HCA
 
 - **Why it breaks batch invariance.** Prefill and decode may choose different work decomposition, workspace sizes or accumulation order; a discrepancy in selection can also change the compressed entries attended to.
-- **How we solve it.** Use the same fixed AITER sparse-attention profile for native prefill and paged decode, with a consistent BF16 output boundary. Stable Indexer Top-512 breaks score ties by column ID; fixed, no-split-K CK GEMMs align selected projections on gfx942.
+- **How we solve it.** Use the same fixed AITER sparse-attention profile for native prefill and paged decode, with a consistent BF16 output boundary. Stable Indexer Top-512 breaks score ties by column ID; fixed, no-split-K CK GEMMs align selected projections on AMD Instinct GPUs.
 - **Kernels.** Stable Indexer selection ([#704](https://github.com/RL-Align/RL-Kernel/pull/704)), native sparse attention, fixed projection GEMM ([#873](https://github.com/RL-Align/RL-Kernel/pull/873)).
 
 #### KV cache management
@@ -133,7 +131,7 @@ flowchart LR
 
 | Setting | Value |
 | --- | --- |
-| Hardware | 2 nodes × 8 gfx942 GPUs, 192 GiB HBM each |
+| Hardware | 2 nodes × 8 AMD Instinct MI308X GPUs (gfx942), 192 GiB HBM each |
 | Model | DeepSeek-V4-Flash, original 43 layers (checkpoint revision `60d8d707`) |
 | Training / rollout | Megatron-based RL-Kernel actor / vLLM |
 | Algorithm | GRPO (`adv_estimator: grpo`) with verl's `ppo_loss`, one PPO epoch, no KL term in the loss. The 834 tensors synchronised to the rollout after each update are the embedding, output layer and final norm, the mHC parameters, the layer norms, the router weight and bias, the attention sink, and the compressor and indexer small tensors; the FP4/FP8 projection and expert bases are frozen |
@@ -142,7 +140,7 @@ flowchart LR
 | Prompt / response token caps | 1,024 / 7,168 |
 | Training steps | 3 effective updates per configuration; 28 training steps for the M2F-1 performance run |
 | Precision | The exported tensors are BF16, except the mHC parameters, attention sink, compressor and indexer `ape`, and router bias, which are FP32; the frozen bases keep their original FP4/FP8 format |
-| Optimizer | Adam (betas 0.9, 0.999), learning rate 1e-4 decaying linearly to 0 over the training steps (3 steps; 28 in the performance run), no weight decay, gradient clip 1.0; optimizer state offloaded between phases, parameters not offloaded |
+| Optimizer | Adam (betas 0.9, 0.999), constant learning rate `1e-6`, no weight decay, gradient clip 1.0; optimizer state offloaded between phases, parameters not offloaded |
 
 ### Mismatch per step
 
@@ -154,10 +152,9 @@ All three configurations ran on the verl Plugin (RL-Kernel commit `80efd9dd`, [R
 | Raw FP32 mismatched-token count (`mismatch_count`) | 0 | 0 | 0 |
 | Effective GRPO updates | 3 | 3 | 3 |
 | Rollout engines | 2 | 4 | 2 |
-| Response tokens compared, updates 1 / 2 / 3 (`compared_tokens`) | 149,761 / 409,624 / 387,307 | 149,761 / 409,624 / 387,307 | 149,761 / 409,624 / 387,307 |
-| All rollout engines verified (every TP worker, weight versions v0 to v3) | Yes (2 engines) | Yes (4 engines) | Yes (2 engines) |
-| Post-update weight readback (v1 to v3) | Pass | Pass | Pass |
-| Receipt verification (`qualification.json`) | RECEIPTS_VERIFIED | RECEIPTS_VERIFIED | RECEIPTS_VERIFIED |
+| Response tokens compared, updates 1 / 2 / 3 (`compared_tokens`) | 149,761 / 201,456 / 184,674 | 149,761 / 201,456 / 184,674 | 149,761 / 201,456 / 184,674 |
+| Total response tokens compared | 535,891 | 535,891 | 535,891 |
+| Receipt verification | RECEIPTS_VERIFIED | RECEIPTS_VERIFIED | RECEIPTS_VERIFIED |
 
 The actor and rollout do not need identical TP and EP layouts to achieve agreement. M2F-2 distributes rollout across more engines, while M2F-3 changes the actor's expert partitioning. The reported within-configuration agreement is maintained in both cases.
 
@@ -165,41 +162,40 @@ These results demonstrate agreement within each tested configuration. The next s
 
 ### Agreement across configurations
 
-The RL-Kernel#1248 launcher orders the training batch by the data (dataset index, session id, output index) instead of by completion order. With this order, the three configurations, and M2F-1 run twice, are bit-identical in all three updates. The table compares each run with the first M2F-1 run; each cell lists update 1 / 2 / 3.
+The launcher orders samples by dataset index, session ID and output index. With this ordering and per-request sampling seeds, M2F-1, M2F-2 and M2F-3 logged identical values for the four metrics below at each update. We show the shared values once, rounded for readability.
 
-| Run compared with M2F-1 | Samples identical (`response_ids` and `rollout_logprobs`, of 128) | Weights identical (tensors, of 834) | Gradients identical (per-parameter hashes, of 7,704) | Micro-batch order identical (ranks, of 16) |
-| --- | ---: | ---: | ---: | ---: |
-| M2F-1, second run | 128 / 128 / 128 | 834 / 834 / 834 | 7,704 / 7,704 / 7,704 | 16 / 16 / 16 |
-| M2F-2 | 128 / 128 / 128 | 834 / 834 / 834 | 7,704 / 7,704 / 7,704 | 16 / 16 / 16 |
-| M2F-3 | 128 / 128 / 128 | 834 / 834 / 834 | 7,704 / 7,704 / 7,704 | 16 / 16 / 16 |
+| Update | Mean reward | Gradient norm | Actor loss | Mean response length (tokens) |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.453125 | 0.099889 | -0.021319 | 1,170.01 |
+| 2 | 0.218750 | 0.104484 | 0.091690 | 1,573.88 |
+| 3 | 0.578125 | 0.143834 | 0.143520 | 1,442.77 |
 
-The gradient norm is identical in all runs: 0.09988898038864136 / 0.1007295697927475 / 0.052878476679325104.
+This comparison covers aggregate metrics across configurations. Comparing M2F-2 and M2F-3 with M2F-1 at each of the three updates, we also found the response token ids and rollout log-probabilities of all 128 samples, all 834 synchronized weight tensors (by SHA-256), all 7,704 per-parameter gradient hashes and the micro-batch order on all 16 ranks identical. Within each configuration, we separately verified bitwise agreement between actor and rollout log-probabilities for every compared response token.
 
 ### Training stability and performance
 
-Changing TP and EP also changes the number of rollout engines, memory footprint and communication pattern. We track the following metrics alongside numerical consistency.
+We ran M2F-1 for 28 effective GRPO updates using the full DAPO-Math-17k file as the data source, with eight prompts per step, per-request sampling seeds, deterministic batch ordering and raw sample recording disabled. All 28 updates passed receipt verification. Across **6,146,619 response tokens**, we observed **zero raw FP32 mismatches** and a mean absolute log-probability difference of **0.0**.
 
-Performance is measured for M2F-1 over 28 training steps with the first 8 as warmup, on the full DAPO-Math-17k training set with the per-request seed and the deterministic batch order, without raw-data recording. The table gives the mean over the 20 measured steps. These numbers are an unoptimized correctness baseline: vLLM runs in eager mode with prefix caching disabled, the actor update keeps one micro-batch in flight per pipeline stage, and optimizer state is offloaded between phases.
+We excluded the first eight steps as warmup for timing and throughput. The measurements below cover steps 9–28. We ran vLLM in eager mode with prefix caching disabled and offloaded optimizer state between phases.
 
 | Metric | M2F-1 |
 | --- | ---: |
-| End-to-end step time (s) | 5,034.9 |
-| Rollout throughput (response tokens/s) | 81.0 |
-| Actor log-probability and training time (s) | 2,367.1 |
-| Weight synchronization time (s) | 55.2 |
-| Peak GPU memory allocated (GiB) | 116.5 |
+| Mean end-to-end step time (s) | 4,564.9 |
+| Rollout throughput (response tokens/s) | 86.8 |
+| Mean actor log-probability and training time (s) | 2,055.2 |
+| Mean weight update time (s) | 56.5 |
 
-Rollout throughput is the response tokens of the 20 steps divided by the generation time. Peak GPU memory is the maximum allocated memory over all steps and GPUs. In the step time, generation takes 51.9 %, the actor log-probability pass 5.1 %, the actor update 41.9 % and weight synchronization 1.1 %.
+We calculated rollout throughput by dividing total response tokens by total generation time across the 20 measured steps. Generation accounted for 53.7% of step time, actor log-probability recomputation for 4.8%, actor updates for 40.2% and weight updates for 1.2%.
 
-Over the 28 training steps of the M2F-1 performance run, the Plugin's receipt verification (`qualification.json`) reports 28 effective updates, 0 mismatched tokens and a mean absolute train–rollout log-probability difference of 0.0.
+Across all 28 steps, peak PyTorch memory allocation reached **117.16 GiB** for a single process. We also sampled device-wide HBM usage every five seconds with AMD SMI across all 16 GPUs. The highest sample on any one GPU was **139.66 GiB on node 0** and **136.70 GiB on node 1**. Device-wide usage includes memory outside the PyTorch allocator.
 
 ![Training reward, gradient norm, loss and train–rollout KL over 28 steps for M2F-1](../assets/blog/dsv4-rocm-zero-mismatch/m2f1-training-28steps.png)
 
 *Figure 4: Training reward, gradient norm, loss and train–rollout KL divergence over 28 training steps for M2F-1.*
 
-![Step breakdown, rollout throughput and peak GPU memory over 28 steps for M2F-1](../assets/blog/dsv4-rocm-zero-mismatch/m2f1-performance-28steps.png)
+![Step breakdown, rollout throughput and peak GPU HBM usage over 28 steps for M2F-1](../assets/blog/dsv4-rocm-zero-mismatch/m2f1-performance-28steps.png)
 
-*Figure 5: End-to-end training step breakdown, rollout throughput and peak GPU memory for M2F-1 over 28 training steps.*
+*Figure 5: End-to-end training step breakdown, rollout throughput and peak GPU HBM usage for M2F-1 over 28 training steps.*
 
 ## Quick Start
 
@@ -288,13 +284,15 @@ export VALIDATION_DATA=$TRAIN_DATA
 export NODE_IPS=<first node IP>,<second node IP>
 export RAY_ADDRESS=$HEAD_IP:16379
 export OUTPUT=$WORK/runs/m2f2  # on shared storage; must not exist
-export LR=1e-4 WEIGHT_DECAY=0.0 STEPS=3
+export LR=1e-6 WEIGHT_DECAY=0.0 STEPS=3
 export RUNTIME_IMAGE_DIGEST=<image digest>
 timeout 24h bash $RECIPES/models/deepseek-v4/rocm/full-43l-no-dp/run_plugin.sh \
-  --profile M2F-2 --record-raw-data --lr-decay-style linear --fixed-data-order
+  --profile M2F-2 --record-raw-data --lr-decay-style constant --fixed-data-order
 ```
 
-`run_plugin.sh` passes extra arguments to the launcher and the last `--profile` wins: use `--profile M2F-1` (the default) or `--profile M2F-3` for the other configurations. `--lr-decay-style linear` decays the learning rate linearly over the steps and `--fixed-data-order` reads the training data in file order. `--record-raw-data` writes the raw per-sample data of the run. `--no-per-request-seed` leaves the sampling parameters as official verl builds them, and `--no-deterministic-batch-order` leaves the batch order as official verl builds it.
+`run_plugin.sh` passes extra arguments to the launcher and the last `--profile` wins: use `--profile M2F-1` (the default) or `--profile M2F-3` for the other configurations. `--lr-decay-style constant` keeps the learning rate at `1e-6` and `--fixed-data-order` reads the training data in file order. `--record-raw-data` writes the raw per-sample data of the run. `--no-per-request-seed` leaves the sampling parameters as official verl builds them, and `--no-deterministic-batch-order` leaves the batch order as official verl builds it.
+
+The example runs M2F-2 for three updates. For the 28-step measurement, select `--profile M2F-1`, set `STEPS=28`, use the full training file, omit `--record-raw-data` and choose a fresh shared output directory on both nodes. Remove the `timeout 24h` limit because the 28 training steps took 35.72 hours in total.
 
 ## Limitations and Next Steps
 
@@ -346,7 +344,7 @@ Special thanks to the contributors of DeepSeek-V4 support in RL-Kernel and the A
 - Configurable full-depth pipeline splits and fixed MoE output accumulation order; conducted single-node, eight-GPU end-to-end RL experiments and validation.
 
 **[crystalhuanxie-del](https://github.com/crystalhuanxie-del)** (huanxie):
-- Implemented deterministic Indexer Top-512, RoPE and CK output projection kernels, and validated numerical consistency on gfx942.
+- Implemented deterministic Indexer Top-512, RoPE and CK output projection kernels, and validated numerical consistency on AMD Instinct GPUs.
 
 **[a1021223029-lgtm](https://github.com/a1021223029-lgtm)** (Chunhui Shi):
 - Enabled native MI350X support, including FP8 and W4A16, and validated four-layer GRPO training.

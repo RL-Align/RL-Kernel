@@ -86,7 +86,7 @@ DeepSeek-V4.1-Flash MoE with verl (see [Quick Start](#quick-start)).
 | **Model** | Qwen3-8B Dense; DeepSeek-V4-Flash and DeepSeek-V4.1-Flash MoE (LoRA) | More MoE models |
 | **Orchestration** | vime, verl | Miles and AReaL |
 | **Engines** | vLLM rollout; Megatron-LM training (Qwen3-8B), RL-Kernel's own engine (DeepSeek-V4 / V4.1) | More rollout and training engines |
-| **Hardware** | Qwen3-8B: H100 and MI300X; DeepSeek-V4: H200 and AMD gfx942 (two nodes); DeepSeek-V4.1: H200 | DeepSeek-V4.1 on ROCm |
+| **Hardware** | Qwen3-8B: H100 and MI300X; DeepSeek-V4: H200 and MI308X (two nodes); DeepSeek-V4.1: H200 | DeepSeek-V4.1 on ROCm |
 
 ## Benchmark Highlights
 
@@ -122,13 +122,13 @@ RL-Kernel currently supports the following hardware targets.
 | Hardware | Architecture | Software | Status |
 | :--- | :--- | :--- | :--- |
 | NVIDIA H100, H200, GH200 | SM90 | CUDA | **Supported** |
-| AMD Instinct MI300A, MI300X, MI325X | gfx942 | ROCm | **Supported** |
+| AMD Instinct MI300A, MI300X, MI308X, MI325X | gfx942 | ROCm | **Supported** |
 | Huawei Ascend dav_c220 | dav-2201 | CANN 9.1.0 and Ascend C | **Partial** |
 | Moore Threads | In development | MUSA | **In progress** |
 
 Each published run used one eight-GPU node, except DeepSeek-V4-Flash on ROCm,
 which used two. We tested Qwen3-8B on H100 and MI300X, both DeepSeek models on
-H200, and DeepSeek-V4-Flash on 2 x 8 AMD gfx942 GPUs.
+H200, and DeepSeek-V4-Flash on 2 x 8 MI308X GPUs.
 
 ## Quick Start
 
@@ -138,7 +138,7 @@ Pick a model; each link goes to its commands.
 | :--- | :--- | :--- | :--- | :--- |
 | [Qwen3-8B](#qwen3-8b-with-vime) | vime: Megatron-LM training, vLLM rollout | 8 x H100 (CUDA), 8 x MI300X (ROCm) | 0 mismatched tokens over 200 steps | [Blog](docs/blog/2026-09-18-rl-kernel-amd-vime-qwen3-8b-train-rollout-bitwise-consistency.md) |
 | [DeepSeek-V4-Flash](#deepseek-v4-flash-with-verl) | verl: RL-Kernel engine, vLLM rollout, LoRA | 8 x H200 (CUDA) | 0 mismatched tokens over 100 steps, 43 layers | [Blog](docs/blog/2026-12-02-rl-kernel-verl-dsv4-zero-mismatch.md) |
-| [DeepSeek-V4-Flash (ROCm)](#deepseek-v4-flash-on-rocm-with-verl) | verl: RL-Kernel Megatron engine plugin, vLLM rollout | 2 x 8 AMD gfx942 (ROCm) | 0 mismatched tokens in 3 layouts, 43 layers | [Blog](docs/blog/2026-12-18-rl-kernel-verl-amd-dsv4-zero-mismatch.md) |
+| [DeepSeek-V4-Flash (ROCm)](#deepseek-v4-flash-on-rocm-with-verl) | verl: RL-Kernel Megatron engine plugin, vLLM rollout | 2 x 8 MI308X (ROCm) | 0 mismatched tokens in 3 layouts, 43 layers | [Blog](docs/blog/2026-12-18-rl-kernel-verl-amd-dsv4-zero-mismatch.md) |
 | [DeepSeek-V4.1-Flash](#deepseek-v41-flash-with-verl) | verl: RL-Kernel engine, vLLM rollout, LoRA | 8 x H200 (CUDA) | 0 mismatched tokens over 100 steps, 40 layers | [Blog](docs/blog/2026-12-02-rl-kernel-verl-dsv41-zero-mismatch.md) |
 
 ### Qwen3-8B with vime
@@ -218,7 +218,7 @@ for command overrides.
 
 ### DeepSeek-V4-Flash on ROCm with verl
 
-Two nodes with eight gfx942 GPUs each, official verl at `cc35929b` and RL-Kernel at
+Two nodes with eight AMD Instinct MI308X (gfx942) GPUs each, official verl at `cc35929b` and RL-Kernel at
 `15b25b94` on the [`dsv4-rocm`](https://github.com/RL-Align/RL-Kernel/tree/dsv4-rocm) branch.
 RL-Kernel registers its Megatron-based engine through `model.external_lib` and supplies the
 vLLM worker; verl and vLLM are unmodified. The
