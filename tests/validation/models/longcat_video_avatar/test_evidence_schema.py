@@ -31,7 +31,7 @@ def trace():
     )
     video = torch.arange(12, dtype=torch.float32).reshape(1, 2, 2, 1, 3)
     update = torch.tensor([0, 1]).view(1, 1, 2, 1, 1)
-    steps = tuple(
+    steps = [
         TraceStep(
             index=i,
             adapter="dmd" if i < 4 else "opsd",
@@ -42,7 +42,7 @@ def trace():
             ),
         )
         for i in range(8)
-    )
+    ]
     return AvatarTrace(
         profile=profile,
         initial_rng_state=TensorRecord.capture(
@@ -50,9 +50,19 @@ def trace():
         ),
         initial_latents=TensorRecord.capture(video, "BCTHW", role="initial_latents"),
         image_mask=TensorRecord.capture(torch.tensor([[True, False]]), "BT", role="image_mask"),
-        audio_windows=TensorRecord.capture(
-            torch.arange(25).reshape(5, 5), "TW", role="audio_windows"
+        prompt_embeds=TensorRecord.capture(
+            torch.ones(1, 1, 3, 4, dtype=torch.bfloat16), "BNSD", role="prompt_embeds"
         ),
+        prompt_attention_mask=TensorRecord.capture(
+            torch.tensor([[1, 1, 0]]), "BS", role="prompt_attention_mask"
+        ),
+        speech_features=TensorRecord.capture(
+            torch.arange(50.0).reshape(5, 5, 2), "TGD", role="speech_features"
+        ),
+        audio_windows=TensorRecord.capture(
+            torch.arange(-2, 7).clamp(0, 4).unfold(0, 5, 1), "TW", role="audio_windows"
+        ),
+        sigmas=TensorRecord.capture(torch.linspace(1, 0, 9), "S", role="sigmas"),
         steps=steps,
     )
 
@@ -60,10 +70,12 @@ def trace():
 def test_round_trip_preserves_tensor_identity(trace):
     restored = AvatarTrace.from_json(trace.to_json())
     assert restored == trace
-    samples = torch.arange(25).reshape(5, 5)
-    assert restored.audio_windows == TensorRecord.capture(samples, "TW", role="audio_windows")
-    reshaped = TensorRecord.capture(samples.reshape(1, 25), "TW", role="audio_windows")
-    assert restored.audio_windows.sha256 != reshaped.sha256
+    samples = torch.arange(50.0)
+    reshaped = TensorRecord.capture(samples.reshape(1, 5, 10), "TGD", role="speech_features")
+    assert restored.speech_features.sha256 != reshaped.sha256
+    changed = TensorRecord.capture(samples.flip(0).reshape(5, 5, 2), "TGD", role="speech_features")
+    other = replace(trace, speech_features=changed)
+    assert json.loads(other.to_json())["sha256"] != json.loads(trace.to_json())["sha256"]
 
 
 def test_missing_step_and_wrong_phase(trace):
@@ -76,11 +88,28 @@ def test_missing_step_and_wrong_phase(trace):
         AvatarTrace.from_json(json.dumps(data))
 
 
-def test_missing_record_is_a_trace_error(trace):
+@pytest.mark.parametrize(
+    "name", ["image_mask", "prompt_embeds", "prompt_attention_mask", "speech_features", "sigmas"]
+)
+def test_missing_record_is_a_trace_error(trace, name):
     data = json.loads(trace.to_json())
-    del data["image_mask"]
-    with pytest.raises(ValueError, match="image_mask"):
+    del data[name]
+    with pytest.raises(ValueError, match=name):
         AvatarTrace.from_json(json.dumps(data))
+
+
+@pytest.mark.parametrize(
+    "role, layout, values",
+    [
+        ("audio_windows", "TW", [[0, 0, 1, -7, 3]]),
+        ("image_mask", "BT", [[False, False]]),
+        ("image_mask", "BT", [[True, True]]),
+        ("sigmas", "S", torch.linspace(1, 0.1, 9)),
+    ],
+)
+def test_reject_invalid_input_values(role, layout, values):
+    with pytest.raises(ValueError, match=role):
+        TensorRecord.capture(torch.as_tensor(values), layout, role=role)
 
 
 def test_mixed_profiles(trace):
@@ -111,21 +140,22 @@ def test_incomplete_profile(trace, field, value):
         replace(trace.profile, **{field: value})
 
 
-def test_trace_tensor_roles(trace):
-    with pytest.raises(ValueError, match="image_mask"):
-        replace(
-            trace,
-            image_mask=TensorRecord.capture(
-                torch.ones(1, 3, dtype=torch.bool), "BT", role="image_mask"
-            ),
-        )
-    with pytest.raises(ValueError, match="audio indices"):
-        replace(
-            trace,
-            audio_windows=TensorRecord.capture(
-                torch.arange(10).reshape(2, 5), "TW", role="audio_windows"
-            ),
-        )
+@pytest.mark.parametrize(
+    "name, shape",
+    [
+        ("image_mask", [1, 3]),
+        ("audio_windows", [2, 5]),
+        ("prompt_embeds", [1, 2, 3, 4]),
+        ("prompt_attention_mask", [1, 2]),
+        ("speech_features", [5, 4, 2]),
+        ("sigmas", [8]),
+    ],
+)
+def test_mismatched_input_shape(trace, name, shape):
+    data = json.loads(trace.to_json())
+    data[name]["shape"] = shape
+    with pytest.raises(ValueError, match=name):
+        AvatarTrace.from_json(json.dumps(data))
 
 
 def test_reject_prediction_in_latent_slot_even_with_matching_shape(trace):

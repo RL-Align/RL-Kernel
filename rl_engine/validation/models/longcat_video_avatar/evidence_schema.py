@@ -17,7 +17,16 @@ from rl_engine.validation.cross_config.schema import SerializableModel
 
 SCHEMA = "longcat-video-avatar-1.6.ai2v.v1"
 PHASES = ("dmd",) * 4 + ("opsd",) * 4
-INPUTS = ("initial_rng_state", "initial_latents", "image_mask", "audio_windows")
+INPUTS = (
+    "initial_rng_state",
+    "initial_latents",
+    "image_mask",
+    "prompt_embeds",
+    "prompt_attention_mask",
+    "speech_features",
+    "audio_windows",
+    "sigmas",
+)
 
 
 @dataclass(frozen=True)
@@ -81,6 +90,14 @@ class TensorRecord(SerializableModel):
         tensor = tensor.detach().contiguous().cpu()
         if not torch.isfinite(tensor).all():
             raise ValueError(f"nonfinite values in {role}")
+        if role == "audio_windows" and (tensor < 0).any():
+            raise ValueError("audio_windows cannot contain negative indices")
+        if role == "image_mask" and (
+            tensor.ndim != 2 or not tensor[:, :1].all() or tensor[:, 1:].any()
+        ):
+            raise ValueError("image_mask must fix only the first latent frame")
+        if role == "sigmas" and (tensor.ndim != 1 or not tensor.numel() or tensor[-1] != 0):
+            raise ValueError("sigmas must end at zero")
         dtype, shape = str(tensor.dtype), tuple(tensor.shape)
         digest = hashlib.sha256(json.dumps([layout, dtype, shape]).encode())
         # A contiguous singleton slice can still have a non-unit last stride.
@@ -110,10 +127,15 @@ class AvatarTrace(SerializableModel):
     initial_rng_state: TensorRecord
     initial_latents: TensorRecord
     image_mask: TensorRecord
+    prompt_embeds: TensorRecord
+    prompt_attention_mask: TensorRecord
+    speech_features: TensorRecord
     audio_windows: TensorRecord
+    sigmas: TensorRecord
     steps: tuple[TraceStep, ...]
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "steps", tuple(self.steps))
         if len(self.steps) != len(PHASES):
             raise ValueError("expected eight AI2V steps")
         for name in INPUTS:
@@ -127,9 +149,20 @@ class AvatarTrace(SerializableModel):
         batch, _, frames, _, _ = video.shape
         if self.image_mask.spec != ("BT", "torch.bool", (batch, frames)):
             raise ValueError("image_mask must match video batch and time")
+        text = self.prompt_embeds
+        dtype = self.profile.dtype.removeprefix("torch.")
+        if text.spec[:2] != ("BNSD", f"torch.{dtype}") or text.shape[:2] != (batch, 1):
+            raise ValueError("expected prompt_embeds shaped [batch, 1, tokens, channels]")
+        if self.prompt_attention_mask.spec != ("BS", "torch.int64", (batch, text.shape[2])):
+            raise ValueError("prompt_attention_mask must match prompt_embeds")
+        speech = self.speech_features
+        if speech.spec[:2] != ("TGD", "torch.float32") or speech.shape[1] != 5:
+            raise ValueError("expected five FP32 speech_features groups per audio frame")
+        if self.sigmas.spec != ("S", "torch.float32", (len(PHASES) + 1,)):
+            raise ValueError("expected eight FP32 sigmas plus the terminal zero")
         # The first latent covers one frame, each subsequent latent covers four.
         if self.audio_windows.spec != ("TW", "torch.int64", (1 + 4 * (frames - 1), 5)):
-            raise ValueError("expected five audio indices per video frame")
+            raise ValueError("audio_windows must contain five indices per video frame")
         profile_id = self.profile.identity
         for i, step in enumerate(self.steps):
             if type(step.index) is not int or step.index != i or step.adapter != PHASES[i]:
