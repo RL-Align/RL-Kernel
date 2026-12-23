@@ -481,11 +481,15 @@ model re-execution), writing `pareto_report.json` and `pareto_report.md`
   `pareto_eligible=False` with `pareto_optimal=None` instead of being dropped.
   Exclusion reasons are `row_missing`, `invalid_metrics`, `failed_status`,
   `failure_reason`, `selection_mismatch`, `readback_invalid`,
-  `unverified_strict`, `fallback_detected`, `cost_missing`, and
-  `quality_missing` (comma-joined when several apply). `ParetoRow` carries the
-  corresponding `CaseReportRow` fields (`invalid_metrics`, `selection_match`,
-  `readback_valid`, `unverified_strict`, `fallback_detected`, `failure_reason`,
-  `status`) for auditability.
+  `unverified_strict`, `fallback_detected`, `synthetic_model`, `cost_missing`,
+  and `quality_missing` (comma-joined when several apply). `ParetoRow` carries
+  the corresponding `CaseReportRow` fields (`invalid_metrics`,
+  `selection_match`, `readback_valid`, `unverified_strict`,
+  `fallback_detected`, `synthetic_model`, `group_readback_degraded`,
+  `failure_reason`, `status`) for auditability. Synthetic-model rows are
+  excluded from the measured frontier and flagged `[SYNTHETIC]`;
+  `group_readback_degraded` is an audit-only flag (`[READBACK-DEGRADED]`)
+  that does not exclude a row by itself.
 - Cost is `total_ms = rollout_ms + training_ms` (requiring both finite
   non-negative numbers). Quality values must be finite and non-negative; a
   negative quality value is treated as missing (`quality_missing`, excluded
@@ -498,8 +502,10 @@ model re-execution), writing `pareto_report.json` and `pareto_report.md`
   beats it on both minimized axes with at least one strict improvement; exact
   ties are both optimal. Invalid/unverified rows are excluded before dominance
   and cannot dominate valid rows. `cost_vs_native` and `quality_vs_native` are
-  ratios to the `native` row when that reference exists and is positive,
-  otherwise `None`.
+  ratios to the `native` row only when the native baseline itself passes the
+  same eligibility checks (present, valid/verified provenance, finite cost and
+  quality) and its cost and quality references are positive; otherwise every
+  row's ratio is `None`.
 - `build_pareto_report`, `render_pareto_markdown`, and `write_pareto_report`
   are re-exported from `rl_engine.validation.ablation`.
 

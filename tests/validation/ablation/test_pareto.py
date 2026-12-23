@@ -198,15 +198,160 @@ def test_ratios_require_a_finite_native_reference():
     pareto = build_pareto_report(_source(rows))
     native, mid = pareto.rows
 
-    assert native.cost_vs_native == pytest.approx(1.0)
+    assert native.cost_vs_native is None
     assert native.quality_vs_native is None
-    # The native row itself lacks quality evidence, so it is excluded honestly.
+    # The native row itself lacks quality evidence, so it is excluded honestly
+    # and cannot act as the ratio reference for any row.
     assert native.excluded_reason == "quality_missing"
+    assert native.pareto_eligible is False
     assert native.pareto_optimal is None
-    assert mid.cost_vs_native == pytest.approx(1.0)
+    assert mid.cost_vs_native is None
     assert mid.quality_vs_native is None
     assert mid.excluded_reason is None
     assert mid.pareto_optimal is True
+
+
+@pytest.mark.parametrize(
+    ("native_overrides", "expected_reason"),
+    [
+        ({"invalid_metrics": True}, "invalid_metrics"),
+        ({"fallback_detected": True}, "fallback_detected"),
+        ({"readback_valid": False}, "readback_invalid"),
+        ({"synthetic_model": True}, "synthetic_model"),
+        ({"failure_reason": "zero active tokens"}, "failure_reason"),
+        ({"status": "invalid_identity"}, "failed_status"),
+        ({"selection_match": False}, "selection_mismatch"),
+        ({"unverified_strict": True}, "unverified_strict"),
+        ({"cost": None}, "cost_missing"),
+    ],
+)
+def test_disqualified_native_baseline_cannot_reference_ratios(native_overrides, expected_reason):
+    native_kwargs: dict[str, Any] = {
+        "cost": {"rollout_ms": 5.0, "training_ms": 5.0},
+        "mismatch_rate": 0.4,
+    }
+    native_kwargs.update(native_overrides)
+    rows = (
+        _row("native", "native-baseline", **native_kwargs),
+        _row(
+            "strict",
+            "strict",
+            cost={"rollout_ms": 40.0, "training_ms": 40.0},
+            mismatch_rate=0.0,
+        ),
+    )
+    pareto = build_pareto_report(_source(rows))
+    by_id = _by_id(pareto)
+
+    native = by_id["native"]
+    assert native.pareto_eligible is False
+    assert native.pareto_optimal is None
+    assert native.excluded_reason == expected_reason
+    assert all(row.cost_vs_native is None for row in pareto.rows)
+    assert all(row.quality_vs_native is None for row in pareto.rows)
+    assert by_id["strict"].pareto_eligible is True
+    assert by_id["strict"].pareto_optimal is True
+
+
+def test_synthetic_model_rows_are_excluded_from_measured_frontier(tmp_path):
+    rows = (
+        _row(
+            "native",
+            "native-baseline",
+            cost={"rollout_ms": 10.0, "training_ms": 10.0},
+            mismatch_rate=0.2,
+        ),
+        _row(
+            "synthetic-cheap",
+            "single-group",
+            cost={"rollout_ms": 1.0, "training_ms": 1.0},
+            mismatch_rate=0.0,
+            synthetic_model=True,
+        ),
+    )
+    pareto = build_pareto_report(_source(rows))
+    paths = write_pareto_report(pareto, tmp_path / "out")
+    payload = json.loads(paths["json"].read_text(encoding="utf-8"))
+    markdown = paths["markdown"].read_text(encoding="utf-8")
+    by_id = _by_id(pareto)
+
+    synthetic = by_id["synthetic-cheap"]
+    assert synthetic.synthetic_model is True
+    assert synthetic.pareto_eligible is False
+    assert synthetic.pareto_optimal is None
+    assert synthetic.excluded_reason == "synthetic_model"
+    assert synthetic.cost_total_ms == pytest.approx(2.0)
+    assert synthetic.quality_value == pytest.approx(0.0)
+    # The cheaper, zero-error synthetic row must not dominate the real baseline.
+    assert by_id["native"].pareto_eligible is True
+    assert by_id["native"].pareto_optimal is True
+
+    synthetic_payload = payload["rows"][1]
+    assert synthetic_payload["synthetic_model"] is True
+    assert synthetic_payload["group_readback_degraded"] is False
+    assert synthetic_payload["excluded_reason"] == "synthetic_model"
+    assert synthetic_payload["pareto_eligible"] is False
+    assert synthetic_payload["pareto_optimal"] is None
+
+    header = next(line for line in markdown.splitlines() if line.startswith("| case_id |"))
+    columns = [cell.strip() for cell in header.strip("|").split("|")]
+    synthetic_line = next(
+        line for line in markdown.splitlines() if line.startswith("| synthetic-cheap |")
+    )
+    synthetic_cells = [cell.strip() for cell in synthetic_line.strip("|").split("|")]
+    cells = dict(zip(columns, synthetic_cells, strict=True))
+    assert cells["flags"] == "[SYNTHETIC]"
+    assert cells["pareto_eligible"] == "no"
+    assert cells["pareto_optimal"] == "-"
+    assert cells["excluded_reason"] == "synthetic_model"
+
+
+def test_group_readback_degraded_is_audited_without_excluding_row(tmp_path):
+    rows = (
+        _row(
+            "native",
+            "native-baseline",
+            cost={"rollout_ms": 10.0, "training_ms": 10.0},
+            mismatch_rate=0.2,
+        ),
+        _row(
+            "degraded-but-valid",
+            "single-group",
+            cost={"rollout_ms": 15.0, "training_ms": 15.0},
+            mismatch_rate=0.05,
+            group_readback_degraded=True,
+        ),
+    )
+    pareto = build_pareto_report(_source(rows))
+    paths = write_pareto_report(pareto, tmp_path / "out")
+    payload = json.loads(paths["json"].read_text(encoding="utf-8"))
+    markdown = paths["markdown"].read_text(encoding="utf-8")
+    by_id = _by_id(pareto)
+
+    degraded = by_id["degraded-but-valid"]
+    assert degraded.group_readback_degraded is True
+    assert degraded.pareto_eligible is True
+    assert degraded.pareto_optimal is True
+    assert degraded.excluded_reason is None
+
+    degraded_payload = payload["rows"][1]
+    assert degraded_payload["group_readback_degraded"] is True
+    assert degraded_payload["synthetic_model"] is False
+    assert degraded_payload["pareto_eligible"] is True
+    assert degraded_payload["pareto_optimal"] is True
+    assert degraded_payload["excluded_reason"] is None
+
+    header = next(line for line in markdown.splitlines() if line.startswith("| case_id |"))
+    columns = [cell.strip() for cell in header.strip("|").split("|")]
+    degraded_line = next(
+        line for line in markdown.splitlines() if line.startswith("| degraded-but-valid |")
+    )
+    degraded_cells = [cell.strip() for cell in degraded_line.strip("|").split("|")]
+    cells = dict(zip(columns, degraded_cells, strict=True))
+    assert cells["flags"] == "[READBACK-DEGRADED]"
+    assert cells["pareto_eligible"] == "yes"
+    assert cells["pareto_optimal"] == "yes"
+    assert cells["excluded_reason"] == "-"
 
 
 def test_ratios_without_a_native_row_are_none():
@@ -578,7 +723,8 @@ def test_markdown_escapes_cells_and_marks_missing_values():
     header = next(line for line in markdown.splitlines() if line.startswith("| case_id |"))
     columns = [cell.strip() for cell in header.strip("|").split("|")]
     absent_line = next(line for line in markdown.splitlines() if line.startswith("| bad id |"))
-    cells = dict(zip(columns, [cell.strip() for cell in absent_line.strip("|").split("|")]))
+    absent_cells = [cell.strip() for cell in absent_line.strip("|").split("|")]
+    cells = dict(zip(columns, absent_cells, strict=True))
     assert cells["case_id"] == "bad id"
     assert cells["present"] == "no"
     assert cells["pareto_eligible"] == "no"
@@ -617,6 +763,8 @@ def test_write_pareto_report_outputs_json_and_markdown(tmp_path):
     assert payload["rows"][0]["readback_valid"] is None
     assert payload["rows"][0]["unverified_strict"] is False
     assert payload["rows"][0]["fallback_detected"] is False
+    assert payload["rows"][0]["synthetic_model"] is False
+    assert payload["rows"][0]["group_readback_degraded"] is False
     assert payload["rows"][0]["failure_reason"] is None
     assert payload["rows"][0]["status"] == "pass"
     assert payload["rows"][2]["pareto_optimal"] is True
@@ -678,7 +826,8 @@ def test_invalid_rows_are_rendered_and_serialized_with_flags(tmp_path):
     invalid_line = next(
         line for line in markdown.splitlines() if line.startswith("| invalid-cheap |")
     )
-    cells = dict(zip(columns, [cell.strip() for cell in invalid_line.strip("|").split("|")]))
+    invalid_cells = [cell.strip() for cell in invalid_line.strip("|").split("|")]
+    cells = dict(zip(columns, invalid_cells, strict=True))
     assert cells["pareto_eligible"] == "no"
     assert cells["pareto_optimal"] == "-"
     assert cells["status"] == "pass"

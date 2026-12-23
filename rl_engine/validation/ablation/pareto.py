@@ -56,6 +56,7 @@ EXCLUDED_SELECTION_MISMATCH = "selection_mismatch"
 EXCLUDED_READBACK_INVALID = "readback_invalid"
 EXCLUDED_UNVERIFIED_STRICT = "unverified_strict"
 EXCLUDED_FALLBACK_DETECTED = "fallback_detected"
+EXCLUDED_SYNTHETIC_MODEL = "synthetic_model"
 EXCLUDED_COST_MISSING = "cost_missing"
 EXCLUDED_QUALITY_MISSING = "quality_missing"
 
@@ -111,6 +112,8 @@ class ParetoRow(SerializableModel):
     clip_rate: Optional[float] = None
     tis_trunc_rate: Optional[float] = None
     schema_version: str = PARETO_REPORT_SCHEMA_VERSION
+    synthetic_model: bool = False
+    group_readback_degraded: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "present", bool(self.present))
@@ -118,6 +121,8 @@ class ParetoRow(SerializableModel):
         object.__setattr__(self, "invalid_metrics", bool(self.invalid_metrics))
         object.__setattr__(self, "unverified_strict", bool(self.unverified_strict))
         object.__setattr__(self, "fallback_detected", bool(self.fallback_detected))
+        object.__setattr__(self, "synthetic_model", bool(self.synthetic_model))
+        object.__setattr__(self, "group_readback_degraded", bool(self.group_readback_degraded))
 
 
 @dataclass(frozen=True)
@@ -156,8 +161,11 @@ def build_pareto_report(
     native_cost_total: Optional[float] = None
     native_quality: Optional[float] = None
     if native_row is not None:
-        native_cost_total = _extract_cost(native_row.cost)[2]
-        native_quality = _clean_non_negative_number(getattr(native_row, quality_metric, None))
+        cand_cost_total = _extract_cost(native_row.cost)[2]
+        cand_quality = _clean_non_negative_number(getattr(native_row, quality_metric, None))
+        if not _exclusion_reasons(native_row, cand_cost_total, cand_quality):
+            native_cost_total = cand_cost_total
+            native_quality = cand_quality
 
     rows: list[ParetoRow] = []
     for matrix_row in report.rows:
@@ -183,6 +191,8 @@ def build_pareto_report(
                 readback_valid=matrix_row.readback_valid,
                 unverified_strict=bool(matrix_row.unverified_strict),
                 fallback_detected=bool(matrix_row.fallback_detected),
+                synthetic_model=bool(matrix_row.synthetic_model),
+                group_readback_degraded=bool(matrix_row.group_readback_degraded),
                 failure_reason=matrix_row.failure_reason,
                 status=str(matrix_row.status),
                 mismatch_rate=_clean_non_negative_number(matrix_row.mismatch_rate),
@@ -270,6 +280,8 @@ def _exclusion_reasons(
         reasons.append(EXCLUDED_UNVERIFIED_STRICT)
     if matrix_row.fallback_detected:
         reasons.append(EXCLUDED_FALLBACK_DETECTED)
+    if matrix_row.synthetic_model:
+        reasons.append(EXCLUDED_SYNTHETIC_MODEL)
     if total_ms is None:
         reasons.append(EXCLUDED_COST_MISSING)
     elif quality_value is None:
@@ -338,6 +350,10 @@ def _format_validity_flags(row: ParetoRow) -> str:
         tags.append("[FAILED-STATUS]")
     if row.failure_reason:
         tags.append("[FAILURE]")
+    if row.synthetic_model:
+        tags.append("[SYNTHETIC]")
+    if row.group_readback_degraded:
+        tags.append("[READBACK-DEGRADED]")
     return " ".join(tags) if tags else "-"
 
 
