@@ -4,6 +4,7 @@
 """Row 20 tests on synthetic fixtures with a stub denoiser. No network, no GPU."""
 
 import json
+import math
 from dataclasses import replace
 
 import pytest
@@ -18,14 +19,18 @@ from rl_engine.models.sana_video25.evidence import (
     SourceRevision,
     StepLedger,
     StreamGuidance,
+    StreamPair,
+    TensorRecord,
     TensorStore,
     compute_profile_digest,
 )
-from rl_engine.reference.sana_video25.base_schedule_rng import initial_noise, sigma_tables
+from rl_engine.reference.sana_video25.base_schedule_rng import initial_noise, rollout, sigma_tables
 
 pytestmark = pytest.mark.unit
-STEPS, GUIDED = 5, (0, 3)
-ALL_CALLS = [(0, False), (0, True), (1, False), (2, False), (3, False), (3, True), (4, False)]
+STEPS, NOISE = 5, initial_noise((2, 2, 1, 2, 2), (2, 3, 2), 3)
+SIGMAS = [table.tolist() for table in sigma_tables(STEPS)]
+GUIDANCE = tuple(StreamGuidance(video=i < 2, audio=i < 1) for i in range(STEPS))
+ALL_CALLS = [(0, False), (0, True), (1, False), (1, True), (2, False), (3, False), (4, False)]
 CHECKPOINT = ArtifactRef("fixture", "none", 0, "0" * 64)
 PROFILE = {
     "profile_id": "synthetic-cpu",
@@ -34,30 +39,40 @@ PROFILE = {
 }
 
 
-class Stub:
-    """Denoiser with power-of-two coefficients; ``calls`` lists ``(step, null)`` in call order."""
+def check_sigmas(step, *sigmas):
+    """Both callbacks get the sigmas of their step, one per row of the batch."""
+    assert [sigma.tolist() for sigma in sigmas] == [[table[step]] * 2 for table in SIGMAS]
 
+
+class Stub:
     def __init__(self, scale=0.5):
         self.scale, self.calls = scale, []
 
     def __call__(self, video, audio, sigma_v, sigma_a, step, null):
         self.calls.append((step, null))
+        check_sigmas(step, sigma_v, sigma_a)
         k = self.scale * (0.25 if null else 1.0)
-        v = k * video - 0.25 * video.flip(-1) + 0.125 * sigma_v.view(-1, 1, 1, 1, 1)
-        return v, k * audio.roll(1, dims=1) + 0.25 * sigma_a.view(-1, 1, 1)
+        v = k * video - 0.25 * video.flip(-1) + 0.125 * sigma_v[:, None, None, None, None]
+        return v, k * audio.roll(1, dims=1) + 0.25 * sigma_a[:, None, None]
 
 
-def make_guide(*steps):
+def make_guide(video_above=0.96, audio_above=0.95):
     def guide(step, sigma_v, sigma_a, velocity, call_null):
-        if step not in steps:
+        check_sigmas(step, sigma_v, sigma_a)
+        flags = bool(sigma_v[0] > video_above), bool(sigma_a[0] > audio_above)
+        if not any(flags):
             return velocity
-        # In place, as a real guide may: 2 * velocity - null, written into the null video.
-        return call_null()[0].mul_(-1.0).add_(velocity[0], alpha=2.0), velocity[1]
+        null = call_null(StreamGuidance(*flags))
+        # Written into the null velocity, as a real guide may.
+        return tuple(
+            n.mul_(-1.0).add_(v, alpha=2.0) if guided else v
+            for v, n, guided in zip(velocity, null, flags, strict=True)
+        )
 
     return guide
 
 
-GUIDE = make_guide(*GUIDED)
+GUIDE = make_guide()
 
 
 @pytest.fixture
@@ -67,11 +82,9 @@ def store(tmp_path):
 
 @pytest.fixture
 def manifest(store):
-    video, audio = initial_noise((2, 2, 1, 2, 2), (2, 3, 2), 7)
-    sigmas = [tuple(table.tolist()) for table in sigma_tables(STEPS)]
     inputs = {
-        "video_latent_init": video,
-        "audio_latent_init": audio,
+        "video_latent_init": NOISE[0],
+        "audio_latent_init": NOISE[1],
         "text_features": torch.zeros(1, 3, 8),
         "text_mask": torch.ones(1, 3, dtype=torch.bool),
     }
@@ -82,12 +95,10 @@ def manifest(store):
         profile=PROFILE | {"profile_digest": compute_profile_digest(PROFILE)},
         reference=revision,
         candidate=revision,
-        artifacts={"base": CHECKPOINT},
-        adapter=AdapterProvenance.base("base"),
+        artifacts={"other": replace(CHECKPOINT, id="other"), "weights": CHECKPOINT},
+        adapter=AdapterProvenance.base("weights"),
         inputs={name: store.put(tensor) for name, tensor in inputs.items()},
-        schedule=Schedule(
-            STEPS, *sigmas, tuple(StreamGuidance(i in GUIDED, False) for i in range(STEPS))
-        ),
+        schedule=Schedule(STEPS, *SIGMAS, GUIDANCE),
         fps=24,
         prompt_id="synthetic",
         tool="tests",
@@ -97,37 +108,55 @@ def manifest(store):
 
 @pytest.fixture
 def ledger(manifest, store):
-    return ref.record(Stub(), manifest, store, 7, guide=GUIDE, eta=0.5)
+    return ref.record(Stub(), GUIDE, manifest, store, seed=7)
 
 
-def expect_reject(manifest, ledger, store, message, calls=0, stub=None, **options):
+def pair(tensors):
+    return StreamPair(*map(TensorRecord.from_tensor, tensors))
+
+
+def expect_reject(manifest, ledger, store, message, calls=0, stub=None, guide=GUIDE, **options):
     """Replay must raise ``message`` after exactly the first ``calls`` denoiser calls."""
-    stub = stub or Stub()
-    options = {"checkpoint": CHECKPOINT, "guide": GUIDE, "eta": 0.5} | options
+    stub, options = stub or Stub(), {"checkpoint": CHECKPOINT} | options
     with pytest.raises(ValueError, match=message):
-        ref.replay(stub, manifest, ledger, store, **options)
+        ref.replay(stub, guide, manifest, ledger, store, **options)
     assert stub.calls == ALL_CALLS[:calls]
 
 
-def test_replay_from_files(manifest, ledger, store, tmp_path):
+def test_record(manifest, ledger, store):
+    """The ledger holds what the row 04 rollout gives for the same seed, denoiser and guide."""
+    stub, pairs = Stub(), []
+
+    def velocity_fn(video, audio, sigma_v, sigma_a, step):
+        def call(null):
+            velocity = stub(video, audio, sigma_v, sigma_a, step, null)
+            pairs.append(pair(velocity))
+            return velocity
+
+        pairs.append(pair((video, audio)))
+        velocity = GUIDE(step, sigma_v, sigma_a, call(False), lambda guided: call(True))
+        pairs.append(pair(velocity))
+        return velocity
+
+    *final, draws = rollout(velocity_fn, *NOISE, 7, steps=STEPS)
+    names = ("latent_before", "cond_velocity", "null_velocity", "guided_velocity")
+    recorded = (getattr(step, name) for step in ledger.steps for name in names)
+    assert [p for p in recorded if p] == pairs
+    noise = [TensorRecord.from_tensor(noise) for _, _, noise in draws]
+    assert [draw.noise for step in ledger.steps for draw in step.renoise_draws] == noise
+    assert ledger.steps[-1].latent_after == pair(final)
+    assert ref.record(Stub(), GUIDE, manifest, store, draws=draws) == ledger
+
+
+def test_replay(manifest, ledger, store, tmp_path):
     ref.write(tmp_path, manifest, ledger)
-    assert ref.read(tmp_path) == (manifest, ledger)
+    documents = ref.read(tmp_path)
+    assert documents == (manifest, ledger)
     stub = Stub()
-    options = {"checkpoint": CHECKPOINT, "guide": GUIDE, "eta": 0.5}
-    final = ref.replay(stub, *ref.read(tmp_path), store, **options)
-    last = ledger.steps[-1].latent_after
-    assert torch.equal(final[0], store.load(last.video))
-    assert torch.equal(final[1], store.load(last.audio))
+    with torch.device("meta"):  # the stored tensors decide on the device, not the default
+        final = ref.replay(stub, GUIDE, *documents, store, checkpoint=CHECKPOINT)
+    assert pair(final) == ledger.steps[-1].latent_after
     assert stub.calls == ALL_CALLS
-
-
-def test_record_copies(ledger, store):
-    # The guide overwrites the null video with the guided one, so a ledger that stored
-    # references would hold the guided value twice.
-    step = ledger.steps[0]
-    pairs = step.guided_velocity, step.cond_velocity, step.null_velocity
-    guided, velocity, null = (store.load(pair.video) for pair in pairs)
-    assert torch.equal(guided, 2.0 * velocity - null) and not torch.equal(guided, null)
 
 
 @pytest.mark.parametrize(
@@ -149,51 +178,109 @@ def test_draw_order(manifest, ledger, tmp_path, edit, message):
         ref.read(tmp_path)
 
 
-def test_checkpoint(manifest, ledger, store):
-    other = replace(CHECKPOINT, id="other")
-    expect_reject(manifest, ledger, store, "checkpoint is .*'fixture'", checkpoint=other)
+@pytest.mark.parametrize(
+    ("field", "value"), [("id", "other"), ("revision", "other"), ("size", 1), ("sha256", "1" * 64)]
+)
+def test_checkpoint(manifest, ledger, store, field, value):
+    other = replace(CHECKPOINT, **{field: value})
+    expect_reject(manifest, ledger, store, "ledger's checkpoint is", checkpoint=other)
 
 
-def test_eta(manifest, ledger, store):
-    expect_reject(manifest, ledger, store, "step 1: video latent_before", 2, eta=0.5000001)
+def test_seals(manifest, ledger, store):
+    changed = replace(manifest, tool_version="2")
+    expect_reject(changed, ledger, store, "manifest_digest: corrupted")
+    sealed = replace(changed, manifest_digest=changed.compute_digest())
+    expect_reject(sealed, ledger, store, "ledger.manifest_digest")
+    steps = (replace(ledger.steps[0], step_digest="0" * 64), *ledger.steps[1:])
+    expect_reject(manifest, replace(ledger, steps=steps), store, "step_digest: corrupted")
 
 
-def test_sigmas(manifest, ledger, store):
-    schedule = manifest.schedule
-    other = replace(manifest, schedule=replace(schedule, audio_sigmas=schedule.video_sigmas))
-    expect_reject(other, ledger, store, "audio_sigmas: not the sigma table")
-    with pytest.raises(ValueError, match="audio_sigmas: not the sigma table"):
-        ref.record(Stub(), other, store)
+def test_stored_bytes(manifest, ledger, store):
+    for tensor in (ledger.steps[2].cond_velocity.audio, manifest.inputs["text_features"]):
+        path = store.path_for(tensor.sha256)
+        path.write_bytes(b"x" * tensor.nbytes)
+        expect_reject(manifest, ledger, store, f"recorded {tensor.sha256}")
+        path.unlink()
+        expect_reject(manifest, ledger, store, f"no stored bytes for sha256 {tensor.sha256}")
 
 
-def test_guidance_flag(manifest, ledger, store):
-    message = "step 3: guidance flag"
-    expect_reject(manifest, ledger, store, message, 5, guide=make_guide(0))  # call missing
-    # A null call the ledger does not have is refused before it reaches the denoiser.
-    message = "step 1: guidance flag"
-    expect_reject(manifest, ledger, store, message, 3, guide=make_guide(0, 1, 3))
+def test_first_latents(manifest, ledger, store, monkeypatch):
+    """Both sides notice a rollout that does not start from the latents of the manifest."""
+
+    def moved(velocity_fn, video, audio, **options):
+        return rollout(velocity_fn, video + 1.0, audio, **options)
+
+    monkeypatch.setattr(ref.base, "rollout", moved)
+    expect_reject(manifest, ledger, store, "step 0: video latent_before")
+    with pytest.raises(ValueError, match="latent_before.video: is not manifest"):
+        ref.record(Stub(), GUIDE, manifest, store)
 
 
-def test_denoiser_change(manifest, ledger, store):
-    expect_reject(manifest, ledger, store, "step 0: video cond_velocity", 1, stub=Stub(1.0))
+@pytest.mark.parametrize("stream", ["video", "audio"])
+def test_sigmas(manifest, ledger, store, stream):
+    """A table that was computed in float64 differs from the one the rollout uses."""
+    message, name = "sigmas are not those of 5 steps", f"{stream}_sigmas"
+    first, second, *rest = getattr(manifest.schedule, name)
+    sigmas = (first, math.nextafter(second, 0.0), *rest)
+    schedule = replace(manifest.schedule, **{name: sigmas})
+    changed = replace(manifest, schedule=schedule)
+    sealed = replace(changed, manifest_digest=changed.compute_digest())
+    with pytest.raises(ValueError, match=message):
+        ref.record(Stub(), GUIDE, sealed, store)
+    steps = [replace(s, **{f"sigma_{stream}": sigmas[s.step : s.step + 2]}) for s in ledger.steps]
+    expect_reject(sealed, StepLedger.create(manifest=sealed, steps=steps), store, message)
+    other = StepLedger.create(manifest=changed, steps=steps)  # carries the seal of ``manifest``
+    expect_reject(manifest, other, store, rf"steps\[0\].sigma_{stream}")
+
+
+@pytest.mark.parametrize("eta", [0.0, 0.5])
+def test_eta(manifest, ledger, store, eta):
+    expect_reject(manifest, ledger, store, "step 0: video latent_after", 2, eta=eta)
+    other = ref.record(Stub(), GUIDE, manifest, store, seed=7, eta=eta)
+    ref.replay(Stub(), GUIDE, manifest, other, store, checkpoint=CHECKPOINT, eta=eta)
 
 
 @pytest.mark.parametrize(
-    ("step", "name", "stream", "message", "calls"),
+    ("bounds", "message", "calls"),
     [
-        (1, "cond_velocity", "video", "step 1: video cond_velocity", 3),
-        (3, "null_velocity", "audio", "step 3: audio null_velocity", 6),
-        (3, "guided_velocity", "video", "step 3: video guided_velocity", 6),
-        (4, "latent_after", "audio", "step 4: audio latent_after", 7),
+        ({"video_above": 1.0}, r"step 0: .*video=False.* has .*video=True", 1),
+        ({"video_above": 0.99}, r"step 1: .*video=False.* has .*video=True", 3),
+        ({"audio_above": 0.9}, r"step 1: .*audio=True.* has .*audio=False", 3),
+        ({"video_above": 0.94}, r"step 2: .*video=True.* has .*video=False", 5),
+    ],
+    ids=["one stream", "call missing", "other stream", "extra call"],
+)
+def test_guidance_flag(manifest, ledger, store, bounds, message, calls):
+    guide = make_guide(**bounds)
+    expect_reject(manifest, ledger, store, message, calls, guide=guide)
+    with pytest.raises(ValueError, match=message):
+        ref.record(Stub(), guide, manifest, store)
+
+
+def test_denoiser_change(manifest, ledger, store):
+    stub = Stub(0.5 + 2**-24)
+    expect_reject(manifest, ledger, store, "step 0: video cond_velocity", 1, stub=stub)
+
+
+@pytest.mark.parametrize("stream", ["video", "audio"])
+@pytest.mark.parametrize(
+    ("step", "name", "calls"),
+    [
+        (1, "cond_velocity", 3),
+        (1, "null_velocity", 4),
+        (1, "guided_velocity", 4),
+        (2, "cond_velocity", 5),
+        (2, "guided_velocity", 5),
+        (4, "latent_after", 7),
     ],
 )
-def test_tensor_change(manifest, ledger, store, step, name, stream, message, calls):
+def test_tensor_change(manifest, ledger, store, step, name, stream, calls):
     steps = list(ledger.steps)
-    pair = getattr(steps[step], name)
-    changed = store.put(store.load(getattr(pair, stream)) + 1.0)
-    steps[step] = replace(steps[step], **{name: replace(pair, **{stream: changed})})
+    recorded = getattr(steps[step], name)
+    changed = store.put(store.load(getattr(recorded, stream)) + 1.0)
+    steps[step] = replace(steps[step], **{name: replace(recorded, **{stream: changed})})
     sealed = StepLedger.create(manifest=manifest, steps=steps)
-    expect_reject(manifest, sealed, store, message, calls)
+    expect_reject(manifest, sealed, store, f"step {step}: {stream} {name}", calls)
 
 
 def test_noise_change(manifest, ledger, store):
@@ -202,4 +289,4 @@ def test_noise_change(manifest, ledger, store):
     noise = store.put(-store.load(audio.noise))
     steps[1] = replace(steps[1], renoise_draws=(video, replace(audio, noise=noise)))
     sealed = StepLedger.create(manifest=manifest, steps=steps)
-    expect_reject(manifest, sealed, store, "step 2: audio latent_before", 3)
+    expect_reject(manifest, sealed, store, "step 1: audio latent_after", 4)

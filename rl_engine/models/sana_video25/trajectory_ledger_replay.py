@@ -1,12 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""SANA-Video 2.5 trajectory ledger, replay and raw denoiser callback (RFC #1177 row 20).
-
-``record`` runs the row 04 rollout through the callback, stores every tensor and returns the
-sealed row 02 ledger. ``replay`` feeds the recorded draws back, recomputes every model output
-through the callback and raises at the first tensor that differs from its record.
-"""
+"""SANA-Video 2.5 trajectory ledger, replay and raw denoiser callback (RFC #1177 row 20)."""
 
 from collections.abc import Callable
 from pathlib import Path
@@ -14,13 +9,14 @@ from pathlib import Path
 import torch
 
 from rl_engine.models.sana_video25.evidence import (
+    INITIAL_LATENT_INPUTS,
     ArtifactRef,
     EvidenceManifest,
     NoiseDraw,
-    Schedule,
     StepGuidance,
     StepLedger,
     StepRecord,
+    StreamGuidance,
     StreamPair,
     TensorStore,
     load_evidence,
@@ -31,14 +27,14 @@ from rl_engine.reference.sana_video25 import base_schedule_rng as base
 
 Pair = tuple[torch.Tensor, torch.Tensor]
 # ``denoise(video, audio, sigma_v, sigma_a, step, null) -> (velocity_v, velocity_a)``. Raw
-# velocities, before guidance, shaped like the latents. ``null`` selects the empty-text call.
-# Each call returns new tensors and leaves its inputs alone. The rollout and the training entry
-# point both reach the denoiser through this signature.
+# velocities, before guidance, with the shape and device of the latents. ``null`` selects the
+# empty-text call. Each call returns new tensors and leaves its inputs alone. The rollout and the
+# training entry point each bind their text, mask and frame rate and then share this signature.
 DenoiseFn = Callable[[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, bool], Pair]
 # ``guide(step, sigma_v, sigma_a, velocity, call_null) -> (velocity_v, velocity_a)`` owns the
-# guidance arithmetic (row 16). It calls ``call_null()`` once when the manifest's schedule
-# guides a stream at this step, and not at all otherwise.
-GuideFn = Callable[[int, torch.Tensor, torch.Tensor, Pair, Callable[[], Pair]], Pair]
+# guidance arithmetic (row 16) and leaves the sigmas alone. At a step that guides a stream it
+# calls ``call_null(guided)`` once, where ``guided`` names the streams it guides.
+GuideFn = Callable[[int, torch.Tensor, torch.Tensor, Pair, Callable[[StreamGuidance], Pair]], Pair]
 
 
 def write(root: Path, manifest: EvidenceManifest, ledger: StepLedger) -> None:
@@ -47,117 +43,108 @@ def write(root: Path, manifest: EvidenceManifest, ledger: StepLedger) -> None:
     (root / "ledger.json").write_text(ledger.to_json(), encoding="utf-8")
 
 
-def read(root: Path) -> tuple[EvidenceManifest, StepLedger]:
-    manifest, ledger = (load_evidence(root / name) for name in ("manifest.json", "ledger.json"))
-    ledger.validate(manifest)
-    return manifest, ledger
+def read(root: Path):
+    """Return the manifest and the ledger. ``replay`` checks that they belong together."""
+    return load_evidence(root / "manifest.json"), load_evidence(root / "ledger.json")
 
 
-def _check_sigmas(schedule: Schedule) -> None:
-    tables = base.sigma_tables(schedule.num_steps)
-    for stream, table in zip(base.STREAMS, tables, strict=True):
-        if getattr(schedule, f"{stream}_sigmas") != tuple(table.tolist()):
-            raise ValueError(f"schedule.{stream}_sigmas: not the sigma table of the sampler")
+def _run_rollout(denoise, guide, manifest, store, on_pair, **options):
+    """Row 04 rollout of the manifest's case. ``on_pair(step, name, pair)`` gets every pair."""
+    schedule = manifest.schedule
+    tables = [tuple(table.tolist()) for table in base.sigma_tables(schedule.num_steps, "cpu")]
+    if [schedule.video_sigmas, schedule.audio_sigmas] != tables:
+        raise ValueError(f"the schedule's sigmas are not those of {schedule.num_steps} steps")
 
-
-def _wrap_denoiser(denoise: DenoiseFn, guide: GuideFn | None, on_pair: Callable, on_flag: Callable):
-    """Row 04 ``velocity_fn`` that hands each pair to ``on_pair(step, name, pair)`` as it appears.
-
-    ``on_flag(step, True)`` runs before the null call and ``on_flag(step, False)`` when a
-    step ends without one.
-    """
+    def check_guidance(step, guided):
+        if guided != (planned := schedule.guidance[step]):
+            raise ValueError(f"step {step}: {guided}, the schedule has {planned}")
 
     def velocity_fn(video, audio, sigma_v, sigma_a, step):
-        ran = False
+        null = None
 
-        def call_null() -> Pair:
-            nonlocal ran
-            on_flag(step, True)
-            ran = True
+        def call_null(guided):
+            nonlocal null
+            check_guidance(step, guided)
             null = denoise(video, audio, sigma_v, sigma_a, step, True)
             on_pair(step, "null_velocity", null)
             return null
 
-        on_pair(step, "latent_before", (video, audio))
+        last, name = (step - 1, "latent_after") if step else (0, "latent_before")
+        on_pair(last, name, (video, audio))
         velocity = denoise(video, audio, sigma_v, sigma_a, step, False)
         on_pair(step, "cond_velocity", velocity)
-        if guide is not None:
-            velocity = guide(step, sigma_v, sigma_a, velocity, call_null)
-        if not ran:
-            on_flag(step, False)
+        velocity = guide(step, sigma_v, sigma_a, velocity, call_null)
+        if null is None:
+            check_guidance(step, StreamGuidance(False, False))
         on_pair(step, "guided_velocity", velocity)
         return velocity
 
-    return velocity_fn
+    initial = (store.load(manifest.inputs[name]) for name in INITIAL_LATENT_INPUTS.values())
+    video, audio, draws = base.rollout(velocity_fn, *initial, steps=schedule.num_steps, **options)
+    on_pair(schedule.num_steps - 1, "latent_after", (video, audio))
+    return (video, audio), draws
 
 
 def record(
     denoise: DenoiseFn,
+    guide: GuideFn,
     manifest: EvidenceManifest,
     store: TensorStore,
-    seed: int = 0,
-    *,
-    guide: GuideFn | None = None,
-    eta: float = base.ETA,
+    **options,
 ) -> StepLedger:
-    """Run the rollout from the manifest's initial latents and return its sealed ledger."""
+    """Run the rollout, put every tensor into ``store`` and return the sealed ledger.
+
+    ``options`` are ``seed``, ``draws`` and ``eta`` of the row 04 ``rollout``.
+    """
     schedule = manifest.schedule
-    _check_sigmas(schedule)
+    assert schedule is not None
     steps: list[dict] = [{"null_velocity": None} for _ in range(schedule.num_steps)]
 
     def on_pair(step: int, name: str, pair: Pair) -> None:
         steps[step][name] = StreamPair(store.put(pair[0]), store.put(pair[1]))
 
-    velocity_fn = _wrap_denoiser(denoise, guide, on_pair, lambda step, ran: None)
-    initial = (store.load(manifest.inputs[f"{stream}_latent_init"]) for stream in base.STREAMS)
-    *final, draws = base.rollout(velocity_fn, *initial, seed, steps=schedule.num_steps, eta=eta)
-    on_pair(-1, "latent_after", final)
-    for fields, following in zip(steps, steps[1:], strict=False):
-        fields["latent_after"] = following["latent_before"]
-    records = [
-        StepRecord(
-            step=i,
-            sigma_video=schedule.video_sigmas[i : i + 2],
-            sigma_audio=schedule.audio_sigmas[i : i + 2],
-            guidance=StepGuidance(flags.video, flags.audio, fields["null_velocity"] is not None),
-            renoise_draws=tuple(
-                NoiseDraw(stream, store.put(noise)) for step, stream, noise in draws if step == i
-            ),
-            **fields,
+    _, draws = _run_rollout(denoise, guide, manifest, store, on_pair, **options)
+    records: list[StepRecord] = []
+    for i, (fields, guided) in enumerate(zip(steps, schedule.guidance, strict=True)):
+        noise = (NoiseDraw(stream, store.put(draw)) for step, stream, draw in draws if step == i)
+        called = fields["null_velocity"] is not None
+        if records:
+            fields["latent_before"] = records[-1].latent_after
+        records.append(
+            StepRecord(
+                step=i,
+                sigma_video=(schedule.video_sigmas[i], schedule.video_sigmas[i + 1]),
+                sigma_audio=(schedule.audio_sigmas[i], schedule.audio_sigmas[i + 1]),
+                guidance=StepGuidance(guided.video, guided.audio, called),
+                renoise_draws=tuple(noise),
+                **fields,
+            )
         )
-        for i, (fields, flags) in enumerate(zip(steps, schedule.guidance, strict=True))
-    ]
     return StepLedger.create(manifest=manifest, steps=records)
 
 
 def replay(
     denoise: DenoiseFn,
+    guide: GuideFn,
     manifest: EvidenceManifest,
     ledger: StepLedger,
     store: TensorStore,
     *,
     checkpoint: ArtifactRef,
-    guide: GuideFn | None = None,
     eta: float = base.ETA,
 ) -> Pair:
     """Replay ``ledger`` through ``denoise`` and return the final latents.
 
-    Before the first denoiser call the manifest must name ``checkpoint`` and the sampler's
-    sigmas, the ledger must be complete, in order and sealed for the manifest, and the store
-    must hold every tensor. Each step then compares its latents before the call and each
-    recomputed pair as it appears with the record. A null call the record does not have is
-    refused before it runs. The first difference raises.
+    The checkpoint, both seals and the stored tensors are checked before the first call. Then
+    each recomputed pair is compared with its record at once, and the first difference raises.
     """
     recorded = manifest.artifacts[manifest.adapter.base_artifact]
     if recorded != checkpoint:
         raise ValueError(f"the ledger's checkpoint is {recorded}, not {checkpoint}")
-    _check_sigmas(manifest.schedule)
+    manifest.validate()
     ledger.validate(manifest)
+    verify_tensors(manifest, store)
     verify_tensors(ledger, store)
-
-    def on_flag(step: int, ran: bool) -> None:
-        if ledger.steps[step].guidance.null_call_executed != ran:
-            raise ValueError(f"step {step}: guidance flag differs from the ledger")
 
     def on_pair(step: int, name: str, pair: Pair) -> None:
         want = getattr(ledger.steps[step], name)
@@ -170,9 +157,4 @@ def replay(
         for step in ledger.steps
         for draw in step.renoise_draws
     ]
-    velocity_fn = _wrap_denoiser(denoise, guide, on_pair, on_flag)
-    start, last = ledger.steps[0].latent_before, ledger.num_steps - 1
-    initial = store.load(start.video), store.load(start.audio)
-    final = base.rollout(velocity_fn, *initial, draws=draws, steps=ledger.num_steps, eta=eta)[:2]
-    on_pair(last, "latent_after", final)
-    return final
+    return _run_rollout(denoise, guide, manifest, store, on_pair, draws=draws, eta=eta)[0]
