@@ -799,3 +799,11 @@ def test_compiled_gpu_run_is_rejected():
         with record_routes() as recorder:
             compiled(*qkv("cuda"))
     rejected(recorder.runtime(), "torch_compile", "True", ["attention_unmasked"])
+
+    # The engine runs a CUDA backward in its own thread, without the wrapper's frame.
+    with strict_environment():
+        loss = _compiled("function", "inductor")(*qkv("cuda", grad=True)).sum()
+        with record_routes() as recorder:
+            F.scaled_dot_product_attention(*qkv("cuda"))
+            loss.backward()
+    rejected(recorder.runtime(), "torch_compile", "False+True", ["attention_unmasked"])

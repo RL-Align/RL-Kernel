@@ -13,6 +13,9 @@ The vendor's attention callables enter their own ``sdpa_kernel``, which replaces
 A record describes only the run inside the block. PyTorch runs a compiled function eagerly while
 it is being recorded, so a clean record says nothing about a later run without the recorder.
 
+Move the inputs to the GPU before the block and capture tensors after it. If a block has no
+recorded operator, a CPU tensor in it makes the device ``cpu+cuda``, which the check rejects.
+
 What the recorder cannot see:
 
 - Operators that run in another thread or process.
@@ -21,7 +24,8 @@ What the recorder cannot see:
   returned and the last backward that the operator reported, not the kernel launch.
 - The name of a custom operator registered as ``CompositeImplicitAutograd``, except under
   ``inference_mode``. Elsewhere PyTorch hands over only the operators that it calls.
-- ``aten`` operators other than matrix products, convolutions and attention, such as norms.
+- ``aten`` operators other than dense matrix products, convolutions and attention, such as norms
+  and ``torch.sparse.mm``. Nor is their device reported next to a recorded operator.
 - The batch size of anything but attention. Without attention, ``compute_dtype`` and
   ``max_batch_size`` are what the caller declared.
 - Dropout and ``is_causal`` of an attention call.
@@ -395,8 +399,10 @@ class RouteRecorder(TorchDispatchMode):
         """Return the observed values under the keys of ``EvidenceManifest.runtime``.
 
         ``compute_dtype`` and ``max_batch_size`` come from the attention calls. Only a run without
-        any uses the arguments: they are then the caller's claim. The device is that of the
-        recorded operators, or of every tensor if there are none.
+        any uses the arguments: they are then the caller's claim. ``compute_dtype`` is the dtype
+        that the model computes in, also for a block whose own arithmetic is FP32, such as
+        guidance or an optimizer step. The device is that of the recorded operators, or of every
+        tensor if there are none.
         """
         if not self._all_devices and not self._devices:
             raise EvidenceError("route", "no operator was recorded")
