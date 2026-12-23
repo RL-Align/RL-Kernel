@@ -106,15 +106,15 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
     PYTORCH_RATIO_KL = "rl_engine.kernels.ops.pytorch.loss.ratio_kl.NativeRatioKLOp"
 
     # Variable-length packing (pack-and-pad), [B,S,...] -> [Total_Active,...]
+    TRAINING_PACK = "rl_engine.ops.packing.training.TrainingPack"
+    ASCEND_TRAINING_PACK = "rl_engine.backends.ascend.packing.training.AscendTrainingPack"
     PYTORCH_PACK = "rl_engine.kernels.ops.pytorch.packing.pack.NativePackOp"
     # Batch-invariant deterministic GEMM (WS1 #146)
     CUDA_DET_GEMM = "rl_engine.kernels.ops.cuda.matmul.det_gemm.DetGemmOp"
     MUSA_DET_GEMM = "rl_engine.backends.musa.gemm.det_gemm.MusaDetGemmOp"
     TRITON_DET_GEMM = "rl_engine.kernels.ops.triton.matmul.det_gemm.TritonDetGemmOp"
     ASCEND_DET_GEMM = "rl_engine.kernels.ops.ascend.matmul.det_gemm.DetGemmAscendOp"
-    ASCEND_DET_GEMM_FP32_ACCUM = (
-        "rl_engine.backends.ascend.gemm.det_gemm.DetGemmAscendFP32AccumOp"
-    )
+    ASCEND_DET_GEMM_FP32_ACCUM = "rl_engine.backends.ascend.gemm.det_gemm.DetGemmAscendFP32AccumOp"
     # NON-deterministic reference (torch.matmul); reference/benchmark ONLY,
     # intentionally excluded from det_gemm dispatch (cuBLAS breaks invariance).
     PYTORCH_GEMM = "rl_engine.kernels.ops.pytorch.matmul.det_gemm.NativeGemmOp"
@@ -787,6 +787,7 @@ class KernelRegistry:
                 "rope": [OpBackend.PYTORCH_NATIVE_ROPE],
                 "linear_logp": [OpBackend.PYTORCH_LINEAR_LOGP],
                 "ratio_kl": [OpBackend.PYTORCH_RATIO_KL],
+                "training_pack": [OpBackend.TRAINING_PACK],
                 "pack": [OpBackend.PYTORCH_PACK],
                 "batch_invariant_logp": [OpBackend.PYTORCH_BATCH_INVARIANT_LOGP],
                 "matmul": [OpBackend.PYTORCH_NATIVE_MATMUL],
@@ -820,6 +821,7 @@ class KernelRegistry:
             OpBackend.ASCEND_BATCH_INVARIANT_LOGP,
             OpBackend.PYTORCH_BATCH_INVARIANT_LOGP,
         ]
+        self._priority_map["npu"]["training_pack"] = [OpBackend.ASCEND_TRAINING_PACK]
         self._priority_map["npu"]["rope"] = [
             OpBackend.ASCEND_ROPE,
             OpBackend.PYTORCH_NATIVE_ROPE,
