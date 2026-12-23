@@ -34,6 +34,10 @@ nav:
       - operators/sampling.md
       - operators/det-gemm.md
       - operators/embedding.md
+      - operators/gdn-backward.md
+      - operators/gdn-recurrence.md
+      - operators/gdn-gates-l2norm.md
+      - operators/gdn-causal-conv1d.md
       - operators/dsv4-moe.md
       - operators/fp8-group-quant.md
       - operators/stable-topk.md
