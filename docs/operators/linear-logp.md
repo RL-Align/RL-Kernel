@@ -107,6 +107,9 @@ deterministic only within that partition. The forward merges centered tile
 statistics in vocabulary order. Equal shards reduce complete hidden-gradient
 subtrees. Ragged shards exchange partial gradients in logical order. Weight
 and bias gradients use fixed 128-token slabs, independent of `chunk_rows`.
+The Ascend VJP supports first-order differentiation only. Ignored targets in
+non-strict single-rank mode mask hidden rows before projection. TP uses the
+shared group collective sized for both statistics and hidden gradients.
 
 The Megatron structural provider requires hidden states, a projection and a
 vocabulary partition before logits are materialized. Configure

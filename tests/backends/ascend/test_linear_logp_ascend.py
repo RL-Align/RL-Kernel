@@ -291,3 +291,57 @@ def test_ragged_grid_matches_individual_tile_statistics():
         ]
     )
     assert torch.equal(actual.cpu().view(torch.int32), expected.cpu().view(torch.int32))
+
+
+@requires_ascend
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf")])
+def test_ignored_nonfinite_hidden_and_upstream(monkeypatch, bad):
+    monkeypatch.setenv("RL_KERNEL_MODE", "auto")
+    x, w, ids = _make_inputs((3,), vocab=257, hidden=17)
+    ids[1] = -100
+    x[1] = bad
+    bias = torch.zeros(257, device=x.device)
+    args = [t.requires_grad_() for t in (x, w, bias)]
+    op = _get_op()
+    g = torch.tensor([1.0, bad, -0.5], device=x.device)
+    out = op(x, w, ids, bias)
+    grads = torch.autograd.grad(out, args, g)
+    assert out[1] == 0 and not grads[0][1].count_nonzero()
+    assert all(torch.isfinite(t).all() for t in grads)
+    clean = x.detach().clone()
+    clean[1] = 0
+    clean.requires_grad_()
+    expected = torch.autograd.grad(op(clean, w, ids, bias), (clean, w, bias), g.nan_to_num())
+    for a, b in zip(grads, expected, strict=True):
+        assert torch.equal(a.cpu().view(torch.uint8), b.cpu().view(torch.uint8))
+
+
+@requires_ascend
+def test_first_order_and_boolean_chunk_rows():
+    x, w, ids = _make_inputs((3,), vocab=257, hidden=17)
+    op = _get_op()
+    with pytest.raises(ValueError, match="chunk size"):
+        op(x, w, ids, chunk_rows=True)
+    x.requires_grad_()
+    out = op(x, w, ids)
+    g = torch.ones_like(out, requires_grad=True)
+    dx, = torch.autograd.grad(out, x, g, create_graph=True)
+    with pytest.raises(RuntimeError, match="once_differentiable"):
+        dx.sum().backward()
+
+
+@requires_ascend
+def test_projection_uses_input_device():
+    if torch.npu.device_count() < 2:
+        pytest.skip("requires two NPUs")
+    from rl_engine import _C_npu
+
+    current = torch.npu.current_device()
+    other = (current + 1) % torch.npu.device_count()
+    with torch.npu.device(other):
+        x, w, _ = _make_inputs((3,), vocab=129, hidden=17)
+        expected = _C_npu.lm_head_ascend(x, w, None, True)
+    actual = _C_npu.lm_head_ascend(x, w, None, True)
+    assert torch.npu.current_device() == current
+    assert actual.device == x.device
+    assert torch.equal(expected.cpu().view(torch.uint8), actual.cpu().view(torch.uint8))

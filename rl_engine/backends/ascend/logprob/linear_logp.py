@@ -10,9 +10,13 @@ from typing import Any
 
 import torch
 import torch.distributed as dist
+from torch.autograd.function import once_differentiable
 
 from rl_engine.backends.ascend.gemm.det_gemm import _rowwise_fp32
-from rl_engine.distributed.algorithms.collectives import TorchDistributedDeterministicCollective
+from rl_engine.distributed.algorithms.collectives import (
+    TorchDistributedDeterministicCollective,
+    collective_for_group,
+)
 from rl_engine.ops.autograd.backward_runtime import record_backward
 from rl_engine.reference.logprob.linear_logp import (
     NativeLinearLogpOp,
@@ -172,6 +176,7 @@ class _FusedLinearLogpAscendFunction(torch.autograd.Function):
         return out.reshape(hidden.shape[:-1])
 
     @staticmethod
+    @once_differentiable
     def backward(ctx, grad_logp):
         x, weight, bias, ids, scale, maximum, log_sum = ctx.saved_tensors
         part = ctx.partition
@@ -236,7 +241,6 @@ class _FusedLinearLogpAscendFunction(torch.autograd.Function):
 class FusedLinearLogpAscendOp:
     """Fused local statistics with deterministic global vocabulary ordering."""
 
-    _transport: tuple[Any, TorchDistributedDeterministicCollective] | None = None
     is_fused_logp = True
     is_batch_invariant = True
     backward_impl = _BACKWARD
@@ -284,7 +288,7 @@ class FusedLinearLogpAscendOp:
                     and bias.dtype in _DTYPES
                 )
             )
-            and isinstance(chunk_rows, int)
+            and type(chunk_rows) is int
             and chunk_rows > 0
             and (
                 inverse_temperature is None
@@ -303,17 +307,8 @@ class FusedLinearLogpAscendOp:
         collective = None
         if world > 1:
             rank = dist.get_rank(tp_group)
-            # The transport owns a mutable reduction workspace. Do not
-            # share it between streams, even on the same device and group.
-            stream = torch.npu.current_stream(hidden.device) if hidden.device.type == "npu" else None
-            entry = self._transport
-            cached = entry[1] if entry is not None and entry[0] == stream else None
-            reuse = (
-                cached is not None
-                and not cached.closed
-                and cached.group is tp_group
-                and cached.device == hidden.device
-            )
+            if hidden.device.type == "npu" and hidden.device.index != torch.npu.current_device():
+                raise ValueError("the collective device must be the current NPU device")
             # Agree on launch/gradient schedules before any rank can exit or fall back.
             meta = torch.tensor(
                 [
@@ -327,7 +322,7 @@ class FusedLinearLogpAscendOp:
                     int(torch.is_grad_enabled()),
                     int(strict),
                     int(real_vocab_size) if real_vocab_size is not None else -1,
-                    chunk_rows if isinstance(chunk_rows, int) else -1,
+                    chunk_rows if type(chunk_rows) is int else -1,
                     int(bias is not None),
                     _DTYPES.index(hidden.dtype) if hidden.dtype in _DTYPES else -1,
                     int(inverse_temperature is not None),
@@ -336,7 +331,6 @@ class FusedLinearLogpAscendOp:
                     int(bias is not None and bias.requires_grad),
                     int(global_vocab_size is not None),
                     int(global_vocab_size or 0),
-                    int(reuse),
                 ],
                 device=hidden.device,
                 dtype=torch.long,
@@ -344,7 +338,7 @@ class FusedLinearLogpAscendOp:
             peers = [torch.empty_like(meta) for _ in range(world)]
             dist.all_gather(peers, meta, group=tp_group)
             signatures = torch.stack(peers).cpu().tolist()
-            if any(s[2:-3] != signatures[0][2:-3] for s in signatures):
+            if any(s[2:-2] != signatures[0][2:-2] for s in signatures):
                 raise ValueError("inconsistent TP linear_logp inputs or gradient requirements")
             ranges = [(s[0], s[0] + s[1]) for s in signatures]
         if not valid:
@@ -388,10 +382,10 @@ class FusedLinearLogpAscendOp:
                     )
                 size = hi
             for signature in signatures:
-                if signature[-3] and signature[-2] != size:
+                if signature[-2] and signature[-1] != size:
                     raise ValueError(
                         "global_vocab_size must match the TP vocab partition size: "
-                        f"got {signature[-2]}, covered {size}."
+                        f"got {signature[-1]}, covered {size}."
                     )
             if ids.numel():
                 labels = [torch.empty_like(ids) for _ in range(world)]
@@ -403,13 +397,6 @@ class FusedLinearLogpAscendOp:
                     dist.all_gather(scales, inverse_temperature.contiguous(), group=tp_group)
                     if any(not torch.equal(peer, scales[0]) for peer in scales):
                         raise ValueError("temperature must agree across TP ranks")
-            # Construction includes a capacity collective. Reuse only when
-            # every rank has a transport, including after rank-local eviction.
-            if all(signature[-1] for signature in signatures):
-                collective = cached
-            else:
-                collective = TorchDistributedDeterministicCollective(tp_group, hidden.device)
-                self._transport = (stream, collective)
         else:
             ranges = [(0, size)]
         real = size if real_vocab_size is None else int(real_vocab_size)
@@ -420,6 +407,26 @@ class FusedLinearLogpAscendOp:
         ):
             raise ValueError("target_ids out of range for the real vocabulary")
         groups = _logical_groups(size, ranges, strict)
+        if world > 1:
+            # Size both padded gathers from the global partition so that all
+            # ranks request the same capacity, including empty tail shards.
+            slots = max(sum(1 for _ in _tiles(group, real)) for group in groups)
+            stats_bytes = slots * min(chunk_rows, ids.numel()) * 3 * 4
+            grad_bytes = (
+                max(map(len, groups)) * min(_TOKEN_SLAB, ids.numel()) * hidden.size(-1) * 4
+                if hidden.requires_grad and torch.is_grad_enabled()
+                else 0
+            )
+            capacity = max(32, stats_bytes, grad_bytes)
+            collective = collective_for_group(
+                tp_group, device=hidden.device, min_size_bytes=capacity,
+                minimum_capacity_bytes=capacity,
+            )
+        elif not strict and real_vocab_size is None:
+            # Never project ignored non-finite rows. A zero upstream alone
+            # cannot remove NaNs from the probability or weight gradient.
+            invalid = ((ids < 0) | (ids >= real)).reshape(target_ids.shape)
+            hidden = hidden.masked_fill(invalid.unsqueeze(-1), 0)
         part = _Partition(start, real, groups, rank, collective)
         if inverse_temperature is not None:
             inverse_temperature = inverse_temperature.contiguous()

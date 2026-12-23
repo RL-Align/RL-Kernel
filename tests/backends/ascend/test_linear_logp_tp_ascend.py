@@ -110,9 +110,9 @@ def _compare(op, device, group, rows=7, vocab=264):
     assert op.last_run["tp_world_size"] == 1
     actual = run(lo, hi, group, 2)
     if world > 1 and vocab == 257:
-        # Eviction on only one rank must still reconstruct the transport on all ranks.
-        if rank == 0:
-            op._transport = None
+        # A new operator on one rank must be able to borrow the group cache.
+        if rank == 0 and device == "npu":
+            op = linear.FusedLinearLogpAscendOp()
         again = run(lo, hi, group, 2)
         for a, b_grad in zip(actual, again, strict=True):
             assert torch.equal(a.contiguous().view(torch.uint8), b_grad.contiguous().view(torch.uint8))
@@ -133,6 +133,10 @@ def _simulate(group):
     with (
         patch.object(op, "_ascend_supported", return_value=True),
         patch.object(linear, "_C_npu", _CpuKernels),
+        patch.object(
+            linear, "collective_for_group",
+            lambda group, device, **_: linear.TorchDistributedDeterministicCollective(group, device),
+        ),
         patch.object(linear, "_rowwise_fp32", lambda a, b: (a.double() @ b.double()).float()),
     ):
         for rows, vocab in ((7, 264), (7, 257), (1, 520), (0, 264), (129, 32)):
