@@ -41,39 +41,39 @@ def sealed_case(k):
     summation order, on any CPU.
     """
 
-    def fill(scale, step, *shape):
+    def ramp(scale, step, *shape):
         values = torch.arange(math.prod(shape)) * step % (2 * scale - 1) - scale + 1
         return values.reshape(shape) / scale
 
     clock, drop = (torch.tensor(values) for values in CASES[k])
-    b = len(clock)
-    video, noise_v = fill(4096, 1211, b, 2, 2, 2, 4), fill(4096, 3401, b, 2, 2, 2, 4)
-    audio, noise_a = fill(4096, 2307, b, 4, 4), fill(4096, 4503, b, 4, 4)
+    batch = len(clock)
+    video, noise_v = ramp(4096, 1211, batch, 2, 2, 2, 4), ramp(4096, 3401, batch, 2, 2, 2, 4)
+    audio, noise_a = ramp(4096, 2307, batch, 4, 4), ramp(4096, 4503, batch, 4, 4)
     latents = {"video": video, "audio": audio, "noise_v": noise_v, "noise_a": noise_a}
-    cond = {
+    conditions = {
         "clock": clock,
         "drop": drop,
-        "text": fill(8, 7, b, 3, 4).bfloat16(),
-        "text_mask": torch.tensor([[True, True, False], [True, True, True]][:b]),
-        "null_text": fill(8, 4, 1, 3, 4).bfloat16(),
+        "text": ramp(8, 7, batch, 3, 4).bfloat16(),
+        "text_mask": torch.tensor([[True, True, False], [True, True, True]][:batch]),
+        "null_text": ramp(8, 4, 1, 3, 4).bfloat16(),
         "null_mask": torch.tensor([[True, False, False]]),
     }
-    pred_v = noise_v - video + fill(128, 37, b, 2, 2, 2, 4)
-    pred_a = noise_a - audio + fill(128, 91, b, 4, 4)
-    return latents, cond, [pred_v.requires_grad_(), pred_a.requires_grad_()]
+    pred_v = noise_v - video + ramp(128, 37, batch, 2, 2, 2, 4)
+    pred_a = noise_a - audio + ramp(128, 91, batch, 4, 4)
+    return latents, conditions, [pred_v.requires_grad_(), pred_a.requires_grad_()]
 
 
 def run_step(step, total, upstream, k):
-    (latents, cond, preds), model_inputs = sealed_case(k), []
-    scope = latents | cond | {"u": cond["clock"]}
-    scope["model"] = lambda *args: model_inputs.extend(args[:6]) or preds
+    (latents, conditions, predictions), denoiser_inputs = sealed_case(k), []
+    scope = latents | conditions | {"u": conditions["clock"]}
+    scope["model"] = lambda *args: denoiser_inputs.extend(args[:6]) or predictions
     exec(step, upstream, scope)
     losses = [scope["loss_v"], scope["loss_a"], eval(total, upstream, scope)]
     losses[2].backward()
     return {
-        "denoiser_inputs": describe(model_inputs),
+        "denoiser_inputs": describe(denoiser_inputs),
         "losses": describe(losses),
-        "gradients": describe(p.grad for p in preds),
+        "gradients": describe(p.grad for p in predictions),
     }
 
 

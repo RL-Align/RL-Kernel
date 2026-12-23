@@ -9,21 +9,21 @@ import json
 import pytest
 
 from rl_engine.reference.sana_video25 import latent_flow_objective as ref
-from tests.reference.sana_video25 import make_objective_fixture as gen
+from tests.reference.sana_video25 import make_objective_fixture as fixture
 
 pytestmark = pytest.mark.unit
-FX = json.loads(gen.FIXTURE.read_text(encoding="utf-8"))
+FX = json.loads(fixture.FIXTURE.read_text(encoding="utf-8"))
 
 
 def test_fixture_source():
-    assert FX["upstream"] == {"commit": gen.COMMIT, "blobs": gen.BLOBS}
+    assert FX["upstream"] == {"commit": fixture.COMMIT, "blobs": fixture.BLOBS}
 
 
-@pytest.mark.parametrize("k", range(len(gen.CASES)), ids=["kept", "one of two dropped"])
+@pytest.mark.parametrize("k", range(len(fixture.CASES)), ids=["kept", "one of two dropped"])
 def test_training_step_parity(k):
-    (latents, cond, preds), case = gen.sealed_case(k), FX["cases"][k]
-    assert gen.describe(ref.denoiser_inputs(**latents, **cond)) == case["denoiser_inputs"]
-    losses = ref.flow_loss(*preds, **latents)
+    (latents, conditions, predictions), case = fixture.sealed_case(k), FX["cases"][k]
+    assert fixture.describe(ref.denoiser_inputs(**latents, **conditions)) == case["denoiser_inputs"]
+    losses = ref.flow_loss(*predictions, **latents)
     losses[2].backward()
-    assert gen.describe(losses) == case["losses"]
-    assert gen.describe(p.grad for p in preds) == case["gradients"]
+    assert fixture.describe(losses) == case["losses"]
+    assert fixture.describe(p.grad for p in predictions) == case["gradients"]
