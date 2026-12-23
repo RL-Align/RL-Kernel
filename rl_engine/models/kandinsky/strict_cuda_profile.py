@@ -87,7 +87,7 @@ def _normalize_attention_kernels(kernels: tuple[str, ...]) -> tuple[str, ...]:
         len(set(normalized)) == len(normalized),
         f"attention_kernels must not repeat entries: {kernels!r}",
     )
-    return normalized
+    return tuple(kernel for kernel in ATTENTION_KERNELS if kernel in normalized)
 
 
 @dataclass(frozen=True)
@@ -264,6 +264,34 @@ def _resolve_attention_route(
     return profile.validate_attention_route(env_route)
 
 
+def _read_enabled_attention_kernels() -> tuple[str, ...]:
+    enabled = {
+        "flash": bool(torch.backends.cuda.flash_sdp_enabled()),
+        "mem_efficient": bool(torch.backends.cuda.mem_efficient_sdp_enabled()),
+        "math": bool(torch.backends.cuda.math_sdp_enabled()),
+        "cudnn": bool(torch.backends.cuda.cudnn_sdp_enabled()),
+    }
+    return tuple(kernel for kernel in ATTENTION_KERNELS if enabled[kernel])
+
+
+def _diffusers_active_attention_backend() -> str | None:
+    try:
+        try:
+            from diffusers.models import attention_dispatch
+        except ImportError:
+            from diffusers import attention_dispatch
+        registry = attention_dispatch._AttentionBackendRegistry
+        active = registry.get_active_backend()
+    except Exception:
+        return None
+    backend = active[0] if isinstance(active, tuple) else active
+    value = getattr(backend, "value", backend)
+    if value is None:
+        return None
+    _require_label(value, "diffusers active attention backend")
+    return str(value)
+
+
 def transformer_attention_backend(transformer: Any) -> str | None:
     """Read the explicit Diffusers attention backend configured on processors."""
     modules = getattr(transformer, "modules", None)
@@ -295,6 +323,8 @@ def validate_transformer_attention_route(
     """Validate a transformer's processor backend against the profile route/kernel."""
     route = _resolve_attention_route(profile, attention_route)
     backend = transformer_attention_backend(transformer)
+    if backend is None:
+        backend = _diffusers_active_attention_backend()
     if backend is not None:
         _require(
             backend == route,
@@ -621,7 +651,7 @@ def collect_cuda_runtime(
         cuda_version=getattr(torch.version, "cuda", None),
         python_version=platform.python_version(),
         attention_route=route,
-        attention_kernels=profile.attention_kernels,
+        attention_kernels=_read_enabled_attention_kernels(),
         dtype=dtype_name,
         cublas_workspace_config=os.environ.get("CUBLAS_WORKSPACE_CONFIG"),
         settings=_read_settings(),
@@ -676,7 +706,7 @@ def run_strict_cuda_probe(
             cuda_version=getattr(torch.version, "cuda", None),
             python_version=platform.python_version(),
             attention_route=route,
-            attention_kernels=profile.attention_kernels,
+            attention_kernels=_read_enabled_attention_kernels(),
             dtype=dtype_name,
             cublas_workspace_config=os.environ.get("CUBLAS_WORKSPACE_CONFIG"),
             settings=settings,
@@ -733,6 +763,13 @@ def run_strict_cuda_probe(
                         dtype=torch_dtype,
                         generator=generator,
                     )
+                    padding_mask = torch.zeros(
+                        128,
+                        128,
+                        dtype=torch.bool,
+                        device=device,
+                    )
+                    padding_mask[:, :64] = True
                     for _ in range(repeats):
                         output = torch.matmul(left, right)
                         output = output + torch.sin(output.float()).to(output.dtype)
@@ -741,9 +778,15 @@ def run_strict_cuda_probe(
                             key,
                             value,
                         )
+                        masked_attention = torch.nn.functional.scaled_dot_product_attention(
+                            query,
+                            key,
+                            value,
+                            attn_mask=padding_mask,
+                        )
                         torch.cuda.synchronize(device)
-                        digests.append(_tensors_sha256(output, attention))
-                        del output, attention
+                        digests.append(_tensors_sha256(output, attention, masked_attention))
+                        del output, attention, masked_attention
                     peak_allocated_bytes = int(torch.cuda.max_memory_allocated(device))
                     peak_reserved_bytes = int(torch.cuda.max_memory_reserved(device))
                     del left, right, query, key, value

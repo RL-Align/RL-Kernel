@@ -10,6 +10,7 @@ import os
 
 import pytest
 import torch
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from rl_engine.models.kandinsky import strict_cuda_profile
 from rl_engine.models.kandinsky.strict_cuda_profile import (
@@ -71,6 +72,19 @@ def _set_sdpa_flags(flags: tuple[bool, bool, bool, bool]) -> None:
     torch.backends.cuda.enable_mem_efficient_sdp(flags[1])
     torch.backends.cuda.enable_math_sdp(flags[2])
     torch.backends.cuda.enable_cudnn_sdp(flags[3])
+
+
+def _patch_fake_cuda(monkeypatch) -> None:
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda index: FIRST_QUALIFIED_CUDA_SKU)
+    properties = type(
+        "Properties",
+        (),
+        {"major": 12, "minor": 0, "total_memory": 1},
+    )()
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda index: properties)
+    monkeypatch.setattr(strict_cuda_profile, "_query_driver_version", lambda index: "driver")
 
 
 def _runtime(
@@ -214,6 +228,11 @@ def test_attention_route_must_match_environment_and_transformer_processors(monke
         approved_attention_routes=("native", "flash"),
     )
     monkeypatch.setenv("DIFFUSERS_ATTN_BACKEND", "flash")
+    monkeypatch.setattr(
+        strict_cuda_profile,
+        "_diffusers_active_attention_backend",
+        lambda: "flash",
+    )
     with pytest.raises(StrictCudaProfileError, match="disagrees with environment"):
         validate_transformer_attention_route(
             torch.nn.Module(),
@@ -229,6 +248,11 @@ def test_attention_route_must_match_environment_and_transformer_processors(monke
         == "flash"
     )
     monkeypatch.delenv("DIFFUSERS_ATTN_BACKEND", raising=False)
+    monkeypatch.setattr(
+        strict_cuda_profile,
+        "_diffusers_active_attention_backend",
+        lambda: "native",
+    )
 
     class _Processor:
         def __init__(self, backend):
@@ -271,6 +295,21 @@ def test_attention_route_must_match_environment_and_transformer_processors(monke
             _Transformer("native", "_native_flash"),
             profile=default_profile,
         )
+    monkeypatch.setattr(
+        strict_cuda_profile,
+        "_diffusers_active_attention_backend",
+        lambda: "_native_math",
+    )
+    with pytest.raises(StrictCudaProfileError, match="disagrees"):
+        validate_transformer_attention_route(torch.nn.Module(), profile=default_profile)
+    monkeypatch.setattr(
+        strict_cuda_profile,
+        "_diffusers_active_attention_backend",
+        lambda: "native",
+    )
+    assert (
+        validate_transformer_attention_route(torch.nn.Module(), profile=default_profile) == "native"
+    )
 
 
 def test_strict_cuda_environment_restricts_sdpa_kernel():
@@ -437,20 +476,23 @@ def test_ensure_cublas_workspace_config_sets_default(monkeypatch):
 
 def test_collect_cuda_runtime_does_not_set_cublas_workspace(monkeypatch):
     monkeypatch.delenv("CUBLAS_WORKSPACE_CONFIG", raising=False)
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
-    monkeypatch.setattr(torch.cuda, "get_device_name", lambda index: FIRST_QUALIFIED_CUDA_SKU)
-    properties = type(
-        "Properties",
-        (),
-        {"major": 12, "minor": 0, "total_memory": 1},
-    )()
-    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda index: properties)
-    monkeypatch.setattr(strict_cuda_profile, "_query_driver_version", lambda index: "driver")
-    runtime = collect_cuda_runtime()
+    _patch_fake_cuda(monkeypatch)
+    with strict_cuda_environment():
+        runtime = collect_cuda_runtime()
     assert "CUBLAS_WORKSPACE_CONFIG" not in os.environ
     assert runtime.cublas_workspace_config is None
     assert runtime.attention_kernels == ("flash", "mem_efficient")
+
+
+def test_collect_cuda_runtime_records_actual_enabled_kernels(monkeypatch):
+    monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", DETERMINISTIC_CUBLAS_WORKSPACE_CONFIG)
+    _patch_fake_cuda(monkeypatch)
+    with strict_cuda_environment():
+        with sdpa_kernel([SDPBackend.MATH]):
+            runtime = collect_cuda_runtime()
+            assert runtime.attention_kernels == ("math",)
+            with pytest.raises(StrictCudaProfileError, match="attention_kernels"):
+                validate_strict_cuda_runtime(runtime)
 
 
 def test_invalid_profile_and_probe_arguments_are_rejected():
@@ -544,6 +586,7 @@ def test_flash_and_mem_efficient_kernels_selected_by_mask():
         pytest.skip(f"row 07 first qualified SKU is {FIRST_QUALIFIED_CUDA_SKU!r}")
     query = torch.randn(1, 4, 16, 64, device="cuda", dtype=torch.bfloat16)
     mask = torch.zeros(16, 16, device="cuda", dtype=torch.bool)
+    mask[:, :8] = True
     with strict_cuda_environment():
         unmasked, unmasked_ops = _profile_sdpa(
             lambda: torch.nn.functional.scaled_dot_product_attention(
@@ -581,6 +624,7 @@ def test_flash_and_mem_efficient_kernels_selected_by_mask():
     assert "_scaled_dot_product_efficient_attention" not in unmasked_joined
     assert "_scaled_dot_product_efficient_attention" in masked_joined
     assert "_scaled_dot_product_flash_attention" not in masked_joined
+    assert bool(torch.any(masked != 0).item())
     assert torch.equal(unmasked, repeated_unmasked)
     assert torch.equal(masked, repeated_masked)
 
