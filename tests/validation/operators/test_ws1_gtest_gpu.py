@@ -41,6 +41,7 @@ def test_all_ws1_single_ops_are_registered():
         "fused_post_norm_residual_pre_norm",
         "det_gemm",
         "attention",
+        "global_gated_attention",
         "logp",
         "batch_invariant_logp",
         "embedding",
@@ -59,6 +60,8 @@ def test_all_ws1_single_ops_are_registered():
     [
         ("rms_norm", "cuda"),
         ("qk_norm", "cuda"),
+        ("global_gated_attention", "cuda"),
+        ("global_gated_attention", "triton"),
         ("fused_post_norm_residual_pre_norm", "cuda"),
         ("fused_post_norm_residual_pre_norm", "triton"),
         ("silu", "triton"),

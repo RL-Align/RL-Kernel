@@ -57,6 +57,14 @@ def fused_linear_logp_sm90_global_target(
     bias: torch.Tensor | None,
     vocab_start_index: int,
 ) -> list[torch.Tensor]: ...
+def fused_softcap_linear_logp_sm90(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    target: torch.Tensor,
+    bias: torch.Tensor | None,
+    output_multiplier: float,
+    softcap: float,
+) -> list[torch.Tensor]: ...
 def fused_linear_logp_sm90_backward(
     grad_logp: torch.Tensor,
     hidden: torch.Tensor,

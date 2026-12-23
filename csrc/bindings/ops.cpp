@@ -44,6 +44,13 @@ std::vector<torch::Tensor> fused_linear_logp_sm90_global_target_forward(
     int64_t vocab_start_index,
     torch::optional<torch::Tensor> temperature,
     int64_t real_vocab_size);
+std::vector<torch::Tensor> fused_softcap_linear_logp_sm90_forward(
+    torch::Tensor hidden,
+    torch::Tensor weight,
+    torch::Tensor target,
+    torch::optional<torch::Tensor> bias,
+    double output_multiplier,
+    double softcap);
 std::vector<torch::Tensor> fused_linear_logp_sm90_backward(torch::Tensor grad_logp,
                                                            torch::Tensor hidden,
                                                            torch::Tensor weight,
@@ -609,6 +616,24 @@ torch::Tensor deterministic_rope_apply_token_major_rocm(
     double sin_sign);
 #endif
 
+#if !defined(USE_ROCM) && !defined(KERNEL_ALIGN_WITH_ROCM)
+// Muse Glimmer gated attention (RFC #501 F4), NVIDIA PTX only.
+std::vector<torch::Tensor> gated_attention_forward(
+    torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor gate,
+    torch::Tensor cu_seqlens_q, torch::Tensor seqlen_k, torch::optional<torch::Tensor> kv_start,
+    torch::optional<torch::Tensor> block_table, torch::optional<torch::Tensor> seq_of_token,
+    int64_t max_seqlen_q, int64_t max_seqlen_k, bool split, bool save_aux, double scale_log2,
+    double log2e);
+std::vector<torch::Tensor> gated_attention_backward(
+    torch::Tensor dy, torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor gate,
+    torch::Tensor ob, torch::Tensor lse, torch::Tensor cu_seqlens, int64_t max_seqlen,
+    double scale_log2, double sm_scale, double log2e);
+torch::Tensor gated_attention_check_pages(torch::Tensor cu, torch::Tensor lens,
+                                          torch::Tensor table, int64_t pages);
+void gated_attention_write_kv_cache(torch::Tensor k, torch::Tensor v, torch::Tensor k_cache,
+                                    torch::Tensor v_cache, torch::Tensor slot_mapping);
+#endif
+
 #if !defined(USE_ROCM)
 // Prefix-Shared Attention Declarations & Wrappers (NVIDIA PTX only).
 
@@ -692,6 +717,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("temperature") = py::none(), py::arg("real_vocab_size") = -1);
     m.def("fused_linear_logp_sm90_backward", &fused_linear_logp_sm90_backward,
           "CUDA fused backward for linear log-prob, SM90 backend");
+    m.def("fused_softcap_linear_logp_sm90", &fused_softcap_linear_logp_sm90_forward,
+          "Muse softcap LM-head selected log-prob forward, SM90; canonical 128-tile partials",
+          py::arg("hidden"), py::arg("weight"), py::arg("target"),
+          py::arg("bias") = py::none(), py::arg("output_multiplier"), py::arg("softcap"));
     m.def("linear_logp_probs_bf16_forward", &linear_logp_probs_bf16_forward,
           "Build bf16 softmax probabilities and selected log-prob from bf16 logits");
     m.def("linear_logp_bf16_forward", &linear_logp_bf16_forward,
@@ -911,6 +940,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("swiglu_packed_backward", &swiglu_packed_backward,
           "Batch-invariant SwiGLU backward for [rows, 2 * intermediate]");
 
+#if !defined(USE_ROCM) && !defined(KERNEL_ALIGN_WITH_ROCM)
+    // Muse Glimmer gated attention (RFC #501 F4)
+    m.def("gated_attention_forward", &gated_attention_forward,
+          "Muse Glimmer strict gated attention forward (y, O_b, lse2)");
+    m.def("gated_attention_backward", &gated_attention_backward,
+          "Muse Glimmer strict gated attention backward (dq, dk, dv, dgate)");
+    m.def("gated_attention_check_pages", &gated_attention_check_pages,
+          "Pack query offsets, KV lengths and per-sequence page validation flags");
+    m.def("gated_attention_write_kv_cache", &gated_attention_write_kv_cache,
+          "Copy K/V rows into the paged cache by slot");
+#endif
     // Deterministic standard-softmax attention (issue #147)
     m.def(
         "deterministic_attention_forward",

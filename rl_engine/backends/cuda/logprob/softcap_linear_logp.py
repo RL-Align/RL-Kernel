@@ -1,0 +1,218 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
+"""CUDA SM90 forward for the Muse soft-capped LM-head selected log-prob.
+
+The SM90 kernel emits FP32 partials for 128-column vocabulary tiles.
+Backward recomputes projections using the shared Triton GEMM.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+from typing import Optional
+
+import torch
+from torch.autograd.function import once_differentiable
+
+from rl_engine.backends.extension import _C, _EXT_AVAILABLE
+from rl_engine.reference.logprob.softcap_linear_logp import (
+    _validate_shapes,
+    chunked_softcap_linear_logp_backward,
+)
+
+CONTRACT_VERSION = "cuda-fused-softcap-linear-logp-sm90-bf16-target-excluded-v3"
+CANONICAL_VOCAB_TILE = 128
+
+
+def _cuda_available() -> bool:
+    return _EXT_AVAILABLE and hasattr(_C, "fused_softcap_linear_logp_sm90")
+
+
+def _reject_fast_math() -> None:
+    value = os.getenv("KERNEL_ALIGN_USE_FAST_MATH", "").strip().lower()
+    if value in {"1", "true", "yes", "on"}:
+        raise RuntimeError("strict softcap CUDA path requires KERNEL_ALIGN_USE_FAST_MATH disabled")
+
+
+def _require_triton_backward() -> None:
+    if importlib.util.find_spec("triton") is None:
+        raise RuntimeError("CUDA softcap requires Triton for its fixed-order shared backward")
+
+
+def _check_cuda_inputs(
+    hidden: torch.Tensor, weight: torch.Tensor, target_ids: torch.Tensor
+) -> None:
+    if not hidden.is_cuda:
+        raise RuntimeError("CUDA softcap_linear_logp requires CUDA tensors")
+    if hidden.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
+        raise TypeError("CUDA softcap_linear_logp requires bfloat16 hidden and weight")
+    if weight.device != hidden.device:
+        raise ValueError("hidden and weight must share a device")
+    if target_ids.device != hidden.device:
+        raise ValueError("target_ids must share the hidden device")
+    _require_triton_backward()
+
+
+def cuda_softcap_linear_logp_forward(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    target_ids: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+    *,
+    cap: float,
+    multiplier: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    logp, lse, *_ = _forward_with_inputs(
+        hidden, weight, target_ids, bias, cap=cap, multiplier=multiplier
+    )
+    return logp, lse
+
+
+def _forward_with_inputs(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    target_ids: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+    *,
+    cap: float,
+    multiplier: float,
+):
+    if not _cuda_available():
+        raise RuntimeError(
+            "fused_softcap_linear_logp_sm90 is not compiled into the extension. "
+            "Rebuild the CUDA extension on an SM90 (Hopper) device."
+        )
+    _reject_fast_math()
+    # The binding checks target IDs before narrowing them to int32.
+    multiplier, cap = _validate_shapes(
+        hidden, weight, target_ids, bias, multiplier, cap, check_target_range=False
+    )
+    _check_cuda_inputs(hidden, weight, target_ids)
+    if torch.cuda.get_device_capability(hidden.device)[0] != 9:
+        raise RuntimeError("CUDA softcap_linear_logp requires an SM90 (Hopper) device")
+    hidden_2d = hidden.reshape(-1, hidden.size(-1)).contiguous()
+    weight_c = weight.contiguous() if hidden_2d.size(0) else weight
+    # A contiguous view can still start at an unaligned storage offset.
+    if hidden_2d.data_ptr() % 16:
+        hidden_2d = hidden_2d.clone()
+    if hidden_2d.size(0) and weight_c.data_ptr() % 16:
+        weight_c = weight_c.clone()
+    target_1d = target_ids.reshape(-1).to(device=hidden_2d.device, dtype=torch.long).contiguous()
+    bias_t = bias.contiguous() if bias is not None else None
+    try:
+        logp, lse = _C.fused_softcap_linear_logp_sm90(
+            hidden_2d, weight_c, target_1d, bias_t, float(multiplier), float(cap)
+        )
+    except RuntimeError as exc:
+        if not str(exc).startswith("target_ids out of range:"):
+            raise
+        raise ValueError(
+            f"{str(exc).splitlines()[0]}. Mask or filter padding / ignore-index "
+            "values (e.g. -100) before this op."
+        ) from exc
+    return logp, lse, hidden_2d, weight_c, target_1d, bias_t
+
+
+class _CudaSoftcapLinearLogpFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, hidden, weight, bias, target_ids, cap, multiplier):
+        logp, lse, hidden_2d, weight_c, target_1d, bias_t = _forward_with_inputs(
+            hidden, weight, target_ids, bias, cap=cap, multiplier=multiplier
+        )
+        ctx.save_for_backward(hidden_2d, weight_c, bias_t, target_1d, lse, logp)
+        ctx.has_bias = bias is not None
+        ctx.cap = float(cap)
+        ctx.multiplier = float(multiplier)
+        ctx.lead_shape = hidden.shape[:-1]
+        ctx.hidden_dtype = hidden.dtype
+        ctx.weight_dtype = weight.dtype
+        ctx.bias_dtype = bias.dtype if bias is not None else None
+        return logp.reshape(hidden.shape[:-1])
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_logp):
+        hidden_2d, weight, bias_t, target_1d, lse, logp = ctx.saved_tensors
+        grad_hidden, grad_weight, grad_bias = chunked_softcap_linear_logp_backward(
+            grad_logp,
+            hidden_2d,
+            weight,
+            target_1d,
+            bias_t if ctx.has_bias else None,
+            lse,
+            selected_logp=logp,
+            cap=ctx.cap,
+            multiplier=ctx.multiplier,
+            lead_shape=ctx.lead_shape,
+            hidden_dtype=ctx.hidden_dtype,
+            weight_dtype=ctx.weight_dtype,
+            bias_dtype=ctx.bias_dtype,
+            compute_grad_hidden=ctx.needs_input_grad[0],
+            compute_grad_weight=ctx.needs_input_grad[1],
+            compute_grad_bias=ctx.needs_input_grad[2],
+        )
+        return grad_hidden, grad_weight, grad_bias, None, None, None
+
+
+class CudaSoftcapLinearLogpOp:
+    """SM90 CUDA softcap LM-head forward + shared device-following backward."""
+
+    def __init__(self) -> None:
+        if not _cuda_available():
+            raise RuntimeError(
+                "fused_softcap_linear_logp_sm90 is not compiled into the extension. "
+                "Rebuild on an SM90 (Hopper) device with KERNEL_ALIGN_FORCE_SM90=1."
+            )
+        _reject_fast_math()
+        _require_triton_backward()
+
+    def __call__(
+        self,
+        hidden: torch.Tensor,
+        weight: torch.Tensor,
+        target_ids: torch.Tensor,
+        bias: Optional[torch.Tensor] = None,
+        *,
+        cap: float,
+        multiplier: float,
+    ) -> torch.Tensor:
+        return self.apply(hidden, weight, target_ids, bias, cap=cap, multiplier=multiplier)
+
+    def apply(
+        self,
+        hidden: torch.Tensor,
+        weight: torch.Tensor,
+        target_ids: torch.Tensor,
+        bias: Optional[torch.Tensor] = None,
+        *,
+        cap: float,
+        multiplier: float,
+    ) -> torch.Tensor:
+        return _CudaSoftcapLinearLogpFunction.apply(
+            hidden, weight, bias, target_ids, cap, multiplier
+        )
+
+
+class RegisteredCudaSoftcapLinearLogpOp(CudaSoftcapLinearLogpOp):
+    """A cached registry entry can receive inputs from different NVIDIA devices."""
+
+    def apply(self, hidden, weight, target_ids, bias=None, *, cap, multiplier):
+        if hidden.is_cuda and torch.cuda.get_device_capability(hidden.device)[0] != 9:
+            from rl_engine.backends.shared.triton.logprob.softcap_linear_logp import (
+                triton_softcap_linear_logp,
+            )
+
+            return triton_softcap_linear_logp(
+                hidden, weight, target_ids, bias, cap=cap, multiplier=multiplier
+            )
+        return super().apply(hidden, weight, target_ids, bias, cap=cap, multiplier=multiplier)
+
+
+__all__ = [
+    "CANONICAL_VOCAB_TILE",
+    "CONTRACT_VERSION",
+    "CudaSoftcapLinearLogpOp",
+    "cuda_softcap_linear_logp_forward",
+]

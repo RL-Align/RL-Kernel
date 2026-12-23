@@ -242,6 +242,9 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/attention/prefix_shared_attention.cu")
             # F2 uses BF16 and fixed FP32 arithmetic, without Hopper-only instructions.
             cuda_sources.append("csrc/cuda/rope/qknorm_scaled_rope.cu")
+            # Muse Glimmer gated attention (RFC #501 F4): NVIDIA PTX (mma.sync, ex2/lg2).
+            # ROCm runs the Triton kernels of the same contract instead.
+            cuda_sources.append("csrc/cuda/attention/gated_attention.cu")
 
         nvcc_flags = ["-O3", "-Xfatbin", "-compress-all"]
         if envs.env_flag(envs.KERNEL_ALIGN_USE_FAST_MATH):
