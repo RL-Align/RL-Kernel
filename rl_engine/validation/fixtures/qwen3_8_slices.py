@@ -7,14 +7,14 @@
 groups). Both keep the embedding, the final norm and the untied LM head, with every tensor at
 its full shape and stored dtype. Only the layer count changes; vision and MTP are left out.
 
-Weights are never committed. ``tests/models/qwen3_5/fixture_slices.json`` records the source
+Weights are never committed. ``tests/models/qwen3_8/fixture_slices.json`` records the source
 shard, dtype, shape and SHA-256 of every tensor, and ``materialize`` rebuilds a fixture from a
 local checkpoint, failing on any byte that differs.
 
 A fixture is never full-model evidence.
 
     python -m rl_engine.validation.fixtures.qwen3_8_slices build-manifest \\
-        --checkpoint-dir "$QWEN38_CHECKPOINT_DIR" --out tests/models/qwen3_5/fixture_slices.json
+        --checkpoint-dir "$QWEN38_CHECKPOINT_DIR" --out tests/models/qwen3_8/fixture_slices.json
     python -m rl_engine.validation.fixtures.qwen3_8_slices materialize \\
         --checkpoint-dir "$QWEN38_CHECKPOINT_DIR" --fixture l4 --out-dir "$FIXTURE_DIR"
     python -m rl_engine.validation.fixtures.qwen3_8_slices verify --fixture-dir "$FIXTURE_DIR"
@@ -53,7 +53,7 @@ NOT_FULL_MODEL = (
 )
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
-DEFAULT_SLICE_MANIFEST = _REPO_ROOT / "tests" / "models" / "qwen3_5" / "fixture_slices.json"
+DEFAULT_SLICE_MANIFEST = _REPO_ROOT / "tests" / "models" / "qwen3_8" / "fixture_slices.json"
 
 _LAYER_RE = re.compile(rf"{re.escape(TEXT_PREFIX)}layers\.(\d+)\.")
 _DTYPE_BYTES = {"BF16": 2, "F32": 4}

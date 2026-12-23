@@ -9,8 +9,7 @@ about the 64-layer released checkpoint (RFC #954 section 4 item 6).
 | `length_set.json` | L0 / L1 (prompt, response) lengths and the SHA-256 of each case's token IDs |
 | `test_fixtures.py` | Fail-closed checks of both, plus `real_checkpoint` checks on the real weights |
 
-No weights are committed. The directory is `qwen3_5`, the name RFC #954 row 07 gives (the
-transformers model family); the Qwen3.8 modules it imports are under `qwen3_8`.
+No weights are committed. transformers calls the model family `qwen3_5`.
 
 ## Slicing
 
@@ -58,9 +57,9 @@ A shorter length never certifies a longer one.
 ## Checks
 
 ```bash
-python -m pytest tests/models/qwen3_5 -q
+python -m pytest tests/models/qwen3_8/test_fixtures.py -q
 RLK_QWEN38_CHECKPOINT_DIR="$QWEN38_CHECKPOINT_DIR" RLK_QWEN38_REQUIRE_REAL=1 \
-  python -m pytest tests/models/qwen3_5 -m real_checkpoint -q
+  python -m pytest tests/models/qwen3_8/test_fixtures.py -m real_checkpoint -q
 ```
 
 The second command re-hashes all 109 tensors and loads the `l4` and `l8` slices into
