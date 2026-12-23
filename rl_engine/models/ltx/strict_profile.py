@@ -10,13 +10,22 @@
 The vendor's attention callables enter their own ``sdpa_kernel``, which replaces the one of
 ``strict_environment``. Call ``pin_vendor_attention`` on the vendor model as well.
 
+A record describes only the run inside the block. PyTorch runs a compiled function eagerly while
+it is being recorded, so a clean record says nothing about a later run without the recorder.
+
 What the recorder cannot see:
 
-- Operators that run in another thread or process, or outside of the ``with`` block.
+- Operators that run in another thread or process.
 - Kernels that bypass the PyTorch dispatcher, such as Triton. Call those operators through
   ``RouteRecorder.run_registry_op``. For them the record holds the class that the registry
   returned and the last backward that the operator reported, not the kernel launch.
-- Operators other than matrix products, convolutions and attention, such as norms.
+- The name of a custom operator registered as ``CompositeImplicitAutograd``, except under
+  ``inference_mode``. Elsewhere PyTorch hands over only the operators that it calls.
+- ``aten`` operators other than matrix products, convolutions and attention, such as norms.
+- The batch size of anything but attention. Without attention, ``compute_dtype`` and
+  ``max_batch_size`` are what the caller declared.
+- Dropout and ``is_causal`` of an attention call.
+- Whether ``CUBLAS_WORKSPACE_CONFIG`` was set before the first CUDA call, as it must be.
 - TorchScript, exported packages, and a function compiled with a backend that keeps the eager
   autograd graph when only its backward runs inside the block. See ``_in_compiled_call``.
 """
@@ -84,7 +93,10 @@ ATTENTION_PINS = {
 
 @dataclass(frozen=True)
 class OperatorRoute(_Record):
-    """The approved kernel of one operator and the dtype of its floating-point inputs."""
+    """The approved kernel of one operator and its floating-point dtype.
+
+    The dtype covers the inputs and, except for attention, the output.
+    """
 
     route: str
     dtype: str | None
@@ -176,15 +188,14 @@ def check_strict_run(
     """Reject a recorded run that differs from its profile, naming the first differing key.
 
     Every operator of the profile must be in the record, unless ``operators`` names a smaller
-    set. Operators that the record holds beyond that set are checked too.
+    set. It may be empty, for a run of plain arithmetic. Operators that the record holds beyond
+    that set are checked too.
     """
     profile_id, runtime = manifest.profiles.execution, manifest.runtime
     if profile_id not in STRICT_PROFILES:
         raise EvidenceError("profiles.execution", f"{profile_id!r} is not an approved profile")
     profile = STRICT_PROFILES[profile_id]
     names = set(profile.operators if operators is None else operators)
-    if not names:
-        raise EvidenceError("operators", "is empty")
     for name in sorted(names - set(profile.operators)):
         raise EvidenceError("operators", f"{name!r} is not in {profile_id}")
 
@@ -250,7 +261,7 @@ def strict_environment() -> Iterator[None]:
 
 _COMPOSITE = DispatchKey.CompositeImplicitAutograd
 _MATRIX_PRODUCTS = frozenset(
-    "bmm baddbmm addbmm mv addmv dot vdot _addmm_activation _foreach_mm _grouped_mm "
+    "bmm baddbmm addbmm mv addmv dot vdot _addmm_activation _foreach_mm _grouped_mm _int_mm "
     "_scaled_mm mkldnn_linear".split()
 )
 _LINEAR_NODES = {"MmBackward0": "linear.backward", "AddmmBackward0": "linear_bias.backward"}
@@ -262,9 +273,10 @@ def _must_decompose(func: Any) -> bool:
     """Whether ``func`` only calls other operators and has no kernel of its own.
 
     Under ``inference_mode`` the dispatcher hands such an operator to the mode whole. The math
-    attention kernel is one too, but its own name says more than its parts.
+    attention kernel and custom operators can be one too, but their names say more than their parts.
     """
-    if func.name().startswith("aten::_scaled_dot_product"):
+    name = func.name()
+    if not name.startswith("aten::") or name.startswith("aten::_scaled_dot_product"):
         return False
     has_kernel = func.has_kernel_for_dispatch_key
     return has_kernel(_COMPOSITE) and not any(map(has_kernel, (DispatchKey.CUDA, DispatchKey.CPU)))
@@ -272,7 +284,13 @@ def _must_decompose(func: Any) -> bool:
 
 def _operator(name: str, arguments: Mapping[str, Any]) -> str | None:
     """Return the operator that ``name`` serves, its own name if the profile has none for it,
-    or ``None`` if the operator is not recorded."""
+    or ``None`` if the operator is not recorded.
+
+    Any operator outside ``aten`` may be a kernel that nobody approved. Only the markers of
+    ``torch.profiler`` are not: every optimizer step emits them.
+    """
+    if not name.startswith("aten::"):
+        return None if name.startswith("profiler::") else name
     base = name.removeprefix("aten::").rstrip("_")
     if base == "mm":
         node = torch._C._current_autograd_node()  # type: ignore[attr-defined]
@@ -308,30 +326,34 @@ def _in_compiled_call() -> bool:
 class RouteRecorder(TorchDispatchMode):
     """Collects what the operators of a run really used. Create it with ``record_routes``.
 
-    The flags are read at each recorded operator, so a flag that changes inside the run shows. A
-    key with several values holds all of them, joined with ``+``, which no profile approves.
+    The flags are read at both ends of the block and at each recorded operator, so a flag that
+    changes in between shows. A key with several values holds all of them, joined with ``+``,
+    which no profile approves.
     """
 
     def __init__(self) -> None:
         super().__init__()
         self._seen: dict[str, set[Scalar]] = collections.defaultdict(set)
-        self._devices: set[torch.device] = set()
+        self._devices: set[torch.device] = set()  # of the recorded operators
+        self._all_devices: set[torch.device] = set()
         self.attention_batches: list[int] = []
 
     def observe(self, key: str, value: Scalar) -> None:
         self._seen[key].add(value)
 
-    def _record(self, operator: str, route: str, arguments: Iterable[Any]) -> None:
-        self.observe(f"route.{operator}", route)
-        for tensor in arguments:
-            if isinstance(tensor, torch.Tensor):
-                self._devices.add(tensor.device)
-                if tensor.is_floating_point():
-                    self.observe(f"dtype.{operator}", str(tensor.dtype).replace("torch.", ""))
+    def observe_flags(self) -> None:
         for key, value in read_flags().items():
             self.observe(key, value)
         config = os.environ.get("CUBLAS_WORKSPACE_CONFIG", "unset")
         self.observe("cublas_workspace_config", config)
+
+    def _record(self, operator: str, route: str, values: Iterable[Any]) -> None:
+        self.observe(f"route.{operator}", route)
+        for tensor in _tensors(values):
+            self._devices |= _placement(tensor)
+            if tensor.is_floating_point():
+                self.observe(f"dtype.{operator}", str(tensor.dtype).replace("torch.", ""))
+        self.observe_flags()
 
     def __torch_dispatch__(
         self, func: Any, types: Any, args: tuple[Any, ...] = (), kwargs: Any = None
@@ -342,17 +364,20 @@ class RouteRecorder(TorchDispatchMode):
                 return func._op_dk(_COMPOSITE, *args, **kwargs)
         self.observe("torch_compile", _in_compiled_call())
         output = func(*args, **kwargs)
+        for tensor in _tensors([*args, *kwargs.values()]):
+            self._all_devices |= _placement(tensor)
         name = func.name().partition(".")[0]
         names = (argument.name for argument in func._schema.arguments)
         arguments = {**dict(zip(names, args)), **kwargs}
         operator = _operator(name, arguments)
         if operator is not None:
+            values = [*arguments.values(), output]
             if operator.startswith("attention"):
-                # The other tensors are results of the forward, some of them always FP32.
-                arguments = {key: arguments.get(key) for key in _ATTENTION_INPUTS}
+                # The other tensors include results of the forward that are always FP32.
+                values = [arguments.get(key) for key in _ATTENTION_INPUTS]
                 if not operator.endswith(".backward"):
                     self.attention_batches.append(arguments["query"].shape[0])
-            self._record(operator, name, arguments.values())
+            self._record(operator, name, values)
         return output
 
     def run_registry_op(self, operator: str, *tensors: torch.Tensor) -> torch.Tensor:
@@ -361,24 +386,34 @@ class RouteRecorder(TorchDispatchMode):
 
         implementation = kernel_registry.get_op(operator, tensors[0].device)
         output = implementation(*tensors)
-        self._record(operator, stable_operator_path(implementation), tensors)
+        self._record(operator, stable_operator_path(implementation), (*tensors, output))
         return output
 
-    def runtime(self) -> dict[str, Scalar]:
+    def runtime(
+        self, compute_dtype: str | None = None, max_batch_size: int | None = None
+    ) -> dict[str, Scalar]:
         """Return the observed values under the keys of ``EvidenceManifest.runtime``.
 
-        ``compute_dtype`` and ``max_batch_size`` come from the attention calls.
+        ``compute_dtype`` and ``max_batch_size`` come from the attention calls. Only a run without
+        any uses the arguments: they are then the caller's claim. The device is that of the
+        recorded operators, or of every tensor if there are none.
         """
-        if not self._devices:
+        if not self._all_devices and not self._devices:
             raise EvidenceError("route", "no operator was recorded")
-        if not self.attention_batches:
-            raise EvidenceError("max_batch_size", "no attention call was recorded")
+        declared = {"compute_dtype": compute_dtype, "max_batch_size": max_batch_size}
+        for key, value in declared.items():
+            if value is None and not self.attention_batches:
+                raise EvidenceError(key, "no attention call was recorded, so it must be declared")
         seen = collections.defaultdict(set, {k: set(v) for k, v in self._seen.items()})
-        for device in self._devices:
+        for device in self._devices or self._all_devices:
             for key, value in _device_identity(device).items():
                 seen[key].add(value)
-        for operator in ("attention_unmasked", "attention_masked"):
-            seen["compute_dtype"] |= seen[f"dtype.{operator}"]
+        if self.attention_batches:
+            for operator in ("attention_unmasked", "attention_masked"):
+                seen["compute_dtype"] |= seen[f"dtype.{operator}"]
+            max_batch_size = max(self.attention_batches)
+        else:
+            seen["compute_dtype"] = {str(compute_dtype)}
         runtime = {key: _merged(values) for key, values in seen.items() if values}
         return {
             **runtime,
@@ -386,8 +421,22 @@ class RouteRecorder(TorchDispatchMode):
             "cuda_version": str(torch.version.cuda),
             "triton_version": _version("triton"),
             "attention_route": runtime.get("route.attention_unmasked", "none"),
-            "max_batch_size": max(self.attention_batches),
+            "max_batch_size": int(max_batch_size or 0),
         }
+
+
+def _tensors(values: Iterable[Any]) -> Iterator[torch.Tensor]:
+    for value in values:
+        if isinstance(value, torch.Tensor):
+            yield value
+        elif isinstance(value, (list, tuple)):  # torch.cat and the foreach operators
+            yield from _tensors(value)
+
+
+def _placement(tensor: torch.Tensor) -> set[torch.device]:
+    """The device of ``tensor``. Like PyTorch, treat a CPU scalar as a number without one."""
+    is_number = tensor.dim() == 0 and tensor.device.type == "cpu"
+    return set() if is_number else {tensor.device}
 
 
 def _merged(values: set[Scalar]) -> Scalar:
@@ -411,11 +460,16 @@ class _AutocastWatch(TorchFunctionMode):
 
 @contextlib.contextmanager
 def record_routes() -> Iterator[RouteRecorder]:
-    """Record the operators of the block. Read ``runtime()`` after the block has ended."""
+    """Record the operators of the block. Read ``runtime()`` after the block has ended.
+
+    Enter ``strict_environment`` first: the flags are read as soon as the recording starts.
+    """
     recorder = RouteRecorder()
+    recorder.observe_flags()
     before = snapshot_backward_runtime()
     with _AutocastWatch(recorder), recorder:
         yield recorder
+    recorder.observe_flags()
     for kind, event in snapshot_backward_runtime().items():
         if event != before.get(kind):
             recorder.observe(f"route.{kind}.backward", event["impl"])

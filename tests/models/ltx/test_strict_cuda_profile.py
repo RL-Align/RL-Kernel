@@ -208,7 +208,7 @@ def test_expected_operators():
         rejected(without(APPROVED, {name}), f"route.{name}", "is missing")
     rejected(one, "route.det_gemm", "is missing", ["attention_unmasked", "det_gemm"])
     rejected(one, "operators", "'rope' is not in", ["attention_unmasked", "rope"])
-    rejected(one, "operators", "is empty", [])
+    check_strict_run(manifest(one), [])  # an explicit choice, for runs without such operators
     # An operator that the caller did not ask for must still take its approved route.
     extra = {**one, "route.linear": "aten::bmm", "dtype.linear": "bfloat16"}
     rejected(extra, "route.linear", "aten::bmm", ["attention_unmasked"])
@@ -290,6 +290,8 @@ def test_unlisted_operator_is_named():
     x = torch.randn(2, 4, 4, dtype=torch.bfloat16)
     runtime = record(lambda: torch.bmm(x, x))
     rejected({**APPROVED, "route.aten::bmm": runtime["route.aten::bmm"]}, "route.aten::bmm")
+    integers = torch.ones(2, 2, dtype=torch.int8)
+    assert "route.aten::_int_mm" in record(lambda: torch._int_mm(integers, integers))
     image = torch.randn(1, 1, 4, 4)
     assert "route.aten::convolution" in record(lambda: F.conv2d(image, image))
 
@@ -327,15 +329,109 @@ def test_batch_size_is_observed():
     rejected({**APPROVED, "max_batch_size": runtime["max_batch_size"]}, "max_batch_size")
 
 
-def test_empty_recording_has_no_runtime():
+def test_kernels_outside_aten_are_named():
+    import rl_engine.backends.cuda.gemm.det_gemm  # noqa: F401  registers the SM90 operator
+
+    # A stand-in for FlashAttention 3. As a composite it would hide its name when decomposed.
+    library = torch.library.Library("flash_attn_3", "FRAGMENT")
+    library.define("stand_in(Tensor q) -> Tensor")
+    library.impl("stand_in", lambda q: q * 1, "CompositeImplicitAutograd")
+    a = torch.ones(4, 4, dtype=torch.bfloat16, device="meta")
+    calls = {
+        "rl_kernel::det_gemm_fwd_weight": lambda: torch.ops.rl_kernel.det_gemm_fwd_weight(a, a),
+        "flash_attn_3::stand_in": lambda: torch.ops.flash_attn_3.stand_in(a),
+    }
+    for name, call in calls.items():
+        with torch.inference_mode():
+            runtime = record(call)
+        key = f"route.{name}"
+        assert runtime[key] == name
+        rejected({**APPROVED, key: name}, key, "is not a key of")
+
+
+@needs_newer_torch
+def test_output_dtype_of_a_matrix_product_is_recorded():
+    a = torch.ones(4, 4, dtype=torch.bfloat16, device="meta")
+    runtime = record(lambda: torch.mm(a, a, out_dtype=torch.float32))
+    assert runtime["dtype.linear"] == "bfloat16+float32"
+
+
+DECLARED = {"compute_dtype": "bfloat16", "max_batch_size": 1}
+
+
+def record_alone(call, **declared):
     with record_routes() as recorder:
-        pass
+        call()
+    return recorder.runtime(**declared)
+
+
+def on_approved_gpu(runtime):
+    identity = "device_kind device_name compute_capability torch_version cuda_version driver"
+    names = [*identity.split(), "triton_version"]
+    return {**runtime, **{name: APPROVED[name] for name in names}}
+
+
+@needs_newer_torch
+def test_runs_without_attention_can_be_checked():
+    x = torch.ones(1, 4, 4, dtype=torch.bfloat16)
+    with strict_environment():
+        linear = on_approved_gpu(record_alone(lambda: F.linear(x, x[0]), **DECLARED))
+        arithmetic = on_approved_gpu(record_alone(lambda: (x * 2 + x).sum(), **DECLARED))
+    check_strict_run(manifest(linear), ["linear"])
+    rejected(linear, "route.linear.backward", "is missing")
+    rejected({**linear, "dtype.linear": "float32"}, "dtype.linear", operators=[])
+    check_strict_run(manifest(arithmetic), [])
+    rejected(arithmetic, "route.linear", "is missing")
+    for key in ("compute_dtype", "max_batch_size"):
+        rejected({**arithmetic, key: 2 if key == "max_batch_size" else "float32"}, key, "", [])
+
+
+def test_values_are_declared_only_without_attention():
+    x = torch.ones(2, 2)
+    for missing in DECLARED:
+        declared = {key: value for key, value in DECLARED.items() if key != missing}
+        with pytest.raises(EvidenceError, match=f"^{missing}: no attention call"):
+            record_alone(lambda: x + x, **declared)
     with pytest.raises(EvidenceError, match="^route: no operator was recorded"):
-        recorder.runtime()
-    with record_routes() as recorder:
-        F.linear(torch.ones(2, 2), torch.ones(2, 2))
-    with pytest.raises(EvidenceError, match="^max_batch_size: no attention call"):
-        recorder.runtime()
+        record_alone(lambda: None, **DECLARED)
+    attention = record_alone(
+        lambda: F.scaled_dot_product_attention(*qkv(batch=2)),
+        compute_dtype="float32",
+        max_batch_size=1,
+    )
+    assert (attention["compute_dtype"], attention["max_batch_size"]) == ("bfloat16", 2)
+
+
+@needs_newer_torch
+def test_flags_of_a_run_without_operators_are_read_at_both_ends():
+    x = torch.ones(2, 2)
+
+    def set_tf32(enabled):
+        torch.backends.cuda.matmul.allow_tf32 = enabled
+
+    for before, after in ((True, False), (False, True)):
+        with strict_environment():
+            set_tf32(before)
+            runtime = record_alone(lambda: (x + x, set_tf32(after)), **DECLARED)  # noqa: B023
+        assert runtime["tf32"] == "False+True"
+
+
+def test_device_comes_from_every_tensor():
+    x, y = torch.ones(2, 2, device="meta"), torch.ones(2, 2)
+    assert record_alone(lambda: x + x, **DECLARED)["device_kind"] == "meta"
+    assert record_alone(lambda: torch.cat([x, x]), **DECLARED)["device_kind"] == "meta"
+    assert record_alone(lambda: (x + x, y + y), **DECLARED)["device_kind"] == "cpu+meta"
+    # With recorded operators, a helper on another device does not count.
+    assert record_alone(lambda: (x @ x, y + y), **DECLARED)["device_kind"] == "meta"
+
+
+def test_optimizer_step_is_a_plain_run():
+    # AdamW counts its steps in CPU scalars and marks the step for the profiler.
+    weight = torch.nn.Parameter(torch.ones(2, 2, device="meta"))
+    weight.grad = torch.ones(2, 2, device="meta")
+    runtime = record_alone(torch.optim.AdamW([weight]).step, **DECLARED)
+    assert runtime["device_kind"] == "meta"
+    assert not any(key.startswith("route.") for key in runtime)
 
 
 # --- math flags, observed while the operators run -----------------------------------------------
@@ -492,7 +588,7 @@ def test_eager_calls_are_not_reported_as_compiled():
 
 class StubGemm:
     def __call__(self, a, b):
-        return a @ b
+        return (a @ b).float()
 
 
 def test_registry_fallback_is_named(monkeypatch):
@@ -504,10 +600,10 @@ def test_registry_fallback_is_named(monkeypatch):
     a = torch.ones(2, 2, dtype=torch.bfloat16)
     with record_routes() as recorder:
         F.scaled_dot_product_attention(*qkv())
-        assert torch.equal(recorder.run_registry_op("det_gemm", a, a), a @ a)
+        assert torch.equal(recorder.run_registry_op("det_gemm", a, a), a.float() @ a.float())
     runtime = recorder.runtime()
     assert runtime["route.det_gemm"] == f"{__name__}.StubGemm"
-    assert runtime["dtype.det_gemm"] == "bfloat16"
+    assert runtime["dtype.det_gemm"] == "bfloat16+float32"  # the output counts too
     rejected({**APPROVED, "route.det_gemm": runtime["route.det_gemm"]}, "route.det_gemm", "Stub")
 
 

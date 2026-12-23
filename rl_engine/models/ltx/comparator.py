@@ -19,7 +19,7 @@ from __future__ import annotations
 import functools
 import math
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Literal
 
@@ -44,9 +44,10 @@ from rl_engine.models.ltx.evidence import (
     _state_difference,
 )
 from rl_engine.models.ltx.numeric_limits import LimitRegistry, NumericLimit
+from rl_engine.models.ltx.strict_profile import check_strict_run
 
-# Raise the version with any change to the metrics, to EPSILON or to the contract's FP32 reduction
-# tier. The limits measured with the old version then no longer apply.
+# Raise the version with any change to the metrics, to EPSILON, to LIMIT_FACTOR or to the contract's
+# FP32 reduction tier. The limits measured with the old version then no longer apply.
 COMPARATOR_VERSION = "ltx-2.5-comparator-v1"
 
 # The smallest positive FP32 number. It keeps the division by an all-zero reference defined and is
@@ -63,10 +64,14 @@ _BITS = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
 
 @dataclass(frozen=True)
 class RecordedRun:
-    """A trace and its tensors, keyed by the paths of ``trace.tensors()``."""
+    """A trace and its tensors, keyed by the paths of ``trace.tensors()``.
+
+    ``operators`` names the profile's operators that the run must have used, or all if ``None``.
+    """
 
     trace: EvidenceTrace
     tensors: Mapping[str, torch.Tensor]
+    operators: Collection[str] | None = None
 
     def record(self, path: str, side: str) -> TensorRecord:
         if path not in self.trace.records:
@@ -86,14 +91,15 @@ class RecordedRun:
 
 
 def measure(path: str, candidate: RecordedRun, reference: RecordedRun) -> VerdictRecord:
-    """Report the distances between any two runs, without a verdict."""
+    """Report the distances between any two runs, without a verdict or a profile check."""
     return _compare(path, "report_only", candidate, reference)
 
 
 def score_exact(path: str, candidate: RecordedRun, reference: RecordedRun) -> VerdictRecord:
-    """Compare bits. Both runs need the same case, profiles and runtime."""
+    """Compare bits. Both runs need one case, and one runtime that fits their strict profile."""
     ours, theirs = candidate.trace.manifest, reference.trace.manifest
     with _at(path):
+        check_strict_run(ours, candidate.operators)
         _require_same_runtime(ours, theirs, sorted({*ours.runtime, *theirs.runtime}))
         _check_provenance("bitwise", ours, theirs)
     return _compare(path, "bitwise", candidate, reference)
@@ -110,12 +116,15 @@ def score_limits(
 ) -> VerdictRecord:
     """Grade a tensor against the approved limit of the candidate's profile.
 
+    The candidate must fit that profile. The reference and ``fp32`` are not checked against one,
+    because the official run keeps the vendor's kernels and flags.
     ``fp32`` is the reference's code in FP32 on the same inputs. A tensor over its limit still
     passes if the candidate is at least as close to that run as the reference is (rule 2).
     ``cross_runtime`` allows runs on two platforms, such as ROCm against CUDA.
     """
     ours, theirs = candidate.trace.manifest, reference.trace.manifest
     with _at(path):
+        check_strict_run(ours, candidate.operators)
         if not cross_runtime:
             _require_same_runtime(ours, theirs, PLATFORM_KEYS)
         _check_provenance("bounded", ours, theirs)

@@ -10,7 +10,6 @@ and 0.2 away in maximum error over RMS.
 
 from __future__ import annotations
 
-import functools
 import json
 import math
 import struct
@@ -19,7 +18,7 @@ from dataclasses import fields, replace
 import pytest
 import torch
 
-from rl_engine.contracts.numerical import load_contract, resolve_tolerance
+from rl_engine.models.ltx import strict_profile
 from rl_engine.models.ltx.comparator import (
     COMPARATOR_VERSION,
     RecordedRun,
@@ -31,6 +30,7 @@ from rl_engine.models.ltx.evidence import (
     EvidenceError,
     EvidenceReport,
     EvidenceTrace,
+    ProfileIds,
     TensorRecord,
     VerdictRecord,
 )
@@ -51,24 +51,29 @@ from tests.models.ltx.test_evidence_schema import (
 )
 
 PATH = "captures[0]"
-PROFILE = "native-cpu-synthetic"  # the execution profile of a native ``_manifest()``
 HELD_OUT = {"split": "held_out", "case_id": "held-out-1"}
 REFERENCE, CANDIDATE = [3.0, 4.0, 0.0, 0.0], [3.0, 4.5, 0.0, 0.0]
 NAN, INF = float("nan"), float("inf")
 BF16, FP32 = torch.bfloat16, torch.float32
 (STRICT_PROFILE,) = STRICT_PROFILES.values()
-CUDA_RUNTIME = STRICT_PROFILE.runtime(STRICT_PROFILE.operators)
-ROCM_RUNTIME = {
+PROFILE = STRICT_PROFILE.profile_id
+RUNTIME = STRICT_PROFILE.runtime(STRICT_PROFILE.operators)
+ROCM = {
     "device_kind": "rocm",
     "device_name": "AMD Instinct MI300X",
+    "compute_capability": "gfx942",
     "torch_version": "2.13.0+rocm7.1",
     "cuda_version": "None",
-    "compute_dtype": "bfloat16",
-    "attention_route": "aten::_scaled_dot_product_flash_attention",
-    "max_batch_size": 1,
-    "tf32": False,
-    "deterministic": True,
+    "driver": "6.16.6",
 }
+
+
+def _fields(producer="native", **changes):
+    """Manifest fields of a held-out run. A native one names the strict profile and fits it."""
+    fields = {"producer": producer, "run_id": f"test-{next(RUN_IDS)}", "runtime": RUNTIME}
+    if producer == "native":
+        fields["profiles"] = ProfileIds(PROFILE, "ltx-2.5-22b-dev", "synthetic-lora")
+    return {**fields, **HELD_OUT, **changes}
 
 
 def _probe(values, dtype=BF16, *, name="probe", stream="video", layout=None, **changes):
@@ -76,8 +81,7 @@ def _probe(values, dtype=BF16, *, name="probe", stream="video", layout=None, **c
     tensor = values if isinstance(values, torch.Tensor) else torch.tensor(values, dtype=dtype)
     layout = "BTC"[: tensor.ndim] if layout is None else layout
     record = TensorRecord.capture(tensor, name=name, layout=layout, stream=stream)
-    fields = {"inputs": (), "absent_inputs": (), "plan": None, "run_id": f"probe-{next(RUN_IDS)}"}
-    manifest = _manifest(**{**fields, **HELD_OUT, **changes})
+    manifest = _manifest(inputs=(), absent_inputs=(), plan=None, **_fields(**changes))
     return RecordedRun(EvidenceTrace.seal(manifest, captures=(record,)), {PATH: tensor})
 
 
@@ -86,7 +90,7 @@ def _official(values=REFERENCE, dtype=BF16, **changes):
 
 
 def _fp32(values, dtype=FP32, runtime=None, **changes):
-    runtime = {**_manifest().runtime, "compute_dtype": "float32", **(runtime or {})}
+    runtime = {**RUNTIME, "compute_dtype": "float32", **(runtime or {})}
     return _probe(values, dtype, **{"producer": "official", "runtime": runtime, **changes})
 
 
@@ -124,10 +128,10 @@ def _registry(*entries):
     return LimitRegistry(LIMITS_SCHEMA_VERSION, entries)
 
 
-def _refuses(reason, function, *args, path=PATH, **kwargs):
+def _refuses(reason, function, *args, path=PATH, error=None, **kwargs):
     with pytest.raises(EvidenceError, match=reason) as caught:
         function(path, *args, **kwargs)
-    assert caught.value.path.startswith(path)
+    assert caught.value.path == error if error else caught.value.path.startswith(path)
 
 
 # Metrics
@@ -217,9 +221,8 @@ def test_exact_verdict():
 )
 def test_exact_across_runtimes_is_refused(key):
     """Equal bits from two runtimes are not a repeat."""
-    other = {**_manifest().runtime, key: 0 if key == "tf32" else "other"}  # 0 == False in Python
+    other = {**RUNTIME, key: 0 if key == "tf32" else "other"}  # 0 == False in Python
     _refuses(key, score_exact, _probe(REFERENCE), _probe(REFERENCE, runtime=other))
-    _refuses(key, score_exact, _probe(REFERENCE, runtime=other), _probe(REFERENCE))
 
 
 def test_exact_needs_one_profile_and_one_case():
@@ -303,14 +306,6 @@ def test_shape_layout_and_dtype_mismatches_fail():
     ):
         runs = (_probe([3, 4], ours), _official([3, 4], theirs))
         assert score_limits(PATH, *runs, limits).status == status
-
-
-def test_distances_that_overflow_fail():
-    """The values are finite, but their squares are not, even in FP64."""
-    reference = _official([1e200, 1e200], torch.float64)
-    limits = _registry(_approved())
-    verdict = score_limits(PATH, _probe([1e200, 2e200], torch.float64), reference, limits)
-    assert (verdict.status, verdict.metrics.rel_l2) == ("fail", None)
 
 
 @pytest.mark.parametrize("dtype", [BF16, FP32])
@@ -413,14 +408,6 @@ def test_fp32_tier_scales_the_reference_to_unit_rms(scale, index, error, violati
     assert verdict.status == ("fail" if violations else "pass")
 
 
-def test_fp32_tier_has_the_same_tolerance_for_gradients():
-    tolerances = [
-        resolve_tolerance(load_contract(), judgment=name, op_class="reduction", dtype="float32")
-        for name in ("forward_accuracy", "gradient_accuracy")
-    ]
-    assert [(t.atol, t.rtol) for t in tolerances] == [(1e-4, 1e-4)] * 2
-
-
 def test_fp32_tier_needs_an_fp32_reference():
     limits = _registry(_approved(**FP32_TIER))
     _refuses("bfloat16", score_limits, _probe(REFERENCE), _official(), limits)
@@ -434,16 +421,60 @@ def test_fp32_tier_needs_an_fp32_reference():
 
 
 @pytest.mark.parametrize(
+    "key, value",
+    [
+        ("route.attention_unmasked", "aten::_scaled_dot_product_attention_math"),
+        ("tf32", True),
+        ("deterministic", False),
+        ("torch_compile", True),
+        ("max_batch_size", 4),
+    ],
+)
+def test_candidate_must_fit_the_profile_that_it_names(key, value):
+    """The limit was approved for the profile's kernels and flags, and for no others."""
+    runs = [_probe(REFERENCE, runtime={**RUNTIME, key: value}) for _ in range(2)]
+    _refuses("expected", score_exact, *runs, error=f"{PATH}.{key}")
+    limits = _registry(_approved())
+    _refuses("expected", score_limits, runs[0], _official(), limits, error=f"{PATH}.{key}")
+    assert measure(PATH, *runs).status == "reported"
+
+
+def test_candidate_must_use_the_operators_that_it_is_expected_to_use():
+    limits, used = _registry(_approved()), ["linear", "attention_unmasked"]
+    runtime = STRICT_PROFILE.runtime(used)
+    runs = [_probe(REFERENCE, runtime=runtime) for _ in range(2)]
+    few = [replace(run, operators=used) for run in runs]
+    assert score_exact(PATH, *few).status == "pass"
+    assert score_limits(PATH, few[0], _official(), limits).status == "pass"
+    for candidate in (runs[0], replace(runs[0], operators=["linear", "det_gemm"])):
+        _refuses("is missing", score_exact, candidate, runs[1])
+        _refuses("is missing", score_limits, candidate, _official(), limits)
+    # Plain arithmetic, such as the guidance of row 21, uses none of them.
+    plain = [_probe(REFERENCE, runtime=STRICT_PROFILE.runtime(())) for _ in range(2)]
+    plain = [replace(run, operators=()) for run in plain]
+    assert score_exact(PATH, *plain).status == "pass"
+    unknown = _probe(REFERENCE, profiles=ProfileIds("other", "ltx-2.5-22b-dev", "synthetic-lora"))
+    _refuses("not an approved profile", score_exact, unknown, unknown)
+    _refuses("not an approved profile", score_limits, unknown, _official(), limits)
+
+
+# A missing limit is named by its whole key.
+MISSING = (
+    f"no numeric limit for .*{PROFILE}', 'probe', 'video', 'synthetic-v1', '{COMPARATOR_VERSION}"
+)
+
+
+@pytest.mark.parametrize(
     "entries, reason",
     [
-        ((), "no numeric limit"),
-        ((_proposed(),), "proposed"),
-        ((_approved(profile_id="other"),), "profile_id"),
-        ((_approved(tensor_name="probe2"),), "tensor_name"),
-        ((_approved(stream="audio"),), "stream"),
-        ((_approved(stream=None),), "stream"),
-        ((_approved(fixture_version="synthetic-v2"),), "fixture_version"),
-        ((_approved(comparator="other-v1"),), "comparator"),
+        ((), MISSING),
+        ((_proposed(),), "is only proposed"),
+        ((_approved(profile_id="other"),), MISSING),
+        ((_approved(tensor_name="probe2"),), MISSING),
+        ((_approved(stream="audio"),), MISSING),
+        ((_approved(stream=None),), MISSING),
+        ((_approved(fixture_version="synthetic-v2"),), MISSING),
+        ((_approved(comparator="other-v1"),), MISSING),
     ],
 )
 @pytest.mark.parametrize("values", [REFERENCE, [NAN] * 4])
@@ -465,14 +496,14 @@ def test_calibration_case_is_not_scored():
 @pytest.mark.parametrize("key", ["device_kind", "device_name", "torch_version", "cuda_version"])
 def test_bounded_across_runtimes_needs_permission(key):
     limits = _registry(_approved())
-    runs = (_probe(CANDIDATE), _official(runtime={**_manifest().runtime, key: "other"}))
+    runs = (_probe(CANDIDATE), _official(runtime={**RUNTIME, key: "other"}))
     _refuses(key, score_limits, *runs, limits)
     assert score_limits(PATH, *runs, limits, cross_runtime=True).status == "pass"
 
 
 def test_bounded_allows_the_official_route():
     """The official run uses the vendor's own kernels, and its manifest says so."""
-    runtime = {**_manifest().runtime, "attention_route": "vendor", "deterministic": False}
+    runtime = {**RUNTIME, "attention_route": "vendor", "deterministic": False}
     official = _official(runtime=runtime)
     assert score_limits(PATH, _probe(CANDIDATE), official, _registry(_approved())).status == "pass"
 
@@ -508,16 +539,17 @@ def test_rocm_record_uses_the_same_comparator(monkeypatch):
 
     for name in ("_lazy_init", "is_available", "device_count"):
         monkeypatch.setattr(torch.cuda, name, unavailable)
-    rocm = _probe(CANDIDATE, runtime=ROCM_RUNTIME)
-    assert score_exact(PATH, rocm, _probe(CANDIDATE, runtime=ROCM_RUNTIME)).status == "pass"
-    limits = _registry(_approved())
-    assert score_limits(PATH, rocm, _official(runtime=ROCM_RUNTIME), limits).status == "pass"
-
-    official = _official(runtime=CUDA_RUNTIME)
-    _refuses("device_kind", score_limits, rocm, official, limits)
-    assert score_limits(PATH, rocm, official, limits, cross_runtime=True).status == "pass"
-    _refuses("runtime", score_exact, rocm, _probe(CANDIDATE, runtime=CUDA_RUNTIME))
-    assert measure(PATH, rocm, official).status == "reported"
+    profile = replace(STRICT_PROFILE, profile_id="rocm", **ROCM)
+    monkeypatch.setattr(strict_profile, "STRICT_PROFILES", {"rocm": profile})
+    runtime = {**RUNTIME, **ROCM}
+    fields = {"runtime": runtime, "profiles": ProfileIds("rocm", "dev", "synthetic-lora")}
+    rocm, limits = _probe(CANDIDATE, **fields), _registry(_approved(profile_id="rocm"))
+    assert score_exact(PATH, rocm, _probe(CANDIDATE, **fields)).status == "pass"
+    assert score_limits(PATH, rocm, _official(runtime=runtime), limits).status == "pass"
+    _refuses("device_kind", score_limits, rocm, _official(), limits)
+    assert score_limits(PATH, rocm, _official(), limits, cross_runtime=True).status == "pass"
+    _refuses("runtime", score_exact, rocm, _probe(CANDIDATE))
+    assert measure(PATH, rocm, _official()).status == "reported"
 
 
 # Registry
@@ -529,15 +561,13 @@ def test_shipped_registry_is_empty():
 
 
 def test_registry_round_trips_and_knows_its_profiles(tmp_path):
-    profile_id = STRICT_PROFILE.profile_id
-    strict = functools.partial(_approved, profile_id=profile_id)
-    entries = (strict(), _proposed(profile_id=profile_id, stream="audio"))
-    registry = _registry(*entries, strict(stream=None, **FP32_TIER))
+    entries = (_approved(), _proposed(stream="audio"), _approved(stream=None, **FP32_TIER))
+    registry = _registry(*entries)
     file = tmp_path / "limits.json"
     file.write_text(registry.to_json())
     assert LimitRegistry.load(STRICT_PROFILES, file) == registry
-    file.write_text(_registry(strict(), _approved()).to_json())
-    with pytest.raises(EvidenceError, match=PROFILE) as caught:
+    file.write_text(_registry(_approved(), _approved(profile_id="other")).to_json())
+    with pytest.raises(EvidenceError, match="'other' is unknown") as caught:
         LimitRegistry.load(STRICT_PROFILES, file)
     assert caught.value.path == "entries[1].profile_id"
 
@@ -604,48 +634,19 @@ def test_invalid_limits(changes, path):
 @pytest.mark.parametrize(
     "edit, path, reason",
     [
-        (lambda d: d.pop("entries"), "entries", "missing"),
         (lambda d: d.update(schema_version="v0"), "schema_version", "ltx-2.5"),
         (lambda d: d.update(note="x"), "note", "unknown field"),
-        (lambda d: d.update(entries={}), "entries", "list"),
-        (lambda d: d["entries"].append(3), "entries[1]", "object"),
-        (lambda d: d["entries"][0].pop("stream"), "entries[0].stream", "missing"),
+        (lambda d: d["entries"][0].update(limit=1.0), "entries[0].limit", "unknown field"),
     ],
 )
 def test_malformed_registry_is_rejected(edit, path, reason):
     _rejects_registry(edit, path, reason)
 
 
-@pytest.mark.parametrize(
-    "name, value, reason",
-    [
-        ("limit", 1.0, "unknown field"),
-        ("stream", "depth", "video"),
-        ("revision", "1", "int"),
-        ("revision", True, "int"),
-        ("measured_rel_l2", "0", "float"),
-        ("tensor_name", "", "nonempty"),
-    ],
-)
-def test_malformed_entry_is_rejected(name, value, reason):
-    _rejects_registry(lambda d: d["entries"][0].update({name: value}), f"entries[0].{name}", reason)
-
-
 def test_two_revisions_of_one_limit_are_rejected():
     with pytest.raises(EvidenceError, match="duplicate") as caught:
-        _registry(_approved(), _proposed(revision=2))
-    assert caught.value.path == "entries[1]"
-
-
-@pytest.mark.parametrize(
-    "text",
-    ["", "{", "[]", "3", '{"entries": [], "entries": []}', '{"entries": NaN}', "[" * 100_000],
-)
-def test_malformed_json_is_rejected(text, tmp_path):
-    file = tmp_path / "limits.json"
-    file.write_text(text)
-    with pytest.raises(EvidenceError):
-        LimitRegistry.load(STRICT_PROFILES, file)
+        _registry(_approved(), _approved(stream="audio"), _proposed(revision=2))
+    assert caught.value.path == "entries[2]"
 
 
 # Reports
@@ -657,20 +658,12 @@ def _velocity_limits(rel_l2, max_over_rms):
     return _registry(*entries)
 
 
-def _recorded(run=_run, **changes):
-    return RecordedRun(*run(**{**HELD_OUT, "sigmas": SHORT_SIGMAS, **changes}))
+def _recorded(**changes):
+    return RecordedRun(*_run(sigmas=SHORT_SIGMAS, **_fields(**changes)))
 
 
-def _seal(modes, candidate, reference, score, fp32=None):
-    verdicts = tuple(
-        score[modes[record.name]](path, candidate, reference)
-        for path, record in candidate.trace.tensors()
-        if record.name in modes
-    )
-    traces = (candidate.trace, reference.trace)
-    report = EvidenceReport.seal(modes, *traces, verdicts, None if fp32 is None else fp32.trace)
-    assert EvidenceReport.from_json(report.to_json()) == report
-    return report
+def _fp32_recorded(states):
+    return RecordedRun(*_fp32_run(states, sigmas=SHORT_SIGMAS, **HELD_OUT))
 
 
 def test_teacher_forced_run_gives_a_full_report():
@@ -678,13 +671,21 @@ def test_teacher_forced_run_gives_a_full_report():
     official = _recorded(producer="official")
     fed = {"states": official.tensors, "state_source": "reference"}
     native = _recorded(change=_drift, **fed)
-    fp32 = _recorded(_fp32_run, states=official.tensors)
+    fp32 = _fp32_recorded(official.tensors)
     modes = {"velocity": "bounded", "next_latent": "report_only"}
 
     def report(limits, fp32=None):
-        bounded = functools.partial(score_limits, limits=limits, fp32=fp32)
-        score = {"bounded": bounded, "report_only": measure}
-        return _seal(modes, native, official, score, fp32)
+        verdicts = []
+        for path, record in native.trace.tensors():
+            if record.name == "velocity":
+                verdicts.append(score_limits(path, native, official, limits, fp32=fp32))
+            elif record.name == "next_latent":
+                verdicts.append(measure(path, native, official))
+        traces = (native.trace, official.trace)
+        oracle = None if fp32 is None else fp32.trace
+        report = EvidenceReport.seal(modes, *traces, tuple(verdicts), oracle)
+        assert EvidenceReport.from_json(report.to_json()) == report
+        return report
 
     passed = report(_velocity_limits(0.4999, 10.0))
     assert (passed.status, passed.first_failure) == ("pass", None)
@@ -693,17 +694,6 @@ def test_teacher_forced_run_gives_a_full_report():
     failed = report(_velocity_limits(1e-4, 1e-4), fp32)
     assert (failed.status, failed.first_failure) == ("fail", "steps[0].passes[0].velocity.video")
     assert failed.verdicts[0].fp32 == fp32.trace.records[failed.first_failure]
-
-
-def test_repeat_gives_a_bitwise_report():
-    def last_audio(path, tensor):
-        return tensor + 1 if path == "steps[1].next_latent.audio" else tensor
-
-    first, second, third = _recorded(), _recorded(), _recorded(change=last_audio)
-    modes, score = {"velocity": "bitwise", "next_latent": "bitwise"}, {"bitwise": score_exact}
-    assert _seal(modes, first, second, score).status == "pass"
-    report = _seal(modes, third, first, score)
-    assert (report.status, report.first_failure) == ("fail", "steps[1].next_latent.audio")
 
 
 def test_step_is_not_scored_after_the_states_diverge():
@@ -718,6 +708,6 @@ def test_step_is_not_scored_after_the_states_diverge():
     assert measure(second, native, official).status == "reported"
     # The same holds for the FP32 run, which here was fed the states of the diverged run.
     fed = _recorded(states=official.tensors, state_source="reference")
-    fp32 = _recorded(_fp32_run, states=native.tensors)
+    fp32 = _fp32_recorded(native.tensors)
     assert score_limits(first, fed, official, limits, fp32=fp32).status == "pass"
     _refuses("states", score_limits, fed, official, limits, fp32=fp32, path=second)

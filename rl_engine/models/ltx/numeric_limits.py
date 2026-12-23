@@ -18,6 +18,7 @@ for the review of the JSON file to check.
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Collection
 from dataclasses import dataclass, fields, replace
 from pathlib import Path
@@ -135,18 +136,23 @@ class LimitRegistry(_Record):
     entries: tuple[NumericLimit, ...]
 
     def _validate(self) -> None:
-        keys = [entry.key for entry in self.entries]
-        for i, key in enumerate(keys):
-            _require(key not in keys[:i], f"entries[{i}]", f"is a duplicate of {key}")
+        seen = set()
+        for i, entry in enumerate(self.entries):
+            _require(entry.key not in seen, f"entries[{i}]", f"is a duplicate of {entry.key}")
+            seen.add(entry.key)
 
     @classmethod
     def load(cls, known_profiles: Collection[str], path: Path = LIMITS_PATH) -> LimitRegistry:
         """Read the registry. Every entry must belong to one of the ``known_profiles``."""
-        registry = cls.from_json(path.read_text(encoding="utf-8"))
+        registry, known = cls.from_json(path.read_text(encoding="utf-8")), set(known_profiles)
         for i, entry in enumerate(registry.entries):
-            known = entry.profile_id in set(known_profiles)
-            _require(known, f"entries[{i}].profile_id", f"{entry.profile_id!r} is unknown")
+            where = f"entries[{i}].profile_id"
+            _require(entry.profile_id in known, where, f"{entry.profile_id!r} is unknown")
         return registry
+
+    @functools.cached_property
+    def _by_key(self) -> dict[tuple[str | None, ...], NumericLimit]:
+        return {entry.key: entry for entry in self.entries}
 
     def approved(
         self,
@@ -158,19 +164,10 @@ class LimitRegistry(_Record):
         comparator: str,
     ) -> NumericLimit:
         """Return the approved entry for this key, or raise the reason why there is none."""
-        wanted = (profile_id, tensor_name, stream, fixture_version, comparator)
-        closest: list[str] | None = None
-        for entry in self.entries:
-            if entry.key == wanted:
-                approved = entry.status == "approved"
-                _require(approved, "", f"the limit {entry.limit_id} is only {entry.status}")
-                return entry
-            differences = [
-                f"{name} {theirs!r} instead of {ours!r}"
-                for name, theirs, ours in zip(LIMIT_KEY, entry.key, wanted, strict=True)
-                if theirs != ours
-            ]
-            if closest is None or len(differences) < len(closest):
-                closest = differences
-        hint = "" if closest is None else f"; the closest one has {', '.join(closest)}"
-        raise EvidenceError("", f"there is no numeric limit for {wanted}{hint}")
+        key = (profile_id, tensor_name, stream, fixture_version, comparator)
+        entry = self._by_key.get(key)
+        if entry is None:
+            raise EvidenceError("", f"there is no numeric limit for {key}")
+        approved = entry.status == "approved"
+        _require(approved, "", f"the limit {entry.limit_id} is only {entry.status}")
+        return entry
