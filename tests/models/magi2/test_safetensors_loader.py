@@ -60,9 +60,7 @@ def _small_tensors() -> dict[str, torch.Tensor]:
         _SINKS: torch.arange(24, dtype=torch.float32).reshape(1, 24),
         _ROUTER: torch.arange(3072, dtype=torch.float32),
         _ROUTER_EMA: torch.arange(3072, dtype=torch.float32) + 0.5,
-        _LINEAR_G: torch.arange(72 * 3072, dtype=torch.int16)
-        .to(torch.bfloat16)
-        .reshape(72, 3072),
+        _LINEAR_G: torch.arange(72 * 3072, dtype=torch.int16).to(torch.bfloat16).reshape(72, 3072),
     }
 
 
@@ -95,8 +93,8 @@ def _two_shard_fixture(
     extra_index_entries: dict[str, str] | None = None,
 ) -> _SmallSpecSpec:
     keys = sorted(tensors)
-    shard1 = f"model-00001-of-00002.safetensors"
-    shard2 = f"model-00002-of-00002.safetensors"
+    shard1 = "model-00001-of-00002.safetensors"
+    shard2 = "model-00002-of-00002.safetensors"
     shards = {
         shard1: {key: tensors[key] for key in keys[::2]},
         shard2: {key: tensors[key] for key in keys[1::2]},
@@ -121,9 +119,7 @@ def test_mapping_uses_row01_manifest_and_explicit_router_bias_mapping() -> None:
     assert ema.derivation is None
     assert mapping.resolve(_ROPE).stored_key == _ROPE
 
-    main_mapping = PreviewWeightMapping.from_checkpoint_spec(
-        spec, router_bias_source="main"
-    )
+    main_mapping = PreviewWeightMapping.from_checkpoint_spec(spec, router_bias_source="main")
     assert main_mapping.resolve(_ROUTER).stored_key == _ROUTER
     assert not main_mapping.derived_keys
 
@@ -271,6 +267,8 @@ def test_read_many_groups_shards_and_matches_single_reads(tmp_path: Path) -> Non
             [_ROUTER], rows=lambda key: slice(0, 4) if key == _ROUTER else None
         )
         assert torch.equal(callable_sliced[_ROUTER], tensors[_ROUTER][:4])
+        nonzero_sliced = reader.read_many([_ROUTER], rows={_ROUTER: slice(256, 512)})
+        assert torch.equal(nonzero_sliced[_ROUTER], tensors[_ROUTER][256:512])
         with pytest.raises(WeightLoadError) as exc:
             reader.read_many([_ROPE, "missing.key"])
         assert any(issue.code == "missing_weight_key" for issue in exc.value.issues)
@@ -304,6 +302,56 @@ def test_missing_weights_are_reported(tmp_path: Path) -> None:
     assert any(issue.code == "missing_weight_key" for issue in exc.value.issues)
 
 
+def test_key_missing_from_shard_header_is_reported(tmp_path: Path) -> None:
+    tensors = _small_tensors()
+    spec = _two_shard_fixture(tmp_path, tensors)
+    index_path = tmp_path / "model.safetensors.index.json"
+    index = json.loads(index_path.read_text(encoding="utf-8"))
+    missing_key = sorted(tensors)[0]
+    shard_name = index["weight_map"][missing_key]
+    shard_keys = [
+        key
+        for key, owner in index["weight_map"].items()
+        if owner == shard_name and key != missing_key
+    ]
+    save_file({key: tensors[key] for key in shard_keys}, str(tmp_path / shard_name))
+
+    report = validate_preview_checkpoint(tmp_path, spec=spec, inspect_shard_headers=True)
+    assert not report.valid
+    assert missing_key in report.missing_keys
+    assert any(
+        issue.code == "missing_weight_key" and issue.field == shard_name for issue in report.issues
+    )
+    with pytest.raises(WeightLoadError) as exc:
+        load_preview_weights(tmp_path, spec=spec, logical_keys=sorted(tensors))
+    assert any(
+        issue.code == "missing_weight_key" and issue.field == shard_name
+        for issue in exc.value.issues
+    )
+
+
+def test_shard_count_and_filename_are_validated(tmp_path: Path) -> None:
+    tensors = _small_tensors()
+    keys = sorted(tensors)
+    count_dir = tmp_path / "count"
+    _two_shard_fixture(count_dir, tensors)
+    count_report = validate_preview_checkpoint(count_dir, spec=_small_spec(keys, num_shards=3))
+    assert not count_report.valid
+    assert any(issue.code == "incompatible_shard_count" for issue in count_report.issues)
+
+    name_dir = tmp_path / "name"
+    _write_sharded(
+        name_dir,
+        {
+            "model-00001-of-00002.safetensors": {key: tensors[key] for key in keys[::2]},
+            "bad-00002-of-00002.safetensors": {key: tensors[key] for key in keys[1::2]},
+        },
+    )
+    name_report = validate_preview_checkpoint(name_dir, spec=_small_spec(keys))
+    assert not name_report.valid
+    assert any(issue.code == "invalid_shard_name" for issue in name_report.issues)
+
+
 def test_duplicate_json_key_and_duplicate_cross_shard_key_are_reported(tmp_path: Path) -> None:
     tensors = _small_tensors()
     keys = sorted(tensors)
@@ -320,9 +368,7 @@ def test_duplicate_json_key_and_duplicate_cross_shard_key_are_reported(tmp_path:
         encoding="utf-8",
     )
     with ShardedSafetensorsReader(dup_dir) as reader:
-        report = reader.validate(
-            expected_keys=keys, expected_specs=None, inspect_headers=False
-        )
+        report = reader.validate(expected_keys=keys, expected_specs=None, inspect_headers=False)
     assert not report.valid
     assert keys[0] in report.duplicate_keys
     assert any(issue.code == "duplicate_weight_key" for issue in report.issues)
@@ -338,9 +384,7 @@ def test_duplicate_json_key_and_duplicate_cross_shard_key_are_reported(tmp_path:
             shard2: {keys[0]: tensors[keys[0]]},
         },
     )
-    report = validate_preview_checkpoint(
-        dup_shards, spec=spec, inspect_shard_headers=True
-    )
+    report = validate_preview_checkpoint(dup_shards, spec=spec, inspect_shard_headers=True)
     assert not report.valid
     assert keys[0] in report.duplicate_keys
     assert any(issue.code == "duplicate_weight_key" for issue in report.issues)
@@ -357,15 +401,28 @@ def test_incompatible_dtype_shape_and_truncated_shard_are_reported(tmp_path: Pat
     bad[_ROPE] = bad[_ROPE].to(torch.float16)
     bad[_SINKS] = torch.zeros(1, 23, dtype=torch.float32)
     _two_shard_fixture(bad_dir, bad)
-    report = validate_preview_checkpoint(
-        bad_dir, spec=spec, inspect_shard_headers=True
-    )
+    report = validate_preview_checkpoint(bad_dir, spec=spec, inspect_shard_headers=True)
     assert not report.valid
     assert set(report.incompatible_keys) == {_ROPE, _SINKS}
     assert any(issue.code == "incompatible_tensor" for issue in report.issues)
     with pytest.raises(WeightLoadError) as exc:
         load_preview_weights(bad_dir, spec=spec, logical_keys=keys)
     assert any(issue.code == "incompatible_tensor" for issue in exc.value.issues)
+
+    # Skipping header inspection must not accept a mismatched loaded tensor.
+    with pytest.raises(WeightLoadError) as no_header_exc:
+        load_preview_weights(bad_dir, spec=spec, logical_keys=keys, validate_headers=False)
+    assert any(issue.code == "incompatible_tensor" for issue in no_header_exc.value.issues)
+    partial = load_preview_weights(
+        bad_dir,
+        spec=spec,
+        logical_keys=keys,
+        validate_headers=False,
+        strict=False,
+    )
+    assert not partial.valid
+    assert _ROPE not in partial.tensors and _SINKS not in partial.tensors
+    assert set(partial.validation.incompatible_keys) == {_ROPE, _SINKS}
 
     # Truncated shard header/payload is reported instead of silently accepted.
     trunc_dir = tmp_path / "trunc"
@@ -382,9 +439,10 @@ def test_incompatible_dtype_shape_and_truncated_shard_are_reported(tmp_path: Pat
     )
 
 
-def test_real_preview_index_is_validated_without_shards_or_device_residency(
+def test_synthetic_preview_index_is_validated_without_shards_or_device_residency(
     tmp_path: Path,
 ) -> None:
+    # Builds a metadata-only index from the row 01 key manifest; no shard payloads.
     spec = CheckpointIdentitySpec()
     keys = sorted(expected_preview_weight_keys())
     shards = [f"model-{i:05d}-of-{spec.expected_num_shards:05d}.safetensors" for i in range(1, 57)]
@@ -408,9 +466,7 @@ def test_real_preview_index_is_validated_without_shards_or_device_residency(
     assert report.incompatible_keys == ()
 
     # Asking for headers without shards present reports the missing shards.
-    missing_report = validate_preview_checkpoint(
-        tmp_path, spec=spec, inspect_shard_headers=True
-    )
+    missing_report = validate_preview_checkpoint(tmp_path, spec=spec, inspect_shard_headers=True)
     assert not missing_report.valid
     assert sum(issue.code == "missing_shard" for issue in missing_report.issues) == 56
 
@@ -424,9 +480,7 @@ def test_row_slice_read_matches_full_tensor_and_rejects_bad_ranges(tmp_path: Pat
             sliced = reader.read(_ROUTER, rows=rows)
             expected = full[rows] if isinstance(rows, slice) else full[rows[0] : rows[1]]
             assert torch.equal(sliced, expected)
-            assert reader.digest(_ROUTER, rows=rows) == tensor_digest(
-                expected, layout="contiguous"
-            )
+            assert reader.digest(_ROUTER, rows=rows) == tensor_digest(expected, layout="contiguous")
         with pytest.raises(ValueError):
             reader.read(_ROUTER, rows=slice(-1, 10))
         with pytest.raises(ValueError):
@@ -482,6 +536,13 @@ def test_missing_or_malformed_checkpoint_and_unsafe_shard_are_rejected(tmp_path:
         ShardedSafetensorsReader(malformed)
     assert exc_json.value.issues[0].code == "invalid_weight_index_json"
 
+    non_utf8 = tmp_path / "non_utf8"
+    non_utf8.mkdir()
+    (non_utf8 / "model.safetensors.index.json").write_bytes(b"\xff\xfe")
+    with pytest.raises(WeightLoadError) as exc_utf8:
+        ShardedSafetensorsReader(non_utf8)
+    assert exc_utf8.value.issues[0].code == "invalid_weight_index_json"
+
     unsafe = tmp_path / "unsafe"
     unsafe.mkdir()
     (unsafe / "model.safetensors.index.json").write_text(
@@ -514,9 +575,7 @@ def test_model_keys_report_skipped_and_missing_checkpoint_tensors(tmp_path: Path
 
     missing_model_key = "block.layers.0.not_in_checkpoint"
     with pytest.raises(WeightLoadError) as exc:
-        load_preview_weights(
-            tmp_path, spec=spec, model_keys=[*keys, missing_model_key]
-        )
+        load_preview_weights(tmp_path, spec=spec, model_keys=[*keys, missing_model_key])
     assert any(
         issue.code == "missing_weight_key" and issue.field == "model_keys"
         for issue in exc.value.issues

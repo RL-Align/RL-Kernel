@@ -19,6 +19,9 @@ without conversion, and maps stored tensors to the logical Preview weights:
   ``skipped_keys`` (and optionally rejected).
 - Tensor values and dtypes are never converted: shape/dtype mismatches are reported
   instead of cast.
+- Payload hashes and ``metadata.total_size`` are not recomputed here. When corrupted
+  files are a concern, run row 01's ``validate_local_checkpoint(..., hash_weights=True)``
+  first.
 """
 
 from __future__ import annotations
@@ -263,12 +266,13 @@ def _read_index_with_duplicate_detection(
         return out
 
     try:
-        text = path.read_text(encoding="utf-8")
+        raw = path.read_bytes()
     except OSError as exc:
         raise WeightLoadError(
             [ValidationIssue("unreadable_weight_index", str(path), f"failed to read index: {exc}")]
         ) from exc
     try:
+        text = raw.decode("utf-8")
         data = json.loads(text, object_pairs_hook=_object_pairs)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise WeightLoadError(
@@ -598,9 +602,7 @@ class ShardedSafetensorsReader:
                             out[key] = handle.get_tensor(key)
                         else:
                             view = handle.get_slice(key)
-                            start, stop = _normalize_rows(
-                                row_spec, tuple(view.get_shape()), key
-                            )
+                            start, stop = _normalize_rows(row_spec, tuple(view.get_shape()), key)
                             out[key] = view[start:stop]
                     except ValueError:
                         raise
@@ -627,9 +629,7 @@ class ShardedSafetensorsReader:
         if len(shard_items) == 1:
             return _read_shard(shard_items[0][0], shard_items[0][1])
         if max_workers is None:
-            max_workers = min(
-                len(shard_items), max(1, min(os.cpu_count() or 8, 16))
-            )
+            max_workers = min(len(shard_items), max(1, min(os.cpu_count() or 8, 16)))
         if max_workers == 1:
             merged: dict[str, Tensor] = {}
             for shard, shard_keys in shard_items:
@@ -695,9 +695,7 @@ class ShardedSafetensorsReader:
                 )
             if reject_unexpected and unexpected_keys:
                 preview = ", ".join(sorted(unexpected_keys)[:5])
-                suffix = (
-                    f" (+{len(unexpected_keys) - 5} more)" if len(unexpected_keys) > 5 else ""
-                )
+                suffix = f" (+{len(unexpected_keys) - 5} more)" if len(unexpected_keys) > 5 else ""
                 issues.append(
                     ValidationIssue(
                         "unexpected_weight_key",
@@ -768,9 +766,7 @@ class ShardedSafetensorsReader:
                     missing_keys.update(missing_in_shard)
                     preview = ", ".join(missing_in_shard[:5])
                     suffix = (
-                        f" (+{len(missing_in_shard) - 5} more)"
-                        if len(missing_in_shard) > 5
-                        else ""
+                        f" (+{len(missing_in_shard) - 5} more)" if len(missing_in_shard) > 5 else ""
                     )
                     issues.append(
                         ValidationIssue(
@@ -786,9 +782,7 @@ class ShardedSafetensorsReader:
                     if reject_unexpected:
                         preview = ", ".join(extra_in_shard[:5])
                         suffix = (
-                            f" (+{len(extra_in_shard) - 5} more)"
-                            if len(extra_in_shard) > 5
-                            else ""
+                            f" (+{len(extra_in_shard) - 5} more)" if len(extra_in_shard) > 5 else ""
                         )
                         issues.append(
                             ValidationIssue(
@@ -931,10 +925,14 @@ def load_preview_weights(
     """Load mapped Preview weights lazily from a safetensors checkpoint directory.
 
     ``logical_keys`` selects a subset of logical weights; omitted means every key in
-    the row 01 manifest (the full 228 GB checkpoint, so callers normally pass a subset
-    or read slices through :class:`ShardedSafetensorsReader`). When ``model_keys`` is
-    given, checkpoint tensors absent from the target model are reported in
-    ``skipped_keys`` and model tensors absent from the checkpoint are missing issues.
+     the row 01 manifest (the full 228 GB checkpoint, so callers normally pass a subset
+     or read slices through :class:`ShardedSafetensorsReader`). When ``model_keys`` is
+     given, checkpoint tensors absent from the target model are reported in
+     ``skipped_keys`` and model tensors absent from the checkpoint are missing issues.
+     This checks layout, metadata, dtypes and shapes, not payload hashes or
+     ``metadata.total_size``; use row 01's
+     ``validate_local_checkpoint(..., hash_weights=True)`` when corrupted payloads are a
+     concern.
     """
     active_spec = spec if spec is not None else CheckpointIdentitySpec()
     mapping = PreviewWeightMapping.from_checkpoint_spec(
@@ -960,9 +958,7 @@ def load_preview_weights(
             if missing_model_keys:
                 preview = ", ".join(missing_model_keys[:5])
                 suffix = (
-                    f" (+{len(missing_model_keys) - 5} more)"
-                    if len(missing_model_keys) > 5
-                    else ""
+                    f" (+{len(missing_model_keys) - 5} more)" if len(missing_model_keys) > 5 else ""
                 )
                 issues.append(
                     ValidationIssue(
@@ -1026,6 +1022,9 @@ def load_preview_weights(
         if compute_hashes:
             for key, tensor in stored_tensors.items():
                 stored_hashes[key] = tensor_digest(tensor, layout="contiguous")
+        post_load_issues: list[ValidationIssue] = []
+        post_load_incompatible: set[str] = set()
+        incompatible_sources: set[str] = set()
         tensors: dict[str, Tensor] = {}
         logical_hashes: dict[str, str] = {}
         derived_keys: list[str] = []
@@ -1034,6 +1033,24 @@ def load_preview_weights(
             if entry is None or entry.stored_key not in stored_tensors:
                 continue
             base = stored_tensors[entry.stored_key]
+            if entry.stored_key not in incompatible_sources and (
+                base.dtype != entry.dtype or tuple(base.shape) != entry.shape
+            ):
+                incompatible_sources.add(entry.stored_key)
+                post_load_incompatible.add(entry.stored_key)
+                actual_dtype = _NAME_BY_DTYPE.get(base.dtype, str(base.dtype))
+                expected_dtype = _NAME_BY_DTYPE.get(entry.dtype, str(entry.dtype))
+                shard = reader.weight_map.get(entry.stored_key, "<unknown>")
+                post_load_issues.append(
+                    ValidationIssue(
+                        "incompatible_tensor",
+                        f"{shard}[{entry.stored_key!r}]",
+                        f"loaded tensor is {actual_dtype}{list(base.shape)}, "
+                        f"expected {expected_dtype}{list(entry.shape)}",
+                    )
+                )
+            if entry.stored_key in incompatible_sources:
+                continue
             if entry.derivation is not None:
                 derived_keys.append(logical_key)
                 value = base.clone()
@@ -1042,6 +1059,18 @@ def load_preview_weights(
             tensors[logical_key] = value
             if compute_hashes:
                 logical_hashes[logical_key] = tensor_digest(value, layout="contiguous")
+        if post_load_issues:
+            issues.extend(post_load_issues)
+            report = replace(
+                report,
+                valid=False,
+                issues=report.issues + tuple(post_load_issues),
+                incompatible_keys=tuple(
+                    sorted(set(report.incompatible_keys) | post_load_incompatible)
+                ),
+            )
+        if strict and issues:
+            raise WeightLoadError(issues)
     return LoadedWeights(
         mapping=mapping,
         tensors=MappingProxyType(tensors),
