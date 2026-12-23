@@ -41,7 +41,7 @@ from rl_engine.integrations.common.operators import (
     _npu_available,
     _require_attention_accelerator,
     _require_ffn_accelerator,
-    _require_nvidia_cuda,
+    _require_logp_accelerator,
     _split_gate_up,
     _strict_attention_projection_provenance,
     _tensor_cache_token,
@@ -1427,6 +1427,71 @@ def _diagnostic_vocab_contract(
     )
 
 
+def _sampling_filter_active(value: Any, predicate: Any) -> bool:
+    """True when a vLLM top-p/top-k parameter would drop vocabulary mass."""
+
+    if value is None:
+        return False
+    values = value.detach() if isinstance(value, torch.Tensor) else torch.as_tensor(value)
+    if values.numel() == 0:
+        return False
+    if values.device.type != "cpu":
+        values = values.to("cpu")
+    return bool(predicate(values))
+
+
+def _reject_unsupported_npu_sampling(sampling_metadata: Any, *, vocab_size: int) -> None:
+    """Fail closed when Ascend selected logp would ignore top-p or top-k.
+
+    ``from_local_logits`` scores the full vocabulary. vLLM disables top-p at
+    1.0 and top-k at ``<= 0``; any tighter setting changes the sampled
+    distribution and must not be dropped silently.
+    """
+
+    if getattr(sampling_metadata, "max_num_logprobs", 0) in (None, -1) and not getattr(
+        sampling_metadata, "logprob_token_ids", None
+    ):
+        raise RuntimeError("strict Ascend LogP requires sampled-token logprobs")
+    top_p = getattr(sampling_metadata, "top_p", None)
+    top_k = getattr(sampling_metadata, "top_k", None)
+    active: list[str] = []
+    if _sampling_filter_active(top_p, lambda values: (values < 1).any()):
+        active.append("top_p")
+    if _sampling_filter_active(
+        top_k,
+        lambda values: ((values > 0) & (values < vocab_size)).any(),
+    ):
+        active.append("top_k")
+    if not getattr(sampling_metadata, "no_penalties", True):
+        active.append("penalties")
+    if getattr(sampling_metadata, "allowed_token_ids_mask", None) is not None:
+        active.append("allowed_token_ids_mask")
+    if getattr(sampling_metadata, "bad_words_token_ids", None):
+        active.append("bad_words_token_ids")
+    budget = getattr(sampling_metadata, "thinking_budget_state_holder", None)
+    if budget is not None and budget.has_tracked_requests():
+        active.append("thinking budget")
+    # vLLM keeps the built-in processors installed even for unfiltered batches.
+    processors = getattr(sampling_metadata, "logitsprocs", None)
+    state_fields = {
+        "MinPLogitsProcessor": "min_p_count",
+        "MinTokensLogitsProcessor": "min_toks",
+        "LogitBiasLogitsProcessor": "biases",
+    }
+    for group in ("argmax_invariant", "non_argmax_invariant"):
+        for processor in getattr(processors, group, ()):
+            name = type(processor).__name__
+            field = state_fields.get(name)
+            if field is None or getattr(processor, field, True):
+                active.append(name)
+    if active:
+        raise RuntimeError(
+            "NPU from_local_logits does not support "
+            + " or ".join(active)
+            + "; disable filters and penalties for full-vocabulary scoring."
+        )
+
+
 class VllmLogpOperator:
     """Keep sampling, then replace sampled-token logp with the selected contract."""
 
@@ -1516,7 +1581,7 @@ class VllmLogpOperator:
         # Native sampling owns logits; strict selected-logp preserves its raw
         # local shard before the sampler applies in-place transformations.
         source_logits = logits
-        _require_nvidia_cuda(source_logits, "Logp")
+        runtime_platform = _require_logp_accelerator(source_logits)
         context = None
         local_logits = None
         sampling_mask = None
@@ -1529,7 +1594,7 @@ class VllmLogpOperator:
         replicated_sparse = (
             self._strict_linear_logp
             and self._worker_sampler
-            and torch.version.hip is not None
+            and runtime_platform == "rocm"
             and not torch.is_grad_enabled()
             and bool(
                 (sampler.sampling_states.top_p.np[sampling_metadata.idx_mapping_np] != 1.0).any()
@@ -1539,10 +1604,11 @@ class VllmLogpOperator:
         if sampling_temperature is None:
             sampling_temperature = 1.0
         support_temperature = sampling_temperature
-        if torch.version.hip is None:
-            # CUDA supports greedy sampling here. ROCm uses the command's
-            # positive scalar temperature inside the shared HIP scorer, as in
-            # the historical path; do not launch unused CUDA preprocessing.
+        if runtime_platform in {"cuda", "npu"}:
+            # Greedy requests carry temperature 0. Score them at 1.0 so
+            # from_local_logits does not reject a non-positive temperature.
+            # ROCm keeps the framework temperature and does not launch unused
+            # CUDA preprocessing.
             if isinstance(sampling_temperature, torch.Tensor):
                 sampling_temperature = torch.where(
                     sampling_temperature < 1e-5, 1.0, sampling_temperature
@@ -1564,6 +1630,21 @@ class VllmLogpOperator:
                     f"{source_logits.size(1)} < {context.real_vocab_size}"
                 )
             local_vocab = int(context.lm_head_weight.size(0))
+            if runtime_platform == "npu":
+                if context.vocab_start_index != 0 or local_vocab != context.global_vocab_size:
+                    raise RuntimeError("strict Ascend LogP requires TP=1 and a complete LM-head")
+                if source_logits.size(1) != context.real_vocab_size:
+                    raise RuntimeError("Ascend sampler must receive only the real vocabulary")
+                _reject_unsupported_npu_sampling(
+                    sampling_metadata, vocab_size=context.real_vocab_size
+                )
+                mode = logprobs_mode_override or getattr(
+                    sampler, "logprobs_mode", "processed_logprobs"
+                )
+                if mode == "raw_logprobs":
+                    sampling_temperature = None
+                elif mode != "processed_logprobs":
+                    raise RuntimeError(f"strict Ascend LogP cannot replace {mode}")
             available = max(
                 0,
                 min(
@@ -1573,7 +1654,10 @@ class VllmLogpOperator:
             )
             # Preserve raw model logits before vLLM's sampler transforms its
             # input in place (temperature, penalties, and masking).
-            if replicated_sparse:
+            if runtime_platform == "npu":
+                # TP=1 already has all real columns. Do not reconstruct padded logits.
+                local_logits = source_logits.clone(memory_format=torch.contiguous_format)
+            elif replicated_sparse:
                 local_logits = source_logits[:, : context.real_vocab_size].clone(
                     memory_format=torch.contiguous_format
                 )
@@ -1600,7 +1684,7 @@ class VllmLogpOperator:
                             available,
                         )
                     )
-            if getattr(torch.version, "hip", None) is None and (
+            if runtime_platform == "cuda" and (
                 getattr(sampling_metadata, "top_p", None) is not None
                 or getattr(sampling_metadata, "top_k", None) is not None
             ):
@@ -1660,7 +1744,21 @@ class VllmLogpOperator:
                     f"{context.hidden.size(0)} != {token_ids.numel()}"
                 )
             assert self._linear_logp is not None
-            if getattr(torch.version, "hip", None) is not None:
+            if runtime_platform == "npu":
+                selected = self._linear_logp.from_local_logits(
+                    local_logits,
+                    token_ids,
+                    tp_group=context.tp_group,
+                    vocab_start_index=context.vocab_start_index,
+                    global_vocab_size=context.real_vocab_size,
+                    real_vocab_size=context.real_vocab_size,
+                    temperature=sampling_temperature,
+                    target="rollout",
+                    diagnostics_hidden=context.hidden,
+                    diagnostics_lm_head_weight=context.lm_head_weight,
+                )
+                top_p_replay = False
+            elif getattr(torch.version, "hip", None) is not None:
                 top_p_replay = False
                 if self._worker_sampler:
                     # The GPU worker passes InputBatch, with sampling parameters
@@ -1747,18 +1845,19 @@ class VllmLogpOperator:
                     diagnostics_lm_head_weight=context.lm_head_weight,
                 )
             strict_provenance = self._linear_logp.provenance
-            expected_entrypoints = {
-                (
+            if runtime_platform == "npu":
+                expected_entrypoints = {"ascend_fused_logp_from_local_logits_tp1"}
+            elif torch.version.hip is not None:
+                expected_entrypoints = {
                     (
                         "sparse_nucleus_logp_from_local_logits_tp"
                         if top_p_replay
                         else "rocm_vocab_parallel_logp_from_local_logits_tp"
                     )
-                    if torch.version.hip is not None
-                    else "sm90_deterministic_logp_from_local_logits_tp"
-                )
-            }
-            if top_p_replay and torch.version.hip is None:
+                }
+            else:
+                expected_entrypoints = {"sm90_deterministic_logp_from_local_logits_tp"}
+            if top_p_replay and runtime_platform == "cuda":
                 expected_entrypoints.add("sm90_deterministic_top_p_logp_from_local_logits_tp")
             if replicated_sparse:
                 expected_entrypoints.add("sparse_nucleus_logp_from_replicated_logits")
@@ -1774,7 +1873,7 @@ class VllmLogpOperator:
             provenance = {
                 **dict(strict_provenance),
                 "runtime_platform": _device_name(local_logits),
-                "triton_used": torch.version.hip is not None,
+                "triton_used": runtime_platform == "rocm",
                 "execution": {
                     "role": "vllm_rollout_linear_logprob",
                     "strict_backend": True,
@@ -1783,6 +1882,7 @@ class VllmLogpOperator:
                     "padded_lm_head_alignment": True,
                     "duplicate_lm_head_gemm": False,
                     "top_p_replay": top_p_replay,
+                    **({"logprobs_mode": mode} if runtime_platform == "npu" else {}),
                 },
                 "source_logits_shape": list(source_logits.shape),
                 "source_logits_dtype": _dtype_name(source_logits),
