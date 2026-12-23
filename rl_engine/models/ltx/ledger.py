@@ -87,7 +87,8 @@ class ModelCall:
 
 # Runs one microbatch and returns the raw (video, audio) velocities: not clean predictions, and in
 # the dtype that the model returned, because a conversion would change the recorded bits. The
-# output of a disabled stream is ignored.
+# output of a disabled stream is ignored. Each call returns new tensors: the replay keeps them
+# until the last call of the step.
 DenoiseFn = Callable[[ModelCall], tuple[torch.Tensor, torch.Tensor]]
 
 # Guides one stream: (state, velocities by pass ID, params, sigma) -> (clean predictions by pass
@@ -135,7 +136,7 @@ def model_calls(
         ]
         return StreamInput(
             latent=state.latent[samples],
-            sigma=sigma.to(state.latent.device).expand(len(rows)),
+            sigma=sigma.to(state.latent.device).repeat(len(rows)),
             denoise_mask=state.denoise_mask[samples],
             positions=batch("positions")[samples],
             context=torch.stack(contexts),
@@ -351,8 +352,9 @@ def replay(
     before the first model call. The trajectory is computed from ``manifest``, ``inputs`` and the
     callbacks only: the ledger's steps are read just to compare their digests.
 
-    An ``EvidenceError`` names the first tensor that differs, at the end of its step. The callbacks
-    must not change the tensors that they get.
+    An ``EvidenceError`` names the first tensor that differs, at the end of its step. A callback
+    that raises, or returns a wrong shape or dtype, ends the replay with that error instead. The
+    callbacks must not change the tensors that they get.
     """
     _check_manifests(ledger.manifest, manifest)
     _require(not ledger.captures, "captures[0]", "was not recomputed")

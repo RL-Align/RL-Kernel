@@ -174,11 +174,12 @@ def _case(
 
     inputs, records = {}, []
     for stream, (tokens, channels) in SHAPES.items():
-        # Each stream holds one token, moves one halfway and denoises the rest.
+        # The first sample holds one token, moves one halfway and denoises the rest. A second
+        # sample has other masks, so that a mask taken from the wrong sample shows.
         denoise_mask = torch.ones(batch, tokens, 1)
-        denoise_mask[:, 0], denoise_mask[:, 1] = 0.0, 0.5
+        denoise_mask[0, 0], denoise_mask[0, 1] = 0.0, 0.5
         keyframes = torch.zeros(batch, tokens, 1)
-        keyframes[:, :2] = 1.0
+        keyframes[0, :2] = 1.0
         tensors = {
             "initial_noise": ("BTC", draw(batch, tokens, channels)),
             "clean_latent": ("BTC", draw(batch, tokens, channels)),
@@ -186,7 +187,7 @@ def _case(
             "positions": ("BATE", draw(batch, 3 if stream == "video" else 1, tokens, 2).float()),
             "context_positive": ("BTC", draw(batch, 5, 4)),
             "context_negative": ("BTC", draw(batch, 5, 4)),
-            "context_mask": ("BT", torch.tensor([[1, 1, 1, 0, 0]] * batch)),
+            "context_mask": ("BT", torch.tensor([[1, 1, 1, 0, 0], [1, 1, 1, 1, 0]][:batch])),
             "attention_mask": ("BTS", draw(batch, tokens, tokens).float().sigmoid()),
             "keyframes_mask": ("BTC", keyframes),
         }
@@ -295,9 +296,11 @@ def _rollout(case, sink=None, denoise=_denoise, reduce=_reduce, spoil=None, grid
 
 
 NEUTRAL = GuidanceParams()
+ALL_MASKS = tuple(f"{s}.{name}" for s in STREAMS for name in MASKS)
+REFERENCE_MASKS = tuple(f"{s}.{name}" for s in STREAMS for name in MASKS[1:])  # no context mask
 CASES = {
     "one-stage": dict(steps=30),
-    "all masks": dict(masks=tuple(f"{s}.{name}" for s in STREAMS for name in MASKS)),
+    "all masks": dict(masks=ALL_MASKS),
     # Steps 1 and 5 skip both streams, 2 and 4 the audio, 3 the video.
     "skipped steps": dict(
         steps=6,
@@ -305,7 +308,7 @@ CASES = {
         audio=replace(ONE_STAGE_AUDIO_GUIDANCE, skip_step=2),
     ),
     "forced uncond": dict(video=NEUTRAL, audio=NEUTRAL, force_uncond_pass=True),
-    "microbatches": dict(batch=2, max_batch_size=3),
+    "microbatches": dict(batch=2, max_batch_size=3, masks=ALL_MASKS),
 }
 every_case = pytest.mark.parametrize("case", [_case(**c) for c in CASES.values()], ids=CASES)
 
@@ -801,6 +804,12 @@ def test_denoise_mask_blend_is_what_the_euler_update_uses():
     with pytest.raises(ScheduleError, match="denoised must match"):
         apply_denoise_mask(state, guided.float())
 
+    # The reference's order of operations. A lerp gives other bits.
+    x, y, mask = torch.rand(3, 1, 64, 1, generator=torch.Generator().manual_seed(0))
+    blended = apply_denoise_mask(StreamState(x, x, mask), y)
+    assert torch.equal(blended, y * mask + x * (1 - mask))
+    assert not torch.equal(blended, torch.lerp(x, y, mask))
+
 
 # The files
 
@@ -957,10 +966,10 @@ def _reference_loop(case, calls):
     return {s: getattr(final, s).latent for s in STREAMS}
 
 
+# The reference rollout passes no context mask.
 REFERENCE_CASES = {
-    **{name: options for name, options in CASES.items() if name != "all masks"},
-    # The reference rollout passes no context mask.
-    "attention masks": dict(masks=tuple(f"{s}.{name}" for s in STREAMS for name in MASKS[1:])),
+    name: {**options, "masks": REFERENCE_MASKS} if "masks" in options else options
+    for name, options in CASES.items()
 }
 
 
