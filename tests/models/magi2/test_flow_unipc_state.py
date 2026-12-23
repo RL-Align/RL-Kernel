@@ -350,12 +350,12 @@ def test_order2_unip_and_unic_values_match_fp64_reference_oracle(solver_type: st
         exp_corr, exp_prev = oracle[idx]
         if res.used_corrector and prev_order == 2:
             saw_order2_unic = True
-        assert torch.allclose(res.corrected_sample.double(), exp_corr, atol=1e-5, rtol=1e-5), (
-            f"corrected_sample mismatch at step {idx} ({solver_type})"
-        )
-        assert torch.allclose(res.prev_sample.double(), exp_prev, atol=1e-5, rtol=1e-5), (
-            f"prev_sample mismatch at step {idx} ({solver_type})"
-        )
+        assert torch.allclose(
+            res.corrected_sample.double(), exp_corr, atol=1e-5, rtol=1e-5
+        ), f"corrected_sample mismatch at step {idx} ({solver_type})"
+        assert torch.allclose(
+            res.prev_sample.double(), exp_prev, atol=1e-5, rtol=1e-5
+        ), f"prev_sample mismatch at step {idx} ({solver_type})"
         x = res.prev_sample
     assert saw_order2_unic
 
@@ -460,6 +460,35 @@ def test_validation_rejects_bad_config_and_inputs() -> None:
     sm.step(torch.zeros_like(x), x)
     with pytest.raises(ValueError, match="dtype"):
         sm.step(torch.zeros_like(x, dtype=torch.bfloat16), x.to(torch.bfloat16))
+
+
+@pytest.mark.parametrize(
+    ("sample_dtype", "model_output_dtype"),
+    [
+        (torch.float32, torch.float32),
+        (torch.float32, torch.bfloat16),
+        (torch.bfloat16, torch.bfloat16),
+    ],
+)
+def test_model_output_conversion_matches_cuda_scalar_promotion(
+    sample_dtype: torch.dtype, model_output_dtype: torch.dtype
+) -> None:
+    sm = FlowUniPCStateMachine(FlowUniPCConfig(num_inference_steps=1))
+    gen = torch.Generator().manual_seed(71)
+    sample = torch.randn((1, 2, 2, 2), generator=gen, dtype=torch.float32).to(sample_dtype)
+    model_output = torch.randn((1, 2, 2, 2), generator=gen, dtype=torch.float32).to(
+        model_output_dtype
+    )
+    result = sm.step(model_output, sample)
+    sigma = float(sm.sigmas[0].item())
+    # SandAI on CUDA multiplies the 0-dim float32 sigma with BF16 model output as an
+    # FP32 product rounded to BF16 before subtracting from the sample.
+    product = (sigma * model_output.float()).to(model_output.dtype)
+    expected = (sample - product).to(sample.dtype)
+    assert result.converted_model_output.dtype == sample_dtype
+    assert _same_bits(result.converted_model_output, expected)
+    # One-step terminal update has sigma_next == 0, so prev_sample == converted x0.
+    assert _same_bits(result.prev_sample, expected)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
