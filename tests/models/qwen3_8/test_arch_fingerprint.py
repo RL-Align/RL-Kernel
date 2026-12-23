@@ -262,6 +262,7 @@ def test_fingerprint_semantics_are_pinned():
     semantics = load_arch_fingerprint().raw["semantics"]
     assert semantics["rms_norm"]["stored_weight"] == "zero_centered_gamma"
     assert semantics["rms_norm"]["compute"] == "output * (1.0 + weight.float())"
+    assert "q_norm and k_norm" in semantics["rms_norm"]["applies_to"]
     assert semantics["gdn_norm"]["activation"] == "silu"
     assert semantics["gdn_norm"]["gate_dtype"] == "float32"
     assert semantics["attention_output_gate"]["activation"] == "sigmoid"

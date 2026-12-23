@@ -97,6 +97,7 @@ EXPECTED_SEMANTICS = {
     "rms_norm": {
         "stored_weight": "zero_centered_gamma",
         "compute": "output * (1.0 + weight.float())",
+        "applies_to": "all RMSNorm weights, including self_attn q_norm and k_norm",
         "eps": 0.000001,
         "cast": "normalized value and (1+w) in FP32, result cast to input dtype",
     },
