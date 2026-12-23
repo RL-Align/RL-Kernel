@@ -54,16 +54,14 @@ if ! [[ -d ${HOME:-} && -w ${HOME:-} ]]; then export HOME=$H3_E2E_ROOT/home; mkd
 export PATH=$H3_VENV/bin:${CUDA_HOME:-/usr/local/cuda}/bin:$PATH
 export PYTHONNOUSERSITE=1 HF_HUB_OFFLINE=1 HF_HOME TOKENIZERS_PARALLELISM=false USE_TF=0 USE_FLAX=0
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 KERNEL_ALIGN_USE_FAST_MATH=0
-export PYTHONPATH=$VERL_OMNI_DIR:$RLK_ROOT RL_KERNEL_ROOT=$RLK_ROOT
-export VLLM_WORKER_MULTIPROC_METHOD=spawn ROLLOUT_TRUST_REMOTE_CODE=True WANDB_MODE=offline
+export PYTHONPATH=$VERL_OMNI_DIR:$RLK_ROOT
+export VLLM_WORKER_MULTIPROC_METHOD=spawn WANDB_MODE=offline
 export VLLM_CACHE_ROOT=${VLLM_CACHE_ROOT:-$H3_E2E_ROOT/vllm-cache}
-# The LoRA sync files: shared storage, since a rollout replica on another node reads the actor's export.
-export RL_KERNEL_H3_SYNC_DIR=$RUN/lora-sync
 # Short, node-local temp paths: vLLM's IPC socket paths have a length limit. Compile caches node-local too
 # (a Triton cache on a shared file system races between ranks).
 export TMPDIR=/tmp/h3t$$ RAY_TMPDIR=/tmp/h3r$$
 export TRITON_CACHE_DIR=/tmp/h3tc$$ TORCHINDUCTOR_CACHE_DIR=/tmp/h3ti$$
-mkdir -p "$RUN" "$RL_KERNEL_H3_SYNC_DIR" "$TMPDIR" "$RAY_TMPDIR"
+mkdir -p "$RUN" "$TMPDIR" "$RAY_TMPDIR"
 # Slurm sets ROCR_VISIBLE_DEVICES with the allocation; verl's workers refuse it next to CUDA_VISIBLE_DEVICES.
 unset ROCR_VISIBLE_DEVICES HIP_VISIBLE_DEVICES
 cleanup() { [[ -n ${MON:-} ]] && kill $MON 2> /dev/null; rm -rf "${TMPDIR:?}" "${RAY_TMPDIR:?}" "${TRITON_CACHE_DIR:?}" "${TORCHINDUCTOR_CACHE_DIR:?}"; }
@@ -122,29 +120,35 @@ PY
 
 launch() {
   cd "$VERL_OMNI_DIR" || return 2
-  local L=examples/flowgrpo_trainer/minimax_h3 X=actor_rollout_ref.actor.rl_kernel_h3 S extra=()
-  local steps=$RUN_STEPS
-  export TOTAL_TRAINING_STEPS=$steps OUTPUT_DIR=$RUN/out NUM_GPUS
-  # 16 train prompts at 4 per step = 4 steps per epoch; the launchers pin 15 epochs (60 steps).
-  extra+=("trainer.total_epochs=$(((steps + 3) / 4 > 15 ? (steps + 3) / 4 : 15))")
-  [[ -n ${ROLLOUT_GPU_MEM:-} ]] && extra+=("actor_rollout_ref.rollout.gpu_memory_utilization=$ROLLOUT_GPU_MEM")
-  case $VARIANT in
-    gate | rr | awake)
-      # The parts of the model the RL-Kernel grid does not run use these backends (both sides alike).
-      export ACTOR_ATTN_BACKEND=native ROLLOUT_ATTN_BACKEND=TORCH_SDPA
-      S=$L/run_minimax_h3_t2va_lora_v1_rl_kernel_rr.sh
-      extra+=("$X.attention=fa4" "$X.cp_mode=ulysses" "$X.lora_gemm=${LORA_GEMM:-fast}")
-      # awake: the rollout servers keep their weights between steps (no sleep / wake-up per step)
-      [[ $VARIANT == awake ]] && extra+=("actor_rollout_ref.rollout.free_cache_engine=False") ;;
-    stock)
-      S=$L/run_minimax_h3_t2va_lora_v1_rl_kernel_pp.sh
-      # The recipe's FA3 pair runs on Hopper only; elsewhere the pair verl-omni accepts (native / SDPA).
-      if ! nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -1 | grep -q '^9\.'; then
-        export ACTOR_ATTN_BACKEND=native ROLLOUT_ATTN_BACKEND=TORCH_SDPA
-      fi ;;
-  esac
-  echo "$S ${extra[*]} $*" > "$RUN/argv.txt"
-  timeout "${TRAIN_TIMEOUT:-20000}" bash "$S" "${extra[@]}" "$@" > "$RUN/train.log" 2>&1
+  local A=actor_rollout_ref E=actor_rollout_ref.actor.rl_kernel_h3 args
+  export TOTAL_TRAINING_STEPS=$RUN_STEPS OUTPUT_DIR=$RUN/out NUM_GPUS ACTOR_SP=${ACTOR_SP:-2}
+  # Both arms run verl-omni's own T2VA script on the G6 workload, with validation off.
+  args=(
+    "data.train_batch_size=${TRAIN_PROMPTS:-4}" "$A.rollout.n=${ROLLOUT_N:-4}"
+    "$A.actor.ppo_mini_batch_size=${MINI_BATCH_PROMPTS:-2}" "$A.rollout.step_execution=False"
+    "++$A.rollout.engine_kwargs.vllm_omni.trust_remote_code=True" # the release's video VAE ships its code
+    "trainer.nnodes=$NNODES" "trainer.n_gpus_per_node=$GPUS_PER_NODE" trainer.val_before_train=False
+    trainer.test_freq=-1 trainer.save_freq=-1 trainer.rollout_data_save_freq=1 'trainer.logger=["console"]'
+    "trainer.experiment_name=minimax_h3_g6_$VARIANT"
+    # 16 train prompts at 4 per step = 4 steps per epoch
+    "trainer.total_epochs=$((RUN_STEPS > 60 ? (RUN_STEPS + 3) / 4 : 15))"
+  )
+  [[ -n ${ROLLOUT_GPU_MEM:-} ]] && args+=("$A.rollout.gpu_memory_utilization=$ROLLOUT_GPU_MEM")
+  # verl-omni's FA3 pair runs on Hopper only. The RL-Kernel arm never uses it.
+  if [[ $VARIANT != stock ]] || ! nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -1 | grep -q '^9\.'; then
+    args+=("$A.model.attn_backend=native" "$A.rollout.rollout_attn_backend=TORCH_SDPA")
+  fi
+  # The RL-Kernel plug-in (README, section 6)
+  [[ $VARIANT != stock ]] && args+=(
+    "hydra.searchpath=[pkg://rl_engine.integrations.verl_omni.hydra_config]" +rl_kernel=h3_t2va_lora
+    "$A.actor.strategy=rl_kernel_h3" "$E.tp=$ACTOR_TP" "$E.cp=$ACTOR_CP" "$E.dp=$ACTOR_DP" "$E.rollout_tp=$ROLLOUT_TP"
+    "$E.lora_gemm=${LORA_GEMM:-fast}"
+  )
+  # awake: the rollout servers keep their weights between steps (no sleep / wake-up per step)
+  [[ $VARIANT == awake ]] && args+=("$A.rollout.free_cache_engine=False")
+  echo "${args[*]} $*" > "$RUN/argv.txt"
+  timeout "${TRAIN_TIMEOUT:-20000}" bash examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_t2va_lora_v1.sh \
+    "${args[@]}" "$@" > "$RUN/train.log" 2>&1
 }
 
 run_info() {

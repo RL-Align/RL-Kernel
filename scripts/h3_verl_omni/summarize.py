@@ -16,11 +16,11 @@ from pathlib import Path
 
 PHASES = ["step", "gen", "old_log_prob", "update_actor", "update_weights"]
 GATE_KEYS = [
-    "rollout_corr/rlk_velocity_mismatch",
-    "rollout_corr/rlk_mean_mismatch",
-    "rollout_corr/rlk_digests_compared",
-    "actor/rollout_corr/rlk_train_velocity_mismatch",
-    "actor/rollout_corr/rlk_train_mean_mismatch",
+    "actor/rlk_velocity_mismatch",
+    "actor/rlk_mean_mismatch",
+    "actor/rlk_digests_compared",
+    "actor/rlk_train_velocity_mismatch",
+    "actor/rlk_train_mean_mismatch",
     "rollout_corr/logprob_abs_diff_mean",
     "rollout_corr/logprob_abs_diff_max",
 ]
@@ -61,16 +61,18 @@ def summarize(run):
                 gpu = row[0].strip()
                 per[gpu] = max(per.get(gpu, 0), int(row[1]))
         peaks[f.stem.replace("smi_", "")] = per
-    # R/R gate: the rollout's per-SDE-step digests were compared on every step, and none differed.
-    rr = any("rollout_corr/rlk_digests_compared" in g for g in gates.values())
+    # R/R gate: the rollout's per-SDE-step digests were compared on every step, none differed, and
+    # the log-prob gap verl-omni reports is 0.
+    rr = any("actor/rlk_digests_compared" in g for g in gates.values())
     rr_pass = None
     if rr:
         rr_pass = all(
-            g.get("rollout_corr/rlk_velocity_mismatch", 1) == 0
-            and g.get("rollout_corr/rlk_mean_mismatch", 1) == 0
-            and g.get("rollout_corr/rlk_digests_compared", 0) > 0
-            and g.get("actor/rollout_corr/rlk_train_velocity_mismatch", 0) == 0
-            and g.get("actor/rollout_corr/rlk_train_mean_mismatch", 0) == 0
+            g.get("actor/rlk_velocity_mismatch", 1) == 0
+            and g.get("actor/rlk_mean_mismatch", 1) == 0
+            and g.get("actor/rlk_digests_compared", 0) > 0
+            and g.get("actor/rlk_train_velocity_mismatch", 0) == 0
+            and g.get("actor/rlk_train_mean_mismatch", 0) == 0
+            and g.get("rollout_corr/logprob_abs_diff_max", 0) == 0
             for g in gates.values()
         )
     return {

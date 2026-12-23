@@ -1,0 +1,12 @@
+# Diffusion actor on the RL-Kernel H3 grid engine.
+defaults:
+  - ../../optim@optim: fsdp
+  - ../engine@rl_kernel_h3: diffusion_rl_kernel_h3
+  # verl-omni's scripts set FSDP options; this engine does not read them.
+  - ../engine@fsdp_config: diffusion_fsdp
+  - ../../profiler@profiler: profiler
+  - diffusion_actor
+  - _self_
+
+_target_: rl_engine.integrations.verl_omni.engine.config.RLKernelH3DiffusionActorConfig
+strategy: rl_kernel_h3
