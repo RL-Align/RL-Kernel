@@ -409,6 +409,10 @@ class EvidenceManifest(_Record):
     ``absent_inputs`` names inputs that the run did without, as ``"video.context_mask"``.
     ``plan`` is ``None`` for evidence without denoising steps.
 
+    ``run_id`` names one execution and ``entry_point`` the code that it called; ``"operator"`` is
+    an isolated operator or block. Runs that are compared may differ in both. They are the
+    producer's claim: they keep a run from being compared with itself by mistake.
+
     ``state_source`` tells where the latent of each step comes from: ``"own"`` is the run's
     previous ``next_latent``, ``"reference"`` the state that the reference run recorded. Rows 20
     and 23 grade against the official run with ``"reference"`` (RFC section 3, rule 4). Row 23's
@@ -420,7 +424,9 @@ class EvidenceManifest(_Record):
     fixture_version: str
     split: str
     seed: int
+    run_id: str
     producer: Literal["official", "native"]
+    entry_point: Literal["rollout", "replay", "training", "operator"]
     state_source: Literal["own", "reference"]
     code_repo: str
     code_revision: str
@@ -945,6 +951,13 @@ class EvidenceReport(_Record):
     graded, and report-only ones do not count. It is ``"reported"`` when nothing was graded.
     ``first_failure`` is the path of the first tensor that failed.
 
+    ``fp32`` is the run behind the FP32 exception of the verdicts: the reference's code in FP32
+    on the same case, weights and inputs. A verdict can only use its tensor at the same path and,
+    in a step, only if that step started from the reference's latents.
+
+    A bounded verdict accepts any ``producer`` as the reference, since an operator may be graded
+    against a native oracle. Rows 20 and 23 must also check that it is ``"official"``.
+
     A bounded verdict on a step tensor needs both runs to start that step from the same latents.
     A free-running candidate that has diverged can only be reported. A bitwise verdict accepts
     any ``state_source``: equal digests are equal bits, whatever the step was fed.
@@ -954,6 +967,7 @@ class EvidenceReport(_Record):
     compared: Mapping[str, Mode]
     candidate: EvidenceTrace
     reference: EvidenceTrace
+    fp32: EvidenceTrace | None
     verdicts: tuple[VerdictRecord, ...]
     status: Literal["pass", "fail", "reported"]
     first_failure: str | None
@@ -968,6 +982,7 @@ class EvidenceReport(_Record):
         candidate: EvidenceTrace,
         reference: EvidenceTrace,
         verdicts: tuple[VerdictRecord, ...],
+        fp32: EvidenceTrace | None = None,
     ) -> EvidenceReport:
         """Build a report and compute its status, first failure and digest."""
         content = dict(
@@ -975,6 +990,7 @@ class EvidenceReport(_Record):
             compared=compared,
             candidate=candidate,
             reference=reference,
+            fp32=fp32,
             verdicts=verdicts,
             **_outcome(verdicts),
         )
@@ -985,6 +1001,15 @@ class EvidenceReport(_Record):
     def _prepare(cls, read: Mapping[str, Any]) -> list[tuple[str, Mode]]:
         """Check that the traces can be compared as declared, and list the expected verdicts."""
         compared, candidate, reference = read["compared"], read["candidate"], read["reference"]
+        run_ids = {candidate.manifest.run_id: "candidate"}
+        for side in ("reference", "fp32"):
+            if read[side] is not None:
+                run_id = read[side].manifest.run_id
+                other = run_ids.setdefault(run_id, side)
+                _require(other == side, f"{side}.manifest.run_id", f"{run_id!r} is the {other}")
+        if read["fp32"] is not None:
+            with _at("fp32.manifest"):
+                _check_fp32_run(read["fp32"].manifest, reference.manifest)
         known = [
             {
                 name
@@ -1020,12 +1045,17 @@ class EvidenceReport(_Record):
             for side, trace in (("candidate", candidate), ("reference", reference)):
                 stored = trace.records.get(path) == getattr(verdict, side)
                 _require(stored, side, f"is not the tensor at {path} in that trace")
-            step = re.match(r"steps\[(\d+)\]", path)
+            fp32, step = read["fp32"], re.match(r"steps\[(\d+)\]", path)
             if mode == "bounded" and step is not None:
                 state = _state_difference(int(step[1]), candidate, reference)
                 _require(
                     state is None, "mode", f"'bounded' needs equal states, but {state} differs"
                 )
+            if verdict.fp32 is not None:
+                stored = fp32 is not None and fp32.records.get(path) == verdict.fp32
+                _require(stored, "fp32", f"is not the tensor at {path} in the FP32 trace")
+                state = None if step is None else _state_difference(int(step[1]), fp32, reference)
+                _require(state is None, "fp32", f"needs the reference's state, but {state} differs")
 
     def _validate(self) -> None:
         count = len(self.verdicts)
@@ -1072,6 +1102,13 @@ def _state_difference(index: int, candidate: EvidenceTrace, reference: EvidenceT
         if state is None or not candidate.records[path].same_tensor(state):
             return path
     return None
+
+
+def _check_fp32_run(fp32: EvidenceManifest, reference: EvidenceManifest) -> None:
+    _require_equal("producer", fp32.producer, reference.producer)
+    _require_equal("runtime.compute_dtype", fp32.runtime["compute_dtype"], "float32")
+    _require(fp32.runtime["tf32"] is False, "runtime.tf32", "must be off in an FP32 run")
+    _check_provenance("bounded", fp32, reference)
 
 
 def _check_provenance(mode: str, candidate: EvidenceManifest, reference: EvidenceManifest) -> None:

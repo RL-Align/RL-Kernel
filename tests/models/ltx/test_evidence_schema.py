@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import itertools
 import json
 import re
 import struct
@@ -101,6 +102,9 @@ def _input_tensors(generator):
     return inputs
 
 
+RUN_IDS = itertools.count(1)
+
+
 def _manifest(producer="native", inputs=None, sigmas=ONE_STAGE_SIGMAS, **changes):
     if inputs is None:
         inputs = tuple(
@@ -113,7 +117,9 @@ def _manifest(producer="native", inputs=None, sigmas=ONE_STAGE_SIGMAS, **changes
         fixture_version="synthetic-v1",
         split="calibration",
         seed=17,
+        run_id=f"{producer}-run",
         producer=producer,
+        entry_point="rollout",
         state_source="own",
         code_repo="https://github.com/example/code",
         code_revision="c3a7efb18256cba2d76cc32f5b47811d7c9ad642",
@@ -354,6 +360,8 @@ def test_inputs_swapped_between_streams_are_rejected(name):
         ("schema_version", "ltx-2.5-evidence-v99", "ltx-2.5-evidence-v1"),
         ("fixture_version", "", "nonempty"),
         ("producer", "vendor", "official"),
+        ("entry_point", "eval", "training"),
+        ("run_id", " ", "nonempty"),
         ("state_source", "official", "reference"),
         ("seed", True, "int"),
         ("license_id", "", "nonempty"),
@@ -535,6 +543,7 @@ def _run(
         record(f"manifest.inputs[{i}]", name, stream, layout, tensor)
         for i, (name, stream, layout, tensor) in enumerate(_input_tensors(generator))
     )
+    manifest_changes = {"run_id": f"run-{next(RUN_IDS)}", **manifest_changes}
     manifest = _manifest(inputs=inputs, **manifest_changes)
     captures = (record("captures[0]", "text_hidden", None, "BTC", torch.ones(1, 5, 4)),)
     steps = []
@@ -984,8 +993,11 @@ def _report(modes, failing=(), change=_nudge, sigmas=SHORT_SIGMAS, **reference_c
     return _compare(_run(sigmas=sigmas), reference_run, modes, failing)
 
 
-def _compare(candidate_run, reference_run, modes, failing=()):
-    """Give each tensor named in ``modes`` a verdict. ``failing`` paths exceed their limit."""
+def _compare(candidate_run, reference_run, modes, failing=(), fp32_run=None):
+    """Give each tensor named in ``modes`` a verdict. ``failing`` paths exceed their limit.
+
+    With ``fp32_run`` they pass if they are as close to that run as the reference is.
+    """
     (candidate, tensors), (reference, reference_tensors) = candidate_run, reference_run
     verdicts = []
     for (path, a), (_, b) in zip(candidate.tensors(), reference.tensors(), strict=False):
@@ -995,6 +1007,14 @@ def _compare(candidate_run, reference_run, modes, failing=()):
         metrics = _metrics(tensors[path], reference_tensors[path], violations=int(failed))
         if mode == "bitwise":
             failed = metrics.mismatched_elements > 0
+        fp32 = (None, None, None)
+        if failed and fp32_run is not None:
+            fp32 = (
+                fp32_run[0].records[path],
+                _metrics(tensors[path], fp32_run[1][path]),
+                _metrics(reference_tensors[path], fp32_run[1][path]),
+            )
+            failed = not fp32[1].as_close_as(fp32[2])
         verdicts.append(
             VerdictRecord(
                 path=path,
@@ -1004,13 +1024,15 @@ def _compare(candidate_run, reference_run, modes, failing=()):
                 candidate=a,
                 reference=b,
                 metrics=metrics,
-                fp32=None,
-                candidate_vs_fp32=None,
-                reference_vs_fp32=None,
+                fp32=fp32[0],
+                candidate_vs_fp32=fp32[1],
+                reference_vs_fp32=fp32[2],
                 status="reported" if mode == "report_only" else "fail" if failed else "pass",
             )
         )
-    return EvidenceReport.seal(modes, candidate, reference, tuple(verdicts))
+    return EvidenceReport.seal(
+        modes, candidate, reference, tuple(verdicts), None if fp32_run is None else fp32_run[0]
+    )
 
 
 MIXED = {"velocity": "bounded", "guided": "report_only"}
@@ -1463,6 +1485,101 @@ def test_bf16_run_is_compared_with_an_fp32_run_of_the_same_states():
         VerdictRecord("p", "bitwise", "c-v1", None, *pair, None, None, None, None, "pass")
 
 
+@functools.lru_cache(maxsize=None)
+def _excused_json():
+    """Every native velocity is over its limit, and every one is as close to the FP32 run."""
+    official = _run(producer="official", sigmas=SHORT_SIGMAS)
+    native = _run(states=official[1], state_source="reference", sigmas=SHORT_SIGMAS)
+    fp32 = _fp32_run(official[1], sigmas=SHORT_SIGMAS)
+    over = [path for path in native[1] if ".velocity." in path]
+    report = _compare(native, official, {"velocity": "bounded"}, over, fp32)
+    verify_tensors(report.fp32, fp32[1])
+    return report.to_json()
+
+
+def test_fp32_exception_uses_a_recorded_fp32_run():
+    """RFC section 3, rule 2."""
+    report = EvidenceReport.from_json(_excused_json())
+    assert report.to_json() == _excused_json() and report.status == "pass"
+    assert {verdict.metrics.violations for verdict in report.verdicts} == {1}
+    for verdict in report.verdicts:
+        assert verdict.fp32 == report.fp32.records[verdict.path]
+
+
+def test_fp32_tensor_must_be_the_one_at_the_same_path():
+    """Any other tensor could excuse a failure, for example the candidate's own in FP32."""
+    document = json.loads(_excused_json())
+    verdicts = document["verdicts"]
+    paths = [verdict["path"] for verdict in verdicts]
+    late = paths.index("steps[1].passes[0].velocity.video")
+    records = {
+        "widened candidate": {**verdicts[0]["candidate"], "dtype": "float32"},
+        "next step": verdicts[late]["fp32"],
+    }
+    for record in records.values():
+        edited = json.loads(_excused_json())
+        edited["verdicts"][0]["fp32"] = record
+        _rejects_report(edited, "verdicts[0].fp32", "in the FP32 trace")
+    document["fp32"] = None
+    _rejects_report(document, "verdicts[0].fp32", "in the FP32 trace")
+
+
+@pytest.mark.parametrize(
+    "path, value, reported",
+    [
+        ("producer", "native", "producer"),  # it would share the candidate's mistakes
+        ("runtime.compute_dtype", "bfloat16", "runtime.compute_dtype"),
+        ("runtime.tf32", True, "runtime.tf32"),
+        ("runtime.tf32", 0, "runtime.tf32"),
+        ("case_id", "synthetic-t2v", ""),
+        ("components.transformer.revision", "other", ""),
+        ("inputs[5].sha256", OTHER_SHA, ""),
+    ],
+)
+def test_fp32_run_must_be_the_reference_code_on_the_same_case(path, value, reported):
+    document = json.loads(_excused_json())
+    _set(document, f"fp32.manifest.{path}", value)
+    if path == "runtime.compute_dtype":  # a valid trace, whose outputs have that dtype
+        states = _run(producer="official", sigmas=SHORT_SIGMAS)
+        fed = _run(
+            states=states[1], state_source="reference", producer="official", sigmas=SHORT_SIGMAS
+        )
+        document["fp32"] = json.loads(fed[0].to_json())
+    _reseal(document["fp32"])
+    _rejects_report(document, f"fp32.manifest{'.' if reported else ''}{reported}")
+
+
+def test_fp32_run_must_start_each_step_from_the_reference_state():
+    official = _run(producer="official", sigmas=SHORT_SIGMAS)
+    native = _run(states=official[1], state_source="reference", sigmas=SHORT_SIGMAS)
+    states = {**official[1], "steps[1].latent.audio": torch.zeros(1, 3, 2, dtype=torch.bfloat16)}
+    fp32 = _fp32_run(states, sigmas=SHORT_SIGMAS)
+    compare = functools.partial(_compare, native, official, {"velocity": "bounded"}, fp32_run=fp32)
+    assert compare(failing=["steps[0].passes[0].velocity.video"]).status == "pass"
+    with pytest.raises(EvidenceError, match=re.escape("steps[1].latent.audio")) as caught:
+        compare(failing=["steps[1].passes[0].velocity.video"])
+    assert caught.value.path == "verdicts[8].fp32"
+
+
+def test_compared_runs_must_be_two_executions():
+    """A replay is a run of its own, and not a copy of the rollout."""
+    rollout = _run(sigmas=SHORT_SIGMAS)
+    replay = _run(sigmas=SHORT_SIGMAS, entry_point="replay")
+    report = _compare(replay, rollout, {"next_latent": "bitwise"})
+    manifests = (report.candidate.manifest, report.reference.manifest)
+    assert report.status == "pass"
+    assert [manifest.entry_point for manifest in manifests] == ["replay", "rollout"]
+    for mode in ("bitwise", "bounded", "report_only"):
+        with pytest.raises(EvidenceError, match="is the candidate") as caught:
+            _compare(rollout, rollout, {"next_latent": mode})
+        assert caught.value.path == "reference.manifest.run_id"
+    for side in ("candidate", "reference"):
+        document = json.loads(_excused_json())
+        document["fp32"]["manifest"]["run_id"] = document[side]["manifest"]["run_id"]
+        _reseal(document["fp32"])
+        _rejects_report(document, "fp32.manifest.run_id", f"is the {side}")
+
+
 def test_step_outputs_have_the_dtype_that_the_run_declares():
     states = _run(producer="official", sigmas=SHORT_SIGMAS)[1]
     with pytest.raises(EvidenceError) as caught:
@@ -1489,14 +1606,17 @@ def test_step_outputs_have_the_dtype_that_the_run_declares():
 @pytest.mark.parametrize("value", [1 / 3, 0.5])
 def test_operator_is_graded_against_a_wider_oracle(candidate, reference, shape, layout, value):
     """RFC section 3, rule 1: the reference is not rounded back to the candidate's dtype."""
-    manifest = _manifest(inputs=(), absent_inputs=(), plan=None)
+    manifests = [
+        _manifest(inputs=(), absent_inputs=(), plan=None, entry_point="operator", run_id=run_id)
+        for run_id in ("operator", "oracle")
+    ]
     exact = torch.full(shape, value, dtype=torch.float64)
     a, b = (exact.to(getattr(torch, dtype)) for dtype in (candidate, reference))
     traces = [
         EvidenceTrace.seal(
             manifest, captures=(TensorRecord.capture(t, name="score", layout=layout),)
         )
-        for t in (a, b)
+        for manifest, t in zip(manifests, (a, b), strict=True)
     ]
     report = _compare((traces[0], {"captures[0]": a}), (traces[1], {"captures[0]": b}), ORACLE)
     assert report.status == "pass"
