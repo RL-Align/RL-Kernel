@@ -1009,9 +1009,17 @@ def _patch_qwen_ffn(integration: VllmIntegration) -> None:
     if operator is not None:
         is_npu = _npu_available()
         if is_npu:
-            from rl_engine.backends.ascend.ffn.ffn import register_packed_inference_observer
+            from rl_engine.backends.ascend.ffn import ffn as ascend_ffn
+
+            register_observer = ascend_ffn.register_packed_inference_observer
+        elif torch.version.hip is not None:
+            from rl_engine.backends.rocm.ffn import ffn as rocm_ffn
+
+            register_observer = rocm_ffn.register_packed_inference_observer
         else:
-            from rl_engine.ops.ffn.qwen3 import register_packed_inference_observer
+            from rl_engine.backends.cuda.ffn import ffn as cuda_ffn
+
+            register_observer = cuda_ffn.register_packed_inference_observer
 
         if hasattr(Qwen2MLP, _STRICT_FFN_INIT_MARKER):
             raise RuntimeError("vLLM Qwen2MLP init is already RL-Kernel patched")
@@ -1034,7 +1042,7 @@ def _patch_qwen_ffn(integration: VllmIntegration) -> None:
                         else "compiled_cuda_graph"
                     )
                 )
-                register_packed_inference_observer(
+                register_observer(
                     lambda: integration.record_execution(
                         "ffn", operator, execution_mode=execution_mode
                     )
