@@ -14,6 +14,16 @@ from safetensors import safe_open
 
 CHECKPOINT = json.loads(Path(__file__).with_name("checkpoint.json").read_text(encoding="utf-8"))
 ADAPTER_PATHS = {"dmd": "loraA/lora.safetensors", "opsd": "loraB/lora.safetensors"}
+COMPONENTS = {
+    "dit": ("avatar", "base_model/"),
+    "whisper": ("avatar", "whisper-large-v3/"),
+    "scheduler": ("avatar", "scheduler/"),
+    "dmd": ("avatar", ADAPTER_PATHS["dmd"]),
+    "opsd": ("avatar", ADAPTER_PATHS["opsd"]),
+    "text_encoder": ("video", "text_encoder/"),
+    "tokenizer": ("video", "tokenizer/"),
+    "vae": ("video", "vae/"),
+}
 
 
 def _layout_sha256(path: Path) -> str:
@@ -47,3 +57,14 @@ def verify_checkpoint(avatar_root: Path, video_root: Path) -> None:
     """Check Avatar DiT, DMD/OPSD, scheduler and Whisper plus Video UMT5, tokenizer and VAE."""
     _verify_snapshot(avatar_root, CHECKPOINT["avatar"]["files"])
     _verify_snapshot(video_root, CHECKPOINT["video"]["files"])
+
+
+def verify_component(root: Path, component: str) -> tuple[Path, ...]:
+    """Verify one component in its own snapshot and return only its pinned paths."""
+    snapshot, prefix = COMPONENTS[component]
+    files = CHECKPOINT[snapshot]["files"]
+    selected = {name: pin for name, pin in files.items() if name.startswith(prefix)}
+    if not selected:
+        raise ValueError(f"no pinned files for {component}")
+    _verify_snapshot(root, selected)
+    return tuple(root / name for name in selected)
