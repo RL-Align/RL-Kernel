@@ -141,9 +141,7 @@ OP_SPECS = {
     "global_gated_attention": OperatorSpec(
         name="global_gated_attention",
         op_class="attention",
-        gold_path=(
-            "rl_engine.kernels.ops.pytorch.attention.gated_attention.NativeGlobalGatedAttentionOp"
-        ),
+        gold_path="rl_engine.reference.attention.gated_attention.GlobalGatedAttentionGold",
         gold_method="forward_fp32",
         candidate_paths={
             "pytorch": (
@@ -163,9 +161,7 @@ OP_SPECS = {
     "local_gated_attention": OperatorSpec(
         name="local_gated_attention",
         op_class="attention",
-        gold_path=(
-            "rl_engine.kernels.ops.pytorch.attention.gated_attention.NativeLocalGatedAttentionOp"
-        ),
+        gold_path="rl_engine.reference.attention.gated_attention.LocalGatedAttentionGold",
         gold_method="forward_fp32",
         candidate_paths={
             "pytorch": (

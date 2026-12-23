@@ -80,7 +80,8 @@ still synchronize. A captured graph cannot pick up a new snapshot.
 | --- | --- | --- | --- |
 | CUDA | `CudaGlobalGatedAttentionOp` | `_C.gated_attention_forward/backward/check_pages/write_kv_cache` (`csrc/cuda/attention/gated_attention.cu`) | `mma.sync.m16n8k16`, SM80+; NVIDIA only |
 | Triton | `TritonGlobalGatedAttentionOp` | `rl_engine/backends/shared/triton/attention/gated_attention.py` | same arithmetic; NVIDIA and ROCm |
-| PyTorch reference | `NativeGlobalGatedAttentionOp` | `rl_engine/reference/attention/gated_attention.py` | `forward` = pinned eager BF16 model, `forward_fp32` = golden; not strict |
+| PyTorch candidate | `NativeGlobalGatedAttentionOp` | `rl_engine/ops/attention/eager_gated_attention.py` | Pinned eager BF16 model |
+| FP32 gold | `GlobalGatedAttentionGold` | `rl_engine/reference/attention/gated_attention.py` | Recomputes scores and softmax independently in FP32 |
 
 ## Tensor contract
 

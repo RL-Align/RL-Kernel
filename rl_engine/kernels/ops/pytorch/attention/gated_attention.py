@@ -1,16 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Compatibility import; the canonical module is loaded below."""
+"""Compatibility imports for the eager PyTorch backend and legacy reference helpers."""
 
-import importlib
-import sys
-from pathlib import Path
+from rl_engine.ops.attention.eager_gated_attention import (
+    NativeGlobalGatedAttentionOp,
+    NativeLocalGatedAttentionOp,
+    gated_attention_eager_bf16,
+)
 
-if __package__ in (None, ""):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[5]))
+__all__ = [
+    "NativeGlobalGatedAttentionOp",
+    "NativeLocalGatedAttentionOp",
+    "gated_attention_eager_bf16",
+]
 
-if __name__ == "__main__":
-    import runpy
 
-    runpy.run_module("rl_engine.reference.attention.gated_attention", run_name="__main__")
-else:
-    sys.modules[__name__] = importlib.import_module("rl_engine.reference.attention.gated_attention")
+def __getattr__(name):
+    # Old callers also imported reference helpers from this path.
+    if name.startswith("_"):
+        raise AttributeError(name)
+    from rl_engine.reference.attention import gated_attention
+
+    return getattr(gated_attention, name)
