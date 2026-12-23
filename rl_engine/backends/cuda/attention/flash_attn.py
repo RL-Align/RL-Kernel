@@ -43,7 +43,7 @@ def _load_fa4_cute_op() -> tuple[Callable[..., Any], str, str]:
     for api_source in _FA4_API_SOURCES:
         try:
             module = importlib.import_module(api_source)
-            op = getattr(module, "flash_attn_func")
+            op = module.flash_attn_func
         except (AttributeError, ImportError, OSError, RuntimeError) as exc:
             errors.append(f"{api_source}: {exc}")
             continue
@@ -340,6 +340,28 @@ class StrictFlashAttention4Core:
         if resolved_dtype != q.dtype:
             raise ValueError("strict Attention output_dtype must match the Q/K/V input dtype")
 
+        return self._run_bshd(q, k, v, causal=causal, scale=scale)
+
+    def forward_trailing_bshd_with_lse(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        scale: float,
+    ) -> DeterministicAttentionCoreResult:
+        """Implicit dense suffix positions, including a one-token causal decode.
+
+        Each row owns a complete KV prefix and the queries are its last Sq
+        positions. No explicit position tensors are constructed or read back.
+        """
+        self._validate_bshd_inputs(q, k, v, None)
+        if not 0 < q.size(1) <= k.size(1):
+            raise ValueError("causal suffix attention requires 0 < Sq <= Skv")
+        return self._run_bshd(q, k, v, causal=True, scale=scale)
+
+    def _run_bshd(self, q, k, v, *, causal, scale) -> DeterministicAttentionCoreResult:
+        resolved_dtype = q.dtype
         result = self._op(
             q,
             k,

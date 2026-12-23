@@ -497,3 +497,19 @@ def test_dtype_and_split_kv_mismatches_are_explained():
     )
     with pytest.raises(AttentionContractError, match="dtype"):
         validate_cross_config_alignment(train, rollout)
+
+
+@pytest.mark.parametrize("policy", ["test.strict.core", "production", "auto"])
+def test_undeclared_legacy_entry_before_explicit_match(registry, policy):
+    platform = _platform(registry)
+    legacy = OpBackend.CUDA_DETERMINISTIC_ATTENTION
+    registry._attention_capabilities.pop(legacy, None)
+    registry._priority_map[platform]["ws2_attention"] = [legacy]
+    registry.register_attention_backend(
+        OpBackend.ROCM_STRICT_ATTENTION, _capability(), platform=platform
+    )
+
+    result = registry.get_attention_op(_contract(), requested_backend=policy)
+    assert result.provenance["actual_backend"] == "test.strict.core"
+    assert result.provenance["fallback"] is (policy == "auto")
+    assert "no AttentionBackendCapability" in result.provenance["prior_rejections"][0]
