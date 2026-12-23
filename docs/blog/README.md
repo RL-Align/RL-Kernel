@@ -4,6 +4,13 @@ Release notes and engineering writeups for RL-Kernel.
 
 <div class="grid cards" markdown>
 
+-   **[RL-Kernel x verl x AMD: Zero Mismatch RL on DeepSeek-V4-Flash](2026-12-18-rl-kernel-verl-amd-dsv4-zero-mismatch.md)**
+
+    ---
+
+    Zero raw FP32 mismatches on the full 43-layer DeepSeek-V4-Flash across
+    three two-node ROCm layouts with different rollout TP and actor EP.
+
 -   **[RL-Kernel x verl: Zero Mismatch RL on DeepSeek-V4.1-Flash](2026-12-02-rl-kernel-verl-dsv41-zero-mismatch.md)**
 
     ---

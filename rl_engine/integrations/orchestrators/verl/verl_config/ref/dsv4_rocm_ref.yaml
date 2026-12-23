@@ -1,0 +1,11 @@
+defaults:
+  - ref
+  - ../engine@megatron: dsv4_rocm
+  - _self_
+
+_target_: verl.workers.config.McoreActorConfig
+strategy: megatron
+use_dynamic_bsz: false
+log_prob_micro_batch_size_per_gpu: 1
+megatron:
+  forward_only: true
