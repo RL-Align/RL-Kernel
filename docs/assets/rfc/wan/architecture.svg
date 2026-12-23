@@ -1,0 +1,203 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="1279" viewBox="0 0 960 1279" role="img" aria-labelledby="title desc" font-family="Arial, Liberation Sans, DejaVu Sans, sans-serif">
+  <title id="title">Wan 2.1/2.2: one block, shared by rollout and training</title>
+  <desc id="desc">Patchified latents, a timestep path, recorded text embeddings and fixed RoPE tables (FP32 values, FP32 rotation) feed a Wan transformer block with self-attention, text cross-attention and a feed-forward layer. The velocity goes through classifier-free guidance and one dance_sde step to a per-sample log-probability. vLLM-Omni rollout and Diffusers training call the same RL-Kernel binding, and a recorded trajectory is replayed for a bitwise check. A separate P1 track requalifies the same block and gates on ROCm.</desc>
+  <marker id="arrow" viewBox="0 0 8 8" refX="8" refY="4" markerWidth="7" markerHeight="7" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L8 4L0 8Z" fill="#527598"/></marker>
+  <rect x="0" y="0" width="960" height="1279" rx="0" fill="#ffffff" stroke="none"/>
+  <text x="29" y="48" fill="#143153" font-size="30" font-weight="700" text-anchor="start">Wan 2.1/2.2: one block, shared by rollout and training</text>
+  <text x="30" y="75" fill="#3e556e" font-size="15" font-weight="400" text-anchor="start">Strict operators on both sides · FP32 modulation, one BF16 cast · Bitwise replay as the target</text>
+  <rect x="24" y="99" width="912" height="161" rx="13" fill="#f8fafd" stroke="#d5dfe8"/>
+  <text x="42" y="123" fill="#143153" font-size="13" font-weight="700" text-anchor="start">INPUTS</text>
+  <rect x="24" y="282" width="912" height="466" rx="13" fill="#f8fafd" stroke="#d5dfe8"/>
+  <text x="42" y="306" fill="#143153" font-size="13" font-weight="700" text-anchor="start">ONE TRANSFORMER BLOCK</text>
+  <text x="917" y="306" fill="#3e556e" font-size="13" font-weight="400" text-anchor="end">× 30 for 1.3B and 5B · × 40 for 14B, in each expert</text>
+  <rect x="24" y="773" width="912" height="140" rx="13" fill="#f8fafd" stroke="#d5dfe8"/>
+  <text x="42" y="797" fill="#143153" font-size="13" font-weight="700" text-anchor="start">OUTPUT AND SDE STEP</text>
+  <rect x="24" y="925" width="912" height="208" rx="13" fill="#f8fafd" stroke="#d5dfe8"/>
+  <text x="42" y="949" fill="#143153" font-size="13" font-weight="700" text-anchor="start">TWO CALLERS, ONE BINDING</text>
+  <path d="M146 250 L146 267 L32 267 L32 337 L120 337 L120 351" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-route="latent" data-target="self-adaln"/>
+  <path d="M814 250 L814 271 L471 271 L471 351" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-route="rope-tables" data-target="self-rope"/>
+  <path d="M590 250 L590 262 L384 262 L384 382" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" data-route="recorded-text"/>
+  <path d="M384 390 L384 436" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" data-route="recorded-text"/>
+  <path d="M384 444 L384 471" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-route="recorded-text" data-target="cross-qk-rmsnorm"/>
+  <path d="M368 250 L368 279 L36 279" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" stroke-dasharray="5 4" data-route="timestep-left"/>
+  <path d="M28 279 L15 279 L15 863" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" stroke-dasharray="5 4" data-route="timestep-left"/>
+  <path d="M368 279 L380 279" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" stroke-dasharray="5 4" data-route="timestep-right"/>
+  <path d="M388 279 L467 279" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" stroke-dasharray="5 4" data-route="timestep-right"/>
+  <path d="M475 279 L945 279 L945 628" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" stroke-dasharray="5 4" data-route="timestep-right"/>
+  <path d="M15 375 L48 375" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" stroke-dasharray="5 4" data-route="timestep-self-adaln" data-target="self-adaln"/>
+  <path d="M945 375 L910 375" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" stroke-dasharray="5 4" data-route="timestep-self-gate" data-target="self-gate"/>
+  <path d="M15 628 L48 628" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" stroke-dasharray="5 4" data-route="timestep-ffn-adaln" data-target="ffn-adaln"/>
+  <path d="M945 628 L910 628" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" stroke-dasharray="5 4" data-route="timestep-ffn-gate" data-target="ffn-gate"/>
+  <path d="M15 863 L43 863" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" stroke-dasharray="5 4" data-route="timestep-output" data-target="output-norm"/>
+  <path d="M828 413 L828 440 L140 440 L140 471" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-route="self-to-cross" data-target="cross-layernorm"/>
+  <path d="M812 533 L812 573 L140 573 L140 605" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-route="cross-to-ffn" data-target="ffn-adaln"/>
+  <path d="M812 667 L812 759 L35 759 L35 812 L134 812 L134 829" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" data-route="ffn-to-output" data-target="output-norm"/>
+  <g data-card="true" aria-label="Video latent · Patch (1, 2, 2) → tokens · row 09">
+  <rect x="40" y="136" width="212" height="114" rx="8" fill="#e7f1fc" stroke="#8db4d9"/>
+  <text x="242" y="153" fill="#3e556e" font-size="12" font-weight="400" text-anchor="end" data-row-tag="row 09">row 09</text>
+  <text x="51" y="174" fill="#163f68" font-size="15" font-weight="700" text-anchor="start">Video latent</text>
+  <text x="51" y="192" fill="#3e556e" font-size="13" font-weight="400" text-anchor="start">Patch (1, 2, 2) → tokens</text>
+  </g>
+  <g data-card="true" aria-label="Timestep, 0 to 1000 · FP32 features, BF16 MLP · → BF16 time_proj · row 04">
+  <rect x="262" y="136" width="212" height="114" rx="8" fill="#e7f1fc" stroke="#8db4d9"/>
+  <text x="464" y="153" fill="#3e556e" font-size="12" font-weight="400" text-anchor="end" data-row-tag="row 04">row 04</text>
+  <text x="273" y="174" fill="#163f68" font-size="15" font-weight="700" text-anchor="start">Timestep, 0 to 1000</text>
+  <text x="273" y="192" fill="#3e556e" font-size="13" font-weight="400" text-anchor="start">FP32 features, BF16 MLP</text>
+  <text x="273" y="208" fill="#3e556e" font-size="13" font-weight="400" text-anchor="start">→ BF16 time_proj</text>
+  </g>
+  <g data-card="true" aria-label="Recorded text · embeddings · 4,096-wide features · → text projection · rows 07, 08">
+  <rect x="484" y="136" width="212" height="114" rx="8" fill="#e7f1fc" stroke="#8db4d9"/>
+  <text x="686" y="153" fill="#3e556e" font-size="12" font-weight="400" text-anchor="end" data-row-tag="rows 07, 08">rows 07, 08</text>
+  <text x="495" y="180" fill="#163f68" font-size="15" font-weight="700" text-anchor="start">Recorded text</text>
+  <text x="495" y="199" fill="#163f68" font-size="15" font-weight="700" text-anchor="start">embeddings</text>
+  <text x="495" y="217" fill="#3e556e" font-size="13" font-weight="400" text-anchor="start">4,096-wide features</text>
+  <text x="495" y="234" fill="#3e556e" font-size="13" font-weight="400" text-anchor="start">→ text projection</text>
+  </g>
+  <g data-card="true" aria-label="3D RoPE tables · Axes 44 / 42 / 42 · FP32 values, FP32 rotation · row 05">
+  <rect x="706" y="136" width="212" height="114" rx="8" fill="#e7f1fc" stroke="#8db4d9"/>
+  <text x="908" y="153" fill="#3e556e" font-size="12" font-weight="400" text-anchor="end" data-row-tag="row 05">row 05</text>
+  <text x="717" y="174" fill="#163f68" font-size="15" font-weight="700" text-anchor="start">3D RoPE tables</text>
+  <text x="717" y="192" fill="#3e556e" font-size="13" font-weight="400" text-anchor="start">Axes 44 / 42 / 42</text>
+  <text x="717" y="208" fill="#3e556e" font-size="13" font-weight="400" text-anchor="start">FP32 values, FP32 rotation</text>
+  </g>
+  <path d="M198 386 L222 386" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M372 386 L396 386" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M546 386 L570 386" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M720 386 L744 386" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <g data-card="true" aria-label="AdaLN · row 11">
+  <rect x="48" y="351" width="150" height="62" rx="8" fill="#f5f8fb" stroke="#c2cfdd"/>
+  <text x="188" y="368" fill="#3e556e" font-size="12" font-weight="400" text-anchor="end" data-row-tag="row 11">row 11</text>
+  <text x="59" y="389" fill="#264664" font-size="15" font-weight="700" text-anchor="start">AdaLN</text>
+  </g>
+  <g data-card="true" aria-label="Q/K RMSNorm · row 06">
+  <rect x="222" y="351" width="150" height="62" rx="8" fill="#f5f8fb" stroke="#c2cfdd"/>
+  <text x="362" y="368" fill="#3e556e" font-size="12" font-weight="400" text-anchor="end" data-row-tag="row 06">row 06</text>
+  <text x="233" y="389" fill="#264664" font-size="15" font-weight="700" text-anchor="start">Q/K RMSNorm</text>
+  </g>
+  <g data-card="true" aria-label="3D RoPE · row 05">
+  <rect x="396" y="351" width="150" height="62" rx="8" fill="#f5f8fb" stroke="#c2cfdd"/>
+  <text x="536" y="368" fill="#3e556e" font-size="12" font-weight="400" text-anchor="end" data-row-tag="row 05">row 05</text>
+  <text x="407" y="389" fill="#264664" font-size="15" font-weight="700" text-anchor="start">3D RoPE</text>
+  </g>
+  <g data-card="true" aria-label="Self-attention, · FA4 · row 12">
+  <rect x="570" y="351" width="150" height="62" rx="8" fill="#f5f8fb" stroke="#c2cfdd"/>
+  <text x="710" y="368" fill="#3e556e" font-size="12" font-weight="400" text-anchor="end" data-row-tag="row 12">row 12</text>
+  <text x="581" y="385" fill="#264664" font-size="15" font-weight="700" text-anchor="start">Self-attention,</text>
+  <text x="581" y="404" fill="#264664" font-size="15" font-weight="700" text-anchor="start">FA4</text>
+  </g>
+  <g data-card="true" aria-label="FP32 gated · residual · row 11">
+  <rect x="744" y="351" width="166" height="62" rx="8" fill="#f5f8fb" stroke="#c2cfdd"/>
+  <text x="900" y="368" fill="#3e556e" font-size="12" font-weight="400" text-anchor="end" data-row-tag="row 11">row 11</text>
+  <text x="755" y="385" fill="#264664" font-size="15" font-weight="700" text-anchor="start">FP32 gated</text>
+  <text x="755" y="404" fill="#264664" font-size="15" font-weight="700" text-anchor="start">residual</text>
+  </g>
+  <path d="M250 506 L270 506" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M472 506 L492 506" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M694 506 L714 506" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <g data-card="true" aria-label="LayerNorm with · weight and bias · row 10">
+  <rect x="48" y="471" width="202" height="62" rx="8" fill="#f5f8fb" stroke="#c2cfdd"/>
+  <text x="240" y="488" fill="#3e556e" font-size="12" font-weight="400" text-anchor="end" data-row-tag="row 10">row 10</text>
+  <text x="59" y="505" fill="#264664" font-size="15" font-weight="700" text-anchor="start">LayerNorm with</text>
+  <text x="59" y="524" fill="#264664" font-size="15" font-weight="700" text-anchor="start">weight and bias</text>
+  </g>
+  <g data-card="true" aria-label="Q/K RMSNorm · Q from tokens, K from text · row 06">
+  <rect x="270" y="471" width="202" height="74" rx="8" fill="#f5f8fb" stroke="#c2cfdd"/>
+  <text x="462" y="488" fill="#3e556e" font-size="12" font-weight="400" text-anchor="end" data-row-tag="row 06">row 06</text>
+  <text x="281" y="509" fill="#264664" font-size="15" font-weight="700" text-anchor="start">Q/K RMSNorm</text>
+  <text x="281" y="528" fill="#3e556e" font-size="13" font-weight="400" text-anchor="start">Q from tokens, K from text</text>
+  </g>
+  <g data-card="true" aria-label="Cross-attention · to text, FA4 · row 12">
+  <rect x="492" y="471" width="202" height="62" rx="8" fill="#f5f8fb" stroke="#c2cfdd"/>
+  <text x="684" y="488" fill="#3e556e" font-size="12" font-weight="400" text-anchor="end" data-row-tag="row 12">row 12</text>
+  <text x="503" y="505" fill="#264664" font-size="15" font-weight="700" text-anchor="start">Cross-attention</text>
+  <text x="503" y="524" fill="#264664" font-size="15" font-weight="700" text-anchor="start">to text, FA4</text>
+  </g>
+  <g data-card="true" aria-label="BF16 residual · row 14">
+  <rect x="714" y="471" width="196" height="62" rx="8" fill="#f5f8fb" stroke="#c2cfdd"/>
+  <text x="900" y="488" fill="#3e556e" font-size="12" font-weight="400" text-anchor="end" data-row-tag="row 14">row 14</text>
+  <text x="725" y="509" fill="#264664" font-size="15" font-weight="700" text-anchor="start">BF16 residual</text>
+  </g>
+  <path d="M250 640 L270 640" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M472 640 L492 640" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M694 640 L714 640" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <g data-card="true" aria-label="AdaLN · row 11">
+  <rect x="48" y="605" width="202" height="62" rx="8" fill="#f5f8fb" stroke="#c2cfdd"/>
+  <text x="240" y="622" fill="#3e556e" font-size="12" font-weight="400" text-anchor="end" data-row-tag="row 11">row 11</text>
+  <text x="59" y="643" fill="#264664" font-size="15" font-weight="700" text-anchor="start">AdaLN</text>
+  </g>
+  <g data-card="true" aria-label="FFN up + tanh GELU · row 08">
+  <rect x="270" y="605" width="202" height="62" rx="8" fill="#f5f8fb" stroke="#c2cfdd"/>
+  <text x="462" y="622" fill="#3e556e" font-size="12" font-weight="400" text-anchor="end" data-row-tag="row 08">row 08</text>
+  <text x="281" y="643" fill="#264664" font-size="15" font-weight="700" text-anchor="start">FFN up + tanh GELU</text>
+  </g>
+  <g data-card="true" aria-label="FFN down · row 07">
+  <rect x="492" y="605" width="202" height="62" rx="8" fill="#f5f8fb" stroke="#c2cfdd"/>
+  <text x="684" y="622" fill="#3e556e" font-size="12" font-weight="400" text-anchor="end" data-row-tag="row 07">row 07</text>
+  <text x="503" y="643" fill="#264664" font-size="15" font-weight="700" text-anchor="start">FFN down</text>
+  </g>
+  <g data-card="true" aria-label="FP32 gated residual · row 11">
+  <rect x="714" y="605" width="196" height="62" rx="8" fill="#f5f8fb" stroke="#c2cfdd"/>
+  <text x="900" y="622" fill="#3e556e" font-size="12" font-weight="400" text-anchor="end" data-row-tag="row 11">row 11</text>
+  <text x="725" y="643" fill="#264664" font-size="15" font-weight="700" text-anchor="start">FP32 gated residual</text>
+  </g>
+  <text x="46" y="688" fill="#3e556e" font-size="13" font-weight="400" text-anchor="start" data-row-tag="rows 07, 13">Q/K/V and output projections: token linears with bias (row 07). LoRA stays unmerged (row 13).</text>
+  <text x="46" y="708" fill="#3e556e" font-size="13" font-weight="400" text-anchor="start">RMSNorm applies to Q and K only; V goes straight to attention.</text>
+  <text x="46" y="728" fill="#3e556e" font-size="13" font-weight="400" text-anchor="start">Main path only. Wan2.1 image-to-video adds a second image K/V pair to cross-attention (rows 37, 38).</text>
+  <path d="M248 862 L264 862" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M469 862 L485 862" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M690 862 L706 862" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <g data-card="true" aria-label="Output norm · and projection · rows 11, 07">
+  <rect x="43" y="829" width="205" height="67" rx="8" fill="#f5f8fb" stroke="#c2cfdd"/>
+  <text x="238" y="846" fill="#3e556e" font-size="12" font-weight="400" text-anchor="end" data-row-tag="rows 11, 07">rows 11, 07</text>
+  <text x="54" y="863" fill="#264664" font-size="15" font-weight="700" text-anchor="start">Output norm</text>
+  <text x="54" y="882" fill="#264664" font-size="15" font-weight="700" text-anchor="start">and projection</text>
+  </g>
+  <g data-card="true" aria-label="Classifier-free · guidance · row 16">
+  <rect x="264" y="829" width="205" height="67" rx="8" fill="#f5f8fb" stroke="#c2cfdd"/>
+  <text x="459" y="846" fill="#3e556e" font-size="12" font-weight="400" text-anchor="end" data-row-tag="row 16">row 16</text>
+  <text x="275" y="863" fill="#264664" font-size="15" font-weight="700" text-anchor="start">Classifier-free</text>
+  <text x="275" y="882" fill="#264664" font-size="15" font-weight="700" text-anchor="start">guidance</text>
+  </g>
+  <g data-card="true" aria-label="dance_sde step · row 16">
+  <rect x="485" y="829" width="205" height="67" rx="8" fill="#f5f8fb" stroke="#c2cfdd"/>
+  <text x="680" y="846" fill="#3e556e" font-size="12" font-weight="400" text-anchor="end" data-row-tag="row 16">row 16</text>
+  <text x="496" y="867" fill="#264664" font-size="15" font-weight="700" text-anchor="start">dance_sde step</text>
+  </g>
+  <g data-card="true" aria-label="Per-sample log-prob · row 16">
+  <rect x="706" y="829" width="205" height="67" rx="8" fill="#f5f8fb" stroke="#c2cfdd"/>
+  <text x="901" y="846" fill="#3e556e" font-size="12" font-weight="400" text-anchor="end" data-row-tag="row 16">row 16</text>
+  <text x="717" y="867" fill="#264664" font-size="15" font-weight="700" text-anchor="start">Per-sample log-prob</text>
+  </g>
+  <path d="M297 1007 L325 1007" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M663 1007 L635 1007" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M480 1039 L480 1052" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <g data-card="true" aria-label="Rollout: vLLM-Omni · row 18">
+  <rect x="42" y="964" width="255" height="75" rx="8" fill="#e7f1fc" stroke="#8db4d9"/>
+  <text x="287" y="981" fill="#3e556e" font-size="12" font-weight="400" text-anchor="end" data-row-tag="row 18">row 18</text>
+  <text x="53" y="1002" fill="#163f68" font-size="15" font-weight="700" text-anchor="start">Rollout: vLLM-Omni</text>
+  </g>
+  <g data-card="true" aria-label="Shared RL-Kernel binding · Same operators, same rounding points · rows 15, 27">
+  <rect x="325" y="964" width="310" height="75" rx="8" fill="#f5f8fb" stroke="#c2cfdd"/>
+  <text x="625" y="981" fill="#3e556e" font-size="12" font-weight="400" text-anchor="end" data-row-tag="rows 15, 27">rows 15, 27</text>
+  <text x="336" y="1002" fill="#264664" font-size="15" font-weight="700" text-anchor="start">Shared RL-Kernel binding</text>
+  <text x="336" y="1020" fill="#3e556e" font-size="13" font-weight="400" text-anchor="start">Same operators, same rounding points</text>
+  </g>
+  <g data-card="true" aria-label="Training: Diffusers · + FSDP, all weights or LoRA · row 19">
+  <rect x="663" y="964" width="255" height="75" rx="8" fill="#e8f6f1" stroke="#83bbac"/>
+  <text x="908" y="981" fill="#3e556e" font-size="12" font-weight="400" text-anchor="end" data-row-tag="row 19">row 19</text>
+  <text x="674" y="998" fill="#17564e" font-size="15" font-weight="700" text-anchor="start">Training: Diffusers</text>
+  <text x="674" y="1017" fill="#17564e" font-size="15" font-weight="700" text-anchor="start">+ FSDP, all weights or LoRA</text>
+  </g>
+  <g data-card="true" aria-label="Trajectory record and replay · Velocity and log-prob compared bit for bit · rows 02, 17">
+  <rect x="325" y="1052" width="310" height="67" rx="8" fill="#f5f8fb" stroke="#c2cfdd"/>
+  <text x="625" y="1069" fill="#3e556e" font-size="12" font-weight="400" text-anchor="end" data-row-tag="rows 02, 17">rows 02, 17</text>
+  <text x="336" y="1090" fill="#264664" font-size="15" font-weight="700" text-anchor="start">Trajectory record and replay</text>
+  <text x="336" y="1108" fill="#3e556e" font-size="13" font-weight="400" text-anchor="start">Velocity and log-prob compared bit for bit</text>
+  </g>
+  <rect x="24" y="1143" width="912" height="57" rx="9" fill="#f8fafd" stroke="#8494a4" stroke-dasharray="5 4"/>
+  <text x="43" y="1167" fill="#143153" font-size="13" font-weight="400" text-anchor="start" data-row-tag="rows 23, 24">Phase B: sequence, CFG and tensor parallel rollout (rows 23, 24)</text>
+  <text x="43" y="1187" fill="#143153" font-size="13" font-weight="400" text-anchor="start" data-row-tag="rows 25, 26, 36 to 40">Phase C: first frame, 14B and image-to-video (rows 25, 26, 36 to 40)</text>
+  <rect x="24" y="1208" width="912" height="38" rx="9" fill="#f8fafd" stroke="#8494a4" stroke-dasharray="5 4"/>
+  <text x="43" y="1232" fill="#143153" font-size="13" font-weight="400" text-anchor="start">ROCm track (P1, rows 28 to 35 and 43): same block and gates, AITER/CK attention, separate verdict</text>
+  <text x="26" y="1265" fill="#3e556e" font-size="12" font-weight="400" text-anchor="start">Out of scope: video VAE, UMT5 and CLIP encoders, VACE, S2V, Animate, Dancer, streaming Wan, quantized checkpoints</text>
+</svg>

@@ -1,0 +1,186 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="1128" viewBox="0 0 960 1128" role="img" aria-labelledby="title desc" font-family="Arial, Liberation Sans, DejaVu Sans, sans-serif">
+  <title id="title">Streaming Wan: one cache, shared by rollout and training</title>
+  <desc id="desc">A video is generated in chunks of three latent frames. Each chunk runs four denoising steps through a Wan transformer that reads the K/V cache of earlier chunks, then one pass at timestep 0 writes its clean K/V. The trainer rebuilds the same cache from the saved clean latents and recomputes one chunk with gradients. Velocities, cached K/V and the log-probabilities of steps 1 to 3 are compared bit for bit.</desc>
+  <marker id="arrow" viewBox="0 0 8 8" refX="8" refY="4" markerWidth="7" markerHeight="7" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L8 4L0 8Z" fill="#527598"/></marker>
+  <rect x="0" y="0" width="960" height="1128" rx="0" fill="#ffffff" stroke="none"/>
+  <text x="29" y="46" fill="#143153" font-size="30" font-weight="700" text-anchor="start">Streaming Wan: one cache,</text>
+  <text x="29" y="81" fill="#143153" font-size="30" font-weight="700" text-anchor="start">shared by rollout and training</text>
+  <text x="30" y="110" fill="#3e556e" font-size="15" font-weight="400" text-anchor="start">Strict operators on both sides · Clean pass defines the cache · Bitwise replay as the target</text>
+  <rect x="24" y="130" width="912" height="171" rx="13" fill="#f8fafd" stroke="#d5dfe8"/>
+  <text x="42" y="154" fill="#143153" font-size="13" font-weight="700" text-anchor="start">ONE STREAM</text>
+  <rect x="24" y="313" width="912" height="215" rx="13" fill="#f8fafd" stroke="#d5dfe8"/>
+  <text x="42" y="337" fill="#143153" font-size="13" font-weight="700" text-anchor="start">ONE CHUNK</text>
+  <rect x="24" y="540" width="912" height="194" rx="13" fill="#f8fafd" stroke="#d5dfe8"/>
+  <text x="42" y="564" fill="#143153" font-size="13" font-weight="700" text-anchor="start">INSIDE THE BLOCK</text>
+  <text x="917" y="564" fill="#3e556e" font-size="13" font-weight="400" text-anchor="end">× 30 for 1.3B</text>
+  <rect x="24" y="746" width="912" height="260" rx="13" fill="#f8fafd" stroke="#d5dfe8"/>
+  <text x="42" y="770" fill="#143153" font-size="13" font-weight="700" text-anchor="start">TWO CALLERS, ONE CACHE</text>
+  <g data-card="true" aria-label="Chunk 1 · 3 latent frames">
+  <rect x="42" y="166" width="117" height="55" rx="8" fill="#f5f8fb" stroke="#c2cfdd"/>
+  <text x="52" y="191" fill="#264664" font-size="15" font-weight="700" text-anchor="start">Chunk 1</text>
+  <text x="52" y="210" fill="#3e556e" font-size="13" font-weight="400" text-anchor="start">3 latent frames</text>
+  </g>
+  <path d="M159 193 L168 193" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <g data-card="true" aria-label="Chunk 2 · 3 latent frames">
+  <rect x="168" y="166" width="117" height="55" rx="8" fill="#f5f8fb" stroke="#c2cfdd"/>
+  <text x="178" y="191" fill="#264664" font-size="15" font-weight="700" text-anchor="start">Chunk 2</text>
+  <text x="178" y="210" fill="#3e556e" font-size="13" font-weight="400" text-anchor="start">3 latent frames</text>
+  </g>
+  <path d="M285 193 L294 193" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <g data-card="true" aria-label="Chunk 3 · 3 latent frames">
+  <rect x="294" y="166" width="117" height="55" rx="8" fill="#e7f1fc" stroke="#8db4d9"/>
+  <text x="304" y="191" fill="#163f68" font-size="15" font-weight="700" text-anchor="start">Chunk 3</text>
+  <text x="304" y="210" fill="#3e556e" font-size="13" font-weight="400" text-anchor="start">3 latent frames</text>
+  </g>
+  <path d="M411 193 L420 193" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <g data-card="true" aria-label="Chunk 4 · 3 latent frames">
+  <rect x="420" y="166" width="117" height="55" rx="8" fill="#f5f8fb" stroke="#c2cfdd"/>
+  <text x="430" y="191" fill="#264664" font-size="15" font-weight="700" text-anchor="start">Chunk 4</text>
+  <text x="430" y="210" fill="#3e556e" font-size="13" font-weight="400" text-anchor="start">3 latent frames</text>
+  </g>
+  <path d="M537 193 L546 193" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <g data-card="true" aria-label="Chunk 5 · 3 latent frames">
+  <rect x="546" y="166" width="117" height="55" rx="8" fill="#f5f8fb" stroke="#c2cfdd"/>
+  <text x="556" y="191" fill="#264664" font-size="15" font-weight="700" text-anchor="start">Chunk 5</text>
+  <text x="556" y="210" fill="#3e556e" font-size="13" font-weight="400" text-anchor="start">3 latent frames</text>
+  </g>
+  <path d="M663 193 L672 193" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <g data-card="true" aria-label="Chunk 6 · 3 latent frames">
+  <rect x="672" y="166" width="117" height="55" rx="8" fill="#f5f8fb" stroke="#c2cfdd"/>
+  <text x="682" y="191" fill="#264664" font-size="15" font-weight="700" text-anchor="start">Chunk 6</text>
+  <text x="682" y="210" fill="#3e556e" font-size="13" font-weight="400" text-anchor="start">3 latent frames</text>
+  </g>
+  <path d="M789 193 L798 193" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <g data-card="true" aria-label="Chunk 7 · 3 latent frames">
+  <rect x="798" y="166" width="117" height="55" rx="8" fill="#f5f8fb" stroke="#c2cfdd"/>
+  <text x="808" y="191" fill="#264664" font-size="15" font-weight="700" text-anchor="start">Chunk 7</text>
+  <text x="808" y="210" fill="#3e556e" font-size="13" font-weight="400" text-anchor="start">3 latent frames</text>
+  </g>
+  <g data-card="true" aria-label="K/V cache of earlier chunks · row 07">
+  <rect x="42" y="235" width="252" height="50" rx="8" fill="#e7f1fc" stroke="#8db4d9"/>
+  <text x="285" y="251" fill="#3e556e" font-size="12" font-weight="400" text-anchor="end" data-row-tag="row 07">row 07</text>
+  <text x="52" y="270" fill="#163f68" font-size="15" font-weight="700" text-anchor="start">K/V cache of earlier chunks</text>
+  </g>
+  <text x="918" y="265" fill="#3e556e" font-size="13" font-weight="400" text-anchor="end">21 latent frames · 4,680 tokens per chunk</text>
+  <path d="M137 285 L137 306 L34 306 L34 578 L554 578 L554 597" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" data-from="earlier-chunks-cache" data-to="self-attention" marker-end="url(#arrow)"/>
+  <path d="M337 367 L337 345 L230 345 L230 367" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" data-from="denoise" data-to="denoise" marker-end="url(#arrow)"/>
+  <text x="356" y="349" fill="#3e556e" font-size="12" font-weight="400" text-anchor="start" data-row-tag="row 08">after steps 1 to 3: add fresh noise (row 08)</text>
+  <path d="M182 403 L200 403" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M379 403 L394 403" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M539 403 L548 403" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M725 403 L743 403" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <g data-card="true" aria-label="Initial noise · row 02">
+  <rect x="42" y="367" width="140" height="85" rx="8" fill="#e7f1fc" stroke="#8db4d9"/>
+  <text x="173" y="383" fill="#3e556e" font-size="12" font-weight="400" text-anchor="end" data-row-tag="row 02">row 02</text>
+  <text x="52" y="402" fill="#163f68" font-size="15" font-weight="700" text-anchor="start">Initial noise</text>
+  </g>
+  <g data-card="true" aria-label="Denoise, 4 steps · about 1000, 937.5, · 833.3, 625 · row 09">
+  <rect x="200" y="367" width="179" height="85" rx="8" fill="#e7f1fc" stroke="#8db4d9"/>
+  <text x="370" y="383" fill="#3e556e" font-size="12" font-weight="400" text-anchor="end" data-row-tag="row 09">row 09</text>
+  <text x="210" y="402" fill="#163f68" font-size="15" font-weight="700" text-anchor="start">Denoise, 4 steps</text>
+  <text x="210" y="421" fill="#3e556e" font-size="13" font-weight="400" text-anchor="start">about 1000, 937.5,</text>
+  <text x="210" y="437" fill="#3e556e" font-size="13" font-weight="400" text-anchor="start">833.3, 625</text>
+  </g>
+  <g data-card="true" aria-label="Clean chunk x0 · row 08">
+  <rect x="394" y="367" width="145" height="85" rx="8" fill="#e7f1fc" stroke="#8db4d9"/>
+  <text x="530" y="383" fill="#3e556e" font-size="12" font-weight="400" text-anchor="end" data-row-tag="row 08">row 08</text>
+  <text x="404" y="402" fill="#163f68" font-size="15" font-weight="700" text-anchor="start">Clean chunk x0</text>
+  </g>
+  <g data-card="true" aria-label="Clean pass at · timestep 0 · row 07">
+  <rect x="548" y="367" width="177" height="85" rx="8" fill="#e7f1fc" stroke="#8db4d9"/>
+  <text x="716" y="383" fill="#3e556e" font-size="12" font-weight="400" text-anchor="end" data-row-tag="row 07">row 07</text>
+  <text x="558" y="402" fill="#163f68" font-size="15" font-weight="700" text-anchor="start">Clean pass at</text>
+  <text x="558" y="421" fill="#163f68" font-size="15" font-weight="700" text-anchor="start">timestep 0</text>
+  </g>
+  <g data-card="true" aria-label="Write K/V to · the cache · row 07">
+  <rect x="743" y="367" width="175" height="85" rx="8" fill="#e7f1fc" stroke="#8db4d9"/>
+  <text x="909" y="383" fill="#3e556e" font-size="12" font-weight="400" text-anchor="end" data-row-tag="row 07">row 07</text>
+  <text x="753" y="402" fill="#163f68" font-size="15" font-weight="700" text-anchor="start">Write K/V to</text>
+  <text x="753" y="421" fill="#163f68" font-size="15" font-weight="700" text-anchor="start">the cache</text>
+  </g>
+  <text x="43" y="479" fill="#3e556e" font-size="13" font-weight="400" text-anchor="start">Steps 1 to 3: Gaussian step, log-probability defined</text>
+  <text x="43" y="502" fill="#3e556e" font-size="13" font-weight="400" text-anchor="start">Step 4 and the clean pass: no noise, no log-probability</text>
+  <path d="M181 649 L194 649" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M322 649 L335 649" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M475 649 L488 649" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M638 649 L651 649" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M789 649 L802 649" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <g data-card="true" aria-label="AdaLN, one · timestep per · latent frame · row 04">
+  <rect x="42" y="597" width="139" height="119" rx="8" fill="#f5f8fb" stroke="#c2cfdd"/>
+  <text x="172" y="613" fill="#3e556e" font-size="12" font-weight="400" text-anchor="end" data-row-tag="row 04">row 04</text>
+  <text x="52" y="632" fill="#264664" font-size="15" font-weight="700" text-anchor="start">AdaLN, one</text>
+  <text x="52" y="651" fill="#264664" font-size="15" font-weight="700" text-anchor="start">timestep per</text>
+  <text x="52" y="670" fill="#264664" font-size="15" font-weight="700" text-anchor="start">latent frame</text>
+  </g>
+  <g data-card="true" aria-label="Q/K · RMSNorm · Wan RFC 06">
+  <rect x="194" y="597" width="128" height="119" rx="8" fill="#f5f8fb" stroke="#c2cfdd"/>
+  <text x="313" y="613" fill="#3e556e" font-size="12" font-weight="400" text-anchor="end" data-row-tag="Wan RFC 06">Wan RFC 06</text>
+  <text x="204" y="632" fill="#264664" font-size="15" font-weight="700" text-anchor="start">Q/K</text>
+  <text x="204" y="651" fill="#264664" font-size="15" font-weight="700" text-anchor="start">RMSNorm</text>
+  </g>
+  <g data-card="true" aria-label="RoPE from · the chunk’s · first frame · row 05">
+  <rect x="335" y="597" width="140" height="119" rx="8" fill="#f5f8fb" stroke="#c2cfdd"/>
+  <text x="466" y="613" fill="#3e556e" font-size="12" font-weight="400" text-anchor="end" data-row-tag="row 05">row 05</text>
+  <text x="345" y="632" fill="#264664" font-size="15" font-weight="700" text-anchor="start">RoPE from</text>
+  <text x="345" y="651" fill="#264664" font-size="15" font-weight="700" text-anchor="start">the chunk’s</text>
+  <text x="345" y="670" fill="#264664" font-size="15" font-weight="700" text-anchor="start">first frame</text>
+  </g>
+  <g data-card="true" aria-label="Self-attention · Q: this chunk · K/V: cache + this · chunk, no mask · row 06">
+  <rect x="488" y="597" width="150" height="119" rx="8" fill="#f5f8fb" stroke="#c2cfdd"/>
+  <text x="629" y="613" fill="#3e556e" font-size="12" font-weight="400" text-anchor="end" data-row-tag="row 06">row 06</text>
+  <text x="498" y="632" fill="#264664" font-size="15" font-weight="700" text-anchor="start">Self-attention</text>
+  <text x="498" y="651" fill="#3e556e" font-size="13" font-weight="400" text-anchor="start">Q: this chunk</text>
+  <text x="498" y="667" fill="#3e556e" font-size="13" font-weight="400" text-anchor="start">K/V: cache + this</text>
+  <text x="498" y="683" fill="#3e556e" font-size="13" font-weight="400" text-anchor="start">chunk, no mask</text>
+  </g>
+  <g data-card="true" aria-label="Text cross- · attention · K/V cached · per prompt · row 07">
+  <rect x="651" y="597" width="138" height="119" rx="8" fill="#f5f8fb" stroke="#c2cfdd"/>
+  <text x="780" y="613" fill="#3e556e" font-size="12" font-weight="400" text-anchor="end" data-row-tag="row 07">row 07</text>
+  <text x="661" y="632" fill="#264664" font-size="15" font-weight="700" text-anchor="start">Text cross-</text>
+  <text x="661" y="651" fill="#264664" font-size="15" font-weight="700" text-anchor="start">attention</text>
+  <text x="661" y="670" fill="#3e556e" font-size="13" font-weight="400" text-anchor="start">K/V cached</text>
+  <text x="661" y="686" fill="#3e556e" font-size="13" font-weight="400" text-anchor="start">per prompt</text>
+  </g>
+  <g data-card="true" aria-label="Feed- · forward · Wan RFC 08">
+  <rect x="802" y="597" width="116" height="119" rx="8" fill="#f5f8fb" stroke="#c2cfdd"/>
+  <text x="909" y="613" fill="#3e556e" font-size="12" font-weight="400" text-anchor="end" data-row-tag="Wan RFC 08">Wan RFC 08</text>
+  <text x="812" y="632" fill="#264664" font-size="15" font-weight="700" text-anchor="start">Feed-</text>
+  <text x="812" y="651" fill="#264664" font-size="15" font-weight="700" text-anchor="start">forward</text>
+  </g>
+  <path d="M278 833 L300 833" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M682 833 L660 833" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M480 881 L480 902" fill="none" stroke="#527598" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <g data-card="true" aria-label="Rollout · Native Self-Forcing sampler · (row 12); vLLM-Omni binding · in P1 (row 30) · row 12">
+  <rect x="42" y="784" width="236" height="97" rx="8" fill="#e7f1fc" stroke="#8db4d9"/>
+  <text x="269" y="800" fill="#3e556e" font-size="12" font-weight="400" text-anchor="end" data-row-tag="row 12">row 12</text>
+  <text x="52" y="819" fill="#163f68" font-size="15" font-weight="700" text-anchor="start">Rollout</text>
+  <text x="52" y="838" fill="#3e556e" font-size="13" font-weight="400" text-anchor="start">Native Self-Forcing sampler</text>
+  <text x="52" y="854" fill="#3e556e" font-size="13" font-weight="400" text-anchor="start">(row 12); vLLM-Omni binding</text>
+  <text x="52" y="870" fill="#3e556e" font-size="13" font-weight="400" text-anchor="start">in P1 (row 30)</text>
+  </g>
+  <g data-card="true" aria-label="Shared RL-Kernel operators · and chunk cache · rows 04 to 09">
+  <rect x="300" y="784" width="360" height="97" rx="8" fill="#f5f8fb" stroke="#c2cfdd"/>
+  <text x="651" y="800" fill="#3e556e" font-size="12" font-weight="400" text-anchor="end" data-row-tag="rows 04 to 09">rows 04 to 09</text>
+  <text x="310" y="819" fill="#264664" font-size="15" font-weight="700" text-anchor="start">Shared RL-Kernel operators</text>
+  <text x="310" y="838" fill="#264664" font-size="15" font-weight="700" text-anchor="start">and chunk cache</text>
+  </g>
+  <g data-card="true" aria-label="Training · Rebuild the history without · gradients, then train · one chunk · row 11">
+  <rect x="682" y="784" width="236" height="97" rx="8" fill="#e8f6f1" stroke="#83bbac"/>
+  <text x="909" y="800" fill="#3e556e" font-size="12" font-weight="400" text-anchor="end" data-row-tag="row 11">row 11</text>
+  <text x="692" y="819" fill="#17564e" font-size="15" font-weight="700" text-anchor="start">Training</text>
+  <text x="692" y="838" fill="#3e556e" font-size="13" font-weight="400" text-anchor="start">Rebuild the history without</text>
+  <text x="692" y="854" fill="#3e556e" font-size="13" font-weight="400" text-anchor="start">gradients, then train</text>
+  <text x="692" y="870" fill="#3e556e" font-size="13" font-weight="400" text-anchor="start">one chunk</text>
+  </g>
+  <g data-card="true" aria-label="Stream record and replay · Velocity, cached K/V and defined · log-probabilities compared bit for bit · rows 02, 10">
+  <rect x="300" y="902" width="360" height="91" rx="8" fill="#f5f8fb" stroke="#c2cfdd"/>
+  <text x="651" y="918" fill="#3e556e" font-size="12" font-weight="400" text-anchor="end" data-row-tag="rows 02, 10">rows 02, 10</text>
+  <text x="310" y="937" fill="#264664" font-size="15" font-weight="700" text-anchor="start">Stream record and replay</text>
+  <text x="310" y="956" fill="#3e556e" font-size="13" font-weight="400" text-anchor="start">Velocity, cached K/V and defined</text>
+  <text x="310" y="972" fill="#3e556e" font-size="13" font-weight="400" text-anchor="start">log-probabilities compared bit for bit</text>
+  </g>
+  <rect x="24" y="1018" width="912" height="65" rx="9" fill="#f8fafd" stroke="#8494a4" stroke-dasharray="5 4"/>
+  <text x="42" y="1043" fill="#143153" font-size="13" font-weight="400" text-anchor="start">P1: sliding window, sessions, prompt switch, whole-clip training, parallel layouts (rows 17 to 21)</text>
+  <text x="42" y="1064" fill="#143153" font-size="13" font-weight="400" text-anchor="start">Engine binding and recipe (rows 30, 31) · more models (rows 22 to 25) · ROCm track (rows 26 to 29)</text>
+  <text x="26" y="1109" fill="#3e556e" font-size="12" font-weight="400" text-anchor="start">Out of scope: distillation, prompt planners, video VAE, UMT5 text encoder, quantized checkpoints</text>
+</svg>
