@@ -174,6 +174,7 @@ The long schedule uses tied weights at the first reported length.
 | File | Grid | Device types | TP×CP | Cases | First length | Integration |
 | --- | --- | --- | --- | ---: | ---: | --- |
 | `nemotron3-cp-invariance-cp2-rebuilt.json` | 1×2 | H200 | 1×2 | 6 | 512 | `4990b9e4` |
+| `nemotron3-cp-invariance-cp4-local.json` | 1×4 | H200 | 1×2, 1×4, 2×2 | 18 | 512 | `4990b9e4` |
 | `nemotron3-cp-invariance-cross-node.json` | 2×1 | H100 NVL + H200 | 1×2 | 13 | 4,096 | `d35880d5` |
 | `nemotron3-cp-invariance-local-cp2.json` | 1×2 | H100 NVL | 1×2 | 6 | 512 | `d35880d5` |
 
