@@ -26,7 +26,7 @@ rows around it.
 | Backend | Deterministic | Notes |
 |---|---|---|
 | CUDA (`DetGemmOp`) | yes | Hand-written kernel. First milestone is a naive FP32 implementation (correctness first); a tensor-core (`mma.sync`) pass matching `prefix_shared_attention.cu` follows. NVIDIA SM80+. |
-| Triton (`TritonDetGemmOp`) | yes | Autotune disabled, BLOCK pinned, no split-K. Portable / ROCm fallback and cross-backend reference. |
+| Triton (`TritonDetGemmOp`) | yes | Autotune/split-K disabled. CUDA fuses canonical leaf groups; SM12x uses an FP32 IEEE dot leaf, other CUDA keeps the established schedule. ROCm keeps the swept gfx942 leaf table. |
 | Ascend (`DetGemmAscendOp`) | yes | Ascend C (CANN) forward + backward. Mirrors the CUDA kernel's mid-split K tree: 32-element FP32 leaves rounded to BF16, merged with BF16 adds in fixed ascending leaf order; every output row-tile is reduced end-to-end by one AI-core block with a `MAX_BLOCKS`-capped strided launch, so no split-K merge exists. |
 | PyTorch (`NativeGemmOp`) | **no** | Plain `torch.matmul`. Reference & benchmark target ONLY — cuBLAS is not batch-invariant. Excluded from registry dispatch. |
 
@@ -66,7 +66,7 @@ the CUDA tree-depth budget.
 ## Usage
 
 ```python
-from rl_engine.kernels.registry import kernel_registry
+from rl_engine.runtime.registry import kernel_registry
 gemm = kernel_registry.get_op("det_gemm")     # CUDA if built, else Triton
 c = gemm(a, b)                                 # a:[M,K] bf16, b:[K,N] bf16
 ```
@@ -78,7 +78,52 @@ Out: tensor-parallel GEMM (WS2), FP8, ROCm-native kernel (Triton covers ROCm).
 
 ## Performance
 
-`det_gemm` trades speed for determinism. The naive CUDA kernel is slow by
-design; see `benchmarks/benchmark_det_gemm.py`. Overhead is reported vs cuBLAS
+`det_gemm` trades speed for determinism. The native CUDA kernel is slow by
+design on paths without the SM90 TMA schedule; see
+`benchmarks/operators/gemm/benchmark_det_gemm.py`. Overhead is reported vs cuBLAS
 with TF32 disabled (the fair, same-FP32-path baseline), not as a speedup. A
 slower deterministic baseline is the accepted first milestone (#146).
+
+### Fused canonical-leaf groups (CUDA)
+
+The baseline Triton tree materializes every leaf and every internal node of the
+K-reduction tree. The CUDA fused schedule evaluates `GROUP` consecutive
+canonical leaves and their shared subtree in one program, so only the subtree
+root reaches global memory; the remaining tree uses the existing reduction
+kernels. The arithmetic is unchanged: FP32 leaves in ascending K order, one
+BF16 rounding per leaf, and BF16 tree nodes added in FP32 and rounded once.
+
+The schedule is selected automatically when all of these hold:
+
+- CUDA, BF16 inputs, contiguous operands, no caller `out` buffer, no transposed
+  output, and no `preserve_a_strides` view;
+- the canonical K tree has a power-of-two leaf count of at least 8;
+- on SM12x, where the FP32 `tl.dot` leaf has been checked bit-for-bit against
+  the scalar leaf. Other CUDA architectures keep the established schedule
+  until their dot lowering is validated; forcing `fused_dot=True` there raises
+  a `RuntimeError` instead of running an unvalidated leaf.
+
+Validated on one RTX 6000D (85 GB, SM120), torch 2.11.0+cu128 / Triton 3.6.0,
+median of 5 iterations after 3 warmups:
+
+| shape | M | K | N | legacy Triton | fused Triton | speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| qkv | 16 | 2048 | 4096 | 0.136 ms | 0.095 ms | 1.4x |
+| gate/up | 700 | 2048 | 12288 | 4.229 ms | 1.395 ms | 3.0x |
+| lm_head | 16 | 2048 | 151936 | 4.636 ms | 0.915 ms | 5.1x |
+| lm_head | 700 | 2048 | 151936 | 179.9 ms | 21.2 ms | 8.5x |
+| qkv | 4096 | 4096 | 12288 | 51.5 ms | 16.6 ms | 3.1x |
+| o_proj | 4096 | 4096 | 4096 | 14.4 ms | 5.1 ms | 2.8x |
+| mlp_up | 4096 | 4096 | 14336 | 62.6 ms | 19.5 ms | 3.2x |
+| lm_head | 4096 | 4096 | 32000 | 221.1 ms | 49.6 ms | 4.5x |
+| lm_head | 1024 | 4096 | 151936 | 934.4 ms | 68.9 ms | 13.6x |
+| mlp_dn | 4096 | 12288 | 4096 | 72.0 ms | 20.8 ms | 3.5x |
+| mlp_dn | 4096 | 14336 | 4096 | 74.7 ms | 21.1 ms | 3.6x |
+
+The fused path also reduces the temporary footprint from
+`node_count(K) * M * N` BF16 elements to the subtree-root tree
+(`node_count(n_leaves / GROUP) * M * N`) and chunks the row dimension at the
+same workspace cap as the baseline. `python -m pytest
+tests/ops/gemm/test_det_gemm.py -q -k triton` checks the fused and legacy
+schedules against the sequential FP32/BF16 oracle bit-for-bit, including
+backward and chunked shapes.
