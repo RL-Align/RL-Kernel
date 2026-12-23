@@ -198,6 +198,14 @@ def apply_initial_noise(
     return noised(video, draws[0]), noised(audio, draws[1])
 
 
+def apply_denoise_mask(state: StreamState, denoised: torch.Tensor) -> torch.Tensor:
+    """Blend a guided clean prediction with the clean latent, as ``post_process_latent`` does."""
+    _require_like(denoised, state.latent, "denoised")
+    mask = state.denoise_mask
+    blended = denoised * mask + state.clean_latent.float() * (1 - mask)
+    return blended.to(state.latent.dtype)
+
+
 def euler_step(
     state: StreamState, denoised: torch.Tensor, sigmas: torch.Tensor, step_index: int
 ) -> StreamState:
@@ -214,14 +222,12 @@ def euler_step(
         0 <= step_index < sigmas.numel() - 1,
         f"step_index must be in [0, {sigmas.numel() - 1}), got {step_index}",
     )
-    _require_like(denoised, state.latent, "denoised")
+    blended = apply_denoise_mask(state, denoised)
     sigma = sigmas[step_index]
     dt = sigmas[step_index + 1] - sigma
     _require(sigma.item() != 0, f"sigma[{step_index}] is zero, so velocity is undefined")
 
     sample = state.latent
-    mask = state.denoise_mask
-    blended = (denoised * mask + state.clean_latent.float() * (1 - mask)).to(sample.dtype)
     # The reference rounds the velocity to the latent dtype before the FP32 update.
     velocity = ((sample.float() - blended.float()) / sigma.item()).to(sample.dtype)
     latent = (sample.float() + velocity.float() * dt).to(sample.dtype)
