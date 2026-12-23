@@ -31,9 +31,7 @@ stock recipe on both GPU types.
 Why share the whole model? On H100, the two FlashAttention 3 calls could return identical outputs
 for identical inputs while the final video velocities still differed by 3.5–3.6%.
 
-<video id="explainer-video" controls preload="metadata" playsinline width="100%" poster="../assets/blog/h3-zero-mismatch/h3-explainer-poster.jpg" src="../assets/blog/h3-zero-mismatch/h3-explainer.mp4">
-  <a href="../assets/blog/h3-zero-mismatch/h3-explainer.mp4"><img src="../assets/blog/h3-zero-mismatch/h3-explainer-poster.jpg" alt="Video (MP4)"></a>
-</video>
+[![Explainer video: the mismatch, the fix and its cost](../assets/blog/h3-zero-mismatch/h3-explainer-poster.jpg)](../assets/blog/h3-zero-mismatch/h3-explainer.mp4)
 
 *Video: A narrated walkthrough of the mismatch, how we fixed it, and what it cost on H100 and B200. ([MP4](../assets/blog/h3-zero-mismatch/h3-explainer.mp4))*
 
@@ -599,9 +597,7 @@ validation prompts we wrote ourselves, from the two bypass setups at a 1e-5 clip
 
 *Figure 10: One frame per clip, with the clip's reward in the corner. Each row is one prompt with the same validation noise. The first column shows RL-Kernel before training.*
 
-<video id="samples-video" controls preload="metadata" playsinline width="100%" poster="../assets/blog/h3-zero-mismatch/h3-samples-poster.jpg" src="../assets/blog/h3-zero-mismatch/h3-samples.mp4">
-  <a href="../assets/blog/h3-zero-mismatch/h3-samples.mp4"><img src="../assets/blog/h3-zero-mismatch/h3-samples-poster.jpg" alt="Samples (MP4)"></a>
-</video>
+[![Video of the validation samples, with sound](../assets/blog/h3-zero-mismatch/h3-samples-poster.jpg)](../assets/blog/h3-zero-mismatch/h3-samples.mp4)
 
 *Samples: The same four prompts at seed 43, with sound. Each prompt plays before training, then after 100 steps with stock bypass, then with RL-Kernel bypass. ([MP4](../assets/blog/h3-zero-mismatch/h3-samples.mp4))*
 
