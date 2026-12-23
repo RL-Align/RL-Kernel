@@ -319,9 +319,9 @@ def _starting_states(
     # At noise scale 1, the one-stage value, the latent before the noise has no effect.
     clean = [inputs[f"{stream}.clean_latent"] for stream in STREAM_NAMES]
     masks = [inputs[f"{stream}.denoise_mask"] for stream in STREAM_NAMES]
-    video, audio = (StreamState(x, x, mask) for x, mask in zip(clean, masks))
+    video, audio = (StreamState(x, x, mask) for x, mask in zip(clean, masks, strict=True))
     noise = tuple(NoiseDraw(s, inputs[f"{s}.initial_noise"]) for s in STREAM_NAMES)
-    states = dict(zip(STREAM_NAMES, apply_initial_noise(video, audio, noise)))
+    states = dict(zip(STREAM_NAMES, apply_initial_noise(video, audio, noise), strict=True))
     for stream, state in states.items():
         record = manifest.input("initial_latent", stream)
         path = f"manifest.inputs[{manifest.inputs.index(record)}]"

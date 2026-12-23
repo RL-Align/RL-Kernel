@@ -154,7 +154,7 @@ def _starting_states(inputs):
         clean = inputs[f"{stream}.clean_latent"]
         states.append(StreamState(clean, clean, inputs[f"{stream}.denoise_mask"]))
     draws = tuple(NoiseDraw(stream, inputs[f"{stream}.initial_noise"]) for stream in STREAMS)
-    return dict(zip(STREAMS, apply_initial_noise(*states, draws)))
+    return dict(zip(STREAMS, apply_initial_noise(*states, draws), strict=True))
 
 
 def _case(
@@ -862,7 +862,7 @@ def test_input_file_must_hold_the_recorded_tensors(tmp_path):
 
     missing = {k: v for k, v in case.inputs.items() if k != key}
     saved_state = {**case.inputs, "steps[3].next_latent.video": case.inputs["video.clean_latent"]}
-    for stored, path, reason in [
+    for stored, reported, reason in [
         (missing, path, "is missing"),
         ({**case.inputs, key: [1.0]}, path, "is missing"),
         (saved_state, "steps[3].next_latent.video", "not an input"),
@@ -871,7 +871,7 @@ def test_input_file_must_hold_the_recorded_tensors(tmp_path):
         ({**case.inputs, key: pathlib.PurePosixPath("x")}, "inputs.pt", "cannot be read"),
     ]:
         torch.save(stored, file)
-        _read_fails(directory, path, reason)
+        _read_fails(directory, reported, reason)
 
 
 @pytest.mark.parametrize(
