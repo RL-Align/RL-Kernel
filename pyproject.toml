@@ -40,7 +40,7 @@ dsv4 = [
     "deep_gemm @ git+https://github.com/vllm-project/DeepGEMM.git@e21c821f39a2056d68067a466c64ddc942200106",
 ]
 drift-viewer = ["Pillow>=10", "PySide6>=6.6"]
-dev = ["pytest", "black", "isort", "ruff", "mypy", "pre-commit"]
+dev = ["pytest", "black", "isort", "ruff", "mypy", "pre-commit", "matplotlib"]
 
 [tool.setuptools.packages.find]
 where = ["."]
