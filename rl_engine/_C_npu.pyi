@@ -26,7 +26,17 @@ def deterministic_attention_ascend(
     v: torch.Tensor,
     causal: bool,
     scale: float,
-    key_padding_mask: torch.Tensor | None,
+    key_padding_mask: torch.Tensor | None = None,
+    outFp32: bool = False,
+) -> list[torch.Tensor]: ...
+def deterministic_attention_backward_ascend(
+    grad_out: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    causal: bool,
+    scale: float,
+    key_padding_mask: torch.Tensor | None = None,
 ) -> list[torch.Tensor]: ...
 def prefix_shared_attention_ascend(
     q: torch.Tensor,
@@ -90,14 +100,17 @@ def fused_linear_logp_ascend(
 def det_gemm_ascend_fwd(
     a: torch.Tensor,
     b: torch.Tensor,
+    bias: torch.Tensor | None = None,
 ) -> torch.Tensor: ...
 def det_gemm_ascend_fwd_rhs_transposed(
     a: torch.Tensor,
     bt: torch.Tensor,
+    bias: torch.Tensor | None = None,
 ) -> torch.Tensor: ...
 def det_gemm_ascend_fwd_fp32(
     a: torch.Tensor,
     b: torch.Tensor,
+    bias: torch.Tensor | None = None,
 ) -> torch.Tensor: ...
 def det_gemm_ascend_da(
     dc: torch.Tensor,
@@ -111,4 +124,9 @@ def det_gemm_ascend_db_transposed(
     a: torch.Tensor,
     dc: torch.Tensor,
 ) -> torch.Tensor: ...
-def det_gemm_rowwise_ascend_fwd_fp32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor: ...
+def det_gemm_rowwise_ascend_fwd_fp32(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    rhs_transposed: bool = False,
+) -> torch.Tensor: ...
