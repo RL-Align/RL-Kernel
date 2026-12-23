@@ -11,8 +11,8 @@ if torch.cuda.is_available():
     import triton
     import triton.language as tl
 
-    from benchmarks.operators.reduction.workload import torch_rows, triton_rows
     from rl_engine.backends.shared.triton.reduction import ordered
+    from rl_engine.validation.common.ordered_reduction import torch_rows, triton_rows
 
     @triton.jit
     def _fused_sum(x, out, SHAPE: tl.constexpr, AXIS: tl.constexpr, ORDER: tl.constexpr):
@@ -99,7 +99,7 @@ def test_row_conformance(order, check_row_results, operation, dtype, length):
     stride_two.fill_(1 if operation == "mul" else 0)
     samples = torch.randn((3, length), generator=torch.Generator().manual_seed(41))
     values = 1 + samples.clamp(-1, 1) / 128 if operation == "mul" else samples
-    stride_two[:, :length] = values.to(torch.bfloat16)
+    stride_two[:, :length] = values.to(dtype)
     if length == 513 and operation in ("sum", "add"):
         stride_two[1].zero_()
         stride_two[1, :513:256] = stride_two.new_tensor([1e8, -1e8, 1])
@@ -111,6 +111,38 @@ def test_row_conformance(order, check_row_results, operation, dtype, length):
         inference=lambda x, **kw: triton_rows(x[1:2].contiguous(), operation, **kw),
         reduction_ordering=order,
     )
+
+
+@pytest.mark.parametrize("num_warps", [1, 2, 4, 8])
+def test_warp_count_preserves_order(order, num_warps):
+    """Vary only the warp count for the same FP32 rows and reduction tree."""
+    x = torch.randn((3, 512), generator=torch.Generator().manual_seed(41)).to("cuda")
+    x[0].zero_()
+    x[0, :4] = x.new_tensor([1e8, 1, -1e8, 1])
+    expected = torch_rows(x, reduction_ordering=order)
+    actual = triton_rows(x, reduction_ordering=order, num_warps=num_warps)
+    assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+
+
+def test_nonfinite_rows(order):
+    """Compare NaN positions and preserve every bit of the other outputs."""
+    x = torch.tensor(
+        [
+            [torch.inf, -torch.inf, 1, 1],
+            [1, torch.nan, 2, 3],
+            [torch.inf, 1, 2, 3],
+            [-torch.inf, 1, 2, 3],
+            [-0.0, -0.0, -0.0, -0.0],
+            [1e8, 1, -1e8, 1],
+        ],
+        dtype=torch.float32,
+        device="cuda",
+    )
+    expected = torch_rows(x, reduction_ordering=order)
+    actual = triton_rows(x, reduction_ordering=order)
+    nan = torch.isnan(expected)
+    assert torch.equal(torch.isnan(actual), nan)
+    assert torch.equal(actual[~nan].view(torch.int32), expected[~nan].view(torch.int32))
 
 
 @pytest.mark.parametrize(
