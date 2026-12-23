@@ -62,21 +62,28 @@ def capture_reference(pipe, profile: CaptureProfile):
         inputs["prompt_attention_mask"] = record("prompt_attention_mask", result[1], "BS")
 
     prepare = pipe.prepare_latents
+    first_frame = None
 
     def initial(**kwargs):
+        nonlocal first_frame
         event("prepare_latents")
         state = kwargs["generator"].get_state()
         inputs["initial_rng_state"] = record("initial_rng_state", state, "N")
         latents = prepare(**kwargs)
+        # Keep a live view of the buffer the pipeline updates in place.
+        first_frame = latents[:, :, :1]
         inputs["initial_latents"] = record("initial_latents", latents, "BCTHW")
         inputs["sigmas"] = record("sigmas", pipe.scheduler.sigmas, "S")
         return latents
 
     select = pipe.dit.set_lora_mix_step
+    mix_keys = sorted((mix["dmd_key"], mix["opsd_key"]))
 
     def phase(step_index):
         event("set_lora_mix_step")
         result = select(step_index)
+        if sorted(pipe.dit.active_loras) != mix_keys:
+            raise ValueError("active LoRAs must match the DMD and OPSD mix keys")
         dmd = pipe.dit.lora_dict[mix["dmd_key"]]
         opsd = pipe.dit.lora_dict[mix["opsd_key"]]
         if dmd.use_lora == opsd.use_lora:
@@ -98,10 +105,11 @@ def capture_reference(pipe, profile: CaptureProfile):
         predictions.append(record("prediction", output, "BCTHW", len(predictions)))
 
     def update(result):
-        # The scheduler returns only the suffix. The pipeline writes it back in place.
-        fixed = capture.tensors["initial_latents"][:, :, :1]
-        full = torch.cat((fixed, result[0].detach().cpu()), dim=2)
         i = len(steps)
+        fixed = first_frame.detach().cpu()
+        if not torch.equal(fixed, capture.tensors["initial_latents"][:, :, :1]):
+            raise ValueError(f"changed first frame at step {i}")
+        full = torch.cat((fixed, result[0].detach().cpu()), dim=2)
         index, adapter = phases[i]
         latents = record("next_latents", full, "BCTHW", i)
         steps.append(TraceStep(index, adapter, profile_id, predictions[i], latents))
