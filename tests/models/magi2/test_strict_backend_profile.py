@@ -27,6 +27,9 @@ from rl_engine.models.magi2.strict_backend_profile import (
     CUDA_STRICT_PROFILE_ID,
     DETERMINISTIC_CUBLAS_WORKSPACE_CONFIG,
     MAGI2_CUDA_STRICT_PROFILE,
+    MAGI2_PREVIEW_REDUCED_3HEAD_SHAPE,
+    MAGI2_PREVIEW_REDUCED_6HEAD_SHAPE,
+    MAGI2_ROCM_STRICT_PROFILE,
     ROCM_STRICT_PROFILE_ID,
     Magi2ShapeRequest,
     Magi2Topology,
@@ -283,7 +286,7 @@ def test_unknown_topology_and_rank_order_mismatch_fail_closed() -> None:
 
 def test_unapproved_and_silent_fallbacks_fail_closed() -> None:
     req = (
-        OperatorRequest("det_gemm", "cuda.det_gemm.sm90", "bfloat16"),
+        OperatorRequest("det_gemm", "rlkernel.det_gemm.sm90.v1", "bfloat16"),
         OperatorRequest("mhc_sinkhorn", "cuda.magi2.mhc_sinkhorn", "bfloat16"),
     )
 
@@ -294,8 +297,8 @@ def test_unapproved_and_silent_fallbacks_fail_closed() -> None:
         overrides={
             "det_gemm": OperatorReadback(
                 operator="det_gemm",
-                requested_backend_id="cuda.det_gemm.sm90",
-                actual_backend_id="triton.det_gemm",
+                requested_backend_id="rlkernel.det_gemm.sm90.v1",
+                actual_backend_id="rlkernel.det_gemm.cublaslt_nosplitk.v1",
                 requested_dtype="bfloat16",
                 actual_dtype="bfloat16",
                 fallback_triggered=True,
@@ -319,8 +322,8 @@ def test_unapproved_and_silent_fallbacks_fail_closed() -> None:
         overrides={
             "det_gemm": OperatorReadback(
                 operator="det_gemm",
-                requested_backend_id="cuda.det_gemm.sm90",
-                actual_backend_id="triton.det_gemm",
+                requested_backend_id="rlkernel.det_gemm.sm90.v1",
+                actual_backend_id="rlkernel.det_gemm.cublaslt_nosplitk.v1",
                 requested_dtype="bfloat16",
                 actual_dtype="bfloat16",
                 fallback_triggered=False,
@@ -377,22 +380,28 @@ def test_explicitly_approved_fallback_is_allowed_only_when_declared() -> None:
     profile_with_fb = replace(
         MAGI2_CUDA_STRICT_PROFILE,
         allow_approved_fallbacks=True,
-        approved_fallbacks=(("det_gemm", "cuda.det_gemm.sm90", "triton.det_gemm"),),
+        approved_fallbacks=(
+            (
+                "det_gemm",
+                "rlkernel.det_gemm.sm90.v1",
+                "rlkernel.det_gemm.cublaslt_nosplitk.v1",
+            ),
+        ),
     )
-    req = (OperatorRequest("det_gemm", "cuda.det_gemm.sm90", "bfloat16"),)
+    req = (OperatorRequest("det_gemm", "rlkernel.det_gemm.sm90.v1", "bfloat16"),)
     approved_provider = StaticTestReadbackProvider(
         runtime=_cuda_runtime(),
         topology=Magi2Topology(1, 1, 1),
         overrides={
             "det_gemm": OperatorReadback(
                 operator="det_gemm",
-                requested_backend_id="cuda.det_gemm.sm90",
-                actual_backend_id="triton.det_gemm",
+                requested_backend_id="rlkernel.det_gemm.sm90.v1",
+                actual_backend_id="rlkernel.det_gemm.cublaslt_nosplitk.v1",
                 requested_dtype="bfloat16",
                 actual_dtype="bfloat16",
                 fallback_triggered=True,
                 fallback_approved=True,
-                fallback_reason="explicit_triton_det_gemm_qualification",
+                fallback_reason="explicit_cublaslt_nosplitk_qualification",
             )
         },
     )
@@ -402,7 +411,7 @@ def test_explicitly_approved_fallback_is_allowed_only_when_declared() -> None:
         requests=req,
         shape=_reduced_shape(),
     )
-    assert report.operators[0].actual_backend_id == "triton.det_gemm"
+    assert report.operators[0].actual_backend_id == "rlkernel.det_gemm.cublaslt_nosplitk.v1"
     assert report.operators[0].fallback_approved is True
 
     # Same profile STILL rejects fallback_approved=False or an undeclared fallback target.
@@ -412,8 +421,8 @@ def test_explicitly_approved_fallback_is_allowed_only_when_declared() -> None:
         overrides={
             "det_gemm": OperatorReadback(
                 operator="det_gemm",
-                requested_backend_id="cuda.det_gemm.sm90",
-                actual_backend_id="triton.det_gemm",
+                requested_backend_id="rlkernel.det_gemm.sm90.v1",
+                actual_backend_id="rlkernel.det_gemm.cublaslt_nosplitk.v1",
                 requested_dtype="bfloat16",
                 actual_dtype="bfloat16",
                 fallback_triggered=True,
@@ -529,7 +538,7 @@ def test_compare_traces_under_strict_profile_fails_before_comparison() -> None:
     bad_ops[0] = OperatorReadback(
         operator=bad_ops[0].operator,
         requested_backend_id=bad_ops[0].requested_backend_id,
-        actual_backend_id="triton.det_gemm",
+        actual_backend_id="rlkernel.det_gemm.cublaslt_nosplitk.v1",
         requested_dtype="bfloat16",
         actual_dtype="bfloat16",
         fallback_triggered=True,
@@ -739,36 +748,40 @@ def test_pre_compare_checks_revisions_shape_and_operator_backends() -> None:
         )
 
     # Two different approved backends for the same operator rejected before comparison.
-    triton_reqs = tuple(
+    alt_reqs = tuple(
         OperatorRequest(
             r.operator,
-            "triton.det_gemm" if r.operator == "det_gemm" else r.requested_backend_id,
+            (
+                "rlkernel.det_gemm.cublaslt_nosplitk.v1"
+                if r.operator == "det_gemm"
+                else r.requested_backend_id
+            ),
             r.requested_dtype,
         )
         for r in MAGI2_CUDA_STRICT_PROFILE.default_requests()
     )
-    rep_triton = verify_strict_readback(
+    rep_alt = verify_strict_readback(
         MAGI2_CUDA_STRICT_PROFILE,
         provider=provider,
-        requests=triton_reqs,
+        requests=alt_reqs,
         shape=req_full,
     )
-    trace_triton = _build_trace(rep_triton, tensor_value=1.0)
+    trace_alt = _build_trace(rep_alt, tensor_value=1.0)
     with pytest.raises(StrictBackendProfileError, match="operator readback mismatch"):
         compare_traces_under_strict_profile(
             trace_a,
-            trace_triton,
+            trace_alt,
             profile=MAGI2_CUDA_STRICT_PROFILE,
         )
 
 
 def test_torch_runtime_readback_provider_surfaces_extra_operators() -> None:
-    req = (OperatorRequest("det_gemm", "cuda.det_gemm.sm90", "bfloat16"),)
+    req = (OperatorRequest("det_gemm", "rlkernel.det_gemm.sm90.v1", "bfloat16"),)
     obs = {
         "det_gemm": OperatorReadback(
             operator="det_gemm",
-            requested_backend_id="cuda.det_gemm.sm90",
-            actual_backend_id="cuda.det_gemm.sm90",
+            requested_backend_id="rlkernel.det_gemm.sm90.v1",
+            actual_backend_id="rlkernel.det_gemm.sm90.v1",
             requested_dtype="bfloat16",
             actual_dtype="bfloat16",
         ),
@@ -800,8 +813,200 @@ def test_torch_runtime_readback_provider_surfaces_extra_operators() -> None:
                 )
 
 
+def test_per_operator_fp32_dtypes_and_real_det_gemm_ids() -> None:
+    # Real CUDA and ROCm det_gemm_backend_id() values are accepted.
+    assert "rlkernel.det_gemm.sm90.v1" in MAGI2_CUDA_STRICT_PROFILE.approved_backends["det_gemm"]
+    assert (
+        "rlkernel.det_gemm.cublaslt_nosplitk.v1"
+        in MAGI2_CUDA_STRICT_PROFILE.approved_backends["det_gemm"]
+    )
+    assert (
+        "rlkernel.det_gemm.triton_mfma_rocm.v1"
+        in MAGI2_ROCM_STRICT_PROFILE.approved_backends["det_gemm"]
+    )
+    assert (
+        "rlkernel.det_gemm.triton_tree_rocm.v1"
+        in MAGI2_ROCM_STRICT_PROFILE.approved_backends["det_gemm"]
+    )
+    # Bogus legacy IDs are rejected.
+    provider = StaticTestReadbackProvider(runtime=_cuda_runtime(), topology=Magi2Topology(1, 1, 1))
+    with pytest.raises(StrictBackendProfileError, match="not in approved backends"):
+        verify_strict_readback(
+            MAGI2_CUDA_STRICT_PROFILE,
+            provider=provider,
+            requests=(OperatorRequest("det_gemm", "cuda.det_gemm.sm90", "bfloat16"),),
+            shape=_reduced_shape(),
+        )
+
+    # FP32 SwiGLU7 (rows 10 & 15) and BF16-input/FP32-compute readbacks are accepted.
+    fp32_reqs = (
+        OperatorRequest(
+            "modal_dense_swiglu7",
+            "cuda.magi2.modal_dense_swiglu7",
+            requested_dtype="float32",
+            input_dtype="bfloat16",
+            compute_dtype="float32",
+        ),
+        OperatorRequest(
+            "routed_expert_swiglu7",
+            "cuda.magi2.routed_expert_swiglu7",
+            requested_dtype="float32",
+            input_dtype="bfloat16",
+            compute_dtype="float32",
+        ),
+        OperatorRequest(
+            "det_gemm",
+            "rlkernel.det_gemm.sm90.v1",
+            requested_dtype="bfloat16",
+        ),
+    )
+    rep = verify_strict_readback(
+        MAGI2_CUDA_STRICT_PROFILE,
+        provider=provider,
+        requests=fp32_reqs,
+        shape=_reduced_shape(),
+    )
+    restored = StrictReadbackReport.from_dict(rep.to_dict())
+    assert restored == rep
+    assert verify_readback_report(MAGI2_CUDA_STRICT_PROFILE, restored) == rep
+
+    # FP32 is still rejected on BF16-only operators (e.g., det_gemm, varlen_sink_attention).
+    with pytest.raises(StrictBackendProfileError, match="not in approved dtypes"):
+        verify_strict_readback(
+            MAGI2_CUDA_STRICT_PROFILE,
+            provider=provider,
+            requests=(OperatorRequest("det_gemm", "rlkernel.det_gemm.sm90.v1", "float32"),),
+            shape=_reduced_shape(),
+        )
+
+    # Per-layer fallback/readback records distinguish layer indices cleanly.
+    layer_reqs = (
+        OperatorRequest("mhc_sinkhorn", "cuda.magi2.mhc_sinkhorn", "bfloat16", layer=0),
+        OperatorRequest("mhc_sinkhorn", "cuda.magi2.mhc_sinkhorn", "bfloat16", layer=1),
+    )
+    layer_rep = verify_strict_readback(
+        MAGI2_CUDA_STRICT_PROFILE,
+        provider=provider,
+        requests=layer_reqs,
+        shape=_reduced_shape(),
+    )
+    assert [op.layer for op in layer_rep.operators] == [0, 1]
+    assert StrictReadbackReport.from_dict(layer_rep.to_dict()) == layer_rep
+
+
+def test_partial_trace_and_runtime_env_mismatch_rejected_before_compare() -> None:
+    provider = StaticTestReadbackProvider(runtime=_cuda_runtime(), topology=Magi2Topology(8, 8, 8))
+    # Single-operator trace must fail by default (full profile coverage required).
+    single_req = (OperatorRequest("det_gemm", "rlkernel.det_gemm.sm90.v1", "bfloat16"),)
+    single_rep = verify_strict_readback(
+        MAGI2_CUDA_STRICT_PROFILE,
+        provider=provider,
+        requests=single_req,
+        shape=_full_shape(),
+    )
+    single_trace = _build_trace(single_rep, tensor_value=1.0)
+    with pytest.raises(StrictBackendProfileError, match="missing runtime readback for profile"):
+        compare_traces_under_strict_profile(
+            single_trace,
+            single_trace,
+            profile=MAGI2_CUDA_STRICT_PROFILE,
+        )
+    # Allowed only when caller explicitly supplies expected_requests matching the subset.
+    res_sub = compare_traces_under_strict_profile(
+        single_trace,
+        single_trace,
+        profile=MAGI2_CUDA_STRICT_PROFILE,
+        expected_requests=single_req,
+    )
+    assert res_sub is not None and res_sub.matched is True
+
+    # Different GPU device_name, CUDA runtime_version, or torch_version fail by default.
+    rep_h100 = verify_strict_readback(
+        MAGI2_CUDA_STRICT_PROFILE,
+        provider=provider,
+        requests=MAGI2_CUDA_STRICT_PROFILE.default_requests(),
+        shape=_full_shape(),
+    )
+    trace_h100 = _build_trace(rep_h100, tensor_value=1.0)
+    for bad_rt, field_name in (
+        (_cuda_runtime(device_name="NVIDIA H20"), "device_name"),
+        (_cuda_runtime(runtime_version="13.0"), "runtime_version"),
+        (_cuda_runtime(torch_version="2.14.0+cu130"), "torch_version"),
+    ):
+        other_provider = StaticTestReadbackProvider(runtime=bad_rt, topology=Magi2Topology(8, 8, 8))
+        rep_other = verify_strict_readback(
+            MAGI2_CUDA_STRICT_PROFILE,
+            provider=other_provider,
+            requests=MAGI2_CUDA_STRICT_PROFILE.default_requests(),
+            shape=_full_shape(),
+        )
+        trace_other = _build_trace(rep_other, tensor_value=1.0)
+        with pytest.raises(StrictBackendProfileError, match=field_name):
+            compare_traces_under_strict_profile(
+                trace_h100,
+                trace_other,
+                profile=MAGI2_CUDA_STRICT_PROFILE,
+            )
+        # Opt-out passes strict pre-compare gate.
+        opt_out = compare_traces_under_strict_profile(
+            trace_h100,
+            trace_other,
+            profile=MAGI2_CUDA_STRICT_PROFILE,
+            require_same_runtime_env=False,
+        )
+        assert opt_out is not None and opt_out.matched is True
+
+
+def test_torch_provider_topology_guard_and_row22_reduced_head_shapes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Without a process group, world_size > 1 must fail closed.
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+    bad_provider = TorchRuntimeReadbackProvider(
+        topology=Magi2Topology(8, 8, 8),
+        operator_readbacks={},
+    )
+    with pytest.raises(StrictBackendProfileError, match="only world_size=1 is valid"):
+        bad_provider.read_topology()
+    ok_single = TorchRuntimeReadbackProvider(
+        topology=Magi2Topology(1, 1, 1),
+        operator_readbacks={},
+    )
+    assert ok_single.read_topology().world_size == 1
+
+    # With an initialized process group, mismatched world_size fails closed.
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
+    with pytest.raises(StrictBackendProfileError, match="!= torch.distributed world_size"):
+        bad_provider.read_topology()
+    matching_pg = TorchRuntimeReadbackProvider(
+        topology=Magi2Topology(2, 1, 2),
+        operator_readbacks={},
+    )
+    assert matching_pg.read_topology().triple == (2, 1, 2)
+
+    # Row 22 dummy-slot reduced shapes (3 heads @ EP2, 6 heads @ EP4) are approved.
+    provider = StaticTestReadbackProvider(runtime=_cuda_runtime(), topology=Magi2Topology(2, 1, 2))
+    rep3 = verify_strict_readback(
+        MAGI2_CUDA_STRICT_PROFILE,
+        provider=provider,
+        requests=MAGI2_CUDA_STRICT_PROFILE.default_requests(),
+        shape=_reduced_shape(moe_num_heads=3),
+    )
+    assert rep3.matched_shape_id == MAGI2_PREVIEW_REDUCED_3HEAD_SHAPE.shape_id
+    provider4 = StaticTestReadbackProvider(runtime=_cuda_runtime(), topology=Magi2Topology(4, 1, 4))
+    rep6 = verify_strict_readback(
+        MAGI2_CUDA_STRICT_PROFILE,
+        provider=provider4,
+        requests=MAGI2_CUDA_STRICT_PROFILE.default_requests(),
+        shape=_reduced_shape(moe_num_heads=6),
+    )
+    assert rep6.matched_shape_id == MAGI2_PREVIEW_REDUCED_6HEAD_SHAPE.shape_id
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm GPU")
 def test_torch_runtime_readback_provider_live_gpu() -> None:
+    """Verify live GPU determinism flags and topology guard (operator readbacks are synthetic)."""
     platform = "rocm" if getattr(torch.version, "hip", None) else "cuda"
     profile = get_strict_backend_profile(platform)
     reqs = profile.default_requests()

@@ -401,9 +401,40 @@ MAGI2_PREVIEW_REDUCED_SHAPE = Magi2ShapeSpec(
     dtype="bfloat16",
 )
 
+# Reduced shapes for RFC #1114 row 22 dummy-slot fixtures (3 heads @ EP2, 6 heads @ EP4).
+MAGI2_PREVIEW_REDUCED_3HEAD_SHAPE = Magi2ShapeSpec(
+    shape_id="magi2-preview-reduced-3head-bf16",
+    hidden_size=384,
+    num_streams=4,
+    num_attention_heads=6,
+    head_dim=64,
+    moe_num_heads=3,
+    moe_num_experts=16,
+    moe_top_k=6,
+    max_seq_len=4096,
+    max_batch_size=8,
+    dtype="bfloat16",
+)
+
+MAGI2_PREVIEW_REDUCED_6HEAD_SHAPE = Magi2ShapeSpec(
+    shape_id="magi2-preview-reduced-6head-bf16",
+    hidden_size=384,
+    num_streams=4,
+    num_attention_heads=6,
+    head_dim=64,
+    moe_num_heads=6,
+    moe_num_experts=16,
+    moe_top_k=6,
+    max_seq_len=4096,
+    max_batch_size=8,
+    dtype="bfloat16",
+)
+
 APPROVED_MAGI2_SHAPES: tuple[Magi2ShapeSpec, ...] = (
     MAGI2_PREVIEW_FULL_SHAPE,
     MAGI2_PREVIEW_REDUCED_SHAPE,
+    MAGI2_PREVIEW_REDUCED_3HEAD_SHAPE,
+    MAGI2_PREVIEW_REDUCED_6HEAD_SHAPE,
 )
 
 
@@ -414,11 +445,14 @@ APPROVED_MAGI2_SHAPES: tuple[Magi2ShapeSpec, ...] = (
 
 @dataclass(frozen=True)
 class OperatorRequest:
-    """Requested backend ID and dtype for one MAGI-2 operator."""
+    """Requested backend ID, dtype(s), and optional layer for one MAGI-2 operator."""
 
     operator: str
     requested_backend_id: str
     requested_dtype: str = "bfloat16"
+    input_dtype: str | None = None
+    compute_dtype: str | None = None
+    layer: int | None = None
 
     def __post_init__(self) -> None:
         _require_nonempty_str(self.operator, "operator_request.operator")
@@ -431,11 +465,22 @@ class OperatorRequest:
             "requested_dtype",
             normalize_dtype_name(self.requested_dtype),
         )
+        if self.input_dtype is not None:
+            object.__setattr__(self, "input_dtype", normalize_dtype_name(self.input_dtype))
+        if self.compute_dtype is not None:
+            object.__setattr__(self, "compute_dtype", normalize_dtype_name(self.compute_dtype))
+        if self.layer is not None:
+            _require_int(self.layer, f"operator_request[{self.operator}].layer", minimum=0)
+
+    @property
+    def key(self) -> tuple[str, int | None]:
+        """Return unique identity key ``(operator, layer)``."""
+        return (self.operator, self.layer)
 
 
 @dataclass(frozen=True)
 class OperatorReadback:
-    """Observed runtime execution readback for one MAGI-2 operator."""
+    """Observed runtime execution readback for one MAGI-2 operator (optionally per layer)."""
 
     operator: str
     requested_backend_id: str
@@ -445,6 +490,9 @@ class OperatorReadback:
     fallback_triggered: bool = False
     fallback_approved: bool = False
     fallback_reason: str | None = None
+    input_dtype: str | None = None
+    compute_dtype: str | None = None
+    layer: int | None = None
 
     def __post_init__(self) -> None:
         _require_nonempty_str(self.operator, "readback.operator")
@@ -462,9 +510,20 @@ class OperatorReadback:
             _require_nonempty_str(
                 self.fallback_reason, f"readback[{self.operator}].fallback_reason"
             )
+        if self.input_dtype is not None:
+            object.__setattr__(self, "input_dtype", normalize_dtype_name(self.input_dtype))
+        if self.compute_dtype is not None:
+            object.__setattr__(self, "compute_dtype", normalize_dtype_name(self.compute_dtype))
+        if self.layer is not None:
+            _require_int(self.layer, f"readback[{self.operator}].layer", minimum=0)
+
+    @property
+    def key(self) -> tuple[str, int | None]:
+        """Return unique identity key ``(operator, layer)``."""
+        return (self.operator, self.layer)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "operator": self.operator,
             "requested_backend_id": self.requested_backend_id,
             "actual_backend_id": self.actual_backend_id,
@@ -474,11 +533,18 @@ class OperatorReadback:
             "fallback_approved": self.fallback_approved,
             "fallback_reason": self.fallback_reason,
         }
+        if self.input_dtype is not None:
+            payload["input_dtype"] = self.input_dtype
+        if self.compute_dtype is not None:
+            payload["compute_dtype"] = self.compute_dtype
+        if self.layer is not None:
+            payload["layer"] = self.layer
+        return payload
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> OperatorReadback:
         _require(isinstance(data, Mapping), "operator readback must be a mapping")
-        expected = {
+        required = {
             "operator",
             "requested_backend_id",
             "actual_backend_id",
@@ -488,11 +554,16 @@ class OperatorReadback:
             "fallback_approved",
             "fallback_reason",
         }
-        missing = sorted(expected - set(data.keys()))
-        extra = sorted(set(data.keys()) - expected)
+        optional = {"input_dtype", "compute_dtype", "layer"}
+        missing = sorted(required - set(data.keys()))
+        extra = sorted(set(data.keys()) - (required | optional))
         _require(not missing, f"operator readback missing keys: {missing}")
         _require(not extra, f"operator readback has unexpected keys: {extra}")
-        return cls(**{k: data[k] for k in expected})
+        kwargs: dict[str, Any] = {k: data[k] for k in required}
+        for opt_key in optional:
+            if opt_key in data:
+                kwargs[opt_key] = data[opt_key]
+        return cls(**kwargs)
 
 
 @dataclass(frozen=True)
@@ -594,6 +665,7 @@ class StrictBackendProfile:
     code_revision: str = SANDAI_CODE_REVISION
     weights_revision: str = SANDAI_WEIGHTS_REVISION
     approved_dtypes: tuple[str, ...] = ("bfloat16",)
+    approved_operator_dtypes: Mapping[str, tuple[str, ...]] = MappingProxyType({})
     approved_backends: Mapping[str, tuple[str, ...]] = MappingProxyType({})
     approved_topologies: tuple[tuple[int, int, int], ...] = APPROVED_MAGI2_TOPOLOGIES
     approved_shapes: tuple[Magi2ShapeSpec, ...] = APPROVED_MAGI2_SHAPES
@@ -624,6 +696,20 @@ class StrictBackendProfile:
         )
         normalized_dtypes = tuple(normalize_dtype_name(d) for d in self.approved_dtypes)
         object.__setattr__(self, "approved_dtypes", normalized_dtypes)
+
+        _require(
+            isinstance(self.approved_operator_dtypes, Mapping),
+            "profile.approved_operator_dtypes must be a mapping",
+        )
+        frozen_op_dtypes: dict[str, tuple[str, ...]] = {}
+        for op_name, dtypes in self.approved_operator_dtypes.items():
+            op = _require_nonempty_str(op_name, "profile.approved_operator_dtypes key")
+            _require(
+                isinstance(dtypes, tuple) and bool(dtypes),
+                f"profile.approved_operator_dtypes[{op!r}] must be a non-empty tuple",
+            )
+            frozen_op_dtypes[op] = tuple(normalize_dtype_name(d) for d in dtypes)
+        object.__setattr__(self, "approved_operator_dtypes", MappingProxyType(frozen_op_dtypes))
 
         _require(
             isinstance(self.approved_backends, Mapping) and bool(self.approved_backends),
@@ -695,6 +781,10 @@ class StrictBackendProfile:
         ):
             _require_bool(getattr(self, flag), f"profile.{flag}")
 
+    def approved_dtypes_for(self, operator: str) -> tuple[str, ...]:
+        """Return approved dtypes for ``operator``, falling back to ``approved_dtypes``."""
+        return self.approved_operator_dtypes.get(operator, self.approved_dtypes)
+
     def match_shape(self, request: Magi2ShapeRequest) -> Magi2ShapeSpec | None:
         """Return the matching qualified :class:`Magi2ShapeSpec`, or ``None`` if unknown."""
         for spec in self.approved_shapes:
@@ -723,6 +813,9 @@ class StrictBackendProfile:
             "code_revision": self.code_revision,
             "weights_revision": self.weights_revision,
             "approved_dtypes": list(self.approved_dtypes),
+            "approved_operator_dtypes": {
+                k: list(v) for k, v in self.approved_operator_dtypes.items()
+            },
             "approved_backends": {k: list(v) for k, v in self.approved_backends.items()},
             "approved_topologies": [list(t) for t in self.approved_topologies],
             "approved_shapes": [s.to_dict() for s in self.approved_shapes],
@@ -739,9 +832,12 @@ class StrictBackendProfile:
         }
 
 
+# Canonical det_gemm IDs match rl_engine.ops.gemm.det_gemm.det_gemm_backend_id()
+# (and rl_engine/backends/rocm/gemm/mfma_gemm.py for MFMA).
+# The *.magi2.* IDs below are provisional placeholders to be confirmed by operator rows 10-16.
 CUDA_APPROVED_BACKENDS: Mapping[str, tuple[str, ...]] = MappingProxyType(
     {
-        "det_gemm": ("cuda.det_gemm.sm90", "triton.det_gemm"),
+        "det_gemm": ("rlkernel.det_gemm.sm90.v1", "rlkernel.det_gemm.cublaslt_nosplitk.v1"),
         "modal_dense_swiglu7": ("cuda.magi2.modal_dense_swiglu7",),
         "mhc_sinkhorn": ("cuda.magi2.mhc_sinkhorn",),
         "attention_io_transforms": ("cuda.magi2.attention_io_transforms",),
@@ -754,7 +850,10 @@ CUDA_APPROVED_BACKENDS: Mapping[str, tuple[str, ...]] = MappingProxyType(
 
 ROCM_APPROVED_BACKENDS: Mapping[str, tuple[str, ...]] = MappingProxyType(
     {
-        "det_gemm": ("rocm.det_gemm.hipblaslt", "triton.det_gemm"),
+        "det_gemm": (
+            "rlkernel.det_gemm.triton_mfma_rocm.v1",
+            "rlkernel.det_gemm.triton_tree_rocm.v1",
+        ),
         "modal_dense_swiglu7": ("rocm.magi2.modal_dense_swiglu7",),
         "mhc_sinkhorn": ("rocm.magi2.mhc_sinkhorn",),
         "attention_io_transforms": ("rocm.magi2.attention_io_transforms",),
@@ -765,10 +864,26 @@ ROCM_APPROVED_BACKENDS: Mapping[str, tuple[str, ...]] = MappingProxyType(
     }
 )
 
+# Per-operator approved dtypes: RFC #1114 §2 requires FP32 compute for SwiGLU7,
+# mHC pre/post adapters & Sinkhorn, attention I/O transforms, router, and slot accumulation.
+MAGI2_APPROVED_OPERATOR_DTYPES: Mapping[str, tuple[str, ...]] = MappingProxyType(
+    {
+        "det_gemm": ("bfloat16",),
+        "modal_dense_swiglu7": ("bfloat16", "float32"),
+        "mhc_sinkhorn": ("bfloat16", "float32"),
+        "attention_io_transforms": ("bfloat16", "float32"),
+        "varlen_sink_attention": ("bfloat16",),
+        "mh_moe_router": ("bfloat16", "float32"),
+        "routed_expert_swiglu7": ("bfloat16", "float32"),
+        "slot_accumulation": ("bfloat16", "float32"),
+    }
+)
+
 MAGI2_CUDA_STRICT_PROFILE = StrictBackendProfile(
     profile_id=CUDA_STRICT_PROFILE_ID,
     platform="cuda",
     approved_dtypes=("bfloat16",),
+    approved_operator_dtypes=MAGI2_APPROVED_OPERATOR_DTYPES,
     approved_backends=CUDA_APPROVED_BACKENDS,
     approved_topologies=APPROVED_MAGI2_TOPOLOGIES,
     approved_shapes=APPROVED_MAGI2_SHAPES,
@@ -780,6 +895,7 @@ MAGI2_ROCM_STRICT_PROFILE = StrictBackendProfile(
     profile_id=ROCM_STRICT_PROFILE_ID,
     platform="rocm",
     approved_dtypes=("bfloat16",),
+    approved_operator_dtypes=MAGI2_APPROVED_OPERATOR_DTYPES,
     approved_backends=ROCM_APPROVED_BACKENDS,
     approved_topologies=APPROVED_MAGI2_TOPOLOGIES,
     approved_shapes=APPROVED_MAGI2_SHAPES,
@@ -877,6 +993,9 @@ class StaticTestReadbackProvider:
                         fallback_triggered=False,
                         fallback_approved=False,
                         fallback_reason=None,
+                        input_dtype=req.input_dtype,
+                        compute_dtype=req.compute_dtype,
+                        layer=req.layer,
                     )
                 )
         results.extend(self._extra_readbacks)
@@ -936,6 +1055,20 @@ class TorchRuntimeReadbackProvider:
         )
 
     def read_topology(self) -> Magi2Topology:
+        dist = torch.distributed
+        if dist.is_available() and dist.is_initialized():
+            actual_ws = int(dist.get_world_size())
+            if self._topology.world_size != actual_ws:
+                raise StrictBackendProfileError(
+                    f"declared topology.world_size ({self._topology.world_size}) "
+                    f"!= torch.distributed world_size ({actual_ws})"
+                )
+        elif self._topology.world_size != 1:
+            raise StrictBackendProfileError(
+                f"declared topology.world_size ({self._topology.world_size}) requires an "
+                "initialized torch.distributed process group (only world_size=1 is valid "
+                "without a process group)"
+            )
         return self._topology
 
     def read_operator_readbacks(
@@ -1166,27 +1299,32 @@ def _check_operator_readbacks(
         violations.append("at least one OperatorRequest is required")
         return violations
 
-    req_by_op: dict[str, OperatorRequest] = {}
+    def _key_sort(k: tuple[str, int | None]) -> tuple[str, int]:
+        return (k[0], -1 if k[1] is None else k[1])
+
+    req_by_key: dict[tuple[str, int | None], OperatorRequest] = {}
     for req in requests:
-        if req.operator in req_by_op:
-            violations.append(f"duplicate OperatorRequest for operator {req.operator!r}")
-        req_by_op[req.operator] = req
+        if req.key in req_by_key:
+            violations.append(f"duplicate OperatorRequest for operator key {req.key!r}")
+        req_by_key[req.key] = req
 
-    rb_by_op: dict[str, OperatorReadback] = {}
+    rb_by_key: dict[tuple[str, int | None], OperatorReadback] = {}
     for rb in readbacks:
-        if rb.operator in rb_by_op:
-            violations.append(f"duplicate OperatorReadback for operator {rb.operator!r}")
-        rb_by_op[rb.operator] = rb
+        if rb.key in rb_by_key:
+            violations.append(f"duplicate OperatorReadback for operator key {rb.key!r}")
+        rb_by_key[rb.key] = rb
 
-    missing = sorted(set(req_by_op.keys()) - set(rb_by_op.keys()))
-    extra = sorted(set(rb_by_op.keys()) - set(req_by_op.keys()))
+    missing = sorted(set(req_by_key.keys()) - set(rb_by_key.keys()), key=_key_sort)
+    extra = sorted(set(rb_by_key.keys()) - set(req_by_key.keys()), key=_key_sort)
     if missing:
         violations.append(f"missing runtime readback for requested operator(s): {missing}")
     if extra:
         violations.append(f"unexpected runtime readback for unrequested operator(s): {extra}")
 
-    for op_name in sorted(req_by_op.keys()):
-        req = req_by_op[op_name]
+    for op_key in sorted(req_by_key.keys(), key=_key_sort):
+        req = req_by_key[op_key]
+        op_name = req.operator
+        label = op_name if req.layer is None else f"{op_name}[layer={req.layer}]"
         allowed_backends = profile.approved_backends.get(op_name)
         if allowed_backends is None:
             violations.append(
@@ -1194,51 +1332,82 @@ def _check_operator_readbacks(
             )
             continue
 
+        allowed_dtypes = profile.approved_dtypes_for(op_name)
         if req.requested_backend_id not in allowed_backends:
             violations.append(
-                f"operator {op_name!r}: requested backend {req.requested_backend_id!r} "
+                f"operator {label!r}: requested backend {req.requested_backend_id!r} "
                 f"is not in approved backends {allowed_backends}"
             )
-        if req.requested_dtype not in profile.approved_dtypes:
+        if req.requested_dtype not in allowed_dtypes:
             violations.append(
-                f"operator {op_name!r}: requested dtype {req.requested_dtype!r} "
-                f"is not in approved dtypes {profile.approved_dtypes}"
+                f"operator {label!r}: requested dtype {req.requested_dtype!r} "
+                f"is not in approved dtypes {allowed_dtypes}"
+            )
+        if req.input_dtype is not None and req.input_dtype not in allowed_dtypes:
+            violations.append(
+                f"operator {label!r}: input_dtype {req.input_dtype!r} "
+                f"is not in approved dtypes {allowed_dtypes}"
+            )
+        if req.compute_dtype is not None and req.compute_dtype not in allowed_dtypes:
+            violations.append(
+                f"operator {label!r}: compute_dtype {req.compute_dtype!r} "
+                f"is not in approved dtypes {allowed_dtypes}"
             )
 
-        rb = rb_by_op.get(op_name)
+        rb = rb_by_key.get(op_key)
         if rb is None:
             continue
 
         if rb.requested_backend_id != req.requested_backend_id:
             violations.append(
-                f"operator {op_name!r}: readback echoed requested backend "
+                f"operator {label!r}: readback echoed requested backend "
                 f"{rb.requested_backend_id!r}, expected {req.requested_backend_id!r}"
             )
         if rb.requested_dtype != req.requested_dtype:
             violations.append(
-                f"operator {op_name!r}: readback echoed requested dtype "
+                f"operator {label!r}: readback echoed requested dtype "
                 f"{rb.requested_dtype!r}, expected {req.requested_dtype!r}"
             )
-        if rb.actual_dtype not in profile.approved_dtypes:
+        if rb.actual_dtype not in allowed_dtypes:
             violations.append(
-                f"operator {op_name!r}: actual dtype {rb.actual_dtype!r} "
-                f"is not in approved dtypes {profile.approved_dtypes}"
+                f"operator {label!r}: actual dtype {rb.actual_dtype!r} "
+                f"is not in approved dtypes {allowed_dtypes}"
             )
         if rb.actual_dtype != req.requested_dtype:
             violations.append(
-                f"operator {op_name!r}: dtype drift requested={req.requested_dtype!r} "
+                f"operator {label!r}: dtype drift requested={req.requested_dtype!r} "
                 f"actual={rb.actual_dtype!r}"
+            )
+        if rb.input_dtype is not None and rb.input_dtype not in allowed_dtypes:
+            violations.append(
+                f"operator {label!r}: readback input_dtype {rb.input_dtype!r} "
+                f"is not in approved dtypes {allowed_dtypes}"
+            )
+        if rb.compute_dtype is not None and rb.compute_dtype not in allowed_dtypes:
+            violations.append(
+                f"operator {label!r}: readback compute_dtype {rb.compute_dtype!r} "
+                f"is not in approved dtypes {allowed_dtypes}"
+            )
+        if req.input_dtype is not None and rb.input_dtype != req.input_dtype:
+            violations.append(
+                f"operator {label!r}: input_dtype drift requested={req.input_dtype!r} "
+                f"actual={rb.input_dtype!r}"
+            )
+        if req.compute_dtype is not None and rb.compute_dtype != req.compute_dtype:
+            violations.append(
+                f"operator {label!r}: compute_dtype drift requested={req.compute_dtype!r} "
+                f"actual={rb.compute_dtype!r}"
             )
         if rb.actual_backend_id not in allowed_backends:
             violations.append(
-                f"operator {op_name!r}: actual backend {rb.actual_backend_id!r} "
+                f"operator {label!r}: actual backend {rb.actual_backend_id!r} "
                 f"is not in approved backends {allowed_backends}"
             )
 
         backend_changed = rb.actual_backend_id != req.requested_backend_id
         if backend_changed and not rb.fallback_triggered:
             violations.append(
-                f"operator {op_name!r}: silent backend switch detected "
+                f"operator {label!r}: silent backend switch detected "
                 f"(requested={req.requested_backend_id!r}, actual={rb.actual_backend_id!r}, "
                 "fallback_triggered=False)"
             )
@@ -1246,24 +1415,24 @@ def _check_operator_readbacks(
             fallback_tuple = (op_name, req.requested_backend_id, rb.actual_backend_id)
             if not backend_changed:
                 violations.append(
-                    f"operator {op_name!r}: fallback_triggered=True but requested and actual "
+                    f"operator {label!r}: fallback_triggered=True but requested and actual "
                     f"backend IDs are identical ({rb.actual_backend_id!r})"
                 )
             elif not profile.allow_approved_fallbacks:
                 violations.append(
-                    f"operator {op_name!r}: unapproved fallback from "
+                    f"operator {label!r}: unapproved fallback from "
                     f"{req.requested_backend_id!r} to {rb.actual_backend_id!r} "
                     f"(profile {profile.profile_id!r} forbids fallbacks)"
                 )
             elif fallback_tuple not in profile.approved_fallbacks or not rb.fallback_approved:
                 violations.append(
-                    f"operator {op_name!r}: unapproved fallback from "
+                    f"operator {label!r}: unapproved fallback from "
                     f"{req.requested_backend_id!r} to {rb.actual_backend_id!r} "
                     f"(fallback_approved={rb.fallback_approved}, reason={rb.fallback_reason!r})"
                 )
         elif rb.fallback_approved:
             violations.append(
-                f"operator {op_name!r}: fallback_approved=True while fallback_triggered=False"
+                f"operator {label!r}: fallback_approved=True while fallback_triggered=False"
             )
 
     return violations
@@ -1327,7 +1496,9 @@ def verify_strict_readback(
         )
 
     assert matched_shape is not None
-    ordered_ops = tuple(sorted(readbacks, key=lambda r: r.operator))
+    ordered_ops = tuple(
+        sorted(readbacks, key=lambda r: (r.operator, -1 if r.layer is None else r.layer))
+    )
     body = {
         "schema_version": PROFILE_SCHEMA_VERSION,
         "profile_id": profile.profile_id,
@@ -1372,15 +1543,16 @@ def verify_readback_report(
         raise StrictBackendProfileError(
             f"readback model_id {parsed.model_id!r} != expected {profile.model_id!r}"
         )
-    seen_ops: set[str] = set()
-    dup_ops: list[str] = []
+    seen_keys: set[tuple[str, int | None]] = set()
+    dup_keys: list[tuple[str, int | None]] = []
     for op in parsed.operators:
-        if op.operator in seen_ops:
-            dup_ops.append(op.operator)
-        seen_ops.add(op.operator)
-    if dup_ops:
+        if op.key in seen_keys:
+            dup_keys.append(op.key)
+        seen_keys.add(op.key)
+    if dup_keys:
         raise StrictBackendProfileError(
-            f"duplicate OperatorReadback for operator(s) in report: {sorted(set(dup_ops))}"
+            f"duplicate OperatorReadback for operator key(s) in report: "
+            f"{sorted(set(dup_keys), key=lambda k: (k[0], -1 if k[1] is None else k[1]))}"
         )
     requests = (
         tuple(expected_requests)
@@ -1390,32 +1562,29 @@ def verify_readback_report(
                 operator=op.operator,
                 requested_backend_id=op.requested_backend_id,
                 requested_dtype=op.requested_dtype,
+                input_dtype=op.input_dtype,
+                compute_dtype=op.compute_dtype,
+                layer=op.layer,
             )
             for op in parsed.operators
         )
     )
-    provider = StaticTestReadbackProvider(
-        runtime=parsed.runtime,
-        topology=parsed.topology,
-        overrides={op.operator: op for op in parsed.operators},
-        extra_readbacks=(
-            tuple(
-                op
-                for op in parsed.operators
-                if op.operator not in {req.operator for req in requests}
-            )
-            if expected_requests is not None
-            else ()
-        ),
-        omit_operators=(
-            tuple({req.operator for req in requests} - seen_ops)
-            if expected_requests is not None
-            else ()
-        ),
-    )
+
+    class _ReportProvider:
+        def read_runtime_environment(self) -> RuntimeDeterminismReadback:
+            return parsed.runtime
+
+        def read_topology(self) -> Magi2Topology:
+            return parsed.topology
+
+        def read_operator_readbacks(
+            self, _requests: Sequence[OperatorRequest]
+        ) -> tuple[OperatorReadback, ...]:
+            return parsed.operators
+
     return verify_strict_readback(
         profile,
-        provider=provider,
+        provider=_ReportProvider(),
         requests=requests,
         shape=parsed.shape_request,
         expected_topology=expected_topology,
@@ -1469,16 +1638,17 @@ def compare_traces_under_strict_profile(
     profile: StrictBackendProfile,
     expected_readback: StrictReadbackReport | None = None,
     actual_readback: StrictReadbackReport | None = None,
+    expected_requests: Sequence[OperatorRequest] | None = None,
     require_same_topology: bool = True,
     require_same_shape: bool = True,
+    require_same_runtime_env: bool = True,
     raise_on_mismatch: bool = False,
 ) -> MismatchReport | None:
     """Verify strict profile and runtime readbacks **before** comparing two evidence traces.
 
-    Any unknown shape, unknown topology, determinism drift, unapproved fallback,
-    cross-vendor mismatch, revision mismatch, operator/backend mismatch, or
-    missing/tampered readback raises :class:`StrictBackendProfileError` before
-    :func:`compare_traces` executes.
+    By default both traces must cover every operator declared in ``profile`` (or match
+    ``expected_requests`` exactly when supplied) and share the same device, runtime
+    version, PyTorch version, topology, shape, and actual backend/dtype mapping.
     """
     _require(isinstance(profile, StrictBackendProfile), "profile must be a StrictBackendProfile")
     _require(isinstance(expected, EvidenceTrace), "expected must be an EvidenceTrace")
@@ -1495,12 +1665,42 @@ def compare_traces_under_strict_profile(
         else _extract_manifest_readback(actual.manifest, label="actual")
     )
 
-    verified_exp = verify_readback_report(profile, exp_rb)
+    verified_exp = verify_readback_report(
+        profile,
+        exp_rb,
+        expected_requests=expected_requests,
+    )
     verified_act = verify_readback_report(
         profile,
         act_rb,
         expected_topology=verified_exp.topology if require_same_topology else None,
+        expected_requests=expected_requests,
     )
+
+    if expected_requests is None:
+        required_ops = set(profile.approved_backends.keys())
+        exp_op_names = {op.operator for op in verified_exp.operators}
+        act_op_names = {op.operator for op in verified_act.operators}
+        missing_exp = sorted(required_ops - exp_op_names)
+        missing_act = sorted(required_ops - act_op_names)
+        if missing_exp:
+            raise StrictBackendProfileError(
+                f"expected trace missing runtime readback for profile operator(s): {missing_exp}"
+            )
+        if missing_act:
+            raise StrictBackendProfileError(
+                f"actual trace missing runtime readback for profile operator(s): {missing_act}"
+            )
+
+    if require_same_runtime_env:
+        for attr in ("device_name", "runtime_version", "torch_version"):
+            exp_val = getattr(verified_exp.runtime, attr)
+            act_val = getattr(verified_act.runtime, attr)
+            if exp_val != act_val:
+                raise StrictBackendProfileError(
+                    f"runtime environment mismatch on {attr}: "
+                    f"expected {exp_val!r}, actual {act_val!r}"
+                )
 
     for label, manifest in (("expected", expected.manifest), ("actual", actual.manifest)):
         if manifest.profile != profile.profile_id:
@@ -1536,10 +1736,12 @@ def compare_traces_under_strict_profile(
         )
 
     exp_ops = {
-        op.operator: (op.actual_backend_id, op.actual_dtype) for op in verified_exp.operators
+        op.key: (op.actual_backend_id, op.actual_dtype, op.input_dtype, op.compute_dtype)
+        for op in verified_exp.operators
     }
     act_ops = {
-        op.operator: (op.actual_backend_id, op.actual_dtype) for op in verified_act.operators
+        op.key: (op.actual_backend_id, op.actual_dtype, op.input_dtype, op.compute_dtype)
+        for op in verified_act.operators
     }
     if exp_ops != act_ops:
         raise StrictBackendProfileError(
@@ -1572,9 +1774,12 @@ __all__ = [
     "CUDA_APPROVED_BACKENDS",
     "CUDA_STRICT_PROFILE_ID",
     "DETERMINISTIC_CUBLAS_WORKSPACE_CONFIG",
+    "MAGI2_APPROVED_OPERATOR_DTYPES",
     "MAGI2_CUDA_STRICT_PROFILE",
     "MAGI2_OPERATORS",
     "MAGI2_PREVIEW_FULL_SHAPE",
+    "MAGI2_PREVIEW_REDUCED_3HEAD_SHAPE",
+    "MAGI2_PREVIEW_REDUCED_6HEAD_SHAPE",
     "MAGI2_PREVIEW_REDUCED_SHAPE",
     "MAGI2_ROCM_STRICT_PROFILE",
     "PROFILE_SCHEMA_VERSION",
