@@ -22,7 +22,7 @@ STRICT_CUDA_PROBE_SCHEMA_VERSION = "kandinsky6-strict-cuda-probe-v1"
 FIRST_QUALIFIED_CUDA_SKU = "NVIDIA RTX 6000D"
 LITE_STRICT_CUDA_PROFILE_ID = "kandinsky6-lite-cuda-bf16-strict-rtx-6000d-v1"
 DEFAULT_ATTENTION_ROUTE = "native"
-DEFAULT_ATTENTION_KERNEL = "flash"
+DEFAULT_ATTENTION_KERNELS = ("flash", "mem_efficient")
 ATTENTION_KERNELS = ("flash", "mem_efficient", "math", "cudnn")
 DETERMINISTIC_CUBLAS_WORKSPACE_CONFIG = ":4096:8"
 DETERMINISTIC_CUBLAS_WORKSPACE_CONFIGS = (
@@ -42,12 +42,6 @@ _SDPA_BACKEND_BY_KERNEL = {
     "mem_efficient": SDPBackend.EFFICIENT_ATTENTION,
     "math": SDPBackend.MATH,
     "cudnn": SDPBackend.CUDNN_ATTENTION,
-}
-_DIFFUSERS_NATIVE_BACKEND_BY_KERNEL = {
-    "flash": "_native_flash",
-    "mem_efficient": "_native_efficient",
-    "math": "_native_math",
-    "cudnn": "_native_cudnn",
 }
 
 
@@ -83,6 +77,19 @@ def _normalize_attention_kernel(kernel: str) -> str:
     return normalized
 
 
+def _normalize_attention_kernels(kernels: tuple[str, ...]) -> tuple[str, ...]:
+    _require(
+        isinstance(kernels, tuple) and bool(kernels),
+        "attention_kernels must be a non-empty tuple",
+    )
+    normalized = tuple(_normalize_attention_kernel(kernel) for kernel in kernels)
+    _require(
+        len(set(normalized)) == len(normalized),
+        f"attention_kernels must not repeat entries: {kernels!r}",
+    )
+    return normalized
+
+
 @dataclass(frozen=True)
 class StrictCudaProfile:
     """Approved CUDA route, dtype and deterministic settings for one qualified SKU."""
@@ -95,7 +102,7 @@ class StrictCudaProfile:
     require_deterministic_algorithms: bool = True
     require_cudnn_deterministic: bool = True
     require_cudnn_benchmark_disabled: bool = True
-    attention_kernel: str = DEFAULT_ATTENTION_KERNEL
+    attention_kernels: tuple[str, ...] = DEFAULT_ATTENTION_KERNELS
 
     def __post_init__(self) -> None:
         _require_label(self.profile_id, "profile_id")
@@ -120,8 +127,8 @@ class StrictCudaProfile:
             )
         object.__setattr__(
             self,
-            "attention_kernel",
-            _normalize_attention_kernel(self.attention_kernel),
+            "attention_kernels",
+            _normalize_attention_kernels(self.attention_kernels),
         )
 
     def validate_attention_route(self, route: str) -> str:
@@ -132,13 +139,16 @@ class StrictCudaProfile:
         )
         return route
 
-    def validate_attention_kernel(self, kernel: str) -> str:
-        kernel_name = _normalize_attention_kernel(kernel)
+    def validate_attention_kernels(
+        self,
+        kernels: tuple[str, ...],
+    ) -> tuple[str, ...]:
+        kernel_names = _normalize_attention_kernels(kernels)
         _require(
-            kernel_name == self.attention_kernel,
-            f"attention_kernel {kernel_name!r} != approved {self.attention_kernel!r}",
+            kernel_names == self.attention_kernels,
+            f"attention_kernels {kernel_names!r} != approved {self.attention_kernels!r}",
         )
-        return kernel_name
+        return kernel_names
 
     def validate_dtype(self, dtype: str | torch.dtype) -> str:
         dtype_name = _normalize_dtype_name(dtype)
@@ -286,13 +296,10 @@ def validate_transformer_attention_route(
     route = _resolve_attention_route(profile, attention_route)
     backend = transformer_attention_backend(transformer)
     if backend is not None:
-        allowed = {route}
-        if route == DEFAULT_ATTENTION_ROUTE:
-            allowed.add(_DIFFUSERS_NATIVE_BACKEND_BY_KERNEL[profile.attention_kernel])
         _require(
-            backend in allowed,
+            backend == route,
             f"transformer attention backend {backend!r} disagrees with approved "
-            f"route {route!r} and kernel {profile.attention_kernel!r}",
+            f"route {route!r} and kernels {profile.attention_kernels!r}",
         )
     return route
 
@@ -339,7 +346,7 @@ def strict_cuda_environment(
         isinstance(profile, StrictCudaProfile),
         "profile must be a StrictCudaProfile",
     )
-    backend = _SDPA_BACKEND_BY_KERNEL[profile.attention_kernel]
+    backends = [_SDPA_BACKEND_BY_KERNEL[kernel] for kernel in profile.attention_kernels]
     previous = _read_settings()
     previous_matmul_precision = torch.get_float32_matmul_precision()
     try:
@@ -348,7 +355,7 @@ def strict_cuda_environment(
         torch.backends.cudnn.deterministic = True
         torch.backends.cudnn.benchmark = False
         torch.use_deterministic_algorithms(True, warn_only=False)
-        with sdpa_kernel([backend]):
+        with sdpa_kernel(backends):
             yield _read_settings()
     finally:
         torch.backends.cudnn.allow_tf32 = previous.tf32_cudnn_enabled
@@ -401,7 +408,7 @@ class StrictCudaRuntime:
     cuda_version: str | None
     python_version: str
     attention_route: str
-    attention_kernel: str
+    attention_kernels: tuple[str, ...]
     dtype: str
     cublas_workspace_config: str | None
     settings: StrictCudaSettings
@@ -418,7 +425,7 @@ class StrictCudaRuntime:
             "cuda_version": self.cuda_version,
             "python_version": self.python_version,
             "attention_route": self.attention_route,
-            "attention_kernel": self.attention_kernel,
+            "attention_kernels": list(self.attention_kernels),
             "dtype": self.dtype,
             "cublas_workspace_config": self.cublas_workspace_config,
             "settings": self.settings.to_dict(),
@@ -486,7 +493,7 @@ def strict_cuda_runtime_issues(
     except StrictCudaProfileError as exc:
         issues.append(str(exc))
     try:
-        profile.validate_attention_kernel(runtime.attention_kernel)
+        profile.validate_attention_kernels(runtime.attention_kernels)
     except StrictCudaProfileError as exc:
         issues.append(str(exc))
     try:
@@ -614,7 +621,7 @@ def collect_cuda_runtime(
         cuda_version=getattr(torch.version, "cuda", None),
         python_version=platform.python_version(),
         attention_route=route,
-        attention_kernel=profile.attention_kernel,
+        attention_kernels=profile.attention_kernels,
         dtype=dtype_name,
         cublas_workspace_config=os.environ.get("CUBLAS_WORKSPACE_CONFIG"),
         settings=_read_settings(),
@@ -669,7 +676,7 @@ def run_strict_cuda_probe(
             cuda_version=getattr(torch.version, "cuda", None),
             python_version=platform.python_version(),
             attention_route=route,
-            attention_kernel=profile.attention_kernel,
+            attention_kernels=profile.attention_kernels,
             dtype=dtype_name,
             cublas_workspace_config=os.environ.get("CUBLAS_WORKSPACE_CONFIG"),
             settings=settings,
