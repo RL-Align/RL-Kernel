@@ -195,9 +195,30 @@ class DeterministicCollective:
             )
         self.max_size_bytes = int(max_size_bytes)
 
-        is_cuda = torch.cuda.is_available()
         is_npu = _npu_available()
-        if is_cuda:
+        is_cuda = torch.cuda.is_available()
+        if is_npu:
+            self._backend = "npu"
+            normalized_device = torch.device("npu", torch.npu.current_device())
+            if device is not None:
+                normalized_device = (
+                    torch.device("npu", device) if isinstance(device, int) else torch.device(device)
+                )
+                if normalized_device.type != "npu":
+                    raise ValueError(
+                        f"deterministic collectives require an NPU device, got {device!r}"
+                    )
+                if normalized_device.index is None:
+                    normalized_device = torch.device("npu", torch.npu.current_device())
+                if normalized_device.index != torch.npu.current_device():
+                    raise ValueError(
+                        "the collective device must be the current NPU device; call "
+                        f"torch.npu.set_device({normalized_device.index}) first"
+                    )
+            self._load_npu_extension()
+            self.device = normalized_device
+            self._create_npu_state()
+        elif is_cuda:
             self._backend = "cuda"
             normalized_device = torch.device("cuda", torch.cuda.current_device())
             if device is not None:
@@ -220,27 +241,6 @@ class DeterministicCollective:
             self._load_cuda_extension()
             self.device = normalized_device
             self._create_cuda_state()
-        elif is_npu:
-            self._backend = "npu"
-            normalized_device = torch.device("npu", torch.npu.current_device())
-            if device is not None:
-                normalized_device = (
-                    torch.device("npu", device) if isinstance(device, int) else torch.device(device)
-                )
-                if normalized_device.type != "npu":
-                    raise ValueError(
-                        f"deterministic collectives require an NPU device, got {device!r}"
-                    )
-                if normalized_device.index is None:
-                    normalized_device = torch.device("npu", torch.npu.current_device())
-                if normalized_device.index != torch.npu.current_device():
-                    raise ValueError(
-                        "the collective device must be the current NPU device; call "
-                        f"torch.npu.set_device({normalized_device.index}) first"
-                    )
-            self._load_npu_extension()
-            self.device = normalized_device
-            self._create_npu_state()
         else:
             raise RuntimeError("deterministic collectives require CUDA or Ascend NPU devices")
 
@@ -353,6 +353,8 @@ class DeterministicCollective:
     def _create_npu_state(self) -> None:
         self._lock = threading.Lock()
         self._handle = 0
+        self._validated_signatures: set[tuple[Any, ...]] = set()
+        self._direct_staging_views: dict[tuple[tuple[int, ...], torch.dtype], torch.Tensor] = {}
         self._staging = torch.empty(
             self.max_size_bytes,
             dtype=torch.uint8,
@@ -492,7 +494,7 @@ class DeterministicCollective:
             else:
                 self._extension.deterministic_collective_stage(self._handle, input)
                 self._synchronize_ranks()
-                staged = self._staged_view(input)
+                staged = self._staged_view(input).view(input.shape)
                 shard = input.size(0)
                 slices = [out[index : index + shard] for index in range(0, out.size(0), shard)]
                 dist.all_gather(slices, staged, group=self.group)
@@ -768,7 +770,7 @@ def create_deterministic_collective(
 ) -> Any:
     """Create the deterministic collective for the active accelerator."""
 
-    if getattr(torch.version, "hip", None) is not None:
+    if not _npu_available() and getattr(torch.version, "hip", None) is not None:
         return RCCLDeterministicCollective(
             group=group,
             device=device,
@@ -800,17 +802,24 @@ def collective_for_group(
 
     rank = dist.get_rank(group=group)
     world_size = dist.get_world_size(group=group)
+    use_npu = _npu_available()
+    default_device_type = "npu" if use_npu else "cuda"
     if device is None:
-        device_index = torch.cuda.current_device()
+        device_index = torch.npu.current_device() if use_npu else torch.cuda.current_device()
     else:
         normalized_device = (
-            torch.device("cuda", device) if isinstance(device, int) else torch.device(device)
+            torch.device(default_device_type, device)
+            if isinstance(device, int)
+            else torch.device(device)
         )
-        device_index = (
-            torch.cuda.current_device()
-            if normalized_device.index is None
-            else normalized_device.index
-        )
+        if normalized_device.index is None:
+            device_index = (
+                torch.npu.current_device()
+                if normalized_device.type == "npu"
+                else torch.cuda.current_device()
+            )
+        else:
+            device_index = normalized_device.index
     key = (id(group), rank, world_size, device_index)
     cached = _COLLECTIVES.get(key)
     if cached is not None and cached.max_size_bytes >= min_size_bytes:
