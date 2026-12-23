@@ -28,6 +28,9 @@ python -c "import rl_engine._C as _C; assert hasattr(_C, 'fused_logp'); print(_C
 A CPU-only install (plain `pip install -e .` on a machine with no GPU) remains
 supported and runs on the pure-PyTorch backends.
 
+For a complete NVIDIA B200 environment, compilation, and GRPO smoke workflow,
+see [NVIDIA B200 Onboarding](b200-onboarding.md).
+
 ## Optional Backends
 
 The extras add optional dependencies on top of the compiled package, so they use
@@ -68,7 +71,7 @@ cd ..
 Verify the environment from the RL-Kernel checkout:
 
 ```bash
-python scripts/check_rocm_env.py
+python tools/env/check_rocm_env.py
 ```
 
 RL-Kernel uses external FlashAttention as the default ROCm attention path. To
@@ -82,7 +85,7 @@ export RL_KERNEL_ROCM_ATTN_BACKEND=sdpa
 
 ```bash
 pip install -e ".[dev]"
-pip install -r requirements-docs.txt
+pip install -r requirements/docs.txt
 ```
 
 ## Documentation Preview

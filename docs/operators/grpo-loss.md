@@ -22,7 +22,7 @@ Parallel](#tensor-and-data-parallel) below.
 
 ## Entry Point
 ```python
-from rl_engine.kernels.registry import kernel_registry
+from rl_engine.runtime.registry import kernel_registry
 
 grpo_loss = kernel_registry.get_op("grpo_loss")
 
@@ -50,17 +50,6 @@ Provide **exactly one** of:
 - `samples_per_prompt: int` — uniform groups (every prompt has the same number of samples).
 - `group_boundaries` — CSR-style offsets of length `num_groups + 1` (e.g. `[0, 8, 16, 24]`)
   for variable-sized groups.
-
-Both Native and Triton normalize rewards in FP32 after subtracting each group's
-first reward. They compute the mean of these differences, center them, and use
-their mean squared value as the population variance. The standard deviation is
-floored at `eps` (default `1e-6`). Removing the shared offset before reducing avoids
-rounding a large absolute mean: FP32 rewards `[100000000., 100000008.]` produce
-advantages `[-1., 1.]`. Constant groups, including seven identical FP32 rewards of
-`100.1`, produce exactly zero advantages.
-
-The Native path adds group-offset indexing and elementwise work proportional to
-the number of rewards; normalization remains FP32 and linear in batch size.
 
 ## Backends
 
@@ -93,7 +82,7 @@ Gradients flow into `policy_logits` only (`ref_logits` is frozen; `old_logps` is
 ## Tensor and Data Parallel
 
 `DistributedGRPOLossOp`
-(`rl_engine/kernels/ops/pytorch/loss/distributed_grpo_loss.py`)
+(`rl_engine/reference/loss/distributed_grpo_loss.py`)
 **Every TP × DP degree produces bit-identical loss, per-sequence totals, and
 gradients.** It is a reference backend on top of the deterministic
 [vocab-parallel logprob](batch-invariant-logp.md#tensor-parallel); the backends
@@ -160,10 +149,10 @@ numerical identity and travels in the contract fingerprint.
 Usage goes through the contract-aware entry point:
 
 ```python
-from rl_engine.kernels.registry import kernel_registry
+from rl_engine.runtime.registry import kernel_registry
 
 dispatched = kernel_registry.get_loss_op(contract)   # GRPOLossContract from
-result = dispatched.op.apply(                        # rl_engine.kernels.loss_contract
+result = dispatched.op.apply(                        # rl_engine.contracts.operators.loss
     policy_local_logits,   # [n, local_vocab] differentiable
     action_ids,            # [n]
     old_logps,             # [n]
@@ -199,17 +188,22 @@ reduction differences. `GRPOLossResult` exposes both, plus `advantages`,
 
 Bitwise here means *across parallel degrees on one PyTorch build and GPU model*. It
 rests on PyTorch's reduction kernels being deterministic for a fixed shape on a fixed
-device; cross-version and cross-architecture equality is neither tested nor claimed.
+device; cross-version and cross-architecture equality is neither tested nor claimed. That caveat
+is about the loss reductions; the group advantages are a separate, fixed-order case, and
+"Group advantages are bit-identical" below says what was checked for them.
 
 ## Accuracy
 
 Reference semantics (`NativeGRPOLossOp`):
 
 ```python
-# advantages: group-normalized rewards (population std, unbiased=False)
-grouped = rewards.float().view(-1, samples_per_prompt)
-grouped = grouped - grouped[:, :1]
-adv = (grouped - grouped.mean(1, keepdim=True)) / grouped.std(1, keepdim=True, unbiased=False).clamp_min(1e-6)
+# advantages: group-normalized rewards (population variance, floored at std_eps**2 and never
+# below float32's smallest normal; default std_eps=1e-6); the exact floating-point sequence (fixed-order sums, correctly rounded
+# sqrt and divide) is in "Group advantages are bit-identical" below
+grouped = rewards.view(-1, samples_per_prompt)
+centered = grouped - grouped.mean(1, keepdim=True)
+var = (centered * centered).mean(1, keepdim=True)
+adv = centered / torch.sqrt(torch.clamp(var, min=max(std_eps**2, torch.finfo(torch.float32).tiny)))
 adv = adv.reshape(-1)[:, None].expand_as(completion_mask).masked_fill(~completion_mask, 0.0)
 
 # ratio + kl from the ratio_kl op (mask-before-exp; see ratio-kl.md)
@@ -219,6 +213,33 @@ loss = masked_mean(policy, completion_mask) + beta * masked_mean(kl, completion_
 ```
 
 The Triton op matches the native reference (forward and backward) to `atol=1e-4`.
+
+### Group advantages are bit-identical
+
+`NativeGRPOLossOp`, `DistributedGRPOLossOp` and the Triton `_group_norm_kernel` produce the
+same advantage bits, not just values within a tolerance. For each group of `n` rewards `x`:
+
+1. `y = x - x[0]`: shift by the group's first reward. A constant group becomes exact zeros, and an
+   offset shared by the rewards drops out before any sum is rounded.
+2. `mean = tree_sum(y) / n`, then `c = y - mean`: centre before squaring.
+3. `var = tree_sum(c * c) / n`, `std = sqrt(max(var, eps**2, tiny))`, `advantage = c / std`, where
+   `tiny` is float32's smallest normal and keeps the floor positive when `eps**2` underflows.
+
+`tree_sum` adds lanes `(0 + 1), (2 + 3), ...`, then the pairs of those, up to the root, over a block
+zero-padded to a power of two, so the result does not depend on a library's reduction split or on
+the widest group in the batch. Division and square root are the correctly rounded IEEE
+operations (`div_rn`, `sqrt_rn`) and nothing is fused into an FMA (`enable_fp_fusion=False`).
+Every step is an elementwise IEEE operation in a fixed order, so other devices should give the
+same bits, but that has only been checked on arm64 CPU and x86 CPU (against an independent numpy
+float32 model) and on one GPU, an RTX 6000D (SM120), where the Triton kernel equals the reference.
+Other GPU architectures are not tested.
+The reference lives in `rl_engine/reference/loss/group_advantages.py`; the native and distributed
+ops both call it. Plain float32 `torch.sqrt` is not correctly rounded on x86 CPUs with MKL, so the
+reference takes the root in float64 and rounds once.
+
+`tests/ops/loss/test_group_advantages_bitwise.py` compares raw bits across group sizes, ragged
+groups, constant groups and shared offsets, and against an independent numpy float32 model; its
+Triton test needs CUDA and skips otherwise.
 
 For `DistributedGRPOLossOp`, the reference-equals-policy identity is exact rather
 than approximate: with `ref_logits is policy_logits` and `old_logps == logp_policy`
@@ -232,8 +253,8 @@ reward normalization and the clipped-surrogate reduction operate on `[B, T]` ten
 negligible.
 
 ```bash
-python benchmarks/benchmark_grpo_loss.py
-python benchmarks/benchmark_grpo_loss.py --configs "4,8,256,32768;4,8,256,131072"
+python benchmarks/operators/loss/benchmark_grpo_loss.py
+python benchmarks/operators/loss/benchmark_grpo_loss.py --configs "4,8,256,32768;4,8,256,131072"
 ```
 
 Indicative results (RTX PRO 6000, SM120, fp16, B=32, T=256; native PyTorch vs Triton):
@@ -251,18 +272,19 @@ online — the forward peak is independent of `V`.
 ## Tests
 
 ```bash
-python -m pytest tests/test_grpo_loss.py -v            # single-GPU backends
-python -m pytest tests/test_grpo_loss_contract.py -v   # TP/DP/CP contract, CPU only
-python -m pytest tests/test_distributed_grpo_loss.py -v
+python -m pytest tests/ops/loss/test_grpo_loss.py -v            # Native and optional Triton
+python -m pytest tests/ops/loss/test_group_advantages_bitwise.py -v
+python -m pytest tests/contracts/operators/test_grpo_loss_contract.py -v   # TP/DP/CP contract, CPU only
+python -m pytest tests/distributed/tp/test_distributed_grpo_loss.py -v
 ```
 
 `test_grpo_loss.py` covers the native reference (group advantages + loss from logits),
 Triton forward/backward vs native, masked-token invariance, an SGD loss step, and
-registry dispatch. Reward-normalization regressions cover large offsets against
-an FP64 reference, unrepresentable absolute means, constant non-power-of-two groups,
-both group specifications, and variable-sized groups with distinct offsets and
-singletons across Native CPU, Native CUDA, and Triton CUDA. Native empty batches
-are also covered. Triton tests skip without CUDA + Triton.
+registry dispatch. The group normalization regressions compare FP32, FP16 and BF16
+reward inputs with an FP64 reference, including ragged groups and singletons.
+They also check exact zeros for seven equal FP32 rewards of `100.1` and exact
+`[-1, 1]` advantages for `[100000000, 100000008]`, whose midpoint cannot be
+represented in FP32. Triton tests skip without CUDA and Triton.
 
 `test_distributed_grpo_loss.py` covers every `(TP, DP)` combination reachable with
 four ranks — `tp2`, `tp4`, `dp2`, `dp4`, `tp2xdp2` — each compared bitwise against a
@@ -275,11 +297,11 @@ a node with a running training job.
 
 ## Implementation Files
 
-- `rl_engine/kernels/ops/pytorch/loss/grpo_loss.py`
-- `rl_engine/kernels/ops/triton/loss/grpo_loss.py`
-- `rl_engine/kernels/ops/triton/loss/ratio_kl.py`, `rl_engine/kernels/ops/pytorch/loss/ratio_kl.py`
-- `rl_engine/kernels/ops/pytorch/loss/distributed_grpo_loss.py`
-- `rl_engine/kernels/loss_contract.py`
-- `rl_engine/kernels/registry.py` (`register_loss_backend`, `get_loss_op`)
-- `tests/test_grpo_loss.py`, `tests/test_grpo_loss_contract.py`, `tests/test_distributed_grpo_loss.py`
-- `benchmarks/benchmark_ratio_kl.py`
+- `rl_engine/reference/loss/grpo_loss.py`
+- `rl_engine/backends/shared/triton/loss/grpo_loss.py`
+- `rl_engine/backends/shared/triton/loss/ratio_kl.py`, `rl_engine/reference/loss/ratio_kl.py`
+- `rl_engine/reference/loss/distributed_grpo_loss.py`
+- `rl_engine/contracts/operators/loss.py`
+- `rl_engine/runtime/registry.py` (`register_loss_backend`, `get_loss_op`)
+- `tests/ops/loss/test_grpo_loss.py`, `tests/contracts/operators/test_grpo_loss_contract.py`, `tests/distributed/tp/test_distributed_grpo_loss.py`
+- `benchmarks/operators/loss/benchmark_ratio_kl.py`

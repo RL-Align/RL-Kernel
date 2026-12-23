@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "RL-Kernel"
-version = "0.1.0"
-description = "High-performance RL training engine focused on kernel fusion and memory efficiency."
+version = "0.1.1"
+description = "Building cross-hardware and multi-model RL post-training infrastructure for kernel-level train–inference consistency."
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "Apache-2.0"}
@@ -22,21 +22,40 @@ dependencies = [
 ]
 
 [project.scripts]
-rlk-repro = "rl_engine.repro:main"
+rlk = "rl_engine.entrypoints.repro:main"
+rlk-repro = "rl_engine.entrypoints.repro:main"
+rlk-drift-view = "rl_engine.validation.reports.viewer:main"
 
 [project.entry-points."vllm.general_plugins"]
-rl_kernel = "rl_engine.integrations.vllm_runtime:register_vllm_plugin"
+rl_kernel = "rl_engine.integrations.engines.rollout.vllm.runtime:register_vllm_plugin"
 
 [project.optional-dependencies]
 cuda = ["flashinfer-python>=0.6.0,<0.7", "nvidia-ml-py"]
 rocm = ["aiter"]
 vllm = ["vllm>=0.6.0"]
+# DSv4 SM90 FP8 GEMMs. Pinned to the vLLM fork's DeepGEMM commit validated by
+# scripts/probe_dsv4_deepgemm_bi.py; build with CUDA_HOME at CUDA 12.8+ and
+# --no-build-isolation (see rl_engine/kernels/ops/cuda/matmul/deepgemm.py).
+dsv4 = [
+    "deep_gemm @ git+https://github.com/vllm-project/DeepGEMM.git@e21c821f39a2056d68067a466c64ddc942200106",
+]
 drift-viewer = ["Pillow>=10", "PySide6>=6.6"]
 dev = ["pytest", "black", "isort", "ruff", "mypy", "pre-commit"]
+verl-rocm = ["hydra-core>=1.3,<1.4"]
 
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["rl_engine*"]
+
+[tool.setuptools.package-data]
+rl_engine = ["**/*.json", "**/*.jsonl", "**/*.sh", "**/*.patch", "**/*.yaml", "*.pyi"]
+
+[tool.black]
+line-length = 100
+
+[tool.isort]
+profile = "black"
+line_length = 100
 
 [tool.ruff]
 line-length = 100
@@ -53,7 +72,12 @@ ignore_missing_imports = true
 follow_imports = "silent"
 
 [tool.pytest.ini_options]
+testpaths = ["tests"]
+norecursedirs = [".git", ".venv", "site", "dist", "artifacts", "*.egg-info"]
 markers = [
     "smoke_operator: temporary smoke-only operator plumbing tests",
     "unit: CPU-safe unit tests",
+    "ws1: single-device operator and model-chain acceptance",
+    "ws2: distributed numerical acceptance",
+    "e2e: real rollout and training engine acceptance",
 ]
