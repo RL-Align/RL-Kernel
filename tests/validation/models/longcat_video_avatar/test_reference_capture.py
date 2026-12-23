@@ -6,6 +6,7 @@ import hashlib
 import subprocess
 from contextlib import nullcontext
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -249,7 +250,7 @@ def test_disabled_adapters(reference, generate):
         dit.enable_lora_mix("dmd", "opsd", mix_alpha=1.0, mix_steps=4)
 
 
-def test_changed_first_frame(reference, generate, monkeypatch):
+def test_changed_first_frame(reference, generate):
     pipe, _ = reference
     prepare = pipe.prepare_latents
     latents = None
@@ -263,8 +264,10 @@ def test_changed_first_frame(reference, generate, monkeypatch):
         if pipe.scheduler.step_index == 4:
             latents[:, :, :1].add_(1)
 
-    monkeypatch.setattr(pipe, "prepare_latents", remember)
-    with pipe.dit.register_forward_pre_hook(overwrite):
+    with (
+        patch.object(pipe, "prepare_latents", remember),
+        pipe.dit.register_forward_pre_hook(overwrite),
+    ):
         with pytest.raises(ValueError, match="first frame at step 4"):
             generate()
 
