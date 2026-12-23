@@ -109,6 +109,13 @@ def _compare(op, device, group, rows=7, vocab=264):
     full = run(0, vocab, None, 3)
     assert op.last_run["tp_world_size"] == 1
     actual = run(lo, hi, group, 2)
+    if world > 1 and vocab == 257:
+        # Eviction on only one rank must still reconstruct the transport on all ranks.
+        if rank == 0:
+            op._transport = None
+        again = run(lo, hi, group, 2)
+        for a, b_grad in zip(actual, again, strict=True):
+            assert torch.equal(a.contiguous().view(torch.uint8), b_grad.contiguous().view(torch.uint8))
     assert not op.last_run["fallback"]
     oracle = [v.double().requires_grad_() for v in (x, w[:real], b[:real])]
     logits = torch.nn.functional.linear(*oracle) * scale.double()[:, None]
