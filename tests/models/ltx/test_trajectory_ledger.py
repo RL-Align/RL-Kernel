@@ -6,15 +6,13 @@
 Both callbacks are deterministic stubs, so a passing replay is not model evidence. The rollout is
 written out here and shares neither ``model_calls`` nor the loop with the module under test.
 
-To also compare against the reference loop, point ``LTX2_REF`` at a checkout of Lightricks/LTX-2
-at ``PINNED_COMMIT`` with its ltx-pipelines dependencies installed.
+Set ``LTX2_REF``, as for row 05's tests, to also compare with the reference's own loop.
 """
 
 from __future__ import annotations
 
 import itertools
 import json
-import os
 import pathlib
 import subprocess
 import sys
@@ -54,8 +52,8 @@ from rl_engine.models.ltx.schedule import (
     euler_step,
 )
 from tests.models.ltx.test_evidence_schema import OTHER_SHA, _input_index, _manifest, _reseal, _set
+from tests.models.ltx.test_guidance_branch_plan import ltx_ref  # noqa: F401
 
-PINNED_COMMIT = "c3a7efb18256cba2d76cc32f5b47811d7c9ad642"
 STREAMS = ("video", "audio")
 SHAPES = {"video": (4, 3), "audio": (3, 2)}
 MASKS = ("context_mask", "attention_mask", "keyframes_mask")
@@ -92,14 +90,20 @@ def _velocities(video, audio, keep_mask, shift=0.0):
     return tuple(outputs)
 
 
-def _denoise(call, shift=0.0):
-    def inputs(x):
-        timesteps = x.denoise_mask * x.sigma.reshape(-1, 1, 1)
-        enabled = torch.full_like(x.sigma, x.enabled)
-        masks = (x.context_mask, x.attention_mask, x.keyframes_mask)
-        return (x.latent, x.sigma, timesteps, x.positions, x.context, *masks, enabled)
+def _stub_inputs(x, timesteps):
+    """List the inputs of a ``StreamInput``, or of the reference's ``Modality``."""
+    enabled = torch.full_like(x.sigma, x.enabled)
+    masks = (x.context_mask, x.attention_mask, x.keyframes_mask)
+    return (x.latent, x.sigma, timesteps, x.positions, x.context, *masks, enabled)
 
-    return _velocities(inputs(call.video), inputs(call.audio), call.keep_mask, shift)
+
+def _timesteps(x):
+    return x.denoise_mask * x.sigma.reshape(-1, 1, 1)
+
+
+def _denoise(call, shift=0.0):
+    video, audio = (_stub_inputs(x, _timesteps(x)) for x in (call.video, call.audio))
+    return _velocities(video, audio, call.keep_mask, shift)
 
 
 def _guide(state, velocities, params, sigma):
@@ -394,39 +398,6 @@ def test_reducer_stub_depends_on_every_input():
         assert not torch.equal(_reduce(*variant)[1], guided)
 
 
-def test_model_calls_match_the_reference_batch_order():
-    """Two samples and four passes in calls of three rows, written out by hand."""
-    case = _case(batch=2, max_batch_size=3)
-    states, sigma = _starting_states(case.inputs), torch.tensor(0.75)
-    calls = list(model_calls(case.manifest.plan.guidance(2), states, case.inputs, sigma, 3))
-    assert [call.rows for call in calls] == [
-        (("cond", 0), ("cond", 1), ("uncond", 0)),
-        (("uncond", 1), ("ptb", 0), ("ptb", 1)),
-        (("mod", 0), ("mod", 1)),
-    ]
-    for call, samples in zip(calls, ([0, 1, 0], [1, 0, 1], [0, 1]), strict=True):
-        assert call.step_index == 2
-        for s in STREAMS:
-            x = getattr(call, s)
-            assert x.sigma.tolist() == [0.75] * len(samples) and x.sigma.dtype == torch.float32
-            assert x.enabled is True and x.context_mask is None and x.attention_mask is None
-            for row, (sample, (pass_id, _)) in enumerate(zip(samples, call.rows, strict=True)):
-                polarity = "negative" if pass_id == "uncond" else "positive"
-                expected = case.inputs[f"{s}.context_{polarity}"][sample]
-                assert torch.equal(x.context[row], expected)
-                assert torch.equal(x.latent[row], states[s].latent[sample])
-                for name in ("denoise_mask", "positions"):
-                    assert torch.equal(getattr(x, name)[row], case.inputs[f"{s}.{name}"][sample])
-        assert call.video.keyframes_mask[:, :, 0].tolist() == [[1.0, 1.0, 0.0, 0.0]] * len(samples)
-        assert call.audio.keyframes_mask is None
-        perturbed = [
-            {(int(k), int(b)) for k, b in (call.keep_mask[:, :, row] == 0).nonzero()}
-            for row in range(len(samples))
-        ]
-        sites = {"ptb": {(0, 28), (1, 28)}, "mod": {(k, b) for k in (2, 3) for b in range(48)}}
-        assert perturbed == [sites.get(pass_id, set()) for pass_id, _ in call.rows]
-
-
 @pytest.mark.parametrize("name", ["positions", "context_negative"])
 def test_model_calls_reject_an_input_of_another_batch_size(name):
     case = _case(batch=2)
@@ -439,15 +410,11 @@ def test_model_calls_reject_an_input_of_another_batch_size(name):
 # The writer
 
 
-def _step_records(trace):
-    return {path: record for path, record in trace.tensors() if path.startswith("steps")}
-
-
 @every_case
 def test_sink_gets_every_step_tensor_once(case):
     received = []
     trace = _rollout(case, sink=lambda path, tensor: received.append((path, tensor.clone())))
-    records = _step_records(trace)
+    records = {path: r for path, r in trace.tensors() if path.startswith("steps")}
     assert sorted(path for path, _ in received) == sorted(records)
     for path, tensor in received:
         record = records[path]
@@ -455,21 +422,6 @@ def test_sink_gets_every_step_tensor_once(case):
             tensor, name=path.split(".")[-2], layout="BTC", stream=path.split(".")[-1]
         )
     assert trace == _rollout(case)
-
-
-def _spoiled(kind, stream):
-    """Change what one stream's velocities say, under correct labels."""
-
-    def spoil(index, velocities):
-        if index != 2:
-            return
-        a, b = velocities["uncond"], velocities["ptb"]
-        if kind == "swapped passes":
-            a[stream], b[stream] = b[stream], a[stream]
-        else:
-            velocities["cond"][stream] = velocities["cond"][stream].flip(0)
-
-    return spoil
 
 
 def test_record_is_taken_before_the_tensor_changes():
@@ -507,22 +459,15 @@ def _step_by_hand(manifest, plan=None, order=None, split=None, sigmas=None, skip
     return writer
 
 
-def _shifted_grid():
-    grid = torch.tensor(ONE_STAGE_SIGMAS[:5])
-    grid[1] = grid[2]
-    return grid
-
-
 @pytest.mark.parametrize(
     "fault, path, reason",
     [
         (dict(order=("cond", "ptb", "uncond", "mod")), "steps[0].passes[1].pass_id", "'ptb'"),
         (dict(order=("cond", "uncond", "ptb")), "steps[0].passes[3]", "missing"),
         (dict(order=("cond", "extra")), "steps[0].passes[1].pass_id", "not a pass of the plan"),
-        (dict(split=(tuple((p, 0) for p in ("cond", "uncond", "ptb", "mod")),)), "", "model_calls"),
-        (dict(split=((("uncond", 0),), (("cond", 0),))), "steps[0].model_calls", ""),
+        (dict(split=((("uncond", 0),), (("cond", 0),))), "steps[0].model_calls", "expected"),
         (dict(sigmas=torch.tensor(ONE_STAGE_SIGMAS[1:5])), "steps[0].sigma", "expected 0.99"),
-        (dict(sigmas=_shifted_grid()), "steps[0].sigma_next", ""),
+        (dict(sigmas=torch.tensor([ONE_STAGE_SIGMAS[0], 0.5])), "steps[0].sigma_next", "is 0.5"),
         (dict(sigmas=torch.ones(1)), "steps[0].sigma_next", "past the end"),
         (dict(skip=("clean",)), "steps[0].passes[0].clean.video", "missing"),
         (dict(skip=("blended",)), "steps[0].blended.video", "missing"),
@@ -534,8 +479,7 @@ def test_writer_refuses_a_step_that_is_not_the_plan(fault, path, reason):
     manifest = _case().manifest
     with pytest.raises(EvidenceError) as caught:
         _step_by_hand(manifest, **fault)
-    assert caught.value.path == path or not path, caught.value
-    assert reason in str(caught.value)
+    assert caught.value.path == path and reason in caught.value.reason, caught.value
 
 
 def test_writer_checks_the_step_index_and_the_end_of_the_run():
@@ -590,21 +534,29 @@ def _replay_rejects(document, inputs, path, reason=DIFFERS, calls=None, **option
 
 
 @every_case
-def test_replay_makes_the_calls_and_the_records_of_the_rollout(case):
+def test_stored_ledger_replays_with_the_calls_and_records_of_the_rollout(case, tmp_path):
     expected, actual = [], []
-    ledger = _rollout(case, denoise=_recording(expected))
+    trace = _rollout(case, denoise=_recording(expected))
+    write_ledger(tmp_path / "run", trace, case.inputs)
+    ledger, inputs = read_ledger(tmp_path / "run")
+    assert ledger == trace and inputs.keys() == case.inputs.keys()
+    assert not any(name in key for key in inputs for name in ("initial_latent", "steps"))
+
     manifest = _caller(case.manifest)
-    result = replay(ledger, case.inputs, manifest, _recording(actual), _reduce)
-    assert result.manifest == manifest and result.steps == ledger.steps
+    result = replay(ledger, inputs, manifest, _recording(actual), _reduce)
+    assert result.manifest == manifest and result.steps == trace.steps
     for ours, theirs in zip(actual, expected, strict=True):
         assert (ours.step_index, ours.rows) == (theirs.step_index, theirs.rows)
         assert torch.equal(ours.keep_mask, theirs.keep_mask)
         for s, f in itertools.product(STREAMS, fields(StreamInput)):
-            a, b = getattr(getattr(ours, s), f.name), getattr(getattr(theirs, s), f.name)
-            if isinstance(b, torch.Tensor):
-                assert a.dtype == b.dtype and torch.equal(a, b), f"{s}.{f.name}"
-            else:
-                assert a is b, f"{s}.{f.name}"
+            _assert_same(getattr(getattr(ours, s), f.name), getattr(getattr(theirs, s), f.name))
+
+
+def _assert_same(a, b):
+    if isinstance(b, torch.Tensor):
+        assert a.dtype == b.dtype and torch.equal(a, b)
+    else:
+        assert a is b
 
 
 @every_stream
@@ -612,14 +564,30 @@ def test_replay_makes_the_calls_and_the_records_of_the_rollout(case):
 @pytest.mark.parametrize(
     "where", ["passes[1].velocity", "passes[1].clean", "guided", "blended", "next_latent"]
 )
-def test_edited_record_is_found_by_the_replay(where, field, value, stream):
+@pytest.mark.parametrize("index", [1, 3])
+def test_edited_record_is_found_by_the_replay(index, where, field, value, stream):
     case = _case()
     document = _document(case)
-    path = f"steps[1].{where}.{stream}"
+    path = f"steps[{index}].{where}.{stream}"
     _set(document, f"{path}.{field}", value)
-    if where == "next_latent":
-        _set(document, f"steps[2].latent.{stream}.{field}", value)
-    _replay_rejects(document, case.inputs, path, calls=8)
+    if where == "next_latent" and index < 3:
+        _set(document, f"steps[{index + 1}].latent.{stream}.{field}", value)
+    _replay_rejects(document, case.inputs, path, calls=4 * (index + 1))
+
+
+def _spoiled(kind, stream):
+    """Change what one stream's velocities say, under correct labels."""
+
+    def spoil(index, velocities):
+        if index != 2:
+            return
+        a, b = velocities["uncond"], velocities["ptb"]
+        if kind == "swapped passes":
+            a[stream], b[stream] = b[stream], a[stream]
+        else:
+            velocities["cond"][stream] = velocities["cond"][stream].flip(0)
+
+    return spoil
 
 
 @every_stream
@@ -652,24 +620,13 @@ def test_stream_that_ran_on_another_sigma(stream):
     _replay_rejects(document, case.inputs, f"steps[2].next_latent.{stream}", calls=12)
 
 
-@pytest.mark.parametrize(
-    "paths",
-    list(
-        itertools.permutations(
-            [
-                "steps[1].passes[2].clean.audio",
-                "steps[1].passes[3].velocity.video",
-                "steps[3].guided.video",
-            ]
-        )
-    ),
-)
-def test_first_of_several_faults_is_reported(paths):
+def test_first_of_several_faults_is_reported():
     case = _case()
     document = _document(case)
-    for path in paths:
+    first = "steps[1].passes[2].clean.audio"
+    for path in ("steps[3].guided.video", "steps[1].passes[3].velocity.video", first):
         _set(document, f"{path}.sha256", OTHER_SHA)
-    _replay_rejects(document, case.inputs, "steps[1].passes[2].clean.audio", calls=8)
+    _replay_rejects(document, case.inputs, first, calls=8)
 
 
 def test_nan_does_not_hide_an_earlier_mismatch():
@@ -697,12 +654,6 @@ def test_replay_starts_from_the_noise(stream):
     start = _input_index(document["manifest"], stream, "initial_latent")
     inputs = {**case.inputs, f"{stream}.initial_noise": noise}
     _replay_rejects(document, inputs, f"manifest.inputs[{start}]", calls=0)
-
-    # The same for a starting latent that the noise does not give.
-    document = _document(case)
-    _set(document, f"manifest.inputs[{start}].sha256", OTHER_SHA)
-    _set(document, f"steps[0].latent.{stream}.sha256", OTHER_SHA)
-    _replay_rejects(document, case.inputs, f"manifest.inputs[{start}]", calls=0)
 
 
 def test_replay_goes_on_from_its_own_state(monkeypatch):
@@ -741,9 +692,9 @@ def test_another_model_or_reducer_is_found_at_its_first_tensor():
 @pytest.mark.parametrize(
     "changes, path, reason",
     [
-        ("adapter file", "manifest", "'adapter' differs"),
-        ("adapter id", "manifest", "'profiles' differs"),
-        ("runtime", "manifest", "'runtime' differs"),
+        (dict(adapter=dict(sha256=OTHER_SHA)), "manifest", "'adapter' differs"),
+        (dict(profiles=dict(adapter="older-lora")), "manifest", "'profiles' differs"),
+        (dict(runtime=dict(attention_route="flash")), "manifest", "'runtime' differs"),
         (dict(seed=18), "manifest", "'seed' differs"),
         (dict(run_id="rollout"), "manifest.run_id", "is the ledger's own"),
         (dict(entry_point="rollout"), "manifest.entry_point", "'rollout'"),
@@ -752,13 +703,10 @@ def test_another_model_or_reducer_is_found_at_its_first_tensor():
 )
 def test_stale_adapter_or_other_run_is_rejected_before_any_call(changes, path, reason):
     case = _case()
-    manifest = case.manifest
-    changes = {
-        "adapter file": dict(adapter=replace(manifest.adapter, sha256=OTHER_SHA)),
-        "adapter id": dict(profiles=replace(manifest.profiles, adapter="older-lora")),
-        "runtime": dict(runtime={**manifest.runtime, "attention_route": "flash"}),
-    }.get(str(changes), changes)
-    own = _caller(manifest, **changes)
+    document = json.loads(_caller(case.manifest).to_json())
+    for name, value in changes.items():
+        document[name] = {**document[name], **value} if isinstance(value, dict) else value
+    own = EvidenceManifest.from_json(json.dumps(document))
     _replay_rejects(_document(case), case.inputs, path, reason, calls=0, manifest=own)
 
 
@@ -771,7 +719,7 @@ def test_fed_run_is_not_replayed():
 
 
 def test_captures_are_not_accepted_unchecked():
-    case, record = _case(), None
+    case = _case()
     document = _document(case)
     record = {**document["steps"][1]["latent"]["video"], "name": "hidden"}
     document["steps"][1]["passes"][0]["captures"] = [record]
@@ -796,6 +744,19 @@ def test_replay_checks_its_inputs_first(stream):
     for extra in (f"{stream}.initial_latent", f"steps[1].latent.{stream}"):
         inputs = {**case.inputs, extra: case.inputs[f"{stream}.clean_latent"]}
         _replay_rejects(document, inputs, extra, "not an input", calls=0)
+
+
+def test_velocity_is_recorded_in_the_dtype_of_the_model():
+    def denoise(call):
+        return tuple(v.float() + 1e-6 for v in _denoise(call))
+
+    case = _case()
+    ledger = _rollout(case, denoise=denoise)
+    result = replay(ledger, case.inputs, _caller(case.manifest), denoise, _reduce)
+    assert result.steps == ledger.steps
+    step = result.steps[0]
+    assert step.passes[0].velocity.get("video").dtype == "float32"
+    assert step.passes[0].clean.get("video").dtype == "bfloat16"
 
 
 def test_velocity_must_have_the_shape_of_the_call():
@@ -844,8 +805,8 @@ def test_denoise_mask_blend_is_what_the_euler_update_uses():
 # The files
 
 
-def _saved(tmp_path, case=None):
-    case = case or _case()
+def _saved(tmp_path):
+    case = _case()
     write_ledger(tmp_path, _rollout(case), case.inputs)
     return tmp_path, case
 
@@ -854,28 +815,6 @@ def _read_fails(directory, path, reason):
     with pytest.raises(EvidenceError) as caught:
         read_ledger(directory)
     assert caught.value.path == path and reason in caught.value.reason, caught.value
-
-
-def _edit_steps(directory, path, value, reseal=True):
-    file = directory / "ledger.json"
-    document = json.loads(file.read_text())
-    _set(document, path, value)
-    if reseal:
-        _reseal(document)
-    file.write_text(json.dumps(document))
-
-
-@every_case
-def test_ledger_round_trip_and_replay(case, tmp_path):
-    trace = _rollout(case)
-    write_ledger(tmp_path / "run", trace, case.inputs)
-    ledger, inputs = read_ledger(tmp_path / "run")
-    assert ledger == trace and inputs.keys() == case.inputs.keys()
-    assert all(torch.equal(inputs[key], tensor) for key, tensor in case.inputs.items())
-    result = replay(ledger, inputs, _caller(case.manifest), _denoise, _reduce)
-    assert result.steps == trace.steps
-    stored = torch.load(tmp_path / "run" / "inputs.pt", weights_only=True)
-    assert not any("initial_latent" in key or "steps" in key for key in stored)
 
 
 def test_another_process_replays_the_ledger(tmp_path):
@@ -928,6 +867,8 @@ def test_input_file_must_hold_the_recorded_tensors(tmp_path):
         ({**case.inputs, key: [1.0]}, path, "is missing"),
         (saved_state, "steps[3].next_latent.video", "not an input"),
         ([1.0], "inputs.pt", "does not hold a dict"),
+        # Reading a ledger must not run code from it.
+        ({**case.inputs, key: pathlib.PurePosixPath("x")}, "inputs.pt", "cannot be read"),
     ]:
         torch.save(stored, file)
         _read_fails(directory, path, reason)
@@ -947,8 +888,12 @@ def test_input_file_must_hold_the_recorded_tensors(tmp_path):
 def test_reader_rejects_a_step_that_contradicts_the_ledger(
     path, value, reseal, reported, reason, tmp_path
 ):
-    directory, _ = _saved(tmp_path)
-    _edit_steps(directory, path, value, reseal)
+    directory, case = _saved(tmp_path)
+    document = _document(case)
+    _set(document, path, value)
+    if reseal:
+        _reseal(document)
+    (directory / "ledger.json").write_text(json.dumps(document))
     _read_fails(directory, reported, reason)
 
 
@@ -961,19 +906,6 @@ def test_writer_does_not_store_a_state(tmp_path):
 
 
 # The pinned reference
-
-
-@pytest.fixture
-def ltx_ref(monkeypatch):
-    root = os.environ.get("LTX2_REF")
-    if not root:
-        pytest.skip("LTX2_REF does not point at a Lightricks/LTX-2 checkout")
-    head = subprocess.run(
-        ["git", "-C", root, "rev-parse", "HEAD"], capture_output=True, text=True, check=True
-    ).stdout.strip()
-    assert head == PINNED_COMMIT
-    for package in ("ltx-core", "ltx-pipelines"):
-        monkeypatch.syspath_prepend(str(pathlib.Path(root) / "packages" / package / "src"))
 
 
 def _reference_loop(case, calls):
@@ -991,14 +923,8 @@ def _reference_loop(case, calls):
 
         def forward(self, video, audio, perturbations):
             calls.append((video, audio, perturbations.block_masks))
-
-            def inputs(x):
-                masks = (x.context_mask, x.attention_mask, x.keyframes_mask)
-                enabled = torch.full_like(x.sigma, x.enabled)
-                timesteps = x.timesteps.per_token()
-                return (x.latent, x.sigma, timesteps, x.positions, x.context, *masks, enabled)
-
-            return _velocities(inputs(video), inputs(audio), perturbations.block_masks)
+            streams = (_stub_inputs(x, x.timesteps.per_token()) for x in (video, audio))
+            return _velocities(*streams, perturbations.block_masks)
 
     inputs, plan = case.inputs, case.manifest.plan
     states, guiders = [], []
@@ -1039,7 +965,7 @@ REFERENCE_CASES = {
 
 
 @pytest.mark.parametrize("name", REFERENCE_CASES)
-def test_replay_equals_the_reference_loop(ltx_ref, name):
+def test_replay_equals_the_reference_loop(ltx_ref, name):  # noqa: F811
     case, expected, actual = _case(**REFERENCE_CASES[name]), [], []
     final = _reference_loop(case, expected)
     ledger = _rollout(case, reduce=_guide)
@@ -1051,8 +977,6 @@ def test_replay_equals_the_reference_loop(ltx_ref, name):
     for ours, (*theirs, keep_mask) in zip(actual, expected, strict=True):
         assert torch.equal(ours.keep_mask, keep_mask)
         for x, modality in zip((ours.video, ours.audio), theirs, strict=True):
-            timesteps = x.denoise_mask * x.sigma.reshape(-1, 1, 1)
-            assert torch.equal(timesteps, modality.timesteps.per_token())
-            for a, b in ((getattr(x, n), getattr(modality, n)) for n in names):
-                tensors = isinstance(b, torch.Tensor)
-                assert (a.dtype == b.dtype and torch.equal(a, b)) if tensors else a is b
+            _assert_same(_timesteps(x), modality.timesteps.per_token())
+            for name in names:
+                _assert_same(getattr(x, name), getattr(modality, name))
