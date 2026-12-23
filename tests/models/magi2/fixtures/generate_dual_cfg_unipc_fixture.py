@@ -70,6 +70,21 @@ class _SchedulerOutput:
     prev_sample: torch.Tensor
 
 
+@dataclass
+class _CFGConfig:
+    video_txt_guidance_scale: float
+    audio_txt_guidance_scale: float
+    use_cfg_trick: bool = False
+    cfg_trick_start_frame: int = 0
+    cfg_trick_value: float = 0.0
+    use_dynamic_cfg: bool = False
+    dynamic_cfg_start_t: int = 0
+    dynamic_cfg_cutoff_value: float = 0.0
+    use_skimmed_cfg_linear: bool = False
+    skimmed_cfg_scale: float = 0.0
+    cfg_rescale: float = 0.0
+
+
 class _SchedulerMixin:
     pass
 
@@ -121,7 +136,7 @@ def _install_shims() -> None:
     module("inference.pipeline")
     module(
         "inference.pipeline.preview_data_proxy",
-        CFGConfig=object,
+        CFGConfig=_CFGConfig,
         Magi2DataProxy=object,
         ModelInput=object,
         SamplerInput=object,
@@ -200,8 +215,15 @@ def build_fixture(sampler_source: Path) -> dict[str, object]:
         raise RuntimeError("official schedule mismatch between video and audio schedulers")
 
     sampler = official.Magi2PreviewSampler.__new__(official.Magi2PreviewSampler)
-    video_scale = torch.tensor(VIDEO_CFG_SCALE, dtype=torch.float32)
-    audio_scale = torch.tensor(AUDIO_CFG_SCALE, dtype=torch.float32)
+    sampler.device = torch.device("cpu")
+    cfg_config = official.CFGConfig(
+        video_txt_guidance_scale=VIDEO_CFG_SCALE,
+        audio_txt_guidance_scale=AUDIO_CFG_SCALE,
+    )
+    timestep_tensors = list(video_scheduler.timesteps)
+    video_scales, audio_scales = sampler.precalculate_cfg(
+        timestep_tensors, latent_length=VIDEO_SHAPE[0], cfg_config=cfg_config
+    )
 
     timesteps = [int(t.item()) for t in video_scheduler.timesteps]
     recorded: dict[str, list[torch.Tensor]] = {
@@ -233,8 +255,15 @@ def build_fixture(sampler_source: Path) -> dict[str, object]:
                 "audio": _capture_state(audio_scheduler, started=index > 0),
             }
 
+        video_scale = video_scales[index]
+        audio_scale = audio_scales[index]
         guided_video, guided_audio = sampler.cfg_velocity(
-            model_output, video_scale, audio_scale, None, current_video, current_audio
+            model_output,
+            video_scale,
+            audio_scale,
+            cfg_config,
+            current_video,
+            current_audio,
         )
         next_video, next_audio, _, _ = sampler.step(
             model_output,
@@ -245,7 +274,7 @@ def build_fixture(sampler_source: Path) -> dict[str, object]:
             video_scheduler,
             audio_scheduler,
             timestep,
-            None,
+            cfg_config,
         )
         for key, value in (
             ("video_cond", step_inputs["video_cond"]),
@@ -280,6 +309,7 @@ def build_fixture(sampler_source: Path) -> dict[str, object]:
             "sampler_source_sha256": PINNED_SAMPLER_SHA256,
             "video_cfg_scale": VIDEO_CFG_SCALE,
             "audio_cfg_scale": AUDIO_CFG_SCALE,
+            "cfg_scales_from": "Magi2PreviewSampler.precalculate_cfg",
             "solver_order": SOLVER_ORDER,
             "solver_type": SOLVER_TYPE,
             "shift": SHIFT,

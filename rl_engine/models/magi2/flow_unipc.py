@@ -18,12 +18,9 @@ Key determinism & precision notes:
   before casting to FP32), eliminating backend-specific LAPACK/cuSOLVER drift; this is
   algorithmically equivalent to SandAI's ``torch.log`` / ``torch.linalg.solve`` path
   and may differ by ~1 ULP, not bit-exact.
-- Model-output conversion computes ``sigma * model_output`` in FP32, rounds the
-  product to ``model_output.dtype``, then subtracts it from the sample (matching
-  SandAI's CUDA scalar promotion); predictor and corrector arithmetic upcast to FP32
-  internally and cast back to ``sample.dtype`` (matches SandAI on CUDA for FP32
-  latents with FP32 or BF16 model outputs; higher internal precision than
-  latent-dtype arithmetic if BF16 latents are passed).
+- Model-output conversion and predictor/corrector arithmetic upcast to FP32 internally
+  and cast back to ``sample.dtype`` (identical to SandAI for FP32 latents; higher
+  internal precision than latent-dtype arithmetic if BF16 latents are passed).
 - Only the released MAGI-2 configuration (``predict_x0=True``) is supported;
   ``predict_x0=False`` fails closed at config construction.
 - Explicit :class:`FlowUniPCState` snapshots allow byte-exact save, restore, and
@@ -459,12 +456,9 @@ class FlowUniPCStateMachine:
     def _convert_model_output(
         self, model_output: Tensor, sample: Tensor, step_index: int
     ) -> Tensor:
-        """Convert velocity prediction to ``x0`` with SandAI's scalar promotion order."""
+        """Convert velocity prediction to ``x0`` in FP32 and cast back to ``sample.dtype``."""
         sigma_t = float(self.sigmas[step_index].item())
-        # SandAI's 0-dim float32 sigma times a BF16 CUDA model output rounds the
-        # FP32 product to BF16 before subtracting from the sample.
-        product = (sigma_t * model_output.float()).to(model_output.dtype)
-        converted = sample - product
+        converted = sample.float() - sigma_t * model_output.float()
         return converted.to(sample.dtype)
 
     def _uni_c_bh_update(

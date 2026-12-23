@@ -9,9 +9,11 @@ pinned ``Magi2PreviewSampler.cfg_velocity`` / ``step`` path
 
 Only the default CFG path is modeled; optional official transforms (CFG trick,
 dynamic CFG, skimmed-CFG linear, CFG rescale) are rejected at construction.
-Inputs are validated before either modality advances, so a rejected step leaves
-both states untouched. Guided velocities match the official sampler bit-for-bit;
-trajectory values follow row 08 and may differ by ~1 ULP.
+Only FP32 predictions and latents are accepted (the released model outputs FP32
+predictions and the official pipeline uses FP32 latents). Inputs and both guided
+velocities are validated before either modality advances, so a rejected step
+leaves both states untouched. Guided velocities match the official sampler
+bit-for-bit; trajectory values follow row 08 and may differ by ~1 ULP.
 """
 
 from __future__ import annotations
@@ -22,12 +24,7 @@ from dataclasses import dataclass, field
 import torch
 from torch import Tensor
 
-from .flow_unipc import (
-    FlowUniPCConfig,
-    FlowUniPCState,
-    FlowUniPCStateMachine,
-    FlowUniPCStepResult,
-)
+from .flow_unipc import FlowUniPCConfig, FlowUniPCState, FlowUniPCStateMachine, FlowUniPCStepResult
 
 DEFAULT_VIDEO_CFG_SCALE = 5.0
 DEFAULT_AUDIO_CFG_SCALE = 7.0
@@ -54,6 +51,11 @@ def _validate_float_tensor(tensor: object, name: str) -> Tensor:
     if not torch.isfinite(tensor).all():
         raise ValueError(f"{name} contains non-finite values")
     return tensor
+
+
+def _require_fp32(tensor: Tensor, name: str) -> None:
+    if tensor.dtype != torch.float32:
+        raise ValueError(f"{name} must be float32 (the released MAGI-2 path), got {tensor.dtype}")
 
 
 def _latent_meta(tensor: Tensor) -> _LatentMeta:
@@ -124,6 +126,8 @@ def apply_cfg_velocity(cond: Tensor, uncond: Tensor, guidance_scale: float) -> T
     scale = _validate_guidance_scale(guidance_scale, "guidance_scale")
     _validate_float_tensor(cond, "cond")
     _validate_float_tensor(uncond, "uncond")
+    _require_fp32(cond, "cond")
+    _require_fp32(uncond, "uncond")
     if cond.shape != uncond.shape:
         raise ValueError(
             f"cond shape {tuple(cond.shape)} does not match uncond shape {tuple(uncond.shape)}"
@@ -132,8 +136,12 @@ def apply_cfg_velocity(cond: Tensor, uncond: Tensor, guidance_scale: float) -> T
         raise ValueError(f"cond dtype {cond.dtype} does not match uncond dtype {uncond.dtype}")
     if cond.device != uncond.device:
         raise ValueError(f"cond device {cond.device} does not match uncond device {uncond.device}")
-    scale_tensor = torch.tensor(scale, device=cond.device, dtype=cond.dtype)
-    return uncond + scale_tensor * (cond - uncond)
+    # Match SandAI's video scale type from precalculate_cfg: a 1-element FP32 tensor.
+    scale_tensor = torch.tensor([scale], device=cond.device, dtype=torch.float32)
+    velocity = uncond + scale_tensor * (cond - uncond)
+    if not torch.isfinite(velocity).all():
+        raise ValueError("guided velocity contains non-finite values")
+    return velocity
 
 
 class DualCFGUniPCSampler:
@@ -209,6 +217,7 @@ class DualCFGUniPCSampler:
         modality: str,
     ) -> None:
         _validate_float_tensor(latent, f"{modality}_latent")
+        _require_fp32(latent, f"{modality}_latent")
         if latent.shape != velocity.shape:
             raise ValueError(
                 f"{modality}_latent shape {tuple(latent.shape)} does not match "

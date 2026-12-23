@@ -30,17 +30,14 @@ from rl_engine.models.magi2.evidence import (
     TensorRecord,
     compare_traces,
 )
-from rl_engine.models.magi2.flow_unipc import (
-    FlowUniPCConfig,
-    FlowUniPCState,
-    FlowUniPCStateMachine,
-)
+from rl_engine.models.magi2.flow_unipc import FlowUniPCConfig, FlowUniPCState, FlowUniPCStateMachine
 
 _FIXTURE_PATH = Path(__file__).parent / "fixtures" / "dual_cfg_unipc_official_fixture.json"
 _VIDEO_SHAPE = (1, 2, 2, 2)
 _AUDIO_SHAPE = (1, 1, 3)
 # Row 08 uses closed-form FP32 scalar coefficients; one step from an official
-# state can differ by ~1 ULP from SandAI's torch.linalg.solve path.
+# state can differ by ~1 ULP from SandAI's torch.linalg.solve path. This is
+# stricter than the RFC WS1 FP32 elementwise tier of 1e-5.
 _SINGLE_STEP_ATOL = 1e-6
 _SINGLE_STEP_RTOL = 1e-6
 # Measured free-running 100-step drift on the pinned fixture is ~1.6e-5 max abs.
@@ -232,26 +229,27 @@ def test_default_config_and_validation() -> None:
         DualCFGUniPCSampler("not-a-config")  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_cfg_velocity_matches_pinned_formula(dtype: torch.dtype) -> None:
+def test_cfg_velocity_matches_pinned_formula() -> None:
     gen = torch.Generator().manual_seed(7)
-    cond = torch.randn(_VIDEO_SHAPE, generator=gen, dtype=torch.float32).to(dtype)
-    uncond = torch.randn(_VIDEO_SHAPE, generator=gen, dtype=torch.float32).to(dtype)
+    cond = torch.randn(_VIDEO_SHAPE, generator=gen, dtype=torch.float32)
+    uncond = torch.randn(_VIDEO_SHAPE, generator=gen, dtype=torch.float32)
     cond_orig, uncond_orig = cond.clone(), uncond.clone()
 
     got = apply_cfg_velocity(cond, uncond, 5.0)
-    scale = torch.tensor(5.0, dtype=dtype)
+    # SandAI's precalculate_cfg video scale is a 1-element FP32 tensor.
+    scale = torch.tensor([5.0], dtype=torch.float32)
     expected = uncond + scale * (cond - uncond)
-    assert got.dtype == dtype
+    assert got.dtype == torch.float32
     assert _same_bits(got, expected)
     assert _same_bits(cond, cond_orig) and _same_bits(uncond, uncond_orig)
 
     for bad_cond, bad_uncond in (
         (cond.to(torch.float64), uncond),
         (cond, uncond.to(torch.float64)),
+        (cond.to(torch.bfloat16), uncond.to(torch.bfloat16)),
         (cond, uncond[:, :1]),
         (torch.full_like(cond, float("nan")), uncond),
-        (torch.zeros((0, *_VIDEO_SHAPE[1:]), dtype=dtype), uncond),
+        (torch.zeros((0, *_VIDEO_SHAPE[1:]), dtype=torch.float32), uncond),
     ):
         with pytest.raises((TypeError, ValueError)):
             apply_cfg_velocity(bad_cond, bad_uncond, 5.0)
@@ -299,37 +297,29 @@ def test_step_matches_standalone_modality_state_machines() -> None:
     assert got_state.audio.step_index == audio_machine.step_index == 5
 
 
-def test_mixed_precision_step_rounds_product_like_official_cuda() -> None:
+def test_non_fp32_predictions_and_latents_are_rejected() -> None:
     inputs = _make_step_inputs(seed=73)
-    for key in ("video_cond", "video_uncond", "audio_cond", "audio_uncond"):
-        inputs[key] = inputs[key].to(torch.bfloat16)
     sampler = DualCFGUniPCSampler()
-    result = _step(sampler, inputs, inputs["video_latent"], inputs["audio_latent"])
+    before = sampler.snapshot()
 
-    assert result.video_guided_velocity.dtype == torch.bfloat16
-    assert result.audio_guided_velocity.dtype == torch.bfloat16
-    assert result.next_video_latent.dtype == torch.float32
-    assert result.next_audio_latent.dtype == torch.float32
-    sigma = float(sampler.sigmas[0].item())
-    for modality, velocity, latent, step_result in (
-        (
-            "video",
-            result.video_guided_velocity,
-            inputs["video_latent"],
-            result.video_step,
-        ),
-        (
-            "audio",
-            result.audio_guided_velocity,
-            inputs["audio_latent"],
-            result.audio_step,
-        ),
-    ):
-        product = (sigma * velocity.float()).to(velocity.dtype)
-        expected_x0 = (latent - product).to(latent.dtype)
-        assert _same_bits(
-            step_result.converted_model_output, expected_x0
-        ), f"{modality} converted model output differs from CUDA scalar promotion"
+    bf16_predictions = {
+        **inputs,
+        "video_cond": inputs["video_cond"].to(torch.bfloat16),
+        "video_uncond": inputs["video_uncond"].to(torch.bfloat16),
+        "audio_cond": inputs["audio_cond"].to(torch.bfloat16),
+        "audio_uncond": inputs["audio_uncond"].to(torch.bfloat16),
+    }
+    with pytest.raises(ValueError, match="float32"):
+        _step(sampler, bf16_predictions, inputs["video_latent"], inputs["audio_latent"])
+    _assert_dual_state_bits_equal(sampler.snapshot(), before)
+
+    bf16_latents = {
+        **inputs,
+        "audio_latent": inputs["audio_latent"].to(torch.bfloat16),
+    }
+    with pytest.raises(ValueError, match="float32"):
+        _step(sampler, inputs, inputs["video_latent"], bf16_latents["audio_latent"])
+    _assert_dual_state_bits_equal(sampler.snapshot(), before)
 
 
 def test_invalid_step_inputs_are_atomic_and_finish_rejects() -> None:
@@ -343,6 +333,10 @@ def test_invalid_step_inputs_are_atomic_and_finish_rejects() -> None:
         {"audio_latent": inputs["audio_latent"][:, :, :1]},
         {"video_latent": inputs["video_latent"] + 0.0, "timestep": -1},
         {"audio_cond": inputs["audio_cond"].to(torch.float64)},
+        {
+            "audio_cond": torch.full_like(inputs["audio_cond"], 3.0e38),
+            "audio_uncond": torch.full_like(inputs["audio_uncond"], -3.0e38),
+        },
     ]
     for overrides in invalid_cases:
         call = {**inputs, **overrides}
@@ -357,7 +351,7 @@ def test_invalid_step_inputs_are_atomic_and_finish_rejects() -> None:
 
     # Latent metadata changes after the first step are rejected without advancing.
     after_first = sampler.snapshot()
-    with pytest.raises(ValueError, match="shape|dtype|device"):
+    with pytest.raises(ValueError, match="shape|dtype|device|float32"):
         sampler.step(
             **{**inputs, "video_latent": first.next_video_latent.to(torch.bfloat16)},
             timestep=int(sampler.timesteps[1]),
