@@ -439,6 +439,7 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
                 supported_topologies={"*": "*"},
                 determinism_or_alignment_properties={
                     "algorithm": "fp32_stable_sort_inverse_cdf",
+                    "implementation_kind": "reference",
                     "tie_breaking_rule": TIE_BREAKING_RULE,
                     "transform_rules": TRANSFORM_RULES,
                     "batch_invariant": True,
@@ -938,7 +939,7 @@ class KernelRegistry:
             OpBackend.ASCEND_DETERMINISTIC_SAMPLING: SamplingBackendCapability(
                 backend_id="ascend.sampling.deterministic.v1",
                 platforms=frozenset({"npu"}),
-                implementation_kind="production",
+                implementation_kind="reference",
             ),
             OpBackend.PYTORCH_SAMPLING: SamplingBackendCapability(
                 backend_id="pytorch.sampling.deterministic.v1",

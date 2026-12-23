@@ -30,6 +30,7 @@ class PyTorchDeterministicSamplingOp:
     op_class = "sampling"
     backend_id = "pytorch.sampling.deterministic.v1"
     platform = "cpu"
+    implementation_kind = "reference"
     deterministic = True
     tie_breaking_rule = TIE_BREAKING_RULE
     transform_rules = TRANSFORM_RULES
@@ -49,6 +50,7 @@ class PyTorchDeterministicSamplingOp:
         return {
             "backend_id": self.backend_id,
             "platform": self.platform,
+            "implementation_kind": self.implementation_kind,
             "execution_device": str(device) if device is not None else self.platform,
             "deterministic": self.deterministic,
             "internal_dtype": "float32",

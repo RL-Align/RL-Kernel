@@ -38,7 +38,7 @@ def _default_registry() -> KernelRegistry:
     return kernel_registry
 
 _PLATFORM_TO_BACKEND_LIB = {
-    "npu": constants.BackendLib.CANN.value,
+    "npu": constants.BackendLib.NATIVE.value,
     "rocm": constants.BackendLib.AITER.value,
     "cuda": constants.BackendLib.FLASHINFER.value,
     "musa": constants.BackendLib.MUSA.value,
@@ -46,11 +46,24 @@ _PLATFORM_TO_BACKEND_LIB = {
 }
 
 
-def _backend_lib_for_dispatch(dispatch: SamplingDispatchResult) -> str:
+def _backend_lib_for_dispatch(
+    dispatch: SamplingDispatchResult,
+    *,
+    requested_backend: str = "auto",
+    strict: bool = False,
+) -> str:
+    platform = dispatch.provenance.get("platform", "cpu")
+    if platform == "cuda" and requested_backend.lower() == "auto" and not strict:
+        return constants.BackendLib.FLASHINFER.value
     backend_id = dispatch.capability.backend_id
-    if backend_id == "ascend.sampling.deterministic.v1":
-        return constants.BackendLib.CANN.value
-    if backend_id == "pytorch.sampling.deterministic.v1":
+    if backend_id in ("ascend.sampling.deterministic.v1", "pytorch.sampling.deterministic.v1"):
+        return constants.BackendLib.NATIVE.value
+    return _PLATFORM_TO_BACKEND_LIB.get(platform, constants.BackendLib.NATIVE.value)
+
+
+def _backend_lib_for_executed_op(dispatch: SamplingDispatchResult) -> str:
+    backend_id = dispatch.capability.backend_id
+    if backend_id in ("ascend.sampling.deterministic.v1", "pytorch.sampling.deterministic.v1"):
         return constants.BackendLib.NATIVE.value
     platform = dispatch.provenance.get("platform", "cpu")
     return _PLATFORM_TO_BACKEND_LIB.get(platform, constants.BackendLib.NATIVE.value)
@@ -122,14 +135,14 @@ class SamplerBackend(nn.Module):
         self,
         *,
         device: torch.device | str | None = None,
-        requested_backend: str = "auto",
+        requested_backend: str | None = "auto",
         strict: bool | None = None,
         registry: KernelRegistry | None = None,
     ):
         super().__init__()
         self._registry = registry if registry is not None else _default_registry()
         self._device = device
-        self._requested_backend = requested_backend
+        self._requested_backend = "auto" if requested_backend is None else requested_backend
         self._strict = strict
         self.platform = self._registry._platform_for_device(device)
         self._dispatch_result = self._registry.get_sampling_op(
@@ -141,13 +154,15 @@ class SamplerBackend(nn.Module):
         self._init_backend_assets()
 
     def _detect_backend(self) -> str:
-        backend_lib = _backend_lib_for_dispatch(self._dispatch_result)
-        if backend_lib == constants.BackendLib.CANN.value:
-            logger.info_once("Detected Huawei Ascend NPU - Using CANN deterministic sampling")
+        backend_lib = _backend_lib_for_dispatch(
+            self._dispatch_result,
+            requested_backend=self._requested_backend,
+            strict=self._effective_strict(),
+        )
+        if backend_lib == constants.BackendLib.FLASHINFER.value:
+            logger.info_once("Detected NVIDIA GPU (CUDA) - Using FlashInfer backend")
         elif backend_lib == constants.BackendLib.AITER.value:
             logger.info_once("Detected AMD GPU (ROCm) - Using AITER / deterministic sampling")
-        elif backend_lib == constants.BackendLib.FLASHINFER.value:
-            logger.info_once("Detected NVIDIA GPU (CUDA) - Using FlashInfer backend")
         else:
             logger.info_once(
                 f"Detected {self.platform.upper()} platform - "
@@ -264,7 +279,7 @@ class SamplerBackend(nn.Module):
             {
                 **output.provenance,
                 **dispatch.provenance,
-                "backend_lib": _backend_lib_for_dispatch(dispatch),
+                "backend_lib": _backend_lib_for_executed_op(dispatch),
             },
         )
 
@@ -292,16 +307,18 @@ class SamplerBackend(nn.Module):
             min_tokens_to_keep=min_tokens_to_keep,
         )
 
-        # Preserve explicit FlashInfer path only when opted into via
-        # ``sampler.backend = constants.BackendLib.FLASHINFER.value`` (and not
-        # overridden by an explicit non-FlashInfer requested_backend).
+        # Preserve FlashInfer on the CUDA auto (non-strict) path and legacy
+        # tests that set ``sampler.backend = constants.BackendLib.FLASHINFER.value``.
+        # Bypass FlashInfer whenever an explicit non-FlashInfer backend or
+        # strict mode is requested.
         explicit_non_flashinfer = (
-            self._requested_backend != "auto"
+            self._requested_backend.lower() != "auto"
             and self._requested_backend.lower() != constants.BackendLib.FLASHINFER.value
         )
         use_flashinfer = (
             self.backend == constants.BackendLib.FLASHINFER.value
             and not explicit_non_flashinfer
+            and not self._effective_strict()
             and valid_mask is None
             and generator is None
             and seed is None
@@ -311,12 +328,8 @@ class SamplerBackend(nn.Module):
         if use_flashinfer:
             try:
                 from flashinfer.sampling import top_k_renorm_probs, top_p_sampling_from_probs
-            except ImportError as exc:
-                if self._effective_strict():
-                    raise RuntimeError(
-                        "FlashInfer sampling backend requested in strict mode, "
-                        "but flashinfer is not installed"
-                    ) from exc
+            except ImportError:
+                pass
             else:
                 work = logits.contiguous()
                 if resolved_policy.temperature != 1.0:

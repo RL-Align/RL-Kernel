@@ -74,7 +74,7 @@ class SamplingPolicy:
             p = _validate_finite_float(self.top_p, "top_p")
             if p <= 0.0 or p > 1.0:
                 raise ValueError(f"top_p must be in (0.0, 1.0], got {p!r}")
-            object.__setattr__(self, "top_p", p)
+            object.__setattr__(self, "top_p", None if p == 1.0 else p)
         mk = _validate_plain_int(self.min_tokens_to_keep, "min_tokens_to_keep")
         if mk < 1:
             raise ValueError(f"min_tokens_to_keep must be >= 1, got {mk!r}")
@@ -270,17 +270,20 @@ def _compute_sampling_keep_mask(
     top_k: Any = None,
     top_p: Any = None,
     min_tokens_to_keep: int = 1,
+    stable: bool = False,
 ) -> torch.Tensor:
     """Canonical ascending-sort support mask shared by sampling, vLLM, and TP entrypoints."""
     batch_size, vocab_size = values.shape
     device = values.device
     finite_mask = torch.isfinite(values)
-    if batch_size == 0 or vocab_size == 0 or (top_p is None and top_k is None) or bool(
-        greedy.all().item()
-    ):
+    if batch_size == 0 or vocab_size == 0 or (top_p is None and top_k is None):
         return finite_mask
 
-    sorted_values, ids = values.sort(dim=-1, descending=False, stable=True)
+    sorted_values, ids = (
+        values.sort(dim=-1, descending=False, stable=True)
+        if stable
+        else values.sort(dim=-1, descending=False)
+    )
     min_keep = min(min_tokens_to_keep, vocab_size)
 
     if top_k is not None:
@@ -293,12 +296,11 @@ def _compute_sampling_keep_mask(
         sorted_values.masked_fill_(sorted_values < threshold, float("-inf"))
 
     if top_p is not None:
-        p = torch.as_tensor(top_p, dtype=torch.float32, device=device).reshape(-1, 1)
-        if bool((p < 1.0).any().item()):
-            cumulative = sorted_values.softmax(dim=-1).cumsum(dim=-1)
-            removed = (p < 1.0) & (cumulative <= 1 - p)
-            removed[:, -min_keep:] = False
-            sorted_values.masked_fill_(removed, float("-inf"))
+        p = torch.as_tensor(top_p, dtype=torch.float32, device=device)
+        cumulative = sorted_values.softmax(dim=-1).cumsum(dim=-1)
+        removed = cumulative <= 1 - p.reshape(-1, 1)
+        removed[:, -min_keep:] = False
+        sorted_values.masked_fill_(removed, float("-inf"))
 
     keep_sorted = torch.isfinite(sorted_values)
     if values.is_cuda and torch.version.hip is None:
@@ -357,13 +359,17 @@ def _apply_policy_unmasked(
         _check_finite_unmasked(
             scaled, None, "temperature scaling produced non-finite logits; increase temperature"
         )
-    keep_mask = _compute_sampling_keep_mask(
-        scaled.detach().clone(),
-        greedy=greedy,
-        top_k=resolved_policy.top_k,
-        top_p=resolved_policy.top_p,
-        min_tokens_to_keep=resolved_policy.min_tokens_to_keep,
-    )
+    if resolved_policy.is_greedy:
+        keep_mask = torch.isfinite(scaled)
+    else:
+        keep_mask = _compute_sampling_keep_mask(
+            scaled.detach().clone(),
+            greedy=greedy,
+            top_k=resolved_policy.top_k,
+            top_p=resolved_policy.top_p,
+            min_tokens_to_keep=resolved_policy.min_tokens_to_keep,
+            stable=True,
+        )
     masked_logits = scaled.masked_fill(~keep_mask, float("-inf"))
     log_probs = _padding_invariant_log_softmax(scaled, keep_mask)
     safe_lp = torch.where(keep_mask, log_probs, torch.zeros_like(log_probs))
@@ -574,11 +580,15 @@ def sampling_keep_mask(
     values = logits.detach().to(dtype=torch.float32, copy=True)
     temp = torch.as_tensor(temperature, dtype=torch.float32, device=values.device)
     greedy = temp < GREEDY_TEMPERATURE_EPS
-    effective_temp = torch.where(greedy, torch.ones_like(temp), temp).reshape(-1, 1)
-    values.div_(effective_temp)
+    values.div_(torch.where(greedy, 1.0, temp).reshape(-1, 1))
     if res is None or bool(res.all().item()):
         return _compute_sampling_keep_mask(
-            values, greedy=greedy, top_k=top_k, top_p=top_p, min_tokens_to_keep=min_tokens_to_keep
+            values,
+            greedy=greedy,
+            top_k=top_k,
+            top_p=top_p,
+            min_tokens_to_keep=min_tokens_to_keep,
+            stable=False,
         )
     bsz, vocab = values.shape
     full = torch.zeros((bsz, vocab), dtype=torch.bool, device=values.device)

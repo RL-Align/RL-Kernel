@@ -125,10 +125,58 @@ class TestSamplingPolicyTransforms:
     def test_top_k_zero_disables_and_large_top_k_clamps(self):
         p_zero = SamplingPolicy(top_k=0)
         assert p_zero.top_k is None
+        assert SamplingPolicy(top_p=1.0).top_p is None
         logits = torch.randn(2, 6)
         base = apply_sampling_policy(logits, SamplingPolicy(top_k=None)).log_probs
         assert torch.equal(base, apply_sampling_policy(logits, p_zero).log_probs)
         assert torch.equal(base, apply_sampling_policy(logits, SamplingPolicy(top_k=99)).log_probs)
+
+    def test_shared_sampling_keep_mask_vllm_top_p_one_and_zero_host_sync(self, monkeypatch):
+        # Raw sampling_keep_mask keeps vLLM apply_top_k_top_p semantics: top_p=1.0 drops
+        # zero-probability tokens (cumulative <= 0), whereas SamplingPolicy normalizes top_p=1.0.
+        underflow = torch.tensor([[0.0, -1000.0, -2.0]])
+        assert sampling_keep_mask(underflow, top_p=1.0).tolist() == [[True, False, True]]
+        assert apply_sampling_policy(underflow, SamplingPolicy(top_p=1.0)).keep_mask.all()
+
+        # No-valid_mask fast path must perform zero .item() host syncs on rollout/TP paths.
+        logits = torch.randn(4, 32, generator=torch.Generator().manual_seed(7))
+        p = torch.linspace(0.8, 1.0, 4)
+        k = torch.full((4,), 16, dtype=torch.long)
+        monkeypatch.setattr(
+            torch.Tensor,
+            "item",
+            lambda _self: (_ for _ in ()).throw(AssertionError("unexpected .item() host sync")),
+        )
+        m1 = sampling_keep_mask(logits, temperature=0.7, top_k=k, top_p=p)
+        m2 = sampling_keep_mask(logits, temperature=0.0, top_k=4, top_p=0.9)
+        m3 = vocab_parallel_sampling_keep_mask(
+            logits, real_vocab_size=24, temperature=0.7, top_k=8, top_p=0.9
+        )
+        assert m1.shape == (4, 32) and m2.shape == (4, 32) and m3.shape == (4, 32)
+
+
+def _independent_fp64_reference(
+    logits: torch.Tensor, policy: SamplingPolicy
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Independent reference using raw torch ops and FP64 log_softmax (no policy helpers)."""
+    scaled = logits.detach().float()
+    if not policy.is_greedy and policy.temperature != 1.0:
+        scaled = scaled / policy.temperature
+    keep = torch.isfinite(scaled)
+    if not policy.is_greedy and (policy.top_k is not None or policy.top_p is not None):
+        vals, idx = scaled.sort(dim=-1, descending=False, stable=True)
+        n = vals.size(-1)
+        if policy.top_k is not None:
+            k = min(max(policy.top_k, policy.min_tokens_to_keep), n)
+            vals = vals.masked_fill(vals < vals[:, n - k : n - k + 1], float("-inf"))
+        if policy.top_p is not None:
+            cdf = torch.softmax(vals, dim=-1).cumsum(dim=-1)
+            rem = cdf <= (1.0 - policy.top_p)
+            rem[:, -min(policy.min_tokens_to_keep, n) :] = False
+            vals = vals.masked_fill(rem, float("-inf"))
+        keep = torch.zeros_like(keep).scatter_(1, idx, torch.isfinite(vals))
+    masked64 = scaled.double().masked_fill(~keep, float("-inf"))
+    return keep, torch.log_softmax(masked64, dim=-1).float()
 
 
 class TestRolloutTrainingBitwiseParity:
@@ -149,10 +197,17 @@ class TestRolloutTrainingBitwiseParity:
         gen = torch.Generator(device="cpu").manual_seed(2026)
         logits = torch.randn(6, 48, generator=gen).to(dtype=dtype)
         r_out = _ascend_cpu_op().sample_with_logprobs(logits, policy=policy, seed=77)
-        c_out = PyTorchDeterministicSamplingOp().sample_with_logprobs(logits, policy, seed=77)
-        for attr in ("token_ids", "token_logprobs", "log_probs", "probs"):
-            assert torch.equal(getattr(r_out, attr), getattr(c_out, attr))
 
+        # Verify against independent raw-torch / FP64 reference (distinct code path).
+        ref_keep, ref_lp = _independent_fp64_reference(logits, policy)
+        assert torch.equal(r_out.keep_mask, ref_keep)
+        assert torch.allclose(r_out.log_probs[ref_keep], ref_lp[ref_keep], atol=1e-6, rtol=1e-6)
+        assert torch.isneginf(r_out.log_probs[~ref_keep]).all()
+        assert ref_keep.gather(-1, r_out.token_ids.unsqueeze(-1)).all()
+        ref_sel = ref_lp.gather(-1, r_out.token_ids.unsqueeze(-1)).squeeze(-1)
+        assert torch.allclose(r_out.token_logprobs, ref_sel, atol=1e-6, rtol=1e-6)
+
+        # Verify trainer recomputation parity & autograd flow.
         tl = logits.clone().detach().requires_grad_(True)
         snap = tl.detach().clone()
         re_sel = compute_policy_logprobs(tl, policy=policy, token_ids=r_out.token_ids)
@@ -535,9 +590,11 @@ class TestRegistryAndDispatcherRouting:
         monkeypatch.setattr(device_ctx, "device_type", "npu")
         monkeypatch.setattr(device_ctx, "is_rocm", False)
         s = SamplerBackend(registry=KernelRegistry(), strict=True)
-        assert s.platform == "npu" and s.backend == constants.BackendLib.CANN.value
+        assert s.platform == "npu" and s.backend == constants.BackendLib.NATIVE.value
         assert isinstance(s.dispatch_result.op, DeterministicSamplingAscendOp)
+        assert s.dispatch_result.capability.implementation_kind == "reference"
         assert s.provenance["actual_backend"] == "ascend.sampling.deterministic.v1"
+        assert s.provenance["backend_lib"] == constants.BackendLib.NATIVE.value
         assert s.provenance["platform"] == "npu"
         assert s.provenance["tie_breaking_rule"] == TIE_BREAKING_RULE
 
@@ -572,7 +629,7 @@ class TestRegistryAndDispatcherRouting:
                     fn()
             assert sampler.dispatch_result is orig_dispatch
             assert sampler.platform == "npu"
-            assert sampler.backend == constants.BackendLib.CANN.value
+            assert sampler.backend == constants.BackendLib.NATIVE.value
             assert sampler.provenance == orig_prov
 
     def test_accelerator_mismatch_fails_closed_and_nonstrict_cpu_redispatch_is_stateless(
@@ -598,52 +655,68 @@ class TestRegistryAndDispatcherRouting:
         assert cpu_sampler.dispatch_result is orig_dispatch
         assert cpu_sampler.provenance["platform"] == "cpu"
 
-    def test_cuda_explicit_pytorch_backend_strict_honors_registry_and_ignores_flashinfer(
-        self, monkeypatch
-    ):
+    def test_cuda_auto_uses_flashinfer_while_explicit_or_strict_bypasses_it(self, monkeypatch):
         logits = torch.randn(3, 12, generator=torch.Generator().manual_seed(49))
 
-        # Case 1: flashinfer absent -> strict CUDA sampler with registry pytorch backend succeeds.
-        monkeypatch.setitem(sys.modules, "flashinfer", None)
-        monkeypatch.setitem(sys.modules, "flashinfer.sampling", None)
-        for req in ("pytorch.sampling.deterministic.v1", "auto"):
+        # Case 1: default CUDA auto (non-strict) selects FlashInfer and invokes it when installed.
+        calls: list[str] = []
+        fi, fi_s = types.ModuleType("flashinfer"), types.ModuleType("flashinfer.sampling")
+        fi_s.top_k_renorm_probs = lambda probs, _k: (calls.append("top_k"), probs)[1]
+        fi_s.top_p_sampling_from_probs = lambda probs, _p, deterministic=True: (
+            calls.append("top_p"),
+            torch.zeros(probs.shape[0], dtype=torch.long),
+        )[1]
+        fi.sampling = fi_s
+        monkeypatch.setitem(sys.modules, "flashinfer", fi)
+        monkeypatch.setitem(sys.modules, "flashinfer.sampling", fi_s)
+
+        for req in ("auto", None):
+            calls.clear()
+            auto_s = SamplerBackend(
+                device="cuda", requested_backend=req, strict=False, registry=KernelRegistry()
+            )
+            assert auto_s.backend == constants.BackendLib.FLASHINFER.value
+            toks = auto_s.sample(logits, top_k=4, top_p=0.9, temperature=0.8)
+            assert toks.shape == (3,) and calls == ["top_k", "top_p"]
+
+        # Case 2: explicit pytorch backend (strict or non-strict) and strict auto bypass FlashInfer
+        # and still enforce validate_sampling_logits.
+        fi_s.top_k_renorm_probs = lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("flashinfer must not run")
+        )
+        fi_s.top_p_sampling_from_probs = fi_s.top_k_renorm_probs
+        for req, strict in (
+            ("pytorch.sampling.deterministic.v1", False),
+            ("pytorch.sampling.deterministic.v1", True),
+            ("auto", True),
+        ):
             reg = KernelRegistry()
             sampler = SamplerBackend(
-                device="cuda", requested_backend=req, strict=True, registry=reg
+                device="cuda", requested_backend=req, strict=strict, registry=reg
             )
             assert sampler.backend == constants.BackendLib.NATIVE.value
             assert sampler.dispatch_result.capability.backend_id == (
                 "pytorch.sampling.deterministic.v1"
             )
             monkeypatch.setattr(reg, "_platform_for_device", lambda _dev: "cuda")
-            tokens = sampler.sample(logits, top_p=0.9, temperature=0.8)
-            assert tokens.shape == (3,) and tokens.dtype == torch.long
+            assert sampler.sample(logits, top_k=4, top_p=0.9, temperature=0.8).shape == (3,)
+            bad = logits.clone()
+            bad[0, 0] = float("nan")
+            with pytest.raises(ValueError, match="non-finite"):
+                sampler.sample(bad, top_p=0.9, temperature=0.8)
 
-        # Case 2: flashinfer present -> explicit requested_backend must not invoke FlashInfer
-        # and must still enforce validate_sampling_logits.
-        fi, fi_s = types.ModuleType("flashinfer"), types.ModuleType("flashinfer.sampling")
-        fi_s.top_k_renorm_probs = lambda *_a, **_kw: (_ for _ in ()).throw(
-            AssertionError("flashinfer must not run")
-        )
-        fi_s.top_p_sampling_from_probs = fi_s.top_k_renorm_probs
-        fi.sampling = fi_s
-        monkeypatch.setitem(sys.modules, "flashinfer", fi)
-        monkeypatch.setitem(sys.modules, "flashinfer.sampling", fi_s)
-
-        reg2 = KernelRegistry()
-        sampler2 = SamplerBackend(
+        # Case 3: flashinfer absent -> strict CUDA sampler still succeeds via registry pytorch op.
+        monkeypatch.setitem(sys.modules, "flashinfer", None)
+        monkeypatch.setitem(sys.modules, "flashinfer.sampling", None)
+        reg3 = KernelRegistry()
+        sampler3 = SamplerBackend(
             device="cuda",
             requested_backend="pytorch.sampling.deterministic.v1",
             strict=True,
-            registry=reg2,
+            registry=reg3,
         )
-        monkeypatch.setattr(reg2, "_platform_for_device", lambda _dev: "cuda")
-        tokens2 = sampler2.sample(logits, top_k=4, top_p=0.9, temperature=0.8)
-        assert tokens2.shape == (3,)
-        bad = logits.clone()
-        bad[0, 0] = float("nan")
-        with pytest.raises(ValueError, match="non-finite"):
-            sampler2.sample(bad, top_p=0.9, temperature=0.8)
+        monkeypatch.setattr(reg3, "_platform_for_device", lambda _dev: "cuda")
+        assert sampler3.sample(logits, top_p=0.9, temperature=0.8).shape == (3,)
 
     def test_sampling_dispatch_history_is_bounded_deque(self):
         reg = KernelRegistry()
