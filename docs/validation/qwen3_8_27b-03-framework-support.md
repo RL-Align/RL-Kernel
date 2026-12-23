@@ -54,7 +54,7 @@ needs an open PR.
 | Load, released checkpoint | both sides | | not run (rows 62, 64) | unverified |
 | Train provider | `vime_plugins.models.qwen3_5` with `--qwen-gdn-implementation megatron` | VIME main | ran: import only | pass |
 | GDN forward / backward | Megatron `GatedDeltaNet`, FLA chunk kernel | GDN module on Megatron `main` and `dev`; pinned commit is `dev` | ran: Megatron unit tests, 1 GPU | 27 passed, 1 skipped; decode 4 passed |
-| Attention output gate | Megatron `attention_output_gate` | **Megatron `dev` only** (file absent on `main`) | ran: Megatron unit tests | 50 passed |
+| Attention output gate | Megatron `attention_output_gate` option, which VIME sets | option in `attention.py` and `transformer_config.py` on Megatron `main` (since `65dccab`) and `dev`; the `attention_output_gate.py` helper and `test_attention_output_gate.py` are on the pinned `dev` commit only | ran on the pinned commit: Megatron unit tests; not run on `main` | 50 passed |
 | Full 64-layer training step | VIME actor + Megatron | | not run (row 05) | unverified |
 | TP / CP / SP for GDN | Megatron native GDN | Megatron `dev` | not run: a 4-rank run of these tests did not finish | unverified |
 | Rollout, GDN prefill | FlashInfer kernel (`requested=auto`); the CuTe-DSL Blackwell kernel on SM100, a JIT-compiled FlashInfer kernel on SM90 | vLLM main | ran (SM90, SM100) | pass |
@@ -81,7 +81,8 @@ B200 with the same counts, and has not been rerun on the H100.
    sequences in deterministic mode (read in `gdn.py`). VIME passes packed sequences.
 2. **Training and rollout run different GDN code.** Training uses pip FLA 0.5.2; rollout uses
    FlashInfer for prefill and vLLM's vendored FLA for decode.
-3. **The Megatron pin is a `dev` commit.** Moving to `main` loses the attention output gate.
+3. **The Megatron pin is a `dev` commit.** `main` has the `attention_output_gate` option but not the helper
+   module or its unit tests, so the 50 passed above do not carry over to `main`; a move needs that checked again.
 4. **One logprob field.** VIME starts vLLM with `processed_logprobs`; the raw model logp that
    RFC §4 item 14 asks for is not part of the native path (row 25).
 
