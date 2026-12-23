@@ -52,6 +52,14 @@ torch::Tensor det_gemm_rowwise_ascend_fwd_fp32(
     torch::optional<torch::Tensor> bias = torch::nullopt,
     bool rhs_transposed = false);
 
+torch::Tensor fused_linear_logp_ascend_tiles(
+    torch::Tensor hidden, torch::Tensor weight, torch::optional<torch::Tensor> bias,
+    torch::Tensor target, torch::optional<torch::Tensor> inverse_temperature, torch::Tensor ranges);
+
+torch::Tensor fused_linear_logp_ascend_stats(
+    torch::Tensor hidden, torch::Tensor weight, torch::optional<torch::Tensor> bias,
+    torch::Tensor target, torch::optional<torch::Tensor> inverse_temperature);
+
 torch::Tensor fused_linear_logp_ascend_forward(torch::Tensor hidden,
                                                torch::Tensor weight,
                                                torch::optional<torch::Tensor> bias,
@@ -144,6 +152,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("lm_head_ascend",
           &lm_head_ascend_forward,
           "Batch-invariant LM-head projection (Ascend C forward)");
+    m.def("fused_linear_logp_ascend_tiles", &fused_linear_logp_ascend_tiles,
+          "Centered statistics for contiguous ranges of the local vocabulary");
+    m.def("fused_linear_logp_ascend_stats", &fused_linear_logp_ascend_stats,
+          "Local maximum, centered sum-exp and selected logit per row (Ascend C)");
     m.def("fused_linear_logp_ascend",
           &fused_linear_logp_ascend_forward,
           "Batch-invariant fused linear log-probability (Ascend C forward)");

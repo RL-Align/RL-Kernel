@@ -1066,6 +1066,35 @@ class LinearLogpWrapper:
         target: str = "training",
         temperature: float | torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if hidden.device.type == "npu":
+            from rl_engine.backends.ascend.logprob.linear_logp import FusedLinearLogpAscendOp
+
+            if hidden.ndim != 2 or target_ids.device != hidden.device:
+                raise ValueError("strict Ascend linear_logp needs local [T,H] hidden and targets")
+            temp = self._temperature_tensor(temperature, rows=hidden.size(0), device=hidden.device)
+            ascend = FusedLinearLogpAscendOp()
+            result = ascend(
+                hidden,
+                lm_head_weight,
+                target_ids,
+                bias,
+                tp_group=tp_group,
+                vocab_start_index=vocab_start_index,
+                global_vocab_size=global_vocab_size,
+                real_vocab_size=real_vocab_size,
+                strict=True,
+                inverse_temperature=None if temp is None else temp.reciprocal(),
+            )
+            self._last_provenance = {
+                **ascend.last_run,
+                "target": target,
+                "runtime_platform": "npu",
+                "deterministic_linear_logp": True,
+                "strict_entrypoint": "ascend_fused_linear_logp",
+                "triton_used": False,
+                "tp_group_present": tp_group is not None,
+            }
+            return result
         if target_ids.device != hidden.device:
             raise ValueError("linear_logp target_ids must share hidden device")
         tensor_parallel, requested_global_vocab, real = self._validate_contract(
