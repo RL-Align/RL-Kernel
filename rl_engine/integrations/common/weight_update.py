@@ -422,10 +422,22 @@ def _resolve_engine_hook(
 
 
 class VLLMWeightUpdateCacheFence:
-    """Fence vLLM prefix/KV/weight-derived caches during a weight update.
+    """Fence vLLM prefix/KV/weight-derived caches across a weight update.
 
-    The fence fails closed when the runtime does not expose explicit hooks for
-    prefix-cache reset, KV-cache reset and weight-derived cache refresh.
+    The fence separates pre-install invalidation from post-install rebuild:
+
+    1. :meth:`fence_weight_update` runs during ``begin_weight_update`` (after
+       in-flight requests drain and before new weights are installed).  It
+       validates that all required hooks—including ``refresh_weight_cache``—are
+       present upfront (failing closed before touching weights) and invokes
+       ``reset_prefix_cache`` followed by ``reset_kv_cache`` so stale prefix/KV
+       entries cannot survive across parameter versions.
+    2. :meth:`refresh_weight_caches` runs after new weights are installed in
+       ``stage_weight_update`` and before requests are unfenced.  It invokes
+       ``refresh_weight_cache`` (or ``invalidate_weight_caches`` /
+       ``reset_weight_cache``) so any engine that recomputes derived weight
+       caches (packed/quantized/NZ buffers, scales, etc.) rebuilds them from
+       the newly installed weights rather than the previous version.
     """
 
     def __init__(
@@ -446,9 +458,9 @@ class VLLMWeightUpdateCacheFence:
         self.require_runtime_hooks = bool(require_runtime_hooks)
         self.history: list[dict[str, Any]] = []
 
-    def fence_weight_update(self, target_version: int, *, cache_epoch: int) -> dict[str, Any]:
-        version = _expect_version_int(target_version, "target_version")
-        epoch = _expect_version_int(cache_epoch, "cache_epoch")
+    def _resolve_hooks(
+        self,
+    ) -> tuple[dict[str, tuple[Optional[Callable[..., Any]], Optional[str]]], list[str]]:
         resolved: dict[str, tuple[Optional[Callable[..., Any]], Optional[str]]] = {
             "reset_prefix_cache": _resolve_engine_hook(
                 self.engine,
@@ -473,9 +485,20 @@ class VLLMWeightUpdateCacheFence:
                 + ", ".join(missing)
                 + ". Provide explicit callables or engine methods before updating weights."
             )
+        return resolved, missing
+
+    def _invoke_hooks(
+        self,
+        hook_names: Sequence[str],
+        *,
+        version: int,
+        epoch: int,
+        phase: str,
+    ) -> dict[str, Any]:
+        resolved, missing = self._resolve_hooks()
         calls: list[dict[str, Any]] = []
         try:
-            for name in ("reset_prefix_cache", "reset_kv_cache", "refresh_weight_cache"):
+            for name in hook_names:
                 hook, source = resolved[name]
                 if hook is not None:
                     outcome = hook()
@@ -494,6 +517,7 @@ class VLLMWeightUpdateCacheFence:
                 f"vLLM cache fence failed for weight version {version}: {exc}"
             ) from exc
         record = {
+            "phase": phase,
             "target_version": version,
             "cache_epoch": epoch,
             "calls": calls,
@@ -502,6 +526,30 @@ class VLLMWeightUpdateCacheFence:
         }
         self.history.append(record)
         return record
+
+    def fence_weight_update(self, target_version: int, *, cache_epoch: int) -> dict[str, Any]:
+        """Validate all hooks upfront and reset prefix + KV caches pre-install."""
+
+        version = _expect_version_int(target_version, "target_version")
+        epoch = _expect_version_int(cache_epoch, "cache_epoch")
+        return self._invoke_hooks(
+            ("reset_prefix_cache", "reset_kv_cache"),
+            version=version,
+            epoch=epoch,
+            phase="pre_install",
+        )
+
+    def refresh_weight_caches(self, target_version: int, *, cache_epoch: int) -> dict[str, Any]:
+        """Refresh weight-derived runtime caches after new weights are installed."""
+
+        version = _expect_version_int(target_version, "target_version")
+        epoch = _expect_version_int(cache_epoch, "cache_epoch")
+        return self._invoke_hooks(
+            ("refresh_weight_cache",),
+            version=version,
+            epoch=epoch,
+            phase="post_install",
+        )
 
 
 @dataclass
@@ -540,6 +588,8 @@ class BarrierRolloutWorker(Protocol):
     def finalize_weight_update(self, manifest: WeightUpdateManifest) -> WeightUpdateAck: ...
 
     def commit_weight_update(self, manifest: WeightUpdateManifest) -> WeightUpdateAck: ...
+
+    def unfence_weight_update(self, manifest: WeightUpdateManifest) -> WeightUpdateAck: ...
 
     def abort_weight_update(self, reason: str) -> None: ...
 
@@ -607,6 +657,8 @@ def _normalize_ack(
     *,
     worker_id: str,
     manifest: WeightUpdateManifest,
+    expected_cache_epoch: Optional[int] = None,
+    expected_barrier_epoch: Optional[int] = None,
 ) -> dict[str, Any]:
     if ack is None:
         raise WeightUpdateAckError(
@@ -646,13 +698,35 @@ def _normalize_ack(
             f"mismatched acknowledgement from rollout worker {worker_id!r}: "
             f"expected weight_version {manifest.weight_version}, got {weight_version}"
         )
+    cache_epoch = _ack_field(ack, "cache_epoch")
+    if not _is_strict_int(cache_epoch) or cache_epoch < 1:
+        raise WeightUpdateAckError(
+            f"rollout worker {worker_id!r} returned invalid acknowledgement cache_epoch "
+            f"{cache_epoch!r} for update {manifest.update_id}: expected an integer >= 1"
+        )
+    if expected_cache_epoch is not None and cache_epoch != expected_cache_epoch:
+        raise WeightUpdateAckError(
+            f"mismatched acknowledgement cache_epoch from rollout worker {worker_id!r}: "
+            f"expected {expected_cache_epoch}, got {cache_epoch}"
+        )
+    barrier_epoch = _ack_field(ack, "barrier_epoch")
+    if not _is_strict_int(barrier_epoch) or barrier_epoch < 1:
+        raise WeightUpdateAckError(
+            f"rollout worker {worker_id!r} returned invalid acknowledgement barrier_epoch "
+            f"{barrier_epoch!r} for update {manifest.update_id}: expected an integer >= 1"
+        )
+    if expected_barrier_epoch is not None and barrier_epoch != expected_barrier_epoch:
+        raise WeightUpdateAckError(
+            f"mismatched acknowledgement barrier_epoch from rollout worker {worker_id!r}: "
+            f"expected {expected_barrier_epoch}, got {barrier_epoch}"
+        )
     return {
         "worker_id": worker_id,
         "update_id": update_id,
         "weight_version": weight_version,
         "status": status,
-        "cache_epoch": _ack_field(ack, "cache_epoch"),
-        "barrier_epoch": _ack_field(ack, "barrier_epoch"),
+        "cache_epoch": cache_epoch,
+        "barrier_epoch": barrier_epoch,
         "detail": detail,
         "acknowledged": True,
     }
@@ -663,6 +737,8 @@ def _normalize_barrier_token(
     *,
     worker_id: str,
     target_version: int,
+    previous_cache_epoch: Optional[int] = None,
+    previous_barrier_epoch: Optional[int] = None,
 ) -> dict[str, Any]:
     if token is None:
         raise WeightUpdateBarrierError(
@@ -702,6 +778,28 @@ def _normalize_barrier_token(
             f"mismatched barrier token from rollout worker {worker_id!r}: "
             f"expected target_version {target_version}, got {reported_version}"
         )
+    cache_epoch = result.get("cache_epoch")
+    if not _is_strict_int(cache_epoch) or cache_epoch < 1:
+        raise WeightUpdateBarrierError(
+            f"rollout worker {worker_id!r} returned invalid barrier token cache_epoch "
+            f"{cache_epoch!r}: expected an integer >= 1"
+        )
+    if previous_cache_epoch is not None and cache_epoch <= previous_cache_epoch:
+        raise WeightUpdateBarrierError(
+            f"rollout worker {worker_id!r} did not advance cache_epoch during barrier "
+            f"(got {cache_epoch}, previous {previous_cache_epoch})"
+        )
+    barrier_epoch = result.get("barrier_epoch")
+    if not _is_strict_int(barrier_epoch) or barrier_epoch < 1:
+        raise WeightUpdateBarrierError(
+            f"rollout worker {worker_id!r} returned invalid barrier token barrier_epoch "
+            f"{barrier_epoch!r}: expected an integer >= 1"
+        )
+    if previous_barrier_epoch is not None and barrier_epoch <= previous_barrier_epoch:
+        raise WeightUpdateBarrierError(
+            f"rollout worker {worker_id!r} did not advance barrier_epoch during barrier "
+            f"(got {barrier_epoch}, previous {previous_barrier_epoch})"
+        )
     return result
 
 
@@ -732,6 +830,7 @@ class WeightUpdateCoordinator:
                 "activate_weight_update",
                 "finalize_weight_update",
                 "commit_weight_update",
+                "unfence_weight_update",
                 "abort_weight_update",
             ):
                 if not callable(getattr(worker, method, None)):
@@ -743,6 +842,8 @@ class WeightUpdateCoordinator:
         self.active_weight_version: Optional[int] = None
         self.active_manifest: Optional[WeightUpdateManifest] = None
         self.update_epoch = 0
+        self._worker_cache_epochs: dict[str, int] = {}
+        self._worker_barrier_epochs: dict[str, int] = {}
         self._pending_manifest: Optional[WeightUpdateManifest] = None
         self._pending_changed_tensors: list[str] = []
         self._pending_require_parameter_change: Optional[bool] = None
@@ -948,15 +1049,27 @@ class WeightUpdateCoordinator:
         activated: list[str] = []
         finalized: list[str] = []
         committed: list[str] = []
+        unfenced: list[str] = []
         previous_manifest = self.active_manifest
         try:
             for worker_id in worker_ids:
                 worker = self._workers[worker_id]
+                pre_cache_epoch = getattr(worker, "cache_epoch", None)
+                prev_cache_epoch = self._worker_cache_epochs.get(worker_id)
+                if _is_strict_int(pre_cache_epoch):
+                    prev_cache_epoch = (
+                        pre_cache_epoch
+                        if prev_cache_epoch is None
+                        else max(prev_cache_epoch, pre_cache_epoch)
+                    )
+                prev_barrier_epoch = self._worker_barrier_epochs.get(worker_id)
                 token = worker.begin_weight_update(pending.weight_version, timeout=timeout)
                 tokens[worker_id] = _normalize_barrier_token(
                     token,
                     worker_id=worker_id,
                     target_version=pending.weight_version,
+                    previous_cache_epoch=prev_cache_epoch,
+                    previous_barrier_epoch=prev_barrier_epoch,
                 )
             for worker_id in worker_ids:
                 worker = self._workers[worker_id]
@@ -965,6 +1078,8 @@ class WeightUpdateCoordinator:
                     ack,
                     worker_id=worker_id,
                     manifest=pending,
+                    expected_cache_epoch=tokens[worker_id]["cache_epoch"],
+                    expected_barrier_epoch=tokens[worker_id]["barrier_epoch"],
                 )
             missing_ack = sorted(set(worker_ids) - set(acks))
             if missing_ack:
@@ -974,25 +1089,61 @@ class WeightUpdateCoordinator:
             for worker_id in worker_ids:
                 worker = self._workers[worker_id]
                 ack = worker.activate_weight_update(pending)
-                _normalize_ack(ack, worker_id=worker_id, manifest=pending)
+                _normalize_ack(
+                    ack,
+                    worker_id=worker_id,
+                    manifest=pending,
+                    expected_cache_epoch=tokens[worker_id]["cache_epoch"],
+                    expected_barrier_epoch=tokens[worker_id]["barrier_epoch"],
+                )
                 activated.append(worker_id)
             for worker_id in worker_ids:
                 worker = self._workers[worker_id]
                 result = worker.finalize_weight_update(pending)
-                _normalize_ack(result, worker_id=worker_id, manifest=pending)
+                _normalize_ack(
+                    result,
+                    worker_id=worker_id,
+                    manifest=pending,
+                    expected_cache_epoch=tokens[worker_id]["cache_epoch"],
+                    expected_barrier_epoch=tokens[worker_id]["barrier_epoch"],
+                )
                 finalized.append(worker_id)
-            # Two-phase commit: workers remain fenced after local finalize until
-            # every worker has finalized successfully, then all are committed.
+            # Commit while keeping every worker strictly fenced so no worker can
+            # serve the new version if a peer fails during commit.
             for worker_id in worker_ids:
                 worker = self._workers[worker_id]
                 result = worker.commit_weight_update(pending)
-                _normalize_ack(result, worker_id=worker_id, manifest=pending)
+                _normalize_ack(
+                    result,
+                    worker_id=worker_id,
+                    manifest=pending,
+                    expected_cache_epoch=tokens[worker_id]["cache_epoch"],
+                    expected_barrier_epoch=tokens[worker_id]["barrier_epoch"],
+                )
+                if getattr(worker, "update_state", None) == "idle":
+                    raise WeightUpdateBarrierError(
+                        f"rollout worker {worker_id!r} prematurely unfenced during "
+                        f"commit_weight_update for version {pending.weight_version}"
+                    )
                 committed.append(worker_id)
+            # Only after EVERY worker has acknowledged commit may we open the
+            # request fence across workers.
+            for worker_id in worker_ids:
+                worker = self._workers[worker_id]
+                result = worker.unfence_weight_update(pending)
+                _normalize_ack(
+                    result,
+                    worker_id=worker_id,
+                    manifest=pending,
+                    expected_cache_epoch=tokens[worker_id]["cache_epoch"],
+                    expected_barrier_epoch=tokens[worker_id]["barrier_epoch"],
+                )
+                unfenced.append(worker_id)
         except Exception as exc:
             reason = f"weight update to version {pending.weight_version} failed: {exc}"
             self._blocked_reason = reason
             aborts: dict[str, dict[str, Any]] = {}
-            committed_set = set(committed)
+            committed_set = set(committed) | set(unfenced)
             hard_fence_required = False
             for worker_id in worker_ids:
                 worker = self._workers[worker_id]
@@ -1118,6 +1269,9 @@ class WeightUpdateCoordinator:
                 )
         self.active_weight_version = pending.weight_version
         self.active_manifest = pending
+        for worker_id in worker_ids:
+            self._worker_cache_epochs[worker_id] = tokens[worker_id]["cache_epoch"]
+            self._worker_barrier_epochs[worker_id] = tokens[worker_id]["barrier_epoch"]
         self._pending_manifest = None
         self._pending_changed_tensors = []
         self._pending_require_parameter_change = None
@@ -1136,6 +1290,7 @@ class WeightUpdateCoordinator:
             "activated_worker_ids": activated,
             "finalized_worker_ids": finalized,
             "committed_worker_ids": committed,
+            "unfenced_worker_ids": unfenced,
             "finished_at": time.perf_counter(),
         }
         self.last_update_record = record
@@ -1271,6 +1426,7 @@ class WeightUpdateCoordinator:
             worker_version = getattr(worker, "active_weight_version", None)
             worker_state = getattr(worker, "update_state", None)
             quarantine = getattr(worker, "quarantine_reason", None)
+            failed_reason = getattr(worker, "failed_update_reason", None)
             if quarantine:
                 mismatches[worker_id] = {
                     "quarantined": True,
@@ -1285,10 +1441,15 @@ class WeightUpdateCoordinator:
                     "expected_version": self.active_weight_version,
                 }
                 continue
-            if worker_state not in (None, "idle"):
+            if worker_state not in (None, "idle") or failed_reason:
                 recover = getattr(worker, "recover_from_failed_update", None)
                 if not callable(recover):
-                    mismatches[worker_id] = {"worker_state": worker_state}
+                    mismatch: dict[str, Any] = {}
+                    if worker_state not in (None, "idle"):
+                        mismatch["worker_state"] = worker_state
+                    if failed_reason:
+                        mismatch["failed_update_reason"] = str(failed_reason)
+                    mismatches[worker_id] = mismatch
                     continue
                 try:
                     recover()
@@ -1296,11 +1457,16 @@ class WeightUpdateCoordinator:
                     mismatches[worker_id] = {"recover_error": str(exc)}
                     continue
                 remaining_quarantine = getattr(worker, "quarantine_reason", None)
+                remaining_failed_reason = getattr(worker, "failed_update_reason", None)
                 post_state = getattr(worker, "update_state", None)
                 post_version = getattr(worker, "active_weight_version", None)
                 if remaining_quarantine:
                     mismatches[worker_id] = {
                         "quarantine_reason": str(remaining_quarantine)
+                    }
+                elif remaining_failed_reason:
+                    mismatches[worker_id] = {
+                        "failed_update_reason": str(remaining_failed_reason)
                     }
                 elif post_state not in (None, "idle"):
                     mismatches[worker_id] = {

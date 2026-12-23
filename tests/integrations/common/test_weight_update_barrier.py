@@ -126,6 +126,8 @@ class _FakeRolloutBarrierWorker:
             return
         m, w = self._committed
         self.weight_install_adapter.install(m, w)
+        if self.cache_fence is not None:
+            self.cache_fence.refresh_weight_caches(m.weight_version, cache_epoch=self.cache_epoch)
         self.active_weight_version, self.active_weight_update_id = m.weight_version, m.update_id
         self.shared_weights = dict(w)
 
@@ -152,6 +154,8 @@ class _FakeRolloutBarrierWorker:
         return self._ack(m)
 
     def activate_weight_update(self, m):
+        if self.cache_fence is not None:
+            self.cache_fence.refresh_weight_caches(m.weight_version, cache_epoch=self.cache_epoch)
         self.update_state = "activated"
         return self._ack(m)
 
@@ -168,9 +172,15 @@ class _FakeRolloutBarrierWorker:
         )
         self._staged = None
         self.active_weight_version, self.active_weight_update_id = m.weight_version, m.update_id
-        self.shared_weights, self.update_state = dict(self._committed[1]), "idle"
+        self.shared_weights, self.update_state = dict(self._committed[1]), "committed"
         if prev_id and prev_id != m.update_id:
             self.bridge.release(prev_id)
+        return self._ack(m)
+
+    def unfence_weight_update(self, m):
+        if self.update_state != "committed" or self.active_weight_update_id != m.update_id:
+            raise WeightUpdateBarrierError(f"cannot unfence in state {self.update_state!r}")
+        self.update_state = "idle"
         return self._ack(m)
 
     def abort_weight_update(self, reason: str):
@@ -377,14 +387,19 @@ def test_vllm_cache_fence_ordering_and_missing_hook_fail_closed():
     events: list[str] = []
     engine = RecordingEngine(events)
     fence = VLLMWeightUpdateCacheFence(engine)
-    record = fence.fence_weight_update(3, cache_epoch=7)
-    assert [call["hook"] for call in record["calls"]] == [
+    pre_record = fence.fence_weight_update(3, cache_epoch=7)
+    assert pre_record["phase"] == "pre_install"
+    assert [call["hook"] for call in pre_record["calls"]] == [
         "reset_prefix_cache",
         "reset_kv_cache",
-        "refresh_weight_cache",
     ]
+    assert events == ["reset_prefix_cache", "reset_kv_cache"]
+    assert pre_record["missing_hooks"] == []
+
+    post_record = fence.refresh_weight_caches(3, cache_epoch=7)
+    assert post_record["phase"] == "post_install"
+    assert [call["hook"] for call in post_record["calls"]] == ["refresh_weight_cache"]
     assert events == ["reset_prefix_cache", "reset_kv_cache", "refresh_weight_cache"]
-    assert record["missing_hooks"] == []
 
     explicit_calls: list[str] = []
     explicit = VLLMWeightUpdateCacheFence(
@@ -394,10 +409,37 @@ def test_vllm_cache_fence_ordering_and_missing_hook_fail_closed():
         refresh_weight_cache=lambda: explicit_calls.append("weight"),
     )
     explicit.fence_weight_update(4, cache_epoch=8)
+    explicit.refresh_weight_caches(4, cache_epoch=8)
     assert explicit_calls == ["prefix", "kv", "weight"]
+
+    # Missing refresh_weight_cache still fails closed upfront during fence_weight_update.
+    with pytest.raises(WeightBridgeUnavailableError, match="refresh_weight_cache"):
+        VLLMWeightUpdateCacheFence(
+            object(),
+            reset_prefix_cache=lambda: True,
+            reset_kv_cache=lambda: True,
+        ).fence_weight_update(1, cache_epoch=1)
 
     with pytest.raises(WeightBridgeUnavailableError, match="lacks runtime hooks"):
         VLLMWeightUpdateCacheFence(object()).fence_weight_update(1, cache_epoch=1)
+
+    # Full coordinator update installs weights BEFORE refresh_weight_cache runs.
+    coord_events: list[str] = []
+    coord_engine = RecordingEngine(coord_events)
+    publisher = AscendSharedMemoryTensorBridge(source_worker="trainer", source_rank=0)
+    coordinator = WeightUpdateCoordinator(
+        publisher, {"rollout-0": _make_executor("rollout-0", engine=coord_engine)}
+    )
+    try:
+        coordinator.publish_and_apply(_model(), weight_version=0, metadata={"step": 0})
+        assert coord_events == [
+            "reset_prefix_cache",
+            "reset_kv_cache",
+            "reload_weights",
+            "refresh_weight_cache",
+        ]
+    finally:
+        coordinator.close()
 
 
 def test_coordinator_v0_v1_update_requires_all_acks_and_changes_bytes():
@@ -672,6 +714,22 @@ def _gloo_rollout_child(rank: int, world_size: int, init_file: str, manifest_v0,
             with pytest.raises(WeightUpdateBarrierError):
                 executor.begin_request(expected_weight_version=manifest.weight_version)
             executor.commit_weight_update(manifest)
+            committed = [None] * world_size
+            dist.all_gather_object(
+                committed,
+                {
+                    "weight_version": executor.active_weight_version,
+                    "state": executor.update_state,
+                },
+            )
+            assert all(
+                item["state"] == "committed"
+                and item["weight_version"] == manifest.weight_version
+                for item in committed
+            )
+            with pytest.raises(WeightUpdateBarrierError):
+                executor.begin_request(expected_weight_version=manifest.weight_version)
+            executor.unfence_weight_update(manifest)
             all_versions = [None] * world_size
             dist.all_gather_object(all_versions, executor.active_weight_version)
             assert all_versions == [manifest.weight_version] * world_size
@@ -743,12 +801,26 @@ def test_commit_failure_rolls_back_all_workers_without_v1_v0_split(failure_mode)
         v0 = coordinator.publish(model, weight_version=0, metadata={"step": 0})
         coordinator.apply_update(v0)
         v0_weight = engines["rollout-0"].loaded["0.weight"].clone()
+        worker_a = executors["rollout-0"]
         worker_b = executors["rollout-1"]
         original_commit = worker_b.commit_weight_update
+        probe_results: list[str] = []
 
         def failing_commit(manifest):
             if failure_mode == "after_inner":
                 original_commit(manifest)
+            # Probe worker A from inside B's failing commit: A has already
+            # completed commit_weight_update, so it must stay strictly fenced
+            # and refuse both v1 and v0 requests until unfence/rollback runs.
+            assert worker_a.update_state == "committed"
+            for probed_version in (1, 0):
+                try:
+                    lease = worker_a.begin_request(expected_weight_version=probed_version)
+                except WeightUpdateBarrierError as exc:
+                    probe_results.append(f"blocked_v{probed_version}:{exc}")
+                else:
+                    worker_a.end_request(lease.request_id)
+                    probe_results.append(f"SERVED_V{probed_version}")
             raise RuntimeError("injected B commit failure")
 
         worker_b.commit_weight_update = failing_commit
@@ -757,6 +829,8 @@ def test_commit_failure_rolls_back_all_workers_without_v1_v0_split(failure_mode)
         with pytest.raises(WeightUpdateBarrierError, match="injected B commit failure"):
             coordinator.apply_update(v1)
 
+        assert len(probe_results) == 2
+        assert all(item.startswith("blocked_") for item in probe_results)
         assert coordinator.active_weight_version == 0
         assert coordinator.is_blocked is True
         assert publisher.update_status(v1.update_id) == "released"
@@ -1095,6 +1169,12 @@ def test_vllm_reload_adapters_gate_npu_sync_on_is_available(monkeypatch):
     npu_state["available"] = True
     in_proc._synchronize_device()  # noqa: SLF001
     ckpt._synchronize_device()  # noqa: SLF001
+    assert calls == ["npu", "cuda", "npu", "cuda"]
+
+    calls.clear()
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    in_proc._synchronize_device()  # noqa: SLF001
+    ckpt._synchronize_device()  # noqa: SLF001
     assert calls == ["npu", "npu"]
 
 
@@ -1219,5 +1299,113 @@ def test_invalid_or_missing_barrier_token_fails_closed_before_staging(bad_mode, 
             assert worker.active_weight_version == 0
             assert worker.update_state == "idle"
         assert coordinator.recover_from_failed_update()["status"] == "recovered"
+    finally:
+        coordinator.close()
+
+
+@pytest.mark.parametrize(
+    ("phase", "field", "bad_value", "match"),
+    [
+        ("token", "cache_epoch", None, "invalid barrier token cache_epoch"),
+        ("token", "cache_epoch", True, "invalid barrier token cache_epoch"),
+        ("token", "cache_epoch", 1, "did not advance cache_epoch"),
+        ("token", "barrier_epoch", None, "invalid barrier token barrier_epoch"),
+        ("token", "barrier_epoch", False, "invalid barrier token barrier_epoch"),
+        ("token", "barrier_epoch", 1, "did not advance barrier_epoch"),
+        ("stage_ack", "cache_epoch", None, "invalid acknowledgement cache_epoch"),
+        ("stage_ack", "cache_epoch", True, "invalid acknowledgement cache_epoch"),
+        ("stage_ack", "cache_epoch", 1, "mismatched acknowledgement cache_epoch"),
+        ("commit_ack", "cache_epoch", 1, "mismatched acknowledgement cache_epoch"),
+        ("unfence_ack", "barrier_epoch", 1, "mismatched acknowledgement barrier_epoch"),
+    ],
+)
+def test_cache_and_barrier_epoch_validation_fails_closed(phase, field, bad_value, match):
+    model = _model()
+    publisher = AscendSharedMemoryTensorBridge(source_worker="trainer", source_rank=0)
+    executors = {f"rollout-{i}": _make_executor(f"rollout-{i}") for i in range(2)}
+    coordinator = WeightUpdateCoordinator(publisher, executors)
+    try:
+        coordinator.apply_update(coordinator.publish(model, weight_version=0, metadata={"step": 0}))
+        worker = executors["rollout-1"]
+        if phase == "token":
+            orig = worker.begin_weight_update
+
+            def _bad_begin(target_version, *, timeout=30.0):
+                tok = orig(target_version, timeout=timeout)
+                return replace(tok, **{field: bad_value})
+
+            worker.begin_weight_update = _bad_begin
+        else:
+            method_name = {
+                "stage_ack": "stage_weight_update",
+                "commit_ack": "commit_weight_update",
+                "unfence_ack": "unfence_weight_update",
+            }[phase]
+            orig = getattr(worker, method_name)
+
+            def _bad_ack(manifest, _orig=orig):
+                ack = _orig(manifest)
+                return replace(ack, **{field: bad_value})
+
+            setattr(worker, method_name, _bad_ack)
+
+        _mutate_model(model, 0.5)
+        v1 = coordinator.publish(model, weight_version=1, metadata={"step": 1})
+        with pytest.raises(WeightUpdateBarrierError, match=match):
+            coordinator.apply_update(v1)
+        assert coordinator.active_weight_version == 0
+        assert coordinator.is_blocked is True
+        assert publisher.update_status(v1.update_id) == "released"
+    finally:
+        coordinator.close()
+
+
+def test_recover_from_failed_update_checks_and_clears_failed_update_reason():
+    model = _model()
+    publisher = AscendSharedMemoryTensorBridge(source_worker="trainer", source_rank=0)
+    executor = _make_executor("rollout-0", engine=RecordingEngine())
+    coordinator = WeightUpdateCoordinator(publisher, {"rollout-0": executor})
+    try:
+        coordinator.apply_update(coordinator.publish(model, weight_version=0, metadata={"step": 0}))
+        coordinator._blocked_reason = "stale failure state"  # noqa: SLF001
+        executor.failed_update_reason = "lingering worker failure"
+        assert executor.update_state == "idle"
+
+        orig_recover = executor.recover_from_failed_update
+        executor.recover_from_failed_update = lambda: {"status": "noop"}
+        with pytest.raises(WeightUpdateBarrierError, match="failed_update_reason"):
+            coordinator.recover_from_failed_update()
+        assert coordinator.is_blocked is True
+
+        executor.recover_from_failed_update = orig_recover
+        assert coordinator.recover_from_failed_update()["status"] == "recovered"
+        assert not coordinator.is_blocked
+        assert executor.failed_update_reason is None
+    finally:
+        coordinator.close()
+
+
+def test_premature_unfence_during_commit_fails_closed():
+    model = _model()
+    publisher = AscendSharedMemoryTensorBridge(source_worker="trainer", source_rank=0)
+    executors = {f"rollout-{i}": _make_executor(f"rollout-{i}") for i in range(2)}
+    coordinator = WeightUpdateCoordinator(publisher, executors)
+    try:
+        coordinator.apply_update(coordinator.publish(model, weight_version=0, metadata={"step": 0}))
+        worker_a = executors["rollout-0"]
+        orig_commit = worker_a.commit_weight_update
+
+        def _premature_commit(manifest):
+            ack = orig_commit(manifest)
+            worker_a.update_state = "idle"
+            return ack
+
+        worker_a.commit_weight_update = _premature_commit
+        _mutate_model(model, 0.5)
+        v1 = coordinator.publish(model, weight_version=1, metadata={"step": 1})
+        with pytest.raises(WeightUpdateBarrierError, match="prematurely unfenced"):
+            coordinator.apply_update(v1)
+        assert coordinator.active_weight_version == 0
+        assert coordinator.is_blocked is True
     finally:
         coordinator.close()

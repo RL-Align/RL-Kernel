@@ -153,6 +153,10 @@ class RayRolloutWorkerHandle:
         return self._ray.get(self.actor.active_weight_version.remote())
 
     @property
+    def cache_epoch(self) -> Optional[int]:
+        return self._ray.get(self.actor.cache_epoch.remote())
+
+    @property
     def update_state(self) -> Optional[str]:
         return self._ray.get(self.actor.update_state.remote())
 
@@ -183,6 +187,9 @@ class RayRolloutWorkerHandle:
 
     def commit_weight_update(self, manifest: WeightUpdateManifest) -> Any:
         return self._ray.get(self.actor.commit_weight_update.remote(manifest))
+
+    def unfence_weight_update(self, manifest: WeightUpdateManifest) -> Any:
+        return self._ray.get(self.actor.unfence_weight_update.remote(manifest))
 
     def abort_weight_update(self, reason: str) -> Any:
         return self._ray.get(self.actor.abort_weight_update.remote(reason))
@@ -300,6 +307,9 @@ class _RayWorkerActor:
     def commit_weight_update(self, manifest: WeightUpdateManifest) -> Any:
         return self.worker.commit_weight_update(manifest)
 
+    def unfence_weight_update(self, manifest: WeightUpdateManifest) -> Any:
+        return self.worker.unfence_weight_update(manifest)
+
     def abort_weight_update(self, reason: str) -> Any:
         return self.worker.abort_weight_update(reason)
 
@@ -341,6 +351,9 @@ class _RayWorkerActor:
 
     def active_weight_version(self) -> Optional[int]:
         return getattr(self.worker, "active_weight_version", None)
+
+    def cache_epoch(self) -> Optional[int]:
+        return getattr(self.worker, "cache_epoch", None)
 
     def update_state(self) -> Optional[str]:
         return getattr(self.worker, "update_state", None)

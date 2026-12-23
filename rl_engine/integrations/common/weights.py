@@ -324,6 +324,21 @@ class VLLMIPCWeightUpdateRequestBuilder:
         return _resolve_cuda_device_uuid(device_index)
 
 
+def _synchronize_reload_devices(
+    *,
+    synchronize_npu: bool,
+    synchronize_cuda: bool,
+) -> None:
+    if synchronize_npu:
+        npu = getattr(torch, "npu", None)
+        npu_is_available = getattr(npu, "is_available", None)
+        npu_sync = getattr(npu, "synchronize", None)
+        if callable(npu_is_available) and npu_is_available() and callable(npu_sync):
+            npu_sync()
+    if synchronize_cuda and torch.cuda.is_available():
+        torch.cuda.synchronize()
+
+
 class VLLMInProcessWeightReloadAdapter:
     """
     Install a manifest through vLLM's in-process `reload_weights` utility path.
@@ -408,19 +423,10 @@ class VLLMInProcessWeightReloadAdapter:
             self.active_update_id = None
 
     def _synchronize_device(self) -> None:
-        npu = getattr(torch, "npu", None)
-        npu_is_available = getattr(npu, "is_available", None)
-        npu_sync = getattr(npu, "synchronize", None)
-        if (
-            self.synchronize_npu
-            and callable(npu_is_available)
-            and npu_is_available()
-            and callable(npu_sync)
-        ):
-            npu_sync()
-            return
-        if self.synchronize_cuda and torch.cuda.is_available():
-            torch.cuda.synchronize()
+        _synchronize_reload_devices(
+            synchronize_npu=self.synchronize_npu,
+            synchronize_cuda=self.synchronize_cuda,
+        )
 
     def _resolve_reload_weights(self) -> Any:
         reload_weights = getattr(self.engine, "reload_weights", None)
@@ -512,19 +518,10 @@ class VLLMCheckpointWeightReloadAdapter:
             self.active_update_id = None
 
     def _synchronize_device(self) -> None:
-        npu = getattr(torch, "npu", None)
-        npu_is_available = getattr(npu, "is_available", None)
-        npu_sync = getattr(npu, "synchronize", None)
-        if (
-            self.synchronize_npu
-            and callable(npu_is_available)
-            and npu_is_available()
-            and callable(npu_sync)
-        ):
-            npu_sync()
-            return
-        if self.synchronize_cuda and torch.cuda.is_available():
-            torch.cuda.synchronize()
+        _synchronize_reload_devices(
+            synchronize_npu=self.synchronize_npu,
+            synchronize_cuda=self.synchronize_cuda,
+        )
 
     def _resolve_weights_path(
         self,
