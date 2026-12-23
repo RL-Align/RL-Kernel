@@ -764,3 +764,36 @@ def silu_and_mul_clamp_quant_forward(
 def silu_and_mul_clamp_backward(
     dh: torch.Tensor, z: torch.Tensor, limit: float
 ) -> torch.Tensor: ...
+def wan_timestep_sinusoid_forward(
+    timestep: torch.Tensor,
+    num_channels: int = 256,
+    max_period: float = 10000.0,
+    check_range: bool = True,
+) -> torch.Tensor: ...
+def wan_det_linear_forward(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    activation: int = 0,
+    save_pre_activation: bool = False,
+    out_fp32: bool = False,
+) -> list[torch.Tensor]: ...
+def wan_det_linear_backward_input(
+    grad: torch.Tensor,
+    weight: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> torch.Tensor: ...
+def wan_det_linear_backward_input_partials(
+    grad: torch.Tensor,
+    weight: torch.Tensor,
+) -> torch.Tensor: ...
+def wan_det_linear_fold_chunks(
+    partial: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> torch.Tensor: ...
+def wan_det_linear_backward_weight(
+    grad: torch.Tensor,
+    x: torch.Tensor,
+    w_dtype: torch.dtype,
+    with_bias: bool = True,
+) -> list[torch.Tensor]: ...
