@@ -89,6 +89,9 @@ class TraceRecorder:
                 tensor.register_hook(self._backward_hook(identity))
 
     def _backward_hook(self, identity: dict[str, Any]) -> Callable[[torch.Tensor], None]:
+        # A gradient on a forward output does not show which backward kernel ran.
+        identity = {**identity, "kernel_id": None}
+
         def record(grad: torch.Tensor) -> None:
             dtype = str(grad.dtype).removeprefix("torch.")
             self.trace.record(phase="backward", dtype=dtype, **identity)

@@ -69,10 +69,12 @@ class _Recorder(TorchFunctionMode):
         dtype = str(output.dtype).removeprefix("torch.")
         self.trace.record(phase=self.phase, dtype=dtype, **identity)
         if self.backward and output.requires_grad:
-            # Fires only if the backward pass really reaches this output.
+            # Fires only if the backward pass really reaches this output. It does not show
+            # which backward kernel ran, so the record names none.
+            backward = {**identity, "kernel_id": None}
             output.register_hook(
                 lambda grad: self.trace.record(
-                    phase="backward", dtype=str(grad.dtype).removeprefix("torch."), **identity
+                    phase="backward", dtype=str(grad.dtype).removeprefix("torch."), **backward
                 )
             )
 

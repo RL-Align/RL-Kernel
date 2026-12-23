@@ -63,6 +63,9 @@ def test_backward_is_recorded_only_when_the_gradient_arrives():
         ("forward", "out_proj"),
         ("backward", "o_proj"),
     }
+    kernels = {(r.phase, r.tensor_role): r.kernel_id for r in recorder.trace.records}
+    assert kernels["forward", "o_proj"] == "torch.nn.modules.linear.Linear"
+    assert kernels["backward", "o_proj"] is None
 
 
 def test_wrapped_functions_are_named_after_the_kernel_and_restored():

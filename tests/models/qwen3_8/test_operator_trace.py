@@ -297,6 +297,11 @@ def test_reference_run_covers_every_site_on_both_sides(reference_traces, sites):
     }
 
 
+def test_reference_run_names_no_backward_kernel(reference_traces):
+    records = [record for side in reference_traces for record in side.records]
+    assert all((r.kernel_id is None) == (r.phase == "backward") for r in records)
+
+
 def test_reference_run_cannot_pass_strict(reference_traces, sites):
     records = [record for side in reference_traces for record in side.records]
     with pytest.raises(trace.OperatorTraceError, match="missing accumulator, split_policy"):
