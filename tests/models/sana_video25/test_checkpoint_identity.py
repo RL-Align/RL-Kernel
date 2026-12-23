@@ -37,8 +37,9 @@ def test_pin_mismatch(tmp_path, monkeypatch):
     monkeypatch.setattr(identity, "FILES", pins)
     verify_files(tmp_path, pins)  # NOTICE is longer than one read
     pins["NOTICE"]["sha256"] = "0" * 64
-    with pytest.raises(ValueError, match="NOTICE: SHA-256"):
-        verify_files(tmp_path, pins)
+    for names in (pins, reversed(pins)):
+        with pytest.raises(ValueError, match="NOTICE: SHA-256"):
+            verify_files(tmp_path, names)
     verify_files(tmp_path, ["LICENSE"])  # reads only the files it is given
     del pins["NOTICE"]
     with pytest.raises(ValueError, match="NOTICE: not pinned"):
