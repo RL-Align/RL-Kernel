@@ -192,7 +192,7 @@ def test_capture_hashes_a_documented_header_and_the_raw_bytes():
     record = TensorRecord.capture(tensor, name="probe", layout="TC", stream="audio")
     payload = b'["TC","bfloat16",[2,2]]' + struct.pack("<4H", 0x3F80, 0xC000, 0x0000, 0x8000)
     assert record == TensorRecord(
-        "probe", "audio", "TC", "bfloat16", (2, 2), hashlib.sha256(payload).hexdigest(), 0
+        "probe", "audio", "TC", "bfloat16", (2, 2), hashlib.sha256(payload).hexdigest(), 0, 2
     )
     assert record.numel == 4
 
@@ -226,7 +226,7 @@ def test_scalar_has_an_empty_layout():
     """A loss or a CPS score is a 0-d tensor."""
     record = TensorRecord.capture(torch.tensor(1.0), name="loss", layout="")
     digest = hashlib.sha256(b'["","float32",[]]' + struct.pack("<f", 1.0)).hexdigest()
-    assert record == TensorRecord("loss", None, "", "float32", (), digest, 0)
+    assert record == TensorRecord("loss", None, "", "float32", (), digest, 0, 1)
     assert TensorRecord.from_json(record.to_json()) == record and record.numel == 1
     assert not record.same_tensor(TensorRecord.capture(torch.ones(1), name="loss", layout="B"))
 
@@ -250,8 +250,11 @@ def test_capture_rejects_a_label_or_tensor_it_cannot_identify(tensor, layout, pa
 
 
 def test_capture_counts_nonfinite_values_but_a_manifest_rejects_them():
-    values = torch.tensor([[1.0, float("nan"), float("inf"), -float("inf")]])
-    assert TensorRecord.capture(values, name="probe", layout="TC").nonfinite_count == 3
+    values = torch.tensor([[1.0, 0.0, -0.0, float("nan"), float("inf"), -float("inf")]])
+    record = TensorRecord.capture(values, name="probe", layout="TC")
+    assert (record.nonfinite_count, record.nonzero_count) == (3, 4)
+    document = {**json.loads(record.to_json()), "nonzero_count": 2}
+    _rejects(TensorRecord, document, "nonfinite_count", "outside [0, 2]")
 
     for i in range(14):
         document = json.loads(_manifest_json())
@@ -370,6 +373,8 @@ def test_inputs_swapped_between_streams_are_rejected(name):
         ("inputs[3].dtype", "bfloat16", "float32"),  # the denoise mask
         ("inputs[3].shape", [1, 4, 3], "expected (1, 4, 1)"),
         ("inputs[0].nonfinite_count", -1, "outside [0, 12]"),
+        ("inputs[0].nonzero_count", 13, "outside [0, 12]"),
+        ("inputs[0].nonzero_count", -1, "outside [0, 12]"),
         ("absent_inputs[1]", "video.context_mask", "duplicate"),
     ],
 )
@@ -1192,6 +1197,41 @@ def test_tensor_over_its_limit_passes_only_if_as_close_to_fp32_as_the_official_r
     same = {**base["reference"], "dtype": "float32"}
     rejects("status", near, exact, reference=same, fp32=same)
     rejects("reference_vs_fp32.mismatched_elements", near, near, reference=same, fp32=same)
+
+
+@pytest.mark.parametrize("violations", [0, 1])
+@pytest.mark.parametrize("has_fp32", [False, True])
+def test_all_zero_reference_accepts_only_zeros(violations, has_fp32):
+    """RFC section 3, rule 6. Neither the limit nor a closer FP32 distance excuses a value."""
+
+    def verdict(value, status):
+        tensors = [torch.zeros(1, 2, 2, dtype=torch.bfloat16) for _ in range(2)]
+        tensors[0][0, 1, 1] = value
+        tensors.append(torch.full((1, 2, 2), 1e-3))
+        candidate, reference, fp32 = (
+            TensorRecord.capture(tensor, name="probe", layout="BTC") for tensor in tensors
+        )
+        difference = tensors[0].double().abs()
+        bits_differ = not candidate.same_tensor(reference)
+        first, distance = (0, 1, 1) if bits_differ else None, difference.max().item()
+        metrics = ComparisonMetrics(
+            4, 0, 0, int(bits_differ), first, violations, distance, distance, distance, 1e-12
+        )
+        # The candidate is closer to FP32 than the all-zero reference is.
+        near, far = (
+            ComparisonMetrics(4, 0, 0, 4, (0, 0, 0), 0, d, d, d, 1e-12) for d in (0.5, 1.0)
+        )
+        extra = (fp32, near, far) if has_fp32 else (None, None, None)
+        return VerdictRecord(
+            "captures[0]", "bounded", "c-v1", "l-v1", candidate, reference, metrics, *extra, status
+        )
+
+    verdict(1e-3, "fail")
+    with pytest.raises(EvidenceError, match="reference is all zeros"):
+        verdict(1e-3, "pass")
+    # -0.0 is a zero with other bits, so the usual rules apply to it.
+    for zero in (0.0, -0.0):
+        verdict(zero, "pass" if has_fp32 or not violations else "fail")
 
 
 def test_verdicts_follow_execution_order():

@@ -262,6 +262,7 @@ class TensorRecord(_Record):
     shape: tuple[int, ...]
     sha256: str
     nonfinite_count: int
+    nonzero_count: int
 
     def _validate(self) -> None:
         _require(self.dtype in TENSOR_DTYPES, "dtype", f"{self.dtype!r} is not supported")
@@ -274,24 +275,25 @@ class TensorRecord(_Record):
             f"{self.layout!r} must give one distinct capital letter to each axis of {self.shape}",
         )
         _require_sha256("sha256", self.sha256)
-        _require(
-            0 <= self.nonfinite_count <= self.numel,
-            "nonfinite_count",
-            f"{self.nonfinite_count} is outside [0, {self.numel}]",
-        )
+        # NaN and Inf are nonzero.
+        limits = {"nonzero_count": self.numel, "nonfinite_count": self.nonzero_count}
+        for name, limit in limits.items():
+            count = getattr(self, name)
+            _require(0 <= count <= limit, name, f"{count} is outside [0, {limit}]")
 
     @classmethod
     def capture(
         cls, tensor: torch.Tensor, *, name: str, layout: str, stream: Stream | None = None
     ) -> TensorRecord:
-        """Hash a dense copy of ``tensor`` on the CPU and count its NaN and Inf values."""
+        """Hash a dense copy of ``tensor`` on the CPU and count its nonfinite and nonzero values."""
         dtype, shape = str(tensor.dtype).replace("torch.", ""), tuple(tensor.shape)
         _require(dtype in TENSOR_DTYPES, "dtype", f"{dtype!r} is not supported")
         dense = tensor.detach().cpu().contiguous()
         digest = hashlib.sha256(json.dumps([layout, dtype, shape], separators=(",", ":")).encode())
         digest.update(dense.view(-1).view(torch.uint8).numpy())
         nonfinite = int((~torch.isfinite(dense)).sum())
-        return cls(name, stream, layout, dtype, shape, digest.hexdigest(), nonfinite)
+        nonzero = int(torch.count_nonzero(dense))
+        return cls(name, stream, layout, dtype, shape, digest.hexdigest(), nonfinite, nonzero)
 
     def same_tensor(self, other: TensorRecord) -> bool:
         """Compare identities and ignore the names."""
@@ -828,7 +830,8 @@ class VerdictRecord(_Record):
 
     ``candidate_vs_fp32`` and ``reference_vs_fp32`` compare each side with ``fp32``, the tensor
     of an FP32 run on the same input. RFC section 3, rule 2 lets a tensor over its limit pass when
-    the candidate is at least as close to that tensor as the reference is.
+    the candidate is at least as close to that tensor as the reference is. Rule 6 overrides both:
+    where the reference is all zeros, only an all-zero candidate passes.
 
     Layout and shape must match for metrics, but the dtypes may differ: a BF16 result is graded
     against an FP32 reference as it is. In a bounded verdict the reference must be the wider one,
@@ -887,6 +890,8 @@ class VerdictRecord(_Record):
             return "there is no limit_id"
         if not metrics.is_finite:
             return "the metrics are nonfinite or incomplete"
+        if reference.nonzero_count == 0 and candidate.nonzero_count:
+            return "the reference is all zeros, but the candidate is not"
         native, official = self.candidate_vs_fp32, self.reference_vs_fp32
         if metrics.violations == 0:
             return None
