@@ -1,0 +1,74 @@
+{
+  "schema": "rlk.validation.qwen3_8_27b.arch_fingerprint.v1",
+  "status": "pass",
+  "row": "RFC #954 row 02 arch_fingerprint",
+  "model_id": "Qwen/Qwen3.8-27B",
+  "revision": "37561816e66b5b9153b1b64c10968c18c1e6f4a0",
+  "fingerprint": "configs/models/qwen3_8_27b/arch_fingerprint.json",
+  "fingerprint_schema": "qwen3_8_27b.arch_fingerprint.v1",
+  "config_sha256": "191e0af232104ed8b65258cf3fb2b842e288008baca7633c11b82a1ac7203aab",
+  "transformers_version": "5.8.0.dev0",
+  "keyset_sha256": "9b7ff830c287587cc6e63580e11c1658da33dabccc9b704052beaf947d3e6cf0",
+  "index_keyset_match": true,
+  "index_keyset_match_derivation": "keyset_sha256 computed over the 1,199 tensor names in model.safetensors.index.json equals the pinned keyset_sha256; produced by arch_fingerprint.verify_index() in the recorded remote CLI run",
+  "index_keyset_match_provenance": "recorded remote CLI run only; local test_real_index_matches_fingerprint was skipped in the recorded test run because RLK_QWEN38_CHECKPOINT_DIR was unset",
+  "checked": {
+    "num_hidden_layers": 64,
+    "linear_attention_layers": 48,
+    "full_attention_layers": 16,
+    "hidden_size": 5120,
+    "intermediate_size": 17408,
+    "vocab_size": 248320,
+    "attention_heads": 24,
+    "kv_heads": 4,
+    "head_dim": 256,
+    "rotary_dim": 64,
+    "gdn_qk_heads": 16,
+    "gdn_v_heads": 48,
+    "gdn_head_dim": 128,
+    "mrope_section": [
+      11,
+      11,
+      10
+    ],
+    "tensors": 1199,
+    "shards": 18,
+    "vision_blocks": 27,
+    "mtp_layers": 1
+  },
+  "commands": [
+    {
+      "command": "python -m pytest tests/models/qwen3_8/test_arch_fingerprint.py -q",
+      "host": "local CPU host with pytest; synthetic tests run, test_real_index_matches_fingerprint skipped because RLK_QWEN38_CHECKPOINT_DIR was unset"
+    },
+    {
+      "command": "python -m rl_engine.models.qwen3_8.arch_fingerprint --manifest configs/models/qwen3_8_27b/checkpoint_manifest.json --index /root/qwen38_checkpoint/model.safetensors.index.json --json",
+      "host": "remote Linux x86_64; produced keyset_sha256 and index_keyset_match against the real index"
+    }
+  ],
+  "environment": {
+    "python": "3.12",
+    "torch": "2.12.0+cu130",
+    "gpu_required": false,
+    "network_required": false,
+    "host": "remote Linux x86_64 for the CLI run; local CPU host for pytest"
+  },
+  "fail_closed": [
+    "Qwen3-Next",
+    "Qwen3.6 real released config (transformers_version 4.57.1)",
+    "qwen4_exp",
+    "missing transformers_version",
+    "wrong GDN/attention head geometry",
+    "wrong layer schedule",
+    "wrong partial RoPE/theta/mRoPE sections",
+    "tied embeddings",
+    "missing MTP layer",
+    "wrong vision geometry"
+  ],
+  "limitations": [
+    "The fingerprint records vision and MTP keys but both remain Phase B; Phase A does not load or execute them.",
+    "The keyset hash binds the exact 1,199 tensor names in the real index from the full downloaded checkpoint; tensor shapes are pinned as templates for the WS1 rows.",
+    "keyset_sha256() defines the canonical serialization (sorted names, newline-joined, trailing newline), and verify_index() checks it against the real index.",
+    "The remote host has no pytest module; the local per-file suite passed (41 passed, 1 skipped; test_real_index_matches_fingerprint skipped without RLK_QWEN38_CHECKPOINT_DIR). No local real-index pass is claimed: index_keyset_match was produced only by the recorded remote CLI run."
+  ]
+}
