@@ -29,11 +29,11 @@ def test_few_step_weights(tmp_path):
         verify_files(tmp_path, [BASE_WEIGHTS])
 
 
-def test_changed_digest_and_missing_pin(tmp_path, monkeypatch):
+def test_pin_mismatch(tmp_path, monkeypatch):
     pins = {}
-    for name, data in {"LICENSE": b"license", "NOTICE": bytes((1 << 20) + 1)}.items():
-        (tmp_path / name).write_bytes(data)
-        pins[name] = {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+    for name, content in {"LICENSE": b"license", "NOTICE": bytes((1 << 20) + 1)}.items():
+        (tmp_path / name).write_bytes(content)
+        pins[name] = {"size": len(content), "sha256": hashlib.sha256(content).hexdigest()}
     monkeypatch.setattr(identity, "FILES", pins)
     verify_files(tmp_path, pins)  # NOTICE is longer than one read
     pins["NOTICE"]["sha256"] = "0" * 64
