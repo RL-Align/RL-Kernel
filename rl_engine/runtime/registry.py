@@ -79,6 +79,11 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
     CUDA_DETERMINISTIC_ATTENTION = (
         "rl_engine.kernels.ops.cuda.attention.deterministic_attn.DeterministicAttentionOp"
     )
+    # Strict D256 / GQA-6 paged attention (Qwen3.8-27B). Selected by name only: its
+    # paged-KV call is not the dense "attention" surface, so it has no priority slot.
+    CUDA_DETERMINISTIC_ATTENTION_D256 = (
+        "rl_engine.backends.cuda.attention.deterministic_attn_d256.DeterministicAttentionD256Op"
+    )
 
     # AMD ROCm optimized stack
     ROCM_AITER = "rl_engine.kernels.ops.rocm.aiter.AiterOp"

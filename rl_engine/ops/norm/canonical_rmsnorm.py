@@ -19,22 +19,23 @@ from rl_engine.ops.autograd.vjp_fp32 import reduce_rows_fp32
 
 class _CanonicalCudaRMSNorm(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, weight, eps, logical_keys, parameter_id):
+    def forward(ctx, x, weight, eps, logical_keys, parameter_id, zero_centered):
         session = active_session()
         if session is None:
             raise RuntimeError("canonical RMSNorm requires an active backward session")
-        y, rstd = _C.rmsnorm_forward(x.contiguous(), weight.contiguous(), float(eps))
+        y, rstd = _C.rmsnorm_forward(x.contiguous(), weight.contiguous(), float(eps), zero_centered)
         ctx.save_for_backward(x, weight, rstd)
         ctx.session = session
         ctx.parameter_id = str(parameter_id)
         ctx.slot = session.register(ctx.parameter_id, logical_keys)
+        ctx.zero_centered = zero_centered
         return y
 
     @staticmethod
     def backward(ctx, grad_out):
         x, weight, rstd = ctx.saved_tensors
         dy = grad_out.contiguous()
-        dx = _C.rmsnorm_backward_dx(dy, x, weight, rstd)
+        dx = _C.rmsnorm_backward_dx(dy, x, weight, rstd, ctx.zero_centered)
         dw = None
         if ctx.needs_input_grad[1]:
             rows = dy.float() * x.float() * rstd.float().unsqueeze(-1)
@@ -44,7 +45,7 @@ class _CanonicalCudaRMSNorm(torch.autograd.Function):
                 rows,
                 lambda ordered: reduce_rows_fp32(ordered).to(weight.dtype),
             )
-        return dx, dw, None, None, None
+        return dx, dw, None, None, None, None
 
 
 def canonical_cuda_rmsnorm(
@@ -54,8 +55,9 @@ def canonical_cuda_rmsnorm(
     eps: float,
     logical_keys: torch.Tensor,
     parameter_id: str,
+    zero_centered: bool = False,
 ) -> torch.Tensor:
-    return _CanonicalCudaRMSNorm.apply(x, weight, eps, logical_keys, parameter_id)
+    return _CanonicalCudaRMSNorm.apply(x, weight, eps, logical_keys, parameter_id, zero_centered)
 
 
 __all__ = ["canonical_cuda_rmsnorm", "canonical_ascend_rmsnorm", "canonical_row_rmsnorm"]
@@ -71,7 +73,12 @@ class _CanonicalAscendRMSNorm(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx, x, weight, eps, logical_keys, parameter_id):
+    def forward(ctx, x, weight, eps, logical_keys, parameter_id, zero_centered=False):
+        if zero_centered:
+            raise NotImplementedError(
+                "canonical_ascend_rmsnorm does not support zero_centered (1 + w): "
+                "the Ascend kernel does not freeze the (1 + w) FP32 cast point"
+            )
         from rl_engine.backends.ascend.norm.rmsnorm import _C_npu
 
         session = active_session()
@@ -116,7 +123,7 @@ class _CanonicalAscendRMSNorm(torch.autograd.Function):
             impl="ascend_rmsnorm_canonical_rowfold",
             family="ascend",
         )
-        return dx, dw, None, None, None
+        return dx, dw, None, None, None, None
 
 
 def canonical_ascend_rmsnorm(
@@ -126,29 +133,37 @@ def canonical_ascend_rmsnorm(
     eps: float,
     logical_keys: torch.Tensor,
     parameter_id: str,
+    zero_centered: bool = False,
 ) -> torch.Tensor:
-    return _CanonicalAscendRMSNorm.apply(x, weight, eps, logical_keys, parameter_id)
+    return _CanonicalAscendRMSNorm.apply(
+        x, weight, eps, logical_keys, parameter_id, zero_centered
+    )
 
 
 class _CanonicalRowRMSNorm(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, weight, eps, logical_keys, parameter_id, forward_op):
+    def forward(ctx, x, weight, eps, logical_keys, parameter_id, forward_op, zero_centered):
         session = active_session()
         if session is None:
             raise RuntimeError("canonical RMSNorm requires an active backward session")
         del forward_op
         with torch.no_grad():
-            y, rstd = rmsnorm_triton_forward_with_rstd(x, weight, float(eps))
+            y, rstd = rmsnorm_triton_forward_with_rstd(
+                x, weight, float(eps), zero_centered=zero_centered
+            )
         ctx.save_for_backward(x, weight, rstd)
         ctx.session = session
         ctx.parameter_id = str(parameter_id)
         ctx.slot = session.register(ctx.parameter_id, logical_keys)
+        ctx.zero_centered = zero_centered
         return y
 
     @staticmethod
     def backward(ctx, grad_out):
         x, weight, rstd = ctx.saved_tensors
-        dx, rows = rmsnorm_triton_backward_rows(grad_out.contiguous(), x, weight, rstd)
+        dx, rows = rmsnorm_triton_backward_rows(
+            grad_out.contiguous(), x, weight, rstd, zero_centered=ctx.zero_centered
+        )
         dw = ctx.session.submit_rows(
             ctx.parameter_id,
             ctx.slot,
@@ -164,7 +179,7 @@ class _CanonicalRowRMSNorm(torch.autograd.Function):
             impl="triton_rmsnorm_canonical_rowfold",
             family="triton",
         )
-        return dx, dw, None, None, None, None
+        return dx, dw, None, None, None, None, None
 
 
 def canonical_row_rmsnorm(
@@ -175,5 +190,8 @@ def canonical_row_rmsnorm(
     logical_keys: torch.Tensor,
     parameter_id: str,
     forward_op,
+    zero_centered: bool = False,
 ) -> torch.Tensor:
-    return _CanonicalRowRMSNorm.apply(x, weight, eps, logical_keys, parameter_id, forward_op)
+    return _CanonicalRowRMSNorm.apply(
+        x, weight, eps, logical_keys, parameter_id, forward_op, zero_centered
+    )

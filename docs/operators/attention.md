@@ -263,9 +263,97 @@ Hq=32: each tensor is ~17 GB. This is acceptable for correctness verification an
 sequence lengths but OOM-prone for long sequences. See `benchmarks/operators/attention/benchmark_deterministic_attention.py`
 for measured peak memory at representative shapes.
 
+## Per-head Q/K RMSNorm at D256 (Qwen3.8-27B, RFC #954 row 12)
+
+`rl_engine.ops.attention.preprocess.qk_rmsnorm_per_head(q, k, q_weight, k_weight, eps=, zero_centered=True,
+backend="cuda" | "triton")` normalizes every `(token, head)` row of `q` and `k` over the head dimension with
+the strict row-local RMSNorm kernels (the CUDA kernel, or its Triton port). The same entry works on
+`[T, H, D]`, `[B, H, S, D]` and a strided query slice of the packed `q_proj` output; query and KV heads may
+differ in count (24 and 4 at D256). `H100AttentionPreprocessor` and `RocmAttentionPreprocessor` take the same
+`zero_centered` flag (default `False`, the plain `w` of Qwen3-8B) and pass it to Transformer Engine's
+`zero_centered_gamma` for the bitwise probe.
+
+* **Weight form (pinned here, for the maintainers to confirm).** `zero_centered=True` is `x * rstd * (1 + w)`
+  with the `1 + w` add in FP32 before the multiply, the form row 02 pins for Qwen3.8 RMSNorm; the stored
+  weight is `w`. Row 02's text does not name the Q/K norm separately, so this applies the row 09 form to it.
+* **Forward** bits depend only on the row: invariant to token count, token and head position, the head count and
+  the layout. **dX** is row-local. **dW** is the ascending-row FP32 left fold over the flattened `(token, head)`
+  rows, so it follows the token set (RFC #954 section 4 item 17); the canonical backward session makes it
+  independent of chunking and order.
+* No new kernel: the row 09 kernels are used at hidden size 256, so the Triton port is row 09's.
+
+Tests: `tests/ops/attention/test_qk_rmsnorm_d256.py`.
+
+## Strict D256 paged core (Qwen3.8-27B, RFC #954 row 14)
+
+Q24 / KV4 (GQA 6), head dim 256, causal, BF16. A new backend ID next to the D128 core, which is unchanged:
+
+| Path | Backend ID | Entry |
+| --- | --- | --- |
+| CUDA | `rlkernel.cuda.deterministic_attention_d256` | `DeterministicAttentionD256Op`, `OpBackend.CUDA_DETERMINISTIC_ATTENTION_D256` |
+| Triton port | `rlkernel.triton.deterministic_attention_d256` | `TritonDeterministicAttentionD256Op` |
+
+Core ID `rlkernel.attention.deterministic_core.d256_block64.v1`.
+
+### Call
+
+```python
+from rl_engine.backends.cuda.attention.deterministic_attn_d256 import (
+    DeterministicAttentionD256Op,
+    PagedKVLayout,
+)
+
+op = DeterministicAttentionD256Op()
+# Paged KV (rollout): q [T, 24, 256] packed request by request, pages [P, 4, S, 256].
+out = op(q, k_pages, v_pages, PagedKVLayout(page_table, query_lens, seq_lens))
+# Packed training tokens [T, 4, 256]: every token is a page of one slot.
+out = op(q, k.unsqueeze(2), v.unsqueeze(2), PagedKVLayout.packed(lengths, device=q.device))
+# Padded training view [B, H, S, 256] with left or right padding.
+out = op.forward_padded(q, k, v, key_padding_mask=mask)
+```
+
+A request's `query_len` queries are the trailing positions of its `seq_len` keys, so a full prefill, a prefill chunk
+and a decode step are the same call. `q` and `k` arrive normalized (row 12) and rotated (row 13). The scale is fixed
+at `1/16`. Page tensors may be strided views of an engine cache; head rows must be 16-byte aligned.
+
+### Arithmetic contract
+
+Each output row depends only on its q row and on its request's K and V up to its position.
+
+1. Accumulators are FP32. BF16 inputs widen exactly; each output is rounded to BF16 once, at the write.
+2. `s_k = (sum_{d=0..255} q_d k_kd) / 16`, one accumulator, `d` ascending.
+3. Keys are visited by ascending logical position in fixed blocks of 64. Per block: `m' = max(m, max s_k)`,
+   `alpha = exp(m - m')`, `Z *= alpha`, `O *= alpha`; then for ascending `k`: `e_k = exp(s_k - m')`,
+   `Z += e_k`, `O = fma(e_k, v_k, O)`. `out = O / Z`, `lse = m + log Z`.
+4. Backward recomputes `P_qk = exp(s_qk - m_q) / Z_q` from the saved `(m, Z)`; `delta_q = sum_k P_qk (dO_q . v_k)`;
+   `dQ_q = (sum_k P_qk (dO_q . v_k) k_k - delta_q sum_k P_qk k_k) / 16`, `k` ascending.
+5. `dK_k = sum_q sum_h dS_qhk q_qh / 16` and `dV_k = sum_q sum_h P_qhk dO_qh`, queries then heads ascending,
+   with `dS = P (dP - delta)`.
+6. One CTA owns each output element for all its keys or queries. No split-KV, no atomics.
+
+Page size, physical page order, padding, batch composition and chunking decide only where a value is read from, so
+they do not change bits. The block size of 64 is part of the contract.
+
+The Triton port follows the same contract and is bit-stable against itself. Its bits differ from CUDA's (another
+`exp`, and the compiler may contract the rescaled sums), so compare CUDA with CUDA and Triton with Triton, on the
+same GPU architecture.
+
+### Limits
+
+* BF16 only; `Hq == 6 * Hkv` (the full 24 / 4, or whole groups of it for TP).
+* Backward needs disjoint KV pages per request (no shared-prefix gradients).
+* No scores matrix is stored: memory is `q`, KV, output and two FP32 values per query head. The kernels use scalar
+  FP32 arithmetic, not tensor cores, so they are far slower than FlashAttention.
+* One logical sequence per request on one rank; context parallelism is row 32.
+* ROCm is deferred (Phase A-ROCm); the CUDA kernel is not built there.
+* The vLLM binding is row 39.
+
+Tests: `tests/ops/attention/test_attention_core_d256.py`. CPU spec of the forward:
+`rl_engine/reference/attention/d256_paged.py`.
+
 ## Known Limitations
 
-- First version: `D=128` only (Qwen3-8B alignment).
+- `DeterministicAttentionOp`: `D=128` only (Qwen3-8B alignment). `D=256` is the paged core above.
 - Supported dtypes: BF16, FP16.
 - Full materialization of scores/P limits practical sequence length.
 - `Hq` must be divisible by `Hkv` (raises `ValueError` otherwise).
