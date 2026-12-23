@@ -3,7 +3,7 @@
 
 """Qwen3.8-27B L0 / L1 length set (RFC #954 section 4 item 8).
 
-``tests/models/qwen3_5/length_set.json`` lists the cases; token IDs are generated here from
+``tests/models/qwen3_8/length_set.json`` lists the cases; token IDs are generated here from
 SHA-256 in counter mode, so they do not depend on a library's RNG. Cases that share a
 ``sequence_id`` are prefixes of one token stream, so the same tokens can be split into prompt
 and response at different positions. Positions are text-only (three equal mRoPE axes).
@@ -29,7 +29,7 @@ L1_MAX_PROMPT = 1024
 L1_MAX_RESPONSE = 7168
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
-DEFAULT_LENGTH_SET = _REPO_ROOT / "tests" / "models" / "qwen3_5" / "length_set.json"
+DEFAULT_LENGTH_SET = _REPO_ROOT / "tests" / "models" / "qwen3_8" / "length_set.json"
 
 
 def token_ids(sequence_id: str, length: int) -> list[int]:
