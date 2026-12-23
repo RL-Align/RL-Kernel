@@ -69,15 +69,15 @@ def test_sharded_weights(tmp_path):
         loader.load_weights(index, SHAPES)
 
 
-def test_base_weights_match_pins(tmp_path, monkeypatch):
+def test_base_weights(tmp_path, monkeypatch):
     path = tmp_path / identity.BASE_WEIGHTS
     path.parent.mkdir()
     save_file(TENSORS, path)
-    data = path.read_bytes()
-    pin = {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+    content = path.read_bytes()
+    pin = {"size": len(content), "sha256": hashlib.sha256(content).hexdigest()}
     monkeypatch.setattr(identity, "FILES", {identity.BASE_WEIGHTS: pin})
     monkeypatch.setattr(loader, "base_shapes", lambda: SHAPES)
     torch.testing.assert_close(loader.load_base_weights(tmp_path), TENSORS, rtol=0, atol=0)
-    path.write_bytes(data[::-1])
+    path.write_bytes(content[::-1])
     with pytest.raises(ValueError, match="SHA-256"):
         loader.load_base_weights(tmp_path)
