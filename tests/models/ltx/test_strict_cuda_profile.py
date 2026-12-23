@@ -498,6 +498,29 @@ def test_a_flag_flipped_inside_the_run_is_recorded(flag):
     rejected({**APPROVED, flag: runtime[flag]}, flag)
 
 
+@needs_newer_torch
+def test_a_flag_that_is_changed_around_one_operator_is_recorded():
+    def call():
+        torch.backends.cuda.matmul.allow_tf32 = True
+        F.linear(torch.ones(2, 2), torch.ones(2, 2))
+        torch.backends.cuda.matmul.allow_tf32 = False
+
+    with strict_environment():
+        assert record(call)["tf32"] == "False+True"
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_autocast_of_either_device_is_recorded(device):
+    def call():
+        torch.set_autocast_enabled(device, True)
+        try:
+            F.linear(torch.ones(2, 2), torch.ones(2, 2))
+        finally:
+            torch.set_autocast_enabled(device, False)
+
+    assert record(call)["autocast"] == "False+True"
+
+
 def test_nested_autocast_is_recorded():
     x = torch.randn(4, 4)
 
@@ -672,6 +695,14 @@ def test_probe_that_does_not_repeat_is_named():
     x = torch.ones(1, 2, dtype=torch.bfloat16)
     with pytest.raises(EvidenceError, match=r"^drifting\.output: .*inference_mode"):
         strict_probe.run_probe("drifting", drifting, (x,), ("BD",), x, "BD")
+
+    slopes = iter([0.0, 1.0])
+
+    def drifting_gradient(x):
+        return x + (x - x.detach()) * next(slopes)  # always x, but its gradient is 1 + slope
+
+    with pytest.raises(EvidenceError, match=r"^drifting\.gradient0: .*with gradients"):
+        strict_probe.run_probe("drifting", drifting_gradient, (x,), ("BD",), x, "BD")
 
 
 @pytest.fixture

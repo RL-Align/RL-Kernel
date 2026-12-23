@@ -250,7 +250,8 @@ def test_calibrated_limit_is_twice_the_measurement(rel_l2, max_over_rms, violati
 def test_limit_id_names_the_entry_and_its_revision():
     ids = {_approved().limit_id, _approved(revision=2).limit_id, _approved(stream=None).limit_id}
     ids |= {_approved(tensor_name="other").limit_id, _approved(fixture_version="v2").limit_id}
-    assert len(ids) == 5
+    ids.add(_approved(profile_id="other").limit_id)
+    assert len(ids) == 6
 
 
 @pytest.mark.parametrize("exact", [False, True])

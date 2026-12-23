@@ -26,8 +26,8 @@ What the recorder cannot see:
   ``inference_mode``. Elsewhere PyTorch hands over only the operators that it calls.
 - ``aten`` operators other than dense matrix products, convolutions and attention, such as norms
   and ``torch.sparse.mm``. Nor is their device reported next to a recorded operator.
-- The batch size of anything but attention. Without attention, ``compute_dtype`` and
-  ``max_batch_size`` are what the caller declared.
+- The batch size of anything but the forward of an attention call. Without one, also if its
+  backward is in the block, ``compute_dtype`` and ``max_batch_size`` are what the caller declared.
 - Dropout and ``is_causal`` of an attention call.
 - Whether ``CUBLAS_WORKSPACE_CONFIG`` was set before the first CUDA call, as it must be.
 - TorchScript, exported packages, and a function compiled with a backend that keeps the eager
@@ -330,9 +330,9 @@ def _in_compiled_call() -> bool:
 class RouteRecorder(TorchDispatchMode):
     """Collects what the operators of a run really used. Create it with ``record_routes``.
 
-    The flags are read at both ends of the block and at each recorded operator, so a flag that
-    changes in between shows. A key with several values holds all of them, joined with ``+``,
-    which no profile approves.
+    The flags are read at both ends of the block and at each recorded operator. A flag that is
+    changed and restored between two of these reads does not show. A key with several values holds
+    all of them, joined with ``+``, which no profile approves.
     """
 
     def __init__(self) -> None:
