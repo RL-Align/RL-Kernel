@@ -352,3 +352,18 @@ def test_projection_panel_bits(dtype, width):
     actual = op(x, w)
     reference = op(x, w, bias=bias)
     assert torch.equal(actual.cpu().view(torch.uint8), reference.cpu().view(torch.uint8))
+
+
+@requires_ascend
+@pytest.mark.parametrize("rows", [8, 24, 32, 64, 128])
+def test_bf16_weight_grad_matches_fp32_tree(monkeypatch, rows):
+    import rl_engine.backends.ascend.embedding.lm_head as lm
+
+    torch.manual_seed(19)
+    x, w, _ = _make_inputs((rows,), 259, 129, torch.bfloat16)
+    grad = torch.randn(rows, 259, device=x.device, dtype=x.dtype)
+    expected = lm._rowwise_fp32(grad.t(), x).to(x.dtype)
+    for workspace in (1 << 23, 8192):
+        monkeypatch.setattr(lm, "_WORKSPACE_ELEMENTS", workspace)
+        actual = lm._projection_vjp(x, w, None, grad, (False, True, False))[1]
+        assert torch.equal(actual.cpu().view(torch.uint8), expected.cpu().view(torch.uint8))
