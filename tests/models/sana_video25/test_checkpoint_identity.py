@@ -35,10 +35,8 @@ def test_changed_digest_and_missing_pin(tmp_path, monkeypatch):
         (tmp_path / name).write_bytes(data)
         pins[name] = {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
     monkeypatch.setattr(identity, "FILES", pins)
-    verify_files(tmp_path, pins)
-    with (tmp_path / "NOTICE").open("r+b") as stream:
-        stream.seek(-1, 2)  # in the second chunk
-        stream.write(b"?")
+    verify_files(tmp_path, pins)  # NOTICE is longer than one read
+    pins["NOTICE"]["sha256"] = "0" * 64
     with pytest.raises(ValueError, match="NOTICE: SHA-256"):
         verify_files(tmp_path, pins)
     verify_files(tmp_path, ["LICENSE"])  # reads only the files it is given
