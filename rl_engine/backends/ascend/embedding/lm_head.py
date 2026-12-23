@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any, Optional
 
 import torch
+from torch.autograd.function import once_differentiable
 
 from rl_engine.backends.ascend.gemm.det_gemm import _rowwise_fp32
 from rl_engine.ops.autograd.backward_runtime import record_backward
@@ -28,7 +30,7 @@ _BACKWARD_IMPL = "ascend_rowwise_fp32_lm_head_vjp"
 
 
 def _projection_vjp(hidden, weight, bias, grad_output, needs):
-    rows = hidden.numel() // hidden.size(-1)
+    rows = math.prod(hidden.shape[:-1])
     vocab, width = weight.shape
     grad = grad_output.reshape(rows, vocab)
     dh = dw = db = None
@@ -40,46 +42,50 @@ def _projection_vjp(hidden, weight, bias, grad_output, needs):
             torch.zeros_like(bias) if bias is not None and needs[2] else None,
             "torch.zeros_like",
         )
-    # Pack aligned BF16 operands directly. The projection kernel converts
-    # each tile in UB, keeps the FP32 tree, and rounds only at the store.
-    direct = hidden.device.type == "npu" and hidden.dtype == weight.dtype == grad.dtype == torch.bfloat16
-    packed_weight = direct and rows <= 256 and rows % 8 == 0 and (rows <= 64 or rows % 64 == 0)
-    if needs[0] or (needs[1] and not packed_weight):
+    if needs[0] or needs[1]:
         kernels.append("rl_engine._C_npu.det_gemm_rowwise_ascend_fwd_fp32")
     if needs[0]:
-        # The rowwise binding packs B.T internally. Bound both packs even
-        # for vocab-sized K without changing the kernel's 4096-lane tiles.
+        # Keep matching low-precision operands in their input dtype for
+        # Cube FP32 accumulation. Bound mixed-dtype conversion by row slabs.
         step = max(1, _WORKSPACE_ELEMENTS // max(vocab, rows))
-        grad_f = grad.float().contiguous()
-        if step >= width:
-            dh = _rowwise_fp32(grad_f, weight).to(hidden.dtype)
-        else:
-            dh = hidden.new_empty((rows, width))
-            for start in range(0, width, step):
-                cols = slice(start, start + step)
-                dh[:, cols].copy_(_rowwise_fp32(grad_f, weight[:, cols]))
+        # An aligned dense Cube RHS is borrowed without a padded copy.
+        # Slabbing it would force a repack and repeat the full K scan.
+        if (
+            grad.device.type == "npu"
+            and grad.dtype == weight.dtype
+            and grad.dtype in (torch.bfloat16, torch.float16)
+            and weight.is_contiguous()
+            and vocab % 16 == 0
+            and width % 16 == 0
+            and rows * width <= _WORKSPACE_ELEMENTS
+        ):
+            step = width
+        row_step = rows
+        if grad.dtype != weight.dtype and grad.dtype != torch.float32:
+            row_step = max(1, _WORKSPACE_ELEMENTS // vocab)
+        dh = hidden.new_empty((rows, width))
+        for start in range(0, width, step):
+            cols = slice(start, start + step)
+            rhs = weight[:, cols]
+            for offset in range(0, rows, row_step):
+                batch = slice(offset, offset + row_step)
+                result = _rowwise_fp32(grad[batch], rhs)
+                dh[batch, cols].copy_(result)
+                del result
         dh = dh.reshape_as(hidden)
-        del grad_f
-    if packed_weight and needs[1]:
-        x_t = hidden.reshape(rows, width).t().contiguous()
-        # The output is the final gradient. Bound only the transposed input.
-        if rows * vocab <= _WORKSPACE_ELEMENTS:
-            dw = _C_npu.lm_head_ascend(grad.t().contiguous(), x_t, None, False)
-        else:
-            dw = weight.new_empty(weight.shape)
-            step = max(1, _WORKSPACE_ELEMENTS // max(rows, width))
-            for start in range(0, vocab, step):
-                slab = slice(start, start + step)
-                g = grad[:, slab].t().contiguous()
-                dw[slab].copy_(_C_npu.lm_head_ascend(g, x_t, None, False))
-        kernels.append("rl_engine._C_npu.lm_head_ascend")
-    if needs[1] and not packed_weight:
+    if needs[1]:
         dw = weight.new_empty(weight.shape)
-        x = hidden.reshape(rows, width).float().contiguous()
+        x = hidden.reshape(rows, width)
+        native = x.device.type == "npu" and x.dtype == grad.dtype
+        rhs = x.t().contiguous() if native else x.float().contiguous()
         step = max(1, _WORKSPACE_ELEMENTS // max(rows, width))
         for start in range(0, vocab, step):
             slab = slice(start, start + step)
-            dw[slab].copy_(_rowwise_fp32(grad[:, slab].t(), x))
+            lhs = grad[:, slab].t()
+            if native:
+                dw[slab].copy_(_rowwise_fp32(lhs, rhs, rhs_transposed=True))
+            else:
+                dw[slab].copy_(_rowwise_fp32(lhs, rhs))
     if bias is not None and needs[2]:
         kernels.append("torch.add")
         acc = grad.new_zeros(vocab, dtype=torch.float32)
@@ -100,6 +106,7 @@ class _AscendLMHeadFunction(torch.autograd.Function):
         return _C_npu.lm_head_ascend(hidden, weight.contiguous(), bias, bool(output_fp32))
 
     @staticmethod
+    @once_differentiable
     def backward(ctx, grad_output: torch.Tensor):
         hidden, weight, bias = ctx.saved_tensors
         dh, dw, db, kernels = _projection_vjp(

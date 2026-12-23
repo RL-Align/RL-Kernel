@@ -343,7 +343,7 @@ def test_backward_layout_and_slab_bits(monkeypatch, dtype):
 
 @requires_ascend
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
-@pytest.mark.parametrize("width", [1, 7, 32, 63, 64, 65, 128, 192, 256])
+@pytest.mark.parametrize("width", [1, 7, 8, 32, 63, 64, 65, 128, 192, 256])
 def test_projection_panel_bits(dtype, width):
     # A zero bias forces the original one-dot path with identical arithmetic.
     op = _get_op()
@@ -367,3 +367,55 @@ def test_bf16_weight_grad_matches_fp32_tree(monkeypatch, rows):
         monkeypatch.setattr(lm, "_WORKSPACE_ELEMENTS", workspace)
         actual = lm._projection_vjp(x, w, None, grad, (False, True, False))[1]
         assert torch.equal(actual.cpu().view(torch.uint8), expected.cpu().view(torch.uint8))
+
+
+@requires_ascend
+@pytest.mark.parametrize("vocab", [63, 64, 65, 127, 128, 129])
+def test_packed_block_and_tail_gradient_bits(vocab):
+    import rl_engine.backends.ascend.embedding.lm_head as lm
+
+    x, w, _ = _make_inputs((8,), 33, vocab, torch.bfloat16)
+    grad = torch.linspace(-1, 1, 8 * 33).reshape(8, 33).to(x.device, x.dtype)
+    actual = lm._projection_vjp(x, w, None, grad, (False, True, False))[1]
+    # Bias forces the independent scalar projection, including at full blocks.
+    zeros = torch.zeros(vocab, device=x.device)
+    ref = _get_op().forward_fp32(grad.t(), x.t(), bias=zeros).to(x.dtype)
+    assert torch.equal(actual.cpu().view(torch.uint8), ref.cpu().view(torch.uint8))
+
+
+@requires_ascend
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_projection_native_vjp_and_first_order_only(monkeypatch, dtype):
+    import rl_engine.backends.ascend.embedding.lm_head as lm
+
+    x, w, b = _make_inputs((13,), 259, 33, dtype, with_bias=True)
+    args = [v.requires_grad_() for v in (x, w, b)]
+    g = torch.randn(13, 259, device=x.device, dtype=dtype, requires_grad=True)
+    calls = []
+    original = lm._rowwise_fp32
+
+    def capture(a, rhs, **kwargs):
+        calls.append((a.dtype, rhs.dtype, kwargs.get("rhs_transposed", False)))
+        return original(a, rhs, **kwargs)
+
+    monkeypatch.setattr(lm, "_rowwise_fp32", capture)
+    grads = torch.autograd.grad(_get_op()(x, w, bias=b), args, g, create_graph=True)
+    assert calls == [(dtype, dtype, False), (dtype, dtype, True)]
+    with pytest.raises(RuntimeError, match="once_differentiable"):
+        sum(t.float().sum() for t in grads).backward()
+    monkeypatch.setattr(lm, "_WORKSPACE_ELEMENTS", 1024)
+    split = torch.autograd.grad(_get_op()(x, w, bias=b), args, g)
+    for a, c in zip(grads, split, strict=True):
+        assert torch.equal(a.detach().cpu().view(torch.uint8), c.cpu().view(torch.uint8))
+
+
+@requires_ascend
+def test_projection_empty_hidden_dimension():
+    import rl_engine.backends.ascend.embedding.lm_head as lm
+
+    x = torch.empty(2, 3, 0, device="npu")
+    w = torch.empty(5, 0, device="npu")
+    g = torch.ones(2, 3, 5, device="npu")
+    dh, dw, db, _ = lm._projection_vjp(x, w, g[0, 0], g, (True, True, True))
+    assert dh.shape == x.shape and dw.shape == w.shape
+    assert torch.equal(db, torch.full_like(db, 6))
