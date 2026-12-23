@@ -13,7 +13,7 @@ from dataclasses import dataclass, field, fields, replace
 from enum import Enum
 from pathlib import Path
 from types import CodeType, MappingProxyType
-from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, cast
+from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, TypeGuard, cast
 
 
 class OperatorLifecycle(str, Enum):
@@ -45,11 +45,52 @@ class _JsonRecord:
         }
 
 
+def _is_size(value: object) -> TypeGuard[int]:
+    # Python treats True and 1.0 as equal to 1, even inside tuples.
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _is_size_vector(dims: Any) -> bool:
+    return isinstance(dims, (tuple, list)) and bool(dims) and all(map(_is_size, dims))
+
+
+def _is_concrete(value: object) -> bool:
+    return isinstance(value, str) and value.strip().lower() not in {"", "*", "any"}
+
+
+@dataclass(frozen=True)
+class WorkloadRequirements(_JsonRecord):
+    """Concrete input constraints for an exact backend lookup."""
+
+    shape: tuple[int, ...]
+    layout: str
+    expert_token_counts: Optional[tuple[int, ...]] = None
+    speculative_draft_len: Optional[int] = None
+    max_workspace_bytes: Optional[int] = None
+
+    def __post_init__(self) -> None:
+        if not _is_concrete(self.layout):
+            raise ValueError("layout must be concrete")
+        if not _is_size_vector(self.shape):
+            raise ValueError("shape must be a non-empty sequence of nonnegative integers")
+        object.__setattr__(self, "shape", tuple(self.shape))
+        counts = self.expert_token_counts
+        if counts is not None:
+            if not _is_size_vector(counts):
+                raise ValueError("expert_token_counts must contain nonnegative integers")
+            object.__setattr__(self, "expert_token_counts", tuple(counts))
+        if self.speculative_draft_len is not None and not _is_size(self.speculative_draft_len):
+            raise ValueError("speculative_draft_len must be a nonnegative integer")
+        if self.max_workspace_bytes is not None and not _is_size(self.max_workspace_bytes):
+            raise ValueError("max_workspace_bytes must be a nonnegative integer")
+
+
 @dataclass(frozen=True)
 class OperatorRequirements(_JsonRecord):
     device: str
     dtype: str
     topology: Mapping[str, Any] = field(default_factory=dict)
+    workload: Optional[WorkloadRequirements] = field(default=None, kw_only=True)
     alignment_properties: Mapping[str, Any] = field(default_factory=dict)
     schema_version: str = "rlkernel.semantic_operator.requirements.v1"
 
@@ -62,6 +103,34 @@ class OperatorRequirements(_JsonRecord):
         )
         for name, value in normalized:
             object.__setattr__(self, name, value)
+
+    def to_dict(self) -> dict[str, Any]:
+        # Keep the serialized identity of existing, unconstrained requests.
+        result = super().to_dict()
+        if self.workload is None:
+            del result["workload"]
+        return result
+
+
+def _workload_domains(domains: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Normalize aliases once, before computing the descriptor fingerprint."""
+    by_device = {}
+    for name, domain in domains.items():
+        device = _normalize_device(name)
+        if device in by_device:
+            raise ValueError(f"duplicate validated_workloads device {device!r}")
+        for key, valid in (
+            ("shapes", _is_size_vector),
+            ("expert_token_counts", _is_size_vector),
+            ("speculative_draft_len", _is_size),
+        ):
+            choices = domain.get(key, ())
+            if choices in ("*", "any"):
+                continue
+            if any(value is not None and not valid(value) for value in choices):
+                raise ValueError(f"invalid {key} for {device!r}")
+        by_device[device] = domain
+    return MappingProxyType(by_device)
 
 
 @dataclass(frozen=True)
@@ -81,7 +150,7 @@ class OperatorBackendDescriptor(_JsonRecord):
     schema_version: str = "rlkernel.semantic_operator.backend_descriptor.v1"
 
     def __post_init__(self) -> None:
-        values = {
+        values: dict[str, Any] = {
             "semantic_op": self.semantic_op.strip(),
             "backend_id": self.backend_id.strip(),
             "supported_targets": _normalized_values(self.supported_targets, str),
@@ -99,6 +168,12 @@ class OperatorBackendDescriptor(_JsonRecord):
             lifecycle=OperatorLifecycle(self.lifecycle),
             fallback_policy=OperatorFallbackPolicy(self.fallback_policy),
         )
+        props = values["determinism_or_alignment_properties"]
+        if "validated_workloads" in props:
+            domains = _workload_domains(props["validated_workloads"])
+            values["determinism_or_alignment_properties"] = MappingProxyType(
+                dict(props, validated_workloads=domains)
+            )
         for name, value in values.items():
             object.__setattr__(self, name, value)
 
@@ -308,6 +383,7 @@ class SemanticOperatorCatalog:
                 requirements.alignment_properties,
                 descriptor.determinism_or_alignment_properties,
             ),
+            *_workload_decisions(requirements, descriptor),
             _decision(
                 "strict_observability",
                 policy.strict,
@@ -539,6 +615,47 @@ def _trace(
     )
 
 
+def _workload_decisions(
+    requirements: OperatorRequirements, descriptor: OperatorBackendDescriptor
+) -> Iterable[OperatorCapabilityDecision]:
+    workload = requirements.workload
+    if workload is None:
+        return
+    props = descriptor.determinism_or_alignment_properties
+    domains = props.get("validated_workloads", {})
+    domain = domains.get(requirements.device, domains.get("*"))
+    if domain is None:
+        yield _decision("validated_workloads", requirements.device, tuple(domains), False)
+        return
+
+    contract = props.get("numerical_contract_id")
+    if not _is_concrete(contract):
+        requested = requirements.alignment_properties.get("numerical_contract_id")
+        yield _decision("numerical_contract_id", requested, contract, False)
+
+    # Match each vector as a single ordered value. An omitted optional axis
+    # still has to match if the backend restricts it.
+    for name, key, value in (
+        ("shape", "shapes", workload.shape),
+        ("layout", "layouts", workload.layout),
+        ("expert_token_counts", "expert_token_counts", workload.expert_token_counts),
+        ("speculative_draft_len", "speculative_draft_len", workload.speculative_draft_len),
+    ):
+        if value is None and key not in domain:
+            continue
+        choices = domain.get(key, ())
+        matches = choices in ("*", "any") or (
+            isinstance(choices, (tuple, frozenset)) and value in choices
+        )
+        yield _decision(name, value, choices, matches)
+
+    budget = workload.max_workspace_bytes
+    if budget is not None:
+        bound = props.get("workspace_bytes")
+        fits = _is_size(bound) and bound <= budget
+        yield _decision("workspace_bytes", budget, bound, fits)
+
+
 def _decision(
     capability: str,
     requested: Any,
@@ -547,6 +664,7 @@ def _decision(
 ) -> OperatorCapabilityDecision:
     passed = _supports(supported, requested) if passed is None else passed
     actionable = {
+        "workspace_bytes": "workspace_bytes is unknown or exceeds budget",
         "smoke_opt_in": "smoke backend use requires explicit opt-in",
         "strict_observability": "runtime-native implementation is not exactly observable",
         "fallback_policy": "strict resolution forbids declared or runtime fallback",
