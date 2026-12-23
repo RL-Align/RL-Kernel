@@ -27,6 +27,8 @@ Every operator page should include:
 - [GRPO Loss](grpo-loss.md)
 - [RoPE](rope.md)
 - [Qwen-Image Multi-Axis RoPE](multi-axis-rope.md)
+- [Wan 3D RoPE Tables](wan-rope.md)
+- [Wan 3D RoPE Tables](wan-rope.md)
 - [LM Head](lm_head.md)
 - [Policy Ratio + KL Penalty](ratio-kl.md)
 - [Pack and Pad](pack-and-pad.md)
