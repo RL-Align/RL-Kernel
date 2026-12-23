@@ -269,3 +269,47 @@ def test_sampled_stats_tail_and_mask(dtype):
             assert torch.equal(
                 left.detach().cpu().view(torch.uint8), right.detach().cpu().view(torch.uint8)
             )
+
+
+@pytest.mark.skipif(DEVICE != "npu", reason="Ascend C wave boundaries")
+def test_sampled_stats_across_waves():
+    from rl_engine import _C_npu
+
+    torch.manual_seed(45)
+    logits = torch.randn(99, 257, device=DEVICE, dtype=torch.bfloat16)
+    targets = torch.arange(99, device=DEVICE, dtype=torch.int32)
+    stats = _C_npu.grpo_stats_ascend(logits, targets, 8)
+    reference = torch.cat(
+        [_C_npu.grpo_stats_ascend(x, y) for x, y in zip(logits.split(8), targets.split(8), strict=True)]
+    )
+    assert torch.equal(stats.cpu().view(torch.uint8), reference.cpu().view(torch.uint8))
+    metadata = torch.cat((stats, torch.randn(99, 2, device=DEVICE)), dim=1)
+    expected = _C_npu.grpo_grad_ascend(logits, targets, metadata, 8)
+    for chunk in (1, 7, 49, 99):
+        result = _C_npu.grpo_stats_ascend(logits, targets, chunk)
+        grad = _C_npu.grpo_grad_ascend(logits, targets, metadata, chunk)
+        assert torch.equal(stats.cpu().view(torch.uint8), result.cpu().view(torch.uint8))
+        assert torch.equal(expected.cpu().view(torch.uint8), grad.cpu().view(torch.uint8))
+
+
+@pytest.mark.skipif(DEVICE != "npu", reason="Ascend sampled loss")
+def test_unmasked_loss_matches_general_path():
+    from rl_engine.ops.loss.chunked_grpo import ChunkedGRPO
+
+    torch.manual_seed(563)
+    op = kernel_registry.get_op("chunked_grpo", DEVICE)
+    logp, h, ref, old = [torch.randn(3, 7, device=DEVICE) for _ in range(4)]
+    logp.requires_grad_()
+    h.requires_grad_()
+    adv = torch.tensor([-0.25, 0.0, 0.75], device=DEVICE)
+    mask = torch.ones_like(logp, dtype=torch.bool)
+
+    def run(fn):
+        out = fn(logp, h, ref, old, adv, mask, beta=0.03, entropy_coef=0.02)
+        return (*out[:5], *torch.autograd.grad(out.loss, (logp, h)))
+
+    expected = run(lambda *a, **kw: ChunkedGRPO.from_statistics(op, *a, **kw))
+    actual = run(op.from_statistics)
+    for a, b in zip(expected, actual, strict=True):
+        assert torch.equal(a.detach().cpu().reshape(-1).view(torch.uint8),
+                           b.detach().cpu().reshape(-1).view(torch.uint8))

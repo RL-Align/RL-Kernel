@@ -7,7 +7,7 @@
 
 torch::Tensor grpo_grad_ascend(torch::Tensor logits, torch::Tensor target,
                                torch::Tensor metadata, int64_t chunk_rows);
-torch::Tensor grpo_stats_ascend(torch::Tensor logits, torch::Tensor target);
+torch::Tensor grpo_stats_ascend(torch::Tensor logits, torch::Tensor target, int64_t chunk_rows);
 
 std::vector<torch::Tensor> batch_invariant_logp_ascend_forward(torch::Tensor logits,
                                                                torch::Tensor target,
@@ -96,7 +96,8 @@ void deterministic_collective_reduce(
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
 {
     m.def("grpo_grad_ascend", &grpo_grad_ascend, "Chunked selected LogP and entropy VJP");
-    m.def("grpo_stats_ascend", &grpo_stats_ascend, "Selected LogP, entropy and normalizer");
+    m.def("grpo_stats_ascend", &grpo_stats_ascend, "Selected LogP, entropy and normalizer",
+          pybind11::arg("logits"), pybind11::arg("target"), pybind11::arg("chunk_rows") = 48);
     m.def("batch_invariant_logp_ascend",
           &batch_invariant_logp_ascend_forward,
           "Batch-invariant selected-token log-probability (Ascend C forward)");

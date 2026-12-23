@@ -3,7 +3,7 @@
 
 import torch
 
-from rl_engine.ops.loss.chunked_grpo import ChunkedGRPO
+from rl_engine.ops.loss.chunked_grpo import ChunkedGRPO, LossStats
 
 try:
     from rl_engine import _C_npu
@@ -16,12 +16,7 @@ class _SampledStats(torch.autograd.Function):
     def forward(ctx, logits, ids, active, chunk_rows):
         x = logits.flatten(0, 1)
         labels = ids.flatten().int().contiguous()
-        stats = torch.cat(
-            [
-                _C_npu.grpo_stats_ascend(part, target)
-                for part, target in zip(x.split(chunk_rows), labels.split(chunk_rows), strict=True)
-            ]
-        )
+        stats = _C_npu.grpo_stats_ascend(x, labels, chunk_rows)
         ctx.chunk_rows = chunk_rows
         ctx.save_for_backward(logits, ids, active, stats)
         return tuple(stats[:, i].view_as(ids).masked_fill(~active, 0) for i in (0, 1))
@@ -58,6 +53,49 @@ class _SampledStats(torch.autograd.Function):
 class AscendChunkedGRPO(ChunkedGRPO):
     device_type = "npu"
     backend = "ascend.torch_npu.chunked_grpo"
+
+    def from_statistics(
+        self, logp, entropy, reference, old, advantages, mask, *,
+        kl_kind="sampled", beta=0.0, clip_eps=0.2, entropy_coef=0.0, sequence_mean=False,
+    ):
+        # Dense sampled batches share a single denominator. Keep masked and
+        # sequence reductions on the general path, including its validation.
+        if (
+            logp.device.type == "npu"
+            and logp.ndim == 2
+            and logp.numel()
+            and mask.dtype == torch.bool
+            and mask.device == logp.device
+            and mask.shape == logp.shape
+            and kl_kind == "sampled"
+            and not sequence_mean
+            and all(t.shape == logp.shape and t.device == logp.device and t.dtype == torch.float32
+                    for t in (logp, entropy, reference, old))
+            and advantages.shape == logp.shape[:1]
+            and not (entropy_coef and logp.requires_grad and not entropy.requires_grad)
+            and bool(mask.all())
+        ):
+            if not torch.isfinite(torch.stack((logp, entropy, reference, old))).all():
+                raise ValueError("non-finite active distribution")
+            ratio = (logp - old.detach()).exp()
+            gap = reference.detach() - logp
+            adv = advantages.detach().float().reshape(-1, 1)
+            clipped = ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps)
+            # Preserve the reference sum followed by division and the VJP
+            # at equal clipped/unclipped terms.
+            count = logp.numel()
+            policy = (-torch.minimum(ratio * adv, clipped * adv)).sum() / count
+            kl = (gap.exp() - gap - 1.0).sum() / count
+            h = entropy.sum() / count
+            total = policy + beta * kl
+            return LossStats(
+                total - entropy_coef * h if entropy_coef else total,
+                policy, kl, h, logp, kl_kind, self.backend,
+            )
+        return super().from_statistics(
+            logp, entropy, reference, old, advantages, mask, kl_kind=kl_kind,
+            beta=beta, clip_eps=clip_eps, entropy_coef=entropy_coef, sequence_mean=sequence_mean,
+        )
 
     @staticmethod
     def _sampled_stats(logits, ids, active, ref_logits, ref_logp, chunk_rows):
