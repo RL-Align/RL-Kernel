@@ -44,6 +44,15 @@ torch::Tensor embedding_ascend_forward(torch::Tensor token_ids,
 
 torch::Tensor fused_logp_ascend_forward(torch::Tensor logits,
                                         torch::Tensor target);
+std::vector<torch::Tensor> fused_logp_ascend_forward_with_lse(torch::Tensor logits,
+                                                              torch::Tensor target);
+torch::Tensor logprob_backward_ascend(torch::Tensor logits,
+                                      torch::Tensor target,
+                                      torch::Tensor lse,
+                                      torch::Tensor grad_out,
+                                      int64_t ignore_index,
+                                      bool require_target_range,
+                                      torch::optional<torch::Tensor> out_opt);
 
 torch::Tensor lm_head_ascend_forward(torch::Tensor hidden,
                                      torch::Tensor weight,
@@ -55,6 +64,14 @@ torch::Tensor det_gemm_rowwise_ascend_fwd_fp32(
     torch::Tensor b,
     torch::optional<torch::Tensor> bias = torch::nullopt,
     bool rhs_transposed = false);
+
+torch::Tensor fused_linear_logp_ascend_tiles(
+    torch::Tensor hidden, torch::Tensor weight, torch::optional<torch::Tensor> bias,
+    torch::Tensor target, torch::optional<torch::Tensor> inverse_temperature, torch::Tensor ranges);
+
+torch::Tensor fused_linear_logp_ascend_stats(
+    torch::Tensor hidden, torch::Tensor weight, torch::optional<torch::Tensor> bias,
+    torch::Tensor target, torch::optional<torch::Tensor> inverse_temperature);
 
 torch::Tensor fused_linear_logp_ascend_forward(torch::Tensor hidden,
                                                torch::Tensor weight,
@@ -148,9 +165,29 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("fused_logp_ascend",
           &fused_logp_ascend_forward,
           "Batch-invariant fused selected-token log-probability (Ascend C forward)");
+    m.def("fused_logp_ascend_with_lse",
+          &fused_logp_ascend_forward_with_lse,
+          py::arg("logits"),
+          py::arg("target"),
+          "Batch-invariant fused selected-token log-probability with LSE "
+          "(Ascend C forward)");
+    m.def("logprob_backward_ascend",
+          &logprob_backward_ascend,
+          py::arg("logits"),
+          py::arg("target"),
+          py::arg("lse"),
+          py::arg("grad_out"),
+          py::arg("ignore_index"),
+          py::arg("require_target_range") = false,
+          py::arg("out") = py::none(),
+          "Deterministic fused selected-token log-probability backward (Ascend C)");
     m.def("lm_head_ascend",
           &lm_head_ascend_forward,
           "Batch-invariant LM-head projection (Ascend C forward)");
+    m.def("fused_linear_logp_ascend_tiles", &fused_linear_logp_ascend_tiles,
+          "Centered statistics for contiguous ranges of the local vocabulary");
+    m.def("fused_linear_logp_ascend_stats", &fused_linear_logp_ascend_stats,
+          "Local maximum, centered sum-exp and selected logit per row (Ascend C)");
     m.def("fused_linear_logp_ascend",
           &fused_linear_logp_ascend_forward,
           "Batch-invariant fused linear log-probability (Ascend C forward)");

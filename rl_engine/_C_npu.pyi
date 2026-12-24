@@ -20,6 +20,15 @@ def batch_invariant_logp_ascend(
     target: torch.Tensor,
     ignore_index: int,
 ) -> list[torch.Tensor]: ...
+def logprob_backward_ascend(
+    logits: torch.Tensor,
+    target: torch.Tensor,
+    lse: torch.Tensor,
+    grad_out: torch.Tensor,
+    ignore_index: int,
+    require_target_range: bool = False,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor: ...
 def rope_apply_ascend(
     x: torch.Tensor,
     cos: torch.Tensor,
@@ -76,11 +85,30 @@ def fused_logp_ascend(
     logits: torch.Tensor,
     target: torch.Tensor,
 ) -> torch.Tensor: ...
+def fused_logp_ascend_with_lse(
+    logits: torch.Tensor,
+    target: torch.Tensor,
+) -> list[torch.Tensor]: ...
 def lm_head_ascend(
     hidden: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor | None,
     output_fp32: bool,
+) -> torch.Tensor: ...
+def fused_linear_logp_ascend_tiles(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    target: torch.Tensor,
+    inverse_temperature: torch.Tensor | None,
+    ranges: torch.Tensor,
+) -> torch.Tensor: ...
+def fused_linear_logp_ascend_stats(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    target: torch.Tensor,
+    inverse_temperature: torch.Tensor | None,
 ) -> torch.Tensor: ...
 def fused_linear_logp_ascend(
     hidden: torch.Tensor,
