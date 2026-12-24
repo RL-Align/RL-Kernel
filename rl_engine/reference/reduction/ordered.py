@@ -4,7 +4,9 @@
 
 Import ``ordered`` from ``rl_engine.reference.reduction``. To compare the two
 backends, prepare the same values, dtype and padding, then pass the same axis
-and ordering. Omitting the ordering selects ``INNER_TREE``.
+and ordering. Omitting the ordering selects ``INNER_TREE``. A scalar or a
+width-one reduction may share storage with the input. Clone the result before
+modifying it in place if the input must stay unchanged.
 """
 
 from collections.abc import Callable
@@ -40,9 +42,9 @@ def reduce(
 
     ``axis`` selects the dimension to remove. Negative axes count from the end.
     Pass ``None`` explicitly to reduce every element in logical row-major order.
-    The caller handles an empty reduction axis and supplies the same prepared
-    tile as Triton, with a positive power-of-two reduction width and values for
-    masked lanes. The result retains the input device and dtype and has the
+    Supply the same prepared tile as Triton, including values for masked lanes.
+    A zero or non-power-of-two reduction width raises ``ValueError``. Other axes
+    may be empty. The result retains the input device and dtype and has the
     remaining dimensions. Reducing all elements gives a scalar tensor.
 
     The caller chooses the input dtype and an elementwise ``combine_fn(left, right)``
@@ -53,6 +55,19 @@ def reduce(
     implementation = _IMPLEMENTATIONS.get(reduction_ordering)
     if implementation is None:
         raise ValueError("unknown reduction_ordering")
+    rank = input.ndim
+    if rank == 0:
+        if axis not in (None, 0, -1):
+            raise IndexError("axis out of range")
+        return input
+    if axis is not None and not -rank <= axis < rank:
+        raise IndexError("axis out of range")
+
+    width = input.numel() if axis is None else input.shape[axis]
+    if width == 0:
+        raise ValueError("ordered reductions require a nonempty reduction axis")
+    if width & (width - 1):
+        raise ValueError("ordered reductions require a power-of-two tile width")
     return implementation(input, axis, combine_fn)
 
 
