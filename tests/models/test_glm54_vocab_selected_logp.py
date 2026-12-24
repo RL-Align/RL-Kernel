@@ -244,7 +244,7 @@ def test_glm54_final_norm_lm_head_logp_vs_fp64_and_padding_isolation(padded_voca
                     bad.float(), ref.float(), atol=lim_bf_g.atol, rtol=lim_bf_g.rtol
                 )
 
-    # Fail-closed validation checks on dtype and target_ids shape.
+    # Fail-closed validation checks on dtype, target_ids shape, eps, and shard width.
     with pytest.raises(TypeError, match="bfloat16"):
         glm54_final_norm_lm_head_logp(
             x.float(), w_norm, w_lm, targets, contract=contract, eps=GLM54_FINAL_RMSNORM_EPS
@@ -252,6 +252,12 @@ def test_glm54_final_norm_lm_head_logp_vs_fp64_and_padding_isolation(padded_voca
     with pytest.raises(ValueError, match="target_ids shape"):
         glm54_final_norm_lm_head_logp(
             x, w_norm, w_lm, targets[:-1], contract=contract, eps=GLM54_FINAL_RMSNORM_EPS
+        )
+    with pytest.raises(ValueError, match="eps"):
+        glm54_final_norm_lm_head_logp(x, w_norm, w_lm, targets, contract=contract, eps=0.0)
+    with pytest.raises(ValueError, match="shard width"):
+        glm54_final_norm_lm_head_logp(
+            x, w_norm, w_lm[:-1], targets, contract=contract, eps=GLM54_FINAL_RMSNORM_EPS
         )
 
     # Negative control: padding columns cannot affect logp/lse bytes at all.
@@ -587,3 +593,5 @@ def test_glm54_end_to_end_final_norm_lm_head_logp_tp2_bitwise_equal_to_tp1():
     for r in results:
         assert r["ok"], r.get("traceback")
         assert r["logp_match"] and r["lse_match"]
+    for p in procs:
+        assert p.exitcode == 0

@@ -16,6 +16,7 @@ Qualifies the existing deterministic building blocks on GLM-5.4 dimensions:
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import torch
@@ -91,6 +92,8 @@ def shift_response_targets(
         raise TypeError(f"response_mask must be bool, got {response_mask.dtype}")
     if token_ids.shape[-1] < 2:
         raise ValueError("sequence length must be >= 2 to form shifted next-token targets")
+    if real_vocab_size <= 0:
+        raise ValueError(f"real_vocab_size must be > 0, got {real_vocab_size}")
 
     shifted_targets = token_ids[..., 1:].to(torch.long)
     shifted_active = response_mask[..., 1:]
@@ -245,6 +248,19 @@ def glm54_final_norm_lm_head_logp(
     ):
         if tensor.device != hidden_states.device:
             raise ValueError(f"{name} is on {tensor.device}, expected {hidden_states.device}")
+    if not (math.isfinite(eps) and eps > 0.0):
+        raise ValueError(f"eps must be finite and > 0, got {eps!r}")
+    if hidden_states.shape[0] != contract.mask.num_tokens:
+        raise ValueError(
+            f"hidden_states rows ({hidden_states.shape[0]}) != "
+            f"contract.mask.num_tokens ({contract.mask.num_tokens})"
+        )
+    start, end = contract.sharding.vocab_shard_bounds[contract.sharding.tp_rank]
+    if lm_head_weight.shape[0] != end - start:
+        raise ValueError(
+            f"lm_head_weight rows ({lm_head_weight.shape[0]}) != "
+            f"contract shard width ({end - start})"
+        )
 
     use_sm90 = _sm90_det_gemm_ready(hidden_states.device)
     if not use_sm90 and not _TRITON_AVAILABLE:
