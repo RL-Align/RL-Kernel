@@ -15,7 +15,6 @@ import torch
 from torch import Tensor
 from torch.version import hip as torch_hip
 
-from rl_engine.kernels.ops.cuda.moe.route_plan import build_plan_cuda
 from rl_engine.kernels.ops.pytorch.router.magi2_moe_router import (
     DEFAULT_NORM_EPS,
     DEFAULT_ROUTE_SCALE,
@@ -25,7 +24,7 @@ from rl_engine.kernels.ops.pytorch.router.magi2_moe_router import (
 
 _TOP_K_SYMBOLS = ("magi2_moe_router_topk",)
 _BACKWARD_SYMBOLS = ("magi2_moe_router_backward_logits",)
-_PLAN_SYMBOLS = ("moe_route_plan",)
+_PLAN_SYMBOLS = ("magi2_moe_router_global_sort",)
 
 
 def _extension(symbols: tuple[str, ...]):
@@ -123,7 +122,7 @@ def route_backward_logits_cuda(
 
 
 def build_route_plan_cuda(ids: Tensor, weights: Tensor, num_experts: int) -> Magi2RoutePlan:
-    """Stable global plan on CUDA using the shared per-head ``moe_route_plan``."""
+    """Stable global plan on CUDA matching official ``flash_mh_moe_global_sort``."""
     if not isinstance(ids, Tensor) or ids.dtype not in (torch.int16, torch.int32, torch.int64):
         raise TypeError("ids must be an integer tensor")
     if not isinstance(weights, Tensor) or weights.dtype != torch.float32:
@@ -140,42 +139,17 @@ def build_route_plan_cuda(ids: Tensor, weights: Tensor, num_experts: int) -> Mag
     if not ids.is_cuda:
         raise ValueError("build_route_plan_cuda requires CUDA tensors")
 
-    _extension(_PLAN_SYMBOLS)
-    device = ids.device
-    flat = weights.contiguous().reshape(-1)
-    perm_parts: list[Tensor] = []
-    gather_parts: list[Tensor] = []
-    offset_parts: list[Tensor] = []
-    row_pairs = seq_len * TOP_K
-    for h in range(heads):
-        plan_h = build_plan_cuda(ids[h], num_experts)
-        base = h * row_pairs
-        perm_parts.append(plan_h.perm + base)
-        gather_parts.append(plan_h.token.to(torch.int32))
-        offset_parts.append(plan_h.expert_offsets[:num_experts].to(torch.int64) + base)
-    perm = torch.cat(perm_parts) if perm_parts else torch.empty(0, dtype=torch.int64, device=device)
-    gather_ids = (
-        torch.cat(gather_parts)
-        if gather_parts
-        else torch.empty(0, dtype=torch.int32, device=device)
+    ext = _extension(_PLAN_SYMBOLS)
+    ids_i32 = ids.to(torch.int32).contiguous()
+    gather_ids, probs_sorted, expert_offsets, perm, inv = ext.magi2_moe_router_global_sort(
+        ids_i32, weights.contiguous(), int(num_experts)
     )
-    probs_sorted = (
-        flat.index_select(0, perm)
-        if perm.numel()
-        else torch.empty(0, dtype=torch.float32, device=device)
-    )
-    total_rows = heads * row_pairs
-    sentinel = torch.tensor([total_rows], dtype=torch.int64, device=device)
-    offsets = torch.cat([*offset_parts, sentinel])
-    inv = torch.empty(perm.numel(), dtype=torch.int64, device=device)
-    if perm.numel():
-        inv[perm] = torch.arange(perm.numel(), dtype=torch.int64, device=device)
     return Magi2RoutePlan(
-        gather_ids=gather_ids.contiguous(),
-        probs_sorted=probs_sorted.contiguous(),
-        expert_offsets=offsets.contiguous(),
-        perm=perm.contiguous(),
-        inv=inv.contiguous(),
+        gather_ids=gather_ids,
+        probs_sorted=probs_sorted,
+        expert_offsets=expert_offsets,
+        perm=perm,
+        inv=inv,
         num_heads=heads,
         seq_len=seq_len,
         num_experts=num_experts,

@@ -21,6 +21,8 @@
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
 
+#include <cub/device/device_radix_sort.cuh>
+
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -32,67 +34,176 @@ constexpr int kWarpsPerBlock = 4;
 constexpr float kNanKey = -1e30f;
 
 __device__ __forceinline__ float magi2_sigmoid(float x) {
-  if (x >= 0.f) return __fdiv_rn(1.f, __fadd_rn(1.f, expf(-x)));
-  const float e = expf(x);
-  return __fdiv_rn(e, __fadd_rn(1.f, e));
+  // Single expf for both branches: for x < 0, -|x| == x; for x >= 0, it is -x.
+  // Equal to the golden's two-branch form bitwise (same expf input and __fdiv_rn).
+  const float e = expf(-fabsf(x));
+  const float num = x >= 0.f ? 1.f : e;
+  return __fdiv_rn(num, __fadd_rn(1.f, e));
 }
 
-__device__ __forceinline__ bool better(float ka, int ia, float kb, int ib) {
-  return ka > kb || (ka == kb && ia < ib);
+__device__ __forceinline__ float make_key(float x, float b) {
+  const float k = __fadd_rn(magi2_sigmoid(x), b);
+  if (isnan(k)) return kNanKey;
+  // Normalize signed zero so the tie rule treats -0 and +0 as equal keys.
+  return k == 0.f ? 0.f : k;
 }
 
-template <int kPerLane>
+__device__ __forceinline__ uint32_t ordered_key_bits(float k) {
+  const uint32_t u = __float_as_uint(k);
+  return u ^ ((u & 0x80000000u) ? 0xffffffffu : 0x80000000u);
+}
+
+__device__ __forceinline__ uint64_t pack_candidate(float key, int id, int experts) {
+  if (id >= experts) return 0;
+  return (static_cast<uint64_t>(ordered_key_bits(key)) << 32) |
+         static_cast<uint32_t>(0xffffffffu - static_cast<uint32_t>(id));
+}
+
+__device__ __forceinline__ void sort_desc_8(uint64_t (&a)[8]) {
+  auto cs = [](uint64_t& x, uint64_t& y) {
+    const uint64_t hi = x > y ? x : y;
+    const uint64_t lo = x > y ? y : x;
+    x = hi;
+    y = lo;
+  };
+  cs(a[0], a[1]);
+  cs(a[2], a[3]);
+  cs(a[4], a[5]);
+  cs(a[6], a[7]);
+  cs(a[0], a[2]);
+  cs(a[1], a[3]);
+  cs(a[4], a[6]);
+  cs(a[5], a[7]);
+  cs(a[1], a[2]);
+  cs(a[5], a[6]);
+  cs(a[0], a[4]);
+  cs(a[1], a[5]);
+  cs(a[2], a[6]);
+  cs(a[3], a[7]);
+  cs(a[2], a[4]);
+  cs(a[3], a[5]);
+  cs(a[1], a[2]);
+  cs(a[3], a[4]);
+  cs(a[5], a[6]);
+}
+
+__device__ __forceinline__ uint32_t warp_max_u32(uint32_t v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  return __reduce_max_sync(0xffffffffu, v);
+#else
+#pragma unroll
+  for (int m = 16; m > 0; m >>= 1) {
+    v = max(v, __shfl_xor_sync(0xffffffffu, v, m));
+  }
+  return v;
+#endif
+}
+
+__device__ __forceinline__ int warp_min_s32(int v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  return __reduce_min_sync(0xffffffffu, v);
+#else
+#pragma unroll
+  for (int m = 16; m > 0; m >>= 1) {
+    v = min(v, __shfl_xor_sync(0xffffffffu, v, m));
+  }
+  return v;
+#endif
+}
+
+template <int kPerLane, bool kVector>
 __global__ void __launch_bounds__(kWarpsPerBlock * 32) router_topk_kernel(
-    const float* __restrict__ logits, const float* __restrict__ bias, int64_t rows,
-    int64_t seq_len, int experts, float route_scale, float norm_eps, bool route_norm,
+    const float* __restrict__ logits, const float* __restrict__ bias, int64_t seq_len,
+    int experts, float route_scale, float norm_eps, bool route_norm,
     float* __restrict__ weights, int32_t* __restrict__ ids) {
-  const int64_t row = static_cast<int64_t>(blockIdx.x) * kWarpsPerBlock + threadIdx.x / 32;
-  if (row >= rows) return;
+  const int64_t token = static_cast<int64_t>(blockIdx.x) * kWarpsPerBlock + threadIdx.x / 32;
+  if (token >= seq_len) return;
   const int lane = threadIdx.x & 31;
-  const int64_t head = row / seq_len;
+  const int64_t head = blockIdx.y;
+  const int64_t row = head * seq_len + token;
   const float* x = logits + row * experts;
   const float* b = bias + head * experts;
 
-  float key[kPerLane];
+  constexpr int kCand = kPerLane > 8 ? kPerLane : 8;
+  uint64_t cand[kCand];
+  if constexpr (kPerLane < 8) {
 #pragma unroll
-  for (int j = 0; j < kPerLane; ++j) {
-    const int e = lane + 32 * j;
-    if (e < experts) {
-      const float score = magi2_sigmoid(x[e]);
-      const float k = __fadd_rn(score, b[e]);
-      key[j] = isnan(k) ? kNanKey : k;
-    } else {
-      key[j] = -INFINITY;
-    }
+    for (int j = kPerLane; j < 8; ++j) cand[j] = 0u;
   }
-
-  unsigned removed = 0;
-  int my_id = 0;
+  if constexpr (kVector) {
+    // kVector requires experts == 128 * (kPerLane / 4): each float4 load is
+    // fully coalesced across the warp, and each lane owns four contiguous experts
+    // per 128-expert segment.
 #pragma unroll
-  for (int r = 0; r < kTopK; ++r) {
-    float bk = -INFINITY;
-    int bi = INT_MAX;
+    for (int v = 0; v < kPerLane / 4; ++v) {
+      const int e = v * 128 + lane * 4;
+      const float4 xv = *reinterpret_cast<const float4*>(x + e);
+      const float4 bv = *reinterpret_cast<const float4*>(b + e);
+      cand[4 * v + 0] = pack_candidate(make_key(xv.x, bv.x), e + 0, experts);
+      cand[4 * v + 1] = pack_candidate(make_key(xv.y, bv.y), e + 1, experts);
+      cand[4 * v + 2] = pack_candidate(make_key(xv.z, bv.z), e + 2, experts);
+      cand[4 * v + 3] = pack_candidate(make_key(xv.w, bv.w), e + 3, experts);
+    }
+  } else {
 #pragma unroll
     for (int j = 0; j < kPerLane; ++j) {
       const int e = lane + 32 * j;
-      if (e < experts && !((removed >> j) & 1u) && better(key[j], e, bk, bi)) {
-        bk = key[j];
-        bi = e;
-      }
+      cand[j] = e < experts ? pack_candidate(make_key(x[e], b[e]), e, experts) : 0u;
     }
+  }
+
+  int my_id = 0;
+  if constexpr (kPerLane <= 8) {
+    // Sort the eight per-lane candidates once (19-comparator network), then
+    // merge 32 sorted six-entry lists with six warp reductions. The shared
+    // heads avoid dynamic indexing into the register array.
+    sort_desc_8(cand);
+    constexpr int kStride = kTopK + 1;
+    extern __shared__ uint64_t shared_heads[];
+    const int warp = threadIdx.x >> 5;
+    uint64_t* lane_head = shared_heads + (warp * 32 + lane) * kStride;
 #pragma unroll
-    for (int m = 16; m > 0; m >>= 1) {
-      const float ok = __shfl_xor_sync(0xffffffffu, bk, m);
-      const int oi = __shfl_xor_sync(0xffffffffu, bi, m);
-      if (better(ok, oi, bk, bi)) {
-        bk = ok;
-        bi = oi;
+    for (int j = 0; j < kTopK; ++j) lane_head[j] = cand[j];
+    int pos = 0;
+#pragma unroll
+    for (int r = 0; r < kTopK; ++r) {
+      const uint64_t v = pos < kTopK ? lane_head[pos] : 0u;
+      const uint32_t key_bits = static_cast<uint32_t>(v >> 32);
+      const uint32_t max_bits = warp_max_u32(key_bits);
+      const int candidate =
+          (v != 0 && key_bits == max_bits)
+              ? static_cast<int>(0xffffffffu - static_cast<uint32_t>(v))
+              : INT_MAX;
+      const int selected = warp_min_s32(candidate);
+      if (candidate == selected) ++pos;
+      if (lane == r) my_id = selected;
+    }
+  } else {
+    unsigned removed = 0;
+#pragma unroll
+    for (int r = 0; r < kTopK; ++r) {
+      uint64_t best = 0;
+#pragma unroll
+      for (int j = 0; j < kPerLane; ++j) {
+        if (!((removed >> j) & 1u)) best = best > cand[j] ? best : cand[j];
       }
+      const uint32_t best_key = static_cast<uint32_t>(best >> 32);
+      const uint32_t max_bits = warp_max_u32(best_key);
+      const int candidate =
+          (best != 0 && best_key == max_bits)
+              ? static_cast<int>(0xffffffffu - static_cast<uint32_t>(best))
+              : INT_MAX;
+      const int selected = warp_min_s32(candidate);
+      if (selected < experts) {
+        if constexpr (kVector) {
+          const int q = (selected & 127) - lane * 4;
+          if (q >= 0 && q < 4) removed |= 1u << (((selected >> 7) << 2) + q);
+        } else {
+          if ((selected & 31) == lane) removed |= 1u << (selected >> 5);
+        }
+      }
+      if (lane == r) my_id = selected;
     }
-    if (bi < experts && (bi & 31) == lane) {
-      removed |= 1u << (bi >> 5);
-    }
-    if (lane == r) my_id = bi;
   }
 
   const int id = lane < kTopK ? my_id : 0;
@@ -112,13 +223,24 @@ __global__ void __launch_bounds__(kWarpsPerBlock * 32) router_topk_kernel(
 
 __global__ void __launch_bounds__(kWarpsPerBlock * 32) router_backward_kernel(
     const float* __restrict__ logits, const int32_t* __restrict__ ids,
-    const float* __restrict__ d_weights, int64_t rows, int experts, float route_scale,
+    const float* __restrict__ d_weights, int64_t seq_len, int experts, float route_scale,
     float norm_eps, bool route_norm, float* __restrict__ d_logits) {
-  const int64_t row = static_cast<int64_t>(blockIdx.x) * kWarpsPerBlock + threadIdx.x / 32;
-  if (row >= rows) return;
+  const int64_t token = static_cast<int64_t>(blockIdx.x) * kWarpsPerBlock + threadIdx.x / 32;
+  if (token >= seq_len) return;
   const int lane = threadIdx.x & 31;
+  const int64_t row = static_cast<int64_t>(blockIdx.y) * seq_len + token;
   const int64_t base = row * kTopK;
   const float* x = logits + row * experts;
+  float* out = d_logits + row * experts;
+  if ((experts & 3) == 0) {
+    const float4 zero4 = make_float4(0.f, 0.f, 0.f, 0.f);
+    float4* out4 = reinterpret_cast<float4*>(out);
+    const int n4 = experts >> 2;
+    for (int i = lane; i < n4; i += 32) out4[i] = zero4;
+  } else {
+    for (int e = lane; e < experts; e += 32) out[e] = 0.f;
+  }
+  __syncwarp();
 
   int id = 0;
   float s = 0.f;
@@ -152,19 +274,39 @@ __global__ void __launch_bounds__(kWarpsPerBlock * 32) router_backward_kernel(
   const float ds = __fmul_rn(s, __fsub_rn(1.f, s));
   const float dz = __fmul_rn(dv, ds);
   if (lane < kTopK) {
-    d_logits[row * experts + id] = dz;
+    out[id] = dz;
   }
 }
 
-template <int kPerLane>
+template <int kPerLane, bool kVector>
 void launch_topk(const torch::Tensor& logits, const torch::Tensor& bias, int64_t rows,
                  int64_t seq_len, int experts, float route_scale, float norm_eps,
                  bool route_norm, torch::Tensor& weights, torch::Tensor& ids,
                  cudaStream_t stream) {
-  const int blocks = static_cast<int>((rows + kWarpsPerBlock - 1) / kWarpsPerBlock);
-  router_topk_kernel<kPerLane><<<blocks, kWarpsPerBlock * 32, 0, stream>>>(
-      logits.data_ptr<float>(), bias.data_ptr<float>(), rows, seq_len, experts, route_scale,
-      norm_eps, route_norm, weights.data_ptr<float>(), ids.data_ptr<int32_t>());
+  const int64_t heads = rows / seq_len;
+  const dim3 grid(static_cast<unsigned>((seq_len + kWarpsPerBlock - 1) / kWarpsPerBlock),
+                  static_cast<unsigned>(heads));
+  constexpr size_t kSharedBytes =
+      (kPerLane <= 8) ? sizeof(uint64_t) * kWarpsPerBlock * 32 * (kTopK + 1) : 0;
+  router_topk_kernel<kPerLane, kVector><<<grid, kWarpsPerBlock * 32, kSharedBytes, stream>>>(
+      logits.data_ptr<float>(), bias.data_ptr<float>(), seq_len, experts, route_scale, norm_eps,
+      route_norm, weights.data_ptr<float>(), ids.data_ptr<int32_t>());
+}
+
+template <int kPerLane>
+void launch_topk_dispatch(const torch::Tensor& logits, const torch::Tensor& bias, int64_t rows,
+                          int64_t seq_len, int experts, float route_scale, float norm_eps,
+                          bool route_norm, torch::Tensor& weights, torch::Tensor& ids,
+                          cudaStream_t stream) {
+  if constexpr ((kPerLane % 4) == 0) {
+    if (experts == 32 * kPerLane && experts % 128 == 0) {
+      launch_topk<kPerLane, true>(logits, bias, rows, seq_len, experts, route_scale, norm_eps,
+                                  route_norm, weights, ids, stream);
+      return;
+    }
+  }
+  launch_topk<kPerLane, false>(logits, bias, rows, seq_len, experts, route_scale, norm_eps,
+                               route_norm, weights, ids, stream);
 }
 
 void launch_topk_by_experts(const torch::Tensor& logits, const torch::Tensor& bias, int64_t rows,
@@ -174,59 +316,195 @@ void launch_topk_by_experts(const torch::Tensor& logits, const torch::Tensor& bi
   const int per_lane = (experts + 31) / 32;
   switch (per_lane) {
     case 1:
-      launch_topk<1>(logits, bias, rows, seq_len, experts, route_scale, norm_eps, route_norm,
-                     weights, ids, stream);
+      launch_topk_dispatch<1>(logits, bias, rows, seq_len, experts, route_scale, norm_eps,
+                              route_norm, weights, ids, stream);
       break;
     case 2:
-      launch_topk<2>(logits, bias, rows, seq_len, experts, route_scale, norm_eps, route_norm,
-                     weights, ids, stream);
+      launch_topk_dispatch<2>(logits, bias, rows, seq_len, experts, route_scale, norm_eps,
+                              route_norm, weights, ids, stream);
       break;
     case 3:
-      launch_topk<3>(logits, bias, rows, seq_len, experts, route_scale, norm_eps, route_norm,
-                     weights, ids, stream);
+      launch_topk_dispatch<3>(logits, bias, rows, seq_len, experts, route_scale, norm_eps,
+                              route_norm, weights, ids, stream);
       break;
     case 4:
-      launch_topk<4>(logits, bias, rows, seq_len, experts, route_scale, norm_eps, route_norm,
-                     weights, ids, stream);
+      launch_topk_dispatch<4>(logits, bias, rows, seq_len, experts, route_scale, norm_eps,
+                              route_norm, weights, ids, stream);
       break;
     case 5:
-      launch_topk<5>(logits, bias, rows, seq_len, experts, route_scale, norm_eps, route_norm,
-                     weights, ids, stream);
+      launch_topk_dispatch<5>(logits, bias, rows, seq_len, experts, route_scale, norm_eps,
+                              route_norm, weights, ids, stream);
       break;
     case 6:
-      launch_topk<6>(logits, bias, rows, seq_len, experts, route_scale, norm_eps, route_norm,
-                     weights, ids, stream);
+      launch_topk_dispatch<6>(logits, bias, rows, seq_len, experts, route_scale, norm_eps,
+                              route_norm, weights, ids, stream);
       break;
     case 7:
-      launch_topk<7>(logits, bias, rows, seq_len, experts, route_scale, norm_eps, route_norm,
-                     weights, ids, stream);
+      launch_topk_dispatch<7>(logits, bias, rows, seq_len, experts, route_scale, norm_eps,
+                              route_norm, weights, ids, stream);
       break;
     case 8:
-      launch_topk<8>(logits, bias, rows, seq_len, experts, route_scale, norm_eps, route_norm,
-                     weights, ids, stream);
+      launch_topk_dispatch<8>(logits, bias, rows, seq_len, experts, route_scale, norm_eps,
+                              route_norm, weights, ids, stream);
       break;
     case 9:
-      launch_topk<9>(logits, bias, rows, seq_len, experts, route_scale, norm_eps, route_norm,
-                     weights, ids, stream);
+      launch_topk_dispatch<9>(logits, bias, rows, seq_len, experts, route_scale, norm_eps,
+                              route_norm, weights, ids, stream);
       break;
     case 10:
-      launch_topk<10>(logits, bias, rows, seq_len, experts, route_scale, norm_eps, route_norm,
-                      weights, ids, stream);
+      launch_topk_dispatch<10>(logits, bias, rows, seq_len, experts, route_scale, norm_eps,
+                               route_norm, weights, ids, stream);
       break;
     case 11:
-      launch_topk<11>(logits, bias, rows, seq_len, experts, route_scale, norm_eps, route_norm,
-                      weights, ids, stream);
+      launch_topk_dispatch<11>(logits, bias, rows, seq_len, experts, route_scale, norm_eps,
+                               route_norm, weights, ids, stream);
       break;
     case 12:
-      launch_topk<12>(logits, bias, rows, seq_len, experts, route_scale, norm_eps, route_norm,
-                      weights, ids, stream);
+      launch_topk_dispatch<12>(logits, bias, rows, seq_len, experts, route_scale, norm_eps,
+                               route_norm, weights, ids, stream);
       break;
     default:
       TORCH_CHECK(false, "magi2_moe_router: num_experts must be <= 384, got ", experts);
   }
 }
 
+// ---------------------------------------------------------------------------
+// Global stable route plan (matches official flash_mh_moe_global_sort)
+// ---------------------------------------------------------------------------
+
+constexpr int kSortThreads = 256;
+
+__global__ void build_global_keys_kernel(const int32_t* __restrict__ ids, int pairs_per_head,
+                                         int experts, int32_t* __restrict__ keys,
+                                         int32_t* __restrict__ values) {
+  const int local = blockIdx.x * blockDim.x + threadIdx.x;
+  if (local >= pairs_per_head) return;
+  const int head = blockIdx.y;
+  const int i = head * pairs_per_head + local;
+  keys[i] = static_cast<int32_t>(head * experts + ids[i]);
+  values[i] = i;
+}
+
+// The global keys are sorted integers in [0, total_experts); one lower_bound
+// per expert yields the CSR offsets without an atomic histogram or prefix scan.
+__global__ void offsets_from_sorted_keys_kernel(const int32_t* __restrict__ sorted_keys,
+                                                int pairs, int total_experts,
+                                                int64_t* __restrict__ offsets) {
+  const int e = blockIdx.x * blockDim.x + threadIdx.x;
+  if (e > total_experts) return;
+  if (e == total_experts) {
+    offsets[e] = pairs;
+    return;
+  }
+  int lo = 0;
+  int hi = pairs;
+  while (lo < hi) {
+    const int mid = lo + ((hi - lo) >> 1);
+    if (sorted_keys[mid] < e) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  offsets[e] = static_cast<int64_t>(lo);
+}
+
+__global__ void gather_global_plan_kernel(const int32_t* __restrict__ sorted_pairs,
+                                          const float* __restrict__ weights, int pairs,
+                                          int seq_len, int32_t* __restrict__ gather_ids,
+                                          float* __restrict__ probs_sorted,
+                                          int64_t* __restrict__ perm,
+                                          int64_t* __restrict__ inv) {
+  for (int pos = blockIdx.x * blockDim.x + threadIdx.x; pos < pairs;
+       pos += gridDim.x * blockDim.x) {
+    const int pair = sorted_pairs[pos];
+    gather_ids[pos] = (pair / kTopK) % seq_len;
+    probs_sorted[pos] = weights[pair];
+    perm[pos] = pair;
+    inv[pair] = pos;
+  }
+}
+
 }  // namespace
+
+std::vector<torch::Tensor> magi2_moe_router_global_sort(torch::Tensor ids, torch::Tensor weights,
+                                                        int64_t num_experts) {
+  TORCH_CHECK(ids.is_cuda() && ids.scalar_type() == torch::kInt32 && ids.is_contiguous() &&
+                  ids.dim() == 3 && ids.size(2) == kTopK,
+              "magi2_moe_router_global_sort: ids must be contiguous CUDA int32 [H, S, 6]");
+  const int64_t heads = ids.size(0);
+  const int64_t seq_len = ids.size(1);
+  TORCH_CHECK(weights.is_cuda() && weights.scalar_type() == torch::kFloat32 &&
+                  weights.is_contiguous() && weights.dim() == 3 && weights.size(0) == heads &&
+                  weights.size(1) == seq_len && weights.size(2) == kTopK,
+              "magi2_moe_router_global_sort: weights must be contiguous CUDA FP32 [H, S, 6]");
+  TORCH_CHECK(weights.device() == ids.device(),
+              "magi2_moe_router_global_sort: ids and weights must share a device");
+  TORCH_CHECK(num_experts > 0 && num_experts * heads <= INT_MAX,
+              "magi2_moe_router_global_sort: invalid num_experts");
+  const int64_t pairs = heads * seq_len * kTopK;
+  TORCH_CHECK(pairs < (int64_t{1} << 31), "magi2_moe_router_global_sort: too many pairs");
+  const int experts = static_cast<int>(num_experts);
+  const int total_experts = static_cast<int>(num_experts * heads);
+
+  const auto device = ids.device();
+  auto i64 = ids.options().dtype(torch::kInt64);
+  auto gather_ids = torch::empty({pairs}, ids.options());
+  auto probs_sorted = torch::empty({pairs}, weights.options());
+  auto offsets = torch::empty({total_experts + 1}, i64);
+  auto perm = torch::empty({pairs}, i64);
+  auto inv = torch::empty({pairs}, i64);
+  if (pairs == 0) {
+    offsets.zero_();
+    return {gather_ids, probs_sorted, offsets, perm, inv};
+  }
+
+  const c10::cuda::CUDAGuard guard(device);
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  auto i32 = ids.options();
+  auto keys = torch::empty({pairs}, i32);
+  auto values = torch::empty({pairs}, i32);
+  auto sorted_keys = torch::empty({pairs}, i32);
+  auto sorted_values = torch::empty({pairs}, i32);
+
+  const int pairs32 = static_cast<int>(pairs);
+  const int seq_len32 = static_cast<int>(seq_len);
+  const int pairs_per_head = seq_len32 * kTopK;
+  const int key_blocks = (pairs_per_head + kSortThreads - 1) / kSortThreads;
+  const dim3 key_grid(key_blocks, static_cast<unsigned>(heads));
+  build_global_keys_kernel<<<key_grid, kSortThreads, 0, stream>>>(
+      ids.data_ptr<int32_t>(), pairs_per_head, experts, keys.data_ptr<int32_t>(),
+      values.data_ptr<int32_t>());
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+  int end_bit = 1;
+  while ((int64_t{1} << end_bit) < total_experts) ++end_bit;
+  size_t temp_bytes = 0;
+  C10_CUDA_CHECK(cub::DeviceRadixSort::SortPairs(
+      nullptr, temp_bytes, keys.data_ptr<int32_t>(), sorted_keys.data_ptr<int32_t>(),
+      values.data_ptr<int32_t>(), sorted_values.data_ptr<int32_t>(), static_cast<int>(pairs), 0,
+      end_bit, stream));
+  auto temp = torch::empty({static_cast<int64_t>(temp_bytes)},
+                           ids.options().dtype(torch::kUInt8));
+  C10_CUDA_CHECK(cub::DeviceRadixSort::SortPairs(
+      temp.data_ptr(), temp_bytes, keys.data_ptr<int32_t>(), sorted_keys.data_ptr<int32_t>(),
+      values.data_ptr<int32_t>(), sorted_values.data_ptr<int32_t>(), static_cast<int>(pairs), 0,
+      end_bit, stream));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+  const int offset_blocks = (total_experts + 1 + kSortThreads - 1) / kSortThreads;
+  offsets_from_sorted_keys_kernel<<<offset_blocks, kSortThreads, 0, stream>>>(
+      sorted_keys.data_ptr<int32_t>(), pairs32, total_experts, offsets.data_ptr<int64_t>());
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+  const int gather_blocks = (pairs32 + kSortThreads - 1) / kSortThreads;
+  gather_global_plan_kernel<<<gather_blocks, kSortThreads, 0, stream>>>(
+      sorted_values.data_ptr<int32_t>(), weights.data_ptr<float>(), pairs32, seq_len32,
+      gather_ids.data_ptr<int32_t>(), probs_sorted.data_ptr<float>(), perm.data_ptr<int64_t>(),
+      inv.data_ptr<int64_t>());
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return {gather_ids, probs_sorted, offsets, perm, inv};
+}
 
 void magi2_moe_router_topk(torch::Tensor logits, torch::Tensor bias, double route_scale,
                            double norm_eps, bool route_norm, torch::Tensor weights,
@@ -300,10 +578,10 @@ void magi2_moe_router_backward_logits(torch::Tensor logits, torch::Tensor ids,
   if (rows == 0) return;
   const c10::cuda::CUDAGuard guard(logits.device());
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  d_logits.zero_();
-  const int blocks = static_cast<int>((rows + kWarpsPerBlock - 1) / kWarpsPerBlock);
-  router_backward_kernel<<<blocks, kWarpsPerBlock * 32, 0, stream>>>(
-      logits.data_ptr<float>(), ids.data_ptr<int32_t>(), d_weights.data_ptr<float>(), rows,
+  const dim3 grid(static_cast<unsigned>((seq_len + kWarpsPerBlock - 1) / kWarpsPerBlock),
+                  static_cast<unsigned>(heads));
+  router_backward_kernel<<<grid, kWarpsPerBlock * 32, 0, stream>>>(
+      logits.data_ptr<float>(), ids.data_ptr<int32_t>(), d_weights.data_ptr<float>(), seq_len,
       static_cast<int>(experts), static_cast<float>(route_scale), static_cast<float>(norm_eps),
       route_norm, d_logits.data_ptr<float>());
   C10_CUDA_KERNEL_LAUNCH_CHECK();

@@ -664,6 +664,8 @@ void magi2_moe_router_topk(torch::Tensor logits, torch::Tensor bias, double rout
 void magi2_moe_router_backward_logits(torch::Tensor logits, torch::Tensor ids,
                                       torch::Tensor d_weights, double route_scale,
                                       double norm_eps, bool route_norm, torch::Tensor d_logits);
+std::vector<torch::Tensor> magi2_moe_router_global_sort(torch::Tensor ids, torch::Tensor weights,
+                                                        int64_t num_experts);
 // DSv4 MoE router (csrc/cuda/router/dsv4_router.cu)
 void dsv4_router_topk(torch::Tensor logits, std::optional<torch::Tensor> bias,
                       std::optional<torch::Tensor> input_ids, std::optional<torch::Tensor> tid2eid,
@@ -781,6 +783,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "MAGI-2 Preview router backward: dL/dweights -> selected dL/dlogits",
           py::arg("logits"), py::arg("ids"), py::arg("d_weights"), py::arg("route_scale"),
           py::arg("norm_eps"), py::arg("route_norm"), py::arg("d_logits"));
+    m.def("magi2_moe_router_global_sort", &magi2_moe_router_global_sort,
+          "MAGI-2 Preview global stable route plan matching flash_mh_moe_global_sort",
+          py::arg("ids"), py::arg("weights"), py::arg("num_experts"));
     m.def("mxfp8_act_quant_forward", &mxfp8_act_quant_forward_cuda,
           "MXFP8 (E4M3 + block-32 E8M0) activation quantization; "
           "returns {codes, scales, nonfinite_flag}",
