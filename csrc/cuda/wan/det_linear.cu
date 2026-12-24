@@ -5,9 +5,8 @@
 // timestep conditioning path (RFC #1352 row 04: `timestep_condition`).
 // Ported from origin/test-h3 csrc/cuda/h3/det_linear.cu (commit 29d453c0)
 // by Wenbo Ji (@fusheng-ji), adding `out_fp32` pre-rounding output support.
-#ifdef __USE_FAST_MATH__
-#error "csrc/cuda/wan/det_linear.cu must not be compiled with --use_fast_math"
-#endif
+// nvcc 13.x does not define __USE_FAST_MATH__ when --use_fast_math is passed;
+// fast-math builds are rejected by build_tools/extensions.py (KERNEL_ALIGN_USE_FAST_MATH).
 //
 // These layers run on a handful of rows (one per distinct timestep) against
 // large weights, so they are GEMVs bound by weight bandwidth. The reduction

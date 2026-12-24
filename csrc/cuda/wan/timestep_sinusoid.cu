@@ -14,11 +14,10 @@
 // of the CPU-scalar divisor, exp, multiply, cos/sin), so the output is bitwise
 // equal to that path. Each element depends only on (t, k): batch-, position-
 // and repeat-invariant by construction. Build without --use_fast_math:
-// expf/sinf/cosf must stay the precise libdevice functions.
-
-#ifdef __USE_FAST_MATH__
-#error "csrc/cuda/wan/timestep_sinusoid.cu must not be compiled with --use_fast_math"
-#endif
+// expf/sinf/cosf must stay the precise libdevice functions. nvcc 13.x does not
+// define __USE_FAST_MATH__ when --use_fast_math is passed, so the fast-math
+// guard on test-wan lives in build_tools/extensions.py (which rejects
+// KERNEL_ALIGN_USE_FAST_MATH).
 
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>

@@ -364,5 +364,8 @@ class WanTimestepConditionCudaOp:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         features = self.sinusoid(timestep, num_channels=num_channels, max_period=max_period)
         temb = self.mlp(features.to(w1.dtype), w1, b1, w2, b2, out_fp32=out_fp32)
-        proj = self.proj(temb, w_proj, b_proj, out_fp32=out_fp32)
+        # Keep time_proj's input identical to the BF16 strict path so out_fp32=True
+        # exposes the exact pre-rounding value for both returned tensors.
+        temb_for_proj = temb.to(w_proj.dtype) if out_fp32 else temb
+        proj = self.proj(temb_for_proj, w_proj, b_proj, out_fp32=out_fp32)
         return temb, proj

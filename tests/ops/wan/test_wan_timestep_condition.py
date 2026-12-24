@@ -137,18 +137,19 @@ def test_wan_sinusoid_probe_a03_rejects_rounded_or_truncated_timestep():
 
 
 @pytest.mark.parametrize(
-    "bad_t,exc",
+    "bad_values,exc",
     [
-        (torch.tensor([-0.1], device="cuda"), ValueError),
-        (torch.tensor([1000.01], device="cuda"), ValueError),
-        (torch.tensor([float("nan")], device="cuda"), ValueError),
-        (torch.tensor([float("inf")], device="cuda"), ValueError),
-        (torch.tensor([[1.0]], device="cuda"), ValueError),
-        (torch.empty((0,), device="cuda"), ValueError),
+        ([-0.1], ValueError),
+        ([1000.01], ValueError),
+        ([float("nan")], ValueError),
+        ([float("inf")], ValueError),
+        ([[1.0]], ValueError),
+        ([], ValueError),
     ],
 )
-def test_wan_sinusoid_validation(bad_t, exc):
+def test_wan_sinusoid_validation(bad_values, exc):
     op = WanTimestepSinusoidCudaOp()
+    bad_t = torch.tensor(bad_values, device="cuda", dtype=torch.float32)
     with pytest.raises(exc):
         op(bad_t)
 
@@ -299,10 +300,13 @@ def test_wan_timestep_mlp_and_time_proj_vs_fp64(width):
             actual.float(), ref.float(), atol=lim_bf16_g.atol, rtol=lim_bf16_g.rtol
         )
 
-    # Check full end-to-end WanTimestepConditionCudaOp batch invariance & FP64 agreement.
+    # Check full end-to-end WanTimestepConditionCudaOp batch invariance, pre-rounding & FP64.
     cond = WanTimestepConditionCudaOp()
     ts = torch.tensor([0.0, 250.0, 833.3333129882812, 1000.0], device="cuda", dtype=torch.float32)
     temb_all, proj_all = cond(ts, w1, b1, w2, b2, w_proj, b_proj)
+    temb_all_f32, proj_all_f32 = cond(ts, w1, b1, w2, b2, w_proj, b_proj, out_fp32=True)
+    _assert_bytes(temb_all, temb_all_f32.bfloat16())
+    _assert_bytes(proj_all, proj_all_f32.bfloat16())
     temb_r, proj_r = wan_timestep_condition_reference_fp64(ts, w1, b1, w2, b2, w_proj, b_proj)
     torch.testing.assert_close(
         temb_all.float(), temb_r.float(), atol=lim_bf16.atol, rtol=lim_bf16.rtol

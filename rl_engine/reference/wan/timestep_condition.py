@@ -94,8 +94,7 @@ def validate_wan_timesteps(
         t32 = timestep.detach()
         if not bool(((t32 >= WAN_TIMESTEP_MIN) & (t32 <= WAN_TIMESTEP_MAX)).all()):
             raise ValueError(
-                "timestep must be finite and lie in [0, 1000] "
-                f"(got {t32.cpu().tolist()[:8]})"
+                "timestep must be finite and lie in [0, 1000] " f"(got {t32.cpu().tolist()[:8]})"
             )
 
 
