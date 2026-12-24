@@ -351,6 +351,20 @@ def test_variable_topk_general_and_neg_zero(k):
         z = fn(y, got, out_dtype=torch.float32)
         assert torch.equal(z.view(torch.int32), neg_zero)
 
+    # Distinct nonzero rows verify every slot in the runtime-K loop matches golden bit-for-bit.
+    g = torch.Generator(device="cuda").manual_seed(700 + k)
+    rows_bf = torch.randn((37 * k, 128), generator=g, device="cuda").bfloat16()
+    shared_bf = torch.randn((37, 128), generator=g, device="cuda").bfloat16()
+    res_bf = torch.randn((37, 128), generator=g, device="cuda").bfloat16()
+    got_bf = slot_sum_cuda(rows_bf, got, shared_bf, res_bf, torch.bfloat16)
+    ref_bf = slot_sum(rows_bf, want, shared_bf, res_bf, torch.bfloat16)
+    assert torch.equal(got_bf.view(torch.int16), ref_bf.view(torch.int16))
+
+    rows_f32 = torch.randn((37 * k, 128), generator=g, device="cuda", dtype=torch.float32)
+    got_f32 = slot_sum_cuda(rows_f32, got, None, None, torch.float32)
+    ref_f32 = slot_sum(rows_f32, want, None, None, torch.float32)
+    assert torch.equal(got_f32.view(torch.int32), ref_f32.view(torch.int32))
+
     # Explicit top_k mismatch fails closed.
     bad_k = k + 1
     with pytest.raises(ValueError, match=f"\\[T, {bad_k}\\]"):
