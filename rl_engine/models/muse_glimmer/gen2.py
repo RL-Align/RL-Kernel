@@ -20,6 +20,12 @@ op this tree does not implement raises instead of running gen 1. Ops:
   ``CUBLASLT_WORKSPACE_SIZE=1`` and ``CUBLAS_WORKSPACE_CONFIG=:16:8``): deterministic run to
   run, and not the forward's arithmetic (it needs none). A weight that requires grad raises.
   LoRA's own GEMMs stay with op ``lora``.
+* ``resf1`` (needs ``seg8``): the o_proj / down group ``seg8 GEMM -> residual + F1 norm`` runs
+  the res_f1 consumer kernel (kernel loop res_f1, kv2/res_f1/i1-v3 6e10bd8e, P = 0: the BF16
+  projection output) instead of the standalone F1 kernel. Its bytes are the F1 bytes, so the op
+  equals the ``seg8`` composition bit for bit (gated on H100, Muse shapes, both variants).
+  Autograd forwards (the trainer) and calls outside the consumer's scope run the F1 kernel
+  (``CudaFusedAddNormOp``, same bytes), whose backward is the F1 backward; the consumer has none.
 """
 
 from __future__ import annotations
@@ -34,6 +40,7 @@ from torch import Tensor
 from rl_engine.contracts.operators import seg8_gemm as seg8_contract
 from rl_engine.ops.autograd.backward_runtime import record_backward
 from rl_engine.ops.gemm.seg8_linear import seg8_linear
+from rl_engine.ops.norm.fused_add_norm import fused_add_norm
 from rl_engine.utils.logger import logger
 
 __all__ = [
@@ -46,6 +53,8 @@ __all__ = [
     "kernel_ids",
     "log_readback",
     "readback",
+    "resf1_add_norm",
+    "resf1_calls",
     "seg8_dense_linear",
     "strict_contract",
 ]
@@ -55,6 +64,7 @@ GEN2_OPS_ENV = "RL_KERNEL_MUSE_GEN2_OPS"
 # Every gen-2 op name; ``OPS`` holds the ones this tree implements.
 KNOWN_OPS = ("seg8", "qkvg", "gateup", "resf1", "lora")
 CUBLASLT_DX = "rlkernel.det_gemm.cublaslt_nosplitk.v1"
+RESF1_SYMBOL = "rl_engine._C.seg8_res_f1_persist_sm90:seg8_res_f1_persist_kernel<P=0>"
 
 
 @dataclass(frozen=True)
@@ -77,7 +87,18 @@ OPS: Mapping[str, Gen2Op] = {
         commit="430612656bb2c11930469641efc90aba824a594b",
         backward=f"dX:{CUBLASLT_DX}",
     ),
+    "resf1": Gen2Op(
+        name="resf1",
+        tag="resf1v1",
+        kernel_id=f"rlkernel.muse.res_f1.f1_consumer.v1:{RESF1_SYMBOL}",
+        # kv2/res_f1/i1-v3 (v3_f1persist_bulk), verified best of res_f1 iteration 1; the consumer
+        # source csrc/cuda/gemm/seg8_res_f1_sm90.cu is byte-identical to that commit (= ov/resf1).
+        commit="6e10bd8efa7374ea62a0ef99cefe14a4c1ccb94f",
+        backward="F1:CudaFusedAddNormOp (autograd forwards run the F1 kernel, same bytes)",
+    ),
 }
+# Ops that only exist on top of another op.
+REQUIRES: Mapping[str, str] = {"resf1": "seg8"}
 
 
 def active_ops() -> frozenset[str]:
@@ -102,6 +123,10 @@ def active_ops() -> frozenset[str]:
             f"{GEN2_OPS_ENV}: ops {missing} are not in this build (have {sorted(OPS)}); "
             "refusing to run them on gen 1"
         )
+    for name in names:
+        need = REQUIRES.get(name)
+        if need is not None and need not in names:
+            raise RuntimeError(f"{GEN2_OPS_ENV}: op {name!r} needs op {need!r} in the same list")
     return frozenset(names)
 
 
@@ -186,3 +211,91 @@ def seg8_dense_linear(x: Tensor, weight: Tensor) -> Tensor:
     if x.requires_grad:
         return _Seg8DenseFn.apply(x, weight)
     return seg8_linear(x, weight)
+
+
+# ---------------------------------------------------------------------------------------------
+# resf1: residual + F1 norm on the seg8 o_proj / down output (the res_f1 consumer kernel)
+
+_RESF1_CALLS: dict[str, int] = {"res_f1": 0, "f1": 0}
+
+
+def resf1_calls() -> dict[str, int]:
+    """Process counters of op ``resf1``: consumer-kernel calls and F1-kernel calls (autograd /
+    out of scope)."""
+    return dict(_RESF1_CALLS)
+
+
+def _resf1_in_scope(
+    hidden: Tensor, residual: Tensor, post_w: Tensor, pre_w: Tensor, backend: str
+) -> bool:
+    """Inside the res_f1 consumer's scope, where its bytes are the F1 kernel's."""
+    if backend != "cuda":
+        return False
+    if torch.is_grad_enabled() and any(t.requires_grad for t in (hidden, residual, post_w, pre_w)):
+        return False  # no consumer backward: autograd forwards keep CudaFusedAddNormOp
+    if hidden.dtype != torch.bfloat16 or residual.dtype != torch.bfloat16:
+        return False
+    if post_w.dtype != pre_w.dtype or post_w.dtype not in (
+        torch.bfloat16,
+        torch.float16,
+        torch.float32,
+    ):
+        return False
+    if hidden.shape != residual.shape or hidden.dim() < 1 or hidden.numel() == 0:
+        return False
+    width = hidden.shape[-1]
+    if not (6144 < width <= 6656 and width % 8 == 0):
+        return False
+    if not all(t.is_cuda and t.device == hidden.device for t in (hidden, residual, post_w, pre_w)):
+        return False
+    if any(w.dim() != 1 or w.shape[0] != width for w in (post_w, pre_w)):
+        return False
+    return torch.cuda.get_device_capability(hidden.device)[0] == 9
+
+
+def _resf1_kernel(
+    h2: Tensor, r2: Tensor, post_w: Tensor, pre_w: Tensor, post_eps: float, pre_eps: float
+) -> tuple[Tensor, Tensor]:
+    from rl_engine.backends.cuda.gemm.seg8_res_f1 import seg8_res_f1_sm90_available
+    from rl_engine.backends.extension import _C
+
+    if not seg8_res_f1_sm90_available():
+        raise RuntimeError(
+            f"gen-2 op resf1 is on but rl_engine._C has no seg8_res_f1_persist_sm90 (build with "
+            f"KERNEL_ALIGN_DET_GEMM_SM90=1), or drop resf1 from {GEN2_OPS_ENV}"
+        )
+    res_out, pre_out = _C.seg8_res_f1_persist_sm90(
+        [h2], r2, post_w.contiguous(), pre_w.contiguous(), float(post_eps), float(pre_eps)
+    )
+    return res_out, pre_out
+
+
+def resf1_add_norm(
+    hidden: Tensor,
+    residual: Tensor,
+    post_weight: Tensor,
+    pre_weight: Tensor,
+    *,
+    post_eps: float,
+    pre_eps: float,
+    backend: str,
+) -> tuple[Tensor, Tensor]:
+    """Op ``resf1``: ``fused_add_norm`` (F1) by the res_f1 consumer kernel, same bytes."""
+    if _resf1_in_scope(hidden, residual, post_weight, pre_weight, backend):
+        width = hidden.shape[-1]
+        h2 = hidden.reshape(-1, width).contiguous()
+        r2 = residual.reshape(-1, width).contiguous()
+        if h2.data_ptr() % 16 == 0 and r2.data_ptr() % 16 == 0:
+            res_out, pre_out = _resf1_kernel(h2, r2, post_weight, pre_weight, post_eps, pre_eps)
+            _RESF1_CALLS["res_f1"] += 1
+            return res_out.view(residual.shape), pre_out.view(residual.shape)
+    _RESF1_CALLS["f1"] += 1
+    return fused_add_norm(
+        hidden,
+        residual,
+        post_weight,
+        pre_weight,
+        post_eps=post_eps,
+        pre_eps=pre_eps,
+        backend=backend,  # type: ignore[arg-type]
+    )
