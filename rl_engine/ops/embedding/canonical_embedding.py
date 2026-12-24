@@ -48,11 +48,17 @@ def _reduce_embedding_grad_weight(
     if family not in {"cuda", "pytorch"}:
         raise RuntimeError(f"unsupported canonical embedding backend family: {family!r}")
 
+    acc_dtype = (
+        torch.float64
+        if (grad_rows.dtype == torch.float64 or weight_dtype == torch.float64)
+        else torch.float32
+    )
     return _deterministic_embedding_grad_weight(
         ids.reshape(-1).to(dtype=torch.long),
-        grad_rows.float(),
+        grad_rows.to(dtype=acc_dtype),
         weight_shape=weight_shape,
         weight_dtype=weight_dtype,
+        allow_triton=(family != "cuda"),
     )
 
 
