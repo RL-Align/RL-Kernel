@@ -65,5 +65,6 @@ markers = [
     "unit: CPU-safe unit tests",
     "ws1: single-device operator and model-chain acceptance",
     "ws2: distributed numerical acceptance",
+    "multi_gpu: requires multiple physical GPUs on one node",
     "e2e: real rollout and training engine acceptance",
 ]
