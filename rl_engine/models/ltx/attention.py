@@ -14,15 +14,16 @@ Each one has a WS1 tier (``docs/contracts/ws1-numerical-precision-standard.md``)
 it receives, for its value and its gradients:
 
 - ``projected_rms_norm`` is a *reduction*;
-- ``head_attention`` is *attention*. The approved BF16 kernels, which the reference runs too, meet
-  that tier on independent random tokens. They can miss it for the gradients of Q and K if Q and K
-  are correlated, and for all three gradients if the tokens of one tensor share a vector;
+- ``head_attention`` is *attention*. The approved BF16 kernels, which the reference runs too, can
+  miss that tier for each of the three gradients, also if Q and K are independent. No class of
+  inputs is known to be safe; the tests name the inputs for which they hold the tier;
 - ``head_gate`` is *elementwise*, but the gradient of a logit is a *reduction* over its head. In
-  BF16 that gradient misses its tier if nearly all logits are 4 or more, because the rounded
-  sigmoid is then close to 1.
+  BF16 that gradient can miss its tier from a mean logit of about 3, because the rounded sigmoid is
+  then close to 1.
 
-Only types, shapes, dtypes, devices and the range of ``eps`` are checked. NaN and Inf propagate, and
-the ledger and the comparator find them.
+Only types, shapes, dtypes, devices and the range of ``eps`` are checked. NaN propagates, and the
+ledger and the comparator find it. So does Inf, except in a gate logit, where it gives a gate of 0
+or 2, and as ``-Inf`` in a mask.
 """
 
 from __future__ import annotations

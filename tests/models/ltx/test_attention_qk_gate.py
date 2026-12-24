@@ -8,10 +8,11 @@ gradients, in the WS1 tier that ``attention.py`` names. References are scaled to
 ``LTX2_REF`` to also compare bits with the pinned code. The GPU tests need row 07's approved card
 and run at the shapes of the first milestone; ``-s`` shows their tables.
 
-The gradients of attention meet the tier for independent random tokens. If Q and K are correlated,
-or the tokens of one tensor share a vector, the approved kernels can miss it. There the claim is
-only that the bits are those of the pinned code. The numbers are printed, the output stays in its
-tier, and so does every tensor with the math kernel.
+The approved kernels can miss the tier for the gradients of attention. The tests hold it for three
+fixed seeds of independent Q and K with norm weights of 1; other seeds, larger weights and masks
+that keep few keys can miss it. With correlated Q and K, or tokens that share a vector, the claim is
+only that the bits are those of the pinned code. There the numbers are printed, the output stays in
+its tier, and so does every tensor with the math kernel.
 """
 
 from __future__ import annotations
@@ -99,8 +100,8 @@ def _random(device, seed):
 def _projections(device, site, batch=1, dtype=BF16):
     """Projected Q, K and V, gate logits, both norm weights, and a cotangent.
 
-    The heads of Q and K have an RMS from 0.4 to 1.5. With equal ones, a norm over single heads
-    gives nearly the result of the full-width norm, and no check of the values can tell them apart.
+    The heads of Q and K have an RMS from 0.4 to 1.5. If all heads of each token had the same RMS,
+    a norm over single heads would give the result of the full-width norm.
     """
     heads, queries, keys = SITES[site]
     random, width = _random(device, 5), heads.width
@@ -418,7 +419,7 @@ def _sweep(device, site, correlations, pinned=lambda masked: None, shared=((0, 0
 
 @every_site
 def test_attention_meets_its_tier(device, site):
-    """Independent Q and K."""
+    """Independent Q and K. A pass holds for these seeds only, see the module docstring."""
     _sweep(device, site, [0.0])
 
 
