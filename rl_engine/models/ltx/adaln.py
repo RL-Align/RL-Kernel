@@ -11,16 +11,16 @@ both change bits: FP32 up to the sinusoid, then each step rounds to the dtype of
 A token's timestep is its mask value times sigma. Each mask value of a sample is embedded in a call
 of its own, with one row, because the bits of the BF16 linears depend on the number of rows.
 So a token's values do not depend on other tokens or samples. The reference embeds all timesteps in
-one call: distinct ones in the pipeline, one per token in the trainer. The bits are equal if that
-call has one row.
+one call: distinct ones in the pipeline, one per token in the trainer, and one per sample for prompt
+and gate. The bits are equal if that call has one row.
 
 A WS1 tier (``docs/contracts/ws1-numerical-precision-standard.md``) applies to one operation on the
 inputs that it receives, for its value and its gradients. The embedding MLP, ``state_rms_norm`` and
 every gradient that sums over tokens are a *reduction*. The rest is *elementwise*; for the FP32
 cosine and sine, the input is the FP32 angle. The way from sigma to a modulated tensor is not graded
-as one operation. In BF16 the tests hold the whole MLP to its tier with one timestep. With several,
-the gradients of its weights can miss it, in one dense call as in the reference too. So each linear
-is also graded on the tensors that it received.
+as one operation. In BF16 the tests hold the whole MLP to its tier with one timestep and an RMS near
+1. With several timesteps or larger weights, the gradients of its weights can miss it, in one dense
+call as in the reference too. So each linear is also graded on the tensors that it received.
 
 Two sums in the backward are added in FP32, in a fixed order, and rounded once: over the tokens of a
 modulation row, and over the calls of an embedder. In BF16 both can miss the tier. The first one,
@@ -354,7 +354,7 @@ def state_rms_norm(x: torch.Tensor, *, eps: float) -> torch.Tensor:
     """Normalize a state over its last dimension, without a weight, before its modulation.
 
     ``eps`` is the header's ``norm_eps``. It is added to the mean square, so a wrong one shows only
-    in a state of low energy. The text context has no norm.
+    in a state of low energy. The text context has no norm, and the output head has a LayerNorm.
     """
     _check("x", x, (None, None, None))
     _require(isinstance(eps, float) and 0 < eps < 1, f"eps must be a float in (0, 1), got {eps!r}")
@@ -369,7 +369,7 @@ def apply_shift_scale(
     Shift and scale have the shape of ``x``. With ``samplewise=True`` they are ``[B, 1, D]`` or
     ``[1, 1, D]``, as from ``prompt_values``.
 
-    Not checked: a swapped shift and scale, and a sample's values expanded to all tokens. Rows 12 to
+    Not checked: a swapped shift and scale, and a sample's values expanded to all tokens. Rows 15 to
     18 must compare with the reference, with unequal shift and scale and with two mask values.
     """
     _check("x", x, (None, None, None))

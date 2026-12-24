@@ -424,18 +424,18 @@ def test_wrong_timesteps_fail_the_embedding(device, monkeypatch, stream):
 
 @every_stream
 def test_streams_use_the_right_sigma(monkeypatch, device, stream):
-    """Two samples with different sigmas. Only the gate uses the sigma of the other stream."""
+    """Two samples with different sigmas and three mask values, so that neither count can stand in
+    for the other. Only the gate uses the sigma of the other stream."""
     seen, sinusoid = [], adaln._sinusoid
     monkeypatch.setattr(adaln, "_sinusoid", lambda t, dtype: seen.append(t) or sinusoid(t, dtype))
-    right = _stream(stream, device, (ORDER_MASK,), (0.0, ORDER_MASK))
+    masks, count = [(ORDER_MASK,), (0.0, 0.3, ORDER_MASK)], SIZES[device][stream][1]
+    right = _stream(stream, device, *masks)
     own, other = (_sigma(x, x / 2, device=device) for x in (SIGMAS[stream], SIGMAS[OTHER[stream]]))
-    values, embedders = _sigma(0, ORDER_MASK, device=device), _embedders(stream, device)
-    tokens = _mask(SIZES[device][stream][1], (ORDER_MASK,), (0.0, ORDER_MASK), device=device)[
-        ..., 0
-    ]
+    values, embedders = _sigma(0, 0.3, ORDER_MASK, device=device), _embedders(stream, device)
+    tokens = _mask(count, *masks, device=device)[..., 0]
     timesteps = _timesteps("block", values, own, other)
     assert _same_bits(timesteps[right.index], tokens * own[:, None] * 1000)
-    assert _same_bits(torch.cat(seen[:4]), timesteps)  # ``block`` comes first, one row per call
+    assert _same_bits(torch.cat(seen[:6]), timesteps)  # ``block`` comes first, one row per call
     assert not _same_bits(timesteps, (values * (own[:, None] * 1000)).flatten())
     for field in ("block", "av_scale_shift", "av_gate", "prompt"):
         embedder, rows = getattr(embedders, field), getattr(right, field)
@@ -500,7 +500,9 @@ def test_wrong_masks_embedders_and_scales_are_rejected():
     mask, values, index = _mask(4, (0.0, 1.0)), _sigma(0.0, 1.0), torch.tensor([[0, 1]])
     bad_masks = (None, mask.bfloat16(), mask.double(), mask[..., 0], mask.repeat(1, 1, 2), mask[:0])
     _rejects("denoise_mask must be torch.float32", compact_mask, *bad_masks)
-    _rejects(r"in \[0, 1\]", compact_mask, mask * float("nan"), mask - 0.1, mask + 0.1, mask * 1000)
+    _rejects(
+        r"in \[0, 1\]", compact_mask, mask * float("nan"), mask - 1e-6, mask + 1e-6, mask * 1000
+    )
     _rejects("at most 16", compact_mask, torch.linspace(0, 1, 17)[None, :, None])
     MaskTable(values, index * 0)  # a table may hold a value that no token uses
     bad_values = (values.bfloat16(), values[None], values * 1.1, None)
