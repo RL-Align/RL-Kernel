@@ -268,14 +268,18 @@ class Qwen4Sync:
             raise
         self._phase = "ready"
 
-    async def resume_engine_generation(self):
+    def get_weight_ack(self):
+        """Read the published version and digests in TP rank order without a worker RPC."""
         if self._phase != "ready":
             raise RuntimeError("no committed Qwen4 weight version")
+        return self.global_steps, self._weight_hashes
+
+    async def resume_engine_generation(self):
+        self.get_weight_ack()
         await super().resume_engine_generation()
 
     async def generate(self, prompt_ids, sampling_params, request_id, *args, **kwargs):
-        if self._phase != "ready":
-            raise RuntimeError("no committed Qwen4 weight version")
+        self.get_weight_ack()
         self._active_requests += 1
         try:
             if not self.capture_qsa:

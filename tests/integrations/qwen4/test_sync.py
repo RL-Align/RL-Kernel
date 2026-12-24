@@ -103,6 +103,8 @@ def test_restore_requires_cache_and_reacknowledgement_of_previous_version():
         server.rpc.return_value = [(6, "a"), (6, "changed")]
         with pytest.raises(RuntimeError, match="digest"):
             await server.restore_weight_version()
+        with pytest.raises(RuntimeError, match="version"):
+            server.get_weight_ack()
         server.engine.resume_generation.assert_not_awaited()
         server.rpc.return_value = [(6, "a"), (6, "b")]
         await server.restore_weight_version()
@@ -281,7 +283,12 @@ def test_engine_pause_covers_external_and_cancelled_requests():
         engine.is_paused.return_value = True
         await server.collective_rpc("update_weights_from_ipc")
         await server.clear_kv_cache()
+        with pytest.raises(RuntimeError, match="version"):
+            server.get_weight_ack()
         await server.restore_weight_version()
+        server.rpc.reset_mock()
+        assert server.get_weight_ack() == (7, ("a", "b"))
+        server.rpc.assert_not_called()
         engine.resume_generation.assert_awaited_once()
 
     asyncio.run(run())
