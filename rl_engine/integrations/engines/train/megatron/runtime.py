@@ -22,6 +22,7 @@ import torch
 from rl_engine.distributed.algorithms import canonical_cp
 from rl_engine.integrations.common.linear_logp import LinearLogpWrapper
 from rl_engine.integrations.common.operators import _strict_attention_projection_op
+from rl_engine.integrations.common.rope import require_sm90_rope, sm90_rope_operator
 from rl_engine.integrations.common.runtime import UnsupportedGroupPath, resolve_group_preflight
 from rl_engine.integrations.common.state import get_active_integration, set_active_integration
 from rl_engine.integrations.engines.train.megatron.adapter import MegatronIntegration
@@ -543,14 +544,83 @@ def _apply_strict_rocm_rope(
     raise RuntimeError(f"strict ROCm RoPE expects 3-D or 4-D tensors, got {tensor.shape}")
 
 
+def _sm90_megatron_rope(
+    operator: Any,
+    tensor: torch.Tensor,
+    freqs: torch.Tensor,
+    cu_seqlens: torch.Tensor | None,
+    cp_group: Any,
+    **kwargs: Any,
+) -> torch.Tensor:
+    """Use Megatron's FP32 angles, including offsets and the model's rotary base."""
+    op = require_sm90_rope(operator, tensor)
+    if (
+        any(
+            name != "max_seqlen"
+            and (
+                name not in ("inverse", "mla_rotary_interleaved", "mla_output_remove_interleaving")
+                or value is not False
+            )
+            for name, value in kwargs.items()
+        )
+        or tensor.ndim not in (3, 4)
+        or tensor.size(-1) % 2
+        or freqs.ndim != 4
+        or not freqs.size(0)
+        or freqs.shape[1:] != (1, 1, tensor.size(-1))
+        or freqs.device != tensor.device
+        or freqs.dtype != torch.float32
+        or freqs.requires_grad
+    ):
+        raise UnsupportedGroupPath("CUDA RoPE requires full-width FP32 NeoX frequencies")
+    # NeoX duplicates the angles across both halves. The SM90 kernel reads
+    # one half and indexes rows modulo the token count.
+    angles = freqs[:, 0, 0, : tensor.size(-1) // 2]
+    if tensor.ndim == 4:
+        if cu_seqlens is not None or angles.size(0) != tensor.size(0):
+            raise UnsupportedGroupPath("CUDA RoPE expects one frequency row per SBHD step")
+        heads = tensor.flatten(1, 2).transpose(0, 1)
+    else:
+        if (
+            cu_seqlens is None
+            or cu_seqlens.ndim != 1
+            or cu_seqlens.numel() < 2
+            or cu_seqlens.dtype not in (torch.int32, torch.int64)
+            or (cp_group is not None and cp_group.size() != 1)
+        ):
+            raise UnsupportedGroupPath("CUDA RoPE requires CP=1 and cumulative THD lengths")
+        # Packed input can carry a table for the entire pack or one shared
+        # table that starts over at each sequence boundary.
+        offsets = cu_seqlens.to(device=tensor.device, dtype=torch.int64).contiguous()
+        lengths = offsets[1:] - offsets[:-1]
+        max_len = kwargs.get("max_seqlen")
+        exact = angles.size(0) == tensor.size(0) if max_len is None else angles.size(0) > max_len
+        if exact and angles.size(0) != tensor.size(0):
+            raise UnsupportedGroupPath("CUDA RoPE packed frequency count does not match tokens")
+        torch._assert_async(
+            (offsets[0] == 0)
+            & (offsets[-1] == tensor.size(0))
+            & ((lengths > 0) & (lengths <= angles.size(0))).all(),
+            "invalid CUDA RoPE packed lengths",
+        )
+        if not exact:
+            rows = torch.arange(tensor.size(0), device=tensor.device)
+            seq = torch.searchsorted(offsets[1:], rows, right=True)
+            angles = angles.index_select(0, rows - offsets[seq])
+        heads = tensor.transpose(0, 1)
+    rotated = op.forward_from_freqs(heads, angles)
+    return rotated.transpose(0, 1).contiguous().view_as(tensor)
+
+
 def _patch_strict_rocm_rope(integration: MegatronIntegration | None = None) -> None:
-    """Use shared ROCm RoPE, with explicit handling of native CUDA RoPE."""
+    """Install shared ROCm RoPE or the grouped CUDA SM90 route."""
 
     if torch.version.hip is None and integration is None:
         return
     attention_module = importlib.import_module("megatron.core.transformer.attention")
     if hasattr(attention_module, _STRICT_ROCM_ROPE_PATCH_MARKER):
         return
+    cuda_rope = sm90_rope_operator()
     operator = None
     if torch.version.hip is not None:
         from rl_engine.backends.rocm.rope.rope import RocmDeterministicRoPEOp
@@ -578,7 +648,7 @@ def _patch_strict_rocm_rope(integration: MegatronIntegration | None = None) -> N
             if operator is None:
                 if getattr(config, "apply_rope_fusion", False):
                     raise UnsupportedGroupPath("aligned CUDA RoPE requires apply_rope_fusion=False")
-                raise UnsupportedGroupPath("CUDA RoPE uses the native Megatron implementation")
+                return _sm90_megatron_rope(cuda_rope, tensor, freqs, cu_seqlens, cp_group, **kwargs)
             if freqs.ndim < 1 or int(freqs.shape[-1]) != int(tensor.shape[-1]):
                 raise UnsupportedGroupPath("strict ROCm RoPE requires full-dimension frequencies")
             positions = _strict_rocm_rope_positions(tensor, freqs, cu_seqlens, cp_group)

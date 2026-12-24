@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import importlib
+import math
 import os
 import pathlib
 import re
@@ -39,6 +40,7 @@ from rl_engine.integrations.common.patching import (
     set_patch_attribute,
     set_patch_item,
 )
+from rl_engine.integrations.common.rope import require_sm90_rope, sm90_rope_operator
 from rl_engine.integrations.common.runtime import UnsupportedGroupPath, resolve_group_preflight
 from rl_engine.integrations.common.state import (
     clear_active_integration,
@@ -998,6 +1000,51 @@ def _patch_strict_lm_head_linear(
     set_patch_attribute(linear_method_cls, "apply", wrapped)
     if integration is not None:
         integration.record_group_hook(G4, "lm_head", f"{linear_method_cls.__name__}.apply")
+
+
+def _sm90_rotary_embedding(
+    operator: Any,
+    instance: Any,
+    positions: torch.Tensor,
+    query: torch.Tensor,
+    key: torch.Tensor | None = None,
+    *extra: Any,
+    **kwargs: Any,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Rotate Q and K with independent head counts and shared logical token positions."""
+    op = require_sm90_rope(operator, query)
+    dim = getattr(instance, "head_size", 0)
+    if extra or kwargs or dim <= 0 or dim % 2 or getattr(instance, "rotary_dim", None) != dim:
+        raise UnsupportedGroupPath("CUDA RoPE requires full-width even NeoX heads")
+    theta = getattr(instance, "base", None)
+    if not isinstance(theta, (float, int)) or theta <= 0 or not math.isfinite(theta):
+        raise UnsupportedGroupPath("CUDA RoPE requires a positive rotary base")
+    if (
+        not isinstance(positions, torch.Tensor)
+        or positions.ndim not in (1, 2)
+        or positions.dtype not in (torch.int32, torch.int64)
+        or query.ndim != 2
+        or positions.numel() != query.size(0)
+    ):
+        raise UnsupportedGroupPath("CUDA RoPE requires integer positions per query row")
+    # Validate both operands before launching either rotation.
+    for value in (query, key):
+        if value is not None and (
+            value.ndim != 2
+            or value.size(0) != query.size(0)
+            or not value.size(1)
+            or value.size(1) % dim
+            or value.device != query.device
+            or value.dtype != query.dtype
+        ):
+            raise UnsupportedGroupPath("CUDA RoPE expects [tokens, heads * head_size] Q/K")
+    flat = positions.reshape(-1)
+
+    def rotate(value: torch.Tensor) -> torch.Tensor:
+        heads = value.view(value.size(0), -1, dim).transpose(0, 1)
+        return op(heads, flat, theta=float(theta)).transpose(0, 1).contiguous().view_as(value)
+
+    return rotate(query), None if key is None else rotate(key)
 
 
 def _patch_strict_rocm_rotary_embedding(rotary_cls: type[Any]) -> None:
@@ -2116,6 +2163,8 @@ def _patch_qwen3_strict_model(
         rotary_forward = rotary_cls.forward_cuda
         original_rotary = getattr(rotary_cls, _STRICT_ROCM_ROPE_PATCH_MARKER, None)
 
+        cuda_rope = sm90_rope_operator() if integration is not None else None
+
         def routed_rotary(instance: Any, *args: Any, **kwargs: Any):
             assert integration is not None
 
@@ -2127,7 +2176,9 @@ def _patch_qwen3_strict_model(
                 if not getattr(instance, "is_neox_style", True):
                     raise UnsupportedGroupPath("aligned RoPE requires the NeoX rotary layout")
                 if original_rotary is None:
-                    raise UnsupportedGroupPath("CUDA RoPE uses the native vLLM implementation")
+                    if type(instance) is not rotary_cls:
+                        raise UnsupportedGroupPath("CUDA RoPE requires standard RotaryEmbedding")
+                    return _sm90_rotary_embedding(cuda_rope, instance, *args, **kwargs)
                 return rotary_forward(instance, *args, **kwargs)
 
             return integration.execute_group(

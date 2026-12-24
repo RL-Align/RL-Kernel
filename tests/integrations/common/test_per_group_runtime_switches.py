@@ -1472,6 +1472,80 @@ def test_tp2_ffn_gloo_agrees_before_native_or_packed_collective(tmp_path, framew
     )
 
 
+@pytest.mark.parametrize("framework", ["megatron", "vllm"])
+def test_relaxed_native_rope_fails_strict_collector(tmp_path, monkeypatch, framework):
+    from rl_engine.validation.ablation.readback import ReadbackCollector, ReadbackVerificationError
+    from rl_engine.validation.ablation.selection import GroupSelection
+    from rl_engine.validation.cross_config.schema import ScoreSide
+
+    integration = _integration(framework, IntegrationPlan.from_groups("G1"))
+    integration.record_group_hook(G1, "rmsnorm", "norm.forward")
+    integration.record_group_execution(G1, "rmsnorm", "rlkernel.rms_norm.strict.v1")
+    integration.record_group_hook(G1, "rope", "rotary.forward")
+
+    def unsupported():
+        raise UnsupportedGroupPath("CUDA RoPE unsupported layout")
+
+    integration.execute_group(
+        G1, "rope", unsupported, lambda: torch.zeros(1), backend="rlkernel.rope.aligned.v1"
+    )
+    integration.assert_groups_ready()
+    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(tmp_path))
+    integration._persist_readback()
+    with pytest.raises(ReadbackVerificationError, match="fallback detected.*G1.rope"):
+        ReadbackCollector().collect(
+            tmp_path,
+            side=ScoreSide(integration.target),
+            selection=GroupSelection.from_groups(["G1"]),
+            require_strict=True,
+        )
+
+
+def test_vllm_sm90_head_order_and_preflight(monkeypatch):
+    monkeypatch.setattr(vrun, "require_sm90_rope", lambda op, x: op)
+    rotary = NS(head_size=4, rotary_dim=4, base=500_000.0)
+    q = torch.arange(48).reshape(3, 16).float()
+    k = q[:, :8]
+    positions = torch.tensor([[4, 1, 2]])
+    op = Mock(side_effect=lambda x, pos, theta: x + pos[:, None])
+    actual = vrun._sm90_rotary_embedding(op, rotary, positions, q, k)
+    for value, output, call in zip((q, k), actual, op.call_args_list, strict=True):
+        x, pos = call.args
+        assert call.kwargs["theta"] == rotary.base
+        assert torch.equal(x, value.view(3, -1, 4).transpose(0, 1))
+        assert torch.equal(pos, positions.flatten())
+        assert torch.equal(output, value + positions.T)
+    for invalid in (k[:2], k[:, :5], k.double(), k.unsqueeze(1)):
+        with pytest.raises(UnsupportedGroupPath):
+            vrun._sm90_rotary_embedding(op, rotary, positions, q, invalid)
+    assert op.call_count == 2
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_megatron_sm90_preserves_frequency_offsets_and_heads(monkeypatch, packed):
+    monkeypatch.setattr(mrun, "require_sm90_rope", lambda op, x: op)
+    angles = torch.arange(6).reshape(3, 2).float() + 10
+    freqs = angles.repeat(1, 2)[:, None, None, :]
+    x = torch.arange(72).reshape(3, 2, 3, 4).float()
+    lengths = None
+    expected = angles
+    if packed:
+        x = x.flatten(0, 1)
+        lengths = torch.tensor([0, 1, 4, 6], dtype=torch.int32)
+        expected = angles[[0, 0, 1, 2, 0, 1]]
+    op = Mock()
+    op.forward_from_freqs.side_effect = lambda heads, table: heads + table.repeat(1, 2)
+    actual = mrun._sm90_megatron_rope(op, x, freqs, lengths, None)
+    assert torch.equal(op.forward_from_freqs.call_args.args[1], expected)
+    offsets = expected.repeat(1, 2).reshape(x.size(0), *([1] * (x.ndim - 2)), 4)
+    assert torch.equal(actual, x + offsets)
+    with pytest.raises(UnsupportedGroupPath):
+        mrun._sm90_megatron_rope(op, x, freqs, lengths, None, inverse=True)
+    with pytest.raises(UnsupportedGroupPath):
+        mrun._sm90_megatron_rope(op, x, freqs[..., :2], lengths, None)
+    assert op.forward_from_freqs.call_count == 1
+
+
 @pytest.mark.parametrize("strict", [False, True])
 def test_megatron_cuda_rope_rejects_fusion(monkeypatch, strict):
     native = Mock(side_effect=lambda tensor, *_a, **_k: tensor + 1)

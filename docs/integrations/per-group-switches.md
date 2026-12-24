@@ -7,7 +7,7 @@ FFN, and Logp.
 
 | Group | RL-Kernel route |
 | --- | --- |
-| G1 | RMSNorm and RoPE (shared RoPE on ROCm, native fallback on CUDA) |
+| G1 | RMSNorm and RoPE (shared RoPE on ROCm and CUDA SM90) |
 | G2 | QKV, output projection, and FFN GEMM and SwiGLU |
 | G3 | Attention and KV reduction |
 | G4 | LM-head projection, selected-token logp, and vocab merge order |
@@ -52,13 +52,24 @@ and G4 requires `RL_KERNEL_VLLM_REAL_VOCAB_SIZE` and
 
 ## CUDA RoPE
 
-Megatron and vLLM use different native CUDA rotary arithmetic. In a group
-plan, strict mode rejects G1.rope before calling the native operator.
-The rejected subpath has zero calls and cannot pass `assert_groups_ready()`.
-Relaxed G1 calls the native implementation once per request to the hook and
-records `megatron.production.rope` or `vllm.production.rope`, a fallback
-reason and `deviated_from_preset=True`. The shared ROCm kernel retains
-`rlkernel.rope.aligned.v1`. Legacy case plans retain their CUDA behavior.
+On Hopper with the SM90 extension, G1 routes full-width NeoX rotation
+through `RoPESM90Op` and records `rlkernel.rope.aligned.v1` after execution.
+vLLM supplies flattened Q and K, token positions and the rotary base.
+Megatron supplies fixed FP32 frequencies in `[S, 1, 1, D]` format. Both
+adapters put tokens next to the head dimension before rotation. This keeps
+the kernel's table index correct even when Q and K have different head counts.
+
+Megatron supports unfused SBHD and CP=1 packed THD with cumulative sequence
+lengths. For THD, a shared frequency table restarts at each sequence and a
+full packed table retains per-token offsets. Partial or interleaved rotation,
+MLA, inverse rotation, non-unit scaling and fused Megatron RoPE are outside
+this contract. The legacy CUDA case API and the ROCm route are unchanged.
+
+For an unsupported route, strict mode rejects the call before native
+execution. A rejected first call leaves zero executions and `unobserved`.
+Relaxed mode can run native RoPE and records the actual production backend,
+a reason and `deviated_from_preset=True`. This can satisfy
+`assert_groups_ready()` in relaxed mode. Strict ablation readback rejects it.
 
 ## Execution evidence
 
@@ -131,8 +142,10 @@ revision of `areal-dev` if the `upstream/areal-dev` ref is unavailable.
 The parity test loads its merge base in a separate process. It requires
 unchanged native sources so that both trees can load the same extension.
 
-The test checks BF16 scores for each framework against its legacy baseline,
-then compares both post-RoPE paths using identical rotated Q and K. It
-records the mismatch count with independent native rotations separately.
-This cannot establish end-to-end strict parity. Separate tests exercise
-strict rejection, the single-rank G5 no-op and vLLM sampler fallback.
+The tests compare legacy scores to the upstream native rotations. A second
+upstream run applies the SM90 operator directly. The grouped adapters rotate
+their own Q and K and must match the second run and each other bit for bit.
+The five single-GPU G1 selections also run both group readiness and strict
+`ReadbackCollector` checks on persisted evidence. Rollout rows with G4
+exercise the Task 12 prompt scoring hook. These are fixed-input decoder
+block tests with one rank. Full model acceptance requires a separate run.

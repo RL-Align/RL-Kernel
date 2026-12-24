@@ -142,23 +142,35 @@ def _baseline_main(worktree, output, rendezvous):
                     ("megatron", MegatronIntegration),
                     ("vllm", VllmIntegration),
                 ):
-                    with pytest.MonkeyPatch.context() as patch:
-                        integration = adapter(plan, rl_kernel_operators={})
-                        hidden, weight, rand = _fixed_inputs(rows, seed)
-                        qkv, finish = _decoder_block(
-                            framework, {"G1", "G2", "G3", "G5"}, integration, hidden, rand, patch
-                        )
-                        _, results[framework, rows, seed] = _exercise_logp(
-                            framework,
-                            integration,
-                            finish(*qkv),
-                            weight,
-                            patch,
-                            tokens=_fixed_tokens(rows),
-                        )
+                    for reference in (False, True):
+                        with pytest.MonkeyPatch.context() as patch:
+                            results[framework, rows, seed, reference] = _legacy_score(
+                                framework,
+                                adapter(plan, rl_kernel_operators={}),
+                                rows,
+                                seed,
+                                patch,
+                                reference_rope=reference,
+                            )
             torch.save(results, output)
     finally:
         dist.destroy_process_group()
+
+
+def _legacy_score(framework, integration, rows, seed, patch, *, reference_rope):
+    hidden, weight, rand = _fixed_inputs(rows, seed)
+    qkv, finish = _decoder_block(
+        framework,
+        {"G1", "G2", "G3", "G5"},
+        integration,
+        hidden,
+        rand,
+        patch,
+        reference_rope=reference_rope,
+    )
+    return _exercise_logp(
+        framework, integration, finish(*qkv), weight, patch, tokens=_fixed_tokens(rows)
+    )[1]
 
 
 def _bits(values):
@@ -249,7 +261,17 @@ class _MegatronLinear:
         return self._forward_impl(hidden, self.weight), None
 
 
-def _decoder_block(framework, selected, integration, hidden, rand, monkeypatch):
+def _decoder_block(
+    framework,
+    selected,
+    integration,
+    hidden,
+    rand,
+    monkeypatch,
+    *,
+    reference_rope=False,
+    partial_rope=False,
+):
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding
 
@@ -359,9 +381,17 @@ def _decoder_block(framework, selected, integration, hidden, rand, monkeypatch):
     if "G1" in selected:
         positions = torch.arange(rows, device="cuda")
         base = 10000.0
-        if train:
-            rotary_dim = torch.arange(0, HIDDEN, 2, device="cuda", dtype=torch.float32)
-            angles = positions.float()[:, None] * base ** (-rotary_dim[None, :] / HIDDEN)
+        dim = HIDDEN // 2 if partial_rope else HIDDEN
+        if reference_rope:
+            # Independent upstream kernel and legacy block, bypassing both
+            # adapters. One head per token gives an unambiguous [S,D] oracle.
+            from rl_engine.backends.cuda.rope import RoPESM90Op
+
+            op = RoPESM90Op()
+            query, key = (op(x[:, 0], positions, theta=base).unsqueeze(1) for x in (query, key))
+        elif train:
+            rotary_dim = torch.arange(0, dim, 2, device="cuda", dtype=torch.float32)
+            angles = positions.float()[:, None] * (1.0 / (base ** (rotary_dim[None, :] / dim)))
             freqs = torch.cat((angles, angles), dim=-1)[:, None, None, :]
             config = NS(
                 apply_rope_fusion=False, rotary_interleaved=False, multi_latent_attention=False
@@ -375,8 +405,9 @@ def _decoder_block(framework, selected, integration, hidden, rand, monkeypatch):
             )
         else:
             with set_current_vllm_config(VllmConfig()):
-                rope = Rotary(HIDDEN, HIDDEN, rows, base, True, torch.bfloat16).cuda()
-            query, key = rope.forward_cuda(positions, query, key)
+                rope = Rotary(HIDDEN, dim, rows, base, True, torch.bfloat16).cuda()
+            query, key = rope.forward_cuda(positions, query.flatten(1), key.flatten(1))
+            query, key = query.unsqueeze(1), key.unsqueeze(1)
 
     def native(*_):
         raise AssertionError("native operator executed")
@@ -512,6 +543,113 @@ def _exercise_logp(framework, integration, hidden, weight, monkeypatch, *, token
     return sampled_tokens.cpu(), _bits(output.logprobs_tensors.logprobs[:, 0])
 
 
+def _prompt_score(integration, hidden, weight):
+    """Exercise the Task 12 prompt hook with a single scheduled chunk."""
+    from vllm.v1.sample.sampler import Sampler
+
+    from rl_engine.integrations.engines.rollout.vllm import operators as vops
+    from rl_engine.integrations.engines.rollout.vllm import runtime as vrun
+    from rl_engine.validation.ablation.engines.vllm_worker import install_prompt_logprobs_hook
+
+    embedding = _lm_head_embedding_class()
+    vrun._patch_strict_lm_head_linear(linear_method_cls=embedding, integration=integration)
+    layer = NS(weight=weight, **{vrun._STRICT_PROJECTION_MARKER: "lm_head"})
+    integration.record_installed_hook("logp", "vllm.prompt_selected_logp")
+    integration.install_operator(
+        "logp",
+        vops.VllmLogpOperator(
+            Sampler.forward,
+            strict_linear_logp=True,
+            integration=integration,
+            deterministic_collectives=False,
+        ),
+    )
+
+    def compute_logits(x):
+        logits = embedding().apply(layer, x)
+        _publish(x, weight)
+        return logits
+
+    class Runner:
+        num_prompt_logprobs = {"request": 0}
+        model = NS(compute_logits=compute_logits)
+        sampler = Sampler()
+
+        def _get_prompt_logprobs_dict(self, x, scheduled):
+            logits = self.model.compute_logits(x)
+            logprobs = self.sampler.compute_logprobs(logits)
+            return self.sampler.gather_logprobs(logprobs, 0, _fixed_tokens(scheduled["request"]))
+
+    with install_prompt_logprobs_hook(
+        integration=integration,
+        logp_impl="rl_kernel",
+        temperature=1.0,
+        expected_active_tokens=ROWS,
+        runner_cls=Runner,
+    ) as evidence:
+        Runner()._get_prompt_logprobs_dict(hidden, {"request": ROWS})
+    return evidence
+
+
+@pytest.mark.parametrize("framework", ["megatron", "vllm"])
+@pytest.mark.parametrize(
+    "case_id", ["only-G1", "dense-no-g5", "no-G5-no-G2", "no-G5-no-G3", "no-G5-no-G4"]
+)
+@torch.no_grad()
+def test_task12_g1_strict_readback(
+    h200, tmp_path, monkeypatch, framework, case_id, record_property
+):
+    from rl_engine.integrations.common.runtime import FrameworkOperatorIntegration
+    from rl_engine.runtime.plan import IntegrationPlan
+    from rl_engine.validation.ablation.engines.worker_io import persist_integration_readback
+    from rl_engine.validation.ablation.readback import ReadbackCollector
+    from rl_engine.validation.ablation.selection import build_default_matrix
+    from rl_engine.validation.cross_config.schema import ScoreSide
+
+    cases = {case.case_id: case.selection for case in build_default_matrix(include_g5=False)}
+    selection = cases[case_id]
+    selected = set(selection.enabled_groups())
+    side = ScoreSide.TRAINING if framework == "megatron" else ScoreSide.ROLLOUT
+    plan = (
+        IntegrationPlan.from_mode("relaxed", preset=selection.preset)
+        if selection.preset
+        else IntegrationPlan.from_groups(selected)
+    )
+    integration = FrameworkOperatorIntegration(
+        framework=framework,
+        target=side.value,
+        plan=plan,
+        rl_kernel_operators={},
+    )
+    hidden, weight, rand = _fixed_inputs()
+    qkv, finish = _decoder_block(framework, selected, integration, hidden, rand, monkeypatch)
+    output = finish(*qkv)
+    prompt = None
+    if "G4" in selected:
+        if framework == "vllm":
+            prompt = _prompt_score(integration, output, weight)
+        else:
+            _exercise_logp(framework, integration, output, weight, monkeypatch)
+    integration.assert_groups_ready()
+    _assert_sm90_rope(integration.readback(), framework)
+    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(tmp_path))
+    assert persist_integration_readback(integration)
+    evidence = ReadbackCollector().collect(
+        tmp_path,
+        side=side,
+        selection=selection,
+        require_strict=True,
+        prompt_logp_evidence=prompt,
+        expected_active_tokens=ROWS,
+    )
+    assert evidence.valid and not evidence.fallback_detected and not evidence.deviated_from_preset
+    record_property("readback_valid", evidence.valid)
+    record_property("fallback_detected", evidence.fallback_detected)
+    rope = integration.readback()["groups"]["G1"]["subpaths"]["rope"]
+    record_property("rope_backend", rope["actual_backend"])
+    record_property("rope_calls", rope["call_count"])
+
+
 @pytest.mark.parametrize("framework", ["megatron", "vllm"])
 @pytest.mark.parametrize("group", ["G1", "G2", "G3", "G4"])
 @torch.no_grad()
@@ -533,26 +671,47 @@ def test_independent_gpu_groups(h200, monkeypatch, group, framework):
         _exercise_logp(framework, integration, hidden, weight, monkeypatch)
     integration.assert_groups_ready()
     payload = integration.readback()
-    assert payload["deviated_from_preset"] == (group == "G1")
+    assert not payload["deviated_from_preset"]
     if group == "G1":
-        _assert_native_rope(payload, framework)
+        _assert_sm90_rope(payload, framework)
     assert all(
         group == name or item["actual_backend"] == "unobserved"
         for name, item in payload["groups"].items()
     )
 
 
-def _assert_native_rope(payload, framework):
+def _assert_sm90_rope(payload, framework):
     rope = payload["groups"]["G1"]["subpaths"]["rope"]
-    assert rope["actual_backend"] == f"{framework}.production.rope"
-    assert rope["fallback"] and "CUDA RoPE" in rope["fallback_reason"]
+    assert rope["actual_backend"] == "rlkernel.rope.aligned.v1"
+    assert not rope["fallback"] and not rope["fallback_reason"]
     assert rope["call_count"] == (2 if framework == "megatron" else 1)
-    assert payload["deviated_from_preset"]
+    assert not payload["deviated_from_preset"]
 
 
 @pytest.mark.parametrize("framework", ["megatron", "vllm"])
 @torch.no_grad()
-def test_cuda_strict_rejects_native_rope(h200, monkeypatch, framework):
+def test_strict_sm90_decoder(h200, monkeypatch, framework):
+    from rl_engine.integrations.common.runtime import FrameworkOperatorIntegration
+    from rl_engine.runtime.plan import IntegrationPlan
+
+    integration = FrameworkOperatorIntegration(
+        framework=framework,
+        target="training" if framework == "megatron" else "rollout",
+        plan=IntegrationPlan.from_mode("strict"),
+        rl_kernel_operators={},
+    )
+    hidden, weight, rand = _fixed_inputs()
+    qkv, finish = _decoder_block(
+        framework, {"G1", "G2", "G3", "G5"}, integration, hidden, rand, monkeypatch
+    )
+    _exercise_logp(framework, integration, finish(*qkv), weight, monkeypatch)
+    integration.assert_strict_ready()
+    _assert_sm90_rope(integration.readback(), framework)
+
+
+@pytest.mark.parametrize("framework", ["megatron", "vllm"])
+@torch.no_grad()
+def test_cuda_strict_rejects_partial_rope(h200, monkeypatch, framework):
     from rl_engine.integrations.common.runtime import FrameworkOperatorIntegration
     from rl_engine.runtime.plan import IntegrationPlan
 
@@ -564,7 +723,15 @@ def test_cuda_strict_rejects_native_rope(h200, monkeypatch, framework):
     )
     hidden, _, rand = _fixed_inputs()
     with pytest.raises(RuntimeError, match="G1.rope strict route: CUDA RoPE"):
-        _decoder_block(framework, {"G1", "G2", "G3", "G5"}, integration, hidden, rand, monkeypatch)
+        _decoder_block(
+            framework,
+            {"G1", "G2", "G3", "G5"},
+            integration,
+            hidden,
+            rand,
+            monkeypatch,
+            partial_rope=True,
+        )
     rope = integration.readback()["groups"]["G1"]["subpaths"]["rope"]
     assert rope["fallback"] and rope["call_count"] == 0
     assert rope["actual_backend"] == "unobserved"
@@ -605,6 +772,60 @@ def _assert_bitwise(actual, expected):
     assert mismatches == 0, f"{mismatches} selected logp bit-pattern mismatches"
 
 
+@pytest.mark.parametrize("packed", [False, True])
+def test_sm90_gqa_rotations_and_gradients(h200, packed):
+    from rl_engine.integrations.common.rope import sm90_rope_operator
+    from rl_engine.integrations.engines.rollout.vllm.runtime import _sm90_rotary_embedding
+    from rl_engine.integrations.engines.train.megatron.runtime import _sm90_megatron_rope
+
+    op = sm90_rope_operator()
+    assert op is not None
+    _, _, rand = _fixed_inputs()
+    rotary = NS(head_size=HIDDEN, rotary_dim=HIDDEN, base=1_000_000.0)
+    table_pos = torch.tensor([0, 1, 2, 3] if packed else [4, 7, 9, 13], device="cuda")
+    positions = table_pos if not packed else table_pos[[0, 1, 2, 0, 1, 2, 3]]
+    cu = torch.tensor([0, 3, 7], device="cuda", dtype=torch.int32) if packed else None
+    inv = 1.0 / (rotary.base ** (torch.arange(0, HIDDEN, 2, device="cuda").float() / HIDDEN))
+    angles = torch.outer(table_pos.float(), inv)
+    freqs = angles.repeat(1, 2)[:, None, None, :]
+    inputs = tuple(rand(positions.numel(), h * HIDDEN).requires_grad_() for h in (4, 2))
+    outputs = _sm90_rotary_embedding(op, rotary, positions, *inputs)
+    for value, rollout in zip(inputs, outputs, strict=True):
+        x = value.view(value.size(0), -1, HIDDEN)
+        train = _sm90_megatron_rope(op, x if packed else x.unsqueeze(1), freqs, cu, None)
+        train = train.reshape_as(value)
+        assert torch.equal(train, rollout)
+        grad = rand(*value.shape)
+        dx = torch.autograd.grad(train, value, grad)[0]
+        ref_angles = torch.outer(positions.float(), inv)
+        shape = (positions.numel(), 1, -1)
+        cos, sin = ref_angles.cos().view(shape), ref_angles.sin().view(shape)
+        left, right = grad.view_as(x).float().chunk(2, dim=-1)
+        reference = torch.cat((left * cos + right * sin, right * cos - left * sin), dim=-1)
+        torch.testing.assert_close(dx.float(), reference.reshape_as(dx), rtol=0.004, atol=1e-6)
+
+
+@pytest.mark.parametrize(("rows", "seed"), PARITY_CASES)
+@torch.no_grad()
+def test_legacy_native_rope_unchanged(h200, independent_baseline, monkeypatch, rows, seed):
+    from rl_engine.integrations.engines.rollout.vllm.adapter import VllmIntegration
+    from rl_engine.integrations.engines.train.megatron.adapter import MegatronIntegration
+    from rl_engine.runtime.plan import IntegrationPlan
+
+    plan = IntegrationPlan.from_case_ids(attention="R/R", ffn="R/R", logp="R/R")
+    for framework, adapter in (("megatron", MegatronIntegration), ("vllm", VllmIntegration)):
+        with monkeypatch.context() as patch:
+            result = _legacy_score(
+                framework,
+                adapter(plan, rl_kernel_operators={}),
+                rows,
+                seed,
+                patch,
+                reference_rope=False,
+            )
+            _assert_bitwise(result, independent_baseline[framework, rows, seed, False])
+
+
 @pytest.mark.parametrize(("rows", "seed"), PARITY_CASES)
 @torch.no_grad()
 def test_chained_decoder_block_bitwise_parity(
@@ -636,20 +857,19 @@ def test_chained_decoder_block_bitwise_parity(
             )
 
             _, logp = score(finish(*qkv))
-            _assert_bitwise(logp, independent_baseline[framework, rows, seed])
+            record_property(f"{framework}_logp_bits", ",".join(map(str, logp.tolist())))
+            _assert_bitwise(logp, independent_baseline[framework, rows, seed, True])
             integration.assert_groups_ready()
-            _assert_native_rope(integration.readback(), framework)
+            _assert_sm90_rope(integration.readback(), framework)
             if framework == "megatron":
                 megatron_qkv, megatron_logp = qkv, logp
             else:
-                record_property("native_rope_mismatches", int((logp != megatron_logp).sum()))
-                meg_q, meg_k, meg_v = megatron_qkv
-                # V comes from the same QKV weights and is never rotated.
-                assert torch.equal(qkv[2], meg_v)
-                shared = (meg_q, meg_k, qkv[2])
-                _assert_bitwise(score(finish(*shared))[1], megatron_logp)
+                record_property("sm90_rope_mismatches", int((logp != megatron_logp).sum()))
+                _assert_bitwise(logp, megatron_logp)
+                for actual, expected in zip(qkv, megatron_qkv, strict=True):
+                    _assert_bitwise(_bits(actual), _bits(expected))
                 with pytest.raises(AssertionError, match="bit-pattern mismatches"):
-                    _assert_bitwise(score(finish(*shared, zero_ffn=True))[1], megatron_logp)
+                    _assert_bitwise(score(finish(*qkv, zero_ffn=True))[1], megatron_logp)
 
 
 @pytest.mark.parametrize("mode", ["strict", "relaxed"])
@@ -807,8 +1027,11 @@ def test_fullgraph_installed_vllm_rmsnorm_records_success(h200, monkeypatch):
         evidence = integration.readback()["groups"]["G1"]["subpaths"]["rmsnorm"]
         assert evidence["call_count"] == count
         assert evidence["actual_backend"] == "rlkernel.rms_norm.strict.v1"
-    rope.forward_cuda(torch.arange(ROWS, device="cuda"), hidden.clone(), hidden.clone())
-    _assert_native_rope(integration.readback(), "vllm")
+    compiled_rope = torch.compile(rope.forward_cuda, fullgraph=True, backend="inductor")
+    positions = torch.arange(ROWS, device="cuda")
+    q, k = compiled_rope(positions, hidden.clone(), hidden.clone())
+    assert torch.equal(q, k) and not torch.equal(q, hidden)
+    _assert_sm90_rope(integration.readback(), "vllm")
     integration.assert_groups_ready()
 
 
