@@ -61,8 +61,8 @@ WRONG_TIMES = {
 
 
 def _wrong_angles(site):
-    """The last frequency makes exactly 10 turns in one token, so its cos and sin hide a shift by
-    one token. The checks therefore cover the times, and the angles of every frequency."""
+    """After the first token, the last frequency makes exactly 10 turns per token, so its cos hides
+    a shift by one token. The checks therefore cover the times and the angles of all frequencies."""
     wrong = {name: lambda x, f=f: site.angles(f(x)) for name, f in WRONG_TIMES.items()}
     return wrong | {"start, not middle": lambda x: site.angles(x[..., :1].expand_as(x))}
 
