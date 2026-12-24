@@ -2,7 +2,9 @@
 """Vendored from ~/rlk-muse/probes/m2/fwd_bwd_identity.py (sha256 7a560bfd39c484f8...), the M2 referee's own record
 format (probes/m2/m2_invariants.py reads these records with that file's check_step). Changes: the header, the
 example env name below, and ``every_microbatch=False`` also limits ``fwd_nograd`` to its first digest (the
-full-weight checksum per no-grad microbatch costs ~0.2 s at L16); the counts ``n`` still count every event.
+full-weight checksum per no-grad microbatch costs ~0.2 s at L16); the counts ``n`` still count every event;
+``fsdp2_local_shards`` names FSDP-managed tensors by their root-prefixed fqn and never adds their unsharded
+module attribute (see the comment there).
 Attached by ``hooks.patch_titan_actor`` when ``RL_KERNEL_MUSE_M2_DIR`` is set.
 
 Trainer forward -> backward weight-identity hook (RL-kernel plan items 26-27, item 3, binding).
@@ -159,16 +161,27 @@ def fsdp2_local_shards(model):
     (a DTensor whose local tensor is the sharded storage, unchanged by unshard/reshard); parameters outside FSDP as
     they are."""
     def fn():
-        out, seen = [], set()
+        out, seen, managed = [], set(), set()
         for mname, mod in model.named_modules():
             st = getattr(mod, "_get_fsdp_state", None)
-            pg = getattr(st(), "_fsdp_param_group", None) if callable(st) else None
-            for fp in (getattr(pg, "fsdp_params", None) or []):
+            groups = list(getattr(st(), "_fsdp_param_groups", None) or []) if callable(st) else []
+            for fp in [fp for pg in groups for fp in (getattr(pg, "fsdp_params", None) or [])]:
                 sp = fp.sharded_param
-                name = f"{mname}.{fp._param_fqn}" if getattr(fp, "_param_fqn", None) else f"{mname}.{id(sp)}"
-                out.append((name, sp))
+                fqn = getattr(fp, "_param_fqn", None)
+                if not fqn:
+                    raise RuntimeError(f"FSDPParam under {mname!r} without _param_fqn (torch internals changed)")
+                out.append((fqn, sp))
                 seen.add(id(sp))
+                managed.add(fqn)
+        # RLK change (M2 GPU run 12-24 21:43Z): while FSDP2 has a parameter unsharded, the module attribute is the
+        # unsharded plain Parameter (torch _fsdp_param.py:1011-1031 to_unsharded/_setattr_on_modules), so the
+        # fallback below picked it up as an extra "non-FSDP" tensor in grad-mode forwards and the weight set
+        # changed between hooks without any mutation. Managed names (root-prefixed _param_fqn) are excluded.
+        if not managed:
+            raise RuntimeError("fsdp2_local_shards: no FSDP-managed parameter found (torch internals changed?)")
         for n, p in model.named_parameters():
+            if n in managed:
+                continue
             if id(p) not in seen and not hasattr(p, "_local_tensor"):
                 out.append((n, p))
         return out
