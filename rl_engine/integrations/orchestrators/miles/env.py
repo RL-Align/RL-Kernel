@@ -55,6 +55,10 @@ SGLANG_LORA = PREFIX + "SGLANG_LORA"  # S: native | strict_only
 SGLANG_BACKEND = PREFIX + "BACKEND"  # S: L1 backend (cuda default); named in the contract id
 TITAN_BACKEND = PREFIX + "TITAN_BACKEND"  # T: L1 backend (cuda default); named in the contract id
 OVERLAY_OPS = PREFIX + "OVERLAY_OPS"  # L1 overlay subset: refused in gated runs (item 28)
+# M2 evidence dir (items 26-27): the trainer writes <dir>/weight_identity/rank<r>.jsonl (forward -> backward ->
+# optimizer weight identity, probes/m2/fwd_bwd_identity.py records) and <dir>/adapters/step_<k>/adapter.pt (every
+# adapter export, step_0 = initial), the layout probes/m2/m2_step_report.py and nc_gate.py read
+M2_DIR = PREFIX + "M2_DIR"
 # Every RL_KERNEL_MUSE_* name this integration knows; any other one in a gated run is refused.
 KNOWN = frozenset(
     {
@@ -76,6 +80,7 @@ KNOWN = frozenset(
         SGLANG_BACKEND,
         TITAN_BACKEND,
         OVERLAY_OPS,
+        M2_DIR,
     }
 )
 # Caller values the launcher passes through on purpose (diagnostics that do not change the arithmetic);
@@ -184,6 +189,7 @@ def gated_env(
     observe: bool = False,
     verify_weights: str | None = None,
     check_slots: bool = True,
+    m2_dir: str | None = None,
     base: Mapping[str, str] = os.environ,
 ) -> dict[str, str]:
     """The variables a gated launch exports on BOTH sides (trainer actors and SGLang engines).
@@ -210,6 +216,8 @@ def gated_env(
         out[SGLANG_CHECK_SLOTS] = "1"
     if verify_weights:
         out[SGLANG_VERIFY_WEIGHTS] = str(verify_weights)
+    if m2_dir:
+        out[M2_DIR] = str(m2_dir)
     for name, value in ((GEN2_OPS, gen2_ops if gen2_ops is not None else base.get(GEN2_OPS)),
                         (OVERLAY_OPS, base.get(OVERLAY_OPS))):
         if value:

@@ -364,7 +364,21 @@ def record_export(tensors: dict[str, Any]) -> dict[str, Any]:
     out = os.environ.get(menv.READBACK_DIR)
     if out:
         _append_jsonl(os.path.join(out, f"adapter-trainer-rank{rec['rank']}.jsonl"), rec)
+    dump_adapter_export(rec, tensors)
     return rec
+
+
+def dump_adapter_export(rec: dict[str, Any], tensors: dict[str, Any]) -> None:
+    """M2 layout (probes/m2 ``adapters/step_<k>``, step_0 = initial): export k is the adapter after step k."""
+    d = os.environ.get(menv.M2_DIR)
+    if not d or rec["rank"] != 0:
+        return
+    import torch
+
+    path = os.path.join(d, "adapters", f"step_{rec['export_index']}", "adapter.pt")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    torch.save({k: v.detach().to("cpu").contiguous() for k, v in tensors.items()}, path + ".tmp")
+    os.replace(path + ".tmp", path)
 
 
 def patch_hf_weight_iterator(module: Any) -> None:
@@ -522,6 +536,31 @@ def record_backward_kernels(rollout_id: int) -> dict[str, Any]:
     return rec
 
 
+# ----------------------------------------------------------------------------- M2 weight identity (items 26-27)
+def attach_weight_identity(actor: Any) -> Any:
+    """Forward -> backward -> optimizer weight identity per step (probes/m2 ``fwd_bwd_identity`` records in
+    ``<RL_KERNEL_MUSE_M2_DIR>/weight_identity/rank<r>.jsonl``): base checksum + adapter sha256 at the first
+    no-grad forward, first train forward, first backward, every optimizer pre/post step. ``None`` without the
+    env switch; a missing model/optimizer attribute raises (API drift)."""
+    d = os.environ.get(menv.M2_DIR)
+    if not d:
+        return None
+    from rl_engine.integrations.orchestrators.miles import fwd_bwd_identity as fbi
+
+    parts = _attr(actor, "model_parts")
+    optimizers = list(_attr(actor, "optimizers"))
+    if len(parts) != 1 or not optimizers:
+        raise HookError(f"weight identity: expected 1 model part and >= 1 optimizer, got {len(parts)} / {len(optimizers)}")
+    model = parts[0]
+    fsdp = any(callable(getattr(m, "_get_fsdp_state", None)) for m in model.modules())
+    tracker = fbi.WeightIdentityTracker(
+        model, optimizers, params_fn=fbi.fsdp2_local_shards(model) if fsdp else None, rank=_rank(),
+        log_dir=os.path.join(d, "weight_identity"), every_microbatch=False,
+    ).attach()
+    logger.warning("RLK M2 weight identity attached: fsdp2=%s optimizers=%d dir=%s", fsdp, len(optimizers), d)
+    return tracker
+
+
 def last_export() -> dict[str, Any] | None:
     with _LOCK:
         return dict(STATE["exports"][-1]) if STATE["exports"] else None
@@ -549,7 +588,13 @@ def patch_titan_actor(actor_module: Any) -> None:
 
     def train(self: Any, rollout_id: int, *a: Any, **kw: Any) -> Any:
         publish_rollout_id(rollout_id)
+        if not hasattr(self, "_rlk_wid"):
+            self._rlk_wid = attach_weight_identity(self)
+        if self._rlk_wid is not None:
+            self._rlk_wid.begin_step(int(rollout_id) + 1)  # probes/m2 steps are 1-based
         out = native_train(self, rollout_id, *a, **kw)
+        if self._rlk_wid is not None:
+            self._rlk_wid.end_step()
         record_backward_kernels(rollout_id)
         return out
 

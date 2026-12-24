@@ -158,6 +158,7 @@ def plan(ns: argparse.Namespace) -> dict[str, Any]:
             observe=ns.observe or ns.passthrough,
             gen2=not ns.no_gen2,
             verify_weights=str(Path(ns.model).resolve()) if not getattr(ns, "no_verify_weights", False) else None,
+            m2_dir=str(out),  # items 26-27 evidence: <out>/weight_identity, <out>/adapters (probes/m2 layout)
         )
         if ns.passthrough:
             env[menv.SGLANG_MODE] = "passthrough"

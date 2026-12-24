@@ -34,6 +34,7 @@ from rl_engine.integrations.common.logprob_gate import compare_logprobs
 from rl_engine.integrations.orchestrators.miles import env as menv
 
 SCHEMA = "rlk.muse.miles_gate.v1"
+MAX_POSITIONS = 256
 _COUNTER: dict[Any, int] = {}
 
 
@@ -153,6 +154,12 @@ def exact_gate(
     mask_flat = torch.cat([m.detach().reshape(-1).cpu() for m in loss_masks])
     result = compare_logprobs(train_flat, rollout_flat, mask_flat)
 
+    # M2 referee (probes/m2/nc_gate.py NC-C): the flattened indices of every differing compared position
+    # (capped; the count is ``mismatches``) with the per-sample lengths that map them to (sample, position)
+    t32_, r32_ = train_flat.view(torch.int32), rollout_flat.view(torch.int32)
+    fin_ = torch.isfinite(train_flat) & torch.isfinite(rollout_flat)
+    diff_idx = (((t32_ != r32_) | ~fin_) & (mask_flat != 0)).nonzero().flatten()[:MAX_POSITIONS].tolist()
+
     first = None
     if result.first_difference is not None:
         s, pos = _locate(int(result.first_difference["token_index"]), lens)
@@ -188,6 +195,8 @@ def exact_gate(
         adapter_export_index=None if export is None else export["export_index"],
         selftest_k=k,
         selftest_positions=flipped,
+        mismatch_positions=diff_idx,
+        sample_lengths=lens,
         rollout_slot_sha256=None if ack is None else ack.get("slot_sha256"),
         adapter_ack=ack_ok,
         passed=result.passed and ack_ok,
