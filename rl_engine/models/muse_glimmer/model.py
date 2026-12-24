@@ -82,6 +82,7 @@ from rl_engine.ops.gemm.det_gemm import fixed_leaf_linear
 from rl_engine.ops.norm.fused_add_norm import (
     centered_norm,
     final_norm,
+    fused_add_norm,
     post_norm_residual,
     weightless_norm,
 )

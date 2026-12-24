@@ -130,13 +130,14 @@ def test_switch_parsing(monkeypatch):
     monkeypatch.setenv(gen2_lora.GEN2_OPS_ENV, "seg8,qkvg")
     assert not gen2_lora.lora_active() and lora_profile() == PROFILE
     monkeypatch.setenv(gen2_lora.GEN2_OPS_ENV, "lora")
-    with pytest.raises(gen2_lora.Gen2SwitchError, match="needs 'seg8'"):
+    # One switch (gen2.active_ops): its ValueError, same fail-closed rules.
+    with pytest.raises(ValueError, match="needs op 'seg8'"):
         gen2_lora.lora_active()
     monkeypatch.setenv(gen2_lora.GEN2_OPS_ENV, "seg8,lora,nope")
-    with pytest.raises(gen2_lora.Gen2SwitchError, match="unknown ops"):
+    with pytest.raises(ValueError, match="unknown ops"):
         gen2_lora.gen2_ops()
     monkeypatch.setenv(gen2_lora.GEN2_ENV, "yes")
-    with pytest.raises(gen2_lora.Gen2SwitchError):
+    with pytest.raises(ValueError):
         gen2_lora.gen2_ops()
 
 

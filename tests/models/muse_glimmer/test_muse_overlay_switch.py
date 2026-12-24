@@ -153,7 +153,9 @@ def test_kernel_id_logged_once(fake_c, monkeypatch, capsys):
 
 
 def _fake_model(l1="cuda", head="cuda"):
-    return SimpleNamespace(kernels=SimpleNamespace(backend=l1), head=SimpleNamespace(backend=head))
+    return SimpleNamespace(
+        kernels=SimpleNamespace(backend=l1, gen2=frozenset()), head=SimpleNamespace(backend=head)
+    )
 
 
 def test_model_kernel_ids_readback(monkeypatch):
