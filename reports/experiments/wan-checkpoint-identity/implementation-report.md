@@ -67,11 +67,16 @@
    与带宽不适合执行该一次性审计。
 7. **下游接口**：row 02/03/15/18/19 的字段对齐与缓存策略（`preload_guard` 无状态、
    不缓存；缓存由下游按 weight version 决定）仍待与对应 owner 确认。
+8. **设计 §8 其余待确认项**：sampler `shift=5.0` 来源（§8 #5）、seed 粒度
+   `data`/`rollout` 是否需拆分（§8 #6）、1.3B `text_tokens=512` 来源（§8 #8）、
+   README frontmatter licence 证据是否足够（§8 #11）、真实权重非有限值严格拒绝策略
+   （§8 #15）、严格拒绝未知 config 字段（§8 #16）等仍按设计待主人/维护者确认。
 
 ## 本地验证命令与结果（2026-12-24，CPU-only）
 
+- 环境：Python 3.12.3，torch 2.15.0+cpu，pytest 9.2.0（CPU-only，无 GPU）。
 - `python3 -m pytest tests/models/wan -q`
-  → 65 passed, 3 skipped（跳过项：proposed fixture golden 门禁、CUDA 可选一致性、可选真实
+  → 66 passed, 3 skipped（跳过项：proposed fixture golden 门禁、CUDA 可选一致性、可选真实
   snapshot 集成）。
 - `WAN_FIXTURE_LITERALS_CONFIRMED=1 python3 -m pytest
   tests/models/wan/test_phase_a_fixtures.py -q` → 确认门禁开启后 golden 测试通过。
@@ -87,6 +92,14 @@
 
 ## 代码审阅闭环
 
-逐轮记录位于 `reports/experiments/wan-checkpoint-identity/code-reviews/`；每轮由独立
-零上下文 worker（`deepseek,deepseek-flash`，effort `max`）仅依据任务要求、设计文档与
-代码 diff/改动文件，按「阻断问题 / 非阻断建议 / 结论」审阅。最多 5 轮，0 阻断即冻结。
+逐轮记录与摘要见
+[`code-reviews/README.md`](code-reviews/README.md)。每轮由独立零上下文 worker
+（`deepseek,deepseek-flash`，effort `max`）仅依据任务要求、设计文档与代码 diff/改动文件，
+按「阻断问题 / 非阻断建议 / 结论」审阅；最多 5 轮，0 阻断即冻结。
+
+- Round 01（`e46cc656`）：不通过（3 阻断 / 7 非阻断）；3 个阻断项均已修复并补测
+  （manifest VAE/scheduler 精确 key set、`cross_attn_norm=false` schema、proposed fixture
+  golden 门禁统一），提交为 `a23a7852`。
+- Round 02（`a23a7852`）：**通过（0 阻断 / 6 非阻断）**；按任务规则冻结并停止，不再为
+  非阻断建议修改代码；非阻断项记录在 [`code-reviews/round-02.md`](code-reviews/round-02.md)，
+  其中未决确认项见本文件“门禁与未决事项”。
