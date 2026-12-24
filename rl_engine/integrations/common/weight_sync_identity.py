@@ -18,8 +18,6 @@ from typing import Any, Literal, Protocol, cast
 import torch
 import torch.distributed as dist
 
-from rl_engine.utils.logger import logger
-
 from rl_engine.integrations.common.weights import (
     WEIGHT_SYNC_IDENTITY_KEY,
     WeightConsumer,
@@ -30,6 +28,7 @@ from rl_engine.integrations.common.weights import (
     WeightUpdateManifest,
     WeightUpdateRejectedError,
 )
+from rl_engine.utils.logger import logger
 
 _TP_SIZES = (1, 2, 4, 8)
 _HEX = frozenset("0123456789abcdef")
@@ -38,7 +37,7 @@ _HEX = frozenset("0123456789abcdef")
 def tensor_logical_bytes_view(tensor: torch.Tensor) -> memoryview:
     """View exactly the logical elements in contiguous CPU order."""
     flat = tensor.detach().cpu().contiguous().reshape(-1)
-    return memoryview(flat.view(torch.uint8).numpy())
+    return flat.view(torch.uint8).numpy().data
 
 
 def tensor_logical_sha256(tensor: torch.Tensor) -> str:
@@ -143,7 +142,7 @@ class WeightSyncPolicy:
     final_norm_source: str = "verified_exact"
     final_norm_shard_sha256: str | None = None
 
-    def check_names(self, names: Sequence[str], specs: Mapping[str, ShardSpec]) -> None:
+    def check_names(self, names: Sequence[str], specs: Mapping[str, Any]) -> None:
         if self.name_guard is not None:
             self.name_guard(names)
         missing = sorted(set(specs) - set(names))
@@ -394,7 +393,7 @@ class _RankGroup:
             error = exc
         failures = self.reports(None if error is None else f"{type(error).__name__}: {error}")
         if any(failures):
-            if self.size == 1:
+            if self.size == 1 and error is not None:
                 raise error
             reason = "; ".join(f"rank {rank}: {e}" for rank, e in enumerate(failures) if e)
             raise WeightUpdateRejectedError(f"{name} failed ({reason})") from error
@@ -435,11 +434,13 @@ def _distributed_tensor(
         _check_tensor(policy, name, spec, tensor, group.rank, group.size, trainer=trainer)
         if compare or group.rank in unique:
             cpu = tensor.detach().cpu().contiguous()
+        assert cpu is not None
         digest = tensor_logical_sha256(cpu)
     digests = group.reports(digest)
     if compare:
         _check_replicas(name, digests, unique)
     if spec.kind == "replicated":
+        assert cpu is not None
         return [cpu] if group.rank == 0 and not hash_only else [], digest
     parts = group.gather(cpu, unique)
     digest = None
@@ -474,6 +475,7 @@ def _distributed_records(
             hash_only=True,
         )
         if group.rank == 0:
+            assert digest is not None
             records.append(_record(name, spec, digest))
     return records
 
