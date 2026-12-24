@@ -39,6 +39,8 @@ def _notify_packed_inference_observers() -> None:
 def _split_gate_up(weight: Tensor, name: str) -> tuple[Tensor, Tensor]:
     if weight.ndim != 2 or weight.size(0) % 2:
         raise ValueError(f"{name} first dimension must contain equal gate/up shards")
+    if weight.size(0) == 0:
+        raise ValueError(f"{name} must contain non-empty gate/up shards")
     gate, up = weight.chunk(2, dim=0)
     return gate.contiguous(), up.contiguous()
 
@@ -67,6 +69,8 @@ def _validate_ffn_inputs(
             raise ValueError("Ascend FFN inputs must be on the same NPU")
     if rmsnorm_output.ndim < 2 or any(w.ndim != 2 for w in (gate_weight, up_weight, down_weight)):
         raise ValueError("expected hidden states [..., H] and 2-D FFN weights")
+    if gate_weight.size(0) == 0:
+        raise ValueError("Ascend FFN intermediate size must be positive")
     if gate_weight.shape != up_weight.shape:
         raise ValueError("gate_weight and up_weight must share shape")
     if gate_weight.shape[1] != rmsnorm_output.shape[-1]:
@@ -129,6 +133,8 @@ def qwen3_ffn(
         raise RuntimeError("strict Ascend FFN does not support sequence parallelism")
     if cp_group is not None:
         raise RuntimeError("strict Ascend FFN requires CP=1")
+    if deterministic is not None and not isinstance(deterministic, bool):
+        raise TypeError("deterministic must be a bool or None")
     if deterministic is False:
         raise RuntimeError("strict Ascend FFN only supports deterministic=True")
     tp_world = _tp_world_size(tp_group)
@@ -206,6 +212,8 @@ def qwen3_ffn_packed_inference(
     """Inference entry matching the CUDA/ROCm packed API for TP=1 only."""
 
     del collective_handle, collective
+    if isinstance(tp_world_size, bool) or not isinstance(tp_world_size, int):
+        raise TypeError("tp_world_size must be an integer")
     if tp_world_size != 1:
         raise RuntimeError(f"strict Ascend packed FFN requires TP=1, got TP={tp_world_size}")
     return torch.ops.rl_kernel.qwen3_ffn_packed_inference_ascend(

@@ -1216,6 +1216,14 @@ class VllmFFNOperator:
             "execution": dict(self._last_provenance),
         }
 
+    @staticmethod
+    def _validate_npu_projections(module: Any) -> None:
+        if (
+            getattr(module.gate_up_proj, "bias", None) is not None
+            or getattr(module.down_proj, "bias", None) is not None
+        ):
+            raise RuntimeError("strict Ascend FFN requires bias-free projections")
+
     def bind_packed_inference(self, module: Any) -> tuple[int, int]:
         """Bind vLLM's TP group before torch.compile captures the model."""
 
@@ -1224,11 +1232,7 @@ class VllmFFNOperator:
         # Bind may run while weights are still on CPU in unit tests; hard
         # accelerator checks belong in ``__call__``.
         if fused_gate_up.device.type == "npu":
-            if any(
-                getattr(proj, "bias", None) is not None
-                for proj in (module.gate_up_proj, module.down_proj)
-            ):
-                raise RuntimeError("strict Ascend FFN requires bias-free projections")
+            self._validate_npu_projections(module)
             runtime_platform = "npu"
         elif torch.version.hip is not None:
             runtime_platform = "rocm"
@@ -1312,6 +1316,8 @@ class VllmFFNOperator:
 
     def __call__(self, module: Any, hidden_states: torch.Tensor) -> torch.Tensor:
         runtime_platform = _require_ffn_accelerator(hidden_states)
+        if runtime_platform == "npu":
+            self._validate_npu_projections(module)
         fused_gate_up = _weight(module.gate_up_proj, "gate_up_proj").contiguous()
         down = _weight(module.down_proj, "down_proj").contiguous()
         if self._tp_coordinates is None:

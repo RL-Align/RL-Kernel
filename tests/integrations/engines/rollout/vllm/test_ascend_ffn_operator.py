@@ -34,6 +34,35 @@ def test_ascend_prepare_packed_inference_tp1_only(monkeypatch):
         op.prepare_packed_inference(torch.zeros(4, 2), torch.zeros(2, 2), tp_group=object())
 
 
+@pytest.mark.parametrize("value", [0, 1])
+def test_ascend_ffn_rejects_non_bool_deterministic(value):
+    hidden = torch.empty(1, 4)
+    weight = torch.empty(4, 4)
+    with pytest.raises(TypeError, match="deterministic must be a bool"):
+        ascend_ffn.qwen3_ffn(hidden, weight, weight, weight, deterministic=value)
+
+
+@pytest.mark.parametrize("value", [True, 1.0])
+def test_ascend_ffn_rejects_non_integer_tp_world_size(value):
+    with pytest.raises(TypeError, match="tp_world_size must be an integer"):
+        ascend_ffn.qwen3_ffn_packed_inference(
+            torch.empty(1, 4), torch.empty(8, 4), torch.empty(4, 4), tp_world_size=value
+        )
+
+
+def test_ascend_ffn_rejects_empty_gate_up():
+    with pytest.raises(ValueError, match="non-empty gate/up"):
+        ascend_ffn._split_gate_up(torch.empty(0, 4), "fused_gate_up_weight")
+
+
+def test_ascend_ffn_rejects_zero_intermediate_size(monkeypatch):
+    monkeypatch.setattr(ascend_ffn, "_validate_npu_tensor", lambda *_: None)
+    with pytest.raises(ValueError, match="intermediate size must be positive"):
+        ascend_ffn.qwen3_ffn(
+            torch.empty(1, 4), torch.empty(0, 4), torch.empty(0, 4), torch.empty(4, 0)
+        )
+
+
 def test_ascend_qwen3_ffn_uses_separate_linears(monkeypatch):
     calls = []
 
@@ -57,6 +86,30 @@ def test_ascend_qwen3_ffn_uses_separate_linears(monkeypatch):
     output = ascend_ffn.qwen3_ffn(hidden, gate, up, down)
     assert calls == [(6, 4), (6, 4), (4, 6)]
     assert output.shape == (2, 1, 4)
+
+
+@pytest.mark.parametrize("projection", ["gate_up_proj", "down_proj"])
+@pytest.mark.parametrize("entry", ["bind", "direct", "after_bind"])
+def test_vllm_ffn_npu_rejects_bias(monkeypatch, projection, entry):
+    weight = SimpleNamespace(device=SimpleNamespace(type="npu"))
+    module = SimpleNamespace(
+        gate_up_proj=SimpleNamespace(weight=weight, bias=None),
+        down_proj=SimpleNamespace(weight=weight, bias=None),
+    )
+    monkeypatch.setattr(vllm_operators, "_weight", lambda layer, name: layer.weight)
+    monkeypatch.setattr(vllm_operators, "_require_ffn_accelerator", lambda _: "npu")
+    monkeypatch.setattr(vllm_operators, "_vllm_tp_coordinates", lambda: (1, 0, None))
+    backend = SimpleNamespace(prepare_packed_inference=lambda *args, **kwargs: (0, 1))
+    operator = VllmFFNOperator(SimpleNamespace(get=lambda *args, **kwargs: backend))
+    if entry == "after_bind":
+        operator.bind_packed_inference(module)
+
+    getattr(module, projection).bias = torch.zeros(8 if projection == "gate_up_proj" else 4)
+    with pytest.raises(RuntimeError, match="bias-free projections"):
+        if entry == "bind":
+            operator.bind_packed_inference(module)
+        else:
+            operator(module, torch.zeros(2, 4))
 
 
 def test_vllm_ffn_npu_provenance_and_packed_path(monkeypatch):
