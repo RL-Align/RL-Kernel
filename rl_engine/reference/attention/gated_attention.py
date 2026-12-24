@@ -27,7 +27,7 @@ from dataclasses import dataclass
 
 import torch
 
-from rl_engine.contracts.operators.gated_attention import FLOOR_FRACTION, TAU_FLOORED
+from rl_engine.contracts.operators.gated_attention import FLOOR_FRACTION, LOCAL_WINDOW, TAU_FLOORED
 
 HEAD_DIM = 128
 NUM_Q_HEADS = 32
@@ -57,7 +57,7 @@ def _bounds(cu_seqlens: torch.Tensor) -> list[tuple[int, int]]:
     return [(cu[i], cu[i + 1]) for i in range(len(cu) - 1)]
 
 
-def _sequence_attention(q, k, v, positions_q, scale, *, softmax_dtype):
+def _sequence_attention(q, k, v, positions_q, scale, *, softmax_dtype, window=None):
     """Causal attention for one sequence. ``q [Lq, Hq, D]``, ``k/v [Lk, Hk, D]``.
 
     Query row ``i`` sits at key position ``positions_q[i]`` and sees keys ``0 ..= pos``.
@@ -69,6 +69,8 @@ def _sequence_attention(q, k, v, positions_q, scale, *, softmax_dtype):
     group = hq // hk
     key_pos = torch.arange(lk, device=q.device)
     visible = key_pos[None, :] <= positions_q[:, None]  # [Lq, Lk]
+    if window is not None:
+        visible &= key_pos[None, :] > positions_q[:, None] - window
     outs = []
     # One head at a time keeps the [Lq, Lk] FP64 score matrix small at long lengths.
     for h in range(hq):
@@ -88,6 +90,7 @@ def gated_attention_fp64(
     cu_seqlens: torch.Tensor,
     *,
     scale: float = SOFTMAX_SCALE,
+    window: int | None = None,
 ) -> torch.Tensor:
     """FP64 ``sigmoid(gate) * attention(q, k, v)`` for packed causal sequences.
 
@@ -108,6 +111,7 @@ def gated_attention_fp64(
                 pos,
                 scale,
                 softmax_dtype=torch.float64,
+                window=window,
             )
         )
     attn = torch.cat(outs, 0) if outs else q64.new_zeros(q64.shape)
@@ -123,6 +127,7 @@ def gated_attention_fp32(
     cu_seqlens: torch.Tensor,
     *,
     scale: float = SOFTMAX_SCALE,
+    window: int | None = None,
 ) -> torch.Tensor:
     """WS1 golden FP32 path: hand-written softmax, FP32 throughout, TF32/autocast off."""
 
@@ -139,6 +144,8 @@ def gated_attention_fp32(
             vv = vs.repeat_interleave(group, dim=1)
             scores = torch.einsum("qhd,khd->hqk", qs, kk) * scale
             causal = torch.ones(length, length, dtype=torch.bool, device=q.device).tril()
+            if window is not None:
+                causal = causal.triu(1 - window)
             scores = scores.masked_fill(~causal[None], float("-inf"))
             row_max = scores.amax(dim=-1, keepdim=True)
             weights = torch.exp(scores - row_max)
@@ -157,6 +164,7 @@ def gated_attention_eager_bf16(
     cu_seqlens: torch.Tensor,
     *,
     scale: float = SOFTMAX_SCALE,
+    window: int | None = None,
 ) -> torch.Tensor:
     """The pinned eager model path in BF16, per sequence.
 
@@ -177,6 +185,8 @@ def gated_attention_eager_bf16(
         vs = vs.repeat_interleave(group, dim=1)
         weights = torch.matmul(qs, ks.transpose(2, 3)) * scale
         mask = torch.full((length, length), float("-inf"), device=q.device).triu(1)
+        if window is not None:
+            mask = mask + torch.full_like(mask, float("-inf")).tril(-window)
         weights = weights + mask.to(weights.dtype)
         weights = torch.softmax(weights, dim=-1, dtype=torch.float32).to(qs.dtype)
         out = torch.matmul(weights, vs).transpose(1, 2).contiguous()  # [1, L, Hq, D]
@@ -408,6 +418,7 @@ def canonical_query_chunks(length: int, chunks: int = 8) -> Sequence[tuple[int, 
 
 __all__ = [
     "NativeGlobalGatedAttentionOp",
+    "NativeLocalGatedAttentionOp",
     "ATTENTION_BF16_ATOL",
     "ATTENTION_BF16_RTOL",
     "HEAD_DIM",
@@ -448,3 +459,16 @@ class NativeGlobalGatedAttentionOp:
     def forward_fp32(self, q, k, v, gate, cu_seqlens, max_seqlen):
         del max_seqlen
         return gated_attention_fp32(q, k, v, gate, cu_seqlens)
+
+
+class NativeLocalGatedAttentionOp:
+    backend = "pytorch"
+
+    def __call__(self, q, k, v, gate, cu_seqlens, max_seqlen):
+        return self.forward(q, k, v, gate, cu_seqlens, max_seqlen)
+
+    def forward(self, q, k, v, gate, cu_seqlens, max_seqlen):
+        return gated_attention_eager_bf16(q, k, v, gate, cu_seqlens, window=LOCAL_WINDOW)
+
+    def forward_fp32(self, q, k, v, gate, cu_seqlens, max_seqlen):
+        return gated_attention_fp32(q, k, v, gate, cu_seqlens, window=LOCAL_WINDOW)

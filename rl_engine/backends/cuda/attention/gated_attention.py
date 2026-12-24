@@ -24,4 +24,11 @@ class CudaGlobalGatedAttentionOp:
         return global_gated_attention(q, k, v, gate, cu_seqlens, max_seqlen, backend=self.backend)
 
 
-__all__ = ["CudaGlobalGatedAttentionOp"]
+__all__ = ["CudaGlobalGatedAttentionOp", "CudaLocalGatedAttentionOp"]
+
+
+class CudaLocalGatedAttentionOp(CudaGlobalGatedAttentionOp):
+    def forward(self, q, k, v, gate, cu_seqlens, max_seqlen):
+        from rl_engine.ops.attention.local_gated_attention import local_gated_attention
+
+        return local_gated_attention(q, k, v, gate, cu_seqlens, max_seqlen, backend=self.backend)

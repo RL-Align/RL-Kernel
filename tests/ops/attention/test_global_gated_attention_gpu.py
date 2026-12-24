@@ -769,7 +769,9 @@ def test_cuda_backward_checks_saved_state_before_launch():
         invalid = args.copy()
         invalid[index] = bad
         with pytest.raises(RuntimeError, match=message):
-            ops._cuda().gated_attention_backward(*invalid, ops.SCALE_LOG2, ops.SM_SCALE, ops.LOG2E)
+            ops._cuda().gated_attention_backward(
+                *invalid, ops.SCALE_LOG2, ops.SM_SCALE, ops.LOG2E, False
+            )
 
 
 @pytest.mark.skipif(not _has_cuda_ext(), reason="rl_engine._C lacks F4")
