@@ -612,8 +612,10 @@ def project_add_norm(
     y = _linear(x, weight, be, lora, tp, kernels.gen2)
     if pre_weight is None:
         return MuseHidden(post_norm_residual(y, residual, post_weight, eps=cfg.post_eps), None)
-    # RL_KERNEL_MUSE_OVERLAY=1 (op res_f1): the same bytes from the res_f1 consumer kernel.
-    residual, normed = _overlay_res_f1.fused_add_norm(
+    # Gen-2 op resf1: the res_f1 consumer kernel, the same bytes as F1 (``gen2.py``). Otherwise
+    # RL_KERNEL_MUSE_OVERLAY=1 (op res_f1): the same consumer on this projection output; else F1.
+    add_norm = gen2.resf1_add_norm if "resf1" in kernels.gen2 else _overlay_res_f1.fused_add_norm
+    residual, normed = add_norm(
         y,
         residual,
         post_weight,
