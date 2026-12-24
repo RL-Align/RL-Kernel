@@ -231,7 +231,8 @@ def test_h5_one_head_call_per_microbatch_split_per_sample():
 
 
 def test_h5_refusals():
-    hooks.bind_strict_head(_Model())
+    model = _Model()  # bind keeps a weakref only
+    hooks.bind_strict_head(model)
     chunk = (torch.ones(1, 4, dtype=torch.bfloat16), torch.tensor([1]), ())
     m = _lp_module([chunk])
     hooks.patch_logit_processors(m)
