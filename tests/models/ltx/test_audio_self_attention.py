@@ -69,8 +69,11 @@ def _wrong_angles(site):
 
 def test_time_layout_has_the_pinned_values():
     """``audio_positional_embedding_max_pos`` is [20] and ``positional_embedding_theta`` 10000 in
-    ``model_configurator.py`` at c3a7efb. The other tests take both from the site, so a wrong value
-    would also change what they expect. The last of 126 tokens covers 4.97 s to 5.01 s."""
+    ``model_configurator.py`` at c3a7efb. Without ``LTX2_REF`` only this test compares them. The
+    others take both from the site, so a wrong value would also change what they expect.
+
+    The last of 126 tokens covers 4.97 s to 5.01 s.
+    """
     angles = SITES[126].angles(SITES[126].positions("cpu"))[0, -1, [0, -1]]
     slowest = (2 * 4.99 / 20 - 1) * math.pi / 2
     expected = torch.tensor([slowest, 10000 * slowest], dtype=torch.float64)
@@ -145,11 +148,18 @@ def test_module_meets_the_fp32_tier(site):
 
 @needs_approved_gpu
 @pytest.mark.parametrize("site", SITES)
+def test_projections_meet_their_tier(site):
+    """The BF16 value and gradients of each linear, on what it received inside the module."""
+    row12._check_projections(SITES[site])
+
+
+@needs_approved_gpu
+@pytest.mark.parametrize("site", SITES)
 def test_cuda_module(site):
     """The BF16 output and hidden-state gradient, as a check of these fixed inputs only.
 
-    Other inputs can miss the tier with correct code. The gradients of the weights are only printed:
-    the FP32 test and ``LTX2_REF`` cover them.
+    The gradients of the weights are only printed, and some miss the tier here. The test above
+    grades those of the linears.
     """
     checks = {"graded": ["output", "hidden"]}
     row12._check_module("cuda", SITES[site], BF16, _one_token_late(site), **checks)
