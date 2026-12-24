@@ -1,0 +1,154 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+"""MAGI-2 Preview mHC Sinkhorn strict backend profile adapter (RFC #1114 row 11).
+
+Row 05 owns the strict backend profile and readback contract in
+``strict_backend_profile.py``. This module binds row 11's operator to that contract:
+
+- ``mhc_sinkhorn`` is declared with one approved backend per platform
+  (``cuda.magi2.mhc_sinkhorn`` / ``rocm.magi2.mhc_sinkhorn``) and allows
+  ``bfloat16`` and ``float32`` output dtypes.
+- ``mhc_sinkhorn_request`` builds the canonical ``OperatorRequest`` from a
+  ``StrictBackendProfile`` (or a platform/profile-ID lookup).
+- ``mhc_sinkhorn_readback`` builds the ``OperatorReadback`` that the execution
+  path must return after launching the operator; callers pass the observed
+  backend id, dtype, and fallback state.
+- The returned readback is verified with
+  ``strict_backend_profile.verify_strict_readback`` before evidence comparison,
+  which fails closed on backend drift, dtype drift, silent switches, and
+  unapproved fallbacks.
+
+The CPU golden in ``rl_engine.kernels.ops.pytorch.mhc.magi2_mhc`` is the numeric
+reference, not an approved backend. Its tests use the profile's injected
+provider to validate the row 11 request/readback contract before GPU execution is
+wired.
+"""
+
+from __future__ import annotations
+
+import torch
+
+from rl_engine.models.magi2.strict_backend_profile import (
+    OperatorReadback,
+    OperatorRequest,
+    StrictBackendProfile,
+    StrictBackendProfileError,
+    get_strict_backend_profile,
+    normalize_dtype_name,
+)
+
+MHC_SINKHORN_OPERATOR = "mhc_sinkhorn"
+
+
+def _resolve_profile(profile_or_platform: StrictBackendProfile | str) -> StrictBackendProfile:
+    profile = (
+        profile_or_platform
+        if isinstance(profile_or_platform, StrictBackendProfile)
+        else get_strict_backend_profile(profile_or_platform)
+    )
+    if MHC_SINKHORN_OPERATOR not in profile.approved_backends:
+        raise StrictBackendProfileError(
+            f"profile {profile.profile_id!r} does not declare operator "
+            f"{MHC_SINKHORN_OPERATOR!r}"
+        )
+    return profile
+
+
+def mhc_sinkhorn_backend_id(profile_or_platform: StrictBackendProfile | str = "cuda") -> str:
+    """Return the profile's canonical backend ID for ``mhc_sinkhorn``."""
+    profile = _resolve_profile(profile_or_platform)
+    return profile.approved_backends[MHC_SINKHORN_OPERATOR][0]
+
+
+def mhc_sinkhorn_request(
+    profile_or_platform: StrictBackendProfile | str = "cuda",
+    *,
+    requested_dtype: str | torch.dtype = "bfloat16",
+    input_dtype: str | torch.dtype | None = None,
+    compute_dtype: str | torch.dtype | None = None,
+    layer: int | None = None,
+) -> OperatorRequest:
+    """Build the strict ``OperatorRequest`` for row 11's ``mhc_sinkhorn`` operator."""
+    profile = _resolve_profile(profile_or_platform)
+    dtype = normalize_dtype_name(requested_dtype)
+    allowed_dtypes = profile.approved_dtypes_for(MHC_SINKHORN_OPERATOR)
+    if dtype not in allowed_dtypes:
+        raise StrictBackendProfileError(
+            f"operator {MHC_SINKHORN_OPERATOR!r}: requested dtype {dtype!r} "
+            f"is not in approved dtypes {allowed_dtypes}"
+        )
+    normalized_input = None if input_dtype is None else normalize_dtype_name(input_dtype)
+    if normalized_input is not None and normalized_input not in allowed_dtypes:
+        raise StrictBackendProfileError(
+            f"operator {MHC_SINKHORN_OPERATOR!r}: input_dtype {normalized_input!r} "
+            f"is not in approved dtypes {allowed_dtypes}"
+        )
+    normalized_compute = (
+        None if compute_dtype is None else normalize_dtype_name(compute_dtype)
+    )
+    if normalized_compute is not None:
+        allowed_compute = profile.approved_compute_dtypes_for(MHC_SINKHORN_OPERATOR)
+        if normalized_compute not in allowed_compute:
+            raise StrictBackendProfileError(
+                f"operator {MHC_SINKHORN_OPERATOR!r}: compute_dtype "
+                f"{normalized_compute!r} is not in approved compute dtypes {allowed_compute}"
+            )
+    return OperatorRequest(
+        operator=MHC_SINKHORN_OPERATOR,
+        requested_backend_id=profile.approved_backends[MHC_SINKHORN_OPERATOR][0],
+        requested_dtype=dtype,
+        input_dtype=normalized_input,
+        compute_dtype=normalized_compute,
+        layer=layer,
+    )
+
+
+def mhc_sinkhorn_readback(
+    request: OperatorRequest,
+    *,
+    actual_backend_id: str | None = None,
+    actual_dtype: str | torch.dtype | None = None,
+    fallback_triggered: bool = False,
+    fallback_approved: bool = False,
+    fallback_reason: str | None = None,
+) -> OperatorReadback:
+    """Build the observed ``OperatorReadback`` for a row 11 request.
+
+    ``actual_backend_id`` and ``actual_dtype`` default to the requested values.
+    Validation against the profile is performed by ``verify_strict_readback`` so
+    drift and unapproved fallbacks fail closed at the gate.
+    """
+    if request.operator != MHC_SINKHORN_OPERATOR:
+        raise StrictBackendProfileError(
+            f"mhc_sinkhorn_readback requires operator {MHC_SINKHORN_OPERATOR!r}, "
+            f"got {request.operator!r}"
+        )
+    return OperatorReadback(
+        operator=request.operator,
+        requested_backend_id=request.requested_backend_id,
+        actual_backend_id=(
+            request.requested_backend_id
+            if actual_backend_id is None
+            else actual_backend_id
+        ),
+        requested_dtype=request.requested_dtype,
+        actual_dtype=(
+            request.requested_dtype
+            if actual_dtype is None
+            else normalize_dtype_name(actual_dtype)
+        ),
+        fallback_triggered=fallback_triggered,
+        fallback_approved=fallback_approved,
+        fallback_reason=fallback_reason,
+        input_dtype=request.input_dtype,
+        compute_dtype=request.compute_dtype,
+        layer=request.layer,
+    )
+
+
+__all__ = [
+    "MHC_SINKHORN_OPERATOR",
+    "mhc_sinkhorn_backend_id",
+    "mhc_sinkhorn_readback",
+    "mhc_sinkhorn_request",
+]
