@@ -85,6 +85,40 @@ def fused_softcap_linear_logp_wgmma_sm90(
 def merge_softcap_linear_logp_sm90(
     part_max: torch.Tensor, part_sum: torch.Tensor, part_zt: torch.Tensor
 ) -> list[torch.Tensor]: ...
+def softcap_projection_wgmma_sm90(
+    hidden: torch.Tensor, w_tile: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor: ...
+def softcap_dw_wgmma_sm90(
+    dx: torch.Tensor,
+    x: torch.Tensor,
+    out: torch.Tensor,
+    n_rows: int,
+    carry: torch.Tensor | None = None,
+    carry_in: bool = False,
+    final_store: bool = True,
+) -> torch.Tensor: ...
+def softcap_dh_wgmma_sm90(
+    dx: torch.Tensor,
+    w_tile: torch.Tensor,
+    gh_f32: torch.Tensor,
+    out_bf16: torch.Tensor,
+    first: bool,
+    last: bool,
+) -> torch.Tensor: ...
+def softcap_z_bf16(p: torch.Tensor, multiplier: float, cap: float) -> torch.Tensor: ...
+def softcap_dz_vjp_bf16(
+    p: torch.Tensor,
+    z: torch.Tensor,
+    lse: torch.Tensor,
+    g: torch.Tensor,
+    target: torch.Tensor,
+    target_grad: torch.Tensor,
+    v0: int,
+    multiplier: float,
+    cap: float,
+    dx: torch.Tensor,
+    dx_t: torch.Tensor | None = None,
+) -> torch.Tensor: ...
 def fused_linear_logp_sm90_backward(
     grad_logp: torch.Tensor,
     hidden: torch.Tensor,

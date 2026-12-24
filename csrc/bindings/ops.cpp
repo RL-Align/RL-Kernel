@@ -65,6 +65,19 @@ std::vector<torch::Tensor> fused_softcap_linear_logp_wgmma_sm90_forward(
     bool partials_only, bool save_projection);
 std::vector<torch::Tensor> merge_softcap_linear_logp_sm90(
     torch::Tensor part_max, torch::Tensor part_sum, torch::Tensor part_zt);
+// Overlay (kernel/lmhead-logp gen2/lmhead-bwd-bounded): bounded-scratch softcap LM-head backward.
+torch::Tensor softcap_projection_wgmma_sm90(torch::Tensor hidden, torch::Tensor w_tile,
+                                            torch::Tensor out);
+torch::Tensor softcap_dw_wgmma_sm90(torch::Tensor dx, torch::Tensor x, torch::Tensor out,
+                                    int64_t n_rows, c10::optional<torch::Tensor> carry,
+                                    bool carry_in, bool final_store);
+torch::Tensor softcap_dh_wgmma_sm90(torch::Tensor dx, torch::Tensor w_tile, torch::Tensor gh_f32,
+                                    torch::Tensor out_bf16, bool first, bool last);
+torch::Tensor softcap_z_bf16(torch::Tensor p, double multiplier, double cap);
+torch::Tensor softcap_dz_vjp_bf16(torch::Tensor p, torch::Tensor z, torch::Tensor lse,
+                                  torch::Tensor g, torch::Tensor target, torch::Tensor target_grad,
+                                  int64_t v0, double multiplier, double cap, torch::Tensor dx,
+                                  c10::optional<torch::Tensor> dx_t);
 std::vector<torch::Tensor> fused_linear_logp_sm90_backward(torch::Tensor grad_logp,
                                                            torch::Tensor hidden,
                                                            torch::Tensor weight,
@@ -1062,6 +1075,35 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("partials_only") = false, py::arg("save_projection") = false);
     m.def("merge_softcap_linear_logp_sm90", &merge_softcap_linear_logp_sm90,
           "Merge Muse softcap FP32 partials in ascending global vocabulary order");
+    m.def("softcap_projection_wgmma_sm90", &softcap_projection_wgmma_sm90,
+          "Muse softcap LM-head BF16 projection of one vocabulary slice on the forward TMA + "
+          "WGMMA engine, SM90: the forward's K-ascending FP32 chain and its BF16 projection "
+          "store (save_projection words), no softcap, partials or host sync",
+          py::arg("hidden"), py::arg("w_tile"), py::arg("out"));
+    m.def("softcap_dw_wgmma_sm90", &softcap_dw_wgmma_sm90,
+          "Muse softcap LM-head dW for one vocabulary tile on TMA + WGMMA, SM90: FP32 fold of "
+          "256-row block chains in registers (first stored, later add.rn), one BF16 store; "
+          "dx [n, Vt] and x [n, D] are read MN-major in place; row-chunked calls continue the "
+          "fold from / store it to an FP32 carry (carry_in, final_store=False), same bits",
+          py::arg("dx"), py::arg("x"), py::arg("out"), py::arg("n_rows"),
+          py::arg("carry") = py::none(), py::arg("carry_in") = false,
+          py::arg("final_store") = true);
+    m.def("softcap_dh_wgmma_sm90", &softcap_dh_wgmma_sm90,
+          "Muse softcap LM-head dHidden for one vocabulary tile on TMA + WGMMA, SM90: one "
+          "K-ascending chain from +0, FP32 add.rn fold into gh_f32 (first: +0 + p), BF16 store on "
+          "the last tile",
+          py::arg("dx"), py::arg("w_tile"), py::arg("gh_f32"), py::arg("out_bf16"),
+          py::arg("first"), py::arg("last"));
+    m.def("softcap_z_bf16", &softcap_z_bf16,
+          "Muse softcap of a BF16 projection with the PyTorch chain's BF16 stores (*multiplier, "
+          "*fp32(1/cap), tanhf, *cap), SM90 build",
+          py::arg("p"), py::arg("multiplier"), py::arg("cap"));
+    m.def("softcap_dz_vjp_bf16", &softcap_dz_vjp_bf16,
+          "Muse softcap LM-head backward of one vocabulary tile: target-excluded dz and the BF16 "
+          "softcap VJP in one pass, writing dx and (optionally) dx^T for the dW kernel, SM90 build",
+          py::arg("p"), py::arg("z"), py::arg("lse"), py::arg("g"), py::arg("target"),
+          py::arg("target_grad"), py::arg("v0"), py::arg("multiplier"), py::arg("cap"),
+          py::arg("dx"), py::arg("dx_t") = py::none());
     m.def("linear_logp_probs_bf16_forward", &linear_logp_probs_bf16_forward,
           "Build bf16 softmax probabilities and selected log-prob from bf16 logits");
     m.def("linear_logp_bf16_forward", &linear_logp_bf16_forward,
