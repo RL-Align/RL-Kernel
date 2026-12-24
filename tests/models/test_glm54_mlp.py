@@ -22,6 +22,10 @@ from rl_engine.models.glm_loop.mlp import (
     glm54_shared_expert_mlp,
     readback,
 )
+from rl_engine.ops.autograd.backward_runtime import (
+    reset_backward_runtime,
+    snapshot_backward_runtime,
+)
 
 
 def _ready() -> bool:
@@ -323,11 +327,15 @@ def test_glm54_mlp_real_seq_1024_3d_unfused_module_and_partial_grad(kind, interm
     )
 
     # Partial grad: only down_weight requires grad (x, gate, up frozen).
+    reset_backward_runtime()
     x_sub = x_3d[:, :16, :]
     dy_sub = (torch.randn_like(x_sub) * (0.8 / math.sqrt(32))).bfloat16()
     wd_only = w_down.clone().requires_grad_(True)
     y_p = fn(x_sub, None, None, wd_only, fused_gate_up_weight=w_fused)
     (dwd_only,) = torch.autograd.grad(y_p, (wd_only,), dy_sub)
+    # SwiGLU backward did not execute and must not appear in backward runtime records.
+    rec = snapshot_backward_runtime()["glm54_mlp"]
+    assert all("swiglu" not in kid for kid in rec["kernel_ids"])
     wd_d = w_down.double().requires_grad_(True)
     y_pd = glm54_mlp_reference_fp64(x_sub.double(), w_gate.double(), w_up.double(), wd_d)
     (dwd_ref,) = torch.autograd.grad(y_pd, (wd_d,), dy_sub.double())
@@ -335,3 +343,25 @@ def test_glm54_mlp_real_seq_1024_3d_unfused_module_and_partial_grad(kind, interm
     torch.testing.assert_close(
         dwd_only.float(), dwd_ref.float(), atol=lim_bf_g.atol, rtol=lim_bf_g.rtol
     )
+
+
+@_REQUIRES_CUDA
+def test_glm54_mlp_small_intermediate_fused_vs_unfused_dx_bitwise():
+    """Preserve exact BF16 half-result dx rounding when 2 * I <= 32 (single leaf)."""
+    x = torch.tensor([[1.0, 0.0]], device="cuda", dtype=torch.bfloat16)
+    wg = torch.tensor([[1.0, -2.0]], device="cuda", dtype=torch.bfloat16)
+    wu = torch.tensor([[1.0, -1.984375]], device="cuda", dtype=torch.bfloat16)
+    wd = torch.tensor([[1.0], [0.0]], device="cuda", dtype=torch.bfloat16)
+    dy = torch.tensor([[1.0, 0.0]], device="cuda", dtype=torch.bfloat16)
+    w_fused = torch.cat((wg, wu), dim=0).contiguous()
+
+    xu = x.clone().requires_grad_(True)
+    yu = glm54_mlp(xu, wg, wu, wd)
+    (dxu,) = torch.autograd.grad(yu, (xu,), dy)
+
+    xf = x.clone().requires_grad_(True)
+    yf = glm54_mlp(xf, None, None, wd, fused_gate_up_weight=w_fused)
+    (dxf,) = torch.autograd.grad(yf, (xf,), dy)
+
+    _assert_bytes(yu.detach(), yf.detach())
+    _assert_bytes(dxu, dxf)

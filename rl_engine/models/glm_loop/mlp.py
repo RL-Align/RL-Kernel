@@ -242,29 +242,45 @@ class _Glm54SwiGLUMLPFn(torch.autograd.Function):
         d_up_w = None
         d_fused_w = None
         d_down_w = None
+        ran_gemm = False
+        swiglu_kid: str | None = None
 
         if ctx.use_fused:
             x_2d, fused_c, down_c, gate_up, activated = ctx.saved_tensors
             if ctx.needs_input_grad[4]:
                 d_down_w = _det_linear_dw(activated, dy_2d, gemm_backend=gemm_backend)
+                ran_gemm = True
             if ctx.needs_input_grad[0] or ctx.needs_input_grad[3]:
                 d_act = _det_linear_dx(dy_2d, down_c, gemm_backend=gemm_backend)
+                ran_gemm = True
                 d_gate, d_up = _C.swiglu_packed_backward(d_act, gate_up)
-                d_gate_up = torch.cat((d_gate, d_up), dim=-1).contiguous()
+                swiglu_kid = "rl_engine._C.swiglu_packed_backward"
                 if ctx.needs_input_grad[0]:
-                    dx = _det_linear_dx(d_gate_up, fused_c, gemm_backend=gemm_backend).reshape(
-                        ctx.orig_shape
-                    )
+                    inter = d_gate.shape[1]
+                    if 2 * inter <= 32:
+                        # Preserve the unfused half-result BF16 rounding boundary when
+                        # 2 * I <= 32 fits inside a single 32-wide K-tree leaf.
+                        dx_gate = _det_linear_dx(d_gate, fused_c[:inter], gemm_backend=gemm_backend)
+                        dx_up = _det_linear_dx(d_up, fused_c[inter:], gemm_backend=gemm_backend)
+                        dx = (dx_gate + dx_up).reshape(ctx.orig_shape)
+                    else:
+                        d_gate_up = torch.cat((d_gate, d_up), dim=-1).contiguous()
+                        dx = _det_linear_dx(d_gate_up, fused_c, gemm_backend=gemm_backend).reshape(
+                            ctx.orig_shape
+                        )
                 if ctx.needs_input_grad[3]:
+                    d_gate_up = torch.cat((d_gate, d_up), dim=-1).contiguous()
                     d_fused_w = _det_linear_dw(x_2d, d_gate_up, gemm_backend=gemm_backend)
-            swiglu_kid = "rl_engine._C.swiglu_packed_backward"
         else:
             x_2d, gate_c, up_c, down_c, gate, up, activated = ctx.saved_tensors
             if ctx.needs_input_grad[4]:
                 d_down_w = _det_linear_dw(activated, dy_2d, gemm_backend=gemm_backend)
+                ran_gemm = True
             if ctx.needs_input_grad[0] or ctx.needs_input_grad[1] or ctx.needs_input_grad[2]:
                 d_act = _det_linear_dx(dy_2d, down_c, gemm_backend=gemm_backend)
+                ran_gemm = True
                 d_gate, d_up = _C.swiglu_backward(d_act, gate, up)
+                swiglu_kid = "rl_engine._C.swiglu_backward"
                 if ctx.needs_input_grad[0]:
                     dx_gate = _det_linear_dx(d_gate, gate_c, gemm_backend=gemm_backend)
                     dx_up = _det_linear_dx(d_up, up_c, gemm_backend=gemm_backend)
@@ -273,19 +289,22 @@ class _Glm54SwiGLUMLPFn(torch.autograd.Function):
                     d_gate_w = _det_linear_dw(x_2d, d_gate, gemm_backend=gemm_backend)
                 if ctx.needs_input_grad[2]:
                     d_up_w = _det_linear_dw(x_2d, d_up, gemm_backend=gemm_backend)
-            swiglu_kid = "rl_engine._C.swiglu_backward"
 
-        gemm_kid = (
-            "rl_engine.backends.cuda.gemm.det_gemm"
-            if gemm_backend == "sm90"
-            else "rl_engine.backends.shared.triton.gemm.det_gemm._triton_tree_gemm"
-        )
-        record_backward(
-            "glm54_mlp",
-            kernel_id=f"{gemm_kid}+{swiglu_kid}",
-            impl=BACKWARD_IMPL,
-            family="cuda" if gemm_backend == "sm90" else "triton",
-        )
+        if ran_gemm or swiglu_kid is not None:
+            gemm_kid = (
+                "rl_engine.backends.cuda.gemm.det_gemm"
+                if gemm_backend == "sm90"
+                else "rl_engine.backends.shared.triton.gemm.det_gemm._triton_tree_gemm"
+            )
+            kids = [gemm_kid] if ran_gemm else []
+            if swiglu_kid is not None:
+                kids.append(swiglu_kid)
+            record_backward(
+                "glm54_mlp",
+                kernel_id="+".join(kids),
+                impl=BACKWARD_IMPL,
+                family="cuda" if gemm_backend == "sm90" else "triton",
+            )
         return dx, d_gate_w, d_up_w, d_fused_w, d_down_w, None
 
 
