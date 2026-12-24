@@ -350,10 +350,12 @@ def test_all_zero_reference_accepts_only_zeros(tier, has_fp32):
         ([4.25] * 4, [4.375, 4.0, 4.0, 4.0], [4.0] * 4, "fail"),
         # The other way round: L2 0.5 against 0.75, but maximum error 0.5 against 0.375.
         ([4.5, 4.0, 4.0, 4.0], [4.375] * 4, [4.0] * 4, "fail"),
-        # Zeros are always 100% away from FP32. An official run that is no closer excuses nothing.
+        # Zeros are 100% away from FP32. An official run that is no closer excuses nothing.
         ([0.0] * 4, [2.0] * 4, [1.0] * 4, "fail"),
         ([0.0] * 4, [3.0] * 4, [1.0] * 4, "fail"),
         ([0.125] * 4, [1.875] * 4, [1.0] * 4, "pass"),  # both 87.5% away
+        # A broken FP32 run leaves the distances undefined, and excuses nothing.
+        (CANDIDATE, REFERENCE, [float("nan"), 4.0, 0.0, 0.0], "fail"),
     ],
 )
 def test_fp32_exception(candidate, reference, oracle, status):

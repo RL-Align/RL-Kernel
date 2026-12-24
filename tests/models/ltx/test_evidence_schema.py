@@ -1245,7 +1245,7 @@ def test_all_zero_reference_accepts_only_zeros(violations, has_fp32):
             4, 0, 0, int(bits_differ), first, violations, distance, distance, distance, 1e-12
         )
         # The candidate is closer to FP32 than the all-zero reference is. That never excuses it,
-        # because all zeros are always 100% away.
+        # because the reference is 100% away.
         near, far = (
             ComparisonMetrics(4, 0, 0, 4, (0, 0, 0), 0, d, d, d, 1e-12) for d in (0.5, 1.0)
         )

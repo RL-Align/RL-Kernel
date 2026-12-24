@@ -68,8 +68,8 @@ STRICT_FLAGS: Mapping[str, str | bool] = types.MappingProxyType(
         "cudnn_tf32": False,
         "float32_matmul_precision": "highest",
         # PyTorch's default is True, and the official run keeps it. On the RTX PRO 6000 Blackwell
-        # it changes the bits of most BF16 linear outputs and gradients, by up to 3.4e-3 in
-        # relative L2 on random inputs. Flash attention kept its bits.
+        # it changes the bits of the output or of a gradient in most BF16 linear cases tried, by
+        # up to 3.4e-3 in relative L2 on random inputs. Flash attention kept its bits.
         "bf16_reduced_precision_reduction": False,
         "deterministic": True,
         "deterministic_warn_only": False,
