@@ -149,3 +149,25 @@ def test_adapter_ack_mismatch_fails_in_loop(_env, monkeypatch, tmp_path):
     monkeypatch.setitem(hooks.STATE, "exports", [dict(export_index=0, sha256="b" * 64)])
     _call([torch.tensor([-1.0])], [torch.tensor([-1.0])])
     assert _records(_env)[-1]["adapter_ack"] is True and _records(_env)[-1]["passed"]
+
+
+def _dump(run, call, train, rollout):
+    d = run / "dump" / "policy_loss_debug"
+    d.mkdir(parents=True, exist_ok=True)
+    samples = [dict(old_log_probs=t, rollout_log_probs=r, local_loss_mask=torch.ones(t.numel())) for t, r in zip(train, rollout)]
+    torch.save(dict(rank=0, call=call, samples=samples), d / f"rank_0_call_{call}.pt")
+
+
+def test_offline_recount_agrees_with_the_in_loop_records(_env, tmp_path):
+    from rl_engine.validation.models.muse_glimmer import miles_run_report as rep
+
+    t = [torch.tensor([-0.5, -1.25, -3.0])]
+    _call(t, [x.clone() for x in t])
+    _dump(tmp_path, 0, t, [x.clone() for x in t])
+    out = rep.recount(tmp_path)
+    assert out["status"] == "AGREE" and out["calls"] == 1 and out["tokens"] == 3 and out["mismatches"] == 0
+    # a dump that disagrees with what the gate saw (e.g. a different recorded rollout) is a DISAGREE
+    _dump(tmp_path, 0, t, [torch.tensor([-0.5, -1.25, -3.5])])
+    out = rep.recount(tmp_path)
+    assert out["status"] == "DISAGREE" and out["mismatches"] == 1
+    assert rep.main(["--run", str(tmp_path)]) == 1
