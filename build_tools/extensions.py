@@ -255,6 +255,11 @@ def get_extensions():
             # res_f1: residual + F1 norm consumer of the seg8 o_proj / down GEMMs (cp.async.bulk;
             # same RL_KERNEL_ENABLE_SM90 gate and fail-closed host stubs as seg8).
             cuda_sources.append("csrc/cuda/gemm/seg8_res_f1_sm90.cu")
+            # gen-2 op qkvg: fused q|k|v|gate seg8 GEMM + F2 epilogue (own namespace seg8qk).
+            cuda_sources.append("csrc/cuda/gemm/seg8_qkvg_f2_sm90.cu")
+            # gen-2 op gateup: gate/up + F5 SwiGLU seg8 kernels (own namespace seg8gu).
+            cuda_sources.append("csrc/cuda/gemm/seg8_gateup_gemm_sm90.cu")
+            cuda_sources.append("csrc/cuda/gemm/seg8_gateup_swiglu_sm90.cu")
             # This source contains NVIDIA PTX (cp.async, ldmatrix, and mma.sync).
             # The ROCm dispatcher falls back to PyTorch SDPA for this operator.
             cuda_sources.append("csrc/cuda/attention/prefix_shared_attention.cu")

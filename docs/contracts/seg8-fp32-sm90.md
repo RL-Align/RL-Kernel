@@ -63,23 +63,57 @@ rasterization, or on the schedule below.
 * One tile configuration for every M: CTA tile 128 x 128 x 64, warpgroup 0 issues TMA
   (`SWIZZLE_128B`, out-of-bounds rows zero-filled), warpgroups 1 and 2 each run the WGMMA k-loop on
   64 rows. One WGMMA group in flight; each segment drains before it folds. M is padded to the tile
-  height by TMA zero fill (M = 1 runs one 128-row tile).
-* Pipeline depth 5 (8-segment subtrees, next to the 64 KB fold buffer) or 7 stages; two CTAs of a
+  height by TMA zero fill (M = 1 runs one 128-row tile). For M <= 64 without clusters and with the
+  register epilogue (launches with several subtrees), rows 64..127 of that tile are all padding:
+  warpgroup 2 exits before any WGMMA and the A stage holds rows [0, 64) only (64-row TMA box,
+  24 KB stages); warpgroup 1 runs the identical instruction sequence on the same operand bytes.
+  Single-subtree launches keep both warpgroups at every M.
+* Epilogue: single-subtree launches round the root (BF16 RNE, or keep FP32), write it to a
+  shared-memory staging tile in the TMA `SWIZZLE_128B` layout and store it with TMA (rows >= M and
+  columns >= N clipped) while the next work item's mainloop runs; launches with several subtrees
+  write the FP32 roots from registers (16 B stores) to a per-call workspace and fold them in the
+  same kernel (ticket fold, below) or in the combine kernel, and so do single-subtree launches that
+  the rounds cap below leaves non-persistent (the same rounded values, 16-byte stores after an
+  in-quad shuffle). Pipeline depth 5 (8-segment subtrees, next to the 64 KB fold
+  buffer, which also serves as the staging tile), 6 (BF16 staging, 32 KB), 5 (FP32 staging, 64 KB)
+  or 7 stages (register epilogue; one-warpgroup instance: 6 or 9 stages of 24 KB); two CTAs of a
   cluster own N-adjacent tiles and each loads one 64-row half of their common A tile with TMA
   multicast; the grid can be capped (persistent CTAs walk work items in a fixed static order while
   the producer runs ahead into the next item). These only change where operands come from and
   when, never which instructions consume them. Defaults: clusters of two when there are several
-  M-tiles and at least two N-tiles; no grid cap; subtree per CTA = the size minimising
+  M-tiles and at least two N-tiles; a persistent grid of one CTA per SM for clustered launches of
+  at most 104 k-tiles per work item with more CTAs than SMs and at most 40 work items per CTA
+  (ceil(CTAs / SMs)), else no grid cap; subtree per CTA = the size minimising
   waves x (segments per CTA + 1), ties to the larger subtree, with an 8-segment subtree counted
-  1.4x for one M-tile (decode streams W through 5 instead of 7 stages).
+  1.4x for one M-tile (decode streams W through 5 instead of 7 stages; 6 instead of 9 for
+  M <= 64).
 * The fold of a CTA keeps at most three 64-register FP32 sets live; for an 8-segment subtree
   `(p0+p1)+(p2+p3)` waits in shared memory while `p6` and `p7` accumulate.
 * **Schedule** `per_cta` in {8, 4, 2, 1} (`select_per_cta`): a CTA folds an aligned subtree of
-  `per_cta` segments; if `per_cta < S`, the subtree roots go to an FP32 workspace and
-  `seg8_tree_combine_kernel` folds them with the top of the same tree. All schedules evaluate the
-  identical expression; the schedule is chosen from the grid size (decode, narrow N) purely for
-  occupancy and is verified bitwise in the gates. There is no stream-K, no M-dependent split and no
-  atomics.
+  `per_cta` segments; if `per_cta < S` (Z = S / `per_cta` subtrees), the subtree roots go to an
+  FP32 workspace `[Z, M, N]` and are folded with the top of the same tree, `r0 + r1`,
+  `(r0 + r1) + (r2 + r3)` or `((r0 + r1) + (r2 + r3)) + ((r4 + r5) + (r6 + r7))` in subtree order
+  (one device function, `seg8::tree_top4`), then rounded once:
+  * **ticket fold** (M <= 8, or Z = 2 with at most one CTA per SM): after storing its root, each
+    CTA takes the 32-bit arrival ticket of its output tile (one elected thread, `atom.acq_rel.gpu`
+    add between two barriers over the CTA's consumer threads: 256, or 128 in the one-warpgroup
+    instance); the CTA that arrives last (Z-th) reads the other roots of the tile from L2, folds,
+    rounds, writes the output and resets the ticket. Tickets live in a static device array per
+    launching stream (8 stream slots per device, 32768 tiles each, zero at module load, back to
+    zero after every launch), so the fold needs no allocation and no host sync and is CUDA-graph
+    capturable;
+  * **combine kernel** `seg8_tree_combine_kernel` (every other launch with several subtrees, where
+    it measured faster: M = 64 with Z >= 4, more CTAs than SMs; and the fallback: more than 8
+    streams on the device, more than 32768 output tiles, or `fused_fold=False`).
+  Which of the two folds depends on M and the grid only as a schedule choice (like `per_cta`): both
+  evaluate the same tree top on the same FP32 roots.
+  The ticket only elects which CTA folds; arrival order never changes an operand or the order of
+  the adds, so both paths give the same bytes. Two launches that share a ticket slot must not run
+  concurrently: same-stream launches never do, but replaying CUDA graphs captured on one stream
+  concurrently on several streams is not supported. All schedules evaluate the identical
+  expression; the schedule is chosen from the grid size (decode, narrow N) purely for occupancy
+  and is verified bitwise in the gates. There is no stream-K, no M-dependent split and no atomic
+  arithmetic on data; one 32-bit arrival ticket per tile elects the folding CTA (schedule only).
 * Grouped rasterization (16 M-tiles per N sweep) only changes L2 reuse.
 
 ## Tensor parallelism

@@ -145,6 +145,68 @@ def test_every_schedule_gives_the_same_bytes():
     assert torch.equal(roots[0].to(torch.bfloat16), outs[0])
 
 
+def _bits(t: torch.Tensor) -> torch.Tensor:
+    return t.view(torch.int32) if t.dtype == torch.float32 else t.view(torch.int16)
+
+
+@needs_sm90
+@pytest.mark.parametrize("m", (1, 8, 40, 70, 300))
+def test_ticket_fold_gives_the_combine_kernel_bytes(m):
+    from rl_engine.backends.cuda.gemm.seg8_gemm import seg8_linear_forward
+
+    # N = 640: five N-tiles, so a 2-CTA cluster launch has a padding CTA without a ticket.
+    # M <= 8 folds in the GEMM at every subtree count (cluster_n 1: the one-warpgroup instance,
+    # 128 consumer threads; cluster_n 2: 256); M = 40 / 70 / 300 fold in the GEMM with two
+    # subtrees (at most one CTA per SM; M = 40 one-warpgroup) and use the combine kernel otherwise.
+    a, w = _rand(m, 640, 4096, seed=11)
+    with torch.no_grad():
+        for s in (4, 2, 1):
+            for cn in (1, 2):
+                for out_fp32 in (False, True):
+                    kw = dict(schedule=s, cluster_n=cn, out_fp32=out_fp32)
+                    ref = seg8_linear_forward(a, w, fused_fold=False, **kw)
+                    for _ in range(3):  # the tickets are back at zero after every launch
+                        assert torch.equal(_bits(seg8_linear_forward(a, w, **kw)), _bits(ref))
+
+
+@needs_sm90
+@pytest.mark.parametrize(("m", "s"), ((8, 1), (64, 4)))
+def test_ticket_fold_streams_beyond_the_slots_and_graph_replay(m, s):
+    from rl_engine.backends.cuda.gemm.seg8_gemm import seg8_linear_forward
+
+    # Both take the ticket fold in the one-warpgroup instance: M = 8 with eight subtrees (decode),
+    # M = 64 with two subtrees on 8 CTAs.
+    a, w = _rand(m, 512, 6656, seed=12)
+    with torch.no_grad():
+        ref = seg8_linear_forward(a, w, schedule=s, fused_fold=False)
+        # More streams than ticket slots: slotted streams fold in the GEMM, the rest fall back.
+        streams = [torch.cuda.Stream() for _ in range(contract.TICKET_SLOTS + 2)]
+        outs = []
+        for st in streams:
+            st.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(st):
+                outs.append([seg8_linear_forward(a, w, schedule=s) for _ in range(3)])
+        torch.cuda.synchronize()
+        assert all(torch.equal(_bits(o), _bits(ref)) for per in outs for o in per)
+
+        static_a = a.clone()
+        g = torch.cuda.CUDAGraph()
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            seg8_linear_forward(static_a, w, schedule=s)  # warm up outside the capture
+        torch.cuda.current_stream().wait_stream(side)
+        with torch.cuda.graph(g):
+            static_out = seg8_linear_forward(static_a, w, schedule=s)
+        for seed in (13, 14, 15):
+            new_a, _ = _rand(m, 512, 6656, seed=seed)
+            static_a.copy_(new_a)
+            g.replay()
+            torch.cuda.synchronize()
+            eager = seg8_linear_forward(new_a, w, schedule=s, fused_fold=False)
+            assert torch.equal(_bits(static_out), _bits(eager))
+
+
 @needs_sm90
 @pytest.mark.parametrize("tp", (2, 4, 8))
 def test_tp_shards_reproduce_tp1(tp):
