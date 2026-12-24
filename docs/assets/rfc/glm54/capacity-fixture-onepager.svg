@@ -1,0 +1,171 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="960" viewBox="0 0 1440 960" role="img" aria-label="GLM-5.4 15-layer fixture and capacity one-pager">
+  <defs>
+    <style>
+      .bg { fill: #f6f8fb; }
+      .panel { fill: #ffffff; stroke: #d7dfea; stroke-width: 2; rx: 14; }
+      .panel-bg { fill: #eef4fb; stroke: #c9d8ea; stroke-width: 2; rx: 14; }
+      .panel-task { fill: #f3fbf4; stroke: #cfe8d4; stroke-width: 2; rx: 14; }
+      .panel-plan { fill: #fff8ee; stroke: #f0dfc4; stroke-width: 2; rx: 14; }
+      .title { font: 700 30px 'Noto Sans CJK SC', 'Microsoft YaHei', Arial, sans-serif; fill: #182433; }
+      .subtitle { font: 400 15px 'Noto Sans CJK SC', 'Microsoft YaHei', Arial, sans-serif; fill: #526174; }
+      .section { font: 700 21px 'Noto Sans CJK SC', 'Microsoft YaHei', Arial, sans-serif; fill: #1f4e79; }
+      .section-task { font: 700 21px 'Noto Sans CJK SC', 'Microsoft YaHei', Arial, sans-serif; fill: #256b36; }
+      .section-plan { font: 700 21px 'Noto Sans CJK SC', 'Microsoft YaHei', Arial, sans-serif; fill: #8a5a17; }
+      .h2 { font: 700 15px 'Noto Sans CJK SC', 'Microsoft YaHei', Arial, sans-serif; fill: #253449; }
+      .body { font: 400 13.5px 'Noto Sans CJK SC', 'Microsoft YaHei', Arial, sans-serif; fill: #334155; }
+      .small { font: 400 12px 'Noto Sans CJK SC', 'Microsoft YaHei', Arial, sans-serif; fill: #526174; }
+      .mono { font: 500 12px 'JetBrains Mono', 'Consolas', monospace; fill: #1f3b57; }
+      .pill { fill: #e8f0fa; stroke: #b8cde6; stroke-width: 1.5; rx: 10; }
+      .pill-task { fill: #e8f5ea; stroke: #b9dfc0; stroke-width: 1.5; rx: 10; }
+      .pill-plan { fill: #fdf0dd; stroke: #efd0a3; stroke-width: 1.5; rx: 10; }
+      .warn { fill: #fff1f0; stroke: #f0b8b0; stroke-width: 1.5; rx: 10; }
+      .arrow { stroke: #7d96b2; stroke-width: 2.5; fill: none; marker-end: url(#arrowhead); }
+      .flow { fill: #e9eff7; stroke: #bfd0e4; stroke-width: 1.5; rx: 8; }
+      .flow-text { font: 600 12px 'Noto Sans CJK SC', 'Microsoft YaHei', Arial, sans-serif; fill: #26415e; }
+      .footer { font: 400 11.5px 'Noto Sans CJK SC', 'Microsoft YaHei', Arial, sans-serif; fill: #6b7b8f; }
+    </style>
+    <marker id="arrowhead" markerWidth="10" markerHeight="8" refX="8.5" refY="4" orient="auto">
+      <polygon points="0 0, 10 4, 0 8" fill="#7d96b2"/>
+    </marker>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1440" height="960"/>
+
+  <!-- Header -->
+  <text class="title" x="48" y="54">GLM-5.4 15-layer fixture 与 capacity 预算 · RFC #1388 work item 04</text>
+  <text class="subtitle" x="48" y="82">方案设计稿 · 未改实现代码 / 未 commit·push·PR · 目标 1× NVIDIA H20 96GB / SM90 · 依赖 row 01 #1401 &amp; row 03 #1407 · 待主人确认</text>
+
+  <!-- Column 1: Background -->
+  <rect class="panel-bg" x="40" y="108" width="430" height="790" rx="14"/>
+  <text class="section" x="64" y="146">背景</text>
+
+  <rect class="panel" x="64" y="164" width="382" height="174" rx="10"/>
+  <text class="h2" x="82" y="192">GLM-5.4 Loop Transformer</text>
+  <text class="body" x="82" y="218">• 78 physical layers → <tspan font-weight="700">106 execution slots</tspan></text>
+  <text class="body" x="82" y="240">  26 prelude + 28 core × 2 visits + 24 coda</text>
+  <text class="body" x="82" y="262">• 两次 visit 共享权重 / adapter，各自独立 KV 与 128-token window</text>
+  <text class="body" x="82" y="284">• per-token damp gate：loop_region_gate_1_0 / _1_1</text>
+  <text class="body" x="82" y="306">• MLA(D=6144) + DSA(32×128, top-2048) + MoE(256, top-8, shared 1)</text>
+  <text class="body" x="82" y="328">• MXFP8：E4M3 + UE8M0 _scale_inv，1×32 block</text>
+
+  <rect class="panel" x="64" y="354" width="382" height="190" rx="10"/>
+  <text class="h2" x="82" y="382">为什么是 row 04（foundation P0）</text>
+  <text class="body" x="82" y="408">• Week 1 reduced CUDA 模型 = <tspan font-weight="700">15-layer cut</tspan></text>
+  <text class="body" x="82" y="430">  7 prelude + 4 loop ×2 + 4 coda = <tspan font-weight="700">19 slots</tspan>，16 routed experts</text>
+  <text class="body" x="82" y="452">• 上游 15-layer checkpoint <tspan font-weight="700">未发布</tspan>，必须先重建</text>
+  <text class="body" x="82" y="474">  fixture / layer-expert remap / hashes</text>
+  <text class="body" x="82" y="496">• 先用 CPU 拦住：visit/cache/index-source 混用、</text>
+  <text class="body" x="82" y="518">  expert ID 错位、scale 对不上、loader 漂移</text>
+  <text class="body" x="82" y="538">• 判断 1× H20 96GB 能跑什么配置 → 支撑 row 05</text>
+
+  <rect class="panel" x="64" y="560" width="382" height="142" rx="10"/>
+  <text class="h2" x="82" y="588">依赖与边界</text>
+  <text class="body" x="82" y="614">• row 01 #1401：RELEASES / verify_files / map_scales</text>
+  <text class="body" x="82" y="636">• row 03 #1407：SlotRecord / build_slot_records / verify_weights</text>
+  <text class="body" x="82" y="658">• 本 row <tspan font-weight="700">不做</tspan>：数值 attention oracle（row 08）、</text>
+  <text class="body" x="82" y="680">  runtime index-source 检查（row 17）、native smoke（row 05）</text>
+
+  <rect class="panel" x="64" y="718" width="382" height="154" rx="10"/>
+  <text class="h2" x="82" y="746">关键规模（解析）</text>
+  <text class="body" x="82" y="772">• 12.816B params · 817 逻辑 tensors（BF16）</text>
+  <text class="body" x="82" y="794">• BF16 payload <tspan font-weight="700">25.633 GB</tspan>（23.872 GiB）</text>
+  <text class="body" x="82" y="816">• MXFP8 payload <tspan font-weight="700">15.063 GB</tspan>（14.029 GiB）</text>
+  <text class="body" x="82" y="838">  1,525 条目 = 708 weight + 708 scale + 109 unquantized</text>
+  <text class="body" x="82" y="860">• LoRA rank16：105 modules / 210 tensors / 20.78M params</text>
+
+  <!-- Column 2: Tasks -->
+  <rect class="panel-task" x="495" y="108" width="430" height="790" rx="14"/>
+  <text class="section-task" x="519" y="146">具体任务与验收点</text>
+
+  <rect class="panel" x="519" y="164" width="382" height="394" rx="10"/>
+  <text class="h2" x="537" y="192">交付 1 · 15-layer fixture</text>
+  <text class="body" x="537" y="216">• config：7+4×2+4，19 slots，16 experts；text-only</text>
+  <text class="body" x="537" y="238">• BF16 与 MXFP8 两种格式 + manifest / 哈希</text>
+  <text class="body" x="537" y="260">• 权重不提交仓库；synthetic / sliced 明确标签</text>
+
+  <text class="h2" x="537" y="294">交付 2 · tiny CPU reference</text>
+  <text class="body" x="537" y="318">• 同 15/19 topology，tiny 维度（H=64 等）</text>
+  <text class="body" x="537" y="340">• stand-in attention/router + trace：slot/cache/index source/</text>
+  <text class="body" x="537" y="362">  expert ID/gate；不重复 row 08 数值 oracle</text>
+  <text class="body" x="537" y="384">• 独立重算 19-slot golden 与名字/scale/loader 自检</text>
+
+  <text class="h2" x="537" y="420">交付 3 · 四项校验</text>
+  <text class="body" x="537" y="444">1) remap 后 index sources（visit1 复用配对 first-visit；</text>
+  <text class="body" x="537" y="466">   coda 入口读 slot 10 不是 slot 14）</text>
+  <text class="body" x="537" y="488">2) expert IDs：256→16 映射，router/replay 用 fixture ID</text>
+  <text class="body" x="537" y="510">3) scales：map_scales 返回 708 对；unquantized=109</text>
+  <text class="body" x="537" y="532">4) loader round-trip：save→load→save 逐 tensor bitwise</text>
+
+  <rect class="panel" x="519" y="576" width="382" height="140" rx="10"/>
+  <text class="h2" x="537" y="604">交付 4 · 六项预算</text>
+  <text class="body" x="537" y="628">HBM · host RAM · storage · KV · replay · sync</text>
+  <text class="body" x="537" y="652">纯函数 capacity.py + CLI；HBM/host RAM/storage/sync；verdict 分离</text>
+  <text class="body" x="537" y="674">超预算必须显式 blocked，不得静默通过</text>
+  <text class="body" x="537" y="696">本轮无 H20：只出计划与解析预算，H20 实测 pending</text>
+
+  <rect class="panel" x="519" y="734" width="382" height="138" rx="10"/>
+  <text class="h2" x="537" y="762">交付 5 · 接口与 H20 验证计划</text>
+  <text class="body" x="537" y="786">• 复用 01 的 map_scales / verify_files 与 03 的 SlotRecord</text>
+  <text class="body" x="537" y="808">• 记录 H20 型号、软件 image、峰值 HBM / host RSS /</text>
+  <text class="body" x="537" y="830">  storage / sync 时间；给 JSON 报告与安全水位</text>
+  <text class="body" x="537" y="852">• 无法执行时按 RFC §6 明确标记 missing dependency</text>
+
+  <!-- Column 3: Plan -->
+  <rect class="panel-plan" x="950" y="108" width="450" height="790" rx="14"/>
+  <text class="section-plan" x="974" y="146">方案</text>
+
+  <rect class="panel" x="974" y="164" width="402" height="214" rx="10"/>
+  <text class="h2" x="992" y="192">Remap 提案（full 78/106 → fixture 15/19）</text>
+  <text class="body" x="992" y="216">• layer：0–6→0–6；7–10→27–30；11–14→55–58</text>
+  <text class="body" x="992" y="238">  （保留各 region 的 full/shared indexer 角色）</text>
+  <text class="body" x="992" y="260">• fixture indexer_types = full 前 15 项：</text>
+  <text class="mono" x="992" y="280">  0,1,2,6,10,14 full；其余 shared</text>
+  <text class="body" x="992" y="304">• shared source 被剪（26/54）→ 重指向 fixture 6/10</text>
+  <text class="body" x="992" y="326">• expert：source = floor(e×256/16) = 16e</text>
+  <text class="body" x="992" y="348">• 19 slots 关键点：slot 11–14 (visit1) 读 cache</text>
+  <text class="body" x="992" y="368">  (7,11)…(10,14)；index_source 6/6/6/10</text>
+
+  <rect class="panel" x="974" y="394" width="402" height="194" rx="10"/>
+  <text class="h2" x="992" y="422">校验链（确定性 / 可复现）</text>
+
+  <rect class="flow" x="992" y="438" width="118" height="40"/>
+  <text class="flow-text" x="1008" y="463">config / schema</text>
+  <line class="arrow" x1="1112" y1="458" x2="1130" y2="458"/>
+  <rect class="flow" x="1134" y="438" width="114" height="40"/>
+  <text class="flow-text" x="1147" y="463">SlotRecord 19</text>
+  <line class="arrow" x1="1250" y1="458" x2="1268" y2="458"/>
+  <rect class="flow" x="1272" y="438" width="86" height="40"/>
+  <text class="flow-text" x="1286" y="463">map_scales</text>
+
+  <rect class="flow" x="992" y="490" width="118" height="40"/>
+  <text class="flow-text" x="1004" y="515">remap round-trip</text>
+  <line class="arrow" x1="1112" y1="510" x2="1130" y2="510"/>
+  <rect class="flow" x="1134" y="490" width="114" height="40"/>
+  <text class="flow-text" x="1147" y="515">loader bitwise</text>
+  <line class="arrow" x1="1250" y1="510" x2="1268" y2="510"/>
+  <rect class="flow" x="1272" y="490" width="86" height="40"/>
+  <text class="flow-text" x="1281" y="515">tiny trace</text>
+
+  <text class="body" x="992" y="556">• 独立重算 vs row03 build_slot_records 双实现对拍</text>
+  <text class="body" x="992" y="576">• 反例：误用 visit1/coda source、swap replay、缺 scale</text>
+
+  <rect class="panel" x="974" y="604" width="402" height="278" rx="10"/>
+  <text class="h2" x="992" y="632">容量预算（解析；H20 96GB）</text>
+  <text class="body" x="992" y="656">• KV：19 × 576 × 2 B = 21,888 B/token</text>
+  <text class="body" x="992" y="676">• indexer top-k：19 × 2048 × 4 B = 155,648 B/token</text>
+  <text class="body" x="992" y="696">  合计 177,536 B/token（4096 tok ≈ 0.677 GiB）</text>
+  <text class="body" x="992" y="716">• indexer replay 16×4096 tok = 9.50 GiB；routing 32 MiB</text>
+  <text class="body" x="992" y="736">• 标称 96GB=89.41 GiB；安全水位 90%≈80.47 GiB；activation/workspace 待实测</text>
+  <text class="body" x="992" y="760">  S2 trainer-only ≈ 36.17 GiB（推荐先验）</text>
+  <text class="body" x="992" y="780">  S3 colocated 单 base + 8k tok ≈ 37.60 GiB</text>
+  <text class="body" x="992" y="800">  S4 双 base + 8k tok ≈ 61.47 GiB</text>
+  <text class="body" x="992" y="820">  S5 双 base + 65k tok + replay 常驻 ≈ 80.45 GiB</text>
+  <rect class="warn" x="992" y="832" width="366" height="38"/>
+  <text class="small" x="1006" y="856">⚠ S5 按 1 GiB margin 判 tight：不推荐默认，需 H20 实测 / 降配置 / 另议拓扑</text>
+
+
+  <!-- Bottom note / open questions -->
+  <rect class="panel" x="40" y="904" width="1360" height="48" rx="10"/>
+  <text class="footer" x="58" y="924">待确认：synthetic weights · 15-layer source layer / indexer pattern · vision/NextN · ~40.7 GB payload / 建议 ≥100 GB 可用磁盘 · H20 RAM/image · 与 01/03 字段对齐（详见设计文档 §5）</text>
+  <text class="footer" x="58" y="942">设计文档：docs/architecture/glm54-capacity-fixture-design.md · 一页图：docs/assets/rfc/glm54/capacity-fixture-onepager.svg</text>
+</svg>
