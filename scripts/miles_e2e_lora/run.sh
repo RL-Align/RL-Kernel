@@ -19,6 +19,8 @@ while [ $# -gt 0 ]; do
 done
 # env.sh reads $1 as the venv dir: pass it explicitly (the script's own args would leak in)
 source "$HOME/rlk-muse/envs/miles-env/env.sh" "$HOME/rlk-muse/miles-env"
+# CPU preflight first (pinned checkout, staging, env, recipe): a broken launch never takes a GPU slot
+env PYTHONPATH="$HERE" "$PY" -s -m rl_engine.integrations.orchestrators.miles.muse_glimmer.launch preflight "$@" > /dev/null
 exec "$HOME/rlk-muse/kernels/gpu_run.sh" $PRIO "$GPUS" "$CAP" \
   env PYTHONPATH="$HERE" "$PY" -s -m rl_engine.integrations.orchestrators.miles.muse_glimmer.launch run \
   --timeout $((CAP - 60)) "$@"

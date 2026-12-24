@@ -145,7 +145,8 @@ def plan(ns: argparse.Namespace) -> dict[str, Any]:
 
 
 def _check_miles_checkout() -> str:
-    rev = pins.miles_checkout_revision(str(MILES_ROOT))
+    # git, not .git parsing: the pinned checkout may be a worktree (.git is a file)
+    rev = subprocess.run(["git", "-C", str(MILES_ROOT), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     if rev != pins.MILES_REVISION:
         raise LaunchError(f"Miles checkout {MILES_ROOT} at {rev}, pinned {pins.MILES_REVISION}")
     dirty = subprocess.run(["git", "-C", str(MILES_ROOT), "status", "--porcelain", "-uno"],
@@ -183,6 +184,20 @@ def _stop_ray(tmp: str) -> list[int]:
         except OSError:
             pass
     return killed
+
+
+def preflight(ns: argparse.Namespace) -> dict[str, Any]:
+    """Everything ``run`` checks before it touches a GPU (run.sh calls it on the CPU first)."""
+    p = plan(ns)
+    rev = _check_miles_checkout()
+    with tempfile.TemporaryDirectory() as tmp:
+        staged, info = stage_model(ns.model, Path(tmp))
+        if not (staged / "config.json").exists():
+            raise LaunchError(f"{staged}: no config.json")
+    env = {**{k: v for k, v in os.environ.items() if not k.startswith(menv.PREFIX)}, **p["env"]}
+    if not p["native"]:
+        menv.check_known(env)
+    return dict(status="OK", miles_revision=rev, stage=info, argv_len=len(p["argv"]), env=p["env"])
 
 
 def run(ns: argparse.Namespace) -> int:
@@ -397,7 +412,7 @@ def report_run(out: Path, *, expect_flip: str | None = None, train_rc: int | Non
 def _parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="muse_glimmer.launch", description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("plan", "run"):
+    for name in ("plan", "preflight", "run"):
         sp = sub.add_parser(name)
         sp.add_argument("--config", default=None)
         sp.add_argument("--override", default=None, help="JSON object of recipe overrides")
@@ -425,6 +440,9 @@ def main(argv: list[str] | None = None) -> int:
     ns = _parser().parse_args(argv)
     if ns.cmd == "plan":
         print(json.dumps(plan(ns), indent=2, default=str))
+        return 0
+    if ns.cmd == "preflight":
+        print(json.dumps(preflight(ns), indent=2, default=str))
         return 0
     if ns.cmd == "run":
         return run(ns)
