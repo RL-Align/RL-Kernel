@@ -252,6 +252,10 @@ def get_extensions():
             # seg8_fp32_sm90.v1 GEMM: TMA + WGMMA, compiled in when KERNEL_ALIGN_DET_GEMM_SM90=1
             # (RL_KERNEL_ENABLE_SM90); other CUDA builds carry host stubs that fail closed.
             cuda_sources.append("csrc/cuda/gemm/seg8_gemm_sm90.cu")
+            # seg8_lora_fp32_sm90.v1 fold point: the base launch writing the FP32 subtree planes
+            # (own TU, namespace seg8lb) and the light kernel folding them with the LoRA term.
+            cuda_sources.append("csrc/cuda/gemm/seg8_lora_base_sm90.cu")
+            cuda_sources.append("csrc/cuda/gemm/seg8_lora_fold_sm90.cu")
             # This source contains NVIDIA PTX (cp.async, ldmatrix, and mma.sync).
             # The ROCm dispatcher falls back to PyTorch SDPA for this operator.
             cuda_sources.append("csrc/cuda/attention/prefix_shared_attention.cu")
