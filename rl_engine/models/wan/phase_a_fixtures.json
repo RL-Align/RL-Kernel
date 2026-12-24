@@ -1,0 +1,97 @@
+{
+  "fixture_identity_sha256": "664c14e0ea27378754c2319d8706b8f3f642a454a8c7388d0e9a7852bc43e033",
+  "fixtures": {
+    "wan13-long": {
+      "checkpoint_id": "wan2.1-t2v-1.3b",
+      "fixture_id": "wan13-long",
+      "latent": {
+        "channels": 16,
+        "frames": 21,
+        "height": 60,
+        "width": 104
+      },
+      "negative_prompt": " ",
+      "pixels": {
+        "frames": 81,
+        "height": 480,
+        "width": 832
+      },
+      "prompt": "A steam train crossing a stone bridge through a mountain valley, wide shot, cinematic.",
+      "sampler": {
+        "cfg_scale": 5.0,
+        "num_inference_steps": 10,
+        "shift": 5.0
+      },
+      "seeds": {
+        "data": 135202,
+        "rollout": 135202
+      },
+      "text_tokens": 512,
+      "tokens": 32760
+    },
+    "wan13-short": {
+      "checkpoint_id": "wan2.1-t2v-1.3b",
+      "fixture_id": "wan13-short",
+      "latent": {
+        "channels": 16,
+        "frames": 6,
+        "height": 60,
+        "width": 104
+      },
+      "negative_prompt": " ",
+      "pixels": {
+        "frames": 21,
+        "height": 480,
+        "width": 832
+      },
+      "prompt": "A red fox running across a snowy field at sunrise, cinematic, high detail.",
+      "sampler": {
+        "cfg_scale": 5.0,
+        "num_inference_steps": 10,
+        "shift": 5.0
+      },
+      "seeds": {
+        "data": 135201,
+        "rollout": 135201
+      },
+      "text_tokens": 512,
+      "tokens": 9360
+    },
+    "wan5-recipe": {
+      "checkpoint_id": "wan2.2-ti2v-5b",
+      "fixture_id": "wan5-recipe",
+      "latent": {
+        "channels": 48,
+        "frames": 3,
+        "height": 44,
+        "width": 80
+      },
+      "negative_prompt": " ",
+      "pixels": {
+        "frames": 9,
+        "height": 704,
+        "width": 1280
+      },
+      "prompt": "A corgi running along a beach at sunset, cinematic, high detail.",
+      "sampler": {
+        "cfg_scale": 5.0,
+        "noise_level": 1.2,
+        "num_inference_steps": 10,
+        "sde_type": "dance_sde",
+        "sde_window_range": [
+          0,
+          5
+        ],
+        "sde_window_size": 2,
+        "shift": 5.0
+      },
+      "seeds": {
+        "data": 42,
+        "rollout": 42
+      },
+      "text_tokens": 1024,
+      "tokens": 2640
+    }
+  },
+  "schema_version": "wan-phase-a-fixtures-v1"
+}

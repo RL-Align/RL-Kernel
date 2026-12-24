@@ -1,0 +1,198 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1120" viewBox="0 0 1600 1120" role="img" aria-labelledby="title desc">
+  <title id="title">Wan checkpoint_identity — RFC #1352 row 01 one-pager</title>
+  <desc id="desc">背景、具体任务与方案：固定 1.3B 和 5B checkpoint 身份、safetensors header schema、BF16 digest 与三个 Phase A fixtures。</desc>
+  <defs>
+    <style>
+      .bg { fill: #f7f9fc; }
+      .card { fill: #ffffff; stroke: #d7deea; stroke-width: 1.5; }
+      .title { font: 700 38px 'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', 'Segoe UI', sans-serif; fill: #10213d; }
+      .subtitle { font: 500 19px 'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', 'Segoe UI', sans-serif; fill: #51627a; }
+      .badge { fill: #e8f0ff; stroke: #b8cdf7; }
+      .badgeText { font: 600 14px 'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', 'Segoe UI', sans-serif; fill: #1f4f9a; }
+      .h2 { font: 700 23px 'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', 'Segoe UI', sans-serif; fill: #10213d; }
+      .body { font: 400 15px 'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', 'Segoe UI', sans-serif; fill: #26374d; }
+      .small { font: 400 13px 'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', 'Segoe UI', sans-serif; fill: #51627a; }
+      .mono { font-family: 'JetBrains Mono', 'SFMono-Regular', Consolas, monospace; font-size: 13px; fill: #1f3350; }
+      .strong { font-weight: 700; }
+      .accent { fill: #2563eb; }
+      .accentBg { fill: #eff5ff; stroke: #c7dafb; }
+      .warnBg { fill: #fff7e8; stroke: #f3d39b; }
+      .okBg { fill: #effaf4; stroke: #b7e4cd; }
+      .chip { fill: #f1f5fb; stroke: #d7deea; }
+      .flowBox { fill: #f8fbff; stroke: #9dbcf2; stroke-width: 1.5; }
+      .flowText { font: 600 15px 'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', 'Segoe UI', sans-serif; fill: #13315c; }
+      .flowSub { font: 400 13px 'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', 'Segoe UI', sans-serif; fill: #51627a; }
+      .arrow { stroke: #6f8fc4; stroke-width: 2; fill: none; marker-end: url(#arrowhead); }
+      .tableHead { fill: #eef3fb; }
+      .tableHeaderText { font: 700 13px 'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', 'Segoe UI', sans-serif; fill: #1c3a66; }
+      .tableText { font: 400 13px 'Noto Sans CJK SC', 'Microsoft YaHei', 'PingFang SC', 'Segoe UI', sans-serif; fill: #26374d; }
+    </style>
+    <marker id="arrowhead" markerWidth="10" markerHeight="8" refX="8" refY="4" orient="auto">
+      <path d="M0,0 L10,4 L0,8 Z" fill="#6f8fc4"/>
+    </marker>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1600" height="1120"/>
+  <rect x="0" y="0" width="1600" height="112" fill="#10213d"/>
+  <text class="title" x="48" y="54" fill="#ffffff" style="fill:#ffffff">RFC #1352 · Row 01 — Wan checkpoint_identity</text>
+  <text class="subtitle" x="48" y="88" style="fill:#c9d8f2">Phase A · Wan2.1-T2V-1.3B / Wan2.2-TI2V-5B · CPU-only foundation · 固定模型资产与 fixtures</text>
+  <rect class="badge" x="1370" y="36" width="182" height="34" rx="17"/>
+  <text class="badgeText" x="1461" y="58" text-anchor="middle">设计稿 · 待确认</text>
+
+  <!-- Column 1: Background -->
+  <rect class="card" x="40" y="140" width="488" height="392" rx="14"/>
+  <rect x="40" y="140" width="488" height="54" rx="14" fill="#eef5ff"/>
+  <rect x="40" y="176" width="488" height="18" fill="#eef5ff"/>
+  <text class="h2" x="64" y="176">① 背景 / Why this row exists</text>
+  <circle cx="68" cy="226" r="4" fill="#2563eb"/>
+  <text class="body" x="84" y="232">rollout 与 training 要逐 bit 一致：<tspan class="strong">同一权重 + 同一输入</tspan></text>
+  <text class="body" x="84" y="256">是前提，否则后续 velocity / log-prob / replay 对比都失真。</text>
+  <circle cx="68" cy="292" r="4" fill="#2563eb"/>
+  <text class="body" x="84" y="298">上游 1.3B/5B 权重以 <tspan class="strong">FP32</tspan> 发布；严格 profile 使用</text>
+  <text class="body" x="84" y="322">VeRL-Omni 的 <tspan class="strong">全参数 BF16</tspan> precision map。转换点、</text>
+  <text class="body" x="84" y="346">舍入或顺序不一致，权重本身就会出现 bit 级差异。</text>
+  <rect class="warnBg" x="64" y="366" width="440" height="84" rx="10"/>
+  <text class="body" x="82" y="388" style="fill:#7a4b00"><tspan class="strong">错配风险：</tspan>两模型都有 825 个同名 tensor、30 层；</text>
+  <text class="body" x="82" y="412" style="fill:#7a4b00">只有 shape/config 不同 → 5B config + 1.3B weights</text>
+  <text class="body" x="82" y="436" style="fill:#7a4b00">可能被宽松 loader 忽略或延后到前向才失败。</text>
+  <circle cx="68" cy="482" r="4" fill="#2563eb"/>
+  <text class="body" x="84" y="488">fixtures 的 prompt / seed / geometry 漂移会改变 token 数、</text>
+  <text class="body" x="84" y="512">latent 形状与噪声轨迹；权重不能进 Git，只发布 identity/digest。</text>
+
+  <!-- Column 2: Tasks -->
+  <rect class="card" x="556" y="140" width="488" height="392" rx="14"/>
+  <rect x="556" y="140" width="488" height="54" rx="14" fill="#fff8ea"/>
+  <rect x="556" y="176" width="488" height="18" fill="#fff8ea"/>
+  <text class="h2" x="580" y="176">② 具体任务 / Row 01 acceptance</text>
+  <g>
+    <rect x="580" y="212" width="30" height="30" rx="8" fill="#2563eb"/>
+    <text x="595" y="233" text-anchor="middle" style="font:700 16px sans-serif;fill:#fff">1</text>
+    <text class="body" x="622" y="225">Pin 1.3B / 5B：revision、configs、sizes（20/21 files）</text>
+    <text class="body" x="622" y="250">published SHA-256、licence（Apache-2.0）</text>
+  </g>
+  <g>
+    <rect x="580" y="274" width="30" height="30" rx="8" fill="#2563eb"/>
+    <text x="595" y="295" text-anchor="middle" style="font:700 16px sans-serif;fill:#fff">2</text>
+    <text class="body" x="622" y="287">读全部 17 个 safetensors headers：transformer 825</text>
+    <text class="body" x="622" y="312">names/shapes/dtypes + VAE/text_encoder layout/dtypes</text>
+  </g>
+  <g>
+    <rect x="580" y="336" width="30" height="30" rx="8" fill="#2563eb"/>
+    <text x="595" y="357" text-anchor="middle" style="font:700 16px sans-serif;fill:#fff">3</text>
+    <text class="body" x="622" y="349">发布 BF16 转换后 transformer 权重的 canonical digest</text>
+    <text class="body" x="622" y="374">（全参数 BF16，CPU RNE，不依赖 shard 切分）</text>
+  </g>
+  <g>
+    <rect x="580" y="398" width="30" height="30" rx="8" fill="#2563eb"/>
+    <text x="595" y="419" text-anchor="middle" style="font:700 16px sans-serif;fill:#fff">4</text>
+    <text class="body" x="622" y="411">固定 3 个 Phase A fixtures：</text>
+    <text class="body" x="622" y="436"><tspan class="mono">wan13-short</tspan>、<tspan class="mono">wan13-long</tspan>、<tspan class="mono">wan5-recipe</tspan> 的</text>
+    <text class="body" x="622" y="461">seeds / prompts / geometry / sampler</text>
+  </g>
+  <g>
+    <rect x="580" y="482" width="30" height="30" rx="8" fill="#b45309"/>
+    <text x="595" y="503" text-anchor="middle" style="font:700 16px sans-serif;fill:#fff">5</text>
+    <text class="body" x="622" y="495"><tspan class="strong">5B config + 1.3B weights 必须在 load 前拒绝</tspan></text>
+    <text class="body" x="622" y="519">（config 字段 + config 推导 shape + VAE geometry）</text>
+  </g>
+
+  <!-- Column 3: Solution -->
+  <rect class="card" x="1072" y="140" width="488" height="392" rx="14"/>
+  <rect x="1072" y="140" width="488" height="54" rx="14" fill="#eefaf4"/>
+  <rect x="1072" y="176" width="488" height="18" fill="#eefaf4"/>
+  <text class="h2" x="1096" y="176">③ 方案 / What we will build</text>
+  <text class="body" x="1096" y="224"><tspan class="strong">唯一 SSOT：</tspan>Wan model package 内的 pinned manifests</text>
+  <text class="mono" x="1096" y="250">rl_engine/models/wan/checkpoint.json</text>
+  <text class="mono" x="1096" y="272">rl_engine/models/wan/phase_a_fixtures.json</text>
+  <text class="body" x="1096" y="304">+ <tspan class="mono">checkpoint_identity.py</tspan> / <tspan class="mono">fixtures.py</tspan></text>
+  <text class="body" x="1096" y="330">+ <tspan class="mono">bf16_digest.py</tspan> / <tspan class="mono">verify_wan_checkpoint.py</tspan></text>
+  <text class="body" x="1096" y="356">+ <tspan class="mono">tests/models/wan/</tspan> CPU-only tests</text>
+
+  <rect class="okBg" x="1096" y="374" width="440" height="144" rx="10"/>
+  <text class="body" x="1112" y="398" style="fill:#14532d"><tspan class="strong">校验顺序（尽早失败）：</tspan></text>
+  <text class="tableText" x="1112" y="422">1. manifest 自洽（纯）；loader cross-ref fixtures/index</text>
+  <text class="tableText" x="1112" y="444">2. revision / config / licence / VAE geometry</text>
+  <text class="tableText" x="1112" y="466">3. file size（先于 hash）</text>
+  <text class="tableText" x="1112" y="488">4. 17 shard headers/schema + config↔weights 绑定</text>
+  <text class="tableText" x="1112" y="510">5. payload SHA-256（按需）→ BF16 digest / fixture</text>
+
+  <!-- Flow pipeline -->
+  <rect class="card" x="40" y="556" width="1520" height="124" rx="14"/>
+  <text class="h2" x="64" y="590">校验流水线 / Verification pipeline（CPU-only，不把权重放进 Git）</text>
+  <g>
+    <rect class="flowBox" x="64" y="610" width="188" height="50" rx="9"/>
+    <text class="flowText" x="158" y="632" text-anchor="middle">Pinned manifest</text>
+    <text class="flowSub" x="158" y="650" text-anchor="middle">revision / config / licence</text>
+    <path class="arrow" d="M252 635 H280"/>
+    <rect class="flowBox" x="284" y="610" width="150" height="50" rx="9"/>
+    <text class="flowText" x="359" y="632" text-anchor="middle">Size checks</text>
+    <text class="flowSub" x="359" y="650" text-anchor="middle">先 size 再 hash</text>
+    <path class="arrow" d="M434 635 H462"/>
+    <rect class="flowBox" x="466" y="610" width="236" height="50" rx="9"/>
+    <text class="flowText" x="584" y="632" text-anchor="middle">Header/index schema</text>
+    <text class="flowSub" x="584" y="650" text-anchor="middle">17 shards；transformer 825 keys</text>
+    <path class="arrow" d="M702 635 H730"/>
+    <rect class="flowBox" x="734" y="610" width="222" height="50" rx="9"/>
+    <text class="flowText" x="845" y="632" text-anchor="middle">Config ↔ weights</text>
+    <text class="flowSub" x="845" y="650" text-anchor="middle">shape 来自 config，加载前拒绝</text>
+    <path class="arrow" d="M956 635 H984"/>
+    <rect class="flowBox" x="988" y="610" width="200" height="50" rx="9"/>
+    <text class="flowText" x="1088" y="632" text-anchor="middle">Payload SHA-256</text>
+    <text class="flowSub" x="1088" y="650" text-anchor="middle">按需；metadata-only 跳过</text>
+    <path class="arrow" d="M1188 635 H1216"/>
+    <rect class="flowBox" x="1220" y="610" width="312" height="50" rx="9"/>
+    <text class="flowText" x="1376" y="632" text-anchor="middle">BF16 digest + fixture</text>
+    <text class="flowSub" x="1376" y="650" text-anchor="middle">transformer digest / fixture fingerprint</text>
+  </g>
+
+  <!-- Fixture table -->
+  <rect class="card" x="40" y="704" width="1520" height="244" rx="14"/>
+  <text class="h2" x="64" y="742">Phase A fixtures — 建议冻结值（prompt / seed 字面量待主人确认后锁定）</text>
+  <rect class="tableHead" x="64" y="758" width="1472" height="34" rx="6"/>
+  <text class="tableHeaderText" x="80" y="780">fixture</text>
+  <text class="tableHeaderText" x="240" y="780">checkpoint_id</text>
+  <text class="tableHeaderText" x="500" y="780">pixels H×W×F</text>
+  <text class="tableHeaderText" x="680" y="780">latent [C,F,H,W]</text>
+  <text class="tableHeaderText" x="880" y="780">tokens</text>
+  <text class="tableHeaderText" x="970" y="780">text</text>
+  <text class="tableHeaderText" x="1040" y="780">seeds (data/rollout)</text>
+  <text class="tableHeaderText" x="1220" y="780">sampler / note</text>
+
+  <text class="tableText" x="80" y="824"><tspan class="mono">wan13-short</tspan></text>
+  <text class="tableText" x="240" y="824"><tspan class="mono">wan2.1-t2v-1.3b</tspan></text>
+  <text class="tableText" x="500" y="824">480 × 832 × 21</text>
+  <text class="tableText" x="680" y="824">16 × 6 × 60 × 104</text>
+  <text class="tableText" x="880" y="824">9,360</text>
+  <text class="tableText" x="970" y="824">512</text>
+  <text class="tableText" x="1040" y="824">135201 / 135201</text>
+  <text class="tableText" x="1220" y="824">10 steps, shift 5, CFG 5（SDE 细项待确认）</text>
+
+  <text class="tableText" x="80" y="866"><tspan class="mono">wan13-long</tspan></text>
+  <text class="tableText" x="240" y="866"><tspan class="mono">wan2.1-t2v-1.3b</tspan></text>
+  <text class="tableText" x="500" y="866">480 × 832 × 81</text>
+  <text class="tableText" x="680" y="866">16 × 21 × 60 × 104</text>
+  <text class="tableText" x="880" y="866">32,760</text>
+  <text class="tableText" x="970" y="866">512</text>
+  <text class="tableText" x="1040" y="866">135202 / 135202</text>
+  <text class="tableText" x="1220" y="866">同上；H/W 互换需拒绝</text>
+
+  <text class="tableText" x="80" y="908"><tspan class="mono">wan5-recipe</tspan></text>
+  <text class="tableText" x="240" y="908"><tspan class="mono">wan2.2-ti2v-5b</tspan></text>
+  <text class="tableText" x="500" y="908">704 × 1280 × 9</text>
+  <text class="tableText" x="680" y="908">48 × 3 × 44 × 80</text>
+  <text class="tableText" x="880" y="908">2,640</text>
+  <text class="tableText" x="970" y="908">1,024</text>
+  <text class="tableText" x="1040" y="908">42 / 42</text>
+  <text class="tableText" x="1220" y="908" style="font-size:12px">10 steps, shift 5, CFG 5, dance_sde, noise 1.2, win 2/[0,5)</text>
+
+  <text class="small" x="80" y="936">prompts 字面量见设计文档 §4.6（proposed）；negative_prompt 固定为 " "；1.3B shift=5.0 覆盖 repo flow_shift=3.0；5B 8→9 frames（(9−1)%4=0）。</text>
+
+  <!-- Footer / budget -->
+  <rect class="card" x="40" y="968" width="1520" height="112" rx="14"/>
+  <text class="h2" x="64" y="1006">预算 / Budget &amp; status</text>
+  <text class="body" x="64" y="1028">源 transformer 权重 FP32：<tspan class="strong">25.7 GB</tspan>（1.3B 5.68 GB + 5B 20.00 GB） · BF16 tensor payload：<tspan class="strong">12.8 GB</tspan>（不存盘/不入库）</text>
+  <text class="body" x="64" y="1050">metadata-only 审计 <tspan class="strong">&lt; 1 MB</tspan> · 流式校验峰值磁盘 <tspan class="strong">≈ 5.0 GB</tspan>（最大单 shard，处理完即删） · 完整 repo ≈ 63.1 GB</text>
+  <text class="small" x="64" y="1070">Caveat：pins 暂定自 HF Hub API 经镜像读取，正式实现前须经官方 Hub/认可 snapshot 复核；完整下载需 25.7 GB 网络 / ~5 GB 临时盘。</text>
+  <rect class="badge" x="1378" y="1000" width="166" height="30" rx="15"/>
+  <text class="badgeText" x="1461" y="1020" text-anchor="middle">实现代码未改动</text>
+</svg>
