@@ -460,6 +460,20 @@ def test_validation_report_propagates_blocked_analytic():
     assert "analytic_verdict_blocked" in report2["blocking_reasons"]
 
 
+def test_generator_peak_estimate_fits_host_ram_budget():
+    for fmt in ("bf16", "mxfp8"):
+        cfg = fixture.fixture_config(format=fmt)
+        peak_gib = fixture.estimated_synthetic_peak_gib(cfg, fmt)
+        assert 0.0 < peak_gib < 8.0
+        # The 1.9 GB embed/lm_head FP32 source plus BF16 output dominates (~5.3 GiB).
+        assert peak_gib < 6.5
+        report = capacity.analyze_capacity("S3", format=fmt)
+        assert report["dimensions"]["host_ram"]["generator_peak_gib"] == 8.0
+        assert any("estimated synthetic tensor peak" in note for note in report["notes"])
+    tiny_cfg = fixture.fixture_config(format="bf16", tiny=True)
+    assert 0.0 < fixture.estimated_synthetic_peak_gib(tiny_cfg, "bf16") < 0.1
+
+
 def test_budget_cli_json_and_stability(capsys):
     assert capacity.main(["--scenario", "S3", "--format", "bf16", "--json"]) == 0
     out = json.loads(capsys.readouterr().out)

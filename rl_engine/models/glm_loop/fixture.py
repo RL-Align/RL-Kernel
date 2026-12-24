@@ -1189,25 +1189,44 @@ def slots_sha256(records: Sequence[SlotRecord]) -> str:
     return canonical_sha256(slot_rows(records))
 
 
+def _slot_int(value: Any, field: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise FixtureError(f"invalid {field} value in slot row: {value!r}")
+    return int(value)
+
+
 def rows_to_slot_records(rows: Sequence[Mapping[str, Any]]) -> tuple[SlotRecord, ...]:
     out: list[SlotRecord] = []
     for row in rows:
+        if not isinstance(row, Mapping):
+            raise FixtureError(f"slot row must be a mapping, got {type(row).__name__}")
         caches = row.get("caches")
-        if isinstance(caches, int):
+        if isinstance(caches, int) and not isinstance(caches, bool):
             caches = (caches,)
-        elif isinstance(caches, (list, tuple)):
+        elif isinstance(caches, (list, tuple)) and all(
+            isinstance(c, int) and not isinstance(c, bool) for c in caches
+        ):
             caches = tuple(int(c) for c in caches)
         else:
             raise FixtureError(f"invalid caches value in slot row: {caches!r}")
+        dense = row.get("dense")
+        if not isinstance(dense, bool):
+            raise FixtureError(f"invalid dense value in slot row: {dense!r}")
+        gate = row.get("gate")
+        if gate is not None and not isinstance(gate, str):
+            raise FixtureError(f"invalid gate value in slot row: {gate!r}")
+        for key in ("slot", "layer", "visit", "index_source"):
+            if key not in row:
+                raise FixtureError(f"slot row missing {key!r}")
         out.append(
             SlotRecord(
-                slot=int(row["slot"]),
-                layer=int(row["layer"]),
-                visit=int(row["visit"]),
+                slot=_slot_int(row["slot"], "slot"),
+                layer=_slot_int(row["layer"], "layer"),
+                visit=_slot_int(row["visit"], "visit"),
                 caches=caches,
-                index_source=int(row["index_source"]),
-                dense=bool(row["dense"]),
-                gate=row.get("gate"),
+                index_source=_slot_int(row["index_source"], "index_source"),
+                dense=dense,
+                gate=gate,
             )
         )
     return tuple(out)
@@ -1704,16 +1723,18 @@ def generate_logical_fp32(
         in_features = spec.shape[1]
         if in_features <= 0:
             raise FixtureError(f"invalid linear in_features for {name}")
-        x = x * (1.0 / math.sqrt(float(in_features)))
+        # In-place scaling avoids a second full-size FP32 allocation for the
+        # ~1.9 GB embed/lm_head tensors (peak host RAM budget <= 8 GiB).
+        x.mul_(1.0 / math.sqrt(float(in_features)))
     elif len(spec.shape) == 1:
         if name.endswith("e_score_correction_bias"):
-            x = x * 0.01
+            x.mul_(0.01)
         elif name.endswith(".bias") and "loop_region_gate" in name:
-            x = torch.zeros_like(x)
+            x.zero_()
         elif name.endswith("k_norm.bias"):
-            x = x * 0.1
+            x.mul_(0.1)
         elif name.endswith("norm.weight"):
-            x = 1.0 + 0.1 * x
+            x.mul_(0.1).add_(1.0)
         else:
             raise FixtureError(f"no deterministic init rule for 1D tensor {name}")
     else:
@@ -2170,6 +2191,9 @@ class _SourceSlicer:
             raise FixtureError("sliced source index requires a weight_map mapping")
         self.weight_map = weight_map
         self.source_files = sorted(set(weight_map.values()))
+        self.requested_files = sorted(
+            set(self.source_files) | {"config.json", "model.safetensors.index.json"}
+        )
         self._close_source = self.stack.close
         from rl_engine.integrations.common.original_checkpoint import (
             OriginalCheckpointSource,
@@ -2188,7 +2212,7 @@ class _SourceSlicer:
                     self.root,
                     source_release,
                     format=format,
-                    names=self.source_files,
+                    names=self.requested_files,
                     repo=source_repo,
                 )
             except Exception:
@@ -2214,6 +2238,7 @@ class _SourceSlicer:
             "format": format,
             "verified": bool(self.verification.get("verified", False)),
             "verified_files": list(self.verification.get("verified_files", [])),
+            "requested_files": list(self.requested_files),
             "layer_map": list(self.plan.layer_map),
             "expert_map": list(self.plan.expert_map),
             "source_slot_map": list(self.plan.source_slot_map),
@@ -2366,21 +2391,46 @@ class _SourceSlicer:
         return info
 
 
+_VERIFY_SUCCESS_STATUS = frozenset(
+    {"ok", "pass", "passed", "success", "succeeded", "verified", "valid", "true"}
+)
+_VERIFY_FAILURE_STATUS = frozenset(
+    {
+        "fail",
+        "failed",
+        "error",
+        "mismatch",
+        "missing",
+        "invalid",
+        "false",
+        "blocked",
+        "unverified",
+        "rejected",
+    }
+)
 _VERIFY_STATUS_KEYS = frozenset(
     {
         "verified",
         "ok",
         "valid",
         "success",
+        "status",
+        "state",
         "errors",
         "failures",
         "missing",
         "extra",
+        "error",
+        "reason",
+        "message",
         "files",
         "verified_files",
         "release",
         "revision",
         "repo",
+        "repository",
+        "source_repo",
+        "requested_files",
     }
 )
 
@@ -2390,6 +2440,12 @@ def _verify_status_reason(value: Mapping[str, Any]) -> str | None:
     for key in ("verified", "ok", "valid", "success"):
         if key in value and value[key] is not True:
             return f"{key}={value[key]!r}"
+    for key in ("status", "state"):
+        if key in value:
+            status = value[key]
+            normalized = status.strip().lower() if isinstance(status, str) else None
+            if normalized not in _VERIFY_SUCCESS_STATUS:
+                return f"{key}={status!r}"
     for key in ("errors", "failures", "missing", "extra", "error"):
         if key in value and value[key]:
             return f"{key}={value[key]!r}"
@@ -2400,6 +2456,8 @@ def _verify_status_reason(value: Mapping[str, Any]) -> str | None:
             "ok",
             "valid",
             "success",
+            "status",
+            "state",
             "errors",
             "failures",
             "files",
@@ -2417,14 +2475,7 @@ def _verify_status_reason(value: Mapping[str, Any]) -> str | None:
             reason = _verify_status_reason(status) or _verify_entry_reason(status)
             if reason:
                 failed.append(f"{name}: {reason}")
-        elif isinstance(status, str) and status.lower() in {
-            "fail",
-            "failed",
-            "error",
-            "mismatch",
-            "missing",
-            "invalid",
-        }:
+        elif isinstance(status, str) and status.lower() in _VERIFY_FAILURE_STATUS:
             failed.append(f"{name}: {status}")
     if failed:
         return "failed entries: " + ", ".join(failed[:5])
@@ -2527,12 +2578,37 @@ def _verify_source_files(
         )
     except Exception as exc:
         raise FixtureError(f"row01 verify_files failed for {source_root}: {exc}") from exc
-    revision = None
+    result_map = result if isinstance(result, Mapping) else {}
+
+    def _result_str(*keys: str) -> str | None:
+        for key in keys:
+            value = result_map.get(key)
+            if isinstance(value, str) and value:
+                return value
+        return None
+
     releases = getattr(_ckpt_id, "RELEASES", None)
+    release_entry = None
     if isinstance(releases, Mapping):
         entry = releases.get(release)
         if isinstance(entry, Mapping):
-            revision = entry.get("revision") or entry.get("commit")
+            release_entry = entry
+    revision = _result_str("revision", "revision_id", "commit")
+    if revision is None and isinstance(release_entry, Mapping):
+        for key in ("revision", "revision_id", "commit"):
+            value = release_entry.get(key)
+            if isinstance(value, str) and value:
+                revision = value
+                break
+    repo_value = _result_str("repo", "repository", "source_repo") or repo
+    if not isinstance(repo_value, str) or not repo_value:
+        if isinstance(release_entry, Mapping):
+            for key in ("repo", "repository", "model_id", "repo_id"):
+                value = release_entry.get(key)
+                if isinstance(value, str) and value:
+                    repo_value = value
+                    break
+    release_value = _result_str("release") or release
     verified_files, failure = _interpret_verify_files_result(result, names)
     if failure is not None:
         raise FixtureError(
@@ -2540,9 +2616,28 @@ def _verify_source_files(
         )
     if not verified_files:
         raise FixtureError(f"row01 verify_files reported no verified files for {source_root}")
+    requested = [str(name) for name in names]
+    verified_set = set(verified_files)
+    missing = [name for name in requested if name not in verified_set]
+    if missing:
+        raise FixtureError(
+            f"row01 verify_files did not cover all requested source files for "
+            f"{source_root}: missing={missing[:5]}"
+        )
+    if not isinstance(repo_value, str) or not repo_value:
+        raise FixtureError(
+            "row01 verify_files did not provide a source repo; pass --source-repo or "
+            "return repo from verify_files"
+        )
+    if not isinstance(revision, str) or not revision:
+        raise FixtureError(
+            f"row01 verify_files did not provide a source revision for release {release_value!r}"
+        )
+    if not isinstance(release_value, str) or not release_value:
+        raise FixtureError("row01 verify_files did not provide a source release")
     return {
-        "repo": repo,
-        "release": release,
+        "repo": repo_value,
+        "release": release_value,
         "revision": revision,
         "verified": True,
         "verified_files": verified_files,
@@ -2563,6 +2658,63 @@ def _flush_shard(
     size = tmp.stat().st_size
     digest = _sha256_file(tmp)
     return tmp, size, digest
+
+
+def _unit_output_bytes(name: str, schema: Mapping[str, TensorSpec]) -> int:
+    spec = schema[name]
+    total = _numel(spec.shape) * _dtype_itemsize(spec.dtype)
+    if spec.scale_name is not None:
+        scale_spec = schema[spec.scale_name]
+        total += _numel(scale_spec.shape) * _dtype_itemsize(scale_spec.dtype)
+    return total
+
+
+def estimated_synthetic_peak_bytes(
+    config: Mapping[str, Any],
+    format: str,
+    *,
+    shard_target_bytes: int = DEFAULT_SHARD_TARGET_BYTES,
+) -> int:
+    """Conservative tensor-level peak bytes for synthetic streaming generation.
+
+    Models the pre-generation shard flush plus one unit's transient FP32 source,
+    MX quantization intermediates, and output tensors. It excludes Python/torch
+    process and allocator overhead; the capacity budget reserves 8 GiB total.
+    """
+    schema = tensor_schema(config, format)
+    units = sorted(name for name in schema if not schema[name].is_scale)
+    current = 0
+    peak = 0
+    for name in units:
+        spec = schema[name]
+        out_bytes = _unit_output_bytes(name, schema)
+        if current and current + out_bytes > shard_target_bytes:
+            current = 0
+        n_elems = _numel(spec.shape)
+        fp32_bytes = n_elems * 4
+        if format == "mxfp8" and spec.is_qweight:
+            scale_bytes = _numel(schema[spec.scale_name].shape)
+            # x(fp32) + scaled(fp32) + clamped(fp32) + e4m3 codes + scales.
+            provider_peak = fp32_bytes * 3 + n_elems + scale_bytes
+        else:
+            # fp32 source + bf16 output tensor.
+            provider_peak = fp32_bytes + out_bytes
+        peak = max(peak, current + provider_peak)
+        current += out_bytes
+        if current >= shard_target_bytes:
+            current = 0
+    return peak
+
+
+def estimated_synthetic_peak_gib(
+    config: Mapping[str, Any],
+    format: str,
+    *,
+    shard_target_bytes: int = DEFAULT_SHARD_TARGET_BYTES,
+) -> float:
+    return estimated_synthetic_peak_bytes(
+        config, format, shard_target_bytes=shard_target_bytes
+    ) / float(1024**3)
 
 
 def _write_sharded_fixture(
@@ -2599,6 +2751,12 @@ def _write_sharded_fixture(
         current_bytes = 0
 
     for name in units:
+        # Flush the current shard *before* generating the next unit when the
+        # predicted output would cross the target; otherwise a previous ~1.8 GiB
+        # BF16 tensor would be pinned while the next FP32 source is generated.
+        predicted_bytes = _unit_output_bytes(name, schema)
+        if current and current_bytes + predicted_bytes > shard_target_bytes:
+            flush()
         pairs = provider(name)
         # Drop any scale entries already yielded via their weight unit.
         filtered: list[tuple[str, torch.Tensor]] = []
@@ -2925,10 +3083,10 @@ def _load_manifest_checked(
     manifest_path = root / "fixture_manifest.json"
     if not manifest_path.is_file():
         raise FixtureError(f"missing fixture_manifest.json in {root}")
-    data = _load_json_unique(manifest_path)
-    if not isinstance(data, Mapping):
+    raw = _load_json_unique(manifest_path)
+    if not isinstance(raw, Mapping):
         raise FixtureError("fixture_manifest.json must contain a JSON object")
-    data = dict(data)
+    data = dict(raw)
     required = (
         "schema_version",
         "generator_version",
@@ -2940,6 +3098,7 @@ def _load_manifest_checked(
         "seed_policy",
         "config_sha256",
         "schema_sha256",
+        "layout",
         "source_layout",
         "source_experts",
         "num_layers",
@@ -2961,48 +3120,115 @@ def _load_manifest_checked(
     for key in required:
         if key not in data:
             raise FixtureError(f"fixture_manifest.json missing required key {key!r}")
-    if data["schema_version"] != SCHEMA_VERSION:
+
+    def _m_str(key: str) -> str:
+        value = data[key]
+        if not isinstance(value, str):
+            raise FixtureError(f"manifest {key} must be a string")
+        return value
+
+    def _m_int(key: str) -> int:
+        value = data[key]
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise FixtureError(f"manifest {key} must be an integer")
+        return int(value)
+
+    def _m_int_list(key: str) -> list[int]:
+        value = data[key]
+        if not isinstance(value, (list, tuple)) or any(
+            isinstance(item, bool) or not isinstance(item, int) for item in value
+        ):
+            raise FixtureError(f"manifest {key} must be a list of integers")
+        return [int(item) for item in value]
+
+    def _m_str_list(key: str) -> list[str]:
+        value = data[key]
+        if not isinstance(value, (list, tuple)) or any(not isinstance(item, str) for item in value):
+            raise FixtureError(f"manifest {key} must be a list of strings")
+        return [str(item) for item in value]
+
+    schema_version = _m_str("schema_version")
+    generator_version = _m_str("generator_version")
+    fixture_id_value = _m_str("fixture_id")
+    format_value = _m_str("format")
+    provenance = _m_str("provenance")
+    seed_policy = _m_str("seed_policy")
+    config_sha = _m_str("config_sha256")
+    schema_sha = _m_str("schema_sha256")
+    slots_sha = _m_str("slots_sha256")
+    source_experts = _m_int("source_experts")
+    num_layers_value = _m_int("num_layers")
+    num_slots_value = _m_int("num_slots")
+    n_routed_experts = _m_int("n_routed_experts")
+    params_value = _m_int("params")
+    payload_bytes_value = _m_int("payload_bytes")
+    layout_values = _m_int_list("layout")
+    source_layout_values = _m_int_list("source_layout")
+    indexer_types_values = _m_str_list("indexer_types")
+    mlp_types_values = _m_str_list("mlp_layer_types")
+    layer_map_values = _m_int_list("layer_map")
+    expert_map_values = _m_int_list("expert_map")
+    source_slot_map_values = _m_int_list("source_slot_map")
+    if not isinstance(data["slots"], (list, tuple)):
+        raise FixtureError("manifest slots must be a list")
+    if not isinstance(data["tensor_counts"], Mapping):
+        raise FixtureError("manifest tensor_counts must be a mapping")
+    if not isinstance(data["gate_name_map"], Mapping):
+        raise FixtureError("manifest gate_name_map must be a mapping")
+    if not isinstance(data["format_spec"], Mapping):
+        raise FixtureError("manifest format_spec must be a mapping")
+    if not isinstance(data["synthetic"], bool):
+        raise FixtureError("manifest synthetic flag must be a boolean")
+
+    if schema_version != SCHEMA_VERSION:
         raise FixtureError(
-            f"unsupported fixture schema_version {data['schema_version']!r}; "
-            f"expected {SCHEMA_VERSION!r}"
+            f"unsupported fixture schema_version {schema_version!r}; expected {SCHEMA_VERSION!r}"
         )
-    if data["generator_version"] != GENERATOR_VERSION:
+    if generator_version != GENERATOR_VERSION:
         raise FixtureError(
-            f"unexpected generator_version {data['generator_version']!r}; "
-            f"expected {GENERATOR_VERSION!r}"
+            f"unexpected generator_version {generator_version!r}; expected {GENERATOR_VERSION!r}"
         )
-    if data["format"] != format:
-        raise FixtureError(f"manifest format {data['format']!r} != config format {format!r}")
-    if data["provenance"] not in ("synthetic", "sliced"):
-        raise FixtureError(f"invalid manifest provenance {data['provenance']!r}")
-    if bool(data["synthetic"]) != (data["provenance"] == "synthetic"):
+    if format_value != format:
+        raise FixtureError(f"manifest format {format_value!r} != config format {format!r}")
+    if provenance not in ("synthetic", "sliced"):
+        raise FixtureError(f"invalid manifest provenance {provenance!r}")
+    if data["synthetic"] != (provenance == "synthetic"):
         raise FixtureError("manifest synthetic flag disagrees with provenance")
-    if data["provenance"] == "synthetic":
+    expected_seed_policy = SEED_POLICY if provenance == "synthetic" else "not_applicable_sliced"
+    if seed_policy != expected_seed_policy:
+        raise FixtureError("manifest seed_policy does not match provenance")
+    if provenance == "synthetic":
         if not isinstance(data["seed"], int) or isinstance(data["seed"], bool):
             raise FixtureError("synthetic manifest seed must be an integer")
-    elif data["seed"] is not None:
-        raise FixtureError("sliced manifest seed must be null")
-    if list(data["source_layout"]) != list(SOURCE_LAYOUT):
+        if "source" in data:
+            raise FixtureError("synthetic manifest must not contain a source block")
+    else:
+        if data["seed"] is not None:
+            raise FixtureError("sliced manifest seed must be null")
+        _validate_sliced_source_block(data, schema, format, root, None)
+    if layout_values != list(_slot_layout(config)):
+        raise FixtureError("manifest layout does not match config loop layout")
+    if source_layout_values != list(SOURCE_LAYOUT):
         raise FixtureError("manifest source_layout does not match frozen full layout")
-    if int(data["source_experts"]) != DEFAULT_SOURCE_EXPERTS:
+    if source_experts != DEFAULT_SOURCE_EXPERTS:
         raise FixtureError("manifest source_experts does not match frozen 256 experts")
-    if int(data["num_layers"]) != int(text_config(config)["num_hidden_layers"]):
+    if num_layers_value != int(text_config(config)["num_hidden_layers"]):
         raise FixtureError("manifest num_layers does not match config")
-    if int(data["num_slots"]) != num_slots(config):
+    if num_slots_value != num_slots(config):
         raise FixtureError("manifest num_slots does not match config")
-    if int(data["n_routed_experts"]) != int(text_config(config)["n_routed_experts"]):
+    if n_routed_experts != int(text_config(config)["n_routed_experts"]):
         raise FixtureError("manifest n_routed_experts does not match config")
-    if list(data["indexer_types"]) != list(text_config(config)["indexer_types"]):
+    if indexer_types_values != list(text_config(config)["indexer_types"]):
         raise FixtureError("manifest indexer_types does not match config")
-    if list(data["mlp_layer_types"]) != list(text_config(config)["mlp_layer_types"]):
+    if mlp_types_values != list(text_config(config)["mlp_layer_types"]):
         raise FixtureError("manifest mlp_layer_types does not match config")
-    if data["config_sha256"] != canonical_sha256(config):
+    if config_sha != canonical_sha256(config):
         raise FixtureError("manifest config_sha256 does not match config.json")
-    if data["schema_sha256"] != schema_sha256(config, format):
+    if schema_sha != schema_sha256(config, format):
         raise FixtureError("manifest schema_sha256 does not match tensor schema")
-    if data["fixture_id"] != fixture_id(config):
+    if fixture_id_value != fixture_id(config):
         raise FixtureError(
-            f"manifest fixture_id {data['fixture_id']!r} != expected {fixture_id(config)!r}"
+            f"manifest fixture_id {fixture_id_value!r} != expected {fixture_id(config)!r}"
         )
     stats = schema_stats(config, format)
     expected_counts = {
@@ -3016,18 +3242,18 @@ def _load_manifest_checked(
         raise FixtureError(
             f"manifest tensor_counts {data['tensor_counts']} != expected {expected_counts}"
         )
-    if int(data["params"]) != stats.params:
-        raise FixtureError(f"manifest params {data['params']} != expected {stats.params}")
-    if int(data["payload_bytes"]) != stats.payload_bytes:
+    if params_value != stats.params:
+        raise FixtureError(f"manifest params {params_value} != expected {stats.params}")
+    if payload_bytes_value != stats.payload_bytes:
         raise FixtureError(
-            f"manifest payload_bytes {data['payload_bytes']} != expected {stats.payload_bytes}"
+            f"manifest payload_bytes {payload_bytes_value} != expected {stats.payload_bytes}"
         )
     expected_plan = remap_plan(config)
-    if list(data["layer_map"]) != list(expected_plan.layer_map):
+    if layer_map_values != list(expected_plan.layer_map):
         raise FixtureError("manifest layer_map does not match deterministic remap")
-    if list(data["expert_map"]) != list(expected_plan.expert_map):
+    if expert_map_values != list(expected_plan.expert_map):
         raise FixtureError("manifest expert_map does not match deterministic remap")
-    if list(data["source_slot_map"]) != list(expected_plan.source_slot_map):
+    if source_slot_map_values != list(expected_plan.source_slot_map):
         raise FixtureError("manifest source_slot_map does not match deterministic remap")
     records = reference_slot_records(config)
     try:
@@ -3037,7 +3263,7 @@ def _load_manifest_checked(
     validate_slot_records(manifest_records, config)
     if list(manifest_records) != list(records):
         raise FixtureError("manifest slot rows do not match reference slot records")
-    if data.get("slots_sha256") != slots_sha256(records):
+    if slots_sha != slots_sha256(records):
         raise FixtureError("manifest slots_sha256 does not match reference slots")
     if data["gate_name_map"] != expected_gate_name_map(config):
         raise FixtureError("manifest gate_name_map does not match config gate aliases")
@@ -3199,11 +3425,25 @@ def _validate_sliced_source_block(
     source = manifest.get("source")
     if not isinstance(source, Mapping):
         raise FixtureError("sliced fixture manifest requires a source block")
-    if not source.get("verified", False):
+    if source.get("verified") is not True:
         raise FixtureError("sliced fixture requires source.verified=true from row 01 verify_files")
-    for key in ("layer_map", "expert_map", "source_slot_map", "verified_files", "format"):
+    for key in (
+        "repo",
+        "release",
+        "revision",
+        "layer_map",
+        "expert_map",
+        "source_slot_map",
+        "verified_files",
+        "requested_files",
+        "format",
+    ):
         if key not in source:
             raise FixtureError(f"sliced source metadata missing {key!r}")
+    for key in ("repo", "release", "revision"):
+        value = source[key]
+        if not isinstance(value, str) or not value:
+            raise FixtureError(f"sliced source {key} must be a non-empty string")
     verified_files = source["verified_files"]
     if (
         not isinstance(verified_files, list)
@@ -3211,6 +3451,19 @@ def _validate_sliced_source_block(
         or any(not isinstance(item, str) or not item for item in verified_files)
     ):
         raise FixtureError("sliced source verified_files must be a non-empty list of names")
+    requested_files = source["requested_files"]
+    if (
+        not isinstance(requested_files, list)
+        or not requested_files
+        or any(not isinstance(item, str) or not item for item in requested_files)
+    ):
+        raise FixtureError("sliced source requested_files must be a non-empty list of names")
+    missing_verified = [name for name in requested_files if name not in set(verified_files)]
+    if missing_verified:
+        raise FixtureError(
+            "sliced source verified_files does not cover requested_files: "
+            f"missing={missing_verified[:5]}"
+        )
     if source["format"] != format:
         raise FixtureError(
             f"sliced source format {source['format']!r} != fixture format {format!r}"

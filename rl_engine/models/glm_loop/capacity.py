@@ -605,11 +605,15 @@ def analyze_capacity(
         scenario_out["seq_len"] = scenario_in["seq_len"]
 
     missing_inputs = list(missing_measurements) + list(blocking)
+    est_peak_gib = fixture.estimated_synthetic_peak_gib(cfg, format)
     notes = [
         "analytic values; not H20 measurements",
         "HBM components are rounded to 6 decimal GiB so component sums match exactly; "
         "design tables display 2-3 decimals",
         "storage.total_payload_gb includes metadata_gb (bf16 + mxfp8 + metadata)",
+        f"host_ram: shard<=2GiB streaming with in-place FP32 scaling and pre-generation "
+        f"flush; estimated synthetic tensor peak {est_peak_gib:.3f} GiB before "
+        f"process/allocator overhead (budget {GENERATOR_PEAK_GIB} GiB)",
         "routing replay counts int32 expert IDs only (weights excluded; "
         "row 24/25 replay schema may extend)",
         "topk_slots is the conservative all-slot convention; producer_slots="
