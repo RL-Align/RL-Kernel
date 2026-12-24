@@ -35,7 +35,7 @@ _REPO_ROOT = str(Path(__file__).resolve().parents[1])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from rl_engine.distributed.algorithms.expert_parallel import (
+from rl_engine.distributed.algorithms.expert_parallel import (  # noqa: E402
     DefaultFixedSlotCombineAdapter,
     DefaultTokenDispatchAdapter,
     EPTopology,
@@ -187,11 +187,20 @@ def _verify_arrival_order_invariance(world_size: int, num_experts: int, hidden_d
             for reverse_slots in (False, True):
                 fabric = SimulatedEPFabric(world_size, arrival_order=order)
 
-                def _run_rank(r: int) -> torch.Tensor:
+                def _run_rank(
+                    r: int,
+                    *,
+                    _fabric: SimulatedEPFabric = fabric,
+                    _per_rank: list[
+                        tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+                    ] = per_rank,
+                    _reverse_slots: bool = reverse_slots,
+                    _dtype: torch.dtype = dtype,
+                ) -> torch.Tensor:
                     topo = EPTopology.contiguous(num_experts, world_size, r)
-                    transport = fabric.transport_for_rank(r)
-                    h, ids, w, m = per_rank[r]
-                    if reverse_slots:
+                    transport = _fabric.transport_for_rank(r)
+                    h, ids, w, m = _per_rank[r]
+                    if _reverse_slots:
                         ids = torch.flip(ids, dims=[1])
                         w = torch.flip(w, dims=[1])
                         m = torch.flip(m, dims=[1])
@@ -201,7 +210,7 @@ def _verify_arrival_order_invariance(world_size: int, num_experts: int, hidden_d
                         topk_weights=w,
                         valid_mask=m,
                         hidden_dim=hidden_dim,
-                        dtype=dtype,
+                        dtype=_dtype,
                         transport=transport,
                     )
                     plan.verify_invariants()

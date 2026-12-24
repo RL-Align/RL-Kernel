@@ -513,7 +513,7 @@ class TorchDistributedEPTransport:
         )
         src_off = 0
         pad_off = 0
-        for c, pc in zip(send_list, padded_send_counts):
+        for c, pc in zip(send_list, padded_send_counts, strict=True):
             if c > 0:
                 padded_send[pad_off : pad_off + c].copy_(send_contig[src_off : src_off + c])
             src_off += c
@@ -542,7 +542,7 @@ class TorchDistributedEPTransport:
         )
         dst_off = 0
         pad_off = 0
-        for c, pc in zip(recv_list, padded_recv_counts):
+        for c, pc in zip(recv_list, padded_recv_counts, strict=True):
             if c > 0:
                 recv_buf[dst_off : dst_off + c].copy_(padded_recv[pad_off : pad_off + c])
             dst_off += c

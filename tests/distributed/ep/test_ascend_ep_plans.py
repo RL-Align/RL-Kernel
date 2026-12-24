@@ -483,11 +483,17 @@ def test_arrival_order_slot_order_and_placement_bitwise_equality(dtype: torch.dt
             for reverse_slots in (False, True):
                 fabric = SimulatedEPFabric(world_size, arrival_order=order)
 
-                def _run_rank(r: int) -> torch.Tensor:
-                    topo = EPTopology.from_mapping(placement, world_size, r)
-                    transport = fabric.transport_for_rank(r)
+                def _run_rank(
+                    r: int,
+                    *,
+                    _placement: tuple[int, ...] = placement,
+                    _fabric: SimulatedEPFabric = fabric,
+                    _reverse_slots: bool = reverse_slots,
+                ) -> torch.Tensor:
+                    topo = EPTopology.from_mapping(_placement, world_size, r)
+                    transport = _fabric.transport_for_rank(r)
                     h, ids, w, m = per_rank[r]
-                    if reverse_slots:
+                    if _reverse_slots:
                         ids = torch.flip(ids, dims=[1])
                         w = torch.flip(w, dims=[1])
                         m = torch.flip(m, dims=[1])
@@ -1356,9 +1362,14 @@ def _gloo_owner_and_fault_audit_worker(rank: int, port: int) -> None:
             )
             dp = dispatch(pl, x, tr)
 
-            def _compute(eid: int, h_slice: torch.Tensor) -> torch.Tensor:
+            def _compute(
+                eid: int,
+                h_slice: torch.Tensor,
+                *,
+                _seen: list[tuple[int, int, int, int]] = seen,
+            ) -> torch.Tensor:
                 for val in h_slice[:, 0].tolist():
-                    seen.append((int(val) // 10 - 1, int(val) % 10, eid, dist.get_rank()))
+                    _seen.append((int(val) // 10 - 1, int(val) % 10, eid, dist.get_rank()))
                 return h_slice * 10.0 + eid
 
             z = apply_local_experts(dp, _compute)
