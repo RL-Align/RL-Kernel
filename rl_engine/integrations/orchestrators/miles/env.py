@@ -33,6 +33,12 @@ TITAN_MODEL_NAME = "rlk_muse_glimmer"  # plan item 3: a name distinct from torch
 
 # Trainer dX without a gen-2 backward: cuBLASLt without split-K (plan item 28)
 CUBLAS_ENV = {"CUBLASLT_WORKSPACE_SIZE": "1", "CUBLAS_WORKSPACE_CONFIG": ":16:8"}
+# torch 2.15's default "nccl" is nccl2 (torchcomms engine), which binds a device to the trainer's default group
+# at creation; Miles' copied init_process_group (distributed_utils.py:113-160, empty rank list) is then built by
+# splitting that world-1 group and comes back as NON_GROUP_MEMBER, so the disaggregated broadcast weight sync
+# gets a None work handle (broadcast.py:192). SGLang already pins stock NCCL (sglang/srt/utils/common.py:74);
+# the trainer side must match it (measured: rung 4 try 2, 12-24 18:33Z).
+NCCL_ENV = {"TORCH_DIST_USE_NCCL2": "0"}
 
 SGLANG_MODES = ("strict", "passthrough")
 GATE_MODES = ("enforce", "observe")
@@ -58,7 +64,7 @@ KNOWN = frozenset(
     }
 )
 # Forwarded into Ray's runtime_env besides every RL_KERNEL_* name (hook H3)
-FORWARDED_EXACT = (SGLANG_PACKAGE_ENV, CANONICAL_TP, *CUBLAS_ENV)
+FORWARDED_EXACT = (SGLANG_PACKAGE_ENV, CANONICAL_TP, *CUBLAS_ENV, *NCCL_ENV)
 
 
 class StrictEnvError(RuntimeError):
@@ -152,6 +158,7 @@ def gated_env(
         READBACK_DIR: str(readback_dir),
         GATE_MODE: "observe" if (observe or control) else "enforce",
         **CUBLAS_ENV,
+        **NCCL_ENV,
         SGLANG_PACKAGE_ENV: SGLANG_PACKAGE,
     }
     if gen2:

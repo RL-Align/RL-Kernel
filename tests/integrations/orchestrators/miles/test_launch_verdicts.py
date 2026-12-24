@@ -126,6 +126,7 @@ def test_gated_env_sets_gen2_both_sides_and_controls():
     e = menv.gated_env(gate_dir="/g", readback_dir="/r", base={})
     assert e["RL_KERNEL_MUSE_OVERLAY"] == "1" and e["RL_KERNEL_MUSE_GEN2"] == "1"
     assert e["CUBLASLT_WORKSPACE_SIZE"] == "1" and e["CUBLAS_WORKSPACE_CONFIG"] == ":16:8"
+    assert e["TORCH_DIST_USE_NCCL2"] == "0"  # stock NCCL on the trainer, as SGLang pins it
     assert menv.gated_env(gate_dir="/g", readback_dir="/r", control="nc-a", base={})["RL_KERNEL_MUSE_SKIP_ADAPTER_SYNC"] == "1"
     assert menv.gated_env(gate_dir="/g", readback_dir="/r", control="nc-b", base={})["RL_KERNEL_MUSE_SGLANG_MODE"] == "passthrough"
     c = menv.gated_env(gate_dir="/g", readback_dir="/r", control="nc-c", selftest=4, base={})

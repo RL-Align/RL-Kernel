@@ -133,6 +133,7 @@ def plan(ns: argparse.Namespace) -> dict[str, Any]:
         )
         if ns.passthrough:
             env[menv.SGLANG_MODE] = "passthrough"
+    env.update(menv.NCCL_ENV)  # every arm: the broadcast weight-sync group needs stock NCCL on the trainer too
     env["MILES_CI_GATE_RECORD_DIR"] = str(out / "ci")
     env["M2_REWARD_TOKENIZER"] = "@staged"
     env["PYTHONPATH"] = os.pathsep.join(([str(BOOTSTRAP)] if not native else []) + [str(REPO), reward_dir])
