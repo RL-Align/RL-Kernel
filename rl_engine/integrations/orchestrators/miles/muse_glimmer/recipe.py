@@ -55,6 +55,7 @@ DEFAULTS: dict[str, Any] = {
     "apply_chat_template": True,
     "seed": 1234,
     "titan_model_flavor": "cut",
+    "dump_details": True,  # --dump-details <out>/dump: the offline recount (miles_run_report.py)
     "extra_args": [],
 }
 
@@ -190,6 +191,8 @@ def miles_argv(
     ]
     if strict:
         argv += ["--get-mismatch-metrics", "--custom-tis-function-path", hn.GATE_PATH]
+    if cfg["dump_details"]:
+        argv += ["--dump-details", os.path.join(out, "dump")]
     if cfg["topology"] == "disagg":
         argv += [
             "--rollout-num-gpus", str(cfg["rollout_gpus"]),
