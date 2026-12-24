@@ -6,7 +6,9 @@ first-order autograd.
 Contract ``rlkernel.museglimmer.gated_attention.v1`` in
 ``docs/contracts/global-gated-attention.md``. The CUDA and Triton backends implement the same
 arithmetic and are selected explicitly; there is no automatic fallback between them or to a
-native path, and every unsupported request raises.
+native path, and every unsupported request raises. ``backend="reference"`` (never automatic)
+selects the layout-invariant CPU-capable reference in
+``rl_engine.reference.attention.blocked_gated_attention``; it does not reproduce kernel bits.
 """
 
 from __future__ import annotations
@@ -41,6 +43,7 @@ SPLIT_BLOCK_M = SCHEDULES["fwd_split"]["BLOCK_M"]
 # 16K partials per launch bound split scratch to 260 MiB on this model.
 _MAX_SPLIT_PARTIALS = 16384
 _BACKENDS = ("cuda", "triton")
+REFERENCE = "reference"
 
 
 class GatedAttentionForward(NamedTuple):
@@ -331,6 +334,17 @@ def paged_attention_step(
     Use a fresh scope after any change to lengths, page assignments or cache capacity.
     The snapshot owns no KV data. The caller must keep the mapped pages live.
     """
+    if backend == REFERENCE:
+        if not isinstance(num_pages, int) or not 0 <= num_pages <= 2**31 - 1:
+            raise ValueError("invalid num_pages")
+        ref = _reference().ReferencePagedStep(
+            cu_seqlens_q, block_table, seq_lens, max_seqlen_q, num_pages, kv_origin
+        )
+        try:
+            yield ref
+        finally:
+            ref.close()
+        return
     _check_backend(backend)
     if not isinstance(num_pages, int) or not 0 <= num_pages <= 2**31 - 1:
         raise ValueError("invalid num_pages")
@@ -521,6 +535,12 @@ def _check_backend(backend: str) -> None:
         raise ValueError("backend must be 'cuda' or 'triton'")
 
 
+def _reference():
+    from rl_engine.reference.attention import blocked_gated_attention
+
+    return blocked_gated_attention
+
+
 def global_gated_attention_forward(
     q: Tensor,
     k: Tensor,
@@ -608,6 +628,22 @@ def global_gated_attention_paged(
     Supply raw metadata or an active handle from :func:`paged_attention_step`.
     """
 
+    if backend == REFERENCE:
+        _check_strict_request(window, softcap, scale, rope, layer_kind)
+        _check_inference(q, gate, k_cache, v_cache)
+        return _reference().paged_forward(
+            q,
+            gate,
+            k_cache,
+            v_cache,
+            local=False,
+            metadata=metadata,
+            layout=layout,
+            cu_seqlens_q=cu_seqlens_q,
+            block_table=block_table,
+            seq_lens=seq_lens,
+            max_seqlen_q=max_seqlen_q,
+        )
     _check_backend(backend)
     _check_strict_request(window, softcap, scale, rope, layer_kind)
     _check_inference(q, gate, k_cache, v_cache)
@@ -706,6 +742,9 @@ def write_kv_cache(
 ) -> None:
     """Copy ``[T, local KV heads, 128]`` rows to cache slots. Skip negative slots."""
 
+    if backend == REFERENCE:
+        _check_inference(k, v, k_cache, v_cache)
+        return _reference().write_kv_cache(k, v, k_cache, v_cache, slot_mapping, layout=layout)
     _check_backend(backend)
     _, hk = _heads(layout)
     total = k.shape[0]
@@ -913,9 +952,15 @@ def global_gated_attention(
     """Differentiable training forward ``y = B(B(attention) * sigmoid(gate))``.
 
     Saves ``q, k, v, gate``, the BF16 attention output and FP32 ``lse2``; the backward is the
-    deterministic contract backward (section 5) of the selected backend.
+    deterministic contract backward (section 5) of the selected backend. The reference backend
+    differentiates its PyTorch forward instead.
     """
 
+    if backend == REFERENCE:
+        _check_strict_request(window, softcap, scale, rope, layer_kind)
+        return _reference().packed_forward(
+            q, k, v, gate, cu_seqlens, max_seqlen, local=False, layout=layout
+        )
     _check_packed_tp(
         q,
         k,

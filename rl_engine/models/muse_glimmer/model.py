@@ -1,0 +1,718 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+"""L1 strict Muse Glimmer text model: the numeric core every engine adapter calls.
+
+One functional :func:`decoder_layer` over raw HF-named weights; :func:`forward_train`
+(autograd, optional recompute) and :func:`forward_paged` (prefill, chunked prefill, decode
+over paged KV) are loops over it, so training and rollout run the same operator sequence::
+
+    embed -> weightless norm -> input_layernorm(0)
+    per layer: q/k/v/gate [G] -> F2 qk-norm, q scale, RoPE (sliding) -> F3 local window /
+               F4 global NoPE gated attention -> o [G] -> F1 post-attn + residual + pre-ff
+               -> gate/up [G] -> F5 SwiGLU -> down [G]
+               -> F1 post-ff + residual + input_layernorm(i + 1)   (last layer: post-ff + add)
+    final norm -> MuseHead (selected log-probability / sampling logits)
+
+Every operator is reached through ``rl_engine.ops`` with an explicit backend (``"cuda"``,
+``"triton"`` or the CPU-capable ``"reference"``); nothing falls back. Because each strict
+operator is batch- and layout-invariant, a token's bytes do not depend on whether it was
+computed in a training pack, a prefill, a chunked prefill or a decode step.
+
+The configuration comes from the HF ``text_config`` and a registered variant; only the
+kernel envelope (head width 128, eps, q scale, RoPE theta, window, softcap) is held to the
+pins, so toy and layer-cut weights run the same code. Arithmetic is TP1; :class:`TPContext`
+is the seam for the TP canonical-tree work, which raises until it lands.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal, NamedTuple, cast
+
+import torch
+from torch import Tensor
+from torch.utils.checkpoint import checkpoint
+
+from rl_engine.contracts.operators.gated_attention import HEAD_DIM, MAX_CONTEXT
+from rl_engine.models.muse_glimmer.loader import (
+    LAYER_CUT,
+    WeightSource,
+    layer_cut_note,
+    open_weight_source,
+)
+from rl_engine.models.muse_glimmer.paged import MuseLayerKV, MuseStepKV, MuseStepLayout
+from rl_engine.models.muse_glimmer.weight_sync import (
+    muse_glimmer_shard_specs,
+    reject_fused_projections,
+)
+from rl_engine.models.muse_glimmer.workload import (
+    FULL_ATTENTION,
+    OFFICIAL_FINGERPRINT,
+    SLIDING_ATTENTION,
+    MuseGlimmerVariant,
+    MuseGlimmerWorkloadError,
+    expected_layer_types,
+    get_variant,
+    text_weight_schema,
+)
+from rl_engine.ops.activation.swiglu import swiglu
+from rl_engine.ops.attention.gated_attention import (
+    global_gated_attention,
+    global_gated_attention_paged,
+    write_kv_cache,
+)
+from rl_engine.ops.attention.local_gated_attention import (
+    local_gated_attention,
+    local_gated_attention_paged,
+)
+from rl_engine.ops.gemm.det_gemm import fixed_leaf_linear
+from rl_engine.ops.norm.fused_add_norm import (
+    centered_norm,
+    final_norm,
+    fused_add_norm,
+    post_norm_residual,
+    weightless_norm,
+)
+from rl_engine.ops.rope.qknorm_scaled_rope import qknorm_scaled_rope
+from rl_engine.ops.rope.rope_table import rope_table_for
+
+__all__ = [
+    "BACKENDS",
+    "MuseConfig",
+    "MuseHidden",
+    "MuseKernels",
+    "MuseLayerWeights",
+    "MuseModel",
+    "MuseWeights",
+    "TP1",
+    "TPContext",
+    "attention_inputs",
+    "decoder_layer",
+    "embed",
+    "forward_paged",
+    "forward_train",
+    "gated_attention",
+    "gated_mlp",
+    "project_add_norm",
+]
+
+Backend = Literal["cuda", "triton", "reference"]
+BACKENDS: tuple[str, ...] = ("cuda", "triton", "reference")
+_PREFIX = "model.language_model."
+# Pins the strict kernels hard-code; dimensions and layer count stay free for toy/cut weights.
+_ENVELOPE = (
+    "head_dim",
+    "sliding_window",
+    "rms_norm_eps",
+    "post_norm_eps",
+    "qk_scale_factor",
+    "output_multiplier",
+    "final_logit_softcapping",
+    "hidden_activation",
+    "attention_bias",
+    "tie_word_embeddings",
+    "rope_parameters",
+)
+
+
+def _hash(t: Tensor) -> str:
+    raw: Any = t.detach().contiguous().view(torch.uint8).numpy()
+    return hashlib.sha256(raw).hexdigest()
+
+
+@dataclass(frozen=True)
+class MuseConfig:
+    """Model constants from an HF ``text_config`` and a variant, restricted to loaded layers."""
+
+    variant: MuseGlimmerVariant
+    num_layers: int
+    hidden: int
+    intermediate: int
+    q_heads: int
+    kv_heads: int
+    head_dim: int
+    vocab: int
+    window: int
+    rope_theta: float
+    qk_scale: float
+    rms_eps: float
+    post_eps: float
+    output_multiplier: float
+    softcap: float
+    layer_types: tuple[str, ...]
+    max_context: int
+
+    @classmethod
+    def from_text_config(
+        cls,
+        text: Mapping[str, Any],
+        variant: MuseGlimmerVariant | str,
+        *,
+        layers: int | None = None,
+    ) -> MuseConfig:
+        """Fail closed on anything the strict kernels or the variant pin do not allow."""
+        v = get_variant(variant)
+        for key in _ENVELOPE:
+            if text.get(key) != OFFICIAL_FINGERPRINT[key]:
+                raise MuseGlimmerWorkloadError(
+                    f"text_config {key}={text.get(key)!r} is outside the strict kernel "
+                    f"envelope {OFFICIAL_FINGERPRINT[key]!r}"
+                )
+        if text.get("max_position_embeddings") != v.max_position_embeddings:
+            raise MuseGlimmerWorkloadError(
+                f"max_position_embeddings {text.get('max_position_embeddings')!r} is not the "
+                f"{v.display_name} pin {v.max_position_embeddings}"
+            )
+        if v.pad_token_id is not None and text.get("pad_token_id") != v.pad_token_id:
+            raise MuseGlimmerWorkloadError(f"pad_token_id is not the {v.display_name} pin")
+        total = int(text["num_hidden_layers"])
+        n = total if layers is None else int(layers)
+        if not 1 <= n <= total:
+            raise MuseGlimmerWorkloadError(f"layers must be in [1, {total}], got {layers!r}")
+        types = list(text.get("layer_types") or [])
+        thetas = [float(t) for t in text.get("layer_rope_theta") or []]
+        theta = float(OFFICIAL_FINGERPRINT["rope_parameters"]["rope_theta"])
+        if types != expected_layer_types(total) or thetas != [
+            0.0 if t == FULL_ATTENTION else theta for t in types
+        ]:
+            raise MuseGlimmerWorkloadError("layer schedule is not 3 sliding (RoPE) + 1 full (NoPE)")
+        dims = {
+            k: int(text[k])
+            for k in (
+                "hidden_size",
+                "intermediate_size",
+                "num_attention_heads",
+                "num_key_value_heads",
+                "vocab_size",
+            )
+        }
+        if min(dims.values()) < 1 or dims["num_attention_heads"] % dims["num_key_value_heads"]:
+            raise MuseGlimmerWorkloadError(f"inconsistent dimensions {dims}")
+        return cls(
+            variant=v,
+            num_layers=n,
+            hidden=dims["hidden_size"],
+            intermediate=dims["intermediate_size"],
+            q_heads=dims["num_attention_heads"],
+            kv_heads=dims["num_key_value_heads"],
+            head_dim=int(text["head_dim"]),
+            vocab=dims["vocab_size"],
+            window=int(text["sliding_window"]),
+            rope_theta=theta,
+            qk_scale=float(text["qk_scale_factor"]),
+            rms_eps=float(text["rms_norm_eps"]),
+            post_eps=float(text["post_norm_eps"]),
+            output_multiplier=float(text["output_multiplier"]),
+            softcap=float(text["final_logit_softcapping"]),
+            layer_types=tuple(types[:n]),
+            max_context=min(v.max_position_embeddings, MAX_CONTEXT),
+        )
+
+
+@dataclass(frozen=True)
+class TPContext:
+    """Tensor-parallel seam: ``collective`` is the deterministic TP collective (``None`` at
+    TP1), ``kv_layout`` the ``KVHeadLayout`` of a TP rank. Only TP1 arithmetic runs today."""
+
+    collective: Any = None
+    rank: int = 0
+    world: int = 1
+    kv_layout: Any = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.world, int) or self.world < 1:
+            raise ValueError("TP world size must be a positive integer")
+        if not isinstance(self.rank, int) or not 0 <= self.rank < self.world:
+            raise ValueError(f"TP rank {self.rank!r} outside [0, {self.world})")
+        if (self.collective is None) != (self.world == 1):
+            raise ValueError("a TP collective is required exactly when world > 1")
+
+
+TP1 = TPContext()
+
+
+def _require_tp1(tp: TPContext) -> None:
+    if tp.world != 1:
+        raise NotImplementedError(
+            "TP > 1 decoder arithmetic (fixed-tree o/down reductions, KV head layout) is not "
+            "wired into the L1 model yet; weights load sharded but the forward is TP1 only"
+        )
+
+
+@dataclass(frozen=True)
+class MuseLayerWeights:
+    """One decoder layer, HF names, BF16 ``[out, in]`` projections, raw offset norm weights.
+
+    ``next_input_layernorm`` is layer ``i + 1``'s input norm (``None`` on the last loaded
+    layer), so the closing F1 also produces the next layer's normed input.
+    """
+
+    index: int
+    kind: str
+    input_layernorm: Tensor
+    post_attention_layernorm: Tensor
+    pre_feedforward_layernorm: Tensor
+    post_feedforward_layernorm: Tensor
+    q_proj: Tensor
+    k_proj: Tensor
+    v_proj: Tensor
+    gate_proj: Tensor
+    o_proj: Tensor
+    mlp_gate_proj: Tensor
+    mlp_up_proj: Tensor
+    mlp_down_proj: Tensor
+    next_input_layernorm: Tensor | None
+
+
+_LAYER_NAMES = {
+    "input_layernorm": "input_layernorm.weight",
+    "post_attention_layernorm": "post_attention_layernorm.weight",
+    "pre_feedforward_layernorm": "pre_feedforward_layernorm.weight",
+    "post_feedforward_layernorm": "post_feedforward_layernorm.weight",
+    "q_proj": "self_attn.q_proj.weight",
+    "k_proj": "self_attn.k_proj.weight",
+    "v_proj": "self_attn.v_proj.weight",
+    "gate_proj": "self_attn.gate_proj.weight",
+    "o_proj": "self_attn.o_proj.weight",
+    "mlp_gate_proj": "mlp.gate_proj.weight",
+    "mlp_up_proj": "mlp.up_proj.weight",
+    "mlp_down_proj": "mlp.down_proj.weight",
+}
+
+
+@dataclass(frozen=True)
+class MuseWeights:
+    """Loaded text weights (local shards at TP > 1) and their provenance."""
+
+    config: MuseConfig
+    embed_tokens: Tensor
+    norm: Tensor
+    lm_head: Tensor
+    layers: tuple[MuseLayerWeights, ...]
+    tp: TPContext = TP1
+    provenance: Mapping[str, Any] = field(default_factory=dict)
+
+    @property
+    def closeout_eligible(self) -> bool:
+        return bool(self.provenance.get("closeout_eligible", False))
+
+    @classmethod
+    def from_getter(
+        cls,
+        get: Callable[[str], Tensor] | Mapping[str, Tensor],
+        config: MuseConfig,
+        tp: TPContext = TP1,
+        *,
+        device: torch.device | str | None = None,
+        provenance: Mapping[str, Any] | None = None,
+    ) -> MuseWeights:
+        """Build from HF-named logical (unsharded) tensors, e.g. an engine's state dict.
+
+        A mapping's names are checked for fused projections first. Each tensor must be BF16
+        with its schema shape; at TP > 1 it is sharded with ``muse_glimmer_shard_specs``.
+        """
+        if isinstance(get, Mapping):
+            reject_fused_projections(list(get))
+            getter: Callable[[str], Tensor] = get.__getitem__
+        else:
+            getter = get
+        text = {
+            "num_hidden_layers": config.num_layers,
+            "hidden_size": config.hidden,
+            "intermediate_size": config.intermediate,
+            "num_attention_heads": config.q_heads,
+            "num_key_value_heads": config.kv_heads,
+            "head_dim": config.head_dim,
+            "vocab_size": config.vocab,
+        }
+        schema = text_weight_schema(text)
+        specs = muse_glimmer_shard_specs(text) if tp.world > 1 else None
+
+        def load(name: str) -> Tensor:
+            t = getter(name)
+            if not isinstance(t, Tensor) or t.dtype != torch.bfloat16:
+                raise MuseGlimmerWorkloadError(f"{name}: expected a BF16 tensor")
+            if tuple(t.shape) != schema[name]:
+                raise MuseGlimmerWorkloadError(
+                    f"{name}: shape {tuple(t.shape)} != schema {schema[name]}"
+                )
+            if specs is not None:
+                t = specs[name].shard(t, tp.rank, tp.world)
+            t = t.detach()
+            return (t if device is None else t.to(device)).contiguous()
+
+        layers = []
+        for i in range(config.num_layers):
+            base = f"{_PREFIX}layers.{i}."
+            parts = {attr: load(base + suffix) for attr, suffix in _LAYER_NAMES.items()}
+            layers.append(parts)
+        built = []
+        for i, parts in enumerate(layers):
+            nxt = layers[i + 1]["input_layernorm"] if i + 1 < len(layers) else None
+            built.append(
+                MuseLayerWeights(
+                    index=i, kind=config.layer_types[i], next_input_layernorm=nxt, **parts
+                )
+            )
+        return cls(
+            config=config,
+            embed_tokens=load(f"{_PREFIX}embed_tokens.weight"),
+            norm=load(f"{_PREFIX}norm.weight"),
+            lm_head=load("lm_head.weight"),
+            layers=tuple(built),
+            tp=tp,
+            provenance=dict(provenance or {"kind": "getter", "closeout_eligible": False}),
+        )
+
+    @classmethod
+    def from_checkpoint(
+        cls,
+        path: str | Path,
+        variant: MuseGlimmerVariant | str,
+        *,
+        layers: int | None = None,
+        tp_rank: int = 0,
+        tp: int = 1,
+        collective: Any = None,
+        device: torch.device | str | None = None,
+        fixture: bool = False,
+        verify_shard_sha256: bool = False,
+    ) -> MuseWeights:
+        """Verify ``path`` for ``variant`` (fails closed) and load its first ``layers`` layers.
+
+        Only the full pinned snapshot is closeout eligible; fewer layers, a layer cut or a toy
+        fixture (``fixture=True`` required) carry a provenance note saying so. Tensors of a
+        layer cut or toy fixture are re-hashed against their recorded SHA-256.
+        """
+        from safetensors import safe_open
+
+        source: WeightSource = open_weight_source(
+            path, variant, fixture=fixture, verify_shard_sha256=verify_shard_sha256
+        )
+        n = source.layers if layers is None else int(layers)
+        config = MuseConfig.from_text_config(source.text_config, source.variant, layers=n)
+        root = Path(source.path)
+        handles: dict[str, Any] = {}
+
+        def get(name: str) -> Tensor:
+            shard = source.weight_map.get(name)
+            if shard is None:
+                raise MuseGlimmerWorkloadError(f"checkpoint has no tensor {name}")
+            if shard not in handles:
+                handles[shard] = safe_open(str(root / shard), framework="pt", device="cpu")
+            t = handles[shard].get_tensor(name)
+            if source.tensor_sha256 is not None and _hash(t) != source.tensor_sha256[name]:
+                raise MuseGlimmerWorkloadError(f"{name}: bytes differ from the recorded sha256")
+            return t
+
+        full = source.kind == "pinned" and n == source.layers
+        if full:
+            note = source.note
+        elif source.kind in ("pinned", LAYER_CUT):
+            note = layer_cut_note(n)
+        else:
+            note = source.note
+        provenance = {
+            "kind": source.kind,
+            "variant": source.variant,
+            "layers": n,
+            "path": source.path,
+            "note": note,
+            "closeout_eligible": full,
+        }
+        if source.report is not None:
+            provenance["revision"] = source.report.revision
+            provenance["config_sha256"] = source.report.config_sha256
+        context = TPContext(collective, tp_rank, tp)
+        return cls.from_getter(get, config, context, device=device, provenance=provenance)
+
+
+class MuseHidden(NamedTuple):
+    """The carry between layers: the BF16 residual stream and its normed next-layer input
+    (``None`` after the last layer)."""
+
+    residual: Tensor
+    normed: Tensor | None
+
+
+@dataclass(frozen=True)
+class MuseKernels:
+    """Explicit backend, config and the shared F2 RoPE tables for one model."""
+
+    config: MuseConfig
+    backend: Backend
+    cos: Tensor
+    sin: Tensor
+
+    @classmethod
+    def build(
+        cls,
+        config: MuseConfig,
+        backend: str,
+        *,
+        device: torch.device | str,
+        rope_length: int | None = None,
+    ) -> MuseKernels:
+        if backend not in BACKENDS:
+            raise ValueError(f"backend must be one of {BACKENDS}, got {backend!r}")
+        length = config.max_context if rope_length is None else int(rope_length)
+        if not 1 <= length <= config.max_context:
+            raise ValueError(f"rope_length must be in [1, {config.max_context}]")
+        cos, sin = rope_table_for(backend, length, device=device)
+        return cls(config=config, backend=cast(Backend, backend), cos=cos, sin=sin)
+
+
+def _linear(x: Tensor, weight: Tensor, backend: Backend) -> Tensor:
+    """[G] seam: every projection, and where a fused LoRA GEMM will attach."""
+    return fixed_leaf_linear(x, weight, backend=backend)
+
+
+# Each helper below is one fusion group: the unit a fused SM90 kernel replaces whole.
+
+
+def attention_inputs(
+    w_i: MuseLayerWeights, u: Tensor, positions: Tensor, kernels: MuseKernels
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    """q/k/v/gate projections, then F2 qk-norm, q scale and RoPE (sliding layers only)."""
+    be, d = kernels.backend, kernels.config.head_dim
+    t = u.shape[0]
+    q = _linear(u, w_i.q_proj, be).view(t, -1, d)
+    k = _linear(u, w_i.k_proj, be).view(t, -1, d)
+    v = _linear(u, w_i.v_proj, be).view(t, -1, d)
+    gate = _linear(u, w_i.gate_proj, be)
+    if w_i.kind == SLIDING_ATTENTION:
+        q, k = qknorm_scaled_rope(
+            q, k, positions, kernels.cos, kernels.sin, is_local=True, backend=be
+        )
+    else:
+        q, k = qknorm_scaled_rope(q, k, is_local=False, backend=be)
+    return q, k, v, gate
+
+
+def gated_attention(
+    kind: str,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    gate: Tensor,
+    layout: MuseStepLayout,
+    kv: MuseLayerKV | None,
+    kernels: MuseKernels,
+) -> Tensor:
+    """F3 (sliding, window 2048) or F4 (full, NoPE) gated attention, packed or paged."""
+    be, local = kernels.backend, kind == SLIDING_ATTENTION
+    if kv is None:
+        attend = local_gated_attention if local else global_gated_attention
+        return attend(q, k, v, gate, layout.cu_seqlens, layout.max_seqlen, backend=be)
+    write_kv_cache(k, v, kv.k_cache, kv.v_cache, kv.write_slots, backend=be)
+    paged = local_gated_attention_paged if local else global_gated_attention_paged
+    return paged(q, gate, kv.k_cache, kv.v_cache, backend=be, metadata=kv.metadata)
+
+
+def project_add_norm(
+    x: Tensor,
+    weight: Tensor,
+    residual: Tensor,
+    post_weight: Tensor,
+    pre_weight: Tensor | None,
+    kernels: MuseKernels,
+) -> MuseHidden:
+    """o or down projection, F1 post-norm + residual add + the next pre-norm.
+
+    ``pre_weight=None`` (after the last layer) only post-norms and adds."""
+    cfg, be = kernels.config, kernels.backend
+    y = _linear(x, weight, be)
+    if pre_weight is None:
+        return MuseHidden(post_norm_residual(y, residual, post_weight, eps=cfg.post_eps), None)
+    residual, normed = fused_add_norm(
+        y,
+        residual,
+        post_weight,
+        pre_weight,
+        post_eps=cfg.post_eps,
+        pre_eps=cfg.rms_eps,
+        backend=be,
+    )
+    return MuseHidden(residual, normed)
+
+
+def gated_mlp(w_i: MuseLayerWeights, u: Tensor, kernels: MuseKernels) -> Tensor:
+    """gate/up projections and F5 SwiGLU (the down projection closes the layer)."""
+    be = kernels.backend
+    return swiglu(_linear(u, w_i.mlp_gate_proj, be), _linear(u, w_i.mlp_up_proj, be), backend=be)
+
+
+def decoder_layer(
+    w_i: MuseLayerWeights,
+    x: MuseHidden,
+    layout: MuseStepLayout,
+    tp: TPContext,
+    kv: MuseLayerKV | None = None,
+    lora_i: Any = None,
+    *,
+    kernels: MuseKernels,
+) -> MuseHidden:
+    """One strict decoder layer over the step's packed tokens.
+
+    ``kv=None`` is the training layout (packed whole sequences, autograd); with ``kv`` the new
+    tokens' K/V are written to the paged cache and attention reads it (no autograd).
+    ``lora_i`` is the hook for the strict LoRA adapters of the next stage.
+    """
+    _require_tp1(tp)
+    if lora_i is not None:
+        raise NotImplementedError("strict LoRA adapters are not wired into the L1 model yet")
+    if x.normed is None:
+        raise ValueError("this layer follows the last layer; there is no normed input")
+    q, k, v, gate = attention_inputs(w_i, x.normed, layout.positions, kernels)
+    attn = gated_attention(w_i.kind, q, k, v, gate, layout, kv, kernels)
+    mid = project_add_norm(
+        attn,
+        w_i.o_proj,
+        x.residual,
+        w_i.post_attention_layernorm,
+        w_i.pre_feedforward_layernorm,
+        kernels,
+    )
+    assert mid.normed is not None
+    return project_add_norm(
+        gated_mlp(w_i, mid.normed, kernels),
+        w_i.mlp_down_proj,
+        mid.residual,
+        w_i.post_feedforward_layernorm,
+        w_i.next_input_layernorm,
+        kernels,
+    )
+
+
+def embed(weights: MuseWeights, input_ids: Tensor) -> MuseHidden:
+    """Lookup, weightless norm (the residual stream) and layer 0's input norm."""
+    _require_tp1(weights.tp)
+    cfg = weights.config
+    if input_ids.ndim != 1:
+        raise ValueError("input_ids must be packed [T]")
+    residual = weightless_norm(
+        torch.nn.functional.embedding(input_ids, weights.embed_tokens), eps=cfg.rms_eps
+    )
+    first = weights.layers[0].input_layernorm
+    return MuseHidden(residual, centered_norm(residual, first, eps=cfg.rms_eps))
+
+
+def _check_layout(weights: MuseWeights, input_ids: Tensor, layout: MuseStepLayout) -> None:
+    if input_ids.shape != layout.positions.shape:
+        raise ValueError("input_ids and the layout disagree on the token count")
+    if max(s + n for s, n in zip(layout.starts, layout.q_lens)) > weights.config.max_context:
+        raise ValueError(f"sequence exceeds the certified context {weights.config.max_context}")
+
+
+def _layer_outputs(w_i, residual, normed, layout, tp, lora_i, kernels):
+    return tuple(
+        decoder_layer(w_i, MuseHidden(residual, normed), layout, tp, None, lora_i, kernels=kernels)
+    )
+
+
+def forward_train(
+    weights: MuseWeights,
+    input_ids: Tensor,
+    layout: MuseStepLayout,
+    *,
+    kernels: MuseKernels,
+    recompute: bool = False,
+    lora: Sequence[Any] | None = None,
+) -> Tensor:
+    """Final-normed BF16 hidden ``[T, hidden]`` of packed whole sequences, with autograd.
+
+    ``recompute`` re-runs each layer in backward (non-reentrant activation checkpointing).
+    """
+    if not layout.training:
+        raise ValueError("training layouts pack whole sequences from position 0")
+    _check_layout(weights, input_ids, layout)
+    x = embed(weights, input_ids)
+    for i, w_i in enumerate(weights.layers):
+        lora_i = None if lora is None else lora[i]
+        if recompute and torch.is_grad_enabled():
+            x = MuseHidden(
+                *checkpoint(
+                    _layer_outputs,
+                    w_i,
+                    x.residual,
+                    x.normed,
+                    layout,
+                    weights.tp,
+                    lora_i,
+                    kernels,
+                    use_reentrant=False,
+                )
+            )
+        else:
+            x = decoder_layer(w_i, x, layout, weights.tp, None, lora_i, kernels=kernels)
+    return final_norm(x.residual, weights.norm, eps=weights.config.rms_eps)
+
+
+@torch.no_grad()
+def forward_paged(
+    weights: MuseWeights,
+    input_ids: Tensor,
+    layout: MuseStepLayout,
+    kv: MuseStepKV,
+    *,
+    kernels: MuseKernels,
+) -> Tensor:
+    """Final-normed BF16 hidden of one prefill / chunked-prefill / decode step over paged KV.
+
+    Each attention kind's metadata is validated once when the step opens; the layer loop
+    itself issues no host synchronization of its own.
+    """
+    _check_layout(weights, input_ids, layout)
+    if tuple(kv.layer_types) != weights.config.layer_types:
+        raise ValueError("KV caches do not match the loaded layers")
+    x = embed(weights, input_ids)
+    with kv.open(layout, backend=kernels.backend) as layer_kv:
+        for w_i, kv_i in zip(weights.layers, layer_kv, strict=True):
+            x = decoder_layer(w_i, x, layout, weights.tp, kv_i, kernels=kernels)
+    return final_norm(x.residual, weights.norm, eps=weights.config.rms_eps)
+
+
+class MuseModel:
+    """Weights, kernels and head bound together; the object engine adapters hold."""
+
+    def __init__(
+        self,
+        weights: MuseWeights,
+        *,
+        backend: str,
+        rope_length: int | None = None,
+        logprob_backend: str | None = None,
+    ):
+        from rl_engine.models.muse_glimmer.head import MuseHead
+
+        self.weights = weights
+        self.config = weights.config
+        device = weights.embed_tokens.device
+        self.kernels = MuseKernels.build(
+            weights.config, backend, device=device, rope_length=rope_length
+        )
+        self.head = MuseHead(weights, backend=logprob_backend or backend)
+
+    def forward_train(self, input_ids: Tensor, layout: MuseStepLayout, **kw) -> Tensor:
+        return forward_train(self.weights, input_ids, layout, kernels=self.kernels, **kw)
+
+    def forward_paged(self, input_ids: Tensor, layout: MuseStepLayout, kv: MuseStepKV) -> Tensor:
+        return forward_paged(self.weights, input_ids, layout, kv, kernels=self.kernels)
+
+    def selected_logprob(self, hidden: Tensor, target_ids: Tensor) -> Tensor:
+        return self.head.selected_logprob(hidden, target_ids)
+
+    def new_kv_pool(self, pages: dict[str, int]):
+        from rl_engine.models.muse_glimmer.paged import MuseKVPool
+
+        if HEAD_DIM != self.config.head_dim:
+            raise ValueError("paged KV stores 128-wide heads")
+        return MuseKVPool(
+            self.config.layer_types,
+            kv_heads=self.config.kv_heads,
+            pages=pages,
+            device=self.weights.embed_tokens.device,
+        )

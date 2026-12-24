@@ -34,6 +34,11 @@ def local_gated_attention(
     layout=None,
 ) -> Tensor:
     """Packed causal attention over self and up to 2047 preceding tokens."""
+    if backend == core.REFERENCE:
+        _check_layer(layer_kind)
+        return core._reference().packed_forward(
+            q, k, v, gate, cu_seqlens, max_seqlen, local=True, layout=layout
+        )
     core._check_packed_tp(
         q, k, v, gate, cu_seqlens, max_seqlen, backend, layout, local=True, layer_kind=layer_kind
     )
@@ -67,6 +72,22 @@ def local_gated_attention_paged(
     ``metadata``, supply the origin to ``paged_attention_step`` instead.
     """
     _check_layer(layer_kind)
+    if backend == core.REFERENCE:
+        core._check_inference(q, gate, k_cache, v_cache)
+        return core._reference().paged_forward(
+            q,
+            gate,
+            k_cache,
+            v_cache,
+            local=True,
+            metadata=metadata,
+            layout=layout,
+            cu_seqlens_q=cu_seqlens_q,
+            block_table=block_table,
+            seq_lens=seq_lens,
+            max_seqlen_q=max_seqlen_q,
+            kv_origin=kv_origin,
+        )
     core._check_backend(backend)
     core._check_inference(q, gate, k_cache, v_cache)
     inputs = core._validate_paged(
