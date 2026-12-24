@@ -28,11 +28,12 @@ __all__ = ["MuseHead"]
 class MuseHead:
     """The LM head of one loaded model (local vocabulary shard at TP > 1)."""
 
-    def __init__(self, weights: MuseWeights, *, backend: str):
+    def __init__(self, weights: MuseWeights, *, backend: str, ops: frozenset[str] = frozenset()):
         self.weight = weights.lm_head
         self.config = weights.config
         self.tp = weights.tp
         self.backend = backend
+        self.ops = ops  # gen-2 ops (``gen2.py``); ``seg8`` takes the sampling projection
 
     def selected_logprob(self, hidden: Tensor, target_ids: Tensor) -> Tensor:
         """FP32 ``log p(target)`` per row of final-normed BF16 ``hidden [T, H]``."""
@@ -57,7 +58,14 @@ class MuseHead:
         """FP32 soft-capped logits ``[T, vocab]`` for sampling (TP1)."""
         if self.tp.world != 1:
             raise NotImplementedError("sampling logits are gathered by the engine at TP > 1")
-        projection = fixed_leaf_linear(hidden, self.weight, backend=self.backend)  # type: ignore
+        if "seg8" in self.ops:
+            from rl_engine.models.muse_glimmer.gen2 import seg8_dense_linear
+
+            projection = seg8_dense_linear(hidden, self.weight)
+        else:
+            projection = fixed_leaf_linear(
+                hidden, self.weight, backend=self.backend  # type: ignore[arg-type]
+            )
         return softcap_logits(
             projection, cap=self.config.softcap, multiplier=self.config.output_multiplier
         )

@@ -42,6 +42,7 @@ from torch.utils.checkpoint import checkpoint
 
 from rl_engine.contracts.operators.gated_attention import HEAD_DIM, MAX_CONTEXT
 from rl_engine.integrations.common.weights import WeightManifestValidationError
+from rl_engine.models.muse_glimmer import gen2
 from rl_engine.models.muse_glimmer.loader import (
     LAYER_CUT,
     WeightSource,
@@ -460,12 +461,14 @@ class MuseHidden(NamedTuple):
 
 @dataclass(frozen=True)
 class MuseKernels:
-    """Explicit backend, config and the shared F2 RoPE tables for one model."""
+    """Explicit backend, config and the shared F2 RoPE tables for one model; ``gen2`` is the
+    set of opt-in gen-2 ops (``gen2.py``; empty: gen 1), resolved once at build."""
 
     config: MuseConfig
     backend: Backend
     cos: Tensor
     sin: Tensor
+    gen2: frozenset[str] = frozenset()
 
     @classmethod
     def build(
@@ -482,7 +485,13 @@ class MuseKernels:
         if not 1 <= length <= config.max_context:
             raise ValueError(f"rope_length must be in [1, {config.max_context}]")
         cos, sin = rope_table_for(backend, length, device=device)
-        return cls(config=config, backend=cast(Backend, backend), cos=cos, sin=sin)
+        return cls(
+            config=config,
+            backend=cast(Backend, backend),
+            cos=cos,
+            sin=sin,
+            gen2=gen2.active_ops(),
+        )
 
 
 def _linear(
@@ -491,10 +500,15 @@ def _linear(
     backend: Backend,
     lora: LoraFactors | None = None,
     tp: TPContext = TP1,
+    ops: frozenset[str] = frozenset(),
 ) -> Tensor:
     """[G] seam: every projection. A configured adapter adds its delta once; a fused base +
-    LoRA GEMM replaces this whole call."""
-    y = fixed_leaf_linear(x, weight, backend=backend)
+    LoRA GEMM replaces this whole call. Gen-2 op ``seg8`` runs the base GEMM under
+    ``seg8_fp32_sm90.v1`` instead (``gen2.py``)."""
+    if "seg8" in ops:
+        y = gen2.seg8_dense_linear(x, weight)
+    else:
+        y = fixed_leaf_linear(x, weight, backend=backend)
     if lora is None:
         return y
     return lora_delta(x, lora.a, lora.b, lora.scale, tp, lora.spec, backend=backend, base=y)
@@ -517,12 +531,12 @@ def attention_inputs(
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     """q/k/v/gate projections (q/k/v adapted), then F2 qk-norm, q scale and RoPE (sliding
     layers only). The attention output gate is never adapted."""
-    be, d = kernels.backend, kernels.config.head_dim
+    be, d, ops = kernels.backend, kernels.config.head_dim, kernels.gen2
     t = u.shape[0]
-    q = _linear(u, w_i.q_proj, be, _factors(lora_i, "self_attn.q_proj"), tp).view(t, -1, d)
-    k = _linear(u, w_i.k_proj, be, _factors(lora_i, "self_attn.k_proj"), tp).view(t, -1, d)
-    v = _linear(u, w_i.v_proj, be, _factors(lora_i, "self_attn.v_proj"), tp).view(t, -1, d)
-    gate = _linear(u, w_i.gate_proj, be)
+    q = _linear(u, w_i.q_proj, be, _factors(lora_i, "self_attn.q_proj"), tp, ops).view(t, -1, d)
+    k = _linear(u, w_i.k_proj, be, _factors(lora_i, "self_attn.k_proj"), tp, ops).view(t, -1, d)
+    v = _linear(u, w_i.v_proj, be, _factors(lora_i, "self_attn.v_proj"), tp, ops).view(t, -1, d)
+    gate = _linear(u, w_i.gate_proj, be, ops=ops)
     if w_i.kind == SLIDING_ATTENTION:
         q, k = qknorm_scaled_rope(
             q, k, positions, kernels.cos, kernels.sin, is_local=True, backend=be
@@ -566,7 +580,7 @@ def project_add_norm(
 
     ``pre_weight=None`` (after the last layer) only post-norms and adds."""
     cfg, be = kernels.config, kernels.backend
-    y = _linear(x, weight, be, lora, tp)
+    y = _linear(x, weight, be, lora, tp, kernels.gen2)
     if pre_weight is None:
         return MuseHidden(post_norm_residual(y, residual, post_weight, eps=cfg.post_eps), None)
     residual, normed = fused_add_norm(
@@ -590,9 +604,9 @@ def gated_mlp(
 ) -> Tensor:
     """gate/up projections (with adapters) and F5 SwiGLU (the down projection closes the
     layer)."""
-    be = kernels.backend
-    gate = _linear(u, w_i.mlp_gate_proj, be, _factors(lora_i, "mlp.gate_proj"), tp)
-    up = _linear(u, w_i.mlp_up_proj, be, _factors(lora_i, "mlp.up_proj"), tp)
+    be, ops = kernels.backend, kernels.gen2
+    gate = _linear(u, w_i.mlp_gate_proj, be, _factors(lora_i, "mlp.gate_proj"), tp, ops)
+    up = _linear(u, w_i.mlp_up_proj, be, _factors(lora_i, "mlp.up_proj"), tp, ops)
     return swiglu(gate, up, backend=be)
 
 
@@ -798,9 +812,10 @@ class MuseModel:
         self.kernels = MuseKernels.build(
             weights.config, backend, device=device, rope_length=rope_length
         )
-        self.head = MuseHead(weights, backend=logprob_backend or backend)
+        self.head = MuseHead(weights, backend=logprob_backend or backend, ops=self.kernels.gen2)
         self.lora: MuseLora | None = None
         self._adapters_disabled = False
+        gen2.log_readback(self.kernels.gen2)
 
     def _lora(self, lora: Any) -> LayerLora | None:
         if self._adapters_disabled:
@@ -843,11 +858,21 @@ class MuseModel:
     @property
     def kernel_ids(self) -> tuple[str, ...]:
         """The strict base kernel set a forward-evidence record names, the same at every TP size
-        (the vocabulary-parallel head is TP1's selected log-probability bit for bit)."""
+        (the vocabulary-parallel head is TP1's selected log-probability bit for bit), plus one
+        id per active gen-2 op (none at gen 1)."""
         return (
             f"muse_glimmer.l1[{self.kernels.backend}]",
             f"muse_glimmer.head.selected_logprob[{self.head.backend}]",
-        )
+        ) + gen2.kernel_ids(self.kernels.gen2)
+
+    def strict_contract(self, base: str) -> str:
+        """The strict-marker contract id of this model: ``base`` (the gen-1 id) unchanged at
+        gen 1, ``base + "+gen2.<op tags>"`` with gen-2 ops (``gen2.strict_contract``)."""
+        return gen2.strict_contract(base, self.kernels.gen2)
+
+    def readback_gen2(self) -> list[dict[str, str]]:
+        """The active gen-2 ops: tag, kernel id, source commit, backward (empty at gen 1)."""
+        return gen2.readback(self.kernels.gen2)
 
     def forward_evidence(
         self, *, side: str, engine: str, mode: str, rows: int, lora: Any = _INSTALLED, **fields: Any
