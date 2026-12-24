@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+"""Triton implementation of the INNER_TREE ordering."""
+
+import triton
+import triton.language as tl
+
+from rl_engine.backends.shared.triton.reduction.order._common import _combine_pairs
+
+
+@triton.jit
+def _combine_adjacent(values, axis: tl.constexpr, combine_fn: tl.constexpr):
+    """Pair even and odd coordinates along the selected axis."""
+    half: tl.constexpr = values.shape[axis] // 2
+    pair_shape: tl.constexpr = values.shape[:axis] + (half, 2) + values.shape[axis + 1 :]
+    return _combine_pairs(tl.reshape(values, pair_shape), axis + 1, combine_fn)
+
+
+@triton.jit
+def _inner_tree(input, axis: tl.constexpr, combine_fn: tl.constexpr):
+    """Pair adjacent terms on each round, preserving left and right operands."""
+    values = tl.ravel(input) if axis is None else input
+    reduce_axis: tl.constexpr = 0 if axis is None else axis % len(values.shape)
+    for _ in tl.static_range(0, 32):
+        if values.shape[reduce_axis] > 1:
+            values = _combine_adjacent(values, reduce_axis, combine_fn)
+    tl.static_assert(values.shape[reduce_axis] == 1, "ordered reduction tile is too large")
+    return tl.reshape(values, values.shape[:reduce_axis] + values.shape[reduce_axis + 1 :])

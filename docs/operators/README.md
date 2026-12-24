@@ -18,6 +18,7 @@ Every operator page should include:
 
 ## Current Pages
 
+- [Fused Add RMSNorm](fused-add-rmsnorm.md)
 - [SiLU / SwiGLU Activation](activation.md)
 - [Standard Attention](attention.md)
 - [Fused LogP](fused-logp.md)
