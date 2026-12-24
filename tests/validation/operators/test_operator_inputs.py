@@ -68,6 +68,42 @@ def test_operator_inputs_support_all_issue_108_ops(op_name):
     assert operator_shape_name(op_name, args)
 
 
+@pytest.mark.parametrize("op", ["global_gated_attention", "local_gated_attention"])
+def test_gated_attention_uses_contract_head_counts(op, monkeypatch):
+    from rl_engine.contracts.operators import gated_attention as contract
+
+    monkeypatch.setattr(contract, "NUM_Q_HEADS", 8)
+    monkeypatch.setattr(contract, "NUM_KV_HEADS", 4)
+    args = _args(batch=2, seq=3)
+    inputs = make_operator_inputs(op, args, torch.bfloat16, torch.device("cpu"))
+    assert inputs["q"].shape == (6, 8, contract.HEAD_DIM)
+    assert inputs["k"].shape == inputs["v"].shape == (6, 4, contract.HEAD_DIM)
+    assert inputs["gate"].shape == (6, 8 * contract.HEAD_DIM)
+    assert operator_shape_name(op, args) == f"2x3x8x4x{contract.HEAD_DIM}"
+
+
+@pytest.mark.parametrize("op", ["global_gated_attention", "local_gated_attention"])
+def test_gated_attention_gold_is_independent_of_eager_softmax(op, monkeypatch):
+    from rl_engine.reference.attention.gated_attention import gated_attention_fp64
+    from rl_engine.runtime.registry import kernel_registry
+
+    args = _args(op=op, candidate="pytorch", batch=2, seq=3, input_mode="random")
+    case = make_operator_case(args, torch.bfloat16, torch.device("cpu"))
+    candidate = make_candidate(args).fn
+    assert type(candidate) is type(kernel_registry.get_op(op, device="cpu"))
+    assert type(candidate) is not type(case.gold_fn.__self__)
+    inputs = case.inputs
+    expected = gated_attention_fp64(**{k: v for k, v in inputs.items() if k != "max_seqlen"})
+    assert candidate(**inputs).dtype == torch.bfloat16
+
+    # A broken eager softmax must change only the candidate, even on the same packed inputs.
+    monkeypatch.setattr(torch, "softmax", lambda x, *args, **kwargs: torch.zeros_like(x))
+    assert not candidate(**inputs).any()
+    gold = case.gold_fn(**inputs)
+    assert gold.dtype == torch.float32
+    torch.testing.assert_close(gold.double(), expected, rtol=0, atol=1e-5)
+
+
 def test_constant_logp_inputs_are_deterministic():
     args = _args(input_mode="constant", constant_value=0.5, token_value=3)
     inputs = make_operator_inputs("logp", args, torch.float32, torch.device("cpu"))
@@ -175,7 +211,7 @@ def test_the_harness_eps_defaults_match_the_reference_constants():
 def test_the_fused_add_norm_gold_is_checked_against_an_independent_recomputation(dtype):
     """The harness's gold for [F1] is the pytorch candidate, so this checks it elsewhere.
 
-    Every spec in ``operator_specs.py`` names the same class as its gold and as its
+    Many specs in ``operator_specs.py`` name the same class as their gold and as their
     ``pytorch`` candidate, and the others get an independent comparison out of it by
     setting ``gold_method="forward_fp32"`` while the candidate is called through
     ``forward``. This operator cannot: ``forward_fp32`` is a different computation

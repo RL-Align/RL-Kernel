@@ -106,27 +106,98 @@ def _check_lengths(host: list[int], total: int | None, max_seqlen: int) -> list[
     return lengths
 
 
-def _check_cu_seqlens(cu: Tensor, total: int, max_seqlen: int) -> list[int]:
-    _check_index("cu_seqlens", cu, 1, cu.device)
-    return _check_lengths([int(x) for x in cu.cpu().tolist()], total, max_seqlen)
+def _heads(layout):
+    if layout is None:
+        return NUM_Q_HEADS, NUM_KV_HEADS
+    from rl_engine.models.muse_glimmer.kv_head_replication import KVHeadLayout
+
+    if not isinstance(layout, KVHeadLayout):
+        raise TypeError("expected a Muse KVHeadLayout")
+    return layout.q_heads, layout.kv_heads
 
 
-def _validate_qkvg(q, k, v, gate) -> None:
+def _validate_qkvg(q, k, v, gate, layout=None) -> None:
+    hq, hk = _heads(layout)
+    if not all(isinstance(t, Tensor) for t in (q, k, v, gate)):
+        raise ValueError("expected q, k, v and gate tensors")
     if q.ndim != 3:
-        raise ValueError("q must be [T, 32, 128]")
+        raise ValueError(f"q must be [T, {hq}, 128]")
     total = q.shape[0]
-    _check_bf16("q", q, (total, NUM_Q_HEADS, HEAD_DIM), q.device)
-    _check_bf16("k", k, (total, NUM_KV_HEADS, HEAD_DIM), q.device)
-    _check_bf16("v", v, (total, NUM_KV_HEADS, HEAD_DIM), q.device)
-    _check_bf16("gate", gate, (total, NUM_Q_HEADS * HEAD_DIM), q.device)
+    _check_bf16("q", q, (total, hq, HEAD_DIM), q.device)
+    _check_bf16("k", k, (total, hk, HEAD_DIM), q.device)
+    _check_bf16("v", v, (total, hk, HEAD_DIM), q.device)
+    _check_bf16("gate", gate, (total, hq * HEAD_DIM), q.device)
 
 
-def _validate_training(q, k, v, gate, cu_seqlens, max_seqlen) -> None:
-    _validate_qkvg(q, k, v, gate)
+def _validate_training(q, k, v, gate, cu_seqlens, max_seqlen, layout=None) -> list[int] | None:
+    _validate_qkvg(q, k, v, gate, layout)
+    if not isinstance(cu_seqlens, Tensor):
+        raise ValueError("expected cu_seqlens tensor")
     if cu_seqlens.device != q.device:
         raise ValueError("cu_seqlens must be on the Q device")
-    _check_cu_seqlens(cu_seqlens, q.shape[0], int(max_seqlen))
+    _check_index("cu_seqlens", cu_seqlens, 1, q.device)
+    if layout is not None and layout.tp > 1 and cu_seqlens.numel() == 2:
+        # The sole legal sequence is [0, T]. Check the bound locally, and
+        # validate both actual offsets in the mandatory TP exchange below.
+        if not q.shape[0] <= int(max_seqlen) <= MAX_CONTEXT:
+            raise ValueError("invalid max_seqlen for a single sequence")
+        _check_device(q)
+        return None
+    host = cu_seqlens.cpu().tolist()
+    _check_lengths(host, q.shape[0], int(max_seqlen))
     _check_device(q)
+    return host
+
+
+def _check_alignment(q, k, v, gate, backend):
+    if backend == "cuda" and (any(t.data_ptr() % 16 for t in (q, k, v)) or gate.data_ptr() % 4):
+        raise ValueError("CUDA packed Q/K/V require 16-byte alignment and gate requires 4 bytes")
+
+
+def _check_packed_tp(
+    q,
+    k,
+    v,
+    gate,
+    cu_seqlens,
+    max_seqlen,
+    backend,
+    layout,
+    *,
+    local,
+    layer_kind,
+    window=None,
+    softcap=None,
+    scale=None,
+    rope=False,
+):
+    error = host = None
+    try:
+        _check_backend(backend)
+        # A rank with an invalid request must still send the same TP header.
+        if local:
+            if layer_kind != "sliding_attention":
+                raise ValueError("local gated attention serves sliding_attention layers only")
+        else:
+            _check_strict_request(window, softcap, scale, rope, layer_kind)
+        host = _validate_training(q, k, v, gate, cu_seqlens, max_seqlen, layout)
+        if layout is not None and layout.tp > 1:
+            _check_alignment(q, k, v, gate, backend)
+    except (ValueError, TypeError, OverflowError) as exc:
+        error = exc
+    if layout is not None:
+        _heads(layout)
+        layout.check_training(
+            error,
+            op=2 + int(local),
+            backend=backend,
+            tokens=q.numel() if error is None else 0,
+            tensors=(q, k, v, gate),
+            offsets=cu_seqlens,
+            host=host,
+        )
+    elif error is not None:
+        raise error
 
 
 def _check_local_origin(origin: int, end: int, q_len: int) -> None:
@@ -292,22 +363,24 @@ def _validate_paged(
     max_seqlen_q,
     backend,
     *,
+    layout=None,
     metadata=None,
     kv_origin=None,
     local=False,
 ) -> _PagedInputs:
+    hq, hk = _heads(layout)
     if q.ndim != 3:
-        raise ValueError("q must be [T, 32, 128]")
+        raise ValueError(f"q must be [T, {hq}, 128]")
     total = q.shape[0]
-    _check_bf16("q", q, (total, NUM_Q_HEADS, HEAD_DIM), q.device)
-    _check_bf16("gate", gate, (total, NUM_Q_HEADS * HEAD_DIM), q.device)
+    _check_bf16("q", q, (total, hq, HEAD_DIM), q.device)
+    _check_bf16("gate", gate, (total, hq * HEAD_DIM), q.device)
     if k_cache.ndim != 4:
-        raise ValueError("k_cache must be [pages, 16, 2, 128]")
+        raise ValueError(f"k_cache must be [pages, 16, {hk}, 128]")
     pages = k_cache.shape[0]
     if k_cache.shape[1] != PAGE_SIZE:
         raise ValueError(f"page size must be {PAGE_SIZE}")
-    _check_bf16("k_cache", k_cache, (pages, PAGE_SIZE, NUM_KV_HEADS, HEAD_DIM), q.device)
-    _check_bf16("v_cache", v_cache, (pages, PAGE_SIZE, NUM_KV_HEADS, HEAD_DIM), q.device)
+    _check_bf16("k_cache", k_cache, (pages, PAGE_SIZE, hk, HEAD_DIM), q.device)
+    _check_bf16("v_cache", v_cache, (pages, PAGE_SIZE, hk, HEAD_DIM), q.device)
     raw = (cu_seqlens_q, block_table, seq_lens, max_seqlen_q)
     if metadata is None:
         if any(x is None for x in raw):
@@ -526,6 +599,7 @@ def global_gated_attention_paged(
     rope: bool = False,
     layer_kind: str = "full_attention",
     metadata: _PagedStep | None = None,
+    layout=None,
 ) -> Tensor:
     """Prefill, chunked prefill and decode over a paged KV cache (no autograd).
 
@@ -548,6 +622,7 @@ def global_gated_attention_paged(
         max_seqlen_q,
         backend,
         metadata=metadata,
+        layout=layout,
     )
     offsets = inputs.offsets
     max_kv = inputs.max_kv
@@ -620,17 +695,25 @@ def _check_slots(slots: Tensor, capacity: int) -> None:
 
 
 def write_kv_cache(
-    k: Tensor, v: Tensor, k_cache: Tensor, v_cache: Tensor, slot_mapping: Tensor, *, backend: str
+    k: Tensor,
+    v: Tensor,
+    k_cache: Tensor,
+    v_cache: Tensor,
+    slot_mapping: Tensor,
+    *,
+    backend: str,
+    layout=None,
 ) -> None:
-    """Copy ``k/v [T, 2, 128]`` rows to cache slots (``page * 16 + row``); negative slots skip."""
+    """Copy ``[T, local KV heads, 128]`` rows to cache slots. Skip negative slots."""
 
     _check_backend(backend)
+    _, hk = _heads(layout)
     total = k.shape[0]
     _check_device(k)
-    _check_bf16("k", k, (total, NUM_KV_HEADS, HEAD_DIM), k.device)
-    _check_bf16("v", v, (total, NUM_KV_HEADS, HEAD_DIM), k.device)
-    if k_cache.ndim != 4 or k_cache.shape[1:] != (PAGE_SIZE, NUM_KV_HEADS, HEAD_DIM):
-        raise ValueError("caches must be [pages, 16, 2, 128]")
+    _check_bf16("k", k, (total, hk, HEAD_DIM), k.device)
+    _check_bf16("v", v, (total, hk, HEAD_DIM), k.device)
+    if k_cache.ndim != 4 or k_cache.shape[1:] != (PAGE_SIZE, hk, HEAD_DIM):
+        raise ValueError(f"caches must be [pages, 16, {hk}, 128]")
     _check_bf16("k_cache", k_cache, tuple(k_cache.shape), k.device)
     _check_bf16("v_cache", v_cache, tuple(k_cache.shape), k.device)
     if slot_mapping.dtype != torch.int64 or slot_mapping.shape != (total,):
@@ -650,10 +733,92 @@ def write_kv_cache(
         _cuda().gated_attention_write_kv_cache(k, v, k_cache, v_cache, slot_mapping)
 
 
+class _StackState:
+    ready = False
+
+    def __init__(self, cu):
+        self.lengths = cu[1:] if cu.numel() == 2 else cu[1:] - cu[:-1]
+
+
+@contextmanager
+def packed_attention_stack(cu_seqlens: Tensor, max_seqlen: int, *, layout, backend: str):
+    """Bind one packed microbatch to consecutive local/global training calls.
+
+    All TP ranks must enter and exit together. Use the yielded callable as
+    attend(q, k, v, gate, local=True/False). Only local work is allowed inside
+    the scope. Consume results outside the stack or in later local layers.
+    Exit checks every layer's mask and kind before permitting backward.
+    """
+    if layout is None:
+        raise ValueError("a stack requires a Muse KVHeadLayout")
+    _heads(layout)
+    error: Exception | None = None
+    host = None
+    cu = cu_seqlens
+    limit = 0
+    try:
+        _check_backend(backend)
+        if not isinstance(cu, Tensor):
+            raise ValueError("expected cu_seqlens tensor")
+        _check_device(cu)
+        _check_index("cu_seqlens", cu, 1, cu.device)
+        if not 2 <= cu.numel() <= 65536:
+            raise ValueError("invalid number of packed boundaries")
+        limit = int(max_seqlen)
+        cu = cu.clone()
+        host = cu.cpu().tolist()
+        _check_lengths(host, host[-1], limit)
+    except (ValueError, TypeError, OverflowError) as exc:
+        error = exc
+    layout.check_training(
+        error,
+        op=4,
+        backend=backend,
+        tokens=limit if error is None else 0,
+        tensors=(cu,),
+        offsets=cu,
+        host=host,
+    )
+    assert host is not None
+    state = _StackState(cu)
+    flags: list[int] = []
+    active = True
+
+    def attend(q, k, v, gate, *, local: bool):
+        if not active:
+            raise RuntimeError("attention stack has closed")
+        _validate_qkvg(q, k, v, gate, layout)
+        _check_alignment(q, k, v, gate, backend)
+        if q.device != cu.device or q.shape[0] != host[-1] or type(local) is not bool:
+            raise ValueError("inconsistent attention layer or packed token count")
+        mask = sum(int(t.requires_grad) << i for i, t in enumerate((q, k, v, gate)))
+        flags.append(mask | (int(local) << 4) | (int(torch.is_grad_enabled()) << 5))
+        return _GlobalGatedAttention.apply(q, k, v, gate, cu, limit, backend, local, layout, state)
+
+    try:
+        yield attend
+    except Exception as exc:
+        error = exc
+        raise
+    finally:
+        active = False
+        layout.check_training(
+            error, op=5, backend=backend, tokens=len(flags), tensors=(), layers=flags
+        )
+    state.ready = True
+
+
 class _GlobalGatedAttention(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, q, k, v, gate, cu_seqlens, max_seqlen, backend, local):
-        lengths = (cu_seqlens[1:] - cu_seqlens[:-1]).to(torch.int32)
+    def forward(ctx, q, k, v, gate, cu_seqlens, max_seqlen, backend, local, layout, stack=None):
+        ctx.layout = layout
+        ctx.stack = stack
+        if stack is not None:
+            lengths = stack.lengths
+        else:
+            lengths = (
+                cu_seqlens[1:] if cu_seqlens.numel() == 2 else cu_seqlens[1:] - cu_seqlens[:-1]
+            )
         result = _dispatch_forward(
             q,
             k,
@@ -680,9 +845,11 @@ class _GlobalGatedAttention(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, dy):
+        if ctx.stack is not None and not ctx.stack.ready:
+            raise RuntimeError("close the attention stack successfully before backward")
         q, k, v, gate, ob, lse, cu_seqlens = ctx.saved_tensors
         if dy is None:
-            return (None,) * 8
+            return (None,) * len(ctx.needs_input_grad)
         dy = dy.contiguous()
         if ctx.backend == "triton":
             with torch.cuda.device(q.device):
@@ -715,15 +882,15 @@ class _GlobalGatedAttention(torch.autograd.Function):
                 ctx.local,
             )
         needs = ctx.needs_input_grad
+        # All ranks checked the requires_grad mask in the forward handshake.
+        if ctx.layout is not None and (needs[1] or needs[2]):
+            dk, dv = ctx.layout.finish_dkv(dk, dv)
         return (
             dq if needs[0] else None,
             dk if needs[1] else None,
             dv if needs[2] else None,
             dgate if needs[3] else None,
-            None,
-            None,
-            None,
-            None,
+            *((None,) * (len(needs) - 4)),
         )
 
 
@@ -741,6 +908,7 @@ def global_gated_attention(
     scale: float | None = None,
     rope: bool = False,
     layer_kind: str = "full_attention",
+    layout=None,
 ) -> Tensor:
     """Differentiable training forward ``y = B(B(attention) * sigmoid(gate))``.
 
@@ -748,10 +916,25 @@ def global_gated_attention(
     deterministic contract backward (section 5) of the selected backend.
     """
 
-    _check_backend(backend)
-    _check_strict_request(window, softcap, scale, rope, layer_kind)
-    _validate_training(q, k, v, gate, cu_seqlens, max_seqlen)
-    return _GlobalGatedAttention.apply(q, k, v, gate, cu_seqlens, int(max_seqlen), backend, False)
+    _check_packed_tp(
+        q,
+        k,
+        v,
+        gate,
+        cu_seqlens,
+        max_seqlen,
+        backend,
+        layout,
+        local=False,
+        layer_kind=layer_kind,
+        window=window,
+        softcap=softcap,
+        scale=scale,
+        rope=rope,
+    )
+    return _GlobalGatedAttention.apply(
+        q, k, v, gate, cu_seqlens, int(max_seqlen), backend, False, layout
+    )
 
 
 __all__ = [

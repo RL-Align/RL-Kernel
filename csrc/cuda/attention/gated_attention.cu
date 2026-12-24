@@ -30,9 +30,19 @@
 namespace rlk_gated_attention {
 
 constexpr int D = 128;
-constexpr int HQ = 32;
-constexpr int HK = 2;
-constexpr int GROUP = HQ / HK;
+// Only the four contiguous Muse TP layouts reach these kernels.
+struct Heads {
+  int q;
+  int kv;
+  int group;
+};
+
+Heads local_heads(const torch::Tensor& q) {
+  TORCH_CHECK(q.dim() == 3 && q.size(2) == D, "gated attention: q must be [T, Hq, 128]");
+  const auto h = q.size(1);
+  TORCH_CHECK(h == 32 || h == 16 || h == 8 || h == 4, "gated attention: invalid Q head count");
+  return {static_cast<int>(h), h == 32 ? 2 : 1, h == 32 ? 16 : static_cast<int>(h)};
+}
 constexpr int BLOCK_N = 64;
 constexpr int CHUNK_KV = 512;
 constexpr int PAGE = 16;
@@ -374,6 +384,7 @@ __device__ __forceinline__ void merge_into(float run_m[2], float run_l[2], float
 }
 
 struct FwdParams {
+  Heads heads;
   bool local;
   const bf16* q;
   const bf16* gate;
@@ -403,7 +414,7 @@ __device__ __forceinline__ void store_pair(const FwdParams& p, int64_t tok, int 
   const float o0 = nonempty ? fadd(fdiv(a0, l_div), 0.0f) : 0.0f;
   const float o1 = nonempty ? fadd(fdiv(a1, l_div), 0.0f) : 0.0f;
   const bf16 b0 = __float2bfloat16_rn(o0), b1 = __float2bfloat16_rn(o1);
-  const int64_t off = tok * (HQ * D) + head * D + col;
+  const int64_t off = tok * (p.heads.q * D) + head * D + col;
   const __nv_bfloat162 gv = *reinterpret_cast<const __nv_bfloat162*>(p.gate + off);
   const float s0 = sigmoid_c(bf(gv.x), p.log2e), s1 = sigmoid_c(bf(gv.y), p.log2e);
   __nv_bfloat162 yv;
@@ -438,7 +449,7 @@ __global__ void __launch_bounds__(128) fwd_monolithic_kernel(FwdParams p) {
   const int start_m = tile * 64;
   if (start_m >= q_len) return;
   const int kv_len = p.seqlen_k[seq];
-  const int kv_head = head / GROUP;
+  const int kv_head = head / p.heads.group;
   float* run = run_all + warp * (64 * 32) + lane;
   float* spill = spill_all + warp * (64 * 32) + lane;
 
@@ -460,7 +471,7 @@ __global__ void __launch_bounds__(128) fwd_monolithic_kernel(FwdParams p) {
       const int r = j & 1;
       const int col = 16 * kk + 2 * t + 8 * (j >> 1);
       qa[kk][j] = valid[r] ? *reinterpret_cast<const uint32_t*>(
-                                 p.q + (tok[r] * HQ + head) * D + col)
+                                 p.q + (tok[r] * p.heads.q + head) * D + col)
                            : 0u;
     }
   }
@@ -517,9 +528,9 @@ __global__ void __launch_bounds__(32) fwd_split_partial_kernel(FwdParams p) {
 #pragma unroll
   for (int r = 0; r < 2; ++r) {
     const int row = g + 8 * r;
-    const int rq = row / GROUP;
+    const int rq = row / p.heads.group;
     valid[r] = rq < q_len;
-    head[r] = kv_head * GROUP + row % GROUP;
+    head[r] = kv_head * p.heads.group + row % p.heads.group;
     tok[r] = static_cast<int64_t>(q_start) + rq;
     qpos[r] = valid[r] ? kv_len - q_len + rq : -1;
   }
@@ -531,7 +542,7 @@ __global__ void __launch_bounds__(32) fwd_split_partial_kernel(FwdParams p) {
       const int r = j & 1;
       const int col = 16 * kk + 2 * t + 8 * (j >> 1);
       qa[kk][j] = valid[r] ? *reinterpret_cast<const uint32_t*>(
-                                 p.q + (tok[r] * HQ + head[r]) * D + col)
+                                 p.q + (tok[r] * p.heads.q + head[r]) * D + col)
                            : 0u;
     }
   }
@@ -546,7 +557,7 @@ __global__ void __launch_bounds__(32) fwd_split_partial_kernel(FwdParams p) {
 #pragma unroll
   for (int r = 0; r < 2; ++r) {
     if (!valid[r]) continue;
-    const int64_t state = (static_cast<int64_t>(chunk) * p.total_q + tok[r]) * HQ + head[r];
+    const int64_t state = (static_cast<int64_t>(chunk) * p.total_q + tok[r]) * p.heads.q + head[r];
     if (t == 0) {
       p.pm[state] = st.m[r];
       p.pl[state] = st.l[r];
@@ -572,7 +583,7 @@ __global__ void __launch_bounds__(64) fwd_split_merge_kernel(FwdParams p) {
   const int chunks = (kv_len + CHUNK_KV - 1) / CHUNK_KV - first;
   float m = NEG_INF, l = 0.0f, acc0 = 0.0f, acc1 = 0.0f;
   for (int c = 0; c < chunks; ++c) {
-    const int64_t state = (static_cast<int64_t>(c) * p.total_q + tok) * HQ + head;
+    const int64_t state = (static_cast<int64_t>(c) * p.total_q + tok) * p.heads.q + head;
     const float mc = p.pm[state], lc = p.pl[state];
     const float a0c = p.pacc[state * D + col], a1c = p.pacc[state * D + col + 1];
     const bool chunk_empty = mc == NEG_INF;
@@ -600,9 +611,9 @@ __global__ void __launch_bounds__(64) fwd_split_merge_kernel(FwdParams p) {
 // Preserve the residual of dy * s for dP. Rounding it away can flip the sign of dP1 - dP0.
 __global__ void __launch_bounds__(128) bwd_preprocess_kernel(
     const bf16* dy, const bf16* gate, const bf16* ob, bf16* d_o, bf16* d_o_lo, bf16* dgate,
-    int64_t total, float log2e) {
+    int64_t elements, float log2e) {
   const int64_t i = static_cast<int64_t>(blockIdx.x) * 128 + threadIdx.x;
-  if (i >= total * HQ * D) return;
+  if (i >= elements) return;
   const float dyf = bf(dy[i]);
   const float obf = bf(ob[i]);
   const float s = sigmoid_c(bf(gate[i]), log2e);
@@ -614,6 +625,7 @@ __global__ void __launch_bounds__(128) bwd_preprocess_kernel(
 }
 
 struct BwdParams {
+  Heads heads;
   bool local;
   const bf16* q;
   const bf16* k;
@@ -624,7 +636,7 @@ struct BwdParams {
   const float* delta;
   float* delta_out;
   bf16* dq;
-  float* pdk;  // [NUM_QCHUNKS, HEAD_GROUPS, workspace_rows, HK, D]
+  float* pdk;  // [NUM_QCHUNKS, HEAD_GROUPS, workspace_rows, p.heads.kv, D]
   float* pdv;
   const int* cu;
   int64_t total;
@@ -647,9 +659,9 @@ __global__ void __launch_bounds__(128) bwd_delta_kernel(BwdParams p) {
   const int length = p.cu[seq + 1] - start;
   const int start_m = tile * 64;
   if (start_m >= length) return;
-  const int kv_head = head / GROUP;
-  load_rows<128>(dos, p.d_o, start + start_m, head, HQ, min(64, length - start_m), tid);
-  load_rows<128>(dos_lo, p.d_o_lo, start + start_m, head, HQ, min(64, length - start_m), tid);
+  const int kv_head = head / p.heads.group;
+  load_rows<128>(dos, p.d_o, start + start_m, head, p.heads.q, min(64, length - start_m), tid);
+  load_rows<128>(dos_lo, p.d_o_lo, start + start_m, head, p.heads.q, min(64, length - start_m), tid);
   int rowi[2];
   int64_t tok[2];
   bool live[2];
@@ -671,7 +683,7 @@ __global__ void __launch_bounds__(128) bwd_delta_kernel(BwdParams p) {
       const int r = j & 1;
       const int col = 16 * kk + 2 * t + 8 * (j >> 1);
       qa[kk][j] = rowi[r] < length ? *reinterpret_cast<const uint32_t*>(
-                                         p.q + (tok[r] * HQ + head) * D + col)
+                                         p.q + (tok[r] * p.heads.q + head) * D + col)
                                    : 0u;
     }
   }
@@ -680,7 +692,7 @@ __global__ void __launch_bounds__(128) bwd_delta_kernel(BwdParams p) {
 #pragma unroll
   for (int kk = 0; kk < 8; ++kk) a_frag(da[kk], dos, warp * 16, 16 * kk, g, t);
   float delta[2] = {}, mass[2] = {}, center[2] = {};
-  KvSource kv{p.k, p.v, HK * D, p.cu, nullptr, 0, false};
+  KvSource kv{p.k, p.v, p.heads.kv * D, p.cu, nullptr, 0, false};
   const int end_n = min(length, start_m + 64);
   const int first_n = p.local ? max(start_m - LOCAL_WINDOW, 0) : 0;
   for (int n0 = first_n; n0 < end_n; n0 += BLOCK_N) {
@@ -738,10 +750,10 @@ __global__ void __launch_bounds__(128) bwd_dq_kernel(BwdParams p) {
   const int length = p.cu[seq + 1] - start;
   const int start_m = tile * 64;
   if (start_m >= length) return;
-  const int kv_head = head / GROUP;
-  load_rows<128>(dos, p.d_o, start + start_m, head, HQ, min(64, length - start_m), tid);
-  load_rows<128>(dos_lo, p.d_o_lo, start + start_m, head, HQ, min(64, length - start_m), tid);
-  load_rows<128>(qs, p.q, start + start_m, head, HQ, min(64, length - start_m), tid);
+  const int kv_head = head / p.heads.group;
+  load_rows<128>(dos, p.d_o, start + start_m, head, p.heads.q, min(64, length - start_m), tid);
+  load_rows<128>(dos_lo, p.d_o_lo, start + start_m, head, p.heads.q, min(64, length - start_m), tid);
+  load_rows<128>(qs, p.q, start + start_m, head, p.heads.q, min(64, length - start_m), tid);
   int rowi[2];
   int64_t tok[2];
   bool live[2];
@@ -762,7 +774,7 @@ __global__ void __launch_bounds__(128) bwd_dq_kernel(BwdParams p) {
   float dq[16][4];
 #pragma unroll
   for (int dt = 0; dt < 16; ++dt) dq[dt][0] = dq[dt][1] = dq[dt][2] = dq[dt][3] = 0.0f;
-  KvSource kv{p.k, p.v, HK * D, p.cu, nullptr, 0, false};
+  KvSource kv{p.k, p.v, p.heads.kv * D, p.cu, nullptr, 0, false};
   const int end_n = min(length, start_m + 64);
   const int first_n = p.local ? max(start_m - LOCAL_WINDOW, 0) : 0;
   for (int n0 = first_n; n0 < end_n; n0 += BLOCK_N) {
@@ -800,7 +812,7 @@ __global__ void __launch_bounds__(128) bwd_dq_kernel(BwdParams p) {
       __nv_bfloat162 out;
       out.x = __float2bfloat16_rn(fmul(dq[dt][2 * r], p.sm_scale));
       out.y = __float2bfloat16_rn(fmul(dq[dt][2 * r + 1], p.sm_scale));
-      *reinterpret_cast<__nv_bfloat162*>(p.dq + (tok[r] * HQ + head) * D + col) = out;
+      *reinterpret_cast<__nv_bfloat162*>(p.dq + (tok[r] * p.heads.q + head) * D + col) = out;
     }
   }
 }
@@ -819,7 +831,7 @@ __global__ void __launch_bounds__(128) bwd_dkdv_partial_kernel(BwdParams p, int 
   float* lse_s = reinterpret_cast<float*>(dos_lo + 64 * ROW);
   float* dlt_s = lse_s + 64;
   float* center_s = dlt_s + 64;
-  constexpr int GROUPS = GROUP / HEAD_GROUP;
+  const int GROUPS = p.heads.group / HEAD_GROUP;
   const int nb = blockIdx.x;
   // Keep grid.z equal to the batch, including packs of 8192+ short sequences.
   const int hg = blockIdx.y / NUM_QCHUNKS, chunk = blockIdx.y % NUM_QCHUNKS;
@@ -834,7 +846,7 @@ __global__ void __launch_bounds__(128) bwd_dkdv_partial_kernel(BwdParams p, int 
   const int c0 = min(chunk * chunk_len, length);
   const int c1 = min(c0 + chunk_len, length);
   const int stop_m = p.local ? min(c1, n0 + BLOCK_N - 1 + LOCAL_WINDOW) : c1;
-  KvSource kv{p.k, p.v, HK * D, p.cu, nullptr, 0, false};
+  KvSource kv{p.k, p.v, p.heads.kv * D, p.cu, nullptr, 0, false};
   if (n0 < c1 && c0 < stop_m) load_kv_tile<128>(ks, vs, kv, seq, kv_head, n0, length, tid);
   float dk[16][4], dv[16][4];
 #pragma unroll
@@ -847,13 +859,13 @@ __global__ void __launch_bounds__(128) bwd_dkdv_partial_kernel(BwdParams p, int 
   for (int r = 0; r < 2; ++r) key[r] = n0 + warp * 16 + g + 8 * r;
   const int first_m = n0 >= c1 ? stop_m : c0 + max(((n0 - c0) / 64) * 64, 0);
   for (int hh = 0; hh < HEAD_GROUP; ++hh) {
-    const int head = kv_head * GROUP + grp * HEAD_GROUP + hh;
+    const int head = kv_head * p.heads.group + grp * HEAD_GROUP + hh;
     for (int m0 = first_m; m0 < stop_m; m0 += 64) {
       const int count = min(64, c1 - m0);
       __syncthreads();
-      load_rows<128>(qs, p.q, start + m0, head, HQ, count, tid);
-      load_rows<128>(dos, p.d_o, start + m0, head, HQ, count, tid);
-      load_rows<128>(dos_lo, p.d_o_lo, start + m0, head, HQ, count, tid);
+      load_rows<128>(qs, p.q, start + m0, head, p.heads.q, count, tid);
+      load_rows<128>(dos, p.d_o, start + m0, head, p.heads.q, count, tid);
+      load_rows<128>(dos_lo, p.d_o_lo, start + m0, head, p.heads.q, count, tid);
       if (tid < 64) {
         const bool valid = tid < count;
         const int64_t tk = static_cast<int64_t>(start) + m0 + tid;
@@ -902,7 +914,7 @@ __global__ void __launch_bounds__(128) bwd_dkdv_partial_kernel(BwdParams p, int 
     if (key[r] >= length) continue;
     const int64_t ktok = static_cast<int64_t>(start) + key[r] - key_start;
     const int64_t base =
-        (((static_cast<int64_t>(chunk) * GROUPS + grp) * workspace_rows + ktok) * HK + kv_head) * D;
+        (((static_cast<int64_t>(chunk) * GROUPS + grp) * workspace_rows + ktok) * p.heads.kv + kv_head) * D;
 #pragma unroll
     for (int dt = 0; dt < 16; ++dt) {
       const int col = 8 * dt + 2 * t;
@@ -921,11 +933,12 @@ __device__ __forceinline__ float tree8(const float* part, int64_t base, int64_t 
   return fadd(fadd(fadd(c[0], c[1]), fadd(c[2], c[3])), fadd(fadd(c[4], c[5]), fadd(c[6], c[7])));
 }
 
-// Canonical tree (contract section 5): 8 chunk partials per group, then the 4 groups.
+// A TP4/8 rank owns only a subtree. Export unscaled FP32 roots in that case.
+template <int GROUPS, typename Out>
 __global__ void __launch_bounds__(128) bwd_combine_kernel(const float* pdk, const float* pdv,
-                                                          bf16* dk, bf16* dv, int64_t total,
+                                                          Out* dk, Out* dv, int64_t total,
                                                           float sm_scale) {
-  constexpr int GROUPS = GROUP / HEAD_GROUP;
+  const int HK = gridDim.y;
   const int64_t tok = blockIdx.x;
   const int kv_head = blockIdx.y;
   const int d = threadIdx.x;
@@ -938,10 +951,17 @@ __global__ void __launch_bounds__(128) bwd_combine_kernel(const float* pdk, cons
     gk[j] = tree8(pdk, base + j * stride_g, stride_c);
     gv[j] = tree8(pdv, base + j * stride_g, stride_c);
   }
-  const float tk = fmul(fadd(fadd(gk[0], gk[1]), fadd(gk[2], gk[3])), sm_scale);
-  const float tv = fadd(fadd(gv[0], gv[1]), fadd(gv[2], gv[3]));
-  dk[(tok * HK + kv_head) * D + d] = __float2bfloat16_rn(tk);
-  dv[(tok * HK + kv_head) * D + d] = __float2bfloat16_rn(tv);
+  if constexpr (GROUPS == 4) {
+    const float tk = fadd(fadd(gk[0], gk[1]), fadd(gk[2], gk[3]));
+    dk[base] = __float2bfloat16_rn(fmul(tk, sm_scale));
+    dv[base] = __float2bfloat16_rn(fadd(fadd(gv[0], gv[1]), fadd(gv[2], gv[3])));
+  } else if constexpr (GROUPS == 2) {
+    dk[base] = fadd(gk[0], gk[1]);
+    dv[base] = fadd(gv[0], gv[1]);
+  } else {
+    dk[base] = gk[0];
+    dv[base] = gv[0];
+  }
 }
 
 // One block per sequence. Only live page IDs matter. Do not read past the table
@@ -972,7 +992,9 @@ __global__ void write_kv_cache_kernel(const bf16* k, const bf16* v, bf16* kc, bf
   // The public API rejects out-of-range slots before any write. Keep the
   // vector stores in bounds even for a direct extension call.
   if (slot < 0 || slot >= capacity) return;
-  const int i = threadIdx.x;  // 32 threads x 8 BF16 = one [HK, D] row
+  // Eight BF16 values per thread, one block per complete local KV row.
+  const int HK = blockDim.x * 8 / D;
+  const int i = threadIdx.x;
   reinterpret_cast<uint4*>(kc + slot * HK * D)[i] = reinterpret_cast<const uint4*>(k + tok * HK * D)[i];
   reinterpret_cast<uint4*>(vc + slot * HK * D)[i] = reinterpret_cast<const uint4*>(v + tok * HK * D)[i];
 }
@@ -1004,16 +1026,16 @@ void check_i32(const torch::Tensor& t, const char* name) {
               "gated attention: ", name, " must be a contiguous CUDA int32 tensor");
 }
 
-void check_packed_kv(const torch::Tensor& k, const torch::Tensor& v, int64_t total) {
+void check_packed_kv(const torch::Tensor& k, const torch::Tensor& v, int64_t total, int HK) {
   TORCH_CHECK(k.dim() == 3 && k.size(0) == total && k.size(1) == HK && k.size(2) == D &&
                   v.sizes() == k.sizes(),
-              "gated attention: packed K/V must be [T, 2, 128]");
+              "gated attention: packed K/V must be [T, Hkv, 128]");
 }
 
-void check_cache(const torch::Tensor& k, const torch::Tensor& v) {
+void check_cache(const torch::Tensor& k, const torch::Tensor& v, int HK) {
   TORCH_CHECK(k.dim() == 4 && k.size(1) == PAGE && k.size(2) == HK && k.size(3) == D &&
                   v.sizes() == k.sizes(),
-              "gated attention: paged K/V must be [pages, 16, 2, 128]");
+              "gated attention: paged K/V must be [pages, 16, Hkv, 128]");
 }
 
 // Python checks each offset and sequence length in one host transfer. Check
@@ -1079,9 +1101,10 @@ std::vector<torch::Tensor> gated_attention_forward(
   check_alignment(gate, 4, "gate");
   check_i32(cu_seqlens_q, "cu_seqlens_q");
   check_i32(seqlen_k, "seqlen_k");
-  TORCH_CHECK(q.dim() == 3 && q.size(1) == HQ && q.size(2) == D, "gated attention: q must be [T, 32, 128]");
+  const Heads heads = local_heads(q);
+  const int HQ = heads.q, HK = heads.kv;
   TORCH_CHECK(gate.dim() == 2 && gate.size(0) == q.size(0) && gate.size(1) == HQ * D,
-              "gated attention: gate must be [T, 4096]");
+              "gated attention: gate must be [T, Hq * 128]");
   TORCH_CHECK(k.device() == q.device() && v.device() == q.device() && gate.device() == q.device() &&
                   cu_seqlens_q.device() == q.device() && seqlen_k.device() == q.device(),
               "gated attention: forward inputs must be on the Q device");
@@ -1097,10 +1120,10 @@ std::vector<torch::Tensor> gated_attention_forward(
     TORCH_CHECK(block_table->device() == q.device() && block_table->dim() == 2 &&
                     block_table->size(0) == batch && !save_aux,
                 "gated attention: expected inference block table on the Q device");
-    check_cache(k, v);
+    check_cache(k, v, HK);
   } else {
     check_i32(*kv_start, "kv_start");
-    check_packed_kv(k, v, total);
+    check_packed_kv(k, v, total, HK);
     // Backward indexes packed K/V with the same offsets as Q.
     TORCH_CHECK(kv_start->device() == q.device() && kv_start->dim() == 1 &&
                     kv_start->numel() == batch &&
@@ -1115,6 +1138,7 @@ std::vector<torch::Tensor> gated_attention_forward(
                       : torch::empty({0}, q.options().dtype(torch::kFloat32));
   if (total == 0) return {y, ob, lse};
   FwdParams p{};
+  p.heads = heads;
   p.q = reinterpret_cast<const bf16*>(q.data_ptr());
   p.gate = reinterpret_cast<const bf16*>(gate.data_ptr());
   p.y = reinterpret_cast<bf16*>(y.data_ptr());
@@ -1147,7 +1171,7 @@ std::vector<torch::Tensor> gated_attention_forward(
   TORCH_CHECK(seq_of_token->device() == q.device() && seq_of_token->dim() == 1 &&
                   seq_of_token->numel() == total,
               "gated attention: seq_of_token must be [T] on the Q device");
-  TORCH_CHECK(max_seqlen_q * GROUP <= 16, "gated attention: split serves single-token rows only");
+  TORCH_CHECK(max_seqlen_q <= 1, "gated attention: split serves single-token rows only");
   TORCH_CHECK(max_seqlen_k >= 0 && max_seqlen_k <= 131072, "gated attention: invalid max_seqlen_k");
   // A local decode row touches at most one extra partial chunk at the left edge.
   const int max_kv = local ? std::min(static_cast<int>(max_seqlen_k), LOCAL_WINDOW + CHUNK_KV - 1)
@@ -1186,19 +1210,20 @@ std::vector<torch::Tensor> gated_attention_backward(
   for (const auto* t : {&dy, &k, &v, &gate, &ob, &lse, &cu_seqlens}) {
     TORCH_CHECK(t->device() == q.device(), "gated attention: backward inputs must be on the Q device");
   }
-  TORCH_CHECK(q.dim() == 3 && q.size(1) == HQ && q.size(2) == D,
-              "gated attention: q must be [T, 32, 128]");
+  const Heads heads = local_heads(q);
+  const int HQ = heads.q, HK = heads.kv, GROUP = heads.group;
   const int64_t total = q.size(0);
   const int batch = check_grid(cu_seqlens, total, max_seqlen);
-  check_packed_kv(k, v, total);
+  check_packed_kv(k, v, total, HK);
   TORCH_CHECK(gate.dim() == 2 && gate.size(0) == total && gate.size(1) == HQ * D &&
                   dy.sizes() == gate.sizes() && ob.sizes() == gate.sizes(),
-              "gated attention: gate, dy and saved ob must be [T, 4096]");
+              "gated attention: gate, dy and saved ob must be [T, Hq * 128]");
   TORCH_CHECK(lse.dim() == 2 && lse.size(0) == HQ && lse.size(1) == total,
-              "gated attention: saved lse must be [32, T]");
+              "gated attention: saved lse must be [Hq, T]");
   auto dq = torch::empty_like(q);
-  auto dk = torch::empty_like(k);
-  auto dv = torch::empty_like(v);
+  const int groups = GROUP / HEAD_GROUP;
+  auto dk = torch::empty(k.sizes(), groups == 4 ? k.options() : k.options().dtype(torch::kFloat32));
+  auto dv = torch::empty_like(dk);
   auto dgate = torch::empty_like(gate);
   if (total == 0) return {dq, dk, dv, dgate};
   auto d_o = torch::empty_like(q);
@@ -1207,17 +1232,17 @@ std::vector<torch::Tensor> gated_attention_backward(
   bwd_preprocess_kernel<<<static_cast<unsigned>((total * HQ * D + 127) / 128), 128, 0, stream>>>(
       reinterpret_cast<const bf16*>(dy.data_ptr()), reinterpret_cast<const bf16*>(gate.data_ptr()),
       reinterpret_cast<const bf16*>(ob.data_ptr()), reinterpret_cast<bf16*>(d_o.data_ptr()),
-      reinterpret_cast<bf16*>(d_o_lo.data_ptr()), reinterpret_cast<bf16*>(dgate.data_ptr()), total,
+      reinterpret_cast<bf16*>(d_o_lo.data_ptr()), reinterpret_cast<bf16*>(dgate.data_ptr()), total * HQ * D,
       static_cast<float>(log2e));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
-  constexpr int GROUPS = GROUP / HEAD_GROUP;
   auto f32 = q.options().dtype(torch::kFloat32);
   // For one long sequence, reuse 1 GiB of FP32 scratch across key tiles.
   // Each key retains all eight query partials and the original reduction tree.
   const int64_t rows = batch == 1 ? std::min<int64_t>(total, 16384) : total;
-  auto pdk = torch::empty({NUM_QCHUNKS, GROUPS, rows, HK, D}, f32);
+  auto pdk = torch::empty({NUM_QCHUNKS, groups, rows, HK, D}, f32);
   auto pdv = torch::empty_like(pdk);
   BwdParams p{};
+  p.heads = heads;
   p.q = reinterpret_cast<const bf16*>(q.data_ptr());
   p.k = reinterpret_cast<const bf16*>(k.data_ptr());
   p.v = reinterpret_cast<const bf16*>(v.data_ptr());
@@ -1248,14 +1273,25 @@ std::vector<torch::Tensor> gated_attention_backward(
   for (int64_t first = 0; first < total; first += rows) {
     const int64_t count = std::min(rows, total - first);
     const unsigned key_tiles = batch == 1 ? static_cast<unsigned>((count + 63) / 64) : tiles;
-    bwd_dkdv_partial_kernel<<<dim3(key_tiles, HK * GROUPS * NUM_QCHUNKS, batch), 128, smem_kv,
+    bwd_dkdv_partial_kernel<<<dim3(key_tiles, HK * groups * NUM_QCHUNKS, batch), 128, smem_kv,
                                 stream>>>(p, static_cast<int>(first), rows);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    bwd_combine_kernel<<<dim3(static_cast<unsigned>(count), HK), D, 0, stream>>>(
-        pdk.data_ptr<float>(), pdv.data_ptr<float>(),
-        reinterpret_cast<bf16*>(dk.data_ptr()) + first * HK * D,
-        reinterpret_cast<bf16*>(dv.data_ptr()) + first * HK * D, rows,
-        static_cast<float>(sm_scale));
+    const dim3 grid(static_cast<unsigned>(count), HK);
+    const int64_t offset = first * HK * D;
+    if (groups == 4) {
+      bwd_combine_kernel<4, bf16><<<grid, D, 0, stream>>>(
+          pdk.data_ptr<float>(), pdv.data_ptr<float>(),
+          reinterpret_cast<bf16*>(dk.data_ptr()) + offset,
+          reinterpret_cast<bf16*>(dv.data_ptr()) + offset, rows, static_cast<float>(sm_scale));
+    } else if (groups == 2) {
+      bwd_combine_kernel<2, float><<<grid, D, 0, stream>>>(
+          pdk.data_ptr<float>(), pdv.data_ptr<float>(),
+          dk.data_ptr<float>() + offset, dv.data_ptr<float>() + offset, rows, 1.f);
+    } else {
+      bwd_combine_kernel<1, float><<<grid, D, 0, stream>>>(
+          pdk.data_ptr<float>(), pdv.data_ptr<float>(),
+          dk.data_ptr<float>() + offset, dv.data_ptr<float>() + offset, rows, 1.f);
+    }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
   return {dq, dk, dv, dgate};
@@ -1279,11 +1315,14 @@ void gated_attention_write_kv_cache(torch::Tensor k, torch::Tensor v, torch::Ten
               "gated attention: cache inputs must be on the K device");
   TORCH_CHECK(slot_mapping.dim() == 1, "gated attention: slot_mapping must be [T]");
   const int64_t total = slot_mapping.numel();
-  check_packed_kv(k, v, total);
-  check_cache(k_cache, v_cache);
+  TORCH_CHECK(k.dim() == 3 && (k.size(1) == 1 || k.size(1) == 2),
+              "gated attention: packed K/V require one or two KV heads");
+  const int HK = k.size(1);
+  check_packed_kv(k, v, total, HK);
+  check_cache(k_cache, v_cache, HK);
   if (total == 0) return;
   const c10::cuda::CUDAGuard guard(k.device());
-  write_kv_cache_kernel<<<static_cast<unsigned>(total), 32, 0, at::cuda::getCurrentCUDAStream()>>>(
+  write_kv_cache_kernel<<<static_cast<unsigned>(total), HK * D / 8, 0, at::cuda::getCurrentCUDAStream()>>>(
       reinterpret_cast<const bf16*>(k.data_ptr()), reinterpret_cast<const bf16*>(v.data_ptr()),
       reinterpret_cast<bf16*>(k_cache.data_ptr()), reinterpret_cast<bf16*>(v_cache.data_ptr()),
       slot_mapping.data_ptr<int64_t>(), k_cache.size(0) * PAGE);

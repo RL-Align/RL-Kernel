@@ -28,6 +28,11 @@ from dataclasses import dataclass
 import torch
 
 from rl_engine.contracts.operators.gated_attention import FLOOR_FRACTION, LOCAL_WINDOW, TAU_FLOORED
+from rl_engine.ops.attention.eager_gated_attention import (
+    NativeGlobalGatedAttentionOp,
+    NativeLocalGatedAttentionOp,
+    gated_attention_eager_bf16,
+)
 
 HEAD_DIM = 128
 NUM_Q_HEADS = 32
@@ -154,45 +159,6 @@ def gated_attention_fp32(
         attn = torch.cat(outs, 0) if outs else q32 + (k32.sum() + v32.sum()) * 0
         attn = attn.flatten(1)
         return attn * torch.sigmoid(g32)
-
-
-def gated_attention_eager_bf16(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    gate: torch.Tensor,
-    cu_seqlens: torch.Tensor,
-    *,
-    scale: float = SOFTMAX_SCALE,
-    window: int | None = None,
-) -> torch.Tensor:
-    """The pinned eager model path in BF16, per sequence.
-
-    ``matmul(q, kᵀ) * scaling`` in BF16, FP32 softmax cast back to BF16, BF16 ``P·V``,
-    then ``attn_output * torch.sigmoid(gate)`` with both factors in BF16.
-    """
-
-    outs = []
-    for start, end in _bounds(cu_seqlens):
-        length = end - start
-        if length == 0:
-            continue
-        qs = q[start:end].transpose(0, 1).unsqueeze(0)  # [1, Hq, L, D]
-        ks = k[start:end].transpose(0, 1).unsqueeze(0)
-        vs = v[start:end].transpose(0, 1).unsqueeze(0)
-        group = qs.shape[1] // ks.shape[1]
-        ks = ks.repeat_interleave(group, dim=1)
-        vs = vs.repeat_interleave(group, dim=1)
-        weights = torch.matmul(qs, ks.transpose(2, 3)) * scale
-        mask = torch.full((length, length), float("-inf"), device=q.device).triu(1)
-        if window is not None:
-            mask = mask + torch.full_like(mask, float("-inf")).tril(-window)
-        weights = weights + mask.to(weights.dtype)
-        weights = torch.softmax(weights, dim=-1, dtype=torch.float32).to(qs.dtype)
-        out = torch.matmul(weights, vs).transpose(1, 2).contiguous()  # [1, L, Hq, D]
-        outs.append(out.reshape(length, -1))
-    attn = torch.cat(outs, 0) if outs else q.flatten(1) + (k.sum() + v.sum()) * 0
-    return attn * torch.sigmoid(gate[: attn.shape[0]])
 
 
 # --------------------------------------------------------------------------- paged KV cache
@@ -417,6 +383,8 @@ def canonical_query_chunks(length: int, chunks: int = 8) -> Sequence[tuple[int, 
 
 
 __all__ = [
+    "GlobalGatedAttentionGold",
+    "LocalGatedAttentionGold",
     "NativeGlobalGatedAttentionOp",
     "NativeLocalGatedAttentionOp",
     "ATTENTION_BF16_ATOL",
@@ -442,33 +410,13 @@ __all__ = [
 ]
 
 
-class NativeGlobalGatedAttentionOp:
-    """WS1 harness entry for ``global_gated_attention``.
-
-    ``forward`` is the pinned eager BF16 model path; ``forward_fp32`` is the FP32 golden. Neither
-    is a strict backend: the strict kernels are the CUDA and Triton candidates.
-    """
-
-    def __call__(self, q, k, v, gate, cu_seqlens, max_seqlen):
-        return self.forward(q, k, v, gate, cu_seqlens, max_seqlen)
-
-    def forward(self, q, k, v, gate, cu_seqlens, max_seqlen):
-        del max_seqlen
-        return gated_attention_eager_bf16(q, k, v, gate, cu_seqlens)
+class GlobalGatedAttentionGold:
+    """Recompute scores, softmax and gate in FP32 independently of the eager backend."""
 
     def forward_fp32(self, q, k, v, gate, cu_seqlens, max_seqlen):
-        del max_seqlen
         return gated_attention_fp32(q, k, v, gate, cu_seqlens)
 
 
-class NativeLocalGatedAttentionOp:
-    backend = "pytorch"
-
-    def __call__(self, q, k, v, gate, cu_seqlens, max_seqlen):
-        return self.forward(q, k, v, gate, cu_seqlens, max_seqlen)
-
-    def forward(self, q, k, v, gate, cu_seqlens, max_seqlen):
-        return gated_attention_eager_bf16(q, k, v, gate, cu_seqlens, window=LOCAL_WINDOW)
-
+class LocalGatedAttentionGold:
     def forward_fp32(self, q, k, v, gate, cu_seqlens, max_seqlen):
         return gated_attention_fp32(q, k, v, gate, cu_seqlens, window=LOCAL_WINDOW)
