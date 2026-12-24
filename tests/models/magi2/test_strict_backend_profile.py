@@ -749,14 +749,10 @@ def test_pre_compare_checks_revisions_shape_and_operator_backends() -> None:
 
     # Two different approved backends for the same operator rejected before comparison.
     alt_reqs = tuple(
-        OperatorRequest(
-            r.operator,
-            (
-                "rlkernel.det_gemm.cublaslt_nosplitk.v1"
-                if r.operator == "det_gemm"
-                else r.requested_backend_id
-            ),
-            r.requested_dtype,
+        (
+            replace(r, requested_backend_id="rlkernel.det_gemm.cublaslt_nosplitk.v1")
+            if r.operator == "det_gemm"
+            else r
         )
         for r in MAGI2_CUDA_STRICT_PROFILE.default_requests()
     )
@@ -892,6 +888,185 @@ def test_per_operator_fp32_dtypes_and_real_det_gemm_ids() -> None:
     )
     assert [op.layer for op in layer_rep.operators] == [0, 1]
     assert StrictReadbackReport.from_dict(layer_rep.to_dict()) == layer_rep
+
+
+def test_swiglu7_requires_fp32_compute_and_fp32_io_adapters() -> None:
+    provider = StaticTestReadbackProvider(runtime=_cuda_runtime(), topology=Magi2Topology(1, 1, 1))
+    # Default requests cover all 9 operators (incl. fp32_io_adapters) and pass verification.
+    default_reqs = MAGI2_CUDA_STRICT_PROFILE.default_requests()
+    by_op = {r.operator: r for r in default_reqs}
+    assert "fp32_io_adapters" in by_op
+    assert by_op["fp32_io_adapters"].requested_dtype == "float32"
+    assert by_op["fp32_io_adapters"].compute_dtype == "float32"
+    assert by_op["modal_dense_swiglu7"].compute_dtype == "float32"
+    assert by_op["routed_expert_swiglu7"].compute_dtype == "float32"
+    assert by_op["modal_dense_swiglu7"].input_dtype == "bfloat16"
+    rep_def = verify_strict_readback(
+        MAGI2_CUDA_STRICT_PROFILE,
+        provider=provider,
+        requests=default_reqs,
+        shape=_reduced_shape(),
+    )
+    assert len(rep_def.operators) == 9
+
+    for op in ("modal_dense_swiglu7", "routed_expert_swiglu7"):
+        bid = MAGI2_CUDA_STRICT_PROFILE.approved_backends[op][0]
+        # Request with compute_dtype="bfloat16" must be rejected.
+        with pytest.raises(StrictBackendProfileError, match="approved compute dtypes"):
+            verify_strict_readback(
+                MAGI2_CUDA_STRICT_PROFILE,
+                provider=provider,
+                requests=(
+                    OperatorRequest(
+                        op, bid, "float32", input_dtype="bfloat16", compute_dtype="bfloat16"
+                    ),
+                ),
+                shape=_reduced_shape(),
+            )
+        # Request omitting compute_dtype + readback reporting compute_dtype="bfloat16" rejected.
+        bad_rb = OperatorReadback(op, bid, bid, "float32", "float32", compute_dtype="bfloat16")
+        bad_prov = StaticTestReadbackProvider(
+            runtime=_cuda_runtime(),
+            topology=Magi2Topology(1, 1, 1),
+            overrides={op: bad_rb},
+        )
+        with pytest.raises(StrictBackendProfileError, match="approved compute dtypes"):
+            verify_strict_readback(
+                MAGI2_CUDA_STRICT_PROFILE,
+                provider=bad_prov,
+                requests=(OperatorRequest(op, bid, "float32"),),
+                shape=_reduced_shape(),
+            )
+        # Readback omitting compute_dtype completely must also be rejected.
+        missing_compute_rb = OperatorReadback(
+            op, bid, bid, "float32", "float32", compute_dtype=None
+        )
+        missing_prov = StaticTestReadbackProvider(
+            runtime=_cuda_runtime(),
+            topology=Magi2Topology(1, 1, 1),
+            overrides={op: missing_compute_rb},
+        )
+        with pytest.raises(StrictBackendProfileError, match="must declare compute_dtype"):
+            verify_strict_readback(
+                MAGI2_CUDA_STRICT_PROFILE,
+                provider=missing_prov,
+                requests=(OperatorRequest(op, bid, "float32"),),
+                shape=_reduced_shape(),
+            )
+
+    # input_dtype drift and unapproved input_dtype must be caught.
+    sw_bid = MAGI2_CUDA_STRICT_PROFILE.approved_backends["modal_dense_swiglu7"][0]
+    with pytest.raises(StrictBackendProfileError, match="input_dtype"):
+        verify_strict_readback(
+            MAGI2_CUDA_STRICT_PROFILE,
+            provider=provider,
+            requests=(
+                OperatorRequest(
+                    "modal_dense_swiglu7",
+                    sw_bid,
+                    "float32",
+                    input_dtype="float16",
+                    compute_dtype="float32",
+                ),
+            ),
+            shape=_reduced_shape(),
+        )
+    drift_rb = OperatorReadback(
+        "modal_dense_swiglu7",
+        sw_bid,
+        sw_bid,
+        "float32",
+        "float32",
+        input_dtype="float32",
+        compute_dtype="float32",
+    )
+    drift_prov = StaticTestReadbackProvider(
+        runtime=_cuda_runtime(),
+        topology=Magi2Topology(1, 1, 1),
+        overrides={"modal_dense_swiglu7": drift_rb},
+    )
+    with pytest.raises(StrictBackendProfileError, match="input_dtype drift"):
+        verify_strict_readback(
+            MAGI2_CUDA_STRICT_PROFILE,
+            provider=drift_prov,
+            requests=(
+                OperatorRequest(
+                    "modal_dense_swiglu7",
+                    sw_bid,
+                    "float32",
+                    input_dtype="bfloat16",
+                    compute_dtype="float32",
+                ),
+            ),
+            shape=_reduced_shape(),
+        )
+
+    # fp32_io_adapters rejects BF16.
+    io_bid = MAGI2_CUDA_STRICT_PROFILE.approved_backends["fp32_io_adapters"][0]
+    with pytest.raises(StrictBackendProfileError, match="not in approved dtypes"):
+        verify_strict_readback(
+            MAGI2_CUDA_STRICT_PROFILE,
+            provider=provider,
+            requests=(OperatorRequest("fp32_io_adapters", io_bid, "bfloat16"),),
+            shape=_reduced_shape(),
+        )
+
+    # TorchRuntimeReadbackProvider looks up by (operator, layer) cleanly.
+    r0 = OperatorRequest("mhc_sinkhorn", "cuda.magi2.mhc_sinkhorn", "bfloat16", layer=0)
+    r1 = OperatorRequest("mhc_sinkhorn", "cuda.magi2.mhc_sinkhorn", "bfloat16", layer=1)
+    rb0 = OperatorReadback(
+        "mhc_sinkhorn",
+        "cuda.magi2.mhc_sinkhorn",
+        "cuda.magi2.mhc_sinkhorn",
+        "bfloat16",
+        "bfloat16",
+        layer=0,
+    )
+    rb1 = OperatorReadback(
+        "mhc_sinkhorn",
+        "cuda.magi2.mhc_sinkhorn",
+        "cuda.magi2.mhc_sinkhorn",
+        "bfloat16",
+        "bfloat16",
+        layer=1,
+    )
+    tp = TorchRuntimeReadbackProvider(
+        topology=Magi2Topology(1, 1, 1),
+        operator_readbacks={r0.key: rb0, r1.key: rb1},
+    )
+    assert tp.read_operator_readbacks((r0, r1)) == (rb0, rb1)
+
+    # Mixed None/int layer mismatch raises StrictBackendProfileError (not TypeError).
+    reqs_none = tuple(
+        (
+            OperatorRequest("mhc_sinkhorn", "cuda.magi2.mhc_sinkhorn", "bfloat16", layer=None)
+            if r.operator == "mhc_sinkhorn"
+            else r
+        )
+        for r in default_reqs
+    )
+    reqs_l0 = tuple(
+        (
+            OperatorRequest("mhc_sinkhorn", "cuda.magi2.mhc_sinkhorn", "bfloat16", layer=0)
+            if r.operator == "mhc_sinkhorn"
+            else r
+        )
+        for r in default_reqs
+    )
+    t_none = _build_trace(
+        verify_strict_readback(
+            MAGI2_CUDA_STRICT_PROFILE, provider=provider, requests=reqs_none, shape=_reduced_shape()
+        ),
+        tensor_value=1.0,
+    )
+    t_l0 = _build_trace(
+        verify_strict_readback(
+            MAGI2_CUDA_STRICT_PROFILE, provider=provider, requests=reqs_l0, shape=_reduced_shape()
+        ),
+        tensor_value=1.0,
+    )
+    with pytest.raises(StrictBackendProfileError, match="operator readback mismatch"):
+        compare_traces_under_strict_profile(t_none, t_l0, profile=MAGI2_CUDA_STRICT_PROFILE)
 
 
 def test_partial_trace_and_runtime_env_mismatch_rejected_before_compare() -> None:
