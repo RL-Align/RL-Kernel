@@ -22,9 +22,19 @@ from rl_engine.models.muse_glimmer.model import (
     decoder_layer,
     embed,
 )
-from rl_engine.models.muse_glimmer.paged import MuseStepLayout
-from rl_engine.models.muse_glimmer.workload import MuseGlimmerWorkloadError
-from tests.models.muse_glimmer.l1_toy import run_chunks, tokens, toy_model
+from rl_engine.models.muse_glimmer.paged import MuseKVPool, MuseLayerKV, MuseStepKV, MuseStepLayout
+from rl_engine.models.muse_glimmer.workload import (
+    FULL_ATTENTION,
+    SLIDING_ATTENTION,
+    MuseGlimmerWorkloadError,
+)
+from tests.models.muse_glimmer.l1_toy import (
+    regroup_step,
+    run_chunks,
+    tokens,
+    toy_model,
+    vllm_style_groups,
+)
 
 VOCAB = 512
 
@@ -112,6 +122,124 @@ def test_paged_layout_is_not_a_training_layout(model8):
     layout = MuseStepLayout.from_lens([3], starts=[5])
     with pytest.raises(ValueError, match="whole sequences"):
         model8.forward_train(tokens(3, VOCAB, seed=0), layout)
+
+
+def test_vllm_style_cache_groups_match_training(model8):
+    """Several single-kind groups, each with its own table over permuted pages (vLLM's hybrid
+    allocator), give the same bytes as one table per kind; so does a pre-opened layer list."""
+    n, pages = 2700, 176
+    ids = tokens(n, VOCAB, seed=4)
+    (train,) = _train(model8, [ids])
+    groups = vllm_style_groups(model8.config.layer_types)
+    assert groups == ("sliding0", "sliding1", "sliding2", "full") * 2
+    g = torch.Generator().manual_seed(0)
+    perms = {group: torch.randperm(pages, generator=g) for group in set(groups)}
+    pool = model8.new_kv_pool({SLIDING_ATTENTION: pages, FULL_ATTENTION: pages})
+    pool.add("a")
+    rows, start = [], 0
+    for i, chunk in enumerate((700, 1400, 460, 1, 139)):  # evicts at 2560
+        layout, step = pool.prepare(["a"], [chunk])
+        feed = ids[start : start + chunk]
+        grouped = regroup_step(step, groups, perms)
+        if i % 2:
+            rows.append(model8.forward_paged(feed, layout, grouped))
+        else:
+            with grouped.open(layout, backend="reference") as layer_kv:
+                rows.append(model8.forward_paged(feed, layout, layer_kv))
+        start += chunk
+    assert pool._seqs["a"].origin == 512
+    assert torch.equal(torch.cat(rows), train)
+
+
+def test_step_kv_refuses_inconsistent_groups(model8):
+    pool = model8.new_kv_pool({SLIDING_ATTENTION: 8, FULL_ATTENTION: 8})
+    pool.add("a")
+    layout, step = pool.prepare(["a"], [5])
+    ids = tokens(5, VOCAB, seed=0)
+    bad = {
+        "mixes attention kinds": dict(layer_groups=("x",) * 8),
+        "no block table": dict(layer_groups=vllm_style_groups(model8.config.layer_types)),
+        "kv_origin is required": dict(kv_origin={}),
+        "kv_origin is required for sliding groups and refused": dict(
+            kv_origin={**step.kv_origin, FULL_ATTENTION: step.kv_origin[SLIDING_ATTENTION]}
+        ),
+    }
+    for message, change in bad.items():
+        broken = MuseStepKV(**{**step.__dict__, **change})
+        with pytest.raises(ValueError, match=message):
+            model8.forward_paged(ids, layout, broken)
+    with step.open(layout, backend="reference") as layer_kv:
+        with pytest.raises(ValueError, match="one MuseLayerKV per loaded layer"):
+            model8.forward_paged(ids, layout, layer_kv[:-1])
+        first = layer_kv[0]
+        unopened = [MuseLayerKV(first.k_cache, first.v_cache, first.block_table, first.write_slots)]
+        with pytest.raises(ValueError, match="open paged_attention_step"):
+            model8.forward_paged(ids, layout, unopened + layer_kv[1:])
+
+
+@pytest.mark.parametrize("kind", [SLIDING_ATTENTION, FULL_ATTENTION])
+def test_pool_serves_one_kind_only(kind):
+    """A pool for one attention kind allocates, evicts and builds a step for that kind alone
+    (the per-layer benchmark's decode setup)."""
+    pool = MuseKVPool([kind], kv_heads=2, pages={kind: 4 * (4096 // 16 + 2)})
+    seqs = list(range(4))
+    for s in seqs:
+        pool.add(s)
+    pool.prepare(seqs, [4095] * 4)
+    layout, step = pool.prepare(seqs, [1] * 4)
+    assert set(step.tables) == set(step.slots) == {kind}
+    assert set(step.kv_origin) == ({kind} if kind == SLIDING_ATTENTION else set())
+    if kind == SLIDING_ATTENTION:
+        assert step.kv_origin[kind].tolist() == [2048] * 4  # (4095 - 2047) // 512 * 512
+        assert step.tables[kind].shape == (4, (4096 - 2048) // 16)
+    else:
+        assert step.tables[kind].shape == (4, 4096 // 16)
+    with step.open(layout, backend="reference") as layer_kv:
+        assert len(layer_kv) == 1 and layer_kv[0].write_slots.shape == (4,)
+    with pytest.raises(ValueError, match="no layer uses"):
+        MuseKVPool([kind], kv_heads=2, pages={SLIDING_ATTENTION: 1, FULL_ATTENTION: 1})
+
+
+def test_pool_prepare_is_all_or_nothing():
+    kinds = [SLIDING_ATTENTION, FULL_ATTENTION]
+    pool = MuseKVPool(kinds, kv_heads=2, pages={SLIDING_ATTENTION: 64, FULL_ATTENTION: 10})
+    pool.add("a")
+    pool.add("b")
+    pool.prepare(["a"], [100])  # 7 full pages
+    free = {k: list(v) for k, v in pool._free.items()}
+    pages = {k: list(v) for k, v in pool._seqs["a"].pages.items()}
+    with pytest.raises(RuntimeError, match="full_attention"):
+        pool.prepare(["a", "b"], [10, 50])  # a fits, b does not
+    assert pool._free == free and pool._seqs["a"].pages == pages
+    assert (pool.length("a"), pool.length("b")) == (100, 0)
+    # Pages a sequence frees by eviction in a step are available to that step.
+    big = MuseKVPool([SLIDING_ATTENTION], kv_heads=2, pages={SLIDING_ATTENTION: 160})
+    big.add("a")
+    big.prepare(["a"], [2559])  # 160 pages
+    big.prepare(["a"], [512])  # evicts 32 pages (origin 512), then needs 32 more
+    assert big._seqs["a"].origin == 512 and len(big._free[SLIDING_ATTENTION]) == 0
+
+
+def test_forward_train_is_the_same_with_and_without_autograd(model8):
+    """verl's old-logprob pass runs under no_grad and the actor pass with grad: same bytes."""
+    w = model8.weights
+    ids = tokens(300, VOCAB, seed=6)
+    layout = MuseStepLayout.from_lens([200, 99, 1])
+    with torch.no_grad():
+        want = model8.forward_train(ids, layout)
+        want_logp = model8.selected_logprob(want, torch.roll(ids, -1))
+    params = [w.lm_head, w.layers[0].q_proj, w.layers[5].mlp_up_proj]
+    for recompute in (False, True):
+        for p in params:
+            p.requires_grad_(True)
+        try:
+            hidden = model8.forward_train(ids, layout, recompute=recompute)
+            logp = model8.selected_logprob(hidden, torch.roll(ids, -1))
+            assert hidden.requires_grad and logp.requires_grad
+        finally:
+            for p in params:
+                p.requires_grad_(False)
+        assert torch.equal(hidden.detach(), want) and torch.equal(logp.detach(), want_logp)
 
 
 def test_recompute_matches_saved_activations(model8):

@@ -2,8 +2,9 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 """L1 Muse Glimmer model on the strict GPU kernels (SM80+): train == prefill == chunked
 prefill == decode bitwise and batch-composition invariance, on a toy with the real head
-layout (32 query heads, 2 KV heads, head width 128). The CUDA softcap LM head is SM90 only,
-so below SM90 the CUDA run takes its selected log-probabilities from Triton."""
+layout (32 query heads, 2 KV heads, head width 128), vLLM-style KV-cache groups and autograd
+on or off. The CUDA softcap LM head is SM90 only, so below SM90 the CUDA run takes its selected
+log-probabilities from Triton."""
 
 from __future__ import annotations
 
@@ -11,7 +12,13 @@ import pytest
 import torch
 
 from rl_engine.models.muse_glimmer.paged import MuseStepLayout
-from tests.models.muse_glimmer.l1_toy import run_chunks, tokens, toy_model
+from tests.models.muse_glimmer.l1_toy import (
+    regroup_step,
+    run_chunks,
+    tokens,
+    toy_model,
+    vllm_style_groups,
+)
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None, reason="requires NVIDIA GPU"
@@ -95,23 +102,45 @@ def test_batch_composition_invariance(model):
         assert torch.equal(got[s], alone[s]), s
 
 
+def test_vllm_style_cache_groups_match_training(model):
+    n, pages = 2700, 176
+    ids = tokens(n, VOCAB, seed=4)
+    with torch.no_grad():
+        (train,) = _train(model, [ids])
+    groups = vllm_style_groups(model.config.layer_types)
+    g = torch.Generator().manual_seed(0)
+    perms = {group: torch.randperm(pages, generator=g) for group in set(groups)}
+    pool = model.new_kv_pool({"sliding_attention": pages, "full_attention": pages})
+    pool.add("a")
+    rows, start = [], 0
+    for chunk in (700, 1400, 460, 1, 139):  # evicts at 2560
+        layout, step = pool.prepare(["a"], [chunk])
+        feed = ids[start : start + chunk].cuda()
+        rows.append(model.forward_paged(feed, layout, regroup_step(step, groups, perms)))
+        start += chunk
+    assert pool._seqs["a"].origin == 512
+    assert torch.equal(torch.cat(rows), train)
+
+
 def test_training_backward_runs_and_recompute_matches(model):
     w = model.weights
     params = [w.lm_head, w.layers[0].q_proj, w.layers[3].mlp_down_proj]
     ids = tokens(300, VOCAB, seed=5).cuda()
     layout = MuseStepLayout.from_lens([200, 100], device="cuda")
+    with torch.no_grad():
+        want = model.selected_logprob(model.forward_train(ids, layout), torch.roll(ids, -1))
     results = []
     for recompute in (False, True):
         for p in params:
             p.requires_grad_(True)
         try:
             hidden = model.forward_train(ids, layout, recompute=recompute)
-            loss = model.selected_logprob(hidden, torch.roll(ids, -1)).sum()
-            grads = torch.autograd.grad(loss, params)
+            logp = model.selected_logprob(hidden, torch.roll(ids, -1))
+            grads = torch.autograd.grad(logp.sum(), params)
         finally:
             for p in params:
                 p.requires_grad_(False)
-        results.append((loss.detach(), grads))
+        results.append((logp.detach(), grads))
     (l0, g0), (l1, g1) = results
-    assert torch.equal(l0, l1)
+    assert torch.equal(l0, want) and torch.equal(l1, want)  # autograd on == off
     assert all(torch.isfinite(a).all() and torch.equal(a, b) for a, b in zip(g0, g1))

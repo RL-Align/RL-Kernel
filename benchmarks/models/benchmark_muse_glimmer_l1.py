@@ -24,7 +24,12 @@ import torch.nn.functional as F
 
 from rl_engine.models.muse_glimmer import model as m
 from rl_engine.models.muse_glimmer.paged import MuseKVPool
-from rl_engine.models.muse_glimmer.workload import FULL_ATTENTION, SLIDING_ATTENTION, load_manifest
+from rl_engine.models.muse_glimmer.workload import (
+    FULL_ATTENTION,
+    SLIDING_ATTENTION,
+    VARIANTS,
+    load_manifest,
+)
 
 H, FFN, HQ, HK, D = 6656, 19968, 32, 2, 128
 
@@ -174,7 +179,7 @@ def _groups(kernels, w_i, x, layout, kv, native_attention):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--backend", default="cuda", choices=["cuda", "triton"])
-    parser.add_argument("--variant", default="1.0", choices=["1.0", "1.5"])
+    parser.add_argument("--variant", default="1.0", choices=sorted(VARIANTS))
     parser.add_argument("--tokens", type=int, default=8192)
     parser.add_argument("--batch", type=int, default=64)
     parser.add_argument("--context", type=int, default=8192)
@@ -198,10 +203,12 @@ def main():
                         pages={kind: args.batch * (args.context // 16 + 2)},
                         device="cuda",
                     )
-                    for b in range(args.batch):
+                    seqs = list(range(args.batch))
+                    for b in seqs:
                         pool.add(b)
-                        pool._seqs[b].length = args.context - 1
-                    layout, step = pool.prepare(list(range(args.batch)), [1] * args.batch)
+                    # Allocate the context without running it (zero KV), then one decode token.
+                    pool.prepare(seqs, [args.context - 1] * args.batch)
+                    layout, step = pool.prepare(seqs, [1] * args.batch)
                     opened = step.open(layout, backend=args.backend)
                     (kv_i,) = opened.__enter__()
                 t = layout.num_tokens

@@ -7,6 +7,8 @@ from __future__ import annotations
 import torch
 
 from rl_engine.models.muse_glimmer.model import MuseModel, MuseWeights
+from rl_engine.models.muse_glimmer.paged import MuseStepKV
+from rl_engine.models.muse_glimmer.workload import FULL_ATTENTION, SLIDING_ATTENTION
 from tools.weights.make_museglimmer_toy_checkpoint import make_toy_checkpoint
 
 
@@ -39,3 +41,31 @@ def run_chunks(model, pool, seq_ids, ids, chunks):
         for i, s in enumerate(names):
             out[s].append(hidden[offsets[i] : offsets[i + 1]])
     return {s: torch.cat(rows) for s, rows in out.items()}
+
+
+def vllm_style_groups(layer_types, sliding_groups=3):
+    """vLLM's hybrid grouping: one full group, sliding layers split ``sliding[j::3]``."""
+    groups, j = [], 0
+    for kind in layer_types:
+        if kind == FULL_ATTENTION:
+            groups.append("full")
+        else:
+            groups.append(f"sliding{j % sliding_groups}")
+            j += 1
+    return tuple(groups)
+
+
+def regroup_step(step, groups, perms):
+    """The pool's per-kind step as per-group tables over each group's own page placement."""
+    tables, slots, origin = {}, {}, {}
+    for group in set(groups):
+        kind = step.layer_types[groups.index(group)]
+        perm = perms[group].to(step.tables[kind].device)
+        tables[group] = perm[step.tables[kind].long()].int()
+        s = step.slots[kind]
+        slots[group] = perm[s // 16] * 16 + s % 16
+        if kind == SLIDING_ATTENTION:
+            origin[group] = step.kv_origin[kind]
+    return MuseStepKV(
+        step.layer_types, step.k_caches, step.v_caches, tables, slots, origin, layer_groups=groups
+    )

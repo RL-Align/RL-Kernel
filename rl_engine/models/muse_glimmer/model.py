@@ -656,22 +656,42 @@ def forward_paged(
     weights: MuseWeights,
     input_ids: Tensor,
     layout: MuseStepLayout,
-    kv: MuseStepKV,
+    kv: MuseStepKV | Sequence[MuseLayerKV],
     *,
     kernels: MuseKernels,
 ) -> Tensor:
     """Final-normed BF16 hidden of one prefill / chunked-prefill / decode step over paged KV.
 
-    Each attention kind's metadata is validated once when the step opens; the layer loop
-    itself issues no host synchronization of its own.
+    ``kv`` is a :class:`MuseStepKV`, whose groups' metadata is validated once as the step
+    opens, or one already opened :class:`MuseLayerKV` per layer (an engine that maps its own
+    KV-cache groups, or validates outside a graph capture). The layer loop still reads the
+    host: ``write_kv_cache`` checks its slots on every layer, and the Triton F2 checks
+    positions on every sliding layer, so this step is not CUDA-graph capturable.
     """
     _check_layout(weights, input_ids, layout)
-    if tuple(kv.layer_types) != weights.config.layer_types:
-        raise ValueError("KV caches do not match the loaded layers")
+    if isinstance(kv, MuseStepKV):
+        if tuple(kv.layer_types) != weights.config.layer_types:
+            raise ValueError("KV caches do not match the loaded layers")
+        with kv.open(layout, backend=kernels.backend) as layer_kv:
+            return _paged_layers(weights, input_ids, layout, layer_kv, kernels)
+    layer_kv = list(kv)
+    if len(layer_kv) != len(weights.layers):
+        raise ValueError("need one MuseLayerKV per loaded layer")
+    if any(not isinstance(kv_i, MuseLayerKV) or kv_i.metadata is None for kv_i in layer_kv):
+        raise ValueError("each MuseLayerKV needs its open paged_attention_step metadata")
+    return _paged_layers(weights, input_ids, layout, layer_kv, kernels)
+
+
+def _paged_layers(
+    weights: MuseWeights,
+    input_ids: Tensor,
+    layout: MuseStepLayout,
+    layer_kv: Sequence[MuseLayerKV],
+    kernels: MuseKernels,
+) -> Tensor:
     x = embed(weights, input_ids)
-    with kv.open(layout, backend=kernels.backend) as layer_kv:
-        for w_i, kv_i in zip(weights.layers, layer_kv, strict=True):
-            x = decoder_layer(w_i, x, layout, weights.tp, kv_i, kernels=kernels)
+    for w_i, kv_i in zip(weights.layers, layer_kv, strict=True):
+        x = decoder_layer(w_i, x, layout, weights.tp, kv_i, kernels=kernels)
     return final_norm(x.residual, weights.norm, eps=weights.config.rms_eps)
 
 
@@ -699,7 +719,9 @@ class MuseModel:
     def forward_train(self, input_ids: Tensor, layout: MuseStepLayout, **kw) -> Tensor:
         return forward_train(self.weights, input_ids, layout, kernels=self.kernels, **kw)
 
-    def forward_paged(self, input_ids: Tensor, layout: MuseStepLayout, kv: MuseStepKV) -> Tensor:
+    def forward_paged(
+        self, input_ids: Tensor, layout: MuseStepLayout, kv: MuseStepKV | Sequence[MuseLayerKV]
+    ) -> Tensor:
         return forward_paged(self.weights, input_ids, layout, kv, kernels=self.kernels)
 
     def selected_logprob(self, hidden: Tensor, target_ids: Tensor) -> Tensor:
