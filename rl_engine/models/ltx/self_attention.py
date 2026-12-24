@@ -15,10 +15,12 @@ its tokens. ``attention.py`` and ``rope.py`` name theirs.
 
 No tier is defined for the whole module in BF16, where the roundings of all steps add up. Its
 gradients can miss the *attention* tier, also if Q and K are independent, and no class of inputs is
-known to be safe. On an RTX PRO 6000 Blackwell with torch 2.13.0 and random inputs, the hidden-state
-gradient reached 1.17 times the limit at 672 tokens (1 of 24 seeds was above 1). At 6,144 tokens it
-reached 0.76 (17 runs), and 0.95 if the tokens share a vector (8 runs). The tests name the inputs
-for which they hold a tier.
+known to be safe. ``to_q.weight`` and ``to_k.weight`` miss most: in a sweep of 216 runs with random
+inputs at 672 and 6,144 tokens they were above the limit in 216 and 215, by up to 61.8 and 56.1
+times. Those two maxima are at 6,144 tokens that share a vector, with Q, K and V biases of standard
+deviation 1. The hidden-state gradient reached 0.94 times the limit in this sweep, and 1.17 in one
+of 5 other runs at 672 tokens. (RTX PRO 6000 Blackwell, driver 580.105.08, torch 2.13.0.) The tests
+name the inputs for which they hold a tier.
 """
 
 from __future__ import annotations
@@ -83,7 +85,8 @@ class SelfAttention(torch.nn.Module):
         same output bits in both forms, at one batch size and with finite attention: only the mixed
         form spreads NaN or Inf from there.
 
-        ``hidden`` should be contiguous. A transposed one gives other bits, in the reference too.
+        ``hidden`` should be contiguous, which row 18 must ensure. A transposed one is accepted and
+        gives other bits, in the reference too.
 
         Not checked: whether ``hidden`` is normalized and modulated, and whether ``keep`` is the row
         of this block and stream. Row 18 binds both.
@@ -124,7 +127,7 @@ def gated_residual(
     """Return ``state + update * gate`` as a new tensor. ``state`` is never changed in place.
 
     All three are ``[B, T, width]``. With ``samplewise``, the gate has one value for all tokens of a
-    sample instead: ``[B, 1, width]``, or ``[B, 1, 1]`` for a mask.
+    sample instead: ``[B, 1, width]``, or ``[B, 1, 1]`` for a mask. NaN and Inf propagate.
 
     Not checked: whether ``gate`` is the gate of this stream and sublayer, and not its shift or
     scale. Rows 10, 16 and 18 own that.

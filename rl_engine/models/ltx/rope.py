@@ -12,8 +12,9 @@ Only the FP64 base grid is implemented, which the reference uses if the checkpoi
 ``frequencies_precision = "float64"``. Row 01 records that value and row 20 compares it.
 
 The rotation is *elementwise* (``docs/contracts/ws1-numerical-precision-standard.md``). In BF16 it
-rounds three times, as in the reference, and its gradient can miss that tier behind attention,
-whose Q and K gradients have a few very large values. No class of such inputs is known to be safe.
+rounds twice, as in the reference: ``x * cos``, and the end of ``addcmul``. Its gradient can miss
+that tier behind attention, whose Q and K gradients have a few very large values. No class of such
+inputs is known to be safe.
 
 Only types, shapes, dtypes and devices are checked, and the numbers of a ``RotaryLayout``. NaN and
 Inf propagate.
@@ -109,7 +110,7 @@ def rotary_angles(middle: torch.Tensor, heads: HeadLayout, layout: RotaryLayout)
     that remain get angle 0, at the front of the first head.
 
     Call this on the device where the positions were made and the table is used. CUDA and CPU time
-    angles differ in the last bits, and a table that was moved later is not detected.
+    angles can differ in the last bits, and a table that was moved later is not detected.
     """
     axes = len(layout.max_pos)
     fits = isinstance(middle, torch.Tensor) and middle.ndim == 3 and middle.shape[1] == axes
@@ -126,7 +127,10 @@ def rotary_angles(middle: torch.Tensor, heads: HeadLayout, layout: RotaryLayout)
 
 
 def rotary_table(angles: torch.Tensor, heads: HeadLayout, dtype: torch.dtype) -> RotaryTable:
-    """Take cos and sin in FP32, then round once to ``dtype``, the dtype of Q and K."""
+    """Take cos and sin in FP32, then round once to ``dtype``, the dtype of Q and K.
+
+    Not checked: whether the angles were cast to BF16 and back.
+    """
     split = (heads.heads, _half_head(heads))
     slots = heads.width // 2
     fits = isinstance(angles, torch.Tensor) and angles.ndim == 3 and angles.shape[-1] == slots

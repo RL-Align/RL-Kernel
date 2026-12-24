@@ -211,6 +211,8 @@ def _check_wrong_table_fails_before_attention(device, site, wrong_angles):
 
 def test_base_grid_is_correctly_rounded():
     _check_base_grid(SITES["p0"])
+    # Another theta and max_pos, as in row 14.
+    _check_base_grid(Site(HeadLayout(30, 128), rope.RotaryLayout((4096,), 5000.0), ()))
 
 
 @on_sites(["p0", "reduced"], ["p0", "reduced"])
@@ -254,6 +256,11 @@ def _check_rotation(device, site, dtype, wrong_angles):
     _assert_in_tier("value, gradient", ratios(table))
     row11._assert_tier_rejects_wrong_results(expected, dtype, tier)
     cos, sin = table
+    # ``apply_split_rotary_emb`` at c3a7efb rounds twice. The tier also accepts a single rounding.
+    first, second = hidden.unflatten(-1, (heads.heads, 2, -1)).transpose(1, 2).unbind(-2)
+    pinned = (first * cos).addcmul(-sin, second), (second * cos).addcmul(sin, first)
+    pinned = torch.stack(pinned, -2).transpose(1, 2).flatten(-3)
+    assert _same_bits(apply_rotary(hidden, table, heads), pinned)
     wrong = {
         "no rotation": ratios(rope.RotaryTable(torch.ones_like(cos), torch.zeros_like(sin))),
         "sign of the sine": ratios(rope.RotaryTable(cos, -sin)),
@@ -461,10 +468,9 @@ def test_projections_meet_their_tier(site):
 def test_cuda_module(bias):
     """The BF16 output and hidden-state gradient, as a check of these fixed inputs only.
 
-    No tier is made for the roundings of a whole module. At 6,144 tokens, 17 seeds of independent
-    tokens gave gradient ratios of 0.57 to 0.76, and 8 seeds of tokens that share a vector 0.79 to
-    0.95. At 672 tokens, 1 of 24 seeds missed the tier with 1.17. The gradients of the weights are
-    only printed, and some miss it here: the FP32 test and ``LTX2_REF`` cover them.
+    No tier is made for the roundings of a whole module, and other inputs can miss it. The docstring
+    of ``self_attention.py`` has the numbers. The gradients of the weights are only printed, and
+    some miss it here: the FP32 test and ``LTX2_REF`` cover them.
 
     With a V bias of 1 the tokens of V share a vector, which attention returns whatever its weights
     are. It raises the RMS before ``to_out`` from 0.11 to 1.08, so a mistake in Q or K changes the
@@ -508,20 +514,23 @@ def _wrong_perturbations(module, heads, keep):
 
 def _check_perturbed(site, keep):
     module, table = _module(site, "cpu", FP32), site.table("cpu", FP32)
+    mask = _bias(site, "cpu", FP32)
     hidden, cotangent = _inputs(site, "cpu", FP32, len(keep))
     with record_routes() as recorder:
-        actual = _module_outcome(module, hidden, cotangent, table=table, keep=keep)
+        actual = _module_outcome(module, hidden, cotangent, table=table, mask=mask, keep=keep)
     assert recorder.attention_batches == ([len(keep)] if keep.any() else [])
     kept = keep.tolist()
-    expected = _oracle_outcome(module, site.heads, hidden, cotangent, table, keep=kept)
+    expected = _oracle_outcome(module, site.heads, hidden, cotangent, table, mask, kept)
     ratios = _module_ratios(actual, expected)
     passed = {"output", "hidden", "to_v.weight", "to_v.bias", "to_out.0.weight", "to_out.0.bias"}
     assert set(ratios) == (set(expected) if keep.any() else passed)
     _assert_in_tier(f"keep {kept}", list(ratios.values()))
-    wrong = {"mask inverted": _output_ratio(expected, module, hidden, table, keep=1 - keep)}
+    wrong = {
+        "mask inverted": _output_ratio(expected, module, hidden, table, mask=mask, keep=1 - keep)
+    }
     for name, change in _wrong_perturbations(module, site.heads, keep).items():
         with change:
-            wrong[name] = _output_ratio(expected, module, hidden, table, keep=keep)
+            wrong[name] = _output_ratio(expected, module, hidden, table, mask=mask, keep=keep)
     _assert_all_fail(wrong)
 
 
@@ -579,6 +588,24 @@ def test_mixed_batch_keeps_the_all_perturbed_bits(device, site, zeros):
     """
     for dtype in DTYPES[device]:
         _check_mixed_batch(device, SITES[site], dtype, zeros)
+
+
+def _check_all_kept(device, site, dtype, keep):
+    module, table = _module(site, device, dtype), site.table(device, dtype)
+    hidden, cotangent = _inputs(site, device, dtype, len(keep))
+    expected = _module_outcome(module, hidden, cotangent, table=table)
+    with record_routes() as recorder:
+        actual = _module_outcome(module, hidden, cotangent, table=table, keep=keep)
+    assert recorder.attention_batches == [len(keep)]
+    assert all(_same_bits(x, expected[name]) for name, x in actual.items())
+
+
+@pytest.mark.parametrize("batch", [1, 2])
+@on_sites(["small"], ["reduced"])
+def test_all_kept_is_the_unperturbed_pass(device, site, batch):
+    """The output and every gradient have the bits of a run without ``keep``."""
+    for dtype in DTYPES[device]:
+        _check_all_kept(device, SITES[site], dtype, torch.ones(batch))
 
 
 # --- the gated residual -------------------------------------------------------------------------
@@ -799,7 +826,14 @@ def test_rotary_inputs_are_checked():
     bad = [None, middle.bfloat16(), middle.double(), positions, middle[0], middle[:, :, :0]]
     cases = [(x, heads, rope.VIDEO_ROTARY) for x in [*bad, middle[:, :1]]]
     cases += [(steps, heads, time), (middle, heads, time)]
+    # An odd head width, and a layout with fewer pairs than axes.
+    cases += [(middle, HeadLayout(*sizes), rope.VIDEO_ROTARY) for sizes in ((2, 15), (1, 4))]
     _assert_rejected(rotary_angles, cases, None, rope.RotaryInputError)
+
+    bad = [None, angles.bfloat16(), angles.double(), angles[0], angles[..., 1:], angles[:, :0]]
+    cases = [(x, heads, BF16) for x in bad] + [(angles, heads, x) for x in (None, torch.int32)]
+    cases += [(angles[..., :14], HeadLayout(2, 15), BF16)]
+    _assert_rejected(rotary_table, cases, "angles|dtype|dim_head", rope.RotaryInputError)
 
     x, table = torch.ones(2, 60, heads.width, dtype=BF16), rotary_table(angles, heads, BF16)
     cos, sin = table
@@ -810,7 +844,8 @@ def test_rotary_inputs_are_checked():
     bad = [(None, table), (x[0], table), (x[..., :16], table), (x.float(), table), (x, audio)]
     bad += [(x[:, :59], table), (x.repeat(2, 1, 1)[:3], both), (x.to("meta"), table)]
     tables = rope.RotaryTable(cos, sin.float()), rope.RotaryTable(cos.float(), sin), (cos, sin)
-    bad += [(x, wrong) for wrong in tables]
+    unequal = rope.RotaryTable(both.cos, sin), rope.RotaryTable(cos, both.sin)
+    bad += [(x, wrong) for wrong in (*tables, *unequal)]
     _assert_rejected(apply_rotary, [(*args, heads) for args in bad], None, rope.RotaryInputError)
 
 
@@ -833,6 +868,13 @@ def test_module_inputs_are_checked():
     inputs = hidden, _ = torch.ones(2, 60, heads.width), small.table("cpu", FP32)
     keep = torch.tensor([1.0, 0.0])
     assert gated(*inputs, keep=keep).shape == hidden.shape
+    norm = mock.Mock(wraps=self_attention.projected_rms_norm)
+    with mock.patch.object(self_attention, "projected_rms_norm", norm):
+        SelfAttention(heads, eps=0.5, gated=True)(*inputs)
+    assert [call.kwargs["eps"] for call in norm.call_args_list] == [0.5, 0.5]
+    bad = [None, hidden[0], hidden[..., :16], hidden.int(), hidden[:, :0]]
+    for given in (None, torch.zeros(2)):  # without attention, no later check sees the shape
+        _assert_rejected(gated, [(x, inputs[1]) for x in bad], "hidden", keep=given)
     bad = [keep / 2, keep * float("nan"), keep * 2, -keep, keep.view(-1, 1, 1), keep[:1]]
     for wrong in [*bad, keep.repeat(2), keep.to("meta"), [1.0, 0.0], torch.tensor(1.0)]:
         _assert_rejected(gated, [inputs], "keep", keep=wrong)
