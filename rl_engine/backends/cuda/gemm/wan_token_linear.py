@@ -5,12 +5,20 @@
 Contract ``wan-token-linear-v1``:
 - BF16 operands accumulate in FP32, add optional BF16 or FP32 bias in FP32, and
   round once to the output dtype (BF16 default, or FP32).
-- On SM90 and SM100 with ``quack-kernels`` importable, TMA-aligned operands run
+- On SM90 (NVIDIA H20 verified in this PR) and SM100 (B200 verified in review)
+  with ``quack-kernels`` importable, TMA-aligned operands run
   ``quack.gemm_interface.gemm(..., tuned=False, split_k=1)``, which is verified
   bitwise-identical to the fixed-order Triton launch (``wan-token-linear-triton-v1``)
   across Wan 1.3B/5B shapes, including fused QKV vs three separate projections and
   weight gradients. Unaligned layouts or other architectures use the Triton launch.
 - Bias gradients always use the shared deterministic 2-stage FP32 Triton reduction.
+- Known limit: weight and bias gradients depend on how a batch is split into
+  micro-batches.
+
+Porting credit: the ``_resolve`` / ``_tma_layout`` / ``_quack_applies`` /
+``readback`` launcher structure and environment switch follow
+``rl_engine/backends/cuda/model_specific/minimax_h3/base_gemm.py`` on ``test-h3``
+(RL-Kernel Contributors).
 
 Environment variable ``RL_KERNEL_WAN_TOKEN_LINEAR_BACKEND``:
 - ``auto`` (default): ``quack`` on SM90/SM100 when importable, else ``triton``.
@@ -176,37 +184,44 @@ class _WanTokenLinearFn(torch.autograd.Function):
         grad2d = _as_2d(grad_out)
         dx = dw = db = None
         use_ieee = grad2d.dtype == torch.float32
+        bwd_backends: list[str] = []
         if ctx.needs_input_grad[0]:
             if use_ieee:
                 dx2d = wtl_triton.triton_ieee_gemm(grad2d, weight, out_dtype=x2d.dtype)
+                bwd_backends.append("triton_ieee")
             else:
+                dx_quack = _quack_applies(grad2d, weight, None, x2d.dtype)
                 dx2d = gemm(grad2d, weight, out_dtype=x2d.dtype)
+                bwd_backends.append("quack" if dx_quack else "triton")
             dx = dx2d.view(ctx.x_shape)
         if ctx.needs_input_grad[1]:
             if use_ieee:
                 dw = wtl_triton.triton_ieee_gemm(grad2d, x2d, out_dtype=weight.dtype, a_t=True)
+                bwd_backends.append("triton_ieee")
             else:
+                dw_quack = _quack_applies(grad2d.t(), x2d, None, weight.dtype)
                 dw = gemm(grad2d, x2d, out_dtype=weight.dtype, a_t=True)
+                bwd_backends.append("quack" if dw_quack else "triton")
         if ctx.has_bias and ctx.needs_input_grad[2]:
             db = wtl_triton.triton_dbias(grad2d, out_dtype=ctx.bias_dtype)
 
-        gemm_kid = (
-            wtl_triton.TRITON_IEEE_KERNEL_ID
-            if use_ieee
-            else (
-                QUACK_KERNEL_ID if ctx.used_backend == "quack" else wtl_triton.TRITON_GEMM_KERNEL_ID
-            )
-        )
-        kid = (
-            f"{gemm_kid}+{wtl_triton.TRITON_DBIAS_KERNEL_ID}"
-            if (ctx.has_bias and ctx.needs_input_grad[2])
-            else gemm_kid
-        )
+        kids: list[str] = []
+        for bname in dict.fromkeys(bwd_backends):
+            if bname == "triton_ieee":
+                kids.append(wtl_triton.TRITON_IEEE_KERNEL_ID)
+            elif bname == "quack":
+                kids.append(QUACK_KERNEL_ID)
+            else:
+                kids.append(wtl_triton.TRITON_GEMM_KERNEL_ID)
+        if ctx.has_bias and ctx.needs_input_grad[2]:
+            kids.append(wtl_triton.TRITON_DBIAS_KERNEL_ID)
+        kid = "+".join(kids) if kids else QUACK_KERNEL_ID
+        family = "cuda" if bwd_backends and all(b == "quack" for b in bwd_backends) else "triton"
         record_backward(
             "wan_token_linear",
             kernel_id=kid,
             impl=BACKWARD_IMPL,
-            family="cuda" if ctx.used_backend == "quack" and not use_ieee else "triton",
+            family=family,
         )
         return dx, dw, db, None
 
