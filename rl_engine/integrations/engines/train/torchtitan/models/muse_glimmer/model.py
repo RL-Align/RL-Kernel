@@ -607,7 +607,9 @@ class MuseGlimmerTitanModel(Decoder):
             hidden.register_hook(lambda g: (guard.check(), g)[1])
         self._forwards += 1
         self._write_evidence(rows=int(ids.numel()))
-        return hidden.unsqueeze(0)
+        # a fresh tensor, not a view: FSDP2's pre-backward hook on a view output is dropped by
+        # any in-place op downstream
+        return hidden.unsqueeze(0).clone()
 
     # ------------------------------------------------------------- evidence ---
 

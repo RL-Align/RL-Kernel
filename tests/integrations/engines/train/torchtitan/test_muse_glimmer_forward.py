@@ -190,3 +190,38 @@ def test_marker_and_evidence(toy, tmp_path, monkeypatch):
     rec = json.loads(ev.read_text().splitlines()[0])["record"]
     assert rec["schema"] == "rlk.muse.forward_evidence.v1" and rec["fallback_free"]
     assert rec["layers"] == 4 and rec["adapter_sha256"] == trainer_adapter_sha256(model)
+
+
+def test_fsdp2_world1_same_bits_and_lora_grads(toy, monkeypatch):
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
+
+    model = titan(toy, lora=(32, 64.0))
+    _set_lora(model, _adapter(model, seed=9))
+    ids, pos = packed(LENS, 512, seed=6)
+    tg = torch.roll(ids, -1)
+    with torch.no_grad():
+        before = model.lm_head(model(ids[None], pos[None])[0], tg)
+    monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
+    monkeypatch.setenv("MASTER_PORT", "29813")
+    owned = not dist.is_initialized()
+    if owned:
+        dist.init_process_group("gloo", rank=0, world_size=1)
+    try:
+        mesh = init_device_mesh("cpu", (1,), mesh_dim_names=("dp_shard",))
+        mp = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
+        fully_shard(model.tok_embeddings, mesh=mesh, mp_policy=mp)
+        fully_shard([model.norm, model.lm_head], mesh=mesh, mp_policy=mp)
+        for block in model.layers.values():
+            fully_shard(block, mesh=mesh, mp_policy=mp)
+        fully_shard(model, mesh=mesh, mp_policy=mp)
+        with torch.no_grad():
+            after = model.lm_head(model(ids[None], pos[None])[0], tg)
+        assert _same(after, before, torch.int32)
+        model.lm_head(model(ids[None], pos[None])[0], tg).sum().backward()
+        grads = [p.grad for n, p in model.named_parameters() if ".lora_" in n]
+        assert grads and all(g is not None for g in grads)
+    finally:
+        if owned:
+            dist.destroy_process_group()
