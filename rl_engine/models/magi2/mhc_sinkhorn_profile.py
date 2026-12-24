@@ -5,11 +5,13 @@
 Row 05 owns the strict backend profile and readback contract in
 ``strict_backend_profile.py``. This module binds row 11's operator to that contract:
 
-- ``mhc_sinkhorn`` is declared with one approved backend per platform
-  (``cuda.magi2.mhc_sinkhorn`` / ``rocm.magi2.mhc_sinkhorn``) and allows
-  ``bfloat16`` and ``float32`` output dtypes.
+- ``mhc_sinkhorn`` is declared with native and Triton approved backends per
+  platform (``{cuda,rocm}.magi2.mhc_sinkhorn`` and
+  ``{cuda,rocm}.magi2.mhc_sinkhorn.triton``) and allows ``bfloat16`` and
+  ``float32`` output dtypes.
 - ``mhc_sinkhorn_request`` builds the canonical ``OperatorRequest`` from a
-  ``StrictBackendProfile`` (or a platform/profile-ID lookup).
+  ``StrictBackendProfile`` (or a platform/profile-ID lookup); pass
+  ``backend="triton"`` to select the Triton implementation explicitly.
 - ``mhc_sinkhorn_readback`` builds the ``OperatorReadback`` that the execution
   path must return after launching the operator; callers pass the observed
   backend id, dtype, and fallback state.
@@ -38,6 +40,10 @@ from rl_engine.models.magi2.strict_backend_profile import (
 )
 
 MHC_SINKHORN_OPERATOR = "mhc_sinkhorn"
+MHC_SINKHORN_NATIVE_CUDA_BACKEND_ID = "cuda.magi2.mhc_sinkhorn"
+MHC_SINKHORN_NATIVE_ROCM_BACKEND_ID = "rocm.magi2.mhc_sinkhorn"
+MHC_SINKHORN_TRITON_CUDA_BACKEND_ID = "cuda.magi2.mhc_sinkhorn.triton"
+MHC_SINKHORN_TRITON_ROCM_BACKEND_ID = "rocm.magi2.mhc_sinkhorn.triton"
 
 
 def _resolve_profile(profile_or_platform: StrictBackendProfile | str) -> StrictBackendProfile:
@@ -54,15 +60,47 @@ def _resolve_profile(profile_or_platform: StrictBackendProfile | str) -> StrictB
     return profile
 
 
-def mhc_sinkhorn_backend_id(profile_or_platform: StrictBackendProfile | str = "cuda") -> str:
-    """Return the profile's canonical backend ID for ``mhc_sinkhorn``."""
+def mhc_sinkhorn_backend_id(
+    profile_or_platform: StrictBackendProfile | str = "cuda",
+    *,
+    backend: str | None = None,
+) -> str:
+    """Return the profile's canonical backend ID for ``mhc_sinkhorn``.
+
+    ``backend=None``/``"native"`` selects the profile's primary CUDA/ROCm
+    kernel ID. ``backend="triton"`` selects the portable Triton backend ID.
+    An explicit approved backend ID is also accepted.
+    """
     profile = _resolve_profile(profile_or_platform)
-    return profile.approved_backends[MHC_SINKHORN_OPERATOR][0]
+    return _select_backend_id(profile, backend)
+
+
+def _select_backend_id(
+    profile: StrictBackendProfile, backend: str | None
+) -> str:
+    approved = profile.approved_backends[MHC_SINKHORN_OPERATOR]
+    if backend is None or backend in ("native", "default"):
+        return approved[0]
+    if backend == "triton":
+        triton_ids = [bid for bid in approved if bid.endswith(".triton")]
+        if not triton_ids:
+            raise StrictBackendProfileError(
+                f"profile {profile.profile_id!r} does not declare a Triton backend "
+                f"for operator {MHC_SINKHORN_OPERATOR!r}"
+            )
+        return triton_ids[0]
+    if backend in approved:
+        return backend
+    raise StrictBackendProfileError(
+        f"operator {MHC_SINKHORN_OPERATOR!r}: backend {backend!r} is not in "
+        f"approved backends {approved}"
+    )
 
 
 def mhc_sinkhorn_request(
     profile_or_platform: StrictBackendProfile | str = "cuda",
     *,
+    backend: str | None = None,
     requested_dtype: str | torch.dtype = "bfloat16",
     input_dtype: str | torch.dtype | None = None,
     compute_dtype: str | torch.dtype | None = None,
@@ -95,7 +133,7 @@ def mhc_sinkhorn_request(
             )
     return OperatorRequest(
         operator=MHC_SINKHORN_OPERATOR,
-        requested_backend_id=profile.approved_backends[MHC_SINKHORN_OPERATOR][0],
+        requested_backend_id=_select_backend_id(profile, backend),
         requested_dtype=dtype,
         input_dtype=normalized_input,
         compute_dtype=normalized_compute,
@@ -175,6 +213,10 @@ def mhc_sinkhorn_readback(
 
 __all__ = [
     "MHC_SINKHORN_OPERATOR",
+    "MHC_SINKHORN_NATIVE_CUDA_BACKEND_ID",
+    "MHC_SINKHORN_NATIVE_ROCM_BACKEND_ID",
+    "MHC_SINKHORN_TRITON_CUDA_BACKEND_ID",
+    "MHC_SINKHORN_TRITON_ROCM_BACKEND_ID",
     "mhc_sinkhorn_backend_id",
     "mhc_sinkhorn_readback",
     "mhc_sinkhorn_readback_from_execution",

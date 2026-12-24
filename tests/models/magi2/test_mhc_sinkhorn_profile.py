@@ -147,6 +147,69 @@ def test_request_rejects_unapproved_dtypes() -> None:
         mhc_sinkhorn_request("cuda", compute_dtype="float16")
 
 
+@pytest.mark.parametrize(
+    ("platform", "profile", "expected_triton"),
+    [
+        ("cuda", MAGI2_CUDA_STRICT_PROFILE, "cuda.magi2.mhc_sinkhorn.triton"),
+        ("rocm", MAGI2_ROCM_STRICT_PROFILE, "rocm.magi2.mhc_sinkhorn.triton"),
+    ],
+)
+def test_triton_backend_request_readback(platform, profile, expected_triton) -> None:
+    assert mhc_sinkhorn_backend_id(platform, backend="triton") == expected_triton
+    assert mhc_sinkhorn_backend_id(profile, backend="triton") == expected_triton
+    assert mhc_sinkhorn_backend_id(platform, backend="native") == (
+        "cuda.magi2.mhc_sinkhorn" if platform == "cuda" else "rocm.magi2.mhc_sinkhorn"
+    )
+    assert mhc_sinkhorn_backend_id(platform, backend=expected_triton) == expected_triton
+
+    request = mhc_sinkhorn_request(platform, backend="triton")
+    assert request.requested_backend_id == expected_triton
+    assert request.operator == MHC_SINKHORN_OPERATOR
+
+    readback = mhc_sinkhorn_readback(request)
+    provider = StaticTestReadbackProvider(
+        runtime=_runtime(platform),
+        topology=Magi2Topology(1, 1, 1),
+        overrides={MHC_SINKHORN_OPERATOR: readback},
+    )
+    report = verify_strict_readback(
+        profile,
+        provider=provider,
+        requests=(request,),
+        shape=_shape(),
+        expected_topology=Magi2Topology(1, 1, 1),
+    )
+    assert report.operators == (readback,)
+    assert readback.actual_backend_id == expected_triton
+
+
+def test_unknown_backend_rejected() -> None:
+    with pytest.raises(StrictBackendProfileError, match="not in approved backends"):
+        mhc_sinkhorn_backend_id("cuda", backend="missing")
+    with pytest.raises(StrictBackendProfileError, match="not in approved backends"):
+        mhc_sinkhorn_request("cuda", backend="missing")
+
+
+def test_approved_triton_backend_silent_switch_still_fails_closed() -> None:
+    request = mhc_sinkhorn_request("cuda")
+    readback = mhc_sinkhorn_readback(
+        request,
+        actual_backend_id="cuda.magi2.mhc_sinkhorn.triton",
+        actual_dtype="bfloat16",
+    )
+    with pytest.raises(StrictBackendProfileError, match="silent backend switch"):
+        verify_strict_readback(
+            MAGI2_CUDA_STRICT_PROFILE,
+            provider=StaticTestReadbackProvider(
+                runtime=_runtime("cuda"),
+                topology=Magi2Topology(1, 1, 1),
+                overrides={MHC_SINKHORN_OPERATOR: readback},
+            ),
+            requests=(request,),
+            shape=_shape(),
+        )
+
+
 def test_readback_from_execution_uses_output_dtype() -> None:
     request = mhc_sinkhorn_request("cuda")
     output = torch.empty(2, 4, dtype=torch.bfloat16)
