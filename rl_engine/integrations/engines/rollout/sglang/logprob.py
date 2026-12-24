@@ -138,6 +138,22 @@ def strict_head() -> StrictHead | None:
 
 
 _INSTALLED = False
+_DUMPS = {"n": 0}
+
+
+def _maybe_dump(hidden: torch.Tensor, logits: torch.Tensor) -> None:
+    """Diagnostic (``RL_KERNEL_MUSE_SGLANG_DUMP_LOGITS``): the first 4 sampled steps' inputs."""
+    import os
+
+    from . import env
+
+    directory = os.environ.get(env.DUMP_LOGITS)
+    if not directory or _DUMPS["n"] >= 4:
+        return
+    os.makedirs(directory, exist_ok=True)
+    torch.save({"hidden": hidden.detach().cpu(), "logits": logits.detach().cpu()},
+               os.path.join(directory, f"logits-{os.getpid()}-{_DUMPS['n']}.pt"))
+    _DUMPS["n"] += 1
 
 
 def _install_admission_guard() -> None:
@@ -175,6 +191,7 @@ def install_sampler_hook() -> None:
             raise RuntimeError("strict Muse Glimmer: logprob_logits (watermark) is refused")
         if any(int(n or 0) for n in (top_logprobs_nums or [])) or any(token_ids_logprobs or []):
             raise RuntimeError("strict Muse Glimmer returns no top / token-id logprobs")
+        _maybe_dump(hidden, logits_output.next_token_logits)
         ids = native_forward(self, logits_output, sampling_info, return_logprob,
                              top_logprobs_nums, token_ids_logprobs, positions, **kwargs)
         if ids.shape[0] != hidden.shape[0]:

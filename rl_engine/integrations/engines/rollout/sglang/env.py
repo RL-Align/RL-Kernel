@@ -22,6 +22,9 @@ shared with the trainer side), adapted to Muse: every value is checked, an unkno
 ``RL_KERNEL_MUSE_SGLANG_LORA``
     ``native`` (default: SGLang's LoRA manager runs first, then the strict install) or
     ``strict_only`` (plan 6.1 fallback; not implemented yet, raises).
+``RL_KERNEL_MUSE_SGLANG_DUMP_LOGITS``
+    diagnostic dir: the sampler hook saves the first sampled steps' (hidden, logits SGLang samples
+    from) so a probe can check them bitwise against ``MuseHead.logits`` (no double scale/softcap).
 ``RL_KERNEL_MUSE_ALLOW_UNPINNED``
     ``1``: diagnostic, serve over SGLang files whose sha256 differs from the pin (marker says so).
 ``RL_KERNEL_MUSE_OVERLAY`` / ``RL_KERNEL_MUSE_GEN2`` / ``RL_KERNEL_MUSE_GEN2_OPS``
@@ -47,6 +50,7 @@ READBACK_DIR = PREFIX + "READBACK_DIR"
 VERIFY_WEIGHTS = SGLANG_PREFIX + "VERIFY_WEIGHTS"
 CHECK_SLOTS = SGLANG_PREFIX + "CHECK_SLOTS"
 LORA_MODE = SGLANG_PREFIX + "LORA"
+DUMP_LOGITS = SGLANG_PREFIX + "DUMP_LOGITS"  # diagnostic: dir for sampling-logits equality dumps
 ALLOW_UNPINNED = PREFIX + "ALLOW_UNPINNED"
 OVERLAY = PREFIX + "OVERLAY"
 GEN2 = PREFIX + "GEN2"
@@ -58,7 +62,7 @@ BACKENDS = ("cuda", "triton", "reference")
 LORA_MODES = ("native", "strict_only")
 TP_NOT_QUALIFIED = "TP>1 not yet qualified (milestone TP-F)"
 
-_SGLANG_NAMES = frozenset({MODE, VERIFY_WEIGHTS, CHECK_SLOTS, LORA_MODE})
+_SGLANG_NAMES = frozenset({MODE, VERIFY_WEIGHTS, CHECK_SLOTS, LORA_MODE, DUMP_LOGITS})
 _FORWARD_PREFIXES = (PREFIX, "RL_KERNEL_STRICT_CANONICAL_TP", "CUBLAS")
 _FORWARD_NAMES = ("SGLANG_EXTERNAL_MODEL_PACKAGE", "PYTHONPATH", "CUBLASLT_WORKSPACE_SIZE")
 

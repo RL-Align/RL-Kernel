@@ -193,6 +193,7 @@ class _StrictMuse:
     @torch.no_grad()
     def _rlk_forward(self, input_ids, positions, forward_batch, input_embeds):
         from .. import graphs, guards, recorder
+        from ..muse_glimmer import kv as muse_kv
         from ..paged_kv import SGLangPagedKV
 
         graphs.refuse_capture()
@@ -211,8 +212,8 @@ class _StrictMuse:
         kv = SGLangPagedKV(
             forward_batch,
             layer_types=cfg.layer_types,
-            layer_ids=range(cfg.num_layers),
-            kv_heads_local=max(1, cfg.kv_heads // self.rlk_tp.world),
+            layer_ids=muse_kv.layer_ids(cfg.num_layers),
+            kv_heads_local=muse_kv.kv_heads_local(cfg.kv_heads, self.rlk_tp.world),
             check_slots=env.check_slots(),
         )
         if env.check_slots() and not torch.equal(positions.to(torch.int64), kv.layout.positions):

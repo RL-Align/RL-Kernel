@@ -176,12 +176,93 @@ def run_probes(url: str, probes: list[str], seed: int, lora: str | None = None) 
     return res
 
 
+# ----------------------------------------------------------------------------- LoRA session (M1b)
+LORA_NAME = "miles_lora"  # = miles.utils.lora.utils.LORA_ADAPTER_NAME
+
+
+def make_adapter(cut: str, seed: int, path: Path, version: int) -> dict:
+    """A nonzero rank-32 adapter (PEFT kaiming A, random B), BF16, HF PEFT names."""
+    import torch
+
+    from rl_engine.models.muse_glimmer.loader import open_weight_source
+    from rl_engine.models.muse_glimmer.lora import MuseLoraConfig, adapter_sha256, init_adapters
+    from rl_engine.models.muse_glimmer.model import MuseConfig
+
+    src = open_weight_source(cut, cut_variant(cut))
+    cfg = MuseConfig.from_text_config(src.text_config, src.variant, layers=src.layers)
+    lcfg = MuseLoraConfig()
+    t = init_adapters(cfg, lcfg, seed=seed)
+    g = torch.Generator().manual_seed(seed + 7)
+    for k in t:
+        if ".lora_B." in k:
+            t[k] = torch.randn(t[k].shape, generator=g) * 0.02
+    t = {k: v.to(torch.bfloat16).contiguous() for k, v in t.items()}
+    blob = {"tensors": t, "peft_config": lcfg.peft_config(), "weight_version": version, "sha256": adapter_sha256(t)}
+    torch.save(blob, path)
+    return blob
+
+
+def flip_one_lsb(tensors: dict) -> tuple[dict, str]:
+    import torch
+
+    key = sorted(k for k in tensors if ".lora_B." in k)[0]
+    out = dict(tensors)
+    flipped = tensors[key].clone()
+    flipped.view(torch.int16).view(-1)[0] ^= 1
+    out[key] = flipped
+    return out, key
+
+
+def post(url: str, path: str, body=None, method: str = "post", timeout: float = 600):
+    import requests
+
+    r = getattr(requests, method)(url + path, json=body, timeout=timeout)
+    if r.status_code != 200:
+        raise RuntimeError(f"{path} HTTP {r.status_code}: {r.text[:1500]}")
+    return r.json() if r.text and r.headers.get("content-type", "").startswith("application/json") else r.text
+
+
+def push_adapter(url: str, tensors: dict, peft: dict, version: int, register: bool) -> dict:
+    """Miles http-lora session ([MI] weight_update/updater.py:_sync, protocols/http_lora.py):
+    pause, flush, register, begin(sync_base=False), ``miles_lora:<hf_key>`` bucket, end with the
+    sha256 manifest, weight version, continue."""
+    import base64
+
+    import requests
+    from miles.backends.sglang_utils.sglang_api_client import encode_update_weights_from_tensor_body
+    from miles.backends.training_utils.weight_update.checksum_utils import hash_tensor_sha256
+    from miles.backends.training_utils.weight_update.protocols.http_lora import _pickle_with_torch_globals
+
+    t0 = time.time()
+    post(url, "/pause_generation", {"mode": "retract"})
+    post(url, "/flush_cache", None, method="get")
+    if register:
+        post(url, "/register_lora_adapter", {"lora_name": LORA_NAME, "config_dict": dict(peft), "pinned": False})
+    post(url, "/begin_weight_update", {"selector": "all", "sync_base": False})
+    named = [(f"{LORA_NAME}:{k}", v.detach().to("cpu", copy=True).contiguous()) for k, v in sorted(tensors.items())]
+    checksums = {LORA_NAME: {n.split(":", 1)[1]: hash_tensor_sha256(v) for n, v in named}}
+    blob = base64.b64encode(_pickle_with_torch_globals(named)).decode("ascii")
+    body = encode_update_weights_from_tensor_body(serialized_named_tensors=[blob], flush_cache=False, selector="all")
+    r = requests.post(url + "/update_weights_from_tensor", data=body, headers={"Content-Type": "application/json"},
+                      timeout=600)
+    if r.status_code != 200:
+        raise RuntimeError(f"update_weights_from_tensor HTTP {r.status_code}: {r.text[:1500]}")
+    end = post(url, "/end_weight_update", {"expected_lora_checksums": checksums})
+    try:
+        post(url, "/update_weight_version", {"new_version": str(version)})
+    except RuntimeError as exc:  # optional endpoint
+        print(f"[session] update_weight_version: {exc}", flush=True)
+    post(url, "/continue_generation", {})
+    return {"version": version, "end": end, "push_s": time.time() - t0, "n_tensors": len(named)}
+
+
 # ----------------------------------------------------------------------------- reference
 def _hex_to_f32(h: str) -> float:
     return struct.unpack("<f", struct.pack("<f", float.fromhex(h)))[0]
 
 
-def reference(cut: str, probes_json: Path, out_json: Path, cache_dir: Path, adapter: str | None = None) -> None:
+def reference(cut: str, probes_json: Path, out_json: Path, cache_dir: Path, adapter: str | None = None,
+              dumps_dir: str | None = None) -> None:
     import torch
 
     from rl_engine.integrations.engines.rollout.sglang import env as senv
@@ -228,6 +309,16 @@ def reference(cut: str, probes_json: Path, out_json: Path, cache_dir: Path, adap
             n_seq += 1
             n_tok += len(seq)
         result["probes"][name] = lps
+    dumps = sorted(Path(dumps_dir).glob("logits-*.pt")) if dumps_dir else []
+    eq = []
+    for d in dumps:
+        blob = torch.load(d)
+        with torch.no_grad():
+            mine = model.head.logits(blob["hidden"].cuda()).float().cpu()
+        got = blob["logits"]
+        eq.append({"file": d.name, "rows": int(got.shape[0]), "shape_equal": tuple(got.shape) == tuple(mine.shape),
+                   "bitwise_equal": tuple(got.shape) == tuple(mine.shape) and bool(torch.equal(got.view(torch.int32), mine.view(torch.int32)))})
+    result["sampling_logits_equality"] = eq
     torch.cuda.synchronize()
     result.update(ref_s=time.time() - t1, sequences=n_seq, tokens=n_tok, cache_hits=hits)
     out_json.write_text(json.dumps(result))
@@ -313,6 +404,12 @@ def cmd_job(a) -> int:
         f.unlink()
     extra_env = dict(kv.split("=", 1) for kv in a.env)
     extra_env.setdefault("RL_KERNEL_MUSE_SGLANG_CHECK_SLOTS", "1")
+    if a.mode == "strict":
+        extra_env.setdefault("RL_KERNEL_MUSE_SGLANG_DUMP_LOGITS", str(out / f"{tag}.dumps"))
+    if a.lora_session:
+        a.server_arg = list(a.server_arg) + ["--enable-lora", "--max-lora-rank", "32", "--max-device-loras", "1",
+                                             "--lora-target-modules", "q_proj", "k_proj", "v_proj", "o_proj",
+                                             "gate_proj", "up_proj", "down_proj"]
     if a.verify:
         extra_env["RL_KERNEL_MUSE_SGLANG_VERIFY_WEIGHTS"] = a.cut
     url = f"http://127.0.0.1:{a.port}"
@@ -328,10 +425,27 @@ def cmd_job(a) -> int:
         if a.expect_fail:
             report["status"] = "UNEXPECTED_START"
             return 1
-        res = run_probes(url, probes, a.seed)
-        report["throughput"] = {k: {kk: v[kk] for kk in ("wall_s", "out_tokens", "in_tokens", "out_tok_s", "total_tok_s")}
+        phases = [(tag, None, None)]
+        if a.lora_session:
+            a1, a2 = out / f"{tag}.adapter-v1.pt", out / f"{tag}.adapter-v2.pt"
+            b1, b2 = make_adapter(a.cut, a.seed, a1, 1), make_adapter(a.cut, a.seed + 1, a2, 2)
+            flipped, fkey = flip_one_lsb(b2["tensors"])
+            report["adapters"] = {"v1": b1["sha256"], "v2": b2["sha256"], "flip_key": fkey}
+            phases = [(f"{tag}-v1", (b1["tensors"], 1, True), a1), (f"{tag}-v2", (b2["tensors"], 2, False), a2),
+                      (f"{tag}-flip", (flipped, 3, False), a2)]
+            peft = b1["peft_config"]
+        report["phases"] = {}
+        for ptag, push, adapter in phases:
+            ph: dict = {"adapter_ref": str(adapter) if adapter else None}
+            if push is not None:
+                ph["push"] = push_adapter(url, push[0], peft, push[1], push[2])
+                print(f"[job] pushed {ptag}: {ph['push']}", flush=True)
+            res = run_probes(url, probes, a.seed, lora=LORA_NAME if push is not None else None)
+            ph["throughput"] = {k: {kk: v[kk] for kk in ("wall_s", "out_tokens", "in_tokens", "out_tok_s", "total_tok_s")}
                                 for k, v in res.items()}
-        (out / f"{tag}.probes.json").write_text(json.dumps({"probes": res}))
+            (out / f"{ptag}.probes.json").write_text(json.dumps({"probes": res}))
+            report["phases"][ptag] = ph
+        report["throughput"] = report["phases"][phases[0][0]]["throughput"]
     except Exception as exc:
         if a.expect_fail:
             report["status"] = "FAILED_AS_EXPECTED"
@@ -348,22 +462,47 @@ def cmd_job(a) -> int:
     report["readback"] = readback_summary(readback)
     if not a.no_ref:
         env = dict(os.environ, CUDA_VISIBLE_DEVICES=gpus[-1], PYTHONPATH=str(REPO))
-        rc = subprocess.run([PY, __file__, "reference", "--cut", a.cut, "--probes-json", str(out / f"{tag}.probes.json"),
-                             "--out-json", str(out / f"{tag}.ref.json"), "--cache", str(Path(a.cache))], env=env).returncode
-        if rc:
-            raise RuntimeError(f"reference failed rc={rc}")
-        report["reference"] = {k: v for k, v in json.loads((out / f"{tag}.ref.json").read_text()).items() if k != "probes"}
-        report["compare"] = compare(out / f"{tag}.probes.json", out / f"{tag}.ref.json")
-        t = report["compare"]["total"]
-        contracts_ok = a.mode != "strict" or report["readback"]["contracts"] == [report["reference"]["contract"]]
-        report["contract_match"] = contracts_ok
-        if a.mode == "strict":
-            ok = t["tokens"] > 0 and t["mismatches"] == 0 and t["nonfinite"] == 0 and contracts_ok and \
-                report["readback"]["fallback_free"] is True
-            report["status"] = "PASS" if ok else "FAIL"
-        else:
-            report["status"] = "PASS(negative control: mismatches>0)" if t["mismatches"] > 0 else "FAIL(native matched)"
-        print(f"[job] {tag}: {report['status']} total={t}", flush=True)
+        verdicts = []
+        for ptag, push, adapter in phases:
+            cmd = [PY, __file__, "reference", "--cut", a.cut, "--probes-json", str(out / f"{ptag}.probes.json"),
+                   "--out-json", str(out / f"{ptag}.ref.json"), "--cache", str(Path(a.cache))]
+            if adapter:
+                cmd += ["--adapter", str(adapter)]
+            if ptag == phases[0][0] and a.mode == "strict":
+                cmd += ["--dumps", str(out / f"{tag}.dumps")]
+            rc = subprocess.run(cmd, env=env).returncode
+            if rc:
+                raise RuntimeError(f"reference failed rc={rc}")
+            ph = report["phases"][ptag]
+            ph["reference"] = {k: v for k, v in json.loads((out / f"{ptag}.ref.json").read_text()).items() if k != "probes"}
+            ph["compare"] = compare(out / f"{ptag}.probes.json", out / f"{ptag}.ref.json")
+            t = ph["compare"]["total"]
+            contracts_ok = a.mode != "strict" or report["readback"]["contracts"] == [ph["reference"]["contract"]]
+            ph["contract_match"] = contracts_ok
+            eqs = ph["reference"].get("sampling_logits_equality", [])
+            logits_ok = all(e["bitwise_equal"] for e in eqs) and (bool(eqs) or ptag != phases[0][0])
+            if ptag.endswith("-flip"):
+                ok = t["mismatches"] > 0
+                ph["status"] = "PASS(LSB flip detected)" if ok else "FAIL(LSB flip not detected)"
+            elif a.mode == "strict":
+                ok = t["tokens"] > 0 and t["mismatches"] == 0 and t["nonfinite"] == 0 and contracts_ok and \
+                    report["readback"]["fallback_free"] is True and logits_ok
+                ph["status"] = "PASS" if ok else "FAIL"
+            else:
+                ok = t["mismatches"] > 0
+                ph["status"] = "PASS(negative control: mismatches>0)" if ok else "FAIL(native matched)"
+            verdicts.append(ok)
+            print(f"[job] {ptag}: {ph['status']} total={t}", flush=True)
+        if a.lora_session:
+            installs = report["readback"]["lora_installs"]
+            want = [report["adapters"]["v1"], report["adapters"]["v2"]]
+            got = [(i["streamed_sha256"], i["slot_sha256"]) for i in installs]
+            sha_ok = len(got) == 3 and got[0] == (want[0], want[0]) and got[1] == (want[1], want[1]) and \
+                got[2][0] == got[2][1] and got[2][0] != want[1]
+            report["adapter_ack"] = {"ok": sha_ok, "installs": got, "expected": want}
+            verdicts.append(sha_ok)
+        report["status"] = "PASS" if all(verdicts) else "FAIL"
+        print(f"[job] {tag}: {report['status']}", flush=True)
     report["t_end"] = time.time()
     (out / f"{tag}.report.json").write_text(json.dumps(report, indent=1))
     return 0 if report.get("status", "").startswith("PASS") or a.no_ref else 1
@@ -387,12 +526,14 @@ def main() -> int:
     j.add_argument("--verify", action="store_true", help="bitwise weight-view check at load")
     j.add_argument("--no-ref", action="store_true")
     j.add_argument("--expect-fail", action="store_true", help="the server must fail to start")
+    j.add_argument("--lora-session", action="store_true", help="M1b: Miles-style adapter pushes v1, v2, LSB flip")
     r = sub.add_parser("reference")
     r.add_argument("--cut", required=True)
     r.add_argument("--probes-json", required=True)
     r.add_argument("--out-json", required=True)
     r.add_argument("--cache", required=True)
     r.add_argument("--adapter")
+    r.add_argument("--dumps")
     c = sub.add_parser("compare")
     c.add_argument("--probes-json", required=True)
     c.add_argument("--ref-json", required=True)
@@ -400,7 +541,7 @@ def main() -> int:
     if a.cmd == "job":
         return cmd_job(a)
     if a.cmd == "reference":
-        reference(a.cut, Path(a.probes_json), Path(a.out_json), Path(a.cache), a.adapter)
+        reference(a.cut, Path(a.probes_json), Path(a.out_json), Path(a.cache), a.adapter, a.dumps)
         return 0
     print(json.dumps(compare(Path(a.probes_json), Path(a.ref_json)), indent=1))
     return 0
