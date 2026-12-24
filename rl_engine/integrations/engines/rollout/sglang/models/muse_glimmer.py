@@ -1,0 +1,259 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+"""SGLang ``EntryClass`` overrides of the native Muse Glimmer classes (plan 6.2, W4).
+
+Ported from [I] origin/test-Inkling ae646522b
+``rl_engine/integrations/engines/rollout/sglang/inkling2_strict/model.py`` (same-``__name__``
+subclass of the native class; ``passthrough`` = native; ``strict`` = SGLang keeps loading,
+scheduling, paging and sampling, the forward runs the shared strict model on views of SGLang's
+parameters and KV pool; weight views rebuilt only when a load gives a parameter new storage).
+
+Muse specifics ([SM] 0a126aaf ``models/muse_glimmer.py``): both ``MuseGlimmerForCausalLM`` and
+``MuseGlimmerForConditionalGeneration`` keep their ``__name__`` (arch-keyed SGLang behavior,
+L0 ``check_runtime_binding``); strict sets ``checkpoint_norms_are_absolute = True`` (:824-826,
+:911-914; the four offset norms keep raw checkpoint bits on every load, incl. Miles updates),
+refuses a quant config, rebuilds ``lm_head`` with ``padding_size=2048`` (202048 -> 202752
+zero-padded rows, [SM] ``layers/vocab_parallel_embedding.py:55-57,286-303``), swaps the
+logits processor and installs the sampler / admission / LoRA hooks. The native decoder and
+RadixAttention never run in strict mode. TP>1 raises before weights load (plan item 23).
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+from pathlib import Path
+from typing import Any
+
+import torch
+from sglang.srt.models.muse_glimmer import (
+    MuseGlimmerForCausalLM as _NativeCausalLM,
+)
+from sglang.srt.models.muse_glimmer import (
+    MuseGlimmerForConditionalGeneration as _NativeConditional,
+)
+
+from .. import api_check, env
+
+logger = logging.getLogger(__name__)
+LM_HEAD_PADDING = 2048
+
+
+def _checkpoint_dir() -> str:
+    from sglang.srt.runtime_context import get_server_args
+
+    path = getattr(get_server_args(), "model_path", None)
+    if not path or not os.path.isfile(os.path.join(path, "config.json")):
+        raise RuntimeError(f"strict Muse Glimmer needs a local checkpoint dir, got {path!r}")
+    return path
+
+
+def _weight_source(path: str):
+    """L0 identity of the served checkpoint: pinned snapshot or a provenance-checked cut."""
+    from rl_engine.models.muse_glimmer.loader import PROVENANCE_FILE, open_weight_source
+    from rl_engine.models.muse_glimmer.workload import detect_variant
+
+    prov = Path(path) / PROVENANCE_FILE
+    if prov.is_file():
+        variant = json.loads(prov.read_text())["variant"]
+    else:
+        variant = detect_variant(path)
+    return open_weight_source(path, variant)
+
+
+class _StrictMuse:
+    """Mixin; ``self`` is a native Muse Glimmer SGLang model."""
+
+    rlk_strict = False
+    rlk_contract: str | None = None
+    rlk_mode = "unset"
+
+    def _rlk_init(self, config, quant_config, prefix: str) -> None:
+        self.rlk_mode = env.selected_mode()
+        self.rlk_api = api_check.verify()
+        self.rlk_l1 = None
+        self.rlk_views = None
+        self.rlk_loads = 0
+        self.rlk_builds = 0
+        if self.rlk_mode == "passthrough":
+            self.rlk_strict = False
+            logger.info(
+                "RLK passthrough MuseGlimmer (native SGLang) class=%s.%s api=%s",
+                type(self).__module__, type(self).__qualname__, self.rlk_api,
+            )
+            return
+        from rl_engine.models.muse_glimmer.model import MuseConfig
+        from sglang.srt.layers.utils.common import add_prefix
+        from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
+        from sglang.srt.runtime_context import get_server_args
+
+        from .. import graphs, guards, logprob, parallel
+
+        self.rlk_tp = parallel.tp_context_from_sglang()  # TP>1 raises here, before any load
+        if quant_config is not None:
+            raise RuntimeError("strict Muse Glimmer refuses a quantization config")
+        if getattr(self, "vision_tower", None) is not None:
+            raise RuntimeError("strict Muse Glimmer serves text only: start with --language-model-only")
+        source = _weight_source(_checkpoint_dir())
+        self.rlk_source = source
+        self.rlk_variant = str(source.variant.name)
+        self.rlk_config = MuseConfig.from_text_config(source.text_config, source.variant, layers=source.layers)
+        if int(config.num_hidden_layers) != self.rlk_config.num_layers:
+            raise RuntimeError("SGLang and L1 disagree on the layer count")
+        guards.check_server_args(get_server_args(), variant=self.rlk_variant)
+        graphs.require_graphs_disabled()
+        self.rlk_lora_enabled = bool(get_server_args().enable_lora)
+        env.l1_switches()  # gen-2 / overlay switches must exist in this L1, or raise
+        env.backend()
+        self.checkpoint_norms_are_absolute = True
+        self.lm_head = ParallelLMHead(
+            config.vocab_size,
+            config.hidden_size,
+            padding_size=LM_HEAD_PADDING,
+            quant_config=None,
+            prefix=add_prefix("lm_head", prefix),
+        )
+        logprob.install_sampler_hook()
+        if self.rlk_lora_enabled:
+            from .. import lora_intercept
+
+            lora_intercept.install(env.lora_mode())
+        self.rlk_strict = True
+
+    # ------------------------------------------------------------------ weights
+    def load_weights(self, weights):
+        loaded = super().load_weights(weights)
+        if self.rlk_strict:
+            self._rlk_bind_weights()
+        return loaded
+
+    def _rlk_bind_weights(self) -> None:
+        from rl_engine.models.muse_glimmer.model import MuseModel, MuseWeights
+
+        from .. import logprob
+        from ..muse_glimmer.names import MuseGeometry, sglang_slice
+        from ..weights_view import SGLangWeightViews, verify_against_checkpoint
+
+        self.rlk_loads += 1
+        views = self.rlk_views
+        if views is not None and views.current():
+            views.mark_updated()
+            views.compute_digests()
+            logger.info("RLK strict MuseGlimmer: in-place load %d, base digest %s", self.rlk_loads, views.base_sha256()[:16])
+            return
+        cfg = self.rlk_config
+        geo = MuseGeometry(cfg.q_heads, cfg.kv_heads, cfg.head_dim, cfg.intermediate, cfg.vocab, self.rlk_tp.world)
+        views = SGLangWeightViews(self, lambda n: sglang_slice(n, geo))
+        weights = MuseWeights.from_getter(
+            views.get, cfg, self.rlk_tp,
+            provenance={"kind": "sglang_views", "closeout_eligible": False},
+            local_shards=self.rlk_tp.world > 1,
+        )
+        backend = env.backend()
+        l1 = MuseModel(weights, backend=backend)
+        if self.rlk_l1 is not None and self.rlk_l1.lora is not None:
+            l1.lora = self.rlk_l1.lora  # installed adapters survive a base rebuild
+        self.rlk_views, self.rlk_l1 = views, l1
+        self.rlk_builds += 1
+        views.compute_digests()
+        self.rlk_contract = env.contract_id(l1)
+        head = logprob.StrictHead(l1.head.logits, l1.selected_logprob, cfg.vocab)
+        if self.rlk_builds == 1:
+            logprob.swap_logits_processor(self.logits_processor, head)
+            ckpt = env.verify_weights_dir()
+            if ckpt:
+                ref = MuseWeights.from_checkpoint(ckpt, self.rlk_variant, layers=cfg.num_layers, device="cpu")
+                ref_get = _ref_getter(ref)
+                report = verify_against_checkpoint(views, ref_get, list(views.handed), vocab=cfg.vocab)
+                logger.info("RLK strict MuseGlimmer weight views vs checkpoint: %s", json.dumps(report))
+                if report["mismatched"] or report["checked"] != len(views.handed):
+                    raise RuntimeError(f"weight views differ from the checkpoint: {report['mismatched'][:4]}")
+                self.rlk_verify = report
+        else:
+            logprob.set_head(self.logits_processor, head)
+        logger.info(
+            "RLK strict MuseGlimmer contract=%s tree=%s variant=%s tp=%d/%d class=%s.%s api=%s "
+            "layers=%d backend=%s base=%s build=%d",
+            self.rlk_contract, env.git_tree(), self.rlk_variant, self.rlk_tp.rank, self.rlk_tp.world,
+            type(self).__module__, type(self).__qualname__, self.rlk_api, cfg.num_layers, backend,
+            views.base_sha256()[:16], self.rlk_builds,
+        )
+
+    # ------------------------------------------------------------------ forward
+    def forward(self, input_ids, positions, forward_batch, input_embeds=None, **kwargs):
+        if not self.rlk_strict:
+            return super().forward(input_ids, positions, forward_batch, input_embeds, **kwargs)
+        if kwargs:
+            raise RuntimeError(f"strict Muse Glimmer: unexpected forward arguments {sorted(kwargs)}")
+        return self._rlk_forward(input_ids, positions, forward_batch, input_embeds)
+
+    @torch.no_grad()
+    def _rlk_forward(self, input_ids, positions, forward_batch, input_embeds):
+        from .. import graphs, guards, recorder
+        from ..paged_kv import SGLangPagedKV
+
+        graphs.refuse_capture()
+        if input_embeds is not None or forward_batch.contains_mm_inputs():
+            raise RuntimeError("strict Muse Glimmer serves token ids only")
+        l1 = self.rlk_l1
+        if l1 is None or self.rlk_views is None:
+            raise RuntimeError("strict Muse Glimmer has no weights bound")
+        if not self.rlk_views.current():
+            raise RuntimeError("SGLang parameters changed storage outside load_weights")
+        guards.check_forward(forward_batch, lora_enabled=self.rlk_lora_enabled, installed=l1.lora is not None)
+        cfg = self.rlk_config
+        kv = SGLangPagedKV(
+            forward_batch,
+            layer_types=cfg.layer_types,
+            layer_ids=range(cfg.num_layers),
+            kv_heads_local=max(1, cfg.kv_heads // self.rlk_tp.world),
+            check_slots=env.check_slots(),
+        )
+        if env.check_slots() and not torch.equal(positions.to(torch.int64), kv.layout.positions):
+            raise RuntimeError("SGLang positions disagree with the strict layout")
+        hidden = l1.forward_paged(input_ids, kv.layout, kv.step_kv)
+        if kv.mode == "DECODE":
+            mode = "decode"
+        elif any(r.prefix_len for r in kv.requests):
+            mode = "chunked_prefill"
+        else:
+            mode = "prefill"
+        recorder.record_forward(
+            l1, mode=mode, rows=kv.num_rows, expected_layers=cfg.num_layers,
+            extra={
+                "base_sha256": self.rlk_views.base_sha256(),
+                "contract": self.rlk_contract,
+                "model_class": type(self).__qualname__,
+                "model_module": type(self).__module__,
+                "strict_marker": True,
+                "api": self.rlk_api,
+                "requests": len(kv.requests),
+            },
+        )
+        return self.logits_processor(input_ids, hidden, self.lm_head, forward_batch)
+
+
+def _ref_getter(ref) -> Any:
+    from rl_engine.models.muse_glimmer.model import _LAYER_NAMES, _PREFIX
+
+    table = {f"{_PREFIX}embed_tokens.weight": ref.embed_tokens, f"{_PREFIX}norm.weight": ref.norm, "lm_head.weight": ref.lm_head}
+    for layer in ref.layers:
+        for attr, suffix in _LAYER_NAMES.items():
+            table[f"{_PREFIX}layers.{layer.index}.{suffix}"] = getattr(layer, attr)
+    return table.__getitem__
+
+
+class MuseGlimmerForCausalLM(_StrictMuse, _NativeCausalLM):
+    def __init__(self, config, quant_config=None, prefix: str = ""):
+        super().__init__(config, quant_config=quant_config, prefix=prefix)
+        self._rlk_init(config, quant_config, prefix)
+
+
+class MuseGlimmerForConditionalGeneration(_StrictMuse, _NativeConditional):
+    def __init__(self, config, quant_config=None, prefix: str = ""):
+        super().__init__(config, quant_config=quant_config, prefix=prefix)
+        self._rlk_init(config, quant_config, prefix)
+
+
+EntryClass = [MuseGlimmerForCausalLM, MuseGlimmerForConditionalGeneration]
