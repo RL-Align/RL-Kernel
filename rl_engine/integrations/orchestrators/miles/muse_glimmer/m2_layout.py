@@ -15,7 +15,9 @@ launcher's own evidence (``gate/``, ``readback/``, ``dump/``, ``bundle_gate.json
 * ``<RUN>/m2/bundle_gate.jsonl``: the bundle gate's own per-check records in nc_gate's schema
   (``{"step": k, "check": sync|bitwise|marker|digest, "ok": bool}``, 1-based), evaluated from the in-loop gate
   records, the rollout markers and the trainer exports (never from the referee's recomputation);
-* ``<RUN>/m2/initial_digest`` (export 0).
+* ``<RUN>/m2/initial_digest`` (export 0), ``<RUN>/m2/judged_steps`` and ``<RUN>/m2/events`` (Miles' events cut to
+  the judged steps: the trainer export after the final trained step does not exist at the pin, so a run of J+1
+  trained steps is judged on its first J).
 
 ``offline-ncc <RUN> --k K``: NC-C offline on the saved per-step FP32 logprob tensors (Miles
 ``dump/train_data/<rollout>_0.pt``: the trainer's no-grad ``log_probs`` and the rollout's ``rollout_log_probs``
@@ -92,8 +94,34 @@ def bridge(run: Path) -> dict[str, Any]:
     steps: dict[int, list[dict[str, Any]]] = {}
     for g in gate:
         steps.setdefault(int(g["rollout_id"]), []).append(g)
+    # Miles syncs weights before each rollout only (train.py:156: no update after the last rollout unless an eval
+    # is due), so the trainer export after the LAST trained step does not exist: the referee judges the steps
+    # 1..J whose export exists (J = trained steps - 1 with the launcher's --steps J+1); the trailing step is
+    # still gated by the launcher's own verdict
+    judge = 0
+    while judge in steps and (judge + 1) in by_index and by_index[judge + 1].get("rollout_id") == judge:
+        judge += 1
+    if judge == 0:
+        raise LayoutError("no rollout step with a trainer export after it (run --steps >= 2)")
+    if sorted(steps) != list(range(len(steps))):
+        raise LayoutError(f"gate records cover rollout ids {sorted(steps)} (gap)")
+    trailing = [rid for rid in sorted(steps) if rid >= judge]
+    if trailing != list(range(judge, len(steps))) or len(trailing) > 1:
+        raise LayoutError(f"rollouts {trailing} lack the export after them (only the final one may)")
+    ev_out = run / "m2" / "events"
+    ev_out.mkdir(parents=True, exist_ok=True)
+    for path in sorted(glob.glob(str(run / "dump" / "events" / "*.jsonl"))):
+        with open(ev_out / Path(path).name, "w") as fh:
+            for line in open(path):
+                if not line.strip():
+                    continue
+                o = json.loads(line)
+                m = o.get("metrics") if isinstance(o.get("metrics"), dict) else o
+                st = next((m[key] for key in ("rollout/step", "train/step", "step") if key in m), None)
+                if st is None or int(st) < judge:
+                    fh.write(line if line.endswith("\n") else line + "\n")
     lines, brecs = [], []
-    for rid in sorted(steps):
+    for rid in [r for r in sorted(steps) if r < judge]:
         mbs = sorted(steps[rid], key=lambda g: int(g["microbatch"]))
         if [int(g["microbatch"]) for g in mbs] != list(range(len(mbs))):
             raise LayoutError(f"rollout {rid}: microbatch numbering {[g['microbatch'] for g in mbs]} has gaps/duplicates")
@@ -168,7 +196,9 @@ def bridge(run: Path) -> dict[str, Any]:
         for r in brecs:
             fh.write(json.dumps(r) + "\n")
     (out / "initial_digest").write_text(by_index[0]["sha256"] + "\n")
-    return {"steps": len(lines), "marker": marker, "initial": by_index[0]["sha256"],
+    (out / "judged_steps").write_text(f"{judge}\n")
+    return {"steps": len(lines), "judged": judge, "trailing_unjudged_rollouts": trailing, "marker": marker,
+            "initial": by_index[0]["sha256"],
             "bundle_fail": [(r["step"], r["check"]) for r in brecs if r["ok"] is False]}
 
 
