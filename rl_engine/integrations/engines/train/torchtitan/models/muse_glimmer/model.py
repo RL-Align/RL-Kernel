@@ -757,17 +757,10 @@ def trainer_adapter_sha256(model: MuseGlimmerTitanModel) -> str | None:
 def strict_contract(model: MuseGlimmerTitanModel) -> str:
     """The strict-marker contract id: ``"+".join(sorted(kernel ids))`` of the L1 forward
     evidence this model's forwards produce (LoRA profile id included when adapters are
-    configured). Read from L1, never a literal; ``RL_KERNEL_MUSE_GEN2=1`` against an L1 that has
-    no gen-2 switch raises."""
+    configured). Read from L1 (``MuseModel.kernel_ids`` / ``forward_evidence``), never a literal.
+    ``RL_KERNEL_MUSE_GEN2=1`` with no gen-2 kernel id among them (an L1 without the switch, or
+    nothing gen-2 configured) raises: a gen-2 request never runs gen 1 (plan 0.1 item 28)."""
     view = model.evidence_model()
-    gen2_on = os.environ.get("RL_KERNEL_MUSE_GEN2", "0").strip() not in ("", "0")
-    if gen2_on and not hasattr(MuseModel, "strict_contract"):
-        raise RuntimeError(
-            "RL_KERNEL_MUSE_GEN2=1 but this L1 has no gen-2 switch (MuseModel.strict_contract); "
-            "refusing to run gen 1 under a gen-2 request (plan 0.1 item 28)"
-        )
-    if gen2_on and not getattr(view.kernels, "gen2", None):
-        raise RuntimeError("RL_KERNEL_MUSE_GEN2=1 but the L1 kernels resolved no gen-2 op")
     ids = list(view.kernel_ids)
     if model._rlk.lora is not None:
         record = view.forward_evidence(
@@ -775,4 +768,13 @@ def strict_contract(model: MuseGlimmerTitanModel) -> str:
             adapter_sha256="0" * 64,
         )
         ids = list(record["kernel_ids"])
+    flag = os.environ.get("RL_KERNEL_MUSE_GEN2", "0").strip()
+    if flag not in ("", "0", "1"):
+        raise ValueError(f"RL_KERNEL_MUSE_GEN2 must be 0 or 1, got {flag!r}")
+    if flag == "1" and not any("gen2" in k for k in ids):
+        raise RuntimeError(
+            f"RL_KERNEL_MUSE_GEN2=1 but the L1 kernel ids {ids} name no gen-2 kernel (this L1 "
+            "has no gen-2 switch for what this model runs); refusing to run gen 1 under a gen-2 "
+            "request (plan 0.1 item 28)"
+        )
     return "+".join(sorted(ids))

@@ -167,9 +167,7 @@ def test_unknown_backend_raises(toy, monkeypatch):
 
 
 def test_gen2_request_without_gen2_l1_raises(toy, monkeypatch):
-    if hasattr(MuseModel, "strict_contract"):
-        pytest.skip("this L1 has the gen-2 switch")
-    model = titan(toy)
+    model = titan(toy)  # base only: no gen-2 kernel id on any L1 tree
     ids, pos = packed(LENS, 512)
     monkeypatch.setenv("RL_KERNEL_MUSE_GEN2", "1")
     with pytest.raises(RuntimeError, match="gen-2"):
