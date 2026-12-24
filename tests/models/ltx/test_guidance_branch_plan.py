@@ -192,10 +192,13 @@ def test_invalid_parameters_are_rejected():
         plan.microbatches(max_batch_size=0)
     with pytest.raises(GuidancePlanError, match="batch_size"):
         plan.rows(0)
-    for block in (-1, NUM_BLOCKS):
-        plan = plan_guidance(replace(VIDEO, stg_blocks=(block,)), AUDIO, 0)
-        with pytest.raises(GuidancePlanError, match=f"block {block} is outside"):
-            plan.keep_mask()
+    for block in (-1, NUM_BLOCKS, 28.0, "28"):
+        for params in (VIDEO, NEUTRAL):  # also where the scale turns STG off
+            with pytest.raises(GuidancePlanError, match=f"STG block {block!r} is not an integer"):
+                replace(params, stg_blocks=(28, block))
+    assert replace(VIDEO, stg_blocks=(0, NUM_BLOCKS - 1)).needs_ptb
+    with pytest.raises(GuidancePlanError, match="block 28 is outside"):
+        plan.keep_mask(num_blocks=28)
 
 
 @pytest.fixture

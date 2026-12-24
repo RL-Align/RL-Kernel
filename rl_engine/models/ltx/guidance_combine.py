@@ -108,14 +108,14 @@ def combine_clean(
     Only types, shapes, dtypes and pass IDs are checked. The function cannot tell a raw velocity
     from a clean prediction, and guiding velocities gives a wrong result.
 
-    NaN and Inf are not checked, because that needs a host sync at every step. They propagate to
-    the output, also from a pass whose weight is zero, and ``LedgerWriter.end_step`` rejects them.
-    If ``cond`` or the guided sum is constant over the active elements, rounding decides its
-    standard deviation, so the rescale factor can be 0, tiny, huge, Inf or NaN. The result can then
-    be Inf, NaN, or finite but meaningless, as in the reference.
+    NaN and Inf are not checked here. They propagate to the output, also from a pass whose weight
+    is zero, and ``LedgerWriter.end_step`` rejects them. If ``cond`` or the guided sum is constant
+    over the active elements, rounding decides its standard deviation, so the rescale factor can be
+    0, tiny, huge, Inf or NaN. The result can then be Inf, NaN, or finite but meaningless, as in
+    the reference.
 
-    A mask value outside [0, 1] is not checked either, here or in the ledger: whoever builds the
-    mask must do that.
+    A mask value outside [0, 1] is not checked here. ``StreamState`` rejects it when it is built,
+    and ``guide_stream`` builds one for each pass.
     """
     unknown = [pass_id for pass_id in clean if pass_id not in PASS_IDS]
     _require(not unknown, f"unknown passes {unknown}, expected a subset of {PASS_IDS}")
@@ -181,10 +181,10 @@ def guide_stream(
 
     In BF16 the guided prediction has the bits of the reference but no WS1 tier; see the module.
 
-    Only types, shapes, dtypes, pass IDs and the range of sigma are checked. Any well-formed tensor
-    or ``GuidanceParams`` from another pass, step or stream is accepted, so the caller must give
-    the right ones. A ledger replay finds such a mistake only if the replay's own callbacks do not
-    repeat it.
+    Only types, shapes, dtypes, pass IDs and the ranges of sigma and the mask are checked. Any
+    well-formed tensor or ``GuidanceParams`` from another pass, step or stream is accepted, so the
+    caller must give the right ones. A ledger replay finds such a mistake only if the replay's own
+    callbacks do not repeat it.
     """
     # One contiguous copy of the latent per pass, as in the reference. Autograd then adds the
     # gradients of the passes in one sum instead of rounding to the latent dtype after each

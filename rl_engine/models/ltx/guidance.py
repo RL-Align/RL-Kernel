@@ -46,8 +46,8 @@ def _require(condition: bool, message: str) -> None:
 class GuidanceParams:
     """One stream's guidance scales. The defaults are neutral, so only ``cond`` runs.
 
-    ``stg_blocks`` holds zero-based block indices, or ``None`` for every block. ``rescale_scale``
-    does not affect the plan; it is kept here for the guidance reducer.
+    ``stg_blocks`` holds zero-based block indices of the 48-block model, or ``None`` for every
+    block. ``rescale_scale`` does not affect the plan; it is kept here for the guidance reducer.
     """
 
     cfg_scale: float = 1.0
@@ -62,6 +62,12 @@ class GuidanceParams:
             value = getattr(self, name)
             _require(math.isfinite(value), f"{name} must be finite, got {value}")
         _require(self.skip_step >= 0, f"skip_step must not be negative, got {self.skip_step}")
+        # The reference ignores a block outside the model, so STG silently loses that block.
+        for block in self.stg_blocks or ():
+            _require(
+                isinstance(block, int) and 0 <= block < NUM_BLOCKS,
+                f"STG block {block!r} is not an integer in [0, {NUM_BLOCKS})",
+            )
         # The reference would run a perturbed pass identical to cond.
         _require(
             not self.needs_ptb or self.stg_blocks is None or len(self.stg_blocks) > 0,
@@ -156,7 +162,7 @@ class GuidancePlan:
                 kind = PERTURBATIONS.index(perturbation.kind)
                 blocks = range(num_blocks) if perturbation.blocks is None else perturbation.blocks
                 for block in blocks:
-                    # The reference ignores such a block, which silently turns STG off.
+                    # ``num_blocks`` can be smaller than the model that the parameters allow.
                     _require(
                         0 <= block < num_blocks,
                         f"{perturbation.kind} block {block} is outside [0, {num_blocks})",
@@ -199,7 +205,12 @@ def plan_guidance(
 
 
 def check_one_stage_plan(plan: GuidancePlan) -> None:
-    """Reject a plan that differs from the P0 one-stage profile, naming the first mismatch."""
+    """Reject a plan that differs from the P0 one-stage plan of its step, naming the first mismatch.
+
+    A plan does not hold the guidance scales, so CFG 5 and 2 in place of 3 and 7 pass too. The
+    caller must also compare its parameters with ``ONE_STAGE_VIDEO_GUIDANCE`` and
+    ``ONE_STAGE_AUDIO_GUIDANCE``.
+    """
     expected = plan_guidance(ONE_STAGE_VIDEO_GUIDANCE, ONE_STAGE_AUDIO_GUIDANCE, plan.step_index)
     for i, (actual_pass, expected_pass) in enumerate(zip(plan.passes, expected.passes)):
         _require(
