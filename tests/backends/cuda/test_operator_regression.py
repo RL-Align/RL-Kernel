@@ -379,11 +379,11 @@ def _assert_result(case: RegressionCase) -> None:
         if not judgement.passed
     ]
     assert not gradient_failures, f"{case.name} gradient judgments failed: {gradient_failures}"
-    if result.layout is not None:
-        assert result.layout.passed, (
-            f"{case.name} layout invariance failed: {result.layout.detail}; "
-            f"mismatched_elements={result.layout.mismatched_elements}"
-        )
+    assert result.layout is not None, f"{case.name} layout judgment missing"
+    assert result.layout.passed, (
+        f"{case.name} layout invariance failed: {result.layout.detail}; "
+        f"mismatched_elements={result.layout.mismatched_elements}"
+    )
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
