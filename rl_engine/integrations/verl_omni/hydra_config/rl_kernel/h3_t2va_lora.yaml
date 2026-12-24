@@ -1,0 +1,27 @@
+# @package _global_
+# +rl_kernel=h3_t2va_lora: what verl-omni's H3 T2VA LoRA script needs to run RL-Kernel on both sides.
+defaults:
+  - override /diffusion/model_engine: rl_kernel_h3
+  - _self_
+
+actor_rollout_ref:
+  model:
+    external_lib: rl_engine.integrations.verl_omni.engine.h3_engine
+  actor:
+    rl_kernel_h3:
+      tp: 4
+      cp: 1
+      dp: 2
+      attention: fa4
+      cp_mode: ulysses
+      lora_gemm: fast
+  rollout:
+    external_lib: rl_engine.integrations.verl_omni.rollout.pipeline
+    # The binding replaces the whole DiT call of one request.
+    enforce_eager: true
+    step_execution: false
+    engine_kwargs:
+      vllm_omni:
+        worker_extension_cls: rl_engine.integrations.verl_omni.rollout.worker_extension.RLKernelH3OmniWorkerExtension
+        # The release's video VAE ships its own code.
+        trust_remote_code: true

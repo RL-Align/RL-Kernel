@@ -1,0 +1,12 @@
+# diffusion/model_engine selects a ref config too. The engine has no reference policy and refuses this one.
+defaults:
+  - diffusion_ref
+  - ../engine@rl_kernel_h3: diffusion_rl_kernel_h3
+  - ../../optim@optim: fsdp
+  - ../../profiler@profiler: profiler
+  - _self_
+
+_target_: rl_engine.integrations.verl_omni.engine.config.RLKernelH3DiffusionActorConfig
+strategy: rl_kernel_h3
+rl_kernel_h3:
+  forward_only: true

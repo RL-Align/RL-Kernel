@@ -65,8 +65,6 @@ setup_env() {
 
 check_env() {
   say "env check"
-  [[ -f $VERL_OMNI_DIR/examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_t2va_lora_v1_rl_kernel_rr.sh ]] \
-    || { echo "verl-omni at $VERL_OMNI_DIR has no G6 launchers (wrong commit?)"; exit 1; }
   [[ $(git -C "$VERL_OMNI_DIR" rev-parse HEAD) == "$VERL_OMNI_COMMIT" ]] \
     || { echo "verl-omni is not at $VERL_OMNI_COMMIT"; exit 1; }
   PYTHONNOUSERSITE=1 py - << 'PY'

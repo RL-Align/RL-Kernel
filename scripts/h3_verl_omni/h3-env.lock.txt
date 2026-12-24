@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # The exact Python package set of every published MiniMax-H3 x verl-omni run (H100 and B200, 2026-12),
 # frozen from that environment. setup.sh installs it with `uv pip install --no-deps` (torch wheels from
-# the PyTorch cu130 index), then verl-omni (editable, the pinned fork commit) and the two reward
+# the PyTorch cu130 index), then verl-omni (editable, upstream at the pinned commit) and the two reward
 # packages from git (env.sh: IMAGEBIND_PKG, PYTORCHVIDEO_PKG). Do not change pins: the bitwise gates
 # and the timings were measured on exactly this set.
 absl-py==2.5.1
