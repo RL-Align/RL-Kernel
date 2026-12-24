@@ -1,0 +1,410 @@
+{
+  "expert_map": [
+    0,
+    16,
+    32,
+    48,
+    64,
+    80,
+    96,
+    112,
+    128,
+    144,
+    160,
+    176,
+    192,
+    208,
+    224,
+    240
+  ],
+  "fixture_id": "glm54-15layer-e16",
+  "formats": {
+    "bf16": {
+      "config_sha256": "44578acf736dd771c485da903e03b70d4f56c755deb0064091c21542a543c058",
+      "dtypes": {
+        "unquantized": "bfloat16",
+        "weight": "bfloat16"
+      },
+      "group_counts": {
+        "attention": 75,
+        "dense_mlp": 9,
+        "global": 3,
+        "indexer": 30,
+        "loop_gates": 4,
+        "norms": 60,
+        "routed_experts": 576,
+        "router": 24,
+        "shared_experts": 36
+      },
+      "params": 12816331970,
+      "payload_bytes": 25632663940,
+      "qweight_params": 10910564352,
+      "schema_sha256": "4d89cdc4c3e334631405a5e8211e38af3b975e4cbd30a00d589b9c0d59f7c481",
+      "tensor_counts": {
+        "entries": 817,
+        "logical": 817,
+        "q_weight": 708,
+        "scale": 0,
+        "unquantized": 109
+      },
+      "unquantized_params": 1905767618
+    },
+    "mxfp8": {
+      "config_sha256": "36a8ac5c1af8ffd6f70166802fdb14fb9e897d73353d38a7085eef08d9886557",
+      "dtypes": {
+        "block_size": [
+          1,
+          32
+        ],
+        "scale": "uint8",
+        "scale_format": "ue8m0",
+        "unquantized": "bfloat16",
+        "weight": "float8_e4m3fn"
+      },
+      "e4m3_bytes": 10910564352,
+      "group_counts": {
+        "attention": 75,
+        "dense_mlp": 9,
+        "global": 3,
+        "indexer": 30,
+        "loop_gates": 4,
+        "norms": 60,
+        "routed_experts": 576,
+        "router": 24,
+        "shared_experts": 36
+      },
+      "params": 12816331970,
+      "payload_bytes": 15063054724,
+      "qweight_params": 10910564352,
+      "scale_bytes": 340955136,
+      "schema_sha256": "257cbf1b1b56754c8de97b2d90a2e7a28d5ca81e500f4e25cb15cf6cad619cc5",
+      "tensor_counts": {
+        "entries": 1525,
+        "logical": 817,
+        "q_weight": 708,
+        "scale": 708,
+        "unquantized": 109
+      },
+      "unquantized_bytes": 3811535236,
+      "unquantized_params": 1905767618
+    }
+  },
+  "gate_name_map": {
+    "config_to_shard": {
+      "model.language_model.loop_damp_gates.0": "model.language_model.loop_region_gate_1_0",
+      "model.language_model.loop_damp_gates.1": "model.language_model.loop_region_gate_1_1"
+    },
+    "shard_to_config": {
+      "model.language_model.loop_region_gate_1_0": "model.language_model.loop_damp_gates.0",
+      "model.language_model.loop_region_gate_1_1": "model.language_model.loop_damp_gates.1"
+    }
+  },
+  "generator_version": "glm54-fixture-generator.v1",
+  "indexer_types": [
+    "full",
+    "full",
+    "full",
+    "shared",
+    "shared",
+    "shared",
+    "full",
+    "shared",
+    "shared",
+    "shared",
+    "full",
+    "shared",
+    "shared",
+    "shared",
+    "full"
+  ],
+  "layer_map": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    27,
+    28,
+    29,
+    30,
+    55,
+    56,
+    57,
+    58
+  ],
+  "layout": [
+    7,
+    4,
+    2,
+    4
+  ],
+  "mlp_layer_types": [
+    "dense",
+    "dense",
+    "dense",
+    "sparse",
+    "sparse",
+    "sparse",
+    "sparse",
+    "sparse",
+    "sparse",
+    "sparse",
+    "sparse",
+    "sparse",
+    "sparse",
+    "sparse",
+    "sparse"
+  ],
+  "n_routed_experts": 16,
+  "num_layers": 15,
+  "num_slots": 19,
+  "schema_version": "glm54-fixture.v1",
+  "seed": 20261224,
+  "seed_policy": "sha256(f'{seed}:{schema_version}:{tensor_name}')[:8] little-endian; format is not part of the seed; bf16/mxfp8 derive from the same fp32 source",
+  "slots": [
+    {
+      "caches": [
+        0
+      ],
+      "dense": true,
+      "gate": null,
+      "index_source": 0,
+      "layer": 0,
+      "slot": 0,
+      "visit": 0
+    },
+    {
+      "caches": [
+        1
+      ],
+      "dense": true,
+      "gate": null,
+      "index_source": 1,
+      "layer": 1,
+      "slot": 1,
+      "visit": 0
+    },
+    {
+      "caches": [
+        2
+      ],
+      "dense": true,
+      "gate": null,
+      "index_source": 2,
+      "layer": 2,
+      "slot": 2,
+      "visit": 0
+    },
+    {
+      "caches": [
+        3
+      ],
+      "dense": false,
+      "gate": null,
+      "index_source": 2,
+      "layer": 3,
+      "slot": 3,
+      "visit": 0
+    },
+    {
+      "caches": [
+        4
+      ],
+      "dense": false,
+      "gate": null,
+      "index_source": 2,
+      "layer": 4,
+      "slot": 4,
+      "visit": 0
+    },
+    {
+      "caches": [
+        5
+      ],
+      "dense": false,
+      "gate": null,
+      "index_source": 2,
+      "layer": 5,
+      "slot": 5,
+      "visit": 0
+    },
+    {
+      "caches": [
+        6
+      ],
+      "dense": false,
+      "gate": null,
+      "index_source": 6,
+      "layer": 6,
+      "slot": 6,
+      "visit": 0
+    },
+    {
+      "caches": [
+        7
+      ],
+      "dense": false,
+      "gate": null,
+      "index_source": 6,
+      "layer": 7,
+      "slot": 7,
+      "visit": 0
+    },
+    {
+      "caches": [
+        8
+      ],
+      "dense": false,
+      "gate": null,
+      "index_source": 6,
+      "layer": 8,
+      "slot": 8,
+      "visit": 0
+    },
+    {
+      "caches": [
+        9
+      ],
+      "dense": false,
+      "gate": null,
+      "index_source": 6,
+      "layer": 9,
+      "slot": 9,
+      "visit": 0
+    },
+    {
+      "caches": [
+        10
+      ],
+      "dense": false,
+      "gate": "loop_region_gate_1_0",
+      "index_source": 10,
+      "layer": 10,
+      "slot": 10,
+      "visit": 0
+    },
+    {
+      "caches": [
+        7,
+        11
+      ],
+      "dense": false,
+      "gate": null,
+      "index_source": 6,
+      "layer": 7,
+      "slot": 11,
+      "visit": 1
+    },
+    {
+      "caches": [
+        8,
+        12
+      ],
+      "dense": false,
+      "gate": null,
+      "index_source": 6,
+      "layer": 8,
+      "slot": 12,
+      "visit": 1
+    },
+    {
+      "caches": [
+        9,
+        13
+      ],
+      "dense": false,
+      "gate": null,
+      "index_source": 6,
+      "layer": 9,
+      "slot": 13,
+      "visit": 1
+    },
+    {
+      "caches": [
+        10,
+        14
+      ],
+      "dense": false,
+      "gate": "loop_region_gate_1_1",
+      "index_source": 10,
+      "layer": 10,
+      "slot": 14,
+      "visit": 1
+    },
+    {
+      "caches": [
+        15
+      ],
+      "dense": false,
+      "gate": null,
+      "index_source": 10,
+      "layer": 11,
+      "slot": 15,
+      "visit": 0
+    },
+    {
+      "caches": [
+        16
+      ],
+      "dense": false,
+      "gate": null,
+      "index_source": 10,
+      "layer": 12,
+      "slot": 16,
+      "visit": 0
+    },
+    {
+      "caches": [
+        17
+      ],
+      "dense": false,
+      "gate": null,
+      "index_source": 10,
+      "layer": 13,
+      "slot": 17,
+      "visit": 0
+    },
+    {
+      "caches": [
+        18
+      ],
+      "dense": false,
+      "gate": null,
+      "index_source": 18,
+      "layer": 14,
+      "slot": 18,
+      "visit": 0
+    }
+  ],
+  "slots_sha256": "140f937e5d61760d6fc27c051f9c985437040cf67226df7f53cba7f959ab76ea",
+  "source_experts": 256,
+  "source_layout": [
+    26,
+    28,
+    2,
+    24
+  ],
+  "source_slot_map": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    27,
+    28,
+    29,
+    30,
+    55,
+    56,
+    57,
+    58,
+    83,
+    84,
+    85,
+    86
+  ]
+}

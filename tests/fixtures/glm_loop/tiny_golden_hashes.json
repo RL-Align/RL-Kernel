@@ -1,0 +1,35 @@
+{
+  "formats": {
+    "bf16": {
+      "config_sha256": "4a06494c31e56abfc836dc38f4d4ca8c8d32d9e2ebc900ce6b28292c05fa930b",
+      "fixture_id": "glm54-15layer-e4-tiny",
+      "manifest_sha256": "b3cb5c533f1a51b8973eba699fd5e1ad8ac930d2f331f0538695c6d8966f895a",
+      "payload_bytes": 1217028,
+      "payload_sha256": "fd385d20b716d4bbc84f1e5c6e37bd3c2c058711f43b1fa86bb09388807083c2",
+      "schema_sha256": "369cd55504c8ed262d68e85e5766030a8bd694a569f071fd367791b9ec0f1d8f",
+      "shards": {
+        "model-00000-of-00001.safetensors": {
+          "bytes": 1265300,
+          "sha256": "1eb5b849216dd99771bbb806112cbe777c1a1917a54b6165b64fa939282c57f7"
+        }
+      }
+    },
+    "mxfp8": {
+      "config_sha256": "2dfbcf44ba7b62d68253734fc89a67d19844a23e7b8377955202b028a214d909",
+      "fixture_id": "glm54-15layer-e4-tiny",
+      "manifest_sha256": "cd7e1c09e089bff5339c83b2f15812402a4bc96e8aa1ae2b1b28ea76c954dc29",
+      "payload_bytes": 650580,
+      "payload_sha256": "28d5ecaeec90e59a040091d3966f0a09dcedfb3c9c7388fab007a3cfab9d8e15",
+      "schema_sha256": "08e501b9ca93fb61e34fc11b486b9ec564b06d7948fa42413712b585c45a0280",
+      "shards": {
+        "model-00000-of-00001.safetensors": {
+          "bytes": 736116,
+          "sha256": "d8f00f44e4c9daaab6dfec86dcfe4feb680cc9db53bf16344c5812441c75696d"
+        }
+      }
+    }
+  },
+  "generator_version": "glm54-fixture-generator.v1",
+  "schema_version": "glm54-fixture.v1",
+  "seed": 20261224
+}
