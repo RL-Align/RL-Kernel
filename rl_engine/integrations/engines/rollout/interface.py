@@ -1011,6 +1011,18 @@ class RolloutExecutor:
                                 )
                             except Exception as exc:
                                 restore_failed = f"restore install failed: {exc}"
+                        if (
+                            restore_failed is None
+                            and rollback is not None
+                            and rollback.weight_version is not None
+                        ):
+                            try:
+                                self._refresh_weight_caches(
+                                    rollback.weight_version,
+                                    cache_epoch=self.cache_registry.cache_epoch,
+                                )
+                            except Exception as exc:
+                                restore_failed = f"restore weight cache refresh failed: {exc}"
                         if restore_failed is None:
                             try:
                                 self.bridge.import_update(previous_manifest)
@@ -1157,8 +1169,17 @@ class RolloutExecutor:
             self._record_event("recovered_from_failed_update")
             self._condition.notify_all()
 
-    def resync_weight_update(self) -> dict[str, Any]:
-        """Explicitly reinstall the last committed manifest to clear quarantine."""
+    def resync_weight_update(self, *, timeout: float = 0.0) -> dict[str, Any]:
+        """Explicitly reinstall the last committed manifest to clear quarantine.
+
+        Refuses (or waits up to ``timeout`` seconds while keeping new request
+        admission fenced) to reinstall weights while any in-flight request lease
+        is still active, and rebuilds derived weight caches for the restored
+        version before returning to ``"idle"``.
+        """
+
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout < 0:
+            raise WeightUpdateBarrierError("resync drain timeout must be >= 0")
 
         with self._condition:
             if self._update_state != "failed" or not self._quarantine_reason:
@@ -1172,6 +1193,45 @@ class RolloutExecutor:
                     f"rollout worker {self.worker_id} has no retained committed manifest to "
                     "resync; restart/reinitialize the worker before serving requests"
                 )
+            if self._inflight_requests:
+                if timeout == 0:
+                    inflight_ids = sorted(self._inflight_requests)
+                    self._record_event(
+                        "resync_blocked_inflight",
+                        weight_version=rollback.weight_version,
+                        inflight_requests=inflight_ids,
+                    )
+                    raise WeightUpdateBarrierError(
+                        f"cannot resync rollout worker {self.worker_id} while rollout requests "
+                        f"are still in flight: {inflight_ids}"
+                    )
+                deadline = time.monotonic() + float(timeout)
+                while self._inflight_requests:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        inflight_ids = sorted(self._inflight_requests)
+                        self._record_event(
+                            "resync_drain_timeout",
+                            weight_version=rollback.weight_version,
+                            inflight_requests=inflight_ids,
+                        )
+                        raise WeightUpdateBarrierError(
+                            f"timed out draining in-flight rollout requests before resyncing "
+                            f"rollout worker {self.worker_id}: {inflight_ids}"
+                        )
+                    self._condition.wait(remaining)
+                # Re-verify quarantine state after waiting on the condition.
+                if self._update_state != "failed" or not self._quarantine_reason:
+                    raise WeightUpdateBarrierError(
+                        "resync_weight_update requires a quarantined worker after a failed "
+                        f"post-write update; current state is {self._update_state!r}"
+                    )
+                rollback = self._rollback_update
+                if rollback is None or rollback.manifest is None:
+                    raise WeightUpdateBarrierError(
+                        f"rollout worker {self.worker_id} has no retained committed manifest to "
+                        "resync; restart/reinitialize the worker before serving requests"
+                    )
             previous_manifest = rollback.manifest
             previous_tensors = rollback.tensors
             if self.weight_install_adapter is not None:
@@ -1179,15 +1239,41 @@ class RolloutExecutor:
                     self.weight_install_adapter.install(previous_manifest, previous_tensors)
                 except Exception as exc:
                     self._quarantine_reason = f"resync reinstall failed: {exc}"
+                    self._failed_update_reason = self._quarantine_reason
                     raise WeightUpdateBarrierError(
                         f"resync of rollout worker {self.worker_id} failed while reinstalling "
                         f"weight version {rollback.weight_version}: {exc}"
+                    ) from exc
+            if rollback.weight_version is not None:
+                try:
+                    invalidation = self._invalidate_caches(
+                        rollback.weight_version,
+                        reason=f"resync weight update to version {rollback.weight_version}",
+                    )
+                    self._refresh_weight_caches(
+                        rollback.weight_version,
+                        cache_epoch=int(invalidation["cache_epoch"]),
+                    )
+                except Exception as exc:
+                    self._quarantine_reason = f"resync weight cache refresh failed: {exc}"
+                    self._failed_update_reason = self._quarantine_reason
+                    self._record_event(
+                        "resync_failed",
+                        update_id=rollback.update_id,
+                        weight_version=rollback.weight_version,
+                        error=str(exc),
+                        quarantined=True,
+                    )
+                    raise WeightUpdateBarrierError(
+                        f"resync of rollout worker {self.worker_id} failed while refreshing "
+                        f"weight caches for version {rollback.weight_version}: {exc}"
                     ) from exc
             try:
                 self.bridge.import_update(previous_manifest)
                 self.bridge.acknowledge(previous_manifest.update_id)
             except Exception as exc:
                 self._quarantine_reason = f"resync bridge restore failed: {exc}"
+                self._failed_update_reason = self._quarantine_reason
                 raise WeightUpdateBarrierError(
                     f"resync of rollout worker {self.worker_id} failed while restoring bridge "
                     f"weight version {rollback.weight_version}: {exc}"

@@ -2156,3 +2156,203 @@ def test_premature_unfence_during_commit_fails_closed():
         assert coordinator.is_blocked is True
     finally:
         coordinator.close()
+
+
+class _DerivedCacheEngine(RecordingEngine):
+    """Engine tracking derived weight-cache buffers built from currently loaded weights."""
+
+    def __init__(self, events: list[str] | None = None):
+        super().__init__(events)
+        self.derived_cache: dict[str, torch.Tensor] = {}
+        self.fail_weight_refresh: str | None = None
+
+    def refresh_weight_cache(self):
+        self.events.append("refresh_weight_cache")
+        self.weight_refreshes += 1
+        if self.fail_weight_refresh == "false":
+            return False
+        if self.fail_weight_refresh == "raise":
+            raise RuntimeError("injected refresh_weight_cache failure")
+        self.derived_cache = {k: v.detach().clone() for k, v in self.loaded.items()}
+        return True
+
+
+@pytest.mark.parametrize("failure_kind", ["false", "raise"])
+def test_resync_rebuilds_derived_weight_cache_and_quarantines_on_refresh_failure(failure_kind):
+    model = _model()
+    publisher = AscendSharedMemoryTensorBridge(source_worker="trainer", source_rank=0)
+    engine = _DerivedCacheEngine()
+    executor = _make_executor("rollout-resync-cache", engine=engine)
+    coordinator = WeightUpdateCoordinator(publisher, {"rollout-resync-cache": executor})
+    try:
+        v0 = coordinator.publish(model, weight_version=0, metadata={"step": 0})
+        coordinator.apply_update(v0)
+        v0_weight = engine.loaded["0.weight"].clone()
+        assert torch.equal(engine.derived_cache["0.weight"], v0_weight)
+
+        # Fail finalize AFTER activate_weight_update has already refreshed derived caches to V1.
+        executor.weight_install_adapter.finalize_weight_update = (
+            lambda _m: (_ for _ in ()).throw(RuntimeError("injected finalize failure"))
+        )
+        _mutate_model(model, 0.5)
+        v1 = coordinator.publish(model, weight_version=1, metadata={"step": 1})
+        with pytest.raises(WeightUpdateBarrierError, match="finalize failure"):
+            coordinator.apply_update(v1)
+
+        v1_weight = model.state_dict()["0.weight"].detach().clone()
+        assert executor.update_state == "failed"
+        assert executor.quarantine_reason
+        assert torch.equal(engine.derived_cache["0.weight"], v1_weight)
+
+        # If derived weight-cache refresh fails during resync, worker must stay quarantined.
+        del executor.weight_install_adapter.finalize_weight_update
+        engine.fail_weight_refresh = failure_kind
+        with pytest.raises(WeightUpdateBarrierError, match="refreshing weight caches"):
+            executor.resync_weight_update()
+        assert executor.update_state == "failed"
+        assert executor.quarantine_reason
+        assert torch.equal(engine.derived_cache["0.weight"], v1_weight)
+        with pytest.raises(WeightUpdateBarrierError, match="quarantined"):
+            executor.begin_request(expected_weight_version=0)
+
+        # Once refresh succeeds, both runtime weights and derived buffers match V0.
+        engine.fail_weight_refresh = None
+        resynced = executor.resync_weight_update()
+        assert resynced["active_weight_version"] == 0
+        assert executor.update_state == "idle"
+        assert torch.equal(engine.loaded["0.weight"], v0_weight)
+        assert torch.equal(engine.derived_cache["0.weight"], v0_weight)
+        assert coordinator.recover_from_failed_update()["status"] == "recovered"
+    finally:
+        coordinator.close()
+
+
+@pytest.mark.parametrize("inject_abort_refresh_failure", [False, True])
+def test_abort_restore_rebuilds_derived_weight_cache_and_quarantines_on_failure(
+    inject_abort_refresh_failure,
+):
+    model = _model()
+    publisher = AscendSharedMemoryTensorBridge(source_worker="trainer", source_rank=0)
+    engines = {f"rollout-{i}": _DerivedCacheEngine() for i in range(2)}
+    executors = {
+        worker_id: _make_executor(worker_id, engine=engine)
+        for worker_id, engine in engines.items()
+    }
+    coordinator = WeightUpdateCoordinator(publisher, executors)
+    try:
+        v0 = coordinator.publish(model, weight_version=0, metadata={"step": 0})
+        coordinator.apply_update(v0)
+        v0_weight = engines["rollout-0"].loaded["0.weight"].clone()
+        worker_a = executors["rollout-0"]
+        worker_b = executors["rollout-1"]
+
+        def fail_b_finalize(_manifest):
+            if inject_abort_refresh_failure:
+                engines["rollout-0"].fail_weight_refresh = "raise"
+            raise RuntimeError("injected B finalize failure")
+
+        worker_b.weight_install_adapter.finalize_weight_update = fail_b_finalize
+        _mutate_model(model, 0.5)
+        v1 = coordinator.publish(model, weight_version=1, metadata={"step": 1})
+        with pytest.raises(WeightUpdateBarrierError, match="injected B finalize failure"):
+            coordinator.apply_update(v1)
+
+        if inject_abort_refresh_failure:
+            assert worker_a.update_state == "failed"
+            assert worker_a.quarantine_reason
+            assert "cache refresh failed" in worker_a.quarantine_reason
+            with pytest.raises(WeightUpdateBarrierError, match="quarantined"):
+                worker_a.begin_request(expected_weight_version=0)
+            engines["rollout-0"].fail_weight_refresh = None
+            assert worker_a.resync_weight_update()["active_weight_version"] == 0
+
+        assert worker_a.update_state == "idle"
+        assert torch.equal(engines["rollout-0"].loaded["0.weight"], v0_weight)
+        assert torch.equal(engines["rollout-0"].derived_cache["0.weight"], v0_weight)
+    finally:
+        coordinator.close()
+
+
+def test_resync_blocks_or_drains_inflight_v1_request_after_peer_unfence_failure():
+    model = _model()
+    publisher = AscendSharedMemoryTensorBridge(source_worker="trainer", source_rank=0)
+    engines = {f"rollout-{i}": _DerivedCacheEngine() for i in range(2)}
+    executors = {
+        worker_id: _make_executor(worker_id, engine=engine)
+        for worker_id, engine in engines.items()
+    }
+    coordinator = WeightUpdateCoordinator(publisher, executors)
+    try:
+        v0 = coordinator.publish(model, weight_version=0, metadata={"step": 0})
+        coordinator.apply_update(v0)
+        v0_weight = engines["rollout-0"].loaded["0.weight"].clone()
+        worker_a = executors["rollout-0"]
+        worker_b = executors["rollout-1"]
+        open_leases = []
+
+        def fail_b_unfence_with_a_inflight(_manifest):
+            # Keep worker A's V1 request lease OPEN across worker B's unfence failure!
+            lease = worker_a.begin_request(expected_weight_version=1)
+            open_leases.append(lease)
+            raise RuntimeError("injected B unfence failure")
+
+        worker_b.unfence_weight_update = fail_b_unfence_with_a_inflight
+        _mutate_model(model, 0.5)
+        v1 = coordinator.publish(model, weight_version=1, metadata={"step": 1})
+        v1_weight = model.state_dict()["0.weight"].detach().clone()
+        with pytest.raises(WeightUpdateBarrierError, match="injected B unfence failure"):
+            coordinator.apply_update(v1)
+
+        assert len(open_leases) == 1
+        lease_v1 = open_leases[0]
+        assert worker_a.update_state == "failed"
+        assert worker_a.quarantine_reason
+        assert worker_a.inflight_request_ids == (lease_v1.request_id,)
+        # V1 weights & derived cache must NOT have been overwritten while lease_v1 is active.
+        assert torch.equal(engines["rollout-0"].loaded["0.weight"], v1_weight)
+        assert torch.equal(engines["rollout-0"].derived_cache["0.weight"], v1_weight)
+
+        # Immediate resync (default timeout=0.0) fails closed without reinstalling V0.
+        with pytest.raises(WeightUpdateBarrierError, match="in flight"):
+            worker_a.resync_weight_update()
+        assert worker_a.update_state == "failed"
+        assert torch.equal(engines["rollout-0"].loaded["0.weight"], v1_weight)
+        assert torch.equal(engines["rollout-0"].derived_cache["0.weight"], v1_weight)
+
+        # Short-timeout resync also times out fail-closed without touching V1 weights.
+        with pytest.raises(WeightUpdateBarrierError, match="timed out draining"):
+            worker_a.resync_weight_update(timeout=0.02)
+        assert worker_a.update_state == "failed"
+        assert torch.equal(engines["rollout-0"].loaded["0.weight"], v1_weight)
+
+        # Blocking resync drains lease_v1 while keeping admission fenced, then restores V0.
+        resync_result: dict[str, object] = {}
+        resync_errors: list[BaseException] = []
+
+        def run_resync():
+            try:
+                resync_result["value"] = worker_a.resync_weight_update(timeout=5.0)
+            except BaseException as exc:  # noqa: BLE001
+                resync_errors.append(exc)
+
+        thread = threading.Thread(target=run_resync)
+        thread.start()
+        time.sleep(0.02)
+        assert thread.is_alive()
+        with pytest.raises(WeightUpdateBarrierError, match="quarantined"):
+            worker_a.begin_request(expected_weight_version=0)
+        assert torch.equal(engines["rollout-0"].loaded["0.weight"], v1_weight)
+
+        worker_a.end_request(lease_v1.request_id)
+        thread.join(timeout=3.0)
+        assert not thread.is_alive()
+        assert resync_errors == []
+        assert resync_result["value"]["active_weight_version"] == 0
+        assert worker_a.update_state == "idle"
+        assert torch.equal(engines["rollout-0"].loaded["0.weight"], v0_weight)
+        assert torch.equal(engines["rollout-0"].derived_cache["0.weight"], v0_weight)
+        assert coordinator.recover_from_failed_update()["status"] == "recovered"
+        with coordinator.rollout_request("rollout-0", expected_weight_version=0):
+            pass
+    finally:
+        coordinator.close()
