@@ -554,6 +554,35 @@ def _backward_steps(out: Path, *, steps: int, gen2: bool) -> dict[str, Any]:
     return dict(problems=problems, kernels=kernels)
 
 
+_VIEWS_LINE = "RLK sglang-strict: weight views vs checkpoint: "
+
+
+def _weight_views_verified(out: Path) -> dict[str, Any]:
+    """FIX_REVIEW M-1: a strict rollout run passes only if SGLang's bitwise views-vs-checkpoint check
+    ran (``--no-verify-weights`` skips it) and found nothing: at least one report line in train.log,
+    each with checked > 0, no mismatched tensor and zero padding rows. Row 7 (trainer base ==
+    checkpoint == rollout views) rests on this check."""
+    problems: list[str] = []
+    reports = []
+    log = out / "train.log"
+    for line in log.read_text(errors="replace").splitlines() if log.exists() else []:
+        i = line.find(_VIEWS_LINE)
+        if i < 0:
+            continue
+        try:
+            reports.append(json.loads(line[i + len(_VIEWS_LINE):].strip()))
+        except json.JSONDecodeError:
+            problems.append(f"unparseable views-vs-checkpoint report: {line[i:][:160]}")
+    if not reports:
+        problems.append("no SGLang views-vs-checkpoint report (run with weight verification; FIX_REVIEW M-1)")
+    for r in reports:
+        if not isinstance(r, dict) or int(r.get("checked") or 0) <= 0 or r.get("mismatched"):
+            problems.append(f"views-vs-checkpoint: {str(r)[:200]}")
+        elif int((r.get("padding") or {}).get("nonzero") or 0):
+            problems.append(f"views-vs-checkpoint: non-zero padding rows {r['padding']}")
+    return dict(problems=problems, reports=reports)
+
+
 def _recount(out: Path) -> dict[str, Any]:
     from rl_engine.validation.models.muse_glimmer.miles_run_report import recount
 
@@ -645,6 +674,9 @@ def report_run(out: Path, *, expect_flip: str | None = None, train_rc: int | Non
             problems += adapters["problems"]
         bwd = _backward_steps(out, steps=want_steps, gen2=gen2_state["gated_gen2"])
         problems += bwd["problems"]
+        if not passthrough:
+            views = _weight_views_verified(out)
+            problems += views["problems"]
         recount = _recount(out)
         if recount["status"] != "AGREE":
             problems += [f"recount: {m}" for m in recount["problems"][:6]] or ["recount did not AGREE"]
@@ -783,7 +815,14 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if ns.cmd == "run":
         return run(ns)
-    v = report_run(Path(ns.out), expect_flip=ns.expect_flip, passthrough=ns.passthrough)
+    out = Path(ns.out)
+    rj = json.loads((out / "run.json").read_text()) if (out / "run.json").exists() else {}
+    if "train_rc" not in rj:
+        # FIX_REVIEW M-3: a run without its recorded exit code is never re-judged as a pass
+        print(json.dumps({"status": "FAIL", "problems": [f"{out}/run.json has no train_rc"]}, indent=2))
+        return 1
+    v = report_run(out, expect_flip=ns.expect_flip, train_rc=rj["train_rc"], native=bool(rj.get("native")),
+                   passthrough=ns.passthrough or bool(rj.get("passthrough")))
     print(json.dumps({k: v[k] for k in ("status", "problems", "mismatches", "wall_per_step_s")}, indent=2))
     return 0 if v["status"] in ("PASS", "PASS-AS-CONTROL") else 1
 

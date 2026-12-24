@@ -53,8 +53,11 @@ def _dump(run, call, train, rollout):
 
 def make_run(tmp: Path, *, steps=2, mismatches=0, k3=0.0, abs_diff=0.0, ppo_kl=0.0, grad=0.5, rollout_native=False,
              k=0, installs=None, exports=None, drop_step=False, gen2=True, marker_gen2=None, trainer_digest=None,
-             fallback_free=True, short_series=False, ack=None, bwd_kernel="rlkernel.det_gemm.cublaslt_nosplitk.v1"):
+             fallback_free=True, short_series=False, ack=None, bwd_kernel="rlkernel.det_gemm.cublaslt_nosplitk.v1",
+             views='{"checked": 51, "mismatched": [], "padding": {"rows": 704, "nonzero": 0}}'):
     (tmp / "gate").mkdir(parents=True)
+    if views is not None:
+        (tmp / "train.log").write_text(f"x [pid] RLK sglang-strict: weight views vs checkpoint: {views}\n")
     (tmp / "readback").mkdir()
     (tmp / "ci").mkdir()
     (tmp / "run.json").write_text(json.dumps(dict(steps=steps, train_wall_s=10.0 * steps, gen2=gen2,
@@ -330,3 +333,24 @@ def test_full_checkpoint_stage_names_variant_and_layers(tmp_path):
     (bad / "config.json").write_text('{"num_hidden_layers": 52}')
     with pytest.raises(Exception, match="not a registered"):
         launch.stage_model(str(bad), tmp_path)
+
+
+@pytest.mark.parametrize("views", [None, '{"checked": 0, "mismatched": []}',
+                                   '{"checked": 51, "mismatched": ["model.layers.0.mlp.down_proj.weight"]}',
+                                   '{"checked": 51, "mismatched": [], "padding": {"rows": 704, "nonzero": 3}}'])
+def test_views_check_must_have_run_and_be_clean(tmp_path, views):
+    """FIX_REVIEW M-1: --no-verify-weights (no report line) or a dirty report never gives PASS."""
+    v = launch.report_run(make_run(tmp_path, views=views))
+    assert v["status"] == "FAIL" and any("views-vs-checkpoint" in p for p in v["problems"]), v["problems"]
+
+
+def test_report_subcommand_reads_train_rc(tmp_path, capsys):
+    """FIX_REVIEW M-3: re-reporting a crashed run (run.json train_rc != 0) is FAIL; no train_rc -> FAIL."""
+    run = make_run(tmp_path / "a")
+    rj = json.loads((run / "run.json").read_text())
+    assert launch.main(["report", "--out", str(run)]) == 1  # no train_rc recorded
+    (run / "run.json").write_text(json.dumps({**rj, "train_rc": 0}))
+    assert launch.main(["report", "--out", str(run)]) == 0
+    (run / "run.json").write_text(json.dumps({**rj, "train_rc": -9}))
+    assert launch.main(["report", "--out", str(run)]) == 1
+    assert "train.py exited -9" in capsys.readouterr().out
