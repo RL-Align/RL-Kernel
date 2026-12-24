@@ -78,15 +78,16 @@ operators, and hardware backends fit together.
 
 ## Current Scope and Roadmap
 
-The end-to-end paths run Qwen3-8B Dense with vime, and DeepSeek-V4-Flash and
-DeepSeek-V4.1-Flash MoE with verl (see [Quick Start](#quick-start)).
+The end-to-end paths run Qwen3-8B Dense with vime, DeepSeek-V4-Flash and
+DeepSeek-V4.1-Flash MoE with verl, and the MiniMax-H3 video and audio model with
+verl-omni (see [Quick Start](#quick-start)).
 
 | Area | Current | Next |
 | :--- | :--- | :--- |
-| **Model** | Qwen3-8B Dense; DeepSeek-V4-Flash and DeepSeek-V4.1-Flash MoE (LoRA) | More MoE models |
-| **Orchestration** | vime, verl | Miles and AReaL |
-| **Engines** | vLLM rollout; Megatron-LM training (Qwen3-8B), RL-Kernel's own engine (DeepSeek-V4 / V4.1) | More rollout and training engines |
-| **Hardware** | Qwen3-8B: H100 and MI300X; DeepSeek-V4 / V4.1: H200 | DeepSeek-V4 / V4.1 on ROCm |
+| **Model** | Qwen3-8B Dense; DeepSeek-V4-Flash and DeepSeek-V4.1-Flash MoE (LoRA); MiniMax-H3 diffusion transformer (LoRA) | More MoE models |
+| **Orchestration** | vime, verl, verl-omni | Miles and AReaL |
+| **Engines** | vLLM rollout, vLLM-Omni rollout (MiniMax-H3); Megatron-LM training (Qwen3-8B), RL-Kernel's own engine (DeepSeek-V4 / V4.1, MiniMax-H3) | More rollout and training engines |
+| **Hardware** | Qwen3-8B: H100 and MI300X; DeepSeek-V4: H200 and MI308X (two nodes); DeepSeek-V4.1: H200; MiniMax-H3: H100 and B200 | DeepSeek-V4.1 on ROCm |
 
 ## Benchmark Highlights
 
@@ -122,12 +123,14 @@ RL-Kernel currently supports the following hardware targets.
 | Hardware | Architecture | Software | Status |
 | :--- | :--- | :--- | :--- |
 | NVIDIA H100, H200, GH200 | SM90 | CUDA | **Supported** |
-| AMD Instinct MI300A, MI300X, MI325X | gfx942 | ROCm | **Supported** |
+| AMD Instinct MI300A, MI300X, MI308X, MI325X | gfx942 | ROCm | **Supported** |
 | Huawei Ascend dav_c220 | dav-2201 | CANN 9.1.0 and Ascend C | **Partial** |
 | Moore Threads | In development | MUSA | **In progress** |
 
-Each published run used one eight-GPU node. We tested Qwen3-8B on H100 and
-MI300X, and both DeepSeek models on H200.
+Each published run used one eight-GPU node, except DeepSeek-V4-Flash on ROCm,
+which used two, and MiniMax-H3, which used two nodes of four GPUs. We tested
+Qwen3-8B on H100 and MI300X, both DeepSeek models on H200, DeepSeek-V4-Flash on
+2 x 8 MI308X GPUs, and MiniMax-H3 on H100 and B200.
 
 ## Quick Start
 
@@ -137,7 +140,9 @@ Pick a model; each link goes to its commands.
 | :--- | :--- | :--- | :--- | :--- |
 | [Qwen3-8B](#qwen3-8b-with-vime) | vime: Megatron-LM training, vLLM rollout | 8 x H100 (CUDA), 8 x MI300X (ROCm) | 0 mismatched tokens over 200 steps | [Blog](docs/blog/2026-09-18-rl-kernel-amd-vime-qwen3-8b-train-rollout-bitwise-consistency.md) |
 | [DeepSeek-V4-Flash](#deepseek-v4-flash-with-verl) | verl: RL-Kernel engine, vLLM rollout, LoRA | 8 x H200 (CUDA) | 0 mismatched tokens over 100 steps, 43 layers | [Blog](docs/blog/2026-12-02-rl-kernel-verl-dsv4-zero-mismatch.md) |
+| [DeepSeek-V4-Flash (ROCm)](#deepseek-v4-flash-on-rocm-with-verl) | verl: RL-Kernel Megatron engine plugin, vLLM rollout | 2 x 8 MI308X (ROCm) | 0 mismatched tokens in 3 layouts, 43 layers | [Blog](docs/blog/2026-12-18-rl-kernel-verl-amd-dsv4-zero-mismatch.md) |
 | [DeepSeek-V4.1-Flash](#deepseek-v41-flash-with-verl) | verl: RL-Kernel engine, vLLM rollout, LoRA | 8 x H200 (CUDA) | 0 mismatched tokens over 100 steps, 40 layers | [Blog](docs/blog/2026-12-02-rl-kernel-verl-dsv41-zero-mismatch.md) |
+| [MiniMax-H3](#minimax-h3-with-verl-omni) | verl-omni: RL-Kernel engine, vLLM-Omni rollout, LoRA | 2 x 4 H100, 2 x 4 B200 (CUDA) | 0 mismatched velocities and transition means over 100 steps | [Blog](docs/blog/2026-12-23-rl-kernel-verl-omni-h3-zero-mismatch.md) |
 
 ### Qwen3-8B with vime
 
@@ -214,6 +219,17 @@ baseline used TP8/EP8. See the [run guide](scripts/verl_e2e_lora/README.md)
 for experiment settings and the [verl guide](docs/integrations/orchestrators/verl/dsv4-zero-mismatch.md)
 for command overrides.
 
+### DeepSeek-V4-Flash on ROCm with verl
+
+Two nodes with eight AMD Instinct MI308X (gfx942) GPUs each, official verl at `cc35929b` and RL-Kernel at
+`15b25b94` on the [`dsv4-rocm`](https://github.com/RL-Align/RL-Kernel/tree/dsv4-rocm) branch.
+RL-Kernel registers its Megatron-based engine through `model.external_lib` and supplies the
+vLLM worker; verl and vLLM are unmodified. The
+[Plugin Recipe](https://github.com/RL-Align/recipes/blob/main/models/deepseek-v4/rocm/full-43l-no-dp/PLUGIN.md)
+has the pinned dependencies, the launch command for the M2F-1, M2F-2 and M2F-3 layouts and the
+acceptance checks; the [blog](docs/blog/2026-12-18-rl-kernel-verl-amd-dsv4-zero-mismatch.md#setup)
+has the configuration and results.
+
 ### DeepSeek-V4.1-Flash with verl
 
 The DeepSeek-V4 requirements, plus about 196 GB of host memory per node for the Engram
@@ -232,6 +248,26 @@ bash experiments.sh D41G                    # 8 GPUs: the 100-step run
 
 RL-Kernel's extension is built inside the checkout for one torch version: to run both
 DeepSeek-V4 and V4.1, use one checkout for each.
+
+### MiniMax-H3 with verl-omni
+
+FlowGRPO on text-to-video-and-audio generation, on two nodes with four H100 or B200 GPUs each. The code is
+on the [`test-h3`](https://github.com/RL-Align/RL-Kernel/tree/test-h3) branch. Setup downloads about
+210 GB of model and reward weights.
+
+```bash
+git clone -b test-h3 https://github.com/RL-Align/RL-Kernel && cd RL-Kernel
+
+bash scripts/h3_verl_omni/setup.sh all     # locked environment, MiniMax-H3 and reward weights, prompts
+bash scripts/h3_verl_omni/run.sh gate      # 2 steps: bitwise check of rollout and trainer
+bash scripts/h3_verl_omni/run.sh rr        # 8 steps with RL-Kernel
+bash scripts/h3_verl_omni/run.sh stock     # 8 steps of the stock verl-omni recipe
+```
+
+The [recipe guide](https://github.com/RL-Align/RL-Kernel/blob/test-h3/scripts/h3_verl_omni/README.md)
+has the container image and the other GPU layouts; the
+[blog](docs/blog/2026-12-23-rl-kernel-verl-omni-h3-zero-mismatch.md#results)
+has the 100-step results and a narrated video.
 
 ## Community and Contributions
 
