@@ -25,12 +25,13 @@ from rl_engine.validation.operators import glm54_projection as glm
 
 
 def _chunked_gold(gold_fn, a, b, *, chunk_rows=64, full_vocab=True):
-    if not full_vocab or a.size(0) <= chunk_rows:
-        return gold_fn(a, b)
-    chunks = [
-        gold_fn(a[start : start + chunk_rows], b) for start in range(0, a.size(0), chunk_rows)
-    ]
-    return torch.cat(chunks, dim=0)
+    with glm.strict_fp32_context(a.device.type):
+        if not full_vocab or a.size(0) <= chunk_rows:
+            return gold_fn(a, b)
+        chunks = [
+            gold_fn(a[start : start + chunk_rows], b) for start in range(0, a.size(0), chunk_rows)
+        ]
+        return torch.cat(chunks, dim=0)
 
 
 def _tiny_projection(
@@ -856,14 +857,43 @@ def test_sm90_lm_head_rejects_missing_symbol_and_non_hopper(monkeypatch):
             return hidden @ weight.t()
 
     monkeypatch.setattr(lm_head_module, "_C", FakeExtension())
-    monkeypatch.setattr(lm_head_module, "_is_hopper", lambda device: False)
+
+    class FakeCudaTensor:
+        is_cuda = True
+        device = torch.device("cuda", 0)
+        dtype = torch.bfloat16
+
+        def __init__(self, shape):
+            self.shape = shape
+
+        def dim(self):
+            return len(self.shape)
+
+        def size(self, index):
+            return self.shape[index]
+
+    hidden = FakeCudaTensor((2, 8))
+    weight = FakeCudaTensor((16, 8))
+    hopper_calls = []
+    monkeypatch.setattr(
+        lm_head_module,
+        "_is_hopper",
+        lambda device: hopper_calls.append(device) or False,
+    )
     op = lm_head_module.SM90LMHeadOp()
-    hidden = torch.zeros(2, 8, dtype=torch.bfloat16)
-    weight = torch.zeros(16, 8, dtype=torch.bfloat16)
+    assert op._can_use_sm90(hidden, weight, None) is False
+    assert hopper_calls == [torch.device("cuda", 0)]
     with pytest.raises(RuntimeError, match="fallback is forbidden"):
         op.forward(hidden, weight)
     with pytest.raises(RuntimeError, match="fallback is forbidden"):
         op.forward_fp32(hidden, weight)
+    monkeypatch.setattr(
+        lm_head_module,
+        "_is_hopper",
+        lambda device: hopper_calls.append(device) or True,
+    )
+    assert op._can_use_sm90(hidden, weight, None) is True
+    assert len(hopper_calls) >= 4
 
 
 def test_triton_tree_gemm_rejects_dtype_shape_and_device(monkeypatch):
@@ -928,7 +958,7 @@ def test_glm54_design_confirmations_and_evidence_constants():
     ]
     assert all(item["status"] == "pending_confirmation" for item in glm.DESIGN_CONFIRMATIONS)
     assert glm.GLM54_ROW04_RECONCILIATION["status"] == "pending_confirmation"
-    assert glm.GLM54_ROW04_RECONCILIATION["confirmed_shapes"]["hidden_size"] == 6144
+    assert glm.GLM54_ROW04_RECONCILIATION["observed_shapes"]["hidden_size"] == 6144
     assert "not found" in glm.GLM54_ROW04_RECONCILIATION["padded_vocab_155648"]
     assert glm.GLM54_INPUT_DISTRIBUTION["weight"] == "N(0,0.02) -> bfloat16"
     assert "pending" in glm.GLM54_DIMENSION_SOURCE
@@ -1067,6 +1097,9 @@ def test_triton_lm_head_dtype_and_prepared_contracts():
     hidden_req = torch.zeros(2, 4, dtype=torch.bfloat16, requires_grad=True)
     with pytest.raises(RuntimeError, match="inference-only"):
         op.forward_fp32_prepared(hidden_req, weight_t)
+    weight_req = weight_t.clone().requires_grad_(True)
+    with pytest.raises(RuntimeError, match="inference-only"):
+        op.forward_fp32_prepared(hidden, weight_req)
 
 
 # --------------------------------------------------------------------------- #
@@ -1116,13 +1149,14 @@ cuda_smoke = pytest.mark.skipif(
 @pytest.mark.cuda_only
 @pytest.mark.parametrize("projection_name", [p.name for p in glm.GLM54_PROJECTIONS])
 @pytest.mark.parametrize("m", [1, 8, 129])
-def test_glm54_det_gemm_cuda_smoke_matches_tree_gold(projection_name, m):
+def test_glm54_det_gemm_cuda_smoke_matches_tree_gold(projection_name, m, monkeypatch):
     from rl_engine.backends.cuda.gemm.det_gemm import (
         det_gemm_backend_id,
         det_gemm_linear,
         det_gemm_linear_input_gradient,
     )
 
+    monkeypatch.setenv("RL_KERNEL_DET_GEMM_BACKEND", "sm90")
     assert det_gemm_backend_id() == glm.SM90_BACKEND_ID
     projection = glm.GLM54_PROJECTIONS_BY_NAME[projection_name]
     inputs = glm.make_glm54_inputs(projection, m, seed=123, device="cuda")
@@ -1183,8 +1217,8 @@ def test_glm54_det_gemm_cuda_smoke_matches_tree_gold(projection_name, m):
         assert dx_path == glm.PATH_C_SM90_TREE
 
 
-@cuda_smoke
 @pytest.mark.cuda_only
+@pytest.mark.skipif(not _triton_cuda_ready(), reason="Triton is unavailable")
 @pytest.mark.parametrize("m", [1, 8])
 def test_glm54_det_gemm_triton_smoke_matches_element_gold(m):
     from rl_engine.backends.shared.triton.gemm import det_gemm as triton_det_gemm
@@ -1297,7 +1331,6 @@ def test_glm54_lm_head_ops_real_and_padded_smoke(m):
     assert dx_padded_row["passed"], dx_padded_row
 
 
-@cuda_smoke
 @pytest.mark.cuda_only
 @pytest.mark.skipif(not _triton_cuda_ready(), reason="Triton is unavailable")
 @pytest.mark.parametrize("m", [1, 8])

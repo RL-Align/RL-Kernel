@@ -1807,6 +1807,11 @@ def test_run_qualification_fake_cpu_report_schema_and_quick(tmp_path, monkeypatc
     assert "comparator_tolerance_threshold_boundary" in negative_names
     assert "noncontiguous_weight_raw_equal_cuda" in negative_names
     assert "noncontiguous_weight_raw_equal_triton" in negative_names
+    assert "triton_prepared_weight_requires_grad_rejected" in negative_names
+    assert loaded["lm_head_grid_limits"]["real_vocab"]["max_m_int32_grid"] == 13865
+    assert loaded["lm_head_grid_limits"]["padded_vocab"]["max_m_int32_grid"] == 13797
+    assert "git_commit" in loaded["environment"]
+    assert "extension_build_commit" in loaded["environment"]
     assert any(row.get("path_hint") == glm.PATH_T_LMHEAD_FP32 for row in loaded["not_applicable"])
     assert all(
         row["N"] > 0 and row["passed"] for row in loaded["invariance"]
@@ -1940,6 +1945,29 @@ def test_runtime_setup_failure_writes_json_and_fails_closed(tmp_path, monkeypatc
 
 def test_preflight_failure_writes_json_before_exit_on_cpu(tmp_path, monkeypatch):
     output_path = tmp_path / "preflight_failure.json"
+    _, _, backend_record, _, _ = _valid_fake_preflight_inputs()
+    monkeypatch.setattr(
+        harness,
+        "collect_device_probe",
+        lambda device: harness.DeviceProbe("cuda", False, False, None, None, 0),
+    )
+    monkeypatch.setattr(
+        harness,
+        "collect_extension_info",
+        lambda: {
+            "extension_available": False,
+            "symbols": [],
+            "det_gemm_sm90_compiled": False,
+            "module_path": None,
+            "error": None,
+        },
+    )
+    monkeypatch.setattr(
+        harness,
+        "collect_triton_info",
+        lambda: {"available": False, "version": None, "error": None},
+    )
+    monkeypatch.setattr(harness.glm, "det_gemm_backend_record", lambda: dict(backend_record))
     monkeypatch.delenv("RL_KERNEL_DET_GEMM_BACKEND", raising=False)
     exit_code = harness.main(
         [

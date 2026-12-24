@@ -173,11 +173,12 @@ untied, `bias=None`). Row 13 qualifies the LM path through
     --output reports/experiments/glm54-projection-gemm/h20_qualification.json
   ```
 
-- **LM heavy-matrix limits**: `TritonLMHeadOp` / Triton tree full-vocab
-  accuracy and invariance use small M subsets (M ≤ 64) because the tree
+- **LM heavy-matrix limits**: Triton tree BF16 forward/dX accuracy and all
+  Triton row-invariance rows use small M subsets (M ≤ 64) because the tree
   workspace is `node_count * M * N` BF16 elements (row-chunked above 128M
-  elements); larger M uses `SM90LMHeadOp`/`det_gemm_linear` and row-invariance
-  checks. The LM `dX` reduction `K=154880/155648` runs the CUDA naive
+  elements); `T-LMHEAD-FP32` (`forward_fp32`/prepared) and `T-LMHEAD-BWD-FP32`
+  accuracy use M ∈ {1, 8, 64, 256} per design §4.3.1; larger M uses
+  `SM90LMHeadOp`/`det_gemm_linear` and row-invariance checks. The LM `dX` reduction `K=154880/155648` runs the CUDA naive
   element-midpoint fallback, not SM90, and is reported separately. Padded vocab
   155648 is pinned from the frozen design and pending confirmation against row
   04/28 (design §5 R5); the row 04 design check covered real shapes only.

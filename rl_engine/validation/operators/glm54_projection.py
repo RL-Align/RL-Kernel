@@ -258,7 +258,7 @@ GLM54_ROW04_RECONCILIATION = {
     "fixture_artifact": (
         "no committed fixture artifact at check; row 04 implementation in progress"
     ),
-    "confirmed_shapes": {
+    "observed_shapes": {
         "hidden_size": 6144,
         "vocab_size": 154880,
         "q_a_proj": [2048, 6144],

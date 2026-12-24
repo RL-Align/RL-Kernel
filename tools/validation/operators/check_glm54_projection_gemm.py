@@ -1580,7 +1580,12 @@ def validate_preflight(
                     "cublaslt_nosplitk qualification must run with --candidate cuda in its "
                     "own subprocess (do not mix with the SM90/triton main evidence)"
                 )
-            required_symbols = {"det_gemm_fwd", "lm_head_sm90_forward"}
+            required_symbols = {
+                "det_gemm_fwd",
+                "det_gemm_fwd_rhs_transposed",
+                "det_gemm_db_transposed",
+                "lm_head_sm90_forward",
+            }
             missing = sorted(required_symbols.difference(extension_info.get("symbols", ())))
             if not extension_info.get("extension_available") or missing:
                 detail = (
@@ -1806,6 +1811,8 @@ def collect_environment(
         "backend_requested_env": backend_record.get("requested_backend_env"),
         "backend_error": backend_record.get("error"),
         "tolerance_contract_version": contract.get("version"),
+        "git_commit": _git_commit(),
+        "extension_build_commit": environ.get("RL_KERNEL_BUILD_COMMIT") or _git_commit(),
         "work_item": glm.WORK_ITEM,
         "dimension_source": glm.GLM54_DIMENSION_SOURCE,
         "hw_role": "1x NVIDIA H20 96GB SM90 (CUDA first; ROCm next)",
@@ -2967,6 +2974,7 @@ def _execute_t2(
     for result in results:
         workspace_ok = bool(result.get("workspace_equal"))
         output_ok = bool(result.get("output_equal"))
+        legacy_ok = bool(result.get("legacy_equal", True))
         mismatch_count = int(result.get("workspace_mismatch_count", 0)) + int(
             result.get("output_mismatch_count", 0)
         )
@@ -2975,7 +2983,9 @@ def _execute_t2(
             float(result.get("output_max_abs_diff", 0.0)),
         )
         n_elements = int(result["m"]) * int(result["n"])
-        passed = bool(workspace_ok and output_ok and mismatch_count == 0 and n_elements > 0)
+        passed = bool(
+            workspace_ok and output_ok and legacy_ok and mismatch_count == 0 and n_elements > 0
+        )
         row = {
             "variant": (f"T2-leaf-config-k{k_size}-{result['m']}x{result['n']}-{result['config']}"),
             "category": "T2",
@@ -2992,7 +3002,7 @@ def _execute_t2(
             "output_equal": output_ok,
             "workspace_mismatch_count": int(result.get("workspace_mismatch_count", 0)),
             "output_mismatch_count": int(result.get("output_mismatch_count", 0)),
-            "legacy_equal": bool(result.get("legacy_equal")),
+            "legacy_equal": legacy_ok,
             "config": list(result["config"]),
             "default_config": list(result["default_config"]),
             "k": k_size,
@@ -3007,7 +3017,7 @@ def _execute_t2(
             failures.append(
                 f"T2 failed: k={k_size} shape={result['m']}x{result['n']} "
                 f"config={result['config']} workspace_equal={workspace_ok} "
-                f"output_equal={output_ok}"
+                f"output_equal={output_ok} legacy_equal={legacy_ok}"
             )
     return rows
 
@@ -3648,6 +3658,11 @@ def _execute_t6(
     storage = torch.empty(n_rows * k + 1, dtype=torch.bfloat16, device=device)
     unaligned = storage[1:].view(n_rows, k)
     unaligned.copy_(inputs.weight)
+    nontrivial_unaligned = int(unaligned.data_ptr() % 16) != 0
+    if not nontrivial_unaligned:
+        failures.append(
+            f"T6 unaligned weight view for {projection.name} is unexpectedly 16B aligned"
+        )
     unaligned_out = runtime.forward(inputs.x, unaligned)
     info = runtime.det_gemm_path("forward", projection.k, projection.n)
     extra = {
@@ -3660,6 +3675,7 @@ def _execute_t6(
         "aligned_data_ptr_mod16": int(inputs.weight.data_ptr() % 16),
         "unaligned_data_ptr_mod16": int(unaligned.data_ptr() % 16),
         "unaligned_is_contiguous": bool(unaligned.is_contiguous()),
+        "unaligned_view_nontrivial": nontrivial_unaligned,
         "path": info.get("path_id"),
         "kernel_id": info.get("kernel_id"),
         "det_gemm_backend_id": info.get("det_gemm_backend_id"),
@@ -3675,6 +3691,7 @@ def _execute_t6(
         category="T6",
         extra=extra,
     )
+    row["passed"] = bool(row["passed"]) and nontrivial_unaligned
     if not row["passed"]:
         failures.append(
             f"T6 unaligned weight view failed: {projection.name} "
@@ -3695,6 +3712,7 @@ def _design_expected_det_gemm_path(
     operation: str,
     padded_vocab: bool = False,
 ) -> str:
+    del padded_vocab
     if candidate == "triton":
         return glm.PATH_T_TREE
     if backend_id == glm.CUBLASLT_BACKEND_ID:
@@ -3704,6 +3722,29 @@ def _design_expected_det_gemm_path(
     if projection.name == "lm_head":
         return glm.PATH_C_NAIVE_TREE
     return glm.PATH_C_SM90_TREE
+
+
+def _design_expected_lm_head_path(
+    candidate: str,
+    entry_point: str,
+    backend_id: str | None,
+) -> str:
+    del backend_id
+    if candidate == "triton":
+        mapping = {
+            "lm_head": glm.PATH_T_TREE,
+            "lm_head_fp32": glm.PATH_T_LMHEAD_FP32,
+            "lm_head_fp32_prepared": glm.PATH_T_LMHEAD_FP32,
+            "lm_head_dx": glm.PATH_T_LMHEAD_BWD_FP32,
+        }
+        if entry_point in mapping:
+            return mapping[entry_point]
+    elif candidate == "cuda":
+        if entry_point == "lm_head":
+            return glm.PATH_C_LMHEAD_BLOCK
+        if entry_point == "lm_head_dx":
+            return glm.PATH_C_NAIVE_TREE
+    raise ValueError(f"unsupported LM head path: {candidate}/{entry_point}")
 
 
 def run_path_assertions(
@@ -3719,7 +3760,7 @@ def run_path_assertions(
         for projection in projections:
             for operation in ("forward", "dx"):
                 padded_values = (False,)
-                if projection.name == "lm_head" and operation == "dx":
+                if projection.name == "lm_head":
                     padded_values = (False, True)
                 for padded in padded_values:
                     vocab_width = glm.GLM54_PADDED_VOCAB if padded else projection.n
@@ -3783,12 +3824,10 @@ def run_path_assertions(
             for padded in (False, True):
                 vocab_width = glm.GLM54_PADDED_VOCAB if padded else lm_head.n
                 info = runtime.lm_head_path(entry_point, vocab_width, lm_head.k)
-                expected = glm.lm_head_op_path_id(
+                expected = _design_expected_lm_head_path(
                     runtime.name,
                     entry_point,
-                    vocab=vocab_width,
-                    hidden=lm_head.k,
-                    cuda_backend_id=runtime.det_gemm_backend_id,
+                    runtime.det_gemm_backend_id,
                 )
                 actual = str(info.get("path_id"))
                 matched = actual == expected
@@ -4119,7 +4158,7 @@ def run_negative_controls(
             except Exception as exc:
                 dtype_rejected = False
                 dtype_detail = f"DetGemmOp init failed: {type(exc).__name__}: {exc}"
-            record("det_gemm_dtype_rejected", dtype_rejected, dtype_detail)
+            record("det_gemm_op_fp32_dtype_rejected", dtype_rejected, dtype_detail)
             # SM90LMHeadOp empty M and non-Hopper rejection is covered by CPU tests.
             from rl_engine.backends.cuda.embedding.lm_head import SM90LMHeadOp
 
@@ -4159,7 +4198,7 @@ def run_negative_controls(
                     )
                 )
             record(
-                "det_gemm_dtype_rejected",
+                "det_gemm_linear_and_op_dtype_rejected",
                 all(dtype_ok),
                 "det_gemm_linear and DetGemmOp reject fp32/fp16 inputs",
             )
@@ -4444,6 +4483,15 @@ def run_negative_controls(
         ),
         "prepared LM head is inference-only",
     )
+    weight_req = weight_t.clone().requires_grad_(True)
+    record(
+        "triton_prepared_weight_requires_grad_rejected",
+        _expect_raises(
+            lambda: lm_op.forward_fp32_prepared(hidden_bf16, weight_req),
+            (RuntimeError, ValueError),
+        ),
+        "prepared LM head rejects weight_t with gradients",
+    )
     del args, backend_record
     return controls
 
@@ -4591,6 +4639,10 @@ def run_qualification(
     torch.backends.cuda.matmul.allow_tf32 = False
     if hasattr(torch.backends, "cudnn"):
         torch.backends.cudnn.allow_tf32 = False
+    try:
+        torch.set_float32_matmul_precision("highest")
+    except Exception:
+        pass
     environment = collect_environment(
         args=args,
         environ=environ,
@@ -4615,6 +4667,16 @@ def run_qualification(
         "input_distribution": dict(glm.GLM54_INPUT_DISTRIBUTION),
         "dimension_reconciliation": dict(glm.GLM54_ROW04_RECONCILIATION),
         "confirmations": [dict(item) for item in glm.DESIGN_CONFIRMATIONS],
+        "lm_head_grid_limits": {
+            "real_vocab": {
+                "vocab": glm.GLM54_VOCAB,
+                "max_m_int32_grid": (2**31 - 1) // glm.GLM54_VOCAB,
+            },
+            "padded_vocab": {
+                "vocab": glm.GLM54_PADDED_VOCAB,
+                "max_m_int32_grid": (2**31 - 1) // glm.GLM54_PADDED_VOCAB,
+            },
+        },
         "tolerance_resolutions": preflight["tolerance_resolutions"],
         "dimension_failures": [
             failure for failure in preflight["failures"] if failure.startswith("dimension table:")
