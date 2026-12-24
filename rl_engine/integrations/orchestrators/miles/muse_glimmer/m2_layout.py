@@ -120,6 +120,12 @@ def bridge(run: Path) -> dict[str, Any]:
                 st = next((m[key] for key in ("rollout/step", "train/step", "step") if key in m), None)
                 if st is None or int(st) < judge:
                     fh.write(line if line.endswith("\n") else line + "\n")
+    ro_out = run / "m2" / "rollout"
+    ro_out.mkdir(exist_ok=True)
+    for rid in range(judge):
+        src = run / "dump" / "rollout_data" / f"{rid}.pt"
+        if src.exists() and not (ro_out / src.name).exists():
+            (ro_out / src.name).symlink_to(src)
     lines, brecs = [], []
     for rid in [r for r in sorted(steps) if r < judge]:
         mbs = sorted(steps[rid], key=lambda g: int(g["microbatch"]))
