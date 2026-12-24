@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 RL-Kernel Contributors
+//
+// Device primitives of contract seg8_fp32_sm90.v1 (docs/contracts/seg8-fp32-sm90.md):
+// TMA, mbarrier, WGMMA m64n128k16 and the fixed FP32 canonical segment tree.
+// SM90 (sm_90a) only. Everything bit-relevant lives here so that fused epilogues
+// built on the same mainloop share one arithmetic definition.
+
+#pragma once
+
+#include <cuda.h>
+#include <cuda_bf16.h>
+#include <cstdint>
+
+namespace seg8 {
+
+using bf16 = __nv_bfloat16;
+
+// ---------------------------------------------------------------------------------------------
+// Contract constants (rl_engine/contracts/operators/seg8_gemm.py mirrors them).
+// ---------------------------------------------------------------------------------------------
+constexpr int kSegments = 8;        // canonical TP8 shards = K segments of the TP1 product
+constexpr int kInstrK = 16;         // one wgmma.m64n128k16 k-step
+constexpr int kBM = 128;            // CTA tile rows (2 consumer warpgroups x 64)
+constexpr int kBN = 128;            // CTA tile columns = the wgmma N
+constexpr int kBK = 64;             // TMA k-tile (4 k-steps); 128 B rows -> SWIZZLE_128B
+constexpr int kStages = 4;          // TMA pipeline depth
+constexpr int kThreads = 384;       // 1 producer + 2 consumer warpgroups
+constexpr int kGroupM = 16;         // grouped rasterization (schedule only; no effect on bits)
+constexpr int kTileBytesA = kBM * kBK * 2;
+constexpr int kTileBytesB = kBN * kBK * 2;
+constexpr int kStageBytes = kTileBytesA + kTileBytesB;
+constexpr int kConsumerThreads = 256;
+constexpr int kSpillBytes = kConsumerThreads * 64 * 4;  // one FP32 tile partial (64 regs/thread)
+
+// ---------------------------------------------------------------------------------------------
+// PTX wrappers
+// ---------------------------------------------------------------------------------------------
+__device__ __forceinline__ uint32_t smem_u32(const void *p) {
+  return static_cast<uint32_t>(__cvta_generic_to_shared(p));
+}
+
+__device__ __forceinline__ void mbar_init(uint32_t bar, uint32_t count) {
+  asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(bar), "r"(count) : "memory");
+}
+
+__device__ __forceinline__ void fence_barrier_init() {
+  asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+}
+
+__device__ __forceinline__ void mbar_arrive_expect_tx(uint32_t bar, uint32_t bytes) {
+  asm volatile("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%0], %1;" ::"r"(bar),
+               "r"(bytes)
+               : "memory");
+}
+
+__device__ __forceinline__ void mbar_arrive(uint32_t bar) {
+  asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];" ::"r"(bar) : "memory");
+}
+
+__device__ __forceinline__ void mbar_wait(uint32_t bar, uint32_t parity) {
+  uint32_t done = 0;
+  do {
+    asm volatile(
+        "{\n.reg .pred p;\n"
+        "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p, [%1], %2;\n"
+        "selp.u32 %0, 1, 0, p;\n}\n"
+        : "=r"(done)
+        : "r"(bar), "r"(parity)
+        : "memory");
+  } while (!done);
+}
+
+__device__ __forceinline__ void prefetch_tmap(const CUtensorMap *tmap) {
+  asm volatile("prefetch.tensormap [%0];" ::"l"(reinterpret_cast<uint64_t>(tmap)) : "memory");
+}
+
+__device__ __forceinline__ void tma_load_2d(uint32_t dst, const CUtensorMap *tmap, int x, int y,
+                                            uint32_t bar) {
+  asm volatile(
+      "cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes "
+      "[%0], [%1, {%2, %3}], [%4];" ::"r"(dst),
+      "l"(reinterpret_cast<uint64_t>(tmap)), "r"(x), "r"(y), "r"(bar)
+      : "memory");
+}
+
+template <uint32_t N> __device__ __forceinline__ void setmaxnreg_inc() {
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;" ::"n"(N));
+}
+template <uint32_t N> __device__ __forceinline__ void setmaxnreg_dec() {
+  asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;" ::"n"(N));
+}
+
+__device__ __forceinline__ void wgmma_fence() {
+  asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
+}
+__device__ __forceinline__ void wgmma_commit() {
+  asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
+}
+template <int N> __device__ __forceinline__ void wgmma_wait() {
+  asm volatile("wgmma.wait_group.sync.aligned %0;" ::"n"(N) : "memory");
+}
+
+// Pin the accumulator registers at this program point (keeps ordinary instructions that read
+// or write them from being scheduled across wgmma issue / wait).
+__device__ __forceinline__ void fence_regs(float (&d)[64]) {
+#pragma unroll
+  for (int i = 0; i < 64; ++i) asm volatile("" : "+f"(d[i])::"memory");
+}
+
+// Shared-memory matrix descriptor: K-major operand, 128-byte swizzle, 8-row core groups
+// 1024 bytes apart. The tile base must be 1024-byte aligned; k-steps inside the 64-wide
+// swizzle row advance the start address by 32 bytes (+2 in the encoded field).
+__device__ __forceinline__ uint64_t desc_sw128(uint32_t smem_addr) {
+  uint64_t d = 0;
+  d |= static_cast<uint64_t>((smem_addr & 0x3FFFF) >> 4);
+  d |= static_cast<uint64_t>(1) << 16;           // leading byte offset (unused for SW128 K-major)
+  d |= static_cast<uint64_t>(1024 >> 4) << 32;   // stride byte offset
+  d |= static_cast<uint64_t>(1) << 62;           // layout type 1 = SWIZZLE_128B
+  return d;
+}
+
+// Shared-memory matrix descriptor: K-major operand without swizzle (probe layout). Core
+// matrices (8 rows x 16 bytes) are stored contiguously, K-neighbours `lbo` bytes apart and
+// row-group neighbours `sbo` bytes apart.
+__device__ __forceinline__ uint64_t desc_noswizzle(uint32_t smem_addr, uint32_t lbo,
+                                                   uint32_t sbo) {
+  uint64_t d = 0;
+  d |= static_cast<uint64_t>((smem_addr & 0x3FFFF) >> 4);
+  d |= static_cast<uint64_t>((lbo & 0x3FFFF) >> 4) << 16;
+  d |= static_cast<uint64_t>((sbo & 0x3FFFF) >> 4) << 32;
+  return d;  // layout type 0 = no swizzle
+}
+
+// D[64x128] (+)= A[64x16] * B[128x16]^T, BF16 inputs, FP32 accumulate. scale_d == 0 starts a
+// fresh accumulation (D = A*B); 1 accumulates into D. Both operands K-major (no transpose).
+__device__ __forceinline__ void wgmma_m64n128k16(float (&d)[64], uint64_t da, uint64_t db,
+                                                 int scale_d) {
+  asm volatile(
+      "{\n.reg .pred p;\nsetp.ne.b32 p, %66, 0;\n"
+      "wgmma.mma_async.sync.aligned.m64n128k16.f32.bf16.bf16 "
+      "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, "
+      "%19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31, %32, %33, %34, %35, %36, "
+      "%37, %38, %39, %40, %41, %42, %43, %44, %45, %46, %47, %48, %49, %50, %51, %52, %53, %54, "
+      "%55, %56, %57, %58, %59, %60, %61, %62, %63}, %64, %65, p, 1, 1, 0, 0;\n}\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]),
+        "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]),
+        "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]),
+        "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]),
+        "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31]),
+        "+f"(d[32]), "+f"(d[33]), "+f"(d[34]), "+f"(d[35]), "+f"(d[36]), "+f"(d[37]),
+        "+f"(d[38]), "+f"(d[39]), "+f"(d[40]), "+f"(d[41]), "+f"(d[42]), "+f"(d[43]),
+        "+f"(d[44]), "+f"(d[45]), "+f"(d[46]), "+f"(d[47]), "+f"(d[48]), "+f"(d[49]),
+        "+f"(d[50]), "+f"(d[51]), "+f"(d[52]), "+f"(d[53]), "+f"(d[54]), "+f"(d[55]),
+        "+f"(d[56]), "+f"(d[57]), "+f"(d[58]), "+f"(d[59]), "+f"(d[60]), "+f"(d[61]),
+        "+f"(d[62]), "+f"(d[63])
+      : "l"(da), "l"(db), "r"(scale_d));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Canonical FP32 segment tree. Segment partials p_i (i = 0..CNT-1, relative to an aligned
+// subtree) are folded as ((p0+p1)+(p2+p3))+((p4+p5)+(p6+p7)) (CNT = 8), (p0+p1)+(p2+p3)
+// (CNT = 4), p0+p1 (CNT = 2), p0 (CNT = 1). All adds are FP32 round-to-nearest-even; FP32
+// addition is commutative, so p6 + p7 == p7 + p6 bit for bit.
+// ---------------------------------------------------------------------------------------------
+__device__ __forceinline__ void copy64(float (&dst)[64], const float (&src)[64]) {
+#pragma unroll
+  for (int i = 0; i < 64; ++i) dst[i] = src[i];
+}
+__device__ __forceinline__ void add64(float (&dst)[64], const float (&src)[64]) {
+#pragma unroll
+  for (int i = 0; i < 64; ++i) dst[i] = __fadd_rn(dst[i], src[i]);
+}
+
+// Fold segment partial `acc` (relative index i) into the running subtree. On return after the
+// last segment, `s0` holds the subtree root. `spill` is this thread's private FP32 column in
+// shared memory (stride kConsumerThreads floats), used only by CNT == 8: (p0+p1)+(p2+p3) waits
+// there while p6 and p7 are accumulated, which keeps at most three 64-register sets live.
+template <int CNT>
+__device__ __forceinline__ void tree_fold(int i, float (&acc)[64], float (&s0)[64],
+                                          float (&s1)[64], float *spill) {
+  if constexpr (CNT == 1) {
+    copy64(s0, acc);
+  } else if constexpr (CNT == 2) {
+    if (i == 0) copy64(s0, acc);
+    else add64(s0, acc);
+  } else if constexpr (CNT == 4) {
+    switch (i) {
+      case 0: copy64(s0, acc); break;
+      case 1: add64(s0, acc); break;
+      case 2: copy64(s1, acc); break;
+      default: add64(s1, acc); add64(s0, s1); break;
+    }
+  } else {
+    static_assert(CNT == 8, "subtree size must be 1, 2, 4 or 8 segments");
+    switch (i) {
+      case 0: copy64(s0, acc); break;                     // s0 = p0
+      case 1: add64(s0, acc); break;                      // s0 = p0+p1
+      case 2: copy64(s1, acc); break;                     // s1 = p2
+      case 3: add64(s1, acc); add64(s0, s1); break;       // s0 = t0123 = (p0+p1)+(p2+p3)
+      case 4: copy64(s1, acc); break;                     // s1 = p4
+      case 5:                                             // s1 = p4+p5; spill = t0123
+        add64(s1, acc);
+#pragma unroll
+        for (int r = 0; r < 64; ++r) spill[r * kConsumerThreads] = s0[r];
+        break;
+      case 6: copy64(s0, acc); break;                     // s0 = p6
+      default:                                            // s0 = t0123 + ((p4+p5)+(p6+p7))
+        add64(s0, acc);
+        add64(s1, s0);
+#pragma unroll
+        for (int r = 0; r < 64; ++r) s0[r] = __fadd_rn(spill[r * kConsumerThreads], s1[r]);
+        break;
+    }
+  }
+}
+
+}  // namespace seg8
