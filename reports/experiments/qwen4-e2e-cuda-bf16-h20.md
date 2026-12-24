@@ -1,92 +1,114 @@
-# Qwen4-35B-A3B CUDA BF16 E2E Preflight Report (`QW4-61`, SM90 H20)
+# Qwen4-35B-A3B CUDA BF16 E2E Report (`QW4-61`, SM90 H20)
 
 Date: 2026-12-24  
 Work item: RFC #923 `QW4-61` (`qwen4_e2e_cuda_bf16`, CUDA)  
 Branch: `feat/qw4-61-e2e-cuda-bf16` (base `upstream/test-qwen4-35b-a3b` @ `ae642c06`)
 
 > **Status summary:** Checkpoint verification, 40-layer BF16 weight loading/memory sizing on
-> 2 × NVIDIA H20 (96 GB), and paired A/B harness unit tests are **validated**. Full 40-layer
-> vLLM teacher-forced rollout parity and paired 1/10/200-step `verl` GRPO runs remain **pending**
-> due to two concrete upstream vLLM `0.35.0rc1` blockers documented below and in-flight PR
-> dependencies (`#1246`, `QW4-50`, `#1121`, `#1119`, `#1136`, `#1120`).
+> 2 × NVIDIA H20 (96 GB), **full 40-layer BF16 `nvfp4` vs `auto` teacher-forced vLLM rollout
+> logprob comparison** (on `aic-n02`, zero expert quantization), and paired A/B harness unit tests
+> are **validated**. Strict `VLLM_BATCH_INVARIANT=1` rollout (`PLE_SHORT_CONV_ATTN`) and paired
+> 1/10/200-step `verl` GRPO runs remain **pending** (`#1246`, `QW4-50`, `#1121`, `#1119`, `#1136`,
+> `#1120`).
 
 ---
 
 ## 1. Pinned Hardware & Software Provenance
 
-Captured directly via `scripts/verl_e2e_qwen4/harness.py --mode preflight`:
+Captured directly via `scripts/verl_e2e_qwen4/harness.py`:
 
-| Field | Value |
-| --- | --- |
-| Model ID | `Qwen/Qwen4-35B-A3B` |
-| Pinned HF / ModelScope revision | `849378c8db0d4537b7c6731738147378729d8920` / `04cbdb17f3178938b2528c7056c7115056fa285c` |
-| `config.json` SHA-256 | `14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba` (matches `QW4-01`) |
-| `tokenizer_config.json` SHA-256 | `905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15` (matches `QW4-01`) |
-| `validate_architecture(..., trust_remote_code=True)` | **PASS** |
-| GPU (bring-up host `n01`) | 2 × `NVIDIA H20` (96 GB HBM3, `sm_90`) — RFC #923 reference sizing is 1 × 8 H200 / B200 |
-| NVIDIA Driver / CUDA | `580.178.04` / `13.0` |
-| Python | `3.13.18` |
-| PyTorch / Triton | `2.14.0+cu130` / `3.8.0` |
-| vLLM / Transformers | `0.35.0rc1.dev1014+gea639809b` / `5.25.1` |
-| Safetensors / FlashInfer | `0.8.0` / `0.7.6.post1` |
-| `verl` / `veomni` / `fla` | not installed in this rollout probe environment (`null`) |
+| Field | `n01` (load & BI probe) | `aic-n02` (40-layer `nvfp4` vs `auto` probe) |
+| --- | --- | --- |
+| Model ID | `Qwen/Qwen4-35B-A3B` | `Qwen/Qwen4-35B-A3B` |
+| Pinned HF / ModelScope rev | `849378c8db0d4537b7c6731738147378729d8920` / `04cbdb17f3178938b2528c7056c7115056fa285c` | same |
+| `config.json` SHA-256 | `14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba` (`QW4-01` match) | same |
+| `tokenizer_config.json` SHA-256 | `905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15` (`QW4-01` match) | same |
+| GPU / SM | 2 × `NVIDIA H20` (96 GB, `sm_90`) | 2 × `NVIDIA H20` (96 GB, `sm_90`, GPUs 5 & 7) |
+| Driver / CUDA | `580.178.04` / `13.0` | `535.161.08` + `cuda-compat-13-0` (`580.196.11`) / `13.0` |
+| Python / PyTorch / Triton | `3.13.18` / `2.14.0+cu130` / `3.8.0` | `3.13.18` / `2.14.0+cu130` / `3.8.0` |
+| vLLM / Transformers | `0.35.0rc1.dev1014+gea639809b` / `5.25.1` | `0.35.0rc1.dev1014+gea639809b` / `5.25.1` |
+| FlashInfer / CuTe-DSL | `0.7.6.post1` / not installed | `0.7.6.post1` / `cutlass 4.8.0` (bundled `nvidia/cu13/bin/nvcc`) |
+| `verl` / `veomni` / `fla` | not installed (`null`) | not installed (`null`) |
+
+*(Reference sizing note: RFC #923 also lists `1 × 8 H200 / B200` as the reference platform; these
+bring-up measurements are on `2 × H20 96 GB` `sm_90`.)*
 
 ---
 
-## 2. Validated: Real 40-Layer BF16 Load & Memory Sizing (`TP=2`, H20)
+## 2. Validated: 40-Layer BF16 Load & Memory Sizing (`TP=2`, Zero Expert Quant)
 
-Command (`CUDA_VISIBLE_DEVICES=2,4`, `dtype=bfloat16`, `quantization=None`,
-`kv_cache_dtype=nvfp4`, `max_model_len=2048`, `gpu_memory_utilization=0.55`,
-`enforce_eager=True`, `enable_prefix_caching=False`, `VLLM_BATCH_INVARIANT=1`):
+- **Checkpoint size:** `105.84 GiB` (Engram/PLE auto CPU-offloaded; host RAM available `1252.38 GiB` on `n01`).
+- **Model load (`dtype=bfloat16`, `quantization=None`, `gpu_memory_utilization=0.55`, `max_model_len=2048`):**
+  - `33.59 GiB/GPU` weights on both TP0 and TP1 (`174.00 s` safetensors read / `178.21 s` load on `n01` `VLLM_BATCH_INVARIANT=1`; `131.06 s` cached load on `aic-n02` `auto`).
+  - Available KV cache memory: `17.08 GiB/GPU` (`n01` BI mode) / `17.19 GiB/GPU` (`aic-n02` `auto` mode), encoder cache `0.06 GiB` (16,384 tokens).
+
+---
+
+## 3. Validated: 40-Layer BF16 `nvfp4` vs `auto` Teacher-Forced Rollout Probe (`aic-n02`)
+
+Run on `aic-n02` GPUs 5 & 7 with `CUDA_HOME=.../nvidia/cu13`, `VLLM_ALLREDUCE_USE_FLASHINFER=0`,
+`cuda-compat-13-0`, `cutlass 4.8.0`, `TP=2`, `dtype=bfloat16`, `quantization=None`,
+`max_model_len=2048`, `gpu_memory_utilization=0.55`, `enforce_eager=True`,
+`enable_prefix_caching=False`, `prompt_set_sha256=6bfd4e4a2dda9ee349d8527c1ce5057787f067c03d263dea3393d9012d4f4956`
+(4 prompts, 77 prompt tokens, 73 scored logprob tokens, `temperature=0.0`, `max_tokens=1`):
+
+| Metric | `nvfp4` (`kv_cache_dtype=nvfp4`) | `auto` (`kv_cache_dtype=auto`) |
+| --- | --- | --- |
+| Load time (s) | `543.801` *(first-run JIT + autotune)* | `131.064` *(cached)* |
+| Prompt eval time (s) | `0.699` | `2.052` |
+| Prompt throughput (tok/s) | `110.18` | `37.52` |
+| Scored tokens / finite | `73` / `true` | `73` / `true` |
+| `nvidia-smi` GPU 5 / GPU 7 used (MiB) | `68295` / `78017` | `68285` / `78007` |
+
+**Raw `nvfp4` vs `auto` teacher-forced parity (`rollout_correction_applied=false`):**
+
+| Metric | Value |
+| --- | --- |
+| `total_tokens` | `73` |
+| `bit_mismatch_count` | **`73` / `73` (`100.0%`)** |
+| `all_finite` | `true` |
+| `max_abs_diff` | **`2.7320`** |
+| `mean_abs_diff` | **`0.1822`** |
+| `k3_kl` | **`0.0553`** |
+| `strict_pass` | `false` |
+
+*(Why this matters: `k3_kl = 0.0553` and `max_abs_diff = 2.7320` on identical BF16 weights confirm
+why RFC #923 requires matched NVFP4 K/V round-trip arithmetic on both trainer and rollout sides —
+mixing `auto` and `nvfp4` creates large drift well above acceptable RL precision.)*
+
+*(Environment note: non-BI mode on `aic-n02` required `VLLM_ALLREDUCE_USE_FLASHINFER=0` because
+`flashinfer/comm/trtllm_mnnvl_ar.py` failed to locate `/usr/local/cuda`, and `CUDA_HOME` pointed at
+the venv-bundled `nvidia/cu13` toolkit so `qsa_nvfp4_paged_attention` could JIT-compile.)*
+
+---
+
+## 4. Strict Mode Blocker Found in vLLM `0.35.0rc1.dev1014+gea639809b`
+
+On `n01` (`VLLM_BATCH_INVARIANT=1`), after loading all 40 BF16 layers cleanly, KV cache
+initialization failed with:
 
 ```text
-Resolved architecture: Qwen4MoeForConditionalGeneration
-Filesystem type for checkpoints: AUTOFS. Checkpoint size: 105.84 GiB. Available RAM: 1252.38 GiB.
-Resolved Engram configuration: EngramConfig(cpu_offload=True, disk_offload=False, ...)
-Loading weights took 174.00 seconds
-Model loading took 33.59 GiB memory and 178.207024 seconds   (Worker_TP1)
-Model loading took 33.59 GiB memory and 178.231489 seconds   (Worker_TP0)
-Encoder cache can hold 16384 tokens of image embeddings across requests (0.06 GiB, taken from the KV cache).
-Available KV cache memory: 17.08 GiB
+RuntimeError: VLLM batch_invariant mode is not supported for PLE_SHORT_CONV_ATTN.
 ```
 
-**Takeaway:** All 40 BF16 layers with zero expert quantization (`quantization=None`, no
-MXFP4/MXFP8) load cleanly across **2 × H20 (96 GB)** at **`33.59 GiB/GPU`** weights (with frozen
-PLE tables automatically CPU-offloaded) and leave **`17.08 GiB/GPU`** for KV cache at
-`gpu_memory_utilization=0.55`.
+Source: `vllm/v1/attention/backends/short_conv_attn.py:147`. Also, without `nvidia-cutlass-dsl`,
+`VLLM_BATCH_INVARIANT=0` fails at `vllm/models/qwen4_exp/nvidia/hyperconnection.py:182`
+(`ModuleNotFoundError: No module named 'cutlass'`).
+
+**Actionable note for `QW4-48` (`#1121`) and `QW4-61` Path B:** vLLM's `VLLM_BATCH_INVARIANT=1`
+path needs deterministic `PLE_SHORT_CONV_ATTN` support (or plugin override on layer `1`,
+`ple_layer_ids: [2]`).
 
 ---
 
-## 3. Blockers Discovered in vLLM `0.35.0rc1.dev1014+gea639809b` on SM90 H20
-
-Two distinct blockers prevented completion of the 40-layer teacher-forced `nvfp4` vs `auto`
-generation step in this environment:
-
-1. **`VLLM_BATCH_INVARIANT=0` (default mode) — missing `cutlass` dependency**
-   - `vllm/models/qwen4_exp/nvidia/hyperconnection.py:182` unconditionally imports
-     `from .ops.cute_dsl.hc_up_gate_mix_small_m import hc_up_gate_mix_small_m` on SM80/90/100/120
-     when `VLLM_BATCH_INVARIANT=0`, raising `ModuleNotFoundError: No module named 'cutlass'`.
-   - Additionally, FlashInfer kernels were disabled in this runtime because `flashinfer-cubin`
-     and `nvcc`/`ninja` are absent.
-2. **`VLLM_BATCH_INVARIANT=1` (strict rollout mode) — `PLE_SHORT_CONV_ATTN` unsupported**
-   - After loading all 40 BF16 layers cleanly (Section 2), KV cache initialization failed with:
-     ```text
-     RuntimeError: VLLM batch_invariant mode is not supported for PLE_SHORT_CONV_ATTN.
-     ```
-   - Source: `vllm/v1/attention/backends/short_conv_attn.py:147` (`return "PLE_SHORT_CONV_ATTN"`).
-   - **Actionable coordination note for `QW4-48` (`#1121`) and `QW4-61` Path B:** vLLM's native
-     `VLLM_BATCH_INVARIANT=1` mode must either gain a deterministic `PLE_SHORT_CONV_ATTN` backend
-     or be overridden by the RL-Kernel vLLM model plugin for layer `1` (`ple_layer_ids: [2]`).
-
----
-
-## 4. Validated vs Pending Checklist
+## 5. Validated vs Pending Checklist
 
 | Item | Status | Evidence |
 | --- | --- | --- |
 | `QW4-01` checkpoint SHA-256 & `validate_architecture` | ✅ Validated | `config_matches_qw4_01=true`, `tokenizer_matches_qw4_01=true` |
-| 40-layer BF16 weight load & VRAM sizing on 2 × H20 (`TP=2`) | ✅ Validated | `33.59 GiB/GPU` weights, `17.08 GiB/GPU` KV budget @ `0.55` util |
+| 40-layer BF16 weight load & VRAM sizing on 2 × H20 (`TP=2`) | ✅ Validated | `33.59 GiB/GPU` weights, `17.08–17.19 GiB/GPU` KV @ `0.55` util |
+| 40-layer BF16 `nvfp4` vs `auto` teacher-forced vLLM probe | ✅ Validated | `73/73` mismatch, `max_abs_diff=2.7320`, `k3_kl=0.0553`, all finite |
 | Paired A/B contract harness & launcher (`DRY_RUN=1`) | ✅ Validated | `tests/validation/e2e/test_qwen4_e2e_cuda_bf16.py` (6/6 passed) |
-| 40-layer `nvfp4` vs `auto` teacher-forced logprob diff | ⏳ Blocked/Pending | Needs `cutlass` + `flashinfer-cubin` (non-BI) or `PLE_SHORT_CONV_ATTN` BI support |
+| Strict `VLLM_BATCH_INVARIANT=1` rollout | ⏳ Blocked | `PLE_SHORT_CONV_ATTN` unsupported (`short_conv_attn.py:147`) |
 | Path A (`verl + VeOmni`) 1/10/200-step GRPO baseline | ⏳ Pending | Needs `verl` + `VeOmni` + `#1246` (`QW4-07`) + `QW4-03`/`QW4-49`/`QW4-55` |
 | Path B (`verl + RL-Kernel`) strict 0-mismatch A/B | ⏳ Pending | Needs `QW4-50`, `#1121` (`QW4-48`), `#1119` (`QW4-54`), `#1136` (`QW4-53`), `#1120` (`QW4-65`) |
