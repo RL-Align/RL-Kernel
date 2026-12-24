@@ -143,12 +143,25 @@ def nonzero_adapter(cfg, lcfg, seed):
     return t
 
 
-def oracle_grads(cut, text, sem, params, lcfg, lens, ids, rows, targets, adv):
-    """FP64 LoRA grads: effective W + scale * B @ A in the independent FP64 oracle."""
+def oracle_grads(cut, text, sem, params, lcfg, lens, ids, rows, targets, adv, dtype=torch.float64):
+    """LoRA grads of the independent eager oracle (effective W + scale * B @ A): FP64 is the
+    accuracy reference; ``dtype=bfloat16`` is a naive BF16 eager baseline of the same math."""
     from safetensors import safe_open
 
+    import tests.models.muse_glimmer.l1_oracle as oracle_mod
     from tests.models.muse_glimmer.l1_oracle import MuseOracle
 
+    saved_dtype = oracle_mod.F64
+    oracle_mod.F64 = dtype
+    try:
+        return _oracle_grads(MuseOracle, safe_open, cut, text, sem, params, lcfg, lens, ids, rows,
+                             targets, adv, dtype)
+    finally:
+        oracle_mod.F64 = saved_dtype
+
+
+def _oracle_grads(MuseOracle, safe_open, cut, text, sem, params, lcfg, lens, ids, rows, targets,
+                  adv, dtype):
     index = json.loads((Path(cut) / "model.safetensors.index.json").read_text())["weight_map"]
     handles = {}
 
@@ -158,7 +171,7 @@ def oracle_grads(cut, text, sem, params, lcfg, lens, ids, rows, targets, adv):
             handles[shard] = safe_open(str(Path(cut) / shard), framework="pt", device="cpu")
         return handles[shard].get_tensor(name)
 
-    leaves = {k: v.detach().double().cuda().requires_grad_(True) for k, v in params.items()}
+    leaves = {k: v.detach().to(dtype).cuda().requires_grad_(True) for k, v in params.items()}
     scale = lcfg.scale
 
     def get(name):
@@ -168,12 +181,12 @@ def oracle_grads(cut, text, sem, params, lcfg, lens, ids, rows, targets, adv):
         if a is None:
             return w
         b = leaves[f"{module}.lora_B.weight"]
-        return w.cuda().double() + scale * (b @ a)
+        return w.cuda().to(dtype) + scale * (b @ a)
 
     oracle = MuseOracle(get, text, sem, device="cuda")
     h = oracle.hidden(ids.cuda(), list(lens))
     lp = oracle.selected_logprob(h.index_select(0, rows.cuda()), targets.cuda())
-    loss = -(lp * adv.cuda().double()).sum()
+    loss = -(lp * adv.cuda().to(dtype)).sum()
     loss.backward()
     return {k: v.grad.detach() for k, v in leaves.items()}, lp.detach()
 
@@ -263,10 +276,23 @@ def main(argv=None) -> int:
         return g, lp
 
     if "score" in rungs:
+        ref_b0 = None
         if model._rlk.lora is not None:
-            set_lora(model, {k: torch.zeros_like(v) if k.endswith("lora_B.weight") else v
-                             for k, v in init_adapters(cfg, model._rlk.lora, seed=0).items()})
-        g, _ = score("score-base(B=0)" if model._rlk.lora is not None else "score-base", None, "base")
+            b0 = {k: torch.zeros_like(v) if k.endswith("lora_B.weight") else v
+                  for k, v in init_adapters(cfg, model._rlk.lora, seed=0).items()}
+            set_lora(model, b0)
+            b0_16 = {k: v.to(torch.bfloat16) for k, v in b0.items()}
+            ref_b0 = MuseLora.from_tensors({k: v.cuda() for k, v in b0_16.items()}, cfg,
+                                           model._rlk.lora)
+            g, lp_b0 = score("score-B0(trainer==L1 same adapters)", ref_b0,
+                             "b0-" + adapter_sha256(b0_16)[:16])
+            # info: B == 0 against the adapter-free L1 base (bitwise only where the base dense
+            # GEMM and the LoRA host share one contract: gen 1, or gen-2 seg8 + lora)
+            key = f"{name}-{tok_key}-base-{sha16(model.rlk_contract)}"
+            base_lp, _ = ref_logprob(ref, LENS, ids, rows, targets, None, key, cache)
+            g["b0_vs_adapter_free_base"] = gate(lp_b0, base_lp)
+        else:
+            g, _ = score("score-base", None, "base")
         report["rungs"]["score"] = g
         if "load" in report["rungs"]:
             report["rungs"]["load"]["contract"] = model.rlk_contract
@@ -304,7 +330,18 @@ def main(argv=None) -> int:
             torch.cuda.synchronize()
             return lp.detach(), {k: p.grad.detach().clone() for k, p in params.items()}
 
+        from rl_engine.ops.autograd.backward_runtime import (
+            reset_backward_runtime,
+            snapshot_backward_runtime,
+        )
+
+        reset_backward_runtime()
         lp1, g1 = one_backward()
+        r["backward_runtime"] = {k: (v["kernel_id"], v["execution_count"])
+                                 for k, v in snapshot_backward_runtime().items()}
+        r["gen1_fixed_leaf_backward_seen"] = any(
+            "fixed_leaf" in v[0] for v in r["backward_runtime"].values()
+        )
         lp2, g2 = one_backward()
         identical = all(torch.equal(g1[k].view(torch.int32), g2[k].view(torch.int32)) for k in g1)
         r["two_backward_byte_identical"] = identical
@@ -327,6 +364,15 @@ def main(argv=None) -> int:
             r["fp64_rel_frobenius_worst"] = worst
             r["fp64_rel_frobenius_median"] = statistics.median(rels.values())
             r["fp64_logprob_rel"] = float((lp1.double() - olp).norm() / olp.norm())
+            # baseline: the same grads from naive BF16 eager math, against the same FP64 grads
+            bg, blp = oracle_grads(cut, text, sem, params, lcfg, BWD_LENS, bids, brows, btg, adv,
+                                   dtype=torch.bfloat16)
+            brels = {k: float((bg[k].double() - og[k]).norm() / og[k].norm().clamp_min(1e-300))
+                     for k in g1}
+            r["bf16_eager_rel_frobenius_max"] = max(brels.values())
+            r["bf16_eager_rel_frobenius_median"] = statistics.median(brels.values())
+            r["bf16_eager_logprob_rel"] = float((blp.double() - olp).norm() / olp.norm())
+            r["strict_over_bf16_eager_worst"] = rels[worst] / max(brels[worst], 1e-300)
         except Exception as exc:  # noqa: BLE001 - reported, and the rung FAILs
             r["fp64_error"] = f"{type(exc).__name__}: {exc}"
         # one optimizer step, then the next forward must use exactly the stepped weights
@@ -441,7 +487,8 @@ def main(argv=None) -> int:
 
 
 def native_perf(cfg, lens, ids, pos, rows, targets, rank=32, alpha=64.0) -> dict:
-    """Native torchtitan 45e33cd4 ``muse_glimmer`` (fused wqkv/w13, varlen attention) at the
+    """Native torchtitan 45e33cd4 ``muse_glimmer`` (fused wqkv/w13, flex attention as Miles
+    selects it, ``miles/backends/torchtitan_utils/config.py:57``) at the
     cut's shape, random BF16 base, torchtitan LoRATransform rank 32 on every linear except the
     head/embedding; logprob = FP32 log_softmax of its own soft-capped lm_head, in row chunks."""
     from torchtitan.config.transform import LoRATransform
@@ -453,7 +500,7 @@ def native_perf(cfg, lens, ids, pos, rows, targets, rank=32, alpha=64.0) -> dict
         dim=cfg.hidden, n_layers=cfg.num_layers, n_heads=cfg.q_heads, n_kv_heads=cfg.kv_heads,
         head_dim=cfg.head_dim, vocab_size=cfg.vocab, max_context_length=8192,
         window_pattern=[2048, 2048, 2048, 0], output_multiplier=cfg.output_multiplier,
-        attn_backend="varlen", enable_sp=False,
+        attn_backend="flex", enable_sp=False,
     )
     targets_fqn = sorted(
         fqn for fqn, _, _, _ in tc.traverse(Linear.Config)
