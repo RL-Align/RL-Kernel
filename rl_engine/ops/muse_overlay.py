@@ -109,10 +109,10 @@ RES_F1 = OverlayOp(
 # Softcap LM-head selected log-prob forward on TMA + WGMMA (kernel loop lmhead_logp a944346a
 # forward instances, verifier ready/lmhead_logp/s1.1; same canonical 128-tile partials as the
 # reference forward, whose merge kernel is unchanged) and the bounded-scratch TP1 backward of
-# gen2/lmhead-bwd-bounded 27c253541 (reference backward bytes; out-gen2fix/lmhead/REPORT.md).
+# gen2/lmhead-bwd-bounded 9f52c6809 (reference backward bytes; out-gen2fix/lmhead/REPORT.md).
 LMHEAD_LOGP = OverlayOp(
     name="lmhead_logp",
-    commit="27c253541e1390d59f757520512ccd3c21e4857f",
+    commit="9f52c6809c4b5837dc8236fad91fbc526999e3b9",
     paths=("backward", "forward"),
     site="head",
     backends=("cuda",),

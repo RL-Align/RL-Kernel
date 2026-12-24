@@ -143,7 +143,7 @@ def test_kernel_id_logged_once(fake_c, monkeypatch, capsys):
         overlay.note_ran("lmhead_logp", "forward")
     kernel_id = overlay.LMHEAD_LOGP.kernel_id(("forward",))
     assert kernel_id == (
-        "muse_overlay.lmhead_logp@27c253541{forward}[softcap_linear_logp_wgmma_sm90_kernel]"
+        "muse_overlay.lmhead_logp@9f52c6809{forward}[softcap_linear_logp_wgmma_sm90_kernel]"
     )
     err = capsys.readouterr().err
     assert err.count("[rlk-muse-overlay]") == 1
@@ -223,7 +223,7 @@ def test_backward_kernel_id_and_log(fake_c, monkeypatch, capsys):
     for _ in range(2):
         overlay.note_ran("lmhead_logp", "backward")
     kernel_id = overlay.LMHEAD_LOGP.kernel_id(("backward",))
-    assert kernel_id.startswith("muse_overlay.lmhead_logp@27c253541{backward}[")
+    assert kernel_id.startswith("muse_overlay.lmhead_logp@9f52c6809{backward}[")
     assert "softcap_dw_wgmma_sm90_kernel" in kernel_id
     err = capsys.readouterr().err
     assert err.count("[rlk-muse-overlay]") == 1 and f"kernel_id={kernel_id}" in err

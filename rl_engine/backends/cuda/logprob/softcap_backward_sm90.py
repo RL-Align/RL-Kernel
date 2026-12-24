@@ -182,7 +182,8 @@ def bounded_softcap_backward_sm90(
                     if fused and compute_grad_weight:
                         # All n rows are in this chunk: the single-call 256-row block fold.
                         C.softcap_dw_wgmma_sm90(dx, x, gw[v0:v1], n)
-            del proj_flat, dx_buf, gh
+            # Release the pass's blocks (the loop's views too) before the dW pass allocates.
+            del proj, dx, proj_flat, dx_buf, gh
         if compute_grad_weight and not fused:
             cols_max = min(vocab, DW_COLS)
             rows_max = min(n, DW_ROWS)
@@ -206,7 +207,7 @@ def bounded_softcap_backward_sm90(
                     C.softcap_dw_wgmma_sm90(
                         dx, x[r0:r1], gw[v0:v1], rows, carry[:w], r0 > 0, r1 == n
                     )
-            del proj_flat, dx_buf, carry
+            del proj, dx, proj_flat, dx_buf, carry
     if gh_out is not None:
         gh_out = gh_out.reshape(tuple(lead_shape) + (d,))
     return gh_out, gw

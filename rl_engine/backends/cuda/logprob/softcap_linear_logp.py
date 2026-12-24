@@ -34,7 +34,7 @@ def _cuda_available() -> bool:
 
 def softcap_forward_kernel(hidden_2d: torch.Tensor, bias: Optional[torch.Tensor], cap: float):
     """The SM90 forward entry: the reference mma.sync kernel, or the Muse overlay's TMA + WGMMA
-    forward (kernel/lmhead-logp a944346a forward instances, from 27c253541; same partials bit
+    forward (kernel/lmhead-logp a944346a forward instances, from 9f52c6809; same partials bit
     for bit) when
     ``RL_KERNEL_MUSE_OVERLAY`` selects ``lmhead_logp`` and the call is in its scope (bias-free,
     rows > 0, hidden size a multiple of 32, cap 20). Returns ``(kernel, overlay)``; a caller
