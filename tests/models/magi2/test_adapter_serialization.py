@@ -210,14 +210,17 @@ def test_rejects_wrong_base_digest_stale_version_and_corrupted_payload() -> None
         deserialize_adapter_bytes(blob + b"\x00", expected_base_digest=BASE_DIGEST)
 
     # Tamper header metadata without updating manifest_digest.
-    bad_meta = _patch_raw_safetensors(blob, lambda h, _d: h["__metadata__"].update({"rank": "4"}))
+    bad_meta = _patch_raw_safetensors(blob, lambda h, _d: h["__metadata__"].update({"alpha": "9.0"}))
     with pytest.raises(AdapterSerializationError, match="manifest_digest mismatch"):
         deserialize_adapter_bytes(bad_meta, expected_base_digest=BASE_DIGEST)
 
     # Non-FP32 or non-finite tensors rejected on save.
     with pytest.raises(AdapterSerializationError, match="float32"):
         serialize_adapter_bytes(
-            {"lora_A": torch.ones(2, 4, dtype=torch.bfloat16)},
+            {
+                "lora_A": torch.ones(2, 4, dtype=torch.bfloat16),
+                "lora_B": torch.ones(4, 2, dtype=torch.bfloat16),
+            },
             base_checkpoint_digest=BASE_DIGEST,
             adapter_version="v2",
             rank=2,
@@ -225,9 +228,108 @@ def test_rejects_wrong_base_digest_stale_version_and_corrupted_payload() -> None
         )
     with pytest.raises(AdapterSerializationError, match="non-finite"):
         serialize_adapter_bytes(
-            {"lora_A": torch.tensor([[float("nan"), 1.0]], dtype=torch.float32)},
+            {
+                "lora_A": torch.tensor([[float("nan"), 1.0]], dtype=torch.float32),
+                "lora_B": torch.ones(2, 1, dtype=torch.float32),
+            },
+            base_checkpoint_digest=BASE_DIGEST,
+            adapter_version="v2",
+            rank=1,
+            alpha=2.0,
+        )
+
+
+def test_extract_rejects_bf16_module_and_rank_pair_checks() -> None:
+    mod = _ReducedLoRAModule()
+    with torch.no_grad():
+        mod.lora_A.fill_(0.5 + 1e-4)
+    mod.to(torch.bfloat16)
+    with pytest.raises(AdapterSerializationError, match="float32"):
+        extract_lora_factors(mod)
+
+    # Mismatched rank vs factor shape rejected on save.
+    with pytest.raises(AdapterSerializationError, match="does not match rank=16"):
+        serialize_adapter_bytes(
+            {"lora_A": torch.ones(2, 8), "lora_B": torch.ones(6, 2)},
+            base_checkpoint_digest=BASE_DIGEST,
+            adapter_version="v2",
+            rank=16,
+            alpha=4.0,
+        )
+    # Unpaired lora_A without lora_B rejected on save.
+    with pytest.raises(AdapterSerializationError, match="unpaired LoRA factor"):
+        serialize_adapter_bytes(
+            {"lora_A": torch.ones(2, 8)},
             base_checkpoint_digest=BASE_DIGEST,
             adapter_version="v2",
             rank=2,
             alpha=4.0,
         )
+
+    # Mismatched rank tampered consistently with manifest_digest rejected on load.
+    import hashlib
+
+    blob, _ = serialize_adapter_bytes(
+        {"lora_A": torch.ones(2, 8), "lora_B": torch.ones(6, 2)},
+        base_checkpoint_digest=BASE_DIGEST,
+        adapter_version="v2",
+        rank=2,
+        alpha=4.0,
+    )
+
+    def _tamper_rank(header, _data):
+        meta = header["__metadata__"]
+        meta["rank"] = "16"
+        body = {
+            "schema_version": meta["schema_version"],
+            "model_id": meta["model_id"],
+            "base_checkpoint_digest": meta["base_checkpoint_digest"],
+            "adapter_version": meta["adapter_version"],
+            "rank": 16,
+            "alpha": float(meta["alpha"]),
+            "tensors": json.loads(meta["tensor_manifest_json"]),
+        }
+        canon = json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+        meta["manifest_digest"] = hashlib.sha256(canon).hexdigest()
+
+    bad_rank_blob = _patch_raw_safetensors(blob, _tamper_rank)
+    with pytest.raises(AdapterSerializationError, match="does not match rank=16"):
+        deserialize_adapter_bytes(bad_rank_blob, expected_base_digest=BASE_DIGEST)
+
+    # Duplicate JSON key in raw header rejected.
+    (hlen,) = struct.unpack_from("<Q", blob, 0)
+    raw_hdr = blob[8 : 8 + hlen].decode("utf-8")
+    dup_hdr = ('{"__metadata__":{},' + raw_hdr[1:]).encode("utf-8")
+    dup_blob = struct.pack("<Q", len(dup_hdr)) + dup_hdr + blob[8 + hlen :]
+    with pytest.raises(AdapterSerializationError, match="duplicate JSON key"):
+        deserialize_adapter_bytes(dup_blob, expected_base_digest=BASE_DIGEST)
+
+    # Integer shape in header raises AdapterSerializationError (not TypeError).
+    bad_shape_blob = _patch_raw_safetensors(blob, lambda h, _d: h["lora_A"].update({"shape": 16}))
+    with pytest.raises(AdapterSerializationError, match="list of positive ints"):
+        deserialize_adapter_bytes(bad_shape_blob, expected_base_digest=BASE_DIGEST)
+
+
+def test_apply_lora_factors_validates_all_before_copying() -> None:
+    dst = _ReducedLoRAModule()
+    with torch.no_grad():
+        dst.lora_A.fill_(1.25)
+        dst.lora_B.fill_(2.5)
+    orig_a = dst.lora_A.detach().clone()
+    orig_b = dst.lora_B.detach().clone()
+
+    with pytest.raises(AdapterSerializationError, match="missing LoRA factor"):
+        apply_lora_factors(dst, {"lora_A": torch.zeros(2, 8)})
+    with pytest.raises(AdapterSerializationError, match="extra LoRA factor"):
+        apply_lora_factors(
+            dst,
+            {"lora_A": torch.zeros(2, 8), "lora_B": torch.zeros(6, 2), "lora_C": torch.zeros(1)},
+        )
+    # Valid lora_A + wrong-shape lora_B must leave lora_A completely untouched!
+    with pytest.raises(AdapterSerializationError, match="shape mismatch"):
+        apply_lora_factors(
+            dst,
+            {"lora_A": torch.zeros(2, 8), "lora_B": torch.zeros(99, 2)},
+        )
+    assert torch.equal(dst.lora_A, orig_a)
+    assert torch.equal(dst.lora_B, orig_b)

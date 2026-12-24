@@ -8,12 +8,19 @@ Implements RFC #1114 row 50 (``adapter_serialization``):
 - Embeds ordered tensor names and shapes, FP32 (``F32``) factor contract,
   ``rank``, ``alpha``, ``base_checkpoint_digest``, ``adapter_version``,
   per-tensor SHA-256 digests, and a canonical ``manifest_digest``.
-- Deterministic header ordering and contiguous little-endian FP32 payload
-  guarantee byte-identical round trips on reduced ``nn.Module`` instances and
-  across ranks loading the same artifact.
+- Deterministic header ordering (alphabetical by tensor name, so e.g. ``layer10``
+  precedes ``layer2``) and contiguous little-endian FP32 payload guarantee
+  byte-identical round trips on reduced ``nn.Module`` instances and across ranks.
+- Per-tensor SHA-256 digests cover the raw little-endian ``F32`` payload bytes
+  (distinct from ``evidence.tensor_digest``, which also folds dtype and shape;
+  here dtype and shape are bound separately inside ``manifest_digest``).
+- Callers should pass Row 01's pinned/verified weights digest as
+  ``base_checkpoint_digest``.
 - Strict fail-closed validation rejects missing/extra/reordered tensors,
-  shape/dtype mismatches, non-finite values, corrupted hashes/offsets/EOF,
-  wrong ``base_checkpoint_digest``, and stale/mismatched ``adapter_version``.
+  shape/dtype mismatches, ``rank`` mismatches against ``lora_A``/``lora_B``
+  shapes, unpaired ``lora_A``/``lora_B`` keys, duplicate/non-canonical header
+  JSON, non-finite values, corrupted hashes/offsets/EOF, wrong
+  ``base_checkpoint_digest``, and stale/mismatched ``adapter_version``.
 """
 
 from __future__ import annotations
@@ -121,6 +128,56 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _json_no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        _require(key not in obj, f"duplicate JSON key {key!r} in safetensors header")
+        obj[key] = value
+    return obj
+
+
+def _lora_pair_info(name: str) -> tuple[str, str] | None:
+    """Return ``(prefix, 'A'|'B')`` for ``lora_A``/``lora_B`` keys, else ``None``."""
+    if name == "lora_A":
+        return ("", "A")
+    if name == "lora_B":
+        return ("", "B")
+    if name.endswith(".lora_A"):
+        return (name[: -len(".lora_A")], "A")
+    if name.endswith(".lora_B"):
+        return (name[: -len(".lora_B")], "B")
+    return None
+
+
+def _validate_rank_and_pairs(specs: Sequence[AdapterTensorSpec], rank: int) -> None:
+    """Require every LoRA A has a paired B (and vice versa) matching ``rank``."""
+    pairs: dict[str, dict[str, tuple[int, ...]]] = {}
+    for spec in specs:
+        info = _lora_pair_info(spec.name)
+        if info is None:
+            continue
+        prefix, side = info
+        pairs.setdefault(prefix, {})[side] = spec.shape
+    for prefix, sides in sorted(pairs.items()):
+        label = prefix or "<root>"
+        _require(
+            "A" in sides and "B" in sides,
+            f"unpaired LoRA factor for {label}: found {sorted(sides.keys())}, expected ['A', 'B']",
+        )
+        shape_a = sides["A"]
+        shape_b = sides["B"]
+        _require(
+            len(shape_a) >= 2 and shape_a[-2] == rank,
+            f"LoRA A shape {shape_a} for {label} does not match rank={rank} "
+            "(expected shape[-2] == rank)",
+        )
+        _require(
+            len(shape_b) >= 2 and shape_b[-1] == rank,
+            f"LoRA B shape {shape_b} for {label} does not match rank={rank} "
+            "(expected shape[-1] == rank)",
+        )
+
+
 def _tensor_to_le_f32_bytes(tensor: Tensor, name: str) -> bytes:
     _require(isinstance(tensor, Tensor), f"tensor {name!r} must be a torch.Tensor")
     _require(
@@ -216,6 +273,8 @@ def serialize_adapter_bytes(
         }
         offset = offset_end
 
+    _validate_rank_and_pairs(tensor_specs, rank_val)
+
     manifest_digest = _compute_manifest_digest(
         schema_version=SCHEMA_VERSION,
         model_id=model_id,
@@ -302,6 +361,9 @@ def save_adapter(
             handle.write(blob)
             handle.flush()
             os.fsync(handle.fileno())
+        current_umask = os.umask(0o022)
+        os.umask(current_umask)
+        os.chmod(tmp_name, 0o666 & ~current_umask)
         os.replace(tmp_name, target)
     except Exception:
         if os.path.exists(tmp_name):
@@ -386,10 +448,19 @@ def deserialize_adapter_bytes(
     data_section = raw[8 + header_len :]
 
     try:
-        header = json.loads(header_bytes.decode("utf-8"))
+        header = json.loads(header_bytes.decode("utf-8"), object_pairs_hook=_json_no_duplicates)
+    except AdapterSerializationError:
+        raise
     except (UnicodeDecodeError, ValueError) as exc:
         raise AdapterSerializationError(f"corrupted safetensors header JSON: {exc}") from exc
     _require(isinstance(header, dict), "safetensors header must be a JSON object")
+    canonical_header_bytes = json.dumps(header, separators=(",", ":"), allow_nan=False).encode(
+        "utf-8"
+    )
+    _require(
+        header_bytes == canonical_header_bytes,
+        "non-canonical safetensors header JSON formatting",
+    )
 
     (
         schema_version,
@@ -454,6 +525,7 @@ def deserialize_adapter_bytes(
         header_tensor_names == manifest_names,
         f"header tensor order/set mismatch: {header_tensor_names} != {manifest_names}",
     )
+    _validate_rank_and_pairs(manifest_specs, rank)
 
     recomputed_digest = _compute_manifest_digest(
         schema_version=schema_version,
@@ -498,9 +570,17 @@ def deserialize_adapter_bytes(
             entry.get("dtype") == EXPECTED_DTYPE,
             f"header dtype for {spec.name!r} must be F32, got {entry.get('dtype')!r}",
         )
+        raw_header_shape = entry.get("shape")
         _require(
-            tuple(entry.get("shape", ())) == spec.shape,
-            f"header shape mismatch for {spec.name!r}: {entry.get('shape')} != {list(spec.shape)}",
+            isinstance(raw_header_shape, list)
+            and all(
+                isinstance(d, int) and not isinstance(d, bool) and d > 0 for d in raw_header_shape
+            ),
+            f"header shape for {spec.name!r} must be a list of positive ints",
+        )
+        _require(
+            tuple(raw_header_shape) == spec.shape,
+            f"header shape mismatch for {spec.name!r}: {raw_header_shape} != {list(spec.shape)}",
         )
         offsets = entry.get("data_offsets")
         _require(
@@ -585,32 +665,44 @@ def load_adapter(
 
 
 def extract_lora_factors(module: nn.Module) -> dict[str, Tensor]:
-    """Extract ordered FP32 LoRA factor parameters (names containing ``lora_``) from a module."""
-    factors = {
-        name: param.detach().to(device="cpu", dtype=torch.float32).clone()
-        for name, param in module.named_parameters()
-        if "lora_" in name
-    }
+    """Extract ordered FP32 LoRA factor parameters (names containing ``lora_``) from a module.
+
+    Rejects any non-FP32 parameter instead of silently widening already-rounded values.
+    """
+    factors: dict[str, Tensor] = {}
+    for name, param in module.named_parameters():
+        if "lora_" not in name:
+            continue
+        _require(
+            param.dtype == torch.float32,
+            f"LoRA factor parameter {name!r} must be float32, got {param.dtype}",
+        )
+        factors[name] = param.detach().to(device="cpu").clone()
     _require(bool(factors), "module exposes no LoRA factor parameters matching 'lora_'")
     return dict(sorted(factors.items()))
 
 
 def apply_lora_factors(module: nn.Module, tensors: Mapping[str, Tensor]) -> None:
-    """Strictly load FP32 LoRA factor tensors into ``module`` matching names and shapes."""
+    """Strictly load FP32 LoRA factor tensors into ``module`` matching names and shapes.
+
+    Validates all factors before mutating any parameter so a failure leaves ``module``
+    unchanged.
+    """
     expected = {name: param for name, param in module.named_parameters() if "lora_" in name}
     missing = sorted(set(expected) - set(tensors))
     extra = sorted(set(tensors) - set(expected))
     _require(not missing, f"missing LoRA factor(s) for module: {', '.join(missing)}")
     _require(not extra, f"extra LoRA factor(s) for module: {', '.join(extra)}")
+    for name, param in expected.items():
+        src = tensors[name]
+        _require(
+            isinstance(src, Tensor) and src.dtype == torch.float32,
+            f"factor {name!r} must be float32, got {getattr(src, 'dtype', type(src).__name__)}",
+        )
+        _require(
+            tuple(src.shape) == tuple(param.shape),
+            f"factor {name!r} shape mismatch: {tuple(src.shape)} != {tuple(param.shape)}",
+        )
     with torch.no_grad():
         for name, param in expected.items():
-            src = tensors[name]
-            _require(
-                src.dtype == torch.float32,
-                f"factor {name!r} must be float32, got {src.dtype}",
-            )
-            _require(
-                tuple(src.shape) == tuple(param.shape),
-                f"factor {name!r} shape mismatch: {tuple(src.shape)} != {tuple(param.shape)}",
-            )
-            param.copy_(src.to(device=param.device, dtype=param.dtype))
+            param.copy_(tensors[name].to(device=param.device, dtype=param.dtype))
