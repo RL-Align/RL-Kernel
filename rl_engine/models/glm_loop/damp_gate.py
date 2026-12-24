@@ -159,10 +159,12 @@ class _GlmLoopDampGateFn(torch.autograd.Function):
         )
 
     @staticmethod
-    def backward(ctx, grad_out: torch.Tensor, grad_beta: torch.Tensor | None):
+    def backward(ctx, grad_out: torch.Tensor | None, grad_beta: torch.Tensor | None):
+        if grad_out is None and grad_beta is None:
+            return None, None, None, None, None, None, None, None
         x_2d, y_2d, w_1d, beta_2d, beta_f32, rstd = ctx.saved_tensors
         hidden = ctx.orig_shape[-1]
-        dout_2d = grad_out.reshape(-1, hidden).contiguous()
+        dout_2d = None if grad_out is None else grad_out.reshape(-1, hidden).contiguous()
         dbeta_in = None if grad_beta is None else grad_beta.reshape(-1).contiguous()
 
         need_dw = bool(ctx.needs_input_grad[2])

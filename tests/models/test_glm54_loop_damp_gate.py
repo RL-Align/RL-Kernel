@@ -74,48 +74,86 @@ def test_damp_gate_accuracy_prerounding_and_backward(tokens, hidden):
     w = (torch.randn((1, hidden), device="cuda", generator=g) / math.sqrt(hidden)).bfloat16()
     b = torch.tensor([0.25], device="cuda", dtype=torch.bfloat16)
 
-    # Scale dout so RMS(dW) ~ O(1) across token counts and zero/-dW negative controls fail.
-    dout_scale = 1.0 / math.sqrt(max(tokens * hidden, 1)) * 4.0
-    dout = (torch.randn((tokens, hidden), device="cuda", generator=g) * dout_scale).bfloat16()
+    # Separate dout_x (O(1) RMS so dx/dy negative controls fail) and dout_w
+    # (scaled so RMS(dW) ~ O(1) and |db| ~ O(1) across token counts).
+    dout_x = torch.randn((tokens, hidden), device="cuda", generator=g).bfloat16()
+    dout_w = (
+        torch.randn((tokens, hidden), device="cuda", generator=g)
+        * (4.0 / math.sqrt(max(tokens * hidden, 1)))
+    ).bfloat16()
 
     # Strict BF16 path (pinned gate_dtype=bf16, cast_gate_input=True, out_dtype=bf16).
     x_bf = x.clone().requires_grad_(True)
     y_bf = y.clone().requires_grad_(True)
+    out_bf, beta_bf = glm_loop_damp_gate(x_bf, y_bf, w, b, return_beta=True)
+    dx_bf, dy_bf = torch.autograd.grad(out_bf, (x_bf, y_bf), dout_x)
+
     w_bf = w.clone().requires_grad_(True)
     b_bf = b.clone().requires_grad_(True)
-    out_bf, beta_bf = glm_loop_damp_gate(x_bf, y_bf, w_bf, b_bf, return_beta=True)
-    dx_bf, dy_bf, dw_bf, db_bf = torch.autograd.grad(out_bf, (x_bf, y_bf, w_bf, b_bf), dout)
+    out_bf_w = glm_loop_damp_gate(x, y, w_bf, b_bf)
+    dw_bf, db_bf = torch.autograd.grad(out_bf_w, (w_bf, b_bf), dout_w)
+
+    # Single-cast pre-rounding parity: out_dtype=float32 with BF16 gate matches out_bf after 1 cast.
+    out_pre_f32, beta_pre_bf = glm_loop_damp_gate(
+        x, y, w, b, gate_dtype=torch.bfloat16, out_dtype=torch.float32, return_beta=True
+    )
+    _assert_bytes(out_bf.detach(), out_pre_f32.bfloat16())
+    _assert_bytes(beta_bf.detach(), beta_pre_bf)
+    _, beta_pre_f32 = glm_loop_damp_gate(
+        x,
+        y,
+        w,
+        b,
+        gate_dtype=torch.float32,
+        out_dtype=torch.float32,
+        cast_gate_input=True,
+        return_beta=True,
+    )
+    _assert_bytes(beta_bf.detach(), beta_pre_f32.bfloat16())
 
     # Pre-rounding FP32 path on the same BF16 inputs.
     x_f32 = x.float().requires_grad_(True)
     y_f32 = y.float().requires_grad_(True)
-    w_f32 = w.float().requires_grad_(True)
-    b_f32 = b.float().requires_grad_(True)
     eps_bf16 = default_damp_gate_eps(torch.bfloat16)
     out_f32, beta_f32 = glm_loop_damp_gate(
         x_f32,
         y_f32,
-        w_f32,
-        b_f32,
+        w.float(),
+        b.float(),
         eps=eps_bf16,
         gate_dtype=torch.float32,
         out_dtype=torch.float32,
         cast_gate_input=False,
         return_beta=True,
     )
-    dx_f32, dy_f32, dw_f32, db_f32 = torch.autograd.grad(
-        out_f32, (x_f32, y_f32, w_f32, b_f32), dout.float()
+    dx_f32, dy_f32 = torch.autograd.grad(out_f32, (x_f32, y_f32), dout_x.float())
+
+    w_f32 = w.float().requires_grad_(True)
+    b_f32 = b.float().requires_grad_(True)
+    out_f32_w = glm_loop_damp_gate(
+        x.float(),
+        y.float(),
+        w_f32,
+        b_f32,
+        eps=eps_bf16,
+        gate_dtype=torch.float32,
+        out_dtype=torch.float32,
+        cast_gate_input=False,
     )
+    dw_f32, db_f32 = torch.autograd.grad(out_f32_w, (w_f32, b_f32), dout_w.float())
 
     # Independent FP64 golden with the exact same eps.
     x_d = x.double().requires_grad_(True)
     y_d = y.double().requires_grad_(True)
+    out_ref, beta_ref = glm_loop_damp_gate_reference_fp64(
+        x_d, y_d, w.double(), b.double(), eps=eps_bf16
+    )
+    dx_ref, dy_ref = torch.autograd.grad(out_ref, (x_d, y_d), dout_x.double())
+
     w_d = w.double().requires_grad_(True)
     b_d = b.double().requires_grad_(True)
-    out_ref, beta_ref = glm_loop_damp_gate_reference_fp64(x_d, y_d, w_d, b_d, eps=eps_bf16)
-    dx_ref, dy_ref, dw_ref, db_ref = torch.autograd.grad(
-        out_ref, (x_d, y_d, w_d, b_d), dout.double()
-    )
+    out_ref_w, _ = glm_loop_damp_gate_reference_fp64(x.double(), y.double(), w_d, b_d, eps=eps_bf16)
+    dw_ref, db_ref = torch.autograd.grad(out_ref_w, (w_d, b_d), dout_w.double())
 
     lim_bf = _limit("reduction", torch.bfloat16)
     lim_f32 = _limit("reduction", torch.float32)
@@ -138,6 +176,14 @@ def test_damp_gate_accuracy_prerounding_and_backward(tokens, hidden):
         torch.testing.assert_close(
             actual.float(), ref.float(), atol=lim_bf_g.atol, rtol=lim_bf_g.rtol
         )
+    # Negative controls: zero and negated dx/dy must fail decisively.
+    for actual, ref in ((dx_bf, dx_ref), (dy_bf, dy_ref)):
+        assert float(ref.pow(2).mean().sqrt().item()) >= 0.3
+        for bad in (torch.zeros_like(actual), -actual):
+            with pytest.raises(AssertionError):
+                torch.testing.assert_close(
+                    bad.float(), ref.float(), atol=lim_bf_g.atol, rtol=lim_bf_g.rtol
+                )
     for actual, ref in (
         (dx_f32, dx_ref),
         (dy_f32, dy_ref),
@@ -174,26 +220,33 @@ def test_damp_gate_dw_sensitivity_and_rmsnorm_branch_negative_controls():
 
     x_bf = x.clone().requires_grad_(True)
     w_bf = w.clone().requires_grad_(True)
-    out_bf, beta_bf = glm_loop_damp_gate(x_bf, y, w_bf, b, return_beta=True)
-    dx_bf, dw_bf = torch.autograd.grad(out_bf, (x_bf, w_bf), dout)
+    b_bf = b.clone().requires_grad_(True)
+    out_bf, beta_bf = glm_loop_damp_gate(x_bf, y, w_bf, b_bf, return_beta=True)
+    dx_bf, dw_bf, db_bf = torch.autograd.grad(out_bf, (x_bf, w_bf, b_bf), dout)
 
     eps_bf16 = default_damp_gate_eps(torch.bfloat16)
     x_d = x.double().requires_grad_(True)
     w_d = w.double().requires_grad_(True)
-    out_ref, _ = glm_loop_damp_gate_reference_fp64(x_d, y.double(), w_d, b.double(), eps=eps_bf16)
-    dx_ref, dw_ref = torch.autograd.grad(out_ref, (x_d, w_d), dout.double())
+    b_d = b.double().requires_grad_(True)
+    out_ref, _ = glm_loop_damp_gate_reference_fp64(x_d, y.double(), w_d, b_d, eps=eps_bf16)
+    dx_ref, dw_ref, db_ref = torch.autograd.grad(out_ref, (x_d, w_d, b_d), dout.double())
 
     lim_bf_g = _limit("reduction", torch.bfloat16, gradient=True)
     dw_rms = float(dw_ref.pow(2).mean().sqrt().item())
     assert dw_rms >= 0.5, f"expected non-trivial RMS(dw_ref), got {dw_rms:.4f}"
+    assert float(db_ref.abs().item()) >= 0.5, f"expected non-trivial |db_ref|, got {db_ref}"
     torch.testing.assert_close(
         dw_bf.float(), dw_ref.float(), atol=lim_bf_g.atol, rtol=lim_bf_g.rtol
     )
-    for bad_dw in (torch.zeros_like(dw_bf), -dw_bf):
-        with pytest.raises(AssertionError):
-            torch.testing.assert_close(
-                bad_dw.float(), dw_ref.float(), atol=lim_bf_g.atol, rtol=lim_bf_g.rtol
-            )
+    torch.testing.assert_close(
+        db_bf.float(), db_ref.float(), atol=lim_bf_g.atol, rtol=lim_bf_g.rtol
+    )
+    for actual, ref in ((dw_bf, dw_ref), (db_bf, db_ref)):
+        for bad in (torch.zeros_like(actual), -actual):
+            with pytest.raises(AssertionError):
+                torch.testing.assert_close(
+                    bad.float(), ref.float(), atol=lim_bf_g.atol, rtol=lim_bf_g.rtol
+                )
 
     # Negative control: blend-only dx = (1 - beta) * dout (omitting gate/RMSNorm branch) must fail.
     dx_blend_only = (1.0 - beta_bf.float()) * dout.float()
@@ -307,3 +360,86 @@ def test_damp_gate_batch_invariance_and_repeatability():
     _assert_bytes(b_p[inv], r1[1])
     _assert_bytes(dx_p[inv], r1[2])
     _assert_bytes(dy_p[inv], r1[3])
+
+
+@_REQUIRES_CUDA
+def test_damp_gate_real_seq_4096_beta_only_bwd_empty_and_validation():
+    """Verify T=4,096 (multi-chunk 2-stage dw/db), beta-only grad (grad_out=None), T=0 & guards."""
+    tokens, hidden = 4096, GLM54_HIDDEN_SIZE
+    g = torch.Generator(device="cuda").manual_seed(4096)
+    x = torch.randn((tokens, hidden), device="cuda", generator=g).bfloat16()
+    y = torch.randn((tokens, hidden), device="cuda", generator=g).bfloat16()
+    w = (torch.randn((1, hidden), device="cuda", generator=g) / math.sqrt(hidden)).bfloat16()
+    b = torch.tensor([0.15], device="cuda", dtype=torch.bfloat16)
+    dout_w = (
+        torch.randn((tokens, hidden), device="cuda", generator=g)
+        * (4.0 / math.sqrt(tokens * hidden))
+    ).bfloat16()
+
+    w_bf = w.clone().requires_grad_(True)
+    b_bf = b.clone().requires_grad_(True)
+    out_bf = glm_loop_damp_gate(x, y, w_bf, b_bf)
+    dw_bf, db_bf = torch.autograd.grad(out_bf, (w_bf, b_bf), dout_w)
+
+    eps_bf16 = default_damp_gate_eps(torch.bfloat16)
+    w_d = w.double().requires_grad_(True)
+    b_d = b.double().requires_grad_(True)
+    out_ref, _ = glm_loop_damp_gate_reference_fp64(x.double(), y.double(), w_d, b_d, eps=eps_bf16)
+    dw_ref, db_ref = torch.autograd.grad(out_ref, (w_d, b_d), dout_w.double())
+    lim_bf = _limit("reduction", torch.bfloat16)
+    lim_bf_g = _limit("reduction", torch.bfloat16, gradient=True)
+    torch.testing.assert_close(out_bf.float(), out_ref.float(), atol=lim_bf.atol, rtol=lim_bf.rtol)
+    torch.testing.assert_close(
+        dw_bf.float(), dw_ref.float(), atol=lim_bf_g.atol, rtol=lim_bf_g.rtol
+    )
+    torch.testing.assert_close(
+        db_bf.float(), db_ref.float(), atol=lim_bf_g.atol, rtol=lim_bf_g.rtol
+    )
+
+    # Beta-only backward (grad_out=None, only grad_beta populated).
+    xs = x[:16].float().requires_grad_(True)
+    ys = y[:16].float().requires_grad_(True)
+    ws = w.float().requires_grad_(True)
+    bs = b.float().requires_grad_(True)
+    _, beta_s = glm_loop_damp_gate(
+        xs,
+        ys,
+        ws,
+        bs,
+        eps=eps_bf16,
+        gate_dtype=torch.float32,
+        out_dtype=torch.float32,
+        cast_gate_input=False,
+        return_beta=True,
+    )
+    dbeta = torch.randn_like(beta_s)
+    dx_b, dy_b, dw_b, db_b = torch.autograd.grad(beta_s, (xs, ys, ws, bs), dbeta)
+    assert bool((dy_b == 0.0).all())
+    xs_d = x[:16].double().requires_grad_(True)
+    ws_d = w.double().requires_grad_(True)
+    bs_d = b.double().requires_grad_(True)
+    _, beta_d = glm_loop_damp_gate_reference_fp64(xs_d, y[:16].double(), ws_d, bs_d, eps=eps_bf16)
+    dx_bd, dw_bd, db_bd = torch.autograd.grad(beta_d, (xs_d, ws_d, bs_d), dbeta.double())
+    lim_f32_g = _limit("reduction", torch.float32, gradient=True)
+    torch.testing.assert_close(dx_b, dx_bd.float(), atol=lim_f32_g.atol, rtol=lim_f32_g.rtol)
+    torch.testing.assert_close(dw_b, dw_bd.float(), atol=lim_f32_g.atol, rtol=lim_f32_g.rtol)
+    torch.testing.assert_close(db_b, db_bd.float(), atol=lim_f32_g.atol, rtol=lim_f32_g.rtol)
+
+    # Empty batch (T = 0) works cleanly in forward and backward.
+    x0 = torch.empty((0, hidden), device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    y0 = torch.empty((0, hidden), device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    w0 = w.clone().requires_grad_(True)
+    b0 = b.clone().requires_grad_(True)
+    o0, beta0 = glm_loop_damp_gate(x0, y0, w0, b0, return_beta=True)
+    assert o0.shape == (0, hidden) and beta0.shape == (0, 1)
+    dx0, dy0, dw0, db0 = torch.autograd.grad(o0, (x0, y0, w0, b0), torch.empty_like(o0))
+    assert dx0.shape == (0, hidden) and dy0.shape == (0, hidden)
+    assert bool((dw0 == 0.0).all()) and bool((db0 == 0.0).all())
+
+    # Fail-closed validation checks.
+    with pytest.raises(ValueError, match="eps"):
+        glm_loop_damp_gate(x[:2], y[:2], w, b, eps=0.0)
+    with pytest.raises(ValueError, match="gate_weight"):
+        glm_loop_damp_gate(x[:2], y[:2], w[:, :32], b)
+    with pytest.raises(ValueError, match="CUDA"):
+        glm_loop_damp_gate(x[:2].cpu(), y[:2].cpu(), w.cpu(), b.cpu())

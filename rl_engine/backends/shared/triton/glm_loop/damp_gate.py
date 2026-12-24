@@ -27,6 +27,7 @@ import torch
 try:  # pragma: no cover - mirrors repo Triton import guard
     import triton
     import triton.language as tl
+    from triton.language.extra.cuda import libdevice
 
     HAS_TRITON = True
 except ImportError:  # pragma: no cover
@@ -97,7 +98,7 @@ if HAS_TRITON:
         logit = tl.sum(dot_vec, axis=0)
         if HAS_BIAS:
             logit = logit + tl.load(b_ptr).to(tl.float32)
-        beta_f32 = 1.0 / (1.0 + tl.exp(-logit))
+        beta_f32 = 1.0 / (1.0 + libdevice.exp(-logit))
         tl.store(beta_f32_ptr + row, beta_f32)
         beta_use = beta_f32.to(tl.bfloat16).to(tl.float32) if CAST_BETA_BF16 else beta_f32
         beta_out = beta_f32.to(tl.bfloat16) if CAST_BETA_BF16 else beta_f32
@@ -132,6 +133,7 @@ if HAS_TRITON:
         stride_dxm,
         stride_dym,
         H,
+        HAS_DOUT: tl.constexpr,
         HAS_DBETA_IN: tl.constexpr,
         DX_BF16: tl.constexpr,
         DY_BF16: tl.constexpr,
@@ -151,14 +153,17 @@ if HAS_TRITON:
         for h0 in range(0, H, BLOCK_H):
             offs = h0 + offs_base
             mask = offs < H
-            dov = tl.load(dout_ptr + row * stride_dom + offs, mask=mask, other=0.0).to(tl.float32)
             xv = tl.load(x_ptr + row * stride_xm + offs, mask=mask, other=0.0).to(tl.float32)
-            yv = tl.load(y_ptr + row * stride_ym + offs, mask=mask, other=0.0).to(tl.float32)
             wv = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-            dbeta_vec = dbeta_vec + dov * (yv - xv)
+            if HAS_DOUT:
+                dov = tl.load(dout_ptr + row * stride_dom + offs, mask=mask, other=0.0).to(
+                    tl.float32
+                )
+                yv = tl.load(y_ptr + row * stride_ym + offs, mask=mask, other=0.0).to(tl.float32)
+                dbeta_vec = dbeta_vec + dov * (yv - xv)
             xw_vec = xw_vec + xv * wv
 
-        d_beta = tl.sum(dbeta_vec, axis=0)
+        d_beta = tl.sum(dbeta_vec, axis=0) if HAS_DOUT else 0.0
         if HAS_DBETA_IN:
             d_beta = d_beta + tl.load(dbeta_in_ptr + row).to(tl.float32)
         d_logit = d_beta * beta_f32 * (1.0 - beta_f32)
@@ -174,9 +179,14 @@ if HAS_TRITON:
         for h0 in range(0, H, BLOCK_H):
             offs = h0 + offs_base
             mask = offs < H
-            dov = tl.load(dout_ptr + row * stride_dom + offs, mask=mask, other=0.0).to(tl.float32)
             xv = tl.load(x_ptr + row * stride_xm + offs, mask=mask, other=0.0).to(tl.float32)
             wv = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+            if HAS_DOUT:
+                dov = tl.load(dout_ptr + row * stride_dom + offs, mask=mask, other=0.0).to(
+                    tl.float32
+                )
+            else:
+                dov = tl.zeros((BLOCK_H,), dtype=tl.float32)
 
             dy_val = beta_use * dov
             dx_norm = rstd * (d_logit * wv) - xv * norm_scale
@@ -237,20 +247,34 @@ if HAS_TRITON:
         h_mask = oh < H
         acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
         for c in range(0, num_chunks):
-            acc = acc + tl.load(part_ptr + c.to(tl.int64) * H + oh, mask=h_mask, other=0.0)
+            c64 = tl.cast(c, tl.int64)
+            acc = acc + tl.load(part_ptr + c64 * H + oh, mask=h_mask, other=0.0)
         out = acc.to(tl.bfloat16) if OUT_BF16 else acc
         tl.store(dw_ptr + oh, out, mask=h_mask)
 
     @triton.jit
-    def _db_reduce_kernel(
+    def _db_stage1_kernel(
         dlogit_ptr,
-        db_ptr,
+        part_ptr,
         T,
+        CHUNK_T: tl.constexpr,
+    ):
+        pid_c = tl.program_id(0).to(tl.int64)
+        offs = pid_c * CHUNK_T + tl.arange(0, CHUNK_T).to(tl.int64)
+        vals = tl.load(dlogit_ptr + offs, mask=offs < T, other=0.0).to(tl.float32)
+        tl.store(part_ptr + pid_c, tl.sum(vals, axis=0))
+
+    @triton.jit
+    def _db_stage2_kernel(
+        part_ptr,
+        db_ptr,
+        num_chunks,
         OUT_BF16: tl.constexpr,
     ):
         acc = 0.0
-        for t in range(0, T):
-            acc = acc + tl.load(dlogit_ptr + t.to(tl.int64)).to(tl.float32)
+        for c in range(0, num_chunks):
+            c64 = tl.cast(c, tl.int64)
+            acc = acc + tl.load(part_ptr + c64).to(tl.float32)
         out = acc.to(tl.bfloat16) if OUT_BF16 else acc
         tl.store(db_ptr, out)
 
@@ -307,7 +331,7 @@ def damp_gate_triton_forward(
 
 
 def damp_gate_triton_backward(
-    dout_2d: torch.Tensor,
+    dout_2d: torch.Tensor | None,
     dbeta_in: torch.Tensor | None,
     x_2d: torch.Tensor,
     y_2d: torch.Tensor,
@@ -343,7 +367,7 @@ def damp_gate_triton_backward(
     dbeta_flat = None if dbeta_in is None else dbeta_in.reshape(-1).contiguous()
     with torch.cuda.device(x_2d.device):
         _damp_gate_bwd_dx_dy_kernel[(t_rows,)](
-            dout_2d,
+            dout_2d if dout_2d is not None else x_2d,
             dbeta_flat if dbeta_flat is not None else dlogit,
             x_2d,
             y_2d,
@@ -354,12 +378,13 @@ def damp_gate_triton_backward(
             dx,
             dy,
             dlogit,
-            dout_2d.stride(0),
+            dout_2d.stride(0) if dout_2d is not None else 0,
             x_2d.stride(0),
             y_2d.stride(0),
             dx.stride(0),
             dy.stride(0),
             hidden,
+            HAS_DOUT=dout_2d is not None,
             HAS_DBETA_IN=dbeta_flat is not None,
             DX_BF16=(dx_dtype == torch.bfloat16),
             DY_BF16=(dy_dtype == torch.bfloat16),
@@ -402,11 +427,21 @@ def damp_gate_triton_backward(
 
         db = None
         if need_db and db_dtype is not None:
-            db = torch.empty((1,), device=x_2d.device, dtype=db_dtype)
-            _db_reduce_kernel[(1,)](
+            num_chunks = triton.cdiv(t_rows, REDUCE_CHUNK_T)
+            db_partials = torch.empty((num_chunks,), device=x_2d.device, dtype=torch.float32)
+            _db_stage1_kernel[(num_chunks,)](
                 dlogit,
-                db,
+                db_partials,
                 t_rows,
+                CHUNK_T=REDUCE_CHUNK_T,
+                num_warps=4,
+                enable_fp_fusion=False,
+            )
+            db = torch.empty((1,), device=x_2d.device, dtype=db_dtype)
+            _db_stage2_kernel[(1,)](
+                db_partials,
+                db,
+                num_chunks,
                 OUT_BF16=(db_dtype == torch.bfloat16),
                 num_warps=1,
                 enable_fp_fusion=False,
