@@ -10,6 +10,7 @@ are resolved by :class:`OperatorBridge`; Logp uses the existing contract-aware
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import replace
 from functools import lru_cache
@@ -1448,21 +1449,39 @@ def _reject_unsupported_npu_sampling(sampling_metadata: Any, *, vocab_size: int)
     distribution and must not be dropped silently.
     """
 
-    if getattr(sampling_metadata, "max_num_logprobs", 0) in (None, -1) and not getattr(
-        sampling_metadata, "logprob_token_ids", None
-    ):
-        raise RuntimeError("strict Ascend LogP requires sampled-token logprobs")
+    temperature = getattr(sampling_metadata, "temperature", None)
+    if isinstance(temperature, torch.Tensor):
+        invalid = not bool((torch.isfinite(temperature) & (temperature >= 0)).all())
+    else:
+        invalid = temperature is not None and (not math.isfinite(temperature) or temperature < 0)
+    if invalid:
+        raise ValueError("Ascend sampling temperature must be finite and non-negative")
+    if getattr(sampling_metadata, "max_num_logprobs", 0) in (None, -1):
+        ids = getattr(sampling_metadata, "logprob_token_ids", None)
+        if ids is None or (ids.numel() == 0 if isinstance(ids, torch.Tensor) else len(ids) == 0):
+            raise RuntimeError("strict Ascend LogP requires sampled-token logprobs")
     top_p = getattr(sampling_metadata, "top_p", None)
     top_k = getattr(sampling_metadata, "top_k", None)
     active: list[str] = []
-    if _sampling_filter_active(top_p, lambda values: (values < 1).any()):
+    if _sampling_filter_active(top_p, lambda values: (values != 1).any()):
         active.append("top_p")
     if _sampling_filter_active(
         top_k,
-        lambda values: ((values > 0) & (values < vocab_size)).any(),
+        lambda values: (~torch.isfinite(values) | ((values > 0) & (values < vocab_size))).any(),
     ):
         active.append("top_k")
-    if not getattr(sampling_metadata, "no_penalties", True):
+    if _sampling_filter_active(getattr(sampling_metadata, "min_p", None), lambda x: (x != 0).any()):
+        active.append("min_p")
+    no_penalties = getattr(sampling_metadata, "no_penalties", None)
+    if no_penalties is None:
+        for penalty in ("presence_penalties", "frequency_penalties", "repetition_penalties"):
+            default = 1 if penalty == "repetition_penalties" else 0
+            if _sampling_filter_active(
+                getattr(sampling_metadata, penalty, None),
+                lambda x, neutral=default: (x != neutral).any(),
+            ):
+                active.append(penalty)
+    elif not no_penalties:
         active.append("penalties")
     if getattr(sampling_metadata, "allowed_token_ids_mask", None) is not None:
         active.append("allowed_token_ids_mask")
@@ -1478,11 +1497,26 @@ def _reject_unsupported_npu_sampling(sampling_metadata: Any, *, vocab_size: int)
         "MinTokensLogitsProcessor": "min_toks",
         "LogitBiasLogitsProcessor": "biases",
     }
-    for group in ("argmax_invariant", "non_argmax_invariant"):
-        for processor in getattr(processors, group, ()):
+    groups: tuple[Any, ...]
+    if isinstance(processors, (list, tuple)):
+        groups = (processors,)
+    elif processors is None:
+        groups = ()
+    elif hasattr(processors, "argmax_invariant") or hasattr(processors, "non_argmax_invariant"):
+        groups = (
+            getattr(processors, "argmax_invariant", ()),
+            getattr(processors, "non_argmax_invariant", ()),
+        )
+    else:
+        raise RuntimeError("unsupported Ascend logitsprocs container")
+    for group in groups:
+        for processor in group:
             name = type(processor).__name__
             field = state_fields.get(name)
-            if field is None or getattr(processor, field, True):
+            state = getattr(processor, field, True) if field else True
+            if isinstance(state, torch.Tensor):
+                state = state.numel() > 0
+            if state:
                 active.append(name)
     if active:
         raise RuntimeError(
@@ -1604,17 +1638,6 @@ class VllmLogpOperator:
         if sampling_temperature is None:
             sampling_temperature = 1.0
         support_temperature = sampling_temperature
-        if runtime_platform in {"cuda", "npu"}:
-            # Greedy requests carry temperature 0. Score them at 1.0 so
-            # from_local_logits does not reject a non-positive temperature.
-            # ROCm keeps the framework temperature and does not launch unused
-            # CUDA preprocessing.
-            if isinstance(sampling_temperature, torch.Tensor):
-                sampling_temperature = torch.where(
-                    sampling_temperature < 1e-5, 1.0, sampling_temperature
-                )
-            elif sampling_temperature < 1e-5:
-                sampling_temperature = 1.0
         if self._strict_linear_logp:
             context = take_rollout_linear_logp_context()
             if source_logits.ndim != 2:
@@ -1645,6 +1668,17 @@ class VllmLogpOperator:
                     sampling_temperature = None
                 elif mode != "processed_logprobs":
                     raise RuntimeError(f"strict Ascend LogP cannot replace {mode}")
+            if runtime_platform in {"cuda", "npu"} and sampling_temperature is not None:
+                # Greedy requests carry temperature 0. Score them at 1.0 so
+                # from_local_logits does not reject a non-positive temperature.
+                # ROCm keeps the framework temperature and does not launch unused
+                # CUDA preprocessing.
+                if isinstance(sampling_temperature, torch.Tensor):
+                    sampling_temperature = torch.where(
+                        sampling_temperature < 1e-5, 1.0, sampling_temperature
+                    )
+                elif sampling_temperature < 1e-5:
+                    sampling_temperature = 1.0
             available = max(
                 0,
                 min(

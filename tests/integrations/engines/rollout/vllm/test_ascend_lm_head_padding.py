@@ -214,3 +214,29 @@ def test_ascend_weight_loader_clears_padding_on_reload(monkeypatch):
         head.weight_loader(param, weight)
         assert torch.equal(param[:4], weight)
         assert torch.count_nonzero(param[4:]) == 0
+
+
+def test_ascend_inherited_constructor_and_overrides(monkeypatch, vocab_env):
+    base = _install_fake_upstream(monkeypatch)
+    middle = _install_fake_vllm_ascend(monkeypatch, base)
+    calls = []
+
+    class Head(middle):
+        def tie_weights(self, embedding):
+            return embedding
+
+        def weight_loader(self, param, loaded_weight):
+            calls.append(loaded_weight)
+
+    monkeypatch.setattr(
+        sys.modules["vllm_ascend.ops.vocab_parallel_embedding"], "AscendParallelLMHead", Head
+    )
+    monkeypatch.setattr(vllm_runtime, "_npu_available", lambda: True)
+    vllm_runtime._patch_qwen_lm_head_padding()
+    head = Head(REAL_VOCAB)
+    assert head.num_embeddings_padded == PADDED_VOCAB
+    head.weight_loader(types.SimpleNamespace(), 42)
+    assert calls == [42]
+    embedding = object()
+    assert head.tie_weights(embedding) is embedding
+    assert getattr(head, vllm_runtime._STRICT_LM_HEAD_TIED)

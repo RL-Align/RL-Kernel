@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import pathlib
 import threading
@@ -407,15 +408,15 @@ class LinearLogpWrapper:
                 raise ValueError(
                     f"temperature must be scalar or one value per row, got {value.numel()}"
                 )
-            positive = torch.all(value > 0)
+            positive = torch.all(torch.isfinite(value) & (value > 0))
             if positive.is_cuda:
-                torch._assert_async(positive, "temperature must be positive")
+                torch._assert_async(positive, "temperature must be positive and finite")
             elif not bool(positive):
-                raise ValueError("temperature must be positive")
+                raise ValueError("temperature must be positive and finite")
             return value
         scalar = float(temperature)
-        if scalar <= 0.0:
-            raise ValueError(f"temperature must be positive, got {scalar}")
+        if not math.isfinite(scalar) or scalar <= 0.0:
+            raise ValueError(f"temperature must be positive and finite, got {scalar}")
         return torch.full((rows,), scalar, device=device, dtype=torch.float32)
 
     @staticmethod
@@ -887,13 +888,17 @@ class LinearLogpWrapper:
             if return_lse:
                 raise RuntimeError("Ascend from_local_logits does not return LSE yet")
             scored = local_logits[:, :real]
-            temperature_tensor = self._temperature_tensor(
-                temperature,
-                rows=local_logits.size(0),
-                device=local_logits.device,
-            )
-            if temperature_tensor is not None:
-                scored = scored / temperature_tensor.unsqueeze(-1)
+            if isinstance(temperature, (int, float)) and temperature == 1.0:
+                # Preserve the FP32 promotion of division without reading a device tensor.
+                scored = scored.float()
+            else:
+                temperature_tensor = self._temperature_tensor(
+                    temperature,
+                    rows=local_logits.size(0),
+                    device=local_logits.device,
+                )
+                if temperature_tensor is not None:
+                    scored = scored / temperature_tensor.unsqueeze(-1)
             scored = scored.contiguous()
             result = self._resolve_ascend_logp()(scored, target_ids)
             kernel_backend = "rlkernel.ascend.fused_logp"
@@ -945,7 +950,14 @@ class LinearLogpWrapper:
             strict_entrypoint = "sm90_deterministic_logp_from_local_logits_tp"
             contract_version = "cuda-det-gemm-linear-logp-sm90-contract-v2"
         self._last_provenance = {
-            **self._mismatch_provenance(runtime_platform),
+            **self._mismatch_provenance(
+                runtime_platform,
+                projection_profile={
+                    torch.bfloat16: "bf16_reused_logits",
+                    torch.float16: "fp16_reused_logits",
+                    torch.float32: "fp32_reused_logits",
+                }[local_logits.dtype],
+            ),
             "target": target,
             "runtime_platform": runtime_platform,
             "triton_used": runtime_platform == "rocm",
@@ -1069,7 +1081,9 @@ class LinearLogpWrapper:
         return result
 
     @staticmethod
-    def _mismatch_provenance(runtime_platform: str | None = None) -> dict[str, Any]:
+    def _mismatch_provenance(
+        runtime_platform: str | None = None, *, projection_profile: str | None = None
+    ) -> dict[str, Any]:
         case_id = os.getenv("RL_KERNEL_LOGP_CASE", "P/P").strip().upper()
         case = operator_ablation_case("logp", case_id)
         cross_engine_mismatch = case.training is not case.rollout
@@ -1079,8 +1093,8 @@ class LinearLogpWrapper:
             "training_implementation": case.training.value,
             "rollout_implementation": case.rollout.value,
             "mismatch_axes": {
-                # PR230 L1-L3 axes. R/R closes all of them by sharing the
-                # padded TP LM-head and the rank-ordered LSE merge.
+                # These axes describe configured routes, not measured numerical parity.
+                # Projection rounding is recorded separately in the arithmetic contract.
                 "vocab_shard_ownership": cross_engine_mismatch,
                 "selected_token_identity": cross_engine_mismatch,
                 "vocab_lse_reduction": cross_engine_mismatch,
@@ -1088,6 +1102,7 @@ class LinearLogpWrapper:
             "arithmetic_contract": (
                 {
                     "batch_invariant": True,
+                    "projection_profile": projection_profile,
                     "vocab_reduction_axis": "local",
                     "output_dtype": "fp32",
                 }
@@ -1224,7 +1239,7 @@ class LinearLogpWrapper:
 
         actual_backend = self.backend_id
         self._last_provenance = {
-            **self._mismatch_provenance(runtime_platform),
+            **self._mismatch_provenance(runtime_platform, projection_profile="fp32_fused_linear"),
             "target": target,
             "runtime_platform": runtime_platform,
             "triton_used": runtime_platform == "rocm",
