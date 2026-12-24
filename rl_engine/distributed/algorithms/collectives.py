@@ -10,7 +10,7 @@ import threading
 from collections.abc import Iterable
 from contextlib import nullcontext
 from types import ModuleType, TracebackType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
@@ -1231,6 +1231,15 @@ def __getattr__(name: str) -> Any:
     if name in _HCCL_EXPORTS:
         return _resolve_hccl_attr(name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+if TYPE_CHECKING:
+    from rl_engine.distributed.transports.hccl import (
+        AscendDeterministicCollective,
+        CollectiveAccounting,
+        CollectiveCallRecord,
+        fixed_tree_reduce,
+    )
+
 
 __all__ = [
     "AscendDeterministicCollective",

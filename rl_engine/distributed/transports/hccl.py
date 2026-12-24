@@ -95,7 +95,7 @@ def _tensor_byte_span(tensor: torch.Tensor) -> tuple[int, int]:
         return base, base + int(tensor.numel()) * elem_size
     min_off = 0
     max_off = 0
-    for size, stride in zip(tensor.shape, tensor.stride()):
+    for size, stride in zip(tensor.shape, tensor.stride(), strict=True):
         if size > 1:
             delta = (size - 1) * stride * elem_size
             if delta < 0:
@@ -139,7 +139,7 @@ def _validate_writable_out_tensor(tensor: torch.Tensor, name: str = "out") -> No
             f"{name} is an inference-mode tensor and cannot be written outside inference mode"
         )
     if tensor.numel() > 0 and any(
-        st == 0 and sz > 1 for st, sz in zip(tensor.stride(), tensor.shape)
+        st == 0 and sz > 1 for st, sz in zip(tensor.stride(), tensor.shape, strict=True)
     ):
         raise ValueError(f"{name} cannot be a zero-stride expanded view")
 
