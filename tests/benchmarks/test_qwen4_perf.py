@@ -36,6 +36,7 @@ def run_pair():
                 enforce_eager=True,
                 graph_mode="NONE",
                 kv_cache_dtype="nvfp4",
+                kv_cache_dtype_skip_layers=[],
                 prefix_caching=True,
                 tp=2,
                 pp=1,
@@ -125,6 +126,25 @@ def test_unmatched_runs(field):
     native, rlk = run_pair()
     rlk["config"][field] = "different"
     with pytest.raises(ValueError, match="configuration"):
+        compare(native, rlk)
+
+
+def test_matching_runs_must_also_match_the_precision_profile():
+    native, rlk = run_pair()
+    for run in (native, rlk):
+        run["config"]["vllm"][0]["kv_cache_dtype"] = "auto"
+    with pytest.raises(ValueError, match="NVFP4"):
+        compare(native, rlk)
+
+    for run in (native, rlk):
+        run["config"]["vllm"][0].update(kv_cache_dtype="nvfp4", kv_cache_dtype_skip_layers=["3"])
+    with pytest.raises(ValueError, match="NVFP4"):
+        compare(native, rlk)
+
+    for run in (native, rlk):
+        run["config"]["vllm"][0]["kv_cache_dtype_skip_layers"] = ["0"]
+        run["actor_settings"]["freeze_ple_embeddings"] = False
+    with pytest.raises(ValueError, match="PLE"):
         compare(native, rlk)
 
 

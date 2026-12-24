@@ -49,6 +49,11 @@ rollout. B requires a working `rlkernel` actor and
 `RL_KERNEL_QWEN4_ROLLOUT=strict`. The current diagnostic profiles cannot
 supply B.
 
+To include QW4-54 refits, add `rl_engine.integrations.qwen4.verl_plugin`
+to the comma-separated `VERL_USE_EXTERNAL_MODULES` on **both** arms.
+Use DP=PP=1 and leave `RLK_QWEN4_CAPTURE_QSA` unset. The server keeps
+the weight and cache checks, including the cost of hashing each TP shard.
+
 Provide the shared inputs in `config.json` for each run.
 
 - `precision` from QW4-05 `PrecisionPair.to_dict()` for the starting snapshot
@@ -63,8 +68,10 @@ equivalent wiring before a B run can qualify.
 
 The collector adds GPU UUIDs in rank order, R3 and MTP flags, the NVML
 interval and each server's live vLLM settings. These include scheduling
-limits, chunked prefill, eager/graph mode, KV dtype, prefix caching and
-TP/PP/DP. Each run stores the actor's engine settings separately. Compare
+limits, chunked prefill, eager/graph mode, KV dtype and skipped layers,
+prefix caching and TP/PP/DP. The release profile requires NVFP4 KV on
+every QSA layer and frozen BF16 PLE on the actor. Each run stores the
+actor's engine settings separately. Compare
 parallelism, precision and offload across arms, keeping kernel choices
 visible since the two engines use different implementations.
 

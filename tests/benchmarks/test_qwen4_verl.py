@@ -45,6 +45,7 @@ def test_perf_server_collects_training_requests_only(monkeypatch, hooks):
     cfg.speculative_config = None
     cfg.aux_output_config.enable_return_routed_experts = True
     cfg.scheduler_config.max_num_seqs = 3
+    cfg.cache_config.kv_cache_dtype_skip_layers = ["3"]
     monkeypatch.delenv("RL_KERNEL_QWEN4_ROLLOUT", raising=False)
 
     async def generate():
@@ -52,7 +53,9 @@ def test_perf_server_collects_training_requests_only(monkeypatch, hooks):
         assert await server._generate_admitted({}, None, "sample", None, 0) is request
 
     asyncio.run(generate())
-    assert server.start_measurement("veomni")["max_num_seqs"] == 3
+    runtime = server.start_measurement("veomni")
+    assert runtime["max_num_seqs"] == 3
+    assert runtime["kv_cache_dtype_skip_layers"] == ["3"]
     asyncio.run(generate())
     (sample,), peak = server.finish_measurement()
     assert peak == 1

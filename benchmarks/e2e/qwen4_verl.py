@@ -4,6 +4,7 @@
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
+from importlib import import_module
 from pathlib import Path
 from threading import Event
 
@@ -19,8 +20,19 @@ from .qwen4_perf import _ACTOR_FIELDS, _workload, complete_step, measure_request
 
 _POLL_MS = 20
 
+# Both plugins register the same verl replica. Load QW4-54 first in either
+# import order so the measured server retains its refit and cache lifecycle.
+_SYNC_PLUGIN = "rl_engine.integrations.qwen4.verl_plugin"
+if _SYNC_PLUGIN in os.environ.get("VERL_USE_EXTERNAL_MODULES", "").split(","):
+    import_module(_SYNC_PLUGIN)
+    _Server = RolloutReplicaRegistry.get("vllm").server_type
+    if _Server.capture_qsa:
+        raise ValueError("QSA capture serializes requests and changes prefix reuse")
+else:
+    _Server = vLLMHttpServer
 
-class MeasuredServer(vLLMHttpServer):
+
+class MeasuredServer(_Server):
     _samples = None
 
     def start_measurement(self, engine):
@@ -43,6 +55,7 @@ class MeasuredServer(vLLMHttpServer):
             enforce_eager=cfg.model_config.enforce_eager,
             graph_mode=str(cfg.compilation_config.cudagraph_mode),
             kv_cache_dtype=cfg.cache_config.cache_dtype,
+            kv_cache_dtype_skip_layers=sorted(cfg.cache_config.kv_cache_dtype_skip_layers),
             prefix_caching=cfg.cache_config.enable_prefix_caching,
             tp=cfg.parallel_config.tensor_parallel_size,
             pp=cfg.parallel_config.pipeline_parallel_size,

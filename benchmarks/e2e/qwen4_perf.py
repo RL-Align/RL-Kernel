@@ -10,7 +10,9 @@ from pathlib import Path
 from statistics import median
 
 from rl_engine.contracts.profiles.precision.qwen4 import PrecisionPair
+from rl_engine.models.qwen4.spec import LAYER_TYPES
 
+_QSA_LAYERS = {str(i) for i, kind in enumerate(LAYER_TYPES) if kind == "full_attention"}
 _VLLM_FIELDS = {
     "max_num_seqs",
     "max_num_batched_tokens",
@@ -18,6 +20,7 @@ _VLLM_FIELDS = {
     "enforce_eager",
     "graph_mode",
     "kv_cache_dtype",
+    "kv_cache_dtype_skip_layers",
     "prefix_caching",
     "tp",
     "pp",
@@ -166,6 +169,18 @@ def compare(native, rlk, *, warmup=0, repeat_native=None):
             raise ValueError(f"missing or unmatched actor configuration: {key}")
     profile = PrecisionPair.from_dict(config["precision"])
     profile.check_gate(release=True)
+    if any(
+        server["kv_cache_dtype"] != "nvfp4"
+        or not _QSA_LAYERS.isdisjoint(server["kv_cache_dtype_skip_layers"])
+        for server in config["vllm"]
+    ):
+        raise ValueError("release profile requires NVFP4 KV on every QSA layer")
+    actor = actors["veomni"]
+    if (
+        actor["freeze_ple_embeddings"] != profile.train.ple_frozen
+        or actor["frozen_ple_dtype"] != profile.train.ple_storage_dtype
+    ):
+        raise ValueError("live PLE settings disagree with the precision profile")
     if profile.backend != "cuda" or config["r3"] is not True or config["mtp"] is not False:
         raise ValueError("expected CUDA R3 with MTP off")
     a, b = native["steps"], rlk["steps"]
