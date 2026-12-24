@@ -733,6 +733,7 @@ def _fsdp_rank(rank, folder):
     """One of two gloo ranks: run a step as released, then with the hook."""
     import yaml
     from accelerate import Accelerator, DistributedType, FullyShardedDataParallelPlugin
+    from accelerate.state import PartialState
 
     vendor = "packages/ltx-trainer/configs/accelerate/fsdp.yaml"
     config = yaml.safe_load((pathlib.Path(os.environ["LTX2_REF"]) / vendor).read_text())
@@ -749,9 +750,11 @@ def _fsdp_rank(rank, folder):
     os.environ["ACCELERATE_USE_FSDP"] = "true"
     plugin = FullyShardedDataParallelPlugin()
     plugin.set_mixed_precision(config["mixed_precision"])
-    state, accelerator.native_amp = accelerator.state, False
-    state.fsdp_plugin, state.distributed_type = plugin, DistributedType.FSDP
-    state.device = torch.device("cpu")
+    state, cpu = accelerator.state, torch.device("cpu")
+    state.fsdp_plugin, state.distributed_type, state.device = plugin, DistributedType.FSDP, cpu
+    # The shared state too, so that the DiT runs inside autocast, as in the vendor's launch.
+    PartialState._shared_state.update(distributed_type=DistributedType.FSDP, device=cpu)
+    assert accelerator.native_amp
 
     batch = functools.partial(_batch, seed=5 + rank)
     draws = _draws(batch(), seed=50 + rank)

@@ -6,7 +6,8 @@
 The hooks run the unmodified ``FlexibleStrategy`` and ``LtxvTrainer`` of ``ltx-trainer`` from
 Lightricks/LTX-2 at c3a7efb18256cba2d76cc32f5b47811d7c9ad642. They use private names of that
 commit, and the caller must check the commit. Each hook replaces one method of one instance and
-restores it when its block ends.
+restores it when its block ends. ``inject_draws`` also swaps the strategy's timestep sampler while
+the inputs of a step are built.
 
 A run that passes does not show that
 
@@ -62,7 +63,8 @@ class _SuppliedDraws(TorchFunctionMode):
     """Stands in for the timestep sampler, and for ``torch.randn_like`` while it is entered."""
 
     # A function mode belongs to one thread. A patched ``torch.randn_like`` would also hand the
-    # noise to other threads and to forked data loader workers.
+    # noise to other threads. A process that is forked while the mode is entered inherits it; the
+    # pinned data loader does not fork then.
 
     def __init__(self, sigma: torch.Tensor, noise: Sequence[tuple[Any, torch.Tensor]]) -> None:
         super().__init__()
@@ -141,15 +143,20 @@ def inject_draws(
 ) -> Iterator[list[tuple[TensorRecord, ...]]]:
     """Run the steps of this block on the sigma and noise that ``source(batch)`` returns.
 
-    Yields a list that gets one tuple of records per step: the sigma, then the noise of each
-    generated stream, as supplied. It grows when the inputs are built, so a step whose forward
-    fails is in it, and a step that was rejected is not. The block must inject at least one step; a
-    caller that catches errors must compare the number of records with its steps.
+    Yields a list that gets one tuple of records per step, or per micro-step with gradient
+    accumulation: the sigma, then the noise of each generated stream, as supplied. It grows when the
+    inputs are built, so a step whose forward fails is in it, and a step that was rejected is not.
+    The block must inject at least one step; a caller that catches errors must compare the number of
+    records with its steps.
 
     ``source`` must leave the global RNG as it was, and must look the draws up by ``batch["idx"]``
-    instead of counting calls: the global RNG does not advance here, so the sample order can leave
-    the release's. A replay needs a fresh batch, because the trainer overwrites
-    ``batch["conditions"]``. Conditions that draw, such as ``first_frame``, are rejected.
+    instead of counting calls: building the inputs does not advance the global RNG here, so the
+    sample order can leave the release's. Conditions that draw, such as ``first_frame``, are
+    rejected.
+
+    A replay needs a new batch with its own ``conditions`` dict, because the trainer overwrites the
+    entries of ``batch["conditions"]``. A shallow copy gives another loss without an error. A
+    rejected call needs a new batch too, because the connectors run before the inputs are built.
     """
     release: Any = getattr(strategy, "_prepare_training_inputs", None)
     _require(hasattr(strategy, "_timestep_sampler"), "the strategy has no _timestep_sampler")
@@ -194,8 +201,8 @@ def keep_connectors_unprepared(trainer: Any) -> Iterator[None]:
     """Keep the frozen text connectors out of ``accelerator.prepare`` under FSDP.
 
     The release shards them, but calls ``create_embeddings`` and not ``forward``, so FSDP never
-    gathers the shards and the step fails. Without FSDP nothing changes. The block must contain the
-    preparation of the models, which ``trainer.train()`` does.
+    gathers the shards. With more than one rank the step then fails. Without FSDP nothing changes.
+    The block must contain the preparation of the models, which ``trainer.train()`` does.
     """
     release: Any = getattr(trainer, "_prepare_tuple", None)
     reached = False
