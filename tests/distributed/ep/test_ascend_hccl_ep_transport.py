@@ -1700,17 +1700,28 @@ def _worker_non_overlapping_concurrent(rank: int, port: int) -> None:
             def _signal_first(
                 gathered: list[object],
                 msg: object,
+                *,
+                _orig_gather: object = orig_gather,
+                _first_meta: threading.Event = first_meta,
                 **kwargs: object,
             ) -> None:
-                orig_gather(gathered, msg, **kwargs)
-                if isinstance(msg, tuple) and len(msg) != 3 and not first_meta.is_set():
-                    first_meta.set()
+                _orig_gather(gathered, msg, **kwargs)  # type: ignore[operator]
+                if isinstance(msg, tuple) and len(msg) != 3 and not _first_meta.is_set():
+                    _first_meta.set()
 
-            def _run_a() -> EPTransferHandle:
-                return t.exchange_async(x, c, c, mode=mode, recv_buf=b1, tag="A")
+            def _run_a(
+                _t: HCCLEPTransport = t,
+                _mode: EPTransportMode = mode,
+                _b1: torch.Tensor = b1,
+            ) -> EPTransferHandle:
+                return _t.exchange_async(x, c, c, mode=_mode, recv_buf=_b1, tag="A")
 
-            def _run_b() -> EPTransferHandle:
-                return t.exchange_async(x + 100.0, c, c, mode=mode, recv_buf=b2, tag="B")
+            def _run_b(
+                _t: HCCLEPTransport = t,
+                _mode: EPTransportMode = mode,
+                _b2: torch.Tensor = b2,
+            ) -> EPTransferHandle:
+                return _t.exchange_async(x + 100.0, c, c, mode=_mode, recv_buf=_b2, tag="B")
 
             with (
                 patch.object(dist, "all_gather_object", _signal_first),
@@ -1868,11 +1879,12 @@ def _worker_handshake_exception_rollback(rank: int, port: int) -> None:
             def _exception(
                 *args: object,
                 _stage: int = stage,
+                _orig_gather: object = orig_gather,
                 **kwargs: object,
             ) -> None:
                 nonlocal counter
                 counter += 1
-                orig_gather(*args, **kwargs)
+                _orig_gather(*args, **kwargs)  # type: ignore[operator]
                 if counter == _stage:
                     raise RuntimeError(f"injected handshake failure stage {_stage}")
 
@@ -1960,16 +1972,20 @@ def _worker_ordered_pause_both_modes(rank: int, port: int) -> None:
             def _pause(
                 gathered: list[object],
                 msg: object,
+                *,
+                _orig_gather: object = orig_gather,
+                _pause_ranks: tuple[int, ...] = pause_ranks,
+                _evt: threading.Event = evt,
                 **kwargs: object,
             ) -> None:
-                orig_gather(gathered, msg, **kwargs)
+                _orig_gather(gathered, msg, **kwargs)  # type: ignore[operator]
                 if (
                     isinstance(msg, tuple)
                     and len(msg) == 3
                     and threading.current_thread() is not threading.main_thread()
-                    and rank in pause_ranks
+                    and rank in _pause_ranks
                 ):
-                    evt.set()
+                    _evt.set()
                     hold = threading.Event()
                     timer = threading.Timer(0.25, hold.set)
                     timer.start()
@@ -1978,9 +1994,13 @@ def _worker_ordered_pause_both_modes(rank: int, port: int) -> None:
                     finally:
                         timer.cancel()
 
-            def _launch_a() -> EPTransferHandle:
-                return t.exchange_async(
-                    x, c, c, mode=mode, recv_buf=b1, tag="A"
+            def _launch_a(
+                _t: HCCLEPTransport = t,
+                _mode: EPTransportMode = mode,
+                _b1: torch.Tensor = b1,
+            ) -> EPTransferHandle:
+                return _t.exchange_async(
+                    x, c, c, mode=_mode, recv_buf=_b1, tag="A"
                 )
 
             with (
@@ -2047,16 +2067,20 @@ def _worker_mixed_entrypoint_ordering(rank: int, port: int) -> None:
             def _pause(
                 gathered: list[object],
                 msg: object,
+                *,
+                _orig_gather: object = orig_gather,
+                _pause_ranks: tuple[int, ...] = pause_ranks,
+                _evt: threading.Event = evt,
                 **kwargs: object,
             ) -> None:
-                orig_gather(gathered, msg, **kwargs)
+                _orig_gather(gathered, msg, **kwargs)  # type: ignore[operator]
                 if (
                     isinstance(msg, tuple)
                     and len(msg) == 3
                     and threading.current_thread() is not threading.main_thread()
-                    and rank in pause_ranks
+                    and rank in _pause_ranks
                 ):
-                    evt.set()
+                    _evt.set()
                     hold = threading.Event()
                     timer = threading.Timer(0.2, hold.set)
                     timer.start()
@@ -2065,8 +2089,11 @@ def _worker_mixed_entrypoint_ordering(rank: int, port: int) -> None:
                     finally:
                         timer.cancel()
 
-            def _launch_a() -> EPTransferHandle:
-                return t.exchange_async(x, c, c, mode=mode, tag="A")
+            def _launch_a(
+                _t: HCCLEPTransport = t,
+                _mode: EPTransportMode = mode,
+            ) -> EPTransferHandle:
+                return _t.exchange_async(x, c, c, mode=_mode, tag="A")
 
             with (
                 patch.object(dist, "all_gather_object", _pause),
