@@ -118,6 +118,7 @@ _DIGEST_DOMAIN = b"rlk.tensor.v1\x00"
 _ZERO_DIGEST = "0" * 64
 _HEX_DIGITS = frozenset("0123456789abcdef")
 _MAX_LISTED = 6
+_SAMPLER_SETTINGS = ("video_cfg_rescale", "eta")
 
 
 class EvidenceError(ValueError):
@@ -587,14 +588,14 @@ class AdapterProvenance:
 
 @dataclass(frozen=True)
 class StreamGuidance:
-    """Whether classifier-free guidance is active for each stream at one update."""
+    """Classifier-free guidance scale of each stream at one update, 1.0 where it is off."""
 
-    video: bool
-    audio: bool
+    video: float
+    audio: float
 
     def __post_init__(self) -> None:
-        _require_bool(self.video, "video")
-        _require_bool(self.audio, "audio")
+        for stream in STREAMS:
+            object.__setattr__(self, stream, _require_finite_float(getattr(self, stream), stream))
 
     def to_dict(self) -> dict[str, Any]:
         return {"video": self.video, "audio": self.audio}
@@ -607,12 +608,14 @@ class StreamGuidance:
 
 @dataclass(frozen=True)
 class Schedule:
-    """Both sigma tables and the guidance decision of every sampler update."""
+    """Both sigma tables, the guidance scales of every update, the video rescale and ``eta``."""
 
     num_steps: int
     video_sigmas: tuple[float, ...]
     audio_sigmas: tuple[float, ...]
     guidance: tuple[StreamGuidance, ...]
+    video_cfg_rescale: float
+    eta: float
 
     def __post_init__(self) -> None:
         _require_int(self.num_steps, "num_steps", minimum=1)
@@ -635,6 +638,8 @@ class Schedule:
             and all(isinstance(g, StreamGuidance) for g in self.guidance),
             f"guidance must hold {self.num_steps} StreamGuidance entries",
         )
+        for name in _SAMPLER_SETTINGS:
+            object.__setattr__(self, name, _require_finite_float(getattr(self, name), name))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -642,11 +647,13 @@ class Schedule:
             "video_sigmas": list(self.video_sigmas),
             "audio_sigmas": list(self.audio_sigmas),
             "guidance": [g.to_dict() for g in self.guidance],
+            "video_cfg_rescale": self.video_cfg_rescale,
+            "eta": self.eta,
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any], *, context: str = "schedule") -> "Schedule":
-        fields = ("num_steps", "video_sigmas", "audio_sigmas", "guidance")
+        fields = ("num_steps", "video_sigmas", "audio_sigmas", "guidance", *_SAMPLER_SETTINGS)
         _check_fields(data, fields=fields, context=context)
         guidance = _require_list(data["guidance"], f"{context}.guidance")
         return _build(
@@ -659,6 +666,8 @@ class Schedule:
                 StreamGuidance.from_dict(entry, context=f"{context}.guidance[{i}]")
                 for i, entry in enumerate(guidance)
             ),
+            video_cfg_rescale=data["video_cfg_rescale"],
+            eta=data["eta"],
         )
 
 
@@ -772,7 +781,18 @@ class EvidenceManifest:
             )
             _require(self.fps is not None, "fps is missing")
             _require_nonempty_str(self.prompt_id, "prompt_id")
-            _require(isinstance(self.schedule, Schedule), "schedule must be a Schedule")
+            if not isinstance(self.schedule, Schedule):
+                raise EvidenceError("schedule must be a Schedule")
+            if any(scales != StreamGuidance(1.0, 1.0) for scales in self.schedule.guidance):
+                # Upstream encodes both texts alike and expands the null text to the prompt's shape.
+                for name in (TEXT_FEATURES_INPUT, TEXT_MASK_INPUT):
+                    _require(f"null_{name}" in self.inputs, f"inputs.null_{name} is missing")
+                    null, text = self.inputs[f"null_{name}"], self.inputs[name]
+                    _require(
+                        (null.dtype, null.shape) == (text.dtype, text.shape),
+                        f"inputs.null_{name}: {null.dtype} {list(null.shape)} != "
+                        f"{name} {text.dtype} {list(text.shape)}",
+                    )
         else:
             _require(self.schedule is None, "operator-scope evidence carries no sampler schedule")
             if self.prompt_id is not None:
@@ -954,16 +974,17 @@ class StreamPair:
 
 @dataclass(frozen=True)
 class StepGuidance:
-    """Guidance flags of one update and whether the null denoiser call ran."""
+    """Guidance scales of one update and whether the null denoiser call ran."""
 
-    video_active: bool
-    audio_active: bool
+    video: float
+    audio: float
     null_call_executed: bool
 
     def __post_init__(self) -> None:
-        for name in ("video_active", "audio_active", "null_call_executed"):
-            _require_bool(getattr(self, name), name)
-        active = self.video_active or self.audio_active
+        for stream in STREAMS:
+            object.__setattr__(self, stream, _require_finite_float(getattr(self, stream), stream))
+        _require_bool(self.null_call_executed, "null_call_executed")
+        active = self.video != 1 or self.audio != 1
         _require(
             self.null_call_executed == active,
             f"null_call_executed is {self.null_call_executed} but guidance active={active}",
@@ -971,14 +992,14 @@ class StepGuidance:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "video_active": self.video_active,
-            "audio_active": self.audio_active,
+            "video": self.video,
+            "audio": self.audio,
             "null_call_executed": self.null_call_executed,
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any], *, context: str) -> "StepGuidance":
-        fields = ("video_active", "audio_active", "null_call_executed")
+        fields = ("video", "audio", "null_call_executed")
         _check_fields(data, fields=fields, context=context)
         return _build(cls, context, **{name: data[name] for name in fields})
 
@@ -1296,9 +1317,9 @@ class StepLedger:
                 )
             for stream in STREAMS:
                 _require(
-                    getattr(record.guidance, f"{stream}_active")
+                    getattr(record.guidance, stream)
                     == getattr(schedule.guidance[record.step], stream),
-                    f"{path}.guidance.{stream}_active: does not match the manifest",
+                    f"{path}.guidance.{stream}: does not match the manifest",
                 )
 
     @classmethod
