@@ -183,6 +183,49 @@ def _add_checkout(checkout: Path) -> None:
         sys.path.insert(0, checkout_str)
 
 
+def _install_pinned_fa3_compat() -> None:
+    """Adapt MagiAttention's FA3 extension calls to the pinned FA3 b613 API.
+
+    MagiAttention's pinned ``fa3_interface_with_sink`` passes separate
+    ``window_size_left``/``window_size_right`` arguments, while the pinned
+    flash-attention hopper interface (b613) takes a single ``window_size``
+    tuple.  The underlying kernels and sink correction are unchanged; this
+    wrapper only translates the API shape and is a no-op on builds whose
+    interface already accepts the split arguments.
+    """
+    import functools
+    import inspect
+
+    import flash_attn_interface as fa
+
+    fwd = getattr(fa, "_flash_attn_forward", None)
+    bwd = getattr(fa, "_flash_attn_backward", None)
+    if fwd is None or bwd is None:
+        return
+
+    if "window_size_left" not in inspect.signature(fwd).parameters:
+
+        @functools.wraps(fwd)
+        def compat_fwd(*args: Any, **kwargs: Any) -> Any:
+            if "window_size_left" in kwargs or "window_size_right" in kwargs:
+                left = kwargs.pop("window_size_left", -1)
+                right = kwargs.pop("window_size_right", -1)
+                kwargs.setdefault("window_size", (left, right))
+            return fwd(*args, **kwargs)
+
+        fa._flash_attn_forward = compat_fwd
+
+    if "window_size_left" not in inspect.signature(bwd).parameters:
+
+        @functools.wraps(bwd)
+        def compat_bwd(*args: Any, **kwargs: Any) -> Any:
+            if len(args) >= 22:
+                args = args[:17] + ((args[17], args[18]),) + args[19:]
+            return bwd(*args, **kwargs)
+
+        fa._flash_attn_backward = compat_bwd
+
+
 def _init_distributed(device: torch.device) -> None:
     import torch.distributed as dist
 
@@ -1940,6 +1983,11 @@ def _collect_runtime(device: torch.device) -> dict[str, Any]:
         "versions": versions,
         "tf32": tf32,
         "kernels": {
+            "pinned_fa3_api_adapter": (
+                "MagiAttention pinned extension window_size_left/right calls are "
+                "translated to pinned flash-attn b613 window_size=(left, right) "
+                "shape; FA3 kernel math and sink correction are unchanged"
+            ),
             "released_attention_forward": (
                 "official magi2_fa3_with_sink_cp -> _flash_attn_with_sink_impl "
                 "(FA3 varlen with sink, BF16)"
@@ -1980,6 +2028,8 @@ def run(args: argparse.Namespace) -> None:
         return
 
     _add_checkout(checkout)
+    if args.stage in ("all",):
+        _install_pinned_fa3_compat()
     device = torch.device(
         args.device if args.device else ("cuda:0" if torch.cuda.is_available() else "cpu")
     )
