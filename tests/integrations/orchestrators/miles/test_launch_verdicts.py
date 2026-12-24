@@ -354,3 +354,14 @@ def test_report_subcommand_reads_train_rc(tmp_path, capsys):
     (run / "run.json").write_text(json.dumps({**rj, "train_rc": -9}))
     assert launch.main(["report", "--out", str(run)]) == 1
     assert "train.py exited -9" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("drop", ["steps", "stage"])
+def test_missing_launch_record_fields_fail(tmp_path, drop):
+    """FIX_REVIEW m-5: without run.json steps/variant the verdict cannot PASS."""
+    run = make_run(tmp_path)
+    rj = json.loads((run / "run.json").read_text())
+    rj.pop(drop)
+    (run / "run.json").write_text(json.dumps(rj))
+    v = launch.report_run(run)
+    assert v["status"] == "FAIL" and any("run.json" in p for p in v["problems"]), v["problems"]

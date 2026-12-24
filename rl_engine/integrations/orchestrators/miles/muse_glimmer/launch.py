@@ -623,6 +623,11 @@ def report_run(out: Path, *, expect_flip: str | None = None, train_rc: int | Non
     layers = (run_json.get("stage") or {}).get("layers")
     variant = (run_json.get("stage") or {}).get("variant")
     if not native:
+        # FIX_REVIEW m-5: the step count and the variant come from the launch record, never from the evidence
+        if not run_json.get("steps"):
+            problems.append("no run.json step count (the step-count check cannot run)")
+        if variant is None:
+            problems.append("no run.json stage variant (the marker-variant check cannot run)")
         if not gate:
             problems.append("no gate records (the custom-TIS gate never ran)")
         if sorted(steps) != list(range(want_steps)):
