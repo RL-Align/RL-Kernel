@@ -82,7 +82,9 @@ def seg8_linear_forward(
     subtree root for the fixed-tree collective). ``schedule`` is ``"auto"`` or an explicit
     ``per_cta`` in (1, 2, 4, 8); ``cluster_n`` (``None`` = kernel default, 1 or 2) is the number
     of N-adjacent CTAs that share the A tile by TMA multicast; ``max_ctas`` (``None`` = kernel
-    default, 0 = one CTA per work item) caps a persistent grid. None of them changes the result.
+    default: a persistent grid of one CTA per SM for 2-CTA-cluster launches of at most
+    ``PERSISTENT_MAX_KTILES`` k-tiles per work item with more CTAs than SMs, else one CTA per work
+    item; 0 = one CTA per work item) caps a persistent grid. None of them changes the result.
     """
 
     _require(a, w)

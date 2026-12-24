@@ -1241,7 +1241,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("seg8_gemm_sm90", &seg8_gemm_sm90,
           "seg8_fp32_sm90.v1: a[M,K] @ w[N,K]^T over fixed K segments, FP32 canonical tree",
           py::arg("a"), py::arg("w"), py::arg("segments"), py::arg("per_cta"),
-          py::arg("out_fp32"), py::arg("cluster_n") = 0, py::arg("max_ctas") = 0);
+          py::arg("out_fp32"), py::arg("cluster_n") = 0, py::arg("max_ctas") = -1);
     m.def("seg8_gemm_probe_sm90", &seg8_gemm_probe_sm90,
           "seg8_fp32_sm90.v1 probe: FP32 segment partials [segments, M, N] (simulated reference)",
           py::arg("a"), py::arg("w"), py::arg("segments"));

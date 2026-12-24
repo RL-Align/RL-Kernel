@@ -36,12 +36,22 @@ ACCUMULATION_DTYPE = "float32"
 OUTPUT_ROUNDING = "bf16_rne_once"
 
 # Fixed tile configuration for every M, and the schedule knobs (none of them changes bytes):
-# pipeline depth per subtree size, grouped rasterization, the 2-CTA cluster along N that shares
-# the A tile by TMA multicast, and the persistent grid cap.
+# pipeline depth per epilogue and subtree size, grouped rasterization, the 2-CTA cluster along N
+# that shares the A tile by TMA multicast, and the persistent grid cap.
 TILE_M = 128
 TILE_N = 128
 TILE_K = 64
-STAGES = {8: 5, 4: 7, 2: 7, 1: 7}
+# 32 KB TMA stages per subtree size. Single-subtree launches store the root with TMA from a shared
+# staging tile (BF16 32 KB, FP32 64 KB; 8-segment subtrees stage in their 64 KB fold buffer);
+# launches with several subtrees write FP32 roots from registers for the tree-combine kernel.
+STAGES = {
+    "tma_store_bf16": {8: 5, 4: 6, 2: 6, 1: 6},
+    "tma_store_fp32": {8: 5, 4: 5, 2: 5, 1: 5},
+    "register_fp32": {8: 5, 4: 7, 2: 7, 1: 7},
+}
+# Default grid: persistent (one CTA per SM) for 2-CTA-cluster launches with at most this many
+# k-tiles per work item and more CTAs than SMs; one CTA per work item otherwise.
+PERSISTENT_MAX_KTILES = 104
 GROUP_M = 16
 CLUSTER_N = (1, 2)
 SUBTREE_SIZES = (1, 2, 4, 8)
@@ -81,6 +91,7 @@ __all__ = [
     "INSTRUCTION",
     "INSTRUCTION_K",
     "OUTPUT_ROUNDING",
+    "PERSISTENT_MAX_KTILES",
     "SEGMENTS",
     "SEGMENT_MULTIPLE",
     "STAGES",

@@ -40,6 +40,8 @@ using seg8::bf16;
 // sub-tile. Fused epilogues (activation, norm, RoPE) replace StoreEpilogue.
 // ---------------------------------------------------------------------------------------------
 template <bool OUT_F32> struct StoreEpilogue {
+  static constexpr bool kStaged = false;  // stores from registers, no staging tile
+  static constexpr int kOutBytes = 0;
   void *out;   // [Z, M, N] row-major; Z = subtree count of the launch
   int64_t z_stride;
 
@@ -69,21 +71,79 @@ template <bool OUT_F32> struct StoreEpilogue {
 };
 
 // ---------------------------------------------------------------------------------------------
+// TMA-store epilogue (single-subtree launches, z == 1). Each consumer warpgroup writes its 64 x 128
+// root into a 1024-byte aligned staging tile in the TMA SWIZZLE_128B layout (BF16: two 64 x 64
+// boxes, rounded with __floats2bfloat162_rn as in StoreEpilogue; FP32: four 64 x 32 boxes), one
+// elected thread stores the boxes with cp.async.bulk.tensor, and the next work item's mainloop
+// runs while the store drains. TMA clips rows >= M and columns >= N. Box row r keeps its 16-byte
+// chunk c at c ^ (r % 8); a thread's rows are 16 w + 8 h + lane / 4, so r % 8 = lane / 4 and the
+// eight rows of one store instruction hit eight different chunks (no bank conflicts).
+// ---------------------------------------------------------------------------------------------
+template <bool OUT_F32> struct TmaStoreEpilogue {
+  static constexpr bool kStaged = true;
+  static constexpr int kOutBytes = OUT_F32 ? 4 : 2;
+  static constexpr int kBoxCols = 128 / kOutBytes;  // 128-byte box rows: 64 BF16 / 32 FP32
+  static constexpr int kBoxes = seg8::kBN / kBoxCols;
+  static constexpr int kBoxBytes = 64 * 128;         // 64 rows x 128 B
+  CUtensorMap tm_out;  // [M, N] row-major, box {kBoxCols, 64}, SWIZZLE_128B
+
+  // Thread (warp w of the warpgroup, lane l) writes its 64 root values; `row` = 16 w + l / 4.
+  __device__ __forceinline__ void stage(const float (&v)[64], uint32_t tile, int row,
+                                        int lane) const {
+    const uint32_t sw = static_cast<uint32_t>(lane / 4);
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const uint32_t r = static_cast<uint32_t>(row + 8 * h);
+        const float x = v[4 * j + 2 * h], y = v[4 * j + 2 * h + 1];
+        if constexpr (OUT_F32) {
+          // column 8 j + 2 (l % 4): box j / 4, byte 32 (j % 4) + 8 (l % 4)
+          const uint32_t chunk = (static_cast<uint32_t>(2 * (j % 4) + (lane % 4) / 2)) ^ sw;
+          seg8::st_shared_v2_f32(tile + (j / 4) * kBoxBytes + r * 128 + chunk * 16 + 8 * (lane % 2),
+                                 x, y);
+        } else {
+          // column 8 j + 2 (l % 4): box j / 8, byte 16 (j % 8) + 4 (l % 4)
+          const uint32_t chunk = static_cast<uint32_t>(j % 8) ^ sw;
+          __nv_bfloat162 p = __floats2bfloat162_rn(x, y);
+          seg8::st_shared_b32(tile + (j / 8) * kBoxBytes + r * 128 + chunk * 16 + 4 * (lane % 4),
+                              *reinterpret_cast<uint32_t *>(&p));
+        }
+      }
+    }
+  }
+  // Elected thread: store the warpgroup's boxes (rows [m0, m0 + 64), columns [n0, n0 + 128)).
+  __device__ __forceinline__ void issue(uint32_t tile, int m0, int n0, int M, int N) const {
+    if (m0 < M) {
+#pragma unroll
+      for (int b = 0; b < kBoxes; ++b) {
+        const int x = n0 + b * kBoxCols;
+        if (x < N) seg8::tma_store_2d(&tm_out, tile + b * kBoxBytes, x, m0);
+      }
+    }
+    seg8::bulk_commit_group();
+  }
+};
+
+// ---------------------------------------------------------------------------------------------
 // Production kernel: grid.x = output tiles (grouped rasterization), grid.y = subtrees of CNT
 // segments. Warpgroup 0 issues TMA; warpgroups 1 and 2 run the WGMMA k-loop on rows [0, 64)
 // and [64, 128) of the tile. With CN = 2 the two CTAs of a cluster own N-adjacent tiles of the
 // same M rows; each loads one 64-row half of the shared A tile and multicasts it to both, which
 // cuts the L2 -> SM traffic per k-tile from 32 KB to 24 KB. Data placement only: every CTA still
 // sees exactly the same operand tiles in shared memory.
+// Shared memory: kStages x (A, B) stages | spill (CNT == 8, 64 KB; also the output staging tile)
+// or staging tile (TMA-store epilogue, CNT <= 4) | mbarriers.
 // ---------------------------------------------------------------------------------------------
 template <int CNT, int CN, class Epi>
 __global__ void __launch_bounds__(seg8::kThreads, 1)
     seg8_gemm_sm90_kernel(const __grid_constant__ CUtensorMap tm_a,
-                          const __grid_constant__ CUtensorMap tm_b, Epi epi, int M, int N,
-                          int seg_len, int m_tiles, int n_groups, int z_count) {
+                          const __grid_constant__ CUtensorMap tm_b, const __grid_constant__ Epi epi,
+                          int M, int N, int seg_len, int m_tiles, int n_groups, int z_count) {
   using namespace seg8;
   static_assert(CN == 1 || CN == 2, "cluster size along N must be 1 or 2");
-  constexpr int kStages = stages_for(CNT);
+  constexpr int kStages = stages_for(CNT, Epi::kOutBytes);
+  constexpr int kStagingBytes = staging_bytes(CNT, Epi::kOutBytes);
   extern __shared__ __align__(1024) uint8_t smem_raw[];
   const uint32_t raw = smem_u32(smem_raw);
   const uint32_t base = (raw + 1023u) & ~1023u;
@@ -91,7 +151,13 @@ __global__ void __launch_bounds__(seg8::kThreads, 1)
   const uint32_t sa0 = base;
   const uint32_t sb0 = base + kStages * kTileBytesA;
   float *spill = reinterpret_cast<float *>(smem + kStages * kStageBytes);
-  const uint32_t bar0 = base + kStages * kStageBytes + (CNT == 8 ? kSpillBytes : 0);
+  // Staging tile of consumer warpgroup cw: stage_tile0 + cw * kStagingWG (1024-byte aligned).
+  // CNT == 8 stages in the warpgroup's own 32 KB half of the spill buffer.
+  const uint32_t stage_tile0 = base + kStages * kStageBytes;
+  constexpr uint32_t kStagingWG =
+      CNT == 8 ? kSpillBytes / 2 : static_cast<uint32_t>(kStagingBytes / 2);
+  const uint32_t bar0 =
+      base + kStages * kStageBytes + (CNT == 8 ? kSpillBytes : 0) + kStagingBytes;
   auto full_bar = [&](int s) { return bar0 + 8u * s; };
   auto empty_bar = [&](int s) { return bar0 + 8u * (kStages + s); };
 
@@ -167,7 +233,14 @@ __global__ void __launch_bounds__(seg8::kThreads, 1)
 
   setmaxnreg_inc<232>();
   const int cw = wg - 1;               // consumer warpgroup: tile rows [64 cw, 64 cw + 64)
-  const int ct = threadIdx.x - 128;    // consumer thread 0..255
+  const int wt = threadIdx.x % 128;    // thread of the consumer warpgroup
+  const bool elected = wt == 0;        // issues and waits for the warpgroup's TMA stores
+  // This thread's spill column (stride 128 floats) in its warpgroup's 32 KB half of the buffer.
+  float *const my_spill = spill + cw * (kSpillBytes / 8) + wt;
+  const uint32_t my_stage = stage_tile0 + static_cast<uint32_t>(cw) * kStagingWG;
+  if constexpr (Epi::kStaged) {
+    if (elected) prefetch_tmap(&epi.tm_out);
+  }
   float acc[64], s0[64], s1[64];
 #pragma unroll
   for (int i = 0; i < 64; ++i) { acc[i] = 0.f; s0[i] = 0.f; s1[i] = 0.f; }
@@ -210,10 +283,32 @@ __global__ void __launch_bounds__(seg8::kThreads, 1)
       wgmma_wait<0>();
       fence_regs(acc);
       release(prev);
-      tree_fold<CNT>(seg, acc, s0, s1, spill + ct);
+      if constexpr (Epi::kStaged && CNT == 8) {
+        // The seg-5 spill writes overwrite the staging tile: the previous item's TMA store must
+        // have read it.
+        if (seg == 5) {
+          if (elected) bulk_wait_group_read<0>();
+          named_bar_sync(1 + cw, 128);
+        }
+      }
+      tree_fold<CNT, 128>(seg, acc, s0, s1, my_spill);
       fence_regs(acc);
     }
-    epi(s0, wk.z, wk.m0 + cw * 64 + (warp % 4) * 16, wk.n0, lane, M, N);
+    if constexpr (Epi::kStaged) {
+      // Staging tile free: the previous TMA store has read it (CNT <= 4), and every thread of the
+      // warpgroup has done its seg-7 spill read (CNT == 8).
+      if (elected) bulk_wait_group_read<0>();
+      named_bar_sync(1 + cw, 128);
+      epi.stage(s0, my_stage, (warp % 4) * 16 + lane / 4, lane);
+      fence_proxy_async_smem();
+      named_bar_sync(1 + cw, 128);
+      if (elected) epi.issue(my_stage, wk.m0 + cw * 64, wk.n0, M, N);
+    } else {
+      epi(s0, wk.z, wk.m0 + cw * 64 + (warp % 4) * 16, wk.n0, lane, M, N);
+    }
+  }
+  if constexpr (Epi::kStaged) {
+    if (elected) bulk_wait_group<0>();  // shared memory stays valid until the stores completed
   }
 }
 
@@ -329,15 +424,34 @@ CUtensorMap make_tmap_sw128(const void *ptr, uint64_t rows, uint64_t cols, uint3
   return m;
 }
 
-template <int CNT, int CN, bool OUT_F32>
-void launch_main(const CUtensorMap &ta, const CUtensorMap &tb, void *out, int64_t z_stride,
-                 int M, int N, int seg_len, int z_count, int max_ctas, cudaStream_t stream) {
+// TMA-store map of the [rows, cols] row-major output: 64-row boxes of 128 bytes, SWIZZLE_128B
+// (the staging layout of TmaStoreEpilogue).
+CUtensorMap make_tmap_out(void *ptr, uint64_t rows, uint64_t cols, bool f32) {
+  CUtensorMap m;
+  const uint64_t esz = f32 ? 4 : 2;
+  cuuint64_t dims[2] = {cols, rows};
+  cuuint64_t strides[1] = {cols * esz};
+  cuuint32_t box[2] = {static_cast<cuuint32_t>(128 / esz), 64};
+  cuuint32_t estr[2] = {1, 1};
+  const CUresult r = cuTensorMapEncodeTiled(
+      &m, f32 ? CU_TENSOR_MAP_DATA_TYPE_FLOAT32 : CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, ptr, dims,
+      strides, box, estr, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
+      CU_TENSOR_MAP_L2_PROMOTION_NONE, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+  TORCH_CHECK(r == CUDA_SUCCESS, "seg8_gemm_sm90: cuTensorMapEncodeTiled (out) failed (", int(r),
+              ")");
+  return m;
+}
+
+template <int CNT, int CN, class Epi>
+void launch_main(const CUtensorMap &ta, const CUtensorMap &tb, const Epi &epi, int M, int N,
+                 int seg_len, int z_count, int max_ctas, cudaStream_t stream) {
   using namespace seg8;
   const int m_tiles = (M + kBM - 1) / kBM, n_tiles = (N + kBN - 1) / kBN;
   const int n_groups = (n_tiles + CN - 1) / CN;
-  constexpr int kStages = stages_for(CNT);
-  const int smem = kStages * kStageBytes + (CNT == 8 ? kSpillBytes : 0) + 16 * kStages + 1024;
-  auto kernel = seg8_gemm_sm90_kernel<CNT, CN, StoreEpilogue<OUT_F32>>;
+  constexpr int kStages = stages_for(CNT, Epi::kOutBytes);
+  const int smem = kStages * kStageBytes + (CNT == 8 ? kSpillBytes : 0) +
+                   staging_bytes(CNT, Epi::kOutBytes) + 16 * kStages + 1024;
+  auto kernel = seg8_gemm_sm90_kernel<CNT, CN, Epi>;
   static bool configured[64] = {};  // per template instance and device
   int dev = 0;
   C10_CUDA_CHECK(cudaGetDevice(&dev));
@@ -346,7 +460,6 @@ void launch_main(const CUtensorMap &ta, const CUtensorMap &tb, void *out, int64_
         cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
     if (dev < 64) configured[dev] = true;
   }
-  StoreEpilogue<OUT_F32> epi{out, z_stride};
   cudaLaunchConfig_t cfg = {};
   // One cluster per work item, or a persistent grid of at most max_ctas CTAs (schedule only).
   int64_t clusters = static_cast<int64_t>(m_tiles) * n_groups * z_count;
@@ -366,15 +479,13 @@ void launch_main(const CUtensorMap &ta, const CUtensorMap &tb, void *out, int64_
       cudaLaunchKernelEx(&cfg, kernel, ta, tb, epi, M, N, seg_len, m_tiles, n_groups, z_count));
 }
 
-template <bool OUT_F32>
-void launch_main_cnt(int cnt, int cn, const CUtensorMap &ta, const CUtensorMap &tb, void *out,
-                     int64_t z_stride, int M, int N, int seg_len, int z_count, int max_ctas,
+template <class Epi>
+void launch_main_cnt(int cnt, int cn, const CUtensorMap &ta, const CUtensorMap &tb,
+                     const Epi &epi, int M, int N, int seg_len, int z_count, int max_ctas,
                      cudaStream_t stream) {
 #define SEG8_LAUNCH(C)                                                                    \
-  (cn == 2 ? launch_main<C, 2, OUT_F32>(ta, tb, out, z_stride, M, N, seg_len, z_count,    \
-                                        max_ctas, stream)                                 \
-           : launch_main<C, 1, OUT_F32>(ta, tb, out, z_stride, M, N, seg_len, z_count,    \
-                                        max_ctas, stream))
+  (cn == 2 ? launch_main<C, 2, Epi>(ta, tb, epi, M, N, seg_len, z_count, max_ctas, stream) \
+           : launch_main<C, 1, Epi>(ta, tb, epi, M, N, seg_len, z_count, max_ctas, stream))
   switch (cnt) {
     case 1: SEG8_LAUNCH(1); break;
     case 2: SEG8_LAUNCH(2); break;
@@ -440,7 +551,13 @@ bool seg8_gemm_sm90_compiled() {
 // out = tree(segment partials) of a @ w^T. `segments` = number of K segments this call holds
 // (8 at TP1, 8 / tp on a TP rank); `per_cta` = segments folded inside one CTA (schedule only).
 // `cluster_n` (0 = auto, 1, 2): CTAs per cluster along N sharing the A tile by multicast.
-// `max_ctas` (0 = one CTA per work item): cap of a persistent grid. Both are schedule only.
+// `max_ctas` (-1 = auto, 0 = one CTA per work item, > 0 = cap of a persistent grid). Auto: a
+// persistent grid of one CTA per SM for 2-CTA-cluster launches of at most kPersistMaxKTiles
+// k-tiles per work item with more CTAs than SMs (the next item's loads and mainloop overlap the
+// TMA store of the current one); one CTA per work item otherwise (1-CTA launches and long-K items
+// measured slower persistent). All of them are schedule only.
+constexpr int kPersistMaxKTiles = 104;
+
 torch::Tensor seg8_gemm_sm90(torch::Tensor a, torch::Tensor w, int64_t segments, int64_t per_cta,
                              bool out_fp32, int64_t cluster_n, int64_t max_ctas) {
 #if defined(RL_KERNEL_ENABLE_SM90)
@@ -465,18 +582,32 @@ torch::Tensor seg8_gemm_sm90(torch::Tensor a, torch::Tensor w, int64_t segments,
   const CUtensorMap ta = make_tmap_sw128(a.data_ptr(), M, K, cn == 2 ? seg8::kBM / 2 : seg8::kBM);
   const CUtensorMap tb = make_tmap_sw128(w.data_ptr(), N, K, seg8::kBN);
   const int64_t elems = static_cast<int64_t>(M) * N;
-  TORCH_CHECK(max_ctas >= 0 && max_ctas < (int64_t(1) << 31), "seg8_gemm_sm90: max_ctas");
-  const int mc = static_cast<int>(max_ctas);
+  TORCH_CHECK(max_ctas >= -1 && max_ctas < (int64_t(1) << 31), "seg8_gemm_sm90: max_ctas");
+  int mc = static_cast<int>(max_ctas);
+  if (mc < 0) {
+    mc = 0;
+    const int64_t ctas = static_cast<int64_t>((M + seg8::kBM - 1) / seg8::kBM) *
+                         ((n_tiles + cn - 1) / cn) * cn * z;
+    if (cn == 2 && static_cast<int64_t>(per_cta) * seg_len / seg8::kBK <= kPersistMaxKTiles) {
+      int sms = 0;
+      C10_CUDA_CHECK(
+          cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, a.get_device()));
+      if (ctas > sms) mc = sms;
+    }
+  }
   if (z == 1) {
-    if (out_fp32)
-      launch_main_cnt<true>(per_cta, cn, ta, tb, out.data_ptr(), 0, M, N, seg_len, 1, mc, stream);
-    else
-      launch_main_cnt<false>(per_cta, cn, ta, tb, out.data_ptr(), 0, M, N, seg_len, 1, mc,
-                             stream);
+    if (out_fp32) {
+      const TmaStoreEpilogue<true> epi{make_tmap_out(out.data_ptr(), M, N, true)};
+      launch_main_cnt(per_cta, cn, ta, tb, epi, M, N, seg_len, 1, mc, stream);
+    } else {
+      const TmaStoreEpilogue<false> epi{make_tmap_out(out.data_ptr(), M, N, false)};
+      launch_main_cnt(per_cta, cn, ta, tb, epi, M, N, seg_len, 1, mc, stream);
+    }
     return out;
   }
   auto part = torch::empty({z, M, N}, a.options().dtype(at::kFloat));
-  launch_main_cnt<true>(per_cta, cn, ta, tb, part.data_ptr(), elems, M, N, seg_len, z, mc, stream);
+  const StoreEpilogue<true> epi{part.data_ptr(), elems};
+  launch_main_cnt(per_cta, cn, ta, tb, epi, M, N, seg_len, z, mc, stream);
   if (out_fp32)
     launch_combine<true>(z, part.data_ptr<float>(), out.data_ptr(), elems, stream);
   else

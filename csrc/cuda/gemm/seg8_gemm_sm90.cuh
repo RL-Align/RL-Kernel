@@ -24,8 +24,13 @@ constexpr int kInstrK = 16;         // one wgmma.m64n128k16 k-step
 constexpr int kBM = 128;            // CTA tile rows (2 consumer warpgroups x 64)
 constexpr int kBN = 128;            // CTA tile columns = the wgmma N
 constexpr int kBK = 64;             // TMA k-tile (4 k-steps); 128 B rows -> SWIZZLE_128B
-// TMA pipeline depth: as many 32 KB stages as fit next to the CNT == 8 spill buffer (64 KB).
-constexpr int stages_for(int cnt) { return cnt == 8 ? 5 : 7; }
+// TMA pipeline depth: as many 32 KB stages as fit next to the CNT == 8 spill buffer (64 KB), or
+// next to the output staging tile of the TMA-store epilogue (`out_bytes` = 2 BF16 / 4 FP32 per
+// element: 32 / 64 KB; an 8-segment subtree stages in its spill buffer). `out_bytes` = 0: the
+// epilogue stores from registers and needs no staging.
+constexpr int stages_for(int cnt, int out_bytes = 0) {
+  return cnt == 8 ? 5 : (out_bytes == 0 ? 7 : (out_bytes == 2 ? 6 : 5));
+}
 constexpr int kThreads = 384;       // 1 producer + 2 consumer warpgroups
 constexpr int kGroupM = 16;         // grouped rasterization (schedule only; no effect on bits)
 constexpr int kClusterN = 2;        // CTA pair along N shares the A tile (TMA multicast)
@@ -34,6 +39,10 @@ constexpr int kTileBytesB = kBN * kBK * 2;
 constexpr int kStageBytes = kTileBytesA + kTileBytesB;
 constexpr int kConsumerThreads = 256;
 constexpr int kSpillBytes = kConsumerThreads * 64 * 4;  // one FP32 tile partial (64 regs/thread)
+// Dedicated output staging tile (bytes) of the TMA-store epilogue; CNT == 8 reuses the spill buffer.
+constexpr int staging_bytes(int cnt, int out_bytes) {
+  return (cnt == 8 || out_bytes == 0) ? 0 : kBM * kBN * out_bytes;
+}
 
 // ---------------------------------------------------------------------------------------------
 // PTX wrappers
@@ -96,6 +105,40 @@ __device__ __forceinline__ void tma_load_2d_multicast(uint32_t dst, const CUtens
       ".multicast::cluster [%0], [%1, {%2, %3}], [%4], %5;" ::"r"(dst),
       "l"(reinterpret_cast<uint64_t>(tmap)), "r"(x), "r"(y), "r"(bar), "h"(cta_mask)
       : "memory");
+}
+
+// TMA store of one box from CTA shared memory (bulk-group completion).
+__device__ __forceinline__ void tma_store_2d(const CUtensorMap *tmap, uint32_t src, int x, int y) {
+  asm volatile(
+      "cp.async.bulk.tensor.2d.global.shared::cta.bulk_group [%0, {%2, %3}], [%1];" ::"l"(
+          reinterpret_cast<uint64_t>(tmap)),
+      "r"(src), "r"(x), "r"(y)
+      : "memory");
+}
+__device__ __forceinline__ void bulk_commit_group() {
+  asm volatile("cp.async.bulk.commit_group;" ::: "memory");
+}
+// Wait until at most N bulk groups of this thread are pending their shared-memory reads.
+template <int N> __device__ __forceinline__ void bulk_wait_group_read() {
+  asm volatile("cp.async.bulk.wait_group.read %0;" ::"n"(N) : "memory");
+}
+// Wait until at most N bulk groups of this thread are pending (fully complete).
+template <int N> __device__ __forceinline__ void bulk_wait_group() {
+  asm volatile("cp.async.bulk.wait_group %0;" ::"n"(N) : "memory");
+}
+// Make this thread's generic-proxy shared-memory writes visible to the async proxy (TMA).
+__device__ __forceinline__ void fence_proxy_async_smem() {
+  asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+}
+// Named barrier `id` (1..15) over `count` threads (whole warps).
+__device__ __forceinline__ void named_bar_sync(uint32_t id, uint32_t count) {
+  asm volatile("bar.sync %0, %1;" ::"r"(id), "r"(count) : "memory");
+}
+__device__ __forceinline__ void st_shared_b32(uint32_t addr, uint32_t v) {
+  asm volatile("st.shared.b32 [%0], %1;" ::"r"(addr), "r"(v) : "memory");
+}
+__device__ __forceinline__ void st_shared_v2_f32(uint32_t addr, float x, float y) {
+  asm volatile("st.shared.v2.f32 [%0], {%1, %2};" ::"r"(addr), "f"(x), "f"(y) : "memory");
 }
 
 __device__ __forceinline__ uint32_t cluster_ctarank() {
@@ -212,9 +255,10 @@ __device__ __forceinline__ void add64(float (&dst)[64], const float (&src)[64]) 
 
 // Fold segment partial `acc` (relative index i) into the running subtree. On return after the
 // last segment, `s0` holds the subtree root. `spill` is this thread's private FP32 column in
-// shared memory (stride kConsumerThreads floats), used only by CNT == 8: (p0+p1)+(p2+p3) waits
-// there while p6 and p7 are accumulated, which keeps at most three 64-register sets live.
-template <int CNT>
+// shared memory (stride STRIDE floats), used only by CNT == 8: (p0+p1)+(p2+p3) waits there while
+// p6 and p7 are accumulated, which keeps at most three 64-register sets live. Where the column
+// lives never changes a bit.
+template <int CNT, int STRIDE = kConsumerThreads>
 __device__ __forceinline__ void tree_fold(int i, float (&acc)[64], float (&s0)[64],
                                           float (&s1)[64], float *spill) {
   if constexpr (CNT == 1) {
@@ -240,14 +284,14 @@ __device__ __forceinline__ void tree_fold(int i, float (&acc)[64], float (&s0)[6
       case 5:                                             // s1 = p4+p5; spill = t0123
         add64(s1, acc);
 #pragma unroll
-        for (int r = 0; r < 64; ++r) spill[r * kConsumerThreads] = s0[r];
+        for (int r = 0; r < 64; ++r) spill[r * STRIDE] = s0[r];
         break;
       case 6: copy64(s0, acc); break;                     // s0 = p6
       default:                                            // s0 = t0123 + ((p4+p5)+(p6+p7))
         add64(s0, acc);
         add64(s1, s0);
 #pragma unroll
-        for (int r = 0; r < 64; ++r) s0[r] = __fadd_rn(spill[r * kConsumerThreads], s1[r]);
+        for (int r = 0; r < 64; ++r) s0[r] = __fadd_rn(spill[r * STRIDE], s1[r]);
         break;
     }
   }
