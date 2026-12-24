@@ -18,6 +18,7 @@ import threading
 import traceback
 import types
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import Context
 from pathlib import Path
 
 import pytest
@@ -385,19 +386,17 @@ def test_reinstall_same_plan_with_different_readback_raises(tmp_path, first, sec
         install_from_config(config(second), attention_classes=[], ffn_classes=[])
 
 
-def test_reinstall_after_exporting_the_readback_directory_is_idempotent(tmp_path):
-    first = install_from_config(_enabled_config(_NATIVE_PLAN), attention_classes=[], ffn_classes=[])
-    second = install_from_config(
-        _enabled_config(_NATIVE_PLAN, readback_dir=str(tmp_path)),
-        attention_classes=[],
-        ffn_classes=[],
-    )
+def test_dynamic_reinstall_after_exporting_readback_directory_is_idempotent(monkeypatch, tmp_path):
+    config = _enabled_config(_NATIVE_PLAN)
+    first = install_from_config(config, attention_classes=[], ffn_classes=[])
+    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(tmp_path))
+    second = install_from_config(config, attention_classes=[], ffn_classes=[])
 
     assert first is second
-    assert first.matches_readback(str(tmp_path))
+    assert first.matches_readback(None)
 
 
-def test_inherited_reinstall_fails_closed_when_the_environment_moves(monkeypatch, tmp_path):
+def test_pinned_reinstall_matches_the_explicit_path(monkeypatch, tmp_path):
     first, second = str(tmp_path / "first"), str(tmp_path / "second")
     integration = install_megatron_integration(
         _NATIVE_PLAN, attention_classes=[], ffn_classes=[], readback_dir=first
@@ -409,10 +408,9 @@ def test_inherited_reinstall_fails_closed_when_the_environment_moves(monkeypatch
             _NATIVE_PLAN, attention_classes=[], ffn_classes=[], readback_dir=second
         )
     monkeypatch.setenv("RL_KERNEL_READBACK_DIR", second)
-    with pytest.raises(RuntimeError, match="another readback directory"):
-        install_megatron_integration(_NATIVE_PLAN, attention_classes=[], ffn_classes=[])
-    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", first)
-    reinstall = install_megatron_integration(_NATIVE_PLAN, attention_classes=[], ffn_classes=[])
+    reinstall = install_megatron_integration(
+        _NATIVE_PLAN, attention_classes=[], ffn_classes=[], readback_dir=first
+    )
     assert reinstall is integration
     integration.release_readback()
 
@@ -526,26 +524,99 @@ def test_explicit_empty_readback_is_disabled_and_idempotent(monkeypatch, tmp_pat
         install_megatron_integration(_NATIVE_PLAN, attention_classes=[], ffn_classes=[])
 
 
-def test_inherited_readback_persists_once_the_environment_is_exported(
-    monkeypatch, request, tmp_path
-):
+def test_null_callback_readback_follows_changes_to_the_environment(monkeypatch, request, tmp_path):
     registrations, _ = _track_readback_registrations(monkeypatch, request)
-    integration = install_megatron_integration(_NATIVE_PLAN, attention_classes=[], ffn_classes=[])
+    config = MilesConfig.resolve(_callback_args(rl_kernel_miles_enabled="1"))
+    integration = install_from_config(config, attention_classes=[], ffn_classes=[])
+    first, second = tmp_path / "first", tmp_path / "second"
 
     assert integration.matches_readback(None)
     integration.attention(lambda payload: payload, "x")
     assert registrations == []
-    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(tmp_path))
+    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(first))
     integration.attention(lambda payload: payload, "x")
 
-    [readback] = tmp_path.iterdir()
+    [readback] = first.iterdir()
     payload = json.loads(readback.read_text(encoding="utf-8"))
     assert payload["operators"]["attention"]["call_count"] == 2
     assert registrations == [integration._persist_readback]
-    integration.ffn(lambda payload: payload, "x")
-    assert registrations == [integration._persist_readback]
-    reinstall = install_megatron_integration(_NATIVE_PLAN, attention_classes=[], ffn_classes=[])
+
+    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(second))
+    integration.attention(lambda payload: payload, "x")
+    assert not integration.matches_readback(str(first))
+    assert not integration.matches_readback(str(second))
+    [new_readback] = second.iterdir()
+    assert new_readback.name == readback.name
+    assert json.loads(new_readback.read_text())["operators"]["attention"]["call_count"] == 3
+
+    reinstall = install_from_config(
+        MilesConfig.resolve(_callback_args(rl_kernel_miles_enabled="1")),
+        attention_classes=[],
+        ffn_classes=[],
+    )
     assert reinstall is integration
+    assert registrations == [integration._persist_readback]
+
+
+@pytest.mark.parametrize("pin_first", [False, True])
+def test_inherited_and_pinned_readback_conflict_even_at_the_same_path(
+    monkeypatch, tmp_path, pin_first
+):
+    first, second = tmp_path / "first", tmp_path / "second"
+    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(first))
+    inherited = MilesConfig(enabled=True, plan=_NATIVE_PLAN, readback_dir=None)
+    pinned = MilesConfig(enabled=True, plan=_NATIVE_PLAN, readback_dir=str(first))
+    initial, conflicting = (pinned, inherited) if pin_first else (inherited, pinned)
+    integration = install_from_config(initial, attention_classes=[], ffn_classes=[])
+
+    with pytest.raises(RuntimeError, match="another readback directory"):
+        install_from_config(conflicting, attention_classes=[], ffn_classes=[])
+
+    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(second))
+    integration.attention(lambda value: value, "x")
+    destination = first if pin_first else second
+    [readback] = destination.glob("*.json")
+    assert json.loads(readback.read_bytes())["operators"]["attention"]["call_count"] == 1
+    if pin_first:
+        assert not second.exists()
+
+
+def test_explicit_callback_directory_stays_pinned(monkeypatch, tmp_path):
+    pinned, inherited = tmp_path / "pinned", tmp_path / "inherited"
+    config = MilesConfig.resolve(
+        _callback_args(rl_kernel_miles_enabled="1", rl_kernel_readback_dir=str(pinned))
+    )
+    integration = install_from_config(config, attention_classes=[], ffn_classes=[])
+
+    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(inherited))
+    integration.attention(lambda payload: payload, "x")
+
+    [readback] = pinned.iterdir()
+    assert json.loads(readback.read_text())["operators"]["attention"]["call_count"] == 1
+    assert not inherited.exists()
+    assert integration.matches_readback(str(pinned))
+    assert not integration.matches_readback(None)
+
+
+def test_failed_readback_write_is_retried_for_the_same_route(monkeypatch, tmp_path):
+    integration = install_megatron_integration(_NATIVE_PLAN, attention_classes=[], ffn_classes=[])
+    destination = tmp_path / "readback"
+    destination.touch()
+    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(destination))
+
+    with pytest.raises(FileExistsError):
+        integration.attention(lambda payload: payload, "x")
+
+    destination.unlink()
+    integration.attention(lambda payload: payload, "x")
+    [readback] = destination.iterdir()
+    assert json.loads(readback.read_text())["operators"]["attention"]["call_count"] == 2
+
+    def unexpected_write(*args, **kwargs):
+        pytest.fail("an unchanged route should not write again")
+
+    monkeypatch.setattr(integration, "_persist_readback", unexpected_write)
+    integration.attention(lambda payload: payload, "x")
 
 
 def test_disabled_readback_ignores_a_late_environment(monkeypatch, tmp_path):
@@ -841,14 +912,15 @@ def canonical_checkpoint(monkeypatch, _framework_stubs):
         assert vars(CheckpointFunction)["forward"] is native_checkpoint
         assert data.get_batch is model.get_batch is get_batch
 
-    def assert_partial_patches(expected_integration):
+    def assert_partial_patches(expected_integration, *, staged=False):
         assert get_active_integration("megatron") is expected_integration
         assert Attention.forward is not native_forward
         assert getattr(strategy, strategy_name) is not native_strategy
         assert model.loss_function is not model_loss
         assert loss.loss_function is not loss_module_loss
-        assert model.loss_function() is None
-        assert loss.loss_function() is None
+        if staged:
+            assert model.loss_function() is None
+            assert loss.loss_function() is None
 
     return types.SimpleNamespace(
         attention=Attention,
@@ -931,7 +1003,7 @@ def test_checkpoint_import_failure_rolls_back_megatron_and_canonical_cp(
 
     def fail_checkpoint_import(name, *args, **kwargs):
         if name == patched.checkpoint_module:
-            patched.assert_partial_patches(existing)
+            patched.assert_partial_patches(existing, staged=True)
             assert registered == ([] if existing is None else [existing._persist_readback])
             raise ImportError("CheckpointFunction deliberately unavailable")
         return original_import(name, *args, **kwargs)
@@ -1328,20 +1400,38 @@ def test_custom_megatron_init_path_matches_miles_loader_format():
     assert resolved is custom_megatron_init
 
 
-def test_callback_arguments_declare_every_config_field():
+@pytest.mark.parametrize(
+    "declare",
+    [
+        install_module.callback_arguments,
+        custom_megatron_init.add_arguments,  # type: ignore[attr-defined]
+    ],
+    ids=["callback_arguments", "custom_megatron_init.add_arguments"],
+)
+def test_callback_field_contract_declares_config_constants(declare):
     parser = argparse.ArgumentParser()
 
-    install_module.callback_arguments(parser)
+    declare(parser)
 
     actions = [action for action in parser._actions if action.dest != "help"]
-    assert {action.dest for action in actions} == {
-        "rl_kernel_miles_enabled",
-        "rl_kernel_attention_case",
-        "rl_kernel_ffn_case",
-        "rl_kernel_logp_case",
-        "rl_kernel_readback_dir",
+    expected = {
+        "--rl-kernel-miles-enabled": CALLBACK_ENABLED_FIELD,
+        "--rl-kernel-readback-dir": CALLBACK_READBACK_FIELD,
+        **{f"--rl-kernel-{module}-case": field for module, field in CALLBACK_CASE_FIELDS.items()},
     }
-    assert all(action.default is None for action in actions)
+    declared = {}
+    for action in actions:
+        assert action.default is None
+        assert action.option_strings
+        for option in action.option_strings:
+            assert option.startswith("--rl-kernel-")
+            declared[option] = action.dest
+    assert len(declared) == len(expected)
+    assert declared == expected
+
+
+def test_custom_megatron_init_exposes_callback_arguments():
+    assert custom_megatron_init.add_arguments is install_module.callback_arguments
 
 
 def test_custom_megatron_init_passes_callback_plan_to_the_installer(monkeypatch):
@@ -1427,6 +1517,181 @@ def test_callback_arguments_parse_into_a_resolved_config():
     assert defaults.enabled is False
     assert defaults.readback_dir is None
     assert defaults.readback_disabled is False
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
+@pytest.mark.parametrize("new_context", [False, True], ids=["same-context", "new-context"])
+def test_fork_during_canonical_cp_rolls_back_before_child_resumes(
+    monkeypatch, request, tmp_path, canonical_checkpoint, new_context
+):
+    patched = canonical_checkpoint
+    registered, _ = _track_readback_registrations(monkeypatch, request)
+    monkeypatch.setenv("RL_KERNEL_ATTENTION_CASE", "stale")
+    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(tmp_path / "previous"))
+    monkeypatch.setenv("RL_KERNEL_CANONICAL_CP_GRAD", "1")
+    previous_env = {name: os.getenv(name) for name in _ENVIRONMENT_VARIABLES}
+    args = _callback_args(
+        rl_kernel_miles_enabled="1",
+        rl_kernel_attention_case="P/P",
+        rl_kernel_ffn_case="P/P",
+        rl_kernel_logp_case="P/P",
+        rl_kernel_readback_dir=str(tmp_path / "parent"),
+    )
+    child_pid = None
+    original_import = builtins.__import__
+
+    def assert_pristine():
+        assert not state._PUBLISHED_SNAPSHOT
+        assert get_active_integration("megatron") is None
+        assert patched.attention.forward is patched.native_forward
+        assert not hasattr(patched.attention, megatron_runtime._PATCH_MARKER)
+        assert not registered
+        assert {name: os.getenv(name) for name in _ENVIRONMENT_VARIABLES} == previous_env
+        patched.assert_clean()
+
+    def fork_during_checkpoint_import(name, *args, **kwargs):
+        nonlocal child_pid
+        if name == patched.checkpoint_module and child_pid is None:
+            patched.assert_partial_patches(None, staged=True)
+            child_pid = Context().run(os.fork) if new_context else os.fork()
+            if child_pid == 0:
+                signal.alarm(30)
+                assert_pristine()
+        return original_import(name, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(builtins, "__import__", fork_during_checkpoint_import)
+        try:
+            try:
+                parent = custom_megatron_init(args)
+            except RuntimeError as error:
+                if child_pid != 0:
+                    raise
+                assert str(error) == "Installation interrupted by fork in child process"
+                assert_pristine()
+                monkeypatch.setenv("RL_KERNEL_CANONICAL_CP_GRAD", "0")
+                args.rl_kernel_readback_dir = str(tmp_path / "child")
+                retry = custom_megatron_init(args)
+                assert get_active_integration("megatron") is retry
+                assert retry._persist_readback()
+                retry_strategy = getattr(patched.strategy, patched.strategy_name)
+                assert getattr(retry_strategy, "__rl_kernel_dcp_object_compatibility__", False)
+                patched.assert_clean(retry_strategy)
+                os._exit(0)
+
+            assert child_pid not in (None, 0)
+            child_status = os.waitpid(child_pid, 0)[1]
+            child_pid = None
+            assert os.waitstatus_to_exitcode(child_status) == 0
+            patched.assert_partial_patches(parent)
+            assert registered == [parent._persist_readback]
+            assert parent._persist_readback()
+        except BaseException:
+            if child_pid == 0:
+                traceback.print_exc()
+                os._exit(1)
+            raise
+        finally:
+            if child_pid:
+                os.waitpid(child_pid, 0)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
+@pytest.mark.parametrize(
+    "boundary", ["reuse-owner-check", "reuse-before-publish", "fresh-owner-check"]
+)
+def test_fork_at_install_return_boundary_aborts_child(
+    monkeypatch, request, tmp_path, canonical_checkpoint, boundary
+):
+    patched = canonical_checkpoint
+    registered, unregistered = _track_readback_registrations(monkeypatch, request)
+    args = _callback_args(
+        rl_kernel_miles_enabled="1",
+        rl_kernel_attention_case="P/P",
+        rl_kernel_readback_dir=str(tmp_path),
+    )
+    monkeypatch.setenv("RL_KERNEL_CANONICAL_CP_GRAD", "0")
+    existing = custom_megatron_init(args) if boundary.startswith("reuse") else None
+    previous_strategy = getattr(patched.strategy, patched.strategy_name)
+    previous_forward = patched.attention.forward
+    previous_readbacks = {path: path.read_bytes() for path in tmp_path.glob("*.json")}
+    monkeypatch.setenv("RL_KERNEL_ATTENTION_CASE", "stale")
+    monkeypatch.setenv("RL_KERNEL_CANONICAL_CP_GRAD", "1")
+    previous_env = {name: os.getenv(name) for name in _ENVIRONMENT_VARIABLES}
+    transaction = state.MegatronInstallTransaction
+    check_owner = transaction.check_owner
+    publish = state._publish_megatron_install
+    child_pid = None
+
+    def assert_child_restored():
+        assert get_active_integration("megatron") is existing
+        patched.assert_clean(previous_strategy)
+        assert patched.attention.forward is previous_forward
+        assert {name: os.getenv(name) for name in _ENVIRONMENT_VARIABLES} == previous_env
+        if existing is None:
+            assert not registered
+            assert not unregistered
+        else:
+            assert registered == [existing._persist_readback]
+            assert not unregistered
+
+    def fork_now(tx):
+        nonlocal child_pid
+        assert (tx.integration is None) is (existing is not None)
+        patched.assert_partial_patches(existing, staged=True)
+        [path] = tmp_path.glob("*.json" if existing is not None else "*.tmp")
+        assert json.loads(path.read_bytes())["installed_hooks"]["attention"]
+        child_pid = os.fork()
+        if child_pid == 0:
+            signal.alarm(30)
+            assert_child_restored()
+
+    def check_then_fork(tx):
+        check_owner(tx)
+        caller = sys._getframe(1).f_code
+        if child_pid is None and boundary.endswith("owner-check") and caller is publish.__code__:
+            fork_now(tx)
+
+    def fork_then_publish(tx, check_sigint):
+        fork_now(tx)
+        publish(tx, check_sigint)
+
+    if boundary == "reuse-before-publish":
+        monkeypatch.setattr(state, "_publish_megatron_install", fork_then_publish)
+    else:
+        monkeypatch.setattr(transaction, "check_owner", check_then_fork)
+
+    try:
+        try:
+            installed = custom_megatron_init(args)
+        except RuntimeError as error:
+            if child_pid != 0:
+                raise
+            assert str(error) == "Installation interrupted by fork in child process"
+            assert_child_restored()
+            os._exit(0)
+
+        assert child_pid not in (None, 0), "interrupted installation returned in the child"
+        status = os.waitpid(child_pid, 0)[1]
+        child_pid = None
+        assert os.waitstatus_to_exitcode(status) == 0
+        patched.assert_partial_patches(installed)
+        if existing is None:
+            [parent_readback] = tmp_path.glob("*.json")
+            assert json.loads(parent_readback.read_bytes())["worker"]["pid"] == os.getpid()
+        else:
+            assert installed is existing
+            assert {
+                path: path.read_bytes() for path in tmp_path.glob("*.json")
+            } == previous_readbacks
+    except BaseException:
+        if child_pid == 0:
+            traceback.print_exc()
+            os._exit(1)
+        raise
+    finally:
+        if child_pid:
+            os.waitpid(child_pid, 0)
 
 
 @pytest.mark.parametrize("fail_first,fail_second", [(False, False), (True, False), (True, True)])
@@ -1887,3 +2152,51 @@ def test_linear_logp_provider_cannot_see_uncommitted_route(
     assert registered == unregistered == []
     assert "RL_KERNEL_READBACK_DIR" not in os.environ
     assert not list(tmp_path.iterdir())
+
+
+def test_dynamic_integration_ignores_uncommitted_environment_during_publication(
+    monkeypatch, request, tmp_path
+):
+    """A dynamic integration built mid-publication must not trust the pending env."""
+
+    registered, unregistered = _track_readback_registrations(monkeypatch, request)
+    existing = install_from_config(
+        _enabled_config(_NATIVE_PLAN), attention_classes=[], ffn_classes=[]
+    )
+    destination = tmp_path / "workers"
+    parked, resume = threading.Event(), threading.Event()
+
+    def failing_replace(source, target):
+        parked.set()
+        assert resume.wait(timeout=10)
+        raise RuntimeError("replace failed")
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=2) as executor:
+        patch.setattr(os, "replace", failing_replace)
+        install = executor.submit(
+            install_from_config,
+            _enabled_config(_NATIVE_PLAN, str(destination)),
+            attention_classes=[],
+            ffn_classes=[],
+        )
+        assert parked.wait(timeout=10)
+        stray = executor.submit(
+            FrameworkOperatorIntegration,
+            framework="vllm",
+            target="training",
+            plan=IntegrationPlan.from_case_ids(logp="P/P"),
+            rl_kernel_operators={},
+            readback_dir=None,
+        )
+        resume.set()
+        integration = stray.result(timeout=10)
+        with pytest.raises(RuntimeError, match="replace failed"):
+            install.result(timeout=10)
+    try:
+        assert get_active_integration("megatron") is existing
+        assert "RL_KERNEL_READBACK_DIR" not in os.environ
+        assert [path for path in tmp_path.rglob("*") if path.is_file()] == []
+        assert [callback for callback in registered if callback not in unregistered] == []
+    finally:
+        integration.release_readback()
+        existing.release_readback()
