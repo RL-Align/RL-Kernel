@@ -594,19 +594,26 @@ def _sm90_megatron_rope(
         offsets = cu_seqlens.to(device=tensor.device, dtype=torch.int64).contiguous()
         lengths = offsets[1:] - offsets[:-1]
         max_len = kwargs.get("max_seqlen")
-        exact = angles.size(0) == tensor.size(0) if max_len is None else angles.size(0) > max_len
-        if exact and angles.size(0) != tensor.size(0):
-            raise UnsupportedGroupPath("CUDA RoPE packed frequency count does not match tokens")
+        # Megatron 0.20 can pad THD beyond the final cumulative length.
+        # Match its clamped tail lookup. Downstream masks discard those rows.
+        rows = torch.arange(tensor.size(0), device=tensor.device)
+        seq = torch.searchsorted(offsets[1:], rows, right=True).clamp_max(lengths.numel() - 1)
+        local_rows = rows - offsets[seq]
+        if max_len is None:
+            exact = offsets[-1] == angles.size(0)
+            positions = torch.where(exact, rows, local_rows)
+            table_valid = exact | (lengths <= angles.size(0)).all()
+        elif angles.size(0) > max_len:
+            positions = rows
+            table_valid = offsets[-1] <= angles.size(0)
+        else:
+            positions = local_rows
+            table_valid = (lengths <= angles.size(0)).all()
         torch._assert_async(
-            (offsets[0] == 0)
-            & (offsets[-1] == tensor.size(0))
-            & ((lengths > 0) & (lengths <= angles.size(0))).all(),
+            (offsets[0] == 0) & (offsets[-1] <= tensor.size(0)) & (lengths > 0).all() & table_valid,
             "invalid CUDA RoPE packed lengths",
         )
-        if not exact:
-            rows = torch.arange(tensor.size(0), device=tensor.device)
-            seq = torch.searchsorted(offsets[1:], rows, right=True)
-            angles = angles.index_select(0, rows - offsets[seq])
+        angles = angles.index_select(0, positions.clamp(0, angles.size(0) - 1))
         heads = tensor.transpose(0, 1)
     rotated = op.forward_from_freqs(heads, angles)
     return rotated.transpose(0, 1).contiguous().view_as(tensor)

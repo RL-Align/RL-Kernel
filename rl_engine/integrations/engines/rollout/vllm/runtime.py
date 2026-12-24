@@ -13,7 +13,7 @@ import re
 import sys
 from collections.abc import Callable, Iterable
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import wraps
 from threading import Lock
 from types import MethodType
@@ -41,7 +41,11 @@ from rl_engine.integrations.common.patching import (
     set_patch_item,
 )
 from rl_engine.integrations.common.rope import require_sm90_rope, sm90_rope_operator
-from rl_engine.integrations.common.runtime import UnsupportedGroupPath, resolve_group_preflight
+from rl_engine.integrations.common.runtime import (
+    GroupExecution,
+    UnsupportedGroupPath,
+    resolve_group_preflight,
+)
 from rl_engine.integrations.common.state import (
     clear_active_integration,
     get_active_integration,
@@ -104,6 +108,7 @@ _STRICT_WEIGHT_CACHE_REFRESH_MARKER = "__rl_kernel_original_finish_weight_update
 _VLLM_DUMMY_RUN_ACTIVE = False
 _GRAPH_PATCH_MARKER = "__rl_kernel_graph_replay__"
 _GRAPH_REPLAY_STATE_MARKER = "__rl_kernel_graph_replay_state__"
+_GROUP_GRAPH_CALLS = "_rl_kernel_group_calls"
 _FFN_GRAPH_CALLS = "_rl_kernel_ffn_calls"
 _ATTN_QKV_GRAPH_CALLS = "_rl_kernel_attn_qkv_calls"
 _ATTN_O_PROJ_GRAPH_CALLS = "_rl_kernel_attn_o_proj_calls"
@@ -1253,11 +1258,22 @@ class _FfnGraphCapture:
     calls: int = 0
     qkv_calls: int = 0
     o_proj_calls: int = 0
+    group_calls: list[GroupExecution] = field(default_factory=list)
 
 
 _FFN_GRAPH_CAPTURE: ContextVar[_FfnGraphCapture | None] = ContextVar(
     "rl_kernel_ffn_graph_capture", default=None
 )
+
+
+def _filter_group_execution(event: GroupExecution) -> bool:
+    # This also runs inside the host callbacks of a compiled forward. Inspect
+    # the current execution, since a dummy trace can serve later real requests.
+    capture = _FFN_GRAPH_CAPTURE.get()
+    if capture is not None:
+        capture.group_calls.append(event)
+        return False
+    return not _is_strict_profile_forward()
 
 
 def _count_captured_ffn() -> None:
@@ -1331,6 +1347,8 @@ def _record_strict_projection_execution(output: torch.Tensor, role: str) -> None
 def _patch_graph_replay(
     integration: VllmIntegration, ffn_selected: Callable[..., Any] | None = None
 ) -> None:
+    if integration.plan.uses_group_routing:
+        set_patch_attribute(integration, "group_execution_filter", _filter_group_execution)
     graph_context: Any = torch.cuda.graph
     graph_type: Any = torch.cuda.CUDAGraph
     if getattr(graph_type, _GRAPH_PATCH_MARKER, False):
@@ -1355,6 +1373,7 @@ def _patch_graph_replay(
         result = enter(context)
         context._rl_kernel_capture = _FfnGraphCapture()
         context._rl_kernel_token = _FFN_GRAPH_CAPTURE.set(context._rl_kernel_capture)
+        setattr(context.cuda_graph, _GROUP_GRAPH_CALLS, None)
         setattr(context.cuda_graph, _FFN_GRAPH_CALLS, 0)
         setattr(context.cuda_graph, _ATTN_QKV_GRAPH_CALLS, 0)
         setattr(context.cuda_graph, _ATTN_O_PROJ_GRAPH_CALLS, 0)
@@ -1365,6 +1384,12 @@ def _patch_graph_replay(
         try:
             result = exit_(context, exc_type, exc_value, traceback)
             if exc_type is None:
+                if context._rl_kernel_capture.group_calls:
+                    setattr(
+                        context.cuda_graph,
+                        _GROUP_GRAPH_CALLS,
+                        (state["integration"], tuple(context._rl_kernel_capture.group_calls)),
+                    )
                 setattr(context.cuda_graph, _FFN_GRAPH_CALLS, context._rl_kernel_capture.calls)
                 setattr(
                     context.cuda_graph,
@@ -1388,6 +1413,14 @@ def _patch_graph_replay(
         o_proj_calls = getattr(graph, _ATTN_O_PROJ_GRAPH_CALLS, 0)
         active_integration = state["integration"]
         active_ffn = state["ffn_selected"]
+        grouped = getattr(graph, _GROUP_GRAPH_CALLS, None)
+        if (
+            grouped is not None
+            and grouped[0] is active_integration
+            and not _is_strict_profile_forward()
+        ):
+            for event in grouped[1]:
+                active_integration.publish_group_execution(event, execution_mode=execution_mode)
         if not _VLLM_DUMMY_RUN_ACTIVE:
             if qkv_calls:
                 _STRICT_PROJECTION_STATS.executed_qkv += qkv_calls
@@ -1499,7 +1532,9 @@ def _patch_qwen_ffn(integration: VllmIntegration) -> None:
                 original,
                 instance,
                 hidden_states,
-                profile_only=not torch._dynamo.is_compiling() and _is_strict_profile_forward(),
+                profile_only=not torch._dynamo.is_compiling()
+                and _FFN_GRAPH_CAPTURE.get() is None
+                and _is_strict_profile_forward(),
             )
         if torch._dynamo.is_compiling():
             output = selected(instance, hidden_states)
@@ -1603,6 +1638,8 @@ def _patch_qwen3_strict_model(
     active_integration = integration or get_active_integration("vllm")
     if isinstance(active_integration, VllmIntegration):
         _patch_graph_replay(active_integration)
+    elif integration is not None:
+        set_patch_attribute(integration, "group_execution_filter", _filter_group_execution)
     attention_classes = _normalize_attention_classes(
         attention_cls, production_classes=production_classes
     )
@@ -1993,7 +2030,7 @@ def _patch_qwen3_strict_model(
             ((batch, int(module.weight.shape[0])) for batch in range(1, max_capture + 1)),
             dtype=module.weight.dtype,
         )
-        if use_strict_norm and torch.version.hip is not None and production_classes:
+        if torch.version.hip is not None and production_classes:
             staging = collective.direct_staging_view(
                 (max_capture, int(module.weight.shape[0])),
                 dtype=module.weight.dtype,
@@ -2108,6 +2145,13 @@ def _patch_qwen3_strict_model(
                 return native()
             partitions = 1 if getattr(instance, "input_is_parallel", True) else instance.tp_size
             agreed_reason = projection_rejection(instance, input_, partitions)
+            method = getattr(instance, "quant_method", None)
+            if agreed_reason is None and (
+                type(method) is not linear_method_cls
+                or getattr(type(method), "apply", None) is not routed_linear_apply
+                or "apply" in getattr(method, "__dict__", {})
+            ):
+                agreed_reason = "o_proj requires the patched unquantized linear method"
             if (
                 int(instance.tp_size) > 1
                 and instance.reduce_results
@@ -2840,6 +2884,9 @@ def _install_vllm_patches(integration: VllmIntegration) -> None:
         else:
             _patch_qwen3_strict_model()
         _patch_rocm_weight_cache_refresh()
+    elif grouped:
+        # Attention-only and logp-only plans do not install the model wrappers.
+        _patch_graph_replay(integration)
     _patch_qwen3_layer_alignment_diagnostics()
     if strict_linear_logp:
         if torch.version.hip is not None:

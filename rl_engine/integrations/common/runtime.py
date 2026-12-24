@@ -37,12 +37,19 @@ _MODULE_GROUPS = {
     "ffn": (OperatorGroup.G2, "ffn"),
     "logp": (OperatorGroup.G4, "selected_logp"),
 }
+_GROUP_MODULES = {route: module for module, route in _MODULE_GROUPS.items()}
+_TP_ONLY_COLLECTIVES = {"o_proj_collective", "logp_collective"}
 _REQUIRED_SUBPATHS = {
     OperatorGroup.G1: ("rmsnorm", "rope"),
     OperatorGroup.G2: ("qkv_proj", "o_proj", "ffn"),
     OperatorGroup.G3: ("attention_core",),
     OperatorGroup.G4: ("lm_head", "selected_logp"),
 }
+
+
+def _local_collective(subpath: str, tp_world: int, cp_world: int) -> bool:
+    # A TP-only projection can be local while FFN/attention still communicate over CP.
+    return tp_world == 1 and (cp_world == 1 or (cp_world > 1 and subpath in _TP_ONLY_COLLECTIVES))
 
 
 class UnsupportedGroupPath(RuntimeError):
@@ -116,6 +123,7 @@ def _compiled_execution(
     backend: str,
     tp_world: int,
     cp_world: int,
+    phase: str,
 ) -> None:
     # The token keeps the callback in the graph. The result dependency orders it after the op.
     integration = _COMPILED_INTEGRATIONS[integration_id]
@@ -124,12 +132,16 @@ def _compiled_execution(
             subpath, tp_world=tp_world, cp_world=cp_world, backend=backend
         )
     else:
-        integration.record_group_execution(OperatorGroup(route), subpath, backend)
+        integration.record_group_execution(
+            OperatorGroup(route), subpath, backend, provenance={"phase": phase} if phase else {}
+        )
     token.fill_(0)
 
 
 @_compiled_execution.register_fake
-def _compiled_execution_fake(token, dependency, integration_id, route, subpath, backend, tp, cp):
+def _compiled_execution_fake(
+    token, dependency, integration_id, route, subpath, backend, tp, cp, phase
+):
     return None
 
 
@@ -171,6 +183,19 @@ def _compiled_fallback_fake(
 def _output_dependency(result: Any) -> torch.Tensor | None:
     first = result[0] if isinstance(result, (tuple, list)) and result else result
     return first if isinstance(first, torch.Tensor) else None
+
+
+@dataclass(frozen=True)
+class GroupExecution:
+    """Host-side evidence for one route, also replayable after graph capture."""
+
+    group: OperatorGroup
+    subpath: str
+    backend: str
+    call_count: int
+    fallback_reason: str | None = None
+    provenance: Mapping[str, Any] = field(default_factory=dict)
+    topology: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -234,6 +259,7 @@ class FrameworkOperatorIntegration:
         self._ambiguous_modules: set[str] = set()
         self._installed_hooks: dict[str, str] = {}
         self._subpaths: dict[OperatorGroup, dict[str, _SubpathReadback]] = {}
+        self.group_execution_filter: Callable[[GroupExecution], bool] | None = None
         self._deviated_from_preset = False
         self._fallbacks: list[dict[str, str]] = []
         self._observed_fallbacks: dict[tuple[str, str | None], None] = {}
@@ -293,6 +319,9 @@ class FrameworkOperatorIntegration:
         *,
         fallback_reason: str | None = None,
         executed: bool = True,
+        call_count: int = 1,
+        execution_mode: str = "eager",
+        provenance: Mapping[str, Any] | None = None,
         allow_while_compiling: bool = False,
         dependency: torch.Tensor | None = None,
     ) -> None:
@@ -300,7 +329,7 @@ class FrameworkOperatorIntegration:
             return
         if not allow_while_compiling and torch._dynamo.is_compiling():
             if executed and fallback_reason is None:
-                # CUDA Graph capture runs this callback. Raw replay does not re-enter Python.
+                # The host callback observes the execution context, not the trace context.
                 _compiled_execution(
                     self._compiled_token,
                     dependency,
@@ -310,20 +339,56 @@ class FrameworkOperatorIntegration:
                     backend,
                     0,
                     0,
+                    resolve_observed_phase(self.target, provenance) or "",
                 )
             return
+        event = GroupExecution(
+            group,
+            subpath,
+            backend,
+            call_count if executed else 0,
+            fallback_reason,
+            provenance or {},
+        )
+        self.publish_group_execution(event, execution_mode=execution_mode)
+
+    def publish_group_execution(self, event: GroupExecution, *, execution_mode: str) -> None:
+        """Commit group and manifest evidence together, outside Dynamo tracing."""
+        if self.group_execution_filter is not None and not self.group_execution_filter(event):
+            return
+        group, subpath, backend = event.group, event.subpath, event.backend
+        module = _GROUP_MODULES.get((group, subpath))
         with self._lock:
             evidence = self._subpath(group, subpath)
             changed = evidence.call_count == 0
-            if executed:
-                evidence.call_count += 1
-                if ".production." not in evidence.actual_backend or fallback_reason is not None:
+            if event.topology and not evidence.call_count:
+                changed = evidence.topology != event.topology
+                evidence.actual_backend = "none"
+                evidence.topology = event.topology
+            if event.call_count:
+                evidence.call_count += event.call_count
+                if ".production." not in evidence.actual_backend or event.fallback_reason:
                     changed |= evidence.actual_backend != backend
                     evidence.actual_backend = backend
-            if fallback_reason is not None:
-                changed |= evidence.fallback_reason != fallback_reason
-                evidence.fallback_reason = fallback_reason
-                self._deviated_from_preset |= executed and not self.fail_on_fallback
+                if module is not None:
+                    operator = self._rl_kernel_operators.get(module)
+                    declared = getattr(operator, "backend_id", None)
+                    changed |= self._update_operator_readback(
+                        module,
+                        self.plan.implementation_for(module, self.target),
+                        declared if isinstance(declared, str) and declared.strip() else backend,
+                        backend,
+                        execution_mode,
+                        event.provenance,
+                        event.call_count,
+                    )
+            if event.fallback_reason is not None:
+                changed |= evidence.fallback_reason != event.fallback_reason
+                evidence.fallback_reason = event.fallback_reason
+                self._deviated_from_preset |= bool(event.call_count) and not self.fail_on_fallback
+                key = (module or f"{group.value}.{subpath}", event.fallback_reason)
+                changed |= key not in self._observed_fallbacks
+                self._observed_fallbacks[key] = None
         if changed:
             self._persist_readback()
 
@@ -348,20 +413,22 @@ class FrameworkOperatorIntegration:
                 backend,
                 tp_world,
                 cp_world,
+                "",
             )
             return
-        if tp_world != 1 or cp_world != 1:
-            if backend != "none":
-                self.record_group_execution(OperatorGroup.G5, subpath, backend)
-            return
-        with self._lock:
-            evidence = self._subpath(OperatorGroup.G5, subpath)
-            changed = not evidence.topology
-            if evidence.call_count == 0:
-                evidence.actual_backend = "none"
-                evidence.topology = {"tp_world": tp_world, "cp_world": cp_world}
-        if changed:
-            self._persist_readback()
+        if _local_collective(subpath, tp_world, cp_world):
+            self.publish_group_execution(
+                GroupExecution(
+                    OperatorGroup.G5,
+                    subpath,
+                    "none",
+                    0,
+                    topology={"tp_world": tp_world, "cp_world": cp_world},
+                ),
+                execution_mode="eager",
+            )
+        elif backend != "none":
+            self.record_group_execution(OperatorGroup.G5, subpath, backend)
 
     def execute_group(
         self,
@@ -386,7 +453,11 @@ class FrameworkOperatorIntegration:
         except UnsupportedGroupPath as exc:
             if profile_only and not self.fail_on_fallback and native is not None:
                 return native()
-            return self._fallback_group(group, subpath, native, str(exc), coupled_collective)
+            # Dynamo 2.10 cannot trace str(Exception) under fullgraph.
+            reason = (
+                exc.args[0] if exc.args and isinstance(exc.args[0], str) else "UnsupportedGroupPath"
+            )
+            return self._fallback_group(group, subpath, native, reason, coupled_collective)
         compiling = torch._dynamo.is_compiling()
         provenance = _execution_provenance(
             selected=provenance_source or operator,
@@ -397,25 +468,57 @@ class FrameworkOperatorIntegration:
         )
         if profile_only or _contains_profile_only(provenance):
             return result
-        # Group evidence must retain explicit production IDs. The manifest
-        # resolver normally filters those as placeholders for legacy modules.
-        observed, ambiguous = resolve_backend_evidence(provenance, None, None, subpath)
-        if fallback_reasons(provenance) or ambiguous:
-            reason = (
-                "operator reported conflicting backend evidence"
-                if ambiguous
-                else f"operator reported fallback to {observed or 'native'}"
-            )
-            # Provenance alone does not establish that a native retry is safe.
-            self._fallback_group(group, subpath, None, reason, coupled_collective, result=result)
-            return result
-        self.record_group_execution(
-            group,
-            subpath,
-            observed or backend,
-            dependency=_output_dependency(result),
+        self._record_group_result(
+            group, subpath, backend, provenance, coupled_collective, result=result
         )
         return result
+
+    def _record_group_result(
+        self,
+        group: OperatorGroup,
+        subpath: str,
+        backend: str | None,
+        provenance: Mapping[str, Any],
+        coupled_collective: str | None,
+        *,
+        result: Any = None,
+        execution_mode: str = "eager",
+        call_count: int = 1,
+    ) -> None:
+        # Retain explicit production IDs even when the manifest resolver would
+        # otherwise treat them as placeholders.
+        observed, ambiguous = resolve_backend_evidence(provenance, None, None, subpath)
+        actual = observed or (backend.strip() if isinstance(backend, str) else "")
+        reasons = fallback_reasons(provenance)
+        if ambiguous:
+            reason = "operator reported conflicting backend evidence"
+        elif reasons or ".production." in actual or actual.startswith("native."):
+            reason = (
+                reasons[0]
+                if reasons and reasons[0]
+                else f"operator reported fallback to {observed or 'native'}"
+            )
+        elif (
+            not actual
+            or actual.endswith(".unidentified")
+            or actual in ("none", "unobserved", "unidentified", "unknown")
+        ):
+            raise RuntimeError(f"{group.value}.{subpath} has no backend ID for readback")
+        elif not actual.startswith("rlkernel."):
+            raise RuntimeError(f"{group.value}.{subpath} unexpected backend {actual}")
+        else:
+            self.record_group_execution(
+                group,
+                subpath,
+                actual,
+                dependency=_output_dependency(result),
+                provenance=provenance,
+                execution_mode=execution_mode,
+                call_count=call_count,
+            )
+            return
+        # A completed operator cannot be retried safely, even in relaxed mode.
+        self._fallback_group(group, subpath, None, reason, coupled_collective, result=result)
 
     def _fallback_group(
         self,
@@ -615,7 +718,7 @@ class FrameworkOperatorIntegration:
                 subpath,
                 run_operator,
                 None if native is None else lambda: native(*args, **kwargs),
-                backend=getattr(operator, "backend_id", f"rlkernel.{subpath}"),
+                backend=getattr(operator, "backend_id", ""),
                 coupled_collective="ffn_collective" if normalized == "ffn" else None,
                 provenance_source=operator,
                 profile_only=profile_only,
@@ -697,19 +800,10 @@ class FrameworkOperatorIntegration:
         call_count: int = 1,
     ) -> None:
         """Record completed operator calls outside Dynamo tracing."""
-        if call_count < 1:
+        if type(call_count) is not int or call_count < 1:
             raise ValueError("operator execution call_count must be positive")
 
         normalized = module.strip().lower()
-        if self.plan.uses_group_routing:
-            group, subpath = _MODULE_GROUPS[normalized]
-            if selected is not self._rl_kernel_operators.get(normalized):
-                raise RuntimeError(f"{group.value}.{subpath} did not use the installed operator")
-            backend_id = getattr(selected, "backend_id", None)
-            if not isinstance(backend_id, str) or not backend_id.strip():
-                raise RuntimeError(f"{group.value}.{subpath} has no backend ID for readback")
-            self.record_group_execution(group, subpath, backend_id)
-            return
         implementation = self.plan.implementation_for(normalized, self.target)
         if implementation is Implementation.RL_KERNEL and (
             selected is not self._rl_kernel_operators.get(normalized)
@@ -721,6 +815,30 @@ class FrameworkOperatorIntegration:
         if execution_mode not in {"eager", "compiled_cuda_graph", "compiled_hip_graph"}:
             raise ValueError(f"unknown execution mode {execution_mode!r}")
         backend_id = getattr(selected, "backend_id", None)
+        if self.plan.uses_group_routing:
+            group, subpath = _MODULE_GROUPS[normalized]
+            if not self.plan.group_enabled(group):
+                raise RuntimeError(f"{group.value}.{subpath} is disabled")
+            provenance = _execution_provenance(selected=selected, args=(), kwargs={}, result=None)
+            if execution_provenance is not None:
+                # Keep the two sources separate so an override cannot erase fallback evidence.
+                supplied = dict(execution_provenance)
+                if provenance:
+                    supplied["operator_provenance"] = provenance
+                provenance = supplied
+            if _contains_profile_only(provenance):
+                self.record_profile_call(normalized)
+                return
+            self._record_group_result(
+                group,
+                subpath,
+                backend_id,
+                provenance,
+                "ffn_collective" if normalized == "ffn" else None,
+                execution_mode=execution_mode,
+                call_count=call_count,
+            )
+            return
         if not isinstance(backend_id, str) or not backend_id.strip():
             backend_id = (
                 f"{self.framework}.production.{normalized}"
@@ -735,42 +853,20 @@ class FrameworkOperatorIntegration:
         observed_backend, ambiguous = resolve_backend_evidence(
             provenance, backend_id, self.framework, normalized
         )
-        phase = resolve_observed_phase(self.target, provenance)
         reasons = fallback_reasons(provenance)
         actual_backend = observed_backend or backend_id
         strict = implementation is Implementation.RL_KERNEL
         should_report = False
-        # Repeated phase switches add no evidence, but a change in strict
-        # readiness must still reach disk even on an already observed route.
-        route_fingerprint: tuple[Any, ...] = ()
-        if strict:
-            route_fingerprint = (
-                backend_id,
-                _runtime_platform(provenance),
-                deterministic_projection_verified(provenance),
-                _contains_triton(provenance),
-            )
         with self._lock:
-            self._counts[normalized] += call_count
-            case = self.plan.cases[normalized]
-            self._readbacks[normalized] = OperatorReadback(
-                framework=self.framework,
-                target=self.target,
-                module=normalized,
-                case_id=case.case_id,
-                implementation=implementation.value,
-                backend_id=backend_id,
-                call_count=self._counts[normalized],
-                execution_mode=execution_mode,
-                provenance=provenance,
-                observed_backend=observed_backend,
+            route_changed = self._update_operator_readback(
+                normalized,
+                implementation,
+                backend_id,
+                observed_backend,
+                execution_mode,
+                provenance,
+                call_count,
             )
-            route_changed = self._persisted_route_fingerprints.get(normalized) != route_fingerprint
-            self._persisted_route_fingerprints[normalized] = route_fingerprint
-            history = self._observed_backends[normalized]
-            if observed_backend and (observed_backend, phase) not in history:
-                history[observed_backend, phase] = None
-                route_changed = True
             if ambiguous and normalized not in self._ambiguous_modules:
                 self._ambiguous_modules.add(normalized)
                 route_changed = True
@@ -799,6 +895,51 @@ class FrameworkOperatorIntegration:
             raise RuntimeError(
                 f"{self.framework} {normalized} strict RL-Kernel route reported fallback"
             )
+
+    def _update_operator_readback(
+        self,
+        normalized: str,
+        implementation: Implementation,
+        backend_id: str,
+        observed_backend: str | None,
+        execution_mode: str,
+        provenance: Mapping[str, Any],
+        call_count: int,
+    ) -> bool:
+        """Update Task 9 evidence under the same lock as the group counters."""
+        phase = resolve_observed_phase(self.target, provenance)
+        # Repeated phase switches add no evidence, but a change in strict
+        # readiness must still reach disk even on an already observed route.
+        route_fingerprint: tuple[Any, ...] = ()
+        if implementation is Implementation.RL_KERNEL:
+            route_fingerprint = (
+                backend_id,
+                execution_mode,
+                _runtime_platform(provenance),
+                deterministic_projection_verified(provenance),
+                _contains_triton(provenance),
+            )
+        self._counts[normalized] += call_count
+        case = self.plan.cases[normalized]
+        self._readbacks[normalized] = OperatorReadback(
+            framework=self.framework,
+            target=self.target,
+            module=normalized,
+            case_id=case.case_id,
+            implementation=implementation.value,
+            backend_id=backend_id,
+            call_count=self._counts[normalized],
+            execution_mode=execution_mode,
+            provenance=provenance,
+            observed_backend=observed_backend,
+        )
+        route_changed = self._persisted_route_fingerprints.get(normalized) != route_fingerprint
+        self._persisted_route_fingerprints[normalized] = route_fingerprint
+        history = self._observed_backends[normalized]
+        if observed_backend and (observed_backend, phase) not in history:
+            history[observed_backend, phase] = None
+            route_changed = True
+        return route_changed
 
     def readback(self) -> dict[str, Any]:
         with self._lock:
@@ -877,16 +1018,19 @@ class FrameworkOperatorIntegration:
             checks = dict.fromkeys(required.get(group, ()))
             if group is OperatorGroup.G5 and required_subpaths is None:
                 checks = dict.fromkeys(paths)
-            for name, evidence in [(group.value, aggregate)] + [
-                (f"{group.value}.{path}", paths.get(path, {})) for path in checks
+            for path, evidence in [("", aggregate)] + [
+                (path, paths.get(path, {})) for path in checks
             ]:
+                name = f"{group.value}.{path}" if path else group.value
                 if not evidence.get("installed_hooks"):
                     failures.append(f"{name} missing hook")
                 backend = evidence.get("actual_backend", "unobserved")
                 noop = (
                     group is OperatorGroup.G5
                     and backend == "none"
-                    and evidence.get("tp_world") == evidence.get("cp_world") == 1
+                    and _local_collective(
+                        path, evidence.get("tp_world", 0), evidence.get("cp_world", 0)
+                    )
                     and not evidence.get("fallback")
                 )
                 if noop:

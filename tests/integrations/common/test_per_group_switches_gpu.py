@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""Single-H200 acceptance for the Megatron and vLLM operator boundaries."""
+"""Single-SM90 acceptance for the Megatron and vLLM operator boundaries."""
 
 from __future__ import annotations
 
 import importlib
+import json
 import os
 import subprocess
 import sys
@@ -178,20 +179,24 @@ def _bits(values):
 
 
 @pytest.fixture(scope="module")
-def h200(tmp_path_factory):
+def sm90_device():
+    if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
+        pytest.skip("requires one visible NVIDIA SM90 GPU")
+    if torch.version.hip is not None or torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip("requires NVIDIA SM90")
+    pytest.importorskip("vllm")
+
+
+@pytest.fixture(scope="module")
+def sm90(sm90_device, tmp_path_factory):
     from rl_engine.backends.extension import _C
 
-    if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
-        pytest.skip("requires one visible NVIDIA H200")
-    if "H200" not in torch.cuda.get_device_name() or torch.cuda.get_device_capability() != (9, 0):
-        pytest.skip("requires NVIDIA H200 (SM90)")
     if _C is None or not hasattr(_C, "linear_logp_local_bf16_forward"):
         pytest.skip("requires the SM90 RL-Kernel extension")
     if not dist.is_nccl_available():
         pytest.skip("requires NCCL")
-    pytest.importorskip("vllm")
     pytest.importorskip("megatron.core")
-    run_dir = tmp_path_factory.mktemp("issue872-h200")
+    run_dir = tmp_path_factory.mktemp("issue872-sm90")
     dist.init_process_group("nccl", init_method=f"file://{run_dir / 'nccl'}", rank=0, world_size=1)
     try:
         yield run_dir
@@ -200,12 +205,12 @@ def h200(tmp_path_factory):
 
 
 @pytest.fixture(scope="module")
-def independent_baseline(h200):
+def independent_baseline(sm90):
     from rl_engine.backends.extension import _C
 
     repo = Path(__file__).resolve().parents[3]
-    worktree = h200 / "baseline"
-    output = h200 / "baseline.pt"
+    worktree = sm90 / "baseline"
+    output = sm90 / "baseline.pt"
 
     def git(*args, cwd=repo):
         return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
@@ -231,7 +236,7 @@ def independent_baseline(h200):
                 str(Path(__file__).resolve()),
                 str(worktree),
                 str(output),
-                str(h200 / "baseline-nccl"),
+                str(sm90 / "baseline-nccl"),
             ],
             check=True,
             cwd=worktree,
@@ -320,9 +325,10 @@ def _decoder_block(
 
     class RolloutRow:
         tp_size = 1
+        quant_method = LinearMethod()
 
         def forward(self, x):
-            return LinearMethod().apply(self, x), None
+            return self.quant_method.apply(self, x), None
 
     class RolloutAttention:
         def __init__(self, qkv, output):
@@ -597,7 +603,7 @@ def _prompt_score(integration, hidden, weight):
 )
 @torch.no_grad()
 def test_task12_g1_strict_readback(
-    h200, tmp_path, monkeypatch, framework, case_id, record_property
+    sm90, tmp_path, monkeypatch, framework, case_id, record_property
 ):
     from rl_engine.integrations.common.runtime import FrameworkOperatorIntegration
     from rl_engine.runtime.plan import IntegrationPlan
@@ -634,6 +640,9 @@ def test_task12_g1_strict_readback(
     _assert_sm90_rope(integration.readback(), framework)
     monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(tmp_path))
     assert persist_integration_readback(integration)
+    (path,) = tmp_path.glob("*.json")
+    persisted = json.loads(path.read_text())
+    _assert_sm90_rope(persisted, framework)
     evidence = ReadbackCollector().collect(
         tmp_path,
         side=side,
@@ -645,15 +654,16 @@ def test_task12_g1_strict_readback(
     assert evidence.valid and not evidence.fallback_detected and not evidence.deviated_from_preset
     record_property("readback_valid", evidence.valid)
     record_property("fallback_detected", evidence.fallback_detected)
-    rope = integration.readback()["groups"]["G1"]["subpaths"]["rope"]
+    rope = persisted["groups"]["G1"]["subpaths"]["rope"]
     record_property("rope_backend", rope["actual_backend"])
     record_property("rope_calls", rope["call_count"])
+    record_property("rope_subpath", json.dumps(rope, sort_keys=True))
 
 
 @pytest.mark.parametrize("framework", ["megatron", "vllm"])
 @pytest.mark.parametrize("group", ["G1", "G2", "G3", "G4"])
 @torch.no_grad()
-def test_independent_gpu_groups(h200, monkeypatch, group, framework):
+def test_independent_gpu_groups(sm90, monkeypatch, group, framework):
     from rl_engine.integrations.common.runtime import FrameworkOperatorIntegration
     from rl_engine.runtime.plan import IntegrationPlan
 
@@ -683,14 +693,20 @@ def test_independent_gpu_groups(h200, monkeypatch, group, framework):
 def _assert_sm90_rope(payload, framework):
     rope = payload["groups"]["G1"]["subpaths"]["rope"]
     assert rope["actual_backend"] == "rlkernel.rope.aligned.v1"
-    assert not rope["fallback"] and not rope["fallback_reason"]
+    assert rope["fallback"] is False and rope["fallback_reason"] is None
+    hook = (
+        "megatron.core.transformer.attention.apply_rotary_pos_emb"
+        if framework == "megatron"
+        else "vllm.RotaryEmbedding.forward_cuda"
+    )
+    assert rope["installed_hooks"] == [hook]
     assert rope["call_count"] == (2 if framework == "megatron" else 1)
     assert not payload["deviated_from_preset"]
 
 
 @pytest.mark.parametrize("framework", ["megatron", "vllm"])
 @torch.no_grad()
-def test_strict_sm90_decoder(h200, monkeypatch, framework):
+def test_strict_sm90_decoder(sm90, monkeypatch, framework):
     from rl_engine.integrations.common.runtime import FrameworkOperatorIntegration
     from rl_engine.runtime.plan import IntegrationPlan
 
@@ -711,7 +727,7 @@ def test_strict_sm90_decoder(h200, monkeypatch, framework):
 
 @pytest.mark.parametrize("framework", ["megatron", "vllm"])
 @torch.no_grad()
-def test_cuda_strict_rejects_partial_rope(h200, monkeypatch, framework):
+def test_cuda_strict_rejects_partial_rope(sm90, monkeypatch, framework):
     from rl_engine.integrations.common.runtime import FrameworkOperatorIntegration
     from rl_engine.runtime.plan import IntegrationPlan
 
@@ -741,7 +757,7 @@ def test_cuda_strict_rejects_partial_rope(h200, monkeypatch, framework):
 
 @pytest.mark.parametrize("framework", ["megatron", "vllm"])
 @torch.no_grad()
-def test_single_rank_g5_noop(h200, monkeypatch, framework):
+def test_single_rank_g5_noop(sm90, monkeypatch, framework):
     from rl_engine.integrations.common.runtime import FrameworkOperatorIntegration
     from rl_engine.runtime.plan import IntegrationPlan
 
@@ -773,7 +789,7 @@ def _assert_bitwise(actual, expected):
 
 
 @pytest.mark.parametrize("packed", [False, True])
-def test_sm90_gqa_rotations_and_gradients(h200, packed):
+def test_sm90_gqa_rotations_and_gradients(sm90, packed):
     from rl_engine.integrations.common.rope import sm90_rope_operator
     from rl_engine.integrations.engines.rollout.vllm.runtime import _sm90_rotary_embedding
     from rl_engine.integrations.engines.train.megatron.runtime import _sm90_megatron_rope
@@ -805,9 +821,27 @@ def test_sm90_gqa_rotations_and_gradients(h200, packed):
         torch.testing.assert_close(dx.float(), reference.reshape_as(dx), rtol=0.004, atol=1e-6)
 
 
+@pytest.mark.parametrize("exact", [False, True])
+@pytest.mark.parametrize("max_seqlen", [None, 4])
+def test_sm90_packed_rope_clamps_masked_tail(sm90, exact, max_seqlen):
+    from rl_engine.integrations.common.rope import sm90_rope_operator
+    from rl_engine.integrations.engines.train.megatron.runtime import _sm90_megatron_rope
+
+    op = sm90_rope_operator()
+    _, _, rand = _fixed_inputs()
+    x = rand(9, 2, HIDDEN)
+    cu = torch.tensor([0, 3, 7], device="cuda", dtype=torch.int32)
+    angles = rand(7 if exact else 4, HIDDEN // 2).float()
+    freqs = angles.repeat(1, 2)[:, None, None, :]
+    output = _sm90_megatron_rope(op, x, freqs, cu, None, max_seqlen=max_seqlen)
+    positions = [0, 1, 2, 3, 4, 5, 6, 6, 6] if exact else [0, 1, 2, 0, 1, 2, 3, 3, 3]
+    expected = op.forward_from_freqs(x.transpose(0, 1), angles[positions])
+    assert torch.equal(output, expected.transpose(0, 1))
+
+
 @pytest.mark.parametrize(("rows", "seed"), PARITY_CASES)
 @torch.no_grad()
-def test_legacy_native_rope_unchanged(h200, independent_baseline, monkeypatch, rows, seed):
+def test_legacy_native_rope_unchanged(sm90, independent_baseline, monkeypatch, rows, seed):
     from rl_engine.integrations.engines.rollout.vllm.adapter import VllmIntegration
     from rl_engine.integrations.engines.train.megatron.adapter import MegatronIntegration
     from rl_engine.runtime.plan import IntegrationPlan
@@ -829,7 +863,7 @@ def test_legacy_native_rope_unchanged(h200, independent_baseline, monkeypatch, r
 @pytest.mark.parametrize(("rows", "seed"), PARITY_CASES)
 @torch.no_grad()
 def test_chained_decoder_block_bitwise_parity(
-    h200, independent_baseline, monkeypatch, rows, seed, record_property
+    sm90, independent_baseline, monkeypatch, rows, seed, record_property
 ):
     from rl_engine.integrations.common.runtime import FrameworkOperatorIntegration
     from rl_engine.runtime.plan import IntegrationPlan
@@ -875,7 +909,7 @@ def test_chained_decoder_block_bitwise_parity(
 @pytest.mark.parametrize("mode", ["strict", "relaxed"])
 @pytest.mark.parametrize("stage", ["pre", "post"])
 @torch.no_grad()
-def test_real_vllm_sampler_fallback(h200, monkeypatch, mode, stage):
+def test_real_vllm_sampler_fallback(sm90, monkeypatch, mode, stage):
     from vllm.v1.sample.sampler import Sampler
 
     from rl_engine.integrations.common.runtime import (
@@ -937,7 +971,7 @@ def test_real_vllm_sampler_fallback(h200, monkeypatch, mode, stage):
         assert readback["deviated_from_preset"] == (mode == "relaxed")
 
 
-def test_inductor_fullgraph_strict_provenance_failure(h200):
+def test_inductor_fullgraph_strict_provenance_failure(sm90):
     from rl_engine.integrations.common.runtime import FrameworkOperatorIntegration
     from rl_engine.runtime.plan import IntegrationPlan
 
@@ -963,7 +997,7 @@ def test_inductor_fullgraph_strict_provenance_failure(h200):
 
 @pytest.mark.parametrize("backend", ["eager", "inductor"])
 @torch.no_grad()
-def test_fullgraph_real_vllm_rmsnorm_relaxed_fallback(h200, backend):
+def test_fullgraph_real_vllm_rmsnorm_relaxed_fallback(sm90_device, backend):
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.model_executor.layers.layernorm import RMSNorm
 
@@ -999,10 +1033,10 @@ def test_fullgraph_real_vllm_rmsnorm_relaxed_fallback(h200, backend):
         norm_report = report["groups"]["G1"]["subpaths"]["rmsnorm"]
         assert norm_report["call_count"] == count
         assert norm_report["fallback"] and report["deviated_from_preset"]
+        assert norm_report["fallback_reason"] == "strict RMSNorm requires an affine weight"
 
 
-@torch.no_grad()
-def test_fullgraph_installed_vllm_rmsnorm_records_success(h200, monkeypatch):
+def _install_vllm_g1(monkeypatch):
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.model_executor.layers.layernorm import RMSNorm
     from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding
@@ -1019,6 +1053,81 @@ def test_fullgraph_installed_vllm_rmsnorm_records_success(h200, monkeypatch):
     with set_current_vllm_config(VllmConfig()):
         norm = RMSNorm(HIDDEN, dtype=torch.bfloat16).cuda()
         rope = RotaryEmbedding(HIDDEN, HIDDEN, ROWS, 10000.0, True, torch.bfloat16).cuda()
+    return integration, norm, rope
+
+
+@torch.no_grad()
+def test_vllm_dummy_and_capture_cannot_satisfy_g1(sm90, monkeypatch, tmp_path):
+    from rl_engine.integrations.engines.rollout.vllm import runtime as vrun
+    from rl_engine.validation.ablation.engines.worker_io import persist_integration_readback
+    from rl_engine.validation.ablation.readback import ReadbackCollector
+    from rl_engine.validation.ablation.selection import GroupSelection
+
+    integration, norm, rope = _install_vllm_g1(monkeypatch)
+    hidden, _, _ = _fixed_inputs()
+    positions = torch.arange(ROWS, device="cuda")
+
+    def forward():
+        normalized = norm(hidden)
+        return rope.forward_cuda(positions, normalized.clone(), normalized.clone())
+
+    compiled = torch.compile(forward, backend="eager", fullgraph=True)
+    graph = torch.cuda.CUDAGraph()
+
+    def dummy(*, is_profile=False):
+        if is_profile:
+            forward()
+            return compiled()
+        with torch.cuda.graph(graph):
+            output = compiled()
+        graph.replay()
+        return output
+
+    runner = NS(_dummy_run=dummy)
+    vrun._patch_ffn_dummy_run(NS(model_runner=runner))
+    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(tmp_path))
+    integration.activate_persistence()
+
+    def valid():
+        assert persist_integration_readback(integration)
+        (path,) = tmp_path.glob("*.json")
+        assert (
+            json.loads(path.read_text())["groups"]["G1"] == integration.readback()["groups"]["G1"]
+        )
+        return (
+            ReadbackCollector()
+            .collect(
+                tmp_path,
+                side="rollout",
+                selection=GroupSelection.from_groups(["G1"]),
+                require_strict=True,
+                enforce=False,
+            )
+            .valid
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        runner._dummy_run(is_profile=True)
+    torch.cuda.current_stream().wait_stream(stream)
+    with pytest.raises(RuntimeError, match="G1.rope unobserved"):
+        integration.assert_groups_ready()
+    assert not valid()
+    runner._dummy_run()
+    assert integration.readback()["groups"]["G1"]["call_count"] == 0
+    assert not valid()
+    for count in (1, 2):
+        graph.replay()
+        integration.assert_groups_ready()
+        assert valid()
+        paths = integration.readback()["groups"]["G1"]["subpaths"]
+        assert paths["rope"]["call_count"] == paths["rmsnorm"]["call_count"] == count
+
+
+@torch.no_grad()
+def test_fullgraph_installed_vllm_rmsnorm_records_success(sm90, monkeypatch):
+    integration, norm, rope = _install_vllm_g1(monkeypatch)
     hidden, _, _ = _fixed_inputs()
     expected = torch.nn.functional.rms_norm(hidden, (HIDDEN,), norm.weight, norm.variance_epsilon)
     compiled = torch.compile(norm, fullgraph=True, backend="inductor")
@@ -1036,7 +1145,7 @@ def test_fullgraph_installed_vllm_rmsnorm_records_success(h200, monkeypatch):
 
 
 @torch.no_grad()
-def test_inductor_fullgraph_real_vllm_rmsnorm_strict_rejection(h200):
+def test_inductor_fullgraph_real_vllm_rmsnorm_strict_rejection(sm90_device):
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.model_executor.layers.layernorm import RMSNorm
 
@@ -1074,7 +1183,7 @@ def test_inductor_fullgraph_real_vllm_rmsnorm_strict_rejection(h200):
 
 
 @torch.no_grad()
-def test_cuda_o_proj_stages_then_falls_back_to_native_row(h200, monkeypatch):
+def test_cuda_o_proj_stages_then_falls_back_to_native_row(sm90, monkeypatch):
     from unittest.mock import Mock
 
     from vllm.distributed import parallel_state
@@ -1099,7 +1208,7 @@ def test_cuda_o_proj_stages_then_falls_back_to_native_row(h200, monkeypatch):
             return torch.nn.functional.linear(x, layer.weight, bias)
 
     class Row:
-        # Model a TP row boundary with a real singleton CUDA collective on one H200.
+        # Model a TP row boundary with a real singleton CUDA collective on one SM90 GPU.
         input_is_parallel = reduce_results = return_bias = True
         tp_size = 2
         tp_rank = 0

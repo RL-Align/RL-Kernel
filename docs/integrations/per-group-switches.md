@@ -61,9 +61,11 @@ the kernel's table index correct even when Q and K have different head counts.
 
 Megatron supports unfused SBHD and CP=1 packed THD with cumulative sequence
 lengths. For THD, a shared frequency table restarts at each sequence and a
-full packed table retains per-token offsets. Partial or interleaved rotation,
-MLA, inverse rotation, non-unit scaling and fused Megatron RoPE are outside
-this contract. The legacy CUDA case API and the ROCm route are unchanged.
+full packed table retains per-token offsets. Rows beyond the final cumulative
+length use clamped frequency indices, matching Megatron's masked padding.
+Partial or interleaved rotation, MLA, inverse rotation, non-unit scaling and
+fused Megatron RoPE are outside this contract. The legacy CUDA case API
+and the ROCm route are unchanged.
 
 For an unsupported route, strict mode rejects the call before native
 execution. A rejected first call leaves zero executions and `unobserved`.
@@ -76,11 +78,21 @@ a reason and `deviated_from_preset=True`. This can satisfy
 `readback()["groups"]` reports installed hooks, the observed backend, call
 counts, and fallback reasons by subpath. `assert_groups_ready()` checks the
 required subpaths after a workload runs. An unused subpath reports
-`unobserved`. A G5 collective can satisfy readiness with zero calls when
-the runtime explicitly confirms both TP and CP are 1.
-Compiled calls record executions when the graph runs. CUDA Graph capture
-records the calls made during capture. Raw CUDA Graph replay does not
-re-enter the host callbacks, so replay does not increment those counts.
+`unobserved`. G5 as a whole can satisfy readiness with zero calls only when
+the runtime confirms TP=CP=1. With TP=1 and CP>1, output projection and
+vocabulary reduction are local. The CP collective still requires execution.
+
+In vLLM, dummy runs and profiling cannot satisfy group readiness. During
+CUDA or HIP graph capture the worker saves the grouped calls on the graph.
+It publishes them after each successful replay for a real request. This
+also applies when a dummy forward first traces a compiled model.
+
+Both `execute()` and `record_execution()` require an identifiable backend.
+Conflicting backend reports and reported fallback after execution cause an
+error without retrying the operator. The run manifest receives the module
+counts, execution mode, observed backend and phase history for attention,
+FFN and selected-token logp. The top-level `observed_fallbacks` list also
+includes native fallbacks on other grouped subpaths.
 
 In relaxed mode, a supported native fallback records its reason and sets
 `deviated_from_preset`. A native FFN fallback also records the deviation on
@@ -137,8 +149,9 @@ G2 with G5 disabled, compare `{G1,G2,G3,G4}` with `{G1,G3,G4}`. Report the
 G5-off condition with the result.
 
 Run `tests/integrations/common/test_per_group_switches_gpu.py` with one
-visible H200 and an SM90 build. Set `RL_KERNEL_GROUP_BASELINE` to a local
-revision of `areal-dev` if the `upstream/areal-dev` ref is unavailable.
+visible NVIDIA SM90 GPU (H100 or H200) and an SM90 build.
+Set `RL_KERNEL_GROUP_BASELINE` to a local revision of `areal-dev` if the
+`upstream/areal-dev` ref is unavailable.
 The parity test loads its merge base in a separate process. It requires
 unchanged native sources so that both trees can load the same extension.
 

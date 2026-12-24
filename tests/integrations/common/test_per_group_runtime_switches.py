@@ -1757,8 +1757,29 @@ def test_vllm_o_proj_falls_back_to_whole_row_forward(monkeypatch, vllm_modules, 
             return (x @ w.T) * 2
 
         monkeypatch.setattr(rocm_gemm, "det_gemm_linear_all_reduce_inference", fused)
+        register = Mock(return_value=30)
+        monkeypatch.setattr(rocm_gemm, "register_det_gemm_all_reduce_staging", register)
+        # Exercise the production import path with G2 + G5 but no G1.
+        for module, attrs in (
+            ("layernorm", NS(RMSNorm=NS(forward_native=None))),
+            ("linear", NS(UnquantizedLinearMethod=Method, RowParallelLinear=Row)),
+            ("rotary_embedding", NS(RotaryEmbedding=object)),
+        ):
+            monkeypatch.setitem(sys.modules, f"vllm.model_executor.layers.{module}", attrs)
+        config = NS(
+            model_config=NS(enforce_eager=False), compilation_config=NS(mode=1, cudagraph_mode=1)
+        )
+        monkeypatch.setitem(
+            sys.modules,
+            "vllm.config",
+            NS(
+                CompilationMode=NS(NONE=0),
+                CUDAGraphMode=NS(NONE=0),
+                get_current_vllm_config_or_none=lambda: config,
+            ),
+        )
     vrun._patch_qwen3_strict_model(
-        rms_norm_cls=NS(forward_native=None),
+        rms_norm_cls=None if rocm else NS(forward_native=None),
         linear_method_cls=Method,
         attention_cls=Attention,
         row_parallel_cls=Row,
@@ -1768,8 +1789,9 @@ def test_vllm_o_proj_falls_back_to_whole_row_forward(monkeypatch, vllm_modules, 
     )
     row = Attention().o_proj
     if rocm:
-        setattr(row, vrun._STRICT_O_PROJ_COMPILED_COLLECTIVE_SLOT, 30)
-        setattr(row, vrun._STRICT_O_PROJ_FUSED_ALL_REDUCE_MARKER, True)
+        register.assert_called_once_with(9, staging)
+        assert getattr(row, vrun._STRICT_O_PROJ_COMPILED_COLLECTIVE_SLOT) == 30
+        assert getattr(row, vrun._STRICT_O_PROJ_FUSED_ALL_REDUCE_MARKER)
     x = torch.ones(2, 4)
     torch.testing.assert_close(row.forward(x)[0], 2 * x)
     assert getattr(row, vrun._STRICT_DIRECT_STAGING_MARKER) is (not rocm)
@@ -1783,3 +1805,51 @@ def test_vllm_o_proj_falls_back_to_whole_row_forward(monkeypatch, vllm_modules, 
         item = report["groups"][group]["subpaths"][path]
         assert item["fallback"] and item["call_count"] == 2
         assert "matching hidden and weight dimensions" in item["fallback_reason"]
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_vllm_alternate_o_proj_method_is_not_det_gemm(strict):
+    plan = IntegrationPlan.from_mode("strict") if strict else IntegrationPlan.from_groups("G2")
+    integration = _integration("vllm", plan)
+
+    class Method:
+        def apply(self, layer, x, bias=None):
+            raise AssertionError("unexpected unquantized method")
+
+    class Alternate(Method):
+        def apply(self, layer, x, bias=None):
+            return x + 4
+
+    class Row:
+        tp_size = 1
+        weight = torch.eye(4)
+        quant_method = Alternate()
+
+        def forward(self, x):
+            return self.quant_method.apply(self, x)
+
+    class Attention:
+        def __init__(self):
+            self.qkv_proj = NS()
+            self.o_proj = Row()
+
+    vrun._patch_qwen3_strict_model(
+        rms_norm_cls=NS(forward_native=None),
+        linear_method_cls=Method,
+        attention_cls=Attention,
+        row_parallel_cls=Row,
+        integration=integration,
+        use_strict_norm=False,
+        deterministic_collectives=False,
+        det_gemm=Mock(),
+    )
+    x = torch.ones(2, 4)
+    row = Attention().o_proj
+    if strict:
+        with pytest.raises(RuntimeError, match="patched unquantized"):
+            row.forward(x)
+    else:
+        torch.testing.assert_close(row.forward(x), x + 4)
+    evidence = integration.readback()["groups"]["G2"]["subpaths"]["o_proj"]
+    assert evidence["fallback"] and evidence["call_count"] == int(not strict)
+    assert evidence["actual_backend"] == ("unobserved" if strict else "vllm.production.o_proj")
