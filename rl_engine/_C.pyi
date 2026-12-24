@@ -64,6 +64,11 @@ def fused_softcap_linear_logp_sm90(
     bias: torch.Tensor | None,
     output_multiplier: float,
     softcap: float,
+    partials_only: bool = False,
+    save_projection: bool = False,
+) -> list[torch.Tensor]: ...
+def merge_softcap_linear_logp_sm90(
+    part_max: torch.Tensor, part_sum: torch.Tensor, part_zt: torch.Tensor
 ) -> list[torch.Tensor]: ...
 def fused_linear_logp_sm90_backward(
     grad_logp: torch.Tensor,

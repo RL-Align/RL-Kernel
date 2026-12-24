@@ -1115,6 +1115,8 @@ if _TRITON_AVAILABLE:
         BLOCK_N: tl.constexpr,
         BLOCK_K: tl.constexpr,
         PROMOTE_INPUTS: tl.constexpr,
+        initial_ptr=None,
+        ADD_OUTPUT: tl.constexpr = False,
     ):
         # One program = one output tile, walks the whole K in fixed order.
         # No split-K -> K-accumulation order independent of M -> batch-invariant.
@@ -1124,7 +1126,12 @@ if _TRITON_AVAILABLE:
         offs_k = tl.arange(0, BLOCK_K)
         a_ptrs = a_ptr + (offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak)
         b_ptrs = b_ptr + (offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn)
-        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        if initial_ptr is None:
+            acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        else:
+            # WS2 continuation of one logical GEMM at a BLOCK_K boundary.
+            offset = offs_m[:, None] * N + offs_n[None, :]
+            acc = tl.load(initial_ptr + offset, (offs_m[:, None] < M) & (offs_n[None, :] < N), 0.0)
         for k in range(0, tl.cdiv(K, BLOCK_K)):
             k_rem = K - k * BLOCK_K
             a_mask = (offs_m[:, None] < M) & (offs_k[None, :] < k_rem)
@@ -1137,9 +1144,23 @@ if _TRITON_AVAILABLE:
             acc += tl.dot(a, b, allow_tf32=False)
             a_ptrs += BLOCK_K * stride_ak
             b_ptrs += BLOCK_K * stride_bk
-        c = acc.to(c_ptr.dtype.element_ty)
         c_ptrs = c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn
         mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
+        if ADD_OUTPUT:
+            # dW combines *completed* row-block products. Seeding the dot with
+            # the old dW would change the rounding order at every row cut.
+            # Make the boundary explicit even when the final K loop has
+            # just one iteration. A plain + can fold into the tensor-core dot.
+            prev = tl.load(c_ptrs, mask=mask, other=0.0)
+            acc = tl.inline_asm_elementwise(
+                "add.rn.f32 $0, $1, $2;",
+                constraints="=f,f,f",
+                args=[prev, acc],
+                dtype=tl.float32,
+                is_pure=True,
+                pack=1,
+            )
+        c = acc.to(c_ptr.dtype.element_ty)
         tl.store(c_ptrs, c, mask=mask)
 
 
