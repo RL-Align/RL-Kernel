@@ -12,6 +12,7 @@ of the first milestone; the CPU tests use smaller widths. ``-s`` shows the ratio
 from __future__ import annotations
 
 from dataclasses import replace
+from functools import partial, reduce
 
 import pytest
 import torch
@@ -102,14 +103,8 @@ def _embedder(width, rows, seed, device, dtype=BF16):
 def _embedders(stream, device, dtype=BF16, cross=True, prompt=True):
     width, seed = SIZES[device][stream][0], 10 * STREAMS.index(stream)
     rows = (9 if cross else 6, 4, 1, 2 if cross and prompt else 0)
-    embedders = [
-        _embedder(width, n, seed + i, device, dtype) if n else None for i, n in enumerate(rows)
-    ]
-    return StreamEmbedders(*embedders)
-
-
-def _tensors(embedder):
-    return list(vars(embedder).values())
+    new = partial(_embedder, width, device=device, dtype=dtype)
+    return StreamEmbedders(*(new(n, seed + i) if n else None for i, n in enumerate(rows)))
 
 
 def _table(stream, name, device, dtype=BF16, cross=True):
@@ -159,7 +154,6 @@ def _exact_values(site, table, rows, index):
 
 def _grade(function, oracle, inputs, cotangent, value="elementwise", summed=()):
     """Return the ratio of the value and of each input's gradient. Above 1 misses the tier.
-
     The gradients of the inputs in ``summed`` are a reduction. Zeros, half and 110 % of each
     reference must miss the tier, or the limit says nothing.
     """
@@ -183,19 +177,18 @@ def _grade(function, oracle, inputs, cotangent, value="elementwise", summed=()):
     return ratios
 
 
-def _show(label, ratios):
-    print(label, {name: f"{ratio:.3g}" for name, ratio in ratios.items()})
-
-
-def _check(label, *runs):
-    """Print the largest ratio of each tensor. Compare each one, because ``max`` can skip a NaN."""
-    _show(label, {name: max(run.get(name, 0) for run in runs) for name in runs[0]})
-    missed = [(i, name, x) for i, run in enumerate(runs) for name, x in run.items() if not x <= 1]
+def _check(label, *runs, only=None):
+    """Print the largest ratio of each tensor. Compare each one, or those of the tensor ``only``,
+    because ``max`` can skip a NaN.
+    """
+    print(label, {n: f"{max(run.get(n, 0) for run in runs):.3g}" for n in runs[0]})
+    each = [(i, *item) for i, run in enumerate(runs) for item in run.items()]
+    missed = [(i, name, x) for i, name, x in each if only in (None, name) and not x <= 1]
     assert not missed, (label, missed)
 
 
 def _check_wrong(label, ratios):
-    _show(f"wrong {label}", ratios)
+    print(f"wrong {label}", {name: f"{ratio:.3g}" for name, ratio in ratios.items()})
     assert all(ratio > 1 for ratio in ratios.values()), (label, ratios)
 
 
@@ -233,10 +226,8 @@ def _exact_angles(timesteps, frequency_shift=0):
 
 
 def test_sinusoid_meets_its_tier(device):
-    """FP32 cos and sin are graded on the FP32 angles that they receive.
-
-    From the timestep they miss the FP32 tier, because an angle near 1,000 is only exact to about
-    3e-5. The rounded result, which the model uses, meets its own tier from the timestep.
+    """FP32 cos and sin are graded on the FP32 angles that they receive, which near 1,000 are only
+    exact to about 3e-5. The rounded result, which the model uses, is graded from the timestep.
     """
     timesteps = one_stage_sigmas().to(device) * 1000
     angles, exact = adaln._angles(timesteps), _exact_angles(timesteps)
@@ -246,9 +237,9 @@ def test_sinusoid_meets_its_tier(device):
         "cos and sin": _tier_ratio(fp32, _exact_sinusoid(angles), "elementwise"),
         "bf16": _tier_ratio(bf16, _exact_sinusoid(exact), "elementwise"),
     }
-    from_timestep = _tier_ratio(fp32, _exact_sinusoid(exact), "elementwise")
-    _show(f"sinusoid {device} from the timestep", {"cos and sin": from_timestep})
     _check(f"sinusoid {device}", ratios)
+    from_timestep = _tier_ratio(fp32, _exact_sinusoid(exact), "elementwise")
+    _check_wrong(f"sinusoid {device}", {"cos and sin from the timestep": from_timestep})
     assert _same_bits(bf16, fp32.bfloat16())
 
 
@@ -270,18 +261,67 @@ def _timesteps(field, values, sigma, other_sigma):
     return sigma * 1000 if field == "prompt" else (values * sigma[:, None] * 1000).flatten()
 
 
+def _linears(monkeypatch, function, parameters, cotangent):
+    """Run an embedder through ``function``. Return for each linear the input, the output and their
+    gradients, with one row per call, and then its two parameters and their gradients.
+    """
+    calls, linear = [], F.linear
+
+    def record(x, weight, bias):
+        if not weight.requires_grad:  # another embedder
+            return linear(x, weight, bias)
+        x = x if x.requires_grad else x.detach().requires_grad_()
+        calls.extend([x, linear(x, weight, bias)])
+        return calls[-1]
+
+    leaves = [x.detach().requires_grad_() for x in parameters.values()]
+    with monkeypatch.context() as patch:
+        patch.setattr(F, "linear", record)
+        value = function(**dict(zip(parameters, leaves)))
+    assert [len(x) for x in calls] == [1] * 6 * len(value)
+    sums, given = torch.autograd.grad(value, [*leaves, *calls], cotangent), [*parameters.values()]
+    rows = [torch.cat(part[i::6]).detach() for part in (calls, sums[6:]) for i in range(6)]
+    parts = (rows, rows[6:], given, sums)
+    return [[x for part in parts for x in part[i : i + 2]] for i in (0, 2, 4)]
+
+
+def _grade_linears(linears):
+    """Grade each call of a linear on what it received, and the sums over the calls. Also return
+    the ratios of sums that miss a call or pair the rows of two calls wrongly.
+    """
+    ratios, wrong, gradient = {}, {}, ("reduction", "gradient_accuracy")
+    for i, (x, y, grad_x, grad_y, weight, bias, *sums) in enumerate(linears, 1):
+        x, g, w = x.double(), grad_y.double(), weight.double()
+        exact, pairs, less = g.T @ x, g.roll(1, 0).T @ x, g[1:].T @ x[1:]
+        graded = {"value": (y, x @ w.T + bias.double()), "input": (grad_x, g @ w)}
+        graded |= {"weight": (sums[0][None], exact[None]), "bias": (sums[1][None], g.sum(0)[None])}
+        for name, (actual, reference) in graded.items():
+            kind = ("reduction", "forward_accuracy") if name == "value" else gradient
+            each = [_tier_ratio(*x, *kind) for x in zip(actual, reference, strict=True)]
+            ratios[f"{name}_{i}"] = torch.tensor(each).max().item()  # unlike max(), keeps a NaN
+            assert actual.dtype == BF16
+            for factor in (0, 0.5, 1.1):
+                assert _tier_ratio((reference * factor).bfloat16(), reference, *kind) > 1, name
+        wrong[f"weight_{i}, wrong pairs"] = _tier_ratio(pairs.bfloat16(), exact, *gradient)
+        wrong[f"weight_{i}, a call less"] = _tier_ratio(less.bfloat16(), exact, *gradient)
+        wrong[f"bias_{i}, a call less"] = _tier_ratio(g[1:].sum(0).bfloat16(), g.sum(0), *gradient)
+    return ratios, wrong
+
+
 @every_dtype
 @every_stream
-@pytest.mark.parametrize(
-    "values", [(1.0,), (0.0, 1.0), (0.0, 0.3, 1.0)], ids=["one", "two", "three"]
-)
-@pytest.mark.parametrize("samples", [1, 2])
-def test_embedding_meets_its_tier(device, stream, samples, values, dtype):
-    """Every embedder, with the gradients of its parameters over all of its one-row calls."""
+@pytest.mark.parametrize("samples, count", [(1, 1), (1, 2), (2, 1), (1, 3), (2, 3), (4, 4)])
+def test_embedding_meets_its_tier(device, monkeypatch, stream, samples, count, dtype):
+    """The whole MLP in FP32, and each linear on what it received in BF16. No tier covers three BF16
+    roundings in a row, so the BF16 gradients of the whole MLP are only printed.
+    """
+    values = (0.3, 0.126, 0.0, 1.0)[-count:]
     table, runs = compact_mask(_mask(4, *[values] * samples, device=device)), []
+    label, linears = f"embedding {device} {stream} {dtype}, {samples} x {count}", []
     for i, first in enumerate((1.0, 0.9937, 0.909375, 0.725, 0.421875, 0.1, 0.0007, 0.0)):
         embedders = _embedders(stream, device, dtype, cross=i % 2 == 0)
-        sigma, other = (_sigma(*x[:samples], device=device) for x in ((first, 0.6), (0.3, 1)))
+        sigmas = ((first, 0.6, 0.25, 0.9), (0.3, 1, 0.8, 0.45))
+        sigma, other = (_sigma(*x[:samples], device=device) for x in sigmas)
         for field in ("block", "embedding", "av_scale_shift", "av_gate", "prompt"):
             name = "block" if field == "embedding" else field
             if getattr(embedders, name) is None:
@@ -293,16 +333,59 @@ def test_embedding_meets_its_tier(device, stream, samples, values, dtype):
 
             def rows(**leaves):
                 new = replace(embedders, **{name: TimestepEmbedder(**{**every, **leaves})})
-                result = prepare_stream(new, table, sigma=sigma, other_sigma=other, **SCALES)
-                return getattr(result, field)
+                rows = prepare_stream(new, table, sigma=sigma, other_sigma=other, **SCALES)
+                return getattr(rows, field)
 
             def oracle(**leaves):
-                results = _exact_embedding(sinusoid, {**every, **leaves}.values())
-                return results[field == "embedding"]
+                rows = _exact_embedding(sinusoid, {**every, **leaves}.values())
+                return rows[field == "embedding"]
 
             cotangent = _normal((len(sinusoid), len([*used.values()][-1])), 7 + i, device)
             runs.append(_grade(rows, oracle, used, cotangent, "reduction"))
-    _check(f"embedding {device} {stream} {dtype}, {samples} x {len(values)}", *runs)
+            if dtype == BF16 and field != "embedding":
+                ratios, wrong = _grade_linears(_linears(monkeypatch, rows, used, cotangent))
+                linears.append(ratios)
+                if i == 0 and len(sinusoid) > 1:
+                    _check_wrong(f"{label} {field}", wrong)
+    _check(label, *runs, only="value" if dtype == BF16 else None)
+    if dtype == BF16:
+        _check(f"{label}, per linear", *linears)
+
+
+@every_stream
+def test_gradients_of_the_calls_are_added_in_fp32(device, monkeypatch, stream):
+    """One large gradient between small ones, which a BF16 sum drops one after another. The tier
+    shows such a sum only for some inputs, so this compares the bits.
+    """
+    embedder, steps = _embedders(stream, device).block, torch.arange(1, 17, device=device) * 62.5
+    scale = torch.tensor([2.0**-9] * 8 + [1] + [2.0**-9] * 7, device=device, dtype=BF16)
+    scaled = _normal((16, len(embedder.bias_3)), 1, device) * scale[:, None]
+
+    def added(terms, dtype):
+        return reduce(torch.add, (term.to(dtype) for term in terms)).bfloat16()
+
+    rows, given = lambda **x: adaln._embed(steps, TimestepEmbedder(**x))[0], vars(embedder)
+    for x, _, _, g, _, _, *sums in _linears(monkeypatch, rows, given, scaled):
+        # Each product is exact in FP32 and rounded once, as in a BF16 call with one row.
+        products = [(b.float()[:, None] * a.float()).bfloat16() for a, b in zip(x, g)]
+        for actual, terms in zip(sums, (products, list(g))):
+            assert _same_bits(actual, added(terms, FP32))
+            for order in (terms, terms[::-1]):
+                assert (added(order, BF16) != actual).double().mean() > 0.2
+
+
+@every_stream
+def test_frozen_stream_has_the_rows_of_timestep_zero(device, stream):
+    """A frozen stream has sigma 0 and a mask of zeros. Its gate follows the other stream."""
+    frozen = _stream(stream, device, (0.0,), sigmas={**SIGMAS, stream: 0.0})
+    moving, embedders = _stream(stream, device, (1.0,)), _embedders(stream, device)
+    sinusoid = (torch.arange(256, device=device) < 128)[None]  # cos 0 and sin 0
+    for field in ("block", "av_scale_shift", "prompt"):
+        exact = _exact_embedding(sinusoid, vars(getattr(embedders, field)).values())[0]
+        ratios = [_tier_ratio(getattr(x, field), exact, "reduction") for x in (frozen, moving)]
+        _check(f"frozen {device} {stream}", {field: ratios[0]})
+        _check_wrong(f"frozen {device} {stream}", {field: ratios[1]})
+    assert _same_bits(frozen.av_gate, moving.av_gate)
 
 
 @every_stream
@@ -310,7 +393,7 @@ def test_wrong_timesteps_fail_the_embedding(device, monkeypatch, stream):
     """Each variant runs through ``prepare_stream`` and is graded against the right timestep."""
     embedders, table = _embedders(stream, device), compact_mask(_mask(4, (1.0,), device=device))
     sigma, sinusoid = _sigma(0.725, device=device), adaln._sinusoid
-    exact = _exact_embedding(sinusoid(sigma * 1000, BF16), _tensors(embedders.block))[0]
+    exact = _exact_embedding(sinusoid(sigma * 1000, BF16), vars(embedders.block).values())[0]
 
     def ratio(sigma=sigma, function=sinusoid, **scales):
         monkeypatch.setattr(adaln, "_sinusoid", function)
@@ -318,13 +401,10 @@ def test_wrong_timesteps_fail_the_embedding(device, monkeypatch, stream):
         rows = prepare_stream(embedders, table, sigma=sigma, other_sigma=sigma, **scales).block
         return _tier_ratio(rows, exact, "reduction")
 
-    def frequency_shift(timesteps, dtype):
-        return _exact_sinusoid(_exact_angles(timesteps, 1)).to(dtype)
-
     assert ratio() <= 1
     wrong = {
         "sine first": ratio(function=lambda t, dtype: sinusoid(t, dtype).roll(128, -1)),
-        "frequency shift": ratio(function=frequency_shift),
+        "frequency shift": ratio(function=lambda t, d: _exact_sinusoid(_exact_angles(t, 1)).to(d)),
         "no factor 1,000": ratio(timestep_scale=1),
         "sigma + 1 %": ratio(sigma * 1.01),
         "timestep 0": ratio(sigma * 0),
@@ -338,24 +418,16 @@ def test_streams_use_the_right_sigma(device, stream):
     """Two samples with different sigmas. Only the gate uses the sigma of the other stream."""
     right = _stream(stream, device, (1.0,), (0.0, 1.0))
     own, other = (_sigma(x, x / 2, device=device) for x in (SIGMAS[stream], SIGMAS[OTHER[stream]]))
-    values, table = _sigma(0, 1, device=device), _table(stream, "av", device)
+    values, embedders = _sigma(0, 1, device=device), _embedders(stream, device)
     tokens = _mask(SIZES[device][stream][1], (1.0,), (0.0, 1.0), device=device)[..., 0]
     timesteps = _timesteps("block", values, own, other)
     assert _same_bits(timesteps[right.index], tokens * own[:, None] * 1000)
     for field in ("block", "av_scale_shift", "av_gate", "prompt"):
-        embedder = getattr(_embedders(stream, device), field)
-        rows, _ = adaln._embed(_timesteps(field, values, own, other), embedder)
-        assert _same_bits(getattr(right, field), rows), field
-
-    exact = _exact_values("av_gate", table, right.av_gate, None)
-
-    def gate_ratio(**sigmas):
-        streams = _stream(stream, device, (1.0,), (0.0, 1.0), sigmas={**SIGMAS, **sigmas})
-        return _tier_ratio(_values("av_gate", table, streams), exact, "elementwise")
-
-    _check(f"gate {device} {stream}", {"gate": gate_ratio()})
-    own_sigma = gate_ratio(**{OTHER[stream]: SIGMAS[stream]})
-    _check_wrong(f"gate {device} {stream}", {"own sigma": own_sigma})
+        embedder, rows = getattr(embedders, field), getattr(right, field)
+        assert _same_bits(rows, adaln._embed(_timesteps(field, values, own, other), embedder)[0])
+        swapped, _ = adaln._embed(_timesteps(field, values, other, own), embedder)
+        ratio = _tier_ratio(swapped, rows.double(), "reduction")
+        _check_wrong(f"{field} {device} {stream}", {"sigma of the other stream": ratio})
 
 
 def test_sigma_must_be_fp32():
@@ -411,17 +483,14 @@ def test_wrong_masks_embedders_and_scales_are_rejected():
     mask, values, index = _mask(4, (0.0, 1.0)), _sigma(0.0, 1.0), torch.tensor([[0, 1]])
     bad_masks = (None, mask.bfloat16(), mask.double(), mask[..., 0], mask.repeat(1, 1, 2), mask[:0])
     _rejects("denoise_mask must be torch.float32", compact_mask, *bad_masks)
-    outside = (mask * float("nan"), mask - 0.1, mask + 0.1, mask * 1000)
-    _rejects(r"must be in \[0, 1\]", compact_mask, *outside)
+    _rejects(r"in \[0, 1\]", compact_mask, mask * float("nan"), mask - 0.1, mask + 0.1, mask * 1000)
     _rejects("at most 16", compact_mask, torch.linspace(0, 1, 17)[None, :, None])
     MaskTable(values, index * 0)  # a table may hold a value that no token uses
     bad_values = (values.bfloat16(), values[None], values * 1.1, None)
     _rejects("values must be", lambda x: MaskTable(x, index), *bad_values)
-    _rejects(
-        "index must", lambda x: MaskTable(values, x), index[0], index.int(), index[:, :0], None
-    )
-    _rejects("index is out of range", lambda x: MaskTable(values, x), index + 1, index - 1)
-
+    table = partial(MaskTable, values)
+    _rejects("index must", table, index[0], index.int(), index[:, :0], None)
+    _rejects("index is out of range", table, index + 1, index - 1)
     good = _embedders("audio", "cpu")
     for name in ("block", "prompt"):
         every = vars(getattr(good, name))
@@ -529,7 +598,6 @@ def test_gradient_of_the_token_index(device, site, tokens, count, mean):
         assert all(_same_bits(gradient(FP32), fp32) for _ in range(5))
     permuted = gradient(FP32, index[:, order], cotangent[:, order])
     assert (permuted != fp32).double().mean() > 0.5
-
     rounded, kind = cotangent.bfloat16().double(), ("reduction", "gradient_accuracy")
     exact = torch.stack([rounded[index == i].sum(0) for i in range(count)])
     label = f"index {device} {site}, {tokens} tokens, {count} rows, mean {mean}"
@@ -548,9 +616,7 @@ def test_modulated_tensor_meets_its_tier(device, stream, samplewise, dtype):
     x = state_rms_norm(_normal((1, tokens, width), 1, device), eps=EPS).to(dtype)
     shape = (1, 1 if samplewise else tokens, width)
     shift, scale = (_normal(shape, seed, device, dtype) for seed in (2, 3))
-
-    def modulate(x, shift, scale):
-        return apply_shift_scale(x, shift, scale, samplewise=samplewise)
+    modulate = partial(apply_shift_scale, samplewise=samplewise)
 
     def oracle(x, shift, scale):
         return x.double() + x.double() * scale + shift
@@ -567,9 +633,8 @@ def test_modulated_tensor_meets_its_tier(device, stream, samplewise, dtype):
 
 
 def _walk(right, used, modulate=apply_shift_scale):
-    """Modulate one state per site with ``used``, and stop at the first miss of the tier.
-
-    The reference has the exact shift and scale of ``right``, rounded once.
+    """Modulate one state per site with ``used``, up to the first miss of the tier. The reference
+    has the exact shift and scale of ``right``, rounded once.
     """
     ratios = {}
     for i, (name, site) in enumerate(WALK):
@@ -590,24 +655,18 @@ def _walk(right, used, modulate=apply_shift_scale):
 
 def test_wrong_modulation_fails_at_the_first_tensor(device):
     """The sensitivity case of the row: samplewise sigma, and swapped shift and scale."""
-
-    def swapped(x, shift, scale, samplewise):
-        return apply_shift_scale(x, scale, shift, samplewise=samplewise)
-
-    def one_row(x, shift, scale, samplewise):
-        return apply_shift_scale(x, shift[:, :1], scale[:, :1], samplewise=samplewise)
-
     right = {name: _stream(name, device, (0.0, 1.0)) for name in STREAMS}
-    ratios = _walk(right, right)
-    _check(f"walk {device}", ratios)
+    _check(f"walk {device}", ratios := _walk(right, right))
     assert len(ratios) == 12
     # Every token gets the sigma of its sample, as if its mask were 1.
     samplewise = {name: _stream(name, device, (1.0,)) for name in STREAMS}
-    for wrong in (_walk(right, samplewise), _walk(right, right, swapped)):
+    swapped = _walk(right, right, lambda x, a, b, **mode: apply_shift_scale(x, b, a, **mode))
+    for wrong in (_walk(right, samplewise), swapped):
         _check_wrong(f"walk {device}", wrong)
         assert list(wrong) == ["video.self_attention"]
     # With one row per sample instead of one per token, the shape shows it.
-    _rejects("shift must be", lambda modulate: _walk(right, right, modulate), one_row)
+    with pytest.raises(AdaLNInputError, match="shift must be"):
+        _walk(right, right, lambda x, a, b, **m: apply_shift_scale(x, a[:, :1], b[:, :1], **m))
 
 
 @every_dtype
@@ -621,10 +680,7 @@ def test_state_norm_meets_its_tier(device, stream, scale, dtype):
     def oracle(x):
         return x / (x.square().sum(-1, keepdim=True) / width + EPS).sqrt()
 
-    def norm(x, eps=EPS):
-        return state_rms_norm(x, eps=eps)
-
-    label = f"norm {device} {stream} {scale:.2g} {dtype}"
+    norm, label = partial(state_rms_norm, eps=EPS), f"norm {device} {stream} {scale:.2g} {dtype}"
     _check(label, _grade(norm, oracle, {"x": x}, _normal(x.shape, 2, device), "reduction"))
     wrong = {
         "per head": norm(x.reshape(1, -1, width // 32)).reshape(x.shape),
@@ -632,7 +688,7 @@ def test_state_norm_meets_its_tier(device, stream, scale, dtype):
         "no norm": x,
     }
     if scale < 1:  # only a state of low energy shows a wrong ``eps``
-        wrong |= {"eps 1e-5": norm(x, 1e-5), "eps 1e-8": norm(x, 1e-8)}
+        wrong |= {"eps 1e-5": norm(x, eps=1e-5), "eps 1e-8": norm(x, eps=1e-8)}
     exact = oracle(x.double())
     _check_wrong(label, {name: _tier_ratio(y, exact, "reduction") for name, y in wrong.items()})
 
@@ -640,16 +696,13 @@ def test_state_norm_meets_its_tier(device, stream, scale, dtype):
 def test_wrong_tables_sites_and_states_are_rejected():
     stream, x = _stream("audio", "cpu", (0.0, 1.0)), _normal((1, 21, 128), 1, "cpu")
     for site in ("text_query", "text_context", "audio_to_video", "output"):
-        good, call = _table("audio", SITES[site][0], "cpu"), lambda table: _values(
-            site, table, stream
-        )
+        good, call = _table("audio", SITES[site][0], "cpu"), partial(_values, site, stream=stream)
         assert _same_bits(call(good.float())[0], call(good)[0])
         bad = (good[:-1], good[:, :-1], good[None], good.int(), good.to("meta"), None)
         _rejects("table must be", call, *bad)
     block, av = _table("audio", "block", "cpu"), _table("audio", "av", "cpu")
     _rejects("site must", lambda x: adaln.block_values(block, stream, x), "audio_to_video", None)
     _rejects("direction must", lambda x: adaln.av_values(av, stream, x), "self_attention", None)
-
     token, _, sample = adaln.av_values(av, stream, "audio_to_video")
     bad_tokens = (token.float(), token[:, :1], token[..., :1], token[:, :-1], token.to("meta"))
     bad_samples = (token, sample.expand(3, -1, -1), sample[0], sample.float(), None)
@@ -660,8 +713,8 @@ def test_wrong_tables_sites_and_states_are_rejected():
     bad = (x.int(), x[0], x[:, :0], None)
     _rejects("x must be", lambda x: apply_shift_scale(x, token, token), *bad)
     _rejects("x must be", lambda x: state_rms_norm(x, eps=EPS), *bad)
-    bad = (None, 0.0, -1e-6, 1.0, 1, float("nan"))
-    _rejects("eps must be", lambda eps: state_rms_norm(x, eps=eps), *bad)
+    norm = partial(state_rms_norm, x)
+    _rejects("eps must be", lambda e: norm(eps=e), None, 0.0, -1e-6, 1.0, 1, float("nan"))
 
 
 # --- the pinned code ---------------------------------------------------------------------------
@@ -709,14 +762,13 @@ def _pinned_embedder(embedder):
         module = AdaLayerNormSingle(width, len(embedder.weight_3) // width)
     layers = ("emb.timestep_embedder.linear_1", "emb.timestep_embedder.linear_2", "linear")
     keys = [f"{layer}.{kind}" for layer in layers for kind in ("weight", "bias")]
-    module.load_state_dict(dict(zip(keys, _tensors(embedder))), assign=True)
+    module.load_state_dict(dict(zip(keys, vars(embedder).values())), assign=True)
     return module
 
 
 def _pinned_block(monkeypatch, device, samples, frozen=None, scales=SCALES, **flags):
-    """Run the pinned ``prepare`` and block with ``_sublayer`` as its layers.
-
-    Return the states and contexts, the results as from ``_native_block``, and what the block got.
+    """Run the pinned ``prepare`` and block with ``_sublayer`` as its layers. Return the states
+    and contexts, the results as from ``_native_block``, and what the block got.
     """
     from ltx_core.model.transformer import transformer, transformer_args
     from ltx_core.types import DenoiseMask, LatentState
@@ -732,8 +784,7 @@ def _pinned_block(monkeypatch, device, samples, frozen=None, scales=SCALES, **fl
         embedders, (width, tokens) = _embedders(name, device, **flags), SIZES[device][name]
         shapes = ((len(samples), tokens, width), (len(samples), 30, width))
         inputs[name] = state, context = [_normal(x, 50 + i, device) for x in shapes]
-        mask = _mask(tokens, *samples) * (name != frozen)
-        mask = DenoiseMask(mask).compact(torch.device(device))
+        mask = DenoiseMask(_mask(tokens, *samples) * (name != frozen)).compact(torch.device(device))
         positions = torch.zeros(len(samples), 1, tokens, 2, device=device)
         latent = LatentState(state, mask, positions, state, frozen=name == frozen)
         sigma = _sigma(*(SIGMAS[name] / (i + 1) for i in range(len(samples))), device=device)
@@ -763,12 +814,9 @@ def _pinned_block(monkeypatch, device, samples, frozen=None, scales=SCALES, **fl
             table = _table(name, source, device, cross=cross)
             setattr(block, key, torch.nn.Parameter(table, requires_grad=False))
     ones = torch.ones(1, 1, 1, device=device, dtype=BF16)
-    arguments = [
-        replace(prepare[s](modalities[s], modalities[OTHER[s]]), cross_attn_perturbation_mask=ones)
-        for s in STREAMS
-    ]
-    video, audio = block(*arguments)
-    return inputs, [*log, video.x, audio.x], dict(zip(STREAMS, arguments))
+    arguments = {s: prepare[s](modalities[s], modalities[OTHER[s]]) for s in STREAMS}
+    results = block(*(replace(x, cross_attn_perturbation_mask=ones) for x in arguments.values()))
+    return inputs, [*log, *(x.x for x in results)], arguments
 
 
 CASES = {
@@ -784,9 +832,8 @@ CASES = {
 
 @pytest.mark.parametrize("case", CASES)
 def test_live_reference_matches_bits(ltx_ref, monkeypatch, device, case):  # noqa: F811
-    """The real pinned path up to the final states, which show the gates.
-
-    On CUDA the bits differ if the pinned table has several rows. Then both tables are graded.
+    """The real pinned path up to the final states, which show the gates. On CUDA the bits differ
+    if the pinned table has several rows. Then both tables are graded.
     """
     samples, options = CASES[case]
     inputs, expected, arguments = _pinned_block(monkeypatch, device, samples, **options)
@@ -805,7 +852,7 @@ def test_live_reference_matches_bits(ltx_ref, monkeypatch, device, case):  # noq
             continue
         sigma = _sigma(*(SIGMAS[name] / (i + 1) for i in range(len(samples))), device=device)
         timesteps = _timesteps("block", _sigma(*samples[0], device=device), sigma, None)
-        parameters = _tensors(_embedders(name, device).block)
+        parameters = vars(_embedders(name, device).block).values()
         exact = _exact_embedding(adaln._sinusoid(timesteps, BF16), parameters)[0]
         tables = {"native": stream.block, "pinned": pinned.modulation.flatten(0, 1)}
         ratios = {key: _tier_ratio(x, exact, "reduction") for key, x in tables.items()}
@@ -816,36 +863,33 @@ def test_live_reference_matches_bits(ltx_ref, monkeypatch, device, case):  # noq
 @every_stream
 @pytest.mark.parametrize("tokens", [1, 48])
 def test_live_reference_matches_gradients(ltx_ref, device, stream, tokens):  # noqa: F811
-    """With one token every gradient has the pinned values. With more, the index adds in FP32.
-
-    A zero can have the other sign, because the pinned sum starts from zero.
+    """With one token every gradient has the pinned values. With more, the index adds in FP32. A
+    zero can have the other sign, because the pinned sum starts from zero.
     """
     from ltx_core.model.transformer.transformer import BasicAVTransformerBlock
     from ltx_core.model.transformer.transformer_args import AdaLNTimestepEmbedding
 
     width, sigma = SIZES[device][stream][0], _sigma(0.725, device=device)
-    embedders, table = _embedders(stream, device), compact_mask(
-        _mask(tokens, (1.0,), device=device)
-    )
+    embedders, mask = _embedders(stream, device), _mask(tokens, (1.0,), device=device)
     module = _pinned_embedder(embedders.block)
 
     def native(x, block_table, *parameters):
         new = replace(embedders, block=TimestepEmbedder(*parameters))
-        rows = prepare_stream(new, table, sigma=sigma, other_sigma=sigma, **SCALES)
+        rows = prepare_stream(new, compact_mask(mask), sigma=sigma, other_sigma=sigma, **SCALES)
         shift, scale, gate = _values("self_attention", block_table, rows)
         return apply_shift_scale(state_rms_norm(x, eps=EPS), shift, scale) * gate
 
     def pinned(x, block_table, *parameters):
         state = dict(zip(module.state_dict(), parameters))
         rows = torch.func.functional_call(module, state, (sigma * 1000,), {"hidden_dtype": BF16})
-        rows = AdaLNTimestepEmbedding(*(x[None] for x in rows), table.index.int())
-        get_values = BasicAVTransformerBlock.get_ada_values
-        shift, scale, gate = get_values(None, block_table, 1, rows, slice(0, 3))
+        rows = AdaLNTimestepEmbedding(*(x[None] for x in rows), compact_mask(mask).index.int())
+        block = BasicAVTransformerBlock
+        shift, scale, gate = block.get_ada_values(None, block_table, 1, rows, slice(0, 3))
         return (F.rms_norm(x, (width,), None, EPS) * (1 + scale) + shift) * gate
 
     results, inputs = [], (_normal((1, tokens, width), 1, device), _table(stream, "block", device))
     for function in (native, pinned):
-        leaves = [x.detach().requires_grad_() for x in (*inputs, *_tensors(embedders.block))]
+        leaves = [x.detach().requires_grad_() for x in (*inputs, *vars(embedders.block).values())]
         value = function(*leaves)
         gradients = torch.autograd.grad(value, leaves, _normal(value.shape, 2, device))
         results.append([value.detach(), *gradients[: None if tokens == 1 else 2]])
@@ -921,7 +965,7 @@ def test_token_values_do_not_depend_on_the_batch(device, stream):
     table, sigma, gradients = _table(stream, "block", device), _sigma(0.725, device=device), []
     cotangent = _normal((1, tokens, table.shape[1]), 3, device)
     for values in ((1.0,), (0.0, 0.5, 1.0)):
-        leaves = [x.detach().requires_grad_() for x in _tensors(embedders.block)]
+        leaves = [x.detach().requires_grad_() for x in vars(embedders.block).values()]
         new = replace(embedders, block=TimestepEmbedder(*leaves))
         mask = compact_mask(_mask(len(values) * tokens, values, device=device))
         rows = prepare_stream(new, mask, sigma=sigma, other_sigma=sigma, **SCALES)
@@ -935,18 +979,16 @@ def test_token_values_do_not_depend_on_the_batch(device, stream):
 def test_cuda_run_records_its_kernels_and_repeats(device, dtype):
     """``run_probe`` compares two runs with gradients and one per inference mode."""
     embedders, (width, tokens) = _embedders("video", device, dtype), SIZES[device]["video"]
-    mask, sigma = compact_mask(_mask(tokens, (0.0, 1.0), device=device)), _sigma(
-        0.725, device=device
-    )
+    mask, sigma = _mask(tokens, (0.0, 1.0), device=device), _sigma(0.725, device=device)
 
     def call(x, table, *parameters):
         new = replace(embedders, block=TimestepEmbedder(*parameters))
-        rows = prepare_stream(new, mask, sigma=sigma, other_sigma=sigma, **SCALES)
+        rows = prepare_stream(new, compact_mask(mask), sigma=sigma, other_sigma=sigma, **SCALES)
         shift, scale, _ = _values("self_attention", table, rows)
         return apply_shift_scale(state_rms_norm(x, eps=EPS), shift, scale)
 
     x, cotangent = (_normal((1, tokens, width), seed, device, dtype) for seed in (1, 2))
-    inputs = (x, _table("video", "block", device, dtype), *_tensors(embedders.block))
+    inputs = (x, _table("video", "block", device, dtype), *vars(embedders.block).values())
     with record_routes() as recorder:
         run_probe("adaln", call, inputs, ("BTD", "SD", *("OI", "O") * 3), cotangent, "BTD")
     runtime = recorder.runtime(**profile.DECLARED)

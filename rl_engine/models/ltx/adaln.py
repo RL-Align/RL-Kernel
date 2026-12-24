@@ -17,12 +17,15 @@ call has one row.
 A WS1 tier (``docs/contracts/ws1-numerical-precision-standard.md``) applies to one operation on the
 inputs that it receives, for its value and its gradients. The embedding MLP, ``state_rms_norm`` and
 every gradient that sums over tokens are a *reduction*. The rest is *elementwise*; for the FP32
-cosine and sine, the input is the FP32 angle. The chain from sigma to a modulated tensor has no tier
-in BF16. The BF16 gradients of the embedding weights meet theirs for one timestep, but can miss it
-when they add up over several. So can those of one dense call, as in the reference.
+cosine and sine, the input is the FP32 angle. No tier covers a chain of BF16 roundings, such as the
+whole embedding MLP or the way from sigma to a modulated tensor. So in BF16 each linear of the MLP
+is graded on the tensors that it received. Graded as one operation instead, the MLP's weight
+gradients had up to 1.97 times the allowed error, and those of one dense call, as in the reference,
+up to 1.60 times.
 
-The gradient of a modulation row is a sum over tokens. The reference adds them in BF16, which misses
-the tier at 6,144 tokens. Here they are added in FP32 in token order and rounded once.
+Two sums in the backward are added in FP32, in a fixed order, and rounded once: over the tokens of a
+modulation row, and over the calls of an embedder. In BF16 both can miss the tier. The first one,
+as in the reference, did so at 6,144 tokens, and the second one at 6 timesteps.
 
 Not checked: the values of sigma, which needs a host sync per call, and whether a tensor of the
 right shape belongs to this step, stream and block. The ledger and row 08 cover those.
@@ -191,8 +194,28 @@ def _embed_rows(timesteps: torch.Tensor, embedder: TimestepEmbedder) -> tuple[to
     return F.linear(F.silu(embedding), embedder.weight_3, embedder.bias_3), embedding
 
 
+class _PerCall(torch.autograd.Function):
+    """One view of a parameter per call, whose backward adds in FP32 in call order.
+
+    Autograd adds the gradients of a tensor that several calls use in the tensor's own dtype.
+    """
+
+    @staticmethod
+    def forward(ctx: Any, parameter: torch.Tensor, calls: int) -> tuple[torch.Tensor, ...]:
+        return tuple(parameter.view_as(parameter) for _ in range(calls))
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx: Any, *gradients: torch.Tensor) -> tuple[torch.Tensor, None]:
+        total = gradients[0].float()
+        for gradient in gradients[1:]:
+            total = total + gradient
+        return total.to(gradients[0].dtype), None
+
+
 def _embed(timesteps: torch.Tensor, embedder: TimestepEmbedder) -> tuple[torch.Tensor, ...]:
-    rows = [_embed_rows(timestep, embedder) for timestep in timesteps.split(1)]
+    calls = zip(*(_PerCall.apply(x, len(timesteps)) for x in vars(embedder).values()))
+    rows = [_embed_rows(t, TimestepEmbedder(*x)) for t, x in zip(timesteps.split(1), calls)]
     return tuple(torch.cat(parts) for parts in zip(*rows))
 
 
