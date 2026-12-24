@@ -2,6 +2,7 @@ nav:
   - Home: README.md
   - Blog:
     - blog/README.md
+    - "Zero-Mismatch RL on MiniMax-H3 (verl-omni)": blog/2026-12-23-rl-kernel-verl-omni-h3-zero-mismatch.md
     - "Zero-Mismatch RL on DeepSeek-V4-Flash (AMD ROCm)": blog/2026-12-18-rl-kernel-verl-amd-dsv4-zero-mismatch.md
     - "Zero-Mismatch RL on DeepSeek-V4.1-Flash": blog/2026-12-02-rl-kernel-verl-dsv41-zero-mismatch.md
     - "Zero-Mismatch RL on DeepSeek-V4-Flash": blog/2026-12-02-rl-kernel-verl-dsv4-zero-mismatch.md
