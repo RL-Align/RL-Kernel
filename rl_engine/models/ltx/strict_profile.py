@@ -28,7 +28,8 @@ What the recorder cannot see:
   RMSNorm, such as ``torch.sparse.mm``. Nor is their device reported next to a recorded operator.
 - An RMSNorm that PyTorch splits into ``pow``, ``mean`` and ``rsqrt``, or the forward of RL-Kernel's
   own kernel, next to a fused one. Without a fused one, ``route.rms_norm`` is missing.
-- The width that an RMSNorm normalizes over. A norm over single heads takes the same route.
+- The width that an RMSNorm normalizes over. A norm over single heads takes the same route, so only
+  a comparison of values or a shape check finds it.
 - The batch size of anything but the forward of an attention call. Without one, also if its
   backward is in the block, ``compute_dtype`` and ``max_batch_size`` are what the caller declared.
 - Dropout and ``is_causal`` of an attention call.
