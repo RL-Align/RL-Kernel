@@ -588,6 +588,111 @@ def test_cross_gates_split_shapes(cross_gates: bool):
     )
 
 
+@pytest.mark.parametrize("cross_gates", [False, True])
+def test_cross_gate_source_exchange_is_rejected(cross_gates: bool):
+    torch.manual_seed(57)
+    block = KandinskyFusedBlockModulation(
+        model_dim=_MODEL_DIM,
+        time_dim=_TIME_DIM,
+        model_dim_a=_MODEL_DIM_A,
+        time_dim_a=_TIME_DIM_A,
+        cross_gates=cross_gates,
+        fix_modulation=True,
+    )
+    t_v, t_a = _fused_block_time_embeddings()
+    output = block(t_v, t_a)
+    if cross_gates:
+        # Pinned cross_gates=True: the video stream consumes av.gate (model_dim)
+        # and the audio stream consumes va.gate (model_dim_a).
+        video_gate, audio_gate = output.av.gate, output.va.gate
+        wrong_video_gate, wrong_audio_gate = output.va.gate, output.av.gate
+    else:
+        video_gate, audio_gate = output.va.gate, output.av.gate
+        wrong_video_gate, wrong_audio_gate = output.av.gate, output.va.gate
+    assert tuple(video_gate.shape) == (_BATCH, _MODEL_DIM)
+    assert tuple(audio_gate.shape) == (_BATCH, _MODEL_DIM_A)
+    video_signal = torch.ones(_BATCH, _MODEL_DIM)
+    audio_signal = torch.ones(_BATCH, _MODEL_DIM_A)
+    assert torch.isfinite(video_signal * video_gate).all()
+    assert torch.isfinite(audio_signal * audio_gate).all()
+    with pytest.raises(RuntimeError):
+        _ = video_signal * wrong_video_gate
+    with pytest.raises(RuntimeError):
+        _ = audio_signal * wrong_audio_gate
+
+
+def test_pinned_precision_map_keeps_time_and_modulation_fp32():
+    torch.manual_seed(63)
+    module = KandinskyTimeModulation(
+        model_dim=_MODEL_DIM,
+        time_dim=_TIME_DIM,
+        model_dim_a=_MODEL_DIM_A,
+        time_dim_a=_TIME_DIM_A,
+        in_text_dim2=_TEXT_DIM,
+    ).to(torch.bfloat16)
+    module.cast_to_pinned_precision(torch.bfloat16)
+    for prefix in ("video_time_embeddings", "audio_time_embeddings"):
+        for name, parameter in getattr(module, prefix).named_parameters():
+            assert parameter.dtype == torch.float32, f"{prefix}.{name}"
+    for prefix in ("video_pooled_text_embeddings", "audio_pooled_text_embeddings"):
+        for name, parameter in getattr(module, prefix).named_parameters():
+            assert parameter.dtype == torch.bfloat16, f"{prefix}.{name}"
+
+    timesteps = _reference_timesteps()
+    pooled = torch.randn(_BATCH, _TEXT_DIM, dtype=torch.bfloat16)
+    output = module(timesteps, pooled)
+    assert output.video.dtype == torch.float32
+    assert output.audio.dtype == torch.float32
+    params = _detached_params(module)
+    for prefix, stream in (("video", output.video), ("audio", output.audio)):
+        time_emb = _reference_time_embeddings(
+            timesteps,
+            params[f"{prefix}_time_embeddings.timestep_embedder.linear_1.weight"],
+            params[f"{prefix}_time_embeddings.timestep_embedder.linear_1.bias"],
+            params[f"{prefix}_time_embeddings.timestep_embedder.linear_2.weight"],
+            params[f"{prefix}_time_embeddings.timestep_embedder.linear_2.bias"],
+            cast_dtype=torch.float32,
+            compute_dtype=torch.float32,
+        )
+        pooled_emb = _reference_text_embeddings(
+            pooled,
+            params[f"{prefix}_pooled_text_embeddings.in_layer.weight"],
+            params[f"{prefix}_pooled_text_embeddings.in_layer.bias"],
+            params[f"{prefix}_pooled_text_embeddings.norm.weight"],
+            params[f"{prefix}_pooled_text_embeddings.norm.bias"],
+        )
+        _assert_close(stream, time_emb + pooled_emb, ELEMENTWISE_TOL)
+
+    # Wrongly casting timestep embeddings to BF16 changes both dtype and values.
+    wrong_time = KandinskyTimeModulation(
+        _MODEL_DIM, _TIME_DIM, _MODEL_DIM_A, _TIME_DIM_A, _TEXT_DIM
+    ).to(torch.bfloat16)
+    wrong_time.load_state_dict(module.state_dict(), strict=True)
+    wrong_output = wrong_time(timesteps, pooled)
+    assert wrong_output.video.dtype == torch.bfloat16
+    assert wrong_output.audio.dtype == torch.bfloat16
+
+    block = KandinskyFusedBlockModulation(
+        _MODEL_DIM,
+        _TIME_DIM,
+        _MODEL_DIM_A,
+        _TIME_DIM_A,
+        cross_gates=True,
+        fix_modulation=True,
+    ).to(torch.bfloat16)
+    block.cast_to_pinned_precision(torch.bfloat16)
+    assert all(parameter.dtype == torch.float32 for parameter in block.parameters())
+    t_v, t_a = _fused_block_time_embeddings()
+    block_output = block(t_v, t_a)
+    assert all(
+        piece.dtype == torch.float32 for piece in _flatten_modulation_output(block_output).values()
+    )
+    with pytest.raises(TimeModulationError, match="execution_dtype"):
+        module.cast_to_pinned_precision(torch.int64)
+    with pytest.raises(TimeModulationError, match="execution_dtype"):
+        block.cast_to_pinned_precision(torch.int64)
+
+
 @pytest.mark.parametrize("fix_modulation", [False, True])
 def test_fix_modulation_routing_and_swapped_embedding_sensitivity(fix_modulation: bool):
     torch.manual_seed(53)

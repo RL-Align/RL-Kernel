@@ -72,6 +72,14 @@ def _require_bool(value: Any, name: str) -> bool:
     return value
 
 
+def _require_execution_dtype(execution_dtype: Any) -> torch.dtype:
+    _require(
+        isinstance(execution_dtype, torch.dtype) and execution_dtype.is_floating_point,
+        f"execution_dtype must be a floating torch dtype, got {execution_dtype!r}",
+    )
+    return execution_dtype
+
+
 def _parameter_dtype(module: nn.Module) -> torch.dtype:
     """Return the first floating parameter/buffer dtype, matching Diffusers."""
 
@@ -434,6 +442,13 @@ class KandinskyFusedBlockModulation(nn.Module):
     embedding and the AV modulation reads the audio time embedding; with
     ``fix_modulation=False`` the two inputs are exchanged, matching the pinned
     fused block source.
+
+    When ``cross_gates=True`` the returned split layout is asymmetric: the
+    video stream consumes ``av.gate`` (width ``model_dim``) and the audio
+    stream consumes ``va.gate`` (width ``model_dim_a``), matching the pinned
+    fused block's exchange of cross-modal gate sources. When ``cross_gates``
+    is false, the video stream consumes ``va.gate`` and the audio stream
+    consumes ``av.gate``.
     """
 
     def __init__(
@@ -550,6 +565,14 @@ class KandinskyFusedBlockModulation(nn.Module):
             av=ModulationParams(av_shift, av_scale, av_gate),
         )
 
+    def cast_to_pinned_precision(self, execution_dtype: torch.dtype = torch.bfloat16) -> None:
+        """Keep every modulation projection in FP32, matching the released map."""
+        _require_execution_dtype(execution_dtype)
+        self.video_dec_block.to(dtype=torch.float32)
+        self.audio_dec_block.to(dtype=torch.float32)
+        self.va_modulation.to(dtype=torch.float32)
+        self.av_modulation.to(dtype=torch.float32)
+
     def forward(
         self,
         t_v: Tensor | tuple[Tensor, Tensor] | list[Tensor],
@@ -638,6 +661,18 @@ class KandinskyTimeModulation(nn.Module):
     @property
     def pooled_text_dim(self) -> int:
         return self.in_text_dim2
+
+    def cast_to_pinned_precision(self, execution_dtype: torch.dtype = torch.bfloat16) -> None:
+        """Match the released runtime precision map for time conditioning.
+
+        Timestep embeddings stay FP32; the pooled CLIP projections are not in the
+        pinned FP32 keep-list, so they run in ``execution_dtype`` before the sum.
+        """
+        execution_dtype = _require_execution_dtype(execution_dtype)
+        self.video_time_embeddings.to(dtype=torch.float32)
+        self.audio_time_embeddings.to(dtype=torch.float32)
+        self.video_pooled_text_embeddings.to(dtype=execution_dtype)
+        self.audio_pooled_text_embeddings.to(dtype=execution_dtype)
 
     def forward(
         self,
