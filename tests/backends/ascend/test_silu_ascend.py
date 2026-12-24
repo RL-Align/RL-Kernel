@@ -70,6 +70,12 @@ def _rand(*shape, seed=0, dtype=torch.bfloat16):
     return torch.randn(*shape, generator=generator, dtype=dtype).to("npu")
 
 
+def _assert_same_bits(actual, expected):
+    assert actual.dtype == expected.dtype
+    bits = torch.int32 if actual.dtype == torch.float32 else torch.int16
+    assert torch.equal(actual.cpu().contiguous().view(bits), expected.cpu().contiguous().view(bits))
+
+
 @requires_ascend
 class TestAscendSiLUCorrectness:
     @pytest.mark.parametrize("n", _SIZES)
@@ -94,8 +100,55 @@ class TestAscendSiLUCorrectness:
         assert out.dtype == torch.float32
 
     def test_empty_tensor_is_supported(self):
-        out = _get_op().forward(_rand(0))
-        assert out.numel() == 0
+        x = _rand(0, 512).requires_grad_()
+        out = _get_op()(x)
+        out.sum().backward()
+        assert out.shape == x.shape == x.grad.shape
+
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+    @pytest.mark.parametrize("tokens", [0, 1, 3, 4, 5])
+    def test_swiglu_expert_tokens(self, dtype, tokens):
+        from rl_engine.backends.ascend.activation import SwiGLUAscendOp
+
+        # Expert width 512 straddles the native 2048-element tile at 3/4/5 tokens.
+        gate = _rand(512, tokens, dtype=dtype).t()
+        if tokens:
+            tiny = torch.finfo(dtype).tiny
+            gate[0, :10] = torch.tensor(
+                [-80, -20, -1, -tiny, -0.0, 0.0, tiny, 1, 20, 80],
+                dtype=dtype,
+                device="npu",
+            )
+        gate.requires_grad_()
+        up = _rand(tokens, 512, dtype=dtype, seed=1).requires_grad_()
+        grad = _rand(tokens, 512, dtype=dtype, seed=2)
+
+        silu = _get_op()
+        activated = silu(gate)
+        (silu_grad,) = torch.autograd.grad(activated, (gate,), grad)
+        fused = SwiGLUAscendOp()(gate, up)
+        separate = (silu.forward_fp32(gate) * up.float()).to(dtype)
+        fused_grads = torch.autograd.grad(fused, (gate, up), grad)
+        separate_grads = torch.autograd.grad(separate, (gate, up), grad)
+        for actual, expected in zip(
+            (fused, *fused_grads), (separate, *separate_grads), strict=True
+        ):
+            _assert_same_bits(actual, expected)
+
+        gate_ref = gate.detach().cpu().float().requires_grad_()
+        up_ref = up.detach().cpu().float().requires_grad_()
+        activated_ref = torch.nn.functional.silu(gate_ref)
+        (silu_grad_ref,) = torch.autograd.grad(
+            activated_ref, (gate_ref,), grad.cpu().float(), retain_graph=True
+        )
+        ref = activated_ref * up_ref
+        ref_grads = torch.autograd.grad(ref, (gate_ref, up_ref), grad.cpu().float())
+        for actual, expected in zip(
+            (activated, silu_grad, fused, *fused_grads),
+            (activated_ref, silu_grad_ref, ref, *ref_grads),
+            strict=True,
+        ):
+            torch.testing.assert_close(actual.cpu(), expected.to(dtype))
 
     def test_multi_dimensional_shapes_are_preserved(self):
         x = _rand(3, 17, 128)
@@ -126,7 +179,7 @@ class TestAscendSiLUInvariance:
         op = _get_op()
         small = _rand(1024, seed=7)
         large = torch.cat([small, _rand(n, seed=8)])
-        assert torch.equal(op.forward(small), op.forward(large)[:1024])
+        _assert_same_bits(op.forward(small), op.forward(large)[:1024])
 
     def test_backward_is_batch_invariant(self):
         op = _get_op()
@@ -138,7 +191,7 @@ class TestAscendSiLUInvariance:
             return xa.grad
 
         large = torch.cat([base, _rand(4096, seed=12)])
-        assert torch.equal(grad_of(base), grad_of(large)[:1024])
+        _assert_same_bits(grad_of(base), grad_of(large)[:1024])
 
     def test_matches_swiglu_with_unit_up_bitwise(self):
         """silu(x) == swiglu(x, ones): both run the same FP32 sigmoid sequence."""
@@ -147,7 +200,7 @@ class TestAscendSiLUInvariance:
 
         x = _rand(4096, seed=3)
         ones = torch.ones_like(x)
-        assert torch.equal(_get_op().forward(x), SwiGLUAscendOp().forward(x, ones))
+        _assert_same_bits(_get_op().forward(x), SwiGLUAscendOp().forward(x, ones))
 
 
 @requires_ascend
