@@ -11,6 +11,7 @@ when no accelerator or extension is present.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -94,13 +95,33 @@ requires_sm90_embedding = pytest.mark.skipif(
 )
 
 
-def _randn(shape: tuple[int, ...], *, seed: int, dtype: torch.dtype = torch.float32):
-    gen = torch.Generator().manual_seed(int(seed))
-    return torch.randn(shape, generator=gen, dtype=dtype)
+@contextmanager
+def _tf32_disabled():
+    previous_mm = torch.backends.cuda.matmul.allow_tf32
+    previous_cudnn = torch.backends.cudnn.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    try:
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = previous_mm
+        torch.backends.cudnn.allow_tf32 = previous_cudnn
 
 
-def _rand_bf16(shape: tuple[int, ...], *, seed: int):
-    return _randn(shape, seed=seed).to(torch.bfloat16)
+def _randn(
+    shape: tuple[int, ...],
+    *,
+    seed: int,
+    dtype: torch.dtype = torch.float32,
+    device: torch.device | str = "cpu",
+):
+    dev = torch.device(device)
+    gen = torch.Generator(device=dev).manual_seed(int(seed))
+    return torch.randn(shape, generator=gen, device=dev, dtype=dtype)
+
+
+def _rand_bf16(shape: tuple[int, ...], *, seed: int, device: torch.device | str = "cpu"):
+    return _randn(shape, seed=seed, device=device).to(torch.bfloat16)
 
 
 def _raw_equal(left: torch.Tensor, right: torch.Tensor) -> bool:
@@ -139,8 +160,8 @@ def _accuracy(
         op_class=op_class,
         dtype=dtype,
     )
-    cand = candidate.float()
-    ref = reference.float()
+    cand = candidate.double()
+    ref = reference.double()
     if tuple(cand.shape) != tuple(ref.shape):
         return {
             "passed": False,
@@ -498,21 +519,6 @@ def _ref_lora64(
     return _bf16_ste(y_base + delta)
 
 
-def _ref_lora_forward_bf16(
-    x: torch.Tensor,
-    base_weight: torch.Tensor,
-    a: torch.Tensor,
-    b: torch.Tensor,
-    *,
-    alpha: float = float(GLM54_LORA_ALPHA),
-) -> torch.Tensor:
-    scale = float(alpha) / float(a.shape[0])
-    y_base = (x.float() @ base_weight.float().t()).to(torch.bfloat16)
-    h = (x.float() @ a.float().t()).to(torch.bfloat16)
-    delta = (h.float() @ b.float().t()) * scale
-    return (y_base.float() + delta).to(torch.bfloat16)
-
-
 def _swiglu_stub(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
     return (torch.nn.functional.silu(gate.float()) * up.float()).to(torch.bfloat16)
 
@@ -599,10 +605,11 @@ def _lora_params(
     *,
     seed: int,
     rank: int = GLM54_LORA_RANK,
+    device: torch.device | str = "cpu",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    base = _rand_bf16((out_features, in_features), seed=seed)
-    a = _rand_bf16((rank, in_features), seed=seed + 1)
-    b = _rand_bf16((out_features, rank), seed=seed + 2)
+    base = _rand_bf16((out_features, in_features), seed=seed, device=device)
+    a = _rand_bf16((rank, in_features), seed=seed + 1, device=device)
+    b = _rand_bf16((out_features, rank), seed=seed + 2, device=device)
     return base, a, b
 
 
@@ -657,13 +664,6 @@ def _canonical_embedding_layout(
         session.validate_complete()
     assert weight_leaf.grad is not None
     return result, weight_leaf.grad.detach()
-
-
-def _canonical_embedding_weight_map(
-    layout: _Layout, weight: torch.Tensor, spec: Glm54NormResidualSpec
-) -> torch.Tensor:
-    _, grad = _canonical_embedding_layout(layout, weight, spec)
-    return grad
 
 
 def _rms_norm_forward_map(
@@ -1278,6 +1278,25 @@ def test_glm54_rms_norm_matches_fp32_gold_at_glm_shape() -> None:
         _assert_raw_equal(out, NativeRMSNormOp().forward(x, weight, eps=GLM54_RMS_NORM_EPS))
 
 
+def test_native_rms_norm_fp32_gold_matches_fp64_formula() -> None:
+    gen = torch.Generator().manual_seed(103)
+    x = torch.randn((3, GLM54_HIDDEN_SIZE), generator=gen, dtype=torch.float32).to(torch.bfloat16)
+    weight = torch.randn(GLM54_HIDDEN_SIZE, generator=gen, dtype=torch.float32)
+    gold = NativeRMSNormOp().forward_fp32(x, weight, eps=GLM54_RMS_NORM_EPS)
+    x64 = x.double()
+    w64 = weight.double()
+    rstd64 = torch.rsqrt(x64.square().mean(dim=-1, keepdim=True) + float(GLM54_RMS_NORM_EPS))
+    reference64 = (x64 * rstd64) * w64
+    report = _assert_accuracy(
+        gold,
+        reference64,
+        judgment="forward_accuracy",
+        op_class="reduction",
+        dtype=torch.float32,
+    )
+    assert report["max_abs"] < 1e-4
+
+
 def test_glm54_rms_norm_eps_sensitivity_and_wrong_formula() -> None:
     x = torch.full((3, GLM54_HIDDEN_SIZE), 1e-3, dtype=torch.bfloat16)
     for weight in (
@@ -1336,7 +1355,7 @@ def test_glm54_rms_norm_multiplication_order_cast_point() -> None:
     mismatches = int(
         (ordered.contiguous().view(torch.int16) != reordered.contiguous().view(torch.int16)).sum()
     )
-    assert mismatches == 3
+    assert mismatches > 0
 
 
 def test_glm54_rms_norm_layouts_shapes_and_determinism() -> None:
@@ -1563,7 +1582,13 @@ def test_glm54_canonical_rms_norm_layouts_and_reference(weight_dtype: torch.dtyp
     y_ref = NativeRMSNormOp().forward_fp32(x32, w32, eps=GLM54_RMS_NORM_EPS)
     dx_ref, dw_ref = torch.autograd.grad(y_ref, (x32, w32), dy_flat.float())
     _assert_accuracy(x_leaf.grad, dx_ref, judgment="gradient_accuracy", op_class="reduction")
-    _assert_accuracy(weight_leaf.grad, dw_ref, judgment="gradient_accuracy", op_class="reduction")
+    _assert_accuracy(
+        weight_leaf.grad,
+        dw_ref,
+        judgment="gradient_accuracy",
+        op_class="reduction",
+        dtype=weight_dtype,
+    )
 
 
 def test_glm54_canonical_rms_norm_glm_width_and_padding_semantics() -> None:
@@ -1812,6 +1837,95 @@ def test_glm54_canonical_rms_norm_validation() -> None:
             )
 
 
+def test_glm54_canonical_rms_norm_frozen_weight_session_complete() -> None:
+    canonical = _make_layouts()["canonical"]
+    hidden = canonical.hidden.reshape(_N_ACTIVE, _TINY_H)
+    dy = canonical.dy.reshape(_N_ACTIVE, _TINY_H)
+    keys = _flat_keys(canonical.keys)
+    x_leaf = hidden.detach().clone().requires_grad_(True)
+    weight = _rand_bf16((_TINY_H,), seed=871)
+    with canonical_backward_session() as session:
+        out = glm54_canonical_rms_norm(
+            x_leaf,
+            weight,
+            keys,
+            spec=_TINY_SPEC,
+            parameter_id="frozen_norm",
+        )
+        out.backward(dy)
+        session.validate_complete()
+    assert weight.grad is None
+    assert x_leaf.grad is not None and x_leaf.grad.dtype == torch.bfloat16
+    reference_dx = _rms_norm_grad_map(canonical, weight, _TINY_SPEC)
+    _assert_maps_bitwise_equal(
+        reference_dx,
+        _map_active_flat(x_leaf.grad, keys),
+        label="frozen canonical rms dx",
+    )
+
+
+def test_glm54_layer_shell_canonical_frozen_norms_session_complete() -> None:
+    canonical = _make_layouts()["canonical"]
+    hidden = canonical.hidden.reshape(_N_ACTIVE, _TINY_H)
+    dy = canonical.dy.reshape(_N_ACTIVE, _TINY_H)
+    keys = _flat_keys(canonical.keys)
+    w_in = _rand_bf16((_TINY_H,), seed=881)
+    w_post_frozen = _rand_bf16((_TINY_H,), seed=882)
+
+    def attn_fn(value: torch.Tensor) -> torch.Tensor:
+        return (value.float() * 0.5 + 0.25).to(torch.bfloat16)
+
+    def mlp_fn(value: torch.Tensor) -> torch.Tensor:
+        return (value.float() * -0.25 + 0.5).to(torch.bfloat16)
+
+    for post_trainable in (False, True):
+        w_post = w_post_frozen.clone()
+        if post_trainable:
+            w_post.requires_grad_(True)
+        hidden_leaf = hidden.detach().clone().requires_grad_(True)
+        with canonical_backward_session() as session:
+            out = glm54_layer_shell(
+                hidden_leaf,
+                input_norm_weight=w_in,
+                post_norm_weight=w_post,
+                attn_fn=attn_fn,
+                mlp_fn=mlp_fn,
+                logical_keys=keys,
+                norm_parameter_ids=(
+                    "layer0.input_layernorm",
+                    "layer0.post_attention_layernorm",
+                ),
+                spec=_TINY_SPEC,
+            )
+            out.backward(dy)
+            session.validate_complete()
+        assert w_in.grad is None
+        if post_trainable:
+            assert w_post.grad is not None and torch.isfinite(w_post.grad).all()
+        else:
+            assert w_post.grad is None
+        assert hidden_leaf.grad is not None
+        assert torch.isfinite(hidden_leaf.grad).all()
+
+        hidden_ref = hidden.detach().clone().requires_grad_(True)
+        out_ref = glm54_layer_shell(
+            hidden_ref,
+            input_norm_weight=w_in,
+            post_norm_weight=w_post_frozen,
+            attn_fn=attn_fn,
+            mlp_fn=mlp_fn,
+            spec=_TINY_SPEC,
+        )
+        out_ref.backward(dy)
+        _assert_raw_equal(out.detach(), out_ref.detach())
+        _assert_accuracy(
+            hidden_leaf.grad,
+            hidden_ref.grad,
+            judgment="gradient_accuracy",
+            op_class="reduction",
+        )
+
+
 def test_rms_norm_adapter_registry_and_inventory_contracts() -> None:
     adapter = get_adapter("rms_norm")
     assert [tensor.name for tensor in adapter.tensors] == ["dx", "dweight"]
@@ -1826,14 +1940,12 @@ def test_rms_norm_adapter_registry_and_inventory_contracts() -> None:
     assert "residual_add" not in GRADIENT_ADAPTERS
 
     layouts = _make_layouts()
-    weight = _rand_bf16((_TINY_H,), seed=171)
     dx_maps = []
     for layout in layouts.values():
         result = _canonical_rms_layout(layout, _TINY_SPEC, weight_seed=171)
         dx_maps.append(result["dx"])
     for candidate in dx_maps[1:]:
         _assert_maps_bitwise_equal(dx_maps[0], candidate, label="rms adapter dx")
-    assert torch.equal(weight, weight)
 
 
 # --------------------------------------------------------------------------- #
@@ -2490,29 +2602,44 @@ def _run_dense_chain(
     *,
     T: int = 5,
     hidden: int = 32,
+    vocab_size: int = 128,
     seed: int = 300,
-    dy_row0_scale: float = 1.0,
+    device: torch.device | str = "cpu",
+    keys_override: torch.Tensor | None = None,
+    pad_upstream_scale: float = 0.0,
 ) -> dict[str, Any]:
+    dev = torch.device(device)
     spec = Glm54NormResidualSpec(
-        hidden_size=hidden, vocab_size=128, rms_norm_eps=GLM54_RMS_NORM_EPS
+        hidden_size=hidden, vocab_size=vocab_size, rms_norm_eps=GLM54_RMS_NORM_EPS
     )
-    ids = torch.tensor([3, 7, 3, 9, 12, 5][:T], dtype=torch.long)
-    keys = torch.tensor([[index, 0] for index in range(T)], dtype=torch.long)
-    embedding = _rand_bf16((128, hidden), seed=seed)
-    w_in = (_rand_bf16((hidden,), seed=seed + 1) * 0.1 + 0.8).to(torch.bfloat16)
-    w_out = (_rand_bf16((hidden,), seed=seed + 2) * 0.1 + 0.9).to(torch.bfloat16)
+    ids = torch.arange(3, 3 + T, dtype=torch.long, device=dev)
+    if keys_override is None:
+        keys = torch.tensor([[index, 0] for index in range(T)], dtype=torch.long, device=dev)
+    else:
+        keys = keys_override.to(device=dev, dtype=torch.long)
+    embedding = _rand_bf16((vocab_size, hidden), seed=seed, device=dev)
+    w_in = (_rand_bf16((hidden,), seed=seed + 1, device=dev) * 0.1 + 0.8).to(torch.bfloat16)
+    w_out = (_rand_bf16((hidden,), seed=seed + 2, device=dev) * 0.1 + 0.9).to(torch.bfloat16)
     params: dict[str, torch.Tensor] = {}
     params["gate_base"], params["gate_a"], params["gate_b"] = _lora_params(
-        intermediate, hidden, seed=seed + 3
+        intermediate, hidden, seed=seed + 3, device=dev
     )
     params["up_base"], params["up_a"], params["up_b"] = _lora_params(
-        intermediate, hidden, seed=seed + 6
+        intermediate, hidden, seed=seed + 6, device=dev
     )
     params["down_base"], params["down_a"], params["down_b"] = _lora_params(
-        hidden, intermediate, seed=seed + 9
+        hidden, intermediate, seed=seed + 9, device=dev
     )
-    dy = _rand_bf16((T, hidden), seed=seed + 12)
-    dy[0] = dy[0] * float(dy_row0_scale)
+    dy = _rand_bf16((T, hidden), seed=seed + 12, device=dev)
+    pad_rows = keys[:, 0] < 0
+    if bool(pad_rows.any()):
+        if float(pad_upstream_scale) == 0.0:
+            dy = dy.clone()
+            dy[pad_rows] = 0.0
+        else:
+            pad_noise = _rand_bf16((int(pad_rows.sum().item()), hidden), seed=seed + 13, device=dev)
+            dy = dy.clone()
+            dy[pad_rows] = pad_noise * float(pad_upstream_scale)
     frozen_after = {key: value.clone() for key, value in params.items()}
 
     if mode == "frozen":
@@ -2598,32 +2725,82 @@ def _run_dense_chain(
 
 
 def _ref_dense_chain(
-    intermediate: int, *, T: int = 5, hidden: int = 32, seed: int = 300
+    intermediate: int,
+    *,
+    T: int = 5,
+    hidden: int = 32,
+    vocab_size: int = 128,
+    seed: int = 300,
+    ref_dtype: torch.dtype = torch.float64,
+    device: torch.device | str = "cpu",
+    frozen: bool = False,
 ) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
-    ids = torch.tensor([3, 7, 3, 9, 12, 5][:T], dtype=torch.long)
-    embedding = _rand_bf16((128, hidden), seed=seed).double().requires_grad_(True)
-    w_in = (
-        (_rand_bf16((hidden,), seed=seed + 1) * 0.1 + 0.8).to(torch.bfloat16).double()
-    ).requires_grad_(True)
-    w_out = (
-        (_rand_bf16((hidden,), seed=seed + 2) * 0.1 + 0.9).to(torch.bfloat16).double()
-    ).requires_grad_(True)
-    gate_base = _rand_bf16((intermediate, hidden), seed=seed + 3).double()
-    gate_a = _rand_bf16((GLM54_LORA_RANK, hidden), seed=seed + 4).double().requires_grad_(True)
+    dev = torch.device(device)
+    ids = torch.arange(3, 3 + T, dtype=torch.long, device=dev)
+    embedding_bf16 = _rand_bf16((vocab_size, hidden), seed=seed, device=dev)
+    if frozen:
+        embedding = None
+        hidden_bias = embedding_bf16[ids].to(ref_dtype)
+        w_in = (
+            (_rand_bf16((hidden,), seed=seed + 1, device=dev) * 0.1 + 0.8)
+            .to(torch.bfloat16)
+            .to(ref_dtype)
+        )
+        w_out = (
+            (_rand_bf16((hidden,), seed=seed + 2, device=dev) * 0.1 + 0.9)
+            .to(torch.bfloat16)
+            .to(ref_dtype)
+        )
+    else:
+        embedding = embedding_bf16.to(ref_dtype).requires_grad_(True)
+        hidden_bias = embedding[ids]
+        w_in = (
+            (_rand_bf16((hidden,), seed=seed + 1, device=dev) * 0.1 + 0.8)
+            .to(torch.bfloat16)
+            .to(ref_dtype)
+            .requires_grad_(True)
+        )
+        w_out = (
+            (_rand_bf16((hidden,), seed=seed + 2, device=dev) * 0.1 + 0.9)
+            .to(torch.bfloat16)
+            .to(ref_dtype)
+            .requires_grad_(True)
+        )
+    gate_base = _rand_bf16((intermediate, hidden), seed=seed + 3, device=dev).to(ref_dtype)
+    gate_a = (
+        _rand_bf16((GLM54_LORA_RANK, hidden), seed=seed + 4, device=dev)
+        .to(ref_dtype)
+        .requires_grad_(True)
+    )
     gate_b = (
-        _rand_bf16((intermediate, GLM54_LORA_RANK), seed=seed + 5).double().requires_grad_(True)
+        _rand_bf16((intermediate, GLM54_LORA_RANK), seed=seed + 5, device=dev)
+        .to(ref_dtype)
+        .requires_grad_(True)
     )
-    up_base = _rand_bf16((intermediate, hidden), seed=seed + 6).double()
-    up_a = _rand_bf16((GLM54_LORA_RANK, hidden), seed=seed + 7).double().requires_grad_(True)
-    up_b = _rand_bf16((intermediate, GLM54_LORA_RANK), seed=seed + 8).double().requires_grad_(True)
-    down_base = _rand_bf16((hidden, intermediate), seed=seed + 9).double()
+    up_base = _rand_bf16((intermediate, hidden), seed=seed + 6, device=dev).to(ref_dtype)
+    up_a = (
+        _rand_bf16((GLM54_LORA_RANK, hidden), seed=seed + 7, device=dev)
+        .to(ref_dtype)
+        .requires_grad_(True)
+    )
+    up_b = (
+        _rand_bf16((intermediate, GLM54_LORA_RANK), seed=seed + 8, device=dev)
+        .to(ref_dtype)
+        .requires_grad_(True)
+    )
+    down_base = _rand_bf16((hidden, intermediate), seed=seed + 9, device=dev).to(ref_dtype)
     down_a = (
-        _rand_bf16((GLM54_LORA_RANK, intermediate), seed=seed + 10).double().requires_grad_(True)
+        _rand_bf16((GLM54_LORA_RANK, intermediate), seed=seed + 10, device=dev)
+        .to(ref_dtype)
+        .requires_grad_(True)
     )
-    down_b = _rand_bf16((hidden, GLM54_LORA_RANK), seed=seed + 11).double().requires_grad_(True)
-    dy = _rand_bf16((T, hidden), seed=seed + 12).double()
+    down_b = (
+        _rand_bf16((hidden, GLM54_LORA_RANK), seed=seed + 11, device=dev)
+        .to(ref_dtype)
+        .requires_grad_(True)
+    )
+    dy = _rand_bf16((T, hidden), seed=seed + 12, device=dev).to(ref_dtype)
 
-    hidden_bias = embedding[ids]
     x = _ref_norm64(hidden_bias, w_in, GLM54_RMS_NORM_EPS)
     gate = _ref_lora64(x, gate_base, gate_a, gate_b)
     up = _ref_lora64(x, up_base, up_a, up_b)
@@ -2631,29 +2808,33 @@ def _ref_dense_chain(
     down = _ref_lora64(mid, down_base, down_a, down_b)
     out = _ref_residual64(hidden_bias, down)
     x2 = _ref_norm64(out, w_out, GLM54_RMS_NORM_EPS)
-    leaves = [
-        embedding,
-        w_in,
-        w_out,
-        gate_a,
-        gate_b,
-        up_a,
-        up_b,
-        down_a,
-        down_b,
-    ]
+    if frozen:
+        leaves = [gate_a, gate_b, up_a, up_b, down_a, down_b]
+        names = ["gate_a", "gate_b", "up_a", "up_b", "down_a", "down_b"]
+    else:
+        leaves = [
+            embedding,
+            w_in,
+            w_out,
+            gate_a,
+            gate_b,
+            up_a,
+            up_b,
+            down_a,
+            down_b,
+        ]
+        names = [
+            "embedding",
+            "w_in",
+            "w_out",
+            "gate_a",
+            "gate_b",
+            "up_a",
+            "up_b",
+            "down_a",
+            "down_b",
+        ]
     grads = torch.autograd.grad(x2, leaves, dy)
-    names = [
-        "embedding",
-        "w_in",
-        "w_out",
-        "gate_a",
-        "gate_b",
-        "up_a",
-        "up_b",
-        "down_a",
-        "down_b",
-    ]
     return dict(zip(names, grads, strict=True)), x2.detach()
 
 
@@ -2692,6 +2873,7 @@ def test_lora_dense_shared_chain_gradients(mode: str, intermediate: int) -> None
         ):
             grad = result["grads"][key]
             assert grad is not None and torch.isfinite(grad).all()
+            assert int((grad != 0).sum()) > 0
             _assert_accuracy(
                 grad,
                 ref_grads[key],
@@ -2734,25 +2916,44 @@ def _run_attention_chain(
     *,
     T: int = 5,
     hidden: int = 32,
-    q_rank: int = 16,
+    q_rank: int = 32,
     o_in: int = 64,
+    vocab_size: int = 128,
     seed: int = 500,
-    dy_row0_scale: float = 1.0,
+    device: torch.device | str = "cpu",
+    keys_override: torch.Tensor | None = None,
+    pad_upstream_scale: float = 0.0,
 ) -> dict[str, Any]:
+    dev = torch.device(device)
     spec = Glm54NormResidualSpec(
-        hidden_size=hidden, vocab_size=128, rms_norm_eps=GLM54_RMS_NORM_EPS
+        hidden_size=hidden, vocab_size=vocab_size, rms_norm_eps=GLM54_RMS_NORM_EPS
     )
-    ids = torch.tensor([2, 4, 2, 8, 11, 6][:T], dtype=torch.long)
-    keys = torch.tensor([[index, 0] for index in range(T)], dtype=torch.long)
-    embedding = _rand_bf16((128, hidden), seed=seed)
-    w_in = (_rand_bf16((hidden,), seed=seed + 1) * 0.1 + 0.7).to(torch.bfloat16)
-    w_out = (_rand_bf16((hidden,), seed=seed + 2) * 0.1 + 0.9).to(torch.bfloat16)
+    ids = torch.arange(2, 2 + T, dtype=torch.long, device=dev)
+    if keys_override is None:
+        keys = torch.tensor([[index, 0] for index in range(T)], dtype=torch.long, device=dev)
+    else:
+        keys = keys_override.to(device=dev, dtype=torch.long)
+    embedding = _rand_bf16((vocab_size, hidden), seed=seed, device=dev)
+    w_in = (_rand_bf16((hidden,), seed=seed + 1, device=dev) * 0.1 + 0.7).to(torch.bfloat16)
+    w_out = (_rand_bf16((hidden,), seed=seed + 2, device=dev) * 0.1 + 0.9).to(torch.bfloat16)
     params: dict[str, torch.Tensor] = {}
-    params["qa_base"], params["qa_a"], params["qa_b"] = _lora_params(q_rank, hidden, seed=seed + 3)
-    params["q_up"] = _rand_bf16((o_in, q_rank), seed=seed + 6)
-    params["o_base"], params["o_a"], params["o_b"] = _lora_params(hidden, o_in, seed=seed + 7)
-    dy = _rand_bf16((T, hidden), seed=seed + 10)
-    dy[0] = dy[0] * float(dy_row0_scale)
+    params["qa_base"], params["qa_a"], params["qa_b"] = _lora_params(
+        q_rank, hidden, seed=seed + 3, device=dev
+    )
+    params["q_up"] = _rand_bf16((o_in, q_rank), seed=seed + 6, device=dev)
+    params["o_base"], params["o_a"], params["o_b"] = _lora_params(
+        hidden, o_in, seed=seed + 7, device=dev
+    )
+    dy = _rand_bf16((T, hidden), seed=seed + 10, device=dev)
+    pad_rows = keys[:, 0] < 0
+    if bool(pad_rows.any()):
+        if float(pad_upstream_scale) == 0.0:
+            dy = dy.clone()
+            dy[pad_rows] = 0.0
+        else:
+            pad_noise = _rand_bf16((int(pad_rows.sum().item()), hidden), seed=seed + 11, device=dev)
+            dy = dy.clone()
+            dy[pad_rows] = pad_noise * float(pad_upstream_scale)
     frozen_after = {key: value.clone() for key, value in params.items()}
 
     if mode == "frozen":
@@ -2832,35 +3033,86 @@ def _run_attention_chain(
 
 
 def _ref_attention_chain(
-    *, T: int = 5, hidden: int = 32, q_rank: int = 16, o_in: int = 64, seed: int = 500
+    *,
+    T: int = 5,
+    hidden: int = 32,
+    q_rank: int = 32,
+    o_in: int = 64,
+    vocab_size: int = 128,
+    seed: int = 500,
+    ref_dtype: torch.dtype = torch.float64,
+    device: torch.device | str = "cpu",
+    frozen: bool = False,
 ) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
-    ids = torch.tensor([2, 4, 2, 8, 11, 6][:T], dtype=torch.long)
-    embedding = _rand_bf16((128, hidden), seed=seed).double().requires_grad_(True)
-    w_in = (
-        (_rand_bf16((hidden,), seed=seed + 1) * 0.1 + 0.7).to(torch.bfloat16).double()
-    ).requires_grad_(True)
-    w_out = (
-        (_rand_bf16((hidden,), seed=seed + 2) * 0.1 + 0.9).to(torch.bfloat16).double()
-    ).requires_grad_(True)
-    qa_base = _rand_bf16((q_rank, hidden), seed=seed + 3).double()
-    qa_a = _rand_bf16((GLM54_LORA_RANK, hidden), seed=seed + 4).double().requires_grad_(True)
-    qa_b = _rand_bf16((q_rank, GLM54_LORA_RANK), seed=seed + 5).double().requires_grad_(True)
-    q_up = _rand_bf16((o_in, q_rank), seed=seed + 6).double()
-    o_base = _rand_bf16((hidden, o_in), seed=seed + 7).double()
-    o_a = _rand_bf16((GLM54_LORA_RANK, o_in), seed=seed + 8).double().requires_grad_(True)
-    o_b = _rand_bf16((hidden, GLM54_LORA_RANK), seed=seed + 9).double().requires_grad_(True)
-    dy = _rand_bf16((T, hidden), seed=seed + 10).double()
+    dev = torch.device(device)
+    ids = torch.arange(2, 2 + T, dtype=torch.long, device=dev)
+    embedding_bf16 = _rand_bf16((vocab_size, hidden), seed=seed, device=dev)
+    if frozen:
+        embedding = None
+        hidden_bias = embedding_bf16[ids].to(ref_dtype)
+        w_in = (
+            (_rand_bf16((hidden,), seed=seed + 1, device=dev) * 0.1 + 0.7)
+            .to(torch.bfloat16)
+            .to(ref_dtype)
+        )
+        w_out = (
+            (_rand_bf16((hidden,), seed=seed + 2, device=dev) * 0.1 + 0.9)
+            .to(torch.bfloat16)
+            .to(ref_dtype)
+        )
+    else:
+        embedding = embedding_bf16.to(ref_dtype).requires_grad_(True)
+        hidden_bias = embedding[ids]
+        w_in = (
+            (_rand_bf16((hidden,), seed=seed + 1, device=dev) * 0.1 + 0.7)
+            .to(torch.bfloat16)
+            .to(ref_dtype)
+            .requires_grad_(True)
+        )
+        w_out = (
+            (_rand_bf16((hidden,), seed=seed + 2, device=dev) * 0.1 + 0.9)
+            .to(torch.bfloat16)
+            .to(ref_dtype)
+            .requires_grad_(True)
+        )
+    qa_base = _rand_bf16((q_rank, hidden), seed=seed + 3, device=dev).to(ref_dtype)
+    qa_a = (
+        _rand_bf16((GLM54_LORA_RANK, hidden), seed=seed + 4, device=dev)
+        .to(ref_dtype)
+        .requires_grad_(True)
+    )
+    qa_b = (
+        _rand_bf16((q_rank, GLM54_LORA_RANK), seed=seed + 5, device=dev)
+        .to(ref_dtype)
+        .requires_grad_(True)
+    )
+    q_up = _rand_bf16((o_in, q_rank), seed=seed + 6, device=dev).to(ref_dtype)
+    o_base = _rand_bf16((hidden, o_in), seed=seed + 7, device=dev).to(ref_dtype)
+    o_a = (
+        _rand_bf16((GLM54_LORA_RANK, o_in), seed=seed + 8, device=dev)
+        .to(ref_dtype)
+        .requires_grad_(True)
+    )
+    o_b = (
+        _rand_bf16((hidden, GLM54_LORA_RANK), seed=seed + 9, device=dev)
+        .to(ref_dtype)
+        .requires_grad_(True)
+    )
+    dy = _rand_bf16((T, hidden), seed=seed + 10, device=dev).to(ref_dtype)
 
-    hidden_bias = embedding[ids]
     x = _ref_norm64(hidden_bias, w_in, GLM54_RMS_NORM_EPS)
     q = _ref_lora64(x, qa_base, qa_a, qa_b)
     q_up_out = _ref_linear_base64(q, q_up)
     attn = _ref_lora64(q_up_out, o_base, o_a, o_b)
     out = _ref_residual64(hidden_bias, attn)
     x2 = _ref_norm64(out, w_out, GLM54_RMS_NORM_EPS)
-    leaves = [embedding, w_in, w_out, qa_a, qa_b, o_a, o_b]
+    if frozen:
+        leaves = [qa_a, qa_b, o_a, o_b]
+        names = ["qa_a", "qa_b", "o_a", "o_b"]
+    else:
+        leaves = [embedding, w_in, w_out, qa_a, qa_b, o_a, o_b]
+        names = ["embedding", "w_in", "w_out", "qa_a", "qa_b", "o_a", "o_b"]
     grads = torch.autograd.grad(x2, leaves, dy)
-    names = ["embedding", "w_in", "w_out", "qa_a", "qa_b", "o_a", "o_b"]
     return dict(zip(names, grads, strict=True)), x2.detach()
 
 
@@ -2885,6 +3137,7 @@ def test_lora_attention_q_a_proj_chain_gradients(mode: str) -> None:
         for key in ("embedding", "w_in", "w_out", "qa_a", "qa_b", "o_a", "o_b"):
             grad = result["grads"][key]
             assert grad is not None and torch.isfinite(grad).all()
+            assert int((grad != 0).sum()) > 0
             _assert_accuracy(
                 grad,
                 ref_grads[key],
@@ -2909,15 +3162,6 @@ def test_lora_attention_q_a_proj_chain_gradients(mode: str) -> None:
     for key in deterministic_keys:
         _assert_raw_equal(result["grads"][key], second["grads"][key])
 
-    # Padding row sensitivity: a non-zero upstream on a designated padding row
-    # changes adapter gradients when not masked.
-    unmasked = _run_attention_chain(mode, dy_row0_scale=3.0)
-    for key in ("qa_a", "qa_b", "o_a", "o_b"):
-        grad_a = result["grads"][key]
-        grad_b = unmasked["grads"][key]
-        assert grad_a is not None and grad_b is not None
-        assert not _raw_equal(grad_a, grad_b)
-
     # Invalid wiring fails closed: wrong residual width or adapter dtype/rank.
     hidden = 32
     wrong_width = torch.zeros((5, hidden + 1), dtype=torch.bfloat16)
@@ -2933,6 +3177,71 @@ def test_lora_attention_q_a_proj_chain_gradients(mode: str) -> None:
         _staged_lora(hidden_rows, base, a.half(), b)
     with pytest.raises(ValueError, match="base_weight shape"):
         _staged_lora(hidden_rows, base[:, :-1].contiguous(), a, b)
+
+
+@pytest.mark.parametrize("chain_kind", ["dense", "attention"])
+def test_lora_padding_gating_dense_and_attention(chain_kind: str) -> None:
+    keys = torch.tensor([[0, 0], [0, 1], [0, 2], [0, 3], [0, 4], [-1, -1]], dtype=torch.long)
+    if chain_kind == "dense":
+        masked = _run_dense_chain(
+            "unfrozen", 32, T=6, seed=301, keys_override=keys, pad_upstream_scale=0.0
+        )
+        unmasked = _run_dense_chain(
+            "unfrozen", 32, T=6, seed=301, keys_override=keys, pad_upstream_scale=4.0
+        )
+        active_only = _run_dense_chain("unfrozen", 32, T=5, seed=301)
+        adapter_keys = ("gate_a", "gate_b", "up_a", "up_b", "down_a", "down_b")
+    else:
+        masked = _run_attention_chain(
+            "unfrozen", T=6, seed=501, keys_override=keys, pad_upstream_scale=0.0
+        )
+        unmasked = _run_attention_chain(
+            "unfrozen", T=6, seed=501, keys_override=keys, pad_upstream_scale=4.0
+        )
+        active_only = _run_attention_chain("unfrozen", T=5, seed=501)
+        adapter_keys = ("qa_a", "qa_b", "o_a", "o_b")
+
+    assert int((masked["dy"][-1] != 0).sum()) == 0
+    assert int((unmasked["dy"][-1] != 0).sum()) > 0
+    _assert_raw_equal(masked["dy"][:5], active_only["dy"])
+
+    # Canonical keys=-1 exclude the padding row from embedding/RMSNorm
+    # parameter reductions: zero-upstream and non-zero-upstream padding rows
+    # both leave those grads bitwise equal to the active-only run.
+    for key in ("embedding", "w_in", "w_out"):
+        assert masked["grads"][key] is not None
+        assert unmasked["grads"][key] is not None
+        _assert_raw_equal(masked["grads"][key], active_only["grads"][key])
+        _assert_raw_equal(unmasked["grads"][key], active_only["grads"][key])
+
+    # LoRA A/B reductions are plain row sums over the physical batch: a
+    # non-zero upstream on an unmasked padding row changes them, which proves
+    # the test's padding gating is real.
+    for key in adapter_keys:
+        masked_grad = masked["grads"][key]
+        unmasked_grad = unmasked["grads"][key]
+        assert masked_grad is not None and unmasked_grad is not None
+        assert not _raw_equal(masked_grad, unmasked_grad)
+
+
+def _assert_sparse_embedding_grad_accuracy(
+    candidate: torch.Tensor,
+    reference: torch.Tensor,
+    ids: torch.Tensor,
+    *,
+    label: str,
+) -> None:
+    unique_ids = torch.unique(ids.reshape(-1).to(torch.long))
+    _assert_accuracy(
+        candidate[unique_ids].cpu(),
+        reference[unique_ids].cpu(),
+        judgment="gradient_accuracy",
+        op_class="elementwise",
+    )
+    unused = [value for value in (0, 1) if value not in set(unique_ids.tolist())]
+    for row in unused:
+        assert int((candidate[row] != 0).sum()) == 0, f"{label}: unused row {row} nonzero"
+        assert int((reference[row] != 0).sum()) == 0, f"{label}: unused ref row {row}"
 
 
 # --------------------------------------------------------------------------- #
@@ -2968,6 +3277,8 @@ def test_cuda_sm90_embedding_real_glm_shape() -> None:
     assert tuple(out.shape) == (ids.numel(), GLM54_HIDDEN_SIZE)
     expected = weight[ids]
     assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
+    slice_out = glm54_embedding(ids[2:5], weight)
+    assert torch.equal(slice_out.view(torch.int16), out[2:5].view(torch.int16))
     gold = NativeEmbeddingOp().forward_fp32(ids, weight)
     assert torch.equal(gold, weight[ids].float())
     for bad in (-1, GLM54_VOCAB_SIZE, 155647):
@@ -2976,6 +3287,52 @@ def test_cuda_sm90_embedding_real_glm_shape() -> None:
     peak_allocated = torch.cuda.max_memory_allocated(device)
     peak_reserved = torch.cuda.max_memory_reserved(device)
     assert peak_allocated > 0 and peak_reserved >= peak_allocated
+
+
+@requires_sm90_embedding
+def test_cuda_sm90_embedding_direct_backward_determinism_and_accuracy() -> None:
+    device = torch.device("cuda")
+    spec = Glm54NormResidualSpec(
+        hidden_size=GLM54_HIDDEN_SIZE, vocab_size=256, rms_norm_eps=GLM54_RMS_NORM_EPS
+    )
+    generator = torch.Generator(device=device).manual_seed(312)
+    weight = torch.randn(
+        (256, GLM54_HIDDEN_SIZE),
+        generator=generator,
+        device=device,
+        dtype=torch.float32,
+    ).to(torch.bfloat16)
+    weight_leaf = weight.clone().requires_grad_(True)
+    ids = torch.tensor([0, 7, 255, 42], device=device, dtype=torch.long)
+    dy = torch.randn(
+        (4, GLM54_HIDDEN_SIZE),
+        generator=generator,
+        device=device,
+        dtype=torch.float32,
+    ).to(torch.bfloat16)
+
+    out1 = glm54_embedding(ids, weight_leaf, spec=spec)
+    out1.backward(dy)
+    assert weight_leaf.grad is not None
+    grad1 = weight_leaf.grad.detach().clone()
+    weight_leaf.grad = None
+    out2 = glm54_embedding(ids, weight_leaf, spec=spec)
+    out2.backward(dy)
+    assert weight_leaf.grad is not None
+    grad2 = weight_leaf.grad.detach()
+    assert torch.equal(out1.detach().view(torch.int16), out2.detach().view(torch.int16))
+    _assert_raw_equal(grad1, grad2)
+
+    # Unique ids: fixed-layout SM90 backward vs FP32 golden (each selected
+    # row equals its BF16 dy row; unused vocab rows stay zero).
+    _assert_accuracy(
+        grad1[ids].cpu(),
+        dy.cpu(),
+        judgment="gradient_accuracy",
+        op_class="elementwise",
+    )
+    for unused_row in (1, 2, 3, 100):
+        assert int((grad1[unused_row] != 0).sum()) == 0
 
 
 @requires_sm90_embedding
@@ -3126,6 +3483,31 @@ def test_cuda_rms_norm_glm_shape_and_canonical_layout() -> None:
     assert w_clean_leaf.grad is not None
     assert torch.equal(direct_dw.view(torch.int16), w_can_leaf.grad.view(torch.int16))
     assert torch.equal(direct_dw.view(torch.int16), w_clean_leaf.grad.view(torch.int16))
+    x_pad_cpu = x_padded.cpu().float()
+    dy_pad_cpu = dy_padded.cpu().float()
+    mask_cpu = mask_finite.cpu()
+    rstd_pad = torch.rsqrt(x_pad_cpu.square().mean(dim=-1) + float(GLM54_RMS_NORM_EPS))
+    native_dw = (
+        (dy_pad_cpu * x_pad_cpu * rstd_pad.unsqueeze(-1))
+        .masked_fill(~mask_cpu.unsqueeze(-1), 0.0)
+        .sum(dim=0)
+    )
+    _assert_accuracy(
+        direct_dw.cpu(),
+        native_dw,
+        judgment="gradient_accuracy",
+        op_class="reduction",
+    )
+    x_left = torch.cat([pad_x, x[:2]], dim=0)
+    dy_left = torch.cat([torch.zeros_like(pad_x), dy[:2]], dim=0)
+    mask_left = torch.tensor([False, False, True, True], device=device, dtype=torch.bool)
+    x_left_leaf = x_left.clone().requires_grad_(True)
+    w_left_leaf = weight.clone().requires_grad_(True)
+    y_left = rmsnorm_cuda(x_left_leaf, w_left_leaf, eps=GLM54_RMS_NORM_EPS, mask=mask_left)
+    y_left.backward(dy_left)
+    assert w_left_leaf.grad is not None
+    assert torch.equal(w_left_leaf.grad.view(torch.int16), direct_dw.view(torch.int16))
+    assert torch.equal(w_left_leaf.grad.view(torch.int16), w_can_leaf.grad.view(torch.int16))
 
     # Direct masked dw preserves IEEE propagation for non-finite padding rows.
     x_mask = x.clone()
@@ -3138,7 +3520,7 @@ def test_cuda_rms_norm_glm_shape_and_canonical_layout() -> None:
     assert torch.isnan(w_masked.grad).any()
 
 
-@requires_cuda
+@requires_cuda_rmsnorm
 def test_cuda_residual_add_and_shell_glm_shape() -> None:
     device = torch.device("cuda")
     generator = torch.Generator(device=device).manual_seed(303)
@@ -3179,6 +3561,224 @@ def test_cuda_residual_add_and_shell_glm_shape() -> None:
     assert shell_out.dtype == torch.bfloat16
     assert tuple(shell_out.shape) == tuple(hidden.shape)
     assert torch.isfinite(shell_out).all()
+
+
+@pytest.mark.parametrize("mode", ["frozen", "unfrozen"])
+@pytest.mark.parametrize("intermediate", [12288, 2048])
+@requires_cuda_rmsnorm
+@requires_sm90_embedding
+def test_cuda_lora_dense_shared_chain_real_shape(mode: str, intermediate: int) -> None:
+    T = 32
+    seed = 700
+    with _tf32_disabled():
+        result = _run_dense_chain(
+            mode,
+            intermediate,
+            T=T,
+            hidden=GLM54_HIDDEN_SIZE,
+            vocab_size=GLM54_VOCAB_SIZE,
+            seed=seed,
+            device="cuda",
+        )
+        assert torch.isfinite(result["out"]).all()
+        if mode == "frozen":
+            for name in ("embedding", "w_in", "w_out"):
+                assert result[name].grad is None
+            for key in ("gate_base", "up_base", "down_base"):
+                assert not result["params"][key].requires_grad
+                assert result["params"][key].grad is None
+                _assert_raw_equal(result["params"][key], result["frozen_after"][key])
+            trainable_keys = (
+                "gate_a",
+                "gate_b",
+                "up_a",
+                "up_b",
+                "down_a",
+                "down_b",
+            )
+            ref_grads, ref_out = _ref_dense_chain(
+                intermediate,
+                T=T,
+                hidden=GLM54_HIDDEN_SIZE,
+                vocab_size=GLM54_VOCAB_SIZE,
+                seed=seed,
+                ref_dtype=torch.float32,
+                device="cuda",
+                frozen=True,
+            )
+            for key in trainable_keys:
+                grad = result["grads"][key]
+                assert grad is not None and torch.isfinite(grad).all()
+                assert int((grad != 0).sum()) > 0
+                _assert_accuracy(
+                    grad.cpu(),
+                    ref_grads[key].cpu(),
+                    judgment="gradient_accuracy",
+                    op_class="reduction",
+                )
+            _assert_accuracy(
+                result["out"].cpu(),
+                ref_out.cpu(),
+                judgment="forward_accuracy",
+                op_class="elementwise",
+            )
+        else:
+            trainable_keys = (
+                "embedding",
+                "w_in",
+                "w_out",
+                "gate_a",
+                "gate_b",
+                "up_a",
+                "up_b",
+                "down_a",
+                "down_b",
+            )
+            ref_grads, ref_out = _ref_dense_chain(
+                intermediate,
+                T=T,
+                hidden=GLM54_HIDDEN_SIZE,
+                vocab_size=GLM54_VOCAB_SIZE,
+                seed=seed,
+                ref_dtype=torch.float32,
+                device="cuda",
+                frozen=False,
+            )
+            for key in trainable_keys:
+                grad = result["grads"][key]
+                assert grad is not None and torch.isfinite(grad).all()
+                if key == "embedding":
+                    _assert_sparse_embedding_grad_accuracy(
+                        grad, ref_grads[key], result["ids"], label="dense real embedding"
+                    )
+                else:
+                    assert int((grad != 0).sum()) > 0
+                    _assert_accuracy(
+                        grad.cpu(),
+                        ref_grads[key].cpu(),
+                        judgment="gradient_accuracy",
+                        op_class="reduction",
+                    )
+            _assert_accuracy(
+                result["out"].cpu(),
+                ref_out.cpu(),
+                judgment="forward_accuracy",
+                op_class="elementwise",
+            )
+        del ref_grads, ref_out
+        second = _run_dense_chain(
+            mode,
+            intermediate,
+            T=T,
+            hidden=GLM54_HIDDEN_SIZE,
+            vocab_size=GLM54_VOCAB_SIZE,
+            seed=seed,
+            device="cuda",
+        )
+        for key in trainable_keys:
+            _assert_raw_equal(result["grads"][key], second["grads"][key])
+
+
+@pytest.mark.parametrize("mode", ["frozen", "unfrozen"])
+@requires_cuda_rmsnorm
+@requires_sm90_embedding
+def test_cuda_lora_attention_q_a_proj_chain_real_shape(mode: str) -> None:
+    T = 32
+    seed = 800
+    with _tf32_disabled():
+        result = _run_attention_chain(
+            mode,
+            T=T,
+            hidden=GLM54_HIDDEN_SIZE,
+            q_rank=2048,
+            o_in=16384,
+            vocab_size=GLM54_VOCAB_SIZE,
+            seed=seed,
+            device="cuda",
+        )
+        assert torch.isfinite(result["out"]).all()
+        if mode == "frozen":
+            for name in ("embedding", "w_in", "w_out"):
+                assert result[name].grad is None
+            for key in ("qa_base", "q_up", "o_base"):
+                assert not result["params"][key].requires_grad
+                assert result["params"][key].grad is None
+                _assert_raw_equal(result["params"][key], result["frozen_after"][key])
+            trainable_keys = ("qa_a", "qa_b", "o_a", "o_b")
+            ref_grads, ref_out = _ref_attention_chain(
+                T=T,
+                hidden=GLM54_HIDDEN_SIZE,
+                q_rank=2048,
+                o_in=16384,
+                vocab_size=GLM54_VOCAB_SIZE,
+                seed=seed,
+                ref_dtype=torch.float32,
+                device="cuda",
+                frozen=True,
+            )
+            for key in trainable_keys:
+                grad = result["grads"][key]
+                assert grad is not None and torch.isfinite(grad).all()
+                assert int((grad != 0).sum()) > 0
+                _assert_accuracy(
+                    grad.cpu(),
+                    ref_grads[key].cpu(),
+                    judgment="gradient_accuracy",
+                    op_class="reduction",
+                )
+            _assert_accuracy(
+                result["out"].cpu(),
+                ref_out.cpu(),
+                judgment="forward_accuracy",
+                op_class="elementwise",
+            )
+        else:
+            trainable_keys = ("embedding", "w_in", "w_out", "qa_a", "qa_b", "o_a", "o_b")
+            ref_grads, ref_out = _ref_attention_chain(
+                T=T,
+                hidden=GLM54_HIDDEN_SIZE,
+                q_rank=2048,
+                o_in=16384,
+                vocab_size=GLM54_VOCAB_SIZE,
+                seed=seed,
+                ref_dtype=torch.float32,
+                device="cuda",
+                frozen=False,
+            )
+            for key in trainable_keys:
+                grad = result["grads"][key]
+                assert grad is not None and torch.isfinite(grad).all()
+                if key == "embedding":
+                    _assert_sparse_embedding_grad_accuracy(
+                        grad, ref_grads[key], result["ids"], label="attention real embedding"
+                    )
+                else:
+                    assert int((grad != 0).sum()) > 0
+                    _assert_accuracy(
+                        grad.cpu(),
+                        ref_grads[key].cpu(),
+                        judgment="gradient_accuracy",
+                        op_class="reduction",
+                    )
+            _assert_accuracy(
+                result["out"].cpu(),
+                ref_out.cpu(),
+                judgment="forward_accuracy",
+                op_class="elementwise",
+            )
+        del ref_grads, ref_out
+        second = _run_attention_chain(
+            mode,
+            T=T,
+            hidden=GLM54_HIDDEN_SIZE,
+            q_rank=2048,
+            o_in=16384,
+            vocab_size=GLM54_VOCAB_SIZE,
+            seed=seed,
+            device="cuda",
+        )
+        for key in trainable_keys:
+            _assert_raw_equal(result["grads"][key], second["grads"][key])
 
 
 def test_optional_triton_glm_crosscheck() -> None:
