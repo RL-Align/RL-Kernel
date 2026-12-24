@@ -5,11 +5,13 @@
 from __future__ import annotations
 
 import pytest
+import torch
 
 from rl_engine.models.magi2.mhc_sinkhorn_profile import (
     MHC_SINKHORN_OPERATOR,
     mhc_sinkhorn_backend_id,
     mhc_sinkhorn_readback,
+    mhc_sinkhorn_readback_from_execution,
     mhc_sinkhorn_request,
 )
 from rl_engine.models.magi2.strict_backend_profile import (
@@ -143,6 +145,20 @@ def test_request_rejects_unapproved_dtypes() -> None:
         mhc_sinkhorn_request("cuda", input_dtype="float16")
     with pytest.raises(StrictBackendProfileError, match="compute_dtype"):
         mhc_sinkhorn_request("cuda", compute_dtype="float16")
+
+
+def test_readback_from_execution_uses_output_dtype() -> None:
+    request = mhc_sinkhorn_request("cuda")
+    output = torch.empty(2, 4, dtype=torch.bfloat16)
+    readback = mhc_sinkhorn_readback_from_execution(
+        request, output, actual_backend_id="cuda.magi2.mhc_sinkhorn"
+    )
+    assert readback.actual_dtype == "bfloat16"
+    assert readback.actual_backend_id == "cuda.magi2.mhc_sinkhorn"
+    assert readback.requested_dtype == "bfloat16"
+
+    with pytest.raises(StrictBackendProfileError, match="torch.Tensor"):
+        mhc_sinkhorn_readback_from_execution(request, object())
 
 
 def test_readback_drift_and_fallback_fail_closed() -> None:

@@ -103,6 +103,33 @@ def mhc_sinkhorn_request(
     )
 
 
+def mhc_sinkhorn_readback_from_execution(
+    request: OperatorRequest,
+    output: torch.Tensor,
+    *,
+    actual_backend_id: str | None = None,
+    fallback_triggered: bool = False,
+    fallback_approved: bool = False,
+    fallback_reason: str | None = None,
+) -> OperatorReadback:
+    """Build a readback from an actual row 11 output tensor.
+
+    The observed output dtype and explicit backend ID are recorded as the
+    actual execution state; validation against the requested profile remains
+    the responsibility of ``verify_strict_readback``.
+    """
+    if not isinstance(output, torch.Tensor):
+        raise StrictBackendProfileError("mhc_sinkhorn execution output must be a torch.Tensor")
+    return mhc_sinkhorn_readback(
+        request,
+        actual_backend_id=actual_backend_id,
+        actual_dtype=normalize_dtype_name(output.dtype),
+        fallback_triggered=fallback_triggered,
+        fallback_approved=fallback_approved,
+        fallback_reason=fallback_reason,
+    )
+
+
 def mhc_sinkhorn_readback(
     request: OperatorRequest,
     *,
@@ -150,5 +177,6 @@ __all__ = [
     "MHC_SINKHORN_OPERATOR",
     "mhc_sinkhorn_backend_id",
     "mhc_sinkhorn_readback",
+    "mhc_sinkhorn_readback_from_execution",
     "mhc_sinkhorn_request",
 ]

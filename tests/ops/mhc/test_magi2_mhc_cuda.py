@@ -8,6 +8,19 @@ import pytest
 import torch
 
 from rl_engine.kernels.ops.pytorch.mhc import magi2_mhc as g
+from rl_engine.models.magi2.mhc_sinkhorn_profile import (
+    MHC_SINKHORN_OPERATOR,
+    mhc_sinkhorn_readback_from_execution,
+    mhc_sinkhorn_request,
+)
+from rl_engine.models.magi2.strict_backend_profile import (
+    MAGI2_CUDA_STRICT_PROFILE,
+    Magi2ShapeRequest,
+    Magi2Topology,
+    TorchRuntimeReadbackProvider,
+    strict_backend_environment,
+    verify_strict_readback,
+)
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
@@ -26,6 +39,14 @@ def _same(a: torch.Tensor, b: torch.Tensor) -> None:
     eq = (a == b) | (torch.isnan(a) & torch.isnan(b))
     diff = (a.float() - b.float()).abs().max().item()
     assert bool(eq.all()), f"{(~eq).sum().item()} of {eq.numel()} differ; max {diff}"
+
+
+def _same_bits(a: torch.Tensor, b: torch.Tensor) -> None:
+    assert a.dtype == b.dtype and a.shape == b.shape, (a.dtype, b.dtype, a.shape, b.shape)
+    if a.numel() == 0:
+        return
+    view = torch.int16 if a.element_size() == 2 else torch.int32
+    assert torch.equal(a.contiguous().view(view), b.contiguous().view(view))
 
 
 def _inputs(t, h, dtype, seed=0, alpha=0.7):
@@ -184,6 +205,121 @@ def test_batch_invariance_and_recompute(c):
     _same(got[1], got2[1][keep])
     _same(got[2], got2[2][keep])
     _same(got[3], got2[3][keep])
+
+
+def _full_step(c, scale, ap, ao, ar, bp, bo, br, raw_p, raw_o, raw_r,
+               streams, sub, dy, dnew):
+    hp = c.mhc_pre_affine_cuda(raw_p, ap, bp, scale, out_dtype=streams.dtype)
+    hpo = c.mhc_post_affine_cuda(raw_o, ao, bo, scale, out_dtype=streams.dtype)
+    hr = c.mhc_res_sinkhorn_cuda(raw_r, ar, br, scale, out_dtype=streams.dtype)
+    out = c.mhc_apply_pre_cuda(hp, streams)
+    new = c.mhc_apply_post_cuda(streams, sub, hpo, hr)
+    ds_pre, dhp = c.mhc_apply_pre_backward_cuda(dy, hp, streams)
+    dsub, ds_post, dhpo, dhr = c.mhc_apply_post_backward_cuda(
+        dnew, streams, sub, hpo, hr
+    )
+    draw_p = c.mhc_pre_affine_backward_cuda(dhp, raw_p, ap, bp, scale)
+    draw_o = c.mhc_post_affine_backward_cuda(dhpo, raw_o, ao, bo, scale)
+    draw_r = c.mhc_res_sinkhorn_backward_cuda(dhr, raw_r, ar, br, scale)
+    return (
+        hp, hpo, hr, out, new,
+        ds_pre, dhp, dsub, ds_post, dhpo, dhr,
+        draw_p, draw_o, draw_r,
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_full_step_recompute_and_packed_row_bitwise(c, dtype):
+    t, h = 10, 384
+    scale, ap, ao, ar, bp, bo, br, raw_p, raw_o, raw_r, streams, sub = _inputs(
+        t, h, dtype, seed=17
+    )
+    gen = torch.Generator(device="cuda").manual_seed(18)
+    dy = torch.randn(t, h, generator=gen, device="cuda").to(dtype)
+    dnew = torch.randn(t, 4, h, generator=gen, device="cuda").to(dtype)
+    args = (scale, ap, ao, ar, bp, bo, br, raw_p, raw_o, raw_r, streams, sub, dy, dnew)
+    base = _full_step(c, *args)
+    recompute = _full_step(c, *args)
+    for a, b in zip(base, recompute, strict=True):
+        _same_bits(a, b)
+
+    extra_args = _inputs(1, h, dtype, seed=19)
+    # _inputs returns scale, three alphas, three biases, raw_p/o/r, streams, sub.
+    gscale, _, _, _, _, _, _, eraw_p, eraw_o, eraw_r, estreams, esub = extra_args
+    assert gscale == scale
+    edy = torch.randn(1, h, generator=gen, device="cuda").to(dtype)
+    ednew = torch.randn(1, 4, h, generator=gen, device="cuda").to(dtype)
+    raw_p2 = torch.cat([raw_p[:4], eraw_p, raw_p[4:]])
+    raw_o2 = torch.cat([raw_o[:4], eraw_o, raw_o[4:]])
+    raw_r2 = torch.cat([raw_r[:4], eraw_r, raw_r[4:]])
+    streams2 = torch.cat([streams[:4], estreams, streams[4:]])
+    sub2 = torch.cat([sub[:4], esub, sub[4:]])
+    dy2 = torch.cat([dy[:4], edy, dy[4:]])
+    dnew2 = torch.cat([dnew[:4], ednew, dnew[4:]])
+    mixed = _full_step(
+        c, scale, ap, ao, ar, bp, bo, br,
+        raw_p2, raw_o2, raw_r2, streams2, sub2, dy2, dnew2,
+    )
+    keep = [0, 1, 2, 3, 5, 6, 7, 8, 9, 10]
+    for a, b in zip(base, mixed, strict=True):
+        _same_bits(a, b[keep])
+
+
+@pytest.mark.skipif(
+    getattr(torch.version, "hip", None) is not None,
+    reason="MAGI-2 row 11 CUDA profile test uses the NVIDIA backend",
+)
+def test_strict_profile_readback_from_cuda_execution(c):
+    t, h, dtype = 4, 384, torch.bfloat16
+    scale, ap, ao, ar, bp, bo, br, raw_p, raw_o, raw_r, streams, sub = _inputs(
+        t, h, dtype, seed=20
+    )
+    gen = torch.Generator(device="cuda").manual_seed(21)
+    dy = torch.randn(t, h, generator=gen, device="cuda").to(dtype)
+    dnew = torch.randn(t, 4, h, generator=gen, device="cuda").to(dtype)
+
+    profile = MAGI2_CUDA_STRICT_PROFILE
+    request = mhc_sinkhorn_request(profile, requested_dtype=dtype)
+    topology = Magi2Topology(1, 1, 1)
+    shape = Magi2ShapeRequest(
+        hidden_size=384,
+        num_streams=4,
+        num_attention_heads=6,
+        head_dim=64,
+        moe_num_heads=12,
+        moe_num_experts=16,
+        moe_top_k=6,
+        seq_len=t,
+        batch_size=1,
+        dtype="bfloat16",
+    )
+
+    with strict_backend_environment(profile):
+        outputs = _full_step(
+            c, scale, ap, ao, ar, bp, bo, br,
+            raw_p, raw_o, raw_r, streams, sub, dy, dnew,
+        )
+        hp, hpo, hr, out, new = outputs[:5]
+        assert all(x.dtype == dtype for x in (hp, hpo, hr, out, new))
+        readback = mhc_sinkhorn_readback_from_execution(
+            request, hr, actual_backend_id=c.BACKEND_ID
+        )
+        provider = TorchRuntimeReadbackProvider(
+            topology=topology,
+            operator_readbacks={MHC_SINKHORN_OPERATOR: readback},
+        )
+        report = verify_strict_readback(
+            profile,
+            provider=provider,
+            requests=(request,),
+            shape=shape,
+            expected_topology=topology,
+        )
+
+    assert c.BACKEND_ID == readback.actual_backend_id
+    assert readback.actual_dtype == "bfloat16"
+    assert report.matched_shape_id == "magi2-preview-reduced-bf16"
+    assert report.operators == (readback,)
 
 
 def test_autograd_matches_manual_golden(c):
