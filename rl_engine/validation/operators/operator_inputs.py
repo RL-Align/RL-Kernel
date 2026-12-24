@@ -8,6 +8,7 @@ from typing import Any
 
 import torch
 
+from rl_engine.contracts.operators import gated_attention as muse
 from rl_engine.contracts.operators.activation import SwiGLUPackedOrder
 
 DEFAULT_HIDDEN = 4096
@@ -18,6 +19,9 @@ DEFAULT_INTERMEDIATE = 12288
 DEFAULT_VOCAB = 151936
 DEFAULT_ROPE_THETA = 1.0e6
 DEFAULT_RMS_EPS = 1.0e-6
+# Muse-Glimmer-30B norm eps, per the #558 fingerprint; the two are not interchangeable.
+MUSE_RMS_NORM_EPS = 1.0e-5
+MUSE_POST_NORM_EPS = 1.0e-8
 
 
 def make_operator_inputs(
@@ -28,11 +32,15 @@ def make_operator_inputs(
 ) -> dict[str, Any]:
     builders = {
         "rms_norm": _make_rms_norm_inputs,
+        "fused_post_norm_residual_pre_norm": _make_fused_add_norm_inputs,
         "qk_norm": _make_qk_norm_inputs,
+        "qknorm_scaled_rope": _make_f2_inputs,
         "pack": _make_pack_inputs,
         "matmul": _make_matmul_inputs,
         "det_gemm": _make_det_gemm_inputs,
         "attention": _make_attention_inputs,
+        "global_gated_attention": _make_global_gated_attention_inputs,
+        "local_gated_attention": _make_global_gated_attention_inputs,
         "prefix_shared_attention": _make_prefix_shared_attention_inputs,
         "cp_attention": _make_cp_attention_inputs,
         "logp": _make_logp_inputs,
@@ -60,14 +68,19 @@ def operator_shape_name(op_name: str, args: argparse.Namespace) -> str:
         order = SwiGLUPackedOrder(packed_order)
         return f"{batch}x{seq}x{2 * DEFAULT_INTERMEDIATE}-packed-{order.value}"
     vocab = _arg_int(args, "vocab", DEFAULT_VOCAB)
+    gated_shape = f"{batch}x{seq}x{muse.NUM_Q_HEADS}x{muse.NUM_KV_HEADS}x{muse.HEAD_DIM}"
     names = {
         "rms_norm": f"{batch}x{seq}x{_normalized_dim(args)}",
+        "qknorm_scaled_rope": f"{batch}x{seq}x32q2kvx128-{getattr(args, 'f2_layer', 'local')}",
+        "fused_post_norm_residual_pre_norm": f"{batch}x{seq}x{_normalized_dim(args)}",
         "qk_norm": f"{batch}x{seq}x{_arg_int(args, 'n_heads', DEFAULT_N_HEADS)}x"
         f"{_arg_int(args, 'head_dim', DEFAULT_HEAD_DIM)}",
         "pack": f"{batch}x{seq}x{_normalized_dim(args)}",
         "matmul": f"{batch}x{seq}x{_matmul_k(args)}x{_matmul_n(args)}",
         "det_gemm": f"{batch}x{seq}x{_matmul_k(args)}x{_matmul_n(args)}",
         "attention": f"{batch}x{DEFAULT_N_HEADS}x{seq}x{DEFAULT_HEAD_DIM}",
+        "global_gated_attention": gated_shape,
+        "local_gated_attention": gated_shape,
         "prefix_shared_attention": f"{batch}x{_arg_int(args, 'n_heads', DEFAULT_N_HEADS)}"
         f"x{seq}x{DEFAULT_HEAD_DIM}",
         "cp_attention": f"{batch}x{DEFAULT_N_HEADS}x{seq}x{DEFAULT_HEAD_DIM}xcp2",
@@ -88,6 +101,36 @@ def operator_shape_name(op_name: str, args: argparse.Namespace) -> str:
         raise ValueError(f"unsupported operator shape: {op_name}") from exc
 
 
+def _make_f2_inputs(
+    args: argparse.Namespace, dtype: torch.dtype, device: torch.device
+) -> dict[str, Any]:
+    if dtype != torch.bfloat16:
+        raise ValueError("F2 requires BF16")
+    batch, seq = _batch_seq(args)
+    layer = getattr(args, "f2_layer", "local")
+    if layer not in ("local", "global"):
+        raise ValueError("F2 layer must be local or global")
+    positions = table = None
+    if layer == "local":
+        if device.type == "cpu":
+            from rl_engine.reference.rope.qknorm_scaled_rope import build_rope_table
+
+            table = build_rope_table(seq, device=device)
+        else:
+            from rl_engine.validation.operators.f2_tables import validation_table
+
+            table = validation_table(seq, device=device)
+        positions = torch.arange(seq, device=device, dtype=torch.int64).repeat(batch)
+    return {
+        "q": _floating_tensor((batch * seq, 32, 128), args, dtype, device, offset=0),
+        "k": _floating_tensor((batch * seq, 2, 128), args, dtype, device, offset=1),
+        "positions": positions,
+        # Keep the registered pair together. Cloning individual tensor inputs
+        # for the backward check would invalidate their table identity.
+        "table": table,
+    }
+
+
 def _make_rms_norm_inputs(
     args: argparse.Namespace, dtype: torch.dtype, device: torch.device
 ) -> dict[str, Any]:
@@ -97,6 +140,30 @@ def _make_rms_norm_inputs(
         "x": _floating_tensor((batch, seq, normalized_dim), args, dtype, device, offset=0),
         "weight": _floating_tensor((normalized_dim,), args, dtype, device, offset=1),
         "eps": _arg_float(args, "eps", DEFAULT_RMS_EPS),
+    }
+
+
+def _make_fused_add_norm_inputs(
+    args: argparse.Namespace, dtype: torch.dtype, device: torch.device
+) -> dict[str, Any]:
+    """Muse-Glimmer [F1]: a sublayer output, the residual stream, two norm weights.
+
+    Keys match ``forward(hidden, residual, post_weight, pre_weight, *, post_eps,
+    pre_eps)``. The two eps default to the model's values from the #558
+    fingerprint, 1e-8 for the post-norm and 1e-5 for the pre-norm, and are
+    distinct on purpose; see the reference module for why they must not be
+    swapped. Weights are drawn like any other floating input; the ``1 +`` the
+    decoder norms apply lives in the operator, not here.
+    """
+    batch, seq = _batch_seq(args)
+    hidden = _normalized_dim(args)
+    return {
+        "hidden": _floating_tensor((batch, seq, hidden), args, dtype, device, offset=0),
+        "residual": _floating_tensor((batch, seq, hidden), args, dtype, device, offset=1),
+        "post_weight": _floating_tensor((hidden,), args, dtype, device, offset=2),
+        "pre_weight": _floating_tensor((hidden,), args, dtype, device, offset=3),
+        "post_eps": _arg_float(args, "post_eps", MUSE_POST_NORM_EPS),
+        "pre_eps": _arg_float(args, "pre_eps", MUSE_RMS_NORM_EPS),
     }
 
 
@@ -187,6 +254,28 @@ def _make_attention_inputs(
         inputs["key_padding_mask"] = key_padding_mask
 
     return inputs
+
+
+def _make_global_gated_attention_inputs(
+    args: argparse.Namespace, dtype: torch.dtype, device: torch.device
+) -> dict[str, Any]:
+    """Muse-Glimmer [F4]: ``batch`` packed sequences of ``seq`` tokens.
+
+    Keys match ``forward(q, k, v, gate, cu_seqlens, max_seqlen)``. Head counts and head
+    dimension are the pinned 32 / 2 / 128 of the #558 fingerprint, not the generic attention
+    defaults; the operator fails closed on anything else.
+    """
+    batch, seq = _batch_seq(args)
+    total = batch * seq
+    cu = torch.arange(0, total + 1, seq, dtype=torch.int32, device=device)
+    return {
+        "q": _floating_tensor((total, muse.NUM_Q_HEADS, muse.HEAD_DIM), args, dtype, device, 0),
+        "k": _floating_tensor((total, muse.NUM_KV_HEADS, muse.HEAD_DIM), args, dtype, device, 1),
+        "v": _floating_tensor((total, muse.NUM_KV_HEADS, muse.HEAD_DIM), args, dtype, device, 2),
+        "gate": _floating_tensor((total, muse.NUM_Q_HEADS * muse.HEAD_DIM), args, dtype, device, 3),
+        "cu_seqlens": cu,
+        "max_seqlen": seq,
+    }
 
 
 def _make_prefix_shared_attention_inputs(

@@ -26,6 +26,7 @@ _CUDA_IPC_FORMAT = "pytorch-cuda-ipc-reduce-tensor-v1"
 _CUDA_VMM_FORMAT = "cuda-vmm-posix-fd-v1"
 _CUDA_VMM_TENSOR_ALIGNMENT = 256
 _SHARED_MEMORY_HAS_TRACK = "track" in inspect.signature(shared_memory.SharedMemory).parameters
+WEIGHT_SYNC_IDENTITY_KEY = "weight_sync_identity"
 _SUPPORTED_LAYOUT_KINDS = {"full-state", "replicated"}
 
 
@@ -36,8 +37,7 @@ class WeightLayout:
 
     Issue #13 supports complete full-state or replicated layouts. ZeRO-3 is
     allowed only after the training worker exports a gathered full-state view;
-    tensor-parallel shards and multi-node/RDMA transfers still pass through an
-    explicit blocker until layout-aware transports are implemented and tested.
+    strict identity sync opts into per-rank TP shards on the same node.
     """
 
     kind: str = "full-state"
@@ -81,14 +81,21 @@ class WeightLayout:
             "rdma_enabled": self.rdma_enabled,
         }
 
-    def validate_supported(self) -> None:
-        if self.kind not in _SUPPORTED_LAYOUT_KINDS:
+    def validate_supported(self, *, allow_tp_sharded: bool = False) -> None:
+        tp_sharded = allow_tp_sharded and self.kind == "tp-sharded"
+        if self.kind not in _SUPPORTED_LAYOUT_KINDS and not tp_sharded:
             raise WeightBridgeUnavailableError(
                 f"weight layout {self.kind!r} is not supported by this bridge. "
                 "Publish a gathered full-state update or implement a layout-aware "
                 "transport before exposing it to rollout workers."
             )
-        if self.tensor_parallel_size != 1:
+        if tp_sharded and (
+            self.world_size != self.tensor_parallel_size
+            or self.data_parallel_size != 1
+            or self.zero_stage != 0
+        ):
+            raise WeightManifestValidationError("invalid tp-sharded weight layout")
+        if self.tensor_parallel_size != 1 and not tp_sharded:
             raise WeightBridgeUnavailableError(
                 "tensor-parallel weight layouts are not supported by this bridge. "
                 "Publish a complete per-consumer layout or add a tensor-parallel adapter."
@@ -788,12 +795,8 @@ def _required_storage_numel(
 
 
 def _tensor_sha256(tensor: torch.Tensor) -> str:
-    snapshot = tensor.detach()
-    if snapshot.device.type != "cpu":
-        snapshot = snapshot.cpu()
-    if not snapshot.is_contiguous():
-        snapshot = snapshot.contiguous()
-    return hashlib.sha256(bytes(snapshot.untyped_storage())).hexdigest()
+    flat = tensor.detach().cpu().contiguous().reshape(-1)
+    return hashlib.sha256(memoryview(flat.view(torch.uint8).numpy())).hexdigest()
 
 
 def _resolve_cuda_device_uuid(device_index: int) -> str:
@@ -1351,7 +1354,9 @@ class WeightUpdateRejectedError(WeightBridgeError):
 def _validated_manifest_metadata(metadata: Optional[Mapping[str, Any]]) -> dict[str, Any]:
     manifest_metadata = dict(metadata or {})
     layout = WeightLayout.from_metadata(manifest_metadata)
-    layout.validate_supported()
+    layout.validate_supported(
+        allow_tp_sharded=WEIGHT_SYNC_IDENTITY_KEY in manifest_metadata,
+    )
     manifest_metadata["layout"] = layout.to_metadata()
     return manifest_metadata
 
@@ -1448,6 +1453,8 @@ class _LocalUpdateRecord:
     state: str = "published"
     import_count: int = 0
     rejection_reason: Optional[str] = None
+    # (active_weight_version, active_update_id) replaced by acknowledgement.
+    replaced_active: Optional[tuple[Optional[int], Optional[str]]] = None
 
 
 @dataclass
@@ -1521,6 +1528,8 @@ class LocalTensorCopyBridge:
         self.source_rank = int(source_rank)
         self._updates: dict[str, _LocalUpdateRecord] = {}
         self._latest_published_weight_version = -1
+        # (update_id, previous latest version) of the newest publication.
+        self._latest_publication: Optional[tuple[str, int]] = None
         self.active_weight_version: Optional[int] = None
         self.active_update_id: Optional[str] = None
 
@@ -1560,7 +1569,7 @@ class LocalTensorCopyBridge:
             manifest=manifest,
             tensors=tensors,
         )
-        self._latest_published_weight_version = version
+        self._record_publication(manifest.update_id, version)
         logger.info(
             "Published weight update %s version=%s tensors=%s bytes=%s",
             manifest.update_id,
@@ -1589,7 +1598,8 @@ class LocalTensorCopyBridge:
             for name, tensor in record.tensors.items()
         }
 
-    def acknowledge(self, update_id: str) -> None:
+    def prepare_acknowledgement(self, update_id: str) -> None:
+        """Run every check `acknowledge` performs, without changing bridge state."""
         record = self._require_record(update_id)
         if record.state == "rejected":
             raise WeightUpdateRejectedError(
@@ -1602,6 +1612,12 @@ class LocalTensorCopyBridge:
                 f"cannot acknowledge update {update_id} before import_update succeeds"
             )
         self._validate_manifest(record, record.manifest)
+
+    def acknowledge(self, update_id: str) -> None:
+        self.prepare_acknowledgement(update_id)
+        record = self._require_record(update_id)
+        if record.state != "acknowledged":
+            record.replaced_active = (self.active_weight_version, self.active_update_id)
         record.state = "acknowledged"
         self.active_weight_version = record.manifest.weight_version
         self.active_update_id = update_id
@@ -1612,6 +1628,51 @@ class LocalTensorCopyBridge:
             raise WeightUpdateRejectedError(f"cannot reject acknowledged update {update_id}")
         record.state = "rejected"
         record.rejection_reason = reason
+
+    def revoke_acknowledgement(self, update_id: str, reason: str) -> None:
+        """Reject an update, undoing this bridge's acknowledgement if it has one.
+
+        A strict rollout group uses this when another rank fails to
+        acknowledge the same logical update, so every rank ends up with the
+        previously active version and a rejected candidate.
+        """
+        record = self._require_record(update_id)
+        if record.state != "acknowledged":
+            self.reject(update_id, reason)
+            return
+        record.state = "rejected"
+        record.rejection_reason = reason
+        if self.active_update_id == update_id and record.replaced_active is not None:
+            self.active_weight_version, self.active_update_id = record.replaced_active
+        record.replaced_active = None
+
+    def _record_publication(self, update_id: str, version: int) -> None:
+        self._latest_publication = (update_id, self._latest_published_weight_version)
+        self._latest_published_weight_version = version
+
+    def retract_publication(self, update_id: str) -> bool:
+        """Release a publication; reopen its version if no consumer has seen it.
+
+        Only the newest publication can be retracted, and only while it is
+        still unimported. Otherwise this is a plain `release` and the version
+        stays consumed. Returns whether the version can be published again.
+        """
+        record = self._updates.get(update_id)
+        latest = self._latest_publication
+        reopen = (
+            record is not None
+            and record.state == "published"
+            and record.import_count == 0
+            and latest is not None
+            and latest[0] == update_id
+            and record.manifest.weight_version == self._latest_published_weight_version
+        )
+        self.release(update_id)
+        if reopen:
+            assert latest is not None
+            self._latest_published_weight_version = latest[1]
+            self._latest_publication = None
+        return reopen
 
     def release(self, update_id: str) -> None:
         record = self._updates.pop(update_id, None)
@@ -1657,7 +1718,18 @@ class LocalTensorCopyBridge:
         manifest: WeightUpdateManifest,
     ) -> None:
         expected = record.manifest
-        WeightLayout.from_metadata(manifest.metadata).validate_supported()
+        layout = WeightLayout.from_metadata(manifest.metadata)
+        strict = (
+            WEIGHT_SYNC_IDENTITY_KEY in expected.metadata
+            or WEIGHT_SYNC_IDENTITY_KEY in manifest.metadata
+        )
+        if strict and manifest.metadata != expected.metadata:
+            # Strict identity, layout and trust anchors travel together; a
+            # manifest that drops or edits any of them is not this update.
+            raise WeightManifestValidationError(
+                "strict weight-sync metadata differs from the published update"
+            )
+        layout.validate_supported(allow_tp_sharded=strict)
         if manifest.transport != expected.transport:
             raise WeightManifestValidationError(
                 f"transport mismatch: expected {expected.transport}, got {manifest.transport}"
@@ -1757,7 +1829,7 @@ class SharedMemoryTensorBridge(LocalTensorCopyBridge):
         )
         self._shared_memory_segments[manifest.update_id] = segments
         self._owned_shared_memory_update_ids.add(manifest.update_id)
-        self._latest_published_weight_version = version
+        self._record_publication(manifest.update_id, version)
         logger.info(
             "Published shared-memory weight update %s version=%s tensors=%s bytes=%s",
             manifest.update_id,
@@ -1868,18 +1940,38 @@ class SharedMemoryTensorBridge(LocalTensorCopyBridge):
 
     def release(self, update_id: str) -> None:
         super().release(update_id)
-        segments = self._shared_memory_segments.pop(update_id, {})
+        segments = self._shared_memory_segments.get(update_id)
+        if not segments:
+            self._shared_memory_segments.pop(update_id, None)
+            self._owned_shared_memory_update_ids.discard(update_id)
+            return
         should_unlink = update_id in self._owned_shared_memory_update_ids
-        self._owned_shared_memory_update_ids.discard(update_id)
-        for segment in segments.values():
+        remaining: dict[str, shared_memory.SharedMemory] = {}
+        first_error: Exception | None = None
+        for name, segment in list(segments.items()):
+            segment_error: Exception | None = None
             try:
                 segment.close()
-            finally:
-                if should_unlink:
-                    try:
-                        segment.unlink()
-                    except FileNotFoundError:
-                        pass
+            except Exception as exc:
+                segment_error = exc
+            if should_unlink:
+                try:
+                    segment.unlink()
+                except FileNotFoundError:
+                    pass
+                except Exception as exc:
+                    if segment_error is None:
+                        segment_error = exc
+            if segment_error is not None:
+                remaining[name] = segment
+                if first_error is None:
+                    first_error = segment_error
+        if remaining:
+            self._shared_memory_segments[update_id] = remaining
+            assert first_error is not None
+            raise first_error
+        self._shared_memory_segments.pop(update_id, None)
+        self._owned_shared_memory_update_ids.discard(update_id)
 
     def _attach_shared_memory_manifest(self, manifest: WeightUpdateManifest) -> _LocalUpdateRecord:
         if manifest.transport != self.transport:
@@ -2109,7 +2201,7 @@ class CUDAVMMTensorBridge(LocalTensorCopyBridge):
                 copy_sources=list(state_tensors.values()),
             )
             self._owned_cuda_vmm_update_ids.add(manifest.update_id)
-            self._latest_published_weight_version = version
+            self._record_publication(manifest.update_id, version)
             logger.info(
                 "Published CUDA VMM weight update %s version=%s tensors=%s bytes=%s",
                 manifest.update_id,
@@ -2469,7 +2561,7 @@ class IPCWeightBridge(LocalTensorCopyBridge):
         )
         self._ipc_keepalive[manifest.update_id] = list(tensors.values())
         self.handle_registry[manifest.update_id] = handles
-        self._latest_published_weight_version = version
+        self._record_publication(manifest.update_id, version)
         logger.info(
             "Published CUDA IPC weight update %s version=%s tensors=%s bytes=%s",
             manifest.update_id,

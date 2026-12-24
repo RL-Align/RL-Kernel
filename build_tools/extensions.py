@@ -231,6 +231,7 @@ def get_extensions():
             "csrc/cuda/logprob/deterministic_logp_kernel.cu",
             "csrc/cuda/gemm/det_gemm_kernel.cu",
             "csrc/cuda/norm/rmsnorm.cu",
+            "csrc/cuda/norm/fused_add_norm.cu",
             "csrc/cuda/activation/activation.cu",
             "csrc/cuda/moe/fused_shared_expert_mlp.cu",
             "csrc/cuda/attention/deterministic_attention.cu",
@@ -281,6 +282,11 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/moe/moe_swiglu_quant.cu")
             # P5-1 MXFP8 activation quantization (was JIT-only).
             cuda_sources.append("csrc/cuda/moe/mxfp8_act_quant.cu")
+            # F2 uses BF16 and fixed FP32 arithmetic, without Hopper-only instructions.
+            cuda_sources.append("csrc/cuda/rope/qknorm_scaled_rope.cu")
+            # Muse Glimmer gated attention (RFC #501 F4): NVIDIA PTX (mma.sync, ex2/lg2).
+            # ROCm runs the Triton kernels of the same contract instead.
+            cuda_sources.append("csrc/cuda/attention/gated_attention.cu")
 
         nvcc_flags = ["-O3", "-Xfatbin", "-compress-all"]
         # Rejected on ROCm too: hipcc defines __FAST_MATH__, not nvcc's

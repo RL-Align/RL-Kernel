@@ -142,6 +142,17 @@ def test_force_musa_enables_cross_compile_without_visible_device(monkeypatch) ->
     assert extensions._musa_build_available(fake_torch)
 
 
+def test_fast_math_disabled_build_omits_fast_math_flags(monkeypatch) -> None:
+    # Fast math is rejected above, so the strict-kernel guards keyed on
+    # RL_KERNEL_USE_FAST_MATH never see that macro in an accepted build.
+    (extension,) = _load_extension_config(
+        monkeypatch, hip=None, env={"KERNEL_ALIGN_USE_FAST_MATH": "0"}
+    )
+    flags = extension["extra_compile_args"]["nvcc"]
+    assert "--use_fast_math" not in flags
+    assert "-DRL_KERNEL_USE_FAST_MATH" not in flags
+
+
 def test_package_data_json_links_resolve_to_real_content(tmp_path) -> None:
     target = tmp_path / "configs" / "profile.json"
     target.parent.mkdir()

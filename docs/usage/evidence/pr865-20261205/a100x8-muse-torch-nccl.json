@@ -1,0 +1,1770 @@
+{
+  "row": "tp_canonical_tree",
+  "rfc": "RL-Align/RL-Kernel#501",
+  "device": "cuda",
+  "device_name": "NVIDIA A100-SXM4-40GB",
+  "torch": "2.9.1+cu130",
+  "shapes": "muse",
+  "tokens": 4096,
+  "seed": 501,
+  "world_size": 8,
+  "tp": [
+    2,
+    4,
+    8
+  ],
+  "checks": [
+    {
+      "check": "TP1 repeat self_attn.o_proj forward",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "check": "TP1 repeat self_attn.o_proj grad_input",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "check": "TP1 repeat self_attn.o_proj grad_weight",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "check": "TP1 self_attn.o_proj forward vs FP64",
+      "pass": true,
+      "detail": "normalized_error=5.019e-03"
+    },
+    {
+      "check": "TP1 self_attn.o_proj grad_input vs FP64",
+      "pass": true,
+      "detail": "normalized_error=5.258e-03"
+    },
+    {
+      "check": "TP1 self_attn.o_proj grad_weight vs FP64",
+      "pass": true,
+      "detail": "normalized_error=5.021e-03"
+    },
+    {
+      "check": "TP1 self_attn.o_proj batch invariance",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "check": "TP1 repeat mlp.down_proj forward",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "check": "TP1 repeat mlp.down_proj grad_input",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "check": "TP1 repeat mlp.down_proj grad_weight",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "check": "TP1 mlp.down_proj forward vs FP64",
+      "pass": true,
+      "detail": "normalized_error=5.719e-03"
+    },
+    {
+      "check": "TP1 mlp.down_proj grad_input vs FP64",
+      "pass": true,
+      "detail": "normalized_error=5.259e-03"
+    },
+    {
+      "check": "TP1 mlp.down_proj grad_weight vs FP64",
+      "pass": true,
+      "detail": "normalized_error=5.021e-03"
+    },
+    {
+      "check": "TP1 mlp.down_proj batch invariance",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "check": "TP1 repeat attention group grad_input",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "check": "TP1 attention group grad_input vs FP64",
+      "pass": true,
+      "detail": "normalized_error=5.330e-03"
+    },
+    {
+      "check": "TP1 self_attn.q_proj forward vs FP64",
+      "pass": true,
+      "detail": "normalized_error=5.259e-03"
+    },
+    {
+      "check": "TP1 self_attn.gate_proj forward vs FP64",
+      "pass": true,
+      "detail": "normalized_error=5.258e-03"
+    },
+    {
+      "check": "TP1 repeat mlp group grad_input",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "check": "TP1 mlp group grad_input vs FP64",
+      "pass": true,
+      "detail": "normalized_error=5.994e-03"
+    },
+    {
+      "check": "TP1 mlp.gate_proj forward vs FP64",
+      "pass": true,
+      "detail": "normalized_error=5.259e-03"
+    },
+    {
+      "check": "TP1 mlp.up_proj forward vs FP64",
+      "pass": true,
+      "detail": "normalized_error=5.260e-03"
+    },
+    {
+      "check": "TP1 self_attn.o_proj forward vs gold",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "check": "TP1 self_attn.o_proj grad_input vs gold",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "check": "TP1 mlp.down_proj forward vs gold",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "check": "TP1 mlp.down_proj grad_input vs gold",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "check": "TP1 self_attn.q_proj forward vs gold",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "check": "TP1 self_attn.gate_proj forward vs gold",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "check": "TP1 attention group grad_input vs gold",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "check": "TP1 mlp.gate_proj forward vs gold",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "check": "TP1 mlp.up_proj forward vs gold",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "check": "TP1 mlp group grad_input vs gold",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "check": "TP1 self_attn.o_proj forward vs dense_gemm",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "check": "TP1 self_attn.o_proj grad_input vs dense_gemm",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "check": "TP1 self_attn.o_proj grad_weight vs dense_gemm",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "check": "TP1 mlp.down_proj forward vs dense_gemm",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "check": "TP1 mlp.down_proj grad_input vs dense_gemm",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "check": "TP1 mlp.down_proj grad_weight vs dense_gemm",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "check": "TP1 self_attn.q_proj forward vs dense_gemm",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "check": "TP1 self_attn.q_proj grad_weight vs dense_gemm",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "check": "TP1 self_attn.gate_proj forward vs dense_gemm",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "check": "TP1 self_attn.gate_proj grad_weight vs dense_gemm",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "check": "TP1 attention group grad_input vs dense_gemm",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "check": "TP1 mlp.gate_proj forward vs dense_gemm",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "check": "TP1 mlp.gate_proj grad_weight vs dense_gemm",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "check": "TP1 mlp.up_proj forward vs dense_gemm",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "check": "TP1 mlp.up_proj grad_weight vs dense_gemm",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "check": "TP1 mlp group grad_input vs dense_gemm",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "check": "TP2 self_attn.o_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP2 self_attn.o_proj grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP2 self_attn.o_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP2 mlp.down_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP2 mlp.down_proj grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP2 mlp.down_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP2 self_attn.q_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP2 self_attn.gate_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP2 attention group grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP2 self_attn.q_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP2 self_attn.gate_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP2 mlp.gate_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP2 mlp.up_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP2 mlp group grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP2 mlp.gate_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP2 mlp.up_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP4 self_attn.o_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP4 self_attn.o_proj grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP4 self_attn.o_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP4 mlp.down_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP4 mlp.down_proj grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP4 mlp.down_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP4 self_attn.q_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP4 self_attn.gate_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP4 attention group grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP4 self_attn.q_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP4 self_attn.gate_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP4 mlp.gate_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP4 mlp.up_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP4 mlp group grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP4 mlp.gate_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP4 mlp.up_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP8 self_attn.o_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP8 self_attn.o_proj grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP8 self_attn.o_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP8 mlp.down_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP8 mlp.down_proj grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP8 mlp.down_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP8 self_attn.q_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP8 self_attn.gate_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP8 attention group grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP8 self_attn.q_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP8 self_attn.gate_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP8 mlp.gate_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP8 mlp.up_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP8 mlp group grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP8 mlp.gate_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP8 mlp.up_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 0
+    },
+    {
+      "check": "TP2 self_attn.o_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP2 self_attn.o_proj grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP2 self_attn.o_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP2 mlp.down_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP2 mlp.down_proj grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP2 mlp.down_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP2 self_attn.q_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP2 self_attn.gate_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP2 attention group grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP2 self_attn.q_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP2 self_attn.gate_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP2 mlp.gate_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP2 mlp.up_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP2 mlp group grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP2 mlp.gate_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP2 mlp.up_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP4 self_attn.o_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP4 self_attn.o_proj grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP4 self_attn.o_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP4 mlp.down_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP4 mlp.down_proj grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP4 mlp.down_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP4 self_attn.q_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP4 self_attn.gate_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP4 attention group grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP4 self_attn.q_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP4 self_attn.gate_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP4 mlp.gate_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP4 mlp.up_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP4 mlp group grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP4 mlp.gate_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP4 mlp.up_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP8 self_attn.o_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP8 self_attn.o_proj grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP8 self_attn.o_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP8 mlp.down_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP8 mlp.down_proj grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP8 mlp.down_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP8 self_attn.q_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP8 self_attn.gate_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP8 attention group grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP8 self_attn.q_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP8 self_attn.gate_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP8 mlp.gate_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP8 mlp.up_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP8 mlp group grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP8 mlp.gate_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP8 mlp.up_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 1
+    },
+    {
+      "check": "TP4 self_attn.o_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 2
+    },
+    {
+      "check": "TP4 self_attn.o_proj grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 2
+    },
+    {
+      "check": "TP4 self_attn.o_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 2
+    },
+    {
+      "check": "TP4 mlp.down_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 2
+    },
+    {
+      "check": "TP4 mlp.down_proj grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 2
+    },
+    {
+      "check": "TP4 mlp.down_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 2
+    },
+    {
+      "check": "TP4 self_attn.q_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 2
+    },
+    {
+      "check": "TP4 self_attn.gate_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 2
+    },
+    {
+      "check": "TP4 attention group grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 2
+    },
+    {
+      "check": "TP4 self_attn.q_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 2
+    },
+    {
+      "check": "TP4 self_attn.gate_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 2
+    },
+    {
+      "check": "TP4 mlp.gate_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 2
+    },
+    {
+      "check": "TP4 mlp.up_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 2
+    },
+    {
+      "check": "TP4 mlp group grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 2
+    },
+    {
+      "check": "TP4 mlp.gate_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 2
+    },
+    {
+      "check": "TP4 mlp.up_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 2
+    },
+    {
+      "check": "TP8 self_attn.o_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 2
+    },
+    {
+      "check": "TP8 self_attn.o_proj grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 2
+    },
+    {
+      "check": "TP8 self_attn.o_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 2
+    },
+    {
+      "check": "TP8 mlp.down_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 2
+    },
+    {
+      "check": "TP8 mlp.down_proj grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 2
+    },
+    {
+      "check": "TP8 mlp.down_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 2
+    },
+    {
+      "check": "TP8 self_attn.q_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 2
+    },
+    {
+      "check": "TP8 self_attn.gate_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 2
+    },
+    {
+      "check": "TP8 attention group grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 2
+    },
+    {
+      "check": "TP8 self_attn.q_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 2
+    },
+    {
+      "check": "TP8 self_attn.gate_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 2
+    },
+    {
+      "check": "TP8 mlp.gate_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 2
+    },
+    {
+      "check": "TP8 mlp.up_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 2
+    },
+    {
+      "check": "TP8 mlp group grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 2
+    },
+    {
+      "check": "TP8 mlp.gate_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 2
+    },
+    {
+      "check": "TP8 mlp.up_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 2
+    },
+    {
+      "check": "TP4 self_attn.o_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 3
+    },
+    {
+      "check": "TP4 self_attn.o_proj grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 3
+    },
+    {
+      "check": "TP4 self_attn.o_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 3
+    },
+    {
+      "check": "TP4 mlp.down_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 3
+    },
+    {
+      "check": "TP4 mlp.down_proj grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 3
+    },
+    {
+      "check": "TP4 mlp.down_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 3
+    },
+    {
+      "check": "TP4 self_attn.q_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 3
+    },
+    {
+      "check": "TP4 self_attn.gate_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 3
+    },
+    {
+      "check": "TP4 attention group grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 3
+    },
+    {
+      "check": "TP4 self_attn.q_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 3
+    },
+    {
+      "check": "TP4 self_attn.gate_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 3
+    },
+    {
+      "check": "TP4 mlp.gate_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 3
+    },
+    {
+      "check": "TP4 mlp.up_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 3
+    },
+    {
+      "check": "TP4 mlp group grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 3
+    },
+    {
+      "check": "TP4 mlp.gate_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 3
+    },
+    {
+      "check": "TP4 mlp.up_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 3
+    },
+    {
+      "check": "TP8 self_attn.o_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 3
+    },
+    {
+      "check": "TP8 self_attn.o_proj grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 3
+    },
+    {
+      "check": "TP8 self_attn.o_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 3
+    },
+    {
+      "check": "TP8 mlp.down_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 3
+    },
+    {
+      "check": "TP8 mlp.down_proj grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 3
+    },
+    {
+      "check": "TP8 mlp.down_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 3
+    },
+    {
+      "check": "TP8 self_attn.q_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 3
+    },
+    {
+      "check": "TP8 self_attn.gate_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 3
+    },
+    {
+      "check": "TP8 attention group grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 3
+    },
+    {
+      "check": "TP8 self_attn.q_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 3
+    },
+    {
+      "check": "TP8 self_attn.gate_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 3
+    },
+    {
+      "check": "TP8 mlp.gate_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 3
+    },
+    {
+      "check": "TP8 mlp.up_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 3
+    },
+    {
+      "check": "TP8 mlp group grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 3
+    },
+    {
+      "check": "TP8 mlp.gate_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 3
+    },
+    {
+      "check": "TP8 mlp.up_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 3
+    },
+    {
+      "check": "TP8 self_attn.o_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 4
+    },
+    {
+      "check": "TP8 self_attn.o_proj grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 4
+    },
+    {
+      "check": "TP8 self_attn.o_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 4
+    },
+    {
+      "check": "TP8 mlp.down_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 4
+    },
+    {
+      "check": "TP8 mlp.down_proj grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 4
+    },
+    {
+      "check": "TP8 mlp.down_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 4
+    },
+    {
+      "check": "TP8 self_attn.q_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 4
+    },
+    {
+      "check": "TP8 self_attn.gate_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 4
+    },
+    {
+      "check": "TP8 attention group grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 4
+    },
+    {
+      "check": "TP8 self_attn.q_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 4
+    },
+    {
+      "check": "TP8 self_attn.gate_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 4
+    },
+    {
+      "check": "TP8 mlp.gate_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 4
+    },
+    {
+      "check": "TP8 mlp.up_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 4
+    },
+    {
+      "check": "TP8 mlp group grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 4
+    },
+    {
+      "check": "TP8 mlp.gate_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 4
+    },
+    {
+      "check": "TP8 mlp.up_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 4
+    },
+    {
+      "check": "TP8 self_attn.o_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 5
+    },
+    {
+      "check": "TP8 self_attn.o_proj grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 5
+    },
+    {
+      "check": "TP8 self_attn.o_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 5
+    },
+    {
+      "check": "TP8 mlp.down_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 5
+    },
+    {
+      "check": "TP8 mlp.down_proj grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 5
+    },
+    {
+      "check": "TP8 mlp.down_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 5
+    },
+    {
+      "check": "TP8 self_attn.q_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 5
+    },
+    {
+      "check": "TP8 self_attn.gate_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 5
+    },
+    {
+      "check": "TP8 attention group grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 5
+    },
+    {
+      "check": "TP8 self_attn.q_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 5
+    },
+    {
+      "check": "TP8 self_attn.gate_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 5
+    },
+    {
+      "check": "TP8 mlp.gate_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 5
+    },
+    {
+      "check": "TP8 mlp.up_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 5
+    },
+    {
+      "check": "TP8 mlp group grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 5
+    },
+    {
+      "check": "TP8 mlp.gate_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 5
+    },
+    {
+      "check": "TP8 mlp.up_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 5
+    },
+    {
+      "check": "TP8 self_attn.o_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 6
+    },
+    {
+      "check": "TP8 self_attn.o_proj grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 6
+    },
+    {
+      "check": "TP8 self_attn.o_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 6
+    },
+    {
+      "check": "TP8 mlp.down_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 6
+    },
+    {
+      "check": "TP8 mlp.down_proj grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 6
+    },
+    {
+      "check": "TP8 mlp.down_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 6
+    },
+    {
+      "check": "TP8 self_attn.q_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 6
+    },
+    {
+      "check": "TP8 self_attn.gate_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 6
+    },
+    {
+      "check": "TP8 attention group grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 6
+    },
+    {
+      "check": "TP8 self_attn.q_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 6
+    },
+    {
+      "check": "TP8 self_attn.gate_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 6
+    },
+    {
+      "check": "TP8 mlp.gate_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 6
+    },
+    {
+      "check": "TP8 mlp.up_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 6
+    },
+    {
+      "check": "TP8 mlp group grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 6
+    },
+    {
+      "check": "TP8 mlp.gate_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 6
+    },
+    {
+      "check": "TP8 mlp.up_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 6
+    },
+    {
+      "check": "TP8 self_attn.o_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 7
+    },
+    {
+      "check": "TP8 self_attn.o_proj grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 7
+    },
+    {
+      "check": "TP8 self_attn.o_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 7
+    },
+    {
+      "check": "TP8 mlp.down_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 7
+    },
+    {
+      "check": "TP8 mlp.down_proj grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 7
+    },
+    {
+      "check": "TP8 mlp.down_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 7
+    },
+    {
+      "check": "TP8 self_attn.q_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 7
+    },
+    {
+      "check": "TP8 self_attn.gate_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 7
+    },
+    {
+      "check": "TP8 attention group grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 7
+    },
+    {
+      "check": "TP8 self_attn.q_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 7
+    },
+    {
+      "check": "TP8 self_attn.gate_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 7
+    },
+    {
+      "check": "TP8 mlp.gate_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 7
+    },
+    {
+      "check": "TP8 mlp.up_proj forward",
+      "pass": true,
+      "detail": "",
+      "rank": 7
+    },
+    {
+      "check": "TP8 mlp group grad_input",
+      "pass": true,
+      "detail": "",
+      "rank": 7
+    },
+    {
+      "check": "TP8 mlp.gate_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 7
+    },
+    {
+      "check": "TP8 mlp.up_proj grad_weight",
+      "pass": true,
+      "detail": "",
+      "rank": 7
+    }
+  ],
+  "bench": [],
+  "provenance": {
+    "TP2": {
+      "row": "tp_canonical_tree",
+      "contract": "fixed_leaf_tree_subtrees",
+      "physical_tp": 2,
+      "canonical_tp": 8,
+      "tp_rank": 1,
+      "owned_canonical_leaves": [
+        4,
+        5,
+        6,
+        7
+      ],
+      "collective_backend": "torch_distributed_balanced_tree",
+      "reduction_order": "gemm_mid_split_leaf_tree_then_balanced_rank_tree",
+      "gemm_leaf_terms": 32,
+      "node_dtype": "bfloat16",
+      "rounding": "every_leaf_and_merge",
+      "tree_linear": "fixed_leaf_linear[cuda]",
+      "column_groups": {
+        "attention": [
+          "self_attn.q_proj",
+          "self_attn.gate_proj"
+        ],
+        "mlp": [
+          "mlp.gate_proj",
+          "mlp.up_proj"
+        ]
+      },
+      "column_lane_sum": "declared_order_fp32_round_once",
+      "canonical_shards": {
+        "self_attn.o_proj": [
+          "row",
+          512
+        ],
+        "mlp.down_proj": [
+          "row",
+          2496
+        ],
+        "self_attn.q_proj": [
+          "column",
+          512
+        ],
+        "self_attn.gate_proj": [
+          "column",
+          512
+        ],
+        "mlp.gate_proj": [
+          "column",
+          2496
+        ],
+        "mlp.up_proj": [
+          "column",
+          2496
+        ]
+      }
+    },
+    "TP4": {
+      "row": "tp_canonical_tree",
+      "contract": "fixed_leaf_tree_subtrees",
+      "physical_tp": 4,
+      "canonical_tp": 8,
+      "tp_rank": 3,
+      "owned_canonical_leaves": [
+        6,
+        7
+      ],
+      "collective_backend": "torch_distributed_balanced_tree",
+      "reduction_order": "gemm_mid_split_leaf_tree_then_balanced_rank_tree",
+      "gemm_leaf_terms": 32,
+      "node_dtype": "bfloat16",
+      "rounding": "every_leaf_and_merge",
+      "tree_linear": "fixed_leaf_linear[cuda]",
+      "column_groups": {
+        "attention": [
+          "self_attn.q_proj",
+          "self_attn.gate_proj"
+        ],
+        "mlp": [
+          "mlp.gate_proj",
+          "mlp.up_proj"
+        ]
+      },
+      "column_lane_sum": "declared_order_fp32_round_once",
+      "canonical_shards": {
+        "self_attn.o_proj": [
+          "row",
+          512
+        ],
+        "mlp.down_proj": [
+          "row",
+          2496
+        ],
+        "self_attn.q_proj": [
+          "column",
+          512
+        ],
+        "self_attn.gate_proj": [
+          "column",
+          512
+        ],
+        "mlp.gate_proj": [
+          "column",
+          2496
+        ],
+        "mlp.up_proj": [
+          "column",
+          2496
+        ]
+      }
+    },
+    "TP8": {
+      "row": "tp_canonical_tree",
+      "contract": "fixed_leaf_tree_subtrees",
+      "physical_tp": 8,
+      "canonical_tp": 8,
+      "tp_rank": 7,
+      "owned_canonical_leaves": [
+        7
+      ],
+      "collective_backend": "torch_distributed_balanced_tree",
+      "reduction_order": "gemm_mid_split_leaf_tree_then_balanced_rank_tree",
+      "gemm_leaf_terms": 32,
+      "node_dtype": "bfloat16",
+      "rounding": "every_leaf_and_merge",
+      "tree_linear": "fixed_leaf_linear[cuda]",
+      "column_groups": {
+        "attention": [
+          "self_attn.q_proj",
+          "self_attn.gate_proj"
+        ],
+        "mlp": [
+          "mlp.gate_proj",
+          "mlp.up_proj"
+        ]
+      },
+      "column_lane_sum": "declared_order_fp32_round_once",
+      "canonical_shards": {
+        "self_attn.o_proj": [
+          "row",
+          512
+        ],
+        "mlp.down_proj": [
+          "row",
+          2496
+        ],
+        "self_attn.q_proj": [
+          "column",
+          512
+        ],
+        "self_attn.gate_proj": [
+          "column",
+          512
+        ],
+        "mlp.gate_proj": [
+          "column",
+          2496
+        ],
+        "mlp.up_proj": [
+          "column",
+          2496
+        ]
+      }
+    }
+  },
+  "failed": 0,
+  "transport": "nccl"
+}

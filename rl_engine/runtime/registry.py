@@ -80,6 +80,25 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
     CUDA_DETERMINISTIC_ATTENTION = (
         "rl_engine.kernels.ops.cuda.attention.deterministic_attn.DeterministicAttentionOp"
     )
+    # Muse-Glimmer [F4]: global gated attention, strict CUDA / Triton (RFC #501).
+    CUDA_GLOBAL_GATED_ATTENTION = (
+        "rl_engine.kernels.ops.cuda.attention.gated_attention.CudaGlobalGatedAttentionOp"
+    )
+    TRITON_GLOBAL_GATED_ATTENTION = (
+        "rl_engine.kernels.ops.triton.attention.gated_attention.TritonGlobalGatedAttentionOp"
+    )
+    PYTORCH_NATIVE_GLOBAL_GATED_ATTENTION = (
+        "rl_engine.kernels.ops.pytorch.attention.gated_attention.NativeGlobalGatedAttentionOp"
+    )
+    CUDA_LOCAL_GATED_ATTENTION = (
+        "rl_engine.kernels.ops.cuda.attention.gated_attention.CudaLocalGatedAttentionOp"
+    )
+    TRITON_LOCAL_GATED_ATTENTION = (
+        "rl_engine.kernels.ops.triton.attention.gated_attention.TritonLocalGatedAttentionOp"
+    )
+    PYTORCH_NATIVE_LOCAL_GATED_ATTENTION = (
+        "rl_engine.kernels.ops.pytorch.attention.gated_attention.NativeLocalGatedAttentionOp"
+    )
 
     # AMD ROCm optimized stack
     ROCM_AITER = "rl_engine.kernels.ops.rocm.aiter.AiterOp"
@@ -102,6 +121,15 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
     )
     TRITON_LINEAR_LOGP = "rl_engine.kernels.ops.triton.loss.linear_logp.TritonLinearLogpOp"
     PYTORCH_LINEAR_LOGP = "rl_engine.kernels.ops.pytorch.loss.linear_logp.NativeLinearLogpOp"
+    CUDA_FUSED_SOFTCAP_LINEAR_LOGP_SM90 = (
+        "rl_engine.backends.cuda.logprob.softcap_linear_logp.RegisteredCudaSoftcapLinearLogpOp"
+    )
+    TRITON_SOFTCAP_LINEAR_LOGP = (
+        "rl_engine.backends.shared.triton.logprob.softcap_linear_logp.TritonSoftcapLinearLogpOp"
+    )
+    PYTORCH_SOFTCAP_LINEAR_LOGP = (
+        "rl_engine.reference.logprob.softcap_linear_logp.SoftcapLinearLogpOp"
+    )
     # Fused policy-ratio + KL-penalty front-end (PPO/GRPO), logits -> (ratio, kl)
     TRITON_RATIO_KL = "rl_engine.kernels.ops.triton.loss.ratio_kl.TritonRatioKLOp"
     PYTORCH_RATIO_KL = "rl_engine.kernels.ops.pytorch.loss.ratio_kl.NativeRatioKLOp"
@@ -159,6 +187,12 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
     # RMSNorm(pre-norm / QK-Norm) - pure Pytorch reference(ws1 ground-truth)
     TRITON_RMS_NORM = "rl_engine.kernels.ops.triton.rmsnorm_triton.RMSNormTritonOp"
     PYTORCH_NATIVE_RMS_NORM = "rl_engine.kernels.ops.pytorch.norm.rms_norm.NativeRMSNormOp"
+    # Muse-Glimmer [F1]: post-norm, residual add, pre-norm (RFC #501).
+    PYTORCH_NATIVE_FUSED_ADD_NORM = "rl_engine.reference.norm.fused_add_norm.NativeFusedAddNormOp"
+    TRITON_FUSED_ADD_NORM = (
+        "rl_engine.backends.shared.triton.norm.fused_add_norm.TritonFusedAddNormOp"
+    )
+    CUDA_FUSED_ADD_NORM = "rl_engine.backends.cuda.norm.fused_add_norm.CudaFusedAddNormOp"
 
     # DeepSeek-V4 mHC on ROCm: Triton kernels copied from aiter, batch invariant by construction
     ROCM_TRITON_MHC_PRE = "rl_engine.backends.rocm.mhc.triton_mhc.TritonMHCPreOp"
@@ -886,6 +920,15 @@ class KernelRegistry:
                     OpBackend.CUDA_DETERMINISTIC_ATTENTION,
                     OpBackend.PYTORCH_NATIVE_ATTENTION,
                 ],
+                # Strict only: the two backends are bitwise equal; no native fallback.
+                "global_gated_attention": [
+                    OpBackend.CUDA_GLOBAL_GATED_ATTENTION,
+                    OpBackend.TRITON_GLOBAL_GATED_ATTENTION,
+                ],
+                "local_gated_attention": [
+                    OpBackend.CUDA_LOCAL_GATED_ATTENTION,
+                    OpBackend.TRITON_LOCAL_GATED_ATTENTION,
+                ],
                 "cp_attention": [OpBackend.PYTORCH_CP_ATTENTION],
                 "ws2_attention": [
                     OpBackend.PYTORCH_CP_ATTENTION,
@@ -898,12 +941,21 @@ class KernelRegistry:
                     OpBackend.TRITON_LINEAR_LOGP,
                     OpBackend.PYTORCH_LINEAR_LOGP,
                 ],
+                "softcap_linear_logp": [
+                    OpBackend.TRITON_SOFTCAP_LINEAR_LOGP,
+                    OpBackend.PYTORCH_SOFTCAP_LINEAR_LOGP,
+                ],
                 "ratio_kl": [OpBackend.TRITON_RATIO_KL, OpBackend.PYTORCH_RATIO_KL],
                 "pack": [OpBackend.PYTORCH_PACK],
                 "det_gemm": [OpBackend.CUDA_DET_GEMM, OpBackend.TRITON_DET_GEMM],
                 "batch_invariant_logp": [
                     OpBackend.TRITON_BATCH_INVARIANT_LOGP,
                     OpBackend.PYTORCH_BATCH_INVARIANT_LOGP,
+                ],
+                "fused_post_norm_residual_pre_norm": [
+                    OpBackend.CUDA_FUSED_ADD_NORM,
+                    OpBackend.TRITON_FUSED_ADD_NORM,
+                    OpBackend.PYTORCH_NATIVE_FUSED_ADD_NORM,
                 ],
                 "rms_norm": [OpBackend.PYTORCH_NATIVE_RMS_NORM],
                 # No batch-invariant linear or mHC backend: an empty list makes
@@ -951,6 +1003,8 @@ class KernelRegistry:
                     OpBackend.TRITON_GENERIC,
                 ],
                 "attention": [OpBackend.PYTORCH_NATIVE_ATTENTION],
+                "global_gated_attention": [OpBackend.TRITON_GLOBAL_GATED_ATTENTION],
+                "local_gated_attention": [OpBackend.TRITON_LOCAL_GATED_ATTENTION],
                 "cp_attention": [OpBackend.PYTORCH_CP_ATTENTION],
                 "ws2_attention": [
                     OpBackend.PYTORCH_CP_ATTENTION,
@@ -963,6 +1017,10 @@ class KernelRegistry:
                     OpBackend.TRITON_LINEAR_LOGP,
                     OpBackend.PYTORCH_LINEAR_LOGP,
                 ],
+                "softcap_linear_logp": [
+                    OpBackend.TRITON_SOFTCAP_LINEAR_LOGP,
+                    OpBackend.PYTORCH_SOFTCAP_LINEAR_LOGP,
+                ],
                 "ratio_kl": [OpBackend.TRITON_RATIO_KL, OpBackend.PYTORCH_RATIO_KL],
                 "pack": [OpBackend.PYTORCH_PACK],
                 "det_gemm": [OpBackend.TRITON_DET_GEMM],
@@ -971,6 +1029,10 @@ class KernelRegistry:
                     OpBackend.PYTORCH_BATCH_INVARIANT_LOGP,
                 ],
                 "matmul": [OpBackend.PYTORCH_NATIVE_MATMUL],
+                "fused_post_norm_residual_pre_norm": [
+                    OpBackend.TRITON_FUSED_ADD_NORM,
+                    OpBackend.PYTORCH_NATIVE_FUSED_ADD_NORM,
+                ],
                 "rms_norm": [OpBackend.PYTORCH_NATIVE_RMS_NORM],
                 # No fallback: a failing op must raise, not fall back to one
                 # whose bits change with the batch. The ops raise on any GPU
@@ -1001,6 +1063,8 @@ class KernelRegistry:
                 "logp_deterministic_indexed": [OpBackend.PYTORCH_NATIVE],
                 "attn": [OpBackend.PYTORCH_ATTN],
                 "attention": [OpBackend.PYTORCH_NATIVE_ATTENTION],
+                "global_gated_attention": [OpBackend.PYTORCH_NATIVE_GLOBAL_GATED_ATTENTION],
+                "local_gated_attention": [OpBackend.PYTORCH_NATIVE_LOCAL_GATED_ATTENTION],
                 "cp_attention": [OpBackend.PYTORCH_CP_ATTENTION],
                 "ws2_attention": [
                     OpBackend.PYTORCH_CP_ATTENTION,
@@ -1016,6 +1080,7 @@ class KernelRegistry:
                     OpBackend.TRITON_LINEAR_LOGP,
                     OpBackend.PYTORCH_LINEAR_LOGP,
                 ],
+                "softcap_linear_logp": [OpBackend.PYTORCH_SOFTCAP_LINEAR_LOGP],
                 "ratio_kl": [OpBackend.TRITON_RATIO_KL, OpBackend.PYTORCH_RATIO_KL],
                 "pack": [OpBackend.PYTORCH_PACK],
                 "det_gemm": [OpBackend.MUSA_DET_GEMM, OpBackend.TRITON_DET_GEMM],
@@ -1024,6 +1089,7 @@ class KernelRegistry:
                     OpBackend.PYTORCH_BATCH_INVARIANT_LOGP,
                 ],
                 "matmul": [OpBackend.PYTORCH_NATIVE_MATMUL],
+                "fused_post_norm_residual_pre_norm": [OpBackend.PYTORCH_NATIVE_FUSED_ADD_NORM],
                 "rms_norm": [
                     OpBackend.TRITON_RMS_NORM,
                     OpBackend.PYTORCH_NATIVE_RMS_NORM,
@@ -1048,6 +1114,8 @@ class KernelRegistry:
                 "logp_deterministic_indexed": [OpBackend.PYTORCH_NATIVE],
                 "attn": [OpBackend.PYTORCH_ATTN],
                 "attention": [OpBackend.PYTORCH_NATIVE_ATTENTION],
+                "global_gated_attention": [OpBackend.PYTORCH_NATIVE_GLOBAL_GATED_ATTENTION],
+                "local_gated_attention": [OpBackend.PYTORCH_NATIVE_LOCAL_GATED_ATTENTION],
                 "cp_attention": [OpBackend.PYTORCH_CP_ATTENTION],
                 "ws2_attention": [
                     OpBackend.PYTORCH_CP_ATTENTION,
@@ -1057,10 +1125,12 @@ class KernelRegistry:
                 "grpo_loss": [OpBackend.PYTORCH_GRPO_LOSS],
                 "rope": [OpBackend.PYTORCH_NATIVE_ROPE],
                 "linear_logp": [OpBackend.PYTORCH_LINEAR_LOGP],
+                "softcap_linear_logp": [OpBackend.PYTORCH_SOFTCAP_LINEAR_LOGP],
                 "ratio_kl": [OpBackend.PYTORCH_RATIO_KL],
                 "pack": [OpBackend.PYTORCH_PACK],
                 "batch_invariant_logp": [OpBackend.PYTORCH_BATCH_INVARIANT_LOGP],
                 "matmul": [OpBackend.PYTORCH_NATIVE_MATMUL],
+                "fused_post_norm_residual_pre_norm": [OpBackend.PYTORCH_NATIVE_FUSED_ADD_NORM],
                 "rms_norm": [OpBackend.PYTORCH_NATIVE_RMS_NORM],
                 # No batch-invariant linear or mHC backend; see the CUDA entries.
                 "batch_invariant_linear": [],
@@ -1143,6 +1213,10 @@ class KernelRegistry:
         logger.info(f"KernelRegistry initialized for {device_ctx.device_type}")
         self._adjust_priority_for_hardware()
         self._adjust_priority_from_env()
+
+        # RFC #501 names the same operator by its model-facing role.
+        for ops in self._priority_map.values():
+            ops["lm_head_softcap_logprob"] = ops["softcap_linear_logp"]
 
         # WS2 dispatch owns its candidate list, seeded from the legacy
         # batch_invariant_logp priority but decoupled afterwards: neither
@@ -1361,6 +1435,18 @@ class KernelRegistry:
                 ll_list = self._priority_map["cuda"]["linear_logp"]
                 if OpBackend.CUDA_FUSED_LINEAR_LOGP_SM90 not in ll_list:
                     ll_list.insert(0, OpBackend.CUDA_FUSED_LINEAR_LOGP_SM90)
+
+            softcap_logp_compiled = _EXT_AVAILABLE and hasattr(_C, "fused_softcap_linear_logp_sm90")
+            if softcap_logp_compiled and (
+                cc_major == 9
+                or any(
+                    torch.cuda.get_device_capability(i)[0] == 9
+                    for i in range(torch.cuda.device_count())
+                )
+            ):
+                sl_list = self._priority_map["cuda"]["softcap_linear_logp"]
+                if OpBackend.CUDA_FUSED_SOFTCAP_LINEAR_LOGP_SM90 not in sl_list:
+                    sl_list.insert(0, OpBackend.CUDA_FUSED_SOFTCAP_LINEAR_LOGP_SM90)
 
             # Batch-invariant logp SM90 kernel: same sm_90a TMA gating (Hopper only).
             batch_inv_compiled = _EXT_AVAILABLE and hasattr(_C, "batch_invariant_logp_sm90")

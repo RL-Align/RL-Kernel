@@ -30,8 +30,11 @@ nav:
       - operators/dsv4-clamp-swiglu.md
       - operators/dsv4-rmsnorm-residual.md
       - operators/attention.md
+      - operators/global-gated-attention.md
+      - operators/local-gated-attention.md
       - operators/fused-logp.md
       - operators/linear-logp.md
+      - operators/lm-head-softcap-logprob.md
       - operators/batch-invariant-logp.md
       - operators/linear-logp-tp-test.md
       - operators/grpo-loss.md
@@ -62,6 +65,7 @@ nav:
       - operators/dsv4-batch-invariant-linear.md
       - operators/dsv4-mhc-rocm.md
       - operators/dsv4-moe-rocm.md
+      - operators/fused-add-norm.md
   - Developer Guide:
     - contributing/README.md
     - Contributor Guide: contributing/contributor-guide.md

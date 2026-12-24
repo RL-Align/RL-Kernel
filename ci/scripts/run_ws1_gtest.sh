@@ -20,6 +20,10 @@ echo "[ws1-gtest] interpreter=$PY out=$OUT"
 "$PY" -m pytest -q \
   tests/validation/operators/test_ws1_gtest_gpu.py \
   tests/ops/attention/test_triton_batch_invariant_attention.py \
+  tests/ops/attention/test_global_gated_attention.py \
+  tests/ops/attention/test_global_gated_attention_gpu.py \
+  tests/ops/attention/test_local_gated_attention.py \
+  tests/models/muse_glimmer/test_kv_head_replication.py \
   tests/validation/operators/test_four_judgment_matrix.py \
   tests/validation/operators/test_ws1_candidate_evidence.py \
   tests/validation/operators/test_op_checks.py \
