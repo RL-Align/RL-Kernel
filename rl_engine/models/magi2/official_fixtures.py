@@ -96,6 +96,8 @@ REQUIRED_FORWARD_TENSORS: tuple[str, ...] = (
     "layers.2.mlp.moe_mlp._route.expert_ids",
 )
 REQUIRED_GRADIENT_TENSORS: tuple[str, ...] = CONSTANT_OUTPUT_GRADIENT_TENSORS
+_NON_PARAMETER_WEIGHT_GRADIENT_EXCLUSIONS: frozenset[str] = frozenset({"pre_adapter.rope.bands"})
+_PARAMETER_GRADIENT_LAYERS: frozenset[int] = frozenset(DENSE_LAYERS)
 
 EXPECTED_WEIGHT_SLICE_KEYS: frozenset[str] = expected_preview_weight_keys(
     num_layers=REDUCED_NUM_LAYERS,
@@ -142,6 +144,37 @@ def _finite(value: Any, name: str) -> float:
 
 def _dtype_name(tensor: torch.Tensor) -> str:
     return str(tensor.dtype).replace("torch.", "")
+
+
+def expected_parameter_gradient_names(
+    weight_slice_keys: Sequence[str] | Mapping[str, Any] = EXPECTED_WEIGHT_SLICE_KEYS,
+) -> frozenset[str]:
+    """Derive parameter-gradient names for adapters + dense layers 0/1.
+
+    Gradient tensors come from the trainable parameters in the exported slices.
+    ``pre_adapter.rope.bands`` is a buffer, not a parameter, and therefore has
+    no gradient entry.
+    """
+    names: set[str] = set()
+    for key in weight_slice_keys:
+        if key in _NON_PARAMETER_WEIGHT_GRADIENT_EXCLUSIONS:
+            continue
+        if key.startswith(("pre_adapter.", "post_adapter.")):
+            names.add(f"{key}.grad")
+            continue
+        prefix = "block.layers."
+        if not key.startswith(prefix):
+            continue
+        parts = key.split(".", 3)
+        if len(parts) != 4:
+            continue
+        try:
+            layer = int(parts[2])
+        except ValueError:
+            continue
+        if layer in _PARAMETER_GRADIENT_LAYERS:
+            names.add(f"layers.{layer}.{parts[3]}.grad")
+    return frozenset(names)
 
 
 # ---------------------------------------------------------------------------
@@ -1163,6 +1196,7 @@ class OfficialFixtureManifest:
             "manifest must include the held-out request",
         )
         self._validate_runtime()
+        self._validate_weight_slices()
         self._validate_samples(
             self.samples,
             requests=request_by_seed,
@@ -1283,8 +1317,7 @@ class OfficialFixtureManifest:
             f"extra={sorted(set(self.gradient_limits) - expected_gradient_names)}",
         )
         self._validate_route_agreement(expected_cal)
-
-        self._validate_weight_slices()
+        self._validate_gradient_tensor_names()
         self._validate_drift(
             expected_calibration_seeds=expected_cal,
             expected_held_out_seed=expected_held_out_seed,
@@ -1446,6 +1479,21 @@ class OfficialFixtureManifest:
                 branches == set(CFG_BRANCHES),
                 f"seed {seed} precision {precision} must include both CFG branches, "
                 f"got {sorted(branches)}",
+            )
+
+    def _validate_gradient_tensor_names(self) -> None:
+        expected = expected_parameter_gradient_names(self.weight_slices) | set(
+            CONSTANT_OUTPUT_GRADIENT_TENSORS
+        )
+        for sample in self.gradient_samples:
+            actual = set(sample.tensors)
+            missing = sorted(expected - actual)
+            extra = sorted(actual - expected)
+            _require(
+                not missing and not extra,
+                f"gradient sample {sample.sample_id} must contain exactly the expected "
+                f"adapter/dense parameter gradients plus constant output gradients; "
+                f"missing={missing} extra={extra}",
             )
 
     def _validate_weight_slices(self) -> None:
@@ -1815,6 +1863,7 @@ __all__ = [
     "compute_tensor_limit",
     "make_tensor_limit",
     "compute_tensor_limits",
+    "expected_parameter_gradient_names",
     "partition_calibration_pairs",
     "required_weight_slice_keys",
     "role_for_seed",

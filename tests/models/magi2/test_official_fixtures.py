@@ -36,6 +36,7 @@ from rl_engine.models.magi2.official_fixtures import (
     compute_limit_stats_from_samples,
     compute_limits_from_samples,
     compute_tensor_limit,
+    expected_parameter_gradient_names,
     role_for_seed,
     sample_id,
     select_preview_weight_keys,
@@ -142,8 +143,7 @@ def _make_manifest_fixture(tmp_path: Path):
                     else:
                         base = base + 0.0005
                     grad_tensors[name] = base
-                for module in ("pre_adapter", "post_adapter", "layers.0.mlp", "layers.1.mlp"):
-                    gname = f"{module}.weight.grad"
+                for gname in sorted(expected_parameter_gradient_names(EXPECTED_WEIGHT_SLICE_KEYS)):
                     base = torch.full((2, 2), 0.5, dtype=torch.float32)
                     if precision == "released_bf16":
                         base = base.to(torch.bfloat16)
@@ -731,6 +731,137 @@ def test_recorded_replay_inputs_widen_to_fp32(tmp_path: Path):
     assert loaded.post_args[0].dtype == torch.float32
     assert loaded.layer_args[0][0].dtype == torch.float32
     assert loaded.layer_args[1][1].dtype == torch.float32
+
+
+def test_manifest_rejects_missing_weight_gradient(tmp_path: Path):
+    root, manifest, _samples, _gradient_samples, _records = _make_manifest_fixture(tmp_path)
+    missing = "layers.0.attention.sinks.grad"
+    gradient_samples = tuple(
+        replace(
+            sample,
+            tensors={name: ref for name, ref in sample.tensors.items() if name != missing},
+        )
+        for sample in manifest.gradient_samples
+    )
+    gradient_limits = {
+        name: limit for name, limit in manifest.gradient_limits.items() if name != missing
+    }
+    drift = {
+        precision: {
+            key: record for key, record in records.items() if not key.endswith(f"/{missing}")
+        }
+        for precision, records in manifest.drift.items()
+    }
+    bad = replace(
+        manifest,
+        gradient_samples=gradient_samples,
+        gradient_limits=gradient_limits,
+        drift=drift,
+    )
+    bad = replace(bad, manifest_digest=bad.compute_digest())
+    with pytest.raises(FixtureValidationError, match="expected adapter/dense parameter gradients"):
+        bad.validate(artifact_root=root, verify_artifacts=False)
+
+
+def test_run_collects_runtime_before_deleting_model(tmp_path: Path, monkeypatch):
+    import contextlib
+
+    import rl_engine.models.magi2.official_fixtures_runner as runner
+
+    output_dir = tmp_path / "out"
+    root, fixture_manifest, samples, gradient_samples, records = _make_manifest_fixture(output_dir)
+    assert root == output_dir
+
+    class _Model:
+        def to(self, _device):
+            return self
+
+        def eval(self):
+            return self
+
+        def float(self):
+            return self
+
+    runtime_models = []
+
+    def fake_collect_runtime(device, model=None):
+        runtime_models.append(model)
+        assert model is not None
+        return dict(fixture_manifest.runtime)
+
+    def fake_limits_from_stats(stats, calibration_inputs, expected_tensor_names):
+        names = set(expected_tensor_names)
+        if names == set(fixture_manifest.limits):
+            return dict(fixture_manifest.limits)
+        if names == set(fixture_manifest.gradient_limits):
+            return dict(fixture_manifest.gradient_limits)
+        raise AssertionError(f"unexpected expected_tensor_names: {sorted(names)}")
+
+    def fake_capture_precision(**kwargs):
+        precision = kwargs["precision"]
+        route_agreement = kwargs.get("route_agreement")
+        if route_agreement is not None:
+            route_agreement.update(fixture_manifest.route_agreement)
+        return (
+            tuple(sample for sample in samples if sample.precision == precision),
+            tuple(sample for sample in gradient_samples if sample.precision == precision),
+            fixture_manifest.drift[precision],
+        )
+
+    requests = {request.seed: request for request in fixture_manifest.requests}
+
+    def fake_build_request(seed, *args, **kwargs):
+        request = requests[seed]
+        return {"timestep": request.timestep}, request
+
+    monkeypatch.setattr(runner, "_add_checkout", lambda checkout: None)
+    monkeypatch.setattr(runner, "_install_pinned_fa3_compat", lambda: None)
+    monkeypatch.setattr(runner, "_init_distributed", lambda device: None)
+    monkeypatch.setattr(
+        runner,
+        "_load_config",
+        lambda checkout, weights_root: types.SimpleNamespace(
+            arch_config=types.SimpleNamespace(
+                hidden_size=3072,
+                head_dim=128,
+                num_query_groups=8,
+                params_dtype="torch.bfloat16",
+            )
+        ),
+    )
+    monkeypatch.setattr(runner, "_encode_text_stage", lambda *args, **kwargs: None)
+    monkeypatch.setattr(runner, "_build_request", fake_build_request)
+    monkeypatch.setattr(
+        runner,
+        "_build_reduced_model",
+        lambda weights_root, config: (_Model(), {}, {}),
+    )
+    monkeypatch.setattr(runner, "_export_weight_slices", lambda *args, **kwargs: records)
+    monkeypatch.setattr(runner, "_fp32_shims", lambda model: contextlib.nullcontext())
+    monkeypatch.setattr(runner, "_capture_precision", fake_capture_precision)
+    monkeypatch.setattr(runner, "_collect_runtime", fake_collect_runtime)
+    monkeypatch.setattr(runner, "_limits_from_stats", fake_limits_from_stats)
+    monkeypatch.setattr(runner, "_limits_summary", lambda *args, **kwargs: {})
+
+    args = types.SimpleNamespace(
+        sandai_checkout=tmp_path / "sandai",
+        weights_root=tmp_path / "weights",
+        output_dir=output_dir,
+        tmp_dir=tmp_path / "tmp",
+        device=None,
+        seeds=(*CALIBRATION_SEEDS, HELD_OUT_SEED),
+        published_seeds="17,42",
+        width=896,
+        height=512,
+        seconds=10.0,
+        steps=100,
+        stage="all",
+    )
+    runner.run(args)
+
+    assert len(runtime_models) == len(PRECISIONS)
+    assert (output_dir / "manifest.json").is_file()
+    assert (output_dir / "limits.json").is_file()
 
 
 def test_held_out_seed_cannot_contribute_to_limits(tmp_path: Path):

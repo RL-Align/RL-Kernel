@@ -2216,6 +2216,7 @@ def run(args: argparse.Namespace) -> None:
     drift_by_precision: dict[str, Any] = {}
     weight_records: dict[str, Any] = {}
     route_agreement: dict[str, RouteAgreementRecord] = {}
+    runtime_record: dict[str, Any] | None = None
 
     for precision in PRECISIONS:
         model, state_dict, shards = _build_reduced_model(weights_root, config)
@@ -2246,6 +2247,7 @@ def run(args: argparse.Namespace) -> None:
         all_forward_samples.extend(samples)
         all_gradient_samples.extend(grad_samples)
         drift_by_precision[precision] = drift
+        runtime_record = _collect_runtime(device, model)
         del model
         gc.collect()
         if torch.cuda.is_available():
@@ -2274,6 +2276,8 @@ def run(args: argparse.Namespace) -> None:
         calibration_inputs,
         expected_tensor_names=sorted(grad_names),
     )
+    if runtime_record is None:
+        runtime_record = _collect_runtime(device)
     manifest = OfficialFixtureManifest.create(
         architecture={
             "num_layers": REDUCED_NUM_LAYERS,
@@ -2285,7 +2289,7 @@ def run(args: argparse.Namespace) -> None:
             "params_dtype": str(config.arch_config.params_dtype),
         },
         runtime={
-            **_collect_runtime(device, model),
+            **runtime_record,
             "published_seeds": sorted(published_seeds),
             "calibration_seeds": list(CALIBRATION_SEEDS),
             "held_out_seed": HELD_OUT_SEED,
