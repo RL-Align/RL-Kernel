@@ -414,6 +414,8 @@ def test_manifest_rejects_missing_and_unknown_keys():
     document = json.loads(_manifest_json())
     document["plan"]["audio_guidance"]["stg_blocks"] = []
     _rejects(EvidenceManifest, document, "plan.audio_guidance", "STG block")  # row 05's own rule
+    document["plan"]["audio_guidance"]["stg_blocks"] = [48]
+    _rejects(EvidenceManifest, document, "plan.audio_guidance", "STG block 48 is not an integer in")
 
 
 @pytest.mark.parametrize(

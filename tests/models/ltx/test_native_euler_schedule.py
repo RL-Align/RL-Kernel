@@ -14,6 +14,7 @@ import hashlib
 import math
 import os
 import pathlib
+import re
 import subprocess
 import types
 from dataclasses import replace
@@ -300,6 +301,23 @@ def test_inputs_that_would_move_a_cast_point_are_rejected():
         apply_initial_noise(video, audio, (NoiseDraw("video", draws[0].noise.float()), draws[1]))
     with pytest.raises(ScheduleError, match="float32 CPU tensor"):
         euler_step(video, denoised, sigmas.double(), 0)
+
+
+@pytest.mark.parametrize("value", [1.7, 1.0000001, -1e-7, -0.5, math.nan, math.inf, -math.inf])
+def test_denoise_mask_outside_the_unit_interval_is_rejected(value):
+    for state in _fixture_inputs()[:2]:
+        mask = state.denoise_mask.clone()
+        mask[0, -1] = value  # one wrong token is enough
+        where = f"denoise_mask[0, {mask.shape[1] - 1}, 0] is {mask[0, -1].item()}, not in [0, 1]"
+        with pytest.raises(ScheduleError, match=re.escape(where)):
+            replace(state, denoise_mask=mask)
+
+
+def test_first_wrong_token_of_a_batch_is_named():
+    x, mask = torch.zeros(2, 5, 4), torch.ones(2, 5, 1)
+    mask[1, 1], mask[1, 3] = 1.5, math.nan
+    with pytest.raises(ScheduleError, match=r"denoise_mask\[1, 1, 0\] is 1.5, not in"):
+        StreamState(x, x, mask)
 
 
 @pytest.mark.parametrize("step", [-1, ONE_STAGE_STEPS])

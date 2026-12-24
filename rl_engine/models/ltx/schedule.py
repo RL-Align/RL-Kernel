@@ -120,7 +120,8 @@ def check_one_stage_sigmas(sigmas: torch.Tensor) -> None:
 class StreamState:
     """One stream's packed latent ``[B, T, C]`` with its clean latent and ``[B, T, 1]`` mask.
 
-    The mask is FP32: 1 denoises a token, 0 holds it at ``clean_latent``.
+    The mask is FP32 in [0, 1]: 1 denoises a token, 0 holds it at ``clean_latent``. Its values are
+    checked, which needs a host sync when the mask is on a GPU.
     """
 
     latent: torch.Tensor
@@ -140,6 +141,13 @@ class StreamState:
             f"denoise_mask must be float32 {mask_shape}, "
             f"got {self.denoise_mask.dtype} {tuple(self.denoise_mask.shape)}",
         )
+        # NaN fails both comparisons.
+        in_range = (self.denoise_mask >= 0) & (self.denoise_mask <= 1)
+        if not in_range.all():
+            i = tuple((~in_range).nonzero()[0].tolist())
+            raise ScheduleError(
+                f"denoise_mask{list(i)} is {self.denoise_mask[i].item()}, not in [0, 1]"
+            )
 
 
 def _require_like(tensor: torch.Tensor, latent: torch.Tensor, name: str) -> None:
@@ -212,6 +220,11 @@ def euler_step(
     """Advance one stream from ``sigmas[step_index]`` to ``sigmas[step_index + 1]``.
 
     ``denoised`` is the guided clean prediction, not a velocity. ``sigmas`` stays on the host.
+
+    The values of the grid are not checked, except that the current sigma must not be zero, so a
+    one-stage caller must run ``check_one_stage_sigmas`` on it first. NaN and Inf in ``denoised``
+    are not checked either: they move into the latent, and ``LedgerWriter.end_step`` in
+    ``ledger.py`` rejects them.
     """
     _require(
         sigmas.ndim == 1 and sigmas.dtype == torch.float32 and sigmas.device.type == "cpu",
