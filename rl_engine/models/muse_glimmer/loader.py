@@ -3,9 +3,10 @@
 
 """Strict Muse Glimmer checkpoint loader checks.
 
-Verifies a local Muse-Glimmer-30B snapshot against the pinned fingerprint before either
-runtime loads it, and rejects runtime bindings that strict mode does not support. Every
-check fails closed with :class:`MuseGlimmerWorkloadError`. Nothing here imports torch.
+Verifies a local Muse-Glimmer-30B (default) or Muse-Glimmer-1.5-30B snapshot against its
+pinned fingerprint before either runtime loads it, and rejects runtime bindings that strict
+mode does not support. Every check fails closed with :class:`MuseGlimmerWorkloadError`.
+Nothing here imports torch.
 """
 
 from __future__ import annotations
@@ -18,9 +19,13 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from rl_engine.models.muse_glimmer.workload import (
+    DEFAULT_VARIANT,
     OFFICIAL_PROJECTION_GROUPING,
     MuseGlimmerManifest,
+    MuseGlimmerVariant,
     MuseGlimmerWorkloadError,
+    detect_variant,
+    get_variant,
     load_manifest,
     text_weight_schema,
     validate_text_config,
@@ -50,6 +55,8 @@ class CheckpointReport:
     text_tensor_count: int
     headers_checked: tuple[str, ...]
     shards_hashed: tuple[str, ...]
+    variant: str = ""
+    workload_id: str = ""
 
 
 def _sha256_file(path: Path) -> str:
@@ -98,7 +105,7 @@ def verify_config(config: Mapping[str, Any], manifest: MuseGlimmerManifest) -> N
     text = config.get("text_config")
     if not isinstance(text, Mapping):
         raise MuseGlimmerWorkloadError("config.json has no text_config")
-    validate_text_config(text)
+    validate_text_config(text, manifest.variant)
     pinned = manifest.text_config
     drift = sorted(k for k in set(text) | set(pinned) if text.get(k) != pinned.get(k))
     if drift:
@@ -152,6 +159,7 @@ def verify_checkpoint(
     path: str | Path,
     manifest: MuseGlimmerManifest | None = None,
     *,
+    variant: MuseGlimmerVariant | str | None = None,
     require_pinned_bytes: bool = True,
     verify_shard_sha256: bool = False,
 ) -> CheckpointReport:
@@ -161,8 +169,20 @@ def verify_checkpoint(
     (SHA-256) and every shard's size with the pinned revision, so a truncated shard with an
     intact header fails closed without hashing. ``verify_shard_sha256`` hashes every shard
     (about 60 GB); without it, shard identity rests on the pinned index, headers and sizes.
+    ``variant`` ("1.0", "1.5", or "auto" to identify the snapshot by its config.json) selects
+    the registered manifest; without it or ``manifest`` the 1.0 pin applies.
     """
-    m = manifest if manifest is not None else load_manifest()
+    if variant == "auto":
+        variant = detect_variant(path)
+    if manifest is None:
+        m = load_manifest(variant=variant) if variant is not None else load_manifest()
+    elif variant is not None and manifest.variant.name != get_variant(variant).name:
+        raise MuseGlimmerWorkloadError(
+            f"manifest pins {manifest.variant.display_name}, not the requested "
+            f"{get_variant(variant).display_name}"
+        )
+    else:
+        m = manifest
     root = Path(path)
     snapshot = m.model_identity["weight_snapshot"]
 
@@ -219,6 +239,32 @@ def verify_checkpoint(
         text_tensor_count=len(text_weight_schema(m.text_config)),
         headers_checked=tuple(checked),
         shards_hashed=tuple(hashed),
+        variant=m.variant.name,
+        workload_id=m.workload_id,
+    )
+
+
+def verify_prompt_identity(
+    path: str | Path, variant: MuseGlimmerVariant | str = DEFAULT_VARIANT
+) -> str:
+    """Match the snapshot's chat template and tokenizer files to one accepted HF revision.
+
+    Returns that revision. Trainer and rollout must report the same one, and the trainer must
+    consume the rollout's sampled token IDs rather than re-render the transcript.
+    """
+    root = Path(path)
+    v = get_variant(variant)
+    digests = {}
+    for name in sorted({name for files in v.prompt_identities.values() for name in files}):
+        if not (root / name).is_file():
+            raise MuseGlimmerWorkloadError(f"checkpoint is missing {name}")
+        digests[name] = _sha256_file(root / name)
+    for revision, expected in v.prompt_identities.items():
+        if digests == dict(expected):
+            return revision
+    raise MuseGlimmerWorkloadError(
+        f"chat template / tokenizer files match no accepted {v.display_name} revision "
+        f"{sorted(v.prompt_identities)}: {digests}"
     )
 
 
@@ -258,6 +304,7 @@ __all__ = [
     "read_safetensors_header",
     "verify_checkpoint",
     "verify_config",
+    "verify_prompt_identity",
     "verify_tensor_headers",
     "verify_weight_map",
 ]

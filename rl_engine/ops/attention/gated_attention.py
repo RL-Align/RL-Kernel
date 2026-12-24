@@ -109,7 +109,7 @@ def _check_lengths(host: list[int], total: int | None, max_seqlen: int) -> list[
 def _heads(layout):
     if layout is None:
         return NUM_Q_HEADS, NUM_KV_HEADS
-    from rl_engine.models.muse_glimmer.kv_head_replication import KVHeadLayout
+    from rl_engine.distributed.algorithms.kv_head_layout import KVHeadLayout
 
     if not isinstance(layout, KVHeadLayout):
         raise TypeError("expected a Muse KVHeadLayout")
