@@ -162,8 +162,10 @@ def head_gate(attended: torch.Tensor, gate_logits: torch.Tensor, heads: HeadLayo
     """Scale each head of each token by ``2 * sigmoid(logit)``.
 
     Not checked: whether ``gate_logits`` are logits rather than gates, which rows 12 to 16 must
-    compare with the pinned module, and whether the call belongs to the STG path. That path passes V
-    through, so rows 12 and 13 must skip the gate, the attention and the norms there.
+    compare with the pinned module, and whether the call belongs to the STG path, where V passes
+    through without a gate. If all samples are perturbed, rows 12 and 13 skip the norms, the
+    attention and the gate. In a mixed batch they run them for all samples and then replace the
+    result of the perturbed ones with V.
     """
     _require_projected(attended, "attended", heads)
     _require_tensor(gate_logits, "gate_logits")
