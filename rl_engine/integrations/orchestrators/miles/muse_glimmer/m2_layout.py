@@ -231,7 +231,7 @@ def offline_ncc(run: Path, k: int) -> dict[str, Any]:
         tr, ro, masks = d["log_probs"], d["rollout_log_probs"], d["loss_masks"]
         if not (len(tr) == len(ro) == len(masks)):
             raise LayoutError(f"{path}: sample counts differ")
-        base_mm = base_tok = flip_mm = pos0 = exact = 0
+        base_mm = base_tok = flip_mm = pos0 = exact = nflips = short = 0
         k3_base = k3_flip = 0.0
         for i, (t, r, m) in enumerate(zip(tr, ro, masks)):
             if t.dtype != torch.float32 or r.dtype != torch.float32:
@@ -249,11 +249,15 @@ def offline_ncc(run: Path, k: int) -> dict[str, Any]:
             flip_mm += fres.mismatches
             k3_flip += fres.k3_sum
             pos0 += int(0 in flips)
-            exact += int(len(flips) == k and fres.mismatches == res.mismatches + k)
+            # a response with fewer than k + 1 compared positions flips every candidate it has (as the gate does)
+            cand = int((m != 0).sum()) - int(m[0] != 0)
+            short += int(len(flips) < k)
+            nflips += len(flips)
+            exact += int(len(flips) == min(k, cand) and fres.mismatches == res.mismatches + len(flips))
         out["steps"][rid] = dict(samples=len(tr), tokens=base_tok, recount_mismatches=base_mm, recount_k3=k3_base,
-                                 flipped_mismatches=flip_mm, flipped_k3=k3_flip, flips_at_pos0=pos0,
-                                 samples_exact=exact)
-    out["pass"] = all(s["recount_mismatches"] == 0 and s["recount_k3"] == 0.0 and s["flipped_mismatches"] == k * s["samples"]
+                                 flips=nflips, short_samples=short, flipped_mismatches=flip_mm, flipped_k3=k3_flip,
+                                 flips_at_pos0=pos0, samples_exact=exact)
+    out["pass"] = all(s["recount_mismatches"] == 0 and s["recount_k3"] == 0.0 and s["flipped_mismatches"] == s["flips"]
                       and s["flipped_k3"] > 0.0 and s["flips_at_pos0"] == 0 and s["samples_exact"] == s["samples"]
                       for s in out["steps"].values())
     return out
