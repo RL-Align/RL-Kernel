@@ -284,10 +284,9 @@ def canonical_bytes(tensor: torch.Tensor) -> bytes:
     _require(isinstance(tensor, torch.Tensor), "canonical_bytes expects a torch.Tensor")
     _require(sys.byteorder == "little", "canonical tensor bytes need a little-endian host")
     dtype_name(tensor.dtype)
-    flat = tensor.detach().to("cpu").contiguous().reshape(-1)
-    if flat.is_complex():
-        flat = torch.view_as_real(flat).reshape(-1)
-    return flat.view(torch.uint8).numpy().tobytes()
+    # A copy can change the bytes of a bool, so view them first. ``view`` to a smaller dtype needs a
+    # last stride of 1.
+    return tensor.detach().unsqueeze(-1).view(torch.uint8).cpu().numpy().tobytes()
 
 
 def digest_bytes(payload: bytes, *, dtype: str, shape: Sequence[int]) -> str:

@@ -5,3 +5,6 @@
 
 # Archived evidence is relocated verbatim, including its original line endings.
 reports/archive/** -text -whitespace
+
+# The tests check the git blob of the official sampler.
+tests/models/sana_video25/sana_video25_sampler.py.txt -text

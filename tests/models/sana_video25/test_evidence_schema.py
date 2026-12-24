@@ -302,6 +302,10 @@ def test_digest_binds_dtype_shape_and_exact_bits() -> None:
     view = torch.randn(4, 6, generator=torch.Generator().manual_seed(1)).t()[1:5:2]
     assert not view.is_contiguous()
     assert tensor_digest(view) == tensor_digest(view.contiguous())
+    assert tensor_digest(torch.tensor(0.5).expand(1)) == tensor_digest(torch.tensor([0.5]))
+    mask = torch.tensor([255, 0], dtype=torch.uint8).view(torch.bool)  # a copy can store 1
+    for device in ("cpu", "cuda")[: 1 + torch.cuda.is_available()]:
+        assert canonical_bytes(mask.to(device).expand(2, 2)) == b"\xff\0\xff\0"
 
     special = torch.tensor([1.0, float("nan"), float("inf"), -float("inf")])
     record = TensorRecord.from_tensor(special)
