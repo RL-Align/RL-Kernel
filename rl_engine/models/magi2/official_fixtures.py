@@ -60,8 +60,16 @@ CALIBRATION_SEEDS: tuple[int, ...] = (17, 18, 19)
 HELD_OUT_SEED = 42
 CFG_BRANCHES: tuple[str, ...] = ("positive", "negative")
 PRECISIONS: tuple[str, ...] = ("released_bf16", "fp32")
+PUBLISHED_SEEDS: tuple[int, ...] = (CALIBRATION_SEEDS[0], HELD_OUT_SEED)
 MIN_CALIBRATION_INPUTS = 6
 _SUMMARY_VERIFY_NUMEL_LIMIT = 1 << 20
+STRUCTURAL_FORWARD_TENSORS: tuple[str, ...] = ("layers.2.mlp.moe_mlp._route.expert_ids",)
+CONSTANT_OUTPUT_GRADIENT_TENSORS: tuple[str, ...] = (
+    "pre_adapter.output_grad",
+    "post_adapter.output_grad",
+    "layers.0.output_grad",
+    "layers.1.output_grad",
+)
 
 # Required per-layer/module tap tensor names. ``mlp`` exists in every layer;
 # ``moe_mlp`` and ``_route`` only in the first MoE layer (layer 2).
@@ -87,12 +95,7 @@ REQUIRED_FORWARD_TENSORS: tuple[str, ...] = (
     "layers.2.mlp.moe_mlp._route.expert_weights",
     "layers.2.mlp.moe_mlp._route.expert_ids",
 )
-REQUIRED_GRADIENT_TENSORS: tuple[str, ...] = (
-    "pre_adapter.output_grad",
-    "post_adapter.output_grad",
-    "layers.0.output_grad",
-    "layers.1.output_grad",
-)
+REQUIRED_GRADIENT_TENSORS: tuple[str, ...] = CONSTANT_OUTPUT_GRADIENT_TENSORS
 
 EXPECTED_WEIGHT_SLICE_KEYS: frozenset[str] = expected_preview_weight_keys(
     num_layers=REDUCED_NUM_LAYERS,
@@ -240,8 +243,12 @@ class TensorLimit:
     def __post_init__(self) -> None:
         _require(bool(self.tensor_key), "limit tensor_key must be non-empty")
         _require(
-            len(self.calibration_inputs) >= MIN_CALIBRATION_INPUTS,
-            f"limit {self.tensor_key!r} needs at least {MIN_CALIBRATION_INPUTS} "
+            self.tensor_key not in STRUCTURAL_FORWARD_TENSORS,
+            f"structural tensor {self.tensor_key!r} must not carry a numeric limit",
+        )
+        _require(
+            len(self.calibration_inputs) == MIN_CALIBRATION_INPUTS,
+            f"limit {self.tensor_key!r} needs exactly {MIN_CALIBRATION_INPUTS} "
             f"calibration inputs, got {len(self.calibration_inputs)}",
         )
         _require(
@@ -353,8 +360,8 @@ def make_tensor_limit(
 ) -> TensorLimit:
     """Build a published limit from already-aggregated maximum differences."""
     _require(
-        len(calibration_inputs) >= MIN_CALIBRATION_INPUTS,
-        f"tensor {tensor_key!r} needs at least {MIN_CALIBRATION_INPUTS} calibration "
+        len(calibration_inputs) == MIN_CALIBRATION_INPUTS,
+        f"tensor {tensor_key!r} needs exactly {MIN_CALIBRATION_INPUTS} calibration "
         f"inputs, got {len(calibration_inputs)}",
     )
     _require(
@@ -385,8 +392,8 @@ def compute_tensor_limit(
 ) -> TensorLimit:
     """Compute one published limit from ``(sample_id, released, fp32)`` pairs."""
     _require(
-        len(calibration_pairs) >= MIN_CALIBRATION_INPUTS,
-        f"tensor {tensor_key!r} needs at least {MIN_CALIBRATION_INPUTS} calibration "
+        len(calibration_pairs) == MIN_CALIBRATION_INPUTS,
+        f"tensor {tensor_key!r} needs exactly {MIN_CALIBRATION_INPUTS} calibration "
         f"inputs, got {len(calibration_pairs)}",
     )
     sample_ids, max_rel_l2, max_abs_rms = compute_limit_stats(tensor_key, calibration_pairs)
@@ -399,6 +406,62 @@ def compute_tensor_limits(
     return {
         key: compute_tensor_limit(key, pairs) for key, pairs in sorted(per_tensor_pairs.items())
     }
+
+
+@dataclass(frozen=True)
+class RouteAgreementRecord:
+    """Exact released-vs-FP32 route index agreement for one calibration input."""
+
+    input_id: str
+    exact_match_count: int
+    total_count: int
+    agreement_fraction: float
+
+    def __post_init__(self) -> None:
+        _require(bool(self.input_id), "route agreement input_id must be non-empty")
+        _require(
+            isinstance(self.exact_match_count, int) and self.exact_match_count >= 0,
+            "route agreement exact_match_count must be a non-negative integer",
+        )
+        _require(
+            isinstance(self.total_count, int) and self.total_count > 0,
+            "route agreement total_count must be positive",
+        )
+        _require(
+            self.exact_match_count <= self.total_count,
+            "route agreement exact_match_count exceeds total_count",
+        )
+        fraction = _finite(self.agreement_fraction, "route_agreement.agreement_fraction")
+        _require(
+            0.0 <= fraction <= 1.0,
+            "route agreement fraction must be in [0, 1]",
+        )
+        _require(
+            math.isclose(
+                fraction,
+                self.exact_match_count / self.total_count,
+                rel_tol=0.0,
+                abs_tol=1e-12,
+            ),
+            "route agreement fraction does not match counts",
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "input_id": self.input_id,
+            "exact_match_count": self.exact_match_count,
+            "total_count": self.total_count,
+            "agreement_fraction": self.agreement_fraction,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "RouteAgreementRecord":
+        return cls(
+            input_id=data["input_id"],
+            exact_match_count=int(data["exact_match_count"]),
+            total_count=int(data["total_count"]),
+            agreement_fraction=data["agreement_fraction"],
+        )
 
 
 @dataclass(frozen=True)
@@ -555,7 +618,7 @@ class TensorRef:
         path = Path(artifact_root) / self.artifact
         if payload is None:
             _require(path.is_file(), f"missing capture artifact: {path}")
-            payload = torch.load(path, map_location="cpu", weights_only=False)
+            payload = torch.load(path, map_location="cpu", weights_only=True)
         _require(isinstance(payload, Mapping), f"artifact {path} must be a mapping")
         tensors = payload.get("tensors")
         _require(
@@ -582,7 +645,7 @@ class TensorRef:
             if indices_cache is not None and idx_path in indices_cache:
                 indices = indices_cache[idx_path]
             else:
-                index_payload = torch.load(idx_path, map_location="cpu", weights_only=False)
+                index_payload = torch.load(idx_path, map_location="cpu", weights_only=True)
                 indices = index_payload["tensors"]["indices"]
                 if indices_cache is not None:
                     indices_cache[idx_path] = indices
@@ -882,7 +945,7 @@ class WeightSliceRecord:
         _require(self.artifact is not None, f"slice {self.canonical_key!r} has no artifact")
         path = Path(artifact_root) / self.artifact
         _require(path.is_file(), f"missing weight slice artifact: {path}")
-        payload = torch.load(path, map_location="cpu", weights_only=False)
+        payload = torch.load(path, map_location="cpu", weights_only=True)
         _require(
             isinstance(payload, Mapping) and "tensors" in payload, f"invalid slice file {path}"
         )
@@ -915,6 +978,8 @@ class OfficialFixtureManifest:
     gradient_limits: Mapping[str, TensorLimit]
     weight_slices: Mapping[str, WeightSliceRecord]
     drift: Mapping[str, Mapping[str, DriftRecord]]
+    constant_output_gradients: tuple[str, ...] = CONSTANT_OUTPUT_GRADIENT_TENSORS
+    route_agreement: Mapping[str, RouteAgreementRecord] = field(default_factory=dict)
     manifest_digest: str = "0" * 64
 
     def __post_init__(self) -> None:
@@ -953,6 +1018,10 @@ class OfficialFixtureManifest:
                 precision: {key: record.to_dict() for key, record in sorted(records.items())}
                 for precision, records in sorted(self.drift.items())
             },
+            "constant_output_gradients": list(self.constant_output_gradients),
+            "route_agreement": {
+                key: record.to_dict() for key, record in sorted(self.route_agreement.items())
+            },
         }
 
     def compute_digest(self) -> str:
@@ -978,6 +1047,8 @@ class OfficialFixtureManifest:
         gradient_limits: Mapping[str, TensorLimit],
         weight_slices: Mapping[str, WeightSliceRecord],
         drift: Mapping[str, Mapping[str, DriftRecord]],
+        constant_output_gradients: Sequence[str] = CONSTANT_OUTPUT_GRADIENT_TENSORS,
+        route_agreement: Mapping[str, RouteAgreementRecord] | None = None,
     ) -> "OfficialFixtureManifest":
         manifest = cls(
             schema_version=schema_version,
@@ -996,6 +1067,8 @@ class OfficialFixtureManifest:
             gradient_limits=dict(gradient_limits),
             weight_slices=dict(weight_slices),
             drift={precision: dict(records) for precision, records in drift.items()},
+            constant_output_gradients=tuple(constant_output_gradients),
+            route_agreement=dict(route_agreement or {}),
         )
         manifest = replace(manifest, manifest_digest=manifest.compute_digest())
         manifest.validate(verify_artifacts=False)
@@ -1036,6 +1109,13 @@ class OfficialFixtureManifest:
             drift={
                 precision: {key: DriftRecord.from_dict(rec) for key, rec in records.items()}
                 for precision, records in data["drift"].items()
+            },
+            constant_output_gradients=tuple(
+                data.get("constant_output_gradients") or CONSTANT_OUTPUT_GRADIENT_TENSORS
+            ),
+            route_agreement={
+                key: RouteAgreementRecord.from_dict(rec)
+                for key, rec in (data.get("route_agreement") or {}).items()
             },
             manifest_digest=data.get("manifest_digest", "0" * 64),
         )
@@ -1082,20 +1162,47 @@ class OfficialFixtureManifest:
             any(req.role == "held_out" for req in self.requests),
             "manifest must include the held-out request",
         )
-
+        self._validate_runtime()
         self._validate_samples(
             self.samples,
             requests=request_by_seed,
             layer_tensors=True,
             require_gradients=False,
         )
-        if self.gradient_samples:
-            self._validate_samples(
-                self.gradient_samples,
-                requests=request_by_seed,
-                layer_tensors=False,
-                require_gradients=True,
-            )
+        published_seeds = {sorted(expected_cal)[0], expected_held_out_seed}
+        forward_coverage = {
+            (sample.seed, sample.precision, sample.branch) for sample in self.samples
+        }
+        for seed in published_seeds:
+            for precision in PRECISIONS:
+                for branch in CFG_BRANCHES:
+                    _require(
+                        (seed, precision, branch) in forward_coverage,
+                        f"missing forward sample seed={seed} precision={precision} "
+                        f"branch={branch}",
+                    )
+
+        _require(
+            bool(self.gradient_samples),
+            "manifest must include gradient samples",
+        )
+        self._validate_samples(
+            self.gradient_samples,
+            requests=request_by_seed,
+            layer_tensors=False,
+            require_gradients=True,
+        )
+        gradient_coverage = {
+            (sample.seed, sample.precision, sample.branch) for sample in self.gradient_samples
+        }
+        for seed in published_seeds:
+            for precision in PRECISIONS:
+                for branch in CFG_BRANCHES:
+                    _require(
+                        (seed, precision, branch) in gradient_coverage,
+                        f"missing gradient sample seed={seed} precision={precision} "
+                        f"branch={branch}",
+                    )
 
         cal_samples = [s for s in self.samples if s.role == "calibration"]
         _require(
@@ -1107,6 +1214,17 @@ class OfficialFixtureManifest:
             input_id = calibration_input_id(sample.seed, sample.branch)
             for name in sample.tensors:
                 by_key.setdefault(name, set()).add(input_id)
+        structural = set(STRUCTURAL_FORWARD_TENSORS)
+        for name in structural:
+            _require(
+                name not in self.limits,
+                f"structural tensor {name!r} must not carry a numeric limit",
+            )
+        _require(bool(self.limits), "manifest must include forward limits")
+        expected_forward_names = set(by_key) - structural
+        seed17_inputs = {
+            calibration_input_id(sorted(expected_cal)[0], branch) for branch in CFG_BRANCHES
+        }
         for name, limit in self.limits.items():
             _require(name in by_key, f"limit for unknown tensor {name!r}")
             self._validate_limit_calibration_inputs(limit, expected_cal, expected_held_out_seed)
@@ -1114,23 +1232,57 @@ class OfficialFixtureManifest:
                 by_key[name].issubset(set(limit.calibration_inputs)),
                 f"limit calibration inputs for {name!r} omit recorded samples",
             )
-        for required in self._required_forward_names():
-            _require(required in self.limits, f"missing published limit for {required!r}")
+            _require(
+                seed17_inputs.issubset(by_key[name]),
+                f"calibration samples for {name!r} must cover seed17 both branches",
+            )
+        _require(
+            set(self.limits) == expected_forward_names,
+            f"forward limits must cover every non-structural tensor exactly; "
+            f"missing={sorted(expected_forward_names - set(self.limits))} "
+            f"extra={sorted(set(self.limits) - expected_forward_names)}",
+        )
 
-        if self.gradient_samples:
-            grad_cal = [s for s in self.gradient_samples if s.role == "calibration"]
-            grad_by_key: dict[str, set[str]] = {}
-            for sample in grad_cal:
-                input_id = calibration_input_id(sample.seed, sample.branch)
-                for name in sample.tensors:
-                    grad_by_key.setdefault(name, set()).add(input_id)
-            for name, limit in self.gradient_limits.items():
-                _require(name in grad_by_key, f"gradient limit for unknown tensor {name!r}")
-                self._validate_limit_calibration_inputs(limit, expected_cal, expected_held_out_seed)
-                _require(
-                    grad_by_key[name].issubset(set(limit.calibration_inputs)),
-                    f"gradient limit calibration inputs for {name!r} omit recorded samples",
-                )
+        constant_grads = tuple(self.constant_output_gradients)
+        _require(
+            len(set(constant_grads)) == len(constant_grads)
+            and set(constant_grads) == set(CONSTANT_OUTPUT_GRADIENT_TENSORS),
+            f"constant_output_gradients must list exactly {CONSTANT_OUTPUT_GRADIENT_TENSORS}",
+        )
+        _require(bool(self.gradient_limits), "manifest must include gradient limits")
+        for name in constant_grads:
+            _require(
+                name not in self.gradient_limits,
+                f"constant output gradient {name!r} must not carry a numeric limit",
+            )
+        grad_cal = [s for s in self.gradient_samples if s.role == "calibration"]
+        grad_by_key: dict[str, set[str]] = {}
+        for sample in grad_cal:
+            input_id = calibration_input_id(sample.seed, sample.branch)
+            for name in sample.tensors:
+                grad_by_key.setdefault(name, set()).add(input_id)
+        seed17_inputs = {
+            calibration_input_id(sorted(expected_cal)[0], branch) for branch in CFG_BRANCHES
+        }
+        for name, limit in self.gradient_limits.items():
+            _require(name in grad_by_key, f"gradient limit for unknown tensor {name!r}")
+            self._validate_limit_calibration_inputs(limit, expected_cal, expected_held_out_seed)
+            _require(
+                grad_by_key[name].issubset(set(limit.calibration_inputs)),
+                f"gradient limit calibration inputs for {name!r} omit recorded samples",
+            )
+            _require(
+                seed17_inputs.issubset(grad_by_key[name]),
+                f"gradient calibration samples for {name!r} must cover seed17 both branches",
+            )
+        expected_gradient_names = set(grad_by_key) - set(constant_grads)
+        _require(
+            set(self.gradient_limits) == expected_gradient_names,
+            f"gradient limits must cover every non-constant gradient exactly; "
+            f"missing={sorted(expected_gradient_names - set(self.gradient_limits))} "
+            f"extra={sorted(set(self.gradient_limits) - expected_gradient_names)}",
+        )
+        self._validate_route_agreement(expected_cal)
 
         self._validate_weight_slices()
         self._validate_drift()
@@ -1140,7 +1292,45 @@ class OfficialFixtureManifest:
             self.verify_artifacts(artifact_root)
 
     def _required_forward_names(self) -> tuple[str, ...]:
-        return REQUIRED_FORWARD_TENSORS
+        return tuple(
+            name for name in REQUIRED_FORWARD_TENSORS if name not in STRUCTURAL_FORWARD_TENSORS
+        )
+
+    def _validate_runtime(self) -> None:
+        _require(isinstance(self.runtime, Mapping), "runtime must be a mapping")
+        _require(bool(self.runtime), "runtime must not be empty")
+        for key in ("device", "torch", "cuda", "topology", "cp_size", "ep_size", "env"):
+            _require(key in self.runtime, f"runtime missing required key {key!r}")
+        _require(bool(self.runtime["device"]), "runtime.device must be non-empty")
+        _require(bool(self.runtime["torch"]), "runtime.torch must be non-empty")
+        _require(bool(self.runtime["topology"]), "runtime.topology must be non-empty")
+        _require(
+            isinstance(self.runtime["env"], Mapping),
+            "runtime.env must be a mapping",
+        )
+        for key in ("kernels", "versions", "tf32"):
+            _require(
+                isinstance(self.runtime.get(key), Mapping) and bool(self.runtime[key]),
+                f"runtime.{key} must be a non-empty mapping",
+            )
+
+    def _validate_route_agreement(self, expected_calibration_seeds: set[int]) -> None:
+        expected_inputs = {
+            calibration_input_id(seed, branch)
+            for seed in expected_calibration_seeds
+            for branch in CFG_BRANCHES
+        }
+        _require(
+            set(self.route_agreement) == expected_inputs,
+            "route_agreement must cover exactly the six calibration inputs; "
+            f"missing={sorted(expected_inputs - set(self.route_agreement))} "
+            f"extra={sorted(set(self.route_agreement) - expected_inputs)}",
+        )
+        for key, record in self.route_agreement.items():
+            _require(
+                record.input_id == key,
+                f"route agreement key {key!r} != record input_id {record.input_id!r}",
+            )
 
     @staticmethod
     def _validate_limit_calibration_inputs(
@@ -1149,8 +1339,8 @@ class OfficialFixtureManifest:
         expected_held_out_seed: int,
     ) -> None:
         _require(
-            len(limit.calibration_inputs) >= MIN_CALIBRATION_INPUTS,
-            f"limit {limit.tensor_key!r} has fewer than {MIN_CALIBRATION_INPUTS} inputs",
+            len(limit.calibration_inputs) == MIN_CALIBRATION_INPUTS,
+            f"limit {limit.tensor_key!r} must have exactly {MIN_CALIBRATION_INPUTS} inputs",
         )
         for input_id in limit.calibration_inputs:
             parts = input_id.split("/")
@@ -1172,9 +1362,14 @@ class OfficialFixtureManifest:
                 seed in expected_calibration_seeds,
                 f"limit {limit.tensor_key!r} uses non-calibration seed {seed}",
             )
+        expected_inputs = {
+            calibration_input_id(seed, branch)
+            for seed in expected_calibration_seeds
+            for branch in CFG_BRANCHES
+        }
         _require(
-            len(set(limit.calibration_inputs)) >= MIN_CALIBRATION_INPUTS,
-            f"limit {limit.tensor_key!r} has fewer than {MIN_CALIBRATION_INPUTS} unique inputs",
+            set(limit.calibration_inputs) == expected_inputs,
+            f"limit {limit.tensor_key!r} must name exactly the six calibration inputs",
         )
 
     def _validate_samples(
@@ -1275,6 +1470,15 @@ class OfficialFixtureManifest:
                 precision in self.drift and self.drift[precision],
                 f"missing run-to-run drift for precision {precision!r}",
             )
+            keys = self.drift[precision]
+            _require(
+                any(not key.startswith("grad/") for key in keys),
+                f"missing forward run-to-run drift for precision {precision!r}",
+            )
+            _require(
+                any(key.startswith("grad/") for key in keys),
+                f"missing gradient run-to-run drift for precision {precision!r}",
+            )
         for precision, records in self.drift.items():
             _require(precision in PRECISIONS, f"unexpected drift precision {precision!r}")
             for key, record in records.items():
@@ -1302,7 +1506,7 @@ class OfficialFixtureManifest:
         for artifact, group in by_artifact.items():
             path = root / artifact
             _require(path.is_file(), f"missing capture artifact: {path}")
-            payload = torch.load(path, map_location="cpu", weights_only=False)
+            payload = torch.load(path, map_location="cpu", weights_only=True)
             _require(isinstance(payload, Mapping), f"artifact {path} must be a mapping")
             for ref in group:
                 ref.verify(root, payload=payload, indices_cache=indices_cache)
@@ -1317,7 +1521,7 @@ class OfficialFixtureManifest:
         for artifact, group in weight_by_artifact.items():
             path = root / artifact
             _require(path.is_file(), f"missing weight slice artifact: {path}")
-            payload = torch.load(path, map_location="cpu", weights_only=False)
+            payload = torch.load(path, map_location="cpu", weights_only=True)
             _require(
                 isinstance(payload, Mapping) and isinstance(payload.get("tensors"), Mapping),
                 f"invalid slice file {path}",
@@ -1416,11 +1620,15 @@ def compute_limit_stats_from_samples(
     samples: Sequence[FixtureSample],
     *,
     artifact_root: str | Path,
+    exclude_tensor_names: Sequence[str] = STRUCTURAL_FORWARD_TENSORS,
 ) -> dict[str, tuple[tuple[str, ...], float, float]]:
     """Per-tensor aggregated differences for whatever calibration samples are given."""
     pairs = partition_calibration_pairs(samples, require_all_tensors_present=True)
+    excluded = set(exclude_tensor_names)
     stats: dict[str, tuple[tuple[str, ...], float, float]] = {}
     for name, ref_pairs in sorted(pairs.items()):
+        if name in excluded:
+            continue
         value_pairs = [
             (sid, released.extract(artifact_root), fp32.extract(artifact_root))
             for sid, released, fp32 in ref_pairs
@@ -1433,6 +1641,7 @@ def compute_limits_from_samples(
     samples: Sequence[FixtureSample],
     *,
     artifact_root: str | Path,
+    exclude_tensor_names: Sequence[str] = STRUCTURAL_FORWARD_TENSORS,
 ) -> dict[str, TensorLimit]:
     """Compute per-tensor limits from recorded calibration sample refs."""
     cal = [s for s in samples if s.role == "calibration"]
@@ -1441,8 +1650,11 @@ def compute_limits_from_samples(
         f"need at least {MIN_CALIBRATION_INPUTS} calibration samples, got {len(cal)}",
     )
     pairs = partition_calibration_pairs(cal)
+    excluded = set(exclude_tensor_names)
     limits: dict[str, TensorLimit] = {}
     for name, ref_pairs in sorted(pairs.items()):
+        if name in excluded:
+            continue
         value_pairs = [
             (sid, released.extract(artifact_root), fp32.extract(artifact_root))
             for sid, released, fp32 in ref_pairs
@@ -1536,6 +1748,7 @@ def verify_weight_slice_digests(
 __all__ = [
     "CALIBRATION_SEEDS",
     "CFG_BRANCHES",
+    "CONSTANT_OUTPUT_GRADIENT_TENSORS",
     "DENSE_LAYERS",
     "DriftRecord",
     "EXPECTED_WEIGHT_SLICE_KEYS",
@@ -1548,11 +1761,14 @@ __all__ = [
     "MIN_CALIBRATION_INPUTS",
     "OfficialFixtureManifest",
     "PRECISIONS",
+    "PUBLISHED_SEEDS",
     "REDUCED_LAYERS",
     "REQUIRED_FORWARD_TENSORS",
     "REQUIRED_GRADIENT_TENSORS",
     "ROW_NAME",
     "ROW_NUMBER",
+    "RouteAgreementRecord",
+    "STRUCTURAL_FORWARD_TENSORS",
     "TensorLimit",
     "TensorRef",
     "WeightSliceRecord",

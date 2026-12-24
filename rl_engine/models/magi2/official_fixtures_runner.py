@@ -26,6 +26,8 @@ import argparse
 import contextlib
 import gc
 import hashlib
+import importlib.metadata
+import json
 import os
 import shutil
 import sys
@@ -38,6 +40,7 @@ import torch
 from rl_engine.models.magi2.official_fixtures import (
     CALIBRATION_SEEDS,
     CFG_BRANCHES,
+    CONSTANT_OUTPUT_GRADIENT_TENSORS,
     EXPECTED_WEIGHT_SLICE_KEYS,
     HELD_OUT_SEED,
     MOE_LAYER,
@@ -47,9 +50,11 @@ from rl_engine.models.magi2.official_fixtures import (
     REDUCED_MOE_LAYERS,
     REDUCED_NUM_LAYERS,
     REQUIRED_FORWARD_TENSORS,
+    STRUCTURAL_FORWARD_TENSORS,
     FixtureRequest,
     FixtureSample,
     OfficialFixtureManifest,
+    RouteAgreementRecord,
     TensorRef,
     build_weight_slice_records,
     calibration_input_id,
@@ -63,23 +68,35 @@ from rl_engine.models.magi2.official_fixtures import (
 from rl_engine.models.magi2.reference_capture import CaptureConfig, ReferenceCaptureHarness
 
 DEFAULT_NEGATIVE_PROMPT = (
-    "Bright tones, overexposed, static, blurred details, subtitles, style, works, paintings, images, static, "
-    "overall gray, worst quality, low quality, JPEG compression residue, ugly, incomplete, extra fingers, poorly "
-    "drawn hands, poorly drawn faces, deformed, disfigured, misshapen limbs, fused fingers, still picture, messy "
-    "background, three legs, many people in the background, walking backwards"
-    ", low quality, worst quality, poor quality, noise, background noise, hiss, hum, buzz, crackle, static, "
-    "compression artifacts, MP3 artifacts, digital clipping, distortion, muffled, muddy, unclear, echo, reverb, "
-    "room echo, over-reverberated, hollow sound, distant, washed out, harsh, shrill, piercing, grating, tinny, "
-    "thin sound, boomy, bass-heavy, flat EQ, over-compressed, abrupt cut, jarring transition, sudden silence, "
-    "looping artifact, music, instrumental, sirens, alarms, crowd noise, unrelated sound effects, chaotic, "
-    "disorganized, messy, cheap sound"
-    ", emotionless, flat delivery, deadpan, lifeless, apathetic, robotic, mechanical, monotone, flat intonation, "
-    "undynamic, boring, reading from a script, AI voice, synthetic, text-to-speech, TTS, insincere, fake emotion, "
-    "exaggerated, overly dramatic, melodramatic, cheesy, cringey, hesitant, unconfident, tired, weak voice, "
-    "stuttering, stammering, mumbling, slurred speech, mispronounced, bad articulation, lisp, vocal fry, creaky "
-    "voice, mouth clicks, lip smacks, wet mouth sounds, heavy breathing, audible inhales, plosives, p-pops, "
-    "coughing, clearing throat, sneezing, speaking too fast, rushed, speaking too slow, dragged out, unnatural "
-    "pauses, awkward silence, choppy, disconnected, multiple speakers, two voices, background talking, out of tune, "
+    "Bright tones, overexposed, static, blurred details, subtitles, "
+    "style, works, paintings, images, static, overall gray, worst "
+    "quality, low quality, JPEG compression residue, ugly, "
+    "incomplete, extra fingers, poorly drawn hands, poorly drawn "
+    "faces, deformed, disfigured, misshapen limbs, fused fingers, "
+    "still picture, messy background, three legs, many people in "
+    "the background, walking backwards, low quality, worst quality, "
+    "poor quality, noise, background noise, hiss, hum, buzz, "
+    "crackle, static, compression artifacts, MP3 artifacts, digital "
+    "clipping, distortion, muffled, muddy, unclear, echo, reverb, "
+    "room echo, over-reverberated, hollow sound, distant, washed "
+    "out, harsh, shrill, piercing, grating, tinny, thin sound, "
+    "boomy, bass-heavy, flat EQ, over-compressed, abrupt cut, "
+    "jarring transition, sudden silence, looping artifact, music, "
+    "instrumental, sirens, alarms, crowd noise, unrelated sound "
+    "effects, chaotic, disorganized, messy, cheap sound, "
+    "emotionless, flat delivery, deadpan, lifeless, apathetic, "
+    "robotic, mechanical, monotone, flat intonation, undynamic, "
+    "boring, reading from a script, AI voice, synthetic, "
+    "text-to-speech, TTS, insincere, fake emotion, exaggerated, "
+    "overly dramatic, melodramatic, cheesy, cringey, hesitant, "
+    "unconfident, tired, weak voice, stuttering, stammering, "
+    "mumbling, slurred speech, mispronounced, bad articulation, "
+    "lisp, vocal fry, creaky voice, mouth clicks, lip smacks, wet "
+    "mouth sounds, heavy breathing, audible inhales, plosives, "
+    "p-pops, coughing, clearing throat, sneezing, speaking too "
+    "fast, rushed, speaking too slow, dragged out, unnatural "
+    "pauses, awkward silence, choppy, disconnected, multiple "
+    "speakers, two voices, background talking, out of tune, "
     "off-key, autotune artifacts"
 )
 
@@ -115,6 +132,9 @@ _TAP_MAP["layers.2.mlp.moe_mlp._route.expert_ids"] = (
     "perm_axis1",
 )
 assert set(_TAP_MAP) == set(REQUIRED_FORWARD_TENSORS), set(_TAP_MAP) ^ set(REQUIRED_FORWARD_TENSORS)
+
+_ROUTE_IDS_TENSOR = "layers.2.mlp.moe_mlp._route.expert_ids"
+_ROUTE_WEIGHTS_TENSOR = "layers.2.mlp.moe_mlp._route.expert_weights"
 
 # Canonical forward tensors that are byte-identical copies of the previous
 # layer output (TransformerBlock assigns ``x = layer(x, ...)`` without copying).
@@ -318,7 +338,7 @@ def _build_request(
     eval_cfg = config.evaluation_config
     text_path = output_dir / "text" / f"seed{seed}.pt"
     _require(text_path.is_file(), f"missing text embeddings: {text_path}")
-    payload = torch.load(text_path, map_location="cpu", weights_only=False)
+    payload = torch.load(text_path, map_location="cpu", weights_only=True)
     pos_text = payload["tensors"]["positive_text"].to(device)
     neg_text = payload["tensors"]["negative_text"].to(device)
 
@@ -456,7 +476,7 @@ def _tap_artifact_path(rank_dir: Path, tap: str) -> Path:
 def _load_tap_payload(rank_dir: Path, tap: str, *, mmap: bool = False) -> dict[str, torch.Tensor]:
     path = _tap_artifact_path(rank_dir, tap)
     _require(path.is_file(), f"missing raw tap artifact: {path}")
-    payload = torch.load(path, map_location="cpu", weights_only=False, mmap=mmap)
+    payload = torch.load(path, map_location="cpu", weights_only=True, mmap=mmap)
     tensors = payload.get("tensors")
     _require(isinstance(tensors, Mapping), f"invalid raw tap payload: {path}")
     return dict(tensors)
@@ -468,7 +488,7 @@ def _compact_raw_rank(rank_dir: Path) -> None:
         path = _tap_artifact_path(rank_dir, tap)
         if not path.is_file():
             continue
-        payload = torch.load(path, map_location="cpu", weights_only=False)
+        payload = torch.load(path, map_location="cpu", weights_only=True)
         tensors = payload.get("tensors")
         _require(isinstance(tensors, Mapping), f"invalid raw tap payload: {path}")
         missing = [key for key in keep if key not in tensors]
@@ -689,7 +709,7 @@ def _build_gradient_sample_from_file(
 ) -> FixtureSample:
     path = output_dir / grad_rel
     _require(path.is_file(), f"missing existing gradient artifact: {path}")
-    payload = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+    payload = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
     tensors = payload.get("tensors")
     _require(isinstance(tensors, Mapping), f"invalid gradient artifact: {path}")
     refs: dict[str, TensorRef] = {}
@@ -750,12 +770,40 @@ def _drift_between_raw_dirs(
     return records
 
 
+def _route_match_mask(released_ids: torch.Tensor, fp32_ids: torch.Tensor) -> torch.Tensor:
+    """Return a per-token/head mask that is true iff all top-k expert IDs match."""
+    _require(
+        released_ids.shape == fp32_ids.shape,
+        f"route expert ID shape mismatch: {tuple(released_ids.shape)} vs "
+        f"{tuple(fp32_ids.shape)}",
+    )
+    _require(
+        released_ids.ndim >= 2,
+        "route expert IDs must have a trailing top-k dimension",
+    )
+    return (released_ids == fp32_ids).all(dim=-1)
+
+
+def _route_selected_weights(
+    weights: torch.Tensor,
+    match_mask: torch.Tensor,
+) -> torch.Tensor:
+    _require(
+        weights.shape[:-1] == match_mask.shape,
+        f"route expert weights shape {tuple(weights.shape)} incompatible with "
+        f"match mask {tuple(match_mask.shape)}",
+    )
+    expanded = match_mask.unsqueeze(-1).expand_as(weights)
+    return weights[expanded].reshape(-1)
+
+
 def _accumulate_raw_pair_stats(
     released_rank_dir: Path,
     fp32_rank_dir: Path,
     inputs: Mapping[str, Any],
     seed: int,
     stats: dict[str, dict[str, Any]],
+    route_agreement: dict[str, RouteAgreementRecord],
 ) -> None:
     for source_tap, canonicals in _canonicals_by_source_tap().items():
         p1 = _load_tap_payload(released_rank_dir, source_tap, mmap=True)
@@ -763,6 +811,37 @@ def _accumulate_raw_pair_stats(
         for canonical in canonicals:
             subkey = _CANONICAL_ARTIFACT_SOURCE[canonical][1]
             for branch_idx, branch in enumerate(CFG_BRANCHES):
+                input_id = calibration_input_id(seed, branch)
+                if canonical == _ROUTE_IDS_TENSOR:
+                    ids1 = _extract_branch_tensor(
+                        canonical,
+                        p1[subkey],
+                        inputs["modality_mapping"],
+                        inputs["cu_seqlens"],
+                        branch_idx,
+                    )
+                    ids2 = _extract_branch_tensor(
+                        canonical,
+                        p2[subkey],
+                        inputs["modality_mapping"],
+                        inputs["cu_seqlens"],
+                        branch_idx,
+                    )
+                    mask = _route_match_mask(ids1, ids2)
+                    total = int(mask.numel())
+                    matched = int(mask.sum().item())
+                    _require(
+                        input_id not in route_agreement,
+                        f"duplicate route agreement for {input_id}",
+                    )
+                    route_agreement[input_id] = RouteAgreementRecord(
+                        input_id=input_id,
+                        exact_match_count=matched,
+                        total_count=total,
+                        agreement_fraction=matched / total,
+                    )
+                    del ids1, ids2, mask
+                    continue
                 t1 = _extract_branch_tensor(
                     canonical,
                     p1[subkey],
@@ -777,8 +856,35 @@ def _accumulate_raw_pair_stats(
                     inputs["cu_seqlens"],
                     branch_idx,
                 )
-                input_id = calibration_input_id(seed, branch)
-                _, rel_l2, max_abs = compute_limit_stats(canonical, [(input_id, t1, t2)])
+                if canonical == _ROUTE_WEIGHTS_TENSOR:
+                    ids_key = _CANONICAL_ARTIFACT_SOURCE[_ROUTE_IDS_TENSOR][1]
+                    ids1 = _extract_branch_tensor(
+                        _ROUTE_IDS_TENSOR,
+                        p1[ids_key],
+                        inputs["modality_mapping"],
+                        inputs["cu_seqlens"],
+                        branch_idx,
+                    )
+                    ids2 = _extract_branch_tensor(
+                        _ROUTE_IDS_TENSOR,
+                        p2[ids_key],
+                        inputs["modality_mapping"],
+                        inputs["cu_seqlens"],
+                        branch_idx,
+                    )
+                    mask = _route_match_mask(ids1, ids2)
+                    selected1 = _route_selected_weights(t1, mask)
+                    selected2 = _route_selected_weights(t2, mask)
+                    _require(
+                        selected1.numel() > 0,
+                        f"no matching routes to compare expert weights for {input_id}",
+                    )
+                    _, rel_l2, max_abs = compute_limit_stats(
+                        canonical, [(input_id, selected1, selected2)]
+                    )
+                    del ids1, ids2, mask, selected1, selected2
+                else:
+                    _, rel_l2, max_abs = compute_limit_stats(canonical, [(input_id, t1, t2)])
                 entry = stats.setdefault(
                     canonical, {"inputs": set(), "max_rel_l2": 0.0, "max_abs": 0.0}
                 )
@@ -1007,6 +1113,80 @@ def _torch_mh_moe_forward(
     return y.reshape(-1, self.num_heads * self.d_head).to(x_heads.dtype)
 
 
+def _released_attention_grad_forward(
+    self: Any,
+    hidden_states: torch.Tensor,
+    rope: torch.Tensor,
+    varlen_handler: Any,
+    modality_dispatcher: Any,
+    cp_split_sizes: torch.Tensor,
+) -> torch.Tensor:
+    """Official Attention.forward with the FA3 custom-op boundary bypassed.
+
+    The released forward uses the ``magi2_fa3_with_sink_cp`` custom op, which
+    has no autograd registration in this runtime.  For gradient capture we keep
+    the official Attention math and dtype casts, and call the official
+    ``_flash_attn_with_sink_impl`` directly so FA3's autograd path
+    (``fa3_varlen_func_with_sink``) is used.
+    """
+    import inference.model.magi2_preview as mod
+    from inference.model.magi2_preview import apply_rotary_emb_torch
+
+    x = self.pre_norm(hidden_states, modality_dispatcher=modality_dispatcher)
+    g = self.linear_g(x, modality_dispatcher=modality_dispatcher)
+    qkv = self.linear_qkv(x, modality_dispatcher=modality_dispatcher)
+    q, k, v = torch.split(qkv, [self.q_size, self.kv_size, self.kv_size], dim=1)
+    q = q.view(hidden_states.size(0), self.num_heads_q, self.head_dim).clone()
+    k = k.view(hidden_states.size(0), self.num_heads_kv, self.head_dim).clone()
+    v = v.view(hidden_states.size(0), self.num_heads_kv, self.head_dim)
+    g = g.view(hidden_states.size(0), self.num_heads_q, 1).clone()
+    q = self.q_norm(q, modality_dispatcher=modality_dispatcher)
+    k = self.k_norm(k, modality_dispatcher=modality_dispatcher)
+    q = modality_dispatcher._inv_permute(q).unsqueeze(0)
+    k = modality_dispatcher._inv_permute(k).unsqueeze(0)
+    v = modality_dispatcher._inv_permute(v).unsqueeze(0)
+    sin_emb, cos_emb = rope.tensor_split(2, -1)
+    q = apply_rotary_emb_torch(q, cos_emb, sin_emb)
+    k = apply_rotary_emb_torch(k, cos_emb, sin_emb)
+
+    cu_q = varlen_handler.cu_seqlens_q
+    cu_k = varlen_handler.cu_seqlens_k
+    if cu_q is not None:
+        max_seqlen_q = (cu_q[1:] - cu_q[:-1]).max().item()
+        max_seqlen_k = (cu_k[1:] - cu_k[:-1]).max().item()
+    else:
+        max_seqlen_q = q.shape[0]
+        max_seqlen_k = k.shape[0]
+    out = mod._flash_attn_with_sink_impl(
+        q,
+        k,
+        v,
+        cu_seqlens_q=cu_q,
+        cu_seqlens_k=cu_k,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=max_seqlen_k,
+        cp_split_sizes=cp_split_sizes.tolist(),
+        attn_softcap=self.config.attn_softcap,
+        attn_sinks=self.sinks,
+    )
+    out = modality_dispatcher._permute(out)
+    out = out * torch.sigmoid(g)
+    out = out.reshape(-1, self.q_size).to(torch.bfloat16)
+    return self.linear_proj(out, modality_dispatcher=modality_dispatcher)
+
+
+@contextlib.contextmanager
+def _released_attention_grad_shim() -> Iterator[None]:
+    import inference.model.magi2_preview as mod
+
+    orig = mod.Attention.forward
+    try:
+        mod.Attention.forward = _released_attention_grad_forward
+        yield
+    finally:
+        mod.Attention.forward = orig
+
+
 @contextlib.contextmanager
 def _attention_autograd_shim() -> Iterator[None]:
     import inference.model.magi2_preview as mod
@@ -1017,6 +1197,16 @@ def _attention_autograd_shim() -> Iterator[None]:
         yield
     finally:
         mod.Attention.forward = orig
+
+
+@contextlib.contextmanager
+def _attention_grad_shim(precision: str) -> Iterator[None]:
+    if precision == "released_bf16":
+        with _released_attention_grad_shim():
+            yield
+    else:
+        with _attention_autograd_shim():
+            yield
 
 
 @contextlib.contextmanager
@@ -1095,7 +1285,7 @@ class _OutputGradCache:
         ref = self.cache[cache_key]
         _require(ref.name == name, f"output grad cache name mismatch {ref.name} != {name}")
         path = self.output_dir / ref.artifact
-        payload = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+        payload = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
         tensor = payload["tensors"][ref.subtensor]
         return tensor.to(device=device, dtype=dtype), ref
 
@@ -1106,7 +1296,7 @@ class _OutputGradCache:
             rel = f"grads/output_grads/{module_key}/shape_{_sha_short(str(shape_t))}.pt"
             path = self.output_dir / rel
             _require(path.is_file(), f"missing existing output gradient artifact: {path}")
-            payload = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+            payload = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
             tensor = payload["tensors"][name]
             ref = TensorRef.from_tensor(
                 name=name,
@@ -1172,6 +1362,87 @@ class _ReplayCapture:
             self._handles.pop().remove()
 
 
+class _LoadedReplayInputs:
+    """Replay inputs loaded from the released gradient run for FP32 replay."""
+
+    def __init__(
+        self,
+        pre_args: tuple[Any, ...],
+        post_args: tuple[Any, ...],
+        layer_args: dict[int, tuple[Any, ...]],
+    ) -> None:
+        self.pre_args = pre_args
+        self.post_args = post_args
+        self.layer_args = layer_args
+
+    def detach(self) -> None:
+        return None
+
+
+def _widen_recorded_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    value = tensor.detach().to("cpu").contiguous()
+    if value.is_floating_point():
+        return value.float()
+    return value
+
+
+def _save_recorded_replay_inputs(replay: _ReplayCapture, path: Path) -> None:
+    _require(replay.pre_args is not None, "released replay pre_args missing")
+    _require(replay.post_args is not None, "released replay post_args missing")
+    _require(0 in replay.layer_args and 1 in replay.layer_args, "layer replay args missing")
+    payload = {
+        "pre_x": replay.pre_args[0].detach().to("cpu").contiguous(),
+        "pre_coords": replay.pre_args[1].detach().to("cpu").contiguous(),
+        "post_x": replay.post_args[0].detach().to("cpu").contiguous(),
+        "layer0_hidden": replay.layer_args[0][0].detach().to("cpu").contiguous(),
+        "layer0_rope": replay.layer_args[0][1].detach().to("cpu").contiguous(),
+        "layer1_hidden": replay.layer_args[1][0].detach().to("cpu").contiguous(),
+        "layer1_rope": replay.layer_args[1][1].detach().to("cpu").contiguous(),
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save({"tensors": payload}, path)
+
+
+def _load_recorded_replay_inputs(path: Path) -> _LoadedReplayInputs:
+    _require(path.is_file(), f"missing released replay inputs: {path}")
+    payload = torch.load(path, map_location="cpu", weights_only=True)
+    tensors = payload.get("tensors")
+    _require(isinstance(tensors, Mapping), f"invalid released replay inputs: {path}")
+    required = (
+        "pre_x",
+        "pre_coords",
+        "post_x",
+        "layer0_hidden",
+        "layer0_rope",
+        "layer1_hidden",
+        "layer1_rope",
+    )
+    _require(all(key in tensors for key in required), f"released replay inputs incomplete: {path}")
+    return _LoadedReplayInputs(
+        pre_args=(
+            _widen_recorded_tensor(tensors["pre_x"]),
+            _widen_recorded_tensor(tensors["pre_coords"]),
+        ),
+        post_args=(_widen_recorded_tensor(tensors["post_x"]),),
+        layer_args={
+            0: (
+                _widen_recorded_tensor(tensors["layer0_hidden"]),
+                _widen_recorded_tensor(tensors["layer0_rope"]),
+                None,
+                None,
+                None,
+            ),
+            1: (
+                _widen_recorded_tensor(tensors["layer1_hidden"]),
+                _widen_recorded_tensor(tensors["layer1_rope"]),
+                None,
+                None,
+                None,
+            ),
+        },
+    )
+
+
 def _compute_adapter_grads(
     model: Any,
     replay: _ReplayCapture,
@@ -1184,7 +1455,6 @@ def _compute_adapter_grads(
     from inference.model.magi2_preview import Modality
 
     _require(replay.pre_args is not None and replay.post_args is not None, "replay args missing")
-    branch = CFG_BRANCHES[branch_idx]
     cu = inputs["cu_seqlens"].to(torch.int64).cpu()
     start, end = int(cu[branch_idx].item()), int(cu[branch_idx + 1].item())
     mapped = inputs["modality_mapping"].clone()
@@ -1239,16 +1509,17 @@ def _compute_adapter_grads(
 
 def _compute_dense_layer_grads(
     model: Any,
-    replay: _ReplayCapture,
+    replay: Any,
     inputs: Mapping[str, Any],
     seed: int,
     branch_idx: int,
     device: torch.device,
     grad_cache: _OutputGradCache,
+    *,
+    precision: str,
 ) -> tuple[dict[str, torch.Tensor], dict[str, TensorRef]]:
     from inference.model.magi2_preview import Modality, ModalityDispatcher, VarlenHandler
 
-    branch = CFG_BRANCHES[branch_idx]
     cu = inputs["cu_seqlens"].to(torch.int64).cpu()
     start, end = int(cu[branch_idx].item()), int(cu[branch_idx + 1].item())
     mapped = inputs["modality_mapping"].clone()
@@ -1272,7 +1543,7 @@ def _compute_dense_layer_grads(
         rope_branch = rope_full[start:end].detach().to(device)
         x_orig = hidden_full.index_select(0, positions).detach().to(device)
         x_perm = branch_dispatcher._permute(x_orig)
-        with torch.enable_grad(), _attention_autograd_shim():
+        with torch.enable_grad(), _attention_grad_shim(precision):
             layer_input = x_perm.detach().clone().requires_grad_(True)
             out = layer(layer_input, rope_branch, branch_varlen, branch_dispatcher, cp_split_sizes)
             module_key = f"layers.{layer_idx}"
@@ -1343,6 +1614,7 @@ def _capture_precision(
     grad_stats: dict[str, dict[str, Any]],
     released_limit_dirs: dict[int, Path],
     released_grad_paths: dict[tuple[int, str], Path],
+    route_agreement: dict[str, RouteAgreementRecord],
 ) -> tuple[list[FixtureSample], list[FixtureSample], dict[str, Any]]:
     forward_samples: list[FixtureSample] = []
     gradient_samples: list[FixtureSample] = []
@@ -1383,7 +1655,14 @@ def _capture_precision(
                 released_limit_dirs[seed] = run1_rank
             else:
                 released_rank = released_limit_dirs.pop(seed)
-                _accumulate_raw_pair_stats(released_rank, run1_rank, inputs, seed, forward_stats)
+                _accumulate_raw_pair_stats(
+                    released_rank,
+                    run1_rank,
+                    inputs,
+                    seed,
+                    forward_stats,
+                    route_agreement,
+                )
                 shutil.rmtree(released_rank.parent.parent, ignore_errors=True)
                 shutil.rmtree(run1_rank.parent.parent, ignore_errors=True)
         elif seed in calibration_seeds:
@@ -1391,11 +1670,25 @@ def _capture_precision(
                 released_limit_dirs[seed] = run1_rank
             else:
                 released_rank = released_limit_dirs.pop(seed)
-                _accumulate_raw_pair_stats(released_rank, run1_rank, inputs, seed, forward_stats)
+                _accumulate_raw_pair_stats(
+                    released_rank,
+                    run1_rank,
+                    inputs,
+                    seed,
+                    forward_stats,
+                    route_agreement,
+                )
                 # keep published output raw artifacts on disk
 
         # ---- gradients ----
-        replay = _replay_forward_for_grads(model, inputs, device)
+        recorded_inputs_path = tmp_root / "released_grad_inputs" / f"seed{seed}.pt"
+        if precision == "released_bf16":
+            replay = _replay_forward_for_grads(model, inputs, device)
+            _save_recorded_replay_inputs(replay, recorded_inputs_path)
+        else:
+            # RFC row 03 rule 3: both runs start from the released recorded
+            # block input, widened to FP32 for the reference run.
+            replay = _load_recorded_replay_inputs(recorded_inputs_path)
         try:
             for branch_idx, branch in enumerate(CFG_BRANCHES):
                 if torch.cuda.is_available():
@@ -1406,7 +1699,14 @@ def _capture_precision(
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
                 p2, o2 = _compute_dense_layer_grads(
-                    model, replay, inputs, seed, branch_idx, device, grad_cache
+                    model,
+                    replay,
+                    inputs,
+                    seed,
+                    branch_idx,
+                    device,
+                    grad_cache,
+                    precision=precision,
                 )
                 param_grads = {**p1, **p2}
                 output_refs = {**o1, **o2}
@@ -1433,6 +1733,29 @@ def _capture_precision(
                             tensors=refs,
                         )
                     )
+                    # Re-run the published gradient pass for independent drift.
+                    p1_repeat, _ = _compute_adapter_grads(
+                        model, replay, inputs, seed, branch_idx, device, grad_cache
+                    )
+                    p2_repeat, _ = _compute_dense_layer_grads(
+                        model,
+                        replay,
+                        inputs,
+                        seed,
+                        branch_idx,
+                        device,
+                        grad_cache,
+                        precision=precision,
+                    )
+                    repeat_grads = {**p1_repeat, **p2_repeat}
+                    _require(
+                        set(repeat_grads) == set(param_grads),
+                        f"gradient drift tensor set mismatch for seed {seed} {branch}",
+                    )
+                    for name, record in compute_drift(param_grads, repeat_grads).items():
+                        drift_key = f"grad/seed{seed}/{branch}/{name}"
+                        drift[drift_key] = replace(record, tensor_key=drift_key)
+                    del p1_repeat, p2_repeat, repeat_grads
                 else:
                     if precision == "released_bf16":
                         rel = tmp_root / "grads_released" / f"seed{seed}" / f"{branch}.pt"
@@ -1441,7 +1764,7 @@ def _capture_precision(
                         released_grad_paths[(seed, branch)] = rel
                     else:
                         rel = released_grad_paths.pop((seed, branch))
-                        payload = torch.load(rel, map_location="cpu", weights_only=False)
+                        payload = torch.load(rel, map_location="cpu", weights_only=True)
                         released_grads = payload["tensors"]
                         input_id = calibration_input_id(seed, branch)
                         _require(
@@ -1462,27 +1785,25 @@ def _capture_precision(
                         released_grad_paths[(seed, branch)] = rel_path
                     else:
                         rel_path = released_grad_paths.pop((seed, branch))
-                        payload = torch.load(rel_path, map_location="cpu", weights_only=False)
+                        payload = torch.load(rel_path, map_location="cpu", weights_only=True)
                         released_grads = payload["tensors"]
                         input_id = calibration_input_id(seed, branch)
+                        _require(
+                            set(released_grads) == set(param_grads),
+                            f"released/FP32 gradient names mismatch for seed {seed} {branch}",
+                        )
                         for name in sorted(param_grads):
                             _, rel_l2, max_abs = compute_limit_stats(
                                 name,
                                 [(input_id, released_grads[name], param_grads[name])],
                             )
                             _stat_update(grad_stats, name, input_id, rel_l2, max_abs)
-                        # output gradients are identical shared constants (zero diff)
-                        for name in output_refs:
-                            if name in {
-                                f"pre_adapter.output_grad",
-                                "post_adapter.output_grad",
-                                "layers.0.output_grad",
-                                "layers.1.output_grad",
-                            }:
-                                _stat_update(grad_stats, name, input_id, 0.0, 0.0)
+                del param_grads, output_refs
         finally:
             replay.detach()
-        del replay
+            del replay
+            if precision == "fp32":
+                recorded_inputs_path.unlink(missing_ok=True)
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -1497,22 +1818,27 @@ def _capture_precision(
 def _limits_from_stats(
     stats: Mapping[str, Mapping[str, Any]],
     calibration_inputs: Sequence[str],
-    extra_keys: Sequence[str] = (),
+    expected_tensor_names: Sequence[str],
 ) -> dict[str, Any]:
+    expected_names = set(expected_tensor_names)
+    expected_inputs = set(calibration_inputs)
+    _require(
+        len(calibration_inputs) == 6 and len(expected_inputs) == 6,
+        "row 03 requires exactly six calibration inputs",
+    )
+    _require(
+        set(stats) == expected_names,
+        f"calibration stats tensor mismatch: "
+        f"missing={sorted(expected_names - set(stats))} "
+        f"extra={sorted(set(stats) - expected_names)}",
+    )
     limits: dict[str, Any] = {}
-    keys = sorted(set(stats) | set(extra_keys))
-    for name in keys:
-        entry = stats.get(name)
-        if entry is None:
-            limits[name] = make_tensor_limit(name, calibration_inputs, 0.0, 0.0)
-            continue
+    for name in sorted(expected_names):
+        entry = stats[name]
         _require(
-            len(entry["inputs"]) >= 1,
-            f"no calibration measurements recorded for tensor {name!r}",
-        )
-        _require(
-            entry["inputs"].issubset(set(calibration_inputs)),
-            f"limit input ids for {name!r} not contained in calibration inputs",
+            set(entry["inputs"]) == expected_inputs,
+            f"tensor {name!r} needs measurements on exactly the six calibration inputs, "
+            f"got {sorted(entry['inputs'])}",
         )
         limits[name] = make_tensor_limit(
             name,
@@ -1521,6 +1847,124 @@ def _limits_from_stats(
             float(entry["max_abs"]),
         )
     return limits
+
+
+def _limits_summary(
+    manifest: OfficialFixtureManifest,
+    forward_stats: Mapping[str, Mapping[str, Any]],
+    grad_stats: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Any]:
+    def records(
+        limits: Mapping[str, Any], stats: Mapping[str, Mapping[str, Any]]
+    ) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for name, limit in sorted(limits.items()):
+            entry = stats[name]
+            out[name] = {
+                **limit.to_dict(),
+                "measured_max_rel_l2": float(entry["max_rel_l2"]),
+                "measured_max_abs_over_ref_rms": float(entry["max_abs"]),
+            }
+        return out
+
+    return {
+        "schema_version": manifest.schema_version,
+        "rfc_row": manifest.rfc_row,
+        "row_name": manifest.row_name,
+        "manifest_digest": manifest.manifest_digest,
+        "calibration_inputs": [
+            calibration_input_id(seed, branch)
+            for seed in CALIBRATION_SEEDS
+            for branch in CFG_BRANCHES
+        ],
+        "forward_limits": records(manifest.limits, forward_stats),
+        "gradient_limits": records(manifest.gradient_limits, grad_stats),
+        "constant_output_gradients": list(manifest.constant_output_gradients),
+        "route_agreement": {
+            key: record.to_dict() for key, record in sorted(manifest.route_agreement.items())
+        },
+    }
+
+
+def _package_version(name: str) -> str | None:
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
+def _cuda_driver_version() -> str | None:
+    try:
+        raw = torch._C._cuda_getDriverVersion()
+    except Exception:
+        return None
+    if not isinstance(raw, int):
+        return None
+    return f"{raw // 1000}.{(raw % 1000) // 10}"
+
+
+def _collect_runtime(device: torch.device) -> dict[str, Any]:
+    cuda_available = torch.cuda.is_available()
+    device_name = torch.cuda.get_device_name(device) if cuda_available else "cpu"
+    tf32 = {
+        "cuda_matmul_allow_tf32": bool(getattr(torch.backends.cuda.matmul, "allow_tf32", False)),
+        "cudnn_allow_tf32": bool(getattr(torch.backends.cudnn, "allow_tf32", False)),
+    }
+    versions = {
+        "torch": torch.__version__,
+        "triton": _package_version("triton"),
+        "flash_attn": _package_version("flash-attn"),
+        "flash_attn_3": _package_version("flash-attn-3"),
+        "magi_attention": _package_version("magi-attention"),
+        "magi_attention_extensions": _package_version("magi-attention-extensions"),
+        "magi_compiler": _package_version("magi-compiler"),
+        "cuda_runtime": torch.version.cuda,
+        "cuda_driver": _cuda_driver_version(),
+    }
+    return {
+        "device": device_name,
+        "torch": torch.__version__,
+        "cuda": torch.version.cuda,
+        "cp_size": 1,
+        "ep_size": 1,
+        "topology": "CP1/EP1",
+        "env": {
+            key: os.environ.get(key)
+            for key in (
+                "MAGI2_MHC_BACKEND",
+                "MAGI2_ROUTER_BIAS_SOURCE",
+                "MAGI2_DETERMINISTIC",
+                "MAGI_ATTENTION_DETERMINISTIC_MODE",
+            )
+        },
+        "versions": versions,
+        "tf32": tf32,
+        "kernels": {
+            "released_attention_forward": (
+                "official magi2_fa3_with_sink_cp -> _flash_attn_with_sink_impl "
+                "(FA3 varlen with sink, BF16)"
+            ),
+            "released_attention_gradient": (
+                "official _flash_attn_with_sink_impl -> fa3_varlen_func_with_sink "
+                "(FA3 varlen with sink, BF16, bypassing custom-op boundary)"
+            ),
+            "released_moe": "official flash_mh_moe Triton kernel",
+            "released_mhc": "official Triton backend under no_grad; PyTorch under grad",
+            "fp32_reference_attention": (
+                "custom chunked FP32 softmax with per-head sinks "
+                "(SinkAttentionFunction), not PyTorch SDPA"
+            ),
+            "fp32_reference_moe": "PyTorch FP32 expert loop",
+            "fp32_reference_mhc_norm": "PyTorch mHC/RMSNorm",
+            "unsupported_deterministic": (
+                "MAGI2_DETERMINISTIC applies to official FA3/Triton paths; "
+                "the FP32 reference is pure PyTorch and not claimed bit-identical to BF16"
+            ),
+        },
+        "published_seeds": list(CALIBRATION_SEEDS[:1]) + [HELD_OUT_SEED],
+        "calibration_seeds": list(CALIBRATION_SEEDS),
+        "held_out_seed": HELD_OUT_SEED,
+    }
 
 
 def run(args: argparse.Namespace) -> None:
@@ -1590,94 +2034,9 @@ def run(args: argparse.Namespace) -> None:
     all_gradient_samples: list[FixtureSample] = []
     drift_by_precision: dict[str, Any] = {}
     weight_records: dict[str, Any] = {}
-    resume_released = bool(getattr(args, "resume_released", False))
-    precisions_to_run: Sequence[str] = PRECISIONS
+    route_agreement: dict[str, RouteAgreementRecord] = {}
 
-    if resume_released:
-        _require(
-            not (output_dir / "manifest.json").exists(),
-            "resume-released requires an incomplete output directory",
-        )
-        released_model, released_state, released_shards = _build_reduced_model(weights_root, config)
-        bias_key = f"block.layers.{MOE_LAYER}.mlp.moe_mlp.router.expert_bias"
-        records = build_weight_slice_records(
-            released_state,
-            shards=released_shards,
-            stored_tensors={bias_key: _read_stored_tensor(weights_root, bias_key)},
-        )
-        slice_rel = "weights/layer_0_2_and_adapters.pt"
-        _require((output_dir / slice_rel).is_file(), f"missing weight slice {slice_rel}")
-        weight_records = {
-            key: replace(record, artifact=slice_rel) for key, record in records.items()
-        }
-        released_model = released_model.to(device).eval()
-        del released_state, released_shards
-        gc.collect()
-        torch.cuda.empty_cache()
-
-        released_forward_by_key: dict[tuple[int, str], FixtureSample] = {}
-        for seed in sorted(published_seeds):
-            rank_dir = output_dir / "raw" / "released_bf16" / "run1" / f"seed{seed}" / "rank_0000"
-            _require(rank_dir.is_dir(), f"missing released raw rank dir: {rank_dir}")
-            for sample in _build_forward_sample(
-                output_dir, "released_bf16", seed, rank_dir, inputs_by_seed[seed]
-            ):
-                released_forward_by_key[(seed, sample.branch)] = sample
-                all_forward_samples.append(sample)
-        for seed in sorted(published_seeds):
-            for branch in CFG_BRANCHES:
-                grad_rel = f"grads/released_bf16/seed{seed}/{branch}.pt"
-                all_gradient_samples.append(
-                    _build_gradient_sample_from_file(
-                        output_dir,
-                        "released_bf16",
-                        seed,
-                        branch,
-                        grad_rel,
-                        released_forward_by_key[(seed, branch)],
-                        grad_cache,
-                    )
-                )
-        released_drift: dict[str, Any] = {}
-        for seed in sorted(published_seeds):
-            existing_rank = (
-                output_dir / "raw" / "released_bf16" / "run1" / f"seed{seed}" / "rank_0000"
-            )
-            run2_dir = tmp_root / "drift_released_bf16" / f"seed{seed}" / "run2"
-            run2_rank = _run_forward_capture(released_model, inputs_by_seed[seed], run2_dir)
-            released_drift.update(
-                _drift_between_raw_dirs(
-                    existing_rank,
-                    run2_rank,
-                    inputs_by_seed[seed],
-                    prefix=f"seed{seed}",
-                )
-            )
-            shutil.rmtree(run2_dir, ignore_errors=True)
-        drift_by_precision["released_bf16"] = released_drift
-        del released_model
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-
-        released_limit_dirs[17] = (
-            output_dir / "raw" / "released_bf16" / "run1" / "seed17" / "rank_0000"
-        )
-        for branch in CFG_BRANCHES:
-            grad_path = output_dir / "grads" / "released_bf16" / "seed17" / f"{branch}.pt"
-            _require(grad_path.is_file(), f"missing released seed17 grad: {grad_path}")
-            released_grad_paths[(17, branch)] = grad_path
-        for seed in (18, 19):
-            copy_dir = Path(f"/root/magi2/tmp-seed{seed}-full/run1/rank_0000")
-            _require(copy_dir.is_dir(), f"missing released limit raw copy: {copy_dir}")
-            released_limit_dirs[seed] = copy_dir
-            for branch in CFG_BRANCHES:
-                grad_path = Path("/root/magi2/tmp-grads-released") / f"seed{seed}" / f"{branch}.pt"
-                _require(grad_path.is_file(), f"missing released limit grad copy: {grad_path}")
-                released_grad_paths[(seed, branch)] = grad_path
-        precisions_to_run = ("fp32",)
-
-    for precision in precisions_to_run:
+    for precision in PRECISIONS:
         model, state_dict, shards = _build_reduced_model(weights_root, config)
         model = model.to(device).eval()
         if precision == "fp32":
@@ -1701,6 +2060,7 @@ def run(args: argparse.Namespace) -> None:
                 grad_stats=grad_stats,
                 released_limit_dirs=released_limit_dirs,
                 released_grad_paths=released_grad_paths,
+                route_agreement=route_agreement,
             )
         all_forward_samples.extend(samples)
         all_gradient_samples.extend(grad_samples)
@@ -1714,21 +2074,24 @@ def run(args: argparse.Namespace) -> None:
         calibration_input_id(seed, branch) for seed in CALIBRATION_SEEDS for branch in CFG_BRANCHES
     )
     # Output gradients are shared constants across precisions -> zero difference.
-    output_grad_names = (
-        "pre_adapter.output_grad",
-        "post_adapter.output_grad",
-        "layers.0.output_grad",
-        "layers.1.output_grad",
-    )
+    output_grad_names = set(CONSTANT_OUTPUT_GRADIENT_TENSORS)
     forward_names = set(REQUIRED_FORWARD_TENSORS)
     for sample in all_forward_samples:
         forward_names.update(sample.tensors)
+    forward_names -= set(STRUCTURAL_FORWARD_TENSORS)
     grad_names = set(output_grad_names)
     for sample in all_gradient_samples:
         grad_names.update(sample.tensors)
-    limits = _limits_from_stats(forward_stats, calibration_inputs, extra_keys=sorted(forward_names))
+    grad_names -= output_grad_names
+    limits = _limits_from_stats(
+        forward_stats,
+        calibration_inputs,
+        expected_tensor_names=sorted(forward_names),
+    )
     gradient_limits = _limits_from_stats(
-        grad_stats, calibration_inputs, extra_keys=sorted(grad_names)
+        grad_stats,
+        calibration_inputs,
+        expected_tensor_names=sorted(grad_names),
     )
     manifest = OfficialFixtureManifest.create(
         architecture={
@@ -1741,33 +2104,7 @@ def run(args: argparse.Namespace) -> None:
             "params_dtype": str(config.arch_config.params_dtype),
         },
         runtime={
-            "device": torch.cuda.get_device_name(device) if torch.cuda.is_available() else "cpu",
-            "torch": torch.__version__,
-            "cuda": torch.version.cuda,
-            "cp_size": 1,
-            "ep_size": 1,
-            "topology": "CP1/EP1",
-            "env": {
-                key: os.environ.get(key)
-                for key in (
-                    "MAGI2_MHC_BACKEND",
-                    "MAGI2_ROUTER_BIAS_SOURCE",
-                    "MAGI2_DETERMINISTIC",
-                    "MAGI_ATTENTION_DETERMINISTIC_MODE",
-                )
-            },
-            "kernels": {
-                "released_attention": "official magi2_fa3_with_sink_cp (FA3)",
-                "released_moe": "official flash_mh_moe Triton kernel",
-                "released_mhc": "official Triton backend under no_grad; PyTorch under grad",
-                "fp32_reference": (
-                    "PyTorch SDPA attention with sinks, PyTorch MoE loop, " "PyTorch mHC/RMSNorm"
-                ),
-                "unsupported_deterministic": (
-                    "MAGI2_DETERMINISTIC applies to official FA3/Triton paths; "
-                    "the FP32 reference is pure PyTorch and not claimed bit-identical to BF16"
-                ),
-            },
+            **_collect_runtime(device),
             "published_seeds": sorted(published_seeds),
             "calibration_seeds": list(CALIBRATION_SEEDS),
             "held_out_seed": HELD_OUT_SEED,
@@ -1781,12 +2118,23 @@ def run(args: argparse.Namespace) -> None:
         gradient_limits=gradient_limits,
         weight_slices=weight_records,
         drift=drift_by_precision,
+        constant_output_gradients=CONSTANT_OUTPUT_GRADIENT_TENSORS,
+        route_agreement=route_agreement,
     )
     manifest_path = output_dir / "manifest.json"
     manifest_path.write_text(manifest.to_json())
     manifest.validate(artifact_root=output_dir, verify_artifacts=True)
+    limits_summary_path = output_dir / "limits.json"
+    limits_summary_path.write_text(
+        json.dumps(
+            _limits_summary(manifest, forward_stats, grad_stats),
+            sort_keys=True,
+            indent=2,
+        )
+    )
     shutil.rmtree(tmp_root, ignore_errors=True)
     print(f"manifest written and verified: {manifest_path}")
+    print(f"limits summary written: {limits_summary_path}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1804,7 +2152,6 @@ def build_parser() -> argparse.ArgumentParser:
         default=(*CALIBRATION_SEEDS, HELD_OUT_SEED),
     )
     parser.add_argument("--published-seeds", default="17,42")
-    parser.add_argument("--resume-released", action="store_true")
     parser.add_argument("--width", type=int, default=896)
     parser.add_argument("--height", type=int, default=512)
     parser.add_argument("--seconds", type=float, default=10.0)

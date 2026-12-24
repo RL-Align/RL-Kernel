@@ -15,18 +15,20 @@ import torch
 from rl_engine.models.magi2.official_fixtures import (
     CALIBRATION_SEEDS,
     CFG_BRANCHES,
+    CONSTANT_OUTPUT_GRADIENT_TENSORS,
     EXPECTED_WEIGHT_SLICE_KEYS,
     HELD_OUT_SEED,
     PRECISIONS,
     REQUIRED_FORWARD_TENSORS,
     REQUIRED_GRADIENT_TENSORS,
+    STRUCTURAL_FORWARD_TENSORS,
     FixtureRequest,
     FixtureSample,
     FixtureValidationError,
     OfficialFixtureManifest,
+    RouteAgreementRecord,
     TensorLimit,
     TensorRef,
-    WeightSliceRecord,
     build_reduced_arch_config,
     build_reduced_engine_config,
     build_weight_slice_records,
@@ -164,8 +166,16 @@ def _make_manifest_fixture(tmp_path: Path):
                     )
                 )
 
-    limits = compute_limits_from_samples(samples, artifact_root=root)
-    grad_limits = compute_limits_from_samples(gradient_samples, artifact_root=root)
+    limits = {
+        name: limit
+        for name, limit in compute_limits_from_samples(samples, artifact_root=root).items()
+        if name not in STRUCTURAL_FORWARD_TENSORS
+    }
+    grad_limits = {
+        name: limit
+        for name, limit in compute_limits_from_samples(gradient_samples, artifact_root=root).items()
+        if name not in CONSTANT_OUTPUT_GRADIENT_TENSORS
+    }
 
     weights = {key: torch.zeros(2, dtype=torch.float32) for key in EXPECTED_WEIGHT_SLICE_KEYS}
     weights["block.layers.2.mlp.moe_mlp.router.expert_bias"] = torch.ones(2)
@@ -184,7 +194,23 @@ def _make_manifest_fixture(tmp_path: Path):
     for precision in PRECISIONS:
         run_a = {"layers.0.input": torch.ones(2, 2)}
         run_b = {"layers.0.input": torch.ones(2, 2)}
-        drift[precision] = compute_drift(run_a, run_b)
+        drift_records = compute_drift(run_a, run_b)
+        grad_key = "grad/seed17/positive/layers.0.weight.grad"
+        grad_drift = compute_drift({grad_key: torch.ones(2, 2)}, {grad_key: torch.ones(2, 2)})[
+            grad_key
+        ]
+        drift_records[grad_key] = grad_drift
+        drift[precision] = drift_records
+    route_agreement = {
+        f"seed{seed}/{branch}": RouteAgreementRecord(
+            input_id=f"seed{seed}/{branch}",
+            exact_match_count=3,
+            total_count=4,
+            agreement_fraction=0.75,
+        )
+        for seed in CALIBRATION_SEEDS
+        for branch in CFG_BRANCHES
+    }
 
     architecture = build_reduced_arch_config(
         {
@@ -195,7 +221,18 @@ def _make_manifest_fixture(tmp_path: Path):
     )
     manifest = OfficialFixtureManifest.create(
         architecture=architecture,
-        runtime={"device": "CPU", "topology": "CP1/EP1"},
+        runtime={
+            "device": "CPU",
+            "torch": torch.__version__,
+            "cuda": torch.version.cuda,
+            "cp_size": 1,
+            "ep_size": 1,
+            "topology": "CP1/EP1",
+            "env": {},
+            "kernels": {"fp32_reference_attention": "CPU test"},
+            "versions": {"torch": torch.__version__},
+            "tf32": {"cuda_matmul_allow_tf32": False},
+        },
         requests=requests,
         samples=samples,
         gradient_samples=gradient_samples,
@@ -203,6 +240,7 @@ def _make_manifest_fixture(tmp_path: Path):
         gradient_limits=grad_limits,
         weight_slices=records,
         drift=drift,
+        route_agreement=route_agreement,
     )
     return root, manifest, samples, gradient_samples, records
 
@@ -550,17 +588,23 @@ def test_limits_from_stats_merges_measurements(tmp_path: Path):
         "seed19/negative",
     )
     forward = {
-        "t": {"inputs": set(inputs[:6]), "max_rel_l2": 0.02, "max_abs": 0.03},
+        "t": {"inputs": set(inputs), "max_rel_l2": 0.02, "max_abs": 0.03},
     }
-    limits = runner._limits_from_stats(forward, inputs, extra_keys=["t", "missing"])
+    limits = runner._limits_from_stats(forward, inputs, expected_tensor_names=["t"])
     assert limits["t"].rel_l2_limit == pytest.approx(0.04)
     assert limits["t"].max_abs_over_ref_rms_limit == pytest.approx(0.06)
-    assert limits["missing"].rel_l2_limit == 0.0
-    assert limits["missing"].valid is True
-    bad = {
-        "t": {"inputs": {"seed17/positive"}, "max_rel_l2": 0.6, "max_abs": 0.5},
+
+    with pytest.raises(runner.RunnerError):
+        runner._limits_from_stats(forward, inputs, expected_tensor_names=["t", "missing"])
+    partial = {
+        "t": {"inputs": {"seed17/positive"}, "max_rel_l2": 0.02, "max_abs": 0.03},
     }
-    invalid = runner._limits_from_stats(bad, inputs, extra_keys=[])
+    with pytest.raises(runner.RunnerError):
+        runner._limits_from_stats(partial, inputs, expected_tensor_names=["t"])
+    invalid_stats = {
+        "t": {"inputs": set(inputs), "max_rel_l2": 0.6, "max_abs": 0.5},
+    }
+    invalid = runner._limits_from_stats(invalid_stats, inputs, expected_tensor_names=["t"])
     assert invalid["t"].valid is False
     assert invalid["t"].reason is not None
 
@@ -582,6 +626,80 @@ def test_output_grad_cache_reuses_shared_artifact(tmp_path: Path):
     assert torch.isclose(torch.sqrt(torch.mean(g1 * g1)), torch.tensor(1.0), atol=1e-5)
     ref1.verify(tmp_path)
     ref2.verify(tmp_path)
+
+
+def test_manifest_requires_complete_evidence(tmp_path: Path):
+    root, manifest, samples, gradient_samples, _ = _make_manifest_fixture(tmp_path)
+
+    variants = [
+        replace(manifest, gradient_samples=()),
+        replace(manifest, gradient_limits={}),
+        replace(manifest, runtime={}),
+        replace(manifest, route_agreement={}),
+        replace(manifest, samples=tuple(s for s in samples if s.precision == "released_bf16")),
+        replace(manifest, samples=tuple(s for s in samples if s.seed != HELD_OUT_SEED)),
+    ]
+    for variant in variants:
+        resealed = replace(variant, manifest_digest=variant.compute_digest())
+        with pytest.raises(FixtureValidationError):
+            resealed.validate(artifact_root=root, verify_artifacts=False)
+
+    expert_ids = "layers.2.mlp.moe_mlp._route.expert_ids"
+    with pytest.raises(FixtureValidationError):
+        TensorLimit(
+            tensor_key=expert_ids,
+            calibration_inputs=tuple(
+                f"seed{seed}/{branch}" for seed in CALIBRATION_SEEDS for branch in CFG_BRANCHES
+            ),
+            rel_l2_limit=0.1,
+            max_abs_over_ref_rms_limit=0.1,
+            valid=True,
+        )
+
+
+def test_route_agreement_and_masked_weights():
+    import rl_engine.models.magi2.official_fixtures_runner as runner
+
+    released_ids = torch.tensor(
+        [[[0, 1], [2, 3], [0, 2]]],
+        dtype=torch.int64,
+    )
+    fp32_ids = torch.tensor(
+        [[[0, 1], [3, 2], [0, 2]]],
+        dtype=torch.int64,
+    )
+    mask = runner._route_match_mask(released_ids, fp32_ids)
+    assert mask.tolist() == [[True, False, True]]
+
+    weights_a = torch.tensor([[[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]])
+    weights_b = torch.tensor([[[1.0, 2.0], [30.0, 40.0], [5.0, 6.0]]])
+    selected_a = runner._route_selected_weights(weights_a, mask)
+    selected_b = runner._route_selected_weights(weights_b, mask)
+    assert selected_a.tolist() == [1.0, 2.0, 5.0, 6.0]
+    assert selected_b.tolist() == selected_a.tolist()
+
+
+def test_recorded_replay_inputs_widen_to_fp32(tmp_path: Path):
+    import rl_engine.models.magi2.official_fixtures_runner as runner
+
+    replay = runner._ReplayCapture()
+    replay.pre_args = (
+        torch.ones(4, 8, dtype=torch.bfloat16),
+        torch.arange(4, dtype=torch.int64),
+    )
+    replay.post_args = (torch.ones(4, 8, dtype=torch.bfloat16),)
+    replay.layer_args = {
+        0: (torch.ones(4, 8, dtype=torch.bfloat16), torch.ones(4, 2), None, None, None),
+        1: (torch.ones(4, 8, dtype=torch.bfloat16), torch.ones(4, 2), None, None, None),
+    }
+    path = tmp_path / "released_inputs.pt"
+    runner._save_recorded_replay_inputs(replay, path)
+    loaded = runner._load_recorded_replay_inputs(path)
+    assert loaded.pre_args[0].dtype == torch.float32
+    assert loaded.pre_args[1].dtype == torch.int64
+    assert loaded.post_args[0].dtype == torch.float32
+    assert loaded.layer_args[0][0].dtype == torch.float32
+    assert loaded.layer_args[1][1].dtype == torch.float32
 
 
 def test_held_out_seed_cannot_contribute_to_limits(tmp_path: Path):
