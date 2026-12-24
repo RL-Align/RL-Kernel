@@ -30,10 +30,11 @@ def validate_frame_timesteps(timesteps: torch.Tensor) -> tuple[int, int]:
         )
     if timesteps.dtype != torch.float32:
         raise TypeError(f"timesteps must be float32, got {timesteps.dtype}")
-    if not bool(torch.isfinite(timesteps).all().item()):
+    all_finite, min_t, max_t = torch.stack(
+        [torch.isfinite(timesteps).all().to(torch.float32), timesteps.min(), timesteps.max()]
+    ).tolist()
+    if not all_finite:
         raise ValueError("timesteps must be finite")
-    min_t = float(timesteps.min().item())
-    max_t = float(timesteps.max().item())
     if min_t < WAN_TIMESTEP_MIN or max_t > WAN_TIMESTEP_MAX:
         raise ValueError(
             f"timesteps must lie in [{WAN_TIMESTEP_MIN}, {WAN_TIMESTEP_MAX}], "

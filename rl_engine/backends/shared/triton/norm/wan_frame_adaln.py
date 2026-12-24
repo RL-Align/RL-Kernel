@@ -307,6 +307,107 @@ if HAS_TRITON:
             tl.store(PART_SH + row * H + col, dy, h_mask)
             tl.store(PART_SC + row * H + col, dy * norm, h_mask)
 
+    @triton.jit
+    def _frame_ieee_linear_kernel(
+        A,
+        W,
+        BIAS,
+        OUT,
+        M,
+        N,
+        K,
+        stride_am,
+        stride_ak,
+        stride_wn,
+        stride_wk,
+        stride_om,
+        stride_on,
+        HAS_BIAS: tl.constexpr,
+        APPLY_SILU_IN: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        om = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
+        on = (pid_n * BLOCK_N + tl.arange(0, BLOCK_N)).to(tl.int64)
+        m_mask = om < M
+        n_mask = on < N
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for k0 in range(0, K, BLOCK_K):
+            ok = (k0 + tl.arange(0, BLOCK_K)).to(tl.int64)
+            k_mask = ok < K
+            a = tl.load(
+                A + om[:, None] * stride_am + ok[None, :] * stride_ak,
+                mask=m_mask[:, None] & k_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            if APPLY_SILU_IN:
+                a = a * tl.sigmoid(a)
+            w = tl.load(
+                W + on[None, :] * stride_wn + ok[:, None] * stride_wk,
+                mask=k_mask[:, None] & n_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            acc = tl.dot(a, w, acc=acc, input_precision="ieee", out_dtype=tl.float32)
+        if HAS_BIAS:
+            acc = acc + tl.load(BIAS + on, mask=n_mask, other=0.0).to(tl.float32)[None, :]
+        tl.store(
+            OUT + om[:, None] * stride_om + on[None, :] * stride_on,
+            acc.to(OUT.dtype.element_ty),
+            mask=m_mask[:, None] & n_mask[None, :],
+        )
+
+
+def frame_ieee_linear(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    *,
+    apply_silu_in: bool = False,
+    out_dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """Single-launch row-independent IEEE FP32 linear for ``(B*F, K)`` frames."""
+    orig_shape = x.shape[:-1]
+    x_2d = x.reshape(-1, x.shape[-1]).contiguous()
+    w_c = weight.contiguous()
+    b_c = bias.contiguous() if bias is not None else x_2d
+    m, k = x_2d.shape
+    n = w_c.shape[0]
+    out = torch.empty((m, n), device=x.device, dtype=out_dtype)
+    if m == 0 or n == 0:
+        return out.view(*orig_shape, n)
+    if n <= 2048 and k >= 512:
+        block_m, block_n, block_k, num_warps, num_stages = 16, 32, 64, 2, 3
+    else:
+        block_m, block_n, block_k, num_warps, num_stages = 16, 128, 32, 4, 2
+    with torch.cuda.device(x.device):
+        _frame_ieee_linear_kernel[(triton.cdiv(m, block_m), triton.cdiv(n, block_n))](
+            x_2d,
+            w_c,
+            b_c,
+            out,
+            m,
+            n,
+            k,
+            x_2d.stride(0),
+            x_2d.stride(1),
+            w_c.stride(0),
+            w_c.stride(1),
+            out.stride(0),
+            out.stride(1),
+            HAS_BIAS=bias is not None,
+            APPLY_SILU_IN=apply_silu_in,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            BLOCK_K=block_k,
+            num_warps=num_warps,
+            num_stages=num_stages,
+            enable_fp_fusion=False,
+        )
+    return out.view(*orig_shape, n)
+
 
 def _num_warps_for(block: int) -> int:
     if block <= 2048:

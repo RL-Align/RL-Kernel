@@ -14,17 +14,20 @@ Contract ``wan-frame-timestep-modulation-v1``:
 
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn.functional as F
 
 from rl_engine.backends.shared.triton.norm import wan_frame_adaln as wfa_triton
 from rl_engine.ops.autograd.backward_runtime import record_backward
 from rl_engine.reference.norm.wan_frame_adaln import (
+    WAN_FREQ_DIM,
+    WAN_MAX_PERIOD,
     validate_frame_adaln,
     validate_frame_final_adaln,
     validate_frame_gated_residual,
     validate_frame_timesteps,
-    wan_frame_sinusoid_fp32,
 )
 
 CONTRACT = "wan-frame-timestep-modulation-v1"
@@ -39,21 +42,42 @@ def _ascending_sum_fp32(t: torch.Tensor, dim: int) -> torch.Tensor:
 
 
 def _det_frame_linear_fp32(
-    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    *,
+    apply_silu_in: bool = False,
 ) -> torch.Tensor:
-    """Row-independent no-TF32 linear so ``F=1`` vs ``F=3`` produces identical bits."""
+    """Single-launch deterministic IEEE FP32 linear (``F=1`` vs ``F=3`` bitwise identical)."""
+    if x.is_cuda:
+        return wfa_triton.frame_ieee_linear(
+            x, weight, bias, apply_silu_in=apply_silu_in, out_dtype=torch.float32
+        )
     prev = torch.backends.cuda.matmul.allow_tf32
     torch.backends.cuda.matmul.allow_tf32 = False
     try:
-        # Process each (batch, frame) row independently in FP32 with TF32 disabled.
-        orig_shape = x.shape[:-1]
-        rows = x.float().reshape(-1, x.shape[-1])
-        wf = weight.float()
-        bf = bias.float()
-        outs = [F.linear(rows[i : i + 1], wf, bf) for i in range(rows.shape[0])]
-        return torch.cat(outs, dim=0).view(*orig_shape, wf.shape[0])
+        inp = F.silu(x.float()) if apply_silu_in else x.float()
+        return F.linear(inp, weight.float(), bias.float())
     finally:
         torch.backends.cuda.matmul.allow_tf32 = prev
+
+
+def _sinusoid_fp32_unchecked(
+    timesteps: torch.Tensor,
+    *,
+    freq_dim: int = WAN_FREQ_DIM,
+    max_period: float = WAN_MAX_PERIOD,
+) -> torch.Tensor:
+    """Same FP32 sinusoidal embedding as ``wan_frame_sinusoid_fp32`` without re-validating."""
+    half = freq_dim // 2
+    exponent = (
+        -math.log(max_period)
+        * torch.arange(0, half, dtype=torch.float32, device=timesteps.device)
+        / float(half)
+    )
+    freqs = torch.exp(exponent)
+    args = timesteps.unsqueeze(-1) * freqs
+    return torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
 
 
 def wan_frame_timestep_condition(
@@ -72,10 +96,10 @@ def wan_frame_timestep_condition(
     resolved_out = w1.dtype if out_dtype is None else out_dtype
     if resolved_out not in (torch.bfloat16, torch.float32):
         raise TypeError(f"out_dtype must be bfloat16 or float32, got {resolved_out}")
-    sinus = wan_frame_sinusoid_fp32(timesteps)
-    h1 = F.silu(_det_frame_linear_fp32(sinus.to(w1.dtype), w1, b1))
-    temb_f32 = _det_frame_linear_fp32(h1, w2, b2)
-    tp_f32 = _det_frame_linear_fp32(F.silu(temb_f32), tp_w, tp_b)
+    sinus = _sinusoid_fp32_unchecked(timesteps)
+    h1 = _det_frame_linear_fp32(sinus.to(w1.dtype), w1, b1)
+    temb_f32 = _det_frame_linear_fp32(h1, w2, b2, apply_silu_in=True)
+    tp_f32 = _det_frame_linear_fp32(temb_f32, tp_w, tp_b, apply_silu_in=True)
     return temb_f32.to(resolved_out), tp_f32.view(b, f, 6, temb_f32.shape[-1]).to(resolved_out)
 
 
