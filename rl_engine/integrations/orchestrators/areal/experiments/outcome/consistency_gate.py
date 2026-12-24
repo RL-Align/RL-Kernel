@@ -27,7 +27,7 @@ Gate (``expect="strict"``), all must hold:
   differences, and a zero maximum same-version |delta logp|;
 - RL-Kernel readback evidence from both sides, and no fallback in it. The strict launcher arm
   sets ``RL_KERNEL_READBACK_DIR`` (``launch/readback``) and the CUDA RoPE route for every
-  worker. Each training and rollout integration writes ``<framework>-<target>-<pid>.json`` at
+  worker. Each training and rollout integration writes ``<framework>-<target>-<uuid>-<pid>.json`` at
   process exit (hooks, call counts, fallbacks), and the shared RoPE writes
   ``cuda-rope-<role>-<pid>.json`` at its first call. A complete strict run therefore has, for
   each side (``training``, ``rollout``), at least one framework readback and a RoPE marker.
