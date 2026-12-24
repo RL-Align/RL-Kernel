@@ -16,8 +16,9 @@ Everything is evaluated on the CPU, so a record does not depend on the producing
 ``rlk.muse.forward_evidence.v1`` (:func:`forward_evidence`) is what each strict forward reports,
 trainer and rollout alike; :func:`check_forward_evidence` is the readback verdict over a step's
 records: both sides present, every forward fallback free over the expected number of layers,
-one kernel-id set and one variant across all records, and per weight version one adapter
-digest on both sides.
+and one kernel-id set, one variant, one base digest and one ``(weight_version, adapter_sha256)``
+pair across all records (``None``, not reported or no adapters, is a value of its own), so a
+skipped or stale adapter sync fails.
 """
 
 from __future__ import annotations
@@ -93,7 +94,10 @@ class LogprobGate:
         )
 
 
-def _flat(name: str, value: Tensor | Sequence[Tensor], dtypes: tuple[torch.dtype, ...]) -> Tensor:
+def _flat(
+    name: str, value: Tensor | Sequence[Tensor], dtypes: tuple[torch.dtype, ...]
+) -> tuple[Tensor, list[int] | None]:
+    """The flattened values and, for a sequence, each sample's length."""
     parts = [value] if isinstance(value, Tensor) else value
     if not isinstance(parts, (list, tuple)):
         raise TypeError(f"{name} must be a tensor or a sequence of tensors")
@@ -102,7 +106,13 @@ def _flat(name: str, value: Tensor | Sequence[Tensor], dtypes: tuple[torch.dtype
         if not isinstance(part, Tensor) or part.dtype not in dtypes:
             raise ValueError(f"{name} must hold {', '.join(map(str, dtypes))} tensors")
         flat.append(part.detach().reshape(-1).cpu())
-    return torch.cat(flat) if flat else torch.empty(0, dtype=dtypes[0])
+    lens = None if isinstance(value, Tensor) else [p.numel() for p in flat]
+    return (torch.cat(flat) if flat else torch.empty(0, dtype=dtypes[0])), lens
+
+
+def _check_lens(name: str, lens: list[int] | None, want: list[int] | None) -> None:
+    if lens is not None and want is not None and lens != want:
+        raise ValueError(f"{name} per-sample lengths {lens} differ from {want}")
 
 
 def _bits(value: Tensor) -> str:
@@ -117,19 +127,24 @@ def compare_logprobs(
     """Gate FP32 trainer against rollout log-probabilities, token by token.
 
     Each argument is a tensor or a sequence of per-sample tensors (flattened and concatenated
-    in order); ``mask`` selects the compared tokens (``0`` or ``1``, e.g. a loss mask; default
-    all). ``first_difference.token_index`` counts in the flattened, unmasked order.
+    in order; two sequences must agree sample by sample); ``mask`` selects the compared tokens
+    (``0`` or ``1``, e.g. a loss mask; default all). ``first_difference.token_index`` counts in
+    the flattened, unmasked order.
     """
-    t = _flat("train", train, (torch.float32,))
-    r = _flat("rollout", rollout, (torch.float32,))
+    t, t_lens = _flat("train", train, (torch.float32,))
+    r, r_lens = _flat("rollout", rollout, (torch.float32,))
     if t.shape != r.shape:
         raise ValueError(f"train has {t.numel()} tokens, rollout {r.numel()}")
+    _check_lens("rollout", r_lens, t_lens)
     if mask is None:
         keep = torch.ones(t.numel(), dtype=torch.bool)
     else:
-        m = _flat("mask", mask, (torch.bool, torch.uint8, torch.int32, torch.int64, torch.float32))
+        m, m_lens = _flat(
+            "mask", mask, (torch.bool, torch.uint8, torch.int32, torch.int64, torch.float32)
+        )
         if m.shape != t.shape:
             raise ValueError(f"mask has {m.numel()} entries for {t.numel()} tokens")
+        _check_lens("mask", m_lens, t_lens or r_lens)
         if not ((m == 0) | (m == 1)).all():
             raise ValueError("mask entries must be 0 or 1")
         keep = m != 0
@@ -254,7 +269,12 @@ def forward_evidence(
 def check_forward_evidence(
     records: Iterable[Mapping[str, Any]], *, expected_layers: int
 ) -> dict[str, Any]:
-    """Readback verdict over one step's forward-evidence records (both sides)."""
+    """Readback verdict over one step's forward-evidence records (both sides).
+
+    Every record of the step must carry the same ``(weight_version, adapter_sha256)``: a
+    trainer at a newer version than the rollout (a skipped sync), or adapters on one side only
+    (``None`` against a digest), fails. ``adapter`` is that pair when it is unique.
+    """
     _count("expected_layers", expected_layers, 1)
     problems: list[str] = []
     valid = []
@@ -278,17 +298,24 @@ def check_forward_evidence(
     variants = sorted({r["variant"] for r in valid})
     if len(variants) > 1:
         problems.append(f"variants differ across forwards: {variants}")
-    digests: dict[Any, set[Any]] = {}
-    for r in valid:
-        digests.setdefault(r["weight_version"], set()).add(r["adapter_sha256"])
-    for version, seen in sorted(digests.items(), key=lambda item: str(item[0])):
-        if len(seen) > 1:
-            seen_ = sorted(map(str, seen))
-            problems.append(f"weight version {version}: adapter digests differ {seen_}")
+    bases = sorted({r["base_sha256"] for r in valid}, key=str)
+    if len(bases) > 1:
+        problems.append(f"base weight digests differ across forwards: {bases}")
+    per_side = {
+        side: {(r["weight_version"], r["adapter_sha256"]) for r in valid if r["side"] == side}
+        for side in FORWARD_SIDES
+    }
+    pairs = set().union(*per_side.values())
+    if len(pairs) > 1:
+        shown = {side: sorted(seen, key=str) for side, seen in per_side.items()}
+        problems.append(
+            f"adapters differ across forwards (weight_version, adapter_sha256): {shown}"
+        )
+    pair = next(iter(pairs)) if len(pairs) == 1 else None
     return dict(
         status="FAIL" if problems else "PASS",
         records=len(valid),
         problems=problems,
         kernel_ids=list(kernels[0]) if len(kernels) == 1 else None,
-        adapter_sha256={str(v): next(iter(s)) for v, s in digests.items() if len(s) == 1},
+        adapter=None if pair is None else dict(weight_version=pair[0], adapter_sha256=pair[1]),
     )

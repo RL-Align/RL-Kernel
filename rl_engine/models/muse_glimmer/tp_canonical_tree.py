@@ -182,16 +182,6 @@ def lora_projection(host: ProjectionSpec, rank: int) -> ProjectionSpec:
     return spec
 
 
-def muse_lora_a_projection(name: str, rank: int) -> ProjectionSpec:
-    """``lora_A`` of a frozen row-parallel host: ``self_attn.o_proj`` (K = 4,096, shards of
-    512) or ``mlp.down_proj`` (K = 19,968, shards of 2,496)."""
-
-    host = muse_projection(name)
-    if host.kind != ROW_PARALLEL:
-        raise CanonicalTreeError(f"{name} is column-parallel; its lora_A is replicated")
-    return lora_projection(host, rank)
-
-
 # --------------------------------------------------------------------------------------------
 # Topology and collective checks
 # --------------------------------------------------------------------------------------------
@@ -707,7 +697,6 @@ __all__ = [
     "fixed_leaf_tree_linear",
     "leaves_per_rank",
     "lora_projection",
-    "muse_lora_a_projection",
     "muse_projection",
     "owned_leaves",
     "reference_tree_linear",

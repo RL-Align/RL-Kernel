@@ -14,7 +14,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from rl_engine.integrations.common.logprob_gate import compare_logprobs
+from rl_engine.integrations.common.logprob_gate import check_forward_evidence, compare_logprobs
 from rl_engine.integrations.common.weight_sync_identity import (
     WeightSyncPolicy,
     WeightUpdateRejectedError,
@@ -42,10 +42,7 @@ from rl_engine.models.muse_glimmer.model import (
     decoder_layer,
 )
 from rl_engine.models.muse_glimmer.paged import MuseStepLayout
-from rl_engine.models.muse_glimmer.tp_canonical_tree import (
-    CanonicalTreeError,
-    muse_lora_a_projection,
-)
+from rl_engine.models.muse_glimmer.tp_canonical_tree import lora_projection, muse_projection
 from rl_engine.models.muse_glimmer.weight_sync import muse_glimmer_shard_specs
 from rl_engine.models.muse_glimmer.workload import (
     CANONICAL_TP,
@@ -162,6 +159,12 @@ def test_config_refusals(kwargs, match):
         (dict(use_rslora=True), "use_rslora"),
         (dict(rank_pattern={"q_proj": 64}), "rank_pattern"),
         (dict(bias="all"), "bias"),
+        (dict(exclude_modules=["model.language_model.layers.0.mlp.up_proj"]), "exclude_modules"),
+        (dict(target_parameters=["experts.gate_up_proj"]), "target_parameters"),
+        (dict(lora_bias=True), "lora_bias"),
+        (dict(init_lora_weights="pissa"), "init_lora_weights"),
+        (dict(init_lora_weights=False), "init_lora_weights"),
+        (dict(trainable_token_indices=[200018]), "trainable_token_indices"),
         (dict(peft_type="IA3"), "not LoRA"),
         (dict(rlkernel_profile="dsv4-lora-v1"), "profile"),
     ],
@@ -176,7 +179,7 @@ def test_specs_put_row_hosts_lora_a_on_the_canonical_tree(variant):
     text = load_manifest(variant=variant).text_config
     specs = muse_lora_specs(MuseConfig.from_text_config(text, variant), CFG)
     for name, k, width in (("self_attn.o_proj", 4096, 512), ("mlp.down_proj", 19968, 2496)):
-        tree = muse_lora_a_projection(name, 32)
+        tree = lora_projection(muse_projection(name), 32)  # the frozen host's canonical shards
         assert specs[name].tree == tree and specs[name].kind == "row"
         assert (tree.name, tree.in_features, tree.out_features) == (f"{name}.lora_A", k, 32)
         assert tree.canonical_width == width and width * CANONICAL_TP == k
@@ -186,10 +189,6 @@ def test_specs_put_row_hosts_lora_a_on_the_canonical_tree(variant):
     assert specs["self_attn.k_proj"].kind == "kv"
     assert specs["self_attn.k_proj"].tree.out_features == 256
     assert specs["self_attn.v_proj"].local_b_shape(8) == (128, 32)  # one whole head per rank
-    with pytest.raises(CanonicalTreeError, match="column-parallel"):
-        muse_lora_a_projection("self_attn.q_proj", 32)
-    with pytest.raises(CanonicalTreeError, match="fused"):
-        muse_lora_a_projection("self_attn.qkv_proj", 32)
 
 
 # ---------------------------------------------------------------------- op-level arithmetic
@@ -481,6 +480,55 @@ def test_skip_adapter_sync_negative_control(model4, monkeypatch):
         assert compare_logprobs(train_v1, rollout).passed
         gate = compare_logprobs(train_v2, rollout)
         assert gate.mismatches > 0 and gate.k3_sum > 0 and not gate.passed
+    finally:
+        model4.lora = None
+
+
+def test_forward_evidence_names_the_adapters_the_forward_ran(model4, monkeypatch):
+    """Trainer records name the digest of the trainer's export, rollout records the installed
+    adapters; a skipped sync, or adapters on one side only, fails the readback."""
+    lora_id = f"muse_glimmer.lora.{lora_mod.PROFILE}"
+    layers = len(model4.weights.layers)
+    kw = dict(engine="toy", rows=8)
+    masters = _wrap(model4, _masters(_adapters(model4, seed=18)))
+    digest = adapter_sha256(export_adapters(masters))
+
+    def trainer(lora, **fields):
+        return model4.forward_evidence(side="trainer", mode="score", lora=lora, **kw, **fields)
+
+    def rollout(**fields):
+        return model4.forward_evidence(side="rollout", mode="decode", **kw, **fields)
+
+    with pytest.raises(ValueError, match="needs their adapter_sha256"):
+        trainer(masters)
+    t1 = trainer(masters, adapter_sha256=digest, weight_version=1)
+    assert lora_id in t1["kernel_ids"]
+    with pytest.raises(ValueError, match="no adapters"):
+        rollout(adapter_sha256=digest)  # nothing is installed
+    plain = rollout()
+    assert plain["adapter_sha256"] is None and lora_id not in plain["kernel_ids"]
+    assert check_forward_evidence([t1, plain], expected_layers=layers)["status"] == "FAIL"
+    install_adapters(model4, export_adapters(masters), CFG, weight_version=1)
+    try:
+        r1 = rollout()
+        verdict = check_forward_evidence([t1, r1], expected_layers=layers)
+        assert verdict["status"] == "PASS", verdict["problems"]
+        assert verdict["adapter"] == dict(weight_version=1, adapter_sha256=digest)
+        with pytest.raises(ValueError, match="the adapters carry"):
+            rollout(weight_version=2)
+        # The trainer moves to version 2; the rollout skips the sync and keeps version 1.
+        v2 = export_adapters(_wrap(model4, _adapters(model4, seed=19)))
+        t2 = trainer(_wrap(model4, v2), adapter_sha256=adapter_sha256(v2), weight_version=2)
+        monkeypatch.setenv(SKIP_ADAPTER_SYNC_ENV, "1")
+        install_adapters(model4, v2, CFG, weight_version=2)
+        stale = rollout()
+        assert (stale["weight_version"], stale["adapter_sha256"]) == (1, digest)
+        assert check_forward_evidence([t2, stale], expected_layers=layers)["status"] == "FAIL"
+        # The reference policy runs no adapters: no digest and no LoRA kernel.
+        with model4.disable_adapter():
+            ref = trainer(masters)
+            assert rollout()["adapter_sha256"] is None
+        assert ref["adapter_sha256"] is None and ref["kernel_ids"] == sorted(model4.kernel_ids)
     finally:
         model4.lora = None
 

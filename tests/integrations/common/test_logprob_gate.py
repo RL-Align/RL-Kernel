@@ -93,6 +93,12 @@ def test_mask_and_per_sample_sequences():
         compare_logprobs(a, a, torch.ones(9))
     with pytest.raises(ValueError, match="tokens"):
         compare_logprobs(a, b)
+    # Equal totals do not align samples of different lengths.
+    with pytest.raises(ValueError, match=r"rollout per-sample lengths \[7, 10\]"):
+        compare_logprobs([a, b], [rb, ra])
+    with pytest.raises(ValueError, match="mask per-sample lengths"):
+        compare_logprobs([a, b], [ra, rb], [mask[1], mask[0]])
+    assert compare_logprobs(torch.cat([a, b]), [a, b], mask).passed  # one side flat
     with pytest.raises(ValueError, match="float32"):
         compare_logprobs(a.double(), a.double())
     assert not compare_logprobs(a, a, torch.zeros(10)).passed  # nothing compared
@@ -119,7 +125,7 @@ def _record(**changes):
         mode="train",
         variant="1.0",
         rows=128,
-        layers=48,
+        layers=52,
         kernel_ids=["b", "a"],
         fallback_free=True,
         adapter_sha256="a" * 64,
@@ -158,26 +164,44 @@ def test_forward_evidence_schema():
 def test_check_forward_evidence():
     trainer = _record()
     rollout = _record(side="rollout", engine="sglang", mode="decode", rows=4)
-    verdict = check_forward_evidence([trainer, rollout], expected_layers=48)
+    verdict = check_forward_evidence([trainer, rollout], expected_layers=52)
     assert verdict["status"] == "PASS" and verdict["problems"] == []
-    assert verdict["kernel_ids"] == ["a", "b"] and verdict["adapter_sha256"] == {"3": "a" * 64}
+    assert verdict["kernel_ids"] == ["a", "b"]
+    assert verdict["adapter"] == dict(weight_version=3, adapter_sha256="a" * 64)
+    base = dict(adapter_sha256=None, weight_version=None)
+    plain = check_forward_evidence(
+        [_record(**base), _record(side="rollout", **base)], expected_layers=52
+    )
+    assert plain["status"] == "PASS" and plain["adapter"] == base  # no adapters on either side
+    stale = _record(side="rollout", weight_version=2, adapter_sha256="d" * 64)
     cases = (
         ([trainer], "no rollout"),
         ([trainer, _record(side="rollout", fallback_free=False)], "fell back"),
-        ([trainer, _record(side="rollout", layers=47)], "47 of 48"),
+        ([trainer, _record(side="rollout", layers=51)], "51 of 52"),
         ([trainer, _record(side="rollout", kernel_ids=["a"])], "kernel ids differ"),
         ([trainer, _record(side="rollout", variant="1.5")], "variants differ"),
-        ([trainer, _record(side="rollout", adapter_sha256="b" * 64)], "adapter digests differ"),
         ([trainer, {**rollout, "rows": 0}], "record 1"),
+        ([trainer, _record(side="rollout", base_sha256="e" * 64)], "base weight digests differ"),
+        # One version, another digest.
+        ([trainer, _record(side="rollout", adapter_sha256="b" * 64)], "adapters differ"),
+        # A skipped sync: the trainer is at version 3 and the rollout still at version 2.
+        ([trainer, stale], "adapters differ"),
+        # No digest on the trainer against a rollout at version 2.
+        ([_record(**base), stale], "adapters differ"),
+        # Adapters on the trainer, none installed on the rollout (sync skipped from the start).
+        ([trainer, _record(side="rollout", **base)], "adapters differ"),
+        # A digest without a version, or a version without a digest, is another pair.
+        ([trainer, _record(side="rollout", weight_version=None)], "adapters differ"),
+        ([trainer, _record(side="rollout", adapter_sha256=None)], "adapters differ"),
+        # Both sides report both versions: the step still mixes two adapters.
+        ([trainer, rollout, stale, _record(weight_version=2, adapter_sha256="d" * 64)], "differ"),
     )
     for records, match in cases:
-        verdict = check_forward_evidence(records, expected_layers=48)
+        verdict = check_forward_evidence(records, expected_layers=52)
         assert verdict["status"] == "FAIL", match
         assert any(match in p for p in verdict["problems"]), (match, verdict["problems"])
-    # Another weight version may carry another adapter digest.
-    later = [
-        _record(weight_version=4, adapter_sha256="c" * 64, side=s) for s in ("trainer", "rollout")
-    ]
-    assert (
-        check_forward_evidence([trainer, rollout, *later], expected_layers=48)["status"] == "PASS"
+    verdict = check_forward_evidence([trainer, stale], expected_layers=52)
+    assert verdict["adapter"] is None
+    assert f"'trainer': [(3, '{'a' * 64}')], 'rollout': [(2, '{'d' * 64}')]" in "".join(
+        verdict["problems"]
     )

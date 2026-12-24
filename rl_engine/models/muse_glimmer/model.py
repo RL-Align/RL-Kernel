@@ -842,27 +842,44 @@ class MuseModel:
 
     @property
     def kernel_ids(self) -> tuple[str, ...]:
-        """The strict kernel set a forward-evidence record names (the same on both sides)."""
-        head = "softcap_linear_logp" if self.weights.tp.world == 1 else "vocab_parallel_logp"
+        """The strict base kernel set a forward-evidence record names, the same at every TP size
+        (the vocabulary-parallel head is TP1's selected log-probability bit for bit)."""
         return (
             f"muse_glimmer.l1[{self.kernels.backend}]",
-            f"muse_glimmer.head.{head}[{self.head.backend}]",
-            f"muse_glimmer.lora.{LORA_PROFILE}",
+            f"muse_glimmer.head.selected_logprob[{self.head.backend}]",
         )
 
     def forward_evidence(
-        self, *, side: str, engine: str, mode: str, rows: int, **fields: Any
+        self, *, side: str, engine: str, mode: str, rows: int, lora: Any = _INSTALLED, **fields: Any
     ) -> dict[str, Any]:
-        """An ``rlk.muse.forward_evidence.v1`` record of one forward of this model. It is fallback
-        free by construction (every operator runs on the explicit backend or raises); the
-        installed adapters' digest and weight version are the defaults (``None`` once
-        disabled)."""
+        """An ``rlk.muse.forward_evidence.v1`` record of one forward of this model, given the
+        ``lora`` that forward ran with (resolved as the forwards resolve it: the installed
+        adapters by default, none inside :meth:`disable_adapter`). It is fallback free by
+        construction (every operator runs on the explicit backend or raises).
+
+        The adapter fields describe those adapters: installed ones carry their digest and weight
+        version, and an explicit value that disagrees raises. A trainer's wrapped parameters
+        carry none, so it passes ``adapter_sha256`` (that of ``export_adapters`` at the values
+        the forward used) and ``weight_version``; adapters without a digest, or a digest without
+        adapters, raise ``ValueError``.
+        """
         from rl_engine.integrations.common.logprob_gate import forward_evidence
 
-        active = self._lora(_INSTALLED)
-        if isinstance(active, MuseLora):
-            fields.setdefault("adapter_sha256", active.sha256)
-            fields.setdefault("weight_version", active.weight_version)
+        used = self._lora(lora)
+        ran = used is not None and any(layer is not None for layer in used)
+        kernel_ids = self.kernel_ids
+        if ran:
+            kernel_ids += (f"muse_glimmer.lora.{LORA_PROFILE}",)
+            for key, own in (
+                ("adapter_sha256", getattr(used, "sha256", None)),
+                ("weight_version", getattr(used, "weight_version", None)),
+            ):
+                if own is not None and fields.setdefault(key, own) != own:
+                    raise ValueError(f"{key}={fields[key]!r}, but the adapters carry {own!r}")
+            if fields.get("adapter_sha256") is None:
+                raise ValueError("a forward with adapters needs their adapter_sha256")
+        elif fields.get("adapter_sha256") is not None:
+            raise ValueError("this forward ran no adapters, so it has no adapter_sha256")
         return forward_evidence(
             side=side,
             engine=engine,
@@ -870,7 +887,7 @@ class MuseModel:
             variant=self.config.variant.name,
             rows=rows,
             layers=len(self.weights.layers),
-            kernel_ids=self.kernel_ids,
+            kernel_ids=kernel_ids,
             fallback_free=True,
             tp_rank=self.weights.tp.rank,
             tp_world=self.weights.tp.world,

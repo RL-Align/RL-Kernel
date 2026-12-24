@@ -238,6 +238,14 @@ class MuseLoraConfig:
             "alpha_pattern": bool(peft.get("alpha_pattern")),
             "modules_to_save": bool(peft.get("modules_to_save")),
             "layers_to_transform": peft.get("layers_to_transform") is not None,
+            "exclude_modules": bool(peft.get("exclude_modules")),
+            "target_parameters": bool(peft.get("target_parameters")),
+            "lora_bias": bool(peft.get("lora_bias")),
+            # pissa / olora / loftq / eva / corda rewrite the base weights.
+            "init_lora_weights": peft.get("init_lora_weights", True) is not True,
+            "trainable_token_indices": bool(peft.get("trainable_token_indices")),
+            "layer_replication": bool(peft.get("layer_replication")),
+            "alora_invocation_tokens": bool(peft.get("alora_invocation_tokens")),
         }
         bad = sorted(k for k, v in refused.items() if v)
         if bad:
@@ -419,7 +427,8 @@ class MuseLora:
     """A model's adapters on one TP rank, the per-layer ``lora`` input of the forwards.
 
     ``sha256`` and ``weight_version`` identify the logical BF16 adapters it was installed from
-    (rollout); a trainer's wrapped parameters leave them ``None``.
+    (rollout); a trainer's wrapped parameters leave them ``None`` (their values change with every
+    optimizer step), so its forward evidence names the digest explicitly.
     """
 
     config: MuseLoraConfig
@@ -593,7 +602,9 @@ def install_adapters(
 
     All or nothing: the installed adapters change only after every tensor is checked and
     copied. With ``RL_KERNEL_MUSE_SKIP_ADAPTER_SYNC=1`` (negative control) the adapters are
-    received and checked, and the previous ones (or none) stay installed. Returns the record:
+    received and checked, and the previous ones (or none) stay installed; adapters start at
+    ``B == 0``, the base bits, so the control shows mismatches only once an optimizer step has
+    moved them (from the second step on). Returns the record:
     the digest of the received BF16 bytes, whether they were installed, and the digest of the
     adapters now active.
     """
