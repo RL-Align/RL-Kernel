@@ -784,6 +784,10 @@ def test_probe_records_routes_and_repeats(tmp_path):
     assert digests[0] == digests[1] == strict_probe.repeat_digest(traces[0])
     assert traces[0].manifest.run_id != traces[1].manifest.run_id
     assert not any(record.nonfinite_count for record in traces[0].captures)
+    shapes = {record.name: record.shape for record in traces[0].captures}
+    for name, shape in (("video", (1, 6144, 4096)), ("audio", (1, 126, 2048))):
+        assert shapes[f"{name}_rms_norm.output"] == shapes[f"{name}_rms_norm.gradient0"] == shape
+        assert shapes[f"{name}_rms_norm.gradient1"] == shape[-1:]
 
 
 @needs_approved_gpu

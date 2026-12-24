@@ -8,9 +8,10 @@ gradients, in the WS1 tier that ``attention.py`` names. References are scaled to
 ``LTX2_REF`` to also compare bits with the pinned code. The GPU tests need row 07's approved card
 and run at the shapes of the first milestone; ``-s`` shows their tables.
 
-With correlated Q and K, the approved kernels miss the tier for the gradients of Q and K. There
-the claim is only that the bits are those of the pinned code. The numbers are printed, and
-everything else stays in its tier.
+The gradients of attention meet the tier for independent random tokens. If Q and K are correlated,
+or the tokens of one tensor share a vector, the approved kernels can miss it. There the claim is
+only that the bits are those of the pinned code. The numbers are printed, the output stays in its
+tier, and so does every tensor with the math kernel.
 """
 
 from __future__ import annotations
@@ -182,9 +183,19 @@ def _ratios(actual, expected, tier):
     return [_tier_ratio(*x) for x in zip(actual, expected, tier, judgments, strict=True)]
 
 
-def _assert_tier_rejects_scaled_results(expected, dtype, tier):
+def _missed(ratios):
+    """The positions outside the tier. ``max`` would skip a NaN, which must always fail."""
+    return [i for i, ratio in enumerate(ratios) if not ratio <= 1]
+
+
+def _assert_tier_rejects_wrong_results(expected, dtype, tier):
     for scale in (0, 0.5, 1.1):
         assert min(_ratios([(x * scale).to(dtype) for x in expected], expected, tier)) > 1, scale
+    rounded = [x.to(dtype) for x in expected]
+    for i, x in enumerate(rounded):
+        broken = x.clone()
+        broken[..., -1] = float("nan")
+        assert _missed(_ratios([*rounded[:i], broken, *rounded[i + 1 :]], expected, tier)) == [i]
 
 
 # --- the norm -----------------------------------------------------------------------------------
@@ -215,8 +226,8 @@ def _check_norm(norm, device, heads, tokens, scale=1.0, wrong_eps=()):
         results.append(run(weight))
         assert all(result.dtype == dtype for result in results[-1])
         ratios = _ratios(results[-1], expected, NORM_TIER)
-        assert max(ratios) <= 1, (dtype, ratios)
-        _assert_tier_rejects_scaled_results(expected, dtype, NORM_TIER)
+        assert not _missed(ratios), (dtype, ratios)
+        _assert_tier_rejects_wrong_results(expected, dtype, NORM_TIER)
         no_weight = _ratios(run(torch.ones_like(weight)), expected, NORM_TIER)
         assert min(no_weight[:2]) > 1, no_weight  # the weight's own gradient does not depend on it
         for eps in wrong_eps:
@@ -327,9 +338,10 @@ SEEDS = (1, 2, 3)
 TENSORS = ("output", "q", "k", "v")
 
 
-def _attention_case(device, site, correlation, seed, masked):
+def _attention_case(device, site, correlation, seed, masked, shared=(0, 0, 0)):
     """Normalized Q and K, V, the cotangent, the mask and the exact results.
 
+    ``shared`` scales a random vector that is added to every token of Q, K and V before the norm.
     Audio self-attention gets a fractional bias, every other site a padding mask.
     """
     heads, queries, keys = SITES[site]
@@ -337,8 +349,11 @@ def _attention_case(device, site, correlation, seed, masked):
     q, noise = (random(1, tokens, heads.width).double() for tokens in (queries, keys))
     q = _oracle_norm(q, 1.0)
     k = q[:, torch.arange(keys, device=device) % queries]
-    k = _oracle_norm(correlation * k + (1 - correlation**2) ** 0.5 * noise, 1.0)
-    inputs = [q.bfloat16(), k.bfloat16(), random(1, keys, heads.width).bfloat16()]
+    k = correlation * k + (1 - correlation**2) ** 0.5 * noise
+    v = random(1, keys, heads.width)
+    vectors = _random(device, 100 + seed)
+    q, k, v = (x + scale * vectors(1, 1, heads.width) for x, scale in zip((q, k, v), shared))
+    inputs = [_oracle_norm(q, 1.0).bfloat16(), _oracle_norm(k, 1.0).bfloat16(), v.bfloat16()]
     cotangent = random(1, queries, heads.width).bfloat16()
     kind = ("bias" if site == "audio_self" else "padding") if masked else "none"
     mask = _mask(kind, device, site)
@@ -347,11 +362,11 @@ def _attention_case(device, site, correlation, seed, masked):
     return heads, inputs, cotangent, mask, expected
 
 
-def _judge_attention(attention, case, kernel, pinned=None):
+def _judge_attention(attention, case, kernel, pinned=None, exempt=("q", "k")):
     """Return the failed checks and, for each tensor, the tier ratio and the relative L2 error.
 
     Without ``pinned``, every tensor must meet its tier. With it, every tensor must have the bits
-    of that function, and only the output and the gradient of V must meet the tier too.
+    of that function, and the tensors in ``exempt`` need not meet the tier.
     """
     heads, inputs, cotangent, mask, expected = case
 
@@ -363,8 +378,9 @@ def _judge_attention(attention, case, kernel, pinned=None):
         actual = run(attention)
     ratios = _ratios(actual, expected, ATTENTION_TIER)
     errors = [((x.double() - y).norm() / y.norm()).item() for x, y in zip(actual, expected)]
-    graded = TENSORS if pinned is None else ("output", "v")
-    failures = {name for name, x in zip(TENSORS, ratios) if name in graded and not x <= 1}
+    failures = {TENSORS[i] for i in _missed(ratios)}
+    if pinned is not None:
+        failures -= set(exempt)
     if pinned is not None:
         reference = run(lambda *qkv, heads, mask: pinned(*qkv, heads.heads, mask))
         failures |= {
@@ -373,18 +389,21 @@ def _judge_attention(attention, case, kernel, pinned=None):
     return failures, ratios, errors
 
 
-def _sweep(device, site, correlations, pinned=lambda masked: None):
+def _sweep(device, site, correlations, pinned=lambda masked: None, shared=((0, 0, 0),), **judge):
     """Judge the approved kernels and the math kernel on the same inputs and print the ranges."""
-    for correlation, masked in itertools.product(correlations, (False, True)):
+    for correlation, vectors, masked in itertools.product(correlations, shared, (False, True)):
         rows = {"approved": [], "math": []}
         for seed in SEEDS:
-            case = _attention_case(device, site, correlation, seed, masked)
+            case = _attention_case(device, site, correlation, seed, masked, vectors)
             if seed == SEEDS[0]:
-                _assert_tier_rejects_scaled_results(case[-1], BF16, ATTENTION_TIER)
+                _assert_tier_rejects_wrong_results(case[-1], BF16, ATTENTION_TIER)
             for kernel in rows:
                 reference = pinned(masked) if kernel == "approved" else None
-                failures, *numbers = _judge_attention(head_attention, case, kernel, reference)
-                assert not failures, (correlation, masked, seed, kernel, failures, numbers)
+                failures, *numbers = _judge_attention(
+                    head_attention, case, kernel, reference, **judge
+                )
+                where = (correlation, vectors, masked, seed, kernel)
+                assert not failures, (where, failures, numbers)
                 rows[kernel].append(numbers)
         for kernel, numbers in rows.items():
             ratios, errors = ([(min(x), max(x)) for x in zip(*row)] for row in zip(*numbers))
@@ -393,6 +412,7 @@ def _sweep(device, site, correlations, pinned=lambda masked: None):
                 for name, a, b in zip(TENSORS, ratios, errors)
             ]
             where = f"{site} corr={correlation} {'masked' if masked else 'unmasked'} {kernel}"
+            where += f" shared={vectors}" if any(vectors) else ""
             print(f"\n{where}: " + " | ".join(cells), end="")
 
 
@@ -500,8 +520,8 @@ def test_gate_meets_its_tier(device, site, dtype):
         return _ratios(_run(gate, (attended, logits), cotangent), expected, GATE_TIER)
 
     correct = ratios(functools.partial(head_gate, heads=heads))
-    assert max(correct) <= 1, correct
-    _assert_tier_rejects_scaled_results(expected, dtype, GATE_TIER)
+    assert not _missed(correct), correct
+    _assert_tier_rejects_wrong_results(expected, dtype, GATE_TIER)
 
     def on_channels(x, logits):
         by_channel = x.unflatten(-1, (heads.dim_head, -1)).transpose(-1, -2).flatten(-2)
@@ -700,6 +720,17 @@ def test_correlated_attention_keeps_the_pinned_bits(ltx_ref, device, site):  # n
     math kernel meets the tier for every tensor of the same inputs.
     """
     _sweep(device, site, [0.3, 0.5, 0.8], _pinned_attention(device))
+
+
+@needs_newer_torch
+@on_sites(CPU_SITES, ["video_text", "audio_text", "video_to_audio"])
+def test_shared_vectors_keep_the_pinned_bits(ltx_ref, device, site):  # noqa: F811
+    """Independent Q and K, but the tokens of Q, of V or of all three share a vector.
+
+    The projections have a bias, so real tokens can. Here the gradient of V can miss the tier too.
+    """
+    shared = ((3, 0, 0), (0, 0, 3), (1, 1, 1))
+    _sweep(device, site, [0.0], _pinned_attention(device), shared, exempt=("q", "k", "v"))
 
 
 class _SwapGradients(torch.autograd.Function):

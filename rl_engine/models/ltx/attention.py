@@ -14,9 +14,12 @@ Each one has a WS1 tier (``docs/contracts/ws1-numerical-precision-standard.md``)
 it receives, for its value and its gradients:
 
 - ``projected_rms_norm`` is a *reduction*;
-- ``head_attention`` is *attention*. With correlated Q and K, the approved BF16 kernels miss that
-  tier for the gradients of Q and K, as in the reference, which runs the same kernels;
-- ``head_gate`` is *elementwise*, but the gradient of a logit is a *reduction* over its head.
+- ``head_attention`` is *attention*. The approved BF16 kernels, which the reference runs too, meet
+  that tier on independent random tokens. They can miss it for the gradients of Q and K if Q and K
+  are correlated, and for all three gradients if the tokens of one tensor share a vector;
+- ``head_gate`` is *elementwise*, but the gradient of a logit is a *reduction* over its head. In
+  BF16 that gradient misses its tier if nearly all logits are 4 or more, because the rounded
+  sigmoid is then close to 1.
 
 Only types, shapes, dtypes, devices and the range of ``eps`` are checked. NaN and Inf propagate, and
 the ledger and the comparator find them.
