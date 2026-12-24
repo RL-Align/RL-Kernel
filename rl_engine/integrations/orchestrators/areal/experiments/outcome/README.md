@@ -158,11 +158,13 @@ python -m rl_engine.integrations.orchestrators.areal.experiments.outcome.pilot_s
 - **Resolution.** The time ratio is shown with its value had the arm reached the target one
   evaluation earlier or later. The step-time interval resamples blocks of 30 updates, because
   update durations are autocorrelated, and takes the same blocks from both arms, because the seed
-  fixes the data order and the drift in output length is largely shared.
+  fixes the data order and the drift in output length is largely shared. It is left out when the
+  two runs do not cover the same updates.
 - **Revision names and the next runs.** Revision keys that a run's launch allowed to differ from
   B0's (B1 ran on a later fork commit) are listed in the decision text as an amendment, as B2's
-  exemption is. After `no_gain` the next runs are B0 and the most promising arm: the lowest
-  time-to-target ratio, else the lowest steps ratio, else B1.
+  exemption is, with whether anything else differs. After `no_gain` the next runs are B0 and the
+  most promising arm: the lowest time-to-target ratio, else the lowest steps ratio, else B1. The
+  text names the one that decided.
 - B1 is called bitwise only with a passed strict gate (`consistency.json`); B2 (relaxed) never is.
 - Writes `pilot_summary.json`, `PILOT_SUMMARY.md`, `comment-872.md` (a draft of the #872
   summary comment, chart links as `{{ASSET:<file>}}`) and `figures/`, with the protocol file's

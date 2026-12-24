@@ -155,13 +155,37 @@ def test_b1_revision_names_allowed_at_launch_are_stated(view, tmp_path):
     assert controls["allowed_revision_differences"] == ["revisions.rl_kernel.git.commit"]
     (text,) = out["decision"]["amendments"]
     assert text.startswith("B1 runs on RL-Kernel ddddddddd, pilot a's B0 on bbbbbbbbb")
-    assert "revisions.rl_kernel.git.commit" in text
+    assert "revisions.rl_kernel.git.commit. No other revision" in text
     markdown = (tmp_path / "out" / "PILOT_SUMMARY.md").read_text(encoding="utf-8")
     assert "1 revision names allowed" in markdown and "Protocol amendment:" in markdown
 
     same = _write_run(root, record(view, "B1", ramp(95), step_s=12.0), name="same", launched=LATE)
     _record_matching(b0, same, view)
     assert cli(tmp_path / "same", b0, same)["decision"]["amendments"] == []
+
+
+def test_b1_amendment_does_not_hide_other_differences(view, tmp_path):
+    root = tmp_path / "runs"
+    b0 = _write_run(root, record(view, "B0", B0))
+    b1 = _write_run(root, record(view, "B1", ramp(95), step_s=12.0), rlk="d" * 40,
+                    config={"gconfig": {"n_samples": 4}})  # fmt: skip
+    _record_matching(b0, b1, view, allow=["rl_kernel.git.commit"])
+    out = cli(tmp_path / "differ", b0, b1)
+    controls = out["arms"]["B1"]["controls"]
+    assert controls["ok"] is False
+    (text,) = out["decision"]["amendments"]
+    assert "No other revision" not in text
+    assert f"Other controls differ too: {', '.join(controls['mismatched_controls'])}" in text
+
+    # The settings needed to compare again are gone: the recorded result alone proves nothing.
+    b1 = _write_run(root, record(view, "B1", ramp(95), step_s=12.0), rlk="d" * 40, name="bare",
+                    launched=LATE)  # fmt: skip
+    _record_matching(b0, b1, view, allow=["rl_kernel.git.commit"])
+    (b1 / "run_spec.json").unlink()
+    out = cli(tmp_path / "bare", b0, b1)
+    assert out["arms"]["B1"]["controls"]["ok"] is None
+    (text,) = out["decision"]["amendments"]
+    assert "No other revision" not in text and "is not verified" in text
 
 
 def test_recorded_matching_without_trial_names_is_not_counted(view, tmp_path):
@@ -419,6 +443,10 @@ def _drifting(rng, drift, factor=1.0):
     return [factor * d + rng.uniform(-0.5, 0.5) for d in drift]
 
 
+def _numbered(durations):
+    return list(enumerate(durations, start=2))
+
+
 def test_block_interval_pairs_the_arms_on_shared_drift():
     """Both arms follow the same slow drift (same prompts): it cancels in the ratio."""
 
@@ -426,7 +454,7 @@ def test_block_interval_pairs_the_arms_on_shared_drift():
     drift = [10 + 4 * (i // 50 % 2) for i in range(300)]
     base, candidate = _drifting(rng, drift), _drifting(rng, drift, 1.2)
     _, low, high = report.ratio_with_ci(base, candidate)
-    block_low, block_high = pilot_summary.block_ratio_ci(base, candidate)
+    block_low, block_high = pilot_summary.block_ratio_ci(_numbered(base), _numbered(candidate))
     assert block_low < 1.2 < block_high
     assert block_high - block_low < (high - low) / 3
 
@@ -437,7 +465,7 @@ def test_block_interval_is_wide_when_the_drift_is_not_shared():
     other = [10 + 4 * ((i + 50) // 50 % 2) for i in range(300)]
     base, candidate = _drifting(rng, drift), _drifting(rng, other, 1.2)
     _, low, high = report.ratio_with_ci(base, candidate)
-    block_low, block_high = pilot_summary.block_ratio_ci(base, candidate)
+    block_low, block_high = pilot_summary.block_ratio_ci(_numbered(base), _numbered(candidate))
     assert block_low < 1.2 < block_high
     assert block_high - block_low > 2 * (high - low)
 
@@ -446,6 +474,20 @@ def test_block_interval_needs_runs_that_pair():
     rng = random.Random(0)
     base = _drifting(rng, [10.0] * 300)
     candidate = _drifting(rng, [12.0] * 300)
-    assert pilot_summary.block_ratio_ci(base, candidate) is not None
+    base, candidate = _numbered(base), _numbered(candidate)
+    interval = pilot_summary.block_ratio_ci(base, candidate)
+    assert interval is not None
     assert pilot_summary.block_ratio_ci(base[:40], candidate[:40]) is None  # under two blocks
-    assert pilot_summary.block_ratio_ci(base, candidate[:299]) is None  # updates do not pair
+    assert pilot_summary.block_ratio_ci(base, candidate[:299]) is None  # one run is shorter
+    # As many updates in both runs, but each lacks a different one.
+    assert pilot_summary.block_ratio_ci(base[:99] + base[100:], candidate[:-1]) is None
+    # Both lack the same one: they still pair.
+    gap = pilot_summary.block_ratio_ci(base[:99] + base[100:], candidate[:99] + candidate[100:])
+    assert gap is not None and gap == pytest.approx(interval, abs=0.02)
+
+
+def test_steady_updates_keep_their_numbers():
+    steps = [{"updates": u, "duration_s": 10.0 + u} for u in range(1, 6)]
+    steps[2]["excluded_s"] = 13.0  # update 3 has no time left
+    assert report.steady_updates({"steps": steps}) == [(2, 12.0), (4, 14.0), (5, 15.0)]
+    assert report.steady_durations({"steps": steps}) == [12.0, 14.0, 15.0]

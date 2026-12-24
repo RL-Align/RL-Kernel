@@ -566,8 +566,8 @@ def _block_means(
 
 
 def block_ratio_ci(
-    base: Sequence[float],
-    candidate: Sequence[float],
+    base: Sequence[tuple[int, float]],
+    candidate: Sequence[tuple[int, float]],
     *,
     block: int = BLOCK_UPDATES,
     samples: int = report.BOOTSTRAP_SAMPLES,
@@ -575,16 +575,19 @@ def block_ratio_ci(
 ) -> list[float] | None:
     """95 % interval of mean(candidate)/mean(base), resampling circular blocks of updates.
 
+    Each run is its (update, duration) pairs, as ``report.steady_updates`` gives them.
     Both runs are resampled at the same block starts, because update i of each saw the same
     prompts: the drift they share cancels in the ratio and is not counted as noise. None for runs
-    of different lengths (their updates do not pair) and with fewer than two blocks per run (too
-    short to see how much the autocorrelated durations vary).
+    that do not cover the same updates (they do not pair) and with fewer than two blocks per run
+    (too short to see how much the autocorrelated durations vary).
     """
 
-    if len(base) != len(candidate) or len(base) < 2 * block:
+    if [update for update, _ in base] != [update for update, _ in candidate]:
+        return None
+    if len(base) < 2 * block:
         return None
     rng = random.Random(seed)
-    prefixes = (_prefix_sums(candidate), _prefix_sums(base))
+    prefixes = tuple(_prefix_sums([seconds for _, seconds in run]) for run in (candidate, base))
     draws = sorted(
         ours / theirs
         for ours, theirs in (_block_means(prefixes, block, rng) for _ in range(samples))
@@ -624,9 +627,12 @@ def _outcome_next(view: ProtocolView, outcome: str) -> str:
     return REVISE_PROTOCOL if outcome == report.UNINFORMATIVE else ""
 
 
-def most_promising(results: Sequence[Mapping[str, Any]], ran: Sequence[str]) -> str | None:
-    """The candidate that comes closest to a gain: the lowest time-to-target ratio, else the
-    lowest steps-to-target ratio, else the first that ran (B1 before B2)."""
+def most_promising(
+    results: Sequence[Mapping[str, Any]], ran: Sequence[str]
+) -> tuple[str, str] | None:
+    """The candidate that comes closest to a gain, and what it was chosen by: the lowest
+    time-to-target ratio, else the lowest steps-to-target ratio, else the first that ran (B1
+    before B2)."""
 
     candidates = [arm for arm in CANDIDATES if arm in ran]
     by_arm = {item["arm"]: item for item in results}
@@ -636,7 +642,15 @@ def most_promising(results: Sequence[Mapping[str, Any]], ran: Sequence[str]) -> 
         time, steps = item.get("time_ratio"), item.get("steps_ratio")
         return (time is None, time or 0.0, steps is None, steps or 0.0)
 
-    return min(candidates, key=rank) if candidates else None
+    if not candidates:
+        return None
+    best = min(candidates, key=rank)
+    no_time, _, no_steps, _ = rank(best)
+    if not no_time:
+        return best, "lowest time-to-target ratio"
+    if not no_steps:
+        return best, "lowest steps-to-target ratio; no arm has a time-to-target ratio"
+    return best, "no arm has a time- or steps-to-target ratio, so the first in arm order"
 
 
 def next_runs(view: ProtocolView, outcome: str | None, arms: Sequence[str], ran: Sequence[str],
@@ -669,8 +683,8 @@ def next_runs(view: ProtocolView, outcome: str | None, arms: Sequence[str], ran:
             note = f"seed {seed} is part of that check; read it with the other seeds. " + note
         best = most_promising(results, ran)
         if best is not None:
-            note += f". Run B0 and the most promising arm, {best} (lowest time-to-target ratio)"
-        return {"phase": "pilot check", "arms": ["B0", *([best] if best else [])],
+            note += f". Run B0 and the most promising arm, {best[0]} ({best[1]})"
+        return {"phase": "pilot check", "arms": ["B0", *([best[0]] if best else [])],
                 "seeds": check_seeds, "note": note}  # fmt: skip
     if outcome == report.UNINFORMATIVE:
         return {"phase": "protocol revision", "arms": [], "seeds": [],
@@ -925,7 +939,7 @@ def build_summary(
             "revisions": _short_revisions(record.get("revisions") or {}),
         }
     rows = group["rows"] if group else []
-    durations = {arm: report.steady_durations(run.record) for arm, run in used.items()}
+    durations = {arm: report.steady_updates(run.record) for arm, run in used.items()}
     for row in rows:
         row["step_time_vs_native_ci95_iid"] = row["step_time_vs_native_ci95"]
         row["step_time_vs_native_ci95"] = (
@@ -989,16 +1003,20 @@ def protocol_amendments(arms: Mapping[str, Any]) -> list[str]:
 
     base = commit("B0")
     out = []
-    allowed = list(
-        ((arms.get("B1") or {}).get("controls") or {}).get("allowed_revision_differences") or []
-    )
+    controls = (arms.get("B1") or {}).get("controls") or {}
+    allowed = list(controls.get("allowed_revision_differences") or [])
     if allowed:
         ours = commit("B1")
+        if controls.get("ok"):
+            rest = "No other revision, code fingerprint or built `_C` hash differs"
+        elif controls.get("mismatched_controls"):
+            rest = f"Other controls differ too: {', '.join(controls['mismatched_controls'])}"
+        else:
+            rest = "Whether anything else differs is not verified"
         out.append(
             f"B1 runs on RL-Kernel {ours}, pilot a's B0 on {base}. The protocol lists the "
             "RL-Kernel revision as a matched control (Matched controls); B1's launch allowed "
-            "these revision names to differ, and nothing else in the revisions, the code "
-            f"fingerprints or the built `_C` hash does: {', '.join(allowed)}"
+            f"these revision names to differ: {', '.join(allowed)}. {rest}"
         )
     expected = ((arms.get("B2") or {}).get("controls") or {}).get("expected", [])
     used = [key for key in expected if key in B2_AMENDED_KEYS]
