@@ -135,18 +135,27 @@ def test_quack_equals_triton_bitwise_and_matches_ws1_fp32_ref(
     _require_cuda_quack()
     x0, w0, b0, dy = _scaled_inputs(m, k, n, bias_dtype=bias_dtype, seed=m + k + n)
 
-    # Same-source FP32 reference (forward + gradients kept strictly in FP32).
+    # Same-source FP32 reference (forward + dX/db) kept strictly in FP32.
     x_ref = x0.detach().float().requires_grad_(True)
     w_ref = w0.detach().float().requires_grad_(True)
     b_ref = b0.detach().float().requires_grad_(True) if b0 is not None else None
+    # Separate upstream gradient scaled by sqrt(K / M) so reference dW RMS ~ 1
+    # (x is already scaled by K**-0.5, so dy_dw.T @ x has element std ~ 1).
+    gen_dw = torch.Generator(device="cuda").manual_seed(m * 3 + k + n)
+    dy_dw = (
+        torch.randn((m, n), generator=gen_dw, device="cuda", dtype=torch.float32) * ((k / m) ** 0.5)
+    ).to(torch.bfloat16)
     prev_tf32 = torch.backends.cuda.matmul.allow_tf32
     torch.backends.cuda.matmul.allow_tf32 = False
     try:
         with torch.amp.autocast("cuda", enabled=False):
             y_ref = torch.nn.functional.linear(x_ref, w_ref, b_ref)
             y_ref.backward(dy.float())
+            dw_ref = dy_dw.float().t() @ x0.detach().float()
     finally:
         torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+    dw_ref_rms = dw_ref.pow(2).mean().sqrt().item()
+    assert 0.5 <= dw_ref_rms <= 2.0, f"expected dW_ref RMS ~ 1, got {dw_ref_rms:.4f}"
 
     results = {}
     calls: list[int] = []
@@ -174,18 +183,34 @@ def test_quack_equals_triton_bitwise_and_matches_ws1_fp32_ref(
         rec = snapshot_backward_runtime()["wan_token_linear"]
         assert rec["impl"] == wtl.BACKWARD_IMPL
 
-        # WS1 reduction tier accuracy checks.
+        # Second backward scaled for dW RMS ~ 1 so zero/half/+10% dW bugs fail WS1.
+        w_dw = w0.detach().clone().requires_grad_(True)
+        y_dw = wtl.wan_token_linear(x0.detach().clone(), w_dw, None)
+        y_dw.backward(dy_dw)
+
+        # WS1 reduction tier accuracy checks (BF16).
         torch.testing.assert_close(y.float(), y_ref.detach(), **WS1_RED_BF16)
         torch.testing.assert_close(x.grad.float(), x_ref.grad, **WS1_RED_BF16)
-        torch.testing.assert_close(w.grad.float(), w_ref.grad, **WS1_RED_BF16)
+        torch.testing.assert_close(w_dw.grad.float(), dw_ref, **WS1_RED_BF16)
         if b is not None:
             tol = WS1_RED_FP32 if bias_dtype == torch.float32 else WS1_RED_BF16
             torch.testing.assert_close(b.grad.float(), b_ref.grad, **tol)
 
+        # Pre-rounding FP32 checks (WS1 FP32 reduction tier) and single-cast identity.
+        y_pre = wtl.gemm(x0, w0, bias=b0, out_dtype=torch.float32, b_t=True)
+        dx_pre = wtl.gemm(dy, w0, out_dtype=torch.float32)
+        dw_pre = wtl.gemm(dy_dw, x0, out_dtype=torch.float32, a_t=True)
+        torch.testing.assert_close(y_pre, y_ref.detach(), **WS1_RED_FP32)
+        torch.testing.assert_close(dx_pre, x_ref.grad, **WS1_RED_FP32)
+        torch.testing.assert_close(dw_pre, dw_ref, **WS1_RED_FP32)
+        assert torch.equal(_bits(y_pre.to(torch.bfloat16)), _bits(y.detach()))
+        assert torch.equal(_bits(dx_pre.to(torch.bfloat16)), _bits(x.grad.detach()))
+        assert torch.equal(_bits(dw_pre.to(torch.bfloat16)), _bits(w_dw.grad.detach()))
+
         results[choice] = (
             y.detach(),
             x.grad.detach(),
-            w.grad.detach(),
+            w_dw.grad.detach(),
             b.grad.detach() if b is not None else None,
         )
 
@@ -301,3 +326,21 @@ def test_fp32_output_path(monkeypatch) -> None:
     assert x.grad.dtype == torch.bfloat16
     assert w.grad.dtype == torch.bfloat16
     assert b.grad.dtype == torch.float32
+
+    # Check IEEE FP32 backward gradients directly (catches Triton SM100 TF32 lowering).
+    from rl_engine.backends.shared.triton.gemm import wan_token_linear as wtl_triton
+
+    x_ref = x0.detach().float().requires_grad_(True)
+    w_ref = w0.detach().float().requires_grad_(True)
+    prev_tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        with torch.amp.autocast("cuda", enabled=False):
+            y_r = torch.nn.functional.linear(x_ref, w_ref, b0.float())
+            y_r.backward(dy.float())
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+    dx_ieee = wtl_triton.triton_ieee_gemm(dy.float(), w0, out_dtype=torch.float32)
+    dw_ieee = wtl_triton.triton_ieee_gemm(dy.float(), x0, out_dtype=torch.float32, a_t=True)
+    torch.testing.assert_close(dx_ieee, x_ref.grad, **WS1_RED_FP32)
+    torch.testing.assert_close(dw_ieee, w_ref.grad, **WS1_RED_FP32)
