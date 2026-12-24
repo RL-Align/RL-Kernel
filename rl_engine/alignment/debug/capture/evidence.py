@@ -19,6 +19,17 @@ from .core import _stitch, atomic_save, bitdiff
 
 SCHEMA = "rlkernel.capture.v1"
 IDENTITIES = ("weights", "tokens", "positions", "mask", "sampling")
+_IDENTITY_ERROR = "actual weights/tokens/positions/mask/sampling identities required"
+
+
+def _identity_complete(identity: Mapping[str, Any]) -> bool:
+    return all(identity.get(key) is not None for key in IDENTITIES)
+
+
+def _validated_identity(identity: Mapping[str, Any]) -> dict[str, Any]:
+    if not _identity_complete(identity):
+        raise ValueError(_IDENTITY_ERROR)
+    return dict(identity)
 
 
 def _specifications(boundaries: list[dict[str, Any]]) -> None:
@@ -77,9 +88,7 @@ class Capture:
         _specifications(self.manifest["boundaries"])
         if side not in {"training", "rollout"} or rank < 0:
             raise ValueError("capture side must be training/rollout and rank nonnegative")
-        if any(identity.get(key) is None for key in IDENTITIES):
-            raise ValueError("actual weights/tokens/positions/mask/sampling identities required")
-        self.side, self.rank, self.identity = side, rank, dict(identity)
+        self.side, self.rank, self.identity = side, rank, _validated_identity(identity)
         self.specs = {s["id"]: s for s in self.manifest["boundaries"]}
         self.calls = 0
 
@@ -178,7 +187,7 @@ def analyze_bundle(directory: Path) -> dict[str, Any]:
         if side not in {"training", "rollout"}:
             raise ValueError(f"invalid capture side: {side}")
         identity = record.get("identity", {})
-        if any(identity.get(key) is None for key in IDENTITIES):
+        if not _identity_complete(identity):
             errors.append(f"{path.name}: incomplete runtime identity")
         identities.append(identity)
         pairs[record["boundary"]][side].append(record)

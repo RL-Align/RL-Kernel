@@ -18,8 +18,8 @@ from rl_engine.alignment.debug import (
     load_megatron_model,
     megatron_weight_shards,
 )
-from rl_engine.alignment.debug.entry import analyze
-from rl_engine.alignment.debug.events import _merge_trees, encode_tree
+from rl_engine.alignment.debug.cli.entry import analyze
+from rl_engine.alignment.debug.capture.events import _merge_trees, encode_tree
 
 try:
     import triton

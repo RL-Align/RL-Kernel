@@ -10,8 +10,9 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import torch
 
-from rl_engine.alignment.debug import qwen3_runtime as runtime
-from rl_engine.alignment.debug import core, entry, qwen3_report, replay, session
+from rl_engine.alignment.debug.capture import core
+from rl_engine.alignment.debug.cli import entry, replay, session
+from rl_engine.alignment.debug.runtime import qwen3_report, qwen3_runtime as runtime
 from rl_engine import repro
 
 
@@ -93,7 +94,7 @@ def test_debug_summary_contains_scope_and_next_commands(tmp_path):
         ],
     }
     (tmp_path / "frozen-replay.json").write_text("{}")
-    from rl_engine.alignment.debug.ux import compact_summary
+    from rl_engine.alignment.debug.cli.ux import compact_summary
 
     compact_summary(tmp_path, summary)
     value = json.loads((tmp_path / "debug-summary.json").read_text())
@@ -103,7 +104,7 @@ def test_debug_summary_contains_scope_and_next_commands(tmp_path):
 
 
 def test_debug_summary_classifies_dry_run_as_planned(tmp_path):
-    from rl_engine.alignment.debug.ux import compact_summary
+    from rl_engine.alignment.debug.cli.ux import compact_summary
 
     compact_summary(
         tmp_path,

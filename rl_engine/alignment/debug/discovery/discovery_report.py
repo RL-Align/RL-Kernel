@@ -11,15 +11,15 @@ import tempfile
 
 import torch
 
-from .core import atomic_save, bitdiff, fingerprint
-from .discovery import DISCOVERY_SCHEMA, SIDES, MappingRequired
+from ..capture.core import atomic_save, bitdiff, fingerprint
+from .capture import DISCOVERY_SCHEMA, SIDES, MappingRequired
 from .discovery_weights import (
     align_primitive_views,
     in_scope,
     scope_inventory,
     scope_parameters,
 )
-from .events import EventCapture, LogicalTensor, _load_snapshot, analyze_events
+from ..capture.events import EventCapture, LogicalTensor, _load_snapshot, analyze_events
 
 
 def _normalize(leaf, frame, case):

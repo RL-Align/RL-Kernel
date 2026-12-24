@@ -15,11 +15,11 @@ import pytest
 import torch
 
 from rl_engine import repro
-from rl_engine.alignment.debug import (
-    AutoCapture, adapters, entry, prepare_auto, replay, session, ux,
-)
-from rl_engine.alignment.debug.core import fingerprint
-from rl_engine.alignment.debug.evidence import Capture
+from rl_engine.alignment.debug import AutoCapture, prepare_auto
+from rl_engine.alignment.debug.capture.core import fingerprint
+from rl_engine.alignment.debug.capture.evidence import Capture
+from rl_engine.alignment.debug.cli import entry, replay, session, ux
+from rl_engine.alignment.debug.runtime import adapters
 
 
 MODEL = {

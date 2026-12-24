@@ -18,7 +18,7 @@ from typing import Any, Mapping, Sequence
 import torch
 
 from .core import atomic_save, bitdiff, snapshot
-from .evidence import IDENTITIES, diagnosis
+from .evidence import _identity_complete, _validated_identity, diagnosis
 from .shards import ShardSet, TensorShard, encode_shards, merge_shards
 from .routing import RoutedTensor, encode_routes, merge_routes
 
@@ -68,8 +68,7 @@ def encode_tree(value: Any) -> dict[str, Any]:
         rows = [list(row) for row in value.rows]
         width = value.feature_width if value.feature_width is not None else value.value.shape[-1]
         if (
-            value.value.ndim != 2
-            or value.value.shape[0] != len(rows)
+            value.value.shape[0] != len(rows)
             or not rows
             or any(len(row) != 2 or any(type(x) is not int or x < 0 for x in row) for row in rows)
             or len({tuple(row) for row in rows}) != len(rows)
@@ -154,10 +153,8 @@ class EventCapture:
         _validate_manifest(self.manifest)
         if side not in SIDES or rank not in self.manifest["ranks"][side]:
             raise ValueError("worker not declared in capture manifest")
-        if any(identity.get(key) is None for key in IDENTITIES):
-            raise ValueError("actual weights/tokens/positions/mask/sampling identities required")
         # JSON roundtrip freezes nested metadata and rejects unserializable state.
-        self.identity = json.loads(json.dumps(dict(identity), allow_nan=False))
+        self.identity = json.loads(json.dumps(_validated_identity(identity), allow_nan=False))
         self.side, self.rank = side, rank
         self.specs = {spec["id"]: spec for spec in self.manifest["boundaries"]}
         self.folder = self.directory / "events" / f"{side}-rank{rank}"
@@ -369,7 +366,7 @@ def analyze_events(directory: Path) -> dict[str, Any]:
                 ):
                     errors.append(f"{side}/rank{rank}: incomplete or failed execution")
                 identity = session["identity"]
-                if any(identity.get(key) is None for key in IDENTITIES):
+                if not _identity_complete(identity):
                     errors.append(f"{side}/rank{rank}: incomplete runtime identity")
                 identities.append(identity)
                 count = session["count"]

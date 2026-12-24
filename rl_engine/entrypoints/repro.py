@@ -1157,7 +1157,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == "discover":
-            from rl_engine.alignment.debug.discover_runtime import run_cli
+            from rl_engine.alignment.debug.discovery.discover_runtime import run_cli
 
             return run_cli(args)
         if args.command == "debug" and (
@@ -1165,7 +1165,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             or (args.source / "capture-manifest.json").is_file()
             or (args.source / "discovery-manifest.json").is_file()
         ):
-            from rl_engine.alignment.debug.entry import main as diagnostic_main
+            from rl_engine.alignment.debug.cli.entry import main as diagnostic_main
 
             return diagnostic_main([str(args.source)])
         profile, _profile_path_value = _load_profile(getattr(args, "profile", None))
@@ -1236,7 +1236,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         paths = _resolved_paths(profile, args)
         if args.command == "debug":
-            from rl_engine.alignment.debug.adapters import run_debug
+            from rl_engine.alignment.debug.runtime.adapters import run_debug
 
             return run_debug(paths, profile, args)
         if args.command == "doctor":

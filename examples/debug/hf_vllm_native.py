@@ -27,7 +27,7 @@ from rl_engine.alignment.debug import (
     fingerprint,
     prepare_auto,
 )
-from rl_engine.alignment.debug.entry import analyze, print_report
+from rl_engine.alignment.debug.cli.entry import analyze, print_report
 
 
 PROMPTS = [[11, 12, 13, 14], [21, 22, 23, 24]]

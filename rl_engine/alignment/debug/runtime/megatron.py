@@ -11,7 +11,7 @@ from typing import Callable, Mapping
 
 import torch
 
-from .shards import ShardSet, TensorShard
+from ..capture.shards import ShardSet, TensorShard
 
 
 def _exact_checkpoint_shapes(value):

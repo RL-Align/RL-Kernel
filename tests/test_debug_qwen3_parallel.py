@@ -7,8 +7,8 @@ from types import SimpleNamespace as NS
 import pytest
 import torch
 
-from rl_engine.alignment.debug.qwen3_layout import layer_parameters
-from rl_engine.alignment.debug import qwen3_runtime
+from rl_engine.alignment.debug.runtime.qwen3_layout import layer_parameters
+from rl_engine.alignment.debug.runtime import qwen3_runtime
 from examples.debug.qwen3_parallel import PARAMETER_NAMES, load_megatron, matrix_axes, pair_lanes
 
 

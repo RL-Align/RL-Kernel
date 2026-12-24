@@ -9,12 +9,12 @@ import torch
 from torch import nn
 
 from rl_engine.alignment.debug import DiscoverCapture
-from rl_engine.alignment.debug.discovery_weights import (
+from rl_engine.alignment.debug.discovery.discovery_weights import (
     align_primitive_views,
     parameter_inventory,
     scope_inventory,
 )
-from rl_engine.alignment.debug.entry import analyze
+from rl_engine.alignment.debug.cli.entry import analyze
 
 
 class UnquantizedLinearMethod:

@@ -10,7 +10,7 @@ from typing import Any
 
 import torch
 
-from .core import atomic_save, bitdiff, _stitch
+from ..capture.core import atomic_save, bitdiff, _stitch
 
 MODULES = ("attention", "ffn", "logp")
 STAGES = (

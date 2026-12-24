@@ -31,7 +31,7 @@ from rl_engine.alignment.debug import (
     parallel_tensor,
     prepare_auto,
 )
-from rl_engine.alignment.debug.events import analyze_events, encode_tree, _merge_trees
+from rl_engine.alignment.debug.capture.events import analyze_events, encode_tree, _merge_trees
 
 
 IDENTITY = {
@@ -781,7 +781,7 @@ def test_corrupt_extended_snapshot_is_not_comparable(tmp_path, kind):
 
 @pytest.mark.parametrize("changed", [False, True])
 def test_extended_evidence_uses_existing_offline_cli(tmp_path, changed, capsys):
-    from rl_engine.alignment.debug.entry import main
+    from rl_engine.alignment.debug.cli.entry import main
 
     left = torch.arange(4.0).reshape(2, 2)
     right = left.clone()

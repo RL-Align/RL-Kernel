@@ -23,10 +23,10 @@ import torch
 import torch.distributed as dist
 
 from rl_engine.alignment.debug import AutoCapture, LogicalTensor, ModuleBoundary, fingerprint
-from rl_engine.alignment.debug.auto import prepare_auto
-from rl_engine.alignment.debug.adapters import Qwen3Adapter
-from rl_engine.alignment.debug.entry import analyze
-from rl_engine.alignment.debug.qwen3_layout import layer_parameters
+from rl_engine.alignment.debug.capture.auto import prepare_auto
+from rl_engine.alignment.debug.runtime.adapters import Qwen3Adapter
+from rl_engine.alignment.debug.cli.entry import analyze
+from rl_engine.alignment.debug.runtime.qwen3_layout import layer_parameters
 
 PROMPTS = [list(range(1001, 1017)), list(range(2001, 2017))]
 PARAMETER_NAMES = {

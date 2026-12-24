@@ -8,14 +8,14 @@ from pathlib import Path
 from typing import Any
 
 
-from .evidence import analyze_bundle, diagnosis
+from ..capture.evidence import analyze_bundle, diagnosis
 
 
 def analyze(directory: Path, *, output: Path | None = None) -> dict[str, Any]:
     """Analyze saved evidence without executing a model."""
     directory = directory.resolve()
     if (directory / "discovery-manifest.json").is_file():
-        from .discovery_report import analyze_discovery
+        from ..discovery.discovery_report import analyze_discovery
 
         report = analyze_discovery(directory)
         save_report(output or directory / "diagnostic-report.json", report)
@@ -38,7 +38,7 @@ def analyze(directory: Path, *, output: Path | None = None) -> dict[str, Any]:
         return report
     if (directory / "capture-manifest.json").is_file():
         manifest = json.loads((directory / "capture-manifest.json").read_text("utf-8"))
-        from .events import EVENT_SCHEMA, analyze_events
+        from ..capture.events import EVENT_SCHEMA, analyze_events
 
         report = (
             analyze_events(directory)
@@ -51,7 +51,7 @@ def analyze(directory: Path, *, output: Path | None = None) -> dict[str, Any]:
     if directory.name == "diagnostics":
         paths = list((directory / "layers").glob("*-layer*-call*.pt"))
     if paths:
-        from .qwen3_report import analyze_replay
+        from ..runtime.qwen3_report import analyze_replay
 
         analysis_root = directory.parent if directory.name == "diagnostics" else directory
         report = analyze_replay(analysis_root, paths, output=output)

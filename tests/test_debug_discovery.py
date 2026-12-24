@@ -11,7 +11,7 @@ import torch
 from torch import nn
 
 from rl_engine.alignment.debug import DiscoverCapture
-from rl_engine.alignment.debug.entry import analyze
+from rl_engine.alignment.debug.cli.entry import analyze
 
 
 TOKENS = torch.tensor([[1, 2, 3], [4, 5, 6]])
@@ -368,8 +368,8 @@ def test_residual_tuple_is_not_added_by_the_observer(tmp_path):
 
 
 def test_fused_groups_cannot_reorder_noncontiguous_reference_events():
-    from rl_engine.alignment.debug.discovery import MappingRequired
-    from rl_engine.alignment.debug.discovery_report import _projection_groups
+    from rl_engine.alignment.debug.discovery.capture import MappingRequired
+    from rl_engine.alignment.debug.discovery.discovery_report import _projection_groups
 
     def atom(signature, physical_call):
         return {"signature": (signature,), "call": {"start": physical_call}}
@@ -383,7 +383,7 @@ def test_fused_groups_cannot_reorder_noncontiguous_reference_events():
 
 def test_discovery_cli_does_not_load_a_machine_profile(tmp_path, monkeypatch):
     from rl_engine import repro
-    from rl_engine.alignment.debug import discover_runtime
+    from rl_engine.alignment.debug.discovery import discover_runtime
 
     tokens = tmp_path / "tokens.json"
     tokens.write_text(json.dumps(TOKENS.tolist()))

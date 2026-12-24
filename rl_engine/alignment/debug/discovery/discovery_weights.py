@@ -13,7 +13,7 @@ import json
 
 import torch
 
-from .core import fingerprint
+from ..capture.core import fingerprint
 
 
 def _inherits(module, package: str, name: str) -> bool:

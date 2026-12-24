@@ -12,8 +12,8 @@ from pathlib import Path
 
 import torch
 
-from .discovery import DiscoverCapture
-from .entry import analyze, print_report
+from .capture import DiscoverCapture
+from ..cli.entry import analyze, print_report
 
 
 def _edit_leaf(value, path):

@@ -60,22 +60,14 @@ performs host/runtime preflight before GPU submission.
 
 ## Architecture
 
-* `debug/core.py`: immutable CPU snapshots, raw-bit comparison, logical shard
-  reconstruction; no model or execution-framework imports.
-* `debug/evidence.py`: portable capture protocol, explicit PyTorch boundary
-  hooks, coverage/contract comparison and conservative causal classification.
-* `debug/events.py`: versioned execution-event bundles, completion gates, tensor
-  trees, explicit sample/token/feature coordinates and observed-order comparison.
-* `debug/auto.py`: native eager observer, repeated invocations, actual parameter
-  inventories and lightweight `ModuleBoundary` cross-framework mappings.
-* `debug/adapters.py`: runtime adapter discovery and replacement eligibility.
-  External adapters use installed `rlkernel.debug_adapters` entry points;
-  manifests cannot request arbitrary Python imports.
-* `debug/qwen3_runtime.py`, `qwen3_report.py`: Qwen3-specific semantics,
-  observational framework hooks, weight tiling, route and endpoint evidence.
-* `debug/replay.py`, `session.py`: frozen source loading and isolated replay
-  orchestration. All artifacts stay outside tracked source directories.
-* `debug/entry.py`: CLI dispatch and offline reporting.
+* `debug/capture/`: snapshots, evidence/events, eager hooks, logical shards,
+  routing and native graph/decode/training probes.
+* `debug/discovery/`: unfamiliar-model probes, weight contracts, mapping
+  validation and the native HF/vLLM discovery launcher.
+* `debug/runtime/`: adapter selection, Megatron checkpoint support and the
+  Qwen3-specific runtime, layout and report.
+* `debug/cli/`: saved replay loading, matrix orchestration, preflight, progress
+  and offline reports. The package root re-exports the portable capture API.
 
 ## Evidence and conclusions
 
@@ -362,7 +354,7 @@ not a claim that the entire repository test suite ran.
 official Qwen3 Dense configurations using **native Megatron/Transformer Engine**
 on the training side and native vLLM on the rollout side. It does not copy a
 model forward or launch a Ray server. The existing Qwen3 grouped-QKV, gate/up
-and TP parameter layout was extracted into `debug/qwen3_layout.py`; both the
+and TP parameter layout was extracted into `debug/runtime/qwen3_layout.py`; both the
 legacy live debugger and this portable capture reuse it.
 
 For the Qwen3-8B run, use the complete 36-layer checkpoint, not a reduced model.
@@ -515,7 +507,7 @@ bits differ with valid evidence: code 1. Captured evidence agrees: code 0.
 
 An installed package can register an entry point under
 `rlkernel.debug_adapters`. Its factory returns the `RuntimeAdapter` protocol in
-`debug/adapters.py`: a unique name, model/backend matcher, replacement capability
+`debug/runtime/adapters.py`: a unique name, model/backend matcher, replacement capability
 descriptions, and a replay runner. Multiple matching adapters are an error.
 Manifests do not contain executable import strings. Qwen3's adapter checks
 explicit 8B and 0.6B BF16 dense contracts and derives Megatron's architecture

@@ -14,7 +14,7 @@ from typing import Any
 
 
 from .replay import load_sample, source_configuration, source_baseline
-from .evidence import diagnosis
+from ..capture.evidence import diagnosis
 
 
 def matrix_groups(value: str, baseline: str = "M000") -> list[str]:
@@ -154,7 +154,6 @@ def run_debug(paths: Any, profile: dict[str, Any], args: Any, *, adapter: Any) -
             previous_results = {}
             completed_groups = set()
         debug_profile = copy.deepcopy(profile)
-        repro._validate_topology_args(args)
         planned_groups = list(groups)
         preflight_report = preflight(
             paths,

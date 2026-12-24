@@ -123,7 +123,7 @@ class Qwen3Adapter:
         ]
 
     def run(self, paths: Any, profile: dict[str, Any], args: Any) -> int:
-        from .session import run_debug
+        from ..cli.session import run_debug
 
         return run_debug(paths, profile, args, adapter=self)
 
@@ -178,7 +178,7 @@ def select_adapter(model: dict[str, Any], backend: str) -> RuntimeAdapter:
 
 def run_debug(paths: Any, profile: dict[str, Any], args: Any) -> int:
     from rl_engine import repro
-    from .replay import source_configuration
+    from ..cli.replay import source_configuration
 
     try:
         source = source_configuration(args.source)

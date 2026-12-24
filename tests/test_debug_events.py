@@ -15,7 +15,7 @@ from rl_engine.alignment.debug import (
     ModuleBoundary,
     prepare_auto,
 )
-from rl_engine.alignment.debug.entry import analyze, main
+from rl_engine.alignment.debug.cli.entry import analyze, main
 
 
 def identity():

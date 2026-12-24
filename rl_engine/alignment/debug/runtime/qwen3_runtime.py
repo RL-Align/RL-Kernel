@@ -22,7 +22,7 @@ from typing import Any
 
 import torch
 
-from .core import atomic_save, fingerprint, snapshot
+from ..capture.core import atomic_save, fingerprint, snapshot
 
 _BATCH: dict[str, Any] | None = None
 _ROWS: dict[str, torch.Tensor] = {}
@@ -49,7 +49,8 @@ def capture_guard(side: str, stage: str):
                         {"side": side, "stage": stage, "error": f"{type(error).__name__}: {error}"},
                     )
                 except Exception as recording_error:
-                    error.add_note(f"Could not persist capture failure: {recording_error}")
+                    if hasattr(error, "add_note"):
+                        error.add_note(f"Could not persist capture failure: {recording_error}")
                 raise
 
         return guarded

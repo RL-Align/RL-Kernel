@@ -8,7 +8,7 @@ from pathlib import Path
 
 import torch
 
-from rl_engine.alignment.debug.discover_runtime import run
+from rl_engine.alignment.debug.discovery.discover_runtime import run
 
 
 def main():

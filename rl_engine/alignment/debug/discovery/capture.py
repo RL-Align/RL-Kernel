@@ -18,7 +18,7 @@ from typing import Any, Mapping
 
 import torch
 
-from .core import atomic_save, fingerprint, snapshot
+from ..capture.core import atomic_save, fingerprint, snapshot
 from .discovery_weights import (
     parameter_inventory,
 )
