@@ -298,6 +298,7 @@ class Magi2MoERouter:
         weights: Tensor,
         *,
         use_cuda: bool | None = None,
+        use_triton: bool = False,
     ) -> Magi2RoutePlan:
         if not isinstance(ids, Tensor):
             raise TypeError("ids must be a torch.Tensor")
@@ -307,6 +308,16 @@ class Magi2MoERouter:
             or ids.shape[2] != self.config.top_k
         ):
             raise ValueError(f"ids must be [H={self.config.num_heads}, S, {self.config.top_k}]")
+        if not isinstance(use_triton, bool):
+            raise TypeError("use_triton must be a bool")
+        if use_triton and use_cuda is True:
+            raise ValueError("use_triton and use_cuda=True are mutually exclusive")
+        if use_triton:
+            if not ids.is_cuda:
+                raise ValueError("use_triton=True requires GPU tensors")
+            from rl_engine.kernels.ops.triton.router.magi2_moe_router import build_route_plan_triton
+
+            return build_route_plan_triton(ids, weights, self.config.num_experts)
         if self._resolve_cuda(ids, use_cuda):
             from rl_engine.kernels.ops.cuda.router.magi2_moe_router import build_route_plan_cuda
 

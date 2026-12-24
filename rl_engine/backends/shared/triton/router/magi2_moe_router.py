@@ -13,8 +13,9 @@ This is the shared CUDA/ROCm Triton implementation of the router math:
 * selected-weight backward ``dL/dlogits``, zero everywhere except the six
   selected experts.
 
-The stable integer route plan is a separate CSR sort (row 05/row 14 plan op);
-it is not part of this Triton module.
+The stable integer route plan (row 14) is implemented as a stable Triton radix
+sort (4-bit digits) into CSR form; it is designed to share one implementation
+between CUDA and ROCm.
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ from rl_engine.kernels.ops.pytorch.router.magi2_moe_router import (
     DEFAULT_NORM_EPS,
     DEFAULT_ROUTE_SCALE,
     TOP_K,
+    Magi2RoutePlan,
 )
 
 _MAX_BLOCK_E = 4096
@@ -346,4 +348,266 @@ def route_backward_logits_triton(
     return d_logits
 
 
-__all__ = ["route_backward_logits_triton", "route_topk_triton"]
+@triton.jit
+def _plan_build_keys_kernel(
+    ids_ptr,
+    keys_ptr,
+    values_ptr,
+    pairs,
+    seq_len,
+    experts: tl.constexpr,
+    top_k: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    idx = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = idx < pairs
+    local = tl.load(ids_ptr + idx, mask=mask, other=0)
+    head = (idx // top_k) // seq_len
+    tl.store(keys_ptr + idx, head * experts + local, mask=mask)
+    tl.store(values_ptr + idx, idx, mask=mask)
+
+
+@triton.jit
+def _plan_rank_counts_kernel(
+    keys_ptr,
+    ranks_ptr,
+    counts_ptr,
+    pairs,
+    shift,
+    CHUNK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    base = pid * CHUNK
+    bins = tl.arange(0, 16)
+    counts = tl.zeros([16], tl.int32)
+    for i in range(CHUNK):
+        idx = base + i
+        if idx < pairs:
+            key = tl.load(keys_ptr + idx)
+            digit = (key >> shift) & 15
+            rank = tl.sum(tl.where(bins == digit, counts, 0), axis=0)
+            tl.store(ranks_ptr + idx, rank)
+            counts = tl.where(bins == digit, counts + 1, counts)
+    tl.store(counts_ptr + pid * 16 + bins, counts)
+
+
+@triton.jit
+def _plan_prefix_counts_kernel(
+    counts_ptr,
+    totals_ptr,
+    chunks,
+    BLOCK_C: tl.constexpr,
+):
+    digit = tl.program_id(0)
+    c = tl.arange(0, BLOCK_C)
+    mask = c < chunks
+    values = tl.load(counts_ptr + c * 16 + digit, mask=mask, other=0)
+    inclusive = tl.cumsum(values, axis=0)
+    tl.store(counts_ptr + c * 16 + digit, inclusive - values, mask=mask)
+    tl.store(totals_ptr + digit, tl.sum(values, axis=0))
+
+
+@triton.jit
+def _plan_digit_offsets_kernel(totals_ptr, offsets_ptr):
+    bins = tl.arange(0, 16)
+    values = tl.load(totals_ptr + bins)
+    tl.store(offsets_ptr + bins, tl.cumsum(values, axis=0) - values)
+
+
+@triton.jit
+def _plan_scatter_kernel(
+    keys_in_ptr,
+    values_in_ptr,
+    ranks_ptr,
+    counts_ptr,
+    digit_offsets_ptr,
+    keys_out_ptr,
+    values_out_ptr,
+    pairs,
+    shift,
+    CHUNK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offs = pid * CHUNK + tl.arange(0, CHUNK)
+    mask = offs < pairs
+    key = tl.load(keys_in_ptr + offs, mask=mask, other=0)
+    value = tl.load(values_in_ptr + offs, mask=mask, other=0)
+    rank = tl.load(ranks_ptr + offs, mask=mask, other=0)
+    digit = (key >> shift) & 15
+    local_base = tl.load(counts_ptr + pid * 16 + digit, mask=mask, other=0)
+    digit_base = tl.load(digit_offsets_ptr + digit, mask=mask, other=0)
+    pos = digit_base + local_base + rank
+    tl.store(keys_out_ptr + pos, key, mask=mask)
+    tl.store(values_out_ptr + pos, value, mask=mask)
+
+
+@triton.jit
+def _plan_offsets_kernel(keys_sorted_ptr, total_experts, pairs, offsets_ptr):
+    expert = tl.program_id(0)
+    lo = tl.zeros([], tl.int32)
+    hi = tl.full([], pairs, tl.int32)
+    expert_i32 = tl.full([], expert, tl.int32)
+    for _ in range(32):
+        active = lo < hi
+        mid = lo + (hi - lo) // 2
+        value = tl.load(keys_sorted_ptr + mid, mask=active, other=2147483647)
+        go_right = active & (value < expert_i32)
+        go_left = active & (value >= expert_i32)
+        lo = tl.where(go_right, mid + 1, lo)
+        hi = tl.where(go_left, mid, hi)
+    offset = tl.where(expert_i32 == total_experts, pairs, lo).to(tl.int64)
+    tl.store(offsets_ptr + expert, offset)
+
+
+@triton.jit
+def _plan_finish_kernel(
+    perm_ptr,
+    weights_ptr,
+    gather_ids_ptr,
+    probs_ptr,
+    perm64_ptr,
+    inv_ptr,
+    pairs,
+    seq_len,
+    top_k: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    pos = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = pos < pairs
+    pair = tl.load(perm_ptr + pos, mask=mask, other=0)
+    token = (pair // top_k) % seq_len
+    tl.store(gather_ids_ptr + pos, token.to(tl.int32), mask=mask)
+    weight = tl.load(weights_ptr + pair, mask=mask, other=0.0)
+    tl.store(probs_ptr + pos, weight, mask=mask)
+    tl.store(perm64_ptr + pos, pair.to(tl.int64), mask=mask)
+    tl.store(inv_ptr + pair, pos.to(tl.int64), mask=mask)
+
+
+def build_route_plan_triton(
+    ids: Tensor,
+    weights: Tensor,
+    num_experts: int,
+) -> Magi2RoutePlan:
+    """Build the stable global route plan on Triton (cross-platform CUDA/ROCm)."""
+    if not isinstance(ids, Tensor) or ids.dtype not in (torch.int16, torch.int32, torch.int64):
+        raise TypeError("ids must be an integer tensor")
+    if not isinstance(weights, Tensor) or weights.dtype != torch.float32:
+        raise TypeError("weights must be float32")
+    if ids.dim() != 3 or ids.shape[-1] != TOP_K:
+        raise TypeError(f"ids must be [H, S, {TOP_K}]")
+    heads, seq_len, _ = ids.shape
+    if weights.shape != (heads, seq_len, TOP_K):
+        raise ValueError(f"weights must have shape ({heads}, {seq_len}, {TOP_K})")
+    if weights.device != ids.device:
+        raise ValueError("weights and ids must be on the same device")
+    if not ids.is_cuda:
+        raise ValueError("Triton MAGI-2 route plan requires GPU tensors")
+    if isinstance(num_experts, bool) or not isinstance(num_experts, int) or num_experts < TOP_K:
+        raise ValueError(f"num_experts must be an integer >= {TOP_K}, got {num_experts!r}")
+    if heads * num_experts >= (1 << 31):
+        raise ValueError("Triton MAGI-2 route plan expert table exceeds int32 indexing")
+    pairs = heads * seq_len * TOP_K
+    if pairs >= (1 << 31):
+        raise ValueError("Triton MAGI-2 route plan pair count exceeds int32 indexing")
+
+    device = ids.device
+    total_experts = heads * num_experts
+    gather_ids = torch.empty(pairs, dtype=torch.int32, device=device)
+    probs_sorted = torch.empty(pairs, dtype=torch.float32, device=device)
+    offsets = torch.zeros(total_experts + 1, dtype=torch.int64, device=device)
+    perm64 = torch.empty(pairs, dtype=torch.int64, device=device)
+    inv = torch.empty(pairs, dtype=torch.int64, device=device)
+    if pairs == 0:
+        return Magi2RoutePlan(
+            gather_ids=gather_ids,
+            probs_sorted=probs_sorted,
+            expert_offsets=offsets,
+            perm=perm64,
+            inv=inv,
+            num_heads=heads,
+            seq_len=seq_len,
+            num_experts=num_experts,
+        )
+
+    ids_c = ids.to(torch.int32).contiguous()
+    weights_c = weights.contiguous()
+    keys = torch.empty(pairs, dtype=torch.int32, device=device)
+    values = torch.empty(pairs, dtype=torch.int32, device=device)
+    _plan_build_keys_kernel[(triton.cdiv(pairs, 1024),)](
+        ids_c,
+        keys,
+        values,
+        pairs,
+        seq_len,
+        experts=num_experts,
+        top_k=TOP_K,
+        BLOCK=1024,
+    )
+
+    nbits = max(1, (total_experts - 1).bit_length())
+    chunk = max(128, min(4096, triton.next_power_of_2(triton.cdiv(pairs, 8192))))
+    ranks = torch.empty(pairs, dtype=torch.int32, device=device)
+    keys_b = torch.empty_like(keys)
+    values_b = torch.empty_like(values)
+    cur_keys, cur_values = keys, values
+    nxt_keys, nxt_values = keys_b, values_b
+    for shift in range(0, nbits, 4):
+        chunks = triton.cdiv(pairs, chunk)
+        counts = torch.empty((chunks, 16), dtype=torch.int32, device=device)
+        totals = torch.empty(16, dtype=torch.int32, device=device)
+        digit_offsets = torch.empty(16, dtype=torch.int32, device=device)
+        _plan_rank_counts_kernel[(chunks,)](cur_keys, ranks, counts, pairs, shift, CHUNK=chunk)
+        _plan_prefix_counts_kernel[(16,)](
+            counts,
+            totals,
+            chunks,
+            BLOCK_C=max(16, triton.next_power_of_2(chunks)),
+        )
+        _plan_digit_offsets_kernel[(1,)](totals, digit_offsets)
+        _plan_scatter_kernel[(chunks,)](
+            cur_keys,
+            cur_values,
+            ranks,
+            counts,
+            digit_offsets,
+            nxt_keys,
+            nxt_values,
+            pairs,
+            shift,
+            CHUNK=chunk,
+        )
+        cur_keys, nxt_keys = nxt_keys, cur_keys
+        cur_values, nxt_values = nxt_values, cur_values
+
+    _plan_offsets_kernel[(total_experts + 1,)](cur_keys, total_experts, pairs, offsets)
+    _plan_finish_kernel[(triton.cdiv(pairs, 1024),)](
+        cur_values,
+        weights_c,
+        gather_ids,
+        probs_sorted,
+        perm64,
+        inv,
+        pairs,
+        seq_len,
+        top_k=TOP_K,
+        BLOCK=1024,
+    )
+    return Magi2RoutePlan(
+        gather_ids=gather_ids,
+        probs_sorted=probs_sorted,
+        expert_offsets=offsets,
+        perm=perm64,
+        inv=inv,
+        num_heads=heads,
+        seq_len=seq_len,
+        num_experts=num_experts,
+    )
+
+
+__all__ = [
+    "build_route_plan_triton",
+    "route_backward_logits_triton",
+    "route_topk_triton",
+]

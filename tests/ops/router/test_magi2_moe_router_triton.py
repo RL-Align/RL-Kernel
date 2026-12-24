@@ -12,10 +12,12 @@ pytest.importorskip("triton")
 from rl_engine.kernels.ops.pytorch.router.magi2_moe_router import (  # noqa: E402
     DEFAULT_ROUTE_SCALE,
     TOP_K,
+    build_route_plan,
     route_backward_logits,
     route_topk,
 )
 from rl_engine.kernels.ops.triton.router.magi2_moe_router import (  # noqa: E402
+    build_route_plan_triton,
     route_backward_logits_triton,
     route_topk_triton,
 )
@@ -137,6 +139,9 @@ def test_triton_model_wrapper_and_strict_readback() -> None:
     got = router.backward_logits(logits, ids, d_weights, use_triton=True)
     ref = route_backward_logits(logits, ids, d_weights)
     assert _same_bits(got, ref)
+    plan = router.route_plan(ids, weights, use_triton=True)
+    ref_plan = build_route_plan(ids, weights, num_experts=16)
+    _assert_plan_equal(plan, ref_plan)
 
     profile = get_strict_backend_profile("cuda")
     shape = Magi2ShapeRequest(
@@ -166,6 +171,44 @@ def test_triton_model_wrapper_and_strict_readback() -> None:
     assert report.operators == (readback,)
 
 
+def _assert_plan_equal(got, ref) -> None:
+    assert got.num_heads == ref.num_heads
+    assert got.seq_len == ref.seq_len
+    assert got.num_experts == ref.num_experts
+    assert got.top_k == ref.top_k
+    assert torch.equal(got.gather_ids, ref.gather_ids)
+    assert _same_bits(got.probs_sorted, ref.probs_sorted)
+    assert torch.equal(got.expert_offsets, ref.expert_offsets)
+    assert torch.equal(got.perm, ref.perm)
+    assert torch.equal(got.inv, ref.inv)
+
+
+@pytest.mark.parametrize(
+    "heads,seq_len,experts",
+    [(2, 3, 16), (2, 4, 256), (1, 3, 384), (2, 0, 16)],
+)
+def test_triton_route_plan_matches_golden(heads: int, seq_len: int, experts: int) -> None:
+    torch.manual_seed(91 + experts + seq_len)
+    logits = torch.randn(heads, max(seq_len, 1), experts, device="cuda", dtype=torch.float32)
+    bias = torch.randn(heads, experts, device="cuda", dtype=torch.float32) * 0.1
+    weights, ids = route_topk(logits, bias)
+    if seq_len == 0:
+        ids = ids[:, :0]
+        weights = weights[:, :0]
+    got = build_route_plan_triton(ids, weights, experts)
+    ref = build_route_plan(ids, weights, experts)
+    _assert_plan_equal(got, ref)
+
+
+def test_triton_route_plan_empty_experts() -> None:
+    ids = torch.zeros(2, 3, TOP_K, device="cuda", dtype=torch.int32)
+    ids[1, :, :] = 5
+    weights = torch.rand(2, 3, TOP_K, device="cuda", dtype=torch.float32)
+    got = build_route_plan_triton(ids, weights, 16)
+    ref = build_route_plan(ids, weights, 16)
+    _assert_plan_equal(got, ref)
+
+
 def test_triton_route_input_validation() -> None:
     logits = torch.zeros(1, 2, 16, device="cuda", dtype=torch.float32)
     bias = torch.zeros(1, 16, device="cuda", dtype=torch.float32)
@@ -185,3 +228,7 @@ def test_triton_route_input_validation() -> None:
         route_backward_logits_triton(logits, ids.long().float(), d_weights)
     with pytest.raises(ValueError):
         route_backward_logits_triton(logits, ids, d_weights[:, :1])
+    with pytest.raises(ValueError):
+        build_route_plan_triton(ids, d_weights, 4)
+    with pytest.raises(ValueError):
+        build_route_plan_triton(ids.cpu(), d_weights.cpu(), 16)
