@@ -33,7 +33,7 @@ Pair = tuple[torch.Tensor, torch.Tensor]
 DenoiseFn = Callable[[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, bool], Pair]
 # ``guide(step, sigma_v, sigma_a, velocity, call_null) -> (velocity_v, velocity_a)`` owns the
 # guidance arithmetic (row 16) and leaves the sigmas alone. At a step that guides a stream it
-# calls ``call_null(guided)`` once, where ``guided`` names the streams it guides.
+# calls ``call_null(scales)`` once with the guidance scales that it applies.
 GuideFn = Callable[[int, torch.Tensor, torch.Tensor, Pair, Callable[[StreamGuidance], Pair]], Pair]
 
 
@@ -55,16 +55,16 @@ def _run_rollout(denoise, guide, manifest, store, on_pair, **options):
     if [schedule.video_sigmas, schedule.audio_sigmas] != tables:
         raise ValueError(f"the schedule's sigmas are not those of {schedule.num_steps} steps")
 
-    def check_guidance(step, guided):
-        if guided != (planned := schedule.guidance[step]):
-            raise ValueError(f"step {step}: {guided}, the schedule has {planned}")
+    def check_guidance(step, scales):
+        if scales != (planned := schedule.guidance[step]):
+            raise ValueError(f"step {step}: {scales}, the schedule has {planned}")
 
     def velocity_fn(video, audio, sigma_v, sigma_a, step):
         null = None
 
-        def call_null(guided):
+        def call_null(scales):
             nonlocal null
-            check_guidance(step, guided)
+            check_guidance(step, scales)
             null = denoise(video, audio, sigma_v, sigma_a, step, True)
             on_pair(step, "null_velocity", null)
             return null
@@ -75,12 +75,14 @@ def _run_rollout(denoise, guide, manifest, store, on_pair, **options):
         on_pair(step, "cond_velocity", velocity)
         velocity = guide(step, sigma_v, sigma_a, velocity, call_null)
         if null is None:
-            check_guidance(step, StreamGuidance(False, False))
+            check_guidance(step, StreamGuidance(1.0, 1.0))
         on_pair(step, "guided_velocity", velocity)
         return velocity
 
     initial = (store.load(manifest.inputs[name]) for name in INITIAL_LATENT_INPUTS.values())
-    video, audio, draws = base.rollout(velocity_fn, *initial, steps=schedule.num_steps, **options)
+    video, audio, draws = base.rollout(
+        velocity_fn, *initial, steps=schedule.num_steps, eta=schedule.eta, **options
+    )
     on_pair(schedule.num_steps - 1, "latent_after", (video, audio))
     return (video, audio), draws
 
@@ -94,7 +96,7 @@ def record(
 ) -> StepLedger:
     """Run the rollout, put every tensor into ``store`` and return the sealed ledger.
 
-    ``options`` are ``seed``, ``draws`` and ``eta`` of the row 04 ``rollout``.
+    ``options`` are ``seed`` and ``draws`` of the row 04 ``rollout``.
     """
     schedule = manifest.schedule
     assert schedule is not None
@@ -105,7 +107,7 @@ def record(
 
     _, draws = _run_rollout(denoise, guide, manifest, store, on_pair, **options)
     records: list[StepRecord] = []
-    for i, (fields, guided) in enumerate(zip(steps, schedule.guidance, strict=True)):
+    for i, (fields, scales) in enumerate(zip(steps, schedule.guidance, strict=True)):
         noise = (NoiseDraw(stream, store.put(draw)) for step, stream, draw in draws if step == i)
         called = fields["null_velocity"] is not None
         if records:
@@ -115,7 +117,7 @@ def record(
                 step=i,
                 sigma_video=(schedule.video_sigmas[i], schedule.video_sigmas[i + 1]),
                 sigma_audio=(schedule.audio_sigmas[i], schedule.audio_sigmas[i + 1]),
-                guidance=StepGuidance(guided.video, guided.audio, called),
+                guidance=StepGuidance(scales.video, scales.audio, called),
                 renoise_draws=tuple(noise),
                 **fields,
             )
@@ -131,7 +133,6 @@ def replay(
     store: TensorStore,
     *,
     checkpoint: ArtifactRef,
-    eta: float = base.ETA,
 ) -> Pair:
     """Replay ``ledger`` through ``denoise`` and return the final latents.
 
@@ -157,4 +158,4 @@ def replay(
         for step in ledger.steps
         for draw in step.renoise_draws
     ]
-    return _run_rollout(denoise, guide, manifest, store, on_pair, draws=draws, eta=eta)[0]
+    return _run_rollout(denoise, guide, manifest, store, on_pair, draws=draws)[0]

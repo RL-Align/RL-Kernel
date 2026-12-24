@@ -46,7 +46,6 @@ pytestmark = pytest.mark.unit
 NUM_STEPS = base_schedule_rng.STEPS
 VIDEO_SHAPE = (1, 4, 2, 3, 5)
 AUDIO_SHAPE = (1, 6, 4)
-CFG_SCALES = {"video": 3.0, "audio": 7.0}
 CPU_PROFILE = {
     "profile_id": "synthetic-cpu-v1",
     "device": {"kind": "cpu", "name": "synthetic", "count": 1},
@@ -97,9 +96,14 @@ def _make_schedule() -> Schedule:
         video_sigmas=tuple(video),
         audio_sigmas=tuple(audio),
         guidance=tuple(
-            StreamGuidance(video=0.5 <= video[i] <= 1.0, audio=0.3 <= audio[i] <= 1.0)
+            StreamGuidance(
+                video=3.0 if video[i] > 0.85 else 6.0 if video[i] >= 0.5 else 1.0,
+                audio=7.0 if audio[i] >= 0.3 else 1.0,
+            )
             for i in range(NUM_STEPS)
         ),
+        video_cfg_rescale=0.0,
+        eta=1.0,
     )
 
 
@@ -119,6 +123,8 @@ def _make_manifest(
             "audio_latent_init": store.put(latents["audio"]),
             "text_features": store.put(text),
             "text_mask": store.put(torch.tensor([[True, True, False]])),
+            "null_text_features": store.put(torch.zeros_like(text)),
+            "null_text_mask": store.put(torch.tensor([[True, False, False]])),
         },
         schedule=_make_schedule(),
         fps=24,
@@ -135,24 +141,24 @@ def _make_step(
     latents: dict[str, torch.Tensor],
     noise_gen: torch.Generator,
 ) -> tuple[StepRecord, dict[str, torch.Tensor]]:
-    """One stub-denoiser update: CFG on active streams, Euler step, video-then-audio re-noise."""
-    flags = schedule.guidance[step]
-    active = flags.video or flags.audio
+    """One stub-denoiser update at eta 1: CFG on active streams, video-then-audio re-noise."""
+    scales = schedule.guidance[step]
+    active = scales != StreamGuidance(1.0, 1.0)
     sigmas = {"video": schedule.video_sigmas, "audio": schedule.audio_sigmas}
     cond = {k: (0.5 * v.float()).to(torch.bfloat16) for k, v in latents.items()}
     null = {k: (0.25 * v.float()).to(torch.bfloat16) for k, v in latents.items()}
     guided, after, draws = {}, {}, []
     for stream in STREAMS:
         velocity = cond[stream].float()
-        if getattr(flags, stream):
-            velocity = null[stream].float() + CFG_SCALES[stream] * (velocity - null[stream].float())
+        if (scale := getattr(scales, stream)) != 1:
+            velocity = null[stream].float() + scale * (velocity - null[stream].float())
         guided[stream] = velocity.to(torch.bfloat16)
-        dt = sigmas[stream][step + 1] - sigmas[stream][step]
-        latent = latents[stream].float() + dt * guided[stream].float()
+        sigma, next_sigma = sigmas[stream][step : step + 2]
+        latent = latents[stream].float() - sigma * guided[stream].float()
         if step < NUM_STEPS - 1:
             noise = torch.randn(latents[stream].shape, generator=noise_gen).to(torch.bfloat16)
             draws.append(NoiseDraw(stream=stream, noise=store.put(noise)))
-            latent = latent + 0.01 * noise.float()
+            latent = (1 - next_sigma) * latent + next_sigma * noise.float()
         after[stream] = latent.to(torch.bfloat16)
 
     def pair(tensors: dict[str, torch.Tensor]) -> StreamPair:
@@ -162,9 +168,7 @@ def _make_step(
         step=step,
         sigma_video=sigmas["video"][step : step + 2],
         sigma_audio=sigmas["audio"][step : step + 2],
-        guidance=StepGuidance(
-            video_active=flags.video, audio_active=flags.audio, null_call_executed=active
-        ),
+        guidance=StepGuidance(video=scales.video, audio=scales.audio, null_call_executed=active),
         cond_velocity=pair(cond),
         null_velocity=pair(null) if active else None,
         guided_velocity=pair(guided),
@@ -391,13 +395,21 @@ def test_negative_manifest_identity_rejected(report) -> None:
         r"ledger\.manifest_digest: ledger names",
     )
     _assert_rejected(
-        report, lambda raw: _inputs(raw).pop("text_mask"), r"inputs\.text_mask is missing"
-    )
-    _assert_rejected(
         report,
         lambda raw: _swap(_manifest(raw)["schedule"]["video_sigmas"], 5, 6),
         r"manifest\.schedule: video_sigmas must be non-increasing",
     )
+    _assert_rejected(
+        report,
+        lambda raw: _manifest(raw).update(schedule=None),
+        r"manifest: schedule must be a Schedule",
+    )
+    for name in ("video_cfg_rescale", "eta"):
+        _assert_rejected(
+            report,
+            lambda raw, name=name: _manifest(raw)["schedule"].update({name: None}),
+            rf"manifest\.schedule: {name} must be a finite number",
+        )
     _assert_rejected(
         report,
         lambda raw: _manifest(raw).update(text_msak=1),
@@ -430,6 +442,16 @@ def test_negative_ledger_sampler_order_rejected(report) -> None:
         report,
         lambda raw: _steps(raw)[-1]["guidance"].update(null_call_executed=True),
         r"null_call_executed is True but guidance active=False",
+    )
+    _assert_rejected(
+        report,
+        lambda raw: _steps(raw)[-1]["guidance"].update(audio=0.0),
+        r"null_call_executed is False but guidance active=True",
+    )
+    _assert_rejected(
+        report,
+        lambda raw: _steps(raw)[-1]["guidance"].update(video=True),
+        r"steps\[29\]\.guidance: video must be a finite number",
     )
 
     # Swapping two tensor roles keeps every record valid but breaks the digest chain.
@@ -472,6 +494,16 @@ def test_negative_ledger_disagrees_with_manifest(report) -> None:
         lambda raw: (_steps(raw)[3]["sigma_video"].__setitem__(1, 0.0), _reseal_ledger(raw)),
         r"ledger\.steps\[3\]\.sigma_video: does not match the manifest sigma table",
     )
+    # RFC ablation A06: another guidance scale for one stream at one step.
+    for stream in STREAMS:
+        _assert_rejected(
+            report,
+            lambda raw, stream=stream: (
+                _steps(raw)[3]["guidance"].update({stream: 5.0}),
+                _reseal_ledger(raw),
+            ),
+            rf"ledger\.steps\[3\]\.guidance\.{stream}: does not match the manifest",
+        )
 
 
 def test_negative_ledger_tensor_flow_rejected(report) -> None:
@@ -514,7 +546,7 @@ def test_negative_ledger_tensor_flow_rejected(report) -> None:
         swap_noise,
         r"ledger\.steps\[3\]\.renoise_draws\[0\]\.noise: shape \[1, 6, 4\] != video latent",
     )
-    for name in ("video_latent_init", "audio_latent_init", "text_features"):
+    for name in report.manifest.inputs:
         _assert_rejected(
             report, lambda raw, name=name: _inputs(raw).pop(name), rf"inputs\.{name} is missing"
         )
@@ -528,6 +560,28 @@ def test_negative_ledger_tensor_flow_rejected(report) -> None:
         lambda raw: _inputs(raw)["text_features"].update(dtype="int64"),
         r"inputs\.text_features must be floating, got 'int64'",
     )
+    _assert_rejected(
+        report,
+        lambda raw: _inputs(raw)["null_text_features"].update(dtype="float64"),
+        r"inputs\.null_text_features: float64 .* != text_features ",
+    )
+    _assert_rejected(
+        report,
+        lambda raw: _inputs(raw)["null_text_mask"].update(shape=[1, 2]),
+        r"inputs\.null_text_mask: bool \[1, 2\] != text_mask bool \[1, 3\]",
+    )
+
+
+def test_null_text(report) -> None:
+    """A manifest needs the null text as soon as one step guides one stream, and only then."""
+    manifest = report.manifest
+    inputs = {name: manifest.inputs[name] for name in manifest.inputs if "null" not in name}
+    unguided = (StreamGuidance(1.0, 1.0),) * NUM_STEPS
+    replace(manifest, inputs=inputs, schedule=replace(manifest.schedule, guidance=unguided))
+    for last in (StreamGuidance(1.0, 0.0), StreamGuidance(0.0, 1.0)):
+        schedule = replace(manifest.schedule, guidance=(*unguided[1:], last))
+        with pytest.raises(EvidenceError, match=r"inputs\.null_text_features is missing"):
+            replace(manifest, inputs=inputs, schedule=schedule)
 
 
 def _record(shape: tuple[int, ...], dtype: torch.dtype) -> dict:
@@ -839,6 +893,10 @@ def test_synthetic_report_round_trips_and_validates(tmp_path, report, store) -> 
     # The manifest and the ledger are also standalone documents.
     for document in (report.manifest, report.ledger):
         assert parse_evidence(json.loads(document.to_json())).to_json() == document.to_json()
+
+    # The released rescale, which the stub denoiser of the report does not apply.
+    schedule = replace(report.manifest.schedule, video_cfg_rescale=0.7)
+    assert Schedule.from_dict(schedule.to_dict()) == schedule
 
     # The same seed rebuilds byte-identical evidence.
     again = _make_synthetic_report(TensorStore(tmp_path / "again"))

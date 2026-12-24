@@ -29,7 +29,8 @@ from rl_engine.reference.sana_video25.base_schedule_rng import initial_noise, ro
 pytestmark = pytest.mark.unit
 STEPS, NOISE = 5, initial_noise((2, 2, 1, 2, 2), (2, 3, 2), 3)
 SIGMAS = [table.tolist() for table in sigma_tables(STEPS)]
-GUIDANCE = tuple(StreamGuidance(video=i < 2, audio=i < 1) for i in range(STEPS))
+GUIDANCE = (StreamGuidance(3, 2), StreamGuidance(3, 1), *[StreamGuidance(1, 1)] * 3)
+ETA = 0.5  # not the default of row 04
 ALL_CALLS = [(0, False), (0, True), (1, False), (1, True), (2, False), (3, False), (4, False)]
 CHECKPOINT = ArtifactRef("fixture", "none", 0, "0" * 64)
 PROFILE = {
@@ -56,17 +57,20 @@ class Stub:
         return v, k * audio.roll(1, dims=1) + 0.25 * sigma_a[:, None, None]
 
 
-def make_guide(video_above=0.96, audio_above=0.95):
+def make_guide(video_above=0.96, audio_above=0.95, video_scale=3, audio_scale=2):
     def guide(step, sigma_v, sigma_a, velocity, call_null):
         check_sigmas(step, sigma_v, sigma_a)
-        flags = bool(sigma_v[0] > video_above), bool(sigma_a[0] > audio_above)
-        if not any(flags):
+        scales = (
+            video_scale if sigma_v[0] > video_above else 1,
+            audio_scale if sigma_a[0] > audio_above else 1,
+        )
+        if scales == (1, 1):
             return velocity
-        null = call_null(StreamGuidance(*flags))
+        null = call_null(StreamGuidance(*scales))
         # Written into the null velocity, as a real guide may.
         return tuple(
-            n.mul_(-1.0).add_(v, alpha=2.0) if guided else v
-            for v, n, guided in zip(velocity, null, flags, strict=True)
+            n.mul_(1 - scale).add_(v, alpha=scale)
+            for v, n, scale in zip(velocity, null, scales, strict=True)
         )
 
     return guide
@@ -87,6 +91,8 @@ def manifest(store):
         "audio_latent_init": NOISE[1],
         "text_features": torch.zeros(1, 3, 8),
         "text_mask": torch.ones(1, 3, dtype=torch.bool),
+        "null_text_features": torch.zeros(1, 3, 8),
+        "null_text_mask": torch.ones(1, 3, dtype=torch.bool),
     }
     revision = SourceRevision("synthetic", "synthetic")
     return EvidenceManifest.create(
@@ -98,7 +104,7 @@ def manifest(store):
         artifacts={"other": replace(CHECKPOINT, id="other"), "weights": CHECKPOINT},
         adapter=AdapterProvenance.base("weights"),
         inputs={name: store.put(tensor) for name, tensor in inputs.items()},
-        schedule=Schedule(STEPS, *SIGMAS, GUIDANCE),
+        schedule=Schedule(STEPS, *SIGMAS, GUIDANCE, video_cfg_rescale=0.0, eta=ETA),
         fps=24,
         prompt_id="synthetic",
         tool="tests",
@@ -134,11 +140,11 @@ def test_record(manifest, ledger, store):
             return velocity
 
         pairs.append(pair((video, audio)))
-        velocity = GUIDE(step, sigma_v, sigma_a, call(False), lambda guided: call(True))
+        velocity = GUIDE(step, sigma_v, sigma_a, call(False), lambda scales: call(True))
         pairs.append(pair(velocity))
         return velocity
 
-    *final, draws = rollout(velocity_fn, *NOISE, 7, steps=STEPS)
+    *final, draws = rollout(velocity_fn, *NOISE, 7, steps=STEPS, eta=ETA)
     names = ("latent_before", "cond_velocity", "null_velocity", "guided_velocity")
     recorded = (getattr(step, name) for step in ledger.steps for name in names)
     assert [p for p in recorded if p] == pairs
@@ -233,25 +239,21 @@ def test_sigmas(manifest, ledger, store, stream):
     expect_reject(manifest, other, store, rf"steps\[0\].sigma_{stream}")
 
 
-@pytest.mark.parametrize("eta", [0.0, 0.5])
-def test_eta(manifest, ledger, store, eta):
-    expect_reject(manifest, ledger, store, "step 0: video latent_after", 2, eta=eta)
-    other = ref.record(Stub(), GUIDE, manifest, store, seed=7, eta=eta)
-    ref.replay(Stub(), GUIDE, manifest, other, store, checkpoint=CHECKPOINT, eta=eta)
-
-
 @pytest.mark.parametrize(
-    ("bounds", "message", "calls"),
+    ("change", "message", "calls"),
     [
-        ({"video_above": 1.0}, r"step 0: .*video=False.* has .*video=True", 1),
-        ({"video_above": 0.99}, r"step 1: .*video=False.* has .*video=True", 3),
-        ({"audio_above": 0.9}, r"step 1: .*audio=True.* has .*audio=False", 3),
-        ({"video_above": 0.94}, r"step 2: .*video=True.* has .*video=False", 5),
+        ({"video_scale": 4}, r"step 0: .*video=4.0.* has .*video=3.0", 1),
+        ({"audio_scale": 3}, r"step 0: .*audio=3.0.* has .*audio=2.0", 1),
+        ({"video_above": 1.0}, r"step 0: .*video=1.0.* has .*video=3.0", 1),
+        ({"video_above": 0.99}, r"step 1: .*video=1.0.* has .*video=3.0", 3),
+        ({"audio_above": 0.9}, r"step 1: .*audio=2.0.* has .*audio=1.0", 3),
+        ({"video_above": 0.94}, r"step 2: .*video=3.0.* has .*video=1.0", 5),
     ],
-    ids=["one stream", "call missing", "other stream", "extra call"],
+    ids=["video scale", "audio scale", "one stream", "call missing", "other stream", "extra call"],
 )
-def test_guidance_flag(manifest, ledger, store, bounds, message, calls):
-    guide = make_guide(**bounds)
+def test_guidance(manifest, ledger, store, change, message, calls):
+    """RFC ablation A06: another scale or interval is refused at the first step it changes."""
+    guide = make_guide(**change)
     expect_reject(manifest, ledger, store, message, calls, guide=guide)
     with pytest.raises(ValueError, match=message):
         ref.record(Stub(), guide, manifest, store)
