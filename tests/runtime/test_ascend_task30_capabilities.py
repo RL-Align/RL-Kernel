@@ -425,6 +425,18 @@ class _MixedContainerOutputOp(_FakeOpBase):
         return (x, x.to(torch.int64))
 
 
+class _StructuredSamplingReturnOp(_FakeOpBase):
+    backend_id = "test.ascend.structsamp.v1"
+
+    def __init__(self, output_factory: Any) -> None:
+        super().__init__()
+        self._output_factory = output_factory
+
+    def __call__(self, x: torch.Tensor) -> Any:
+        self.last_run = {"forward_kernel": "approved_kernel", "fallback": False}
+        return self._output_factory(x)
+
+
 class _UninstrumentedOp:
     backend_id = "test.ascend.uninst.v1"
 
@@ -937,6 +949,119 @@ class TestRuntimeExecutionInspection:
         )
         out_i, insp_i = s_ok_i.execute_verified(r_ok_i, s_ok_i.instantiate(r_ok_i), x)
         assert out_i.dtype == torch.int64 and insp_i.passed is True
+
+    def test_codex_r4_structured_sampling_completeness_and_accessor_exceptions(self):
+        from types import SimpleNamespace
+
+        req_samp = OperatorRequirements(
+            device="cpu", dtype="float32",
+            workload=WorkloadRequirements((2, 4), "contiguous"),
+        )
+        logits = torch.randn(2, 4, dtype=torch.float32)
+
+        def _valid_fields(x: torch.Tensor) -> dict[str, Any]:
+            b, v = x.shape
+            return {
+                "token_ids": torch.zeros(b, dtype=torch.int64),
+                "token_logprobs": torch.zeros(b, dtype=torch.float32),
+                "log_probs": torch.zeros(b, v, dtype=torch.float32),
+                "probs": torch.full((b, v), 1.0 / v, dtype=torch.float32),
+                "keep_mask": torch.ones(b, v, dtype=torch.bool),
+            }
+
+        def _run_with_output(factory: Any):
+            desc = OperatorBackendDescriptor(
+                semantic_op="sampling", backend_id="test.ascend.structsamp.v1",
+                supported_targets=frozenset({"rollout"}), supported_devices=frozenset({"cpu"}),
+                supported_dtypes=frozenset({"float32"}), supported_topologies={"*": "*"},
+                determinism_or_alignment_properties={
+                    "numerical_contract_id": "contract.sampling.test.v1",
+                    "validated_workloads": {
+                        "cpu": {"shapes": ((2, 4),), "layouts": ("contiguous",)}
+                    },
+                    "expected_kernels": ("approved_kernel",),
+                    "output_contract": "structured_sampling",
+                    "strict_observable": True,
+                },
+                lifecycle=OperatorLifecycle.REQUEST,
+                implementation_class_or_factory=lambda: _StructuredSamplingReturnOp(factory),
+                fallback_policy=OperatorFallbackPolicy.ERROR,
+                version_or_build_fingerprint="v1",
+            )
+            sess = SemanticOperatorCatalog([desc]).session()
+            res = sess.resolve(
+                semantic_op="sampling", requested_backend="test.ascend.structsamp.v1",
+                target="rollout", requirements=req_samp,
+            )
+            inst = sess.instantiate(res)
+            return sess, res, inst
+
+        # Positive: all 5 required SamplingOutput fields present and valid -> passes.
+        s_ok, r_ok, i_ok = _run_with_output(lambda x: SimpleNamespace(**_valid_fields(x)))
+        _, insp_ok = s_ok.execute_verified(r_ok, i_ok, logits)
+        assert insp_ok.passed is True
+
+        # P1-1a: Object exposing only token_ids fails closed and names all 4 missing fields.
+        s_part, r_part, i_part = _run_with_output(
+            lambda x: SimpleNamespace(token_ids=torch.zeros(x.shape[0], dtype=torch.int64))
+        )
+        with pytest.raises(OperatorExecutionError) as exc_part:
+            s_part.execute_verified(r_part, i_part, logits)
+        joined = "; ".join(exc_part.value.inspection.deviation_reasons)
+        for missing in ("token_logprobs", "log_probs", "probs", "keep_mask"):
+            assert missing in joined
+
+        # P1-1b: Each of the 5 required fields missing (hasattr=False) OR None fails closed.
+        required = ("token_ids", "token_logprobs", "log_probs", "probs", "keep_mask")
+        for field_name in required:
+            def _missing_factory(x, omit=field_name):
+                data = _valid_fields(x)
+                del data[omit]
+                return SimpleNamespace(**data)
+
+            s_m, r_m, i_m = _run_with_output(_missing_factory)
+            with pytest.raises(OperatorExecutionError, match=field_name) as exc_m:
+                s_m.execute_verified(r_m, i_m, logits)
+            assert exc_m.value.inspection.passed is False
+
+            def _none_factory(x, null_field=field_name):
+                data = _valid_fields(x)
+                data[null_field] = None
+                return SimpleNamespace(**data)
+
+            s_n, r_n, i_n = _run_with_output(_none_factory)
+            with pytest.raises(OperatorExecutionError, match=field_name) as exc_n:
+                s_n.execute_verified(r_n, i_n, logits)
+            assert exc_n.value.inspection.passed is False
+
+        # P2-1: Property accessor raising RuntimeError is captured as a failed inspection
+        # (never escaping as raw RuntimeError).
+        class _BoomSamplingOutput:
+            def __init__(self, x: torch.Tensor) -> None:
+                self._base = _valid_fields(x)
+
+            @property
+            def token_ids(self) -> torch.Tensor:
+                raise RuntimeError("field accessor boom")
+
+            def __getattr__(self, name: str) -> Any:
+                if name in self._base:
+                    return self._base[name]
+                raise AttributeError(name)
+
+        s_boom, r_boom, i_boom = _run_with_output(_BoomSamplingOutput)
+        insp_direct = inspect_operator_execution(
+            r_boom, i_boom, output=_BoomSamplingOutput(logits), args=(logits,)
+        )
+        assert insp_direct.passed is False
+        assert any(
+            "token_ids" in r and "RuntimeError" in r and "field accessor boom" in r
+            for r in insp_direct.deviation_reasons
+        )
+        with pytest.raises(OperatorExecutionError, match="field accessor boom") as exc_boom:
+            s_boom.execute_verified(r_boom, i_boom, logits)
+        assert exc_boom.value.inspection.passed is False
+        assert any("token_ids" in r for r in exc_boom.value.inspection.deviation_reasons)
 
 
 class TestSelectorAndCacheIntegration:

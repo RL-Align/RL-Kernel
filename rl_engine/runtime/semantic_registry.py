@@ -1109,12 +1109,15 @@ def _resolve_verified_method(
 
 
 def _is_tensor_like(value: Any) -> bool:
-    return (
-        hasattr(value, "device")
-        and hasattr(value, "dtype")
-        and hasattr(value, "shape")
-        and hasattr(value, "is_floating_point")
-    )
+    try:
+        return (
+            hasattr(value, "device")
+            and hasattr(value, "dtype")
+            and hasattr(value, "shape")
+            and hasattr(value, "is_floating_point")
+        )
+    except Exception:
+        return False
 
 
 def _iter_tensors(value: Any) -> Iterable[Any]:
@@ -1210,6 +1213,8 @@ def _validate_runtime_output(
     output: Any,
     args: tuple[Any, ...],
     kwargs: Mapping[str, Any],
+    *,
+    method: str = "__call__",
 ) -> tuple[str, ...]:
     """Verify returned output tensor structure, device, dtype, layout, and shape."""
     reqs = resolution.requirements
@@ -1235,6 +1240,22 @@ def _validate_runtime_output(
         else (tuple(primary_float.shape) if primary_float is not None else None)
     )
 
+    def _read_field(obj: Any, attr: str, label: str) -> tuple[bool, Any]:
+        try:
+            val = getattr(obj, attr)
+        except AttributeError:
+            reasons.append(f"{label} missing required field {attr!r}")
+            return False, None
+        except Exception as exc:
+            reasons.append(
+                f"{label} field {attr!r} accessor raised {type(exc).__name__}: {exc}"
+            )
+            return False, None
+        if val is None:
+            reasons.append(f"{label} required field {attr!r} is None")
+            return False, None
+        return True, val
+
     def _check_tensor(
         tensor: Any,
         label: str,
@@ -1247,47 +1268,67 @@ def _validate_runtime_output(
             reasons.append(f"{label} must be a tensor, got {type(tensor).__name__}")
             if exp_dtypes:
                 for idx, sub in enumerate(_iter_tensors(tensor)):
-                    dt = _normalize_dtype(sub.dtype)
+                    try:
+                        dt = _normalize_dtype(sub.dtype)
+                    except Exception as exc:
+                        reasons.append(
+                            f"{label}[{idx}] dtype accessor raised {type(exc).__name__}: {exc}"
+                        )
+                        continue
                     if dt not in exp_dtypes:
                         reasons.append(
                             f"{label}[{idx}] dtype {dt!r} not in expected {sorted(exp_dtypes)!r}"
                         )
             return
-        dev = _normalize_device(getattr(tensor.device, "type", tensor.device))
+        try:
+            dev = _normalize_device(getattr(tensor.device, "type", tensor.device))
+            dt = _normalize_dtype(tensor.dtype)
+            shp = tuple(tensor.shape)
+            contig = bool(tensor.is_contiguous()) if check_contig else True
+        except Exception as exc:
+            reasons.append(f"{label} metadata accessor raised {type(exc).__name__}: {exc}")
+            return
         if expected_device != "*" and dev != expected_device:
             reasons.append(f"{label} device {dev!r} != resolved device {expected_device!r}")
-        if exp_dtypes:
-            dt = _normalize_dtype(tensor.dtype)
-            if dt not in exp_dtypes:
-                reasons.append(f"{label} dtype {dt!r} not in expected {sorted(exp_dtypes)!r}")
-        if exp_shape is not None and tuple(tensor.shape) != exp_shape:
-            reasons.append(f"{label} shape {tuple(tensor.shape)} != expected shape {exp_shape}")
-        if check_contig and not tensor.is_contiguous():
+        if exp_dtypes and dt not in exp_dtypes:
+            reasons.append(f"{label} dtype {dt!r} not in expected {sorted(exp_dtypes)!r}")
+        if exp_shape is not None and shp != exp_shape:
+            reasons.append(f"{label} shape {shp} != expected shape {exp_shape}")
+        if check_contig and not contig:
             reasons.append(f"{label} is not contiguous")
 
     if contract_kind == "structured_sampling":
-        checked = False
-        for attr, exp_s, exp_dt in (
-            ("token_ids", base_shape[:-1] if base_shape else None, frozenset({"int64", "int32"})),
-            ("token_logprobs", base_shape[:-1] if base_shape else None, frozenset({"float32"})),
-            ("log_probs", base_shape, frozenset({"float32"})),
-            ("probs", base_shape, frozenset({"float32"})),
-            ("keep_mask", base_shape, frozenset({"bool"})),
-        ):
-            val = getattr(output, attr, None)
-            if val is not None:
-                checked = True
+        if _is_tensor_like(output) and method in {"sample", "__call__"}:
+            _check_tensor(
+                output,
+                "output",
+                exp_shape=base_shape[:-1] if base_shape else None,
+                exp_dtypes=frozenset({"int64", "int32"}),
+            )
+            return tuple(reasons)
+        if type(output) is dict:
+            reasons.append("unexpected sampling output type dict")
+            return tuple(reasons)
+        if method == "apply_policy":
+            fields_spec = (
+                ("masked_logits", base_shape, frozenset({"float32"})),
+                ("keep_mask", base_shape, frozenset({"bool"})),
+                ("log_probs", base_shape, frozenset({"float32"})),
+                ("probs", base_shape, frozenset({"float32"})),
+            )
+        else:
+            lead_shape = base_shape[:-1] if base_shape else None
+            fields_spec = (
+                ("token_ids", lead_shape, frozenset({"int64", "int32"})),
+                ("token_logprobs", lead_shape, frozenset({"float32"})),
+                ("log_probs", base_shape, frozenset({"float32"})),
+                ("probs", base_shape, frozenset({"float32"})),
+                ("keep_mask", base_shape, frozenset({"bool"})),
+            )
+        for attr, exp_s, exp_dt in fields_spec:
+            ok, val = _read_field(output, attr, "structured_sampling")
+            if ok:
                 _check_tensor(val, f"output.{attr}", exp_shape=exp_s, exp_dtypes=exp_dt)
-        if not checked:
-            if _is_tensor_like(output):
-                _check_tensor(
-                    output,
-                    "output",
-                    exp_shape=base_shape[:-1] if base_shape else None,
-                    exp_dtypes=frozenset({"int64", "int32"}),
-                )
-            else:
-                reasons.append(f"unexpected sampling output type {type(output).__name__}")
         return tuple(reasons)
 
     if contract_kind == "structured_loss":
@@ -1298,10 +1339,8 @@ def _validate_runtime_output(
             ("entropy", ()),
             ("logp", base_shape[:-1] if base_shape else None),
         ):
-            val = getattr(output, attr, None)
-            if val is None:
-                reasons.append(f"loss output missing required field {attr!r}")
-            else:
+            ok, val = _read_field(output, attr, "structured_loss")
+            if ok:
                 _check_tensor(
                     val, f"output.{attr}", exp_shape=exp_s, exp_dtypes=frozenset({"float32"})
                 )
@@ -1430,7 +1469,7 @@ def inspect_operator_execution(
             f"observed kernel {observed_kernel!r} not in expected_kernels {tuple(allowed)!r}"
         )
     if output is not _MISSING_OUTPUT:
-        reasons.extend(_validate_runtime_output(resolution, output, args, kwargs))
+        reasons.extend(_validate_runtime_output(resolution, output, args, kwargs, method=method))
     return OperatorExecutionInspection(
         desc.semantic_op,
         desc.backend_id,
