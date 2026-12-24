@@ -91,11 +91,19 @@ Ascend NPU Dense operators (`selected_logprob`, `linear_logprob`, `det_gemm`,
   reasons, or `session.resolve_best(...)` to select a strictly qualified candidate
   and fail closed with complete per-candidate reasons if none qualifies.
 - Use `session.execute_verified(resolution, instance, ...)` (or `OperatorBridge.execute_verified`)
-  to audit actual runtime execution: it validates runtime tensor device/dtype/layout against
-  the resolution, verifies class-owned bound-method ownership, serializes per-instance telemetry
-  reset/invocation/inspection under a per-instance lock, requires fresh per-invocation telemetry
-  where declared, and fails closed in strict mode on undeclared fallback or deviation (including
-  on exceptional exits).
+  to audit actual runtime execution:
+  - Enforces an explicit descriptor `allowed_methods` allowlist (defaulting to `("__call__",)`)
+    and verifies class-owned bound-method ownership before invoking the callable.
+  - Validates runtime input tensor device, floating dtypes, declared `workload.shape`, and
+    contiguity against `resolution.requirements` before invocation.
+  - Serializes per-instance telemetry reset, invocation, and inspection under a per-instance
+    `RLock`, requiring a fresh per-invocation `last_run` record unless the descriptor explicitly
+    declares `execution_audit="fail_closed_native"`.
+  - Validates returned output provenance (tensor structure/device/dtype/shape/contiguity)
+    against the descriptor's `output_contract` (defaulting to `"same_as_input"`).
+  - Fails closed with `OperatorExecutionError` (with attached `OperatorExecutionInspection`)
+    on any input, method, telemetry, output, or exceptional-exit deviation (chaining the
+    original exception as `__cause__`).
 - Single-card Ascend 910B live verification (skipped cleanly on CPU-only hosts):
 
 ```bash

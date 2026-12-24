@@ -164,8 +164,43 @@ class _Choice(NamedTuple):
     reason: str
 
 
+def _normalize_optional_direction(direction: str | Enum | None) -> str | None:
+    if direction is None:
+        return None
+    val = direction.value if isinstance(direction, Enum) else direction
+    if not isinstance(val, str) or val.strip().lower() not in {
+        "forward",
+        "forward_backward",
+        "backward",
+    }:
+        raise ValueError(f"unsupported direction {direction!r}")
+    return val.strip().lower()
+
+
+def check_direction_compatibility(
+    cache_direction: str | Enum | None, workload_direction: str | Enum | None
+) -> str | None:
+    """Reconcile a selector/cache direction with requirements.workload.effective_direction."""
+    c_dir = _normalize_optional_direction(cache_direction)
+    w_dir = _normalize_optional_direction(workload_direction)
+    if c_dir is None:
+        return w_dir
+    if w_dir is None:
+        return c_dir
+    if (c_dir == "backward" and w_dir == "forward") or (
+        c_dir == "forward" and w_dir == "backward"
+    ):
+        raise ValueError(
+            f"direction {c_dir!r} conflicts with requirements.workload direction {w_dir!r}"
+        )
+    return w_dir
+
+
 def _workload_rejection(
-    workload: OperatorWorkloadKey, descriptor: OperatorBackendDescriptor
+    workload: OperatorWorkloadKey,
+    descriptor: OperatorBackendDescriptor,
+    *,
+    direction: str | None = None,
 ) -> str | None:
     decisions = evaluate_workload_decisions(
         device=workload.device_type,
@@ -173,6 +208,7 @@ def _workload_rejection(
         shape=workload.shape,
         layout=workload.layout,
         phase=workload.phase.value,
+        direction=direction,
         expert_token_counts=workload.expert_token_counts,
         speculative_draft_len=workload.speculative_draft_len,
         expected_contract_id=workload.numerical_contract_id,
@@ -217,7 +253,9 @@ def _checked_target(
     workload: OperatorWorkloadKey,
     requirements: OperatorRequirements,
     policy: SelectionPolicy,
-) -> str:
+    *,
+    direction: str | Enum | None = None,
+) -> tuple[str, str | None]:
     """Reject internally inconsistent requests before any candidate is resolved."""
     if workload.phase is not policy.phase:
         raise ValueError(f"workload phase {workload.phase} != policy phase {policy.phase}")
@@ -231,6 +269,9 @@ def _checked_target(
             "workload and requirements must agree on device, dtype, topology, and contract"
         )
     req_wl = requirements.workload
+    resolved_dir = check_direction_compatibility(
+        direction, req_wl.effective_direction if req_wl is not None else None
+    )
     if req_wl is not None:
         if (
             req_wl.shape != workload.shape
@@ -254,7 +295,7 @@ def _checked_target(
     target = _TARGET_BY_PHASE.get(policy.phase)
     if target is None:
         raise ValueError(f"unsupported execution phase {policy.phase!r}")
-    return target
+    return target, resolved_dir
 
 
 def _workspace_score(
@@ -362,6 +403,8 @@ class OperatorSelector:
         policy: SelectionPolicy,
         target: str,
         requested: Sequence[str] | None,
+        *,
+        direction: str | None = None,
     ) -> tuple[
         dict[str, OperatorResolution],
         dict[str, OperatorPerformanceRecord],
@@ -395,7 +438,7 @@ class OperatorSelector:
                 )
                 continue
 
-            reason = _workload_rejection(workload, descriptor)
+            reason = _workload_rejection(workload, descriptor, direction=direction)
             if reason is not None:
                 rejected.append(CandidateRejection(backend_id, "workload", reason))
                 continue
@@ -428,10 +471,13 @@ class OperatorSelector:
         requirements: OperatorRequirements,
         policy: SelectionPolicy,
         candidate_backends: Sequence[str] | None = None,
+        direction: str | Enum | None = None,
     ) -> SelectionDecision:
-        target = _checked_target(workload, requirements, policy)
+        target, resolved_dir = _checked_target(
+            workload, requirements, policy, direction=direction
+        )
         eligible, measurements, rejected = self._eligible(
-            workload, requirements, policy, target, candidate_backends
+            workload, requirements, policy, target, candidate_backends, direction=resolved_dir
         )
         if not eligible:
             raise OperatorSelectionError(

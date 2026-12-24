@@ -200,17 +200,26 @@ def _workload_domains(domains: Mapping[str, Any]) -> Mapping[str, Any]:
                 continue
             if any(value is not None and not valid(value) for value in choices):
                 raise ValueError(f"invalid {key} for {device!r}")
+        normalized_domain = dict(domain)
         for key, valid_set in (("phases", _VALID_PHASES), ("directions", _VALID_DIRECTIONS)):
             choices = domain.get(key)
             if choices is None or choices in ("*", "any"):
                 continue
-            if isinstance(choices, (tuple, list, set, frozenset)) and any(
-                value is not None
-                and not (isinstance(value, str) and value.strip().lower() in valid_set)
-                for value in choices
-            ):
-                raise ValueError(f"invalid {key} for {device!r}")
-        by_device[device] = domain
+            if isinstance(choices, (tuple, list, set, frozenset)):
+                norm_items = []
+                for value in choices:
+                    if value is None:
+                        norm_items.append(None)
+                        continue
+                    if not isinstance(value, str) or value.strip().lower() not in valid_set:
+                        raise ValueError(f"invalid {key} for {device!r}")
+                    norm_items.append(value.strip().lower())
+                normalized_domain[key] = (
+                    frozenset(norm_items)
+                    if isinstance(choices, (set, frozenset))
+                    else tuple(norm_items)
+                )
+        by_device[device] = MappingProxyType(normalized_domain)
     return MappingProxyType(by_device)
 
 
@@ -816,7 +825,8 @@ class OperatorSession:
             telemetry_reset = _reset_instance_telemetry(instance)
             try:
                 output = fn(*args, **kwargs)
-            except BaseException as exc:
+            except Exception as exc:
+                exc_reason = f"execution raised {type(exc).__name__}: {exc}"
                 inspection = inspect_operator_execution(
                     resolution,
                     instance,
@@ -825,13 +835,11 @@ class OperatorSession:
                     session_verified=session_ok,
                     telemetry_reset=telemetry_reset,
                     check_fresh_telemetry=False,
-                    extra_reasons=(*method_reasons, *input_reasons),
+                    extra_reasons=(*method_reasons, *input_reasons, exc_reason),
                 )
-                if resolution.strict and (
-                    inspection.fallback_detected or not inspection.passed
-                ):
+                if resolution.strict:
                     raise OperatorExecutionError(
-                        f"strict execution detected fallback/deviation before exception for "
+                        f"strict execution failed with {type(exc).__name__} for "
                         f"{descriptor.backend_id!r}: " + "; ".join(inspection.deviation_reasons),
                         inspection,
                     ) from exc
@@ -845,6 +853,9 @@ class OperatorSession:
                 session_verified=session_ok,
                 telemetry_reset=telemetry_reset,
                 check_fresh_telemetry=True,
+                output=output,
+                args=args,
+                kwargs=kwargs,
                 extra_reasons=(*method_reasons, *input_reasons),
             )
             if not inspection.passed and resolution.strict:
@@ -1044,6 +1055,10 @@ def _instance_lock(instance: Any) -> threading.RLock:
 
 def _reset_instance_telemetry(instance: Any) -> bool:
     """Reset per-invocation telemetry before calling an operator under lock."""
+    reset_fn = getattr(instance, "_reset_last_run", None)
+    if callable(reset_fn):
+        reset_fn()
+        return True
     runs = getattr(instance, "_runs", None)
     if runs is not None and isinstance(runs, threading.local):
         runs.latest = {}
@@ -1058,15 +1073,20 @@ def _reset_instance_telemetry(instance: Any) -> bool:
 def _resolve_verified_method(
     descriptor: OperatorBackendDescriptor, instance: Any, method: str
 ) -> tuple[Optional[Callable[..., Any]], tuple[str, ...]]:
-    """Verify that ``method`` resolves to a class-owned callable bound to ``instance``."""
+    """Verify that ``method`` is an allowlisted class-owned callable bound to ``instance``."""
     reasons: list[str] = []
     cls = type(instance)
     if not isinstance(method, str) or not method.strip():
         return None, ("method name must be a non-empty string",)
 
-    allowed = descriptor.determinism_or_alignment_properties.get("allowed_methods")
-    if isinstance(allowed, (tuple, list, set, frozenset)) and method not in allowed:
-        reasons.append(f"method {method!r} is not in allowed_methods {tuple(allowed)!r}")
+    raw_allowed = descriptor.determinism_or_alignment_properties.get("allowed_methods")
+    allowed = (
+        tuple(str(m) for m in raw_allowed)
+        if isinstance(raw_allowed, (tuple, list, set, frozenset)) and raw_allowed
+        else ("__call__",)
+    )
+    if method not in allowed:
+        reasons.append(f"method {method!r} is not in allowed_methods {allowed!r}")
 
     inst_dict = getattr(instance, "__dict__", None)
     if isinstance(inst_dict, dict) and method in inst_dict:
@@ -1088,8 +1108,17 @@ def _resolve_verified_method(
     return fn, tuple(reasons)
 
 
+def _is_tensor_like(value: Any) -> bool:
+    return (
+        hasattr(value, "device")
+        and hasattr(value, "dtype")
+        and hasattr(value, "shape")
+        and hasattr(value, "is_floating_point")
+    )
+
+
 def _iter_tensors(value: Any) -> Iterable[Any]:
-    if hasattr(value, "device") and hasattr(value, "dtype") and hasattr(value, "is_floating_point"):
+    if _is_tensor_like(value):
         yield value
         return
     if isinstance(value, (tuple, list)):
@@ -1103,14 +1132,20 @@ def _iter_tensors(value: Any) -> Iterable[Any]:
 def _validate_runtime_inputs(
     resolution: OperatorResolution, args: tuple[Any, ...], kwargs: Mapping[str, Any]
 ) -> tuple[str, ...]:
-    """Fail-closed validation of runtime tensor device, dtype, and layout against resolution."""
+    """Fail-closed validation of runtime tensor device, dtype, shape, and layout."""
     reqs = resolution.requirements
     props = resolution.descriptor.determinism_or_alignment_properties
     reasons: list[str] = []
     expected_device = reqs.device
     expected_dtype = reqs.dtype
-    uniform_float = bool(props.get("uniform_floating_input_dtype", False))
-    require_contiguous = reqs.workload is not None and reqs.workload.layout == "contiguous"
+    aux_dtypes = frozenset(
+        _normalize_dtype(d)
+        for d in props.get("auxiliary_float_dtypes", ())
+        if isinstance(d, str)
+    )
+    contract_kind = str(props.get("output_contract", "same_as_input"))
+    workload = reqs.workload
+    require_contiguous = workload is not None and workload.layout == "contiguous"
     tensors = [*_iter_tensors(args), *_iter_tensors(kwargs)]
     primary_float = None
 
@@ -1131,12 +1166,162 @@ def _validate_runtime_inputs(
                     )
                 if require_contiguous and not tensor.is_contiguous():
                     reasons.append("primary floating input is not contiguous")
-            elif uniform_float and expected_dtype != "*" and actual_dt != expected_dtype:
+            elif (
+                expected_dtype != "*"
+                and actual_dt != expected_dtype
+                and actual_dt not in aux_dtypes
+            ):
                 reasons.append(
                     f"floating input tensor[{idx}] dtype {actual_dt!r} != resolved dtype "
                     f"{expected_dtype!r}"
                 )
+
+    if workload is not None:
+        expected_shape = workload.shape
+        if contract_kind == "embedding":
+            if len(tensors) < 2:
+                reasons.append("embedding requires (token_ids, weight) tensor inputs")
+            else:
+                id_shape = tuple(tensors[0].shape)
+                w_shape = tuple(tensors[1].shape)
+                if id_shape != expected_shape[:-1] or len(w_shape) != 2 or (
+                    w_shape[-1] != expected_shape[-1]
+                ):
+                    reasons.append(
+                        f"embedding input shapes {id_shape}/{w_shape} != workload shape "
+                        f"{expected_shape}"
+                    )
+        else:
+            shape_tensor = primary_float if primary_float is not None else (
+                tensors[0] if tensors else None
+            )
+            if shape_tensor is None:
+                reasons.append(f"missing tensor input for declared workload shape {expected_shape}")
+            elif tuple(shape_tensor.shape) != expected_shape:
+                reasons.append(
+                    f"input shape {tuple(shape_tensor.shape)} != declared workload shape "
+                    f"{expected_shape}"
+                )
     return tuple(reasons)
+
+
+def _validate_runtime_output(
+    resolution: OperatorResolution,
+    output: Any,
+    args: tuple[Any, ...],
+    kwargs: Mapping[str, Any],
+) -> tuple[str, ...]:
+    """Verify returned output tensor structure, device, dtype, layout, and shape."""
+    reqs = resolution.requirements
+    props = resolution.descriptor.determinism_or_alignment_properties
+    reasons: list[str] = []
+    expected_device = reqs.device
+    expected_dtype = reqs.dtype
+    workload = reqs.workload
+    require_contiguous = workload is not None and workload.layout == "contiguous"
+    contract_kind = str(props.get("output_contract", "same_as_input"))
+    declared_out_dtypes = props.get("output_dtypes")
+    allowed_out_dtypes = (
+        frozenset(_normalize_dtype(d) for d in declared_out_dtypes)
+        if isinstance(declared_out_dtypes, (tuple, list, set, frozenset)) and declared_out_dtypes
+        else (frozenset({expected_dtype}) if expected_dtype != "*" else frozenset())
+    )
+
+    in_tensors = [*_iter_tensors(args), *_iter_tensors(kwargs)]
+    primary_float = next((t for t in in_tensors if t.is_floating_point()), None)
+    base_shape = (
+        workload.shape
+        if workload is not None
+        else (tuple(primary_float.shape) if primary_float is not None else None)
+    )
+
+    def _check_tensor(
+        tensor: Any,
+        label: str,
+        *,
+        exp_shape: Optional[tuple[int, ...]] = None,
+        exp_dtypes: Optional[frozenset[str]] = None,
+        check_contig: bool = False,
+    ) -> None:
+        if not _is_tensor_like(tensor):
+            reasons.append(f"{label} must be a tensor, got {type(tensor).__name__}")
+            return
+        dev = _normalize_device(getattr(tensor.device, "type", tensor.device))
+        if expected_device != "*" and dev != expected_device:
+            reasons.append(f"{label} device {dev!r} != resolved device {expected_device!r}")
+        if exp_dtypes and tensor.is_floating_point():
+            dt = _normalize_dtype(tensor.dtype)
+            if dt not in exp_dtypes:
+                reasons.append(f"{label} dtype {dt!r} not in expected {sorted(exp_dtypes)!r}")
+        if exp_shape is not None and tuple(tensor.shape) != exp_shape:
+            reasons.append(f"{label} shape {tuple(tensor.shape)} != expected shape {exp_shape}")
+        if check_contig and not tensor.is_contiguous():
+            reasons.append(f"{label} is not contiguous")
+
+    if contract_kind == "structured_sampling":
+        checked = False
+        for attr, exp_s, exp_dt in (
+            ("token_ids", base_shape[:-1] if base_shape else None, None),
+            ("token_logprobs", base_shape[:-1] if base_shape else None, frozenset({"float32"})),
+            ("log_probs", base_shape, frozenset({"float32"})),
+            ("probs", base_shape, frozenset({"float32"})),
+            ("keep_mask", base_shape, None),
+        ):
+            val = getattr(output, attr, None)
+            if val is not None:
+                checked = True
+                _check_tensor(val, f"output.{attr}", exp_shape=exp_s, exp_dtypes=exp_dt)
+        if not checked:
+            if _is_tensor_like(output):
+                _check_tensor(output, "output", exp_shape=base_shape[:-1] if base_shape else None)
+            else:
+                reasons.append(f"unexpected sampling output type {type(output).__name__}")
+        return tuple(reasons)
+
+    if contract_kind == "structured_loss":
+        for attr, exp_s in (
+            ("loss", ()),
+            ("policy", ()),
+            ("kl", ()),
+            ("entropy", ()),
+            ("logp", base_shape[:-1] if base_shape else None),
+        ):
+            val = getattr(output, attr, None)
+            if val is None:
+                reasons.append(f"loss output missing required field {attr!r}")
+            else:
+                _check_tensor(
+                    val, f"output.{attr}", exp_shape=exp_s, exp_dtypes=frozenset({"float32"})
+                )
+        return tuple(reasons)
+
+    exp_shape: Optional[tuple[int, ...]] = None
+    if contract_kind == "same_as_input":
+        exp_shape = base_shape
+    elif contract_kind == "reduce_last_dim":
+        exp_shape = base_shape[:-1] if base_shape is not None else None
+    elif contract_kind == "matmul":
+        if len(in_tensors) >= 2 and base_shape is not None:
+            exp_shape = base_shape[:-1] + (int(in_tensors[1].shape[-1]),)
+    elif contract_kind == "linear":
+        if len(in_tensors) >= 2 and base_shape is not None:
+            exp_shape = base_shape[:-1] + (int(in_tensors[1].shape[0]),)
+    elif contract_kind == "embedding":
+        exp_shape = base_shape
+        if exp_shape is None and len(in_tensors) >= 2:
+            exp_shape = tuple(in_tensors[0].shape) + (int(in_tensors[1].shape[-1]),)
+
+    _check_tensor(
+        output,
+        "output",
+        exp_shape=exp_shape,
+        exp_dtypes=allowed_out_dtypes,
+        check_contig=require_contiguous,
+    )
+    return tuple(reasons)
+
+
+_MISSING_OUTPUT = object()
 
 
 def inspect_operator_execution(
@@ -1148,9 +1333,12 @@ def inspect_operator_execution(
     session_verified: bool = True,
     telemetry_reset: bool = False,
     check_fresh_telemetry: bool = False,
+    output: Any = _MISSING_OUTPUT,
+    args: tuple[Any, ...] = (),
+    kwargs: Mapping[str, Any] = MappingProxyType({}),
     extra_reasons: Sequence[str] = (),
 ) -> OperatorExecutionInspection:
-    """Inspect runtime execution state for backend deviation or undeclared fallback."""
+    """Inspect runtime execution state and output provenance for deviation or fallback."""
     desc = resolution.descriptor
     props = desc.determinism_or_alignment_properties
     concrete = _reference(type(instance)) or repr(type(instance))
@@ -1221,7 +1409,7 @@ def inspect_operator_execution(
     ):
         allowed = tuple(str(k) for k in declared)
     require_telemetry = (
-        props.get("execution_audit") == "per_call_telemetry" or bool(allowed) or telemetry_reset
+        props.get("execution_audit") != "fail_closed_native" or bool(allowed) or telemetry_reset
     )
     if check_fresh_telemetry and require_telemetry and not has_fresh_telemetry:
         reasons.append("missing fresh per-invocation telemetry record in last_run")
@@ -1229,6 +1417,8 @@ def inspect_operator_execution(
         reasons.append(
             f"observed kernel {observed_kernel!r} not in expected_kernels {tuple(allowed)!r}"
         )
+    if output is not _MISSING_OUTPUT:
+        reasons.extend(_validate_runtime_output(resolution, output, args, kwargs))
     return OperatorExecutionInspection(
         desc.semantic_op,
         desc.backend_id,

@@ -22,7 +22,12 @@ from rl_engine.runtime.performance.schema import (
     _is_pos_int,
 )
 from rl_engine.runtime.performance.store import PerformanceStore
-from rl_engine.runtime.selector.policy import OperatorSelector, SelectionDecision, SelectionPolicy
+from rl_engine.runtime.selector.policy import (
+    OperatorSelector,
+    SelectionDecision,
+    SelectionPolicy,
+    check_direction_compatibility,
+)
 from rl_engine.runtime.semantic_registry import (
     JsonRecord,
     OperatorBackendDescriptor,
@@ -598,8 +603,13 @@ class SelectionCacheKey(JsonRecord):
             resolved_fp = computed
         if resolved_fp is None:
             raise ValueError("either policy or policy_fingerprint must be provided")
+        resolved_dir = ExecutionDirection(direction)
         resolved_req_fp = requirements_fingerprint
         if requirements is not None:
+            if requirements.workload is not None:
+                check_direction_compatibility(
+                    resolved_dir, requirements.workload.effective_direction
+                )
             computed_req = compute_requirements_fingerprint(requirements)
             if resolved_req_fp is not None and resolved_req_fp != computed_req:
                 raise ValueError("requirements_fingerprint disagrees with provided requirements")
@@ -1048,6 +1058,10 @@ class SelectionCache:
                     "cache key policy_fingerprint disagrees with SelectionPolicy"
                 )
         if requirements is not None:
+            if requirements.workload is not None:
+                check_direction_compatibility(
+                    key.direction, requirements.workload.effective_direction
+                )
             req_fp: str | None = compute_requirements_fingerprint(requirements)
             _check_fp_match(
                 key.requirements_fingerprint,
@@ -1113,6 +1127,8 @@ class SelectionCache:
             raise TypeError("selector must be an OperatorSelector")
         if not isinstance(workload, OperatorWorkloadKey):
             raise TypeError("workload must be an OperatorWorkloadKey")
+        if requirements.workload is not None:
+            check_direction_compatibility(key.direction, requirements.workload.effective_direction)
         req_fp = compute_requirements_fingerprint(requirements)
         cand_fp = compute_candidate_backends_fingerprint(
             selector, semantic_op=workload.semantic_op, candidate_backends=candidate_backends
@@ -1152,9 +1168,16 @@ class SelectionCache:
             )
             prev_digest = prev_key.digest() if inv_fields and prev_key is not None else None
 
+            sel_direction = (
+                requirements.workload.effective_direction
+                if requirements.workload is not None
+                and requirements.workload.effective_direction is not None
+                else None
+            )
             decision = selector.select(
                 workload=workload, requirements=requirements,
                 policy=policy, candidate_backends=candidate_backends,
+                direction=sel_direction,
             )
             if inv_fields:
                 reason = "invalidated:" + ",".join(inv_fields)

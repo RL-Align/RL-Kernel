@@ -377,7 +377,11 @@ def _ascend_npu_descriptors(
             shapes=npu_logp_shapes, workspace_bytes=npu_logp_ws,
             topologies=_ASCEND_SINGLE_CARD_TOPOLOGIES,
             execution_audit="per_call_telemetry",
-            extra={"expected_kernels": ("fused_logp_ascend", "fused_logp_ascend_with_lse")},
+            extra={
+                "expected_kernels": ("fused_logp_ascend", "fused_logp_ascend_with_lse"),
+                "output_contract": "reduce_last_dim",
+                "output_dtypes": ("float32", "bfloat16", "float16"),
+            },
         ),
         _ascend(
             "selected_logprob", "rlkernel.ascend.batch_invariant_logp.v1",
@@ -388,7 +392,11 @@ def _ascend_npu_descriptors(
             shapes=npu_logp_shapes, workspace_bytes=npu_logp_ws,
             dtypes=bf16_fp32, topologies=_ASCEND_SINGLE_CARD_TOPOLOGIES,
             execution_audit="per_call_telemetry",
-            extra={"expected_kernels": ("batch_invariant_logp_ascend",)},
+            extra={
+                "expected_kernels": ("batch_invariant_logp_ascend",),
+                "output_contract": "reduce_last_dim",
+                "output_dtypes": ("float32",),
+            },
         ),
         _ascend(
             "linear_logprob", "rlkernel.ascend.fused_linear_logp.v1",
@@ -398,6 +406,11 @@ def _ascend_npu_descriptors(
             contract_id="contract.linear_logprob.strict.v1",
             shapes=hidden_shapes, workspace_bytes=vocab_slab_ws, topologies=tp_1248,
             execution_audit="per_call_telemetry", uniform_float_dtype=True,
+            extra={
+                "allowed_methods": ("apply",),
+                "output_contract": "reduce_last_dim",
+                "output_dtypes": ("float32",),
+            },
         ),
         _ascend(
             "det_gemm", "rlkernel.ascend.det_gemm.bf16_tree.v1",
@@ -411,6 +424,8 @@ def _ascend_npu_descriptors(
                 "accumulation_dtype": "float32_leaf_bf16_node", "k_chunk_size": 32,
                 "max_reduction_len": 33554432, "supports_bias": True,
                 "supports_empty_inputs": True, "tp_half_k_bitwise": True, "split_k": False,
+                "output_contract": "matmul", "output_dtypes": ("bfloat16", "float32"),
+                "auxiliary_float_dtypes": ("float32",),
             },
         ),
         _ascend(
@@ -423,6 +438,7 @@ def _ascend_npu_descriptors(
             extra={
                 "accumulation_dtype": "float32", "k_chunk_size": 64,
                 "supports_bias": True, "supports_empty_inputs": True, "split_k": False,
+                "output_contract": "matmul", "output_dtypes": ("float32", "bfloat16", "float16"),
             },
         ),
         _ascend(
@@ -435,7 +451,13 @@ def _ascend_npu_descriptors(
             shapes=sampling_shapes, workspace_bytes=sampling_ws,
             phases=("prefill", "decode", "verify"), directions=("forward",),
             implementation_kind="reference", required_caps=("fp32",), supports_backward=False,
-            extra={"tie_breaking_rule": TIE_BREAKING_RULE, "transform_rules": TRANSFORM_RULES},
+            extra={
+                "tie_breaking_rule": TIE_BREAKING_RULE, "transform_rules": TRANSFORM_RULES,
+                "allowed_methods": (
+                    "__call__", "sample_with_logprobs", "apply_policy", "sample",
+                ),
+                "output_contract": "structured_sampling",
+            },
         ),
         OperatorBackendDescriptor(
             semantic_op="sampling",
@@ -481,6 +503,10 @@ def _ascend_npu_descriptors(
             dtypes=bf16_fp32, targets=frozenset({"training"}),
             phases=("train",), implementation_kind="hybrid_torch_npu_and_ascend_c",
             required_caps=("fp32",),
+            extra={
+                "output_contract": "structured_loss",
+                "auxiliary_float_dtypes": ("float32",),
+            },
         ),
         _ascend(
             "embedding", "rlkernel.ascend.embedding.v1",
@@ -489,6 +515,7 @@ def _ascend_npu_descriptors(
             algorithm="ascend_c_row_gather_sorted_segment_dweight",
             contract_id="contract.embedding.strict.v1",
             shapes=embed_shapes, workspace_bytes=embed_ws,
+            extra={"output_contract": "embedding"},
         ),
         _ascend(
             "lm_head", "rlkernel.ascend.lm_head.v1",
@@ -497,6 +524,10 @@ def _ascend_npu_descriptors(
             contract_id="contract.lm_head.strict.v1",
             shapes=hidden_shapes, workspace_bytes=vocab_slab_ws,
             topologies=_ASCEND_SINGLE_CARD_TOPOLOGIES, uniform_float_dtype=True,
+            extra={
+                "output_contract": "linear",
+                "output_dtypes": ("float32", "bfloat16", "float16"),
+            },
         ),
         _ascend(
             "rmsnorm", "rlkernel.ascend.rmsnorm.v1",
@@ -554,7 +585,6 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
     )
     logp_domain = {
         "phases": ("train", "prefill", "decode"),
-        "directions": ("forward", "forward_backward"),
         "layouts": ("contiguous",),
         "shapes": logp_shapes,
     }

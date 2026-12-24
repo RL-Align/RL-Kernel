@@ -384,6 +384,28 @@ class _FallbackThenRaiseOp(_FakeOpBase):
         raise RuntimeError("boom after fallback")
 
 
+class _RaiseBeforeTelemetryOp(_FakeOpBase):
+    backend_id = "test.ascend.raise_before.v1"
+
+    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        raise RuntimeError("before telemetry")
+
+
+class _BadOutputShapeOp(_FakeOpBase):
+    backend_id = "test.ascend.badshape.v1"
+
+    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        self.last_run = {"forward_kernel": "approved_kernel", "fallback": False}
+        return torch.zeros(1, dtype=x.dtype, device=x.device)
+
+
+class _UninstrumentedOp:
+    backend_id = "test.ascend.uninst.v1"
+
+    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        return x * 2
+
+
 class _ConcurrentProbeOp(_FakeOpBase):
     backend_id = "test.ascend.concurrent.v1"
 
@@ -616,7 +638,7 @@ class TestRuntimeExecutionInspection:
             semantic_op="test_op", requested_backend="test.ascend.fbraise.v1",
             target="rollout", requirements=req_cpu,
         )
-        with pytest.raises(OperatorExecutionError, match="before exception") as exc_e:
+        with pytest.raises(OperatorExecutionError, match="boom after fallback") as exc_e:
             sess_e.execute_verified(res_e, sess_e.instantiate(res_e), torch.tensor([1.0]))
         assert exc_e.value.inspection.fallback_detected is True
         assert isinstance(exc_e.value.__cause__, RuntimeError)
@@ -633,6 +655,168 @@ class TestRuntimeExecutionInspection:
         inst_f.last_run = {"forward_kernel": "approved_kernel", "fallback": False}
         with pytest.raises(OperatorExecutionError, match="missing fresh per-invocation telemetry"):
             sess_f.execute_verified(res_f, inst_f, torch.tensor([1.0]))
+
+    def test_codex_r2_regressions_all_seven_findings(self):
+        # P1-1: Non-allowlisted class method (DetGemmAscendOp.capability_metadata) rejected
+        # before invocation, and uninstrumented strict descriptor fails closed without telemetry.
+        from rl_engine.backends.ascend.gemm.det_gemm import DetGemmAscendOp
+        from rl_engine.backends.ascend.norm.rmsnorm import RMSNormAscendOp
+        from rl_engine.runtime.semantic_registry import _InstanceRecord
+
+        sess_cat = kernel_registry.semantic.session()
+        gemm_res = sess_cat.resolve(
+            semantic_op="det_gemm",
+            requested_backend="rlkernel.ascend.det_gemm.bf16_tree.v1",
+            target="rollout",
+            requirements=OperatorRequirements(
+                device="npu", dtype="bfloat16",
+                workload=WorkloadRequirements((16, 256), "contiguous", phase="prefill"),
+            ),
+        )
+        gemm_inst = object.__new__(DetGemmAscendOp)
+        sess_cat._records[id(gemm_inst)] = _InstanceRecord(
+            gemm_inst, gemm_res.descriptor.descriptor_fingerprint, "rollout", DetGemmAscendOp, {}
+        )
+        with pytest.raises(OperatorExecutionError, match="allowed_methods"):
+            sess_cat.execute_verified(gemm_res, gemm_inst, method="capability_metadata")
+
+        uninst_desc = OperatorBackendDescriptor(
+            semantic_op="test_op", backend_id="test.ascend.uninst.v1",
+            supported_targets=frozenset({"rollout"}), supported_devices=frozenset({"cpu"}),
+            supported_dtypes=frozenset({"float32"}), supported_topologies={"*": "*"},
+            determinism_or_alignment_properties={
+                "numerical_contract_id": "contract.test.v1",
+                "strict_observable": True,
+            },
+            lifecycle=OperatorLifecycle.REQUEST,
+            implementation_class_or_factory=_UninstrumentedOp,
+            fallback_policy=OperatorFallbackPolicy.ERROR,
+            version_or_build_fingerprint="v1",
+        )
+        sess_u = SemanticOperatorCatalog([uninst_desc]).session()
+        res_u = sess_u.resolve(
+            semantic_op="test_op", requested_backend="test.ascend.uninst.v1",
+            target="rollout", requirements=OperatorRequirements(device="cpu", dtype="float32"),
+        )
+        with pytest.raises(OperatorExecutionError, match="missing fresh per-invocation telemetry"):
+            sess_u.execute_verified(res_u, sess_u.instantiate(res_u), torch.ones(2, 3))
+
+        # P1-2: Enforce declared workload input shape AND output shape/provenance.
+        shape_desc = OperatorBackendDescriptor(
+            semantic_op="test_op", backend_id="test.ascend.badshape.v1",
+            supported_targets=frozenset({"rollout"}), supported_devices=frozenset({"cpu"}),
+            supported_dtypes=frozenset({"float32"}), supported_topologies={"*": "*"},
+            determinism_or_alignment_properties={
+                "numerical_contract_id": "contract.test.v1",
+                "validated_workloads": {
+                    "cpu": {"shapes": ((2, 3),), "layouts": ("contiguous",)}
+                },
+                "expected_kernels": ("approved_kernel",),
+                "strict_observable": True,
+            },
+            lifecycle=OperatorLifecycle.REQUEST,
+            implementation_class_or_factory=_BadOutputShapeOp,
+            fallback_policy=OperatorFallbackPolicy.ERROR,
+            version_or_build_fingerprint="v1",
+        )
+        sess_s = SemanticOperatorCatalog([shape_desc]).session()
+        res_s = sess_s.resolve(
+            semantic_op="test_op", requested_backend="test.ascend.badshape.v1",
+            target="rollout",
+            requirements=OperatorRequirements(
+                device="cpu", dtype="float32",
+                workload=WorkloadRequirements((2, 3), "contiguous"),
+            ),
+        )
+        inst_s = sess_s.instantiate(res_s)
+        with pytest.raises(OperatorExecutionError, match="output shape"):
+            sess_s.execute_verified(res_s, inst_s, torch.zeros(2, 3))
+        with pytest.raises(OperatorExecutionError, match="declared workload shape"):
+            sess_s.execute_verified(res_s, inst_s, torch.zeros(2, 4))
+
+        # P2-1: Whitespace/uppercase phases & directions normalize cleanly in _workload_domains.
+        ws_desc = replace(
+            shape_desc,
+            backend_id="test.ascend.ws_norm.v1",
+            determinism_or_alignment_properties={
+                "numerical_contract_id": "contract.test.v1",
+                "validated_workloads": {
+                    "cpu": {
+                        "phases": (" DECODE ",),
+                        "directions": (" FORWARD ",),
+                        "shapes": ((2, 3),),
+                        "layouts": ("contiguous",),
+                    }
+                },
+                "strict_observable": True,
+            },
+        )
+        res_ws = SemanticOperatorCatalog([ws_desc]).session().resolve(
+            semantic_op="test_op", requested_backend="test.ascend.ws_norm.v1",
+            target="rollout",
+            requirements=OperatorRequirements(
+                device="cpu", dtype="float32",
+                workload=WorkloadRequirements(
+                    (2, 3), "contiguous", phase="decode", direction="forward"
+                ),
+            ),
+        )
+        assert res_ws.trace.status == "resolved"
+
+        # P2-2: Reconcile SelectionCacheKey.direction with requirements.workload.direction.
+        wl = OperatorWorkloadKey(
+            semantic_op="det_gemm", phase=ExecutionPhase.TRAIN, device_type="npu",
+            device_model="Ascend910B2C", software_version="CANN-8.0.RC3", dtype="bfloat16",
+            layout="contiguous", shape=(16, 256),
+            numerical_contract_id="contract.det_gemm.bf16_tree.strict.v1",
+        )
+        pol = SelectionPolicy(phase=ExecutionPhase.TRAIN)
+        req_fwd = OperatorRequirements(
+            device="npu", dtype="bfloat16",
+            workload=WorkloadRequirements(
+                (16, 256), "contiguous", phase="train", direction="forward"
+            ),
+        )
+        with pytest.raises(ValueError, match="conflicts with requirements.workload direction"):
+            SelectionCacheKey.from_workload(
+                wl, bucket_id="b1", implementation_fingerprint="fp1", policy=pol,
+                direction=ExecutionDirection.BACKWARD, requirements=req_fwd,
+            )
+        with pytest.raises(ValueError, match="conflicts with requirements.workload direction"):
+            OperatorSelector(kernel_registry.semantic).select(
+                workload=wl, requirements=req_fwd, policy=pol, direction=ExecutionDirection.BACKWARD
+            )
+
+        # P2-3: RMSNormAscendOp.last_run is visible across threads (worker -> main thread).
+        rms = object.__new__(RMSNormAscendOp)
+        t = threading.Thread(
+            target=lambda: rms._record_run(kernel="rmsnorm_ascend", fallback=False)
+        )
+        t.start()
+        t.join(timeout=2.0)
+        assert rms.last_run == {"forward_kernel": "rmsnorm_ascend", "fallback": False}
+
+        # P2-4: Strict exception raised BEFORE telemetry attaches OperatorExecutionInspection.
+        sess_ex = self._catalog("test.ascend.raise_before.v1", _RaiseBeforeTelemetryOp).session()
+        res_ex = sess_ex.resolve(
+            semantic_op="test_op", requested_backend="test.ascend.raise_before.v1",
+            target="rollout", requirements=OperatorRequirements(device="cpu", dtype="float32"),
+        )
+        with pytest.raises(OperatorExecutionError, match="before telemetry") as exc_ex:
+            sess_ex.execute_verified(res_ex, sess_ex.instantiate(res_ex), torch.ones(2, 3))
+        assert isinstance(exc_ex.value.__cause__, RuntimeError)
+        assert exc_ex.value.inspection.passed is False
+        assert exc_ex.value.inspection.fallback_detected is False
+
+        # P2-5: Legacy rlkernel.reference_logp descriptor fingerprint is preserved bit-identically.
+        ref_logp = kernel_registry.semantic.backend_descriptor(
+            "selected_logprob", "rlkernel.reference_logp"
+        )
+        assert ref_logp is not None
+        assert (
+            ref_logp.descriptor_fingerprint
+            == "f3d6dc4068c34c512939627fa7698b8d35091efbfeeb6862b5931af50ba8dc72"
+        )
 
 
 class TestSelectorAndCacheIntegration:
