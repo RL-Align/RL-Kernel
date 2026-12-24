@@ -257,6 +257,9 @@ class _StrictMuse:
                 "adapter_id": adapter_id,
                 "tp_rank": self.rlk_tp.rank,
                 "tp_world": self.rlk_tp.world,
+                # marker fields M's check_markers compares across sides (same form as T's marker)
+                "tree": env.git_tree(),
+                "gen2": {k: os.environ.get(k) for k in (env.OVERLAY, env.GEN2, env.GEN2_OPS)},
             },
         )
         return self.logits_processor(input_ids, hidden, self.lm_head, forward_batch)

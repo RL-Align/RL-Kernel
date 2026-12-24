@@ -315,7 +315,7 @@ def _markers(readback: Path) -> list[dict[str, Any]]:
             schema=MARKER_SCHEMA, side="rollout", engine=row.get("engine", "sglang"),
             module=row["model_module"], cls=row.get("model_class"), strict=bool(row.get("strict_marker")),
             contract=row.get("contract"), tree=row.get("tree"), variant=row.get("variant"),
-            tp_rank=row.get("tp_rank", 0), tp_world=row.get("tp_world", 1), gen2=row.get("gen2", {}),
+            tp_rank=row.get("tp_rank", 0), tp_world=row.get("tp_world", 1), gen2=row.get("gen2"),
         ))
     return out
 

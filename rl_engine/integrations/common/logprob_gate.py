@@ -462,7 +462,14 @@ def check_markers(
     contracts = sorted({r["contract"] for r in strict})
     if len(contracts) > 1:
         problems.append(f"contract ids differ across ranks/sides: {contracts}")
-    gens = sorted({json.dumps(r["gen2"], sort_keys=True) for r in seen})
+    # the switches that are ON (T and S write {env name: value or null}; unset == null == "0")
+    for r in seen:
+        if not isinstance(r["gen2"], Mapping):
+            problems.append(f"{r['side']} {r['engine']} rank {r['tp_rank']}: marker has no gen-2 switch record")
+    gens = sorted({
+        json.dumps({k: v for k, v in r["gen2"].items() if v not in (None, "", "0", False, [])}, sort_keys=True)
+        for r in seen if isinstance(r["gen2"], Mapping)
+    })
     if len(gens) > 1:
         problems.append(f"gen-2 switches differ across ranks/sides: {gens}")
     return dict(
