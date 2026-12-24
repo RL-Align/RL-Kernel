@@ -57,9 +57,11 @@ rejected (`TypeError`/`ValueError`), so an implicit FP32 residual stream cannot 
 - `glm54_canonical_rms_norm(x, weight, logical_keys, *, eps=GLM54_RMS_NORM_EPS,
   spec=GLM54_SPEC, parameter_id)` — 2D canonical wrapper over
   `canonical_cuda_rmsnorm` on CUDA. On CPU it uses the native-gold counterpart with
-  the same session row-submission/folding contract. Active keys must be unique per
-  use; padding rows are all `-1`; cross-use partitions (chunks/visits) must not
-  overlap.
+  the same session row-submission/folding contract. A frozen `weight`
+  (`requires_grad=False`, e.g. GLM LoRA norms) takes the row-wise forward/per-token
+  dx path so no dangling session use is registered; `validate_complete()` succeeds.
+  Active keys must be unique per use; padding rows are all `-1`; cross-use
+  partitions (chunks/visits) must not overlap.
 - `glm54_residual_add(hidden, delta, *, spec=GLM54_SPEC)` — BF16-only single-round
   residual add; supports empty tensors; gradients are `dx = ddelta = dy`.
 - `glm54_layer_shell(hidden, *, input_norm_weight, post_norm_weight, attn_fn,
@@ -111,9 +113,30 @@ chain, and cross-engine parity remain out of scope for row 12.
 
 ## Pending owner confirmations (design §6 R1–R11)
 
-The implementation follows the frozen design assumptions: local constants until
-row 04 lands; BF16 residual/cast contract and `torch.add` equivalence; canonical
-FP32 embedding reduction for layout-invariant dweight; pure-PyTorch LoRA oracle
-with reduction tolerances pending owner confirmation; canonical `keys=-1` padding
-path; `T=0` fail-closed for RMSNorm/shell and empty support for embedding/residual
-add; CUDA-first with ROCm pending; H20 evidence blocked on GPU availability.
+The implementation follows the frozen design assumptions; each open item remains
+pending owner confirmation:
+
+- **R1** row 04 fixture/config not landed: local `Glm54NormResidualSpec` constants and
+  test-local layouts; align to row 04 single source and `pad_token_id` later.
+- **R2** residual/projection/LoRA cast semantics and norm weight dtype frozen from
+  WS1/Qwen3; `torch.add` equality verified in tests (CUDA test included).
+- **R3** `SM90EmbeddingOp` direct backward accumulates repeated-id rows in BF16;
+  canonical embedding uses FP32 row folding. Tests assert the difference and use
+  canonical for layout-invariant dweight.
+- **R4** row 12 vs row 27 adapter boundary, pure-PyTorch pinned LoRA oracle, and
+  mapping LoRA `dA/dB/dx` to reduction gradient tolerance remain pending owner
+  confirmation; `dA/dB` layout bitwise is not claimed.
+- **R5** non-finite padding: canonical `keys=-1` excludes it; direct `RMSNormCuda`
+  mask preserves `NaN * 0 = NaN` IEEE behavior (documented in tests).
+- **R6** `T=0`: embedding/residual add support empty outputs; RMSNorm/shell
+  fail-closed with clear errors.
+- **R7** ROCm not validated (explicit fail-closed for CUDA-only paths); tracked for
+  row 50 / follow-up.
+- **R8** H20 environment/extension unavailable in this workspace; GPU tests skip and
+  H20 evidence is marked blocked/pending.
+- **R9** shared constants/file overlap: `glm_loop/__init__.py` is minimal; dedupe
+  constants with row 04/28 when they land.
+- **R10** row 12 qualifies RL-Kernel internal CUDA vs reference paths and internal
+  bitwise invariance only; no cross-engine parity claim.
+- **R11** LoRA target dimensions use confirmed GLM-5.4 shapes; remaining targets
+  (`q_b_proj`, `kv_a_proj_with_mqa` full qualification) remain row 13/27 scope.

@@ -98,6 +98,14 @@ def _validate_eps(eps: Any, spec: Glm54NormResidualSpec) -> float:
     return eps_f
 
 
+def _reject_rocm(device: torch.device) -> None:
+    if torch.version.hip is not None and device.type == "cuda":
+        raise RuntimeError(
+            "GLM-5.4 row 12 is CUDA/SM90 qualified only; ROCm is not validated "
+            "(tracked for row 50 / follow-up)"
+        )
+
+
 def _require_rms_norm_cuda_extension() -> None:
     if not (
         _EXT_AVAILABLE
@@ -148,6 +156,7 @@ def _validate_token_ids(
 
 def _default_embedding_op(device: torch.device) -> Any:
     if device.type == "cuda":
+        _reject_rocm(device)
         from rl_engine.backends.cuda.embedding.embedding import SM90EmbeddingOp
 
         return SM90EmbeddingOp()
@@ -351,6 +360,7 @@ def _validate_rms_norm_x(
 
 def _default_rms_norm_op(x: torch.Tensor) -> Any:
     if x.is_cuda:
+        _reject_rocm(x.device)
         _require_rms_norm_cuda_extension()
         from rl_engine.backends.cuda.norm.rmsnorm import RMSNormCudaOp
 
@@ -521,7 +531,15 @@ def glm54_canonical_rms_norm(
         raise RuntimeError("canonical RMSNorm requires an active backward session")
     x_c = x.contiguous()
     weight_c = weight.contiguous()
+    if not weight.requires_grad:
+        # A frozen norm weight has no canonical parameter VJP to fold. Registering
+        # a session use unconditionally would strand it and make
+        # ``validate_complete`` fail (e.g. frozen GLM LoRA / shell with logical
+        # keys), so use the row-wise operator path for forward and per-token dx.
+        output = glm54_rms_norm(x_c, weight_c, eps=eps_f, spec=spec)
+        return _validate_rms_norm_output(output, x_c, name="glm54_canonical_rms_norm")
     if x.is_cuda:
+        _reject_rocm(x.device)
         _require_rms_norm_cuda_extension()
         output = canonical_cuda_rmsnorm(
             x_c,
@@ -612,7 +630,12 @@ def glm54_layer_shell(
     ),
     spec: Glm54NormResidualSpec = GLM54_SPEC,
 ) -> torch.Tensor:
-    """Pre-norm decoder layer shell: norm -> callback -> residual, twice."""
+    """Pre-norm decoder layer shell: norm -> callback -> residual, twice.
+
+    With ``logical_keys`` the two norms use ``glm54_canonical_rms_norm``.
+    Frozen norm weights take the row-wise forward/per-token-dx path inside that
+    wrapper so they register no dangling canonical session uses.
+    """
 
     _validate_spec(spec)
     if not isinstance(hidden, torch.Tensor):
