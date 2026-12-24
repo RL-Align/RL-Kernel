@@ -14,6 +14,7 @@ import torch
 from safetensors.torch import load_file
 
 from rl_engine.models.muse_glimmer.model import (
+    _LAYER_NAMES,
     TP1,
     MuseHidden,
     MuseModel,
@@ -333,3 +334,28 @@ def test_tp2_load_shards_weights(model8):
     assert tp.lm_head.shape == (512, cfg.hidden)  # padded 1024-row vocabulary, half of it
     with pytest.raises(NotImplementedError, match="TP > 1"):
         embed(tp, torch.zeros(1, dtype=torch.long))
+    # Engines whose parameters are already this rank's shards pass them as local shards.
+    index = json.loads((Path(w.provenance["path"]) / "model.safetensors.index.json").read_text())
+    logical = {}
+    for shard in set(index["weight_map"].values()):
+        logical.update(load_file(str(Path(w.provenance["path"]) / shard)))
+    local = {
+        "model.language_model.embed_tokens.weight": tp.embed_tokens,
+        "model.language_model.norm.weight": tp.norm,
+        "lm_head.weight": tp.lm_head,
+    }
+    for i, layer in enumerate(tp.layers):
+        for attr, suffix in _LAYER_NAMES.items():
+            local[f"model.language_model.layers.{i}.{suffix}"] = getattr(layer, attr)
+    ctx = tp.tp
+    got = MuseWeights.from_getter(local, cfg, ctx, local_shards=True)
+    assert torch.equal(got.lm_head, tp.lm_head) and torch.equal(got.embed_tokens, tp.embed_tokens)
+    assert all(torch.equal(a.o_proj, b.o_proj) for a, b in zip(got.layers, tp.layers))
+    with pytest.raises(MuseGlimmerWorkloadError, match="not this rank's shard"):
+        MuseWeights.from_getter(logical, cfg, ctx, local_shards=True)
+    with pytest.raises(MuseGlimmerWorkloadError, match="schema"):
+        MuseWeights.from_getter(local, cfg, ctx)
+    padded = dict(local, **{"lm_head.weight": tp.lm_head.clone()})
+    padded["lm_head.weight"][-1] = 1  # rank 1 holds the vocabulary padding rows
+    with pytest.raises(MuseGlimmerWorkloadError, match="padding"):
+        MuseWeights.from_getter(padded, cfg, ctx, local_shards=True)

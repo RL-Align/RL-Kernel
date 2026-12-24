@@ -37,6 +37,7 @@ from torch import Tensor
 from torch.utils.checkpoint import checkpoint
 
 from rl_engine.contracts.operators.gated_attention import HEAD_DIM, MAX_CONTEXT
+from rl_engine.integrations.common.weights import WeightManifestValidationError
 from rl_engine.models.muse_glimmer.loader import (
     LAYER_CUT,
     WeightSource,
@@ -50,7 +51,6 @@ from rl_engine.models.muse_glimmer.weight_sync import (
 )
 from rl_engine.models.muse_glimmer.workload import (
     FULL_ATTENTION,
-    OFFICIAL_FINGERPRINT,
     SLIDING_ATTENTION,
     MuseGlimmerVariant,
     MuseGlimmerWorkloadError,
@@ -155,11 +155,12 @@ class MuseConfig:
     ) -> MuseConfig:
         """Fail closed on anything the strict kernels or the variant pin do not allow."""
         v = get_variant(variant)
+        pins = v.fingerprint
         for key in _ENVELOPE:
-            if text.get(key) != OFFICIAL_FINGERPRINT[key]:
+            if text.get(key) != pins[key]:
                 raise MuseGlimmerWorkloadError(
                     f"text_config {key}={text.get(key)!r} is outside the strict kernel "
-                    f"envelope {OFFICIAL_FINGERPRINT[key]!r}"
+                    f"envelope {pins[key]!r} of {v.display_name}"
                 )
         if text.get("max_position_embeddings") != v.max_position_embeddings:
             raise MuseGlimmerWorkloadError(
@@ -174,7 +175,7 @@ class MuseConfig:
             raise MuseGlimmerWorkloadError(f"layers must be in [1, {total}], got {layers!r}")
         types = list(text.get("layer_types") or [])
         thetas = [float(t) for t in text.get("layer_rope_theta") or []]
-        theta = float(OFFICIAL_FINGERPRINT["rope_parameters"]["rope_theta"])
+        theta = float(pins["rope_parameters"]["rope_theta"])
         if types != expected_layer_types(total) or thetas != [
             0.0 if t == FULL_ATTENTION else theta for t in types
         ]:
@@ -308,11 +309,15 @@ class MuseWeights:
         *,
         device: torch.device | str | None = None,
         provenance: Mapping[str, Any] | None = None,
+        local_shards: bool = False,
     ) -> MuseWeights:
-        """Build from HF-named logical (unsharded) tensors, e.g. an engine's state dict.
+        """Build from HF-named tensors, e.g. an engine's state dict.
 
-        A mapping's names are checked for fused projections first. Each tensor must be BF16
-        with its schema shape; at TP > 1 it is sharded with ``muse_glimmer_shard_specs``.
+        A mapping's names are checked for fused projections first. Each tensor must be BF16.
+        By default tensors are logical (unsharded) with their schema shape, and at TP > 1 this
+        rank's shard is taken with ``muse_glimmer_shard_specs``. ``local_shards=True`` takes
+        tensors that are already this rank's shards (SGLang parameter views, TorchTitan
+        ``param.to_local()``), each checked against its ``ShardSpec`` local shape and padding.
         """
         if isinstance(get, Mapping):
             reject_fused_projections(list(get))
@@ -335,11 +340,16 @@ class MuseWeights:
             t = getter(name)
             if not isinstance(t, Tensor) or t.dtype != torch.bfloat16:
                 raise MuseGlimmerWorkloadError(f"{name}: expected a BF16 tensor")
-            if tuple(t.shape) != schema[name]:
+            if specs is not None and local_shards:
+                try:
+                    specs[name].check(name, t, tp.rank, tp.world)
+                except WeightManifestValidationError as exc:
+                    raise MuseGlimmerWorkloadError(f"{name}: not this rank's shard: {exc}") from exc
+            elif tuple(t.shape) != schema[name]:
                 raise MuseGlimmerWorkloadError(
                     f"{name}: shape {tuple(t.shape)} != schema {schema[name]}"
                 )
-            if specs is not None:
+            elif specs is not None:
                 t = specs[name].shard(t, tp.rank, tp.world)
             t = t.detach()
             return (t if device is None else t.to(device)).contiguous()

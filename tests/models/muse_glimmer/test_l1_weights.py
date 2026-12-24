@@ -15,7 +15,6 @@ from rl_engine.models.muse_glimmer import workload as w
 from rl_engine.models.muse_glimmer.loader import PROVENANCE_FILE, open_weight_source
 from rl_engine.models.muse_glimmer.model import MuseConfig, MuseModel, MuseWeights
 from rl_engine.models.muse_glimmer.paged import MuseStepLayout
-from tests.models.muse_glimmer.test_museglimmer_fingerprint import _write_fake_checkpoint
 from tools.weights.make_museglimmer_toy_checkpoint import make_toy_checkpoint, toy_text_config
 from tools.weights.muse_glimmer_layer_cut import cut_checkpoint
 
@@ -131,21 +130,25 @@ def test_layer_cut_claim_needs_the_pinned_source(copy):
     _edit_json(copy / PROVENANCE_FILE, lambda p: p.update(kind="layer_cut", layers=8))
     with pytest.raises(Err, match="pinned snapshot"):
         MuseWeights.from_checkpoint(copy, "1.0")
+    identity = w.load_manifest().model_identity
+    source = {"revision": identity["revision"], "config_sha256": identity["config_sha256"]}
+    _edit_json(copy / PROVENANCE_FILE, lambda p: p.update(source=source))
+    with pytest.raises(Err, match="without hashing every pinned shard"):
+        MuseWeights.from_checkpoint(copy, "1.0")
+    shards = [s["filename"] for s in identity["weight_snapshot"]["shards"]]
     _edit_json(
-        copy / PROVENANCE_FILE,
-        lambda p: p.update(
-            source={
-                "revision": w.load_manifest().model_identity["revision"],
-                "config_sha256": w.load_manifest().model_identity["config_sha256"],
-            }
-        ),
+        copy / PROVENANCE_FILE, lambda p: p.update(source={**source, "shards_hashed": shards})
     )
     with pytest.raises(Err, match="drifts"):  # toy widths are not the pinned config
         MuseWeights.from_checkpoint(copy, "1.0")
 
 
 def test_pinned_snapshot_needs_pinned_bytes(tmp_path):
-    root = _write_fake_checkpoint(tmp_path, w.load_manifest())
+    root = tmp_path
+    text = w.load_manifest().text_config
+    config = {"architectures": ["MuseGlimmerForConditionalGeneration"], "text_config": text}
+    (root / "config.json").write_text(json.dumps(config))
+    (root / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {}}))
     with pytest.raises(Err, match="config.json sha256"):
         open_weight_source(root, "1.0")
     with pytest.raises(Err, match="config.json sha256"):

@@ -21,6 +21,7 @@ import torch
 from rl_engine.models.muse_glimmer.loader import TOY_FIXTURE, TOY_NOTE
 from rl_engine.models.muse_glimmer.workload import (
     FULL_ATTENTION,
+    VARIANTS,
     expected_layer_types,
     load_manifest,
     text_weight_schema,
@@ -95,7 +96,7 @@ def make_toy_checkpoint(out: str | Path, *, variant: str = "1.0", seed: int = 0,
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("out")
-    parser.add_argument("--variant", default="1.0", choices=["1.0", "1.5"])
+    parser.add_argument("--variant", default="1.0", choices=sorted(VARIANTS))
     parser.add_argument("--layers", type=int, default=8)
     parser.add_argument("--hidden", type=int, default=128)
     parser.add_argument("--intermediate", type=int, default=256)

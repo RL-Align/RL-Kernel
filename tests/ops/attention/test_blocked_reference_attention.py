@@ -34,12 +34,30 @@ def _cu(*lens):
     return torch.tensor([0, *torch.tensor(lens).cumsum(0).tolist()], dtype=torch.int32)
 
 
+def _lane_sensitive_bmm(monkeypatch):
+    """Make every bmm row depend on its lane, as a BLAS whose row results depend on the row's
+    place in the tile would. Only tiles anchored at absolute position 0 keep a token's lane."""
+    real = torch.bmm
+
+    def bmm(a, b):
+        out = real(a, b)
+        lane = torch.arange(out.shape[-2], dtype=out.dtype, device=out.device)
+        return out + out * (lane[:, None] * 2.0**-18)
+
+    monkeypatch.setattr(torch, "bmm", bmm)
+
+
+@pytest.mark.parametrize("lane_sensitive", [False, True])
 @pytest.mark.parametrize("local", [True, False])
-def test_chunked_paged_equals_packed(local):
+def test_chunked_paged_equals_packed(local, lane_sensitive, monkeypatch):
     n = 2600
     q, k, v, gate = _inputs(n)
     attend = local_gated_attention if local else global_gated_attention
+    plain = attend(q, k, v, gate, _cu(n), n, backend=R)
+    if lane_sensitive:
+        _lane_sensitive_bmm(monkeypatch)
     want = attend(q, k, v, gate, _cu(n), n, backend=R)
+    assert torch.equal(want, plain) != lane_sensitive  # the stand-in BLAS changes bits
     pages = 256
     cache = [torch.zeros(pages, 16, 2, 128, dtype=torch.bfloat16) for _ in range(2)]
     paged = local_gated_attention_paged if local else global_gated_attention_paged

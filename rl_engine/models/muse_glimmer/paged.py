@@ -119,20 +119,21 @@ class MuseStepLayout:
         """Miles THD packing: each position 0 starts a segment, numbered ``0 .. len - 1``."""
         if positions.ndim != 1 or positions.numel() == 0 or positions.is_floating_point():
             raise ValueError("positions must be a non-empty 1-D integer tensor")
-        host = positions.tolist()
-        if host[0] != 0:
+        host = positions.detach().cpu().long()
+        index = torch.arange(host.numel())
+        starts = (host == 0).nonzero().flatten()
+        if starts.numel() == 0 or int(starts[0]) != 0:
             raise ValueError("packed positions must start a segment with position 0")
-        lens: list[int] = []
-        for p in host:
-            if p == 0:
-                lens.append(1)
-            elif p == lens[-1]:
-                lens[-1] += 1
-            else:
-                raise ValueError(
-                    "every packed segment must be numbered 0 .. len - 1; "
-                    f"segment {len(lens) - 1} has position {p} at offset {lens[-1]}"
-                )
+        segment = torch.cumsum((host == 0).long(), 0) - 1
+        offset = index - starts[segment]
+        bad = (host != offset).nonzero().flatten()
+        if bad.numel():
+            i = int(bad[0])
+            raise ValueError(
+                "every packed segment must be numbered 0 .. len - 1; "
+                f"segment {int(segment[i])} has position {int(host[i])} at offset {int(offset[i])}"
+            )
+        lens = torch.diff(starts, append=torch.tensor([host.numel()])).tolist()
         return cls.from_lens(lens, device=positions.device)
 
 

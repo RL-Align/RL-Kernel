@@ -408,8 +408,9 @@ def open_weight_source(
 
     A directory without ``muse_glimmer_provenance.json`` must be the pinned snapshot
     (:func:`verify_checkpoint`). A layer cut must name the same variant and pinned source
-    revision, and its config must be the pinned config truncated to its layers. A toy fixture
-    is refused unless ``fixture`` is set; its config may change only the dimensions.
+    revision, record every pinned shard as hashed when it was cut, and its config must be the
+    pinned config truncated to its layers. A toy fixture is refused unless ``fixture`` is set;
+    its config may change only the dimensions.
     """
     root = Path(path)
     v = get_variant(variant)
@@ -456,6 +457,14 @@ def open_weight_source(
             source.get("config_sha256"),
         ) != (manifest.model_identity["revision"], manifest.model_identity["config_sha256"]):
             raise MuseGlimmerWorkloadError("layer cut does not come from the pinned snapshot")
+        pinned_shards = [
+            s["filename"] for s in manifest.model_identity["weight_snapshot"]["shards"]
+        ]
+        if sorted(source.get("shards_hashed") or []) != sorted(pinned_shards):
+            raise MuseGlimmerWorkloadError(
+                "layer cut was made without hashing every pinned shard; re-cut it with "
+                "tools/weights/muse_glimmer_layer_cut.py"
+            )
         if provenance.get("layers") != layers or layers >= int(pinned["num_hidden_layers"]):
             raise MuseGlimmerWorkloadError("layer cut layer count is inconsistent")
         expected = truncated_text_config(pinned, layers)

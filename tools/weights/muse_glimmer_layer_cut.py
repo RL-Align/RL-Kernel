@@ -3,10 +3,12 @@
 """Cut a verified Muse Glimmer checkpoint to its first N decoder layers.
 
 The source must pass the strict loader for its variant (the pinned snapshot, or a toy
-fixture with ``--fixture``). The output keeps the embedding, final norm and LM head, the
-pinned config with ``num_hidden_layers``/``layer_types``/``layer_rope_theta`` truncated, and
-``muse_glimmer_provenance.json`` recording the source identity and every tensor's SHA-256.
-Loads of the cut are labelled ``layer cut N, not for closeout``::
+fixture with ``--fixture``). A pinned source is verified with every shard's SHA-256 (about
+60 GB read once), so the cut's source identity rests on bytes; the loader refuses a cut that
+does not record every pinned shard as hashed. The output keeps the embedding, final norm and
+LM head, the pinned config with ``num_hidden_layers``/``layer_types``/``layer_rope_theta``
+truncated, and ``muse_glimmer_provenance.json`` recording the source identity and every
+tensor's SHA-256. Loads of the cut are labelled ``layer cut N, not for closeout``::
 
     python tools/weights/muse_glimmer_layer_cut.py SRC OUT --layers 4 --variant 1.0
 """
@@ -32,7 +34,7 @@ from rl_engine.models.muse_glimmer.loader import (
     open_weight_source,
     truncated_text_config,
 )
-from rl_engine.models.muse_glimmer.workload import text_weight_schema
+from rl_engine.models.muse_glimmer.workload import VARIANTS, text_weight_schema
 
 SHARD_BYTES = 4 << 30
 
@@ -86,15 +88,12 @@ def cut_checkpoint(
     layers: int,
     variant: str,
     fixture: bool = False,
-    verify_shard_sha256: bool = False,
     shard_bytes: int = SHARD_BYTES,
 ) -> Path:
     """Write the first ``layers`` layers of a verified ``source`` to ``out``."""
     from safetensors import safe_open
 
-    src = open_weight_source(
-        source, variant, fixture=fixture, verify_shard_sha256=verify_shard_sha256
-    )
+    src = open_weight_source(source, variant, fixture=fixture, verify_shard_sha256=True)
     if src.kind not in ("pinned", TOY_FIXTURE):
         raise ValueError(f"cut a pinned snapshot or a toy fixture, not a {src.kind}")
     if layers >= src.layers:
@@ -135,9 +134,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("source")
     parser.add_argument("out")
     parser.add_argument("--layers", type=int, required=True)
-    parser.add_argument("--variant", required=True, choices=["1.0", "1.5"])
+    parser.add_argument("--variant", required=True, choices=sorted(VARIANTS))
     parser.add_argument("--fixture", action="store_true", help="source is a toy fixture")
-    parser.add_argument("--verify-shard-sha256", action="store_true")
     args = parser.parse_args(argv)
     root = cut_checkpoint(
         args.source,
@@ -145,7 +143,6 @@ def main(argv: list[str] | None = None) -> int:
         layers=args.layers,
         variant=args.variant,
         fixture=args.fixture,
-        verify_shard_sha256=args.verify_shard_sha256,
     )
     print(f"wrote {root}: {layer_cut_note(args.layers)}")
     return 0
