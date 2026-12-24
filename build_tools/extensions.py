@@ -287,6 +287,9 @@ def get_extensions():
             # Muse Glimmer gated attention (RFC #501 F4): NVIDIA PTX (mma.sync, ex2/lg2).
             # ROCm runs the Triton kernels of the same contract instead.
             cuda_sources.append("csrc/cuda/attention/gated_attention.cu")
+            # Muse overlay op gated_attn (kernel loop commit 6ceb637ed) under its own names;
+            # Python selects it only with RL_KERNEL_MUSE_OVERLAY=1 (rl_engine/ops/muse_overlay.py).
+            cuda_sources.append("csrc/cuda/attention/gated_attention_ov_attn.cu")
 
         nvcc_flags = ["-O3", "-Xfatbin", "-compress-all"]
         # Rejected on ROCm too: hipcc defines __FAST_MATH__, not nvcc's
@@ -405,6 +408,8 @@ def get_extensions():
                 cuda_sources.extend(present_sm90)
                 nvcc_flags.append(f"-gencode=arch=compute_{tma_arch},code=sm_{tma_arch}")
                 cxx_flags.append("-DKERNEL_ALIGN_WITH_SM90")
+                # Only gated_attention_ov_attn.cu reads it (its WGMMA kernels need sm_90a).
+                nvcc_flags.append("-DRLK_OV_ATTN_SM90A")
                 if "-lcuda" not in extra_link_args:
                     extra_link_args.append("-lcuda")
 
