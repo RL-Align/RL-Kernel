@@ -38,3 +38,16 @@ def tp_context_from_sglang() -> TPContext:
     if world != 1:
         raise RuntimeError(TP_NOT_QUALIFIED)
     return tp_context(world, rank)
+
+
+def collective_readback(tp: TPContext) -> tuple[str, int]:
+    """``(backend_id, calls)`` for the Gate 7 readback line ``RLK MuseGlimmer collective=<id>
+    calls=<n> tp=<r>/<w>``: ``("none", 0)`` at TP1 (no collective exists); above TP1 the L1
+    collective must report both (raise otherwise: an unreadable collective is not evidence)."""
+    if tp.world == 1:
+        return "none", 0
+    coll = tp.collective
+    backend_id, calls = getattr(coll, "backend_id", None), getattr(coll, "calls", None)
+    if backend_id is None or calls is None:
+        raise RuntimeError(f"collective {type(coll).__name__} reports no backend_id/calls readback")
+    return str(backend_id), int(calls)

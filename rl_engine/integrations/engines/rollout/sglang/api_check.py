@@ -135,7 +135,7 @@ def verify() -> str:
             "diagnose): " + "; ".join(found)
         )
     if found:
-        logger.warning("RLK strict MuseGlimmer: UNPINNED SGLang (diagnostic run): %s", found)
+        logger.warning("RLK sglang-strict: UNPINNED SGLang (diagnostic run): %s", found)
     _RESULT["status"] = "unpinned" if found else "pinned"
     _RESULT["problems"] = found
     return _RESULT["status"]

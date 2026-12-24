@@ -57,13 +57,23 @@ def test_l1_switch_without_l1_support_raises(monkeypatch):
 
 
 def test_contract_id_from_l1(monkeypatch):
-    model = SimpleNamespace(kernel_ids=("muse_glimmer.l1[cuda]", "muse_glimmer.head.selected_logprob[cuda]"))
+    ids = ("muse_glimmer.l1[cuda]", "muse_glimmer.head.selected_logprob[cuda]")
+    calls = []
+
+    def evidence(**kw):
+        calls.append(kw)
+        return {"kernel_ids": ids + ("muse_glimmer.lora.muse-lora-v1",)}
+
+    model = SimpleNamespace(kernel_ids=ids, lora=None, forward_evidence=evidence)
     monkeypatch.setattr(env, "l1_switches", lambda e=None: {})
-    cid = env.contract_id(model)
-    assert cid.startswith("muse_glimmer.l1[cuda];") and "lora=muse-lora-v1" in cid
-    gen2 = SimpleNamespace(gen2_ops=lambda: frozenset({"seg8", "lora"}), LORA_TAG="gen2.lora.x")
-    monkeypatch.setattr(env, "l1_switches", lambda e=None: {env.GEN2: gen2})
-    assert env.contract_id(model).endswith("gen2=lora,seg8;gen2.lora.x")
+    monkeypatch.delenv(env.GEN2, raising=False)
+    assert env.contract_id(model) == "muse_glimmer.head.selected_logprob[cuda]+muse_glimmer.l1[cuda]"
+    assert not calls
+    cid = env.contract_id(model, lora=True)  # Track T's strict_contract formula
+    assert cid == "+".join(sorted(ids + ("muse_glimmer.lora.muse-lora-v1",))) and calls[0]["lora"] == [True]
+    monkeypatch.setenv(env.GEN2, "1")
+    with pytest.raises(env.StrictEnvError, match="no gen-2 kernel"):
+        env.contract_id(model)
 
 
 def test_forwarded_env():
@@ -356,3 +366,22 @@ def test_package_import_fails_closed(monkeypatch):
 
     assert [c.__name__ for c in ours.EntryClass] == [c.__name__ for c in native.EntryClass]
     assert all(issubclass(o, n) for o, n in zip(ours.EntryClass, native.EntryClass))
+
+
+# ------------------------------------------------------------------------------------ LoRA targets
+def test_miles_glob_targets_resolve_to_l1_hosts():
+    from rl_engine.integrations.engines.rollout.sglang import lora_intercept
+    from rl_engine.models.muse_glimmer.lora import LORA_TARGETS, MuseLoraConfig
+
+    globs = ["*.self_attn.q_proj", "*.self_attn.k_proj", "*.self_attn.v_proj", "*.self_attn.o_proj",
+             "*.mlp.gate_proj", "*.mlp.up_proj", "*.mlp.down_proj"]
+    peft = {"peft_type": "LORA", "r": 32, "lora_alpha": 64, "target_modules": globs, "lora_dropout": 0.0,
+            "bias": "none", "task_type": "CAUSAL_LM"}
+    assert MuseLoraConfig.from_peft_config(lora_intercept.l1_peft(peft)).targets == LORA_TARGETS
+    plain = dict(peft, target_modules=list(LORA_TARGETS))
+    assert lora_intercept.l1_peft(plain) is plain
+    # Miles' bare-leaf glob also hits the attention output gate: L1 must refuse it
+    with pytest.raises(Exception, match="never a LoRA target"):
+        MuseLoraConfig.from_peft_config(lora_intercept.l1_peft(dict(peft, target_modules=["*.gate_proj"])))
+    with pytest.raises(RuntimeError, match="matches no Muse"):
+        lora_intercept.l1_peft(dict(peft, target_modules=["*.mlp.experts"]))

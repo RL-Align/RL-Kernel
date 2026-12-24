@@ -142,7 +142,7 @@ class _StrictMuse:
         if views is not None and views.current():
             views.mark_updated()
             views.compute_digests()
-            logger.info("RLK strict MuseGlimmer: in-place load %d, base digest %s", self.rlk_loads, views.base_sha256()[:16])
+            logger.info("RLK sglang-strict: in-place load %d, base digest %s", self.rlk_loads, views.base_sha256()[:16])
             return
         cfg = self.rlk_config
         geo = MuseGeometry(cfg.q_heads, cfg.kv_heads, cfg.head_dim, cfg.intermediate, cfg.vocab, self.rlk_tp.world)
@@ -161,7 +161,7 @@ class _StrictMuse:
         views.compute_digests()
         if same_base is not None and views.base_sha256() != same_base:
             raise RuntimeError("SGLang parameters were re-wrapped AND their bytes changed outside a load")
-        self.rlk_contract = env.contract_id(l1)
+        self.rlk_contract = env.contract_id(l1, lora=self.rlk_lora_enabled)
         head = logprob.StrictHead(l1.head.logits, l1.selected_logprob, cfg.vocab)
         if self.rlk_builds == 1:
             logprob.swap_logits_processor(self.logits_processor, head)
@@ -170,19 +170,31 @@ class _StrictMuse:
                 ref = MuseWeights.from_checkpoint(ckpt, self.rlk_variant, layers=cfg.num_layers, device="cpu")
                 ref_get = _ref_getter(ref)
                 report = verify_against_checkpoint(views, ref_get, list(views.handed), vocab=cfg.vocab)
-                logger.info("RLK strict MuseGlimmer weight views vs checkpoint: %s", json.dumps(report))
+                logger.info("RLK sglang-strict: weight views vs checkpoint: %s", json.dumps(report))
                 if report["mismatched"] or report["checked"] != len(views.handed):
                     raise RuntimeError(f"weight views differ from the checkpoint: {report['mismatched'][:4]}")
                 self.rlk_verify = report
         else:
             logprob.set_head(self.logits_processor, head)
-        logger.info(
-            "RLK strict MuseGlimmer contract=%s tree=%s variant=%s tp=%d/%d class=%s.%s api=%s "
-            "layers=%d backend=%s base=%s build=%d",
-            self.rlk_contract, env.git_tree(), self.rlk_variant, self.rlk_tp.rank, self.rlk_tp.world,
-            type(self).__module__, type(self).__qualname__, self.rlk_api, cfg.num_layers, backend,
-            views.base_sha256()[:16], self.rlk_builds,
+        detail = (
+            f"class={type(self).__module__}.{type(self).__qualname__} api={self.rlk_api} layers={cfg.num_layers} "
+            f"backend={backend} base={views.base_sha256()[:16]} build={self.rlk_builds}"
         )
+        if self.rlk_builds == 1:
+            # the Gate 7 strict marker (probes/tpgate/strict_marker.py): exactly one per rank
+            logger.info(
+                "RLK strict MuseGlimmer contract=%s tree=%s variant=%s tp=%d/%d %s",
+                self.rlk_contract, env.git_tree(), self.rlk_variant, self.rlk_tp.rank, self.rlk_tp.world, detail,
+            )
+            # the readback line (own line, never the marker prefix); TP1: no collective, 0 calls
+            from ..parallel import collective_readback
+
+            backend_id, calls = collective_readback(self.rlk_tp)
+            logger.info(
+                "RLK MuseGlimmer collective=%s calls=%d tp=%d/%d", backend_id, calls, self.rlk_tp.rank, self.rlk_tp.world,
+            )
+        else:
+            logger.info("RLK sglang-strict: rebind contract=%s %s", self.rlk_contract, detail)
 
     # ------------------------------------------------------------------ forward
     def forward(self, input_ids, positions, forward_batch, input_embeds=None, **kwargs):
@@ -243,6 +255,8 @@ class _StrictMuse:
                 "api": self.rlk_api,
                 "requests": len(kv.requests),
                 "adapter_id": adapter_id,
+                "tp_rank": self.rlk_tp.rank,
+                "tp_world": self.rlk_tp.world,
             },
         )
         return self.logits_processor(input_ids, hidden, self.lm_head, forward_batch)

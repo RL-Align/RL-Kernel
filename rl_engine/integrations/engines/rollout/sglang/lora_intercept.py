@@ -34,6 +34,40 @@ def strict_model_of(manager: Any) -> Any:
     return model
 
 
+_GLOB = frozenset("*?[")
+
+
+def l1_peft(peft: dict) -> dict:
+    """The registered PEFT config with Miles' glob targets resolved to L1 host names.
+
+    Miles matches a dotted target with ``fnmatchcase`` against the FULL HF module name
+    ([MI] ``miles/utils/lora/utils.py:12-13``) and registers the same list
+    (``build_lora_config(target_modules=args.lora_adapter_targets)``), e.g.
+    ``*.self_attn.q_proj``; L1 ``MuseLoraConfig.from_peft_config`` matches as PEFT does (equal or
+    ``.``-suffix). Each glob is expanded here with Miles' rule over the Muse module names (an
+    excluded host it hits, e.g. ``*.gate_proj`` -> the attention output gate, is passed on so L1
+    refuses it); a glob that matches nothing raises. Plain names pass unchanged."""
+    from fnmatch import fnmatchcase
+
+    from rl_engine.models.muse_glimmer.lora import _LAYERS, EXCLUDED_TARGETS, LORA_TARGETS
+
+    entries = peft.get("target_modules")
+    if isinstance(entries, str) or not entries or not any(_GLOB & set(e) for e in entries):
+        return peft
+    full = {h: f"{_LAYERS}0.{h}" for h in (*LORA_TARGETS, *EXCLUDED_TARGETS) if "." in h}
+    full |= {"lm_head": "lm_head", "embed_tokens": _LAYERS.removesuffix("layers.") + "embed_tokens"}
+    out: list[str] = []
+    for entry in entries:
+        if not _GLOB & set(entry):
+            out.append(entry)
+            continue
+        hit = [h for h, name in full.items() if fnmatchcase(name, entry)]
+        if not hit:
+            raise RuntimeError(f"LoRA target glob {entry!r} matches no Muse Glimmer module")
+        out += hit
+    return dict(peft, target_modules=list(dict.fromkeys(out)))
+
+
 def strict_install(model: Any, lora_name: str, tensors: dict, peft: dict) -> dict[str, Any]:
     from rl_engine.models.muse_glimmer.lora import MuseLoraConfig, adapter_sha256, install_adapters
 
@@ -42,7 +76,7 @@ def strict_install(model: Any, lora_name: str, tensors: dict, peft: dict) -> dic
     l1 = model.rlk_l1
     if l1 is None:
         raise RuntimeError("strict Muse Glimmer: adapter streamed before the base weights bound")
-    cfg = MuseLoraConfig.from_peft_config(peft)
+    cfg = MuseLoraConfig.from_peft_config(l1_peft(peft))
     version = _STATE["versions"].get(lora_name, 0) + 1
     tp = model.rlk_tp
     record = install_adapters(l1, tensors, cfg, tp.rank, tp.world, weight_version=version)
@@ -55,11 +89,11 @@ def strict_install(model: Any, lora_name: str, tensors: dict, peft: dict) -> dic
         "kind": "lora_install", "t": time.time(), "name": lora_name, "weight_version": version,
         "streamed_sha256": record["sha256"], "slot_sha256": slot_sha, "installed": record["installed"],
         "active_sha256": record["active_sha256"], "n_tensors": record["tensors"], "rank": cfg.rank,
-        "alpha": cfg.alpha, "targets": list(cfg.targets), "tp_rank": tp.rank, "tp": tp.world,
+        "alpha": cfg.alpha, "targets": list(cfg.targets), "targets_registered": list(peft.get("target_modules") or []), "tp_rank": tp.rank, "tp": tp.world,
         "contract": model.rlk_contract,
     }
     recorder.write_line(line)
-    logger.info("RLK strict MuseGlimmer LoRA install: %s", line)
+    logger.info("RLK sglang-strict: LoRA install: %s", line)
     return line
 
 

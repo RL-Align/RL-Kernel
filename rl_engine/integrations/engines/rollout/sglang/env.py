@@ -173,24 +173,27 @@ def l1_switches(env: Mapping[str, str] | None = None) -> dict[str, Any]:
     return out
 
 
-def contract_id(model: Any) -> str:
-    """The strict contract id of a bound L1 ``MuseModel``: its kernel ids, the LoRA profile and
-    every active L1 switch, as L1 reports them (nothing hard-coded here)."""
-    from rl_engine.models.muse_glimmer import lora as l1_lora
-
-    parts = [*model.kernel_ids, f"lora={l1_lora.PROFILE}"]
-    switches = l1_switches()
-    gen2 = switches.get(GEN2)
-    if gen2 is not None:
-        ops = sorted(gen2.gen2_ops())
-        parts.append("gen2=" + ",".join(ops))
-        if "lora" in ops:
-            parts.append(str(gen2.LORA_TAG))
-    overlay = switches.get(OVERLAY)
-    if overlay is not None:
-        tag = getattr(overlay, "contract_tag", None)
-        parts.append("overlay=" + (str(tag()) if callable(tag) else "1"))
-    return ";".join(parts)
+def contract_id(model: Any, *, lora: bool | None = None) -> str:
+    """The strict-marker contract id of a bound L1 ``MuseModel``: ``"+".join(sorted(kernel ids))``
+    of the forward evidence its forwards produce, the LoRA kernel id included when adapters are
+    on (``lora``; default: an adapter is installed). Same formula as Track T's
+    ``strict_contract`` (torchtitan/models/muse_glimmer/model.py), read from L1, never a literal;
+    ``RL_KERNEL_MUSE_GEN2=1`` with no gen-2 kernel id raises (plan 0.1 item 28)."""
+    on = (getattr(model, "lora", None) is not None) if lora is None else bool(lora)
+    ids = list(model.kernel_ids)
+    if on:
+        record = model.forward_evidence(
+            side="rollout", engine="sglang", mode="score", rows=1, lora=[True], adapter_sha256="0" * 64
+        )
+        ids = list(record["kernel_ids"])
+    l1_switches()
+    flag = os.environ.get(GEN2, "0").strip()
+    if flag == "1" and not any("gen2" in k for k in ids):
+        raise StrictEnvError(
+            f"{GEN2}=1 but the L1 kernel ids {ids} name no gen-2 kernel; refusing to run gen 1 under "
+            "a gen-2 request (plan 0.1 item 28)"
+        )
+    return "+".join(sorted(ids))
 
 
 @functools.lru_cache(maxsize=1)
