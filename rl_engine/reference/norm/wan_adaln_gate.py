@@ -42,10 +42,13 @@ def validate_index(
     batch: int,
     seq: int,
     device: torch.device,
+    *,
+    check_range: bool = True,
 ) -> tuple[bool, bool]:
     """Validate optional 2-bank token index tensor.
 
-    Returns ``(is_indexed, broadcast_batch)``.
+    Returns ``(is_indexed, broadcast_batch)``. Pass ``check_range=False`` after
+    an initial validation step to avoid per-block GPU->CPU ``.item()`` syncs.
     """
     if index is None:
         return False, False
@@ -59,7 +62,7 @@ def validate_index(
         raise ValueError(
             f"index must have shape (1, {seq}) or ({batch}, {seq}), got {tuple(index.shape)}"
         )
-    if index.numel() > 0:
+    if check_range and index.numel() > 0:
         min_v = int(index.min().item())
         max_v = int(index.max().item())
         if min_v < 0 or max_v > 1:
@@ -73,16 +76,19 @@ def validate_wan_block_modulation(
     *,
     indexed: bool = False,
 ) -> tuple[int, int, int]:
-    """Validate FP32 block modulation operands. Returns ``(B, C, H)``."""
-    if scale_shift_table.dtype != torch.float32:
+    """Validate block modulation operands (BF16 or FP32 widened to FP32 before addition).
+
+    Returns ``(B, C, H)``.
+    """
+    allowed = (torch.bfloat16, torch.float32)
+    if scale_shift_table.dtype not in allowed:
         raise TypeError(
-            "Wan block modulation requires float32 scale_shift_table "
-            f"(ablation A02 rejects BF16-rounded modulation), got {scale_shift_table.dtype}"
+            f"Wan block modulation requires float32 or bfloat16 scale_shift_table, "
+            f"got {scale_shift_table.dtype}"
         )
-    if time_proj.dtype != torch.float32:
+    if time_proj.dtype not in allowed:
         raise TypeError(
-            "Wan block modulation requires float32 time_proj "
-            f"(ablation A02 rejects BF16-rounded modulation), got {time_proj.dtype}"
+            f"Wan block modulation requires float32 or bfloat16 time_proj, got {time_proj.dtype}"
         )
     if scale_shift_table.device != time_proj.device:
         raise ValueError("scale_shift_table and time_proj must share a device")
@@ -116,6 +122,7 @@ def validate_wan_adaln_modulate(
     slot: int = 0,
     index: torch.Tensor | None = None,
     eps: float = 1e-6,
+    check_range: bool = True,
 ) -> tuple[bool, bool, int]:
     """Validate inputs for fused Wan block AdaLN modulation.
 
@@ -128,7 +135,7 @@ def validate_wan_adaln_modulate(
     if not (eps > 0.0):
         raise ValueError(f"eps must be positive, got {eps}")
     b, s, h = x.shape
-    is_indexed, broadcast = validate_index(index, b, s, x.device)
+    is_indexed, broadcast = validate_index(index, b, s, x.device, check_range=check_range)
     tb, chunks, th = validate_wan_block_modulation(scale_shift_table, time_proj, indexed=is_indexed)
     if time_proj.device != x.device:
         raise ValueError("x, time_proj, and scale_shift_table must share a device")

@@ -89,20 +89,22 @@ if HAS_TRITON:
             bank = 0
             tp_base = batch * C * H
 
-        shift = tl.load(TABLE + OFFSET * H + col, h_mask, other=0.0) + tl.load(
+        shift = tl.load(TABLE + OFFSET * H + col, h_mask, other=0.0).to(tl.float32) + tl.load(
             TIME_PROJ + tp_base + OFFSET * H + col, h_mask, other=0.0
-        )
-        scale = tl.load(TABLE + (OFFSET + 1) * H + col, h_mask, other=0.0) + tl.load(
+        ).to(tl.float32)
+        scale = tl.load(TABLE + (OFFSET + 1) * H + col, h_mask, other=0.0).to(tl.float32) + tl.load(
             TIME_PROJ + tp_base + (OFFSET + 1) * H + col, h_mask, other=0.0
-        )
+        ).to(tl.float32)
         y = norm * (1.0 + scale) + shift
-        tl.store(Y + row * H + col, y.to(tl.bfloat16), h_mask)
+        tl.store(Y + row * H + col, y.to(Y.dtype.element_ty), h_mask)
 
         # Write compact gate table once per (batch, bank).
         if not INDEXED:
             if row % S == 0:
-                gate = tl.load(TABLE + (OFFSET + 2) * H + col, h_mask, other=0.0) + tl.load(
-                    TIME_PROJ + tp_base + (OFFSET + 2) * H + col, h_mask, other=0.0
+                gate = tl.load(TABLE + (OFFSET + 2) * H + col, h_mask, other=0.0).to(
+                    tl.float32
+                ) + tl.load(TIME_PROJ + tp_base + (OFFSET + 2) * H + col, h_mask, other=0.0).to(
+                    tl.float32
                 )
                 tl.store(GATE + batch * H + col, gate, h_mask)
         else:
@@ -112,8 +114,10 @@ if HAS_TRITON:
                         TIME_PROJ + (batch * 2 + k) * C * H + (OFFSET + 2) * H + col,
                         h_mask,
                         other=0.0,
+                    ).to(tl.float32)
+                    g_tbl = tl.load(TABLE + (OFFSET + 2) * H + col, h_mask, other=0.0).to(
+                        tl.float32
                     )
-                    g_tbl = tl.load(TABLE + (OFFSET + 2) * H + col, h_mask, other=0.0)
                     tl.store(GATE + (batch * 2 + k) * H + col, g_tbl + g_tp, h_mask)
 
     @triton.jit
@@ -154,14 +158,14 @@ if HAS_TRITON:
         else:
             tp_base = batch * C * H
 
-        scale = tl.load(TABLE + (OFFSET + 1) * H + col, h_mask, other=0.0) + tl.load(
+        scale = tl.load(TABLE + (OFFSET + 1) * H + col, h_mask, other=0.0).to(tl.float32) + tl.load(
             TIME_PROJ + tp_base + (OFFSET + 1) * H + col, h_mask, other=0.0
-        )
+        ).to(tl.float32)
         dnorm = dy * (1.0 + scale)
         sum_dnorm = tl.div_rn(_sum_hidden(tl.where(h_mask, dnorm, 0.0), BLOCK, LOG), H)
         sum_dnorm_norm = tl.div_rn(_sum_hidden(tl.where(h_mask, dnorm * norm, 0.0), BLOCK, LOG), H)
         dx = (dnorm - sum_dnorm - norm * sum_dnorm_norm) * rstd
-        tl.store(DX + row * H + col, dx.to(tl.bfloat16), h_mask)
+        tl.store(DX + row * H + col, dx.to(DX.dtype.element_ty), h_mask)
         if NEED_MOD:
             tl.store(PART_SHIFT + row * H + col, dy, h_mask)
             tl.store(PART_SCALE + row * H + col, dy * norm, h_mask)
@@ -274,7 +278,7 @@ if HAS_TRITON:
         r = tl.load(RES + row * H + col, h_mask, other=0.0).to(tl.float32)
         b = tl.load(BR + row * H + col, h_mask, other=0.0).to(tl.float32)
         g = tl.load(GATE + g_off, h_mask, other=0.0)
-        tl.store(OUT + row * H + col, (r + b * g).to(tl.bfloat16), h_mask)
+        tl.store(OUT + row * H + col, (r + b * g).to(OUT.dtype.element_ty), h_mask)
 
     @triton.jit
     def _gated_residual_bwd_dbranch_kernel(
@@ -301,7 +305,7 @@ if HAS_TRITON:
             g_off = batch * H + col
         dy = tl.load(DY + row * H + col, h_mask, other=0.0).to(tl.float32)
         g = tl.load(GATE + g_off, h_mask, other=0.0)
-        tl.store(DBR + row * H + col, (dy * g).to(tl.bfloat16), h_mask)
+        tl.store(DBR + row * H + col, (dy * g).to(DBR.dtype.element_ty), h_mask)
 
     @triton.jit
     def _gated_residual_dgate_stage1_kernel(
@@ -408,7 +412,7 @@ if HAS_TRITON:
             shift = tbl_sh + t_val
             one_plus_scale = 1.0 + (tbl_sc + t_val)
         y = norm * one_plus_scale + shift
-        tl.store(Y + row * H + col, y.to(tl.bfloat16), h_mask)
+        tl.store(Y + row * H + col, y.to(Y.dtype.element_ty), h_mask)
 
     @triton.jit
     def _final_adaln_bwd_rows_kernel(
@@ -458,7 +462,7 @@ if HAS_TRITON:
         sum_dnorm = tl.div_rn(_sum_hidden(tl.where(h_mask, dnorm, 0.0), BLOCK, LOG), H)
         sum_dnorm_norm = tl.div_rn(_sum_hidden(tl.where(h_mask, dnorm * norm, 0.0), BLOCK, LOG), H)
         dx = (dnorm - sum_dnorm - norm * sum_dnorm_norm) * rstd
-        tl.store(DX + row * H + col, dx.to(tl.bfloat16), h_mask)
+        tl.store(DX + row * H + col, dx.to(DX.dtype.element_ty), h_mask)
         if NEED_MOD:
             tl.store(PART_SHIFT + row * H + col, dy, h_mask)
             tl.store(PART_SCALE + row * H + col, dy * norm, h_mask)
@@ -530,20 +534,24 @@ def block_adaln_fwd(
     indexed: bool,
     broadcast: bool,
     eps: float,
+    out_dtype: torch.dtype = torch.bfloat16,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     b, s, h = x.shape
     c = table.shape[1]
-    y = torch.empty_like(x)
+    y = torch.empty((b, s, h), device=x.device, dtype=out_dtype)
     gate_rows = 2 if indexed else 1
     gate = torch.empty((b, gate_rows, h), device=x.device, dtype=torch.float32)
     if b * s == 0:
         if indexed:
-            g = table[0, offset + 2 : offset + 3].unsqueeze(0) + time_proj[:, :, offset + 2, :]
+            g = (
+                table[0, offset + 2 : offset + 3].float().unsqueeze(0)
+                + time_proj[:, :, offset + 2, :].float()
+            )
             gate.copy_(g)
         else:
             g = (
-                table[0, offset + 2 : offset + 3].unsqueeze(0)
-                + time_proj[:, offset + 2 : offset + 3, :]
+                table[0, offset + 2 : offset + 3].float().unsqueeze(0)
+                + time_proj[:, offset + 2 : offset + 3, :].float()
             )
             gate.copy_(g)
         return y, gate
@@ -586,10 +594,11 @@ def block_adaln_bwd(
     broadcast: bool,
     eps: float,
     need_mod: bool,
+    dx_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     b, s, h = x.shape
     c = table.shape[1]
-    dx = torch.empty_like(x)
+    dx = torch.empty((b, s, h), device=x.device, dtype=x.dtype if dx_dtype is None else dx_dtype)
     part_s = torch.empty((b, s, h), device=x.device, dtype=torch.float32) if need_mod else dx
     part_c = torch.empty((b, s, h), device=x.device, dtype=torch.float32) if need_mod else dx
     block = triton.next_power_of_2(h)
@@ -641,9 +650,10 @@ def gated_residual_fwd(
     *,
     indexed: bool,
     broadcast: bool,
+    out_dtype: torch.dtype = torch.bfloat16,
 ) -> torch.Tensor:
     b, s, h = residual.shape
-    out = torch.empty_like(residual)
+    out = torch.empty((b, s, h), device=residual.device, dtype=out_dtype)
     if b * s == 0:
         return out
     idx_arg = index if index is not None else residual
@@ -675,6 +685,7 @@ def gated_residual_bwd(
     broadcast: bool,
     need_branch: bool,
     need_gate: bool,
+    dbranch_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     b, s, h = branch_out.shape
     d_branch = None
@@ -682,7 +693,11 @@ def gated_residual_bwd(
     idx_arg = index if index is not None else branch_out
     h_grid = triton.cdiv(h, BLOCK_H)
     if need_branch:
-        d_branch = torch.empty_like(branch_out)
+        d_branch = torch.empty(
+            (b, s, h),
+            device=branch_out.device,
+            dtype=branch_out.dtype if dbranch_dtype is None else dbranch_dtype,
+        )
         if b * s > 0:
             with torch.cuda.device(branch_out.device):
                 _gated_residual_bwd_dbranch_kernel[(b * s, h_grid)](
@@ -742,9 +757,10 @@ def final_adaln_fwd(
     broadcast: bool,
     eps: float,
     bf16_modulation: bool = True,
+    out_dtype: torch.dtype = torch.bfloat16,
 ) -> torch.Tensor:
     b, s, h = x.shape
-    y = torch.empty_like(x)
+    y = torch.empty((b, s, h), device=x.device, dtype=out_dtype)
     if b * s == 0:
         return y
     block = triton.next_power_of_2(h)
@@ -783,9 +799,10 @@ def final_adaln_bwd(
     eps: float,
     bf16_modulation: bool,
     need_mod: bool,
+    dx_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     b, s, h = x.shape
-    dx = torch.empty_like(x)
+    dx = torch.empty((b, s, h), device=x.device, dtype=x.dtype if dx_dtype is None else dx_dtype)
     part_s = torch.empty((b, s, h), device=x.device, dtype=torch.float32) if need_mod else dx
     part_c = torch.empty((b, s, h), device=x.device, dtype=torch.float32) if need_mod else dx
     block = triton.next_power_of_2(h)

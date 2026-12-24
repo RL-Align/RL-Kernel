@@ -3,13 +3,16 @@
 """Strict Wan 2.1/2.2 AdaLN, block modulation, gated residual & norm_out (RFC #1352 row 11).
 
 All three Wan modulation surfaces share the same contract (``wan-adaln-gate-v1``):
-- ``wan_block_modulation`` / ``wan_adaln_modulate``: FP32 modulation strictly enforced
-  (BF16-rounded block modulation raises ``TypeError``, catching ablation A02). Supports
-  standard 1-row/sample and indexed 2-row/sample (for Wan2.2 TI2V-5B row 25).
-- ``wan_gated_residual``: ``residual + branch_out * gate`` in FP32 with one BF16 cast.
+- ``wan_block_modulation`` / ``wan_adaln_modulate``: accepts BF16 or FP32
+  ``scale_shift_table`` and ``time_proj``, widens both to FP32 before addition,
+  and returns gradients in their stored dtypes. Supports standard 1-row/sample
+  and indexed 2-row/sample (for Wan2.2 TI2V-5B row 25). Pass
+  ``out_dtype=torch.float32`` to inspect pre-rounding values under WS1 FP32 tiers.
+- ``wan_gated_residual``: ``residual + branch_out * gate`` in FP32 with one cast.
   Gate must be FP32. Supports standard and indexed 2-bank layouts.
 - ``wan_final_adaln_norm``: Diffusers ``norm_out`` with FP32 LayerNorm and BF16 ``shift``
   and ``1 + scale``. Supports standard and indexed 2-bank layouts.
+- Known limit: parameter gradients depend on how a batch is split into micro-batches.
 """
 
 from __future__ import annotations
@@ -48,26 +51,28 @@ class _WanBlockModulationFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, scale_shift_table, time_proj, indexed):
         ctx.indexed = indexed
+        ctx.table_dtype = scale_shift_table.dtype
+        ctx.tp_dtype = time_proj.dtype
         table = scale_shift_table.unsqueeze(0) if indexed else scale_shift_table
-        return table + time_proj
+        return table.float() + time_proj.float()
 
     @staticmethod
     def backward(ctx, grad_mod):
         d_table = None
-        d_tp = grad_mod if ctx.needs_input_grad[1] else None
+        d_tp = grad_mod.to(ctx.tp_dtype) if ctx.needs_input_grad[1] else None
         if ctx.needs_input_grad[0]:
             if ctx.indexed:
                 # Fold banks 0..1 then batch 0..B-1 in ascending FP32 order.
                 bank_sum = _ascending_sum_fp32(grad_mod, dim=1)
-                d_table = _ascending_sum_fp32(bank_sum, dim=0).unsqueeze(0)
+                d_table = _ascending_sum_fp32(bank_sum, dim=0).unsqueeze(0).to(ctx.table_dtype)
             else:
-                d_table = _ascending_sum_fp32(grad_mod, dim=0).unsqueeze(0)
+                d_table = _ascending_sum_fp32(grad_mod, dim=0).unsqueeze(0).to(ctx.table_dtype)
         return d_table, d_tp, None
 
 
 class _WanBlockAdaLNFn(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, time_proj, table, index, offset, indexed, broadcast, eps):
+    def forward(ctx, x, time_proj, table, index, offset, indexed, broadcast, eps, out_dtype):
         x_c = x.contiguous()
         tp_c = time_proj.contiguous()
         tbl_c = table.contiguous()
@@ -81,6 +86,7 @@ class _WanBlockAdaLNFn(torch.autograd.Function):
             indexed=indexed,
             broadcast=broadcast,
             eps=eps,
+            out_dtype=out_dtype,
         )
         ctx.save_for_backward(x_c, tp_c, tbl_c, idx_c if idx_c is not None else torch.empty(0))
         ctx.has_index = idx_c is not None
@@ -89,6 +95,7 @@ class _WanBlockAdaLNFn(torch.autograd.Function):
         ctx.broadcast = broadcast
         ctx.eps = eps
         ctx.c = tbl_c.shape[1]
+        ctx.dx_dtype = torch.float32 if out_dtype == torch.float32 else x_c.dtype
         return y, gate
 
     @staticmethod
@@ -111,6 +118,7 @@ class _WanBlockAdaLNFn(torch.autograd.Function):
             broadcast=ctx.broadcast,
             eps=ctx.eps,
             need_mod=need_mod,
+            dx_dtype=ctx.dx_dtype,
         )
         d_x = dx_out if need_x else None
         d_tp = None
@@ -122,36 +130,40 @@ class _WanBlockAdaLNFn(torch.autograd.Function):
                 ds_v = ds.view(b, 2, h)
                 dc_v = dc.view(b, 2, h)
                 dg_v = (
-                    grad_gate.contiguous().view(b, 2, h)
+                    grad_gate.contiguous().view(b, 2, h).float()
                     if grad_gate is not None
                     else torch.zeros((b, 2, h), device=x_c.device, dtype=torch.float32)
                 )
                 if need_tp:
-                    d_tp = torch.zeros_like(tp_c)
-                    d_tp[:, :, off, :] = ds_v
-                    d_tp[:, :, off + 1, :] = dc_v
-                    d_tp[:, :, off + 2, :] = dg_v
+                    d_tp_f = torch.zeros_like(tp_c, dtype=torch.float32)
+                    d_tp_f[:, :, off, :] = ds_v
+                    d_tp_f[:, :, off + 1, :] = dc_v
+                    d_tp_f[:, :, off + 2, :] = dg_v
+                    d_tp = d_tp_f.to(tp_c.dtype)
                 if need_tbl:
-                    d_tbl = torch.zeros_like(tbl_c)
-                    d_tbl[0, off, :] = _ascending_sum_fp32(_ascending_sum_fp32(ds_v, 1), 0)
-                    d_tbl[0, off + 1, :] = _ascending_sum_fp32(_ascending_sum_fp32(dc_v, 1), 0)
-                    d_tbl[0, off + 2, :] = _ascending_sum_fp32(_ascending_sum_fp32(dg_v, 1), 0)
+                    d_tbl_f = torch.zeros_like(tbl_c, dtype=torch.float32)
+                    d_tbl_f[0, off, :] = _ascending_sum_fp32(_ascending_sum_fp32(ds_v, 1), 0)
+                    d_tbl_f[0, off + 1, :] = _ascending_sum_fp32(_ascending_sum_fp32(dc_v, 1), 0)
+                    d_tbl_f[0, off + 2, :] = _ascending_sum_fp32(_ascending_sum_fp32(dg_v, 1), 0)
+                    d_tbl = d_tbl_f.to(tbl_c.dtype)
             else:
                 dg_v = (
-                    grad_gate.contiguous().view(b, h)
+                    grad_gate.contiguous().view(b, h).float()
                     if grad_gate is not None
                     else torch.zeros((b, h), device=x_c.device, dtype=torch.float32)
                 )
                 if need_tp:
-                    d_tp = torch.zeros_like(tp_c)
-                    d_tp[:, off, :] = ds
-                    d_tp[:, off + 1, :] = dc
-                    d_tp[:, off + 2, :] = dg_v
+                    d_tp_f = torch.zeros_like(tp_c, dtype=torch.float32)
+                    d_tp_f[:, off, :] = ds
+                    d_tp_f[:, off + 1, :] = dc
+                    d_tp_f[:, off + 2, :] = dg_v
+                    d_tp = d_tp_f.to(tp_c.dtype)
                 if need_tbl:
-                    d_tbl = torch.zeros_like(tbl_c)
-                    d_tbl[0, off, :] = _ascending_sum_fp32(ds, 0)
-                    d_tbl[0, off + 1, :] = _ascending_sum_fp32(dc, 0)
-                    d_tbl[0, off + 2, :] = _ascending_sum_fp32(dg_v, 0)
+                    d_tbl_f = torch.zeros_like(tbl_c, dtype=torch.float32)
+                    d_tbl_f[0, off, :] = _ascending_sum_fp32(ds, 0)
+                    d_tbl_f[0, off + 1, :] = _ascending_sum_fp32(dc, 0)
+                    d_tbl_f[0, off + 2, :] = _ascending_sum_fp32(dg_v, 0)
+                    d_tbl = d_tbl_f.to(tbl_c.dtype)
 
         record_backward(
             "wan_adaln_modulate",
@@ -159,24 +171,31 @@ class _WanBlockAdaLNFn(torch.autograd.Function):
             impl="fixed_tree_fp32_2stage_chunk_fold",
             family="triton",
         )
-        return d_x, d_tp, d_tbl, None, None, None, None, None
+        return d_x, d_tp, d_tbl, None, None, None, None, None, None
 
 
 class _WanGatedResidualFn(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, residual, branch_out, gate, index, indexed, broadcast):
+    def forward(ctx, residual, branch_out, gate, index, indexed, broadcast, out_dtype):
         res_c = residual.contiguous()
         br_c = branch_out.contiguous()
         gate_c = gate.contiguous()
         idx_c = index.contiguous() if index is not None else None
         out = wag_triton.gated_residual_fwd(
-            res_c, br_c, gate_c, idx_c, indexed=indexed, broadcast=broadcast
+            res_c,
+            br_c,
+            gate_c,
+            idx_c,
+            indexed=indexed,
+            broadcast=broadcast,
+            out_dtype=out_dtype,
         )
         ctx.save_for_backward(br_c, gate_c, idx_c if idx_c is not None else torch.empty(0))
         ctx.has_index = idx_c is not None
         ctx.indexed = indexed
         ctx.broadcast = broadcast
         ctx.res_shape = residual.shape
+        ctx.dbranch_dtype = torch.float32 if out_dtype == torch.float32 else br_c.dtype
         return out
 
     @staticmethod
@@ -194,6 +213,7 @@ class _WanGatedResidualFn(torch.autograd.Function):
             broadcast=ctx.broadcast,
             need_branch=ctx.needs_input_grad[1],
             need_gate=ctx.needs_input_grad[2],
+            dbranch_dtype=ctx.dbranch_dtype,
         )
         record_backward(
             "wan_gated_residual",
@@ -201,12 +221,12 @@ class _WanGatedResidualFn(torch.autograd.Function):
             impl="fp32_2stage_chunk_dgate",
             family="triton",
         )
-        return d_res, d_br, d_gate, None, None, None
+        return d_res, d_br, d_gate, None, None, None, None
 
 
 class _WanFinalAdaLNNormFn(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, temb, table, index, indexed, broadcast, eps, bf16_modulation):
+    def forward(ctx, x, temb, table, index, indexed, broadcast, eps, bf16_modulation, out_dtype):
         x_c = x.contiguous()
         t_c = temb.contiguous()
         tbl_c = table.contiguous()
@@ -220,6 +240,7 @@ class _WanFinalAdaLNNormFn(torch.autograd.Function):
             broadcast=broadcast,
             eps=eps,
             bf16_modulation=bf16_modulation,
+            out_dtype=out_dtype,
         )
         ctx.save_for_backward(x_c, t_c, tbl_c, idx_c if idx_c is not None else torch.empty(0))
         ctx.has_index = idx_c is not None
@@ -227,6 +248,7 @@ class _WanFinalAdaLNNormFn(torch.autograd.Function):
         ctx.broadcast = broadcast
         ctx.eps = eps
         ctx.bf16_modulation = bf16_modulation
+        ctx.dx_dtype = torch.float32 if out_dtype == torch.float32 else x_c.dtype
         return y
 
     @staticmethod
@@ -246,6 +268,7 @@ class _WanFinalAdaLNNormFn(torch.autograd.Function):
             eps=ctx.eps,
             bf16_modulation=ctx.bf16_modulation,
             need_mod=need_mod,
+            dx_dtype=ctx.dx_dtype,
         )
         d_x = dx_out if need_x else None
         d_t = None
@@ -279,7 +302,7 @@ class _WanFinalAdaLNNormFn(torch.autograd.Function):
             impl="fixed_tree_fp32_bf16_mod_2stage_fold",
             family="triton",
         )
-        return d_x, d_t, d_tbl, None, None, None, None, None
+        return d_x, d_t, d_tbl, None, None, None, None, None, None
 
 
 def wan_block_modulation(
@@ -288,7 +311,7 @@ def wan_block_modulation(
     *,
     indexed: bool = False,
 ) -> torch.Tensor:
-    """Add learned FP32 ``scale_shift_table`` and FP32 ``time_proj`` with deterministic backward."""
+    """Add ``scale_shift_table`` and ``time_proj`` strictly in FP32 with deterministic backward."""
     validate_wan_block_modulation(scale_shift_table, time_proj, indexed=indexed)
     return _WanBlockModulationFn.apply(scale_shift_table, time_proj, indexed)
 
@@ -301,14 +324,25 @@ def wan_adaln_modulate(
     slot: int = 0,
     index: torch.Tensor | None = None,
     eps: float = 1e-6,
+    out_dtype: torch.dtype | None = None,
+    check_range: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fused FP32 AdaLN modulation returning ``(normed_x_bf16, gate_fp32)``."""
+    """Fused FP32 AdaLN modulation returning ``(normed_x, gate_fp32)``."""
+    resolved_out = torch.bfloat16 if out_dtype is None else out_dtype
+    if resolved_out not in (torch.bfloat16, torch.float32):
+        raise TypeError(f"out_dtype must be bfloat16 or float32, got {resolved_out}")
     indexed, broadcast, offset = validate_wan_adaln_modulate(
-        x, time_proj, scale_shift_table, slot=slot, index=index, eps=eps
+        x,
+        time_proj,
+        scale_shift_table,
+        slot=slot,
+        index=index,
+        eps=eps,
+        check_range=check_range,
     )
     _require_cuda(x, time_proj, scale_shift_table)
     return _WanBlockAdaLNFn.apply(
-        x, time_proj, scale_shift_table, index, offset, indexed, broadcast, eps
+        x, time_proj, scale_shift_table, index, offset, indexed, broadcast, eps, resolved_out
     )
 
 
@@ -318,11 +352,17 @@ def wan_gated_residual(
     gate: torch.Tensor,
     *,
     index: torch.Tensor | None = None,
+    out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
-    """Fused ``(residual.float() + branch_out.float() * gate).to(bf16)`` with strict FP32 gate."""
+    """Fused ``residual.float() + branch_out.float() * gate`` with strict FP32 gate."""
+    resolved_out = torch.bfloat16 if out_dtype is None else out_dtype
+    if resolved_out not in (torch.bfloat16, torch.float32):
+        raise TypeError(f"out_dtype must be bfloat16 or float32, got {resolved_out}")
     indexed, broadcast = validate_wan_gated_residual(residual, branch_out, gate, index=index)
     _require_cuda(residual, branch_out, gate)
-    return _WanGatedResidualFn.apply(residual, branch_out, gate, index, indexed, broadcast)
+    return _WanGatedResidualFn.apply(
+        residual, branch_out, gate, index, indexed, broadcast, resolved_out
+    )
 
 
 def wan_final_adaln_norm(
@@ -332,15 +372,18 @@ def wan_final_adaln_norm(
     *,
     index: torch.Tensor | None = None,
     eps: float = 1e-6,
-    bf16_modulation: bool = True,
+    out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """Diffusers-matching Wan final output norm (FP32 LayerNorm, BF16 shift and 1+scale)."""
+    resolved_out = torch.bfloat16 if out_dtype is None else out_dtype
+    if resolved_out not in (torch.bfloat16, torch.float32):
+        raise TypeError(f"out_dtype must be bfloat16 or float32, got {resolved_out}")
     indexed, broadcast = validate_wan_final_adaln_norm(
         x, temb, scale_shift_table, index=index, eps=eps
     )
     _require_cuda(x, temb, scale_shift_table)
     return _WanFinalAdaLNNormFn.apply(
-        x, temb, scale_shift_table, index, indexed, broadcast, eps, bf16_modulation
+        x, temb, scale_shift_table, index, indexed, broadcast, eps, True, resolved_out
     )
 
 
@@ -348,25 +391,45 @@ class WanBlockAdaLNOp:
     op_class = "elementwise"
     kernel_id = "rl_engine.backends.shared.triton.norm.wan_adaln_gate._block_adaln_fwd_kernel"
 
-    def __call__(self, x, time_proj, scale_shift_table, *, slot=0, index=None, eps=1e-6):
-        return wan_adaln_modulate(x, time_proj, scale_shift_table, slot=slot, index=index, eps=eps)
+    def __call__(
+        self,
+        x,
+        time_proj,
+        scale_shift_table,
+        *,
+        slot=0,
+        index=None,
+        eps=1e-6,
+        out_dtype=None,
+        check_range=True,
+    ):
+        return wan_adaln_modulate(
+            x,
+            time_proj,
+            scale_shift_table,
+            slot=slot,
+            index=index,
+            eps=eps,
+            out_dtype=out_dtype,
+            check_range=check_range,
+        )
 
 
 class WanGatedResidualOp:
     op_class = "elementwise"
     kernel_id = "rl_engine.backends.shared.triton.norm.wan_adaln_gate._gated_residual_fwd_kernel"
 
-    def __call__(self, residual, branch_out, gate, *, index=None):
-        return wan_gated_residual(residual, branch_out, gate, index=index)
+    def __call__(self, residual, branch_out, gate, *, index=None, out_dtype=None):
+        return wan_gated_residual(residual, branch_out, gate, index=index, out_dtype=out_dtype)
 
 
 class WanFinalAdaLNOutOp:
     op_class = "elementwise"
     kernel_id = "rl_engine.backends.shared.triton.norm.wan_adaln_gate._final_adaln_fwd_kernel"
 
-    def __call__(self, x, temb, scale_shift_table, *, index=None, eps=1e-6, bf16_modulation=True):
+    def __call__(self, x, temb, scale_shift_table, *, index=None, eps=1e-6, out_dtype=None):
         return wan_final_adaln_norm(
-            x, temb, scale_shift_table, index=index, eps=eps, bf16_modulation=bf16_modulation
+            x, temb, scale_shift_table, index=index, eps=eps, out_dtype=out_dtype
         )
 
 
