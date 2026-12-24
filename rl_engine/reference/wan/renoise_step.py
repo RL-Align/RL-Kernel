@@ -52,8 +52,10 @@ class RecordedSigmaPair:
         if not (math.isfinite(s_val) and math.isfinite(sn_val)):
             raise ValueError(f"sigma pair must be finite, got ({sigma!r}, {sigma_next!r})")
         if not (0.0 <= s_val <= 1.0 and 0.0 <= sn_val <= 1.0):
+            raise ValueError(f"sigma pair must lie in [0, 1], got ({s_val!r}, {sn_val!r})")
+        if sn_val >= s_val:
             raise ValueError(
-                f"sigma pair must lie in [0, 1], got ({s_val!r}, {sn_val!r})"
+                f"sigma_next must be strictly less than sigma, got ({s_val!r}, {sn_val!r})"
             )
         return cls(
             sigma=s_val,
@@ -162,9 +164,7 @@ def renoise_logprob_reference_fp64(
     """Independent FP64 per-sample Gaussian log-probability golden (shape ``(B,)``)."""
     validate_step_tensors(latents, velocity, next_latents=next_latents)
     if sigma_pair.is_terminal:
-        raise ValueError(
-            "log-probability is undefined on the terminal step (sigma_next == 0)"
-        )
+        raise ValueError("log-probability is undefined on the terminal step (sigma_next == 0)")
     s = float(sigma_pair.sigma)
     sn = float(sigma_pair.sigma_next)
     x0 = latents.double() - s * velocity.double()

@@ -214,3 +214,43 @@ def test_renoise_validation_rejects_bad_inputs():
         RecordedSigmaPair.from_values(1.1, 0.5)
     with pytest.raises(ValueError, match="finite"):
         RecordedSigmaPair.from_values(float("nan"), 0.5)
+    with pytest.raises(ValueError, match="strictly less than sigma"):
+        RecordedSigmaPair.from_values(0.25, 0.75)
+    with pytest.raises(ValueError, match="strictly less than sigma"):
+        RecordedSigmaPair.from_values(0.5, 0.5)
+    with pytest.raises(ValueError, match="must not require grad"):
+        wan_renoise_logprob(x.clone().requires_grad_(True), v, x, pair)
+    with pytest.raises(ValueError, match="must not require grad"):
+        wan_renoise_logprob(x, v, x.clone().requires_grad_(True), pair)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_renoise_logprob_full_chunk_scaled_grad(device):
+    """Verify full Streaming Wan chunk (1, 16, 3, 60, 104) with non-trivial grad sensitivity."""
+    pair = _recipe_pairs()[1]
+    g = torch.Generator(device=device).manual_seed(2026)
+    shape = (1, 16, 3, 60, 104)
+    num_elem = 16 * 3 * 60 * 104
+    x = torch.randn(shape, device=device, generator=g, dtype=torch.float32)
+    v = torch.randn(shape, device=device, generator=g, dtype=torch.float32)
+    eps = torch.randn(shape, device=device, generator=g, dtype=torch.float32)
+    _, x_next = wan_renoise_step(x, v, pair, noise=eps)
+
+    # Scale grad_lp by num_elem so d(log_prob)/dv has O(1) RMS and zeros cannot pass.
+    grad_lp = torch.tensor([float(num_elem)], device=device, dtype=torch.float32)
+    v_req = v.clone().requires_grad_(True)
+    lp = wan_renoise_logprob(x, v_req, x_next, pair)
+    (dv,) = torch.autograd.grad(lp, (v_req,), grad_lp)
+
+    v_ref = v.double().requires_grad_(True)
+    lp_ref = renoise_logprob_reference_fp64(x, v_ref, x_next, pair)
+    (dv_ref,) = torch.autograd.grad(lp_ref, (v_ref,), grad_lp.double())
+
+    lim_lp = _limit("logprob", torch.float32)
+    lim_grad = _limit("elementwise", torch.float32, gradient=True)
+    torch.testing.assert_close(lp, lp_ref.float(), atol=lim_lp.atol, rtol=lim_lp.rtol)
+    torch.testing.assert_close(dv, dv_ref.float(), atol=lim_grad.atol, rtol=lim_grad.rtol)
+    with pytest.raises(AssertionError):
+        torch.testing.assert_close(
+            torch.zeros_like(dv), dv_ref.float(), atol=lim_grad.atol, rtol=lim_grad.rtol
+        )

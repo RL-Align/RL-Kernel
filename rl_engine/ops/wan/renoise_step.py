@@ -145,10 +145,13 @@ def wan_renoise_logprob(
     validate_step_tensors(latents, velocity, next_latents=next_latents)
     if not isinstance(recorded_sigmas, RecordedSigmaPair):
         raise TypeError("recorded_sigmas must be a RecordedSigmaPair")
-    if recorded_sigmas.is_terminal:
+    if latents.requires_grad or next_latents.requires_grad:
         raise ValueError(
-            "log-probability is undefined on the terminal step (sigma_next == 0)"
+            "wan_renoise_logprob only differentiates with respect to velocity; "
+            "latents and next_latents must not require grad"
         )
+    if recorded_sigmas.is_terminal:
+        raise ValueError("log-probability is undefined on the terminal step (sigma_next == 0)")
     s_in = recorded_sigmas.sigma if sigma is None else sigma
     sn_in = recorded_sigmas.sigma_next if sigma_next is None else sigma_next
     recorded_sigmas.verify_exact(s_in, sn_in)
