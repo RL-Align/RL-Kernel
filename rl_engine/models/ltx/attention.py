@@ -36,7 +36,10 @@ class AttentionInputError(ValueError):
 
 @dataclass(frozen=True)
 class HeadLayout:
-    """The heads of one attention site. The caller takes them from the checkpoint header."""
+    """The heads of one attention site. The caller takes them from the checkpoint header.
+
+    Swapped values have the same width, so only ``head_gate`` rejects them.
+    """
 
     heads: int
     dim_head: int

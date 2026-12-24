@@ -95,10 +95,6 @@ def _random(device, seed):
     return lambda *shape: torch.randn(*shape, generator=generator, device=device)
 
 
-def _head_rms(x, heads):
-    return x.double().unflatten(-1, (heads.heads, -1)).square().mean((0, 1, 3)).sqrt()
-
-
 def _projections(device, site, batch=1, dtype=BF16):
     """Projected Q, K and V, gate logits, both norm weights, and a cotangent.
 
@@ -119,7 +115,7 @@ def _projections(device, site, batch=1, dtype=BF16):
     )
     *inputs, cotangent = (x.bfloat16().to(dtype) for x in tensors)
     for x in inputs[:2]:
-        rms = _head_rms(x, heads)
+        rms = x.double().unflatten(-1, (heads.heads, -1)).square().mean((0, 1, 3)).sqrt()
         assert rms.max() > 2 * rms.min()
     cotangent[:, 0] = -0.0
     return inputs, cotangent
@@ -280,9 +276,10 @@ def _values_that_depend_on_the_batch(norm, x, weight, cotangent, heads):
 @pytest.mark.parametrize("norm", [projected_rms_norm, _rl_kernel_norm], ids=["fused", "rl-kernel"])
 @pytest.mark.parametrize("heads, tokens", [(VIDEO_HEADS, 6144), (AUDIO_HEADS, 126)])
 def test_norm_row_is_independent_of_its_batch(heads, tokens, norm, dtype):
-    """A row's output and input gradient have the same bits alone and in a batch of 3.
+    """Each row of the last sample, and each sample, has the same bits alone and in a batch of 3.
 
-    The gradient of the weight sums over the rows, so it is outside this check.
+    This holds for the output and the input gradient. The gradient of the weight sums over the rows,
+    so it is outside this check.
     """
     random = _random("cuda", 5)
     energy = 10 ** (1.5 * random(3, tokens, 1))
@@ -427,13 +424,13 @@ def test_attention_tier_rejects_wrong_variants(device, site, masked):
         assert failures == set(TENSORS), (name, ratios)
 
 
-@pytest.mark.parametrize("site", CPU_SITES)
+@pytest.mark.parametrize("heads", [VIDEO_HEADS, AUDIO_HEADS], ids=["video", "audio"])
 @pytest.mark.parametrize(
     "shape", ["Tq Tk", "1 Tk", "B Tq Tk", "B 1 1 Tk", "B 1 Tq Tk", "B H Tq Tk"], ids=str
 )
-def test_mask_is_an_additive_bias(site, shape):
+def test_mask_is_an_additive_bias(heads, shape):
     """A 2-D mask is ``[Tq, Tk]`` and a 3-D one ``[B, Tq, Tk]``, as in the pinned code."""
-    heads, queries, keys = SITES[site]
+    queries, keys = 31, 126
     sizes = {"B": 2, "H": heads.heads, "Tq": queries, "Tk": keys, "1": 1}
     random = _random("cpu", 3)
     q, k = (_oracle_norm(random(2, t, heads.width), 1.0).bfloat16() for t in (queries, keys))
@@ -442,7 +439,7 @@ def test_mask_is_an_additive_bias(site, shape):
         *(sizes[axis] for axis in shape.split()), generator=torch.Generator().manual_seed(4)
     )
     mask = mask.clamp(min=0.05).log().bfloat16()
-    full = {2: lambda: mask[None, None], 3: lambda: mask[:, None], 4: lambda: mask}[mask.ndim]()
+    full = mask if mask.ndim == 4 else mask[:, None] if mask.ndim == 3 else mask[None, None]
     exact = _oracle_attention(q.double(), k.double(), v.double(), heads, full)
     assert _tier_ratio(head_attention(q, k, v, heads, mask), exact, "attention") <= 1
     split = (x.unflatten(-1, (heads.heads, -1)).transpose(1, 2) for x in (q, k, v))
@@ -767,26 +764,33 @@ def test_cuda_run_records_its_kernels_and_repeats():
     assert routes == {f"route.{name}": ROUTES[name] for name in operators}
 
 
+def _unfused_norm(x, weight, heads, *, eps):  # PyTorch splits the norm if the dtypes differ
+    return F.rms_norm(x, (heads.width,), weight.float(), eps)
+
+
+def _fp32_norm(x, weight, heads, *, eps):
+    return projected_rms_norm(x.float(), weight.float(), heads, eps=eps).bfloat16()
+
+
 @needs_approved_gpu
 @pytest.mark.filterwarnings("ignore:Mismatch dtype between input and weight")
-def test_unapproved_norm_is_rejected():
+@pytest.mark.parametrize(
+    "norm, only_k, path, reason",
+    [
+        (_rl_kernel_norm, False, "route.rms_norm", "is missing"),
+        (_rl_kernel_norm, True, "route.rms_norm.backward", "cuda_rmsnorm"),
+        (_unfused_norm, False, "route.rms_norm", "is missing"),
+        (_fp32_norm, False, "dtype.rms_norm", "'float32'"),
+        (_fp32_norm, True, "dtype.rms_norm", "'bfloat16+float32'"),
+    ],
+)
+def test_unapproved_norm_is_rejected(norm, only_k, path, reason):
+    """For Q and K, or for K next to an approved norm of Q.
+
+    The unfused form next to an approved norm is not found, see ``strict_profile``.
+    """
     inputs, cotangent = _projections("cuda", "audio_self")
-
-    def unfused(x, weight, heads, *, eps):  # PyTorch splits the norm if the dtypes differ
-        return F.rms_norm(x, (heads.width,), weight.float(), eps)
-
-    def fp32(x, weight, heads, *, eps):
-        return projected_rms_norm(x.float(), weight.float(), heads, eps=eps).bfloat16()
-
-    both = ("q_norm", "k_norm")
-    for norm, names, path, reason in (
-        (_rl_kernel_norm, both, "route.rms_norm", "is missing"),
-        (_rl_kernel_norm, both[1:], "route.rms_norm.backward", "cuda_rmsnorm"),
-        (unfused, both, "route.rms_norm", "is missing"),
-        (fp32, both, "dtype.rms_norm", "'float32'"),
-        (fp32, both[1:], "dtype.rms_norm", "'bfloat16+float32'"),
-    ):
-        with record_routes() as recorder:
-            norms = dict.fromkeys(names, norm)
-            _run(lambda *x: _chain(*x, AUDIO_HEADS, norms=norms)[-1], inputs, cotangent)
-        rejected(recorder.runtime(), path, reason, NORM_ROUTES + UNMASKED_ROUTES)
+    norms = {"k_norm": norm} if only_k else {"q_norm": norm, "k_norm": norm}
+    with record_routes() as recorder:
+        _run(lambda *x: _chain(*x, AUDIO_HEADS, norms=norms)[-1], inputs, cotangent)
+    rejected(recorder.runtime(), path, reason, NORM_ROUTES + UNMASKED_ROUTES)
