@@ -283,6 +283,20 @@ torch::Tensor det_gemm_fwd_rhs_transposed(torch::Tensor a, torch::Tensor bt, boo
 torch::Tensor det_gemm_da(torch::Tensor dc, torch::Tensor b);
 torch::Tensor det_gemm_db(torch::Tensor a, torch::Tensor dc);
 torch::Tensor det_gemm_db_transposed(torch::Tensor a, torch::Tensor dc, bool fixed_leaf_tree);
+#if !defined(USE_ROCM) && !defined(KERNEL_ALIGN_WITH_ROCM)
+// seg8_fp32_sm90.v1 GEMM (csrc/cuda/gemm/seg8_gemm_sm90.cu)
+bool seg8_gemm_sm90_compiled();
+torch::Tensor seg8_gemm_sm90(torch::Tensor a, torch::Tensor w, int64_t segments, int64_t per_cta,
+                             bool out_fp32, int64_t cluster_n, int64_t max_ctas);
+torch::Tensor seg8_gemm_probe_sm90(torch::Tensor a, torch::Tensor w, int64_t segments);
+// res_f1: F1 (residual + post/pre norm) consumer of the seg8 o_proj / down GEMMs
+// (csrc/cuda/gemm/seg8_res_f1_sm90.cu)
+bool seg8_res_f1_sm90_compiled();
+std::vector<torch::Tensor> seg8_res_f1_persist_sm90(std::vector<torch::Tensor> src,
+                                                    torch::Tensor residual, torch::Tensor post_w,
+                                                    torch::Tensor pre_w, double post_eps,
+                                                    double pre_eps);
+#endif
 // SiLU / SwiGLU Declarations (elementwise activation, general CUDA)
 torch::Tensor silu_forward_cuda(torch::Tensor x);
 torch::Tensor silu_backward_cuda(torch::Tensor dy, torch::Tensor x);
@@ -1228,6 +1242,23 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         &det_gemm_db_transposed,
         "Batch-invariant deterministic GEMM backward in canonical [N,K] layout",
         py::arg("a"), py::arg("dc"), py::arg("fixed_leaf_tree") = false);
+#if !defined(USE_ROCM) && !defined(KERNEL_ALIGN_WITH_ROCM)
+    m.def("seg8_gemm_sm90_compiled", &seg8_gemm_sm90_compiled,
+          "Whether the extension contains the seg8_fp32_sm90.v1 GEMM");
+    m.def("seg8_gemm_sm90", &seg8_gemm_sm90,
+          "seg8_fp32_sm90.v1: a[M,K] @ w[N,K]^T over fixed K segments, FP32 canonical tree",
+          py::arg("a"), py::arg("w"), py::arg("segments"), py::arg("per_cta"),
+          py::arg("out_fp32"), py::arg("cluster_n") = 0, py::arg("max_ctas") = 0);
+    m.def("seg8_gemm_probe_sm90", &seg8_gemm_probe_sm90,
+          "seg8_fp32_sm90.v1 probe: FP32 segment partials [segments, M, N] (simulated reference)",
+          py::arg("a"), py::arg("w"), py::arg("segments"));
+    m.def("seg8_res_f1_sm90_compiled", &seg8_res_f1_sm90_compiled,
+          "Whether the extension contains the seg8 res_f1 (residual + F1 norm) consumer");
+    m.def("seg8_res_f1_persist_sm90", &seg8_res_f1_persist_sm90,
+          "res_f1: [BF16 hidden] or FP32 rank roots -> (residual_out, pre_normed), F1 bytes",
+          py::arg("src"), py::arg("residual"), py::arg("post_w"), py::arg("pre_w"),
+          py::arg("post_eps"), py::arg("pre_eps"));
+#endif
     // registry RMSNorm
     m.def("rmsnorm_forward", &rmsnorm_forward, "Batch-invariant RMSNorm forward CUDA");
     m.def("rmsnorm_backward_dx", &rmsnorm_backward_dx, "Batch-invariant RMSNorm backward dx CUDA");
