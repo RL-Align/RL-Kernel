@@ -273,6 +273,21 @@ def test_bind_strict_head_requires_marker():
         hooks.bind_strict_head(m)
 
 
+def test_contract_may_be_unset_at_bind_but_not_at_scoring(monkeypatch):
+    monkeypatch.setitem(hooks.STATE, "model", None)
+    monkeypatch.setitem(hooks.STATE, "contract", None)
+    m = _Model()
+    m.rlk_contract = None  # track T: kernels (and the contract id) are built at the first forward
+    hooks.bind_strict_head(m)
+    with pytest.raises(hooks.HookError, match="rlk_contract is still unset"):
+        hooks.strict_rows_logprob(torch.ones(2, 3), torch.zeros(2))
+    m.rlk_contract = "c1"
+    hooks.strict_rows_logprob(torch.ones(2, 3), torch.zeros(2))
+    m.rlk_contract = "c2"
+    with pytest.raises(hooks.HookError, match="contract changed"):
+        hooks.strict_rows_logprob(torch.ones(2, 3), torch.zeros(2))
+
+
 def test_h5_padded_rows_refused():
     class PaddedRows:
         def score(self):

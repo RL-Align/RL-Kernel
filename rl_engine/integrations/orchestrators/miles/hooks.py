@@ -96,15 +96,18 @@ def _append_jsonl(path: str, record: dict[str, Any]) -> None:
 def bind_strict_head(model: Any) -> None:
     """Called once by the TorchTitan Muse package at model build (CONTRACTS.md, Track M).
 
-    ``model.rlk_strict is True``, ``model.rlk_contract`` is the L1 contract id, the forward returns
-    the final hidden rows ``[1, T, H]`` and ``model.lm_head(rows, targets=ids)`` returns the FP32
-    ``MuseHead.selected_logprob`` of each row.
+    ``model.rlk_strict is True``, ``model.rlk_contract`` is the L1 contract id (``None`` at build:
+    track T builds its kernels on the real device at the first forward and sets it then; every
+    strict scoring call requires the string), the forward returns the final hidden rows ``[1, T, H]``
+    and ``model.lm_head(rows, targets=ids)`` returns the FP32 ``MuseHead.selected_logprob`` of each row.
     """
     if getattr(model, "rlk_strict", None) is not True:
         raise HookError("bind_strict_head: the model does not carry rlk_strict = True")
-    contract = getattr(model, "rlk_contract", None)
-    if not isinstance(contract, str) or not contract:
-        raise HookError("bind_strict_head: the model carries no rlk_contract string")
+    if not hasattr(model, "rlk_contract"):
+        raise HookError("bind_strict_head: the model has no rlk_contract attribute (API drift)")
+    contract = model.rlk_contract
+    if contract is not None and (not isinstance(contract, str) or not contract):
+        raise HookError(f"bind_strict_head: rlk_contract {contract!r} is not a contract id")
     head = getattr(model, "lm_head", None)
     if head is None or not callable(head):
         raise HookError("bind_strict_head: the model has no callable lm_head")
@@ -141,6 +144,12 @@ def strict_rows_logprob(rows: Any, targets: Any) -> Any:
     if not isinstance(out, torch.Tensor) or out.dtype != torch.float32 or tuple(out.shape) != (rows.size(0),):
         got = (getattr(out, "dtype", type(out)), tuple(getattr(out, "shape", ())))
         raise HookError(f"strict head returned {got}, expected float32 [{rows.size(0)}]")
+    contract = getattr(model, "rlk_contract", None)
+    if not isinstance(contract, str) or not contract:
+        raise HookError("strict scoring: the model's forward ran but rlk_contract is still unset")
+    if STATE["contract"] not in (None, contract):
+        raise HookError(f"strict scoring: contract changed {STATE['contract']} -> {contract}")
+    STATE["contract"] = contract
     return out
 
 
