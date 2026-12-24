@@ -46,20 +46,19 @@ def _require(a: torch.Tensor, w: torch.Tensor) -> None:
 def select_per_cta(m: int, n: int, segments: int) -> int:
     """Schedule: segments folded inside one CTA (bytes never depend on it).
 
-    Several M-tiles: the whole subtree in one CTA (FP32 partials would cost more than the waves
-    they fill). One M-tile (decode): pick the subtree size minimising waves x (segments per CTA +
-    one segment of fixed cost), ties to the larger subtree (fewer FP32 partials).
+    Picks the subtree size minimising waves x (segments per CTA + one segment of fixed cost),
+    ties to the larger subtree (fewer FP32 partials). With one M-tile (decode, W streaming) an
+    8-segment subtree counts 1.4x: its pipeline has 5 stages instead of 7 next to the fold buffer.
     """
 
     m_tiles = -(-m // contract.TILE_M)
-    n_tiles = -(-n // contract.TILE_N)
-    if m_tiles > 1:
-        return segments
+    tiles = m_tiles * -(-n // contract.TILE_N)
     best, best_cost = segments, None
     per_cta = segments
     while per_cta >= 1:
-        items = m_tiles * n_tiles * (segments // per_cta)
-        cost = -(-items // _MIN_CTAS) * (per_cta + 1)
+        items = tiles * (segments // per_cta)
+        work = per_cta * (1.4 if (m_tiles == 1 and per_cta == 8) else 1.0)
+        cost = -(-items // _MIN_CTAS) * (work + 1.0)
         if best_cost is None or cost < best_cost:
             best, best_cost = per_cta, cost
         per_cta //= 2
