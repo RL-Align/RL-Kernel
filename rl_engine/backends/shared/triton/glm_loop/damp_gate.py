@@ -4,15 +4,23 @@
 """Deterministic Triton kernels for the GLM-5.4 loop damp gate (RFC #1388 row 22).
 
 Contract ``glm54-loop-damp-gate-triton-v1``:
-- Matches upstream Miles ``miles_plugins/models/glm_loop/reference.py`` (``96842d30a508``):
+- Follows the mathematical formula and initialization of upstream Miles
+  ``miles_plugins/models/glm_loop/reference.py`` (``96842d30a508``), with an
+  explicit WS1 single-cast blend rounding authority:
   1. Weightless RMSNorm of ``cycle_input`` (``x``) with pinned ``eps``
      (defaulting to ``torch.finfo(x.dtype).eps`` to match ``F.rms_norm(x, (H,))``).
   2. Pinned cast of the normalized gate input to ``gate_input_dtype`` (residual dtype
      BF16 in strict mode, or FP32 for pre-rounding verification).
   3. Scalar gate projection ``logit = dot(gate_input, weight) + bias`` in FP32 and
-     ``beta = sigmoid(logit)`` via precise ``libdevice`` / FP32 ``exp`` with pinned cast
+     ``beta = sigmoid(logit)`` via precise ``libdevice.exp`` with pinned cast
      to ``gate_dtype``.
-  4. Blend ``out = x + beta * (y - x)`` in FP32 with a single cast to ``out_dtype``.
+  4. Blend ``out = x + beta * (y - x)`` evaluated in FP32 with a **single** cast to
+     ``out_dtype`` on store. Note: upstream Miles evaluates ``damp_blend`` as three
+     separate BF16 tensor ops (subtract, multiply, add), so on BF16 rounding
+     boundaries (e.g. ``x=16, y=-16.125, beta=0.5`` -> ``-0.0625`` vs Miles ``0``)
+     this single-cast contract is intentionally closer to FP64 and matches
+     ``out_dtype=float32`` cast once, rather than bit-matching Miles's intermediate
+     BF16 casts.
 - Every hidden-dimension reduction uses fixed ``BLOCK_H=1024`` ascending chunks with
   ``enable_fp_fusion=False`` and no atomics, so each token row's ``out``, ``beta``,
   ``dx``, and ``dy`` are bitwise invariant to batch size and token order.
@@ -38,9 +46,10 @@ FWD_KERNEL_ID = "rl_engine.backends.shared.triton.glm_loop.damp_gate._damp_gate_
 BWD_DX_DY_KERNEL_ID = (
     "rl_engine.backends.shared.triton.glm_loop.damp_gate._damp_gate_bwd_dx_dy_kernel"
 )
-BWD_DW_DB_KERNEL_ID = (
-    "rl_engine.backends.shared.triton.glm_loop.damp_gate._damp_gate_bwd_dw_db_reduce"
-)
+BWD_DW_STAGE1_KERNEL_ID = "rl_engine.backends.shared.triton.glm_loop.damp_gate._dw_stage1_kernel"
+BWD_DW_STAGE2_KERNEL_ID = "rl_engine.backends.shared.triton.glm_loop.damp_gate._dw_stage2_kernel"
+BWD_DB_STAGE1_KERNEL_ID = "rl_engine.backends.shared.triton.glm_loop.damp_gate._db_stage1_kernel"
+BWD_DB_STAGE2_KERNEL_ID = "rl_engine.backends.shared.triton.glm_loop.damp_gate._db_stage2_kernel"
 
 # Pinned launch constants (no autotuning; changing any changes bytes).
 BLOCK_H = 1024
@@ -461,7 +470,10 @@ def damp_gate_triton_backward(
 
 __all__ = [
     "BLOCK_H",
-    "BWD_DW_DB_KERNEL_ID",
+    "BWD_DB_STAGE1_KERNEL_ID",
+    "BWD_DB_STAGE2_KERNEL_ID",
+    "BWD_DW_STAGE1_KERNEL_ID",
+    "BWD_DW_STAGE2_KERNEL_ID",
     "BWD_DX_DY_KERNEL_ID",
     "CONTRACT",
     "FWD_KERNEL_ID",

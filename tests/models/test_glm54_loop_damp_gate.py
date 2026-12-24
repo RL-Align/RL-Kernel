@@ -11,6 +11,7 @@ import pytest
 import torch
 import torch.nn as nn
 
+from rl_engine.backends.shared.triton.glm_loop import damp_gate as triton_dg
 from rl_engine.contracts.numerical import load_contract, resolve_tolerance
 from rl_engine.models.glm_loop.damp_gate import (
     GLM54_HIDDEN_SIZE,
@@ -20,6 +21,10 @@ from rl_engine.models.glm_loop.damp_gate import (
     glm_loop_damp_gate,
     glm_loop_damp_gate_reference_fp64,
     miles_damp_gate_reference,
+)
+from rl_engine.ops.autograd.backward_runtime import (
+    reset_backward_runtime,
+    snapshot_backward_runtime,
 )
 
 _REQUIRES_CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -425,7 +430,8 @@ def test_damp_gate_real_seq_4096_beta_only_bwd_empty_and_validation():
     torch.testing.assert_close(dw_b, dw_bd.float(), atol=lim_f32_g.atol, rtol=lim_f32_g.rtol)
     torch.testing.assert_close(db_b, db_bd.float(), atol=lim_f32_g.atol, rtol=lim_f32_g.rtol)
 
-    # Empty batch (T = 0) works cleanly in forward and backward.
+    # Empty batch (T = 0) works cleanly in forward and backward without recording launches.
+    reset_backward_runtime()
     x0 = torch.empty((0, hidden), device="cuda", dtype=torch.bfloat16, requires_grad=True)
     y0 = torch.empty((0, hidden), device="cuda", dtype=torch.bfloat16, requires_grad=True)
     w0 = w.clone().requires_grad_(True)
@@ -435,6 +441,39 @@ def test_damp_gate_real_seq_4096_beta_only_bwd_empty_and_validation():
     dx0, dy0, dw0, db0 = torch.autograd.grad(o0, (x0, y0, w0, b0), torch.empty_like(o0))
     assert dx0.shape == (0, hidden) and dy0.shape == (0, hidden)
     assert bool((dw0 == 0.0).all()) and bool((db0 == 0.0).all())
+    assert "glm54_loop_damp_gate" not in snapshot_backward_runtime()
+
+    # Backward recorder records only kernels that actually executed.
+    reset_backward_runtime()
+    xr = x[:4].clone().requires_grad_(True)
+    yr = y[:4].clone().requires_grad_(True)
+    or_ = glm_loop_damp_gate(xr, yr, w, b)
+    torch.autograd.grad(or_, (xr, yr), torch.ones_like(or_))
+    rec = snapshot_backward_runtime()["glm54_loop_damp_gate"]
+    assert rec["kernel_ids"] == [triton_dg.BWD_DX_DY_KERNEL_ID]
+
+    reset_backward_runtime()
+    wr = w.clone().requires_grad_(True)
+    br = b.clone().requires_grad_(True)
+    or_wb = glm_loop_damp_gate(x[:4], y[:4], wr, br)
+    torch.autograd.grad(or_wb, (wr, br), torch.ones_like(or_wb))
+    rec_wb = snapshot_backward_runtime()["glm54_loop_damp_gate"]
+    assert rec_wb["kernel_ids"] == [
+        triton_dg.BWD_DX_DY_KERNEL_ID,
+        triton_dg.BWD_DW_STAGE1_KERNEL_ID,
+        triton_dg.BWD_DW_STAGE2_KERNEL_ID,
+        triton_dg.BWD_DB_STAGE1_KERNEL_ID,
+        triton_dg.BWD_DB_STAGE2_KERNEL_ID,
+    ]
+
+    # Pinned single-cast FP32 blend contract boundary: x=16, y=-16.125, beta=0.5
+    # gives -0.0625 (exact FP64), distinct from 3-cast BF16 (0.0).
+    x_edge = torch.full((1, 8), 16.0, device="cuda", dtype=torch.bfloat16)
+    y_edge = torch.full((1, 8), -16.125, device="cuda", dtype=torch.bfloat16)
+    w_zero = torch.zeros((1, 8), device="cuda", dtype=torch.bfloat16)
+    b_zero = torch.zeros((1,), device="cuda", dtype=torch.bfloat16)
+    out_edge = glm_loop_damp_gate(x_edge, y_edge, w_zero, b_zero)
+    assert torch.equal(out_edge, torch.full_like(out_edge, -0.0625))
 
     # Fail-closed validation checks.
     with pytest.raises(ValueError, match="eps"):

@@ -14,6 +14,12 @@ Upstream reference: ``radixark/miles`` commit ``96842d30a508``,
   ``gate_input = rms_norm(cycle_input, (H,), eps=finfo(cycle_input.dtype).eps)``
   ``beta = sigmoid(gate_input @ weight.T + bias)``
   ``out = cycle_input + beta * (cycle_output - cycle_input)``
+- Rounding authority (contract ``glm54-loop-damp-gate-v1``): ``gate_input`` and
+  ``beta`` round to BF16 in the default BF16 path, while the final blend
+  ``x + beta * (y - x)`` executes in FP32 with a **single** cast to ``out_dtype``
+  on store. This matches FP64 pre-rounding (``out_bf == out_f32.bfloat16()``) and
+  lies within the BF16 reduction tier of Miles's 3-cast BF16 ``damp_blend``, rather
+  than bit-matching Miles's intermediate BF16 casts on rounding boundaries.
 - For cycle 0, ``out`` becomes the ``cycle_input`` of cycle 1; for cycle 1, ``out``
   enters the coda layers.
 """
@@ -187,12 +193,22 @@ class _GlmLoopDampGateFn(torch.autograd.Function):
             need_dw=need_dw,
             need_db=need_db,
         )
-        record_backward(
-            "glm54_loop_damp_gate",
-            kernel_id=f"{triton_dg.BWD_DX_DY_KERNEL_ID}+{triton_dg.BWD_DW_DB_KERNEL_ID}",
-            impl=BACKWARD_IMPL,
-            family="triton",
-        )
+        if x_2d.shape[0] > 0:
+            launched: list[str] = [triton_dg.BWD_DX_DY_KERNEL_ID]
+            if need_dw:
+                launched.extend(
+                    (triton_dg.BWD_DW_STAGE1_KERNEL_ID, triton_dg.BWD_DW_STAGE2_KERNEL_ID)
+                )
+            if need_db and ctx.db_dtype is not None:
+                launched.extend(
+                    (triton_dg.BWD_DB_STAGE1_KERNEL_ID, triton_dg.BWD_DB_STAGE2_KERNEL_ID)
+                )
+            record_backward(
+                "glm54_loop_damp_gate",
+                kernel_id="+".join(launched),
+                impl=BACKWARD_IMPL,
+                family="triton",
+            )
         dx = dx_2d.reshape(ctx.orig_shape) if ctx.needs_input_grad[0] else None
         dy = dy_2d.reshape(ctx.orig_shape) if ctx.needs_input_grad[1] else None
         return dx, dy, dw, db, None, None, None, None
