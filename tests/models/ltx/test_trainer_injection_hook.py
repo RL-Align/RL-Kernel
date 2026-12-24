@@ -529,6 +529,7 @@ def test_draws_from_the_un_injected_stream_are_rejected(build, monkeypatch):
 
 FAULTS = [
     ({"extra": torch.randn_like}, "more noise"),
+    ({"extra": lambda x: torch.randn_like(x, dtype=torch.float32)}, "other arguments"),
     ({"skip": "audio"}, "unused"),
     ({"skip": "sigma"}, "unused"),
 ]
@@ -546,14 +547,29 @@ def test_hook_needs_a_step_and_cannot_be_nested(build):
     with pytest.raises(TrainerHookError, match="no step"), inject_draws(strategy, _draws):
         pass
     nothing = lambda batch: None  # noqa: E731
-    with pytest.raises(TrainerHookError, match="no step"), inject_draws(strategy, nothing):
-        with contextlib.suppress(TrainerHookError):
-            _step(strategy, _batch())
+    moves_the_rng = lambda batch: torch.rand(3) is not None and draws  # noqa: E731
+    for rejected in (nothing, moves_the_rng):
+        with pytest.raises(TrainerHookError, match="no step"), inject_draws(strategy, rejected):
+            with contextlib.suppress(TrainerHookError):
+                _step(strategy, _batch())
     with inject_draws(strategy, lambda batch: draws) as used:
         with pytest.raises(TrainerHookError, match="already"), inject_draws(strategy, nothing):
             pytest.fail("the second hook was installed")
         assert _not_supplied(_step(strategy, _batch()), draws, _batch()) == set()
     assert used == [_records(draws)]
+
+
+def test_source_that_initializes_cuda_is_rejected(monkeypatch):
+    """Its state from before is unknown, so a draw there would go unnoticed."""
+    ready = []
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: bool(ready))
+    monkeypatch.setattr(torch.cuda, "get_rng_state_all", lambda: [torch.zeros(4)])
+    strategy, source = StandIn(), lambda batch: ready.append(1) or _draws(batch)
+    with pytest.raises(TrainerHookError, match="initialized CUDA"), inject_draws(strategy, source):
+        strategy._prepare_training_inputs(_batch())
+    with inject_draws(strategy, _draws) as used:  # already initialized
+        strategy._prepare_training_inputs(_batch())
+    assert len(used) == 1
 
 
 class RecordingAccelerator:

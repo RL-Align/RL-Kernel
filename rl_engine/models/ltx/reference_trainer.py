@@ -13,6 +13,8 @@ A run that passes does not show that
 - the sigma and the noise belong to the sample, or that the noise is Gaussian. Two streams of equal
   length whose noise the caller swapped are accepted. The caller compares the returned records with
   the sealed ones.
+- the clean latents are the sealed ones. A source that changes the batch in place changes the loss
+  but not the records.
 - the DiT gets the recorded bits. Under FSDP with BF16 mixed precision it gets one BF16 cast of
   every FP32 input: sigma, timesteps, noised latents, positions and keyframes mask.
 - nothing else is random. The RNG check covers the building of the inputs, and only the global
@@ -141,9 +143,10 @@ def inject_draws(
 
     Yields a list that gets one tuple of records per step: the sigma, then the noise of each
     generated stream, as supplied. It grows when the inputs are built, so a step whose forward
-    fails is in it. The block must inject at least one step.
+    fails is in it, and a step that was rejected is not. The block must inject at least one step; a
+    caller that catches errors must compare the number of records with its steps.
 
-    ``source`` must not draw from the global RNG, and must look the draws up by ``batch["idx"]``
+    ``source`` must leave the global RNG as it was, and must look the draws up by ``batch["idx"]``
     instead of counting calls: the global RNG does not advance here, so the sample order can leave
     the release's. A replay needs a fresh batch, because the trainer overwrites
     ``batch["conditions"]``. Conditions that draw, such as ``first_frame``, are rejected.
@@ -170,8 +173,12 @@ def inject_draws(
         _require(
             not supplied.sigma and not supplied.noise, "the trainer left a supplied tensor unused"
         )
+        after = _rng_state()
         _require(
-            all(torch.equal(old, new) for old, new in zip(before, _rng_state())),
+            len(before) == len(after), "the source initialized CUDA, so its RNG cannot be compared"
+        )
+        _require(
+            all(torch.equal(old, new) for old, new in zip(before, after)),
             "the global RNG moved: the source or a condition of the trainer drew from it",
         )
         used.append(tuple(supplied.records))
