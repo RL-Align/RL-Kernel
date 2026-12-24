@@ -40,7 +40,9 @@ def _probe_embedding_kernel_runnable() -> None:
     except RuntimeError as exc:
         message = str(exc).lower()
         if "no kernel image" in message or "invalid device function" in message:
-            raise RuntimeError(f"embedding_sm90 kernel is not runnable on this device ({device}): {exc}") from exc
+            raise RuntimeError(
+                f"embedding_sm90 kernel is not runnable on this device ({device}): {exc}"
+            ) from exc
         raise
 
 
