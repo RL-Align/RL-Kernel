@@ -339,6 +339,9 @@ def test_streams_use_the_right_sigma(device, stream):
     right = _stream(stream, device, (1.0,), (0.0, 1.0))
     own, other = (_sigma(x, x / 2, device=device) for x in (SIGMAS[stream], SIGMAS[OTHER[stream]]))
     values, table = _sigma(0, 1, device=device), _table(stream, "av", device)
+    tokens = _mask(SIZES[device][stream][1], (1.0,), (0.0, 1.0), device=device)[..., 0]
+    timesteps = _timesteps("block", values, own, other)
+    assert _same_bits(timesteps[right.index], tokens * own[:, None] * 1000)
     for field in ("block", "av_scale_shift", "av_gate", "prompt"):
         embedder = getattr(_embedders(stream, device), field)
         rows, _ = adaln._embed(_timesteps(field, values, own, other), embedder)
@@ -391,7 +394,7 @@ def test_gate_timestep_keeps_the_order_of_its_factors(monkeypatch):
 @pytest.mark.parametrize("samples, values", [(1, 17), (17, 1), (3, 6), (1, 6144)])
 def test_too_many_timesteps_are_rejected(monkeypatch, samples, values):
     calls, linear, embedders = [], F.linear, _embedders("audio", "cpu")
-    monkeypatch.setattr(F, "linear", lambda *args: calls.append(1) or linear(*args))
+    monkeypatch.setattr(F, "linear", lambda *args: calls.append(len(args[0])) or linear(*args))
 
     def prepare(shape):
         sigma = torch.linspace(0.1, 1, shape[0])
@@ -401,7 +404,7 @@ def test_too_many_timesteps_are_rejected(monkeypatch, samples, values):
     _rejects("at most 16 distinct timesteps", prepare, (samples, values))
     assert not calls
     assert all(len(prepare(shape).block) == 16 for shape in ((1, 16), (16, 1), (4, 4)))
-    assert calls
+    assert set(calls) == {1}  # one row per call
 
 
 def test_wrong_masks_embedders_and_scales_are_rejected():
@@ -410,6 +413,7 @@ def test_wrong_masks_embedders_and_scales_are_rejected():
     _rejects("denoise_mask must be torch.float32", compact_mask, *bad_masks)
     outside = (mask * float("nan"), mask - 0.1, mask + 0.1, mask * 1000)
     _rejects(r"must be in \[0, 1\]", compact_mask, *outside)
+    _rejects("at most 16", compact_mask, torch.linspace(0, 1, 17)[None, :, None])
     MaskTable(values, index * 0)  # a table may hold a value that no token uses
     bad_values = (values.bfloat16(), values[None], values * 1.1, None)
     _rejects("values must be", lambda x: MaskTable(x, index), *bad_values)
@@ -490,24 +494,30 @@ def test_values_without_prompt_embedder_or_text_modulation():
 @pytest.mark.parametrize("mean", [0.0, 0.5])
 @pytest.mark.parametrize("count", [1, 2])
 @pytest.mark.parametrize("tokens", [6144, 126])
-def test_gradient_of_the_token_index(device, tokens, count, mean):
+@pytest.mark.parametrize("site", ["self_attention", "output", "audio_to_video"])
+def test_gradient_of_the_token_index(device, site, tokens, count, mean):
     """The sum has the bits of a loop over the tokens, also without the deterministic flag."""
-    width = 3 * SIZES[device]["video" if tokens == 6144 else "audio"][0]
-    generator = torch.Generator().manual_seed(1)
+    stream, (source, field, selected) = "video" if tokens == 6144 else "audio", SITES[site]
+    modulation, no_table = _stream(stream, device, (1.0,)), _table(stream, source, device) * 0
+    width, generator = no_table.shape[1], torch.Generator().manual_seed(1)
     index = torch.randint(count, (1, tokens), generator=generator).to(device)
     order = torch.randperm(tokens, generator=generator).to(device)
-    rows, generator = _normal((count, width), 2, device), torch.Generator(device).manual_seed(3)
+    every = _normal((count, getattr(modulation, field).shape[1]), 2, device)
+    rows, generator = every.reshape(count, -1, width), torch.Generator(device).manual_seed(3)
     # Not rounded to BF16: such values often have an exact FP32 sum, which hides the order.
     cotangent = torch.randn((1, tokens, width), generator=generator, device=device) + mean
 
-    def gradient(dtype, index=index, cotangent=cotangent, take=adaln._TokenRows.apply):
-        leaf = rows.to(dtype).requires_grad_()
-        taken = take(leaf, index)
-        assert _same_bits(taken.detach(), rows.to(dtype)[index])
-        return torch.autograd.grad(taken, leaf, cotangent.to(dtype))[0]
+    def gradient(dtype, index=index, cotangent=cotangent):
+        """The gradient of the rows that give the shift."""
+        leaf = every.to(dtype).requires_grad_()
+        fields = {"embedding": modulation.embedding.to(dtype), field: leaf, "index": index}
+        shift = _values(site, no_table.to(dtype), replace(modulation, **fields)).shift
+        assert torch.equal(shift, rows[:, selected[0]][index].to(dtype))
+        whole = torch.autograd.grad(shift, leaf, cotangent.to(dtype))[0]
+        return whole.reshape(rows.shape)[:, selected[0]]
 
     def loop(dtype):
-        total = torch.zeros(rows.shape)
+        total = torch.zeros(count, width)
         for i, row in zip(index[0].tolist(), cotangent[0].to(dtype).float().cpu()):
             total[i] += row
         return total.to(dtype).to(device)
@@ -522,10 +532,11 @@ def test_gradient_of_the_token_index(device, tokens, count, mean):
 
     rounded, kind = cotangent.bfloat16().double(), ("reduction", "gradient_accuracy")
     exact = torch.stack([rounded[index == i].sum(0) for i in range(count)])
-    label = f"index {device}, {tokens} tokens, {count} rows, mean {mean}"
+    label = f"index {device} {site}, {tokens} tokens, {count} rows, mean {mean}"
     _check(label, {"rows": _tier_ratio(gradient(BF16), exact, *kind)})
     if tokens == 6144:  # with 126 tokens the BF16 sum of the plain index is still in the tier
-        plain = gradient(BF16, take=lambda rows, index: rows[index])
+        leaf = rows[:, 0].clone().requires_grad_()
+        plain = torch.autograd.grad(leaf[index], leaf, cotangent.bfloat16())[0]
         _check_wrong(label, {"plain index": _tier_ratio(plain, exact, *kind)})
 
 
