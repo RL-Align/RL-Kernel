@@ -30,15 +30,16 @@ from rl_engine.integrations.engines.train.torchtitan.models.muse_glimmer.state_d
 
 __all__ = ["HF_LORA_TARGETS", "build_config", "build_model", "load_base_weights"]
 
-# Miles --target-modules, fully qualified (plan 0.1 item 4)
+# Miles hf_lora_targets, fully qualified (plan 0.1 item 4). Miles matches a dotted target with
+# fnmatchcase against the FULL HF module name (miles/utils/lora/utils.py:12-13), hence "*.".
 HF_LORA_TARGETS = (
-    "self_attn.q_proj",
-    "self_attn.k_proj",
-    "self_attn.v_proj",
-    "self_attn.o_proj",
-    "mlp.gate_proj",
-    "mlp.up_proj",
-    "mlp.down_proj",
+    "*.self_attn.q_proj",
+    "*.self_attn.k_proj",
+    "*.self_attn.v_proj",
+    "*.self_attn.o_proj",
+    "*.mlp.gate_proj",
+    "*.mlp.up_proj",
+    "*.mlp.down_proj",
 )
 
 
