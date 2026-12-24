@@ -86,6 +86,24 @@ def _locate(index: int, lens: list[int]) -> tuple[int, int]:
     raise IndexError(index)
 
 
+def rollout_adapter_ack() -> dict[str, Any] | None:
+    """The latest strict SGLang adapter install (track S ``kind: lora_install`` readback line)."""
+    out = os.environ.get(menv.READBACK_DIR)
+    if not out:
+        return None
+    import glob
+
+    last = None
+    for path in glob.glob(os.path.join(out, "sglang-gpu*.jsonl")):
+        with open(path) as fh:
+            for line in fh:
+                if '"lora_install"' in line:
+                    rec = json.loads(line)
+                    if rec.get("kind") == "lora_install" and (last is None or rec.get("t", 0) >= last.get("t", 0)):
+                        last = rec
+    return last
+
+
 def exact_gate(
     args: Any,
     *,
@@ -143,6 +161,11 @@ def exact_gate(
             rollout_hex=result.first_difference["rollout_bits"],
         )
     export = hooks.last_export()
+    ack = rollout_adapter_ack()
+    ack_ok = None
+    if ack is not None and export is not None:
+        # plan gate 5: the adapter SGLang installed for this rollout is the trainer's last export
+        ack_ok = ack.get("slot_sha256") == export["sha256"] == ack.get("streamed_sha256")
     record = dict(
         schema=SCHEMA,
         rollout_id=rollout_id,
@@ -159,14 +182,16 @@ def exact_gate(
         adapter_export_index=None if export is None else export["export_index"],
         selftest_k=k,
         selftest_positions=flipped,
-        passed=result.passed,
+        rollout_slot_sha256=None if ack is None else ack.get("slot_sha256"),
+        adapter_ack=ack_ok,
+        passed=result.passed and ack_ok is not False,
     )
     gate_dir = os.environ.get(menv.GATE_DIR)
     if gate_dir and tp_rank == 0:
         os.makedirs(gate_dir, exist_ok=True)
         with open(os.path.join(gate_dir, f"gate-rank{rank}.jsonl"), "a") as fh:
             fh.write(json.dumps(record, sort_keys=True) + "\n")
-    if not result.passed and menv.gate_mode() == "enforce":
+    if not record["passed"] and menv.gate_mode() == "enforce":
         raise GateViolation(f"strict gate FAILED: {json.dumps(record, sort_keys=True)}")
 
     # per-row metrics (Miles reduces each with sum_of_sample_mean over the pre-RS masks)

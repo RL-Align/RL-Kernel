@@ -135,3 +135,17 @@ def test_unknown_gate_mode_and_bad_selftest_raise(_env, monkeypatch):
     monkeypatch.setenv("RL_KERNEL_MUSE_GATE_SELFTEST", "zero")
     with pytest.raises(RuntimeError, match="not an integer"):
         _call([torch.tensor([-1.0])], [torch.tensor([-1.0])])
+
+
+def test_adapter_ack_mismatch_fails_in_loop(_env, monkeypatch, tmp_path):
+    rb = tmp_path / "rb"
+    rb.mkdir()
+    (rb / "sglang-gpu1-5.jsonl").write_text(json.dumps(dict(kind="lora_install", t=1.0, slot_sha256="b" * 64,
+                                                            streamed_sha256="b" * 64)) + "\n")
+    monkeypatch.setenv("RL_KERNEL_MUSE_READBACK_DIR", str(rb))
+    monkeypatch.setitem(hooks.STATE, "exports", [dict(export_index=0, sha256="a" * 64)])
+    with pytest.raises(gate.GateViolation, match="adapter_ack"):
+        _call([torch.tensor([-1.0])], [torch.tensor([-1.0])])
+    monkeypatch.setitem(hooks.STATE, "exports", [dict(export_index=0, sha256="b" * 64)])
+    _call([torch.tensor([-1.0])], [torch.tensor([-1.0])])
+    assert _records(_env)[-1]["adapter_ack"] is True and _records(_env)[-1]["passed"]
