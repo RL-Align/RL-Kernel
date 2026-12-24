@@ -42,6 +42,7 @@ from torch.utils.checkpoint import checkpoint
 
 from rl_engine.contracts.operators.gated_attention import HEAD_DIM, MAX_CONTEXT
 from rl_engine.integrations.common.weights import WeightManifestValidationError
+from rl_engine.models.muse_glimmer import overlay
 from rl_engine.models.muse_glimmer.loader import (
     LAYER_CUT,
     WeightSource,
@@ -78,7 +79,6 @@ from rl_engine.ops.gemm.det_gemm import fixed_leaf_linear
 from rl_engine.ops.norm.fused_add_norm import (
     centered_norm,
     final_norm,
-    fused_add_norm,
     post_norm_residual,
     weightless_norm,
 )
@@ -569,7 +569,8 @@ def project_add_norm(
     y = _linear(x, weight, be, lora, tp)
     if pre_weight is None:
         return MuseHidden(post_norm_residual(y, residual, post_weight, eps=cfg.post_eps), None)
-    residual, normed = fused_add_norm(
+    # RL_KERNEL_MUSE_OVERLAY=1 (op res_f1): the same bytes from the res_f1 consumer kernel.
+    residual, normed = overlay.fused_add_norm(
         y,
         residual,
         post_weight,
@@ -847,7 +848,7 @@ class MuseModel:
         return (
             f"muse_glimmer.l1[{self.kernels.backend}]",
             f"muse_glimmer.head.selected_logprob[{self.head.backend}]",
-        )
+        ) + overlay.kernel_ids()
 
     def forward_evidence(
         self, *, side: str, engine: str, mode: str, rows: int, lora: Any = _INSTALLED, **fields: Any
