@@ -450,7 +450,8 @@ class _VocabParallelLogprobFunction(torch.autograd.Function):
         else:
             entropy = local_logits.new_empty((0,), dtype=torch.float32)
 
-        ctx.save_for_backward(z_masked, lse, safe_target, active_mask, padding_cols, entropy)
+        # Keep the input storage, not a full FP32 conversion for each live chunk.
+        ctx.save_for_backward(local_logits, lse, safe_target, active_mask, padding_cols, entropy)
         ctx.local_vocab_start = sharding.local_vocab_start
         ctx.local_vocab_size = sharding.local_vocab_size
         ctx.input_dtype = local_logits.dtype
@@ -467,7 +468,10 @@ class _VocabParallelLogprobFunction(torch.autograd.Function):
         ):
             return (None,) * 10
 
-        z_masked, lse, safe_target, active_mask, padding_cols, entropy = ctx.saved_tensors
+        local_logits, lse, safe_target, active_mask, padding_cols, entropy = ctx.saved_tensors
+        z_masked = local_logits.float()
+        if bool(padding_cols.any()):
+            z_masked = z_masked.masked_fill(padding_cols.unsqueeze(0), float("-inf"))
         n, local_vocab = z_masked.shape
         finite_row = torch.isfinite(lse)
         lse_safe = torch.where(finite_row, lse, torch.zeros_like(lse))

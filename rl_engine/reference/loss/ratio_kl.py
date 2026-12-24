@@ -58,6 +58,10 @@ class NativeRatioKLOp:
                 ref_logits.masked_fill(inactive_rows, 0.0), safe_action_ids
             )
 
+        return self.from_logps(logp_policy, logp_ref, old_logps, mask)
+
+    @staticmethod
+    def from_logps(logp_policy, logp_ref, old_logps, mask):
         delta = (logp_policy - old_logps.float()).masked_fill(~mask, 0.0)
         diff = (logp_ref - logp_policy).masked_fill(~mask, 0.0)
         ratio = torch.exp(delta)

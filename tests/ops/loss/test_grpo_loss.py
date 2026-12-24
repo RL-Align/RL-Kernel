@@ -4,7 +4,6 @@
 import pytest
 import torch
 
-from rl_engine.backends.shared.triton.loss.grpo_loss import TritonGRPOLossOp
 from rl_engine.platforms.device import device_ctx
 from rl_engine.reference.loss.grpo_loss import NativeGRPOLossOp
 from rl_engine.validation.common import (
@@ -21,6 +20,9 @@ try:
     _HAS_TRITON = True
 except ImportError:  # pragma: no cover
     _HAS_TRITON = False
+
+if _HAS_TRITON:
+    from rl_engine.backends.shared.triton.loss.grpo_loss import TritonGRPOLossOp
 
 requires_triton_cuda = pytest.mark.skipif(
     not (_HAS_TRITON and torch.cuda.is_available()),

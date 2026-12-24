@@ -4,12 +4,6 @@
 import pytest
 import torch
 
-from rl_engine.backends.shared.triton.loss import ratio_kl as ratio_kl_module
-from rl_engine.backends.shared.triton.loss.ratio_kl import (
-    TritonRatioKLOp,
-    _ratio_kl_bwd_kernel,
-    _ratio_kl_fwd_kernel,
-)
 from rl_engine.platforms.device import device_ctx
 from rl_engine.reference.loss.ratio_kl import NativeRatioKLOp
 from rl_engine.validation.common import make_synthetic_rl_kernel_batch, selected_logprobs_reference
@@ -20,6 +14,14 @@ try:
     _HAS_TRITON = True
 except ImportError:  # pragma: no cover
     _HAS_TRITON = False
+
+if _HAS_TRITON:
+    from rl_engine.backends.shared.triton.loss import ratio_kl as ratio_kl_module
+    from rl_engine.backends.shared.triton.loss.ratio_kl import (
+        TritonRatioKLOp,
+        _ratio_kl_bwd_kernel,
+        _ratio_kl_fwd_kernel,
+    )
 
 requires_triton_cuda = pytest.mark.skipif(
     not (_HAS_TRITON and torch.cuda.is_available()),
@@ -106,7 +108,10 @@ def _active_reference_ratio_kl(policy_logits, ref_logits, action_ids, mask, old_
                 id=f"{backend}-cuda-{dtype}",
                 marks=requires_triton_cuda,
             )
-            for op, backend in [(NativeRatioKLOp, "native"), (TritonRatioKLOp, "triton")]
+            for op, backend in [
+                (NativeRatioKLOp, "native"),
+                (TritonRatioKLOp if _HAS_TRITON else None, "triton"),
+            ]
             for dtype, tolerance in [
                 (torch.float32, 1e-4),
                 (torch.float16, 2e-3),

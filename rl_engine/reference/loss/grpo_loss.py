@@ -106,14 +106,30 @@ class NativeGRPOLossOp:
         ratio, kl_terms = self._ratio_kl(
             policy_logits, ref_logits, action_ids, completion_mask, old_logps
         )
+        return self.reduce_terms(
+            ratio, kl_terms, sample_advantages, completion_mask, clip_eps=clip_eps, beta=beta
+        )
+
+    def reduce_terms(
+        self,
+        ratio,
+        kl_terms,
+        sample_advantages,
+        completion_mask,
+        *,
+        clip_eps,
+        beta,
+        sequence_mean=False,
+    ):
         bool_mask = completion_mask.bool()
         adv = self.expand_advantages(sample_advantages, completion_mask).float()
         unclipped = ratio * adv
         clipped = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv
         policy_loss_terms = -torch.minimum(unclipped, clipped)
 
-        policy_loss = self._masked_mean(policy_loss_terms, bool_mask)
-        kl = self._masked_mean(kl_terms, bool_mask)
+        reduce = self._sequence_mean if sequence_mean else self._masked_mean
+        policy_loss = reduce(policy_loss_terms, bool_mask)
+        kl = reduce(kl_terms, bool_mask)
         return policy_loss + beta * kl, policy_loss, kl
 
     def forward(
@@ -151,6 +167,12 @@ class NativeGRPOLossOp:
     # ------------------------------------------------------------------ #
     # Helpers
     # ------------------------------------------------------------------ #
+    @staticmethod
+    def _sequence_mean(values, mask):
+        counts = mask.sum(-1)
+        means = values.masked_fill(~mask, 0).sum(-1) / counts.clamp_min(1)
+        return means.sum() / (counts > 0).sum().clamp_min(1)
+
     @staticmethod
     def _masked_mean(
         values: torch.Tensor, bool_mask: torch.Tensor, eps: float = 1e-8
