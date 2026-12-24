@@ -127,3 +127,67 @@ same workspace cap as the baseline. `python -m pytest
 tests/ops/gemm/test_det_gemm.py -q -k triton` checks the fused and legacy
 schedules against the sequential FP32/BF16 oracle bit-for-bit, including
 backward and chunked shapes.
+
+## GLM-5.4 projection GEMM qualification (RFC #1388 work item 13)
+
+`det_gemm` is reused (not modified) to qualify the six GLM-5.4 projection GEMMs
+at pinned dimensions: **Q-A** `6144→2048`, **Q-B** `2048→16384`
+(`64×(192+64)`), **KV-A** `6144→576` (`512+64`), **KV-B** `512→28672`
+(`64×(192+256)`), **O** `16384→6144`, and **LM** `6144→154880` (padded
+`155648`). Weights use the native `[N, K]` layout with no bias; every
+projection qualifies its forward output and input gradient `dX`.
+
+- Design and acceptance matrix:
+  [`glm54-projection-gemm-design.md`](../architecture/glm54-projection-gemm-design.md)
+  and the one-pager
+  [`glm54-projection-gemm-onepager.md`](../architecture/glm54-projection-gemm-onepager.md).
+- Frozen constants, input construction, path/backend recording, and same-path
+  gold selection live in
+  `rl_engine/validation/operators/glm54_projection.py`.
+  `ElementSplitTreeReferenceOp` (in `rl_engine/reference/gemm/det_gemm.py`)
+  supplies the element-midpoint K-tree gold for the Triton tree and CUDA naive
+  paths; `DetGemmTreeReferenceOp` remains the leaf-space 32-wide SM90 gold.
+- The qualification harness is
+  `tools/validation/operators/check_glm54_projection_gemm.py`. On a 1× H20
+  96GB SM90 host run:
+
+  ```bash
+  RL_KERNEL_DET_GEMM_BACKEND=sm90 python \
+    tools/validation/operators/check_glm54_projection_gemm.py \
+    --device cuda --candidate both \
+    --output reports/experiments/glm54-projection-gemm/h20_qualification.json
+  ```
+
+  It emits structured JSON evidence (environment, accuracy/diagnostics,
+  row-wise raw-bit invariance, tiling/split policy, LM real/padded special
+  cases, fail-closed negative controls, path assertions, pending items) and
+  exits non-zero on any failure. Thresholds are resolved only through
+  `rl_engine/contracts/numerical.py` and `ws1.json` (no private thresholds).
+- CPU contract, reference, comparator, and harness tests:
+
+  ```bash
+  python -m pytest tests/ops/gemm/test_glm54_projection_gemm.py \
+    tests/validation/operators/test_glm54_projection_harness.py -q
+  ```
+
+Known limitations / pending qualifications:
+
+- **LM `dX` naive fallback**: the LM input gradient reduces over
+  `K=154880` (padded `155648`), above the SM90 K-tree budget
+  (`K/32 > 1024`); `_C.det_gemm_fwd` selects the deterministic scalar naive
+  element-midpoint kernel. It is qualified on its own gold and is not claimed
+  as an SM90 fast path. The SM90 `TREE_DEPTH` extension is a separate kernel
+  decision.
+- **Cross-backend topology**: `DetGemmTreeReferenceOp` (SM90 leaf-space 32-wide)
+  and `ElementSplitTreeReferenceOp` (Triton / CUDA naive element-midpoint)
+  differ bitwise on non-power-of-two K; CUDA and Triton are qualified against
+  their own topology gold and raw-bit invariance, not against each other.
+- **Padded vocab 155648**: real vocab 154880 and projection shapes are
+  reconciled with RFC #1388 row 04; padded width remains pending row 28/04
+  confirmation (design §5 R5). Real columns are gated; padding columns are
+  isolated and excluded from accuracy.
+- **Optional backends/next stages**: `cublaslt_nosplitk` is an optional
+  non-tree second strict backend run in its own subprocess with its startup
+  environment contract; ROCm gfx942/gfx950 qualification is a separate stage.
+  H20 GPU evidence is produced only by running the command above on the target
+  host and is not claimed from CPU tests.

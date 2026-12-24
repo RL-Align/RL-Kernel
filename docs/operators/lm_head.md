@@ -135,3 +135,48 @@ repeated runs), and NPU registry dispatch.
 - `rl_engine/runtime/registry.py`
 - `tests/ops/embedding/test_lm_head.py`
 - `tests/backends/ascend/test_lm_head_ascend.py`
+
+## GLM-5.4 LM projection qualification (RFC #1388 work item 13)
+
+The GLM-5.4 LM projection is `hidden 6144 → vocab 154880` (padded 155648,
+untied, `bias=None`). Row 13 qualifies the LM path through
+`det_gemm_linear`, `SM90LMHeadOp`, and `TritonLMHeadOp` (BF16 forward,
+`forward_fp32`, `forward_fp32_prepared`, and backward `dX`):
+
+| Entry point | Path ID | Gold |
+| --- | --- | --- |
+| `SM90LMHeadOp.forward` | `C-LMHEAD-BLOCK` | `NativeLMHeadOp.forward_fp32` |
+| `SM90LMHeadOp.backward` `dX` (`_C.det_gemm_fwd`) | `C-NAIVE-TREE` | `ElementSplitTreeReferenceOp` |
+| `TritonLMHeadOp.forward` (BF16) | `T-TREE` | `ElementSplitTreeReferenceOp` |
+| `TritonLMHeadOp.forward_fp32` / prepared | `T-LMHEAD-FP32` | `NativeLMHeadOp.forward_fp32` (FP32 tolerance key) |
+| `TritonLMHeadOp.backward` `dX` | `T-LMHEAD-BWD-FP32` | FP32 VJP cast to BF16 |
+| `det_gemm_linear` LM training projection | `C-SM90-TREE` / `T-TREE` / `C-NAIVE-TREE` (large-K `dX`) | same-path tree gold |
+
+- Shared constants, inputs (real/padded same-source generators, zero padding
+  rows/columns), path helpers, and gold selection live in
+  `rl_engine/validation/operators/glm54_projection.py`; the harness is
+  `tools/validation/operators/check_glm54_projection_gemm.py`. See the
+  [GLM-5.4 projection design](../architecture/glm54-projection-gemm-design.md)
+  for the full matrix.
+- Qualification covers: forward/dX accuracy on both real and padded weights
+  (real columns gated, padding columns isolated), forward real-column raw-bit
+  equality between real and padded weights, padding-row perturbation isolation,
+  prepared vs unprepared FP32 raw-bit equality, output-column splits, and
+  `SM90LMHeadOp` grid limit `M * V <= INT_MAX` (M ≤ 13865 for V=154880, M ≤
+  13797 for padded V=155648).
+- Run on 1× H20 SM90 (never as CPU evidence):
+
+  ```bash
+  RL_KERNEL_DET_GEMM_BACKEND=sm90 python \
+    tools/validation/operators/check_glm54_projection_gemm.py \
+    --device cuda --candidate both \
+    --output reports/experiments/glm54-projection-gemm/h20_qualification.json
+  ```
+
+- **LM heavy-matrix limits**: `TritonLMHeadOp` / Triton tree full-vocab
+  accuracy and invariance use small M subsets (M ≤ 64) because the tree
+  workspace is `node_count * M * N` BF16 elements (row-chunked above 128M
+  elements); larger M uses `SM90LMHeadOp`/`det_gemm_linear` and row-invariance
+  checks. The LM `dX` reduction `K=154880/155648` runs the CUDA naive
+  element-midpoint fallback, not SM90, and is reported separately. Padded vocab
+  155648 is pending confirmation against row 04/28 (design §5 R5).
