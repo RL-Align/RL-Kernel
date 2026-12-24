@@ -12,7 +12,11 @@ import torch
 
 @dataclass(frozen=True)
 class Mamba2SSDContract:
-    """One local slice of complete groups. Each group owns eight heads."""
+    """One local slice of complete groups. Each group owns eight heads.
+
+    conv_compute_dtype selects the four taps and SiLU before the BF16 store.
+    Carry the same contract across training, prefill, and decode.
+    """
 
     tp_size: int = 1
     head_dim: int = 64
@@ -22,8 +26,11 @@ class Mamba2SSDContract:
     epsilon: float = 1e-5
     norm_before_gate: bool = False
     dt_limit: tuple[float, float] = (0.0, float("inf"))
+    conv_compute_dtype: torch.dtype = torch.float32
 
     def __post_init__(self):
+        if self.conv_compute_dtype not in (torch.float32, torch.float64):
+            raise ValueError("convolution compute dtype must be float32 or float64")
         if type(self.tp_size) is not int or self.tp_size not in (1, 2, 4, 8):
             raise ValueError("expected TP1/2/4/8 with complete groups of eight heads")
         dims = self.head_dim, self.state_dim, self.chunk_size, self.conv_width
@@ -67,6 +74,7 @@ class Mamba2SSDContract:
             chunk_size=self.chunk_size,
             chunk_anchor="sequence_start",
             state_dtype="float32",
+            conv_compute_dtype=str(self.conv_compute_dtype).removeprefix("torch."),
             halo_width=3,
             norm_before_gate=False,
             tf32=False,

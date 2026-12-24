@@ -50,7 +50,7 @@ def norm(y, z, gamma):
     )
 
 
-def training_pair(length):
+def training_pair(length, profile):
     from mamba_ssm.ops.triton.ssd_combined import mamba_split_conv1d_scan_combined
 
     args = data(1, length, True)
@@ -58,7 +58,7 @@ def training_pair(length):
     grad = torch.randn_like(packed[:, :, : PROFILE.inner])
 
     def strict():
-        y = mamba2_ssd_mixer(*packed.split(PROFILE.split, -1), *args[1:])
+        y = mamba2_ssd_mixer(*packed.split(PROFILE.split, -1), *args[1:], contract=profile)
         return torch.autograd.grad(y, args, grad)
 
     def native():
@@ -81,13 +81,13 @@ def training_pair(length):
     return strict, native
 
 
-def prefill_pair(length):
+def prefill_pair(length, profile):
     from causal_conv1d import causal_conv1d_fn
     from mamba_ssm.ops.triton.ssd_combined import mamba_chunk_scan_combined
 
     packed, *weights = data(1, length)
     w, b, db, a, d, gamma = weights
-    cache = Mamba2StateCache(Mamba2StateCacheSpec(1), device="cuda")
+    cache = Mamba2StateCache(Mamba2StateCacheSpec(1, profile), device="cuda")
 
     def strict():
         return cache.append(*packed.split(PROFILE.split, -1), *weights, slots=[0])
@@ -113,7 +113,7 @@ def prefill_pair(length):
     return strict, native, lambda: cache.reset([0])
 
 
-def decode_pair(batch):
+def decode_pair(batch, profile):
     from causal_conv1d import causal_conv1d_update
     from mamba_ssm.ops.triton.selective_state_update import selective_state_update
 
@@ -121,7 +121,7 @@ def decode_pair(batch):
     w, b, db, a, d, gamma = weights
     steps = [x.split(PROFILE.split, -1) for x in packed.unbind(1)]
     slots = tuple(range(batch))
-    cache = Mamba2StateCache(Mamba2StateCacheSpec(batch), device="cuda")
+    cache = Mamba2StateCache(Mamba2StateCacheSpec(batch, profile), device="cuda")
     state = torch.zeros_like(cache.ssm_state)
     history = torch.zeros_like(cache.conv_state)
 
@@ -163,13 +163,13 @@ def stats(times, tokens):
     }
 
 
-def measure(mode, batch, length, warmup, repeats):
+def measure(mode, batch, length, warmup, repeats, profile=PROFILE):
     if mode == "decode":
-        strict, native, reset = decode_pair(batch)
+        strict, native, reset = decode_pair(batch, profile)
     elif mode == "prefill":
-        strict, native, reset = prefill_pair(length)
+        strict, native, reset = prefill_pair(length, profile)
     else:
-        strict, native = training_pair(length)
+        strict, native = training_pair(length, profile)
         reset = None
     work = (("strict", strict), ("native", native))
     samples = {name: [] for name, _ in work}
@@ -217,7 +217,9 @@ def main():
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--repeats", type=int, default=7)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--conv-compute-dtype", choices=("float32", "float64"), default="float32")
     args = parser.parse_args()
+    profile = Mamba2SSDContract(conv_compute_dtype=getattr(torch, args.conv_compute_dtype))
     if args.warmup < 1 or args.repeats < 1:
         parser.error("warmup and repeats must be positive")
     torch.manual_seed(434)
@@ -227,7 +229,7 @@ def main():
         "cuda": torch.version.cuda,
         "torch": str(torch.__version__),
         "versions": {p: version(p) for p in ("mamba-ssm", "causal-conv1d", "triton")},
-        "profile": PROFILE.provenance(),
+        "profile": profile.provenance(),
         "warmup": args.warmup,
         "repeats": args.repeats,
         "scope": "BF16 projected inputs, mutable inference states, training includes backward",
@@ -243,7 +245,7 @@ def main():
     cases += [("prefill", 1, t) for t in (128, 512, 2048, 4096)]
     cases += [("training", 1, t) for t in (2048, 4096, 8192)]
     for case in cases:
-        row = measure(*case, args.warmup, args.repeats)
+        row = measure(*case, args.warmup, args.repeats, profile)
         print(case, row["strict_over_native"], flush=True)
         report["cases"].append(row)
     args.out.parent.mkdir(parents=True, exist_ok=True)

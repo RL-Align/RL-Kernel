@@ -9,23 +9,28 @@ from triton.language.extra.cuda import libdevice
 
 
 @triton.jit
-def _conv(U, W, Bias, base, c, C: tl.constexpr):
-    value = tl.load(Bias + c).to(tl.float32)
+def _conv(U, W, Bias, base, c, C: tl.constexpr, FP64: tl.constexpr):
+    dtype: tl.constexpr = tl.float64 if FP64 else tl.float32
+    value = tl.load(Bias + c).to(dtype)
     for k in tl.static_range(4):
-        u = tl.load(U + base + k * C + c).to(tl.float32)
-        w = tl.load(W + c * 4 + k).to(tl.float32)
+        u = tl.load(U + base + k * C + c).to(dtype)
+        w = tl.load(W + c * 4 + k).to(dtype)
         value = value + u * w
     return value
 
 
 @triton.jit
-def conv_silu(U, W, Bias, V, T, C: tl.constexpr, TILE: tl.constexpr):
+def conv_silu(U, W, Bias, V, T, C: tl.constexpr, TILE: tl.constexpr, FP64: tl.constexpr):
     token = tl.program_id(0).to(tl.int64)
     c = tl.program_id(1) * TILE + tl.arange(0, TILE)
-    u = _conv(U, W, Bias, (token + 3 * (token // T)) * C, c, C)
-    # A rounded reciprocal times u can cross a BF16 midpoint. Match the
-    # PyTorch FP32 SiLU quotient before the scan consumes the rounded value.
-    tl.store(V + token * C + c, tl.div_rn(u, 1.0 + libdevice.exp(-u)))
+    u = _conv(U, W, Bias, (token + 3 * (token // T)) * C, c, C, FP64)
+    # Match the selected PyTorch SiLU before the BF16 handoff. A separately
+    # rounded reciprocal can pick the opposite side of a BF16 midpoint.
+    if FP64:
+        value = libdevice.div_rn(u, 1.0 + libdevice.exp(-u)).to(tl.float32)
+    else:
+        value = tl.div_rn(u, 1.0 + libdevice.exp(-u))
+    tl.store(V + token * C + c, value)
 
 
 @triton.jit
@@ -53,7 +58,7 @@ def gated_norm(Y, Z, Gamma, Out, G, DY, DZ, DG, D: tl.constexpr, BACKWARD: tl.co
 
 
 @triton.jit
-def conv_adjoint(U, W, Bias, DV, DB, DC, DP, T, H: tl.constexpr):
+def conv_adjoint(U, W, Bias, DV, DB, DC, DP, T, H: tl.constexpr, FP64: tl.constexpr):
     # Each group owns eight heads. Shared B/C gradients enter in ascending order.
     D: tl.constexpr = H * 64
     C: tl.constexpr = H * 96
@@ -72,8 +77,11 @@ def conv_adjoint(U, W, Bias, DV, DB, DC, DP, T, H: tl.constexpr):
                 grad = grad + tl.load(DB + idx)
             else:
                 grad = grad + tl.load(DC + idx)
-    pre = _conv(U, W, Bias, (token + 3 * (token // T)) * C, c, C)
-    sig = tl.div_rn(tl.full((128,), 1.0, tl.float32), 1.0 + libdevice.exp(-pre))
+    pre = _conv(U, W, Bias, (token + 3 * (token // T)) * C, c, C, FP64)
+    if FP64:
+        sig = libdevice.div_rn(tl.full((128,), 1.0, tl.float64), 1.0 + libdevice.exp(-pre))
+    else:
+        sig = tl.div_rn(tl.full((128,), 1.0, tl.float32), 1.0 + libdevice.exp(-pre))
     tl.store(DP + token * C + c, grad * (sig * (1.0 + pre * (1.0 - sig))))
 
 

@@ -34,12 +34,12 @@ weights = (
     rand(64).float(), rand(64).float() + 1, rand(4096) + 1,
 )
 y, state, history = mamba2_ssd_mixer(
-    z.requires_grad_(), xbc, dt, *weights, return_final_states=True
+    z.requires_grad_(), xbc, dt, *weights, contract=profile, return_final_states=True
 )
 y.sum().backward()
 
 with torch.inference_mode():
-    cache = Mamba2StateCache(Mamba2StateCacheSpec(1), device=z.device)
+    cache = Mamba2StateCache(Mamba2StateCacheSpec(1, profile), device=z.device)
     cache.append(z[:, :128], xbc[:, :128], dt[:, :128], *weights, slots=[0])
     last = cache.append(z[:, 128:], xbc[:, 128:], dt[:, 128:], *weights, slots=[0])
     assert torch.equal(y[:, -1:], last)
@@ -74,9 +74,19 @@ initial states at offset zero are initialized to zero.
 ## Arithmetic and boundaries
 
 The depthwise convolution starts with bias and consumes taps 0 through 3.
-Convolution SiLU computes `u / (1 + exp(-u))` in FP32 using a
-round-to-nearest division and then stores BF16. Multiplying by a
-separately rounded reciprocal can cross a BF16 midpoint. The timestep is
+The default contract uses FP32 for the taps and SiLU. Round the quotient
+`u / (1 + exp(-u))` to nearest before storing BF16. Multiplying by a
+separately rounded reciprocal can cross a BF16 midpoint.
+
+For comparison with the full FP64 reference, set
+`profile = Mamba2SSDContract(conv_compute_dtype=torch.float64)` in the
+example above. This evaluates the taps, SiLU and its local derivative in
+FP64. The activation is converted through FP32 to BF16 as in PyTorch CUDA.
+The scan, state and gradient reductions remain FP32. Use the same contract
+for training, prefill, decode and resumed sequences. Allocate a fresh cache
+when changing precision. The choice is recorded in `profile.provenance()`.
+
+The timestep is
 `softplus(dt + dt_bias)` with a linear branch above 20. The checkpoint's
 runtime limit is `(0, inf)`. Its timestep initialization range does not
 clip the runtime value. The decay rate is `-exp(a_log)`.
@@ -144,6 +154,8 @@ python -m pytest -q tests/reference/test_nemotron3_mamba2_ssd.py
 python -m pytest -q tests/ops/ssm/test_mamba2_ssd_nemotron3.py
 python -m benchmarks.operators.ssm.benchmark_nemotron3_mamba2_ssd \
     --out artifacts/nemotron3/mamba2-ssd.json
+python -m benchmarks.operators.ssm.benchmark_nemotron3_mamba2_ssd \
+    --conv-compute-dtype float64 --out artifacts/nemotron3/mamba2-ssd-fp64-conv.json
 ```
 
 The test suite checks the checkpoint parameter layout and a large
@@ -152,12 +164,13 @@ PyTorch reference sums each interval directly from its start. This
 avoids cancellation without sharing the GPU prefix implementation.
 The suite compares first derivatives, outputs and states against
 a TF32-disabled FP32 recurrence and an independent FP64 implementation.
-For a longer scan, `fp32_conv_store=True` in the PyTorch reference
-computes the specified FP32 convolution and SiLU independently before
-the BF16 store. The state, scan and adjoints still use FP64. The default
-FP64 oracle also evaluates the convolution in FP64. A few different
-rounding choices at that store can accumulate in the FP32 skip gradient
-on long inputs. Compare both oracles when investigating these differences.
+Long-sequence tests at 4,097 and 8,193 tokens compare the default kernel
+with FP32 and with a separate FP64 scan using `fp32_conv_store=True`.
+That flag calls PyTorch FP32 convolution and SiLU before the BF16 store.
+The FP64 convolution variant is tested against the unmodified full FP64
+reference. The two references can select adjacent BF16 activations. For
+one skip gradient at 4,097 tokens their tolerance intervals are disjoint,
+so the two precision choices are checked separately.
 
 The suite uses the repository's `ws1-c1-v2` reduction tolerances and exact
 integer views for invariance. The benchmark requires upstream

@@ -113,12 +113,14 @@ class _Mixer(torch.autograd.Function):
         keys,
         parameter_id,
         parameter_reducer,
+        conv_fp64,
     ):
         from rl_engine.backends.shared.triton.ssm.mamba2_ssd import forward
 
         weights = w, bias, dt_bias, a_log, d, gamma
         args = z, xbc, dt, *weights, initial, halo
-        y, final, tail, tape = forward(*(x.contiguous() for x in args))
+        ctx.conv_fp64 = conv_fp64
+        y, final, tail, tape = forward(*(x.contiguous() for x in args), conv_fp64=conv_fp64)
         ctx.save_for_backward(final, *tape)
         ctx.keys = keys
         ctx.parameter_reducer = parameter_reducer
@@ -142,7 +144,9 @@ class _Mixer(torch.autograd.Function):
         final, *tape = ctx.saved_tensors
         weights = tape[2:8]
         with torch.cuda.device(final.device):
-            dz, dxbc, ddt, dinitial, prev, rows = backward(tape, final, grad, dstate, dhalo)
+            dz, dxbc, ddt, dinitial, prev, rows = backward(
+                tape, final, grad, dstate, dhalo, conv_fp64=ctx.conv_fp64
+            )
             if ctx.session is not None:
                 total = ctx.session.submit_rows(ctx.pid, ctx.slot, rows, reduce_rows)
             elif ctx.parameter_reducer is not None:
@@ -152,7 +156,7 @@ class _Mixer(torch.autograd.Function):
             else:
                 total = reduce_rows(rows)
             dw = (None,) * 6 if total is None else unpack_parameter_gradient(total, weights)
-        return dz, dxbc, ddt, *dw, dinitial, prev, None, None, None
+        return dz, dxbc, ddt, *dw, dinitial, prev, None, None, None, None
 
 
 def mamba2_ssd_mixer(
@@ -179,6 +183,7 @@ def mamba2_ssd_mixer(
 
     Logical keys are [request_id, absolute_sequence_origin] for each row.
     Supply both initial states and the true offset for a resumed sequence.
+    The contract fixes convolution precision for the whole sequence.
     The optional CP reducer receives FP32 chunk rows before any parameter cast.
     """
     weights = conv_weight, conv_bias, dt_bias, a_log, d, norm_weight
@@ -258,7 +263,16 @@ def mamba2_ssd_mixer(
         raise ValueError("a parameter reducer requires a callable and explicit logical keys")
     pid = "mamba2:" + ",".join(str(id(x)) for x in weights)
     with torch.cuda.device(z.device):
-        results = _Mixer.apply(*inputs, *weights, initial, halo, keys, pid, parameter_reducer)
+        results = _Mixer.apply(
+            *inputs,
+            *weights,
+            initial,
+            halo,
+            keys,
+            pid,
+            parameter_reducer,
+            contract.conv_compute_dtype == torch.float64,
+        )
     return results if return_final_states else results[0]
 
 

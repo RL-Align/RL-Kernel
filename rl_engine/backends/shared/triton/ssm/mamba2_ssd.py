@@ -27,13 +27,13 @@ def _states(v, delta, a, initial, g=None):
     return states, final
 
 
-def forward(z, xbc, dt, weight, bias, dt_bias, a_log, d, gamma, initial, halo):
+def forward(z, xbc, dt, weight, bias, dt_bias, a_log, d, gamma, initial, halo, *, conv_fp64=False):
     b, t, h = dt.shape
     k = triton.cdiv(t, 128)
     c = h * 96
     u = torch.cat((halo.transpose(1, 2).to(xbc.dtype), xbc), dim=1)
     v = torch.empty_like(xbc)
-    pw.conv_silu[(b * t, c // 128)](u, weight, bias, v, t, c, 128, **_FLAGS)
+    pw.conv_silu[(b * t, c // 128)](u, weight, bias, v, t, c, 128, conv_fp64, **_FLAGS)
     delta = z.new_empty((b, k, h, 128), dtype=torch.float32)
     # Store a high and a residual FP32 prefix for each position.
     a = delta.new_empty((b, k, h, 2, 128))
@@ -65,7 +65,7 @@ def reduce_rows(rows):
     return total
 
 
-def backward(tape, final, grad, dstate, dhalo):
+def backward(tape, final, grad, dstate, dhalo, *, conv_fp64=False):
     from . import ssd_backward as rev
 
     z, dt, weight, bias, dt_bias, a_log, d, gamma, u, v, delta, a, gram, states, y = tape
@@ -115,7 +115,7 @@ def backward(tape, final, grad, dstate, dhalo):
         **_FLAGS,
     )
     dp = y.new_empty(v.shape)
-    pw.conv_adjoint[(b * t, c // 128)](u, weight, bias, dx, db, dc, dp, t, h, **_FLAGS)
+    pw.conv_adjoint[(b * t, c // 128)](u, weight, bias, dx, db, dc, dp, t, h, conv_fp64, **_FLAGS)
     dxbc = torch.empty_like(v)
     prev = y.new_empty((b, c, 3))
     pw.input_adjoint[(b * (t + 3), c // 128)](
@@ -135,7 +135,8 @@ def step(token, weights, cache, ids, phase):
     history = cache.conv_state.index_select(0, ids).transpose(1, 2)
     u = torch.cat((history, xbc), 1)
     v = torch.empty_like(xbc)
-    pw.conv_silu[(b, c // 128)](u, w, bias, v, 1, c, 128, **_FLAGS)
+    conv_fp64 = cache.spec.contract.conv_compute_dtype == torch.float64
+    pw.conv_silu[(b, c // 128)](u, w, bias, v, 1, c, 128, conv_fp64, **_FLAGS)
     cache.v[:, phase].index_copy_(0, ids, v[:, 0])
     cache.dt[:, phase].index_copy_(0, ids, dt[:, 0])
     scan.prefix[(b * h,)](
@@ -198,7 +199,10 @@ def prefill(token, weights, cache, ids):
         cache.boundary.index_select(0, ids),
         cache.conv_state.index_select(0, ids),
     )
-    out, final, history, tape = forward(*(v.contiguous() for v in args))
+    out, final, history, tape = forward(
+        *(v.contiguous() for v in args),
+        conv_fp64=cache.spec.contract.conv_compute_dtype == torch.float64,
+    )
     v, delta, a, _, states, _ = tape[-6:]
     phase = out.size(1) % 128
     if phase:

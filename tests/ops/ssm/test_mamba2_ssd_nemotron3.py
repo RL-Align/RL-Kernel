@@ -78,6 +78,7 @@ def _bits(a, b):
         dict(tp_size=3),
         dict(head_dim=32),
         dict(conv_width=3),
+        dict(conv_compute_dtype=torch.bfloat16),
         dict(state_dim=64),
         dict(chunk_size=64),
         dict(epsilon=1e-6),
@@ -99,6 +100,10 @@ def test_invalid_slots(slots):
 def test_state_contract():
     profile = Mamba2SSDContract()
     assert profile.split == (4096, 6144, 64)
+    assert profile.provenance()["conv_compute_dtype"] == "float32"
+    precise = Mamba2SSDContract(conv_compute_dtype=torch.float64)
+    assert precise.provenance()["conv_compute_dtype"] == "float64"
+    assert Mamba2StateCacheSpec(1, precise).conv_dtype == torch.bfloat16
     assert [Mamba2SSDContract(t).groups for t in (1, 2, 4, 8)] == [8, 4, 2, 1]
     with pytest.raises(ValueError):
         Mamba2StateCacheSpec(2, state_dtype=torch.bfloat16)
@@ -123,8 +128,9 @@ def test_two_independent_fp64_formulas():
 
 @hopper
 @pytest.mark.parametrize("tp", [8, 4, 2, 1])
-def test_accuracy(tp):
-    profile = Mamba2SSDContract(tp)
+@pytest.mark.parametrize("conv_dtype", [torch.float32, torch.float64])
+def test_accuracy(tp, conv_dtype):
+    profile = Mamba2SSDContract(tp, conv_compute_dtype=conv_dtype)
     args = _leaf(_case(131, profile))
     y = _forward(args, profile)
     g = _gradients(y)
@@ -156,13 +162,14 @@ def test_accuracy(tp):
 
 @hopper
 @pytest.mark.parametrize("length", [1, 3, 4, 127, 128, 129, 255, 256, 300, 512])
-def test_every_decode_and_partial_prefill(length):
+@pytest.mark.parametrize("conv_dtype", [torch.float32, torch.float64])
+def test_every_decode_and_partial_prefill(length, conv_dtype):
     from rl_engine.ops.ssm.mamba2_ssd import Mamba2StateCache, mamba2_ssd_mixer_decode
 
-    profile = Mamba2SSDContract()
+    profile = Mamba2SSDContract(conv_compute_dtype=conv_dtype)
     data = _case(length, profile)[:9]
-    cache = Mamba2StateCache(Mamba2StateCacheSpec(2), device="cuda")
-    out, state, history = mamba2_ssd_mixer(*data, return_final_states=True)
+    cache = Mamba2StateCache(Mamba2StateCacheSpec(2, profile), device="cuda")
+    out, state, history = mamba2_ssd_mixer(*data, contract=profile, return_final_states=True)
     points = sorted(
         {x for x in [1, 3, 63, 127, 128, 129, 191, 255, 256, 259, length] if x <= length}
     )
@@ -192,10 +199,11 @@ def _keys(b):
 
 @hopper
 @pytest.mark.parametrize("length,cut", [(129, 128), (259, 128), (395, 256)])
-def test_boundary_adjoint(length, cut):
+@pytest.mark.parametrize("conv_dtype", [torch.float32, torch.float64])
+def test_boundary_adjoint(length, cut, conv_dtype):
     from rl_engine.ops.autograd.canonical_backward import canonical_backward_session
 
-    profile = Mamba2SSDContract()
+    profile = Mamba2SSDContract(conv_compute_dtype=conv_dtype)
     args = _leaf(_case(length, profile))
     keys = _keys(1)
     expected = _forward(args, profile, logical_keys=keys)
@@ -249,10 +257,11 @@ def test_slot_reassignment_and_rejection():
 
 @hopper
 @pytest.mark.parametrize("batch", [4, 16, 64])
-def test_batch_and_logical_order(batch):
+@pytest.mark.parametrize("conv_dtype", [torch.float32, torch.float64])
+def test_batch_and_logical_order(batch, conv_dtype):
     from rl_engine.ops.autograd.canonical_backward import canonical_backward_session
 
-    profile = Mamba2SSDContract()
+    profile = Mamba2SSDContract(conv_compute_dtype=conv_dtype)
     args = _leaf(_case(33, profile, b=batch))
     keys = _keys(batch)
     full = _forward(args, profile, logical_keys=keys)
@@ -284,16 +293,22 @@ def test_batch_and_logical_order(batch):
 
 
 @hopper
-def test_different_request_origins_in_packed_training():
+@pytest.mark.parametrize("conv_dtype", [torch.float32, torch.float64])
+def test_different_request_origins_in_packed_training(conv_dtype):
     from rl_engine.ops.autograd.canonical_backward import canonical_backward_session
 
-    profile = Mamba2SSDContract()
+    profile = Mamba2SSDContract(conv_compute_dtype=conv_dtype)
     args = _leaf(_case(273, profile)[:9])
     packed = tuple(x[0] for x in args[:3])
     cuts = (0, 1, 130, 133, 273)
     keys = _keys(4).flip(0)
     observed = mamba2_ssd_mixer(
-        *packed, *args[3:], cu_seqlens=cuts, logical_keys=keys, return_final_states=True
+        *packed,
+        *args[3:],
+        contract=profile,
+        cu_seqlens=cuts,
+        logical_keys=keys,
+        return_final_states=True,
     )
     grad = _gradients(observed)
     dx = torch.autograd.grad(observed, args, grad)
@@ -302,6 +317,7 @@ def test_different_request_origins_in_packed_training():
             mamba2_ssd_mixer(
                 *(x[:, lo:hi] for x in args[:3]),
                 *args[3:],
+                contract=profile,
                 return_final_states=True,
                 logical_keys=keys[i : i + 1],
             )
@@ -423,18 +439,33 @@ def test_long_skip_gradient_at_conv_rounding_boundary():
 
 
 @hopper
-def test_long_scanner_with_declared_conv_store():
-    # At BF16 midpoints an FP64 SiLU can select a different activation
-    # from the specified FP32 SiLU. Compute that handoff with PyTorch,
-    # independently of the Triton kernel, before testing the FP64 scan.
-    profile = Mamba2SSDContract()
-    inputs = _leaf(_case(4097, profile, seed=8128))
+@pytest.mark.parametrize(
+    "conv_dtype,ref_dtype,fp32_store",
+    [
+        (torch.float32, torch.float32, False),
+        (torch.float32, torch.float64, True),
+        (torch.float64, torch.float64, False),
+    ],
+)
+@pytest.mark.parametrize("length,seed", [(4097, 8128), (8193, 434)])
+def test_long_scanner_with_declared_conv_store(conv_dtype, ref_dtype, fp32_store, length, seed):
+    # FP32 and FP64 convolution can select adjacent BF16 values. Test the
+    # matching independent reference for every output and every adjoint.
+    profile = Mamba2SSDContract(conv_compute_dtype=conv_dtype)
+    inputs = _leaf(_case(length, profile, seed=seed))
     outputs = _forward(inputs, profile)
     g = _gradients(outputs)
     actual = (*outputs, *torch.autograd.grad(outputs, inputs, g))
-    ref = _leaf(inputs, torch.float64)
-    expected = reference_mamba2_ssd(*ref, algorithm="chunked", fp32_conv_store=True)
-    grads = torch.autograd.grad(expected, ref, tuple(t.double() for t in g))
+    ref = _leaf(inputs, ref_dtype)
+    old = torch.get_float32_matmul_precision()
+    try:
+        torch.set_float32_matmul_precision("highest")
+        expected = reference_mamba2_ssd(
+            *ref, dtype=ref_dtype, algorithm="chunked", fp32_conv_store=fp32_store
+        )
+        grads = torch.autograd.grad(expected, ref, tuple(t.to(ref_dtype) for t in g))
+    finally:
+        torch.set_float32_matmul_precision(old)
     for i, (x, y) in enumerate(zip(actual, (*expected, *grads), strict=True)):
         tol = resolve_tolerance(
             load_contract(),
@@ -442,21 +473,23 @@ def test_long_scanner_with_declared_conv_store():
             dtype=x.dtype,
             judgment="forward_accuracy" if i < 3 else "gradient_accuracy",
         )
-        torch.testing.assert_close(x.double(), y, atol=tol.atol, rtol=tol.rtol)
+        torch.testing.assert_close(x.to(ref_dtype), y, atol=tol.atol, rtol=tol.rtol)
 
 
 @hopper
-def test_convolution_store_matches_pytorch_fp32_silu():
+@pytest.mark.parametrize("conv_dtype", [torch.float32, torch.float64])
+def test_convolution_store_matches_pytorch_silu(conv_dtype):
     from rl_engine.ops.ssm.mamba2_ssd import Mamba2StateCache
 
-    args = _case(127, Mamba2SSDContract(), b=3)[:9]
+    profile = Mamba2SSDContract(conv_compute_dtype=conv_dtype)
+    args = _case(127, profile, b=3)[:9]
     _, xbc, _, weight, bias, *_ = args
-    history = torch.nn.functional.pad(xbc.float(), (0, 0, 3, 0))
-    value = bias.float()
+    history = torch.nn.functional.pad(xbc.to(conv_dtype), (0, 0, 3, 0))
+    value = bias.to(conv_dtype)
     for tap in range(4):
-        value = value + history[:, tap : tap + xbc.size(1)] * weight[:, tap].float()
+        value = value + history[:, tap : tap + xbc.size(1)] * weight[:, tap].to(conv_dtype)
     expected = torch.nn.functional.silu(value).bfloat16()
-    cache = Mamba2StateCache(Mamba2StateCacheSpec(3), device="cuda")
+    cache = Mamba2StateCache(Mamba2StateCacheSpec(3, profile), device="cuda")
     for lo, hi in ((0, 126), (126, 127)):
         cache.append(*(x[:, lo:hi] for x in args[:3]), *args[3:], slots=[0, 1, 2])
         _bits(cache.v[:, :hi], expected[:, :hi])
