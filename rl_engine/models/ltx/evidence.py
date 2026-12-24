@@ -823,6 +823,12 @@ class ComparisonMetrics(_Record):
         return self.nonfinite_candidate == self.nonfinite_reference == 0 and None not in distances
 
     def as_close_as(self, other: ComparisonMetrics) -> bool:
+        """Whether these distances to an FP32 run are no larger than those of the official run.
+
+        An official run with a relative L2 of 1 or more excuses nothing, as all zeros would pass.
+        """
+        if other.rel_l2 is None or other.rel_l2 >= 1:
+            return False
         pairs = ((self.max_abs, other.max_abs), (self.rel_l2, other.rel_l2))
         return all(a is not None and b is not None and a <= b for a, b in pairs)
 
@@ -836,8 +842,9 @@ class VerdictRecord(_Record):
 
     ``candidate_vs_fp32`` and ``reference_vs_fp32`` compare each side with ``fp32``, the tensor
     of an FP32 run on the same input. RFC section 3, rule 2 lets a tensor over its limit pass when
-    the candidate is at least as close to that tensor as the reference is. Rule 6 overrides both:
-    where the reference is all zeros, only an all-zero candidate passes.
+    the candidate is at least as close to that tensor as the reference is, and the reference is
+    less than 100% away from it in relative L2. Rule 6 overrides both: where the reference is all
+    zeros, only an all-zero candidate passes.
 
     Layout and shape must match for metrics, but the dtypes may differ: a BF16 result is graded
     against an FP32 reference as it is. In a bounded verdict the reference must be the wider one,

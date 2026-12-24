@@ -1197,6 +1197,11 @@ def test_tensor_over_its_limit_passes_only_if_as_close_to_fp32_as_the_official_r
     rejects("status", {**near, "rel_l2": 0.6})
     rejects("status", {**near, "max_abs": 0.6})
     rejects("status", {**near, "max_abs": None})
+    # An official run that is 100% or more away from FP32 excuses nothing.
+    far = {**near, "rel_l2": 1.0}
+    rejects("status", far, far)
+    rejects("status", near, far)
+    assert load(near, {**near, "rel_l2": 0.99}).status == "pass"
     # A broken FP32 run excuses nothing, even if the distances look fine.
     broken = {**near, "nonfinite_reference": 1}
     rejects("status", broken, broken, fp32={**base["fp32"], "nonfinite_count": 1})
@@ -1239,7 +1244,8 @@ def test_all_zero_reference_accepts_only_zeros(violations, has_fp32):
         metrics = ComparisonMetrics(
             4, 0, 0, int(bits_differ), first, violations, distance, distance, distance, 1e-12
         )
-        # The candidate is closer to FP32 than the all-zero reference is.
+        # The candidate is closer to FP32 than the all-zero reference is. That never excuses it,
+        # because all zeros are always 100% away.
         near, far = (
             ComparisonMetrics(4, 0, 0, 4, (0, 0, 0), 0, d, d, d, 1e-12) for d in (0.5, 1.0)
         )
@@ -1253,7 +1259,7 @@ def test_all_zero_reference_accepts_only_zeros(violations, has_fp32):
         verdict(1e-3, "pass")
     # -0.0 is a zero with other bits, so the usual rules apply to it.
     for zero in (0.0, -0.0):
-        verdict(zero, "pass" if has_fp32 or not violations else "fail")
+        verdict(zero, "fail" if violations else "pass")
 
 
 def test_verdicts_follow_execution_order():
