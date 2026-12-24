@@ -43,6 +43,11 @@ op this tree does not implement raises instead of running gen 1. Ops:
   equals the ``seg8`` composition bit for bit (gated on H100, Muse shapes, both variants).
   Autograd forwards (the trainer) and calls outside the consumer's scope run the F1 kernel
   (``CudaFusedAddNormOp``, same bytes), whose backward is the F1 backward; the consumer has none.
+* ``lora`` (needs ``seg8``): every adapted projection (q, k|v as one 2-slice call, o, MLP
+  gate/up, down) runs ONE base + LoRA call under ``seg8_lora_fp32_sm90.v1`` (``gen2_lora.py``,
+  ``docs/contracts/seg8-lora-fp32-sm90.md``) on trainer and rollout; its backward is the same
+  contract's dX (base included) and dA/dB kernels. ``B == 0`` gives the ``seg8`` base bytes.
+  TP1 only (TP > 1 raises); bundle0's ``lora_delta`` refuses to run while it is on.
 """
 
 from __future__ import annotations
@@ -130,6 +135,16 @@ OPS: Mapping[str, Gen2Op] = {
         commit="b4f16ea2c1794a7cdc0304b62172b650670f9370",
         backward=f"train:composition(seg8+F2) dX:{CUBLASLT_DX}",
     ),
+    "lora": Gen2Op(
+        name="lora",
+        tag="lorav1",
+        # seg8_lora_fp32_sm90.v1: base + LoRA folded at the seg8 FP32 root (gen2_lora.py).
+        kernel_id="rlkernel.gemm.seg8_lora_fp32_sm90.v1",
+        # kernel/lora-gemm 73bd38171 (lora_gemm loop best), ported onto the seg8 commit above by
+        # gen2/lora 4cac59e00 (own TU, namespace seg8lb).
+        commit="73bd381711a7755dafd2934ac5a3b3cc4f6d964c",
+        backward="gen2:seg8_lora dX (base incl.) + dA/dB token reductions (no dW)",
+    ),
     "resf1": Gen2Op(
         name="resf1",
         tag="resf1v1",
@@ -142,7 +157,7 @@ OPS: Mapping[str, Gen2Op] = {
 }
 # Ops that need another op on (the fallback / training path of ``qkvg``, ``gateup`` and the
 # GEMM under ``resf1`` are ``seg8``'s).
-REQUIRES: Mapping[str, str] = {"qkvg": "seg8", "gateup": "seg8", "resf1": "seg8"}
+REQUIRES: Mapping[str, str] = {"qkvg": "seg8", "gateup": "seg8", "resf1": "seg8", "lora": "seg8"}
 
 
 def active_ops() -> frozenset[str]:

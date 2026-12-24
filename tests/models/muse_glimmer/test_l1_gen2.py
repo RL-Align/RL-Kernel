@@ -66,7 +66,7 @@ def test_active_ops(clean_env, flag, ops, want):
         ("yes", None, ValueError),
         ("1", ",", ValueError),
         ("1", "seg8,bogus", ValueError),
-        ("1", "seg8,lora", RuntimeError),  # known op, not in this build: never gen 1
+        ("1", "lora", ValueError),  # lora's B == 0 is the seg8 base: needs seg8
         ("1", "qkvg", ValueError),  # qkvg needs seg8
         ("1", "resf1", ValueError),  # resf1 is the seg8 o/down group: needs seg8
     ),

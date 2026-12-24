@@ -348,6 +348,17 @@ std::vector<torch::Tensor> seg8_res_f1_persist_sm90(std::vector<torch::Tensor> s
                                                     torch::Tensor residual, torch::Tensor post_w,
                                                     torch::Tensor pre_w, double post_eps,
                                                     double pre_eps);
+// seg8_lora_fp32_sm90.v1 fold point (csrc/cuda/gemm/seg8_lora_base_sm90.cu, seg8_lora_fold_sm90.cu)
+torch::Tensor seg8_tmap_sw128_sm90(torch::Tensor t, int64_t box_rows);
+torch::Tensor seg8_gemm_sm90_foldpoint(torch::Tensor a, torch::Tensor w, torch::Tensor w_map,
+                                       c10::optional<torch::Tensor> xw,
+                                       c10::optional<torch::Tensor> xw_map, int64_t segments,
+                                       int64_t per_cta, int64_t cluster_n);
+std::vector<torch::Tensor> seg8_lora_fold_sm90(torch::Tensor planes, int64_t n_out,
+                                               torch::Tensor up, int64_t u_col0, int64_t u_cols,
+                                               torch::Tensor lw, torch::Tensor lw_map, double s,
+                                               int64_t ns, int64_t win, bool scale_l,
+                                               bool write_v);
 #endif
 // SiLU / SwiGLU Declarations (elementwise activation, general CUDA)
 torch::Tensor silu_forward_cuda(torch::Tensor x);
@@ -1413,6 +1424,18 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "res_f1: [BF16 hidden] or FP32 rank roots -> (residual_out, pre_normed), F1 bytes",
           py::arg("src"), py::arg("residual"), py::arg("post_w"), py::arg("pre_w"),
           py::arg("post_eps"), py::arg("pre_eps"));
+    m.def("seg8_tmap_sw128_sm90", &seg8_tmap_sw128_sm90,
+          "seg8: cached SWIZZLE_128B TMA map (CPU byte record) of a long-lived BF16 operand",
+          py::arg("t"), py::arg("box_rows"));
+    m.def("seg8_gemm_sm90_foldpoint", &seg8_gemm_sm90_foldpoint,
+          "seg8_lora_fp32_sm90.v1: FP32 subtree planes [Z, M, N + U] of a@w^T and a@xw^T (extra N-tile)",
+          py::arg("a"), py::arg("w"), py::arg("w_map"), py::arg("xw"), py::arg("xw_map"),
+          py::arg("segments"), py::arg("per_cta"), py::arg("cluster_n") = 0);
+    m.def("seg8_lora_fold_sm90", &seg8_lora_fold_sm90,
+          "seg8_lora_fp32_sm90.v1 fold point: planes + LoRA term -> BF16 (y or dX) and the rounded u / v",
+          py::arg("planes"), py::arg("n_out"), py::arg("up"), py::arg("u_col0"), py::arg("u_cols"),
+          py::arg("lw"), py::arg("lw_map"), py::arg("s"), py::arg("ns"), py::arg("win"),
+          py::arg("scale_l"), py::arg("write_v"));
 #endif
     // registry RMSNorm
     m.def("rmsnorm_forward", &rmsnorm_forward, "Batch-invariant RMSNorm forward CUDA");
