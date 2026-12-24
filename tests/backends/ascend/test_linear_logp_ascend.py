@@ -117,15 +117,18 @@ class TestAscendFusedLinearLogpCorrectness:
         out = op(hidden, weight, target_ids.reshape(2, 4))
         assert out.reshape(-1)[1].item() == 0.0
 
-    def test_bias_falls_back_to_native(self, dtype):
-        from rl_engine.reference.logprob.linear_logp import NativeLinearLogpOp
-
+    def test_bias_uses_ascend(self, dtype):
         op = _get_op()
         hidden, weight, target_ids = _make_inputs((2, 3), dtype=dtype)
         bias = torch.randn(_VOCAB, device="npu", dtype=dtype)
         out = op(hidden, weight, target_ids, bias)
-        ref = NativeLinearLogpOp().apply(hidden, weight, target_ids, bias)
-        assert torch.allclose(out.float(), ref.float(), atol=1e-5, rtol=1e-5)
+        assert op.last_run["fallback"] is False
+        assert op.last_run["actual_kernel"] == "rl_engine._C_npu.fused_linear_logp_ascend_tiles"
+        logits = torch.nn.functional.linear(
+            hidden.cpu().double(), weight.cpu().double(), bias.cpu().double()
+        )
+        ref = logits.log_softmax(-1).gather(-1, target_ids.cpu().unsqueeze(-1)).squeeze(-1)
+        assert torch.allclose(out.cpu().double(), ref, atol=1e-5, rtol=1e-5)
 
     def test_backward_matches_fp32_reference(self, dtype):
         op = _get_op()
@@ -234,3 +237,111 @@ class TestAscendRegistryDispatch:
 
         op = kernel_registry.get_op("linear_logp", device="npu")
         assert type(op).__name__ == "FusedLinearLogpAscendOp"
+
+
+@requires_ascend
+def test_structural_megatron_training_step():
+    from types import SimpleNamespace
+
+    from rl_engine.integrations.common.linear_logp import LinearLogpWrapper
+    from rl_engine.integrations.engines.train.megatron.operators import MegatronLogpOperator
+    from rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider import (
+        _provider_impl,
+    )
+
+    x, w, ids = _make_inputs((7,), vocab=257, hidden=33, dtype=torch.bfloat16)
+    params = [x.requires_grad_(), w.requires_grad_(), torch.nn.Parameter(w.new_zeros(257))]
+    request = SimpleNamespace(
+        context=SimpleNamespace(
+            hidden=x,
+            projection=SimpleNamespace(weight=w, bias=params[2]),
+            vocab_partition=SimpleNamespace(local_start=0, padded_size=257, real_size=257),
+        ),
+        token_layout=SimpleNamespace(world_size=1, rank=0),
+        target_ids=ids,
+        temperature=1.0,
+    )
+    op = MegatronLogpOperator(_provider_impl, linear_logp=LinearLogpWrapper())
+    before = w.detach().clone()
+    optimizer = torch.optim.SGD(params, lr=0.1)
+    result = op(request)
+    assert op.provenance["actual_backend"] == "ascend"
+    assert not op.provenance["fallback"]
+    (-result.logp.mean()).backward()
+    optimizer.step()
+    assert not torch.equal(before, w)
+
+
+@requires_ascend
+def test_ragged_grid_matches_individual_tile_statistics():
+    from rl_engine import _C_npu
+
+    x, w, ids = _make_inputs((7,), vocab=263, hidden=67)
+    bias = torch.randn(263, device=x.device)
+    scale = torch.linspace(0.5, 1.25, len(x), device=x.device)
+    tiles = [(0, 1), (1, 43), (43, 128), (128, 257)]
+    w[257:] = float("nan")
+    actual = _C_npu.fused_linear_logp_ascend_tiles(
+        x, w, bias, ids, scale, torch.tensor(tiles, device=x.device)
+    )
+    expected = torch.stack(
+        [
+            _C_npu.fused_linear_logp_ascend_stats(x, w[a:b], bias[a:b], ids - a, scale)
+            for a, b in tiles
+        ]
+    )
+    assert torch.equal(actual.cpu().view(torch.int32), expected.cpu().view(torch.int32))
+
+
+@requires_ascend
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf")])
+def test_ignored_nonfinite_hidden_and_upstream(monkeypatch, bad):
+    monkeypatch.setenv("RL_KERNEL_MODE", "auto")
+    x, w, ids = _make_inputs((3,), vocab=257, hidden=17)
+    ids[1] = -100
+    x[1] = bad
+    bias = torch.zeros(257, device=x.device)
+    args = [t.requires_grad_() for t in (x, w, bias)]
+    op = _get_op()
+    g = torch.tensor([1.0, bad, -0.5], device=x.device)
+    out = op(x, w, ids, bias)
+    grads = torch.autograd.grad(out, args, g)
+    assert out[1] == 0 and not grads[0][1].count_nonzero()
+    assert all(torch.isfinite(t).all() for t in grads)
+    clean = x.detach().clone()
+    clean[1] = 0
+    clean.requires_grad_()
+    expected = torch.autograd.grad(op(clean, w, ids, bias), (clean, w, bias), g.nan_to_num())
+    for a, b in zip(grads, expected, strict=True):
+        assert torch.equal(a.cpu().view(torch.uint8), b.cpu().view(torch.uint8))
+
+
+@requires_ascend
+def test_first_order_and_boolean_chunk_rows():
+    x, w, ids = _make_inputs((3,), vocab=257, hidden=17)
+    op = _get_op()
+    with pytest.raises(ValueError, match="chunk size"):
+        op(x, w, ids, chunk_rows=True)
+    x.requires_grad_()
+    out = op(x, w, ids)
+    g = torch.ones_like(out, requires_grad=True)
+    dx, = torch.autograd.grad(out, x, g, create_graph=True)
+    with pytest.raises(RuntimeError, match="once_differentiable"):
+        dx.sum().backward()
+
+
+@requires_ascend
+def test_projection_uses_input_device():
+    if torch.npu.device_count() < 2:
+        pytest.skip("requires two NPUs")
+    from rl_engine import _C_npu
+
+    current = torch.npu.current_device()
+    other = (current + 1) % torch.npu.device_count()
+    with torch.npu.device(other):
+        x, w, _ = _make_inputs((3,), vocab=129, hidden=17)
+        expected = _C_npu.lm_head_ascend(x, w, None, True)
+    actual = _C_npu.lm_head_ascend(x, w, None, True)
+    assert torch.npu.current_device() == current
+    assert actual.device == x.device
+    assert torch.equal(expected.cpu().view(torch.uint8), actual.cpu().view(torch.uint8))

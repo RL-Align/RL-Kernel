@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib
 import os
+from collections import deque
 from enum import Enum, EnumMeta
 from typing import Any, Dict, Optional, Set, Type
 
@@ -30,7 +31,14 @@ from rl_engine.contracts.operators.logprob import (
     LogprobRole,
     MaskMode,
 )
+from rl_engine.ops.sampling.policy import (
+    TIE_BREAKING_RULE,
+    TRANSFORM_RULES,
+    SamplingBackendCapability,
+    SamplingDispatchResult,
+)
 from rl_engine.platforms.device import device_ctx
+from rl_engine.runtime.policy import strict_contract_enabled
 from rl_engine.runtime.semantic_registry import (
     OperatorBackendDescriptor,
     OperatorFallbackPolicy,
@@ -106,12 +114,15 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
     PYTORCH_RATIO_KL = "rl_engine.kernels.ops.pytorch.loss.ratio_kl.NativeRatioKLOp"
 
     # Variable-length packing (pack-and-pad), [B,S,...] -> [Total_Active,...]
+    TRAINING_PACK = "rl_engine.ops.packing.training.TrainingPack"
+    ASCEND_TRAINING_PACK = "rl_engine.backends.ascend.packing.training.AscendTrainingPack"
     PYTORCH_PACK = "rl_engine.kernels.ops.pytorch.packing.pack.NativePackOp"
     # Batch-invariant deterministic GEMM (WS1 #146)
     CUDA_DET_GEMM = "rl_engine.kernels.ops.cuda.matmul.det_gemm.DetGemmOp"
     MUSA_DET_GEMM = "rl_engine.backends.musa.gemm.det_gemm.MusaDetGemmOp"
     TRITON_DET_GEMM = "rl_engine.kernels.ops.triton.matmul.det_gemm.TritonDetGemmOp"
     ASCEND_DET_GEMM = "rl_engine.kernels.ops.ascend.matmul.det_gemm.DetGemmAscendOp"
+    ASCEND_DET_GEMM_FP32_ACCUM = "rl_engine.backends.ascend.gemm.det_gemm.DetGemmAscendFP32AccumOp"
     # NON-deterministic reference (torch.matmul); reference/benchmark ONLY,
     # intentionally excluded from det_gemm dispatch (cuBLAS breaks invariance).
     PYTORCH_GEMM = "rl_engine.kernels.ops.pytorch.matmul.det_gemm.NativeGemmOp"
@@ -206,6 +217,13 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
     PYTORCH_NATIVE_EMBEDDING = "rl_engine.kernels.ops.pytorch.linear.embedding.NativeEmbeddingOp"
     CUDA_SM90_LM_HEAD = "rl_engine.kernels.ops.cuda.linear.lm_head.SM90LMHeadOp"
     CUDA_SM90_EMBEDDING = "rl_engine.kernels.ops.cuda.linear.embedding.SM90EmbeddingOp"
+    # Deterministic sampling backends (Issue #563 Task 49)
+    ASCEND_DETERMINISTIC_SAMPLING = (
+        "rl_engine.backends.ascend.sampling.deterministic_sampling.DeterministicSamplingAscendOp"
+    )
+    PYTORCH_SAMPLING = (
+        "rl_engine.backends.cpu.sampling.deterministic_sampling.PyTorchDeterministicSamplingOp"
+    )
 
 
 def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
@@ -357,6 +375,99 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
             fallback_policy=OperatorFallbackPolicy.RUNTIME_MANAGED,
             version_or_build_fingerprint="runtime-native-ffn-unresolved-v1",
         ),
+        OperatorBackendDescriptor(
+            semantic_op="det_gemm",
+            backend_id="rlkernel.ascend.det_gemm.bf16_tree.v1",
+            supported_targets=frozenset({"rollout", "training"}),
+            supported_devices=frozenset({"npu"}),
+            supported_dtypes=frozenset({"bfloat16"}),
+            supported_topologies={"*": "*"},
+            determinism_or_alignment_properties={
+                "algorithm": "ascending_32_leaf_midsplit_tree",
+                "accumulation_dtype": "float32_leaf_bf16_node",
+                "k_chunk_size": 32,
+                "max_reduction_len": 33554432,
+                "supports_bias": True,
+                "supports_empty_inputs": True,
+                "supports_backward": True,
+                "tp_half_k_bitwise": True,
+                "batch_invariant": True,
+                "deterministic": True,
+                "split_k": False,
+                "strict_observable": True,
+            },
+            lifecycle=OperatorLifecycle.ENGINE_CONSTRUCTION,
+            implementation_class_or_factory=(
+                "rl_engine.backends.ascend.gemm.det_gemm.DetGemmAscendOp"
+            ),
+            fallback_policy=OperatorFallbackPolicy.ERROR,
+            version_or_build_fingerprint="DetGemmAscendOp-bf16-tree-v1",
+        ),
+        OperatorBackendDescriptor(
+            semantic_op="det_gemm",
+            backend_id="rlkernel.ascend.det_gemm.fp32_accum.v1",
+            supported_targets=frozenset({"rollout", "training"}),
+            supported_devices=frozenset({"npu"}),
+            supported_dtypes=frozenset({"bfloat16", "float16", "float32"}),
+            supported_topologies={"*": "*"},
+            determinism_or_alignment_properties={
+                "algorithm": "ascending_cube_k64_fp32_or_vec_k32_fp32",
+                "accumulation_dtype": "float32",
+                "k_chunk_size": 64,
+                "supports_bias": True,
+                "supports_empty_inputs": True,
+                "supports_backward": True,
+                "batch_invariant": True,
+                "deterministic": True,
+                "split_k": False,
+                "strict_observable": True,
+            },
+            lifecycle=OperatorLifecycle.ENGINE_CONSTRUCTION,
+            implementation_class_or_factory=(
+                "rl_engine.backends.ascend.gemm.det_gemm.DetGemmAscendFP32AccumOp"
+            ),
+            fallback_policy=OperatorFallbackPolicy.ERROR,
+            version_or_build_fingerprint="DetGemmAscendFP32AccumOp-fp32-accum-v1",
+        ),
+        *[
+            OperatorBackendDescriptor(
+                semantic_op="sampling",
+                backend_id=backend_id,
+                supported_targets=frozenset({"rollout", "training"}),
+                supported_devices=devices,
+                supported_dtypes=frozenset({"float32", "bfloat16", "float16"}),
+                supported_topologies={"*": "*"},
+                determinism_or_alignment_properties={
+                    "algorithm": "fp32_stable_sort_inverse_cdf",
+                    "implementation_kind": "reference",
+                    "tie_breaking_rule": TIE_BREAKING_RULE,
+                    "transform_rules": TRANSFORM_RULES,
+                    "batch_invariant": True,
+                    "deterministic": True,
+                    "strict_observable": True,
+                },
+                lifecycle=OperatorLifecycle.ENGINE_CONSTRUCTION,
+                implementation_class_or_factory=factory_path,
+                fallback_policy=OperatorFallbackPolicy.ERROR,
+                version_or_build_fingerprint=fingerprint,
+            )
+            for backend_id, devices, factory_path, fingerprint in (
+                (
+                    "ascend.sampling.deterministic.v1",
+                    frozenset({"npu"}),
+                    "rl_engine.backends.ascend.sampling.deterministic_sampling."
+                    "DeterministicSamplingAscendOp",
+                    "DeterministicSamplingAscendOp-v1",
+                ),
+                (
+                    "pytorch.sampling.deterministic.v1",
+                    frozenset({"cpu", "cuda", "rocm", "musa", "npu"}),
+                    "rl_engine.backends.cpu.sampling.deterministic_sampling."
+                    "PyTorchDeterministicSamplingOp",
+                    "PyTorchDeterministicSamplingOp-v1",
+                ),
+            )
+        ],
     )
 
 
@@ -445,6 +556,8 @@ class KernelRegistry:
     Central dispatcher for high-performance kernels.
     Handles dynamic routing between CUDA, ROCm, and MUSA backends at runtime.
     """
+
+    SAMPLING_DISPATCH_HISTORY_MAXLEN: int = 1024
 
     def __init__(self):
         self._instance_cache: Dict[str, Any] = {}
@@ -620,6 +733,7 @@ class KernelRegistry:
                     OpBackend.TRITON_ROPE,
                     OpBackend.PYTORCH_NATIVE_ROPE,
                 ],
+                "sampling": [OpBackend.PYTORCH_SAMPLING],
             },
             "rocm": {
                 "logp": [
@@ -664,6 +778,7 @@ class KernelRegistry:
                     OpBackend.TRITON_FINAL_LOGIT_SOFTCAP,
                     OpBackend.PYTORCH_NATIVE_FINAL_LOGIT_SOFTCAP,
                 ],
+                "sampling": [OpBackend.PYTORCH_SAMPLING],
             },
             "musa": {
                 "logp": [
@@ -713,6 +828,7 @@ class KernelRegistry:
                 "silu": [OpBackend.TRITON_SILU, OpBackend.PYTORCH_NATIVE_SILU],
                 "swiglu": [OpBackend.TRITON_SWIGLU, OpBackend.PYTORCH_NATIVE_SWIGLU],
                 "final_logit_softcap": [OpBackend.PYTORCH_NATIVE_FINAL_LOGIT_SOFTCAP],
+                "sampling": [OpBackend.PYTORCH_SAMPLING],
             },
             "cpu": {
                 "logp": [OpBackend.PYTORCH_NATIVE],
@@ -730,6 +846,7 @@ class KernelRegistry:
                 "rope": [OpBackend.PYTORCH_NATIVE_ROPE],
                 "linear_logp": [OpBackend.PYTORCH_LINEAR_LOGP],
                 "ratio_kl": [OpBackend.PYTORCH_RATIO_KL],
+                "training_pack": [OpBackend.TRAINING_PACK],
                 "pack": [OpBackend.PYTORCH_PACK],
                 "batch_invariant_logp": [OpBackend.PYTORCH_BATCH_INVARIANT_LOGP],
                 "matmul": [OpBackend.PYTORCH_NATIVE_MATMUL],
@@ -739,6 +856,7 @@ class KernelRegistry:
                 "silu": [OpBackend.PYTORCH_NATIVE_SILU],
                 "swiglu": [OpBackend.PYTORCH_NATIVE_SWIGLU],
                 "final_logit_softcap": [OpBackend.PYTORCH_NATIVE_FINAL_LOGIT_SOFTCAP],
+                "sampling": [OpBackend.PYTORCH_SAMPLING],
             },
             # Ascend NPU: op types without an entry fall back to their CPU
             # candidates (see the runtime override below), so only
@@ -763,6 +881,7 @@ class KernelRegistry:
             OpBackend.ASCEND_BATCH_INVARIANT_LOGP,
             OpBackend.PYTORCH_BATCH_INVARIANT_LOGP,
         ]
+        self._priority_map["npu"]["training_pack"] = [OpBackend.ASCEND_TRAINING_PACK]
         self._priority_map["npu"]["rope"] = [
             OpBackend.ASCEND_ROPE,
             OpBackend.PYTORCH_NATIVE_ROPE,
@@ -802,9 +921,41 @@ class KernelRegistry:
         self._priority_map["npu"]["det_gemm"] = [
             OpBackend.ASCEND_DET_GEMM,
         ]
+        self._priority_map["npu"]["det_gemm_fp32_accum"] = [
+            OpBackend.ASCEND_DET_GEMM_FP32_ACCUM,
+        ]
+        self._priority_map["npu"]["sampling"] = [
+            OpBackend.ASCEND_DETERMINISTIC_SAMPLING,
+            OpBackend.PYTORCH_SAMPLING,
+        ]
         logger.info(f"KernelRegistry initialized for {device_ctx.device_type}")
         self._adjust_priority_for_hardware()
         self._adjust_priority_from_env()
+
+        # Sampling dispatch candidates, capabilities, and provenance history (#563 Task 49).
+        self._sampling_candidates: Dict[str, list[OpBackend]] = {
+            platform: list(ops.get("sampling", []))
+            for platform, ops in self._priority_map.items()
+        }
+        base_sampling_caps = {
+            OpBackend.ASCEND_DETERMINISTIC_SAMPLING: SamplingBackendCapability(
+                backend_id="ascend.sampling.deterministic.v1",
+                platforms=frozenset({"npu"}),
+                implementation_kind="reference",
+            ),
+            OpBackend.PYTORCH_SAMPLING: SamplingBackendCapability(
+                backend_id="pytorch.sampling.deterministic.v1",
+                platforms=frozenset({"cpu", "cuda", "rocm", "musa", "npu"}),
+                implementation_kind="reference",
+            ),
+        }
+        self._sampling_capabilities: Dict[str, Dict[OpBackend, SamplingBackendCapability]] = {
+            platform: {b: base_sampling_caps[b] for b in cands if b in base_sampling_caps}
+            for platform, cands in self._sampling_candidates.items()
+        }
+        self._sampling_dispatch_history: deque[dict[str, Any]] = deque(
+            maxlen=self.SAMPLING_DISPATCH_HISTORY_MAXLEN
+        )
 
         # WS2 dispatch owns its candidate list, seeded from the legacy
         # batch_invariant_logp priority but decoupled afterwards: neither
@@ -999,11 +1150,9 @@ class KernelRegistry:
     def _adjust_priority_for_hardware(self):
         """Adjust CUDA priorities for hardware-gated kernels."""
 
-        if device_ctx.device_type != "cuda":
+        if device_ctx.device_type != "cuda" or not torch.cuda.is_available():
             return
         try:
-            import torch
-
             from rl_engine.backends.extension import _C, _EXT_AVAILABLE
 
             cc_major, cc_minor = torch.cuda.get_device_capability()
@@ -1067,6 +1216,14 @@ class KernelRegistry:
     def _platform_for_device(self, device: torch.device | str | None) -> str:
         if device is None:
             return self._platform()
+        if isinstance(device, str):
+            prefix = device.strip().lower().split(":", 1)[0]
+            if prefix == "npu":
+                return "npu"
+            if prefix == "rocm":
+                return "rocm"
+            if prefix == "musa":
+                return "musa"
         resolved = torch.device(device)
         if resolved.type == "cuda":
             return "rocm" if torch.version.hip is not None else "cuda"
@@ -1075,6 +1232,168 @@ class KernelRegistry:
         if resolved.type in self._priority_map:
             return resolved.type
         return "cpu"
+
+    def register_sampling_backend(
+        self,
+        backend: OpBackend,
+        capability: SamplingBackendCapability,
+        *,
+        platform: Optional[str] = None,
+        prepend: bool = False,
+    ) -> None:
+        """Register (or replace) a sampling backend candidate and its capability."""
+        if not isinstance(backend, OpBackend):
+            raise TypeError("backend must be an OpBackend")
+        if not isinstance(capability, SamplingBackendCapability):
+            raise TypeError("capability must be a SamplingBackendCapability")
+        resolved_platform = platform.strip().lower() if platform is not None else self._platform()
+        if resolved_platform not in self._priority_map:
+            raise ValueError(
+                f"unsupported platform {resolved_platform!r}; expected one of "
+                f"{sorted(self._priority_map)}"
+            )
+        candidates = self._sampling_candidates.setdefault(resolved_platform, [])
+        self._sampling_capabilities.setdefault(resolved_platform, {})[backend] = capability
+        if backend not in candidates:
+            if prepend:
+                candidates.insert(0, backend)
+            else:
+                candidates.append(backend)
+
+    def get_sampling_op(
+        self,
+        *,
+        device: torch.device | str | None = None,
+        platform: Optional[str] = None,
+        requested_backend: str = "auto",
+        deterministic: bool = True,
+        strict: Optional[bool] = None,
+    ) -> SamplingDispatchResult:
+        """Resolve a sampling backend with traceable provenance and strict-mode fail-closed."""
+        if not isinstance(requested_backend, str) or not requested_backend.strip():
+            raise ValueError("requested_backend must be a non-empty string")
+        if not isinstance(deterministic, bool):
+            raise TypeError(
+                f"deterministic must be a bool, got {type(deterministic).__name__}"
+            )
+        if strict is not None and not isinstance(strict, bool):
+            raise TypeError(f"strict must be a bool or None, got {type(strict).__name__}")
+
+        requested_backend = requested_backend.strip()
+        if platform is not None:
+            if not isinstance(platform, str) or not platform.strip():
+                raise ValueError("platform must be a non-empty string")
+            resolved_platform = platform.strip().lower()
+            if resolved_platform not in self._priority_map:
+                raise ValueError(f"unsupported platform {resolved_platform!r}")
+            if device is not None and self._platform_for_device(device) != resolved_platform:
+                raise ValueError(
+                    f"device platform conflicts with explicit platform {resolved_platform!r}"
+                )
+        else:
+            resolved_platform = self._platform_for_device(device)
+
+        effective_strict = strict_contract_enabled() if strict is None else strict
+        candidates = self._sampling_candidates.get(resolved_platform, [])
+        platform_caps = self._sampling_capabilities.get(resolved_platform, {})
+        rejected: list[str] = []
+        capability_rejections = 0
+
+        for backend in candidates:
+            capability = platform_caps.get(backend)
+            if capability is None:
+                rejected.append(f"{backend.name}: no SamplingBackendCapability declared")
+                capability_rejections += 1
+                continue
+            policy_mismatch = self._sampling_policy_mismatch(requested_backend, capability)
+            if policy_mismatch is not None:
+                rejected.append(f"{backend.name}: {policy_mismatch}")
+                continue
+            incompat = []
+            if resolved_platform not in capability.platforms:
+                incompat.append(f"platform={resolved_platform} is unsupported")
+            if deterministic and not capability.deterministic:
+                incompat.append("deterministic=True is unsupported")
+            if incompat:
+                rejected.append(f"{backend.name}: " + "; ".join(incompat))
+                capability_rejections += 1
+                continue
+            if capability_rejections > 0 and effective_strict:
+                raise RuntimeError(
+                    f"Strict sampling dispatch forbids silent fallback on {resolved_platform}: "
+                    + " | ".join(rejected)
+                )
+            op = self._get_or_create_backend(backend)
+            if op is None:
+                rejected.append(f"{backend.name}: backend could not be loaded or instantiated")
+                capability_rejections += 1
+                if effective_strict:
+                    raise RuntimeError(
+                        f"Strict sampling dispatch failed closed on {resolved_platform}: "
+                        + " | ".join(rejected)
+                    )
+                continue
+
+            provenance = {
+                "requested_backend": requested_backend,
+                "actual_backend": capability.backend_id,
+                "backend_enum": backend.name,
+                "platform": resolved_platform,
+                "strict": effective_strict,
+                "fallback": capability_rejections > 0,
+                "prior_rejections": list(rejected),
+                "deterministic": capability.deterministic,
+                "tie_breaking_rule": capability.tie_breaking_rule,
+                "transform_rules": list(capability.transform_rules),
+                "capability": capability.to_dict(),
+            }
+            self._sampling_dispatch_history.append(dict(provenance))
+            return SamplingDispatchResult(op=op, capability=capability, provenance=provenance)
+
+        details = " | ".join(rejected) if rejected else "no candidates registered"
+        raise RuntimeError(
+            f"No sampling backend supports {resolved_platform} "
+            f"(requested_backend={requested_backend!r}, deterministic={deterministic}, "
+            f"strict={effective_strict}). Rejections: {details}"
+        )
+
+    @staticmethod
+    def _sampling_policy_mismatch(
+        requested_backend: str,
+        capability: SamplingBackendCapability,
+    ) -> Optional[str]:
+        policy = requested_backend.lower()
+        if policy == "auto":
+            return None
+        if policy in IMPLEMENTATION_KINDS:
+            if capability.implementation_kind == policy:
+                return None
+            return (
+                f"implementation_kind={capability.implementation_kind} does not satisfy "
+                f"requested_backend={policy}"
+            )
+        if capability.backend_id == requested_backend:
+            return None
+        return (
+            f"backend_id={capability.backend_id} does not match "
+            f"requested_backend={requested_backend}"
+        )
+
+    @property
+    def sampling_dispatch_history(self) -> tuple[dict[str, Any], ...]:
+        """Return recorded sampling dispatch provenance entries."""
+        return tuple(dict(entry) for entry in self._sampling_dispatch_history)
+
+    def last_sampling_provenance(
+        self,
+        platform: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Return the most recent recorded sampling dispatch provenance."""
+        normalized = platform.strip().lower() if platform is not None else None
+        for entry in reversed(self._sampling_dispatch_history):
+            if normalized is None or entry.get("platform") == normalized:
+                return dict(entry)
+        return None
 
     def register_logprob_backend(
         self,

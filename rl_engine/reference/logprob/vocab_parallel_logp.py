@@ -47,6 +47,7 @@ from rl_engine.contracts.operators.logprob import (
     LogprobContractError,
     LogprobDType,
 )
+from rl_engine.distributed.algorithms.vocab_workspace import VocabWorkspace
 
 BACKEND_ID = "pytorch-vocab-parallel-logp-ws2"
 DEFAULT_NUM_VOCAB_TILES = 64
@@ -167,6 +168,9 @@ def _preflight_cross_rank_agreement(
     tp_group: Any,
     num_vocab_tiles: int,
     deterministic: bool,
+    workspace_stride: int | None = None,
+    with_entropy: bool = False,
+    target_error: str | None = None,
 ) -> None:
     """All-gather the numerical mode and abort before mismatched collectives."""
 
@@ -176,11 +180,18 @@ def _preflight_cross_rank_agreement(
         BACKEND_ID,
         int(num_vocab_tiles) if deterministic else None,
         bool(deterministic),
+        workspace_stride,
+        with_entropy,
+        target_error,
     )
     world = dist.get_world_size(group=tp_group)
     gathered: list[Any] = [None] * world
     dist.all_gather_object(gathered, payload, group=tp_group)
     mismatched = [(rank, other) for rank, other in enumerate(gathered) if other != payload]
+    if target_error is not None:
+        raise LogprobContractError(target_error)
+    if workspace_stride == -1:
+        raise LogprobContractError("invalid workspace owner, device or lifecycle")
     if mismatched:
         rank, other = mismatched[0]
         raise LogprobContractError(
@@ -266,6 +277,7 @@ def _gather_tile_stats(
     contract: LogprobContract,
     tp_group: Any,
     tile_counts: int | list[int],
+    workspace: VocabWorkspace | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Assemble partials in global shard and tile order."""
 
@@ -277,6 +289,8 @@ def _gather_tile_stats(
         return local_m.contiguous(), local_s.contiguous()
 
     dist = _require_distributed_initialized()
+    if workspace is not None:
+        return workspace.gather_tiles(local_m, local_s, tile_counts)
     n = local_m.shape[0]
     max_tiles = max(tile_counts)
     packed = local_m.new_zeros((n, max_tiles, 2))
@@ -376,6 +390,7 @@ class _VocabParallelLogprobFunction(torch.autograd.Function):
         with_entropy,
         with_entropy_grad,
         use_native_tile_stats,
+        workspace,
     ):
         z_masked = local_logits.float()
         sharding = contract.sharding
@@ -409,7 +424,9 @@ class _VocabParallelLogprobFunction(torch.autograd.Function):
         else:
             local_m, local_s = _local_tile_stats(z_masked, tile)
             tile_counts = [(end - start) // tile for start, end in sharding.vocab_shard_bounds]
-        m_all, s_all = _gather_tile_stats(local_m, local_s, contract, tp_group, tile_counts)
+        m_all, s_all = _gather_tile_stats(
+            local_m, local_s, contract, tp_group, tile_counts, workspace
+        )
         target_logit = _gather_target_logit(z_masked, safe_target, contract, tp_group)
         lse = _merge_tile_partials(m_all, s_all)
 
@@ -448,7 +465,7 @@ class _VocabParallelLogprobFunction(torch.autograd.Function):
         if not ctx.needs_input_grad[0] or (
             grad_logp is None and grad_lse is None and grad_entropy is None
         ):
-            return None, None, None, None, None, None, None, None, None
+            return (None,) * 10
 
         z_masked, lse, safe_target, active_mask, padding_cols, entropy = ctx.saved_tensors
         n, local_vocab = z_masked.shape
@@ -479,7 +496,7 @@ class _VocabParallelLogprobFunction(torch.autograd.Function):
             grad = grad + grad_entropy.unsqueeze(1) * p * entropy_input
         if bool(padding_cols.any()):
             grad = grad.masked_fill(padding_cols.unsqueeze(0), 0.0)
-        return grad.to(ctx.input_dtype), None, None, None, None, None, None, None, None
+        return (grad.to(ctx.input_dtype),) + (None,) * 9
 
 
 class VocabParallelLogprobKernels(Protocol):
@@ -631,8 +648,10 @@ class VocabParallelLogprobOp:
     # _native_rocm_tile_stats signature: backend-specific tile statistics.
     use_native_tile_stats: bool | Callable[..., tuple[torch.Tensor, torch.Tensor]] = False
 
-    def __init__(self) -> None:
-        pass
+    workspace: VocabWorkspace | None = None
+
+    def __init__(self, *, workspace: VocabWorkspace | None = None) -> None:
+        self.workspace = workspace
 
     def __call__(
         self,
@@ -746,9 +765,31 @@ class VocabParallelLogprobOp:
             contract.mask.active_mask, dtype=torch.bool, device=local_logits.device
         )
         if validate:
-            _validate_active_targets(target_1d, active_mask, contract.sharding.real_vocab_size)
+            target_error = None
+            try:
+                _validate_active_targets(target_1d, active_mask, contract.sharding.real_vocab_size)
+            except LogprobContractError as exc:
+                if contract.sharding.tp_world_size == 1:
+                    raise
+                # A peer must not start the first gather after a local validation failure.
+                target_error = str(exc)
             if contract.sharding.tp_world_size > 1:
-                _preflight_cross_rank_agreement(contract, tp_group, num_vocab_tiles, deterministic)
+                stride = (
+                    self.workspace.signature(tp_group, local_logits.device)
+                    if self.workspace is not None
+                    else None
+                )
+                _preflight_cross_rank_agreement(
+                    contract,
+                    tp_group,
+                    num_vocab_tiles,
+                    deterministic,
+                    stride,
+                    with_entropy,
+                    target_error,
+                )
+        elif self.workspace is not None:
+            raise LogprobContractError("TP workspace requires validated calls")
 
         selected_logp, lse, entropy = _VocabParallelLogprobFunction.apply(
             local_logits,
@@ -760,6 +801,7 @@ class VocabParallelLogprobOp:
             with_entropy,
             with_entropy_grad,
             use_native_tile_stats if deterministic else False,
+            self.workspace,
         )
 
         if validate and bool((~torch.isfinite(lse) & active_mask).any().item()):

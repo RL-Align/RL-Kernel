@@ -10,6 +10,7 @@ import os
 import pathlib
 import re
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from types import MethodType
 from typing import Any
@@ -564,12 +565,19 @@ def plan_from_environment() -> IntegrationPlan:
     return integration_plan_from_environment()
 
 
+def _is_ascend() -> bool:
+    return hasattr(torch, "npu") and torch.npu.is_available()
+
+
 def configure_vllm_environment(plan: IntegrationPlan, *, readback_dir: str | None = None) -> None:
     """Export the plan inherited by Vime's vLLM server subprocess."""
 
     os.environ["RL_KERNEL_VLLM_INTEGRATION"] = "1"
     configure_integration_environment(plan, readback_dir=readback_dir)
-    if plan.implementation_for("attention", "rollout") is Implementation.RL_KERNEL:
+    if (
+        not _is_ascend()
+        and plan.implementation_for("attention", "rollout") is Implementation.RL_KERNEL
+    ):
         os.environ["VLLM_ATTENTION_BACKEND"] = (
             "ROCM_AITER_FA" if torch.version.hip is not None else "FLASH_ATTN"
         )
@@ -1890,6 +1898,14 @@ def _register_attention_backend(integration: VllmIntegration) -> None:
     integration.record_installed_hook("attention", f"{__name__}.RlKernelAttentionBackend")
 
 
+def _ascend_rollout_installers() -> dict[str, Callable[[VllmIntegration], None]]:
+    from rl_engine.integrations.engines.rollout.vllm.ascend_attention import (
+        install_ascend_attention,
+    )
+
+    return {"attention": install_ascend_attention}
+
+
 def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
     """Install vLLM paged Attention, Qwen dense FFN and sampler Logp routes."""
 
@@ -1901,6 +1917,19 @@ def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
             raise RuntimeError("vLLM integration is already installed with another plan")
         return existing
     integration = VllmIntegration(plan, rl_kernel_operators={})
+    if _is_ascend():
+        installers = _ascend_rollout_installers()
+        selected = [
+            case.module for case in plan.cases.values() if case.rollout is Implementation.RL_KERNEL
+        ]
+        missing = [module for module in selected if module not in installers]
+        if missing:
+            raise ValueError(f"Missing RL-Kernel Ascend rollout routes: {', '.join(missing)}")
+        for module in selected:
+            installers[module](integration)
+        set_active_integration("vllm", integration)
+        return integration
+
     set_active_integration("vllm", integration)
     # vLLM imports this legacy rotary path even when every operator is routed
     # to production. FA4-only installations need the bundled compatibility
@@ -1959,8 +1988,18 @@ def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
 
 
 def register_vllm_plugin() -> None:
-    """vLLM general-plugin entry point; inactive unless Vime exported a plan."""
+    """vLLM general-plugin entry point; inactive unless Vime exported a plan or
+    ``RL_KERNEL_DSV4_ROLLOUT=1`` / ``RL_KERNEL_DSV41_ROLLOUT=1`` asks for the DeepSeek-V4 /
+    V4.1 rollout model."""
 
+    if os.getenv("RL_KERNEL_DSV4_ROLLOUT", "").strip() in {"1", "true", "True"}:
+        from rl_engine.integrations.dsv4.vllm_model import register
+
+        register()
+    if os.getenv("RL_KERNEL_DSV41_ROLLOUT", "").strip() in {"1", "true", "True"}:
+        from rl_engine.integrations.dsv41.vllm_model import register as register_v41
+
+        register_v41()
     if os.getenv("RL_KERNEL_VLLM_INTEGRATION", "").strip() not in {"1", "true", "True"}:
         return
     install_vllm_integration(plan_from_environment())
