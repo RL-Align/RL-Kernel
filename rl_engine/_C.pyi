@@ -378,6 +378,19 @@ def swiglu_backward(
     gate: torch.Tensor,
     up: torch.Tensor,
 ) -> list[torch.Tensor]: ...
+def affine_layernorm_forward(
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, eps: float
+) -> list[torch.Tensor]: ...
+def affine_layernorm_backward(
+    dy: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, stats: torch.Tensor, need_params: bool
+) -> list[torch.Tensor]: ...
+def affine_layernorm_reduce(rows: torch.Tensor, blocked: bool) -> torch.Tensor: ...
+def affine_layernorm_direct(
+    xs: list[torch.Tensor],
+    dys: list[torch.Tensor],
+    stats: list[torch.Tensor],
+    order: torch.Tensor | None,
+) -> torch.Tensor: ...
 def rmsnorm_forward(
     x: torch.Tensor,
     weight: torch.Tensor,
