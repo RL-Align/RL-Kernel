@@ -16,7 +16,8 @@ Ported from [I] origin/test-Inkling ae646522b
   loads the package if it exists (its passthrough mode serves the native class) and otherwise runs
   native SGLang, recorded by the launcher.
 
-This file runs at every interpreter start; it imports nothing heavy (no torch, no rl_engine).
+This file runs at every interpreter start; it imports nothing heavy (no torch, no rl_engine). A
+bootstrap error ends the process (exit 78): site.py would otherwise swallow it and run unpatched.
 """
 
 import importlib
@@ -137,7 +138,18 @@ def requested(env=os.environ) -> bool:
     return value == "1"
 
 
+def _fatal(exc: BaseException) -> None:
+    # site.py catches an Exception from sitecustomize, prints one line and lets the interpreter run
+    # on unpatched (a silent native fallback): end the process instead.
+    sys.stderr.write(f"RLK Muse bootstrap: FATAL {type(exc).__name__}: {exc}\n")
+    sys.stderr.flush()
+    os._exit(78)
+
+
 _run_shadowed_sitecustomize()
-if requested():
-    select_sglang_package()
-    install()
+try:
+    if requested():
+        select_sglang_package()
+        install()
+except BaseException as exc:  # noqa: BLE001 - fail closed at interpreter start
+    _fatal(exc)

@@ -30,15 +30,17 @@ from rl_engine.integrations.orchestrators.miles import pins
 logger = logging.getLogger(__name__)
 
 GATE_PATH = "rl_engine.integrations.orchestrators.miles.gate.exact_gate"
-# HF targets the strict LoRA serves (plan item 4: fully qualified, the attention output gate excluded)
+# HF targets the strict LoRA serves (plan item 4: fully qualified, the attention output gate
+# excluded). Miles matches a dotted target against the WHOLE HF module name with fnmatch
+# (miles/utils/lora/utils.py:12-13), so each one is a "*."-anchored suffix.
 ALLOWED_TARGETS = (
-    "self_attn.q_proj",
-    "self_attn.k_proj",
-    "self_attn.v_proj",
-    "self_attn.o_proj",
-    "mlp.gate_proj",
-    "mlp.up_proj",
-    "mlp.down_proj",
+    "*.self_attn.q_proj",
+    "*.self_attn.k_proj",
+    "*.self_attn.v_proj",
+    "*.self_attn.o_proj",
+    "*.mlp.gate_proj",
+    "*.mlp.up_proj",
+    "*.mlp.down_proj",
 )
 _FORBIDDEN_TARGET_PARTS = ("lm_head", "embed", "output_gate")
 
