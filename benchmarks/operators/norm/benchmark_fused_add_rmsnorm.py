@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""Compare eager PyTorch and Triton fused add RMSNorm on the same GPU."""
+"""Compare the eager Nemotron formula, ordered PyTorch and Triton on one GPU."""
 
 import argparse
 import json
@@ -21,6 +21,15 @@ from rl_engine.reference.norm.fused_add_rmsnorm import NativeFusedAddRMSNormOp  
 _DTYPES = {"fp16": torch.float16, "bf16": torch.bfloat16, "fp32": torch.float32}
 _MODES = ("forward", "backward", "forward_backward")
 _DEFAULT_SHAPES = [(1, 2688), (32, 2688), (8192, 2688), (16384, 2688), (65536, 2688)]
+
+
+def _original_nemotron(x, residual, weight, *, eps=1e-5):
+    """Eager timing baseline with the model's mean and automatic differentiation."""
+    updated = x + residual
+    values = updated.to(torch.float32)
+    mean_square = values.square().mean(dim=-1, keepdim=True)
+    normalized = values * torch.rsqrt(mean_square + eps)
+    return (normalized * weight.to(torch.float32)).to(updated.dtype), updated
 
 
 def _positive_int(value):
@@ -68,7 +77,7 @@ def _case_plan(args):
         "shapes": [list(shape) for shape in args.shapes],
         "modes": args.modes,
         "case_count": case_count,
-        # One record contains both providers' measurements and their ratio.
+        # One record contains all three timings for a given shape, dtype and mode.
         "measurement_count": case_count * len(args.modes),
     }
 
@@ -103,7 +112,7 @@ def _make_workload(op, inputs, upstream, mode):
 
 
 def _check_accuracy(native, candidate, inputs, upstream):
-    """Check both outputs, all three gradients and training/inference parity before timing."""
+    """Compare both outputs and all three gradients with ordered PyTorch before timing."""
 
     def evaluate(op):
         leaves = tuple(value.detach().requires_grad_(True) for value in inputs)
@@ -130,30 +139,29 @@ def _check_accuracy(native, candidate, inputs, upstream):
         ("grad_residual", residual.shape, residual.dtype),
         ("grad_weight", weight.shape, weight.dtype),
     )
-    n_rows = x.numel() // x.shape[-1]
     errors = {}
     for label, shape, dtype in checks:
         result = actual[label]
         reference = expected[label]
-        assert result.shape == shape and result.dtype == dtype
-        rtol = {torch.float16: 3e-3, torch.bfloat16: 2e-2, torch.float32: 2e-5}[dtype]
-        atol = 2e-5 * math.sqrt(n_rows) if label == "grad_weight" else rtol
-        if label == "updated_residual":
-            rtol = atol = 0.0
-        torch.testing.assert_close(result, reference, rtol=rtol, atol=atol)
-        errors[label] = {
-            "max_abs_error": (result.float() - reference.float()).abs().max().item(),
-            "atol": atol,
-            "rtol": rtol,
-        }
+        if any(t.shape != shape or t.dtype != dtype for t in (result, reference)):
+            raise AssertionError(f"{label}: expected shape {shape} and dtype {dtype}")
+        max_error = (result.float() - reference.float()).abs().max().item()
+        if not math.isfinite(max_error) or not torch.equal(
+            result.contiguous().view(torch.uint8), reference.contiguous().view(torch.uint8)
+        ):
+            raise AssertionError(f"{label}: ordered PyTorch and Triton differ (max {max_error})")
+        errors[label] = {"max_abs_error": max_error, "bitwise": True}
     for context in (torch.no_grad(), torch.inference_mode()):
         with context:
             inference_y, inference_residual = candidate(*inputs)
         for label, inferred in (("y", inference_y), ("updated_residual", inference_residual)):
             training = actual[label]
-            assert training.shape == inferred.shape and training.dtype == inferred.dtype
-            if not torch.equal(training.view(torch.uint8), inferred.view(torch.uint8)):
-                raise AssertionError("Training/inference mismatch")
+            if (
+                training.shape != inferred.shape
+                or training.dtype != inferred.dtype
+                or not torch.equal(training.view(torch.uint8), inferred.view(torch.uint8))
+            ):
+                raise AssertionError(f"{label}: training/inference mismatch")
     return errors
 
 
@@ -182,7 +190,8 @@ def _report(payload):
         f"Warmup: {config['warmup']}; measured repetitions: {config['repeat']}; "
         f"seed: {config['seed']}.",
         "",
-        "Eager NativeFusedAddRMSNormOp vs TritonFusedAddRMSNormOp. "
+        "Original uses the eager Nemotron formula with mean and autograd. "
+        "Native uses the same ordered reductions and explicit backward as Triton. "
         "Activations, residuals, outputs and upstream gradients use the listed dtype. "
         "The weight is FP32 and eps=1e-5. No torch.compile or CUDA Graph timing.",
         "",
@@ -195,25 +204,25 @@ def _report(payload):
         "",
         "Forward uses no_grad. Backward reuses a prebuilt graph; forward+backward builds "
         "a fresh graph per call. Extra peak allocation excludes inputs and prebuilt graphs. "
-        "Speedup = eager PyTorch / Triton; values below 1 mean Triton was slower.",
+        "Speedup = Original / Triton. Values below 1 mean Triton was slower.",
         "",
-        "Every reported case passed output and random-upstream gradient checks before timing, "
-        "plus byte equality of grad-enabled/no_grad/inference_mode outputs. FP32 weight "
-        "gradient tolerance is rtol=2e-5, atol=2e-5*sqrt(M). JSON records all error bounds "
-        "and measured errors. This is operator validation, not full-model or microbatch parity.",
+        "Before timing, Native and Triton must agree bitwise on both outputs and all three "
+        "gradients with random upstreams. Triton must also return identical bytes in "
+        "grad-enabled, no_grad and inference_mode calls. Original is a timing baseline only.",
         "",
-        "| Input | Shape | Mode | Native ms | Triton ms | "
-        "Speedup | Native extra MiB | Triton extra MiB |",
-        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |",
+        "| Input | Shape | Mode | Original ms | Native ms | Triton ms | "
+        "Speedup | Original extra MiB | Native extra MiB | Triton extra MiB |",
+        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for result in payload["results"]:
-        native, triton = result["native"], result["triton"]
+        original, native, triton = result["original"], result["native"], result["triton"]
         shape = "x".join(map(str, result["shape"]))
         lines.append(
             f"| {result['dtype']} | {shape} | {result['mode']} | "
-            f"{native['median_ms']:.6f} | {triton['median_ms']:.6f} | "
-            f"{result['speedup']:.2f}x | {native['peak_extra_mib']:.2f} | "
-            f"{triton['peak_extra_mib']:.2f} |"
+            f"{original['median_ms']:.6f} | {native['median_ms']:.6f} | "
+            f"{triton['median_ms']:.6f} | {result['speedup']:.2f}x | "
+            f"{original['peak_extra_mib']:.2f} | "
+            f"{native['peak_extra_mib']:.2f} | {triton['peak_extra_mib']:.2f} |"
         )
     return "\n".join(lines) + "\n"
 
@@ -233,6 +242,7 @@ def run_benchmark(args):
     from rl_engine.backends.shared.triton.norm.fused_add_rmsnorm import TritonFusedAddRMSNormOp
 
     native, candidate = NativeFusedAddRMSNormOp(), TritonFusedAddRMSNormOp()
+    providers = (("original", _original_nemotron), ("native", native), ("triton", candidate))
     with torch.cuda.device(device):
         device = torch.device("cuda", torch.cuda.current_device())
         profiler = PerformanceProfiler(device=device, warmup=args.warmup, repeat=args.repeat)
@@ -254,6 +264,7 @@ def run_benchmark(args):
                 **vars(args),
                 "shapes": [list(shape) for shape in args.shapes],
                 "output_dir": str(args.output_dir),
+                "speedup_baseline": "original",
             },
             "case_plan": _case_plan(args),
             "results": [],
@@ -271,11 +282,11 @@ def run_benchmark(args):
                 errors = _check_accuracy(native, candidate, inputs, upstream)
                 for mode in args.modes:
                     measured = {}
-                    for name, op in (("native", native), ("triton", candidate)):
+                    for name, op in providers:
                         fn = _make_workload(op, inputs, upstream, mode)
                         measured[name] = _measure(profiler, fn)
                         del fn
-                    speedup = measured["native"]["median_ms"] / measured["triton"]["median_ms"]
+                    speedup = measured["original"]["median_ms"] / measured["triton"]["median_ms"]
                     payload["results"].append(
                         {
                             "dtype": dtype_name,
@@ -290,7 +301,8 @@ def run_benchmark(args):
                     _save(payload, args.output_dir)
                     print(f"{dtype_name} {shape} {mode}: {speedup:.2f}x", flush=True)
                 del inputs, upstream, x, residual, weight
-        assert len(payload["results"]) == payload["case_plan"]["measurement_count"]
+        if len(payload["results"]) != payload["case_plan"]["measurement_count"]:
+            raise RuntimeError("Incomplete benchmark sweep")
         payload["complete"] = True
         _save(payload, args.output_dir)
         print(f"Reports saved to {args.output_dir}", flush=True)

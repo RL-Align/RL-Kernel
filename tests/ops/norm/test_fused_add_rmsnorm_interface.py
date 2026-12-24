@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from rl_engine.reference.norm.fused_add_rmsnorm import NativeFusedAddRMSNormOp
+from tests.helpers.tensor_checks import assert_bitwise
 
 # Each case specifies (x dtype, residual dtype, weight dtype).
 _DTYPES = [
@@ -125,6 +126,33 @@ def test_public_forward_backward_against_fp64(implementation, shape, dtypes, bra
         assert torch.equal(actual_gradients[0], upstream[1].to(inputs[0].dtype))
         assert torch.equal(actual_gradients[1], upstream[1].to(inputs[1].dtype))
         assert torch.equal(actual_gradients[2], torch.zeros_like(inputs[2]))
+
+
+@pytest.mark.parametrize("dtypes", _DTYPES)
+@pytest.mark.parametrize("branch", ["both", "y_only", "residual_only"])
+def test_native_and_triton_match_from_independent_forward_passes(triton_module, dtypes, branch):
+    """Check both saved statistics and all five public results on the same device."""
+    shape = (2, 3, 2688)
+    inputs = _inputs(shape, dtypes, "cuda", noncontiguous=True)
+    with torch.no_grad():
+        # The exact sum 911 * 0.75**2 separates FP32 division by 2688 from
+        # multiplication by its rounded reciprocal, even after BF16 output rounding.
+        x, residual, weight = inputs
+        x[0, 0].zero_()
+        x[0, 0, :911] = 0.75
+        residual[0, 0].zero_()
+        weight[0] = 1.1484375
+    upstream = tuple(_rand(shape, seed, device="cuda") for seed in (112, 113))
+    native = NativeFusedAddRMSNormOp()(*inputs)
+    triton = triton_module.TritonFusedAddRMSNormOp()(*inputs)
+    assert_bitwise(
+        triton[0].grad_fn.saved_tensors[1], native[0].grad_fn.saved_tensors[1], "inverse_rms"
+    )
+    expected = native + _backward(native, inputs, upstream, branch)
+    actual = triton + _backward(triton, inputs, upstream, branch)
+    names = ("y", "updated_residual", "grad_x", "grad_residual", "grad_weight")
+    for name, value, reference in zip(names, actual, expected, strict=True):
+        assert_bitwise(value, reference, name)
 
 
 @pytest.mark.parametrize("dtypes", _DTYPES)
@@ -262,9 +290,10 @@ def test_norm_gradient_rounds_before_residual_gradient(
         assert torch.equal(gradient, torch.full_like(gradient, expected_grad))
 
 
-def test_modifying_saved_residual_output_is_detected(triton_module):
-    inputs = _inputs((3, 7), _DTYPES[0], "cuda")
-    y, updated_residual = triton_module.TritonFusedAddRMSNormOp()(*inputs)
+def test_modifying_saved_residual_output_is_detected(implementation):
+    op, device = implementation
+    inputs = _inputs((3, 7), _DTYPES[0], device)
+    y, updated_residual = op(*inputs)
     with torch.no_grad():
         updated_residual.add_(1.0)
     with pytest.raises(RuntimeError, match="modified by an inplace operation"):

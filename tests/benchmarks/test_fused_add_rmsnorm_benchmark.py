@@ -151,7 +151,39 @@ def test_accuracy_gate_checks_gradients_of_both_outputs(benchmark, broken_branch
         errors = benchmark._check_accuracy(native, candidate, inputs, upstream)
         assert set(errors) == {"y", "updated_residual", "grad_x", "grad_residual", "grad_weight"}
         assert all(entry["max_abs_error"] == 0 for entry in errors.values())
-        assert errors["updated_residual"]["atol"] == errors["updated_residual"]["rtol"] == 0
+        assert all(entry["bitwise"] for entry in errors.values())
+
+
+def test_accuracy_gate_detects_a_one_bit_change(benchmark):
+    inputs = (torch.ones(3, 7), torch.zeros(3, 7), torch.ones(7))
+    upstream = (torch.ones_like(inputs[0]), torch.ones_like(inputs[1]))
+    native = NativeFusedAddRMSNormOp()
+
+    def candidate(*values):
+        y, updated = native(*values)
+        # Only the least significant bit of the first output changes.
+        changed = y.clone()
+        changed.detach().view(torch.int32)[0, 0] ^= 1
+        return changed, updated
+
+    with pytest.raises(AssertionError, match="y: ordered PyTorch and Triton differ"):
+        benchmark._check_accuracy(native, candidate, inputs, upstream)
+
+
+def test_original_timing_baseline_is_independent_of_ordered_sum(benchmark, monkeypatch):
+    from rl_engine.reference.reduction import ordered
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Original timing must not include ordered reductions")
+
+    monkeypatch.setattr(ordered, "sum", forbidden)
+    x = torch.randn((3, 7), requires_grad=True)
+    residual = torch.ones_like(x, requires_grad=True)
+    weight = torch.ones(7, requires_grad=True)
+    y, updated = benchmark._original_nemotron(x, residual, weight)
+    torch.testing.assert_close(updated, x + residual)
+    torch.testing.assert_close(y, torch.nn.functional.rms_norm(updated, (7,), weight, 1e-5))
+    torch.autograd.grad((y + updated).sum(), (x, residual, weight))
 
 
 def test_accuracy_gate_rejects_incorrect_weight_gradient(benchmark):
@@ -206,7 +238,8 @@ def test_report_preserves_completion_latency_and_configuration(benchmark, tmp_pa
             "dtype": "bf16",
             "shape": [16384, 2688],
             "mode": "forward_backward",
-            "native": {"median_ms": 4.0, "std_ms": 0.1, "peak_extra_mib": 800.0},
+            "original": {"median_ms": 4.0, "std_ms": 0.1, "peak_extra_mib": 800.0},
+            "native": {"median_ms": 7.0, "std_ms": 0.1, "peak_extra_mib": 900.0},
             "triton": {"median_ms": 1.0, "std_ms": 0.02, "peak_extra_mib": 200.0},
             "speedup": 4.0,
         }
@@ -216,7 +249,7 @@ def test_report_preserves_completion_latency_and_configuration(benchmark, tmp_pa
     assert json.loads((tmp_path / "results.json").read_text()) == payload
     report = (tmp_path / "report.md").read_text()
     assert "Status: complete; 1/1 comparisons" in report
-    assert "bf16 | 16384x2688 | forward_backward | 4.000000 | 1.000000 | 4.00x" in report
+    assert "bf16 | 16384x2688 | forward_backward | 4.000000 | 7.000000 | 1.000000 | 4.00x" in report
     assert "No torch.compile or CUDA Graph timing" in report
     assert "Extra peak allocation excludes inputs and prebuilt graphs" in report
 
@@ -255,7 +288,9 @@ def test_gpu_benchmark_compares_public_ops_and_records_accuracy(benchmark, tmp_p
             "grad_residual",
             "grad_weight",
         }
-        for provider in ("native", "triton"):
+        assert all(entry["bitwise"] for entry in result["errors"].values())
+        assert result["speedup"] == result["original"]["median_ms"] / result["triton"]["median_ms"]
+        for provider in ("original", "native", "triton"):
             assert result[provider]["median_ms"] > 0
             assert result[provider]["std_ms"] >= 0
             assert result[provider]["peak_extra_mib"] >= 0

@@ -146,17 +146,30 @@ def test_ordered_rows_keep_their_bits_under_repacking():
             assert_bitwise(getattr(part, name), getattr(full, name)[indices])
 
 
-def test_native_baseline_does_not_use_fixed_path_helpers(monkeypatch):
-    """Keep the benchmark/accuracy oracle independent of the declared tree."""
+def test_native_uses_the_shared_padded_tree_in_both_directions(monkeypatch):
+    """Check the two actual calls made through the public autograd interface."""
     import rl_engine.reference.norm.fused_add_rmsnorm as reference
 
-    def forbidden(*args, **kwargs):
-        raise AssertionError("Native must not call an ordered helper")
+    operands = []
+    ordered_sum = reference.ordered.sum
 
-    monkeypatch.setattr(reference, "ordered_row_sum", forbidden)
-    monkeypatch.setattr(reference.ordered, "sum", forbidden)
-    x = torch.ones((2, 7), requires_grad=True)
-    r = torch.zeros_like(x, requires_grad=True)
-    w = torch.ones(7, requires_grad=True)
+    def record_sum(values, axis):
+        assert axis == -1
+        operands.append(values)
+        return ordered_sum(values, axis=axis)
+
+    monkeypatch.setattr(reference.ordered, "sum", record_sum)
+    x = torch.arange(14, dtype=torch.bfloat16).reshape(2, 7).requires_grad_()
+    r = torch.ones_like(x, requires_grad=True)
+    w = torch.arange(1, 8, dtype=torch.float32, requires_grad=True)
     y, u = NativeFusedAddRMSNormOp()(x, r, w)
-    assert all(gradient is not None for gradient in torch.autograd.grad((y + u).sum(), (x, r, w)))
+    saved_u, inverse_rms, _ = y.grad_fn.saved_tensors
+    assert saved_u.data_ptr() == u.data_ptr()
+    assert len(operands) == 1
+    values = u.to(torch.float32)
+    assert_bitwise(operands[0], torch.nn.functional.pad(values * values, (0, 1)))
+    gy = torch.full_like(y, 0.5)
+    torch.autograd.grad((y, u), (x, r, w), (gy, torch.ones_like(u)))
+    assert len(operands) == 2
+    correction_terms = (gy.to(torch.float32) * w) * (values * inverse_rms[:, None])
+    assert_bitwise(operands[1], torch.nn.functional.pad(correction_terms, (0, 1)))

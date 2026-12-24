@@ -47,11 +47,11 @@ T before it meets the residual branch, as in autograd for `u.float()`.
 
 $$
 c_i=\frac{1}{D}\sum_{j=0}^{D-1}a_{ij}z_{ij},\qquad
-\frac{\partial L}{\partial u_{ij}}=R_T\left(R_T(q_i(a_{ij}-z_{ij}c_i))+h_{ij}\right),\qquad
+d_{ij}=R_T(q_i(a_{ij}-z_{ij}c_i))+h_{ij},\qquad
 \frac{\partial L}{\partial w_j}=\sum_{i=0}^{M-1}g_{ij}z_{ij}.
 $$
 
-Both inputs receive the gradient of u converted to their respective dtypes.
+Add the two branches in FP32 and cast $d$ to each input's original dtype.
 Weight contributions and their accumulation stay in FP32.
 
 | Direction | Tensor | Shape | Dtype / requirements |
@@ -61,9 +61,9 @@ Weight contributions and their accumulation stay in FP32.
 | Returned | `grad_x`, `grad_residual` | same as x | corresponding input dtype |
 | Returned | `grad_weight` | `[D]` | cast once to the weight dtype |
 
-Triton supports first-order autograd. The PyTorch reference uses ordinary
-autograd. Backward reuses the returned sum, so modifying it in place before
-backward triggers autograd's version check.
+Both backends implement first-order autograd with an explicit backward pass.
+Backward reuses the returned sum, so modifying it in place before backward
+triggers autograd's version check.
 
 ## Usage and backends
 
@@ -117,10 +117,12 @@ For D = 2688 the shared default, `INNER_TREE`, pairs adjacent terms in a
 4096-element tile for 12 rounds. Both means divide by 2688. Products and
 reductions stay inside the fused kernels.
 
-The PyTorch ordered reference prepares the same tile. For a fixed D, the
-pairs stay the same across batch sizes and gradient modes.
-The native PyTorch reference checks accuracy independently, including the
-effects of elementary functions such as `rsqrt`.
+`NativeFusedAddRMSNormOp` prepares the same tile and calls the PyTorch
+`ordered.sum` for both reductions. It divides each sum by an FP32 tensor
+containing D on the input device. This mirrors Triton's `tl.div_rn`.
+Dividing by a Python scalar on CUDA can multiply by a rounded reciprocal
+and change the last bit before `rsqrt`. For a fixed D, the pairings stay
+the same across batch sizes and gradient modes.
 
 ### Weight gradients
 
@@ -128,9 +130,9 @@ The first backward kernel writes `grad_x`, `grad_residual` and one FP32 weight
 contribution per row and feature. The contributions use `4 * M * D` bytes of
 temporary storage, or 672 MiB for `[65536, 2688]`.
 
-The second kernel assigns 128 columns to each program. For each column it
-starts at FP32 positive zero and adds contributions in flattened row order,
-rounding after each addition. It casts the final sum to `weight.dtype` once.
+The second kernel assigns 128 columns to each program. Both backends start
+each column at FP32 positive zero and add contributions in flattened row
+order, rounding after each addition. They cast the final sum to `weight.dtype` once.
 For zero rows the wrapper returns empty input gradients and a zero weight
 gradient without launching a kernel.
 
@@ -177,23 +179,20 @@ The tests cover the following cases.
   replay. Captures use fresh leaves to isolate stream metadata from live graphs.
 - Noncurrent-device launches and device restoration when two GPUs are available.
 
-The reference module also provides `ordered_forward`, `ordered_backward`, and
-named intermediate results for fixed-path diagnostics. `ordered_row_sum` pads
-to the same power of two and calls the PyTorch public `sum` on loaded values.
-Backward is hand-written: it uses the feature tree and a physical-row FP32
-left fold for weight gradients, without delegating reductions to autograd.
-Tensor division by a device FP32 scalar mirrors `tl.div_rn`; `torch.rsqrt`
-remains a separate elementary-math implementation.
+The public Native op calls `ordered_forward` and `ordered_backward` through
+`torch.autograd.Function`. Both helpers also expose their intermediate sums
+for diagnostics. The tests check three properties.
 
-Tests separate the two purposes:
-
-- Conformance: expose the production row helpers, compare square/dot sum bits
-  with the ordered reference, check launch layouts, and compare all backward
-  outputs with the explicit VJP using the *same saved statistics*. Repeated
-  calls and training/inference tests use exact byte comparisons.
-- Accuracy: retain `NativeFusedAddRMSNormOp` with ordinary PyTorch reductions
-  and autograd, plus independent FP64 equations/autograd. Neither oracle calls
-  the ordered helpers. The ordered reference is not the benchmark baseline.
+- Run each backend's forward independently on the same GPU. Compare the
+  saved inverse RMS, both outputs and all three gradients byte for byte.
+  One BF16 case has 911 entries of 0.75 and 1777 zeros. Its exact squared
+  sum is 512.4375. Dividing by 2688 exposes reciprocal rounding.
+- Compare square and dot sums separately. Feed the same saved statistics
+  to both backward implementations to isolate gradient arithmetic from
+  differences in `rsqrt` implementations across devices.
+- Check each backend against independent FP64 equations and PyTorch
+  autograd with the same model rounding points. This also catches errors
+  shared by the two ordered implementations.
 
 The [ordered-reduction API](ordered-reduction.md) supplies the feature tree
 for both backends. Run the shared and operator-specific tests together.
@@ -214,11 +213,12 @@ gradients through `fused_add_rmsnorm` registration.
 
 ## Benchmark
 
-The standalone entry point compares **eager PyTorch and the public Triton
-operator** for forward, backward and forward+backward. The default sweep uses
+The benchmark measures the **original eager Nemotron formula** (`mean` and
+autograd), **Native** (ordered PyTorch) and **Triton** for forward, backward
+and forward+backward. The default sweep uses
 M = 1, 32, 8192, 16384 and 65536 at D = 2688 in FP16/BF16/FP32. The weight
 is FP32. Both upstream gradients match the output dtype. These 15 inputs produce 45
-comparisons, each with measurements for both implementations.
+comparisons, each with measurements for all three implementations.
 
 ```bash
 uv run --no-sync python benchmarks/operators/norm/benchmark_fused_add_rmsnorm.py
@@ -245,11 +245,12 @@ There is no `torch.compile` or CUDA Graph timing.
 
 Forward uses `no_grad`; backward reuses a prebuilt graph; combined calls build a
 fresh graph each time. Extra peak allocation excludes inputs and prebuilt graphs.
-Speedup is PyTorch latency divided by Triton latency. Before timing, each case
-checks accuracy for both outputs and all three gradients, then compares the
-forward outputs byte for byte across training, `no_grad` and `inference_mode`.
-The residual sum must match exactly. The FP32 weight gradient uses `rtol=2e-5, atol=2e-5*sqrt(M)`. JSON records
-actual errors and tolerances for all five values.
+Speedup is original eager latency divided by Triton latency. Native measures
+the cost of reproducing the ordered computation in PyTorch, including one
+weight-gradient addition per row. Before timing, each case requires finite,
+bitwise-equal Native and Triton outputs and gradients. The benchmark also
+compares Triton outputs across training, `no_grad` and `inference_mode`.
+JSON records the five maximum absolute errors and byte-comparison results.
 
 Reports default to `artifacts/benchmarks/fused-add-rmsnorm/{report.md,results.json}` and are
 checkpointed after each comparison. `complete` becomes true only after the
