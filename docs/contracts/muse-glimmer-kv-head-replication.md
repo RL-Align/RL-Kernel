@@ -27,7 +27,8 @@ physical TP is 1. An explicit conflicting setting is rejected.
 The following model example assumes that F2 is also installed.
 
 ```python
-from rl_engine.models.muse_glimmer.kv_head_replication import KVHeadLayout, project_qkvg
+from rl_engine.distributed.algorithms.kv_head_layout import KVHeadLayout
+from rl_engine.models.muse_glimmer.kv_head_replication import project_qkvg
 from rl_engine.ops.rope.qknorm_scaled_rope import qknorm_scaled_rope
 from rl_engine.ops.attention.gated_attention import global_gated_attention
 
@@ -132,7 +133,7 @@ Triton caches for concurrent compiler processes.
 
 ```bash
 export PYTHONPATH="$PWD:$PYTHONPATH"
-python -m pytest -q tests/models/muse_glimmer/test_kv_head_replication.py tests/ops/attention/test_*gated_attention*.py
+python -m pytest -q tests/models/muse_glimmer/test_kv_head_replication*.py tests/ops/attention/test_*gated_attention*.py
 runner=tools/validation/models/museglimmer_kv_tp.py
 for n in 1 2 4 8
 do

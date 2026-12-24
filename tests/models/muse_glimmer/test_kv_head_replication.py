@@ -129,6 +129,16 @@ def test_canonical_tp_even_without_a_collective(monkeypatch, tp):
         KVHeadLayout(None if tp == 1 else group(tp, 0))
 
 
+def test_layout_lives_in_distributed_and_is_reexported():
+    from rl_engine.distributed.algorithms import kv_head_layout as kvl
+    from rl_engine.models.muse_glimmer import workload
+
+    # ops imports the distributed class; the old model path must name the same object.
+    assert KVHeadLayout is kvl.KVHeadLayout
+    # The distributed copy of the canonical TP literal must follow the fingerprint.
+    assert kvl.CANONICAL_TP == workload.CANONICAL_TP
+
+
 def test_projection_lane_order_and_chunk_boundary():
     from rl_engine.models.muse_glimmer.kv_head_replication import _fold_dx
 
@@ -158,7 +168,7 @@ def test_projection_lane_order_and_chunk_boundary():
     ["global", "local", "limit", "q", "k", "v", "gate", "no_q", "no_k", "no_v", "no_gate", "no_cu"],
 )
 def test_bad_rank_still_participates_in_header(monkeypatch, case):
-    from rl_engine.models.muse_glimmer import kv_head_replication as kv
+    from rl_engine.distributed.algorithms import kv_head_layout as kvl
     from rl_engine.ops.attention import gated_attention as ga
     from rl_engine.ops.attention.local_gated_attention import local_gated_attention
 
@@ -172,7 +182,7 @@ def test_bad_rank_still_participates_in_header(monkeypatch, case):
 
     comm.all_gather = gather
     monkeypatch.setattr(ga, "_check_device", lambda _: None)
-    monkeypatch.setattr(kv, "_host_header", lambda values: torch.tensor(values, dtype=torch.int64))
+    monkeypatch.setattr(kvl, "_host_header", lambda values: torch.tensor(values, dtype=torch.int64))
     args = []
     for name, shape in zip(
         ("q", "k", "v", "gate"), ((2, 4, 128), (2, 1, 128), (2, 1, 128), (2, 512)), strict=True
@@ -201,6 +211,7 @@ def test_bad_rank_still_participates_in_header(monkeypatch, case):
 
 @pytest.mark.parametrize("case", ["x", "weight", "weights", "count", "stack"])
 def test_missing_input_sends_invalid_header(monkeypatch, case):
+    from rl_engine.distributed.algorithms import kv_head_layout as kvl
     from rl_engine.models.muse_glimmer import kv_head_replication as kv
     from rl_engine.ops.attention.gated_attention import packed_attention_stack
 
@@ -214,7 +225,7 @@ def test_missing_input_sends_invalid_header(monkeypatch, case):
 
     comm.all_gather = gather
     layout = KVHeadLayout(comm)
-    monkeypatch.setattr(kv, "_host_header", lambda values: torch.tensor(values, dtype=torch.int64))
+    monkeypatch.setattr(kvl, "_host_header", lambda values: torch.tensor(values, dtype=torch.int64))
     with pytest.raises(ValueError, match="invalid or inconsistent KV"):
         if case == "stack":
             with packed_attention_stack(None, 1, layout=layout, backend="cuda"):
