@@ -172,7 +172,10 @@ def bridge(run: Path) -> dict[str, Any]:
             "rlk/strict_marker": marker,
         }
         if ks != [0]:
-            line["rlk/gate/selftest_k"] = ks[0] if len(ks) == 1 else ks
+            # the gate flips k positions per MICROBATCH; nc_gate's k is the step's flip count (its signature: exactly
+            # k mismatches per step, at exactly the flipped positions)
+            line["rlk/gate/selftest_k"] = len(spos)
+            line["rlk/gate/selftest_k_per_microbatch"] = ks[0] if len(ks) == 1 else ks
             line["rlk/gate/selftest_positions"] = spos
         lines.append(line)
         k = rid + 1
