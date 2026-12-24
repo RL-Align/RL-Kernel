@@ -82,6 +82,24 @@ class _StrictMuse:
                 "RLK passthrough MuseGlimmer (native SGLang) class=%s.%s api=%s",
                 type(self).__module__, type(self).__qualname__, self.rlk_api,
             )
+            # the rollout marker of a passthrough (NC-B) server: native forward, no contract, so the
+            # run verdict can show the rollout side read native (M's check_markers, expect_strict=False)
+            from sglang.srt.distributed.parallel_state import (
+                get_tensor_model_parallel_rank,
+                get_tensor_model_parallel_world_size,
+            )
+
+            from .. import recorder
+
+            recorder.write_line({
+                "kind": "marker", "mode": "passthrough", "engine": "sglang", "side": "rollout",
+                "model_module": type(self).__module__, "model_class": type(self).__qualname__,
+                "strict_marker": False, "contract": None, "api": self.rlk_api,
+                "tp_rank": int(get_tensor_model_parallel_rank()),
+                "tp_world": int(get_tensor_model_parallel_world_size()),
+                "tree": env.git_tree(),
+                "gen2": {k: os.environ.get(k) for k in (env.OVERLAY, env.GEN2, env.GEN2_OPS)},
+            })
             return
         from rl_engine.models.muse_glimmer.model import MuseConfig
         from sglang.srt.layers.utils.common import add_prefix
