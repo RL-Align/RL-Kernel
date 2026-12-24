@@ -27,9 +27,11 @@ import contextlib
 import gc
 import hashlib
 import importlib.metadata
+import inspect
 import json
 import os
 import shutil
+import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -101,9 +103,18 @@ DEFAULT_NEGATIVE_PROMPT = (
 )
 
 DEFAULT_PROMPTS: Mapping[int, str] = {
-    17: "A red fox walks through a snow-covered forest at sunrise, with soft wind and distant birds.",
-    18: "A red fox walks through a snow-covered forest at sunrise, with soft wind and distant birds.",
-    19: "A red fox walks through a snow-covered forest at sunrise, with soft wind and distant birds.",
+    17: (
+        "A red fox walks through a snow-covered forest at sunrise, "
+        "with soft wind and distant birds."
+    ),
+    18: (
+        "A red fox walks through a snow-covered forest at sunrise, "
+        "with soft wind and distant birds."
+    ),
+    19: (
+        "A red fox walks through a snow-covered forest at sunrise, "
+        "with soft wind and distant birds."
+    ),
     42: "A calm mountain lake at dusk, light ripples on the water and a gentle breeze.",
 }
 
@@ -1936,17 +1947,153 @@ def _package_version(name: str) -> str | None:
         return None
 
 
+def _module_origin(module_name: str) -> str | None:
+    try:
+        module = importlib.import_module(module_name)
+    except Exception:
+        return None
+    origin = getattr(module, "__file__", None)
+    return str(Path(origin).resolve()) if origin else None
+
+
+def _package_or_module_version(dist_name: str, module_name: str) -> str | None:
+    try:
+        module = importlib.import_module(module_name)
+    except Exception:
+        module = None
+    if module is not None:
+        module_version = getattr(module, "__version__", None)
+        if module_version is not None:
+            return str(module_version)
+    version = _package_version(dist_name)
+    if version is not None:
+        origin = _module_origin(module_name) if module is not None else None
+        return f"{version} ({origin})" if origin else version
+    origin = _module_origin(module_name) if module is not None else None
+    return f"unpackaged:{origin}" if origin else None
+
+
+def _callable_ref(obj: Any) -> str:
+    if obj is None:
+        return "unavailable"
+    module = getattr(obj, "__module__", None) or getattr(type(obj), "__module__", "unknown")
+    qualname = getattr(obj, "__qualname__", None) or getattr(type(obj), "__qualname__", repr(obj))
+    try:
+        origin = inspect.getsourcefile(obj)
+    except Exception:
+        origin = None
+    return f"{module}.{qualname} ({origin})" if origin else f"{module}.{qualname}"
+
+
 def _cuda_driver_version() -> str | None:
     try:
         raw = torch._C._cuda_getDriverVersion()
     except Exception:
+        raw = None
+    if isinstance(raw, int) and raw > 0:
+        return f"{raw // 1000}.{(raw % 1000) // 10}"
+    try:
+        output = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
+            text=True,
+            timeout=10,
+        )
+    except Exception:
         return None
-    if not isinstance(raw, int):
-        return None
-    return f"{raw // 1000}.{(raw % 1000) // 10}"
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    return lines[0] if lines else None
 
 
-def _collect_runtime(device: torch.device) -> dict[str, Any]:
+def _probe_runtime_kernels(model: Any | None = None) -> dict[str, str]:
+    import inference.model.magi2_preview as mod
+
+    try:
+        import inference.flash_mh_moe as moe_mod
+    except Exception:
+        moe_mod = None
+
+    kernels = {
+        "released_attention_forward": (
+            f"official {_callable_ref(getattr(mod, 'flash_attn_with_sink', None))} "
+            f"-> {_callable_ref(getattr(mod, '_flash_attn_with_sink_impl', None))}"
+        ),
+        "released_attention_gradient": (
+            f"official {_callable_ref(_released_attention_grad_forward)} "
+            f"-> {_callable_ref(getattr(mod, '_flash_attn_with_sink_impl', None))} "
+            f"-> {_callable_ref(getattr(mod, '_fa3_varlen_func_with_sink_inference', None))}"
+        ),
+        "released_moe": (
+            f"official {_callable_ref(getattr(mod.CoreMultiHeadMoE, '_flash_forward', None))} "
+            f"-> {_callable_ref(getattr(moe_mod, 'flash_mh_moe_global_sort', None))}"
+        ),
+        "fp32_reference_attention": (
+            f"{_callable_ref(_fp32_attention_forward)} "
+            f"-> {_callable_ref(_torch_attention_with_sink)} "
+            f"-> {_callable_ref(_SinkAttentionFunction)}"
+        ),
+        "fp32_reference_moe": _callable_ref(_torch_mh_moe_forward),
+    }
+
+    if model is not None:
+        mhc_layers = {}
+        norm_backends = set()
+        for index, layer in enumerate(model.block.layers):
+            handler = getattr(layer, "mhc_handler", None)
+            if handler is not None:
+                mhc_layers[f"layer_{index}"] = (
+                    f"{type(handler).__module__}.{type(handler).__qualname__}:"
+                    f"backend={getattr(handler, 'backend', None)}"
+                )
+        for submodule in model.modules():
+            if isinstance(submodule, mod.MultiModalityRMSNorm):
+                norm_backends.add(
+                    f"{type(submodule).__module__}.{type(submodule).__qualname__}:"
+                    f"backend={getattr(submodule, 'backend', None)}"
+                )
+        kernels["released_mhc"] = (
+            "model mhc_handler readback: "
+            + json.dumps(mhc_layers, sort_keys=True)
+            + "; gradient path uses the official PyTorch branch when grad is enabled"
+        )
+        kernels["fp32_reference_mhc_norm"] = (
+            "FP32 capture shim sets MultiModalityRMSNorm and mhc_handler backends "
+            "to 'torch'; restored model RMSNorm readback: " + json.dumps(sorted(norm_backends))
+        )
+    else:
+        kernels["released_mhc"] = (
+            f"MAGI2_MHC_BACKEND={os.environ.get('MAGI2_MHC_BACKEND')!r} "
+            "(model instance unavailable for backend readback)"
+        )
+        kernels["fp32_reference_mhc_norm"] = "MultiModalityRMSNorm PyTorch backend"
+
+    try:
+        import flash_attn_interface as fa
+    except Exception:
+        fa = None
+    if fa is not None:
+        fwd = getattr(fa, "_flash_attn_forward", None)
+        bwd = getattr(fa, "_flash_attn_backward", None)
+        kernels["pinned_fa3_api_adapter"] = (
+            f"flash_attn_interface={_module_origin('flash_attn_interface')}; "
+            f"forward={_callable_ref(fwd)} "
+            f"wrapped={getattr(fwd, '__wrapped__', None) is not None}; "
+            f"backward={_callable_ref(bwd)} "
+            f"wrapped={getattr(bwd, '__wrapped__', None) is not None}"
+        )
+    else:
+        kernels["pinned_fa3_api_adapter"] = "flash_attn_interface unavailable"
+
+    kernels["unsupported_deterministic"] = (
+        f"MAGI2_DETERMINISTIC={os.environ.get('MAGI2_DETERMINISTIC')!r}; "
+        f"MAGI_ATTENTION_DETERMINISTIC_MODE="
+        f"{os.environ.get('MAGI_ATTENTION_DETERMINISTIC_MODE')!r}; "
+        "official FA3/Triton deterministic mode is the supported setting; "
+        "the FP32 reference is PyTorch and not claimed bit-identical to BF16"
+    )
+    return kernels
+
+
+def _collect_runtime(device: torch.device, model: Any | None = None) -> dict[str, Any]:
     cuda_available = torch.cuda.is_available()
     device_name = torch.cuda.get_device_name(device) if cuda_available else "cpu"
     tf32 = {
@@ -1956,13 +2103,23 @@ def _collect_runtime(device: torch.device) -> dict[str, Any]:
     versions = {
         "torch": torch.__version__,
         "triton": _package_version("triton"),
-        "flash_attn": _package_version("flash-attn"),
-        "flash_attn_3": _package_version("flash-attn-3"),
-        "magi_attention": _package_version("magi-attention"),
-        "magi_attention_extensions": _package_version("magi-attention-extensions"),
+        "flash_attn": _package_or_module_version("flash-attn", "flash_attn"),
+        "flash_attn_3": _package_or_module_version("flash-attn-3", "flash_attn_3"),
+        "magi_attention": _package_or_module_version("magi-attention", "magi_attention"),
+        "magi_attention_extensions": _package_or_module_version(
+            "magi-attention-extensions", "magi_attn_extensions"
+        ),
         "magi_compiler": _package_version("magi-compiler"),
         "cuda_runtime": torch.version.cuda,
         "cuda_driver": _cuda_driver_version(),
+        "modules": {
+            name: _module_origin(name)
+            for name in (
+                "flash_attn_interface",
+                "magi_attention",
+                "magi_attn_extensions",
+            )
+        },
     }
     return {
         "device": device_name,
@@ -1982,33 +2139,7 @@ def _collect_runtime(device: torch.device) -> dict[str, Any]:
         },
         "versions": versions,
         "tf32": tf32,
-        "kernels": {
-            "pinned_fa3_api_adapter": (
-                "MagiAttention pinned extension window_size_left/right calls are "
-                "translated to pinned flash-attn b613 window_size=(left, right) "
-                "shape; FA3 kernel math and sink correction are unchanged"
-            ),
-            "released_attention_forward": (
-                "official magi2_fa3_with_sink_cp -> _flash_attn_with_sink_impl "
-                "(FA3 varlen with sink, BF16)"
-            ),
-            "released_attention_gradient": (
-                "official _flash_attn_with_sink_impl -> fa3_varlen_func_with_sink "
-                "(FA3 varlen with sink, BF16, bypassing custom-op boundary)"
-            ),
-            "released_moe": "official flash_mh_moe Triton kernel",
-            "released_mhc": "official Triton backend under no_grad; PyTorch under grad",
-            "fp32_reference_attention": (
-                "custom chunked FP32 softmax with per-head sinks "
-                "(SinkAttentionFunction), not PyTorch SDPA"
-            ),
-            "fp32_reference_moe": "PyTorch FP32 expert loop",
-            "fp32_reference_mhc_norm": "PyTorch mHC/RMSNorm",
-            "unsupported_deterministic": (
-                "MAGI2_DETERMINISTIC applies to official FA3/Triton paths; "
-                "the FP32 reference is pure PyTorch and not claimed bit-identical to BF16"
-            ),
-        },
+        "kernels": _probe_runtime_kernels(model),
         "published_seeds": list(CALIBRATION_SEEDS[:1]) + [HELD_OUT_SEED],
         "calibration_seeds": list(CALIBRATION_SEEDS),
         "held_out_seed": HELD_OUT_SEED,
@@ -2154,7 +2285,7 @@ def run(args: argparse.Namespace) -> None:
             "params_dtype": str(config.arch_config.params_dtype),
         },
         runtime={
-            **_collect_runtime(device),
+            **_collect_runtime(device, model),
             "published_seeds": sorted(published_seeds),
             "calibration_seeds": list(CALIBRATION_SEEDS),
             "held_out_seed": HELD_OUT_SEED,

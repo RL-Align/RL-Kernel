@@ -1285,7 +1285,10 @@ class OfficialFixtureManifest:
         self._validate_route_agreement(expected_cal)
 
         self._validate_weight_slices()
-        self._validate_drift()
+        self._validate_drift(
+            expected_calibration_seeds=expected_cal,
+            expected_held_out_seed=expected_held_out_seed,
+        )
 
         if verify_artifacts:
             _require(artifact_root is not None, "artifact_root required to verify artifacts")
@@ -1464,20 +1467,48 @@ class OfficialFixtureManifest:
         router_bias_key = f"block.layers.{MOE_LAYER}.{_ROUTER_BIAS_SUFFIX}"
         _require(router_bias_key in self.weight_slices, "missing layer 2 router bias slice")
 
-    def _validate_drift(self) -> None:
+    def _validate_drift(
+        self,
+        *,
+        expected_calibration_seeds: set[int],
+        expected_held_out_seed: int,
+    ) -> None:
+        published_seeds = {sorted(expected_calibration_seeds)[0], expected_held_out_seed}
+        constant_grads = set(self.constant_output_gradients)
         for precision in PRECISIONS:
             _require(
                 precision in self.drift and self.drift[precision],
                 f"missing run-to-run drift for precision {precision!r}",
             )
-            keys = self.drift[precision]
+            records = self.drift[precision]
+            expected_forward = {
+                f"seed{sample.seed}/{sample.branch}/{name}"
+                for sample in self.samples
+                if sample.precision == precision and sample.seed in published_seeds
+                for name in sample.tensors
+            }
+            expected_gradient = {
+                f"grad/seed{sample.seed}/{sample.branch}/{name}"
+                for sample in self.gradient_samples
+                if sample.precision == precision and sample.seed in published_seeds
+                for name in sample.tensors
+                if name not in constant_grads
+            }
             _require(
-                any(not key.startswith("grad/") for key in keys),
-                f"missing forward run-to-run drift for precision {precision!r}",
+                bool(expected_forward),
+                f"missing forward samples to check drift for precision {precision!r}",
             )
             _require(
-                any(key.startswith("grad/") for key in keys),
-                f"missing gradient run-to-run drift for precision {precision!r}",
+                bool(expected_gradient),
+                f"missing gradient samples to check drift for precision {precision!r}",
+            )
+            expected_keys = expected_forward | expected_gradient
+            missing = sorted(expected_keys - set(records))
+            extra = sorted(set(records) - expected_keys)
+            _require(
+                not missing and not extra,
+                f"drift records for precision {precision!r} must cover every published "
+                f"forward and gradient tensor; missing={missing} extra={extra}",
             )
         for precision, records in self.drift.items():
             _require(precision in PRECISIONS, f"unexpected drift precision {precision!r}")

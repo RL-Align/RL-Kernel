@@ -121,7 +121,9 @@ def _make_manifest_fixture(tmp_path: Path):
                         role=role,
                         branch=branch,
                         precision=precision,
-                        capture_index=f"captures/seed{seed}/{branch}/{precision}/capture_index.json",
+                        capture_index=(
+                            f"captures/seed{seed}/{branch}/{precision}/capture_index.json"
+                        ),
                         tensors={
                             name: TensorRef.from_tensor(
                                 name=name, artifact=rel, subtensor=name, tensor=tensor
@@ -191,15 +193,27 @@ def _make_manifest_fixture(tmp_path: Path):
     )
     records = {key: replace(record, artifact=rel_slice) for key, record in records.items()}
     drift = {}
+    published_seeds = {sorted(CALIBRATION_SEEDS)[0], HELD_OUT_SEED}
     for precision in PRECISIONS:
-        run_a = {"layers.0.input": torch.ones(2, 2)}
-        run_b = {"layers.0.input": torch.ones(2, 2)}
-        drift_records = compute_drift(run_a, run_b)
-        grad_key = "grad/seed17/positive/layers.0.weight.grad"
-        grad_drift = compute_drift({grad_key: torch.ones(2, 2)}, {grad_key: torch.ones(2, 2)})[
-            grad_key
-        ]
-        drift_records[grad_key] = grad_drift
+        drift_records = {}
+        for sample in samples:
+            if sample.seed not in published_seeds or sample.precision != precision:
+                continue
+            for name in sample.tensors:
+                key = f"seed{sample.seed}/{sample.branch}/{name}"
+                drift_records[key] = compute_drift({key: torch.zeros(1)}, {key: torch.zeros(1)})[
+                    key
+                ]
+        for sample in gradient_samples:
+            if sample.seed not in published_seeds or sample.precision != precision:
+                continue
+            for name in sample.tensors:
+                if name in CONSTANT_OUTPUT_GRADIENT_TENSORS:
+                    continue
+                key = f"grad/seed{sample.seed}/{sample.branch}/{name}"
+                drift_records[key] = compute_drift({key: torch.zeros(1)}, {key: torch.zeros(1)})[
+                    key
+                ]
         drift[precision] = drift_records
     route_agreement = {
         f"seed{seed}/{branch}": RouteAgreementRecord(
@@ -368,6 +382,23 @@ def test_weight_slice_ema_provenance_and_digest_verification(tmp_path: Path):
     torch.save(payload, tmp_path / rel)
     with pytest.raises(FixtureValidationError):
         artifact_records[bias_key].to_tensor_record(tmp_path)
+
+
+def test_manifest_rejects_missing_drift_record(tmp_path: Path):
+    root, manifest, _samples, _gradient_samples, _records = _make_manifest_fixture(tmp_path)
+    precision = PRECISIONS[0]
+    for prefix in ("seed", "grad/"):
+        key = next(name for name in manifest.drift[precision] if name.startswith(prefix))
+        records = {
+            name: record for name, record in manifest.drift[precision].items() if name != key
+        }
+        bad = replace(
+            manifest,
+            drift={**manifest.drift, precision: records},
+        )
+        bad = replace(bad, manifest_digest=bad.compute_digest())
+        with pytest.raises(FixtureValidationError):
+            bad.validate(artifact_root=root, verify_artifacts=False)
 
 
 def test_manifest_roundtrip_validation_and_rejection(tmp_path: Path):
