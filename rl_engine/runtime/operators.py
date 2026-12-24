@@ -203,6 +203,7 @@ class OperatorBridge:
         args: tuple[Any, ...] = (),
         kwargs: Optional[Mapping[str, Any]] = None,
         method: str = "__call__",
+        expected_kernels: Optional[tuple[str, ...]] = None,
     ) -> tuple[Any, OperatorExecutionInspection]:
         resolution = resolved.for_target(target)
         if resolution is None:
@@ -212,6 +213,7 @@ class OperatorBridge:
             instance,
             *args,
             method=method,
+            expected_kernels=expected_kernels,
             **dict(kwargs or {}),
         )
 

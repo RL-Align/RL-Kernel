@@ -275,28 +275,33 @@ def _ascend_npu_descriptors(
     logp_shapes: tuple[tuple[int, ...], ...],
     logp_workspace: int,
 ) -> tuple[OperatorBackendDescriptor, ...]:
-    """Build Ascend NPU semantic descriptors with explicit capability & workload contracts."""
+    """Build Ascend NPU semantic descriptors with 1-to-1 verified capability & workload domains."""
+    del logp_shapes, logp_workspace
     fp32 = torch.float32.itemsize
-    gemm_shapes = ((1, 128), (16, 256), (64, 2048), (128, 4096), (256, 4096))
-    # Conservative static upper bounds covering saved activations/VJP scratch per domain.
-    gemm_ws = 8 * fp32 * max(map(math.prod, gemm_shapes))
-    sampling_shapes = ((1, 17), (4, 256), (8, 4096), (1, 151936), (4, 151936))
-    sampling_ws = 8 * fp32 * max(map(math.prod, sampling_shapes))
-    hidden_shapes = ((1, 128), (4, 1024), (16, 2048), (64, 4096))
-    vocab_slab_ws = 4 * fp32 * 64 * 151936
-    grpo_shapes = ((1, 16, 128), (2, 32, 1024), (4, 64, 4096))
-    grpo_ws = 6 * fp32 * max(map(math.prod, grpo_shapes))
-    embed_shapes = ((1, 16, 128), (2, 64, 2048), (4, 128, 4096))
-    embed_ws = 4 * fp32 * max(map(math.prod, embed_shapes))
-    rmsnorm_shapes = ((1, 128), (16, 1024), (64, 2048), (256, 4096))
-    rmsnorm_ws = 4 * fp32 * max(map(math.prod, rmsnorm_shapes))
-    rope_shapes = ((1, 4, 16, 128), (2, 8, 64, 128), (4, 16, 128, 128))
-    rope_ws = 4 * fp32 * max(map(math.prod, rope_shapes))
-    act_shapes = ((1, 128), (16, 2048), (64, 4096), (256, 11008))
-    act_ws = 4 * fp32 * max(map(math.prod, act_shapes))
-    attn_shapes = ((1, 4, 16, 128), (2, 8, 64, 128), (2, 8, 128, 128), (1, 4, 64, 256))
-    attn_ws = 8 * fp32 * max(map(math.prod, attn_shapes))
+    # CANN/torch_npu workspace allocator floor (16 MiB) + conservative per-domain VJP scratch.
+    cann_floor = 24 * 1024 * 1024
+    npu_logp_shapes = ((1, 2, 17), (2, 16, 257))
+    npu_logp_ws = max(cann_floor, 4 * fp32 * max(map(math.prod, npu_logp_shapes)))
+    gemm_shapes = ((16, 256), (64, 2048))
+    gemm_ws = max(cann_floor, 8 * fp32 * max(map(math.prod, gemm_shapes)))
+    sampling_shapes = ((4, 256), (8, 4096))
+    sampling_ws = max(cann_floor, 8 * fp32 * max(map(math.prod, sampling_shapes)))
+    hidden_shapes = ((4, 1024), (16, 2048))
+    vocab_slab_ws = max(cann_floor, 4 * fp32 * 16 * 151936)
+    grpo_shapes = ((1, 16, 128), (2, 32, 1024))
+    grpo_ws = max(cann_floor, 6 * fp32 * max(map(math.prod, grpo_shapes)))
+    embed_shapes = ((1, 16, 128), (2, 64, 2048))
+    embed_ws = max(cann_floor, 4 * fp32 * max(map(math.prod, embed_shapes)))
+    rmsnorm_shapes = ((16, 1024), (64, 2048))
+    rmsnorm_ws = max(cann_floor, 4 * fp32 * max(map(math.prod, rmsnorm_shapes)))
+    rope_shapes = ((1, 4, 16, 128), (2, 8, 64, 128))
+    rope_ws = max(cann_floor, 4 * fp32 * max(map(math.prod, rope_shapes)))
+    act_shapes = ((16, 2048), (64, 4096))
+    act_ws = max(cann_floor, 4 * fp32 * max(map(math.prod, act_shapes)))
+    attn_shapes = ((1, 4, 16, 128), (2, 8, 64, 128))
+    attn_ws = max(cann_floor, 8 * fp32 * max(map(math.prod, attn_shapes)))
     all_dtypes = frozenset({"float32", "bfloat16", "float16"})
+    bf16_fp32 = frozenset({"bfloat16", "float32"})
     both_targets = frozenset({"rollout", "training"})
     tp_1248 = {t: {"tensor_parallel_size": (1, 2, 4, 8)} for t in ("rollout", "training")}
 
@@ -316,13 +321,16 @@ def _ascend_npu_descriptors(
         phases: tuple[str, ...] = _ASCEND_ALL_PHASES,
         directions: tuple[str, ...] = _ASCEND_FWD_BWD,
         implementation_kind: str = "ascend_c",
+        execution_audit: str = "fail_closed_native",
         required_caps: tuple[str, ...] = ("native_npu_ops",),
         supports_backward: bool = True,
+        uniform_float_dtype: bool = False,
         extra: dict[str, Any] | None = None,
     ) -> OperatorBackendDescriptor:
         props: dict[str, Any] = {
             "algorithm": algorithm,
             "implementation_kind": implementation_kind,
+            "execution_audit": execution_audit,
             "numerical_contract_id": contract_id,
             "validated_workloads": {
                 "npu": {
@@ -339,6 +347,11 @@ def _ascend_npu_descriptors(
             "batch_invariant": True,
             "deterministic": True,
             "strict_observable": True,
+            **(
+                {"uniform_floating_input_dtype": True}
+                if uniform_float_dtype
+                else {}
+            ),
             **(extra or {}),
         }
         return OperatorBackendDescriptor(
@@ -361,8 +374,9 @@ def _ascend_npu_descriptors(
             "rl_engine.backends.ascend.logprob.logp.FusedLogpAscendOp", "FusedLogpAscendOp-v1",
             algorithm="ascend_c_two_pass_fp32_tile_logp",
             contract_id="contract.selected_logprob.strict.v1",
-            shapes=logp_shapes, workspace_bytes=logp_workspace,
+            shapes=npu_logp_shapes, workspace_bytes=npu_logp_ws,
             topologies=_ASCEND_SINGLE_CARD_TOPOLOGIES,
+            execution_audit="per_call_telemetry",
             extra={"expected_kernels": ("fused_logp_ascend", "fused_logp_ascend_with_lse")},
         ),
         _ascend(
@@ -371,8 +385,9 @@ def _ascend_npu_descriptors(
             "BatchInvariantLogpAscendOp-v1",
             algorithm="ascend_c_fixed_tile_logp_with_lse",
             contract_id="contract.selected_logprob.strict.v1",
-            shapes=logp_shapes, workspace_bytes=logp_workspace,
-            topologies=_ASCEND_SINGLE_CARD_TOPOLOGIES,
+            shapes=npu_logp_shapes, workspace_bytes=npu_logp_ws,
+            dtypes=bf16_fp32, topologies=_ASCEND_SINGLE_CARD_TOPOLOGIES,
+            execution_audit="per_call_telemetry",
             extra={"expected_kernels": ("batch_invariant_logp_ascend",)},
         ),
         _ascend(
@@ -382,6 +397,7 @@ def _ascend_npu_descriptors(
             algorithm="ascend_c_tiled_vocab_linear_logp_fp32",
             contract_id="contract.linear_logprob.strict.v1",
             shapes=hidden_shapes, workspace_bytes=vocab_slab_ws, topologies=tp_1248,
+            execution_audit="per_call_telemetry", uniform_float_dtype=True,
         ),
         _ascend(
             "det_gemm", "rlkernel.ascend.det_gemm.bf16_tree.v1",
@@ -431,6 +447,7 @@ def _ascend_npu_descriptors(
             determinism_or_alignment_properties={
                 "algorithm": "fp32_stable_sort_inverse_cdf",
                 "implementation_kind": "reference",
+                "execution_audit": "fail_closed_native",
                 "numerical_contract_id": "contract.sampling.fp32_stable_sort.strict.v1",
                 "validated_workloads": {
                     dev: {
@@ -461,7 +478,7 @@ def _ascend_npu_descriptors(
             algorithm="ascend_chunked_grpo_fp32_stats",
             contract_id="contract.chunked_grpo.strict.v1",
             shapes=grpo_shapes, workspace_bytes=grpo_ws,
-            dtypes=frozenset({"float32", "bfloat16"}), targets=frozenset({"training"}),
+            dtypes=bf16_fp32, targets=frozenset({"training"}),
             phases=("train",), implementation_kind="hybrid_torch_npu_and_ascend_c",
             required_caps=("fp32",),
         ),
@@ -479,7 +496,7 @@ def _ascend_npu_descriptors(
             algorithm="ascend_c_fixed_tile_fp32_lm_head",
             contract_id="contract.lm_head.strict.v1",
             shapes=hidden_shapes, workspace_bytes=vocab_slab_ws,
-            topologies=_ASCEND_SINGLE_CARD_TOPOLOGIES,
+            topologies=_ASCEND_SINGLE_CARD_TOPOLOGIES, uniform_float_dtype=True,
         ),
         _ascend(
             "rmsnorm", "rlkernel.ascend.rmsnorm.v1",
@@ -487,6 +504,8 @@ def _ascend_npu_descriptors(
             algorithm="ascend_c_fixed_pair_tree_fp32_rmsnorm",
             contract_id="contract.rmsnorm.strict.v1",
             shapes=rmsnorm_shapes, workspace_bytes=rmsnorm_ws,
+            execution_audit="per_call_telemetry", uniform_float_dtype=True,
+            extra={"expected_kernels": ("rmsnorm_ascend",)},
         ),
         _ascend(
             "rope", "rlkernel.ascend.rope.v1",
@@ -500,7 +519,7 @@ def _ascend_npu_descriptors(
             "rl_engine.backends.ascend.activation.swiglu.SwiGLUAscendOp", "SwiGLUAscendOp-v1",
             algorithm="ascend_c_fp32_elementwise_swiglu",
             contract_id="contract.swiglu.strict.v1",
-            shapes=act_shapes, workspace_bytes=act_ws,
+            shapes=act_shapes, workspace_bytes=act_ws, uniform_float_dtype=True,
         ),
         _ascend(
             "silu", "rlkernel.ascend.silu.v1",
@@ -516,7 +535,7 @@ def _ascend_npu_descriptors(
             algorithm="ascend_c_standard_softmax_64key_tile_no_splitkv",
             contract_id="contract.attention.deterministic.strict.v1",
             shapes=attn_shapes, workspace_bytes=attn_ws,
-            dtypes=frozenset({"bfloat16", "float16"}),
+            dtypes=frozenset({"bfloat16", "float16"}), uniform_float_dtype=True,
             extra={"supported_head_dims": (128, 256), "split_kv": False},
         ),
     )

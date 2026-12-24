@@ -91,8 +91,11 @@ Ascend NPU Dense operators (`selected_logprob`, `linear_logprob`, `det_gemm`,
   reasons, or `session.resolve_best(...)` to select a strictly qualified candidate
   and fail closed with complete per-candidate reasons if none qualifies.
 - Use `session.execute_verified(resolution, instance, ...)` (or `OperatorBridge.execute_verified`)
-  to audit actual runtime execution and fail closed in strict mode if an operator
-  deviates from the resolved backend or triggers an undeclared fallback.
+  to audit actual runtime execution: it validates runtime tensor device/dtype/layout against
+  the resolution, verifies class-owned bound-method ownership, serializes per-instance telemetry
+  reset/invocation/inspection under a per-instance lock, requires fresh per-invocation telemetry
+  where declared, and fails closed in strict mode on undeclared fallback or deviation (including
+  on exceptional exits).
 - Single-card Ascend 910B live verification (skipped cleanly on CPU-only hosts):
 
 ```bash

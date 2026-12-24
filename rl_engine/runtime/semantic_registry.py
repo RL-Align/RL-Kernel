@@ -9,6 +9,8 @@ import hashlib
 import importlib
 import inspect
 import json
+import threading
+import weakref
 from dataclasses import dataclass, field, fields, replace
 from enum import Enum
 from pathlib import Path
@@ -762,7 +764,8 @@ class OperatorSession:
             and record.descriptor_fingerprint == descriptor.descriptor_fingerprint
             and record.target == resolution.target
         )
-        if not session_ok and resolution.strict:
+
+        def _fail_pre(reasons: Sequence[str], detail: str) -> None:
             inspection = OperatorExecutionInspection(
                 descriptor.semantic_op,
                 descriptor.backend_id,
@@ -771,34 +774,86 @@ class OperatorSession:
                 resolution.strict,
                 None,
                 False,
-                ("operator instance was not instantiated for this resolution",),
+                tuple(reasons),
                 False,
             )
-            raise OperatorExecutionError(
+            raise OperatorExecutionError(detail, inspection)
+
+        if not session_ok and resolution.strict:
+            _fail_pre(
+                ("operator instance was not instantiated for this resolution",),
                 f"strict execution rejected unverified instance {concrete!r} for "
                 f"{descriptor.backend_id!r}",
-                inspection,
             )
-        fn = getattr(instance, method, None)
-        if not callable(fn):
+
+        fn, method_reasons = _resolve_verified_method(descriptor, instance, method)
+        if fn is None:
+            if method_reasons and resolution.strict:
+                _fail_pre(
+                    method_reasons,
+                    f"strict execution rejected method {method!r} on {descriptor.backend_id!r}: "
+                    + "; ".join(method_reasons),
+                )
             raise OperatorInstantiationError(
                 f"operator instance {concrete!r} has no callable method {method!r}"
             )
-        output = fn(*args, **kwargs)
-        inspection = inspect_operator_execution(
-            resolution,
-            instance,
-            method=method,
-            expected_kernels=expected_kernels,
-            session_verified=session_ok,
-        )
-        if not inspection.passed and resolution.strict:
-            raise OperatorExecutionError(
-                f"strict execution failed for {descriptor.backend_id!r}: "
-                + "; ".join(inspection.deviation_reasons),
-                inspection,
+        if method_reasons and resolution.strict:
+            _fail_pre(
+                method_reasons,
+                f"strict execution rejected method {method!r} on {descriptor.backend_id!r}: "
+                + "; ".join(method_reasons),
             )
-        return output, inspection
+
+        input_reasons = _validate_runtime_inputs(resolution, args, kwargs)
+        if input_reasons and resolution.strict:
+            _fail_pre(
+                input_reasons,
+                f"strict execution input validation failed for {descriptor.backend_id!r}: "
+                + "; ".join(input_reasons),
+            )
+
+        with _instance_lock(instance):
+            telemetry_reset = _reset_instance_telemetry(instance)
+            try:
+                output = fn(*args, **kwargs)
+            except BaseException as exc:
+                inspection = inspect_operator_execution(
+                    resolution,
+                    instance,
+                    method=method,
+                    expected_kernels=expected_kernels,
+                    session_verified=session_ok,
+                    telemetry_reset=telemetry_reset,
+                    check_fresh_telemetry=False,
+                    extra_reasons=(*method_reasons, *input_reasons),
+                )
+                if resolution.strict and (
+                    inspection.fallback_detected or not inspection.passed
+                ):
+                    raise OperatorExecutionError(
+                        f"strict execution detected fallback/deviation before exception for "
+                        f"{descriptor.backend_id!r}: " + "; ".join(inspection.deviation_reasons),
+                        inspection,
+                    ) from exc
+                raise
+
+            inspection = inspect_operator_execution(
+                resolution,
+                instance,
+                method=method,
+                expected_kernels=expected_kernels,
+                session_verified=session_ok,
+                telemetry_reset=telemetry_reset,
+                check_fresh_telemetry=True,
+                extra_reasons=(*method_reasons, *input_reasons),
+            )
+            if not inspection.passed and resolution.strict:
+                raise OperatorExecutionError(
+                    f"strict execution failed for {descriptor.backend_id!r}: "
+                    + "; ".join(inspection.deviation_reasons),
+                    inspection,
+                )
+            return output, inspection
 
     def instantiate(
         self,
@@ -970,6 +1025,120 @@ def _trace(
     )
 
 
+_LOCK_TABLE_GUARD = threading.Lock()
+_INSTANCE_LOCKS: weakref.WeakKeyDictionary[Any, threading.RLock] = weakref.WeakKeyDictionary()
+_FALLBACK_LOCK_STRIPES = tuple(threading.RLock() for _ in range(64))
+
+
+def _instance_lock(instance: Any) -> threading.RLock:
+    with _LOCK_TABLE_GUARD:
+        try:
+            lock = _INSTANCE_LOCKS.get(instance)
+            if lock is None:
+                lock = threading.RLock()
+                _INSTANCE_LOCKS[instance] = lock
+            return lock
+        except TypeError:
+            return _FALLBACK_LOCK_STRIPES[id(instance) % len(_FALLBACK_LOCK_STRIPES)]
+
+
+def _reset_instance_telemetry(instance: Any) -> bool:
+    """Reset per-invocation telemetry before calling an operator under lock."""
+    runs = getattr(instance, "_runs", None)
+    if runs is not None and isinstance(runs, threading.local):
+        runs.latest = {}
+        return True
+    inst_dict = getattr(instance, "__dict__", None)
+    if isinstance(inst_dict, dict) and isinstance(inst_dict.get("last_run"), Mapping):
+        inst_dict["last_run"] = {}
+        return True
+    return False
+
+
+def _resolve_verified_method(
+    descriptor: OperatorBackendDescriptor, instance: Any, method: str
+) -> tuple[Optional[Callable[..., Any]], tuple[str, ...]]:
+    """Verify that ``method`` resolves to a class-owned callable bound to ``instance``."""
+    reasons: list[str] = []
+    cls = type(instance)
+    if not isinstance(method, str) or not method.strip():
+        return None, ("method name must be a non-empty string",)
+
+    allowed = descriptor.determinism_or_alignment_properties.get("allowed_methods")
+    if isinstance(allowed, (tuple, list, set, frozenset)) and method not in allowed:
+        reasons.append(f"method {method!r} is not in allowed_methods {tuple(allowed)!r}")
+
+    inst_dict = getattr(instance, "__dict__", None)
+    if isinstance(inst_dict, dict) and method in inst_dict:
+        reasons.append(f"method {method!r} is shadowed by an instance attribute")
+
+    class_attr = inspect.getattr_static(cls, method, None)
+    if class_attr is None:
+        reasons.append(f"method {method!r} is not defined on class {_reference(cls)!r}")
+
+    fn = getattr(instance, method, None)
+    if not callable(fn):
+        return None, tuple(reasons)
+
+    bound_self = getattr(fn, "__self__", None)
+    if bound_self is not None and bound_self is not instance and bound_self is not cls:
+        reasons.append(
+            f"method {method!r} is bound to foreign object {_reference(type(bound_self))!r}"
+        )
+    return fn, tuple(reasons)
+
+
+def _iter_tensors(value: Any) -> Iterable[Any]:
+    if hasattr(value, "device") and hasattr(value, "dtype") and hasattr(value, "is_floating_point"):
+        yield value
+        return
+    if isinstance(value, (tuple, list)):
+        for item in value:
+            yield from _iter_tensors(item)
+    elif isinstance(value, Mapping):
+        for item in value.values():
+            yield from _iter_tensors(item)
+
+
+def _validate_runtime_inputs(
+    resolution: OperatorResolution, args: tuple[Any, ...], kwargs: Mapping[str, Any]
+) -> tuple[str, ...]:
+    """Fail-closed validation of runtime tensor device, dtype, and layout against resolution."""
+    reqs = resolution.requirements
+    props = resolution.descriptor.determinism_or_alignment_properties
+    reasons: list[str] = []
+    expected_device = reqs.device
+    expected_dtype = reqs.dtype
+    uniform_float = bool(props.get("uniform_floating_input_dtype", False))
+    require_contiguous = reqs.workload is not None and reqs.workload.layout == "contiguous"
+    tensors = [*_iter_tensors(args), *_iter_tensors(kwargs)]
+    primary_float = None
+
+    for idx, tensor in enumerate(tensors):
+        actual_dev = _normalize_device(getattr(tensor.device, "type", tensor.device))
+        if expected_device != "*" and actual_dev != expected_device:
+            reasons.append(
+                f"input tensor[{idx}] device {actual_dev!r} != resolved device {expected_device!r}"
+            )
+        if tensor.is_floating_point():
+            actual_dt = _normalize_dtype(tensor.dtype)
+            if primary_float is None:
+                primary_float = tensor
+                if expected_dtype != "*" and actual_dt != expected_dtype:
+                    reasons.append(
+                        f"primary floating input dtype {actual_dt!r} != resolved dtype "
+                        f"{expected_dtype!r}"
+                    )
+                if require_contiguous and not tensor.is_contiguous():
+                    reasons.append("primary floating input is not contiguous")
+            elif uniform_float and expected_dtype != "*" and actual_dt != expected_dtype:
+                reasons.append(
+                    f"floating input tensor[{idx}] dtype {actual_dt!r} != resolved dtype "
+                    f"{expected_dtype!r}"
+                )
+    return tuple(reasons)
+
+
 def inspect_operator_execution(
     resolution: OperatorResolution,
     instance: Any,
@@ -977,12 +1146,15 @@ def inspect_operator_execution(
     method: str = "__call__",
     expected_kernels: Optional[Sequence[str]] = None,
     session_verified: bool = True,
+    telemetry_reset: bool = False,
+    check_fresh_telemetry: bool = False,
+    extra_reasons: Sequence[str] = (),
 ) -> OperatorExecutionInspection:
     """Inspect runtime execution state for backend deviation or undeclared fallback."""
     desc = resolution.descriptor
     props = desc.determinism_or_alignment_properties
     concrete = _reference(type(instance)) or repr(type(instance))
-    reasons: list[str] = []
+    reasons: list[str] = list(extra_reasons)
     fallback_detected = False
     observed_kernel: Optional[str] = None
 
@@ -1013,7 +1185,9 @@ def inspect_operator_execution(
             reasons.append(f"instance reported {attr}={val!r}")
 
     last_run = getattr(instance, "last_run", None)
-    if isinstance(last_run, Mapping):
+    has_fresh_telemetry = False
+    if isinstance(last_run, Mapping) and len(last_run) > 0:
+        has_fresh_telemetry = True
         fb_reason = last_run.get("fallback_reason")
         if last_run.get("fallback") is True:
             fallback_detected = True
@@ -1046,6 +1220,11 @@ def inspect_operator_execution(
         (declared := props.get("expected_kernels")), (tuple, list, frozenset, set)
     ):
         allowed = tuple(str(k) for k in declared)
+    require_telemetry = (
+        props.get("execution_audit") == "per_call_telemetry" or bool(allowed) or telemetry_reset
+    )
+    if check_fresh_telemetry and require_telemetry and not has_fresh_telemetry:
+        reasons.append("missing fresh per-invocation telemetry record in last_run")
     if allowed and observed_kernel is not None and observed_kernel not in allowed:
         reasons.append(
             f"observed kernel {observed_kernel!r} not in expected_kernels {tuple(allowed)!r}"

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from threading import local
 from typing import Any
 
 import torch
@@ -166,7 +167,20 @@ class RMSNormAscendOp:
                 "rmsnorm_ascend is not compiled into the extension. Rebuild with "
                 "KERNEL_ALIGN_FORCE_ASCEND=1 on an Ascend NPU host: 'pip install -e .'"
             )
+        self._runs = local()
         logger.info("Successfully linked to precompiled _C_npu.rmsnorm_ascend kernel.")
+
+    @property
+    def last_run(self) -> dict[str, Any]:
+        runs = getattr(self, "_runs", None)
+        return getattr(runs, "latest", {}) if runs is not None else {}
+
+    def _record_run(self, *, kernel: str, fallback: bool) -> None:
+        runs = getattr(self, "_runs", None)
+        if runs is None:
+            runs = local()
+            self._runs = runs
+        runs.latest = {"forward_kernel": kernel, "fallback": fallback}
 
     def __call__(
         self,
@@ -191,8 +205,10 @@ class RMSNormAscendOp:
             )
 
         if not _ascend_supported(x) or weight.dtype != x.dtype:
+            self._record_run(kernel="native_fallback", fallback=True)
             return _fallback_op()(x, weight, eps=eps)
 
+        self._record_run(kernel="rmsnorm_ascend", fallback=False)
         return _RMSNormAscendFunction.apply(x, weight, eps)
 
     def parameter_vjp_contributions_fp32(
